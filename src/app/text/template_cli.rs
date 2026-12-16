@@ -13,6 +13,14 @@ use std::time::Instant;
 /// Reject options that would divert this model into a different task backend
 /// or that the selected entry point would otherwise ignore.
 pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Result<(), String> {
+    validate_options(
+        arch,
+        options,
+        crate::models::template_text::supports_ranked_sampling(arch),
+    )
+}
+
+fn validate_options(arch: &str, options: &CliOptions, ranked: bool) -> Result<(), String> {
     for flag in &options.supplied_flags {
         let common = matches!(
             flag.as_str(),
@@ -54,8 +62,7 @@ pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Resul
                     | "--no-thinking"
                     | "--bench"
                     | "--profile"
-            ) || (arch == crate::models::minicpm5_moe::ARCH
-                && matches!(flag.as_str(), "--top-k" | "--top-p"))
+            ) || (ranked && matches!(flag.as_str(), "--top-k" | "--top-p"))
         };
         if !common && !for_mode {
             let mode = if options.serve {
@@ -214,7 +221,7 @@ pub fn run_template_text_cli(
     let (max_tokens, temperature) = resolve_cli_generation_options(options);
     let mut request = GenerationRequest::new(tokens, max_tokens);
     request.sampling.temperature = temperature;
-    if arch == crate::models::minicpm5_moe::ARCH {
+    if crate::models::template_text::supports_ranked_sampling(&arch) {
         request.sampling.top_k = options.top_k.unwrap_or(0);
         request.sampling.top_p = options.top_p.map(f64::from);
     }
@@ -242,7 +249,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minicpm5_ranked_sampling_is_only_for_generation() {
+    fn ranked_sampling_is_only_for_generation() {
         for (args, ok) in [
             (
                 &["--prompt", "A", "--top-k", "25", "--top-p", "0.94"][..],
@@ -261,7 +268,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let options = crate::app::parse_cli_options(&argv).unwrap();
             assert_eq!(
-                validate_template_text_options(crate::models::minicpm5_moe::ARCH, &options).is_ok(),
+                validate_options("ranked", &options, true).is_ok(),
                 ok,
                 "{args:?}"
             );
@@ -270,8 +277,8 @@ mod tests {
     }
 
     #[test]
-    fn minicpm5_text_cli_rejects_unhandled_options() {
-        let arch = crate::models::minicpm5_moe::ARCH;
+    fn template_text_cli_rejects_unhandled_options() {
+        let arch = "template-text";
         for (args, expected) in [
             (&[][..], "nonempty --prompt"),
             (&["--prompt", "x", "--dump-logits"][..], "--dump-logits"),

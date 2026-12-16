@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "sample.glsl"
+#include "device_sampling.glsl"
 
 shared uint winners[64];
 shared float masses[64];

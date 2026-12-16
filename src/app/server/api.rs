@@ -371,12 +371,14 @@ fn parse_request(
     let text = state.model.text_backend();
     let text_only = text.is_some_and(|text| crate::app::text::is_template_text_arch(&text.arch));
     let sampling = match text.filter(|_| generates) {
-        Some(t) if t.arch == crate::models::minicpm5_moe::ARCH => SamplingSupport::Ranked,
+        Some(t) if crate::models::template_text::supports_ranked_sampling(&t.arch) => {
+            SamplingSupport::Ranked
+        }
         Some(t) if t.default_top_p.is_some() => SamplingSupport::Nucleus,
         _ => SamplingSupport::Temperature,
     };
     let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
-    // MiniCPM5 uses the complete distribution unless the caller opts in.
+    // Ranked sampling uses the complete distribution unless the caller opts in.
     if sampling == SamplingSupport::Ranked {
         request.top_k.get_or_insert(0);
     }

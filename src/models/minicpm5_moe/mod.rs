@@ -25,6 +25,10 @@ pub(super) struct MiniCpm5Template;
 pub(super) static TEMPLATE_TEXT: MiniCpm5Template = MiniCpm5Template;
 
 impl TemplateText for MiniCpm5Template {
+    fn supports_ranked_sampling(&self) -> bool {
+        true
+    }
+
     fn load_template(
         &self,
         source: &dyn TensorSource,

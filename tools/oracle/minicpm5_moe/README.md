@@ -1,5 +1,7 @@
 # MiniCPM5-15B-A2.5B verification
 
+
+The converter and reference probe run independently. End-to-end Rust comparisons require the runtime from [MiniCPM5 model support](https://github.com/Liyulingyue/rust-model-inference/pull/359).
 The probe uses llama.cpp `e18d1b21505423004e48b85403e3c699407e97c1` (tag `b12847`). The build checks the source archive SHA-256 and builds ggml's native CPU kernels with BLAS, Accelerate, Metal and weight repacking disabled.
 
 ```sh

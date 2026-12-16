@@ -45,18 +45,12 @@ shader_names=(
     iq3_s_matmul
     iq3_xxs_matmul
     iq4_xs_matmul
-    nemotron_moe_route
     pack_expert_pairs
     q4_k_pairs
     q5_k_pairs
     q6_k_pairs
-    embedding_rope
-    gated_cached_attention
-    sample_candidates
-    sample_merge
-    sample_pick
-    gated_short_attention
     sigmoid_moe_route
+    nemotron_moe_route
     nemotron_moe_reduce
     q5_k_matmul
     q5_k_matmul_tiled_dp4a
@@ -107,6 +101,12 @@ shader_names=(
     attention_scores_tiled
     float_matmul_tiled
     float_matmul_small
+    embedding_rope
+    gated_cached_attention
+    sample_candidates
+    sample_merge
+    sample_pick
+    gated_short_attention
     attention_online
     attention_online_external
     attention_online_multi

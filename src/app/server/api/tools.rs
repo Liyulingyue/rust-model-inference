@@ -697,7 +697,7 @@ pub fn build_prompt(
             .collect();
         // Llama-family templates bake the `THINK_MARK` opener into the
         // assistant turn by default (matches the CLI sentinel). Reasoning
-        // models (k2-horizon, MiniCPM5) accept `enable_thinking = false`
+        // models such as k2-horizon accept `enable_thinking = false`
         // to suppress the reasoning block in the prompt tail; for plain
         // llama / nanbeige / granite / glm4 the flag is ignored.
         let thinking = enable_thinking.unwrap_or(false);

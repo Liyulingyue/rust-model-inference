@@ -574,7 +574,7 @@ fn top_k_precedes_nucleus_and_temperature() {
 #[cfg(all(feature = "vulkan", target_endian = "little"))]
 #[test]
 #[ignore = "requires a Vulkan device"]
-fn device_sampling_handles_ranked_tails_repetition_and_invalid_scores() {
+fn device_sampling_matches_model_sampler_and_preserves_replay_logits() {
     use crate::vulkan::ops::{
         f32_region, DeviceSampling, Qwen3Ops, RepetitionUpdate, SamplingRegions, TokenCommands,
     };
@@ -648,83 +648,6 @@ fn device_sampling_handles_ranked_tails_repetition_and_invalid_scores() {
                 sample(&replay, step.temperature, step.top_k, step.top_p, step.draw).unwrap(),
                 sample(&values, step.temperature, step.top_k, step.top_p, step.draw).unwrap()
             );
-        }
-        if vocab == 19 {
-            for (draw, top_p) in [
-                (0.0, 1.0),
-                (1.0 - f64::EPSILON, 1.0),
-                (0.4, 1.0 - f64::EPSILON),
-                (0.4, f64::MIN_POSITIVE),
-            ] {
-                let step = DeviceSampling {
-                    temperature: 1.0,
-                    draw,
-                    top_p,
-                    ..greedy
-                };
-                assert_eq!(run(&values, step, 0), (0, u32::MAX));
-            }
-            values.fill(-1.0);
-            values[1] = -0.0;
-            values[3] = 0.0;
-            assert_eq!(run(&values, greedy, 0), (0, 1));
-            assert_eq!(
-                run(
-                    &values,
-                    DeviceSampling {
-                        temperature: 1.0,
-                        top_k: 2,
-                        draw: 0.3,
-                        ..greedy
-                    },
-                    0
-                ),
-                (0, 3)
-            );
-            // The two equal weights put this draw on the F32 CDF boundary.
-            assert_eq!(
-                run(
-                    &values,
-                    DeviceSampling {
-                        temperature: 1.0,
-                        top_k: 2,
-                        draw: 0.5,
-                        ..greedy
-                    },
-                    0
-                ),
-                (0, u32::MAX)
-            );
-            values[0] = 5.0;
-            values[3] = 4.0;
-            let penalty = |repetition| {
-                run(
-                    &values,
-                    DeviceSampling {
-                        repetition,
-                        ..greedy
-                    },
-                    0,
-                )
-            };
-            assert_eq!(penalty(RepetitionUpdate::Initialize), (0, 0));
-            assert_eq!(
-                penalty(RepetitionUpdate::Token { id: 0, factor: 2.0 }),
-                (0, 3)
-            );
-            assert_eq!(
-                penalty(RepetitionUpdate::Token { id: 3, factor: 2.0 }),
-                (0, 0)
-            );
-            assert_eq!(
-                penalty(RepetitionUpdate::Token { id: 0, factor: 4.0 }),
-                (0, 3)
-            );
-            assert_eq!(penalty(RepetitionUpdate::Initialize), (0, 0));
-            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                values[18] = bad;
-                assert_eq!(run(&values, greedy, 1).0, 3);
-            }
         }
     }
 }

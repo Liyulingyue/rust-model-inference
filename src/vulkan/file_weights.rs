@@ -311,7 +311,7 @@ mod tests {
         ops.write_f32(input, &[1.0; WIDTH]).unwrap();
         for (j, view) in [a, b].into_iter().enumerate() {
             let binding = ops
-                .bind_weight_ranges_mode(&[view], &[GpuWeightFormat::F32], GpuMatmulMode::F32Dot16)
+                .bind_weight_ranges_mode(&[view], &[GpuWeightFormat::F32], GpuMatmulMode::Dot)
                 .unwrap();
             let commands = TokenCommands::begin(context).unwrap();
             ops.record_weight_matmul_rows(

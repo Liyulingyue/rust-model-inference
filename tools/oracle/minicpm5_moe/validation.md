@@ -1,5 +1,7 @@
 # MiniCPM5-15B-A2.5B validation
 
+
+This report records runs from the [MiniCPM5 implementation](https://github.com/Liyulingyue/rust-model-inference/pull/359). The [release measurements](performance.json) cover the native activation path. [Earlier experiment data](https://github.com/gouzil-bot/rust-model-inference/blob/996501174a1a3bae24a352aad480c4fc49f67fca/tools/oracle/minicpm5_moe/performance.json) remain available at the original revision.
 The real-weight runs used an Apple M4 with 16 GiB RAM, macOS 27.2.1, and model files on external storage. The CPU reference used llama.cpp `e18d1b21505423004e48b85403e3c699407e97c1` built with Apple Clang 21. The build enabled native CPU SIMD and disabled Accelerate, BLAS, Metal and weight repacking. The [current HTTP measurements](#current-server-performance) and [resident coverage](#resident-vulkan) use `release` with `parity-trace,vulkan`. Earlier runs use `release-fast` unless otherwise indicated. [Reproduction commands](README.md)
 
 **Experimental.** All 31 local exports completed the resident Vulkan CLI run without a timeout. The [packed chat tests](#packed-exports-with-native-activations) matched 26 of 28 greedy sequences. All three [floating-point exports](#floating-point-results-with-native-activations) matched both raw token IDs. The full-vocabulary comparisons against stock llama.cpp exceeded the original tolerances. The [diagnostic runs](#numerical-diagnosis) report the effect of a common expert tie rule separately.
@@ -653,7 +655,7 @@ All four policies completed the three measured requests without a fence timeout.
 
 Cold expert dispatch now gives the down projection a separate fence for all-slot kernels. Host routing reuses compact IDs and reads directly into the existing routed scratch. A staged hidden-state read during resident tracing now uses the live command buffer to avoid reacquiring its submission lock. The staged read test ran on MoltenVK using an explicit staging buffer. Discrete GPU hardware remains untested.
 
-The local series are `resident-perf/tracefinal-all.json`, `resident-perf/verified-all.json` and `resident-perf/aligned-all.json`. The corresponding model hashes, binary hashes and samples are in [performance.json](performance.json).
+The local series are `resident-perf/tracefinal-all.json`, `resident-perf/verified-all.json` and `resident-perf/aligned-all.json`. The corresponding model hashes, binary hashes and samples are in [performance.json](https://github.com/gouzil-bot/rust-model-inference/blob/996501174a1a3bae24a352aad480c4fc49f67fca/tools/oracle/minicpm5_moe/performance.json).
 
 ### Earlier adaptive submission run on `f6ac71d`
 
@@ -683,7 +685,7 @@ The 2026-12-13 comparison used the official Q4_K_M on Apple M4 with 16 GiB unifi
 | Host Vulkan | 42.525 | 6.165 | 11.715 | 5.463 | 11.352 |
 | Resident Vulkan | 48.184 | 3.694 | 9.021 | 7.095 | 11.827 |
 
-Resident throughput exceeded host Vulkan by 30%. CPU achieved 2.77 times the resident throughput. The resident graph saved 2.47 s on the warm one-token request. Estimated decode rates were close for the two Vulkan paths. Auto varied from 9.84 to 20.87 s. Each policy repeated its own output across all three trials. CPU and Auto agreed. Both Vulkan outputs first differed from CPU at character offset 185. System load varied, with CPU medians ranging from 3.25 to 17.21 s across attempts. Use the within-run comparison for these settings. The raw timings are in `performance.json`.
+Resident throughput exceeded host Vulkan by 30%. CPU achieved 2.77 times the resident throughput. The resident graph saved 2.47 s on the warm one-token request. Estimated decode rates were close for the two Vulkan paths. Auto varied from 9.84 to 20.87 s. Each policy repeated its own output across all three trials. CPU and Auto agreed. Both Vulkan outputs first differed from CPU at character offset 185. System load varied, with CPU medians ranging from 3.25 to 17.21 s across attempts. Use the within-run comparison for these settings. The raw timings are in [the archived samples](https://github.com/gouzil-bot/rust-model-inference/blob/996501174a1a3bae24a352aad480c4fc49f67fca/tools/oracle/minicpm5_moe/performance.json).
 
 ## Historical host Vulkan performance
 
@@ -712,7 +714,7 @@ The final Q4_K_M F32 KV chat runs reproduced the integrated runs' logit metrics 
 | Rust Vulkan | 61.79 s | 56.65 s | 49.51 s |
 | llama.cpp CPU | 69.11 s | | |
 
-Disk and page-cache states varied across runs. The integrated Q4_K_M chat CLI runs took 25.00 s on Rust CPU, 38.27 s with Auto and 33.66 s with Vulkan. Those runs predate the host expert executor and are retained as historical measurements. The retained BF16 raw baseline with rounded activations took 98.289 s in Rust and 121.738 s in llama.cpp for prefill plus one decode. [Timing receipts](performance.json)
+Disk and page-cache states varied across runs. The integrated Q4_K_M chat CLI runs took 25.00 s on Rust CPU, 38.27 s with Auto and 33.66 s with Vulkan. Those runs predate the host expert executor and are retained as historical measurements. The retained BF16 raw baseline with rounded activations took 98.289 s in Rust and 121.738 s in llama.cpp for prefill plus one decode. [Timing receipts](https://github.com/gouzil-bot/rust-model-inference/blob/996501174a1a3bae24a352aad480c4fc49f67fca/tools/oracle/minicpm5_moe/performance.json)
 
 The final long-context Q4_K_M CPU/F16 run used 2,048-token context and 64-token prefill chunks. It processed 1,068 prompt tokens, selected `[129968,1497]`, and reached RMSE `0.242536` and `0.261934`. Rust took `699.123 s`, including `698.506 s` inference, while llama.cpp took `441.021 s`. The final Q3_K_S chat runs took `9.74 s` on CPU and `7.16 s` on host Vulkan. Q2_K host Vulkan took `42.74 s`; IQ4_XS took `80.92 s` on CPU and `152.66 s` on host Vulkan. The official Transformers BF16 reference loaded in `209.15 s` and spent `51.38 s` and `20.32 s` on its two measured rows. The IQ2_XXS resident run is reported in [Resident Vulkan](#resident-vulkan). These are single-run measurements with varying page-cache and load conditions.
 

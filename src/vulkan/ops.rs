@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod bandwidth;
 mod cached_attention;
-mod embedding;
 mod expert_window;
 mod external_kv;
 pub(crate) mod qwen4_attn;
@@ -9,8 +8,10 @@ pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
 pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
-mod sampling;
 mod trellis;
+
+mod embedding;
+mod sampling;
 pub(crate) use cached_attention::{CachedAttention, CachedAttentionRegions, CachedAttentionShape};
 pub(crate) use expert_window::ExpertWindow;
 pub(crate) use external_kv::ExternalKv;
@@ -125,11 +126,6 @@ const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.
 const WEIGHT_ONLY_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/weight_only_matmul.spv");
 const EXTENDED_WEIGHT_ONLY_MATMUL_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/weight_only_matmul_extended.spv");
-const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
-const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_expert_pairs.spv");
-const Q4_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_pairs.spv");
-const Q5_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q5_k_pairs.spv");
-const Q6_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_pairs.spv");
 const EMBEDDING_ROPE_SHADER: &[u8] = include_bytes!("../../shaders/bin/embedding_rope.spv");
 const GATED_CACHED_ATTENTION_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/gated_cached_attention.spv");
@@ -138,7 +134,12 @@ const SAMPLE_MERGE_SHADER: &[u8] = include_bytes!("../../shaders/bin/sample_merg
 const SAMPLE_PICK_SHADER: &[u8] = include_bytes!("../../shaders/bin/sample_pick.spv");
 const GATED_SHORT_ATTENTION_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/gated_short_attention.spv");
+const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
 const SIGMOID_MOE_ROUTE_SHADER: &[u8] = include_bytes!("../../shaders/bin/sigmoid_moe_route.spv");
+const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_expert_pairs.spv");
+const Q4_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_pairs.spv");
+const Q5_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q5_k_pairs.spv");
+const Q6_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_pairs.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
@@ -448,18 +449,19 @@ const Q4_0_FOLDED_MATMUL: usize = 97;
 /// The unfused Q4_0 accumulate. It is appended to the operator table, so it
 /// takes the next index.
 const Q4_0_MATMUL_TILED_ADD: usize = 98;
-const ATTENTION_ONLINE_MULTI: usize = 99;
-const SIGMOID_MOE_ROUTE: usize = 100;
-const PACK_EXPERT_PAIRS: usize = 101;
-const Q4_K_PAIRS: usize = 102;
-const Q5_K_PAIRS: usize = 103;
-const Q6_K_PAIRS: usize = 104;
-const EMBEDDING_ROPE: usize = 105;
-const GATED_CACHED_ATTENTION: usize = 106;
-const SAMPLE_CANDIDATES: usize = 107;
-const SAMPLE_MERGE: usize = 108;
-const SAMPLE_PICK: usize = 109;
-const GATED_SHORT_ATTENTION: usize = 110;
+const EMBEDDING_ROPE: usize = 99;
+const GATED_CACHED_ATTENTION: usize = 100;
+const SAMPLE_CANDIDATES: usize = 101;
+const SAMPLE_MERGE: usize = 102;
+const SAMPLE_PICK: usize = 103;
+const GATED_SHORT_ATTENTION: usize = 104;
+const ATTENTION_ONLINE_MULTI: usize = 105;
+
+const SIGMOID_MOE_ROUTE: usize = ATTENTION_ONLINE_MULTI + 1;
+const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
+const Q4_K_PAIRS: usize = PACK_EXPERT_PAIRS + 1;
+const Q5_K_PAIRS: usize = Q4_K_PAIRS + 1;
+const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -746,18 +748,18 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "qwen35_attention_online",
     "q4_0_folded_matmul",
     "q4_0_matmul_tiled_dp4a_add",
-    "attention_online_multi",
-    "sigmoid_moe_route",
-    "pack_expert_pairs",
-    "q4_k_pairs",
-    "q5_k_pairs",
-    "q6_k_pairs",
     "embedding_rope",
     "gated_cached_attention",
     "sample_candidates",
     "sample_merge",
     "sample_pick",
     "gated_short_attention",
+    "attention_online_multi",
+    "sigmoid_moe_route",
+    "pack_expert_pairs",
+    "q4_k_pairs",
+    "q5_k_pairs",
+    "q6_k_pairs",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -883,7 +885,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 111] = [
+const OPERATOR_SHADERS: &[&[u8]] = &[
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -983,18 +985,18 @@ const OPERATOR_SHADERS: [&[u8]; 111] = [
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
     Q4_0_MATMUL_TILED_ADD_SHADER,
-    ATTENTION_ONLINE_MULTI_SHADER,
-    SIGMOID_MOE_ROUTE_SHADER,
-    PACK_EXPERT_PAIRS_SHADER,
-    Q4_K_PAIRS_SHADER,
-    Q5_K_PAIRS_SHADER,
-    Q6_K_PAIRS_SHADER,
     EMBEDDING_ROPE_SHADER,
     GATED_CACHED_ATTENTION_SHADER,
     SAMPLE_CANDIDATES_SHADER,
     SAMPLE_MERGE_SHADER,
     SAMPLE_PICK_SHADER,
     GATED_SHORT_ATTENTION_SHADER,
+    ATTENTION_ONLINE_MULTI_SHADER,
+    SIGMOID_MOE_ROUTE_SHADER,
+    PACK_EXPERT_PAIRS_SHADER,
+    Q4_K_PAIRS_SHADER,
+    Q5_K_PAIRS_SHADER,
+    Q6_K_PAIRS_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1244,12 +1246,6 @@ impl GpuMatmulSpec {
 }
 
 impl GpuWeightFormat {
-    fn supports_prepared(self) -> bool {
-        // Every format now has either a prepared shader or a weight-only
-        // decoder; prepared mode is still gated per format in `validate`.
-        true
-    }
-
     // GGUF layouts that share a block size need an additional code tag
     // in both weight-only matmuls and embedding gathers.
     fn packed_tag(self) -> u32 {
@@ -1262,6 +1258,12 @@ impl GpuWeightFormat {
             GpuWeightFormat::IQ4_NL => 6,
             _ => 0,
         }
+    }
+
+    fn supports_prepared(self) -> bool {
+        // Every format now has either a prepared shader or a weight-only
+        // decoder; prepared mode is still gated per format in `validate`.
+        true
     }
 
     pub(crate) fn uses_q8k_activation(self) -> bool {
@@ -15277,6 +15279,24 @@ mod tests {
                 "attention_online",
                 ATTENTION_ONLINE_SHADER,
             ),
+            (EMBEDDING_ROPE, "embedding_rope", EMBEDDING_ROPE_SHADER),
+            (
+                GATED_CACHED_ATTENTION,
+                "gated_cached_attention",
+                GATED_CACHED_ATTENTION_SHADER,
+            ),
+            (
+                SAMPLE_CANDIDATES,
+                "sample_candidates",
+                SAMPLE_CANDIDATES_SHADER,
+            ),
+            (SAMPLE_MERGE, "sample_merge", SAMPLE_MERGE_SHADER),
+            (SAMPLE_PICK, "sample_pick", SAMPLE_PICK_SHADER),
+            (
+                GATED_SHORT_ATTENTION,
+                "gated_short_attention",
+                GATED_SHORT_ATTENTION_SHADER,
+            ),
             (
                 ATTENTION_ONLINE_MULTI,
                 "attention_online_multi",
@@ -15462,24 +15482,6 @@ mod tests {
             (Q4_K_PAIRS, "q4_k_pairs", Q4_K_PAIRS_SHADER),
             (Q5_K_PAIRS, "q5_k_pairs", Q5_K_PAIRS_SHADER),
             (Q6_K_PAIRS, "q6_k_pairs", Q6_K_PAIRS_SHADER),
-            (EMBEDDING_ROPE, "embedding_rope", EMBEDDING_ROPE_SHADER),
-            (
-                GATED_CACHED_ATTENTION,
-                "gated_cached_attention",
-                GATED_CACHED_ATTENTION_SHADER,
-            ),
-            (
-                SAMPLE_CANDIDATES,
-                "sample_candidates",
-                SAMPLE_CANDIDATES_SHADER,
-            ),
-            (SAMPLE_MERGE, "sample_merge", SAMPLE_MERGE_SHADER),
-            (SAMPLE_PICK, "sample_pick", SAMPLE_PICK_SHADER),
-            (
-                GATED_SHORT_ATTENTION,
-                "gated_short_attention",
-                GATED_SHORT_ATTENTION_SHADER,
-            ),
         ];
 
         for (index, name, shader) in operators {

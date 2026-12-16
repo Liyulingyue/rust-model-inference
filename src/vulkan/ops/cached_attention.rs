@@ -375,8 +375,9 @@ mod tests {
             ops.write_f32(regions.v, &cache(11)).unwrap();
             ops.write_f32(regions.q, &values(BATCH * HEADS * DIM, 53))
                 .unwrap();
-            ops.write_f32(regions.gate.unwrap(), &values(BATCH * HEADS * DIM, 5))
-                .unwrap();
+            let gate_region = regions.gate.unwrap();
+            let gates = values(BATCH * HEADS * DIM, 5);
+            ops.write_f32(gate_region, &gates).unwrap();
             ops.write_f32(regions.new_k, &values(BATCH * KV * DIM, 47))
                 .unwrap();
             ops.write_f32(regions.new_v, &values(BATCH * KV * DIM, 3))
@@ -393,7 +394,8 @@ mod tests {
                 (1051, 1),
             ] {
                 let n = rows * HEADS * DIM;
-                let mut run = |partials| {
+                let mut run = |gate, partials| {
+                    regions.gate = gate;
                     regions.partials = partials;
                     ops.write_f32(regions.output, &vec![f32::NAN; n]).unwrap();
                     let commands = TokenCommands::begin(context).unwrap();
@@ -402,13 +404,19 @@ mod tests {
                     commands.submit_and_wait().unwrap();
                     ops.read_f32(regions.output, n).unwrap().to_vec()
                 };
-                let reference = run(None);
-                let actual = run(Some(scratch));
-                for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
-                    assert!(
-                        (a - b).abs() < 5e-6,
-                        "{format:?} at {position}, value {i}: {a} vs {b}"
-                    );
+                // Gate the ordinary cached result independently of the paired kernel.
+                let mut reference = run(None, None);
+                for (value, gate) in reference.iter_mut().zip(&gates) {
+                    *value /= 1.0 + (-gate).exp();
+                }
+                for partials in [None, Some(scratch)] {
+                    let actual = run(Some(gate_region), partials);
+                    for (i, (&a, &b)) in actual.iter().zip(&reference).enumerate() {
+                        assert!(
+                            (a - b).abs() < 5e-6,
+                            "{format:?} at {position}, value {i}: {a} vs {b}"
+                        );
+                    }
                 }
             }
             if !shape.packed {
