@@ -55,6 +55,13 @@ ops::kernel::f32::neon_q8
 ops::kernel::q1_0::neon
 ops::matmul::neon_tests::neon_dot_f32_matches_ggml_four_accumulator_reduction
 ops::matmul::neon_tests::neon_f16_attention_dot
+# The four-row Q4_0 fast path only exists on aarch64 (`scalar_q4_0_bytes` is
+# `#[cfg(target_arch = "aarch64")]`), so an x86 runner never enters it and
+# the grouped-rows tests cannot see a wrong block stride there. These two
+# carry the Q5_0 and Q5_1 fixtures, which is what pins that a Q5_0 block is
+# not read as a Q4_0 one.
+ops::matmul::neon_tests::prepared_rows_match_sequential_matmul_bits_and_reuse_storage
+ops::matmul::neon_tests::prepared_group_matches_mixed_format_sequential_bits
 ops::quant::neon_k
 ops::quant::neon_parity
 ops::quant::iq_tables
