@@ -22,6 +22,7 @@ layout(push_constant) uniform PC {
     uint width;
     uint used;
     uint has_shared;
+    uint fused;
 } pc;
 
 void main() {
@@ -35,8 +36,12 @@ void main() {
             arena.data[pc.routed + (token * pc.used + slot) * pc.width + index]
         );
         float weight = uintBitsToFloat(arena.data[pc.weights + token * pc.used + slot]);
-        precise float term = weight * value;
-        sum += term;
+        if (pc.fused != 0u) {
+            sum = fma(weight, value, sum);
+        } else {
+            precise float term = weight * value;
+            sum += term;
+        }
     }
     if (pc.has_shared != 0u) {
         precise float term = uintBitsToFloat(arena.data[pc.shared_out + token * pc.width + index]);
