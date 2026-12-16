@@ -225,6 +225,7 @@ fn text_tower_device_matches_cpu_across_the_sliding_window() {
 /// is far below the threshold the automatic policy uses, so under `--compute
 /// auto` it stays on the host, and under `--compute vulkan` all 24 layers run
 /// on the device. The submissions are the evidence.
+#[cfg(feature = "vulkan")]
 #[test]
 fn the_forced_policy_takes_the_text_tower_even_when_it_is_small() {
     let Some(path) = std::env::var_os("RMI_EMBEDDINGGEMMA_2") else {
