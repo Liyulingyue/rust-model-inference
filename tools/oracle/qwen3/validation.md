@@ -242,9 +242,41 @@ arena" premise.
 What the same measurement found is bigger than the barrier: the device decode
 reads 468 MB of Q8_0 weights per token in 15.1 ms of GPU time -- **31 GB/s**,
 about a tenth of what this card sustains on a plain read. The Q8_0 projection
-kernel's bandwidth collapses as the output gets wider (1024x1024: 214 GB/s;
+kernel's bandwidth collapses as the output gets wider (1024x1024: 92 GB/s;
 1024x4096: 12 GB/s), and the QKV projection alone is 68% of the GPU time. That
-is `docs/develop/TODO.md` TODO-103.
+is `docs/develop/TODO.md` TODO-109.
+
+What the collapse *is* was measured on 2026-12-16, and it is not the kernel
+alone and not the barrier alone -- it is the two halves of one thing:
+
+* the row kernels read the weight continuously and reach **96 GB/s** (the
+  transposed layout, 45.7 us for 1024x4096) **but only when nothing drains
+  the memory pipeline between dispatches**; the barrier that the dependency
+  chain needs drains it, and the same dispatch then costs 365 us;
+* the cooperative kernel the decoder uses is unaffected by the barrier
+  (313 us with, 309 us without) because **one dispatch of it cannot fill the
+  DRAM on its own**.
+
+So the fix needs both halves at once: a weight layout the cooperative kernel
+can read continuously, and a way for adjacent dispatches to keep the pipe
+full. Four candidate mechanisms for the collapse were measured and none of
+them is the cause (the L1's sector waste, the shared memory's bank
+conflicts, the number of concurrent weight streams, splitting the dispatch
+into independent chunks). `RMI_GPU_Q8_TRANSPOSED=1` (the layout the repo
+already has) changes the end-to-end speed by nothing: 54.7 t/s against the
+native 54.0 t/s, because the transposed layout is tiled by 64 rows and the
+cooperative kernel reads one row at a time.
+
+Reproduce the projections with:
+
+```sh
+cargo test --profile release-fast --features vulkan --lib   q8_decode_shapes_layouts_and_kernels -- --ignored --nocapture
+cargo test --profile release-fast --features vulkan --lib   q8_decode_shapes_chunked_dispatch -- --ignored --nocapture
+```
+
+Beware the spread: the same probe over two runs differs by 1.5-2x (the GPU's
+clock ramp and the number of dispatches per submission both move it), so
+compare a variant against the current kernel *within one run* and repeat.
 
 Reproduce with:
 

@@ -5111,10 +5111,78 @@ dispatch 取最小；三个核各量一遍）：
 ⇒ 两个独立的损失：**核的天花板只有 ~120 GB/s**（离 L2 能给的差一个量级），
 **装不进 L2 时再掉一个量级**。
 
-#### 事实四：不是同步的问题
+#### 事实四：**同步要分两种核看**（2026-12-16 补测）
 
-宽投影开不开屏障**没有差别**（365 µs vs 389 µs）⇒ 宽投影慢在核自己。
-（屏障对**窄**投影才有明显占比：1024×1024 上 9.7 µs 里有 4.5 µs 是屏障。）
+同一个形状、同一个屏障，只换核（`q8_decode_shapes_layouts_and_kernels`，
+64 次 dispatch 取最小，单位 µs，括号里是 GB/s）：
+
+| 形状 | native+cooperative（decode 在用） | native+row | transposed+row |
+|---|---|---|---|
+| 1024 × 1024 | 12.2（92） | 45.7（24） | 31.2（36） |
+| 1024 × 3072 | 150.7（22） | 381.0（9） | 160.0（21） |
+| 3072 × 1024 | 190.3（18） | 440.0（8） | 207.4（16） |
+| 1024 × 4096 | 374.9（12） | 907.0（5） | 366.3（12） |
+
+**三个核的结果逐位相同**（布局与核都只改字节的位置，不改算术 ⇒ 数值不变，
+这条门过了）。
+
+把屏障去掉（结果会错，只量时间）：
+
+| 形状 | cooperative | native+row | transposed+row |
+|---|---|---|---|
+| 1024 × 1024 | 8.0 | 10.6 | **4.6** |
+| 1024 × 3072 | 110.6 | 37.5 | **20.0** |
+| 3072 × 1024 | 104.2 | 25.4 | **12.7** |
+| 1024 × 4096 | 310.8 | 73.0 | **45.7（96 GB/s）** |
+
+⇒ **两个核各缺一半**：
+
+- **row 核能填满显存**（96 GB/s，7 倍），但**填不满是因为屏障**：
+  屏障把上一次 dispatch 的权重读**排干**了，下一次 dispatch 只能从空的
+  内存管线起步。换成 arena 范围的 buffer barrier 只从 365 µs 降到 323 µs
+  ⇒ **排干是驱动的屏障语义给的，不是范围给���**（`RMI_VULKAN_BARRIER=arena`）。
+- **cooperative 核不被屏障影响**（403 vs 404 µs）⇒ 它**自己就填不满**：
+  一次 dispatch 2048 个 workgroup 也不够把 DRAM 打满。
+
+⇒ ⇒ **想要 96 GB/s，两个条件缺一不可**：① 读要连续（transposed 布局，
+仓库里已经有了）；② 相邻 dispatch 的权重读要能重叠（**屏障不让**）。
+
+#### 事实五：仓库里已有的 transposed 布局在 decode 上**没有**收益（2026-12-16）
+
+`RMI_GPU_Q8_TRANSPOSED=1` 端到端跑 Qwen3-0.6B（64 token，greedy，F32 KV）：
+
+| 布局 | 生成速度 |
+|---|---|
+| native（默认） | 54.0 / 55.0 t/s |
+| transposed | 54.7 / 55.4 t/s |
+
+⇒ **没有差别**，与上面的表一致：开了 transposed 之后 decode 走的是
+`q8_matmul_transposed`（row 核），它比 cooperative 核**并行度低得多**
+（1024×4096 上 64 个 workgroup vs 2048 个）⇒ 连续读的好处被并行度的损失
+吃掉了。而 transposed 布局是**按 64 行分块**的，cooperative 核一个 warp
+读的是**一行**的 32 个块 ⇒ 两者的寻址方式不兼容 ⇒ **transposed 布局
+配不上 decode 现在用的核**。
+
+⇒ **教训**：transposed 布局是为 row/tiled 核设计的（它把 64 行放在一起），
+cooperative 核要的是「一行自己的块挨在一起」⇒ **那是 split 布局
+（数据 32 字节一块连续 + scale 单独一个数组）**，两者不是一回事。
+
+#### 事实六：四个"看起来该赢"的改法都**量过了，没测出收益**（2026-12-16）
+
+⚠️ **先说量法的散布**：同一份代码、同一张卡，**跑两遍能差 1.5–2 倍**
+（GPU 的时钟爬坡 + 一次提交里 dispatch 的条数都会影响）。
+⇒ 下面这张表里"没赢"的结论都是"**在跑间散布之内**"，
+只有**跨越散布**的差（事实四里那个 7 倍）才算数。
+
+| 试的东西 | 怎么试的 | 1024 × 4096 的结果 |
+|---|---|---|
+| **拆成多次 dispatch**（块与块之间不插屏障） | `q8_decode_shapes_chunked_dispatch`：把 4096 行拆成 16 块各 256 行，各绑各的权重区间，块之间不插屏障，最后插一次 | 两遍跑出来是 349.9 µs（不赢）和 337.4 µs（赢 2 倍，但同一遍里的 whole 是 640 µs）⇒ **在散布之内，定不了** |
+| **每个 workgroup 处理的列数**（`OUTPUT_ROWS` 2/4/8/16） | 改 `q8_matmul_cooperative_dp4a.comp` 的常量重编 SPIR-V | 宽形状全是 11-26 GB/s ⇒ 不赢。**顺带证伪了"并发权重流太多"这个猜想**；而且 **OUTPUT_ROWS > 8 在结构上就不可能**：归约的 8 条流每行要 8 个 lane，64 个 lane 只够 8 行 ⇒ rows=16 的结果里有 8 行是垃圾 |
+| **共享内存块的大小**（`CHUNK_BLOCKS` 8/16/32/64） | 同上，改常量重编 | 32（现状）与 64、16、8 的差别都在散布之内 ⇒ 不赢 ⇒ **共享内存挤占 L1 不是主因** |
+| **共享数组的步长 8 → 9**（消 4 路 bank 冲突，见下"修法 A"） | 同上，改常量重编 | 389.6 → 398.4 µs ⇒ 不赢 ⇒ **bank 冲突不是主因**（变体与现状逐位相同 ✓） |
+
+⇒ ⇒ **L1 的扇区浪费、共享内存的 bank 冲突、并发流数量、拆 dispatch**
+这四个候选机制**都不像是主因**。主因是**事实四**里那一条：**内存管线填不满**。
 
 #### 核里的机制（读 `shaders/glsl/q8_matmul_cooperative_dp4a.comp`）
 
@@ -5139,34 +5207,50 @@ uint packed = shift == 0u ? a : (a >> shift) | (b << (32u - shift));
 的**跨 lane 步长是 8 个 int** ⇒ 一个 warp 的 32 个 lane 只落在 8 个 bank 上 ⇒
 **4 路 bank 冲突**（每块约 26 次共享访问 × 4）。
 
-⇒ 两个候选机制（L1 的扇区浪费、共享内存的 bank 冲突）都指向**同一个核的同一个
-内层循环**，量级也相当（每 warp 每块各约 100 周期）。
+⇒ **上面这两个机制都不是主因**（事实六）⇒ 真正的机制是**事实四**：
+**一次 dispatch 的权重读填不满 DRAM，而屏障又不让相邻 dispatch 接着填。**
 
-#### 待做：两个修法，都要改 shader
+#### 待做：能赢的只有一条路，而且要两半一起做
 
-**修法 A（便宜，只改 shader，数值不变）：把共享数组的步长从 8 改成 9。**
-9 与 32 互质 ⇒ 32 个 lane 落在 32 个 bank 上，无冲突。共享内存多占 384 B，
-**取指的顺序与数值一个字都不改** ⇒ 逐位一致不受影响。改动约 6 行
-（`dots` 的写与读、`input_words` 的读与 staging 的落点）。
-**但收益不确定**：如果主导的是 L1 的扇区浪费，A 只能给 1.2–1.5×。
+**要的东西**：① 权重读连续（不要 34 字节块里那个 2 字节偏移）；
+② 相邻 dispatch 的权重读能重叠（不要被屏障排干）。
 
-**修法 B（大，host + shader，收益大）：把权重换成「数据与 scale 分开」的布局。**
-数据在前（每块 32 字节 ⇒ 16 字节对齐 ⇒ 一个 lane 两次 16 字节取），scale 单独
-一个数组（每块 4 字节字，低 2 字节是 F16 ⇒ 一次对齐取）。取指令从 17 次降到
-3 次/块，扇区利用率从 8 倍浪费变成不浪费。代价：**每个块 34 → 36 字节（+5.9%）**
-的显存与带宽，以及**所有读 Q8_0 权重的 shader 都要改**
-（`q8_matmul_grouped{,_dp4a}.comp`、`q8_matmul_cooperative_dp4a.comp`、
-`q8_matmul_tiled_dp4a*.comp`、`q8_matmul_transposed.comp`、MoE 的
-`q8_expert_*`），外加 **push constant 要多带 scale 数组的偏移**（每 slot 一项）。
+- **①的现成答案**：仓库里的 **split 布局**（数据 32 字节一块连续 + scale
+  单独一个数组）—— 与 transposed 布局**不是一回事**（transposed 按 64 行分块，
+  cooperative 核用不上；split 按行分块，cooperative 核正好用得上）。
+  **host 那一半已经写好了**（2026-12-14）：`src/vulkan/ops.rs::split_q8_0_blocks`
+  把 GGUF 的 34 字节块重排成「32 字节数据 + 4 字节 scale 字」的分裂布局，
+  `q8_0_split_layout_keeps_every_byte` 证明**每一个字节都还在**。
+  **shader 那一半要 SPIR-V 重编**：cooperative 核的寻址要改（数据 8 个字
+  一块连续取 ⇒ 一次取就是 4 个字节，不用移位；scale 从另一个数组取），
+  并且 **prefill 用的 tiled 核也要一份 split 版**（`q8_matmul_tiled_dp4a*.comp`
+  读的是同一份权重，不能一个布局两个核）。
+  ⚠️ **但别把 4 倍的期望全押在它身上**：按地址推，native 布局下每个 lane 的
+  32 字节 payload 也只碰 1–2 个扇区、而且那 8 次取是**连续**的 ⇒ **DRAM 流量
+  本来就是 1 倍** ⇒ split 布局改的是**取指令的条数**（17 → 9）和**移位**，
+  它省的是 L1 的扇区吞吐，不是 8 倍的 DRAM 流量 ⇒ **量到的 15–30 % 比 4 倍
+  靠谱**。真正把 92 GB/s 和 12 GB/s 拉开的那 8 倍，**在 DRAM 流量之外**
+  （L2 装不下时的重取 + 延迟），还没定位。
+- **②没有现成答案**：屏障排干是驱动的语义（`membar` 等的是**所有**在飞的
+  内存操作，包括没人要的权重读）。可试的两条：
+  ① **权重预取**：插一个**只读权重**的 dispatch，放在 matmul **之前**、
+    **不插屏障** ⇒ 它的权重读可以在别的算子（attention、norm）算的时候
+    在飞，等 matmul 真正要读时权重已经在 L2 里 ⇒ matmul 变成 L2 命中。
+    **代价**：一个新的 "touch" shader；**而且 L2 装不装得下是临界**
+    （QKV 的权重 4.19 MB，3060 Ti 的 L2 约 4 MB ⇒ 临界；Gate/Up 的
+    3.3 MB ⇒ 装得下）；预取读会**把 KV cache 挤出去**（L2 是共享的）⇒
+    要量 KV 命中率有没有掉。
+  ② **把相邻的独立投影合并成一次 dispatch**（Q/K/V 已经合并了，
+    Gate/Up 也合并了 ⇒ 这条在 Qwen3 上已经用完）。
 
-**host 那一半已经写好了（2026-12-14）**：`src/vulkan/ops.rs::split_q8_0_blocks`
-把 GGUF 的 34 字节块重排成「32 字节数据 + 4 字节 scale 字」的分裂布局，
-`q8_0_split_layout_keeps_every_byte` 证明**每一个字节都还在**（数据 16 字节对齐）。
-**shader 那一半要 SPIR-V 重编** ⇒ 需要仓库锁定的 glslang（Ubuntu 24.04 / 15.1.0）
-或等价的机器（192.168.0.193 上的 16.2.0 已验过与 15.1.0 字节相同）。
+⇒ **⇒ 下一步**：先量 ①（split 布局 + 一个新的 cooperative 核）在**没有屏障**
+的微基准上能不能到 96 GB/s；能，再想 ② 的办法；不能，说明 ① 也白做，
+这条就得从头想。
 
-**⇒ 下一步的顺序**：先做 A（6 行，重编一次就能量）⇒ 若不够再做 B。
-A 与 B 的顺序也可以反过来，但 A 便宜得多，值得先试。
+**⇒ 测的时候要注意**：一次提交里的 dispatch 条数会改结果（GPU 时钟爬坡），
+⇒ **每个变体都要和现状在同一遍里比**，且**至少跑三遍**取中位数。
+上面两个探针（`q8_decode_shapes_layouts_and_kernels`、
+`q8_decode_shapes_chunked_dispatch`）已经按同遍对比写好了。
 
 #### 顺带记下
 
@@ -5176,9 +5260,14 @@ A 与 B 的顺序也可以反过来，但 A 便宜得多，值得先试。
   得先修核。
 - **换 F16 权重**（设备上存 F16，用连续对齐的 F16 核）是另一个方向：内存 ×2，
   数值不再是 CPU 的整数点积（**逐位一致会丢**），属于取舍不是纯性能改动。
+  **但别拿仓库现在的 F16 核当带宽参照**：`vulkan_f16_projection_kernels_on_the_decode_shapes`
+  量到的 F16 row 核在这些形状上是 **4–8 GB/s**（比 Q8_0 的 cooperative 核还
+  低一个量级）—— 它也是一行一列地读权重，同样散 ⇒ **它说明的是"F16 这条路
+  现在也慢"，不是"内存能做多快"**。
 
 **关联**：`shaders/glsl/q8_matmul_cooperative_dp4a.comp`、
 `shaders/glsl/q8_matmul_grouped{,_dp4a}.comp`、
 `shaders/glsl/q8_matmul_tiled_dp4a.comp`、`src/vulkan/ops.rs`
 （`split_q8_0_blocks`、`vulkan_q8_projection_kernels_on_the_decode_shapes`、
-`vulkan_f16_projection_kernels_on_the_decode_shapes`）。
+`vulkan_f16_projection_kernels_on_the_decode_shapes`、
+`q8_decode_shapes_layouts_and_kernels`、`q8_decode_shapes_chunked_dispatch`）。
