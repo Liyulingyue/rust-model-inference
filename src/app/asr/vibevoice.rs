@@ -10,7 +10,7 @@ use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
 use crate::format::ggufrs::ComponentRole;
 use crate::models::vibevoice_asr::generate::{
-    transcribe_streaming, TranscribeOptions, VibeVoiceAsrModel,
+    transcribe_offline, transcribe_streaming, TranscribeOptions, VibeVoiceAsrModel,
 };
 
 /// Run the VibeVoice ASR streaming pipeline.
@@ -53,14 +53,22 @@ pub fn run_vibevoice_asr_cli(options: &crate::app::cli::CliOptions) -> Result<()
         Arc::clone(&pool),
         Arc::clone(&tokenizer),
     )?;
-    eprintln!(
-        "VibeVoice ASR: sr={} frame={}ms chunk={}+{} frames, window={}",
-        model.config.sample_rate,
-        model.config.compress_ratio * 1000 / model.config.sample_rate,
-        model.config.chunk_frames,
-        model.config.lookahead_frames,
-        model.config.window_samples(),
-    );
+    if model.config.is_streaming() {
+        eprintln!(
+            "VibeVoice ASR: sr={} frame={}ms chunk={}+{} frames, window={}",
+            model.config.sample_rate,
+            model.config.compress_ratio * 1000 / model.config.sample_rate,
+            model.config.chunk_frames,
+            model.config.lookahead_frames,
+            model.config.window_samples(),
+        );
+    } else {
+        eprintln!(
+            "VibeVoice ASR: sr={} frame={}ms, offline checkpoint (one pass per utterance)",
+            model.config.sample_rate,
+            model.config.compress_ratio * 1000 / model.config.sample_rate,
+        );
+    }
 
     let wav_bytes = std::fs::read(audio_path)
         .map_err(|error| format!("Failed to read {}: {error}", audio_path.display()))?;
@@ -86,10 +94,13 @@ pub fn run_vibevoice_asr_cli(options: &crate::app::cli::CliOptions) -> Result<()
         decoded.channels,
         decoded.sample_rate
     );
+    let default_max_tokens = if model.config.is_streaming() {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_PER_CHUNK
+    } else {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_OFFLINE
+    };
     let transcribe_options = TranscribeOptions {
-        max_new_tokens_per_chunk: options
-            .max_tokens
-            .unwrap_or(crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_PER_CHUNK),
+        max_new_tokens_per_chunk: options.max_tokens.unwrap_or(default_max_tokens),
         context_info: options.prompt.clone(),
         deterministic_latents: std::env::var_os("VIBEVOICE_ASR_DETERMINISTIC").is_some(),
         seed: options.seed.map(|seed| u64::try_from(seed).unwrap_or(0)),
@@ -98,16 +109,28 @@ pub fn run_vibevoice_asr_cli(options: &crate::app::cli::CliOptions) -> Result<()
     let mut chunks: Vec<String> = Vec::new();
     let duration = f64::from(mono.len() as u32) / f64::from(decoded.sample_rate);
     let transcript_start = Instant::now();
-    let transcript = transcribe_streaming(
-        &model,
-        &mono,
-        decoded.sample_rate as usize,
-        &transcribe_options,
-        |index, total, text| {
-            chunks.push(text.to_string());
-            eprintln!("[{index}/{total}] {text}", index = index + 1);
-        },
-    )?;
+    let transcript = if model.config.is_streaming() {
+        transcribe_streaming(
+            &model,
+            &mono,
+            decoded.sample_rate as usize,
+            &transcribe_options,
+            |index, total, text| {
+                chunks.push(text.to_string());
+                eprintln!("[{index}/{total}] {text}", index = index + 1);
+            },
+        )?
+    } else {
+        let text = transcribe_offline(
+            &model,
+            &mono,
+            decoded.sample_rate as usize,
+            &transcribe_options,
+        )?;
+        chunks.push(text.clone());
+        eprintln!("[1/1] {text}");
+        text
+    };
     eprintln!(
         "VibeVoice ASR: {:.2}s audio, {} chunks in {:.2}s (transcribe {:.2}s, RTF {:.3})",
         duration,

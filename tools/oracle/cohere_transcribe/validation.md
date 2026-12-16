@@ -8,11 +8,22 @@ Vulkan projection path has now run on a real device (the local NVIDIA GPUs) and
 reproduces the CPU text exactly. After the weight-upload rework described
 below, the device path costs 5.14 s on the cold CLI run against 3.93 s on
 the CPU, and it wins in steady state (2.3 s against 3.5 s per HTTP request);
-strict Vulkan is rejected because the model has no complete device path. The
+strict Vulkan offloads the shared projections (the rest of the graph stays on
+the CPU) and reports the partial path. The
 2.0-nano checkpoint is covered as a second profile (55/56 on its own sample
 matrix, 2.8× faster on CPU). The word timestamps are implemented and
 reproduce the released word times exactly; the Q4_1 / Q5_K / Q6_K tiers are
-still open — see TODO-100.
+still open — see TODO-100. `--compute auto` no longer picks the device for a
+one-shot CLI run: the device path has to transpose the weights on the host
+and copy them over before the first token, which costs more than the run
+itself (3.10–3.29 s against 2.30–2.50 s on the CPU, 16 threads, fixed
+sample), so the one-shot request falls back to the CPU and prints
+`compute requested=Auto backend=Cpu reason=device_setup_costs_more_than_the_run`.
+A resident server keeps the device, which is faster in the steady state. The CPU encoder was parallelised and its
+subsampling convolutions rewritten (2026-12-15): the fixed sample transcribes
+in 2.23–2.68 s for the 2.0 profile and 0.68–0.91 s for the nano profile at 16
+threads, against 3.37–3.93 s and 1.21–1.67 s before. The transcripts and the
+word times are unchanged bit for bit.
 
 ## Fixed assets
 
@@ -57,7 +68,7 @@ The device rows were measured on a second host, see
 | Q4_0 | same CLI, `...-q4_0.gguf` | JSON | 35/35 exact; HTTP 200 exact |
 | Q4_K | same CLI, `...-q4_k.gguf` | JSON | 35/35 exact; HTTP 200 exact |
 | Auto | `--compute auto` | not run | CPU fallback, `reason=build_without_vulkan`; 35/35 exact |
-| strict Vulkan | `--compute vulkan` | not run | rc=2 without the `vulkan` feature; a Vulkan build is rejected because only shared projections are device-capable |
+| strict Vulkan | `--compute vulkan` | runs | the shared projections go to the device and the text matches the CPU byte for byte (en/ko/zh spot check); the one-shot run is slower than the CPU (4.07 s against 2.25–2.29 s) because the weights have to be transposed on the host and copied over |
 
 Measured CLI/HTTP timings and peak RSS are in
 [`performance.json`](performance.json).
@@ -290,9 +301,11 @@ follows that layout, and the released times come out of it.
 - A complete Vulkan path. The shared projections run on the device (see
   [Re-verification on a Linux host](#re-verification-on-a-linux-host-2-nvidia-l20)),
   but the mel front end, the convolutions, the bidirectional masked attention
-  and the greedy loop stay on the CPU, so strict Vulkan is rejected by design
-  and Auto's first request is slower than the CPU on this model, even though
-  the steady state is faster.
+  and the greedy loop stay on the CPU, so `--compute vulkan` reports a partial
+  path. The device path is slower than the CPU for a one-shot request (the
+  host-side transpose and the copy cost more than the run), which is why
+  `--compute auto` keeps a one-shot CLI run on the CPU; the steady state of a
+  resident server is faster on the device.
 - The Q4_1, Q5_K and Q6_K tiers: the shared quantizer supports them, the
   converter's `--outtype` list does not.
 - The original safetensors directory as a direct runtime input; the GGUF is

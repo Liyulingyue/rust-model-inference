@@ -5,6 +5,7 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod element_recognition;
 mod encoding;
 mod flung;
 mod forecast;
@@ -109,12 +110,18 @@ enum Backend {
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    PaddleOcrVl(Arc<crate::models::paddleocr_vl::Model>),
     UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
+    /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
+    /// carrying the `vibevoice_asr` projector. The streaming checkpoint
+    /// transcribes chunk by chunk and the offline one in a single pass; the
+    /// mmproj metadata says which.
+    VibeVoice(VibeVoiceBackend),
     CohereAsr(CohereAsrBackend),
     AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
     Tts(TtsBackend),
@@ -150,11 +157,13 @@ impl Backend {
             Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
+            Self::PaddleOcrVl(_) => "paddleocr_vl",
             Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
+            Self::VibeVoice(_) => "vibevoice",
             Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
             Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
@@ -343,10 +352,28 @@ unsafe impl Sync for TextBackend {}
 struct EmbeddingBackend {
     source: Arc<dyn TensorSource>,
     mmproj_path: Option<PathBuf>,
+    /// The thread count the embedding models run with. The server resolves
+    /// `--threads` once at startup and hands it to every request: a model
+    /// that clamps the count it is given (`ComputePool::new(n.max(1))`) would
+    /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
+    /// ones that clamp.
+    n_threads: usize,
 }
 
 struct AsrBackend {
     runtime: Arc<AsrRuntime>,
+}
+
+/// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
+/// carries the `vibevoice_asr` projector. The model is kept resident and the
+/// requests borrow it, so the weights are uploaded once.
+struct VibeVoiceBackend {
+    model: Arc<crate::models::vibevoice_asr::generate::VibeVoiceAsrModel>,
+    options: crate::models::vibevoice_asr::generate::TranscribeOptions,
+    /// The streaming checkpoint transcribes chunk by chunk; the offline one
+    /// makes a single pass over the utterance. The mmproj metadata says
+    /// which, so the backend does not have to be told.
+    streaming: bool,
 }
 
 struct HySimulMtBackend {
@@ -571,6 +598,12 @@ async fn embeddings(
     let has_media = req.audio.is_some() || req.image.is_some() || req.video.is_some();
     if has_media {
         let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
+        // EmbeddingGemma-2 keeps its text, vision and audio towers in one
+        // GGUF, so a media request needs no mmproj: it goes straight to the
+        // model's own vision or audio tower. The CLI has had that branch
+        // since the model was adapted; the server did not, so every media
+        // request was refused with "requires --mmproj".
+        let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
         if bge_visual && (req.audio.is_some() || req.video.is_some()) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -580,8 +613,17 @@ async fn embeddings(
             )
                 .into_response();
         }
+        if eg2 && req.video.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "EmbeddingGemma video embedding is not implemented".into(),
+                }),
+            )
+                .into_response();
+        }
         let mmproj_path = backend.mmproj_path.clone();
-        if !bge_visual && mmproj_path.is_none() {
+        if !bge_visual && !eg2 && mmproj_path.is_none() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -618,6 +660,7 @@ async fn embeddings(
         };
         let prompt = req.prompt.unwrap_or_default();
         let source = backend.source.clone();
+        let n_threads = backend.n_threads;
         let result = match compute_task(state.compute, move || {
             let temp_path = std::env::temp_dir().join(format!(
                 "rmi-media-{}.{}",
@@ -647,7 +690,15 @@ async fn embeddings(
             } else {
                 None
             };
-            let result = if bge_visual {
+            let result = if eg2 {
+                crate::models::embeddinggemma2::compute_media_embedding(
+                    source.clone(),
+                    image_path,
+                    audio_path,
+                    &prompt,
+                    n_threads,
+                )
+            } else if bge_visual {
                 crate::models::bge_vl::compute_embedding(source.as_ref(), &prompt, image_path, 0)
             } else {
                 crate::app::run_omni_embedding(
@@ -722,10 +773,11 @@ async fn embeddings(
         }
     };
     let source = backend.source.clone();
+    let backend_n_threads = backend.n_threads;
     let result = match compute_task(state.compute, move || {
         let mut data = Vec::with_capacity(inputs.len());
         for (index, prompt) in inputs.iter().enumerate() {
-            let embedding = compute_embedding(source.as_ref(), prompt, 0)?;
+            let embedding = compute_embedding(source.as_ref(), prompt, backend_n_threads)?;
             data.push(EmbeddingObject {
                 object: "embedding".to_string(),
                 embedding,
@@ -1276,6 +1328,67 @@ async fn do_transcribe(
                     .into_response(),
             }
         }
+        Backend::VibeVoice(backend) => {
+            let model = backend.model.clone();
+            let mut transcribe_options = backend.options.clone();
+            // The request's `prompt` is the hotwords line, the same field the
+            // CLI's `--prompt` fills.
+            if let Some(prompt) = prompt.filter(|value| !value.trim().is_empty()) {
+                transcribe_options.context_info = Some(prompt);
+            }
+            let streaming = backend.streaming;
+            let result = compute_task(state.compute, move || {
+                let decoded = crate::ops::audio::frontend::decode_pcm16_wav_any(&wav)
+                    .map_err(|error| format!("VibeVoice WAV: {error:?}"))?;
+                let mono: Vec<f32> = if decoded.channels == 1 {
+                    decoded.samples
+                } else {
+                    decoded
+                        .samples
+                        .chunks_exact(decoded.channels as usize)
+                        .map(|frame| {
+                            frame.iter().map(|&sample| f64::from(sample)).sum::<f64>()
+                                / frame.len() as f64
+                        })
+                        .map(|value| value as f32)
+                        .collect()
+                };
+                if streaming {
+                    crate::models::vibevoice_asr::generate::transcribe_streaming(
+                        &model,
+                        &mono,
+                        decoded.sample_rate as usize,
+                        &transcribe_options,
+                        |_, _, _| {},
+                    )
+                } else {
+                    crate::models::vibevoice_asr::generate::transcribe_offline(
+                        &model,
+                        &mono,
+                        decoded.sample_rate as usize,
+                        &transcribe_options,
+                    )
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(text)) => {
+                    (StatusCode::OK, Json(TranscriptionResponse { text })).into_response()
+                }
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("vibevoice worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         _ => (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -1672,6 +1785,16 @@ fn build_backend(
         if is_audio8_gguf(&options.model) {
             return Ok(Arc::new(Backend::Audio8(build_audio8(options)?)));
         }
+        // The VibeVoice frontend is a `clip` mmproj with its own projector
+        // type, so the mmproj is what identifies it.
+        if options
+            .mmproj
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .is_some_and(is_vibevoice_mmproj)
+        {
+            return Ok(Arc::new(Backend::VibeVoice(build_vibevoice(options)?)));
+        }
         return Ok(Arc::new(Backend::Asr(build_asr(options)?)));
     }
     if options.embedding {
@@ -1686,6 +1809,12 @@ fn build_backend(
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
+            n_threads: crate::app::resolve_thread_count(
+                options.threads,
+                std::thread::available_parallelism()
+                    .map(|value| value.get())
+                    .unwrap_or(4),
+            ),
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries
@@ -2504,6 +2633,63 @@ fn build_cohere_asr(options: &CliOptions) -> Result<CohereAsrBackend, String> {
     })
 }
 
+fn is_vibevoice_mmproj(path: &std::path::Path) -> bool {
+    let Ok(source) = crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj) else {
+        return false;
+    };
+    crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(source.as_ref())
+}
+
+/// Build the VibeVoice ASR backend and keep it resident.
+///
+/// The weights are uploaded once and the requests borrow the model, so the
+/// backend holds it behind an `Arc`.
+fn build_vibevoice(options: &CliOptions) -> Result<VibeVoiceBackend, String> {
+    let mmproj_path = options
+        .mmproj
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or("VibeVoice ASR requires --mmproj".to_string())?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
+        llm_source.metadata(key).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(resolve_thread_count(
+        options.threads,
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1),
+    )));
+    let mmproj_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(mmproj_path, ComponentRole::Mmproj));
+    let model = crate::models::vibevoice_asr::generate::VibeVoiceAsrModel::from_sources(
+        llm_source,
+        mmproj_source,
+        pool,
+        tokenizer,
+    )?;
+    let streaming = model.config.is_streaming();
+    // The two checkpoints get different decode caps: the streaming one
+    // decodes a chunk at a time and the offline one the whole utterance.
+    let default_max_tokens = if streaming {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_PER_CHUNK
+    } else {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_OFFLINE
+    };
+    let transcribe_options = crate::models::vibevoice_asr::generate::TranscribeOptions {
+        max_new_tokens_per_chunk: options.max_tokens.unwrap_or(default_max_tokens),
+        context_info: options.prompt.clone(),
+        deterministic_latents: std::env::var_os("VIBEVOICE_ASR_DETERMINISTIC").is_some(),
+        seed: options.seed.map(|seed| u64::try_from(seed).unwrap_or(0)),
+    };
+    Ok(VibeVoiceBackend {
+        model: Arc::new(model),
+        options: transcribe_options,
+        streaming,
+    })
+}
+
 fn build_tts(options: &CliOptions) -> Result<TtsBackend, String> {
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
@@ -2569,6 +2755,9 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
+        println!(
+            "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
+        );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
@@ -2630,10 +2819,22 @@ pub fn run_server() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let ming_directory =
+        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if ming_directory {
+        None
+    } else {
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
+    };
+    let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
+        || source
+            .as_deref()
+            .is_some_and(crate::models::paddleocr_vl::matches_source);
+    let source = source.filter(|_| element_invocation || !options.image_upscale);
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts {
+    if options.tts && !element_invocation {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2647,13 +2848,6 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let ming_directory =
-        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if options.image_upscale || ming_directory {
-        None
-    } else {
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
-    };
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let iris_invocation = source
         .as_deref()
@@ -2673,7 +2867,9 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if iris_invocation {
+        let validation = if element_invocation {
+            crate::app::element_recognition::validate_options(&options)
+        } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
@@ -2701,20 +2897,25 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
-    let _compute_scope = configure_gpu(&options).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
+    // Element recognition owns its compute policy and pools.
+    let _compute_scope = (!element_invocation).then(|| {
+        let scope = configure_gpu(&options).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+        let available = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1);
+        crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
+            options.threads,
+            available,
+        ));
+        scope
     });
-    // The forecaster's CPU projections run on the rayon global pool, so
-    // the requested thread count has to reach it.
-    let available = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1);
-    crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
-        options.threads,
-        available,
-    ));
-    let backend = if let Some(defaults) = ming_defaults {
+    let backend = if element_invocation {
+        crate::app::element_recognition::load(&options, source)
+            .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else {
@@ -2734,7 +2935,10 @@ pub fn run_server() {
         );
         std::process::exit(2);
     }
-    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    let model_name = if matches!(
+        backend.as_ref(),
+        Backend::MingImage(_) | Backend::PaddleOcrVl(_)
+    ) && options.model.is_dir()
     {
         options.model.file_name()
     } else {
@@ -2823,6 +3027,7 @@ pub fn run_server() {
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
             post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -2831,17 +3036,19 @@ pub fn run_server() {
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
-        Backend::Asr(_) | Backend::Audio8(_) | Backend::CohereAsr(_) | Backend::HySimulMt(_) => {
-            router
-                .route(
-                    "/v1/audio/transcriptions",
-                    post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-                )
-                .route(
-                    "/v1/audio/transcriptions_json",
-                    post(transcriptions_json).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-                )
-        }
+        Backend::Asr(_)
+        | Backend::Audio8(_)
+        | Backend::CohereAsr(_)
+        | Backend::HySimulMt(_)
+        | Backend::VibeVoice(_) => router
+            .route(
+                "/v1/audio/transcriptions",
+                post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            )
+            .route(
+                "/v1/audio/transcriptions_json",
+                post(transcriptions_json).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            ),
         Backend::Tts(_) => router.route("/v1/audio/speech", post(speech)),
         Backend::TagSpeech(_) => router.route("/v1/audio/speech", post(speech_output::handle)),
         Backend::ArkTts(_) => router.route(
@@ -2977,6 +3184,58 @@ mod tests {
         let _scope = configure_gpu(&options).unwrap();
 
         assert!(crate::ops::float::gpu_requested());
+    }
+
+    /// The VibeVoice frontend is identified by the mmproj's projector type,
+    /// not by the LLM's architecture: the LLM is a plain `qwen2` decoder, and
+    /// the server has to tell a VibeVoice mmproj from a Qwen3-VL one.
+    #[test]
+    fn the_vibevoice_frontend_is_identified_by_its_projector() {
+        use crate::core::tensor::{TensorInfo, TensorSource};
+        use crate::MetaValue;
+        use std::collections::HashMap;
+
+        struct Source {
+            metadata: HashMap<String, MetaValue>,
+        }
+
+        impl TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                self.metadata.get(key)
+            }
+            fn tensor_info(&self, _name: &str) -> Option<&TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _name: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        fn source_with(projector: &str) -> Source {
+            Source {
+                metadata: HashMap::from([
+                    (
+                        "general.architecture".into(),
+                        MetaValue::String("clip".into()),
+                    ),
+                    ("clip.has_vision_encoder".into(), MetaValue::Bool(false)),
+                    ("clip.has_audio_encoder".into(), MetaValue::Bool(true)),
+                    ("clip.has_gen_audio_encoder".into(), MetaValue::Bool(false)),
+                    (
+                        "clip.audio.projector_type".into(),
+                        MetaValue::String(projector.into()),
+                    ),
+                ]),
+            }
+        }
+
+        assert!(crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(
+            &source_with("vibevoice_asr")
+        ));
+        // Another audio projector in the same `clip` container is not ours.
+        assert!(!crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(
+            &source_with("qwen2vl")
+        ));
     }
 }
 

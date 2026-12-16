@@ -191,6 +191,11 @@ def add_tokenizer_metadata(gguf: GgufWriter, model_dir: Path, llm_cfg: dict) -> 
     added = json.loads((model_dir / "added_tokens.json").read_text(encoding="utf-8"))
     tok_cfg = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
     merges = (model_dir / "merges.txt").read_text(encoding="utf-8").splitlines()
+    # Some checkpoints ship the `merges.txt` with the `#version: 0.2` header
+    # (the 1.5B streaming one does). It is not a merge pair, and writing it
+    # into the GGUF would add a bogus merge rank.
+    if merges and merges[0].startswith("#version"):
+        merges = merges[1:]
 
     all_tokens: dict[int, str] = {int(tid): token for token, tid in vocab.items()}
     added_entries = [{"id": int(tid), "content": token} for token, tid in added.items()]
@@ -430,6 +435,10 @@ def export_mmproj(model_dir: Path, out_path: Path, shards: ShardedSafetensors, o
     gguf.add_meta("vibevoice.compress_ratio", cfg["speech_tok_compress_ratio"])
     gguf.add_meta("vibevoice.chunk_frames", preproc["chunk_frames"])
     gguf.add_meta("vibevoice.lookahead_frames", preproc["lookahead_frames"])
+    # The upstream processor normalizes the audio level only when the
+    # checkpoint's preprocessor_config.json asks for it. This converter only
+    # handles the streaming checkpoints, which all say `false`.
+    gguf.add_meta("vibevoice.normalize_audio", bool(preproc.get("normalize_audio", True)))
     gguf.add_meta("vibevoice.llm_hidden_size", n_embd)
     gguf.add_meta("vibevoice.acoustic.vae_dim", cfg["acoustic_vae_dim"])
     gguf.add_meta("vibevoice.semantic.vae_dim", cfg["semantic_vae_dim"])

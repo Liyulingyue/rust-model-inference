@@ -75,6 +75,7 @@ shader_names=(
     keepalive
     silu_mul
     add
+    sigmoid_scale_add
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
@@ -88,8 +89,11 @@ shader_names=(
     float_matmul_tiled
     float_matmul_small
     attention_online
+    attention_online_external
     attention_online_multi
     attention_online_wide
+    kv_append_external
+    paddleocr_vl_vision
     usvg_vision_attention
     usvg_vision_relative_bias
     usvg_vision_layout
@@ -212,6 +216,37 @@ check_hashes() {
     fi
 }
 
+# The workgroup memory a shader declares has to fit what Vulkan guarantees,
+# or the host has to gate the operator.
+#
+# A device that cannot hold a shader cannot create its pipeline, and the
+# operator pipelines are all created up front -- so a shader the device
+# cannot hold would take the **whole device path** down instead of the one
+# operator declining. Vulkan only guarantees 16 KiB of workgroup memory, so
+# a shader over that needs a gate.
+check_workgroup_memory() {
+    local shader="$1"
+    # The operators whose shader needs more than 16 KiB. Each one has a gate
+    # in `operator_workgroup_bytes` (src/vulkan/ops.rs), and the numbers
+    # there are pinned to the shader source by
+    # `the_gated_operators_shared_memory_matches_their_shaders`. The external
+    # KV kernel is not in the operator table -- it is added on demand -- so
+    # its gate is `online_external_shared_bytes` in the external KV path.
+    case "${shader##*/}" in
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv)
+            return 0
+            ;;
+    esac
+    local bytes
+    bytes=$(python3 "$root_dir/scripts/shader-workgroup-memory.py" "$shader" | cut -f1)
+    if ((bytes > 16384)); then
+        printf "%s: needs %s bytes of workgroup memory; Vulkan only guarantees 16384\n" \
+            "$shader" "$bytes" >&2
+        printf "  give the operator a gate (operator_workgroup_bytes in src/vulkan/ops.rs) or make the shader fit\n" >&2
+        return 1
+    fi
+}
+
 check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
@@ -254,6 +289,7 @@ case "${1:-check}" in
             rebuilt="$temp_dir/$name.spv"
             spirv-val --target-env vulkan1.1 "$checked_in"
             check_workgroup_limit "$checked_in"
+            check_workgroup_memory "$checked_in"
             if ! compile_shader_or_keep "$name" "$rebuilt" 2>"$temp_dir/$name.log"; then
                 cat "$temp_dir/$name.log" >&2
                 exit 1
