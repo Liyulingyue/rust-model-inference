@@ -13,7 +13,24 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import gguf
+
 from .compare import NAMES, check_mp4, measurements, records
+
+
+def check_bundle(path, case):
+    """Keep the measurement labels tied to the split actually passed to Rust."""
+    fields = gguf.GGUFReader(path).fields
+    expected = {
+        "general.architecture": "minimax_h3",
+        "minimax_h3.partition": case["variant"],
+        "minimax_h3.format": case["format"],
+        "split.no": 0,
+        "split.count": 27,
+    }
+    for key, value in expected.items():
+        if key not in fields or fields[key].contents() != value:
+            raise ValueError(f"expected {key}={value!r} in the first GGUF split")
 
 
 def inputs(oracle, case):
@@ -108,6 +125,7 @@ def http(command, env, log, request, path):
 
 def run(args):
     case = json.loads((args.oracle / "case.json").read_text())
+    check_bundle(args.model, case)
     request, files = inputs(args.oracle, case)
     args.out.mkdir(parents=True, exist_ok=False)
     trace = args.out / "trace.jsonl"

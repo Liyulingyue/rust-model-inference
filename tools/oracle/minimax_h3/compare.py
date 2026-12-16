@@ -161,6 +161,8 @@ def measurements(arrays, oracle, source=None):
         results[key] = compare(key, actual, expected)
         if source:
             loss = compare(key, expected, reference(source, key))
+            if key in ("ids", "tags") and not loss["ok"]:
+                raise ValueError(f"source and GGUF fixtures have different {key}")
             del loss["ok"]
             results[key]["storage_delta"] = loss
     return results

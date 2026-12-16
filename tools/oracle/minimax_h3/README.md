@@ -128,7 +128,7 @@ for backend in cpu auto vulkan; do
 done
 ```
 
-`exercise` 读取 `joint --end-to-end` 产生的 `case.json`，运行真实 CLI 或只监听本机的临时 HTTP 服务器。每次使用新目录，写入 `out.log`、`trace.jsonl`、各检查点、`clip.mp4` 和 `result.json`。HTTP 每次先验证模型名、尺寸、流式请求和本地路径四项错误，再只发送一次有效请求。混合参考需先运行 `"$PY" -m tools.oracle.minimax_h3.media --out "$CASE"` 补齐无损媒体。两个入口都可以用 `--source 目录` 另报源权重相对 GGUF 的误差。
+`exercise` 读取 `joint --end-to-end` 产生的 `case.json`，将其中的分区和精度与首片 GGUF 元数据核对，并检查架构、分片序号与总数。然后运行真实 CLI 或只监听本机的临时 HTTP 服务器。每次使用新目录，写入 `out.log`、`trace.jsonl`、各检查点、`clip.mp4` 和 `result.json`。HTTP 每次先验证模型名、尺寸、流式请求和本地路径四项错误，再只发送一次有效请求。混合参考需先运行 `"$PY" -m tools.oracle.minimax_h3.media --out "$CASE"` 补齐无损媒体。两个入口都可以用 `--source 目录` 另报源权重相对 GGUF 的误差。
 
 如需手动运行或复查已有的追踪，设置 `RMI_PARITY_TRACE` 为新的文件路径，`RMI_COMPUTE_TRACE=1`，`RMI_PARITY_FILTER=h3.ids,h3.text,h3.initial.video,h3.initial.audio,h3.positions,h3.tags,h3.refined,h3.latents.video,h3.latents.audio,h3.video.rgb,h3.audio.pcm`。执行 `"$PY" -m tools.oracle.minimax_h3.compare --trace "$TRACE" --oracle "$CASE" --mp4 "$MP4" --steps 2`，按样例设置 `--frames`、`--height` 和 `--width`。工具检查 MP4 两条流的帧数、尺寸、帧率、声道、采样率及音视频时长差，并解码 MP4 单列编解码损失。
 
@@ -153,4 +153,4 @@ done
 | 解码后、视频压缩前的 RGB 浮点值 | RMSE ≤ 0.02，值域 [0,1] |
 | AAC 编码前的立体声 | 相对 RMSE ≤ 0.03 |
 
-`--source <原始参数参考目录>` 单列存储精度造成的差异。它不参与同权重实现误差判定。RGB8、H.264、AAC、FP16 后验和量化均有舍入或损失。不要求文件、浮点量或媒体逐位相等。
+`--source <原始参数参考目录>` 单列存储精度造成的差异。两组参考的 token ID 和模态标签须相同。浮点存储误差不参与同权重实现误差判定。RGB8、H.264、AAC、FP16 后验和量化均有舍入或损失。不要求文件、浮点量或媒体逐位相等。

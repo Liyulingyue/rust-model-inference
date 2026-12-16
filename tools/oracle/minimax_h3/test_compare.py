@@ -5,6 +5,9 @@ from pathlib import Path
 
 import numpy as np
 
+from tools.converter.utils import gguf
+
+from . import exercise
 from .compare import NAMES, compare, measurements, records
 from .exercise import inputs
 
@@ -42,6 +45,35 @@ class ComparisonTest(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertGreater(result["storage_delta"]["rel_rmse"], 1.9)
             self.assertNotIn("ok", result["storage_delta"])
+
+    def test_mismatched_conditioning_cannot_be_counted_as_storage_loss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oracle = Path(directory)
+            source = oracle / "source"
+            source.mkdir()
+            for base, items in ((oracle, [32, 8251]), (source, [32, 100])):
+                (base / "tokens.json").write_text(json.dumps({"ids": items}))
+                np.asarray(items, dtype="<f4").tofile(base / "tags.f32")
+            for key in ("ids", "tags"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    measurements({key: np.asarray([32, 8251])}, oracle, source)
+
+    def test_request_label_matches_the_actual_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe.gguf"
+            writer = gguf.GgufWriter(path)
+            writer.add_meta("general.architecture", "minimax_h3")
+            writer.add_meta("minimax_h3.partition", "ref2va")
+            writer.add_meta("minimax_h3.format", "bf16")
+            writer.add_meta("split.no", gguf.MetaScalar(2, 0))
+            writer.add_meta("split.count", gguf.MetaScalar(2, 27))
+            writer.add_tensor("ref2va.probe", 0, (1,), bytes(4))
+            writer.write()
+            case = dict(variant="ref2va", format="bf16")
+            exercise.check_bundle(path, case)
+            for wrong in (dict(variant="fl2va"), dict(format="q8_0"), dict(format="source")):
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "minimax_h3"):
+                    exercise.check_bundle(path, {**case, **wrong})
 
     def test_fixture_uses_ordered_media_and_distinct_anchors(self):
         with tempfile.TemporaryDirectory() as directory:
