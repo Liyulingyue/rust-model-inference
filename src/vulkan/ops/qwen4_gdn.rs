@@ -629,6 +629,52 @@ mod tests {
             got.iter().all(|value| value.is_finite()),
             "the layer produced {got:?}"
         );
+        // Where the recurrent layer's time goes: the four projections
+        // against the convolution and the scan, and the two small
+        // projections against the one big one. The beta and the alpha have
+        // 32 outputs each, so their kernel runs a single workgroup and
+        // costs what a dispatch costs rather than what its bytes cost.
+        let rounds = 50;
+        let time = |label: &str, record: &mut dyn FnMut(&TokenCommands<'_>)| {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                let commands = TokenCommands::begin(context).unwrap();
+                record(&commands);
+                commands.submit_and_wait().unwrap();
+            }
+            eprintln!(
+                "qwen4 gdn {label}: {:.1} us",
+                start.elapsed().as_secs_f64() / rounds as f64 * 1e6
+            );
+        };
+        let bound = &runtime.layers[0];
+        time("whole", &mut |commands| {
+            runtime.record(commands, 0, rows).unwrap();
+        });
+        time("qkv", &mut |commands| {
+            runtime
+                .record_projection(
+                    commands,
+                    &bound.qkv,
+                    runtime.qkv,
+                    shape.conv_dim,
+                    shape.n_embd,
+                    rows,
+                )
+                .unwrap();
+        });
+        time("beta", &mut |commands| {
+            runtime
+                .record_projection(
+                    commands,
+                    &bound.beta,
+                    runtime.beta,
+                    shape.dt_rank,
+                    shape.n_embd,
+                    rows,
+                )
+                .unwrap();
+        });
     }
 
     /// The recurrent layer against the host's.
