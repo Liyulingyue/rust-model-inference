@@ -109,7 +109,13 @@ impl<'a> Network<'a> {
         self.residual.linears(&mut linears);
         self.local.linears(&mut linears);
         self.dit.linears(&mut linears);
-        let bindings = linears.iter().map(|linear| linear.binding()).collect();
+        // Prepared F16 batches round the activations to half. The shared
+        // weight-only binding keeps F32 inputs for both one and many rows,
+        // including the classifier-free guidance pair.
+        let bindings = linears
+            .iter()
+            .map(|linear| linear.weight_only_binding())
+            .collect();
         let exec = LinearExecutor::new(policy, bindings, PREFILL_ROWS, pool)
             .map_err(|error| format!("VoxCPM2 linear executor: {error}"))?;
         if policy == ComputePolicy::Vulkan && !exec.uses_vulkan() {
@@ -552,6 +558,39 @@ impl<'a> Dit<'a> {
     }
 }
 
+// The versioned converter changes only transformer projection storage.
+// Validate that contract independently of the kernels' dispatch decisions.
+fn check_storage(source: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<(), String> {
+    use crate::core::tensor::{require_tensor_meta, GGMLType, MetaValue};
+    let format = super::required_metadata(source, "voxcpm2.format")?;
+    let (file_type, projection) = match format {
+        "f32" => (0, GGMLType::F32),
+        "f16" => (1, GGMLType::F16),
+        "bf16" => (32, GGMLType::BF16),
+        "q8_0" => (7, GGMLType::Q8_0),
+        "q4_0" => (2, GGMLType::Q4_0),
+        "q4_1" => (3, GGMLType::Q4_1),
+        "q4_k" => (14, GGMLType::Q4K),
+        "q5_k" => (16, GGMLType::Q5K),
+        "q6_k" => (18, GGMLType::Q6K),
+        _ => return Err(format!("Unsupported voxcpm2.format: {format}")),
+    };
+    if !matches!(source.metadata("general.file_type"), Some(MetaValue::Uint32(t)) if *t == file_type)
+    {
+        return Err(format!(
+            "VoxCPM2 {format} requires general.file_type={file_type}"
+        ));
+    }
+    let expected = if dims.len() == 2 && (name.contains(".self_attn.") || name.contains(".mlp.")) {
+        projection
+    } else if format == "f32" {
+        GGMLType::F32
+    } else {
+        GGMLType::BF16
+    };
+    require_tensor_meta(source, name, dims, &[expected]).map(|_| ())
+}
+
 fn linear<'a>(
     source: &'a dyn TensorSource,
     name: &str,
@@ -561,8 +600,10 @@ fn linear<'a>(
 ) -> Result<Linear<'a>, String> {
     let weight = format!("{name}.weight");
     let bias = bias.then(|| format!("{name}.bias"));
-    // Keep activations F32 in the F16 and packed projections. The packed
-    // kernel decodes each weight row inside the existing CPU/device executor.
+    check_storage(source, &weight, &[input as u64, output as u64])?;
+    if let Some(name) = &bias {
+        check_storage(source, name, &[output as u64])?;
+    }
     let linear = Linear::from_source(source, &weight, bias.as_deref(), input, output)
         .map_err(|error| format!("VoxCPM2 {name}: {error}"))?;
     if linear
@@ -571,13 +612,11 @@ fn linear<'a>(
     {
         return Err(format!("Non-finite bias in VoxCPM2 {name}"));
     }
-    linear
-        .with_f32_activations()
-        .with_weight_only()
-        .map_err(|error| format!("VoxCPM2 {name}: {error}"))
+    Ok(linear)
 }
 
 fn load_values(source: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
+    check_storage(source, name, dims)?;
     let values = load_float_values(source, name, dims)?;
     if values.iter().any(|value| !value.is_finite()) {
         return Err(format!("Non-finite VoxCPM2 tensor {name}"));

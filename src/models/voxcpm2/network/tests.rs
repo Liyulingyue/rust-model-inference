@@ -46,7 +46,7 @@ fn longrope_uses_per_pair_factors_and_half_split_coordinates() {
 use crate::core::tensor::{GGMLType, MetaValue, TensorInfo};
 use std::collections::HashMap;
 
-struct ToyStack(HashMap<String, (TensorInfo, Vec<u8>)>);
+struct ToyStack(HashMap<String, (TensorInfo, Vec<u8>)>, MetaValue);
 
 impl ToyStack {
     fn new() -> Self {
@@ -91,7 +91,7 @@ impl ToyStack {
             }
         }
         add("decoder.norm.weight".into(), &[8], 0);
-        Self(tensors)
+        Self(tensors, MetaValue::String("f32".into()))
     }
 
     fn load(&self) -> Result<Stack<'_>, String> {
@@ -112,8 +112,15 @@ impl ToyStack {
 }
 
 impl TensorSource for ToyStack {
-    fn metadata(&self, _: &str) -> Option<&MetaValue> {
-        None
+    fn metadata(&self, key: &str) -> Option<&MetaValue> {
+        match key {
+            "voxcpm2.format" => Some(&self.1),
+            "general.file_type" if self.1.to_string_val() == Some("f16") => {
+                Some(&MetaValue::Uint32(1))
+            }
+            "general.file_type" => Some(&MetaValue::Uint32(0)),
+            _ => None,
+        }
     }
 
     fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
@@ -141,7 +148,10 @@ fn causal_chunking_and_decode_match_full_prefill_with_rope_and_gqa() {
     let stack = fixture.load().unwrap();
     let mut linears = Vec::new();
     stack.linears(&mut linears);
-    let bindings = linears.iter().map(|linear| linear.binding()).collect();
+    let bindings = linears
+        .iter()
+        .map(|linear| linear.weight_only_binding())
+        .collect();
     let mut executor = LinearExecutor::new(
         ComputePolicy::Cpu,
         bindings,
@@ -191,5 +201,43 @@ fn causal_chunking_and_decode_match_full_prefill_with_rope_and_gqa() {
             (*actual - *expected).abs() < 3.0e-6,
             "got {actual}, want {expected}"
         );
+    }
+}
+
+#[test]
+fn reject_mislabelled_storage_and_wrong_projection_dtype() {
+    let mut fixture = ToyStack::new();
+    fixture.1 = MetaValue::String("q4_k".into());
+    assert!(fixture.load().err().unwrap().contains("general.file_type"));
+    fixture.1 = MetaValue::String("iq1_s".into());
+    assert!(fixture.load().err().unwrap().contains("voxcpm2.format"));
+    fixture.1 = MetaValue::String("f32".into());
+    let name = "decoder.layers.0.self_attn.k_proj.weight";
+    fixture.0.get_mut(name).unwrap().0.ggml_type = GGMLType::BF16;
+    let error = fixture.load().err().unwrap();
+    assert!(error.contains(name) && error.contains("F32"));
+}
+
+#[test]
+fn f16_batched_projection_keeps_small_f32_input_changes() {
+    let name = "decoder.layers.0.self_attn.q_proj.weight";
+    let mut fixture = ToyStack::new();
+    fixture.1 = MetaValue::String("f16".into());
+    let (info, bytes) = fixture.0.get_mut(name).unwrap();
+    info.ggml_type = GGMLType::F16;
+    *bytes = 0x3c00_u16.to_le_bytes().repeat(64);
+    let linear = linear(&fixture, "decoder.layers.0.self_attn.q_proj", 8, 8, false).unwrap();
+    let mut exec = LinearExecutor::new(
+        ComputePolicy::Cpu,
+        vec![linear.weight_only_binding()],
+        2,
+        Arc::new(ComputePool::new(2)),
+    )
+    .unwrap();
+    let mut input = [1.0; 16];
+    input[8..].fill(1.0003);
+    let out = project(&linear, &mut exec, &input, 2).unwrap();
+    for (&actual, expected) in out.iter().zip(input) {
+        assert!((actual - expected * 8.0).abs() < 1.0e-5);
     }
 }

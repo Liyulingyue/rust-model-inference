@@ -120,14 +120,12 @@ impl Config {
             );
         }
         let rope = &lm.rope_scaling;
-        if !(1..=8192).contains(&config.max_length)
+        if config.max_length != 8192
             || lm.max_position_embeddings != 32768
             || rope.original_max_position_embeddings != 32768
             || rope.kind != "longrope"
-            || !lm.rope_theta.is_finite()
-            || lm.rope_theta <= 0.0
-            || !base.epsilon.is_finite()
-            || base.epsilon <= 0.0
+            || lm.rope_theta != 10000.0
+            || base.epsilon != 1.0e-5
             || [&rope.short_factor, &rope.long_factor]
                 .iter()
                 .any(|factors| {

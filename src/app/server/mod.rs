@@ -2764,6 +2764,7 @@ pub fn run_server() {
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("VoxCPM2: --model VoxCPM2-BF16.gguf --tts [--steps N] [--cfg-scale F] [--max-tokens N] [--seed U32] serves POST /v1/audio/speech with input, optional reference_audio_base64 and paired prompt_audio_base64/prompt_text, WAV or streaming PCM at 48 kHz");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
@@ -2925,7 +2926,7 @@ pub fn run_server() {
     let backend = if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
-        } else if voxcpm2 {
+    } else if voxcpm2 {
         let source = source.expect("VoxCPM2 source was just checked");
         speech::build_voxcpm2(&options, Arc::from(source))
             .map(|backend| Arc::new(Backend::VoxCpm2(backend)))

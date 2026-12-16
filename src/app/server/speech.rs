@@ -276,19 +276,8 @@ pub(super) async fn synthesize_voxcpm2(
     };
 
     let model = Arc::clone(&backend.model);
-    let headers = [
-        (
-            header::CONTENT_TYPE.as_str(),
-            if pcm { "audio/pcm" } else { "audio/wav" },
-        ),
-        ("x-audio-sample-rate", "48000"),
-        ("x-audio-channels", "1"),
-    ];
     if streaming {
-        use axum::{
-            body::{Body, Bytes},
-            Error,
-        };
+        use axum::{body::Bytes, Error};
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Error>>(2);
         let worker_tx = tx.clone();
         let worker = compute_task(state.compute, move || {
@@ -321,11 +310,7 @@ pub(super) async fn synthesize_voxcpm2(
                 .send(Err(Error::new(std::io::Error::other(failure))))
                 .await;
         });
-        return (
-            headers,
-            Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
-        )
-            .into_response();
+        return start_pcm_stream(rx).await;
     }
 
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,13 +324,37 @@ pub(super) async fn synthesize_voxcpm2(
     .await;
     guard.disarm();
     match result {
-        Ok(Ok(bytes)) => (headers, bytes).into_response(),
+        Ok(Ok(bytes)) => (voxcpm2_headers(pcm), bytes).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Speech worker failed: {e}"),
         ),
     }
+}
+
+fn voxcpm2_headers(pcm: bool) -> [(&'static str, &'static str); 3] {
+    [
+        ("content-type", if pcm { "audio/pcm" } else { "audio/wav" }),
+        ("x-audio-sample-rate", "48000"),
+        ("x-audio-channels", "1"),
+    ]
+}
+
+async fn start_pcm_stream(
+    mut rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, axum::Error>>,
+) -> Response {
+    use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+
+    // Keep the status mutable until prefill and the first decode succeed.
+    // Dropping this future also closes the worker's cancellation channel.
+    let first = match rx.recv().await {
+        Some(Ok(chunk)) => chunk,
+        Some(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        None => return error(StatusCode::INTERNAL_SERVER_ERROR, "No speech generated"),
+    };
+    let chunks = tokio_stream::once(Ok(first)).chain(ReceiverStream::new(rx));
+    (voxcpm2_headers(true), axum::body::Body::from_stream(chunks)).into_response()
 }
 
 fn speech_bytes(samples: &[f32], pcm: bool) -> Result<Vec<u8>, String> {
@@ -411,6 +420,67 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn voxcpm2_stream_reports_initial_failure_and_closes_on_disconnect() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Err(axum::Error::new(std::io::Error::other("prefill"))))
+            .await
+            .unwrap();
+        assert_eq!(
+            start_pcm_stream(rx).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(tx.is_closed());
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(vec![1, 2].into())).await.unwrap();
+        let response = start_pcm_stream(rx).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!tx.is_closed());
+        drop(response);
+        assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn voxcpm2_request_applies_overrides_and_requires_pcm_streams() {
+        let parse = |value| serde_json::from_value::<VoxCpm2Request>(value).unwrap();
+        let defaults = voxcpm2::Sampling {
+            seed: Some(17),
+            steps: 5,
+            ..Default::default()
+        };
+        let request = parse(serde_json::json!({
+            "input":"你好", "stream":true, "steps":7, "max_tokens":9, "cfg_scale":1.25,
+        }));
+        assert!(request.is_pcm().unwrap());
+        let speech = request.into_request(defaults).unwrap();
+        assert_eq!(speech.sampling.seed, Some(17));
+        assert_eq!(speech.sampling.steps, 7);
+        assert_eq!(speech.sampling.cfg, 1.25);
+        assert_eq!(speech.sampling.max_patches, 9);
+        let request = parse(serde_json::json!({"input":"Hi", "seed":0}));
+        assert!(!request.is_pcm().unwrap());
+        let speech = request.into_request(defaults).unwrap();
+        assert_eq!(speech.sampling.seed, Some(0));
+        assert_eq!(speech.sampling.steps, 5);
+        assert!(parse(serde_json::json!({
+            "input":"Hi", "stream":true, "response_format":"wav"
+        }))
+        .is_pcm()
+        .is_err());
+        for bad in [
+            serde_json::json!({"input":"Hi", "prompt_text":"unpaired"}),
+            serde_json::json!({"input":"Hi", "reference_audio_base64":"not wav"}),
+            serde_json::json!({"input":"Hi", "cfg_scale":0.0}),
+        ] {
+            assert!(parse(bad).into_request(defaults).is_err());
+        }
+        assert!(serde_json::from_value::<VoxCpm2Request>(serde_json::json!({
+            "input":"Hi", "temperature":0.5
+        }))
+        .is_err());
+    }
 
     #[test]
     fn woof_http_request_accepts_native_controls_and_rejects_unrelated_fields() {

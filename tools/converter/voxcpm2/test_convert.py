@@ -21,6 +21,7 @@ from tools.converter.utils.gguf import (
     read_gguf_directory,
     read_gguf_tensor_bytes,
 )
+from tools.converter.voxcpm2.contract import AUDIO_SPECIALS, BASE_SPECIALS, check_specials, check_tokenizer
 from tools.converter.voxcpm2.convert import (
     add_network_tensor,
     check_safetensors,
@@ -33,6 +34,30 @@ from tools.converter.utils.gguf import GgufWriter
 
 
 class TestVoxCPM2Converter(unittest.TestCase):
+    def test_tokenizer_reference_markers_are_not_the_prompt_aliases(self):
+        def entry(text):
+            return dict(content=text, special=True, normalized=False, lstrip=False, rstrip=False, single_word=False)
+
+        specials = BASE_SPECIALS | AUDIO_SPECIALS
+        decoder = {str(i): entry(token) for i, token in specials.items()}
+        config = {"added_tokens_decoder": decoder}
+        check_specials(config)
+        decoder["103"]["content"] = "<|ref_audio_start|>"
+        with self.assertRaisesRegex(ValueError, r"103.content"):
+            check_specials(config)
+        vocabulary = specials | {103: "<|ref_audio_start|>", 104: "<|ref_audio_end|>"}
+        tokenizer = {
+            "model": {"type": "BPE", "vocab": {vocabulary.get(i, str(i)): i for i in range(73440)}},
+            "added_tokens": [dict(id=i, **entry(token)) for i, token in BASE_SPECIALS.items()],
+        }
+        check_tokenizer(tokenizer)
+        tokenizer["added_tokens"][0]["normalized"] = True
+        with self.assertRaisesRegex(ValueError, "normalized"):
+            check_tokenizer(tokenizer)
+        tokenizer["model"]["vocab"]["<|ref_audio_start|>"] = 104
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            check_tokenizer(tokenizer)
+
     def test_checkpoint_inventory_checks_grouped_attention_and_transpose_channels(self):
         net = expected_network_tensors()
         self.assertEqual(len(net), 577)

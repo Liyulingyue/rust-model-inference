@@ -153,14 +153,6 @@ impl<'a> Stack<'a> {
         (0..self.blocks.len()).map(|_| Kv::default()).collect()
     }
 
-    pub(super) fn truncate_cache(&self, cache: &mut [Kv], tokens: usize) {
-        let len = tokens * self.shape.kv_width();
-        for layer in cache {
-            layer.k.truncate(len);
-            layer.v.truncate(len);
-        }
-    }
-
     /// Each local-encoder/DiT batch element attends only to its own rows.
     /// Causal stacks keep one request's append-only, token-major F32 KV.
     pub(super) fn forward(

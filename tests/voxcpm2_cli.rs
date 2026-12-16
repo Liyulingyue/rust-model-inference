@@ -121,3 +121,33 @@ fn speech_only_arch_does_not_fall_through_to_other_tasks() {
         "--ref-text requires --ref-audio",
     );
 }
+
+#[test]
+fn bad_budgets_and_conflicting_devices_never_load_weights() {
+    let fixture = Fixture::new();
+    for (args, expected) in [
+        (&["--max-tokens", "junk"][..], "--max-tokens"),
+        (&["--max-tokens", "0"], "--max-tokens"),
+        (&["--steps", "0"], "steps"),
+        (&["--seed", "-1"], "--seed"),
+        (&["--cfg-scale", "NaN"], "cfg_scale"),
+        (&["--threads", "bad"], "--threads"),
+        (&["--compute", "cpu", "--gpu"], "cannot be combined"),
+        (&["--kv-cache", "f16"], "--kv-cache"),
+        (&["--image-upscale"], "--image-upscale"),
+        (&["--mmproj", "other.gguf"], "--mmproj"),
+    ] {
+        let mut cli = vec!["--tts", "--prompt", "Hi", "--out", "unused.wav"];
+        cli.extend_from_slice(args);
+        fails_with(
+            run(env!("CARGO_BIN_EXE_rust-model-inference"), &fixture.0, &cli),
+            expected,
+        );
+        let mut server = vec!["--tts"];
+        server.extend_from_slice(args);
+        fails_with(
+            run(env!("CARGO_BIN_EXE_rust-model-server"), &fixture.0, &server),
+            expected,
+        );
+    }
+}

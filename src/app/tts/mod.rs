@@ -160,6 +160,14 @@ pub(crate) fn validate_voxcpm2_options(
     if !options.tts {
         return Err("VoxCPM2 requires --tts".into());
     }
+    if let Some(flag) = &options.invalid_budget_flag {
+        return Err(format!("VoxCPM2 {flag} requires a positive integer"));
+    }
+    if options.supplied_flags.iter().any(|f| f == "--threads")
+        && !(1..=256).contains(&options.threads)
+    {
+        return Err("VoxCPM2 --threads must be in 1..=256".into());
+    }
     for flag in &options.supplied_flags {
         let common = matches!(
             flag.as_str(),

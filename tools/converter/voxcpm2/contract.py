@@ -60,6 +60,23 @@ def check_config(config: object) -> None:
             raise ValueError(f"audio_vae_config.{key} must be {default!r}")
 
 
+# The checkpoint uses 103/104 as numeric reference delimiters, but its
+# tokenizer config assigns those slots two distinct (out-of-vocab) aliases.
+BASE_SPECIALS = {0: "<unk>", 1: "<s>", 2: "</s>", **{
+    i: f"<|{name}|>" for i, name in enumerate(
+        "im_end im_start tool_call execute_start execute_end fim_prefix fim_middle fim_suffix".split(), 73440)
+}}
+AUDIO_SPECIALS = {i: f"<|{name}|>" for i, name in enumerate(
+    ("audio_start audio_end audio_prompt_start audio_prompt_end background /background "
+     "characters /characters speaker_id /speaker_id span /span").split(), 101)
+}
+
+
+def _check_special(section: str, entry: object, content: str) -> None:
+    _check_fields(section, entry, content=content, special=True, lstrip=False, rstrip=False,
+                  normalized=False, single_word=False)
+
+
 def check_tokenizer(tokenizer: object) -> None:
     if not isinstance(tokenizer, dict) or not isinstance(tokenizer.get("model"), dict):
         raise ValueError("tokenizer.json must describe the VoxCPM2 BPE tokenizer")
@@ -69,16 +86,30 @@ def check_tokenizer(tokenizer: object) -> None:
         raise ValueError("tokenizer.json must contain the 73,440-entry VoxCPM2 BPE vocabulary")
     if any(type(token_id) is not int for token_id in vocab.values()) or set(vocab.values()) != set(range(73440)):
         raise ValueError("VoxCPM2 tokenizer vocabulary IDs must be contiguous")
-    _check_fields("tokenizer vocabulary", vocab, **{
-        "<unk>": 0, "<s>": 1, "</s>": 2, "<|audio_start|>": 101, "<|audio_end|>": 102,
-        "<|ref_audio_start|>": 103, "<|ref_audio_end|>": 104,
-    })
+    vocabulary = {**BASE_SPECIALS, **AUDIO_SPECIALS, 103: "<|ref_audio_start|>", 104: "<|ref_audio_end|>"}
+    _check_fields("tokenizer vocabulary", vocab, **{t: i for i, t in vocabulary.items() if i < 73440})
+    if tokenizer.get("padding") is not None or tokenizer.get("truncation") is not None:
+        raise ValueError("VoxCPM2 tokenizer cannot pad or truncate input")
     added_tokens = tokenizer.get("added_tokens")
-    if not isinstance(added_tokens, list) or any(
-        not isinstance(token, dict) or type(token.get("id")) is not int
-        or not 0 <= token["id"] < 73448 for token in added_tokens
-    ):
-        raise ValueError("VoxCPM2 added token IDs must fit the embedding table")
+    if not isinstance(added_tokens, list) or len(added_tokens) != len(BASE_SPECIALS):
+        raise ValueError("Unexpected VoxCPM2 added token count")
+    remaining = BASE_SPECIALS.copy()
+    for entry in added_tokens:
+        token_id = entry.get("id") if isinstance(entry, dict) else None
+        if type(token_id) is not int or token_id not in remaining:
+            raise ValueError(f"Unexpected VoxCPM2 added token ID {token_id}")
+        _check_special(f"added_tokens.{token_id}", entry, remaining.pop(token_id))
+
+
+def check_specials(config: object) -> None:
+    if not isinstance(config, dict) or not isinstance(config.get("added_tokens_decoder"), dict):
+        raise ValueError("VoxCPM2 requires tokenizer_config.json added_tokens_decoder")
+    entries = config["added_tokens_decoder"]
+    expected = BASE_SPECIALS | AUDIO_SPECIALS
+    if set(entries) != {str(i) for i in expected}:
+        raise ValueError("Unexpected VoxCPM2 added token IDs")
+    for index, content in expected.items():
+        _check_special(f"added_tokens_decoder.{index}", entries[str(index)], content)
 
 
 def expected_network_tensors() -> dict[str, Shape]:

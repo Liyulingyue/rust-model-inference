@@ -38,7 +38,7 @@ impl Default for Sampling {
     fn default() -> Self {
         Self {
             steps: 10,
-            max_patches: 2000,
+            max_patches: 4096,
             cfg: 2.0,
             seed: None,
         }
@@ -53,8 +53,8 @@ impl Sampling {
         if !(1..=4096).contains(&self.max_patches) {
             return Err("VoxCPM2 max_tokens (audio patches) must be in 1..=4096".into());
         }
-        if !self.cfg.is_finite() || !(0.0..=10.0).contains(&self.cfg) {
-            return Err("VoxCPM2 cfg_scale must be finite and in 0..=10".into());
+        if !self.cfg.is_finite() || !(0.1..=10.0).contains(&self.cfg) {
+            return Err("VoxCPM2 cfg_scale must be finite and in 0.1..=10".into());
         }
         Ok(())
     }
@@ -75,6 +75,7 @@ pub(crate) struct PreparedSpeech {
     reference: Vec<f32>,
     continuation: Vec<f32>,
     budget: usize,
+    retry_at: usize,
     sampling: Sampling,
 }
 
@@ -119,18 +120,19 @@ impl Model {
         }
         required_metadata(source.as_ref(), "voxcpm2.config.json")?;
         let tokenizer_json = required_metadata(source.as_ref(), "voxcpm2.tokenizer.json")?;
-        if source
-            .metadata("voxcpm2.converter_version")
-            .and_then(|v| v.to_u64())
-            != Some(1)
-        {
+        let tokenizer_config = required_metadata(source.as_ref(), "voxcpm2.tokenizer_config.json")?;
+        if !matches!(
+            source.metadata("voxcpm2.converter_version"),
+            Some(crate::core::tensor::MetaValue::Uint32(1))
+        ) {
             return Err("VoxCPM2 requires voxcpm2.converter_version=1".into());
         }
         let network: yoke::Yoke<Network<'static>, Arc<dyn TensorSource>> =
             yoke::Yoke::try_attach_to_cart(Arc::clone(&source), |source| {
                 Network::load(source, required_metadata(source, "voxcpm2.config.json")?)
             })?;
-        let tokenizer = text::Text::load(tokenizer_json, network.get().vocab_size())?;
+        let tokenizer =
+            text::Text::load(tokenizer_json, tokenizer_config, network.get().vocab_size())?;
         let pool = Arc::new(ComputePool::new(threads.max(1)));
         // Validate the requested device/weight bindings before a WAV or HTTP
         // response can start, including an explicit strict-device failure.
@@ -206,6 +208,9 @@ impl Model {
         } else {
             target_tokens.clone()
         };
+        if target_tokens.is_empty() {
+            return Err("VoxCPM2 input produced no text tokens".into());
+        }
         if target_tokens
             .iter()
             .chain(&tokens)
@@ -214,7 +219,8 @@ impl Model {
             return Err("VoxCPM2 input contains a tokenizer-only audio prompt alias".into());
         }
         tokens.push(text::AUDIO_START);
-        let budget = sampling.max_patches.min(target_tokens.len() * 6 + 10);
+        let retry_at = target_tokens.len() * 6;
+        let budget = sampling.max_patches.min(retry_at + 10);
         let prefix_len = tokens.len()
             + reference.len().div_ceil(INPUT_SAMPLES_PER_PATCH)
             + 2 * usize::from(!reference.is_empty())
@@ -227,6 +233,7 @@ impl Model {
             reference,
             continuation,
             budget,
+            retry_at,
             sampling,
         })
     }
@@ -238,19 +245,31 @@ impl Model {
     ) -> Result<(Vec<f32>, SpeechStats), String> {
         let mut latents = Vec::new();
         let mut context_patches = 0;
-        let stats = self.generate(request, &cancelled, |context, patch| {
-            if latents.is_empty() {
-                context_patches = context.len();
-                for &p in context.iter().rev() {
-                    latents.extend_from_slice(p);
+        // Match the public generator's bad-case guard. Only buffered audio
+        // can be discarded. Streaming commits to its first seed immediately.
+        let mut seed = request.sampling.seed.unwrap_or_else(rand::random);
+        let mut attempts = 0;
+        let stats = loop {
+            attempts += 1;
+            latents.clear();
+            let stats = self.generate(request, seed, &cancelled, |context, patch| {
+                if latents.is_empty() {
+                    context_patches = context.len();
+                    for &p in context.iter().rev() {
+                        latents.extend_from_slice(p);
+                    }
                 }
+                latents.extend_from_slice(patch);
+                Ok(true)
+            })?;
+            if cancelled() {
+                return Ok((Vec::new(), stats));
             }
-            latents.extend_from_slice(patch);
-            Ok(true)
-        })?;
-        if cancelled() {
-            return Ok((Vec::new(), stats));
-        }
+            if attempts == 3 || stats.patches < request.retry_at {
+                break stats;
+            }
+            seed = seed.wrapping_add(1);
+        };
         let mut samples = self.vae.decode(&self.pool, &latents)?;
         samples.drain(..context_patches * OUTPUT_SAMPLES_PER_PATCH);
         trace("voxcpm2.waveform", None, &[samples.len()], &samples);
@@ -266,7 +285,8 @@ impl Model {
         // The official streaming decoder starts cold, including in continuation mode.
         let mut decoder = DecodeState::default();
         let mut emit = emit;
-        self.generate(request, &cancelled, |_, patch| {
+        let seed = request.sampling.seed.unwrap_or_else(rand::random);
+        self.generate(request, seed, &cancelled, |_, patch| {
             let samples = self.vae.decode_chunk(&self.pool, patch, &mut decoder)?;
             Ok(emit(&samples))
         })
@@ -275,10 +295,10 @@ impl Model {
     fn generate(
         &self,
         request: &PreparedSpeech,
+        seed: u32,
         cancelled: impl Fn() -> bool,
         mut emit_patch: impl FnMut(&[&[f32]], &[f32]) -> Result<bool, String>,
     ) -> Result<SpeechStats, String> {
-        let seed = request.sampling.seed.unwrap_or_else(rand::random);
         let mut stats = SpeechStats { patches: 0, seed };
         if cancelled() {
             return Ok(stats);
@@ -433,9 +453,11 @@ pub(crate) fn audio_from_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
 
 fn trace(name: &str, step: Option<usize>, shape: &[usize], values: &[f32]) {
     #[cfg(feature = "parity-trace")]
-    crate::parity_trace::report(crate::parity_trace::checkpoint_at(
-        name, None, step, shape, values,
-    ));
+    if crate::parity_trace::enabled(name) {
+        crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+            name, None, step, shape, values,
+        ));
+    }
     #[cfg(not(feature = "parity-trace"))]
     let _ = (name, step, shape, values);
 }
@@ -503,6 +525,27 @@ mod tests {
         .validate()
         .is_err());
         assert!(Sampling::default().validate().is_ok());
+    }
+
+    #[test]
+    fn conditioning_wav_mixes_channels_and_resamples_to_complete_frames() {
+        let wav = |samples: &[f32], rate, channels| {
+            crate::format::wav::encode_wav_pcm16_channels(samples, rate, channels).unwrap()
+        };
+        let mono = audio_from_wav(&wav(&[0.5, -0.5, 0.25, 0.25], 16000, 2)).unwrap();
+        assert_eq!(mono.len(), 2);
+        assert!(mono[0].abs() < 1e-6 && (mono[1] - 0.25).abs() < 1e-4);
+        assert_eq!(
+            audio_from_wav(&wav(&[0.2; 481], 48000, 1)).unwrap().len(),
+            161
+        );
+        assert_eq!(
+            audio_from_wav(&wav(&[0.2; 80], 8000, 1)).unwrap().len(),
+            160
+        );
+        assert!(audio_from_wav(&wav(&[0.1; 3], 16000, 3)).is_err());
+        assert!(audio_from_wav(&wav(&[0.1; 2], 12345, 1)).is_err());
+        assert!(audio_from_wav(b"RIFF").is_err());
     }
 
     #[test]

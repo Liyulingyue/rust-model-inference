@@ -25,7 +25,15 @@ const EXTRA_SPECIALS: [(u32, &str); 12] = [
 pub(super) struct Text(Tokenizer);
 
 impl Text {
-    pub(super) fn load(json: &str, vocab: usize) -> Result<Self, String> {
+    pub(super) fn load(json: &str, config: &str, vocab: usize) -> Result<Self, String> {
+        let config: serde_json::Value = serde_json::from_str(config)
+            .map_err(|e| format!("Invalid VoxCPM2 tokenizer config: {e}"))?;
+        let specials = config["added_tokens_decoder"]
+            .as_object()
+            .ok_or("VoxCPM2 requires added_tokens_decoder")?;
+        if specials.len() != 23 {
+            return Err("Unexpected VoxCPM2 added token count".into());
+        }
         let mut tokenizer = Tokenizer::from_bytes(json.as_bytes())
             .map_err(|e| format!("Invalid VoxCPM2 tokenizer: {e}"))?;
         tokenizer
@@ -33,20 +41,51 @@ impl Text {
                 EXTRA_SPECIALS.map(|(_, token)| AddedToken::from(token, true).normalized(false)),
             )
             .map_err(|e| format!("Invalid VoxCPM2 special tokens: {e}"))?;
+        let registered = tokenizer.get_added_tokens_decoder();
+        if registered.len() != specials.len() {
+            return Err("Invalid VoxCPM2 added tokens in tokenizer.json".into());
+        }
         for (id, token) in EXTRA_SPECIALS.into_iter().chain([
             (0, "<unk>"),
             (1, "<s>"),
             (2, "</s>"),
-            (REF_START, "<|ref_audio_start|>"),
-            (REF_END, "<|ref_audio_end|>"),
+            (73440, "<|im_end|>"),
+            (73441, "<|im_start|>"),
+            (73442, "<|tool_call|>"),
+            (73443, "<|execute_start|>"),
+            (73444, "<|execute_end|>"),
+            (73445, "<|fim_prefix|>"),
+            (73446, "<|fim_middle|>"),
+            (73447, "<|fim_suffix|>"),
         ]) {
-            if tokenizer.token_to_id(token) != Some(id) {
+            let config_id = match id {
+                73448 => REF_START,
+                73449 => REF_END,
+                _ => id,
+            };
+            let valid = specials.get(&config_id.to_string()).is_some_and(|entry| {
+                entry["content"] == token
+                    && entry["special"] == true
+                    && ["lstrip", "rstrip", "normalized", "single_word"]
+                        .iter()
+                        .all(|key| entry[*key] == false)
+            });
+            if !valid
+                || tokenizer.token_to_id(token) != Some(id)
+                || registered.get(&id) != Some(&AddedToken::from(token, true).normalized(false))
+            {
                 return Err(format!(
                     "Invalid VoxCPM2 tokenizer ID for {token}: expected {id}"
                 ));
             }
         }
-        if vocab != 73448 || tokenizer.get_vocab_size(true) != vocab + 2 {
+        if vocab != 73448
+            || tokenizer.get_vocab_size(true) != vocab + 2
+            || tokenizer.token_to_id("<|ref_audio_start|>") != Some(REF_START)
+            || tokenizer.token_to_id("<|ref_audio_end|>") != Some(REF_END)
+            || tokenizer.get_truncation().is_some()
+            || tokenizer.get_padding().is_some()
+        {
             return Err("Invalid VoxCPM2 tokenizer vocabulary size".into());
         }
         Ok(Self(tokenizer))
@@ -97,4 +136,19 @@ pub(super) fn normalize(input: &str) -> String {
         }
     }
     output
+}
+
+#[test]
+#[ignore = "requires VOXCPM2_CHECKPOINT pointing to the released tokenizer"]
+fn tokenizer_matches_openbmb_unicode_and_control_sequences() {
+    let root = std::path::PathBuf::from(std::env::var_os("VOXCPM2_CHECKPOINT").unwrap());
+    let json = std::fs::read_to_string(root.join("tokenizer.json")).unwrap();
+    let config = std::fs::read_to_string(root.join("tokenizer_config.json")).unwrap();
+    let text = Text::load(&json, &config, 73448).unwrap();
+    let fixtures: std::collections::HashMap<String, Vec<u32>> =
+        serde_json::from_str(include_str!("../../../tools/oracle/voxcpm2/tokens.json")).unwrap();
+    for (input, ids) in fixtures {
+        assert_eq!(text.encode(&input).unwrap(), ids, "{input:?}");
+    }
+    assert!(Text::load(&json, &config.replace("<|speaker_id|>", "<|other|>"), 73448).is_err());
 }

@@ -36,6 +36,7 @@ from tools.converter.voxcpm2.contract import (  # noqa: E402
     Shape,
     check_config,
     check_tokenizer,
+    check_specials,
     expected_codec_tensors,
     expected_network_tensors,
 )
@@ -189,8 +190,7 @@ def convert(root: Path, output: Path, storage: str = "bf16") -> None:
     tokenizer = (root / "tokenizer.json").read_text(encoding="utf-8")
     check_tokenizer(json.loads(tokenizer))
     tokenizer_config = (root / "tokenizer_config.json").read_text(encoding="utf-8")
-    if not isinstance(json.loads(tokenizer_config), dict):
-        raise ValueError("tokenizer_config.json must contain an object")
+    check_specials(json.loads(tokenizer_config))
     source = open_safetensors(root / "model.safetensors")
     expected = expected_network_tensors()
     check_safetensors(source, expected)
