@@ -739,15 +739,6 @@ impl VulkanContext {
         lines.join("\n")
     }
 
-    pub(crate) fn is_apple_integrated(&self) -> bool {
-        let properties = unsafe {
-            self.instance
-                .get_physical_device_properties(self._physical_device)
-        };
-        properties.vendor_id == 0x106b
-            && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
-    }
-
     pub(crate) fn supports_integer_dot_product(&self) -> bool {
         self.integer_dot_product
     }
@@ -3209,7 +3200,15 @@ fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> b
 fn fence_wait_error(error: vk::Result) -> VulkanError {
     match error {
         vk::Result::TIMEOUT => VulkanError::Timeout,
-        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => VulkanError::OutOfMemory,
+        // Either side running out of memory is an allocation failure: it is
+        // neither a timeout nor a device loss, and the caller can free
+        // something and retry.
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+            VulkanError::OutOfMemory
+        }
+        // Device loss lands here too. It has no variant of its own: a caller
+        // that has to tell "the device is gone" from "the fence failed" reads
+        // the `vk::Result` inside.
         other => VulkanError::FenceWaitFailed(other),
     }
 }
@@ -3268,6 +3267,11 @@ mod tests {
         ));
         assert!(matches!(
             fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            VulkanError::OutOfMemory
+        ));
+        // The host side running out of memory is an allocation failure too.
+        assert!(matches!(
+            fence_wait_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             VulkanError::OutOfMemory
         ));
         assert!(matches!(
