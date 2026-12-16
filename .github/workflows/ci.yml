@@ -518,6 +518,18 @@ jobs:
           cargo test --locked --features vulkan --lib vulkan::ops::tests::wide_quantized_matvec_runs_on_vulkan -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib vulkan::ops::tests::q1_0_and_nvfp4_prepared_matmul_match_q8_0_reference -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib vulkan::ops::tests::iq4_nl_prepared_matmul_matches_q8k_reference -- --ignored --test-threads=1
+      - name: Grouped and routed Vulkan projections on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            selected_lowbit_expert_matmul_matches_cpu_with_strided_rows \
+            selected_packed_experts_ \
+            packed_expert_pairs_do_not_cross_tiles_or_drop_odd_assignments \
+            shared_projection_groups_reuse_only_compatible_activations \
+            sigmoid_moe_route_handles_ties_and_sticky_invalid_rows \
+            parallel_q8_k_keeps_first_signed_maximum_and_zero_blocks \
+            native_activations_bound_q8_reconstruction_and_swiglu_error
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
