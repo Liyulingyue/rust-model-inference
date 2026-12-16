@@ -1,0 +1,140 @@
+{
+  "date": "2026-12-16",
+  "host": "Mac mini, Apple M4, 16 GiB, macOS 27.2.1, arm64, MoltenVK",
+  "rust": "rustc 1.100.1, release-fast, target-cpu=native, LTO off, debug 0, vulkan + parity-trace",
+  "reference": "OpenBMB/VoxCPM 300e4260b509066151d623dc9c0aa922cf82232b, torch 2.15.0 CPU F32",
+  "request": {
+    "input": "你好。",
+    "threads": 4,
+    "batch": 1,
+    "network_storage": "BF16",
+    "codec_storage": "F32",
+    "activation": "F32",
+    "kv": "F32",
+    "seed": 123,
+    "cfg_scale": 2.0,
+    "steps": 10,
+    "max_tokens": 28,
+    "samples": 30720,
+    "seconds": 0.64
+  },
+  "scope": "Single observations, seconds on the same machine. CLI includes startup, GGUF loading, tracing and file output. HTTP times exclude server startup but include one synthesis and the response. Official times exclude model load and include hooks. Weight values are identical before computation. Cache warmth and host load differ.",
+  "official_seconds": {
+    "buffered": 11.869067125022411,
+    "stream": 12.588685916969553
+  },
+  "native": {
+    "cpu": {
+      "cli": {
+        "seconds": 12.79249633406289,
+        "samples": 30720,
+        "cpu": 2630,
+        "vulkan": 0,
+        "submissions_total": 0
+      },
+      "wav": {
+        "seconds": 5.430569041986018,
+        "samples": 30720,
+        "cpu": 2630,
+        "vulkan": 0,
+        "submissions_total": 0
+      },
+      "pcm": {
+        "seconds": 5.2482913749990985,
+        "samples": 30720,
+        "cpu": 2630,
+        "vulkan": 0,
+        "submissions_total": 0
+      },
+      "stream": {
+        "seconds": 5.39194200001657,
+        "samples": 30720,
+        "cpu": 2630,
+        "vulkan": 0,
+        "submissions_total": 0
+      },
+      "cli_gpu_counters": null
+    },
+    "auto": {
+      "cli": {
+        "seconds": 8.014527374994941,
+        "samples": 30720,
+        "cpu": 830,
+        "vulkan": 1800,
+        "submissions_total": 1801
+      },
+      "wav": {
+        "seconds": 7.27772816689685,
+        "samples": 30720,
+        "cpu": 830,
+        "vulkan": 1800,
+        "submissions_total": 1801
+      },
+      "pcm": {
+        "seconds": 6.933444875059649,
+        "samples": 30720,
+        "cpu": 830,
+        "vulkan": 1800,
+        "submissions_total": 3601
+      },
+      "stream": {
+        "seconds": 6.886452250066213,
+        "samples": 30720,
+        "cpu": 830,
+        "vulkan": 1800,
+        "submissions_total": 5401
+      },
+      "cli_gpu_counters": {
+        "submissions": 1801,
+        "static_uploads": 181,
+        "static_upload_bytes": 2428503104,
+        "host_write_bytes": 313638948,
+        "host_read_bytes": 501350528,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 2438974272,
+        "peak_allocation_bytes": 2438974272
+      }
+    },
+    "vulkan": {
+      "cli": {
+        "seconds": 11.966232207952999,
+        "samples": 30720,
+        "cpu": 0,
+        "vulkan": 2630,
+        "submissions_total": 2631
+      },
+      "wav": {
+        "seconds": 24.078167291008867,
+        "samples": 30720,
+        "cpu": 0,
+        "vulkan": 2630,
+        "submissions_total": 2631
+      },
+      "pcm": {
+        "seconds": 25.133217166992836,
+        "samples": 30720,
+        "cpu": 0,
+        "vulkan": 2630,
+        "submissions_total": 5261
+      },
+      "stream": {
+        "seconds": 22.341617874917574,
+        "samples": 30720,
+        "cpu": 0,
+        "vulkan": 2630,
+        "submissions_total": 7891
+      },
+      "cli_gpu_counters": {
+        "submissions": 2631,
+        "static_uploads": 437,
+        "static_upload_bytes": 4278723648,
+        "host_write_bytes": 333313060,
+        "host_read_bytes": 518912160,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4289198912,
+        "peak_allocation_bytes": 4289198912
+      }
+    }
+  },
+  "details": "The Vulkan executor runs linear groups. Attention, KV, normalization, patch integration and codec execute on CPU. A request owns its executor. Weight upload, intermediate host transfers and device submissions remain in the measured path. Submission counters are cumulative per process."
+}
