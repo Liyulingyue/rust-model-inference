@@ -766,11 +766,13 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
             scale: 1.0,
         };
         // The device's per-dispatch cost has to be worth the attention. The
-        // threshold is the one the projections use: the query tensor has to
-        // be big enough to pay for the submission. A short prompt stays on
-        // the CPU, and the media path's 260 tokens take the device.
+        // rule is the shared one: the automatic policy judges by size (the
+        // query tensor has to be big enough to pay for the submission, so a
+        // short prompt stays on the CPU), and the strict policy has no
+        // threshold -- `--compute vulkan` puts everything that is wired on
+        // the device.
         let query_elements = spec.query_tokens * spec.query_heads * spec.head_dim;
-        if query_elements < crate::ops::kernel::vulkan::min_gpu_matmul_outputs() {
+        if !crate::compute::ComputePolicy::legacy().shape_pays_for_dispatch(query_elements) {
             return false;
         }
         // The full attention layers have no window, so they take the whole

@@ -218,6 +218,60 @@ fn text_tower_device_matches_cpu_across_the_sliding_window() {
     );
 }
 
+/// The forced policy has no size threshold: everything that is wired goes to
+/// the device, however small the shape is.
+///
+/// The text tower's attention is the case that shows it: a five-token prompt
+/// is far below the threshold the automatic policy uses, so under `--compute
+/// auto` it stays on the host, and under `--compute vulkan` all 24 layers run
+/// on the device. The submissions are the evidence.
+#[test]
+fn the_forced_policy_takes_the_text_tower_even_when_it_is_small() {
+    let Some(path) = std::env::var_os("RMI_EMBEDDINGGEMMA_2") else {
+        eprintln!("RMI_EMBEDDINGGEMMA_2 is unset; skipping the device parity check");
+        return;
+    };
+    let loader = rust_model_inference::GGUFLoader::from_file(path).expect("load GGUF");
+    let source: Arc<dyn TensorSource> = Arc::new(loader);
+    let tokenizer =
+        rust_model_inference::BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
+            .expect("tokenizer");
+    let token_ids = tokenizer.encode(
+        "hello",
+        EncodeOptions {
+            add_special: true,
+            parse_special: true,
+        },
+    );
+    assert!(
+        token_ids.len() < 16,
+        "the prompt is not short: {}",
+        token_ids.len()
+    );
+    let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), 8).expect("text model");
+
+    rust_model_inference::ops::float::enable_gpu();
+    let Some(context) = rust_model_inference::ops::float::get_vulkan_context() else {
+        eprintln!("no Vulkan context; skipping the device parity check");
+        return;
+    };
+    let before = context.submission_count();
+    {
+        let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
+        model.forward(&token_ids).expect("text tower on the device");
+    }
+    let submissions = context.submission_count() - before;
+    eprintln!(
+        "forced policy: {submissions} device submissions for {} tokens",
+        token_ids.len()
+    );
+    // 24 layers, each with one attention dispatch, plus the projections.
+    assert!(
+        submissions >= 24,
+        "the forced policy did not take the text tower's attention: {submissions} submissions"
+    );
+}
+
 /// The audio tower's projections take the same device path. Its conformer
 /// attention stays on the host.
 #[test]

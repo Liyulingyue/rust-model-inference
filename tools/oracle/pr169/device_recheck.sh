@@ -200,13 +200,20 @@ cat <<'EOF'
       dominated by the device's F16 matmul rounding the activations, TODO-060,
       not by the attention). It is *input dependent*: 6.3e-3 over a smooth
       image, 3.2e-2 over a high-frequency one, so a single number is not a
-      bound.
+      bound;
+    - the *ordering* of the three modes depends on the device, and that is the
+      point of running this on a real GPU: on this box's Intel iGPU the
+      device modes are slower than the CPU (the image path 22.8 s against
+      12.4 s) because one dispatch costs about 22 ms there, while a discrete
+      GPU's submission costs about 20 us. On a discrete GPU the device mode
+      should be the fastest.
 
   If any of the three does not hold, the difference has to be attributed to a
   specific kernel before it is recorded.
 
-  On a lavapipe host the device modes are slower than the CPU by construction
-  (the software rasteriser emulates the GPU on the CPU), so the ordering check
-  only applies to a host with a real GPU; the two relative L2 numbers are
-  still meaningful there.
+  On a host whose only device is an integrated GPU (or lavapipe, which
+  emulates the GPU on the CPU), the device modes can be slower than the CPU by
+  construction -- one dispatch costs about 22 ms on this box's iGPU -- so the
+  ordering check only applies to a host with a discrete GPU; the relative L2
+  numbers are meaningful on any of them.
 EOF

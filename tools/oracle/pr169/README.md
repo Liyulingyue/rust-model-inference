@@ -356,16 +356,23 @@ The text tower's and the audio tower's projections now take the device under
 the automatic policy as well (2026-12-16): the explicit policy gate is gone,
 and the shared shape rule inside `try_vulkan_rows` decides -- the shape has to
 be big enough to pay for the dispatch, and the policy only says whether the
-device is allowed at all. The text tower's attention takes the device too, with
+device is allowed at all.
+
+That last sentence is now the difference between the two policies
+(`ComputePolicy::shape_pays_for_dispatch`): `--compute vulkan` is the forced
+one, and it has **no** size threshold -- everything that is wired goes to the
+device, so the trace shows no `gate-rejected` at all. `--compute auto` is the
+judgement one: the shape decides, and a short prompt stays on the host. The text tower's attention takes the device too, with
 a new token-distance band mask (the sliding layers see the keys within 512
 tokens of the query, in both directions); the audio tower's conformer attention
 stays on the host, because it measures 1% of the audio path's arithmetic
 (1.1 ms per layer over 12 layers) and the kernel it would need -- a relative
 position bias with a tanh gate -- does not exist.
 
-The towers' measured CPU-vs-device relative L2 (lavapipe, this host): the
+The towers' measured CPU-vs-device relative L2 (this host's **Intel iGPU** --
+the box has no discrete GPU, and `lavapipe` is the ICD the CI uses): the
 vision tower 6.31e-6, the text tower 7.74e-3 over 260 tokens and 9.03e-3 over
-1108, the audio tower 1.14e-6. The text tower's number is the device's F16
+1108, the audio tower 1.53e-6. The text tower's number is the device's F16
 matmul rounding the activations (TODO-060); the band's own contribution is
 checked by turning the band off, which sends the 1108-token case to 2.32e-1.
 
@@ -376,6 +383,15 @@ weights and keeps the activations in F32, so the CPU path is the more precise
 of the two. See TODO-060. The final media embedding's relative L2 is
 *input dependent*: 6.28e-3 over a smooth image, 3.12e-2 over a high-frequency
 one, so the figure is not a bound.
+
+On this host's iGPU the device path is **slower** than the CPU -- the image
+path 22.8 s against 12.4 s, the text tower alone 6.78 s against 1.89 s -- and
+it is not a startup cost (a resident server pays it on every request). The
+reason is measured: one dispatch costs about 22 ms on the iGPU, and the text
+tower's 218 small projections are 136 MFLOP each. A discrete GPU's submission
+costs about 20 us, so the same shape rule means something 1000x different
+there; that gap is TODO-107's open item, and the discrete GPU's numbers are
+still unmeasured.
 
 The focused Qwen3.5 run excludes the previously failing
 `qwen35_config_rejects_invalid_tensor_dimensions`. The NEON LayerNorm stride bug
