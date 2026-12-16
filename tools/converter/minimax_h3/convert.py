@@ -77,6 +77,19 @@ def fold_kernel(v, g, transpose):
 def storage(name, shape, fmt):
     if len(shape) == 1 or name.startswith("audio.") or name == "vision.pos_embed.weight":
         return "f32"
+    # Same small F32 islands as the released mixed-precision DiT. In
+    # particular, timestep projection errors enter all 50 blocks.
+    part, _, suffix = name.partition(".")
+    if part in ("fl2va", "ref2va") and suffix.startswith(
+        (
+            "video_patch_proj.",
+            "audio_patch_proj.",
+            "time_embedder.",
+            "final_layer.video_out.",
+            "final_layer.audio_out.",
+        )
+    ):
+        return "f32"
     # Four-bit ViT projections amplify storage noise through the DeepStack
     # residuals. Keep that small, shared shard at Q8_0 (see validation.md).
     if name.startswith("vision.") and fmt in ("q4_0", "q4_1", "q4_k"):

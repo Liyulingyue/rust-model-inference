@@ -56,6 +56,20 @@ class Conversion(unittest.TestCase):
             self.assertEqual(h3.storage("audio.layer.weight", (1024, 1024), fmt), "f32")
             self.assertEqual(h3.storage("vision.pos_embed.weight", (2304, 1152), fmt), "f32")
 
+    def test_keep_original_dit_input_time_and_output_precision(self):
+        for variant in ("fl2va", "ref2va"):
+            for fmt in h3.FILE_TYPES:
+                for suffix in (
+                    "video_patch_proj.weight",
+                    "audio_patch_proj.weight",
+                    "time_embedder.proj_in.weight",
+                    "time_embedder.proj_out.weight",
+                    "final_layer.video_out.weight",
+                    "final_layer.audio_out.weight",
+                ):
+                    self.assertEqual(h3.storage(f"{variant}.{suffix}", (32, 5376), fmt), "f32")
+                self.assertEqual(h3.storage(f"{variant}.condition_proj.weight", (5376, 5120), fmt), fmt)
+
     def test_four_bit_bundles_protect_the_visual_conditioner(self):
         values = np.linspace(-1, 1, 2 * 1152, dtype=np.float32).reshape(2, 1152)
         for fmt in ("q4_0", "q4_1", "q4_k"):

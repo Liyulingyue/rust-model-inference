@@ -310,6 +310,21 @@ pub(super) fn storage(name: &str, dims: &[u64], format: GGMLType) -> GGMLType {
     if dims.len() == 1 || name.starts_with("audio.") || name == "vision.pos_embed.weight" {
         return GGMLType::F32;
     }
+    // Both released DiTs retain their patch, time and output projections
+    // in F32. Do not extend this to the final AdaLN or context projection.
+    if let Some(("fl2va" | "ref2va", suffix)) = name.split_once('.') {
+        if matches!(
+            suffix,
+            "video_patch_proj.weight"
+                | "audio_patch_proj.weight"
+                | "time_embedder.proj_in.weight"
+                | "time_embedder.proj_out.weight"
+                | "final_layer.video_out.weight"
+                | "final_layer.audio_out.weight"
+        ) {
+            return GGMLType::F32;
+        }
+    }
     // Keep the shared visual conditioner at Q8_0 for four-bit exports.
     let format = match format {
         GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q4K if name.starts_with("vision.") => {

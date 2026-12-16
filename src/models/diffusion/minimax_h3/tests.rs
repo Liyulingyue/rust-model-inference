@@ -137,6 +137,17 @@ fn checks_every_storage_class_including_non_k_modulation() {
     ] {
         let dtype = |key: &str| weights::storage(key, &plan[key], format);
         assert_eq!(dtype("text.embed_tokens.weight"), format);
+        assert_eq!(dtype("fl2va.condition_proj.weight"), format);
+        for key in [
+            "fl2va.audio_patch_proj.weight",
+            "fl2va.video_patch_proj.weight",
+            "fl2va.time_embedder.proj_in.weight",
+            "fl2va.time_embedder.proj_out.weight",
+            "fl2va.final_layer.video_out.weight",
+            "fl2va.final_layer.audio_out.weight",
+        ] {
+            assert_eq!(dtype(key), GGMLType::F32, "{key}");
+        }
         let vision = if matches!(format, GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q4K) {
             GGMLType::Q8_0
         } else {
