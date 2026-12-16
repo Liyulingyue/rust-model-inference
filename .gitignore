@@ -44,3 +44,6 @@ target-fast/
 /tools/oracle/iq_types/iq_types_oracle
 
 /.tmp_review
+
+# 本地 agent 工具的会话/计划目录（不入库）。
+/.zcode

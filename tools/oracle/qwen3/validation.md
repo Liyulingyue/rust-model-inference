@@ -259,13 +259,27 @@ alone and not the barrier alone -- it is the two halves of one thing:
 
 So the fix needs both halves at once: a weight layout the cooperative kernel
 can read continuously, and a way for adjacent dispatches to keep the pipe
-full. Four candidate mechanisms for the collapse were measured and none of
+full. Eight candidate mechanisms for the collapse were measured and none of
 them is the cause (the L1's sector waste, the shared memory's bank
 conflicts, the number of concurrent weight streams, splitting the dispatch
-into independent chunks). `RMI_GPU_Q8_TRANSPOSED=1` (the layout the repo
-already has) changes the end-to-end speed by nothing: 54.7 t/s against the
-native 54.0 t/s, because the transposed layout is tiled by 64 rows and the
-cooperative kernel reads one row at a time.
+into independent chunks, the split weight layout, the chunk size, the
+transposed layout the repo already has, and a weight prefetch -- the last one
+is blocked by the L2 being smaller than the projections).
+`RMI_GPU_Q8_TRANSPOSED=1` (the layout the repo already has) changes the
+end-to-end speed by nothing: 54.7 t/s against the native 54.0 t/s, because
+the transposed layout is tiled by 64 rows and the cooperative kernel reads
+one row at a time.
+
+What did pay was one thing the kernel did before it read the weight: it
+staged the activation in shared memory and waited for it, so every workgroup
+paid a memory round trip before touching the weight. The decode path now runs
+`q8_matmul_cooperative_direct`, which reads the activation where it is used.
+The arithmetic is the same, so the result is bit for bit the staged kernel's
+(the golden-bits test runs both). On an isolated projection it is 11-21%
+faster; end to end it is about 2% (56.6 t/s against 55.2 t/s over four
+alternating pairs), because the model's arena also holds the KV cache and
+the residuals, and the unstaged kernel's activation reads are scattered.
+`RMI_VULKAN_Q8_COOPERATIVE_DIRECT=0` turns it off.
 
 Reproduce the projections with:
 

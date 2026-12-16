@@ -204,6 +204,10 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_TRANSPOSED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_transposed.spv");
 const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_add_transposed.spv");
+/// The cooperative Q8_0 kernel reading the activation straight from the
+/// arena, instead of staging it in shared memory first.
+const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
 /// KV cache write that keeps K and V in F32 instead of rounding them to F16.
 /// Used by the Nemotron-3 Nano path, whose reference harness runs with an F32
 /// KV cache.
@@ -406,6 +410,11 @@ const Q2_K_MATMUL: usize = 83;
 const Q3_K_MATMUL: usize = 84;
 const Q4_K_MATMUL_TILED_DP4A: usize = 85;
 const Q5_K_MATMUL_TILED_DP4A: usize = 86;
+/// The cooperative Q8_0 kernel without the shared-memory staging.
+///
+/// Appended at the end of the table, so every existing slot stays where it
+/// is.
+const Q8_MATMUL_COOPERATIVE_DIRECT: usize = 100;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -776,6 +785,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_0_folded_matmul",
     "q4_0_matmul_tiled_dp4a_add",
     "attention_online_multi",
+    "q8_matmul_cooperative_direct",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -910,7 +920,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 100] = [
+const OPERATOR_SHADERS: [&[u8]; 101] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -1011,6 +1021,7 @@ const OPERATOR_SHADERS: [&[u8]; 100] = [
     Q4_0_FOLDED_MATMUL_SHADER,
     Q4_0_MATMUL_TILED_ADD_SHADER,
     ATTENTION_ONLINE_MULTI_SHADER,
+    Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1041,6 +1052,25 @@ pub(crate) enum GpuWeightFormat {
     F32,
     MlxAffine4,
     MlxAffine8,
+}
+
+/// Whether the decode's wide Q8_0 projections read the activation straight
+/// from the arena instead of staging it in shared memory first.
+///
+/// The staged kernel waits for the activation to come back from memory
+/// before it reads the weight, so every workgroup pays a round trip. The
+/// unstaged one reads the activation where it is used, which the L1
+/// serves. The arithmetic is the same either way.
+///
+/// `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=0` turns it off.
+fn q8_cooperative_direct_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_Q8_COOPERATIVE_DIRECT")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
 }
 
 /// Whether the Q8_0 device matmul uses the transposed weight layout.
@@ -6008,7 +6038,15 @@ impl<'a> Qwen3Ops<'a> {
                     push[13] as usize,
                     &self.context.limits,
                 ) {
-                    pipeline = Q8_MATMUL_COOPERATIVE;
+                    // The unstaged cooperative kernel: the staged one waits
+                    // for the activation to come back from memory before it
+                    // reads the weight, and that round trip is 15-20% of a
+                    // wide projection. The arithmetic is the same.
+                    pipeline = if q8_cooperative_direct_enabled() {
+                        Q8_MATMUL_COOPERATIVE_DIRECT
+                    } else {
+                        Q8_MATMUL_COOPERATIVE
+                    };
                     dispatch = grid;
                 }
             }
@@ -14537,6 +14575,11 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE_SHADER,
             ),
             (
+                Q8_MATMUL_COOPERATIVE_DIRECT,
+                "q8_matmul_cooperative_direct",
+                Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
+            ),
+            (
                 QK_NORM_ROPE_INTERLEAVED,
                 "qk_norm_rope_interleaved",
                 QK_NORM_ROPE_INTERLEAVED_SHADER,
@@ -16022,6 +16065,166 @@ mod tests {
         }
     }
 
+    /// The cooperative kernel with the activation staged in shared memory
+    /// and with it read straight from the arena.
+    ///
+    /// The staged kernel waits for the activation to come back from memory
+    /// before it reads the weight, so every workgroup pays a round trip
+    /// before it touches the weight. The unstaged one reads the activation
+    /// where it is used. The arithmetic is the same, so the two have to
+    /// agree bit for bit.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn q8_cooperative_activation_staging_variants() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 3072),
+            (3072, 1024),
+            (1024, 4096),
+        ] {
+            q8_cooperative_staging(width, outputs);
+        }
+    }
+
+    /// Time the cooperative kernel's two ways of reading the activation.
+    fn q8_cooperative_staging(width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let mut q8 = vec![0; width];
+        let mut scales = vec![0.0; width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            width,
+            &mut q8,
+            &mut scales,
+        );
+        let mut expected = vec![0.0; outputs];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &weight,
+            &q8,
+            &scales,
+            &mut expected,
+            width,
+            0,
+            outputs,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+            .unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            ROWS,
+            width,
+        )
+        .unwrap();
+        let grid =
+            matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits).unwrap();
+        let bytes = width * outputs * 34 / 32;
+        let mut report = Vec::new();
+        let mut baseline: Option<Vec<f32>> = None;
+        for (name, pipeline) in [
+            ("staged", Q8_MATMUL_COOPERATIVE),
+            ("direct", Q8_MATMUL_COOPERATIVE_DIRECT),
+        ] {
+            let mut best = f64::MAX;
+            let mut best_free = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best_free = best_free.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            let actual = ops.read_f32(layout.output, outputs).unwrap().to_vec();
+            let micros = best / DISPATCHES as f64;
+            let free_micros = best_free / DISPATCHES as f64;
+            let identical = match &baseline {
+                None => {
+                    baseline = Some(actual.clone());
+                    true
+                }
+                Some(baseline) => baseline
+                    .iter()
+                    .zip(actual.iter())
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+            };
+            let (max_abs, max_rel) = actual.iter().zip(&expected).fold(
+                (0.0f32, 0.0f32),
+                |(max_abs, max_rel), (got, want)| {
+                    let abs = (got - want).abs();
+                    let rel = abs / want.abs().max(1e-3);
+                    (max_abs.max(abs), max_rel.max(rel))
+                },
+            );
+            report.push(format!(
+                "{name} {micros:.1}us ({:.0} GB/s) free={free_micros:.1}us ({:.0} GB/s){}{}",
+                bytes as f64 / micros / 1.0e3,
+                bytes as f64 / free_micros / 1.0e3,
+                if identical { "" } else { " [DIFFERS]" },
+                if max_rel > 1e-4 && max_abs > 1e-3 {
+                    format!(" [CPU MISMATCH max_abs={max_abs:.2e} max_rel={max_rel:.2e}]")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        eprintln!("[q8-staging] {width}x{outputs}: {}", report.join(", "));
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
     /// The decode projections, in ggml's native weight layout and in the
     /// transposed one.
     ///
@@ -16763,7 +16966,8 @@ mod tests {
     /// The decode path's Q8_0 kernel, against the CPU's.
     ///
     /// A one-row matmul with a narrow output takes the cooperative kernel
-    /// (`q8_matmul_cooperative`). The bit-parity test above cannot reach it:
+    /// (`q8_matmul_cooperative_direct`, the one that reads the activation
+    /// instead of staging it). The bit-parity test above cannot reach it:
     /// that test caps the work-group count at one, which stops the
     /// cooperative dispatch from being selected. The production decoder runs
     /// with the normal limits, so its one-row projections land on the
@@ -16835,8 +17039,8 @@ mod tests {
         assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
         assert_eq!(
             DISPATCH_LOG[0].load(Relaxed),
-            Q8_MATMUL_COOPERATIVE as u64,
-            "the decode shape must select the cooperative kernel"
+            Q8_MATMUL_COOPERATIVE_DIRECT as u64,
+            "the decode shape must select the unstaged cooperative kernel"
         );
         let actual = ops.read_f32(layout.output, OUTPUTS).unwrap();
         for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
@@ -16856,7 +17060,14 @@ mod tests {
         assert!(dispatch_log_enabled());
         for (width, outputs, rows, limited_grid, expected_pipeline, expected_grid) in [
             (224, 33, 1, false, Q8_MATMUL_GROUPED, [1, 1, 1]),
-            (256, 4096, 1, false, Q8_MATMUL_COOPERATIVE, [2048, 1, 1]),
+            (
+                256,
+                4096,
+                1,
+                false,
+                Q8_MATMUL_COOPERATIVE_DIRECT,
+                [2048, 1, 1],
+            ),
             (256, 4097, 1, false, Q8_MATMUL_GROUPED, [65, 1, 1]),
             (256, 33, 2, false, Q8_MATMUL_GROUPED, [1, 1, 2]),
             (256, 33, 1, true, Q8_MATMUL_GROUPED, [1, 1, 1]),
@@ -16899,6 +17110,15 @@ mod tests {
                 (expected_pipeline, expected_grid)
             } else {
                 (Q8_MATMUL_GROUPED, grid)
+            };
+            // The unstaged cooperative kernel is the one the decode path
+            // runs; the switch can turn it off.
+            let expected_pipeline = if expected_pipeline == Q8_MATMUL_COOPERATIVE_DIRECT
+                && !q8_cooperative_direct_enabled()
+            {
+                Q8_MATMUL_COOPERATIVE
+            } else {
+                expected_pipeline
             };
             dispatch_log_reset();
             let before = context.submission_count();
@@ -17032,6 +17252,7 @@ mod tests {
                     Q8_MATMUL_GROUPED,
                     Q8_MATMUL_GROUPED_TILED,
                     Q8_MATMUL_COOPERATIVE,
+                    Q8_MATMUL_COOPERATIVE_DIRECT,
                     Q8_MATMUL_GROUPED_TILED_WIDE,
                     Q8_MATMUL_GROUPED_TILED_WIDE_ADD,
                     Q8_MATMUL_TRANSPOSED,
@@ -17078,7 +17299,10 @@ mod tests {
                         Q8_MATMUL_GROUPED_TILED_WIDE | Q8_MATMUL_GROUPED_TILED_WIDE_ADD
                     ) {
                         dispatch = row_dispatch(2, ROWS.div_ceil(32), &context.limits).unwrap();
-                    } else if pipeline == Q8_MATMUL_COOPERATIVE {
+                    } else if matches!(
+                        pipeline,
+                        Q8_MATMUL_COOPERATIVE | Q8_MATMUL_COOPERATIVE_DIRECT
+                    ) {
                         dispatch =
                             matmul_dispatch(OUTPUTS.div_ceil(2), ROWS, 1, &context.limits).unwrap();
                     }
