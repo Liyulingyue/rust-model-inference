@@ -826,6 +826,9 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       （`Supported`）在尾部不满的音频上数值都会变**。
       作者已在新语义上钉了测试（尾部 token 数、部分 chunk 只出有效行），oracle 只测了
       **新模型**的音频塔 ⇒ **现有两个模型的验收记录没跟着更新**。
+      同一个 PR 后来的 `475a687e` 又给**共享**的音频塔加了 Vulkan 路径（卷积/注意力/
+      线性层）⇒ 现有两个模型在 `--compute auto` 下**也会走设备**，数值又多一条轴
+      （同精度 CPU vs Vulkan 相对 RMSE ≈ 3.5e-5）。
       `docs/usage/qwen3-asr.md` 写了「转写文本应保持不变」，但**没有验证支撑**；
       Qwen3-Omni 那一侧连说明都没有。
       **要做什么**：重跑这两个模型的 oracle（真权重 + CLI/HTTP），把新旧数值记进
@@ -864,6 +867,19 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **要做什么**：① 复现并定位（拿到 abort 的栈）；② 改成 `read_unaligned` 或让
       偏移保证对齐；③ 或把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进
       CI 的 aarch64 job（作者的建议是**另开 PR**）。详见 TODO-122。
+- [ ] **Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它** ——
+      #355 的 `475a687e` 给音频塔（`conv3d_tiled` 卷积 + 设备注意力 + 设备线性层）
+      与 MoE 专家投影加了设备路径，**自动化测试只有一个**：
+      `search_asr_moe_prefill_and_decode_use_device`，标着
+      `#[ignore = "requires Vulkan hardware"]` ⇒ **CI 一次都不会跑它**。
+      ⇒ 这条路径**可以静默地烂掉**：改了 shader、改了 `try_conv3d`/`try_attention`
+      的调用参数、改了 LinearExecutor 的绑定顺序 ⇒ **CI 全绿**，真机上才炸。
+      而 CI 里其实**有**可用的 Vulkan ICD（lavapipe，软件光栅化；仓库里
+      `vulkan::nemotron_h` 的设备测试就在那档 job 里跑）⇒ 这条测试本可以在 CI 上跑。
+      **要做什么**：① 让它进某个 job 的过滤器；② 或者改成「没有设备就 skip」而不是
+      `ignore`（仓库里 `operator_pipelines_are_shared` 就是这个写法）；③ 顺带把其它
+      `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在 lavapipe 上跑。
+      详见 TODO-123。
 
 ## Low Priority
 
@@ -4923,9 +4939,24 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 **没有验证支撑**。而 **Qwen3-Omni 那一侧连说明都没有** ——
 `SUPPORTED_MODELS.md` 的 Qwen3-Omni 行、`docs/usage/qwen3.md` 都没提这次变更。
 
-**要做什么**：重跑 Qwen3-ASR-0.6B 与 Qwen3-Omni 的 oracle（真权重 + CLI/HTTP），
-把新旧数值记进 `tools/oracle/`；如果差异超出容差，这两个模型的 `Verified` /
-`Supported` 标注也要改。Qwen3-Omni 的文档要补一条同样的影响说明。
+**追加（#355 的 `475a687e` 之后）**：同一个 PR 又给**共享**的音频塔加了 Vulkan 路径
+（三层 conv 走共享的 `conv3d_tiled`，音频注意力与线性层走设备）⇒ **共享代码又多了一条
+会改数值的轴**：
+
+- 设备侧的卷积输入先按 **F16 舍入**再展开到 F32（CPU 路径不这么做）；
+- 设备注意力与 CPU 的 `full_attention_into` 累加顺序不同；
+- 作者在 Apple M4 上实测：**同精度 CPU vs Vulkan 的相对 RMSE ≈ 3.5e-5**（BF16/F16）
+  ⇒ 数值不同，但很小。
+
+⇒ 而这条路径是**共享**的：`--compute auto` / `vulkan` 下，**Qwen3-ASR 0.6B
+（`Verified`）与 Qwen3-Omni（`Supported`）的音频塔也会走设备** ⇒ 它们的验收记录
+同样要重跑；而文档里**只有 Search-ASR 那一行**写了这件事
+（`docs/develop/SUPPORTED_MODELS.md` 与 `docs/usage/search-asr.md`）。
+
+**要做什么**：重跑 Qwen3-ASR-0.6B 与 Qwen3-Omni 的 oracle（真权重 + CLI/HTTP，
+**CPU 与设备两条路径都要**），把新旧数值记进 `tools/oracle/`；如果差异超出容差，
+这两个模型的 `Verified` / `Supported` 标注也要改。Qwen3-Omni 的文档要补一条同样的
+影响说明（尾部语义 + 设备路径）。
 
 **触发时机**：Search-ASR 合并之后立刻 —— 这是共享路径的回归债，不能只算在新模型头上。
 
@@ -5018,5 +5049,37 @@ F16/Q8_0 mmproj 运行时、GPU 和 Search 工具循环都未验证**。
 
 **触发时机**：aarch64 上有人第一次用 debug profile 跑全量测试时（也就是下次本地
 回归之前）—— 这条会让「跑一遍全量」这个动作本身失去意义。
+
+### TODO-123: Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它
+
+**现状**（2026-12-16 审阅 #355 的 `475a687e` 时查证）：新加的设备路径（音频塔的
+`conv3d_tiled` 卷积 + 设备注意力 + 设备线性层；MoE 解码器的专家投影）**只有一个**
+自动化测试：
+
+```rust
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn search_asr_moe_prefill_and_decode_use_device()
+```
+
+⇒ **`#[ignore]` ⇒ CI 一次都不会跑它**（CI 的 Vulkan 相关 job 只编译 shader）⇒
+这条路径**可以静默地烂掉**：改了 shader、改了 `try_conv3d` / `try_attention` 的
+调用参数、改了 LinearExecutor 的绑定顺序、改了 push constant 布局 ⇒ **CI 全绿**，
+而真机上才炸。
+
+**对比**：CI 里其实**有**可用的 Vulkan ICD（lavapipe，软件光栅化）—— 仓库里的
+`vulkan::nemotron_h` 设备测试就在那档 job 里跑（而且它们在本机是失败的）⇒
+这条测试本可以在 CI 上跑（慢一点而已）。作者写 `requires Vulkan hardware` 大概是
+想要真卡，但代价是**零 CI 覆盖**。
+
+**要做什么**（三选一或组合）：
+① 让这条测试进某个 job 的过滤器（lavapipe 也行 —— 慢，但能挡住「静默烂掉」）；
+② 或者改成「没有 Vulkan 设备就 skip」而不是 `ignore`（仓库里的写法是
+`eprintln!("no vulkan context; skip"); return;`，见 `operator_pipelines_are_shared`）；
+③ 顺带把仓库里其它 `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在
+lavapipe 上跑 —— 同一类缺口。
+
+**触发时机**：设备路径第一次改动之后 —— 也就是现在。
 
 ---
