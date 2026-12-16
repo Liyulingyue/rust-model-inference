@@ -787,13 +787,13 @@ pub fn dequantize_row_q3_k(block_bytes: &[u8], output: &mut [f32]) {
         let mut q_off = 0usize;
         let mut out_idx = 0usize;
         for _n in 0..(QK_K / 128) {
-            for _j in 0..4 {
+            for shift in [0, 2, 4, 6] {
                 let scale_a = (scales_signed[is] as i32) - 32;
                 is += 1;
                 let dl_a = d_all * scale_a as f32;
                 for l in 0..16usize {
                     let q_byte = qs[q_off + l];
-                    let q_low = (q_byte & 0x3) as i32;
+                    let q_low = ((q_byte >> shift) & 0x3) as i32;
                     let q_signed = q_low - if hmask[l] & m != 0 { 0 } else { 4 };
                     output[out_base + out_idx] = dl_a * q_signed as f32;
                     out_idx += 1;
@@ -803,7 +803,7 @@ pub fn dequantize_row_q3_k(block_bytes: &[u8], output: &mut [f32]) {
                 let dl_b = d_all * scale_b as f32;
                 for l in 0..16usize {
                     let q_byte = qs[q_off + 16 + l];
-                    let q_low = (q_byte & 0x3) as i32;
+                    let q_low = ((q_byte >> shift) & 0x3) as i32;
                     let q_signed = q_low - if hmask[16 + l] & m != 0 { 0 } else { 4 };
                     output[out_base + out_idx] = dl_b * q_signed as f32;
                     out_idx += 1;
@@ -4327,6 +4327,27 @@ mod avx2_kq_parity {
 #[cfg(test)]
 mod k_quant_layout_tests {
     use super::*;
+
+    #[test]
+    fn q3_k_embedding_decodes_each_packed_bit_plane() {
+        let mut block = [0; BLOCK_Q3K_SIZE];
+        block[..32].fill(0b1010_0101);
+        block[32..64].fill(0b1110_0100);
+        block[64..96].fill(0b0001_1011);
+        // Each sub-scale is encoded as 33, which decodes to +1.
+        block[96..104].fill(0x11);
+        block[104..108].fill(0xaa);
+        block[108..110].copy_from_slice(&0x3c00u16.to_le_bytes());
+
+        let mut out = [0.0; QK_K];
+        dequantize_row_q3_k(&block, &mut out);
+        for (plane, expected) in out
+            .chunks_exact(32)
+            .zip([0., -3., 2., -1., -1., 2., -3., 0.])
+        {
+            assert_eq!(plane, &[expected; 32]);
+        }
+    }
 
     /// Build a Q5_K super-block whose codes are known, so the decoder's
     /// layout is pinned: a 2-byte F16 scale, a 2-byte F16 minimum, twelve
