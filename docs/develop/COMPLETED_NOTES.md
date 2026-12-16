@@ -2812,9 +2812,17 @@ SIMD 版必须把这两步都带上（F16C 的 `_mm256_cvtps_ph` / `_mm256_cvtph
 公式，gate 是不是先过 F16、激活是不是先落 F16，决定了它跟 llama.cpp 是否逐位相同。
 移植 SIMD 版时，公式对、但少了两次舍入，照样不逐位。
 
-**开关**：`RMI_GEGLU_APPROX=1`（**运行时**开关，不是 cargo feature —— feature 是
-构建期选择，服务器用户拿不到；仓库里「保真 vs 速度」的既有形状也是运行时开关，
-见 `RMI_SCALAR`）。默认仍是精确档，gemma4 的 llama.cpp 逐位契约不变。
+**落地形态**：只加**一个公共算子** —— `src/ops/activation/gelu.rs` 的
+`gelu_ggml_f16_approx_mul_inplace`（AVX2 + F16C），**不加分发开关、不接线**。
+哪个模型用不用这条路径，是**那个模型自己的决定**：gemma4 现在**不接**（它的
+pinned Oracle 是逐位对拍，近似档的 ~1e-7 漂移在 pre-softmax logits 上可见）✓；
+只做打分、不做逐位对拍的路径将来更适合接 ✓。
+
+⇒ **教训三：算子的「严格 / 近似」是调用方的选择，但别急着给全局开关。** 仓库的
+口径是「kernel 选哪条路由 runtime feature detection 决定，严格/近似是调用方挑」
+（见 `.agents/skills/operator-internal-dispatch/SKILL.md`）；而「哪个模型要哪一档」
+是模型自己的事 —— 先把算子和数字做出来，接线时再按模型决定，比先立一个全局
+env var 更干净 ✓。
 
 **实测**（E2B Q8_0，Xeon Silver 4410Y 48 线程，`--temp 0 --max-tokens 128`，
 精确/近似交替跑以抵消机器负载波动，load average ~8.8）：
@@ -2831,5 +2839,5 @@ TODO-002 估的是「decode +5-8% ETE」，实测 decode +12%、prefill +37%。
 `polynomial` 的 FMA 与否，误差 ~1e-7）下也有 2 条分叉 ⇒ **gemma4 的贪心解码在
 1e-7 量级上本来就不稳**，近似档没有引入新的性质，只是多一个可选项。
 
-⇒ 结论：**默认逐位不变，近似档是显式的「丰俭由人」**；要换文本一致性就别开，
-要 prefill/decode 吞吐就开。
+⇒ 结论：**默认逐位不变**（gemma4 未接线 ✓）；近似档作为公共算子已经就位 ✓，
+要不要用、用在哪条路径上，由各模型自己决定 ✓。

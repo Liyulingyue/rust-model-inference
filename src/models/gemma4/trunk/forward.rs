@@ -1679,16 +1679,15 @@ pub(super) fn ggml_geglu_fp16_inplace(gate: &mut [f32], up: &[f32]) {
     // multiplies by `up`, and dropping those two roundings costs 5e-4
     // instead of 2e-7.
     //
-    // The shipped version (`RMI_GEGLU_APPROX=1`) keeps both roundings and
-    // only swaps libm's `tanhf` for the Cephes-based `tanh_approx_avx2`
-    // (max abs error 1.8e-7 against libm). The scalar path stays the
-    // default, so the llama.cpp bit-exact contract is unchanged.
+    // The vectorised variant now exists as
+    // `crate::ops::gelu_ggml_f16_approx_mul_inplace`: it keeps both
+    // roundings and only swaps libm's `tanhf` for the Cephes-based
+    // `tanh_approx_avx2` (max abs error 1.8e-7 against libm). Whether a
+    // model takes it is that model's own decision -- gemma4 keeps the
+    // scalar path here, because its pinned llama.cpp Oracle is bit-exact
+    // and the drift (~1e-7) would show up in the pre-softmax logits.
     // Measurements and the lessons: `docs/develop/COMPLETED_NOTES.md` §4.36.
     assert_eq!(gate.len(), up.len());
-    if crate::ops::geglu_approx_mode() {
-        crate::ops::gelu_ggml_f16_approx_mul_inplace(gate, up);
-        return;
-    }
     for (gate, up) in gate.iter_mut().zip(up) {
         let x = *gate;
         *gate = if x <= -10.0 {
