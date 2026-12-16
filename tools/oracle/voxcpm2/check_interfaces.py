@@ -89,6 +89,13 @@ def cli(args, common, inputs, output, case, request):
     return {"seconds": elapsed, "samples": pcm.size, **device(log, args.expect)}
 
 
+def native_request(case):
+    if case == "greeting":
+        # Exercise real CLI and server defaults with no explicit patch cap.
+        return {"input": CASES[case]["input"], "seed": DEFAULTS["seed"]}
+    return DEFAULTS | CASES[case]
+
+
 @contextmanager
 def server(args, common, log):
     with socket.socket() as sock:
@@ -219,7 +226,7 @@ def main():
 
     if "cli" in args.modes:
         for case in args.cases:
-            save(case, cli(args, common, inputs, output, case, DEFAULTS | CASES[case]))
+            save(case, cli(args, common, inputs, output, case, native_request(case)))
     modes = [mode for mode in args.modes if mode != "cli"]
     if modes:
         log = output / "server.log"
@@ -234,7 +241,7 @@ def main():
                 post(port, {"input": "Hello", **bad}, 400)
             for case in args.cases:
                 for mode in modes:
-                    save(f"{case}-{mode}", http(args, port, log, inputs, output, case, DEFAULTS | CASES[case], mode))
+                    save(f"{case}-{mode}", http(args, port, log, inputs, output, case, native_request(case), mode))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ CASES = {
         "prompt_text": "早上好，",
     },
     "natural": {"input": "你好。", "steps": 10, "max_tokens": 28},
+    "greeting": {"input": "你好，欢迎使用语音合成。", "steps": 10, "max_tokens": 4096},
 }
 DEFAULTS = {"steps": 3, "max_tokens": 2, "seed": 123, "cfg_scale": 2.0}
 TOKENIZER_CASES = [

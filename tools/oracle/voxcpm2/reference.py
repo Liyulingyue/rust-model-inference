@@ -83,7 +83,7 @@ def load(args, module, tokenizer):
     return model
 
 
-def capture(model, request, inputs, stream, output):
+def capture(model, request, inputs, stream, output, *, history=None):
     text = request["input"]
     if "instruction" in request:
         text = f'({request["instruction"]}){text}'
@@ -103,10 +103,18 @@ def capture(model, request, inputs, stream, output):
     def save(name, value):
         trace[name].append(value.detach().clone())
 
+    def prediction(module, inputs, value):
+        step = len(trace["latent"])
+        save("latent", value[0].T)
+        if history is not None:
+            # Diagnostic only. Record the official prediction BEFORE feeding
+            # the native patch to the next autoregressive step.
+            return torch.from_numpy(history[step].T.copy()).unsqueeze(0).to(value)
+
     hooks = [
         model.lm_to_dit_proj.register_forward_pre_hook(lambda m, x: save("semantic", x[0][0])),
         model.res_to_dit_proj.register_forward_pre_hook(lambda m, x: save("residual", x[0][0])),
-        model.feat_decoder.register_forward_hook(lambda m, x, y: save("latent", y[0].T)),
+        model.feat_decoder.register_forward_hook(prediction),
         model.stop_head.register_forward_hook(lambda m, x, y: save("stop", y[0])),
     ]
     with patch.object(model, "_inference", record_prefix), patch.object(model.feat_decoder, "solve_euler", record_noise):
@@ -127,6 +135,9 @@ def capture(model, request, inputs, stream, output):
     for hook in hooks:
         hook.remove()
     arrays = {name: torch.stack(values).numpy() for name, values in trace.items()}
+    if history is not None:
+        # Never export the substituted audio as an end-to-end reference.
+        return arrays
     np.savez(output, waveform=waveform.numpy(), **arrays)
     return {"seconds": seconds, "samples": waveform.numel(), "prefix": arrays["prefix"][0].tolist()}
 

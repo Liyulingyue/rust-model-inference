@@ -31,11 +31,39 @@ These limits allow for F32 reduction order, flow integration, nonlinear codec am
 
 The model and its codec, network and tokenizer live under `src/models/voxcpm2`. Only the module registration, CLI dispatch and TTS orchestration, server backend and speech route changed outside that directory in Rust production code. The same speech request preparation, sampling, inference and decoder serve both entry points. The server validates per-request options before generation and reserves one slot for the duration of the worker. The streaming response waits for the first successful patch.
 
-No shared operator, existing model, Cargo dependency, executable or default policy changed. The existing Dots resampler and Qwen3 Snake implementation are reused without modification. Cargo metadata lists the same nine binary names and paths as the baseline. No chat template or JEV applies to this speech-only model.
+No shared operator, existing model, Cargo dependency, executable or default policy changed. The [default audit](../../../scripts/default_audit.py) now records all seven cache and sampling defaults. The [review notes](../../../docs/develop/COMPLETED_NOTES.md) explain their initial values. An empty speech request is invalid and has no default. The existing Dots resampler and Qwen3 Snake implementation are reused without modification. Cargo metadata lists the same nine binary names and paths as the baseline. No chat template or JEV applies to this speech-only model.
 
 ## Same-weight comparisons
 
-The combined conditioning fixture passed on all nine formats across CPU, Auto and Vulkan. Each row exercised CLI WAV, HTTP WAV and HTTP streaming PCM. The worst latent relative RMSE was 6.417e-6 and the worst serialized PCM relative RMSE was 5.608e-4. Comparing the official model on Q4_K to the source on this same fixture yielded 0.546 waveform relative RMSE. Prefer BF16 for source fidelity.
+All 108 rows passed, covering four requests, nine storage types and three backends. Each row contains a CLI WAV and two real HTTP responses (WAV and incremental PCM), for 324 outputs. The [per-request matrix](matrix.tsv) includes errors, timings, actual CPU and Vulkan projection counts and cumulative submission counters. The latter reset per process. Times in this correctness sweep include host contention and tracing. See the separate natural-stop measurements below for timing scope.
+
+The first six numeric columns are worst relative RMSE across all requests and backends, using the same weights. “vs CPU” compares all serialized modes to the native CPU. The last two columns measure the effect of changing weights **within the official model**. They show maximum waveform relative RMSE and minimum spectral cosine vs the original BF16 model. Large changes in the block formats make BF16 the preferred choice for source fidelity.
+
+| Storage | Latents | Float wave | CLI WAV | HTTP WAV | HTTP stream | vs CPU | Export drift | Export spectral cosine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1.3218e-05 | 4.1411e-05 | 0.00038649 | 0.00038649 | 0.00038648 | 0.0001086 | 0 | 1 |
+| F32 | 1.3883e-05 | 4.7442e-05 | 0.0003885 | 0.0003885 | 0.0003885 | 0.00011654 | 0 | 1 |
+| F16 | 1.2007e-05 | 3.9379e-05 | 0.00038682 | 0.00038682 | 0.00038681 | 5.1042e-05 | 1.1659e-05 | 1 |
+| Q8_0 | 0.0017245 | 0.0027793 | 0.0027702 | 0.0027702 | 0.0027494 | 5.4356e-05 | 0.1146 | 0.99918 |
+| Q4_0 | 1.4056e-05 | 2.7343e-05 | 0.00049649 | 0.00049649 | 0.00049648 | 5.8747e-05 | 0.88417 | 0.94827 |
+| Q4_1 | 1.5291e-05 | 4.0384e-05 | 0.00058987 | 0.00058987 | 0.00058986 | 6.8731e-05 | 0.82125 | 0.97384 |
+| Q4_K | 7.1683e-06 | 1.8245e-05 | 0.00058766 | 0.00058766 | 0.00058766 | 5.7862e-05 | 0.77336 | 0.92361 |
+| Q5_K | 1.0785e-05 | 2.4111e-05 | 0.00039782 | 0.00039782 | 0.00039782 | 5.5787e-05 | 0.50336 | 0.98948 |
+| Q6_K | 6.8419e-06 | 1.798e-05 | 0.00041379 | 0.00041379 | 0.00041379 | 5.0123e-05 | 0.79212 | 0.98077 |
+
+The worst same-weight PCM relative RMSE was 0.0027703 and the minimum PCM cosine was 0.99999618. Stop logits differed by at most 0.008780, with identical decisions. The observed noise difference was zero. Every case had matching prefix IDs and sample count. On the combined BF16 fixture, CPU executed 614 projection groups. Auto used 241 CPU and 373 Vulkan groups. Strict Vulkan used 614 Vulkan groups with 615 submissions including initialization. Every Auto and Vulkan row recorded nonzero device activity for each interface.
+
+### Locating the Q8_0 continuation difference
+
+The prefix and random draws agree. The first visible difference is already in the semantic state supplied to diffusion after prefill. Let `d` be `native["semantic"][0] - official["semantic"][0]` and `W` be the original 2,048 × 512 `fsq_layer.out_proj.weight` matrix widened from BF16. A single finite scalar quantization step moves the result by one column of `W` divided by 9. Searching both signs and all columns gives the same minimum for CPU, Auto and Vulkan. The maximum absolute entry of `d + W[:, 90] / 9` is at most 5.20e-6 (zero-based column 90). The next-best residual exceeds 0.0139. This is consistent with one rounding boundary crossing. The first step's latent relative RMSE is 0.00138. The original acceptance limits apply unchanged.
+
+### Default-parameter greeting
+
+As an additional stress test, the BF16 CPU CLI and HTTP server received `你好，欢迎使用语音合成。` and seed 123 with no explicit steps, guidance or length. All three independently generated PCM outputs match the upstream text prefix, 16-patch stop sequence and duration (122,880 samples, 2.56 s). Worst waveform relative RMSE is 0.09480, cosine 0.99549 and spectral cosine 0.99823. The float and PCM comparisons pass the audio limits, with little headroom on relative RMSE.
+
+Applying the short-request latent and stop-logit limits to the **free-running** trajectories fails. Latent relative RMSE is 0.08801 vs 0.01 and maximum logit difference is 0.44115 vs 0.05. Initial noise agrees. The first seven patches have latent relative RMSE at most 0.001043. On patch eight, the semantic difference matches a single negative FSQ step in column 149 of the same projection (maximum residual 7.43e-7). Subsequent patches condition on different audio. This result is reported outside the 108-row short-request matrix.
+
+[History replay](history.py) compared every official prediction to Rust at the same audio history. The worst of 16 single-patch latent relative errors was 7.543e-5, with aggregate 2.596e-5 and maximum stop-logit error 1.145e-5. This diagnostic passes the original intermediate limits. It explains the amplification of small numerical differences during generation. It gives no guarantee of trajectory agreement on longer inputs, different voices or other devices.
 
 ## Focused checks and regressions
 

@@ -62,6 +62,8 @@ curl --fail-with-body -sSN "$url" -H 'Content-Type: application/json' \
 
 ## 验证与性能
 
+同一随机种子可以复现初始噪声。后续生成会把上一块音频作为输入，舍入差异可能改变离散量化值，并在后续音频块中放大。在额外的 16 块中文样例中，停止位置一致，波形误差在阈值内，独立生成的潜变量与停止分数超过短样例的误差上限。逐块提供相同历史时，两个指标均通过。详见[逐块对照](../../tools/oracle/voxcpm2/validation.md#default-parameter-greeting)。
+
 [复现命令](../../tools/oracle/voxcpm2/README.md) · [数值结果](../../tools/oracle/voxcpm2/validation.md) · [同机计时](../../tools/oracle/voxcpm2/performance.json)
 
 在 Apple M4、16 GiB、4 线程下，使用 BF16、种子 123、10 步扩散和输入「你好。」测得以下单次墙钟时间，单位为秒。所有模式都在第 4 块自然停止，输出时长 0.64 秒。

@@ -79,6 +79,10 @@ for b in cpu auto vulkan; do
 done
 python "$o/compare.py" --reference "$w/ref" --native "$w/natural" --pcm \
     --formats BF16 --cases natural --output "$w/natural.json"
+python "$o/check_interfaces.py" "$m/VoxCPM2-BF16.gguf" --compute cpu \
+    --output "$w/defaults/BF16/cpu" --cases greeting
+python "$o/history.py" --reference "$w/ref" --native "$w/defaults" --output "$w/greeting-history.json"
+
 mkdir -p "$w/fallback/BF16"
 ln -s "$(pwd)/$w/native/BF16/cpu" "$w/fallback/BF16/cpu"
 VK_ICD_FILENAMES="$w/missing.json" VK_DRIVER_FILES="$w/missing.json" \
@@ -89,3 +93,14 @@ python "$o/compare.py" --reference "$w/ref" --native "$w/fallback" \
 ```
 
 With the same missing ICD environment, both programs must reject `--compute vulkan`. The CLI needs `--model`, `--tts --prompt Hi --out "$w/unexpected.wav"` and the server needs `--model` and `--tts`. The disconnect check reads a single streaming patch, verifies that a concurrent generation is refused, closes the stream and checks that the next request can use the model.
+
+### Inspecting autoregressive drift
+
+The extra greeting runs on the BF16 CPU with only the input and seed supplied. `history.py` checks the independently generated audio, text prefix and stop decisions. It also runs the official model with native patch history. Each prediction is saved **before** the native patch replaces it as the input for the next step. The substituted waveform is discarded. This isolates single-step errors without connecting either production entry point to the reference.
+
+For a separate stress test, apply the short-request intermediate limits to the two freely evolving trajectories. The measured 16-patch fixture fails those two internal limits on this host even though its waveform and stop decisions pass. The command below reproduces that failure and writes the unmodified metrics before exiting nonzero. See [the investigation](validation.md#default-parameter-greeting).
+
+```sh
+python "$o/compare.py" --reference "$w/ref" --native "$w/defaults" \
+    --formats BF16 --backends cpu --cases greeting --output "$w/greeting-independent.json"
+```
