@@ -98,7 +98,16 @@ for name in 1s 1.01s 1.5s; do
 done
 ```
 
-## 门槛
+## BF16 参考门槛
+
+`--check` 使用下表的固定阈值。失败时 stdout 和 stderr 都列出失败数量、
+检查点名称和从 0 开始的序号，进程退出码为 1。未指定 `--check` 时只报告差异。
+
+复测其他精度时，将转换命令的 `--quant` 改为 `f16` 或 `q8_0`，并将
+`RMI_SEARCH_ASR_MMPROJ` 指向对应的 `-F16.gguf` 或 `-Q8_0.gguf`。
+沿用 BF16 oracle 可测量量化后相对原模型的偏差。Q8_0 权重和激活的量化
+误差会随层累积，不能直接用 BF16 阈值判定 Q8_0 内核是否正确。
+验证内核需要使用相同量化权重和激活规则的独立参考实现。
 
 | 检查点 | max-abs | 相对 RMSE | 最小 cosine | 说明 |
 |---|---:|---:|---:|---|
@@ -116,8 +125,8 @@ FFT、GELU、卷积、Q8_0 matmul 和正弦表都是有损/不同累加顺序的
 ## 限制
 
 - 只验证音频塔，不覆盖 30B decoder、tokenizer 生成结果或 Search 工具循环；
-- 没有跑 F16/Q8_0 mmproj 的运行时音频塔；
-- 没有 GPU 路径；
+- `Qwen3AudioModel` 仅在 CPU 上执行，音频塔的 conv2d 没有 Vulkan 实现；
+- Q8_0 尚无独立的同精度验收阈值；
 - 没有完整 63 GB 主模型转换或 CLI/HTTP 端到端转写。
 
 实测结果与覆盖矩阵见 [`validation.md`](validation.md)。

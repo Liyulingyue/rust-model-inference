@@ -179,7 +179,10 @@ def main() -> None:
         print(f"wrote {args.json_out}")
     failures = [result for result in results if not result["passed"]]
     if failures:
-        print(f"{len(failures)} checkpoint(s) missed the declared gate", file=sys.stderr)
+        names = ", ".join(f"{row['name']}[{row['occurrence']}]" for row in failures)
+        summary = f"FAIL: {len(failures)}/{len(results)} checkpoints missed the declared gate: {names}"
+        print(summary, flush=True)
+        print(summary, file=sys.stderr)
         if args.check:
             raise SystemExit(1)
     elif args.check:

@@ -93,6 +93,10 @@ JSON 入口 `/v1/audio/transcriptions_json` 接受 base64 WAV 的 `input` 字段
 
 ## 5. 对齐与限制
 
+`Qwen3AudioModel` 音频塔仅在 CPU 上运行，三层 conv2d 没有 Vulkan 实现。
+上面的 Q8_0 示例用于转写。复现数值对齐时请使用 BF16 音频塔，Q8_0 在
+Transformer 和最终投影处会超出 BF16 的相对 RMSE 阈值 `1e-3`。
+
 - **音频塔**：mel 使用 Transformers Whisper 前端的 trimmed 版本（丢掉最后一个
   STFT 帧、`1e-10` floor）；卷积/Transformer 按官方 `n_window=50`、
   `n_window_infer=800` 切窗；尾部不足 1 秒的 chunk 只保留官方

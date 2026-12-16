@@ -88,9 +88,10 @@ K-quant 目前不由本转换器直接生成。共享 `utils/quantize_gguf.py` �
 - 真实 BF16 mmproj 导出成功：1,304,643,872 字节、526 个张量，SHA256
   `ddf66bd8e39e38c84ae3bc5ef7bc139e17d8785c427fe919a71ecb874cc36506`；
   第一个源分片中的 525 个音频张量全部映射成功。
-- 真实音频塔 trace 已与官方 Transformers 5.6.2 参考做容差对齐，覆盖完整
+- BF16 音频塔 trace 已与 Transformers 5.6.2 参考做容差对齐，覆盖完整
   chunk 与 1/50 帧尾部 chunk；FFT、GELU、卷积、Q8_0 matmul 和正弦表不做逐位
-  对齐。详见 [`tools/oracle/search_asr/validation.md`](../../oracle/search_asr/validation.md)。
+  对齐。Q8_0 的 Transformer 和投影输出超出 BF16 阈值。详见
+  [`tools/oracle/search_asr/validation.md`](../../oracle/search_asr/validation.md)。
 
 尚未运行完整 63 GB 主模型转换、30B 端到端 ASR 生成或 Search 工具循环；
 本目录交付转换器、无权重测试和真实 mmproj 导出。

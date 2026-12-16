@@ -10,8 +10,8 @@
 1.50 s）覆盖完整 chunk、1 帧尾部 chunk 和 50 帧尾部 chunk；所有检查点通过
 [`compare_trace.py`](compare_trace.py) 的 `--check` 门禁。
 
-这不等同于 30B 主模型端到端转写：完整 63 GB 转换、CLI/HTTP 生成、F16/Q8_0
-mmproj 运行时、GPU 和 Search 工具循环都未验证。
+音频塔仅支持 CPU。`Qwen3AudioModel` 的三层 conv2d 没有 Vulkan 实现。
+完整 63 GB 转换和 30B CLI/HTTP 生成尚未验证，Search 工具循环未实现。
 
 ## 固定资产
 
@@ -19,6 +19,8 @@ mmproj 运行时、GPU 和 Search 工具循环都未验证。
 |---|---:|---|
 | `model-00001-of-00013.safetensors` | 4,997,903,800 | `d5517c7f60661bb302a5372f4eb8135345d1691e4c3827be1b9b997529819e9f` |
 | `mmproj-Search-ASR-BF16.gguf` | 1,304,643,872 | `ddf66bd8e39e38c84ae3bc5ef7bc139e17d8785c427fe919a71ecb874cc36506` |
+| `mmproj-Search-ASR-F16.gguf` | 1,304,643,872 | `fe6000373a7c8c8aceb5326ddf19012e1e7bc4d2050cba984012285f3ca2b14a` |
+| `mmproj-Search-ASR-Q8_0.gguf` | 710,826,272 | `9aed9998fca4e5129c97e59cab9d40f89e64c460e4373bb10a67d91dc177bde7` |
 | `parity-1s.wav` | 32,044 | `4019be72ba68f31330a562a4bf280c3effc067f58504d053d2c2bec8f8fbefa3` |
 | `parity-1.01s.wav` | 32,364 | `4baf31d16adbf0bbb4358fd5938ec3ed47be3a7a15ab931c042fdba9d831f2e0` |
 | `parity-1.5s.wav` | 48,044 | `a000a1ec9aa2a5bb4eb9e0020366d6970b1954d748af3cfa1825fc1968acfea0` |
@@ -94,6 +96,25 @@ Python 3.9 `.venv` 中的 torch 2.5.1，CPU 单线程、F32；官方语义固定
 `max-8` 的 bin，Rust 与 torch 在这些 bin 上的绝对差可到 `3.7e-3`，但模型
 实际消费的 normalized/padded 张量在 clamp 后 max-abs 只有 `1.66e-4`。
 
+## F16、Q8_0 与 BF16 参考的差异
+
+2026-12-16 在 macOS arm64 CPU 上复测，使用相同的三个 WAV 和 BF16
+参考输出。F16 三组全部通过，Transformer 和投影的最大相对 RMSE
+分别为 `2.37418e-4` 和 `2.98910e-4`。
+
+下表为 Q8_0 相对 RMSE。每组只有这两个检查点超出 BF16 的
+`1e-3` 阈值，PCM、mel 和卷积均通过。三次 `--check` 都返回 1，
+stdout 末行和 stderr 均列出相同的两个失败项。
+
+| WAV | `asr.after_transformer` | `asr.projected` |
+|---|---:|---:|
+| 1.00 s | 0.00900664 | 0.0196408 |
+| 1.01 s | 0.033215 | 0.0366893 |
+| 1.50 s | 0.0101937 | 0.0199843 |
+
+这些值包含 Q8_0 量化损失。BF16 阈值不能直接用于验收 Q8_0，
+还需同精度参考来分离实现误差。此处保留原阈值，不按这三组结果反推门槛。
+
 ## 覆盖矩阵
 
 | 项目 | 状态 |
@@ -103,9 +124,9 @@ Python 3.9 `.venv` 中的 torch 2.5.1，CPU 单线程、F32；官方语义固定
 | 真实 525 个音频张量映射 | **通过** |
 | 主模型 579 张量结构对照 | **通过**（未加载 30B 权重） |
 | Tokenizer / chat template 契约 | **通过** |
-| F16 mmproj 运行时音频塔 | 未跑 |
-| Q8_0 mmproj 运行时音频塔 | 未跑 |
-| GPU 音频塔 | 未跑 |
+| F16 mmproj 运行时音频塔 | CPU 通过（3 个 fixture） |
+| Q8_0 mmproj 运行时音频塔 | CPU 运行成功，3 组均超出 BF16 阈值，同精度对齐待验证 |
+| GPU 音频塔 | 未实现，缺少音频 conv2d 的 Vulkan 路径 |
 | 完整 63 GB 主模型转换 | 未跑 |
 | 30B CLI/HTTP 端到端转写 | 未跑 |
 | Search 工具循环 | **未实现**（出现工具标记时明确报错） |
@@ -117,7 +138,7 @@ cargo test --locked --lib models::qwen3::asr -j 4
 cargo test --locked --lib app::server::server_mode_tests -j 4
 cargo check --locked --bin rust-model-inference
 ./.venv/bin/python -m unittest \
-  tools.converter.search_asr.test_convert_search_asr -v
+  tools.converter.search_asr.test_convert_search_asr tools.oracle.search_asr.test_compare_trace -v
 ```
 
 覆盖 prompt 的 audio placeholder 数量、无 system turn、assistant 前缀、
