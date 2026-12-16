@@ -1,10 +1,22 @@
-//! CPU and device parity for the EmbeddingGemma-2 vision tower.
+//! CPU and device parity for the EmbeddingGemma-2 towers.
 //!
-//! The vision tower is the one EmbeddingGemma-2 path whose attention runs on
-//! the device: the patches attend in both directions over every patch, which
-//! the decoder-shaped device attention cannot express, so the tower uses the
-//! fused bidirectional kernel instead. This test pins the device result to
-//! the CPU one.
+//! The vision tower is the one EmbeddingGemma-2 path whose attention ran on
+//! the device first: the patches attend in both directions over every patch,
+//! which the decoder-shaped device attention cannot express, so the tower uses
+//! the fused bidirectional kernel instead.
+//!
+//! The text tower is the other: its attention takes the device too, with a
+//! token-distance band mask (the sliding layers see the keys within 512
+//! tokens of the query, on both sides). The audio tower's conformer attention
+//! stays on the host -- it is 1% of the audio path's arithmetic, and the
+//! kernel it would need (a relative position bias with a tanh gate) does not
+//! exist -- but its projections take the device like the other two towers'.
+//!
+//! The projections of all three towers take the device's batched matmul when
+//! the shape pays for it (the trace shows 218 device matmuls with 260 rows
+//! for the text tower on the media path). That path had never been checked
+//! numerically, so it is checked here too: a device path that no test pins is
+//! a path nobody knows.
 //!
 //! Run with:
 //!   RMI_EMBEDDINGGEMMA_2=/path/to/embeddinggemma-2-F16.gguf \
@@ -12,7 +24,10 @@
 //!     --test embeddinggemma_2_device_parity -- --nocapture
 
 use rust_model_inference::compute::ComputePolicy;
-use rust_model_inference::models::embeddinggemma2::EmbeddingGemmaVisionModel;
+use rust_model_inference::core::tokenizer::EncodeOptions;
+use rust_model_inference::models::embeddinggemma2::{
+    EmbeddingGemmaAudioModel, EmbeddingGemmaTextModel, EmbeddingGemmaVisionModel,
+};
 use rust_model_inference::TensorSource;
 use std::sync::Arc;
 
@@ -83,5 +98,164 @@ fn vision_tower_device_matches_cpu() {
     assert!(
         similarity > 0.999,
         "device vision tower drifted from the CPU result: cosine={similarity}"
+    );
+}
+
+/// The text tower's projections and its attention take the device. That path
+/// had never been compared against the CPU one, so this is the first number
+/// for it.
+#[test]
+fn text_tower_device_matches_cpu() {
+    let Some(path) = std::env::var_os("RMI_EMBEDDINGGEMMA_2") else {
+        eprintln!("RMI_EMBEDDINGGEMMA_2 is unset; skipping the device parity check");
+        return;
+    };
+    let loader = rust_model_inference::GGUFLoader::from_file(path).expect("load GGUF");
+    let source: Arc<dyn TensorSource> = Arc::new(loader);
+    let tokenizer =
+        rust_model_inference::BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
+            .expect("tokenizer");
+    // The media path's size: the soft tokens of an image run the text tower
+    // with about 260 tokens, and a short prompt would hide the difference
+    // between the two summation orders (a five-token prompt came out
+    // bit-identical).
+    let prompt = "a photo of a cat on a mat in front of a window ".repeat(20);
+    let token_ids = tokenizer.encode(
+        &prompt,
+        EncodeOptions {
+            add_special: true,
+            parse_special: true,
+        },
+    );
+    assert!(
+        token_ids.len() > 200,
+        "the prompt is too short: {}",
+        token_ids.len()
+    );
+    let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), 8).expect("text model");
+
+    let cpu = {
+        let _scope = ComputePolicy::Cpu.enter_legacy_scope();
+        model.forward(&token_ids).expect("text tower on the CPU")
+    };
+
+    rust_model_inference::ops::float::enable_gpu();
+    let device = {
+        let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
+        model.forward(&token_ids).expect("text tower on the device")
+    };
+
+    assert_eq!(device.len(), cpu.len());
+    let l2 = relative_l2(&device, &cpu);
+    let similarity = cosine(&device, &cpu);
+    eprintln!("text tower device vs cpu: relative_l2={l2:.8} cosine={similarity:.8}");
+    assert!(
+        l2 < 0.02,
+        "device text tower drifted from the CPU result: relative_l2={l2}"
+    );
+    assert!(
+        similarity > 0.999,
+        "device text tower drifted from the CPU result: cosine={similarity}"
+    );
+}
+
+/// The text tower's sliding window only prunes once the sequence is longer
+/// than twice the window. The media path's 260 tokens are shorter than that,
+/// so the band the device kernel applies is inactive there -- a long prompt
+/// is what puts the mask under test.
+#[test]
+fn text_tower_device_matches_cpu_across_the_sliding_window() {
+    let Some(path) = std::env::var_os("RMI_EMBEDDINGGEMMA_2") else {
+        eprintln!("RMI_EMBEDDINGGEMMA_2 is unset; skipping the device parity check");
+        return;
+    };
+    let loader = rust_model_inference::GGUFLoader::from_file(path).expect("load GGUF");
+    let source: Arc<dyn TensorSource> = Arc::new(loader);
+    let tokenizer =
+        rust_model_inference::BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
+            .expect("tokenizer");
+    // The window is 512 tokens, so the band only prunes beyond 1025 tokens.
+    let prompt = "a photo of a cat on a mat in front of a window ".repeat(85);
+    let token_ids = tokenizer.encode(
+        &prompt,
+        EncodeOptions {
+            add_special: true,
+            parse_special: true,
+        },
+    );
+    assert!(
+        token_ids.len() > 1025,
+        "the prompt is too short to reach the window: {}",
+        token_ids.len()
+    );
+    let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), 8).expect("text model");
+
+    let cpu = {
+        let _scope = ComputePolicy::Cpu.enter_legacy_scope();
+        model.forward(&token_ids).expect("text tower on the CPU")
+    };
+
+    rust_model_inference::ops::float::enable_gpu();
+    let device = {
+        let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
+        model.forward(&token_ids).expect("text tower on the device")
+    };
+
+    assert_eq!(device.len(), cpu.len());
+    let l2 = relative_l2(&device, &cpu);
+    let similarity = cosine(&device, &cpu);
+    eprintln!(
+        "text tower across the window ({} tokens): relative_l2={l2:.8} cosine={similarity:.8}",
+        token_ids.len()
+    );
+    assert!(
+        l2 < 0.02,
+        "device text tower drifted from the CPU result: relative_l2={l2}"
+    );
+    assert!(
+        similarity > 0.999,
+        "device text tower drifted from the CPU result: cosine={similarity}"
+    );
+}
+
+/// The audio tower's projections take the same device path. Its conformer
+/// attention stays on the host.
+#[test]
+fn audio_tower_device_matches_cpu() {
+    let Some(path) = std::env::var_os("RMI_EMBEDDINGGEMMA_2") else {
+        eprintln!("RMI_EMBEDDINGGEMMA_2 is unset; skipping the device parity check");
+        return;
+    };
+    let loader = rust_model_inference::GGUFLoader::from_file(path).expect("load GGUF");
+    let source: Arc<dyn TensorSource> = Arc::new(loader);
+    let model = EmbeddingGemmaAudioModel::from_source(&source, 8).expect("audio model");
+
+    // Two seconds of mono at 16 kHz: the size the oracle fixture uses.
+    let pcm: Vec<i16> = (0..32000)
+        .map(|index| ((index as f32) * 0.05).sin() as i16 * 3000)
+        .collect();
+
+    let cpu = {
+        let _scope = ComputePolicy::Cpu.enter_legacy_scope();
+        model.encode(&pcm).expect("audio tower on the CPU")
+    };
+
+    rust_model_inference::ops::float::enable_gpu();
+    let device = {
+        let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
+        model.encode(&pcm).expect("audio tower on the device")
+    };
+
+    assert_eq!(device.len(), cpu.len());
+    let l2 = relative_l2(&device, &cpu);
+    let similarity = cosine(&device, &cpu);
+    eprintln!("audio tower device vs cpu: relative_l2={l2:.8} cosine={similarity:.8}");
+    assert!(
+        l2 < 0.02,
+        "device audio tower drifted from the CPU result: relative_l2={l2}"
+    );
+    assert!(
+        similarity > 0.999,
+        "device audio tower drifted from the CPU result: cosine={similarity}"
     );
 }
