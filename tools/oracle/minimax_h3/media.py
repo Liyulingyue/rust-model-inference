@@ -29,20 +29,34 @@ def references():
     ]
 
 
-def write_wav(path, audio):
+def write_wav(path, audio, rate=32000):
     with wave.open(str(path), "wb") as stream:
-        stream.setnchannels(2)
+        stream.setnchannels(audio.shape[0])
         stream.setsampwidth(2)
-        stream.setframerate(32000)
+        stream.setframerate(rate)
         stream.writeframes((audio.T.numpy() * 32768).astype("<i2").tobytes())
+
+
+def resampling(out):
+    from diffusers.modular_pipelines.minimax_h3.before_encoder import MiniMaxH3Ref2VASetupStep
+
+    for rate, channels in [(16000, 1), (22050, 1), (44100, 2), (48000, 2)]:
+        t = torch.arange(rate // 5 + 37)
+        pcm = torch.stack(((t * 521 % 12000) - 6000, (t * 997 % 7200) - 3600))[:channels].float() / 32768
+        write_wav(out / f"ref-{rate}.wav", pcm, rate)
+        stereo = MiniMaxH3Ref2VASetupStep._normalize_audio_condition(pcm, rate, 32000, 22 / 24)
+        stereo.T.numpy().astype("<f4").tofile(out / f"ref-{rate}.f32")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--resampling", action="store_true")
     args = parser.parse_args()
     out = args.out
     out.mkdir(exist_ok=True, parents=True)
+    if args.resampling:
+        resampling(out)
     audio, video, picture = references()
     picture.image.save(out / "reference.png")
     write_wav(out / "audio.wav", audio.audio)

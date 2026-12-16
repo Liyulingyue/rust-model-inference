@@ -21,6 +21,8 @@ test "$(git -C "$DIFF" rev-parse HEAD)" = f53d552036a0d1bd5570782a39cd40cfabf112
 uv pip install --python "$PY" torch==2.15.0 torchvision==0.29.2 \
   transformers==4.57.3 huggingface_hub==0.36.2 numpy==2.5.5 \
   safetensors==0.8.0 gguf==0.19.0 accelerate==1.16.0 pillow==13.0.0 "$DIFF"
+# 非 32 kHz 的独立重采样对照额外使用 torchaudio 的纯 Torch Resample。
+uv pip install --python "$PY" --no-deps torchaudio==2.11.1
 export PYTHONPATH="$DIFF/src:$DIFF:$PWD"
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 cargo build --locked --profile release-fast --features vulkan,parity-trace \
@@ -79,8 +81,9 @@ for mode in with-image mixed; do
   ref conditioning --out "$H3_FIXTURES" --component text "--$mode" --stop 3
   if [ "$mode" = mixed ]; then
     test=mixed_conditioner_matches_transformers
-    "$PY" -m tools.oracle.minimax_h3.media --out "$H3_FIXTURES"
+    "$PY" -m tools.oracle.minimax_h3.media --out "$H3_FIXTURES" --resampling
     probe cpu mixed_reference_files_match_processor_inputs
+    probe cpu native_rate_audio_matches_diffusers
   else
     test=image_conditioner_matches_transformers
   fi

@@ -7,7 +7,9 @@ use crate::{
     core::tensor::TensorSource,
     models::diffusion::{
         dreamx::media::require_ffmpeg,
-        minimax_h3::{Engine, Frames, Kind, Options, Output, Reference, Variant},
+        minimax_h3::{
+            resample_reference, Engine, Frames, Kind, Options, Output, Reference, Variant,
+        },
     },
 };
 use base64::Engine as _;
@@ -31,7 +33,7 @@ struct Input {
     data: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     pub model: Option<String>,
@@ -284,6 +286,7 @@ struct Stream {
     width: Option<usize>,
     height: Option<usize>,
     channels: Option<usize>,
+    sample_rate: Option<String>,
 }
 #[derive(Deserialize)]
 struct Probe {
@@ -308,7 +311,7 @@ fn decode(kind: Kind, bytes: &[u8], options: &Options) -> Result<Reference, Stri
         "ffprobe",
         &[
             "-show_entries",
-            "stream=codec_type,width,height,channels",
+            "stream=codec_type,width,height,channels,sample_rate",
             "-of",
             "json",
             "-i",
@@ -358,8 +361,18 @@ fn decode(kind: Kind, bytes: &[u8], options: &Options) -> Result<Reference, Stri
             .channels
             .filter(|c| matches!(c, 1 | 2))
             .ok_or("reference audio must be mono or stereo")?;
-        let samples = frames * 32000 / 24;
-        let filter = format!("aresample=32000,atrim=end_sample={samples}");
+        let rate = audio
+            .sample_rate
+            .as_deref()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&rate| rate > 0)
+            .ok_or("missing reference sample rate")?;
+        let samples = frames
+            .checked_mul(rate)
+            .map(|n| n / 24)
+            .filter(|&n| n > 0 && n <= MAX_MEDIA / (4 * channels))
+            .ok_or("invalid or oversized native audio buffer")?;
+        let filter = format!("atrim=end_sample={samples}");
         let data = media_command(
             &input,
             "ffmpeg",
@@ -381,6 +394,7 @@ fn decode(kind: Kind, bytes: &[u8], options: &Options) -> Result<Reference, Stri
                 r.pcm.push(x);
             }
         }
+        r.pcm = resample_reference(r.pcm, rate);
     } else if kind == Kind::Audio {
         return Err("missing audio stream".into());
     }
@@ -490,7 +504,17 @@ fn request(cli: &CliOptions, variant: Variant) -> Result<Request, String> {
             .clone()
             .ok_or("use --prompt or --video-request")?,
         references,
-        ..Default::default()
+        model: None,
+        width: None,
+        height: None,
+        frames: None,
+        fps: None,
+        steps: None,
+        seed: None,
+        flow_shift: None,
+        audio_flow_shift: None,
+        reference_image_short_edge: None,
+        canvas_short_edge: None,
     })
 }
 
@@ -651,6 +675,31 @@ mod tests {
         for (i, row) in audio.pcm.as_chunks::<2>().0.iter().enumerate() {
             assert!((row[0] * 32768. - ((i * 521 % 12000) as f32 - 6000.)).abs() < 0.001);
             assert!((row[1] * 32768. - ((i * 997 % 7200) as f32 - 3600.)).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and H3_FIXTURES from tools.oracle.minimax_h3.media --resampling"]
+    fn native_rate_audio_matches_diffusers() {
+        let dir = PathBuf::from(std::env::var("H3_FIXTURES").unwrap());
+        let opts = Options {
+            frames: 22,
+            ..Options::default()
+        };
+        for rate in [16000, 22050, 44100, 48000] {
+            let raw = std::fs::read(dir.join(format!("ref-{rate}.wav"))).unwrap();
+            let audio = decode(Kind::Audio, &raw, &opts).unwrap();
+            let reference = std::fs::read(dir.join(format!("ref-{rate}.f32"))).unwrap();
+            assert_eq!(audio.pcm.len() * 4, reference.len());
+            let (mut error, mut power) = (0., 0.);
+            for (&x, &bytes) in audio.pcm.iter().zip(reference.as_chunks::<4>().0) {
+                let y = f32::from_le_bytes(bytes) as f64;
+                error += (x as f64 - y).powi(2);
+                power += y * y;
+            }
+            let rel = (error / power).sqrt();
+            eprintln!("reference audio {rate} Hz: rel_rmse={rel}");
+            assert!(rel < 0.0002);
         }
     }
 

@@ -28,6 +28,7 @@ pub fn matches_model(source: &dyn TensorSource) -> bool {
 }
 
 mod audio;
+pub(crate) use audio::resample_reference;
 
 fn trace(name: &str, layer: Option<usize>, values: &[f32]) -> Result<(), String> {
     #[cfg(feature = "parity-trace")]

@@ -12,6 +12,50 @@ use rayon::prelude::*;
 
 const HOP: usize = 800;
 
+/// Match Ref2VA's default torchaudio Resample on the trimmed, native-rate
+/// stereo track. Generate each fractional phase once and keep only its
+/// nonzero Hann-windowed sinc taps. Zero padding preserves the signal origin.
+pub(crate) fn resample_reference(input: Vec<f32>, rate: usize) -> Vec<f32> {
+    const TARGET: usize = 32_000;
+    if rate == TARGET {
+        return input;
+    }
+    let (mut a, mut b) = (TARGET, rate);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let (up, down) = (TARGET / a, rate / a);
+    let samples = input.as_chunks::<2>().0;
+    let len = (samples.len() as u64 * up as u64).div_ceil(down as u64) as usize;
+    let cutoff = 0.99 * (up as f64 / down as f64).min(1.);
+    let radius = (6. / cutoff).ceil() as isize;
+    let mut output = vec![0.; 2 * len];
+    let mut taps = Vec::new();
+    for phase in 0..up.min(len) {
+        // The Torch kernel uses an F32 phase offset and F64 sample indices.
+        let center = (phase as f32 / up as f32) as f64 * down as f64;
+        let start = center.floor() as isize - radius;
+        taps.clear();
+        for i in start..=start + 2 * radius {
+            let x = std::f64::consts::PI * ((i as f64 - center) * cutoff).clamp(-6., 6.);
+            let sinc = if x == 0. { 1. } else { x.sin() / x };
+            taps.push((sinc * (x / 12.).cos().powi(2) * cutoff) as f32);
+        }
+        for (block, n) in (phase..len).step_by(up).enumerate() {
+            let first = (block * down) as isize + start;
+            let skip = (-first).max(0) as usize;
+            let offset = first.max(0) as usize;
+            let mut row = [0_f32; 2];
+            for (&w, sample) in taps[skip..].iter().zip(&samples[offset..]) {
+                row[0] = w.mul_add(sample[0], row[0]);
+                row[1] = w.mul_add(sample[1], row[1]);
+            }
+            output[2 * n..2 * n + 2].copy_from_slice(&row);
+        }
+    }
+    output
+}
+
 // Build only one input tile at a time. Flattening [out, channel, kernel]
 // in the converter lets all weighted convolutions share the projection path.
 fn conv(

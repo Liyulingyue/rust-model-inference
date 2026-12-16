@@ -105,6 +105,6 @@ curl --fail-with-body http://127.0.0.1:8080/v1/videos/generations \
 | `canvas_short_edge`、`reference_image_short_edge` | 默认 768 和 2048。范围为 32 至 2048 的 32 倍数。前者用于自动画布和参考视频，按 768 × 1344 的面积上限缩放后取整。后者独立控制 Ref2VA 图片 |
 | `references` | FL2VA 接受 `first`、`last` 各至多一个，按此顺序。Ref2VA 按数组顺序接受至多 9 张 `image`、3 个 `video` 和 3 个 `audio`，总计至多 12 项。单项只能给 `path` 或 `data` 之一 |
 
-参考图片支持 PNG、JPEG、WebP。参考视频统一到 24 fps，至少需 13 个有效帧才能构成一对 2 fps 视觉采样。参考音频支持单声道或双声道，统一到 32 kHz 双声道。视频自带的声音先于该视频进入序列。参考媒体按目标时长截断。请遵守[模型卡的输入范围](https://huggingface.co/MiniMaxAI/MiniMax-H3)，参考视频和独立音频每段建议 2 至 15 秒。程序分别检查按目标时长截取后的视频和独立音频总长，每种合计至多 15 秒。内嵌音轨按视频处理。解码单次读取的时限为 5 分钟。请求 JSON 上限 96 MiB，解码 Base64 后的媒体文件合计上限 64 MiB，服务器返回的 MP4 上限 128 MiB。
+参考图片支持 PNG、JPEG、WebP。参考视频统一到 24 fps，至少需 13 个有效帧才能构成一对 2 fps 视觉采样。参考音频支持单声道或双声道，按原采样率截取后，用 Hann 窗 sinc 重采样为 32 kHz 双声道。视频自带的声音先于该视频进入序列。参考媒体按目标时长截断。请遵守[模型卡的输入范围](https://huggingface.co/MiniMaxAI/MiniMax-H3)，参考视频和独立音频每段建议 2 至 15 秒。程序分别检查按目标时长截取后的视频和独立音频总长，每种合计至多 15 秒。内嵌音轨按视频处理。解码单次读取的时限为 5 分钟。请求 JSON 上限 96 MiB，解码 Base64 后的媒体文件合计上限 64 MiB，服务器返回的 MP4 上限 128 MiB。
 
 不支持 `stream`、聊天采样参数、KV 缓存、JEV 或逐 token 输出。底层推理流程见[开发说明](../develop/MINIMAX_H3.md)。
