@@ -67,11 +67,48 @@ The device rows were measured on a second host, see
 | Q8_0 | same CLI, `...-q8_0.gguf` | JSON | 35/35 exact; HTTP 200 exact |
 | Q4_0 | same CLI, `...-q4_0.gguf` | JSON | 35/35 exact; HTTP 200 exact |
 | Q4_K | same CLI, `...-q4_k.gguf` | JSON | 35/35 exact; HTTP 200 exact |
+| Q4_1 | same CLI, `...-q4_1.gguf` | multipart and JSON | 35/35 exact; HTTP 200 exact; 48/56 on the sample matrix |
+| Q5_K | same CLI, `...-q5_k.gguf` | multipart and JSON | 35/35 exact; HTTP 200 exact; 47/56 on the sample matrix |
+| Q6_K | same CLI, `...-q6_k.gguf` | multipart and JSON | 35/35 exact; HTTP 200 exact; 51/56 on the sample matrix |
 | Auto | `--compute auto` | not run | CPU fallback, `reason=build_without_vulkan`; 35/35 exact |
 | strict Vulkan | `--compute vulkan` | runs | the shared projections go to the device and the text matches the CPU byte for byte (en/ko/zh spot check); the one-shot run is slower than the CPU (4.07 s against 2.25–2.29 s) because the weights have to be transposed on the host and copied over |
 
 Measured CLI/HTTP timings and peak RSS are in
 [`performance.json`](performance.json).
+
+## The three new block formats
+
+The converter's `--outtype` now takes `q4_1`, `q5_k` and `q6_k` (the shared
+quantizer already supported them), and the runtime accepts the three types
+for the cohere projections. The word timestamp heads (`align.*`) stay in
+their float type: they are a few kilobytes and they decide the word
+boundaries, so a 4-bit block would cost accuracy for no size.
+
+Measured on this Linux host (48 cores, 16 threads, `release-fast --features
+vulkan`, the fixed 10.02 s sample, 35 output tokens):
+
+| Format | GGUF | load | transcribe | fixed sample |
+|---|---|---|---|---|
+| `q4_1` | 2,205,896,128 B | 0.127 s | 2.668 s | exact |
+| `q5_k` | 2,322,828,736 B | 0.127 s | 2.538 s | exact |
+| `q6_k` | 2,571,310,528 B | 0.165 s | 3.756 s | exact |
+
+Both HTTP forms (multipart and base64 JSON) return the exact text for the
+three tiers.
+
+The sample matrix (28 samples × verbatim/clean, dither on) shows the
+quantization drift, which is **not** ordered by the bit width:
+
+| Format | exact | drifting samples |
+|---|---|---|
+| BF16 | 56/56 | — |
+| `q6_k` | 51/56 | `es_419-1729__row_000047` (a missing comma), `ja_jp-1744__row_000641` (`ロスB数` for `ロスビー数`), `pl_pl-1769__row_000040` clean (`III wieku p.n. erą` for `III wieku przed naszą erą`) |
+| `q4_1` | 48/56 | the three above plus `en_us-1852__row_000300` (both modes): the reference's `(RockTiv, 2002)` comes out as `Arroctiv, 2002` |
+| `q5_k` | 47/56 | the four above plus `ar_eg-1795__row_000336` |
+
+These are the tiers' own drift, not an implementation error: the same
+samples are exact in BF16, and the dither-off BF16 run already drifts on
+`en_us-1852__row_000300` for the same near-tie reason.
 
 ## The 2.0-nano profile
 
@@ -306,8 +343,6 @@ follows that layout, and the released times come out of it.
   host-side transpose and the copy cost more than the run), which is why
   `--compute auto` keeps a one-shot CLI run on the CPU; the steady state of a
   resident server is faster on the device.
-- The Q4_1, Q5_K and Q6_K tiers: the shared quantizer supports them, the
-  converter's `--outtype` list does not.
 - The original safetensors directory as a direct runtime input; the GGUF is
   the only supported input.
 - Inputs other than 16 kHz mono PCM16 WAV.

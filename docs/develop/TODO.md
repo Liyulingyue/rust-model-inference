@@ -4381,10 +4381,10 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 **关联**：PR #346、TODO-069、`docs/usage/qwen35.md`、
 `tools/oracle/dspark/README.md`（2B 的数字与运行注意已记在那里）。
 
-### TODO-100: Cohere Transcribe 2 —— 六档 GGUF、设备投影、nano 档与词级时间戳已通，Auto 策略已定，只剩三档量化 — ❌ 未做
+### TODO-100: Cohere Transcribe 2 —— 九档 GGUF、设备投影、nano 档、词级时间戳与 Auto 策略都通 — ✅ 已完成（2026-12-15）
 
-**状态**：❌ 未做（2026-12-10 记下，2026-12-11 更新设备路径的数字，2026-12-11
-补上 nano 档；2026-12-15 补上 CPU encoder 优化与 Auto 策略）。
+**状态**：✅ 已完成（2026-12-10 记下，2026-12-11 更新设备路径的数字，2026-12-11
+补上 nano 档；2026-12-15 补上 CPU encoder 优化、Auto 策略与三档量化）。
 `src/models/cohere_asr_v2/` 与
 `tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
@@ -4396,7 +4396,9 @@ nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档�
 其余差一帧以内；nano 档 953 词里 924 词相等）。
 CPU encoder 也已并行化并重写了 subsampling 卷积（固定样本的 CLI transcribe 快约
 1.4× / 1.8×，文本与词级时间逐位不变）。
-剩下三档量化这一块。
+Auto 策略也定了（一次性的 CLI 请求留在 CPU，常驻 server 用设备，严格 Vulkan 按通用
+规则卸载共享投影）。三档量化（q4_1/q5_k/q6_k）已导出并跑通。
+这一档没有剩余项。
 
 **已知的数**（本机 NVIDIA GPU / 48 核 / Linux，`release-fast --features vulkan`，
 `artifacts/jfk.wav`，16 线程）：
@@ -4463,8 +4465,8 @@ kernel）。这台机器上单核实测该 kernel 22.6 GFLOPS，而机器的 FMA
 
 **两块缺口**：
 
-1. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
-   本来就支持，转换器的 `--outtype` 列表没有。
+1. ~~**缺 Q4_1 / Q5_K / Q6_K 三档**~~ ✅（本轮）：转换器与运行时的白名单都放开了，
+   每档的 CLI/HTTP 与样本矩阵数字见下面的「待做」第 3 条。
 2. ~~**Auto 不是加速**~~ ✅（本轮）：一次性的 CLI 请求现在留在 CPU 上。设备路径要在
    第一个 token 之前在主机上转置权重并拷过去，本档这笔开销比整趟还贵（本机 NVIDIA GPU
    + 48 线程 Xeon：设备 3.10–3.29 s 对 CPU 2.30–2.50 s，16 线程、固定样本）⇒
@@ -4498,8 +4500,14 @@ kernel）。这台机器上单核实测该 kernel 22.6 GFLOPS，而机器的 FMA
    里 2.0 档 942 词中 910 词相等、nano 档 953 词中 924 词相等，其余差一帧以内。
    差额的来源是 log-mel 前端：官方抽取器用 Torch 的随机流加 1e-5 的 dither，
    本实现是另一条同分布的噪声，被逐特征归一化放大在安静频带上。
-3. **补三档**：转换器 `--outtype` 放开 q4_1/q5_k/q6_k（量化器已支持），每档跑一遍
-   CLI + JSON HTTP 并记录文本是否漂移（量化档的漂移要单独记，不与实现误差混写）。
+3. ~~**补三档**~~ ✅（本轮）：转换器 `--outtype` 放开 q4_1/q5_k/q6_k（共享量化器本来就
+   支持 ✓），运行时把这三个类型加进 cohere 的投影白名单。每档：固定样本的 CLI 与两种
+   HTTP（multipart 与 base64 JSON）都逐字一致；官方 28 样本 × 2 模式的 exact 数是
+   **48/56（q4_1）、47/56（q5_k）、51/56（q6_k）** —— 漂移**不按位宽排序**（K-quant 的
+   scale 搜索有时比 legacy 4-bit 块落得更差），差的都是量化漂移（标点、一个假名、
+   `en_us-1852__row_000300` 那个 near-tie），与实现误差分开记。词级时间戳的头
+   （`align.*`）保持浮点不量化：它们只有几 KB，却决定词边界。
+   详见 `tools/oracle/cohere_transcribe/validation.md`。
 4. ~~**Auto 策略**~~ ✅（本轮）：规则落在 `ComputePolicy::one_shot_device_path_pays_off`
    与 `ComputePolicy::resolve_for_one_shot`（共享层，别档照抄即可），一次性请求回落
    CPU 并打印后端选择，常驻 server 保留设备，严格 `--compute vulkan` 按通用规则卸载
