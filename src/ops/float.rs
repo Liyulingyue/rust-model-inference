@@ -565,6 +565,22 @@ thread_local! {
     static SCALAR_DISPATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Opt-in switch for the vectorised F16 GeGLU (`RMI_GEGLU_APPROX=1`).
+///
+/// The default path evaluates libm's `tanhf` per element and is bit-exact
+/// against llama.cpp's F16 GEGLU. The opt-in path keeps the same F16
+/// rounding steps but computes the activation with the AVX2
+/// Cephes-based approximation, which is faster and still lands on the same
+/// F16 value for the overwhelming majority of the elements.
+///
+/// The environment variable is read **once, on first call**, and cached for
+/// the lifetime of the process, like [`scalar_mode`].
+#[inline]
+pub fn geglu_approx_mode() -> bool {
+    static GEGLU_APPROX: OnceLock<bool> = OnceLock::new();
+    *GEGLU_APPROX.get_or_init(|| std::env::var_os("RMI_GEGLU_APPROX").is_some())
+}
+
 /// Reference arithmetic for one synchronous graph, without changing other sessions.
 pub(crate) struct ScalarDispatchScope {
     previous: bool,

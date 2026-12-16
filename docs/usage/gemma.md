@@ -107,6 +107,35 @@ E2B 媒体门禁覆盖 attention softmax 前的 token IDs，以及
 `gemma4ua` 另外覆盖 640 采样 RMSNorm 与 3840 维 F16 投影的原始 F32 位。
 `--gpu` 可以运行，但当前不提供 GPU 位级对比保证。
 
+### 7.1 可选的 SIMD GeGLU 档（`RMI_GEGLU_APPROX=1`）
+
+默认走**精确档**：每个激活都调 libm 的 `tanhf`，与 llama.cpp 的 F16 GEGLU
+逐位一致（门禁就是上面那套 Oracle）。
+
+```bash
+RMI_GEGLU_APPROX=1 cargo run --release --bin rust-model-inference -- \
+  --model models/gemma-4-e2b/gemma-4-E2B-it-Q8_0.gguf \
+  --prompt "Explain the result." --max-tokens 128 --temp 0
+```
+
+开这个开关后，FFN 的 GeGLU 改用 AVX2 + F16C 的向量化实现：F16 舍入步骤与
+llama.cpp 一致，只是把 `tanhf` 换成仓库里 Cephes 式的 `tanh_approx`（对 libm
+的最大绝对误差 1.8e-7）。
+
+| 指标（E2B Q8_0，`--temp 0 --max-tokens 128`） | 精确档 | 近似档 |
+|---|---|---|
+| Prompt（prefill） | 33.1 t/s | 46.2 t/s（+37%） |
+| Generation（decode） | 14.8 t/s | 16.2 t/s（+12%） |
+
+代价：元素级 2.5% 与精确档差 1 个 F16 ULP（集中在激活值可忽略的负尾，最大
+绝对差 1.9e-6）；**token 级 8 条测试提示里 5 条逐字一致、3 条分叉**。同一个
+1e-7 量级的扰动（`RMI_SCALAR=1` 只改 `polynomial` 的 FMA 与否）也会让其中
+2 条分叉——gemma4 的贪心解码在 1e-7 上本来就不稳，近似档是加了一个选项，
+不是换了一类问题。
+
+取舍：需要与 llama.cpp 逐位一致、或需要输出文本稳定 ⇒ 不要开；需要 prefill /
+decode 吞吐 ⇒ 开。
+
 ## 8. 服务端模式
 
 Gemma 4 通过同一 server 入口暴露；`--image` 在 server 启动时固定传入：

@@ -131,6 +131,68 @@ pub fn gelu_mul_approx_inplace(gate: &[f32], up: &mut [f32]) {
     gelu_mul_inplace(gate, up);
 }
 
+/// Fused GeGLU with llama.cpp's F16 GEGLU semantics, vectorised.
+///
+/// `gelu_ggml_f16` is the bit-exact reference: it rounds the gate to F16
+/// (llama.cpp's `ggml_vec_gelu_f32` keeps the F16-rounded gate), evaluates
+/// libm's `tanhf`, and rounds the result back to F16 (the tensor dtype).
+/// This variant keeps every one of those steps and only swaps the `tanhf`
+/// call for the AVX2 Cephes-based approximation, so the two can differ by no
+/// more than the rounding step of the final F16 store.
+///
+/// `gate[i] = gelu(gate[i]) * up[i]`, the shape llama.cpp's GEGLU op has.
+#[inline(always)]
+pub fn gelu_ggml_f16_approx_mul_inplace(gate: &mut [f32], up: &[f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::ops::has_avx2_fma() && crate::ops::has_f16c() {
+        unsafe { gelu_ggml_f16_approx_mul_inplace_avx2(gate, up) };
+        return;
+    }
+    for (gate_value, up_value) in gate.iter_mut().zip(up.iter()) {
+        *gate_value = gelu_ggml_f16(*gate_value) * up_value;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn gelu_ggml_f16_approx_mul_inplace_avx2(gate: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let c = _mm256_set1_ps(0.044_715);
+    let a = _mm256_set1_ps(0.797_884_6);
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let n8 = gate.len() / 8 * 8;
+    let gate_ptr = gate.as_mut_ptr();
+    let up_ptr = up.as_ptr();
+    let mut i = 0;
+    while i < n8 {
+        let g = _mm256_loadu_ps(gate_ptr.add(i));
+        let u = _mm256_loadu_ps(up_ptr.add(i));
+
+        // llama.cpp keeps the F16-rounded gate: `ggml_vec_gelu_f32` stores the
+        // F16 gate and reads it back before evaluating the activation.
+        let x = _mm256_cvtph_ps(_mm256_cvtps_ph(g, 0));
+
+        let polynomial = _mm256_fmadd_ps(_mm256_mul_ps(c, x), x, one);
+        let inner = _mm256_mul_ps(_mm256_mul_ps(a, x), polynomial);
+        let activation = super::super::math::tanh::tanh_approx_avx2(inner);
+        let gelu = _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, activation)));
+        // llama.cpp computes the activation in F32 and stores it into the F16
+        // gate tensor, so the value that gets multiplied by `up` is the
+        // F16-rounded one.
+        let gelu16 = _mm256_cvtph_ps(_mm256_cvtps_ph(gelu, 0));
+        let product = _mm256_mul_ps(gelu16, u);
+        _mm256_storeu_ps(gate_ptr.add(i), product);
+        i += 8;
+    }
+    while i < gate.len() {
+        *gate_ptr.add(i) = gelu_ggml_f16(*gate_ptr.add(i)) * *up_ptr.add(i);
+        i += 1;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn gelu_mul_approx_inplace_avx2(gate: &[f32], up: &mut [f32]) {
@@ -531,6 +593,79 @@ mod tests {
                 assert!(
                     (actual - expected).abs() < 1e-6,
                     "actual={actual}, expected={expected}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gelu_ggml_f16_approx_mul_stays_on_the_reference_value() {
+        if !crate::ops::has_avx2_fma() || !crate::ops::has_f16c() {
+            return;
+        }
+        // Gate values with the spread an FFN gate projection produces: mostly
+        // within ±3, with a tail past ±6.
+        let gate: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32 * 0.017;
+                (t.sin() * 2.4) + ((t * 0.41).cos() * 1.7)
+            })
+            .collect();
+        // `up = 1` keeps the comparison on the activation itself.
+        let up = vec![1.0f32; gate.len()];
+        let mut approx = gate.clone();
+        gelu_ggml_f16_approx_mul_inplace(&mut approx, &up);
+
+        let mut differing = 0usize;
+        let mut max_abs = 0.0f32;
+        let mut max_rel_large = 0.0f32;
+        for index in 0..gate.len() {
+            let expected = gelu_ggml_f16(gate[index]);
+            let actual = approx[index];
+            if actual == expected {
+                continue;
+            }
+            differing += 1;
+            max_abs = max_abs.max((actual - expected).abs());
+            if expected.abs() > 1e-2 {
+                max_rel_large = max_rel_large.max((actual - expected).abs() / expected.abs());
+            }
+        }
+        // The vectorised tanh is accurate to ~2e-7, which is below the F16
+        // granularity of the activation, so the two paths can only land on
+        // neighbouring F16 values. The elements that move are the ones whose
+        // activation is negligible (the negative tail, where the activation
+        // collapses to ~1e-4 and the F16 spacing is 1.2e-7), so the absolute
+        // drift stays microscopic.
+        assert!(
+            max_abs < 4e-6,
+            "SIMD F16 GeGLU moved by {max_abs} (max), {differing}/{} elements differ",
+            gate.len()
+        );
+        assert!(
+            max_rel_large < 2e-3,
+            "SIMD F16 GeGLU relative drift {max_rel_large} on the elements that matter"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gelu_ggml_f16_approx_mul_tail_lengths() {
+        if !crate::ops::has_avx2_fma() || !crate::ops::has_f16c() {
+            return;
+        }
+        for &len in &[1usize, 7, 8, 9, 15, 16, 17, 33] {
+            let gate: Vec<f32> = (0..len).map(|i| (i as f32 * 0.31).sin() * 2.0).collect();
+            let up: Vec<f32> = (0..len).map(|i| (i as f32 * 0.17).cos()).collect();
+            let mut approx = gate.clone();
+            gelu_ggml_f16_approx_mul_inplace(&mut approx, &up);
+            for index in 0..len {
+                let expected = gelu_ggml_f16(gate[index]) * up[index];
+                assert!(
+                    (approx[index] - expected).abs() <= 1e-3 * expected.abs().max(1e-3),
+                    "len={len} lane {index}: approx={} expected={expected}",
+                    approx[index]
                 );
             }
         }
