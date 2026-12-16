@@ -848,6 +848,22 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       只能做**纯转写**（文档口径已经一致，欠的是实现）。
       **要做什么**：端到端补测（转换 → CLI/HTTP → 比文本），以及要么实现工具循环、
       要么把「只做转写」写进对外口径。详见 TODO-121。
+- [ ] **aarch64 上 debug profile 跑全量 lib 测试会 abort 整个进程** ——
+      仓库作者在 #355 的评审里报告（2026-12-16）：**aarch64 + debug profile** 跑全量
+      lib 测试会因 **NEON 未对齐访问**把整个测试进程 abort 掉 ⇒ **后面那些真实失败
+      全部看不到**；release-fast 正常。
+      ⇒ 本地默认的 `cargo test`（test profile = debug）在这台机器上**不可用**：
+      一次 abort 就抹掉整轮结果 ⇒ 「测试红了」与「测试崩了」分不清。
+      CI 也**盖不住**：`ci-suite.sh` 用的是 `cargo test --locked`（**debug** profile），
+      但它只跑在 x86 runner 上；aarch64 那档 job 是**交叉编译后在 qemu 上跑**
+      `scripts/ci-aarch64-suite.sh` 的**过滤名单** ⇒ **aarch64 的全量 lib 测试在
+      任何地方都没跑过**。
+      **未验证**：本次审阅**没有复现**（debug profile 全量编译与运行成本高），也**没有
+      定位到具体那一行**未对齐访问（`src/ops/kernel/f32/neon.rs` 的 `vld1q_f32` 与
+      `src/ops/kernel/f16/neon.rs` 的权重加载都在候选名单里）。
+      **要做什么**：① 复现并定位（拿到 abort 的栈）；② 改成 `read_unaligned` 或让
+      偏移保证对齐；③ 或把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进
+      CI 的 aarch64 job（作者的建议是**另开 PR**）。详见 TODO-122。
 
 ## Low Priority
 
@@ -4972,5 +4988,35 @@ F16/Q8_0 mmproj 运行时、GPU 和 Search 工具循环都未验证**。
    （模型名可以保留，文档已经这么写了）。
 
 **触发时机**：Search-ASR 合并之后 —— 它是**欠账**，不是阻塞合并的问题。
+
+### TODO-122: aarch64 上 debug profile 跑全量 lib 测试会 abort 整个进程
+
+**现状**（2026-12-16，PR #355 上仓库作者的评审意见第 3 条）：在 aarch64 上用
+**debug profile** 跑全量 lib 测试，会因 **NEON 未对齐访问**触发**进程 abort**
+⇒ 后面那些真实失败全部看不到；**release-fast 正常**。
+
+**为什么要紧**：本地默认的 `cargo test`（test profile = debug）在这台机器上**不可用**
+—— 一次 abort 就把整轮结果抹掉 ⇒ 「测试红了」与「测试崩了」分不清 ⇒ 真实回归很容易
+被当成噪声放过。
+
+**CI 也盖不住**：`scripts/ci-suite.sh` 用的是 `cargo test --locked`（**debug** profile），
+但它只跑在 x86 runner 上；aarch64 那档 job 是**交叉编译后在 qemu 模拟器上**跑
+`scripts/ci-aarch64-suite.sh` 的**过滤名单**（只跑 aarch64-only 的那些测试模块）
+⇒ **aarch64 的全量 lib 测试在任何地方都没跑过**。
+
+**未验证**：本条**没有**在本次审阅里复现（debug profile 的全量编译与运行成本高），
+也**没有定位到**具体哪一行未对齐访问。候选：`src/ops/kernel/f32/neon.rs` 的
+`vld1q_f32` 权重/输入加载、`src/ops/kernel/f16/neon.rs` 的 F16 权重加载
+（`vld1q_u16` / `vld1q_f32`），以及 `src/models/embeddinggemma2/audio.rs` 里
+`std::ptr::read` 的那处卷积输入读取。
+
+**要做什么**：
+① 复现并定位（aarch64 + debug profile 跑全量 lib 测试，拿到 abort 的栈）；
+② 修掉未对齐访问（`read_unaligned`，或让偏移保证对齐）；
+③ 或者：把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进 CI 的 aarch64 job
+（现在那档只跑过滤名单）；作者的**建议是另开 PR**。
+
+**触发时机**：aarch64 上有人第一次用 debug profile 跑全量测试时（也就是下次本地
+回归之前）—— 这条会让「跑一遍全量」这个动作本身失去意义。
 
 ---
