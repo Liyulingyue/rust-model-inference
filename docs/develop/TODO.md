@@ -1034,7 +1034,7 @@ hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全�
 
 ### TODO-005: F32 / F16 / BF16 的 SIMD 收敛计划
 
-**状态**：x86_64 部分 ✅ 已完成；下面三条仍开放（代码里有 7 处指向这里）。
+**状态**：x86_64 部分 ✅ 已完成；下面两条仍开放（代码里有 5 处指向这里）。
 
 **已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
 kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
@@ -1046,15 +1046,29 @@ md5 都已记录 baseline。
 
 1. **三档精度共用一个 kernel**。BF16 / F16 / F32 各自的 matmul 仍是一份宏实例化，
    计划收敛到单个 `matmul_f32_vs_f32_simd` 核心（`ops/kernel/simd_avx2.rs`、
-   `f16/mod.rs`、`f32/mod.rs`）。
-2. **rope 的 aarch64 NEON 变体**。`ops/rope/neox.rs` 的 aarch64 分支仍回落到标量
-   —— 但它的测试现在**在 CI 的 aarch64 作业里跑**（QEMU），所以这条一旦动了，
-   回落分支的数值会被当场对拍出来。
+   `f16/mod.rs`、`f32/mod.rs`）。AVX-512 接线（见下面 2026-11-23 补充）后实例化
+   又翻倍（avx2 ×3 + avx512 ×6 含 tiled），**收敛距离比本条写下时更远**。
+2. **`rope_neox_inplace_with_table` 的 aarch64 NEON 变体**（2026-12-16 更正描述）。
+   neox 有**两个 kernel 家族**，只有这一个还缺 NEON：
+   - 主家族（`rope_neox_inplace` → `rope_neox_inplace_neon`）**早就有 NEON**（2026-09
+     就在），其 llama.cpp ARM 真机原始位对拍（`rope_neox_matches_llama_arm_raw_bits`）
+     自 #373 起每次 push 都在 QEMU 里跑——原描述「neox.rs 的 aarch64 分支仍回落到
+     标量」以偏概全，说的是下面这家的缺口。
+   - `with_table` 家族（Breeze / Vela3 / Yue2 调用）是**bf16-round 契约**（每个乘积
+     过 bf16 舍入），与主家族不是重复代码、数值契约不同；它的 aarch64 分支
+     （`neox.rs` 的 `TODO-005` 注释处）仍回落标量，且结构是「检测到 NEON → 跑标量」
+     的怪形状。补 NEON 时要镜像 `with_table_avx2` 的 bf16 舍入序，不是抄主家族。
 
 （原第 2 条「aarch64 的标量参考校验」**已闭合**，2026-12-13：仓库现在**有**
 aarch64 CI 作业，F16 / F32 的 NEON 与 `super::scalar` 的对拍在模拟器上每次 push
 都跑；连同 BF16 / Q1_0 / K-quant 一共 **25 条只在 aarch64 上存在的测试**原先
 一次都没跑过。清单与自查见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.24。）
+
+（2026-12-16 补充：「NEON 代码写好但从未运行」的坑又少一块——#413 给
+`tanh_approx_neon` / `exp_approx_neon`（写好但零调用者，tanh.rs 里那条「待验证」）
+接上第一个调用者：`gelu_ggml_f16_approx_mul_inplace` 的 NEON kernel，参考值测试
+进了 QEMU 套件。#373 修的是**测试层**的坑，#413 这次修的是这对数学 kernel
+**调用层**的坑。见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.38。）
 
 **2026-11-23 补充：AVX-512（zmm）接线（Sapphire Rapids 实测）**。新增
 `src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` / `avx512_matmul_packed_tiled!`
