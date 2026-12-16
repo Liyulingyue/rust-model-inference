@@ -137,6 +137,13 @@ fn prepared_row_test_weights() -> Vec<Weight<'static>> {
         })
         .collect::<Vec<_>>();
 
+    // Valid Q5_0 nibbles at offset 18 look like a NaN scale if the ARM
+    // four-row fast path mistakenly advances by a Q4_0 block.
+    let mut q5_0 = [0xff; 22];
+    q5_0[..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+    let mut q5_1 = [0x87; 24];
+    q5_1[..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+    q5_1[2..4].copy_from_slice(&f32_to_f16(-1.0).to_le_bytes());
     let cases = [
         (GGMLType::F16, leaked_weight_bytes(f16)),
         (GGMLType::BF16, leaked_weight_bytes(bf16)),
@@ -155,6 +162,8 @@ fn prepared_row_test_weights() -> Vec<Weight<'static>> {
             GGMLType::Q6K,
             leaked_weight_bytes(vec![1; 2 * BLOCK_Q6K_SIZE]),
         ),
+        (GGMLType::Q5_0, leaked_weight_bytes(q5_0.repeat(2 * 8))),
+        (GGMLType::Q5_1, leaked_weight_bytes(q5_1.repeat(2 * 8))),
     ];
 
     std::iter::once(f32_weight)

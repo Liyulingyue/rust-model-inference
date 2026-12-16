@@ -708,7 +708,12 @@ impl<'a> Weight<'a> {
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 (&[][..], &[][..], None)
             }
-            GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q8_0 | GGMLType::Q1_0 => {
+            GGMLType::Q4_0
+            | GGMLType::Q4_1
+            | GGMLType::Q5_0
+            | GGMLType::Q5_1
+            | GGMLType::Q8_0
+            | GGMLType::Q1_0 => {
                 let blocks = n_in.div_ceil(32);
                 crate::ops::quantize_q8_0_into(
                     input,
