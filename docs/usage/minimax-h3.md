@@ -64,7 +64,15 @@ TEXT
   --video-frames 124 --steps 30 --compute auto --seed 42 --out cat.mp4
 ```
 
-以上命令使用默认画布，开销很大。需要关键帧时，先在文本中说明图片、镜头和时刻的对应关系。尾帧时刻使用对齐后的帧数除以 24，保留两位小数。例如请求 120 帧会对齐到 124 帧，尾帧时刻为 5.17 秒。Ref2VA 另有[多模态参考指南](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)，需要在描述中明确哪些主体、场景和声音来自哪份输入。下方短提示词只演示参数和参考顺序。
+以上命令使用默认画布，开销很大。下方命令复现一个已与 PyTorch 逐步对照的短样例。用上述提示词和 Q8_0 权重时，首帧能看到窗边的橘猫，随后猫慢慢闭上眼睛。视频不足一秒，音轨很轻，两声道的有效值约为 −63 dBFS。这个样例适合检查画面和解码，不能据此确认声音是否符合描述。
+
+```sh
+"$BIN/rust-model-inference" --model "$FL" --prompt "$PROMPT" \
+  --width 384 --height 256 --video-frames 22 --steps 30 \
+  --compute cpu --threads 8 --seed 42 --out cat-short.mp4
+```
+
+需要关键帧时，先在文本中说明图片、镜头和时刻的对应关系。尾帧时刻使用对齐后的帧数除以 24，保留两位小数。例如请求 120 帧会对齐到 124 帧，尾帧时刻为 5.17 秒。Ref2VA 另有[多模态参考指南](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)，需要在描述中明确哪些主体、场景和声音来自哪份输入。下方短提示词只演示参数和参考顺序。
 
 ## CLI
 
