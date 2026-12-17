@@ -54,7 +54,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 ## 后续层次
 
-第一层只接入官方 `EdgeInstantForConditionalGeneration` 接口。第一层的后续验证包括矩阵中尚未实测的多模态与 JEV 组合、长音频及变帧率实拍视频。F16 KV 需要共享 HybridSession 支持相应缓存布局并验证跨步误差。
+第一层只接入官方 `EdgeInstantForConditionalGeneration` 接口。第一层的定长验证覆盖十种格式、三种计算模式、四种输入和五个入口，共 600 项。长音频及变帧率实拍视频仍待验证。F16 KV 需要共享 HybridSession 支持相应缓存布局并验证跨步误差。
 
 第二层需要扩展混合会话，向语音端提供指定层的回复隐藏行，并接入 `model-duplex.safetensors` 的 Talker、残差码本预测、流式 codec 和波形输出。第三层依赖第二层，接入实时声学状态、`decision.safetensors` 的决策头、打断与续播策略。后两层须分别补齐权重转换、CPU 与设备路径、CLI 和服务入口及官方运行时对齐。当前不支持语音输出、实时双工或 F16 KV。
 

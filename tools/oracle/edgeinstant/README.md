@@ -28,9 +28,11 @@ O=tools/oracle/edgeinstant
 python "$O/reference.py" "$SRC" "$W/fixtures" "$W/oracle" --auto
 python "$O/reference.py" "$SRC" "$W/fixtures" "$W/oracle" --auto --gguf "$G"/edgeinstant-q*.gguf
 cargo build --locked --release --features vulkan,parity-trace --bin rust-model-inference --bin rust-model-server
-python "$O/validate.py" "$B" "$W/fixtures" "$W/measure" "$W/oracle/source.json" "$G/edgeinstant-q8_0.gguf"
+python "$O/validate.py" "$B" "$W/fixtures" "$W/measure" "$W/oracle/source.json" \
+  "$G/edgeinstant-bf16.gguf" "$G/edgeinstant-f16.gguf" "$G/edgeinstant-f32.gguf" \
+  "$G"/edgeinstant-q*.gguf
 python "$O/validate.py" "$B" "$W/fixtures" "$W/measure" "$W/oracle/source.json" "$G/edgeinstant-q8_0.gguf" --compute cpu --routes cli-grouped http-grouped
-python "$O/check.py" "$W/oracle" "$W/measure"
+python "$O/check.py" "$W/oracle" "$W/measure" --require-all
 python "$O/boundaries.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/fixtures"
 EDGEINSTANT_GGUF="$G/edgeinstant-q8_0.gguf" cargo test --locked --test edgeinstant -- --include-ignored
 python -m unittest tools.converter.edgeinstant.test_convert
@@ -85,7 +87,7 @@ RMI_PARITY_TRACE="$J/choice.jsonl" RMI_PARITY_FILTER=edgeinstant.input \
     "$G/edgeinstant-q4_k.gguf" --compute cpu --routes cli-jev
 python -m tools.oracle.edgeinstant.choices "$SRC" "$W/fixtures" "$J/choice.jsonl" \
   "$J/probabilities.json" --gguf "$G"/edgeinstant-q*.gguf
-python "$O/check.py" "$W/oracle" "$W/measure" --choices "$J/probabilities.json"
+python "$O/check.py" "$W/oracle" "$W/measure" --require-all --choices "$J/probabilities.json"
 ```
 
 With `--choices` the selected labels must match the reference. Probability differences between backends are recorded separately from mismatches between CLI and HTTP on the same backend.
