@@ -5,9 +5,12 @@
 //! direct prequantized callers dequantize their Q8 input to F32.
 //!
 //! Module structure mirrors the BF16 / F32 kernels so x86_64 AVX2+FMA+F16C
-//! and aarch64 NEON paths can dispatch transparently.  See
-//! `docs/TODO.md` TODO-005 for the SIMD coverage plan and the future
-//! `matmul_f32_vs_f32_simd` core that should subsume these kernels.
+//! and aarch64 NEON paths can dispatch transparently.  The three dtypes
+//! share one `avx2_matmul_packed!` macro; what stays per dtype is the unpack
+//! (F16 is `cvtph`, and it needs the F16C gate), because load/convert is the
+//! dtype's own difference.  See `docs/develop/COMPLETED_NOTES.md` §4.41 for
+//! why there is deliberately no single "matmul_f32_vs_f32_simd" core on top
+//! of it.
 //!
 //! Forward-path SIMD dispatch: `matmul_f16_vs_f32_avx2` / `..._neon`
 //! operate on the F32 input directly (skipping the F32→F16 input
