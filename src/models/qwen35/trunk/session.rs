@@ -1378,13 +1378,15 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         self.processed_tokens
     }
 
-    /// Clear KV cache and scratch state. Use this between unrelated requests
-    /// to free the previous prompt's attention state. Does NOT reallocate
-    /// (just zeros in place).
+    /// Clear the KV cache and replace the per-request scratch state. Keep
+    /// session-level output settings and resident device weights.
     pub fn reset(&mut self) {
         let cfg = &self.model.trunk().config;
         self.kv_cache.clear();
         let mut fresh = Qwen35Scratchpad::new(cfg, self.capacity.min(self.prefill_batch_size));
+        // The vocabulary projection is selected at session creation. A fresh
+        // microphone window must keep the same contract as the resident GPU.
+        fresh.hidden_only = self.scratch.hidden_only;
         #[cfg(feature = "vulkan")]
         if let (Some(new), Some(old)) = (&mut fresh.qwen4, &mut self.scratch.qwen4) {
             // Uploaded head weights are immutable; only CPU sequence state resets.

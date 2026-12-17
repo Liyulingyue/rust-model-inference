@@ -2913,6 +2913,31 @@ fn dense_kv_snapshots_return_token_major_post_rotary_values() {
 }
 
 #[test]
+fn feature_session_keeps_its_output_contract_across_window_resets() {
+    let mut model = tiny_dense_session_model();
+    let mut session = Qwen35Session::new_for_features(
+        &mut model,
+        2,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    #[cfg(feature = "parity-trace")]
+    if super::trace::token_major() {
+        return;
+    }
+    for _ in 0..3 {
+        session.reset();
+        session.enable_hidden_rows(&[]).unwrap();
+        let logits = session.step(&[1.0; 8], 2, &[[0; 4], [1; 4]]).unwrap();
+        assert!(logits.is_empty());
+        assert_eq!(session.last_hidden(2).unwrap().len(), 8);
+    }
+}
+
+#[test]
 fn half_kv_snapshots_include_both_prefill_and_decode_at_odd_capacity() {
     let mut model = tiny_dense_session_model();
     let mut session = Qwen35Session::new_with_kv(
