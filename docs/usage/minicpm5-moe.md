@@ -54,6 +54,8 @@ F32 和 F16 KV 都可选。省略 `--threads` 或传 `--threads 0` 时使用可�
 
 在 16 GiB 的 Apple M4 上，官方 Q4_K_M 的[同一段 32 token 回复](../../tools/oracle/minicpm5_moe/validation.md#native-activation-timings)实测 CPU 为 17.39 token/s，常驻 Vulkan 为 17.49 token/s。生成 64 token 时，两者的回复在后段出现差异。Vulkan 更早返回首段文字（0.306 秒，CPU 为 0.581 秒），CPU 后续解码较快（23.09 token/s，Vulkan 为 20.39 token/s）。运行时负载和文件缓存会影响结果。
 
+在 NVIDIA 机器（aarch64）上结论反过来，常驻图更快：64 token 稳态解码 37.0 token/s（CPU 28.7），1281 token 预填充 5.40 秒（CPU 31.6 秒）。同一 prompt 下 CPU 与常驻 Vulkan 的回复在第 50 个字符处分叉，CPU 与 `--compute auto` 的回复完全一致。该平台上常驻 Vulkan 的 8 个 logit 行与 llama.cpp 参考逐 token 一致，而 CPU 路径在 raw 的第三个 token 上与参考分叉（两个候选只差 0.07 logit）⇒ 这是已知的平台差异，同一条 prompt 在 CPU 与设备路径上可能给出不同的后半句（TODO-131）。该平台的完整口径见[实测记录](../../tools/oracle/minicpm5_moe/validation.md#nvidia-machine-on-aarch64)。
+
 预填充时，多个 token 选中同一专家，可以成对计算并复用权重。逐 token 解码时，每层选出的 16 个专家互不相同。按官方 Q4_K_M 的张量大小计算，每生成一个 token 约需读取 1.57 GB 权重，实际内存流量取决于缓存。因此即使每步只提交一次，短请求的 GPU 吞吐也可能低于 CPU。比较后端时建议使用[同一套 HTTP 测速命令](../../tools/oracle/minicpm5_moe/README.md#performance-reproduction)，分别看首次请求、后续请求和解码速度。
 
 在 Apple 集成 GPU 上，若权重和会话缓冲的估算总量超过设备堆的 60%，首次加载会打印 `expert_window=true`。此时注意力、KV、路由和专家计算都在 GPU 上。每个 MoE 层需要读回所选专家 ID，主机将去重后的专家权重复制到可复用的单层缓冲区。这会增加提交和传输次数，避免一次常驻过多权重。
