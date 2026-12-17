@@ -191,6 +191,27 @@ CASE="$OUT/guided30-q8"
   --out "$OUT/guided30-cpu-cli"
 ```
 
+复现同一提示词的 124 帧检查时，给 `joint` 传 `--frames 124`，将 `CASE` 和输出目录换成新路径。给 `exercise` 设置 `--compute vulkan --timeout 72000`，并在命令前加 `RMI_ATTENTION_CHECK_TRACE=1`。这组输入每次去噪有 4,059 行，29 次去噪共 1,450 个联合注意力块。
+
+### 长序列的单步检查
+
+以下用较小的 160×128 画布触发长序列路径，文本、视频和双声道音频分别占 2、740 和 414 行。CPU 使用线程池并行处理注意力头。设备端在每次非因果联合注意力之后复查 9 个位置。开启 `RMI_ATTENTION_CHECK_TRACE` 可在 `out.log` 中查看 `keys=1156` 的复核结果。完整输出仍逐项与相同权重的 PyTorch 参考比较。
+
+```sh
+CASE="$OUT/pooled-q8"
+"$PY" -m tools.oracle.minimax_h3.joint --model-dir "$ROOT" --format q8_0 \
+  --out "$CASE" --prompt 'A cat' --end-to-end --width 160 --height 128 \
+  --frames 124 --steps 2 --seed 42
+for backend in cpu auto vulkan; do
+  entry=cli
+  if [ "$backend" = auto ]; then entry=http; fi
+  RMI_ATTENTION_CHECK_TRACE=1 "$PY" -m tools.oracle.minimax_h3.exercise \
+    --model "$ROOT/gguf/minimax-h3-fl2va-q8_0-00001-of-00027.gguf" \
+    --oracle "$CASE" --entry "$entry" --compute "$backend" --threads 8 \
+    --timeout 15200 --out "$OUT/pooled-$backend-$entry" || exit 1
+done
+```
+
 ## 直接对照原始权重
 
 在同一组输入上可以分三次比较。第一次让 `exercise` 读取所选精度的 GGUF 参考，测量 Rust 实现误差。第二次把两份 PyTorch 结果互比，通过 `--source` 单列更换存储精度产生的误差。第三次将同一份 Rust 追踪直接对照原始权重的 PyTorch 输出，测量包含存储和计算影响的实际差异。第三种差异无法通过前两种误差简单相加得到。
