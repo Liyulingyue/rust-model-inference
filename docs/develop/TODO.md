@@ -1059,7 +1059,9 @@ learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`�
 
 ### TODO-005: F32 / F16 / BF16 的 SIMD 收敛计划
 
-**状态**：x86_64 部分 ✅ 已完成；下面两条仍开放（代码里有 5 处指向这里）。
+**状态**（2026-12-16 审阅更新）：x86_64 ✅；rope 两家的 aarch64 NEON 均已闭合（原
+item 2 于 2026-12-16 落地，见下）；**剩 item 1（三档共用 kernel）一条**（代码里有
+4 处指向这里——f16/mod、f32/mod ×2、simd_avx2；rope/neox 的那处已随实现移除）。
 
 **已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
 kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
@@ -1067,22 +1069,22 @@ kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度�
 `--quant f16` 47s → 31s（1.5×）；F32 与 BF16 md5 bit-exact（a7c5e3f5...），三档精度
 md5 都已记录 baseline。
 
-**仍开放的两条**：
+**仍开放的一条**：
 
 1. **三档精度共用一个 kernel**。BF16 / F16 / F32 各自的 matmul 仍是一份宏实例化，
    计划收敛到单个 `matmul_f32_vs_f32_simd` 核心（`ops/kernel/simd_avx2.rs`、
    `f16/mod.rs`、`f32/mod.rs`）。AVX-512 接线（见下面 2026-11-23 补充）后实例化
    又翻倍（avx2 ×3 + avx512 ×6 含 tiled），**收敛距离比本条写下时更远**。
-2. **`rope_neox_inplace_with_table` 的 aarch64 NEON 变体**（2026-12-16 更正描述）。
-   neox 有**两个 kernel 家族**，只有这一个还缺 NEON：
-   - 主家族（`rope_neox_inplace` → `rope_neox_inplace_neon`）**早就有 NEON**（2026-09
-     就在），其 llama.cpp ARM 真机原始位对拍（`rope_neox_matches_llama_arm_raw_bits`）
-     自 #373 起每次 push 都在 QEMU 里跑——原描述「neox.rs 的 aarch64 分支仍回落到
-     标量」以偏概全，说的是下面这家的缺口。
-   - `with_table` 家族（Breeze / Vela3 / Yue2 调用）是**bf16-round 契约**（每个乘积
-     过 bf16 舍入），与主家族不是重复代码、数值契约不同；它的 aarch64 分支
-     （`neox.rs` 的 `TODO-005` 注释处）仍回落标量，且结构是「检测到 NEON → 跑标量」
-     的怪形状。补 NEON 时要镜像 `with_table_avx2` 的 bf16 舍入序，不是抄主家族。
+
+（原 item 2「`rope_neox_inplace_with_table` 的 aarch64 NEON」**已闭合**，
+2026-12-16：`rope_neox_inplace_with_table_neon` 落地——bf16 舍入在整数 lane 里做
+（aarch64 无 bf16 转换指令时 RNE 舍入是纯位运算：加 `0x7fff + lsb` 取高半），
+乘加顺序逐 lane 镜像 `with_table_avx2`/scalar 的 bf16-round 契约；对拍测试
+`rope_neox_with_table_neon_matches_scalar_bits`（对 scalar **逐位**相等，无超越
+函数参与）进 CI 的 aarch64 QEMU 套件（沿用既有 `ops::rope::neox` 过滤器）。原
+「检测到 NEON → 跑标量」的怪形状同 commit 清掉。Breeze / Vela3 / Yue2 在 ARM
+上的 rope 从此走 NEON。主家族的 NEON（`rope_neox_inplace_neon`）早于 2026-09
+就在，见下。）
 
 （原第 2 条「aarch64 的标量参考校验」**已闭合**，2026-12-13：仓库现在**有**
 aarch64 CI 作业，F16 / F32 的 NEON 与 `super::scalar` 的对拍在模拟器上每次 push
