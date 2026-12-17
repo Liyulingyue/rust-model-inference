@@ -191,6 +191,8 @@ def run(checkpoint, args):
         try:
             pred = net(video[None], audio[None], txt, t, indices, tags, positions, vi, ai, ti)
         except PrefixComplete:
+            config = {key: getattr(args, key) for key in ("width", "height", "frames", "seed")}
+            (out / "prefix.json").write_text(json.dumps(config, indent=2) + "\n")
             break
         video[nv_cond:] = sched_v.step(pred.sample[0, nv_cond:], tv, video[nv_cond:]).prev_sample
         audio[na_cond:] = sched_a.step(pred.audio_sample[0, na_cond:], ta, audio[na_cond:]).prev_sample

@@ -76,6 +76,18 @@ done
 
 更换 `FMT` 时重新设置各分片路径，单独生成同精度参考。长序列诊断把 `--component text --stop 3` 的提示词设为 `--prompt "$("$PY" -c "print('A' + ' cat' * 262)")"`，之后重跑 `--prefix` 和对应两项 Rust 测试。此输入跨越 256 行分块边界。
 
+`joint --prefix` 将本次画布、帧数和种子写入 `prefix.json`，Rust 用它重建噪声和位置。更新后需要为旧样例重跑该命令。要单独验证长视频前两个 DiT 块，使用[结构化提示词](../../../docs/usage/minimax-h3.md#提示词)中的 `PROMPT`。这组 Q8_0 输入含 93 个文本 token、3,552 个视频位置和 414 个音频位置，共 4,059 行。
+
+```sh
+test -n "$PROMPT" || exit 1
+export H3_FIXTURES="$OUT/long-canvas"
+ref conditioning --out "$H3_FIXTURES" --component text --stop 3 --prompt "$PROMPT"
+ref joint --out "$H3_FIXTURES" --prefix --width 384 --height 256 --frames 124 --seed 42
+for backend in cpu auto vulkan; do
+  probe "$backend" dit_prefix_matches_diffusers || exit 1
+done
+```
+
 ```sh
 for mode in with-image mixed; do
   export H3_FIXTURES="$OUT/$mode"

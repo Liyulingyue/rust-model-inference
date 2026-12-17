@@ -394,13 +394,40 @@ fn dit_prefix_matches_diffusers() {
         policy,
     )
     .unwrap();
+    #[derive(serde::Deserialize)]
+    struct Prefix {
+        width: usize,
+        height: usize,
+        frames: usize,
+        seed: u64,
+    }
+    let dir = std::path::PathBuf::from(std::env::var("H3_FIXTURES").unwrap());
+    let Prefix {
+        width,
+        height,
+        frames,
+        seed,
+    } = serde_json::from_slice(&std::fs::read(dir.join("prefix.json")).unwrap()).unwrap();
+    let options = Options {
+        width: Some(width),
+        height: Some(height),
+        frames,
+        seed,
+        ..Options::default()
+    };
+    options.validate().unwrap();
+    assert_eq!(options.aligned_frames(), frames);
     let text = fixture("text.3");
     let s = layout::Sequence::new(
         vec![1; text.len() / 5120],
-        Grid { t: 7, h: 2, w: 2 },
-        37,
+        Grid {
+            t: (frames - 5) / 17 * 5 + 2,
+            h: height / 16,
+            w: width / 16,
+        },
+        (frames * 5 + 1) / 3,
         vec![],
-        42,
+        seed,
         0.999,
     );
     relative(

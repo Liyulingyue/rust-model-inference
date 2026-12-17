@@ -1,13 +1,16 @@
 //! One three-modality DiT. No causal mask or KV cache is used in this
 //! stack. Text is refined once, then participates in every joint block.
 use super::{
-    add, attention,
+    add,
     layout::{self, Sequence},
     rms, split_qkv, swiglu, trace,
     weights::{Graph, Run},
     Rotary, Variant,
 };
-use crate::ops::silu_inplace;
+use crate::ops::{
+    nn::{attention_online_pooled, AttentionSpec},
+    silu_inplace,
+};
 
 const D: usize = 5376;
 const EPS: f32 = 1e-5;
@@ -46,7 +49,19 @@ fn self_attention(
             table.apply(v, 128);
         }
     }
-    let h = attention(qkv, 56, 56, 128, false)?;
+    let h = attention_online_pooled(
+        qkv,
+        AttentionSpec {
+            query_tokens: x.len() / D,
+            key_tokens: x.len() / D,
+            query_heads: 56,
+            key_value_heads: 56,
+            head_dim: 128,
+            causal: false,
+            scale: 128f64.sqrt().recip() as f32,
+        },
+        &run.g.pool,
+    )?;
     run.project(&format!("{p}.attn.out_proj"), &h)
 }
 
