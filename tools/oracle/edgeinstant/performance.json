@@ -103,6 +103,149 @@
         "elapsed_to_decision": 11.72896,
         "extra_silence_frames": 2
       }
-    }
+    },
+    "baseline": "Prior to speech offload, through 8cd991c3. See streaming_vulkan for the paired measurement and new execution path."
+  },
+  "streaming_vulkan": {
+    "units": "seconds unless indicated. Durations include host work. GPU is MoltenVK on Apple M4.",
+    "weights": "Q8_0, F16 KV, F32 mmproj audio and voice, threads=4, one JSONL session, context limit 1024.",
+    "trace": "Opt-in RMI_COMPUTE_TRACE, counter differences for a warmed 52-row microphone window. No parity dumps.",
+    "before_counters": {
+      "submissions": 12,
+      "host_read_bytes": 35323908,
+      "static_uploads": 0
+    },
+    "after_counters": {
+      "submissions": 6,
+      "host_read_bytes": 819232,
+      "static_uploads": 0
+    },
+    "median_traced_order": "from previous state to current state, JSONL+frontend+tower, input prep+Thinker, acoustic head. Independent medians in seconds over 14 warm reads.",
+    "median_traced": [
+      0.270596,
+      0.13059,
+      0.139716,
+      0.006675
+    ],
+    "microphone": "Manual, 9 consecutive 160 ms frames from spoken.wav, wait for each state, no tracing. The release-fast CPU sample uses 11 frames. Timings are descriptive, not pass criteria.",
+    "release_fast_before_8cd991c3": {
+      "vulkan": {
+        "first": 4.28634,
+        "median_after_first": 0.88582
+      },
+      "cpu": {
+        "first": 0.51921,
+        "median_after_first": 0.42848
+      }
+    },
+    "release_fast_after": {
+      "vulkan": {
+        "first": 0.78346,
+        "median_after_first": 0.27146
+      },
+      "cpu": {
+        "first": 0.52149,
+        "median_after_first": 0.43186
+      }
+    },
+    "release_after": {
+      "vulkan": {
+        "first": 2.95317,
+        "median_after_first": 0.26906
+      },
+      "cpu": {
+        "first": 0.52755,
+        "median_after_first": 0.43814
+      },
+      "auto": {
+        "first": 1.39577,
+        "median_after_first": 0.28469
+      }
+    },
+    "manual_input_during_playback": {
+      "first_pcm_s": 10.853789,
+      "pcm_s": 0.96,
+      "pcm_frames": 12,
+      "max_gap_s": 0.564674,
+      "max_capture_lateness_s": 0.010108,
+      "playback_stall_s": 1.837168,
+      "input_frames": 18,
+      "playing_frames": 8,
+      "state_events": 18,
+      "merged_frames": 0,
+      "median_state_s": 2.670445,
+      "max_state_s": 3.823359
+    },
+    "manual_input_during_playback_6_frames": {
+      "first_pcm_s": 10.728892,
+      "pcm_s": 0.96,
+      "pcm_frames": 12,
+      "max_gap_s": 0.586982,
+      "max_capture_lateness_s": 0.010055,
+      "playback_stall_s": 1.827368,
+      "input_frames": 6,
+      "playing_frames": 2,
+      "state_events": 6,
+      "merged_frames": 0,
+      "median_state_s": 1.423596,
+      "max_state_s": 2.234139
+    },
+    "forced_speech": "Same two F32 conditioning rows, greedy through EOS, 0.56 s rendered. Rust release-fast records the first call and two reused calls. The Python stream timer excludes weight load.",
+    "forced_speech_cpu": [
+      0.598482,
+      0.49439,
+      0.488416
+    ],
+    "forced_speech_vulkan": [
+      1.228518,
+      0.684451,
+      0.732237
+    ],
+    "forced_speech_pytorch_cpu": 0.808882,
+    "commit": "36ff3f05",
+    "build": "Release CLI with debug info disabled, fat LTO. Paired microphone timings, layer probes and speech tests use release-fast with LTO and debug info disabled, 256 codegen units on the main crate. Other local verification jobs exited first. OS background load was not controlled.",
+    "automatic_capture": {
+      "frames": 30,
+      "state_events_before_flush": 17,
+      "elapsed_to_last_state": 5.196169,
+      "decision": "listen",
+      "elapsed_to_decision": 7.087385
+    },
+    "automatic_wait_for_states": {
+      "first": 0.882975,
+      "median": 0.290664,
+      "decision": "listen"
+    },
+    "release_vulkan_serial_repeat": {
+      "input_frames": 9,
+      "first_s": 0.840192,
+      "median_after_first_s": 0.282525,
+      "state_seconds": [
+        0.840192,
+        0.263008,
+        0.26365,
+        0.283905,
+        0.282038,
+        0.286012,
+        0.275477,
+        0.283012,
+        0.284878
+      ]
+    },
+    "manual_input_during_playback_repeat": {
+      "first_pcm_s": 11.881712,
+      "pcm_s": 0.96,
+      "pcm_frames": 12,
+      "max_gap_s": 0.573368,
+      "max_capture_lateness_s": 0.010079,
+      "playback_stall_s": 2.186005,
+      "input_frames": 21,
+      "playing_frames": 6,
+      "state_events": 21,
+      "merged_frames": 0,
+      "median_state_s": 3.022279,
+      "max_state_s": 4.274148
+    },
+    "protocol": "The manual test follows real-time capture and playback clocks. It begins recording at first PCM, reports playback inactive during underruns, then drains delayed input states after playback. No physical devices or acoustic echo."
   }
 }

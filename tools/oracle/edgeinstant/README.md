@@ -123,7 +123,7 @@ EDGEINSTANT_GPU=1 cargo test --release --locked --features vulkan,parity-trace -
   edgeinstant::probes -- --ignored --test-threads 1 --nocapture
 ```
 
-Omit `EDGEINSTANT_GPU` for CPU only. The probes check the F32 heads with fixed inputs and also run the real microphone, acoustic encoder and dialogue prefix for both KV formats. The prompted utterance checks all codes, completed-token offsets, EOS and audio. See [gates and limitations](voice.md).
+Omit both GPU variables for CPU only. Set `EDGEINSTANT_GPU=1` for all three microphone backends and the default CPU speech probes. Set both `EDGEINSTANT_GPU=1` and `EDGEINSTANT_PROBE_GPU=1` to run the fixed Talker, codec and head comparisons on Vulkan as well as the Auto and strict Vulkan microphone probes. The probes check the F32 heads with fixed inputs and also run the real microphone, acoustic encoder and dialogue prefix for both KV formats. The prompted utterance checks all codes, completed-token offsets, EOS and audio. See [gates and limitations](voice.md).
 
 The loopback client additionally requires the Python `websockets` package with its synchronous client. Use fresh output directories. The CLI will refuse to overwrite generated files. The default run checks CLI synthesis and spoken answers, WAV versus streaming PCM, an overlapping microphone frame, ACK, cancellation, stale events, a second answer and final playback. Supplying fixtures adds audio and video answer checks. The separate stdio run sends the recorded speech in microphone frames and waits for an automatic decision.
 
@@ -158,4 +158,41 @@ python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/sampled" \
 "$B/rust-model-inference" --model "$G/edgeinstant-q8_0.gguf" --mmproj "$G/edgeinstant-mmproj.gguf" \
   --audio "$W/sampled/zh.wav" --prompt 'Transcribe this audio.' --temp 0 \
   --kv-cache f16 --max-tokens 38 --threads 4 --compute cpu
+```
+
+
+### Concurrent capture and playback
+
+Run the following on a quiet machine. Leave parity and compute tracing unset for timings. The client warms up one microphone window, commits manually, then starts replaying the recording when the first PCM frame arrives. It feeds 2,560 samples every 160 ms and acknowledges each 1,920-sample output only after 80 ms of simulated playback. It verifies sequence numbers, the amount of audio played and every microphone state including the backlog after playback. During an underrun, the client reports that playback is inactive. The recording is padded with silence if needed. No audio devices are opened.
+
+```sh
+python "$O/duplex_clock.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/fixtures/spoken.wav" \
+  --compute vulkan --kv-cache f16
+```
+
+Pass `--serial 9` instead to send only the first nine microphone frames and wait for each reply. The median excludes the first call. Run again in a separate process with `RMI_COMPUTE_TRACE=1` to check deltas between consecutive `state_head` counters. Stop other benchmarks before comparing timings.
+
+Use `--capture-frames 6` for a bounded 960 ms recording. The default keeps recording until playback ends. A full manual queue is an error. The first PCM interval includes reply setup, excluding microphone warm-up. Playback stalls are measured with no initial playback buffer. Compare the state latency with 160 ms and the maximum PCM gap with 80 ms. For the automatic endpoint policy, run `check_voice.py --only paced` separately. State events there may cover several frames.
+
+### Additional alignment checks
+
+For a voiced window with an empty history, run the following for each Thinker GGUF and both KV formats. The fixture starts 1 s into `spoken.wav` and spans 160 ms. Compare the eight probabilities in `window.json` at matching weight and KV formats. Check the top class over the first six scores, a CPU versus Vulkan maximum absolute difference below 0.02 and an Auto versus Vulkan difference below 0.0001 when Auto selects the device. Check the actual backends of `audio_tower`, `feature_window` and `state_head` in the trace.
+
+```sh
+for mode in cpu auto vulkan; do
+  for kv in f16 f32; do
+    RMI_COMPUTE_TRACE=1 python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" \
+      "$W/window-q8_0-$mode-$kv" --compute "$mode" --kv-cache "$kv" \
+      --fixtures "$W/fixtures" --only window
+  done
+done
+```
+
+Generate a separate reference for the codec KV ring, which wraps at frame 72. This checks both whole-wave and streaming upstream decoders. Omit `EDGEINSTANT_PROBE_GPU` to repeat on CPU.
+
+```sh
+python -m tools.oracle.edgeinstant.voice_reference "$SRC" "$UPSTREAM" "$W/ring" --codec-frames 80
+EDGEINSTANT_REFERENCE="$W/ring" EDGEINSTANT_PROBE_GPU=1 \
+  cargo test --locked --profile release-fast --features vulkan,parity-trace --lib \
+  edgeinstant::probes::voice_against_reference -- --ignored --nocapture
 ```

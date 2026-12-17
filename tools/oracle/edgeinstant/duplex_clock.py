@@ -11,8 +11,10 @@ import threading
 import time
 import wave
 
+VOICE_ACTIVITY = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"}
 
-def replay(proc, pcm, count):
+
+def replay(proc, pcm, count, serial):
     events = Queue()
 
     def read():
@@ -42,6 +44,23 @@ def replay(proc, pcm, count):
     expect("session.created")
     send("session.update", auto_response=False, max_tokens=3)
     expect("session.updated")
+    if serial:
+        times = []
+        for i in range(serial):
+            frame = pcm[5120*i:5120*(i+1)].ljust(5120, b"\0")
+            data = base64.b64encode(frame).decode()
+            start = time.monotonic()
+            send("input_audio_buffer.append", audio=data)
+            t, state = get(180)
+            while state["type"] in VOICE_ACTIVITY:
+                assert 0 <= state["frame"] < i
+                t, state = get(180)
+            assert state["type"] == "input_audio_buffer.state", state
+            assert state["frame"] == i and state["covered_frames"] == 1
+            times.append(t - start)
+        return dict(input_frames=serial, first_s=times[0],
+                    median_after_first_s=statistics.median(times[1:]), state_seconds=times)
+
     send("input_audio_buffer.append", audio=base64.b64encode(bytes(5120)).decode())
     _, warm = expect("input_audio_buffer.state")
     assert warm["frame"] == 0
@@ -87,6 +106,10 @@ def replay(proc, pcm, count):
             assert msg["playing"] == playing[last_state - 1]
             latency.append(t - capture[last_state - 1])
             continue
+        if kind in VOICE_ACTIVITY:
+            # Voice activity is reported for input frames even in manual mode.
+            assert 0 <= msg["frame"] <= last_state
+            continue
         assert msg.get("response_id") == job, msg
         if kind == "response.audio.delta":
             assert msg["seq"] == len(arrival) + 1 and len(base64.b64decode(msg["delta"])) == 3840
@@ -123,12 +146,18 @@ def main():
     p.add_argument("bin", type=Path)
     p.add_argument("model", type=Path)
     p.add_argument("recording", type=Path)
-    p.add_argument("--capture-frames", type=int, default=0, help="limit input to this many 160 ms frames, zero continues through playback")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--capture-frames", type=int, default=0,
+                      help="limit input to this many 160 ms frames, zero continues through playback")
+    mode.add_argument("--serial", type=int, metavar="N",
+                      help="only measure N sequential microphone requests, waiting for each state")
     p.add_argument("--compute", choices=["cpu", "auto", "vulkan"], default="vulkan")
     p.add_argument("--kv-cache", choices=["f16", "f32"], default="f16")
     args = p.parse_args()
     if args.capture_frames < 0:
         p.error("--capture-frames must be nonnegative")
+    if args.serial is not None and args.serial < 2:
+        p.error("--serial requires at least two frames")
     root = args.model.parent
     with wave.open(str(args.recording)) as f:
         assert (f.getnchannels(), f.getsampwidth(), f.getframerate()) == (1, 2, 16000)
@@ -141,7 +170,7 @@ def main():
         "--kv-cache", args.kv_cache, "--duplex",
     ], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
-        print(json.dumps(replay(proc, pcm, args.capture_frames), indent=2))
+        print(json.dumps(replay(proc, pcm, args.capture_frames, args.serial), indent=2))
     finally:
         proc.stdin.close()
         try:
