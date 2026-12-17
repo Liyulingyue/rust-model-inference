@@ -1,4 +1,4 @@
-# Reproducing EdgeIn-Omni-2B Thinker checks
+# Reproducing EdgeIn-Omni-2B checks
 
 Use the complete [ModelScope release](https://modelscope.ai/models/EdgeInstant/EdgeIn-Omni-2B) at `927510e582bdaf975425fb592f0262249a60af41`. The model-side Python modules, configuration, tokenizer and processor are part of the reference. The corresponding [upstream implementation](https://github.com/EdgeInstant/EdgeIn-Omni-2B/tree/ce60d86f8f25127a1659fc9dfb05f5825c7750f4) also has a separate conversation runtime. These checks target `EdgeInstantForConditionalGeneration`, including image, video and audio conditioning.
 
@@ -14,6 +14,7 @@ W=target/edgeinstant
 B=target/release
 mkdir -p "$W/fixtures" "$W/oracle" "$W/measure"
 python -m tools.converter.edgeinstant.convert "$SRC" "$G" --format bf16 f16 f32 q8_0 q4_0 q4_1 q4_k q5_k q6_k q4_k_m
+python -m tools.converter.edgeinstant.voice "$SRC" "$G/edgeinstant-voice.gguf"
 python -m tools.oracle.edgeinstant.inventory "$SRC" "$G"/edgeinstant-*.gguf
 ffmpeg -f lavfi -i color=c=red:s=256x256 -frames:v 1 "$W/fixtures/red.png"
 ffmpeg -f lavfi -i color=c=red:s=64x64:r=2:d=2 -c:v libx264 -pix_fmt yuv420p "$W/fixtures/red.mp4"
@@ -38,7 +39,7 @@ EDGEINSTANT_GGUF="$G/edgeinstant-q8_0.gguf" cargo test --locked --test edgeinsta
 python -m unittest tools.converter.edgeinstant.test_convert
 ```
 
-Pass one or more Thinker GGUFs to `validate.py`. The default runs four fixtures against CLI generation, CLI JEV, HTTP JSON, HTTP SSE and HTTP JEV on CPU, Auto and Vulkan. Use `--compute`, `--routes` and `--kinds` to select specific cells. Use an empty output directory for a new build, or pass `--force` to replace cached results. The harness starts a local server on port 19652 by default. CLI generation captures input IDs and logits through the opt-in parity feature. The shared Vulkan decoder switches to token-by-token prefill while tracing. Compare wall times with tracing off. HTTP requests run with compute diagnostics and without parity tracing.
+Pass one or more Thinker GGUFs to `validate.py`. The default runs four fixtures against CLI generation, CLI JEV, HTTP JSON, HTTP SSE and HTTP JEV on CPU, Auto and Vulkan. Use `--compute`, `--routes` and `--kinds` to select specific cells. Use an empty output directory for a new build, or pass `--force` to replace cached results. The harness starts a local server on port 19652 by default. CLI generation captures input IDs and logits through the opt-in parity feature. The shared Vulkan decoder switches to token-by-token prefill for internal trunk traces. The EdgeInstant-only filters preserve normal prefill batches. Compare wall times with tracing off. HTTP requests run with compute diagnostics and without parity tracing.
 
 `check.py` checks the requested backends, input IDs, generation, rendered replies and per-option probabilities. It prints a dash for unmeasured cells and exits nonzero on failures. Add `--require-all` to reject missing cells too. The grouped smoke uses `--jev-multi`, `/v1/jev/grouped`, `/v1/jev/image_grouped`, `/v1/jev/audio_grouped` and `/v1/jev/video_grouped`. The checker compares the grouped choices and per-option probabilities separately from the five main columns. The full traces can contain prompt content and stay under `target/`.
 
@@ -91,3 +92,60 @@ python "$O/check.py" "$W/oracle" "$W/measure" --require-all --choices "$J/probab
 ```
 
 With `--choices` the selected labels must match the reference. Probability differences between backends are recorded separately from mismatches between CLI and HTTP on the same backend.
+
+## Half precision KV
+
+Use the same fixtures, oracle files and probabilities in a separate directory. A results directory cannot mix cache formats. This changes dense attention storage. Recurrent convolution and SSM state remain F32.
+
+```sh
+python "$O/validate.py" "$B" "$W/fixtures" "$W/half" "$W/oracle/source.json" \
+  "$G/edgeinstant-bf16.gguf" "$G/edgeinstant-f16.gguf" "$G/edgeinstant-f32.gguf" \
+  "$G"/edgeinstant-q*.gguf --kv-cache f16
+python "$O/check.py" "$W/oracle" "$W/half" --choices "$J/probabilities.json" --require-all
+```
+
+## Talker, codec and duplex decisions
+
+Use the pinned upstream Python repository for the reference only. Set `UPSTREAM` to its local checkout. Review the repository and snapshot before loading the Python modules. Use the 16 kHz recording from the speech transcription check above. Set `PYTHONPATH` to the repository root or invoke the scripts as modules.
+
+```sh
+test "$(git -C "$UPSTREAM" rev-parse HEAD)" = ce60d86f8f25127a1659fc9dfb05f5825c7750f4
+cp "$S/tone.wav" "$W/fixtures/spoken.wav"
+export EDGEINSTANT_REFERENCE="$W/voice-ref"
+export EDGEINSTANT_GGUF="$G/edgeinstant-bf16.gguf"
+export EDGEINSTANT_MMPROJ="$G/edgeinstant-mmproj.gguf"
+export EDGEINSTANT_VOICE="$G/edgeinstant-voice.gguf"
+python -m tools.oracle.edgeinstant.live_reference "$SRC" "$UPSTREAM" \
+  "$W/fixtures/spoken.wav" "$EDGEINSTANT_REFERENCE"
+python -m tools.oracle.edgeinstant.voice_reference "$SRC" "$UPSTREAM" \
+  "$EDGEINSTANT_REFERENCE" --conditioning "$EDGEINSTANT_REFERENCE/conditioning.f32"
+EDGEINSTANT_GPU=1 cargo test --release --locked --features vulkan,parity-trace --lib \
+  edgeinstant::probes -- --ignored --test-threads 1 --nocapture
+```
+
+Omit `EDGEINSTANT_GPU` for CPU only. The probes check the F32 heads with fixed inputs and also run the real microphone, acoustic encoder and dialogue prefix for both KV formats. The prompted utterance checks all codes, completed-token offsets, EOS and audio. See [gates and limitations](voice.md).
+
+The loopback client additionally requires the Python `websockets` package with its synchronous client. Use fresh output directories. The CLI will refuse to overwrite generated files. The default run checks CLI synthesis and spoken answers, WAV versus streaming PCM, an overlapping microphone frame, ACK, cancellation, stale events, a second answer and final playback. Supplying fixtures adds audio and video answer checks. The separate stdio run sends the recorded speech in microphone frames and waits for an automatic decision.
+
+```sh
+python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/voice-cpu" \
+  --compute cpu --kv-cache f16 --fixtures "$W/fixtures"
+python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/duplex" \
+  --compute vulkan --kv-cache f16 --only stdio --fixtures "$W/fixtures"
+```
+
+To distinguish Thinker feature error from a change in the subsequent discrete code sequence, replay the exact two conditioning rows of the greedy `Hello.` request through the Python Talker and streaming codec. Compare the WAV against that reference. Keep the original full-model reference for a separate comparison.
+
+```sh
+V="$W/voice-vulkan"
+python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" "$V" \
+  --compute vulkan --kv-cache f16 --trace --only cli
+cat "$V/trace.edgeinstant.voice_feature.f32" "$V/trace.edgeinstant.voice_feature.1.f32" \
+  > "$V/conditioning.f32"
+python -m tools.oracle.edgeinstant.voice_reference "$SRC" "$UPSTREAM" "$V" \
+  --conditioning "$V/conditioning.f32" --wav "$V/read.wav"
+```
+
+Run `python -m tools.oracle.edgeinstant.kv_stats "$W/measure" "$W/half"` after checking both matrices. The paired report requires matching inputs, greedy sequences and choices. It reports maximum changes in selected logits and probabilities for each precision and backend. Use `--formats q8_0` for a single storage format.
+
+For a clocked microphone test replace `--only stdio` above with `--only paced` and use a fresh directory. This sends a warm-up frame, clears the acoustic window, sends the recording plus silence every 160 ms and checks that the reported frame counts account for the entire input. It adds up to two silence frames after draining the queue to allow two consecutive endpoint observations.

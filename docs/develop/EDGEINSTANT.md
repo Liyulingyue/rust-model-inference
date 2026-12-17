@@ -57,7 +57,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 ## 语音输出
 
-`--edgeinstant-voice` 指向本模型的语音 GGUF。直接朗读需要 `--tts` 和 `--mmproj`，使用发布版的一秒静音、系统提示和语音问答前缀。文本首尾空白会去掉，最多 896 个 token，不能包含保留标记。省略 `--tts` 时生成回答并读出，支持原有的图片、音频和视频输入。生成时采集当前回答每个 token 的输入嵌入、第 16 层残差和第 24 层最终归一化结果，分别做 RMS 归一化后送入 Talker。
+`--edgeinstant-voice` 指向本模型的语音 GGUF。直接朗读需要 `--tts` 和 `--mmproj`。用 `--temp 0` 贪心生成，省略温度或用 `--temp 0.9` 启用发布版采样。朗读使用发布版的一秒静音、系统提示和语音问答前缀。文本首尾空白会去掉，最多 896 个 token，不能包含保留标记。省略 `--tts` 时生成回答并读出，支持原有的图片、音频和视频输入。生成时采集当前回答每个 token 的输入嵌入、第 16 层残差和第 24 层最终归一化结果，分别做 RMS 归一化后送入 Talker。
 
 ```sh
 VOICE="$OUT/edgeinstant-voice.gguf"
@@ -98,6 +98,8 @@ curl --fail http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/
 说话边界用 `input_audio_buffer.speech_started` 和 `input_audio_buffer.speech_stopped` 表示。连续两次达到停顿阈值或播放期间出现打断信号时，决策头读取当前对话中第 8、10、12 层的三个位置，发出 `input_audio_buffer.decision`。可选动作是回答、继续听、忽略，播放中则是让出话轮、继续播放、忽略。附和语音通过 `response.backchannel` 的 `audio` 字段发送。
 
 `response.created` 分配 `response_id`。按顺序播放 `response.audio.delta` 的 Base64 `delta` 字段，文字在 `response.text.delta` 中。收到 `response.done` 仅代表生成结束，最后一次 ACK 后才收到 `response.played`。打断时收到 `response.cancelled`，客户端须清空旧帧。历史只保留最近两轮用户录音及已确认听到的回答前缀。新建会话会重置历史。
+
+输入速度高于推理速度时，每次状态事件只描述该批最后一次观测。较短的话轮可能落在两次观测之间。需要每帧结果时，用手动模式并按状态回执控制输入速度。数值门槛和已测延迟见[语音与缓存验证](../../tools/oracle/edgeinstant/voice.md)。
 
 当前双工协议仅处理麦克风和助手语音。相机直播、工具调用、音色克隆、网络断线恢复以及发布版的完整文字规范化均未接入。支持全双工事件和打断，不保证在任意硬件上达到 160 毫秒的状态刷新周期或连续无缓冲播放。长音频、实拍变帧率视频、语音主观质量和长对话未做系统评估。
 

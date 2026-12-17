@@ -2,7 +2,7 @@
 
 ## 范围和方法
 
-本次覆盖 `EdgeInstantForConditionalGeneration` 的文本输出与候选评分。语音输出与双工会话尚未实现，见[分层计划](../../../docs/develop/EDGEINSTANT.md#后续层次)。权重、参考运行及两端复测命令见[复现说明](README.md)。所有测试都在同一台 Apple M4（16 GiB）上完成。使用四个 CPU 线程，最大上下文 512，batch 1，预填充块 64，温度 0，关闭思考。
+本次覆盖 `EdgeInstantForConditionalGeneration` 的文本输出与候选评分。语音输出与双工会话另见[语音验证](voice.md)。权重、参考运行及两端复测命令见[复现说明](README.md)。所有测试都在同一台 Apple M4（16 GiB）上完成。使用四个 CPU 线程，最大上下文 512，batch 1，预填充块 64，温度 0，关闭思考。
 
 - 官方参考为 [ModelScope](https://modelscope.ai/models/EdgeInstant/EdgeIn-Omni-2B) 版本 `927510e582bdaf975425fb592f0262249a60af41` 的代码及原始 safetensors，使用 PyTorch 2.15.0、Transformers 5.12.1、CPU、`dtype="auto"`。用官方处理器渲染问题和媒体，用官方 `generate` 逐步贪心解码。
 - BF16 与 F32 的 187 个矩阵读回后和 BF16 原始值一致。F16 读回的最大绝对误差为 2.98e-8。浮点格式以发布权重运行的模型为对照。视觉塔使用 F16 矩阵，音频塔为 F32。
@@ -36,7 +36,7 @@
 
 ## 覆盖矩阵
 
-每格依次代表文本、图片、音频、视频。`Y` 表示真实权重通过，`-` 表示未验证，`X` 表示失败。共 600 项通过。计算设备列记录混合解码器的实际后端。CPU 路径使用仓库共享 SIMD 和线程池。Auto 以实测分发为准。Vulkan 需要真实设备，视觉、音频和 JEV 仍包含 CPU 阶段。所有组合使用 F32 KV。F16 KV、IQ 导出、语音输出和双工在全部格式与入口上均未实现。
+每格依次代表文本、图片、音频、视频。`Y` 表示真实权重通过，`-` 表示未验证，`X` 表示失败。共 600 项通过。计算设备列记录混合解码器的实际后端。CPU 路径使用仓库共享 SIMD 和线程池。Auto 以实测分发为准。Vulkan 需要真实设备，视觉、音频和 JEV 仍包含 CPU 阶段。此表记录初版 F32 KV。F16 KV 矩阵和语音入口的额外验证见[后续验证](voice.md)。未导出 IQ 格式。
 
 | 权重 | 请求 | 实际 | CLI 生成 | HTTP JSON | HTTP SSE | CLI JEV | HTTP JEV |
 |---|---|---|---|---|---|---|---|
@@ -148,6 +148,7 @@ Q4_K 视频题是设备间偏差最大的样例。原始权重、Q4_K 同格式�
 | `edgeinstant-f16.gguf` | 3775709088 | F16 × 187, F32 × 133 | `c15166168d892ca681ba0b1185fecb9f0cc2bdab816e651b819539b434623a2e` |
 | `edgeinstant-f32.gguf` | 7538261920 | F32 × 320 | `d217ddb831a19f72ac9a1563fef377398e92240c7483cf6820c5964924dedde1` |
 | `edgeinstant-mmproj.gguf` | 2206717376 | F32 × 603, F16 × 100 | `e8b39729b38e040221850d8302b2cc57b656d14b7c0d121392bc38c069e9d25b` |
+| `edgeinstant-voice.gguf` | 1608329984 | F32 × 526 | `cf51f6dbcae7bfb1a3b990252779ca4ecd8f480b2a5e6e0bbc6c057734013a50` |
 | `edgeinstant-q4_0.gguf` | 1071374240 | Q4_0 × 187, F32 × 133 | `2b1b47891900765260a001c8011547835a2e526b38b4686805205dc607046620` |
 | `edgeinstant-q4_1.gguf` | 1188954016 | Q4_1 × 187, F32 × 133 | `1ecc8ca337fc82e1cb007d06f6237bfb00873806426ad4a7635421f93387827e` |
 | `edgeinstant-q4_k.gguf` | 1071374240 | Q4_K × 187, F32 × 133 | `cfa0b3b0ae887821e31f4cafbb86c349f4b29d55705ee47b5d0616b2e0bfc242` |
@@ -158,7 +159,7 @@ Q4_K 视频题是设备间偏差最大的样例。原始权重、Q4_K 同格式�
 
 ## 回归和已知限制
 
-- `boundaries.py` 检查裸模型请求图片/音频、误传主权重作投影器、F16 KV、超出上下文及缺少语音组件的参数均被拒绝。缺少媒体的占位符请求和超出上下文请求在 SSE 开始前返回 HTTP 400。
+- `boundaries.py` 检查裸模型请求图片/音频、误传主权重作投影器或语音组件、超出上下文及缺少语音组件的参数均被拒绝。缺少媒体的占位符请求和超出上下文请求在 SSE 开始前返回 HTTP 400。
 - 在 `e1d564d9` 基线和本分支用同一输入 `2+2=` 生成三步。Qwen3-0.6B-Q8_0 的 CPU、Auto、Vulkan CLI 输出与 HTTP choices 均未改变。Qwen2.5-0.5B-Instruct-Q4_0 的 CPU、Auto CLI 输出不变，HTTP 文本接口与严格 Vulkan 的原有限制仍在。没有对所有共用调用方宣称真实权重回归。
 - 默认库测试基线为 2262 通过、157 忽略、2 失败。接入后为 2265 通过、157 忽略、2 失败。同样的两个既有逐位断言分别是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。没有修改其判定标准。编译目标仍为原来的 9 个二进制。
 - `cargo clippy --locked --features vulkan,parity-trace --no-deps --lib --bin rust-model-inference --bin rust-model-server` 在基线归档和当前分支均报 11 个错误。逐项比较错误内容、文件和行号一致，涉及其他模型的编码器、扩散模型、Yue2 和 torch28 数学常量。EdgeInstant 模块无剩余 Clippy 诊断。
