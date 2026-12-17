@@ -3263,3 +3263,40 @@ TODO-005 原是「F32 / F16 / BF16 的 SIMD 收敛计划」，最后剩的一条
 `with_table_avx2`/scalar 的 bf16-round 契约；对拍测试对 scalar **逐位**相等、
 进 CI 的 aarch64 QEMU 套件；「检测到 NEON → 跑标量」的怪形状同 commit 清掉。
 Breeze / Vela3 / Yue2 在 ARM 上的 rope 从此走 NEON。
+
+#### 留档：AVX-512（zmm）接线记录
+
+TODO-005 的条目本身按它自己的要求移出了 `TODO.md`（"条目暂留作 squash 记录，
+下次清理时移出"），但它同时是**两份已完成工作的唯一记录**：AVX2 共享宏的落地，
+以及 AVX-512（zmm）的接线。两处正文（`TODO.md` 的开头与 SIMD inventory 表）都
+已经写着"见 §4.41 的 AVX-512 接线记录"，所以记录留在本节，不另起编号。
+
+**AVX2 共享宏（2026-10）**：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的
+NEON kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul
+共享 `avx2_matmul_packed!` 宏。实测：Breeze `--quant f32` scalar 234s → AVX2 54s
+（**4.3×**），`--quant f16` 47s → 31s（**1.5×**）；F32 与 BF16 md5 bit-exact
+（`a7c5e3f5...`），三档精度 md5 都已记录 baseline。
+
+**AVX-512（zmm）接线（2026-11-23，Sapphire Rapids 实测）**：新增
+`src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` /
+`avx512_matmul_packed_tiled!` 宏，与 AVX2 宏同构的 16-lane 骨架）+
+`f32/avx512.rs`、`bf16/avx512.rs`（+tiled）、`f16/avx512.rs`（仅 per-token；
+F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
+
+- **Dispatch**：`n_in % 16 == 0 && has_avx512_fma()` 时优先 zmm，否则回落 AVX2
+  （`n_in % 8`）；BF16 追加 `avx512bw`（`vpmovzxwd` zmm），F16 走 F16C ymm ×2 +
+  `vinsertf64x4` 合并（不依赖 AVX512-FP16，Zen4 也可用）。门禁在
+  `src/ops/float.rs`（`has_avx512_fma` / `has_avx512bw`，`RMI_SCALAR=1` 同样能压掉）。
+- **测试**：每档 vs scalar 容差对拍（small/large/tail 3×40）、zmm tiled 与
+  per-token 位级一致（n_in=192 跨 32 行/32 token tile 边界）。
+- **顺带修的两个尾部 bug**（共享 AVX2 宏里发现的）：scalar 尾乘进 lane 累加器会被
+  hsum 按 lane 数重复计数；4-wide 尾 `_mm256_loadu_ps` 超 4 元素越界读。两者都在
+  `n_in % 8 != 0` 的直连调用才可达，而 dispatch 的 `n_in % 8 == 0` 门使**生产
+  路径从未走过**——已加 n_in=42/44 回归测试锁住。
+- **实测**（Xeon Silver 4410Y，单线程，`--release` fat LTO，
+  `avx512_vs_avx2_perf_probe`）：GEMV per-token **1.01×**（8MB 权重带宽 bound，
+  符合预期）、tiled x64 1.11×、**L2 常驻 tiled x64 1.33×**（25.1 → 33.6 GFLOPS）；
+  release-fast 下三者 0.99×/1.05×/1.01×（见 fast-profile-iteration 的 profile
+  门槛说明）。
+- **结论**：解码 GEMV 无收益，prefill/batched 有 1.1-1.33×；接线为 AVX-512 级
+  机器（Granite Rapids / Zen 5）铺路，未测机器无回归（dispatch 按检测位回退）。
