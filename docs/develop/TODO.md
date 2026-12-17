@@ -1286,81 +1286,6 @@ learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`�
 
 ---
 
-### TODO-005: F32 / F16 / BF16 的 SIMD 收敛计划
-
-**状态**（2026-12-16 全部闭合，条目暂留作 squash 记录，下次清理时移出）：
-x86_64 ✅；rope 两家的 aarch64 NEON ✅（原 item 2，2026-12-16 落地）；原 item 1
-「三档共用 kernel」**以「宏即是收敛点」闭合**（理由见下）。结论与教训已抄入
-[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.41。
-
-**已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
-kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
-`avx2_matmul_packed!` 宏。实测：Breeze `--quant f32` scalar 234s → AVX2 54s（4.3×），
-`--quant f16` 47s → 31s（1.5×）；F32 与 BF16 md5 bit-exact（a7c5e3f5...），三档精度
-md5 都已记录 baseline。
-
-**仍开放的一条**——无（原两条均已闭合，记录见下）。
-
-（原 item 1「三档精度共用一个 kernel」**闭合**，2026-12-16，理由是审阅后认定
-「共用」已经发生，且发生在对的那一层——**宏**：
-
-- 三份 dtype 文件里真正不同的只有 unpack 函数，各 3~5 行：f32 是 `loadu`、
-  f16 是 `cvtph`、bf16 是 `slli` 位技巧。**load/convert 指令本来就是 dtype 的
-  本质差异**，且 bf16 的 unpack 不吃 F16C 门禁、f16 吃——这个差异必须留在调用点。
-  FMA 累积循环、尾部处理、行迭代**只写了一份**，在 `avx2_matmul_packed!` 宏体里。
-- 单点维护的收益已经兑现过：2026-11-23 在共享宏里发现的两个尾部 bug，修**一处**
-  三个 dtype + avx512 全部同时修好、回归测试同时锁住。
-- 设想的「收敛到单个 `matmul_f32_vs_f32_simd`」落地形态只能是泛型函数 + unpack
-  trait（等价于把宏换成 trait 单态化）：机器码相同、源码结构同构，**纯换个拼法，
-  零性能/精度收益**，却要冒动 md5 基线的险（F32↔BF16 bit-exact 是 pinned 门禁）
-  ——按仓库自己的口径「没有实测收益不动」，这笔账不成立。
-- 真正剩下的 duplication 是**两份宏骨架**（avx2 的 8-lane 与 avx512 的 16-lane
-  「同构」）——合并它们要参数化 lane 宽度，codegen 不可控、风险真实，**仅在两份
-  骨架同时要改的场合才考虑**，不单独立项。）
-
-（原 item 2「`rope_neox_inplace_with_table` 的 aarch64 NEON」**已闭合**，
-2026-12-16：`rope_neox_inplace_with_table_neon` 落地——bf16 舍入在整数 lane 里做
-（aarch64 无 bf16 转换指令时 RNE 舍入是纯位运算：加 `0x7fff + lsb` 取高半），
-乘加顺序逐 lane 镜像 `with_table_avx2`/scalar 的 bf16-round 契约；对拍测试
-`rope_neox_with_table_neon_matches_scalar_bits`（对 scalar **逐位**相等，无超越
-函数参与）进 CI 的 aarch64 QEMU 套件（沿用既有 `ops::rope::neox` 过滤器）。原
-「检测到 NEON → 跑标量」的怪形状同 commit 清掉。Breeze / Vela3 / Yue2 在 ARM
-上的 rope 从此走 NEON。主家族的 NEON（`rope_neox_inplace_neon`）早于 2026-09
-就在，见下。）
-
-（原第 2 条「aarch64 的标量参考校验」**已闭合**，2026-12-13：仓库现在**有**
-aarch64 CI 作业，F16 / F32 的 NEON 与 `super::scalar` 的对拍在模拟器上每次 push
-都跑；连同 BF16 / Q1_0 / K-quant 一共 **25 条只在 aarch64 上存在的测试**原先
-一次都没跑过。清单与自查见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.24。）
-
-（2026-12-16 补充：「NEON 代码写好但从未运行」的坑又少一块——#413 给
-`tanh_approx_neon` / `exp_approx_neon`（写好但零调用者，tanh.rs 里那条「待验证」）
-接上第一个调用者：`gelu_ggml_f16_approx_mul_inplace` 的 NEON kernel，参考值测试
-进了 QEMU 套件。#373 修的是**测试层**的坑，#413 这次修的是这对数学 kernel
-**调用层**的坑。见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.38。）
-
-**2026-11-23 补充：AVX-512（zmm）接线（Sapphire Rapids 实测）**。新增
-`src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` / `avx512_matmul_packed_tiled!`
-宏，与 AVX2 宏同构的 16-lane 骨架）+ `f32/avx512.rs`、`bf16/avx512.rs`（+tiled）、
-`f16/avx512.rs`（仅 per-token；F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
-Dispatch：`n_in % 16 == 0 && has_avx512_fma()` 时优先 zmm，否则回落 AVX2（`n_in % 8`）；
-BF16 追加 `avx512bw`（`vpmovzxwd` zmm），F16 走 F16C ymm ×2 + `vinsertf64x4` 合并
-（不依赖 AVX512-FP16，Zen4 也可用）。门禁在 `src/ops/float.rs`（`has_avx512_fma` /
-`has_avx512bw`，`RMI_SCALAR=1` 同样能压掉）。
-测试：每档 vs scalar 容差对拍（small/large/tail 3x40）、zmm tiled 与 per-token
-位级一致（n_in=192 跨 32 行/32 token tile 边界）；顺带修复了共享 AVX2 宏的
-**潜在尾部 bug**（scalar 尾乘进 lane 累加器会被 hsum 按 lane 数重复计数；
-4-wide 尾 `_mm256_loadu_ps` 超 4 元素越界读——两者都在 `n_in % 8 != 0` 的直连调用才可达，
-dispatch 的 `n_in % 8 == 0` 门使生产路径从未走过，已加 n_in=42/44 回归测试锁住）。
-实测（Xeon Silver 4410Y，单线程，`--release` fat LTO，`avx512_vs_avx2_perf_probe`）：
-GEMV per-token **1.01×**（8MB 权重带宽 bound，符合预期）、tiled x64 1.11×、
-**L2 常驻 tiled x64 1.33×**（25.1 → 33.6 GFLOPS）；release-fast 下三者
-0.99×/1.05×/1.01×（见 fast-profile-iteration 的 profile 门槛说明）。
-结论：解码 GEMV 无收益，prefill/batched 有 1.1-1.33×；接线为 AVX-512 级机器
-（Granite Rapids / Zen 5）铺路，未测机器无回归（dispatch 按检测位回退）。
-
----
-
 ### TODO-010: Prefill runtime 通用化，避免每个模型重复实现 chunk 调度
 
 **状态**（2026-12-16 审阅更新）：四层设想（Runner / Context / ChunkTxn / Kernel）
@@ -2026,7 +1951,9 @@ if let Some(mut session) = take_gpu_session(scratch, total_tokens, &mut gpu_enab
 - 上面引的「文件头原来写着 `TODO-005: once a CI target exposes aarch64, …`」
   **已被清掉**——现文件头改为正面陈述（「The scalar reference is checked on
   aarch64: the CI's aarch64 job runs this module's tests on the emulator」），
-  即 2026-12-13 更正段描述的清理已完成；
+  即 2026-12-13 更正段描述的清理已完成；（引文里的 **TODO-005** 指的是当年那条
+  「F32 / F16 / BF16 的 SIMD 收敛计划」，它已结案并移出本文档，见
+  [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.41）
 - 姊妹 kernel 对照表可补一行：`f16/neon.rs` 也是向量累加器形态（与
   bf16/neon 同构）——即 f32 是三档里唯一逐 lane 抽回标量的，与本仓库
   「f32↔BF16 bit-exact 是 pinned 门禁」的约束史一致。
