@@ -65,6 +65,27 @@ fn page_ranges(
 }
 
 impl FileWeights {
+    /// Import the eligible pages of `mapping` as read-only storage buffers.
+    ///
+    /// The tensors are views into `mapping`, so the caller keeps its own
+    /// reference alive for as long as it reads those slices. This struct
+    /// holds a reference of its own, so the **pages** stay valid even after
+    /// the caller drops its handle -- but a slice the caller passed in is
+    /// only valid while the caller's own reference is. Pass a clone.
+    ///
+    /// A tensor is imported only when all of this holds:
+    ///
+    /// - it is at least `MIN_WEIGHT` bytes;
+    /// - it lies inside this mapping, and the pages it covers are complete;
+    /// - its start is aligned to the host pointer alignment **and** the
+    ///   remainder inside that first page is a multiple of the device's
+    ///   `min_storage_buffer_offset_alignment`.
+    ///
+    /// The last two are independent conditions: a tensor that starts inside
+    /// a page is imported at the page's start only when the remainder is a
+    /// legal descriptor offset. Which tensors qualify therefore depends on
+    /// the GGUF's own alignment and on the device's limit -- the ones that
+    /// do not qualify are simply not imported.
     pub(crate) fn new(
         context: &'static VulkanContext,
         mapping: Option<Arc<Mmap>>,
@@ -135,6 +156,14 @@ impl FileWeights {
         Ok(result)
     }
 
+    /// The buffer, offset and length of an imported tensor.
+    ///
+    /// `None` when the tensor was not imported -- too small, outside the
+    /// mapping, or not aligned the way a descriptor offset has to be. The
+    /// caller then uploads the tensor the ordinary way; the length is
+    /// rounded up to a word because a descriptor range has to be a multiple
+    /// of four, and the kernels read whole blocks, so the extra bytes are
+    /// never read.
     pub(crate) fn range(&self, tensor: &[u8]) -> Option<WeightRange> {
         let start = tensor.as_ptr() as usize;
         let alignment = self

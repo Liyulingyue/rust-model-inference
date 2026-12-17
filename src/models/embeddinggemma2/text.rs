@@ -251,15 +251,15 @@ impl Linear<'_> {
     fn forward_rows(&self, pool: &ComputePool, input: &[f32], output: &mut [f32], rows: usize) {
         debug_assert_eq!(input.len(), rows * self.weight.n_in);
         debug_assert_eq!(output.len(), rows * self.weight.n_out);
-        // The batched linear runtime is rebuilt for every weight (TODO-049),
-        // so the setup costs more than the projections save at the sizes this
-        // tower sees: the media path runs 260 tokens and is about 0.7 s slower
-        // on the device, a short prompt is far slower. The explicit Vulkan
-        // policy still asks for the device.
+        // The device takes the batch when the shape pays for it. The gate
+        // inside `try_vulkan_rows` refuses the shapes whose output is too
+        // small to cover the dispatch (`rows * n_out` under the shared
+        // threshold), and it refuses everything under the CPU policy. So the
+        // shape decides, and the policy only says whether the device is
+        // allowed at all -- a tower that waits for the policy to name the
+        // device never takes it under `--compute auto`.
         #[cfg(feature = "vulkan")]
-        if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
-            && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
-        {
+        if self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
             return;
         }
         // The batched device path above either took the whole batch or
@@ -291,6 +291,35 @@ impl Linear<'_> {
                     .forward_batched(input_slice, output_slice, n_in, n_out);
             }
         });
+    }
+}
+
+/// The device-side attention: an arena with the q/k/v and the output.
+///
+/// The text tower attends in both directions, and the sliding layers only
+/// see the keys within `sliding_window` tokens of the query. That is the
+/// token-distance band the device kernel applies -- the block-diagonal
+/// patch-grid mask the vision tower uses is the wrong shape here, because a
+/// token distance is not a patch grid.
+#[cfg(feature = "vulkan")]
+struct DeviceAttention {
+    runtime: crate::vulkan::ops::AttentionRuntime,
+    rows: usize,
+}
+
+#[cfg(feature = "vulkan")]
+impl DeviceAttention {
+    fn new(config: &EmbeddingGemmaTextConfig, rows: usize) -> Option<Self> {
+        let context = crate::ops::get_vulkan_context()?;
+        // The widest layer sets the arena: the largest head dimension, and
+        // the largest number of key value heads.
+        let head_dim = config.head_dims.iter().copied().max()?;
+        let kv_heads = config.kv_heads.iter().copied().max()?;
+        let q_capacity = rows.checked_mul(config.n_head.checked_mul(head_dim)?)?;
+        let kv_capacity = rows.checked_mul(kv_heads.checked_mul(head_dim)?)?;
+        let runtime =
+            crate::vulkan::ops::AttentionRuntime::new(context, (q_capacity, kv_capacity)).ok()?;
+        Some(Self { runtime, rows })
     }
 }
 
@@ -356,6 +385,10 @@ pub struct EmbeddingGemmaTextModel<'a> {
     pub(super) per_layer_proj_norm: Vec<f32>,
     pub(super) output_norm: Vec<f32>,
     pub(super) layers: Vec<LayerWeights<'a>>,
+    /// The device attention, built on first use. `None` until then and after
+    /// any failure, in which case the layer falls back to the CPU.
+    #[cfg(feature = "vulkan")]
+    device: std::cell::RefCell<Option<DeviceAttention>>,
 }
 
 impl<'a> EmbeddingGemmaTextModel<'a> {
@@ -578,6 +611,8 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
             per_layer_proj_norm,
             output_norm,
             layers,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
         })
     }
 
@@ -699,6 +734,76 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         Ok(pooled)
     }
 
+    /// Run the layer's attention on the device. `false` means the caller
+    /// should use the CPU path.
+    ///
+    /// The tower's attention is bidirectional: a query sees the keys on both
+    /// sides of it. The sliding layers restrict that to the keys within
+    /// `sliding_window` tokens, which is the token-distance band the device
+    /// kernel applies.
+    ///
+    /// The scale is 1.0, the unit scale Gemma4 uses (per
+    /// llama.cpp/src/models/gemma4.cpp): the head dimension is already
+    /// normalized by the trained projections.
+    #[cfg(feature = "vulkan")]
+    fn device_attention(
+        &self,
+        layer: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        rows: usize,
+        attn_out: &mut [f32],
+    ) -> bool {
+        let cfg = &self.config;
+        let spec = crate::ops::nn::AttentionSpec {
+            query_tokens: rows,
+            key_tokens: rows,
+            query_heads: cfg.n_head,
+            key_value_heads: cfg.kv_heads(layer),
+            head_dim: cfg.head_dim(layer),
+            causal: false,
+            scale: 1.0,
+        };
+        // The device's per-dispatch cost has to be worth the attention. The
+        // rule is the shared one: the automatic policy judges by size (the
+        // query tensor has to be big enough to pay for the submission, so a
+        // short prompt stays on the CPU), and the strict policy has no
+        // threshold -- `--compute vulkan` puts everything that is wired on
+        // the device.
+        let query_elements = spec.query_tokens * spec.query_heads * spec.head_dim;
+        if !crate::compute::ComputePolicy::legacy().shape_pays_for_dispatch(query_elements) {
+            return false;
+        }
+        // The full attention layers have no window, so they take the whole
+        // sequence.
+        let band = if cfg.is_full_attention(layer) {
+            0
+        } else {
+            u32::try_from(cfg.sliding_window()).unwrap_or(u32::MAX)
+        };
+        let mut cell = self.device.borrow_mut();
+        if cell.as_ref().is_none_or(|device| device.rows != rows) {
+            *cell = DeviceAttention::new(cfg, rows);
+        }
+        match cell.as_mut() {
+            Some(device) => {
+                let result = device
+                    .runtime
+                    .forward_banded(q, k, v, attn_out, spec, band)
+                    .is_ok();
+                if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+                    eprintln!(
+                        "compute scope=attention backend={} rows={rows} band={band}",
+                        if result { "Vulkan" } else { "Cpu" }
+                    );
+                }
+                result
+            }
+            None => false,
+        }
+    }
+
     fn forward_layer(
         &self,
         il: usize,
@@ -796,6 +901,13 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         let gqa_ratio = n_head / n_kv;
         // Gemma4 uses scaling=1.0 (no pre-attn scaling, per llama.cpp/src/models/gemma4.cpp).
         let scale = 1.0f32;
+        // The device kernel takes the same mask as the CPU path below: the
+        // sliding layers see the keys within `sliding_window` tokens of the
+        // query, on both sides.
+        #[cfg(feature = "vulkan")]
+        let device_used = self.device_attention(il, &q, &k, &v, n_tokens, &mut attn_out);
+        #[cfg(not(feature = "vulkan"))]
+        let device_used = false;
         // The query rows go to the pool: every (token, head) pair writes its
         // own slice of `attn_out`, so the workers never overlap. One scores
         // row per worker holds only the in-window keys -- `softmax_inplace`
@@ -808,69 +920,73 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         } else {
             n_tokens.min(sliding_window.saturating_mul(2).saturating_add(1))
         };
-        let mut scores_rows = vec![0.0f32; window * self.pool.n_threads()];
-        let q_ptr = q.as_ptr();
-        let k_ptr = k.as_ptr();
-        let v_ptr = v.as_ptr();
-        let out_ptr = attn_out.as_mut_ptr();
-        let scores_ptr = scores_rows.as_mut_ptr();
-        self.pool.compute(move |ith, nth| {
-            let (i_start, i_end) = crate::ops::kernel::f32::scalar::row_range(n_tokens, ith, nth);
-            // SAFETY: the pool runs one dispatch at a time and every worker
-            // owns the row at its own index.
-            let scores =
-                unsafe { std::slice::from_raw_parts_mut(scores_ptr.add(ith * window), window) };
-            let mut out_vec = vec![0.0f32; head_dim];
-            for i in i_start..i_end {
-                for h in 0..n_head {
-                    let kv_h = h / gqa_ratio;
-                    let q_off = i * n_head * head_dim + h * head_dim;
-                    // SAFETY: q holds n_tokens * n_head * head_dim elements.
-                    let q_vec = unsafe { std::slice::from_raw_parts(q_ptr.add(q_off), head_dim) };
-                    // The in-window key range; the boundary is inclusive, so
-                    // the distance `sliding_window` still contributes.
-                    let (j_start, j_end) = if full_attn {
-                        (0, n_tokens)
-                    } else {
-                        (
-                            i.saturating_sub(sliding_window),
-                            i.saturating_add(sliding_window)
-                                .saturating_add(1)
-                                .min(n_tokens),
-                        )
-                    };
-                    for (slot, j) in (j_start..j_end).enumerate() {
-                        let k_off = j * n_kv * head_dim + kv_h * head_dim;
-                        // SAFETY: k holds n_tokens * n_kv * head_dim elements.
-                        let k_vec =
-                            unsafe { std::slice::from_raw_parts(k_ptr.add(k_off), head_dim) };
-                        let mut s = 0.0f32;
-                        for d in 0..head_dim {
-                            s += q_vec[d] * k_vec[d];
+        if !device_used {
+            let mut scores_rows = vec![0.0f32; window * self.pool.n_threads()];
+            let q_ptr = q.as_ptr();
+            let k_ptr = k.as_ptr();
+            let v_ptr = v.as_ptr();
+            let out_ptr = attn_out.as_mut_ptr();
+            let scores_ptr = scores_rows.as_mut_ptr();
+            self.pool.compute(move |ith, nth| {
+                let (i_start, i_end) =
+                    crate::ops::kernel::f32::scalar::row_range(n_tokens, ith, nth);
+                // SAFETY: the pool runs one dispatch at a time and every worker
+                // owns the row at its own index.
+                let scores =
+                    unsafe { std::slice::from_raw_parts_mut(scores_ptr.add(ith * window), window) };
+                let mut out_vec = vec![0.0f32; head_dim];
+                for i in i_start..i_end {
+                    for h in 0..n_head {
+                        let kv_h = h / gqa_ratio;
+                        let q_off = i * n_head * head_dim + h * head_dim;
+                        // SAFETY: q holds n_tokens * n_head * head_dim elements.
+                        let q_vec =
+                            unsafe { std::slice::from_raw_parts(q_ptr.add(q_off), head_dim) };
+                        // The in-window key range; the boundary is inclusive, so
+                        // the distance `sliding_window` still contributes.
+                        let (j_start, j_end) = if full_attn {
+                            (0, n_tokens)
+                        } else {
+                            (
+                                i.saturating_sub(sliding_window),
+                                i.saturating_add(sliding_window)
+                                    .saturating_add(1)
+                                    .min(n_tokens),
+                            )
+                        };
+                        for (slot, j) in (j_start..j_end).enumerate() {
+                            let k_off = j * n_kv * head_dim + kv_h * head_dim;
+                            // SAFETY: k holds n_tokens * n_kv * head_dim elements.
+                            let k_vec =
+                                unsafe { std::slice::from_raw_parts(k_ptr.add(k_off), head_dim) };
+                            let mut s = 0.0f32;
+                            for d in 0..head_dim {
+                                s += q_vec[d] * k_vec[d];
+                            }
+                            scores[slot] = s * scale;
                         }
-                        scores[slot] = s * scale;
-                    }
-                    // Softmax in fp32 (HF upcasts for stability).
-                    crate::ops::softmax::softmax_inplace(&mut scores[..j_end - j_start]);
-                    // Weighted V sum over the same window.
-                    out_vec.fill(0.0);
-                    for (slot, j) in (j_start..j_end).enumerate() {
-                        let v_off = j * n_kv * head_dim + kv_h * head_dim;
-                        // SAFETY: v holds n_tokens * n_kv * head_dim elements.
-                        let v_vec =
-                            unsafe { std::slice::from_raw_parts(v_ptr.add(v_off), head_dim) };
-                        let s = scores[slot];
-                        for d in 0..head_dim {
-                            out_vec[d] += s * v_vec[d];
+                        // Softmax in fp32 (HF upcasts for stability).
+                        crate::ops::softmax::softmax_inplace(&mut scores[..j_end - j_start]);
+                        // Weighted V sum over the same window.
+                        out_vec.fill(0.0);
+                        for (slot, j) in (j_start..j_end).enumerate() {
+                            let v_off = j * n_kv * head_dim + kv_h * head_dim;
+                            // SAFETY: v holds n_tokens * n_kv * head_dim elements.
+                            let v_vec =
+                                unsafe { std::slice::from_raw_parts(v_ptr.add(v_off), head_dim) };
+                            let s = scores[slot];
+                            for d in 0..head_dim {
+                                out_vec[d] += s * v_vec[d];
+                            }
                         }
+                        let dst_off = i * attn_dim + h * head_dim;
+                        // SAFETY: every (token, head) owns this slice.
+                        unsafe { std::slice::from_raw_parts_mut(out_ptr.add(dst_off), head_dim) }
+                            .copy_from_slice(&out_vec);
                     }
-                    let dst_off = i * attn_dim + h * head_dim;
-                    // SAFETY: every (token, head) owns this slice.
-                    unsafe { std::slice::from_raw_parts_mut(out_ptr.add(dst_off), head_dim) }
-                        .copy_from_slice(&out_vec);
                 }
-            }
-        });
+            });
+        }
 
         // Step f: output projection.
         let mut proj_out = vec![0.0f32; n_tokens * n_embd];
@@ -1051,6 +1167,8 @@ mod tests {
                 ffn_up: zero(),
                 ffn_down: zero(),
             }],
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
         }
     }
 

@@ -52,6 +52,19 @@ impl ExpertWindow {
     /// The fence both publishes the new selection and retires all pending
     /// users of the previous layer's window. The next queue submission
     /// publishes the flushed host writes to the expert shaders.
+    ///
+    /// `ids` is the router's selection region, read back as it sits in the
+    /// arena. **Every element is a bit pattern, not a number**: the routers
+    /// write the expert id with `floatBitsToUint(id)`, and the expert shaders
+    /// read it back as `arena.data[expert_ids…]` — the same uint the host
+    /// recovers with `to_bits()`. Writing `float(id)` instead puts
+    /// `0x41100000` where `4` was expected, and the selection is then
+    /// out of range.
+    ///
+    /// `storage` holds the layer's experts back to back, expert 0 first, and
+    /// every expert the same number of bytes. Expert `i` lands at
+    /// `i * stride` in the window, which is the address the expert shaders
+    /// compute from the same id (`chosen * rows`).
     pub(crate) fn stage(
         &mut self,
         commands: &mut TokenCommands<'_>,
@@ -94,6 +107,12 @@ impl ExpertWindow {
     }
 }
 
+/// Mark the experts the router picked.
+///
+/// `ids` holds one expert id per assignment, each as a **bit pattern**:
+/// `f32::from_bits(id)`, which is what the routers write with
+/// `floatBitsToUint(id)` and what the host reads back from the arena. A
+/// plain `f32` value would decode to a huge index and be refused.
 fn mark_selected(mask: &mut [bool], ids: &[f32]) -> Result<(), VulkanError> {
     if ids.is_empty() {
         return Err(VulkanError::UnsupportedShape(

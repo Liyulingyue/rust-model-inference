@@ -647,9 +647,17 @@ impl<'a> Weight<'a> {
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 Some(ActivationFormat::Direct)
             }
-            GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q8_0 | GGMLType::Q1_0 => {
-                Some(ActivationFormat::Q8_0)
-            }
+            // Q5_0 and Q5_1 read the Q8_0 activation the same way Q4_0
+            // does, so they belong to this arm. Leaving them out made
+            // `check_scratch_holds_the_activation` skip them (`None` means
+            // "this type has no prepared path"), and the scratch contract
+            // is a hand-written one -- see COMPLETED_NOTES §3.16.
+            GGMLType::Q4_0
+            | GGMLType::Q4_1
+            | GGMLType::Q5_0
+            | GGMLType::Q5_1
+            | GGMLType::Q8_0
+            | GGMLType::Q1_0 => Some(ActivationFormat::Q8_0),
             GGMLType::Q2K
             | GGMLType::Q3K
             | GGMLType::Q4K

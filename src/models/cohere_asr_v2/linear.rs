@@ -20,7 +20,10 @@ pub(crate) const SUPPORTED_WEIGHT_TYPES: &[GGMLType] = &[
     GGMLType::BF16,
     GGMLType::Q8_0,
     GGMLType::Q4_0,
+    GGMLType::Q4_1,
     GGMLType::Q4K,
+    GGMLType::Q5K,
+    GGMLType::Q6K,
 ];
 
 pub(crate) struct LinearSpec {

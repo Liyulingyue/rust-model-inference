@@ -3097,6 +3097,45 @@ impl BatchedLinearRuntime {
         )
     }
 
+    /// Record a projection whose dispatch does not close with a barrier.
+    ///
+    /// The activation has to be visible to the shader already, so the
+    /// caller quantizes it first and hands the bytes to this projection
+    /// and to the one that follows it. The caller has to put a barrier
+    /// before anything that reads the output.
+    pub(crate) fn record_projection_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        spec: GpuMatmulSpec,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), VulkanError> {
+        let outputs = [(output, n_out, f32_bytes(n_out)?)];
+        if spec.format != GpuWeightFormat::Q8_0 {
+            return Err(VulkanError::UnsupportedShape(
+                "a deferred projection needs Q8_0 weights".into(),
+            ));
+        }
+        self.ops.record_weight_matmul_rows_deferred(
+            commands,
+            bindings,
+            input,
+            self.layout.q8,
+            self.layout.scales,
+            self.layout.sums,
+            self.layout.q8,
+            self.layout.scales,
+            &outputs,
+            n_in,
+            rows,
+            n_in,
+        )
+    }
+
     /// Write the input activation to the shared input region. Must be called
     /// before `record_group_matmul`.
     pub(crate) fn write_input(&self, input: &[f32]) -> Result<(), VulkanError> {
@@ -4398,6 +4437,102 @@ mod video_gpu_tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
+    fn video_gpu_banded_attention_matches_the_cpu_window() {
+        // The band is the mask a sliding-window text tower applies: query
+        // `p` sees the keys within `band` tokens of it, on both sides. The
+        // reference is the CPU window itself -- the same rows, the same
+        // softmax, the same weighted sum -- so the check is against the
+        // result the tower produces, not against another device run.
+        fn banded_reference(
+            query: &[f32],
+            key: &[f32],
+            value: &[f32],
+            spec: AttentionSpec,
+            band: usize,
+        ) -> Vec<f32> {
+            let group = spec.query_heads / spec.key_value_heads;
+            let mut output = vec![0.0f32; query.len()];
+            for query_token in 0..spec.query_tokens {
+                let first = query_token.saturating_sub(band);
+                let last = (query_token + band + 1).min(spec.key_tokens);
+                for query_head in 0..spec.query_heads {
+                    let key_head = query_head / group;
+                    let query_start = (query_token * spec.query_heads + query_head) * spec.head_dim;
+                    let mut scores = Vec::with_capacity(last - first);
+                    for key_token in first..last {
+                        let key_start =
+                            (key_token * spec.key_value_heads + key_head) * spec.head_dim;
+                        let mut score = 0.0f32;
+                        for d in 0..spec.head_dim {
+                            score += query[query_start + d] * key[key_start + d];
+                        }
+                        scores.push(score * spec.scale);
+                    }
+                    let mut maximum = f32::NEG_INFINITY;
+                    for score in &scores {
+                        maximum = maximum.max(*score);
+                    }
+                    let mut total = 0.0f32;
+                    for score in &mut scores {
+                        *score = (*score - maximum).exp();
+                        total += *score;
+                    }
+                    let out_start = (query_token * spec.query_heads + query_head) * spec.head_dim;
+                    for (offset, score) in scores.iter().enumerate() {
+                        let key_start = (first + offset) * spec.key_value_heads * spec.head_dim
+                            + key_head * spec.head_dim;
+                        for d in 0..spec.head_dim {
+                            output[out_start + d] += score / total * value[key_start + d];
+                        }
+                    }
+                }
+            }
+            output
+        }
+
+        let context = crate::vulkan::leaked_test_context();
+        // The narrow kernel (head_dim 128) and the wide one (head_dim 256)
+        // take the band through different code, so both are checked.
+        for (head_dim, band) in [(128usize, 3usize), (256, 5), (256, 64)] {
+            let tokens = 40;
+            let spec = AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: tokens,
+                query_heads: 4,
+                key_value_heads: 2,
+                head_dim,
+                causal: false,
+                scale: 1.0,
+            };
+            let q: Vec<f32> = (0..tokens * 4 * head_dim)
+                .map(|i| (i as f32 * 0.17).sin() * 3.0)
+                .collect();
+            let k: Vec<f32> = (0..tokens * 2 * head_dim)
+                .map(|i| (i as f32 * 0.31).cos() * 3.0)
+                .collect();
+            let v: Vec<f32> = (0..k.len()).map(|i| (i as f32 * 0.13).sin()).collect();
+            let mut runtime = AttentionRuntime::new(context, (q.len(), k.len())).unwrap();
+            let mut actual = vec![0.0; q.len()];
+            runtime
+                .forward_banded(&q, &k, &v, &mut actual, spec, band as u32)
+                .unwrap();
+            let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+            let expected = banded_reference(&q, &k, &v, spec, band);
+            let error = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("banded attention head_dim={head_dim} band={band} max_abs={error}");
+            assert!(
+                error < 1e-4,
+                "head_dim={head_dim} band={band} max_abs={error}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
     fn video_gpu_wide_vae_attention_matches_cpu() {
         let context = crate::vulkan::leaked_test_context();
         let spec = AttentionSpec {
@@ -4561,7 +4696,7 @@ impl AttentionRuntime {
                 query_tokens: query.len() / row_width,
                 ..spec
             };
-            self.forward_tile(query, k, v, target, spec, (0, 0), index == 0)?;
+            self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0)?;
         }
         Ok(())
     }
@@ -4580,7 +4715,34 @@ impl AttentionRuntime {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
-        self.forward_tile(q, k, v, output, spec, (window, grid), true)
+        self.forward_tile(q, k, v, output, spec, (window, grid), 0, true)
+    }
+
+    /// Bidirectional attention with a token-distance band: query `p` sees the
+    /// keys within `band` tokens of it, on both sides.
+    ///
+    /// This is the mask a sliding-window text tower applies, and it is not
+    /// the block-diagonal mask of `forward_windowed`: the band follows the
+    /// token distance, not the patch grid. `band == 0` is full attention.
+    ///
+    /// The queries and the keys are the same sequence -- the band is a
+    /// distance between two rows of one sequence -- so the caller has to
+    /// give the same count for both.
+    pub(crate) fn forward_banded(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        band: u32,
+    ) -> Result<(), VulkanError> {
+        if spec.query_tokens != spec.key_tokens {
+            return Err(VulkanError::UnsupportedShape(
+                "a banded attention is a distance inside one sequence".into(),
+            ));
+        }
+        self.forward_tile(q, k, v, output, spec, (0, 0), band, true)
     }
 
     fn forward_tile(
@@ -4591,6 +4753,7 @@ impl AttentionRuntime {
         output: &mut [f32],
         spec: crate::ops::nn::AttentionSpec,
         (window, grid): (u32, u32),
+        band: u32,
         upload_kv: bool,
     ) -> Result<(), VulkanError> {
         let q_len = product(
@@ -4618,7 +4781,7 @@ impl AttentionRuntime {
             self.ops.write_f32(self.k, k)?;
             self.ops.write_f32(self.v, v)?;
         }
-        self.ops.record_online_attention(
+        self.ops.record_online_attention_banded(
             &commands,
             self.q,
             self.k,
@@ -4627,6 +4790,7 @@ impl AttentionRuntime {
             spec,
             window,
             grid,
+            band,
             spec.query_heads * spec.head_dim,
             false,
             false,
@@ -4655,7 +4819,32 @@ impl Qwen3Ops<'_> {
         kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         self.record_online_attention_impl(
-            commands, q, k, v, output, spec, window, grid, q_stride, round_f16, kv_is_f16, None,
+            commands, q, k, v, output, spec, window, grid, 0, q_stride, round_f16, kv_is_f16, None,
+        )
+    }
+
+    /// The same attention with a token-distance band: query `p` sees the keys
+    /// within `band` tokens of it, on both sides. `band == 0` is the full
+    /// mask of `record_online_attention`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_online_attention_banded(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+        band: u32,
+        q_stride: usize,
+        round_f16: bool,
+        kv_is_f16: bool,
+    ) -> Result<(), VulkanError> {
+        self.record_online_attention_impl(
+            commands, q, k, v, output, spec, window, grid, band, q_stride, round_f16, kv_is_f16,
+            None,
         )
     }
 
@@ -4670,6 +4859,7 @@ impl Qwen3Ops<'_> {
         spec: crate::ops::nn::AttentionSpec,
         window: u32,
         grid: u32,
+        band: u32,
         q_stride: usize,
         round_f16: bool,
         kv_is_f16: bool,
@@ -4716,6 +4906,10 @@ impl Qwen3Ops<'_> {
             || !spec.scale.is_finite()
             || (spec.causal && spec.query_tokens > spec.key_tokens)
             || (window != 0 && (grid == 0 || grid < window))
+            // The band is a distance between two rows of one sequence, so it
+            // only means something when the queries and the keys are the
+            // same sequence.
+            || (band != 0 && spec.query_tokens != spec.key_tokens)
         {
             return Err(VulkanError::UnsupportedShape(
                 "invalid online attention geometry".into(),
@@ -4775,6 +4969,10 @@ impl Qwen3Ops<'_> {
             as_u32(q_stride, "attention Q stride")?,
             u32::from(round_f16),
             u32::from(kv_is_f16),
+            // The band sits at word 16 in every kernel that shares this push
+            // array: the narrow kernel reaches it after the F16 flags, and
+            // the wide kernel reads it at the same offset.
+            band,
         ];
         // The external kernel is the narrow one: sixteen queries per group,
         // whatever the device could afford for the internal kernels.
@@ -5994,6 +6192,38 @@ impl<'a> Qwen3Ops<'a> {
         ))
     }
 
+    /// Record the quantization of an activation, without a matmul.
+    ///
+    /// The caller quantizes once and hands the bytes to more than one
+    /// matmul, so the matmuls read the same activation and can run next to
+    /// each other. The quantization matches the one the generic path
+    /// records, so the bytes are the same.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_q8_quantization(
+        &self,
+        commands: &TokenCommands<'_>,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        sums: ArenaRegion,
+        width: usize,
+        rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        let (pipeline, push, dispatch) = self.block_q8_quantization(
+            GpuMatmulMode::Prepared,
+            input,
+            q8,
+            q8_scales,
+            sums,
+            width,
+            rows,
+            input_stride,
+        )?;
+        self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
+        Ok(())
+    }
+
     pub(crate) fn record_quantize_q8_k(
         &self,
         commands: &TokenCommands<'_>,
@@ -6083,10 +6313,38 @@ impl<'a> Qwen3Ops<'a> {
     fn record_linear_dispatch(
         &self,
         commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: OperatorBindings,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) {
+        self.record_linear_dispatch_inner(commands, pipeline, bindings, push, dispatch, true);
+    }
+
+    /// The same dispatch without the barrier that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this dispatch writes. A dispatch that reads and writes regions
+    /// nothing else touches can run next to the dispatch that follows it.
+    fn record_linear_dispatch_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: OperatorBindings,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) {
+        self.record_linear_dispatch_inner(commands, pipeline, bindings, push, dispatch, false);
+    }
+
+    fn record_linear_dispatch_inner(
+        &self,
+        commands: &TokenCommands<'_>,
         mut pipeline: usize,
         bindings: OperatorBindings,
         push: &[u32],
         mut dispatch: [u32; 3],
+        barrier: bool,
     ) {
         // Both quantizers use the 11-word quantize_rows_push layout.
         let mut native;
@@ -6223,7 +6481,9 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(push),
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
-            commands.barrier();
+            if barrier {
+                commands.barrier();
+            }
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
@@ -6275,6 +6535,69 @@ impl<'a> Qwen3Ops<'a> {
         input_stride: usize,
         output_stride: usize,
     ) -> Result<(), VulkanError> {
+        self.record_rms_norm_rows_inner(
+            commands,
+            bindings,
+            input,
+            output,
+            count,
+            eps,
+            rows,
+            input_stride,
+            output_stride,
+            true,
+        )
+    }
+
+    /// The normalisation without the trailing barrier.
+    ///
+    /// The barrier is what makes a dispatch wait for the one before it, and
+    /// on this device that wait costs as much as the work: the
+    /// hyper-connection mixer normalises four residual streams, one
+    /// dispatch each, and the four write disjoint regions, so the barriers
+    /// between them buy nothing. A caller that records independent
+    /// normalisations back to back defers the barrier to the last one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_rms_norm_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        eps: f32,
+        rows: usize,
+        input_stride: usize,
+        output_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_rms_norm_rows_inner(
+            commands,
+            bindings,
+            input,
+            output,
+            count,
+            eps,
+            rows,
+            input_stride,
+            output_stride,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rms_norm_rows_inner(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        eps: f32,
+        rows: usize,
+        input_stride: usize,
+        output_stride: usize,
+        barrier: bool,
+    ) -> Result<(), VulkanError> {
         if self.precision.needs_float64() && !self.context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "the aligned rms_norm tier requires shaderFloat64".into(),
@@ -6306,7 +6629,9 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            if barrier {
+                commands.barrier();
+            }
         }
         Ok(())
     }
@@ -6390,6 +6715,78 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            false,
+        )
+    }
+
+    /// The same matmul, with the matmul's dispatch not closing with a
+    /// barrier. See `record_selected_weight_matmul_rows_deferred`.
+    ///
+    /// The tiled path quantizes the activation itself, so it keeps its
+    /// barrier: only the ordinary path can be deferred.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_weight_matmul_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_weight_matmul_rows_inner(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+        deferred: bool,
+    ) -> Result<(), VulkanError> {
         if self.record_trellis(
             commands,
             bindings,
@@ -6402,7 +6799,7 @@ impl<'a> Qwen3Ops<'a> {
             return Ok(());
         }
         if bindings.weight_mode == GpuMatmulMode::WeightOnly {
-            return self.record_weight_matmul_ordinary_rows(
+            return self.record_weight_matmul_ordinary_rows_inner(
                 commands,
                 bindings,
                 input,
@@ -6415,6 +6812,7 @@ impl<'a> Qwen3Ops<'a> {
                 n_in,
                 token_rows,
                 input_stride,
+                deferred,
             );
         }
         let format = bindings.weight_format(outputs.len())?;
@@ -6453,7 +6851,7 @@ impl<'a> Qwen3Ops<'a> {
                 input_stride,
             );
         }
-        self.record_weight_matmul_ordinary_rows(
+        self.record_weight_matmul_ordinary_rows_inner(
             commands,
             bindings,
             input,
@@ -6466,6 +6864,7 @@ impl<'a> Qwen3Ops<'a> {
             n_in,
             token_rows,
             input_stride,
+            deferred,
         )
     }
 
@@ -6486,6 +6885,75 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_ordinary_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            false,
+        )
+    }
+
+    /// The ordinary path with the matmul's dispatch not closing with a
+    /// barrier. See `record_selected_weight_matmul_rows_deferred`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_weight_matmul_ordinary_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_ordinary_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_weight_matmul_ordinary_rows_inner(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+        deferred: bool,
+    ) -> Result<(), VulkanError> {
         self.record_selected_weight_matmul_rows_inner(
             commands,
             bindings,
@@ -6501,6 +6969,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             None,
             false,
+            deferred,
         )
     }
 
@@ -6541,6 +7010,7 @@ impl<'a> Qwen3Ops<'a> {
                 width,
                 None,
                 (q8k && has_q8k) || (block_q8 && has_block_q8),
+                false,
             )?;
             has_q8k = q8k;
             has_block_q8 = block_q8;
@@ -6584,6 +7054,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             None,
             true,
+            false,
         )
     }
 
@@ -6623,6 +7094,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             Some(selection),
             true,
+            false,
         )
     }
 
@@ -6873,6 +7345,50 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             selection,
             false,
+            false,
+        )
+    }
+
+    /// The same matmul, with the matmul's dispatch not closing with a
+    /// barrier.
+    ///
+    /// The activation has to be visible to the shader already, and the
+    /// caller has to put a barrier before anything that reads the output.
+    /// A matmul that reads the same activation as the one that follows it
+    /// and writes a region nothing else touches can run next to it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_selected_weight_matmul_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+        selection: Option<ExpertSelection>,
+    ) -> Result<(), VulkanError> {
+        self.record_selected_weight_matmul_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            selection,
+            false,
+            true,
         )
     }
 
@@ -6893,6 +7409,7 @@ impl<'a> Qwen3Ops<'a> {
         input_stride: usize,
         selection: Option<ExpertSelection>,
         shared_activation: bool,
+        deferred: bool,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
         let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
@@ -7029,7 +7546,11 @@ impl<'a> Qwen3Ops<'a> {
         } else {
             format.layout().2
         };
-        self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
+        if deferred {
+            self.record_linear_dispatch_deferred(commands, pipeline, bindings, &push, dispatch);
+        } else {
+            self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
+        }
         Ok(())
     }
 
@@ -9447,6 +9968,9 @@ impl<'a> Qwen3Ops<'a> {
                 0, // full attention window
                 1, // unused spatial grid width
                 gate_word,
+                // The token-distance band. The gated wide kernel reads it at
+                // word 14, and Qwen3.5's attention is causal without one.
+                0,
             ];
             let grid = row_dispatch(rows.div_ceil(8), q_heads, &self.context.limits)?;
             self.record_linear_dispatch(

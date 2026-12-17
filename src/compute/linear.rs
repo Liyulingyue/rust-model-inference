@@ -207,7 +207,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| ComputeError::State("linear executor identity exhausted".into()))?;
         #[cfg(feature = "vulkan")]
-        let runtime = if use_vulkan_for_outputs(policy, max_rows * max_n_out)
+        let runtime = if policy.shape_pays_for_dispatch(max_rows * max_n_out)
             && bindings
                 .iter()
                 .any(|b| gpu_compatible(*b, prepared_lowbit_device).is_ok())
@@ -361,8 +361,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         #[cfg(feature = "vulkan")]
         if self.runtime.is_some()
             && !crate::core::thread_pool::gpu_matmul_disabled()
-            && use_vulkan_for_outputs(
-                self.policy,
+            && self.policy.shape_pays_for_dispatch(
                 outputs.iter().map(|output| output.len()).max().unwrap_or(0),
             )
         {
@@ -703,15 +702,6 @@ fn gpu_spec(
     Ok(GpuMatmulSpec::prepared(weight)?)
 }
 
-#[cfg(feature = "vulkan")]
-fn use_vulkan_for_outputs(policy: ComputePolicy, outputs: usize) -> bool {
-    match policy {
-        ComputePolicy::Cpu => false,
-        ComputePolicy::Auto => outputs >= crate::ops::kernel::vulkan::min_gpu_matmul_outputs(),
-        ComputePolicy::Vulkan => true,
-    }
-}
-
 fn invalid(message: &str) -> ComputeError {
     ComputeError::InvalidInput(message.into())
 }
@@ -993,11 +983,11 @@ mod tests {
     #[test]
     fn auto_gpu_threshold_preserves_forced_vulkan_and_configured_boundary() {
         let minimum = crate::ops::kernel::vulkan::min_gpu_matmul_outputs();
-        assert!(!use_vulkan_for_outputs(ComputePolicy::Cpu, usize::MAX));
-        assert!(use_vulkan_for_outputs(ComputePolicy::Vulkan, 1));
-        assert!(use_vulkan_for_outputs(ComputePolicy::Auto, minimum));
+        assert!(!ComputePolicy::Cpu.shape_pays_for_dispatch(usize::MAX));
+        assert!(ComputePolicy::Vulkan.shape_pays_for_dispatch(1));
+        assert!(ComputePolicy::Auto.shape_pays_for_dispatch(minimum));
         if minimum > 0 {
-            assert!(!use_vulkan_for_outputs(ComputePolicy::Auto, minimum - 1));
+            assert!(!ComputePolicy::Auto.shape_pays_for_dispatch(minimum - 1));
         }
     }
 
@@ -1193,7 +1183,7 @@ mod tests {
                 let ids = std::array::from_fn(|i| executor.id(i).unwrap());
                 for count in [rows, 1, rows] {
                     let mut outputs = widths.map(|width| vec![f32::NAN; count * width]);
-                    let expected = if use_vulkan_for_outputs(policy, count * 129) {
+                    let expected = if policy.shape_pays_for_dispatch(count * 129) {
                         UsedBackend::Vulkan
                     } else {
                         UsedBackend::Cpu

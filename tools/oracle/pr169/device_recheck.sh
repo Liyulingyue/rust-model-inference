@@ -13,9 +13,10 @@
 #   1. the wall time of one 768x768 image under --compute cpu / auto / vulkan
 #   2. the final media embedding's CPU-vs-device relative L2 (both against the
 #      automatic policy and against the strict device mode)
-#   3. the vision tower's CPU-vs-device relative L2 (the attention's reduction
+#   3. every tower's CPU-vs-device relative L2 (the attention's reduction
 #      contract delta: the shader's compensated `add_pair` sum against the
-#      CPU's F32 FMA accumulation)
+#      CPU's F32 FMA accumulation; the text tower's numbers also carry the
+#      device's F16 matmul rounding the activations)
 #
 # usage: device_recheck.sh MODEL_GGUF [IMAGE] [ROUNDS]
 #
@@ -172,12 +173,13 @@ for mode in ("auto", "vulkan"):
 PY
 
 echo
-echo "== the vision tower's CPU-vs-device relative L2 =="
+echo "== the towers' CPU-vs-device relative L2 =="
 echo "(the attention's reduction contract: the shader's compensated add_pair"
-echo " sum against the CPU's F32 FMA accumulation)"
+echo " sum against the CPU's F32 FMA accumulation; the text tower's numbers"
+echo " also carry the device's F16 matmul rounding the activations, TODO-060)"
 RMI_EMBEDDINGGEMMA_2="$model" cargo test --profile release-fast --features vulkan \
     --test embeddinggemma_2_device_parity -- --nocapture 2>&1 |
-    grep -E "vision tower device vs cpu|test result"
+    grep -E "tower device vs cpu|text tower across the window|test result"
 
 cat <<'EOF'
 
@@ -192,15 +194,28 @@ cat <<'EOF'
       advantage grew, it did not shrink);
     - the tower's CPU-vs-device relative L2 stays in the 1e-5 range (the
       lavapipe measurement is 6.31e-6, the recorded real-GPU one 8.58e-6);
+    - the text tower's stays in the 1e-2 range (7.74e-3 over 260 tokens,
+      9.03e-3 over 1108) and the audio tower's in the 1e-6 range (1.53e-6 over
+      a 2 s clip; it was 1.14e-6 before the strict device mode also took the
+      small projections, so the mode matters for this number);
     - the media embedding's CPU-vs-device relative L2 stays around 1e-2 (it is
       dominated by the device's F16 matmul rounding the activations, TODO-060,
-      not by the attention).
+      not by the attention). It is *input dependent*: 6.3e-3 over a smooth
+      image, 3.2e-2 over a high-frequency one, so a single number is not a
+      bound;
+    - the *ordering* of the three modes depends on the device, and that is the
+      point of running this on a real GPU: on this box's Intel iGPU the
+      device modes are slower than the CPU (the image path 22.8 s against
+      12.4 s) because one dispatch costs about 22 ms there, while a discrete
+      GPU's submission costs about 20 us. On a discrete GPU the device mode
+      should be the fastest.
 
   If any of the three does not hold, the difference has to be attributed to a
   specific kernel before it is recorded.
 
-  On a lavapipe host the device modes are slower than the CPU by construction
-  (the software rasteriser emulates the GPU on the CPU), so the ordering check
-  only applies to a host with a real GPU; the two relative L2 numbers are
-  still meaningful there.
+  On a host whose only device is an integrated GPU (or lavapipe, which
+  emulates the GPU on the CPU), the device modes can be slower than the CPU by
+  construction -- one dispatch costs about 22 ms on this box's iGPU -- so the
+  ordering check only applies to a host with a discrete GPU; the relative L2
+  numbers are meaningful on any of them.
 EOF
