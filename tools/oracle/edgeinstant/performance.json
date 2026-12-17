@@ -1,0 +1,46 @@
+{
+  "host": "Apple M4, 10 cores, 16 GiB unified RAM, macOS, MoltenVK",
+  "build": "release-fast, vulkan, parity-trace compiled (trace unset for HTTP)",
+  "threads": 4,
+  "batch": 1,
+  "prefill_batch": 64,
+  "max_new_tokens": 3,
+  "temperature": 0,
+  "weights": "Q8_0, shared F16 vision + F32 audio",
+  "unit": "s",
+  "observation": "One request per modality on a live local server, no parity trace. Includes request preprocessing and session setup. PyTorch CPU uses preprocessed inputs and the same dequantized matrices cast to model dtype. Other jobs were active.",
+  "cases": {
+    "text": {
+      "input_tokens": 19,
+      "steps": 3,
+      "cpu": 5.3639,
+      "auto": 6.3939,
+      "vulkan": 1.7909,
+      "pytorch_cpu": 6.2649
+    },
+    "image": {
+      "input_tokens": 85,
+      "steps": 3,
+      "cpu": 8.2247,
+      "auto": 10.4621,
+      "vulkan": 5.8922,
+      "pytorch_cpu": 9.6907
+    },
+    "audio": {
+      "input_tokens": 24,
+      "steps": 2,
+      "cpu": 5.1945,
+      "auto": 7.4303,
+      "vulkan": 3.6985,
+      "pytorch_cpu": 9.4416
+    },
+    "video": {
+      "input_tokens": 43,
+      "steps": 3,
+      "cpu": 1.4866,
+      "auto": 4.3996,
+      "vulkan": 2.505,
+      "pytorch_cpu": 5.889
+    }
+  }
+}
