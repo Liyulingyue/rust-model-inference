@@ -17,7 +17,7 @@ investigation notes; the top half carries the at-a-glance priority list.
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
 at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
 NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
-接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 TODO-005 2026-11-23 补充).
+接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录).
 
 ---
 
@@ -1231,13 +1231,35 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
 
 
-### TODO-004: Breeze Q4_0 不可用 — 走 per-tensor 混合精度路径
+### TODO-004: Breeze Q4_0 不可用 — per-tensor 混合精度已实现，剩端到端验证
+
+**状态**（2026-12-16 审阅更新）：`q4_mixed` 转换已实现并有单测覆盖；**剩的是端到端
+验证**（Rust 加载 + frames/听感实测 + README 表补行）。长期项（Q4_K / Q6_K 全替换）
+无进展，维持开放。
 
 #### TL;DR
 
 **Q4_0 单层全量化对 Breeze 不可用**（128 frames vs BF16 59 frames = 117% 偏差）。
 短期路线不是"再换一种 4-bit 格式"，而是 **per-tensor 混合精度**：embedding / lm_head / codebook 保留 BF16 或 Q8_0，
 hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全替换。
+
+#### 已实施（#69，2026-09-14，TODO 原文未记录）
+
+`tools/converter/breeze/convert_breeze.py` 的 `--quant q4_mixed`：
+`_mixed_floor_quant` 按张量定 floor——embedding / lm_head 恒为 BF16；
+text_encoder ≤2 层、depth_decoder ≤1 层、backbone_model ≤1 层保 BF16，其余
+learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`。
+转换器单测 `test_q4_mixed_keeps_floor_layers_and_quantises_the_rest`
+（floor 层 kind=30、floor 以上 kind=2、命名 `breeze-tts-2-Q4_MIXED.gguf`）已过。
+
+#### 剩余（本条现在真正的工作）
+
+1. **端到端验证**：用 q4_mixed 导出实际跑一次（Rust 加载 → frames / 听感 vs
+   BF16 59 / Q8_0 37 / Q4_0 128），把结果补进 `tools/converter/README.md` 的
+   「breeze 量化支持现状」表——该表目前**没有 q4_mixed 行**（只在文件清单一行
+   顺带提到）。q4_mixed 的全部意义就是回答「128 frames 的退化能不能被 floor
+   层救回来」，这个答案至今不存在。
+2. **长期**：Q4_K / Q6_K 全替换评估。
 
 #### 现状
 
@@ -1250,20 +1272,26 @@ hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全�
 | F32 | 29 | 13 GB | md5 与 BF16 bit-exact |
 | Q8_0 | 37 | 3.6 GB | **3.6× 加速，推荐部署** |
 | **Q4_0** | **128** | 2.1 GB | **输出退化** |
+| Q4_MIXED | **未实测** | — | 转换已实现（见上），**待跑** |
 
 #### 关联文件
 
-- `tools/converter/breeze/convert_breeze.py` — `_must_keep_source` / `_source_ggml_type`
+- `tools/converter/breeze/convert_breeze.py` — `_must_keep_source` / `_source_ggml_type` / `_mixed_floor_quant`
+- `tools/converter/breeze/test_convert_breeze.py` — q4_mixed 单测
 - `src/ops/kernel/quantized_tensor.rs:275-...` — `QuantizedTensor::from_bytes`
 - `models/Breeze-TTS-2-gguf/breeze-tts-2-Q4_0.wav` — 当前 Q4_0 输出（退化证据）
 
-详见原 `docs/TODO.md` §TODO-004 完整分析（256 行），含 per-tensor 风险表、推荐方案、实施步骤。
+（原 256 行完整分析随 `docs/TODO.md` 归档移除，需要时从 git 历史找
+`docs/TODO.md` 的 TODO-004 段。）
 
 ---
 
 ### TODO-005: F32 / F16 / BF16 的 SIMD 收敛计划
 
-**状态**：x86_64 部分 ✅ 已完成；下面三条仍开放（代码里有 7 处指向这里）。
+**状态**（2026-12-16 全部闭合，条目暂留作 squash 记录，下次清理时移出）：
+x86_64 ✅；rope 两家的 aarch64 NEON ✅（原 item 2，2026-12-16 落地）；原 item 1
+「三档共用 kernel」**以「宏即是收敛点」闭合**（理由见下）。结论与教训已抄入
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.41。
 
 **已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
 kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
@@ -1271,19 +1299,45 @@ kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度�
 `--quant f16` 47s → 31s（1.5×）；F32 与 BF16 md5 bit-exact（a7c5e3f5...），三档精度
 md5 都已记录 baseline。
 
-**仍开放的两条**：
+**仍开放的一条**——无（原两条均已闭合，记录见下）。
 
-1. **三档精度共用一个 kernel**。BF16 / F16 / F32 各自的 matmul 仍是一份宏实例化，
-   计划收敛到单个 `matmul_f32_vs_f32_simd` 核心（`ops/kernel/simd_avx2.rs`、
-   `f16/mod.rs`、`f32/mod.rs`）。
-2. **rope 的 aarch64 NEON 变体**。`ops/rope/neox.rs` 的 aarch64 分支仍回落到标量
-   —— 但它的测试现在**在 CI 的 aarch64 作业里跑**（QEMU），所以这条一旦动了，
-   回落分支的数值会被当场对拍出来。
+（原 item 1「三档精度共用一个 kernel」**闭合**，2026-12-16，理由是审阅后认定
+「共用」已经发生，且发生在对的那一层——**宏**：
+
+- 三份 dtype 文件里真正不同的只有 unpack 函数，各 3~5 行：f32 是 `loadu`、
+  f16 是 `cvtph`、bf16 是 `slli` 位技巧。**load/convert 指令本来就是 dtype 的
+  本质差异**，且 bf16 的 unpack 不吃 F16C 门禁、f16 吃——这个差异必须留在调用点。
+  FMA 累积循环、尾部处理、行迭代**只写了一份**，在 `avx2_matmul_packed!` 宏体里。
+- 单点维护的收益已经兑现过：2026-11-23 在共享宏里发现的两个尾部 bug，修**一处**
+  三个 dtype + avx512 全部同时修好、回归测试同时锁住。
+- 设想的「收敛到单个 `matmul_f32_vs_f32_simd`」落地形态只能是泛型函数 + unpack
+  trait（等价于把宏换成 trait 单态化）：机器码相同、源码结构同构，**纯换个拼法，
+  零性能/精度收益**，却要冒动 md5 基线的险（F32↔BF16 bit-exact 是 pinned 门禁）
+  ——按仓库自己的口径「没有实测收益不动」，这笔账不成立。
+- 真正剩下的 duplication 是**两份宏骨架**（avx2 的 8-lane 与 avx512 的 16-lane
+  「同构」）——合并它们要参数化 lane 宽度，codegen 不可控、风险真实，**仅在两份
+  骨架同时要改的场合才考虑**，不单独立项。）
+
+（原 item 2「`rope_neox_inplace_with_table` 的 aarch64 NEON」**已闭合**，
+2026-12-16：`rope_neox_inplace_with_table_neon` 落地——bf16 舍入在整数 lane 里做
+（aarch64 无 bf16 转换指令时 RNE 舍入是纯位运算：加 `0x7fff + lsb` 取高半），
+乘加顺序逐 lane 镜像 `with_table_avx2`/scalar 的 bf16-round 契约；对拍测试
+`rope_neox_with_table_neon_matches_scalar_bits`（对 scalar **逐位**相等，无超越
+函数参与）进 CI 的 aarch64 QEMU 套件（沿用既有 `ops::rope::neox` 过滤器）。原
+「检测到 NEON → 跑标量」的怪形状同 commit 清掉。Breeze / Vela3 / Yue2 在 ARM
+上的 rope 从此走 NEON。主家族的 NEON（`rope_neox_inplace_neon`）早于 2026-09
+就在，见下。）
 
 （原第 2 条「aarch64 的标量参考校验」**已闭合**，2026-12-13：仓库现在**有**
 aarch64 CI 作业，F16 / F32 的 NEON 与 `super::scalar` 的对拍在模拟器上每次 push
 都跑；连同 BF16 / Q1_0 / K-quant 一共 **25 条只在 aarch64 上存在的测试**原先
 一次都没跑过。清单与自查见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.24。）
+
+（2026-12-16 补充：「NEON 代码写好但从未运行」的坑又少一块——#413 给
+`tanh_approx_neon` / `exp_approx_neon`（写好但零调用者，tanh.rs 里那条「待验证」）
+接上第一个调用者：`gelu_ggml_f16_approx_mul_inplace` 的 NEON kernel，参考值测试
+进了 QEMU 套件。#373 修的是**测试层**的坑，#413 这次修的是这对数学 kernel
+**调用层**的坑。见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.38。）
 
 **2026-11-23 补充：AVX-512（zmm）接线（Sapphire Rapids 实测）**。新增
 `src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` / `avx512_matmul_packed_tiled!`
@@ -1309,44 +1363,69 @@ GEMV per-token **1.01×**（8MB 权重带宽 bound，符合预期）、tiled x64
 
 ### TODO-010: Prefill runtime 通用化，避免每个模型重复实现 chunk 调度
 
-#### 现状
+**状态**（2026-12-16 审阅更新）：四层设想（Runner / Context / ChunkTxn / Kernel）
+实际走出了**轻量 trait 路线**——`ChunkedPrefill` 已落地（2026-09-21，#85 的
+`6897a724`/`f49ddab6`），5 家接入；剩 qwen3 / qwen35 迁移与 ChunkTxn（后者需
+重新评估值不值得做）。
 
-`src/core/prefill.rs` 目前只提供 `prefill_chunks()` 和 batch size 校验。
-Qwen3、Qwen3.5、Gemma4 仍分别维护自己的 chunk loop、CPU/Vulkan fallback、KV/state snapshot、commit/rollback 和 logits 输出处理。
+#### 现状（2026-12-16 实测）
 
-#### 目标
+`src/core/prefill.rs` 的 **`ChunkedPrefill` trait** 已存在：default `prefill()`
+循环负责 chunk 切分、`base_position`、末 chunk 才投 logits、`seq_len` 推进——
+即实施顺序第 1 步的轻量版。**5 家已 `impl`**：llama、lfm2、lfm2moe、spark、
+gemma4。
 
-参考 llama.cpp 的 `llama_batch_allocr`、`llama_memory_context_i` 和 `process_ubatch` 分层：
+原描述「Qwen3、Qwen3.5、Gemma4 仍分别维护」已失实：**gemma4 已接 trait**
+（`session.rs:274`）；反而是 TODO 点名的 **qwen3 / qwen35 没接**——qwen3 的
+`prefill.rs`（1321 行）用 `prefill_chunks` 工具自管 loop（GPU fallback、DSpark
+中间量捕获都在 loop 里）；qwen35 的 `session.rs` 三处自管 loop + MTP 影子状态。
 
-- 公共 `PrefillRunner` 负责输入校验、chunk 切分、`base_position`、输出顺序、失败重试、backend fallback 和 chunk 级事务；
-- 公共 `PrefillContext` / `ChunkTxn` 统一 row shape、状态快照、commit/rollback；
-- 模型只实现 `PrefillKernel::forward_chunk`，保留各自的 attention、SSM/conv、MoE 和多模态 position 语义；
-- 不支持多行 batch 的模型声明 singleton fallback，不阻塞模型接入。
+trait 注释自己说明了取舍：「deliberately `forward_chunk(...)` rather than
+something richer so trunks don't have to bend their internal data layout」——
+即**刻意没做** Runner/Context/ChunkTxn 那套重抽象。
 
-#### 实施顺序
+#### 剩余（本条真正的工作）
 
-1. 抽 `PrefillRunner` 包裹现有 Qwen3/Qwen3.5/Gemma4 loop，不改变数值行为。
-2. 抽 `PrefillContext` / `ChunkTxn`，统一 KV/state commit、rollback 和 CPU/GPU fallback。
-3. 模型接口收敛为 `PrefillKernel` + capability；无 batch 能力时自动走 batch=1。
-4. 复用 shape 兼容的 scratch/graph，补充 batch=1、跨 chunk、失败回滚和真实 GGUF parity/benchmark。
+1. **qwen3 / qwen35 迁到 trait**：删重复 loop。qwen3 的 DSpark 中间量捕获与
+   qwen35 的 GPU fallback 是「必须 override default 循环」的实例，trait 允许
+   override——迁移是可行的，风险=数值行为不能变（有 parity 测试可锁）。
+2. **`ChunkTxn`（commit/rollback/snapshot）零开工**：qwen35 的回滚是手写的
+   （`commit_shadow_state_chunk` 等，仅它一家需要）。要不要抽，取决于第二家
+   需要事务的模型出现——现在抽是为一份使用方造抽象，**建议等**。
+3. singleton fallback（无 batch 能力声明）未做；gemma4 的 impl 是「rows !=
+   input.len() 即报错」的退化处理，够用。
+
+#### 原四层架构的判定（保留思路，降优先级）
+
+参考 llama.cpp 的 `llama_batch_allocr` / `llama_memory_context_i` /
+`process_ubatch` 分层在**当时是合理的对标**，但实践选择了更轻的形态：
+trait default 循环 + 允许 override，比「Runner 负责一切（含失败重试、backend
+fallback）」更贴合各 trunk 差异巨大的现状。Singleton fallback / ChunkTxn
+留到有第二个使用方时再议。
 
 #### 关联文件
 
 - llama.cpp：`src/llama-batch.h`、`src/llama-memory.h`、`src/llama-context.cpp`、`src/llama-graph.h`
-- 当前 Rust：`src/core/prefill.rs`、`src/ops/kernel/mod.rs::PreparedRows`、`src/models/qwen3/trunk/prefill.rs`、`src/models/qwen35/trunk/session.rs`、`src/models/gemma4/trunk/forward.rs`
+- 当前 Rust：`src/core/prefill.rs`（trait + default 循环）、`src/ops/kernel/mod.rs::PreparedRows`、`src/models/qwen3/trunk/prefill.rs`（未迁，1321 行）、`src/models/qwen35/trunk/session.rs`（未迁，3 处自管 loop）、`src/models/gemma4/trunk/session.rs:274`（已接）
 
 ---
 
 ### TODO-013: CLI interactive mode — multi-turn history + slash commands
 
-#### 现状
+**状态**（2026-12-16 审阅更新）：核心缺口（multi-turn history / system / slash
+commands / KV 增量）**全部仍然成立**；`--thinking` 透传已修了一半（qwen35 REPL
+已传 `options.thinking`，generic REPL 仍 hardcode false）。行号全部刷新。
 
-CLI interactive mode **已存在**（`src/app/text/generation.rs:218` 的
-`run_interactive` 和 `:267` 的 `run_interactive_qwen35`），触发条件是
-`options.prompt.is_empty()`（`src/main.rs:495` 的 else 分支）。REPL
-loop 完整，从 stdin 读行、Ctrl+C / EOF 退出。
+#### 现状（2026-12-16 实测）
 
-但**核心功能缺失**：
+CLI interactive mode **已存在**（`src/app/text/generation.rs:431` 的
+`run_interactive` 和 `:486` 的 `run_interactive_qwen35`），触发是
+`main.rs:1722` 的 else 分支（prompt 为空即进 REPL）。REPL loop 完整，从 stdin
+读行、Ctrl+C / EOF 退出。qwen35 分派覆盖 `qwen35 | qwen35moe | qwen4exp |
+edge0 | sensenova_loop`（`main.rs:1756`），speculative flags 在进 REPL 前被
+拦下报错（不再静默丢弃）。
+
+但**核心功能缺失**（逐条验证过）：
 
 | 功能 | 状态 |
 |---|---|
@@ -1356,9 +1435,13 @@ loop 完整，从 stdin 读行、Ctrl+C / EOF 退出。
 | **multi-turn history** | ❌ 每行独立，模型看不到前文 |
 | **system turn（CLI 配置）** | ❌ 无 CLI 接口；模型不知道角色 |
 | **`/clear` / `/system "..."` / `/exit` 命令** | ❌ |
-| **streaming token-by-token 输出** | ❌ 整段生成完才 print |
-| **`--thinking` / `--no-thinking` 生效** | ❌ `run_inference` 在 interactive 路径 hardcode `thinking=false` |
+| **streaming token-by-token 输出** | ⚠️ 部分——较新的 runtime（aion / inkling2 / hy_v3，走 `generation_runtime` 的 `StdoutSink`）已流式；lfm2 主 CLI 路径仍整段生成完才 print |
+| **`--thinking` / `--no-thinking` 生效** | ⚠️ qwen35 REPL 已透传 `options.thinking`（`main.rs:1770`）；generic REPL 的 `run_inference` 调用仍 hardcode `thinking=false`（`generation.rs:476`） |
 | **KV cache 增量（不重 prefill）** | ❌ 每轮从 0 开始 |
+
+注：lfm2 的 `run_inference_stream`（`trunk/forward.rs:115`）不是聊天流式/
+多_turn 设施——它的 `Lfm2StreamItem` 是 vision prefill 的 Token/Embedding 混合
+流，别被名字骗到。
 
 **最大痛点**：
 ```bash
@@ -1369,10 +1452,9 @@ Hello Alice!
 I don't know your name.  # ← 不记得 "Alice"
 ```
 
-根因：`lfm2::run_inference` 和 `lfm25::run_inference` 都签名是
-`(..., prompt: &str, ...)`，内部 `build_lfm2_chat_prompt_with_thinking`
-的 `&[Lfm2Message]` 被 hardcode 为 `[Lfm2Message { role: "user",
-content: prompt }]`，没有 history / system 概念。
+根因：`lfm2::run_inference` 和 `lfm2moe::run_inference_with_batch` 都签名是
+`(..., prompt: &str, ...)`（`generation.rs:148` / `:280`），内部 chat prompt
+builder 的消息列表被 hardcode 为单条 user，没有 history / system 概念。
 
 HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CLI。
 
@@ -1411,15 +1493,15 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 #### 关联文件（实施时）
 
 - `src/models/lfm2/trunk/forward.rs` — `run_inference` 接受 turns
-- `src/models/lfm25/trunk/forward.rs` — 同上
+- `src/models/lfm2moe/trunk/forward.rs` — `run_inference_with_batch` 同上
 - `src/app/text/generation.rs` — `run_interactive` 重写 + 加 streaming 接口
 - `src/app/cli/parse.rs` — 加 `--system` CLI flag
-- `src/main.rs` — interactive dispatch 把 `options.thinking` 透传
+- `src/main.rs` — interactive dispatch 把 `options.thinking` 透传（qwen35 已做，generic 补上即可）
 - `tests/cli_history.rs`（新）— 多轮 history 一致性测试
 
 ---
 
-### TODO-017: BERT 家族 + EmbeddingGemma encoder — 位级 oracle 的覆盖还差 3 个 arch
+### TODO-017: BERT 家族 + EmbeddingGemma encoder — 位级 oracle 的覆盖还差 2 个 arch（原写 3，数错了）
 
 **前提已更正**（2026-12-09）：本条原来说「`tools/oracle/` 下**没有** `bert/` 也没有
 `gemma_embedding/` 目录——7 个 arch 全部只做了语义验证」。**`tools/oracle/jina_bert_v2/`
@@ -1438,8 +1520,9 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 | F32 原始位 | 7,056,384 | **7,056,384，逐位相同** |
 | token ids | — | 6/6 相同 |
 
-⇒ **jina-bert-v2 这一档已结案**，不是待办。剩下的缺口是**另外三个有本地权重的 arch**，
-各自的阻塞点不同：
+⇒ **jina-bert-v2 这一档已结案**，不是待办。剩下的缺口是**另外两个有本地权重的 arch**
+（`bert` / `gemma-embedding`；`nomic` 系本来就说无权重——原来说「三个」是数错了，
+第 3 组自己声明「本地无权重」），各自的阻塞点不同：
 
 **1. `bert`（bert-base-uncased、bge-small-en-v1.5，本地 Q8_0）——差一个 checkpoint，
 而且不是工具的毛病**
@@ -1477,6 +1560,20 @@ llama.cpp 侧要照 `gemma-embedding.cpp` 的图另打一套 checkpoint 名字�
 而且这三条走的是 **RoPE** 分支（`bert.cpp:138-139`）而不是 ALiBi，`bert.cpp` 的
 `build_attn` 输入布局不同，checkpoint 计划也要另定。
 
+**2026-12-16 审阅更正——「本地权重」已全部离盘**：全盘实测（`models/`、
+`/mnt/data`、HF/ModelScope cache）找不到 bge-small-en-v1.5、bert-base-uncased、
+embeddinggemma-300M/2、jina-v2 的任何 GGUF；jina oracle README 引用的
+`models/jina-embeddings-v2-base-en-Q8_0-GGUF/` 目录也不在了。⇒ 上面的
+「本地 Q8_0 / 本地」应读作「2026-12-09 复现时在本机，现已删」——**开工前先按
+model-download 流程重新下**。`references/llama.cpp` 的 checkout 也同样要重建
+（`build.sh` 接受外部路径，oracle 结论不受影响——工具四件套与
+`verification.json` 都在盘上，逐条核过）。
+
+逐条复核仍然成立的部分：`gemma_embedding/compute.rs` 的 `parity_trace` 仍是 0 处
+（`bert_family/compute.rs` 是 5 处）；`oracle.cpp` 的 checkpoint() 报缺（`oracle.cpp:41`
+「missing checkpoint: X + captured: …」）与 `RMI_PARITY_TRACE_NODES`（`oracle.cpp:54`）
+都在。
+
 **工具侧已经补上的两处**（本轮）：
 
 - `oracle.cpp` 的缺失 checkpoint 以前是 `std::map::at` → 直接 abort，读的人看不出
@@ -1490,6 +1587,12 @@ llama.cpp 侧要照 `gemma-embedding.cpp` 的图另打一套 checkpoint 名字�
 `tests/jina_v2_base_en.rs`。
 
 ### TODO-018: server 的两池超售（audio/diffusion 仍走 rayon；vision 已完成 2026-12-06）
+
+**2026-12-16 审阅**：§1–§6 六段逐条实测复核**全部仍然成立**（server
+`init_rayon_global_pool` 在 `server/mod.rs:2909` ✅；vision 两文件只剩注释性
+rayon 字样 ✅；mel encoder / FunASR 无 rayon ✅；`conv.rs:35` 的 `None ⇒ rayon`
+回退与 ArkTTS 传 `None` 如文中所述 ✅；`refuse_gpu_policy_from_rayon` 在
+`ops/float.rs:89` ✅）。**失实处是「仍开放」清单漏了 5 条**，见文末更新。
 
 **2026-12-06 状态**：vision 已经全部迁到 `ComputePool`，本条只剩 audio/diffusion 的
 rayon 路径；详见第 3 节的更新。第 2 节是已结案的测量误报，保留作教训。
@@ -1629,6 +1732,25 @@ ArkTTS 的 codec 仍通过 `conv_transpose1d_causal(..., None)` 走 rayon 回退
 “audio/diffusion 两池”，vision、ASR mel encoder（含 Omni）、TTS codec 与
 FunASR VAD 部分关闭。
 
+**2026-12-16 审阅——开放清单的实测更正（漏了 5 条）**。全仓 grep 生产性
+`into_par_iter` / `par_chunks_mut`（排除纯注释命中与 `#[cfg(test)]`），priority-①
+枚举（idol、yue2、thx02、qwen_image_2_1、longcat、timestral、arktts、breeze）
+之外还有：
+
+- `src/models/nemotron_reuse/network.rs`（**6 处**，未列单条里最大头；SEMamba
+  语音增强）；
+- `src/models/qwen35/bonsai/packing.rs:27`（`repack` 的 `par_chunks_mut`）——
+  **文本模型**的权重 repack 走 rayon，「audio/diffusion 仍走 rayon」的框架
+  对它不成立；
+- `src/models/unlimited_ocr/decoder.rs:244`（routed-expert MoE attention）——
+  第 3 节迁的是 `Vision::encode`，同模型的 expert 路由路径没迁、也没列；
+- `src/models/paddleocr_vl/compute.rs`（1 处）；
+- **`src/vulkan/dense.rs`**（`:480` / `:519` / `:534` 调用的三个 transpose
+  助手 `transpose_f32_weights` / `transpose_half_bytes` /
+  `transpose_projection_bytes`，各用 `par_chunks_mut`）——在 `src/models/`
+  **之外**、整个条目从未提及；这是 Vulkan 权重上传路径的生产 rayon 消费，
+  恰好落在「GPU 决策/资源只应发生在调用线程或 ComputePool」的关切面上。
+
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
 看不到，查询 GPU 策略会静默退回 CPU。**这道门现在恒定编译**（2026-12-14，
@@ -1683,7 +1805,7 @@ This project targets the following SIMD instruction sets:
 | Architecture | Extensions used | Detection | Files |
 |---|---|---|---|
 | **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 TODO-005 2026-11-23 补充；VNNI 仍开放） |
+| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录；VNNI 仍开放） |
 | x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现，实测更慢，dispatch 未接线——见 TODO-AVX-VNNI） |
 | x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
 | **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
@@ -1889,6 +2011,25 @@ if let Some(mut session) = take_gpu_session(scratch, total_tokens, &mut gpu_enab
 这需要一个比「每层 take 一次 session」更清晰的 session 所有权模型。
 
 ### TODO-028: f32 的 aarch64 NEON kernel 名不副实，BGE 在 ARM 上拿不到 SIMD 加速
+
+**2026-12-16 审阅**：逐条复核，条目**全部仍然成立**——
+`vmulq_f32` + 逐 lane `vget_lane` 抽回标量的形状原样在（`f32/neon.rs:36-43`
+主 kernel、`:126-130` tiled 变体）、`vfmaq_f32` 在本文件 0 处、「有意的精度
+选择换性能放弃」的动机注释在（`:31-33`）、CI aarch64 作业跑 `f32::neon`
+（`ci-aarch64-suite.sh:62`，含 `neon_matches_scalar_with_tail` 与
+`neon_tiled_matches_per_token_loop_bits`）、`decoder_embedding.rs` 走
+`LlamaSession` 的影响面在。三方案与「先实测再动、别无实测放宽 decoder 求和
+契约」的结论都不过时。
+
+两处小更正（都不影响结论）：
+
+- 上面引的「文件头原来写着 `TODO-005: once a CI target exposes aarch64, …`」
+  **已被清掉**——现文件头改为正面陈述（「The scalar reference is checked on
+  aarch64: the CI's aarch64 job runs this module's tests on the emulator」），
+  即 2026-12-13 更正段描述的清理已完成；
+- 姊妹 kernel 对照表可补一行：`f16/neon.rs` 也是向量累加器形态（与
+  bf16/neon 同构）——即 f32 是三档里唯一逐 lane 抽回标量的，与本仓库
+  「f32↔BF16 bit-exact 是 pinned 门禁」的约束史一致。
 
 在 `codex/bge-embedding-gguf` 上审 BGE embedding 支持时发现。BGE 的 decoder 变体
 （Mistral / Qwen2 / Gemma2）走 `LlamaSession`（`src/models/decoder_embedding.rs`），

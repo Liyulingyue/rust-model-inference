@@ -3230,3 +3230,36 @@ IQ1_M / IQ1_S 两个导出不要用）。
 **顺带**：MiniCPM5 的 Python 测试（oracle 29 项 + 转换器 11 项）**原先不在 CI 的
 名单里** ⇒ `scripts/ci-python-suite.sh` 自己写着「新测试文件必须加进这里，否则永远
 不会被跑」⇒ 已把两个文件加进去。
+
+### 4.41 TODO-005 结案：「三档共用 kernel」的共用早就发生——在宏那层
+
+2026-12-16 结案（原 TODO-005，与 TODO-004/005 审阅、rope with_table NEON 同一 PR）。
+
+TODO-005 原是「F32 / F16 / BF16 的 SIMD 收敛计划」，最后剩的一条是「三档精度共用
+一个 kernel：收敛到单个 `matmul_f32_vs_f32_simd` 核心」。审阅现场后**以「宏即是
+收敛点」闭合**，不开工：
+
+- **三份 dtype 文件里真正不同的只有 unpack 函数**，各 3~5 行：f32 是 `loadu`、
+  f16 是 `cvtph`、bf16 是 `slli` 位技巧。load/convert 指令本来就是 dtype 的本质
+  差异（且 bf16 不吃 F16C 门禁、f16 吃，这个差异必须留在调用点）；FMA 累积循环、
+  尾部处理、行迭代**只写了一份**，在 `avx2_matmul_packed!` 宏体里。
+- **单点维护的收益已经兑现过**：2026-11-23 在共享宏里发现的两个尾部 bug，修一处
+  三个 dtype + avx512 全部同时修好、回归测试同时锁住。
+- 设想的「收敛到单核心」落地形态只能是泛型函数 + unpack trait（等价于把宏换成
+  trait 单态化）：机器码相同、源码结构同构，纯换个拼法，零性能/精度收益，却要冒
+  动 md5 基线的险（F32↔BF16 bit-exact 是 pinned 门禁）——「没有实测收益不动」，
+  这笔账不成立。
+- 真正剩下的 duplication 是两份宏骨架（avx2 的 8-lane 与 avx512 的 16-lane），
+  合并要参数化 lane 宽度、codegen 不可控，仅在两骨架同改的场合才考虑，不单独立项。
+
+⇒ **教训：「共用」不等于「单一入口」。** 宏单态化和 trait 单态化在机器码层面
+等价，而维护收益来自「差异只有一份、其余共享」，这已经由宏达成；把宏换成泛型
+只是把拼法统一，不是把共享程度提高。判断一个收敛计划还剩多少价值，先数
+「真正不同的代码有几行」——这里答案是每个 dtype 3~5 行 unpack。
+
+同 PR 附带：rope `with_table` 家族的 aarch64 NEON 落地（TODO-005 原 item 2）——
+`rope_neox_inplace_with_table_neon`，bf16 舍入在整数 lane 里做（aarch64 无 bf16
+转换指令时 RNE 是纯位运算：加 `0x7fff + lsb` 取高半），乘加序逐 lane 镜像
+`with_table_avx2`/scalar 的 bf16-round 契约；对拍测试对 scalar **逐位**相等、
+进 CI 的 aarch64 QEMU 套件；「检测到 NEON → 跑标量」的怪形状同 commit 清掉。
+Breeze / Vela3 / Yue2 在 ARM 上的 rope 从此走 NEON。
