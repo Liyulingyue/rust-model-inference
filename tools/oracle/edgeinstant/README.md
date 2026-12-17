@@ -72,3 +72,20 @@ python "$O/projector.py" "$SRC" \
 ```
 
 The hook reads the official FP32 aligner output before casting into the Thinker. See [validation](validation.md) for thresholds, measured coverage and limitations.
+
+## JEV label scores
+
+To compare JEV with the official model, capture the four CLI prompts in a fresh directory. The prompt template is independent of weight storage. The script reconstructs the repository's A/B choice task through the official processor, checks all prompt IDs including media spans, and normalizes only the two letter logits. It also runs the unmodified checkpoint before installing the independently decoded matrices.
+
+```sh
+J="$W/jev-probe"
+mkdir -p "$J"
+RMI_PARITY_TRACE="$J/choice.jsonl" RMI_PARITY_FILTER=edgeinstant.input \
+  python "$O/validate.py" "$B" "$W/fixtures" "$J" "$W/oracle/source.json" \
+    "$G/edgeinstant-q4_k.gguf" --compute cpu --routes cli-jev
+python -m tools.oracle.edgeinstant.choices "$SRC" "$W/fixtures" "$J/choice.jsonl" \
+  "$J/probabilities.json" --gguf "$G"/edgeinstant-q*.gguf
+python "$O/check.py" "$W/oracle" "$W/measure" --choices "$J/probabilities.json"
+```
+
+With `--choices` the selected labels must match the reference. Probability differences between backends are recorded separately from mismatches between CLI and HTTP on the same backend.

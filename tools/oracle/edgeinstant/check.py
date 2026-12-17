@@ -21,7 +21,7 @@ def distribution(result):
     return probs
 
 
-def check(directory, ref):
+def check(directory, ref, choices=None):
     rows = load(directory / "results.json")
     compute = directory.name.rsplit("-", 1)[1]
     devices = set()
@@ -60,6 +60,12 @@ def check(directory, ref):
                             raise ValueError(f"JEV choice or probabilities differ, delta={delta}")
                     else:
                         distribution(row["output"])
+                        if choices is not None:
+                            a, b = choices[kind]
+                            if not (0 <= a <= 1 and 0 <= b <= 1 and abs(a + b - 1.) < 1e-5):
+                                raise ValueError("invalid reference probabilities")
+                            if row["output"]["choice"] != ("A" if a >= b else "B"):
+                                raise ValueError(f"JEV choice differs from reference {[a, b]}")
                 else:
                     if route == "cli-chat":
                         if row["input"] != ref[kind]["input"]:
@@ -92,8 +98,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("oracle", type=Path)
     parser.add_argument("measure", type=Path)
+    parser.add_argument("--choices", type=Path, help="Compare JEV labels with choices.py results")
     parser.add_argument("--require-all", action="store_true")
     args = parser.parse_args()
+    choices = load(args.choices) if args.choices else None
     failures = []
     checked = 0
     for fmt in FORMATS:
@@ -101,7 +109,8 @@ def main():
         for compute in ("cpu", "auto", "vulkan"):
             directory = args.measure / f"edgeinstant-{fmt}-{compute}"
             if (directory / "results.json").is_file() and path.is_file():
-                backend, status, errors = check(directory, load(path))
+                reference = choices[path.stem] if choices is not None else None
+                backend, status, errors = check(directory, load(path), reference)
                 failures.extend(errors)
                 checked += "".join(status).count("Y")
             else:
