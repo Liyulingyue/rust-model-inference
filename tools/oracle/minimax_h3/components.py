@@ -4,10 +4,10 @@ import argparse
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from safetensors.torch import load_file
-
 
 from .checkpoint import Checkpoint, read, write
 
@@ -108,27 +108,62 @@ def video(checkpoint, out, *, tiled=False):
 
 
 def decode_joint(checkpoint, out, steps, frames, height, width):
+    """Let the pinned post-denoise and decode blocks reconstruct both streams."""
     from diffusers import AutoencoderKLMiniMaxH3Audio
+    from diffusers.modular_pipelines.minimax_h3.decoders import (
+        MiniMaxH3AfterDenoiseStep,
+        MiniMaxH3AudioDecodeStep,
+        MiniMaxH3VideoDecodeStep,
+    )
+    from diffusers.modular_pipelines.modular_pipeline import PipelineState
+    from diffusers.video_processor import VideoProcessor
 
     t = (frames - 5) // 17 * 5 + 2
-    video_rows = read(out, f"latents.video.{steps - 2}")[-(t * (height // 32) * (width // 32) * 96) :]
-    z = video_rows.view(1, t, height // 32, width // 32, 24, 2, 2)
-    z = z.permute(0, 1, 2, 5, 3, 6, 4).reshape(1, t, height // 16, width // 16, 24)
-    net = video_model(checkpoint)
+    na = round(frames / 24 * 40)
+    video = read(out, f"latents.video.{steps - 2}").view(-1, 96)
+    audio = read(out, f"latents.audio.{steps - 2}").view(-1, 32)
+    state = PipelineState(
+        dict(
+            latents=video,
+            audio_latents=audio,
+            num_condition_video_rows=video.size(0) - t * (height // 32) * (width // 32),
+            num_condition_audio_rows=audio.size(0) - 2 * na,
+            num_latent_frames=t,
+            latent_height=height // 16,
+            latent_width=width // 16,
+            num_audio_latents=na,
+            output_type="pt",
+        )
+    )
+    # Attach one VAE at a time, so a comparison does not need to keep the
+    # full transformer and both decoders resident together.
+    components = SimpleNamespace(
+        _execution_device=torch.device("cpu"),
+        patch_size=(1, 2, 2),
+        vae_latent_channels=24,
+        audio_channels=2,
+        audio_sampling_rate=32000,
+        pixel_mean=MEAN,
+        pixel_std=STD,
+        video_processor=VideoProcessor(vae_scale_factor=16, do_normalize=False),
+    )
+    MiniMaxH3AfterDenoiseStep()(components, state)
+    components.vae = video_model(checkpoint)
     start = time.perf_counter()
-    write(out, "pixels", decode_pixels(net, z))
+    MiniMaxH3VideoDecodeStep()(components, state)
+    write(out, "pixels", state.get("videos").permute(0, 1, 3, 4, 2))
     print({"video_s": time.perf_counter() - start})
-    del net
+    del components.vae
     folder = checkpoint.root / "FL2VA/audio_vae"
     config = json.loads((folder / "config.json").read_text())
-    net = AutoencoderKLMiniMaxH3Audio().eval()
-    net.load_state_dict(load_file(folder / "model.safetensors"), strict=True)
-    na = round(frames / 24 * 40)
-    audio_rows = read(out, f"latents.audio.{steps - 2}")[-(na * 64) :].view(2, na, 32)
-    raw = audio_rows * torch.tensor(config["latents_std"]) + torch.tensor(config["latents_mean"])
+    components.audio_vae = AutoencoderKLMiniMaxH3Audio(
+        latents_mean=config["latents_mean"],
+        latents_std=config["latents_std"],
+    ).eval()
+    components.audio_vae.load_state_dict(load_file(folder / "model.safetensors"), strict=True)
     start = time.perf_counter()
-    pcm = net.decode(raw.transpose(1, 2)).sample.squeeze(1).transpose(0, 1)
-    write(out, "pcm", pcm)
+    MiniMaxH3AudioDecodeStep()(components, state)
+    write(out, "pcm", state.get("audio")[0].transpose(0, 1))
     print({"audio_s": time.perf_counter() - start})
 
 

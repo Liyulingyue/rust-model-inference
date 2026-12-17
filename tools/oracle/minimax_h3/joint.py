@@ -219,7 +219,7 @@ def complete(checkpoint, args):
             vision_fp64=args.vision_fp64,
             resize_test=args.resize_test,
         )
-    conditioning.text(checkpoint, args.out, config, "A cat", 0, 50, images, mixed)
+    conditioning.text(checkpoint, args.out, config, args.prompt, 0, 50, images, mixed)
     encoded = time.perf_counter()
     run(checkpoint, args)
     denoised = time.perf_counter()
@@ -250,6 +250,7 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--text", type=Path)
+    parser.add_argument("--prompt", help="exact prompt for --end-to-end, defaults to 'A cat'")
     parser.add_argument("--format", default="q8_0")
     parser.add_argument("--variant", default="fl2va", choices=["fl2va", "ref2va"])
     parser.add_argument("--reference", choices=["first", "last", "both", "image", "mixed"])
@@ -271,6 +272,9 @@ def main():
         help="use an 83 by 47 nonuniform source for the first-frame case",
     )
     args = parser.parse_args()
+    if args.prompt is not None and (not args.end_to_end or not args.prompt.strip()):
+        parser.error("--prompt needs --end-to-end and a nonempty input")
+    args.prompt = args.prompt or "A cat"
     if args.resize_test and not (args.end_to_end and args.reference == "first"):
         parser.error("--resize-test requires --end-to-end --reference first")
     if args.vision_fp64 and not (args.end_to_end and args.reference):

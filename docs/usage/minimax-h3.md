@@ -41,9 +41,31 @@ REF="$H3/minimax-h3-ref2va-q8_0-00001-of-00027.gguf"
 
 仅 CPU 构建可去掉 `--features vulkan` 并选 `--compute cpu`。`auto` 使用仓库设备策略，`vulkan` 要求可用的 Vulkan 计算路径。启用 `RMI_COMPUTE_TRACE=1` 查看实际投影后端。媒体处理、拼接和部分逐元素计算在主机上执行。
 
+## 提示词
+
+本地模型直接读取 `prompt`。简短文本可用于检查接口。准备成片时，建议按官方[纯文本和关键帧指南](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)分别写清镜头内发生的事、环境音和配乐。例如，以下内容整体作为一个多行字符串传入。
+
+```sh
+PROMPT=$(cat <<'TEXT'
+integrated_multimodal_description: [Shot 1] Locked-off close-up at eye level. A ginger tabby cat rests on a dark blue cushion by a window. Soft sunlight catches its striped fur and white whiskers. The cat slowly blinks its green eyes. A low purr is audible.
+
+overall_soundscape: A quiet room with a soft continuous purr in the foreground and faint wind outside.
+
+non_diegetic_music: No background music.
+TEXT
+)
+```
+
+```sh
+"$BIN/rust-model-inference" --model "$FL" --prompt "$PROMPT" \
+  --video-frames 124 --steps 30 --compute auto --seed 42 --out cat.mp4
+```
+
+以上命令使用默认画布，开销很大。需要关键帧时，先在文本中说明图片、镜头和时刻的对应关系。尾帧时刻使用对齐后的帧数除以 24，保留两位小数。例如请求 120 帧会对齐到 124 帧，尾帧时刻为 5.17 秒。Ref2VA 另有[多模态参考指南](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)，需要在描述中明确哪些主体、场景和声音来自哪份输入。下方短提示词只演示参数和参考顺序。
+
 ## CLI
 
-先验证最小的完整去噪和解码路径。此例只执行一次网络求值，生成 22 帧，适合检查安装和对齐。画面和音质不代表正式生成的效果。
+先验证最小的完整去噪和解码路径。此例只执行一次网络求值，生成 22 帧，适合检查安装和对齐。画面和音质不代表正式生成的效果。用同样的短提示词在 128×64 画布上跑满 30 个调度点，Rust 和 PyTorch 的抽帧均为色块，未呈现可辨认的猫。
 
 ```sh
 "$BIN/rust-model-inference" --model "$FL" --prompt 'A cat' \

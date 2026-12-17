@@ -186,11 +186,14 @@ class ComparisonTest(unittest.TestCase):
     def test_fixture_uses_ordered_media_and_distinct_anchors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "tokens.json").write_text(json.dumps({"prompt": "A cat"}))
+            prompt = "A quiet room.\n\nA cat blinks.\n音效为轻声呼噜。"
+            (root / "tokens.json").write_text(json.dumps({"prompt": prompt}))
             for name in ("audio.wav", "clip.mkv", "reference.png", "last.png"):
                 (root / name).write_text(name)
             case = dict(width=32, height=32, frames=22, steps=2, seed=42)
+            self.assertEqual(inputs(root, dict(case, reference=None))[0]["prompt"], prompt)
             req, refs = inputs(root, dict(case, reference="both"))
+            self.assertEqual(req["prompt"], prompt)
             self.assertEqual([p.name for p in refs], ["reference.png", "last.png"])
             self.assertNotEqual(req["references"][0]["data"], req["references"][1]["data"])
             req, refs = inputs(root, dict(case, reference="mixed"))

@@ -9,6 +9,8 @@
 - Transformers 4.57.3 的 Qwen3-VL、Qwen2TokenizerFast 和图像/视频处理器。使用 PyTorch CPU，8 线程，FP32 运算。加载 `source` 时将原始 BF16 权重提升到 FP32，保持源参数的舍入值。GGUF 测试用独立的 Python `gguf` 包解量化，再调用同一参考模块。音频卷积直接交给官方实现归一化，Rust 侧在转换时折叠。
 - 参考使用单样本、原始提示词 `A cat`、seed 42。为了控制内存，逐层载入 Qwen 解码器和 DiT 参数，分别执行 Transformers 层和 Diffusers 完整 forward。`--prefix` 专用于定位前两层 DiT，给视频和音频不同的时间 0.25、0.75，文本取三层输出。完整任务使用第 50 层、正常双调度和两路真实解码器。
 
+完整请求的参考解码调用固定 Diffusers 版本中的[三个后处理步骤](https://github.com/huggingface/diffusers/blob/f53d552036a0d1bd5570782a39cd40cfabf112bc/src/diffusers/modular_pipelines/minimax_h3/decoders.py)。`MiniMaxH3AfterDenoiseStep` 移除参考行、还原视频补丁和左右声道。`MiniMaxH3VideoDecodeStep` 和 `MiniMaxH3AudioDecodeStep` 依次加载对应 VAE 进行解码。用已有的最后一次更新结果复查时，把 `latents.video.N.f32` 和 `latents.audio.N.f32` 复制到新目录，运行 `components --component decode`，传入原来的帧数、尺寸、精度和调度点数。`N` 等于调度点数减二。
+
 ## 环境
 
 从仓库根目录运行。使用项目虚拟环境。将下方 `DIFF` 指向固定 commit 的独立 Diffusers 源码树。权重目录需保留原配置、索引、分词器、`processor`、音频原始权重和[转换后的分片](../../converter/minimax_h3/README.md)。原始参数对照还需对应 safetensors。
@@ -160,6 +162,22 @@ done
 可按表分阶段运行，或在相应 `joint` 参数后加 `--end-to-end`，自动完成图文编码和两路解码并生成 `timing.json`。分阶段运行时最后均执行 `components --component decode`，传入和 `joint` 相同的 `--steps`、`--frames`、`--width` 和 `--height`。Ref2VA 入口使用该分区的第一片。`--steps 3` 可检查一次非终点更新和一次终点更新。
 
 单独检查首帧缩放时，给 `joint` 加上 `--end-to-end --reference first --resize-test`，使用默认的 32×32 目标画布。生成的 `source.png` 是 83×47 的渐变和棋盘格图，两个方向均需非整数缩放。参考实现用 Pillow Lanczos 得到 `reference.png`，再运行视觉处理器和视频 VAE。`exercise` 在 CLI 和 HTTP 上均传入原图，能同时检查缩放与后续生成。该用例应使用独立目录。
+
+### 自定义纯文本输入
+
+`joint --end-to-end` 的默认提示词是 `A cat`。`--prompt` 接受多行字符串，保存在 `tokens.json` 中。`exercise` 从同一文件读取原文。以下命令采用[使用文档中的多行变量](../../../docs/usage/minimax-h3.md#提示词)和缩小的诊断画布，需先定义 `PROMPT`。长调度的参考和运行时推理都可能耗时数小时。
+
+```sh
+: "${PROMPT:?set PROMPT from the usage guide}"
+CASE="$OUT/guided30-q8"
+"$PY" -m tools.oracle.minimax_h3.joint --model-dir "$ROOT" --format q8_0 \
+  --out "$CASE" --prompt "$PROMPT" --end-to-end --width 384 --height 256 \
+  --frames 22 --steps 30 --seed 42
+"$PY" -m tools.oracle.minimax_h3.exercise \
+  --model "$ROOT/gguf/minimax-h3-fl2va-q8_0-00001-of-00027.gguf" \
+  --oracle "$CASE" --entry cli --compute cpu --threads 8 --timeout 40500 \
+  --out "$OUT/guided30-cpu-cli"
+```
 
 ## 直接对照原始权重
 
