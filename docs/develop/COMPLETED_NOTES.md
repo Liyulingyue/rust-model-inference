@@ -3220,6 +3220,13 @@ F16 KV 要舍入缓存的键和值、原生路径用原生激活与 scale 算术
 24 个 CPU 扫过里的 23 个、F32 与 F16 稠密导出，全部满足分发等效；**只有 IQ1_M
 和 IQ1_S 不过** ⇒ 记成 TODO-130。
 
+⇒ **MiniCPM5-15B-A2.5B 的状态从 `Experimental`（部分适配）升到 `Verified`**：
+`docs/develop/SUPPORTED_MODELS.md` 的「当前覆盖」列现在写明已验证的组合（官方 Q8_0 / Q4_K_M、
+本地 F32/F16 稠密导出与 26 个本地打包导出，**不含 IQ1_M / IQ1_S**）——这正是那一句
+「`Verified` 不等于所有量化格式都已验证；只保证『已验证格式』列出的组合」允许的做法；
+`docs/MODEL_LIST.md` 的备注列相应改成 `√` 加运行时注意项（Auto 保留主机调度、
+IQ1_M / IQ1_S 两个导出不要用）。
+
 **顺带**：MiniCPM5 的 Python 测试（oracle 29 项 + 转换器 11 项）**原先不在 CI 的
 名单里** ⇒ `scripts/ci-python-suite.sh` 自己写着「新测试文件必须加进这里，否则永远
 不会被跑」⇒ 已把两个文件加进去。

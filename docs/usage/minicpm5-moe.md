@@ -1,6 +1,6 @@
 # MiniCPM5-15B-A2.5B
 
-使用 `general.architecture = minicpm5_moe` 的 [OpenBMB GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-15B-A2.5B-GGUF)。运行时处于 `Experimental` 状态。官方权重的固定样例已核对分词和生成序列，部分全词表 logits 的误差超过预定容差。[验证记录](../../tools/oracle/minicpm5_moe/validation.md)
+使用 `general.architecture = minicpm5_moe` 的 [OpenBMB GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-15B-A2.5B-GGUF)。运行时状态见 [`SUPPORTED_MODELS.md`](../develop/SUPPORTED_MODELS.md)：官方 Q8_0 / Q4_K_M 与除 IQ1_M、IQ1_S 外的本地导出为 `Verified`。官方权重的固定样例已核对分词和生成序列；逐值 logits 的误差超过预定容差，但两侧走的不是同一套算术，按[门禁口径](../../tools/oracle/minicpm5_moe/validation.md#gate-policy)除 IQ1_M、IQ1_S 外满足分发等效。[验证记录](../../tools/oracle/minicpm5_moe/validation.md)
 
 ## CLI
 
