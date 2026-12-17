@@ -3097,6 +3097,45 @@ impl BatchedLinearRuntime {
         )
     }
 
+    /// Record a projection whose dispatch does not close with a barrier.
+    ///
+    /// The activation has to be visible to the shader already, so the
+    /// caller quantizes it first and hands the bytes to this projection
+    /// and to the one that follows it. The caller has to put a barrier
+    /// before anything that reads the output.
+    pub(crate) fn record_projection_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        spec: GpuMatmulSpec,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), VulkanError> {
+        let outputs = [(output, n_out, f32_bytes(n_out)?)];
+        if spec.format != GpuWeightFormat::Q8_0 {
+            return Err(VulkanError::UnsupportedShape(
+                "a deferred projection needs Q8_0 weights".into(),
+            ));
+        }
+        self.ops.record_weight_matmul_rows_deferred(
+            commands,
+            bindings,
+            input,
+            self.layout.q8,
+            self.layout.scales,
+            self.layout.sums,
+            self.layout.q8,
+            self.layout.scales,
+            &outputs,
+            n_in,
+            rows,
+            n_in,
+        )
+    }
+
     /// Write the input activation to the shared input region. Must be called
     /// before `record_group_matmul`.
     pub(crate) fn write_input(&self, input: &[f32]) -> Result<(), VulkanError> {
@@ -6153,6 +6192,38 @@ impl<'a> Qwen3Ops<'a> {
         ))
     }
 
+    /// Record the quantization of an activation, without a matmul.
+    ///
+    /// The caller quantizes once and hands the bytes to more than one
+    /// matmul, so the matmuls read the same activation and can run next to
+    /// each other. The quantization matches the one the generic path
+    /// records, so the bytes are the same.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_q8_quantization(
+        &self,
+        commands: &TokenCommands<'_>,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        sums: ArenaRegion,
+        width: usize,
+        rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        let (pipeline, push, dispatch) = self.block_q8_quantization(
+            GpuMatmulMode::Prepared,
+            input,
+            q8,
+            q8_scales,
+            sums,
+            width,
+            rows,
+            input_stride,
+        )?;
+        self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
+        Ok(())
+    }
+
     pub(crate) fn record_quantize_q8_k(
         &self,
         commands: &TokenCommands<'_>,
@@ -6242,10 +6313,38 @@ impl<'a> Qwen3Ops<'a> {
     fn record_linear_dispatch(
         &self,
         commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: OperatorBindings,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) {
+        self.record_linear_dispatch_inner(commands, pipeline, bindings, push, dispatch, true);
+    }
+
+    /// The same dispatch without the barrier that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this dispatch writes. A dispatch that reads and writes regions
+    /// nothing else touches can run next to the dispatch that follows it.
+    fn record_linear_dispatch_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: OperatorBindings,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) {
+        self.record_linear_dispatch_inner(commands, pipeline, bindings, push, dispatch, false);
+    }
+
+    fn record_linear_dispatch_inner(
+        &self,
+        commands: &TokenCommands<'_>,
         mut pipeline: usize,
         bindings: OperatorBindings,
         push: &[u32],
         mut dispatch: [u32; 3],
+        barrier: bool,
     ) {
         // Both quantizers use the 11-word quantize_rows_push layout.
         let mut native;
@@ -6382,7 +6481,9 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(push),
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
-            commands.barrier();
+            if barrier {
+                commands.barrier();
+            }
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
@@ -6614,6 +6715,78 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            false,
+        )
+    }
+
+    /// The same matmul, with the matmul's dispatch not closing with a
+    /// barrier. See `record_selected_weight_matmul_rows_deferred`.
+    ///
+    /// The tiled path quantizes the activation itself, so it keeps its
+    /// barrier: only the ordinary path can be deferred.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_weight_matmul_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_weight_matmul_rows_inner(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+        deferred: bool,
+    ) -> Result<(), VulkanError> {
         if self.record_trellis(
             commands,
             bindings,
@@ -6626,7 +6799,7 @@ impl<'a> Qwen3Ops<'a> {
             return Ok(());
         }
         if bindings.weight_mode == GpuMatmulMode::WeightOnly {
-            return self.record_weight_matmul_ordinary_rows(
+            return self.record_weight_matmul_ordinary_rows_inner(
                 commands,
                 bindings,
                 input,
@@ -6639,6 +6812,7 @@ impl<'a> Qwen3Ops<'a> {
                 n_in,
                 token_rows,
                 input_stride,
+                deferred,
             );
         }
         let format = bindings.weight_format(outputs.len())?;
@@ -6677,7 +6851,7 @@ impl<'a> Qwen3Ops<'a> {
                 input_stride,
             );
         }
-        self.record_weight_matmul_ordinary_rows(
+        self.record_weight_matmul_ordinary_rows_inner(
             commands,
             bindings,
             input,
@@ -6690,6 +6864,7 @@ impl<'a> Qwen3Ops<'a> {
             n_in,
             token_rows,
             input_stride,
+            deferred,
         )
     }
 
@@ -6710,6 +6885,75 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_ordinary_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            false,
+        )
+    }
+
+    /// The ordinary path with the matmul's dispatch not closing with a
+    /// barrier. See `record_selected_weight_matmul_rows_deferred`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_weight_matmul_ordinary_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_weight_matmul_ordinary_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_weight_matmul_ordinary_rows_inner(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+        deferred: bool,
+    ) -> Result<(), VulkanError> {
         self.record_selected_weight_matmul_rows_inner(
             commands,
             bindings,
@@ -6725,6 +6969,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             None,
             false,
+            deferred,
         )
     }
 
@@ -6765,6 +7010,7 @@ impl<'a> Qwen3Ops<'a> {
                 width,
                 None,
                 (q8k && has_q8k) || (block_q8 && has_block_q8),
+                false,
             )?;
             has_q8k = q8k;
             has_block_q8 = block_q8;
@@ -6808,6 +7054,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             None,
             true,
+            false,
         )
     }
 
@@ -6847,6 +7094,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             Some(selection),
             true,
+            false,
         )
     }
 
@@ -7097,6 +7345,50 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
             selection,
             false,
+            false,
+        )
+    }
+
+    /// The same matmul, with the matmul's dispatch not closing with a
+    /// barrier.
+    ///
+    /// The activation has to be visible to the shader already, and the
+    /// caller has to put a barrier before anything that reads the output.
+    /// A matmul that reads the same activation as the one that follows it
+    /// and writes a region nothing else touches can run next to it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_selected_weight_matmul_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        q8_scales: ArenaRegion,
+        q4_1_input_sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
+        outputs: &[(ArenaRegion, usize, usize)],
+        n_in: usize,
+        token_rows: usize,
+        input_stride: usize,
+        selection: Option<ExpertSelection>,
+    ) -> Result<(), VulkanError> {
+        self.record_selected_weight_matmul_rows_inner(
+            commands,
+            bindings,
+            input,
+            q8,
+            q8_scales,
+            q4_1_input_sums,
+            q8k,
+            q8k_scales,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+            selection,
+            false,
+            true,
         )
     }
 
@@ -7117,6 +7409,7 @@ impl<'a> Qwen3Ops<'a> {
         input_stride: usize,
         selection: Option<ExpertSelection>,
         shared_activation: bool,
+        deferred: bool,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
         let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
@@ -7253,7 +7546,11 @@ impl<'a> Qwen3Ops<'a> {
         } else {
             format.layout().2
         };
-        self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
+        if deferred {
+            self.record_linear_dispatch_deferred(commands, pipeline, bindings, &push, dispatch);
+        } else {
+            self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
+        }
         Ok(())
     }
 
