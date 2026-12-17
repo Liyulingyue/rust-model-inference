@@ -1076,6 +1076,36 @@ pub(crate) enum GpuWeightLayout {
     Transposed,
 }
 
+/// The layout a dense projection should read its weight in.
+///
+/// The transposed Q8_0 layout turns the weight reads into one contiguous
+/// run per warp, which is 2.4-2.7x the bandwidth of the native layout on
+/// the aarch64 box -- but only for a projection with many output rows. The
+/// hyper-connection mixer's low-rank projection reads 11.7 GB/s in it
+/// against 74.1 in the native layout, because a warp would read a tile of
+/// 64 rows it does not need, and the attention's key and value projections
+/// read 16.7 GB/s against 64.4.
+///
+/// The rule is by shape, and the reduction order does not move, so the
+/// numbers are the same either way. The measurements are in
+/// `qwen4_dense_layouts_on_the_model_shapes`.
+pub(crate) fn dense_projection_layout(
+    context: &VulkanContext,
+    format: GpuWeightFormat,
+    n_in: usize,
+    n_out: usize,
+) -> GpuWeightLayout {
+    if format == GpuWeightFormat::Q8_0
+        && context.supports_integer_dot_product()
+        && n_out >= 4096
+        && n_in >= 1024
+    {
+        GpuWeightLayout::Transposed
+    } else {
+        GpuWeightLayout::Native
+    }
+}
+
 impl GpuWeightFormat {
     /// The layout the device kernels should read this weight in.
     ///
@@ -1228,7 +1258,7 @@ impl GpuMatmulSpec {
         self.mode == GpuMatmulMode::WeightOnly || self.format.uses_f32_input()
     }
 
-    fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
+    pub(crate) fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
         if self.mode == GpuMatmulMode::WeightOnly {
             GpuWeightLayout::Native
         } else {
@@ -2566,8 +2596,26 @@ impl BatchedLinearRuntime {
         n_out: usize,
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
-        let format = spec.format;
         let layout = spec.device_layout(self.ops.context);
+        self.ensure_weight_in_layout(weight_bytes, spec, n_in, n_out, layout, pool)
+    }
+
+    /// Upload a weight in a layout the caller chooses.
+    ///
+    /// The layout is part of the cache key: the same weight bytes can be
+    /// uploaded in the native layout and in the transposed one, and the
+    /// kernel that reads them has to match.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_weight_in_layout(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+        layout: GpuWeightLayout,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+    ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
+        let format = spec.format;
         // The layout is part of the cache key: the same weight bytes can
         // be uploaded in the native layout and in the transposed one, and
         // the kernel that reads them has to match.
@@ -2719,6 +2767,46 @@ impl BatchedLinearRuntime {
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(), VulkanError> {
         let spec = spec.into();
+        let layout = spec.device_layout(self.ops.context);
+        self.matmul_rows_in_layout(
+            weight_bytes,
+            spec,
+            input,
+            rows,
+            n_in,
+            n_out,
+            output,
+            pool,
+            layout,
+        )
+    }
+
+    /// The same matmul with the weight read in a layout the caller chooses.
+    ///
+    /// The transposed layout groups the blocks of a tile of output rows
+    /// together, so a warp reads one contiguous run instead of one sector
+    /// per row: 2.4x the bandwidth of the native layout on the aarch64
+    /// box for a projection with many output rows, and the reduction order
+    /// does not move, so the numbers are the same. The caller picks the
+    /// layout because the shape decides which one wins: a projection with
+    /// few output rows reads slower in it.
+    ///
+    /// The layout travels with the binding, so the upload and the kernel
+    /// that reads the weight always agree on it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_rows_in_layout(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: impl Into<GpuMatmulSpec>,
+        input: &[f32],
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+        output: &mut [f32],
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+        layout: GpuWeightLayout,
+    ) -> Result<(), VulkanError> {
+        let spec = spec.into();
         spec.validate()?;
         let format = spec.format;
 
@@ -2733,7 +2821,8 @@ impl BatchedLinearRuntime {
             output.len(),
         )?;
         let context = self.ops.context;
-        let (key, _) = self.ensure_weight(weight_bytes, spec, n_in, n_out, pool)?;
+        let (key, _) =
+            self.ensure_weight_in_layout(weight_bytes, spec, n_in, n_out, layout, pool)?;
         let bindings = self.weights.get(&key).unwrap().1;
         // The activation copy has to land before the command buffer starts
         // recording. The barrier that begin_commands places is the one that

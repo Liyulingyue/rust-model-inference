@@ -380,6 +380,109 @@ inject 那个 dispatch 的网格只有 2 个 workgroup，它短。省下的是�
 mixer ~0.37 GB ≈ 2.6 GB。按设备能跑的 150 GB/s 算，地板在 ~17 ms/token，
 现在是 74.5 ms —— 差的不是字节，是并行度。
 
+> **这张表少算了 13 ms** —— 它只覆盖 forward，而 decode 的墙钟里还有 forward 之外的
+> 那段（host 的递归状态快照与有限性扫描，~15 ms/token ✓）。见下面「判决实验：设备链下，
+> host 的递归状态快照是纯浪费」。改完之后：**moe 段 45.4 ms (93%)、other 8.6 ms (8%)、
+> attention 3.6 ms (8%)**（other 里现在含设备上的词表投影 2.7–3.4 ms ✓，head 段归零 ✓
+> —— 投影走 `try_forward` 提前返回，不再计入 head 段），forward wall 57.5 ms，
+> **decode 每 token 54.6 ms** ✓。
+
+### 判决实验：设备链下，host 的递归状态快照是纯浪费 —— decode 快 24%
+
+**背景**：`session.step` 在每个 chunk 之前给递归状态做快照，好让一个在 GPU 上失败的
+chunk 能在 CPU 上重试：
+
+```rust
+let mut working_conv = self.scratch.conv_states.clone();   // 5 MB
+let mut working_ssm = self.scratch.ssm_states.clone();     // 80 MB
+```
+
+forward 之后又要把同一份 85 MB 扫一遍有限性（`all(|v| v.is_finite())`）。注释里写着
+"On the CPU path the snapshot is pure overhead" —— 但**设备链下 forward 根本不推进 host
+那份状态**（递归状态在设备的 arena 里，见上面 GDN 那一条），所以这份快照连"能回退"
+都不是：它快照的是一份 forward 从没写过的状态。
+
+**测到的**（`RMI_STATE_SNAPSHOT_TRACE=1`，每个 decode 步）：
+
+| | 每次 | 说明 |
+| --- | ---: | --- |
+| clone | **3.7–39.7 ms** | 85 MB 的复制；尖峰是那 85 MB 分配时的缺页 |
+| 有限性扫描 | **11.5 ms** | 85 MB 走 `is_finite` 链，约 7 GB/s |
+
+两个加起来 ~15 ms/token —— **比整条层栈（44 ms）的一半还多**，而且它落在
+**forward 之外**（快照在 `step` 里、forward 之前，扫描在之后）→ 这就是为什么阶段计时
+报 61 ms 而 decode 是 74.5 ms/token：**差的 13 ms 一直没人看见**。
+
+**做了什么**：设备链下把状态**移出来**而不是复制（`mem::take` + 留同层数的占位向量，
+因为 forward 会检查层数 ✓），并且跳过有限性扫描（host 那份不是 forward 产出的状态 ✓，
+它的有限性说明不了任何事；logits 的有限性检查还在 ✓）。出错的那条路把状态放回去
+✓（CPU 回退要用它 ✓）。
+
+| | 改前 | 改后 |
+| --- | ---: | ---: |
+| clone | 3.7–39.7 ms | **10–85 µs** |
+| 有限性扫描 | 11.5 ms | **0** |
+
+**测到的端到端**（顺序平衡的 A/B，3 轮）：main 2.406 s（75.2 ms/token）→ **1.824 s
+（57.0 ms/token）**，**快 24.2%**。
+
+**数值不变**：搬的是状态，不是数字 —— forward 读到的状态与改前逐位相同 ✓，生成结果
+逐字相同 ✓（金标准门禁 8/8 ✓，同一 prompt 的答案哈希与 main 的众数答案一致 ✓）。
+
+### 判决实验：词表投影上设备 —— transposed 布局，再快 2.6 ms/token
+
+**背景**：词表投影（2048 → 151936，**311 MB** 的 Q8_0 权重）**在设备链下仍然在 host 上** ——
+`VulkanOutput::for_session` 只有在 `RMI_QWEN4_VULKAN_HEAD=1` 时才建设备端的头，而设备链
+不带那个开关。于是每 token 的最后一步是 host 的 16 线程 int8 matmul，**6.2 ms**。
+
+**为什么能快**：词表投影是**输出行极多**的投影（151936 行），而这正是 transposed 布局
+赢的形状（它把一个 tile 的输出行的块并在一起读，warp 读一条连续的 run）。夹具
+`qwen4_dense_layouts_on_the_model_shapes`（新加了词表这个形状）：
+
+| 布局 | 速率 | 与 host 的最大绝对差 |
+| --- | ---: | ---: |
+| native（现在用的） | 96.1 GB/s | 0.000e0 |
+| **transposed** | **227.7 GB/s** | **0.000e0**（保序 ✓） |
+| flat | 243.9 GB/s | 1.2e-6（变序 ✗） |
+
+flat 更快 7%，但它**变序** → logits 差 ulp → 末位变 → 路由换专家 ✗。transposed
+**保序**（一 lane 一行，归约顺序与 host 相同）→ **logits 逐位相同** ✓ → 金标准文件不用
+重写 ✓。
+
+**按形状选布局**：transposed 在输出行少的地方输（HC 的低秩投影 8192→256 是 11.7 GB/s ✗、
+注意力的 k/v 2048→512 是 16.7 ✗）。规则是 `n_out >= 4096 && n_in >= 1024`
+（`dense_projection_layout`），它与夹具里 8 个形状的测量全部一致 ✓。
+
+**做了什么**：共享路径加**变体函数**（`matmul_rows_in_layout` / `ensure_weight_in_layout`，
+既有 `matmul_rows` 的语义一字未动 ✓）；头按形状选布局 ✓；设备链下建设备端的头 ✓
+（`VulkanOutput::for_session(policy, weight, chain)`）。
+
+**测到的**：投影 **6.2 ms（host）→ 2.7–3.4 ms（设备）**；端到端 57.0 → **54.4 ms/token**
+（再快 2.6 ms）。两条合起来（顺序平衡 A/B，5 轮）：main 2.392 s（74.8 ms/token）→
+**1.748 s（54.6 ms/token）**，**快 26.9%**。
+
+### 判决实验：设备链的输出不是逐位可复现的 —— 门禁必须单线程
+
+**测到的**：同一个 prompt，重复跑会给出**不同的答案** —— 但**只在机器忙的时候**：
+
+| 条件 | 次数 | 不同答案数 |
+| --- | ---: | ---: |
+| 空闲 | 6 | **1** |
+| 16 个忙循环压着 | 6 | **3** |
+| 空闲（main 的二进制） | 8 | 1 |
+| 压着（main 的二进制） | 8 | **4** |
+
+**根因不是设备**：host 的投影把活分给线程池，**部分和的相加顺序跟着调度走** → host 结果
+的末位会动 → 设备链读那些末位（稀疏注意力按阈值**选块** ✓，块一变后面全变；MoE 的
+top-k 边界也会翻 ✓）。
+
+**证明**：`--threads 1`（host 的归约顺序固定）时，压着机器也稳定（4 次跑 1 个答案 ✓），
+而 16 线程压着时 6 次里有 2 次翻了 ✗。
+
+**对门禁的影响**：金标准文件门禁**默认用 1 线程**跑设备路径 ✓（答案可复现），金标准文件
+里存的是**一个列表**（每道题可接受的答案不止一个）✓ —— 不可复现的配置用
+`--save --repeats N` 把见过的变体一起记下来 ✓，命中任一个即通过 ✓。
+
 #### 还没接的
 
 HC mixer 的两个投影（down 8192→256、up 256→8192）按形状规则留在 block 布局：down 的
@@ -400,8 +503,8 @@ flat 慢 15%，up 快 17% 但行太短。HC mixer 仍是设备上最差的一段
    (1) 残差在设备上，而 MTP 的草稿要从 host 残差取上一行的 hidden
    （`session/qwen4_mtp.rs` 读 `scratch.qwen4.hc_res`，链式路径下 host 那份是陈旧的）；
    (2) 设备的 `conv_state` / `ssm_state` 随 `record` 就地推进，没有影子也没有回退路径，
-   而投机验证失败要能退回去。host 侧有 `scratch.conv_states` / `ssm_states` 且每 chunk
-   clone 一份快照。
+   而投机验证失败要能退回去。host 侧有 `scratch.conv_states` / `ssm_states`，但**设备链下
+   它们不再被推进**（快照与有限性扫描已省掉，见上面那个判决实验）→ 回退仍然没有影子 ✗。
    另有一条设计约束（不阻塞解锁，但决定实现形态）：专家选择也在设备上，回退时的重放
    必须留在设备上做。
    Qwen3.5 侧零件现成：`commit_shadow_recurrent_state`（`src/vulkan/qwen35.rs:191`）、

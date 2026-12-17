@@ -560,6 +560,8 @@ mod tests {
             // one that lifts it back.
             (8192, 256),
             (256, 8192),
+            // The vocabulary projection: the last big read of a token.
+            (2048, 151936),
         ] {
             let weight = q8_matrix(n_in, n_out, 1);
             let input: Vec<f32> = (0..n_in).map(|i| (0.31 * i as f32).sin()).collect();
