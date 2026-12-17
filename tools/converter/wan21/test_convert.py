@@ -1,6 +1,8 @@
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -13,16 +15,80 @@ from tools.converter.utils.gguf import (
     read_gguf_directory,
     read_gguf_tensor_bytes,
 )
+from tools.converter.wan21 import convert_wan21
 from tools.converter.wan21.convert_wan21 import (
     CONTRACT,
+    TOKENIZER_FILE,
     check_inventory,
     encode_tensor,
     metadata_for,
     target_type,
+    validate_bundle,
 )
 
 
 class Wan21ConverterTests(unittest.TestCase):
+    def test_full_contract_matches_rust_matrix_and_file_types(self):
+        # Independent of the converter tables. Follow matrix_type and format_type
+        # in src/models/diffusion/wan21/weights.rs for every stored shape.
+        formats = {
+            'f32': (1, 0, 0), 'f16': (1, 1, 1), 'bf16': (1, 30, 32),
+            'q8_0': (32, 8, 7), 'q4_0': (32, 2, 2), 'q4_1': (32, 3, 3),
+            'q4_k': (256, 12, 14), 'q5_k': (256, 13, 16), 'q6_k': (256, 14, 18),
+        }
+        self.assertCountEqual(CONTRACT['formats'], formats)
+        for fmt, (block, kind, file_type) in formats.items():
+            self.assertEqual(metadata_for(fmt, '{}')['general.file_type'].value, file_type)
+            for component, schema in CONTRACT['schemas'].items():
+                for name, spec in schema['tensors'].items():
+                    key = f'{component}.{name}'
+                    shape = spec.get('storage_shape', spec['shape'])
+                    packed = (len(shape) == 2 and component != 'vae'
+                              and '.pos_embedding.' not in name and shape[-1] % block == 0)
+                    self.assertEqual(target_type(key, shape[::-1], fmt), kind if packed else 0,
+                                     (fmt, key))
+
+    def test_readback_rejects_bad_directory_before_publish(self):
+        name = 'dit.patch_embedding.weight'
+        spec = {'shape': [3, 8, 1, 2, 2], 'storage_shape': [3, 32]}
+        schemas = {'dit': {'tensors': {'patch_embedding.weight': spec}}}
+        tokenizer = {'sha256': hashlib.sha256(b'{}').hexdigest()}
+
+        def write(path, shape=(3, 32), fmt='q8_0', extra=False, text='{}'):
+            writer = GgufWriter(path)
+            for key, value in metadata_for('q8_0', text).items():
+                writer.add_meta(key, value)
+            if shape:
+                encode_tensor(writer, name, torch.ones(shape), fmt, None)
+            if extra:
+                encode_tensor(writer, 'dit.extra', torch.zeros(1), fmt, None)
+            writer.write()
+
+        with TemporaryDirectory() as temp, patch.dict(CONTRACT, schemas=schemas), \
+                patch.dict(CONTRACT['source']['files'], {TOKENIZER_FILE: tokenizer}):
+            path = Path(temp) / 'model.gguf'
+            write(path)
+            validate_bundle(path, 'q8_0')
+            for reason, changes in [
+                ('missing GGUF tensor', {'shape': None}),
+                ('unexpected GGUF tensors', {'extra': True}),
+                ('type and dims', {'shape': (2, 32)}),
+                ('type and dims', {'fmt': 'f32'}),
+                ('tokenizer', {'text': 'wrong'}),
+            ]:
+                with self.subTest(changes=changes):
+                    path.unlink()
+                    write(path, **changes)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        validate_bundle(path, 'q8_0')
+            path.unlink()
+            with patch.object(convert_wan21, 'verify_sources'), \
+                    patch.object(convert_wan21, 'write_bundle',
+                                 side_effect=lambda _, p, fmt: write(p, fmt='f32')), \
+                    self.assertRaisesRegex(ValueError, 'type and dims'):
+                convert_wan21.convert(path.parent, path, 'q8_0')
+            self.assertEqual(list(path.parent.iterdir()), [])
+
     def test_layout_and_format_policy(self):
         patch = CONTRACT['schemas']['dit']['tensors']['patch_embedding.weight']
         self.assertEqual(patch['storage_shape'], [1536, 64])

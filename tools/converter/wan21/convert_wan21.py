@@ -25,6 +25,7 @@ from tools.converter.utils.gguf import (
     _tensor_nbytes,
     gguf_dims,
     model_metadata_value,
+    read_gguf_directory,
 )
 from tools.converter.utils.quantize_gguf import BLOCK_FORMATS, FILE_TYPES, quantize_tensor
 
@@ -143,6 +144,38 @@ def write_bundle(model_dir, output, fmt):
         writer.write()
 
 
+def validate_bundle(path, fmt):
+    """Check the staged GGUF against the loader contract before publishing it."""
+    metadata, tensors = read_gguf_directory(path)
+    for key, expected in {
+        'general.architecture': CONTRACT['architecture'],
+        'general.file_type': FILE_TYPES[fmt],
+        'wan21.storage_format': fmt,
+        'wan21.source_revision': CONTRACT['source']['revision'],
+        'wan21.oracle_commit': CONTRACT['oracle']['commit'],
+        'wan21.contract_sha256': CONTRACT_SHA256,
+    }.items():
+        if metadata.get(key) != expected:
+            raise ValueError(f'invalid or missing GGUF metadata: {key}')
+    tokenizer = metadata.get('wan21.tokenizer_json')
+    digest = CONTRACT['source']['files'][TOKENIZER_FILE]['sha256']
+    if not isinstance(tokenizer, str) or hashlib.sha256(tokenizer.encode()).hexdigest() != digest:
+        raise ValueError('GGUF tokenizer SHA-256 mismatch')
+
+    for component, schema in CONTRACT['schemas'].items():
+        for name, spec in schema['tensors'].items():
+            key = f'{component}.{name}'
+            dims = tuple(reversed(spec.get('storage_shape', spec['shape'])))
+            expected = (target_type(key, dims, fmt), dims)
+            actual = tensors.pop(key, None)
+            if actual is None:
+                raise ValueError(f'missing GGUF tensor: {key}')
+            if actual[:2] != expected:
+                raise ValueError(f'{key}: expected GGUF type and dims {expected}, got {actual[:2]}')
+    if tensors:
+        raise ValueError(f'unexpected GGUF tensors: {sorted(tensors)}')
+
+
 def convert(model_dir, output, fmt):
     if fmt not in CONTRACT['formats']:
         raise ValueError(f'unsupported format: {fmt}')
@@ -160,6 +193,7 @@ def convert(model_dir, output, fmt):
             temporary = Path(temp) / output.name
             print(f'Writing {fmt} GGUF to {output}', flush=True)
             write_bundle(model_dir, temporary, fmt)
+            validate_bundle(temporary, fmt)
             result = {
                 'format': fmt,
                 'size': temporary.stat().st_size,

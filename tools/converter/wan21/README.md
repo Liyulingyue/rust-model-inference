@@ -33,8 +33,10 @@ tables, non-matrix tensors, and matrices whose rows are unaligned for the
 selected quantization remain F32.
 
 The converter memory-maps checkpoints and encodes tensor payloads in bounded
-row chunks. It stages the GGUF in the destination directory, then renames it
-into place. The adjacent `.gguf.json` records its format, size, SHA256, and
-contract SHA256.
+row chunks. Before publishing the staged GGUF, it reads back the directory
+and checks the model metadata, tokenizer SHA-256, complete tensor inventory,
+GGUF storage dimensions and tensor types against the contract. A mismatch
+leaves both output paths unpublished. The adjacent `.gguf.json` records the
+file format, size, SHA-256 and contract SHA-256.
 If a ModelScope client cannot resolve a full revision hash, try `--revision master`
 and use the converter’s size and SHA-256 checks to verify every source file.
