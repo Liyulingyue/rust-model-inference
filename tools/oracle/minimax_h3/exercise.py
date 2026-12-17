@@ -46,7 +46,7 @@ def inputs(oracle, case):
     elif kind == "both":
         files = [("first", "reference.png"), ("last", "last.png")]
     elif kind in ("image", "first", "last"):
-        files = [(kind, "reference.png")]
+        files = [(kind, "source.png" if case.get("resize_test") else "reference.png")]
     elif kind is not None:
         raise ValueError(f"unknown reference case {kind}")
     if files:

@@ -211,7 +211,13 @@ def complete(checkpoint, args):
     images = 2 if args.reference == "both" else int(args.reference in ("image", "first", "last"))
     if images or mixed:
         conditioning.vision(
-            checkpoint, args.out, config.vision_config, images, mixed, vision_fp64=args.vision_fp64
+            checkpoint,
+            args.out,
+            config.vision_config,
+            images,
+            mixed,
+            vision_fp64=args.vision_fp64,
+            resize_test=args.resize_test,
         )
     conditioning.text(checkpoint, args.out, config, "A cat", 0, 50, images, mixed)
     encoded = time.perf_counter()
@@ -231,6 +237,8 @@ def complete(checkpoint, args):
     }
     if args.vision_fp64:
         case["vision_fp64"] = True
+    if args.resize_test:
+        case["resize_test"] = True
     (args.out / "case.json").write_text(json.dumps(case, indent=2) + "\n")
     (args.out / "timing.json").write_text(json.dumps(timings, indent=2) + "\n")
     print(timings)
@@ -257,7 +265,14 @@ def main():
         action="store_true",
         help="sensitivity experiment only, run the vision encoder in FP64",
     )
+    parser.add_argument(
+        "--resize-test",
+        action="store_true",
+        help="use an 83 by 47 nonuniform source for the first-frame case",
+    )
     args = parser.parse_args()
+    if args.resize_test and not (args.end_to_end and args.reference == "first"):
+        parser.error("--resize-test requires --end-to-end --reference first")
     if args.vision_fp64 and not (args.end_to_end and args.reference):
         parser.error("--vision-fp64 needs --end-to-end and a visual --reference")
     if args.end_to_end and (args.prefix or args.text):

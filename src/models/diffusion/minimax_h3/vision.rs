@@ -53,9 +53,7 @@ pub(super) fn patches(
     let frame = shape.h * shape.w * 3;
     let get = |index: usize| {
         let source = &frames.rgb[index * frame..(index + 1) * frame];
-        crate::models::gemma4::vision::resize_bicubic_pillow(
-            source, shape.w, shape.h, width, height,
-        )
+        super::resample::Filter::Cubic.resize(source, (shape.w, shape.h), (width, height))
     };
     let first = get(indices[0])?;
     let second = (indices[1] != indices[0])

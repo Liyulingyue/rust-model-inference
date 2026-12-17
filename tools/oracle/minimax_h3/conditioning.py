@@ -79,7 +79,7 @@ def resized_inputs(root, out):
         write(out, "resize." + name, torch.from_numpy(np.array(picture)).float() / 255.0)
 
 
-def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False):
+def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, resize_test=False):
     with torch.device("meta"):
         model = Qwen3VLVisionModel(cfg).eval()
     model.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(cfg.hidden_size // cfg.num_heads // 2)
@@ -103,6 +103,16 @@ def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False):
         processor = Qwen2VLImageProcessorFast.from_pretrained(checkpoint.root / "FL2VA/processor")
         # Different pixels make swapping the two anchors observable.
         pictures = [Image.new("RGB", (32, 32), (56, 103, 187))]
+        if resize_test:
+            # Exercise both non-integer Lanczos axes before Qwen's own resize.
+            # A flat anchor cannot expose a difference in interpolation.
+            import numpy as np
+
+            y, x = np.indices((47, 83))
+            rgb = np.stack((x * 3, y * 5, (x // 5 + y // 7) % 2 * 255), axis=-1)
+            original = Image.fromarray(rgb.astype(np.uint8))
+            original.save(out / "source.png")
+            pictures[0] = original.resize((32, 32), Image.Resampling.LANCZOS)
         pictures[0].save(out / "reference.png")
         if images == 2:
             pictures.append(Image.new("RGB", (32, 32), (213, 137, 62)))

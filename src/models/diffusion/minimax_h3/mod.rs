@@ -204,6 +204,7 @@ fn swiglu(mut x: Vec<f32>, width: usize) -> Vec<f32> {
 }
 
 mod conditioning;
+mod resample;
 mod vision;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]

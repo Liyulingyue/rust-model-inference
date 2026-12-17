@@ -789,3 +789,42 @@ fn vision_normalization_preserves_near_gray_contrast() {
         assert!(peak < 1e-7 * reference.abs(), "level {level}, peak {peak}");
     }
 }
+
+#[test]
+fn reference_canvas_and_vision_use_different_rgb_filters() {
+    use super::resample::Filter;
+
+    // 7x4 ramp with wrap-around edges. Downsample to 5x3 with Pillow Lanczos
+    // and torch.nn.functional.interpolate (uint8, bicubic, antialias).
+    let source: Vec<u8> = (0..7 * 4 * 3).map(|i| i % 8 * 31).collect();
+    let cases: [(Filter, [u8; 45]); 2] = [
+        (
+            Filter::Lanczos,
+            [
+                38, 66, 117, 129, 156, 72, 90, 139, 73, 138, 81, 138, 147, 46, 71, 105, 147, 176,
+                45, 76, 124, 133, 161, 62, 84, 132, 85, 146, 82, 134, 149, 45, 76, 101, 144, 174,
+                41, 70, 121, 143, 170, 57, 70, 120, 89,
+            ],
+        ),
+        (
+            Filter::Cubic,
+            [
+                43, 74, 115, 125, 156, 76, 91, 131, 75, 140, 87, 130, 139, 52, 82, 101, 139, 169,
+                52, 82, 121, 126, 157, 69, 89, 129, 85, 145, 85, 126, 149, 48, 79, 100, 139, 171,
+                47, 78, 113, 137, 167, 66, 77, 118, 89,
+            ],
+        ),
+    ];
+    for (filter, reference) in cases {
+        let actual = filter.resize(&source, (7, 4), (5, 3)).unwrap();
+        assert_eq!(actual.len(), reference.len());
+        let mse = actual
+            .iter()
+            .zip(reference)
+            .map(|(&a, b)| (f32::from(a) - f32::from(b)).powi(2))
+            .sum::<f32>()
+            / actual.len() as f32;
+        assert!(mse.sqrt() <= 0.5, "RGB RMSE {}", mse.sqrt());
+        assert!(filter.resize(&source, (7, 4), (usize::MAX, 1)).is_err());
+    }
+}

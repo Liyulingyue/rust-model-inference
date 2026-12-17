@@ -268,26 +268,10 @@ pub(super) fn resize(
     }
     let mut rgb = Vec::with_capacity(width * height * 3);
     for frame in frames.rgb.chunks_exact(shape.h * shape.w * 3) {
-        let img = image::RgbImage::from_raw(shape.w as u32, shape.h as u32, frame.to_vec())
-            .ok_or("invalid reference size")?;
-        // Pillow clips back to RGB8 between horizontal and vertical passes.
-        // A single floating-point resize can overshoot at high-contrast edges.
-        let scale = |im: &image::RgbImage, w, h| {
-            image::imageops::resize(im, w, h, image::imageops::FilterType::Lanczos3)
-        };
-        let img = if w == shape.w {
-            img
-        } else {
-            scale(&img, w as u32, shape.h as u32)
-        };
-        let resized = if h == shape.h {
-            img
-        } else {
-            scale(&img, w as u32, h as u32)
-        };
+        let resized = super::resample::Filter::Lanczos.resize(frame, (shape.w, shape.h), (w, h))?;
         for y in 0..height {
             let offset = (((h - height) / 2 + y) * w + (w - width) / 2) * 3;
-            rgb.extend_from_slice(&resized.as_raw()[offset..offset + width * 3]);
+            rgb.extend_from_slice(&resized[offset..offset + width * 3]);
         }
     }
     *frames = Frames { height, width, rgb };

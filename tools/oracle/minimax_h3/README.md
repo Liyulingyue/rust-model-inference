@@ -159,6 +159,8 @@ done
 
 可按表分阶段运行，或在相应 `joint` 参数后加 `--end-to-end`，自动完成图文编码和两路解码并生成 `timing.json`。分阶段运行时最后均执行 `components --component decode`，传入和 `joint` 相同的 `--steps`、`--frames`、`--width` 和 `--height`。Ref2VA 入口使用该分区的第一片。`--steps 3` 可检查一次非终点更新和一次终点更新。
 
+单独检查首帧缩放时，给 `joint` 加上 `--end-to-end --reference first --resize-test`，使用默认的 32×32 目标画布。生成的 `source.png` 是 83×47 的渐变和棋盘格图，两个方向均需非整数缩放。参考实现用 Pillow Lanczos 得到 `reference.png`，再运行视觉处理器和视频 VAE。`exercise` 在 CLI 和 HTTP 上均传入原图，能同时检查缩放与后续生成。该用例应使用独立目录。
+
 ## 判据
 
 `compare.py` 要求检查点完整、有序、元素数一致、数值有限。拼接 RGB 前根据请求的尺寸和帧数校验每个解码窗口，前面的窗口各输出 17 帧，最后一个窗口输出 22 帧。离散 token、标签、索引、形状、分片哈希按精确值检查。浮点和有损路径报告最大绝对差、RMSE、相对 RMSE 和余弦相似度。相对 RMSE 为差值 L2 范数除以参考 L2 范数，分母下限 `1e-12`。
