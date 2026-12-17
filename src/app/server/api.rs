@@ -1093,6 +1093,7 @@ mod http_tests {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
             model: std::sync::Arc::new(super::super::Backend::Text(super::super::TextBackend {
+                edge_voice: None,
                 arch: "unimplemented".into(),
                 pool: std::sync::Arc::new(super::super::ComputePool::new(1)),
                 tokenizer: std::sync::Arc::new(

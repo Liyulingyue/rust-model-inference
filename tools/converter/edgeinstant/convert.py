@@ -22,6 +22,8 @@ from tools.converter.utils.quantize_gguf import BLOCK_FORMATS, FILE_TYPES, quant
 
 REVISION = "927510e582bdaf975425fb592f0262249a60af41"
 PINS = {
+    "model-duplex.safetensors": "558ee0c1281cdec40f2b892812597e19a342ad55a15dfb554cf16a0b5f71dbae",
+    "decision.safetensors": "29d78f9161d9b743bbc88de7dc35938e30b7b40e88f9697d99dbbe9fe1fc5580",
     "config.json": "df1c1f9a5a41eb49b504cd206620a005a50cb32730c1765db0743a0b3376e076",
     "chat_template.jinja": "d8049d990798cba612d7e388c5df52648bcb752b54bdb340aa549e967b6ac473",
     "tokenizer.json": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",

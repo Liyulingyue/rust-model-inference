@@ -84,8 +84,15 @@ fn tower_input(
     s: &dyn TensorSource,
     samples: &[f32],
     pool: &ComputePool,
+    chunk: usize,
+    relaxed: bool,
 ) -> Result<Vec<f32>, String> {
-    let (mel, frames) = features(samples)?;
+    let (mut mel, frames) = features(samples)?;
+    if chunk == 48 {
+        for x in &mut mel {
+            *x = half::f16::from_f32(*x).to_f32();
+        }
+    }
     let mut conv = Vec::new();
     for i in 1..=3 {
         let prefix = format!("audio_tower.conv2d{i}");
@@ -97,10 +104,10 @@ fn tower_input(
         let b = load_f32_tensor(s, &format!("{prefix}.bias"), &[480])?;
         conv.push((w, b));
     }
-    let width = frames.min(100);
+    let width = frames.min(chunk);
     let out_width = width.div_ceil(8);
     let mut packed = Vec::new();
-    for start in (0..frames).step_by(100) {
+    for start in (0..frames).step_by(chunk) {
         let n = (frames - start).min(width);
         let mut x = vec![0.; 128 * width];
         for (dest, row) in x.chunks_exact_mut(width).zip(mel.chunks_exact(frames)) {
@@ -108,18 +115,22 @@ fn tower_input(
         }
         let mut shape = [1, 128, width];
         for (w, b) in &conv {
-            (x, shape) = conv2d(
-                pool,
-                &x,
-                shape,
-                w,
-                [480, shape[0], 3, 3],
-                Some(b),
-                [2, 2],
-                [1, 1],
-                [1, 1],
-                1,
-            )?;
+            (x, shape) = if relaxed {
+                crate::ops::nn::downsample_3x3(pool, &x, shape, w, b)?
+            } else {
+                conv2d(
+                    pool,
+                    &x,
+                    shape,
+                    w,
+                    [480, shape[0], 3, 3],
+                    Some(b),
+                    [2, 2],
+                    [1, 1],
+                    [1, 1],
+                    1,
+                )?
+            };
             apply_gelu_erf(&mut x)?;
         }
         for t in 0..n.div_ceil(8) {
@@ -127,12 +138,16 @@ fn tower_input(
         }
     }
     let rows = packed.len() / 7680;
-    let mut hidden = Linear::from_source(s, "audio_tower.conv_out.weight", None, 7680, 1024)?
-        .forward(pool, &packed, rows)?;
-    // Positional embeddings restart at each 100-frame CNN boundary.
+    let proj = Linear::from_source(s, "audio_tower.conv_out.weight", None, 7680, 1024)?;
+    let mut hidden = if relaxed {
+        proj.forward_relaxed(pool, &packed, rows)?
+    } else {
+        proj.forward(pool, &packed, rows)?
+    };
+    // Positional embeddings restart at each CNN boundary.
     for (t, row) in hidden.as_chunks_mut::<1024>().0.iter_mut().enumerate() {
         for i in 0..512 {
-            let phase = (t % 13) as f32 * (-10000f32.ln() * i as f32 / 511.).exp();
+            let phase = (t % out_width) as f32 * (-10000f32.ln() * i as f32 / 511.).exp();
             let (sin, cos) = phase.sin_cos();
             row[i] += sin;
             row[512 + i] += cos;
@@ -146,11 +161,32 @@ pub(super) fn encode(
     samples: &[f32],
     pool: &ComputePool,
 ) -> Result<Vec<f32>, String> {
-    let hidden = tower_input(s, samples, pool)?;
+    encode_chunks(s, samples, pool, 100, false)
+}
+
+pub(super) fn state_vectors(
+    s: &dyn TensorSource,
+    samples: &[f32],
+    pool: &ComputePool,
+) -> Result<Vec<f32>, String> {
+    if samples.len() != 24 * 2560 {
+        return Err("Expected a 24-frame microphone window".into());
+    }
+    encode_chunks(s, samples, pool, 48, true)
+}
+
+pub(super) fn encode_chunks(
+    s: &dyn TensorSource,
+    samples: &[f32],
+    pool: &ComputePool,
+    chunk: usize,
+    relaxed: bool,
+) -> Result<Vec<f32>, String> {
+    let hidden = tower_input(s, samples, pool, chunk, relaxed)?;
     let scale = load_f32_tensor(s, "align.out_scale", &[1])?[0];
     let mut embeddings = Vec::new();
     // Eight CNN chunks form one independent bidirectional attention window.
-    for window in hidden.chunks(104 * 1024) {
+    for window in hidden.chunks(8 * chunk.div_ceil(8) * 1024) {
         let rows = window.len() / 1024;
         let norm = |name: &str, x: &[f32]| {
             let weights = LayerNormWeights::load(s, name, &[(x.len() / rows) as u64])?;
@@ -159,14 +195,18 @@ pub(super) fn encode(
             Ok::<_, String>(y)
         };
         let linear = |name: &str, x: &[f32], out| {
-            Linear::from_source(
+            let proj = Linear::from_source(
                 s,
                 &format!("{name}.weight"),
                 Some(&format!("{name}.bias")),
                 x.len() / rows,
                 out,
-            )?
-            .forward(pool, x, rows)
+            )?;
+            if relaxed {
+                proj.forward_relaxed(pool, x, rows)
+            } else {
+                proj.forward(pool, x, rows)
+            }
         };
         let mut x = window.to_vec();
         for i in 0..24 {

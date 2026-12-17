@@ -59,3 +59,20 @@ class Conversion(unittest.TestCase):
             np.testing.assert_allclose(read(norm), values + 1)
             decay = TensorSpec("x", "ssm_a", (12,), "float", transform="a_log")
             np.testing.assert_allclose(read(decay), -np.exp(values), rtol=1e-6)
+
+    def test_voice_temporal_layout(self):
+        from tools.converter.edgeinstant.voice import matrix_shape, pack
+        # Stride-two transposed convolution. Sample j sees the last two
+        # kernel taps of frame j-1 and the first two taps of frame j.
+        key = "codec.upsample.0.0.conv.weight"
+        w = np.arange(2 * 3 * 4, dtype="f").reshape(2, 3, 4)
+        a = pack(key, w)
+        self.assertEqual(a.shape, matrix_shape(key, list(w.shape)))
+        x = np.array([1., 3., 4., 2.], dtype="f")
+        y = np.stack([x[:2] @ w[:, :, i+2] + x[2:] @ w[:, :, i] for i in range(2)])
+        np.testing.assert_array_equal((a @ x).reshape(2, 3), y)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            matrix_shape(key, [1, 2, 3])
+        np.testing.assert_array_equal(pack("conv.weight", w), w.transpose(0, 2, 1).reshape(2, 12))
+        self.assertEqual(matrix_shape("state_head.cls", [1, 1, 256]), (256,))
+        self.assertEqual(matrix_shape("talker.prefix", [1, 9, 1024]), (1, 9, 1024))

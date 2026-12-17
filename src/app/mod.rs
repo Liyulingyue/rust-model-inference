@@ -4,6 +4,7 @@ pub mod audio_chat;
 pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;
+mod duplex;
 pub mod element_recognition;
 pub mod flung;
 pub mod geometry;

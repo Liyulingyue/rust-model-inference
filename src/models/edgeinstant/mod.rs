@@ -189,3 +189,14 @@ pub(crate) fn validate_projector(source: &dyn TensorSource) -> Result<(), String
     }
     audio::validate(source)
 }
+
+mod codec;
+mod net;
+mod talker;
+
+#[cfg(test)]
+mod probes;
+mod state;
+mod voice;
+pub(crate) use voice::{Voice, SAMPLE_RATE};
+pub(crate) mod duplex;

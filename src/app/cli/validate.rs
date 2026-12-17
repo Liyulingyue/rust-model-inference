@@ -4,6 +4,50 @@ use super::options::{
 use super::types::{normalize_tts_language, CliOptions};
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    if options.tts
+        && options.edgeinstant_voice.is_some()
+        && options
+            .temperature
+            .is_some_and(|temp| temp != 0. && temp != 0.9)
+    {
+        return Err("EdgeInstant --tts supports --temp 0 (greedy) or 0.9 (sampling)".into());
+    }
+    if options.duplex
+        && (options.edgeinstant_voice.is_none()
+            || options.mmproj.is_none()
+            || options.prompt.is_some()
+            || options.serve
+            || options.tts
+            || options.audio.is_some()
+            || options.image.is_some()
+            || options.video.is_some()
+            || options.out.is_some()
+            || options.max_tokens.is_some()
+            || options.temperature.is_some()
+            || options.seed.is_some())
+    {
+        return Err("--duplex reads JSONL from stdin and requires --model, --mmproj and --edgeinstant-voice only for the model components. Configure generation through session.update".into());
+    }
+    if options.edgeinstant_voice.is_some()
+        && (options.jev
+            || options.tts_model.is_some()
+            || options.tts_mmproj.is_some()
+            || options.thinking == Some(true)
+            || options.voice.is_some()
+            || options.edit
+            || options.speed.is_some()
+            || options.ref_audio.is_some()
+            || options.language.is_some()
+            || options.instruction.is_some()
+            || options.pronunciations.is_some()
+            || options.realtime_vad.is_some()
+            || options.embedding
+            || options.rerank
+            || options.serve && options.tts
+            || !options.serve && !options.duplex && options.out.is_none())
+    {
+        return Err("EdgeInstant voice requires --out <wav> in CLI mode and cannot be combined with other speech components, thinking or scoring".into());
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }

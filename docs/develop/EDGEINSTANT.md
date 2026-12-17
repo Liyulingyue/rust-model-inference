@@ -1,15 +1,16 @@
 # EdgeIn-Omni-2B
 
-当前为分层交付的第一层，支持 [EdgeInstant/EdgeIn-Omni-2B](https://modelscope.ai/models/EdgeInstant/EdgeIn-Omni-2B) 的 Thinker。输入可以是文本、图片、视频或音频，输出是文本或 JEV 候选分数。原始权重使用 CC BY-NC-SA 4.0，仓库中不分发权重。
+支持 [EdgeInstant/EdgeIn-Omni-2B](https://modelscope.ai/models/EdgeInstant/EdgeIn-Omni-2B) 的多模态问答、候选评分、朗读、语音回答和全双工对话。原始权重使用 CC BY-NC-SA 4.0，仓库中不分发权重。
 
 ## 转换
 
-下载 ModelScope 版本 `927510e582bdaf975425fb592f0262249a60af41` 的完整模型目录。转换器只读取数据，检查配置、模板、分词器及两个 safetensors 的 SHA-256，无须运行模型仓库的 Python 代码。以下命令在仓库根目录执行，Python 环境需安装 NumPy。
+下载 ModelScope 版本 `927510e582bdaf975425fb592f0262249a60af41` 的完整模型目录。转换器只读取数据，检查配置、模板、分词器及对应 safetensors 的 SHA-256，无须运行模型仓库的 Python 代码。以下命令在仓库根目录执行，Python 环境需安装 NumPy。
 
 ```sh
 SOURCE=/path/to/EdgeIn-Omni-2B
 OUT=/path/to/EdgeIn-Omni-2B-GGUF
 python -m tools.converter.edgeinstant.convert "$SOURCE" "$OUT" --format q8_0 q4_k_m
+python -m tools.converter.edgeinstant.voice "$SOURCE" "$OUT/edgeinstant-voice.gguf"
 cargo build --locked --release --features vulkan --bin rust-model-inference --bin rust-model-server
 ```
 
@@ -17,6 +18,8 @@ cargo build --locked --release --features vulkan --bin rust-model-inference --bi
 
 - `edgeinstant-<format>.gguf` 含 320 个张量。187 个矩阵采用目标格式，133 个归一化、卷积和递归参数采用 F32。混合 Q4_K_M 的词嵌入、每层 FFN 下投影和全注意力 V 投影共 31 个矩阵采用 Q6_K，其余 156 个采用 Q4_K。
 - `edgeinstant-mmproj.gguf` 含 703 个张量。视觉塔和合并器使用 100 个 F16 张量和 198 个 F32 张量。音频塔、投影器和音频边界嵌入共 405 个 F32 张量。图片、视频和音频共用这一份文件。请使用本转换器导出的组合，官方 llama.cpp 导出采用不同的架构和组件布局。
+
+- 可选的 `edgeinstant-voice.gguf` 含 526 个 F32 张量，由 `model-duplex.safetensors` 和 `decision.safetensors` 合并而来。Talker、残差预测器和 codec 中的 BF16 值无损扩展到 F32，转置卷积按时间顺序重排。所有 Thinker 存储格式共用同一语音文件。
 
 ## 使用
 
@@ -49,14 +52,54 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 - 使用内嵌模板和 BPE，默认关闭思考。纯文本与音频沿普通位置递增，图像和视频帧对使用空间 M-RoPE。位置维度分配为 `[11, 11, 10, 0]`。先展开占位符再检查输出余量。上限为配置的上下文与 262144 二者中的较小值。每个请求最多 2048 个视觉 token。
 - 视频需 PATH 上的 FFmpeg 和 FFprobe。按实际显示时间戳每秒采样两帧，等距时选较早帧。时间戳按帧对取均值，末尾单帧复制。每帧目标像素上限为 65536，应用侧最多采样 768 帧。视频仅提供画面，不自动提取音轨。
 - 使用 16 kHz 单声道音频，最长 600 秒，还受上下文预算约束。Whisper 对数梅尔谱逐秒更新累计峰值，三次步幅为 2 的卷积每 100 帧重新分块，双向注意力每 104 行独立计算，随后投影到 2048 维。音频特征替换填充行，起止标记叠加学习到的嵌入。
-- `--compute cpu|auto|vulkan` 复用混合解码器和共享算子的分发。严格 Vulkan 需要硬件设备和 Vulkan 构建。解码器在设备上执行，采样、媒体解码和梅尔谱等保留在 CPU，音频 Linear 可卸载。新请求会重建混合会话，设备权重上传和回读开销可观。只支持 F32 KV，存储格式不代表激活、累加或 KV 精度。
+- `--compute cpu|auto|vulkan` 复用混合解码器和共享算子的分发。严格 Vulkan 需要硬件设备和 Vulkan 构建。解码器在设备上执行，采样、媒体解码和梅尔谱等保留在 CPU，音频 Linear 可卸载。新请求会重建混合会话，设备权重上传和回读开销可观。用 `--kv-cache f16|f32` 选择 Thinker 全注意力层的 KV 存储。CPU 按半精度存储键和转置值，Vulkan 每个 32 位字打包两个半精度值。递归状态、Talker 和 codec 缓存仍为 F32。新语音网络使用共享 CPU 算子，macOS 允许 Accelerate 执行矩阵运算。
 - [实测结果](../../tools/oracle/edgeinstant/validation.md)分开列出输入、生成、JEV、后端与性能。定长样例不能证明识别率、长上下文稳定性或综合问答质量。
 
-## 后续层次
+## 语音输出
 
-第一层只接入官方 `EdgeInstantForConditionalGeneration` 接口。第一层的定长验证覆盖十种格式、三种计算模式、四种输入和五个入口，共 600 项。长音频及变帧率实拍视频仍待验证。F16 KV 需要共享 HybridSession 支持相应缓存布局并验证跨步误差。
+`--edgeinstant-voice` 指向本模型的语音 GGUF。直接朗读需要 `--tts` 和 `--mmproj`，使用发布版的一秒静音、系统提示和语音问答前缀。文本首尾空白会去掉，最多 896 个 token，不能包含保留标记。省略 `--tts` 时生成回答并读出，支持原有的图片、音频和视频输入。生成时采集当前回答每个 token 的输入嵌入、第 16 层残差和第 24 层最终归一化结果，分别做 RMS 归一化后送入 Talker。
 
-第二层需要扩展混合会话，向语音端提供指定层的回复隐藏行，并接入 `model-duplex.safetensors` 的 Talker、残差码本预测、流式 codec 和波形输出。第三层依赖第二层，接入实时声学状态、`decision.safetensors` 的决策头、打断与续播策略。后两层须分别补齐权重转换、CPU 与设备路径、CLI 和服务入口及官方运行时对齐。当前不支持语音输出、实时双工或 F16 KV。
+```sh
+VOICE="$OUT/edgeinstant-voice.gguf"
+"$CLI" --model "$MODEL" --mmproj "$MEDIA" --edgeinstant-voice "$VOICE" --tts \
+  --prompt '你好，欢迎使用语音助手。' --temp 0 --kv-cache f16 --out read.wav
+"$CLI" --model "$MODEL" --mmproj "$MEDIA" --edgeinstant-voice "$VOICE" \
+  --audio question.wav --prompt '请简短回答。' --max-tokens 64 --temp 0 --out answer.wav
+
+target/release/rust-model-server --model "$MODEL" --mmproj "$MEDIA" \
+  --edgeinstant-voice "$VOICE" --kv-cache f16 --host 127.0.0.1 --port 8080
+curl --fail http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input":"Hello.","voice":"default","temperature":0,"response_format":"wav"}' -o speech.wav
+```
+
+- `/v1/audio/speech` 接受 `input`、可选的 `seed`、`temperature` 和 `response_format`。支持默认音色。温度 0 选择贪心读写与码本，0.9 使用发布配置的采样方式。HTTP 默认采样种子为 42。选择 `"stream":true` 时使用 `"response_format":"pcm"`，响应体为 24 kHz 单声道有符号小端 PCM16。客户端应按字节流读取，网络分块不保证和语音帧一一对应。
+- 在 `/v1/audio/chat` 或 `/v1/video/chat` 的请求中加 `"output_audio":true`，批量响应在 `audio.data` 中返回 Base64 WAV。流式 SSE 通过 `delta` 事件发送文字，`audio` 事件发送 Base64 PCM16，最后用 `done` 给出样本总数。
+- 每个语音帧含 16 个码本编号，对应 1,920 个样本，时长 80 毫秒。Talker 按读头的结果取下一行或填充，输入结束后继续生成到 EOS，最多 1,536 帧。流式解码保留卷积尾部和最近 72 帧的注意力缓存。语音会话不与 JEV、推理思考模式或 Sophon 的语音组件混用。
+
+## 全双工
+
+连接上述服务的 `ws://127.0.0.1:8080/v1/realtime`。也可直接运行以下命令，在标准输入和标准输出间逐行交换相同的 JSON 消息。客户端负责音频设备、回声消除和实际播放。关闭连接或标准输入会停止会话。
+
+```sh
+"$CLI" --model "$MODEL" --mmproj "$MEDIA" --edgeinstant-voice "$VOICE" --duplex --kv-cache f16
+```
+
+| 客户端消息的 type | 其余字段与行为 |
+| --- | --- |
+| `session.update` | 可选 `auto_response` 默认 true，`max_tokens` 为 1 到 320。设为 false 后仍分析麦克风音频，手动提交触发回答。 |
+| `input_audio_buffer.append` | `audio` 为单个 160 毫秒麦克风帧的 Base64，每帧 2,560 个 16 kHz 单声道 PCM16LE 样本。可传 `playing` 表示采集时是否能听见助手。省略时使用上次输入后的播放确认。 |
+| `input_audio_buffer.commit` 或 `response.create` | 立即用未提交音频生成回答。已存在回答时，先完成播放确认或取消。 |
+| `input_audio_buffer.clear` | 清空未提交输入，下一帧从空声学窗口开始。 |
+| `response.audio.ack` | 传 `response_id` 和已播完的连续帧末尾 `seq`，序号从 1 开始，必须递增且不能超过已发出的帧。 |
+| `response.cancel` | 传 `response_id`，立即停止本地播放并丢弃未播放的缓冲。 |
+
+收到 `session.created` 即可发送麦克风帧。监听和回答在不同的推理会话中运行。监听使用最近 24 帧、音频塔和前 8 层 Thinker，返回 `input_audio_buffer.state`。前六个概率对应静音、说话、结束、附和、打断、噪声或回声，后两项是附和概率和英文概率。自动模式在静音期间保留三帧起音余量。负载过高时会将排队的音频全部滚入窗口，合并中间状态检查。`covered_frames` 给出本次覆盖的采集帧数。手动模式每帧单独检查。输入队列最多 32 帧，未提交音频最多 96 帧。队列已满时客户端应等待状态事件后重试被拒绝的帧。
+
+说话边界用 `input_audio_buffer.speech_started` 和 `input_audio_buffer.speech_stopped` 表示。连续两次达到停顿阈值或播放期间出现打断信号时，决策头读取当前对话中第 8、10、12 层的三个位置，发出 `input_audio_buffer.decision`。可选动作是回答、继续听、忽略，播放中则是让出话轮、继续播放、忽略。附和语音通过 `response.backchannel` 的 `audio` 字段发送。
+
+`response.created` 分配 `response_id`。按顺序播放 `response.audio.delta` 的 Base64 `delta` 字段，文字在 `response.text.delta` 中。收到 `response.done` 仅代表生成结束，最后一次 ACK 后才收到 `response.played`。打断时收到 `response.cancelled`，客户端须清空旧帧。历史只保留最近两轮用户录音及已确认听到的回答前缀。新建会话会重置历史。
+
+当前双工协议仅处理麦克风和助手语音。相机直播、工具调用、音色克隆、网络断线恢复以及发布版的完整文字规范化均未接入。支持全双工事件和打断，不保证在任意硬件上达到 160 毫秒的状态刷新周期或连续无缓冲播放。长音频、实拍变帧率视频、语音主观质量和长对话未做系统评估。
 
 ## 运行时间
 

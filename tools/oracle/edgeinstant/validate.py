@@ -118,9 +118,11 @@ def exercise(args, model, backend, tasks):
     dest = args.output / (model.stem + "-" + backend)
     dest.mkdir(exist_ok=True, parents=True)
     common = ["--model", model, "--mmproj", model.parent / "edgeinstant-mmproj.gguf",
-              "--max-context", "512", "--compute", backend, "--threads", "4"]
+              "--max-context", "512", "--compute", backend, "--kv-cache", args.kv_cache, "--threads", "4"]
     file = dest / "results.json"
     results = json.loads(file.read_text()) if file.exists() else {}
+    if any(r.get("kv_cache", "f32") != args.kv_cache for r in results.values()):
+        raise ValueError("Use separate measure directories for each KV format")
     server = None
     failed = False
     with (dest / "http.log").open("a") as log:
@@ -162,6 +164,7 @@ def exercise(args, model, backend, tasks):
                     except Exception as e:
                         failed = True
                         row = {"error": repr(e)}
+                    row["kv_cache"] = args.kv_cache
                     results[key] = row
                     file.write_text(json.dumps(results, indent=2, ensure_ascii=False))
                     print(model.stem, backend, key, round(row.get("seconds", 0), 2),
@@ -182,6 +185,7 @@ if __name__ == "__main__":
     p.add_argument("models", type=Path, nargs="+")
     p.add_argument("--tokens", type=int, default=3)
     p.add_argument("--port", type=int, default=19652)
+    p.add_argument("--kv-cache", choices=["f32", "f16"], default="f32")
     p.add_argument("--force", action="store_true")
     p.add_argument("--compute", nargs="+", default=["cpu", "auto", "vulkan"])
     p.add_argument("--kinds", nargs="+", choices=list(FILES), default=list(FILES))

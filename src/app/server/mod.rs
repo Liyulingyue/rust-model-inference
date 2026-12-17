@@ -21,6 +21,7 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
+mod voice;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +57,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
 
 // =============================================================================
 // Backend types
@@ -300,6 +301,7 @@ unsafe impl Send for Backend {}
 unsafe impl Sync for Backend {}
 
 struct TextBackend {
+    edge_voice: Option<Arc<crate::models::edgeinstant::Voice>>,
     arch: String,
     pool: Arc<ComputePool>,
     tokenizer: Arc<BPETokenizer>,
@@ -2297,10 +2299,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
     let media = if arch == crate::models::edgeinstant::ARCH {
         if options.tts_model.is_some() || options.tts_mmproj.is_some() {
-            return Err("EdgeInstant currently generates text only".into());
-        }
-        if options.kv_format_explicit && options.kv_format != crate::app::cli::KvFormat::F32 {
-            return Err("EdgeInstant requires F32 KV".into());
+            return Err("EdgeInstant uses --edgeinstant-voice for speech output".into());
         }
         Some(MediaCapabilities {
             audio: mmproj.is_some(),
@@ -2350,6 +2349,16 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp)
     .with_audio_mmproj(audio_mmproj);
+    let edge_voice = options
+        .edgeinstant_voice
+        .as_deref()
+        .map(|path| {
+            if arch != crate::models::edgeinstant::ARCH || runtime_options.mmproj.is_none() {
+                return Err("EdgeInstant voice server requires its Thinker and --mmproj".into());
+            }
+            crate::app::audio_chat::open_voice(runtime_options.clone(), path).map(Arc::new)
+        })
+        .transpose()?;
     // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
     let (runtime, context_length) = match crate::app::text::runtime::build_text_runtime_with_media(
@@ -2443,6 +2452,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         crate::models::wevisone_vl::Decoder::new(decoder.as_ref(), &pool)?;
     }
     let text = TextBackend {
+        edge_voice,
         arch: arch.to_string(),
         pool,
         tokenizer,
@@ -2992,7 +3002,16 @@ pub fn run_server() {
         .route("/health", get(health))
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
-        Backend::Text(_) => router.merge(api::routes()),
+        Backend::Text(text) => {
+            let router = router.merge(api::routes());
+            if text.edge_voice.is_some() {
+                router
+                    .route("/v1/audio/speech", post(voice::speech))
+                    .route("/v1/realtime", get(voice::realtime))
+            } else {
+                router
+            }
+        }
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
             // 256 KiB covers the documented 65,536-byte prompt limit even in

@@ -65,6 +65,24 @@ fn error(status: StatusCode, message: impl ToString) -> Response {
     (status, Json(json!({"error": message.to_string()}))).into_response()
 }
 
+fn wav_payload(pcm: &[f32]) -> Result<Value, String> {
+    let wav = crate::format::wav::encode_wav_pcm16_channels(pcm, 24_000, 1)?;
+    Ok(
+        json!({"data":base64::engine::general_purpose::STANDARD.encode(wav),"format":"wav","sample_rate":24000,"channels":1}),
+    )
+}
+
+fn audio_event(pcm: &[f32]) -> Result<Event, String> {
+    let bytes = super::speech_output::pcm16_bytes(pcm)?;
+    Ok(Event::default().event("audio").data(
+        json!({
+            "audio":base64::engine::general_purpose::STANDARD.encode(bytes),
+            "format":"pcm16","sample_rate":24000,"channels":1,
+        })
+        .to_string(),
+    ))
+}
+
 fn generate(
     model: &Backend,
     request: &GenerationRequest,
@@ -88,6 +106,46 @@ fn generate(
             } else {
                 self.sink.push_text(text)
             }
+        }
+    }
+    if output_audio {
+        if let Some(voice) = model
+            .text_backend()
+            .and_then(|text| text.edge_voice.as_deref())
+        {
+            let mut chunks = Vec::new();
+            let mut count = 0;
+            let mut sink = CancellableSink { sink, cancelled };
+            let mut error = None;
+            let result = voice.reply(request, audio, &mut sink, &mut |pcm, _| {
+                if cancelled() {
+                    return false;
+                }
+                count += pcm.len();
+                if let Some(tx) = stream {
+                    match audio_event(pcm) {
+                        Ok(event) => tx.blocking_send(Ok(event)).is_ok(),
+                        Err(e) => {
+                            error = Some(e);
+                            false
+                        }
+                    }
+                } else {
+                    chunks.extend_from_slice(pcm);
+                    true
+                }
+            })?;
+            if let Some(e) = error {
+                return Err(e);
+            }
+            if cancelled() {
+                return Err("audio conversation cancelled".into());
+            }
+            let mut response = json!({"text":result.text,"token_ids":result.token_ids,"samples":count,"speech_frames":count/1920});
+            if stream.is_none() {
+                response["audio"] = wav_payload(&chunks)?;
+            }
+            return Ok(response);
         }
     }
     let runtime = model
@@ -119,21 +177,13 @@ fn generate(
                 let Some(tx) = stream else {
                     return true;
                 };
-                let wav = match crate::format::wav::encode_wav_pcm16_channels(chunk, 24_000, 1) {
-                    Ok(value) => value,
+                match audio_event(chunk) {
+                    Ok(event) => tx.blocking_send(Ok(event)).is_ok(),
                     Err(e) => {
                         encoding_error = Some(e);
-                        return false;
+                        false
                     }
-                };
-                tx.blocking_send(Ok(Event::default().event("audio").data(
-                    json!({
-                        "audio":base64::engine::general_purpose::STANDARD.encode(&wav[44..]),
-                        "format":"pcm16","sample_rate":24000,"channels":1,
-                    })
-                    .to_string(),
-                )))
-                .is_ok()
+                }
             },
             cancelled,
         )?;
@@ -143,8 +193,7 @@ fn generate(
         response["speech_tokens"] = json!(output.speech_tokens.len());
         response["samples"] = json!(output.waveform.len());
         if stream.is_none() {
-            let wav = crate::format::wav::encode_wav_pcm16_channels(&output.waveform, 24_000, 1)?;
-            response["audio"] = json!({"data":base64::engine::general_purpose::STANDARD.encode(wav),"format":"wav","sample_rate":24000,"channels":1});
+            response["audio"] = wav_payload(&output.waveform)?;
         }
     }
     Ok(response)
@@ -520,10 +569,16 @@ pub(super) async fn handle(
     }
     let stream = request.stream;
     let output_audio = request.output_audio;
-    if output_audio && !matches!(state.model.as_ref(), Backend::AudioChat(_)) {
+    if output_audio
+        && !matches!(state.model.as_ref(), Backend::AudioChat(_))
+        && state
+            .model
+            .text_backend()
+            .is_none_or(|t| t.edge_voice.is_none())
+    {
         return error(
             StatusCode::BAD_REQUEST,
-            "audio output requires --tts-model and --tts-mmproj",
+            "audio output requires --edgeinstant-voice for EdgeInstant or --tts-model and --tts-mmproj for Sophon",
         );
     }
     let permit = match state.generation_slot.clone().try_acquire_owned() {

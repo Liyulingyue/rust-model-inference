@@ -63,6 +63,9 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn last_clip(&self) -> Option<Range<usize>> {
+        self.clips.last().cloned()
+    }
     pub fn new(
         opts: &RuntimeOptions,
         r: &GenerationRequest,
@@ -184,6 +187,7 @@ impl Plan {
         opts: &RuntimeOptions,
         waves: &[Vec<f32>],
         emb: &mut [f32],
+        speech: bool,
     ) -> Result<(), String> {
         let Some(source) = opts.mmproj.as_deref() else {
             return Ok(());
@@ -235,7 +239,11 @@ impl Plan {
                 crate::ops::vec_add_into(&special[i * WIDTH..(i + 1) * WIDTH], row);
             }
             for (range, wave) in self.clips.iter().zip(waves) {
-                let rows = audio::encode(source, wave, &opts.pool)?;
+                let rows = if speech {
+                    audio::encode_chunks(source, wave, &opts.pool, 100, true)?
+                } else {
+                    audio::encode(source, wave, &opts.pool)?
+                };
                 if rows.len() != range.len() * WIDTH {
                     return Err("EdgeInstant audio projector shape mismatch".into());
                 }

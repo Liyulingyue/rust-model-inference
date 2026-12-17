@@ -323,6 +323,15 @@ pub(crate) fn request(
     Ok(request)
 }
 
+pub(crate) fn open_voice(
+    opts: super::text::RuntimeOptions,
+    path: &std::path::Path,
+) -> Result<crate::models::edgeinstant::Voice, String> {
+    use crate::format::ggufrs::{open_model_source, ComponentRole};
+    let weights = open_model_source(path, ComponentRole::Llm).map_err(|e| e.to_string())?;
+    crate::models::edgeinstant::Voice::new(opts, weights.into())
+}
+
 pub fn run_cli(
     source: Arc<dyn TensorSource>,
     options: &super::CliOptions,
@@ -362,6 +371,24 @@ pub fn run_cli(
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
         source.metadata(key).cloned()
     })?);
+    let pool = Arc::new(crate::core::thread_pool::ComputePool::new(threads));
+    let runtime_options =
+        super::text::RuntimeOptions::from_model(source.clone(), pool, tokenizer.clone())
+            .with_compute(options.compute_policy())
+            .with_threads(threads)
+            .with_kv_format(options.kv_format)
+            .with_prefill_batch_size(options.effective_prefill_batch_size()?)
+            .with_max_context(options.effective_max_context())
+            .with_mmproj(mmproj)
+            .with_audio_mmproj(audio_mmproj);
+    if options.duplex {
+        let path = options
+            .edgeinstant_voice
+            .as_deref()
+            .ok_or("--duplex requires --edgeinstant-voice")?;
+        let voice = open_voice(runtime_options, path)?;
+        return super::duplex::stdio(Arc::new(voice));
+    }
     let template = crate::prompt::jinja::Options {
         jinja: true,
         file: options.chat_template_file.clone(),
@@ -420,16 +447,39 @@ pub fn run_cli(
     if speech.is_some() && options.out.is_none() {
         return Err("--tts-model requires --out <wav>".into());
     }
-    let pool = Arc::new(crate::core::thread_pool::ComputePool::new(threads));
-    let runtime_options =
-        super::text::RuntimeOptions::from_model(source.clone(), pool, tokenizer.clone())
-            .with_compute(options.compute_policy())
-            .with_threads(threads)
-            .with_kv_format(options.kv_format)
-            .with_prefill_batch_size(options.effective_prefill_batch_size()?)
-            .with_max_context(options.effective_max_context())
-            .with_mmproj(mmproj)
-            .with_audio_mmproj(audio_mmproj);
+    if let Some(path) = options.edgeinstant_voice.as_deref() {
+        let voice = open_voice(runtime_options, path)?;
+        let mut samples = Vec::new();
+        let mut emit = |pcm: &[f32], _: usize| {
+            samples.extend_from_slice(pcm);
+            true
+        };
+        if options.tts {
+            voice.synthesize(
+                options.prompt.as_deref().unwrap_or_default(),
+                request.sampling.seed.unwrap_or_else(rand::random),
+                temperature == 0.,
+                &mut emit,
+            )?;
+        } else {
+            let audio = audio.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+            voice.reply(&request, audio, &mut StdoutSink, &mut emit)?;
+            println!();
+        }
+        if samples.is_empty() {
+            return Err("EdgeInstant produced no speech".into());
+        }
+        let wav = crate::format::wav::encode_wav_pcm16_channels(
+            &samples,
+            crate::models::edgeinstant::SAMPLE_RATE,
+            1,
+        )?;
+        return super::write_output_atomically(
+            options.out.as_deref().ok_or("Missing --out")?,
+            &wav,
+            false,
+        );
+    }
     let mut runtime =
         super::text::build_text_runtime(&super::arch_of(source.as_ref()), runtime_options)?;
     if options.jev {

@@ -20,7 +20,7 @@ def main():
     for options, expect in [
         (["--audio", args.fixtures / "tone.wav"], "--mmproj"),
         (["--image", args.fixtures / "red.png"], "--mmproj"),
-        (["--kv-cache", "f16"], "F32 KV"),
+        (["--edgeinstant-voice", args.model, "--out", "unused.wav"], "general.architecture"),
         (["--mmproj", args.model], "general.architecture"),
         (["--max-tokens", "129"], "context"),
         (["--tts-mmproj", args.model], "--tts-model"),

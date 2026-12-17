@@ -7,6 +7,8 @@ use crate::ops::generation_runtime::{
 use crate::ops::sampling::{apply_repetition_penalty, sample_llama_cpp};
 use rand::{RngCore, SeedableRng};
 
+type SpeechSink<'a> = dyn FnMut(&[f32], usize) -> Result<bool, String> + 'a;
+
 pub(crate) struct Runtime(RuntimeOptions);
 
 impl Runtime {
@@ -54,11 +56,12 @@ impl Runtime {
         media::Plan::new(&self.0, r, audio)
     }
 
-    fn run(
+    pub(super) fn run(
         &self,
         r: &GenerationRequest,
         audio: &[Vec<f32>],
         mut sink: Option<&mut dyn TokenSink>,
+        mut speech: Option<&mut SpeechSink<'_>>,
     ) -> Result<(Vec<f32>, GeneratedText), String> {
         let plan = self.plan(r, audio)?;
         #[cfg(feature = "parity-trace")]
@@ -69,13 +72,14 @@ impl Runtime {
         let opts = &self.0;
         let mut model = HybridTextModel::from_source(opts.source.as_ref())?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
-        plan.inject(opts, audio, &mut embeddings)?;
-        let mut session = HybridSession::new_with_compute(
+        plan.inject(opts, audio, &mut embeddings, speech.is_some())?;
+        let mut session = HybridSession::new_with_kv(
             &mut model,
             plan.ids.len() + r.max_new_tokens,
             opts.prefill_batch_size,
             opts.pool.clone(),
             opts.compute,
+            opts.kv_format,
         )?;
         let mut logits = session.step(&embeddings, plan.ids.len(), &plan.positions)?;
         let mut result = GeneratedText {
@@ -89,6 +93,9 @@ impl Runtime {
             }
             return Ok((logits, result));
         };
+        if speech.is_some() {
+            session.enable_hidden_rows(&[16])?;
+        }
         let mut decoder = opts.tokenizer.streaming_decoder(false);
         let mut counts = std::collections::HashMap::new();
         let s = &r.sampling;
@@ -120,9 +127,15 @@ impl Runtime {
                 result.finish = Finish::Cancelled;
                 break;
             }
-            if step + 1 < r.max_new_tokens {
+            if speech.is_some() || step + 1 < r.max_new_tokens {
                 let p = plan.next + step;
                 logits = session.step_with_tokens(&[id], &[[p, p, p, 0]])?;
+                if let Some(emit) = speech.as_mut() {
+                    if !emit(&super::voice::feature(&session, id)?, result.text.len())? {
+                        result.finish = Finish::Cancelled;
+                        break;
+                    }
+                }
             }
         }
         if result.finish != Finish::Cancelled {
@@ -182,7 +195,7 @@ impl TextRuntime for Runtime {
         a: &[Vec<f32>],
         s: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
-        Ok(self.run(r, a, Some(s))?.1)
+        Ok(self.run(r, a, Some(s), None)?.1)
     }
     fn logits(&mut self, r: &GenerationRequest) -> Result<Vec<f32>, String> {
         self.audio_request_logits(r, &[])
@@ -192,6 +205,6 @@ impl TextRuntime for Runtime {
         r: &GenerationRequest,
         a: &[Vec<f32>],
     ) -> Result<Vec<f32>, String> {
-        Ok(self.run(r, a, None)?.0)
+        Ok(self.run(r, a, None, None)?.0)
     }
 }
