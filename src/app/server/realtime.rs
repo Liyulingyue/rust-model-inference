@@ -1925,6 +1925,7 @@ mod tests {
                 prefill_batch_size: 1,
                 context_length: 256,
                 runtime: None,
+                default_top_p: None,
                 media: Some(crate::models::sophon_realtime::MediaCapabilities {
                     audio: false,
                     video: true,

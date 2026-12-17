@@ -1,5 +1,6 @@
 use super::protocol::{Delta, Message, Tool, ToolCall, ToolChoice};
 use crate::core::tensor::TensorSource;
+use crate::models::template_text::{self, TextTurn, ToolOutput, ToolOutputParser};
 use crate::{
     prompt::{build_qwen_chat_prompt, QwenMessage},
     BPETokenizer,
@@ -95,27 +96,7 @@ fn tag_name(name: &str) -> Result<(), String> {
 }
 
 fn validate_tools(tools: &[Tool], choice: &ToolChoice) -> Result<(), String> {
-    let mut names = std::collections::HashSet::new();
-    for tool in tools {
-        tag_name(&tool.name)?;
-        if !names.insert(tool.name.as_str()) {
-            return Err(format!("Duplicate tool definition: {}", tool.name));
-        }
-        if let Some(properties) = tool.parameters.get("properties").and_then(Value::as_object) {
-            for name in properties.keys() {
-                tag_name(name)?;
-            }
-        }
-    }
-    match choice {
-        ToolChoice::Required if tools.is_empty() => {
-            Err("Required tool choice needs a tool definition".into())
-        }
-        ToolChoice::Named(name) if !names.contains(name.as_str()) => {
-            Err(format!("Unknown named tool: {name}"))
-        }
-        _ => Ok(()),
-    }
+    crate::prompt::tool::validate_tools(tools, choice, tag_name)
 }
 
 pub fn build_prompt(
@@ -131,6 +112,27 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    if let Some(model) = template_text::for_arch(arch) {
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err(format!("Architecture {arch} does not support image input"));
+        }
+        if messages.is_empty() {
+            return Err("No messages provided".into());
+        }
+        let template = compiled_jinja.ok_or("Text runtime requires a compiled chat template")?;
+        let turns: Vec<_> = messages
+            .iter()
+            .map(|message| TextTurn {
+                role: &message.role,
+                text: &message.text,
+                calls: &message.calls,
+                call_id: message.call_id.as_deref(),
+            })
+            .collect();
+        let ids =
+            model.render_prompt(tokenizer, template, &turns, tools, choice, enable_thinking)?;
+        return Ok((ids, Vec::new()));
+    }
     if arch == "aion_instruct" {
         validate_tools(tools, choice)?;
         if messages.is_empty() {
@@ -699,7 +701,7 @@ pub fn build_prompt(
             .collect();
         // Llama-family templates bake the `THINK_MARK` opener into the
         // assistant turn by default (matches the CLI sentinel). Reasoning
-        // models (k2-horizon, MiniCPM5) accept `enable_thinking = false`
+        // models such as k2-horizon accept `enable_thinking = false`
         // to suppress the reasoning block in the prompt tail; for plain
         // llama / nanbeige / granite / glm4 the flag is ignored.
         let thinking = enable_thinking.unwrap_or(false);
@@ -953,6 +955,7 @@ pub struct OutputParser {
     open: &'static str,
     close: &'static str,
     markers: &'static [&'static str],
+    model_parser: Option<Box<dyn ToolOutputParser>>,
     qwen35: bool,
     tools: HashMap<String, Value>,
     choice: ToolChoice,
@@ -970,7 +973,8 @@ pub struct OutputParser {
 
 impl OutputParser {
     pub fn new(arch: &str, tools: &[Tool], choice: &ToolChoice) -> Self {
-        let plain_text = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        let ocr = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        let model = template_text::for_arch(arch);
         // Inkling 2 spells a tool call out with its own markers, so the
         // runtime reports the call instead of the text carrying it: nothing
         // has to be scanned out of the stream.
@@ -980,28 +984,35 @@ impl OutputParser {
         } else {
             (OPEN, CLOSE, MARKERS)
         };
-        let arch = if plain_text {
+        let arch_kind = if ocr || model.is_some() {
             Ok(false)
         } else {
             is_qwen35(arch)
         };
-        let error = arch
-            .as_ref()
-            .err()
-            .cloned()
-            .or_else(|| validate_tools(tools, choice).err());
-        let error = error.or_else(|| {
-            (plain_text
-                && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None)))
-            .then(|| "Unlimited-OCR does not support tools".into())
-        });
+        let parser = match model {
+            Some(model) => model.tool_parser(tools, choice).map(Some),
+            None => arch_kind.clone().and_then(|_| {
+                validate_tools(tools, choice)?;
+                if ocr
+                    && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None))
+                {
+                    return Err("Unlimited-OCR does not support tools".into());
+                }
+                Ok(None)
+            }),
+        };
+        let (model_parser, error) = match parser {
+            Ok(parser) => (parser, None),
+            Err(error) => (None, Some(error)),
+        };
         Self {
-            plain_text,
+            plain_text: ocr,
             structured_calls,
             open,
             close,
             markers,
-            qwen35: arch.unwrap_or(false),
+            model_parser,
+            qwen35: arch_kind.unwrap_or(false),
             tools: tools
                 .iter()
                 .map(|t| (t.name.clone(), t.parameters.clone()))
@@ -1046,13 +1057,17 @@ impl OutputParser {
                 ));
             }
         }
+        Ok(self.emit_call(name.to_owned(), arguments.clone()))
+    }
+
+    fn emit_call(&mut self, name: String, arguments: Map<String, Value>) -> Vec<Delta> {
         let index = self.calls.len();
         let id = format!("call_{}", next_call_id());
         let deltas = vec![
             Delta::ToolStart {
                 index,
                 id: id.clone(),
-                name: name.to_owned(),
+                name: name.clone(),
             },
             Delta::ToolArguments {
                 index,
@@ -1062,11 +1077,11 @@ impl OutputParser {
         ];
         self.calls.push(ToolCall {
             id,
-            name: name.to_owned(),
-            arguments: Value::Object(arguments.clone()),
+            name,
+            arguments: Value::Object(arguments),
         });
         self.post_call_whitespace.clear();
-        Ok(deltas)
+        deltas
     }
 
     pub fn push(&mut self, text: &str) -> Result<Vec<Delta>, String> {
@@ -1076,24 +1091,38 @@ impl OutputParser {
         if self.finished {
             return Err("Output parser already finished".into());
         }
-        if self.plain_text {
-            let mut deltas = Vec::new();
-            self.emit_text(text.to_owned(), &mut deltas)?;
-            return Ok(deltas);
-        }
-        if self.structured_calls {
+        if self.plain_text || self.structured_calls {
             // The tool call never travels through the text: the runtime
             // reports it through `push_tool_call`.
             let mut deltas = Vec::new();
             self.emit_text(text.to_owned(), &mut deltas)?;
             return Ok(deltas);
         }
-        self.pending.push_str(text);
-        let result = self.drain();
+        let result = if self.model_parser.is_some() {
+            self.push_model_text(text)
+        } else {
+            self.pending.push_str(text);
+            self.drain()
+        };
         if let Err(error) = &result {
             self.error = Some(error.clone());
         }
         result
+    }
+
+    fn push_model_text(&mut self, text: &str) -> Result<Vec<Delta>, String> {
+        let parser = self.model_parser.as_mut().expect("model parser selected");
+        let tools_enabled = !matches!(self.choice, ToolChoice::None);
+        let mut deltas = Vec::new();
+        for output in parser.push(text, &self.tools, tools_enabled)? {
+            match output {
+                ToolOutput::Text(text) => self.emit_text(text, &mut deltas)?,
+                ToolOutput::Call { name, arguments } => {
+                    deltas.extend(self.push_tool_call(&name, &arguments)?);
+                }
+            }
+        }
+        Ok(deltas)
     }
 
     pub fn finish(&mut self) -> Result<Vec<Delta>, String> {
@@ -1104,20 +1133,23 @@ impl OutputParser {
             return Ok(vec![]);
         }
         let result = (|| {
-            let mut deltas = self.drain()?;
-            if !self.structured_calls
-                && (self.in_call
+            let mut deltas = Vec::new();
+            if let Some(parser) = &mut self.model_parser {
+                let tail = parser.finish()?;
+                self.emit_text(tail, &mut deltas)?;
+            } else if !self.plain_text && !self.structured_calls {
+                deltas = self.drain()?;
+                if self.in_call
                     || (self.pending.len() > 1
                         && self
                             .markers
                             .iter()
-                            .any(|tag| tag.starts_with(self.pending.as_str()))))
-            {
-                return Err("truncated tool call or delimiter at end of generation".into());
-            }
-            if !self.pending.is_empty() {
-                let text = std::mem::take(&mut self.pending);
-                self.emit_text(text, &mut deltas)?;
+                            .any(|tag| tag.starts_with(self.pending.as_str())))
+                {
+                    return Err("truncated tool call or delimiter at end of generation".into());
+                }
+                let tail = std::mem::take(&mut self.pending);
+                self.emit_text(tail, &mut deltas)?;
             }
             match &self.choice {
                 ToolChoice::Required if self.calls.is_empty() => {
@@ -1149,6 +1181,10 @@ impl OutputParser {
         &self.calls
     }
 
+    pub(super) fn answer_prefix(&self) -> Option<&'static str> {
+        self.model_parser.as_ref()?.answer_prefix()
+    }
+
     fn emit_text(&mut self, text: String, deltas: &mut Vec<Delta>) -> Result<(), String> {
         if !self.calls.is_empty() && text.trim().is_empty() {
             self.post_call_whitespace.push_str(&text);
@@ -1174,23 +1210,7 @@ impl OutputParser {
                         return Err("Tool call exceeds the 1 MiB parse limit".into());
                     }
                     let (name, arguments) = self.parse_call(&self.pending[..end])?;
-                    let index = self.calls.len();
-                    let id = format!("call_{}", next_call_id());
-                    deltas.push(Delta::ToolStart {
-                        index,
-                        id: id.clone(),
-                        name: name.clone(),
-                    });
-                    deltas.push(Delta::ToolArguments {
-                        index,
-                        fragment: Value::Object(arguments.clone()).to_string(),
-                    });
-                    deltas.push(Delta::ToolEnd { index });
-                    self.calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments: Value::Object(arguments),
-                    });
+                    deltas.extend(self.emit_call(name, arguments));
                     self.pending.drain(..end + self.close.len());
                     self.in_call = false;
                     self.scan = 0;
@@ -1506,7 +1526,7 @@ mod tests {
         .unwrap()
     }
 
-    fn prompt_ids(enable_thinking: Option<bool>) -> Vec<u32> {
+    fn prompt_ids_for_arch(arch: &str, enable_thinking: Option<bool>) -> Vec<u32> {
         let tokenizer = thinking_tokenizer();
         let source = MetadataOnly(HashMap::new());
         let messages = vec![Message {
@@ -1519,7 +1539,7 @@ mod tests {
         let (ids, _) = build_prompt(
             &source,
             &tokenizer,
-            "qwen3",
+            arch,
             &messages,
             &[],
             &ToolChoice::Auto,
@@ -1537,9 +1557,9 @@ mod tests {
         // training default". Handing the template an explicit `false` used
         // to inject the empty think block into every thinking-tuned model,
         // which is what turned a normal answer into a meta-comment loop.
-        let missing = prompt_ids(None);
-        let enabled = prompt_ids(Some(true));
-        let disabled = prompt_ids(Some(false));
+        let missing = prompt_ids_for_arch("qwen3", None);
+        let enabled = prompt_ids_for_arch("qwen3", Some(true));
+        let disabled = prompt_ids_for_arch("qwen3", Some(false));
         assert_eq!(
             missing, enabled,
             "an absent enable_thinking must render like the thinking default"
@@ -1550,12 +1570,6 @@ mod tests {
         );
     }
 
-    /// `hy_v3` reaches the whitelist twice per request: once from
-    /// `build_prompt` and once from `OutputParser::new`. Only the second one
-    /// ran after generation, so rejecting the arch there made a successful
-    /// completion answer 500 with a message that pointed at the *prompt*
-    /// ("Tool/chat template is unsupported"), which is what the HTTP smoke
-    /// test hit on a real 30B checkpoint.
     #[test]
     fn hy_v3_plain_text_stream_is_accepted() {
         let mut parser = OutputParser::new("hy_v3", &[], &ToolChoice::Auto);
