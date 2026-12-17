@@ -7,7 +7,7 @@ mod stop;
 mod think;
 pub mod tools;
 
-use protocol::{Message, Request};
+use protocol::{Message, Request, SamplingSupport};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -153,15 +153,7 @@ use protocol::{Delta, Encoder, Finish, Generation, Protocol, Usage, WireEvent};
 use std::collections::{HashMap, HashSet};
 
 pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/v1/responses", post(responses))
-        .route(
-            "/v1/responses/{id}",
-            get(get_response).delete(delete_response),
-        )
+    text_routes()
         .merge(jev_routes())
         .route("/v1/jev/image", post(jev_image_score))
         .route("/v1/jev/image_grouped", post(jev_image_grouped))
@@ -171,6 +163,38 @@ pub fn routes() -> Router<AppState> {
         // audio transcription route already uses (64 MB) within the same
         // order of magnitude.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+}
+
+/// Mount JEV handlers and media routes according to the loaded text capability.
+pub(super) fn text_backend_routes(text: &TextBackend) -> Router<AppState> {
+    if crate::app::text::is_template_text_arch(&text.arch) {
+        text_routes()
+            .route("/v1/jev/score", post(template_jev_score))
+            .route("/v1/jev/grouped", post(template_jev_grouped))
+            // This is a **memory guard**, not a policy limit. The policy limit is
+            // the model's context, and the server already checks that in tokens
+            // ("Prompt (N tokens) plus output budget (M) exceeds model context
+            // (C)" → 400). A 1M-token prompt is ~3–5 MB of UTF-8, so Axum's 2 MiB
+            // default would reject a legal prompt before the handler ever saw
+            // it, and the caller would get a generic 413 instead of the model's
+            // own 400. Same ceiling as the legacy text path; TODO-127 tracks the
+            // case for deriving it from the context length instead.
+            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+    } else {
+        routes()
+    }
+}
+
+fn text_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/v1/responses", post(responses))
+        .route(
+            "/v1/responses/{id}",
+            get(get_response).delete(delete_response),
+        )
 }
 
 /// Mount for text runtimes with a validated audio projector.
@@ -342,6 +366,32 @@ struct PromptResult {
     images: Vec<Vec<u8>>,
 }
 
+fn parse_request(
+    state: &AppState,
+    protocol: Protocol,
+    body: &Value,
+    generates: bool,
+) -> Result<Request, String> {
+    let text = state.model.text_backend();
+    let text_only = text.is_some_and(|text| crate::app::text::is_template_text_arch(&text.arch));
+    let sampling = match text.filter(|_| generates) {
+        Some(t) if crate::models::template_text::supports_ranked_sampling(&t.arch) => {
+            SamplingSupport::Ranked
+        }
+        Some(t) if t.default_top_p.is_some() => SamplingSupport::Nucleus,
+        _ => SamplingSupport::Temperature,
+    };
+    let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
+    // Ranked sampling uses the complete distribution unless the caller opts in.
+    if sampling == SamplingSupport::Ranked {
+        request.top_k.get_or_insert(0);
+    }
+    if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
+        ocr::options(body, &mut request)?;
+    }
+    Ok(request)
+}
+
 async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u16, String)> {
     if let Backend::UnlimitedOcr(native) = state.model.as_ref() {
         return ocr::prepare(&native.model, request).map_err(|e| (400, e));
@@ -457,9 +507,20 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
     .map_err(|e| (500, format!("Prompt worker failed: {e}")))?
 }
 
-fn apply_response_request(value: &mut Value, request: &Request) {
+fn apply_response_request(value: &mut Value, request: &Request, state: &AppState) {
     value["max_output_tokens"] = Value::from(request.max_tokens);
     value["temperature"] = Value::from(request.temperature);
+    if let Some(top_p) = request.top_p.or_else(|| {
+        state
+            .model
+            .text_backend()
+            .and_then(|text| text.default_top_p)
+    }) {
+        value["top_p"] = Value::from(top_p);
+    }
+    if let Some(top_k) = request.top_k {
+        value["top_k"] = Value::from(top_k);
+    }
     value["store"] = Value::Bool(request.store);
     value["previous_response_id"] =
         serde_json::to_value(&request.previous_response_id).unwrap_or(Value::Null);
@@ -472,7 +533,7 @@ fn apply_response_request(value: &mut Value, request: &Request) {
         protocol::ToolChoice::Named(name) => serde_json::json!({"type":"function","name":name}),
     };
 }
-fn patch_response_events(events: &mut [WireEvent], request: &Request) {
+fn patch_response_events(events: &mut [WireEvent], request: &Request, state: &AppState) {
     for wire in events {
         let Ok(mut value) = serde_json::from_str::<Value>(&wire.data) else {
             continue;
@@ -480,7 +541,7 @@ fn patch_response_events(events: &mut [WireEvent], request: &Request) {
         let Some(response) = value.get_mut("response") else {
             continue;
         };
-        apply_response_request(response, request);
+        apply_response_request(response, request, state);
         wire.data = value.to_string();
     }
 }
@@ -491,7 +552,7 @@ fn store_response(
     request: &Request,
     mut value: Value,
 ) -> Result<Value, String> {
-    apply_response_request(&mut value, request);
+    apply_response_request(&mut value, request, state);
     if request.store {
         let mut history = request.messages.clone();
         // Wire items can interleave text and calls; one generated response is one assistant turn.
@@ -583,15 +644,10 @@ async fn handle(
             return error(protocol, rejection.status().as_u16(), rejection.body_text())
         }
     };
-    let mut request = match protocol.parse(&body) {
+    let mut request = match parse_request(&state, protocol, &body, true) {
         Ok(r) => r,
         Err(e) => return error(protocol, 400, e),
     };
-    if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
-        if let Err(e) = ocr::options(&body, &mut request) {
-            return error(protocol, 400, e);
-        }
-    }
     if let Err((status, message)) = resolve(&state, protocol, &mut request) {
         return error(protocol, status, message);
     }
@@ -623,7 +679,7 @@ async fn handle(
             let mut encoder = Encoder::new(protocol, id.clone(), state.model_name.clone());
             let mut start = encoder.start(prepared.input_tokens);
             if matches!(protocol, Protocol::Responses) {
-                patch_response_events(&mut start, &request);
+                patch_response_events(&mut start, &request, &state);
             }
             if !send(&tx, start) {
                 return;
@@ -714,15 +770,10 @@ async fn count_tokens(
     }
     // Count-token requests do not have generation options.
     body["max_tokens"] = Value::from(1);
-    let mut request = match Protocol::Anthropic.parse(&body) {
+    let mut request = match parse_request(&state, Protocol::Anthropic, &body, false) {
         Ok(r) => r,
         Err(e) => return error(Protocol::Anthropic, 400, e),
     };
-    if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
-        if let Err(e) = ocr::options(&body, &mut request) {
-            return error(Protocol::Anthropic, 400, e);
-        }
-    }
     if let Err((status, e)) = resolve(&state, Protocol::Anthropic, &mut request) {
         return error(Protocol::Anthropic, status, e);
     }
@@ -790,7 +841,15 @@ fn generate(
     let mut stop = stop::StopFilter::new(request.stop.clone());
     // Strip a leading reasoning block first: a stop sequence inside the block
     // must not cut generation short, and the parser should never see it.
-    let mut think = think::ThinkFilter::new();
+    // A template can open the reasoning block in the prompt itself.
+    let started_thinking = state.model.text_backend().is_some_and(|text| {
+        crate::models::template_text::for_arch(&text.arch)
+            .is_some_and(|model| model.prompt_starts_thinking(&text.tokenizer, &prompt.ids))
+    });
+    let mut think = think::ThinkFilter::new().with_answer_prefix(parser.answer_prefix());
+    if started_thinking {
+        think.push("<think>");
+    }
     let mut callback_error = None;
     let mut stopped = false;
     // The runtime reports a tool call either inside the text (the Qwen and
@@ -868,8 +927,12 @@ fn generate(
         max_new_tokens: request.max_tokens,
         sampling: SamplingParams {
             temperature: request.temperature,
+            top_p: request.top_p,
+            top_k: request
+                .top_k
+                .unwrap_or_else(|| SamplingParams::default().top_k),
             repetition_penalty: 1.0,
-            ..SamplingParams::default()
+            seed: request.seed,
         },
         images: prompt.images.clone(),
         video: None,
@@ -1058,6 +1121,7 @@ mod http_tests {
         body::{to_bytes, Body},
         extract::FromRequest,
     };
+
     /// Minimal stub `TensorSource` for tests that never exercise tensor
     /// loading (the `Fallback` text backend answers with an error before
     /// touching the source). Returns `None` for everything.
@@ -1084,7 +1148,7 @@ mod http_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
         );
     }
-    fn state() -> AppState {
+    pub(super) fn state() -> AppState {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
             model: std::sync::Arc::new(super::super::Backend::Text(super::super::TextBackend {
@@ -1102,6 +1166,7 @@ mod http_tests {
                 mmproj: None,
                 mmproj_path: None,
                 runtime: None,
+                default_top_p: None,
                 media: None,
             })),
             model_name: "local".into(),
@@ -1128,6 +1193,9 @@ mod http_tests {
             choice: protocol::ToolChoice::Named("f".into()),
             max_tokens: 77,
             temperature: 0.25,
+            top_p: None,
+            top_k: None,
+            seed: None,
             stream: false,
             include_usage: false,
             stop: vec![],
@@ -1137,7 +1205,7 @@ mod http_tests {
             enable_thinking: None,
         };
         let mut value = serde_json::json!({"object":"response"});
-        apply_response_request(&mut value, &request);
+        apply_response_request(&mut value, &request, &state());
         assert_eq!(value["max_output_tokens"], 77);
         assert_eq!(value["temperature"], 0.25);
         assert_eq!(value["tools"][0]["name"], "f");
@@ -1162,6 +1230,9 @@ mod http_tests {
             choice: protocol::ToolChoice::None,
             max_tokens: 1,
             temperature: 0.0,
+            top_p: None,
+            top_k: None,
+            seed: None,
             stream: true,
             include_usage: false,
             stop: vec![],
@@ -2327,16 +2398,10 @@ pub async fn jev_score(
     State(state): State<AppState>,
     body: Result<Json<JevScoreRequest>, JsonRejection>,
 ) -> Response {
-    let Json(req) = match body {
-        Ok(j) => j,
-        Err(e) => return jev_error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    let req = match read_jev_request(body, |req| &req.questions) {
+        Ok(req) => req,
+        Err(response) => return response,
     };
-    if req.questions.is_empty() {
-        return jev_error(
-            StatusCode::BAD_REQUEST,
-            "questions must contain at least one item".to_string(),
-        );
-    }
     if let Backend::Gliner2(gliner2) = state.model.as_ref() {
         let _compute_scope = state.compute.enter_legacy_scope();
         // The label set is caller-supplied, exactly like the other JEV modes,
@@ -2393,14 +2458,7 @@ pub async fn jev_score(
         Err(e) => return jev_error(StatusCode::BAD_REQUEST, e),
     };
 
-    let questions: Vec<crate::app::JevQuestionInput> = req
-        .questions
-        .into_iter()
-        .map(|q| crate::app::JevQuestionInput {
-            text: q.text,
-            options: q.options,
-        })
-        .collect();
+    let questions = score_inputs(req.questions);
     let positive = req.positive.as_deref();
 
     if state
@@ -2496,25 +2554,13 @@ async fn jev_grouped(
     State(state): State<AppState>,
     body: Result<Json<JevGroupedRequest>, JsonRejection>,
 ) -> Response {
-    let Json(req) = match body {
-        Ok(j) => j,
-        Err(e) => return jev_error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    let req = match read_jev_request(body, |req| &req.questions) {
+        Ok(req) => req,
+        Err(response) => return response,
     };
-    if req.questions.is_empty() {
-        return jev_error(
-            StatusCode::BAD_REQUEST,
-            "questions must contain at least one item".to_string(),
-        );
-    }
-    let mode = match req.mode.as_str() {
-        "multi_select" => crate::app::JevMode::MultiSelect,
-        "block_choice" => crate::app::JevMode::BlockChoice,
-        other => {
-            return jev_error(
-                StatusCode::BAD_REQUEST,
-                format!("mode must be 'multi_select' or 'block_choice', got {other:?}"),
-            );
-        }
+    let mode = match grouped_mode(&req.mode) {
+        Ok(mode) => mode,
+        Err(response) => return response,
     };
     let source = match text_source(&state) {
         Ok(s) => s,
@@ -2561,6 +2607,130 @@ async fn jev_grouped(
         "results": results,
     }))
     .into_response()
+}
+
+fn read_jev_request<T, Q>(
+    body: Result<Json<T>, JsonRejection>,
+    questions: impl FnOnce(&T) -> &[Q],
+) -> Result<T, Response> {
+    let Json(request) =
+        body.map_err(|e| jev_error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    if questions(&request).is_empty() {
+        return Err(jev_error(
+            StatusCode::BAD_REQUEST,
+            "questions must contain at least one item".into(),
+        ));
+    }
+    Ok(request)
+}
+
+fn grouped_mode(mode: &str) -> Result<crate::app::JevMode, Response> {
+    match mode {
+        "multi_select" => Ok(crate::app::JevMode::MultiSelect),
+        "block_choice" => Ok(crate::app::JevMode::BlockChoice),
+        other => Err(jev_error(
+            StatusCode::BAD_REQUEST,
+            format!("mode must be 'multi_select' or 'block_choice', got {other:?}"),
+        )),
+    }
+}
+
+fn score_inputs(questions: Vec<JevOptionInput>) -> Vec<crate::app::JevQuestionInput> {
+    questions
+        .into_iter()
+        .map(|q| crate::app::JevQuestionInput {
+            text: q.text,
+            options: q.options,
+        })
+        .collect()
+}
+
+async fn template_jev_score(
+    State(state): State<AppState>,
+    body: Result<Json<JevScoreRequest>, JsonRejection>,
+) -> Response {
+    let req = match read_jev_request(body, |req| &req.questions) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    let questions = score_inputs(req.questions);
+    let prepared = match crate::app::prepare_jev_questions(&questions, req.positive.as_deref()) {
+        Ok(questions) => questions,
+        Err(e) => return jev_error(StatusCode::BAD_REQUEST, e),
+    };
+    run_text_jev(state, move |_, scorer| {
+        let results = scorer.score(&req.context, &prepared, true)?;
+        Ok(json!({"mode":"single", "context":req.context, "results":results}))
+    })
+    .await
+}
+
+async fn template_jev_grouped(
+    State(state): State<AppState>,
+    body: Result<Json<JevGroupedRequest>, JsonRejection>,
+) -> Response {
+    let req = match read_jev_request(body, |req| &req.questions) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    let mode = match grouped_mode(&req.mode) {
+        Ok(mode) => mode,
+        Err(response) => return response,
+    };
+    let prepared =
+        match crate::app::prepare_jev_grouped_questions(&grouped_inputs(req.questions), mode) {
+            Ok(questions) => questions,
+            Err(e) => return jev_error(StatusCode::BAD_REQUEST, e),
+        };
+    run_text_jev(state, move |text, scorer| {
+        let results = scorer.score_grouped(text.source.clone(), &req.context, &prepared, true)?;
+        Ok(json!({"mode":req.mode, "context":req.context, "results":results}))
+    })
+    .await
+}
+
+async fn run_text_jev(
+    state: AppState,
+    score: impl FnOnce(&TextBackend, &mut crate::app::jev::TemplateScorer<'_>) -> Result<Value, String>
+        + Send
+        + 'static,
+) -> Response {
+    let permit = match state.generation_slot.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return jev_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Another generation is running; retry after it completes".into(),
+            )
+        }
+    };
+    let result = super::compute_task(state.compute, move || {
+        let _permit = permit;
+        let text = state
+            .model
+            .text_backend()
+            .ok_or("JEV requires a text backend")?;
+        let template = text
+            .compiled_chat_template
+            .as_ref()
+            .as_ref()
+            .ok_or("JEV requires a compiled chat template")?;
+        let mut runtime = text
+            .runtime
+            .as_ref()
+            .ok_or("JEV requires a text runtime")?
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut scorer =
+            crate::app::jev::TemplateScorer::new(runtime.as_mut(), &text.tokenizer, template)?;
+        score(text, &mut scorer)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(e)) => jev_scoring_error(e),
+        Err(e) => jev_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 fn grouped_inputs(

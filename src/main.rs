@@ -263,6 +263,16 @@ fn main() {
         ));
         return;
     }
+    if source.as_deref().is_some_and(|source| {
+        source
+            .metadata("general.architecture")
+            .and_then(MetaValue::to_string_val)
+            .is_some_and(app::text::is_template_text_arch)
+    }) {
+        let source = Arc::from(source.expect("text source was just checked"));
+        app::run_or_exit(app::text::run_template_text_cli(source, &options));
+        return;
+    }
     if source.as_deref().is_some_and(unlimited_svg::matches_source)
         || (options.model.is_dir() && unlimited_svg::matches_model(&options.model))
     {

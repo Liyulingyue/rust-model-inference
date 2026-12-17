@@ -588,6 +588,28 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
       `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
       详见 TODO-124。
+- [ ] **`SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同，没有断言钉住** ——
+      `top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），注释写「None uses the
+      runtime's default」；`TextRuntime::default_top_p()` 的默认也是 `None`。
+      **今天没有既有 runtime 读这个字段**（arktts / yue2 / tessera / flung 那些 `top_p` 是各自
+      sampler 的同名字段）⇒ 当前无行为变化。
+      **隐患**：`None` 现在有两个解释 —— HTTP 侧 `parse_request` 用 `default_top_p.is_some()`
+      决定要不要收 `top_p` ⇒ `None` = **不收**；CLI 侧直接透传 ⇒ `None` = **交给 runtime 决定**。
+      ⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」，**HTTP 的默认采样就会
+      静默改变**（CLI 变、HTTP 不变 ⇒ 两条入口输出不同）。
+      **要做什么**：把 `None` 的含义写死并让 `default_top_p()` 与之一致，或把「runtime 的默认
+      top_p」收在一个来源；再补一条单测钉住。详见 TODO-126。
+- [ ] **body 上限应该按模型的 `context_length` 动态算，而不是一个固定常量** ——
+      现在两条文本路径都用**固定的 32 MiB**（性质是**内存护栏**，不是策略上限；
+      策略上限是模型的上下文，按 token 口径检查 ⇒ 400 + 明确文案）。
+      ⇒ 固定常量迟早会变成新的「策略上限」：上下文变大时它不会跟着变 ⇒ 会重演
+      「1M token 的 prompt 被 413 挡在 handler 之前」那件事。
+      llama.cpp 的做法是**不给字节上限**，只留 token 口径的上下文检查
+      （`input is too large to process, increase context size to at least N`）⇒ 值得对齐。
+      **要做什么**：启动时已知 `context_length` ⇒ 按它推算上限；或去掉字节上限、
+      只留上下文检查 + 独立的内存护栏（body 在拿到生成许可前就被读完并驻留）。
+      另外：这层上限**现在测不了**（注册表为空 ⇒ 路由没挂上）⇒ part 7/8 注册了模型
+      后要补一条 >2 MiB body 的 HTTP 测试。详见 TODO-127。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -5192,3 +5214,70 @@ F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / d
 `requires a Vulkan device` 的没被点到 —— 同一类缺口。
 
 **触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
+
+
+### TODO-126: `SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同
+
+**现状**（2026-12-16 审阅 #406 时查证）：`src/ops/generation_runtime.rs` 的
+`SamplingParams.top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），
+注释写「`None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.」；
+同时 `TextRuntime::default_top_p()` 的默认也是 `None`。
+
+**今天没有既有 runtime 读这个字段**（核过所有读取点：`arktts` / `yue2` / `tessera` / `flung`
+那些 `top_p` 是各自 sampler 的**同名字段**，不是这个类型）⇒ **当前无行为变化**，
+HTTP 侧既有模型拿到的仍是 `Temperature` 档、`top_p` 恒 `None`。
+
+**隐患**：`None` 现在有两个解释：
+
+- **HTTP 侧**：`parse_request` 用 `t.default_top_p.is_some()` 决定要不要收 `top_p`
+  ⇒ `None` = **不收**（warn-ignored）；
+- **CLI 侧**：`request.sampling.top_p = options.top_p.map(f64::from)`
+  ⇒ `None` = **交给 runtime 自己决定**。
+
+⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」（`general.sampling.top_p`
+这类字段仓库里已有），**HTTP 的默认采样就会静默改变** —— 而 CLI 会变、HTTP 不变
+⇒ **两条入口输出不同**，且没有任何断言会响。
+
+**要做什么**：
+① 把 `None` 的含义写死（建议「不做 nucleus 过滤」，与旧默认 1.0 等价），并让
+`default_top_p()` 与之一致；② 或者反过来：把「runtime 的默认 top_p」收在
+`default_top_p()` 这一个来源里，HTTP 侧不要再单独判 `is_some()`；
+③ 补一条单测钉住「`default_top_p() == None` ⇒ HTTP 不接受 `top_p`，CLI 的 `None`
+等价于 1.0（不过滤）」。
+
+**触发时机**：下一个 runtime 要支持 per-request `top_p` 之前（也就是 part 7/8）。
+
+### TODO-127: body 上限应该按模型的 `context_length` 动态算，而不是一个固定常量
+
+**现状**（2026-12-16 审阅 #406、给 TODO-125 下结论时记下）：两条文本路径的请求体上限
+现在都是**固定的 32 MiB**（`src/app/server/api.rs` 的 `routes()` 与
+`text_backend_routes()`）。这个数字的性质是**内存护栏**，不是策略上限 ——
+真正的策略上限是**模型的上下文**，而且仓库已经用 token 口径在做了：
+
+```
+"Prompt (N tokens) plus output budget (M) exceeds model context (C)"  →  400
+```
+
+**为什么要紧**：字节上限一旦固定，它迟早会变成新的「策略上限」—— 上下文变大时它
+不会跟着变。**1M token 的 prompt ≈ 3~5 MB**（UTF-8：英文 ~4 字符/token ⇒ 4 MB；
+中文 ~3 字节/字 ⇒ 3 MB；再加 JSON 转义与工具 schema 的 10~30%）⇒ 固定常量必须
+大于「最大合法 prompt 的字节数」，而后者**随模型走**（上下文长度是从 GGUF metadata
+读的，不是写死的常量）⇒ 用户指一个 1M/2M 上下文的 GGUF 就成立。
+
+llama.cpp 的做法是**不给字节上限**：只有 token 口径的上下文检查
+（`input is too large to process, increase context size to at least N`）⇒
+上限永远等于模型的上下文，**不会出现「字节上限比上下文先撞上」**。
+
+**要做什么**（二选一）：
+① 启动时已知 `context_length` ⇒ 按它推算 body 上限（例如
+`context_tokens × 8 bytes × 2`，并取一个不小于 32 MiB 的下限）；
+② 或者去掉字节上限（`DefaultBodyLimit::disable()`）+ 独立的内存护栏
+（`tower_http::limit::RequestBodyLimitLayer`），只保留 token 口径的上下文检查。
+注意 body 在拿到 generation permit **之前**就被 `Json` extractor 读完并驻留 ⇒
+「去掉上限」必须同时有护栏，否则就是无界内存。
+
+**顺带**：这层上限**现在还测不了** —— `MODELS` 注册表是空的 ⇒ 模板档的路由根本没被
+挂上 ⇒ 等 part 7/8 有模型进注册表后，补一条 HTTP 测试（发一个 >2 MiB 的 body，
+断言拿到的是模型侧的 400 而不是 413），把这层上限钉住。
+
+**触发时机**：出现 **>4M 上下文**的模型时（现在 1M 上下文用 32 MiB 还有 6~8 倍余量）。
