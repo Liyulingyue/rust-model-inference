@@ -12,7 +12,7 @@ mod trellis;
 
 mod embedding;
 mod sampling;
-pub(crate) use cached_attention::CachedAttention;
+pub(crate) use cached_attention::{CachedAttention, CachedAttentionRegions, CachedAttentionShape};
 pub(crate) use expert_window::ExpertWindow;
 pub(crate) use external_kv::ExternalKv;
 pub(crate) use sampling::{DeviceSampling, RepetitionUpdate, SamplingRegions};

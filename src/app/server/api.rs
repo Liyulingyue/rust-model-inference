@@ -4,6 +4,9 @@ pub mod image_input;
 mod ocr;
 pub mod protocol;
 mod stop;
+#[cfg(test)]
+#[path = "api/template_text_tests.rs"]
+mod template_text_tests;
 mod think;
 pub mod tools;
 

@@ -17,7 +17,7 @@ investigation notes; the top half carries the at-a-glance priority list.
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
 at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
 NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
-接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.40 的 AVX-512 接线记录).
+接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录).
 
 ---
 
@@ -434,6 +434,27 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **影响范围**：当前所有逐位结论都只在标量下成立。真实用户在有 AVX2 的机器上跑的是
       这条路径，**与 oracle 存在 ULP 级差异**，并会在近平局处翻转为 token 级分歧。
 
+### MiniCPM5-15B-A2.5B 常驻 Vulkan 解码
+
+2026-12-15 在 Apple M4、MoltenVK 1.4.2、官方 Q4_K_M、F16 KV 上跟踪了 93 个解码步。
+每步提交 1 次，包含 685 次计算调度和 686 条屏障命令，其中 167 次调度用于 Q8_K 激活量化。
+按阶段和逐算子两次独立计时，MoE 占设备时间约 56%–58%，含投影的注意力路径占约 34%–39%。
+
+- [ ] **P0 复用路由专家与共享专家的 Q8_K 输入**。在 [专家投影](../../src/models/minicpm5_moe/expert.rs)
+      中分开保存归一化输入和下投影激活的量化结果，让[共享专家](../../src/models/minicpm5_moe/device.rs)
+      复用前者。27 个 MoE 层的两路输入和量化参数相同，单独验证此改动能否将每步量化从 167 次降到 140 次。
+- [ ] **P0 融合 RMSNorm 与 Q8_K 量化**。路由器仍要读取 F32 归一化结果，验证两路输出和专家选择。
+- [ ] **P0 融合 SiLU、逐元素乘法与下投影输入量化**。覆盖每个专家独立的激活行，检查带步长的批量输入。
+- [ ] **P0 按读写依赖合并屏障**。核对暂存区复用和 KV 写后读，验证分块预填充及连续解码的正确性。
+- [ ] **P0 优化单 token 专家 GEMV**。分别测 Q4_K、Q5_K、Q6_K 的 gate/up 和 down 投影。
+      交换内核测试顺序，复核[此前 Q5_K 单行优化的波动](../../tools/oracle/minicpm5_moe/validation.md#single-token-q5_k-dispatch)。
+- [ ] **P1 合并共享专家与路由专家的投影调度**。比较同一批次中两路权重格式相同和混合的情况，保持按路由排名归约。
+- [ ] **P1 融合注意力输出投影与残差加法**。分别核对短窗口和长上下文下的 F16、F32 KV 路径。
+
+按[测速步骤](../../tools/oracle/minicpm5_moe/README.md#performance-reproduction)关闭跟踪复测同文 32 token
+和 64 token 请求，分别记录首段延迟与后续吞吐。单独跟踪调度和屏障数。按[现有数值容差](../../tools/oracle/minicpm5_moe/validation.md#release-alignment-on-q4_k_m)
+对照相同 token 历史的全词表误差，单列已有超差和新增分叉。
+
 ### JEV 决策评分 follow-ups
 
 `--jev` 已在 `src/app/jev/single.rs::run_jev_decision` 中按 `general.architecture`
@@ -608,8 +629,49 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`input is too large to process, increase context size to at least N`）⇒ 值得对齐。
       **要做什么**：启动时已知 `context_length` ⇒ 按它推算上限；或去掉字节上限、
       只留上下文检查 + 独立的内存护栏（body 在拿到生成许可前就被读完并驻留）。
-      另外：这层上限**现在测不了**（注册表为空 ⇒ 路由没挂上）⇒ part 7/8 注册了模型
-      后要补一条 >2 MiB body 的 HTTP 测试。详见 TODO-127。
+      另外：这层上限**现在能测了** —— #359 把 `minicpm5_moe` 注册进了
+      `src/models/template_text.rs` 的 `MODELS` ⇒ 模板档的路由挂上了 ⇒ 补临界值
+      回归测试（`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 和 JEV：
+      发一个 >2 MiB 的 body，断言拿到的是模型侧的 400 而不是 413）。
+      详见 TODO-127。
+- [ ] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
+      #405 给这个共享算子加过一条校验（「有 gate 就必须有 partials，且头宽 128、
+      成对」），#359 在 `cbd75d49` 里**把它去掉了**，理由是普通
+      `CACHED_ATTENTION` kernel 自己就会乘 `sigmoid(gate)`
+      （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）⇒ 「有 gate、
+      没有 partials」是合法且正确的用法。
+      ⇒ 契约现在**只由测试守**（`gated_cached_attention_handles_causal_tails_...`
+      跑 `partials = None` 和 `Some` 两档），**函数签名与文档注释里一个字都没说**。
+      **要做什么**：把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释
+      ——「`gate` 与 `partials` 相互独立：`gate` 由普通 kernel 施加；
+      `partials` 只决定是否走成对头的分区 kernel（需要 `paired_heads()`）」；
+      并补一条断言「`gate = Some` 且 `partials = None` 时走普通 kernel 且 gate
+      被应用」。详见 TODO-128。
+- [ ] **`Weights` 的 lifetime transmute 靠字段声明顺序兜底，没有类型层面的保护** ——
+      MiniCPM5 的 `src/models/minicpm5_moe/weights.rs` 用
+      `transmute::<Weights<'_>, Weights<'static>>` 把借用改成 `'static`，
+      靠的是 `Model` 的字段**声明顺序**（`_source` 必须**最后**声明 ⇒ 先析构
+      `weights`、再析构它借用的 source）。注释写了这个不变量，但**没有任何断言
+      或测试钉住它** ⇒ 将来有人调整字段顺序（或给 `Model` 加一个自己 drop
+      借用数据的字段）就会变成 use-after-free，而编译器不会报错。
+      仓库里同款写法还有 5 处：`gemma4/trunk/weights.rs`（两处）、
+      `inkling2/runtime.rs`、`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs`。
+      **要做什么**：把「source 必须最后声明」变成可检查的东西 —— 例如把 source
+      与 weights 装进同一个 holder，让 holder 的 `Drop` 显式先放 weights；
+      或退一步，至少在类型上加一条注释 + 一条断言字段顺序的测试。详见 TODO-129。
+- [ ] **IQ1_M 和 IQ1_S 的贪心序列与参考不同** —— 这两个是**最低两档 i-quant**
+      （1 bit），量化误差大到足以翻掉 token，不是「近似并列」。
+      常驻 Vulkan 的打包导出实测：IQ1_M 出 `[2510,33]`、参考 `[34,458]`
+      （RMSE 0.925190、余弦 0.958581、参考胜者排第 2）；IQ1_S 出 `[458,458]`、
+      参考 `[574,1861]`（RMSE 1.090492、余弦 0.949498、参考胜者排第 5）。
+      CPU 聊天扫过里 IQ1_M 同样翻转（RMSE 0.992517、余弦 0.954780），IQ1_S 在
+      那次匹配。⇒ 按新的[门禁口径](../tools/oracle/minicpm5_moe/validation.md#gate-policy)
+      （决策等价 + 分布距离有界）这两个是**唯一没过的导出**。
+      **线索**：IQ1_M 那一步参考的 margin 是 0.9867（本仓库把参考的选择排在第 3）
+      ⇒ 不是并列约定不同，是分布真的不同。
+      **要做什么**：① 用 `parity-trace` 定位从第几层开始分叉；② 看 i-quant 1-bit
+      的 scale 解码与专家权重误差；③ 修不了就把 IQ1_M / IQ1_S 在
+      `SUPPORTED_MODELS.md` 的「当前覆盖」列里去掉。详见 TODO-130。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -633,6 +695,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       `--compute auto` 要不要变成「先测一次再决定」。**当前合进去的版本没有恶劣
       影响**，核显上的用户应当用 `--compute cpu`。详见
       [TODO-109](#todo-109-两种策略的语义刚分开强制--都走设备自动--按形状分-auto-的判据与这次改动对全仓规则的影响都要重新讨论)。
+- [ ] **复核 Q4_K/Q5_K 协作 kernel 的共享 decode 路径**。为一次提交处理所有选定专家，
+      push constants 由 22 个 `u32` 扩为 26 个，使用共享 pipeline layout 的 128 字节中的 104 字节。
+      常规单 token decode 由同一 recorder 写 26 个字，新增的专家字段清零。还需在真实 Q4_K/Q5_K
+      权重上跨旧模型和设备测数值及单 token 延迟，再评估是否沿用同一协作 kernel。
+      [契约和测试](../../tools/oracle/minicpm5_moe/validation.md#host-vulkan)
+- [ ] **复核低位量化 `Prepared` 的 Vulkan 分发**。MiniCPM5 显式为 Q1_0、Q2_K、Q3_K 和 IQ 权重
+      启用此路径，其他调用方仍使用原设备资格判定。已有 MoltenVK 算子夹具和 MiniCPM5 Q2_K
+      整模短样例，后者的全词表误差超限。还缺跨设备的真实模型数值和性能对照，尤其是 Q2_K 的
+      prefill/decode 形状下是否适合由 Auto 上设备。[覆盖范围](../../tools/oracle/minicpm5_moe/validation.md#host-vulkan)
 - [ ] **三条「设备路径比 CPU 慢」的修复一起放到大算力机器上做** — 2026-12-13
       归并。Idol（设备路径比无复核的旧 head 慢 47%，复核发起 5.10 亿次 `dot_f32`
       调用、算术量只占 6.44%，且在 14 次 aarch64 + NVIDIA 与 1,273 次 AMD 提交里
@@ -1220,7 +1291,7 @@ learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`�
 **状态**（2026-12-16 全部闭合，条目暂留作 squash 记录，下次清理时移出）：
 x86_64 ✅；rope 两家的 aarch64 NEON ✅（原 item 2，2026-12-16 落地）；原 item 1
 「三档共用 kernel」**以「宏即是收敛点」闭合**（理由见下）。结论与教训已抄入
-[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.40。
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.41。
 
 **已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
 kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
@@ -1734,7 +1805,7 @@ This project targets the following SIMD instruction sets:
 | Architecture | Extensions used | Detection | Files |
 |---|---|---|---|
 | **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.40 的 AVX-512 接线记录；VNNI 仍开放） |
+| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录；VNNI 仍开放） |
 | x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现，实测更慢，dispatch 未接线——见 TODO-AVX-VNNI） |
 | x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
 | **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
@@ -5417,8 +5488,137 @@ llama.cpp 的做法是**不给字节上限**：只有 token 口径的上下文�
 注意 body 在拿到 generation permit **之前**就被 `Json` extractor 读完并驻留 ⇒
 「去掉上限」必须同时有护栏，否则就是无界内存。
 
-**顺带**：这层上限**现在还测不了** —— `MODELS` 注册表是空的 ⇒ 模板档的路由根本没被
-挂上 ⇒ 等 part 7/8 有模型进注册表后，补一条 HTTP 测试（发一个 >2 MiB 的 body，
-断言拿到的是模型侧的 400 而不是 413），把这层上限钉住。
+**顺带**（2026-12-17 审阅 #359 时更正）：这层上限**现在能测了** —— #359 把
+`minicpm5_moe` 注册进了 `src/models/template_text.rs` 的 `MODELS`（`for_arch` 是
+`is_template_text_arch` 的唯一依据）⇒ 模板档的路由挂上了 ⇒ 补 HTTP 临界值回归测试：
+发一个 >2 MiB 的 body，断言拿到的是模型侧的 400 而不是 413，把这层上限钉住。
+覆盖的端点：`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 和 JEV
+（`/v1/jev/score`、`/v1/jev/grouped`）。
+
+**触发时机提前**：MiniCPM5 是**第一个**进模板档的模型，它的上下文长度是从 GGUF
+metadata 读的（`Config::load` 读 `context_length`，再与 `--max-context` 取小）
+⇒ 「上下文有多大就可能有多大 prompt」这件事第一次在这条路径上成立。
+32 MiB 对 1M 上下文还有 6~8 倍余量，所以现在还撞不上；但**下一个 4M+ 上下文的
+模型接进模板档时，这层固定常量就会先于模型的上下文挡住一个合法请求**。
 
 **触发时机**：出现 **>4M 上下文**的模型时（现在 1M 上下文用 32 MiB 还有 6~8 倍余量）。
+
+### TODO-128: `record_cached_attention` 的 gate / partials 契约只存在于测试里
+
+**现状**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs` 时查证）：
+
+`Qwen3Ops::record_cached_attention` 是**共享算子**（main 上唯一的生产消费者是 Aion，
+`src/models/aion/model.rs` 的两处 `CachedAttention::new`；MiniCPM5 是第二个消费者）。
+它的两个可选区域是：
+
+- `regions.gate` —— 每个 (row, head, dim) 一个 sigmoid 门；
+- `regions.partials` —— 成对头的分区 kernel 用的暂存区。
+
+**#405**（main）加过一条校验：
+
+```rust
+if regions.gate.is_some() && (!shape.paired_heads() || regions.partials.is_none()) {
+    return Err(VulkanError::UnsupportedShape(
+        "gated attention requires paired 128-wide heads and a scratch region".into(),
+    ));
+}
+```
+
+**#359** 在 `cbd75d49`（"Register MiniCPM5-15B-A2.5B and run CPU and Vulkan text
+inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成「两者解耦」：
+参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some, partials ∈ {None, Some}`。
+
+**为什么去掉是对的**：`shaders/glsl/cached_attention.comp` 的普通 kernel 自己就会
+施加门（`if (pc.gate_word != 0xffffffffu) { … value *= 1.0 / (1.0 + exp(-gate)); }`）
+⇒ 「有 gate、没有 partials」走的是普通 kernel，**门照样被施加**，数值正确；
+分支的单测把两档都钉住了（普通 kernel 与分区 kernel 的结果差 < 5e-6）。
+反过来，main 那条校验会**拒掉这个本来正确的用法** ⇒ 合并时保留分支侧。
+
+**缺口**：合并后的契约**只由单测守着**，函数签名、文档注释、类型上**一个字都没说**
+「gate 与 partials 相互独立」；下一个调用者很可能照着 main 那条校验的印象，
+以为「有 gate 就必须给 partials」。
+
+**要做什么**：
+① 把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释 ——
+「`gate` 由普通 kernel 施加；`partials` 只决定是否走成对头的分区 kernel
+（需要 `paired_heads()`，即 dim == 128 且 head 数是 kv head 数的偶数倍）」；
+② 补一条断言：「`gate = Some` 且 `partials = None` 时，**走的是普通 kernel**
+且门被应用」（现在的单测只断言了数值一致，没有断言走的是哪条 kernel）。
+
+**触发时机**：下一个给这个算子加调用者的时候（现在只有 Aion 和 MiniCPM5）。
+
+### TODO-129: `Weights` 的 lifetime transmute 靠字段声明顺序兜底，没有类型层面的保护
+
+**现状**（2026-12-17 审阅 #359 时查证）：`src/models/minicpm5_moe/weights.rs` 的
+`Model::load` 里：
+
+```rust
+let weights = Weights::load(source.as_ref(), &config, vocab)?;
+// SAFETY: Weights borrow immutable data from the retained Arc. …
+let weights = unsafe { std::mem::transmute::<Weights<'_>, Weights<'static>>(weights) };
+```
+
+`Weights<'w>` 里的每个 `Weight<'w>` 都持有从 GGUF mmap 里借出来的 `&[u8]`。
+transmute 把这些借用谎称成 `'static`，**正确性完全依赖两件事**：
+
+1. 数据真的活得和 `Arc<dyn TensorSource>` 一样久（mmap，不重分配）；
+2. **`Model` 的字段声明顺序** —— Rust 按声明顺序析构字段，所以 `_source` 必须
+   **最后**声明，才能保证「先析构 `weights`（只是 `&[u8]`，析构是空操作）、
+   后析构它借用的 source」。
+
+第 2 条**没有任何类型层面的保护**：注释里写了这个不变量，但没有断言、没有测试。
+将来只要有人给 `Model` 加一个自己 drop 借用数据的字段、或者把 `_source` 挪到
+前面，就会变成 use-after-free，**编译器一声不吭**。
+
+**同一个写法的另外 5 处**：`gemma4/trunk/weights.rs`（两处）、`inkling2/runtime.rs`、
+`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs`。
+
+**要做什么**（择一）：
+① 把「source 活得比借用久」变成类型可表达的：把 source 与 weights 装进同一个
+holder，让 holder 自己管顺序（例如 holder 的 `Drop` 里先 `drop` 借用部分，
+或用 `ManuallyDrop` 明确控制）；
+② 退一步：把不变量写成一条**可执行**的检查（例如一个测试构造 `Model` 后 drop
+它，同时让 source 记录自己被 drop 的时刻，断言 weights 一定先走），并给类型加
+`#[deny]` 风格的文档注释；
+③ 至少把同款写法的 6 处**集中到一个 helper**（例如
+`crate::models::borrowed_from`），让不变量只有一份。
+
+**触发时机**：下一次动 `Model` / `Weights` 的字段布局时。
+
+### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
+
+**现状**（2026-12-17 审阅 #359、改门禁口径时记下）：把 MiniCPM5 的全词表门禁
+分成两档之后（见 `tools/oracle/minicpm5_moe/validation.md#gate-policy`），28 个
+本地打包导出里 **26 个**满足「分发等效」，**两个**不满足：
+
+| 导出 | 本仓库 | 参考 | RMSE | 余弦 | 参考胜者的名次 |
+|---|---|---|---:|---:|---:|
+| IQ1_M | `[2510,33]` | `[34,458]` | 0.925190 | 0.958581 | 2 |
+| IQ1_S | `[458,458]` | `[574,1861]` | 1.090492 | 0.949498 | 5 |
+
+（CPU 聊天扫过里 IQ1_M 同样翻转，RMSE 0.992517、余弦 0.954780；IQ1_S 在那次匹配，
+只有常驻 Vulkan 那次不一致。）
+
+**为什么这不是「口径」问题**：门禁对「翻转」的豁免只有一种情形 —— **参考自己就没把
+它的前两名分开**（margin ≤ 逐值容差的十倍）。IQ1_M 那一步的参考 margin 是 **0.9867**
+（本仓库把参考的选择排在第 3 名）⇒ 参考确实分开了前两名，而本仓库选了另一个 ⇒
+**是两个分布真的不同**，不是并列约定。
+
+**为什么要紧**：IQ1_M / IQ1_S 是最低的两档 i-quant（1 bit）。它们翻掉的是**用户
+看得见的 token**，所以这两个导出不能算「可用」；而 26 个通过的导出里已经包含了
+Q4_K_M、Q5_K_M、Q6_K、Q8_0 这些主流档 ⇒ 缺口是窄的，但它是**真的**。
+
+**要做什么**：
+① 用仓库现成的 `parity-trace`（`--features parity-trace,vulkan` +
+`RMI_GPU_DISPATCH_TRACE=2`）定位从第几层开始分叉 —— `device.rs` 里的
+`minicpm5_moe.*` 检查点会逐层记下 Q/K/V、门控输出和路由分数；
+② 看 i-quant 1-bit 的 scale 解码（`dequantize_row_iq1_s` / `iq1_m`）与专家权重的
+实际误差 —— 1 bit 的量化台阶在这一档上是否本来就大到能翻 token；
+③ 修不了就把 IQ1_M / IQ1_S 从 `docs/develop/SUPPORTED_MODELS.md` 的「当前覆盖」
+列里去掉，并在 `docs/MODEL_LIST.md` 里注明这两档未验证。
+
+**顺带**：按新口径**重跑一次**全部导出与 BF16 —— 记录里没有 BF16 的余弦，所以
+它在新口径下的判定还缺一个数（BF16 的决策与参考一致，RMSE 对 stock 是 0.14815）。
+重跑需要 M4 与官方 Q4_K_M 之外的本地导出。
+
+**触发时机**：下一次在 M4 上跑 MiniCPM5 的导出矩阵时。

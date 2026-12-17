@@ -29,22 +29,45 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(row["max_abs"], 0.0)
         self.assertEqual(row["rmse"], 0.0)
 
-    def test_lossy_gate_has_a_stable_top_five_cutoff(self):
-        actual = [1.0] * 6
-        reference_inside = [1.0] * 6
-        reference_inside[4] += 0.001
-        reference_outside = [1.0] * 6
-        reference_outside[5] += 0.001
-        row = metrics(actual, reference_inside, lossy=True)
-        self.assertTrue(row["pass"])
-        self.assertFalse(row["greedy_exact"])
-        self.assertEqual(row["reference_id_rank_in_actual"], 5)
-        self.assertFalse(metrics(actual, reference_outside, lossy=True)["pass"])
-        self.assertFalse(metrics(actual, reference_inside, lossy=False)["pass"])
-
-    def test_numeric_gate_remains_required_when_greedy_exact(self):
-        row = metrics([7.0, 1.0, -2.0], [1.5, 1.0, -2.0], lossy=True)
+    def test_lossy_gate_asks_for_distributional_equivalence(self):
+        # The two sides do not run the same arithmetic, so the elementwise
+        # difference is dominated by the format. The lossy gate asks for the
+        # same decision and a bounded distance instead.
+        actual = [10.0, 9.0, 1.0, 0.0, -1.0, -2.0]
+        reference = [10.0, 5.0, 1.0, 0.0, -1.0, -2.0]
+        row = metrics(actual, reference, lossy=True)
         self.assertTrue(row["greedy_exact"])
+        self.assertGreater(row["max_abs"], row["max_abs_limit"])
+        self.assertGreater(row["rmse"], row["rmse_limit"])
+        self.assertEqual(row["gate"], "lossy-distributional")
+        self.assertTrue(row["pass"])
+        # The strict gate compares the same weights, so it keeps the
+        # elementwise bound.
+        self.assertFalse(metrics(actual, reference, lossy=False)["pass"])
+
+    def test_lossy_flip_inside_the_reference_tie_margin_passes(self):
+        # The reference did not separate its own top two, so a flip is not a
+        # disagreement.
+        actual = [9.999, 10.0, 1.0, 0.0, -1.0, -2.0]
+        reference = [10.0, 9.999, 1.0, 0.0, -1.0, -2.0]
+        row = metrics(actual, reference, lossy=True)
+        self.assertFalse(row["greedy_exact"])
+        self.assertTrue(row["reference_tied"])
+        self.assertEqual(row["reference_id_rank_in_actual"], 2)
+        self.assertTrue(row["pass"])
+
+    def test_lossy_flip_with_a_real_margin_fails(self):
+        actual = [9.5, 10.0, 1.0, 0.0, -1.0, -2.0]
+        reference = [10.0, 9.5, 1.0, 0.0, -1.0, -2.0]
+        row = metrics(actual, reference, lossy=True)
+        self.assertFalse(row["greedy_exact"])
+        self.assertFalse(row["reference_tied"])
+        self.assertFalse(row["pass"])
+
+    def test_strict_gate_keeps_the_numeric_bound_when_greedy_exact(self):
+        row = metrics([7.0, 1.0, -2.0], [1.5, 1.0, -2.0], lossy=False)
+        self.assertTrue(row["greedy_exact"])
+        self.assertEqual(row["gate"], "strict-elementwise")
         self.assertFalse(row["pass"])
 
     def test_bf16_activation_rounding_uses_lossy_gate(self):

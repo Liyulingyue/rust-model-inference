@@ -1567,6 +1567,22 @@ mod tests {
     }
 
     #[test]
+    fn minicpm5_http_defaults_to_direct_answer_like_the_cli() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let default = prompt_ids_for_arch(arch, None);
+        let disabled = prompt_ids_for_arch(arch, Some(false));
+        let enabled = prompt_ids_for_arch(arch, Some(true));
+        assert_eq!(default, disabled);
+        assert_ne!(default, enabled);
+    }
+
+    /// `hy_v3` reaches the whitelist twice per request: once from
+    /// `build_prompt` and once from `OutputParser::new`. Only the second one
+    /// ran after generation, so rejecting the arch there made a successful
+    /// completion answer 500 with a message that pointed at the *prompt*
+    /// ("Tool/chat template is unsupported"), which is what the HTTP smoke
+    /// test hit on a real 30B checkpoint.
+    #[test]
     fn hy_v3_plain_text_stream_is_accepted() {
         let mut parser = OutputParser::new("hy_v3", &[], &ToolChoice::Auto);
         parser.push("Machine learning is ").unwrap();
@@ -1629,6 +1645,202 @@ mod tests {
             assert!(wire.3);
         }
         (text, parser.calls().to_vec())
+    }
+
+    #[test]
+    fn minicpm5_xml_preserves_typed_arguments_across_every_stream_split() {
+        let raw = concat!(
+            "查找：<function name=\"lookup\">",
+            "<param name=\"city\"><![CDATA[ 杭州 \"\n</param> </function> & ]]></param>",
+            "<param name=\"count\">2</param><param name=\"ratio\">0.5</param>",
+            "<param name=\"ok\">true</param><param name=\"filter\">{\"x\":1}</param>",
+            "<param name=\"items\">[1,\"a\"]</param><param name=\"empty\">null</param>",
+            "</function>\n<function name=\"lookup\"><param name=\"city\">南京</param></function>"
+        );
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let want = json!({"city": " 杭州 \"\n</param> </function> & ", "count":2,
+                          "ratio":0.5, "ok":true, "filter":{"x":1},
+                          "items":[1,"a"], "empty":null});
+        for split in raw.char_indices().map(|(i, _)| i).chain([raw.len()]) {
+            let (text, calls) = replay(arch, raw, split);
+            assert_eq!(text, "查找：");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].arguments, want);
+            assert_eq!(calls[1].arguments, json!({"city":"南京"}));
+            assert_ne!(calls[0].id, calls[1].id);
+        }
+        let mut parser = OutputParser::new(arch, &tools(), &ToolChoice::Auto);
+        for ch in raw.chars() {
+            parser.push(&ch.to_string()).unwrap();
+        }
+        assert_eq!(parser.calls()[0].arguments, want);
+        parser.finish().unwrap();
+    }
+
+    #[test]
+    fn minicpm5_xml_rejects_bad_calls_before_emitting_events() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let mut declarations = tools();
+        declarations.push(Tool {
+            name: "status".into(),
+            description: None,
+            parameters: json!({"type":"object","properties":{}}),
+        });
+        for (raw, choice, error) in [
+            (
+                r#"<function name="status"></function>"#,
+                ToolChoice::Named("lookup".into()),
+                "Named tool choice",
+            ),
+            (
+                r#"<function name="status"></function>"#,
+                ToolChoice::None,
+                "while tools are disabled",
+            ),
+            (
+                r#"<function name="lookup"><param name="city">x</param><param name="city">y</param></function>"#,
+                ToolChoice::Auto,
+                "Duplicate tool parameter",
+            ),
+            (
+                r#"<function name="lookup"><param name="city">x</param><param name="count">2.5</param></function>"#,
+                ToolChoice::Auto,
+                "declared type",
+            ),
+            (
+                r#"<function name="lookup"></function>"#,
+                ToolChoice::Auto,
+                "Missing required tool parameter",
+            ),
+            (
+                r#"<function name="lookup"><param name="city"><![CDATA[x </function>"#,
+                ToolChoice::Auto,
+                "truncated tool call",
+            ),
+            (
+                "ordinary text",
+                ToolChoice::Required,
+                "produced no tool call",
+            ),
+        ] {
+            let mut parser = OutputParser::new(arch, &declarations, &choice);
+            let result = parser.push(raw).and_then(|events| {
+                assert!(events.iter().all(|event| matches!(event, Delta::Text(_))));
+                parser.finish()
+            });
+            let actual = result.unwrap_err();
+            assert!(actual.contains(error), "expected {error}: {actual}");
+            assert!(parser.calls().is_empty());
+        }
+        let mut parser = OutputParser::new(arch, &declarations, &ToolChoice::Required);
+        parser
+            .push(r#"<function name="status"></function>"#)
+            .unwrap();
+        parser.finish().unwrap();
+        assert_eq!(parser.calls()[0].arguments, json!({}));
+    }
+
+    #[test]
+    fn minicpm5_without_tools_preserves_literal_xml() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let example = "<function name=\"lookup\"><param name=\"city\">杭州</param></function>";
+        for choice in [ToolChoice::Auto, ToolChoice::None] {
+            let mut parser = OutputParser::new(arch, &[], &choice);
+            for ch in example.chars() {
+                let text = ch.to_string();
+                assert!(
+                    matches!(parser.push(&text).unwrap().as_slice(), [Delta::Text(s)] if s == &text)
+                );
+            }
+            assert!(parser.finish().unwrap().is_empty());
+            assert_eq!(parser.text(), example);
+            assert!(parser.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn minicpm5_xml_prompt_keeps_typed_history_and_filters_named_tools() {
+        // The embedded GGUF template interpolates argument values directly.
+        let template = crate::prompt::jinja::JinjaChatTemplate::compile_huggingface(
+            concat!(
+                "{%- for tool in tools %}{{ tool | tojson(ensure_ascii=False) }}\n{% endfor %}",
+                "{%- for turn in messages %}{{ turn.role }}|{{ turn.content }}\n",
+                "{%- for call in turn.tool_calls %}<function name=\"{{ call.function.name }}\">",
+                "{%- for key, value in call.function.arguments.items() %}<param name=\"{{ key }}\">",
+                "{%- if value is string and '<' in value %}<![CDATA[{{ value }}]]>",
+                "{%- else %}{{ value }}{% endif %}</param>{% endfor %}</function>",
+                "{% endfor %}{% endfor %}",
+                "{{ 'think' if enable_thinking else 'answer' }}"
+            ),
+            "MiniCPM5 template input contract",
+        ).unwrap();
+        let request = crate::app::server::api::protocol::Protocol::Chat.parse(&json!({
+            "messages":[
+                {"role":"developer","content":"local catalog"},
+                {"role":"user","content":"Look up 杭州."},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"lookup","arguments":
+                        r#"{"city":"杭州<市>","count":2,"active":true,"datum":null,"filter":{"any":[false,3]}}"#}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"Found two records."}
+            ],
+            "tools":[
+                {"type":"function","function":{"name":"lookup","description":"本地目录","parameters":{
+                    "type":"object",
+                    "properties":{
+                        "city":{"type":"string"},
+                        "count":{"type":"integer"},
+                        "active":{"type":"boolean"},
+                        "datum":{"type":"null"},
+                        "filter":{"type":"object"}
+                    }
+                }}},
+                {"type":"function","function":{"name":"unrelated"}}
+            ],
+            "tool_choice":{"type":"function","function":{"name":"lookup"}}
+        })).unwrap();
+        let tokenizer = tokenizer();
+        let render = |choice: &ToolChoice| {
+            let (ids, images) = build_prompt(
+                source().as_ref(),
+                &tokenizer,
+                crate::models::minicpm5_moe::ARCH,
+                &request.messages,
+                &request.tools,
+                choice,
+                None,
+                &Default::default(),
+                Some(&template),
+            )
+            .unwrap();
+            assert!(images.is_empty());
+            tokenizer.decode(&ids, true)
+        };
+        let named = render(&request.choice);
+        assert!(named.contains(r#""description": "本地目录""#), "{named}");
+        assert!(!named.contains("unrelated"), "{named}");
+        let disabled = render(&ToolChoice::None);
+        assert!(!disabled.contains("本地目录"), "{disabled}");
+        for rendered in [named, disabled] {
+            assert!(rendered.contains("system|local catalog"), "{rendered}");
+            for expected in [
+                r#"<function name="lookup">"#,
+                r#"<param name="city"><![CDATA[杭州<市>]]></param>"#,
+                r#"<param name="count">2</param>"#,
+                r#"<param name="active">true</param>"#,
+                r#"<param name="datum">null</param>"#,
+            ] {
+                assert!(rendered.contains(expected), "{rendered}");
+            }
+            let filter = rendered.split_once(r#"<param name="filter">"#).unwrap().1;
+            let filter = filter.split_once("</param>").unwrap().0;
+            assert_eq!(
+                serde_json::from_str::<Value>(filter).unwrap(),
+                json!({"any":[false,3]})
+            );
+            assert!(rendered.contains("tool|Found two records."), "{rendered}");
+            assert!(rendered.ends_with("answer"), "{rendered}");
+        }
     }
 
     #[test]

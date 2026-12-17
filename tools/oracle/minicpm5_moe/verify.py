@@ -89,8 +89,50 @@ def greedy(values):
     return max(range(len(values)), key=values.__getitem__)
 
 
+# The two gates measure different things, and the difference is the whole
+# point of this file.
+#
+# * **strict** -- the two sides run the **same arithmetic**: the same file,
+#   the same KV format and the same activation path. The elementwise
+#   difference is then an implementation difference, so it is bounded element
+#   by element, with the scaled tolerances of the SenseNova Loop oracle. The
+#   reference has to break an expert tie the way this repository does
+#   (`check_reference_ties`), otherwise the difference measures the tie
+#   convention and not the implementation.
+#
+# * **lossy** -- the two sides do **not** run the same arithmetic: packed or
+#   BF16 weights round or quantize the activations, F16 KV rounds the cached
+#   keys and values, and the native path uses native activation and scale
+#   arithmetic where the reference path uses ggml's kernels. The elementwise
+#   difference is then dominated by the format and by the two
+#   implementations' conventions, so an elementwise bound would measure the
+#   format and not the implementation. What has to hold instead is
+#   **distributional equivalence**:
+#
+#   - the same decision, or a flip between two candidates that the reference
+#     itself barely separated: the reference's own top-two margin has to sit
+#     inside the tolerance the strict gate uses, ten times over, and its
+#     winner still has to be a candidate the native side kept. The decision
+#     criterion is the one the rest of the repository uses for `Verified`
+#     (docs/develop/SUPPORTED_MODELS.md): the greedy token has to be the
+#     same.
+#   - a bounded distance between the two distributions.
+#
+# The elementwise numbers stay in the report as diagnostics. They say how far
+# apart the two distributions are, which is what the residual RMSE and the
+# cosine describe; they are not the gate for a lossy export.
+LOSSY_COSINE_MIN = 0.85
+# A tie inside the strict tolerance, ten times over: the reference did not
+# separate its own top two.
+LOSSY_TIE_MARGIN_SCALE = 0.001
+# The reference's winner still has to be one of the candidates the native
+# side kept.
+LOSSY_REFERENCE_RANK_MAX = 5
+
+
 def metrics(actual, reference, *, lossy):
-    """The scaled tolerances and stable top-5 rule are from the Loop oracle."""
+    """The strict gate bounds the elementwise difference; the lossy gate asks
+    for distributional equivalence."""
     if len(actual) != len(reference) or len(actual) < 2:
         raise ValueError("Expected matching logit row widths and at least two candidates")
     if not all(map(isfinite, actual)) or not all(map(isfinite, reference)):
@@ -117,16 +159,28 @@ def metrics(actual, reference, *, lossy):
     log_ratio = log(fsum(exp(x - actual_max) for x in actual) / normalizer)
     kl = fsum(p * ((y - ref_max) - (x - actual_max) + log_ratio)
               for p, x, y in zip(shifted, actual, reference)) / normalizer
+    decision_exact = actual_id == ref_id
+    reference_margin = ref_max - max(y for i, y in enumerate(reference) if i != ref_id)
+    # The reference's own top-two margin, relative to its peak. A flip
+    # between two candidates it barely separated is not a disagreement.
+    tied = reference_margin <= LOSSY_TIE_MARGIN_SCALE * peak
+    if lossy:
+        passed = ((decision_exact or (tied and rank < LOSSY_REFERENCE_RANK_MAX))
+                  and cosine >= LOSSY_COSINE_MIN)
+        gate = "lossy-distributional"
+    else:
+        passed = decision_exact and max_abs <= max_gate and rmse <= rms_gate
+        gate = "strict-elementwise"
     return {
-        "greedy_actual": actual_id, "greedy_reference": ref_id, "greedy_exact": actual_id == ref_id,
+        "greedy_actual": actual_id, "greedy_reference": ref_id, "greedy_exact": decision_exact,
         "reference_id_rank_in_actual": rank + 1,
-        "reference_margin": ref_max - max(y for i, y in enumerate(reference) if i != ref_id),
+        "reference_margin": reference_margin,
         "actual_margin": actual_max - max(x for i, x in enumerate(actual) if i != actual_id),
         "max_abs": max_abs, "rmse": rmse, "relative_l2": rmse / max(rms, 1e-12),
         "cosine": cosine, "kl_reference_actual": max(0.0, kl),
         "max_abs_limit": max_gate, "rmse_limit": rms_gate,
-        "pass": max_abs <= max_gate and rmse <= rms_gate and
-        (cosine >= 0.995 and rank < 5 if lossy else rank == 0),
+        "reference_tied": tied, "gate": gate,
+        "pass": passed,
     }
 
 

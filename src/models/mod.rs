@@ -47,6 +47,7 @@ pub mod lfm3;
 pub mod llama;
 pub mod mage_vl;
 pub mod mellum;
+pub mod minicpm5_moe;
 pub mod minicpmv;
 pub mod nemotron_h;
 pub mod nemotron_reuse;
