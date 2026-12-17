@@ -79,7 +79,7 @@ def resized_inputs(root, out):
         write(out, "resize." + name, torch.from_numpy(np.array(picture)).float() / 255.0)
 
 
-def vision(checkpoint, out, cfg, images=0, mixed=False):
+def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False):
     with torch.device("meta"):
         model = Qwen3VLVisionModel(cfg).eval()
     model.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(cfg.hidden_size // cfg.num_heads // 2)
@@ -117,7 +117,13 @@ def vision(checkpoint, out, cfg, images=0, mixed=False):
         assert batch.image_grid_thw.tolist() == [[1, 16, 16]] * max(1, images)
     write(out, "vision.input", batch.pixel_values)
     start = time.perf_counter()
-    merged, deep = model(batch.pixel_values, batch.image_grid_thw)
+    pixels = batch.pixel_values
+    if vision_fp64:
+        # Only the ViT changes precision. write() serializes F32 tensors
+        # before the first text layer consumes the merged and DeepStack rows.
+        model.double()
+        pixels = pixels.double()
+    merged, deep = model(pixels, batch.image_grid_thw)
     print({"vision_s": time.perf_counter() - start})
     write(out, "vision.merged", merged)
     for i, value in enumerate(deep):

@@ -154,6 +154,8 @@ class ComparisonTest(unittest.TestCase):
             writer.write()
             case = dict(variant="ref2va", format="bf16")
             exercise.check_bundle(path, case)
+            with self.assertRaisesRegex(ValueError, "sensitivity"):
+                exercise.check_bundle(path, {**case, "vision_fp64": True})
             for wrong in (dict(variant="fl2va"), dict(format="q8_0"), dict(format="source")):
                 with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "minimax_h3"):
                     exercise.check_bundle(path, {**case, **wrong})

@@ -173,3 +173,26 @@ done
 有参考条件时，视频和音频潜变量在各自流的开头保留冻结的参考行。`measurements` 会按输出时长和尺寸计算实际生成的行数。若流中包含冻结行，除完整张量外，还会按同一阈值比较尾部的生成行，结果写入该步的 `generated` 字段。两项均须通过。
 
 `--source <原始参数参考目录>` 单列存储精度造成的差异。两组参考的 token ID 和模态标签须相同。位置与生成部分的初始噪声须满足上表误差限。冻结的参考行可以包含不同精度 VAE 的编码结果。带参考条件的流分别对完整张量、冻结的参考部分（`conditioning`）和生成部分（`generated`）验收，防止较长的一侧掩盖另一侧的偏差。`storage_delta` 也分区记录参考权重与源参数的差异。浮点存储误差不参与同权重实现误差判定。RGB8、H.264、AAC、FP16 后验和量化均有舍入或损失。不要求文件、浮点量或媒体逐位相等。
+
+### 视觉编码的舍入敏感性
+
+用同一份权重和参考媒体，把视觉编码器及其输入改用 FP64，视觉输出回到 FP32 后继续运行原来的文本编码、联合去噪和两个 VAE。分别写入独立目录。`exercise` 会拒绝把 `--vision-fp64` 的结果用作正常验收基准。
+
+```sh
+for precision in fp32 fp64; do
+  set -- --variant ref2va --reference mixed --frames 39 --height 64 --width 32
+  if [ "$precision" = fp64 ]; then set -- "$@" --vision-fp64; fi
+  ref joint "$@" --steps 3 --end-to-end --out "$OUT/mixed-$precision"
+done
+"$PY" - "$OUT" <<'PY'
+from pathlib import Path
+import sys
+from tools.oracle.minimax_h3.compare import measurements, reference
+
+root = Path(sys.argv[1])
+keys = ["vision.merged", "text.50", "refined", "latents.video.0", "latents.video.1", "latents.audio.1"]
+control = {key: reference(root / "mixed-fp64", key) for key in keys}
+for key, scores in measurements(control, root / "mixed-fp32", frames=39, height=64).items():
+    print(key, scores.get("generated", scores)["rel_rmse"])
+PY
+```

@@ -210,7 +210,9 @@ def complete(checkpoint, args):
     mixed = args.reference == "mixed"
     images = 2 if args.reference == "both" else int(args.reference in ("image", "first", "last"))
     if images or mixed:
-        conditioning.vision(checkpoint, args.out, config.vision_config, images, mixed)
+        conditioning.vision(
+            checkpoint, args.out, config.vision_config, images, mixed, vision_fp64=args.vision_fp64
+        )
     conditioning.text(checkpoint, args.out, config, "A cat", 0, 50, images, mixed)
     encoded = time.perf_counter()
     run(checkpoint, args)
@@ -227,6 +229,8 @@ def complete(checkpoint, args):
         k: getattr(args, k)
         for k in ("variant", "format", "reference", "frames", "width", "height", "steps", "seed")
     }
+    if args.vision_fp64:
+        case["vision_fp64"] = True
     (args.out / "case.json").write_text(json.dumps(case, indent=2) + "\n")
     (args.out / "timing.json").write_text(json.dumps(timings, indent=2) + "\n")
     print(timings)
@@ -248,7 +252,14 @@ def main():
     parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--end-to-end", action="store_true", help="include the conditioner and both VAEs")
+    parser.add_argument(
+        "--vision-fp64",
+        action="store_true",
+        help="sensitivity experiment only, run the vision encoder in FP64",
+    )
     args = parser.parse_args()
+    if args.vision_fp64 and not (args.end_to_end and args.reference):
+        parser.error("--vision-fp64 needs --end-to-end and a visual --reference")
     if args.end_to_end and (args.prefix or args.text):
         parser.error("--end-to-end computes its own conditioning and runs all blocks")
     if args.steps < 2 or args.frames < 22 or (args.frames - 5) % 17:

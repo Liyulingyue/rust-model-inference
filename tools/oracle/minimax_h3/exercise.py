@@ -20,6 +20,8 @@ from .compare import NAMES, check_mp4, measurements, records
 
 def check_bundle(path, case):
     """Keep the measurement labels tied to the split actually passed to Rust."""
+    if case.get("vision_fp64"):
+        raise ValueError("a vision sensitivity control cannot be used as the FP32 oracle")
     fields = gguf.GGUFReader(path).fields
     expected = {
         "general.architecture": "minimax_h3",
