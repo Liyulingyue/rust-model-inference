@@ -8,6 +8,9 @@ from pathlib import Path
 
 import numpy as np
 
+RGB_RMSE = 0.02
+PCM_REL_RMSE = 0.03
+
 NAMES = {
     "h3.ids": "ids",
     "h3.text": "text.50",
@@ -132,9 +135,9 @@ def compare(key, actual, reference):
     relative = float(np.linalg.norm(diff) / max(norm, 1e-12))
     peak = float(np.max(np.abs(diff)))
     if key == "pixels":
-        ok = rmse <= 0.02
+        ok = rmse <= RGB_RMSE
     elif key == "pcm":
-        ok = relative <= 0.03
+        ok = relative <= PCM_REL_RMSE
     elif key == "positions":
         ok = peak <= 2e-4
     else:
@@ -216,7 +219,23 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
 
     def stream(key, actual, expected):
         score = compare(key, actual, expected)
-        if key.startswith(("initial.", "latents.")):
+        # A long clip or a loud channel can conceal a localized regression.
+        # Keep compression errors outside these pre-encoding checks.
+        if key == "pixels":
+            if actual.size != frames * height * width * 3:
+                raise ValueError("unexpected RGB frame count or dimensions")
+            diff = np.subtract(actual, expected, dtype=np.float64).reshape(frames, -1)
+            errors = np.sqrt(np.einsum("ij,ij->i", diff, diff) / diff.shape[1])
+            score["worst_frame"] = int(errors.argmax())
+            score["max_frame_rmse"] = float(errors.max())
+            score["ok"] = score["ok"] and score["max_frame_rmse"] <= RGB_RMSE
+        elif key == "pcm":
+            if actual.size % 2:
+                raise ValueError("incomplete stereo PCM pair")
+            channels = [compare(key, actual[i::2], expected[i::2]) for i in range(2)]
+            score["channel_rel_rmse"] = [ch["rel_rmse"] for ch in channels]
+            score["ok"] = score["ok"] and all(ch["ok"] for ch in channels)
+        elif key.startswith(("initial.", "latents.")):
             size = video_size if key.split(".")[1] == "video" else audio_size
             if not 0 < size <= expected.size:
                 raise ValueError(f"{key} does not contain the full generated sequence")

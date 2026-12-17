@@ -56,6 +56,29 @@ class ComparisonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "storage"):
             measurements(x, x.copy(), Path("source"))
 
+    def test_one_bad_frame_cannot_hide_in_a_long_clip(self):
+        expected = np.full(32 * 32 * 3 * 124, 0.5, dtype="<f4")
+        actual = expected.copy()
+        actual.reshape(124, -1)[73] += 0.1
+        self.assertTrue(compare("pixels", actual, expected)["ok"])
+        score = measurements({"pixels": actual}, {"pixels": expected}, frames=124)["pixels"]
+        self.assertFalse(score["ok"])
+        self.assertEqual(score["worst_frame"], 73)
+        self.assertAlmostEqual(score["max_frame_rmse"], 0.1, places=6)
+        with self.assertRaisesRegex(ValueError, "frame"):
+            measurements({"pixels": actual}, {"pixels": expected}, frames=22)
+
+    def test_stereo_checks_include_the_quieter_channel(self):
+        expected = np.tile(np.array([0.8, -0.01], dtype="<f4"), 800)
+        actual = expected.copy()
+        actual[1::2] *= 0.5
+        self.assertTrue(compare("pcm", actual, expected)["ok"])
+        score = measurements({"pcm": actual}, {"pcm": expected})["pcm"]
+        self.assertFalse(score["ok"])
+        np.testing.assert_allclose(score["channel_rel_rmse"], [0.0, 0.5], atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "stereo"):
+            measurements({"pcm": actual[:-1]}, {"pcm": expected[:-1]})
+
     def test_storage_loss_is_reported_separately(self):
         with tempfile.TemporaryDirectory() as directory:
             oracle = Path(directory)
