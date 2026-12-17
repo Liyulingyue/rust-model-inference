@@ -62,6 +62,13 @@ fn dimensions(w: usize, h: usize, short: usize, cap: bool) -> Result<(usize, usi
     Ok((aligned(w as f64 * scale), aligned(h as f64 * scale)))
 }
 
+// Audio is trimmed at its native sample rate before resampling. Torchaudio
+// rounds fractional output lengths up, so a second floor would discard a
+// stereo pair for some frame counts and sample rates.
+fn reference_samples(frames: usize) -> usize {
+    (frames * 32_000).div_ceil(24)
+}
+
 impl Options {
     pub fn validate(&self) -> Result<(), String> {
         let valid_size = match (self.width, self.height) {
@@ -151,7 +158,7 @@ impl Options {
                 return Err(format!("incompatible media for H3 reference {index}"));
             }
             if r.kind == Kind::Audio {
-                audio_samples += (r.pcm.len() / 2).min(target * 32_000 / 24);
+                audio_samples += (r.pcm.len() / 2).min(reference_samples(target));
             }
             if let Some(frames) = &r.frames {
                 let grid = frames.grid()?;
@@ -290,7 +297,7 @@ pub(super) fn resize(
 fn normalize(refs: &mut [Reference], canvas: (usize, usize), opts: &Options) -> Result<(), String> {
     let n = opts.aligned_frames();
     for (index, r) in refs.iter_mut().enumerate() {
-        r.pcm.truncate((n * 32000 / 24) * 2);
+        r.pcm.truncate(reference_samples(n) * 2);
         if let Some(frames) = &mut r.frames {
             let grid = frames.grid()?;
             if r.kind == Kind::Video {
@@ -427,5 +434,32 @@ impl Engine {
         let video = video::decode(&g, &z, grid)?;
         let pcm = audio::decode(&g, &a)?;
         Ok(Output { video, pcm })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_preserves_last_resampled_stereo_pair() {
+        let opts = Options {
+            frames: 22,
+            ..Options::default()
+        };
+        // Run torchaudio.transforms.Resample(rate, 32000) on a constant
+        // stereo input cut to 22/24 s. The last sample lies in the filter tail.
+        for (rate, samples, last) in [(44_100, 40_425, 0.23433925), (48_000, 44_000, 0.25012726)] {
+            let mut track = Reference {
+                kind: Kind::Audio,
+                frames: None,
+                pcm: audio::resample_reference(vec![0.5; 2 * samples], rate),
+            };
+            normalize(std::slice::from_mut(&mut track), (32, 32), &opts).unwrap();
+            assert_eq!(track.pcm.len(), 2 * 29_334);
+            for &value in track.pcm.last_chunk::<2>().unwrap() {
+                assert!((value - last).abs() < 2e-5, "{rate} Hz: {value}");
+            }
+        }
     }
 }
