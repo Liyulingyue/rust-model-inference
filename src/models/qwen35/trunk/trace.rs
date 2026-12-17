@@ -15,6 +15,18 @@
 //! checkpoint writes one record per `(name, layer, step)` instead, so a wrong
 //! number is attributable.
 
+/// Trunk checkpoints are token-major. When tracing only the outer model,
+/// preserve its normal batch sizes (and therefore the same reductions).
+#[cfg(feature = "parity-trace")]
+pub(crate) fn token_major() -> bool {
+    std::env::var_os("RMI_PARITY_TRACE").is_some()
+        && std::env::var("RMI_PARITY_FILTER").map_or(true, |names| {
+            names.split(',').any(|name| {
+                !name.contains('.') || name.starts_with("loop.") || name.starts_with("edge0.")
+            })
+        })
+}
+
 /// Emit one checkpoint. A no-op unless the crate is built with the
 /// `parity-trace` feature and `RMI_PARITY_TRACE` is set.
 pub(crate) fn checkpoint(

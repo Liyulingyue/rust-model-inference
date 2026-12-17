@@ -9796,6 +9796,7 @@ impl<'a> Qwen3Ops<'a> {
         rope_dim: usize,
         eps: f32,
         rows: usize,
+        half_kv: bool,
     ) -> Result<(), VulkanError> {
         if layer >= layer_count
             || rows == 0
@@ -9819,9 +9820,15 @@ impl<'a> Qwen3Ops<'a> {
         let kv_count = kv_heads
             .checked_mul(head_dim)
             .ok_or(VulkanError::OutOfMemory)?;
+        if half_kv && !head_dim.is_multiple_of(2) {
+            return Err(VulkanError::UnsupportedShape(
+                "F16 KV requires pairs".into(),
+            ));
+        }
+        let kv_words = if half_kv { kv_count / 2 } else { kv_count };
         let cache_count = layer_count
             .checked_mul(capacity)
-            .and_then(|count| count.checked_mul(kv_count))
+            .and_then(|count| count.checked_mul(kv_words))
             .ok_or(VulkanError::OutOfMemory)?;
         let delta_count = layer_count
             .checked_mul(rows)
@@ -9873,6 +9880,7 @@ impl<'a> Qwen3Ops<'a> {
             pack_u16_pair(head_dim, rope_dim, "Qwen3.5 dense dimensions")?,
             eps.to_bits(),
             u32::from(crate::ops::scalar_mode()),
+            u32::from(half_kv),
         ];
         let group_count = q_heads.max(kv_heads);
         if group_count > self.context.limits.max_compute_work_group_count[0] as usize
@@ -9913,6 +9921,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_heads: usize,
         head_dim: usize,
         rows: usize,
+        half_kv: bool,
     ) -> Result<(), VulkanError> {
         let sequence_length = base_position
             .checked_add(rows)
@@ -9933,9 +9942,15 @@ impl<'a> Qwen3Ops<'a> {
         let kv_count = kv_heads
             .checked_mul(head_dim)
             .ok_or(VulkanError::OutOfMemory)?;
+        if half_kv && !head_dim.is_multiple_of(2) {
+            return Err(VulkanError::UnsupportedShape(
+                "F16 KV requires pairs".into(),
+            ));
+        }
+        let kv_words = if half_kv { kv_count / 2 } else { kv_count };
         let cache_count = layer_count
             .checked_mul(capacity)
-            .and_then(|count| count.checked_mul(kv_count))
+            .and_then(|count| count.checked_mul(kv_words))
             .ok_or(VulkanError::OutOfMemory)?;
         let elements = q_count.checked_mul(rows).ok_or(VulkanError::OutOfMemory)?;
         let q_word = self.f32_word(q, elements, "Qwen3.5 attention Q")?;
@@ -9946,7 +9961,7 @@ impl<'a> Qwen3Ops<'a> {
         if sequence_length > QWEN35_SHARED_SCORES {
             require_qwen35_attention(self.context, sequence_length, head_dim)?;
             let layer_offset = as_u32(
-                product("Qwen3.5 KV layer offset", &[layer, capacity, kv_count])?,
+                product("Qwen3.5 KV layer offset", &[layer, capacity, kv_words])?,
                 "Qwen3.5 KV layer offset",
             )?;
             let push = [
@@ -9968,9 +9983,9 @@ impl<'a> Qwen3Ops<'a> {
                 0, // full attention window
                 1, // unused spatial grid width
                 gate_word,
-                // The token-distance band. The gated wide kernel reads it at
-                // word 14, and Qwen3.5's attention is causal without one.
-                0,
+                u32::from(half_kv),
+                0, // reserved
+                0, // attention_online.glsl has band at byte offset 64
             ];
             let grid = row_dispatch(rows.div_ceil(8), q_heads, &self.context.limits)?;
             self.record_linear_dispatch(
@@ -10010,6 +10025,7 @@ impl<'a> Qwen3Ops<'a> {
             } else {
                 0
             },
+            u32::from(half_kv),
         ];
         if q_heads > self.context.limits.max_compute_work_group_count[0] as usize
             || rows > self.context.limits.max_compute_work_group_count[1] as usize
@@ -17002,6 +17018,7 @@ mod tests {
             KV_HEADS,
             DIM,
             ROWS,
+            false,
         )
         .unwrap();
         commands.submit_and_wait().unwrap();

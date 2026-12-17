@@ -116,10 +116,11 @@ pub(crate) fn commit_shadow_state_chunk(
         .checked_mul(capacity)
         .and_then(|count| count.checked_mul(kv_stride))
         .ok_or_else(|| "Qwen3.5 KV cache length overflow".to_string())?;
-    let KvCache::F32(cache) = kv_cache else {
-        return Err("Qwen3.5 Vulkan requires an F32 CPU shadow KV cache".into());
+    let sizes = match kv_cache {
+        KvCache::F32(c) => (c.k.len(), c.v.len()),
+        KvCache::F16(c) => (c.k.len(), c.v.len()),
     };
-    if cache.k.len() != cache_len || cache.v.len() != cache_len {
+    if sizes != (cache_len, cache_len) {
         return Err("Invalid Qwen3.5 CPU shadow KV cache length".into());
     }
 
@@ -155,9 +156,31 @@ pub(crate) fn commit_shadow_state_chunk(
     {
         return Err("Qwen3.5 Vulkan chunk contains non-finite shadow state".into());
     }
+    if matches!(kv_cache, KvCache::F16(_))
+        && k_delta
+            .iter()
+            .chain(v_delta)
+            .any(|&value| crate::ops::f32_to_f16(value) & 0x7c00 == 0x7c00)
+    {
+        return Err("Qwen3.5 Vulkan chunk exceeds F16 KV range".into());
+    }
     for layer in 0..layer_count {
         let source = layer * rows * kv_stride;
         let target = (layer * capacity + position) * kv_stride;
+        if let KvCache::F16(cache) = kv_cache {
+            for row in 0..rows {
+                for d in 0..kv_stride {
+                    let i = row * kv_stride + d;
+                    cache.k[target + i] = crate::ops::f32_to_f16(k_delta[source + i]);
+                    cache.v[(layer * kv_stride + d) * capacity + position + row] =
+                        crate::ops::f32_to_f16(v_delta[source + i]);
+                }
+            }
+            continue;
+        }
+        let KvCache::F32(cache) = kv_cache else {
+            unreachable!()
+        };
         cache.k[target..target + rows * kv_stride]
             .copy_from_slice(&k_delta[source..source + rows * kv_stride]);
         for row in 0..rows {
@@ -318,6 +341,7 @@ struct Qwen35ArenaLayout {
     q8k: ArenaRegion,
     q8k_scales: ArenaRegion,
     dense_layers: usize,
+    half_kv: bool,
     kv_k: ArenaRegion,
     kv_v: ArenaRegion,
     kv_delta_k: ArenaRegion,
@@ -353,6 +377,29 @@ impl Qwen35ArenaLayout {
         head_ffn: usize,
         row_logits: usize,
         recurrent_capture: bool,
+    ) -> Result<Self, VulkanError> {
+        Self::layout_with_kv(
+            config,
+            capacity,
+            rows,
+            streams,
+            head_ffn,
+            row_logits,
+            recurrent_capture,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with_kv(
+        config: &Qwen35Config,
+        capacity: usize,
+        rows: usize,
+        streams: usize,
+        head_ffn: usize,
+        row_logits: usize,
+        recurrent_capture: bool,
+        half_kv: bool,
     ) -> Result<Self, VulkanError> {
         let layer_count = config.n_layer_impl();
         let head_dim = config.n_embd_head();
@@ -570,6 +617,14 @@ impl Qwen35ArenaLayout {
             &mut cursor,
             qwen35_product("Q8K scales", &[rows, quant_len.div_ceil(256)])?,
         )?;
+        // Persistent K and V are packed pairs. Transaction deltas stay
+        // expanded, rounded once by the same shader that writes the cache.
+        if half_kv && !head_dim.is_multiple_of(2) {
+            return Err(VulkanError::UnsupportedShape(
+                "F16 KV requires an even head width".into(),
+            ));
+        }
+        let kv_cache = if half_kv { kv_cache / 2 } else { kv_cache };
         let kv_k = qwen35_f32_region(&mut cursor, kv_cache)?;
         let kv_v = qwen35_f32_region(&mut cursor, kv_cache)?;
         let kv_delta_k = qwen35_f32_region(&mut cursor, kv_delta)?;
@@ -645,6 +700,7 @@ impl Qwen35ArenaLayout {
             q8k,
             q8k_scales,
             dense_layers,
+            half_kv,
             kv_k,
             kv_v,
             kv_delta_k,
@@ -1015,6 +1071,29 @@ impl Qwen35VulkanSession {
         row_logits: usize,
         recurrent_capture: bool,
     ) -> Result<Option<Self>, VulkanError> {
+        Self::try_new_with_kv(
+            model,
+            capacity,
+            max_rows,
+            context,
+            routing,
+            row_logits,
+            recurrent_capture,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_kv(
+        model: &Qwen35Model<'_>,
+        capacity: usize,
+        max_rows: usize,
+        context: &'static VulkanContext,
+        routing: Option<crate::models::sensenova_loop::StreamRouting<'_, '_>>,
+        row_logits: usize,
+        recurrent_capture: bool,
+        half_kv: bool,
+    ) -> Result<Option<Self>, VulkanError> {
         let plan = routing
             .as_ref()
             .map_or_else(|| (0..model.layers.len()).collect(), |r| r.plan.to_vec());
@@ -1066,7 +1145,7 @@ impl Qwen35VulkanSession {
             .and_then(|mtp| mtp.layer.ffn_gate.as_ref())
             .map_or(config.n_ff, |weight| weight.n_out);
         let row_logits = row_logits.max(if config.n_nextn > 0 { max_rows } else { 0 });
-        let layout = Qwen35ArenaLayout::new_rows_with_streams(
+        let layout = Qwen35ArenaLayout::layout_with_kv(
             &config,
             capacity,
             max_rows,
@@ -1074,6 +1153,7 @@ impl Qwen35VulkanSession {
             head_ffn,
             row_logits,
             recurrent_capture,
+            half_kv,
         )?;
         let descriptor_capacity = model.layers.iter().try_fold(3usize, |count, layer| {
             let experts = layer
@@ -2024,6 +2104,11 @@ impl Qwen35VulkanSession {
         let cache_offset =
             qwen35_product("KV slot offset", &[cache_slot, self.capacity, kv_row_bytes])?;
         let delta_offset = qwen35_product("KV delta offset", &[logical_layer, rows, kv_row_bytes])?;
+        let cache_offset = if self.layout.half_kv {
+            cache_offset / 2
+        } else {
+            cache_offset
+        };
         let k = self.layout.kv_k.shifted(cache_offset);
         let v = self.layout.kv_v.shifted(cache_offset);
         self.ops.record_qwen35_dense_prepare(
@@ -2049,6 +2134,7 @@ impl Qwen35VulkanSession {
             c.rope_dimension_count,
             c.norm_eps,
             rows,
+            self.layout.half_kv,
         )?;
         self.ops.record_qwen35_attention(
             commands,
@@ -2065,6 +2151,7 @@ impl Qwen35VulkanSession {
             c.n_head_kv,
             dim,
             rows,
+            self.layout.half_kv,
         )
     }
 
@@ -2277,7 +2364,7 @@ impl Qwen35VulkanSession {
                     #[cfg(feature = "parity-trace")]
                     if self.mhc.is_none()
                         && rows == 1
-                        && std::env::var_os("RMI_PARITY_TRACE").is_some()
+                        && crate::models::qwen35::trunk::trace::token_major()
                     {
                         for (name, region, count) in [
                             ("q_conv_predelta", self.layout.q, key_dim),
@@ -2343,7 +2430,8 @@ impl Qwen35VulkanSession {
                 config.n_embd,
             )?;
             #[cfg(feature = "parity-trace")]
-            if self.mhc.is_none() && rows == 1 && std::env::var_os("RMI_PARITY_TRACE").is_some() {
+            if self.mhc.is_none() && rows == 1 && crate::models::qwen35::trunk::trace::token_major()
+            {
                 for (name, region) in [
                     ("attn_residual", self.layout.x),
                     ("attn_post_norm", self.layout.normed),
@@ -2452,7 +2540,7 @@ impl Qwen35VulkanSession {
                 }
             }
             #[cfg(feature = "parity-trace")]
-            if self.mhc.is_none() && std::env::var_os("RMI_PARITY_TRACE").is_some() {
+            if self.mhc.is_none() && crate::models::qwen35::trunk::trace::token_major() {
                 if rows != 1 {
                     return Err(VulkanError::UnsupportedShape(
                         "Vulkan parity tracing requires single-token chunks".into(),
@@ -3643,6 +3731,34 @@ mod tests {
     }
 
     #[test]
+    fn half_shadow_checks_range_before_writing_any_row() {
+        let mut cache = KvCache::new_f16(1, 3, 2);
+        let mut conv = vec![vec![1.0]];
+        let mut ssm = vec![vec![2.0]];
+        assert!(super::commit_shadow_state_chunk(
+            &mut cache,
+            &mut conv,
+            &mut ssm,
+            1,
+            2,
+            3,
+            2,
+            &[4.; 4],
+            &[1., 2., 3., 70000.],
+            &[5.],
+            &[6.],
+        )
+        .is_err());
+        let KvCache::F16(half) = cache else {
+            unreachable!()
+        };
+        assert_eq!(half.k, [0; 6]);
+        assert_eq!(half.v, [0; 6]);
+        assert_eq!(conv, [vec![1.]]);
+        assert_eq!(ssm, [vec![2.]]);
+    }
+
+    #[test]
     fn commit_shadow_state_chunk_is_atomic_and_transposes_values() {
         let mut cache = KvCache::new_f32(2, 5, 2);
         let mut conv = vec![vec![1.0, 2.0]; 2];
@@ -3763,6 +3879,7 @@ mod tests {
                     4,
                     0.0,
                     1,
+                    false,
                 )
                 .unwrap();
             commands.submit_and_wait().unwrap();
@@ -4619,6 +4736,21 @@ mod tests {
             moe: None,
             qwen4: None,
         }
+    }
+
+    #[test]
+    fn half_storage_only_packs_the_dense_cache() {
+        let mut c = layout_config();
+        c.n_nextn = 0;
+        let layout =
+            |half| Qwen35ArenaLayout::layout_with_kv(&c, 7, 2, 1, 0, 0, false, half).unwrap();
+        let (a, b) = (layout(true), layout(false));
+        assert_eq!(a.kv_k.size * 2, b.kv_k.size);
+        assert_eq!(a.kv_v.size * 2, b.kv_v.size);
+        assert_eq!(a.kv_delta_k.size, b.kv_delta_k.size);
+        assert_eq!(a.kv_delta_v.size, b.kv_delta_v.size);
+        assert_eq!(a.conv_state.size, b.conv_state.size);
+        assert_eq!(a.ssm_state.size, b.ssm_state.size);
     }
 
     #[test]
