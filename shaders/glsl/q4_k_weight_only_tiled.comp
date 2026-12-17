@@ -27,6 +27,8 @@ uint weight_word(uint slot, uint word) {
 const uint TOKENS = 16u;
 const uint COLS = 64u;
 const uint CHUNK = 32u;
+const uint BLOCK_ELEMENTS = 256u;
+const uint BLOCK_WORDS = 36u;
 shared vec4 activations[TOKENS * 8];
 shared vec4 weights[COLS * 8];
 
@@ -60,8 +62,8 @@ void main() {
 
         // Each 144-byte block contains two half scales, three packed words
         // of six-bit scales/minima and four pairs of nibble groups.
-        uint base = (col * pc.blocks_per_row + start / 256u) * 36u;
-        uint group = (start / CHUNK) % 8u;
+        uint base = (col * pc.blocks_per_row + start / BLOCK_ELEMENTS) * BLOCK_WORDS;
+        uint group = (start / CHUNK) % (BLOCK_ELEMENTS / CHUNK);
         vec2 dm = unpackHalf2x16(weight_word(slot, base));
         uint shift = (group % 4u) * 8u;
         uint scale = (weight_word(slot, base + 1u) >> shift) & 255u;

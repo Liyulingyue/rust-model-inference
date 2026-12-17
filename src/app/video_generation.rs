@@ -10,6 +10,19 @@ use crate::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+// CLI and HTTP each load the engine once, even when serving multiple requests.
+pub(super) fn load_engine(
+    kind: Kind,
+    cli: &CliOptions,
+    source: Arc<dyn TensorSource>,
+    threads: usize,
+) -> Result<Engine, String> {
+    if let Some(message) = kind.compute_notice(cli.compute_policy()) {
+        eprintln!("{message}");
+    }
+    Engine::load(kind, source, threads)
+}
+
 pub(super) fn options(kind: Kind, cli: &CliOptions, server: bool) -> Result<Options, String> {
     for flag in &cli.supplied_flags {
         let supported = matches!(
@@ -104,7 +117,7 @@ pub fn run_cli(
     // and DreamX video paths apply).
     crate::models::diffusion::dreamx::media::require_ffmpeg()?;
     let _scope = cli.compute_policy().configure_cli()?;
-    let video = Engine::load(kind, source, threads)?.generate(
+    let video = load_engine(kind, cli, source, threads)?.generate(
         prompt,
         &options,
         cli.compute_policy(),

@@ -773,7 +773,21 @@ pub(crate) fn dispatch_log_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("RUST_GPU_DISPATCH_TRACE").as_deref() == Ok("2"))
 }
 
-/// Record one bound dispatch. `pipeline` is the `OPERATOR_SHADERS` index.
+// Optional pipelines are appended at runtime in device-dependent order.
+// Reserve a log-only ID so the ordered trace can name the actual shader
+// while the aggregate counters keep indexing the logical operator.
+#[cfg(feature = "vulkan")]
+const Q4_K_TILED_TRACE_ID: usize = OPERATOR_SHADERS.len();
+
+#[cfg(feature = "vulkan")]
+fn dispatch_log_name(id: usize) -> &'static str {
+    match id {
+        Q4_K_TILED_TRACE_ID => "q4_k_weight_only_tiled",
+        _ => OPERATOR_SHADER_NAMES.get(id).copied().unwrap_or("?"),
+    }
+}
+
+/// Record one bound dispatch by operator index or log-only ID.
 #[cfg(feature = "vulkan")]
 pub(crate) fn dispatch_log_push(pipeline: usize, set: u64, grid: [u32; 3]) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -871,7 +885,7 @@ pub fn dump_dispatch_log() {
             eprintln!("  -- submit #{epoch} --");
             last_epoch = epoch;
         }
-        let name = OPERATOR_SHADER_NAMES.get(pipeline).copied().unwrap_or("?");
+        let name = dispatch_log_name(pipeline);
         eprintln!("  [{index:5}] {name:26} set={set} grid={x}x{y}x{z}");
     }
 }
@@ -6485,18 +6499,18 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
-        let shader = if pipeline == WEIGHT_ONLY_MATMUL {
+        let (shader, trace_id) = if pipeline == WEIGHT_ONLY_MATMUL {
             if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
                 dispatch = grid;
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
                     eprintln!("compute shader=q4_k_weight_only_tiled grid={grid:?}");
                 }
-                index
+                (index, Q4_K_TILED_TRACE_ID)
             } else {
-                self.weight_only_pipeline
+                (self.weight_only_pipeline, pipeline)
             }
         } else {
-            pipeline
+            (pipeline, pipeline)
         };
         unsafe {
             commands.bind(
@@ -6512,7 +6526,7 @@ impl<'a> Qwen3Ops<'a> {
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
-                dispatch_log_push(pipeline, bindings.descriptor_set_handle(), dispatch);
+                dispatch_log_push(trace_id, bindings.descriptor_set_handle(), dispatch);
             }
         }
         if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -6531,6 +6545,9 @@ impl<'a> Qwen3Ops<'a> {
         if self.weight_only_pipeline != WEIGHT_ONLY_MATMUL
             || bindings.weight_formats[0] != Some(GpuWeightFormat::Q4_K)
             || push.len() != 26
+            // The tiled decoder assumes the GGUF Q4_K block layout.
+            || push[1] != 144
+            || push[17] != 256
             || push[22] != 0
             || (push[21] as usize) < Q4_K_TILE_TOKENS
         {
@@ -19504,7 +19521,21 @@ mod tests {
         let sizes = shader_constants(source);
         assert_eq!(sizes["TOKENS"], super::Q4_K_TILE_TOKENS);
         assert_eq!(sizes["COLS"], super::Q4_K_TILE_COLS);
+        let (elements, bytes, _) = super::GpuWeightFormat::Q4_K.layout();
+        assert_eq!(sizes["BLOCK_ELEMENTS"], elements);
+        assert_eq!(sizes["BLOCK_WORDS"] * 4, bytes);
+        assert_eq!(sizes["CHUNK"] * 8, elements);
         assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
+    }
+
+    #[test]
+    fn ordered_trace_distinguishes_tiled_weight_only_from_the_logical_operator() {
+        use super::*;
+        assert_eq!(dispatch_log_name(WEIGHT_ONLY_MATMUL), "weight_only_matmul");
+        assert_eq!(
+            dispatch_log_name(Q4_K_TILED_TRACE_ID),
+            "q4_k_weight_only_tiled"
+        );
     }
 
     #[test]
@@ -19538,6 +19569,9 @@ mod tests {
         });
         let specs = [0, 1, 2].map(|i| (weights[i].as_slice(), spec, width, cols[i]));
         let mut outputs = cols.map(|n| vec![f32::NAN; tokens * n]);
+        if dispatch_log_enabled() {
+            dispatch_log_reset();
+        }
         gpu.matmul_rows_group(
             &specs,
             &input,
@@ -19546,6 +19580,12 @@ mod tests {
             None,
         )
         .unwrap();
+        if dispatch_log_enabled() {
+            use std::sync::atomic::Ordering::Relaxed;
+            assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+            assert_eq!(DISPATCH_LOG[0].load(Relaxed), Q4_K_TILED_TRACE_ID as u64);
+            dispatch_log_reset();
+        }
         let mut decoded = vec![0.0; width];
         for (slot, n) in cols.into_iter().enumerate() {
             for (col, row) in weights[slot].chunks_exact(width / 256 * 144).enumerate() {
@@ -19568,11 +19608,18 @@ mod tests {
         }
         let bindings = *gpu.grouped_weights.values().next().unwrap();
         let mut push = [0; 26];
+        push[1] = 144;
+        push[17] = 256;
         push[11] = 129;
         push[13] = 3;
         push[21] = 33;
         let selected = |p: &[u32]| gpu.ops.tiled_weight_only_dispatch(bindings, p);
         assert_eq!(selected(&push), Some((shader, [3, 1, 9])));
+        for index in [1, 17] {
+            let mut invalid = push;
+            invalid[index] /= 2;
+            assert_eq!(selected(&invalid), None);
+        }
         push[21] = 15;
         assert_eq!(selected(&push), None);
         push[21] = 16;

@@ -37,8 +37,9 @@ pub(super) fn build(
         .map(usize::from)
         .unwrap_or(1);
     Ok(VideoBackend {
-        engine: Engine::load(
+        engine: crate::app::video_generation::load_engine(
             kind,
+            cli,
             source,
             crate::app::resolve_thread_count(cli.threads, available),
         )?,

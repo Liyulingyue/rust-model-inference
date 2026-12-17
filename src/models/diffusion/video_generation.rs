@@ -62,6 +62,17 @@ impl Kind {
         self == Self::Wan21
     }
 
+    pub(crate) fn compute_notice(self, policy: ComputePolicy) -> Option<&'static str> {
+        match (self, policy) {
+            (Self::Wan21, ComputePolicy::Vulkan) => Some(
+                "compute requested=Vulkan backend=partial arch=wan21 offload=linear,dit_attention \
+                 cpu=umt5_relative_bias_attention,rope,normalization,sampler \
+                 vae=shared_cpu_vulkan conv_check=cpu",
+            ),
+            _ => None,
+        }
+    }
+
     pub fn noise_value_count(self, source: &dyn TensorSource, options: &Options) -> usize {
         match self {
             Self::FastFrames => fastframes_l::noise_value_count(source, &options.fastframes()),
@@ -192,5 +203,22 @@ impl Engine {
             }
             _ => Err("video options do not match the loaded model".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_device_notice_is_specific_to_strict_wan() {
+        let notice = Kind::Wan21.compute_notice(ComputePolicy::Vulkan).unwrap();
+        assert!(notice.contains("backend=partial arch=wan21"));
+        assert!(notice.contains("cpu=umt5_relative_bias_attention"));
+        assert!(Kind::Wan21.compute_notice(ComputePolicy::Auto).is_none());
+        assert!(Kind::Wan21.compute_notice(ComputePolicy::Cpu).is_none());
+        assert!(Kind::FastFrames
+            .compute_notice(ComputePolicy::Vulkan)
+            .is_none());
     }
 }

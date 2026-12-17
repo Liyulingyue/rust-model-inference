@@ -136,6 +136,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unipc_reports_the_shared_solver_on_invalid_steps() {
+        let mut s = Sampler::new(Solver::UniPc, 4, 5.0).unwrap();
+        let error = s.step(&[0.0], 0, &[0.0]).unwrap_err();
+        assert!(error.starts_with("UniPC timestep mismatch"), "{error}");
+    }
+
+    #[test]
     fn released_four_step_timesteps() {
         let s = Sampler::new(Solver::UniPc, 4, 5.).unwrap();
         assert_eq!(s.timesteps(), [999, 937, 833, 624]);

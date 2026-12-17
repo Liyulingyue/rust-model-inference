@@ -156,30 +156,21 @@ impl<'a> Dit<'a> {
             if context.len() != TEXT_ROWS * TEXT_DIM {
                 return Err("Wan DiT requires a 512 by 4096 context".into());
             }
-            // Identical padded rows stay identical through all token-wise projections.
-            // Restore all 512 keys before softmax, including their learned biases.
-            let used = context
-                .chunks_exact(TEXT_DIM)
-                .rposition(|row| row.iter().any(|&x| x != 0.0))
-                .map_or(1, |i| (i + 2).min(TEXT_ROWS));
+            let used = context_projection_rows(context, TEXT_DIM);
             let [mut x] = project(&mut executor, [&self.text[0]], &context[..used * TEXT_DIM])?;
             gelu_inplace(&mut x);
             let [x] = project(&mut executor, [&self.text[1]], &x)?;
             for b in &self.blocks {
                 let [k, mut v] = project(&mut executor, [&b.cross.k, &b.cross.v], &x)?;
                 let mut k = rms_norm_rows(&k, used, &b.cross.norm_k, EPS)?;
-                for rows in [&mut k, &mut v] {
-                    let last = (used - 1) * DIM..used * DIM;
-                    rows.reserve((TEXT_ROWS - used) * DIM);
-                    for _ in used..TEXT_ROWS {
-                        rows.extend_from_within(last.clone());
-                    }
-                }
+                restore_context_rows(&mut k, DIM);
+                restore_context_rows(&mut v, DIM);
                 layers.push([k, v]);
             }
         }
-        // Only the repeated denoising projections opt into tiled F32 dots.
-        // The text embeddings and cached cross-attention K/V keep their sums.
+        // This switch affects the entire executor for the rest of its lifetime.
+        // Keep it last, after the text MLP and BOTH branches' cached K/V.
+        // Rebuilding the cache must use a fresh executor to preserve those sums.
         #[cfg(feature = "vulkan")]
         executor.enable_tiled_weight_only(tokens);
         Ok(Run {
@@ -191,6 +182,25 @@ impl<'a> Dit<'a> {
             rotation: Rotation::new(grid),
             tokens,
         })
+    }
+}
+
+fn context_projection_rows(context: &[f32], width: usize) -> usize {
+    // Keep the first zero row after the last real token (index + 2 rows).
+    // It picks up learned biases in the text MLP and K/V projections.
+    context
+        .chunks_exact(width)
+        .rposition(|row| row.iter().any(|&x| x != 0.0))
+        .map_or(1, |i| (i + 2).min(TEXT_ROWS))
+}
+
+fn restore_context_rows(rows: &mut Vec<f32>, width: usize) {
+    // Cross-attention is unmasked. Every copy participates in the softmax.
+    let used = rows.len() / width;
+    let last = rows.len() - width..rows.len();
+    rows.reserve((TEXT_ROWS - used) * width);
+    for _ in used..TEXT_ROWS {
+        rows.extend_from_within(last.clone());
     }
 }
 
@@ -564,6 +574,30 @@ impl Run<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn biased_context_projection_preserves_every_padding_row() {
+        let project_rows = |input: &[f32]| {
+            input
+                .chunks_exact(2)
+                .flat_map(|r| [2.0 * r[0] + r[1] + 3.0, r[0] - r[1] - 5.0])
+                .collect::<Vec<_>>()
+        };
+        for real in [0, 1, 17, TEXT_ROWS - 1, TEXT_ROWS] {
+            let mut context = vec![0.0; TEXT_ROWS * 2];
+            for (i, row) in context[..real * 2].chunks_exact_mut(2).enumerate() {
+                if i != 3 {
+                    // An interior zero row must not end the prompt.
+                    row.copy_from_slice(&[i as f32 + 1.0, 2.0]);
+                }
+            }
+            let used = context_projection_rows(&context, 2);
+            assert_eq!(used, (real + 1).min(TEXT_ROWS));
+            let mut projected = project_rows(&context[..used * 2]);
+            restore_context_rows(&mut projected, 2);
+            assert_eq!(projected, project_rows(&context));
+        }
+    }
+
     #[test]
     fn patch_and_head_have_distinct_channel_orders() {
         let mut mappings = Vec::new();
