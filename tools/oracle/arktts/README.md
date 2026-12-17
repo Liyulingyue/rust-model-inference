@@ -150,7 +150,7 @@ logits max_abs ≤ 5、waveform max_abs < 0.006 且 RMSE < 0.001；F16 使用
 次设备 calls、0 次主机 linear calls（卷积等非 linear host 操作仍存在）。证据由
 `tools/oracle/arktts/entries.py`、`projections.py`、`same_weight.py` 生成。
 
-完整的逐组合状态与证据路径见 [validation.md](validation.md#覆盖矩阵与改动边界)。
+完整的逐组合状态与证据路径见 [validation.md](validation.md#历史-dense-only-覆盖矩阵与改动边界)。
 导出格式集合来自共享 `quantize_gguf.BLOCK_FORMATS` 加 F32；没有为 ArkTTS 新增量化算法。
 K 格式保留不满足 256 元素块宽的主模型行和 codec 1216 宽行，不能把这些混合文件描述为全图低比特。
 Q4_1 的最终导出另外保留 codec `quantizer.post_module.*` 解码 Transformer 为 F32，
@@ -163,7 +163,7 @@ Q4_1 新资产与原始失败证据分别保存在 `multiq-reviewed/q4_1/` 和�
 27 组各 1053 个固定历史检查点、同输入 projection，以及 CLI/HTTP 普通/克隆 WAV/PCM
 全部通过。禁用 ICD 时 Q4_0 Auto 输出与 CPU 相同，严格 Vulkan 的两个入口均拒绝启动。
 远端证据已归档到 `MODEL_DIR/remote-20261111/`；详细指标、环境和 codec 哈希差异见
-[Linux 复验记录](validation.md#linux-x86_64--radv-navi31-复验2026-11-11)。
+[Linux 复验记录](validation.md#linux-x86_64--radv-navi31-复验2026-11-11历史-dense-only-基线)。
 
 ### 完整矩阵复现
 

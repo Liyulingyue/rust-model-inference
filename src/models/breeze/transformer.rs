@@ -10,9 +10,9 @@
 //! Follows the qwen3 / dots convention: no per-model `load_weight` shim —
 //! weights are constructed directly via `Weight::from_quantized(
 //! QuantizedTensor::from_bytes(...))` against the live `tensor_info`.
-//! See `docs/TODO.md` for the consolidation plan that would fold the
-//! remaining `load_weight`/`load_weight_any` variants into a single core
-//! helper.
+//! See `docs/develop/TODO.md` (TODO-131) for the consolidation plan that would
+//! fold the remaining `load_weight`/`load_weight_any` variants into a single
+//! core helper.
 use super::{bf, trace};
 use crate::core::tensor::{load_f32_tensor, TensorSource};
 use crate::ops::kernel::{QuantizedTensor, Weight};
