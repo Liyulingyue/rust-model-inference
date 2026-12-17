@@ -1002,13 +1002,35 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
 
 
-### TODO-004: Breeze Q4_0 不可用 — 走 per-tensor 混合精度路径
+### TODO-004: Breeze Q4_0 不可用 — per-tensor 混合精度已实现，剩端到端验证
+
+**状态**（2026-12-16 审阅更新）：`q4_mixed` 转换已实现并有单测覆盖；**剩的是端到端
+验证**（Rust 加载 + frames/听感实测 + README 表补行）。长期项（Q4_K / Q6_K 全替换）
+无进展，维持开放。
 
 #### TL;DR
 
 **Q4_0 单层全量化对 Breeze 不可用**（128 frames vs BF16 59 frames = 117% 偏差）。
 短期路线不是"再换一种 4-bit 格式"，而是 **per-tensor 混合精度**：embedding / lm_head / codebook 保留 BF16 或 Q8_0，
 hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全替换。
+
+#### 已实施（#69，2026-09-14，TODO 原文未记录）
+
+`tools/converter/breeze/convert_breeze.py` 的 `--quant q4_mixed`：
+`_mixed_floor_quant` 按张量定 floor——embedding / lm_head 恒为 BF16；
+text_encoder ≤2 层、depth_decoder ≤1 层、backbone_model ≤1 层保 BF16，其余
+learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`。
+转换器单测 `test_q4_mixed_keeps_floor_layers_and_quantises_the_rest`
+（floor 层 kind=30、floor 以上 kind=2、命名 `breeze-tts-2-Q4_MIXED.gguf`）已过。
+
+#### 剩余（本条现在真正的工作）
+
+1. **端到端验证**：用 q4_mixed 导出实际跑一次（Rust 加载 → frames / 听感 vs
+   BF16 59 / Q8_0 37 / Q4_0 128），把结果补进 `tools/converter/README.md` 的
+   「breeze 量化支持现状」表——该表目前**没有 q4_mixed 行**（只在文件清单一行
+   顺带提到）。q4_mixed 的全部意义就是回答「128 frames 的退化能不能被 floor
+   层救回来」，这个答案至今不存在。
+2. **长期**：Q4_K / Q6_K 全替换评估。
 
 #### 现状
 
@@ -1021,14 +1043,17 @@ hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全�
 | F32 | 29 | 13 GB | md5 与 BF16 bit-exact |
 | Q8_0 | 37 | 3.6 GB | **3.6× 加速，推荐部署** |
 | **Q4_0** | **128** | 2.1 GB | **输出退化** |
+| Q4_MIXED | **未实测** | — | 转换已实现（见上），**待跑** |
 
 #### 关联文件
 
-- `tools/converter/breeze/convert_breeze.py` — `_must_keep_source` / `_source_ggml_type`
+- `tools/converter/breeze/convert_breeze.py` — `_must_keep_source` / `_source_ggml_type` / `_mixed_floor_quant`
+- `tools/converter/breeze/test_convert_breeze.py` — q4_mixed 单测
 - `src/ops/kernel/quantized_tensor.rs:275-...` — `QuantizedTensor::from_bytes`
 - `models/Breeze-TTS-2-gguf/breeze-tts-2-Q4_0.wav` — 当前 Q4_0 输出（退化证据）
 
-详见原 `docs/TODO.md` §TODO-004 完整分析（256 行），含 per-tensor 风险表、推荐方案、实施步骤。
+（原 256 行完整分析随 `docs/TODO.md` 归档移除，需要时从 git 历史找
+`docs/TODO.md` 的 TODO-004 段。）
 
 ---
 
