@@ -602,10 +602,14 @@ fn check_conditioner(mixed: bool) {
         &std::fs::read_to_string(std::env::var("H3_TOKENIZER").unwrap()).unwrap(),
     )
     .unwrap();
+    // Use the normalized picture from the oracle. A rectangular reference
+    // changes the token count and the M-RoPE offset after vision_end.
+    let dir = std::path::PathBuf::from(std::env::var("H3_FIXTURES").unwrap());
+    let image = image::open(dir.join("reference.png")).unwrap().to_rgb8();
     let frame = Frames {
-        height: 32,
-        width: 32,
-        rgb: [56, 103, 187].repeat(32 * 32),
+        height: image.height() as usize,
+        width: image.width() as usize,
+        rgb: image.into_raw(),
     };
     let reference = Reference {
         kind: Kind::Image,
@@ -631,8 +635,9 @@ fn check_conditioner(mixed: bool) {
         });
     }
     refs.push(reference);
-    let p = conditioning::present(&v, &t, &refs, "A cat").unwrap();
     let expected = presentation();
+    let prompt = expected["prompt"].as_str().unwrap();
+    let p = conditioning::present(&v, &t, &refs, prompt).unwrap();
     assert_eq!(expected["ids"], serde_json::json!(p.ids));
     assert_eq!(expected["tags"], serde_json::json!(p.tags));
     let axes: Vec<_> = (0..3)

@@ -88,7 +88,8 @@ def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, re
     # A deterministic RGB pattern. No resizing is needed at this resolution.
     image = (torch.arange(256 * 256 * 3) % 251).view(256, 256, 3).to(torch.uint8)
     if mixed:
-        _, (features, _, _, _) = mixed_inputs(checkpoint)
+        refs, (features, _, _, _) = mixed_inputs(checkpoint)
+        refs[-1].image.save(out / "reference.png")
         # Concatenate in presentation order. Vision attention is segmented
         # at each temporal patch and cannot cross a reference boundary.
         batch = SimpleNamespace(
@@ -112,7 +113,10 @@ def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, re
             rgb = np.stack((x * 3, y * 5, (x // 5 + y // 7) % 2 * 255), axis=-1)
             original = Image.fromarray(rgb.astype(np.uint8))
             original.save(out / "source.png")
-            pictures[0] = original.resize((32, 32), Image.Resampling.LANCZOS)
+            # The FL2VA keyframe fills the 32x32 target. Ref2VA aligns
+            # each axis independently after scaling the short edge to 32.
+            size = (64, 32) if checkpoint.variant == "ref2va" else (32, 32)
+            pictures[0] = original.resize(size, Image.Resampling.LANCZOS)
         pictures[0].save(out / "reference.png")
         if images == 2:
             pictures.append(Image.new("RGB", (32, 32), (213, 137, 62)))
@@ -124,7 +128,8 @@ def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, re
         processor = Qwen2VLImageProcessor.from_pretrained(checkpoint.root / "FL2VA/processor")
         batch = processor(images=[image.numpy()], return_tensors="pt")
     if not mixed:
-        assert batch.image_grid_thw.tolist() == [[1, 16, 16]] * max(1, images)
+        expected = [1, 12, 24] if resize_test and checkpoint.variant == "ref2va" else [1, 16, 16]
+        assert batch.image_grid_thw.tolist() == [expected] * max(1, images)
     write(out, "vision.input", batch.pixel_values)
     start = time.perf_counter()
     pixels = batch.pixel_values
@@ -162,18 +167,22 @@ def text(checkpoint, out, config, prompt, start, stop, images=0, mixed=False):
         from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3Ref2VATextEncoderStep
         from diffusers.modular_pipelines.minimax_h3.references import MiniMaxH3ImageReference
         from PIL import Image
+        from transformers import Qwen2VLImageProcessorFast
 
         refs = [
             MiniMaxH3ImageReference(image=Image.open(out / name).convert("RGB"))
             for name in ("reference.png", "last.png")[:images]
         ]
-        ids, tags = MiniMaxH3Ref2VATextEncoderStep._build_presentation(
-            tokenizer, prompt, refs, [64] * images, [], []
+        processor = Qwen2VLImageProcessorFast.from_pretrained(checkpoint.root / "FL2VA/processor")
+        encoder = MiniMaxH3Ref2VATextEncoderStep()
+        features, sizes, counts, stamps = encoder._gather_vision_features(
+            SimpleNamespace(image_processor=processor), refs, 24
         )
+        ids, tags = encoder._build_presentation(tokenizer, prompt, refs, sizes, counts, stamps)
         pos, _ = Qwen3VLModel.get_rope_index(
             SimpleNamespace(config=config),
             torch.tensor([ids]),
-            image_grid_thw=torch.tensor([[1, 16, 16]] * images),
+            image_grid_thw=features["image_grid_thw"],
         )
         visual = torch.tensor(ids) == config.image_token_id
     else:

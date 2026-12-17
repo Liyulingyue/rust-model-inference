@@ -223,7 +223,7 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual([r["kind"] for r in req["references"]], ["audio", "video", "image"])
             self.assertTrue(all(set(r) == {"kind", "data"} for r in req["references"]))
 
-    def test_resized_anchor_sends_the_original_to_both_entry_points(self):
+    def test_resized_stills_send_the_original_to_both_entry_points(self):
         import base64
 
         with tempfile.TemporaryDirectory() as directory:
@@ -231,11 +231,15 @@ class ComparisonTest(unittest.TestCase):
             (root / "tokens.json").write_text(json.dumps({"prompt": "A cat"}))
             (root / "source.png").write_bytes(b"original")
             (root / "reference.png").write_bytes(b"already resized")
-            case = dict(width=32, height=32, frames=22, steps=2, seed=42, reference="first")
-            request, files = inputs(root, dict(case, resize_test=True))
-            self.assertEqual(files, [root / "source.png"])
-            self.assertEqual(base64.b64decode(request["references"][0]["data"]), b"original")
-            self.assertEqual(inputs(root, case)[1], [root / "reference.png"])
+            for kind in ("first", "image"):
+                with self.subTest(reference=kind):
+                    case = dict(width=32, height=32, frames=22, steps=2, seed=42, reference=kind)
+                    request, files = inputs(root, dict(case, resize_test=True))
+                    self.assertEqual(files, [root / "source.png"])
+                    self.assertEqual(request["references"][0]["kind"], kind)
+                    self.assertEqual(request["reference_image_short_edge"], 32)
+                    self.assertEqual(base64.b64decode(request["references"][0]["data"]), b"original")
+                    self.assertEqual(inputs(root, case)[1], [root / "reference.png"])
 
     def test_missing_or_out_of_order_snapshots_are_not_a_pass(self):
         with tempfile.TemporaryDirectory() as d:

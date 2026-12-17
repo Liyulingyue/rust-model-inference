@@ -271,14 +271,14 @@ def main():
     parser.add_argument(
         "--resize-test",
         action="store_true",
-        help="use an 83 by 47 nonuniform source for the first-frame case",
+        help="use an 83 by 47 nonuniform first frame or reference image",
     )
     args = parser.parse_args()
     if args.prompt is not None and (not args.end_to_end or not args.prompt.strip()):
         parser.error("--prompt needs --end-to-end and a nonempty input")
     args.prompt = args.prompt or "A cat"
-    if args.resize_test and not (args.end_to_end and args.reference == "first"):
-        parser.error("--resize-test requires --end-to-end --reference first")
+    if args.resize_test and not (args.end_to_end and args.reference in ("first", "image")):
+        parser.error("--resize-test requires --end-to-end and --reference first or image")
     if args.vision_fp64 and not (args.end_to_end and args.reference):
         parser.error("--vision-fp64 needs --end-to-end and a visual --reference")
     if args.end_to_end and (args.prefix or args.text):

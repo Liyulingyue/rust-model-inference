@@ -175,6 +175,10 @@ done
 
 单独检查首帧缩放时，给 `joint` 加上 `--end-to-end --reference first --resize-test`，使用默认的 32×32 目标画布。生成的 `source.png` 是 83×47 的渐变和棋盘格图，两个方向均需非整数缩放。参考实现用 Pillow Lanczos 得到 `reference.png`，再运行视觉处理器和视频 VAE。`exercise` 在 CLI 和 HTTP 上均传入原图，能同时检查缩放与后续生成。该用例应使用独立目录。
 
+复查 Ref2VA 的非方形参考图时，改用 `--end-to-end --variant ref2va --reference image --resize-test`。`exercise` 将 `reference_image_short_edge` 设为 32。同一张 83×47 原图会对齐为 64×32，目标视频保持 32×32。参考处理器给出 12×24 的视觉网格，合并后为 72 个视觉 token。文本位置和视觉占位符均使用处理器给出的网格。请为此用例另选目录，避免混用 FL2VA 的方形参考图。
+
+可将该用例的 `joint` 输出目录设为 `H3_FIXTURES`，沿用上文的 `H3_VISION`、`H3_TEXT` 和 `H3_TOKENIZER`，执行 `probe cpu image_conditioner_matches_transformers`。此测试读取已缩放的 `reference.png` 和 `tokens.json` 中的原始提示词，逐项核对视觉占位符、标签和 M-RoPE 三轴整数位置，再按容差核对文本隐藏状态。仅载入第 14 片时检查前三层，载入第 14 至 24 片时检查全部 50 层。
+
 ### 自定义纯文本输入
 
 `joint --end-to-end` 的默认提示词是 `A cat`。`--prompt` 接受多行字符串，保存在 `tokens.json` 中。`exercise` 从同一文件读取原文。以下命令采用[使用文档中的多行变量](../../../docs/usage/minimax-h3.md#提示词)和缩小的诊断画布，需先定义 `PROMPT`。长调度的参考和运行时推理都可能耗时数小时。
