@@ -168,11 +168,18 @@ pub fn routes() -> Router<AppState> {
 /// Mount JEV handlers and media routes according to the loaded text capability.
 pub(super) fn text_backend_routes(text: &TextBackend) -> Router<AppState> {
     if crate::app::text::is_template_text_arch(&text.arch) {
-        // TODO: Decide on a shared text request body limit. Keep Axum's default
-        // 2 MiB while this is discussed alongside the legacy 32 MiB media limit.
         text_routes()
             .route("/v1/jev/score", post(template_jev_score))
             .route("/v1/jev/grouped", post(template_jev_grouped))
+            // This is a **memory guard**, not a policy limit. The policy limit is
+            // the model's context, and the server already checks that in tokens
+            // ("Prompt (N tokens) plus output budget (M) exceeds model context
+            // (C)" → 400). A 1M-token prompt is ~3–5 MB of UTF-8, so Axum's 2 MiB
+            // default would reject a legal prompt before the handler ever saw
+            // it, and the caller would get a generic 413 instead of the model's
+            // own 400. Same ceiling as the legacy text path; TODO-127 tracks the
+            // case for deriving it from the context length instead.
+            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
     } else {
         routes()
     }
