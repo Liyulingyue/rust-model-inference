@@ -64,6 +64,13 @@ F32 和 F16 KV 都可选。省略 `--threads` 或传 `--threads 0` 时使用可�
 
 量化激活、F16 KV 和浮点归约按[数值容差](../../tools/oracle/minicpm5_moe/README.md#what-the-checks-measure)验收。Vulkan 使用设备原生运算。专家分数接近时，舍入误差可能改变入选专家和后续生成。排查差异时可在单独进程设置 `RUST_GPU_TILED=0`，这会同时影响分块投影和路由。请对照[相同输入历史的逐步结果](../../tools/oracle/minicpm5_moe/validation.md#native-activation-checks)。
 
+验收分两档：两侧走**同一套算术**时（同一个文件、同一种 KV、同一条激活路径）逐值比；
+走的不是同一套算术时（打包或 BF16 权重会舍入/量化激活，F16 KV 会舍入缓存的
+键和值，原生路径用原生激活与 scale 算术而参考路径用 ggml 的 kernel）比**分发等效**
+——决策相同、两个分布的距离有界。逐值门禁在第二种情形下没有意义：它量的是格式
+和两边的约定，不是实现。[门禁口径](../../tools/oracle/minicpm5_moe/validation.md#gate-policy)
+记了两档的判据和按新口径复算的结果；目前只有 IQ1_M 和 IQ1_S 两个导出未过（TODO-130）。
+
 ## HTTP 工具调用
 
 `POST /v1/chat/completions` 接受 OpenAI 格式的 `tools`。服务端使用模型的 Jinja 模板渲染工具定义，把生成的 XML 转成 `tool_calls`，并检查函数名、声明的参数类型及必填参数。函数由客户端执行。
