@@ -17,12 +17,41 @@ investigation notes; the top half carries the at-a-glance priority list.
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
 at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
 NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
-接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.39 的 AVX-512 接线记录).
+接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.40 的 AVX-512 接线记录).
 
 ---
 
 ## High Priority
 
+- [ ] **K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同** ——
+      #404 新增的 `k_pairs.glsl` 用 **native FMA** ⇒ 浮点累加顺序与逐位参考不同 ⇒
+      设备投影只能按**数值容差**验收（作者在 `src/vulkan/kquant_parity.rs` 的模块
+      文档里写明：「their integer packing is tested below and device projections use
+      numeric tolerances」）。而该模块的既有设计是「同一格式的三条路径共享同一套 F32
+      操作顺序」⇒ **新路径打破了这个口径**，而仓库对 K-quant 设备路径的承诺是逐位。
+      **为什么要紧**：不记的话，后来者会把容差当 bug 去「修」，或者把容差结果当逐位
+      结果去用。整数打包的借位语义本身有纯 CPU 穷举对拍
+      （`k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row`）✓
+      **要做什么**：① 给 pairs 一条逐位路径（不用 native FMA，按标量顺序累加）——
+      慢一点但守住口径；② 或者在设备路径的精度声明里把 pairs 单列成「容差验收」，
+      并写清哪些模型走 pairs。详见 TODO-114。
+- [ ] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
+      CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）**先**把
+      logits 除以温度，第 4 步的 top_p nucleus 因此是对**已加温**的分布做 softmax；
+      设备侧 `shaders/glsl/sample_pick.comp` 是 `locate(pc.top_p, 1.0, true)` ⇒
+      **用未加温的分布**算 nucleus。
+      ⇒ **top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同** ⇒ 同一模型
+      在 `--compute vulkan` 与 `--compute cpu` 下**可能输出不同文本**。例：
+      logits = [10, 9.5, 9.4]、temperature = 0.1、top_p = 0.8 ⇒ CPU 的 nucleus 是
+      **2** 个，设备的是 **3** 个。
+      **为什么没被发现**：设备采样的测试**全部用 `temperature = 1.0`** ⇒ 两个口径在
+      temperature = 1 时**恰好等价** ⇒ 测试绕开了差异（与「夹具的零值把 bug 藏住」
+      同族）。
+      **好消息**：随机数由 host 提供（push constant 的 `pc.draw`）⇒ RNG 仍在 host ⇒
+      两侧可以共用同一个 draw ⇒ 这条差异**可修**。
+      **要做什么**：① 把设备侧的 top_p 改成与 CPU 同口径（用加温后的权重）；② 或者
+      在测试里加一个 `temperature ≠ 1` 的 top_p 用例，把口径钉住。
+      **触发时机**：part 8 把设备采样接进模型会话之前。详见 TODO-117。
 - [ ] **绑权重时只校验「format + mode 的组合」，不校验「数据布局」** ——
       #403 新增的 `Qwen3Ops::bind_weight_ranges_mode` 用 `GpuMatmulSpec::validate()`
       放行 format+mode 的组合，但 `allocate_bindings_ranges` **从不按 mode 重排数据**
@@ -146,10 +175,57 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       两组无重叠）；12 token：0.95 s → 0.89 s；每 token 墙钟 85.5 → 79.4 ms。
       **待做**：同一把尺子量别处（每处单独量、单独验生成结果逐字相同）：
       (1) GDN 的 4 个投影（qkv/gate/beta/alpha）互相独立，却各自带着 barrier；
-      (2) mixer 的低秩投影与 inject 投影读同一份量化结果，彼此独立；
-      (3) MoE 的 24 个专家投影互相独立。
+      (2) ~~MoE 的 24 个专家投影互相独立~~ —— **更正（2026-12-16）**：专家投影**不是
+      24 次 dispatch**，而是 grouped 的两次（gate/up 一次、down 一次）✓，所以那里没有
+      「24 个各自带 barrier 的 dispatch」可并 ✗。
+      （原第 (2) 条「mixer 的低秩投影与 inject 投影读同一份量化结果」已做，见下一条。）
       **验收**：decode 每 token 的墙钟从 79 ms 进 70 ms 档。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+
+- [x] **mixer 的低秩投影与 inject 投影读同一份量化结果，让它们并行：decode 快 2.25%** —
+      2026-12-16（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
+      **背景**：HC mixer 的低秩投影（down，8192→256）与 inject 投影（8192→4）读**同一份**
+      归一化后的激活：低秩投影自己量化一次（带 barrier），inject 投影再读那份字节
+      （再带一个 barrier）。两个本可并行的 dispatch 排成了两趟。
+      **做了什么**：`src/vulkan/ops.rs` 加了共享路径的**延迟 barrier 变体**
+      （`record_weight_matmul_rows_deferred` /
+      `record_weight_matmul_ordinary_rows_deferred` /
+      `record_selected_weight_matmul_rows_deferred` / `record_linear_dispatch_deferred`，
+      **既有函数的语义与既有调用点一字未动**），另加 `record_q8_quantization`
+      （只量化、不投影）。HC 的 mixer 改成：显式量化一次 → inject 投影（**不写
+      barrier**）→ 低秩投影（照旧写 barrier）→ SiLU → 门投影 → 逐元素。
+      **计算逐位不变**：量化的字节与原来完全一样（同一个 quantize kernel、同一份输入），
+      低秩投影改成读同一份字节（`PreQuantized` 模式），门投影照旧 → 32 token greedy
+      的生成结果与改前**逐字相同**（金标准门禁 8/8，见下）。
+      **测到的**：decode（32 token greedy）2.454 s → **2.384 s**，快 **2.88%**（**顺序平衡**
+的 A/B，4 轮：2.458 / 2.463 / 2.444 / 2.451 vs 2.395 / 2.380 / 2.388 / 2.370 —— 两组
+**完全不重叠**）；每 token 墙钟 76.7 → 74.5 ms；prefill 不变（3.7 s）。
+      **更正（2026-12-17）**：这条原先记的是「2.446 s → 2.391 s，快 2.25%」，那是
+      **基线总是先跑**的 A/B ✗ —— 每一轮里第一个跑的那次系统性地慢 ~1–2%（GPU 在
+      上一次提交后降频，模型加载的 25 s 让它凉下来 ✗）✗，于是这个顺序把基线排在了
+      前面、把好处压小了 ✓。**量设备链的规矩**：两边的顺序要**轮换**（A B B A），
+      取中位数 ✓；只按「基线先跑」的 A/B 会系统性低估改动 ✗（本条真实值 2.88% ✗，
+      原记的 2.25% 是低估 ✗）。
+      **更正（2026-12-16，同日）**：原以为省掉一步 dispatch 值 ~40 µs（mixer 的 8 步去掉
+      1 步 → 端到端 ~5%），实测只值 ~20 µs。**步数不是等价的**：一步的代价取决于那个
+      dispatch 有多满 —— inject 那个 dispatch 的网格只有 2 个 workgroup，它短；省下的是
+      它的延迟，不是「一整步」。所以「把 N 个 dispatch 并成 1 个」的收益要按那个 dispatch
+      自己的长短估，不能按步数估。
+      **再更正一次（同一个量）**：用「多发一遍同样的 dispatch」（字节与数字都不变，
+      所以没有末位混沌）去量边际代价 —— 低秩结果的量化（8 个 workgroup、1 KB）
+      **量不出代价**（≤0.3 ms/token，在噪声里），而 inject 投影（2 个 workgroup、
+      264 KB）去掉它省 21 µs/mixer。**一个 dispatch 的代价 ≈ 它自己的延迟，延迟由
+      「每个 workgroup 读多少字节」决定**。据此：
+      **(1) mixer 里剩下的两个融合（elementwise 顺手写 Q8、norm 顺手写 Q8）值 ~0.3%** ——
+      那两个量化 dispatch 本来就便宜 ✗，原来「各少一步 → ~10%」的估计是错的 ✗；
+      **(2) 真正贵的是「读得多、workgroup 少」的 dispatch**：inject（2 个 workgroup /
+      264 KB）、GDN 的 beta/alpha（各 1 个 workgroup / 72 KB）、router —— 要动它们得
+      给它们更多并行度（拆归约到 workgroup），不是把它们并起来。
+      **待做**：按上面的口径重新排剩下的并行点：(1) GDN 的 4 个投影（qkv/gate/beta/alpha）
+      互相独立，却各自带着 barrier；(2) MoE 的 24 个专家投影互相独立（**更正：它们其实
+      是 grouped 的两次 dispatch，不是 24 次 ✗**）。
+      **验收**：decode 每 token 进 70 ms 档。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
 - [ ] **GDN 的两个小投影（beta/alpha，各 32 个输出）每层 ~0.2–0.5 ms：它们花的是 dispatch 的钱，不是字节的钱** —
       2026-12-16（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
@@ -237,6 +313,12 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       符号门放大）。**不能要求整段文本逐字相同**，门禁要用统计口径
       （`tools/oracle/qwen4/compare_moe_routing.py` 按 `(name, layer, step)` 对拍）。
       设备注意力投影与设备 recurrent 层是逐位相同的（夹具 worst_max_abs = 0.0）。
+      **2026-12-16 补一条更严的门禁**：设备链的行为门禁改成**金标准文件**型
+      （`tools/oracle/qwen4/device_behavior_gate.py` + `device_behavior_gate.json`）：
+      8 道题的答案存在文件里，改动之后必须**逐字复现**它才算过（`--save` 重写金标准，
+      `--cpu` 另跑一遍 CPU 路径做参照）。理由：设备链对末位数字敏感（MoE 路由换专家、
+      QSA 换选块），**任何改末位的改动都要能一眼看出「答案变了」**；逐位不变的改动
+      （像上面那条并行化）就什么都不用改。
 - [ ] **保活默认关闭：它让设备每层快 50–90 µs，但墙钟不动** —
       2026-12-11：设备有 **16 条 compute queue**，保活可以用自己的 queue 与真实工作
       真正并行。夹具上重复读从 39.7 涨到 41.0 GB/s；真模型上设备每层快 50–90 µs，
@@ -461,6 +543,73 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
+      #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
+      只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
+      **只在测试里被调用** ⇒ 这条分支现在**不可达**。
+      数值差异有三处：① 真 exp vs 近似指数；② 量化侧 `signed_scale == 2` 用
+      `roundEven`（最近偶数）而其余模式用 `nearest_int` / `round_away`；③
+      `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用原生除法而不是
+      `divide_finite_normal`。
+      ⇒ **一旦 part 8 在生产启用 native activations，所有走该路径的模型的 SwiGLU
+      数值都会变**，逐位 oracle 记录随之失效。
+      **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
+      逐位参考的差异上限」。详见 TODO-115。
+- [ ] **pipeline 编号没有单一来源：撞号是静默的** ——
+      `src/vulkan/ops.rs` 里 pipeline 的编号是 `const XXX: usize = N`，而 shader 表是
+      同一文件里一张**按顺序排的数组** ⇒ **编号就是表里的下标**，两张表必须**手工同步**。
+      #404 用**相对**写法（`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`），
+      #405 用**硬编码**（`GATED_CACHED_ATTENTION = 100` …）⇒ 两种风格混用。
+      这次合并 #404 + #405 **恰好没撞**：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
+      #404 的相对编号自动变成 106、107… ⇒ 已逐条核对：111 项的 shader 表与 107 个
+      pipeline 常量**一一对应，0..110 无重复**。
+      ⇒ 但**机制上没有任何东西保证**：下一个分支新增算子时占了别人的号，或把新项
+      插进表中段 ⇒ **撞号不会编译失败**，只会让某个算子**用错 shader**。
+      现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，
+      不查编号与表的一致性。
+      **要做什么**：把编号与 shader 表**绑在一起**（一个宏/一张表同时生成），或加一条
+      测试核对「常量的值 == 它在表里的下标」且「没有两个常量同号」。详见 TODO-118。
+- [ ] **#405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里** ——
+      #405 把 `src/vulkan/ops/cached_attention.rs` 重构了（`CachedAttention` 拆成
+      `CachedAttentionShape` + `CachedAttentionRegions`，dispatch 抽到
+      `Qwen3Ops::record_cached_attention`），而 **Aion 是这个文件唯一的生产消费者**
+      （`src/models/aion/model.rs` 两处 `CachedAttention::new`）⇒ **改的就是 Aion 的
+      设备注意力路径**。
+      等价性本次已逐条核对：shader 逐字未动、前 16 个 push 值逐字未变、8 条入参校验逐字
+      未变、arena 布局逐字等价；唯一差异是 append dispatch 的 y 维从 `max_rows` 改成
+      `rows`（shader 里 `if (group >= pc.rows) return;` ⇒ 多出来的组本来就不做事 ⇒
+      数值不变，decode 时少调度一批空组）⇒ **Aion 的输出应逐位不变**。
+      **缺口**：覆盖它的测试
+      `models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps`
+      是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**（CI 那档 Vulkan job 是
+      **点名式**地跑 ignored 测试，点了 37 条，**没有它**；"Full unit suite" 不带
+      `--ignored`；aarch64 档只跑 aarch64-only 模块）⇒ **改过的路径在 CI 里没有回归网**。
+      **实测**：该测试在**真 GPU**（NVIDIA GB10）上通过 ✓；**Lavapipe 上未验**。
+      **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
+      `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
+      详见 TODO-124。
+- [ ] **`SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同，没有断言钉住** ——
+      `top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），注释写「None uses the
+      runtime's default」；`TextRuntime::default_top_p()` 的默认也是 `None`。
+      **今天没有既有 runtime 读这个字段**（arktts / yue2 / tessera / flung 那些 `top_p` 是各自
+      sampler 的同名字段）⇒ 当前无行为变化。
+      **隐患**：`None` 现在有两个解释 —— HTTP 侧 `parse_request` 用 `default_top_p.is_some()`
+      决定要不要收 `top_p` ⇒ `None` = **不收**；CLI 侧直接透传 ⇒ `None` = **交给 runtime 决定**。
+      ⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」，**HTTP 的默认采样就会
+      静默改变**（CLI 变、HTTP 不变 ⇒ 两条入口输出不同）。
+      **要做什么**：把 `None` 的含义写死并让 `default_top_p()` 与之一致，或把「runtime 的默认
+      top_p」收在一个来源；再补一条单测钉住。详见 TODO-126。
+- [ ] **body 上限应该按模型的 `context_length` 动态算，而不是一个固定常量** ——
+      现在两条文本路径都用**固定的 32 MiB**（性质是**内存护栏**，不是策略上限；
+      策略上限是模型的上下文，按 token 口径检查 ⇒ 400 + 明确文案）。
+      ⇒ 固定常量迟早会变成新的「策略上限」：上下文变大时它不会跟着变 ⇒ 会重演
+      「1M token 的 prompt 被 413 挡在 handler 之前」那件事。
+      llama.cpp 的做法是**不给字节上限**，只留 token 口径的上下文检查
+      （`input is too large to process, increase context size to at least N`）⇒ 值得对齐。
+      **要做什么**：启动时已知 `context_length` ⇒ 按它推算上限；或去掉字节上限、
+      只留上下文检查 + 独立的内存护栏（body 在拿到生成许可前就被读完并驻留）。
+      另外：这层上限**现在测不了**（注册表为空 ⇒ 路由没挂上）⇒ part 7/8 注册了模型
+      后要补一条 >2 MiB body 的 HTTP 测试。详见 TODO-127。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -821,6 +970,15 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
 ## Low Priority
 
+- [ ] **push constant 用 sentinel 值编码模式，没有类型约束** ——
+      #404 的 `shaders/glsl/routed_weight_row.glsl` 用两个保留值区分模式：
+      `routed_all_slots()` 判 `pc.expert_slot >= 0xfffffffeu`，
+      `routed_activation_row()` 判 `== 0xffffffffu` ⇒ 两个 sentinel 分别控制
+      「索引展平」与「激活行按 token 分组」，**挤在同一批字段里**。
+      危险：任何一条路径误设 `expert_slot = 0xfffffffe` ⇒ 静默走 all-slots 模式
+      ⇒ 结果不对但不报错。
+      **要做什么**：把两个 sentinel 的含义在 include 的注释里写全；或者用两个独立的
+      `uint` 标志位代替（多 4 字节 push constant，但语义自明）。详见 TODO-116。
 - [ ] **device loss 没有独立的错误变体** ——
       `fence_wait_error` 把 timeout、分配失败（host 与 device 两侧）、其它分开，
       但 **device loss 与普通 fence 失败一起落在 `FenceWaitFailed(vk::Result)`**。
@@ -1062,7 +1220,7 @@ learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`�
 **状态**（2026-12-16 全部闭合，条目暂留作 squash 记录，下次清理时移出）：
 x86_64 ✅；rope 两家的 aarch64 NEON ✅（原 item 2，2026-12-16 落地）；原 item 1
 「三档共用 kernel」**以「宏即是收敛点」闭合**（理由见下）。结论与教训已抄入
-[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.39。
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.40。
 
 **已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
 kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
@@ -1576,7 +1734,7 @@ This project targets the following SIMD instruction sets:
 | Architecture | Extensions used | Detection | Files |
 |---|---|---|---|
 | **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.39 的 AVX-512 接线记录；VNNI 仍开放） |
+| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.40 的 AVX-512 接线记录；VNNI 仍开放） |
 | x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现，实测更慢，dispatch 未接线——见 TODO-AVX-VNNI） |
 | x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
 | **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
@@ -4991,3 +5149,276 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 **顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
 （原来只有 device 侧），两侧现在对称。
 ---
+
+### TODO-114: K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同
+
+**现状**（2026-12-16 审阅 #404 时查证）：#404 新增了 `shaders/glsl/k_pairs.glsl` 与
+`q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs` 三个设备内核。它的做法是把两个激活字节
+打包成 `x + 65536·y`（mod 2³²），用一次 multiply-add 取两个整数点积，**在应用 group
+scale 之前解包**。
+
+**缺口**：这些内核的浮点累加用 **native FMA**，累加顺序与逐位参考不同 ⇒ 设备投影
+**不能逐位相等**，只能按数值容差验收。作者在 `src/vulkan/kquant_parity.rs` 的模块
+文档里写明了这一点：
+
+> The paired kernels in `k_pairs.glsl` use native FMA. Their integer packing is
+> tested below and **device projections use numeric tolerances**.
+
+而这个模块的既有设计是「同一格式的三条路径（row / tiled DP4A / cooperative）共享
+同一套 F32 操作顺序，只有整数和的展开方式不同」⇒ **pairs 是第一条不共享这个顺序的
+路径**。
+
+**为什么必须记**：仓库对 K-quant 设备路径的承诺是**逐位**（见 `SUPPORTED_MODELS.md`
+各 K-quant 档的验收口径）。pairs 是唯一的例外。不写下来的话，两个后果：① 有人看到
+容差会当成 bug 去「修」；② 有人把容差下的结果当成逐位结果去用（比如写进 oracle
+记录）。
+
+**已经有的保障**：整数打包的**借位语义**有纯 CPU 的穷举对拍
+（`k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row`：覆盖
+完整 i8 范围、正负号相反、块内抵消、负的低半部分借位到第二行）✓。缺的只是浮点
+累加顺序这一层。
+
+**要做什么**（二选一）：
+1. **给 pairs 一条逐位路径**：不用 native FMA，按标量参考的顺序累加 ⇒ 慢一些，但守
+   住「同一格式的所有设备路径逐位」这条口径；
+2. **正式承认容差**：在设备路径的精度声明（`SUPPORTED_MODELS.md` 与各模型的验收段）
+   里把 pairs 单列成「容差验收」，写清哪些模型、哪些档位走 pairs、容差是多少。
+
+**触发时机**：part 8 把 pairs 接进模型会话之前。
+
+### TODO-115: native activations 一旦启用，SiLU 的数值就会变
+
+**现状**（2026-12-16 审阅 #404 时查证）：#404 给 `shaders/glsl/silu_mul.comp` 加了
+一个分支：
+
+```glsl
+if (pc.exp_mode == 3u) {
+    arena.data[pc.output_word + index] = floatBitsToUint((gate / (1.0 + exp(-gate))) * up);
+    return;
+}
+```
+
+host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
+`self.native_activations` 为真时写入（`src/vulkan/ops.rs` 的 SiLU 记录处）⇒ 而
+`enable_native_activations()` **当前只在测试里被调用** ⇒ **这条分支现在不可达**。
+
+**数值差异有三处**（启用后全部生效）：
+1. **真 `exp` 取代近似指数**（`silu_exponential` 的近似与真值有差）；
+2. 量化侧 `signed_scale == 2` 用 `roundEven`（**最近偶数**），而其余模式用
+   `nearest_int` / `round_away`；
+3. `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用**原生除法**，而不是
+   `divide_finite_normal`。
+
+**为什么要紧**：native activations 的卖点是「不再为了量化而损失精度」，但它的实现
+**同时改了激活函数的数值** ⇒ 一旦在生产启用，**所有走该路径的模型的 SwiGLU 数值都会
+变**，逐位 oracle 记录随之失效，而这条变更与「激活不量化」这件事本身绑在一起，容易
+被当成同一件事而漏掉记录。
+
+**要做什么**：启用前重跑受影响模型的 oracle 对拍，并记下「native activations 与逐位
+参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
+事，数值后果不同）。
+
+### TODO-116: push constant 用 sentinel 值编码模式，没有类型约束
+
+**现状**（2026-12-16 审阅 #404 时查证）：`shaders/glsl/routed_weight_row.glsl` 是
+所有 matmul shader 共用的 include，它用两个保留值区分模式：
+
+- `routed_all_slots()`：`pc.expert_count != 0u && pc.expert_slot >= 0xfffffffeu`
+  ⇒ 「所有 slot 一次 dispatch，索引按 [token][rank] 展平」；
+- `routed_activation_row()`：`pc.expert_slot == 0xffffffffu` ⇒ 「激活行按 token
+  分组（`item / expert_used`）」。
+
+两个 sentinel 控制**两种不同的展平**，挤在同一批 push constant 字段里。
+
+**危险**：任何一条路径把 `expert_slot` 设成 `0xfffffffe` / `0xffffffff`（比如把
+「无专家」的初值写成 -1），就会**静默**走 all-slots 模式 ⇒ 索引与激活分组都变 ⇒
+结果不对但不报错。
+
+**要做什么**：把两个 sentinel 的含义在 include 的注释里写全（含「谁负责设这两个
+值」）；或者用两个独立的 `uint` 标志位代替 sentinel —— 多花 4 字节 push constant，
+但语义自明，也不再靠「保留值」表达意图。
+### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
+
+**现状**（2026-12-16 审阅 #405 时查证）：
+
+- CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）：
+  第 2 步**先**做 `logits *= 1.0 / temperature`，第 4 步的 top_p nucleus 因此是对
+  **已加温**的 logits 做 softmax 得到的；
+- 设备侧 `shaders/glsl/sample_pick.comp`：
+  `if (pc.top_p < 1.0) locate(pc.top_p, 1.0, true);` —— `locate` 的权重是
+  `exp((score - peak) / temperature)`，这里传的是 **1.0** ⇒ nucleus 用的是
+  **未加温**的分布。
+
+⇒ **两边口径不同**。top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同：
+
+| logits | temperature | top_p | CPU 的 nucleus | 设备的 nucleus |
+|---|---|---|---|---|
+| [10, 9.5, 9.4] | 0.1 | 0.8 | **2** 个 | **3** 个 |
+
+⇒ 后果：**同一个模型在 `--compute vulkan` 与 `--compute cpu` 下可能输出不同文本**。
+仓库对设备路径的验收惯例是「与 CPU 一致」，这条属于该口径的偏离。
+
+**为什么没被发现**：设备采样的测试（`device_sampling_handles_tail_tokens_and_repetition`）
+**所有 top_p 用例的 `temperature` 都是 1.0** ⇒ 两个口径在 temperature = 1 时
+**恰好等价** ⇒ 测试恰好绕开了差异。（与 #401 的「夹具的零值把 bug 藏住」同族：
+夹具把差异所在的那一维固定住了。）
+
+**可修**：随机数由 host 提供 —— push constant 的 `pc.draw` 就是那个随机数 ⇒ RNG 仍在
+host ⇒ 设备与 CPU 可以共用同一个 draw ⇒ 只要把设备侧的 top_p 权重改成加温后的，
+两侧就能对齐。
+
+**要做什么**（二选一）：
+1. 把设备侧的 top_p 改成与 CPU 同口径（用 temperature 加权后的累积分布），并加一个
+   `temperature ≠ 1` 的 top_p 用例把口径钉住；
+2. 或者明确声明「设备采样的 top_p 口径与 CPU 不同」并写清后果 —— 但那会破坏
+   「设备与 CPU 同结果」这条验收惯例，不推荐。
+
+**触发时机**：part 8 把设备采样接进模型会话之前。
+
+### TODO-118: pipeline 编号没有单一来源 —— 撞号是静默的
+
+**现状**（2026-12-16 审阅 #405 时查证）：`src/vulkan/ops.rs` 里 pipeline 的编号是
+`const XXX: usize = N`，而 shader 表是同一文件里一张**按顺序排的数组** ⇒ **编号就是
+表里的下标**，两张表必须**手工同步**。
+
+两个分支的写法还**不一致**：
+
+- **#404** 用**相对**表达式：`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`、
+  `PACK_EXPERT_PAIRS = SIGMOID_MOE_ROUTE + 1`…（在 #404 的分支上
+  `ATTENTION_ONLINE_MULTI = 99` ⇒ 100、101…）；
+- **#405** 用**硬编码**：`EMBEDDING_ROPE = 99`、`GATED_CACHED_ATTENTION = 100`、
+  `SAMPLE_CANDIDATES = 101`、`SAMPLE_MERGE = 102`、`SAMPLE_PICK = 103`、
+  `GATED_SHORT_ATTENTION = 104`、`ATTENTION_ONLINE_MULTI = 105`。
+
+**这次合并没有撞号**（2026-12-16 实测）：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
+#404 的相对编号自动变成 106、107… ⇒ 合并结果的 **111 项 shader 表**与 **107 个
+pipeline 常量**一一对应，`0..110` 无重复，表里的顺序与常量值一致 ⇒ **合并结果是自洽的**。
+
+⇒ 但**机制上没有任何东西保证**：撞号**不会编译失败**，只会让某个算子**用错 shader**
+（编号是下标，错了不报错）或者越界 panic。
+现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，**不查**编号
+与表的一致性 ⇒ 这类错误不会被任何测试抓到。
+
+**要做什么**（二选一）：
+1. 把编号与 shader 表**绑在一起**：用一张表（或一个宏）同时生成常量与表项，让
+   「新增一个算子」只有**一个**改动点；
+2. 或者加一条测试：核对「每个 pipeline 常量的值 == 它在 shader 表里的下标」，且
+   「没有两个常量取同一个值」；并约定新算子**一律追加到表尾**（用 `PREV + 1` 派生），
+   不许插段。
+
+**触发时机**：part 8（最后一个算子层）之前 —— 那一层还会再加算子。
+
+### TODO-124: #405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里
+
+**现状**（2026-12-16 审阅 #405 时查证）：#405 把 `src/vulkan/ops/cached_attention.rs`
+重构了 —— `CachedAttention` 拆成 `CachedAttentionShape` + `CachedAttentionRegions`，
+dispatch 抽到 `Qwen3Ops::record_cached_attention`。
+**Aion 是这个文件唯一的生产消费者**（`src/models/aion/model.rs` 两处
+`CachedAttention::new`）⇒ **#405 改的就是 Aion 的设备注意力路径**（gated 那套 Aion 用不到：
+它的 cache 是 `gate=None`，不进 gated 分支）。
+
+**等价性已逐条核对**（本次审阅）：
+
+- `shaders/glsl/cached_attention.comp` 的 diff **为空**，`.spv` 也没换；
+- 前 **16 个 push 值逐字未变**（`scale` / `append` 的语义相同）；
+- **8 条入参校验逐字未变**（`rows > max_rows`、`position > capacity - rows`、
+  `q.len() % width`、`output.len() != q.len()`、`k/v.len()` 那组全在）；
+- **arena 布局（cursor 分配）逐字等价**；
+- 唯一差异：append dispatch 的 y 维从 `max_rows` 改成 `rows`
+  ⇒ shader 里 `if (group >= pc.rows) return;` ⇒ 多出来的组本来就不做事
+  ⇒ **数值不变**，decode 时反而少调度一批空组（方向是正的，但量级很小：那几个组只做
+  「读 push + 一次判断 + 退出」）。
+
+⇒ **Aion 的输出应逐位不变。**
+
+**缺口**：覆盖这条路径的测试
+`models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps`
+是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**：
+
+- CI 的 Vulkan 那档 job 是**点名式**地跑 ignored 测试（点名了 37 条），
+  **没有这一条**；
+- "Full unit suite" 不带 `--ignored` ⇒ ignored 的都不跑；
+- aarch64 档只跑 aarch64-only 的模块。
+
+⇒ **#405 改过的 Aion 设备路径，在 CI 里是裸奔的。**（这是既有缺口 —— 这条测试以前也
+不跑 —— 但 #405 恰好重写了它覆盖的代码，缺口现在更值钱。）
+
+**实测**：该测试在**真 GPU**（NVIDIA GB10）上**通过** ✓（rows ∈ {5,1,4,5,3,5,5}、
+F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / dim 128）；
+**Lavapipe 上未验**。
+
+**要做什么**：
+① 把这条测试加进 CI 的 Lavapipe job（形状很小，软件 ICD 大概率能跑）；
+② 或者改成「没有 Vulkan 设备就 skip」而不是 `ignore`（仓库里的写法是
+`eprintln!("no vulkan context; skip"); return;`，见 `operator_pipelines_are_shared`）；
+③ 顺带清一遍：那档 job 点了 37 条 ignored 测试，还有哪些
+`requires a Vulkan device` 的没被点到 —— 同一类缺口。
+
+**触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
+
+
+### TODO-126: `SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同
+
+**现状**（2026-12-16 审阅 #406 时查证）：`src/ops/generation_runtime.rs` 的
+`SamplingParams.top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），
+注释写「`None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.」；
+同时 `TextRuntime::default_top_p()` 的默认也是 `None`。
+
+**今天没有既有 runtime 读这个字段**（核过所有读取点：`arktts` / `yue2` / `tessera` / `flung`
+那些 `top_p` 是各自 sampler 的**同名字段**，不是这个类型）⇒ **当前无行为变化**，
+HTTP 侧既有模型拿到的仍是 `Temperature` 档、`top_p` 恒 `None`。
+
+**隐患**：`None` 现在有两个解释：
+
+- **HTTP 侧**：`parse_request` 用 `t.default_top_p.is_some()` 决定要不要收 `top_p`
+  ⇒ `None` = **不收**（warn-ignored）；
+- **CLI 侧**：`request.sampling.top_p = options.top_p.map(f64::from)`
+  ⇒ `None` = **交给 runtime 自己决定**。
+
+⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」（`general.sampling.top_p`
+这类字段仓库里已有），**HTTP 的默认采样就会静默改变** —— 而 CLI 会变、HTTP 不变
+⇒ **两条入口输出不同**，且没有任何断言会响。
+
+**要做什么**：
+① 把 `None` 的含义写死（建议「不做 nucleus 过滤」，与旧默认 1.0 等价），并让
+`default_top_p()` 与之一致；② 或者反过来：把「runtime 的默认 top_p」收在
+`default_top_p()` 这一个来源里，HTTP 侧不要再单独判 `is_some()`；
+③ 补一条单测钉住「`default_top_p() == None` ⇒ HTTP 不接受 `top_p`，CLI 的 `None`
+等价于 1.0（不过滤）」。
+
+**触发时机**：下一个 runtime 要支持 per-request `top_p` 之前（也就是 part 7/8）。
+
+### TODO-127: body 上限应该按模型的 `context_length` 动态算，而不是一个固定常量
+
+**现状**（2026-12-16 审阅 #406、给 TODO-125 下结论时记下）：两条文本路径的请求体上限
+现在都是**固定的 32 MiB**（`src/app/server/api.rs` 的 `routes()` 与
+`text_backend_routes()`）。这个数字的性质是**内存护栏**，不是策略上限 ——
+真正的策略上限是**模型的上下文**，而且仓库已经用 token 口径在做了：
+
+```
+"Prompt (N tokens) plus output budget (M) exceeds model context (C)"  →  400
+```
+
+**为什么要紧**：字节上限一旦固定，它迟早会变成新的「策略上限」—— 上下文变大时它
+不会跟着变。**1M token 的 prompt ≈ 3~5 MB**（UTF-8：英文 ~4 字符/token ⇒ 4 MB；
+中文 ~3 字节/字 ⇒ 3 MB；再加 JSON 转义与工具 schema 的 10~30%）⇒ 固定常量必须
+大于「最大合法 prompt 的字节数」，而后者**随模型走**（上下文长度是从 GGUF metadata
+读的，不是写死的常量）⇒ 用户指一个 1M/2M 上下文的 GGUF 就成立。
+
+llama.cpp 的做法是**不给字节上限**：只有 token 口径的上下文检查
+（`input is too large to process, increase context size to at least N`）⇒
+上限永远等于模型的上下文，**不会出现「字节上限比上下文先撞上」**。
+
+**要做什么**（二选一）：
+① 启动时已知 `context_length` ⇒ 按它推算 body 上限（例如
+`context_tokens × 8 bytes × 2`，并取一个不小于 32 MiB 的下限）；
+② 或者去掉字节上限（`DefaultBodyLimit::disable()`）+ 独立的内存护栏
+（`tower_http::limit::RequestBodyLimitLayer`），只保留 token 口径的上下文检查。
+注意 body 在拿到 generation permit **之前**就被 `Json` extractor 读完并驻留 ⇒
+「去掉上限」必须同时有护栏，否则就是无界内存。
+
+**顺带**：这层上限**现在还测不了** —— `MODELS` 注册表是空的 ⇒ 模板档的路由根本没被
+挂上 ⇒ 等 part 7/8 有模型进注册表后，补一条 HTTP 测试（发一个 >2 MiB 的 body，
+断言拿到的是模型侧的 400 而不是 413），把这层上限钉住。
+
+**触发时机**：出现 **>4M 上下文**的模型时（现在 1M 上下文用 32 MiB 还有 6~8 倍余量）。

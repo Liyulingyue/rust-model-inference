@@ -318,6 +318,8 @@ struct TextBackend {
     /// Per-arch generation adapter. `None` = arch has no adapter yet; those
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
+    /// Immutable sampling capability read at startup without locking the runtime per request.
+    default_top_p: Option<f64>,
     /// Input capabilities validated with the model's projectors at startup.
     media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
@@ -2210,6 +2212,14 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let prefill_batch_size = options.effective_prefill_batch_size()?;
     let raw_source: Arc<dyn TensorSource> =
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    build_text_from_source(options, raw_source, prefill_batch_size)
+}
+
+fn build_text_from_source(
+    options: &CliOptions,
+    raw_source: Arc<dyn TensorSource>,
+    prefill_batch_size: usize,
+) -> Result<(TextBackend, Option<WeVisOneExtra>), String> {
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
@@ -2274,6 +2284,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
         source.metadata(k).cloned()
     })?);
+    let template_text = crate::app::text::is_template_text_arch(&arch);
     let pool = Arc::new(ComputePool::new(options.threads));
     // Optional CLIP / Omni vision encoder. Only loaded when the user
     // passed `--mmproj`; the multimodal JEV endpoints
@@ -2340,17 +2351,17 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_audio_mmproj(audio_mmproj);
     // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
-    let (runtime, context_length) = match crate::app::text::runtime::build_text_runtime_with_media(
-        &arch,
-        runtime_options,
-        media,
-    ) {
+    let runtime =
+        crate::app::text::runtime::build_text_runtime_with_media(&arch, runtime_options, media);
+    let (runtime, context_length, default_top_p) = match runtime {
         Ok(runtime) => {
             let context = runtime.context_length();
-            (Some(std::sync::Mutex::new(runtime)), context)
+            let default_top_p = runtime.default_top_p();
+            (Some(std::sync::Mutex::new(runtime)), context, default_top_p)
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
+                || template_text
                 || matches!(
                     arch.as_str(),
                     crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
@@ -2364,7 +2375,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         }
         Err(error) => {
             log::info!("text runtime unavailable: {error}");
-            (None, 0)
+            (None, 0, None)
         }
     };
     // Built once: the `Options` and the compiled template below must always
@@ -2384,6 +2395,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
         jinja: options.jinja
             || media.is_some()
+            || template_text
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
             || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
@@ -2399,7 +2411,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             &chat_template,
         )?)
     } else {
-        chat_template.resolve(&|k| source.metadata(k).cloned())?
+        crate::app::text::runtime::resolve_text_template(&arch, source.as_ref(), &chat_template)?
     });
     let wevisone_options = if crate::models::qwen3::is_wevisone(source.as_ref()) {
         Some(crate::models::wevisone_vl::PredictionOptions::from_cli(
@@ -2436,6 +2448,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         prefill_batch_size,
         context_length,
         runtime,
+        default_top_p,
         media,
         source,
         model_path: Some(model_path),
@@ -2803,9 +2816,6 @@ pub fn run_server() {
         i += 1;
     }
 
-    // Apply the parsed flag before any request can be decoded.
-    api::image_input::set_allow_remote(allow_remote_images);
-
     let mut options = match parse_cli_options(&cli_args) {
         Ok(value) => value,
         Err(error) => {
@@ -2830,7 +2840,13 @@ pub fn run_server() {
         || source
             .as_deref()
             .is_some_and(crate::models::paddleocr_vl::matches_source);
-    let source = source.filter(|_| element_invocation || !options.image_upscale);
+    // Keep the source for architecture-specific flag validation even when
+    // --image-upscale was supplied for a text or element-recognition model.
+    let source = source.filter(|source| {
+        element_invocation
+            || !options.image_upscale
+            || crate::app::text::is_template_text_arch(&crate::app::arch_of(source.as_ref()))
+    });
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
@@ -2849,6 +2865,21 @@ pub fn run_server() {
         }
     }
     let image_arch = source.as_deref().map(crate::app::arch_of);
+    let template_text = image_arch
+        .as_deref()
+        .is_some_and(crate::app::text::is_template_text_arch);
+    if let Some(arch) = image_arch.as_deref().filter(|_| template_text) {
+        if allow_remote_images {
+            eprintln!("Architecture {arch} does not support --allow-remote-images");
+            std::process::exit(2);
+        }
+        if let Err(error) = crate::app::text::validate_template_text_options(arch, &options) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    }
+    // Apply the parsed flag before any request can be decoded.
+    api::image_input::set_allow_remote(allow_remote_images);
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
@@ -2918,6 +2949,12 @@ pub fn run_server() {
     } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
+    } else if template_text {
+        let source = Arc::from(source.expect("text source was just checked"));
+        options.effective_prefill_batch_size().and_then(|batch| {
+            build_text_from_source(&options, source, batch)
+                .map(|(text, _)| Arc::new(Backend::Text(text)))
+        })
     } else {
         let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
         build_backend(&options, auk_source)
@@ -2977,7 +3014,7 @@ pub fn run_server() {
         .route("/health", get(health))
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
-        Backend::Text(_) => router.merge(api::routes()),
+        Backend::Text(text) => router.merge(api::text_backend_routes(text)),
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
             // 256 KiB covers the documented 65,536-byte prompt limit even in

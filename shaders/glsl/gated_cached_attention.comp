@@ -1,0 +1,149 @@
+#version 450
+
+// Two adjacent GQA heads share each K/V load. A workgroup consumes a
+// contiguous range of the causal window. For a small number of queries,
+// several groups cover that window and a second pass combines their online
+// softmax states. The partial values are unnormalised and ungated.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint q; uint new_k; uint new_v; uint out_word;
+    uint k; uint v; uint position; uint slots;
+    uint rows; uint heads; uint kv_heads; uint dim;
+    uint window; uint packed; float scale; uint merge_pass;
+    uint gate; uint partials; uint parts;
+} pc;
+
+shared vec2 query[128];
+shared vec2 scores[64];
+shared vec2 maxima[8];
+shared vec2 tile_max;
+
+vec2 load_f32(uint offset) {
+    return uintBitsToFloat(uvec2(arena.data[offset], arena.data[offset + 1u]));
+}
+
+vec2 cache_pair(uint region, uint index) {
+    if (pc.packed != 0u) return unpackHalf2x16(arena.data[region + index / 2u]);
+    return load_f32(region + index);
+}
+
+void store_pair(uint offset, vec2 value) {
+    arena.data[offset] = floatBitsToUint(value.x);
+    arena.data[offset + 1u] = floatBitsToUint(value.y);
+}
+
+void finish(uint offset, vec2 value, float normalizer) {
+    vec2 gate = load_f32(pc.gate + offset);
+    store_pair(pc.out_word + offset, (value / normalizer) * (1.0 / (1.0 + exp(-gate))));
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint channel = 2u * lane;
+    if (pc.merge_pass != 0u) {
+        if (group >= pc.rows) return;
+        uint head = group * pc.heads + gl_WorkGroupID.z;
+        uint first = pc.partials + head * pc.parts * 130u;
+        float maximum = -3.402823466e38;
+        for (uint p = 0u; p < pc.parts; ++p)
+            maximum = max(maximum, uintBitsToFloat(arena.data[first + 130u * p + 128u]));
+        float denominator = 0.0;
+        vec2 value = vec2(0.0);
+        for (uint p = 0u; p < pc.parts; ++p) {
+            uint base = first + 130u * p;
+            vec2 state = load_f32(base + 128u);
+            float scale = exp(state.x - maximum);
+            denominator = fma(state.y, scale, denominator);
+            value = fma(load_f32(base + channel), vec2(scale), value);
+        }
+        finish(head * 128u + channel, value, denominator);
+        return;
+    }
+
+    uint row = group / pc.parts;
+    if (row >= pc.rows) return;
+    uint part = group % pc.parts;
+    uint head = gl_WorkGroupID.z * 2u;
+    uint kv_head = head / (pc.heads / pc.kv_heads);
+    uint index = row * pc.heads + head;
+    uint q_base = pc.q + index * 128u + channel;
+    vec2 q0 = load_f32(q_base);
+    vec2 q1 = load_f32(q_base + 128u);
+    query[channel] = vec2(q0.x, q1.x);
+    query[channel + 1u] = vec2(q0.y, q1.y);
+    barrier();
+
+    uint stop = pc.position + row + 1u;
+    uint live = min(stop, pc.window);
+    uint per_part = live / pc.parts;
+    uint remainder = live % pc.parts;
+    uint start = stop - live + part * per_part + min(part, remainder);
+    uint end = start + per_part + uint(part < remainder);
+    vec2 maximum = vec2(-3.402823466e38);
+    vec2 mass = vec2(0.0);
+    vec2 value0 = vec2(0.0), value1 = vec2(0.0);
+    for (uint tile = start; tile < end; tile += 64u) {
+        uint n = min(64u, end - tile);
+        vec2 score = vec2(0.0);
+        if (lane < n) {
+            uint base = (((tile + lane) % pc.slots) * pc.kv_heads + kv_head) * 128u;
+            for (uint d = 0u; d < 128u; d += 2u) {
+                vec2 key = cache_pair(pc.k, base + d);
+                score = fma(query[d], vec2(key.x), score);
+                score = fma(query[d + 1u], vec2(key.y), score);
+            }
+        }
+        scores[lane] = lane < n ? score * pc.scale : vec2(-3.402823466e38);
+        barrier();
+        if (lane < 8u) {
+            vec2 m = maximum;
+            for (uint j = lane; j < 64u; j += 8u) m = max(m, scores[j]);
+            maxima[lane] = m;
+        }
+        barrier();
+        if (lane == 0u) {
+            vec2 m = maxima[0];
+            for (uint j = 1u; j < 8u; ++j) m = max(m, maxima[j]);
+            tile_max = m;
+        }
+        barrier();
+        vec2 prev = exp(maximum - tile_max);
+        maximum = tile_max;
+        vec2 weight = lane < n ? exp(scores[lane] - maximum) : vec2(0.0);
+        scores[lane] = weight;
+        mass = fma(mass, prev, weight);
+        value0 *= prev.x;
+        value1 *= prev.y;
+        barrier();
+        for (uint j = 0u; j < n; ++j) {
+            uint base = (((tile + j) % pc.slots) * pc.kv_heads + kv_head) * 128u;
+            vec2 val = cache_pair(pc.v, base + channel);
+            value0 = fma(val, vec2(scores[j].x), value0);
+            value1 = fma(val, vec2(scores[j].y), value1);
+        }
+        barrier();
+    }
+    // Reduce the per-lane contributions once per partition.
+    scores[lane] = mass;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) scores[lane] += scores[lane + stride];
+        barrier();
+    }
+    vec2 denom = scores[0];
+    if (pc.parts == 1u) {
+        finish(index * 128u + channel, value0, denom.x);
+        finish((index + 1u) * 128u + channel, value1, denom.y);
+    } else {
+        uint a = pc.partials + (index * pc.parts + part) * 130u;
+        uint b = a + pc.parts * 130u;
+        store_pair(a + channel, value0);
+        store_pair(b + channel, value1);
+        if (lane == 0u) {
+            store_pair(a + 128u, vec2(maximum.x, denom.x));
+            store_pair(b + 128u, vec2(maximum.y, denom.y));
+        }
+    }
+}

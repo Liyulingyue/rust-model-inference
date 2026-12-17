@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 // Q5_0 grouped matmul: one output row per lane, the Q8 activations come
 // from the arena.
@@ -58,6 +59,8 @@ layout(push_constant) uniform PC {
     uint expert_slot;
 } pc;
 
+#include "routed_weight_row.glsl"
+
 float f16_decode(uint bits) {
     uint sign = (bits >> 15u) & 1u;
     int exponent = int((bits >> 10u) & 0x1fu);
@@ -79,12 +82,12 @@ uint weight_byte(uint slot, uint index) {
 }
 
 int q8(uint index) {
-    uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu;
+    uint value = (arena.data[pc.q8_word + routed_activation_row() * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu;
     return value >= 128u ? int(value) - 256 : int(value);
 }
 
 void main() {
-    uint token_row = gl_WorkGroupID.z / pc.group_count;
+    uint token_row = routed_activation_row();
     uint slot = gl_WorkGroupID.z % pc.group_count;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
@@ -95,7 +98,9 @@ void main() {
     // adding a constant inside the branch trips the aarch64 box shader compiler.
     uint expert_index = 0u;
     if (pc.expert_count != 0u) {
-        uint expert = arena.data[pc.expert_ids_word + token_row * pc.expert_used + pc.expert_slot];
+        uint index = routed_all_slots() ? gl_WorkGroupID.z / pc.group_count
+                                        : token_row * pc.expert_used + pc.expert_slot;
+        uint expert = arena.data[pc.expert_ids_word + index];
         expert_index = min(expert, pc.expert_count - 1u);
     }
     uint row_offset = row * row_bytes + expert_index * (rows * row_bytes);
@@ -127,5 +132,5 @@ void main() {
 
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
+    arena.data[output_word + routed_output_offset(rows, output_stride) + row] = floatBitsToUint(sum);
 }

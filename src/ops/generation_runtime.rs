@@ -41,14 +41,13 @@ impl GenerationRequest {
     }
 }
 
-/// Sampling inputs. HTTP only fills `temperature` (top_k / top_p /
-/// repetition_penalty / seed stay warn-ignored per the unification plan);
-/// the llama-family CLI path additionally uses `repetition_penalty`.
+/// Sampling inputs for the selected runtime.
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: usize,
-    pub top_p: f32,
+    /// `None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.
+    pub top_p: Option<f64>,
     pub repetition_penalty: f32,
     pub seed: Option<u64>,
 }
@@ -58,7 +57,7 @@ impl Default for SamplingParams {
         Self {
             temperature: 0.6,
             top_k: 1,
-            top_p: 1.0,
+            top_p: None,
             repetition_penalty: 1.0,
             seed: None,
         }
@@ -154,6 +153,10 @@ pub trait TextRuntime: Send {
     /// Maximum context (prompt + generated) the runtime's KV cache holds.
     /// Used by the server to reject requests that would overflow.
     fn context_length(&self) -> usize;
+    /// The model's nucleus threshold if it supports per-request `top_p` overrides.
+    fn default_top_p(&self) -> Option<f64> {
+        None
+    }
     /// Check request sampling options before starting a streaming response.
     fn validate_temperature(&self, _temperature: f32) -> Result<(), String> {
         Ok(())
@@ -304,7 +307,7 @@ mod tests {
         let params = SamplingParams::default();
         assert!((params.temperature - 0.6).abs() < f32::EPSILON);
         assert_eq!(params.top_k, 1);
-        assert!((params.top_p - 1.0).abs() < f32::EPSILON);
+        assert_eq!(params.top_p, None);
         assert!((params.repetition_penalty - 1.0).abs() < f32::EPSILON);
         assert!(params.seed.is_none());
     }

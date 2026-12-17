@@ -3153,7 +3153,36 @@ TODO-002 估的是「decode +5-8% ETE」，实测 decode +12%、prefill +37%。
 ⇒ 结论：**默认逐位不变**（gemma4 未接线 ✓）；近似档作为公共算子已经就位 ✓，
 要不要用、用在哪条路径上，由各模型自己决定 ✓。
 
-### 4.39 TODO-005 结案：「三档共用 kernel」的共用早就发生——在宏那层
+### 4.39 请求体的字节上限是内存护栏，不是策略上限
+
+**结论**（2026-12-16 审阅 #406 时定下）：HTTP 请求体的大小限制**不该承担策略**。
+策略上限是**模型的上下文**，而且仓库已经用 token 口径在做了：
+
+```
+"Prompt (N tokens) plus output budget (M) exceeds model context (C)"  →  400
+```
+
+所以字节上限只剩一件事：**内存护栏**。而它一旦被当成策略，就会出事故 ——
+`text_backend_routes` 的模板档当时**没有**挂 `DefaultBodyLimit` ⇒ 落到 axum 的
+默认 **2 MiB** ⇒ **1M token 的 prompt（≈ 3~5 MB）会在进 handler 之前就 413**，
+客户端拿到的是通用的「payload too large」，而不是模型侧那句精确的
+「exceeds model context」⇒ 排障方向被带偏。
+
+**数字**（UTF-8）：1M token ≈ 3~5 MB —— 英文 ~4 字符/token ⇒ 4 MB；中文 ~3 字节/字
+⇒ 3 MB；再加 JSON 转义与工具 schema 的 10~30%。⇒ **2 MiB 会咬**；8 MiB 只是
+「1M 上下文贴边、2M 就炸」；32 MiB 对 1M 上下文还有 6~8 倍余量。
+
+**决定**：模板档与旧文本路径**统一 32 MiB**。不抄图片那条路径的理由（那是为 base64
+图片定的），也不按「纯文本应该更小」缩到 8 MiB ⇒ 统一常量最简单、运维也看得懂。
+内存画像不变（仓库本来就能接 32 MB 的 body）。
+
+**顺带两件事**：
+① body 在拿到 generation permit **之前**就被 `Json` extractor 读完并驻留 ⇒
+「干脆不要上限」是错的（无界内存）⇒ 护栏必须留着；
+② 上限固定下来之后，它迟早会变成新的「策略上限」（上下文变大时它不跟着变）⇒
+按 `context_length` 动态推算的事记在 TODO-127（llama.cpp 那样只留 token 口径的检查）。
+
+### 4.40 TODO-005 结案：「三档共用 kernel」的共用早就发生——在宏那层
 
 2026-12-16 结案（原 TODO-005，与 TODO-004/005 审阅、rope with_table NEON 同一 PR）。
 
