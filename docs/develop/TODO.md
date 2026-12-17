@@ -555,6 +555,8 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
+- [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
+      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-133](#todo-133)。
 - [ ] **pipeline 编号没有单一来源：撞号是静默的** ——
       `src/vulkan/ops.rs` 里 pipeline 的编号是 `const XXX: usize = N`，而 shader 表是
       同一文件里一张**按顺序排的数组** ⇒ **编号就是表里的下标**，两张表必须**手工同步**。
@@ -610,8 +612,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       只留上下文检查 + 独立的内存护栏（body 在拿到生成许可前就被读完并驻留）。
       另外：这层上限**现在测不了**（注册表为空 ⇒ 路由没挂上）⇒ part 7/8 注册了模型
       后要补一条 >2 MiB body 的 HTTP 测试。详见 TODO-127。
-- [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
-      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-133](#todo-133)。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
