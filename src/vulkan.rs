@@ -739,6 +739,15 @@ impl VulkanContext {
         lines.join("\n")
     }
 
+    pub(crate) fn is_apple_integrated(&self) -> bool {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_properties(self._physical_device)
+        };
+        properties.vendor_id == 0x106b
+            && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    }
+
     pub(crate) fn supports_integer_dot_product(&self) -> bool {
         self.integer_dot_product
     }
