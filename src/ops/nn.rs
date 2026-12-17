@@ -1308,6 +1308,15 @@ pub fn attention_online(
     if let Some(output) = crate::ops::kernel::vulkan::try_attention(query, key, value, spec) {
         return Ok(output);
     }
+    Ok(attention_online_cpu(query, key, value, spec))
+}
+
+fn attention_online_cpu(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+) -> Vec<f32> {
     let mut output = vec![0.0; query.len()];
     let group_size = spec.query_heads / spec.key_value_heads;
     for query_token in 0..spec.query_tokens {
@@ -1343,7 +1352,7 @@ pub fn attention_online(
             }
         }
     }
-    Ok(output)
+    output
 }
 
 /// Online attention for long, owned sequences. Each CPU worker keeps a
@@ -1357,18 +1366,20 @@ pub(crate) fn attention_online_pooled(
     if spec.key_tokens < 1024
         || spec.query_heads != spec.key_value_heads
         || spec.query_heads < 2
-        || pool.n_threads() == 1
-        || pool.is_dispatching_here()
         || crate::ops::scalar_mode()
     {
         return attention_online(&query, &key, &value, spec);
     }
-    #[cfg(feature = "vulkan")]
-    if crate::ops::kernel::vulkan::offload_enabled() {
-        return attention_online(&query, &key, &value, spec);
-    }
-
     spec.validate(&query, &key, &value)?;
+    #[cfg(feature = "vulkan")]
+    if let Some(output) =
+        crate::ops::kernel::vulkan::try_pooled_attention(&query, &key, &value, spec)
+    {
+        return Ok(output);
+    }
+    if pool.n_threads() == 1 || pool.is_dispatching_here() {
+        return Ok(attention_online_cpu(&query, &key, &value, spec));
+    }
     let one = AttentionSpec {
         query_heads: 1,
         key_value_heads: 1,
@@ -1388,7 +1399,7 @@ pub(crate) fn attention_online_pooled(
                 }
                 packed
             };
-            let _ = results[head].set(attention_online(
+            let _ = results[head].set(attention_online_cpu(
                 &gather(&query),
                 &gather(&key),
                 &gather(&value),
@@ -1398,7 +1409,7 @@ pub(crate) fn attention_online_pooled(
     });
     // All reads have completed, so reuse Q for the token-major result.
     for (head, result) in results.into_iter().enumerate() {
-        let output = result.into_inner().ok_or("missing attention head")??;
+        let output = result.into_inner().ok_or("missing attention head")?;
         let start = head * spec.head_dim;
         for (dst, src) in query
             .chunks_exact_mut(width)
