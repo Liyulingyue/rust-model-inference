@@ -161,6 +161,20 @@ done
 
 单独检查首帧缩放时，给 `joint` 加上 `--end-to-end --reference first --resize-test`，使用默认的 32×32 目标画布。生成的 `source.png` 是 83×47 的渐变和棋盘格图，两个方向均需非整数缩放。参考实现用 Pillow Lanczos 得到 `reference.png`，再运行视觉处理器和视频 VAE。`exercise` 在 CLI 和 HTTP 上均传入原图，能同时检查缩放与后续生成。该用例应使用独立目录。
 
+## 比较两个运行入口或后端
+
+同一套权重、输入、种子和调度参数分别通过 PyTorch 对照后，还可以直接比较两份 Rust 追踪。以下命令复用上面的纯文本输出，第一组只切换入口，第二组只切换计算策略。相对误差以 `--peer-trace` 为基准。两个文件分别检查顺序、形状、时间窗口和有限性。较长的请求应提供对应的 `--steps`、`--frames`、`--width` 和 `--height`。
+
+```sh
+BASE="$OUT/t2va-$FMT-cpu-cli/trace.jsonl"
+for peer in cpu-http vulkan-cli; do
+  "$PY" -m tools.oracle.minimax_h3.compare \
+    --trace "$OUT/t2va-$FMT-$peer/trace.jsonl" --peer-trace "$BASE" || exit 1
+done
+```
+
+两次执行可能共享同一个实现错误，因此跨入口和跨后端比较只作为补充。测量存储精度的影响时，使用 `--oracle` 和 `--source` 分别指定两份独立计算的参考。
+
 ## 判据
 
 `compare.py` 要求检查点完整、有序、元素数一致、数值有限。拼接 RGB 前根据请求的尺寸和帧数校验每个解码窗口，前面的窗口各输出 17 帧，最后一个窗口输出 22 帧。离散 token、标签、索引、形状、分片哈希按精确值检查。浮点和有损路径报告最大绝对差、RMSE、相对 RMSE 和余弦相似度。相对 RMSE 为差值 L2 范数除以参考 L2 范数，分母下限 `1e-12`。

@@ -1,8 +1,9 @@
-"""Compare one Rust parity trace with pinned, independently computed H3 outputs."""
+"""Compare a Rust H3 trace with the pinned reference or a second runtime trace."""
 
 import argparse
 import json
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -155,6 +156,13 @@ def check_mp4(path, arrays, width, height, frames):
 
 
 def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22):
+    peer = isinstance(oracle, Mapping)
+    if peer:
+        if source is not None:
+            raise ValueError("storage loss requires an independent reference")
+        if not arrays or arrays.keys() != oracle.keys():
+            raise ValueError("peer trace checkpoint set mismatch")
+
     # Each stream packs frozen reference rows before the generated suffix.
     # Check both regions independently so the longer one cannot mask errors.
     video_size = ((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32) * 96
@@ -173,7 +181,7 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
 
     results = {}
     for key, actual in arrays.items():
-        expected = reference(oracle, key)
+        expected = oracle[key] if peer else reference(oracle, key)
         score = stream(key, actual, expected)
         if "generated" in score:
             score["ok"] = score["ok"] and score["conditioning"]["ok"] and score["generated"]["ok"]
@@ -196,7 +204,9 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", type=Path, required=True)
-    parser.add_argument("--oracle", type=Path, required=True)
+    baseline = parser.add_mutually_exclusive_group(required=True)
+    baseline.add_argument("--oracle", type=Path)
+    baseline.add_argument("--peer-trace", type=Path, help="compare two executions of the same request")
     parser.add_argument(
         "--source", type=Path, help="measure storage loss separately against original parameters"
     )
@@ -206,10 +216,16 @@ def main():
     parser.add_argument("--height", type=int, default=32)
     parser.add_argument("--frames", type=int, default=22)
     args = parser.parse_args()
-    arrays = records(args.trace, args.steps, width=args.width, height=args.height, frames=args.frames)
-    results = measurements(
-        arrays, args.oracle, args.source, width=args.width, height=args.height, frames=args.frames
-    )
+    geometry = dict(width=args.width, height=args.height, frames=args.frames)
+    oracle = args.oracle
+    if args.peer_trace is not None:
+        if args.source is not None:
+            parser.error("--source requires --oracle")
+        if args.trace.samefile(args.peer_trace):
+            parser.error("--peer-trace must be a different execution")
+        oracle = records(args.peer_trace, args.steps, **geometry)
+    arrays = records(args.trace, args.steps, **geometry)
+    results = measurements(arrays, oracle, args.source, **geometry)
     passed = all(item["ok"] for item in results.values())
     if args.mp4:
         results["media"] = check_mp4(args.mp4, arrays, args.width, args.height, args.frames)

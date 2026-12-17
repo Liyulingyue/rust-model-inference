@@ -33,6 +33,29 @@ class ComparisonTest(unittest.TestCase):
                 result = json.loads(json.dumps(compare(key, actual, x), allow_nan=False))
                 self.assertIs(result["ok"], actual is x)
 
+    def test_peer_traces_use_numeric_tolerances_and_separate_generated_rows(self):
+        key = "latents.video.0"
+        generated = 7 * 96
+        baseline = np.ones(8 * generated, dtype="<f4")
+        peer = {key: baseline, "ids": np.array([32, 8251], dtype="<f4")}
+        current = {key: baseline * 1.0001, "ids": peer["ids"] + 1}
+        scores = measurements(current, peer)
+        self.assertTrue(scores[key]["ok"])
+        self.assertFalse(scores["ids"]["ok"])
+        current[key][-generated:] *= 1.01
+        self.assertTrue(compare(key, current[key], baseline)["ok"])
+        scores = measurements(current, peer)
+        self.assertTrue(scores[key]["conditioning"]["ok"])
+        self.assertFalse(scores[key]["generated"]["ok"])
+        self.assertFalse(scores[key]["ok"])
+
+    def test_peer_requires_matching_checkpoints_and_is_not_a_storage_reference(self):
+        x = {"pcm": np.ones(8, dtype="<f4")}
+        with self.assertRaisesRegex(ValueError, "checkpoint"):
+            measurements(x, {**x, "pixels": x["pcm"]})
+        with self.assertRaisesRegex(ValueError, "storage"):
+            measurements(x, x.copy(), Path("source"))
+
     def test_storage_loss_is_reported_separately(self):
         with tempfile.TemporaryDirectory() as directory:
             oracle = Path(directory)
