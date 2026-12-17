@@ -98,8 +98,9 @@ impl Runtime {
                 return Err("Non-finite Thinker logits".into());
             }
             #[cfg(feature = "parity-trace")]
-            crate::parity_trace::report(crate::parity_trace::checkpoint(
+            crate::parity_trace::report(crate::parity_trace::checkpoint_at(
                 "edgeinstant.logits",
+                None,
                 Some(step),
                 &[logits.len()],
                 &logits,

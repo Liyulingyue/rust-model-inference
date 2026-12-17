@@ -222,7 +222,11 @@ impl Plan {
         }
         if !waves.is_empty() {
             let special = load_f32_tensor(source, "audio_special.weight", &[2048, 3])?;
-            for (&id, row) in self.ids.iter().zip(emb.chunks_exact_mut(WIDTH)) {
+            for (&id, row) in self
+                .ids
+                .iter()
+                .zip(emb.as_chunks_mut::<WIDTH>().0.iter_mut())
+            {
                 let i = match id {
                     248070 => 0,
                     248071 => 1,

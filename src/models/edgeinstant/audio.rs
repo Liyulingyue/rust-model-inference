@@ -130,7 +130,7 @@ fn tower_input(
     let mut hidden = Linear::from_source(s, "audio_tower.conv_out.weight", None, 7680, 1024)?
         .forward(pool, &packed, rows)?;
     // Positional embeddings restart at each 100-frame CNN boundary.
-    for (t, row) in hidden.chunks_exact_mut(1024).enumerate() {
+    for (t, row) in hidden.as_chunks_mut::<1024>().0.iter_mut().enumerate() {
         for i in 0..512 {
             let phase = (t % 13) as f32 * (-10000f32.ln() * i as f32 / 511.).exp();
             let (sin, cos) = phase.sin_cos();

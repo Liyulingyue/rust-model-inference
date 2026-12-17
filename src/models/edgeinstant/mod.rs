@@ -39,6 +39,7 @@ pub(crate) fn thinker(source: &dyn TensorSource) -> Result<Qwen35Model<'_>, Stri
     let c = Qwen35Config::from_source_for_arch(source, ARCH)?;
     if c.n_embd != WIDTH
         || c.n_layer != 24
+        || c.is_recurrent.len() != 24
         || c.n_nextn != 0
         || c.n_head != 8
         || c.n_head_kv != 2
@@ -69,7 +70,7 @@ pub(crate) fn thinker(source: &dyn TensorSource) -> Result<Qwen35Model<'_>, Stri
     let matrices = &[F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4K, Q5K, Q6K];
     tensor(source, "token_embd.weight", &[2048, 248320], matrices)?;
     tensor(source, "output_norm.weight", &[2048], &[F32])?;
-    for i in 0..24 {
+    for (i, &recurrent) in c.is_recurrent.iter().enumerate() {
         let check = |name: &str, dims: &[u64], types: &[GGMLType]| {
             tensor(source, &format!("blk.{i}.{name}"), dims, types)
         };
@@ -82,7 +83,7 @@ pub(crate) fn thinker(source: &dyn TensorSource) -> Result<Qwen35Model<'_>, Stri
         linear("ffn_gate", 2048, 6144)?;
         linear("ffn_up", 2048, 6144)?;
         linear("ffn_down", 6144, 2048)?;
-        if c.is_recurrent[i] {
+        if recurrent {
             for (name, rows) in [
                 ("attn_qkv", 6144),
                 ("attn_gate", 2048),
