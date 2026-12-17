@@ -149,3 +149,13 @@ python -m tools.oracle.edgeinstant.voice_reference "$SRC" "$UPSTREAM" "$V" \
 Run `python -m tools.oracle.edgeinstant.kv_stats "$W/measure" "$W/half"` after checking both matrices. The paired report requires matching inputs, greedy sequences and choices. It reports maximum changes in selected logits and probabilities for each precision and backend. Use `--formats q8_0` for a single storage format.
 
 For a clocked microphone test replace `--only stdio` above with `--only paced` and use a fresh directory. This sends a warm-up frame, clears the acoustic window, sends the recording plus silence every 160 ms and checks that the reported frame counts account for the entire input. It adds up to two silence frames after draining the queue to allow two consecutive endpoint observations.
+
+For a sampled Chinese utterance, keep the published sampling policy and fix the Rust seed to 42. This check compares CLI output against the HTTP service using the same weights and sampler. The transcription is a smoke check on one short utterance.
+
+```sh
+python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/sampled" \
+  --compute cpu --kv-cache f16 --only sampled
+"$B/rust-model-inference" --model "$G/edgeinstant-q8_0.gguf" --mmproj "$G/edgeinstant-mmproj.gguf" \
+  --audio "$W/sampled/zh.wav" --prompt 'Transcribe this audio.' --temp 0 \
+  --kv-cache f16 --max-tokens 38 --threads 4 --compute cpu
+```

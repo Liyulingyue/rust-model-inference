@@ -42,5 +42,67 @@
       "vulkan": 2.505,
       "pytorch_cpu": 5.889
     }
+  },
+  "voice": {
+    "unit": "s",
+    "notes": "Same M4, 4 threads, concurrent verification work. Single observations reflect memory and device contention. No parity trace. The speech heads and codec run on CPU.",
+    "microphone": {
+      "input": "One 3.84 s window, zero-padded English recording, 52 rows, first 8 layers, through probabilities. Includes preprocessing, excludes model construction.",
+      "weights": "BF16 Thinker, F32 audio and state heads. Official CPU loads the same published weights expanded to F32.",
+      "f16_kv": {
+        "cpu": 9.53364,
+        "auto": 8.00912,
+        "vulkan": 9.28012
+      },
+      "f32_kv": {
+        "cpu": 12.98969,
+        "auto": 7.46314,
+        "vulkan": 10.57538
+      },
+      "pytorch_cpu": 24.66494
+    },
+    "forced_greedy_utterance": {
+      "input": "Hello. Two fixed F32 conditioning rows, greedy Talker through EOS, 7 frames including streaming codec, excludes Thinker.",
+      "audio_duration": 0.56,
+      "cpu": 6.36433,
+      "pytorch_cpu": 0.92148
+    },
+    "duplex": {
+      "weights": "Q8_0, F16 KV, Vulkan, local JSONL",
+      "one_frame_at_a_time": {
+        "frames": 30,
+        "first": 2.43517,
+        "median": 0.78749,
+        "decision": "listen"
+      },
+      "paced": {
+        "interval": 0.16,
+        "frames": 30,
+        "state_readings": 6,
+        "elapsed_to_last_state": 6.08101,
+        "decision": "listen",
+        "elapsed_to_decision": 17.76518,
+        "extra_silence_frames": 2
+      }
+    },
+    "repeat_after_matrix": {
+      "notes": "Same executables, inputs and machine, after the other model tests exited. Host background load was not controlled.",
+      "forced_greedy_utterance_cpu": 4.67318,
+      "one_frame_at_a_time": {
+        "frames_before_exit": 27,
+        "first": 1.05766,
+        "median": 0.80056,
+        "decision": "listen"
+      },
+      "paced": {
+        "interval": 0.16,
+        "frames": 30,
+        "state_readings": 7,
+        "elapsed_to_last_state": 5.51613,
+        "decision": "listen",
+        "elapsed_to_decision": 11.72896,
+        "extra_silence_frames": 2
+      }
+    }
   }
 }

@@ -238,7 +238,7 @@ def main():
     p.add_argument("--kv-cache", choices=["f16", "f32"], default="f16")
     p.add_argument("--port", type=int, default=19676)
     p.add_argument("--trace", action="store_true")
-    p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio", "paced"])
+    p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio", "paced", "sampled"])
     p.add_argument("--fixtures", type=Path)
     args = p.parse_args()
     if args.only in ("media", "stdio", "paced") and not args.fixtures:
@@ -254,6 +254,10 @@ def main():
                    RMI_PARITY_FILTER="edgeinstant.voice_feature,edgeinstant.microphone,edgeinstant.candidate,edgeinstant.input")
     if args.only in ("stdio", "paced"):
         return replay(args, common, env)
+    sample = "你好，欢迎使用语音助手。"
+    if args.only == "sampled":
+        subprocess.run([args.bin / "rust-model-inference", *common, "--tts", "--prompt", sample,
+                        "--seed", "42", "--out", out / "zh.wav"], env=env, check=True, timeout=600)
     if args.only in (None, "cli"):
         for name, opts in [("read", ["--tts", "--prompt", "Hello."]),
                            ("reply", ["--prompt", "Say Hello.", "--max-tokens", "3"])]:
@@ -277,6 +281,13 @@ def main():
                         break
                 except OSError:
                     time.sleep(.2)
+            if args.only == "sampled":
+                url = f"http://127.0.0.1:{args.port}/v1/audio/speech"
+                data = json.dumps(dict(input=sample, seed=42)).encode()
+                req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    report("sampled CLI-HTTP", waveform((out / "zh.wav").read_bytes()), waveform(r.read()))
+                return
             if args.only in (None, "http"):
                 url = f"http://127.0.0.1:{args.port}/v1/audio/speech"
                 def request(text="Hello.", **params):
