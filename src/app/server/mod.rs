@@ -2295,8 +2295,20 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .audio_mmproj
         .as_deref()
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
-    let media =
-        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?;
+    let media = if arch == crate::models::edgeinstant::ARCH {
+        if options.tts_model.is_some() || options.tts_mmproj.is_some() {
+            return Err("EdgeInstant currently generates text only".into());
+        }
+        if options.kv_format_explicit && options.kv_format != crate::app::cli::KvFormat::F32 {
+            return Err("EdgeInstant requires F32 KV".into());
+        }
+        Some(MediaCapabilities {
+            audio: mmproj.is_some(),
+            video: mmproj.is_some(),
+        })
+    } else {
+        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?
+    };
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
             crate::models::mage_vl::validate_components(source.as_ref(), vision.as_ref())?;
@@ -2353,7 +2365,10 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
                 || matches!(
                     arch.as_str(),
-                    crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
+                    crate::models::edgeinstant::ARCH
+                        | crate::models::sensenova_loop::ARCH
+                        | "aion_instruct"
+                        | "qwen4exp"
                 )
                 || crate::models::inkling2::is_arch(&arch)
                 || dspark_path.is_some()

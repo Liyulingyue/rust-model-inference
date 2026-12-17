@@ -868,6 +868,11 @@ fn generate(
         max_new_tokens: request.max_tokens,
         sampling: SamplingParams {
             temperature: request.temperature,
+            top_k: if runtime.arch() == crate::models::edgeinstant::ARCH {
+                0
+            } else {
+                SamplingParams::default().top_k
+            },
             repetition_penalty: 1.0,
             ..SamplingParams::default()
         },

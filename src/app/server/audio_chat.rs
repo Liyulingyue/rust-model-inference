@@ -266,7 +266,7 @@ fn decode_video(
         return Err("video input requires --mmproj with the vision component".into());
     }
     let bytes = upload_bytes(video, "video")?;
-    crate::app::media::video::decode_upload(&bytes)
+    crate::app::media::video::decode_upload(&bytes, &text.arch)
         .map(Arc::new)
         .map(Some)
 }
@@ -539,6 +539,7 @@ pub(super) async fn handle(
         let images = decode_images(&request.images)?;
         let video = decode_video(request.video.as_deref(), text)?;
         let prompt = crate::app::audio_chat::user_prompt(
+            &text.arch,
             &request.prompt,
             usize::from(request.audio.is_some()),
             images.len(),
@@ -553,6 +554,9 @@ pub(super) async fn handle(
             request.max_tokens,
             request.temperature,
         )?;
+        if text.arch == crate::models::edgeinstant::ARCH {
+            generation.sampling.top_k = 0;
+        }
         generation.images = images;
         generation.video = video;
         if request.audio.is_none() {
@@ -562,7 +566,11 @@ pub(super) async fn handle(
                 .validate_video_request(&generation)?;
             return Ok((generation, Vec::new(), permit));
         }
-        let prompt_len = if let Some(video) = generation.video.as_deref() {
+        let prompt_len = if let Some(video) = generation
+            .video
+            .as_deref()
+            .filter(|_| text.arch != crate::models::edgeinstant::ARCH)
+        {
             crate::models::sophon_realtime::video::expand_ids(
                 &text.tokenizer,
                 &generation.token_ids,

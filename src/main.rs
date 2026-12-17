@@ -179,6 +179,7 @@ fn main() {
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
+        println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f32]. Text output only.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         return;
     }
@@ -1037,6 +1038,34 @@ fn main() {
         app::run_or_exit(Err(
             "speculative decoding requires a text-only prompt".into()
         ));
+        return;
+    }
+
+    if arch == rust_model_inference::models::edgeinstant::ARCH {
+        if options.embedding
+            || tts_mmproj.is_some()
+            || options.voice.is_some()
+            || options.chat_template.is_some()
+            || options.rerank
+            || options.tts
+            || options.dump_logits
+            || tts_model.is_some()
+            || options.effective_mtp_draft() > 0
+            || options.dspark_model.is_some()
+            || options.effective_ngram_draft() > 0
+        {
+            app::run_or_exit(Err(
+                "Unsupported EdgeInstant task or speculative decoding option".into(),
+            ));
+        } else if options.kv_format_explicit && options.kv_format != app::cli::KvFormat::F32 {
+            app::run_or_exit(Err("EdgeInstant requires F32 KV".into()));
+        } else {
+            app::run_or_exit(app::audio_chat::run_cli(
+                source.clone(),
+                &options,
+                n_threads,
+            ));
+        }
         return;
     }
 

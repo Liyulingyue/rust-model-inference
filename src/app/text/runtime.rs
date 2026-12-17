@@ -342,6 +342,8 @@ pub(crate) fn build_text_runtime_with_media(
         "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
     ) {
         Box::new(HybridTextRuntime::new(options)?)
+    } else if arch == crate::models::edgeinstant::ARCH {
+        Box::new(crate::models::edgeinstant::Runtime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {

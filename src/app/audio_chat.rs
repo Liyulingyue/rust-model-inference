@@ -24,11 +24,15 @@ impl Media<'_> {
 }
 
 pub(crate) fn user_prompt(
+    arch: &str,
     prompt: &str,
     audios: usize,
     images: usize,
     video: Option<&VideoInput>,
 ) -> Result<String, String> {
+    if arch == crate::models::edgeinstant::ARCH {
+        return crate::models::edgeinstant::user_prompt(prompt, audios, images, video);
+    }
     let user = crate::models::sophon_realtime::audio::prompt_text(prompt, audios);
     if let Some(video) = video {
         return crate::models::sophon_realtime::video::prompt_text(&user, images, video);
@@ -40,6 +44,7 @@ pub(crate) fn user_prompt(
 }
 
 fn media_prompt(
+    arch: &str,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
     media: Media<'_>,
@@ -51,6 +56,7 @@ fn media_prompt(
         template,
         Some(system),
         &user_prompt(
+            arch,
             payload,
             media.audio.len(),
             media.images.len(),
@@ -61,6 +67,7 @@ fn media_prompt(
 }
 
 fn score_prompt(
+    arch: &str,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
     media: Media<'_>,
@@ -68,6 +75,7 @@ fn score_prompt(
     question: &super::jev::single::PreparedQuestion,
 ) -> Result<Vec<u32>, String> {
     media_prompt(
+        arch,
         tokenizer,
         template,
         media,
@@ -77,6 +85,7 @@ fn score_prompt(
 }
 
 fn grouped_prompt(
+    arch: &str,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
     media: Media<'_>,
@@ -84,6 +93,7 @@ fn grouped_prompt(
     question: &super::jev::types::PreparedGroupedQuestion,
 ) -> Result<Vec<u32>, String> {
     media_prompt(
+        arch,
         tokenizer,
         template,
         media,
@@ -142,7 +152,14 @@ impl super::jev::single::JevScorer for MediaScorer<'_> {
         context: &str,
         q: &super::jev::single::PreparedQuestion,
     ) -> Result<(Vec<char>, Vec<u32>), String> {
-        let ids = score_prompt(self.tokenizer, self.template, self.media, context, q)?;
+        let ids = score_prompt(
+            self.runtime.arch(),
+            self.tokenizer,
+            self.template,
+            self.media,
+            context,
+            q,
+        )?;
         validate_media_request(self.runtime, ids.clone(), self.media)?;
         Ok((super::jev::single::jev_labels(q), ids))
     }
@@ -163,7 +180,14 @@ impl super::jev::grouped::JevGroupedScorer for MediaScorer<'_> {
         context: &str,
         q: &super::jev::types::PreparedGroupedQuestion,
     ) -> Result<(Vec<Vec<char>>, Vec<u32>), String> {
-        let ids = grouped_prompt(self.tokenizer, self.template, self.media, context, q)?;
+        let ids = grouped_prompt(
+            self.runtime.arch(),
+            self.tokenizer,
+            self.template,
+            self.media,
+            context,
+            q,
+        )?;
         validate_media_request(self.runtime, ids.clone(), self.media)?;
         Ok((super::jev::grouped::allocate_group_labels(q), ids))
     }
@@ -184,7 +208,14 @@ pub(crate) fn validate_score(
 ) -> Result<(), String> {
     super::jev::single::verify_label_tokens_single(tokenizer)?;
     for question in super::jev::prepare_jev_questions(questions, positive)? {
-        let ids = score_prompt(tokenizer, template, media, context, &question)?;
+        let ids = score_prompt(
+            runtime.arch(),
+            tokenizer,
+            template,
+            media,
+            context,
+            &question,
+        )?;
         validate_media_request(runtime, ids, media)?;
     }
     Ok(())
@@ -227,7 +258,14 @@ pub(crate) fn validate_grouped_score(
 ) -> Result<(), String> {
     super::jev::single::verify_label_tokens_single(tokenizer)?;
     for question in super::jev::prepare_jev_grouped_questions(questions, mode)? {
-        let ids = grouped_prompt(tokenizer, template, media, context, &question)?;
+        let ids = grouped_prompt(
+            runtime.arch(),
+            tokenizer,
+            template,
+            media,
+            context,
+            &question,
+        )?;
         validate_media_request(runtime, ids, media)?;
     }
     Ok(())
@@ -290,6 +328,7 @@ pub fn run_cli(
     options: &super::CliOptions,
     threads: usize,
 ) -> Result<(), String> {
+    let arch = super::arch_of(source.as_ref());
     let audio = options
         .audio
         .as_deref()
@@ -298,7 +337,7 @@ pub fn run_cli(
     let video = options
         .video
         .as_deref()
-        .map(super::media::video::decode)
+        .map(|path| super::media::video::decode(path, &arch))
         .transpose()?
         .map(Arc::new);
     let images = options
@@ -329,6 +368,7 @@ pub fn run_cli(
     };
     let (max_tokens, temperature) = super::resolve_cli_generation_options(options);
     let prompt = user_prompt(
+        &arch,
         options.prompt.as_deref().unwrap_or_default(),
         usize::from(audio.is_some()),
         images.len(),
@@ -339,11 +379,22 @@ pub fn run_cli(
         &tokenizer,
         &template,
         &prompt,
-        Some(options.video.is_some() && options.thinking.unwrap_or(false)),
+        Some(
+            (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
+                && options.thinking.unwrap_or(false),
+        ),
         max_tokens,
         temperature,
     )?;
     request.sampling.repetition_penalty = options.effective_repetition_penalty();
+    if arch == crate::models::edgeinstant::ARCH {
+        if prompt.is_empty() && !options.jev {
+            return Err("EdgeInstant requires a prompt or media".into());
+        }
+        request.sampling.seed = options.seed.map(|n| n as u64);
+        request.sampling.top_k = options.top_k.unwrap_or(0);
+        request.sampling.top_p = options.top_p.unwrap_or(1.0);
+    }
     request.images = images;
     request.video = video;
     let mut speech = if let Some(path) = options.tts_model.as_deref() {
