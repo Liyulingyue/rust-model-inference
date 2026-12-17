@@ -245,7 +245,11 @@ cargo test --profile release-fast --features vulkan --lib qwen3_f32_kv_contract 
 * The Vulkan numbers cover the 0.6B Q8_0 on one RTX 3060 Ti. They are not a
   property of the model: on the aarch64 host in `docs/develop/TODO.md`
   TODO-031 the resident decoder loses to the CPU, so the speedup is a
-  device-and-host fact.
+  device-and-host fact. **That aarch64 reading is itself under review**
+  (TODO-031's table was measured on 2026-10-21, on a device another tenant
+  held at 79-92%, and the operator set has changed since -- 33 shaders then,
+  111 now), so treat it as *not yet established* rather than as a property
+  of that host; TODO-031 carries the re-measurement checklist.
 * The F32 KV device path is inside the model contract but not bitwise equal
   to the CPU, so a long greedy generation can diverge from the CPU answer
   (measured: after ~90 tokens). The F16 KV path is bitwise equal and is the
