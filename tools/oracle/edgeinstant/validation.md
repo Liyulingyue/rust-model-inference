@@ -159,6 +159,8 @@ Q4_K 视频题是设备间偏差最大的样例。原始权重、Q4_K 同格式�
 
 ## 回归和已知限制
 
+语音设备缓存、BF16 流式投影、Apple M 系列双工调度和麦克风窗口的后续验证见[分段实测](streaming.md)。下列早期数据对应各自注明的执行路径。
+
 - `boundaries.py` 检查裸模型请求图片/音频、误传主权重作投影器或语音组件、超出上下文及缺少语音组件的参数均被拒绝。缺少媒体的占位符请求和超出上下文请求在 SSE 开始前返回 HTTP 400。
 - 在 `e1d564d9` 基线和本分支用同一输入 `2+2=` 生成三步。Qwen3-0.6B-Q8_0 的 CPU、Auto、Vulkan CLI 输出与 HTTP choices 均未改变。Qwen2.5-0.5B-Instruct-Q4_0 的 CPU、Auto CLI 输出不变，HTTP 文本接口与严格 Vulkan 的原有限制仍在。没有对所有共用调用方宣称真实权重回归。
 - 默认库测试基线为 2262 通过、157 忽略、2 失败。接入后为 2265 通过、157 忽略、2 失败。同样的两个既有逐位断言分别是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。没有修改其判定标准。编译目标仍为原来的 9 个二进制。

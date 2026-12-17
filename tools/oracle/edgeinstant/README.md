@@ -161,6 +161,34 @@ python "$O/check_voice.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/sampled" \
 ```
 
 
+### Resident decoders and streaming projections
+
+Use a single server for the cold prompt, streaming repetition, a different prompt and the original prompt again. The last two calls must reuse both the device decoder and the fixed silence prefix. The check compares PCM samples exactly across equal greedy requests and requires zero additional static upload bytes. It does not apply the prefix to replies.
+
+```sh
+for fmt in bf16 q8_0; do
+  python3 tools/oracle/edgeinstant/check_voice.py "$B" "$G/edgeinstant-$fmt.gguf" \
+    "$W/residency-$fmt" --only http --compute vulkan --kv-cache f16 --residency
+done
+cargo test --locked --features vulkan --lib streaming_bf16_handles -- --ignored --nocapture
+cargo test --locked --lib trimmed_mel_tests
+```
+
+The device test covers three projections with unequal widths, padded input and output strides, activation rounding and 1, 7, 8 and 35 rows. The rolling mel tests compare the raw and normalized columns bitwise. See [the M4 runs](streaming.md) for backend choices, upstream errors, timings and playback stalls.
+
+### Apple MPS reference
+
+Use the local checkout and F32 probes generated above. Run one process at a time. The first command waits for device completion at the measured boundaries, including the first audio chunk. The second also waits between stages to match the instrumented profile. Both use four CPU threads, BF16 on MPS, greedy speech and the original upstream runtime. These probes time model computations and do not run concurrent capture and playback.
+
+```sh
+PYTORCH_ENABLE_MPS_FALLBACK=0 python "$O/mps_clock.py" "$SRC" "$UPSTREAM" \
+  "$EDGEINSTANT_REFERENCE" "$W/mps.json"
+PYTORCH_ENABLE_MPS_FALLBACK=0 python "$O/mps_clock.py" "$SRC" "$UPSTREAM" \
+  "$EDGEINSTANT_REFERENCE" "$W/mps-stages.json" --stage-sync
+```
+
+Each series excludes one warm-up. Compare the eight microphone calls to `duplex_clock.py --serial 9` below. Compare the three candidate calls and four utterances to the resident candidate and warm utterance lines of the Vulkan probes. For the HTTP read comparison, keep the Rust server running, issue four greedy streaming `Hello.` requests to `/v1/audio/speech` using PCM, and time the first 3,840 bytes and the complete body. Retain the cold request separately. Use the same device policy, KV type, context capacity and prompt batch size throughout a series.
+
 ### Concurrent capture and playback
 
 Run the following on a quiet machine. Leave parity and compute tracing unset for timings. The client warms up one microphone window, commits manually, then starts replaying the recording when the first PCM frame arrives. It feeds 2,560 samples every 160 ms and acknowledges each 1,920-sample output only after 80 ms of simulated playback. It verifies sequence numbers, the amount of audio played and every microphone state including the backlog after playback. During an underrun, the client reports that playback is inactive. The recording is padded with silence if needed. No audio devices are opened.
@@ -172,7 +200,7 @@ python "$O/duplex_clock.py" "$B" "$G/edgeinstant-q8_0.gguf" "$W/fixtures/spoken.
 
 Pass `--serial 9` instead to send only the first nine microphone frames and wait for each reply. The median excludes the first call. Run again in a separate process with `RMI_COMPUTE_TRACE=1` to check deltas between consecutive `state_head` counters. Stop other benchmarks before comparing timings.
 
-Use `--capture-frames 6` for a bounded 960 ms recording. The default keeps recording until playback ends. A full manual queue is an error. The first PCM interval includes reply setup, excluding microphone warm-up. Playback stalls are measured with no initial playback buffer. Compare the state latency with 160 ms and the maximum PCM gap with 80 ms. For the automatic endpoint policy, run `check_voice.py --only paced` separately. State events there may cover several frames.
+Use `--capture-frames 6` for a bounded 960 ms recording. The default keeps recording until playback ends. A full manual queue is an error. The first PCM interval includes reply setup, excluding microphone warm-up. Playback stalls are measured with no initial playback buffer. `states_over_160ms` counts microphone observations that arrived after the next input deadline. `gaps_over_80ms` counts long PCM intervals. A burst can build a playback buffer, so check `playback_stall_s` independently. Serial replay reports `warm_states_over_160ms` after excluding the cold first observation. For the automatic endpoint policy, run `check_voice.py --only paced` separately. State events there may cover several frames.
 
 ### Additional alignment checks
 
