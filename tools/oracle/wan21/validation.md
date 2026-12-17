@@ -19,7 +19,9 @@ F32 以原始 checkpoint 的 CPU 输出为参考。其余格式由独立 NumPy �
 
 ## 端到端矩阵
 
-每格分别运行 CLI 和真实 HTTP 请求。全部 54 次生成通过同权重对齐，每个格式和后端内的 CLI 与 HTTP MP4 字节一致。Auto 和严格 Vulkan 的 36 次生成也分别与对应的 CPU 入口对齐，浮点 checkpoint 的最大相对 RMSE 为 `1.6593e-5`。完整数值、返回码和本次运行的本地报告目录见 [matrix.json](matrix.json)。
+每格分别运行 CLI 和真实 HTTP 请求。全部 54 次生成通过同权重对齐，每个格式和后端内的 CLI 与 HTTP MP4 字节一致。Auto 和严格 Vulkan 的 36 次生成也分别与对应的 CPU 入口对齐，浮点 checkpoint 的最大相对 RMSE 为 `1.6593e-5`。
+
+[matrix.json](matrix.json) 的 62 个 `evidence` 路径相对于该文件，指向仓库中的 [31 份配对报告](reports/)。报告涵盖 54 次主样例、6 次补充生成及 2 次预期拒绝。每份分列 CLI 和 HTTP 的状态、耗时和成片 SHA-256。两个入口逐项结果相同，报告共用一组 `same_weight` 指标。有 CPU 对照时另列 `vs_cpu`。[Q4_K Auto 示例](reports/tiny/q4_k-auto.json) · [无设备拒绝示例](reports/tiny/q4_0-vulkan-no-device.json)
 
 | GGUF | CPU（CLI / HTTP） | Auto（CLI / HTTP） | 严格 Vulkan（CLI / HTTP） |
 | --- | --- | --- | --- |
@@ -39,7 +41,7 @@ F32 以原始 checkpoint 的 CPU 输出为参考。其余格式由独立 NumPy �
 | Auto | 1408 / 456 | 0 / 480 | 937 |
 | 严格 Vulkan | 0 / 1864 | 0 / 480 | 2345 |
 
-Auto 将部分小矩阵交给 CPU。umT5 相对位置偏置注意力、RoPE、归一化和采样器在 CPU 执行。VAE 使用共享 Conv3D 和注意力分发。
+Auto 将部分小矩阵交给 CPU。umT5 相对位置偏置注意力、RoPE、归一化和采样器在 CPU 执行。VAE 使用共享 Conv3D 和注意力分发。严格 Vulkan 的 CLI 与 HTTP 服务启动时打印一次 `backend=partial arch=wan21`。
 
 额外验证包括 F32 CPU DPM++（同主样例尺寸）和 F32 CPU 96×64、9 帧 UniPC，两种入口均通过。较大样例的 MP4 解码 RMSE / 255 为 `0.0173062`。隐藏 Vulkan loader 和 ICD 后，Q4_0 Auto 在两种入口均回退 CPU，严格 Vulkan CLI 和服务启动均报错。在最终构建上，9 种格式全部通过 HTTP 健康检查，F32 CPU CLI 复测通过 45 项比较，Q4_0 CPU 的 CLI 和 HTTP 文档示例也各通过 45 项比较。
 
@@ -54,11 +56,19 @@ HTTP 实测覆盖 400（几何、未知模型）、404（路由）、413（过�
 | 4 步 Auto CLI | 45/45 | 1440 | 0.000189 | 0.000142 | 0.0000491 | 0.01682 |
 | 4 步 Auto HTTP | 45/45 | 1440 | 0.000189 | 0.000142 | 0.0000491 | 0.01682 |
 | 4 步严格 Vulkan CLI | 45/45 | 1448 | 0.000209 | 0.000157 | 0.0000559 | 0.01655 |
+| 4 步严格 Vulkan HTTP | 45/45 | 1448 | 0.000209 | 0.000157 | 0.0000559 | 0.01655 |
 | 12 步 Auto CLI | 117/117 | 4320 | 0.000183 | 0.000105 | 0.0000506 | 0.01586 |
+| 12 步 Auto HTTP | 117/117 | 4320 | 0.000183 | 0.000105 | 0.0000506 | 0.01586 |
 
-4 步 Auto 的 CLI 与 HTTP 成片字节相同。严格 Vulkan 还将 8 组输出投影交给设备，和 Auto 的成片像素有差异，归一化 RMSE 为 0.01633。原 16×16 的 Q4_K Auto CLI 样例保留原投影路径，41 个张量文件和 MP4 均与改动前逐字节相同。
+评审修订后复跑了表中全部六项。相同步数和后端的 CLI 与 HTTP 成片逐字节一致。[分块对照数据](q4_k_tiled.json) 中的 `validation` 按步数、后端和入口分别记录成片 SHA-256 和分块调度次数。每条 `compute shader=q4_k_weight_only_tiled` 日志算一次，按网格尺寸分组后求和。严格 Vulkan 在 4 步时还将 8 组输出投影交给设备。
 
-开启 Vulkan 的 release-fast 库测试在基线 `054428e` 上有 2461 项通过、7 项失败、398 项忽略，改动后有 2462 项通过、7 项失败、399 项忽略。失败名单不变，涉及 Z-Image 两项、Gemma4 一项、attention value 一项及 Nemotron SSM 三项。单独运行的 9 项 Vulkan 设备测试全部通过，覆盖 Q4_K 分块、宽范围 F32 输入、分组尾块和原有通用解码器。全量 SPIR-V 复编与校验通过。
+4 步 Auto 与严格 Vulkan 的 CLI 成片分别解码为 9 帧 RGB24。`auto_vs_strict_vulkan_4_steps` 记录每帧的通道差平方和。总和除以 165,888 个通道值后开方，再除以 255，得到两种模式之间的归一化 RMSE **0.01633**。表中最后一列各自以官方 CPU 为参考。
+
+16×16 的 Q4_K Auto CLI 仅有两个 patch token，未启用分块。`tiny_4_steps_auto` 列出优化前后 41 个 F32 张量文件和 MP4 的 SHA-256，逐个相同。45 项检查包括这 41 个张量、正负提示词各一组 token ID、时间步序列和解码后的视频。
+
+另用 16×16、5 帧、1 步的 Auto CLI 检查开关生效位置。正负提示词均为 55 个 token，各保留一个补零行。两个分支的文本 MLP 和 30 层交叉注意力 K/V 共执行 64 组 56 行的设备投影。尽管文本超过 16 行的分块门槛，分块调度次数仍为零。提示词和计数见 `text_cache_scope`。
+
+分块优化阶段，开启 Vulkan 的 release-fast 库测试在基线 `054428e` 上有 2461 项通过、7 项失败、398 项忽略，优化后有 2462 项通过、7 项失败、399 项忽略。失败名单不变，涉及 Z-Image 两项、Gemma4 一项、attention value 一项及 Nemotron SSM 三项。单独运行的 9 项 Vulkan 设备测试全部通过，覆盖 Q4_K 分块、宽范围 F32 输入、分组尾块和原有通用解码器。全量 SPIR-V 复编与校验通过。
 
 ## 相对源权重的输出变化
 
@@ -70,7 +80,10 @@ HTTP 实测覆盖 400（几何、未知模型）、404（路由）、413（过�
 - 修正 HTTP 双提示词的 JSON 长度上限，启动时检查 GGUF 的张量 payload 及入口参数。单测覆盖缺失张量、shape、dtype、长度以及两条提示词的转义边界。
 - 通用 CLI 和 HTTP 文生视频入口与 FastFrames 共用。FastFrames 的真实 tokenizer fixture 通过。Wan 复用 DreamX 的 umT5 block，通过参数提供权重前缀和投影执行器。DreamX 的完整模型推理缺少本地 bundle。
 - Wan 与 Astronex 共用 UniPC 主流程，Astronex 构造器采用原校正系数。用基线源码对比 shift 5、10 各 8 步，时间步与 latent 逐位一致。FastFrames、DreamX、Astronex 和 Iris 的完整旧模型推理待有权重后复测。
-- `cargo test --locked --lib` 在基线 `661dc91` 上为 2,263 通过、1 失败、157 忽略，本分支为 2,277 通过、1 失败、159 忽略。两边同一失败 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`。另行运行的 Wan 真实 tokenizer、VAE fixture 和 5 个转换器测试通过。VAE fixture 的相对 RMSE 为 `1.1341e-6`。
+- 初次适配时，`cargo test --locked --lib` 在基线 `661dc91` 上为 2,263 通过、1 失败、157 忽略，在适配分支为 2,277 通过、1 失败、159 忽略。两边同一失败 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`。另行运行的 Wan 真实 tokenizer、VAE fixture 通过。VAE fixture 的相对 RMSE 为 `1.1341e-6`。
+- 评审修订后，7 个转换器测试与 2 个报告测试通过。对 9 个已有 GGUF 分别读回 1,175 个张量，名称、存储维度、类型和模型元数据均匹配。转换时在改名发布之前执行相同校验。
+- 同步 `be934fde` 后，84 项相关 Rust 测试通过，含真实 tokenizer、VAE、设备线性投影和有序调度追踪。分块测试分别在普通模式与 `RUST_GPU_DISPATCH_TRACE=2` 下运行，计为一项。重编的 Q4_K SPIR-V 与优化版逐字节一致。
+- 复测 CLI 六种非法输入，以及 CPU、Auto 和严格 Vulkan 各七种 HTTP 异常请求。状态码均符合预期。严格模式重复请求只在服务启动时打印一次混合执行提示，CPU、Auto 均无此提示。
 - `cargo fmt --check`、`git diff --check` 以及带 `parity-trace,vulkan` 的 release-fast 构建通过。Cargo metadata 对照确认仍为同样 9 个二进制目标。
 
 验证范围为上述短片。默认 832×480、81 帧、50 步的完整推理及其他 GPU 或驱动组合待验证，模型清单标为 Experimental。

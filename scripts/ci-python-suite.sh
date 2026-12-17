@@ -156,6 +156,7 @@ tools/oracle/sage_a15
 tools/oracle/sensenova_loop
 tools/oracle/timestral
 tools/oracle/unlimited_ocr
+tools/oracle/wan21
 UNITTEST_DIRS
 
 status=0

@@ -110,17 +110,36 @@ done
 
 Use the same-weight procedure above with `WAN_FORMAT=q4_k` and `--width 96 --height 64 --frames 9` for the source noise and reference stages. Match the dimensions in the CLI and HTTP requests. Use a fresh directory for each of 4 and 12 UniPC steps. The 96×64 clip has 72 patch tokens. The default 16×16 fixture has two tokens and exercises the small-batch path.
 
-With `RMI_COMPUTE_TRACE=1`, count `compute shader=q4_k_weight_only_tiled` lines. The four-step clip uses 1,440 tiled projection groups in Auto, including the three-way QKV groups. Strict Vulkan also offloads the eight output projections for a total of 1,448. Short batches, time embeddings, the text encoder and cached cross-attention K/V use their previous kernels. The tiled kernel keeps F32 activations and accumulates F32 dot products in a different order. Use the same tolerances as above.
+With `RMI_COMPUTE_TRACE=1`, count `compute shader=q4_k_weight_only_tiled` lines separately for each run. The four-step clip uses 1,440 tiled projection groups in Auto, including the three-way QKV groups. Strict Vulkan also offloads the eight output projections for a total of 1,448. The twelve-step Auto count is 4,320. Short batches, time embeddings, the text encoder and cached cross-attention K/V use their previous kernels. The tiled kernel keeps F32 activations and accumulates F32 dot products in a different order. Use the same tolerances as above.
+
+Save the four-step Auto and strict Vulkan directories as `AUTO_RUN` and `VK_RUN`. The `decoded_mp4.normalized_rmse` check below compares the two modes directly. [Recorded values](q4_k_tiled.json) include the per-frame squared differences and projection counts by grid.
+
+```sh
+for LOG in "$AUTO_RUN"/{cli,server}.log "$VK_RUN"/{cli,server}.log; do
+  grep '^compute shader=q4_k_weight_only_tiled ' "$LOG" | sort | uniq -c
+done
+"$PY" tools/oracle/wan21/compare.py "$AUTO_RUN/cli.jsonl" "$VK_RUN/cli.jsonl" \
+  --reference-video "$AUTO_RUN/cli.mp4" --candidate-video "$VK_RUN/cli.mp4" \
+  --report "$VK_RUN/auto-vs-strict.json"
+```
 
 For [wall times](../../../docs/develop/WAN21.md), build with `cargo build --locked --release --features vulkan --bin rust-model-inference`. Use one traced warmup per backend, then unset `RMI_COMPUTE_TRACE`, `RMI_GPU_VERIFY_TRACE` and `RMI_PARITY_TRACE`. Run the release CLI in fresh processes with identical noise, rotating the three backends for three rounds. Keep the 12-step CPU and Auto check separate.
 
 For the [same-build comparison](q4_k_tiled.json), repeat the four-step Auto trace in separate processes with `RUST_GPU_TILED=0` and `RUST_GPU_TILED=1`. Timestamp stderr lines with a monotonic clock. Measure from the first `scope=host_linear` line with `shape=1536x64` to the last `scope=host_linear backend=` line. Compare the final `device_cumulative` counters and the decoded frames with the corresponding baseline and default runs.
 
-Run the device tail and grouped projection test with a configured Vulkan device and the default tiling setting.
+Run the device tail and grouped projection test with a configured Vulkan device and the default tiling setting. Ordered tracing checks the actual tiled shader name. Aggregate counters still group it with other weight-only projections.
 
 ```sh
-cargo test --locked --profile release-fast --features vulkan --lib \
+RUST_GPU_DISPATCH_TRACE=2 cargo test --locked --profile release-fast --features vulkan --lib \
   batched_linear_device_review_tiled_weight_only_q4_k -- --ignored --test-threads=1
+```
+
+## Check the recorded results
+
+Each `evidence` path in [matrix.json](matrix.json) is relative to this directory. [Paired reports](reports/) keep separate CLI and HTTP outcomes and hashes. The two entries returned identical per-checkpoint metrics, stored once as `same_weight` and, where applicable, `vs_cpu`. The following test verifies the summaries and the Q4_K comparisons using only the Python standard library.
+
+```sh
+"$PY" -m unittest discover -s tools/oracle/wan21 -p 'test_*.py'
 ```
 
 ## Asset-backed tests
