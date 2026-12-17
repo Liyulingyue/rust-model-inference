@@ -17,15 +17,20 @@ PROMPTS = {
 }
 
 
-def cases(root, processor):
+def cases(root, processor, prompts):
     from PIL import Image
-    for kind, prompt in PROMPTS.items():
-        options = {
-            "text": {}, "image": {"images": Image.open(root / "red.png")},
-            "audio": {"audio": str(root / "tone.wav")},
-            "video": {"videos": str(root / "red.mp4")},
-        }
-        yield kind, processor(text=prompt, return_tensors="pt", **options[kind])
+    for kind, prompt in prompts.items():
+        if kind == "image":
+            with Image.open(root / "red.png") as image:
+                batch = processor(text=prompt, return_tensors="pt", images=image)
+        else:
+            options = {
+                "text": {},
+                "audio": {"audio": str(root / "tone.wav")},
+                "video": {"videos": str(root / "red.mp4")},
+            }
+            batch = processor(text=prompt, return_tensors="pt", **options[kind])
+        yield kind, batch
 
 
 def install(model, path):
@@ -57,12 +62,15 @@ def main():
     parser.add_argument("--gguf", type=Path, nargs="*")
     parser.add_argument("--auto", action="store_true")
     parser.add_argument("--tokens", type=int, default=3)
+    parser.add_argument("--kinds", nargs="+", choices=list(PROMPTS), default=list(PROMPTS))
+    parser.add_argument("--audio-prompt", default=PROMPTS["audio"])
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(0)
     opts = dict(trust_remote_code=True, local_files_only=True)
     p = AutoProcessor.from_pretrained(args.model, **opts)
-    inputs = dict(cases(args.fixtures, p))
+    prompts = {k: args.audio_prompt if k == "audio" else PROMPTS[k] for k in args.kinds}
+    inputs = dict(cases(args.fixtures, p, prompts))
     args.output.mkdir(exist_ok=True, parents=True)
     for k, x in inputs.items():
         print(k, x.input_ids.tolist(), flush=True)
@@ -76,7 +84,7 @@ def main():
             seq = m.generate(**x, max_new_tokens=args.tokens, do_sample=False, output_scores=True, return_dict_in_generate=True)
             elapsed = time.monotonic() - start
             ids = seq.sequences[0, x.input_ids.numel():].tolist()
-            report[k] = dict(prompt=PROMPTS[k], input=x.input_ids[0].tolist(), ids=ids, text=p.decode(ids),
+            report[k] = dict(prompt=prompts[k], input=x.input_ids[0].tolist(), ids=ids, text=p.decode(ids),
                              seconds=elapsed, top3=[dict(ids=v.topk(3).indices[0].tolist(),
                              logits=v.topk(3).values[0].tolist()) for v in seq.scores])
             print(k, ids, report[k]["text"], elapsed, flush=True)

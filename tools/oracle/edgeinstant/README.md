@@ -42,6 +42,23 @@ Pass one or more Thinker GGUFs to `validate.py`. The default runs four fixtures 
 
 For the longer answer check, run both `reference.py` and `validate.py` with `--tokens 12` and fresh output paths. Use the corresponding same-format reference JSON as the fourth argument to `validate.py`.
 
+## Speech transcription
+
+Use a separate folder so the spoken recording can replace the sinusoid without changing the main matrix. The test below uses the macOS Samantha voice. Voice versions can differ across machines. Compare both implementations with the same WAV file.
+
+```sh
+S="$W/speech"
+mkdir -p "$S"
+say -v Samantha -r 145 -o "$S/numbers.aiff" 'One, two, three, four, five.'
+ffmpeg -i "$S/numbers.aiff" -ar 16000 -ac 1 -c:a pcm_s16le "$S/tone.wav"
+python "$O/reference.py" "$SRC" "$S" "$S/oracle" --auto --tokens 24 --kinds audio \
+  --audio-prompt 'Transcribe this audio.' --gguf "$G/edgeinstant-q8_0.gguf"
+python "$O/validate.py" "$B" "$S" "$S/measure" "$S/oracle/edgeinstant-q8_0.json" \
+  "$G/edgeinstant-q8_0.gguf" --kinds audio --compute cpu --tokens 24 \
+  --routes cli-chat http-chat http-stream
+python "$O/check.py" "$S/oracle" "$S/measure"
+```
+
 ## Audio projection
 
 ```sh

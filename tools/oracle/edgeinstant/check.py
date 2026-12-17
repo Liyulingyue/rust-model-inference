@@ -12,13 +12,24 @@ def load(path):
     return json.loads(path.read_text())
 
 
+def distribution(result):
+    probs = result["probabilities"]
+    if (set(probs) != {"A", "B"} or not all(0 <= p <= 1 for p in probs.values())
+            or not abs(sum(probs.values()) - 1.) < 1e-5
+            or probs[result["choice"]] != max(probs.values())):
+        raise ValueError("invalid choice distribution")
+    return probs
+
+
 def check(directory, ref):
     rows = load(directory / "results.json")
     compute = directory.name.rsplit("-", 1)[1]
     devices = set()
     errors = []
     status = []
-    http_log = (directory / "http.log").read_text()
+    # The initial fixtures captured the decoder log for each server. Accept
+    # that evidence only if the whole log names a single backend.
+    logged = set(re.findall(r"decoder backend=(\w+)", (directory / "http.log").read_text()))
     for route in ("cli-chat", "http-chat", "http-stream", "cli-jev", "http-jev"):
         result = ""
         for kind in KINDS:
@@ -35,21 +46,20 @@ def check(directory, ref):
                     if "Vulkan" in backend and not row["submissions"]:
                         raise ValueError("no device submissions")
                 else:
-                    backend = set(row.get("backend", re.findall(r"decoder backend=(\w+)", http_log)))
+                    backend = set(row.get("backend", logged if len(logged) == 1 else ()))
                 if not backend or (compute != "auto" and backend != {compute.capitalize()}):
                     raise ValueError(f"unexpected backend {backend}")
                 devices.update(backend)
                 if route.endswith("jev"):
                     if route == "http-jev":
-                        expected = rows[f"cli-jev-{kind}"]["output"]["probabilities"]
-                        actual = row["output"]["results"][0]["probabilities"]
+                        left = rows[f"cli-jev-{kind}"]["output"]
+                        right = row["output"]["results"][0]
+                        expected, actual = distribution(left), distribution(right)
                         delta = max(abs(expected[k] - actual[k]) for k in ("A", "B"))
-                        if not delta <= 1e-4:
-                            raise ValueError(f"JEV delta {delta}")
+                        if left["choice"] != right["choice"] or not delta <= 1e-4:
+                            raise ValueError(f"JEV choice or probabilities differ, delta={delta}")
                     else:
-                        probs = row["output"]["probabilities"]
-                        if set(probs) != {"A", "B"} or not abs(sum(probs.values()) - 1.) < 1e-5:
-                            raise ValueError("invalid choice distribution")
+                        distribution(row["output"])
                 else:
                     if route == "cli-chat":
                         if row["input"] != ref[kind]["input"]:
