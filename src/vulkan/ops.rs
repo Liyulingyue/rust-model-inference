@@ -100,6 +100,10 @@ const Q4_0_MATMUL_TILED_ADD_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_0_matmul_tiled_dp4a_add.spv");
 const Q4_1_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_1_matmul.spv");
 const Q4_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_matmul.spv");
+const Q4_K_WEIGHT_ONLY_TILED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_k_weight_only_tiled.spv");
+const Q4_K_TILE_TOKENS: usize = 16;
+const Q4_K_TILE_COLS: usize = 64;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
 const IQ2_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xxs_matmul.spv");
 const IQ2_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xs_matmul.spv");
@@ -122,10 +126,6 @@ const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.
 const WEIGHT_ONLY_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/weight_only_matmul.spv");
 const EXTENDED_WEIGHT_ONLY_MATMUL_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/weight_only_matmul_extended.spv");
-const Q4_K_WEIGHT_ONLY_TILED_SHADER: &[u8] =
-    include_bytes!("../../shaders/bin/q4_k_weight_only_tiled.spv");
-const Q4_K_TILE_TOKENS: usize = 16;
-const Q4_K_TILE_COLS: usize = 64;
 const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
 const SIGMOID_MOE_ROUTE_SHADER: &[u8] = include_bytes!("../../shaders/bin/sigmoid_moe_route.spv");
 const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_expert_pairs.spv");
