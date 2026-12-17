@@ -354,6 +354,32 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       那条链（见上面「共享专家上设备」），才值得换。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上面两条。
 
+- [ ] **Qwen3.5 的设备路径也能用上 transposed 布局：它的词表投影已经在设备上，却还吃 native 的速率** —
+      2026-12-17（记；数据来自 Qwen4-35B-A3B Q8_0 那台 Nvidia 机器，16 线程）。
+      **背景**：Qwen3.5 的设备路径**已经在设备上做词表投影** —— arena 里三个区都是
+      （`logits` ✓、`logits_rows`（投机验证逐行投影 ✓）、`mtp_logits`（草稿头自己的 ✓）），
+      但权重按 **native 布局**上传：布局是跟着 spec 走的（`GpuMatmulSpec::device_layout`
+      ✓），而它只听全局开关 `RMI_GPU_Q8_TRANSPOSED`（**默认关** ✓）→ Qwen3.5 的词表投影
+      吃的是 native 的速率 ✓。Qwen4 刚测过的那个形状（2048→151936）正是 transposed 赢的
+      形状：**96.1 → 227.7 GB/s（2.37×）**，而且**保序** ✓ → logits 逐位相同 ✓（Qwen4 那条
+      已接 ✓）。
+      **为什么还没接**：Qwen3.5 的权重走 arena 的 descriptor 绑定（`bind_weight` →
+      `upload_weight` → `bind_weight_buffers_mode` ✓），**布局不跟着单个权重走** ✓ → 要按
+      调用点选布局，得像 Qwen4 那样加变体：**上传时在 host 侧重排**（`weight_transpose::
+      transpose_matrix` 已有 ✓）+ **用 `bind_weight_buffers_mode_layout` 显式绑布局**（已有 ✓）
+      —— 零件都在 ✓，要动的是 Qwen35 的上传路径 ✓，不在上一个 PR 的范围 ✓。
+      **还要先量**：Qwen3.5 的词表形状（n_in = n_embd、n_out = vocab ✓）在三种布局下的速率
+      —— 夹具 `qwen4_dense_layouts_on_the_model_shapes` 加一行就能量 ✓；**若与 Qwen4 同形** ✓，
+      规则 `n_out >= 4096 && n_in >= 1024` 直接适用 ✓。
+      **另一笔更大的账（风险更高）**：Qwen3.5 设备路径的**稠密投影**（GDN 的 qkv/gate/out、
+      注意力投影 ✓）也还在 native 布局 ✓，而 flat 布局在那些形状上是 **2.3–3.0×** ✓ —— 但
+      flat **变序** ✓ → 末位会变 ✓ → 「末位变 → 路由换专家 → 端到端反号」那条连锁要重新
+      量 ✓（见本文件里「共享专家上设备」那一条 ✓）。**先做保序的 transposed ✓**，flat 另算。
+      **验收**：Qwen3.5 设备路径的 decode 每 token 墙钟下降 ✓，且词表投影的 logits 与改前
+      **逐位相同** ✓（保序 ✓）。
+      **关联**：本文件里「词表投影上设备」那一条、
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+
 - [ ] **Qwen4 的设备路径的验收只能走统计口径** —
       设备 MoE 输出与 host 的最大绝对差 2.6e-06（int8 dot 的归约顺序），760 步里
       311 步 top-8 完全相同；文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的
