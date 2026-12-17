@@ -1715,12 +1715,6 @@ oracle README 或 usage 文档里，这里不再重复；只列**还没做完的
 
 **待优化**（follow-up，no rush）已挪到上面的 Low Priority 清单里。
 
-### Spark-X2.5-1.7B / 4B-GGUF 适配 — ✅ 功能完成
-
-契约与已知限制见 [`docs/usage/spark.md`](../usage/spark.md)。
-
-**待优化**已挪到上面的 Low Priority 清单里。
-
 ---
 
 ## SIMD extension inventory
