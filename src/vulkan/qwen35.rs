@@ -1560,6 +1560,23 @@ impl Qwen35VulkanSession {
         positions: &[[usize; 4]],
         rows: usize,
     ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        self.forward_prefill_chunk(input, base_position, positions, rows, false)
+    }
+
+    pub(crate) fn streaming_enabled(&self) -> bool {
+        self.ops.streaming_enabled()
+    }
+
+    pub(crate) fn forward_prefill_chunk<'a>(
+        &'a mut self,
+        input: &[f32],
+        base_position: usize,
+        positions: &[[usize; 4]],
+        rows: usize,
+        intermediate: bool,
+    ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        // Intermediate streaming chunks must still return every KV and
+        // recurrent delta for Auto recovery. Only the last row is sampled.
         let count = qwen35_product(
             "KV delta",
             &[
@@ -1573,12 +1590,14 @@ impl Qwen35VulkanSession {
             self.commit_state.abort();
             return Err(VulkanError::UnsupportedShape(error));
         }
-        if let Err(error) = self.forward_chunk_inner(input, base_position, positions, rows, false) {
+        if let Err(error) =
+            self.forward_chunk_inner(input, base_position, positions, rows, false, intermediate)
+        {
             self.commit_state.abort();
             return Err(error);
         }
         Ok(Qwen35GpuChunkResult {
-            logits: &self.logits,
+            logits: if intermediate { &[] } else { &self.logits },
             normed: if self.collect_normed || self.mhc.is_some() {
                 &self.normed_rows[..rows * self.config.n_embd]
             } else {
@@ -2186,7 +2205,7 @@ impl Qwen35VulkanSession {
         }
         self.ops.enable_stream_scan()?;
         self.set_collect(true, false);
-        self.forward_chunk_inner(input, 0, positions, rows, true)?;
+        self.forward_chunk_inner(input, 0, positions, rows, true, false)?;
         Ok(self.normed_rows[..input.len()].to_vec())
     }
 
@@ -2197,6 +2216,7 @@ impl Qwen35VulkanSession {
         positions: &[[usize; 4]],
         rows: usize,
         window: bool,
+        intermediate: bool,
     ) -> Result<(), VulkanError> {
         let config = &self.config;
         let _numerics = crate::ops::ScalarDispatchScope::new(config.reference_arithmetic());
@@ -2293,7 +2313,17 @@ impl Qwen35VulkanSession {
         // produces wrong logits on Meteor Lake: the LM head then reads a hidden
         // state that never reflects the recorded layers. Chunking keeps each
         // submission short enough for the drivers to honour every dispatch.
-        const MAX_DISPATCHES_PER_CHUNK: usize = 16;
+        // On Apple silicon an idle host wait between every two layers is
+        // expensive. Only the opt-in streaming path can use the longer
+        // submission. Explicit intermediate captures still close it.
+        let dispatch_limit = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && self.ops.streaming_enabled()
+            && self.context.device_name().starts_with("Apple M")
+        {
+            512
+        } else {
+            16
+        };
         let mut chunk_start = self.ops.recorded_dispatch_count();
         // The recurrent layers in the order they run: the capture has one
         // slot for each of them.
@@ -2305,7 +2335,7 @@ impl Qwen35VulkanSession {
                 .mhc
                 .as_ref()
                 .filter(|m| (m.start..m.end).contains(&physical));
-            if self.ops.recorded_dispatch_count() - chunk_start >= MAX_DISPATCHES_PER_CHUNK {
+            if self.ops.recorded_dispatch_count() - chunk_start >= dispatch_limit {
                 commands = commands.flush()?;
                 chunk_start = self.ops.recorded_dispatch_count();
             }
@@ -2724,7 +2754,7 @@ impl Qwen35VulkanSession {
                 config.n_embd,
             )?;
         }
-        if let Some(output) = self.output {
+        if let Some(output) = self.output.filter(|_| !intermediate) {
             // One projection for the whole chunk, or one for its last row. The
             // vocabulary matrix is the same either way; the batched form reads
             // it once instead of once per row.

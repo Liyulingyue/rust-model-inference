@@ -152,6 +152,8 @@ BASELINE = [
     "src/models/qwen35/trunk/features.rs::FeatureExtractor",
     "src/models/qwen35/trunk/qwen4_qsa.rs::QsaCache",
     "src/models/qwen35/trunk/scratch.rs::RecurrentReplay",
+    # No device or prefix exists before the first successful inference.
+    "src/models/qwen35/trunk/session/resident.rs::DecoderCache",
     "src/models/qwen35/trunk/session.rs::MtpGeneration",
     "src/models/qwen4/forward.rs::StageTimings",
     "src/models/qwen_drive/scene.rs::SceneMeta",
@@ -174,6 +176,8 @@ BASELINE = [
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
+    # The first microphone window has no previous FFT columns to reuse.
+    "src/ops/audio/frontend.rs::RollingMel",
     "src/ops/generation_runtime.rs::CollectSink",
     "src/ops/generation_runtime.rs::SamplingParams",
     "src/ops/kernel/trellis/decode.rs::Window",

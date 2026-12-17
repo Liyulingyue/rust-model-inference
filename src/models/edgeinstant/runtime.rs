@@ -1,6 +1,9 @@
 use super::{media, validate_projector, ARCH};
 use crate::app::text::RuntimeOptions;
-use crate::models::{hybrid::HybridTextModel, qwen35::trunk::HybridSession};
+use crate::models::{
+    hybrid::HybridTextModel,
+    qwen35::trunk::session::resident::{DecoderCache, Output},
+};
 use crate::ops::generation_runtime::{
     Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
 };
@@ -9,7 +12,18 @@ use rand::{RngCore, SeedableRng};
 
 type SpeechSink<'a> = dyn FnMut(&[f32], usize) -> Result<bool, String> + 'a;
 
-pub(crate) struct Runtime(RuntimeOptions);
+pub(crate) struct Runtime(RuntimeOptions, DecoderCache);
+
+pub(super) fn cache_capacity(opts: &RuntimeOptions, required: usize) -> usize {
+    if opts.compute == crate::compute::ComputePolicy::Cpu || required > 2048 {
+        return required;
+    }
+    required
+        .max(256)
+        .next_power_of_two()
+        .min(opts.max_context)
+        .max(required)
+}
 
 impl Runtime {
     pub(crate) fn new(opts: RuntimeOptions) -> Result<Self, String> {
@@ -49,7 +63,7 @@ impl Runtime {
         if opts.compute == crate::compute::ComputePolicy::Vulkan {
             opts.compute.context().map_err(|e| e.to_string())?;
         }
-        Ok(Self(opts))
+        Ok(Self(opts, DecoderCache::default()))
     }
 
     fn plan(&self, r: &GenerationRequest, audio: &[Vec<f32>]) -> Result<media::Plan, String> {
@@ -74,13 +88,16 @@ impl Runtime {
         let mut model = HybridTextModel::from_source(opts.source.as_ref())?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
         plan.inject(opts, audio, &mut embeddings, voice)?;
-        let mut session = HybridSession::new_with_kv(
+        let cache = voice.map_or(&self.1, |voice| &voice.thinker);
+        let mut session = cache.lease(
             &mut model,
-            plan.ids.len() + r.max_new_tokens,
+            &opts.source,
+            cache_capacity(opts, plan.ids.len() + r.max_new_tokens),
             opts.prefill_batch_size,
             opts.pool.clone(),
             opts.compute,
             opts.kv_format,
+            Output::Logits,
         )?;
         if speech.is_some() {
             session.enable_streaming()?;

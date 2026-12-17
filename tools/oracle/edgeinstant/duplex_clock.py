@@ -59,7 +59,8 @@ def replay(proc, pcm, count, serial):
             assert state["frame"] == i and state["covered_frames"] == 1
             times.append(t - start)
         return dict(input_frames=serial, first_s=times[0],
-                    median_after_first_s=statistics.median(times[1:]), state_seconds=times)
+                    median_after_first_s=statistics.median(times[1:]),
+                    warm_states_over_160ms=sum(t > .16 for t in times[1:]), state_seconds=times)
 
     send("input_audio_buffer.append", audio=base64.b64encode(bytes(5120)).decode())
     _, warm = expect("input_audio_buffer.state")
@@ -135,6 +136,8 @@ def replay(proc, pcm, count, serial):
     gaps = [b-a for a, b in zip(arrival, arrival[1:])]
     return dict(first_pcm_s=arrival[0]-start, pcm_s=.08*len(arrival),
                 pcm_frames=len(arrival), max_gap_s=max(gaps, default=0),
+                gaps_over_80ms=sum(t > .08 for t in gaps),
+                states_over_160ms=sum(t > .16 for t in latency),
                 max_capture_lateness_s=max(skew),
                 playback_stall_s=stalls, input_frames=len(capture), playing_frames=sum(playing),
                 state_events=len(latency), merged_frames=len(capture)-len(latency),

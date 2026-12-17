@@ -5,6 +5,8 @@ root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
     stream_attention
+    stream_bf16
+    stream_bf16_vector
     stream_filter
     stream_gate
     stream_linear

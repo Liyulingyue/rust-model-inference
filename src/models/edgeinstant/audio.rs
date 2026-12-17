@@ -5,7 +5,7 @@ use crate::core::{
 };
 use crate::ops::{
     audio::{
-        frontend::{compute_log_mel_trimmed, HOP},
+        frontend::{streaming_log_mel_trimmed, RollingMel, HOP},
         transformer::{apply_gelu_erf, full_attention_into, layer_norm_rows, LayerNormWeights},
     },
     nn::{conv2d, Linear},
@@ -56,11 +56,23 @@ pub(super) fn validate(s: &dyn TensorSource) -> Result<(), String> {
 
 // The right context lets the final STFT window see zeroes instead of
 // reflecting the recording. Keep its peak in the last block before trimming.
-fn features(samples: &[f32]) -> Result<(Vec<f32>, usize), String> {
+fn features(
+    samples: &[f32],
+    chunk: usize,
+    cache: Option<(&mut RollingMel, usize)>,
+) -> Result<(Vec<f32>, usize), String> {
     let frames = samples.len().div_ceil(HOP);
     let mut input = samples.to_vec();
     input.resize((frames + 3).min(3000).max(frames) * HOP, 0.);
-    let mel = compute_log_mel_trimmed(&input).map_err(|e| format!("audio frontend: {e:?}"))?;
+    let fresh;
+    let mel = if let Some((cache, advance)) = cache {
+        cache
+            .trimmed(&input, advance)
+            .map_err(|e| format!("audio frontend: {e:?}"))?
+    } else {
+        fresh = streaming_log_mel_trimmed(&input).map_err(|e| format!("audio frontend: {e:?}"))?;
+        &fresh
+    };
     let mut values = vec![0.; 128 * frames];
     let mut peak = f32::NEG_INFINITY;
     for start in (0..frames).step_by(100) {
@@ -77,22 +89,21 @@ fn features(samples: &[f32]) -> Result<(Vec<f32>, usize), String> {
             }
         }
     }
+    if chunk == 48 {
+        for x in &mut values {
+            *x = half::f16::from_f32(*x).to_f32();
+        }
+    }
     Ok((values, frames))
 }
 
 fn tower_input(
     s: &dyn TensorSource,
-    samples: &[f32],
+    (mel, frames): (Vec<f32>, usize),
     pool: &ComputePool,
     chunk: usize,
     relaxed: bool,
 ) -> Result<Vec<f32>, String> {
-    let (mut mel, frames) = features(samples)?;
-    if chunk == 48 {
-        for x in &mut mel {
-            *x = half::f16::from_f32(*x).to_f32();
-        }
-    }
     let mut conv = Vec::new();
     for i in 1..=3 {
         let prefix = format!("audio_tower.conv2d{i}");
@@ -171,25 +182,33 @@ impl super::Voice {
         samples: &[f32],
         chunk: usize,
     ) -> Result<Vec<f32>, String> {
+        self.encode_rolling(s, samples, chunk, None)
+    }
+
+    pub(super) fn encode_rolling(
+        &self,
+        s: &dyn TensorSource,
+        samples: &[f32],
+        chunk: usize,
+        cache: Option<(&mut RollingMel, usize)>,
+    ) -> Result<Vec<f32>, String> {
         tokens(samples)?;
+        let prepared = features(samples, chunk, cache)?;
         #[cfg(feature = "vulkan")]
-        if let Some(device) = self
-            .encoder
-            .acquire(self.opts.compute, false)?
-            .graph
-            .as_ref()
-        {
-            let (mut mel, frames) = features(samples)?;
-            if chunk == 48 {
-                for x in &mut mel {
-                    *x = half::f16::from_f32(*x).to_f32();
-                }
+        if self.opts.compute != crate::compute::ComputePolicy::Cpu {
+            // Acquire in the same order as the state head. CPU work can
+            // proceed while speech is using the device.
+            let _permit = (chunk == 48).then(|| self.schedule.enter());
+            let lease = self.encoder.acquire(self.opts.compute, false)?;
+            if let Some(device) = lease.graph.as_ref() {
+                let out = device
+                    .borrow_mut()
+                    .audio(s, &prepared.0, prepared.1, chunk)?;
+                checkpoint(&out);
+                return Ok(out);
             }
-            let out = device.borrow_mut().audio(s, &mel, frames, chunk)?;
-            checkpoint(&out);
-            return Ok(out);
         }
-        encode_chunks(s, samples, &self.opts.pool, chunk, true)
+        encode_prepared(s, prepared, &self.opts.pool, chunk, true)
     }
 }
 
@@ -212,7 +231,17 @@ pub(super) fn encode_chunks(
     chunk: usize,
     relaxed: bool,
 ) -> Result<Vec<f32>, String> {
-    let hidden = tower_input(s, samples, pool, chunk, relaxed)?;
+    encode_prepared(s, features(samples, chunk, None)?, pool, chunk, relaxed)
+}
+
+fn encode_prepared(
+    s: &dyn TensorSource,
+    mel: (Vec<f32>, usize),
+    pool: &ComputePool,
+    chunk: usize,
+    relaxed: bool,
+) -> Result<Vec<f32>, String> {
+    let hidden = tower_input(s, mel, pool, chunk, relaxed)?;
     let scale = load_f32_tensor(s, "align.out_scale", &[1])?[0];
     let mut embeddings = Vec::new();
     // Eight CNN chunks form one independent bidirectional attention window.

@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import select
 import subprocess
@@ -30,6 +31,27 @@ def report(name, ref, actual):
     delta = np.linalg.norm(actual - ref) / np.linalg.norm(ref)
     print(name, len(actual), "rel_l2", float(delta), flush=True)
     assert delta <= .002
+
+
+def check_residency(request, log, reference):
+    """An intervening utterance must not affect the next forced continuation."""
+    def snapshot():
+        text = log.read_text()
+        uploaded = re.findall(r"static_upload_bytes: (\d+)", text)
+        assert uploaded, "missing GPU upload counter"
+        return int(uploaded[-1]), text.count("prefix_reused=true"), text.count("decoder_reused=true")
+
+    initial, hits, leases = snapshot()
+    with request("Good morning.") as reply:
+        other = waveform(reply.read())
+        assert not np.array_equal(reference, other)
+    with request() as reply:
+        repeated = waveform(reply.read())
+        assert np.array_equal(reference, repeated), "prompt or causal state leaked between utterances"
+    final, next_hits, next_leases = snapshot()
+    assert next_hits - hits == next_leases - leases == 2
+    assert final == initial, (initial, final)
+    print("resident alternate prompts, repeated PCM identical, static upload delta", final - initial, flush=True)
 
 
 def exercise_socket(port):
@@ -250,6 +272,7 @@ def main():
     p.add_argument("--kv-cache", choices=["f16", "f32"], default="f16")
     p.add_argument("--port", type=int, default=19676)
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--residency", action="store_true", help="check strict Vulkan reuse in the HTTP test")
     p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio", "paced", "window", "sampled"])
     p.add_argument("--fixtures", type=Path)
     args = p.parse_args()
@@ -261,6 +284,10 @@ def main():
               "--edgeinstant-voice", root / "edgeinstant-voice.gguf", "--threads", "4",
               "--max-context", "1024", "--compute", args.compute, "--kv-cache", args.kv_cache]
     env = os.environ.copy()
+    if args.residency:
+        if args.compute != "vulkan" or args.only not in (None, "http"):
+            p.error("--residency requires --compute vulkan and the HTTP test")
+        env["RMI_COMPUTE_TRACE"] = "1"
     if args.trace:
         env.update(RMI_PARITY_TRACE=str(out / "trace"),
                    RMI_PARITY_FILTER="edgeinstant.voice_feature,edgeinstant.microphone,edgeinstant.candidate,edgeinstant.input")
@@ -325,6 +352,8 @@ def main():
                 print("first frame", latency, "seconds, duration", len(pcm)/48000,
                       "elapsed", time.monotonic()-start, flush=True)
                 report("wav-pcm", ref, np.frombuffer(pcm, "<i2").astype("f"))
+                if args.residency:
+                    check_residency(request, out / "server.log", ref)
             if args.fixtures and args.only in (None, "media"):
                 media_chat(args.port, args.fixtures)
             if args.only in (None, "ws"):

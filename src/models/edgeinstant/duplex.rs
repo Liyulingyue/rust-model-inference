@@ -179,11 +179,13 @@ impl Voice {
             self.opts.kv_format,
         )?;
         let mut window = vec![0.; WINDOW];
+        let mut mel = crate::ops::audio::frontend::RollingMel::default();
         let (mut frame, mut silence, mut last) = (0usize, 0, None);
         while let Some(batch) = read() {
             // If work backed up, roll every captured frame into the window
             // before classifying the latest one. The audio itself is retained.
             let playing = batch.last().ok_or("Empty microphone batch")?.playing;
+            let advance = batch.len() * (FRAME / crate::ops::audio::frontend::HOP);
             for input in batch {
                 if input.samples.len() != FRAME || !input.samples.iter().all(|x| x.is_finite()) {
                     return Err("Expected 160 ms of 16 kHz mono audio".into());
@@ -201,7 +203,13 @@ impl Voice {
                 frame += 1;
             }
             let since = last.map(|x| frame - 1 - x);
-            let scores = self.read_state(&mut session, &window, playing, since.unwrap_or(0))?;
+            let scores = self.read_state(
+                &mut session,
+                &window,
+                playing,
+                since.unwrap_or(0),
+                Some((&mut mel, advance)),
+            )?;
             silence = if scores[0] + scores[2] >= 0.5 {
                 silence + 1
             } else {
@@ -226,6 +234,7 @@ impl Voice {
         window: &[f32],
         playing: bool,
         since: usize,
+        cache: Option<(&mut crate::ops::audio::frontend::RollingMel, usize)>,
     ) -> Result<[f32; 8]> {
         let s = self
             .opts
@@ -239,11 +248,7 @@ impl Voice {
         let stage = || {
             (self.opts.compute != crate::compute::ComputePolicy::Cpu).then(|| self.schedule.enter())
         };
-        let vectors = {
-            #[cfg(feature = "vulkan")]
-            let _turn = stage();
-            self.encode_wave(s, window, 48)?
-        };
+        let vectors = self.encode_rolling(s, window, 48, cache)?;
         let mut embeds = session.embed_tokens(&[248045, 846, 198, 248070])?;
         vec_add_into(
             &load_f32_tensor(s, "audio_special.weight", &[2048, 3])?[..2048],
@@ -251,13 +256,11 @@ impl Voice {
         );
         embeds.extend(vectors);
         let positions: [_; 52] = std::array::from_fn(|p| [p, p, p, 0]);
-        let rows = {
-            #[cfg(feature = "vulkan")]
-            let _turn = stage();
-            session.independent_rows(&embeds, &positions)?
-        };
+        // The short state head belongs to the same tick as the Thinker.
+        // Do not queue it behind a third PCM frame.
         #[cfg(feature = "vulkan")]
         let _turn = stage();
+        let rows = session.independent_rows(&embeds, &positions)?;
         let hidden = &rows[4 * 2048..];
         let net = self.net();
         #[cfg(feature = "vulkan")]
@@ -287,29 +290,38 @@ impl Voice {
         let mut model = self.prefix_model(13)?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
         plan.inject(&self.opts, &turn.audio, &mut embeddings, Some(self))?;
-        let mut session = HybridSession::new_for_features(
+        let mut session = self.decision.lease(
             &mut model,
-            plan.ids.len(),
+            &self.opts.source,
+            super::runtime::cache_capacity(&self.opts, plan.ids.len()),
             self.opts.prefill_batch_size,
             self.opts.pool.clone(),
             self.opts.compute,
             self.opts.kv_format,
+            crate::models::qwen35::trunk::session::resident::Output::Features,
         )?;
         session.enable_streaming()?;
         session.enable_hidden_rows(&[8, 10, 12])?;
         let mut hidden = vec![0.; 9 * 2048];
-        let mut start = 0;
-        for (slot, end) in [(2, clip.start + 1), (1, clip.end), (0, plan.ids.len())] {
-            if end > start {
-                session.step_features(
-                    &embeddings[start * 2048..end * 2048],
-                    &plan.positions[start..end],
-                )?;
-                start = end;
-            }
-            for layer in 0..3 {
-                let offset = (slot * 3 + layer) * 2048;
-                hidden[offset..offset + 2048].copy_from_slice(session.captured_row(layer, 0)?);
+        // Take all three taps from their containing physical chunk. Do not
+        // split a full batch at the first and last audio positions.
+        let taps = [plan.ids.len() - 1, clip.end - 1, clip.start];
+        let batch = session.capture_batch_size();
+        for start in (0..plan.ids.len()).step_by(batch) {
+            let end = (start + batch).min(plan.ids.len());
+            session.step_features(
+                &embeddings[start * 2048..end * 2048],
+                &plan.positions[start..end],
+            )?;
+            for (slot, pos) in taps.into_iter().enumerate() {
+                if !(start..end).contains(&pos) {
+                    continue;
+                }
+                for layer in 0..3 {
+                    let offset = (slot * 3 + layer) * 2048;
+                    hidden[offset..offset + 2048]
+                        .copy_from_slice(session.captured_row(layer, end - 1 - pos)?);
+                }
             }
         }
         #[cfg(feature = "parity-trace")]
@@ -342,10 +354,21 @@ impl Voice {
         &self,
         turn: &Turn,
         sink: &mut dyn TokenSink,
-        emit: &mut dyn FnMut(&[f32], usize) -> bool,
+        emit: &mut (dyn FnMut(&[f32], usize) -> bool + Send),
     ) -> Result<GeneratedText> {
         let mut request: GenerationRequest = self.conversation(&turn.history, turn.limit)?;
         request.sampling.temperature = 0.;
+        #[cfg(all(feature = "vulkan", target_os = "macos", target_arch = "aarch64"))]
+        if self.opts.compute == crate::compute::ComputePolicy::Auto
+            && self
+                .opts
+                .compute
+                .context()
+                .map_err(|e| e.to_string())?
+                .is_some_and(|c| c.device_name().starts_with("Apple M"))
+        {
+            return self.concurrent_reply(&request, &turn.audio, sink, emit);
+        }
         self.reply(&request, &turn.audio, sink, emit)
     }
 }

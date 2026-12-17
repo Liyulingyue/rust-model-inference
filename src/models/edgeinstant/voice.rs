@@ -6,6 +6,7 @@ use super::{
     talker::Talker,
     Runtime,
 };
+use crate::models::qwen35::trunk::session::resident::{DecoderCache, Output};
 use crate::{
     app::text::RuntimeOptions,
     core::{
@@ -20,6 +21,8 @@ use std::sync::Arc;
 pub(crate) struct Voice {
     pub(super) opts: RuntimeOptions,
     weights: Arc<dyn TensorSource>,
+    pub(super) thinker: DecoderCache,
+    pub(super) decision: DecoderCache,
     #[cfg(feature = "vulkan")]
     pub(super) encoder: super::device::Cache,
     #[cfg(feature = "vulkan")]
@@ -64,6 +67,8 @@ impl Voice {
         Ok(Self {
             opts,
             weights,
+            thinker: DecoderCache::default(),
+            decision: DecoderCache::default(),
             #[cfg(feature = "vulkan")]
             encoder: Default::default(),
             #[cfg(feature = "vulkan")]
@@ -136,18 +141,24 @@ impl Voice {
         let audio = [vec![0.; 16000]];
         let plan = super::media::Plan::new(&self.opts, &request, &audio)?;
         let mut model = HybridTextModel::from_source(self.opts.source.as_ref())?;
-        let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
-        plan.inject(&self.opts, &audio, &mut embeddings, Some(self))?;
-        let mut session = HybridSession::new_for_features(
+        let mut session = self.thinker.lease(
             &mut model,
-            plan.ids.len() + ids.len(),
+            &self.opts.source,
+            super::runtime::cache_capacity(&self.opts, plan.ids.len() + ids.len()),
             self.opts.prefill_batch_size,
             self.opts.pool.clone(),
             self.opts.compute,
             self.opts.kv_format,
+            Output::Fixed,
         )?;
         session.enable_streaming()?;
-        session.step_features(&embeddings, &plan.positions)?;
+        // Only this immutable one-second silence prompt may be resumed.
+        // Reply audio, conversation history and forced tokens never enter it.
+        session.fixed_prefix(&plan.ids, |session| {
+            let mut embeddings = session.embed_tokens(&plan.ids)?;
+            plan.inject(&self.opts, &audio, &mut embeddings, Some(self))?;
+            session.step_features(&embeddings, &plan.positions)
+        })?;
         session.enable_hidden_rows(&[16])?;
         #[cfg(feature = "vulkan")]
         let lease = self.decoder.acquire(self.opts.compute, true)?;
@@ -160,7 +171,8 @@ impl Voice {
         let mut stream = Speech::new(self, net, seed, greedy, emit);
         for (i, id) in ids.into_iter().enumerate() {
             let p = plan.next + i;
-            session.step_features(&session.embed_tokens(&[id])?, &[[p, p, p, 0]])?;
+            let input = session.embed_tokens(&[id])?;
+            session.step_features(&input, &[[p, p, p, 0]])?;
             if !stream.push(Some(&feature(&session, id)?))? {
                 return Ok(());
             }
@@ -213,6 +225,66 @@ impl Voice {
             result.finish = Finish::Cancelled;
         }
         Ok(result)
+    }
+
+    /// Run the Apple Auto speech decoder on a separate worker while the
+    /// microphone and the next text token use Vulkan. One queued feature
+    /// bounds lookahead. Offsets are recorded only as the talker consumes
+    /// them, so playback acknowledgements still describe audible text.
+    #[cfg(all(feature = "vulkan", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn concurrent_reply(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+        sink: &mut dyn TokenSink,
+        emit: &mut (dyn FnMut(&[f32], usize) -> bool + Send),
+    ) -> Result<GeneratedText> {
+        use crate::compute::{ComputePolicy, UsedBackend};
+        let runtime = Runtime::new(self.opts.clone())?;
+        let seed = request.sampling.seed.unwrap_or_else(rand::random);
+        let greedy = request.sampling.temperature == 0.;
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(Vec<f32>, usize)>>(1);
+            let speech = scope.spawn(move || -> Result<bool> {
+                let _cpu = ComputePolicy::Cpu.cpu_scope();
+                let offsets = std::cell::RefCell::new(vec![0usize]);
+                let mut report =
+                    |pcm: &[f32], completed: usize| emit(pcm, offsets.borrow()[completed]);
+                let mut stream = Speech::new(self, self.net(), seed, greedy, &mut report);
+                self.opts
+                    .compute
+                    .trace("duplex_speech", UsedBackend::Cpu, 1);
+                for packet in rx {
+                    let Some((row, bytes)) = packet else {
+                        return stream.push(None);
+                    };
+                    offsets.borrow_mut().push(bytes);
+                    if !stream.push(Some(&row))? {
+                        return Ok(false);
+                    }
+                }
+                Ok(false)
+            });
+            let result = runtime.run(
+                request,
+                audio,
+                Some(sink),
+                Some(self),
+                Some(&mut |row, bytes| Ok(tx.send(Some((row.to_vec(), bytes))).is_ok())),
+            );
+            if let Ok((_, text)) = &result {
+                if !text.token_ids.is_empty() && text.finish != Finish::Cancelled {
+                    let _ = tx.send(None);
+                }
+            }
+            drop(tx);
+            let completed = speech.join().map_err(|_| "Speech worker panicked")??;
+            let mut result = result?.1;
+            if !completed && !result.token_ids.is_empty() {
+                result.finish = Finish::Cancelled;
+            }
+            Ok(result)
+        })
     }
 }
 

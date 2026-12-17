@@ -183,16 +183,18 @@ fn acoustic_window_and_turn_against_reference() {
             compare("state_audio", &audio, 0.005);
             let now = std::time::Instant::now();
             let scores = voice
-                .read_state(&mut session, &read("window"), false, 0)
+                .read_state(&mut session, &read("window"), false, 0, None)
                 .unwrap();
             eprintln!(
                 "{target:?} {kv:?} microphone {:?} {scores:?}",
                 now.elapsed()
             );
             let silence = vec![0.; 24 * 2560];
-            voice.read_state(&mut session, &silence, true, 3).unwrap();
+            voice
+                .read_state(&mut session, &silence, true, 3, None)
+                .unwrap();
             let again = voice
-                .read_state(&mut session, &read("window"), false, 0)
+                .read_state(&mut session, &read("window"), false, 0, None)
                 .unwrap();
             assert!(scores
                 .iter()
@@ -207,7 +209,18 @@ fn acoustic_window_and_turn_against_reference() {
             };
             drop(session);
             let turn = Turn::new(&[], &read("turn"), 3);
+            let start = std::time::Instant::now();
             let (action, p) = voice.candidate(&turn, reading).unwrap();
+            eprintln!("candidate cold {:?}", start.elapsed());
+            if target != ComputePolicy::Cpu {
+                for _ in 0..3 {
+                    let start = std::time::Instant::now();
+                    let (again, q) = voice.candidate(&turn, reading).unwrap();
+                    eprintln!("candidate resident {:?}", start.elapsed());
+                    assert_eq!(again, action);
+                    assert!(q.iter().zip(p).all(|(a, b)| (*a - b).abs() < 0.0001));
+                }
+            }
             eprintln!("{target:?} {kv:?} decision {action:?} {p:?}");
             for (name, row) in [("microphone", scores.as_slice()), ("action", p.as_slice())] {
                 let expected = read(name);

@@ -30,6 +30,7 @@ use crate::models::dflash::DflashSession;
 use crate::vulkan::qwen35::{commit_shadow_state_chunk, Qwen35VulkanSession};
 
 mod qwen4_mtp;
+pub(crate) mod resident;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen35DenseKvSnapshot {
@@ -364,6 +365,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             recurrent_capture,
             KvFormat::F32,
             false,
+            #[cfg(feature = "vulkan")]
+            None,
         )
     }
 
@@ -387,6 +390,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             false,
             kv_format,
             false,
+            #[cfg(feature = "vulkan")]
+            None,
         )
     }
 
@@ -421,6 +426,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             false,
             kv_format,
             features_only,
+            #[cfg(feature = "vulkan")]
+            None,
         )
     }
 
@@ -435,6 +442,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         recurrent_capture: bool,
         kv_format: KvFormat,
         features_only: bool,
+        #[cfg(feature = "vulkan")] reuse: Option<Qwen35VulkanSession>,
     ) -> Result<Self, String> {
         compute_policy.check_build()?;
         let _scope = compute_policy.cpu_scope();
@@ -488,39 +496,45 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             scratch
         };
         #[cfg(feature = "vulkan")]
-        let (gpu, full_model_gpu_failed) = match if model.supports_vulkan() {
-            compute_policy
-                .context()
-                .map_err(|error| error.to_string())?
+        let (gpu, full_model_gpu_failed) = if let Some(device) = reuse {
+            (Some(device), false)
         } else {
-            None
-        } {
-            Some(context) => match Qwen35VulkanSession::try_new_with_kv(
-                model.trunk(),
-                capacity,
-                capacity.min(prefill_batch_size),
-                context,
-                model.stream_routing(),
-                row_logits,
-                recurrent_capture,
-                kv_format == KvFormat::F16,
-                features_only,
-            ) {
-                Ok(None) if compute_policy == ComputePolicy::Vulkan => {
-                    return Err("Qwen3.5 configuration is unsupported for full-model Vulkan".into());
-                }
-                Ok(gpu) => (gpu, false),
-                Err(error) if compute_policy == ComputePolicy::Vulkan => {
-                    return Err(error.to_string())
-                }
-                Err(error) => {
-                    eprintln!(
+            match if model.supports_vulkan() {
+                compute_policy
+                    .context()
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            } {
+                Some(context) => match Qwen35VulkanSession::try_new_with_kv(
+                    model.trunk(),
+                    capacity,
+                    capacity.min(prefill_batch_size),
+                    context,
+                    model.stream_routing(),
+                    row_logits,
+                    recurrent_capture,
+                    kv_format == KvFormat::F16,
+                    features_only,
+                ) {
+                    Ok(None) if compute_policy == ComputePolicy::Vulkan => {
+                        return Err(
+                            "Qwen3.5 configuration is unsupported for full-model Vulkan".into()
+                        );
+                    }
+                    Ok(gpu) => (gpu, false),
+                    Err(error) if compute_policy == ComputePolicy::Vulkan => {
+                        return Err(error.to_string())
+                    }
+                    Err(error) => {
+                        eprintln!(
                         "[GPU] Qwen3.5 Vulkan session unavailable: {error}. Falling back to CPU."
                     );
-                    (None, true)
-                }
-            },
-            None => (None, false),
+                        (None, true)
+                    }
+                },
+                None => (None, false),
+            }
         };
         Ok(Self {
             model,
@@ -701,6 +715,14 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             hidden.extend_from_slice(self.last_hidden(p.len())?);
         }
         Ok(hidden)
+    }
+
+    pub(crate) fn capture_batch_size(&self) -> usize {
+        #[cfg(feature = "parity-trace")]
+        if super::trace::token_major() {
+            return 1;
+        }
+        self.prefill_batch_size
     }
 
     pub(crate) fn captured_row(&self, slot: usize, from_end: usize) -> Result<&[f32], String> {
@@ -1601,13 +1623,26 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         gpu.set_capture_after(&capture.points)
                             .map_err(|error| error.to_string())?;
                     }
-                    let result = if rows == 1 {
+                    let intermediate = range.end < n_tokens
+                        && !collect_logits
+                        && !trace_each_token
+                        && !self.scratch.hidden_only
+                        && gpu.streaming_enabled();
+                    let result = if intermediate {
+                        gpu.forward_prefill_chunk(
+                            chunk_embeddings,
+                            base,
+                            chunk_positions,
+                            rows,
+                            true,
+                        )
+                    } else if rows == 1 {
                         gpu.forward_token(chunk_embeddings, base, chunk_positions[0])
                     } else {
                         gpu.forward_chunk(chunk_embeddings, base, chunk_positions, rows)
                     }
                     .map_err(|error| error.to_string())?;
-                    let expected_logits = if self.scratch.hidden_only {
+                    let expected_logits = if self.scratch.hidden_only || intermediate {
                         0
                     } else {
                         vocab_size

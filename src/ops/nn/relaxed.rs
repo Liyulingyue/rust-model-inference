@@ -4,6 +4,7 @@ use super::{checked_len, conv2d, ComputePool, Linear};
 
 #[cfg(target_os = "macos")]
 fn product(
+    pool: &ComputePool,
     input: &[f32],
     weight: &[f32],
     rows: usize,
@@ -21,58 +22,79 @@ fn product(
     {
         return None;
     }
-    let m = i32::try_from(rows).ok()?;
-    let k = i32::try_from(width).ok()?;
-    let n = i32::try_from(cols).ok()?;
     let mut y = vec![0.; rows.checked_mul(cols)?];
-    #[link(name = "Accelerate", kind = "framework")]
-    unsafe extern "C" {
-        fn cblas_sgemm(
-            order: i32,
-            trans_a: i32,
-            trans_b: i32,
-            m: i32,
-            n: i32,
-            k: i32,
-            alpha: f32,
-            a: *const f32,
-            lda: i32,
-            b: *const f32,
-            ldb: i32,
-            beta: f32,
-            c: *mut f32,
-            ldc: i32,
-        );
-    }
-    // SAFETY: contiguous row-major [m,k] and [n,k] with checked lengths
-    // and strides. The fresh [m,n] output cannot alias either input.
-    const ROW_MAJOR: i32 = 101;
-    const NO_TRANS: i32 = 111;
-    const TRANS: i32 = 112;
-    unsafe {
-        cblas_sgemm(
-            ROW_MAJOR,
-            NO_TRANS,
-            TRANS,
-            m,
-            n,
-            k,
-            1.,
-            input.as_ptr(),
-            k,
-            weight.as_ptr(),
-            k,
-            0.,
-            y.as_mut_ptr(),
-            n,
-        );
-    }
-    if let Some(b) = bias {
-        for row in y.chunks_exact_mut(cols) {
-            super::vec_add_into(b, row);
+    let address = y.as_mut_ptr() as usize;
+    let work = |thread: usize, threads: usize| {
+        // Split columns in groups of four. Every worker owns the same
+        // disjoint output columns through all rows, including both tails.
+        let stride = cols.div_ceil(4).div_ceil(threads) * 4;
+        let first = thread * stride;
+        let last = (first + stride).min(cols);
+        let write = |r: usize, c: usize, value: f32| {
+            debug_assert!(r < rows && c >= first && c < last);
+            let value = value + bias.map_or(0., |b| b[c]);
+            // SAFETY: shape products were checked above. Each column has
+            // one writer and pool.compute joins before y is accessed.
+            unsafe {
+                (address as *mut f32).add(r * cols + c).write(value);
+            }
+        };
+        for c in (first..last).step_by(4) {
+            #[cfg(target_arch = "aarch64")]
+            let mut r = 0;
+            #[cfg(not(target_arch = "aarch64"))]
+            let r = 0;
+            #[cfg(target_arch = "aarch64")]
+            if c + 4 <= last && width.is_multiple_of(4) && crate::ops::has_neon() {
+                while r + 4 <= rows {
+                    // SAFETY: both matrices contain four complete rows,
+                    // and the runtime feature check permits NEON.
+                    let tile = unsafe { tile4(&input[r * width..], &weight[c * width..], width) };
+                    for (i, row) in tile.iter().enumerate() {
+                        for (j, &v) in row.iter().enumerate() {
+                            write(r + i, c + j, v);
+                        }
+                    }
+                    r += 4;
+                }
+            }
+            for i in r..rows {
+                let x = &input[i * width..][..width];
+                for j in c..(c + 4).min(last) {
+                    write(
+                        i,
+                        j,
+                        crate::ops::dot_f32(x, &weight[j * width..][..width], width),
+                    );
+                }
+            }
         }
+    };
+    if rows.saturating_mul(weight.len()) < 32768 || pool.n_threads() == 1 {
+        work(0, 1)
+    } else {
+        pool.compute(work)
     }
     Some(y)
+}
+
+// One load of each operand feeds four accumulators. The default kernel
+// keeps its scalar accumulation order for callers requiring that contract.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn tile4(x: &[f32], w: &[f32], k: usize) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let mut acc = [[vdupq_n_f32(0.); 4]; 4];
+    for offset in (0..k).step_by(4) {
+        let b: [_; 4] = std::array::from_fn(|j| vld1q_f32(w.as_ptr().add(j * k + offset)));
+        for (i, row) in acc.iter_mut().enumerate() {
+            let a = vld1q_f32(x.as_ptr().add(i * k + offset));
+            for (sum, v) in row.iter_mut().zip(b) {
+                *sum = vfmaq_f32(*sum, a, v);
+            }
+        }
+    }
+    acc.map(|row| row.map(|v| vaddvq_f32(v)))
 }
 
 impl Linear<'_> {
@@ -85,6 +107,7 @@ impl Linear<'_> {
         #[cfg(target_os = "macos")]
         if let Some(out) = self.weight.kernel.f32_slice().and_then(|w| {
             product(
+                pool,
                 input,
                 w,
                 rows,
@@ -139,7 +162,7 @@ pub(crate) fn downsample_3x3(
                 }
             }
         }
-        if let Some(mut output) = product(weight, &cols, n, c * 9, rows, None) {
+        if let Some(mut output) = product(pool, weight, &cols, n, c * 9, rows, None) {
             for (row, b) in output.chunks_exact_mut(rows).zip(bias) {
                 for x in row {
                     *x += b;
@@ -185,5 +208,34 @@ fn downsampling_preserves_channel_order_and_padding() {
         .unwrap();
         assert_eq!(shape, dims);
         assert!(actual.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-5));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn streaming_product_covers_padded_and_partial_tiles() {
+    let pool = ComputePool::new(4);
+    for (m, k, n) in [
+        (1, 1024, 513),
+        (4, 128, 5),
+        (7, 129, 31),
+        (11, 128, 65),
+        (8, 32, 3),
+    ] {
+        let x: Vec<_> = (0..m * k).map(|i| (i % 17) as f32 / 17. - 0.5).collect();
+        let w: Vec<_> = (0..n * k).map(|i| (i % 11) as f32 / 11. - 0.5).collect();
+        let b: Vec<_> = (0..n).map(|i| i as f32 / 23.).collect();
+        let y = product(&pool, &x, &w, m, k, n, Some(&b)).unwrap();
+        for (i, input) in x.chunks_exact(k).enumerate() {
+            for (j, weight) in w.chunks_exact(k).enumerate() {
+                let expected = input
+                    .iter()
+                    .zip(weight)
+                    .map(|(&x, &w)| f64::from(x) * f64::from(w))
+                    .sum::<f64>() as f32
+                    + b[j];
+                assert!((y[i * n + j] - expected).abs() < 2e-5);
+            }
+        }
     }
 }
