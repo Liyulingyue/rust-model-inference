@@ -102,6 +102,12 @@ shader_names=(
     attention_scores_tiled
     float_matmul_tiled
     float_matmul_small
+    embedding_rope
+    gated_cached_attention
+    sample_candidates
+    sample_merge
+    sample_pick
+    gated_short_attention
     attention_online
     attention_online_external
     attention_online_multi

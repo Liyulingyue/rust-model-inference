@@ -360,8 +360,7 @@ pub fn rope_neox_inplace_with_table(x: &mut [f32], head_dim: usize, cos: &[f32],
     #[cfg(target_arch = "aarch64")]
     {
         if super::super::has_neon() {
-            // TODO-005: aarch64 NEON variant; falls back to scalar for now.
-            rope_neox_inplace_with_table_scalar(x, n_heads, head_dim, cos, sin);
+            unsafe { rope_neox_inplace_with_table_neon(x, n_heads, head_dim, cos, sin) };
             return;
         }
     }
@@ -458,6 +457,74 @@ unsafe fn bf16_round_ps(a: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
     _mm256_loadu_ps(buf.as_ptr())
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rope_neox_inplace_with_table_neon(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    cos: &[f32],
+    sin: &[f32],
+) {
+    use std::arch::aarch64::*;
+    let half = head_dim / 2;
+    for h in 0..n_heads {
+        let base = h * head_dim;
+        let lo_ptr = x.as_mut_ptr().add(base);
+        let hi_ptr = x.as_mut_ptr().add(base + half);
+        let mut i = 0;
+        while i + 4 <= half {
+            let cos_v = vld1q_f32(cos.as_ptr().add(i));
+            let sin_v = vld1q_f32(sin.as_ptr().add(i));
+            let x_lo = vld1q_f32(lo_ptr.add(i));
+            let x_hi = vld1q_f32(hi_ptr.add(i));
+            // Mirror the scalar op order exactly so the bf-round
+            // contract lines up: bf_round(a * c), bf_round(-b * s),
+            // bf_round(sum).  The intermediate bf-round steps match
+            // the upstream BF16-quantised rope simulation; skipping
+            // them collapses three rounding decisions into one and
+            // causes 1-bf16-ULP drift.
+            let neg_x_hi = vnegq_f32(x_hi);
+            let ac = bf16_roundq_f32(vmulq_f32(x_lo, cos_v));
+            let neg_bs = bf16_roundq_f32(vmulq_f32(neg_x_hi, sin_v));
+            let new_lo = bf16_roundq_f32(vaddq_f32(ac, neg_bs));
+            let bc = bf16_roundq_f32(vmulq_f32(x_hi, cos_v));
+            let as_ = bf16_roundq_f32(vmulq_f32(x_lo, sin_v));
+            let new_hi = bf16_roundq_f32(vaddq_f32(bc, as_));
+            vst1q_f32(lo_ptr.add(i), new_lo);
+            vst1q_f32(hi_ptr.add(i), new_hi);
+            i += 4;
+        }
+        while i < half {
+            let x0 = *lo_ptr.add(i);
+            let x1 = *hi_ptr.add(i);
+            *lo_ptr.add(i) = bf16_round(bf16_round(x0 * cos[i]) + bf16_round(-x1 * sin[i]));
+            *hi_ptr.add(i) = bf16_round(bf16_round(x1 * cos[i]) + bf16_round(x0 * sin[i]));
+            i += 1;
+        }
+    }
+}
+
+/// Round every f32 lane to bf16 (round-to-nearest-even) and back to f32,
+/// entirely in integer vector lanes -- aarch64 has no f32->bf16 conversion
+/// instruction without the bf16 extension, but the rounding is a pure
+/// bit operation: add `0x7fff + lsb` and take the upper half.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn bf16_roundq_f32(a: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let bits = vreinterpretq_u32_f32(a);
+    // rounding = 0x7fff + ((bits >> 16) & 1)
+    let lsb = vandq_u32(vshrq_n_u32(bits, 16), vdupq_n_u32(1));
+    let rounding = vaddq_u32(vdupq_n_u32(0x7fff), lsb);
+    // rounded = (bits + rounding) >> 16, then back into the f32 exponent
+    // field: << 16.  The two shifts cancel arithmetically except for the
+    // bits the add carries into them, which is exactly the rounding.
+    let rounded = vshrq_n_u32(vaddq_u32(bits, rounding), 16);
+    vreinterpretq_f32_u32(vshlq_n_u32(rounded, 16))
+}
+
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
@@ -517,6 +584,55 @@ mod tests {
                 "values[{index}] = {:#x}, expected {:#x}",
                 values[index].to_bits(),
                 expected
+            );
+        }
+    }
+
+    /// The with_table family is a different numeric contract from
+    /// [`rope_neox_inplace`]: every product and every sum passes a bf16
+    /// round-trip. This pins the NEON kernel against the scalar
+    /// reference of that contract -- bit-exact, because the rounds and
+    /// the multiply/add order are mirrored lane for lane, and no
+    /// transcendental is involved (the table is caller-supplied).
+    ///
+    /// The input pattern walks the rounding edge cases: values whose
+    /// bf16 rounding is a tie, products that carry into the exponent,
+    /// and negative lanes on both halves.
+    #[test]
+    fn rope_neox_with_table_neon_matches_scalar_bits() {
+        if !crate::ops::has_neon() {
+            return;
+        }
+        let half = 64usize;
+        let head_dim = half * 2;
+        let n_heads = 3usize;
+        let cos: Vec<f32> = (0..half)
+            .map(|i| ((i as f32 * 0.137).cos() * 0.5 + 0.25))
+            .collect();
+        let sin: Vec<f32> = (0..half).map(|i| (i as f32 * 0.137).sin()).collect();
+        let make = |seed: f32| -> Vec<f32> {
+            (0..n_heads * head_dim)
+                .map(|i| {
+                    let t = i as f32 * 0.011;
+                    ((t.sin() * 1.5 + seed) * (t.cos() * 2.0)) as f32
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .zip(0..n_heads * head_dim)
+                .map(|(v, i)| if i % 7 == 0 { -v } else { v })
+                .collect()
+        };
+        let mut scalar = make(0.3);
+        let mut neon = make(0.3);
+        rope_neox_inplace_with_table_scalar(&mut scalar, n_heads, head_dim, &cos, &sin);
+        rope_neox_inplace_with_table(&mut neon, head_dim, &cos, &sin);
+        for (index, (a, b)) in scalar.iter().zip(neon.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "lane {index}: neon {} vs scalar {}",
+                b,
+                a
             );
         }
     }

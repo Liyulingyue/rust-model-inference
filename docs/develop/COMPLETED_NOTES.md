@@ -2271,7 +2271,7 @@ TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的
 
 - `scripts/default_audit.py` —— 列出所有有 `Default` 的类型及其 `Option` 字段；
   `--check` 模式把当前集合与**基线**比对，不一致就**报错并列出差集**。
-- 基线在脚本里（**141 条**，2026-12-15 起），CI 的 `Rustfmt` job 多跑一步
+- 基线在脚本里（**144 条**），CI 的 `Rustfmt` job 多跑一步
   `python3 scripts/default_audit.py --check` ⇒ **新增一个带 `Default` 的类型 ⇒ CI 红**
   ⇒ 下一个人必须先看一眼它的零值、再把判定写进基线。
 
@@ -2293,6 +2293,15 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 | `cohere_asr_v2::alignment::Alignment` | `words: []`、`unaligned: []`、`error: None` | **合法** —— 一条**空的对齐结果**（「没有词、没有未对齐项、没有出错」）。`error: None` 的含义是「没出错」，不是「未设置」⇒ 与 `AukOptions` 那一类无关 ✓ |
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
+
+#### MiniCPM5 的流式工具调用和采样
+
+| 类型或字段 | 默认值 | 判定 |
+|---|---|---|
+| `minicpm5_moe::tool_xml::Parser` | `pending` 为空，`scanner` 为 `None` | 合法。工具声明经 `Parser::new` 校验后，解析器还没有收到任何输出。读到完整的调用起始标记才创建扫描器。 |
+| `minicpm5_moe::tool_xml::Phase` | `Name` | 合法。解析器已消费 `<function name="`，接下来要读函数名。 |
+| `minicpm5_moe::tool_xml::Scanner` | 阶段为 `Name`，游标和起点为 0，区间和参数列表为空，三个状态标记均为 `false` | 合法。每次调用都从函数名首字节开始，此时还没有参数、JSON 字符串或转义字符。 |
+| `SamplingParams.top_p` | `None` | 合法。请求未指定核采样阈值时，MiniCPM5 使用模型的默认值。显式传入 `Some(1.0)` 才会覆盖默认值并关闭核采样。 |
 
 #### 它又真红过一次（2026-12-15）：PaddleOCR-VL 的四个缓存类型
 
@@ -3161,3 +3170,105 @@ TODO-002 估的是「decode +5-8% ETE」，实测 decode +12%、prefill +37%。
 
 ⇒ 结论：**默认逐位不变**（gemma4 未接线 ✓）；近似档作为公共算子已经就位 ✓，
 要不要用、用在哪条路径上，由各模型自己决定 ✓。
+
+### 4.39 请求体的字节上限是内存护栏，不是策略上限
+
+**结论**（2026-12-16 审阅 #406 时定下）：HTTP 请求体的大小限制**不该承担策略**。
+策略上限是**模型的上下文**，而且仓库已经用 token 口径在做了：
+
+```
+"Prompt (N tokens) plus output budget (M) exceeds model context (C)"  →  400
+```
+
+所以字节上限只剩一件事：**内存护栏**。而它一旦被当成策略，就会出事故 ——
+`text_backend_routes` 的模板档当时**没有**挂 `DefaultBodyLimit` ⇒ 落到 axum 的
+默认 **2 MiB** ⇒ **1M token 的 prompt（≈ 3~5 MB）会在进 handler 之前就 413**，
+客户端拿到的是通用的「payload too large」，而不是模型侧那句精确的
+「exceeds model context」⇒ 排障方向被带偏。
+
+**数字**（UTF-8）：1M token ≈ 3~5 MB —— 英文 ~4 字符/token ⇒ 4 MB；中文 ~3 字节/字
+⇒ 3 MB；再加 JSON 转义与工具 schema 的 10~30%。⇒ **2 MiB 会咬**；8 MiB 只是
+「1M 上下文贴边、2M 就炸」；32 MiB 对 1M 上下文还有 6~8 倍余量。
+
+**决定**：模板档与旧文本路径**统一 32 MiB**。不抄图片那条路径的理由（那是为 base64
+图片定的），也不按「纯文本应该更小」缩到 8 MiB ⇒ 统一常量最简单、运维也看得懂。
+内存画像不变（仓库本来就能接 32 MB 的 body）。
+
+**顺带两件事**：
+① body 在拿到 generation permit **之前**就被 `Json` extractor 读完并驻留 ⇒
+「干脆不要上限」是错的（无界内存）⇒ 护栏必须留着；
+② 上限固定下来之后，它迟早会变成新的「策略上限」（上下文变大时它不跟着变）⇒
+按 `context_length` 动态推算的事记在 TODO-127（llama.cpp 那样只留 token 口径的检查）。
+
+### 4.40 全词表 logits 门禁分成两档：逐值 vs 分发等效
+
+**结论**（2026-12-17 审阅 #359 时定下）：MiniCPM5 的 oracle 有两档门禁，
+**它们量的是不同的东西**：
+
+| 档 | 什么时候用 | 判据 |
+|---|---|---|
+| **strict**（逐值） | 两侧是**同一份权重**（F32/F16 权重 + F32 KV） | greedy ID 相同 ∧ `max|Δ| ≤ 0.001 + 0.0001×peak` ∧ `RMSE ≤ 0.00001 + 0.0001×rms` |
+| **lossy**（分发等效） | 两侧走的**不是同一套算术**（打包/BF16 权重的激活舍入、F16 KV 的舍入、原生激活与 scale 算术 vs ggml 的 kernel） | 决策等价 ∧ 分布距离有界（余弦 ≥ 0.85） |
+
+**为什么**：两侧**走的不是同一套算术**（同一个 GGUF，但打包/BF16 权重要舍入或量化激活、
+F16 KV 要舍入缓存的键和值、原生路径用原生激活与 scale 算术而参考路径用 ggml 的 kernel）
+⇒ 逐值差由**格式和两边的约定**主导 ⇒ 逐值门禁量的是格式，不是实现。之前用同一把尺子
+量两种东西，结果是「28 个打包导出一个都没过」，而其中 26 个的**贪心序列与参考完全一致**。
+
+**lossy 档的决策等价怎么算**：
+- 贪心 token 必须相同（这正是仓库给别的模型打 `Verified` 用的口径，见
+  `docs/develop/SUPPORTED_MODELS.md`）；**或者**
+- 参考自己就没把前两名分开（它的 top-two margin ≤ 逐值容差的十倍）⇒ 这种翻转
+  不算分歧（实测 Q5_K_M 的首步 margin 是 0.0035，而 IQ1_M 是 0.9867 ⇒ 两者分开）。
+
+**strict 档需要共同并列规则**：stock llama.cpp 与本仓库打破专家并列的约定不同 ⇒
+两者比出来的 4.4e-4 是**约定差异**，不是实现差异 ⇒ strict 档要对着
+`check_reference_ties` 那一档比（残差 1.13e-5 / 5.13e-6）。
+
+**改完之后**：记录下来的运行里，Q4_K_M 的五个对比、28 个打包导出里的 26 个、
+24 个 CPU 扫过里的 23 个、F32 与 F16 稠密导出，全部满足分发等效；**只有 IQ1_M
+和 IQ1_S 不过** ⇒ 记成 TODO-130。
+
+⇒ **MiniCPM5-15B-A2.5B 的状态从 `Experimental`（部分适配）升到 `Verified`**：
+`docs/develop/SUPPORTED_MODELS.md` 的「当前覆盖」列现在写明已验证的组合（官方 Q8_0 / Q4_K_M、
+本地 F32/F16 稠密导出与 26 个本地打包导出，**不含 IQ1_M / IQ1_S**）——这正是那一句
+「`Verified` 不等于所有量化格式都已验证；只保证『已验证格式』列出的组合」允许的做法；
+`docs/MODEL_LIST.md` 的备注列相应改成 `√` 加运行时注意项（Auto 保留主机调度、
+IQ1_M / IQ1_S 两个导出不要用）。
+
+**顺带**：MiniCPM5 的 Python 测试（oracle 29 项 + 转换器 11 项）**原先不在 CI 的
+名单里** ⇒ `scripts/ci-python-suite.sh` 自己写着「新测试文件必须加进这里，否则永远
+不会被跑」⇒ 已把两个文件加进去。
+
+### 4.41 TODO-005 结案：「三档共用 kernel」的共用早就发生——在宏那层
+
+2026-12-16 结案（原 TODO-005，与 TODO-004/005 审阅、rope with_table NEON 同一 PR）。
+
+TODO-005 原是「F32 / F16 / BF16 的 SIMD 收敛计划」，最后剩的一条是「三档精度共用
+一个 kernel：收敛到单个 `matmul_f32_vs_f32_simd` 核心」。审阅现场后**以「宏即是
+收敛点」闭合**，不开工：
+
+- **三份 dtype 文件里真正不同的只有 unpack 函数**，各 3~5 行：f32 是 `loadu`、
+  f16 是 `cvtph`、bf16 是 `slli` 位技巧。load/convert 指令本来就是 dtype 的本质
+  差异（且 bf16 不吃 F16C 门禁、f16 吃，这个差异必须留在调用点）；FMA 累积循环、
+  尾部处理、行迭代**只写了一份**，在 `avx2_matmul_packed!` 宏体里。
+- **单点维护的收益已经兑现过**：2026-11-23 在共享宏里发现的两个尾部 bug，修一处
+  三个 dtype + avx512 全部同时修好、回归测试同时锁住。
+- 设想的「收敛到单核心」落地形态只能是泛型函数 + unpack trait（等价于把宏换成
+  trait 单态化）：机器码相同、源码结构同构，纯换个拼法，零性能/精度收益，却要冒
+  动 md5 基线的险（F32↔BF16 bit-exact 是 pinned 门禁）——「没有实测收益不动」，
+  这笔账不成立。
+- 真正剩下的 duplication 是两份宏骨架（avx2 的 8-lane 与 avx512 的 16-lane），
+  合并要参数化 lane 宽度、codegen 不可控，仅在两骨架同改的场合才考虑，不单独立项。
+
+⇒ **教训：「共用」不等于「单一入口」。** 宏单态化和 trait 单态化在机器码层面
+等价，而维护收益来自「差异只有一份、其余共享」，这已经由宏达成；把宏换成泛型
+只是把拼法统一，不是把共享程度提高。判断一个收敛计划还剩多少价值，先数
+「真正不同的代码有几行」——这里答案是每个 dtype 3~5 行 unpack。
+
+同 PR 附带：rope `with_table` 家族的 aarch64 NEON 落地（TODO-005 原 item 2）——
+`rope_neox_inplace_with_table_neon`，bf16 舍入在整数 lane 里做（aarch64 无 bf16
+转换指令时 RNE 是纯位运算：加 `0x7fff + lsb` 取高半），乘加序逐 lane 镜像
+`with_table_avx2`/scalar 的 bf16-round 契约；对拍测试对 scalar **逐位**相等、
+进 CI 的 aarch64 QEMU 套件；「检测到 NEON → 跑标量」的怪形状同 commit 清掉。
+Breeze / Vela3 / Yue2 在 ARM 上的 rope 从此走 NEON。
