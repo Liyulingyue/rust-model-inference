@@ -2,11 +2,11 @@
 
 
 This report records runs from the [MiniCPM5 implementation](https://github.com/Liyulingyue/rust-model-inference/pull/359). The [release measurements](performance.json) cover the native activation path. [Earlier experiment data](https://github.com/gouzil-bot/rust-model-inference/blob/996501174a1a3bae24a352aad480c4fc49f67fca/tools/oracle/minicpm5_moe/performance.json) remain available at the original revision.
-The real-weight runs used an Apple M4 with 16 GiB RAM, macOS 27.2.1, and model files on external storage. The CPU reference used llama.cpp `e18d1b21505423004e48b85403e3c699407e97c1` built with Apple Clang 21. The build enabled native CPU SIMD and disabled Accelerate, BLAS, Metal and weight repacking. The [current HTTP measurements](#current-server-performance) and [resident coverage](#resident-vulkan) use `release` with `parity-trace,vulkan`. Earlier runs use `release-fast` unless otherwise indicated. [Reproduction commands](README.md)
+The real-weight runs used an Apple M4 with 16 GiB RAM, macOS 27.2.1, and model files on external storage. The CPU reference used llama.cpp `e18d1b21505423004e48b85403e3c699407e97c1` built with Apple Clang 21. The build enabled native CPU SIMD and disabled Accelerate, BLAS, Metal and weight repacking. The [current HTTP measurements](#current-server-performance) and [resident coverage](#resident-vulkan) use `release` with `parity-trace,vulkan`. Earlier runs use `release-fast` unless otherwise indicated. A second device platform, an NVIDIA machine on aarch64, was measured later; see [NVIDIA machine on aarch64](#nvidia-machine-on-aarch64). [Reproduction commands](README.md)
 
 **Verified** for the formats listed in `docs/develop/SUPPORTED_MODELS.md` (the official Q8_0 and Q4_K_M, the local F32/F16 dense exports and 26 of the 28 local packed exports). All 31 local exports completed the resident Vulkan CLI run without a timeout. The [packed chat tests](#packed-exports-with-native-activations) matched 26 of 28 greedy sequences. All three [floating-point exports](#floating-point-results-with-native-activations) matched both raw token IDs. The elementwise comparisons against stock llama.cpp exceed the original tolerances; under the [gate policy](#gate-policy) the recorded runs meet the distributional-equivalence bar except for IQ1_M and IQ1_S (TODO-130). The [diagnostic runs](#numerical-diagnosis) report the effect of a common expert tie rule separately.
 
-On the [Q4_K_M run with native activations](#native-activation-timings), Vulkan delivered the first text sooner and CPU finished the 64-token response sooner. The [submission counts](#submissions-and-traffic) and [expert reuse figures](#weight-reuse-in-a-prompt-and-in-decode) explain why the prefill and decode results differ.
+On the [Q4_K_M run with native activations](#native-activation-timings), Vulkan delivered the first text sooner and CPU finished the 64-token response sooner. The [submission counts](#submissions-and-traffic) and [expert reuse figures](#weight-reuse-in-a-prompt-and-in-decode) explain why the prefill and decode results differ. On the [second platform](#nvidia-machine-on-aarch64) the resident graph was ahead on both decode and prefill.
 
 ## Gate policy
 
@@ -893,6 +893,131 @@ The official Q4_K_M HTTP run covered automatic and four-thread execution. Respon
 
 The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531,33,6093,33]` across CLI, HTTP JSON and SSE. The maximum RMSE was `0.310684` across all three entry points. Both JEV transports agreed on the single and grouped choices. The full-vocabulary comparison still exceeded the preset tolerances. See `merged-chat/summary.json` in the review directory.
 
+## NVIDIA machine on aarch64
+
+The device evidence above comes from one Apple GPU. A second platform was
+measured to check that the resident graph and the host scheduler are not
+Apple-specific. The device is an NVIDIA GPU (driver 580.173.02) behind the
+NVIDIA Vulkan driver, on a 20-core aarch64 host
+(10 × Cortex-X925 plus 10 × Cortex-A725, up to 3900 MHz) with 121 GiB of
+unified memory. The file is the official Q4_K_M export (8693.58 MiB). The
+binary is `release-fast` with `--features vulkan`; the [oracle run](#oracle-on-the-second-platform)
+uses `--features parity-trace,vulkan`. The prompt is the same nine-token
+Chinese question, the temperature is 0, the KV format is F32 and the context
+is 2048 tokens. The timing tables report the median of three runs in separate
+processes; the oracle section below reports single runs. Another process held
+85.7 GiB of the device memory during the runs, so the absolute numbers carry
+that load.
+
+### Decode and prefill
+
+| Configuration | 1 token (s) | 64 tokens (s) | Steady decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| CPU, 20 threads | 0.409 | 2.602 | 28.7 |
+| Vulkan, resident graph | 0.910 | 2.614 | 37.0 |
+| Vulkan, host scheduler | 0.983 | 5.685 | 13.4 |
+| Auto | 1.382 | 2.973 | 39.6 |
+
+The steady rate is 63 divided by the difference between the 64-token run and
+the 1-token run, the same convention the [HTTP measurements](#current-server-performance)
+use, so the one-off cost of the first request does not dominate it. A second
+baseline that requested 128 tokens gives 30.1, 33.7, 14.7 and 35.8 tokens/s
+in the same order. The CPU and the resident run stopped early there, at 110
+and 116 tokens, because the two greedy replies diverge; the 128-token figures
+therefore cover different amounts of work and only serve as a cross-check.
+
+The resident graph decoded 1.29 times as fast as the CPU and prefilled the
+long prompt 5.85 times as fast:
+
+| Configuration | 1281 prompt tokens, 1 generated token (s) |
+| --- | ---: |
+| CPU, 20 threads | 31.571 |
+| Vulkan, resident graph | 5.396 |
+
+The host-scheduled Vulkan path is the slowest of the four: every dispatch
+goes through the host, and the submission cost dominates on this driver. Auto
+keeps the host scheduler and dispatches only the routed experts to the
+device; its trace shows 8.27 GB of static expert weights uploaded and a
+growing submission counter. Its decode rate is the highest of the four
+because the expert projections carry most of the weight traffic, but its
+first request is the slowest of the three device paths because the driver
+compiles the shaders on the first dispatch.
+
+`--compute auto` does not select the resident graph by default.
+`use_device_graph` returns false for the automatic policy unless
+`RMI_MINICPM5_DEVICE_GRAPH=1` is set, so the resident graph needs
+`--compute vulkan` or that variable. This is unchanged on the second
+platform.
+
+### One-off device cost
+
+The resident graph copies the weights to the device instead of mapping them:
+the NVIDIA driver does not offer `VK_EXT_external_memory_host`, so
+`mapped_bytes=0` and the copy path runs.
+
+| Item | Value |
+| --- | ---: |
+| Static upload | 9,110,717,504 bytes (8.49 GiB) |
+| Upload time | 841.6 ms |
+| Resident allocation | 9,121,488,384 bytes |
+| Host writes | 17,356 bytes |
+| Host reads | 384 bytes |
+| Submissions | 173 for 32 generated tokens |
+
+The CLI timer starts at the generation call, and the session is built before
+it, so the upload is outside the reported time: a one-token resident run
+reported 0.902 s against a 1.91 s process wall clock.
+
+### Output agreement
+
+Same file, same prompt, temperature 0, 48 requested tokens:
+
+| Pair | Result |
+| --- | --- |
+| CPU and Auto | identical text |
+| CPU and resident Vulkan | first difference at character 50 |
+| CPU and host-scheduled Vulkan | first difference at character 50 |
+
+The divergence pattern matches the [M4 runs](#current-server-performance):
+the replies agree at the start and separate once a different expert is
+selected, which changes the later tokens.
+
+### Oracle on the second platform
+
+The oracle was built from the same source archive
+(`e18d1b21505423004e48b85403e3c699407e97c1`, SHA-256
+`7fdf56c296e71e322b09c77b79f7d6a74ad7ada96ed3785a0f35377b8204916b`) with
+Accelerate, BLAS, Metal and weight repacking off, and the official Q4_K_M file
+with the same SHA-256 as the M4 runs
+(`658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523`). Four
+threads, batch 8, F32 KV and context 512. The CPU run produced the reference
+side; the three device runs reuse it and additionally compare their own CLI
+logits against that CPU run.
+
+| Run | Chat against the reference | Raw against the reference | HTTP | JEV | Against the CPU run |
+| --- | --- | --- | --- | --- | --- |
+| CPU | the same IDs, RMSE 0.295872, cosine 0.990435 | **the third token differs**, RMSE 0.322864, cosine 0.987986 | pass | pass | — |
+| Vulkan, resident graph | the same IDs, RMSE 0.292358, cosine 0.985685 | the same IDs, RMSE 0.338071, cosine 0.986075 | pass | pass | **the raw third token differs** |
+| Vulkan, host scheduler | the same IDs, RMSE 0.304636, cosine 0.988300 | not run | pass | not run | not run |
+| Auto | the same IDs, RMSE 0.354007, cosine 0.980782 | not run | pass | not run | not run |
+
+The resident graph matched the reference on all eight logit rows, through the
+HTTP JSON and SSE entry points and in both JEV modes. The CPU path did not:
+at the third raw token it chose 51478 where the reference chose 130063. The
+two candidates are 0.0708 logits apart on the CPU side, and the resident
+graph reached the reference's token from a margin of 0.0654. The expert-ID tie
+diagnostic (`--dump-hidden --stable-router-ties`) does not settle it either:
+the reference still chose 130063, with a margin of 0.9052.
+
+The split is a platform difference, not a device difference. On the
+[M4 runs](#release-results-on-5ad83f5) the CPU path and the resident graph
+both chose 130063, and the reference chose 130063 too. The CPU path is
+deterministic here — one, two, four, eight, sixteen and twenty threads all
+produce the same four IDs — so this is arithmetic, not a race. The distance to
+the reference is of the same order (RMSE 0.322864 against 0.304931 for the M4
+CPU run), so the two distributions are as close as before; only the decision
+at the near-tie moved. TODO-131 tracks it.
+
 ## Coverage and limitations
 
 | Capability and weights | Execution | Entry points | Current evidence |
@@ -912,5 +1037,6 @@ The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531
 | [28 local packed exports](#packed-exports-with-native-activations) | Resident Vulkan, including windowed weights | Chat CLI | All prompts matched. 26 greedy sequences agreed. 26 pass the distributional-equivalence gate; IQ1_M and IQ1_S do not |
 | [F32, F16, local and publisher BF16](#floating-point-results-with-native-activations) | Resident Vulkan / F32 KV | Raw CLI | All eight greedy IDs matched. The stock elementwise gates failed. F32 and F16 pass the strict tier against the common tie diagnostic |
 | Additional 24 local exports | CPU / F32 KV | Chat CLI | All prompts and 22 greedy sequences match. All exceed the elementwise tolerance; 23 meet the distributional-equivalence bar |
+| [Q4_K_M on aarch64 / NVIDIA machine](#nvidia-machine-on-aarch64) | CPU, resident Vulkan, host Vulkan and Auto | CLI, HTTP JSON/SSE, single and grouped JEV | The resident graph matches the reference on all eight logit rows. The CPU path diverges at the third raw token (TODO-131) |
 
 The model is `Verified` for the formats listed in `docs/develop/SUPPORTED_MODELS.md`. The elementwise comparisons against stock llama.cpp exceed the preset tolerances, but under the [gate policy](#gate-policy) the recorded runs meet the distributional-equivalence bar except for IQ1_M and IQ1_S (TODO-130). Hardware results cover MoltenVK 1.4.2 on Apple M4; validating one channel is what the policy asks for, and the other channels are covered by the repository's shared operator and CLI regressions. Legacy GLM-4 and Sophon real-weight checks remain open.
