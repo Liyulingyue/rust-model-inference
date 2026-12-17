@@ -284,6 +284,33 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条、
       「把 Qwen4 的稀疏注意力搬上设备」那一条。
 
+- [x] **GDN 的四个投影共享一次量化、去掉三条 barrier：decode 快 1.15%** —
+      2026-12-17（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
+      **背景**：递归层的四个投影读**同一份块输入** ✓，却各自量化一次 ✓ —— 四次
+      dispatch、四条 barrier，换来同一份字节 ✓。
+      **做了什么**：qkv 与 gate **共享一次量化** ✓，两个投影之间**不写 barrier** ✓；
+      四个投影之后**一条 barrier** 覆盖（卷积读 qkv ✓、扫描读 gate/beta/alpha ✓）✓。
+      beta/alpha **各自一份 scratch** ✓（block 路径自己量化 ✓ → 共用一块会打架 ✓）。
+      共享路径只**新增变体** ✓：`record_custom_deferred` ✓、
+      flat 投影的 `record_deferred` / `record_prepared_deferred` ✓（既有的
+      `record_weight_matmul_rows_deferred` ✓、`record_linear_dispatch_deferred` ✓ 直接用 ✓）。
+      **数字不变** ✓（量化同一份输入就是同一份字节 ✓）→ 夹具 17/17 ✓、门禁 8/8 ✓。
+      **测到的**：decode 54.7 → **54.1 ms/token**（6 轮顺序平衡 ✓，+1.15% ✓）；**设备
+      自己的信号更大更干净**：30 个递归层 37.5 → **35.5 ms/token（-2.0 ms）** ✓ ——
+      省下的 dispatch 与 barrier 就在那里 ✓；端到端带着路由的混沌 ✓，落在 0.6–1.0 ms ✓。
+      **还剩的路**（按收益排序）：
+      (1) **beta/alpha 也共享那次量化** ✓ —— 还能省两次量化 + 两条 barrier ✓（~1 ms ✓），
+      但它要走共享路径的 `PreQuantized` 模式 ✓，而**那个模式在 rows>1 时输出 NaN**
+      （见上面那条 GDN 的待做 (2) ✓）→ **先修那个 bug** ✓；
+      (2) **mixer 的四个 norm 合成一次 dispatch** ✓ —— 层里 ~32 个 dispatch ✓，其中
+      mixer 占 **18 个** ✓ → 合成能省 6 个/层 ✓（~9 ms/token 的量级 ✓），但要新 shader
+      ✓（四个流写四块区域 ✓）✓；
+      (3) **GPU 时间戳** ✓ —— 现在所有「哪一段值得看」的判断都靠隔离夹具 ✓（数字被放大 ✓）
+      或「跳过它再量」✓（只能对独立的段用 ✓）→ 有了时间戳，每个 dispatch 的**真实**耗时
+      都能读出来 ✓（`vkCmdWriteTimestamp` ✓ + 一个 query pool ✓）。
+      **验收**：decode 每 token 进 50 ms 档。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
+
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
       设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
       host 做归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。
