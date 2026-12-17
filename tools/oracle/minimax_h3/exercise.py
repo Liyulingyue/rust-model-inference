@@ -59,7 +59,7 @@ def inputs(oracle, case):
     return request, [oracle / name for _, name in files]
 
 
-def http(command, env, log, request, path):
+def http(command, env, log, request, path, timeout):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -73,7 +73,7 @@ def http(command, env, log, request, path):
             headers={"Content-Type": "application/json"},
         )
         try:
-            response = opener.open(req, timeout=5400)
+            response = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             response = e
         with response:
@@ -140,7 +140,9 @@ def run(args):
     logfile = args.out / "out.log"
     with logfile.open("wb") as log:
         if args.entry == "http":
-            result = http([args.bin_dir / "rust-model-server", *flags], env, log, request, clip)
+            result = http(
+                [args.bin_dir / "rust-model-server", *flags], env, log, request, clip, args.timeout
+            )
         else:
             command = [args.bin_dir / "rust-model-inference", *flags, "--out", clip]
             payload = None
@@ -163,7 +165,7 @@ def run(args):
                 stderr=subprocess.STDOUT,
                 input=payload,
                 check=True,
-                timeout=5400,
+                timeout=args.timeout,
             )
             result = {"wall_s": time.perf_counter() - start}
     logs = logfile.read_text()
@@ -204,7 +206,13 @@ def main():
     parser.add_argument("--compute", choices=("cpu", "auto", "vulkan"), required=True)
     parser.add_argument("--entry", choices=("cli", "http"), required=True)
     parser.add_argument("--threads", type=int, default=8)
-    run(parser.parse_args())
+    parser.add_argument(
+        "--timeout", type=int, default=5400, help="CLI process or HTTP socket timeout in seconds"
+    )
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    run(args)
 
 
 if __name__ == "__main__":

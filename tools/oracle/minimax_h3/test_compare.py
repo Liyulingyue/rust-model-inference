@@ -116,6 +116,31 @@ class ComparisonTest(unittest.TestCase):
                     result = measurements({key: values}, oracle, width=32, height=64, frames=39)[key]
                     self.assertTrue(result["ok"])
 
+    def test_long_outputs_cannot_mask_a_corrupt_reference_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oracle = Path(directory)
+            source = oracle / "source"
+            source.mkdir()
+            for key, target, prefix in (("latents.video.0", 7 * 96, 96), ("initial.audio", 37 * 64, 64)):
+                with self.subTest(key=key):
+                    expected = np.ones(prefix + target, dtype="<f4")
+                    expected.tofile(oracle / f"{key}.f32")
+                    changed = expected.copy()
+                    changed[:prefix] += 0.01
+                    self.assertTrue(compare(key, changed, expected)["ok"])
+                    result = measurements({key: changed}, oracle)[key]
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["conditioning"]["ok"])
+                    self.assertTrue(result["generated"]["ok"])
+
+                    # Storage differences in a reference VAE are measured separately.
+                    changed.tofile(source / f"{key}.f32")
+                    result = measurements({key: expected}, oracle, source)[key]
+                    self.assertTrue(result["ok"])
+                    loss = result["storage_delta"]["conditioning"]
+                    self.assertNotIn("ok", loss)
+                    self.assertGreater(loss["rel_rmse"], 0.005)
+
     def test_request_label_matches_the_actual_model(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "probe.gguf"

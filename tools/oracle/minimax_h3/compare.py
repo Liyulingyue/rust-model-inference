@@ -156,7 +156,7 @@ def check_mp4(path, arrays, width, height, frames):
 
 def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22):
     # Each stream packs frozen reference rows before the generated suffix.
-    # The latter needs its own check even if the full tensor error is small.
+    # Check both regions independently so the longer one cannot mask errors.
     video_size = ((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32) * 96
     audio_size = round(frames * 40 / 24) * 2 * 32
 
@@ -167,6 +167,7 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
             if not 0 < size <= expected.size:
                 raise ValueError(f"{key} does not contain the full generated sequence")
             if size < expected.size:
+                score["conditioning"] = compare(key, actual[:-size], expected[:-size])
                 score["generated"] = compare(key, actual[-size:], expected[-size:])
         return score
 
@@ -175,7 +176,7 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
         expected = reference(oracle, key)
         score = stream(key, actual, expected)
         if "generated" in score:
-            score["ok"] = score["ok"] and score["generated"]["ok"]
+            score["ok"] = score["ok"] and score["conditioning"]["ok"] and score["generated"]["ok"]
         if source:
             loss = stream(key, expected, reference(source, key))
             # Geometry and generated noise are independent of weight precision.
@@ -185,6 +186,7 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
                 raise ValueError(f"source and GGUF fixtures have different {key}")
             del loss["ok"]
             if "generated" in loss:
+                del loss["conditioning"]["ok"]
                 del loss["generated"]["ok"]
             score["storage_delta"] = loss
         results[key] = score
