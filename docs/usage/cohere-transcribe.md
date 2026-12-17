@@ -81,11 +81,21 @@ one compute pool.
 
 ## Precision and compute
 
-All six exports (BF16, F16, F32, Q8_0, Q4_0, Q4_K) have been run through
-the real CLI and JSON HTTP endpoint on CPU and reproduce the 35-token fixed
-sample. Activations, mel, convolutions, attention and the greedy loop stay
-in F32; quantized formats only change projection storage. The tied
-embedding stays BF16 in quantized exports.
+All nine exports (BF16, F16, F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K) have
+been run through the real CLI and JSON HTTP endpoint on CPU and reproduce the
+35-token fixed sample. Activations, mel, convolutions, attention and the
+greedy loop stay in F32; quantized formats only change projection storage.
+The tied embedding stays BF16 in quantized exports, and so do the word
+timestamp heads: they are a few kilobytes and they decide the word
+boundaries.
+
+The block formats are not ordered by their bit width. Over the released
+28-sample × 2-mode matrix the exact count is 56/56 for BF16, 48/56 for
+Q4_1, 47/56 for Q5_K and 51/56 for Q6_K — a K-quant's scale search can land
+on a worse fit than a legacy 4-bit block for some tensors. The differences
+are quantization drift (punctuation, a kana, one near-tie in
+`en_us-1852__row_000300`), not an implementation error; each tier's rows
+are listed in the validation matrix.
 
 The GGUF carries the official F32 Hann window and Slaney filterbank rebuilt
 by the converter, not the checkpoint's BF16 `preprocessor.featurizer.*`

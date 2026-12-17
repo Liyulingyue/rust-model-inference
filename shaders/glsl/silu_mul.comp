@@ -26,6 +26,10 @@ void main() {
     index += row * pc.row_stride;
     float gate = uintBitsToFloat(arena.data[pc.gate_word + index]);
     float up = uintBitsToFloat(arena.data[pc.up_word + index]);
+    if (pc.exp_mode == 3u) {
+        arena.data[pc.output_word + index] = floatBitsToUint((gate / (1.0 + exp(-gate))) * up);
+        return;
+    }
     uint column = index - row * pc.row_stride;
     float exponential = silu_exponential(0.0 - gate, pc.exp_mode, column, pc.count);
     precise float denominator = 1.0 + exponential;
