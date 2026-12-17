@@ -629,10 +629,36 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`input is too large to process, increase context size to at least N`）⇒ 值得对齐。
       **要做什么**：启动时已知 `context_length` ⇒ 按它推算上限；或去掉字节上限、
       只留上下文检查 + 独立的内存护栏（body 在拿到生成许可前就被读完并驻留）。
-      另外：这层上限**现在测不了**（注册表为空 ⇒ 路由没挂上）⇒ part 7/8 注册了模型
-      后要补临界值回归测试（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`
-      和 JEV：发一个 >2 MiB 的 body，断言拿到的是模型侧的 400 而不是 413）。
+      另外：这层上限**现在能测了** —— #359 把 `minicpm5_moe` 注册进了
+      `src/models/template_text.rs` 的 `MODELS` ⇒ 模板档的路由挂上了 ⇒ 补临界值
+      回归测试（`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 和 JEV：
+      发一个 >2 MiB 的 body，断言拿到的是模型侧的 400 而不是 413）。
       详见 TODO-127。
+- [ ] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
+      #405 给这个共享算子加过一条校验（「有 gate 就必须有 partials，且头宽 128、
+      成对」），#359 在 `cbd75d49` 里**把它去掉了**，理由是普通
+      `CACHED_ATTENTION` kernel 自己就会乘 `sigmoid(gate)`
+      （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）⇒ 「有 gate、
+      没有 partials」是合法且正确的用法。
+      ⇒ 契约现在**只由测试守**（`gated_cached_attention_handles_causal_tails_...`
+      跑 `partials = None` 和 `Some` 两档），**函数签名与文档注释里一个字都没说**。
+      **要做什么**：把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释
+      ——「`gate` 与 `partials` 相互独立：`gate` 由普通 kernel 施加；
+      `partials` 只决定是否走成对头的分区 kernel（需要 `paired_heads()`）」；
+      并补一条断言「`gate = Some` 且 `partials = None` 时走普通 kernel 且 gate
+      被应用」。详见 TODO-128。
+- [ ] **`Weights` 的 lifetime transmute 靠字段声明顺序兜底，没有类型层面的保护** ——
+      MiniCPM5 的 `src/models/minicpm5_moe/weights.rs` 用
+      `transmute::<Weights<'_>, Weights<'static>>` 把借用改成 `'static`，
+      靠的是 `Model` 的字段**声明顺序**（`_source` 必须**最后**声明 ⇒ 先析构
+      `weights`、再析构它借用的 source）。注释写了这个不变量，但**没有任何断言
+      或测试钉住它** ⇒ 将来有人调整字段顺序（或给 `Model` 加一个自己 drop
+      借用数据的字段）就会变成 use-after-free，而编译器不会报错。
+      仓库里同款写法还有 5 处：`gemma4/trunk/weights.rs`（两处）、
+      `inkling2/runtime.rs`、`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs`。
+      **要做什么**：把「source 必须最后声明」变成可检查的东西 —— 例如把 source
+      与 weights 装进同一个 holder，让 holder 的 `Drop` 显式先放 weights；
+      或退一步，至少在类型上加一条注释 + 一条断言字段顺序的测试。详见 TODO-129。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -5308,9 +5334,99 @@ llama.cpp 的做法是**不给字节上限**：只有 token 口径的上下文�
 注意 body 在拿到 generation permit **之前**就被 `Json` extractor 读完并驻留 ⇒
 「去掉上限」必须同时有护栏，否则就是无界内存。
 
-**顺带**：这层上限**现在还测不了** —— `MODELS` 注册表是空的 ⇒ 模板档的路由根本没被
-挂上 ⇒ 等 part 7/8 有模型进注册表后，补 HTTP 临界值回归测试：发一个 >2 MiB 的 body，
-断言拿到的是模型侧的 400 而不是 413，把这层上限钉住。覆盖的端点：`/v1/chat/completions`、
-`/v1/messages`、`/v1/responses` 和 JEV（`/v1/jev/score`、`/v1/jev/grouped`）。
+**顺带**（2026-12-17 审阅 #359 时更正）：这层上限**现在能测了** —— #359 把
+`minicpm5_moe` 注册进了 `src/models/template_text.rs` 的 `MODELS`（`for_arch` 是
+`is_template_text_arch` 的唯一依据）⇒ 模板档的路由挂上了 ⇒ 补 HTTP 临界值回归测试：
+发一个 >2 MiB 的 body，断言拿到的是模型侧的 400 而不是 413，把这层上限钉住。
+覆盖的端点：`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 和 JEV
+（`/v1/jev/score`、`/v1/jev/grouped`）。
+
+**触发时机提前**：MiniCPM5 是**第一个**进模板档的模型，它的上下文长度是从 GGUF
+metadata 读的（`Config::load` 读 `context_length`，再与 `--max-context` 取小）
+⇒ 「上下文有多大就可能有多大 prompt」这件事第一次在这条路径上成立。
+32 MiB 对 1M 上下文还有 6~8 倍余量，所以现在还撞不上；但**下一个 4M+ 上下文的
+模型接进模板档时，这层固定常量就会先于模型的上下文挡住一个合法请求**。
 
 **触发时机**：出现 **>4M 上下文**的模型时（现在 1M 上下文用 32 MiB 还有 6~8 倍余量）。
+
+### TODO-128: `record_cached_attention` 的 gate / partials 契约只存在于测试里
+
+**现状**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs` 时查证）：
+
+`Qwen3Ops::record_cached_attention` 是**共享算子**（main 上唯一的生产消费者是 Aion，
+`src/models/aion/model.rs` 的两处 `CachedAttention::new`；MiniCPM5 是第二个消费者）。
+它的两个可选区域是：
+
+- `regions.gate` —— 每个 (row, head, dim) 一个 sigmoid 门；
+- `regions.partials` —— 成对头的分区 kernel 用的暂存区。
+
+**#405**（main）加过一条校验：
+
+```rust
+if regions.gate.is_some() && (!shape.paired_heads() || regions.partials.is_none()) {
+    return Err(VulkanError::UnsupportedShape(
+        "gated attention requires paired 128-wide heads and a scratch region".into(),
+    ));
+}
+```
+
+**#359** 在 `cbd75d49`（"Register MiniCPM5-15B-A2.5B and run CPU and Vulkan text
+inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成「两者解耦」：
+参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some, partials ∈ {None, Some}`。
+
+**为什么去掉是对的**：`shaders/glsl/cached_attention.comp` 的普通 kernel 自己就会
+施加门（`if (pc.gate_word != 0xffffffffu) { … value *= 1.0 / (1.0 + exp(-gate)); }`）
+⇒ 「有 gate、没有 partials」走的是普通 kernel，**门照样被施加**，数值正确；
+分支的单测把两档都钉住了（普通 kernel 与分区 kernel 的结果差 < 5e-6）。
+反过来，main 那条校验会**拒掉这个本来正确的用法** ⇒ 合并时保留分支侧。
+
+**缺口**：合并后的契约**只由单测守着**，函数签名、文档注释、类型上**一个字都没说**
+「gate 与 partials 相互独立」；下一个调用者很可能照着 main 那条校验的印象，
+以为「有 gate 就必须给 partials」。
+
+**要做什么**：
+① 把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释 ——
+「`gate` 由普通 kernel 施加；`partials` 只决定是否走成对头的分区 kernel
+（需要 `paired_heads()`，即 dim == 128 且 head 数是 kv head 数的偶数倍）」；
+② 补一条断言：「`gate = Some` 且 `partials = None` 时，**走的是普通 kernel**
+且门被应用」（现在的单测只断言了数值一致，没有断言走的是哪条 kernel）。
+
+**触发时机**：下一个给这个算子加调用者的时候（现在只有 Aion 和 MiniCPM5）。
+
+### TODO-129: `Weights` 的 lifetime transmute 靠字段声明顺序兜底，没有类型层面的保护
+
+**现状**（2026-12-17 审阅 #359 时查证）：`src/models/minicpm5_moe/weights.rs` 的
+`Model::load` 里：
+
+```rust
+let weights = Weights::load(source.as_ref(), &config, vocab)?;
+// SAFETY: Weights borrow immutable data from the retained Arc. …
+let weights = unsafe { std::mem::transmute::<Weights<'_>, Weights<'static>>(weights) };
+```
+
+`Weights<'w>` 里的每个 `Weight<'w>` 都持有从 GGUF mmap 里借出来的 `&[u8]`。
+transmute 把这些借用谎称成 `'static`，**正确性完全依赖两件事**：
+
+1. 数据真的活得和 `Arc<dyn TensorSource>` 一样久（mmap，不重分配）；
+2. **`Model` 的字段声明顺序** —— Rust 按声明顺序析构字段，所以 `_source` 必须
+   **最后**声明，才能保证「先析构 `weights`（只是 `&[u8]`，析构是空操作）、
+   后析构它借用的 source」。
+
+第 2 条**没有任何类型层面的保护**：注释里写了这个不变量，但没有断言、没有测试。
+将来只要有人给 `Model` 加一个自己 drop 借用数据的字段、或者把 `_source` 挪到
+前面，就会变成 use-after-free，**编译器一声不吭**。
+
+**同一个写法的另外 5 处**：`gemma4/trunk/weights.rs`（两处）、`inkling2/runtime.rs`、
+`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs`。
+
+**要做什么**（择一）：
+① 把「source 活得比借用久」变成类型可表达的：把 source 与 weights 装进同一个
+holder，让 holder 自己管顺序（例如 holder 的 `Drop` 里先 `drop` 借用部分，
+或用 `ManuallyDrop` 明确控制）；
+② 退一步：把不变量写成一条**可执行**的检查（例如一个测试构造 `Model` 后 drop
+它，同时让 source 记录自己被 drop 的时刻，断言 weights 一定先走），并给类型加
+`#[deny]` 风格的文档注释；
+③ 至少把同款写法的 6 处**集中到一个 helper**（例如
+`crate::models::borrowed_from`），让不变量只有一份。
+
+**触发时机**：下一次动 `Model` / `Weights` 的字段布局时。
