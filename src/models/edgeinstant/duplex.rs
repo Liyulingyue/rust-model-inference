@@ -1,6 +1,6 @@
 //! Frame clock, state estimation, endpoint and interruption policy.
 //! The monitor and reply use separate Thinker sessions. Neither owns a socket.
-use super::{audio, media, net::Result, state, voice::Session, Voice};
+use super::{media, net::Result, state, voice::Session, Voice};
 use crate::{
     core::tensor::load_f32_tensor,
     models::{hybrid::HybridTextModel, qwen35::trunk::HybridSession},
@@ -232,7 +232,18 @@ impl Voice {
             .mmproj
             .as_deref()
             .ok_or("EdgeInstant microphone requires --mmproj")?;
-        let vectors = audio::state_vectors(s, window, &self.opts.pool)?;
+        if window.len() != WINDOW {
+            return Err("Expected a 24-frame microphone window".into());
+        }
+        #[cfg(feature = "vulkan")]
+        let stage = || {
+            (self.opts.compute != crate::compute::ComputePolicy::Cpu).then(|| self.schedule.enter())
+        };
+        let vectors = {
+            #[cfg(feature = "vulkan")]
+            let _turn = stage();
+            self.encode_wave(s, window, 48)?
+        };
         let mut embeds = session.embed_tokens(&[248045, 846, 198, 248070])?;
         vec_add_into(
             &load_f32_tensor(s, "audio_special.weight", &[2048, 3])?[..2048],
@@ -240,10 +251,23 @@ impl Voice {
         );
         embeds.extend(vectors);
         let positions: [_; 52] = std::array::from_fn(|p| [p, p, p, 0]);
-        session.reset();
-        let rows = session.normalized_rows(&embeds, &positions)?;
+        let rows = {
+            #[cfg(feature = "vulkan")]
+            let _turn = stage();
+            session.independent_rows(&embeds, &positions)?
+        };
+        #[cfg(feature = "vulkan")]
+        let _turn = stage();
         let hidden = &rows[4 * 2048..];
-        let probs = state::acoustic(self.net(), hidden, playing, since)?;
+        let net = self.net();
+        #[cfg(feature = "vulkan")]
+        let lease = self.encoder.acquire(self.opts.compute, false)?;
+        #[cfg(feature = "vulkan")]
+        let net = super::net::Net {
+            device: lease.graph.as_ref(),
+            ..net
+        };
+        let probs = state::acoustic(net, hidden, playing, since)?;
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::checkpoint(
             "edgeinstant.microphone",
@@ -262,7 +286,7 @@ impl Voice {
         // Layers 13..24 cannot contribute to a turn decision.
         let mut model = self.prefix_model(13)?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
-        plan.inject(&self.opts, &turn.audio, &mut embeddings, true)?;
+        plan.inject(&self.opts, &turn.audio, &mut embeddings, Some(self))?;
         let mut session = HybridSession::new_for_features(
             &mut model,
             plan.ids.len(),
@@ -271,6 +295,7 @@ impl Voice {
             self.opts.compute,
             self.opts.kv_format,
         )?;
+        session.enable_streaming()?;
         session.enable_hidden_rows(&[8, 10, 12])?;
         let mut hidden = vec![0.; 9 * 2048];
         let mut start = 0;
@@ -294,8 +319,16 @@ impl Voice {
             &[3, 3, 2048],
             &hidden,
         ));
+        let net = self.net();
+        #[cfg(feature = "vulkan")]
+        let lease = self.encoder.acquire(self.opts.compute, false)?;
+        #[cfg(feature = "vulkan")]
+        let net = super::net::Net {
+            device: lease.graph.as_ref(),
+            ..net
+        };
         let p = state::decision(
-            self.net(),
+            net,
             &hidden,
             &reading.scores,
             reading.playing,

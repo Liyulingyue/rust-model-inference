@@ -5181,6 +5181,7 @@ pub(crate) struct Qwen3Ops<'a> {
     /// Decided when the model was added and resolved against the device once,
     /// when the arena was created. It is never re-evaluated at runtime.
     precision: GpuPrecision,
+    stream_scan: Option<[usize; 3]>,
     recorded_dispatches: std::sync::atomic::AtomicUsize,
 }
 
@@ -5544,6 +5545,7 @@ impl<'a> Qwen3Ops<'a> {
                 && context.supports_integer_dot_product()
                 && context.limits.max_compute_shared_memory_size >= 18_432,
             precision,
+            stream_scan: None,
             recorded_dispatches: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -5622,6 +5624,19 @@ impl<'a> Qwen3Ops<'a> {
     /// eight-lane tree the CPU's `dot_f32` uses.
     pub(crate) fn f32_kv_cpu_reductions_active(&self) -> bool {
         self.f32_kv_score_reduction == 8 && self.f32_kv_value_reduction == 1
+    }
+
+    /// Opt-in to parallel row reductions and native transcendental functions.
+    /// Sessions which require CPU-order arithmetic keep the original pipeline.
+    pub(crate) fn enable_stream_scan(&mut self) -> Result<(), VulkanError> {
+        if self.stream_scan.is_none() {
+            self.stream_scan = Some([
+                self.add_shader(include_bytes!("../../shaders/bin/stream_scan.spv"))?,
+                self.add_shader(include_bytes!("../../shaders/bin/stream_gate.spv"))?,
+                self.add_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?,
+            ]);
+        }
+        Ok(())
     }
 
     pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
@@ -7848,6 +7863,23 @@ impl<'a> Qwen3Ops<'a> {
         // so neither one tests `reduction_mode` inside the token loop.
         // The transposed layout has its own twin of every tiled kernel:
         // the arithmetic is the same, only the weight bytes sit elsewhere.
+        if let Some([_, _, kernel]) = self.stream_scan.filter(|_| {
+            format == GpuWeightFormat::Q8_0
+                && bindings.weight_layout == GpuWeightLayout::Native
+                && token_rows >= 8
+        }) {
+            return self.record_custom(
+                commands,
+                kernel,
+                Some(bindings),
+                &push,
+                [
+                    as_u32(columns.div_ceil(32), "stream columns")?,
+                    1,
+                    as_u32(token_rows.div_ceil(32) * outputs.len(), "stream groups")?,
+                ],
+            );
+        }
         let tiled_pipeline = if format == GpuWeightFormat::Q4_0 {
             // The accumulate is a uniform branch inside the token loop, and
             // the mode is known on the host: the two reductions are two
@@ -10322,6 +10354,17 @@ impl<'a> Qwen3Ops<'a> {
             u32::from(repeat_interleave),
             u32::from(gate_sigmoid),
         ];
+        if let Some([scan, gate, _]) = self.stream_scan.filter(|_| head_dim == 128) {
+            let heads = as_u32(v_heads, "stream heads")?;
+            self.record_custom(commands, scan, Some(bindings), &push, [128, heads, 1])?;
+            return self.record_custom(
+                commands,
+                gate,
+                Some(bindings),
+                &push,
+                [heads, as_u32(rows, "stream rows")?, 1],
+            );
+        }
         let (x, y) = super::dispatch_grid(v_heads, &self.context.limits)?;
         unsafe {
             commands.bind(

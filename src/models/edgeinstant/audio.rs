@@ -164,6 +164,36 @@ pub(super) fn encode(
     encode_chunks(s, samples, pool, 100, false)
 }
 
+impl super::Voice {
+    pub(super) fn encode_wave(
+        &self,
+        s: &dyn TensorSource,
+        samples: &[f32],
+        chunk: usize,
+    ) -> Result<Vec<f32>, String> {
+        tokens(samples)?;
+        #[cfg(feature = "vulkan")]
+        if let Some(device) = self
+            .encoder
+            .acquire(self.opts.compute, false)?
+            .graph
+            .as_ref()
+        {
+            let (mut mel, frames) = features(samples)?;
+            if chunk == 48 {
+                for x in &mut mel {
+                    *x = half::f16::from_f32(*x).to_f32();
+                }
+            }
+            let out = device.borrow_mut().audio(s, &mel, frames, chunk)?;
+            checkpoint(&out);
+            return Ok(out);
+        }
+        encode_chunks(s, samples, &self.opts.pool, chunk, true)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn state_vectors(
     s: &dyn TensorSource,
     samples: &[f32],
@@ -244,14 +274,19 @@ pub(super) fn encode_chunks(
                 .map(|v| v * scale),
         );
     }
+    checkpoint(&embeddings);
+    Ok(embeddings)
+}
+fn checkpoint(embeddings: &[f32]) {
+    #[cfg(not(feature = "parity-trace"))]
+    let _ = embeddings;
     #[cfg(feature = "parity-trace")]
     crate::parity_trace::report(crate::parity_trace::checkpoint(
         "edgeinstant.audio",
         None,
         &[embeddings.len() / 2048, 2048],
-        &embeddings,
+        embeddings,
     ));
-    Ok(embeddings)
 }
 
 #[cfg(test)]

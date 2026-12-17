@@ -4,6 +4,15 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_attention
+    stream_filter
+    stream_gate
+    stream_linear
+    stream_map
+    stream_norm
+    stream_q8
+    stream_scan
+    stream_vector
     bias_gelu
     dory
     dory_matmul

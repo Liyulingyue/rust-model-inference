@@ -1573,7 +1573,7 @@ impl Qwen35VulkanSession {
             self.commit_state.abort();
             return Err(VulkanError::UnsupportedShape(error));
         }
-        if let Err(error) = self.forward_chunk_inner(input, base_position, positions, rows) {
+        if let Err(error) = self.forward_chunk_inner(input, base_position, positions, rows, false) {
             self.commit_state.abort();
             return Err(error);
         }
@@ -2161,12 +2161,42 @@ impl Qwen35VulkanSession {
         )
     }
 
+    pub(crate) fn enable_streaming(&mut self) -> Result<(), VulkanError> {
+        self.ops.enable_stream_scan()
+    }
+
+    /// A stand-alone feature window has no continuation. Never publish its
+    /// device state as a committed prefix, or copy unused shadows to the host.
+    pub(crate) fn feature_window(
+        &mut self,
+        input: &[f32],
+        positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, VulkanError> {
+        let rows = positions.len();
+        if self.output.is_some()
+            || self.mhc.is_some()
+            || self.config.moe.is_some()
+            || rows == 0
+            || rows > self.capacity
+            || rows > self.max_rows
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "expected one dense feature window".into(),
+            ));
+        }
+        self.ops.enable_stream_scan()?;
+        self.set_collect(true, false);
+        self.forward_chunk_inner(input, 0, positions, rows, true)?;
+        Ok(self.normed_rows[..input.len()].to_vec())
+    }
+
     fn forward_chunk_inner(
         &mut self,
         input: &[f32],
         cache_position: usize,
         positions: &[[usize; 4]],
         rows: usize,
+        window: bool,
     ) -> Result<(), VulkanError> {
         let config = &self.config;
         let _numerics = crate::ops::ScalarDispatchScope::new(config.reference_arithmetic());
@@ -2204,13 +2234,15 @@ impl Qwen35VulkanSession {
         // recording, so they happen before this chunk's command buffer is
         // taken.
         self.ops.write_f32(self.layout.x, input)?;
-        self.ops.zero_region(self.layout.moe_status)?;
-        // Recurrent layers have no dense delta; active rows change its layer stride.
-        for region in [self.layout.kv_delta_k, self.layout.kv_delta_v] {
-            self.ops.zero_region(ArenaRegion {
-                offset: region.offset,
-                size: delta_bytes,
-            })?;
+        if !window {
+            self.ops.zero_region(self.layout.moe_status)?;
+            // Recurrent layers have no dense delta; active rows change its layer stride.
+            for region in [self.layout.kv_delta_k, self.layout.kv_delta_v] {
+                self.ops.zero_region(ArenaRegion {
+                    offset: region.offset,
+                    size: delta_bytes,
+                })?;
+            }
         }
         #[cfg(test)]
         let failure = match self.fail_after_row.take() {
@@ -2761,6 +2793,18 @@ impl Qwen35VulkanSession {
                 &[1, self.logits.len()],
                 &self.logits,
             ));
+        }
+        if window {
+            if !normalize_rows
+                || self.normed_rows[..input_count]
+                    .iter()
+                    .any(|v| !v.is_finite())
+            {
+                return Err(VulkanError::UnsupportedShape(
+                    "non-finite feature window".into(),
+                ));
+            }
+            return Ok(());
         }
         let delta_count = qwen35_product("KV delta", &[layer_count, rows, dense_kv])?;
         commands.read_f32_region(

@@ -20,6 +20,12 @@ use std::sync::Arc;
 pub(crate) struct Voice {
     pub(super) opts: RuntimeOptions,
     weights: Arc<dyn TensorSource>,
+    #[cfg(feature = "vulkan")]
+    pub(super) encoder: super::device::Cache,
+    #[cfg(feature = "vulkan")]
+    decoder: super::device::Cache,
+    #[cfg(feature = "vulkan")]
+    pub(super) schedule: super::device::Schedule,
 }
 pub(crate) const SAMPLE_RATE: u32 = 24000;
 type Emit<'a> = dyn FnMut(&[f32], usize) -> bool + 'a;
@@ -55,12 +61,23 @@ impl Voice {
         ] {
             super::tensor(s, name, dims, &[GGMLType::F32])?;
         }
-        Ok(Self { opts, weights })
+        Ok(Self {
+            opts,
+            weights,
+            #[cfg(feature = "vulkan")]
+            encoder: Default::default(),
+            #[cfg(feature = "vulkan")]
+            decoder: Default::default(),
+            #[cfg(feature = "vulkan")]
+            schedule: Default::default(),
+        })
     }
     pub(super) fn net(&self) -> Net<'_> {
         Net {
             s: self.weights.as_ref(),
             pool: &self.opts.pool,
+            #[cfg(feature = "vulkan")]
+            device: None,
         }
     }
 
@@ -120,7 +137,7 @@ impl Voice {
         let plan = super::media::Plan::new(&self.opts, &request, &audio)?;
         let mut model = HybridTextModel::from_source(self.opts.source.as_ref())?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
-        plan.inject(&self.opts, &audio, &mut embeddings, true)?;
+        plan.inject(&self.opts, &audio, &mut embeddings, Some(self))?;
         let mut session = HybridSession::new_for_features(
             &mut model,
             plan.ids.len() + ids.len(),
@@ -129,9 +146,18 @@ impl Voice {
             self.opts.compute,
             self.opts.kv_format,
         )?;
+        session.enable_streaming()?;
         session.step_features(&embeddings, &plan.positions)?;
         session.enable_hidden_rows(&[16])?;
-        let mut stream = Speech::new(self.net(), seed, greedy, emit);
+        #[cfg(feature = "vulkan")]
+        let lease = self.decoder.acquire(self.opts.compute, true)?;
+        let net = self.net();
+        #[cfg(feature = "vulkan")]
+        let net = super::net::Net {
+            device: lease.graph.as_ref(),
+            ..net
+        };
+        let mut stream = Speech::new(self, net, seed, greedy, emit);
         for (i, id) in ids.into_iter().enumerate() {
             let p = plan.next + i;
             session.step_features(&session.embed_tokens(&[id])?, &[[p, p, p, 0]])?;
@@ -153,8 +179,17 @@ impl Voice {
         let s = &request.sampling;
         let offsets = std::cell::RefCell::new(vec![0usize]);
         let mut report = |pcm: &[f32], completed: usize| emit(pcm, offsets.borrow()[completed]);
+        #[cfg(feature = "vulkan")]
+        let lease = self.decoder.acquire(self.opts.compute, true)?;
+        let net = self.net();
+        #[cfg(feature = "vulkan")]
+        let net = super::net::Net {
+            device: lease.graph.as_ref(),
+            ..net
+        };
         let mut speech = Speech::new(
-            self.net(),
+            self,
+            net,
             s.seed.unwrap_or_else(rand::random),
             s.temperature == 0.,
             &mut report,
@@ -164,6 +199,7 @@ impl Voice {
                 request,
                 audio,
                 Some(sink),
+                Some(self),
                 Some(&mut |row, bytes| {
                     offsets.borrow_mut().push(bytes);
                     speech.push(Some(row))
@@ -181,15 +217,29 @@ impl Voice {
 }
 
 struct Speech<'a> {
+    #[cfg(feature = "vulkan")]
+    schedule: &'a super::device::Schedule,
+    #[cfg(feature = "vulkan")]
+    warmed: bool,
     net: Net<'a>,
     talker: Talker,
     codec: Codec,
     emit: &'a mut Emit<'a>,
 }
 impl<'a> Speech<'a> {
-    fn new(net: Net<'a>, seed: u64, greedy: bool, emit: &'a mut Emit<'a>) -> Self {
+    fn new(
+        _voice: &'a Voice,
+        net: Net<'a>,
+        seed: u64,
+        greedy: bool,
+        emit: &'a mut Emit<'a>,
+    ) -> Self {
         Self {
             net,
+            #[cfg(feature = "vulkan")]
+            schedule: &_voice.schedule,
+            #[cfg(feature = "vulkan")]
+            warmed: false,
             talker: Talker::new(seed, greedy),
             codec: Codec::new(),
             emit,
@@ -198,8 +248,20 @@ impl<'a> Speech<'a> {
     // Consume exactly one text feature, then continue with padding until the
     // read head requests another. None at a read boundary drains through EOS.
     fn push(&mut self, mut feature: Option<&[f32]>) -> Result<bool> {
-        while let Some(codes) = self.talker.advance(self.net, feature.take())? {
+        loop {
+            // Let the microphone through during cold weight uploads and
+            // while the consumer waits on the network or plays the result.
+            #[cfg(feature = "vulkan")]
+            let permit = (self.warmed && self.net.device.is_some()).then(|| self.schedule.enter());
+            let Some(codes) = self.talker.advance(self.net, feature.take())? else {
+                break;
+            };
             let pcm = self.codec.decode(self.net, &codes)?;
+            #[cfg(feature = "vulkan")]
+            {
+                drop(permit);
+                self.warmed = true;
+            }
             if !(self.emit)(&pcm, self.talker.completed) {
                 return Ok(false);
             }

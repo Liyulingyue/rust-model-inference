@@ -34,8 +34,8 @@ impl Codec {
         }
     }
 
-    fn quantize(net: Net<'_>, codes: &[usize; 16]) -> Result<Vec<f32>> {
-        let mut y = vec![0.; 512];
+    fn codebooks(net: Net<'_>, codes: &[usize; 16]) -> Result<Vec<f32>> {
+        let mut y = Vec::with_capacity(512);
         for (part, ids) in [("first", &codes[..1]), ("rest", &codes[1..])] {
             let p = format!("codec.quantizer.rvq_{part}");
             let mut x = vec![0.; 256];
@@ -47,8 +47,7 @@ impl Codec {
                     *a += b / divisor;
                 }
             }
-            let h = net.linear(&format!("{p}.output_proj"), &x, 256, 512, false)?;
-            vec_add_into(&h, &mut y);
+            y.extend(x);
         }
         Ok(y)
     }
@@ -138,10 +137,29 @@ impl Codec {
     }
 
     pub fn decode(&mut self, net: Net<'_>, codes: &[usize; 16]) -> Result<Vec<f32>> {
-        let z = Self::quantize(net, codes)?;
+        let features = Self::codebooks(net, codes)?;
+        #[cfg(feature = "vulkan")]
+        if net.device.is_some() {
+            // The GPU records both sides of the codec transformer together.
+            return Self::finish(self.decoder.forward(net, features, &[])?);
+        }
+        let mut z = vec![0.; 512];
+        for (part, x) in ["first", "rest"]
+            .into_iter()
+            .zip(features.chunks_exact(256))
+        {
+            let h = net.linear(
+                &format!("codec.quantizer.rvq_{part}.output_proj"),
+                x,
+                256,
+                512,
+                false,
+            )?;
+            vec_add_into(&h, &mut z);
+        }
         let pre = self.conv(net, "codec.pre_conv", &z, [512, 1024, 3, 1])?;
         let h = net.linear("codec.pre_transformer.input_proj", &pre, 1024, 512, true)?;
-        let h = self.decoder.forward(net, h)?;
+        let h = self.decoder.forward(net, h, &[])?;
         let mut x = net.linear("codec.pre_transformer.output_proj", &h, 512, 1024, true)?;
         for i in 0..2 {
             x = self.up(net, &format!("codec.upsample.{i}.0"), &x, 1024, 2, false)?;
@@ -166,7 +184,9 @@ impl Codec {
             }
         }
         snake(net, "codec.decoder.5", &mut x, width)?;
-        let mut pcm = self.conv(net, "codec.decoder.6", &x, [width, 1, 7, 1])?;
+        Self::finish(self.conv(net, "codec.decoder.6", &x, [width, 1, 7, 1])?)
+    }
+    fn finish(mut pcm: Vec<f32>) -> Result<Vec<f32>> {
         if pcm.len() != 1920 || !pcm.iter().all(|v| v.is_finite()) {
             return Err("Invalid EdgeInstant audio frame".into());
         }

@@ -34,15 +34,28 @@ fn compare(key: &str, actual: &[f32], limit: f64) {
     eprintln!("{key}: rel_l2={relative:.8} cosine={cosine:.10}");
     assert!(relative < limit && cosine > 0.999);
 }
+#[cfg(feature = "vulkan")]
+fn probe_device() -> Option<std::cell::RefCell<super::device::Graph>> {
+    std::env::var_os("EDGEINSTANT_PROBE_GPU").map(|_| {
+        std::cell::RefCell::new(
+            super::device::Graph::new(crate::compute::ComputePolicy::Vulkan, true).unwrap(),
+        )
+    })
+}
+
 #[test]
 #[ignore = "requires the pinned EdgeInstant voice GGUF and voice_reference.py output"]
 fn voice_against_reference() {
     let path = PathBuf::from(std::env::var_os("EDGEINSTANT_VOICE").unwrap());
     let s = open_model_source(&path, ComponentRole::Llm).unwrap();
     let pool = ComputePool::new(4);
+    #[cfg(feature = "vulkan")]
+    let device = probe_device();
     let net = Net {
         s: s.as_ref(),
         pool: &pool,
+        #[cfg(feature = "vulkan")]
+        device: device.as_ref(),
     };
     let feature = read("text");
     let (_, scores) = Talker::new(42, true).logits(net, Some(&feature)).unwrap();
@@ -74,9 +87,13 @@ fn duplex_against_reference() {
     let path = PathBuf::from(std::env::var_os("EDGEINSTANT_VOICE").unwrap());
     let s = open_model_source(&path, ComponentRole::Llm).unwrap();
     let pool = ComputePool::new(4);
+    #[cfg(feature = "vulkan")]
+    let device = probe_device();
     let net = Net {
         s: s.as_ref(),
         pool: &pool,
+        #[cfg(feature = "vulkan")]
+        device: device.as_ref(),
     };
     for i in 0..2 {
         let probs = super::state::acoustic(net, &read("state_input"), i == 1, 4).unwrap();
@@ -133,6 +150,13 @@ fn acoustic_window_and_turn_against_reference() {
     if std::env::var_os("EDGEINSTANT_GPU").is_some() {
         targets.extend([ComputePolicy::Auto, ComputePolicy::Vulkan]);
     }
+    if std::env::var_os("EDGEINSTANT_PROBE_GPU").is_some() {
+        targets.retain(|t| *t != ComputePolicy::Cpu);
+        assert!(
+            !targets.is_empty(),
+            "also set EDGEINSTANT_GPU for live GPU tests"
+        );
+    }
     for target in targets {
         for kv in [KvFormat::F16, KvFormat::F32] {
             let opts = opts.clone().with_compute(target).with_kv_format(kv);
@@ -153,6 +177,10 @@ fn acoustic_window_and_turn_against_reference() {
                 kv,
             )
             .unwrap();
+            let audio = voice
+                .encode_wave(voice.opts.mmproj.as_deref().unwrap(), &read("window"), 48)
+                .unwrap();
+            compare("state_audio", &audio, 0.005);
             let now = std::time::Instant::now();
             let scores = voice
                 .read_state(&mut session, &read("window"), false, 0)
@@ -161,6 +189,15 @@ fn acoustic_window_and_turn_against_reference() {
                 "{target:?} {kv:?} microphone {:?} {scores:?}",
                 now.elapsed()
             );
+            let silence = vec![0.; 24 * 2560];
+            voice.read_state(&mut session, &silence, true, 3).unwrap();
+            let again = voice
+                .read_state(&mut session, &read("window"), false, 0)
+                .unwrap();
+            assert!(scores
+                .iter()
+                .zip(again)
+                .all(|(a, b)| (*a - b).abs() < 0.0001));
             let reading = Reading {
                 scores,
                 silence: 3,
@@ -194,10 +231,22 @@ fn forced_utterance_including_eos_and_playback_offsets() {
     let path = PathBuf::from(std::env::var_os("EDGEINSTANT_VOICE").unwrap());
     let s = open_model_source(&path, ComponentRole::Llm).unwrap();
     let pool = ComputePool::new(4);
+    #[cfg(feature = "vulkan")]
+    let device = probe_device();
     let net = Net {
         s: s.as_ref(),
         pool: &pool,
+        #[cfg(feature = "vulkan")]
+        device: device.as_ref(),
     };
+    // Reuse the same weights and storage after EOS. Every new invocation
+    // must reset the causal convolution taps and the three KV histories.
+    for _ in 0..3 {
+        check_utterance(net);
+    }
+}
+
+fn check_utterance(net: Net<'_>) {
     let mut talker = Talker::new(42, true);
     let mut codec = Codec::new();
     let text = read("conditioning");

@@ -187,7 +187,7 @@ impl Plan {
         opts: &RuntimeOptions,
         waves: &[Vec<f32>],
         emb: &mut [f32],
-        speech: bool,
+        speech: Option<&super::Voice>,
     ) -> Result<(), String> {
         let Some(source) = opts.mmproj.as_deref() else {
             return Ok(());
@@ -239,8 +239,8 @@ impl Plan {
                 crate::ops::vec_add_into(&special[i * WIDTH..(i + 1) * WIDTH], row);
             }
             for (range, wave) in self.clips.iter().zip(waves) {
-                let rows = if speech {
-                    audio::encode_chunks(source, wave, &opts.pool, 100, true)?
+                let rows = if let Some(voice) = speech {
+                    voice.encode_wave(source, wave, 100)?
                 } else {
                     audio::encode(source, wave, &opts.pool)?
                 };

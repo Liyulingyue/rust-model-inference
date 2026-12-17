@@ -104,6 +104,8 @@ BASELINE = [
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    # With no pending GPU work, ticket zero is the first turn to be served.
+    "src/models/edgeinstant/device/mod.rs::Schedule",
     # A new microphone has no prior observation, onset or pending turn.
     "src/models/edgeinstant/duplex.rs::Detector",
     # A reply starts unfinished with no emitted text, frame offsets or ACK.

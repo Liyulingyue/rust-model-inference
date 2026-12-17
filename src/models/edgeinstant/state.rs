@@ -15,13 +15,7 @@ pub(super) fn acoustic(
     if hidden.len() != 48 * 2048 {
         return Err("Expected 48 acoustic features".into());
     }
-    let mut x = net.vec("state_head.cls", 256)?;
-    let h = net.norm("state_head.inp.0", hidden, 2048, 1e-5)?;
-    x.extend(net.linear("state_head.inp.1", &h, 2048, 256, true)?);
-    vec_add_into(
-        &load_f32_tensor(net.s, "state_head.pos", &[256, 49])?,
-        &mut x,
-    );
+    let mut context = Vec::with_capacity(3 * 256);
     let since = if playing {
         51
     } else if since <= 50 {
@@ -34,9 +28,22 @@ pub(super) fn acoustic(
         ("since", since, 52),
         ("since_bc", 0, 51),
     ] {
-        let v = net.row(&format!("state_head.{name}.weight"), index, rows, 256)?;
+        context.extend(net.row(&format!("state_head.{name}.weight"), index, rows, 256)?);
+    }
+    #[cfg(feature = "vulkan")]
+    if let Some(g) = net.device {
+        return probabilities(g.borrow_mut().acoustic(net.s, hidden, &context)?);
+    }
+    let mut x = net.vec("state_head.cls", 256)?;
+    let h = net.norm("state_head.inp.0", hidden, 2048, 1e-5)?;
+    x.extend(net.linear("state_head.inp.1", &h, 2048, 256, true)?);
+    vec_add_into(
+        &load_f32_tensor(net.s, "state_head.pos", &[256, 49])?,
+        &mut x,
+    );
+    for v in context.chunks_exact(256) {
         for row in x.as_chunks_mut::<256>().0 {
-            vec_add_into(&v, row);
+            vec_add_into(v, row);
         }
     }
     for layer in 0..2 {
@@ -71,7 +78,10 @@ pub(super) fn acoustic(
         );
     }
     let h = net.norm("state_head.out.0", &x[..256], 256, 1e-5)?;
-    let mut logits = net.linear("state_head.out.1", &h, 256, 8, true)?;
+    let logits = net.linear("state_head.out.1", &h, 256, 8, true)?;
+    probabilities(logits)
+}
+fn probabilities(mut logits: Vec<f32>) -> Result<[f32; 8]> {
     if logits.iter().any(|v| !v.is_finite()) {
         return Err("Non-finite acoustic scores".into());
     }

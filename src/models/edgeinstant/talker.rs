@@ -70,10 +70,15 @@ impl Talker {
         // Each group sees only the sum of the preceding group's embeddings.
         let mut start = 1;
         for (n, temp) in [(1, 0.3), (2, 0.3), (3, 0.3), (4, 0.2), (5, 0.2)] {
-            let h = decoder.forward(net, next)?;
-            for (j, code) in codes[start..start + n].iter_mut().enumerate() {
-                let key = format!("talker.residual_predictor.heads.{}", start + j - 1);
-                *code = self.draw(net.linear(&key, &h, 1024, 2048, false)?, temp)?;
+            let heads: Vec<_> = (start - 1..start + n - 1)
+                .map(|i| (format!("talker.residual_predictor.heads.{i}"), 2048, false))
+                .collect();
+            let output = decoder.forward(net, next, &heads)?;
+            for (row, code) in output[1024..]
+                .chunks_exact(2048)
+                .zip(&mut codes[start..start + n])
+            {
+                *code = self.draw(row.to_vec(), temp)?;
             }
             next = if start + n < 16 {
                 Self::history(net, &codes[start..start + n], start)?
@@ -114,10 +119,16 @@ impl Talker {
         };
         let start = inputs.len() - 1024;
         vec_add_into(&text, &mut inputs[start..]);
-        let hidden = self.backbone.forward(net, inputs)?;
-        let mut logits = net.linear("talker.q0_head", &hidden, 1024, 2048, false)?;
-        logits.extend(net.linear("talker.codec_eos_head", &hidden, 1024, 1, false)?);
-        logits.extend(net.linear("talker.read_head", &hidden, 1024, 1, true)?);
+        let mut hidden = self.backbone.forward(
+            net,
+            inputs,
+            &[
+                ("talker.q0_head".into(), 2048, false),
+                ("talker.codec_eos_head".into(), 1, false),
+                ("talker.read_head".into(), 1, true),
+            ],
+        )?;
+        let logits = hidden.split_off(1024);
         Ok((hidden, logits))
     }
 

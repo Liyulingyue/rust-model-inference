@@ -16,6 +16,8 @@ pub(super) type Result<T> = std::result::Result<T, String>;
 pub(super) struct Net<'a> {
     pub s: &'a dyn TensorSource,
     pub pool: &'a ComputePool,
+    #[cfg(feature = "vulkan")]
+    pub device: Option<&'a std::cell::RefCell<super::device::Graph>>,
 }
 
 impl Net<'_> {
@@ -67,6 +69,12 @@ impl Net<'_> {
     ) -> Result<Vec<f32>> {
         if x.is_empty() || !x.len().is_multiple_of(input) {
             return Err(format!("Invalid {key} input"));
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(g) = self.device {
+            return g
+                .borrow_mut()
+                .projection(self.s, key, bias, x, input, output);
         }
         Linear::from_source(self.s, key, bias, input, output)?.forward_relaxed(
             self.pool,
@@ -124,29 +132,17 @@ impl Attention {
     }
 }
 
-pub(super) struct Decoder {
-    stack: Stack,
-    cache: Vec<Attention>,
-    position: usize,
-}
-
-impl Decoder {
-    pub fn new(stack: Stack) -> Self {
-        let layers = match stack {
-            Stack::Talker => 12,
-            Stack::Residual => 2,
-            Stack::Codec => 8,
-        };
-        Self {
-            stack,
-            cache: (0..layers).map(|_| Attention::default()).collect(),
-            position: 0,
+impl Stack {
+    pub fn layers(self) -> usize {
+        match self {
+            Self::Talker => 12,
+            Self::Residual => 2,
+            Self::Codec => 8,
         }
     }
 
-    /// Project a causal group of rows and return its final normalized row.
-    pub fn forward(&mut self, net: Net<'_>, mut x: Vec<f32>) -> Result<Vec<f32>> {
-        let (root, width, dim, hidden, eps, window) = match self.stack {
+    pub fn shape(self) -> (&'static str, usize, usize, usize, f32, usize) {
+        match self {
             Stack::Talker => ("talker.backbone", 1024, 128, 3072, 1e-6, 1600),
             Stack::Residual => (
                 "talker.residual_predictor.backbone",
@@ -157,7 +153,32 @@ impl Decoder {
                 8,
             ),
             Stack::Codec => ("codec.pre_transformer", 512, 64, 1024, 1e-5, 72),
-        };
+        }
+    }
+}
+
+/// Projections of the same final normalized row, in sampling order.
+pub(super) type Head = (String, usize, bool);
+
+pub(super) struct Decoder {
+    stack: Stack,
+    cache: Vec<Attention>,
+    position: usize,
+}
+
+impl Decoder {
+    pub fn new(stack: Stack) -> Self {
+        let layers = stack.layers();
+        Self {
+            stack,
+            cache: (0..layers).map(|_| Attention::default()).collect(),
+            position: 0,
+        }
+    }
+
+    /// Return the final normalized row followed by the requested logits.
+    pub fn forward(&mut self, net: Net<'_>, mut x: Vec<f32>, heads: &[Head]) -> Result<Vec<f32>> {
+        let (root, width, dim, hidden, eps, window) = self.stack.shape();
         let codec = self.stack == Stack::Codec;
         let rows = x.len() / width;
         if rows == 0 || x.len() != width * rows || (!codec && self.position + rows > window) {
@@ -177,6 +198,14 @@ impl Decoder {
                     .collect::<Vec<_>>()
             })
             .collect();
+        #[cfg(feature = "vulkan")]
+        if let Some(g) = net.device {
+            let out =
+                g.borrow_mut()
+                    .decoder(net.s, self.stack, self.position, &x, &phases, heads)?;
+            self.position += rows;
+            return Ok(out);
+        }
         for (i, cache) in self.cache.iter_mut().enumerate() {
             let layer = format!("{root}.layers.{i}");
             let norm = |key: &str, x: &[f32]| {
@@ -257,11 +286,16 @@ impl Decoder {
             add("mlp", down, &mut x)?;
         }
         self.position += rows;
-        rms_norm_rows(
+        let mut result = rms_norm_rows(
             &x[x.len() - width..],
             1,
             &net.vec(&format!("{root}.norm.weight"), width)?,
             eps,
-        )
+        )?;
+        for (name, n, bias) in heads {
+            let logits = net.linear(name, &result[..width], width, *n, *bias)?;
+            result.extend(logits);
+        }
+        Ok(result)
     }
 }

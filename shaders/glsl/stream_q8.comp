@@ -1,0 +1,63 @@
+#version 450
+// Small-batch prepared Q8_0 projection. Stage one block of 32 x 32
+// activations and weights. Exact signed byte dot products fit in the
+// 24-bit mantissa. Keep the GGUF scale and the per-block activation scale.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { uint x[]; };
+layout(std430,binding=1) readonly buffer W0 { uint w0[]; };
+layout(std430,binding=2) readonly buffer W1 { uint w1[]; };
+layout(std430,binding=3) readonly buffer W2 { uint w2[]; };
+layout(push_constant) uniform Params {
+    uint q8,scales,k,blocks;
+    uvec3 out0; uint out1_at,out1_n,out1_stride,out2_at,out2_n,out2_stride;
+    uint groups,reduction,input_stride,q_stride,scale_stride,sum_stride,k_stride,ks_stride,m;
+} p;
+shared vec4 lhs[256],rhs[256];
+shared float left[32],right[32];
+uint word(uint i,uint g){return g==0?w0[i]:(g==1?w1[i]:w2[i]);}
+vec4 bytes(uint v) {
+    return vec4(ivec4(v<<24,v<<16,v<<8,v)>>24);
+}
+void main(){
+    uint g=gl_WorkGroupID.z%p.groups,l=gl_LocalInvocationID.x;
+    uvec3 dst=g==0?p.out0:(g==1?uvec3(p.out1_at,p.out1_n,p.out1_stride):
+        uvec3(p.out2_at,p.out2_n,p.out2_stride));
+    uint r=gl_WorkGroupID.z/p.groups*32,c=gl_WorkGroupID.x*32;
+    if(c>=dst.y)return;
+    uint row=l/8*4,col=l%8*4;
+    vec4 acc[4];
+    for(uint t=0;t<4;t++)acc[t]=vec4(0.);
+    for(uint b=0;b<p.blocks;b++){
+        for(uint i=l;i<256;i+=64){
+            uint a=min(r+i/8,p.m-1),z=min(c+i/8,dst.y-1);
+            uint start=(z*p.blocks+b)*17;
+            uint j=(start+1)/2+i%8;
+            uint code=word(j,g);
+            if((start&1)==0)code=(code>>16)|(word(j+1,g)<<16);
+            lhs[i]=bytes(x[p.q8+a*p.q_stride+b*8+i%8]);
+            rhs[i]=bytes(code);
+            if(i%8==0){
+                left[i/8]=uintBitsToFloat(x[p.scales+a*p.scale_stride+b]);
+                right[i/8]=unpackHalf2x16(word(start/2,g))[start&1];
+            }
+        }
+        barrier();
+        vec4 sums[4];
+        for(uint t=0;t<4;t++)sums[t]=vec4(0);
+        for(uint i=0;i<8;i++){
+            uint a=col*8+i;
+            vec4 v0=rhs[a],v1=rhs[a+8],v2=rhs[a+16],v3=rhs[a+24];
+            for(uint t=0;t<4;t++){
+                vec4 u=lhs[(row+t)*8+i];
+                sums[t]+=vec4(dot(u,v0),dot(u,v1),dot(u,v2),dot(u,v3));
+            }
+        }
+        vec4 d=vec4(right[col],right[col+1],right[col+2],right[col+3]);
+        for(uint t=0;t<4;t++)acc[t]=fma(sums[t],d*left[row+t],acc[t]);
+        barrier();
+    }
+    for(uint t=0;t<4;t++)for(uint j=0;j<4;j++){
+        uint a=r+row+t,z=c+col+j;
+        if(a<p.m && z<dst.y)x[dst.x+a*dst.z+z]=floatBitsToUint(acc[t][j]);
+    }
+}

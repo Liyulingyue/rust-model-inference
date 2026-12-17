@@ -31,7 +31,11 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("--conditioning", type=Path, help="Hello. features from live_reference.py")
     p.add_argument("--wav", type=Path, help="Compare a greedy 24 kHz CLI WAV on the same features")
+    p.add_argument("--codec-frames", type=int, default=4,
+                   help="Use more than 72 frames to exercise the streaming codec's KV ring")
     args = p.parse_args()
+    if args.codec_frames < 1:
+        p.error("--codec-frames must be positive")
     if args.wav and not args.conditioning:
         p.error("--wav requires --conditioning")
     root, out = args.model, args.out
@@ -66,7 +70,7 @@ def main():
     codes = t.residual_predictor.generate(h, logit[:, :-2].argmax(-1))
     print("codes", codes.tolist(), flush=True)
     (out / "codes.json").write_text(json.dumps(codes[0].tolist()))
-    frames = torch.randint(0, 2048, (1, 4, 16))
+    frames = torch.randint(0, 2048, (1, args.codec_frames, 16))
     (out / "frames.json").write_text(json.dumps(frames[0].tolist()))
     pcm = heads.codec(frames)
     save("pcm", pcm)

@@ -173,8 +173,20 @@ def replay(args, common, env):
 
     try:
         assert receive()["type"] == "session.created"
-        send("session.update", max_tokens=3)
+        send("session.update", max_tokens=3, auto_response=args.only != "window")
         assert receive()["type"] == "session.updated"
+        if args.only == "window":
+            # The same voiced 160 ms interval, following an empty history.
+            data = raw[32000:32000+frame]
+            assert len(data) == frame and any(data)
+            send("input_audio_buffer.append", audio=base64.b64encode(data).decode(), playing=False)
+            state = receive()
+            assert state["type"] == "input_audio_buffer.state" and state["frame"] == 0
+            probs = state["probabilities"]
+            assert len(probs) == 8 and all(0 <= v <= 1 for v in probs)
+            assert abs(sum(probs[:6]) - 1) < 1e-5
+            (args.out / "window.json").write_text(json.dumps(probs) + "\n")
+            return
         if args.only == "paced":
             # Warm up before sampling the actual microphone clock. A reset
             # starts the recording in an empty acoustic window.
@@ -238,10 +250,10 @@ def main():
     p.add_argument("--kv-cache", choices=["f16", "f32"], default="f16")
     p.add_argument("--port", type=int, default=19676)
     p.add_argument("--trace", action="store_true")
-    p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio", "paced", "sampled"])
+    p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio", "paced", "window", "sampled"])
     p.add_argument("--fixtures", type=Path)
     args = p.parse_args()
-    if args.only in ("media", "stdio", "paced") and not args.fixtures:
+    if args.only in ("media", "stdio", "paced", "window") and not args.fixtures:
         p.error("--fixtures required for this check")
     root, out = args.model.parent, args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -252,7 +264,7 @@ def main():
     if args.trace:
         env.update(RMI_PARITY_TRACE=str(out / "trace"),
                    RMI_PARITY_FILTER="edgeinstant.voice_feature,edgeinstant.microphone,edgeinstant.candidate,edgeinstant.input")
-    if args.only in ("stdio", "paced"):
+    if args.only in ("stdio", "paced", "window"):
         return replay(args, common, env)
     sample = "你好，欢迎使用语音助手。"
     if args.only == "sampled":

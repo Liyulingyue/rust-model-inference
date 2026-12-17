@@ -61,6 +61,7 @@ impl Runtime {
         r: &GenerationRequest,
         audio: &[Vec<f32>],
         mut sink: Option<&mut dyn TokenSink>,
+        voice: Option<&super::Voice>,
         mut speech: Option<&mut SpeechSink<'_>>,
     ) -> Result<(Vec<f32>, GeneratedText), String> {
         let plan = self.plan(r, audio)?;
@@ -72,7 +73,7 @@ impl Runtime {
         let opts = &self.0;
         let mut model = HybridTextModel::from_source(opts.source.as_ref())?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
-        plan.inject(opts, audio, &mut embeddings, speech.is_some())?;
+        plan.inject(opts, audio, &mut embeddings, voice)?;
         let mut session = HybridSession::new_with_kv(
             &mut model,
             plan.ids.len() + r.max_new_tokens,
@@ -81,6 +82,9 @@ impl Runtime {
             opts.compute,
             opts.kv_format,
         )?;
+        if speech.is_some() {
+            session.enable_streaming()?;
+        }
         let mut logits = session.step(&embeddings, plan.ids.len(), &plan.positions)?;
         let mut result = GeneratedText {
             text: String::new(),
@@ -200,7 +204,7 @@ impl TextRuntime for Runtime {
         a: &[Vec<f32>],
         s: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
-        Ok(self.run(r, a, Some(s), None)?.1)
+        Ok(self.run(r, a, Some(s), None, None)?.1)
     }
     fn logits(&mut self, r: &GenerationRequest) -> Result<Vec<f32>, String> {
         self.audio_request_logits(r, &[])
@@ -210,6 +214,6 @@ impl TextRuntime for Runtime {
         r: &GenerationRequest,
         a: &[Vec<f32>],
     ) -> Result<Vec<f32>, String> {
-        Ok(self.run(r, a, None, None)?.0)
+        Ok(self.run(r, a, None, None, None)?.0)
     }
 }

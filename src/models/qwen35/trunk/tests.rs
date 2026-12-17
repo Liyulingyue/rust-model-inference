@@ -2938,6 +2938,27 @@ fn feature_session_keeps_its_output_contract_across_window_resets() {
 }
 
 #[test]
+fn independent_feature_windows_reset_on_success_and_error() {
+    let mut model = tiny_dense_session_model();
+    let mut s = Qwen35Session::new_for_features(
+        &mut model,
+        2,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    let positions = [[0; 4], [1; 4]];
+    let expected = s.independent_rows(&[1.; 8], &positions).unwrap();
+    assert_eq!(expected.len(), 8);
+    s.step_features(&[0.5; 4], &positions[..1]).unwrap();
+    assert!(s.independent_rows(&[0.5; 4], &positions).is_err());
+    assert_eq!(expected, s.independent_rows(&[1.; 8], &positions).unwrap());
+    s.step_features(&[0.5; 8], &positions).unwrap();
+}
+
+#[test]
 fn half_kv_snapshots_include_both_prefill_and_decode_at_odd_capacity() {
     let mut model = tiny_dense_session_model();
     let mut session = Qwen35Session::new_with_kv(

@@ -191,6 +191,8 @@ pub(crate) fn validate_projector(source: &dyn TensorSource) -> Result<(), String
 }
 
 mod codec;
+#[cfg(feature = "vulkan")]
+mod device;
 mod net;
 mod talker;
 

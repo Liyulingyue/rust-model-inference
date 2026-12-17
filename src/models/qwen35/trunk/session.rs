@@ -604,8 +604,78 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         self.step(embeddings, positions.len(), positions).map(drop)
     }
 
+    /// Explicit opt-in for streaming consumers that admit different GPU
+    /// reductions. Other decoders retain the ordinary arithmetic contract.
+    pub(crate) fn enable_streaming(&mut self) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &mut self.gpu {
+            if let Err(e) = gpu.enable_streaming() {
+                if self.compute_policy == ComputePolicy::Vulkan {
+                    return Err(e.to_string());
+                }
+                eprintln!("[GPU] Retaining standard decoder kernels: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate an independent sequence. A full window fits one device
+    /// chunk, so only its normalized output needs to cross back to the host.
+    /// Both paths leave the session empty, including after a failed dispatch.
+    pub(crate) fn independent_rows(
+        &mut self,
+        embeddings: &[f32],
+        positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, String> {
+        if self.processed_tokens != 0 {
+            self.reset();
+        }
+        #[cfg(all(feature = "vulkan", feature = "parity-trace"))]
+        let trace_single_rows = super::trace::token_major();
+        #[cfg(all(feature = "vulkan", not(feature = "parity-trace")))]
+        let trace_single_rows = false;
+        #[cfg(feature = "vulkan")]
+        if self.scratch.hidden_only
+            && !trace_single_rows
+            && !positions.is_empty()
+            && positions.len() <= self.prefill_batch_size
+            && self.config().moe.is_none()
+        {
+            if let Some(gpu) = self.gpu.as_mut() {
+                // The standalone path never mutates the host KV, scratch or
+                // position. Clear the device state without rebuilding all
+                // host buffers. Discard the device on any failure.
+                let result = gpu.feature_window(embeddings, positions).and_then(|rows| {
+                    gpu.reset()?;
+                    Ok(rows)
+                });
+                match result {
+                    Ok(rows) => {
+                        self.compute_policy.trace(
+                            "feature_window",
+                            crate::compute::UsedBackend::Vulkan,
+                            positions.len(),
+                        );
+                        return Ok(rows);
+                    }
+                    Err(e) => {
+                        self.gpu = None;
+                        self.full_model_gpu_failed = true;
+                        if self.compute_policy == ComputePolicy::Vulkan {
+                            return Err(e.to_string());
+                        }
+                        eprintln!("[GPU] Feature window disabled: {e}");
+                    }
+                }
+            }
+        }
+        let result = self.normalized_rows(embeddings, positions);
+        self.reset();
+        result
+    }
+
     /// Materialize all normalized rows even when tracing splits a GPU batch.
-    pub(crate) fn normalized_rows(
+    fn normalized_rows(
         &mut self,
         embeddings: &[f32],
         positions: &[[usize; 4]],
