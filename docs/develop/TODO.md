@@ -5543,3 +5543,37 @@ Q4_K_M、Q5_K_M、Q6_K、Q8_0 这些主流档 ⇒ 缺口是窄的，但它是**�
 重跑需要 M4 与官方 Q4_K_M 之外的本地导出。
 
 **触发时机**：下一次在 M4 上跑 MiniCPM5 的导出矩阵时。
+
+---
+
+### TODO-131: 三个模型层的 `load_weight` 变体，一个和共享层重复，两个各有理由
+
+**怎么发现的**（2026-12-17，`scripts/todo_audit.py`）：`src/models/breeze/transformer.rs`
+的文件头写着「See `docs/TODO.md` for the consolidation plan that would fold the
+remaining `load_weight`/`load_weight_any` variants into a single core helper」——
+而 `docs/TODO.md` 早已合并进 `docs/develop/TODO.md`，**那个合并计划在任何文件里
+都没有记录**。⇒ 一个被引用、却从不存在的计划，比没有计划更糟：读的人以为有人管。
+
+**现状**：仓库里确实有四个相关入口。
+
+| 入口 | 签名 | 与别的的关系 |
+|---|---|---|
+| `src/core/tensor.rs::load_weight_any` | `(source, name, n_in, n_out, allowed)` → `Result<Weight>` | **共享层**：查 dims、查格式白名单、字节长度对照声明的格式 |
+| `src/models/gliner_boundary/tensor_util.rs::load_weight` | `(source, name, n_in, n_out)` → `Result<Weight>` | **与共享层几乎重复**（少一个格式白名单参数） |
+| `src/models/qwen35/trunk/weights.rs::load_weight` | `(source, name)` → `Option<Weight>` | **有理由不同**：affine 张量（I32）有自己的布局，且语义是「缺了就 `None` + 警告」而不是报错 |
+| `src/ops/kernel/trellis/load.rs::load_weight` | `(source, name, k, n)` → `Result<Weight>` | **有理由不同**：trellis 的一个逻辑矩阵被拆到不同位宽的若干 vocabulary band 上 |
+
+**要做什么**：① 先确认 gliner_boundary 那个是不是真重复（它是共享层的**更窄**版本：
+少了白名单参数 ⇒ 共享层多一层「这个模型允许哪些格式」的表达）；
+② gliner_boundary 若确认重复 ⇒ 改调共享层，把白名单传进去；
+③ qwen35 与 trellis 那两个**不要合并**——它们的签名差异各有实际理由，合并要引入
+「可选参数」而不是消掉重复；④ 把结论写回 `src/models/breeze/transformer.rs` 的
+文件头（现在那句话的指向已经改成这条）。
+
+**为什么不急**：一个模型的权重加载器，多 20 行；没有数值后果，也没有性能后果。
+**要急的只是那句指向死文件的注释**——它已经骗过一次读者了。
+
+**关联**：`src/core/tensor.rs`（`load_weight_any`）、
+`src/models/gliner_boundary/tensor_util.rs`、`src/models/qwen35/trunk/weights.rs`、
+`src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
+`scripts/todo_audit.py`（死指针检查）。

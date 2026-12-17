@@ -196,6 +196,15 @@ jobs:
       # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
       - name: Every type with a `Default` has a recorded judgement
         run: python3 scripts/default_audit.py --check
+      # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
+      # but that rule is enforced by hand, so it is only as strong as the last
+      # editor. A closed entry can stay in the file, an anchor can point at a
+      # heading that is gone, and a source comment can point at a document that
+      # was archived -- all three are invisible to the compiler and to the test
+      # suite. The check finds them; the few judgement calls are recorded in
+      # the script, the way default_audit.py records them for `Default`.
+      - name: The roadmap keeps its own rules
+        run: python3 scripts/todo_audit.py --check
 
   x86:
     name: x86 dispatch regressions

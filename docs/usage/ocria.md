@@ -13,7 +13,7 @@
 不是一个自带的推理脚本：`det.onnx`（行检测）、`router.onnx`（脚本路由，四组 + 倒置投票）、
 `rec_{latin,cjk,rtl,world}.onnx`（CTC 识别，图内直接输出 `ids`/`conf`），外加 LayoutNet
 （`tablenet.onnx` / `tablenet.bin`）。本仓库把前六个图打进一个 `ocria` GGUF，用仓库自己的
-卷积算子推理；LayoutNet 属于第二层，见 [分层交付](#分层交付)。
+卷积算子推理；LayoutNet 属于第二层，见 [分层交付](#分层交付第二层已合入)。
 
 | 组件 | 张量数 | 说明 |
 | --- | ---: | --- |
