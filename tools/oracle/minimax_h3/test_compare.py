@@ -8,7 +8,7 @@ import numpy as np
 from tools.converter.utils import gguf
 
 from . import exercise
-from .compare import NAMES, compare, measurements, records
+from .compare import NAMES, check_layout, compare, measurements, records
 from .exercise import inputs
 
 
@@ -229,6 +229,27 @@ class ComparisonTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     records(path, steps=2)
 
+    def test_matching_truncated_traces_still_violate_the_model_layout(self):
+        # A 32x32 clip of 22 frames needs 7 video patches, and 37 audio
+        # positions per channel. The two input tokens precede the latents.
+        lengths = {
+            "ids": 2,
+            "text.50": 2 * 5120,
+            "refined": 2 * 5376,
+            "initial.video": 7 * 96,
+            "initial.audio": 74 * 32,
+            "latents.video.0": 7 * 96,
+            "latents.audio.0": 74 * 32,
+            "positions": 83 * 3,
+            "pcm": 74 * 800,
+        }
+        arrays = {k: np.ones(n, dtype="<f4") for k, n in lengths.items()}
+        arrays["tags"] = np.asarray([1] * 2 + [2] * 74 + [0] * 7, dtype="<f4")
+        check_layout(arrays, 32, 32, 22)
+        for key, values in arrays.items():
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "layout"):
+                check_layout({**arrays, key: values[:-1]}, 32, 32, 22)
+
     def test_multiple_steps_and_video_windows_keep_their_order(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -250,30 +271,50 @@ class ComparisonTest(unittest.TestCase):
                     )
                 )
 
-            for name in list(NAMES)[:7]:
-                sample(name, 1)
+            # One token, 12 video patches and 65 audio positions per channel.
+            for name, size in zip(
+                list(NAMES)[:7], [1, 5120, 12 * 96, 130 * 32, 143 * 3, 143, 5376], strict=True
+            ):
+                sample(name, 1, size=size)
+            tags = np.asarray([1] + [2] * 130 + [0] * 12, dtype="<f4")
+            tags.tofile(rows[5]["binary_path"])
             for i in range(2):
-                sample("h3.latents.video", i, i, i)
-                sample("h3.latents.audio", i + 2, i, i)
-            sample("h3.video.rgb", 0.25, 0, 0, 17 * 3)
-            sample("h3.video.rgb", 0.75, 1, 1, 22 * 3)
-            sample("h3.audio.pcm", 0)
-            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            geometry = dict(width=1, height=1, frames=39)
+                sample("h3.latents.video", i, i, i, 12 * 96)
+                sample("h3.latents.audio", i + 2, i, i, 130 * 32)
+            frame_size = 32 * 32 * 3
+            sample("h3.video.rgb", 0.25, 0, 0, 17 * frame_size)
+            sample("h3.video.rgb", 0.75, 1, 1, 22 * frame_size)
+            sample("h3.audio.pcm", 0, size=130 * 800)
+
+            def write():
+                trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+            write()
+            geometry = dict(width=32, height=32, frames=39)
             arrays = records(trace, 3, **geometry)
-            np.testing.assert_allclose(arrays["pixels"], [0.25] * 51 + [0.75] * 66)
-            np.testing.assert_allclose(arrays["latents.audio.1"], [3])
+            np.testing.assert_allclose(arrays["pixels"][: 17 * frame_size], 0.25)
+            np.testing.assert_allclose(arrays["pixels"][17 * frame_size :], 0.75)
+            np.testing.assert_allclose(arrays["latents.audio.1"], 3)
             with self.assertRaises(ValueError):
                 records(trace, 2, **geometry)
             with self.assertRaisesRegex(ValueError, "video window"):
-                records(trace, 3, width=1, height=1, frames=22)
+                records(trace, 3, width=32, height=32, frames=22)
+            # Permuting the generated rows preserves the counts but changes
+            # which modality is updated by the corresponding diffusion clock.
+            tags[[1, -1]] = tags[[-1, 1]]
+            tags.tofile(rows[5]["binary_path"])
+            with self.assertRaisesRegex(ValueError, "layout"):
+                records(trace, 3, **geometry)
+            tags[[1, -1]] = tags[[-1, 1]]
+            tags.tofile(rows[5]["binary_path"])
             # The concatenated length still matches, but the cut falls inside a frame.
-            for entry, count in zip(rows[-3:-1], (52, 65), strict=True):
+            for entry, count in zip(rows[-3:-1], (17 * frame_size + 1, 22 * frame_size - 1), strict=True):
                 values = np.full(count, 0.75, dtype="<f4")
-                values[: 51 if count == 52 else 0] = 0.25
+                if count == 17 * frame_size + 1:
+                    values[:-1] = 0.25
                 values.tofile(entry["binary_path"])
                 entry.update(len=count, shape=[count])
-            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            write()
             with self.assertRaisesRegex(ValueError, "video window"):
                 records(trace, 3, **geometry)
             Path(rows[0]["binary_path"]).write_bytes(bytes(5))

@@ -23,10 +23,56 @@ NAMES = {
 }
 
 
+def generated_sizes(width, height, frames):
+    video_size = ((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32) * 96
+    audio_size = round(frames * 40 / 24) * 2 * 32
+    return video_size, audio_size
+
+
+def check_layout(arrays, width, height, frames):
+    """Independently check the joint sequence even when both traces share a bug."""
+    video_size, audio_size = generated_sizes(width, height, frames)
+    tokens = arrays["ids"].size
+    video = arrays["initial.video"].size
+    audio = arrays["initial.audio"].size
+    if not tokens or video < video_size or video % 96 or audio < audio_size or audio % 64:
+        raise ValueError("invalid initial H3 layout")
+
+    # The conditioner contributes one row per text or visual token. Each
+    # latent row carries a 2x2 video patch or one channel of stereo audio.
+    rows = tokens + video // 96 + audio // 32
+    expected = {
+        "text.50": tokens * 5120,
+        "refined": tokens * 5376,
+        "positions": rows * 3,
+        "tags": rows,
+        "pcm": audio_size // 32 * 800,
+    }
+    for key, values in arrays.items():
+        if key.startswith("latents.video."):
+            expected[key] = video
+        elif key.startswith("latents.audio."):
+            expected[key] = audio
+        if key in expected and values.size != expected[key]:
+            raise ValueError(f"{key} layout requires {expected[key]} values, got {values.size}")
+
+    tags = arrays["tags"]
+    target = rows - audio_size // 32 - video_size // 96
+    video_start = rows - video_size // 96
+    if (
+        not np.isin(tags[:tokens], [0, 1]).all()
+        or np.count_nonzero(tags[tokens:] == 0) != video // 96
+        or np.count_nonzero(tags[tokens:] == 2) != audio // 32
+        or not np.all(tags[target:video_start] == 2)
+        or not np.all(tags[video_start:] == 0)
+    ):
+        raise ValueError("unexpected H3 modality tag layout")
+
+
 def records(path, steps, *, width=32, height=32, frames=22):
     if steps < 2:
         raise ValueError("the H3 grid includes a terminal sigma")
-    if width <= 0 or height <= 0 or frames < 22 or (frames - 5) % 17:
+    if min(width, height) <= 0 or width % 32 or height % 32 or frames < 22 or (frames - 5) % 17:
         raise ValueError("invalid video window geometry")
     # Each overlapping VAE window contributes 17 frames. Only the final
     # window emits its five tail frames. Check the cut before concatenation.
@@ -65,6 +111,7 @@ def records(path, steps, *, width=32, height=32, frames=22):
                 result[f"{key}.{i}"] = values
         else:
             result[key] = np.concatenate(chunks)
+    check_layout(result, width, height, frames)
     return result
 
 
@@ -165,8 +212,7 @@ def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22)
 
     # Each stream packs frozen reference rows before the generated suffix.
     # Check both regions independently so the longer one cannot mask errors.
-    video_size = ((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32) * 96
-    audio_size = round(frames * 40 / 24) * 2 * 32
+    video_size, audio_size = generated_sizes(width, height, frames)
 
     def stream(key, actual, expected):
         score = compare(key, actual, expected)
