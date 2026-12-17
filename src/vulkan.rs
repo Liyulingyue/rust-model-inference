@@ -49,6 +49,8 @@ pub(crate) mod qwen4_chain;
 #[cfg(feature = "vulkan")]
 pub(crate) mod timestral;
 #[cfg(feature = "vulkan")]
+pub(crate) mod upload_copier;
+#[cfg(feature = "vulkan")]
 pub(crate) mod weight_transpose;
 #[cfg(feature = "vulkan")]
 pub(crate) mod yue2;
@@ -1477,13 +1479,14 @@ impl VulkanContext {
         )
     }
 
-    unsafe fn alloc_buffer(
+    pub(crate) unsafe fn alloc_buffer(
         &self,
         size: u64,
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
         map: bool,
     ) -> Result<GpuBuffer, VulkanError> {
+        let t0 = std::time::Instant::now();
         let buffer = self
             .device
             .create_buffer(
@@ -1502,6 +1505,7 @@ impl VulkanContext {
                 None,
             )
             .map_err(|e| VulkanError::InitFailed(e.to_string()))?;
+        let t_create = t0.elapsed().as_micros();
 
         let mem_reqs = self.device.get_buffer_memory_requirements(buffer);
         let Some(mem_type) = self
@@ -1512,6 +1516,7 @@ impl VulkanContext {
             return Err(VulkanError::OutOfMemory);
         };
 
+        let t1 = std::time::Instant::now();
         let memory = match self.device.allocate_memory(
             &vk::MemoryAllocateInfo {
                 s_type: vk::StructureType::MEMORY_ALLOCATE_INFO,
@@ -1527,6 +1532,7 @@ impl VulkanContext {
                 return Err(VulkanError::OutOfMemory);
             }
         };
+        let t_alloc_mem = t1.elapsed().as_micros();
 
         if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0) {
             self.device.destroy_buffer(buffer, None);
@@ -1534,6 +1540,7 @@ impl VulkanContext {
             return Err(VulkanError::InitFailed(error.to_string()));
         }
 
+        let t2 = std::time::Instant::now();
         let mapped = if map {
             match self
                 .device
@@ -1549,6 +1556,14 @@ impl VulkanContext {
         } else {
             std::ptr::null_mut()
         };
+        let t_map = t2.elapsed().as_micros();
+        if std::env::var_os("RMI_UPLOAD_TRACE").is_some() {
+            eprintln!(
+                "[alloc] {:.1} MB type={mem_type}: create {t_create} us, allocate_memory \
+                 {t_alloc_mem} us, map {t_map} us",
+                size as f64 / 1e6
+            );
+        }
 
         self.count_allocation(mem_reqs.size);
         Ok(GpuBuffer {
@@ -1737,10 +1752,13 @@ impl VulkanContext {
         let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
         if !self.is_discrete() {
             let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+            let t_alloc = std::time::Instant::now();
             let buffer = self.alloc_persistently_mapped(padded as u64)?;
+            let alloc_us = t_alloc.elapsed().as_micros();
             let target = buffer.mapped as usize;
             let threads = PARALLEL_UPLOAD_THREADS;
             let rows = n_out.div_ceil(threads).max(1);
+            let t_copy = std::time::Instant::now();
             std::thread::scope(|scope| {
                 let mut first = 0usize;
                 while first < n_out {
@@ -1760,7 +1778,16 @@ impl VulkanContext {
                     first = last;
                 }
             });
+            let copy_us = t_copy.elapsed().as_micros();
+            let t_flush = std::time::Instant::now();
             self.flush_mapped(buffer, 0, size as u64)?;
+            let flush_us = t_flush.elapsed().as_micros();
+            if std::env::var_os("RMI_UPLOAD_TRACE").is_some() {
+                eprintln!(
+                    "[upload flat] {:.1} MB: alloc {alloc_us} us, copy {copy_us} us, flush {flush_us} us",
+                    size as f64 / 1e6
+                );
+            }
             self.count_upload(size);
             return Ok(buffer);
         }
@@ -1825,6 +1852,105 @@ impl VulkanContext {
             return Ok(buffer);
         }
         self.upload_device_static(data)
+    }
+
+    /// Allocate the device memory of a Q8_0 matrix in the flat layout.
+    ///
+    /// The allocation is the expensive half of the upload: the driver
+    /// commits the memory when it is allocated -- 16 GB/s on the aarch64
+    /// box -- while the copy into it runs at 50 GB/s. The two are split
+    /// here so that the copy can run against the allocation of the next
+    /// weight; see [`UploadCopier`].
+    ///
+    /// The buffer holds the flat layout of an `n_in` by `n_out` matrix.
+    pub(crate) unsafe fn alloc_flat_q8_0(
+        &self,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+        self.alloc_persistently_mapped(padded as u64)
+    }
+
+    /// Write a Q8_0 matrix into a buffer allocated by [`alloc_flat_q8_0`].
+    ///
+    /// The layout puts the quantized values of a row in one run and the
+    /// scales of the row in a second run, so a warp can walk a row as one
+    /// stream. The bytes are written straight into the device buffer, so
+    /// the layout costs no second copy of the weight.
+    pub(crate) unsafe fn copy_flat_q8_0_into(
+        &self,
+        address: usize,
+        weight: &[u8],
+        n_in: usize,
+        n_out: usize,
+    ) {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        let threads = PARALLEL_UPLOAD_THREADS;
+        let rows = n_out.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let mut first = 0usize;
+            while first < n_out {
+                let last = (first + rows).min(n_out);
+                scope.spawn(move || {
+                    let destination = std::slice::from_raw_parts_mut(address as *mut u8, size);
+                    crate::vulkan::q8_layout::flatten_q8_0_rows_into(
+                        destination,
+                        weight,
+                        n_in,
+                        n_out,
+                        first,
+                        last,
+                    );
+                });
+                first = last;
+            }
+        });
+    }
+
+    /// Allocate the device memory of a weight, without copying into it.
+    ///
+    /// The size is padded so that a final packed load may read the
+    /// surrounding word.
+    pub(crate) unsafe fn alloc_device_static(&self, size: usize) -> Result<GpuBuffer, VulkanError> {
+        let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+        self.alloc_persistently_mapped(padded as u64)
+    }
+
+    /// Copy bytes into a mapped device buffer, over several threads.
+    ///
+    /// The copy is bound by the page faults of the destination, and
+    /// several threads fault their own pages, so the copy of one weight
+    /// does not have to be one thread's worth of faults in a row.
+    ///
+    /// The bytes past the end of the weight are cleared, because a final
+    /// packed load may read the surrounding word.
+    pub(crate) unsafe fn copy_bytes_into(&self, address: usize, bytes: &[u8], padded: usize) {
+        let size = bytes.len();
+        let threads = PARALLEL_UPLOAD_THREADS;
+        let chunk = size.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let mut start = 0usize;
+            while start < size {
+                let end = (start + chunk).min(size);
+                let source = &bytes[start..end];
+                let offset = start;
+                scope.spawn(move || {
+                    let destination = (address + offset) as *mut u8;
+                    std::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len());
+                });
+                start = end;
+            }
+        });
+        if padded > size {
+            std::ptr::write_bytes((address + size) as *mut u8, 0, padded - size);
+        }
+    }
+
+    /// The size a weight's device memory is padded to.
+    pub(crate) fn padded_size(size: usize) -> usize {
+        size.checked_add(19).unwrap_or(usize::MAX) & !3
     }
 
     /// Same as [`upload_device_static`] for bytes that are produced in place.
