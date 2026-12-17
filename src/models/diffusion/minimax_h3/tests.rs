@@ -148,12 +148,12 @@ fn checks_every_storage_class_including_non_k_modulation() {
         ] {
             assert_eq!(dtype(key), GGMLType::F32, "{key}");
         }
-        let vision = if matches!(format, GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q4K) {
-            GGMLType::Q8_0
-        } else {
-            format
+        let vision = match format {
+            GGMLType::F32 | GGMLType::F16 => format,
+            _ => GGMLType::BF16,
         };
         assert_eq!(dtype("vision.patch_embed.proj.weight"), vision);
+        assert_eq!(dtype("vision.blocks.0.mlp.linear_fc2.weight"), vision);
         assert_eq!(dtype("vision.pos_embed.weight"), GGMLType::F32);
         assert_eq!(dtype("audio.mean_proj.weight"), GGMLType::F32);
         assert_eq!(
@@ -765,4 +765,27 @@ fn nonuniform_rgb_resizing_matches_image_processors() {
     let (tokens, h, w) = vision::patches(&source(), [0, 0], 1).unwrap();
     assert_eq!((h, w), (12, 24));
     relative("resize.patches", &tokens, &fixture("resize.patches"), 0.005);
+}
+
+#[test]
+fn vision_normalization_preserves_near_gray_contrast() {
+    // Qwen2VLImageProcessorFast normalizes in the original byte range.
+    // Near the mid-point, subtracting 1 after scaling loses significant digits.
+    let rgb = [127, 128, 129];
+    let image = Frames {
+        width: 256,
+        height: 256,
+        rgb: rgb.repeat(256 * 256),
+    };
+    let (patches, h, w) = vision::patches(&image, [0, 0], 1).unwrap();
+    assert_eq!((h, w), (16, 16));
+    assert_eq!(patches.len(), h * w * 3 * 512);
+    for (v, &level) in patches.as_chunks::<512>().0.iter().zip(rgb.iter().cycle()) {
+        let reference = (f64::from(level) - 127.5) / 127.5;
+        let peak = v
+            .iter()
+            .map(|&x| (f64::from(x) - reference).abs())
+            .fold(0.0, f64::max);
+        assert!(peak < 1e-7 * reference.abs(), "level {level}, peak {peak}");
+    }
 }

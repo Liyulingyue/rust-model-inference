@@ -70,7 +70,9 @@ pub(super) fn patches(
             for image in images {
                 for dy in 0..16 {
                     let start = ((y * 16 + dy) * width + x * 16) * 3 + c;
-                    tokens.extend((0..16).map(|dx| image[start + dx * 3] as f32 / 255. * 2. - 1.));
+                    tokens.extend(
+                        (0..16).map(|dx| (f32::from(image[start + dx * 3]) - 127.5) / 127.5),
+                    );
                 }
             }
         }
@@ -83,7 +85,14 @@ fn position(g: &Graph, x: &mut [f32], h: usize, w: usize) -> Result<Rotary, Stri
         .f32_weight()
         .ok_or("vision table must be F32")?;
     let along = |i: usize, n: usize| {
-        let u = i as f32 * 47. / (n - 1) as f32;
+        // The processor uses a closed linspace. Build the upper half
+        // from the far endpoint to limit error in the interpolation weights.
+        let step = 47. / (n - 1) as f32;
+        let u = if i < n / 2 {
+            i as f32 * step
+        } else {
+            (-step).mul_add((n - 1 - i) as f32, 47.)
+        };
         let j = u.floor() as usize;
         let alpha = u - j as f32;
         [(j, 1. - alpha), ((j + 1).min(47), alpha)]
@@ -118,7 +127,9 @@ fn merger(run: &mut Run, p: &str, x: &[f32]) -> Result<Vec<f32>, String> {
 pub(super) fn encode(g: &Graph, patches: &[f32], h: usize, w: usize) -> Result<Features, String> {
     let mut run = g.run("vision.", 256)?;
     let mut x = run.project("vision.patch_embed.proj", patches)?;
+    trace("h3.vision.patch", None, &x)?;
     let rope = position(g, &mut x, h, w)?;
+    trace("h3.vision.input", None, &x)?;
     let mut deep = std::array::from_fn(|_| Vec::new());
     for i in 0..27 {
         let p = format!("vision.blocks.{i}");
@@ -136,6 +147,7 @@ pub(super) fn encode(g: &Graph, patches: &[f32], h: usize, w: usize) -> Result<F
         trace("h3.vision.block", Some(i), &x)?;
         if let Some(j) = [8, 16, 24].iter().position(|&layer| layer == i) {
             deep[j] = merger(&mut run, &format!("vision.deepstack_merger_list.{j}"), &x)?;
+            trace("h3.vision.deep", Some(j), &deep[j])?;
         }
     }
     let merged = merger(&mut run, "vision.merger", &x)?;

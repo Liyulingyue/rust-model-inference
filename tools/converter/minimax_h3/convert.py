@@ -90,10 +90,11 @@ def storage(name, shape, fmt):
         )
     ):
         return "f32"
-    # Four-bit ViT projections amplify storage noise through the DeepStack
-    # residuals. Keep that small, shared shard at Q8_0 (see validation.md).
-    if name.startswith("vision.") and fmt in ("q4_0", "q4_1", "q4_k"):
-        fmt = "q8_0"
+    # DeepStack feeds these visual features into three more residual paths.
+    # Preserve the released BF16 matrices in quantized bundles. All variants
+    # can share this one small shard (precision study in validation.md).
+    if name.startswith("vision.") and fmt.startswith("q"):
+        return "bf16"
     if fmt != "f32" and shape[-1] % BLOCK_FORMATS[fmt][0]:
         # The 50 modulation matrices alone contain over 13B parameters.
         # Their 2688-wide rows fit Q8_0 but do not fit K blocks.

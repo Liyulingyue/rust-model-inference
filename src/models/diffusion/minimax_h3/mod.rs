@@ -180,7 +180,10 @@ fn attention(
             key_value_heads: kv,
             head_dim: dim,
             causal,
-            scale: 1. / (dim as f32).sqrt(),
+            // Qwen computes head_dim**-0.5 as a scalar before casting it
+            // to the attention dtype. Rounding sqrt(72) first shifts the
+            // logit scale in every ViT layer.
+            scale: (dim as f64).sqrt().recip() as f32,
         },
     )
 }
