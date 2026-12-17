@@ -157,19 +157,132 @@ impl FlatProjection {
         rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
-        let blocks = self.n_in / 32;
-        // The activation is quantized once, into the Q8_0 scratch.
-        let (quantize, push, dispatch) = ops.block_q8_quantization(
-            GpuMatmulMode::Prepared,
+        self.record_inner(
+            ops,
+            commands,
+            arena_size,
             input,
             q8,
             scales,
             sums,
-            self.n_in,
+            output,
             rows,
             input_stride,
-        )?;
-        ops.record_linear_dispatch(commands, quantize, ops.arena_bindings, &push, dispatch);
+            false,
+            true,
+        )
+    }
+
+    /// The same projection without the barriers that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this projection writes, and the projection must not share its
+    /// scratch with another one: the quantization it records writes the
+    /// scratch, so two projections sharing it would race.
+    pub(crate) fn record_deferred(
+        &self,
+        ops: &super::Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        arena_size: usize,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        scales: ArenaRegion,
+        sums: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_inner(
+            ops,
+            commands,
+            arena_size,
+            input,
+            q8,
+            scales,
+            sums,
+            output,
+            rows,
+            input_stride,
+            true,
+            true,
+        )
+    }
+
+    /// The projection without the quantization and without the barriers.
+    ///
+    /// The caller quantized the activation already: it reads the Q8_0
+    /// region and skips the quantization dispatch. The caller has to put a
+    /// barrier before anything that reads what this projection writes.
+    pub(crate) fn record_prepared_deferred(
+        &self,
+        ops: &super::Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        arena_size: usize,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        scales: ArenaRegion,
+        sums: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_inner(
+            ops,
+            commands,
+            arena_size,
+            input,
+            q8,
+            scales,
+            sums,
+            output,
+            rows,
+            input_stride,
+            true,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inner(
+        &self,
+        ops: &super::Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        arena_size: usize,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        scales: ArenaRegion,
+        sums: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        input_stride: usize,
+        deferred: bool,
+        quantize: bool,
+    ) -> Result<(), VulkanError> {
+        let blocks = self.n_in / 32;
+        // The activation is quantized once, into the Q8_0 scratch.
+        if quantize {
+            let (quantize, push, dispatch) = ops.block_q8_quantization(
+                GpuMatmulMode::Prepared,
+                input,
+                q8,
+                scales,
+                sums,
+                self.n_in,
+                rows,
+                input_stride,
+            )?;
+            if deferred {
+                ops.record_linear_dispatch_deferred(
+                    commands,
+                    quantize,
+                    ops.arena_bindings,
+                    &push,
+                    dispatch,
+                );
+            } else {
+                ops.record_linear_dispatch(commands, quantize, ops.arena_bindings, &push, dispatch);
+            }
+        }
 
         // The lanes of a warp split the reduction axis of a row, so the
         // row's weights are read as one stream. A row of 64 blocks wants
@@ -222,19 +335,32 @@ impl FlatProjection {
             "Qwen4 flat projection scale offset",
         )?;
         let groups = self.n_out.div_ceil(rows_per_group);
-        ops.record_custom(
-            commands,
-            self.pipeline,
-            // The weight buffer has to be bound: the kernel reads the flat
-            // layout from it, not from the arena.
-            Some(self.bindings),
-            &push,
-            [
-                as_u32(groups, "Qwen4 flat projection dispatch")?,
-                1,
-                as_u32(rows, "Qwen4 flat projection tokens")?,
-            ],
-        )?;
+        let dispatch = [
+            as_u32(groups, "Qwen4 flat projection dispatch")?,
+            1,
+            as_u32(rows, "Qwen4 flat projection tokens")?,
+        ];
+        if deferred {
+            ops.record_custom_deferred(
+                commands,
+                self.pipeline,
+                // The weight buffer has to be bound: the kernel reads the flat
+                // layout from it, not from the arena.
+                Some(self.bindings),
+                &push,
+                dispatch,
+            )?;
+        } else {
+            ops.record_custom(
+                commands,
+                self.pipeline,
+                // The weight buffer has to be bound: the kernel reads the flat
+                // layout from it, not from the arena.
+                Some(self.bindings),
+                &push,
+                dispatch,
+            )?;
+        }
         Ok(())
     }
 }

@@ -5755,6 +5755,45 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// The same dispatch without the barrier that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this dispatch writes. A dispatch that writes a region nothing else
+    /// touches can run next to the dispatch that follows it.
+    pub(crate) fn record_custom_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: Option<OperatorBindings>,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) -> Result<(), VulkanError> {
+        if pipeline < OPERATOR_SHADERS.len()
+            || pipeline >= self.pipelines.len()
+            || push.len() > 32
+            || dispatch
+                .iter()
+                .enumerate()
+                .any(|(i, &n)| n == 0 || n > self.context.limits.max_compute_work_group_count[i])
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid custom operator dispatch".into(),
+            ));
+        }
+        self.recorded_dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            commands.bind(
+                self.pipelines[pipeline],
+                self.context.pipeline_layout,
+                &[bindings.unwrap_or(self.arena_bindings).descriptor_set],
+                std::slice::from_raw_parts(push.as_ptr().cast(), push.len() * 4),
+            );
+            commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_buffers(
         &mut self,
         buffers: &[GpuBuffer],
