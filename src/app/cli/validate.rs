@@ -18,6 +18,8 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
             || options.prompt.is_some()
             || options.serve
             || options.tts
+            || options.top_k.is_some()
+            || options.top_p.is_some()
             || options.audio.is_some()
             || options.image.is_some()
             || options.video.is_some()
@@ -30,6 +32,8 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     }
     if options.edgeinstant_voice.is_some()
         && (options.jev
+            || options.image_upscale
+            || options.tts && (options.top_p.is_some() || options.top_k.is_some())
             || options.tts_model.is_some()
             || options.tts_mmproj.is_some()
             || options.thinking == Some(true)

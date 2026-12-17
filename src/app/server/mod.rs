@@ -2890,6 +2890,12 @@ pub fn run_server() {
         }
     }
     let image_arch = source.as_deref().map(crate::app::arch_of);
+    if options.edgeinstant_voice.is_some()
+        && image_arch.as_deref() != Some(crate::models::edgeinstant::ARCH)
+    {
+        eprintln!("--edgeinstant-voice requires an EdgeInstant Thinker");
+        std::process::exit(2);
+    }
     let template_text = image_arch
         .as_deref()
         .is_some_and(crate::app::text::is_template_text_arch);

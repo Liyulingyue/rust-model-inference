@@ -120,7 +120,7 @@ impl Codec {
         let bias = net.vec(&format!("{p}.dwconv.conv.bias"), W)?;
         let data = self.with_tail(p, x, 6 * W);
         let mut v = vec![0.; x.len()];
-        for (t, row) in v.chunks_exact_mut(W).enumerate() {
+        for (t, row) in v.as_chunks_mut::<W>().0.iter_mut().enumerate() {
             for (c, y) in row.iter_mut().enumerate() {
                 let taps: [f32; 7] = std::array::from_fn(|j| data[(t + j) * W + c]);
                 *y = bias[c] + dot_f32(&taps, &weight[c * 7..c * 7 + 7], 7);

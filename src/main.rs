@@ -209,6 +209,15 @@ fn main() {
     } else {
         None
     };
+    if options.edgeinstant_voice.is_some()
+        && source.as_deref().map(app::arch_of).as_deref()
+            != Some(rust_model_inference::models::edgeinstant::ARCH)
+    {
+        app::run_or_exit(Err(
+            "--edgeinstant-voice requires an EdgeInstant Thinker".into()
+        ));
+        return;
+    }
     if rust_model_inference::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()
@@ -1051,14 +1060,6 @@ fn main() {
         return;
     }
 
-    if options.edgeinstant_voice.is_some()
-        && arch != rust_model_inference::models::edgeinstant::ARCH
-    {
-        app::run_or_exit(Err(
-            "--edgeinstant-voice requires an EdgeInstant Thinker".into()
-        ));
-        return;
-    }
     if arch == rust_model_inference::models::edgeinstant::ARCH {
         if options.embedding
             || tts_mmproj.is_some()

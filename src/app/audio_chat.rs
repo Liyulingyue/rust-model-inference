@@ -420,7 +420,7 @@ pub fn run_cli(
         }
         request.sampling.seed = options.seed.map(|n| n as u64);
         request.sampling.top_k = options.top_k.unwrap_or(0);
-        request.sampling.top_p = options.top_p.unwrap_or(1.0);
+        request.sampling.top_p = options.top_p.map(f64::from);
     }
     request.images = images;
     request.video = video;

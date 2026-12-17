@@ -152,6 +152,8 @@ def replay(args, common, env):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
     times = []
     decisions = []
+    states = []
+
     def send(kind, **data):
         proc.stdin.write(json.dumps({"type": kind, **data}).encode() + b"\n")
 
@@ -161,6 +163,10 @@ def replay(args, common, env):
         kind = msg["type"]
         if kind == "input_audio_buffer.decision":
             decisions.append(msg["action"])
+        if kind == "input_audio_buffer.state":
+            previous = states[-1] if states else -1
+            assert msg["covered_frames"] == msg["frame"] - previous > 0
+            states.append(msg["frame"])
         assert kind != "error", msg
         print(kind, msg.get("frame"), msg.get("action", ""), flush=True)
         return msg
@@ -169,6 +175,36 @@ def replay(args, common, env):
         assert receive()["type"] == "session.created"
         send("session.update", max_tokens=3)
         assert receive()["type"] == "session.updated"
+        if args.only == "paced":
+            # Warm up before sampling the actual microphone clock. A reset
+            # starts the recording in an empty acoustic window.
+            zero = base64.b64encode(bytes(frame)).decode()
+            send("input_audio_buffer.append", audio=zero)
+            assert receive()["type"] == "input_audio_buffer.state"
+            send("input_audio_buffer.clear")
+            assert receive()["type"] == "input_audio_buffer.cleared"
+            started = time.monotonic()
+            count = len(raw) // frame
+            assert count <= 32
+            for i in range(count):
+                time.sleep(max(0., started + .16 * i - time.monotonic()))
+                data = raw[i * frame:(i + 1) * frame]
+                send("input_audio_buffer.append", audio=base64.b64encode(data).decode())
+            while states[-1] < count:
+                receive()
+            print("paced frames", count, "readings", len(states) - 1,
+                  "elapsed", time.monotonic() - started, flush=True)
+            # Flush an endpoint when the final silence frames were coalesced.
+            for i in range(2):
+                if decisions:
+                    break
+                send("input_audio_buffer.append", audio=zero)
+                while states[-1] < count + 1 + i:
+                    receive()
+            while not decisions:
+                receive()
+            print("paced decisions", decisions, "elapsed", time.monotonic() - started, flush=True)
+            return
         for i in range(0, len(raw), frame):
             t = time.monotonic()
             send("input_audio_buffer.append", audio=base64.b64encode(raw[i:i+frame]).decode())
@@ -205,7 +241,7 @@ def main():
     p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio"])
     p.add_argument("--fixtures", type=Path)
     args = p.parse_args()
-    if args.only in ("media", "stdio") and not args.fixtures:
+    if args.only in ("media", "stdio", "paced") and not args.fixtures:
         p.error("--fixtures required for this check")
     root, out = args.model.parent, args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -216,7 +252,7 @@ def main():
     if args.trace:
         env.update(RMI_PARITY_TRACE=str(out / "trace"),
                    RMI_PARITY_FILTER="edgeinstant.voice_feature,edgeinstant.microphone,edgeinstant.candidate,edgeinstant.input")
-    if args.only == "stdio":
+    if args.only in ("stdio", "paced"):
         return replay(args, common, env)
     if args.only in (None, "cli"):
         for name, opts in [("read", ["--tts", "--prompt", "Hello."]),

@@ -113,8 +113,13 @@ impl Runtime {
                 &logits,
             ));
             apply_repetition_penalty(&mut logits, &counts, s.repetition_penalty);
-            let id = sample_llama_cpp(&mut logits, s.top_k, s.top_p, s.temperature, rng.next_u64())
-                as u32;
+            let id = sample_llama_cpp(
+                &mut logits,
+                s.top_k,
+                s.top_p.unwrap_or(1.0) as f32,
+                s.temperature,
+                rng.next_u64(),
+            ) as u32;
             if Some(id) == opts.tokenizer.eos_id() {
                 result.finish = Finish::Eos;
                 break;

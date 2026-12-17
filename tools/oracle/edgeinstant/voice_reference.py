@@ -4,6 +4,8 @@ import importlib
 import json
 from pathlib import Path
 import sys
+import time
+import wave
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -28,7 +30,10 @@ def main():
     p.add_argument("repository", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--conditioning", type=Path, help="Hello. features from live_reference.py")
+    p.add_argument("--wav", type=Path, help="Compare a greedy 24 kHz CLI WAV on the same features")
     args = p.parse_args()
+    if args.wav and not args.conditioning:
+        p.error("--wav requires --conditioning")
     root, out = args.model, args.out
     out.mkdir(exist_ok=True, parents=True)
     torch.set_num_threads(4)
@@ -99,14 +104,31 @@ def main():
             voice.push(torch.from_numpy(row[None]))
         voice.end_input()
         result = []
+        decoder = stream.CodecStream(heads.codec)
+        blocks = []
+        started = time.perf_counter()
         with patch.object(runtime, "_sample", lambda logits, *_: logits.argmax(-1)):
             while voice.can_advance:
                 frame = voice.advance_talker()
                 if frame is not None:
                     result.append([frame.codes[0].tolist(), frame.completed_tokens])
+                    blocks.append(decoder._step(frame.codes.reshape(1, 1, 16)))
+        print("stream_seconds", time.perf_counter() - started)
+        streamed = torch.cat(blocks).flatten()
+        save("utterance_stream", streamed)
         (out / "utterance.json").write_text(json.dumps(result))
         save("utterance", heads.codec(torch.tensor([[frame[0] for frame in result]])))
         print("utterance", len(result), "frames, completed", [x[1] for x in result])
+        if args.wav:
+            with wave.open(str(args.wav)) as wav:
+                assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
+                pcm = np.frombuffer(wav.readframes(wav.getnframes()), "<i2").astype("f") / 32767
+            target = streamed.numpy()
+            assert pcm.shape == target.shape, (pcm.shape, target.shape)
+            error = np.linalg.norm(pcm - target) / np.linalg.norm(target)
+            cosine = np.dot(pcm, target) / np.linalg.norm(pcm) / np.linalg.norm(target)
+            print("WAV relative L2", error, "cosine", cosine)
+            assert error <= 0.02 and cosine > 0.999
 
 
 if __name__ == "__main__":

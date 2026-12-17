@@ -35,7 +35,7 @@ pub(super) fn acoustic(
         ("since_bc", 0, 51),
     ] {
         let v = net.row(&format!("state_head.{name}.weight"), index, rows, 256)?;
-        for row in x.chunks_exact_mut(256) {
+        for row in x.as_chunks_mut::<256>().0 {
             vec_add_into(&v, row);
         }
     }
@@ -50,7 +50,9 @@ pub(super) fn acoustic(
             768,
         )?;
         let [q, k, v] = std::array::from_fn(|i| {
-            qkv.chunks_exact(768)
+            qkv.as_chunks::<768>()
+                .0
+                .iter()
                 .flat_map(|r| r[i * 256..i * 256 + 256].iter().copied())
                 .collect::<Vec<_>>()
         });
@@ -83,7 +85,7 @@ pub(super) fn acoustic(
 }
 
 pub(super) fn normalize(rows: &mut [f32]) {
-    for row in rows.chunks_exact_mut(2048) {
+    for row in rows.as_chunks_mut::<2048>().0 {
         rms_norm_inplace(row, &[1.; 2048], 1e-6);
     }
 }
@@ -101,7 +103,7 @@ pub(super) fn decision(
         return Err("Invalid conversation captures".into());
     }
     let mut inputs = Vec::with_capacity(154);
-    for (i, h) in hidden[..6 * 2048].chunks_exact(2048).enumerate() {
+    for (i, h) in hidden[..6 * 2048].as_chunks::<2048>().0.iter().enumerate() {
         let first = &hidden[(6 + i % 3) * 2048..];
         let mut pair = h.to_vec();
         pair.extend(h.iter().zip(first).map(|(a, b)| a - b));

@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -48,11 +49,13 @@ def main():
     window = np.zeros(24 * 2560, dtype="f")
     window[-min(len(audio),len(window)):] = audio[-len(window):]
     window.tofile(out / "window.f32")
+    started = time.perf_counter()
     mel = release.state_features(window, type("Timing", (), {"sample_rate": 16000}))
     vectors = release._encode_state_audio(mel.half().float())
     vectors.numpy().tofile(out / "state_audio.f32")
     embeds, _, _ = embed_media(m, {"input_ids":release.state_ids}, media={"audio":vectors})
     scores = release._classify_state(embeds, torch.zeros(1,26,dtype=torch.long))
+    print("state_seconds", time.perf_counter() - started)
     print("state", scores.tolist(), flush=True)
     scores.numpy().tofile(out / "microphone.f32")
     for name, samples in [("tts", np.zeros(16000,dtype="f")),("turn",audio)]:
