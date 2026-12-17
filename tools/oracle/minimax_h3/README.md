@@ -161,6 +161,21 @@ done
 
 单独检查首帧缩放时，给 `joint` 加上 `--end-to-end --reference first --resize-test`，使用默认的 32×32 目标画布。生成的 `source.png` 是 83×47 的渐变和棋盘格图，两个方向均需非整数缩放。参考实现用 Pillow Lanczos 得到 `reference.png`，再运行视觉处理器和视频 VAE。`exercise` 在 CLI 和 HTTP 上均传入原图，能同时检查缩放与后续生成。该用例应使用独立目录。
 
+## 直接对照原始权重
+
+在同一组输入上可以分三次比较。第一次让 `exercise` 读取所选精度的 GGUF 参考，测量 Rust 实现误差。第二次把两份 PyTorch 结果互比，通过 `--source` 单列更换存储精度产生的误差。第三次将同一份 Rust 追踪直接对照原始权重的 PyTorch 输出，测量包含存储和计算影响的实际差异。第三种差异无法通过前两种误差简单相加得到。
+
+例如，先按上文在 `FMT=bf16` 下完成一次纯文本 CPU CLI 请求。以下命令需要原始权重。使用子 shell 隔离参考格式设置。最后一条命令按相同数值门槛报告这次请求是否接近原始输出。低位量化可能显著改变生成结果，判断实现是否正确仍需使用相同权重的参考。
+
+```sh
+TRACE="$OUT/t2va-bf16-cpu-cli/trace.jsonl"
+SRC="$OUT/t2va-source"
+(FMT=source; ref joint --out "$SRC" --steps 2 --end-to-end)
+"$PY" -m tools.oracle.minimax_h3.compare \
+  --trace "$TRACE" --oracle "$OUT/t2va-bf16" --source "$SRC"
+"$PY" -m tools.oracle.minimax_h3.compare --trace "$TRACE" --oracle "$SRC"
+```
+
 ## 比较两个运行入口或后端
 
 同一套权重、输入、种子和调度参数分别通过 PyTorch 对照后，还可以直接比较两份 Rust 追踪。以下命令复用上面的纯文本输出，第一组只切换入口，第二组只切换计算策略。相对误差以 `--peer-trace` 为基准。两个文件分别检查顺序、形状、时间窗口和有限性。较长的请求应提供对应的 `--steps`、`--frames`、`--width` 和 `--height`。
