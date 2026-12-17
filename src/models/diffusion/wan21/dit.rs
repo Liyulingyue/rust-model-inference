@@ -178,6 +178,10 @@ impl<'a> Dit<'a> {
                 layers.push([k, v]);
             }
         }
+        // Only the repeated denoising projections opt into tiled F32 dots.
+        // The text embeddings and cached cross-attention K/V keep their sums.
+        #[cfg(feature = "vulkan")]
+        executor.enable_tiled_weight_only(tokens);
         Ok(Run {
             dit: self,
             executor,

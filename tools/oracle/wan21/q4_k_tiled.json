@@ -1,0 +1,310 @@
+{
+  "date": "2026-12-17",
+  "host": {
+    "cpu": "Apple M4",
+    "gpu": "Apple M4",
+    "ram_gib": 16,
+    "os": "macOS 27.2.1 (26B131), arm64",
+    "vulkan_loader": "1.4.363",
+    "icd": "MoltenVK 1.4.2"
+  },
+  "fixture": {
+    "prompt": "A red kite in the wind.",
+    "negative_prompt": "blur",
+    "width": 96,
+    "height": 64,
+    "frames": 9,
+    "fps": 16,
+    "steps": [4, 12],
+    "seed": 42,
+    "guidance": 5,
+    "shift": 5,
+    "solver": "unipc",
+    "format": "Q4_K",
+    "threads": 8,
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "noise_sha256": "165746c3e99aba2cbb946184e5ee4efdffc0be22323bc61218ef9d8dcdbfa29a"
+  },
+  "base": "054428ea86454b0289e33552fe0b600170acf3d8",
+  "build": "cargo build --locked --release --features vulkan --bin rust-model-inference",
+  "shader_sha256": "28d8affc99451d6045288392c994dae340a676dc545bc27857a7d535d2333792",
+  "timing": "CLI wall seconds including startup, loading, generation and encoding. The four-step series traces one warmup separately per backend and rotates the order in three timed rounds. The twelve-step series uses one additional pair.",
+  "four_step_trace": "Time from first DiT patch projection to last output projection. Step boundaries use patch projections. Projection groups [out,in] include host copies and waits. VAE ends at the ffmpeg banner. Device counters are cumulative up to the last DiT projection.",
+  "measurements": {
+    "before": {
+      "binary_sha256": "95100c90eeeac95ae1e961a50a1677693f2cc3fbff3a5dbd907c1d3d9eba503c",
+      "steps_4": {
+        "cpu": {
+          "seconds": [111.87925, 112.42405, 111.17713],
+          "median_s": 111.87925,
+          "mp4_rmse_over_255_vs_cpu": 0.0,
+          "trace": {
+            "denoising_s": 18.541481,
+            "steps_s": [4.851753, 4.560589, 4.544376, 4.584763],
+            "vae_s": 91.811951,
+            "submissions": 0,
+            "tiled_q4_k": 0,
+            "device_linear": 0,
+            "device_attention": 0,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 11.879,
+              "1536x1536": 3.975,
+              "8960x1536": 21.059,
+              "1536x8960": 21.4329
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 15.911
+          }
+        },
+        "vulkan": {
+          "seconds": [136.69795, 137.19581, 137.16331],
+          "median_s": 137.16331,
+          "mp4_rmse_over_255_vs_cpu": 0.016856438,
+          "trace": {
+            "denoising_s": 60.592127,
+            "steps_s": [15.239258, 15.121432, 15.123738, 15.107698],
+            "vae_s": 71.569204,
+            "submissions": 2345,
+            "tiled_q4_k": 0,
+            "device_linear": 1864,
+            "device_attention": 480,
+            "conv_checks": 230,
+            "ms_per_group": {
+              "1536x1536 QKV": 42.5778,
+              "1536x1536": 14.3187,
+              "8960x1536": 82.4138,
+              "1536x8960": 75.4297
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 58.4106
+          }
+        },
+        "auto": {
+          "seconds": [71.65908, 71.79106, 71.67815],
+          "median_s": 71.67815,
+          "mp4_rmse_over_255_vs_cpu": 0.016856438,
+          "trace": {
+            "denoising_s": 60.645066,
+            "steps_s": [15.231819, 15.135036, 15.134154, 15.144056],
+            "vae_s": 5.435167,
+            "submissions": 2141,
+            "tiled_q4_k": 0,
+            "device_linear": 1660,
+            "device_attention": 480,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 42.6572,
+              "1536x1536": 14.3446,
+              "8960x1536": 82.3995,
+              "1536x8960": 75.427
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 58.4442
+          }
+        }
+      },
+      "steps_12": {
+        "cpu": {
+          "seconds": [149.74118],
+          "median_s": 149.74118,
+          "mp4_rmse_over_255_vs_cpu": 0.0
+        },
+        "auto": {
+          "seconds": [192.55566],
+          "median_s": 192.55566,
+          "mp4_rmse_over_255_vs_cpu": 0.023282327
+        }
+      }
+    },
+    "after": {
+      "binary_sha256": "4c74ad5f52247725dc541193c6b19b9dd1e01947da4046fbe8a9b14a643040ed",
+      "steps_4": {
+        "cpu": {
+          "seconds": [134.32069, 129.50448, 133.65309],
+          "median_s": 133.65309,
+          "mp4_rmse_over_255_vs_cpu": 0.0,
+          "trace": {
+            "denoising_s": 19.238557,
+            "steps_s": [4.756119, 4.847171, 4.83289, 4.802377],
+            "vae_s": 113.637966,
+            "submissions": 0,
+            "tiled_q4_k": 0,
+            "device_linear": 0,
+            "device_attention": 0,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 11.6957,
+              "1536x1536": 3.9276,
+              "8960x1536": 21.8772,
+              "1536x8960": 22.576
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 16.3036
+          }
+        },
+        "vulkan": {
+          "seconds": [109.34517, 108.93158, 109.04304],
+          "median_s": 109.04304,
+          "mp4_rmse_over_255_vs_cpu": 0.016538737,
+          "trace": {
+            "denoising_s": 6.717781,
+            "steps_s": [1.800173, 1.658098, 1.602747, 1.656763],
+            "vae_s": 94.876254,
+            "submissions": 2345,
+            "tiled_q4_k": 1448,
+            "device_linear": 1864,
+            "device_attention": 480,
+            "conv_checks": 230,
+            "ms_per_group": {
+              "1536x1536 QKV": 3.1755,
+              "1536x1536": 1.649,
+              "8960x1536": 3.3553,
+              "1536x8960": 4.1995
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 3.7625
+          },
+          "mp4_rmse_over_255_vs_before": 0.017145466
+        },
+        "auto": {
+          "seconds": [18.76987, 18.62222, 18.6504],
+          "median_s": 18.6504,
+          "mp4_rmse_over_255_vs_cpu": 0.014814599,
+          "trace": {
+            "denoising_s": 8.060159,
+            "steps_s": [3.168068, 1.632401, 1.641431, 1.618259],
+            "vae_s": 5.028742,
+            "submissions": 2141,
+            "tiled_q4_k": 1440,
+            "device_linear": 1660,
+            "device_attention": 480,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 4.1514,
+              "1536x1536": 2.1018,
+              "8960x1536": 5.1296,
+              "1536x8960": 6.0162
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 5.1846
+          },
+          "mp4_rmse_over_255_vs_before": 0.016660224
+        }
+      },
+      "steps_12": {
+        "cpu": {
+          "seconds": [167.4863],
+          "median_s": 167.4863,
+          "mp4_rmse_over_255_vs_cpu": 0.0
+        },
+        "auto": {
+          "seconds": [31.67561],
+          "median_s": 31.67561,
+          "mp4_rmse_over_255_vs_cpu": 0.023011014,
+          "mp4_rmse_over_255_vs_before": 0.016030827
+        }
+      }
+    }
+  },
+  "validation": {
+    "4/auto/cli": {
+      "count": 45,
+      "max_relative_rmse": 0.00018887091631924165,
+      "last_latent_relative_rmse": 0.0001423293907307167,
+      "min_cosine": 0.9999999821653868,
+      "decoded_rmse_over_2": 4.906514857524596e-05,
+      "mp4_rmse_over_255": 0.0168214619246616
+    },
+    "4/auto/cli-baseline": {
+      "count": 45,
+      "max_relative_rmse": 0.00014255836937562645,
+      "last_latent_relative_rmse": 0.00010769146733400625,
+      "min_cosine": 0.9999999898424856,
+      "decoded_rmse_over_2": 5.1095719295818035e-05,
+      "mp4_rmse_over_255": 0.016486893579570196
+    },
+    "4/auto/http": {
+      "count": 45,
+      "max_relative_rmse": 0.00018887091631924165,
+      "last_latent_relative_rmse": 0.0001423293907307167,
+      "min_cosine": 0.9999999821653868,
+      "decoded_rmse_over_2": 4.906514857524596e-05,
+      "mp4_rmse_over_255": 0.0168214619246616
+    },
+    "4/vulkan/cli": {
+      "count": 45,
+      "max_relative_rmse": 0.0002084969358776911,
+      "last_latent_relative_rmse": 0.00015668359555063465,
+      "min_cosine": 0.9999999782646233,
+      "decoded_rmse_over_2": 5.586435788172439e-05,
+      "mp4_rmse_over_255": 0.01654671747685276
+    },
+    "12/auto/cli": {
+      "count": 117,
+      "max_relative_rmse": 0.00018344900213853343,
+      "last_latent_relative_rmse": 0.00010463405383156213,
+      "min_cosine": 0.9999999832435714,
+      "decoded_rmse_over_2": 5.061997804137606e-05,
+      "mp4_rmse_over_255": 0.015862898206431157
+    }
+  },
+  "control_before_auto_4_steps_seconds": 98.11344,
+  "same_release_auto_4_steps_trace": {
+    "RUST_GPU_TILED=0": {
+      "denoising_s": 87.620489,
+      "steps_s": [21.553653, 21.149572, 21.884315, 23.03295],
+      "projection_seconds": 83.9091,
+      "tiled_q4_k": 0,
+      "rgb_sha256": "809ac92ce962a1f5b66d70a7175366cbf987f645edda0f47b2f5240e49eb9971"
+    },
+    "RUST_GPU_TILED=1": {
+      "denoising_s": 10.348752,
+      "steps_s": [4.523694, 1.966804, 1.928971, 1.929283],
+      "projection_seconds": 6.5654,
+      "tiled_q4_k": 1440,
+      "rgb_sha256": "1290dc9082dbc3cf670c211e0247201ce043532509d4d966bcd46d878dcef0cf"
+    },
+    "identical_counters_at_last_projection": {
+      "submissions": 2141,
+      "static_uploads": 410,
+      "static_upload_bytes": 3308422208,
+      "host_write_bytes": 3117293604,
+      "host_read_bytes": 1617887360,
+      "transfer_submissions": 0,
+      "live_allocation_bytes": 757853968,
+      "peak_allocation_bytes": 757853968
+    }
+  },
+  "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
+}

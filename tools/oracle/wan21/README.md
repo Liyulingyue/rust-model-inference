@@ -106,6 +106,23 @@ for ENTRY in cli http; do
 done
 ```
 
+## Q4_K tiled DiT projections
+
+Use the same-weight procedure above with `WAN_FORMAT=q4_k` and `--width 96 --height 64 --frames 9` for the source noise and reference stages. Match the dimensions in the CLI and HTTP requests. Use a fresh directory for each of 4 and 12 UniPC steps. The 96×64 clip has 72 patch tokens. The default 16×16 fixture has two tokens and exercises the small-batch path.
+
+With `RMI_COMPUTE_TRACE=1`, count `compute shader=q4_k_weight_only_tiled` lines. The four-step clip uses 1,440 tiled projection groups in Auto, including the three-way QKV groups. Strict Vulkan also offloads the eight output projections for a total of 1,448. Short batches, time embeddings, the text encoder and cached cross-attention K/V use their previous kernels. The tiled kernel keeps F32 activations and accumulates F32 dot products in a different order. Use the same tolerances as above.
+
+For [wall times](../../../docs/develop/WAN21.md), build with `cargo build --locked --release --features vulkan --bin rust-model-inference`. Use one traced warmup per backend, then unset `RMI_COMPUTE_TRACE`, `RMI_GPU_VERIFY_TRACE` and `RMI_PARITY_TRACE`. Run the release CLI in fresh processes with identical noise, rotating the three backends for three rounds. Keep the 12-step CPU and Auto check separate.
+
+For the [same-build comparison](q4_k_tiled.json), repeat the four-step Auto trace in separate processes with `RUST_GPU_TILED=0` and `RUST_GPU_TILED=1`. Timestamp stderr lines with a monotonic clock. Measure from the first `scope=host_linear` line with `shape=1536x64` to the last `scope=host_linear backend=` line. Compare the final `device_cumulative` counters and the decoded frames with the corresponding baseline and default runs.
+
+Run the device tail and grouped projection test with a configured Vulkan device and the default tiling setting.
+
+```sh
+cargo test --locked --profile release-fast --features vulkan --lib \
+  batched_linear_device_review_tiled_weight_only_q4_k -- --ignored --test-threads=1
+```
+
 ## Asset-backed tests
 
 ```sh

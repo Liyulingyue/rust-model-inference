@@ -200,7 +200,7 @@ AuK Base/Flash 的 F16/Q8_0 投影与原生 Qwen 文本入口见 [AuK 实机记�
 
 ## 架构注册表
 
-`wan21` 由 `src/models/diffusion/wan21/` 实现，通过公共文生视频入口分发。[契约与用法](../usage/wan21.md)
+`wan21` 由 `src/models/diffusion/wan21/` 实现，通过公共文生视频入口分发。Vulkan 的 Q4_K 去噪投影在每批至少 16 个 token 时可复用分块解码的权重，激活保留 F32。[契约与用法](../usage/wan21.md) · [后端性能与测量范围](WAN21.md)
 
 `paddleocr_vl` 由 `src/models/paddleocr_vl/` 实现，使用独立的单图元素识别入口。服务端路由见 [PaddleOCR-VL-1.8 用法](../usage/paddleocr-vl.md)。
 
