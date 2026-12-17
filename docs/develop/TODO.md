@@ -35,6 +35,23 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **要做什么**：① 给 pairs 一条逐位路径（不用 native FMA，按标量顺序累加）——
       慢一点但守住口径；② 或者在设备路径的精度声明里把 pairs 单列成「容差验收」，
       并写清哪些模型走 pairs。详见 TODO-114。
+- [ ] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
+      CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）**先**把
+      logits 除以温度，第 4 步的 top_p nucleus 因此是对**已加温**的分布做 softmax；
+      设备侧 `shaders/glsl/sample_pick.comp` 是 `locate(pc.top_p, 1.0, true)` ⇒
+      **用未加温的分布**算 nucleus。
+      ⇒ **top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同** ⇒ 同一模型
+      在 `--compute vulkan` 与 `--compute cpu` 下**可能输出不同文本**。例：
+      logits = [10, 9.5, 9.4]、temperature = 0.1、top_p = 0.8 ⇒ CPU 的 nucleus 是
+      **2** 个，设备的是 **3** 个。
+      **为什么没被发现**：设备采样的测试**全部用 `temperature = 1.0`** ⇒ 两个口径在
+      temperature = 1 时**恰好等价** ⇒ 测试绕开了差异（与「夹具的零值把 bug 藏住」
+      同族）。
+      **好消息**：随机数由 host 提供（push constant 的 `pc.draw`）⇒ RNG 仍在 host ⇒
+      两侧可以共用同一个 draw ⇒ 这条差异**可修**。
+      **要做什么**：① 把设备侧的 top_p 改成与 CPU 同口径（用加温后的权重）；② 或者
+      在测试里加一个 `temperature ≠ 1` 的 top_p 用例，把口径钉住。
+      **触发时机**：part 8 把设备采样接进模型会话之前。详见 TODO-117。
 - [ ] **绑权重时只校验「format + mode 的组合」，不校验「数据布局」** ——
       #403 新增的 `Qwen3Ops::bind_weight_ranges_mode` 用 `GpuMatmulSpec::validate()`
       放行 format+mode 的组合，但 `allocate_bindings_ranges` **从不按 mode 重排数据**
@@ -485,6 +502,39 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
+- [ ] **pipeline 编号没有单一来源：撞号是静默的** ——
+      `src/vulkan/ops.rs` 里 pipeline 的编号是 `const XXX: usize = N`，而 shader 表是
+      同一文件里一张**按顺序排的数组** ⇒ **编号就是表里的下标**，两张表必须**手工同步**。
+      #404 用**相对**写法（`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`），
+      #405 用**硬编码**（`GATED_CACHED_ATTENTION = 100` …）⇒ 两种风格混用。
+      这次合并 #404 + #405 **恰好没撞**：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
+      #404 的相对编号自动变成 106、107… ⇒ 已逐条核对：111 项的 shader 表与 107 个
+      pipeline 常量**一一对应，0..110 无重复**。
+      ⇒ 但**机制上没有任何东西保证**：下一个分支新增算子时占了别人的号，或把新项
+      插进表中段 ⇒ **撞号不会编译失败**，只会让某个算子**用错 shader**。
+      现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，
+      不查编号与表的一致性。
+      **要做什么**：把编号与 shader 表**绑在一起**（一个宏/一张表同时生成），或加一条
+      测试核对「常量的值 == 它在表里的下标」且「没有两个常量同号」。详见 TODO-118。
+- [ ] **#405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里** ——
+      #405 把 `src/vulkan/ops/cached_attention.rs` 重构了（`CachedAttention` 拆成
+      `CachedAttentionShape` + `CachedAttentionRegions`，dispatch 抽到
+      `Qwen3Ops::record_cached_attention`），而 **Aion 是这个文件唯一的生产消费者**
+      （`src/models/aion/model.rs` 两处 `CachedAttention::new`）⇒ **改的就是 Aion 的
+      设备注意力路径**。
+      等价性本次已逐条核对：shader 逐字未动、前 16 个 push 值逐字未变、8 条入参校验逐字
+      未变、arena 布局逐字等价；唯一差异是 append dispatch 的 y 维从 `max_rows` 改成
+      `rows`（shader 里 `if (group >= pc.rows) return;` ⇒ 多出来的组本来就不做事 ⇒
+      数值不变，decode 时少调度一批空组）⇒ **Aion 的输出应逐位不变**。
+      **缺口**：覆盖它的测试
+      `models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps`
+      是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**（CI 那档 Vulkan job 是
+      **点名式**地跑 ignored 测试，点了 37 条，**没有它**；"Full unit suite" 不带
+      `--ignored`；aarch64 档只跑 aarch64-only 模块）⇒ **改过的路径在 CI 里没有回归网**。
+      **实测**：该测试在**真 GPU**（NVIDIA GB10）上通过 ✓；**Lavapipe 上未验**。
+      **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
+      `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
+      详见 TODO-124。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -4971,4 +5021,121 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 **要做什么**：把两个 sentinel 的含义在 include 的注释里写全（含「谁负责设这两个
 值」）；或者用两个独立的 `uint` 标志位代替 sentinel —— 多花 4 字节 push constant，
 但语义自明，也不再靠「保留值」表达意图。
+### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
 
+**现状**（2026-12-16 审阅 #405 时查证）：
+
+- CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）：
+  第 2 步**先**做 `logits *= 1.0 / temperature`，第 4 步的 top_p nucleus 因此是对
+  **已加温**的 logits 做 softmax 得到的；
+- 设备侧 `shaders/glsl/sample_pick.comp`：
+  `if (pc.top_p < 1.0) locate(pc.top_p, 1.0, true);` —— `locate` 的权重是
+  `exp((score - peak) / temperature)`，这里传的是 **1.0** ⇒ nucleus 用的是
+  **未加温**的分布。
+
+⇒ **两边口径不同**。top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同：
+
+| logits | temperature | top_p | CPU 的 nucleus | 设备的 nucleus |
+|---|---|---|---|---|
+| [10, 9.5, 9.4] | 0.1 | 0.8 | **2** 个 | **3** 个 |
+
+⇒ 后果：**同一个模型在 `--compute vulkan` 与 `--compute cpu` 下可能输出不同文本**。
+仓库对设备路径的验收惯例是「与 CPU 一致」，这条属于该口径的偏离。
+
+**为什么没被发现**：设备采样的测试（`device_sampling_handles_tail_tokens_and_repetition`）
+**所有 top_p 用例的 `temperature` 都是 1.0** ⇒ 两个口径在 temperature = 1 时
+**恰好等价** ⇒ 测试恰好绕开了差异。（与 #401 的「夹具的零值把 bug 藏住」同族：
+夹具把差异所在的那一维固定住了。）
+
+**可修**：随机数由 host 提供 —— push constant 的 `pc.draw` 就是那个随机数 ⇒ RNG 仍在
+host ⇒ 设备与 CPU 可以共用同一个 draw ⇒ 只要把设备侧的 top_p 权重改成加温后的，
+两侧就能对齐。
+
+**要做什么**（二选一）：
+1. 把设备侧的 top_p 改成与 CPU 同口径（用 temperature 加权后的累积分布），并加一个
+   `temperature ≠ 1` 的 top_p 用例把口径钉住；
+2. 或者明确声明「设备采样的 top_p 口径与 CPU 不同」并写清后果 —— 但那会破坏
+   「设备与 CPU 同结果」这条验收惯例，不推荐。
+
+**触发时机**：part 8 把设备采样接进模型会话之前。
+
+### TODO-118: pipeline 编号没有单一来源 —— 撞号是静默的
+
+**现状**（2026-12-16 审阅 #405 时查证）：`src/vulkan/ops.rs` 里 pipeline 的编号是
+`const XXX: usize = N`，而 shader 表是同一文件里一张**按顺序排的数组** ⇒ **编号就是
+表里的下标**，两张表必须**手工同步**。
+
+两个分支的写法还**不一致**：
+
+- **#404** 用**相对**表达式：`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`、
+  `PACK_EXPERT_PAIRS = SIGMOID_MOE_ROUTE + 1`…（在 #404 的分支上
+  `ATTENTION_ONLINE_MULTI = 99` ⇒ 100、101…）；
+- **#405** 用**硬编码**：`EMBEDDING_ROPE = 99`、`GATED_CACHED_ATTENTION = 100`、
+  `SAMPLE_CANDIDATES = 101`、`SAMPLE_MERGE = 102`、`SAMPLE_PICK = 103`、
+  `GATED_SHORT_ATTENTION = 104`、`ATTENTION_ONLINE_MULTI = 105`。
+
+**这次合并没有撞号**（2026-12-16 实测）：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
+#404 的相对编号自动变成 106、107… ⇒ 合并结果的 **111 项 shader 表**与 **107 个
+pipeline 常量**一一对应，`0..110` 无重复，表里的顺序与常量值一致 ⇒ **合并结果是自洽的**。
+
+⇒ 但**机制上没有任何东西保证**：撞号**不会编译失败**，只会让某个算子**用错 shader**
+（编号是下标，错了不报错）或者越界 panic。
+现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，**不查**编号
+与表的一致性 ⇒ 这类错误不会被任何测试抓到。
+
+**要做什么**（二选一）：
+1. 把编号与 shader 表**绑在一起**：用一张表（或一个宏）同时生成常量与表项，让
+   「新增一个算子」只有**一个**改动点；
+2. 或者加一条测试：核对「每个 pipeline 常量的值 == 它在 shader 表里的下标」，且
+   「没有两个常量取同一个值」；并约定新算子**一律追加到表尾**（用 `PREV + 1` 派生），
+   不许插段。
+
+**触发时机**：part 8（最后一个算子层）之前 —— 那一层还会再加算子。
+
+### TODO-124: #405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里
+
+**现状**（2026-12-16 审阅 #405 时查证）：#405 把 `src/vulkan/ops/cached_attention.rs`
+重构了 —— `CachedAttention` 拆成 `CachedAttentionShape` + `CachedAttentionRegions`，
+dispatch 抽到 `Qwen3Ops::record_cached_attention`。
+**Aion 是这个文件唯一的生产消费者**（`src/models/aion/model.rs` 两处
+`CachedAttention::new`）⇒ **#405 改的就是 Aion 的设备注意力路径**（gated 那套 Aion 用不到：
+它的 cache 是 `gate=None`，不进 gated 分支）。
+
+**等价性已逐条核对**（本次审阅）：
+
+- `shaders/glsl/cached_attention.comp` 的 diff **为空**，`.spv` 也没换；
+- 前 **16 个 push 值逐字未变**（`scale` / `append` 的语义相同）；
+- **8 条入参校验逐字未变**（`rows > max_rows`、`position > capacity - rows`、
+  `q.len() % width`、`output.len() != q.len()`、`k/v.len()` 那组全在）；
+- **arena 布局（cursor 分配）逐字等价**；
+- 唯一差异：append dispatch 的 y 维从 `max_rows` 改成 `rows`
+  ⇒ shader 里 `if (group >= pc.rows) return;` ⇒ 多出来的组本来就不做事
+  ⇒ **数值不变**，decode 时反而少调度一批空组（方向是正的，但量级很小：那几个组只做
+  「读 push + 一次判断 + 退出」）。
+
+⇒ **Aion 的输出应逐位不变。**
+
+**缺口**：覆盖这条路径的测试
+`models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps`
+是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**：
+
+- CI 的 Vulkan 那档 job 是**点名式**地跑 ignored 测试（点名了 37 条），
+  **没有这一条**；
+- "Full unit suite" 不带 `--ignored` ⇒ ignored 的都不跑；
+- aarch64 档只跑 aarch64-only 的模块。
+
+⇒ **#405 改过的 Aion 设备路径，在 CI 里是裸奔的。**（这是既有缺口 —— 这条测试以前也
+不跑 —— 但 #405 恰好重写了它覆盖的代码，缺口现在更值钱。）
+
+**实测**：该测试在**真 GPU**（NVIDIA GB10）上**通过** ✓（rows ∈ {5,1,4,5,3,5,5}、
+F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / dim 128）；
+**Lavapipe 上未验**。
+
+**要做什么**：
+① 把这条测试加进 CI 的 Lavapipe job（形状很小，软件 ICD 大概率能跑）；
+② 或者改成「没有 Vulkan 设备就 skip」而不是 `ignore`（仓库里的写法是
+`eprintln!("no vulkan context; skip"); return;`，见 `operator_pipelines_are_shared`）；
+③ 顺带清一遍：那档 job 点了 37 条 ignored 测试，还有哪些
+`requires a Vulkan device` 的没被点到 —— 同一类缺口。
+
+**触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。

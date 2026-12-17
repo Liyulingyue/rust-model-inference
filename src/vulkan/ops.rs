@@ -9,9 +9,13 @@ pub(crate) mod qwen4_gdn;
 pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
 mod trellis;
+
+mod embedding;
+mod sampling;
 pub(crate) use cached_attention::CachedAttention;
 pub(crate) use expert_window::ExpertWindow;
 pub(crate) use external_kv::ExternalKv;
+pub(crate) use sampling::{DeviceSampling, RepetitionUpdate, SamplingRegions};
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::models::qwen3::trunk::Qwen3Config;
@@ -122,6 +126,14 @@ const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.
 const WEIGHT_ONLY_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/weight_only_matmul.spv");
 const EXTENDED_WEIGHT_ONLY_MATMUL_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/weight_only_matmul_extended.spv");
+const EMBEDDING_ROPE_SHADER: &[u8] = include_bytes!("../../shaders/bin/embedding_rope.spv");
+const GATED_CACHED_ATTENTION_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/gated_cached_attention.spv");
+const SAMPLE_CANDIDATES_SHADER: &[u8] = include_bytes!("../../shaders/bin/sample_candidates.spv");
+const SAMPLE_MERGE_SHADER: &[u8] = include_bytes!("../../shaders/bin/sample_merge.spv");
+const SAMPLE_PICK_SHADER: &[u8] = include_bytes!("../../shaders/bin/sample_pick.spv");
+const GATED_SHORT_ATTENTION_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/gated_short_attention.spv");
 const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
 const SIGMOID_MOE_ROUTE_SHADER: &[u8] = include_bytes!("../../shaders/bin/sigmoid_moe_route.spv");
 const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_expert_pairs.spv");
@@ -437,7 +449,13 @@ const Q4_0_FOLDED_MATMUL: usize = 97;
 /// The unfused Q4_0 accumulate. It is appended to the operator table, so it
 /// takes the next index.
 const Q4_0_MATMUL_TILED_ADD: usize = 98;
-const ATTENTION_ONLINE_MULTI: usize = 99;
+const EMBEDDING_ROPE: usize = 99;
+const GATED_CACHED_ATTENTION: usize = 100;
+const SAMPLE_CANDIDATES: usize = 101;
+const SAMPLE_MERGE: usize = 102;
+const SAMPLE_PICK: usize = 103;
+const GATED_SHORT_ATTENTION: usize = 104;
+const ATTENTION_ONLINE_MULTI: usize = 105;
 
 const SIGMOID_MOE_ROUTE: usize = ATTENTION_ONLINE_MULTI + 1;
 const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
@@ -730,6 +748,12 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "qwen35_attention_online",
     "q4_0_folded_matmul",
     "q4_0_matmul_tiled_dp4a_add",
+    "embedding_rope",
+    "gated_cached_attention",
+    "sample_candidates",
+    "sample_merge",
+    "sample_pick",
+    "gated_short_attention",
     "attention_online_multi",
     "sigmoid_moe_route",
     "pack_expert_pairs",
@@ -961,6 +985,12 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
     Q4_0_MATMUL_TILED_ADD_SHADER,
+    EMBEDDING_ROPE_SHADER,
+    GATED_CACHED_ATTENTION_SHADER,
+    SAMPLE_CANDIDATES_SHADER,
+    SAMPLE_MERGE_SHADER,
+    SAMPLE_PICK_SHADER,
+    GATED_SHORT_ATTENTION_SHADER,
     ATTENTION_ONLINE_MULTI_SHADER,
     SIGMOID_MOE_ROUTE_SHADER,
     PACK_EXPERT_PAIRS_SHADER,
@@ -1216,6 +1246,20 @@ impl GpuMatmulSpec {
 }
 
 impl GpuWeightFormat {
+    // GGUF layouts that share a block size need an additional code tag
+    // in both weight-only matmuls and embedding gathers.
+    fn packed_tag(self) -> u32 {
+        match self {
+            GpuWeightFormat::IQ3_S => 1,
+            GpuWeightFormat::Q1_0 => 2,
+            GpuWeightFormat::NVFP4 => 3,
+            GpuWeightFormat::MlxAffine4 => 4,
+            GpuWeightFormat::MlxAffine8 => 5,
+            GpuWeightFormat::IQ4_NL => 6,
+            _ => 0,
+        }
+    }
+
     fn supports_prepared(self) -> bool {
         // Every format now has either a prepared shader or a weight-only
         // decoder; prepared mode is still gated per format in `validate`.
@@ -7923,6 +7967,33 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    pub(crate) fn record_rope_neox_rows(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        q_heads: usize,
+        k_heads: usize,
+        head_dim: usize,
+        rope: ArenaRegion,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_qk_norm_rope_rows(
+            commands,
+            self.arena_bindings,
+            q,
+            k,
+            q_heads,
+            k_heads,
+            head_dim,
+            rope,
+            0.0,
+            false,
+            false,
+            rows,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_qk_norm_rope_layout_rows(
         &self,
@@ -11377,15 +11448,7 @@ fn matmul_rows_push(
         // because Q1_0 (128/18 B) and NVFP4 (64/36 B) break the size-based
         // width heuristic.
         push[1] = block_bytes as u32;
-        push[16] = match format {
-            GpuWeightFormat::IQ3_S => 1,
-            GpuWeightFormat::Q1_0 => 2,
-            GpuWeightFormat::NVFP4 => 3,
-            GpuWeightFormat::MlxAffine4 => 4,
-            GpuWeightFormat::MlxAffine8 => 5,
-            GpuWeightFormat::IQ4_NL => 6,
-            _ => 0,
-        };
+        push[16] = format.packed_tag();
         push[17] = block_elements as u32;
         max_output_rows
     } else if bindings.weight_mode.folded_q4() {
@@ -15442,6 +15505,24 @@ mod tests {
                 ATTENTION_ONLINE,
                 "attention_online",
                 ATTENTION_ONLINE_SHADER,
+            ),
+            (EMBEDDING_ROPE, "embedding_rope", EMBEDDING_ROPE_SHADER),
+            (
+                GATED_CACHED_ATTENTION,
+                "gated_cached_attention",
+                GATED_CACHED_ATTENTION_SHADER,
+            ),
+            (
+                SAMPLE_CANDIDATES,
+                "sample_candidates",
+                SAMPLE_CANDIDATES_SHADER,
+            ),
+            (SAMPLE_MERGE, "sample_merge", SAMPLE_MERGE_SHADER),
+            (SAMPLE_PICK, "sample_pick", SAMPLE_PICK_SHADER),
+            (
+                GATED_SHORT_ATTENTION,
+                "gated_short_attention",
+                GATED_SHORT_ATTENTION_SHADER,
             ),
             (
                 ATTENTION_ONLINE_MULTI,
