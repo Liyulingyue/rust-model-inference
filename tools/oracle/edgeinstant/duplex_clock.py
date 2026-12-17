@@ -51,7 +51,7 @@ def replay(proc, pcm, count):
     job = created["response_id"]
     # Start both simulated devices on the first PCM. Never report an ACK
     # until the full 80 ms of that particular frame has actually elapsed.
-    arrival, capture, latency = [], [], []
+    arrival, capture, latency, playing = [], [], [], []
     acked = last_state = 0
     playback_end = stalls = 0.
     next_input = next_ack = float("inf")
@@ -70,7 +70,11 @@ def replay(proc, pcm, count):
             offset = len(capture) * 5120
             data = pcm[offset:offset+5120].ljust(5120, b"\0")
             capture.append(now)
-            send("input_audio_buffer.append", audio=base64.b64encode(data).decode(), playing=True)
+            # An open response can run out of playable samples. Record the
+            # actual playback state at capture, including any underruns.
+            playing.append(now < playback_end)
+            send("input_audio_buffer.append", audio=base64.b64encode(data).decode(),
+                 playing=playing[-1])
             next_input += .16
         try:
             t, msg = get(max(0., min(1., min(next_input, next_ack) - time.monotonic())))
@@ -78,8 +82,9 @@ def replay(proc, pcm, count):
             continue
         kind = msg["type"]
         if kind == "input_audio_buffer.state":
-            assert msg["playing"] and msg["frame"] - last_state == msg["covered_frames"] > 0
+            assert msg["frame"] - last_state == msg["covered_frames"] > 0
             last_state = msg["frame"]
+            assert msg["playing"] == playing[last_state - 1]
             latency.append(t - capture[last_state - 1])
             continue
         assert msg.get("response_id") == job, msg
@@ -108,7 +113,7 @@ def replay(proc, pcm, count):
     return dict(first_pcm_s=arrival[0]-start, pcm_s=.08*len(arrival),
                 pcm_frames=len(arrival), max_gap_s=max(gaps, default=0),
                 max_capture_lateness_s=max(skew),
-                playback_stall_s=stalls, input_frames=len(capture),
+                playback_stall_s=stalls, input_frames=len(capture), playing_frames=sum(playing),
                 state_events=len(latency), merged_frames=len(capture)-len(latency),
                 median_state_s=statistics.median(latency), max_state_s=max(latency))
 
