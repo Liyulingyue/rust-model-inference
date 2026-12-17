@@ -588,6 +588,27 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
       `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
       详见 TODO-124。
+- [ ] **模板档的请求体上限回落到 Axum 默认 2 MiB** ——
+      `src/app/server/api.rs` 的 `text_backend_routes` 对**模板 arch** 走 `text_routes()`，
+      而那条分支**没有** `.layer(DefaultBodyLimit::max(32 * 1024 * 1024))` ⇒ **Axum 默认 2 MiB**；
+      旧的 `routes()` 给所有文本请求 32 MiB（注释里写过为什么：base64 图片会膨胀 ~33%）。
+      代码里留了 TODO 注释（"Decide on a shared text request body limit"）⇒ 按仓库惯例要记进本文件。
+      **为什么要紧**：模板模型的 prompt 可能比旧的 chat 更长（工具定义、system turn、思维链
+      都在 prompt 里）⇒ 2 MiB 会在进 handler 之前就 413 ⇒ 客户端看到的是「请求体过大」，
+      而不是模型侧的报错。
+      **要做什么**：① 决定模板档的上限；② 或把 body limit 收成一个常量、两条路径共用；
+      ③ 决定后删掉代码里的 TODO 注释。详见 TODO-125。
+- [ ] **`SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同，没有断言钉住** ——
+      `top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），注释写「None uses the
+      runtime's default」；`TextRuntime::default_top_p()` 的默认也是 `None`。
+      **今天没有既有 runtime 读这个字段**（arktts / yue2 / tessera / flung 那些 `top_p` 是各自
+      sampler 的同名字段）⇒ 当前无行为变化。
+      **隐患**：`None` 现在有两个解释 —— HTTP 侧 `parse_request` 用 `default_top_p.is_some()`
+      决定要不要收 `top_p` ⇒ `None` = **不收**；CLI 侧直接透传 ⇒ `None` = **交给 runtime 决定**。
+      ⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」，**HTTP 的默认采样就会
+      静默改变**（CLI 变、HTTP 不变 ⇒ 两条入口输出不同）。
+      **要做什么**：把 `None` 的含义写死并让 `default_top_p()` 与之一致，或把「runtime 的默认
+      top_p」收在一个来源；再补一条单测钉住。详见 TODO-126。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -5192,3 +5213,57 @@ F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / d
 `requires a Vulkan device` 的没被点到 —— 同一类缺口。
 
 **触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
+
+### TODO-125: 模板档的请求体上限回落到 Axum 默认 2 MiB
+
+**现状**（2026-12-16 审阅 #406 时查证）：`src/app/server/api.rs` 的 `text_backend_routes`
+对**模板 arch** 返回 `text_routes()`，而那条分支**没有**
+`.layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))` ⇒ **Axum 默认 2 MiB**。
+旧的 `routes()` 给所有文本请求 32 MiB（那里的注释写过为什么：带图的请求是 base64，
+会膨胀 ~33%，4 MiB 会在进 handler 之前就把 ~3 MB 的 PNG 挡掉）。
+
+代码里留了 TODO 注释（"Decide on a shared text request body limit. Keep Axum's default
+2 MiB while this is discussed alongside the legacy 32 MiB media limit."）⇒ 按仓库惯例，
+这个未决问题要记进本文件。
+
+**为什么要紧**：模板模型的 prompt 可能比旧的 chat 更长 —— 工具定义、system turn、
+思维链前缀都在 prompt 里 ⇒ 2 MiB 会在进 handler 之前就 413 ⇒ 客户端看到的是
+「请求体过大」，而不是模型侧的报错（排障方向会被带偏）。
+
+**要做什么**：
+① 决定模板档的上限（沿用 32 MiB？还是给模板档一个单独的值）；
+② 或者把 body limit 收成一个常量、两条路径共用；
+③ 决定后删掉代码里的 TODO 注释（本条目结案）。
+
+**触发时机**：part 7/8 接真模型之前 —— 那时才知道真实的 prompt 大小。
+
+### TODO-126: `SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同
+
+**现状**（2026-12-16 审阅 #406 时查证）：`src/ops/generation_runtime.rs` 的
+`SamplingParams.top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），
+注释写「`None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.」；
+同时 `TextRuntime::default_top_p()` 的默认也是 `None`。
+
+**今天没有既有 runtime 读这个字段**（核过所有读取点：`arktts` / `yue2` / `tessera` / `flung`
+那些 `top_p` 是各自 sampler 的**同名字段**，不是这个类型）⇒ **当前无行为变化**，
+HTTP 侧既有模型拿到的仍是 `Temperature` 档、`top_p` 恒 `None`。
+
+**隐患**：`None` 现在有两个解释：
+
+- **HTTP 侧**：`parse_request` 用 `t.default_top_p.is_some()` 决定要不要收 `top_p`
+  ⇒ `None` = **不收**（warn-ignored）；
+- **CLI 侧**：`request.sampling.top_p = options.top_p.map(f64::from)`
+  ⇒ `None` = **交给 runtime 自己决定**。
+
+⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」（`general.sampling.top_p`
+这类字段仓库里已有），**HTTP 的默认采样就会静默改变** —— 而 CLI 会变、HTTP 不变
+⇒ **两条入口输出不同**，且没有任何断言会响。
+
+**要做什么**：
+① 把 `None` 的含义写死（建议「不做 nucleus 过滤」，与旧默认 1.0 等价），并让
+`default_top_p()` 与之一致；② 或者反过来：把「runtime 的默认 top_p」收在
+`default_top_p()` 这一个来源里，HTTP 侧不要再单独判 `is_some()`；
+③ 补一条单测钉住「`default_top_p() == None` ⇒ HTTP 不接受 `top_p`，CLI 的 `None`
+等价于 1.0（不过滤）」。
+
+**触发时机**：下一个 runtime 要支持 per-request `top_p` 之前（也就是 part 7/8）。
