@@ -238,7 +238,7 @@ def main():
     p.add_argument("--kv-cache", choices=["f16", "f32"], default="f16")
     p.add_argument("--port", type=int, default=19676)
     p.add_argument("--trace", action="store_true")
-    p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio"])
+    p.add_argument("--only", choices=["cli", "ws", "http", "media", "stdio", "paced"])
     p.add_argument("--fixtures", type=Path)
     args = p.parse_args()
     if args.only in ("media", "stdio", "paced") and not args.fixtures:

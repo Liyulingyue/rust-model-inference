@@ -121,7 +121,7 @@ impl Voice {
         let mut model = HybridTextModel::from_source(self.opts.source.as_ref())?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
         plan.inject(&self.opts, &audio, &mut embeddings, true)?;
-        let mut session = HybridSession::new_with_kv(
+        let mut session = HybridSession::new_for_features(
             &mut model,
             plan.ids.len() + ids.len(),
             self.opts.prefill_batch_size,

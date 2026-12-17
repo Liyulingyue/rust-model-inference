@@ -94,7 +94,7 @@ impl Detector {
         now: Reading,
         reply: bool,
         played: bool,
-    ) -> (Option<bool>, Option<Trigger>) {
+    ) -> (Option<(bool, usize)>, Option<Trigger>) {
         if now.speaking() {
             // Keep the full interval since the previous observation when a
             // busy monitor consumed several microphone frames at once.
@@ -107,7 +107,7 @@ impl Detector {
         };
         let edge = if prev.speaking() == now.speaking() && now.speaking() != self.open {
             self.open = !self.open;
-            Some(self.open)
+            Some((self.open, prev.frame))
         } else {
             None
         };
@@ -155,18 +155,22 @@ pub(crate) struct MicrophoneFrame {
 }
 
 impl Voice {
+    pub(super) fn prefix_model(&self, depth: usize) -> Result<HybridTextModel<'_>> {
+        let mut trunk = super::thinker(self.opts.source.as_ref())?;
+        trunk.config.n_layer = depth;
+        trunk.config.is_recurrent.truncate(depth);
+        trunk.layers.truncate(depth);
+        Ok(HybridTextModel::Qwen35(trunk))
+    }
+
     /// Run on one worker. Each read samples playback at microphone capture time.
     pub(crate) fn monitor(
         &self,
         mut read: impl FnMut() -> Option<Vec<MicrophoneFrame>>,
         mut emit: impl FnMut(Reading) -> bool,
     ) -> Result<()> {
-        let mut trunk = super::thinker(self.opts.source.as_ref())?;
-        trunk.config.n_layer = DEPTH;
-        trunk.config.is_recurrent.truncate(DEPTH);
-        trunk.layers.truncate(DEPTH);
-        let mut model = HybridTextModel::Qwen35(trunk);
-        let mut session = HybridSession::new_with_kv(
+        let mut model = self.prefix_model(DEPTH)?;
+        let mut session = HybridSession::new_for_features(
             &mut model,
             52,
             52,
@@ -254,10 +258,12 @@ impl Voice {
         let inputs = self.conversation(&turn.history, turn.limit)?;
         let plan = media::Plan::new(&self.opts, &inputs, &turn.audio)?;
         let clip = plan.last_clip().ok_or("Expected a microphone turn")?;
-        let mut model = HybridTextModel::from_source(self.opts.source.as_ref())?;
+        // The final tap is the input of the zero-based layer 12.
+        // Layers 13..24 cannot contribute to a turn decision.
+        let mut model = self.prefix_model(13)?;
         let mut embeddings = model.trunk().embed_tokens(&plan.ids)?;
         plan.inject(&self.opts, &turn.audio, &mut embeddings, true)?;
-        let mut session = HybridSession::new_with_kv(
+        let mut session = HybridSession::new_for_features(
             &mut model,
             plan.ids.len(),
             self.opts.prefill_batch_size,
@@ -349,9 +355,9 @@ mod detector_tests {
         assert_eq!(read(0, 0), (None, None));
         assert_eq!(read(1, 0), (None, None));
         read(2, 1);
-        assert_eq!(read(3, 1), (Some(true), None));
+        assert_eq!(read(3, 1), (Some((true, 2)), None));
         assert_eq!(read(4, 2), (None, None));
-        assert_eq!(read(5, 0), (Some(false), Some(Trigger::Endpoint)));
+        assert_eq!(read(5, 0), (Some((false, 4)), Some(Trigger::Endpoint)));
         assert_eq!(read(6, 0), (None, None));
         assert_eq!(read(8, 0), (None, Some(Trigger::Endpoint)));
     }
@@ -370,6 +376,10 @@ mod detector_tests {
         d.observe(reading(180, 0), false, false);
         d.observe(reading(190, 1), false, false);
         assert_eq!(d.retain_from(190), 179);
+        assert_eq!(
+            d.observe(reading(201, 1), false, false).0,
+            Some((true, 190))
+        );
     }
     #[test]
     fn playback_changes_both_trigger_and_decision() {

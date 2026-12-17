@@ -143,12 +143,8 @@ fn acoustic_window_and_turn_against_reference() {
                     .into(),
             )
             .unwrap();
-            let mut trunk = super::thinker(voice.opts.source.as_ref()).unwrap();
-            trunk.config.n_layer = 8;
-            trunk.config.is_recurrent.truncate(8);
-            trunk.layers.truncate(8);
-            let mut model = crate::models::hybrid::HybridTextModel::Qwen35(trunk);
-            let mut session = crate::models::qwen35::trunk::HybridSession::new_with_kv(
+            let mut model = voice.prefix_model(8).unwrap();
+            let mut session = crate::models::qwen35::trunk::HybridSession::new_for_features(
                 &mut model,
                 52,
                 52,

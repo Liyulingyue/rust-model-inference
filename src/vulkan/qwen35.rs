@@ -991,7 +991,7 @@ pub(crate) struct Qwen35VulkanSession {
     /// The draft head's weights, when the checkpoint has a head.
     mtp: Option<MtpBindings>,
     output_norm: OperatorBindings,
-    output: Projection,
+    output: Option<Projection>,
     layout: Qwen35ArenaLayout,
     hadamard: Option<(usize, ArenaRegion)>,
     config: Qwen35Config,
@@ -1080,6 +1080,7 @@ impl Qwen35VulkanSession {
             row_logits,
             recurrent_capture,
             false,
+            false,
         )
     }
 
@@ -1093,6 +1094,7 @@ impl Qwen35VulkanSession {
         row_logits: usize,
         recurrent_capture: bool,
         half_kv: bool,
+        features_only: bool,
     ) -> Result<Option<Self>, VulkanError> {
         let plan = routing
             .as_ref()
@@ -1457,12 +1459,16 @@ impl Qwen35VulkanSession {
 
         let output_norm_buffer = buffers.upload_f32(&model.output_norm)?;
         let output_norm = ops.bind_buffers(&[output_norm_buffer])?;
-        let output = bind_weight(
-            &mut ops,
-            &mut buffers,
-            &model.output_weight,
-            "Qwen3.5 output",
-        )?;
+        let output = if features_only {
+            None
+        } else {
+            Some(bind_weight(
+                &mut ops,
+                &mut buffers,
+                &model.output_weight,
+                "Qwen3.5 output",
+            )?)
+        };
         // The draft head, when the checkpoint has one. It is a dense block
         // of its own with a KV cache of its own. A head whose weights the
         // device cannot hold stays on the CPU: the target still runs here.
@@ -1523,7 +1529,7 @@ impl Qwen35VulkanSession {
             fail_after_row: None,
             commit_state: TokenCommitState::new(0, capacity),
             rope: vec![0.0; qwen35_product("mRoPE rows", &[rope_dim, max_rows])?],
-            logits: vec![0.0; vocab],
+            logits: vec![0.0; if features_only { 0 } else { vocab }],
             collect_normed: false,
             collect_logits: false,
             collect_capture: false,
@@ -2686,55 +2692,58 @@ impl Qwen35VulkanSession {
                 config.n_embd,
             )?;
         }
-        // One projection for the whole chunk, or one for its last row. The
-        // vocabulary matrix is the same either way; the batched form reads
-        // it once instead of once per row.
-        let output_region = if collect_logits {
-            self.layout.logits_rows
-        } else {
-            self.layout.logits
-        };
-        self.record_weights(
-            &commands,
-            self.output,
-            head_input,
-            &[(output_region, config.vocab_size)],
-            config.n_embd,
-            projection_rows,
-        )?;
-        commands.submit_and_reopen()?;
-
-        #[cfg(feature = "parity-trace")]
-        {
-            let traced = if collect_logits {
-                ArenaRegion {
-                    offset: self.layout.logits_rows.offset + (rows - 1) * config.vocab_size * 4,
-                    size: config.vocab_size * 4,
-                }
+        if let Some(output) = self.output {
+            // One projection for the whole chunk, or one for its last row. The
+            // vocabulary matrix is the same either way; the batched form reads
+            // it once instead of once per row.
+            let output_region = if collect_logits {
+                self.layout.logits_rows
             } else {
                 self.layout.logits
             };
-            self.trace_region(
-                &mut commands,
-                "result_output",
-                None,
-                cache_position,
-                traced,
-                config.vocab_size,
-                false,
+            self.record_weights(
+                &commands,
+                output,
+                head_input,
+                &[(output_region, config.vocab_size)],
+                config.n_embd,
+                projection_rows,
             )?;
-        }
-        if collect_logits {
-            let logits_count = qwen35_product("row logits", &[rows, config.vocab_size])?;
-            commands.read_f32_region(
-                &self.ops,
-                self.layout.logits_rows,
-                &mut self.logits_rows[..logits_count],
-            )?;
-            self.logits
-                .copy_from_slice(&self.logits_rows[(rows - 1) * config.vocab_size..logits_count]);
-        } else {
-            commands.read_f32_region(&self.ops, self.layout.logits, &mut self.logits)?;
+            commands.submit_and_reopen()?;
+
+            #[cfg(feature = "parity-trace")]
+            {
+                let traced = if collect_logits {
+                    ArenaRegion {
+                        offset: self.layout.logits_rows.offset + (rows - 1) * config.vocab_size * 4,
+                        size: config.vocab_size * 4,
+                    }
+                } else {
+                    self.layout.logits
+                };
+                self.trace_region(
+                    &mut commands,
+                    "result_output",
+                    None,
+                    cache_position,
+                    traced,
+                    config.vocab_size,
+                    false,
+                )?;
+            }
+            if collect_logits {
+                let logits_count = qwen35_product("row logits", &[rows, config.vocab_size])?;
+                commands.read_f32_region(
+                    &self.ops,
+                    self.layout.logits_rows,
+                    &mut self.logits_rows[..logits_count],
+                )?;
+                self.logits.copy_from_slice(
+                    &self.logits_rows[(rows - 1) * config.vocab_size..logits_count],
+                );
+            } else {
+                commands.read_f32_region(&self.ops, self.layout.logits, &mut self.logits)?;
+            }
         }
         if normalize_rows {
             commands.read_f32_region(
@@ -3024,7 +3033,12 @@ impl Qwen35VulkanSession {
                 n_embd,
                 n_embd,
             )?;
-            let head = mtp.head.unwrap_or(self.output);
+            let head = mtp
+                .head
+                .or(self.output)
+                .ok_or(VulkanError::UnsupportedShape(
+                    "MTP requires a vocabulary projection".into(),
+                ))?;
             self.record_weights(
                 &commands,
                 head,

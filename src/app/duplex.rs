@@ -284,8 +284,8 @@ impl Session {
         }
         let played = self.response.as_ref().is_some_and(|v| v.play.ack > 0);
         let (edge, trigger) = self.detector.observe(r, self.response.is_some(), played);
-        if let Some(start) = edge {
-            out.push(json!({"type":if start{"input_audio_buffer.speech_started"}else{"input_audio_buffer.speech_stopped"},"frame":r.frame-1}));
+        if let Some((start, frame)) = edge {
+            out.push(json!({"type":if start{"input_audio_buffer.speech_started"}else{"input_audio_buffer.speech_stopped"},"frame":frame}));
         }
         if !self.auto {
             return;

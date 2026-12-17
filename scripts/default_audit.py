@@ -104,6 +104,12 @@ BASELINE = [
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    # A new microphone has no prior observation, onset or pending turn.
+    "src/models/edgeinstant/duplex.rs::Detector",
+    # A reply starts unfinished with no emitted text, frame offsets or ACK.
+    "src/models/edgeinstant/duplex.rs::Playback",
+    # Empty, equally sized K/V queues precede the first speech frame.
+    "src/models/edgeinstant/net.rs::Attention",
     "src/models/flung/config.rs::GenerationDefaults",
     "src/models/flung/model.rs::LayerCache",
     "src/models/funasr/config.rs::FunAsrConfig",

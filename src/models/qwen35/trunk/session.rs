@@ -363,6 +363,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             row_logits,
             recurrent_capture,
             KvFormat::F32,
+            false,
         )
     }
 
@@ -385,6 +386,41 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             0,
             false,
             kv_format,
+            false,
+        )
+    }
+
+    /// Feature extraction needs neither logits nor a resident vocabulary matrix.
+    /// This mode is fixed for the lifetime of the session on both backends.
+    pub(crate) fn new_for_features(
+        model: &'a mut M,
+        capacity: usize,
+        prefill_batch_size: usize,
+        pool: Arc<ComputePool>,
+        compute_policy: ComputePolicy,
+        kv_format: KvFormat,
+    ) -> Result<Self, String> {
+        if model.trunk().mtp.is_some() {
+            return Err("Feature extraction does not support a draft head".into());
+        }
+        #[cfg(feature = "vulkan")]
+        if model.stream_routing().is_some() {
+            return Err("Feature extraction requires a plain hybrid trunk".into());
+        }
+        #[cfg(feature = "parity-trace")]
+        let features_only = !super::trace::token_major();
+        #[cfg(not(feature = "parity-trace"))]
+        let features_only = true;
+        Self::new_with_options(
+            model,
+            capacity,
+            prefill_batch_size,
+            pool,
+            compute_policy,
+            0,
+            false,
+            kv_format,
+            features_only,
         )
     }
 
@@ -398,6 +434,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         row_logits: usize,
         recurrent_capture: bool,
         kv_format: KvFormat,
+        features_only: bool,
     ) -> Result<Self, String> {
         compute_policy.check_build()?;
         let _scope = compute_policy.cpu_scope();
@@ -425,7 +462,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             .map(|_| KvCache::new_f32(1, capacity, cfg.n_embd_gqa()));
         let mtp_pending_hidden = vec![0.0f32; cfg.n_embd];
         let mtp_state_backup = None;
-        let scratch = Qwen35Scratchpad::new(cfg, capacity.min(prefill_batch_size));
+        let mut scratch = Qwen35Scratchpad::new(cfg, capacity.min(prefill_batch_size));
+        scratch.hidden_only = features_only;
         #[cfg(feature = "vulkan")]
         let scratch = {
             let mut scratch = scratch;
@@ -466,6 +504,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 row_logits,
                 recurrent_capture,
                 kv_format == KvFormat::F16,
+                features_only,
             ) {
                 Ok(None) if compute_policy == ComputePolicy::Vulkan => {
                     return Err("Qwen3.5 configuration is unsupported for full-model Vulkan".into());
@@ -562,10 +601,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         embeddings: &[f32],
         positions: &[[usize; 4]],
     ) -> Result<(), String> {
-        self.scratch.hidden_only = true;
-        let result = self.step(embeddings, positions.len(), positions);
-        self.scratch.hidden_only = false;
-        result.map(drop)
+        self.step(embeddings, positions.len(), positions).map(drop)
     }
 
     /// Materialize all normalized rows even when tracing splits a GPU batch.
@@ -1499,7 +1535,12 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         gpu.forward_chunk(chunk_embeddings, base, chunk_positions, rows)
                     }
                     .map_err(|error| error.to_string())?;
-                    if result.logits.len() != self.model.trunk().config.vocab_size
+                    let expected_logits = if self.scratch.hidden_only {
+                        0
+                    } else {
+                        vocab_size
+                    };
+                    if result.logits.len() != expected_logits
                         || result.logits.iter().any(|value| !value.is_finite())
                     {
                         return Err("invalid Qwen3.5 Vulkan logits".into());

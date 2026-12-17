@@ -2913,6 +2913,39 @@ fn dense_kv_snapshots_return_token_major_post_rotary_values() {
 }
 
 #[test]
+fn half_kv_snapshots_include_both_prefill_and_decode_at_odd_capacity() {
+    let mut model = tiny_dense_session_model();
+    let mut session = Qwen35Session::new_with_kv(
+        &mut model,
+        3,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    session.step(&[0.0; 8], 2, &[[0; 4], [1; 4]]).unwrap();
+    session.step(&[0.0; 4], 1, &[[2; 4]]).unwrap();
+    let KvCache::F16(cache) = session.kv_cache_mut() else {
+        panic!("requested F16 KV");
+    };
+    for i in 0..12 {
+        cache.k[i] = crate::ops::f32_to_f16(i as f32);
+        cache.v[i] = crate::ops::f32_to_f16(100. + i as f32);
+    }
+    let snapshots = session.dense_kv_snapshots(&[0], 3).unwrap();
+    assert_eq!(snapshots[0].shape(), [3, 1, 4]);
+    assert_eq!(
+        snapshots[0].key,
+        [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]
+    );
+    assert_eq!(
+        snapshots[0].value,
+        [100., 103., 106., 109., 101., 104., 107., 110., 102., 105., 108., 111.]
+    );
+}
+
+#[test]
 fn last_hidden_borrows_all_final_norm_rows_from_the_last_step() {
     let mut model = tiny_dense_session_model();
     model.config.norm_eps = 0.0;
