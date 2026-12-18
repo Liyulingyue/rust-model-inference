@@ -1,7 +1,15 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-layout(local_size_x = 64) in;
+// One lane per state row.
+//
+// The workgroup had 64 lanes and each lane owned two rows of the state,
+// so every lane ran the whole update twice and the workgroup had only
+// two warps to hide the memory latency with -- on a device whose
+// scheduler puts one workgroup per SM, that latency was the whole cost.
+// With 128 lanes each lane owns one row: half the work per lane and
+// twice the warps per workgroup.
+layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer DtBias { uint data[]; } dt_bias;
@@ -49,11 +57,11 @@ void main() {
         ? value_head / (pc.v_heads / pc.k_heads) : value_head % pc.k_heads;
 
     uint state_head = pc.state_word + (pc.layer * pc.v_heads + value_head) * pc.head_dim * pc.head_dim;
-    // Existing head_dim <= 128 bounds two state rows per lane.
-    float state_values[256];
-    for (uint row = lane; row < pc.head_dim; row += 64u) {
+    // Existing head_dim <= 128 bounds one state row per lane.
+    float state_values[128];
+    for (uint row = lane; row < pc.head_dim; row += 128u) {
         for (uint column = 0u; column < pc.head_dim; column++) {
-            state_values[(row / 64u) * pc.head_dim + column] =
+            state_values[column] =
                 uintBitsToFloat(arena.data[state_head + row * pc.head_dim + column]);
         }
     }
@@ -69,8 +77,7 @@ void main() {
         }
         barrier();
 
-        for (uint row = lane; row < pc.head_dim; row += 64u) {
-            uint row_base = (row / 64u) * pc.head_dim;
+        for (uint row = lane; row < pc.head_dim; row += 128u) {
             uint key_base = pc.k_word + (token * pc.k_heads + key_head) * pc.head_dim;
             precise float key_acc[16];
             precise float state_key = 0.0;
@@ -79,8 +86,8 @@ void main() {
                 : pc.head_dim / pc.reduction_lanes * pc.reduction_lanes;
             for (uint i = 0u; i < 16u; i++) key_acc[i] = 0.0;
             for (uint column = 0u; column < pc.head_dim; column++) {
-                precise float state = state_values[row_base + column] * decay;
-                state_values[row_base + column] = state;
+                precise float state = state_values[column] * decay;
+                state_values[column] = state;
                 float key = uintBitsToFloat(arena.data[key_base + column]);
                 if (column < vector_end) {
                     uint stream = column % pc.reduction_lanes;
@@ -89,7 +96,7 @@ void main() {
             }
             if (pc.reduction_lanes != 0u) state_key = reduce_f32_dot(key_acc, pc.reduction_lanes);
             for (uint column = vector_end; column < pc.head_dim; column++) {
-                precise float term = state_values[row_base + column]
+                precise float term = state_values[column]
                     * uintBitsToFloat(arena.data[key_base + column]);
                 if (pc.reduction_lanes == 0u) state_key_wide = add_f32_wide(state_key_wide, term);
                 else state_key += term;
@@ -108,9 +115,9 @@ void main() {
                 float key = uintBitsToFloat(arena.data[key_base + column]);
                 precise float term = key * delta;
                 precise float state = pc.reduction_lanes != 0u && column < pc.head_dim / 4u * 4u
-                    ? fma(key, delta, state_values[row_base + column])
-                    : state_values[row_base + column] + term;
-                state_values[row_base + column] = state;
+                    ? fma(key, delta, state_values[column])
+                    : state_values[column] + term;
+                state_values[column] = state;
                 float query = uintBitsToFloat(arena.data[q_base + column]);
                 if (column < vector_end) {
                     uint stream = column % pc.reduction_lanes;
@@ -119,7 +126,7 @@ void main() {
             }
             if (pc.reduction_lanes != 0u) output_value = reduce_f32_dot(output_acc, pc.reduction_lanes);
             for (uint column = vector_end; column < pc.head_dim; column++) {
-                precise float term = state_values[row_base + column]
+                precise float term = state_values[column]
                     * uintBitsToFloat(arena.data[q_base + column]);
                 if (pc.reduction_lanes == 0u) output_wide = add_f32_wide(output_wide, term);
                 else output_value += term;
@@ -144,7 +151,7 @@ void main() {
         }
         barrier();
 
-        for (uint row = lane; row < pc.head_dim; row += 64u) {
+        for (uint row = lane; row < pc.head_dim; row += 128u) {
             precise float normalized = output_values[row] * inverse_rms
                 * uintBitsToFloat(norm_weight.data[row]);
             float gate = uintBitsToFloat(
@@ -163,10 +170,10 @@ void main() {
         }
         barrier();
     }
-    for (uint row = lane; row < pc.head_dim; row += 64u) {
+    for (uint row = lane; row < pc.head_dim; row += 128u) {
         for (uint column = 0u; column < pc.head_dim; column++) {
             arena.data[state_head + row * pc.head_dim + column] =
-                floatBitsToUint(state_values[(row / 64u) * pc.head_dim + column]);
+                floatBitsToUint(state_values[column]);
         }
     }
 }
