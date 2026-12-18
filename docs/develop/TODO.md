@@ -564,6 +564,43 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **F16 KV 的注意力在 x86 上与上游差 1 ULP，在 aarch64 上逐位** ——
+      `attention_head_f16`（F16 KV cache 的注意力路径）在 aarch64/NEON 上与上游
+      llama.cpp **逐位一致**（4.2 的 4618 条记录就是这条证据），但 x86-64 上第一个
+      注意力输出就差 **1 ULP**（2026-12-18 实测，Nanbeige4.3-3B Q8_0 / F16 KV：
+      layer 0 的 `attn_values` 6144 个元素里 1333 个不同，最大相对差 1.19e-7、相对
+      L2 3.8e-8），随后被 44 层放大。根因是 F16 点积的**归约顺序**与上游在两个平台
+      上不同（不是公式不同：SSE2 oracle 与标量 oracle 下这个差异逐位相同 ⇒ 与
+      SSE2 无关）。
+      **要做什么**：① 定位 `dot_f16_f32` 的 x86 实现与上游 x86 路径的归约顺序差在哪
+      一处（大概率是 FMA 的有无或分块宽度）；② 若要改，是**共享算子**改动 ⇒ 按仓库
+      规矩需要逐个调用方取证（哪些模型用 F16 KV、哪些口径声明了逐位）；
+      ③ 在此之前，**x86 上的 F16 KV 不要声明逐位**。详见 TODO-135。
+- [ ] **共享 oracle 脚本在 x86 上仍然是 SSE2 oracle，标量基准与仓库的标量路径不可比** ——
+      `tools/oracle/shared/build_llama_oracle.sh` 用 `-U__SSE2__` 声称「把 SSE2 这层
+      关掉」，但 **x86-64 上 SSE2 关不掉**：`<emmintrin.h>` 等 intrinsics 头文件自己
+      `#define __SSE2__`，预处理阶段又把它定义回来 ⇒ `#elif defined(__SSE2__)` 的分支
+      照旧编译 ⇒ 所谓标量 oracle 其实是 SSE2 oracle（`ggml_v_silu` 走未融合的
+      `MADD128` 多项式 `exp`，`ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 的归约也
+      还在向量序里）。
+      ⇒ 它与仓库 `RMI_SCALAR=1` 的标量路径**不可逐位**：第一个 SwiLU 张量就有 26.5%
+      的元素差 1–4 ULP（2026-12-18 实测）。
+      **要做什么**：① 决定共享脚本要不要也切到**源码层**开关
+      （`GGML_RMI_NO_SSE2`，见 `tools/oracle/nanbeige/build_oracle.sh` 的做法）——
+      切了等于**换掉**其他模型在 x86 上已验证的基准数字，所以要**逐个模型重跑**
+      （Qwen3-0.6B 的 `tests/inference_parity.rs` 可先跑，它按误差验收）；
+      ② 或者维持现状，但把「共享 oracle 在 x86 上是 SSE2 参考」写进
+      `docs/develop/GGML_PARITY_BOUNDARY.md` 的口径一节，并把脚本里那句
+      「`-U__SSE2__` takes that layer off」改对。详见 TODO-133。
+- [ ] **nanbeige 架构没有设备端路径** ——
+      `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
+      轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
+      （`src/vulkan/dense.rs`），**没有循环展开与逐 loop KV 槽**。
+      4.2 与 4.3 的 CPU 路径都已在 llama trunk 里可用（代码零改动），设备端是另一件事。
+      **要做什么**：① 要循环的设备实现（物理层一次读、权重在两个 loop 间复用，但
+      KV 槽分开；轮间 RMSNorm 也要跟着搬上设备）；② 验收要有独显 —— 本机只有 Intel
+      核显，而按仓库既有的实测口径（见「设备路径比 CPU 慢」那条），核显上设备路径
+      **跑不过 CPU**，验不出差距。详见 TODO-134。
 - [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
       #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
       只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
@@ -5844,3 +5881,95 @@ remaining `load_weight`/`load_weight_any` variants into a single core helper」�
 `src/models/gliner_boundary/tensor_util.rs`、`src/models/qwen35/trunk/weights.rs`、
 `src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
 `scripts/todo_audit.py`（死指针检查）。
+
+### TODO-133: 共享 oracle 脚本在 x86 上仍然是 SSE2 oracle
+
+**怎么发现的**（2026-12-18，Nanbeige4.3-3B 的对拍）：先按
+`docs/usage/llama.md` §3 的配方跑 `tools/oracle/nanbeige/build_oracle.sh`，x86-64 上
+**逐位对拍是红的** —— 首个分叉在第 13 条记录 `ffn_silu_gate`（layer 0, step 0），
+10752 个元素里 **2854 个（26.54%）** 与 oracle 不同，ULP 差 −4…+4，最大相对差
+**3.07e-7**。这个签名与 `docs/develop/GGML_PARITY_BOUNDARY.md`「尾巴」一节量到的
+「libm vs 多项式 = 26.6% / 3.3e-7」**是同一个** ⇒ 说明两侧的 SiLU 用的不是同一个
+指数实现：仓库的标量路径走 libm `expf`，oracle 走的是**多项式**。
+
+**根因**：oracle 的 SSE2 层没被关掉。`-U__SSE2__` 只能去掉**命令行**上的定义，而
+`ggml/src/ggml-cpu/vec.h` / `vec.cpp` include 的 `<emmintrin.h>` 等 intrinsics 头
+**自己会 `#define __SSE2__`** ⇒ 预处理阶段又定义回来 ⇒ `#elif defined(__SSE2__)`
+的分支照旧编译 ⇒ x86 上的「标量 oracle」其实是 **SSE2 oracle**。
+（`vec.h` 1 处、`vec.cpp` 4 处 guard；受影响的算子是 `ggml_v_silu` 的多项式 `exp`、
+`ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的归约顺序。）
+
+**已经做到的**：`tools/oracle/nanbeige/build_oracle.sh` 现在在**源码层**切：
+把 `defined(__SSE2__)` 换成 `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))`，
+并加 `-DGGML_RMI_NO_SSE2`。切完整个向量路径落到标量实现（libm `expf`、f64 归约），
+**正是仓库 `RMI_SCALAR=1` 构建做的事** ⇒ Nanbeige4.3-3B 的 1733 条记录逐位一致
+（44 层 × 13 个检查点 + 每步 166144 个 F32 logits，零差异）。ARM 不受影响（NEON 分支
+单独 guard）。
+
+**要做什么**：① 决定共享脚本 `tools/oracle/shared/build_llama_oracle.sh` 要不要也切。
+**切了等于换掉其他模型在 x86 上已验证的基准数字** —— 那份基准就是「SSE2 oracle」的
+记录，所以必须**逐个模型重跑**（`tests/inference_parity.rs` 用 Qwen3-0.6B，按误差
+验收，可先跑它）；② 或者维持现状，但把脚本里那句「`-U__SSE2__` takes that layer
+off」**改对**（现在那句话对 x86 是错的），并把「共享 oracle 在 x86 上是 SSE2 参考」
+写进 `GGML_PARITY_BOUNDARY.md` 的口径一节；③ 顺带把
+`tools/oracle/nemotron3_nano/build_oracle.sh` 那边的同类措辞一起核一遍。
+
+**为什么不急**：共享脚本服务的比较多数按**误差**验收（SSE2 参考与仓库的差落在
+「首个分叉 1e-2」以下），换基准不会让它们变红；只是「标量 oracle」这个说法在 x86
+上不成立，而这份文档曾据此写过「x86 上对拍预期为红」的结论。
+
+**关联**：`tools/oracle/shared/build_llama_oracle.sh`、
+`tools/oracle/nanbeige/build_oracle.sh`、
+`docs/develop/GGML_PARITY_BOUNDARY.md`、
+`docs/usage/llama.md` §3.1、`tests/nanbeige.rs`。
+
+### TODO-134: nanbeige 架构没有设备端路径
+
+**现状**（2026-12-18）：`nanbeige` 的 CPU 路径**不需要新代码** —— 4.2 与 4.3 共用
+`src/models/llama/trunk/` 的同一套实现，差别只在 metadata（`rope.freq_base`、
+`context_length`）。仓库的 Vulkan 侧只覆盖 `llama` 的 dense 形态
+（`src/vulkan/dense.rs`），**没有**「物理权重在多个 loop 间复用、但每个 loop 有独立
+KV 槽、轮间还要插一次 RMSNorm」这套机制。
+
+**为什么不能顺手做**：① 机制上是新的（循环展开 + 逐 loop 的 KV 槽 + 轮间归一化的
+设备版本）；② 验收要有**独显** —— 本机只有 Intel 核显，而按仓库既有的实测口径，
+核显上设备路径跑不过 CPU，验不出差距；③ 设备路径的收益在这个模型上也不确定：
+权重每个 token 读两遍（两轮循环），CPU 侧已经是「读两遍」的形状。
+
+**要做什么**：① 要设备实现就按 dory 的做法（`src/models/dory/runtime.rs` 有逐 loop 的
+设备路径可参考）设计循环展开与 KV 槽；② 验收门限：设备路径按**误差**验收（不是
+逐位），并加一条功能门限（top-1 token 与 CPU 相同）；③ 硬件：独显 + 相应驱动，
+记进 `docs/develop/SUPPORTED_MODELS.md` 的行。
+
+**关联**：`src/vulkan/dense.rs`、`src/models/llama/trunk/weights.rs::layer_loop_config`、
+`src/models/dory/runtime.rs`、`docs/usage/llama.md` §3.1。
+
+### TODO-135: F16 KV 的注意力在 x86 上与上游差 1 ULP
+
+**怎么发现的**（2026-12-18，Nanbeige4.3-3B 的 F16 KV 对拍）：按
+`docs/usage/llama.md` §3 的 NEON/F16 配方在 x86-64 上跑，首个分叉在第 9 条记录
+`attn_values`（layer 0, step 0），**6144 个元素里 1333 个不同**，最大绝对差 2.38e-7
+（= 1 ULP），最大相对差 1.19e-7，相对 L2 3.8e-8 ⇒ 是**末位差**，不是公式差。
+
+**已经排除的两件事**：
+
+- 与 oracle 的 SSE2 无关：SSE2 oracle 与标量 oracle 的输出**逐位相同**（连
+  `generated_ids` 都一样：`[13,13,5538,13]`）⇒ 差异来自我们与上游的归约顺序，不是
+  oracle 构建方式（TODO-133 那个开关）。
+- 与模型无关：`attention_head_f16` 是 llama trunk 的共用路径，所有用 F16 KV 的模型
+  都走它。
+
+**为什么 ARM 上没事**：4.2 的 4618 条记录是在 aarch64/NEON 上验的逐位一致；NEON 的
+`dot_f16_f32` 归约顺序与上游的 NEON 路径一致，而 x86 的实现（FMA 与分块宽度）与
+上游的 x86 路径不一致 ⇒ 差 1 ULP。
+
+**要做什么**：① 读 `src/ops/` 里 `dot_f16_f32` 的 x86 与 NEON 两份实现，和上游
+`ggml_vec_dot_f16_f32`（或它的 `ggml_compute_forward_mul_mat` 里 F16 KV 的那支）逐行
+对齐，找出归约顺序差在哪；② 改它是**共享算子**改动 ⇒ 按仓库规矩要逐个调用方取证
+（哪些模型用 F16 KV、哪些文档声明了 F16 逐位）；③ 在此之前，x86 上的 F16 KV 只按
+**误差**验收，并在 `docs/develop/SUPPORTED_MODELS.md` 的相关行写明「F16 逐位是
+aarch64 口径」。
+
+**关联**：`src/models/llama/trunk/forward.rs::attention_head_f16`、
+`src/ops/`（`dot_f16_f32`）、`docs/usage/llama.md` §3.1、
+`docs/develop/GGML_PARITY_BOUNDARY.md`。

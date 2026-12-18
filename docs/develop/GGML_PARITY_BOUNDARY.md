@@ -375,6 +375,38 @@ ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式
 而且它抄的是多项式版，对的是 NEON/AVX2+FMA，对不上 falcon 自己的标量 oracle
 （falcon 的 oracle 用 shared 脚本，那里有 `-U__SSE2__`，上游整个落到 libm）。
 
+### x86 上把 SSE2 层关掉：`-U__SSE2__` 救不回来，得在源码层关（2026-12-18）
+
+上面那张表里「x86 纯标量（`-U__SSE2__`）」那一行的前提，是 `-U__SSE2__` **真的**关掉了
+SSE2。**它没有。** 原因在 intrinsics 头文件：
+
+```cpp
+/* <emmintrin.h> 等 Intel 头文件自己会 #define __SSE2__ */
+```
+
+`ggml/src/ggml-cpu/vec.h` 与 `vec.cpp` include 了这些头 ⇒ `__SSE2__` 在**预处理阶段**又被
+定义回来 ⇒ `#elif defined(__SSE2__)` 的分支照旧编译进去 ⇒ 所谓「标量 oracle」在 x86 上
+其实是 **SSE2 oracle**：
+
+- `ggml_v_silu` 走 SSE2 的多项式 `exp`（`MADD128` 未融合），而仓库的标量路径走 libm
+  `expf` ⇒ **第一个 SwiLU 张量就有 26.5% 的元素差 1–4 ULP**（最大相对差 3.07e-7，
+  2026-12-18 实测，Nanbeige4.3-3B Q8_0 的对拍）——这与本节「尾巴」一节量到的
+  「libm vs 多项式 = 26.6% / 3.3e-7」是同一个签名；
+- `ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的归约也还在向量顺序里（f32 向量序，
+  而标量回落是 f64 序）。
+
+⇒ **关得掉**，只是要在**源码层**关。`tools/oracle/nanbeige/build_oracle.sh` 现在把
+`defined(__SSE2__)` 换成 `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))`
+（`vec.h` 1 处、`vec.cpp` 4 处），并加 `-DGGML_RMI_NO_SSE2`。关掉之后整个向量路径落到
+标量实现（libm `expf`、f64 归约）——**正是仓库 `RMI_SCALAR=1` 构建做的事** ⇒ 两侧逐位
+对上：1733 条记录（embedding、44 层各 13 个检查点、轮间归一化、每步 166144 个 F32
+logits）零差异。
+
+⇒ 这条改动只在 oracle 的**参考侧**，不动引擎的任何算子；ARM 不受影响（NEON 分支是单独
+guard 的）。共享脚本 `tools/oracle/shared/build_llama_oracle.sh` **没有**跟着改：它服务
+的其他模型在 x86 上的对拍基准就是「SSE2 oracle」那份记录，换基准等于换掉它们已验证的
+数字，要换得逐个模型重跑（见 TODO-133）。
+
 ## GDN 归一化：两代 llama.cpp 的两个公式
 
 这不是 `_ggml` 函数，但属于同一类问题：**上游改了结构，仓库必须选一个**，

@@ -90,6 +90,44 @@ fn spm_merges_highest_score_then_leftmost_pair() {
     assert_eq!(tokenizer.encode("abc", options), [6, 5]);
 }
 
+/// The declared error bound for the chunked-vs-per-token comparison in a
+/// SIMD build.
+///
+/// In scalar mode (`RMI_SCALAR=1`) the two paths are bit-identical: both
+/// compute the SwiGLU with libm's `expf`, and the loop's KV slots are the
+/// same on both sides. That is the bit-exact check.
+///
+/// In a SIMD build they are not bit-identical, and that is by design rather
+/// than by bug: the per-token path applies the approximate exponential
+/// (`exp_approx_avx2` / `exp_approx_neon`), while the chunked prefill path
+/// applies the exact one (libm `expf`). The dense path encodes the same
+/// split as `approximate_silu: rows == 1`
+/// (`src/models/llama/trunk/dense.rs`), so this is the repository's
+/// convention for "the decode step and the prefill step differ in the last
+/// bits" and not something specific to Nanbeige.
+///
+/// The difference is about one ULP per activation, and the 44 logical layers
+/// amplify it. Measured on this host (x86-64 / AVX2+FMA, Nanbeige4.3-3B
+/// Q8_0, the five tokens below): relative L2 1.63e-2 with an F32 KV cache
+/// and 1.38e-2 with an F16 KV cache.
+///
+/// The bound is a regression alarm for the loop itself -- 44 logical layers
+/// over 22 physical ones, each with its own KV slot. A wrong loop mapping
+/// (weights shared across the wrong layer, or two loops sharing a KV slot)
+/// moves the logits by orders of magnitude more than this.
+const CHUNKED_VS_PER_TOKEN_RELATIVE_L2: f64 = 5e-2;
+
+/// Relative L2 distance between two logit vectors.
+fn relative_l2(actual: &[f32], expected: &[f32]) -> f64 {
+    let mut difference = 0.0f64;
+    let mut norm = 0.0f64;
+    for (&actual, &expected) in actual.iter().zip(expected.iter()) {
+        difference += ((actual as f64) - (expected as f64)).powi(2);
+        norm += (expected as f64).powi(2);
+    }
+    (difference / norm).sqrt()
+}
+
 #[test]
 #[ignore = "requires RMI_NANBEIGE_MODEL"]
 fn nanbeige_has_shared_weights_and_independent_loop_kv() {
@@ -108,11 +146,20 @@ fn nanbeige_has_shared_weights_and_independent_loop_kv() {
             LlamaSession::from_source_with_max_rows(&loader, 4, kv_format, 32, 2).unwrap();
         let actual = batched.forward_logits_chunked(&tokens, 2).unwrap();
         assert_eq!(actual.len(), expected.len());
-        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(
-                actual.to_bits(),
-                expected.to_bits(),
-                "{kv_format:?} logit {index}"
+        if rust_model_inference::ops::scalar_mode() {
+            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{kv_format:?} logit {index}"
+                );
+            }
+        } else {
+            let distance = relative_l2(&actual, &expected);
+            assert!(
+                distance <= CHUNKED_VS_PER_TOKEN_RELATIVE_L2,
+                "{kv_format:?} chunked-vs-per-token relative L2 {distance:.3e} exceeds \
+                 {CHUNKED_VS_PER_TOKEN_RELATIVE_L2:.1e}"
             );
         }
         match &session.kv_cache {

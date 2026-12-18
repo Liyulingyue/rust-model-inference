@@ -102,6 +102,7 @@
 | Zephyr-7B-alpha | 7B | 文本 | llama.cpp | https://www.modelscope.cn/models/HuggingFaceH4/zephyr-7b-beta | https://www.modelscope.cn/models/HuggingFaceH4/zephyr-7b-alpha-GGUF | √ |
 | GLM-4-9B-0414 | 9B | 文本 | llama.cpp | https://www.modelscope.cn/models/THUDM/glm-4-9b-chat | https://www.modelscope.cn/models/unsloth/GLM-4-9B-0414-GGUF | √ |
 | Nanbeige4.2-3B | 3B | 文本 | llama.cpp @ `b96806d` | 待补 | https://www.modelscope.cn/models/Abiray/Nanbeige4.2-3B-GGUF | √ |
+| Nanbeige4.3-3B | 3B | 文本 | llama.cpp @ `b96806d` | nanbeige/Nanbeige4.3-3B | https://www.modelscope.cn/models/nanbeige/Nanbeige4.3-3B-GGUF | √（与 4.2 同架构，代码零改动；Q8_0 逐位对齐 llama.cpp 标量 oracle，x86 上 oracle 需源码层关 SSE2；GGUF 自带含 tool calls / thinking 的模板，`--jinja` 可用；设备端路径未验证） |
 | NeoHorse-1 | 4B / 9B | 文本 | llama.cpp @ `b96806d` | https://huggingface.co/TokenRhythm/NeoHorse-1-4B | https://www.modelscope.cn/models/TokenRhythm/NeoHorse-1-4B-GGUF | √（量化档漂移见[报告](../tools/converter/neohorse/README.md#neohorse-1-4b-官方-gguf-对比)） |
 | Ornith-1.5 | 9B | 文本 | llama.cpp @ `b96806d` | https://www.modelscope.cn/models/ornith/Ornith-1.5-9B | https://www.modelscope.cn/models/ornith/Ornith-1.5-9B-GGUF | √ |
 | Qwen2.5-Omni | 3B | 文本、音频、视频、图像（文本、音频输出） | llama.cpp | https://www.modelscope.cn/models/Qwen/Qwen2.5-Omni-3B | https://www.modelscope.cn/models/unsloth/Qwen2.5-Omni-3B-GGUF | √ |
