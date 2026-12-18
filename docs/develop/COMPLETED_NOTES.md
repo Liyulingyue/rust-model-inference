@@ -3300,3 +3300,59 @@ F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
   门槛说明）。
 - **结论**：解码 GEMV 无收益，prefill/batched 有 1.1-1.33×；接线为 AVX-512 级
   机器（Granite Rapids / Zen 5）铺路，未测机器无回归（dispatch 按检测位回退）。
+
+### 4.42 Breeze 的 Vulkan 接线：`linear()` 单点收口，以及「门禁必须在调用线程」这道契约的两次学费
+
+2026-12-18 完成（Q8_0 档 auto 分发打通；按既定验收口径「Q8_0 档 auto 分发成功
+即全部成功」）。
+
+**接线面为什么是一处函数**：breeze 全部 matmul 都汇聚在
+`src/models/breeze/transformer.rs` 的 `linear()`——Q/K/V/O、FFN gate/up/down，
+以及 `mod.rs` 的 lm_head、depth_projection、text_encoder projection 全部经它。
+所以接线是 EG2（embeddinggemma2/text.rs `Linear::forward_rows`）模式的复刻：
+
+- `weight.try_vulkan_rows(input, &mut out, rows, None)`——共享门禁按形状决定
+  （rows≥4、`shape_pays_for_dispatch`、进程级 policy；CPU policy 或无设备返回
+  false）。pool 传 `None` 是 dit.rs 先例：breeze 的调用方不在 ComputePool 里。
+- 门禁拒绝后**无条件** `disable_gpu_matmul_for_scope()` 再走 `forward_batched`：
+  逐行 CPU kernel 若再一 token 一 token 地向设备塞量化工作，代价比整个 batch 还高。
+- 策略传递：`from_source` 降级为 CPU 兼容别名，新增
+  `from_source_with_compute`（先 `check_build` 再加载）；CLI 侧 `--gpu` 从
+  「不支持」改为其本义 `--compute auto` 别名，`configure_cli()` 的 scope 全程持有。
+
+**验证矩阵**（L20、Q8_0、threads=16、seed 42、同一 prompt）：CPU / auto /
+严格 vulkan / `--gpu` / `--compute cpu` 五路 wav **md5 全部一致**
+（`adf73de9...`）——设备 F16 dot 没有改任何一位；auto 单跑 193 次设备分发，
+权重常驻 ~1.8GB、峰值显存 3.7GB。计时：代表对 CPU 26.5s → auto 21.7s，但本机
+vllm 常驻邻居把单次计时抹上 ±20% 噪声（auto 复跑 23.9s、CPU 复跑 22.7s）——
+**计时不可作证，md5 与 trace 才是证据**。`--compute vulkan` 的
+`backend=partial mode=tts` 警告如实：codec、norm、采样仍在 CPU，breeze 不进
+`has_complete_device_path` 名单是诚实而非缺陷。
+
+**第一笔学费：构建档与 feature 正交**。release-fast 默认**不开** vulkan feature，
+第一枪 `--compute auto` 打着「成功」旗号走完了全程——stderr 里一行
+`compute requested=Auto backend=Cpu reason=build_without_vulkan`。跑
+`RMI_COMPUTE_TRACE=1`、数 `backend=Vulkan` 行数，才算设备真上过。「编译通过 +
+退出码 0」对设备路径是假阳性。
+
+**第二笔学费（本次返工的实质）**：首版接线把 GPU 门禁留在 `pool.install`
+包住的 generate 里——production 能上设备（rayon worker 读进程级 flag，193 trace
+实证），但 `BREEZE_GGUF=... cargo test --features vulkan -- --ignored` 的
+parity replay 直接 panic：`GPU policy queried from a rayon worker`（
+`src/ops/float.rs:91`，恒定编译进 test+vulkan 档的 refuse guard）。修法不是放松
+guard，而是满足它声明的契约：
+
+- `generate` 回调用线程执行，GPU 决策（linear 里的门禁）留在调用线程；
+- transformer 自持模型池的 Arc，`forward` 把 `install` **收窄到 attention 的
+  `par_chunks_mut` 一处**——纯 CPU 行并行仍用专用池，且 par 闭包里没有门禁
+  查询；
+- codec 的 rayon 消费本来就不在模型池之下（CLI 线程 ambient），不受影响。
+
+重构后 vulkan 构建下 replay 全绿，CPU/auto/vulkan 三路 CLI md5 仍逐位一致。
+
+⇒ **教训：EG2 先例只覆盖了门禁的「形状面」，没覆盖「线程面」。**「拒绝后无条件
+CPU scope」防的是设备被小形状反复穿透；「决策必须发生在调用线程或 ComputePool」
+（`core/thread_pool.rs` 的 refuse guard 只在 test 构建恒定编译）防的是决策发生
+在看不见请求的线程上。后者在 production 永远静默成功（进程级 flag），只有
+replay-with-vulkan 这类负路径才暴露。给新模型接设备前先问一句：**它的 forward
+是不是被 `pool.install` 包住的？** 是的话先拆 install，再谈门禁。

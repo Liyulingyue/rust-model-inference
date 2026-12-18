@@ -118,6 +118,49 @@ fn from_source_still_runs_the_dtype_preflight() {
 }
 
 #[test]
+fn from_source_with_compute_cpu_matches_the_legacy_entry_point() {
+    // The legacy `from_source` is now a CPU-policy alias, so both entries
+    // must refuse the same bad source with the same preflight error.
+    let source = Source::with_tensor(
+        "depth_decoder.codebooks_head.weight",
+        &[1, 1],
+        GGMLType::Q8_0,
+        Vec::new(),
+    );
+    let error =
+        BreezeModel::from_source_with_compute(&source, 1, crate::compute::ComputePolicy::Cpu)
+            .err()
+            .unwrap();
+    let legacy = BreezeModel::from_source(&source, 1).err().unwrap();
+    assert_eq!(error, legacy);
+}
+
+#[test]
+fn from_source_with_compute_checks_the_build_before_loading() {
+    // A Vulkan request on a build without the feature must fail at the
+    // build gate; with the feature it is legal and construction proceeds
+    // until this stub's dtype preflight rejects it.
+    let source = Source::with_tensor(
+        "depth_decoder.codebooks_head.weight",
+        &[1, 1],
+        GGMLType::Q8_0,
+        Vec::new(),
+    );
+    let error =
+        BreezeModel::from_source_with_compute(&source, 1, crate::compute::ComputePolicy::Vulkan)
+            .err()
+            .unwrap();
+    if cfg!(feature = "vulkan") {
+        assert!(
+            error.contains("depth_decoder.codebooks_head.weight") && error.contains("F32 or BF16"),
+            "{error}"
+        );
+    } else {
+        assert!(error.contains("--features vulkan"), "{error}");
+    }
+}
+
+#[test]
 fn f32_preflight_accepts_original_bf16_and_legacy_codec_f32() {
     for &(name, dims) in NON_MATRIX_TENSORS.iter().chain(std::iter::once(&(
         "codec_model.quantizer.acoustic_residual_vector_quantizer.layers.0.codebook.initialized",
@@ -267,13 +310,13 @@ fn main_graph_real_weights_replay() {
     if std::env::var_os("BREEZE_REPLAY_PREFILL").is_some() {
         let prompt = model.prepare_prompt("你好。", None, None).unwrap();
         tokens("breeze.prompt_ids", &prompt.ids).unwrap();
-        model.pool.install(|| {
+        {
             let embeddings = model.prompt_embeddings(&prompt, None).unwrap();
             let (_, logits) = model
                 .backbone_step(embeddings, &mut Cache::default(), 0)
                 .unwrap();
             assert_eq!(greedy(&logits, true).unwrap(), 404);
-        });
+        }
         return;
     }
     let frames = model.generate("你好。", None, None, 2, 1.0).unwrap();
@@ -336,14 +379,12 @@ fn main_mode_real_weights_replay() {
             )
             .unwrap();
         }
-        model.pool.install(|| {
-            for prompt in std::iter::once(&prompt).chain(negative.iter()) {
-                let input = model.prompt_embeddings(prompt, reference).unwrap();
-                model
-                    .backbone_step(input, &mut Cache::default(), 0)
-                    .unwrap();
-            }
-        });
+        for prompt in std::iter::once(&prompt).chain(negative.iter()) {
+            let input = model.prompt_embeddings(prompt, reference).unwrap();
+            model
+                .backbone_step(input, &mut Cache::default(), 0)
+                .unwrap();
+        }
         return;
     }
     let frames = model
