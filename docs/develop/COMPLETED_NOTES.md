@@ -3588,3 +3588,40 @@ F16 cache 一样；差的是注意力算术：host 用 F16 的 query/概率/点�
 3. **接线要配「有牙」的测试**：合成 fixture 的设备测试（`nanbeige_loop_device_matches_cpu`）
    经得起三种改坏 —— 去掉轮间 RMSNorm、让 KV 槽跟着物理层走、让所有逻辑层都读第一组
    权重，三种都被抓到。真模型测试（要 3B 的 GGUF）验的是数值，合成 fixture 验的是接线。
+
+### 4.48 TODO-004 Q8_0-floor 变体（q8_mixed）：同层选择换 floor dtype，就不再被压制
+
+2026-12-18 完成（§4.44 诊断的后续动作：q4_mixed 的病灶是「floor 层 BF16 化占回
+全部尺寸优势」，处方是 floor 层改 Q8_0）。
+
+**实施**：`convert_breeze.py` 加 `--quant q8_mixed`——与 q4_mixed 共享同一套
+floor 层选择（`_mixed_floor_quant` 单一事实源），只有 floor 层的 payload 从
+BF16 原始字节换成 Q8_0 块编码。顺带修了 `_source_ggml_type` 的一个潜在
+不一致：mixed 模式现在统一返回保守 source dtype，由 `_build` 在知道 shape
+（可量化性）处做 per-tensor 覆盖——非可量化张量恒为 source dtype ggml_type +
+原始字节，q4_mixed 时代「非可量化 above-floor 张量 ggml_type=Q4_0 但 payload
+是原始字节」的边缘错配不再可能。Rust 端零改动（floor 张量本来就在全量 q8_0
+档里被量化，loader/kernel 已支持 embedding 为 Q8_0）。
+
+**五路实测**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
+
+| 档 | frames | 尾部 | 尺寸 | 定位 |
+|---|---|---|---|---|
+| BF16 | 29 | 干净收尾 | 6.6G | ground truth |
+| Q8_0 | 29 | 干净收尾 | 3.6G | 推荐档 |
+| Q4_0 | 45 | 截断不收尾 | 2.1G | 不可用 |
+| Q4_MIXED | 36 | 干净收尾 | 3.6G | 被 Q8_0 压制 |
+| Q8_MIXED | **35** | 干净收尾 | **2.6G** | 真实折中档 |
+
+Q8_MIXED 文件构成：615×BF16（0.24 GiB，norm/codebook 等 must-keep）+
+413×Q4_0（1.15 GiB，hidden 矩阵）+ 55×Q8_0（1.14 GiB，floor 层）+ 32×F32。
+
+**结果**：偏差 +20%（五档里劣于 Q8_0 但好于 Q4_MIXED），尺寸 2.6G =
+Q8_0 的 72%——**不再被任何档全轴压制**，落在 Q8_0 与 Q4_0 之间的真实
+折中位。§4.44 的判断被验证：floor dtype 是那道尺寸闸门。
+
+⇒ **教训：混合精度是一个二维设计空间，别只扫一维。** 层选择（哪些层是 floor）
+与 floor dtype（BF16/Q8_0）是正交旋钮；q4_mixed 只扫了前者（floor=源精度
+「免费保真」），把后者留死，结果尺寸轴全输。诊断出「病灶在哪个轴」之后，
+下一个实验就该拧那个轴的旋钮——本条即 §4.44 教训的直接落地。
+

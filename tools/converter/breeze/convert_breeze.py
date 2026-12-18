@@ -7,6 +7,10 @@ Precision modes (``--quant`` for the main model):
     f32     F32 source (BF16 weights up-cast)
     q8_0    Q8_0 for learned 2D weight matrices, source precision elsewhere
     q4_0    Q4_0 for learned 2D weight matrices, source precision elsewhere
+    q4_mixed  per-tensor floor: embeddings/lm_head/first layers keep BF16,
+              the rest of the learned 2D matrices go to Q4_0
+    q8_mixed  same floor selection as q4_mixed, but floor layers quantise to
+              Q8_0 instead of keeping BF16 (smaller, TODO-004 variant)
 
 The codec (audio) GGUF is always F32 by default; pass ``--codec-quant q8_0``
 to quantise learned 2D tensors inside the codec as well.
@@ -45,7 +49,7 @@ from tools.converter.utils.gguf import (  # noqa: E402
 
 _ELEMENT_BYTES = {"BF16": 2, "F32": 4}
 
-_MAIN_QUANTS = {"bf16", "f16", "f32", "q8_0", "q4_0", "q4_mixed"}
+_MAIN_QUANTS = {"bf16", "f16", "f32", "q8_0", "q4_0", "q4_mixed", "q8_mixed"}
 _CODEC_QUANTS = {"f32", "q8_0"}
 _QUANT_TO_GGML = {
     "bf16": GGML_BF16,
@@ -54,6 +58,7 @@ _QUANT_TO_GGML = {
     "q8_0": GGML_Q8_0,
     "q4_0": GGML_Q4_0,
     "q4_mixed": GGML_BF16,
+    "q8_mixed": GGML_Q8_0,
 }
 _QUANT_TO_SUFFIX = {
     "bf16": "BF16",
@@ -62,6 +67,7 @@ _QUANT_TO_SUFFIX = {
     "q8_0": "Q8_0",
     "q4_0": "Q4_0",
     "q4_mixed": "Q4_MIXED",
+    "q8_mixed": "Q8_MIXED",
 }
 _LEARNED_LEAFS = {"weight"}
 
@@ -330,11 +336,14 @@ def _source_ggml_type(name: str, source_dtype: str, target_quant: str):
     """
     if name.startswith("codec_model.") or _must_keep_source(name):
         return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
-    if target_quant == "q4_mixed":
-        per_tensor = _mixed_floor_quant(name)
-        if per_tensor == "bf16":
-            return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
-        return GGML_Q4_0
+    if target_quant in {"q4_mixed", "q8_mixed"}:
+        # Conservative source dtype for every mixed-mode tensor; `_build`
+        # overrides the ggml_type per mixed policy for quantisable learned
+        # 2D weights (where the shape -- and thus quantisability -- is
+        # known).  Non-quantisable tensors therefore always keep a
+        # source-dtype ggml_type, matching the raw payload `_quantized_payload`
+        # emits for them.
+        return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
     if target_quant in {"q8_0", "q4_0"}:
         return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
     return _QUANT_TO_GGML[target_quant]
@@ -357,14 +366,24 @@ def _quantized_payload(
 
     Under ``q4_mixed`` the per-tensor floor (``_mixed_floor_quant``)
     decides between BF16 source bytes and Q4_0 block-encoded payload.
-    Tensors that should keep their source dtype (norms, codebooks, eoi,
-    codec_model.*) never reach this helper — they short-circuit in
-    ``_source_ggml_type``.
+    Under ``q8_mixed`` the same floor selection applies, but floor layers
+    are quantised to Q8_0 instead of keeping BF16 -- the size-conscious
+    variant (TODO-004 long-term item).  Tensors that should keep their
+    source dtype (norms, codebooks, eoi, codec_model.*) never reach this
+    helper — they short-circuit in ``_source_ggml_type``.
     """
-    if target_quant == "q4_mixed":
+    if target_quant in {"q4_mixed", "q8_mixed"}:
         per_tensor = _mixed_floor_quant(name)
-        if per_tensor == "bf16":
-            # Same payload as the bf16 branch below — recurse to share.
+        if per_tensor == "q4_0":
+            # Above-floor learned 2D weight: Q4_0 in both mixed modes.
+            target_quant = "q4_0"
+        elif target_quant == "q8_mixed":
+            # Floor layer in the Q8_0-floor variant: re-use the q8_0
+            # path (raw source bytes for non-quantisable tensors).
+            target_quant = "q8_0"
+        else:
+            # Floor layer in q4_mixed: same payload as the bf16 branch
+            # below -- recurse to share.
             for chunk in chunks_iter:
                 if source_dtype == "BF16":
                     yield chunk
@@ -373,8 +392,6 @@ def _quantized_payload(
                 else:
                     raise ValueError(f"{name}: unsupported source dtype {source_dtype}")
             return
-        # Fall through to the q4_0 path below.
-        target_quant = "q4_0"
     if target_quant in {"bf16"}:
         if source_dtype == "BF16":
             for chunk in chunks_iter:
@@ -449,10 +466,11 @@ def _build(
         nbytes = end - start
         ggml_type = _source_ggml_type(name, source_dtype, target_quant)
         gguf_d = _resolve_gguf_dims(name, source_dtype, shape, target_quant)
-        # For q8_0 / q4_0 / q4_mixed-quantised learned 2D weights, override
-        # the ggml_type to the block-quantised variant.  q4_mixed is per-
-        # tensor via ``_mixed_floor_quant``; for `bf16` layers it stays at
-        # the source-dtype type already returned above.
+        # For q8_0 / q4_0 / mixed-quantised learned 2D weights, override the
+        # ggml_type to the block-quantised variant.  Mixed modes are per-
+        # tensor via ``_mixed_floor_quant`` with the shape (quantisability)
+        # known here: above-floor layers go to Q4_0; floor layers keep the
+        # source dtype under q4_mixed and go to Q8_0 under q8_mixed.
         if (
             target_quant in {"q8_0", "q4_0"}
             and _is_quantisable_2d_weight(name, shape)
@@ -460,12 +478,14 @@ def _build(
         ):
             ggml_type = GGML_Q8_0 if target_quant == "q8_0" else GGML_Q4_0
         elif (
-            target_quant == "q4_mixed"
+            target_quant in {"q4_mixed", "q8_mixed"}
             and _is_quantisable_2d_weight(name, shape)
             and not name.startswith("codec_model.")
-            and _mixed_floor_quant(name) == "q4_0"
         ):
-            ggml_type = GGML_Q4_0
+            if _mixed_floor_quant(name) == "q4_0":
+                ggml_type = GGML_Q4_0
+            elif target_quant == "q8_mixed":
+                ggml_type = GGML_Q8_0
 
         def chunks(source=source, entry=entry):
             _dtype, _shape, _start, _end = entry
