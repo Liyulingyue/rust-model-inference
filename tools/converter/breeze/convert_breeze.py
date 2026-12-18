@@ -11,6 +11,8 @@ Precision modes (``--quant`` for the main model):
               the rest of the learned 2D matrices go to Q4_0
     q8_mixed  same floor selection as q4_mixed, but floor layers quantise to
               Q8_0 instead of keeping BF16 (smaller, TODO-004 variant)
+    qk_mixed  q8_mixed with the above-floor hidden matrices in Q4_K instead
+              of Q4_0 (k-quant fidelity axis, TODO-004 long-term item)
 
 The codec (audio) GGUF is always F32 by default; pass ``--codec-quant q8_0``
 to quantise learned 2D tensors inside the codec as well.
@@ -36,6 +38,7 @@ from tools.converter.utils.gguf import (  # noqa: E402
     GGML_F16,
     GGML_F32,
     GGML_Q4_0,
+    GGML_Q4K,
     GGML_Q8_0,
     GgufWriter,
     bf16_to_f32,
@@ -46,10 +49,11 @@ from tools.converter.utils.gguf import (  # noqa: E402
     quantize_q4_0,
     quantize_q8_0,
 )
+from tools.converter.utils.kquants import quantize_q4_k  # noqa: E402
 
 _ELEMENT_BYTES = {"BF16": 2, "F32": 4}
 
-_MAIN_QUANTS = {"bf16", "f16", "f32", "q8_0", "q4_0", "q4_mixed", "q8_mixed"}
+_MAIN_QUANTS = {"bf16", "f16", "f32", "q8_0", "q4_0", "q4_mixed", "q8_mixed", "qk_mixed"}
 _CODEC_QUANTS = {"f32", "q8_0"}
 _QUANT_TO_GGML = {
     "bf16": GGML_BF16,
@@ -59,6 +63,7 @@ _QUANT_TO_GGML = {
     "q4_0": GGML_Q4_0,
     "q4_mixed": GGML_BF16,
     "q8_mixed": GGML_Q8_0,
+    "qk_mixed": GGML_Q8_0,
 }
 _QUANT_TO_SUFFIX = {
     "bf16": "BF16",
@@ -68,6 +73,7 @@ _QUANT_TO_SUFFIX = {
     "q4_0": "Q4_0",
     "q4_mixed": "Q4_MIXED",
     "q8_mixed": "Q8_MIXED",
+    "qk_mixed": "QK_MIXED",
 }
 _LEARNED_LEAFS = {"weight"}
 
@@ -336,7 +342,7 @@ def _source_ggml_type(name: str, source_dtype: str, target_quant: str):
     """
     if name.startswith("codec_model.") or _must_keep_source(name):
         return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
-    if target_quant in {"q4_mixed", "q8_mixed"}:
+    if target_quant in {"q4_mixed", "q8_mixed", "qk_mixed"}:
         # Conservative source dtype for every mixed-mode tensor; `_build`
         # overrides the ggml_type per mixed policy for quantisable learned
         # 2D weights (where the shape -- and thus quantisability -- is
@@ -368,13 +374,22 @@ def _quantized_payload(
     decides between BF16 source bytes and Q4_0 block-encoded payload.
     Under ``q8_mixed`` the same floor selection applies, but floor layers
     are quantised to Q8_0 instead of keeping BF16 -- the size-conscious
-    variant (TODO-004 long-term item).  Tensors that should keep their
-    source dtype (norms, codebooks, eoi, codec_model.*) never reach this
-    helper — they short-circuit in ``_source_ggml_type``.
+    variant (TODO-004 long-term item).  ``qk_mixed`` is q8_mixed with the
+    above-floor hidden matrices in Q4_K (k-quant fidelity axis).  Tensors
+    that should keep their source dtype (norms, codebooks, eoi,
+    codec_model.*) never reach this helper — they short-circuit in
+    ``_source_ggml_type``.
     """
-    if target_quant in {"q4_mixed", "q8_mixed"}:
+    if target_quant in {"q4_mixed", "q8_mixed", "qk_mixed"}:
         per_tensor = _mixed_floor_quant(name)
-        if per_tensor == "q4_0":
+        if target_quant == "qk_mixed":
+            # Above-floor hidden matrices: Q4_K (row width must be a
+            # multiple of the 256-value super-block).
+            if per_tensor == "q4_0" and shape[1] % 256 == 0:
+                target_quant = "q4_k"
+            else:
+                target_quant = "q8_0"
+        elif per_tensor == "q4_0":
             # Above-floor learned 2D weight: Q4_0 in both mixed modes.
             target_quant = "q4_0"
         elif target_quant == "q8_mixed":
@@ -439,6 +454,19 @@ def _quantized_payload(
             raise ValueError(f"{name}: unsupported source dtype {source_dtype}")
         yield quant_fn(f32)
         return
+    if target_quant == "q4_k":
+        # Only called from the qk_mixed above-floor branch, where the row
+        # width is a multiple of the 256-value super-block; anything else
+        # fell back to q8_0 above.
+        if source_dtype == "BF16":
+            words = np.frombuffer(b"".join(chunks_iter), dtype="<u2")
+            f32 = (words.astype(np.uint32) << np.uint32(16)).view(np.float32).reshape(shape)
+        elif source_dtype == "F32":
+            f32 = np.frombuffer(b"".join(chunks_iter), dtype="<f4").reshape(shape)
+        else:
+            raise ValueError(f"{name}: unsupported source dtype {source_dtype}")
+        yield quantize_q4_k(f32)
+        return
     raise ValueError(f"unsupported target_quant {target_quant!r}")
 
 
@@ -469,8 +497,9 @@ def _build(
         # For q8_0 / q4_0 / mixed-quantised learned 2D weights, override the
         # ggml_type to the block-quantised variant.  Mixed modes are per-
         # tensor via ``_mixed_floor_quant`` with the shape (quantisability)
-        # known here: above-floor layers go to Q4_0; floor layers keep the
-        # source dtype under q4_mixed and go to Q8_0 under q8_mixed.
+        # known here: above-floor layers go to Q4_0 (Q4_K under qk_mixed when
+        # the row width allows super-blocks); floor layers keep the source
+        # dtype under q4_mixed and go to Q8_0 under q8_mixed / qk_mixed.
         if (
             target_quant in {"q8_0", "q4_0"}
             and _is_quantisable_2d_weight(name, shape)
@@ -478,13 +507,19 @@ def _build(
         ):
             ggml_type = GGML_Q8_0 if target_quant == "q8_0" else GGML_Q4_0
         elif (
-            target_quant in {"q4_mixed", "q8_mixed"}
+            target_quant in {"q4_mixed", "q8_mixed", "qk_mixed"}
             and _is_quantisable_2d_weight(name, shape)
             and not name.startswith("codec_model.")
         ):
             if _mixed_floor_quant(name) == "q4_0":
-                ggml_type = GGML_Q4_0
-            elif target_quant == "q8_mixed":
+                if target_quant == "qk_mixed" and shape[1] % 256 == 0:
+                    ggml_type = GGML_Q4K
+                else:
+                    # Q4_0 in q4_mixed/q8_mixed; under qk_mixed the too-narrow
+                    # above-floor tensors also land here and must match the
+                    # q8_0 payload fallback picked in _quantized_payload.
+                    ggml_type = GGML_Q8_0 if target_quant == "qk_mixed" else GGML_Q4_0
+            elif target_quant in {"q8_mixed", "qk_mixed"}:
                 ggml_type = GGML_Q8_0
 
         def chunks(source=source, entry=entry):
