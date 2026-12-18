@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -127,6 +128,8 @@ def compare(key, actual, reference):
     if key in ("ids", "tags"):
         different = int(np.count_nonzero(x != y))
         return {"n": x.size, "mismatches": different, "ok": different == 0}
+    if key == "pixels" and any(a.min() < 0 or a.max() > 1 for a in (x, y)):
+        raise ValueError("expected normalized RGB values in [0, 1]")
     diff = x - y
     norm = np.linalg.norm(y)
     denom = norm * np.linalg.norm(x)
@@ -149,6 +152,16 @@ def reference(root, key):
     if key == "ids":
         return np.asarray(json.loads((root / "tokens.json").read_text())["ids"], dtype="<f4")
     return np.fromfile(root / f"{key}.f32", dtype="<f4")
+
+
+def check_timeline(video, audio, frames):
+    # An MP4 edit list can move a track without changing its duration.
+    # Raw decoding alone discards the timestamps that expose this offset.
+    v0, a0 = float(video["start_time"]), float(audio["start_time"])
+    vd, ad = float(video["duration"]), float(audio["duration"])
+    errors = (vd - frames / 24, vd - ad, v0 - a0, (v0 + vd) - (a0 + ad))
+    if any(not math.isfinite(e) or abs(e) > 1 / 24 for e in errors):
+        raise ValueError("invalid MP4 timeline or audio/video skew greater than one frame")
 
 
 def check_mp4(path, arrays, width, height, frames):
@@ -177,8 +190,7 @@ def check_mp4(path, arrays, width, height, frames):
         raise ValueError("unexpected video geometry, rate or frame count")
     if (audio["sample_rate"], audio["channels"]) != ("32000", 2):
         raise ValueError("expected stereo audio at 32 kHz")
-    if abs(float(video["duration"]) - float(audio["duration"])) > 1 / 24:
-        raise ValueError("audio and video durations differ by more than one frame")
+    check_timeline(video, audio, frames)
     deltas = {}
     for key, options, dtype in [
         ("pixels", ["-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "rawvideo"], "u1"),

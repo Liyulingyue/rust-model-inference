@@ -8,7 +8,7 @@ import numpy as np
 from tools.converter.utils import gguf
 
 from . import exercise
-from .compare import NAMES, check_layout, compare, measurements, records
+from .compare import NAMES, check_layout, check_timeline, compare, measurements, records
 from .exercise import inputs
 
 
@@ -90,6 +90,30 @@ class ComparisonTest(unittest.TestCase):
             measurements(x, {**x, "pixels": x["pcm"]})
         with self.assertRaisesRegex(ValueError, "storage"):
             measurements(x, x.copy(), Path("source"))
+
+    def test_normalized_rgb_range_is_independent_of_rmse(self):
+        expected = np.array([0.0, 0.5, 1.0], dtype="<f4")
+        inside = np.array([0.001, 0.5, 0.999], dtype="<f4")
+        self.assertTrue(compare("pixels", inside, expected)["ok"])
+        for invalid in (expected - 0.001, expected + 0.001):
+            for x, y in ((invalid, expected), (expected, invalid)):
+                with self.assertRaisesRegex(ValueError, "RGB"):
+                    compare("pixels", x, y)
+
+    def test_stream_offsets_and_end_times_must_match_within_one_frame(self):
+        video = {"start_time": "0.000000", "duration": "0.916667"}
+        # A normal AAC pad and a small start offset are within one frame.
+        check_timeline(video, {"start_time": "0.002", "duration": "0.925"}, 22)
+        for offset, duration in (
+            ("0.218", "0.928"),  # Delayed audio with nearly identical duration.
+            ("0.030", "0.940"),  # Start and duration pass separately, end drifts.
+            ("nan", "0.925"),
+            ("0", "inf"),
+        ):
+            with self.assertRaisesRegex(ValueError, "timeline"):
+                check_timeline(video, {"start_time": offset, "duration": duration}, 22)
+        with self.assertRaisesRegex(ValueError, "timeline"):
+            check_timeline(video, video, 124)
 
     def test_one_bad_frame_cannot_hide_in_a_long_clip(self):
         expected = np.full(32 * 32 * 3 * 124, 0.5, dtype="<f4")
