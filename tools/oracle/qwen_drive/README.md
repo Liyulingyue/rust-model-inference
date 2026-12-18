@@ -145,6 +145,15 @@ the RMSNorm and the adaLN fusion also stay on the host, and they need their
 own device kernels (the three-axis waypoint mRoPE is not the four-axis
 interleaved one the text tower uses).
 
+The VLM prefill is the largest remaining phase (363.1s of the 454s), and it
+is held back by the shared Qwen3.5 device path rather than by anything
+Qwen-Drive does: this VLM has 24 recurrent (SSM) layers out of 32, and the
+device SSM kernel dispatches one workgroup per value head and walks the
+chunk's rows serially, so the prefill runs at about 60 GFLOPS. A wider
+prefill chunk does not help (512 rows cost 54s against 6.4s for 64 rows,
+the same per token), and running the dense layers on the device while the
+recurrent ones stay on the host is slower still.
+
 ## Validation
 
 ```bash
