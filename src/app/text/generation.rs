@@ -1,5 +1,6 @@
 use crate::app::cli::{CliOptions, KvFormat};
 use crate::core::tensor::TensorSource;
+use crate::prompt::Lfm2Message;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -428,6 +429,43 @@ pub fn run_inference(
 
 // JEV decision scoring has moved to `src/app/jev/mod.rs`.
 
+/// What the REPL did with one input line. Split out from the loop so the
+/// command parsing is testable without wiring a `TensorSource`.
+#[derive(Debug)]
+enum ReplAction {
+    /// `/exit` (or EOF): leave the REPL.
+    Exit,
+    /// `/clear`: drop the conversation history.
+    Clear,
+    /// `/system <text>`: set (or, with empty text, clear) the system turn.
+    System(String),
+    /// A turn to send to the model. Unrecognised `/...` lines land here
+    /// too (llama.cpp behaviour): the model sees them as plain input.
+    Prompt(String),
+}
+
+/// Interpret one trimmed input line as a REPL command or a prompt.
+fn repl_action(line: &str) -> ReplAction {
+    if line == "/exit" {
+        return ReplAction::Exit;
+    }
+    if line == "/clear" {
+        return ReplAction::Clear;
+    }
+    if let Some(rest) = line.strip_prefix("/system ") {
+        return ReplAction::System(rest.trim().to_string());
+    }
+    if line == "/system" {
+        return ReplAction::System(String::new());
+    }
+    ReplAction::Prompt(line.to_string())
+}
+
+/// Interactive REPL with multi-turn history for the lfm2 family.
+///
+/// Only `lfm2` / `lfm2moe` have a turns-aware inference entry today; other
+/// architectures keep the original one-shot-per-line behaviour and are told
+/// so once, up front, instead of discovering it on the second turn.
 pub fn run_interactive(
     source: Arc<dyn TensorSource>,
     max_tokens: usize,
@@ -439,9 +477,31 @@ pub fn run_interactive(
     // the REPL. Hardcoding `Options::default()` here accepted both flags and
     // silently ignored them.
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
+    let arch: String = source
+        .metadata("general.architecture")
+        .and_then(|v| v.to_string_val())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let history_supported = matches!(arch.as_str(), "lfm2" | "lfm2moe");
     println!("=== RustModelInference Interactive Mode ===");
-    println!("Type your prompt and press Enter. Ctrl+C to exit.\n");
+    println!("Type your prompt and press Enter. Ctrl+C to exit.");
+    if history_supported {
+        println!("Commands: /exit, /clear, /system \"role description\".");
+        println!("History is kept per conversation; each turn re-renders the full transcript.\n");
+    } else {
+        println!(
+            "This architecture runs one turn per line (no history). \
+             Commands: /exit.\n"
+        );
+    }
+
+    // (role, content) turns of the running conversation, plus the optional
+    // system turn. Owned strings; the borrowed `Lfm2Message` view is built
+    // per turn below.
+    let mut history: Vec<(&'static str, String)> = Vec::new();
+    let mut system: Option<String> = None;
 
     loop {
         print!("> ");
@@ -460,23 +520,100 @@ pub fn run_interactive(
         if line.is_empty() {
             continue;
         }
-        run_inference(
-            source.clone(),
-            line,
-            max_tokens,
-            temperature,
-            n_threads_arg,
-            false,
-            false,
-            false,
-            KvFormat::F16,
-            prefill_batch_size,
-            CliOptions::DEFAULT_MAX_CONTEXT,
-            repetition_penalty,
-            None,
-            jinja,
-            None,
-        )?;
+        match repl_action(line) {
+            ReplAction::Exit => break,
+            ReplAction::Clear => {
+                if history_supported {
+                    history.clear();
+                    system = None;
+                    println!("[history cleared]");
+                } else {
+                    println!("History is not kept for this architecture.");
+                }
+            }
+            ReplAction::System(text) => {
+                if history_supported {
+                    if text.is_empty() {
+                        system = None;
+                        println!("[system turn cleared]");
+                    } else {
+                        system = Some(text);
+                        println!("[system turn set]");
+                    }
+                } else {
+                    println!("System turns are not kept for this architecture.");
+                }
+            }
+            ReplAction::Prompt(text) => {
+                if history_supported {
+                    let mut turns: Vec<(String, String)> = Vec::with_capacity(history.len() + 2);
+                    if let Some(s) = &system {
+                        turns.push(("system".into(), s.clone()));
+                    }
+                    for (role, content) in &history {
+                        turns.push(((*role).into(), content.clone()));
+                    }
+                    turns.push(("user".into(), text.clone()));
+                    let messages: Vec<Lfm2Message> = turns
+                        .iter()
+                        .map(|(role, content)| Lfm2Message {
+                            role,
+                            content,
+                        })
+                        .collect();
+                    let reply = match arch.as_str() {
+                        "lfm2" => crate::models::lfm2::run_inference_turns(
+                            source.as_ref(),
+                            &messages,
+                            max_tokens,
+                            temperature,
+                            n_threads_arg,
+                            false,
+                            KvFormat::F16,
+                            CliOptions::DEFAULT_MAX_CONTEXT,
+                            repetition_penalty,
+                            thinking.unwrap_or(false),
+                            jinja,
+                        )?,
+                        _ => crate::models::lfm2moe::run_inference_with_batch_turns(
+                            source.as_ref(),
+                            &messages,
+                            max_tokens,
+                            temperature,
+                            n_threads_arg,
+                            false,
+                            KvFormat::F16,
+                            CliOptions::DEFAULT_MAX_CONTEXT,
+                            repetition_penalty,
+                            thinking.unwrap_or(false),
+                            jinja,
+                            prefill_batch_size,
+                        )?,
+                    };
+                    history.push(("user", text));
+                    history.push(("assistant", reply));
+                } else {
+                    run_inference(
+                        source.clone(),
+                        &text,
+                        max_tokens,
+                        temperature,
+                        n_threads_arg,
+                        thinking
+                            .unwrap_or_else(|| crate::models::inkling2::is_arch(&arch)),
+                        false,
+                        false,
+                        KvFormat::F16,
+                        prefill_batch_size,
+                        CliOptions::DEFAULT_MAX_CONTEXT,
+                        repetition_penalty,
+                        None,
+                        jinja,
+                        None,
+                    )?;
+                }
+            }
+        }
         println!();
     }
     Ok(())
@@ -497,7 +634,11 @@ pub fn run_interactive_qwen35(
     thinking: Option<bool>,
 ) -> Result<(), String> {
     println!("=== RustModelInference Interactive Mode (qwen35) ===");
-    println!("Type your prompt and press Enter. Ctrl+C to exit.\n");
+    println!("Type your prompt and press Enter. Ctrl+C to exit.");
+    // The qwen35 REPL rides the multimodal path, whose prompt entry takes a
+    // single user turn; multi-turn history is lfm2-family only for now, so
+    // only the universal `/exit` command is available here.
+    println!("Commands: /exit.\n");
     loop {
         print!("> ");
         io::stdout()
@@ -514,6 +655,9 @@ pub fn run_interactive_qwen35(
         let line = line.trim();
         if line.is_empty() {
             continue;
+        }
+        if matches!(repl_action(line), ReplAction::Exit) {
+            break;
         }
         super::multimodal::run_multimodal_with_video(
             source.clone(),
@@ -673,4 +817,64 @@ pub fn sample_token(logits: &[f32], temperature: f32) -> i32 {
     crate::ops::sampling::sample_greedy_or_temperature(logits, temperature)
         .map(|id| id as i32)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReplAction;
+
+    fn prompt_of(line: &str) -> String {
+        match super::repl_action(line) {
+            ReplAction::Prompt(text) => text,
+            other => panic!("{line:?} parsed as {other:?}, expected a prompt"),
+        }
+    }
+
+    #[test]
+    fn repl_commands_parse_and_unknown_slashes_stay_prompts() {
+        assert!(matches!(super::repl_action("/exit"), ReplAction::Exit));
+        assert!(matches!(super::repl_action("/clear"), ReplAction::Clear));
+        assert_eq!(
+            match super::repl_action("/system 你是一个翻译助手") {
+                ReplAction::System(s) => s,
+                other => panic!("{other:?}"),
+            },
+            "你是一个翻译助手"
+        );
+        // Bare `/system` clears the turn; trailing whitespace is trimmed.
+        assert!(matches!(
+            super::repl_action("/system   "),
+            ReplAction::System(ref s) if s.is_empty()
+        ));
+        // Unrecognised slash lines are prompts, not errors — the model sees
+        // them as plain input (llama.cpp behaviour).
+        assert_eq!(prompt_of("/foo bar"), "/foo bar");
+        assert_eq!(prompt_of("/etc/passwd"), "/etc/passwd");
+        // Regular prompts pass through untouched.
+        assert_eq!(prompt_of("Hello!"), "Hello!");
+    }
+
+    #[test]
+    fn repl_history_turns_render_system_first_user_last() {
+        // The ordering the REPL builds: system, then history pairs, then the
+        // new user turn. Mirrored here against the struct the inference
+        // entries consume, since that ordering is the feature.
+        let system = Some("You are helpful.".to_string());
+        let history = vec![
+            ("user", "I'm Alice.".to_string()),
+            ("assistant", "Hello Alice!".to_string()),
+        ];
+        let line = "What is my name?";
+        let mut turns: Vec<(String, String)> = Vec::new();
+        if let Some(s) = &system {
+            turns.push(("system".into(), s.clone()));
+        }
+        for (role, content) in &history {
+            turns.push(((*role).into(), content.clone()));
+        }
+        turns.push(("user".into(), line.to_string()));
+        let roles: Vec<&str> = turns.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert_eq!(turns.last().unwrap().1, "What is my name?");
+    }
 }

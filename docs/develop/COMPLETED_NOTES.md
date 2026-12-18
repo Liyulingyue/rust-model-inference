@@ -3356,3 +3356,42 @@ CPU scope」防的是设备被小形状反复穿透；「决策必须发生在�
 在看不见请求的线程上。后者在 production 永远静默成功（进程级 flag），只有
 replay-with-vulkan 这类负路径才暴露。给新模型接设备前先问一句：**它的 forward
 是不是被 `pool.install` 包住的？** 是的话先拆 install，再谈门禁。
+
+### 4.43 TODO-013 P1：REPL multi-turn history——转发入口收薄，`conversation_tokens` 才是现成设施
+
+2026-12-18 完成（P1 档：lfm2/lfm2moe 家族 history + `/clear` `/system` `/exit`
++ `--thinking` 全路径透传；streaming / KV 增量 / qwen35 history 留后续档）。
+
+**侦察阶段最重要发现：multi-turn 设施早就存在，缺的只是 CLI 接线**。
+`prompt/jinja.rs` 的 `conversation_tokens`（含 `--jinja` 模板渲染 + fallback）
+与 `ChatMessage::text` 早已就位，`build_lfm2_chat_prompt_with_thinking` 本就接受
+`&[Lfm2Message]`——HTTP 路径（PR #118）用的就是它们。所以模型侧的改法不是
+「给 `run_inference` 加 history 参数」去动公共签名，而是**新增 turns 入口、原入口
+降级为单条 user 的转发**：
+
+- `lfm2::run_inference_turns(source, &[Lfm2Message], ...) -> Result<String, String>`：
+  `conversation_tokens` 优先、`build_lfm2_chat_prompt_with_thinking` fallback
+  （保持与 one-shot 相同的 precedence——`--jinja` 对 LFM2.5 不是装饰性的），
+  生成的 ids 由 `run_inference_stream` 回传后 `decode(ids, false)` 返回。
+- `lfm2moe::run_inference_with_batch_turns` 同构。
+- 原 `run_inference` / `run_inference_with_batch` 转发单条 user + `.map(drop)`，
+  **CLI/benchmark/oracle 调用点零改动**——`run_inference_stream` 返回值从 `()`
+  变 `Vec<u32>` 是唯一的外溢，调用方（vision tail）补 `.map(drop)` 即可。
+
+**REPL 侧的取舍**：`repl_action(line)` 解析器拆成无 source 依赖的纯函数才可单测
+（`/exit` 全局；`/clear`/`/system` 仅 history arch 生效，其他 arch 打印提示而非
+报错；**未识别 `/xxx` 当普通 Prompt 发给模型**——llama.cpp 行为）。history 判定
+`matches!(arch, "lfm2" | "lfm2moe")`；每轮重渲染整个 transcript（KvFormat::F16 /
+DEFAULT_MAX_CONTEXT / profile=false 沿用原 REPL 行为）——KV 增量是速度优化，
+不是正确性需求，留给后续档。qwen35 REPL 只加 `/exit`：multimodal 路径的 prompt
+入口是单 turn，history 硬接会牵动 vision prefill，超 P1 范围。
+
+**真机验证**（LFM2.5-2.6B-Q4_0，ModelScope 新下）：第二轮 "What is my name?"
+答 "Alice"；`/clear` 后答 "I don't have access to your personal information"
+（遗忘生效）；`/system` 海盗人设后 "Arrr, me hearty!"。命令解析纯函数单测覆盖
+六分支（含 `/system` 空文本清除、`/etc/passwd` 这类非命令 slash）。
+
+⇒ **教训：先找现成设施再动签名。**「改公共入口签名以传 history」会触发全调用点
+回归；「加 turns 入口 + 原入口转发」让没要 history 的调用方一行不动。判据是现成
+的设施（`conversation_tokens`）已在哪个层面被谁消费——HTTP 在 prompt 层消费它，
+CLI 缺的只是同一层的接线，那就只在那一层加。
