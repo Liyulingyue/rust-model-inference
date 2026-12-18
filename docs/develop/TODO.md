@@ -5616,3 +5616,49 @@ remaining `load_weight`/`load_weight_any` variants into a single core helper」�
 `src/models/gliner_boundary/tensor_util.rs`、`src/models/qwen35/trunk/weights.rs`、
 `src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
 `scripts/todo_audit.py`（死指针检查）。
+
+---
+
+### TODO-133: Qwen-Drive 的设备路径只到「VLM 常驻图 + planner 线性投影」为止
+
+**怎么发现的**（2026-12-18，给 Qwen-Drive-1.0-4B 接 GPU 时逐段核对）：把官方
+WOD-E2E demo 场景跑起来后，设备路径只覆盖了三段里的两段，剩下的算子仍在主机。
+
+| 段 | 设备状态 |
+| --- | --- |
+| VLM 解码器（`qwen35`） | ✅ 常驻设备图：`scope=resident_hybrid_decoder backend=Vulkan` |
+| planner 的 32 层线性投影 | ✅ 投影级 offload：`scope=linear backend=Vulkan rows=50`（单场景 1340 次） |
+| CLIP 视觉塔（mmproj） | ❌ 纯 CPU（TODO-058） |
+| planner 的 attention / waypoint mRoPE / RMSNorm / adaLN 融合 | ❌ 纯 CPU，无设备 kernel |
+| perception 的 `grid_sample_bilinear` / `voxel_pool_depth` / `ms_deform_attn` | ❌ 无设备 kernel |
+
+**实测**（本机：NVIDIA 机器 / aarch64，20 核，121 GiB 统一内存，驱动 580.173.02；
+官方 demo 单场景，三视角 × 四帧，50 点轨迹，`--num-steps 10`）：
+
+| 配置 | 墙钟 | 用户 CPU |
+| --- | ---: | ---: |
+| 全 CPU | 16m15.9s | 10451 s |
+| 仅 VLM 上设备 | 10m15.9s | 1388 s |
+| VLM + planner 投影上设备 | **9m43.6s** | 918 s |
+
+⇒ 端到端 1.67×；**常驻 VLM 图贡献 6m00s，planner 的投影级 offload 只贡献 32s**
+——因为每次投影各要一次 fence（本机约 2.5 ms），1340 次就把收益吃掉了。
+
+**要做什么**（按收益排序）：
+① **planner 常驻设备图**：把 32 层录进一条 command buffer，需要两个新 kernel——
+   三轴 waypoint mRoPE（现有设备 mRoPE 是四轴 interleaved）和 joint scene/self KV
+   的 attention（scene KV 来自 VLM 的快照，要么用 `ExternalKv`，要么把两段 KV 排成
+   连续布局再让 kernel 一次读完）；
+② **感知侧的三个自定义算子**上设备——这是感知路径能上设备的前提（官方 CPU 口径
+   22,886 s / 15.4 GiB RSS，没有设备 kernel 就没法谈端到端 parity）；
+③ **HTTP 入口**：Qwen-Drive 目前只有 CLI，`src/app/server/mod.rs` 直接拒绝
+   `--planner` / `--perception`，要按能力命名补一条路由；
+④ CLIP 视觉塔的设备路径（并入 TODO-058）。
+
+**数值提醒**：设备路径与 CPU 路径不是逐位一致（BF16 累加顺序不同），本机实测轨迹
+最大绝对差 0.0406 m / 量程 6.4 m，其中 VLM 常驻图贡献 0.0403、planner 投影贡献
+0.0003 ⇒ **CPU 路径仍是位级参考**，设备路径按容差验收。
+
+**关联**：`src/models/qwen_drive/weights.rs`、`src/models/qwen_drive/planning.rs`、
+`src/models/qwen_drive/perception/ops.rs`、`src/app/qwen_drive.rs`、
+`src/app/cli/types.rs`、`tools/oracle/qwen_drive/README.md`、TODO-058。

@@ -1,6 +1,8 @@
 use super::cli::{PlanningMode, QwenDriveCliOptions, QwenDriveHead};
 use super::media::decode_image;
 use super::text::inject_vision_embeddings;
+use crate::compute::ComputePolicy;
+use crate::core::prefill::DEFAULT_PREFILL_BATCH_SIZE;
 use crate::core::tensor::{MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
@@ -372,6 +374,7 @@ fn prefill_perception(
     frame: &PerceptionFrame,
     projected: &[f32],
     grids: &[VisionGrid],
+    compute: ComputePolicy,
 ) -> Result<Tensor4, String> {
     let tokens = build_perception_prompt(tokenizer, frame, grids)?;
     let image = special(tokenizer, "image_pad")?;
@@ -390,7 +393,7 @@ fn prefill_perception(
     let (positions, _) = build_qwen35_positions(&tokens, Some(image), grids)?;
     let width = model.config.n_embd;
     let mut session =
-        Qwen35Session::new_with_prefill_batch_size(model, tokens.len(), tokens.len(), pool)?;
+        Qwen35Session::new_with_compute(model, tokens.len(), tokens.len(), pool, compute)?;
     session.step(&embeddings, tokens.len(), &positions)?;
     let hidden = session.last_hidden(tokens.len())?;
     let grid = grids
@@ -464,6 +467,7 @@ fn prefill_scene(
     grids: &[VisionGrid],
     mode: PlanningMode,
     max_reasoning_tokens: usize,
+    compute: ComputePolicy,
 ) -> Result<PrefillOutput, String> {
     let tokens = build_prompt(tokenizer, scene, grids, mode)?;
     let image = special(tokenizer, "image_pad")?;
@@ -499,7 +503,13 @@ fn prefill_scene(
             model.config.n_ctx
         ));
     }
-    let mut session = Qwen35Session::new(model, capacity, pool)?;
+    let mut session = Qwen35Session::new_with_compute(
+        model,
+        capacity,
+        DEFAULT_PREFILL_BATCH_SIZE,
+        pool,
+        compute,
+    )?;
     let mut logits = session.step(&embeddings, tokens.len(), &positions)?;
     let mut cached = tokens.len();
     let mut reasoning_ids = Vec::new();
@@ -638,6 +648,7 @@ pub fn run_qwen_drive_cli(options: QwenDriveCliOptions, threads: usize) -> Resul
                         &grids,
                         options.mode,
                         planner.config().max_reasoning_tokens,
+                        options.compute,
                     )?;
                     let batch = planner.sample(
                         &prefill.cache,
@@ -692,6 +703,7 @@ pub fn run_qwen_drive_cli(options: QwenDriveCliOptions, threads: usize) -> Resul
                     &frame,
                     &projected,
                     &grids,
+                    options.compute,
                 )?;
                 let lidar2ego = single_frame_lidar2ego(&frame);
                 let config = perception.config();

@@ -97,6 +97,49 @@ target/release/rust-model-inference \
 The runtime writes planning JSONL or perception JSON through a same-directory
 temporary file and publishes it with an atomic rename.
 
+## Device path
+
+The planning path takes `--compute vulkan`. Two graphs reach the device:
+
+| Graph | Device coverage |
+| --- | --- |
+| VLM decoder (`qwen35`) | resident device graph, one submission per chunk (`scope=resident_hybrid_decoder backend=Vulkan`) |
+| Planner head (`qwen_drive_planner`) | the 32 layers' linear projections (`scope=linear backend=Vulkan rows=50`), BF16 weights uploaded once |
+
+Everything else stays on the host: the CLIP vision tower (mmproj), the
+planner's attention / waypoint mRoPE / RMSNorm / adaLN fusion, and the whole
+perception head. The perception head has no device kernels for
+`grid_sample_bilinear`, `voxel_pool_depth` or `ms_deform_attn`, so the
+perception path still has no complete device path.
+
+Measured on an NVIDIA machine (aarch64, 20 cores, 121 GiB unified memory,
+driver 580.173.02) with the official WOD-E2E demo scene (three views, four
+frames each, 50-point trajectory, `--num-steps 10`):
+
+| Configuration | Wall clock | User CPU | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `--compute cpu` | 16m15.9s | 10451 s | 11.4 GiB |
+| VLM on the device, planner on the host | 10m15.9s | 1388 s | 18.5 GiB |
+| `--compute vulkan` (VLM + planner projections) | 9m43.6s | 918 s | 19.1 GiB |
+
+End to end the device path is 1.67x faster; the resident VLM graph accounts
+for 6m00s of that and the planner's projection-level offload for 32s. A
+second device run took 9m58.3s (893 s user CPU), so the device wall clock
+moves by about 3% between runs while the output stays bit-identical. The
+device side ran 1849 submissions and 563 weight uploads (10.08 GB) per scene.
+The CLIP tower is the largest remaining host cost (3.1s to 17.7s per frame).
+
+The device path is numerically close to the CPU path but not bit-identical:
+the trajectories differ by at most 0.0406 m over a 6.4 m range (0.63%). The
+resident VLM graph accounts for 0.0403 m of that and the planner's device
+projections for 0.0003 m, because the BF16 dot product accumulates in a
+different order. The CPU path stays the bit-exact reference.
+
+A resident device graph for the planner would remove the per-projection fence
+(about 2.5 ms each) that currently caps its offload benefit; it needs device
+kernels for the three-axis waypoint mRoPE and for the attention over the
+joint scene/self KV.
+
 ## Validation
 
 ```bash
