@@ -370,6 +370,7 @@ impl GdnRuntime {
             &push,
             dispatch,
         );
+        commands.mark("gdn.quant");
         self.record_projection(
             commands,
             &bound.qkv,
@@ -380,6 +381,7 @@ impl GdnRuntime {
             self.scratch,
             false,
         )?;
+        commands.mark("gdn.qkv");
         self.record_projection(
             commands,
             &bound.gate,
@@ -390,6 +392,7 @@ impl GdnRuntime {
             self.scratch,
             false,
         )?;
+        commands.mark("gdn.gate");
         // The two small projections read the same bytes too, but the block
         // path quantizes for itself, so they get a scratch of their own.
         self.record_projection(
@@ -402,6 +405,7 @@ impl GdnRuntime {
             self.beta_scratch,
             true,
         )?;
+        commands.mark("gdn.beta");
         self.record_projection(
             commands,
             &bound.alpha,
@@ -412,6 +416,7 @@ impl GdnRuntime {
             self.alpha_scratch,
             true,
         )?;
+        commands.mark("gdn.alpha");
         // The convolution reads the query, key and value and the scan reads
         // the gate and the two state coefficients, so one barrier covers all
         // four projections.
@@ -442,6 +447,7 @@ impl GdnRuntime {
             // is the kernel's second phase.
             true,
         )?;
+        commands.mark("gdn.conv");
         self.runtime.ops.record_qwen35_recurrent_ssm_layout(
             commands,
             bound.ssm,
@@ -464,6 +470,7 @@ impl GdnRuntime {
             // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
             true,
         )?;
+        commands.mark("gdn.scan");
         // The output projection. It reads the layer's output, not the
         // block's input, so its width is the values' width. Its
         // quantization writes the shared scratch, which is safe: the two
@@ -479,6 +486,7 @@ impl GdnRuntime {
             self.scratch,
             true,
         )?;
+        commands.mark("gdn.out");
         Ok(())
     }
 

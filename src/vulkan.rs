@@ -219,6 +219,19 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// The timestamp query pool, when the device has timestamp queries.
+    ///
+    /// A mark in a submission writes a timestamp into this pool, and the
+    /// marks are read back after the submission. That is what turns "the
+    /// layer takes this long" into "this phase of the layer takes this
+    /// long": without it the only numbers available are the isolated
+    /// ones, which are measured on an idle device and inflated by the
+    /// submission each of them pays.
+    timestamp_pool: Option<vk::QueryPool>,
+    /// Nanoseconds one timestamp tick is worth.
+    timestamp_period: f32,
+    /// How many timestamps one submission may write.
+    timestamp_capacity: u32,
     /// The keep-alive, built on the first use.
     ///
     /// The device drops to a low clock when it has nothing to do, and the
@@ -576,6 +589,20 @@ impl VulkanContext {
                                 "unavailable"
                             },
                         );
+                        // The timestamp pool: one for the whole session,
+                        // because a query pool cannot be resized and the
+                        // marks of a submission are written into it.
+                        let timestamp_capacity = 512u32;
+                        let timestamp_pool = if candidate.limits.timestamp_period > 0.0 {
+                            let info = vk::QueryPoolCreateInfo::default();
+                            let mut info = info;
+                            info.query_type = vk::QueryType::TIMESTAMP;
+                            info.query_count = timestamp_capacity;
+                            info.flags = vk::QueryPoolCreateFlags::empty();
+                            resources.device.create_query_pool(&info, None).ok()
+                        } else {
+                            None
+                        };
                         return Ok(Self {
                             entry: std::mem::ManuallyDrop::new(entry),
                             instance,
@@ -595,6 +622,9 @@ impl VulkanContext {
                             fence: resources.fence,
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            timestamp_pool,
+                            timestamp_period: candidate.limits.timestamp_period,
+                            timestamp_capacity,
                             keepalive: Mutex::new(None),
                             io_state: Mutex::new(IoState::default()),
                             mutex: Mutex::new(CommandSubmission::default()),
@@ -828,6 +858,20 @@ impl VulkanContext {
         // Host writes must become visible before the dispatches that consume
         // them, including writes made while this command buffer is recording.
         unsafe { self.host_write_barrier(self.command_buffer) };
+        // The marks of this command buffer write into the query pool, so
+        // the pool starts without results.
+        if let Some(pool) = self.timestamp_pool {
+            if crate::vulkan::ops::timestamps_enabled() {
+                unsafe {
+                    self.device.cmd_reset_query_pool(
+                        self.command_buffer,
+                        pool,
+                        0,
+                        self.timestamp_capacity,
+                    );
+                }
+            }
+        }
         if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
             SUBMIT_TRACE
                 .reset
@@ -3117,6 +3161,9 @@ impl VulkanContext {
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
+            if let Some(pool) = self.timestamp_pool {
+                self.device.destroy_query_pool(pool, None);
+            }
             self.device.destroy_device(None);
             if let Some((debug_utils, messenger)) = &self.debug_messenger {
                 debug_utils.destroy_debug_utils_messenger(*messenger, None);

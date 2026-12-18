@@ -1976,6 +1976,22 @@ pub(crate) struct TokenCommands<'a> {
     command: vk::CommandBuffer,
     guard: MutexGuard<'a, super::CommandSubmission>,
     held: HeldGuard,
+    /// The marks of this submission: the query each one wrote and its name.
+    ///
+    /// Empty unless the timestamp trace is on, so the common path pays
+    /// nothing for it.
+    marks: std::cell::RefCell<Vec<(u32, &'static str)>>,
+}
+
+/// Whether the timestamp trace is on.
+///
+/// The trace writes a timestamp at every mark of a submission and prints
+/// the timeline after it, so the phases of a layer can be told apart on
+/// the device's own clock instead of on the host's, which only ever sees
+/// the submission as a whole.
+pub(crate) fn timestamps_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_GPU_TIMESTAMPS").is_some())
 }
 
 thread_local! {
@@ -2018,12 +2034,88 @@ impl<'a> TokenCommands<'a> {
             .lock()
             .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
         context.begin_commands(&mut guard)?;
-        Ok(Self {
+        let commands = Self {
             context,
             command: context.command_buffer,
             guard,
             held: HeldGuard::take(),
-        })
+            marks: std::cell::RefCell::new(Vec::new()),
+        };
+        // The first mark of a submission: the time before it is the time
+        // the device spent on whatever the submission started with.
+        commands.mark("begin");
+        Ok(commands)
+    }
+
+    /// Mark a point in the submission and name it.
+    ///
+    /// The mark writes a timestamp into the query pool, so the time
+    /// between two marks is the time the device spent between them. The
+    /// mark does nothing when the trace is off.
+    pub(crate) fn mark(&self, label: &'static str) {
+        let Some(pool) = self.context.timestamp_pool else {
+            return;
+        };
+        if !timestamps_enabled() {
+            return;
+        }
+        let mut marks = self.marks.borrow_mut();
+        let index = marks.len() as u32;
+        if index >= self.context.timestamp_capacity {
+            return;
+        }
+        unsafe {
+            let written = self.context.device.cmd_write_timestamp(
+                self.command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                pool,
+                index,
+            );
+        }
+        marks.push((index, label));
+    }
+
+    /// Read the marks back and print the timeline.
+    ///
+    /// The timestamps are the device's own clock: the gap between two
+    /// marks is the time the device spent between them, which is the
+    /// number the host's clock cannot give (it only sees the submission
+    /// as a whole).
+    fn dump_timestamps(&self) {
+        let Some(pool) = self.context.timestamp_pool else {
+            return;
+        };
+        let marks = self.marks.borrow();
+        if marks.is_empty() {
+            return;
+        }
+        let count = marks.len() as u32;
+        let mut ticks = vec![0u64; count as usize];
+        let read = unsafe {
+            self.context.device.get_query_pool_results(
+                pool,
+                0,
+                count,
+                &mut ticks,
+                vk::QueryResultFlags::WAIT | vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_err() {
+            return;
+        }
+        let period = self.context.timestamp_period as f64;
+        let mut previous = ticks[0] as f64;
+        let mut line = String::from("[gpu time]");
+        for (index, label) in marks.iter() {
+            let now = ticks[*index as usize] as f64;
+            line.push_str(&format!(
+                " {}={:.1}us",
+                label,
+                (now - previous) * period / 1000.0
+            ));
+            previous = now;
+        }
+        eprintln!("{line}");
     }
 
     pub(crate) unsafe fn bind(
@@ -2067,7 +2159,9 @@ impl<'a> TokenCommands<'a> {
     }
 
     pub(crate) fn submit_and_wait(mut self) -> Result<(), VulkanError> {
-        self.context.submit_commands(&mut self.guard)
+        self.context.submit_commands(&mut self.guard)?;
+        self.dump_timestamps();
+        Ok(())
     }
 
     /// Submit what has been recorded, wait for it, and start a fresh command
@@ -2078,6 +2172,8 @@ impl<'a> TokenCommands<'a> {
     /// what it has recorded so far (a host read, say) uses this.
     pub(crate) fn submit_and_reopen(&mut self) -> Result<(), VulkanError> {
         self.context.submit_commands(&mut self.guard)?;
+        self.dump_timestamps();
+        self.marks.borrow_mut().clear();
         self.context.begin_commands(&mut self.guard)?;
         Ok(())
     }
@@ -2095,6 +2191,7 @@ impl<'a> TokenCommands<'a> {
             command: self.context.command_buffer,
             guard: self.guard,
             held: self.held,
+            marks: std::cell::RefCell::new(Vec::new()),
         })
     }
 
