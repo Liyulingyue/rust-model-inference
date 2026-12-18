@@ -5844,3 +5844,77 @@ remaining `load_weight`/`load_weight_any` variants into a single core helper」�
 `src/models/gliner_boundary/tensor_util.rs`、`src/models/qwen35/trunk/weights.rs`、
 `src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
 `scripts/todo_audit.py`（死指针检查）。
+
+---
+
+### TODO-133: Qwen-Drive 的设备路径还差「常驻 planner 图」与感知侧的三个算子
+
+**怎么发现的**（2026-12-18，给 Qwen-Drive-1.0-4B 接 GPU 时逐段核对）：把官方
+WOD-E2E demo 场景跑起来后，设备路径一段一段补齐，剩下的是主机上的算子。
+
+| 段 | 设备状态 |
+| --- | --- |
+| VLM 解码器（`qwen35`） | ✅ 常驻设备图：`scope=resident_hybrid_decoder backend=Vulkan` |
+| planner 的 32 层线性投影 | ✅ 投影级 offload：`scope=linear backend=Vulkan rows=50`（单场景 1340 次） |
+| planner 的 attention（joint scene/self KV） | ✅ 设备 attention（`AttentionRuntime`），全可见掩码 + `scale=1/√head_dim` |
+| planner 的 waypoint mRoPE / RMSNorm / adaLN 融合 | ❌ 纯 CPU，无设备 kernel |
+| CLIP 视觉塔（mmproj） | ❌ 纯 CPU（TODO-058） |
+| perception 的 `grid_sample_bilinear` / `voxel_pool_depth` / `ms_deform_attn` | ❌ 无设备 kernel |
+
+**实测**（本机：NVIDIA 机器 / aarch64，20 核，121 GiB 统一内存，驱动 580.173.02；
+官方 demo 单场景，三视角 × 四帧，50 点轨迹，`--num-steps 10`）：
+
+| 配置 | 墙钟 | 用户 CPU | planner 阶段 |
+| --- | ---: | ---: | ---: |
+| 全 CPU | 16m56.2s | 10594 s | 166.7s |
+| 仅 VLM 上设备 | 10m15.9s | 1388 s | 164.1s |
+| VLM + planner 投影上设备 | 9m43.6s | 918 s | 132.1s |
+| VLM + planner 投影 + attention 上设备 | **7m34.4s** | 791 s | **7.6s** |
+
+⇒ 端到端 2.24×。**planner 的 attention 上设备是最大的一笔**：标量 kernel 要为
+每个 query、每个 head 把整个 scene KV 走一遍，planner 阶段因此从 166.7s 掉到
+7.6s。常驻 VLM 图把 prefill 从 761.2s 压到 363.1s，planner 的投影级 offload
+再贡献 32s。
+
+**要做什么**（按收益排序）：
+① **planner 常驻设备图**：现在每个投影、每个 attention 各付一次 fence（本机约
+   2.5 ms），joint scene/self 的 key set 也要为每层每步重新上传；把 32 层录进
+   一条 command buffer、把 scene KV 常驻显存，能再省下这一段；
+② **planner 的 mRoPE / RMSNorm / adaLN 融合**上设备——三轴 waypoint mRoPE 不是
+   文本塔那套四轴 interleaved，要新写 kernel；
+③ **感知侧的三个自定义算子**上设备——这是感知路径能上设备的前提（官方 CPU 口径
+   22,886 s / 15.4 GiB RSS，没有设备 kernel 就没法谈端到端 parity）；
+④ **HTTP 入口**：Qwen-Drive 目前只有 CLI，`src/app/server/mod.rs` 直接拒绝
+   `--planner` / `--perception`，要按能力命名补一条路由；
+⑤ CLIP 视觉塔的设备路径（并入 TODO-058）。
+
+**prefill 现在是大头**（本机 363.1s / 共 454s），而且它卡在**共享的 qwen35 设备
+路径**上，不是 Qwen-Drive 自己的问题：
+
+- 这个 VLM 是 dense qwen35，没有 `recurrent_layers` 元数据 ⇒ 用默认的
+  `full_attention_interval=4` ⇒ **32 层里 24 层是递归（SSM）层**，只有 8 层是
+  全注意力层。
+- 设备的 SSM kernel（`shaders/glsl/qwen35_recurrent_ssm.comp`）**只按 value head
+  分组**（`dispatch_grid(v_heads, ...)`），每个 workgroup 再**串行**扫完 chunk 的
+  64 行 ⇒ 并行度只有 16×64 线程，GPU 跑在 95% 利用率但只有 ~70 W。
+- 测得：**每个 64 行 chunk 6.40 s**（记录+提交 0.004 s、回读 0.000 s，时间全在等
+  fence）；把 chunk 加宽到 512 行 ⇒ 54 s/chunk，**每 token 成本不变** ⇒ 是延迟
+  受限，不是吞吐受限。SSM 的 FLOPs 整个 prefill 才 ~44 GFLOP，不是算力问题。
+- 对照：全 CPU 的同一段 prefill 是 761.2s（≈28 GFLOPS 有效吞吐），设备 363.1s
+  （≈60 GFLOPS）⇒ 设备快一倍，但离硬件能力差两个数量级。
+- 试过把常驻设备图关掉、让 CPU 路径的密集层投影走设备 offload（混合执行）：
+  **24 分钟没跑完 prefill**（常驻图 6 分钟）⇒ 这条路更慢，不要走。
+
+⇒ 要动的是**共享 qwen35 设备路径**：把 SSM 的扫描并行化（状态维可以按 head×row
+拆开，状态更新逐元素独立；输出那步需要一次跨 workgroup 归约），或者给递归层一条
+CPU（NEON）与设备混合的路径。这属于共享设施的改动，要按仓库规范单独立项、跑
+qwen35 / qwen4 的回归。
+
+**数值提醒**：设备路径与 CPU 路径不是逐位一致（BF16 累加顺序不同），本机实测轨迹
+最大绝对差 0.0403 m / 量程 6.4 m，其中几乎全部来自 VLM 常驻图，planner 的设备
+kernel 贡献 ~0.001 m ⇒ **CPU 路径仍是位级参考**，设备路径按容差验收。
+
+**关联**：`src/models/qwen_drive/weights.rs`、`src/models/qwen_drive/planning.rs`、
+`src/models/qwen_drive/perception/ops.rs`、`src/vulkan/qwen_drive.rs`、
+`src/app/qwen_drive.rs`、`src/app/cli/types.rs`、`tools/oracle/qwen_drive/README.md`、
+TODO-058。
