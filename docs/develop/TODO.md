@@ -564,6 +564,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **nanbeige 架构没有设备端路径** ——
+      `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
+      轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
+      （`src/vulkan/dense.rs`），**没有循环展开与逐 loop KV 槽**。
+      4.2 与 4.3 的 CPU 路径都已在 llama trunk 里可用（代码零改动），设备端是另一件事。
+      **要做什么**：① 按条目里的设计做循环的设备实现（物理层一次读、权重在两个 loop
+      间复用，但 KV 槽分开；轮间 RMSNorm 也要跟着搬上设备）；② 验收要有独显 —— 本机
+      只有 Intel 核显，而按仓库既有的实测口径（见「设备路径比 CPU 慢」那条），核显上
+      设备路径 **跑不过 CPU**，验不出差距。详见 TODO-134。
 - [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
       #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
       只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
@@ -5844,3 +5853,40 @@ remaining `load_weight`/`load_weight_any` variants into a single core helper」�
 `src/models/gliner_boundary/tensor_util.rs`、`src/models/qwen35/trunk/weights.rs`、
 `src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
 `scripts/todo_audit.py`（死指针检查）。
+
+### TODO-134: nanbeige 架构没有设备端路径
+
+**现状**（2026-12-18）：`nanbeige` 的 CPU 路径**不需要新代码** —— 4.2 与 4.3 共用
+`src/models/llama/trunk/` 的同一套实现，差别只在 metadata（`rope.freq_base`、
+`context_length`）。仓库的 Vulkan 侧只覆盖 `llama` 的 dense 形态
+（`src/vulkan/dense.rs`），**没有**「物理权重在多个 loop 间复用、但每个 loop 有独立
+KV 槽、轮间还要插一次 RMSNorm」这套机制。
+
+**为什么不能顺手做**：① 机制上是新的（循环展开 + 逐 loop 的 KV 槽 + 轮间归一化的
+设备版本）；② 验收要有**独显** —— 本机只有 Intel 核显，而按仓库既有的实测口径，
+核显上设备路径跑不过 CPU，验不出差距；③ 设备路径的收益在这个模型上也不确定：
+权重每个 token 读两遍（两轮循环），CPU 侧已经是「读两遍」的形状。
+
+**设计（要写代码前先定下来的形状）**：
+
+1. **循环展开**：nanbeige 是 22 层物理权重跑 2 轮 ⇒ 44 个逻辑层。设备侧要按
+   `src/models/llama/trunk/weights.rs::layer_loop_config` 的元数据把「物理层 → 逻辑层」
+   的映射下发到设备，让**权重只绑定一次**、两个 loop 复用同一份 buffer。
+2. **逐 loop 的 KV 槽**：44 个逻辑层各有自己的 K/V 槽（`num_loops=2` ⇒ 每轮一套）。
+   设备上的 KV buffer 要按**逻辑层**切，不能按物理层切 —— 否则第二轮会覆盖第一轮。
+   Nanbeige4.3 的 KV 尺寸：44 层 × 2 × 8 kv heads × 128 dim × 2 B = **176 KiB/token**
+   （F16）。
+3. **轮间 RMSNorm**：`skip_loop_final_norm=false` ⇒ 第一轮末尾要插一次 RMSNorm，它也
+   得在设备上做（否则每轮多一次 host↔device 往返）。
+4. **prefill 的 chunk 边界**：逻辑层数是 44（不是 22）⇒ 设备侧的 per-row 缓冲按 44 层
+   分配，别按 22 层。
+
+**验收门限**（设备路径按仓库既有口径：**误差 + 行为等价**，不按逐位）：
+
+- 数值：`relative_l2` 与 `scaled_max_abs` 在 `docs/develop/UNIFIED_COMPUTE_VALIDATION.md`
+  的既有档位内；
+- 行为：**top-1 token 与 CPU 路径相同**（同 prompt、同 greedy、同 seed）；
+- 硬件：**独显**（核显上验不出差距，别在核显上收口）。
+
+**关联**：`src/vulkan/dense.rs`、`src/models/llama/trunk/weights.rs::layer_loop_config`、
+`src/models/dory/runtime.rs`（逐 loop 设备路径可参考）、`docs/usage/llama.md` §3.1。
