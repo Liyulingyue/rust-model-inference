@@ -54,6 +54,8 @@ def read_gguf(path):
                 bytes_len = (elements // 32) * 18
             elif kind == 8:  # Q8_0: 34 bytes per 32-element block
                 bytes_len = (elements // 32) * 34
+            elif kind == 12:  # Q4_K: 144 bytes per 256-element super-block
+                bytes_len = (elements // 256) * 144
             else:
                 bytes_len = elements * {0: 4, 1: 2, 30: 2}[kind]
             tensors[name] = (dims, kind, source.read(bytes_len))
@@ -322,6 +324,57 @@ class ConversionTest(unittest.TestCase):
             entry = tensors[above]
             self.assertEqual(entry[1], q4_kind, f"{above}: expected Q4_0 kind, got {entry[1]}")
             self.assertGreater(len(entry[2]), 0)
+        # codec model still F32
+        self.assertEqual(tensors["codec_model.legacy.initialized"], ((1,), 0, bytes.fromhex("0000803f")))
+
+    def test_qk_mixed_hidden_to_q4_k_floors_to_q8_0_narrow_falls_back(self):
+        # qk_mixed: above-floor hidden matrices with 256-multiple row width
+        # go to Q4_K (kind=12); floor layers go to Q8_0; above-floor
+        # tensors too narrow for a super-block fall back to Q8_0.
+        bf16_bytes = lambda n: (b"\x00\x3f" * n)
+        safetensors(self.model / "first.safetensors", [
+            ("codec_model.legacy.initialized", "F32", [1], bytes.fromhex("0000803f")),
+            # backbone_model.layers.0 (floor): Q8_0
+            ("backbone_model.layers.0.weight", "BF16", [4, 32], bf16_bytes(128)),
+            # backbone_model.layers.5 (above floor, width 256): Q4_K
+            ("backbone_model.layers.5.weight", "BF16", [4, 256], bf16_bytes(1024)),
+        ])
+        safetensors(self.model / "second.safetensors", [
+            ("text_encoder.weight", "BF16", [1], bf16_bytes(1)),
+            # text_encoder.layers.10 (above floor, width 32 -- no super-block):
+            # falls back to Q8_0
+            ("text_encoder.layers.10.attn_q.weight", "BF16", [4, 32], bf16_bytes(128)),
+            # lm_head anchored (floor): Q8_0
+            ("lm_head.weight", "BF16", [4, 32], bf16_bytes(128)),
+        ])
+        self.index["weight_map"] = {
+            "backbone_model.layers.0.weight": "first.safetensors",
+            "backbone_model.layers.5.weight": "first.safetensors",
+            "codec_model.legacy.initialized": "first.safetensors",
+            "text_encoder.weight": "second.safetensors",
+            "text_encoder.layers.10.attn_q.weight": "second.safetensors",
+            "lm_head.weight": "second.safetensors",
+        }
+        first_size = (4 * 32 * 2) + (4 * 256 * 2) + 4
+        second_size = 2 + (4 * 32 * 2) + (4 * 32 * 2)
+        self.index["metadata"]["total_size"] = first_size + second_size
+        self.write_index()
+        main, codec = convert_breeze.convert(self.model, self.out, main_quant="qk_mixed")
+        self.assertEqual((main.name, codec.name), ("breeze-tts-2-QK_MIXED.gguf", "breeze-tts-2-mmproj-F32.gguf"))
+        metadata, tensors = read_gguf(main)
+        # above floor, super-block width: kind=12 (Q4_K); 4 rows x 144 B/super-block
+        wide = tensors["backbone_model.layers.5.weight"]
+        self.assertEqual(wide[1], 12)
+        self.assertEqual(len(wide[2]), 4 * 144)
+        # floor layers: kind=8 (Q8_0), 4 rows x 34 B/block
+        for floor in ("backbone_model.layers.0.weight", "lm_head.weight"):
+            entry = tensors[floor]
+            self.assertEqual(entry[1], 8, f"{floor}: expected Q8_0 kind, got {entry[1]}")
+            self.assertEqual(len(entry[2]), 4 * 34)
+        # above floor but too narrow for Q4_K: falls back to Q8_0
+        narrow = tensors["text_encoder.layers.10.attn_q.weight"]
+        self.assertEqual(narrow[1], 8)
+        self.assertEqual(len(narrow[2]), 4 * 34)
         # codec model still F32
         self.assertEqual(tensors["codec_model.legacy.initialized"], ((1,), 0, bytes.fromhex("0000803f")))
 
