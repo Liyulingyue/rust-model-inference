@@ -48,6 +48,26 @@ H3_BIN=target/release-fast "$PY" -m unittest tools.converter.minimax_h3.test_con
 
 ## 独立组件
 
+两个调度器的默认 shift 分别是音频 3 和视频 12。下面无需模型权重，覆盖 2 至 1000 个调度点的全部 999,000 个输入时间。按调度器返回的顺序拼接，不包含终止点。对时间 `t = 1 - sigma` 使用 `|Δt| ≤ max(1e-8, 1e-6 × |t|)`，同时检查每组 sigma 严格递减。
+
+```sh
+"$PY" - <<'PY'
+import os
+from pathlib import Path
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
+
+root = Path(os.environ["H3_FIXTURES"])
+root.mkdir(exist_ok=True, parents=True)
+with (root / "clocks.f32").open("wb") as f:
+    for shift in (3.0, 12.0):
+        scheduler = MiniMaxH3Scheduler(shift=shift)
+        for n in range(2, 1001):
+            scheduler.set_timesteps(n)
+            scheduler.timesteps.numpy().astype("<f4").tofile(f)
+PY
+cargo test --locked --lib default_dual_clocks_match_diffusers_over_all_grid_sizes -- --ignored --nocapture
+```
+
 ```sh
 ref() {
   stage=$1
@@ -244,6 +264,18 @@ done
 ```
 
 两次执行可能共享同一个实现错误，因此跨入口和跨后端比较只作为补充。测量存储精度的影响时，使用 `--oracle` 和 `--source` 分别指定两份独立计算的参考。
+
+## 固定每一步的输入
+
+长调度里，上一步的数值差异会进入下一步。可以用 `replay` 区分一次更新的偏差和多步累计偏差。`--oracle` 指向原始 `joint --end-to-end` 输出，`--run` 指向对应 `exercise` 的完整目录。下面以纯文本请求为例，多步时同时换成对应的两个目录。
+
+```sh
+"$PY" -m tools.oracle.minimax_h3.replay --model-dir "$ROOT" \
+  --oracle "$OUT/t2va-$FMT" --run "$OUT/t2va-$FMT-cpu-cli" \
+  --report "$OUT/t2va-$FMT-replay.json"
+```
+
+工具先检查分区、精度、输入和追踪布局，重新计算整段对照 `trajectory`。在 `fixed_input` 中，Diffusers 使用 Rust 输出的第 50 层文本特征、位置和本次更新前的音视频潜变量，重新计算文本细化、全部 50 个联合块及双调度器更新。两个解码器单独接收 Rust 的最终潜变量。每步使用副本，回放结果不会写回原始追踪或参考目录。两组误差使用相同判据，任一超限都会在写出诊断报告后返回非零状态。回放不计入整模通过次数。
 
 ## 判据
 

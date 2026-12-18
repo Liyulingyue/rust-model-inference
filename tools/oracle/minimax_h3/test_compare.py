@@ -13,6 +13,41 @@ from .exercise import inputs
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_fixed_step_replay_uses_unmodified_previous_rust_state(self):
+        from .replay import step_inputs
+
+        arrays = {
+            key: np.array([i], dtype="<f4")
+            for i, key in enumerate(
+                (
+                    "text.50",
+                    "positions",
+                    "initial.video",
+                    "initial.audio",
+                    "latents.video.0",
+                    "latents.audio.0",
+                    "latents.video.1",
+                    "latents.audio.1",
+                )
+            )
+        }
+        for index, expected in [(0, [0, 1, 2, 3]), (1, [0, 1, 4, 5]), (2, [0, 1, 6, 7])]:
+            args = step_inputs(arrays, index)
+            np.testing.assert_allclose(np.concatenate(args), expected)
+            # The reference scheduler updates its tensors in place.
+            for x in args:
+                x[:] = -1
+        np.testing.assert_allclose(np.concatenate(list(arrays.values())), np.arange(8))
+
+    def test_fixed_step_success_cannot_hide_trajectory_failure(self):
+        from .replay import failures
+
+        trajectory = {"latents.audio.0": {"ok": False}, "pixels": {"ok": True}}
+        replay = {"latents.audio.0": {"ok": True}, "pixels": {"ok": True}}
+        self.assertEqual(failures(trajectory, replay), ["trajectory/latents.audio.0"])
+        self.assertEqual(failures(replay, trajectory), ["fixed_input/latents.audio.0"])
+        self.assertFalse(failures(replay, replay))
+
     def test_discrete_and_lossy_contracts_are_distinct(self):
         x = np.arange(20, dtype=np.float32)
         y = x + 1e-5

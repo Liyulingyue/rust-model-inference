@@ -154,7 +154,7 @@ def layout_and_latents(checkpoint, args, grid, na, txt, gen):
     return layout, video, audio
 
 
-def run(checkpoint, args):
+def run(checkpoint, args, *, replay_inputs=None):
     out = args.out
     txt = read(args.text or out, "text.3" if args.prefix else "text.50").view(1, -1, 5120)
     if args.text and args.text != out:
@@ -177,6 +177,13 @@ def run(checkpoint, args):
     net = model(checkpoint, out, args.prefix, times)
     start = time.perf_counter()
     for i, (tv, ta) in enumerate(zip(sched_v.timesteps, sched_a.timesteps)):
+        if replay_inputs is not None:
+            # Diagnostic only. Keep the reference layout, clocks and update
+            # rule, but start each evaluation from the corresponding Rust state.
+            txt, positions, video, audio = (
+                torch.from_numpy(values).view_as(tensor)
+                for values, tensor in zip(replay_inputs(i), (txt, positions, video, audio), strict=True)
+            )
         t, indices = MiniMaxH3SetTimestepsStep.build_row_timesteps(
             vi,
             ai,

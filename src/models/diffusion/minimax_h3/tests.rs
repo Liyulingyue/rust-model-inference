@@ -183,6 +183,30 @@ fn fixture(name: &str) -> Vec<f32> {
     assert!(tail.is_empty(), "truncated fixture {name}");
     samples.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
+
+#[test]
+#[ignore = "requires clocks.f32 from the pinned MiniMaxH3Scheduler"]
+fn default_dual_clocks_match_diffusers_over_all_grid_sizes() {
+    let expected = fixture("clocks");
+    let mut reference = expected.iter();
+    for shift in [3., 12.] {
+        let mut peak = 0_f32;
+        for points in 2..=1000 {
+            let grid = layout::schedule(points, shift);
+            assert_eq!(grid.len(), points);
+            assert!(grid.windows(2).all(|w| w[0] > w[1]));
+            for (step, &sigma) in grid[..points - 1].iter().enumerate() {
+                let t = *reference.next().expect("truncated clocks fixture");
+                let error = (1. - sigma - t).abs() / t.abs().max(0.01);
+                assert!(error <= 1e-6, "{shift} {points} {step}: {error}");
+                peak = peak.max(error);
+            }
+        }
+        eprintln!("shift={shift} max scaled time error={peak}");
+    }
+    assert_eq!(reference.len(), 0);
+}
+
 fn presentation() -> serde_json::Value {
     let path = std::path::PathBuf::from(std::env::var("H3_FIXTURES").unwrap()).join("tokens.json");
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()

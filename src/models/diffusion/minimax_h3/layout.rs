@@ -196,7 +196,9 @@ pub(super) fn schedule(steps: usize, shift: f32) -> Vec<f32> {
     (0..steps)
         .map(|i| {
             let base = if i < steps / 2 {
-                1. - spacing * i as f32
+                // Match the single rounding in the leading half of the
+                // reference CPU linspace before shifting the two clocks.
+                (-spacing).mul_add(i as f32, 1.)
             } else {
                 spacing * (steps - 1 - i) as f32
             };
@@ -270,6 +272,25 @@ mod tests {
         assert!((s.audio[192] - old[192] - 0.5).abs() < 1e-6);
         let (v, a) = s.output();
         assert_eq!((v.len(), a.len()), (shape.len() * 24, 37 * 64));
+    }
+
+    #[test]
+    fn shifted_clocks_match_diffusers_near_the_noisy_endpoint() {
+        // The DiT consumes 1 - sigma. Near the noisy endpoint, a small
+        // grid error is a much larger relative error in the input clock.
+        // MiniMaxH3Scheduler(shift=...).set_timesteps(points), CPU FP32.
+        for (points, shift, index, expected) in [
+            (30, 3., 5, 0.064_934_97_f32),
+            (40, 12., 13, 0.040_000_08),
+            (100, 12., 9, 0.008_264_482),
+            (199, 3., 23, 0.041_970_85),
+        ] {
+            let actual = 1. - schedule(points, shift)[index];
+            assert!(
+                (actual - expected).abs() <= 1e-6 * expected,
+                "points={points} shift={shift} step={index}: {actual} vs {expected}"
+            );
+        }
     }
 
     #[test]
