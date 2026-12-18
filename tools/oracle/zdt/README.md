@@ -170,10 +170,28 @@ the tower's arithmetic would allow. The trace accounts for the whole 27.6 s:
 | host/device traffic | 2.7 GB = ~30 ms | 0.1% |
 
 `GpuLinear` caches its `BatchedLinearRuntime` per weight pointer, and every
-weight pays for a fresh pipeline, so the tower's 131 weights rebuild the same
+weight pays for a fresh runtime, so the tower's 131 weights rebuild the same
 handful of shapes 131 times. The tower's weights have about six distinct
 shapes, so keying the runtime on the shape instead of the weight would cut
 the creation count by more than an order of magnitude.
+
+> **Attribution note (2026-12-18, TODO-049 review).** The mechanism above is
+> still there, but two readings of the table do not travel:
+>
+> - The 213 ms is a property of *this host* (an aarch64 unified-memory box),
+>   not of the code. The same shape costs **~0.27 ms** per runtime on a
+>   discrete GPU (RTX 3060 Ti, x86_64), so the tower's 131 runtimes cost
+>   ~35 ms there instead of 27.9 s. The one-time cost per device -- the 112
+>   operator shaders -- is 19-28 ms there, and those pipelines are *shared*
+>   by every arena (they belong to the device since 2026-10-27), so they are
+>   not part of the 213 ms either.
+> - "Only 25% faster" and "27.6 s -> ~2 s" therefore hold on this host and
+>   are not expected to hold on a machine with a discrete GPU, where the
+>   runtime creation stops being the bottleneck and the fence latency does.
+>
+> The probe that separates the parts lives in `src/vulkan/ops.rs`
+> (`batched_linear_runtime_creation_cost`); run it on the aarch64 host to
+> re-measure. See `docs/develop/TODO.md` TODO-049.
 
 The activation traffic is not the problem, so keeping the activations
 resident is not the next step; the runtime cache is. That is tracked in
