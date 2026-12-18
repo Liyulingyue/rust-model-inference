@@ -1342,6 +1342,16 @@ fallback）」更贴合各 trunk 差异巨大的现状。Singleton fallback / Ch
 
 ### TODO-013: CLI interactive mode — multi-turn history + slash commands
 
+**2026-12-18 状态（P1 档已实施，详见 COMPLETED_NOTES §4.43）**：lfm2/lfm2moe
+家族的 REPL 已支持 multi-turn history（`/clear` 清空、`/system` 设置/清除 system
+turn、assistant reply 回填 history，`run_interactive` 重写）；`--thinking` 在
+generic REPL 全路径透传（lfm2 家族默认 false，其他 arch 沿用 `is_arch` 默认）；
+qwen35 REPL 加了 `/exit`。真机验证：LFM2.5-2.6B-Q4_0 第二轮记住 "Alice"，
+`/clear` 后遗忘，`/system` 海盗人设生效。**仍未做（后续档）**：streaming
+token 输出（lfm2 主路径仍整段生成）、KV cache 增量（每轮重 prefill，代价是
+history 正确性优先于速度）、qwen35 的 history（multimodal 路径单 turn）。
+下方 2026-12-16 审阅快照保留作当时的 gap 记录。
+
 **状态**（2026-12-16 审阅更新）：核心缺口（multi-turn history / system / slash
 commands / KV 增量）**全部仍然成立**；`--thinking` 透传已修了一半（qwen35 REPL
 已传 `options.thinking`，generic REPL 仍 hardcode false）。行号全部刷新。
