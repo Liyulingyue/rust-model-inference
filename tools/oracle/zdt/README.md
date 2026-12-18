@@ -189,6 +189,14 @@ the creation count by more than an order of magnitude.
 >   are not expected to hold on a machine with a discrete GPU, where the
 >   runtime creation stops being the bottleneck and the fence latency does.
 >
+> PR #342 (open) measures the same host and goes further: it collapses those
+> 131 runtime creations into a handful and the time does not move (25.43 s ->
+> 25.44 s steady state), so the creation cost was not the 26 s even *here*.
+> Its trace puts the GPU at 0.70 s of 25.45 s; the other 97% is host-side
+> activation staging and result read-back, because the tower is split in
+> half (linear projections on the device, attention/normalisation/softmax on
+> the CPU).
+>
 > The probe that separates the parts lives in `src/vulkan/ops.rs`
 > (`batched_linear_runtime_creation_cost`); run it on the aarch64 host to
 > re-measure. See `docs/develop/TODO.md` TODO-049.
