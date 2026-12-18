@@ -116,18 +116,17 @@ pub fn run_inference_turns(
         .iter()
         .map(|m| crate::prompt::jinja::ChatMessage::text(m.role, m.content))
         .collect();
-    let input_tokens =
-        match crate::prompt::jinja::conversation_tokens(
-            &tokenizer,
-            jinja,
-            &|k| source.metadata(k).cloned(),
-            &chat,
-            true,
-            Some(thinking),
-        )? {
-            Some(ids) => ids,
-            None => build_lfm2_chat_prompt_with_thinking(&tokenizer, messages, thinking)?,
-        };
+    let input_tokens = match crate::prompt::jinja::conversation_tokens(
+        &tokenizer,
+        jinja,
+        &|k| source.metadata(k).cloned(),
+        &chat,
+        true,
+        Some(thinking),
+    )? {
+        Some(ids) => ids,
+        None => build_lfm2_chat_prompt_with_thinking(&tokenizer, messages, thinking)?,
+    };
     let stream: Vec<Lfm2StreamItem> = input_tokens
         .iter()
         .map(|&t| Lfm2StreamItem::Token(t))

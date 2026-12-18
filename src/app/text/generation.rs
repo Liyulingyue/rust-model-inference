@@ -556,10 +556,7 @@ pub fn run_interactive(
                     turns.push(("user".into(), text.clone()));
                     let messages: Vec<Lfm2Message> = turns
                         .iter()
-                        .map(|(role, content)| Lfm2Message {
-                            role,
-                            content,
-                        })
+                        .map(|(role, content)| Lfm2Message { role, content })
                         .collect();
                     let reply = match arch.as_str() {
                         "lfm2" => crate::models::lfm2::run_inference_turns(
@@ -599,8 +596,7 @@ pub fn run_interactive(
                         max_tokens,
                         temperature,
                         n_threads_arg,
-                        thinking
-                            .unwrap_or_else(|| crate::models::inkling2::is_arch(&arch)),
+                        thinking.unwrap_or_else(|| crate::models::inkling2::is_arch(&arch)),
                         false,
                         false,
                         KvFormat::F16,
