@@ -22701,3 +22701,84 @@ mod tests {
         assert!(error < 1e-5, "swiglu drifted by {error:e}");
     }
 }
+
+#[cfg(test)]
+mod runtime_creation_probe {
+    use super::*;
+
+    /// What one `BatchedLinearRuntime` costs, split into its parts.
+    ///
+    /// TODO-049 blames the per-weight runtime creation for the ZDT vision
+    /// tower's device path, and quotes 213 ms per runtime on the ZDT shape
+    /// (1034x1280 -> 3840) as measured on an aarch64 unified-memory host.
+    /// The probe separates the three costs that a runtime creation pays:
+    ///
+    /// - the operator pipelines, which belong to the device and are compiled
+    ///   once (the first runtime on a fresh device pays for all of them);
+    /// - the arena, a host-visible mapping plus a zero fill of the whole
+    ///   thing, which is the only part that scales with the size;
+    /// - the descriptor pool and the arena bindings.
+    ///
+    /// The "mapping only" row is what tells a host that is slow to allocate
+    /// host-visible memory apart from one that is slow to fault it in.
+    ///
+    /// Reference (RTX 3060 Ti, x86_64, 2026-12-18): 19-28 ms for the first
+    /// runtime on a fresh device (112 operator shaders), 0.23-0.32 ms per
+    /// runtime for the ZDT shape, 0.28 ms for the arena alone and 0.17 ms for
+    /// the mapping alone. The aarch64 host quoted by TODO-049 measured 213 ms
+    /// per runtime.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn batched_linear_runtime_creation_cost() {
+        // A fresh device: nothing has been compiled on it yet, so the first
+        // runtime pays for the operator pipelines as well.
+        let cold = crate::vulkan::leaked_test_context();
+        let start = std::time::Instant::now();
+        let first = BatchedLinearRuntime::new(cold, 1034, 1280, 3840, 2).unwrap();
+        eprintln!(
+            "[probe] first runtime on a fresh device (operator pipelines included): {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        drop(first);
+
+        let context = crate::vulkan::leaked_test_context();
+        let _ = context.operator_pipelines().unwrap();
+        for (rows, n_in, n_out) in [(1034usize, 1280usize, 3840usize), (64, 768, 768)] {
+            let layout = BatchedLinearLayout::with_output_slots(rows, n_in, n_out, 1).unwrap();
+            let size = layout.size;
+
+            let start = std::time::Instant::now();
+            let mut runtimes = Vec::new();
+            for _ in 0..10 {
+                runtimes.push(BatchedLinearRuntime::new(context, rows, n_in, n_out, 2).unwrap());
+            }
+            let runtime_ms = start.elapsed().as_secs_f64() * 100.0 / 10.0;
+
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                unsafe {
+                    let (arena, staging) = context.allocate_operator_arena(size, false).unwrap();
+                    if let Some(staging) = staging {
+                        context.destroy_buffer(&staging);
+                    }
+                    context.destroy_buffer(&arena);
+                }
+            }
+            let arena_ms = start.elapsed().as_secs_f64() * 100.0 / 10.0;
+
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                unsafe {
+                    let buffer = context.allocate_session_buffer(size).unwrap();
+                    context.destroy_buffer(&buffer);
+                }
+            }
+            let mapping_ms = start.elapsed().as_secs_f64() * 100.0 / 10.0;
+
+            eprintln!(
+                "[probe] {rows}x{n_in}->{n_out} arena={size}B, per runtime: new {runtime_ms:.3} ms, arena(alloc+zero) {arena_ms:.3} ms, mapping only {mapping_ms:.3} ms (each over 10)"
+            );
+            drop(runtimes);
+        }
+    }
+}
