@@ -958,6 +958,14 @@ impl VulkanContext {
             let properties = self
                 .instance
                 .get_physical_device_memory_properties(self._physical_device);
+            let limits = &self.limits;
+            eprintln!(
+                "[vulkan limits] maxComputeSharedMemorySize={} maxComputeWorkGroupInvocations={} \
+                 maxComputeWorkGroupCount={:?}",
+                limits.max_compute_shared_memory_size,
+                limits.max_compute_work_group_invocations,
+                limits.max_compute_work_group_count
+            );
             let mut heaps: Vec<String> = Vec::new();
             for index in 0..properties.memory_heap_count {
                 let heap = &properties.memory_heaps[index as usize];

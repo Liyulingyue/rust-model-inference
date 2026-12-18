@@ -914,10 +914,12 @@ impl MoeRuntime {
                 self.experts,
             )?;
         }
+        commands.mark("moe.router");
         if stage == MoeStage::Router {
             return Ok(());
         }
         self.record_moe_route(commands, rows)?;
+        commands.mark("moe.route");
         if stage == MoeStage::Route {
             return Ok(());
         } // Every selected expert in one dispatch: the grid carries the
@@ -952,6 +954,7 @@ impl MoeRuntime {
                 },
             )?;
         }
+        commands.mark("moe.gate_up");
         if stage == MoeStage::Experts {
             return Ok(());
         }
@@ -964,6 +967,7 @@ impl MoeRuntime {
             rows * self.used,
             false,
         )?;
+        commands.mark("moe.silu");
         if stage == MoeStage::Silu {
             return Ok(());
         }
@@ -996,7 +1000,9 @@ impl MoeRuntime {
         // token. The hyper-connection's combine folds the block output into
         // the residual streams, so the reduction does not touch a residual
         // of its own.
+        commands.mark("moe.down");
         self.record_reduce(commands, rows)?;
+        commands.mark("moe.reduce");
         Ok(())
     }
 

@@ -289,6 +289,7 @@ impl Qwen4DeviceChain {
                 gdn.input(),
             )
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.copy1");
         gdn.record(&commands, index, rows)
             .map_err(|e| e.to_string())?;
         // The recurrent layer's output is already on the device: hand it to
@@ -301,6 +302,7 @@ impl Qwen4DeviceChain {
                 layers.block_region(),
             )
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.copy2");
         layers
             .record_combine(&commands, rows)
             .map_err(|e| e.to_string())?;
@@ -317,6 +319,7 @@ impl Qwen4DeviceChain {
                 moe.input(),
             )
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.copy3");
         moe.record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
         commands.mark("chain.experts");
