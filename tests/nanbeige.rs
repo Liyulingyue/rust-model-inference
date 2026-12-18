@@ -280,28 +280,71 @@ fn nanbeige_rejects_invalid_metadata_and_projection_shape() {
     assert!(error.contains("blk.0.attn_q.weight shape"), "{error}");
 }
 
+/// Read a parity-trace manifest: one JSON record per line, each naming the
+/// binary file that holds its F32 values.
+#[cfg(feature = "parity-trace")]
+fn read_manifest(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+/// Read one trace record's F32 values.
+#[cfg(feature = "parity-trace")]
+fn read_blob(path: &str) -> Vec<f32> {
+    let raw = std::fs::read(path).unwrap();
+    raw.chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+/// Relative L2 between two trace records, and how many elements differ at all.
+#[cfg(feature = "parity-trace")]
+fn record_gap(left: &serde_json::Value, right: &serde_json::Value) -> (f64, usize, usize) {
+    let a = read_blob(left["binary_path"].as_str().unwrap());
+    let b = read_blob(right["binary_path"].as_str().unwrap());
+    assert_eq!(a.len(), b.len(), "trace record length");
+    let mut diff = 0.0f64;
+    let mut norm = 0.0f64;
+    let mut differing = 0usize;
+    for (u, v) in a.iter().zip(&b) {
+        diff += ((u - v) as f64) * ((u - v) as f64);
+        norm += (*v as f64) * (*v as f64);
+        if u.to_bits() != v.to_bits() {
+            differing += 1;
+        }
+    }
+    let relative = if norm > 0.0 {
+        (diff / norm).sqrt()
+    } else {
+        0.0
+    };
+    (relative, differing, a.len())
+}
+
 #[test]
 #[cfg(feature = "parity-trace")]
 #[ignore = "requires RMI_NANBEIGE_MODEL, RMI_NANBEIGE_ORACLE_TRACE with matching CPU/KV mode"]
 fn nanbeige_matches_oracle_bit_for_bit() {
     use rust_model_inference::app::cli::KvFormat;
     use rust_model_inference::core::tokenizer::load_tokenizer;
-    let kv_format = if std::env::var_os("RMI_NANBEIGE_F16").is_some() {
-        KvFormat::F16
-    } else {
-        KvFormat::F32
-    };
+    // The F32 KV path is the one that can be bit-exact.  The F16 KV path
+    // cannot, on any architecture: upstream rounds the attention activations
+    // to F16 (ggml's F16 `vec_dot_type` forces `from_float` on the F32
+    // src1) while this repository keeps them in F32 end to end.  That gap has
+    // its own test below -- see `nanbeige_f16_kv_matches_the_oracle_within_the_declared_tolerance`.
+    assert!(
+        std::env::var_os("RMI_NANBEIGE_F16").is_none(),
+        "the F16 KV path is not bit-exact; point this test at an F32 oracle trace"
+    );
+    let kv_format = KvFormat::F32;
     let loader =
         rust_model_inference::GGUFLoader::from_file(&std::env::var("RMI_NANBEIGE_MODEL").unwrap())
             .unwrap();
     let oracle_path = std::env::var("RMI_NANBEIGE_ORACLE_TRACE").unwrap();
-    let read = |path: &std::path::Path| -> Vec<serde_json::Value> {
-        std::fs::read_to_string(path)
-            .unwrap()
-            .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect()
-    };
+    let read = read_manifest;
     let oracle = read(std::path::Path::new(&oracle_path));
     let prompt = std::env::var("RMI_NANBEIGE_PROMPT").unwrap_or_else(|_| "Hello".into());
     let tokenizer = load_tokenizer(|k| loader.metadata(k).cloned()).unwrap();
@@ -395,4 +438,186 @@ fn nanbeige_matches_oracle_bit_for_bit() {
         }
     }
     std::fs::remove_file(trace).unwrap();
+}
+
+/// How far the F16 KV path may sit from upstream's F16 KV path.
+///
+/// Measured 2026-12-18 on Nanbeige4.3-3B Q8_0, F16 KV, prompt "Hello", two
+/// greedy steps, against the scalar oracle at llama.cpp `b96806d`:
+///
+/// | checkpoint | relative L2 (engine vs oracle) |
+/// | --- | --- |
+/// | `attn_values` | 1.0e-2 (worst layer/step) |
+/// | `attn_proj` | 1.2e-2 (worst layer/step) |
+/// | `result_output` (logits) | 1.8e-3 (worst step) |
+///
+/// The bounds below sit an order of magnitude above those numbers and well
+/// below the "gross error" level (`1e-1` relative is a wrong norm, a wrong
+/// RoPE or a transposed layout).  They are regression alarms, not an error
+/// budget: they catch a change in the F16 KV path, they do not certify it.
+const F16_KV_ATTENTION_RELATIVE_L2: f64 = 5e-2;
+const F16_KV_LOGITS_RELATIVE_L2: f64 = 1e-2;
+
+#[test]
+#[cfg(feature = "parity-trace")]
+#[ignore = "requires RMI_NANBEIGE_MODEL, RMI_NANBEIGE_ORACLE_TRACE_F16"]
+fn nanbeige_f16_kv_matches_the_oracle_within_the_declared_tolerance() {
+    use rust_model_inference::app::cli::KvFormat;
+    use rust_model_inference::core::tokenizer::load_tokenizer;
+    let loader =
+        rust_model_inference::GGUFLoader::from_file(&std::env::var("RMI_NANBEIGE_MODEL").unwrap())
+            .unwrap();
+    let oracle_path = std::env::var("RMI_NANBEIGE_ORACLE_TRACE_F16").unwrap();
+    let oracle = read_manifest(std::path::Path::new(&oracle_path));
+    let prompt = std::env::var("RMI_NANBEIGE_PROMPT").unwrap_or_else(|_| "Hello".into());
+    let tokenizer = load_tokenizer(|k| loader.metadata(k).cloned()).unwrap();
+    let tokens = tokenizer.encode(
+        &prompt,
+        EncodeOptions {
+            add_special: true,
+            parse_special: true,
+        },
+    );
+    assert_eq!(
+        serde_json::json!(tokens),
+        oracle[0]["token_ids"],
+        "tokenizer IDs"
+    );
+    let max_tokens = oracle.last().unwrap()["token_ids"]
+        .as_array()
+        .unwrap()
+        .len();
+    let trace =
+        std::env::temp_dir().join(format!("nanbeige-f16-rust-{}.jsonl", std::process::id()));
+    std::env::set_var("RMI_PARITY_TRACE", &trace);
+    rust_model_inference::models::llama::run_inference_tokens(
+        &loader,
+        tokens,
+        max_tokens,
+        0.0,
+        1,
+        false,
+        false,
+        KvFormat::F16,
+        512,
+        1.0,
+    )
+    .unwrap();
+    let rust = read_manifest(&trace);
+    assert_eq!(
+        rust.len(),
+        oracle.len(),
+        "trace count; retained {}",
+        trace.display()
+    );
+
+    let mut worst_attention = 0.0f64;
+    let mut worst_logits = 0.0f64;
+    for (index, (actual, expected)) in rust.iter().zip(&oracle).enumerate() {
+        if actual.get("token_ids").is_some() {
+            assert_eq!(actual["name"], expected["name"]);
+            assert_eq!(actual["token_ids"], expected["token_ids"]);
+            continue;
+        }
+        for key in ["name", "layer", "step", "shape", "len", "occurrence"] {
+            assert_eq!(
+                actual[key],
+                expected[key],
+                "record {index}, field {key}; retained {}",
+                trace.display()
+            );
+        }
+        if actual.get("binary_path").is_none() {
+            continue;
+        }
+        let (relative, differing, len) = record_gap(actual, expected);
+        let name = actual["name"].as_str().unwrap();
+        if name == "result_output" {
+            worst_logits = worst_logits.max(relative);
+            assert!(
+                relative <= F16_KV_LOGITS_RELATIVE_L2,
+                "logits relative L2 {relative:.4e} exceeds the declared bound \
+                 {F16_KV_LOGITS_RELATIVE_L2:.1e}; record={index} step={}; retained {}",
+                actual["step"],
+                trace.display()
+            );
+        } else if name.starts_with("attn_") {
+            worst_attention = worst_attention.max(relative);
+            assert!(
+                relative <= F16_KV_ATTENTION_RELATIVE_L2,
+                "{name} relative L2 {relative:.4e} exceeds the declared bound \
+                 {F16_KV_ATTENTION_RELATIVE_L2:.1e}; record={index} layer={} step={}; \
+                 {differing}/{len} elements differ; retained {}",
+                actual["layer"],
+                actual["step"],
+                trace.display()
+            );
+        }
+    }
+    println!(
+        "F16 KV against the oracle: worst attention relative L2 {worst_attention:.4e}, \
+         worst logits relative L2 {worst_logits:.4e}"
+    );
+    for record in &rust {
+        if let Some(path) = record["binary_path"].as_str() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let _ = std::fs::remove_file(trace);
+}
+
+/// The F16 KV path may not cost more than the F16 format itself.
+///
+/// This one needs no oracle: the F32 KV path is the reference (it is
+/// bit-exact against upstream), so the F16 KV run is compared against the
+/// F32 KV run of the same model.
+///
+/// Measured 2026-12-18 on the fixture below (five tokens, greedy): relative
+/// L2 1.7e-2 in a SIMD build, 2.4e-2 in a scalar build (`RMI_SCALAR=1`) --
+/// the two differ because the F16 dot product has its own scalar and SIMD
+/// accumulation orders.  The greedy token is the same in every case.  The
+/// gap also grows with the context (2.0e-3 at two tokens, 1.8e-2 at
+/// sixteen), so this is a fixture, not a bound on the format.
+const F16_KV_FORMAT_FLOOR_RELATIVE_L2: f64 = 5e-2;
+
+#[test]
+#[ignore = "requires RMI_NANBEIGE_MODEL"]
+fn nanbeige_f16_kv_stays_inside_the_f16_rounding_floor() {
+    use rust_model_inference::app::cli::KvFormat;
+    use rust_model_inference::models::llama::trunk::LlamaSession;
+    let loader =
+        rust_model_inference::GGUFLoader::from_file(&std::env::var("RMI_NANBEIGE_MODEL").unwrap())
+            .unwrap();
+    let tokens = [166100u32, 52338, 152372, 1716, 152956];
+    let mut f32_session = LlamaSession::from_source(&loader, 1, KvFormat::F32, 32).unwrap();
+    let f32_logits = f32_session.forward_logits_per_token(&tokens).unwrap();
+    let mut f16_session = LlamaSession::from_source(&loader, 1, KvFormat::F16, 32).unwrap();
+    let f16_logits = f16_session.forward_logits_per_token(&tokens).unwrap();
+
+    let mut diff = 0.0f64;
+    let mut norm = 0.0f64;
+    for (a, b) in f32_logits.iter().zip(&f16_logits) {
+        diff += ((a - b) as f64) * ((a - b) as f64);
+        norm += (*b as f64) * (*b as f64);
+    }
+    let relative = (diff / norm).sqrt();
+    assert!(
+        relative <= F16_KV_FORMAT_FLOOR_RELATIVE_L2,
+        "the F16 KV path moved the logits by relative L2 {relative:.4e}, more than the \
+         declared floor {F16_KV_FORMAT_FLOOR_RELATIVE_L2:.1e}"
+    );
+    let argmax = |values: &[f32]| {
+        values
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(index, _)| index)
+            .unwrap()
+    };
+    assert_eq!(
+        argmax(&f32_logits),
+        argmax(&f16_logits),
+        "the F16 KV path changed the greedy token"
+    );
+    println!("F32 KV vs F16 KV: relative L2 {relative:.4e}");
 }

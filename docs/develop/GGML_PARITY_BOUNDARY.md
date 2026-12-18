@@ -407,6 +407,96 @@ guard 的）。共享脚本 `tools/oracle/shared/build_llama_oracle.sh` **没有
 的其他模型在 x86 上的对拍基准就是「SSE2 oracle」那份记录，换基准等于换掉它们已验证的
 数字，要换得逐个模型重跑（见 TODO-133）。
 
+### 共享 oracle 的「真标量」是**可选**的，不是默认（2026-12-18）
+
+`tools/oracle/shared/build_llama_oracle.sh` 现在支持 `RMI_ORACLE_SCALAR=1`：它在**源码层**
+把 `defined(__SSE2__)` 换成 `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))` 并加
+`-DGGML_RMI_NO_SSE2`，与 `tools/oracle/nanbeige/build_oracle.sh` 同一手法。两种模式都验过：
+
+| 模式 | `ggml_vec_swiglu_f32` 里的 SSE2 指令数 | 用途 |
+| --- | --- | --- |
+| 默认（`RMI_ORACLE_SCALAR=0`） | 6（**SSE2 oracle**） | 其它模型在 x86 上已验证的基准数字 |
+| `RMI_ORACLE_SCALAR=1` | 0（**真标量**） | 排错：与仓库 `RMI_SCALAR=1` 构建同口径 |
+
+**为什么不是默认**：共享脚本服务的模型（Qwen3 等）当初就是拿「SSE2 oracle」测出它们
+的数字的；换默认等于换掉那些已验证的基准，要**逐个模型重跑**。
+
+**但「SSE2 是差异的来源」这个猜测是错的**（2026-12-18 实测）：Qwen3-0.6B 的 Q4_0 档在
+**两种参考下，首个分叉的位置与数值完全相同** —— `attn_proj` layer 0 row 0 element 1，
+引擎 `0x3fcf130e` vs 参考 `0x3fcf130d`（1 ULP）；「a」这个 prompt 下 11397/13312 个
+元素不同、逐行相对 L2 最大 1.9e-7（另两个 prompt 上最大的逐行相对 L2 3.3e-4 / 8.1e-4，
+那是被**激活量化档位翻转**放大的，不是算术错误）。两种参考只有「多少个元素不同」略有
+差别（SSE2 参考的 SiLU 是多项式，会多移几个元素），**首个分叉点不动** ⇒ 差异在
+**引擎自己的量化 matmul 归约顺序**里，与 oracle 怎么构建无关。这也正是仓库既有的口径
+（`tests/inference_parity.rs`：量化 matmul 的累加顺序差是末位差，不该用逐位卡）。
+
+### F16 KV 的注意力：上游把 query 与概率也**舍入到 F16**（2026-12-18）
+
+F16 KV 的注意力**在任何架构上都不可能与上游逐位一致** —— 这不是归约顺序问题，是
+**算子的精度等级**不同。
+
+**机制**（`ggml/src/ggml-cpu/ggml-cpu.c`）：
+
+```c
+[GGML_TYPE_F16] = {
+    .from_float   = (ggml_from_float_t) ggml_cpu_fp32_to_fp16,
+    .vec_dot      = (ggml_vec_dot_t) ggml_vec_dot_f16,
+    .vec_dot_type = GGML_TYPE_F16,   // <== src0 是 F16 ⇒ src1 也要变成 F16
+    .nrows        = 1,
+},
+```
+
+F16 KV cache 让上游把注意力算成两个 `ggml_mul_mat`：`kq = mul_mat(k_f16, q_f32)` 与
+`kqv = mul_mat(v_f16, probs_f32)`。而 `ggml_compute_forward_mul_mat` 里有
+
+```c
+if (src1->type != vec_dot_type) { ... from_float(...) }   // F32 的 src1 被舍入成 F16
+```
+
+⇒ **query 与 softmax 概率都被舍入到 F16**，两个点积都是 **F16 × F16**（累加器是
+`ggml_float`，即 f64）。这一段在 ggml 的**通用**代码里，与架构无关。
+
+**本仓库的做法**（`src/models/llama/trunk/forward.rs::attention_head_f16` +
+`src/ops/dot.rs::dot_f16_f32` / `vec_mad_f16_f32`）：**key 是 F16（存储格式），query 与
+概率保持 F32**，点积在 F32 里累加。⇒ **本仓库这一侧更精确**。
+
+**实测（三层证据，Nanbeige4.3-3B Q8_0，x86-64，llama.cpp `b96806d`）**：
+
+1. *ggml 层*：同一个 F32 激活、同一个 F16 权重，`mul_mat(F16, F32)` 与
+   `mul_mat(F32, F32)` 的相对差 1.4e-6…1.7e-5（n = 64 / 128 / 3072）——**只**因为
+   激活被舍入成了 F16。
+2. *模型层*：拿 trace 里的 `q_rope` / `k_rope` / `v_proj` 重建 layer 0 的注意力输出，
+   三种候选算术里只有一种能对上：
+   - 「key F16 + query F16 + 概率 F16」对上**上游**的 F16 KV trace，相对 L2 **2.1e-8**；
+   - 「key F16 + query F32 + 概率 F32」对上**本仓库**的 F16 KV trace，相对 L2 **6.1e-7**；
+   - 其它组合都在 1e-4…1e-3 量级，对不上任何一侧。
+3. *差在哪一步*：step 0（只有一个缓存 token，softmax 概率恒为 1）两侧只差 **1 ULP**
+   —— 那时还没进概率；step ≥ 1（概率不再是 1）才分叉，机制与「上游把 query 舍入成
+   F16 ⇒ 分数变了 ⇒ 概率变了」完全吻合。
+
+**差距有多大**：F16 KV 下引擎与上游的 `attn_values` 相对 L2 最大 **1.2e-2**（layer/step
+最坏值），最终 logits 相对 L2 最大 **1.8e-3**；**两侧的 greedy token 相同**
+（`[165999,165999]`）。而且这**小于 F16 格式自身的代价**：把 KV 从 F32 换成 F16，
+上游侧 logits 位移 1.6e-3、本仓库侧 1.7e-3 ⇒ 两侧的 F16 KV 互差（1.5e-3）落在
+**格式噪声地板以内**。
+
+**它是怎么变成现在这样的**（git 历史）：Nanbeige4.2 的 PR（`a2221fe4`）里
+`attention_head_f16` **就是上游的算术**（`f32_slice_to_f16(q)` → `dot_f16` →
+`f32_slice_to_f16(probabilities)` → `dot_f16`）⇒ aarch64/NEON 上 F16 KV 逐位一致
+（4618 条记录）测的就是那一版。紧接着的 `29ac375e` 把它**改回仓库基线**
+（`dot_f16_f32` + online softmax，**不**舍入 query 与概率），理由写在提交信息里：
+「Restore the baseline exact math so no other model silently shifts」—— 因为那是
+**所有 llama 族模型共用**的路径。⇒ 逐位性是在那次回退里丢掉的，**与架构无关**。
+
+⇒ **口径**：
+
+- F16 KV 的注意力**不声明与上游逐位一致**（任何架构都不声明）；
+- 验收按**误差**（`tests/nanbeige.rs` 的 `F16_KV_ATTENTION_RELATIVE_L2` /
+  `F16_KV_LOGITS_RELATIVE_L2`）加**行为等价**（greedy token 相同）；
+- F32 KV 的注意力**仍然逐位**（本仓库这一侧与上游在 F32 上完全一致，见同节第一条）；
+- 要改回上游语义**不是**「修 bug」，是**把更精确的一侧换成更不精确的一侧** —— 需要
+  按共享算子的规矩逐个调用方取证。
+
 ## GDN 归一化：两代 llama.cpp 的两个公式
 
 这不是 `_ggml` 函数，但属于同一类问题：**上游改了结构，仓库必须选一个**，
