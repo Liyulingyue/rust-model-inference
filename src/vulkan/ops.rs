@@ -10441,6 +10441,115 @@ impl<'a> Qwen3Ops<'a> {
         repeat_interleave: bool,
         gate_sigmoid: bool,
     ) -> Result<(), VulkanError> {
+        self.record_qwen35_recurrent_ssm_layout_with_state(
+            commands,
+            bindings,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            alpha,
+            output,
+            state,
+            layer,
+            layer_count,
+            k_heads,
+            v_heads,
+            head_dim,
+            eps,
+            rows,
+            repeat_interleave,
+            gate_sigmoid,
+            false,
+        )
+    }
+
+    /// The same scan with the state stored column-major.
+    ///
+    /// The state is a `head_dim` by `head_dim` matrix per value head, and
+    /// one lane owns one row of it. With the row-major layout the warp's
+    /// read of one column lands on `head_dim` different cache lines and
+    /// uses four bytes of each thirty-two; the private array of the row
+    /// (512 bytes a lane) evicts the lines before the next column reads
+    /// them, so the state is fetched eight times over. The column-major
+    /// layout puts a row's elements `head_dim` apart instead, so the warp
+    /// reads them as one contiguous run and the fetch happens once.
+    ///
+    /// Only the addresses change: every lane still sees the same value in
+    /// the same order, so the scan's arithmetic is bit for bit the one it
+    /// was.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_qwen35_recurrent_ssm_layout_transposed(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        gate: ArenaRegion,
+        beta: ArenaRegion,
+        alpha: ArenaRegion,
+        output: ArenaRegion,
+        state: ArenaRegion,
+        layer: usize,
+        layer_count: usize,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        rows: usize,
+        repeat_interleave: bool,
+        gate_sigmoid: bool,
+    ) -> Result<(), VulkanError> {
+        self.record_qwen35_recurrent_ssm_layout_with_state(
+            commands,
+            bindings,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            alpha,
+            output,
+            state,
+            layer,
+            layer_count,
+            k_heads,
+            v_heads,
+            head_dim,
+            eps,
+            rows,
+            repeat_interleave,
+            gate_sigmoid,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_qwen35_recurrent_ssm_layout_with_state(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        gate: ArenaRegion,
+        beta: ArenaRegion,
+        alpha: ArenaRegion,
+        output: ArenaRegion,
+        state: ArenaRegion,
+        layer: usize,
+        layer_count: usize,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        rows: usize,
+        repeat_interleave: bool,
+        gate_sigmoid: bool,
+        state_transposed: bool,
+    ) -> Result<(), VulkanError> {
         if rows == 0
             || layer >= layer_count
             || k_heads == 0
@@ -10530,6 +10639,7 @@ impl<'a> Qwen3Ops<'a> {
             silu_exp_mode(true),
             u32::from(repeat_interleave),
             u32::from(gate_sigmoid),
+            u32::from(state_transposed),
         ];
         let (x, y) = super::dispatch_grid(v_heads, &self.context.limits)?;
         unsafe {

@@ -332,11 +332,16 @@ impl GdnRuntime {
 
     /// Record one layer: the projection, the convolution, the scan and the
     /// output projection.
+    ///
+    /// `state_transposed` picks the layout the scan reads the state in: the
+    /// column-major one fetches it once, the row-major one fetches it eight
+    /// times over. Both give the same numbers.
     pub(crate) fn record(
         &self,
         commands: &TokenCommands<'_>,
         layer: usize,
         rows: usize,
+        state_transposed: bool,
     ) -> Result<(), VulkanError> {
         let bound = self
             .layers
@@ -448,28 +453,52 @@ impl GdnRuntime {
             true,
         )?;
         commands.mark("gdn.conv");
-        self.runtime.ops.record_qwen35_recurrent_ssm_layout(
-            commands,
-            bound.ssm,
-            self.q,
-            self.k,
-            self.v,
-            self.z,
-            self.beta,
-            self.alpha,
-            self.attn,
-            self.ssm_state,
-            layer,
-            shape.layer_count,
-            shape.n_group,
-            shape.dt_rank,
-            shape.head_v_dim,
-            shape.eps,
-            rows,
-            false,
-            // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
-            true,
-        )?;
+        if state_transposed {
+            self.runtime.ops.record_qwen35_recurrent_ssm_layout_transposed(
+                commands,
+                bound.ssm,
+                self.q,
+                self.k,
+                self.v,
+                self.z,
+                self.beta,
+                self.alpha,
+                self.attn,
+                self.ssm_state,
+                layer,
+                shape.layer_count,
+                shape.n_group,
+                shape.dt_rank,
+                shape.head_v_dim,
+                shape.eps,
+                rows,
+                false,
+                // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
+                true,
+            )?;
+        } else {
+            self.runtime.ops.record_qwen35_recurrent_ssm_layout(
+                commands,
+                bound.ssm,
+                self.q,
+                self.k,
+                self.v,
+                self.z,
+                self.beta,
+                self.alpha,
+                self.attn,
+                self.ssm_state,
+                layer,
+                shape.layer_count,
+                shape.n_group,
+                shape.dt_rank,
+                shape.head_v_dim,
+                shape.eps,
+                rows,
+                false,
+                true,
+            )?;
+        }
         commands.mark("gdn.scan");
         // The output projection. It reads the layer's output, not the
         // block's input, so its width is the values' width. Its
@@ -744,7 +773,7 @@ mod tests {
             .collect();
         runtime.write_input(&input).unwrap();
         let commands = TokenCommands::begin(context).unwrap();
-        runtime.record(&commands, 0, rows).unwrap();
+        runtime.record(&commands, 0, rows, true).unwrap();
         commands.submit_and_wait().unwrap();
         let mut got = vec![0.0f32; rows * n_embd];
         runtime.read(rows, &mut got).unwrap();
@@ -772,7 +801,7 @@ mod tests {
         };
         let bound = &runtime.layers[0];
         time("whole", &mut |commands| {
-            runtime.record(commands, 0, rows).unwrap();
+            runtime.record(commands, 0, rows, false).unwrap();
         });
         time("qkv", &mut |commands| {
             runtime
@@ -822,7 +851,7 @@ mod tests {
         };
         let bound = &runtime.layers[0];
         time("whole", &mut |commands| {
-            runtime.record(commands, 0, rows).unwrap();
+            runtime.record(commands, 0, rows, false).unwrap();
         });
         time("qkv", &mut |commands| {
             runtime
@@ -862,6 +891,122 @@ mod tests {
     /// sigmoid gate, and the output projection.
     #[test]
     #[ignore = "requires a physical Vulkan device"]
+    /// The column-major state gives the same numbers as the row-major one.
+    ///
+    /// The scan reads the state with one lane per row. The row-major
+    /// layout puts a lane's row `head_dim` elements apart, so the warp's
+    /// read of one column lands on `head_dim` cache lines and uses four
+    /// bytes of each thirty-two; the column-major layout puts the elements
+    /// the warp reads together. Only the addresses change, so the two
+    /// layouts have to agree bit for bit -- and so does the state itself.
+    #[test]
+    fn the_transposed_state_gives_the_same_numbers() {
+        let context = context();
+        let (n_embd, key_dim, value_dim, d_conv, n_group, dt_rank, head_v_dim) =
+            (64usize, 32usize, 32usize, 4usize, 2usize, 2usize, 16usize);
+        let conv_dim = 2 * key_dim + value_dim;
+        let rows = 2usize;
+        let eps = 1e-6f32;
+
+        let qkv_bytes = q8_matrix(n_embd, conv_dim, 1);
+        let gate_bytes = q8_matrix(n_embd, value_dim, 5);
+        let beta_bytes = q8_matrix(n_embd, dt_rank, 9);
+        let alpha_bytes = q8_matrix(n_embd, dt_rank, 13);
+        let output_bytes = q8_matrix(value_dim, n_embd, 17);
+        let qkv = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &qkv_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            conv_dim,
+        ));
+        let gate = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &gate_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            value_dim,
+        ));
+        let beta = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &beta_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let alpha = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &alpha_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let output = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &output_bytes,
+            crate::GGMLType::Q8_0,
+            value_dim,
+            n_embd,
+        ));
+        let conv: Vec<f32> = (0..conv_dim * d_conv)
+            .map(|i| 0.1 + (i % 7) as f32 * 0.03)
+            .collect();
+        let dt: Vec<f32> = (0..dt_rank).map(|i| -0.2 + i as f32 * 0.05).collect();
+        let a: Vec<f32> = (0..dt_rank).map(|i| 0.5 + i as f32 * 0.1).collect();
+        let norm: Vec<f32> = (0..head_v_dim).map(|i| 0.75 + i as f32 * 0.02).collect();
+
+        let shape = GdnShape {
+            n_embd,
+            conv_dim,
+            key_dim,
+            value_dim,
+            d_conv,
+            n_group,
+            dt_rank,
+            head_v_dim,
+            eps,
+            layer_count: 1,
+        };
+        let layers = vec![GdnLayerInput {
+            qkv: &qkv,
+            gate: &gate,
+            beta: &beta,
+            alpha: &alpha,
+            output: &output,
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            norm: &norm,
+        }];
+        let input: Vec<f32> = (0..rows * n_embd)
+            .map(|i| (0.21 * i as f32).sin())
+            .collect();
+
+        // The two layouts, each on its own runtime so each keeps its own
+        // state.
+        let mut outputs = Vec::new();
+        for transposed in [false, true] {
+            let runtime = GdnRuntime::new(context, rows, shape, &layers).unwrap();
+            runtime.write_input(&input).unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            runtime.record(&commands, 0, rows, transposed).unwrap();
+            commands.submit_and_wait().unwrap();
+            let mut got = vec![0.0f32; rows * n_embd];
+            runtime.read(rows, &mut got).unwrap();
+            outputs.push(got);
+        }
+
+        // Bit for bit: the layouts differ in the addresses they use, not in
+        // the arithmetic.
+        assert_eq!(
+            outputs[0].len(),
+            outputs[1].len(),
+            "the two layouts have to produce the same number of values"
+        );
+        for (index, (a, b)) in outputs[0].iter().zip(outputs[1].iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "value {index} differs: {a} against {b}"
+            );
+        }
+    }
+
     fn the_recurrent_layer_matches_the_host() {
         let context = context();
         // Qwen4's shapes, small: two key groups of sixteen, two value heads
@@ -945,7 +1090,7 @@ mod tests {
             .collect();
         runtime.write_input(&input).unwrap();
         let commands = TokenCommands::begin(context).unwrap();
-        runtime.record(&commands, 0, rows).unwrap();
+        runtime.record(&commands, 0, rows, true).unwrap();
         commands.submit_and_wait().unwrap();
         let mut got = vec![0.0f32; rows * n_embd];
         runtime.read(rows, &mut got).unwrap();

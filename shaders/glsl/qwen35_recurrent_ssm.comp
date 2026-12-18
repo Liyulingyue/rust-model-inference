@@ -36,6 +36,11 @@ layout(push_constant) uniform PC {
     // The output gate: 0 is Qwen3.5's silu gate, 1 is Qwen4's sigmoid
     // gate. Qwen4's GDN differs from Qwen3.5's in exactly that gate.
     uint gate_sigmoid;
+    // The state's layout: 0 is row-major (one lane per row), 1 is
+    // column-major. The column-major layout puts the elements a warp
+    // reads together, so the state is fetched once instead of eight
+    // times over.
+    uint state_transposed;
 } pc;
 
 shared float output_values[128];
@@ -59,10 +64,15 @@ void main() {
     uint state_head = pc.state_word + (pc.layer * pc.v_heads + value_head) * pc.head_dim * pc.head_dim;
     // Existing head_dim <= 128 bounds one state row per lane.
     float state_values[128];
+    // The row a lane owns is `row`; the layout decides where that row's
+    // elements sit. The values are the same either way, so the scan's
+    // arithmetic does not depend on the layout.
     for (uint row = lane; row < pc.head_dim; row += 128u) {
         for (uint column = 0u; column < pc.head_dim; column++) {
-            state_values[column] =
-                uintBitsToFloat(arena.data[state_head + row * pc.head_dim + column]);
+            uint index = pc.state_transposed != 0u
+                ? column * pc.head_dim + row
+                : row * pc.head_dim + column;
+            state_values[column] = uintBitsToFloat(arena.data[state_head + index]);
         }
     }
     for (uint token = 0u; token < pc.rows; token++) {
@@ -172,8 +182,10 @@ void main() {
     }
     for (uint row = lane; row < pc.head_dim; row += 128u) {
         for (uint column = 0u; column < pc.head_dim; column++) {
-            arena.data[state_head + row * pc.head_dim + column] =
-                floatBitsToUint(state_values[column]);
+            uint index = pc.state_transposed != 0u
+                ? column * pc.head_dim + row
+                : row * pc.head_dim + column;
+            arena.data[state_head + index] = floatBitsToUint(state_values[column]);
         }
     }
 }

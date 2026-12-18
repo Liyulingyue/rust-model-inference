@@ -290,7 +290,7 @@ impl Qwen4DeviceChain {
             )
             .map_err(|e| e.to_string())?;
         commands.mark("chain.copy1");
-        gdn.record(&commands, index, rows)
+        gdn.record(&commands, index, rows, true)
             .map_err(|e| e.to_string())?;
         // The recurrent layer's output is already on the device: hand it to
         // the mixer that folds it back into the residual.
@@ -401,7 +401,7 @@ impl Qwen4DeviceChain {
                         gdn.input(),
                     )
                     .map_err(|e| e.to_string())?;
-                gdn.record(&commands, index, rows)
+                gdn.record(&commands, index, rows, true)
                     .map_err(|e| e.to_string())?;
             }
             None => {
