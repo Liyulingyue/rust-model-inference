@@ -628,7 +628,7 @@ pub fn run_qwen_drive_cli(options: QwenDriveCliOptions, threads: usize) -> Resul
         let mut writer = BufWriter::new(file);
         match &options.head {
             QwenDriveHead::Planner(_) => {
-                let planner = PlanningExpert::from_source(head.as_ref())?;
+                let planner = PlanningExpert::from_source(head.as_ref(), options.compute)?;
                 let scenes = read_planning_scenes(
                     options.scenes.as_deref().expect("validated planner scenes"),
                     options
@@ -638,7 +638,10 @@ pub fn run_qwen_drive_cli(options: QwenDriveCliOptions, threads: usize) -> Resul
                     None,
                 )?;
                 for scene in &scenes {
+                    let vision_started = std::time::Instant::now();
                     let (projected, grids) = encode_images(&encoder, scene, &pool)?;
+                    let vision = vision_started.elapsed();
+                    let prefill_started = std::time::Instant::now();
                     let prefill = prefill_scene(
                         &mut model,
                         &tokenizer,
@@ -650,6 +653,8 @@ pub fn run_qwen_drive_cli(options: QwenDriveCliOptions, threads: usize) -> Resul
                         planner.config().max_reasoning_tokens,
                         options.compute,
                     )?;
+                    let prefill_elapsed = prefill_started.elapsed();
+                    let planner_started = std::time::Instant::now();
                     let batch = planner.sample(
                         &prefill.cache,
                         prefill.anchor,
@@ -659,6 +664,12 @@ pub fn run_qwen_drive_cli(options: QwenDriveCliOptions, threads: usize) -> Resul
                         options.seed as u64,
                         pool.as_ref(),
                     )?;
+                    eprintln!(
+                        "[drive-timing] vision={:.3}s prefill={:.3}s planner={:.3}s",
+                        vision.as_secs_f64(),
+                        prefill_elapsed.as_secs_f64(),
+                        planner_started.elapsed().as_secs_f64(),
+                    );
                     serde_json::to_writer(
                         &mut writer,
                         &PlanningPrediction {

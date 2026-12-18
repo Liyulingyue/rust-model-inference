@@ -99,16 +99,17 @@ temporary file and publishes it with an atomic rename.
 
 ## Device path
 
-The planning path takes `--compute vulkan`. Two graphs reach the device:
+The planning path takes `--compute vulkan`. Three graphs reach the device:
 
 | Graph | Device coverage |
 | --- | --- |
 | VLM decoder (`qwen35`) | resident device graph, one submission per chunk (`scope=resident_hybrid_decoder backend=Vulkan`) |
-| Planner head (`qwen_drive_planner`) | the 32 layers' linear projections (`scope=linear backend=Vulkan rows=50`), BF16 weights uploaded once |
+| Planner head (`qwen_drive_planner`), linear layers | the 32 layers' projections (`scope=linear backend=Vulkan rows=50`), BF16 weights uploaded once |
+| Planner head, attention | the attention over the joint scene/self key set runs on the device |
 
 Everything else stays on the host: the CLIP vision tower (mmproj), the
-planner's attention / waypoint mRoPE / RMSNorm / adaLN fusion, and the whole
-perception head. The perception head has no device kernels for
+planner's waypoint mRoPE / RMSNorm / adaLN fusion, and the whole perception
+head. The perception head has no device kernels for
 `grid_sample_bilinear`, `voxel_pool_depth` or `ms_deform_attn`, so the
 perception path still has no complete device path.
 
@@ -118,27 +119,31 @@ frames each, 50-point trajectory, `--num-steps 10`):
 
 | Configuration | Wall clock | User CPU | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `--compute cpu` | 16m15.9s | 10451 s | 11.4 GiB |
+| `--compute cpu` | 16m56.2s | 10594 s | 11.4 GiB |
 | VLM on the device, planner on the host | 10m15.9s | 1388 s | 18.5 GiB |
-| `--compute vulkan` (VLM + planner projections) | 9m43.6s | 918 s | 19.1 GiB |
+| `--compute vulkan`, planner projections on the device | 9m43.6s | 918 s | 19.1 GiB |
+| `--compute vulkan`, planner attention on the device too | **7m34.4s** | 791 s | 19.1 GiB |
 
-End to end the device path is 1.67x faster; the resident VLM graph accounts
-for 6m00s of that and the planner's projection-level offload for 32s. A
-second device run took 9m58.3s (893 s user CPU), so the device wall clock
-moves by about 3% between runs while the output stays bit-identical. The
-device side ran 1849 submissions and 563 weight uploads (10.08 GB) per scene.
-The CLIP tower is the largest remaining host cost (3.1s to 17.7s per frame).
+End to end the device path is 2.24x faster. The phase split is
+`vision=85.3s prefill=761.2s planner=166.7s` on the host and
+`vision=82.3s prefill=363.1s planner=7.6s` on the device: the resident VLM
+graph halves the prefill, and the planner's phase drops from 166.7s to 7.6s
+once its attention leaves the host, because the scalar kernel walks the
+whole scene KV for every query and every head. The planner's
+projection-level offload is worth 32s of that.
 
 The device path is numerically close to the CPU path but not bit-identical:
-the trajectories differ by at most 0.0406 m over a 6.4 m range (0.63%). The
-resident VLM graph accounts for 0.0403 m of that and the planner's device
-projections for 0.0003 m, because the BF16 dot product accumulates in a
+the trajectories differ by at most 0.0403 m over a 6.4 m range (0.63%). The
+resident VLM graph accounts for nearly all of that and the planner's device
+kernels for the rest, because the BF16 dot product accumulates in a
 different order. The CPU path stays the bit-exact reference.
 
-A resident device graph for the planner would remove the per-projection fence
-(about 2.5 ms each) that currently caps its offload benefit; it needs device
-kernels for the three-axis waypoint mRoPE and for the attention over the
-joint scene/self KV.
+What the planner still needs is a resident device graph: every projection
+and every attention pays its own fence (about 2.5 ms each), and the joint
+scene/self key set is uploaded again for every layer and step. The mRoPE,
+the RMSNorm and the adaLN fusion also stay on the host, and they need their
+own device kernels (the three-axis waypoint mRoPE is not the four-axis
+interleaved one the text tower uses).
 
 ## Validation
 
