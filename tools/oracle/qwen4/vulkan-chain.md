@@ -172,7 +172,7 @@ block 布局里 → 下一步是布局，不是提交结构，也不是共享专
 | 段 | µs | 说明 |
 | --- | ---: | --- |
 | **chain.experts** | **273** | router 81 + route 27 + gate_up 107 + silu 6 + down 51 |
-| **gdn.scan** | **189** | 状态扫描：只动 64 KB 的状态 ✓，比读 18 MB 的 qkv 还慢 ✓ |
+| gdn.scan | 126 | 状态扫描：只动 64 KB 的状态 ✓（workgroup 改成 128 lane ✓ 之后 ✓，原来 189 ✓） |
 | gdn.qkv | 96 | 18.4 MB ✓ |
 | gdn.gate / gdn.out | 51 / 55 | 各 8.4 MB ✓ |
 | 两个 mixer | 253 | norms 50 + 低秩 74 + 门 54 + 逐元素 16 |
@@ -182,6 +182,11 @@ block 布局里 → 下一步是布局，不是提交结构，也不是共享专
 
 **多发一遍并行的 dispatch 是免费的** ✓（实测：把 mixer 的四个 norm 多发一遍 ✓，层时间
 不变 ✓）→ 所以「层里有 32 个 dispatch」不是重点 ✓，**依赖链的长度**才是 ✓。
+
+**一个 dispatch 慢，不一定是它读的字节多** ✓：状态扫描只动 64 KB 的状态 ✓，却比读
+18 MB 的 qkv 还慢一倍 ✓。原因是它**每个 lane 的活多** ✓、而 workgroup 只有两个 warp
+藏不住访存延迟 ✓（一个 workgroup 落在一个 SM 上 ✓）→ 改成 128 lane ✓（一个 lane 一行
+✓）后 189 → 126 µs ✓，decode 快 4.02% ✓。
 
 ### 设备的账：每 token 2.49 GB，只跑出 35 GB/s
 
