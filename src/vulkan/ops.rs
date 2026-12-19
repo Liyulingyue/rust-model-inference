@@ -1076,6 +1076,36 @@ pub(crate) enum GpuWeightLayout {
     Transposed,
 }
 
+/// The layout a dense projection should read its weight in.
+///
+/// The transposed Q8_0 layout turns the weight reads into one contiguous
+/// run per warp, which is 2.4-2.7x the bandwidth of the native layout on
+/// the aarch64 box -- but only for a projection with many output rows. The
+/// hyper-connection mixer's low-rank projection reads 11.7 GB/s in it
+/// against 74.1 in the native layout, because a warp would read a tile of
+/// 64 rows it does not need, and the attention's key and value projections
+/// read 16.7 GB/s against 64.4.
+///
+/// The rule is by shape, and the reduction order does not move, so the
+/// numbers are the same either way. The measurements are in
+/// `qwen4_dense_layouts_on_the_model_shapes`.
+pub(crate) fn dense_projection_layout(
+    context: &VulkanContext,
+    format: GpuWeightFormat,
+    n_in: usize,
+    n_out: usize,
+) -> GpuWeightLayout {
+    if format == GpuWeightFormat::Q8_0
+        && context.supports_integer_dot_product()
+        && n_out >= 4096
+        && n_in >= 1024
+    {
+        GpuWeightLayout::Transposed
+    } else {
+        GpuWeightLayout::Native
+    }
+}
+
 impl GpuWeightFormat {
     /// The layout the device kernels should read this weight in.
     ///
@@ -1228,7 +1258,7 @@ impl GpuMatmulSpec {
         self.mode == GpuMatmulMode::WeightOnly || self.format.uses_f32_input()
     }
 
-    fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
+    pub(crate) fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
         if self.mode == GpuMatmulMode::WeightOnly {
             GpuWeightLayout::Native
         } else {
@@ -1946,6 +1976,22 @@ pub(crate) struct TokenCommands<'a> {
     command: vk::CommandBuffer,
     guard: MutexGuard<'a, super::CommandSubmission>,
     held: HeldGuard,
+    /// The marks of this submission: the query each one wrote and its name.
+    ///
+    /// Empty unless the timestamp trace is on, so the common path pays
+    /// nothing for it.
+    marks: std::cell::RefCell<Vec<(u32, &'static str)>>,
+}
+
+/// Whether the timestamp trace is on.
+///
+/// The trace writes a timestamp at every mark of a submission and prints
+/// the timeline after it, so the phases of a layer can be told apart on
+/// the device's own clock instead of on the host's, which only ever sees
+/// the submission as a whole.
+pub(crate) fn timestamps_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_GPU_TIMESTAMPS").is_some())
 }
 
 thread_local! {
@@ -1988,12 +2034,88 @@ impl<'a> TokenCommands<'a> {
             .lock()
             .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
         context.begin_commands(&mut guard)?;
-        Ok(Self {
+        let commands = Self {
             context,
             command: context.command_buffer,
             guard,
             held: HeldGuard::take(),
-        })
+            marks: std::cell::RefCell::new(Vec::new()),
+        };
+        // The first mark of a submission: the time before it is the time
+        // the device spent on whatever the submission started with.
+        commands.mark("begin");
+        Ok(commands)
+    }
+
+    /// Mark a point in the submission and name it.
+    ///
+    /// The mark writes a timestamp into the query pool, so the time
+    /// between two marks is the time the device spent between them. The
+    /// mark does nothing when the trace is off.
+    pub(crate) fn mark(&self, label: &'static str) {
+        let Some(pool) = self.context.timestamp_pool else {
+            return;
+        };
+        if !timestamps_enabled() {
+            return;
+        }
+        let mut marks = self.marks.borrow_mut();
+        let index = marks.len() as u32;
+        if index >= self.context.timestamp_capacity {
+            return;
+        }
+        unsafe {
+            let written = self.context.device.cmd_write_timestamp(
+                self.command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                pool,
+                index,
+            );
+        }
+        marks.push((index, label));
+    }
+
+    /// Read the marks back and print the timeline.
+    ///
+    /// The timestamps are the device's own clock: the gap between two
+    /// marks is the time the device spent between them, which is the
+    /// number the host's clock cannot give (it only sees the submission
+    /// as a whole).
+    fn dump_timestamps(&self) {
+        let Some(pool) = self.context.timestamp_pool else {
+            return;
+        };
+        let marks = self.marks.borrow();
+        if marks.is_empty() {
+            return;
+        }
+        let count = marks.len() as u32;
+        let mut ticks = vec![0u64; count as usize];
+        let read = unsafe {
+            self.context.device.get_query_pool_results(
+                pool,
+                0,
+                count,
+                &mut ticks,
+                vk::QueryResultFlags::WAIT | vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_err() {
+            return;
+        }
+        let period = self.context.timestamp_period as f64;
+        let mut previous = ticks[0] as f64;
+        let mut line = String::from("[gpu time]");
+        for (index, label) in marks.iter() {
+            let now = ticks[*index as usize] as f64;
+            line.push_str(&format!(
+                " {}={:.1}us",
+                label,
+                (now - previous) * period / 1000.0
+            ));
+            previous = now;
+        }
+        eprintln!("{line}");
     }
 
     pub(crate) unsafe fn bind(
@@ -2037,7 +2159,9 @@ impl<'a> TokenCommands<'a> {
     }
 
     pub(crate) fn submit_and_wait(mut self) -> Result<(), VulkanError> {
-        self.context.submit_commands(&mut self.guard)
+        self.context.submit_commands(&mut self.guard)?;
+        self.dump_timestamps();
+        Ok(())
     }
 
     /// Submit what has been recorded, wait for it, and start a fresh command
@@ -2048,6 +2172,8 @@ impl<'a> TokenCommands<'a> {
     /// what it has recorded so far (a host read, say) uses this.
     pub(crate) fn submit_and_reopen(&mut self) -> Result<(), VulkanError> {
         self.context.submit_commands(&mut self.guard)?;
+        self.dump_timestamps();
+        self.marks.borrow_mut().clear();
         self.context.begin_commands(&mut self.guard)?;
         Ok(())
     }
@@ -2065,6 +2191,7 @@ impl<'a> TokenCommands<'a> {
             command: self.context.command_buffer,
             guard: self.guard,
             held: self.held,
+            marks: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -2566,8 +2693,26 @@ impl BatchedLinearRuntime {
         n_out: usize,
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
-        let format = spec.format;
         let layout = spec.device_layout(self.ops.context);
+        self.ensure_weight_in_layout(weight_bytes, spec, n_in, n_out, layout, pool)
+    }
+
+    /// Upload a weight in a layout the caller chooses.
+    ///
+    /// The layout is part of the cache key: the same weight bytes can be
+    /// uploaded in the native layout and in the transposed one, and the
+    /// kernel that reads them has to match.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_weight_in_layout(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+        layout: GpuWeightLayout,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+    ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
+        let format = spec.format;
         // The layout is part of the cache key: the same weight bytes can
         // be uploaded in the native layout and in the transposed one, and
         // the kernel that reads them has to match.
@@ -2719,6 +2864,46 @@ impl BatchedLinearRuntime {
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(), VulkanError> {
         let spec = spec.into();
+        let layout = spec.device_layout(self.ops.context);
+        self.matmul_rows_in_layout(
+            weight_bytes,
+            spec,
+            input,
+            rows,
+            n_in,
+            n_out,
+            output,
+            pool,
+            layout,
+        )
+    }
+
+    /// The same matmul with the weight read in a layout the caller chooses.
+    ///
+    /// The transposed layout groups the blocks of a tile of output rows
+    /// together, so a warp reads one contiguous run instead of one sector
+    /// per row: 2.4x the bandwidth of the native layout on the aarch64
+    /// box for a projection with many output rows, and the reduction order
+    /// does not move, so the numbers are the same. The caller picks the
+    /// layout because the shape decides which one wins: a projection with
+    /// few output rows reads slower in it.
+    ///
+    /// The layout travels with the binding, so the upload and the kernel
+    /// that reads the weight always agree on it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_rows_in_layout(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: impl Into<GpuMatmulSpec>,
+        input: &[f32],
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+        output: &mut [f32],
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+        layout: GpuWeightLayout,
+    ) -> Result<(), VulkanError> {
+        let spec = spec.into();
         spec.validate()?;
         let format = spec.format;
 
@@ -2733,7 +2918,8 @@ impl BatchedLinearRuntime {
             output.len(),
         )?;
         let context = self.ops.context;
-        let (key, _) = self.ensure_weight(weight_bytes, spec, n_in, n_out, pool)?;
+        let (key, _) =
+            self.ensure_weight_in_layout(weight_bytes, spec, n_in, n_out, layout, pool)?;
         let bindings = self.weights.get(&key).unwrap().1;
         // The activation copy has to land before the command buffer starts
         // recording. The barrier that begin_commands places is the one that
@@ -5662,6 +5848,45 @@ impl<'a> Qwen3Ops<'a> {
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
             commands.barrier();
+        }
+        Ok(())
+    }
+
+    /// The same dispatch without the barrier that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this dispatch writes. A dispatch that writes a region nothing else
+    /// touches can run next to the dispatch that follows it.
+    pub(crate) fn record_custom_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: Option<OperatorBindings>,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) -> Result<(), VulkanError> {
+        if pipeline < OPERATOR_SHADERS.len()
+            || pipeline >= self.pipelines.len()
+            || push.len() > 32
+            || dispatch
+                .iter()
+                .enumerate()
+                .any(|(i, &n)| n == 0 || n > self.context.limits.max_compute_work_group_count[i])
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid custom operator dispatch".into(),
+            ));
+        }
+        self.recorded_dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            commands.bind(
+                self.pipelines[pipeline],
+                self.context.pipeline_layout,
+                &[bindings.unwrap_or(self.arena_bindings).descriptor_set],
+                std::slice::from_raw_parts(push.as_ptr().cast(), push.len() * 4),
+            );
+            commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
         }
         Ok(())
     }

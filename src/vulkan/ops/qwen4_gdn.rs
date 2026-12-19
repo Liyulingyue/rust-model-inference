@@ -123,6 +123,25 @@ pub(crate) struct GdnRuntime {
     q8k: ArenaRegion,
     q8k_scales: ArenaRegion,
     q4_1_input_sums: ArenaRegion,
+    /// The quantization scratch of the block input.
+    ///
+    /// The query/key/value and the gate projection read the same block
+    /// input, so they share one quantization: it is the same bytes, and
+    /// quantizing it twice was two dispatches and two barriers for one
+    /// result. The two small projections keep a scratch of their own,
+    /// because the block path quantizes for itself and two projections
+    /// writing one scratch would race.
+    scratch: ProjectionScratch,
+    beta_scratch: ProjectionScratch,
+    alpha_scratch: ProjectionScratch,
+}
+
+/// The quantization scratch of one projection.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionScratch {
+    q8: ArenaRegion,
+    scales: ArenaRegion,
+    sums: ArenaRegion,
 }
 
 impl GdnRuntime {
@@ -197,6 +216,19 @@ impl GdnRuntime {
             rows.checked_mul(shape.n_embd)
                 .ok_or(VulkanError::OutOfMemory)?,
         )?;
+        // The quantization scratch of the block input: one for the two
+        // projections that share the quantization, one for each of the two
+        // small projections that quantize for themselves.
+        let mut new_scratch =
+            |layout: &mut BatchedLinearLayout| -> Result<ProjectionScratch, VulkanError> {
+                let q8 = region(&mut layout.size, rows * shape.n_embd)?;
+                let scales = f32_region(&mut layout.size, rows * shape.n_embd.div_ceil(32))?;
+                let sums = f32_region(&mut layout.size, rows * shape.n_embd.div_ceil(32))?;
+                Ok(ProjectionScratch { q8, scales, sums })
+            };
+        let scratch = new_scratch(&mut layout)?;
+        let beta_scratch = new_scratch(&mut layout)?;
+        let alpha_scratch = new_scratch(&mut layout)?;
         let conv_state = f32_region(
             &mut layout.size,
             shape
@@ -262,6 +294,9 @@ impl GdnRuntime {
             q8k,
             q8k_scales,
             q4_1_input_sums,
+            scratch,
+            beta_scratch,
+            alpha_scratch,
         })
     }
 
@@ -313,7 +348,29 @@ impl GdnRuntime {
             ));
         }
         let shape = self.shape;
-        // The four projections of the block input.
+        // The query, key and value projection and the gate projection read
+        // the same block input, so they share one quantization: the same
+        // bytes, and quantizing it twice was two dispatches and two
+        // barriers for one result. The two projections then run without a
+        // barrier between them.
+        let (quantize, push, dispatch) = self.runtime.ops.block_q8_quantization(
+            super::GpuMatmulMode::Prepared,
+            self.input,
+            self.scratch.q8,
+            self.scratch.scales,
+            self.scratch.sums,
+            shape.n_embd,
+            rows,
+            shape.n_embd,
+        )?;
+        self.runtime.ops.record_linear_dispatch(
+            commands,
+            quantize,
+            self.runtime.ops.arena_bindings,
+            &push,
+            dispatch,
+        );
+        commands.mark("gdn.quant");
         self.record_projection(
             commands,
             &bound.qkv,
@@ -321,7 +378,10 @@ impl GdnRuntime {
             shape.conv_dim,
             shape.n_embd,
             rows,
+            self.scratch,
+            false,
         )?;
+        commands.mark("gdn.qkv");
         self.record_projection(
             commands,
             &bound.gate,
@@ -329,7 +389,12 @@ impl GdnRuntime {
             shape.value_dim,
             shape.n_embd,
             rows,
+            self.scratch,
+            false,
         )?;
+        commands.mark("gdn.gate");
+        // The two small projections read the same bytes too, but the block
+        // path quantizes for itself, so they get a scratch of their own.
         self.record_projection(
             commands,
             &bound.beta,
@@ -337,7 +402,10 @@ impl GdnRuntime {
             shape.dt_rank,
             shape.n_embd,
             rows,
+            self.beta_scratch,
+            true,
         )?;
+        commands.mark("gdn.beta");
         self.record_projection(
             commands,
             &bound.alpha,
@@ -345,7 +413,16 @@ impl GdnRuntime {
             shape.dt_rank,
             shape.n_embd,
             rows,
+            self.alpha_scratch,
+            true,
         )?;
+        commands.mark("gdn.alpha");
+        // The convolution reads the query, key and value and the scan reads
+        // the gate and the two state coefficients, so one barrier covers all
+        // four projections.
+        unsafe {
+            commands.barrier();
+        }
         // The convolution and the scan.
         self.runtime.ops.record_qwen35_recurrent_conv(
             commands,
@@ -370,6 +447,7 @@ impl GdnRuntime {
             // is the kernel's second phase.
             true,
         )?;
+        commands.mark("gdn.conv");
         self.runtime.ops.record_qwen35_recurrent_ssm_layout(
             commands,
             bound.ssm,
@@ -392,8 +470,12 @@ impl GdnRuntime {
             // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
             true,
         )?;
+        commands.mark("gdn.scan");
         // The output projection. It reads the layer's output, not the
-        // block's input, so its width is the values' width.
+        // block's input, so its width is the values' width. Its
+        // quantization writes the shared scratch, which is safe: the two
+        // projections that read that scratch are behind the barrier that
+        // precedes the convolution.
         self.record_projection(
             commands,
             &bound.output,
@@ -401,7 +483,10 @@ impl GdnRuntime {
             shape.n_embd,
             shape.value_dim,
             rows,
+            self.scratch,
+            true,
         )?;
+        commands.mark("gdn.out");
         Ok(())
     }
 
@@ -420,6 +505,8 @@ impl GdnRuntime {
         width: usize,
         n_in: usize,
         rows: usize,
+        scratch: ProjectionScratch,
+        quantize: bool,
     ) -> Result<(), VulkanError> {
         let layout = &self.runtime.layout;
         let outputs = [(output, width, width * 4)];
@@ -429,35 +516,71 @@ impl GdnRuntime {
             (self.attn, self.shape.value_dim)
         };
         match projection {
-            GdnProjection::Block(bindings) => self.runtime.ops.record_weight_matmul_rows(
-                commands,
-                *bindings,
-                input,
-                layout.q8,
-                layout.scales,
-                layout.sums,
-                self.q8k,
-                self.q8k_scales,
-                &outputs,
-                n_in,
-                rows,
-                stride,
-            ),
+            GdnProjection::Block(bindings) => {
+                if quantize {
+                    // The block path quantizes for itself, so it needs the
+                    // scratch of its own.
+                    self.runtime.ops.record_weight_matmul_rows_deferred(
+                        commands,
+                        *bindings,
+                        input,
+                        scratch.q8,
+                        scratch.scales,
+                        layout.sums,
+                        self.q8k,
+                        self.q8k_scales,
+                        &outputs,
+                        n_in,
+                        rows,
+                        stride,
+                    )
+                } else {
+                    self.runtime.ops.record_weight_matmul_rows(
+                        commands,
+                        *bindings,
+                        input,
+                        scratch.q8,
+                        scratch.scales,
+                        layout.sums,
+                        self.q8k,
+                        self.q8k_scales,
+                        &outputs,
+                        n_in,
+                        rows,
+                        stride,
+                    )
+                }
+            }
             GdnProjection::Flat(flat) => {
                 // The flat projection quantizes the activation into the
                 // same scratch the block path uses, so the two share it.
-                flat.record(
-                    self.runtime.ops(),
-                    commands,
-                    layout.size,
-                    input,
-                    layout.q8,
-                    layout.scales,
-                    layout.sums,
-                    output,
-                    rows,
-                    stride,
-                )
+                if quantize {
+                    flat.record(
+                        self.runtime.ops(),
+                        commands,
+                        layout.size,
+                        input,
+                        scratch.q8,
+                        scratch.scales,
+                        scratch.sums,
+                        output,
+                        rows,
+                        stride,
+                    )
+                } else {
+                    flat.record_prepared_deferred(
+                        self.runtime.ops(),
+                        commands,
+                        layout.size,
+                        input,
+                        scratch.q8,
+                        scratch.scales,
+                        scratch.sums,
+                        output,
+                        rows,
+                        stride,
+                    )
+                }
             }
         }
     }
@@ -660,6 +783,8 @@ mod tests {
                     shape.conv_dim,
                     shape.n_embd,
                     rows,
+                    runtime.scratch,
+                    true,
                 )
                 .unwrap();
         });
@@ -672,6 +797,8 @@ mod tests {
                     shape.dt_rank,
                     shape.n_embd,
                     rows,
+                    runtime.beta_scratch,
+                    true,
                 )
                 .unwrap();
         });
@@ -706,6 +833,8 @@ mod tests {
                     shape.conv_dim,
                     shape.n_embd,
                     rows,
+                    runtime.scratch,
+                    true,
                 )
                 .unwrap();
         });
@@ -718,6 +847,8 @@ mod tests {
                     shape.dt_rank,
                     shape.n_embd,
                     rows,
+                    runtime.beta_scratch,
+                    true,
                 )
                 .unwrap();
         });

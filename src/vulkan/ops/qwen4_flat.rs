@@ -157,19 +157,132 @@ impl FlatProjection {
         rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
-        let blocks = self.n_in / 32;
-        // The activation is quantized once, into the Q8_0 scratch.
-        let (quantize, push, dispatch) = ops.block_q8_quantization(
-            GpuMatmulMode::Prepared,
+        self.record_inner(
+            ops,
+            commands,
+            arena_size,
             input,
             q8,
             scales,
             sums,
-            self.n_in,
+            output,
             rows,
             input_stride,
-        )?;
-        ops.record_linear_dispatch(commands, quantize, ops.arena_bindings, &push, dispatch);
+            false,
+            true,
+        )
+    }
+
+    /// The same projection without the barriers that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this projection writes, and the projection must not share its
+    /// scratch with another one: the quantization it records writes the
+    /// scratch, so two projections sharing it would race.
+    pub(crate) fn record_deferred(
+        &self,
+        ops: &super::Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        arena_size: usize,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        scales: ArenaRegion,
+        sums: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_inner(
+            ops,
+            commands,
+            arena_size,
+            input,
+            q8,
+            scales,
+            sums,
+            output,
+            rows,
+            input_stride,
+            true,
+            true,
+        )
+    }
+
+    /// The projection without the quantization and without the barriers.
+    ///
+    /// The caller quantized the activation already: it reads the Q8_0
+    /// region and skips the quantization dispatch. The caller has to put a
+    /// barrier before anything that reads what this projection writes.
+    pub(crate) fn record_prepared_deferred(
+        &self,
+        ops: &super::Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        arena_size: usize,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        scales: ArenaRegion,
+        sums: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        input_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_inner(
+            ops,
+            commands,
+            arena_size,
+            input,
+            q8,
+            scales,
+            sums,
+            output,
+            rows,
+            input_stride,
+            true,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inner(
+        &self,
+        ops: &super::Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        arena_size: usize,
+        input: ArenaRegion,
+        q8: ArenaRegion,
+        scales: ArenaRegion,
+        sums: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        input_stride: usize,
+        deferred: bool,
+        quantize: bool,
+    ) -> Result<(), VulkanError> {
+        let blocks = self.n_in / 32;
+        // The activation is quantized once, into the Q8_0 scratch.
+        if quantize {
+            let (quantize, push, dispatch) = ops.block_q8_quantization(
+                GpuMatmulMode::Prepared,
+                input,
+                q8,
+                scales,
+                sums,
+                self.n_in,
+                rows,
+                input_stride,
+            )?;
+            if deferred {
+                ops.record_linear_dispatch_deferred(
+                    commands,
+                    quantize,
+                    ops.arena_bindings,
+                    &push,
+                    dispatch,
+                );
+            } else {
+                ops.record_linear_dispatch(commands, quantize, ops.arena_bindings, &push, dispatch);
+            }
+        }
 
         // The lanes of a warp split the reduction axis of a row, so the
         // row's weights are read as one stream. A row of 64 blocks wants
@@ -222,19 +335,32 @@ impl FlatProjection {
             "Qwen4 flat projection scale offset",
         )?;
         let groups = self.n_out.div_ceil(rows_per_group);
-        ops.record_custom(
-            commands,
-            self.pipeline,
-            // The weight buffer has to be bound: the kernel reads the flat
-            // layout from it, not from the arena.
-            Some(self.bindings),
-            &push,
-            [
-                as_u32(groups, "Qwen4 flat projection dispatch")?,
-                1,
-                as_u32(rows, "Qwen4 flat projection tokens")?,
-            ],
-        )?;
+        let dispatch = [
+            as_u32(groups, "Qwen4 flat projection dispatch")?,
+            1,
+            as_u32(rows, "Qwen4 flat projection tokens")?,
+        ];
+        if deferred {
+            ops.record_custom_deferred(
+                commands,
+                self.pipeline,
+                // The weight buffer has to be bound: the kernel reads the flat
+                // layout from it, not from the arena.
+                Some(self.bindings),
+                &push,
+                dispatch,
+            )?;
+        } else {
+            ops.record_custom(
+                commands,
+                self.pipeline,
+                // The weight buffer has to be bound: the kernel reads the flat
+                // layout from it, not from the arena.
+                Some(self.bindings),
+                &push,
+                dispatch,
+            )?;
+        }
         Ok(())
     }
 }
@@ -560,6 +686,8 @@ mod tests {
             // one that lifts it back.
             (8192, 256),
             (256, 8192),
+            // The vocabulary projection: the last big read of a token.
+            (2048, 151936),
         ] {
             let weight = q8_matrix(n_in, n_out, 1);
             let input: Vec<f32> = (0..n_in).map(|i| (0.31 * i as f32).sin()).collect();
@@ -674,6 +802,152 @@ mod tests {
                     block_rate / rate,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_probe {
+    //! What the device chain's weight upload actually costs.
+    //!
+    //! The chain uploads 35 GB before the first token, and the whole cost
+    //! of a short prompt's end to end time is in it. The measurement here
+    //! separates the two parts of that cost -- the driver's allocation and
+    //! the copy -- and tries the ways out that the numbers rule out.
+    use crate::compute::ComputePolicy;
+
+    fn context() -> &'static crate::vulkan::VulkanContext {
+        ComputePolicy::Auto
+            .context()
+            .unwrap()
+            .expect("requires Vulkan device")
+    }
+
+    const MB: u64 = 1_000_000;
+
+    #[test]
+    #[ignore = "measures the driver's allocation cost; needs a Vulkan device"]
+    fn probe_allocation_cost() {
+        let context = context();
+        // The cost per byte: it decides whether one big allocation is
+        // cheaper than many small ones (it is not, if it is per byte).
+        for mb in [64u64, 285, 570, 1140, 2280] {
+            let size = mb * MB;
+            let started = std::time::Instant::now();
+            let buffer = unsafe { context.alloc_persistently_mapped(size).expect("allocation") };
+            let elapsed = started.elapsed();
+            println!(
+                "mapped {mb:>5} MB: {:>8.2} ms = {:>6.1} GB/s",
+                elapsed.as_secs_f64() * 1000.0,
+                size as f64 / elapsed.as_secs_f64() / 1e9
+            );
+            drop(buffer);
+        }
+        // The memory type: a device local allocation might not be committed
+        // (and therefore not zeroed) by the driver.
+        for (label, required, preferred) in [
+            (
+                "host_visible+coherent|cached",
+                ash::vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+                ash::vk::MemoryPropertyFlags::HOST_CACHED,
+            ),
+            (
+                "host_visible+coherent",
+                ash::vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+                ash::vk::MemoryPropertyFlags::empty(),
+            ),
+            (
+                "device_local",
+                ash::vk::MemoryPropertyFlags::empty(),
+                ash::vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ),
+        ] {
+            let size = 285 * MB;
+            let started = std::time::Instant::now();
+            match unsafe { context.alloc_buffer(size, required, preferred, true) } {
+                Ok(buffer) => {
+                    let elapsed = started.elapsed();
+                    println!(
+                        "285 MB {label}: {:>8.2} ms = {:>6.1} GB/s",
+                        elapsed.as_secs_f64() * 1000.0,
+                        size as f64 / elapsed.as_secs_f64() / 1e9
+                    );
+                    drop(buffer);
+                }
+                Err(error) => println!("285 MB {label}: {error:?}"),
+            }
+        }
+        // Several allocations at once: the driver may serialise them.
+        for threads in [1usize, 4, 16] {
+            let size = 285 * MB;
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| unsafe {
+                        let _ = context.alloc_persistently_mapped(size).expect("allocation");
+                    });
+                }
+            });
+            let elapsed = started.elapsed();
+            println!(
+                "{threads} x 285 MB in parallel: {:>8.2} ms = {:>6.1} GB/s",
+                elapsed.as_secs_f64() * 1000.0,
+                size as f64 * threads as f64 / elapsed.as_secs_f64() / 1e9
+            );
+        }
+        // The allocation of the next weight against the copy into the
+        // current one: the two touch different things, so they should
+        // overlap.
+        {
+            let size = 285 * MB;
+            let count = 12usize;
+            let source = vec![7u8; size as usize];
+            // The buffers stay alive: the chain keeps every weight it
+            // uploads, and a driver that reuses freed memory makes the
+            // second loop look cheaper than the first.
+            let started = std::time::Instant::now();
+            let mut serial_buffers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let buffer =
+                    unsafe { context.alloc_persistently_mapped(size).expect("allocation") };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source.as_ptr(), buffer.mapped, source.len());
+                }
+                serial_buffers.push(buffer);
+            }
+            let serial = started.elapsed();
+            let started = std::time::Instant::now();
+            let source = std::sync::Arc::new(source);
+            let mut pipelined_buffers = Vec::with_capacity(count);
+            std::thread::scope(|scope| {
+                let (sender, receiver) = std::sync::mpsc::channel::<crate::vulkan::GpuBuffer>();
+                let allocator = scope.spawn(move || {
+                    for _ in 0..count {
+                        let buffer =
+                            unsafe { context.alloc_persistently_mapped(size).expect("allocation") };
+                        sender.send(buffer).expect("queue");
+                    }
+                });
+                for _ in 0..count {
+                    let buffer = receiver.recv().expect("queue");
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(source.as_ptr(), buffer.mapped, source.len());
+                    }
+                    pipelined_buffers.push(buffer);
+                }
+                allocator.join().expect("allocator");
+            });
+            let pipelined = started.elapsed();
+            drop(serial_buffers);
+            drop(pipelined_buffers);
+            println!(
+                "serial {count} x (alloc + copy) {:>8.2} ms vs pipelined {:>8.2} ms -> {:+.1}%",
+                serial.as_secs_f64() * 1000.0,
+                pipelined.as_secs_f64() * 1000.0,
+                (pipelined.as_secs_f64() - serial.as_secs_f64()) / serial.as_secs_f64() * 100.0
+            );
         }
     }
 }
