@@ -1,0 +1,13 @@
+{
+  "model": "acemusic/ACE-Music-V1-Flash",
+  "upstream": "https://github.com/ACE-Music/ACE-Music-V1-Flash",
+  "upstream_commit": "9ceb015365da1b90dbeaab9e64f8e75ca6db1e83",
+  "configs": {
+    "config.json": "5b421ab6ad6abcdfa6ca82b9025d7fb8e2492f9b3cc0650544e4cea8ea639c6c",
+    "lm/config.json": "fc4de93e15cbfeda620e3bc1d9d149005fab6d785988f68235aa57f03a7c9a45",
+    "lm/loop/config.json": "f29204824559f53becbb0ac54f29e12ffcc2ea61339c6b63314dbffe9e66a4cf",
+    "dit/config.json": "4a99c114858753c95bc1a11f5a5abcb3b5d3373dd9adbc8c4575ba08682979b4",
+    "decoder/config.json": "f1a440488800691f618fa7a8141dab9802a286f539e0a1ab6be0c885f36fd080",
+    "drafter/config.json": "d25d45ce88c30fc28690bdfafaafb12278a6db889ecb7d73529e4dc24892fa29"
+  }
+}

@@ -1625,7 +1625,7 @@ fn main() {
         app::run_or_exit(validate_speculative_arch(arch, &options));
         if matches!(
             arch,
-            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "ace_music"
         ) {
             // `--mtp-draft` turns the decode into a speculative one: the
             // MTP draft head proposes tokens and the target verifies them.

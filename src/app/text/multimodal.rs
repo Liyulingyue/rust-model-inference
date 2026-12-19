@@ -1236,6 +1236,9 @@ pub fn run_qwen35_family_multimodal_logits(
     let max_seq = (prompt_tokens.len() + 1)
         .min(llm.trunk().config.context_limit())
         .min(max_context);
+    // The ACE-Music package's loop starts from a per-position table whose
+    // size is the session's capacity.
+    llm.set_capacity(max_seq);
     let prompt_embd = inject_vision_embeddings(
         llm.trunk(),
         &prompt_tokens,
@@ -1522,6 +1525,7 @@ pub(super) fn run_multimodal_with_video_ref(
         && arch != "qwen3vl"
         && arch != "edge0"
         && arch != "sensenova_loop"
+        && arch != "ace_music"
     {
         return Err(format!(
             "Only qwen35, qwen35moe, qwen3vl, and edge0 architectures are supported \
@@ -2066,6 +2070,9 @@ pub(super) fn run_multimodal_with_video_ref(
     }
     let max_seq = requested.min(context_limit);
     let ple_media_token = config.qwen4.as_ref().map(|q4| q4.ple_media_token());
+    // The ACE-Music package's loop starts from a per-position table whose
+    // size is the session's capacity.
+    llm.set_capacity(max_seq);
     let mut all_tokens = prompt_tokens.clone();
 
     if mtp_draft > 0 && dspark_drafts == 0 {
