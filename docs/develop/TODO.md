@@ -3714,6 +3714,10 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 **第 2 步的结论**：差**在界内**（按仓库的设备路径口径：误差 + 行为等价）⇒ 可以谈铺开，
 但**铺开本身还没做**，剩下的按原条目：
 
+0. **与 Qwen-Drive 那条设备路径的条目合流**：那条目（VLM 常驻设备图 + planner 的线性投影
+   与 joint scene/self KV 的 attention）把本塔列为它的第 ⑤ 项（「CLIP 视觉塔的设备路径
+   （并入 TODO-058）」）⇒ 两边合流后，Qwen-Drive 的视觉路径会走到这里的塔，**那条目的
+   设备覆盖矩阵里「CLIP 视觉塔」那一行要跟着改**（本条目已接线，剩铺开与逐模型 oracle）。
 1. **逐模型跑各自的 oracle**（≥12 个模型共用这座塔）。Qwen-Drive 的 oracle 工具链是齐的
    （`tools/oracle/qwen_drive/`：llama.cpp 的 VLM/vision trace patch + PyTorch 的 planner
    oracle），**本机只是没有那份 checkpoint**（原始权重 VLM 9.08 GB + planner 2.08 GB +
