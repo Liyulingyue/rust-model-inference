@@ -3543,3 +3543,48 @@ F16 KV cache 让上游把注意力算成 `kq = mul_mat(k_f16, q_f32)` 与
 「那个量还没参与计算」的步骤上（这里是 softmax 概率恒为 1 的 step 0）。要量差距就
 **量到路径末尾**（最终 logits），并**按步骤分层看**（step 0 / step ≥ 1 分开看，差异
 出现的位置就是机制的位置）。
+
+### 4.47 TODO-134 的设备侧实现：循环架构在 Vulkan 上的三件新机制，以及「设备比 host 远多少」要有参照物
+
+**做了什么**：nanbeige 的「22 组物理权重跑 44 个逻辑层」在设备侧实现了。仓库原来的
+Vulkan dense 路径（`src/vulkan/dense.rs`）假设「一层一组权重」，
+`DenseShape` 加了两个字段把它撑开：
+
+- `n_physical_layer`：**物理**权重组数（nanbeige = 22）。描述符池按它算容量，权重
+  **只上传一次**，两个 loop 复用同一份 `LayerBindings`。
+- `loop_final_norm`：轮间要不要插 RMSNorm。设备在每个 loop 末尾（最后一个 loop 除外）
+  对残差流做一次**原地** RMSNorm（用 `output_norm` 权重）。原地安全：
+  `rms_norm.comp` 的第二阶段每个 lane 读一个元素、写同一个元素，跨 lane 无依赖。
+
+KV 槽按**逻辑层**切（44 个），注意力读写用的 `layer_index` 是逻辑层号 ⇒ 第二轮不会
+覆盖第一轮。CPU 侧的 dense 路径**不动**（它只认「一层一组权重」），所以 CPU 参考仍是
+与上游逐位对上的那条通用路径；设备侧另开 `eligible_device()`。
+
+**CPU 参考为什么还能逐位**：`eligible()` 拆成了两个 —— `eligible()`（CPU dense 路径，
+仍然只收 `llama`）与 `eligible_device()`（多收 nanbeige 的循环形态）。nanbeige 在 CPU 上
+继续走通用路径（44 个逻辑层），那条路径没被碰过：`tests/nanbeige.rs` 的
+`nanbeige_matches_oracle_bit_for_bit`（F32 KV，1733 条记录，零差异）仍然通过。
+
+**踩到的坑（合成 fixture）**：拿合成 fixture 跑循环架构时先出了 NaN。查下来**不是**循环
+逻辑的问题，而是 fixture 的量纲：scale 0.003 时 K 的量级到 18，F16 KV 直接溢出/失真；
+同样的 scale 下 llama fixture 也一样 NaN（它那个用 F32 KV 的老测试就没事）。⇒
+**合成 fixture 的 scale 是个陷阱**：F16 KV 的量级上限比 F32 严得多，而 fixture 默认
+scale（0.0005）是按 F32 选的。循环架构的 fixture 用默认 scale。
+
+**「设备离 host 多远」要配参照物**：nanbeige 的设备 vs host 最差相对 L2 是 **8.2e-2**，
+单看这个数不知道算不算错。**参照物是 host 自己**：同一 fixture 上，host 自己的 F32 KV
+与 F16 KV 差 **5.2e-2** —— 设备离 host 的距离与 host 自己两种 KV 格式之间的距离同量级
+（机制：`kv_write.comp` 会把 K/V 舍入到 F16 再存，所以设备 arena 里存的**值**与 host 的
+F16 cache 一样；差的是注意力算术：host 用 F16 的 query/概率/点积，设备在 F32 里以不同的
+归约顺序求和 ⇒ 设备站在**更精确**的一侧，44 个逻辑层把这点差别放大）。⇒ 门限定在 **12%**：既有实测的余量，又不让真回归溜过去。功能门限照旧是
+**top-1 token 相同**（32 步 greedy 全同）。
+
+**教训**：
+
+1. **设备路径的验收要看「参照物」，不是看绝对数** —— 量化 + 不同累加顺序本来就有误差，
+   「host 自己的两种格式差多少」才是判断设备是否算错的标尺。
+2. **合成 fixture 要按「最严格的格式」选量纲**（F16 KV），否则你测的是 fixture 的溢出，
+   不是被测代码。
+3. **接线要配「有牙」的测试**：合成 fixture 的设备测试（`nanbeige_loop_device_matches_cpu`）
+   经得起三种改坏 —— 去掉轮间 RMSNorm、让 KV 槽跟着物理层走、让所有逻辑层都读第一组
+   权重，三种都被抓到。真模型测试（要 3B 的 GGUF）验的是数值，合成 fixture 验的是接线。

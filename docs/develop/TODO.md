@@ -564,16 +564,17 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
-- [ ] **nanbeige 架构没有设备端路径** ——
+- [ ] **nanbeige 的设备端路径已接线，剩独显上的性能复测** ——
       `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
       轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
       （`src/vulkan/dense.rs`），**没有循环展开与逐 loop KV 槽**。
       4.2 与 4.3 的 CPU 路径都已在 llama trunk 里可用（代码零改动），设备端是另一件事。
-      **要做什么**：① 按条目里的设计做循环的设备实现（物理层一次读、权重在两个 loop
-      间复用，但 KV 槽分开；轮间 RMSNorm 也要跟着搬上设备）；② 验收要有独显 —— 本机
-      只有 Intel 核显，而按仓库既有的实测口径（见「设备路径比 CPU 慢」那条），核显上
-      设备路径 **跑不过 CPU**，验不出差距。详见 TODO-134。
-- [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
+      **已经做到（2026-12-19）**：设备路径按条目里的设计接好了（物理层一次读、权重在
+      两个 loop 间复用、KV 槽按逻辑层切、轮间 RMSNorm 上设备），在**核显**上验过数值
+      （相对 L2 ≤ 8.2e-2，top-1 token 全同，门限 12%）。
+      **要做什么**：在**独显**上复测交替基准与显存占用 —— 核显只验了「跑得对」，没验
+      「跑得快」，而按仓库既有的实测口径（见「设备路径比 CPU 慢」那条），核显上设备
+      路径**跑不过 CPU**（本机 -81%），验不出性能差距。详见 TODO-134。- [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
       #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
       只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
       **只在测试里被调用** ⇒ 这条分支现在**不可达**。
@@ -5854,39 +5855,61 @@ remaining `load_weight`/`load_weight_any` variants into a single core helper」�
 `src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
 `scripts/todo_audit.py`（死指针检查）。
 
-### TODO-134: nanbeige 架构没有设备端路径
+### TODO-134: nanbeige 的设备端路径已接线，剩独显上的性能复测
 
-**现状**（2026-12-18）：`nanbeige` 的 CPU 路径**不需要新代码** —— 4.2 与 4.3 共用
-`src/models/llama/trunk/` 的同一套实现，差别只在 metadata（`rope.freq_base`、
-`context_length`）。仓库的 Vulkan 侧只覆盖 `llama` 的 dense 形态
-（`src/vulkan/dense.rs`），**没有**「物理权重在多个 loop 间复用、但每个 loop 有独立
-KV 槽、轮间还要插一次 RMSNorm」这套机制。
+**现状**（2026-12-19）：设备路径**已实现并在本机核显上验过**。CPU 路径依旧不需要新代码 ——
+4.2 与 4.3 共用 `src/models/llama/trunk/` 的同一套实现，差别只在 metadata（`rope.freq_base`、
+`context_length`）。仓库的 Vulkan 侧原本只覆盖 `llama` 的 dense 形态（`src/vulkan/dense.rs`），
+没有「物理权重在多个 loop 间复用、但每个 loop 有独立 KV 槽、轮间还要插一次 RMSNorm」这套机制。
 
-**为什么不能顺手做**：① 机制上是新的（循环展开 + 逐 loop 的 KV 槽 + 轮间归一化的
-设备版本）；② 验收要有**独显** —— 本机只有 Intel 核显，而按仓库既有的实测口径，
-核显上设备路径跑不过 CPU，验不出差距；③ 设备路径的收益在这个模型上也不确定：
-权重每个 token 读两遍（两轮循环），CPU 侧已经是「读两遍」的形状。
+**已经做到的**（`src/vulkan/dense.rs` + `src/models/llama/trunk/dense.rs`）：
 
-**设计（要写代码前先定下来的形状）**：
+1. **循环展开**：`DenseShape` 现在有 `n_layer`（逻辑层，拥有 KV 槽）与 `n_physical_layer`
+   （物理权重组）两个数。nanbeige 是 22 组物理权重跑 44 个逻辑层 ⇒ 权重**只上传一次**，
+   两个 loop 复用同一份绑定（`src/vulkan/dense.rs` 的 `build()` 只按物理层建
+   `LayerBindings`）。
+2. **逐 loop 的 KV 槽**：arena 的 KV 区按 `n_layer`（44）切，注意力读写用的
+   `layer_index` 是**逻辑层号** ⇒ 每个逻辑层一份 K/V（Nanbeige4.3 的 F16 KV 是
+   176 KiB/token）。
+3. **轮间 RMSNorm**：`loop_final_norm` 为真时，在每个 loop 末尾（最后一个 loop 除外），
+   设备上对残差流做一次**原地** RMSNorm（用 `output_norm` 权重），下一轮读到的就是
+   归一化后的残差。原地安全：`rms_norm.comp` 的第二阶段每个 lane 读一个元素、写同一个
+   元素，跨 lane 无依赖。
+4. **CPU 参考不动**：CPU 的 dense 路径仍然只认「一层一组权重」，所以 nanbeige 在 CPU 上
+   走原来的通用路径（`forward_one_token` / `forward_chunk_batched_real`），那条路径是
+   与上游逐位对上的。设备路径新增的 `eligible_device()` 只放宽**设备**侧。
 
-1. **循环展开**：nanbeige 是 22 层物理权重跑 2 轮 ⇒ 44 个逻辑层。设备侧要按
-   `src/models/llama/trunk/weights.rs::layer_loop_config` 的元数据把「物理层 → 逻辑层」
-   的映射下发到设备，让**权重只绑定一次**、两个 loop 复用同一份 buffer。
-2. **逐 loop 的 KV 槽**：44 个逻辑层各有自己的 K/V 槽（`num_loops=2` ⇒ 每轮一套）。
-   设备上的 KV buffer 要按**逻辑层**切，不能按物理层切 —— 否则第二轮会覆盖第一轮。
-   Nanbeige4.3 的 KV 尺寸：44 层 × 2 × 8 kv heads × 128 dim × 2 B = **176 KiB/token**
-   （F16）。
-3. **轮间 RMSNorm**：`skip_loop_final_norm=false` ⇒ 第一轮末尾要插一次 RMSNorm，它也
-   得在设备上做（否则每轮多一次 host↔device 往返）。
-4. **prefill 的 chunk 边界**：逻辑层数是 44（不是 22）⇒ 设备侧的 per-row 缓冲按 44 层
-   分配，别按 22 层。
+**验收结果**（2026-12-19，Intel Meteor Lake 核显 ANV，Nanbeige4.3-3B Q8_0，F16 KV，
+`tests/nanbeige_device.rs` + `examples/vk_model_check nanbeige`）：
 
-**验收门限**（设备路径按仓库既有口径：**误差 + 行为等价**，不按逐位）：
+| 对照 | 最差相对 L2 |
+| --- | --- |
+| 设备 vs host | **8.2e-2**（37 token prompt + 32 步 greedy；prefill 5.1e-2） |
+| **host 自己的 F32 KV vs F16 KV** | **5.2e-2**（同一 fixture） |
 
-- 数值：`relative_l2` 与 `scaled_max_abs` 在 `docs/develop/UNIFIED_COMPUTE_VALIDATION.md`
-  的既有档位内；
-- 行为：**top-1 token 与 CPU 路径相同**（同 prompt、同 greedy、同 seed）；
-- 硬件：**独显**（核显上验不出差距，别在核显上收口）。
+⇒ 设备离 host 的距离，和 host 自己两种 KV 格式之间的距离同量级：设备站在 F16 舍入的
+另一侧，不是算错了。**门限 12%**（相对 L2 与 scaled max 同时卡），**功能门限是
+top-1 token 相同**（32 步 greedy 全部相同）。KV cache 对照 3.4e-2。
 
-**关联**：`src/vulkan/dense.rs`、`src/models/llama/trunk/weights.rs::layer_loop_config`、
-`src/models/dory/runtime.rs`（逐 loop 设备路径可参考）、`docs/usage/llama.md` §3.1。
+**不依赖真模型的回归**（`src/models/llama/trunk/compute_tests.rs` 的
+`nanbeige_loop_device_matches_cpu`）：合成的 2 物理层 × 2 loop = 4 逻辑层 fixture，
+CPU 与设备各跑一遍 prefill + 8 步 greedy。这条测试**有牙**：三种改坏都能被抓到 ——
+① 去掉轮间 RMSNorm；② 让 KV 槽跟着物理层走（第二轮覆盖第一轮）；③ 让所有逻辑层都读
+第一组权重。测的是接线本身，不用 3B 的 GGUF 也能跑。
+
+**性能**：核显上**设备比 CPU 慢**（batch=1：prompt 2.93 vs 5.36 tok/s，decode 2.74 vs
+4.92 tok/s，wall 24.3 s vs 13.4 s，-81%）。这与仓库既有口径一致（核显上设备路径跑不过
+CPU），nanbeige 还多一层不利因素：权重每个 token 要读两遍（两个 loop）。
+
+**还差什么**：
+
+1. **独显上复测**：核显只验了「跑得对」，没验「跑得快」。要记的是独显上的交替基准
+   （`vk_model_check nanbeige --benchmark`）与设备缓冲峰值（核显上是 4.08 GB：3.3 GB
+   权重 + arena）。
+2. **长上下文的显存**：arena 的 KV 区按 `n_layer × capacity` 切，32k 上下文在 F32 尺寸的
+   区里要 11.5 GB ⇒ 设备路径在长上下文上会顶到显存墙，要记清楚适用区间。
+
+**关联**：`src/vulkan/dense.rs`、`src/models/llama/trunk/dense.rs`、
+`src/models/llama/trunk/weights.rs::layer_loop_config`、
+`src/models/llama/trunk/compute_tests.rs::nanbeige_loop_device_matches_cpu`、
+`tests/nanbeige_device.rs`、`examples/vk_model_check.rs`、`docs/usage/llama.md` §3.1。

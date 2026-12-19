@@ -98,6 +98,7 @@ impl ComputePolicy {
         matches!(
             arch,
             "llama"
+                | "nanbeige"
                 | "qwen3"
                 | "qwen35"
                 | "qwen35moe"

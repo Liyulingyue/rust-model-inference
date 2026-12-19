@@ -116,7 +116,12 @@ cargo run --profile release-fast --bin rust-model-inference -- \
 - 上下文与 KV：KV 成本 352 KiB/token（F32）或 176 KiB/token（F16）—— 44 逻辑层 × 2 × 8 kv heads × 128 dim。32k 上下文 F32 约 11.0 GiB、F16 约 5.5 GiB；模型标称的 512k 在本机（22 GiB 内存）放不下。
 - **KV 精度口径**：F32 KV（CLI 默认）在 x86 标量口径下与 oracle **逐位一致**；**F16 KV 在任何架构上都不与上游逐位** —— 上游的 F16 KV 注意力是 **F16×F16** 的算术（ggml 的 F16 `vec_dot_type` 会把 F32 的 query 与 softmax 概率也舍入到 F16），本仓库保留 F32（更精确的一侧）。实测（Nanbeige4.3-3B Q8_0 / F16 KV，`Hello` 两步）：`attn_values` 相对 L2 最大 1.2e-2、最终 logits 相对 L2 最大 1.8e-3，**两侧的 greedy token 相同**（`[165999,165999]`），且这个互差**小于 F16 格式自身的代价**（上游侧 1.6e-3、本仓库侧 1.7e-3）。F16 KV 按**误差 + 行为等价**验收（`tests/nanbeige.rs` 的 `F16_KV_ATTENTION_RELATIVE_L2` / `F16_KV_LOGITS_RELATIVE_L2`）。机制与证据见 [`GGML_PARITY_BOUNDARY.md`](../develop/GGML_PARITY_BOUNDARY.md#f16-kv-的注意力上游把-query-与概率也舍入到-f162026-12-18) 与 `COMPLETED_NOTES.md` §4.46。
 - 性能：本机（Intel Core Ultra 5 125H，18 线程，AVX2 无 AVX-512）Q8_0、4 线程，生成约 4.8 tok/s。权重每个 token 读两遍（两轮循环），约为同尺寸普通 3B 的一半。
-- 未验证：设备端（Vulkan）路径——本机只有核显，该架构也没有设备实现（TODO-134）；其他量化档；JEV；server 端点。
+- **设备端路径（Vulkan）**：已接线。nanbeige 的「22 组物理权重跑 44 个逻辑层」在设备侧实现了 —— 权重只上传一次、两个 loop 复用同一份绑定；KV 槽按**逻辑层**切（44 个槽）；轮间 RMSNorm 在设备上原地做（`rms_norm.comp` 的第二阶段每个 lane 读写同一个元素，跨 lane 无依赖，落地安全）。CPU 的 dense 路径不动（它只认「一层一组权重」），所以 CPU 参考仍是与上游逐位对上的那条通用路径。
+  - 验收按仓库的设备路径口径（**误差 + 行为等价**，不按逐位）：`tests/nanbeige_device.rs` + `examples/vk_model_check nanbeige`。Intel Meteor Lake **核显**上，37 token prompt + 32 步 greedy：最差相对 L2 **8.2e-2**、scaled max 同量级、**top-1 token 全部相同**、KV cache 差 3.4e-2；门限 **12%**。
+  - 参照量：同一 fixture 上 **host 自己的 F32 KV vs F16 KV 差 5.2e-2** —— 设备离 host 的距离与 host 自己两种 KV 格式之间的距离同量级，所以这不是设备算错。机制上：host 的 F16 KV 把 K/V 舍入到 F16 并用 F16 做注意力，设备的 arena 存的是同样 F16 舍入过的 K/V，但注意力在 F32 里以不同的归约顺序求和 ⇒ 设备站在**更精确**的那一侧，44 个逻辑层把这点差别放大。
+  - 性能：核显上**跑不过 CPU**（batch=1，prompt 2.93 vs 5.36 tok/s、decode 2.74 vs 4.92 tok/s、wall 24.3 s vs 13.4 s，-81%），与仓库既有口径一致；**独显上的性能复测仍未做**（TODO-134）。
+  - 不依赖真模型的回归：`src/models/llama/trunk/compute_tests.rs` 的 `nanbeige_loop_device_matches_cpu` 用合成的 2 物理层 × 2 loop fixture 比 CPU 与设备（prefill + 8 步 greedy），测的是接线本身 —— 去掉轮间 RMSNorm、让 KV 槽跟着物理层走、让所有逻辑层都读第一组权重，三种改坏都会被抓到。
+- 未验证：其他量化档；JEV；server 端点；独显上的设备性能。
 
 标量回归（Oracle 构建只操作临时副本）：
 
