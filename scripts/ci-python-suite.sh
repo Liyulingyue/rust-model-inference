@@ -88,6 +88,7 @@ tools/converter/pivo/test_convert_pivo.py
 tools/converter/pjit/test_convert_pjit.py
 tools/converter/qwen4exp/test_convert.py
 tools/converter/qwen_drive/test_convert_qwen_drive.py
+tools/converter/search_asr/test_convert_search_asr.py
 tools/converter/sensenova_loop/test_convert.py
 tools/converter/sensenova_u1/test_convert_sensenova_u1.py
 tools/converter/sophon_realtime/test_bundle.py
