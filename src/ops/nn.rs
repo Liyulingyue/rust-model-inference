@@ -1308,6 +1308,15 @@ pub fn attention_online(
     if let Some(output) = crate::ops::kernel::vulkan::try_attention(query, key, value, spec) {
         return Ok(output);
     }
+    Ok(attention_online_cpu(query, key, value, spec))
+}
+
+fn attention_online_cpu(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+) -> Vec<f32> {
     let mut output = vec![0.0; query.len()];
     let group_size = spec.query_heads / spec.key_value_heads;
     for query_token in 0..spec.query_tokens {
@@ -1343,7 +1352,73 @@ pub fn attention_online(
             }
         }
     }
-    Ok(output)
+    output
+}
+
+/// Online attention for long, owned sequences. Each CPU worker keeps a
+/// contiguous head so a key or value scan does not stride by a full token.
+/// The device, scalar and short-sequence paths keep their usual batching.
+pub(crate) fn attention_online_pooled(
+    [mut query, key, value]: [Vec<f32>; 3],
+    spec: AttentionSpec,
+    pool: &ComputePool,
+) -> Result<Vec<f32>, String> {
+    if spec.key_tokens < 1024
+        || spec.query_heads != spec.key_value_heads
+        || spec.query_heads < 2
+        || crate::ops::scalar_mode()
+    {
+        return attention_online(&query, &key, &value, spec);
+    }
+    spec.validate(&query, &key, &value)?;
+    #[cfg(feature = "vulkan")]
+    if let Some(output) =
+        crate::ops::kernel::vulkan::try_pooled_attention(&query, &key, &value, spec)
+    {
+        return Ok(output);
+    }
+    if pool.n_threads() == 1 || pool.is_dispatching_here() {
+        return Ok(attention_online_cpu(&query, &key, &value, spec));
+    }
+    let one = AttentionSpec {
+        query_heads: 1,
+        key_value_heads: 1,
+        ..spec
+    };
+    let width = spec.query_heads * spec.head_dim;
+    let results: Vec<_> = (0..spec.query_heads)
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    pool.compute(|worker, workers| {
+        for head in (worker..spec.query_heads).step_by(workers) {
+            let start = head * spec.head_dim;
+            let gather = |input: &[f32]| {
+                let mut packed = Vec::with_capacity(input.len() / spec.query_heads);
+                for token in input.chunks_exact(width) {
+                    packed.extend_from_slice(&token[start..start + spec.head_dim]);
+                }
+                packed
+            };
+            let _ = results[head].set(attention_online_cpu(
+                &gather(&query),
+                &gather(&key),
+                &gather(&value),
+                one,
+            ));
+        }
+    });
+    // All reads have completed, so reuse Q for the token-major result.
+    for (head, result) in results.into_iter().enumerate() {
+        let output = result.into_inner().ok_or("missing attention head")?;
+        let start = head * spec.head_dim;
+        for (dst, src) in query
+            .chunks_exact_mut(width)
+            .zip(output.chunks_exact(spec.head_dim))
+        {
+            dst[start..start + spec.head_dim].copy_from_slice(src);
+        }
+    }
+    Ok(query)
 }
 
 pub fn attention_online_with_bias(
@@ -2621,6 +2696,35 @@ mod tests {
         )
         .unwrap();
         assert_close(&actual, &expected, 1e-5);
+    }
+
+    #[test]
+    fn pooled_attention_keeps_head_order_and_rejects_incomplete_inputs() {
+        let pool = ComputePool::new(2);
+        let spec = AttentionSpec {
+            query_tokens: 9,
+            key_tokens: 1027,
+            query_heads: 3,
+            key_value_heads: 3,
+            head_dim: 8,
+            causal: true,
+            scale: 0.37,
+        };
+        let q = values(9 * 3 * 8);
+        let k = values(1027 * 3 * 8);
+        let v = k.iter().rev().copied().collect::<Vec<_>>();
+        let expected = attention_online(&q, &k, &v, spec).unwrap();
+        let input = [q, k, v];
+        let actual = attention_online_pooled(input.clone(), spec, &pool).unwrap();
+        assert_close(&actual, &expected, 1e-5);
+        // An existing job must not acquire its own pool's dispatch lock.
+        pool.compute(|_, _| {
+            let nested = attention_online_pooled(input.clone(), spec, &pool).unwrap();
+            assert_close(&nested, &expected, 1e-5);
+        });
+        let [q, k, mut v] = input;
+        v.pop();
+        assert!(attention_online_pooled([q, k, v], spec, &pool).is_err());
     }
 
     #[test]

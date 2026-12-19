@@ -8,7 +8,10 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
         return crate::app::image_upscale::validate(options);
     }
     if options.video_request.is_some() {
-        return Err("--video-request requires an Iris model and is available in the CLI".into());
+        return Err(
+            "--video-request requires an Iris or MiniMax-H3 model and is available in the CLI"
+                .into(),
+        );
     }
     // The Idol image-to-3D mode is selected by the model itself, so it has
     // to be checked before the mode dispatch below: a request that carries
