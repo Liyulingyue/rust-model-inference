@@ -25,8 +25,8 @@ pub struct Options {
     pub frames: usize,
     pub steps: usize,
     pub seed: u64,
-    pub flow_shift: f32,
-    pub audio_flow_shift: f32,
+    pub flow_shift: f64,
+    pub audio_flow_shift: f64,
     pub reference_image_short_edge: usize,
     pub canvas_short_edge: usize,
 }

@@ -186,10 +186,10 @@ fn fixture(name: &str) -> Vec<f32> {
 
 #[test]
 #[ignore = "requires clocks.f32 from the pinned MiniMaxH3Scheduler"]
-fn default_dual_clocks_match_diffusers_over_all_grid_sizes() {
+fn dual_clocks_match_diffusers_over_all_grid_sizes() {
     let expected = fixture("clocks");
     let mut reference = expected.iter();
-    for shift in [3., 12.] {
+    for shift in [3., 12., 4.3, 1.7] {
         let mut peak = 0_f32;
         for points in 2..=1000 {
             let grid = layout::schedule(points, shift);
@@ -516,8 +516,10 @@ fn validates_partition_specific_references_and_geometry() {
     options.steps = 1;
     assert!(options.validate().is_err());
     options.steps = 2;
-    options.flow_shift = f32::NAN;
-    assert!(options.validate().is_err());
+    for invalid in [f64::NAN, f64::MAX, f64::MIN_POSITIVE] {
+        options.flow_shift = invalid;
+        assert!(options.validate().is_err());
+    }
 }
 
 #[test]

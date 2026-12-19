@@ -48,7 +48,7 @@ H3_BIN=target/release-fast "$PY" -m unittest tools.converter.minimax_h3.test_con
 
 ## 独立组件
 
-两个调度器的默认 shift 分别是音频 3 和视频 12。下面无需模型权重，覆盖 2 至 1000 个调度点的全部 999,000 个输入时间。按调度器返回的顺序拼接，不包含终止点。对时间 `t = 1 - sigma` 使用 `|Δt| ≤ max(1e-8, 1e-6 × |t|)`，同时检查每组 sigma 严格递减。
+分别检查两个调度器的默认偏移（音频 3、视频 12）和一组自定义偏移（视频 4.3、音频 1.7）。下面无需模型权重，覆盖 2 至 1000 个调度点的全部 1,998,000 个输入时间。按调度器返回的顺序拼接，不包含终止点。对时间 `t = 1 - sigma` 使用 `|Δt| ≤ max(1e-8, 1e-6 × |t|)`，同时检查每组 sigma 严格递减。
 
 ```sh
 "$PY" - <<'PY'
@@ -59,13 +59,13 @@ from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 root = Path(os.environ["H3_FIXTURES"])
 root.mkdir(exist_ok=True, parents=True)
 with (root / "clocks.f32").open("wb") as f:
-    for shift in (3.0, 12.0):
+    for shift in (3.0, 12.0, 4.3, 1.7):
         scheduler = MiniMaxH3Scheduler(shift=shift)
         for n in range(2, 1001):
             scheduler.set_timesteps(n)
             scheduler.timesteps.numpy().astype("<f4").tofile(f)
 PY
-cargo test --locked --lib default_dual_clocks_match_diffusers_over_all_grid_sizes -- --ignored --nocapture
+cargo test --locked --lib dual_clocks_match_diffusers_over_all_grid_sizes -- --ignored --nocapture
 ```
 
 ```sh
@@ -200,6 +200,26 @@ done
 复查 Ref2VA 的非方形参考图时，改用 `--end-to-end --variant ref2va --reference image --resize-test`。`exercise` 将 `reference_image_short_edge` 设为 32。同一张 83×47 原图会对齐为 64×32，目标视频保持 32×32。参考处理器给出 12×24 的视觉网格，合并后为 72 个视觉 token。文本位置和视觉占位符均使用处理器给出的网格。请为此用例另选目录，避免混用 FL2VA 的方形参考图。
 
 可将该用例的 `joint` 输出目录设为 `H3_FIXTURES`，沿用上文的 `H3_VISION`、`H3_TEXT` 和 `H3_TOKENIZER`，执行 `probe cpu image_conditioner_matches_transformers`。此测试读取已缩放的 `reference.png` 和 `tokens.json` 中的原始提示词，逐项核对视觉占位符、标签和 M-RoPE 三轴整数位置，再按容差核对文本隐藏状态。仅载入第 14 片时检查前三层，载入第 14 至 24 片时检查全部 50 层。
+
+### 自定义调度参数
+
+用非整数偏移和非默认种子复查两路时间。`joint` 把显式指定的偏移写入 `case.json`。`exercise` 通过 CLI 的 `--video-request -` 和 HTTP 请求体传递同一份 JSON。`replay` 从样例配置恢复偏移。未指定的偏移沿用模型默认值，已有对照目录仍可使用。
+
+```sh
+CASE="$OUT/decimal12-q8"
+"$PY" -m tools.oracle.minimax_h3.joint --model-dir "$ROOT" --format q8_0 \
+  --out "$CASE" --end-to-end --prompt '窗边的橘猫慢慢闭上眼睛。 A soft purr.' \
+  --width 32 --height 32 --frames 22 --steps 12 --seed 123 \
+  --flow-shift 4.3 --audio-flow-shift 1.7
+for pair in cpu-cli auto-http vulkan-cli; do
+  flag=
+  if [ "$pair" != cpu-cli ]; then flag=--require-device; fi
+  "$PY" -m tools.oracle.minimax_h3.exercise \
+    --model "$ROOT/gguf/minimax-h3-fl2va-q8_0-00001-of-00027.gguf" \
+    --oracle "$CASE" --entry "${pair#*-}" --compute "${pair%-*}" $flag \
+    --threads 8 --timeout 18000 --out "$OUT/decimal12-$pair" || exit 1
+done
+```
 
 ### 自定义纯文本输入
 

@@ -318,6 +318,23 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual([r["kind"] for r in req["references"]], ["audio", "video", "image"])
             self.assertTrue(all(set(r) == {"kind", "data"} for r in req["references"]))
 
+    def test_custom_shifts_reach_the_request_without_changing_legacy_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tokens.json").write_text(json.dumps({"prompt": "A cat"}))
+            case = dict(width=32, height=32, frames=22, steps=12, seed=123, reference=None)
+            original, _ = inputs(root, case)
+            self.assertNotIn("flow_shift", original)
+            self.assertNotIn("audio_flow_shift", original)
+            for shifts in (
+                dict(flow_shift=4.3),
+                dict(audio_flow_shift=1.7),
+                dict(flow_shift=4.3, audio_flow_shift=1.7),
+            ):
+                with self.subTest(shifts=shifts):
+                    request, _ = inputs(root, {**case, **shifts})
+                    self.assertEqual(request, {**original, **shifts})
+
     def test_custom_keyframes_cannot_be_swapped_after_encoding(self):
         import hashlib
 

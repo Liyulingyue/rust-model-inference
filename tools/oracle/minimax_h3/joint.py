@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import time
 from pathlib import Path
 
@@ -111,7 +112,7 @@ def mixed_conditions(checkpoint):
     return refs, visual, audio
 
 
-def layout_and_latents(checkpoint, args, grid, na, txt, gen):
+def layout_and_latents(checkpoint, args, grid, na, txt, gen, scheduler):
     text_dir = args.text or args.out
     meta = json.loads((text_dir / "tokens.json").read_text())
     tags = torch.tensor(meta["tags"], dtype=torch.long)
@@ -144,7 +145,6 @@ def layout_and_latents(checkpoint, args, grid, na, txt, gen):
         layout = MiniMaxH3PrepareLayoutStep.build_packed_sequence(
             tags, *grid, na, (1, 2, 2), 2, 2, 0, anchors
         )
-    scheduler = MiniMaxH3Scheduler(shift=12.0)
     conditions = []
     for condition in visual:
         noised = scheduler.scale_noise(condition, 0.999, torch.randn(condition.shape, generator=gen))
@@ -155,7 +155,22 @@ def layout_and_latents(checkpoint, args, grid, na, txt, gen):
     return layout, video, audio
 
 
+def schedule(steps, shift):
+    if not math.isfinite(shift) or shift <= 0:
+        raise ValueError("expected a positive finite flow shift")
+    scheduler = MiniMaxH3Scheduler(shift=shift)
+    scheduler.set_timesteps(steps)
+    # Diffusers collapses adjacent FP32 sigmas. A shorter clock would
+    # silently truncate both streams when zipping the timesteps.
+    sigmas = scheduler.sigmas
+    if len(sigmas) != steps or not torch.isfinite(sigmas).all() or not torch.all(sigmas[:-1] > sigmas[1:]):
+        raise ValueError("expected strictly decreasing sigma grids with the requested step count")
+    return scheduler
+
+
 def run(checkpoint, args, *, replay_inputs=None):
+    sched_v = schedule(args.steps, getattr(args, "flow_shift", 12.0))
+    sched_a = schedule(args.steps, getattr(args, "audio_flow_shift", 3.0))
     out = args.out
     txt = read(args.text or out, "text.3" if args.prefix else "text.50").view(1, -1, 5120)
     if args.text and args.text != out:
@@ -164,16 +179,12 @@ def run(checkpoint, args, *, replay_inputs=None):
     grid = ((args.frames - 5) // 17 * 5 + 2, args.height // 16, args.width // 16)
     na = round(args.frames / 24 * 40)
     gen = torch.Generator().manual_seed(args.seed)
-    layout, video, audio = layout_and_latents(checkpoint, args, grid, na, txt, gen)
+    layout, video, audio = layout_and_latents(checkpoint, args, grid, na, txt, gen, sched_v)
     positions, tags, vi, ai, ti, nv_cond, na_cond = layout
     write(out, "positions", positions)
     write(out, "tags", tags)
     write(out, "initial.video", video)
     write(out, "initial.audio", audio)
-    sched_v = MiniMaxH3Scheduler(shift=12.0)
-    sched_a = MiniMaxH3Scheduler(shift=3.0)
-    sched_v.set_timesteps(args.steps)
-    sched_a.set_timesteps(args.steps)
     times = {"blocks_s": 0.0}
     net = model(checkpoint, out, args.prefix, times)
     start = time.perf_counter()
@@ -260,6 +271,9 @@ def complete(checkpoint, args):
         k: getattr(args, k)
         for k in ("variant", "format", "reference", "frames", "width", "height", "steps", "seed")
     }
+    for key in ("flow_shift", "audio_flow_shift"):
+        if hasattr(args, key):
+            case[key] = getattr(args, key)
     if args.vision_fp64:
         case["vision_fp64"] = True
     if args.resize_test:
@@ -293,6 +307,8 @@ def main():
     parser.add_argument("--height", type=int, default=32)
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--steps", type=int, default=2)
+    parser.add_argument("--flow-shift", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--audio-flow-shift", type=float, default=argparse.SUPPRESS)
     parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--end-to-end", action="store_true", help="include the conditioner and both VAEs")
     parser.add_argument(
@@ -306,6 +322,16 @@ def main():
         help="use an 83 by 47 nonuniform first frame or reference image",
     )
     args = parser.parse_args()
+    if not 2 <= args.steps <= 1000:
+        parser.error("expected 2 to 1000 sigma points")
+    for key in ("flow_shift", "audio_flow_shift"):
+        if hasattr(args, key):
+            if not args.end_to_end:
+                parser.error("custom flow shifts require --end-to-end")
+            try:
+                schedule(args.steps, getattr(args, key))
+            except (ValueError, OverflowError, RuntimeError) as exc:
+                parser.error(f"--{key.replace('_', '-')}: {exc}")
     if args.prompt is not None and (not args.end_to_end or not args.prompt.strip()):
         parser.error("--prompt needs --end-to-end and a nonempty input")
     args.prompt = args.prompt or "A cat"
@@ -315,8 +341,8 @@ def main():
         parser.error("--vision-fp64 needs --end-to-end and a visual --reference")
     if args.end_to_end and (args.prefix or args.text):
         parser.error("--end-to-end computes its own conditioning and runs all blocks")
-    if args.steps < 2 or args.frames < 22 or (args.frames - 5) % 17:
-        parser.error("expected at least two sigma points and 17*n + 5 frames, n >= 1")
+    if args.frames < 22 or (args.frames - 5) % 17:
+        parser.error("expected 17*n + 5 frames, n >= 1")
     if any(x < 32 or x % 32 for x in (args.width, args.height)):
         parser.error("dimensions must be positive multiples of 32")
     if args.keyframe:

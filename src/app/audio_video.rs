@@ -44,8 +44,8 @@ pub(super) struct Request {
     fps: Option<usize>,
     steps: Option<usize>,
     seed: Option<u64>,
-    flow_shift: Option<f32>,
-    audio_flow_shift: Option<f32>,
+    flow_shift: Option<f64>,
+    audio_flow_shift: Option<f64>,
     reference_image_short_edge: Option<usize>,
     canvas_short_edge: Option<usize>,
     #[serde(default)]

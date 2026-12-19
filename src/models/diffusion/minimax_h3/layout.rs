@@ -191,7 +191,11 @@ impl Sequence {
     }
 }
 
-pub(super) fn schedule(steps: usize, shift: f32) -> Vec<f32> {
+pub(super) fn schedule(steps: usize, shift: f64) -> Vec<f32> {
+    // Diffusers evaluates (shift - 1) as a Python scalar. Round the two
+    // coefficients independently when they enter the FP32 tensor operations.
+    let slope = (shift - 1.) as f32;
+    let shift = shift as f32;
     let spacing = 1. / (steps - 1) as f32;
     (0..steps)
         .map(|i| {
@@ -202,7 +206,7 @@ pub(super) fn schedule(steps: usize, shift: f32) -> Vec<f32> {
             } else {
                 spacing * (steps - 1 - i) as f32
             };
-            shift * base / (1. + (shift - 1.) * base)
+            shift * base / (1. + slope * base)
         })
         .collect()
 }
@@ -284,6 +288,8 @@ mod tests {
             (40, 12., 13, 0.040_000_08),
             (100, 12., 9, 0.008_264_482),
             (199, 3., 23, 0.041_970_85),
+            (12, 4.3, 1, 0.022_727_191),
+            (31, 1.7, 1, 0.019_880_712),
         ] {
             let actual = 1. - schedule(points, shift)[index];
             assert!(

@@ -39,6 +39,9 @@ def check_bundle(path, case):
 def inputs(oracle, case):
     """Use the exact media that generated the conditioning sequence."""
     request = {k: case[k] for k in ("width", "height", "frames", "steps", "seed")}
+    for key in ("flow_shift", "audio_flow_shift"):
+        if key in case:
+            request[key] = case[key]
     request.update(prompt=json.loads((oracle / "tokens.json").read_text())["prompt"], fps=24)
     kind = case["reference"]
     files = []
@@ -168,7 +171,8 @@ def run(args):
         else:
             command = [args.bin_dir / "rust-model-inference", *flags, "--out", clip]
             payload = None
-            if case["variant"] == "ref2va":
+            # The two scheduler overrides are JSON options on both entry points.
+            if case["variant"] == "ref2va" or "flow_shift" in request or "audio_flow_shift" in request:
                 command.extend(["--video-request", "-"])
                 payload = json.dumps(request).encode()
             else:
