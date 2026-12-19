@@ -1,3 +1,4 @@
+pub mod ace_music;
 pub mod aion;
 pub mod arktts;
 pub mod audio8;

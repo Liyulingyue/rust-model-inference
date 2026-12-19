@@ -1,0 +1,123 @@
+# ACE-Music-V1-Flash
+
+The pinned reference for the `ace_music` adaptation.
+
+## What is pinned
+
+| item | value |
+| --- | --- |
+| model | `acemusic/ACE-Music-V1-Flash` (ModelScope) |
+| upstream code | <https://github.com/ACE-Music/ACE-Music-V1-Flash> |
+| upstream commit | `9ceb015365da1b90dbeaab9e64f8e75ca6db1e83` |
+| release configs | [release-config.json](release-config.json) (the six shipped `config.json` files, verbatim) |
+| config hashes | [source-manifest.json](source-manifest.json) |
+| acceptance gates | [validation.md](validation.md) |
+
+The upstream commit is the reference implementation, **not** the source of the
+weights: the release ships safetensors, and the upstream repository ships the
+runnable pipeline (vLLM/MLX adapters) that consumes them.
+
+## The five components
+
+| component | file | tensors | what it is |
+| --- | --- | --- | --- |
+| `lm` | `lm/model.safetensors` | 320 | Qwen3.5-2B text stack, 24 physical layers, vocab 280845 |
+| `loop` | `lm/loop/weights.safetensors` | 3 | the injection parameters of the looped LM |
+| `dit` | `dit/weights.safetensors` | 1003 | the flow-matching DiT: one main tower, two text towers |
+| `decoder` | `decoder/weights.safetensors` | 76 | the spectrogram decoder (SnakeBeta convolutions) |
+| `drafter` | `drafter/model.safetensors` | 64 | the DSpark draft model (5 layers, confidence + markov heads) |
+
+1466 tensors in total. The converter asserts the inventory exactly: a renamed
+or missing tensor fails the conversion instead of loading as a silent gap.
+
+## The upstream files that matter
+
+Fetched from the pinned commit into `F:/tmp/ace/upstream/` (not committed;
+they carry the reference semantics):
+
+| file | what it pins |
+| --- | --- |
+| `lm_loop.py` | the physical-to-logical layer map and the loop's own state |
+| `lm_loop_native.py` | **where the injection happens**: the first core visit starts from the position table and keeps one write; the later visits decay the previous output and add the same write |
+| `loop_config.py` | the loop depth, the injection kind and the orthogonal epsilon |
+| `loop_boundary.py` | the orthogonal injection itself |
+| `lm.py` | the stage protocol (plan / abc / music), the vocabulary rules |
+| `lm_vocab_split.py`, `lm_vocab_limit.py`, `lm_window_penalty.py` | the stage vocabulary rules |
+| `lm_reduce_drafter.py` | the draft checkpoints the drafter taps |
+| `dit_model.py` | the timestep embedding, the packed window layout |
+| `dit_tower.py` | the tower layers, the GDN/attention "with query" variants, the refiner |
+| `dit_sampling.py` | the Euler and AB3 flow samplers |
+| `dit_noise.py` | the noise schedule |
+| `audio_decoder_model.py` | the spectrogram decoder and the iSTFT |
+
+## Facts established while pinning
+
+* **The loop is a layer-list expansion, not a new architecture.** The physical
+  24-layer Qwen3.5 stack is visited as
+  `0..8 + (8..16) × depth + 16..24`; the release ships `depth = 2`, so one
+  generation runs 32 logical visits over 24 physical layers. Every logical
+  visit keeps its own KV slots and its own recurrent state.
+* **The injection is orthogonal.** Between two core visits the hidden state is
+  decayed and the write is projected orthogonal to the retained state:
+  `retained = state * decay; retained -= <retained, write> / (<write, write> + eps) * write; state = retained + write`.
+* **The write is computed once.** The first core visit keeps
+  `write = linear(hidden + residual, projection) · scale`; every later core
+  visit reuses it. The first core visit starts from `initial_state[position]`,
+  not from the prelude's hidden state.
+* **The loop's weights are three tensors.** `projection` (2048 × 2048),
+  `log_a` and `dt_bias` (2048 each), from which
+  `scale = softplus(dt_bias)` and `decay = exp(-softplus(dt_bias) · exp(log_a))`.
+* **The music vocabulary is one contiguous block.** The LM's 280845-token
+  vocabulary is 248044 base tokens, 33 Qwen3.5 specials and 32768 music
+  tokens `<|00000|>`..`<|32767|>` at ids 248077..280844. The `plan` stage may
+  not emit a music token; the `music` stage emits nothing else.
+* **The recurrent state's initial value is generated, not stored.** The
+  upstream builds `initial_state` at run time from `torch.randn` with
+  `manual_seed(42)`, so a bit-exact port needs the same RNG stream.
+* **The decoder's convolutions are already weight-normalised.** The release
+  stores `conv1.weight` with no `weight_g`/`weight_v`, and the per-output
+  channel norms are not 1, so the checkpoint holds the effective weight: the
+  engine must not re-apply the normalisation.
+* **The main tower repeats the text towers' 3:1 linear/full attention mix**,
+  and its last six layers (18..23) carry the bidirectional refiner weights.
+
+## Reproducing the conversion
+
+```bash
+python tools/converter/ace_music/convert_ace_music.py \
+  --root models/ACE-Music-V1-Flash \
+  --out models/ACE-Music-V1-Flash/ACE-Music-V1-Flash-bf16.gguf \
+  --quant bf16
+```
+
+## The reference run
+
+The upstream's vLLM adapter needs Linux, a GPU and a pinned vLLM. Its own
+portable runtime (`acemusic/backend/pytorch/lm_transformers.py`) needs only
+torch and transformers, and that is what the engine is compared against;
+[reference_lm.py](reference_lm.py) transcribes it so the numbers can be
+reproduced from a checkout of this repository alone.
+
+```bash
+python tools/oracle/ace_music/reference_lm.py \
+  --checkpoint models/ACE-Music-V1-Flash --max-tokens 16 --dtype float32 \
+  --dump-logits /tmp/reference_logits.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_LOGITS_DUMP=/tmp/engine_logits.bin \
+  cargo test --profile release-fast --lib ace_music -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_logits.py \
+  --reference /tmp/reference_logits.bin --engine /tmp/engine_logits.bin
+```
+
+[compare_logits.py](compare_logits.py) prints the largest and mean logit
+difference of every step next to the margin between the reference's top two,
+so a flipped pick can never be waved through as noise without the numbers
+that would justify it.
+
+## Status
+
+The contract, the converter, the looped language model and the stage
+vocabulary are in place; the language model matches the reference on all
+sixteen steps. See [validation.md](validation.md) for the gates, including
+the ones the DiT and the decoder still owe.

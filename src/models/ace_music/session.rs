@@ -1,0 +1,430 @@
+//! The looped language model session.
+//!
+//! The upstream runs the physical stack as
+//! `0..prelude + (prelude..prelude+core) x depth + (prelude+core..physical)`
+//! and injects the boundary state at the start of every core block:
+//!
+//! * the **first** core block throws the prelude's hidden state away and
+//!   starts from the position table, keeping the write it computed;
+//! * every **later** core block decays the previous block's output and adds
+//!   the same write.
+//!
+//! The write is `linear(hidden + residual, projection) * scale`, computed once
+//! per forward pass. The trunk keeps one weight set per physical layer and
+//! one cache slot per logical visit, so the physical layer selects the weights
+//! and the visit selects the KV and recurrent state.
+//!
+//! **The arithmetic follows the upstream, not llama.cpp.** The declared
+//! reference of this architecture is the upstream implementation, so the
+//! trunk runs with one of its llama.cpp contracts switched off: the BF16
+//! matrices multiply float32 activations instead of narrowing them first
+//! ([`load_upstream_weight`]). `sensenova_loop` makes the same choice for
+//! the same reason.
+//!
+//! Two environment variables serve the parity work and are inert otherwise:
+//! `RMI_ACE_TRACE` prints the last row's residual stream at every visit and
+//! `RMI_ACE_LAYER_DUMP=<path>` appends it as float32, which is what the
+//! per-visit error against the reference was measured on.
+
+use crate::core::scratchpad::KvCache;
+use crate::core::tensor::{load_f32_tensor_flat, GGMLType, TensorSource};
+use crate::core::thread_pool::ComputePool;
+use crate::models::qwen35::trunk::forward::RecurrentInput;
+use crate::models::qwen35::trunk::session::HybridTrunkModel;
+use crate::models::qwen35::trunk::weights::load_weight;
+use crate::models::qwen35::trunk::{HybridTrunk, Qwen35Scratchpad};
+use crate::ops::kernel::Weight;
+
+use super::state;
+use super::{inject, AceMusicConfig, Injection, LOOP_PREFIX};
+
+/// Load a matrix with **float32 activations**.
+///
+/// The trunk's own loader gives every BF16 matrix llama.cpp's activation and
+/// accumulation contract: the activations are narrowed to BF16 before the
+/// projection. That is the right arithmetic while llama.cpp is the
+/// reference. Against the upstream's float32 it leaves about a thousandth of
+/// the residual stream's norm at every visit, and a logit error of several
+/// units at the steps that score a large-output token -- enough to flip a
+/// greedy pick whose top two are that close. With float32 activations the
+/// engine stays within two millionths of the reference at every visit.
+fn load_upstream_weight<'a>(source: &'a dyn TensorSource, name: &str) -> Option<Weight<'a>> {
+    let mut weight = load_weight(source, name)?;
+    if source.tensor_info(name)?.ggml_type == GGMLType::BF16 {
+        weight.kernel = Box::new(crate::ops::kernel::bf16::BF16Kernel::new(
+            source.tensor_slice(name)?,
+        ));
+    }
+    Some(weight)
+}
+
+/// The looped language model.
+pub struct AceMusicModel<'a> {
+    pub(crate) trunk: HybridTrunk<'a>,
+    config: AceMusicConfig,
+    /// The loop's write projection, a width-by-width matrix.
+    projection: Weight<'a>,
+    /// `softplus(dt_bias)`: the per-channel scale of the write.
+    scale: Vec<f32>,
+    /// `exp(-softplus(dt_bias) * exp(log_a))`: the per-channel decay.
+    decay: Vec<f32>,
+    /// The initial recurrent state: one row per position.
+    initial_state: Vec<f32>,
+    /// The number of positions the table covers.
+    capacity: usize,
+}
+
+/// `softplus(x) = log(1 + exp(x))`, the stable form for large `x`.
+fn softplus(value: f32) -> f32 {
+    if value > 20.0 {
+        value
+    } else if value < -20.0 {
+        value.exp()
+    } else {
+        (1.0 + value.exp()).ln()
+    }
+}
+
+/// Print one node of the forward pass: the last row's norm and its first
+/// values.
+///
+/// The parity work compares the engine against the torch reference node by
+/// node, and the reference's nodes are the last row of every layer, so the
+/// trace prints the same row.
+fn trace_state(hidden: &[f32], rows: usize, width: usize, label: &str) {
+    let last = &hidden[(rows - 1) * width..rows * width];
+    let norm: f32 = last.iter().map(|value| value * value).sum::<f32>().sqrt();
+    let head: Vec<f32> = last.iter().take(4).copied().collect();
+    eprintln!("[ace-trace] {label} norm {norm:.6} last {head:?}");
+}
+
+/// Append the last row's residual stream to the layer dump, as float32.
+fn dump_row(file: &mut std::fs::File, hidden: &[f32], rows: usize, width: usize) {
+    use std::io::Write;
+
+    let last = &hidden[(rows - 1) * width..rows * width];
+    for value in last {
+        let _ = file.write_all(&value.to_le_bytes());
+    }
+}
+
+impl<'a> AceMusicModel<'a> {
+    /// Load the language model and the loop's parameters.
+    ///
+    /// The initial state table is built later: its size is the KV cache's
+    /// capacity, which the caller knows once the model is loaded. Use
+    /// [`AceMusicModel::set_capacity`] before the first forward pass.
+    pub fn from_source(source: &'a dyn TensorSource) -> Result<Self, String> {
+        let config = AceMusicConfig::from_source(source)?;
+        let width = config.trunk.n_embd;
+
+        let projection = load_upstream_weight(source, &format!("{LOOP_PREFIX}projection.weight"))
+            .ok_or_else(|| format!("Missing {LOOP_PREFIX}projection.weight"))?;
+        if projection.n_in != width || projection.n_out != width {
+            return Err(format!(
+                "{LOOP_PREFIX}projection.weight is {}x{}, expected {width}x{width}",
+                projection.n_in, projection.n_out
+            ));
+        }
+        let log_a = load_f32_tensor_flat(source, &format!("{LOOP_PREFIX}log_a"), width)?;
+        let dt_bias = load_f32_tensor_flat(source, &format!("{LOOP_PREFIX}dt_bias"), width)?;
+        if log_a.len() != width || dt_bias.len() != width {
+            return Err(format!(
+                "{LOOP_PREFIX}log_a and {LOOP_PREFIX}dt_bias must have {width} entries"
+            ));
+        }
+        let scale: Vec<f32> = dt_bias.iter().copied().map(softplus).collect();
+        let decay: Vec<f32> = dt_bias
+            .iter()
+            .zip(log_a.iter())
+            .map(|(bias, log_a)| (-softplus(*bias) * log_a.exp()).exp())
+            .collect();
+
+        // The trunk keeps the physical stack; the config is then expanded to
+        // the logical visits, so the KV cache gets a slot per visit.
+        let mut trunk_config = config.trunk.clone();
+        let mut trunk = HybridTrunk::load_trunk_with(
+            source,
+            trunk_config.clone(),
+            false,
+            load_upstream_weight,
+        )?;
+        trunk_config.is_recurrent = config
+            .plan
+            .visits
+            .iter()
+            .map(|&physical| config.trunk.is_recurrent[physical])
+            .collect();
+        trunk_config.n_layer = config.plan.len();
+        trunk.config = trunk_config;
+
+        Ok(Self {
+            trunk,
+            config,
+            projection,
+            scale,
+            decay,
+            initial_state: Vec::new(),
+            capacity: 0,
+        })
+    }
+
+    /// Size the initial state table.
+    ///
+    /// `capacity` is the number of token positions the table has to cover;
+    /// it is the KV cache's capacity.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        if capacity == self.capacity {
+            return;
+        }
+        let width = self.config.trunk.n_embd;
+        self.initial_state = state::initial_state(self.config.state_seed, capacity, width);
+        self.capacity = capacity;
+    }
+
+    /// The package's contract.
+    pub fn config(&self) -> &AceMusicConfig {
+        &self.config
+    }
+
+    /// Whether a logical visit starts a core block.
+    ///
+    /// The upstream wraps the layers whose *physical* index is the core's
+    /// first one (`flash_loop.py`: `physical == CORE[0]`), so the boundary
+    /// runs at the first visit of every core block and nowhere else. The
+    /// coda's first visit carries the same physical index pattern but is not
+    /// a core block, so the depth bounds the search.
+    fn starts_core(&self, visit: usize) -> bool {
+        let plan = &self.config.plan;
+        visit >= plan.prelude
+            && visit < plan.prelude + plan.core * plan.depth
+            && (visit - plan.prelude) % plan.core == 0
+    }
+
+    /// The orthogonal epsilon, or `None` for the additive injection.
+    fn epsilon(&self) -> Option<f32> {
+        match self.config.injection {
+            Injection::Orthogonal => Some(self.config.ortho_eps),
+            Injection::Additive => None,
+        }
+    }
+
+    /// The write of the first core block: `linear(hidden, projection) * scale`.
+    fn compute_write(
+        &self,
+        hidden: &[f32],
+        rows: usize,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+    ) -> Result<Vec<f32>, String> {
+        let width = self.config.trunk.n_embd;
+        let mut write = vec![0.0f32; rows * width];
+        for row in 0..rows {
+            let input = &hidden[row * width..(row + 1) * width];
+            let output = &mut write[row * width..(row + 1) * width];
+            self.projection.quantize_and_matmul_with_scratch(
+                input,
+                &mut scratch.q8k_buf,
+                &mut scratch.q8_buf,
+                &mut scratch.scale_buf,
+                output,
+                pool,
+            );
+        }
+        for row in 0..rows {
+            let scale = &self.scale;
+            for (value, factor) in write[row * width..(row + 1) * width]
+                .iter_mut()
+                .zip(scale.iter())
+            {
+                *value *= factor;
+            }
+        }
+        Ok(write)
+    }
+
+    /// The initial state rows of the tokens in this forward pass.
+    fn state_rows(&self, positions: &[[usize; 4]], rows: usize) -> Result<Vec<f32>, String> {
+        let width = self.config.trunk.n_embd;
+        let mut state = vec![0.0f32; rows * width];
+        for row in 0..rows {
+            let position = positions[row][0];
+            if position >= self.capacity {
+                return Err(format!(
+                    "ACE-Music position {position} is outside the initial state table ({} positions)",
+                    self.capacity
+                ));
+            }
+            state[row * width..(row + 1) * width]
+                .copy_from_slice(&self.initial_state[position * width..(position + 1) * width]);
+        }
+        Ok(state)
+    }
+}
+
+impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
+    fn trunk(&self) -> &HybridTrunk<'m> {
+        &self.trunk
+    }
+
+    fn forward_at(
+        &mut self,
+        rows: usize,
+        base_position: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+        positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, String> {
+        let trunk = &self.trunk;
+        let width = trunk.config.n_embd;
+        if rows == 0 || positions.len() != rows {
+            return Err("Invalid ACE-Music forward rows/positions".into());
+        }
+        let mut hidden = scratch.x[..rows * width].to_vec();
+        let mut write: Option<Vec<f32>> = None;
+        let trace = std::env::var_os("RMI_ACE_TRACE").is_some();
+        // The per-layer dump the parity work compares with the reference's:
+        // the last row's residual stream at the top of every visit.
+        let mut layer_dump = std::env::var_os("RMI_ACE_LAYER_DUMP").map(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap()
+        });
+
+        for (visit, &physical) in self.config.plan.visits.iter().enumerate() {
+            let layer = &trunk.layers[physical];
+
+            if trace {
+                trace_state(
+                    &hidden,
+                    rows,
+                    width,
+                    &format!("visit {visit} physical {physical}"),
+                );
+            }
+            if let Some(file) = layer_dump.as_mut() {
+                dump_row(file, &hidden, rows, width);
+            }
+
+            if self.starts_core(visit) {
+                // The first core block starts from the position table; the
+                // later ones decay the previous block's output. Both add the
+                // write the first block computed.
+                let mut state = match &write {
+                    Some(_) => hidden.clone(),
+                    None => {
+                        let computed = self.compute_write(&hidden, rows, scratch, pool)?;
+                        write = Some(computed);
+                        self.state_rows(positions, rows)?
+                    }
+                };
+                let write = write.as_ref().expect("the write is set");
+                inject(&mut state, write, &self.decay, self.epsilon())?;
+                if trace {
+                    trace_state(&state, rows, width, &format!("injected at visit {visit}"));
+                }
+                hidden = state;
+            }
+
+            for is_ffn in [false, true] {
+                let norm = if is_ffn {
+                    &layer.attn_post_norm
+                } else {
+                    &layer.attn_norm
+                };
+                let mut branch = hidden.clone();
+                for row in branch.chunks_exact_mut(width) {
+                    crate::ops::rms_norm_inplace(row, norm, trunk.config.norm_eps);
+                }
+                if trace {
+                    trace_state(
+                        &branch,
+                        rows,
+                        width,
+                        &format!("visit {visit} normed branch"),
+                    );
+                }
+                let output = if is_ffn {
+                    trunk.forward_ffn_parallel(layer, &branch, rows, scratch, pool, false);
+                    scratch.buf[..rows * width].to_vec()
+                } else if trunk.config.is_recurrent[visit] {
+                    trunk.forward_recurrent_layer(
+                        physical,
+                        visit,
+                        RecurrentInput::Project(&branch),
+                        rows,
+                        scratch,
+                        pool,
+                        false,
+                        // The package keeps the native HF layout: every value
+                        // head repeats its key head, which is the layout the
+                        // trunk reads with `repeat_interleave` off.
+                        false,
+                        None,
+                        #[cfg(feature = "parity-trace")]
+                        false,
+                    )?
+                } else {
+                    trunk.forward_dense_attn_layer_with(
+                        layer,
+                        physical,
+                        visit,
+                        trunk.config.n_layer,
+                        &branch,
+                        rows,
+                        kv_cache,
+                        scratch,
+                        pool,
+                        positions,
+                        Some(base_position),
+                        true,
+                        None,
+                        None,
+                        false,
+                        #[cfg(feature = "parity-trace")]
+                        false,
+                    )
+                };
+                crate::ops::vec_add_into(&output, &mut hidden);
+                if trace {
+                    trace_state(
+                        &output,
+                        rows,
+                        width,
+                        &format!("visit {visit} branch output"),
+                    );
+                }
+            }
+        }
+
+        scratch.x[..rows * width].copy_from_slice(&hidden);
+        for row in hidden.chunks_exact_mut(width) {
+            crate::ops::rms_norm_inplace(row, &trunk.output_norm, trunk.config.norm_eps);
+        }
+        scratch.normed_buf[..rows * width].copy_from_slice(&hidden);
+        let mut logits = vec![0.0f32; trunk.config.vocab_size];
+        trunk.output_weight.quantize_and_matmul_with_scratch(
+            &hidden[(rows - 1) * width..],
+            &mut scratch.q8k_buf,
+            &mut scratch.q8_buf,
+            &mut scratch.scale_buf,
+            &mut logits,
+            pool,
+        );
+        Ok(logits)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn supports_vulkan(&self) -> bool {
+        // The loop drives the trunk layer by layer, so the resident executor
+        // cannot take it over yet.
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod session_tests;

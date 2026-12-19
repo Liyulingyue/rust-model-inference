@@ -1,0 +1,329 @@
+# ACE-Music-V1-Flash
+
+A three-stage music generator: a looped Qwen3.5-2B language model writes
+music tokens, a flow-matching DiT turns them into audio latents, and a
+spectrogram decoder renders the waveform.
+
+Current status: **the contract, the converter, the loop's arithmetic, the loop
+session and the stage vocabulary are landed, and the language model's parity
+gate against the upstream reference is closed** — sixteen greedy steps agree
+and the logits agree to 8 × 10⁻⁵. The pinned reference is
+[tools/oracle/ace_music](../../tools/oracle/ace_music/README.md), the
+converter is `tools/converter/ace_music/`, the engine's contract, execution
+plan and boundary operation are in `src/models/ace_music/`, and the acceptance
+gates are in [validation.md](../../tools/oracle/ace_music/validation.md).
+
+The converted package reads back with the repo's own reader: the language
+model's dimensions, the 32-visit plan, the injection's epsilon and the music
+token block all come out of the GGUF exactly as the contract says
+(`RMI_ACE_MUSIC_MODEL=... cargo test --profile release-fast --lib ace_music
+-- --ignored`).
+
+## Why this is new work
+
+The release is not one model. It is a pipeline of five safetensors
+components, and the pipeline crosses three different compute shapes:
+
+| stage | what it computes | shape |
+| --- | --- | --- |
+| `lm` (+ `loop`) | 24 physical layers run as 32 logical visits; every visit keeps its own KV and recurrent state | an autoregressive LM |
+| `dit` | a flow-matching transformer over a packed window of prompt / lyric / vocal reference / t-token / audio | a diffusion model |
+| `decoder` | SnakeBeta convolutions over a spectrogram | a convolutional decoder |
+
+The `drafter` is a fifth component: a DSpark draft model for the LM stage.
+
+None of these three stages exists in the repo. What exists is the *building
+blocks*, and most of the work is wiring them into the pipeline semantics the
+upstream defines.
+
+## The model contract
+
+### Components
+
+| component | file | tensors | size (as shipped) |
+| --- | --- | --- | --- |
+| `lm` | `lm/model.safetensors` | 320 | 3.7 GB (BF16) |
+| `loop` | `lm/loop/weights.safetensors` | 3 | 8 MB |
+| `dit` | `dit/weights.safetensors` | 1003 | 5.5 GB (BF16) |
+| `decoder` | `decoder/weights.safetensors` | 76 | 691 MB (F32) |
+| `drafter` | `drafter/model.safetensors` | 64 | 2.9 GB (BF16) |
+
+1466 tensors in one package (`general.architecture = "ace_music"`), each
+component under its own namespace.
+
+### The language model
+
+A plain **Qwen3.5-2B text stack**, and the repo already knows that shape:
+
+| key | value |
+| --- | --- |
+| `hidden_size` / `intermediate_size` | 2048 / 6144 |
+| `num_hidden_layers` | 24 |
+| `num_attention_heads` / `num_key_value_heads` / `head_dim` | 8 / 2 / 256 |
+| `vocab_size` | 280845 |
+| `linear_num_key_heads` × `linear_key_head_dim` | 16 × 128 (key dim 2048) |
+| `linear_num_value_heads` × `linear_value_head_dim` | 16 × 128 (value dim 2048) |
+| `linear_conv_kernel_dim` | 4 |
+| `rope.dimension_count` / `dimension_sections` | 64 / `[11, 11, 10, 0]` |
+| `rope.freq_base` | 1e7 |
+| `full_attention_interval` | 4 (full attention at layers 3, 7, 11, 15, 19, 23) |
+| `attn_output_gate` | true (the gate is fused into `q_proj`: `[2 × q_width, hidden]`) |
+| `tie_word_embeddings` | true (no separate output head is shipped) |
+
+The dimensions satisfy the Qwen3.5 parser's own formulas exactly:
+`conv_dim = 2 × key_dim + value_dim = 6144`, `value_dim = state_size ×
+time_step_rank = 2048`, `head_v_dim = inner_size / time_step_rank = 128`.
+
+### The loop
+
+The loop is **not a new architecture**: it is a layer-list expansion of the
+physical stack.
+
+```
+physical 24 layers  →  logical 0..8 + (8..16) × depth + 16..24
+```
+
+The release ships `depth = 2` (the upstream default, overridable through
+`ACEMUSIC_LOOP_DEPTH ∈ {1, 2, 3}`), so one generation runs **32 logical visits
+over 24 physical layers**, with the layers 8..15 executed twice.
+
+| key | value |
+| --- | --- |
+| `loop.depth` | 2 |
+| `loop.prelude` / `core` / `coda` | 8 / 8 / 8 |
+| `loop.core_start` / `core_end` | 8 / 16 |
+| `loop.injection` | `orthoinj` |
+| `loop.ortho_eps` | 1e-6 |
+| `loop.state_seed` | 42 |
+
+The injection itself (upstream `loop_boundary.py`):
+
+```python
+retained = state * decay
+value, anchor = retained.float(), write.float()
+coefficient = (value * anchor).sum(-1, keepdim=True) / (anchor.square().sum(-1, keepdim=True) + eps)
+retained = (value - coefficient * anchor).to(retained.dtype)
+state = retained + write
+```
+
+with `scale = softplus(dt_bias)` and `decay = exp(-softplus(dt_bias) · exp(log_a))`
+from `lm/loop/weights.safetensors`.
+
+**Where the injection happens** (upstream `lm_loop_native.py`, the pre-hooks
+the native backbone runs at the start of each core visit):
+
+* the **first** core visit throws the prelude's hidden state away and starts
+  from the position table:
+  `state = initial_state[token_positions]`, and the write it keeps is
+  `write = linear(hidden + residual, projection) · scale`;
+* every **later** core visit decays the previous visit's output and adds
+  *the same* write: `state = inject(hidden, decay, write, eps)`.
+
+Two consequences the engine has to honour: the write is computed **once**, in
+the first core visit, and the first core visit's state comes from a table
+indexed by the **absolute token position**.
+
+### The initial state table
+
+The table is not in the checkpoint: the upstream generates it at run time.
+
+```python
+generator = torch.Generator().manual_seed(42)
+initial = torch.randn(context, width, generator=generator) / math.sqrt(width)
+```
+
+`context` is 24576 and `width` is 2048, so the table is 50 million values.
+Reproducing it needs torch's random stream exactly, which means four
+transcribed pieces of torch 2.15:
+
+| piece | what it decides |
+| --- | --- |
+| `MT19937RNGEngine.h` | the engine's 32-bit draw; `random64` puts the **first** word in the high half |
+| `DistributionsHelper.h` | `uniform_real`: the low 24 bits of a draw, scaled by `1 / 2^24` |
+| `DistributionTemplates.h` | `normal_fill`: **one uniform per element first**, then the Box-Muller transform over blocks of sixteen |
+| the same header | a table whose length is not a multiple of sixteen recomputes its **last sixteen** values from a fresh block of uniforms |
+
+The transform itself is `radius = sqrt(-2 · log(1 - u1))`,
+`theta = 2π · u2`, the cosines in the first half of the block and the sines in
+the second.
+
+**The upstream's table is hardware-path dependent.** torch has two
+implementations of the transform: the portable scalar one and an AVX2 one
+whose `log`, `sin` and `cos` are polynomial approximations (`avx_mathfun.h`).
+They differ by about one float32 step of the transcendental, which the
+upstream never notices because it casts the table to bfloat16 right after.
+The engine implements the portable path (`ATEN_CPU_CAPABILITY=default`) and
+keeps the table in float32, because its arithmetic is float32 throughout;
+the pinned constants and the measured AVX2 deviation are in
+`tools/oracle/ace_music/`.
+
+### The music vocabulary
+
+The 280845-token vocabulary decomposes as:
+
+| ids | count | what |
+| --- | --- | --- |
+| 0..248043 | 248044 | the base BPE vocabulary |
+| 248044..248076 | 33 | the Qwen3.5 specials (`<|endoftext|>`, `<|im_start|>`, …) |
+| 248077..280844 | 32768 | the music tokens `<|00000|>`..`<|32767|>` |
+
+The upstream's stage protocol makes the block a hard boundary: the `plan`
+stage may emit **any token but a music token**, the `abc` stage is limited to
+the text vocabulary, and the `music` stage emits **nothing but** music tokens.
+The engine's copy of that protocol — the three stages, their vocabulary masks
+and their prompt shapes — is `src/models/ace_music/stages.rs`.
+
+### The diffusion transformer
+
+| key | value |
+| --- | --- |
+| main tower | 24 layers, hidden 2048, intermediate 6144, the same 3:1 GDN/attention mix as the LM |
+| text towers | `prompt_encoder` and `lyrics_encoder`, 24 layers each, hidden 1024, vocab 248320 |
+| refiner band | layers 18..23 carry `refiner_key` / `refiner_value` / `refiner_scale` |
+| timestep embedding | `t_embed.mlp` — a 256-wide sinusoidal input into a 2-layer MLP |
+| music embedding | `embeddings.ace_music_token_embed` (32768 × 512) projected to the tower width |
+| flow head | `flow_head` predicts the 128-channel latent velocity |
+| projections | `lyric_proj`, `prompt_proj`, `src_proj`, `target_proj`, `proj_in`, `proj_out` |
+| sampler | 50 steps, `cfg_scale` 1.0, `guidance_mode` `apg`, `shift` 1.0 |
+
+### The decoder
+
+| key | value |
+| --- | --- |
+| latent width / channels | 128 / 128 |
+| `n_fft` / `hop` | 4096 / 480 |
+| samples per latent | 1920 (48 kHz) |
+| chunk frames / overlap | 128 / 32 |
+| sample rate | 48000 |
+
+The decoder is a SnakeBeta convolutional stack: a 1-D bottleneck (128 →
+8192), a pre-split block, seven frequency/time upsampling stages, and a 7×7
+output convolution to two channels. Its convolutions are upstream
+`weight_norm` layers, but the release stores the **already-normalised**
+weight (there is no `weight_g`/`weight_v`, and the per-output-channel norms
+are not 1) ⇒ the engine must not re-apply the normalisation.
+
+### The drafter
+
+A five-layer Qwen3-style stack with a confidence head and a markov head
+(`markov_rank` 256, `block_size` 8, `num_anchors` 512). Its `fc` reads the
+LM's hidden states at the five tapped layers.
+
+## What the repo already has
+
+| need | existing code | how close it is |
+| --- | --- | --- |
+| the Qwen3.5 layer stack (GDN + attention + FFN) | `src/models/qwen35/trunk/` | exact for the LM and the two text towers |
+| the loop's layer-list expansion | `src/models/sensenova_loop/mod.rs:115` (`parse_contract` builds `0..start + (start..end)×count + end..n`) | the plan layout is the same; the injection is not |
+| per-visit KV slots and per-visit recurrent state | `src/models/sensenova_loop/mod.rs:552` (the trunk is called with `il = physical`, `cache_slot = visit`) | exact |
+| reading one component out of a multi-component GGUF | `src/models/diffusion/dreamx/text.rs:47` (`TextPrefixSource`) | exact |
+| one GGUF holding several components | `src/models/yue2/` (AR + NAR + VAE under one arch) | exact |
+| the DSpark drafter | `src/models/dflash/` + `tools/converter/inkling2_dspark/` | a different variant (the Inkling draft has `joint_proj` / `ctx_mix`, this one has `fc` / `confidence_head`) |
+| the iSTFT | `src/models/nemotron_reuse/signal.rs:57` | magnitude/phase input; ACE needs a complex input with `center = true` |
+| the loop's plan and its boundary operation | `src/models/ace_music/` (`LoopPlan`, `inject`) | **landed**: the plan is transcribed from the upstream's expansion, the boundary operation from `loop_boundary.inject` |
+
+The `sensenova_loop` work is the important one: that model already runs
+`0..4 + (4..28) × 2 + 28..32` over 56 visits with independent state per
+visit, which is exactly ACE's loop shape.
+
+## What is genuinely new
+
+| # | gap | why it is new |
+| --- | --- | --- |
+| 1 | the loop's session | **landed**: `src/models/ace_music/session.rs` calls the trunk per visit, computes the write once, injects at the first visit of every core block and sizes the KV cache for 32 slots |
+| 2 | the `initial_state` table | **landed**: `src/models/ace_music/state.rs` reproduces torch's stream bit for bit on the portable path |
+| 3 | the main tower's "with query" GDN and attention | the tower's GDN and attention both take a query from the other stream; the trunk's versions do not |
+| 4 | the refiner band | layers 18..23 run bidirectionally; the trunk has no bidirectional layer |
+| 5 | the packed window | prompt, lyric, vocal reference, t-token and audio are packed into one sequence with per-sample segment boundaries; the trunk's packed attention exists but not this packing |
+| 6 | the flow samplers | Euler and Adams-Bashforth-3, plus APG guidance |
+| 7 | the spectrogram decoder | the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT |
+| 8 | the stage vocabulary | the plan / abc / music stages and their vocabulary rules |
+| 9 | the DSpark variant | a different drafter shape from the Inkling one |
+
+## Coverage matrix
+
+The five dimensions every model adaptation has to cover, plus the two that
+this model makes special.
+
+| dimension | what it means here | status |
+| --- | --- | --- |
+| CLI | `--model <ace.gguf>` must reach the pipeline, not just the LM stage | 🟡 the LM stage is reachable (`src/main.rs` routes `ace_music` to the hybrid path); the pipeline's own entry does not exist yet |
+| HTTP | the server must expose the same pipeline, with streaming | ⬜ |
+| JEV | the harness must be able to drive a single stage for the numerical work | ⬜ |
+| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | 🟡 the LM stage reuses the trunk's kernels as they are |
+| multi-weight dispatch | **five weight sets in one file**: the LM, the loop, the DiT (three towers), the decoder and the drafter have to be dispatched independently, and the LM's tied output head must not be duplicated | ✅ the converter resolves it (namespaces + the tied head stays aliased) |
+| CPU↔GPU auto dispatch | the LM stage can go to the GPU, the DiT is a diffusion graph, the decoder is a convolution stack | ⬜ the loop drives the trunk layer by layer, so the LM stage stays on the CPU |
+| shared-operator impact | the Qwen3.5 trunk is shared with `qwen35`, `qwen35moe`, `qwen4exp`, `edge0` and `sensenova_loop` — **the trunk must not change behaviour for them** | ✅ the plan is to add, not to modify: the trunk is used as it is |
+
+## Change boundary
+
+The intended blast radius, smallest first:
+
+| file | change |
+| --- | --- |
+| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table and the loop session are landed; the DiT, the decoder, the stage vocabulary and the drafter still have to come |
+| `src/core/loader.rs` | **done**: `ace_music` is in the architecture allowlist and reads the LM's dimensions at the architecture prefix |
+| `src/models/hybrid.rs`, `src/models/mod.rs` | **done**: the architecture's dispatch and the capacity hook |
+| `src/models/qwen35/trunk/` | expose what the DiT towers need (the layer forward and the tower config) — **no behaviour change for the existing architectures** |
+| `src/app/cli/`, `src/app/server/`, `src/main.rs` | the entry points (the LM stage is reachable; the pipeline's own entry is not) |
+| `docs/MODEL_LIST.md`, `docs/develop/SUPPORTED_MODELS.md` | the documentation trio |
+
+No new SPIR-V shader is planned: the trunk's packed attention and the GDN
+kernels already exist. If the DiT's packing needs a new kernel, it goes
+through `scripts/vulkan-shaders.sh update` and `shaders/manifest.sha256`
+like every other shader in the repo.
+
+## Precision policy
+
+* The **DiT stays BF16** and the **decoder stays F32** in every mode. A
+  flow-matching sampler amplifies weight noise at every step; the same
+  reasoning keeps YuE2's NAR stream in BF16.
+* The **LM and the drafter** follow the requested mode.
+* The norms, the biases, the depthwise convolution and the SSM scalars stay
+  F32 in every mode: the trunk reads them through the F32 path.
+* The `ssm_a` tensor carries `-exp(A_log)`: the trunk multiplies
+  `softplus(dt) · ssm_a`, so the decay is `exp(-softplus(dt) · exp(A_log))`.
+* **The zero-centred norms.** Qwen3.5's `Qwen3_5RMSNorm` stores the scale
+  *minus one* — the upstream applies `1 + weight` — while the repo's trunk
+  multiplies by the weight it is given. The converter folds the one in, the
+  way llama.cpp's converter does (`conversion/qwen.py`). The GDN's
+  `linear_attn.norm` is a `Qwen3_5RMSNormGated` and keeps a plain weight.
+  This applies to the language model, the three DiT towers and the drafter:
+  the upstream implements all three with the same zero-centred norm.
+* **The declared reference decides the arithmetic.** The trunk gives every
+  BF16 matrix llama.cpp's activation contract — the activations are narrowed
+  to BF16 before the projection — which is right while llama.cpp is the
+  reference. This model's reference is the upstream implementation, so the
+  session loads the same bytes through the float32-activation kernel
+  (`session::load_upstream_weight`), as `sensenova_loop` does. Measured:
+  the per-visit error of the residual stream falls from 10⁻³ to 2 × 10⁻⁶,
+  and the largest logit difference over sixteen steps from 4.8 to 8 × 10⁻⁵.
+  ggml's fast exponential was measured too and left alone: with float32
+  activations it moves a layer's output by 10⁻⁷ to 10⁻⁶. **Nothing in the
+  shared trunk changes.**
+
+## Memory
+
+| package | BF16 | Q8_0 (LM + drafter only) |
+| --- | --- | --- |
+| `lm` + `loop` | 3.7 GB | ~2.1 GB |
+| `dit` | 5.5 GB | 5.5 GB |
+| `decoder` | 0.7 GB | 0.7 GB |
+| `drafter` | 2.9 GB | ~1.5 GB |
+| **total** | **~13 GB** | **~10 GB** |
+
+The Qwen3.5-2B stage is the small one; the DiT is the memory wall, and the
+decision to keep it in BF16 is what makes it that wall.
+
+## Phases
+
+| phase | delivers | gate |
+| --- | --- | --- |
+| 0 — **done** | the pinned contract, the converter, the oracle | the tensor inventory is asserted exactly; the conversion round-trips |
+| 1 | the LM stage: the loop, the injection, the stage vocabulary | the logits and the greedy ids match the upstream |
+| 2 | the DiT: the towers, the packing, the samplers | the latents match the upstream |
+| 3 | the decoder and the streaming windows | the waveform matches the upstream |
+| 4 | the CLI, the HTTP entry, the drafter | the end-to-end audio matches |
+
+Phase 1 is the one that unblocks the rest: it is the smallest piece that
+produces a checkable output (music tokens), and it reuses the trunk as-is.
