@@ -405,7 +405,7 @@ logits）零差异。
 ⇒ 这条改动只在 oracle 的**参考侧**，不动引擎的任何算子；ARM 不受影响（NEON 分支是单独
 guard 的）。共享脚本 `tools/oracle/shared/build_llama_oracle.sh` **没有**跟着改：它服务
 的其他模型在 x86 上的对拍基准就是「SSE2 oracle」那份记录，换基准等于换掉它们已验证的
-数字，要换得逐个模型重跑（见 TODO-133）。
+数字，要换得逐个模型重跑（见 `COMPLETED_NOTES.md` §4.45）。
 
 ### 共享 oracle 的「真标量」是**可选**的，不是默认（2026-12-18）
 
