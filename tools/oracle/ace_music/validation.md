@@ -166,8 +166,38 @@ Two things were measured and **not** changed:
 | the packed window (prompt, lyric, vocal reference, t-token, audio) matches | ⬜ |
 | the main tower's "with query" GDN and attention match | ⬜ |
 | the refiner layers (18..23) match | ⬜ |
-| the Euler and AB3 samplers match | ⬜ |
-| the APG guidance matches | ⬜ |
+| the seeded noise matches the upstream | ✅ bit for bit (at most one float32 step of the last place) |
+| the Euler and AB3 samplers match | ✅ bit for bit, with the midpoint variant |
+| the guidance | ✅ **not applicable at the release's setting**: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale ("The evaluated Flash DiT recipe uses guidance scale one"), so the guidance term is not part of the parity target |
+
+### The noise and the samplers (2026-12-20)
+
+Both are pure functions, so they are compared against the upstream's own
+transcriptions (`tools/oracle/ace_music/reference_sampler.py`, which
+transcribes `dit_noise.py` and `dit_sampling.py`).
+
+| piece | result |
+| --- | --- |
+| the seeded noise (`seeded_noise(1, 42)`) | every value within **one float32 step** of the reference |
+| the Euler time grid (50 steps at shift one, 8 steps at shift 2.5) | bit for bit |
+| the `ab3` sampler's grid (7 steps) | bit for bit |
+| the Euler, `ab3` and midpoint samplers (8 steps on a fixed velocity) | bit for bit |
+
+Three things had to be got right, and each of them is invisible in the
+output:
+
+* **The grid is torch's `linspace`, not `1 - i / steps`.** torch counts the
+  lower half of the grid forwards from the start and the upper half
+  backwards from the end, so the grid is *not* uniform: the `ab3` sampler
+  integrates over the step between two nodes, and a uniform grid changes
+  both the weights and the result.
+* **The scalars are doubles.** The upstream's times are Python floats, so
+  `1 - time` and the Adams-Bashforth weights are computed in double
+  precision and rounded when they meet a float32 tensor.
+* **The noise's normal transform is the inverse error function.** The
+  upstream runs torch's float32 `erfinv`; the engine computes it in double
+  precision and rounds, which is within one float32 step of the last place
+  over the whole table.
 
 ## Phase 3 — the decoder
 

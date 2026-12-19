@@ -14,6 +14,8 @@ use std::sync::Arc;
 use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
 use crate::models::qwen35::trunk::Qwen35Config;
 
+pub mod noise;
+pub mod sampler;
 pub mod session;
 pub mod stages;
 pub mod state;

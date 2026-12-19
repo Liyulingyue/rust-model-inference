@@ -9,9 +9,11 @@ session and the stage vocabulary are landed, and the language model's parity
 gate against the upstream reference is closed** — sixteen greedy steps agree
 and the logits agree to 8 × 10⁻⁵. Both entry points (the CLI and
 `POST /v1/chat/completions`) build the upstream's own prompt and reproduce its
-greedy output, in BF16 and in Q8_0. The **diffusion transformer and the
-spectrogram decoder are not implemented yet**, so the model cannot produce
-audio yet: what runs today is the language model stage. The pinned reference is
+greedy output, in BF16 and in Q8_0. The DiT's **seeded noise and flow
+samplers** are landed as well and match the upstream bit for bit. The
+**diffusion transformer and the spectrogram decoder are not implemented yet**,
+so the model cannot produce audio yet: what runs today is the language model
+stage. The pinned reference is
 [tools/oracle/ace_music](../../tools/oracle/ace_music/README.md), the
 converter is `tools/converter/ace_music/`, the engine's contract, execution
 plan and boundary operation are in `src/models/ace_music/`, and the acceptance
@@ -239,7 +241,7 @@ visit, which is exactly ACE's loop shape.
 | 3 | the main tower's "with query" GDN and attention | the tower's GDN and attention both take a query from the other stream; the trunk's versions do not |
 | 4 | the refiner band | layers 18..23 run bidirectionally; the trunk has no bidirectional layer |
 | 5 | the packed window | prompt, lyric, vocal reference, t-token and audio are packed into one sequence with per-sample segment boundaries; the trunk's packed attention exists but not this packing |
-| 6 | the flow samplers | Euler and Adams-Bashforth-3, plus APG guidance |
+| 6 | the flow samplers | **landed**: `src/models/ace_music/sampler.rs` — Euler, Adams-Bashforth-3 and the midpoint variant, bit for bit against the upstream, with the seeded noise (`src/models/ace_music/noise.rs`, MLX's Threefry2x32 counter) next to it. The APG guidance is not part of the release's recipe: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale |
 | 7 | the spectrogram decoder | the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT |
 | 8 | the stage vocabulary | **landed**: `src/models/ace_music/stages.rs` — the plan / abc / music stages, their vocabulary rules and their prompt shapes |
 | 9 | the DSpark variant | a different drafter shape from the Inkling one |
