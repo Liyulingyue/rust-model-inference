@@ -421,6 +421,30 @@ class ComparisonTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "layout"):
                 check_layout({**arrays, key: values[:-1]}, 32, 32, 22)
 
+    def test_frozen_rows_are_checked_against_initial_state_even_if_peers_agree(self):
+        # One reference patch and one stereo pair precede the generated rows.
+        arrays = {
+            "ids": np.array([42]),
+            "tags": np.array([1, 0, 2, 2] + [2] * 74 + [0] * 7),
+            "initial.video": np.ones(8 * 96, dtype="<f4"),
+            "initial.audio": np.ones(76 * 32, dtype="<f4"),
+        }
+        for stream, size in (("video", 96), ("audio", 64)):
+            values = arrays[f"initial.{stream}"].copy()
+            values[:size] += 1e-5
+            values[size:] *= -1
+            arrays[f"latents.{stream}.0"] = values
+        check_layout(arrays, 32, 32, 22)
+
+        for stream, size in (("video", 96), ("audio", 64)):
+            with self.subTest(stream=stream):
+                drift = arrays[f"latents.{stream}.0"].copy()
+                drift[:size] *= 1.01
+                key = f"latents.{stream}.1"
+                self.assertTrue(compare(key, drift, drift.copy())["ok"])
+                with self.assertRaisesRegex(ValueError, "frozen"):
+                    check_layout({**arrays, key: drift}, 32, 32, 22)
+
     def test_multiple_steps_and_video_windows_keep_their_order(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

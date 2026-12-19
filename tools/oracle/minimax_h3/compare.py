@@ -72,6 +72,15 @@ def check_layout(arrays, width, height, frames):
     ):
         raise ValueError("unexpected H3 modality tag layout")
 
+    # Two implementations could both denoise the reference rows. Compare
+    # each update with its own initial conditioning, excluding the target.
+    for stream, size in (("video", video_size), ("audio", audio_size)):
+        frozen = arrays[f"initial.{stream}"][:-size]
+        if frozen.size:
+            for key, values in arrays.items():
+                if key.startswith(f"latents.{stream}.") and not compare(key, values[:-size], frozen)["ok"]:
+                    raise ValueError(f"{key} changed the frozen reference rows")
+
 
 def records(path, steps, *, width=32, height=32, frames=22):
     if steps < 2:
