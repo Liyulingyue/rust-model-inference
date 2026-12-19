@@ -4,6 +4,11 @@ use super::options::{
 use super::types::{normalize_tts_language, CliOptions};
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    if options.video_solver.is_some() || options.video_shift.is_some() {
+        return Err(
+            "--video-solver and --video-shift require a supported text-to-video model".into(),
+        );
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }

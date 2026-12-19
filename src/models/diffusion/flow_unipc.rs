@@ -1,13 +1,5 @@
-//! Astronex-World's fixed eight-step flow-matching UniPC scheduler.
+//! Second-order flow-matching UniPC with the predict-x0, bh2 update.
 
-/// Flow-matching UniPC (order 2) used by the pinned Astronex reference.
-///
-/// This is deliberately kept local to Astronex instead of pretending to be a
-/// general diffusion scheduler: the model is trained for the eight-step
-/// `predict_x0`/`bh2` contract below.  All tensor arithmetic stays F32, just
-/// like the reference scheduler tensors.  The scheduler is not part of the
-/// operator parity gate because platform `ln`/`exp_m1` implementations are
-/// allowed to differ by a last bit.
 pub(super) struct FlowUniPc {
     pub(super) sigmas: Vec<f32>,
     pub(super) timesteps: Vec<u32>,
@@ -16,10 +8,11 @@ pub(super) struct FlowUniPc {
     lower_order_nums: usize,
     this_order: usize,
     last_sample: Option<Vec<f32>>,
+    legacy_astronex_corrector: bool,
 }
 
 impl FlowUniPc {
-    pub(super) fn new(steps: usize, shift: f32) -> Result<Self, String> {
+    pub(super) fn astronex(steps: usize, shift: f32) -> Result<Self, String> {
         if steps == 0 || !shift.is_finite() || shift <= 0.0 {
             return Err("Astronex UniPC requires positive finite steps and shift".into());
         }
@@ -36,7 +29,13 @@ impl FlowUniPc {
             timesteps.push((shifted * 1000.0) as u32);
         }
         sigmas.push(0.0);
-        Ok(Self {
+        let mut scheduler = Self::from_schedule(sigmas, timesteps);
+        scheduler.legacy_astronex_corrector = true;
+        Ok(scheduler)
+    }
+
+    pub(super) fn from_schedule(sigmas: Vec<f32>, timesteps: Vec<u32>) -> Self {
+        Self {
             sigmas,
             timesteps,
             step_index: 0,
@@ -44,7 +43,8 @@ impl FlowUniPc {
             lower_order_nums: 0,
             this_order: 1,
             last_sample: None,
-        })
+            legacy_astronex_corrector: false,
+        }
     }
 
     pub(super) fn step(
@@ -54,16 +54,16 @@ impl FlowUniPc {
         sample: &[f32],
     ) -> Result<Vec<f32>, String> {
         if self.step_index >= self.timesteps.len() {
-            return Err("Astronex UniPC was stepped after completion".into());
+            return Err("UniPC was stepped after completion".into());
         }
         if self.timesteps[self.step_index] != timestep {
             return Err(format!(
-                "Astronex UniPC timestep mismatch: got {timestep}, expected {}",
+                "UniPC timestep mismatch: got {timestep}, expected {}",
                 self.timesteps[self.step_index]
             ));
         }
         if model_output.is_empty() || model_output.len() != sample.len() {
-            return Err("Astronex UniPC sample/model shape mismatch".into());
+            return Err("UniPC sample/model shape mismatch".into());
         }
 
         // The official scheduler converts the flow prediction before the
@@ -86,7 +86,7 @@ impl FlowUniPc {
         self.lower_order_nums = (self.lower_order_nums + 1).min(2);
         self.step_index += 1;
         if next.iter().any(|value| !value.is_finite()) {
-            return Err("Astronex UniPC produced a non-finite latent".into());
+            return Err("UniPC produced a non-finite latent".into());
         }
         Ok(next)
     }
@@ -108,7 +108,7 @@ impl FlowUniPc {
         let index = self.step_index;
         let m0 = self.model_outputs[1]
             .as_deref()
-            .ok_or("Astronex UniPC predictor has no current model output")?;
+            .ok_or("UniPC predictor has no current model output")?;
         let (alpha_t, sigma_t) = alpha_sigma(self.sigmas[index + 1]);
         let (alpha_s0, sigma_s0) = alpha_sigma(self.sigmas[index]);
         let h = lambda(alpha_t, sigma_t) - lambda(alpha_s0, sigma_s0);
@@ -119,12 +119,12 @@ impl FlowUniPc {
         if order == 2 {
             let previous = self.model_outputs[0]
                 .as_deref()
-                .ok_or("Astronex UniPC order-2 predictor has no history")?;
+                .ok_or("UniPC order-2 predictor has no history")?;
             let sigma_si = self.sigmas[index - 1];
             let (alpha_si, sigma_si) = alpha_sigma(sigma_si);
             let rk = (lambda(alpha_si, sigma_si) - lambda(alpha_s0, sigma_s0)) / h;
             if !rk.is_finite() || rk == 0.0 {
-                return Err("Astronex UniPC predictor has a degenerate history ratio".into());
+                return Err("UniPC predictor has a degenerate history ratio".into());
             }
             for ((value, &older), &current) in residual.iter_mut().zip(previous).zip(m0) {
                 *value = 0.5 * (older - current) / rk;
@@ -143,10 +143,10 @@ impl FlowUniPc {
         let previous_sample = self
             .last_sample
             .as_deref()
-            .ok_or("Astronex UniPC corrector has no previous sample")?;
+            .ok_or("UniPC corrector has no previous sample")?;
         let m0 = self.model_outputs[1]
             .as_deref()
-            .ok_or("Astronex UniPC corrector has no previous model output")?;
+            .ok_or("UniPC corrector has no previous model output")?;
         let (alpha_t, sigma_t) = alpha_sigma(self.sigmas[index]);
         let (alpha_s0, sigma_s0) = alpha_sigma(self.sigmas[index - 1]);
         let h = lambda(alpha_t, sigma_t) - lambda(alpha_s0, sigma_s0);
@@ -160,12 +160,12 @@ impl FlowUniPc {
         } else {
             let previous = self.model_outputs[0]
                 .as_deref()
-                .ok_or("Astronex UniPC order-2 corrector has no history")?;
+                .ok_or("UniPC order-2 corrector has no history")?;
             let sigma_si = self.sigmas[index - 2];
             let (alpha_si, sigma_si) = alpha_sigma(sigma_si);
             let rk = (lambda(alpha_si, sigma_si) - lambda(alpha_s0, sigma_s0)) / h;
             if !rk.is_finite() || rk == 0.0 {
-                return Err("Astronex UniPC corrector has a degenerate history ratio".into());
+                return Err("UniPC corrector has a degenerate history ratio".into());
             }
             let h_phi_k = h_phi_1 / hh - 1.0;
             let h_phi_k2 = h_phi_k / hh - 0.5;
@@ -173,7 +173,7 @@ impl FlowUniPc {
             let b1 = h_phi_k2 * 2.0 / b_h;
             let determinant = 1.0 - rk;
             if determinant == 0.0 || !determinant.is_finite() {
-                return Err("Astronex UniPC corrector linear system is singular".into());
+                return Err("UniPC corrector linear system is singular".into());
             }
             residuals.push(
                 previous
@@ -182,7 +182,13 @@ impl FlowUniPc {
                     .map(|(&older, &current)| (older - current) / rk)
                     .collect(),
             );
-            vec![(b0 - rk * b1) / determinant, (b1 - b0) / determinant]
+            // Wan solves [1 1; rk 1] * rho = [b0; b1]. Keep the
+            // pre-existing coefficient order for Astronex reproducibility.
+            if self.legacy_astronex_corrector {
+                vec![(b0 - rk * b1) / determinant, (b1 - b0) / determinant]
+            } else {
+                vec![(b0 - b1) / determinant, (b1 - rk * b0) / determinant]
+            }
         };
         let mut out = Vec::with_capacity(sample.len());
         for index in 0..sample.len() {

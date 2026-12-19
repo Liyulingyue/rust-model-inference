@@ -1,0 +1,18 @@
+{
+  "fixture": "tiny",
+  "format": "q4_0",
+  "backend": "vulkan",
+  "no_device": true,
+  "cli": {
+    "exit_code": 1,
+    "seconds": 0.15226324999821372,
+    "expected_rejection": true,
+    "reason": "--compute vulkan requires a usable Vulkan device (libvulkan.dylib unavailable)"
+  },
+  "http": {
+    "error": "server exited at startup with status 2",
+    "seconds": 0.11301704200013774,
+    "expected_rejection": true,
+    "reason": "--compute vulkan requires a usable Vulkan device (libvulkan.dylib unavailable)"
+  }
+}
