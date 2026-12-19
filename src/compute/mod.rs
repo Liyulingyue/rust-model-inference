@@ -99,6 +99,7 @@ impl ComputePolicy {
             arch,
             "llama"
                 | "qwen3"
+                | "edgeinstant"
                 | "qwen35"
                 | "qwen35moe"
                 | "dory"
@@ -125,6 +126,7 @@ impl ComputePolicy {
                 | "qwen2vl"
                 | "qwen3vlmoe"
                 | "mage_vl"
+                | "edgeinstant"
                 | "qwen35"
                 | "qwen35moe"
                 | "qwen4exp"

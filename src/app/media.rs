@@ -55,6 +55,10 @@ pub fn validate_mmproj_capabilities(
     mmproj: &dyn TensorSource,
     media: MediaKind,
 ) -> Result<ProjectorFamily, String> {
+    if llm_arch == crate::models::edgeinstant::ARCH {
+        crate::models::edgeinstant::validate_projector(mmproj)?;
+        return Ok(ProjectorFamily::Qwen3VlMerger);
+    }
     if llm_arch == "sensenova_loop" {
         if media != MediaKind::Image {
             return Err("SenseNova Loop currently supports one image, without audio/video".into());

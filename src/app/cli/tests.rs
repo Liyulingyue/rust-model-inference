@@ -2038,3 +2038,52 @@ fn rejects_conflicting_modes_sizes_and_server_only_input_sources() {
         assert!(super::tessera_options(&cli, server).is_err());
     }
 }
+
+#[test]
+fn edgeinstant_voice_cli_routes_and_conflicts() {
+    let parse = |flags: &[&str]| {
+        let mut values = vec![
+            "rmi",
+            "--model",
+            "thinker.gguf",
+            "--edgeinstant-voice",
+            "voice.gguf",
+        ];
+        values.extend_from_slice(flags);
+        let options = parse_cli_options(&args(&values))?;
+        validate_cli_options(&options)
+    };
+    parse(&["--mmproj", "media.gguf", "--duplex"]).unwrap();
+    parse(&[
+        "--mmproj",
+        "media.gguf",
+        "--tts",
+        "--prompt",
+        "hello",
+        "--out",
+        "test.wav",
+    ])
+    .unwrap();
+    parse(&["--prompt", "hello", "--out", "test.wav"]).unwrap();
+    for flags in [
+        vec!["--duplex"],
+        vec![
+            "--mmproj",
+            "media.gguf",
+            "--tts",
+            "--out",
+            "speech.wav",
+            "--prompt",
+            "hello",
+            "--temp",
+            "0.5",
+        ],
+        vec!["--mmproj", "media.gguf", "--duplex", "--prompt", "bad"],
+        vec!["--tts", "--prompt", "hello", "--out", "speech.wav"],
+        vec!["--prompt", "hello"],
+        vec!["--out", "test.wav", "--jev"],
+    ] {
+        assert!(parse(&flags).is_err(), "{flags:?}");
+    }
+    assert!(parse_cli_options(&args(&["rmi", "--edgeinstant-voice"])).is_err());
+}

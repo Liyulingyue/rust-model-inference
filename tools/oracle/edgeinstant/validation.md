@@ -1,0 +1,167 @@
+# EdgeIn-Omni-2B Thinker 验证
+
+## 范围和方法
+
+本次覆盖 `EdgeInstantForConditionalGeneration` 的文本输出与候选评分。语音输出与双工会话另见[语音验证](voice.md)。权重、参考运行及两端复测命令见[复现说明](README.md)。所有测试都在同一台 Apple M4（16 GiB）上完成。使用四个 CPU 线程，最大上下文 512，batch 1，预填充块 64，温度 0，关闭思考。
+
+- 官方参考为 [ModelScope](https://modelscope.ai/models/EdgeInstant/EdgeIn-Omni-2B) 版本 `927510e582bdaf975425fb592f0262249a60af41` 的代码及原始 safetensors，使用 PyTorch 2.15.0、Transformers 5.12.1、CPU、`dtype="auto"`。用官方处理器渲染问题和媒体，用官方 `generate` 逐步贪心解码。
+- BF16 与 F32 的 187 个矩阵读回后和 BF16 原始值一致。F16 读回的最大绝对误差为 2.98e-8。浮点格式以发布权重运行的模型为对照。视觉塔使用 F16 矩阵，音频塔为 F32。
+- 每种块量化格式使用 gguf-py 0.19.0 独立解码该文件的 187 个矩阵并注入官方模型，保留权重绑定、官方浮点参数与音视频处理路径。注入时转回官方模型的 BF16 存储。该路径与 Rust 低精度内核的激活量化及归约次序不同。量化对原模型的偏移和 Rust 对各自参考的偏移分开记录。
+- 固定样例要求输入 token 一致，最多三步贪心 token 一致（含 EOS），HTTP 普通和流式响应拼接出的文本等于去掉 EOS 的官方结果。音频投影接受余弦相似度 ≥ 0.999。同一后端 CLI 与 HTTP 的 JEV 选项概率差上限为 1e-4。浮点 logits 和投影都不作逐位判定。
+- JEV 是仓库的候选评分协议。测试使用 `The sky is blue.`、`Is the sky blue?` 与 `Yes/No`，包含附带相同媒体的请求。检验范围为两端的分布、选项和路由一致性。该协议没有官方准确率基准。
+
+## 固定输入
+
+[fixtures.json](fixtures.json) 记录输入 ID、官方输出、逐步最高 logit。控制标记、Unicode 归一化、汉字、组合重音、制表符、数字和天城文的额外分词探针见 [tests/edgeinstant.rs](../../../tests/edgeinstant.rs)。
+
+| 输入 | 提问 | 展开后长度 | 官方贪心 token ID |
+|---|---|---:|---|
+| 文本 | What is the capital of France? | 19 | 760, 6511, 314 |
+| 256 × 256 红色 PNG | What color is the image? | 85 | 760, 2099, 369 |
+| 0.32 秒 440 Hz 正弦波 | Is there a sound? | 24 | 2665, 248046 |
+| 两秒 2 fps 红色视频 | What color is the video? | 43 | 760, 2678, 369 |
+
+官方模型对短正弦波返回 `No` 并结束生成。这只证明实现的行为可对照，不能用它推断声音检测是否准确。
+
+在 Q8_0 CPU 上将上限扩到 12 步。下表记录官方参考与 Rust 的实际 token，248046 是 EOS。
+
+| 输入 | 官方 | Rust |
+|---|---|---|
+| text | 760, 6511, 314, 9338, 369, 2972, 57590, 159034, 248046 | 760, 6511, 314, 9338, 369, 2972, 57590, 159034, 248046 |
+| image | 760, 2099, 369, 2972, 1114, 159034, 271, 2064, 369, 264, 6235, 11 | 760, 2099, 369, 2972, 1114, 159034, 271, 2064, 369, 264, 6235, 11 |
+| audio | 2665, 248046 | 2665, 248046 |
+| video | 760, 2678, 369, 2438, 13, 248046 | 760, 2678, 369, 2438, 13, 248046 |
+
+额外使用 macOS Samantha 合成的英文数数语音测试转写。输入为 54061 个 16 kHz 单声道采样，WAV 文件 SHA-256 为 `452bb92e675abb78f270383297c1911b5856ea2310dbe328d0faa3ae64d91a0f`。问题是 `Transcribe this audio.`。官方和 Rust 的 Q8_0 CPU 输入都是 64 个 token，其中 44 个音频位置。两端生成序列都是 `3833, 11, 1330, 11, 2250, 11, 2943, 11, 4097, 13, 248046`。CLI、HTTP JSON 和 SSE 均输出 `One, two, three, four, five.`。这三项独立于下表。
+
+## 覆盖矩阵
+
+每格依次代表文本、图片、音频、视频。`Y` 表示真实权重通过，`-` 表示未验证，`X` 表示失败。共 600 项通过。计算设备列记录混合解码器的实际后端。CPU 路径使用仓库共享 SIMD 和线程池。Auto 以实测分发为准。Vulkan 需要真实设备，视觉、音频和 JEV 仍包含 CPU 阶段。此表记录初版 F32 KV。F16 KV 矩阵和语音入口的额外验证见[后续验证](voice.md)。未导出 IQ 格式。
+
+| 权重 | 请求 | 实际 | CLI 生成 | HTTP JSON | HTTP SSE | CLI JEV | HTTP JEV |
+|---|---|---|---|---|---|---|---|
+| bf16 | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| bf16 | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| bf16 | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| f16 | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| f16 | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| f16 | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| f32 | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| f32 | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| f32 | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q8_0 | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q8_0 | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q8_0 | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_0 | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_0 | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_0 | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_1 | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_1 | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_1 | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_k | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_k | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_k | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q5_k | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q5_k | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q5_k | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q6_k | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q6_k | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q6_k | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_k_m | cpu | Cpu | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_k_m | auto | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+| q4_k_m | vulkan | Vulkan | `YYYY` | `YYYY` | `YYYY` | `YYYY` | `YYYY` |
+
+附加的 Q8_0 CPU 分组 JEV 验证了四种输入的 CLI 和 HTTP。两端第一组选项 A 的概率依次为 0.99999702、0.99079609、0.99997723、0.78500324。
+
+## 数值和设备证据
+
+“源一致”表示该格式的参考输出与原始发布权重相同的样例数。“最小间隔”是四例所有参考步骤中第一与第二名的最小 logit 差。“步数”和“最大偏差”来自实际完成的 CLI 生成，比较相同前缀下第一名的 logit。JEV 列是已测 CLI 与 HTTP 的最大概率差。提交数来自 `RMI_COMPUTE_TRACE=1` 的设备累计计数，按上表各行实际完成的 CLI 生成顺序列出，冷启动单进程。开启 parity trace 会使设备按单 token 预填充，提交数不能直接代替吞吐量。
+
+| 权重 | 请求 | 源一致 | 最小间隔 | 步数 | 最大偏差 | JEV | Vulkan 提交数 |
+|---|---|---:|---:|---:|---:|---:|---|
+| bf16 | cpu | 4/4 | 0.875 | 11 | 0.1002 | 0 | 0, 0, 0, 0 |
+| bf16 | auto | 4/4 | 0.875 | 11 | 0.1044 | 0 | 160, 622, 216, 328 |
+| bf16 | vulkan | 4/4 | 0.875 | 11 | 0.1044 | 0 | 160, 622, 340, 328 |
+| f16 | cpu | 4/4 | 0.875 | 11 | 0.1030 | 0 | 0, 0, 0, 0 |
+| f16 | auto | 4/4 | 0.875 | 11 | 0.1008 | 0 | 160, 622, 216, 328 |
+| f16 | vulkan | 4/4 | 0.875 | 11 | 0.1008 | 0 | 160, 622, 340, 328 |
+| f32 | cpu | 4/4 | 0.875 | 11 | 0.1010 | 0 | 0, 0, 0, 0 |
+| f32 | auto | 4/4 | 0.875 | 11 | 0.1010 | 0 | 160, 622, 216, 328 |
+| f32 | vulkan | 4/4 | 0.875 | 11 | 0.1010 | 0 | 160, 622, 340, 328 |
+| q8_0 | cpu | 4/4 | 0.875 | 11 | 0.3441 | 0 | 0, 0, 0, 0 |
+| q8_0 | auto | 4/4 | 0.875 | 11 | 0.2824 | 0 | 287, 1145, 367, 599 |
+| q8_0 | vulkan | 4/4 | 0.875 | 11 | 0.2824 | 0 | 287, 1145, 491, 599 |
+| q4_0 | cpu | 4/4 | 0.500 | 11 | 0.1999 | 0 | 0, 0, 0, 0 |
+| q4_0 | auto | 4/4 | 0.500 | 11 | 0.1798 | 0 | 287, 1145, 367, 599 |
+| q4_0 | vulkan | 4/4 | 0.500 | 11 | 0.1798 | 0 | 287, 1145, 491, 599 |
+| q4_1 | cpu | 4/4 | 0.625 | 11 | 0.1807 | 0 | 0, 0, 0, 0 |
+| q4_1 | auto | 4/4 | 0.625 | 11 | 0.2937 | 0 | 287, 1145, 367, 599 |
+| q4_1 | vulkan | 4/4 | 0.625 | 11 | 0.1948 | 0 | 287, 1145, 491, 599 |
+| q4_k | cpu | 4/4 | 0.625 | 11 | 0.4549 | 0 | 0, 0, 0, 0 |
+| q4_k | auto | 4/4 | 0.625 | 11 | 0.2902 | 0 | 287, 1145, 367, 599 |
+| q4_k | vulkan | 4/4 | 0.625 | 11 | 0.4000 | 0 | 287, 1145, 491, 599 |
+| q5_k | cpu | 4/4 | 0.625 | 11 | 0.2436 | 0 | 0, 0, 0, 0 |
+| q5_k | auto | 4/4 | 0.625 | 11 | 0.5277 | 0 | 287, 1145, 367, 599 |
+| q5_k | vulkan | 4/4 | 0.625 | 11 | 0.2439 | 0 | 287, 1145, 491, 599 |
+| q6_k | cpu | 4/4 | 0.875 | 11 | 0.3034 | 0 | 0, 0, 0, 0 |
+| q6_k | auto | 4/4 | 0.875 | 11 | 0.3038 | 0 | 287, 1145, 367, 599 |
+| q6_k | vulkan | 4/4 | 0.875 | 11 | 0.3560 | 0 | 287, 1145, 491, 599 |
+| q4_k_m | cpu | 4/4 | 0.750 | 11 | 0.3303 | 0 | 0, 0, 0, 0 |
+| q4_k_m | auto | 4/4 | 0.750 | 11 | 0.3650 | 0 | 287, 1145, 367, 599 |
+| q4_k_m | vulkan | 4/4 | 0.750 | 11 | 0.2617 | 0 | 287, 1145, 491, 599 |
+
+独立检查音频投影器输出，在转为 Thinker 输入精度之前比较完整 FP32 缓冲区。长样例跨过一秒卷积分块和运行峰值边界。
+
+| 输入 | 输出形状 | 余弦相似度 | 相对 L2 |
+|---|---:|---:|---:|
+| 440 Hz，0.32 秒 | 4 × 2048 | 0.999999999996 | 3.234e-6 |
+| 754 Hz，1.13 秒 | 15 × 2048 | 0.999999999889 | 1.520e-5 |
+
+[运行时间](performance.json)采用未打开 parity trace 的 Q8_0 本地 HTTP 请求，官方计时从调用 `generate` 开始。两者的计时边界和并行负载见[性能说明](../../../docs/develop/EDGEINSTANT.md#运行时间)。本记录未覆盖离散 GPU、长上下文、嘈杂语音或真实场景视频。
+
+## JEV 与官方推理数值的对照
+
+用官方处理器独立构造仓库的候选问题，四种输入的 token ID 与 Rust 一致，长度依次为 73、140、80、98。对官方最后一步的 A 和 B 两个 logits 单独做 softmax。下表首列数值为官方实现中选项 A 的概率，按文本、图片、音频、视频排列。量化偏差比较同格式参考与原始权重。CPU、Auto 和 Vulkan 三列分别是 Rust 与同格式参考的最大绝对概率差，设备偏差取 Auto 或 Vulkan 相对 CPU 的最大值。此处不使用同后端 CLI 与 HTTP 的 1e-4 一致性阈值。
+
+| 格式 | 参考 P(A) | 量化偏差 | CPU | Auto | Vulkan | 设备偏差 | 选项一致 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| bf16 | 0.999995, 0.998968, 0.999965, 0.995390 | 0.000000 | 0.000959 | 0.000974 | 0.000974 | 0.000015 | 12/12 |
+| f16 | 0.999995, 0.998968, 0.999965, 0.995390 | 0.000000 | 0.001158 | 0.001172 | 0.001172 | 0.000013 | 12/12 |
+| f32 | 0.999995, 0.998968, 0.999965, 0.995390 | 0.000000 | 0.001151 | 0.001151 | 0.001151 | 0.000000 | 12/12 |
+| q8_0 | 0.999996, 0.998675, 0.999969, 0.994089 | 0.001301 | 0.001616 | 0.001530 | 0.001530 | 0.000582 | 12/12 |
+| q4_0 | 0.999965, 0.998675, 0.999942, 0.997199 | 0.001809 | 0.000563 | 0.000321 | 0.000321 | 0.000312 | 12/12 |
+| q4_1 | 0.999969, 0.998968, 0.999965, 0.994089 | 0.001301 | 0.001670 | 0.000863 | 0.000863 | 0.000807 | 12/12 |
+| q4_k | 0.999992, 0.952574, 0.999915, 0.939913 | 0.055477 | 0.070778 | 0.032803 | 0.032803 | 0.069904 | 12/12 |
+| q5_k | 0.999989, 0.997199, 0.999972, 0.985936 | 0.009454 | 0.001112 | 0.008241 | 0.008241 | 0.009353 | 12/12 |
+| q6_k | 0.999995, 0.999089, 0.999969, 0.995390 | 0.000121 | 0.000412 | 0.000631 | 0.000631 | 0.001019 | 12/12 |
+| q4_k_m | 0.999994, 0.974043, 0.999976, 0.946597 | 0.048794 | 0.037446 | 0.023300 | 0.023300 | 0.014146 | 12/12 |
+
+Q4_K 视频题是设备间偏差最大的样例。原始权重、Q4_K 同格式官方参考、Rust CPU、Rust Auto 和严格 Vulkan 的 P(A) 分别为 0.995390、0.939913、0.869135、0.939039 和 0.939039。官方参考用 BF16 存储解量化的矩阵，Rust 共享的 Q4_K CPU 内核将激活按 Q8_K 分块量化。数据不能单独归因到某个算子。需要使用概率阈值时，应在对应格式和后端上用目标任务另行校准。
+
+## 文件和加载约束
+
+所有 `edgeinstant-<format>.gguf` 的架构是 `edgeinstant`。固定 24 层，词嵌入 `token_embd.weight` 的 GGUF 维度为 `[2048,248320]`，线性注意力 `blk.0.attn_qkv.weight` 为 `[2048,6144]`，全注意力 `blk.3.attn_q.weight` 为 `[2048,4096]`，无独立输出矩阵。投影器架构为 `clip`，视觉类型 `qwen3vl_merger`，音频类型 `edgeinstant`。两个时间切片分别为 `v.patch_embd.weight` 和 `v.patch_embd.weight.1`，维度均为 `[16,16,3,1024]`。`align.proj.weight` 为 `[2048,16384]`。两组件必须提供同一个固定版本标记。原始数据 SHA-256 见[转换器](../../converter/edgeinstant/convert.py)。
+
+| GGUF | 字节数 | 张量类型和数量 | SHA-256 |
+|---|---:|---|---|
+| `edgeinstant-bf16.gguf` | 3775709088 | BF16 × 187, F32 × 133 | `d3c1e643377d00bdc2abd1d03c88cc9c887a501935988b56babcca3450477f3e` |
+| `edgeinstant-f16.gguf` | 3775709088 | F16 × 187, F32 × 133 | `c15166168d892ca681ba0b1185fecb9f0cc2bdab816e651b819539b434623a2e` |
+| `edgeinstant-f32.gguf` | 7538261920 | F32 × 320 | `d217ddb831a19f72ac9a1563fef377398e92240c7483cf6820c5964924dedde1` |
+| `edgeinstant-mmproj.gguf` | 2206717376 | F32 × 603, F16 × 100 | `e8b39729b38e040221850d8302b2cc57b656d14b7c0d121392bc38c069e9d25b` |
+| `edgeinstant-voice.gguf` | 1608329984 | F32 × 526 | `cf51f6dbcae7bfb1a3b990252779ca4ecd8f480b2a5e6e0bbc6c057734013a50` |
+| `edgeinstant-q4_0.gguf` | 1071374240 | Q4_0 × 187, F32 × 133 | `2b1b47891900765260a001c8011547835a2e526b38b4686805205dc607046620` |
+| `edgeinstant-q4_1.gguf` | 1188954016 | Q4_1 × 187, F32 × 133 | `1ecc8ca337fc82e1cb007d06f6237bfb00873806426ad4a7635421f93387827e` |
+| `edgeinstant-q4_k.gguf` | 1071374240 | Q4_K × 187, F32 × 133 | `cfa0b3b0ae887821e31f4cafbb86c349f4b29d55705ee47b5d0616b2e0bfc242` |
+| `edgeinstant-q4_k_m.gguf` | 1281965984 | Q6_K × 31, F32 × 133, Q4_K × 156 | `d19457004191beb7e58f0858c213cbaf59eafc24383ef6706d2ec6c6b10b0e15` |
+| `edgeinstant-q5_k.gguf` | 1306533792 | Q5_K × 187, F32 × 133 | `59af0d8d3fb0b03759c8dd0e14f4237c9d4f63645cab0c362295089dbafe40af` |
+| `edgeinstant-q6_k.gguf` | 1556390816 | Q6_K × 187, F32 × 133 | `c2077f297448d677aef52d001470df2f11eaeb8785e1f230d8c0a65d2a4317ae` |
+| `edgeinstant-q8_0.gguf` | 2012012448 | Q8_0 × 187, F32 × 133 | `6db924b918ac24a6e0da129a4924208adbe9cd0750a11feb78cf39313ab9ea80` |
+
+## 回归和已知限制
+
+语音设备缓存、BF16 流式投影、Apple M 系列双工调度和麦克风窗口的后续验证见[分段实测](streaming.md)。下列早期数据对应各自注明的执行路径。
+
+- `boundaries.py` 检查裸模型请求图片/音频、误传主权重作投影器或语音组件、超出上下文及缺少语音组件的参数均被拒绝。缺少媒体的占位符请求和超出上下文请求在 SSE 开始前返回 HTTP 400。
+- 在 `e1d564d9` 基线和本分支用同一输入 `2+2=` 生成三步。Qwen3-0.6B-Q8_0 的 CPU、Auto、Vulkan CLI 输出与 HTTP choices 均未改变。Qwen2.5-0.5B-Instruct-Q4_0 的 CPU、Auto CLI 输出不变，HTTP 文本接口与严格 Vulkan 的原有限制仍在。没有对所有共用调用方宣称真实权重回归。
+- 默认库测试基线为 2262 通过、157 忽略、2 失败。接入后为 2265 通过、157 忽略、2 失败。同样的两个既有逐位断言分别是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。没有修改其判定标准。编译目标仍为原来的 9 个二进制。
+- `cargo clippy --locked --features vulkan,parity-trace --no-deps --lib --bin rust-model-inference --bin rust-model-server` 在基线归档和当前分支均报 11 个错误。逐项比较错误内容、文件和行号一致，涉及其他模型的编码器、扩散模型、Yue2 和 torch28 数学常量。EdgeInstant 模块无剩余 Clippy 诊断。

@@ -931,9 +931,13 @@ fn generate(
         sampling: SamplingParams {
             temperature: request.temperature,
             top_p: request.top_p,
-            top_k: request
-                .top_k
-                .unwrap_or_else(|| SamplingParams::default().top_k),
+            top_k: request.top_k.unwrap_or_else(|| {
+                if runtime.arch() == crate::models::edgeinstant::ARCH {
+                    0
+                } else {
+                    SamplingParams::default().top_k
+                }
+            }),
             repetition_penalty: 1.0,
             seed: request.seed,
         },
@@ -1155,6 +1159,7 @@ mod http_tests {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
             model: std::sync::Arc::new(super::super::Backend::Text(super::super::TextBackend {
+                edge_voice: None,
                 arch: "unimplemented".into(),
                 pool: std::sync::Arc::new(super::super::ComputePool::new(1)),
                 tokenizer: std::sync::Arc::new(

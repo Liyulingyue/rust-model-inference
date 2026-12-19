@@ -30,6 +30,9 @@ impl<'a> HybridTextModel<'a> {
             Some("sensenova_loop") => Ok(Self::SenseNova(
                 crate::models::sensenova_loop::SenseNovaLoopModel::from_source(source)?,
             )),
+            Some(crate::models::edgeinstant::ARCH) => {
+                Ok(Self::Qwen35(crate::models::edgeinstant::thinker(source)?))
+            }
             Some("edge0") => Ok(Self::Edge0(Edge0Model::from_source(source)?)),
             arch => Err(format!("Unsupported hybrid architecture: {arch:?}")),
         }

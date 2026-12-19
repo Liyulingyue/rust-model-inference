@@ -2913,6 +2913,85 @@ fn dense_kv_snapshots_return_token_major_post_rotary_values() {
 }
 
 #[test]
+fn feature_session_keeps_its_output_contract_across_window_resets() {
+    let mut model = tiny_dense_session_model();
+    let mut session = Qwen35Session::new_for_features(
+        &mut model,
+        2,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    #[cfg(feature = "parity-trace")]
+    if super::trace::token_major() {
+        return;
+    }
+    for _ in 0..3 {
+        session.reset();
+        session.enable_hidden_rows(&[]).unwrap();
+        let logits = session.step(&[1.0; 8], 2, &[[0; 4], [1; 4]]).unwrap();
+        assert!(logits.is_empty());
+        assert_eq!(session.last_hidden(2).unwrap().len(), 8);
+    }
+}
+
+#[test]
+fn independent_feature_windows_reset_on_success_and_error() {
+    let mut model = tiny_dense_session_model();
+    let mut s = Qwen35Session::new_for_features(
+        &mut model,
+        2,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    let positions = [[0; 4], [1; 4]];
+    let expected = s.independent_rows(&[1.; 8], &positions).unwrap();
+    assert_eq!(expected.len(), 8);
+    s.step_features(&[0.5; 4], &positions[..1]).unwrap();
+    assert!(s.independent_rows(&[0.5; 4], &positions).is_err());
+    assert_eq!(expected, s.independent_rows(&[1.; 8], &positions).unwrap());
+    s.step_features(&[0.5; 8], &positions).unwrap();
+}
+
+#[test]
+fn half_kv_snapshots_include_both_prefill_and_decode_at_odd_capacity() {
+    let mut model = tiny_dense_session_model();
+    let mut session = Qwen35Session::new_with_kv(
+        &mut model,
+        3,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    session.step(&[0.0; 8], 2, &[[0; 4], [1; 4]]).unwrap();
+    session.step(&[0.0; 4], 1, &[[2; 4]]).unwrap();
+    let KvCache::F16(cache) = session.kv_cache_mut() else {
+        panic!("requested F16 KV");
+    };
+    for i in 0..12 {
+        cache.k[i] = crate::ops::f32_to_f16(i as f32);
+        cache.v[i] = crate::ops::f32_to_f16(100. + i as f32);
+    }
+    let snapshots = session.dense_kv_snapshots(&[0], 3).unwrap();
+    assert_eq!(snapshots[0].shape(), [3, 1, 4]);
+    assert_eq!(
+        snapshots[0].key,
+        [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]
+    );
+    assert_eq!(
+        snapshots[0].value,
+        [100., 103., 106., 109., 101., 104., 107., 110., 102., 105., 108., 111.]
+    );
+}
+
+#[test]
 fn last_hidden_borrows_all_final_norm_rows_from_the_last_step() {
     let mut model = tiny_dense_session_model();
     model.config.norm_eps = 0.0;
