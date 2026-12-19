@@ -197,4 +197,198 @@ mod tests {
         assert!(inject_vision_embeddings(&model, &[-1], None, &[], 0, 2).is_err());
         assert!(inject_vision_embeddings(&model, &[99], Some(99), &[1.0], 1, 1).is_err());
     }
+
+    /// The device tower's embeddings must not change what the text tower
+    /// says (TODO-058, step 2).
+    ///
+    /// The device path is held to an error bound *and* to behavioural
+    /// equivalence: the vision embeddings may differ in the last bits, but
+    /// the text tower has to pick the same token. This runs the text tower
+    /// on the host with the host's embeddings and with the device's, and
+    /// compares the two answers.
+    ///
+    /// The text tower stays on the host on purpose: this box cannot run
+    /// the Qwen3.5 decoder on the device (the F64 softmax contract fails
+    /// on this iGPU), and the question here is what the *vision* side
+    /// does to the answer.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires the real Qwen3.5 model and mmproj, and a hardware Vulkan device"]
+    fn qwen35_vision_device_embeddings_keep_the_text_tower_answer() {
+        use crate::app::media::MediaKind;
+        use crate::compute::ComputePolicy;
+        use crate::core::thread_pool::ComputePool;
+        use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+        use crate::models::hybrid::HybridTextModel;
+        use crate::models::qwen35::build_qwen35_positions;
+        use crate::models::qwen35::trunk::HybridSession;
+        use crate::models::qwen35::vision::{qwen_smart_resize, VisionEncoder, VisionScratchpad};
+        use crate::prompt::{append_qwen_assistant_prefix, append_qwen_message_tokens};
+        use std::sync::Arc;
+
+        crate::ops::enable_gpu();
+
+        let model_path = std::env::var("RMI_QWEN35_MODEL").expect("set RMI_QWEN35_MODEL");
+        let mmproj_path = std::env::var("RMI_QWEN35_MMPROJ").expect("set RMI_QWEN35_MMPROJ");
+        let llm_source: Arc<dyn crate::core::tensor::TensorSource> =
+            Arc::new(crate::GGUFLoader::from_file(&model_path).expect("open the model"));
+        let mmproj: Arc<dyn crate::core::tensor::TensorSource> =
+            Arc::new(crate::GGUFLoader::from_file(&mmproj_path).expect("open the mmproj"));
+        let pool = Arc::new(ComputePool::new(4));
+        let mut encoder = VisionEncoder::from_source(mmproj.as_ref(), Arc::clone(&pool)).unwrap();
+        encoder.precompute();
+
+        // A deterministic gradient at the model's own resolution.
+        let width = encoder.config.image_size;
+        let height = encoder.config.image_size;
+        let mut pixels = image::RgbImage::new(width as u32, height as u32);
+        for y in 0..height {
+            for x in 0..width {
+                let value = ((x * 7 + y * 13) % 256) as u8;
+                pixels.put_pixel(
+                    x as u32,
+                    y as u32,
+                    image::Rgb([value, value / 2, 255 - value]),
+                );
+            }
+        }
+        let dynamic = image::DynamicImage::ImageRgb8(pixels);
+        let grid = qwen_smart_resize(width, height, &encoder.config).unwrap();
+        let normalized = crate::app::media::normalize_resized_image(
+            &dynamic,
+            grid.image_width(),
+            grid.image_height(),
+            &encoder.config.image_mean,
+            &encoder.config.image_std,
+        )
+        .unwrap();
+
+        let encode = |device: bool| -> Vec<f32> {
+            let scope = if device {
+                ComputePolicy::Vulkan.enter_legacy_scope()
+            } else {
+                ComputePolicy::Cpu.enter_legacy_scope()
+            };
+            let _scope = scope;
+            if device {
+                std::env::set_var("RMI_VISION_DEVICE_MATMUL", "1");
+            } else {
+                std::env::remove_var("RMI_VISION_DEVICE_MATMUL");
+            }
+            let mut scratch = VisionScratchpad::new(&encoder.config);
+            encoder
+                .encode_image(
+                    &normalized,
+                    grid.image_width(),
+                    grid.image_height(),
+                    &mut scratch,
+                    &pool,
+                )
+                .unwrap();
+            scratch.projected.clone()
+        };
+
+        let host_embeddings = encode(false);
+        let device_embeddings = encode(true);
+        let n_vis_tokens = grid.token_count();
+
+        // The prompt: the image placeholder run plus a question.
+        let tokenizer = BPETokenizer::from_gguf_metadata(|key| llm_source.metadata(key).cloned())
+            .expect("the tokenizer");
+        let (start_name, pad_name, end_name) = MediaKind::Image.placeholder_tokens();
+        let image_token_id = tokenizer.special_token_id(pad_name).expect("the pad token");
+        let vision_start = tokenizer
+            .special_token_id(start_name)
+            .expect("the start token");
+        let vision_end = tokenizer.special_token_id(end_name).expect("the end token");
+        let mut content = vec![vision_start];
+        content.extend(std::iter::repeat(image_token_id).take(n_vis_tokens));
+        content.push(vision_end);
+        content.extend(tokenizer.encode(
+            "Describe this picture in one sentence.",
+            EncodeOptions {
+                add_special: false,
+                parse_special: false,
+            },
+        ));
+        let mut prompt_ids = Vec::new();
+        append_qwen_message_tokens(&mut prompt_ids, &tokenizer, "user", &content).unwrap();
+        append_qwen_assistant_prefix(&mut prompt_ids, &tokenizer, false).unwrap();
+        let prompt_tokens: Vec<i32> = prompt_ids
+            .iter()
+            .map(|id| i32::try_from(*id).unwrap())
+            .collect();
+        let (positions, _) =
+            build_qwen35_positions(&prompt_ids, Some(image_token_id), &[grid]).unwrap();
+
+        let answer = |embeddings: &[f32]| -> Vec<f32> {
+            // The text tower stays on the host in both runs.
+            let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
+            let mut llm = HybridTextModel::from_source(llm_source.as_ref()).unwrap();
+            let max_seq = (prompt_tokens.len() + 1).min(llm.trunk().config.context_limit());
+            let prompt_embd = inject_vision_embeddings(
+                llm.trunk(),
+                &prompt_tokens,
+                Some(image_token_id as i32),
+                embeddings,
+                n_vis_tokens,
+                llm.trunk().config.n_embd,
+            )
+            .unwrap();
+            let mut session = HybridSession::new_with_prefill_batch_size(
+                &mut llm,
+                max_seq,
+                crate::core::prefill::DEFAULT_PREFILL_BATCH_SIZE,
+                Arc::clone(&pool),
+            )
+            .unwrap();
+            session
+                .step(&prompt_embd, prompt_tokens.len(), &positions)
+                .unwrap()
+        };
+
+        let host_logits = answer(&host_embeddings);
+        let device_logits = answer(&device_embeddings);
+        assert_eq!(host_logits.len(), device_logits.len());
+
+        let best = |values: &[f32]| {
+            values
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        // The margin says how close the decision was to flipping: a small
+        // margin would make the agreement a coincidence rather than a
+        // property of the two paths.
+        let margin = |values: &[f32]| {
+            let mut sorted: Vec<f32> = values.to_vec();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            sorted[0] - sorted[1]
+        };
+        let difference: f64 = host_logits
+            .iter()
+            .zip(&device_logits)
+            .map(|(a, b)| f64::from(*a - *b) * f64::from(*a - *b))
+            .sum();
+        let norm: f64 = host_logits
+            .iter()
+            .map(|value| f64::from(*value) * f64::from(*value))
+            .sum();
+        let relative_l2 = (difference / norm.max(f64::MIN_POSITIVE)).sqrt();
+        eprintln!(
+            "text logits: relative_l2={relative_l2:.6e} host_top1={} device_top1={} \
+             host_margin={:.6e} device_margin={:.6e}",
+            best(&host_logits),
+            best(&device_logits),
+            margin(&host_logits),
+            margin(&device_logits),
+        );
+        assert_eq!(
+            best(&host_logits),
+            best(&device_logits),
+            "the device tower changed the text tower's answer"
+        );
+    }
 }

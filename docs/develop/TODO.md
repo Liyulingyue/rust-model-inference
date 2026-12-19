@@ -3619,7 +3619,7 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）没有设备路径
 
-**现状**：文本塔在设备上，视觉塔不在。
+**现状**（2026-12-19 更新：第 1 步「先测量」**已完成**，见下）：文本塔在设备上，视觉塔不在。
 
 - 文本塔（`qwen35moe` / Occamy-1.0）：**完整在设备上** —— trace 显示
   `scope=resident_hybrid_decoder backend=Vulkan`（prefill rows=19、decode rows=1），
@@ -3638,20 +3638,64 @@ OvisOCR3、Sage-A1.5、Holo4-27B、LensVLM-9B、Occamy-1.0、Intern-Decision-0.8
 PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12 个），
 改它会改掉所有这些模型的图像输出 → **先测量再决定，不要顺手改**。
 
-**F16 是第二道闸**：文本路径明确把 F16 权重排除在设备之外（`gpu_compatible`：
-"Vulkan has no matching F16 activation/reduction contract"），而 mmproj 正是 F16 →
-要先量出 F16 的设备/CPU 数值差（Occamy 的 oracle 显示同权重 F32 激活 vs F16 激活
-的投影差 0.0268）。
+---
 
-**待办**：
+#### 第 1 步（已完成，2026-12-19）：F16 的设备/CPU 差已量出
 
-1. 先测量：给塔加 `try_vulkan_rows` 分支（不动默认路径），用现成的 llama.cpp dump
-   量 F16 的差并定界。
-2. 差在界内 → 再谈铺开到各模型（每个模型跑各自的 oracle）；不可接受 → 写下
-   "F16 的 CLIP 塔留在 CPU"并关掉本条。
-3. 顺带评估收益上限：塔的 attention/softmax/norm 仍在 CPU，只搬 matmul 未必有墙钟收益。
+**做法**（默认路径不动）：`src/models/qwen35/vision/mod.rs` 的
+`matmul_weight_batch_pooled` 加了一个**默认关闭**的分支
+（`RMI_VISION_DEVICE_MATMUL=1` 打开）：F16 权重走
+`weight.try_vulkan_rows(...)`，即 ZDT 塔那条路。设备的 F16 kernel（`f16_matmul` /
+`f16_matmul_tiled`）**在寄存器里把激活舍入到 F16**，与 CPU 的批量路径
+（`forward_batched` 每个 token 舍入一次再跑 F16×F16 点积）**同一契约** ⇒ 两侧的激活
+相同，只可能是归约顺序不同。
 
-**关联**：`src/models/qwen35/vision/mod.rs`、`src/models/zdt/vision/mod.rs`、
+**机器**：Intel Core Ultra 5 125H 核显（ANV），Qwen3.5-0.8B + `mmproj-F16`
+（12 层、768 维、F16 ViT 权重、768×768 ⇒ 2304 patch），`tests` 里的
+`qwen35_vision_device_f16_difference`（逐层 trace）与
+`qwen35_vision_device_embeddings_keep_the_text_tower_answer`（行为门限）。
+
+| 量 | 值 | 说明 |
+| --- | --- | --- |
+| **逐投影的差**（第 0 层的 `query`） | **3.39e-7** 相对 L2 | ≈1-2 ULP of F32；**纯归约顺序差** |
+| 轮转后的 query | 3.41e-7 | mRoPE 是 CPU 上的逐元素算子，两侧相同 |
+| 逐层输出 `layer_out[0…11]` | 4.70e-5 → 2.50e-4 → 4.17e-4 → 5.11e-4 → 6.33e-4 → 1.20e-3 → … → **3.07e-3** | 单调放大 |
+| **塔的最终投影** | **8.77e-3** 相对 L2（scaled max 5.57e-2） | 逐位相同的元素 6/589824 |
+| **文本塔的 logits** | **5.81e-2** 相对 L2 | 文本塔自己又放大 6.6 倍 |
+| **行为门限** | **top-1 相同**（都是 token 357） | margin 1.64 → 0.97，**不是翻转边缘** |
+| 速度（本机核显） | CPU 9.9-11.2 s vs 设备 15.0-16.1 s | **设备慢 ~45%** |
+| 设备侧开销 | 111 submissions、51 次权重上传、195 MB、峰值 1.1 GB | 塔有 51 个 F16 权重 |
+
+**读法**：
+
+1. **F16 那道闸不是闸**。逐投影的差在 **F32 的舍入地板**（3.4e-7）上 —— 设备侧不是
+   「另一种 F16 语义」，只是归约顺序不同（CPU 的 AVX2 点积是 8 lane + hsum，设备的
+   tiled F16 kernel 沿 n_in 串行累加）。TODO 里担心的「F32 激活 vs F16 激活的投影差
+   0.0268」**不适用**：设备在寄存器里做了与 CPU 一样的激活舍入。
+2. **放大来自塔自己**。3.4e-7 → 8.8e-3 是 12 层 ViT 的放大（×26000），不是设备误差
+   在变大；文本塔再放大 6.6 倍到 5.8e-2 —— 与仓库其他设备路径的量级相同
+   （nanbeige 的设备路径 logits 差 8.2e-2，门限 12%）。
+3. **行为门限过了**，且 margin 健康 ⇒ 数值上**没有**阻止铺开的理由。
+
+**第 2 步的结论**：差**在界内**（按仓库的设备路径口径：误差 + 行为等价）⇒ 可以谈铺开，
+但**铺开本身还没做**，剩下的按原条目：
+
+1. **逐模型跑各自的 oracle**（≥12 个模型共用这座塔）。Qwen-Drive 的 oracle 工具链是齐的
+   （`tools/oracle/qwen_drive/`：llama.cpp 的 VLM/vision trace patch + PyTorch 的 planner
+   oracle），**本机只是没有那份 checkpoint**（原始权重 VLM 9.08 GB + planner 2.08 GB +
+   perception 0.5 GB，按 SHA256 锁定）⇒ 拿到权重就能跑，不是「跑不了」。
+2. **CPU 路径必须继续逐位**（它是参考）：本分支默认关闭，CPU 路径一行未改 ✓。
+3. **收益上限**（原第 3 步）：塔的成本结构是「matmul 63% + 注意力 27%（768² 时注意力
+   56%）」⇒ 只搬 matmul 最多拿回 63%，而**注意力还留在 CPU**；本机核显上因为
+   核显比 CPU 慢，总体反而慢 45%。**注意力也上设备**是下一个可能的收益点
+   （这座塔没有 `n_wa_pattern` ⇒ **全局双向注意力** ⇒ 共享的 `AttentionRuntime`
+   （`causal=false`）能直接表达，qwen3-vl 的塔已有现成实现可搬）。
+4. **设备侧的工程问题**：塔有 51 个 F16 权重，`try_vulkan_rows` **每个权重建一个
+   runtime**（195 MB 上传、111 次提交）—— 这与 ZDT 塔那条已知结论一致
+   （「权重多、每个权重用得少」的模型要压 runtime 创建）。
+
+**关联**：`src/models/qwen35/vision/mod.rs`（分支 + 两个测试）、
+`src/app/text/mod.rs`（行为门限测试）、`src/models/zdt/vision/mod.rs`、
 `src/ops/kernel/vulkan.rs`、`src/compute/linear.rs`、TODO-055。
 
 ---

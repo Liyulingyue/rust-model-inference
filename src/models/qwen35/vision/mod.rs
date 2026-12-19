@@ -71,6 +71,50 @@ fn load_source_weight<'a, S: TensorSource + ?Sized>(
     Ok(weight)
 }
 
+/// Whether the tower's projections may run on the device.
+///
+/// Off by default. The tower is the base of a dozen models whose vision
+/// output is verified bit for bit against llama.cpp, so TODO-058 asks for
+/// the F16 difference to be measured before the branch is rolled out.
+///
+/// The shared device gate has the last word: a CPU compute policy keeps
+/// the projection on the host even with this set.
+#[cfg(feature = "vulkan")]
+fn device_matmul_enabled() -> bool {
+    std::env::var_os("RMI_VISION_DEVICE_MATMUL").is_some()
+}
+
+/// Run one projection on the device under the CPU's F16 contract.
+///
+/// The CPU's batched F16 kernel rounds the activation to F16 and then runs
+/// an F16xF16 dot (`forward_batched` rounds once per token and the dot
+/// carries the SIMD dispatch). The device's F16 kernels round the
+/// activation in registers too, so the two sides see the same activation
+/// and only the reduction order can differ.
+///
+/// The single-token CPU path keeps the activation in F32 instead (the
+/// F16xF32 kernel skips the rounding), so a one-row projection is left
+/// to the host: the device would round where the host does not.
+///
+/// Returns `false` when the device declines the shape, and the caller
+/// then runs the CPU path.
+#[cfg(feature = "vulkan")]
+fn try_device_matmul(
+    pool: &Arc<ComputePool>,
+    weight: &Weight<'_>,
+    input: &[f32],
+    output: &mut [f32],
+) -> bool {
+    if weight.ggml_type != GGMLType::F16 || weight.n_in == 0 || weight.n_out == 0 {
+        return false;
+    }
+    let n_tokens = input.len() / weight.n_in;
+    if n_tokens < 2 || input.len() % weight.n_in != 0 || output.len() != n_tokens * weight.n_out {
+        return false;
+    }
+    weight.try_vulkan_rows(input, output, n_tokens, Some(pool))
+}
+
 /// Batched matmul for one projection.
 ///
 /// `RMI_SCALAR=1` selects the parity contract for both dtypes this encoder
@@ -179,6 +223,13 @@ fn matmul_weight_batch_pooled(
     let n_tokens = input.len() / n_in;
     debug_assert_eq!(input.len(), n_tokens * n_in);
     debug_assert_eq!(output.len(), n_tokens * n_out);
+    // The device branch is opt-in (see `device_matmul_enabled`): the tower
+    // is shared by a dozen models whose vision output is verified bit for
+    // bit against llama.cpp.
+    #[cfg(feature = "vulkan")]
+    if device_matmul_enabled() && try_device_matmul(pool, weight, input, output) {
+        return;
+    }
     if n_tokens < pool.n_threads() * 4 {
         // Not enough work to justify dispatch overhead: fall back to the
         // single-threaded batched path (matches the original behaviour).
@@ -3319,6 +3370,138 @@ mod tests {
         assert_eq!(&ids[4 * 6 * 4..4 * 6 * 4 + 4], &[2; 4]);
     }
     use super::*;
+
+    /// The F16 difference between the host and the device on this tower
+    /// (TODO-058, step 1).
+    ///
+    /// The tower is the base of a dozen models whose vision output is
+    /// verified bit for bit against llama.cpp, so the projections may only
+    /// move to the device once the F16 difference is measured and bounded.
+    /// The host is the reference: it is the path that is bit exact against
+    /// llama.cpp today.
+    ///
+    /// The image is synthetic on purpose: the tower's numerics do not
+    /// depend on the content, only on the shape, and a synthetic image
+    /// keeps the test runnable without a fixture file.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires RMI_QWEN35_MMPROJ and a hardware Vulkan device"]
+    fn qwen35_vision_device_f16_difference() {
+        use crate::compute::ComputePolicy;
+
+        // The device path needs the GPU requested on this thread: in a test
+        // build the request is thread local, and the tower's projections are
+        // dispatched from the calling thread.
+        crate::ops::enable_gpu();
+
+        let path = std::env::var("RMI_QWEN35_MMPROJ").expect("set RMI_QWEN35_MMPROJ");
+        let source: Arc<dyn crate::core::tensor::TensorSource> =
+            Arc::new(crate::GGUFLoader::from_file(&path).expect("open the mmproj"));
+        let pool = Arc::new(ComputePool::new(4));
+        let mut encoder = VisionEncoder::from_source(source.as_ref(), Arc::clone(&pool)).unwrap();
+        encoder.precompute();
+
+        // A deterministic gradient at the model's own resolution.
+        let width = encoder.config.image_size;
+        let height = encoder.config.image_size;
+        let mut pixels = image::RgbImage::new(width as u32, height as u32);
+        for y in 0..height {
+            for x in 0..width {
+                let value = ((x * 7 + y * 13) % 256) as u8;
+                pixels.put_pixel(
+                    x as u32,
+                    y as u32,
+                    image::Rgb([value, value / 2, 255 - value]),
+                );
+            }
+        }
+        let image = image::DynamicImage::ImageRgb8(pixels);
+        let grid = qwen_smart_resize(width, height, &encoder.config).unwrap();
+        let normalized = crate::app::media::normalize_resized_image(
+            &image,
+            grid.image_width(),
+            grid.image_height(),
+            &encoder.config.image_mean,
+            &encoder.config.image_std,
+        )
+        .unwrap();
+
+        let encode = |device: bool| -> (Vec<f32>, Option<crate::vulkan::ComputeStats>) {
+            let scope = if device {
+                ComputePolicy::Vulkan.enter_legacy_scope()
+            } else {
+                ComputePolicy::Cpu.enter_legacy_scope()
+            };
+            let _scope = scope;
+            if device {
+                std::env::set_var("RMI_VISION_DEVICE_MATMUL", "1");
+            } else {
+                std::env::remove_var("RMI_VISION_DEVICE_MATMUL");
+            }
+            // The per-layer trace says where the difference starts.
+            if let Ok(prefix) = std::env::var("RMI_QWEN35_TRACE") {
+                let path = format!("{prefix}.{}.jsonl", if device { "device" } else { "cpu" });
+                std::env::set_var("RMI_PARITY_TRACE", path);
+            }
+            let mut scratch = VisionScratchpad::new(&encoder.config);
+            let started = std::time::Instant::now();
+            encoder
+                .encode_image(
+                    &normalized,
+                    grid.image_width(),
+                    grid.image_height(),
+                    &mut scratch,
+                    &pool,
+                )
+                .unwrap();
+            eprintln!(
+                "[{}] tower {:.3}s",
+                if device { "device" } else { "cpu" },
+                started.elapsed().as_secs_f64()
+            );
+            let stats = crate::ops::get_vulkan_context().map(|context| context.compute_stats());
+            (scratch.projected.clone(), stats)
+        };
+
+        let (reference, _) = encode(false);
+        let (actual, stats) = encode(true);
+        if let Some(stats) = stats {
+            eprintln!(
+                "[device] submissions={} uploads={} upload_bytes={} host_write_bytes={} host_read_bytes={} peak_bytes={}",
+                stats.submissions,
+                stats.static_uploads,
+                stats.static_upload_bytes,
+                stats.host_write_bytes,
+                stats.host_read_bytes,
+                stats.peak_allocation_bytes,
+            );
+        }
+        assert_eq!(reference.len(), actual.len());
+
+        let mut difference = 0.0f64;
+        let mut norm = 0.0f64;
+        let mut max_abs = 0.0f64;
+        let mut scale = 0.0f64;
+        let mut identical = 0usize;
+        for (&a, &b) in actual.iter().zip(&reference) {
+            let delta = f64::from(a) - f64::from(b);
+            difference += delta * delta;
+            norm += f64::from(b) * f64::from(b);
+            max_abs = max_abs.max(delta.abs());
+            scale = scale.max(f64::from(b).abs());
+            if a.to_bits() == b.to_bits() {
+                identical += 1;
+            }
+        }
+        let relative_l2 = (difference / norm.max(f64::MIN_POSITIVE)).sqrt();
+        let scaled_max_abs = max_abs / scale.max(f64::MIN_POSITIVE);
+        eprintln!(
+            "projected: relative_l2={relative_l2:.6e} max_abs={max_abs:.6e} \
+             scaled_max_abs={scaled_max_abs:.6e} identical={identical}/{}",
+            reference.len()
+        );
+        assert!(relative_l2.is_finite() && scaled_max_abs.is_finite());
+    }
 
     fn test_pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(1))
