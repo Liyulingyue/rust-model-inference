@@ -2,9 +2,9 @@
 
 [复现方法及参考版本](README.md) · [运行时间和误差](performance.json) · [GGUF 字节数及 SHA256](weights.json) · [原始权重哈希](../../converter/minimax_h3/pins.json)
 
-验证日期为 2026-12-16 至 2026-12-18（UTC）。
+验证日期为 2026-12-16 至 2026-12-19（UTC）。
 
-在 Apple M3 Max、64 GiB 统一内存上使用 `release-fast`、`vulkan,parity-trace`，默认 8 线程，batch 1。源文件锁定 Hugging Face `12253298`。参考用 Transformers 4.57.3、MiniMax 官方指定的 Diffusers `f53d5520` 和 PyTorch CPU FP32。对照时固定实际存储的权重、提示词（除 `guided30` 外均为 `A cat`）、seed 42 及输入。每次验证单独指定 CPU、Auto、严格 Vulkan，检查实际设备选择和提交数。Auto 允许混用，严格 Vulkan 要求全部线性投影在 Vulkan 上执行且有实际提交。主机还负责布局、部分算子和媒体处理。
+在 Apple M3 Max、64 GiB 统一内存上使用 `release-fast`、`vulkan,parity-trace`，默认 8 线程，batch 1。源文件锁定 Hugging Face `12253298`。参考用 Transformers 4.57.3、MiniMax 官方指定的 Diffusers `f53d5520` 和 PyTorch CPU FP32。对照时固定实际存储的权重、提示词（主表除 `guided30` 外均为 `A cat`）、seed 42 及输入。每次验证单独指定 CPU、Auto、严格 Vulkan，检查实际设备选择和提交数。Auto 允许混用，严格 Vulkan 要求全部线性投影在 Vulkan 上执行且有实际提交。主机还负责布局、部分算子和媒体处理。
 
 ## 实现和验证矩阵
 
@@ -115,6 +115,29 @@
 |---|---:|---:|---:|---:|---:|---:|
 | FL2VA `steps`，Vulkan CLI | 0.002311 | 2.677e-5 | 5.393e-5 | 2.719e-5 | 3.223e-7 | 1.613e-5 |
 | Ref2VA `mixedsteps`，CPU HTTP | 0.0006861 | 3.283e-5 | 8.395e-5 | 3.398e-5 | 2.531e-7 | 5.485e-6 |
+
+### 首次更新误差的传播
+
+对上述 384×256、124 帧的纯文本请求，单独改变一个输入或计算选项，保持其后的联合 DiT、两个调度器和解码器都使用 PyTorch 的默认实现。表中视频、音频两列是最后一次更新相对于原始 PyTorch 参考的相对 RMSE。各项均按原判据记录，不计入整模通过数。
+
+| 变动 | 视频 | 音频 | RGB RMSE | 最差帧 RMSE | PCM 相对 RMSE |
+|---|---:|---:|---:|---:|---:|
+| CPU 线程从 8 改为 6 | 0 | 0 | 0 | 0 | 0 |
+| 仅改为 Rust 的第 50 层文本特征 | **0.005846** | 0.000771 | 0.002498 | 0.004996 | 0.002913 |
+| 仅改为 Rust 第一次更新的两组潜变量 | **0.016877** | 0.000853 | 0.006033 | **0.024121** | 0.003698 |
+| 仅对 PyTorch 文本编码器使用数学实现的注意力 | **0.014212** | 0.000700 | 0.005146 | **0.024651** | 0.003158 |
+
+Rust 第一次更新时的视频和音频误差只有 2.657e-7 和 9.073e-8。仅将这两个输出带入第二次更新后，最后三次更新的视频潜变量和第 46 帧的 RGB 仍超限。全程使用 PyTorch，只在 `conditioning.text` 外包一层 `with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)`，文本末层相对 RMSE 为 3.528e-7，也在相同的三个更新和同一帧超限。说明这条轨迹对细小的数值变化敏感，仍保留完整轨迹的失败结论。
+
+用 [`replay --carry-first`](README.md#只替换第一次更新的结果) 在两次更新的 FL2VA `steps` Vulkan CLI 追踪上复查，完整轨迹 13 项和控制实验 6 项均通过。控制实验的第二次更新视频相对 RMSE 为 0.002338，与独立运行的同一实验相符。
+
+### 实际关键帧的条件输入
+
+用 `--keyframe` 按首、尾顺序重新传入 `both` 的两张测试图。对照内置输入，图文编码、初始布局、更新及解码的 16 项检查通过。顺序调换会被输入文件校验拒绝。缺少图片、与参考类型不符、非画布尺寸及复用非空目录均有错误提示。
+
+这两张图另走一次 CPU CLI 和一次带 `--require-device` 的 Auto HTTP，均使用 32×32、22 帧、2 个调度点。各自对照同权重参考及两个入口相互对照的 11 项检查均通过。CPU 用时 290.12 秒，3,231 次线性投影均走 CPU。Auto 用时 396.40 秒，1,219 次投影走 CPU，2,012 次走 Vulkan，设备提交 2,208 次。最差单帧 RGB RMSE 分别为 0.0002051 和 0.0002825，最大单声道 PCM 相对 RMSE 分别为 0.0007342 和 0.001099。两次复查未计入主表。
+
+取调度修正后 `guided30` 的首帧作为 384×256 的新输入，按[复现命令](README.md#用实际图片检查首尾帧)添加关键帧描述。用全部 50 层文本权重运行 CPU 条件编码器，230 个 token、模态标签和三轴整数位置一致。与独立 Transformers 对照，第 50 层的 1,177,600 个浮点值相对 RMSE 为 1.164e-5，余弦为 0.99999999994。此项仅验证条件输入。
 
 ## 组件
 
@@ -237,12 +260,15 @@ PyTorch 时间含各层权重读取。测试与分片转换、整模推理等并
 
 ## 回归和回退
 
+- `scripts/ci-python-suite.sh` 已包含转换器和比较工具的测试。用 CI 的 `pytest --import-mode=importlib` 运行 H3 用例时，33 项通过，1 项需要设置 `H3_BIN`。指定已构建的 CLI 和服务器后本地 34 项全部通过。需要可执行文件的测试会核对 CLI 两种输入和服务器启动时的缺分片错误。
 - 帧数向上对齐另做两次 Q8_0 CPU 请求，不重复计入入口矩阵和计时表。FL2VA CLI 的 `--video-frames 120` 实际输出 124 帧，Ref2VA 混合参考 HTTP 的 `frames=23` 输出 39 帧。两者均符合固定 Diffusers 的 `align_num_frames(n, 17, 5)`。以对齐后帧数的 `duration`、`mixed` 为参考，重新比较所有检查点并解码 MP4，RGB RMSE 最大为 0.0001243，PCM 相对 RMSE 最大为 0.00029576。
 - 同一 CPU 服务实例另做了连续请求检查。启动时指定 Q8_0 FL2VA、32×32、22 帧、2 个调度点、seed 42。请求只传模型名与 `A cat`，中间插入无效的 Base64 图片。三次状态依次为 200、400、200。两次成功响应分别耗时 81.011 秒和 85.791 秒，均通过同权重检查与 MP4 解码。此项不重复计入上表。
 - HTTP 并发复查使用 FL2VA 的 30 点调度，后端为 CPU、Auto、Vulkan。计算期间 `/health` 和 `/v1/models` 返回 200，含有无效图片数据的另一次请求返回 429。在空闲 CPU 服务上同一请求返回 400。上述两种情况也都检查了超过 2 MiB 的 JSON 请求，确认请求已通过路由层。
 - 同机 `d78c44a08` 干净上游的 `cargo test --locked --lib` 有 2262 项通过、2 项失败、157 项忽略。该分支为 2281 项通过、2 项失败、172 项忽略。相同的失败是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。未改动上述共享算子或放宽其断言。`cargo clippy` 的 21 项错误和基线相同。
 - 两个可执行入口、全部 9 个二进制目标名称及路径与基线核对。Qwen3-0.6B 的 Q4_0、Q4_K_M 在 CPU、Auto 和 Vulkan 上用 `Hello`、温度 0、最多 5 个 token、4 线程得到相同的 `Hello! How can I`。
 - 不启用 `vulkan` 构建时，Auto 在 FL2VA Q8_0 前两层 DiT 的 23 次线性投影都走 CPU，末层相对 RMSE 2.03e-06。CLI 和服务器两种入口显式要求 Vulkan 都以退出码 2 拒绝。另以 Auto 从两个入口运行整模，见补充对照。
+
+按实际线性投影和提交数重新核对主表中的 183 份日志。64 次 CPU 请求没有设备提交，59 次严格 Vulkan 的投影均走设备。60 次 Auto 中，58 次有 Vulkan 投影和设备提交，另 2 次是明确关闭设备的 CLI 与 HTTP 回退对照。`exercise --compute auto --require-device` 会拒绝这两次回退。
 
 ### 同一请求的跨入口和跨后端检查
 

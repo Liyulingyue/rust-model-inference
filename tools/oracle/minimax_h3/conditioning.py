@@ -79,7 +79,9 @@ def resized_inputs(root, out):
         write(out, "resize." + name, torch.from_numpy(np.array(picture)).float() / 255.0)
 
 
-def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, resize_test=False):
+def vision(
+    checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, resize_test=False, keyframes=()
+):
     with torch.device("meta"):
         model = Qwen3VLVisionModel(cfg).eval()
     model.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(cfg.hidden_size // cfg.num_heads // 2)
@@ -103,7 +105,9 @@ def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, re
 
         processor = Qwen2VLImageProcessorFast.from_pretrained(checkpoint.root / "FL2VA/processor")
         # Different pixels make swapping the two anchors observable.
-        pictures = [Image.new("RGB", (32, 32), (56, 103, 187))]
+        pictures = keyframes or [
+            Image.new("RGB", (32, 32), color) for color in [(56, 103, 187), (213, 137, 62)][:images]
+        ]
         if resize_test:
             # Exercise both non-integer Lanczos axes before Qwen's own resize.
             # A flat anchor cannot expose a difference in interpolation.
@@ -117,17 +121,19 @@ def vision(checkpoint, out, cfg, images=0, mixed=False, *, vision_fp64=False, re
             # each axis independently after scaling the short edge to 32.
             size = (64, 32) if checkpoint.variant == "ref2va" else (32, 32)
             pictures[0] = original.resize(size, Image.Resampling.LANCZOS)
-        pictures[0].save(out / "reference.png")
-        if images == 2:
-            pictures.append(Image.new("RGB", (32, 32), (213, 137, 62)))
-            pictures[1].save(out / "last.png")
+        for picture, name in zip(pictures, ("reference.png", "last.png")[:images], strict=True):
+            picture.save(out / name)
         batch = processor(images=pictures, return_tensors="pt")
     else:
         from transformers import Qwen2VLImageProcessor
 
         processor = Qwen2VLImageProcessor.from_pretrained(checkpoint.root / "FL2VA/processor")
         batch = processor(images=[image.numpy()], return_tensors="pt")
-    if not mixed:
+    if keyframes:
+        # The processor chooses a grid for the supplied image dimensions.
+        assert batch.image_grid_thw.shape == (images, 3)
+        assert batch.image_grid_thw.prod(dim=1).sum().item() == batch.pixel_values.size(0)
+    elif not mixed:
         expected = [1, 12, 24] if resize_test and checkpoint.variant == "ref2va" else [1, 16, 16]
         assert batch.image_grid_thw.tolist() == [expected] * max(1, images)
     write(out, "vision.input", batch.pixel_values)

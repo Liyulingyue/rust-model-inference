@@ -1,6 +1,7 @@
 """Pinned Diffusers H3 DiT, with block-at-a-time parameter materialization."""
 
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -177,12 +178,13 @@ def run(checkpoint, args, *, replay_inputs=None):
     net = model(checkpoint, out, args.prefix, times)
     start = time.perf_counter()
     for i, (tv, ta) in enumerate(zip(sched_v.timesteps, sched_a.timesteps)):
-        if replay_inputs is not None:
+        override = replay_inputs(i) if replay_inputs is not None else None
+        if override is not None:
             # Diagnostic only. Keep the reference layout, clocks and update
             # rule, but start each evaluation from the corresponding Rust state.
             txt, positions, video, audio = (
                 torch.from_numpy(values).view_as(tensor)
-                for values, tensor in zip(replay_inputs(i), (txt, positions, video, audio), strict=True)
+                for values, tensor in zip(override, (txt, positions, video, audio), strict=True)
             )
         t, indices = MiniMaxH3SetTimestepsStep.build_row_timesteps(
             vi,
@@ -210,6 +212,7 @@ def run(checkpoint, args, *, replay_inputs=None):
 
 def complete(checkpoint, args):
     """Time the entire reference including loading individual weights and writing fixtures."""
+    from PIL import Image
     from transformers import Qwen3VLConfig
 
     from . import components, conditioning
@@ -218,6 +221,12 @@ def complete(checkpoint, args):
     config = Qwen3VLConfig.from_pretrained(checkpoint.root / "FL2VA/text_encoder")
     mixed = args.reference == "mixed"
     images = 2 if args.reference == "both" else int(args.reference in ("image", "first", "last"))
+    keyframes = []
+    for path in args.keyframe:
+        with Image.open(path) as picture:
+            if picture.size != (args.width, args.height):
+                raise ValueError(f"expected a {args.width}x{args.height} keyframe, got {picture.size}")
+            keyframes.append(picture.convert("RGB"))
     if images or mixed:
         conditioning.vision(
             checkpoint,
@@ -227,7 +236,14 @@ def complete(checkpoint, args):
             mixed,
             vision_fp64=args.vision_fp64,
             resize_test=args.resize_test,
+            keyframes=keyframes,
         )
+    # Identify the PNG inputs before the potentially long denoising loop.
+    # The features and generated media are compared by numerical tolerances.
+    keyframe_hashes = [
+        hashlib.sha256((args.out / name).read_bytes()).hexdigest()
+        for name in ("reference.png", "last.png")[: len(keyframes)]
+    ]
     conditioning.text(checkpoint, args.out, config, args.prompt, 0, 50, images, mixed)
     encoded = time.perf_counter()
     run(checkpoint, args)
@@ -248,6 +264,8 @@ def complete(checkpoint, args):
         case["vision_fp64"] = True
     if args.resize_test:
         case["resize_test"] = True
+    if keyframe_hashes:
+        case["keyframe_sha256"] = keyframe_hashes
     (args.out / "case.json").write_text(json.dumps(case, indent=2) + "\n")
     (args.out / "timing.json").write_text(json.dumps(timings, indent=2) + "\n")
     print(timings)
@@ -263,6 +281,13 @@ def main():
     parser.add_argument("--format", default="q8_0")
     parser.add_argument("--variant", default="fl2va", choices=["fl2va", "ref2va"])
     parser.add_argument("--reference", choices=["first", "last", "both", "image", "mixed"])
+    parser.add_argument(
+        "--keyframe",
+        type=Path,
+        action="append",
+        default=[],
+        help="canvas-sized FL2VA still, in anchor order",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--frames", type=int, default=22)
     parser.add_argument("--height", type=int, default=32)
@@ -294,8 +319,14 @@ def main():
         parser.error("expected at least two sigma points and 17*n + 5 frames, n >= 1")
     if any(x < 32 or x % 32 for x in (args.width, args.height)):
         parser.error("dimensions must be positive multiples of 32")
-    if args.reference in ("first", "last", "both") and (args.width, args.height) != (32, 32):
-        parser.error("the keyframe fixtures use a 32 x 32 canvas")
+    if args.keyframe:
+        count = {"first": 1, "last": 1, "both": 2}.get(args.reference)
+        if not args.end_to_end or args.resize_test or len(args.keyframe) != count:
+            parser.error("provide one --keyframe per FL2VA anchor with --end-to-end and no --resize-test")
+        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+            parser.error("use a fresh output directory for custom keyframes")
+    elif args.reference in ("first", "last", "both") and (args.width, args.height) != (32, 32):
+        parser.error("the built-in keyframe fixtures use a 32 x 32 canvas")
     if args.prefix and args.reference:
         parser.error("--prefix uses the text-only diagnostic")
     if not args.prefix and (args.variant == "ref2va") != (args.reference in ("image", "mixed")):

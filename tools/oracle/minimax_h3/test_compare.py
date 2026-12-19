@@ -13,6 +13,25 @@ from .exercise import inputs
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_auto_dispatch_distinguishes_fallback_from_device_execution(self):
+        cpu = "compute requested=Auto scope=host_linear backend=Cpu rows=1\n"
+        device = "compute requested=Auto scope=host_linear backend=Vulkan rows=20\n"
+        submitted = "ComputeStats { submissions: 5, pending: 0 }\n"
+        self.assertEqual(exercise.dispatch(cpu, "auto"), ({"Cpu": 1}, 0))
+        self.assertEqual(
+            exercise.dispatch(cpu + device + submitted, "auto", require_device=True),
+            ({"Cpu": 1, "Vulkan": 1}, 5),
+        )
+        for policy, log, require in [
+            ("auto", cpu, True),
+            ("auto", device, False),
+            ("auto", cpu.replace("Cpu", "Other"), False),
+            ("cpu", cpu + submitted, False),
+            ("vulkan", cpu + device + submitted, False),
+        ]:
+            with self.subTest(policy=policy, log=log), self.assertRaisesRegex(RuntimeError, "dispatch"):
+                exercise.dispatch(log, policy, require_device=require)
+
     def test_fixed_step_replay_uses_unmodified_previous_rust_state(self):
         from .replay import step_inputs
 
@@ -39,6 +58,22 @@ class ComparisonTest(unittest.TestCase):
                 x[:] = -1
         np.testing.assert_allclose(np.concatenate(list(arrays.values())), np.arange(8))
 
+    def test_first_update_control_only_injects_the_two_rust_latents_once(self):
+        from .replay import first_update_inputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            oracle = Path(tmp)
+            for key, value in (("text.50", 1), ("positions", 2)):
+                np.array([value], dtype="<f4").tofile(oracle / f"{key}.f32")
+            rust = {"latents.video.0": np.array([3.0]), "latents.audio.0": np.array([4.0])}
+            self.assertIsNone(first_update_inputs(rust, oracle, 0))
+            injected = first_update_inputs(rust, oracle, 1)
+            np.testing.assert_allclose(np.concatenate(injected), [1, 2, 3, 4])
+            for x in injected:
+                x[:] = -1
+            np.testing.assert_allclose(np.concatenate(list(rust.values())), [3, 4])
+            self.assertIsNone(first_update_inputs(rust, oracle, 2))
+
     def test_fixed_step_success_cannot_hide_trajectory_failure(self):
         from .replay import failures
 
@@ -46,6 +81,7 @@ class ComparisonTest(unittest.TestCase):
         replay = {"latents.audio.0": {"ok": True}, "pixels": {"ok": True}}
         self.assertEqual(failures(trajectory, replay), ["trajectory/latents.audio.0"])
         self.assertEqual(failures(replay, trajectory), ["fixed_input/latents.audio.0"])
+        self.assertEqual(failures(replay, trajectory, "carry_first"), ["carry_first/latents.audio.0"])
         self.assertFalse(failures(replay, replay))
 
     def test_discrete_and_lossy_contracts_are_distinct(self):
@@ -281,6 +317,35 @@ class ComparisonTest(unittest.TestCase):
             req, refs = inputs(root, dict(case, reference="mixed"))
             self.assertEqual([r["kind"] for r in req["references"]], ["audio", "video", "image"])
             self.assertTrue(all(set(r) == {"kind", "data"} for r in req["references"]))
+
+    def test_custom_keyframes_cannot_be_swapped_after_encoding(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tokens.json").write_text(json.dumps({"prompt": "A cat blinks."}))
+            paths = [root / "reference.png", root / "last.png"]
+            anchors = [b"open eyes", b"closed eyes"]
+            for path, payload in zip(paths, anchors, strict=True):
+                path.write_bytes(payload)
+            case = dict(
+                width=384,
+                height=256,
+                frames=124,
+                steps=30,
+                seed=42,
+                reference="both",
+                keyframe_sha256=[hashlib.sha256(x).hexdigest() for x in anchors],
+            )
+            request, files = inputs(root, case)
+            self.assertEqual(files, paths)
+            self.assertEqual([r["kind"] for r in request["references"]], ["first", "last"])
+            with self.assertRaisesRegex(ValueError, "keyframe"):
+                inputs(root, dict(case, reference="last"))
+            for path, payload in zip(paths, reversed(anchors), strict=True):
+                path.write_bytes(payload)
+            with self.assertRaisesRegex(ValueError, "keyframe"):
+                inputs(root, case)
 
     def test_resized_stills_send_the_original_to_both_entry_points(self):
         import base64

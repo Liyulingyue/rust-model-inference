@@ -3,6 +3,7 @@
 import argparse
 import base64
 import collections
+import hashlib
 import json
 import os
 import re
@@ -49,14 +50,17 @@ def inputs(oracle, case):
         files = [(kind, "source.png" if case.get("resize_test") else "reference.png")]
     elif kind is not None:
         raise ValueError(f"unknown reference case {kind}")
+    media = [(role, (oracle / name).read_bytes()) for role, name in files]
+    if "keyframe_sha256" in case:
+        if kind not in ("first", "last", "both") or case["keyframe_sha256"] != [
+            hashlib.sha256(data).hexdigest() for _, data in media
+        ]:
+            raise ValueError("keyframe inputs differ from the encoded reference")
     if files:
         request.update(
             reference_image_short_edge=32,
             canvas_short_edge=32,
-            references=[
-                {"kind": k, "data": base64.b64encode((oracle / name).read_bytes()).decode()}
-                for k, name in files
-            ],
+            references=[{"kind": k, "data": base64.b64encode(data).decode()} for k, data in media],
         )
     return request, [oracle / name for _, name in files]
 
@@ -125,6 +129,22 @@ def http(command, env, log, request, path, timeout):
             proc.wait()
 
 
+def dispatch(logs, compute, *, require_device=False):
+    """A CPU fallback is valid for Auto, but cannot certify a device run."""
+    backends = collections.Counter(re.findall(r"scope=host_linear backend=(\w+)", logs))
+    submissions = max(map(int, re.findall(r" submissions: (\d+)", logs)), default=0)
+    allowed = {"cpu": {"Cpu"}, "vulkan": {"Vulkan"}, "auto": {"Cpu", "Vulkan"}}
+    if (
+        not backends
+        or not backends.keys() <= allowed[compute]
+        or (compute == "cpu" and submissions)
+        or ("Vulkan" in backends and not submissions)
+        or (require_device and "Vulkan" not in backends)
+    ):
+        raise RuntimeError(f"unexpected {compute} dispatch: {backends}, {submissions} submissions")
+    return backends, submissions
+
+
 def run(args):
     case = json.loads((args.oracle / "case.json").read_text())
     check_bundle(args.model, case)
@@ -170,15 +190,7 @@ def run(args):
                 timeout=args.timeout,
             )
             result = {"wall_s": time.perf_counter() - start}
-    logs = logfile.read_text()
-    backends = collections.Counter(re.findall(r"scope=host_linear backend=(\w+)", logs))
-    submissions = max(map(int, re.findall(r" submissions: (\d+)", logs)), default=0)
-    if (
-        not backends
-        or (args.compute == "cpu" and set(backends) != {"Cpu"})
-        or (args.compute == "vulkan" and (set(backends) != {"Vulkan"} or not submissions))
-    ):
-        raise RuntimeError(f"unexpected dispatch: {backends}, {submissions} submissions")
+    backends, submissions = dispatch(logfile.read_text(), args.compute, require_device=args.require_device)
     geometry = {k: case[k] for k in ("width", "height", "frames")}
     arrays = records(trace, case["steps"], **geometry)
     result.update(check_mp4(clip, arrays, case["width"], case["height"], case["frames"]))
@@ -195,7 +207,10 @@ def run(args):
     (args.out / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     if not result["accepted"]:
         raise ValueError([k for k, m in result["parity"].items() if not m["ok"]])
-    print(f"{args.entry} {args.compute} passed in {result['wall_s']:.3f}s, {submissions} submissions")
+    print(
+        f"{args.entry} {args.compute} passed in {result['wall_s']:.3f}s, "
+        f"linear={dict(backends)}, {submissions} submissions"
+    )
 
 
 def main():
@@ -206,12 +221,15 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--compute", choices=("cpu", "auto", "vulkan"), required=True)
+    parser.add_argument("--require-device", action="store_true", help="reject CPU-only Auto fallback")
     parser.add_argument("--entry", choices=("cli", "http"), required=True)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument(
         "--timeout", type=int, default=5400, help="CLI process or HTTP socket timeout in seconds"
     )
     args = parser.parse_args()
+    if args.require_device and args.compute == "cpu":
+        parser.error("--require-device needs --compute auto or vulkan")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     run(args)

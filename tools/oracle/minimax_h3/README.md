@@ -164,6 +164,8 @@ done
 
 `exercise` 读取 `joint --end-to-end` 产生的 `case.json`，将其中的分区和精度与首片 GGUF 元数据核对，并检查架构、分片序号与总数。然后运行真实 CLI 或只监听本机的临时 HTTP 服务器。每次使用新目录，写入 `out.log`、`trace.jsonl`、各检查点、`clip.mp4` 和 `result.json`。HTTP 每次先验证模型名、尺寸、流式请求和本地路径四项错误，再只发送一次有效请求。混合参考需先运行 `"$PY" -m tools.oracle.minimax_h3.media --out "$CASE"` 补齐无损媒体。两个入口都可以用 `--source 目录` 另报源权重相对 GGUF 的误差。
 
+`--compute auto` 默认允许无设备回退。要验收 Auto 的设备路径，添加 `--require-device`。它要求实际的 Vulkan 线性投影和非零提交次数。严格 Vulkan 始终执行这项检查，并拒绝走 CPU 的线性投影。
+
 将 `FMT` 改为目标格式后需要同步更新模型首片和对照目录。默认调度对照将 `--steps 2` 改为 `--steps 30`，执行 29 次联合 DiT。Ref2VA 的单图对照可独立运行以下命令。
 
 ```sh
@@ -216,6 +218,28 @@ CASE="$OUT/guided30-q8"
 ```
 
 复现同一提示词的 124 帧检查时，给 `joint` 传 `--frames 124`，将 `CASE` 和输出目录换成新路径。给 `exercise` 设置 `--compute vulkan --timeout 72000`，并在命令前加 `RMI_ATTENTION_CHECK_TRACE=1`。这组输入每次去噪有 4,059 行，29 次去噪共 1,450 个联合注意力块。
+
+### 用实际图片检查首尾帧
+
+在 FL2VA 的 `joint --end-to-end` 后指定 `--reference first` 或 `last`，再用 `--keyframe` 提供一张与目标画布同尺寸的图片。`--reference both` 需要按首、尾顺序重复传入 `--keyframe`。每个样例使用一个新的空目录。以下命令用上一节 22 帧 CPU 样片的第一帧做 124 帧测试。
+
+```sh
+ffmpeg -nostdin -v error -i "$OUT/guided30-cpu-cli/clip.mp4" \
+  -an -frames:v 1 "$OUT/start.png"
+KEY_PROMPT="For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.
+
+$PROMPT"
+CASE="$OUT/anchor124-q8"
+"$PY" -m tools.oracle.minimax_h3.joint --model-dir "$ROOT" --format q8_0 \
+  --out "$CASE" --prompt "$KEY_PROMPT" --end-to-end --reference first \
+  --keyframe "$OUT/start.png" --width 384 --height 256 --frames 124 --steps 30 --seed 42
+RMI_ATTENTION_CHECK_TRACE=1 "$PY" -m tools.oracle.minimax_h3.exercise \
+  --model "$ROOT/gguf/minimax-h3-fl2va-q8_0-00001-of-00027.gguf" \
+  --oracle "$CASE" --entry cli --compute vulkan --threads 8 --timeout 72000 \
+  --out "$OUT/anchor124-vulkan-cli"
+```
+
+参考脚本将图片转成 RGB 并保存为 PNG，按顺序把这些输入文件的 SHA256 记入 `case.json` 的 `keyframe_sha256`。运行前，`exercise` 和 `replay` 都会检查对应文件，避免对照时把图片替换或调换顺序。压缩解码得到的像素可能因 FFmpeg 版本而不同，跨机器对照应使用同一组保存的 PNG。生成结果仍按下文的数值门槛检查。
 
 ### 长序列的单步检查
 
@@ -276,6 +300,17 @@ done
 ```
 
 工具先检查分区、精度、输入和追踪布局，重新计算整段对照 `trajectory`。在 `fixed_input` 中，Diffusers 使用 Rust 输出的第 50 层文本特征、位置和本次更新前的音视频潜变量，重新计算文本细化、全部 50 个联合块及双调度器更新。两个解码器单独接收 Rust 的最终潜变量。每步使用副本，回放结果不会写回原始追踪或参考目录。两组误差使用相同判据，任一超限都会在写出诊断报告后返回非零状态。回放不计入整模通过次数。
+
+### 只替换第一次更新的结果
+
+在纯文本请求上，`--carry-first` 可以检查第一次更新的差异传播到了哪些后续步骤。将 `CASE` 和 `RUN` 指向同一请求的独立参考和 Rust 运行目录，至少使用三个调度点。
+
+```sh
+"$PY" -m tools.oracle.minimax_h3.replay --model-dir "$ROOT" \
+  --oracle "$CASE" --run "$RUN" --carry-first --report "$OUT/first-update.json"
+```
+
+这个控制实验只在第二次更新前注入 Rust 的两组潜变量。文本、位置、调度及其后各步和解码均由 PyTorch 计算。`carry_first` 中的第 1 步记录注入值本身的误差。报告仍保留独立运行的 `trajectory`，两者中有任何一项超限都会返回非零状态。控制实验不计入整模验收。
 
 ## 判据
 
