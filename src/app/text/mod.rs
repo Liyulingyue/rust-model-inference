@@ -263,17 +263,21 @@ mod tests {
         )
         .unwrap();
 
-        let encode = |device: bool| -> Vec<f32> {
+        let encode = |mode: &str| -> Vec<f32> {
+            let device = mode != "cpu";
             let scope = if device {
                 ComputePolicy::Vulkan.enter_legacy_scope()
             } else {
                 ComputePolicy::Cpu.enter_legacy_scope()
             };
             let _scope = scope;
-            if device {
-                std::env::set_var("RMI_VISION_DEVICE_MATMUL", "1");
-            } else {
-                std::env::remove_var("RMI_VISION_DEVICE_MATMUL");
+            for flag in ["RMI_VISION_DEVICE_MATMUL", "RMI_VISION_DEVICE_ATTENTION"] {
+                match mode {
+                    "device" => std::env::set_var(flag, "1"),
+                    "attention" if flag.ends_with("ATTENTION") => std::env::set_var(flag, "1"),
+                    "matmul" if flag.ends_with("MATMUL") => std::env::set_var(flag, "1"),
+                    _ => std::env::remove_var(flag),
+                }
             }
             let mut scratch = VisionScratchpad::new(&encoder.config);
             encoder
@@ -288,8 +292,9 @@ mod tests {
             scratch.projected.clone()
         };
 
-        let host_embeddings = encode(false);
-        let device_embeddings = encode(true);
+        let mode = std::env::var("RMI_QWEN35_MODE").unwrap_or_default();
+        let host_embeddings = encode("cpu");
+        let device_embeddings = encode(&mode);
         let n_vis_tokens = grid.token_count();
 
         // The prompt: the image placeholder run plus a question.
