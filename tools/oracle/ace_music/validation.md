@@ -28,6 +28,57 @@ each of them passes. The status column is the truth today, not an intention.
 | the greedy token ids match the upstream reference | ✅ all 16 steps (`compare_logits.py` also reports the margin of each step) |
 | the `plan` / `abc` / `music` stages respect their vocabulary rules | ✅ `src/models/ace_music/stages.rs` (`StageVocabulary`), unit-tested |
 | the `initial_state` table matches the upstream `manual_seed(42)` draw | ✅ bit for bit on the portable path (`src/models/ace_music/state.rs`) |
+| the CLI's prompt is the upstream's prompt | ✅ 43 ids, identical to the reference's |
+| the HTTP entry's prompt is the upstream's prompt | ✅ 43 ids, `prompt_tokens: 43` |
+| the CLI's and the HTTP entry's greedy tokens are the reference's | ✅ all 16 steps, in BF16 and in Q8_0 |
+
+### The entry points on 2026-12-20
+
+The prompt is part of the contract, so the front-ends are measured on the
+**token ids** and not on the output text: a prompt that is one token short
+produces a plausible answer and would never be caught by comparing texts.
+
+The reference's prompt for `a warm acoustic guitar` / `[Instrumental]` is 43
+tokens:
+
+```
+[248045, 8678, 198, 2, 28103, 198, 30097, 7455, 40355, 10885, 3018, 383,
+ 279, 2574, 4530, 25, 248046, 198, 248045, 846, 198, 2, 36356, 198, 64,
+ 7948, 42606, 16488, 271, 2, 15482, 2147, 198, 58, 54431, 278, 60, 198,
+ 248046, 198, 248045, 74455, 198]
+```
+
+| run | prompt tokens | output |
+| --- | ---: | --- |
+| CLI, BF16 | 43 | `<think>\nbpm: 100\ncaption: A bright and uplifting` |
+| CLI, Q8_0 | 43 | same |
+| CLI, BF16, `--compute auto` (an RTX 3060 Ti is present) | 43 | same — the device is found, the stage has no device path and runs on the CPU |
+| CLI, BF16, `--compute vulkan` | 43 | refused: `This hybrid model does not support full-model Vulkan` (exit 1) |
+| HTTP, BF16 | 43 | `bpm: 100\ncaption: A bright and uplifting` |
+| HTTP, Q8_0 | 43 | same |
+
+The reference's decoded text for the same prompt is
+`<think>\nbpm: 100\ncaption: A bright and uplifting`, so both front-ends
+reproduce it.
+
+Two defects were found here, and both are of the kind a text comparison
+misses:
+
+1. **The HTTP entry trimmed the user turn.** The Qwen3.5 renderer trims a
+   turn's whitespace, but the upstream inserts the prepared user prompt
+   verbatim — and that prompt ends with a newline. Trimming it dropped one
+   token: the server reported `prompt_tokens: 42` against the reference's 43.
+   The user turn is now kept verbatim for this architecture, and the system
+   turn is rstripped the way the upstream's `SYSTEM_PROMPT.rstrip()` does.
+2. **The CLI built the wrong prompt shape.** It wrapped `--prompt` in a bare
+   `user` turn, with no system turn at all, so it could never be the
+   upstream's prompt. The CLI now renders the upstream's ChatML
+   (`stages::build_chat_prompt`), and `--prompt` is the *user* prompt — the
+   text `prepare_user_prompt` builds out of a caption and a lyric.
+
+Neither front-end emits the tokenizer's empty `<think>` block: the upstream's
+stage protocol starts the assistant turn on `<think>` itself, so an injected
+empty block would be a prompt the model was never trained on.
 
 ### Runs on 2026-12-19
 
@@ -125,6 +176,21 @@ Two things were measured and **not** changed:
 | the spectrogram decoder matches | ⬜ |
 | the iSTFT (centre = true, n_fft 4096, hop 480, 48 kHz) matches | ⬜ |
 | the streaming window scheduler matches | ⬜ |
+
+## Coverage matrix
+
+Every cell is a real run against the converted package. A cell that was not
+run says so — "implemented" is not "verified".
+
+| dimension | BF16 | Q8_0 | note |
+| --- | --- | --- | --- |
+| CLI (CPU) | ✅ 43 ids, 16/16 tokens | ✅ 43 ids, 16/16 tokens | the reference's greedy tokens |
+| HTTP (CPU) | ✅ `prompt_tokens: 43` | ✅ `prompt_tokens: 43` | the reference's text |
+| CLI (auto) | ✅ the device is found, the stage runs on the CPU | — | no device path for the loop |
+| CLI (strict Vulkan) | ✅ refused with a clear message | — | no silent fallback |
+| JEV | ⬜ not applicable | ⬜ | the upstream's protocol is generative; it defines no choice/score semantics and none is claimed |
+| Q4_K_M | ⬜ not run | ⬜ | the upstream's quality validation is a 64-step run, and the stage has no device path to compare against |
+| the DiT and the decoder | ⬜ not implemented | ⬜ | phase 2 and phase 3 |
 
 ## Precision policy
 

@@ -115,9 +115,33 @@ difference of every step next to the margin between the reference's top two,
 so a flipped pick can never be waved through as noise without the numbers
 that would justify it.
 
+## The entry points
+
+Both front-ends render the upstream's own prompt
+(`contract.build_chat_prompt(prepare_user_prompt(caption, lyric))`), so the
+prompt can be compared **token by token** against the reference's 43 ids:
+
+```bash
+# CLI: --prompt is the *user* prompt (the prepared caption + lyric).
+./target/release-fast/rust-model-inference.exe \
+  --model <package>.gguf \
+  --prompt "$(printf '# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n')" \
+  --max-tokens 16 --temp 0 --threads 8
+
+# HTTP: the system turn and the user turn are the request's two messages.
+curl -s -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ace_music-bf16","messages":[
+        {"role":"system","content":"# Instruction\nGenerate audio semantic tokens based on the given conditions:"},
+        {"role":"user","content":"# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n"}],
+       "max_tokens":16,"temperature":0}'
+```
+
 ## Status
 
 The contract, the converter, the looped language model and the stage
 vocabulary are in place; the language model matches the reference on all
-sixteen steps. See [validation.md](validation.md) for the gates, including
-the ones the DiT and the decoder still owe.
+sixteen steps, and both front-ends reproduce the reference's prompt and its
+greedy output in BF16 and in Q8_0. See [validation.md](validation.md) for the
+gates, including the ones the DiT and the decoder still owe — **the model
+cannot produce audio yet**: what runs today is the language model stage.

@@ -7,7 +7,11 @@ spectrogram decoder renders the waveform.
 Current status: **the contract, the converter, the loop's arithmetic, the loop
 session and the stage vocabulary are landed, and the language model's parity
 gate against the upstream reference is closed** — sixteen greedy steps agree
-and the logits agree to 8 × 10⁻⁵. The pinned reference is
+and the logits agree to 8 × 10⁻⁵. Both entry points (the CLI and
+`POST /v1/chat/completions`) build the upstream's own prompt and reproduce its
+greedy output, in BF16 and in Q8_0. The **diffusion transformer and the
+spectrogram decoder are not implemented yet**, so the model cannot produce
+audio yet: what runs today is the language model stage. The pinned reference is
 [tools/oracle/ace_music](../../tools/oracle/ace_music/README.md), the
 converter is `tools/converter/ace_music/`, the engine's contract, execution
 plan and boundary operation are in `src/models/ace_music/`, and the acceptance
@@ -237,7 +241,7 @@ visit, which is exactly ACE's loop shape.
 | 5 | the packed window | prompt, lyric, vocal reference, t-token and audio are packed into one sequence with per-sample segment boundaries; the trunk's packed attention exists but not this packing |
 | 6 | the flow samplers | Euler and Adams-Bashforth-3, plus APG guidance |
 | 7 | the spectrogram decoder | the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT |
-| 8 | the stage vocabulary | the plan / abc / music stages and their vocabulary rules |
+| 8 | the stage vocabulary | **landed**: `src/models/ace_music/stages.rs` — the plan / abc / music stages, their vocabulary rules and their prompt shapes |
 | 9 | the DSpark variant | a different drafter shape from the Inkling one |
 
 ## Coverage matrix
@@ -247,13 +251,57 @@ this model makes special.
 
 | dimension | what it means here | status |
 | --- | --- | --- |
-| CLI | `--model <ace.gguf>` must reach the pipeline, not just the LM stage | 🟡 the LM stage is reachable (`src/main.rs` routes `ace_music` to the hybrid path); the pipeline's own entry does not exist yet |
-| HTTP | the server must expose the same pipeline, with streaming | ⬜ |
-| JEV | the harness must be able to drive a single stage for the numerical work | ⬜ |
-| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | 🟡 the LM stage reuses the trunk's kernels as they are |
-| multi-weight dispatch | **five weight sets in one file**: the LM, the loop, the DiT (three towers), the decoder and the drafter have to be dispatched independently, and the LM's tied output head must not be duplicated | ✅ the converter resolves it (namespaces + the tied head stays aliased) |
-| CPU↔GPU auto dispatch | the LM stage can go to the GPU, the DiT is a diffusion graph, the decoder is a convolution stack | ⬜ the loop drives the trunk layer by layer, so the LM stage stays on the CPU |
-| shared-operator impact | the Qwen3.5 trunk is shared with `qwen35`, `qwen35moe`, `qwen4exp`, `edge0` and `sensenova_loop` — **the trunk must not change behaviour for them** | ✅ the plan is to add, not to modify: the trunk is used as it is |
+| CLI | `--model <ace.gguf>` must reach the pipeline, not just the LM stage | 🟡 the **LM stage** is reachable and measured (`src/main.rs` routes `ace_music` to the hybrid path): the CLI renders the upstream's ChatML and its 16 greedy tokens are the reference's. The pipeline's own entry (the DiT and the decoder) does not exist yet |
+| HTTP | the server must expose the same pipeline, with streaming | 🟡 the **LM stage** is reachable and measured: `POST /v1/chat/completions` returns the reference's text with `prompt_tokens: 43`. The pipeline's own entry does not exist yet |
+| JEV | the harness must be able to drive a single stage for the numerical work | ⬜ **not applicable**: the upstream's protocol is generative (it writes music tokens), it defines no choice/score/probability semantics, and none is claimed. The numerical work is done by the reference runtime in `tools/oracle/ace_music/` instead |
+| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | ✅ the LM stage reuses the trunk's kernels as they are, and its logits agree with the upstream to 8 × 10⁻⁵. The DiT's and the decoder's kernels do not exist yet |
+| multi-weight dispatch | **five weight sets in one file**: the LM, the loop, the DiT (three towers), the decoder and the drafter have to be dispatched independently, and the LM's tied output head must not be duplicated | ✅ the converter resolves it (namespaces + the tied head stays aliased); the package reads back with 1466 tensors and the expected names |
+| CPU↔GPU auto dispatch | the LM stage can go to the GPU, the DiT is a diffusion graph, the decoder is a convolution stack | 🟡 **the LM stage has no device path**: the loop drives the trunk layer by layer, so the resident executor cannot take it over. `--compute auto` finds the device and runs the stage on the CPU (same output); `--compute vulkan` is refused with a clear message (`This hybrid model does not support full-model Vulkan`), like the other hybrid architectures without a device path |
+| shared-operator impact | the Qwen3.5 trunk is shared with `qwen35`, `qwen35moe`, `qwen4exp`, `edge0` and `sensenova_loop` — **the trunk must not change behaviour for them** | ✅ the trunk is used as it is: `src/models/qwen35/` has no diff on this branch. The model overrides the *contract* it asks for (float32 activations instead of llama.cpp's BF16 narrowing) instead of changing the trunk |
+
+### Weight precision × backend × entry point
+
+Every cell is a real run against the converted package, not a plan.
+
+| precision | backend | CLI | HTTP |
+| --- | --- | --- | --- |
+| BF16 (13.6 GB, 1466 tensors) | CPU | ✅ 43 prompt tokens, the reference's 16 greedy tokens | ✅ `prompt_tokens: 43`, the reference's text |
+| Q8_0 (10.3 GB, the LM and the drafter) | CPU | ✅ 43 prompt tokens, the reference's 16 greedy tokens | ✅ `prompt_tokens: 43`, the reference's text |
+| BF16 | auto (Vulkan present) | ✅ the device is found and the stage runs on the CPU with the same output | — |
+| BF16 | strict Vulkan | ✅ refused with a clear message (`This hybrid model does not support full-model Vulkan`); no silent fallback | — |
+| Q4_K_M | — | ⬜ **not run**: the upstream's own quality validation is a 64-step run, and the model has no device path to compare against | ⬜ |
+
+The prompt is part of the contract, so the entry points are measured on the
+**token ids**, not on the output text: both the CLI and the HTTP entry render
+the upstream's 43 ids
+`[248045, 8678, 198, 2, 28103, …, 60, 198, 248046, 198, 248045, 74455, 198]`
+for the reference's caption and lyric. Getting that right needed two fixes
+that a "the output looks plausible" check would have missed — see
+[validation.md](../../tools/oracle/ace_music/validation.md).
+
+## The entry points
+
+The upstream's language model stage is driven by
+`contract.build_chat_prompt(prepare_user_prompt(caption, lyric))`, and both
+front-ends render exactly that:
+
+```
+<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n<|im_end|>\n<|im_start|>assistant\n
+```
+
+* **CLI**: `--prompt` is the **user** prompt (the text `prepare_user_prompt`
+  builds out of a caption and a lyric), and the CLI adds the system turn and
+  the assistant opener (`src/app/text/multimodal.rs`).
+* **HTTP**: the request's system turn and user turn are the same two texts.
+  The server's Qwen3.5 renderer trims a turn's whitespace; for this model the
+  user turn is inserted **verbatim**, because the upstream's prepared prompt
+  ends with a newline and trimming it made the prompt one token shorter than
+  the reference's (`src/app/server/api/tools.rs`).
+
+Neither front-end emits the tokenizer's empty `<think>` block: the upstream's
+stage protocol starts the assistant turn on `<think>` itself, so an injected
+empty block would be a prompt the model was never trained on. Tools and
+images are refused — the model has no tool-call grammar and no vision path.
 
 ## Change boundary
 
@@ -261,11 +309,13 @@ The intended blast radius, smallest first:
 
 | file | change |
 | --- | --- |
-| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table and the loop session are landed; the DiT, the decoder, the stage vocabulary and the drafter still have to come |
+| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed; the DiT, the decoder and the drafter still have to come |
 | `src/core/loader.rs` | **done**: `ace_music` is in the architecture allowlist and reads the LM's dimensions at the architecture prefix |
 | `src/models/hybrid.rs`, `src/models/mod.rs` | **done**: the architecture's dispatch and the capacity hook |
 | `src/models/qwen35/trunk/` | expose what the DiT towers need (the layer forward and the tower config) — **no behaviour change for the existing architectures** |
-| `src/app/cli/`, `src/app/server/`, `src/main.rs` | the entry points (the LM stage is reachable; the pipeline's own entry is not) |
+| `src/app/text/multimodal.rs` | **done** for the LM stage: the CLI renders the upstream's ChatML (`stages::build_chat_prompt`) instead of a bare user turn |
+| `src/app/server/api/tools.rs` | **done** for the LM stage: the architecture rides the Qwen3.5 renderer with the user turn kept verbatim, the think block omitted, and tools and images refused |
+| `src/app/server/mod.rs`, `src/main.rs` | **done**: the architecture is in the strict-failure list and routed to the hybrid path |
 | `docs/MODEL_LIST.md`, `docs/develop/SUPPORTED_MODELS.md` | the documentation trio |
 
 No new SPIR-V shader is planned: the trunk's packed attention and the GDN
@@ -320,10 +370,13 @@ decision to keep it in BF16 is what makes it that wall.
 | phase | delivers | gate |
 | --- | --- | --- |
 | 0 — **done** | the pinned contract, the converter, the oracle | the tensor inventory is asserted exactly; the conversion round-trips |
-| 1 | the LM stage: the loop, the injection, the stage vocabulary | the logits and the greedy ids match the upstream |
+| 1 — **done** | the LM stage: the loop, the injection, the stage vocabulary | the logits and the greedy ids match the upstream |
 | 2 | the DiT: the towers, the packing, the samplers | the latents match the upstream |
 | 3 | the decoder and the streaming windows | the waveform matches the upstream |
 | 4 | the CLI, the HTTP entry, the drafter | the end-to-end audio matches |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that
 produces a checkable output (music tokens), and it reuses the trunk as-is.
+Phase 4's two front-ends are already reachable for the LM stage — the work
+they still owe is the pipeline's own entry (the DiT and the decoder), not the
+prompt.

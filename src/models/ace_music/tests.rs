@@ -147,3 +147,147 @@ fn real_package_matches_the_contract() {
     assert!(source.tensor_info("decoder.output_conv.weight").is_some());
     assert!(source.tensor_info("drafter.output.weight").is_some());
 }
+
+/// The upstream's prompt for the reference run: the system turn, the caption,
+/// the lyric line and the assistant opener -- `contract.build_chat_prompt`
+/// over `contract.prepare_user_prompt`, which is what the reference runtime
+/// feeds. The plan stage's `# Reference … use_abc` block is a *stage* prompt
+/// and is deliberately not part of this one.
+const UPSTREAM_PROMPT: &str = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n<|im_end|>\n<|im_start|>assistant\n";
+
+/// The ids the reference tokenizer produces for it.
+const UPSTREAM_PROMPT_IDS: &[u32] = &[
+    248045, 8678, 198, 2, 28103, 198, 30097, 7455, 40355, 10885, 3018, 383, 279, 2574, 4530, 25,
+    248046, 198, 248045, 846, 198, 2, 36356, 198, 64, 7948, 42606, 16488, 271, 2, 15482, 2147, 198,
+    58, 54431, 278, 60, 198, 248046, 198, 248045, 74455, 198,
+];
+
+/// The tokenizer contract: the package's own tokenizer has to produce the
+/// reference's ids for the reference's prompt.
+///
+/// A difference here is a **discrete** contract failure -- the model would be
+/// fed a different prompt than the one it was compared against -- so it is
+/// compared exactly, not within a tolerance.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL"]
+fn the_package_tokenizer_matches_the_reference_ids() {
+    use crate::core::tokenizer::EncodeOptions;
+
+    let path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm).unwrap(),
+    );
+    let tokenizer =
+        crate::BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned()).unwrap();
+    let ids = tokenizer.encode(
+        UPSTREAM_PROMPT,
+        EncodeOptions {
+            add_special: false,
+            parse_special: true,
+        },
+    );
+    println!("[ace-music] prompt ids ({}): {ids:?}", ids.len());
+    assert_eq!(
+        ids, UPSTREAM_PROMPT_IDS,
+        "the package's tokenizer produced different ids than the reference"
+    );
+}
+
+/// The HTTP entry's prompt has to be the reference's prompt too.
+///
+/// `build_qwen_chat_prompt` is what the server renders a ChatML request with,
+/// and it encodes the role line, the content and the separator separately --
+/// a BPE merge across those boundaries would make the server's prompt differ
+/// from the one the reference was run with, which no logit comparison would
+/// ever notice.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL"]
+fn the_chat_renderer_matches_the_reference_ids() {
+    let path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm).unwrap(),
+    );
+    let tokenizer =
+        crate::BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned()).unwrap();
+    let ids = crate::prompt::build_qwen_chat_prompt(
+        &tokenizer,
+        &[
+            crate::prompt::QwenMessage {
+                role: "system",
+                content:
+                    "# Instruction\nGenerate audio semantic tokens based on the given conditions:",
+            },
+            crate::prompt::QwenMessage {
+                role: "user",
+                content: "# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n",
+            },
+        ],
+        true,
+    )
+    .unwrap();
+    println!("[ace-music] rendered ids ({}): {ids:?}", ids.len());
+    assert_eq!(
+        ids, UPSTREAM_PROMPT_IDS,
+        "the chat renderer produced a different prompt than the reference"
+    );
+}
+
+/// The **server's** prompt has to be the reference's prompt too.
+///
+/// `build_qwen_chat_prompt` is the renderer, but the server's `build_prompt`
+/// is the wrapper around it, and the wrapper is where the turn's whitespace
+/// is decided: the Qwen3.5 path trims it, and trimming the user turn dropped
+/// the upstream prompt's trailing newline — one token short of the
+/// reference's 43.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL"]
+fn the_server_entry_matches_the_reference_ids() {
+    use crate::app::server::api::protocol::Message;
+    use crate::prompt::tool::ToolChoice;
+
+    let path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm).unwrap(),
+    );
+    let tokenizer =
+        crate::BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned()).unwrap();
+    let messages = vec![
+        Message {
+            role: "system".into(),
+            text: "# Instruction\nGenerate audio semantic tokens based on the given conditions:"
+                .into(),
+            calls: vec![],
+            call_id: None,
+            images: vec![],
+        },
+        Message {
+            role: "user".into(),
+            text: "# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n".into(),
+            calls: vec![],
+            call_id: None,
+            images: vec![],
+        },
+    ];
+    let jinja = crate::prompt::jinja::Options {
+        jinja: false,
+        file: None,
+    };
+    let (ids, images) = crate::app::server::api::tools::build_prompt(
+        source.as_ref(),
+        &tokenizer,
+        crate::models::ace_music::ARCH,
+        &messages,
+        &[],
+        &ToolChoice::Auto,
+        None,
+        &jinja,
+        None,
+    )
+    .unwrap();
+    assert!(images.is_empty());
+    println!("[ace-music] server ids ({}): {ids:?}", ids.len());
+    assert_eq!(
+        ids, UPSTREAM_PROMPT_IDS,
+        "the server's prompt differs from the reference"
+    );
+}

@@ -1851,6 +1851,23 @@ pub(super) fn run_multimodal_with_video_ref(
                 }
             }
         }
+        (false, None) if arch == crate::models::ace_music::ARCH => {
+            // ACE-Music's language model is driven by the upstream's own
+            // prompt protocol (`contract.build_chat_prompt`): the system turn
+            // with the upstream's instruction, the user prompt verbatim and
+            // the assistant opener -- no think block, no Jinja template.
+            // The CLI's `--prompt` is therefore the *user* prompt, the text
+            // `prepare_user_prompt` builds out of a caption and a lyric, and
+            // the CLI renders the same ChatML the reference was run with.
+            let text = crate::models::ace_music::stages::build_chat_prompt(prompt);
+            tokenizer.encode(
+                &text,
+                EncodeOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+        }
         _ => {
             // The HTTP `build_prompt` path picks its renderer the same way:
             // the checkpoint's own chat template when Jinja2 is on, the

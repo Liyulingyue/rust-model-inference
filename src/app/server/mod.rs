@@ -2364,7 +2364,10 @@ fn build_text_from_source(
                 || template_text
                 || matches!(
                     arch.as_str(),
-                    crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
+                    crate::models::sensenova_loop::ARCH
+                        | crate::models::ace_music::ARCH
+                        | "aion_instruct"
+                        | "qwen4exp"
                 )
                 || crate::models::inkling2::is_arch(&arch)
                 || dspark_path.is_some()
