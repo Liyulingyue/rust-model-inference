@@ -12,6 +12,8 @@ layout(push_constant) uniform PC {
     uint row_stride;
     uint output_word;
     uint exp_mode;
+    uint output_stride;
+    uint bias_word;
 } pc;
 
 #include "silu_exp.glsl"
@@ -23,16 +25,20 @@ void main() {
     uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint index = group * 64u + gl_LocalInvocationID.x;
     if (index >= pc.count) return;
-    index += row * pc.row_stride;
-    float gate = uintBitsToFloat(arena.data[pc.gate_word + index]);
-    float up = uintBitsToFloat(arena.data[pc.up_word + index]);
-    uint column = index - row * pc.row_stride;
-    float exponential = silu_exponential(0.0 - gate, pc.exp_mode, column, pc.count);
+    uint src = row * pc.row_stride + index;
+    precise float gate = uintBitsToFloat(arena.data[pc.gate_word + src]);
+    precise float up = uintBitsToFloat(arena.data[pc.up_word + src]);
+    uint dst = pc.output_word + row * pc.output_stride + index;
+    if (pc.bias_word != 0xffffffffu) {
+        gate += uintBitsToFloat(arena.data[pc.bias_word + index]);
+        up += uintBitsToFloat(arena.data[pc.bias_word + pc.count + index]);
+    }
+    float exponential = silu_exponential(0.0 - gate, pc.exp_mode, index, pc.count);
     precise float denominator = 1.0 + exponential;
     precise float activated = divide_finite_normal(gate, denominator);
     precise float product = activated * up;
     uint bits = product == 0.0
         ? (floatBitsToUint(gate) ^ floatBitsToUint(up)) & 0x80000000u
         : floatBitsToUint(product);
-    arena.data[pc.output_word + index] = bits;
+    arena.data[dst] = bits;
 }

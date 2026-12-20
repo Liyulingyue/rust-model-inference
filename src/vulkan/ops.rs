@@ -2856,6 +2856,111 @@ impl BatchedLinearRuntime {
         Ok(output_regions)
     }
 
+    /// Run both projections and the packed SwiGLU between them in one
+    /// submission. The compact activation reuses the consumed input slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn packed_swiglu(
+        &mut self,
+        [first, second]: [(&[u8], GpuMatmulSpec); 2],
+        input: &[f32],
+        rows: usize,
+        [n_in, hidden, n_out]: [usize; 3],
+        bias: Option<&[f32]>,
+        output: &mut [f32],
+        pool: &crate::core::thread_pool::ComputePool,
+    ) -> Result<(), VulkanError> {
+        let packed = product("SwiGLU packed width", &[2, hidden])?;
+        if bias.is_some_and(|bias| bias.len() != packed) {
+            return Err(VulkanError::UnsupportedShape(
+                "SwiGLU bias width mismatch".into(),
+            ));
+        }
+        self.validate(
+            first.0,
+            first.1,
+            input.len(),
+            rows,
+            n_in,
+            packed,
+            product("SwiGLU packed activation", &[rows, packed])?,
+        )?;
+        self.validate(
+            second.0,
+            second.1,
+            product("SwiGLU activation", &[rows, hidden])?,
+            rows,
+            hidden,
+            n_out,
+            output.len(),
+        )?;
+        let context = self.ops.context;
+        let packed_output = self.layout.output_slot(0)?;
+        let profile = linear_profile_enabled();
+        let write_start = profile.then(std::time::Instant::now);
+        self.write_input(input)?;
+        let bias_region = if let Some(values) = bias {
+            let region = self.layout.output_slot(1)?;
+            self.ops.write_f32(region, values)?;
+            Some(region)
+        } else {
+            None
+        };
+        let record_start = profile.then(std::time::Instant::now);
+        let (first_key, _) = self.ensure_weight(first.0, first.1, n_in, packed, Some(pool))?;
+        let (second_key, _) = self.ensure_weight(second.0, second.1, hidden, n_out, Some(pool))?;
+        #[cfg(test)]
+        let commands = (self.begin_commands)(context)?;
+        #[cfg(not(test))]
+        let commands = TokenCommands::begin(context)?;
+        self.record_projection(
+            &commands,
+            self.weights[&first_key].1,
+            first.1,
+            self.layout.input,
+            packed_output,
+            rows,
+            n_in,
+            packed,
+        )?;
+        self.ops.record_silu_mul_strided(
+            &commands,
+            packed_output,
+            packed_output.shifted(f32_bytes(hidden)?),
+            self.layout.input,
+            hidden,
+            rows,
+            packed,
+            false,
+            bias_region,
+        )?;
+        self.record_projection(
+            &commands,
+            self.weights[&second_key].1,
+            second.1,
+            self.layout.input,
+            packed_output,
+            rows,
+            hidden,
+            n_out,
+        )?;
+        commands.submit_and_wait()?;
+        let read_start = profile.then(std::time::Instant::now);
+        output.copy_from_slice(self.read_output(packed_output, output.len())?);
+        if let (Some(write), Some(record), Some(read)) = (write_start, record_start, read_start) {
+            record_linear_profile(
+                (record - write).as_nanos() as u64,
+                (read - record).as_nanos() as u64,
+                read.elapsed().as_nanos() as u64,
+            );
+        }
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err(VulkanError::InitFailed(
+                "Vulkan SwiGLU produced nonfinite output".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_projection(
         &self,
@@ -9609,14 +9714,47 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         approximate: bool,
     ) -> Result<(), VulkanError> {
+        self.record_silu_mul_strided(
+            commands,
+            gate,
+            up,
+            output,
+            count,
+            rows,
+            count,
+            approximate,
+            None,
+        )
+    }
+
+    /// The source can have two half-rows packed side by side. The following
+    /// projection always reads compact output rows.
+    #[allow(clippy::too_many_arguments)]
+    fn record_silu_mul_strided(
+        &self,
+        commands: &TokenCommands<'_>,
+        gate: ArenaRegion,
+        up: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        rows: usize,
+        input_stride: usize,
+        approximate: bool,
+        bias: Option<ArenaRegion>,
+    ) -> Result<(), VulkanError> {
         let push = [
-            self.f32_rows_word(gate, rows, count, count, "SiLU gate")?,
-            self.f32_rows_word(up, rows, count, count, "SiLU multiplier")?,
+            self.f32_rows_word(gate, rows, input_stride, count, "SiLU gate")?,
+            self.f32_rows_word(up, rows, input_stride, count, "SiLU multiplier")?,
             as_u32(count, "SiLU length")?,
             as_u32(rows, "silu_mul rows")?,
-            as_u32(count, "silu_mul row stride")?,
+            as_u32(input_stride, "silu_mul input stride")?,
             self.f32_rows_word(output, rows, count, count, "SiLU output")?,
             silu_exp_mode(approximate),
+            as_u32(count, "silu_mul output stride")?,
+            match bias {
+                Some(region) => self.f32_word(region, input_stride, "packed SiLU bias")?,
+                None => u32::MAX,
+            },
         ];
         let [x, y, z] = row_dispatch(count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {

@@ -229,7 +229,7 @@ pub(crate) fn try_attention(
 /// used for other long sequences. A causal row cannot be checked in
 /// isolation because its visible key range depends on its position.
 fn attention_check_rows(spec: crate::ops::nn::AttentionSpec) -> Option<[usize; 9]> {
-    if spec.causal || spec.query_tokens < 1024 || spec.key_tokens < 1024 {
+    if spec.causal || spec.query_tokens < 256 || spec.key_tokens < 256 {
         return None;
     }
     Some(std::array::from_fn(|i| i * (spec.query_tokens - 1) / 8))
@@ -1890,10 +1890,10 @@ mod tests {
         spec.causal = true;
         assert!(attention_check_rows(spec).is_none());
         spec.causal = false;
-        spec.query_tokens = 1023;
+        spec.query_tokens = 255;
         assert!(attention_check_rows(spec).is_none());
-        spec.query_tokens = 1024;
-        spec.key_tokens = 1023;
+        spec.query_tokens = 256;
+        spec.key_tokens = 255;
         assert!(attention_check_rows(spec).is_none());
     }
 

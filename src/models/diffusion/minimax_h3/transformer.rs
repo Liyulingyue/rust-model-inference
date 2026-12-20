@@ -3,7 +3,7 @@
 use super::{
     add,
     layout::{self, Sequence},
-    rms, split_qkv, swiglu, trace,
+    rms, split_qkv, trace,
     weights::{Graph, Run},
     Rotary, Variant,
 };
@@ -66,8 +66,7 @@ fn self_attention(
 }
 
 fn feed_forward(run: &mut Run, p: &str, x: &[f32]) -> Result<Vec<f32>, String> {
-    let h = swiglu(run.project(&format!("{p}.mlp.fc1"), x)?, 14336);
-    run.project(&format!("{p}.mlp.fc2"), &h)
+    run.feed_forward(&format!("{p}.mlp.fc1"), &format!("{p}.mlp.fc2"), x)
 }
 
 pub(super) fn refine(g: &Graph, v: Variant, text: &[f32]) -> Result<Vec<f32>, String> {

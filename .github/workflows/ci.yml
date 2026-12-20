@@ -593,6 +593,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib silu_approximate_saturates_at_exp_of_80_on_the_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib packed_swiglu_matches_separate_projections_in_one_submission -- --ignored --test-threads=1
       # A host read has to work while the caller holds the submission lock:
       # the lock is not reentrant, so the staged read used to deadlock the
       # process (it hung with no error). The second test is the safety net:

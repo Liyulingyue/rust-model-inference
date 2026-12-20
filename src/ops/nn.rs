@@ -208,6 +208,37 @@ impl<'a> Linear<'a> {
         Ok(outputs)
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn try_packed_swiglu(
+        [first, second]: [&Self; 2],
+        executor: &mut LinearExecutor<'_, 'a>,
+        input: &[f32],
+        rows: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let ids = [first, second].map(|layer| executor.id_for(&layer.weight));
+        let [first_id, second_id] = ids;
+        let Some(mut result) = executor
+            .try_packed_swiglu(
+                [
+                    first_id.map_err(|e| e.to_string())?,
+                    second_id.map_err(|e| e.to_string())?,
+                ],
+                input,
+                rows,
+                first.bias(),
+            )
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if let Some(bias) = second.bias() {
+            for row in result.chunks_exact_mut(second.n_out()) {
+                vec_add_into(bias, row);
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub fn embedding_lookup(&self, token_id: u32, output: &mut [f32]) -> Result<(), String> {
         if token_id as usize >= self.n_out() || output.len() != self.n_in() {
             return Err("Invalid embedding lookup".into());

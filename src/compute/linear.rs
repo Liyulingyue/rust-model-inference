@@ -296,6 +296,93 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             .map(|backends| backends[0])
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn try_packed_swiglu(
+        &mut self,
+        ids: [LinearId; 2],
+        input: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<Option<Vec<f32>>, ComputeError> {
+        if self.runtime.is_none()
+            || self.device_check
+            || crate::core::thread_pool::gpu_matmul_disabled()
+        {
+            return Ok(None);
+        }
+        if rows == 0
+            || rows > self.max_rows
+            || ids
+                .iter()
+                .any(|id| id.owner != self.owner || id.slot >= self.bindings.len())
+        {
+            return Err(invalid("packed SwiGLU rows or binding IDs are invalid"));
+        }
+        let [first, second] = ids.map(|id| self.bindings[id.slot]);
+        let n_in = first.weight.n_in;
+        let hidden = second.weight.n_in;
+        let n_out = second.weight.n_out;
+        if hidden.checked_mul(2) != Some(first.weight.n_out)
+            || input.len() != checked_elements(rows, n_in)?
+            || bias.is_some_and(|b| b.len() != first.weight.n_out)
+        {
+            return Err(invalid("packed SwiGLU shape mismatch"));
+        }
+        let output_len = checked_elements(rows, n_out)?;
+        if !self.policy.shape_pays_for_dispatch(output_len) {
+            return Ok(None);
+        }
+        if input.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("packed SwiGLU input contains non-finite values"));
+        }
+        let attempt = (|| {
+            let spec = |binding: LinearBinding<'model, 'weights>| -> Result<_, ComputeError> {
+                gpu_compatible(binding)?;
+                Ok((
+                    binding
+                        .weight
+                        .kernel
+                        .weight_bytes()
+                        .ok_or_else(|| invalid("packed SwiGLU weight bytes unavailable"))?,
+                    gpu_spec(binding, self.dot_contract)?,
+                ))
+            };
+            let weights = [spec(first)?, spec(second)?];
+            let mut output = vec![0.; output_len];
+            self.runtime.as_mut().unwrap().packed_swiglu(
+                weights,
+                input,
+                rows,
+                [n_in, hidden, n_out],
+                bias,
+                &mut output,
+                &self.pool,
+            )?;
+            Ok::<_, ComputeError>(output)
+        })();
+        match attempt {
+            Ok(output) => {
+                if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+                    eprintln!("compute scope=packed_swiglu rows={rows} width={hidden}");
+                }
+                for _ in ids {
+                    self.policy.trace("host_linear", UsedBackend::Vulkan, rows);
+                }
+                Ok(Some(output))
+            }
+            Err(error @ ComputeError::Unsupported(_)) => {
+                log::info!("compute packed SwiGLU: using separate projections: {error}");
+                Ok(None)
+            }
+            Err(error) if self.policy == ComputePolicy::Auto => {
+                log::info!("compute packed SwiGLU: CPU fallback: {error}");
+                self.runtime = None;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn run_group<const N: usize>(
         &mut self,
         ids: [LinearId; N],
@@ -761,6 +848,64 @@ mod tests {
 
     fn pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(2))
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device and independent submission count; run alone"]
+    fn packed_swiglu_matches_separate_projections_in_one_submission() {
+        let policy = ComputePolicy::Vulkan;
+        let _guard = policy.configure_cli().unwrap();
+        let weight = |n_in, n_out, phase: f32| {
+            Weight::from_quantized(QuantizedTensor::F32 {
+                data: (0..n_in * n_out)
+                    .map(|i| (phase * i as f32).sin() * 0.25)
+                    .collect(),
+                n_in,
+                n_out,
+            })
+        };
+        let up = weight(8, 10, 0.09);
+        let down = weight(5, 7, 0.17);
+        let mut executor = LinearExecutor::new(
+            policy,
+            [&up, &down].map(LinearBinding::weight_only).into(),
+            7,
+            pool(),
+        )
+        .unwrap();
+        let context = executor.vulkan_context().unwrap();
+        let ids = [executor.id(0).unwrap(), executor.id(1).unwrap()];
+        let bias = (0..10).map(|i| i as f32 * 0.02 - 0.1).collect::<Vec<_>>();
+        for (rows, bias) in [(7, Some(bias.as_slice())), (3, None)] {
+            let input = (0..rows * 8)
+                .map(|i| (i as f32 * 0.31).cos())
+                .collect::<Vec<_>>();
+            let mut packed = vec![0.; rows * 10];
+            executor.run(ids[0], &input, rows, &mut packed).unwrap();
+            let mut gated = Vec::new();
+            for row in packed.chunks_exact_mut(10) {
+                if let Some(bias) = bias {
+                    for (value, offset) in row.iter_mut().zip(bias) {
+                        *value += offset;
+                    }
+                }
+                let (gate, up) = row.split_at_mut(5);
+                crate::ops::silu_mul_inplace(gate, up);
+                gated.extend_from_slice(up);
+            }
+            let mut expected = vec![0.; rows * 7];
+            executor.run(ids[1], &gated, rows, &mut expected).unwrap();
+            let before = context.submission_count();
+            let actual = executor
+                .try_packed_swiglu(ids, &input, rows, bias)
+                .unwrap()
+                .unwrap();
+            assert_eq!(context.submission_count() - before, 1);
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 2e-6, "{actual} vs {expected}");
+            }
+        }
     }
 
     fn weight_for<'a>(kind: crate::GGMLType, block: usize, data: &'a [u8]) -> Weight<'a> {

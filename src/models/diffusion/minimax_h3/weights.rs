@@ -474,6 +474,43 @@ impl Run<'_, '_> {
         Ok(out)
     }
 
+    pub fn feed_forward(
+        &mut self,
+        first: &str,
+        second: &str,
+        x: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let [up, down] = [first, second].map(|key| &self.g.matrices[key]);
+        let width = up.n_in();
+        if x.is_empty() || !x.len().is_multiple_of(width) {
+            return Err(format!("invalid input for {first}"));
+        }
+        let tile = self.rows() * width;
+        let mut forward = |input: &[f32]| {
+            let rows = input.len() / width;
+            #[cfg(feature = "vulkan")]
+            if self.executor.uses_vulkan() {
+                if let Some(output) =
+                    Linear::try_packed_swiglu([up, down], &mut self.executor, input, rows)?
+                {
+                    return Ok(output);
+                }
+            }
+            let [packed] = Linear::forward_group([up], &mut self.executor, input, rows)?;
+            let gated = super::swiglu(packed, down.n_in());
+            let [output] = Linear::forward_group([down], &mut self.executor, &gated, rows)?;
+            Ok(output)
+        };
+        if x.len() <= tile {
+            return forward(x);
+        }
+        let mut output = Vec::with_capacity(x.len() / width * down.n_out());
+        for chunk in x.chunks(tile) {
+            output.extend(forward(chunk)?);
+        }
+        Ok(output)
+    }
+
     /// Projections with a common input share the device upload and submit.
     pub fn group<const N: usize>(
         &mut self,

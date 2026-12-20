@@ -476,6 +476,8 @@ fn dit_prefix_matches_diffusers() {
         relative(&name, &state.x, &fixture(&name), 0.005);
     }
     eprintln!("dit prefix {:?}", then.elapsed());
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::ops::dump_linear_profile();
 }
 
 #[test]
@@ -566,6 +568,8 @@ fn check_video_vae(size: usize, encode: &[(usize, &str)], decode: &[(usize, &str
         let then = std::time::Instant::now();
         let (z, shape) = video::encode(&g, &frames).unwrap();
         eprintln!("{name} {:?}", then.elapsed());
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::ops::dump_linear_profile();
         assert_eq!(
             shape,
             Grid {
@@ -589,6 +593,8 @@ fn check_video_vae(size: usize, encode: &[(usize, &str)], decode: &[(usize, &str
         )
         .unwrap();
         eprintln!("{name}.decoded {:?}", then.elapsed());
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::ops::dump_linear_profile();
         assert_eq!(
             out.grid().unwrap(),
             Grid {
@@ -599,7 +605,23 @@ fn check_video_vae(size: usize, encode: &[(usize, &str)], decode: &[(usize, &str
         );
         let actual: Vec<_> = out.rgb.into_iter().map(|v| v as f32 / 255.).collect();
         let key = format!("{name}.decoded");
-        relative(&key, &actual, &fixture(&key), 0.02);
+        let expected = fixture(&key);
+        relative(&key, &actual, &expected, 0.02);
+        let frame = size * size * 3;
+        let worst = actual
+            .chunks_exact(frame)
+            .zip(expected.chunks_exact(frame))
+            .map(|(a, b)| {
+                let squared = a
+                    .iter()
+                    .zip(b)
+                    .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+                    .sum::<f64>();
+                (squared / frame as f64).sqrt()
+            })
+            .fold(0., f64::max);
+        eprintln!("{name}.worst_frame_rmse={worst:e}");
+        assert!(worst <= 0.02, "{name} per-frame RGB RMSE {worst:e}");
     }
 }
 

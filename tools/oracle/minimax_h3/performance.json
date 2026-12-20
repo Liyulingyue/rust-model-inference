@@ -2454,4 +2454,44 @@
       ["decimal12", "cpu-cli", "vulkan-cli", 31, 8.4800221e-05, 3.5130842e-05, 3.3907519e-05, 6.7874803e-05, 0.0001014907, 0.00011169309]
     ]
   }
+  ,
+  "vulkan_optimization": {
+    "host": "Apple M3 Max / 64 GiB / arm64 Darwin 27.3.0",
+    "build": "release-fast / vulkan,parity-trace / 8 threads / batch 1",
+    "revision": "working tree after 427b222c1",
+    "features": [
+      "DiT and video VAE SwiGLU keeps both projections and activation on Vulkan",
+      "H3 non-causal attention uses sampled checks from 256 tokens with nine rows",
+      "video VAE decode reports per-frame RGB RMSE"
+    ],
+    "checks": {
+      "video_vae_tiles": {
+        "shape": "288x288 / 22 frames / 4 spatial tiles",
+        "baseline_s": 837.658,
+        "optimized_s": 356.820,
+        "speedup": 2.347,
+        "relative_rmse": 0.002512124292450102,
+        "cosine": 0.9999968446427225,
+        "worst_frame_rmse": 0.0011152931439545974,
+        "passed": true
+      },
+      "short_end_to_end": {
+        "shape": "32x32 / 22 frames / 2 scheduler points",
+        "baseline_s": 262.617,
+        "optimized_s": 197.6234367910074,
+        "speedup": 1.329,
+        "relative_rmse": 0.00036259206280868974,
+        "pcm_relative_rmse": 0.00017999045678539422,
+        "passed": true
+      },
+      "dit_prefix": {
+        "shape": "384x256 / 124 frames / first 2 DiT blocks",
+        "baseline_s": 78.90,
+        "optimized_s": 73.096214208,
+        "speedup": 1.079,
+        "block_1_relative_rmse": 0.0000020967469300187194,
+        "passed": true
+      }
+    }
+  }
 }

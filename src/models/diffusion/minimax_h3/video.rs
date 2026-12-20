@@ -1,13 +1,16 @@
 //! H3 spatial/temporal VAE. Rows are [time, height, width, channels].
 //! Tiling and temporal overlap are part of this checkpoint's pixel convention.
 use super::{
-    add, attention, latent_affine, rms, split_qkv, swiglu, trace,
+    add, latent_affine, rms, split_qkv, trace,
     weights::{Graph, Run},
     Frames, Grid, Rotary,
 };
 use crate::{
     core::rng::TorchMt19937,
-    ops::{nn::group_norm_ncthw, silu_inplace},
+    ops::{
+        nn::{attention_online_pooled, group_norm_ncthw, AttentionSpec},
+        silu_inplace,
+    },
 };
 use rayon::prelude::*;
 
@@ -124,19 +127,29 @@ fn decode_tile(run: &mut Run, z: &[f32], grid: Grid) -> Result<Vec<f32>, String>
             *v = rms(v, &[1.; 64], 1e-5)?;
             rope.apply(v, 64);
         }
-        let h = attention(qkv, 32, 32, 64, false)?;
+        // Use the same long unmasked attention path as the DiT. It checks
+        // sampled GPU rows and distributes heads on the CPU.
+        let h = attention_online_pooled(
+            qkv,
+            AttentionSpec {
+                query_tokens: grid.len() + 5,
+                key_tokens: grid.len() + 5,
+                query_heads: 32,
+                key_value_heads: 32,
+                head_dim: 64,
+                causal: false,
+                scale: 0.125,
+            },
+            &g.pool,
+        )?;
         residual(
             &mut x,
             run.project(&format!("{p}.attn.to_out"), &h)?,
             &g.vectors[&format!("{p}.scale1")],
         );
         let h = rms(&x, &g.vectors[&format!("{p}.norm2.weight")], 1e-5)?;
-        let h = swiglu(run.project(&format!("{p}.ff.w1"), &h)?, 8192);
-        residual(
-            &mut x,
-            run.project(&format!("{p}.ff.w2"), &h)?,
-            &g.vectors[&format!("{p}.scale2")],
-        );
+        let h = run.feed_forward(&format!("{p}.ff.w1"), &format!("{p}.ff.w2"), &h)?;
+        residual(&mut x, h, &g.vectors[&format!("{p}.scale2")]);
         trace("h3.video.decoder", Some(i), &x)?;
     }
     x.truncate(grid.len() * 2048);
