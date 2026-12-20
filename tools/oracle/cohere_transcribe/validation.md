@@ -57,7 +57,7 @@ CPU-only `release-fast` build (no `vulkan` feature). Oracle: Python 3.9
 venv, Torch CPU, NumPy, safetensors, soundfile.
 
 The device rows were measured on a second host, see
-[Device path on this host](#device-path-on-this-host).
+[Device path on this host](#device-path-after-the-weight-upload-rework).
 
 ## Entry matrix
 
@@ -341,7 +341,7 @@ follows that layout, and the released times come out of it.
   amplitude and the determinism match, but a different noise realization
   moves a few word boundaries by one frame).
 - A complete Vulkan path. The shared projections run on the device (see
-  [Re-verification on a Linux host](#re-verification-on-a-linux-host-2-nvidia-l20)),
+  [Re-verification on a Linux host](#re-verification-on-a-linux-host-nvidia-gpus)),
   but the mel front end, the convolutions, the bidirectional masked attention
   and the greedy loop stay on the CPU, so `--compute vulkan` reports a partial
   path. The device path is slower than the CPU for a one-shot request (the

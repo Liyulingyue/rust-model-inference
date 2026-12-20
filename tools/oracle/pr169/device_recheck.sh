@@ -195,7 +195,9 @@ cat <<'EOF'
     - the tower's CPU-vs-device relative L2 stays in the 1e-5 range (the
       lavapipe measurement is 6.31e-6, the recorded real-GPU one 8.58e-6);
     - the text tower's stays in the 1e-2 range (7.74e-3 over 260 tokens,
-      9.03e-3 over 1108) and the audio tower's in the 1e-6 range (1.14e-6);
+      9.03e-3 over 1108) and the audio tower's in the 1e-6 range (1.53e-6 over
+      a 2 s clip; it was 1.14e-6 before the strict device mode also took the
+      small projections, so the mode matters for this number);
     - the media embedding's CPU-vs-device relative L2 stays around 1e-2 (it is
       dominated by the device's F16 matmul rounding the activations, TODO-060,
       not by the attention). It is *input dependent*: 6.3e-3 over a smooth

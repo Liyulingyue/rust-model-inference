@@ -270,7 +270,16 @@ python -m pytest -q tools/converter/utils/test_kquants.py \
 | `f16` | `breeze-tts-2-F16.gguf` | BF16 → F16 重编码 | ✅ | 59 frames / 222K wav |
 | `f32` | `breeze-tts-2-F32.gguf` | BF16 → F32 重编码 | ✅ | 44 frames / 166K wav |
 | `q8_0` | `breeze-tts-2-Q8_0.gguf` | learned 2D weight 矩阵量化到 Q8_0 | ✅ | 29 frames / 17s **3.6× speedup**（v3 baseline；md5 `b051f3c1...`） |
-| `q4_0` | `breeze-tts-2-Q4_0.gguf` | learned 2D weight 矩阵量化到 Q4_0 | ⚠️ | 128 frames / 481K wav — **输出退化**；`docs/develop/COMPLETED_NOTES.md` §1.7 |
+| `q4_0` | `breeze-tts-2-Q4_0.gguf` | learned 2D weight 矩阵量化到 Q4_0 | ⚠️ | 45 frames / 173K wav — **输出退化**（结尾 300ms RMS 1207，无干净收尾）；v1 基线时代测得 128 frames，见 §1.7 |
+| `q4_mixed` | `breeze-tts-2-Q4_MIXED.gguf` | floor 层（embedding / lm_head / 低层 encoder）BF16 + 其余 learned 2D Q4_0 | ✅ | 36 frames / 138K wav — 偏差 +24%（Q4_0 的一半），干净收尾；但 3.6G 与 Q8_0 同尺寸、同速度，**无部署优势，Q8_0 仍为推荐档** |
+
+2026-12-18 端到端实测（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
+BF16 29 / Q8_0 29 / Q4_0 45 / Q4_MIXED 36 frames；Q8_0 wav md5 与 v3 baseline
+逐位一致（`b051f3c1...`）。Q4_MIXED 文件构成为 1340×BF16（2.38 GiB）+
+826×Q4_0（1.15 GiB）+ 64×F32 张量；其中 `embed_text_tokens`（1 GiB）与
+`text_encoder.embed_tokens`（0.56 GiB）两张表就占 BF16 payload 的三分之二。
+floor 层用 BF16 是保精度的下限——代价是 embedding/lm_head 占回全部尺寸
+优势；若要 4-bit 档真正有存在意义，需评估 Q8_0 floor 变体（见 TODO-004 长期项）。
 
 `--codec-quant` 默认 `f32`；可设 `q8_0` 把 Mimi codec 的 learned 2D weight 也量化。
 

@@ -98,12 +98,14 @@ impl ComputePolicy {
         matches!(
             arch,
             "llama"
+                | "nanbeige"
                 | "qwen3"
                 | "qwen35"
                 | "qwen35moe"
                 | "dory"
                 | "nemotron_h"
                 | "nemotron_h_moe"
+                | "minicpm5_moe"
                 | "sensenova_loop"
                 | "arktts"
                 | "arktts_codec"
@@ -346,6 +348,7 @@ mod tests {
             "qwen35moe",
             "dory",
             "nemotron_h_moe",
+            "minicpm5_moe",
             "arktts",
             "arktts_codec",
             "aion_instruct",

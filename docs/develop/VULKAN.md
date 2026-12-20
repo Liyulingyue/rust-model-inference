@@ -260,6 +260,32 @@ cargo run --release --locked --features vulkan --example vk_model_check -- \
 | AMD RADV | 未采集 | 未运行 | 未运行 | 未运行 | 未运行 | 未验证 |
 | NVIDIA Vulkan | 未采集 | 未运行 | 未运行 | 未运行 | 未运行 | 未验证 |
 
+### Intel ANV 核显实测（2026-12-19）：Nanbeige4.3-3B 的设备路径
+
+设备：Intel Core Ultra 5 125H（Meteor Lake-P 核显，ANV 驱动，Mesa 26.2.4，
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json`）。设备侧报告
+`int8 dot product: supported, shader f16: supported`。
+
+模型：`models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q8_0.gguf`（4,434,786,912 bytes，
+SHA-256 `ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097`），
+F16 KV，context 512。
+
+| 项 | 结果 |
+| --- | --- |
+| 设备路径 | 完整（`compute scope=resident_decoder backend=Vulkan`，69 submissions / 37 token） |
+| 数值（相对 L2） | prefill 5.1e-2；32 步 greedy 最差 **8.2e-2**，scaled max 同量级 |
+| 参照：host 自己的 F32 vs F16 KV | 同一 fixture **5.2e-2** |
+| 功能门限（top-1 token） | 32/32 相同 |
+| KV cache 对照 | 3.4e-2 |
+| 交替基准中位数（CPU → 设备，prompt/decode） | 5.360/4.918 → **2.931/2.739** tok/s（wall 13.39 s → 24.28 s，**-81%**） |
+| 设备缓冲峰值 | 4.08 GB（3.3 GB 权重 + arena） |
+
+⇒ **核显上设备路径跑不过 CPU**，与仓库既有口径一致（见「设备路径比 CPU 慢」那条），
+所以这一行只验了「跑得对」，**没有**验「跑得快」；独显上的复测仍未做
+（TODO-134）。同一台机器上 **Qwen3 的设备路径建不起来**（aligned F64 档的 softmax 与
+CPU 不符：`long softmax F16 mismatch at 20`），这是该设备与该模型的问题，与本次改动
+无关（基线同样失败）。
+
 Apple 行的 `vulkaninfo --summary` 为 Vulkan API 1.4.357、integrated GPU、driver ID
 `DRIVER_ID_MOLTENVK`。当时五模型结果为：Q8_0、Q4_0、Q4_K_M 的 prefill 最大绝对误差均为
 0，且各自 32/32 greedy token 相同（submission 分别为 37、36、36）；F16 embedding 的三个

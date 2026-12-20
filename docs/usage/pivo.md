@@ -101,7 +101,7 @@ RTF 约 0.09–0.10，都远快于实时。`--threads 1/2/4` 没有可测差异�
 
 反量化本身是精确的（52 个量化张量的最大误差正好是量化格点半 ULP），问题在
 模型而不在量化器。详细数据和建议见
-[validation.md](../../tools/oracle/pivo/validation.md#q80-export-the-audio-is-not-usable)。
+[validation.md](../../tools/oracle/pivo/validation.md#q8_0-export-the-audio-is-not-usable)。
 
 因此：loader 保留该格式可读，CLI 打印 `format=pivo-q8_0-v1` 并警告音频不可用，
 **实际使用请选 F32 导出**。
