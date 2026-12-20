@@ -884,8 +884,6 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device and independent submission count; run alone"]
     fn packed_swiglu_matches_separate_projections_in_one_submission() {
-        let policy = ComputePolicy::Vulkan;
-        let _guard = policy.configure_cli().unwrap();
         let weight = |n_in, n_out, phase: f32| {
             Weight::from_quantized(QuantizedTensor::F32 {
                 data: (0..n_in * n_out)
@@ -897,6 +895,7 @@ mod tests {
         };
         let up = weight(8, 10, 0.09);
         let down = weight(5, 7, 0.17);
+        let policy = ComputePolicy::Cpu;
         let mut executor = LinearExecutor::new(
             policy,
             [&up, &down].map(LinearBinding::weight_only).into(),
@@ -904,7 +903,15 @@ mod tests {
             pool(),
         )
         .unwrap();
-        let context = executor.vulkan_context().unwrap();
+        // Use the test context directly so Lavapipe can exercise the shader
+        // and submission path. Production `ComputePolicy::Vulkan` keeps its
+        // accelerator-only device gate in `configure_cli`.
+        let context = crate::vulkan::leaked_test_context();
+        executor.policy = ComputePolicy::Vulkan;
+        executor.runtime = Some(
+            crate::vulkan::ops::BatchedLinearRuntime::with_output_slots(context, 7, 8, 10, 4, 3)
+                .unwrap(),
+        );
         let ids = [executor.id(0).unwrap(), executor.id(1).unwrap()];
         let bias = (0..10).map(|i| i as f32 * 0.02 - 0.1).collect::<Vec<_>>();
         for (rows, bias) in [(7, Some(bias.as_slice())), (3, None)] {
