@@ -279,6 +279,12 @@ fn try_attention_checked(
             .unwrap()
             .forward(query, key, value, &mut output, spec)
     })();
+    let agrees = |data: &[f32]| match &rows {
+        Some(rows) => {
+            crate::ops::nn::attention_matches_cpu_sampled(query, key, value, data, spec, rows)
+        }
+        None => crate::ops::nn::attention_matches_cpu(query, key, value, data, spec),
+    };
     match result {
         Ok(()) if output.iter().all(|v| v.is_finite()) => {
             // The device has been seen to return the numbers of an earlier
@@ -286,7 +292,7 @@ fn try_attention_checked(
             // kernel before it is used. A retry of the same call usually
             // returns the right numbers, and a retry keeps the bits of a
             // healthy run.
-            if crate::ops::nn::attention_matches_cpu(query, key, value, &output, spec) {
+            if agrees(&output) {
                 return Some(output);
             }
             let mut attempts = 0;
@@ -303,7 +309,7 @@ fn try_attention_checked(
                 if !retry.iter().all(|v| v.is_finite()) {
                     break;
                 }
-                if crate::ops::nn::attention_matches_cpu(query, key, value, &retry, spec) {
+                if agrees(&retry) {
                     return Some(retry);
                 }
             }
