@@ -455,6 +455,38 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 和 64 token 请求，分别记录首段延迟与后续吞吐。单独跟踪调度和屏障数。按[现有数值容差](../../tools/oracle/minicpm5_moe/validation.md#release-alignment-on-q4_k_m)
 对照相同 token 历史的全词表误差，单列已有超差和新增分叉。
 
+### MiniMax-H3 Vulkan 与端到端性能
+
+PR #415 已完成 Q8_0 分块投影、SwiGLU 合并和长序列注意力抽检。组件级真实权重对照通过，
+但最新 kernel 的完整入口性能还没有替换旧版本数据。严格 Vulkan 的长序列 Attention 时间戳约为
+86 ms（1,797 行）到 560 ms（4,059 行），当前 DiT 和视频 VAE 仍会在每个 block 或 tile 之间回到主机编排。
+
+- [ ] **P0 补齐最新 Q8_0 kernel 的 30-step 端到端性能矩阵**。用同一 Q8_0 权重分别重跑
+      CLI 和 HTTP 的 CPU、Auto、严格 Vulkan，记录真实后端、提交数、墙钟、视频潜变量、RGB 和 PCM
+      指标。更新 [`performance.json`](../../tools/oracle/minimax_h3/performance.json) 和
+      [`MINIMAX_H3.md`](MINIMAX_H3.md) 的主表，不能继续沿用旧 kernel 的 30-step 数字。
+- [ ] **P0 补齐 124 帧长视频的最新 kernel 复测**。执行 30-step FL2VA 长轨迹，保留每次更新的
+      潜变量、最终 MP4、逐帧 RGB RMSE、双声道 PCM 误差和音视频封装检查。单独报告累计误差，避免用
+      22 帧短样例代替长视频证据。
+- [ ] **P1 复测 Ref2VA 的真实图片参考路径**。使用最新 kernel 运行 CLI、HTTP、Auto 和严格 Vulkan，
+      覆盖图片预处理、参考条件、DiT、视频 VAE、音频 VAE 以及最终 MP4，补齐新 kernel 对 Ref2VA 的入口证据。
+- [ ] **P0 让 DiT block 的 Q8_0 权重跨调度步驻留**。当前
+      [`transformer.rs`](../../src/models/diffusion/minimax_h3/transformer.rs) 每次调用 `block`
+      都创建新的执行器，30 个调度点会重复设备侧权重准备。设计有上限的 block 级 runtime 或共享
+      权重缓存，先量上传、提交和显存占用，再以完整轨迹误差验收，避免一次性常驻 50 个 block 造成内存压力。
+- [ ] **P0 把 Attention 和逐元素算子接成连续 GPU 图**。当前 QKV 拆分、RMSNorm、RoPE、残差、
+      布局重排和部分回读仍在主机执行。优先复用现有 online attention kernel，让 QKV、归一化、旋转、
+      Attention 输出和残差在同一设备缓冲区中流转，减少逐层提交与主机同步。每次融合都要保留 CPU、
+      Auto、严格 Vulkan 的数值门禁。
+- [ ] **P1 建立 H3 全链路传输与同步时间线**。统一记录权重上传、激活写入、command submit、设备
+      计算、barrier、主机回读、主机算子和视频封装，按 DiT、Attention、视频 VAE、音频 VAE 分段统计。
+      先用时间线确认收益最大的同步点，再决定融合和驻留的顺序。
+- [ ] **P1 为其他权重格式评估同类分块 kernel**。对 F16、BF16、Q4、Q5、Q6 分别测量现有通用
+      路径的权重读取、解量化、提交和回读成本，只为实际受益的形状增加 tiled kernel。每种新增格式
+      需要独立的 CPU、Auto、严格 Vulkan 数值对照，不能把 Q8_0 的收益外推到其他格式。
+- [ ] **P1 减少视频 VAE 空间分块之间的主机编排**。结合 Attention 时间戳和四块解码的逐帧 RMSE，
+      评估重叠区混合、卷积、Attention、SwiGLU 和回读能否在设备上连续执行，优先处理高分辨率长视频。
+
 ### JEV 决策评分 follow-ups
 
 `--jev` 已在 `src/app/jev/single.rs::run_jev_decision` 中按 `general.architecture`
