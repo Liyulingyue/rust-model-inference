@@ -140,6 +140,8 @@ const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_e
 const Q4_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_pairs.spv");
 const Q5_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q5_k_pairs.spv");
 const Q6_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_pairs.spv");
+const Q8_0_WEIGHT_ONLY_TILED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_0_weight_only_tiled.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
@@ -462,6 +464,7 @@ const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
 const Q4_K_PAIRS: usize = PACK_EXPERT_PAIRS + 1;
 const Q5_K_PAIRS: usize = Q4_K_PAIRS + 1;
 const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
+const Q8_0_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -760,6 +763,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_k_pairs",
     "q5_k_pairs",
     "q6_k_pairs",
+    "q8_0_weight_only_tiled",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -997,6 +1001,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q4_K_PAIRS_SHADER,
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
+    Q8_0_WEIGHT_ONLY_TILED_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -2453,6 +2458,10 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    pub(crate) fn enable_tiled_q8_0_weight_only(&mut self) {
+        self.ops.tiled_q8_0_weight_only = true;
+    }
+
     /// The arena this runtime records into.
     pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
         &self.ops
@@ -5269,6 +5278,7 @@ pub(crate) struct Qwen3Ops<'a> {
     weight_only_pipeline: usize,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
+    tiled_q8_0_weight_only: bool,
     paired_k: bool,
     native_activations: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
@@ -5643,6 +5653,7 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_score_reduction: 0,
             paired_k: false,
             native_activations: false,
+            tiled_q8_0_weight_only: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -7640,7 +7651,23 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The transposed kernel reads the transposed layout, so the layout
         // of the binding -- not a global flag -- decides which kernel runs.
-        let pipeline = if weight_only {
+        let pipeline = if weight_only
+            && self.tiled_q8_0_weight_only
+            && tiled_matmul_enabled()
+            && format == GpuWeightFormat::Q8_0
+            && selection.is_none()
+            && token_rows >= 16
+        {
+            // The shader reuses each decoded block across 16 activation rows.
+            let columns = outputs.iter().map(|&(_, width, _)| width).max().unwrap();
+            dispatch = matmul_dispatch(
+                columns.div_ceil(32),
+                token_rows.div_ceil(16),
+                outputs.len(),
+                &self.context.limits,
+            )?;
+            Q8_0_WEIGHT_ONLY_TILED
+        } else if weight_only {
             WEIGHT_ONLY_MATMUL
         } else if bindings.weight_mode.folded_q4() {
             Q4_0_FOLDED_MATMUL
@@ -16144,6 +16171,11 @@ mod tests {
             (Q4_K_PAIRS, "q4_k_pairs", Q4_K_PAIRS_SHADER),
             (Q5_K_PAIRS, "q5_k_pairs", Q5_K_PAIRS_SHADER),
             (Q6_K_PAIRS, "q6_k_pairs", Q6_K_PAIRS_SHADER),
+            (
+                Q8_0_WEIGHT_ONLY_TILED,
+                "q8_0_weight_only_tiled",
+                Q8_0_WEIGHT_ONLY_TILED_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -18700,6 +18732,64 @@ mod tests {
             output.iter().all(|value| (value - 65_535.0).abs() <= 1e-3),
             "{output:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_tiled_q8_0_weight_only_matches_row_kernel() {
+        use super::{synthetic_weight, BatchedLinearRuntime, GpuMatmulMode, GpuWeightFormat};
+        let context = crate::vulkan::leaked_test_context();
+        let n_in = 352;
+        let widths = [65, 33, 11];
+        let weights = widths.map(|width| synthetic_weight(GpuWeightFormat::Q8_0, n_in, width));
+        let spec = GpuWeightFormat::Q8_0.with_mode(GpuMatmulMode::WeightOnly);
+        let projections =
+            std::array::from_fn::<_, 3, _>(|i| (weights[i].as_slice(), spec, n_in, widths[i]));
+        let mut runtime =
+            BatchedLinearRuntime::with_output_slots(context, 33, n_in, 65, 8, 3).unwrap();
+        for rows in [7, 16, 33] {
+            let input: Vec<_> = (0..rows * n_in)
+                .map(|i| ((i * 53 % 197) as f32 - 98.0) / 41.0)
+                .collect();
+            let mut expected = widths.map(|width| vec![f32::NAN; rows * width]);
+            let mut actual = expected.clone();
+            runtime.ops.tiled_q8_0_weight_only = false;
+            runtime
+                .matmul_rows_group(
+                    &projections,
+                    &input,
+                    rows,
+                    &mut expected.each_mut().map(Vec::as_mut_slice),
+                    None,
+                )
+                .unwrap();
+            runtime.enable_tiled_q8_0_weight_only();
+            runtime
+                .matmul_rows_group(
+                    &projections,
+                    &input,
+                    rows,
+                    &mut actual.each_mut().map(Vec::as_mut_slice),
+                    None,
+                )
+                .unwrap();
+            for (actual, expected) in actual.iter().zip(&expected) {
+                let (error, reference) = actual.iter().zip(expected).fold(
+                    (0.0_f64, 0.0_f64),
+                    |(error, reference), (&actual, &expected)| {
+                        let delta = f64::from(actual) - f64::from(expected);
+                        (
+                            error + delta * delta,
+                            reference + f64::from(expected).powi(2),
+                        )
+                    },
+                );
+                assert!(
+                    (error / reference).sqrt() < 1e-5,
+                    "rows={rows}, error={error}"
+                );
+            }
+        }
     }
 
     #[test]

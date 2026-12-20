@@ -197,6 +197,7 @@ impl Step {
             .run(&key, self.temb.len() / 2688)?
             .project(&key, &self.temb)?;
         let mut run = g.run_filtered(&format!("{p}."), self.times.len().min(256), |k| k != key)?;
+        run.enable_tiled_q8_0_weight_only();
         {
             let mut h = rms(&self.x, &g.vectors[&format!("{p}.norm1.weight")], EPS)?;
             modulate(&mut h, &table, &self.ada, 6, 0);

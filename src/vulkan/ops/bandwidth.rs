@@ -241,6 +241,152 @@ fn median_dispatch_us(
     samples[3]
 }
 
+#[test]
+#[ignore = "times resident H3-shaped operators, requires a physical Vulkan device"]
+fn h3_resident_operator_timings() {
+    use super::{
+        synthetic_weight, vk, AttentionRuntime, BatchedLinearRuntime, GpuMatmulMode, TokenCommands,
+    };
+    use crate::ops::nn::AttentionSpec;
+    let context = crate::vulkan::leaked_test_context();
+    let valid_bits = unsafe {
+        context
+            .instance
+            .get_physical_device_queue_family_properties(context._physical_device)
+            [context.queue_family as usize]
+            .timestamp_valid_bits
+    };
+    assert!(valid_bits > 0, "compute queue does not support timestamps");
+    let mask = u64::MAX >> (64 - valid_bits);
+    let query_info = vk::QueryPoolCreateInfo::builder()
+        .query_type(vk::QueryType::TIMESTAMP)
+        .query_count(2);
+    let queries = unsafe { context.device.create_query_pool(&query_info, None) }.unwrap();
+    let measure = |record: &dyn Fn(&TokenCommands<'_>)| {
+        let mut device_ms = [0.0; 6];
+        let mut wall_ms = [0.0; 6];
+        for (device_ms, wall_ms) in device_ms.iter_mut().zip(&mut wall_ms) {
+            let start = std::time::Instant::now();
+            let commands = TokenCommands::begin(context).unwrap();
+            unsafe {
+                context
+                    .device
+                    .cmd_reset_query_pool(commands.command, queries, 0, 2);
+                context.device.cmd_write_timestamp(
+                    commands.command,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    queries,
+                    0,
+                );
+            }
+            record(&commands);
+            unsafe {
+                context.device.cmd_write_timestamp(
+                    commands.command,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    queries,
+                    1,
+                );
+            }
+            commands.submit_and_wait().unwrap();
+            *wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let mut ticks = [0_u64; 2];
+            unsafe {
+                context
+                    .device
+                    .get_query_pool_results(
+                        queries,
+                        0,
+                        2,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                    .unwrap();
+            }
+            *device_ms = (ticks[1].wrapping_sub(ticks[0]) & mask) as f64
+                * f64::from(context.limits.timestamp_period)
+                / 1e6;
+        }
+        device_ms[1..].sort_by(f64::total_cmp);
+        wall_ms[1..].sort_by(f64::total_cmp);
+        (device_ms[3], wall_ms[3])
+    };
+    let rows = 256;
+    let format = GpuWeightFormat::Q8_0.with_mode(GpuMatmulMode::WeightOnly);
+    for (n_in, n_out) in [(2048, 16384), (8192, 2048), (5376, 28672), (14336, 5376)] {
+        let weight = synthetic_weight(GpuWeightFormat::Q8_0, n_in, n_out);
+        let mut runtime = BatchedLinearRuntime::new(context, rows, n_in, n_out, 3).unwrap();
+        let (key, _) = runtime
+            .ensure_weight(&weight, format, n_in, n_out, None)
+            .unwrap();
+        let bindings = runtime.weights[&key].1;
+        let input: Vec<_> = (0..rows * n_in)
+            .map(|i| ((i * 11 % 257) as f32 - 128.0) / 64.0)
+            .collect();
+        runtime.write_input(&input).unwrap();
+        for tiled in [false, true] {
+            runtime.ops.tiled_q8_0_weight_only = tiled;
+            let (device_ms, wall_ms) = measure(&|commands| {
+                runtime
+                    .record_projection(
+                        commands,
+                        bindings,
+                        format,
+                        runtime.layout.input,
+                        runtime.layout.output,
+                        rows,
+                        n_in,
+                        n_out,
+                    )
+                    .unwrap();
+            });
+            println!(
+                "q8_0 {n_in}x{n_out} rows={rows} tiled={tiled} device={device_ms:.3}ms wall={wall_ms:.3}ms"
+            );
+        }
+    }
+    for (tokens, heads, head_dim) in [(1797, 32, 64), (4059, 56, 128)] {
+        let width = heads * head_dim;
+        let elements = tokens * width;
+        let runtime = AttentionRuntime::new(context, (elements, elements)).unwrap();
+        let input: Vec<_> = (0..elements)
+            .map(|i| ((i * 13 % 257) as f32 - 128.0) / 64.0)
+            .collect();
+        for region in [runtime.q, runtime.k, runtime.v] {
+            runtime.ops.write_f32(region, &input).unwrap();
+        }
+        let spec = AttentionSpec {
+            query_tokens: tokens,
+            key_tokens: tokens,
+            query_heads: heads,
+            key_value_heads: heads,
+            head_dim,
+            causal: false,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        let (device_ms, wall_ms) = measure(&|commands| {
+            runtime
+                .ops
+                .record_online_attention(
+                    commands,
+                    runtime.q,
+                    runtime.k,
+                    runtime.v,
+                    runtime.output,
+                    spec,
+                    0,
+                    0,
+                    width,
+                    false,
+                    false,
+                )
+                .unwrap();
+        });
+        println!("attention tokens={tokens} heads={heads} head_dim={head_dim} device={device_ms:.3}ms wall={wall_ms:.3}ms");
+    }
+    unsafe { context.device.destroy_query_pool(queries, None) };
+}
+
 /// Compare the same resident expert matrices with the ordinary, packed
 /// and grouped recorders. Timing is diagnostic, never a correctness gate.
 #[test]

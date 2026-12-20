@@ -49,6 +49,7 @@ shader_names=(
     q4_k_pairs
     q5_k_pairs
     q6_k_pairs
+    q8_0_weight_only_tiled
     sigmoid_moe_route
     nemotron_moe_route
     nemotron_moe_reduce

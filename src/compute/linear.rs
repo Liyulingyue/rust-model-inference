@@ -292,6 +292,13 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         self
     }
 
+    pub(crate) fn enable_tiled_q8_0_weight_only(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Some(runtime) = &mut self.runtime {
+            runtime.enable_tiled_q8_0_weight_only();
+        }
+    }
+
     pub(crate) fn id(&self, index: usize) -> Result<LinearId, ComputeError> {
         if index >= self.bindings.len() {
             return Err(invalid("linear binding index out of range"));

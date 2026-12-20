@@ -2493,5 +2493,68 @@
         "passed": true
       }
     }
+  },
+  "vulkan_optimization_q8_0_tiled": {
+    "host": "Apple M3 Max / 64 GiB / arm64 Darwin 27.3.0",
+    "build": "release-fast / vulkan / 8 threads / resident weights",
+    "revision": "candidate after 2094705a8",
+    "operator_timestamp_ms": [
+      {
+        "shape": "2048x16384",
+        "rows": 256,
+        "row_kernel": 137.391,
+        "tiled_kernel": 7.78
+      },
+      {
+        "shape": "8192x2048",
+        "rows": 256,
+        "row_kernel": 64.147,
+        "tiled_kernel": 5.786
+      },
+      {
+        "shape": "5376x28672",
+        "rows": 256,
+        "row_kernel": 595.863,
+        "tiled_kernel": 35.755
+      },
+      {
+        "shape": "14336x5376",
+        "rows": 256,
+        "row_kernel": 289.137,
+        "tiled_kernel": 22.231
+      }
+    ],
+    "attention_timestamp_ms": [
+      {
+        "tokens": 1797,
+        "heads": 32,
+        "head_dim": 64,
+        "device": 86.433
+      },
+      {
+        "tokens": 4059,
+        "heads": 56,
+        "head_dim": 128,
+        "device": 560.062
+      }
+    ],
+    "dit_prefix": {
+      "shape": "384x256 / 124 frames / first 2 blocks",
+      "row_kernel_s": 62.349723875,
+      "tiled_kernel_s": 12.926063166,
+      "speedup": 4.824,
+      "tiled_block_0_relative_rmse": 2.4232013168571216e-06,
+      "tiled_block_1_relative_rmse": 1.25967524211699e-06
+    },
+    "video_vae": {
+      "shape": "288x288 / 22 frames / 4 tiles",
+      "baseline_s": 327.903952333,
+      "tiled_s": 49.837600667,
+      "speedup": 6.578,
+      "relative_rmse": 0.002512124244992401,
+      "worst_frame_rmse": 0.001115293155219785,
+      "passed": true
+    },
+    "note": "Timestamp measurements use resident weights and exclude first upload. Full VAE test time includes encode and decode."
   }
 }

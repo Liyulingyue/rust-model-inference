@@ -465,6 +465,15 @@ pub(super) struct Run<'g, 'a> {
     executor: LinearExecutor<'g, 'a>,
 }
 impl Run<'_, '_> {
+    pub fn enable_tiled_q8_0_weight_only(&mut self) {
+        // The real-weight probes can compare both kernels in the same build.
+        #[cfg(test)]
+        if std::env::var_os("H3_TEST_Q8_0_ROW_KERNEL").is_some() {
+            return;
+        }
+        self.executor.enable_tiled_q8_0_weight_only();
+    }
+
     pub fn rows(&self) -> usize {
         self.executor.max_rows()
     }

@@ -179,6 +179,7 @@ pub(super) fn decode(g: &Graph, latents: &[f32], grid: Grid) -> Result<Frames, S
     let mut run = g.run_filtered("video.", 256, |name| {
         name.starts_with("video.decoder.") || name == "video.post_quant_conv"
     })?;
+    run.enable_tiled_q8_0_weight_only();
     let pixels = Grid {
         t: 28,
         h: grid.h * 16,
