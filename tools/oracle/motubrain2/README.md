@@ -6,21 +6,28 @@ is licensed CC BY-NC-SA 4.0. The conversion and tests use files you acquire loca
 
 ## Prepare the release and the reference
 
-Run these commands from the repository root in the repository's Python environment.
+Run these commands from the repository root in the repository's Python
+environment. Set `MODEL_ROOT` to your model library before starting. The
+checkpoint, full GGUF exports and test models stay together under that
+root. Requests, reference outputs and timing logs go under `target/`.
+If the library is on a removable volume, check that it is mounted before
+running the download or export. The converter writes its temporary output
+next to the destination and refuses to overwrite an existing GGUF.
 
 ```bash
-MODEL=models/Motubrain2.0-Base
+MODEL="${MODEL_ROOT:-models}/Motubrain2.0-Base"
 P=target/motubrain2-contract
 REVISION=1ba260c7f8cf68327731e12194e19a5566320668
-mkdir -p "$MODEL" "$P"
+mkdir -p "$MODEL/fixtures" "$P"
 # ModelScope's file API accepts commit SHAs, including releases without tags.
 for file in config.json sampling.json model.safetensors astribot_s1_profile.json \
   astribot_s1_action_stats.json LICENSE; do
+  if [ -s "$MODEL/$file" ]; then continue; fi
   curl --fail --silent --show-error --location --get \
     --data-urlencode "Revision=$REVISION" --data-urlencode "FilePath=$file" \
     https://www.modelscope.cn/api/v1/models/GensPI/Motubrain2.0-Base/repo \
-    --output "$MODEL/$file.partial" || break
-  mv "$MODEL/$file.partial" "$MODEL/$file" || break
+    --output "$MODEL/$file.partial" || exit 1
+  mv "$MODEL/$file.partial" "$MODEL/$file" || exit 1
 done
 
 git clone https://github.com/shengshu-ai/Motubrain-2.0.git "$P/official"
@@ -96,10 +103,14 @@ the offline bridge. Generate the small fixture with the seeded official graph
 and the converter's library function.
 
 ```bash
-.venv/bin/python -m tools.oracle.motubrain2.compare tiny "$P/tiny" --official "$P/official"
+TINY="$MODEL/fixtures/tiny"
+.venv/bin/python -m tools.oracle.motubrain2.compare tiny "$TINY" --official "$P/official"
+# The tests locate this model through a link in the test output directory.
+if [ ! -e "$P/tiny" ]; then ln -s "$(cd "$TINY" && pwd -P)" "$P/tiny"; fi
+test "$P/tiny" -ef "$TINY" || exit 1
 .venv/bin/python -m tools.oracle.motubrain2.compare input \
   "$P/tiny/config.json" "$P/tiny-request.json" --steps 3
-.venv/bin/python - "$P/tiny" <<'PY'
+.venv/bin/python - "$TINY" <<'PY'
 from pathlib import Path
 import sys
 from tools.converter.motubrain2.convert import FILE_TYPES, sha256, write_bundle
@@ -114,9 +125,9 @@ for fmt in FILE_TYPES:
 PY
 for format in f32 f16 bf16 q8_0 q4_0 q4_1 q4_k q5_k q6_k native; do
   case "$format" in
-    f32|f16|bf16) weights="$P/tiny/$format.gguf"; gate=$format ;;
-    native) weights="$P/tiny"; gate=bf16 ;;
-    *) weights="$P/tiny/$format.gguf"; gate=quant ;;
+    f32|f16|bf16) weights="$TINY/$format.gguf"; gate=$format ;;
+    native) weights="$TINY"; gate=bf16 ;;
+    *) weights="$TINY/$format.gguf"; gate=quant ;;
   esac
   .venv/bin/python -m tools.oracle.motubrain2.compare reference \
     "$weights" "$P/tiny-request.json" "$P/tiny-ref-$format.json" \
@@ -132,6 +143,19 @@ done
 
 ## Cache, batching and precision checks
 
+Exercise heap sizing separately from hardware allocation. These tests use
+synthetic budget values, including 48 and 96 GiB of available space. They
+also exercise a budget drop below live usage and a smaller activation arena.
+
+```bash
+CARGO_PROFILE_RELEASE_FAST_LTO=off cargo test --locked --profile release-fast \
+  --features vulkan,parity-trace --lib -- \
+  cache_budget_reserves_only_the_streaming_overflow \
+  cache_shrinks_even_when_other_allocations_exceed_free_memory \
+  activation_plan_shrinks_scratch_then_drops_optional_tables \
+  stage_batches_stop_at_unknown_expensive_or_long_recordings
+```
+
 Run the optional device tests after creating the tiny bundle and all references
 above. The tests change the conditioning on a warm server, resize the arena,
 enable per-block traces and exercise both uniform and shifted Euler updates.
@@ -144,6 +168,9 @@ CARGO_PROFILE_RELEASE_FAST_LTO=off cargo test --locked --profile release-fast \
   tiled_q4_0_weight_only_handles_grouped_and_partial_tiles \
   two_device_projections_share_a_fence_and_recycle_full_descriptors \
   streaming_rewrites_mapped_buffers_and_batches_device_copies \
+  parallel_bf16_projections_cover_uneven_groups_and_tails \
+  text_projection_vulkan_preserves_cancellation \
+  text_encoder_vulkan_matches_cpu_softcap \
   tiled_q4_0_projection_cost
 ```
 
@@ -154,7 +181,7 @@ The reference must use this same slice. The production loader has no layer
 selection option.
 
 ```bash
-SLICE="$P/blocks-0-23"
+SLICE="$MODEL/fixtures/blocks-0-23"
 .venv/bin/python -m tools.oracle.motubrain2.compare layers \
   "$MODEL" "$P/base-request.json" "$SLICE" 0 23
 .venv/bin/python -m tools.oracle.motubrain2.compare reference \
@@ -202,6 +229,61 @@ done
 
 Inspect the server's two sets of counters separately. The output-only scoring
 commands validate predictions and cannot infer the backend from the JSON.
+
+For a 30-step cache test on the same layers, export a Q4_0 test file and
+remove the two-step override. The release converter CLI requires the intact
+checkpoint, so use its tensor writer only for this isolated fixture.
+
+```bash
+LAYER_GGUF="$MODEL/fixtures/split-0-23-Q4_0.gguf"
+.venv/bin/python - "$SLICE" "$P" "$LAYER_GGUF" <<'PY'
+from pathlib import Path
+import sys
+from tools.converter.motubrain2.convert import sha256, write_bundle
+from tools.oracle.motubrain2.compare import read, write
+part, out, target = map(Path, sys.argv[1:])
+sample = read(part / "request.json")
+assert sample.pop("steps") == 2
+weights = part / "model.safetensors"
+assert not target.exists() and not (out / "layers-default.json").exists()
+write_bundle(weights, target, "q4_0", (part / "config.json").read_text(),
+             (part / "sampling.json").read_text(), sha256(weights))
+write(out / "layers-default.json", sample)
+PY
+.venv/bin/python -m tools.oracle.motubrain2.compare reference \
+  "$LAYER_GGUF" "$P/layers-default.json" "$P/layers-default-ref.json" \
+  --official "$P/official" --threads 4
+for limit in default 512 0; do
+  (
+    unset RMI_MOTUBRAIN_CACHE_MIB
+    if [ "$limit" != default ]; then export RMI_MOTUBRAIN_CACHE_MIB="$limit"; fi
+    .venv/bin/python tools/oracle/motubrain2/smoke.py \
+      "$LAYER_GGUF" "$P/layers-default.json" "$P/layers-default-$limit" \
+      --compute vulkan --threads 4 --reference "$P/layers-default-ref.json" --gate quant
+  )
+done
+```
+
+To measure steady-state HTTP time, start a fresh server with
+`--model "$LAYER_GGUF"` for each limit. Use `--compute vulkan`
+with the limit set on the server, then run a fourth server with
+`--compute cpu`. For each server set `LABEL` to `vulkan-default`,
+`vulkan-512`, `vulkan-0` or `cpu` as appropriate and run the following
+loop. Use the median of requests 1 through 5. Request 0 warms up
+the weight cache. Check the server log for each request's graph counts.
+
+```bash
+LABEL=vulkan-default
+for run in 0 1 2 3 4 5; do
+  curl --fail --silent --show-error -H 'Content-Type: application/json' \
+    --data-binary "@$P/layers-default.json" -o "$P/$LABEL-$run.json" \
+    -w '%{time_total}\n' http://127.0.0.1:8091/v1/world/actions
+  .venv/bin/python tools/oracle/motubrain2/smoke.py \
+    "$LAYER_GGUF" "$P/layers-default.json" "$P/$LABEL-$run" \
+    --compute "${LABEL%%-*}" --skip-cli --http-output "$P/$LABEL-$run.json" \
+    --reference "$P/layers-default-ref.json" --gate quant
+done
+```
 
 On a host sharing memory with other tasks, the full 24-block measurements
 can use `RMI_MOTUBRAIN_CACHE_MIB=512` in front of each smoke command.
@@ -291,9 +373,14 @@ PY
 .venv/bin/python -m tools.oracle.motubrain2.compare reference \
   "$GGUF" "$P/default-request.json" "$P/default-reference.json" \
   --official "$P/official" --threads 4
-.venv/bin/python tools/oracle/motubrain2/smoke.py \
-  "$GGUF" "$P/default-request.json" "$P/default-vulkan" \
-  --reference "$P/default-reference.json" --gate quant --compute vulkan --threads 4 --timeout 28800
+for policy in vulkan auto cpu; do
+  threads=4
+  if [ "$policy" = cpu ]; then threads="${CPU_THREADS:-4}"; fi
+  RMI_MOTUBRAIN_CACHE_MIB=512 .venv/bin/python tools/oracle/motubrain2/smoke.py \
+    "$GGUF" "$P/default-request.json" "$P/default-$policy" \
+    --reference "$P/default-reference.json" --gate quant --compute "$policy" \
+    --threads "$threads" --timeout 43200
+done
 ```
 
 ## Native cameras, action decoding and pixels
@@ -316,11 +403,13 @@ tokenizer = AutoTokenizer.from_pretrained(json.loads(Path('components.json').rea
 ids = tokenizer(text, truncation=True, max_length=4096)['input_ids']
 (root / 'text-token-ids.json').write_text(json.dumps(ids))
 PY
-.venv/bin/python tools/oracle/motubrain2/native_observation.py smoke \
-  "$GGUF" components.json "$P/observation/observation.json" \
-  "$P/observation-request.json" "$P/observation-reference.json" "$P/native-auto" \
-  --official "$P/official" --token-ids "$P/text-token-ids.json" --compute auto \
-  --gate quant --threads 4 --timeout 7200 --decode-video
+for policy in auto cpu; do
+  RMI_MOTUBRAIN_CACHE_MIB=512 .venv/bin/python tools/oracle/motubrain2/native_observation.py smoke \
+    "$GGUF" components.json "$P/observation/observation.json" \
+    "$P/observation-request.json" "$P/observation-reference.json" "$P/native-$policy" \
+    --official "$P/official" --token-ids "$P/text-token-ids.json" --compute "$policy" \
+    --gate quant --threads 4 --timeout 28800 --decode-video
+done
 ```
 
 The driver embeds the three PNGs and the saved noise arrays. It checks HTTP
@@ -337,3 +426,37 @@ To regrade saved outputs, select a new output directory and add
 `--reuse-dir "$P/native-auto"`. The driver checks the saved request SHA256.
 To prepare only the raw payload for the server, use
 `native_observation.py input OBSERVATION ENCODED OUTPUT --decode-video`.
+
+## Text feature check
+
+The encoded fixture and tokenizer output above also isolate T5Gemma from
+the WAM. Extract the released prompt's F32 features and run the Rust
+encoder separately. Use the same local encoder directory as in the manifest.
+
+```bash
+.venv/bin/python - "$P" <<'PY'
+import json, sys, torch
+from pathlib import Path
+from safetensors.torch import save_file
+root = Path(sys.argv[1])
+inputs = json.loads((root / 'observation-request.json').read_bytes())
+save_file({'text': torch.tensor(inputs['text'], dtype=torch.float32),
+           'text_valid': torch.tensor(inputs['text_valid'], dtype=torch.bool)},
+          root / 'text-reference.safetensors')
+PY
+.venv/bin/python tools/oracle/motubrain2/test_text.py \
+  --sampling "$MODEL/sampling.json" --token-ids "$P/text-token-ids.json" \
+  --reference "$P/text-reference.safetensors" --output "$P/text-fixture"
+export RMI_T5GEMMA_MODEL="$(.venv/bin/python -c 'import json; print(json.load(open("components.json"))["text_encoder"])')"
+export RMI_T5GEMMA_FIXTURE="$P/text-fixture" RMI_T5GEMMA_THREADS=4
+for policy in cpu auto vulkan; do
+  RMI_COMPUTE_TRACE=1 RMI_T5GEMMA_COMPUTE="$policy" CARGO_PROFILE_RELEASE_FAST_LTO=off \
+    cargo test --locked --profile release-fast --features vulkan,parity-trace --lib -- \
+    --ignored --test-threads=1 --nocapture text_encoder_released_checkpoint_matches_official_features
+done
+```
+
+Check all 154 token IDs. Over the 154 × 3,584 features, the maximum absolute
+error must be below 0.003 and relative RMSE below 0.0005. The Vulkan tree
+reduction uses 32 lanes per output. It is independent of the CPU's SIMD width.
+The short cancellation test also compares against a wider sum with tolerances.

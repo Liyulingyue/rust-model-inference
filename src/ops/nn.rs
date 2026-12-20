@@ -1527,6 +1527,8 @@ pub fn attention_online_with_bias(
     Ok(output)
 }
 
+mod conv3d_rows;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Conv3dSpec {
     pub stride: [usize; 3],
@@ -1887,6 +1889,18 @@ fn conv3d_cpu(
     spec: Conv3dSpec,
 ) {
     if let Some(()) = conv3d_pointwise(
+        pool,
+        input,
+        weight,
+        bias,
+        output,
+        input_shape,
+        weight_shape,
+        spec,
+    ) {
+        return;
+    }
+    if let Some(()) = conv3d_rows::run(
         pool,
         input,
         weight,

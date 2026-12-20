@@ -10,7 +10,9 @@ three cameras. An observation needs a local component manifest.
 cargo build --locked --profile release-fast --features vulkan \
   --bin rust-model-inference --bin rust-model-server
 
-MODEL=models/Motubrain2.0-Base  # Or a motubrain2 GGUF
+MODEL="${MODEL_ROOT:-models}/Motubrain2.0-Base"
+# To use a converted file instead, set the path before starting either binary.
+# MODEL="$MODEL/gguf/Motubrain2.0-Base-q4_0.gguf"
 target/release-fast/rust-model-inference \
   --model "$MODEL" --compute cpu --threads 4 \
   --world-action-request request.json > prediction.json
@@ -80,7 +82,7 @@ obs["decode_video"] = True
 print(json.dumps({"observation": obs, "steps": 1, "seed": 42}))
 PY
 
-MODEL=models/Motubrain2.0-Base/gguf/Motubrain2.0-Base-q4_0.gguf
+MODEL="${MODEL_ROOT:-models}/Motubrain2.0-Base/gguf/Motubrain2.0-Base-q4_0.gguf"
 target/release-fast/rust-model-inference --model "$MODEL" --compute auto \
   --world-action-components components.json --world-action-request raw.json > raw-output.json
 
@@ -117,11 +119,13 @@ Python bridge, asset hashes, a synthetic observation and parity commands.
   BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K or Q6_K storage.
 - F16 and block-quantized projections use the shared weight-only operators
   and keep activations in F32. BF16 rounds activations at the model's graph
-  boundaries. For BF16 projections below 16,384 output elements, strict
-  Vulkan uses the device dot reduction on hosts with NEON or AVX2/FMA.
-  For these projections the choice is made before splitting the input into
-  tiles or combining several timesteps. BF16 WAM attention retains sequential
-  F32 normalization for heads up to 128 channels.
+  boundaries. WAM uses the shared Vulkan projections and online attention.
+  The CPU and GPU may sum terms in different orders. Validation compares
+  generated video and valid actions to the official outputs using the
+  tolerances for each storage format.
+- T5Gemma keeps F32 activations with BF16 weights. Its Vulkan projections
+  reduce partial sums across 32 lanes independently of the host instruction
+  set. Its tests compare features numerically and token IDs exactly.
 - Q4_0 keeps F32 activations. The CPU uses direct register decoding for one
   to eight rows and reuses panels for larger batches on NEON and AVX2/FMA.
   It widens each 32-element partial sum to F64 before combining blocks.
@@ -134,6 +138,8 @@ With a compatible Vulkan device, Auto and strict Vulkan use the same WAM
 graph. It uploads the conditioning, masks, initial F32 state and RoPE
 coefficients once per request. Projections, attention, RMSNorm, RoPE,
 SiLU, residuals, gates and Euler steps operate in a shared device arena.
+The fused projection postprocessing uses native GPU exponentials, reciprocal
+square roots and division. RoPE uses the same vector rotation on all hosts.
 Only the final state is read back, except when a parity trace requests
 intermediate outputs. Time projections, modulation and geometry K/V can
 be reused within a request. They are recomputed for the next request.
@@ -167,8 +173,10 @@ for the largest projection (340 MiB in F32 or 170 MiB in BF16/F16) and
 the shared online attention kernel. Tiled attention can require up to
 400 MiB at the Base row limits. The runtime reports the required and
 available capacity when a request exceeds that limit. Auto also permits
-CPU fallback. The [performance record](../../tools/oracle/motubrain2/performance.json)
-separates short tests from the full observation replay.
+CPU fallback. See the [device measurements](../../tools/oracle/motubrain2/device-graph.md)
+for separate layer, full model, CPU and device results. The
+[earlier performance record](../../tools/oracle/motubrain2/performance.json)
+records input fixtures and timings from the previous tiled executor.
 
 The three-camera fixture is synthetic and uses the published robot profile.
 Q4_0 passed the default 30-step replay with encoded inputs on strict Vulkan
