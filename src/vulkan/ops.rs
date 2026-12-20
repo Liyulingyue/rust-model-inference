@@ -3,6 +3,7 @@ mod bandwidth;
 mod cached_attention;
 mod expert_window;
 mod external_kv;
+pub(crate) mod linear_graph;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
@@ -1151,6 +1152,16 @@ impl From<GpuWeightFormat> for GpuMatmulSpec {
 }
 
 impl GpuMatmulSpec {
+    fn transpose_element_bytes(self, n_in: usize) -> Option<usize> {
+        if self.mode != GpuMatmulMode::Prepared || !n_in.is_multiple_of(2) {
+            return None;
+        }
+        match self.format {
+            GpuWeightFormat::BF16 => Some(2),
+            GpuWeightFormat::F32 => Some(4),
+            _ => None,
+        }
+    }
     pub(crate) fn prepared(weight: &crate::ops::kernel::Weight<'_>) -> Result<Self, VulkanError> {
         let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
         Ok(format.with_mode(if weight.kernel.keeps_f32_activation() {
@@ -2456,6 +2467,76 @@ impl BatchedLinearRuntime {
     /// The arena this runtime records into.
     pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
         &self.ops
+    }
+
+    pub(crate) fn prefer_tiled_q4_0_weight_only(&mut self) {}
+
+    fn from_ops(
+        ops: Qwen3Ops<'static>,
+        layout: BatchedLinearLayout,
+        descriptor_capacity: usize,
+    ) -> Self {
+        Self {
+            ops: std::mem::ManuallyDrop::new(ops),
+            layout,
+            weights: HashMap::new(),
+            grouped_weights: HashMap::new(),
+            weight_capacity: descriptor_capacity.saturating_sub(1),
+            transpose_scratch: Vec::new(),
+            staging: None,
+            #[cfg(test)]
+            begin_commands: TokenCommands::begin,
+        }
+    }
+
+    fn weight_slot(
+        &mut self,
+        bytes: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(WeightCacheKey, GpuWeightLayout, Option<GpuBuffer>), VulkanError> {
+        let layout = spec.device_layout(self.ops.context);
+        let key = (
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            n_in,
+            n_out,
+            layout == GpuWeightLayout::Transposed,
+        );
+        if let Some((buffer, bindings)) = self.weights.get(&key) {
+            if bindings.weight_format(1)? != spec.format || bindings.weight_mode != spec.mode {
+                return Err(VulkanError::UnsupportedShape(
+                    "cached weight mode changed".into(),
+                ));
+            }
+            return Ok((key, layout, Some(*buffer)));
+        }
+        self.reserve_descriptor()?;
+        Ok((key, layout, None))
+    }
+
+    fn install_weight(
+        &mut self,
+        key: WeightCacheKey,
+        buffer: GpuBuffer,
+        spec: GpuMatmulSpec,
+        layout: GpuWeightLayout,
+    ) -> Result<(), VulkanError> {
+        let bindings = match self.ops.bind_weight_buffers_mode_layout(
+            &[buffer],
+            &[spec.format],
+            spec.mode,
+            layout,
+        ) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                unsafe { self.ops.context.destroy_buffer(&buffer) };
+                return Err(error);
+            }
+        };
+        self.weights.insert(key, (buffer, bindings));
+        Ok(())
     }
 
     pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
@@ -4699,6 +4780,18 @@ impl AttentionRuntime {
             self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn forward_noncausal_tiled_with_math(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        _math: crate::ops::nn::AttentionMath,
+    ) -> Result<(), VulkanError> {
+        self.forward_noncausal_tiled(q, k, v, output, spec)
     }
 
     /// Full attention when `window == 0`. Otherwise query `p` only sees keys in

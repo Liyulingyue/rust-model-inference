@@ -33,6 +33,8 @@ pub(crate) mod matmul_q4k;
 #[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
+mod memory_budget;
+#[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
 pub(crate) mod ops;

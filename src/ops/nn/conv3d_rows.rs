@@ -22,7 +22,7 @@ pub(super) fn run(
         || spec.stride != [1; 3]
         || spec.dilation != [1; 3]
         || spec.padding != [0, 1, 1]
-        || width < 8
+        || width < 2
         || crate::ops::scalar_mode()
     {
         return None;
@@ -135,6 +135,7 @@ mod tests {
         for threads in [1, 4] {
             let pool = ComputePool::new(threads);
             compare(&pool, [2, 3, 1, 8], 1, true);
+            compare(&pool, [4, 3, 2, 2], 3, true);
             compare(&pool, [5, 6, 3, 13], 7, false);
             compare(&pool, [3, 5, 18, 25], 5, true);
         }

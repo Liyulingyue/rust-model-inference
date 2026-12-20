@@ -72,6 +72,15 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearExecutor<'model, 'weights> {
+    pub(crate) fn new_with_prepared_lowbit_device(
+        policy: ComputePolicy,
+        bindings: Vec<LinearBinding<'model, 'weights>>,
+        max_rows: usize,
+        pool: Arc<ComputePool>,
+    ) -> Result<Self, ComputeError> {
+        Self::new(policy, bindings, max_rows, pool)
+    }
+
     pub(crate) fn policy(&self) -> ComputePolicy {
         self.policy
     }
