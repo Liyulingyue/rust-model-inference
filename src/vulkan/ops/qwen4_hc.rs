@@ -494,7 +494,15 @@ impl HcLayerRuntime {
             };
             built.push(MixerWeights {
                 norm,
-                down: Projection::new(&mut runtime, mixer.down, rows)?,
+                // The low-rank projection reads the activation the mixer
+                // quantized, so it runs in the pre-quantized mode and skips
+                // a quantization that would produce the same bytes.
+                down: Projection::with_mode(
+                    &mut runtime,
+                    mixer.down,
+                    rows,
+                    GpuMatmulMode::PreQuantized,
+                )?,
                 up: Projection::new(&mut runtime, mixer.up, rows)?,
                 inject,
             });
@@ -594,8 +602,21 @@ impl HcLayerRuntime {
                 .unwrap();
             }
         }));
-        // The low-rank projection: [streams * width] -> [rank].
+        // The low-rank projection: [streams * width] -> [rank]. The
+        // projection reads the activation the mixer quantized, so the
+        // quantization is part of the stage.
         out.push(time("down", &mut |commands| {
+            op.record_q8_quantization(
+                commands,
+                self.normalized,
+                rt.layout.q8,
+                rt.layout.scales,
+                rt.layout.sums,
+                hc_width,
+                rows,
+                hc_width,
+            )
+            .unwrap();
             rt.record_projection(
                 commands,
                 weights.down.bindings,
@@ -960,23 +981,75 @@ impl HcLayerRuntime {
         let op = &rt.ops;
         let weights = &self.mixers[mixer];
         let hc_width = self.streams * self.width;
+        // The four streams are disjoint regions, so their normalisations do
+        // not wait for each other: only the last one carries the barrier
+        // the projection below needs.
+        let last = weights.norm.len().saturating_sub(1);
         for (stream, &bindings) in weights.norm.iter().enumerate() {
             let off = f32_bytes(stream * self.width)?;
             let suffix = |region: ArenaRegion| ArenaRegion {
                 offset: region.offset + off,
                 size: region.size - off,
             };
-            op.record_rms_norm_rows(
+            if stream == last {
+                op.record_rms_norm_rows(
+                    commands,
+                    bindings,
+                    suffix(rt.layout.input),
+                    suffix(self.normalized),
+                    self.width,
+                    self.eps,
+                    rows,
+                    hc_width,
+                    hc_width,
+                )?;
+            } else {
+                op.record_rms_norm_rows_deferred(
+                    commands,
+                    bindings,
+                    suffix(rt.layout.input),
+                    suffix(self.normalized),
+                    self.width,
+                    self.eps,
+                    rows,
+                    hc_width,
+                    hc_width,
+                )?;
+            }
+        }
+        // The low-rank projection and the injection projection read the same
+        // activation, so the activation is quantized once and both read
+        // those bytes. The injection's dispatch is recorded first and does
+        // not close with a barrier: the low-rank dispatch that follows
+        // reads the same bytes and writes another region, so the two run
+        // next to each other instead of one after the other.
+        //
+        // The split kernel quantizes the activation itself, so there the
+        // low-rank projection has to come first.
+        let overlap = self.split_k.is_none();
+        if overlap {
+            op.record_q8_quantization(
                 commands,
-                bindings,
-                suffix(rt.layout.input),
-                suffix(self.normalized),
-                self.width,
-                self.eps,
+                self.normalized,
+                rt.layout.q8,
+                rt.layout.scales,
+                rt.layout.sums,
+                hc_width,
                 rows,
                 hc_width,
-                hc_width,
             )?;
+            if let Some(inject) = &weights.inject {
+                rt.record_projection_deferred(
+                    commands,
+                    inject.bindings,
+                    inject.spec,
+                    self.normalized,
+                    self.inject_out,
+                    rows,
+                    inject.input_width,
+                    inject.output_width,
+                )?;
+            }
         }
         self.record_projection(commands, &weights.down, self.normalized, self.low, rows)?;
         let words = |region, n| op.f32_word(region, n, "Qwen4 HC elementwise region");
@@ -999,21 +1072,24 @@ impl HcLayerRuntime {
             ],
             [as_u32(n_low.div_ceil(64), "Qwen4 HC SiLU dispatch")?, 1, 1],
         )?;
-        // The injection projection reads the same activation as the low-rank
-        // projection, so it runs on the Q8_0 bytes that projection already
-        // quantized, before the gate projection quantizes its own input over
-        // the shared activation region.
-        if let Some(inject) = &weights.inject {
-            rt.record_projection(
-                commands,
-                inject.bindings,
-                inject.spec,
-                self.normalized,
-                self.inject_out,
-                rows,
-                inject.input_width,
-                inject.output_width,
-            )?;
+        // The split kernel quantizes the activation itself, so there the
+        // injection projection comes after the low-rank projection: it
+        // reads the bytes that projection quantized, before the gate
+        // projection quantizes its own input over the shared activation
+        // region.
+        if !overlap {
+            if let Some(inject) = &weights.inject {
+                rt.record_projection(
+                    commands,
+                    inject.bindings,
+                    inject.spec,
+                    self.normalized,
+                    self.inject_out,
+                    rows,
+                    inject.input_width,
+                    inject.output_width,
+                )?;
+            }
         }
         self.record_projection(commands, &weights.up, self.low, self.gate, rows)?;
         let hidden = rows * self.width;
@@ -1323,11 +1399,21 @@ mod tests {
 
     /// The in-layer mixer has to agree with the host: the mixed rows, the
     /// injection weights and the fold of the block output.
+    ///
+    /// One row and several rows take different kernels -- a single row
+    /// reads the quantized activation with the per-row matmul, several
+    /// rows share the weight with the tiled one -- so both are checked.
     #[test]
     #[ignore = "requires actual Vulkan hardware"]
     fn qwen4_hc_layer_mix_and_combine_match_the_host() {
+        for rows in [1usize, 3] {
+            layer_mix_matches_the_host(rows);
+        }
+    }
+
+    fn layer_mix_matches_the_host(rows: usize) {
         let context = context();
-        let (rows, streams, width, rank) = (3, 4, 64, 32);
+        let (streams, width, rank) = (4, 64, 32);
         let hw = streams * width;
         let gamma: Vec<_> = (0..hw).map(|i| 0.7 + (i % 17) as f32 * 0.033).collect();
         let d = q8_fixture(hw, rank, 0);

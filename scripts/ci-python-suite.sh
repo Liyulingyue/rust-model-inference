@@ -77,6 +77,7 @@ tools/converter/mage_flow/test_convert_mage_flow.py
 tools/converter/mage_flow/test_convert_qwen3vl_vision.py
 tools/converter/mage_vl/test_convert_mage_vl.py
 tools/converter/ming_image/test_convert_ming_image.py
+tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
 tools/converter/neohorse/test_convert_neohorse.py
@@ -144,6 +145,7 @@ tools/oracle/laya
 tools/oracle/lfm3
 tools/oracle/mage_vl
 tools/oracle/ming_image
+tools/oracle/minicpm5_moe
 tools/oracle/nemotron_reuse
 tools/oracle/physbrain
 tools/oracle/pjit

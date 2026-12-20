@@ -98,12 +98,14 @@ impl ComputePolicy {
         matches!(
             arch,
             "llama"
+                | "nanbeige"
                 | "qwen3"
                 | "qwen35"
                 | "qwen35moe"
                 | "dory"
                 | "nemotron_h"
                 | "nemotron_h_moe"
+                | "minicpm5_moe"
                 | "sensenova_loop"
                 | "arktts"
                 | "arktts_codec"
@@ -171,6 +173,24 @@ impl ComputePolicy {
             Self::Cpu
         } else {
             self
+        }
+    }
+
+    /// Whether a shape of `outputs` elements is worth a device dispatch
+    /// under this policy.
+    ///
+    /// The automatic policy judges by size: a shape too small to cover the
+    /// submission stays on the host. The strict policy asks for the device,
+    /// so it has no threshold -- how big a shape has to be is the automatic
+    /// policy's judgement, not the strict one's. That is the difference the
+    /// two policies are for: `--compute vulkan` puts everything that is wired
+    /// on the device, `--compute auto` splits the work by shape.
+    #[cfg(feature = "vulkan")]
+    pub fn shape_pays_for_dispatch(self, outputs: usize) -> bool {
+        match self {
+            Self::Cpu => false,
+            Self::Auto => outputs >= crate::ops::kernel::vulkan::min_gpu_matmul_outputs(),
+            Self::Vulkan => true,
         }
     }
 
@@ -328,6 +348,7 @@ mod tests {
             "qwen35moe",
             "dory",
             "nemotron_h_moe",
+            "minicpm5_moe",
             "arktts",
             "arktts_codec",
             "aion_instruct",

@@ -74,7 +74,8 @@ pub unsafe fn matmul_f16_vs_q8_avx2(
             col += 8;
         }
 
-        // Scalar tail for the leftover columns.
+        // Reduce first so each remaining column contributes only once.
+        let mut total = hsum256(acc);
         while col < n_in {
             let bits = u16::from_le_bytes([
                 *w_ptr.add(row_byte + col * 2),
@@ -83,15 +84,10 @@ pub unsafe fn matmul_f16_vs_q8_avx2(
             let w_val = crate::ops::f16_to_f32(bits);
             let q_val = *q_ptr.add(col) as i8 as f32;
             let scale = *s_ptr.add(col / Q8_BLOCK);
-            acc = _mm256_fmadd_ps(
-                _mm256_set1_ps(w_val * q_val * scale),
-                _mm256_set1_ps(1.0),
-                acc,
-            );
+            total += w_val * q_val * scale;
             col += 1;
         }
 
-        let total = hsum256(acc);
         let output_index = if output.len() >= n_out {
             row
         } else {
@@ -131,9 +127,7 @@ mod tests {
 
         let mut avx2_out = vec![0.0f32; n_out];
         let mut scalar_out = vec![0.0f32; n_out];
-        let mut input_q8 = vec![0u8; n_in];
-        let mut input_scales = vec![0.0f32; n_in.div_ceil(32)];
-        crate::ops::quantize_q8_0_into(input, n_in, &mut input_q8, &mut input_scales);
+        let (input_q8, input_scales) = crate::ops::kernel::simd_avx2::quantize_test_input(input);
         unsafe {
             matmul_f16_vs_q8_avx2(
                 weight,

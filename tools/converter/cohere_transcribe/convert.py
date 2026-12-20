@@ -52,6 +52,9 @@ import numpy as np
 from tools.converter.utils.gguf import (
     GGML_Q4K,
     GGML_Q4_0,
+    GGML_Q4_1,
+    GGML_Q5K,
+    GGML_Q6K,
     GGML_Q8_0,
     GGML_BF16,
     GGML_F16,
@@ -103,9 +106,26 @@ PROFILES: dict[str, dict] = {
 }
 
 MATRIX_TYPES = {"bf16", "f16", "f32"}
-QUANTIZED_TYPES = {"q8_0", "q4_0", "q4_k"}
-FILE_TYPES = {"f32": 0, "f16": 1, "bf16": 32, "q8_0": 7, "q4_0": 2, "q4_k": 14}
-QUANT_TYPES = {"q8_0": GGML_Q8_0, "q4_0": GGML_Q4_0, "q4_k": GGML_Q4K}
+QUANTIZED_TYPES = {"q8_0", "q4_0", "q4_1", "q4_k", "q5_k", "q6_k"}
+FILE_TYPES = {
+    "f32": 0,
+    "f16": 1,
+    "bf16": 32,
+    "q8_0": 7,
+    "q4_0": 2,
+    "q4_1": 3,
+    "q4_k": 14,
+    "q5_k": 16,
+    "q6_k": 18,
+}
+QUANT_TYPES = {
+    "q8_0": GGML_Q8_0,
+    "q4_0": GGML_Q4_0,
+    "q4_1": GGML_Q4_1,
+    "q4_k": GGML_Q4K,
+    "q5_k": GGML_Q5K,
+    "q6_k": GGML_Q6K,
+}
 
 SKIPPED = [re.compile(r"encoder\.layers\.\d+\.conv\.batch_norm\.num_batches_tracked")]
 CHUNK_BYTES = 8 * 1024 * 1024
@@ -681,11 +701,17 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
 
         if actual_output.exists():
             raise FileExistsError(actual_output)
+        # The word timestamp heads are a few kilobytes of small matrices
+        # and they decide the word boundaries, so they keep their float
+        # type instead of crossing to a 4-bit block format.
+        keep = ("dec.emb.weight",) + tuple(
+            sorted(name for name in inventory if name.startswith("align."))
+        )
         quantize_gguf(
             output,
             actual_output,
             target_format=outtype,
-            keep=("dec.emb.weight",),
+            keep=keep,
             progress_every=200,
         )
         output.unlink()
@@ -705,6 +731,10 @@ def expected_quantized_inventory(
             final_type = GGML_F32
         elif name == "dec.emb.weight":
             final_type = GGML_BF16
+        elif name.startswith("align."):
+            # The timestamp heads stay in their source float type; see
+            # the `keep` list in `convert`.
+            final_type = ggml_type
         else:
             require(target is not None, f"missing quantized type for {outtype}")
             final_type = target

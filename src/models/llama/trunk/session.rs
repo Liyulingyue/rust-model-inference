@@ -428,7 +428,7 @@ impl<'a> LlamaSession<'a> {
         #[cfg(feature = "vulkan")]
         if compute_policy == crate::compute::ComputePolicy::Vulkan {
             let attempt = (|| {
-                super::dense::eligible(&session)?;
+                super::dense::eligible_device(&session)?;
                 if kv_format != KvFormat::F16 {
                     return Err("dense Vulkan currently requires F16 KV".into());
                 }

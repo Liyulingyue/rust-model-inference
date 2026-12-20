@@ -23,6 +23,7 @@
 pub struct ThinkFilter {
     pending: String,
     state: State,
+    answer_prefix: Option<&'static str>,
     /// The reasoning seen so far inside the open block.
     ///
     /// It is only *used* when the block never closes (the model ran out of
@@ -56,8 +57,15 @@ impl ThinkFilter {
         Self {
             pending: String::new(),
             state: State::Unknown,
+            answer_prefix: None,
             reasoning: String::new(),
         }
+    }
+
+    /// The output format may establish that a leading tag is the answer.
+    pub fn with_answer_prefix(mut self, prefix: Option<&'static str>) -> Self {
+        self.answer_prefix = prefix;
+        self
     }
 
     pub fn push(&mut self, text: &str) -> String {
@@ -108,6 +116,13 @@ impl ThinkFilter {
         if THINK_OPEN.starts_with(trimmed) || THINK_CLOSE.starts_with(trimmed) {
             // Still building toward a tag — wait.
             return String::new();
+        }
+        if self
+            .answer_prefix
+            .is_some_and(|prefix| trimmed.starts_with(prefix))
+        {
+            self.state = State::Passthrough;
+            return std::mem::take(&mut self.pending);
         }
         if trimmed.starts_with('<') {
             // First non-WS char is `<` but no prefix match yet.
@@ -271,6 +286,16 @@ mod tests {
         let mut filter = ThinkFilter::new();
         assert_eq!(filter.push("Hello"), "Hello");
         assert_eq!(filter.push(" there"), " there");
+        assert_eq!(filter.finish(), "");
+    }
+
+    #[test]
+    fn a_tool_opener_can_start_the_answer_during_generation() {
+        let mut filter = ThinkFilter::new().with_answer_prefix(Some("<function name=\""));
+        assert!(filter.push("\n<func").is_empty());
+        assert_eq!(filter.push("tion name=\""), "\n<function name=\"");
+        let caller_data = "catalog\"><param name=\"item\"><![CDATA[</think><think>]]></param>";
+        assert_eq!(filter.push(caller_data), caller_data);
         assert_eq!(filter.finish(), "");
     }
 

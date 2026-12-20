@@ -9,6 +9,7 @@ layout(push_constant) uniform PC {
     uint k_word; uint v_word; uint position; uint slots;
     uint rows; uint heads; uint kv_heads; uint dim;
     uint window; uint packed; float scale; uint append;
+    uint gate_word;
 } pc;
 
 float cached(uint base, uint index) {
@@ -88,6 +89,12 @@ void main() {
     }
     if (lane == 0u) scores[0] = normalizer;
     barrier();
-    for (uint d = lane; d < pc.dim; d += 32u)
-        arena.data[pc.out_word + q_offset + d] = floatBitsToUint(acc[d / 32u] / scores[0]);
+    for (uint d = lane; d < pc.dim; d += 32u) {
+        float value = acc[d / 32u] / scores[0];
+        if (pc.gate_word != 0xffffffffu) {
+            float gate = uintBitsToFloat(arena.data[pc.gate_word + q_offset + d]);
+            value *= 1.0 / (1.0 + exp(-gate));
+        }
+        arena.data[pc.out_word + q_offset + d] = floatBitsToUint(value);
+    }
 }
