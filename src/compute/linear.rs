@@ -23,6 +23,15 @@ pub(crate) struct LinearBinding<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearBinding<'model, 'weights> {
+    pub(crate) fn forward_projection(weight: &'model Weight<'weights>) -> Self {
+        let mode = if weight.ggml_type == crate::GGMLType::F16 {
+            LinearMode::WeightOnly
+        } else {
+            LinearMode::Prepared
+        };
+        Self { weight, mode }
+    }
+
     pub(crate) fn weight_only(weight: &'model Weight<'weights>) -> Self {
         let mode = if weight.ggml_type.type_traits().0 > 1 {
             LinearMode::WeightOnly

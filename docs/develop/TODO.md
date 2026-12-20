@@ -1054,6 +1054,68 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
         那句话很可能**只在作者的 NVIDIA L20 上验过**，在别的设备上从未被检验过
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
+- [ ] **共享音频塔的尾部语义改了 ⇒ 现有 Qwen3-ASR / Qwen3-Omni 的验收要重跑** ——
+      Search-ASR（#355）把 qwen3a 音频塔的 mel 前端换成 Transformers Whisper 的
+      trimmed 版本（丢最后一帧、`1e-10` floor），并让卷积之后**只投影有效 token**
+      （`window_token_count`）⇒ **Qwen3-ASR-0.6B（`Verified`）与 Qwen3-Omni
+      （`Supported`）在尾部不满的音频上数值都会变**。
+      作者已在新语义上钉了测试（尾部 token 数、部分 chunk 只出有效行），oracle 只测了
+      **新模型**的音频塔 ⇒ **现有两个模型的验收记录没跟着更新**。
+      同一个 PR 后来的 `475a687e` 又给**共享**的音频塔加了 Vulkan 路径（卷积/注意力/
+      线性层）⇒ 现有两个模型在 `--compute auto` 下**也会走设备**，数值又多一条轴
+      （同精度 CPU vs Vulkan 相对 RMSE ≈ 3.5e-5）。
+      `docs/usage/qwen3-asr.md` 写了「转写文本应保持不变」，但**没有验证支撑**；
+      Qwen3-Omni 那一侧连说明都没有。
+      **要做什么**：重跑这两个模型的 oracle（真权重 + CLI/HTTP），把新旧数值记进
+      `tools/oracle/`；超容差就连标注一起改。详见 TODO-119。
+- [ ] **架构表 / 白名单的「漂移」在旧分支合并时抓不到** ——
+      架构名是字符串枚举，分散在 `src/main.rs` 的 `dispatch_audio_arch`、
+      `src/app/server/mod.rs` 的后端选择、`mel_encoder.rs` 的 `audio_linear_type_allowed`、
+      `SUPPORTED_MODELS.md` 的架构列。main 新增一个架构时，旧分支的这些表**不会自动
+      跟着长** ⇒ 合 main 时必须**手工**保留（Search-ASR 分支自己合 main 的提交标题
+      就写着「retaining Cohere and Omni coverage」）。
+      更阴的一类：**同名**测试函数被 git 混进同一冲突块；共同前缀里的 `#[test]`
+      只能给到一侧 ⇒ 另一侧的测试**根本没有测试属性**，**编译照过但一次都不会跑**。
+      **要做什么**：合并检查清单（架构表 + 白名单逐项核对 + 同名测试的属性归属），
+      或者把架构枚举集中到单一来源。详见 TODO-120。
+- [ ] **Search-ASR 的端到端验证欠账 + search 工具循环没实现** ——
+      #355 自带的 oracle 记录写明：**完整 63 GB 转换、CLI/HTTP 生成、F16/Q8_0 mmproj
+      运行时、GPU 和 Search 工具循环都未验证**。
+      而模型**会请求** web-search 工具，循环却没实现（`asr/model.rs` 直接返回
+      「the search tool loop is not implemented」）⇒ 一个叫 Search-ASR 的模型目前
+      只能做**纯转写**（文档口径已经一致，欠的是实现）。
+      **要做什么**：端到端补测（转换 → CLI/HTTP → 比文本），以及要么实现工具循环、
+      要么把「只做转写」写进对外口径。详见 TODO-121。
+- [ ] **aarch64 上 debug profile 跑全量 lib 测试会 abort 整个进程** ——
+      仓库作者在 #355 的评审里报告（2026-12-16）：**aarch64 + debug profile** 跑全量
+      lib 测试会因 **NEON 未对齐访问**把整个测试进程 abort 掉 ⇒ **后面那些真实失败
+      全部看不到**；release-fast 正常。
+      ⇒ 本地默认的 `cargo test`（test profile = debug）在这台机器上**不可用**：
+      一次 abort 就抹掉整轮结果 ⇒ 「测试红了」与「测试崩了」分不清。
+      CI 也**盖不住**：`ci-suite.sh` 用的是 `cargo test --locked`（**debug** profile），
+      但它只跑在 x86 runner 上；aarch64 那档 job 是**交叉编译后在 qemu 上跑**
+      `scripts/ci-aarch64-suite.sh` 的**过滤名单** ⇒ **aarch64 的全量 lib 测试在
+      任何地方都没跑过**。
+      **未验证**：本次审阅**没有复现**（debug profile 全量编译与运行成本高），也**没有
+      定位到具体那一行**未对齐访问（`src/ops/kernel/f32/neon.rs` 的 `vld1q_f32` 与
+      `src/ops/kernel/f16/neon.rs` 的权重加载都在候选名单里）。
+      **要做什么**：① 复现并定位（拿到 abort 的栈）；② 改成 `read_unaligned` 或让
+      偏移保证对齐；③ 或把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进
+      CI 的 aarch64 job（作者的建议是**另开 PR**）。详见 TODO-122。
+- [ ] **Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它** ——
+      #355 的 `475a687e` 给音频塔（`conv3d_tiled` 卷积 + 设备注意力 + 设备线性层）
+      与 MoE 专家投影加了设备路径，**自动化测试只有一个**：
+      `search_asr_moe_prefill_and_decode_use_device`，标着
+      `#[ignore = "requires Vulkan hardware"]` ⇒ **CI 一次都不会跑它**。
+      ⇒ 这条路径**可以静默地烂掉**：改了 shader、改了 `try_conv3d`/`try_attention`
+      的调用参数、改了 LinearExecutor 的绑定顺序 ⇒ **CI 全绿**，真机上才炸。
+      而 CI 里其实**有**可用的 Vulkan ICD（lavapipe，软件光栅化；仓库里
+      `vulkan::nemotron_h` 的设备测试就在那档 job 里跑）⇒ 这条测试本可以在 CI 上跑。
+      **要做什么**：① 让它进某个 job 的过滤器；② 或者改成「没有设备就 skip」而不是
+      `ignore`（仓库里 `operator_pipelines_are_shared` 就是这个写法）；③ 顺带把其它
+      `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在 lavapipe 上跑。
+      详见 TODO-123。
+
 ## Low Priority
 
 - [ ] **push constant 用 sentinel 值编码模式，没有类型约束** ——
@@ -5378,6 +5440,177 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 
 **顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
 （原来只有 device 侧），两侧现在对称。
+### TODO-119: 共享音频塔的尾部语义改了 ⇒ 现有 Qwen3-ASR / Qwen3-Omni 的验收要重跑
+
+**现状**（2026-12-16 审阅 Search-ASR PR #355 时查证）：`src/models/qwen3/asr/mel_encoder.rs`
+的 `encode_convolution`（第 432 行起）在卷积之后**只投影有效 token**：
+`tokens = window_token_count(window)`（第 447 行），再把 `tokens` 传给
+`conv_out.project_f16_with_pool`。
+改之前是**投影全部 token**：窗口尾部不满时，padding 那一段也进了投影。
+
+同一个 PR 还把 **qwen3a 音频塔的 mel 前端**换成 Transformers Whisper 的 trimmed
+版本（`log_mel_windows_trimmed`）：ASR 运行时（`src/models/qwen3/asr/model.rs`）与
+**Qwen3-Omni 的多模态音频入口**（`src/models/qwen3/omni.rs:605`）都走它
+⇒ 现有的 Qwen3-Omni 音频数值也换了尾部规则。
+
+**新语义是对的**（官方 transformers 的尾部规则；作者用
+`window_token_counts_match_the_transformers_tail_rule`、
+`partial_mel_chunks_emit_only_the_valid_conv_rows` 两个测试钉住，
+`tools/oracle/search_asr/validation.md` 里的 1.01 s / 1.50 s 尾部 fixture 也对上了）。
+
+**缺口**：`docs/develop/SUPPORTED_MODELS.md` 里 **Qwen3-ASR-0.6B 是 `Verified`**、
+**Qwen3-Omni 是 `Supported`**，而 oracle 只测了**新模型**的音频塔 ⇒ **共享代码变了，
+现有两个模型的验收记录没跟着更新**。窗口尾部不满（音频长度不是 30 s 的整数倍）
+时，两者的数值都会变。
+
+作者已经在 `docs/usage/qwen3-asr.md` 末尾写了影响说明（「转写文本应保持不变，但不再
+与旧版本的逐 token 结果承诺一致」）✓ ⇒ **欠的是证据，不是说明**：这句话目前
+**没有验证支撑**。而 **Qwen3-Omni 那一侧连说明都没有** ——
+`SUPPORTED_MODELS.md` 的 Qwen3-Omni 行、`docs/usage/qwen3.md` 都没提这次变更。
+
+**追加（#355 的 `475a687e` 之后）**：同一个 PR 又给**共享**的音频塔加了 Vulkan 路径
+（三层 conv 走共享的 `conv3d_tiled`，音频注意力与线性层走设备）⇒ **共享代码又多了一条
+会改数值的轴**：
+
+- 设备侧的卷积输入先按 **F16 舍入**再展开到 F32（CPU 路径不这么做）；
+- 设备注意力与 CPU 的 `full_attention_into` 累加顺序不同；
+- 作者在 Apple M4 上实测：**同精度 CPU vs Vulkan 的相对 RMSE ≈ 3.5e-5**（BF16/F16）
+  ⇒ 数值不同，但很小。
+
+⇒ 而这条路径是**共享**的：`--compute auto` / `vulkan` 下，**Qwen3-ASR 0.6B
+（`Verified`）与 Qwen3-Omni（`Supported`）的音频塔也会走设备** ⇒ 它们的验收记录
+同样要重跑；而文档里**只有 Search-ASR 那一行**写了这件事
+（`docs/develop/SUPPORTED_MODELS.md` 与 `docs/usage/search-asr.md`）。
+
+**要做什么**：重跑 Qwen3-ASR-0.6B 与 Qwen3-Omni 的 oracle（真权重 + CLI/HTTP，
+**CPU 与设备两条路径都要**），把新旧数值记进 `tools/oracle/`；如果差异超出容差，
+这两个模型的 `Verified` / `Supported` 标注也要改。Qwen3-Omni 的文档要补一条同样的
+影响说明（尾部语义 + 设备路径）。
+
+**触发时机**：Search-ASR 合并之后立刻 —— 这是共享路径的回归债，不能只算在新模型头上。
+
+### TODO-120: 架构表 / 白名单的「漂移」在旧分支合并时抓不到
+
+**现状**（2026-12-16 审阅 Search-ASR PR #355 时查证）：架构名是**字符串枚举**，分散在
+多个文件里：`src/main.rs` 的 `dispatch_audio_arch`（第 121 行，CLI 的 `--audio` 路由）、
+`src/app/server/mod.rs` 的后端选择与 `EmbeddingBackend`、`src/models/qwen3/asr/mel_encoder.rs`
+的 `audio_linear_type_allowed`、`docs/develop/SUPPORTED_MODELS.md` 的架构列。
+
+**证据一（作者自己承认）**：这条分支合 main 的那个提交，标题就写着
+「Merge upstream main into Search-ASR, **retaining Cohere and Omni coverage**」
+⇒ 合 main 时，main 侧的 **cohere 架构**（`cohere_asr_v2`）与 **Omni 覆盖**必须
+**手工**保留下来：`dispatch_audio_arch` 的架构表、
+`architecture_aware_audio_dispatch_preserves_asr` 里的 cohere 断言、
+`src/app/server/mod.rs` 里的 `cohere_transcription_rejects_...` 测试、
+`EmbeddingBackend` 的 `n_threads` 字段。
+
+**证据二（自动合并抓不到的那一类）**：两个**同名**测试函数被 git 混进**同一个**冲突块
+（一边是旧的一参数版 `dispatch_audio_arch`，一边是新两参数版 + cohere 断言）⇒ 只留一边
+就静默丢掉 main 的覆盖。
+
+**证据三（最阴的一类）**：冲突块两侧的测试函数，**共同前缀里的 `#[test]` 只能给到一侧**
+⇒ 另一侧的测试函数**根本没有测试属性**：编译照过，测试**一次都不会跑**。
+（本次手工解冲突时实测到 `asr_audio_route_rejects_images` 与
+`cohere_transcription_rejects_formats_prompts_and_non_greedy_options` 都丢了属性。）
+
+**为什么自动合并抓不到**：git 只看**文本**。新架构只加在 main 的一处 ⇒ 旧分支的
+架构表不会自动跟着长出新架构；测试又恰好同名 ⇒ 冲突块把两边的语义差异混在一起；
+而属性归属是**纯语义**的事，文本上看不出来。
+
+**要做什么**（二选一）：
+1. **合并检查清单**：合并落后 main 很多的老分支时，逐个核对「架构名 / 权重白名单 /
+   量化档」这几张表（`dispatch_audio_arch`、`SUPPORTED_MODELS.md` 的架构列、
+   `audio_linear_type_allowed`）与 main 是否一致；合并完再查一遍
+   「同名测试函数 + `#[test]` 属性归属」；
+2. **单一来源**：把架构枚举集中到一处（如 `src/models/registry`），让
+   `dispatch_audio_arch`、后端选择、文档都从它派生 ⇒ 新增架构只改一处。
+
+**触发时机**：下一次合并「落后 main 很多」的分支之前。
+
+### TODO-121: Search-ASR 的端到端验证欠账 + search 工具循环没实现
+
+**现状**（2026-12-16 审阅 Search-ASR PR #355 时查证）：PR 自带的
+`tools/oracle/search_asr/validation.md` 写明：**完整 63 GB 转换、CLI/HTTP 生成、
+F16/Q8_0 mmproj 运行时、GPU 和 Search 工具循环都未验证**。
+
+**半成品的地方**：模型会**请求** web-search 工具，但循环没实现 ——
+`src/models/qwen3/asr/model.rs:664` 直接返回
+`"Search-ASR requested a web-search tool call; the search tool loop is not implemented"`。
+⇒ 一个叫 Search-ASR 的模型目前只能做**纯转写**。
+（文档口径已经一致 ✓：`docs/MODEL_LIST.md` 标「ASR（纯转写；搜索工具循环未实现）」，
+`docs/develop/SUPPORTED_MODELS.md` 的状态是 `Experimental`，`docs/usage/search-asr.md`
+第 7 行明说「本仓库不会伪造搜索结果」⇒ 欠的是**实现**，不是**措辞**。）
+
+**要做什么**：
+1. 端到端：完整转换 → CLI/HTTP 转写 → 与官方输出比文本；结果记进
+   `tools/oracle/search_asr/validation.md`（这一步和 TODO-119 的共享塔回归债一起做）；
+2. 要么实现 search 工具循环，要么在对外口径里明确「Search-ASR 在本仓库只做转写」
+   （模型名可以保留，文档已经这么写了）。
+
+**触发时机**：Search-ASR 合并之后 —— 它是**欠账**，不是阻塞合并的问题。
+
+### TODO-122: aarch64 上 debug profile 跑全量 lib 测试会 abort 整个进程
+
+**现状**（2026-12-16，PR #355 上仓库作者的评审意见第 3 条）：在 aarch64 上用
+**debug profile** 跑全量 lib 测试，会因 **NEON 未对齐访问**触发**进程 abort**
+⇒ 后面那些真实失败全部看不到；**release-fast 正常**。
+
+**为什么要紧**：本地默认的 `cargo test`（test profile = debug）在这台机器上**不可用**
+—— 一次 abort 就把整轮结果抹掉 ⇒ 「测试红了」与「测试崩了」分不清 ⇒ 真实回归很容易
+被当成噪声放过。
+
+**CI 也盖不住**：`scripts/ci-suite.sh` 用的是 `cargo test --locked`（**debug** profile），
+但它只跑在 x86 runner 上；aarch64 那档 job 是**交叉编译后在 qemu 模拟器上**跑
+`scripts/ci-aarch64-suite.sh` 的**过滤名单**（只跑 aarch64-only 的那些测试模块）
+⇒ **aarch64 的全量 lib 测试在任何地方都没跑过**。
+
+**未验证**：本条**没有**在本次审阅里复现（debug profile 的全量编译与运行成本高），
+也**没有定位到**具体哪一行未对齐访问。候选：`src/ops/kernel/f32/neon.rs` 的
+`vld1q_f32` 权重/输入加载、`src/ops/kernel/f16/neon.rs` 的 F16 权重加载
+（`vld1q_u16` / `vld1q_f32`），以及 `src/models/embeddinggemma2/audio.rs` 里
+`std::ptr::read` 的那处卷积输入读取。
+
+**要做什么**：
+① 复现并定位（aarch64 + debug profile 跑全量 lib 测试，拿到 abort 的栈）；
+② 修掉未对齐访问（`read_unaligned`，或让偏移保证对齐）；
+③ 或者：把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进 CI 的 aarch64 job
+（现在那档只跑过滤名单）；作者的**建议是另开 PR**。
+
+**触发时机**：aarch64 上有人第一次用 debug profile 跑全量测试时（也就是下次本地
+回归之前）—— 这条会让「跑一遍全量」这个动作本身失去意义。
+
+### TODO-123: Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它
+
+**现状**（2026-12-16 审阅 #355 的 `475a687e` 时查证）：新加的设备路径（音频塔的
+`conv3d_tiled` 卷积 + 设备注意力 + 设备线性层；MoE 解码器的专家投影）**只有一个**
+自动化测试：
+
+```rust
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn search_asr_moe_prefill_and_decode_use_device()
+```
+
+⇒ **`#[ignore]` ⇒ CI 一次都不会跑它**（CI 的 Vulkan 相关 job 只编译 shader）⇒
+这条路径**可以静默地烂掉**：改了 shader、改了 `try_conv3d` / `try_attention` 的
+调用参数、改了 LinearExecutor 的绑定顺序、改了 push constant 布局 ⇒ **CI 全绿**，
+而真机上才炸。
+
+**对比**：CI 里其实**有**可用的 Vulkan ICD（lavapipe，软件光栅化）—— 仓库里的
+`vulkan::nemotron_h` 设备测试就在那档 job 里跑（而且它们在本机是失败的）⇒
+这条测试本可以在 CI 上跑（慢一点而已）。作者写 `requires Vulkan hardware` 大概是
+想要真卡，但代价是**零 CI 覆盖**。
+
+**要做什么**（三选一或组合）：
+① 让这条测试进某个 job 的过滤器（lavapipe 也行 —— 慢，但能挡住「静默烂掉」）；
+② 或者改成「没有 Vulkan 设备就 skip」而不是 `ignore`（仓库里的写法是
+`eprintln!("no vulkan context; skip"); return;`，见 `operator_pipelines_are_shared`）；
+③ 顺带把仓库里其它 `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在
+lavapipe 上跑 —— 同一类缺口。
+
+**触发时机**：设备路径第一次改动之后 —— 也就是现在。
+
 ---
 
 ### TODO-114: K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同

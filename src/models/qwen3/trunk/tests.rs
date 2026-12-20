@@ -372,6 +372,55 @@ pub(super) fn deterministic_session_model(n_ctx: usize) -> Qwen3Model {
     }
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn search_asr_moe_prefill_and_decode_use_device() {
+    use crate::compute::ComputePolicy;
+    let mut model = deterministic_session_model(16);
+    model.config.architecture = "qwen3vlmoe".into();
+    model.config.moe = Some(crate::core::loader::Qwen3MoeConfig {
+        expert_count: 2,
+        expert_used_count: 2,
+        expert_ffn: 32,
+        shared_expert_ffn: 0,
+    });
+    let layer = &mut model.layers[0];
+    layer.moe_router = Some(vec![0.01; 64]);
+    layer.moe_gate = Some(vec![f32_weight(32, 32, 10), f32_weight(32, 32, 11)]);
+    layer.moe_up = Some(vec![f32_weight(32, 32, 12), f32_weight(32, 32, 13)]);
+    layer.moe_down = Some(vec![f32_weight(32, 32, 14), f32_weight(32, 32, 15)]);
+    let positions = super::positions::qwen_text_positions(3);
+    let embeddings: Vec<_> = (0..96).map(|index| (index as f32 * 0.17).sin()).collect();
+    let generate = |policy: ComputePolicy| {
+        let _scope = policy.configure_cli().unwrap();
+        model
+            .generate_asr(
+                Qwen3Input {
+                    token_ids: &[1, 2, 3],
+                    positions: &positions,
+                    embeddings: Some(&embeddings),
+                    deepstack_embeddings: None,
+                },
+                Qwen3GenerateOptions {
+                    max_new_tokens: 3,
+                    temperature: 0.0,
+                    prefill_batch_size: 3,
+                },
+                1.0,
+            )
+            .unwrap()
+    };
+    let reference = generate(ComputePolicy::Cpu);
+    let actual = generate(ComputePolicy::Vulkan);
+    assert_eq!(actual.token_ids, reference.token_ids);
+    assert!(actual.prompt_submissions > 0 && actual.decode_submissions > 0);
+    eprintln!(
+        "MoE prompt={} decode={} tokens={:?}",
+        actual.prompt_submissions, actual.decode_submissions, actual.token_ids
+    );
+}
+
 #[test]
 fn mage_projection_session_keeps_host_kv_and_cpu_numerics() {
     use crate::compute::ComputePolicy;
@@ -953,6 +1002,7 @@ fn qwen3_trace_keeps_token_major_checkpoints_for_every_prompt_row() {
         "Qcur-0",
         "Kcur-0",
         "kqv_out-0",
+        "attn_proj-0",
         "ffn_out-0",
         "result_norm",
         "result_output",
