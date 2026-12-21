@@ -1,0 +1,167 @@
+{
+  "model": "SyzygyResearch/Majorana-1",
+  "revision": "8d58a811097f32dabe9507a4e10b4baafc1e74f8",
+  "format": "inkling_packed_v1",
+  "files": {
+    "MANIFEST.json": {
+      "size": 513,
+      "sha256": "7ce400b578625c380a6023a4518b6d058f902ae80db6c1328961100ac1b54d46"
+    },
+    "chat_template.jinja": {
+      "size": 6868,
+      "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+    },
+    "config.json": {
+      "size": 2722,
+      "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"
+    },
+    "decode.py": {
+      "size": 25130,
+      "sha256": "cdefed29de4396cda77a84f65f4e919e792c995b04947feec7f78d47bcbb0300"
+    },
+    "extras.safetensors": {
+      "size": 20315744,
+      "sha256": "a7643a44c99e9a66da67720f3f5f984254faa1177cd10d46df965cde123525a1"
+    },
+    "generation_config.json": {
+      "size": 98,
+      "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"
+    },
+    "hf_quant_config.json": {
+      "size": 64450,
+      "sha256": "ecc9a7a080e424096a910227318d2966f69dc30fda4a40dbc99cf2f934fb7d33"
+    },
+    "packed/experts/L00.safetensors": {
+      "size": 126584648,
+      "sha256": "08592b69d864ce864bfffc98e968ad076c2831a4703f5428b0672f68d0196d88"
+    },
+    "packed/experts/L01.safetensors": {
+      "size": 127330032,
+      "sha256": "bf9cd26eca6f792be7e2aa918521156efd0aa8d0afcbcf966cd89ba53527b58f"
+    },
+    "packed/experts/L02.safetensors": {
+      "size": 144832336,
+      "sha256": "f14ee23c90cb8b910677fee956224e2cf2aa133d1ab3a16ca3582ef3c548c561"
+    },
+    "packed/experts/L03.safetensors": {
+      "size": 143173464,
+      "sha256": "424c1ff29a3c3109844763f0ec2b07e3161eab434e10c56643c3040ff460d3af"
+    },
+    "packed/experts/L04.safetensors": {
+      "size": 165237712,
+      "sha256": "c7fb2f37e6caaa2dbcd14ba17bae65ffda311f85a1e89b0113a0d2ae95f7b789"
+    },
+    "packed/experts/L05.safetensors": {
+      "size": 151965536,
+      "sha256": "78bf5dee61a1964701cc9584cfab50ecd547fa325fd305a08fa5a2bdb7fc68b8"
+    },
+    "packed/experts/L06.safetensors": {
+      "size": 169220704,
+      "sha256": "7d2eb9d83a5fbf580e8893d28b4200d799a8edfc619525d4067969ec7f8dc224"
+    },
+    "packed/experts/L07.safetensors": {
+      "size": 194353304,
+      "sha256": "b01253bbf8ea500582dd397a851c32d2789b73713c94bed35349eeeb17a97a18"
+    },
+    "packed/experts/L08.safetensors": {
+      "size": 237235912,
+      "sha256": "b07c3afae55ea5c49ae9cf45e79438792f3998297973e69b1a87494a7eb3265b"
+    },
+    "packed/experts/L09.safetensors": {
+      "size": 268671095,
+      "sha256": "e9db878e6eb718e0a63141be47d9860f0b6e479937c2db4107284d6b8c1eba1d"
+    },
+    "packed/experts/L10.safetensors": {
+      "size": 264939200,
+      "sha256": "ce7a1c104cf573576c5b1b3e1ceca48a74d986aad15af3060fbc34e1816b786f"
+    },
+    "packed/experts/L11.safetensors": {
+      "size": 272652992,
+      "sha256": "1671c29f93f2b5e2fe0d08e05e95c8d7531972bb978fe436d1c99b5a6cc4083d"
+    },
+    "packed/experts/L12.safetensors": {
+      "size": 221391936,
+      "sha256": "a910f04e886d1cd0fb491b17d360bcd43b2f94837ad40ed6a1982d27b062d9f7"
+    },
+    "packed/experts/L13.safetensors": {
+      "size": 248847512,
+      "sha256": "693bd86732194745a5e2e7684b7a5684e5f1f8857ec2d36fcc6ecff13ba0d98a"
+    },
+    "packed/experts/L14.safetensors": {
+      "size": 244036735,
+      "sha256": "54c1f29d9688c9c022745ee9ec205266a24f3c7c6297b2bf6d199bf9d1e4e498"
+    },
+    "packed/experts/L15.safetensors": {
+      "size": 244948626,
+      "sha256": "15f08efab3d5b0c6d8d0ac0705084364350e4e62235a455839ec68171032d5b2"
+    },
+    "packed/experts/L16.safetensors": {
+      "size": 260459630,
+      "sha256": "e2ffa11d7bb2b2a6d3672baf50dedb7cc43029c0470a046a0de9dbb27ca8e648"
+    },
+    "packed/experts/L17.safetensors": {
+      "size": 251750526,
+      "sha256": "aa083aa1814d9968d5b3768972faa0ce893a133172cc65db58d970aef864de3d"
+    },
+    "packed/experts/L18.safetensors": {
+      "size": 199829840,
+      "sha256": "eabc3dc2c94e27301a21844a24310b002ce6a676292159362a509986a385583e"
+    },
+    "packed/experts/L19.safetensors": {
+      "size": 214012128,
+      "sha256": "f0c098db64234e1481c420cc270c7e15111be8af1325218a21302604ba2c26d6"
+    },
+    "packed/experts/L20.safetensors": {
+      "size": 221312312,
+      "sha256": "7de2c0fab4f91f713a416c42f0803adff68956087d1f3740cc1b15d47a6b766b"
+    },
+    "packed/experts/L21.safetensors": {
+      "size": 197590336,
+      "sha256": "b0be21ada0422329ae218b91accc7f44fd7f614029721dc9309a867a2eea435a"
+    },
+    "packed/experts/L22.safetensors": {
+      "size": 189544776,
+      "sha256": "5492b693159150112b515730be3aefa69bc8be01bd714417a9e4cdc640b64862"
+    },
+    "packed/experts/L23.safetensors": {
+      "size": 193607920,
+      "sha256": "aaa46e5e7044200d5a9a0622780c07a5539a1696c8db57b785732bf788bf7abe"
+    },
+    "packed/experts/codebook.safetensors": {
+      "size": 1680,
+      "sha256": "42597de88c4aeb59c6aa2d1d37d07f072a7d5b45a17d48e603593e389ce3f6d0"
+    },
+    "packed/head/unembed.safetensors": {
+      "size": 145493198,
+      "sha256": "c60f1305a3f28580097b018a3c9f60e52575c237cbd8d85771324d175f0a6045"
+    },
+    "packed/ne/attn.safetensors": {
+      "size": 322618864,
+      "sha256": "7196e05c646b01c20c843bd6283f4628125c6fb68316ac0cd163852b75af4ed2"
+    },
+    "packed/ne/embed.safetensors": {
+      "size": 115940768,
+      "sha256": "3c34605d567247afe1647bfdcd50887ac367a49b78397921a68aa452d43517e7"
+    },
+    "packed/ne/spine.safetensors": {
+      "size": 29533568,
+      "sha256": "8fc20aefd5c8072325e52da606da524f51a7ca80f0982ce6f08983b5fbfa241c"
+    },
+    "processor_config.json": {
+      "size": 461,
+      "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d"
+    },
+    "special_tokens_map.json": {
+      "size": 529,
+      "sha256": "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0"
+    },
+    "tokenizer.json": {
+      "size": 26178678,
+      "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+    },
+    "tokenizer_config.json": {
+      "size": 13235,
+      "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
+    }
+  }
+}
