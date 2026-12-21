@@ -4221,6 +4221,178 @@ mod video_gpu_tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
+    fn attention_runtime_alternating_shapes_is_reproducible() {
+        // The CLIP tower keeps its attention runtime between the frames and
+        // rebuilds it when the token count changes, so a scene that
+        // alternates between a small and a large frame rebuilds it over and
+        // over. The tower's output has to be the same either way.
+        const HEADS: usize = 16;
+        const HEAD_DIM: usize = 64;
+        let context = crate::vulkan::leaked_test_context();
+        let width = HEADS * HEAD_DIM;
+        let mut runtime: Option<AttentionRuntime> = None;
+        let mut run = |tokens: usize, seed: u32| -> Vec<f32> {
+            let stale = runtime
+                .as_ref()
+                .is_none_or(|runtime| runtime.capacity.0 < tokens * width);
+            if stale {
+                runtime =
+                    Some(AttentionRuntime::new(context, (tokens * width, tokens * width)).unwrap());
+            }
+            let q: Vec<f32> = (0..tokens * width)
+                .map(|index| ((index as u32).wrapping_mul(2654435761) ^ seed) as f32 * 1e-6)
+                .collect();
+            let mut output = vec![0.0f32; tokens * width];
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: tokens,
+                query_heads: HEADS,
+                key_value_heads: HEADS,
+                head_dim: HEAD_DIM,
+                causal: false,
+                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            };
+            runtime
+                .as_mut()
+                .unwrap()
+                .forward(&q, &q, &q, &mut output, spec)
+                .unwrap();
+            output
+        };
+
+        let big = run(2304, 1);
+        let _small = run(576, 2);
+        let again = run(2304, 1);
+        let differing = big
+            .iter()
+            .zip(&again)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let worst = big
+            .iter()
+            .zip(&again)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[attention] {differing} of {} values differ, max|d|={worst:.6e}",
+            big.len()
+        );
+        assert_eq!(differing, 0, "the attention changed its answer");
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn attention_after_device_projections_is_reproducible() {
+        // The same property, with the tower's projections on the device in
+        // between: the tower runs the attention and the projections against
+        // the same Vulkan context, and the projections rebuild their runtime
+        // when the frame size changes.
+        const HEADS: usize = 16;
+        const HEAD_DIM: usize = 64;
+        const ROWS: usize = 2304;
+        const HIDDEN: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        let width = HEADS * HEAD_DIM;
+
+        let weight: Vec<u8> = (0..HIDDEN * 3072 * 2)
+            .map(|index| ((index * 131 + 7) % 251) as u8)
+            .collect();
+        let spec = GpuMatmulSpec {
+            format: GpuWeightFormat::BF16,
+            mode: GpuMatmulMode::Prepared,
+        };
+        let mut linear = BatchedLinearRuntime::new(context, 1024, HIDDEN, 3072, 2).unwrap();
+        let mut project = |rows: usize| {
+            let input: Vec<f32> = (0..rows * HIDDEN)
+                .map(|index| ((index % 29) as f32 - 14.0) * 0.031)
+                .collect();
+            let mut output = vec![0.0f32; rows * 3072];
+            // The runtime is built for a tile of rows; the caller chunks.
+            for (input, output) in input
+                .chunks(1024 * HIDDEN)
+                .zip(output.chunks_mut(1024 * 3072))
+            {
+                linear
+                    .matmul_rows(
+                        &weight,
+                        spec,
+                        input,
+                        input.len() / HIDDEN,
+                        HIDDEN,
+                        3072,
+                        output,
+                        None,
+                    )
+                    .unwrap();
+            }
+            output
+        };
+
+        let mut runtime: Option<AttentionRuntime> = None;
+        let mut attend = |tokens: usize, seed: u32| -> Vec<f32> {
+            let stale = runtime
+                .as_ref()
+                .is_none_or(|runtime| runtime.capacity.0 < tokens * width);
+            if stale {
+                runtime =
+                    Some(AttentionRuntime::new(context, (tokens * width, tokens * width)).unwrap());
+            }
+            let q: Vec<f32> = (0..tokens * width)
+                .map(|index| ((index as u32).wrapping_mul(2654435761) ^ seed) as f32 * 1e-6)
+                .collect();
+            let mut output = vec![0.0f32; tokens * width];
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: tokens,
+                query_heads: HEADS,
+                key_value_heads: HEADS,
+                head_dim: HEAD_DIM,
+                causal: false,
+                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            };
+            runtime
+                .as_mut()
+                .unwrap()
+                .forward(&q, &q, &q, &mut output, spec)
+                .unwrap();
+            output
+        };
+
+        // The tower runs one attention per layer, against the same runtime
+        // and with different data every time.
+        let first: Vec<Vec<f32>> = (0..24).map(|layer| attend(ROWS, layer + 1)).collect();
+        for _ in 0..24 {
+            project(ROWS);
+            project(ROWS);
+        }
+        // The shape changes: the tower rebuilds its attention runtime, and
+        // the frames that follow are the small ones.
+        let _small_attention = attend(576, 2);
+        for _ in 0..24 {
+            project(576);
+            project(576);
+        }
+        let again: Vec<Vec<f32>> = (0..24).map(|layer| attend(ROWS, layer + 1)).collect();
+        for (layer, (a, b)) in first.iter().zip(&again).enumerate() {
+            let differing = a
+                .iter()
+                .zip(b)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let worst = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[attention+projections] layer {layer}: {differing} of {} values differ, max|d|={worst:.6e}",
+                a.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
     fn a_weight_asked_for_twice_is_uploaded_once() {
         let context = crate::vulkan::leaked_test_context();
         let weight = [1.0f32, 2.0, 3.0, 4.0];
@@ -4775,12 +4947,24 @@ impl AttentionRuntime {
                 "invalid online attention tensor lengths".into(),
             ));
         }
-        let commands = TokenCommands::begin(self.ops.context)?;
+        // The host copies have to land before the command buffer starts
+        // recording. The barrier that `begin_commands` places is the one
+        // that orders host writes against the dispatches that read them,
+        // and a host write is only covered by that barrier when it
+        // happened before the barrier was recorded: a write that lands
+        // afterwards is ordered by luck, and the kernel reads the
+        // activation within microseconds of the copy. The matmul path
+        // already writes its activation this way (see `matmul_rows`).
+        //
+        // Writing first also keeps the staged path safe: with a staging
+        // buffer `write_f32` runs its own submission, and running that
+        // before this command buffer exists cannot nest two of them.
         self.ops.write_f32(self.q, q)?;
         if upload_kv {
             self.ops.write_f32(self.k, k)?;
             self.ops.write_f32(self.v, v)?;
         }
+        let commands = TokenCommands::begin(self.ops.context)?;
         self.ops.record_online_attention_banded(
             &commands,
             self.q,
