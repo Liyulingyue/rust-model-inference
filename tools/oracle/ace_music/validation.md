@@ -115,7 +115,7 @@ error.
 
 ### What the parity work found
 
-Four engine defects and one in the reference script, each of which a "the
+Six engine defects and one in the reference script, each of which a "the
 output looks plausible" check would have missed:
 
 1. **The boundary ran on the coda.** The upstream wraps the layers whose
@@ -148,6 +148,23 @@ output looks plausible" check would have missed:
    compared. The upstream's `sample` feeds one token per step; so does the
    script now.
 
+6. **The gated delta net's q/k normalization.** The trunk follows
+   llama.cpp's `ggml_l2_norm`, whose epsilon **floors** the norm
+   (`1 / max(sqrt(sum), eps)`). The upstream runs the Qwen3.5 layers through
+   Transformers, whose `l2norm` **adds** the epsilon to the sum of squares
+   (`x * rsqrt(sum(x^2) + eps)`). The two differ by `eps / (2 * sum)`
+   relative: 2.4 × 10⁻⁶ for the language model's q/k norms, but the
+   diffusion transformer's text towers have an order of magnitude smaller
+   norms, and the difference there was **2.5 × 10⁻⁶** on the gated delta
+   net's output and **2 × 10⁻⁵** on the layer's branch. This architecture's
+   declared reference is the upstream implementation, so the model asks for
+   the upstream's formula (`ace_music::upstream_l2_norm`) instead of the
+   trunk's default. Measured: the language model's largest logit difference
+   fell from 8 × 10⁻⁵ to **2 × 10⁻⁵**, and the text tower's hidden states
+   from 5.4 × 10⁻³ to **7.8 × 10⁻⁵**. The shared trunk is untouched: the
+   formula is a parameter of the layer forward, and every other architecture
+   keeps the one it had.
+
 Two things were measured and **not** changed:
 
 * **ggml's fast exponential.** With float32 activations the SiLU
@@ -162,13 +179,37 @@ Two things were measured and **not** changed:
 
 | gate | status |
 | --- | --- |
-| the two text towers encode prompt and lyrics | ⬜ |
+| the two text towers encode prompt and lyrics | ✅ the hidden states agree with the upstream to **7.8 × 10⁻⁵** |
 | the packed window (prompt, lyric, vocal reference, t-token, audio) matches | ⬜ |
 | the main tower's "with query" GDN and attention match | ⬜ |
 | the refiner layers (18..23) match | ⬜ |
 | the seeded noise matches the upstream | ✅ bit for bit (at most one float32 step of the last place) |
 | the Euler and AB3 samplers match | ✅ bit for bit, with the midpoint variant |
 | the guidance | ✅ **not applicable at the release's setting**: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale ("The evaluated Flash DiT recipe uses guidance scale one"), so the guidance term is not part of the parity target |
+
+### The text towers (2026-12-21)
+
+The two text towers are ordinary Qwen3.5 stacks (hidden 1024, the same 3:1
+gated-delta-net/attention mix as the language model), so the engine runs them
+on the **shared** trunk with the tower's own namespace, width, feed-forward
+and vocabulary.
+
+```sh
+python tools/oracle/ace_music/reference_dit.py   --checkpoint models/ACE-Music-V1-Flash --tower prompt   --token-ids 248045,8678,198,2,28103 --dtype float32 --dump /tmp/prompt.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_DUMP=/tmp/engine_prompt.bin   cargo test --profile release-fast --lib ace_music::dit_tests -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_dit.py   --reference /tmp/prompt.bin --engine /tmp/engine_prompt.bin
+```
+
+| piece | result |
+| --- | --- |
+| the prompt tower's hidden states (5 tokens × 1024) | the largest difference **7.8 × 10⁻⁵** against the float32 reference |
+| the same against the release's bfloat16 arithmetic | the difference is the reference's own bfloat16 rounding (1.1 on the same rows) |
+
+The float32 reference is the parity target, the way it is for the language
+model: the engine's arithmetic is float32 throughout, and the release's own
+runtime runs the towers in bfloat16.
 
 ### The noise and the samplers (2026-12-20)
 

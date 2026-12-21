@@ -7,7 +7,9 @@ spectrogram decoder renders the waveform.
 Current status: **the contract, the converter, the loop's arithmetic, the loop
 session and the stage vocabulary are landed, and the language model's parity
 gate against the upstream reference is closed** — sixteen greedy steps agree
-and the logits agree to 8 × 10⁻⁵. Both entry points (the CLI and
+and the logits agree to 2 × 10⁻⁵. The diffusion transformer's two text
+towers run on the shared trunk as well and agree with the upstream to
+7.8 × 10⁻⁵. Both entry points (the CLI and
 `POST /v1/chat/completions`) build the upstream's own prompt and reproduce its
 greedy output, in BF16 and in Q8_0. The DiT's **seeded noise and flow
 samplers** are landed as well and match the upstream bit for bit. The
@@ -342,7 +344,19 @@ like every other shader in the repo.
   `linear_attn.norm` is a `Qwen3_5RMSNormGated` and keeps a plain weight.
   This applies to the language model, the three DiT towers and the drafter:
   the upstream implements all three with the same zero-centred norm.
-* **The declared reference decides the arithmetic.** The trunk gives every
+* **The declared reference decides the arithmetic.** The gated delta net's
+  q/k normalization follows the upstream here: the upstream's Transformers
+  runtime *adds* the epsilon to the sum of squares
+  (`x · rsqrt(Σx² + eps)`), while the trunk's default follows llama.cpp's
+  `ggml_l2_norm`, whose epsilon *floors* the norm
+  (`1 / max(√Σ, eps)`). The two differ by `eps / (2·Σ)` relative — 2.4 × 10⁻⁶
+  for the language model and twenty times that for the diffusion
+  transformer's text towers. Measured: the language model's largest logit
+  difference fell from 8 × 10⁻⁵ to 2 × 10⁻⁵ and the text tower's hidden
+  states from 5.4 × 10⁻³ to 7.8 × 10⁻⁵. The formula is a parameter of the
+  layer forward, so **the shared trunk is unchanged** and every other
+  architecture keeps the one it had.
+* The trunk gives every
   BF16 matrix llama.cpp's activation contract — the activations are narrowed
   to BF16 before the projection — which is right while llama.cpp is the
   reference. This model's reference is the upstream implementation, so the

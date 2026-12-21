@@ -48,7 +48,10 @@ use super::{inject, AceMusicConfig, Injection, LOOP_PREFIX};
 /// units at the steps that score a large-output token -- enough to flip a
 /// greedy pick whose top two are that close. With float32 activations the
 /// engine stays within two millionths of the reference at every visit.
-fn load_upstream_weight<'a>(source: &'a dyn TensorSource, name: &str) -> Option<Weight<'a>> {
+pub(crate) fn load_upstream_weight<'a>(
+    source: &'a dyn TensorSource,
+    name: &str,
+) -> Option<Weight<'a>> {
     let mut weight = load_weight(source, name)?;
     if source.tensor_info(name)?.ggml_type == GGMLType::BF16 {
         weight.kernel = Box::new(crate::ops::kernel::bf16::BF16Kernel::new(
@@ -363,7 +366,10 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
                         // head repeats its key head, which is the layout the
                         // trunk reads with `repeat_interleave` off.
                         false,
-                        None,
+                        // The upstream's runtime adds the epsilon to the sum
+                        // of squares; the trunk's default floors the norm
+                        // with it (llama.cpp's formula).
+                        Some(super::upstream_l2_norm),
                         #[cfg(feature = "parity-trace")]
                         false,
                     )?

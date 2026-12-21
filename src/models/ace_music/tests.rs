@@ -35,6 +35,35 @@ fn loop_plan_rejects_a_layout_that_misses_the_stack() {
     assert!(LoopPlan::build(24, 0, 8, 8, 8).is_err());
 }
 
+/// The upstream's gated delta net normalization differs from the trunk's
+/// default, and the difference is the epsilon's placement.
+#[test]
+fn the_upstream_normalization_adds_the_epsilon_to_the_sum() {
+    // A small norm, the way the diffusion transformer's towers have them:
+    // the epsilon's placement only shows when the sum of squares is close to
+    // it.
+    let values = [0.03f32, 0.04f32];
+    let mut upstream = values;
+    super::upstream_l2_norm(&mut upstream, 1e-6);
+    let sum = 0.03f32 * 0.03 + 0.04 * 0.04;
+    let scale = 1.0f32 / (sum + 1e-6).sqrt();
+    assert!((upstream[0] - 0.03 * scale).abs() < 1e-9, "{upstream:?}");
+    assert!((upstream[1] - 0.04 * scale).abs() < 1e-9, "{upstream:?}");
+
+    // The trunk's default floors the norm with the epsilon instead, so the
+    // two differ by `eps / (2 * sum)` relative.
+    let mut floored = values;
+    let other = 1.0f32 / sum.sqrt().max(1e-6);
+    for value in floored.iter_mut() {
+        *value *= other;
+    }
+    let difference = (upstream[0] - floored[0]).abs() / floored[0].abs();
+    assert!(
+        (1e-4..1e-3).contains(&difference),
+        "the two formulas differ by {difference}"
+    );
+}
+
 #[test]
 fn injection_removes_the_retained_component_along_the_write() {
     // One token, two channels.  The retained state is (1, 0); the write is

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
 use crate::models::qwen35::trunk::Qwen35Config;
 
+pub mod dit;
 pub mod noise;
 pub mod sampler;
 pub mod session;
@@ -21,6 +22,31 @@ pub mod stages;
 pub mod state;
 
 pub const ARCH: &str = "ace_music";
+
+/// The gated-delta-net's q/k normalization, the way the upstream's runtime
+/// computes it.
+///
+/// The upstream runs the Qwen3.5 layers through Transformers, whose `l2norm`
+/// is `x * rsqrt(sum(x^2) + eps)` -- the epsilon is **added** to the sum of
+/// squares. The shared trunk's default follows llama.cpp's `ggml_l2_norm`,
+/// whose epsilon **floors** the norm (`1 / max(sqrt(sum), eps)`) instead.
+///
+/// The two formulas differ by `eps / (2 * sum)` relative. That is small for
+/// the language model's q/k norms and large for the diffusion transformer's
+/// text towers, whose norms are an order of magnitude smaller: measured on
+/// the DiT's prompt tower, the difference was 2.5 x 10^-6 on the gated
+/// delta net's output and 2 x 10^-5 on the layer's branch -- against
+/// 1.1 x 10^-8 with this formula.
+pub fn upstream_l2_norm(values: &mut [f32], eps: f32) {
+    let mut sum = 0.0f64;
+    for value in values.iter() {
+        sum += f64::from(value * value);
+    }
+    let scale = 1.0f32 / ((sum as f32) + eps).sqrt();
+    for value in values.iter_mut() {
+        *value *= scale;
+    }
+}
 
 /// The language model's namespace inside the package.
 pub const LM_PREFIX: &str = "lm.";
@@ -299,3 +325,7 @@ impl TensorSource for LmPrefixSource {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "dit_tests.rs"]
+mod dit_tests;
