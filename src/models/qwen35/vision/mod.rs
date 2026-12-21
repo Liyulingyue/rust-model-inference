@@ -3764,13 +3764,13 @@ mod tests {
     /// differed by 0.043 m over a 6.4 m range while the host path was
     /// bit for bit identical.
     ///
-    /// This test pins the property the rebuild has to keep: the same
-    /// image, encoded again after a different one, must come out bit for
-    /// bit the same.
+    /// This test pins the property the rebuild has to keep: a sequence of
+    /// frames, encoded twice, has to come out bit for bit the same both
+    /// times.
     #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "requires RMI_QWEN35_MMPROJ and a hardware Vulkan device"]
-    fn qwen35_vision_device_two_shapes_repeat() {
+    fn qwen35_vision_device_frame_sequence_repeats() {
         use crate::compute::ComputePolicy;
 
         crate::ops::enable_gpu();
@@ -3782,14 +3782,21 @@ mod tests {
         let mut encoder = VisionEncoder::from_source(source.as_ref(), Arc::clone(&pool)).unwrap();
         encoder.precompute();
 
-        // Two frame sizes: the model's own resolution and a smaller one.
+        // The demo scene's shape pattern: a few small frames, then a large
+        // one, over and over. The tower's device path keeps its runtime
+        // between the frames and rebuilds it when the token count changes.
         let sizes = [encoder.config.image_size, encoder.config.image_size / 2];
         let mut frames = Vec::new();
-        for size in sizes {
+        let frame_count = std::env::var("RMI_QWEN35_FRAMES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(12usize);
+        for index in 0..frame_count {
+            let size = sizes[index % sizes.len()];
             let mut pixels = image::RgbImage::new(size as u32, size as u32);
             for y in 0..size {
                 for x in 0..size {
-                    let value = ((x * 7 + y * 13) % 256) as u8;
+                    let value = ((x * 7 + y * 13 + index * 29) % 256) as u8;
                     pixels.put_pixel(
                         x as u32,
                         y as u32,
@@ -3837,32 +3844,66 @@ mod tests {
                     &pool,
                 )
                 .unwrap();
+            if let Some(context) = crate::ops::get_vulkan_context() {
+                let stats = context.compute_stats();
+                eprintln!(
+                    "[sequence] frame {index}: submissions={} uploads={} upload_bytes={} peak_bytes={}",
+                    stats.submissions, stats.static_uploads, stats.static_upload_bytes,
+                    stats.peak_allocation_bytes
+                );
+            }
             scratch.projected.clone()
         };
 
         let mode = std::env::var("RMI_QWEN35_MODE").unwrap_or_default();
-        let first = encode(&mode, 0);
-        let _other = encode(&mode, 1);
-        let again = encode(&mode, 0);
-        assert_eq!(
-            first.len(),
-            again.len(),
-            "the two passes produced different sizes"
-        );
+        let first: Vec<Vec<f32>> = (0..frames.len())
+            .map(|index| encode(&mode, index))
+            .collect();
+        let second: Vec<Vec<f32>> = (0..frames.len())
+            .map(|index| encode(&mode, index))
+            .collect();
+        let reference = if std::env::var_os("RMI_QWEN35_REFERENCE").is_some() {
+            Some(encode("cpu", 0))
+        } else {
+            None
+        };
+        for (index, (a, b)) in first.iter().zip(&second).enumerate() {
+            let differing = a
+                .iter()
+                .zip(b)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let worst = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[sequence] frame {index}: {differing} of {} values differ, max|d|={worst:.6e}",
+                a.len()
+            );
+            if let Some(reference) = reference.as_ref() {
+                for (label, values) in [("pass1", a), ("pass2", b)] {
+                    let drift = values
+                        .iter()
+                        .zip(reference)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!("[sequence] frame {index} {label} vs cpu: max|d|={drift:.6e}");
+                }
+            }
+        }
         let differing = first
             .iter()
-            .zip(&again)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        eprintln!(
-            "[two shapes] {} of {} values differ between the two passes of the same frame",
-            differing,
-            first.len()
-        );
-        assert_eq!(
-            differing, 0,
-            "the same frame encoded after a different one changed its answer"
-        );
+            .zip(&second)
+            .map(|(a, b)| {
+                a.iter()
+                    .zip(b)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(differing, 0, "a frame came out differently the second time");
     }
 
     fn test_pool() -> Arc<ComputePool> {
