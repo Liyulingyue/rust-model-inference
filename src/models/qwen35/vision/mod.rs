@@ -127,7 +127,7 @@ impl DeviceAttention {
     }
 }
 
-/// Run one projection on the device under the CPU's F16 contract.
+/// Run one projection on the device under the CPU's float contract.
 ///
 /// The CPU's batched F16 kernel rounds the activation to F16 and then runs
 /// an F16xF16 dot (`forward_batched` rounds once per token and the dot
@@ -139,6 +139,11 @@ impl DeviceAttention {
 /// F16xF32 kernel skips the rounding), so a one-row projection is left
 /// to the host: the device would round where the host does not.
 ///
+/// BF16 towers carry the activation in F32 instead of rounding it (their
+/// kernel is the plain one), and the device's BF16 path does the same, so
+/// the two sides agree on the products and only the reduction order can
+/// differ.
+///
 /// Returns `false` when the device declines the shape, and the caller
 /// then runs the CPU path.
 #[cfg(feature = "vulkan")]
@@ -148,7 +153,10 @@ fn try_device_matmul(
     input: &[f32],
     output: &mut [f32],
 ) -> bool {
-    if weight.ggml_type != GGMLType::F16 || weight.n_in == 0 || weight.n_out == 0 {
+    if !matches!(weight.ggml_type, GGMLType::F16 | GGMLType::BF16)
+        || weight.n_in == 0
+        || weight.n_out == 0
+    {
         return false;
     }
     let n_tokens = input.len() / weight.n_in;
