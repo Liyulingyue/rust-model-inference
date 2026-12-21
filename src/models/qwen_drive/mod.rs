@@ -690,7 +690,8 @@ mod tests {
             std::env::var_os("RMI_QWEN_DRIVE_PLANNER_SFT").unwrap(),
         )
         .unwrap();
-        let expert = PlanningExpert::from_source(&source).unwrap();
+        let expert =
+            PlanningExpert::from_source(&source, crate::compute::ComputePolicy::Cpu).unwrap();
         assert_eq!(
             (expert.config().layers, expert.config().future_points),
             (32, 50)
