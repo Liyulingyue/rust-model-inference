@@ -3427,9 +3427,11 @@ Q8_0 而非 BF16（长期项，TODO-004 维持开放）。另一个教训：**fr
 指标要看尾部行为，不看总数**——Q4_0 的 45 frames 里有结尾不收尾的病征
 （tail RMS 1207），总数相同也未必健康，总数不同也未必全坏。
 
-### 4.45 TODO-133 结案：x86 上的「标量 oracle」要**在源码层**关 SSE2，而「SSE2 是差异来源」这个猜测是错的
+### 4.45 原 TODO-133 结案：x86 上的「标量 oracle」要**在源码层**关 SSE2，而「SSE2 是差异来源」这个猜测是错的
 
-2026-12-18 结案（Nanbeige4.3-3B 的 CPU 验证顺带做的）。
+2026-12-18 结案（Nanbeige4.3-3B 的 CPU 验证顺带做的）。**编号说明**：这条结案时占的编号
+是 TODO-133；2026-12-21 起 TODO-133 是「Qwen-Drive 的设备路径」那条（见 `TODO.md`），
+所以这里写「原」。
 
 **问题**：`tools/oracle/shared/build_llama_oracle.sh` 用 `-U__SSE2__` 声称「把 SSE2 这层
 关掉」，但 **x86-64 上 SSE2 关不掉** —— `ggml/src/ggml-cpu/vec.h` / `vec.cpp` include 的
