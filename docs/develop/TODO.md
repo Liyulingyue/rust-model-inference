@@ -1054,6 +1054,19 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
         那句话很可能**只在作者的 NVIDIA L20 上验过**，在别的设备上从未被检验过
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
+- [ ] **量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
+      TTS 这类 AR + flow-matching 的输出对量化扰动是**混沌响应**：同机同日同二进制、
+      单 prompt 单 seed 下，6-bit 的 Q6_K（每次 matmul 比 4-bit 的 Q4_0 准 3.5 倍）
+      反而比 Q4_0 更脏，帧数 29 / 26 / 45 / 50 跨档乱序——**不是 bug**（运行时已逐项
+      验证正确），是 token 序列在 1–3 步内分叉后 utterance 变成另一次抽样。人耳试听
+      进一步确认「劣化的是实现、不是内容」（各档都还能听出是「你好」）。
+      **代价**：README 的档位推荐目前只有**单样本**支撑，下一个量化格式会原样再踩一遍
+      （「帧数最近就是保真最好」这个反直觉读数已被教训过一次）。
+      **要做什么**：① 语料矩阵（≥5 prompt × ≥3 seed）；② 可自动化读数——AR token
+      前缀一致率、尾部 300ms 能量占比（句末爆音检测）、ASR 回读词错率、韵律 DTW
+      距离；③ 盲评 A/B（随机化顺序 + 隐藏档位）；④ 口径写进转换器 README 或
+      `docs/usage/`。详见 TODO-136。
+
 ## Low Priority
 
 - [ ] **push constant 用 sentinel 值编码模式，没有类型约束** ——
@@ -1245,100 +1258,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
 
-
-### TODO-004: Breeze Q4_0 不可用 — per-tensor 混合精度已实现，剩端到端验证
-
-**2026-12-21 状态（Q6_K 全替换已完成并做了运行时根因排查，k-quant 轴结案；详见 COMPLETED_NOTES §4.50）**：
-Q6_K 全替换（`--quant q6_k`）已实施并 e2e——50 frames / rms 1780 / 尾部 737 不归零，
-3.1G（仅比 Q8_0 的 3.6G 小 14%）。因为 Q6_K（6-bit 权重）比 Q4_0（4-bit）更脏，违反
-单调性，触发了完整排查，结论是**运行时没有 bug**：11 个真实张量走生产 matmul 与 numpy
-真值误差 0.62%–0.85%；e2e 真实激活下 21 个 backbone linear 误差 0.17%–2.0%；
-`embedding_lookup_q6_k/q4_0` 与 numpy 逐位精确；两档 GGUF 全部 1115 张量结构审计通过；
-`--compute cpu` 下无任何 GPU dispatch。**总账上 k-quant 反而更准**（Q6_K+Q8_K = 1.7% vs
-Q4_0+Q8_0 = 6.1%，Q4_0 权重误差实为 8.9%），劣化来自 **AR token 选择的混沌阈值**：
-首步 token 各档一致，但 Q8_MIXED 第 1 步、Q6_K 第 2 步、Q4_0 第 3 步即与 BF16 分叉，
-分叉后 utterance 变成另一次抽样，单 seed 的帧数/RMS 不再单调反映保真。
-**部署结论：Breeze 上 k-quant 无价值**（Q6_K 3.1G、QK_MIXED 2.9G 都比已验证干净的
-Q8_MIXED 2.6G 差），Q6_K 转换器能力保留但不列为 Breeze 推荐档。
-**剩余长期项**：**听感盲评轴首轮非正式试听已完成**（2026-12-21，7 档 wav 人耳试听：
-「基本都能听到『你好』几个字，音调、节奏各有不同，个别档几乎没有可用性，但仍旧能
-听出是『你好』」⇒ **内容级保真通过**，详见 COMPLETED_NOTES §4.51）；正式协议（多 prompt ×
-多 seed × 盲评 A/B + 词错率/韵律相似度等可自动化指标）仍开放——单 prompt 单 seed 的
-非盲试听只能作方向性证据，且不覆盖跨档优劣顺序与 Q6_K / Q4_0 的句末爆音缺陷。
-
-**2026-12-18 状态（qk_mixed 变体已完成，TODO-004 主体结案；详见 COMPLETED_NOTES §4.44/§4.48/§4.49）**：
-q4_mixed e2e——部分救回（36 frames，+24%，干净收尾）但被 Q8_0 全轴压制；
-**q8_mixed 变体**（floor 层量化到 Q8_0 而非保 BF16）已实施并 e2e：**35 frames
-（+20%）、干净收尾、2.6G（Q8_0 的 72%）**——尺寸/保真真正落在 Q8_0 与 Q4_0
-之间的折中档，不再被压制。**qk_mixed 变体**（q8_mixed 的 hidden 矩阵换 Q4_K，
-保真轴）也已实施并 e2e：26 frames（-10%，六档最接近基线）但 **音频 RMS 劣化
-（rms 3115 / 尾部 768）——帧数不是充分指标，Q4_K 没有白给保真**。六路实测
-（同机同日同二进制，prompt "你好。" seed 42）：BF16 29 / Q8_0 29 / Q4_0 45
-（+55%，不收尾）/ Q4_MIXED 36 / Q8_MIXED 35 / QK_MIXED 26（音频特性劣化）。
-README 表行已补。**剩余长期项**：Q6_K 全替换 / 听感盲评轴，维持开放。
-
-**2026-12-18 状态（q4_mixed e2e 已完成）**：q4_mixed e2e 答案已存在——**部分救回**：
-同机同日四路实测（prompt "你好。" seed 42）BF16
-29 / Q8_0 29 / Q4_0 45（+55%，结尾不收尾）/ Q4_MIXED 36（+24%，干净收尾）帧。
-偏差减半、结构恢复，但 **3.6G 与 Q8_0 同尺寸同速度，被 Q8_0 全轴压制**——floor
-层（embedding/lm_head）BF16 化占回全部尺寸优势。结论：q4_mixed 不是部署档，
-是「退化集中在 hidden 矩阵、floor 层救结构但不免费」的诊断数据点。README 表已
-补行（`tools/converter/README.md` breeze 量化现状表）。**剩余长期项**：Q8_0-floor
-变体 / Q4_K / Q6_K 全替换评估，维持开放。
-
-**状态**（2026-12-16 审阅更新）：`q4_mixed` 转换已实现并有单测覆盖；**剩的是端到端
-验证**（Rust 加载 + frames/听感实测 + README 表补行）。长期项（Q4_K / Q6_K 全替换）
-无进展，维持开放。
-
-#### TL;DR
-
-**Q4_0 单层全量化对 Breeze 不可用**（128 frames vs BF16 59 frames = 117% 偏差）。
-短期路线不是"再换一种 4-bit 格式"，而是 **per-tensor 混合精度**：embedding / lm_head / codebook 保留 BF16 或 Q8_0，
-hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全替换。
-
-#### 已实施（#69，2026-09-14，TODO 原文未记录）
-
-`tools/converter/breeze/convert_breeze.py` 的 `--quant q4_mixed`：
-`_mixed_floor_quant` 按张量定 floor——embedding / lm_head 恒为 BF16；
-text_encoder ≤2 层、depth_decoder ≤1 层、backbone_model ≤1 层保 BF16，其余
-learned 2D 权重走 Q4_0；codec / norm / codebook 仍走 `_must_keep_source`。
-转换器单测 `test_q4_mixed_keeps_floor_layers_and_quantises_the_rest`
-（floor 层 kind=30、floor 以上 kind=2、命名 `breeze-tts-2-Q4_MIXED.gguf`）已过。
-
-#### 剩余（本条现在真正的工作）
-
-1. **端到端验证**：用 q4_mixed 导出实际跑一次（Rust 加载 → frames / 听感 vs
-   BF16 59 / Q8_0 37 / Q4_0 128），把结果补进 `tools/converter/README.md` 的
-   「breeze 量化支持现状」表——该表目前**没有 q4_mixed 行**（只在文件清单一行
-   顺带提到）。q4_mixed 的全部意义就是回答「128 frames 的退化能不能被 floor
-   层救回来」，这个答案至今不存在。
-2. **长期**：Q4_K / Q6_K 全替换评估。
-
-#### 现状
-
-实测推理结果：
-
-| 精度 | 帧数（prompt "你好。"，seed 42） | 文件大小 | 备注 |
-|---|---|---|---|
-| BF16 | 29 | 6.6 GB | 与原字节等价 |
-| F16 | 35 | 6.6 GB | 同源 |
-| F32 | 29 | 13 GB | md5 与 BF16 bit-exact |
-| Q8_0 | 37 | 3.6 GB | **3.6× 加速，推荐部署**（2026-12-18 复测 29 frames，md5 与 v3 baseline 逐位一致） |
-| **Q4_0** | **128** | 2.1 GB | **输出退化**（v1 基线时代测量，当时 BF16=59；2026-12-18 当前转换器+二进制复测为 45 frames，退化仍在） |
-| Q4_MIXED | **36** | 3.6 GB | 2026-12-18 实测：部分救回（+24% vs BF16，干净收尾）；与 Q8_0 同尺寸，无部署优势 |
-| Q8_MIXED | **35** | 2.6 GB | 2026-12-18 实测：+20%，干净收尾，Q8_0 的 72% 尺寸——真实折中档 |
-
-#### 关联文件
-
-- `tools/converter/breeze/convert_breeze.py` — `_must_keep_source` / `_source_ggml_type` / `_mixed_floor_quant`
-- `tools/converter/breeze/test_convert_breeze.py` — q4_mixed 单测
-- `src/ops/kernel/quantized_tensor.rs:275-...` — `QuantizedTensor::from_bytes`
-- `models/Breeze-TTS-2-gguf/breeze-tts-2-Q4_0.wav` — 当前 Q4_0 输出（退化证据）
-
-（原 256 行完整分析随 `docs/TODO.md` 归档移除，需要时从 git 历史找
-`docs/TODO.md` 的 TODO-004 段。）
-
----
 
 ### TODO-010: Prefill runtime 通用化，避免每个模型重复实现 chunk 调度
 
@@ -5943,3 +5862,38 @@ CPU），nanbeige 还多一层不利因素：权重每个 token 要读两遍（�
 `src/models/llama/trunk/weights.rs::layer_loop_config`、
 `src/models/llama/trunk/compute_tests.rs::nanbeige_loop_device_matches_cpu`、
 `tests/nanbeige_device.rs`、`examples/vk_model_check.rs`、`docs/usage/llama.md` §3.1。
+
+### TODO-136: 量化档验收协议 —— 多 prompt × 多 seed × 盲评，替换「帧数 + RMS」这个读数
+
+**状态**（2026-12-21 自 TODO-004 结案时带出）：Breeze 的量化档位轴已结案
+（COMPLETED_NOTES §4.44 / §4.48 / §4.49 / §4.50 / §4.51），但它暴露的**方法论缺口**
+是跨模型的，必须单独立项。
+
+**问题**：目前「哪个量化档更好」在 TTS 上**没有可复核的判据**。§4.50 用同机同日同
+二进制的单 prompt（"你好。"）单 seed 实测，给出的读数是：Q6_K（6-bit、每次 matmul 比
+Q4_0 准 3.5 倍）比 Q4_0（4-bit）更脏；帧数 29 / 26 / 45 / 50 跨档乱序。原因不是 bug
+（运行时逐项验证正确），而是 **AR + flow-matching 的输出对量化扰动是混沌响应**：
+首步 token 各档一致，之后 1–3 步内分叉，分叉后的 utterance 等于另一次抽样。§4.51 的
+人耳试听进一步确认「劣化的是实现、不是内容」（各档都还能听出是「你好」）。
+
+**为什么不能就此收工**：README 的档位推荐（Q8_0 / Q8_MIXED / Q4_MIXED）目前只有
+**单样本**支撑；下一个模型（或其他量化格式）会原样再踩一遍——「帧数最近就是保真最好」
+这个反直觉的读数已经被 §4.46 教训过一次。
+
+**要做什么**：
+
+1. **语料矩阵**：≥5 条 prompt（覆盖不同长度 / 标点 / 纯数字）× ≥3 个 seed × 各量化档，
+   产物按 `<tier>/<prompt-id>/<seed>.wav` 组织；
+2. **可自动化的读数**（先做这些，它们不需要人）：
+   - **AR token 前缀一致率**：与 BF16 基线比对生成 token 序列的最长公共前缀长度
+     （§4.50 已能 dump lm_head logits，工具现成）；
+   - **尾部不收尾检测**：末尾 300ms 能量占比（Q6_K / Q4_0 的句末爆音就是它）；
+   - **ASR 回读词错率**：内容级保真（§4.51 的「还是『你好』」需要可复现的量化）；
+   - **韵律相似度**：时长 / 基频 / 能量包络的 DTW 距离（对应「音调、节奏各有不同」）；
+3. **盲评 A/B**：顺序随机化、隐藏档位标签，≥3 名评分者，至少 MOS-CRQ + 偏好对；
+4. **口径落地**：把协议与阈值写进 `tools/converter/README.md`（量化支持现状表的
+   「验证」列改为协议口径）或 `docs/usage/`；此后新增量化档一律按协议验收。
+
+**现状与边界**：Breeze 现有可用档仍是 **Q8_0 / Q8_MIXED / Q4_MIXED**；Q6_K 与
+QK_MIXED 的转换器能力保留但不作部署档（§4.50）。本条不改变任何现有结论，只补
+「怎么可复核地判定一个量化档」。
