@@ -3588,3 +3588,193 @@ F16 cache 一样；差的是注意力算术：host 用 F16 的 query/概率/点�
 3. **接线要配「有牙」的测试**：合成 fixture 的设备测试（`nanbeige_loop_device_matches_cpu`）
    经得起三种改坏 —— 去掉轮间 RMSNorm、让 KV 槽跟着物理层走、让所有逻辑层都读第一组
    权重，三种都被抓到。真模型测试（要 3B 的 GGUF）验的是数值，合成 fixture 验的是接线。
+
+### 4.48 TODO-004 Q8_0-floor 变体（q8_mixed）：同层选择换 floor dtype，就不再被压制
+
+2026-12-18 完成（§4.44 诊断的后续动作：q4_mixed 的病灶是「floor 层 BF16 化占回
+全部尺寸优势」，处方是 floor 层改 Q8_0）。
+
+**实施**：`convert_breeze.py` 加 `--quant q8_mixed`——与 q4_mixed 共享同一套
+floor 层选择（`_mixed_floor_quant` 单一事实源），只有 floor 层的 payload 从
+BF16 原始字节换成 Q8_0 块编码。顺带修了 `_source_ggml_type` 的一个潜在
+不一致：mixed 模式现在统一返回保守 source dtype，由 `_build` 在知道 shape
+（可量化性）处做 per-tensor 覆盖——非可量化张量恒为 source dtype ggml_type +
+原始字节，q4_mixed 时代「非可量化 above-floor 张量 ggml_type=Q4_0 但 payload
+是原始字节」的边缘错配不再可能。Rust 端零改动（floor 张量本来就在全量 q8_0
+档里被量化，loader/kernel 已支持 embedding 为 Q8_0）。
+
+**五路实测**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
+
+| 档 | frames | 尾部 | 尺寸 | 定位 |
+|---|---|---|---|---|
+| BF16 | 29 | 干净收尾 | 6.6G | ground truth |
+| Q8_0 | 29 | 干净收尾 | 3.6G | 推荐档 |
+| Q4_0 | 45 | 截断不收尾 | 2.1G | 不可用 |
+| Q4_MIXED | 36 | 干净收尾 | 3.6G | 被 Q8_0 压制 |
+| Q8_MIXED | **35** | 干净收尾 | **2.6G** | 真实折中档 |
+
+Q8_MIXED 文件构成：615×BF16（0.24 GiB，norm/codebook 等 must-keep）+
+413×Q4_0（1.15 GiB，hidden 矩阵）+ 55×Q8_0（1.14 GiB，floor 层）+ 32×F32。
+
+**结果**：偏差 +20%（五档里劣于 Q8_0 但好于 Q4_MIXED），尺寸 2.6G =
+Q8_0 的 72%——**不再被任何档全轴压制**，落在 Q8_0 与 Q4_0 之间的真实
+折中位。§4.44 的判断被验证：floor dtype 是那道尺寸闸门。
+
+⇒ **教训：混合精度是一个二维设计空间，别只扫一维。** 层选择（哪些层是 floor）
+与 floor dtype（BF16/Q8_0）是正交旋钮；q4_mixed 只扫了前者（floor=源精度
+「免费保真」），把后者留死，结果尺寸轴全输。诊断出「病灶在哪个轴」之后，
+下一个实验就该拧那个轴的旋钮——本条即 §4.44 教训的直接落地。
+
+
+### 4.49 TODO-004 Q4_K-hidden 变体（qk_mixed）：帧数最近、音频最差——帧数不是充分指标
+
+2026-12-18 完成（§4.48 之后的保真轴实验：q8_mixed 的 +20% 偏差来源是 Q4_0
+hidden 矩阵，处方是把它们换成 Q4_K——同密度（144/256 vs 18/32 字节/元素，
+都是 0.5625）、更精细的 per-block scale，「尺寸不变、保真应该单调不坏」）。
+
+**实施**：`convert_breeze.py` 加 `--quant qk_mixed`——q8_mixed 的 above-floor
+hidden 矩阵从 Q4_0 换 Q4_K（`kquants.quantize_q4_k`），行宽非 256 倍数
+（super-block 对齐不满足）的张量回退 Q8_0。Rust 端零改动：Q4K kernel、
+`QuantizedTensor::from_bytes` 的 Q4K 分发、Breeze transformer 的泛型 loader
+全是现成设施——这正是当初把这些 loader 做成泛型的回报。转换耗时 ~24 分钟
+（Q4_K 的 scale 搜索远慢于 Q4_0 的 make_q4x4）。
+
+实施中两次被 GGUF 写入边界拦下 type/payload 错配（§4.48 教训的即时复验）：
+① narrow 回退在 `_build`（ggml_type=Q4_0）与 `_quantized_payload`（Q8_0
+payload）两处选择不一致，`add_tensor` 的 `_tensor_nbytes` 校验拦下
+（136 != 72）；② `_source_ggml_type` 的 mixed 集合漏了 qk_mixed，非可量化
+张量拿到 Q8_0 type + 原始字节，量化器的整除校验拦下。修复均为「单一选择、
+两处镜像」——每个张量的最终 dtype 只在一处决定，另一处照抄。
+
+**六路实测**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
+
+| 档 | dur | frames | rms | tail300ms | 尺寸 |
+|---|---|---|---|---|---|
+| BF16 | 2.32s | 29 | 858 | 0 | 6.6G |
+| Q8_0 | 2.32s | 29 | 1141 | 0 | 3.6G |
+| Q4_0 | 3.60s | 45 | 1034 | 1208 | 2.1G |
+| Q4_MIXED | 2.88s | 36 | 895 | 0 | 3.6G |
+| Q8_MIXED | 2.80s | 35 | 764 | 0 | 2.6G |
+| QK_MIXED | 2.08s | 26 | **3115** | **768** | 2.9G |
+
+QK_MIXED 构成：615×BF16（0.24 GiB，must-keep）+ 298×Q4_K（0.94 GiB）+
+170×Q8_0（1.54 GiB：55 floor 层 + ~115 narrow 回退层）+ 32×F32。narrow 层
+回退到 Q8_0 而非 Q4_0，文件反而比 q8_mixed 大 ~0.3G——尺寸轴也小输。
+
+**结果**：帧数最接近基线（26/29，-10%），但整体 RMS 是其他档的 3–4 倍、
+尾部不归零、peak 逼近 int16 削顶——**六档里保真最差**。Q4_K 的精细 scale
+没有兑现「同密度换保真」的预期：4-bit code 宽度下的残差噪声主导，
+Breeze 的 RVQ 音频 token 路径对 hidden 矩阵噪声的敏感方式与帧数无关。
+
+⇒ **教训一：TTS 的 e2e 指标必须带波形统计，帧数单独引用会被反读。**
+26/29 帧可以读作「最接近」，也可以读作「说得太快/丢内容」；rms/tail/peak
+才揭示削顶与脏收尾。帧数是必要指标、不是充分指标——表里三列一起看。
+
+⇒ **教训二：「同密度换 dtype」不是白拿的实验。** 尺寸不变的 dtype 换血
+看似零成本，实测给了反例：预期收益（保真单调不坏）必须在单变量实验里
+验证后才能写进档位推荐。结论不变：Q8_0 仍是推荐档，q8_mixed 仍是折中档；
+Q6_K 全替换 / 听感盲评留长期项。
+
+
+### 4.50 TODO-004 Q6_K 全替换（q6_k）：6-bit 比 4-bit 还脏——排查结论是运行时无 bug，模型是混沌阈值
+
+2026-12-21 完成（§4.49 之后的保真轴实验：qk_mixed 的 Q4_K hidden 换成 Q6_K，
+6-bit 权重，210/256 = 0.82 字节/元素，比 Q4_0 的 0.5625 大、比 Q8_0 的 1.0625 小）。
+**预期**：权重更精细 → 保真单调变好。
+
+**实施**：`convert_breeze.py` 加 `--quant q6_k`——learned 2D 权重**全量替换**：行宽是
+256 倍数的张量走 Q6_K（`kquants.quantize_q6_k`），其余（1152 宽的 text_encoder 矩阵、
+2052/32816/262158 宽的非对齐张量）回退 Q8_0；norm/codebook 等 must-keep 张量仍保
+源 dtype。Rust 端零改动（Q6K kernel / `from_bytes` 分发 / 泛型 loader 全是现成设施）。
+转换耗时 ~15 分钟（Q6_K 的 scale 搜索比 Q4_K 略快）。
+
+**e2e**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：50 frames /
+rms 1780 / 尾部 737 不归零 / 4.00s / 3.1G。文件构成：336×Q6_K（1.98 GiB）+
+132×Q8_0（0.76 GiB）+ 615×BF16（0.24 GiB）+ 32×F32 = 2.97 GiB。
+
+**结果违反单调性**：6-bit 的 Q6_K（rms 1780 / 50 frames）比 4-bit 的 Q4_0
+（rms 1034 / 45 frames）更脏。位宽更高反而更差 = 必然有 bug 的信号，于是展开排查。
+
+**排查结论：运行时没有 bug，转换器也没有。** 逐项排除：
+
+| 怀疑 | 验证方式 | 结论 |
+|---|---|---|
+| 转换器 payload/type 错配 | 两档全部 1115 张量结构审计：dims 与 BF16 逐张量一致、payload 长度精确、解码有限且幅度与 BF16 相符 | 排除 |
+| Rust 解码器布局错 | `kquant_roundtrip` 交叉验证：Python 编码器 ↔ Rust `dequantize_row`，q4_k 7.3% / q6_k 1.8%（与 README 表一致） | 排除 |
+| `vec_dot` 公式错 | 新增 Rust 真值测试 `q6k/q4k_vec_dot_matches_dequantize_truth`（dot vs `dequantize_row` 真值，scalar + dispatched） | 排除 |
+| 生产输入量化约定不匹配 | 测试补上生产 `quantize_row_q8_k`（ggml 有符号 scale：scale=-127/amax、d=1/scale，码与 bsums 同时翻号）——原先只测了测试 helper 的正约定 | 排除 |
+| 某档宽度专属 | 11 个真实张量（Q4_K/Q6_K × in-width 6144/2048/1024）走生产 `QuantizedTensor::matmul` vs numpy：误差 0.62%–0.85% | 排除 |
+| 真实激活分布下的偏差 | e2e 里 dump 前 400 次 `linear()` 的输入输出，离线对 numpy 真值：21 个 backbone linear 误差 0.17%–2.0%（激活 absmax 344 / std 0.02–2.2 的重尾也覆盖到） | 排除 |
+| embedding lookup 路径 | `embedding_lookup_q6_k` / `embedding_lookup_q4_0` 与 numpy **逐位精确** | 排除 |
+| GPU 路径误入 | `--compute cpu` 下 `RMI_GPU_TRACE_MATMUL` 计数为 0（`gpu_matmul_active` 还要看 context 与 thread-local 禁用位，两道门都关着） | 排除 |
+
+**总账：k-quant 的每次 matmul 反而更准。** 用同一份真实激活做受控对比
+（BF16 为真值，权重用各档真实 GGUF payload）：
+
+| 路径 | 权重误差 | 激活误差 | **总误差** |
+|---|---|---|---|
+| Q6_K + Q8_K | 1.8% | 0.29%–2.36% | **1.7%** |
+| Q4_0 + Q8_0 | **8.9%** | 0.04%–1.02% | **6.1%** |
+
+两个可复用的结论：① **Q4_0 的权重误差是 8.9%**（不是常以为的 2%）——同精度换 dtype
+的对比必须先量出各档真实误差；② **k-quant 的隐性代价在激活路径**：k-quant kernel 需要
+Q8_K 激活（每 256 元素一个 scale），Q4_0/Q8_0 用 Q8_0（每 32 元素一个 scale）；重尾激活
+把 scale 拉大，激活量化误差因此差 2–3 倍。k-quant 是拿激活精度换权重精度。
+
+**那为什么更准的档更脏？** 因为 Breeze 的 AR token 选择是**混沌阈值系统**。dump 各档
+lm_head（2048×2052）的逐步 logits：首步 token 各档一致（id 404），但 Q8_MIXED 第 1 步、
+Q6_K 第 2 步、Q4_0 第 3 步就与 BF16 分叉——分叉之后 utterance 等于另一次抽样，
+「帧数 / rms / 尾部」不再是保真的单调读数（§4.49 教训一的加强版：**跨档比较需要
+token 一致率，而不是波形统计**）。失效形态随误差档位不同：
+
+- Q6_K / Q4_0：语音正常，但**句末不停**——尾部多出一段更响的爆音（100ms 包络峰值
+  188 vs 首段 119），tail300ms 不归零；
+- QK_MIXED（body 误差 7.3%）：**全程无静音的连续噪声**（首段谱质心 3815Hz vs BF16
+  2164Hz，rms 95），是最差形态。
+
+⇒ **教训一：违反单调性时，先证明「更贵的那档确实更准」，再去找 bug。**
+本案里 Q6_K 每次 matmul 比 Q4_0 准 3.5 倍，运行时又逐项验证无误——那「更脏」就只能
+来自模型侧的混沌放大，不是数值 bug。位宽单调性只在线性、无采样的路径上成立。
+
+⇒ **教训二：单 seed 的 e2e 指标不足以判定量化档。** 帧数/RMS 在 AR + flow-matching
+的 TTS 上是混沌抽样；要判定保真，需要多 seed + token 一致率 + 感知指标（盲评）。
+这两项长期项仍开放。
+
+⇒ **教训三：k-quant 在 Breeze TTS 上没有部署价值。** Q6_K 3.1G、QK_MIXED 2.9G，
+都比已验证干净的 Q8_MIXED（2.6G）又大又脏；Q6_K 相对 Q8_0 只省 14% 尺寸却换来
+尾部爆音。Q6_K 转换器能力保留（通用、正确、有单测），但不列为 Breeze 推荐档；
+Breeze 的可用档仍是 Q8_0 / Q8_MIXED / Q4_MIXED。
+
+### 4.51 TODO-004 听感轴：首轮非正式试听——内容级保真通过，跨档顺序仍不可读
+
+2026-12-21 完成（§4.50 结案后补上唯一缺失的一维：人耳）。7 档 e2e 产物
+（`out/breeze/{BF16,Q8_0,Q8_MIXED,Q4_MIXED,Q4_0,Q6_K,QK_MIXED}.wav`，同机同日同
+二进制，prompt "你好。" seed 42）交给人耳试听。
+
+**试听反馈（原文口径）**：「基本都能听到你好几个字，音调、节奏各有不同，有的几乎没有
+可用性，但是仍旧能听出是『你好』」⇒ 判**验收通过**。
+
+**这条反馈与 §4.50 的波形结论完全自洽，而且补上了它缺的那一维**：
+
+- 「仍旧能听出是『你好』」⇒ **AR token 序列分叉没有破坏语义内容**。分叉后模型重写的
+  是同一句话的另一种实现（音高、节奏、时长不同），不是噪声——这正是「分叉后
+  utterance 变成另一次抽样」这句话的人耳版本，也说明 §4.50 的「保真轴不是单调量」
+  不是「量化把模型搞坏了」，而是「量化换了实现」。
+- 「有的几乎没有可用性」⇒ 分布的**尾部**确实差到不可用（与波形对上：QK_MIXED 的
+  全程连续噪声 rms 95 / 谱质心 3815Hz；Q6_K 与 Q4_0 的句末爆音）。
+- 「音调、节奏各有不同」⇒ 差异主要落在**韵律实现**上，不是内容上。
+
+⇒ **教训一：波形统计与听感必须成对交付。** §4.50 只用 rms / tail / 谱质心判断，
+结论停在「劣化」；加上试听才看出「劣化的是实现、不是内容」。若当时只交波形，
+很容易把 k-quant 判成「模型被量化搞坏了」而错杀一档。
+
+⇒ **教训二：「验收通过」要写清它覆盖哪一维。** 本次通过覆盖的是**内容级保真**
+（说得还是「你好」），**不覆盖**：① 跨档的优劣顺序（试听明确说音调节奏各异，不能
+据此排出保真序）；② Q6_K / Q4_0 的**句末爆音**——那是真实缺陷（模型没停），即便
+内容对，工程上仍是瑕疵；③ 韵律一致性（同 prompt 跨档应给出可比实现，实际不是）。
+
+⇒ **后续（仍开放）**：正式盲评协议（多 prompt × 多 seed × A/B 随机化打分）+ 词错率
+/ 韵律相似度等可自动化的指标。当前这一轮是**单 prompt、单 seed、非盲、非正式**，
+只能作为方向性证据，不能写成「k-quant 听感达标」的结论——README 的档位推荐维持
+不变：**Q8_0 / Q8_MIXED / Q4_MIXED** 为 Breeze 可用档，Q6_K / QK_MIXED 能力保留但
+不作部署档。
