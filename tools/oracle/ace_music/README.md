@@ -168,6 +168,21 @@ python tools/oracle/ace_music/compare_dit.py \
 the per-layer dumps block by block — which says the first layer the two
 disagree at.
 
+## The spectrogram decoder
+
+[reference_decoder.py](reference_decoder.py) transcribes the upstream's
+EAR_VAE2 spectral decoder and its centered inverse STFT, so the engine's
+waveform can be compared against the reference's:
+
+```bash
+python tools/oracle/ace_music/reference_decoder.py \
+  --checkpoint models/ACE-Music-V1-Flash --frames 2 --dtype float32 \
+  --input-dump /tmp/decoder_input.bin --dump /tmp/waveform.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DECODER_INPUT=/tmp/decoder_input.bin \
+  cargo test --profile release-fast --lib ace_music::decoder_tests -- --ignored --nocapture
+```
+
 ## Status
 
 The contract, the converter, the looped language model and the stage
@@ -176,7 +191,9 @@ sixteen steps, and both front-ends reproduce the reference's prompt and its
 greedy output in BF16 and in Q8_0. The **diffusion transformer is in place
 too**: its text towers agree with the reference to 7.8 × 10⁻⁵, its main
 tower to 8.6 × 10⁻⁶ and its flow velocity to 1.2 × 10⁻⁴, while the seeded
-noise and the samplers are bit for bit. See [validation.md](validation.md) for
-the gates, including the ones the decoder still owes — **the model cannot
-produce audio yet**: what runs today is the language model stage and the
-diffusion transformer's forward.
+noise and the samplers are bit for bit. The **spectrogram decoder** agrees
+to 2.8 × 10⁻⁶ on the waveform (eight frames) and to 3.8 × 10⁻⁶ on two
+frames. See [validation.md](validation.md) for the
+gates — what is still missing is the pipeline that joins the stages: the
+music tokens have to reach the diffusion transformer and the decoder has to
+render them.

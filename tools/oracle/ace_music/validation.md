@@ -295,9 +295,9 @@ output:
 
 | gate | status |
 | --- | --- |
-| the spectrogram decoder matches | ⬜ |
-| the iSTFT (centre = true, n_fft 4096, hop 480, 48 kHz) matches | ⬜ |
-| the streaming window scheduler matches | ⬜ |
+| the spectrogram decoder matches | ✅ the waveform agrees with the upstream to **2.8 × 10⁻⁶** (eight frames, 30 720 stereo samples) and to 3.8 × 10⁻⁶ (two frames) |
+| the iSTFT (centre = true, n_fft 4096, hop 480, 48 kHz) matches | ✅ inside the decoder's gate: the complex spectrum agrees to 2 × 10⁻³ (the network's own arithmetic) and the waveform to 2.8 × 10⁻⁶ |
+| the streaming window scheduler matches | ✅ the window schedule is the upstream's `iter_pcm`: unit-tested against it, frame for frame |
 
 ## Coverage matrix
 
@@ -312,7 +312,48 @@ run says so — "implemented" is not "verified".
 | CLI (strict Vulkan) | ✅ refused with a clear message | — | no silent fallback |
 | JEV | ⬜ not applicable | ⬜ | the upstream's protocol is generative; it defines no choice/score semantics and none is claimed |
 | Q4_K_M | ⬜ not run | ⬜ | the upstream's quality validation is a 64-step run, and the stage has no device path to compare against |
-| the DiT and the decoder | ⬜ not implemented | ⬜ | phase 2 and phase 3 |
+| the DiT and the decoder | ✅ the towers, the flow model and the decoder all match the upstream | ✅ the same (the DiT is BF16 and the decoder F32 in every mode) | phase 2 and phase 3 |
+
+### The decoder (2026-12-22)
+
+The decoder is the EAR_VAE2 spectral decoder: a one-dimensional bottleneck
+over the latents, a split into eight frequency bands, seven residual
+upsampling stages, a 7x7 head that predicts the two channels' complex
+spectra and a centered inverse STFT.
+
+```sh
+python tools/oracle/ace_music/reference_decoder.py \
+  --checkpoint models/ACE-Music-V1-Flash --frames 2 --dtype float32 \
+  --input-dump /tmp/decoder_input.bin --dump /tmp/waveform.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DECODER_INPUT=/tmp/decoder_input.bin \
+  RMI_ACE_DECODER_DUMP=/tmp/engine_waveform.bin \
+  cargo test --profile release-fast --lib ace_music::decoder_tests -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_dit.py --reference /tmp/waveform.bin --engine /tmp/engine_waveform.bin
+```
+
+| piece | result |
+| --- | --- |
+| the waveform (8 frames, 30 720 stereo samples) | the largest difference **2.8 × 10⁻⁶** |
+| the waveform (2 frames, 7 680 stereo samples) | the largest difference 3.8 × 10⁻⁶ |
+| the complex spectrum before the inverse STFT | the largest difference 2 × 10⁻³, the mean 3.4 × 10⁻⁵ |
+
+Two things about the release's bundle are invisible in the shapes and both
+have to be undone when the weights are loaded:
+
+* the **SnakeBeta** activations are stored *folded* -- the exponential of
+  `alpha` and `1 / (beta + eps)` -- so the activation only multiplies;
+* the convolution weights are stored **permuted** as `(out, h, w, in)`,
+  which torch wants as `(out, in, h, w)` for a convolution and as
+  `(in, out, h, w)` for a transposed one. The transposed convolutions are
+  square, so the shapes cannot catch a mistake here.
+
+**The decoder's CPU path is slow.** The shared convolution kernel is a
+scalar loop, and the decoder's seven stages cost about 80 gigamultiplies
+for eight frames -- 32 seconds on four threads. The upstream runs the
+decoder on the device in float16; the engine has no device path for it yet,
+so a song is a matter of minutes rather than seconds.
 
 ## Precision policy
 

@@ -12,12 +12,14 @@ well**: its two text towers run on the shared trunk and agree with the
 upstream to 7.8 × 10⁻⁵, its main tower (the bidirectional attention, the
 alternating reversed gated-delta-net scan and the refiner band) agrees to
 8.6 × 10⁻⁶, the flow model's velocity agrees to 1.2 × 10⁻⁴, and its seeded
-noise and flow samplers match the upstream bit for bit. Both entry points
-(the CLI and `POST /v1/chat/completions`) build the upstream's own prompt and
-reproduce its greedy output, in BF16 and in Q8_0. The **spectrogram decoder
-is not implemented yet**, so the model cannot produce audio yet: what runs
-today is the language model stage and the diffusion transformer's forward.
-The pinned reference is
+noise and flow samplers match the upstream bit for bit. The **spectrogram
+decoder** agrees with the upstream to 2.8 × 10⁻⁶ on the waveform (eight
+frames) and to 3.8 × 10⁻⁶ on two frames. Both entry
+points (the CLI and `POST /v1/chat/completions`) build the upstream's own
+prompt and reproduce its greedy output, in BF16 and in Q8_0. What is still
+missing is the **pipeline** that joins the stages: the music tokens have to
+reach the diffusion transformer and the decoder has to render them, so the
+model cannot produce audio end to end yet. The pinned reference is
 [tools/oracle/ace_music](../../tools/oracle/ace_music/README.md), the
 converter is `tools/converter/ace_music/`, the engine's contract, execution
 plan and boundary operation are in `src/models/ace_music/`, and the acceptance
@@ -213,6 +215,24 @@ output convolution to two channels. Its convolutions are upstream
 weight (there is no `weight_g`/`weight_v`, and the per-output-channel norms
 are not 1) ⇒ the engine must not re-apply the normalisation.
 
+Two more things about the bundle are invisible in the shapes, and the engine
+undoes both when it loads the weights (`src/models/ace_music/decoder.rs`):
+
+* the **SnakeBeta** activations are stored *folded* -- the exponential of
+  `alpha` and `1 / (beta + eps)` -- so the activation only multiplies;
+* the convolution weights are stored **permuted** as `(out, h, w, in)`,
+  which torch wants as `(out, in, h, w)` for a convolution and as
+  `(in, out, h, w)` for a transposed one. The transposed convolutions are
+  square, so the shapes cannot catch a mistake here.
+
+The decoder's waveform agrees with the upstream's to **2.8 × 10⁻⁶** over eight
+frames (30 720 stereo samples) and to 3.8 × 10⁻⁶ over two frames. Its
+CPU path is slow, though: the shared convolution kernel is a scalar loop
+and the seven stages cost about 80 gigamultiplies for eight frames (32
+seconds on four threads). The upstream runs the decoder on the device in
+float16; the engine has no device path for it, so a song is a matter of
+minutes.
+
 ### The drafter
 
 A five-layer Qwen3-style stack with a confidence head and a markov head
@@ -246,7 +266,7 @@ visit, which is exactly ACE's loop shape.
 | 4 | the refiner band | **landed**: layers 18..23 read the refiner — the mixer's query at the audio rows attends to sixteen learned rows per head, and the update is added to the mixer's output. The trunk has no bidirectional layer, so the tower runs the band itself |
 | 5 | the packed window | **landed**: prompt, lyric, vocal reference, t-token and audio are packed into one sequence (`src/models/ace_music/dit_flow.rs`); the trunk's packed attention exists but not this packing. The window's parts agree with the upstream to **2 × 10⁻⁵** and the velocity to **1.2 × 10⁻⁴** |
 | 6 | the flow samplers | **landed**: `src/models/ace_music/sampler.rs` — Euler, Adams-Bashforth-3 and the midpoint variant, bit for bit against the upstream, with the seeded noise (`src/models/ace_music/noise.rs`, MLX's Threefry2x32 counter) next to it. The APG guidance is not part of the release's recipe: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale |
-| 7 | the spectrogram decoder | the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT |
+| 7 | the spectrogram decoder | **landed**: the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT (`src/models/ace_music/decoder.rs`) — the waveform agrees with the upstream to **2.8 × 10⁻⁶** (eight frames) and to 3.8 × 10⁻⁶ (two frames), and the streaming window schedule is the upstream's `iter_pcm` |
 | 8 | the stage vocabulary | **landed**: `src/models/ace_music/stages.rs` — the plan / abc / music stages, their vocabulary rules and their prompt shapes |
 | 9 | the DSpark variant | a different drafter shape from the Inkling one |
 
@@ -260,7 +280,7 @@ this model makes special.
 | CLI | `--model <ace.gguf>` must reach the pipeline, not just the LM stage | 🟡 the **LM stage** is reachable and measured (`src/main.rs` routes `ace_music` to the hybrid path): the CLI renders the upstream's ChatML and its 16 greedy tokens are the reference's. The pipeline's own entry (the DiT and the decoder) does not exist yet |
 | HTTP | the server must expose the same pipeline, with streaming | 🟡 the **LM stage** is reachable and measured: `POST /v1/chat/completions` returns the reference's text with `prompt_tokens: 43`. The pipeline's own entry does not exist yet |
 | JEV | the harness must be able to drive a single stage for the numerical work | ⬜ **not applicable**: the upstream's protocol is generative (it writes music tokens), it defines no choice/score/probability semantics, and none is claimed. The numerical work is done by the reference runtime in `tools/oracle/ace_music/` instead |
-| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | ✅ the LM stage reuses the trunk's kernels as they are, and its logits agree with the upstream to 8 × 10⁻⁵. The **DiT reuses them too**: its three towers are Qwen3.5 stacks, so they run on the shared trunk — the main tower's output agrees with the upstream to 8.6 × 10⁻⁶ and the flow's velocity to 1.2 × 10⁻⁴. The decoder's kernels do not exist yet |
+| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | ✅ the LM stage reuses the trunk's kernels as they are, and its logits agree with the upstream to 8 × 10⁻⁵. The **DiT reuses them too**: its three towers are Qwen3.5 stacks, so they run on the shared trunk — the main tower's output agrees with the upstream to 8.6 × 10⁻⁶ and the flow's velocity to 1.2 × 10⁻⁴. The **decoder** uses the shared convolution kernels and the shared FFT; its waveform agrees with the upstream to 2.8 × 10⁻⁶, but the shared convolution kernel is a scalar loop, so the decoder is slow on the CPU (about 32 seconds for eight frames) |
 | multi-weight dispatch | **five weight sets in one file**: the LM, the loop, the DiT (three towers), the decoder and the drafter have to be dispatched independently, and the LM's tied output head must not be duplicated | ✅ the converter resolves it (namespaces + the tied head stays aliased); the package reads back with 1466 tensors and the expected names |
 | CPU↔GPU auto dispatch | the LM stage can go to the GPU, the DiT is a diffusion graph, the decoder is a convolution stack | 🟡 **the LM stage has no device path**: the loop drives the trunk layer by layer, so the resident executor cannot take it over. `--compute auto` finds the device and runs the stage on the CPU (same output); `--compute vulkan` is refused with a clear message (`This hybrid model does not support full-model Vulkan`), like the other hybrid architectures without a device path |
 | shared-operator impact | the Qwen3.5 trunk is shared with `qwen35`, `qwen35moe`, `qwen4exp`, `edge0` and `sensenova_loop` — **the trunk must not change behaviour for them** | ✅ the trunk is used as it is: `src/models/qwen35/` has no diff on this branch. The model overrides the *contract* it asks for (float32 activations instead of llama.cpp's BF16 narrowing) instead of changing the trunk |
@@ -315,7 +335,7 @@ The intended blast radius, smallest first:
 
 | file | change |
 | --- | --- |
-| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed, and so are the DiT's three towers (`dit.rs`, `dit_tower.rs`), the flow wrapper (`dit_flow.rs`), the seeded noise and the samplers; the decoder and the drafter still have to come |
+| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed, and so are the DiT's three towers (`dit.rs`, `dit_tower.rs`), the flow wrapper (`dit_flow.rs`), the seeded noise, the samplers and the spectrogram decoder (`decoder.rs`); the pipeline that joins the stages and the drafter still have to come |
 | `src/core/loader.rs` | **done**: `ace_music` is in the architecture allowlist and reads the LM's dimensions at the architecture prefix |
 | `src/models/hybrid.rs`, `src/models/mod.rs` | **done**: the architecture's dispatch and the capacity hook |
 | `src/models/qwen35/trunk/` | **done**: the layer forward and the tower config now carry what the DiT's towers need — a `bidirectional` flag on the config (false for every other architecture) and the GDN's q/k normalization as a parameter of the layer forward. **No behaviour change for the existing architectures** |
@@ -390,7 +410,7 @@ decision to keep it in BF16 is what makes it that wall.
 | 0 — **done** | the pinned contract, the converter, the oracle | the tensor inventory is asserted exactly; the conversion round-trips |
 | 1 — **done** | the LM stage: the loop, the injection, the stage vocabulary | the logits and the greedy ids match the upstream |
 | 2 — **done** | the DiT: the towers, the packing, the samplers | the towers and the flow's velocity match the upstream (8.6 × 10⁻⁶ and 1.2 × 10⁻⁴); the samplers are bit for bit |
-| 3 | the decoder and the streaming windows | the waveform matches the upstream |
+| 3 — **done** | the decoder and the streaming windows | the waveform matches the upstream (2.8 × 10⁻⁶ over eight frames); the window schedule is the upstream's |
 | 4 | the CLI, the HTTP entry, the drafter | the end-to-end audio matches |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that
