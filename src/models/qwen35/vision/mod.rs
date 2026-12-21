@@ -362,16 +362,14 @@ fn apply_activation_pooled(
         for row in start..end {
             // SAFETY: the caller owns `rows * row_len` elements, and the
             // pool gives each worker a disjoint slice of the rows.
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(buffer_ptr.add(row * row_len), row_len)
-            };
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(buffer_ptr.add(row * row_len), row_len) };
             match activation {
                 VisionActivation::SiluMul => {
                     let gate_ptr = gate_ptr.expect("the GeGLU activation needs its gate");
                     // SAFETY: the gate has the same shape as the output.
-                    let gate = unsafe {
-                        std::slice::from_raw_parts(gate_ptr.add(row * row_len), row_len)
-                    };
+                    let gate =
+                        unsafe { std::slice::from_raw_parts(gate_ptr.add(row * row_len), row_len) };
                     crate::ops::silu_mul_inplace(gate, out);
                 }
                 VisionActivation::GeluF32 => {
@@ -3944,8 +3942,14 @@ mod tests {
                 ROW_LEN,
             );
             assert_eq!(
-                pooled.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                serial.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                pooled
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                serial
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
                 "the F16 GELU moved with {threads} threads"
             );
 
@@ -3959,8 +3963,14 @@ mod tests {
                 ROW_LEN,
             );
             assert_eq!(
-                pooled.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                serial_f32.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                pooled
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                serial_f32
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
                 "the F32 GELU moved with {threads} threads"
             );
 
@@ -3974,8 +3984,14 @@ mod tests {
                 ROW_LEN,
             );
             assert_eq!(
-                pooled.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                serial_geglu.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                pooled
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                serial_geglu
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
                 "the GeGLU moved with {threads} threads"
             );
         }
