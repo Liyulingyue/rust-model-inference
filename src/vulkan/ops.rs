@@ -2244,28 +2244,18 @@ impl<'a> TokenCommands<'a> {
             return Ok(());
         }
         unsafe {
-            self.context.record_buffer_copy(
+            // The copy waits for the shader that wrote the source and
+            // leaves an edge for the shader that reads the target. The
+            // edge before the copy does not wait for the host stage: the
+            // host's writes are visible at the submission, and waiting for
+            // them again costs about 55 us a layer here.
+            self.context.record_buffer_copy_device(
                 self.command,
                 *source.arena(),
                 *target.arena(),
                 source_region.offset as u64,
                 target_region.offset as u64,
                 size as u64,
-            );
-            // The copy writes with a transfer, and the shader that reads the
-            // region next needs to see it: the compute barrier only covers
-            // shader writes, so the transfer write needs its own edge.
-            let barrier = vk::MemoryBarrier::builder()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            self.context.device.cmd_pipeline_barrier(
-                self.command,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                std::slice::from_ref(&barrier),
-                &[],
-                &[],
             );
         }
         Ok(())

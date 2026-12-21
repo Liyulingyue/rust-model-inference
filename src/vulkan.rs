@@ -2225,6 +2225,59 @@ impl VulkanContext {
     }
 
     /// Caller holds the command mutex; ranges are aligned and in bounds.
+    /// The copy of a region a shader wrote, with a leaner edge.
+    ///
+    /// The general copy waits for the host stage as well, because the
+    /// host may have written the staging buffer a moment earlier. Here the
+    /// source was written by a shader earlier in the same command buffer
+    /// and the host's writes are already visible -- the submission makes
+    /// them visible -- so the edge only has to wait for the compute
+    /// stage.
+    pub(crate) unsafe fn record_buffer_copy_device(
+        &self,
+        command: vk::CommandBuffer,
+        source: GpuBuffer,
+        target: GpuBuffer,
+        source_offset: u64,
+        target_offset: u64,
+        size: u64,
+    ) {
+        let before = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&before),
+            &[],
+            &[],
+        );
+        self.device.cmd_copy_buffer(
+            command,
+            source.buffer,
+            target.buffer,
+            &[vk::BufferCopy {
+                src_offset: source_offset,
+                dst_offset: target_offset,
+                size,
+            }],
+        );
+        let after = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&after),
+            &[],
+            &[],
+        );
+    }
+
     pub(crate) unsafe fn record_buffer_copy(
         &self,
         command: vk::CommandBuffer,
