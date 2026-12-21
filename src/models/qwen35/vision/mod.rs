@@ -71,6 +71,101 @@ fn load_source_weight<'a, S: TensorSource + ?Sized>(
     Ok(weight)
 }
 
+/// Whether the tower's projections may run on the device.
+///
+/// Off by default. The tower is the base of a dozen models whose vision
+/// output is verified bit for bit against llama.cpp, so TODO-058 asks for
+/// the F16 difference to be measured before the branch is rolled out.
+///
+/// The shared device gate has the last word: a CPU compute policy keeps
+/// the projection on the host even with this set.
+#[cfg(feature = "vulkan")]
+fn device_matmul_enabled() -> bool {
+    std::env::var_os("RMI_VISION_DEVICE_MATMUL").is_some()
+}
+
+/// Whether the tower's attention may run on the device.
+///
+/// The attention is the whole cost of a ViT layer (the projections and the
+/// norms together are a few percent of it), and it is quadratic in the
+/// patch count: 2304 patches for a 768x768 image. It is off by default for
+/// the same reason the projections are: every model that shares this tower
+/// has its own oracle to re-run.
+#[cfg(feature = "vulkan")]
+fn device_attention_enabled() -> bool {
+    std::env::var_os("RMI_VISION_DEVICE_ATTENTION").is_some()
+}
+
+/// The device-side attention for the ViT layers.
+///
+/// The tower attends over every patch in both directions, so the runtime
+/// is driven with `causal: false` and the usual `1/sqrt(head_dim)` scale.
+/// The device wants the `[tokens, heads, head_dim]` layout while the ViT
+/// keeps `[heads, tokens, head_dim]`, so the caller repacks both ways.
+#[cfg(feature = "vulkan")]
+struct DeviceAttention {
+    runtime: crate::vulkan::ops::AttentionRuntime,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+}
+
+#[cfg(feature = "vulkan")]
+impl DeviceAttention {
+    fn new(tokens: usize, heads: usize, head_dim: usize) -> Option<Self> {
+        let context = crate::ops::get_vulkan_context()?;
+        let width = heads * head_dim;
+        let runtime =
+            crate::vulkan::ops::AttentionRuntime::new(context, (tokens * width, tokens * width))
+                .ok()?;
+        Some(Self {
+            runtime,
+            tokens,
+            heads,
+            head_dim,
+        })
+    }
+}
+
+/// Run one projection on the device under the CPU's float contract.
+///
+/// The CPU's batched F16 kernel rounds the activation to F16 and then runs
+/// an F16xF16 dot (`forward_batched` rounds once per token and the dot
+/// carries the SIMD dispatch). The device's F16 kernels round the
+/// activation in registers too, so the two sides see the same activation
+/// and only the reduction order can differ.
+///
+/// The single-token CPU path keeps the activation in F32 instead (the
+/// F16xF32 kernel skips the rounding), so a one-row projection is left
+/// to the host: the device would round where the host does not.
+///
+/// BF16 towers carry the activation in F32 instead of rounding it (their
+/// kernel is the plain one), and the device's BF16 path does the same, so
+/// the two sides agree on the products and only the reduction order can
+/// differ.
+///
+/// Returns `false` when the device declines the shape, and the caller
+/// then runs the CPU path.
+#[cfg(feature = "vulkan")]
+fn try_device_matmul(
+    pool: &Arc<ComputePool>,
+    weight: &Weight<'_>,
+    input: &[f32],
+    output: &mut [f32],
+) -> bool {
+    if !matches!(weight.ggml_type, GGMLType::F16 | GGMLType::BF16)
+        || weight.n_in == 0
+        || weight.n_out == 0
+    {
+        return false;
+    }
+    let n_tokens = input.len() / weight.n_in;
+    if n_tokens < 2 || input.len() % weight.n_in != 0 || output.len() != n_tokens * weight.n_out {
+        return false;
+    }
+    weight.try_vulkan_rows(input, output, n_tokens, Some(pool))
+}
+
 /// Batched matmul for one projection.
 ///
 /// `RMI_SCALAR=1` selects the parity contract for both dtypes this encoder
@@ -179,6 +274,13 @@ fn matmul_weight_batch_pooled(
     let n_tokens = input.len() / n_in;
     debug_assert_eq!(input.len(), n_tokens * n_in);
     debug_assert_eq!(output.len(), n_tokens * n_out);
+    // The device branch is opt-in (see `device_matmul_enabled`): the tower
+    // is shared by a dozen models whose vision output is verified bit for
+    // bit against llama.cpp.
+    #[cfg(feature = "vulkan")]
+    if device_matmul_enabled() && try_device_matmul(pool, weight, input, output) {
+        return;
+    }
     if n_tokens < pool.n_threads() * 4 {
         // Not enough work to justify dispatch overhead: fall back to the
         // single-threaded batched path (matches the original behaviour).
@@ -518,6 +620,10 @@ pub struct VisionEncoder<'a> {
     pub mm_2_weight: &'a [u8],
     pub mm_2_bias: Option<Vec<f32>>,
     pub precomputed: Option<VisionPrecomputed<'a>>,
+    /// The device-side ViT attention, built on first use. `None` until
+    /// then and after a device failure, in which case the CPU path runs.
+    #[cfg(feature = "vulkan")]
+    device: std::cell::RefCell<Option<DeviceAttention>>,
 }
 
 pub struct VisionPrecomputed<'a> {
@@ -1036,10 +1142,97 @@ impl<'a> VisionEncoder<'a> {
             mm_2_bias,
             precomputed: Some(precomputed),
             pool,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
         })
     }
 
     pub fn precompute(&mut self) {}
+
+    /// Run the ViT attention on the device. `false` means the caller should
+    /// use the CPU path.
+    ///
+    /// The ViT attends over every patch in both directions, so the runtime
+    /// is driven with `causal: false`.
+    #[cfg(feature = "vulkan")]
+    fn device_attention(
+        &self,
+        attn_buf: &[f32],
+        out_buf: &mut [f32],
+        packed_qkv: &mut [f32],
+        packed_out: &mut [f32],
+        n_tokens: usize,
+        n_head: usize,
+        d_head: usize,
+        scale: f32,
+    ) -> bool {
+        if n_tokens == 0 || n_head == 0 || d_head == 0 {
+            return false;
+        }
+        // The cached runtime must not outlive the policy that created it: a
+        // CPU scope has to stay on the CPU even though the arena is warm.
+        if !crate::ops::gpu_requested()
+            || crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Cpu
+        {
+            return false;
+        }
+        let width = n_head * d_head;
+        let mut cell = self.device.borrow_mut();
+        let stale = cell.as_ref().is_none_or(|device| {
+            device.tokens != n_tokens || device.heads != n_head || device.head_dim != d_head
+        });
+        if stale {
+            *cell = DeviceAttention::new(n_tokens, n_head, d_head);
+        }
+        let Some(device) = cell.as_mut() else {
+            return false;
+        };
+        // The ViT keeps [head, token, dim]; the device wants [token, head, dim].
+        for part in 0..3usize {
+            let head_base = part * n_head * n_tokens * d_head;
+            let part_base = part * n_tokens * width;
+            for head in 0..n_head {
+                let source_base = head_base + head * n_tokens * d_head;
+                for token in 0..n_tokens {
+                    let dst = part_base + token * width + head * d_head;
+                    let src = source_base + token * d_head;
+                    packed_qkv[dst..dst + d_head].copy_from_slice(&attn_buf[src..src + d_head]);
+                }
+            }
+        }
+        let spec = crate::ops::nn::AttentionSpec {
+            query_tokens: n_tokens,
+            key_tokens: n_tokens,
+            query_heads: n_head,
+            key_value_heads: n_head,
+            head_dim: d_head,
+            causal: false,
+            scale,
+        };
+        let plane = n_tokens * width;
+        if device
+            .runtime
+            .forward(
+                &packed_qkv[..plane],
+                &packed_qkv[plane..2 * plane],
+                &packed_qkv[2 * plane..3 * plane],
+                packed_out,
+                spec,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // Back to [head, token, dim].
+        for head in 0..n_head {
+            for token in 0..n_tokens {
+                let src = token * width + head * d_head;
+                let dst = head * n_tokens * d_head + token * d_head;
+                out_buf[dst..dst + d_head].copy_from_slice(&packed_out[src..src + d_head]);
+            }
+        }
+        true
+    }
 
     pub fn encode_image(
         &self,
@@ -1880,133 +2073,154 @@ impl<'a> VisionEncoder<'a> {
         let attn_buf = &scratch.attn_buf[..3 * n_head * n_tokens * d_head];
         let windowed = !window_ids.is_empty() && (il + 1) % cfg.n_wa_pattern != 0;
 
-        let scores = scratch.score_buf.as_mut_ptr();
-        let out_buf = scratch.attn_out_buf.as_mut_ptr();
-        struct PtrWrap(*mut f32);
-        unsafe impl Sync for PtrWrap {}
-        unsafe impl Send for PtrWrap {}
-        impl PtrWrap {
-            unsafe fn slice(&self, offset: usize, len: usize) -> &mut [f32] {
-                std::slice::from_raw_parts_mut(self.0.add(offset), len)
+        // The attention is the whole cost of a ViT layer, so it runs on the
+        // device. A windowed layer stays on the host: the shared runtime
+        // expresses a full bidirectional attention, not a window mask.
+        #[cfg(feature = "vulkan")]
+        let device_used = {
+            let out = &mut scratch.attn_out_buf[..n_head * n_tokens * d_head];
+            let packed = &mut scratch.device_qkv[..];
+            let packed_out = &mut scratch.device_out[..];
+            !windowed
+                && device_attention_enabled()
+                && self.device_attention(
+                    attn_buf, out, packed, packed_out, n_tokens, n_head, d_head, scale,
+                )
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let device_used = false;
+
+        if !device_used {
+            let scores = scratch.score_buf.as_mut_ptr();
+            let out_buf = scratch.attn_out_buf.as_mut_ptr();
+            struct PtrWrap(*mut f32);
+            unsafe impl Sync for PtrWrap {}
+            unsafe impl Send for PtrWrap {}
+            impl PtrWrap {
+                unsafe fn slice(&self, offset: usize, len: usize) -> &mut [f32] {
+                    std::slice::from_raw_parts_mut(self.0.add(offset), len)
+                }
             }
-        }
 
-        let sw = PtrWrap(scores);
-        let ow = PtrWrap(out_buf);
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = crate::ops::has_avx2_fma();
+            let sw = PtrWrap(scores);
+            let ow = PtrWrap(out_buf);
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = crate::ops::has_avx2_fma();
 
-        self.pool.clone().compute(move |ith, nth| {
-            let per_worker = n_head.div_ceil(nth);
-            let h_start = (ith * per_worker).min(n_head);
-            let h_end = (h_start + per_worker).min(n_head);
-            for h in h_start..h_end {
-                let q_base = h * n_tokens * d_head;
-                let k_base = n_head * n_tokens * d_head + h * n_tokens * d_head;
-                let v_base = 2 * n_head * n_tokens * d_head + h * n_tokens * d_head;
-                let score_off = h * n_tokens * n_tokens;
-                unsafe {
-                    let score_slice = sw.slice(score_off, n_tokens * n_tokens);
-                    let out_slice = ow.slice(h * n_tokens * d_head, n_tokens * d_head);
-                    #[cfg(target_arch = "aarch64")]
-                    let mut value_column = vec![0.0f32; n_tokens];
-                    for t in 0..n_tokens {
-                        let q_ptr = attn_buf.as_ptr().add(q_base + t * d_head);
-                        // The AVX2 QK kernel has no window awareness, so windowed
-                        // layers fall through to the masked scalar path.
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 && !windowed {
-                            unsafe {
-                                attention_qk_avx2(
-                                    q_ptr,
-                                    attn_buf.as_ptr().add(k_base),
-                                    &mut score_slice[t * n_tokens..t * n_tokens + n_tokens],
-                                    n_tokens,
-                                    d_head,
-                                    scale,
-                                );
-                            }
-                        } else {
-                            for s in 0..n_tokens {
-                                if windowed && window_ids[t] != window_ids[s] {
-                                    score_slice[t * n_tokens + s] = f32::NEG_INFINITY;
-                                    continue;
-                                }
-                                let k_ptr = attn_buf.as_ptr().add(k_base + s * d_head);
-                                let mut sum = 0.0f32;
-                                for i in 0..d_head {
-                                    sum += *q_ptr.add(i) * *k_ptr.add(i);
-                                }
-                                score_slice[t * n_tokens + s] = sum * scale;
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            let q_slice = std::slice::from_raw_parts(q_ptr, d_head);
-                            for s in 0..n_tokens {
-                                if windowed && window_ids[t] != window_ids[s] {
-                                    score_slice[t * n_tokens + s] = f32::NEG_INFINITY;
-                                    continue;
-                                }
-                                let k_ptr = attn_buf.as_ptr().add(k_base + s * d_head);
-                                let k_slice = std::slice::from_raw_parts(k_ptr, d_head);
-                                let dot = dot_f32(q_slice, k_slice, d_head);
-                                score_slice[t * n_tokens + s] = dot * scale;
-                            }
-                        }
-                        softmax_inplace(&mut score_slice[t * n_tokens..t * n_tokens + n_tokens]);
-
-                        let out_base = t * d_head;
-                        for d in 0..d_head {
-                            out_slice[out_base + d] = 0.0;
-                        }
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            for s in 0..n_tokens {
-                                let sc = score_slice[t * n_tokens + s];
+            self.pool.clone().compute(move |ith, nth| {
+                let per_worker = n_head.div_ceil(nth);
+                let h_start = (ith * per_worker).min(n_head);
+                let h_end = (h_start + per_worker).min(n_head);
+                for h in h_start..h_end {
+                    let q_base = h * n_tokens * d_head;
+                    let k_base = n_head * n_tokens * d_head + h * n_tokens * d_head;
+                    let v_base = 2 * n_head * n_tokens * d_head + h * n_tokens * d_head;
+                    let score_off = h * n_tokens * n_tokens;
+                    unsafe {
+                        let score_slice = sw.slice(score_off, n_tokens * n_tokens);
+                        let out_slice = ow.slice(h * n_tokens * d_head, n_tokens * d_head);
+                        #[cfg(target_arch = "aarch64")]
+                        let mut value_column = vec![0.0f32; n_tokens];
+                        for t in 0..n_tokens {
+                            let q_ptr = attn_buf.as_ptr().add(q_base + t * d_head);
+                            // The AVX2 QK kernel has no window awareness, so windowed
+                            // layers fall through to the masked scalar path.
+                            #[cfg(target_arch = "x86_64")]
+                            if use_avx2 && !windowed {
                                 unsafe {
-                                    attn_scaled_add_avx2(
-                                        &mut out_slice[out_base..out_base + d_head],
-                                        attn_buf.as_ptr().add(v_base + s * d_head),
-                                        sc,
+                                    attention_qk_avx2(
+                                        q_ptr,
+                                        attn_buf.as_ptr().add(k_base),
+                                        &mut score_slice[t * n_tokens..t * n_tokens + n_tokens],
+                                        n_tokens,
                                         d_head,
+                                        scale,
                                     );
                                 }
-                            }
-                        } else {
-                            for s in 0..n_tokens {
-                                let sc = score_slice[t * n_tokens + s];
-                                let v_ptr = attn_buf.as_ptr().add(v_base + s * d_head);
-                                for d in 0..d_head {
-                                    out_slice[out_base + d] += sc * *v_ptr.add(d);
+                            } else {
+                                for s in 0..n_tokens {
+                                    if windowed && window_ids[t] != window_ids[s] {
+                                        score_slice[t * n_tokens + s] = f32::NEG_INFINITY;
+                                        continue;
+                                    }
+                                    let k_ptr = attn_buf.as_ptr().add(k_base + s * d_head);
+                                    let mut sum = 0.0f32;
+                                    for i in 0..d_head {
+                                        sum += *q_ptr.add(i) * *k_ptr.add(i);
+                                    }
+                                    score_slice[t * n_tokens + s] = sum * scale;
                                 }
                             }
-                        }
-                        #[cfg(target_arch = "aarch64")]
-                        for d in 0..d_head {
-                            out_slice[out_base + d] = attention_value_dot(
-                                &attn_buf[v_base..v_base + n_tokens * d_head],
-                                &score_slice[t * n_tokens..t * n_tokens + n_tokens],
-                                n_tokens,
-                                d_head,
-                                d,
-                                &mut value_column,
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                let q_slice = std::slice::from_raw_parts(q_ptr, d_head);
+                                for s in 0..n_tokens {
+                                    if windowed && window_ids[t] != window_ids[s] {
+                                        score_slice[t * n_tokens + s] = f32::NEG_INFINITY;
+                                        continue;
+                                    }
+                                    let k_ptr = attn_buf.as_ptr().add(k_base + s * d_head);
+                                    let k_slice = std::slice::from_raw_parts(k_ptr, d_head);
+                                    let dot = dot_f32(q_slice, k_slice, d_head);
+                                    score_slice[t * n_tokens + s] = dot * scale;
+                                }
+                            }
+                            softmax_inplace(
+                                &mut score_slice[t * n_tokens..t * n_tokens + n_tokens],
                             );
-                        }
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                        for s in 0..n_tokens {
-                            let v_ptr = attn_buf.as_ptr().add(v_base + s * d_head);
-                            let value = std::slice::from_raw_parts(v_ptr, d_head);
-                            vec_mad_f32(
-                                &mut out_slice[out_base..out_base + d_head],
-                                value,
-                                score_slice[t * n_tokens + s],
-                            );
+
+                            let out_base = t * d_head;
+                            for d in 0..d_head {
+                                out_slice[out_base + d] = 0.0;
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if use_avx2 {
+                                for s in 0..n_tokens {
+                                    let sc = score_slice[t * n_tokens + s];
+                                    unsafe {
+                                        attn_scaled_add_avx2(
+                                            &mut out_slice[out_base..out_base + d_head],
+                                            attn_buf.as_ptr().add(v_base + s * d_head),
+                                            sc,
+                                            d_head,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for s in 0..n_tokens {
+                                    let sc = score_slice[t * n_tokens + s];
+                                    let v_ptr = attn_buf.as_ptr().add(v_base + s * d_head);
+                                    for d in 0..d_head {
+                                        out_slice[out_base + d] += sc * *v_ptr.add(d);
+                                    }
+                                }
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            for d in 0..d_head {
+                                out_slice[out_base + d] = attention_value_dot(
+                                    &attn_buf[v_base..v_base + n_tokens * d_head],
+                                    &score_slice[t * n_tokens..t * n_tokens + n_tokens],
+                                    n_tokens,
+                                    d_head,
+                                    d,
+                                    &mut value_column,
+                                );
+                            }
+                            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                            for s in 0..n_tokens {
+                                let v_ptr = attn_buf.as_ptr().add(v_base + s * d_head);
+                                let value = std::slice::from_raw_parts(v_ptr, d_head);
+                                vec_mad_f32(
+                                    &mut out_slice[out_base..out_base + d_head],
+                                    value,
+                                    score_slice[t * n_tokens + s],
+                                );
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
         t_attn = t_attn_start.elapsed().as_secs_f64();
 
         let t_attn_out_start = std::time::Instant::now();
@@ -2594,6 +2808,12 @@ pub struct VisionScratchpad {
     separate_qkv_buf: Vec<f32>,
     pub attn_buf: Vec<f32>,
     pub attn_out_buf: Vec<f32>,
+    /// The device attention's packed `[token, head, dim]` planes and its
+    /// output, staged for the host-to-device copy.
+    #[cfg(feature = "vulkan")]
+    device_qkv: Vec<f32>,
+    #[cfg(feature = "vulkan")]
+    device_out: Vec<f32>,
     pub score_buf: Vec<f32>,
     pub proj_buf: Vec<f32>,
     pub ffn_buf: Vec<f32>,
@@ -2619,6 +2839,10 @@ impl VisionScratchpad {
             separate_qkv_buf: Vec::new(),
             attn_buf: Vec::new(),
             attn_out_buf: Vec::new(),
+            #[cfg(feature = "vulkan")]
+            device_qkv: Vec::new(),
+            #[cfg(feature = "vulkan")]
+            device_out: Vec::new(),
             score_buf: Vec::new(),
             proj_buf: Vec::new(),
             ffn_buf: Vec::new(),
@@ -2666,6 +2890,11 @@ impl VisionScratchpad {
             checked_len("attn_buf", &[3, n_head, n_tokens, d_head])?,
             0.0,
         );
+        #[cfg(feature = "vulkan")]
+        {
+            self.device_qkv.resize(3 * n_tokens * n_head * d_head, 0.0);
+            self.device_out.resize(n_tokens * n_head * d_head, 0.0);
+        }
         self.attn_out_buf.resize(
             checked_len("attn_out_buf", &[n_head, n_tokens, d_head])?,
             0.0,
@@ -3320,6 +3549,138 @@ mod tests {
     }
     use super::*;
 
+    /// The F16 difference between the host and the device on this tower
+    /// (TODO-058, step 1).
+    ///
+    /// The tower is the base of a dozen models whose vision output is
+    /// verified bit for bit against llama.cpp, so the projections may only
+    /// move to the device once the F16 difference is measured and bounded.
+    /// The host is the reference: it is the path that is bit exact against
+    /// llama.cpp today.
+    ///
+    /// The image is synthetic on purpose: the tower's numerics do not
+    /// depend on the content, only on the shape, and a synthetic image
+    /// keeps the test runnable without a fixture file.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires RMI_QWEN35_MMPROJ and a hardware Vulkan device"]
+    fn qwen35_vision_device_f16_difference() {
+        use crate::compute::ComputePolicy;
+
+        // The device path needs the GPU requested on this thread: in a test
+        // build the request is thread local, and the tower's projections are
+        // dispatched from the calling thread.
+        crate::ops::enable_gpu();
+
+        let path = std::env::var("RMI_QWEN35_MMPROJ").expect("set RMI_QWEN35_MMPROJ");
+        let source: Arc<dyn crate::core::tensor::TensorSource> =
+            Arc::new(crate::GGUFLoader::from_file(&path).expect("open the mmproj"));
+        let pool = Arc::new(ComputePool::new(4));
+        let mut encoder = VisionEncoder::from_source(source.as_ref(), Arc::clone(&pool)).unwrap();
+        encoder.precompute();
+
+        // A deterministic gradient at the model's own resolution.
+        let width = encoder.config.image_size;
+        let height = encoder.config.image_size;
+        let mut pixels = image::RgbImage::new(width as u32, height as u32);
+        for y in 0..height {
+            for x in 0..width {
+                let value = ((x * 7 + y * 13) % 256) as u8;
+                pixels.put_pixel(
+                    x as u32,
+                    y as u32,
+                    image::Rgb([value, value / 2, 255 - value]),
+                );
+            }
+        }
+        let image = image::DynamicImage::ImageRgb8(pixels);
+        let grid = qwen_smart_resize(width, height, &encoder.config).unwrap();
+        let normalized = crate::app::media::normalize_resized_image(
+            &image,
+            grid.image_width(),
+            grid.image_height(),
+            &encoder.config.image_mean,
+            &encoder.config.image_std,
+        )
+        .unwrap();
+
+        let encode = |mode: &str| -> (Vec<f32>, Option<crate::vulkan::ComputeStats>) {
+            let device = mode != "cpu";
+            let scope = if device {
+                ComputePolicy::Vulkan.enter_legacy_scope()
+            } else {
+                ComputePolicy::Cpu.enter_legacy_scope()
+            };
+            let _scope = scope;
+            for flag in ["RMI_VISION_DEVICE_MATMUL", "RMI_VISION_DEVICE_ATTENTION"] {
+                match mode {
+                    "device" => std::env::set_var(flag, "1"),
+                    "attention" if flag.ends_with("ATTENTION") => std::env::set_var(flag, "1"),
+                    "matmul" if flag.ends_with("MATMUL") => std::env::set_var(flag, "1"),
+                    _ => std::env::remove_var(flag),
+                }
+            }
+            // The per-layer trace says where the difference starts.
+            if let Ok(prefix) = std::env::var("RMI_QWEN35_TRACE") {
+                let path = format!("{prefix}.{mode}.jsonl");
+                std::env::set_var("RMI_PARITY_TRACE", path);
+            }
+            let mut scratch = VisionScratchpad::new(&encoder.config);
+            let started = std::time::Instant::now();
+            encoder
+                .encode_image(
+                    &normalized,
+                    grid.image_width(),
+                    grid.image_height(),
+                    &mut scratch,
+                    &pool,
+                )
+                .unwrap();
+            eprintln!("[{mode}] tower {:.3}s", started.elapsed().as_secs_f64());
+            let stats = crate::ops::get_vulkan_context().map(|context| context.compute_stats());
+            (scratch.projected.clone(), stats)
+        };
+
+        let (reference, _) = encode("cpu");
+        let (actual, stats) = encode(&std::env::var("RMI_QWEN35_MODE").unwrap_or_default());
+        if let Some(stats) = stats {
+            eprintln!(
+                "[device] submissions={} uploads={} upload_bytes={} host_write_bytes={} host_read_bytes={} peak_bytes={}",
+                stats.submissions,
+                stats.static_uploads,
+                stats.static_upload_bytes,
+                stats.host_write_bytes,
+                stats.host_read_bytes,
+                stats.peak_allocation_bytes,
+            );
+        }
+        assert_eq!(reference.len(), actual.len());
+
+        let mut difference = 0.0f64;
+        let mut norm = 0.0f64;
+        let mut max_abs = 0.0f64;
+        let mut scale = 0.0f64;
+        let mut identical = 0usize;
+        for (&a, &b) in actual.iter().zip(&reference) {
+            let delta = f64::from(a) - f64::from(b);
+            difference += delta * delta;
+            norm += f64::from(b) * f64::from(b);
+            max_abs = max_abs.max(delta.abs());
+            scale = scale.max(f64::from(b).abs());
+            if a.to_bits() == b.to_bits() {
+                identical += 1;
+            }
+        }
+        let relative_l2 = (difference / norm.max(f64::MIN_POSITIVE)).sqrt();
+        let scaled_max_abs = max_abs / scale.max(f64::MIN_POSITIVE);
+        eprintln!(
+            "projected: relative_l2={relative_l2:.6e} max_abs={max_abs:.6e} \
+             scaled_max_abs={scaled_max_abs:.6e} identical={identical}/{}",
+            reference.len()
+        );
+        assert!(relative_l2.is_finite() && scaled_max_abs.is_finite());
+    }
+
     fn test_pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(1))
     }
@@ -3605,6 +3966,8 @@ mod tests {
             mm_2_bias: None,
             precomputed: Some(native),
             pool: Arc::new(ComputePool::new(1)),
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
         };
         let mut scratch = VisionScratchpad::new(&config);
         scratch.patch_embd = vec![0.];
@@ -3713,6 +4076,8 @@ mod tests {
             mm_2_weight: &mm2,
             mm_2_bias: None,
             precomputed: None,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
             pool: std::sync::Arc::new(crate::core::thread_pool::ComputePool::new(2)),
         };
         let block_order = [0.0, 1.0, 4.0, 5.0, 2.0, 3.0, 6.0, 7.0];
@@ -3818,6 +4183,8 @@ mod tests {
             mm_2_weight: &[],
             mm_2_bias: None,
             precomputed: None,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
             pool: std::sync::Arc::new(crate::core::thread_pool::ComputePool::new(2)),
         };
         let position_data: Vec<u8> = [0.0f32, 10.0, 20.0, 30.0]
