@@ -5636,17 +5636,17 @@ WOD-E2E demo 场景跑起来后，设备路径一段一段补齐，剩下的是�
 **实测**（本机：NVIDIA 机器 / aarch64，20 核，121 GiB 统一内存，驱动 580.173.02；
 官方 demo 单场景，三视角 × 四帧，50 点轨迹，`--num-steps 10`）：
 
-| 配置 | 墙钟 | 用户 CPU | planner 阶段 |
-| --- | ---: | ---: | ---: |
-| 全 CPU | 16m56.2s | 10594 s | 166.7s |
-| 仅 VLM 上设备 | 10m15.9s | 1388 s | 164.1s |
-| VLM + planner 投影上设备 | 9m43.6s | 918 s | 132.1s |
-| VLM + planner 投影 + attention 上设备 | **7m34.4s** | 791 s | **7.6s** |
+| 配置 | 墙钟 | 用户 CPU | vision | prefill | planner |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全 CPU | 16m56.2s | 10594 s | 85.3s | 761.2s | 166.7s |
+| 仅 VLM 上设备 | 10m15.9s | 1388 s | — | — | 164.1s |
+| VLM + planner 投影上设备 | 9m43.6s | 918 s | — | — | 132.1s |
+| VLM + planner 投影 + attention 上设备 | 7m34.4s | 791 s | 83.6s | 360.4s | 7.6s |
+| **＋ BF16 投影走并行补偿路径** | **3m15.0s** | 778 s | 83.4s | **100.8s** | 9.4s |
 
-⇒ 端到端 2.24×。**planner 的 attention 上设备是最大的一笔**：标量 kernel 要为
-每个 query、每个 head 把整个 scene KV 走一遍，planner 阶段因此从 166.7s 掉到
-7.6s。常驻 VLM 图把 prefill 从 761.2s 压到 363.1s，planner 的投影级 offload
-再贡献 32s。
+⇒ 端到端 **5.22×**（vs 全 CPU）。两笔最大的：planner 的 attention 上设备（planner
+阶段 166.7s → 7.6s，标量 kernel 要为每个 query、每个 head 走一遍整个 scene KV）；
+**共享的 BF16 matmul 路径**（prefill 360.4s → 100.8s，见下）。
 
 **要做什么**（按收益排序）：
 ① **planner 常驻设备图**：现在每个投影、每个 attention 各付一次 fence（本机约
@@ -5660,33 +5660,44 @@ WOD-E2E demo 场景跑起来后，设备路径一段一段补齐，剩下的是�
    `--planner` / `--perception`，要按能力命名补一条路由；
 ⑤ CLIP 视觉塔的设备路径（并入 TODO-058）。
 
-**prefill 现在是大头**（本机 363.1s / 共 454s），而且它卡在**共享的 qwen35 设备
-路径**上，不是 Qwen-Drive 自己的问题：
+**prefill 的真根因在共享的 BF16 matmul 路径**（不是 Qwen-Drive 自己的问题）：
 
-- 这个 VLM 是 dense qwen35，没有 `recurrent_layers` 元数据 ⇒ 用默认的
-  `full_attention_interval=4` ⇒ **32 层里 24 层是递归（SSM）层**，只有 8 层是
-  全注意力层。
-- 设备的 SSM kernel（`shaders/glsl/qwen35_recurrent_ssm.comp`）**只按 value head
-  分组**（`dispatch_grid(v_heads, ...)`），每个 workgroup 再**串行**扫完 chunk 的
-  64 行 ⇒ 并行度只有 16×64 线程，GPU 跑在 95% 利用率但只有 ~70 W。
-- 测得：**每个 64 行 chunk 6.40 s**（记录+提交 0.004 s、回读 0.000 s，时间全在等
-  fence）；把 chunk 加宽到 512 行 ⇒ 54 s/chunk，**每 token 成本不变** ⇒ 是延迟
-  受限，不是吞吐受限。SSM 的 FLOPs 整个 prefill 才 ~44 GFLOP，不是算力问题。
-- 对照：全 CPU 的同一段 prefill 是 761.2s（≈28 GFLOPS 有效吞吐），设备 363.1s
-  （≈60 GFLOPS）⇒ 设备快一倍，但离硬件能力差两个数量级。
-- 试过把常驻设备图关掉、让 CPU 路径的密集层投影走设备 offload（混合执行）：
-  **24 分钟没跑完 prefill**（常驻图 6 分钟）⇒ 这条路更慢，不要走。
+- 这个 VLM 的权重是 BF16，且模型用的是 llama.cpp 的 **BF16 激活 + 标量累加
+  契约**（`BF16Kernel::with_bf16_input` → `ActivationMode::ScalarReference`）：
+  激活先舍入到 BF16，乘积在 F32 里**精确**，和用 **F64 累加**后一次性舍入。
+  设备要跟它逐位一致，就不能用普通的 F32 累加（差 ~1 ULP），得带**补偿**。
+- 设备侧原来把这个契约落在 shader 的**串行补偿路径**上（`reduction_lanes = 1`）：
+  一个线程算一个输出元素、逐列串行、权重访存完全不合并、也没有 batch 复用 ⇒
+  64 行 chunk 的每层投影要 57~85 ms，整个 prefill 的权重流量 = 矩阵大小 ×
+  token 行数（本机 FFN 一次 94 MB × 64 ≈ 6 GB）⇒ 实际是**带宽受限**，不是算力
+  受限。
+- 现在改成**并行补偿路径**：4 lane（NEON）/ 8 lane（AVX2，与主机 kernel 的 FMA
+  流同数），每个 lane 用补偿对累加自己的列，再把各 lane 的补偿对合并；四行
+  token 共享一次权重读取（`batch_rows = 4`）。权重流量降 4 倍、访存变合并 ⇒
+  每层投影快 3.6~4.9×（FFN gate+up：84.9ms → 24.3ms）。
+- **数值不变**：补偿对保证求和仍是正确舍入 ⇒ 设备输出与改前**逐字节一致**
+  （真实场景跑测 `max_abs_diff = 0`），设备↔CPU 的 BF16 检查也是**逐位**一致
+  （`max_abs = 0`）。这是硬约束：`compute::linear` 的
+  `rounded_bf16_prepared_linear_matches_cpu_with_tails` 钉的就是它。
+- **踩过的坑**：补偿的两个字必须 `precise`，否则编译器可以重结合/收缩补偿算术，
+  结果就与主机差 1 ULP——症状是「快路径跑得飞快但对拍差 1 ULP」。
 
-⇒ 要动的是**共享 qwen35 设备路径**：把 SSM 的扫描并行化（状态维可以按 head×row
-拆开，状态更新逐元素独立；输出那步需要一次跨 workgroup 归约），或者给递归层一条
-CPU（NEON）与设备混合的路径。这属于共享设施的改动，要按仓库规范单独立项、跑
-qwen35 / qwen4 的回归。
+⇒ 剩下的空间在**访存**：现在每层投影仍要把激活按输出行重读一遍（FFN 一次
+6 GB 的 L2 流量），要再快需要**分块 matmul**（把输入行搬进 shared memory 再算
+多个输出行），这是共享路径的独立立项。
 
-**数值提醒**：设备路径与 CPU 路径不是逐位一致（BF16 累加顺序不同），本机实测轨迹
-最大绝对差 0.0403 m / 量程 6.4 m，其中几乎全部来自 VLM 常驻图，planner 的设备
-kernel 贡献 ~0.001 m ⇒ **CPU 路径仍是位级参考**，设备路径按容差验收。
+**顺带更正一个曾经的误判**：prefill 慢**不是** SSM 递归层造成的。逐段量过：
+SSM dispatch（`qwen35_recurrent_ssm.comp`，32 个 workgroup 串行扫 64 行）一个
+64 行 chunk 只要 **7.5 ms**，24 层合计 180 ms，相对 360 s 的 prefill 可以忽略。
+真正的量级差在权重投影上——**先量每一段的耗时，再下结论**。
+
+**数值提醒**：设备路径与 CPU 路径不是逐位一致（BF16 累加顺序、attention 归约
+不同），本机实测轨迹最大绝对差 0.0403 m / 量程 6.4 m，其中几乎全部来自 VLM 常驻
+图，planner 的设备 kernel 贡献 ~0.001 m ⇒ **CPU 路径仍是位级参考**，设备路径按
+容差验收。
 
 **关联**：`src/models/qwen_drive/weights.rs`、`src/models/qwen_drive/planning.rs`、
 `src/models/qwen_drive/perception/ops.rs`、`src/vulkan/qwen_drive.rs`、
+`src/vulkan/qwen35.rs`、`src/vulkan/ops.rs`、`shaders/glsl/bf16_matmul.comp`、
 `src/app/qwen_drive.rs`、`src/app/cli/types.rs`、`tools/oracle/qwen_drive/README.md`、
 TODO-058。

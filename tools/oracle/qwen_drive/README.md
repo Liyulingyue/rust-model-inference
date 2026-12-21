@@ -122,15 +122,16 @@ frames each, 50-point trajectory, `--num-steps 10`):
 | `--compute cpu` | 16m56.2s | 10594 s | 11.4 GiB |
 | VLM on the device, planner on the host | 10m15.9s | 1388 s | 18.5 GiB |
 | `--compute vulkan`, planner projections on the device | 9m43.6s | 918 s | 19.1 GiB |
-| `--compute vulkan`, planner attention on the device too | **7m34.4s** | 791 s | 19.1 GiB |
+| `--compute vulkan`, planner attention on the device too | 7m34.4s | 791 s | 19.1 GiB |
+| the same, with the shared BF16 projection path parallelised | **3m15.0s** | 778 s | 18.7 GiB |
 
-End to end the device path is 2.24x faster. The phase split is
+End to end the device path is 5.22x faster. The phase split is
 `vision=85.3s prefill=761.2s planner=166.7s` on the host and
-`vision=82.3s prefill=363.1s planner=7.6s` on the device: the resident VLM
-graph halves the prefill, and the planner's phase drops from 166.7s to 7.6s
-once its attention leaves the host, because the scalar kernel walks the
-whole scene KV for every query and every head. The planner's
-projection-level offload is worth 32s of that.
+`vision=83.4s prefill=100.8s planner=9.4s` on the device: the planner's
+phase drops from 166.7s to 7.6s once its attention leaves the host, because
+the scalar kernel walks the whole scene KV for every query and every head,
+and the prefill drops from 360.4s to 100.8s once the shared BF16 projection
+path stops running one output element per thread (see below).
 
 The device path is numerically close to the CPU path but not bit-identical:
 the trajectories differ by at most 0.0403 m over a 6.4 m range (0.63%). The
@@ -145,14 +146,24 @@ the RMSNorm and the adaLN fusion also stay on the host, and they need their
 own device kernels (the three-axis waypoint mRoPE is not the four-axis
 interleaved one the text tower uses).
 
-The VLM prefill is the largest remaining phase (363.1s of the 454s), and it
+The VLM prefill is the largest remaining phase (100.8s of the 194s), and it
 is held back by the shared Qwen3.5 device path rather than by anything
-Qwen-Drive does: this VLM has 24 recurrent (SSM) layers out of 32, and the
-device SSM kernel dispatches one workgroup per value head and walks the
-chunk's rows serially, so the prefill runs at about 60 GFLOPS. A wider
-prefill chunk does not help (512 rows cost 54s against 6.4s for 64 rows,
-the same per token), and running the dense layers on the device while the
-recurrent ones stay on the host is slower still.
+Qwen-Drive does. Its projections are BF16 under the llama.cpp contract (the
+activation is rounded to BF16 and the sum is the correctly rounded one, which
+the host gets by accumulating in F64), and the device used to run that
+contract one output element per thread: the weights were re-read for every
+token row, so a chunk's projections moved the whole weight matrix once per
+token row. The device now keeps the contract (a compensated pair carries the
+sum, so the result is still the correctly rounded one) and splits the
+columns over four lanes, which shares each weight read over four token rows
+and makes the reads coalesced. The projections are 3.6x to 4.9x faster and
+the device output is byte for byte the one the serial path produced.
+
+What is left in the prefill is the traffic: every projection still reads the
+activation once per output row, so a tiled matmul (the activation in shared
+memory, several output rows per workgroup) is the next step. The recurrent
+layers are not the problem: their scan takes 7.5ms per 64-row chunk, and
+this VLM has 24 of them out of 32 layers.
 
 ## Validation
 
