@@ -556,7 +556,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
 - [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
-      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-133](#todo-133-edgein-omni-2b-在-m4-上持续实时全双工)。
+      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 - [ ] **pipeline 编号没有单一来源：撞号是静默的** ——
       `src/vulkan/ops.rs` 里 pipeline 的编号是 `const XXX: usize = N`，而 shader 表是
       同一文件里一张**按顺序排的数组** ⇒ **编号就是表里的下标**，两张表必须**手工同步**。
@@ -5218,7 +5218,7 @@ F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / d
 **触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
 
 
-### TODO-133: EdgeIn-Omni-2B 在 M4 上持续实时全双工
+### TODO-135: EdgeIn-Omni-2B 在 M4 上持续实时全双工
 
 [PR #420](https://github.com/Liyulingyue/rust-model-inference/pull/420) 的
 [分段实测](../../tools/oracle/edgeinstant/streaming.md)和[逐次记录](../../tools/oracle/edgeinstant/streaming-m4.json)
