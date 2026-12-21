@@ -162,6 +162,9 @@ pub struct CliOptions {
     /// asked for it. Without this flag the guard would also reject the
     /// default and block plain-text Qwen3-VL entirely.
     pub kv_format_explicit: bool,
+    /// The legacy parser falls back to F16 for unknown values. Entry points
+    /// that validate all their options can reject that fallback explicitly.
+    pub invalid_kv_cache: bool,
     /// True when `--serve` was passed. The server owns the WeVisOne
     /// prediction route, so it accepts `--wevisone-decoder` without a
     /// `--wevisone-request` file.
@@ -315,16 +318,16 @@ impl CliOptions {
             Some("audio")
         } else if self.video.is_some() {
             Some("video")
+        } else if self.planner.is_some() {
+            Some("planner")
+        } else if self.perception.is_some() {
+            Some("perception")
         } else if self.mmproj.is_some() {
             Some("mmproj")
         } else if self.vae.is_some() {
             Some("vae")
         } else if self.text_encoder.is_some() {
             Some("text-encoder")
-        } else if self.planner.is_some() {
-            Some("planner")
-        } else if self.perception.is_some() {
-            Some("perception")
         } else if self.laya_request.is_some() {
             Some("laya")
         } else if self.longcat_kind.is_some() {
@@ -480,6 +483,12 @@ pub struct QwenDriveCliOptions {
     pub samples: usize,
     pub steps: usize,
     pub seed: i64,
+    /// The requested backend.
+    ///
+    /// Qwen-Drive runs three graphs with different device coverage, so the
+    /// policy travels with the request instead of being read back from the
+    /// process-wide legacy scope.
+    pub compute: crate::compute::ComputePolicy,
 }
 
 pub fn parse_embedding_output(value: Option<&str>) -> Result<EmbeddingOutput, String> {

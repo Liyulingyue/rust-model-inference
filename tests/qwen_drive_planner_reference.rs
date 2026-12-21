@@ -286,7 +286,9 @@ fn qwen_drive_planner_real_weight_trace() {
         std::env::remove_var("RMI_PARITY_FILTER");
     }
     let source = GGUFLoader::from_file(&path).expect("load planner GGUF");
-    let expert = PlanningExpert::from_source(&source).expect("load planning expert");
+    let expert =
+        PlanningExpert::from_source(&source, rust_model_inference::compute::ComputePolicy::Cpu)
+            .expect("load planning expert");
     let output = expert
         .sample(
             &scene_cache(),

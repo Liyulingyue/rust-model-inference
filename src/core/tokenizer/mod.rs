@@ -43,11 +43,10 @@ enum PreTokenizer {
     /// Differs from `Qwen2` in that punctuation immediately preceding a
     /// letter (`!hello`) is split off as its own token.
     Spark2_5,
-    /// MiniCPM5 (openbmb/MiniCPM5-1B, MiniCPM5-2.6B). GPT-2 style BPE
-    /// (`tokenizer.ggml.model = "gpt2"`) with a pre-split regex that
-    /// chunks numbers into 1-3 digit runs before the standard GPT-2
-    /// split. Mirrors llama.cpp's `LLAMA_VOCAB_PRE_TYPE_MINICPM5`.
+    /// Dense MiniCPM5 and GLM-4's legacy scanner with one-pass digit chunking.
     Minicpm5,
+    /// MiniCPM5 MoE applies llama.cpp's number split before the word scanner.
+    Minicpm5Moe,
     /// GPT-4o / Phi-4 / tiktoken-cl100k style. Like LlamaBpe but the
     /// word regex separates uppercase and lowercase runs (`iPhone` ->
     /// `i` + `Phone`) and digits are chunked 1-3 at a time. Mirrors
@@ -901,15 +900,19 @@ impl BPETokenizer {
                     PreTokenizer::LlamaBpe
                 }
                 Some(MetaValue::String(value)) if value == "k2-horizon" => PreTokenizer::K2Horizon,
-                Some(MetaValue::String(value)) if value == "minicpm5" => PreTokenizer::Minicpm5,
+                Some(MetaValue::String(value)) if value == "minicpm5" => {
+                    if get_meta("general.architecture")
+                        .as_ref()
+                        .and_then(MetaValue::to_string_val)
+                        == Some("minicpm5_moe")
+                    {
+                        PreTokenizer::Minicpm5Moe
+                    } else {
+                        PreTokenizer::Minicpm5
+                    }
+                }
                 Some(MetaValue::String(value)) if value == "gpt-4o" => PreTokenizer::Gpt4o,
                 Some(MetaValue::String(value)) if value == "inkling2" => PreTokenizer::Inkling2,
-                // GLM-4 (THUDM) uses standard GPT-2 byte-level BPE
-                // (`tokenizer.ggml.model = "gpt2"`). The chunked-digit
-                // regex from Minicpm5 happens to be a superset, so
-                // reusing it is safe — the extra digit-chunking never
-                // fires on GLM-4 inputs that Minicpm5 would handle
-                // differently.
                 Some(MetaValue::String(value)) if value == "glm4" => PreTokenizer::Minicpm5,
                 // Mistral 3 / Tekken (`harshatheg/Ministral-3-3B-Instruct-2512-GGUF`):
                 // vocab is GPT-2 byte-level BPE with a Mistral-flavored
@@ -1054,10 +1057,13 @@ impl BPETokenizer {
         // literal happens to spell a ChatML marker (that's the
         // `normal_control_looking_literal_has_no_chatml_semantic_name`
         // contract: literals alone do not confer special semantics).
-        let force_semantic_registration = matches!(pre, PreTokenizer::Minicpm5);
+        let force_semantic_registration =
+            matches!(pre, PreTokenizer::Minicpm5 | PreTokenizer::Minicpm5Moe);
         let semantic_literals: &[(&str, &str)] = match pre {
             PreTokenizer::HunyuanDense | PreTokenizer::Hunyuan => HUNYUAN_SEMANTIC_TOKENS,
-            PreTokenizer::LlamaBpe | PreTokenizer::Minicpm5 => LLAMA_BPE_SEMANTIC_TOKENS,
+            PreTokenizer::LlamaBpe | PreTokenizer::Minicpm5 | PreTokenizer::Minicpm5Moe => {
+                LLAMA_BPE_SEMANTIC_TOKENS
+            }
             PreTokenizer::K2Horizon => K2_HORIZON_SEMANTIC_TOKENS,
             _ => QWEN_SEMANTIC_TOKENS,
         };
@@ -1508,8 +1514,14 @@ impl<'a> StreamingDecoder<'a> {
 
 impl StreamingDecoder<'_> {
     pub fn push(&mut self, id: u32) -> String {
+        self.push_with_special(id, self.render_special)
+    }
+
+    /// Override the control-token rendering policy for this piece while
+    /// keeping the decoder's UTF-8 buffer across token boundaries.
+    pub(crate) fn push_with_special(&mut self, id: u32, render_special: bool) -> String {
         self.pending
-            .extend(self.tokenizer.token_piece_bytes(id, self.render_special));
+            .extend(self.tokenizer.token_piece_bytes(id, render_special));
         let mut output = String::new();
 
         loop {
@@ -2467,6 +2479,9 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
     if pre == PreTokenizer::Inkling2 {
         return scan_inkling2_ranges(text);
     }
+    if pre == PreTokenizer::Minicpm5Moe {
+        return scan_minicpm5_ranges(text);
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let values: Vec<char> = chars.iter().map(|(_, value)| *value).collect();
     let byte_at = |index: usize| {
@@ -2586,10 +2601,7 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
             // Digit runs are one pre-token by default (`\p{N}+` in the GPT-2
             // style word regex).
             //
-            // K2Horizon / Minicpm5 / Gpt4o chunk them into 1-3 digit pieces:
-            // llama.cpp implements Minicpm5 by first running `\p{N}{1,3}` over
-            // the text and then the standard GPT-2 split, and Gpt4o is
-            // `\p{N}{1,3}` directly.
+            // These variants chunk digit runs in the word scanner.
             //
             // Mellum2 splits them into *single* digits: llama.cpp applies
             // `\p{N}` as a separate first pass
@@ -2674,6 +2686,52 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
     }
 
     ranges
+}
+
+fn scan_minicpm5_ranges(text: &str) -> Vec<Range<usize>> {
+    use std::sync::OnceLock;
+    use tokenizers::utils::SysRegex;
+    static NUMBERS: OnceLock<SysRegex> = OnceLock::new();
+    let numbers = NUMBERS.get_or_init(|| SysRegex::new(r"\p{N}{1,3}").expect("valid number regex"));
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    // llama.cpp applies the digit regex before the GPT-2-style word scan.
+    // A space run before a number is trailing whitespace in its fragment.
+    for (a, b) in numbers.find_iter(text) {
+        ranges.extend(
+            scan_qwen_ranges(&text[start..a], PreTokenizer::Minicpm5)
+                .into_iter()
+                .map(|part| start + part.start..start + part.end),
+        );
+        ranges.push(a..b);
+        start = b;
+    }
+    ranges.extend(
+        scan_qwen_ranges(&text[start..], PreTokenizer::Minicpm5)
+            .into_iter()
+            .map(|part| start + part.start..start + part.end),
+    );
+    ranges
+}
+
+#[cfg(test)]
+#[test]
+fn minicpm5_moe_isolates_numbers_before_scanning_whitespace() {
+    for (input, expected) in [
+        ("hi  123456", ["hi", "  ", "123", "456"]),
+        ("we\t\t１２３４５", ["we", "\t\t", "１２３", "４５"]),
+    ] {
+        let parts: Vec<_> = scan_qwen_ranges(input, PreTokenizer::Minicpm5Moe)
+            .into_iter()
+            .map(|range| &input[range])
+            .collect();
+        assert_eq!(parts, expected);
+    }
+    let parts: Vec<_> = scan_qwen_ranges("hi  123456", PreTokenizer::Minicpm5)
+        .into_iter()
+        .map(|range| &"hi  123456"[range])
+        .collect();
+    assert_eq!(parts, ["hi", " ", " ", "123", "456"]);
 }
 
 fn scan_inkling2_ranges(text: &str) -> Vec<Range<usize>> {

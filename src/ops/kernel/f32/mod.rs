@@ -11,8 +11,14 @@
 //! - `avx2.rs`    — AVX2+FMA f32×f32 matmul (Breeze `--quant f32` warm path).
 //! - `neon.rs`    — NEON f32×f32 matmul.
 //!
-//! TODO-005 in `docs/TODO.md` tracks the broader plan to share a single
-//! `matmul_f32_vs_f32_simd` core across BF16/F16/F32.
+//! The three dtypes share one `avx2_matmul_packed!` macro; what stays per
+//! dtype is the unpack (F32 is a plain `loadu`), because load/convert is the
+//! dtype's own difference.  The convergence plan -- "one
+//! `matmul_f32_vs_f32_simd` core for BF16/F16/F32" -- was closed on
+//! 2026-12-16 as "the macro is the convergence point": a generic function
+//! plus an unpack trait compiles to the same machine code, so it buys
+//! nothing measurable while risking the md5 baselines.  See
+//! `docs/develop/COMPLETED_NOTES.md` §4.41.
 
 use super::Kernel;
 use std::borrow::Cow;
@@ -414,8 +420,9 @@ impl Kernel for F32Kernel<'_> {
 
 /// F32×F32 row-dispatch helper that selects AVX2 / NEON / scalar at runtime.
 /// Mirrors `bf16::BF16Kernel::forward_f32_rows` and lives here so the BF16 /
-/// F32 SIMD paths stay symmetric and can later converge into a single
-/// `matmul_f32_vs_f32_simd` core (TODO-005).
+/// F32 SIMD paths stay symmetric.  The two dtypes share the
+/// `avx2_matmul_packed!` macro; the unpack is the only per-dtype difference
+/// (`docs/develop/COMPLETED_NOTES.md` §4.41).
 pub(crate) fn forward_f32_rows_dispatch(
     weight: &[u8],
     input: &[f32],

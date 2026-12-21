@@ -178,6 +178,8 @@ fn dense_shape(model: &Qwen3Model, kv_format: KvFormat) -> DenseShape {
         n_embd: c.n_embd,
         n_ff: c.n_ff,
         n_layer: c.n_layer,
+        n_physical_layer: c.n_layer,
+        loop_final_norm: false,
         n_head: c.n_head,
         n_head_kv: c.n_head_kv,
         n_embd_head_k: c.n_embd_head_k,

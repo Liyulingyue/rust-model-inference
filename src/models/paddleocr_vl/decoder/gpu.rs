@@ -165,6 +165,8 @@ fn shape() -> DenseShape {
         n_embd: WIDTH,
         n_ff: MLP,
         n_layer: LAYERS,
+        n_physical_layer: LAYERS,
+        loop_final_norm: false,
         n_head: HEADS,
         n_head_kv: KV_HEADS,
         n_embd_head_k: DIM,
