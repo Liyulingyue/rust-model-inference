@@ -6363,7 +6363,7 @@ impl<'a> Qwen3Ops<'a> {
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
         // with the existing cooperative reduction on the tested devices.
-        if push.len() == 26 && push[22] == 0 {
+        if push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             if let Some(paired) = self
                 .paired_k_pipeline(pipeline)
@@ -6394,9 +6394,10 @@ impl<'a> Qwen3Ops<'a> {
         // sentinels. A single-slot selected projection still keeps the row
         // kernel because the cooperative dispatch cannot vary its mapping by
         // slot.
-        let all_expert_slots = push.len() == 26 && push[22] != 0 && push[25] >= u32::MAX - 1;
+        let all_expert_slots =
+            push.len() == ROWS_PUSH_WORDS && push[22] != 0 && push[25] >= u32::MAX - 1;
         if matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
-            && push.len() == 26
+            && push.len() == ROWS_PUSH_WORDS
             && ((push[21] == 1 && push[22] == 0) || all_expert_slots)
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
@@ -6430,7 +6431,7 @@ impl<'a> Qwen3Ops<'a> {
         if pipeline == Q4_0_MATMUL
             && self.q8_tiled
             && tiled_matmul_enabled()
-            && push.len() == 26
+            && push.len() == ROWS_PUSH_WORDS
             && push[21] == 1
             && push[22] == 0
             && push[14] == 0
@@ -6449,7 +6450,7 @@ impl<'a> Qwen3Ops<'a> {
         if pipeline == Q8_MATMUL_GROUPED
             && self.q8_tiled
             && tiled_matmul_enabled()
-            && push.len() == 26
+            && push.len() == ROWS_PUSH_WORDS
             && push[22] == 0
             && push[21] == 1
             && push[2] >= 256
@@ -11521,6 +11522,14 @@ pub(crate) fn f32_dot_lanes() -> u32 {
     }
 }
 
+/// The number of push constant words the row matmul recorder builds.
+///
+/// The length is also how the dispatchers recognise a row push (the
+/// k-quant cooperative kernels read slots the row push defines), so the
+/// block and those checks share this constant: growing one without the
+/// other silently stops the cooperative kernels from being selected.
+const ROWS_PUSH_WORDS: usize = 26;
+
 #[allow(clippy::too_many_arguments)]
 fn matmul_rows_push(
     arena_size: usize,
@@ -11533,7 +11542,7 @@ fn matmul_rows_push(
     n_in: usize,
     token_rows: usize,
     input_stride: usize,
-) -> Result<([u32; 26], [u32; 3]), VulkanError> {
+) -> Result<([u32; ROWS_PUSH_WORDS], [u32; 3]), VulkanError> {
     let format = bindings.weight_format(outputs.len())?;
     format.with_mode(bindings.weight_mode).validate()?;
     let (block_elements, block_bytes, _) = format.layout();
@@ -11552,7 +11561,7 @@ fn matmul_rows_push(
     let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
     let is_float = format.with_mode(bindings.weight_mode).uses_f32_input();
     let blocks = n_in / block_elements;
-    let mut push = [0; 26];
+    let mut push = [0; ROWS_PUSH_WORDS];
     if format == GpuWeightFormat::F32 {
         // F32 has no activation scales; scalar Oracle mode sums rounded products widely.
         push[1] = if bindings.weight_mode == GpuMatmulMode::F32Dot16 {
@@ -11656,7 +11665,38 @@ fn matmul_rows_push(
         };
     }
     if format == GpuWeightFormat::BF16 && bindings.weight_mode == GpuMatmulMode::RoundedBf16 {
-        push[1] = 1;
+        // This mode is the host's scalar BF16 contract: the activation is
+        // rounded to BF16, the products of a BF16 weight and a BF16
+        // activation are exact in F32, and the sum is the correctly rounded
+        // one -- the host gets that by accumulating in F64. The device has
+        // to round the same way, so its kernel carries the sum in a
+        // compensated pair and rounds the activation itself.
+        //
+        // The lanes split the columns: four on NEON, eight on AVX2, the
+        // same stream counts the host's vector kernels use. The
+        // compensation is what makes the split safe -- the sum stays the
+        // correctly rounded one whatever order the lanes add up in -- and
+        // the shared weight read over four token rows is what makes it
+        // fast.
+        //
+        // The serial lane is the fallback for a host without a vector
+        // kernel: it is the compensated sum the contract pins, and it is
+        // the path this mode used everywhere before.
+        push[1] = if crate::ops::has_avx2_fma() && n_in >= 8 {
+            8
+        } else if crate::ops::has_neon() && n_in >= 4 {
+            4
+        } else {
+            1
+        };
+        // The kernel rounds the activation; the serial lane rounds it too.
+        //
+        // The flag rides in the Q8_K scale-stride slot, which the float
+        // formats never use: their activations are F32, so the quantized
+        // activation slots stay zero. The push length is a layout sentinel
+        // elsewhere (the k-quant cooperative dispatch checks it), so the
+        // block keeps its size and this flag borrows a dead slot instead.
+        push[20] = 1;
     }
     // Raw-F32 affine input does not use Q8 stride; this slot carries code width.
     match format {
@@ -12896,7 +12936,13 @@ fn check_weight_format(context: &VulkanContext, name: &str) -> Result<(), String
         GpuWeightFormat::Q8_0 => 1024,
         GpuWeightFormat::MlxAffine4 | GpuWeightFormat::MlxAffine8 => 1024,
     };
-    check_weight_matvec(context, name, format, n_in, 65)
+    check_weight_matvec(context, name, format, n_in, 65)?;
+    if format == GpuWeightFormat::BF16 {
+        // The rounded activation is a separate device mode with a separate
+        // shader path, so it needs its own comparison with the host.
+        check_weight_matvec_with_activation(context, name, format, n_in, 65, true)?;
+    }
+    Ok(())
 }
 
 fn check_weight_matvec(
@@ -12905,6 +12951,22 @@ fn check_weight_matvec(
     format: GpuWeightFormat,
     n_in: usize,
     n_out: usize,
+) -> Result<(), String> {
+    check_weight_matvec_with_activation(context, name, format, n_in, n_out, false)
+}
+
+/// The device matvec against the host's, with the activation rounded to
+/// BF16 first when the checkpoint asks for it.
+///
+/// The rounded contract has its own device mode, and the mode is a separate
+/// code path in the shader, so it needs its own check.
+fn check_weight_matvec_with_activation(
+    context: &VulkanContext,
+    name: &str,
+    format: GpuWeightFormat,
+    n_in: usize,
+    n_out: usize,
+    rounded_activation: bool,
 ) -> Result<(), String> {
     let layout = ArenaLayout::for_dims(n_in.max(n_out), n_out, 1, 1, n_in)
         .map_err(|error| error.to_string())?;
@@ -12929,15 +12991,27 @@ fn check_weight_matvec(
     let mut scales = vec![0.0; n_in / 32];
     let cpu_t = std::time::Instant::now();
     crate::ops::quantize_q8_0_into(&input, n_in, &mut q8, &mut scales);
-    let expected = cpu_weight_matvec(format, &weight, &input, &q8, &scales, n_in, n_out);
+    let expected = cpu_weight_matvec_with_activation(
+        format,
+        &weight,
+        &input,
+        &q8,
+        &scales,
+        n_in,
+        n_out,
+        rounded_activation,
+    );
     let cpu_elapsed = cpu_t.elapsed().as_secs_f64();
     let buffer = unsafe { context.upload_static(&weight) }.map_err(|error| error.to_string())?;
     let gpu_t = std::time::Instant::now();
     let result = (|| -> Result<(), String> {
         let mut ops = Qwen3Ops::new(context, layout, 2).map_err(|error| error.to_string())?;
-        let bindings = ops
-            .bind_weight_buffers(&[buffer], &[format])
-            .map_err(|error| error.to_string())?;
+        let bindings = if rounded_activation {
+            ops.bind_weight_buffers_mode(&[buffer], &[format], GpuMatmulMode::RoundedBf16)
+        } else {
+            ops.bind_weight_buffers(&[buffer], &[format])
+        }
+        .map_err(|error| error.to_string())?;
         ops.write_f32(layout.x, &input)
             .map_err(|error| error.to_string())?;
         let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
@@ -12982,15 +13056,20 @@ fn check_weight_matvec(
         // Same matmul on both sides, so the wall-clock ratio is the effective
         // throughput ratio for this shape.
         let macs = (n_in * n_out) as f64;
+        let label = if rounded_activation {
+            format!("{name}_rounded_bf16")
+        } else {
+            name.to_string()
+        };
         println!(
-            "operator={name} matvec gpu={:.3}ms ({:.2} GINTOP/s) cpu={:.3}ms ({:.2} GINTOP/s) ratio={:.1}x",
+            "operator={label} matvec gpu={:.3}ms ({:.2} GINTOP/s) cpu={:.3}ms ({:.2} GINTOP/s) ratio={:.1}x",
             gpu_elapsed * 1e3,
             macs / gpu_elapsed / 1e9,
             cpu_elapsed * 1e3,
             macs / cpu_elapsed / 1e9,
             cpu_elapsed / gpu_elapsed,
         );
-        check_close(name, got, &expected, tolerance, tolerance)
+        check_close(&label, got, &expected, tolerance, tolerance)
     })();
     let cleanup = unsafe { context.destroy_completed_buffers(&[buffer]) };
     result.and(cleanup.map_err(|error| error.to_string()))
@@ -13506,6 +13585,24 @@ fn cpu_weight_matvec(
     n_in: usize,
     n_out: usize,
 ) -> Vec<f32> {
+    cpu_weight_matvec_with_activation(format, weight, input, q8, scales, n_in, n_out, false)
+}
+
+/// The same matvec, with the activation rounded to BF16 first.
+///
+/// The host's BF16 kernel rounds the activation when the checkpoint asks
+/// for it, and the device follows the same contract, so the check needs a
+/// CPU reference that rounds too.
+fn cpu_weight_matvec_with_activation(
+    format: GpuWeightFormat,
+    weight: &[u8],
+    input: &[f32],
+    q8: &[u8],
+    scales: &[f32],
+    n_in: usize,
+    n_out: usize,
+    rounded_activation: bool,
+) -> Vec<f32> {
     let mut output = vec![0.0; n_out];
     match format {
         GpuWeightFormat::MlxAffine4 | GpuWeightFormat::MlxAffine8 => {
@@ -13780,7 +13877,11 @@ fn cpu_weight_matvec(
             );
         }
         GpuWeightFormat::BF16 => {
-            let kernel = crate::ops::kernel::bf16::BF16Kernel::new(weight);
+            let kernel = if rounded_activation {
+                crate::ops::kernel::bf16::BF16Kernel::with_bf16_input(weight)
+            } else {
+                crate::ops::kernel::bf16::BF16Kernel::new(weight)
+            };
             crate::ops::kernel::Kernel::forward(&kernel, input, &mut output, n_in, n_out);
         }
         GpuWeightFormat::F32 => {
