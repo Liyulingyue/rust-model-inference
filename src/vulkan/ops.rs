@@ -2787,6 +2787,8 @@ impl BatchedLinearRuntime {
                 n_in,
             )?;
         }
+        // The host reads the output out of the mapping right after the wait.
+        unsafe { self.ops.context.host_read_barrier(commands.command) };
         commands.submit_and_wait()?;
         output[..count].copy_from_slice(self.ops.read_f32(self.layout.output, count)?);
         Ok(())
@@ -2921,6 +2923,8 @@ impl BatchedLinearRuntime {
                 first_n_in,
             )?;
         }
+        // The host reads the outputs out of the mapping right after the wait.
+        unsafe { self.ops.context.host_read_barrier(commands.command) };
         commands.submit_and_wait()?;
         for (slot, output) in outputs.iter_mut().enumerate() {
             let count = output.len();
@@ -3256,6 +3260,8 @@ impl Conv3dRuntime {
             &push,
             dispatch,
         );
+        // The host reads the output out of the mapping right after the wait.
+        unsafe { self.ops.context.host_read_barrier(commands.command) };
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(or, output.len())?);
         Ok(())
@@ -4979,6 +4985,9 @@ impl AttentionRuntime {
             false,
             false,
         )?;
+        // The host reads the output out of the mapping right after the wait,
+        // so the device's writes have to have reached the host by then.
+        unsafe { self.ops.context.host_read_barrier(commands.command) };
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
@@ -5305,6 +5314,8 @@ impl Conv2dRuntime {
         }
         self.ops
             .record_linear_dispatch(&commands, F16_MATMUL_TILED, bindings, &push, dispatch);
+        // The host reads the output out of the mapping right after the wait.
+        unsafe { self.ops.context.host_read_barrier(commands.command) };
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
@@ -6111,22 +6122,7 @@ impl<'a> Qwen3Ops<'a> {
         let Some(staging) = self.staging else {
             // The fence orders execution, but shader writes must also become
             // visible to the host before it reads the mapped logits.
-            unsafe {
-                let barrier = vk::MemoryBarrier::builder()
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                    )
-                    .dst_access_mask(vk::AccessFlags::HOST_READ);
-                self.context.device.cmd_pipeline_barrier(
-                    commands.command,
-                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    std::slice::from_ref(&barrier),
-                    &[],
-                    &[],
-                );
-            }
+            unsafe { self.context.host_read_barrier(commands.command) };
             self.context.submit_commands(&mut commands.guard)?;
             output.copy_from_slice(self.read_f32(region, output.len())?);
             return Ok(());
