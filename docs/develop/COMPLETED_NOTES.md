@@ -3300,3 +3300,481 @@ F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
   门槛说明）。
 - **结论**：解码 GEMV 无收益，prefill/batched 有 1.1-1.33×；接线为 AVX-512 级
   机器（Granite Rapids / Zen 5）铺路，未测机器无回归（dispatch 按检测位回退）。
+
+### 4.42 Breeze 的 Vulkan 接线：`linear()` 单点收口，以及「门禁必须在调用线程」这道契约的两次学费
+
+2026-12-18 完成（Q8_0 档 auto 分发打通；按既定验收口径「Q8_0 档 auto 分发成功
+即全部成功」）。
+
+**接线面为什么是一处函数**：breeze 全部 matmul 都汇聚在
+`src/models/breeze/transformer.rs` 的 `linear()`——Q/K/V/O、FFN gate/up/down，
+以及 `mod.rs` 的 lm_head、depth_projection、text_encoder projection 全部经它。
+所以接线是 EG2（embeddinggemma2/text.rs `Linear::forward_rows`）模式的复刻：
+
+- `weight.try_vulkan_rows(input, &mut out, rows, None)`——共享门禁按形状决定
+  （rows≥4、`shape_pays_for_dispatch`、进程级 policy；CPU policy 或无设备返回
+  false）。pool 传 `None` 是 dit.rs 先例：breeze 的调用方不在 ComputePool 里。
+- 门禁拒绝后**无条件** `disable_gpu_matmul_for_scope()` 再走 `forward_batched`：
+  逐行 CPU kernel 若再一 token 一 token 地向设备塞量化工作，代价比整个 batch 还高。
+- 策略传递：`from_source` 降级为 CPU 兼容别名，新增
+  `from_source_with_compute`（先 `check_build` 再加载）；CLI 侧 `--gpu` 从
+  「不支持」改为其本义 `--compute auto` 别名，`configure_cli()` 的 scope 全程持有。
+
+**验证矩阵**（L20、Q8_0、threads=16、seed 42、同一 prompt）：CPU / auto /
+严格 vulkan / `--gpu` / `--compute cpu` 五路 wav **md5 全部一致**
+（`adf73de9...`）——设备 F16 dot 没有改任何一位；auto 单跑 193 次设备分发，
+权重常驻 ~1.8GB、峰值显存 3.7GB。计时：代表对 CPU 26.5s → auto 21.7s，但本机
+vllm 常驻邻居把单次计时抹上 ±20% 噪声（auto 复跑 23.9s、CPU 复跑 22.7s）——
+**计时不可作证，md5 与 trace 才是证据**。`--compute vulkan` 的
+`backend=partial mode=tts` 警告如实：codec、norm、采样仍在 CPU，breeze 不进
+`has_complete_device_path` 名单是诚实而非缺陷。
+
+**第一笔学费：构建档与 feature 正交**。release-fast 默认**不开** vulkan feature，
+第一枪 `--compute auto` 打着「成功」旗号走完了全程——stderr 里一行
+`compute requested=Auto backend=Cpu reason=build_without_vulkan`。跑
+`RMI_COMPUTE_TRACE=1`、数 `backend=Vulkan` 行数，才算设备真上过。「编译通过 +
+退出码 0」对设备路径是假阳性。
+
+**第二笔学费（本次返工的实质）**：首版接线把 GPU 门禁留在 `pool.install`
+包住的 generate 里——production 能上设备（rayon worker 读进程级 flag，193 trace
+实证），但 `BREEZE_GGUF=... cargo test --features vulkan -- --ignored` 的
+parity replay 直接 panic：`GPU policy queried from a rayon worker`（
+`src/ops/float.rs:91`，恒定编译进 test+vulkan 档的 refuse guard）。修法不是放松
+guard，而是满足它声明的契约：
+
+- `generate` 回调用线程执行，GPU 决策（linear 里的门禁）留在调用线程；
+- transformer 自持模型池的 Arc，`forward` 把 `install` **收窄到 attention 的
+  `par_chunks_mut` 一处**——纯 CPU 行并行仍用专用池，且 par 闭包里没有门禁
+  查询；
+- codec 的 rayon 消费本来就不在模型池之下（CLI 线程 ambient），不受影响。
+
+重构后 vulkan 构建下 replay 全绿，CPU/auto/vulkan 三路 CLI md5 仍逐位一致。
+
+⇒ **教训：EG2 先例只覆盖了门禁的「形状面」，没覆盖「线程面」。**「拒绝后无条件
+CPU scope」防的是设备被小形状反复穿透；「决策必须发生在调用线程或 ComputePool」
+（`core/thread_pool.rs` 的 refuse guard 只在 test 构建恒定编译）防的是决策发生
+在看不见请求的线程上。后者在 production 永远静默成功（进程级 flag），只有
+replay-with-vulkan 这类负路径才暴露。给新模型接设备前先问一句：**它的 forward
+是不是被 `pool.install` 包住的？** 是的话先拆 install，再谈门禁。
+
+### 4.43 TODO-013 P1：REPL multi-turn history——转发入口收薄，`conversation_tokens` 才是现成设施
+
+2026-12-18 完成（P1 档：lfm2/lfm2moe 家族 history + `/clear` `/system` `/exit`
++ `--thinking` 全路径透传；streaming / KV 增量 / qwen35 history 留后续档）。
+
+**侦察阶段最重要发现：multi-turn 设施早就存在，缺的只是 CLI 接线**。
+`prompt/jinja.rs` 的 `conversation_tokens`（含 `--jinja` 模板渲染 + fallback）
+与 `ChatMessage::text` 早已就位，`build_lfm2_chat_prompt_with_thinking` 本就接受
+`&[Lfm2Message]`——HTTP 路径（PR #118）用的就是它们。所以模型侧的改法不是
+「给 `run_inference` 加 history 参数」去动公共签名，而是**新增 turns 入口、原入口
+降级为单条 user 的转发**：
+
+- `lfm2::run_inference_turns(source, &[Lfm2Message], ...) -> Result<String, String>`：
+  `conversation_tokens` 优先、`build_lfm2_chat_prompt_with_thinking` fallback
+  （保持与 one-shot 相同的 precedence——`--jinja` 对 LFM2.5 不是装饰性的），
+  生成的 ids 由 `run_inference_stream` 回传后 `decode(ids, false)` 返回。
+- `lfm2moe::run_inference_with_batch_turns` 同构。
+- 原 `run_inference` / `run_inference_with_batch` 转发单条 user + `.map(drop)`，
+  **CLI/benchmark/oracle 调用点零改动**——`run_inference_stream` 返回值从 `()`
+  变 `Vec<u32>` 是唯一的外溢，调用方（vision tail）补 `.map(drop)` 即可。
+
+**REPL 侧的取舍**：`repl_action(line)` 解析器拆成无 source 依赖的纯函数才可单测
+（`/exit` 全局；`/clear`/`/system` 仅 history arch 生效，其他 arch 打印提示而非
+报错；**未识别 `/xxx` 当普通 Prompt 发给模型**——llama.cpp 行为）。history 判定
+`matches!(arch, "lfm2" | "lfm2moe")`；每轮重渲染整个 transcript（KvFormat::F16 /
+DEFAULT_MAX_CONTEXT / profile=false 沿用原 REPL 行为）——KV 增量是速度优化，
+不是正确性需求，留给后续档。qwen35 REPL 只加 `/exit`：multimodal 路径的 prompt
+入口是单 turn，history 硬接会牵动 vision prefill，超 P1 范围。
+
+**真机验证**（LFM2.5-2.6B-Q4_0，ModelScope 新下）：第二轮 "What is my name?"
+答 "Alice"；`/clear` 后答 "I don't have access to your personal information"
+（遗忘生效）；`/system` 海盗人设后 "Arrr, me hearty!"。命令解析纯函数单测覆盖
+六分支（含 `/system` 空文本清除、`/etc/passwd` 这类非命令 slash）。
+
+⇒ **教训：先找现成设施再动签名。**「改公共入口签名以传 history」会触发全调用点
+回归；「加 turns 入口 + 原入口转发」让没要 history 的调用方一行不动。判据是现成
+的设施（`conversation_tokens`）已在哪个层面被谁消费——HTTP 在 prompt 层消费它，
+CLI 缺的只是同一层的接线，那就只在那一层加。
+
+### 4.44 TODO-004 结案（e2e 部分）：q4_mixed 救回一半偏差，但被 Q8_0 全轴压制
+
+2026-12-18 完成（q4_mixed 端到端验证；转换实现本身是 #69）。
+
+**测量设计**：同机同日同二进制四路对照（prompt "你好。"、seed 42、默认采样、
+`--compute cpu` 排除 GPU 噪声），历史行全部降级为脚注——历史 128 vs 59 是 v1
+基线时代（BF16 本身 59 frames），与 v3 不可比。可信度锚点：本次 Q8_0 的 wav
+md5 `b051f3c1...` 与 README 记录的 v3 baseline **逐位一致**，证明测量设置可
+复现历史基线。
+
+| 档 | frames | 时长 | 结尾 300ms RMS | 尺寸 | 结论 |
+|---|---|---|---|---|---|
+| BF16 | 29 | 2.32s | 0.2（干净收尾） | 6.6G | ground truth |
+| Q8_0 | 29 | 2.32s | 0.4 | 3.6G | 推荐档 |
+| Q4_0 | 45 | 3.60s | **1207（截断不收尾）** | 2.1G | 退化仍在 |
+| Q4_MIXED | 36 | 2.88s | 0.0（干净收尾） | 3.6G | 部分救回 |
+
+**答案**：floor 层（embedding / lm_head / 低层 encoder 保 BF16）救回的是
+**结构**（干净收尾、时长偏差从 +55% 减到 +24%），但救不回**尺寸**——
+两张 embedding 表（`embed_text_tokens` 1 GiB + `text_encoder.embed_tokens`
+0.56 GiB）就占 BF16 payload 2.38 GiB 的三分之二（全量 Q4_0 只有 2.1G）。
+于是 q4_mixed 落在「Q8_0 的尺寸、Q4_0 级别的偏差」这个最差组合上：
+**尺寸、速度、保真三个轴都被 Q8_0 压制**，不是部署档。
+
+⇒ **教训：混合精度的 floor 策略要带着尺寸账本设计。**「哪些层必须保精度」
+回答的是保真问题；「floor 层以什么 dtype 保」回答的是尺寸问题——floor=源
+精度（BF16）时最大的张量决定文件大小。4-bit 档要有存在意义，floor 得是
+Q8_0 而非 BF16（长期项，TODO-004 维持开放）。另一个教训：**frames 这个
+指标要看尾部行为，不看总数**——Q4_0 的 45 frames 里有结尾不收尾的病征
+（tail RMS 1207），总数相同也未必健康，总数不同也未必全坏。
+
+### 4.45 TODO-133 结案：x86 上的「标量 oracle」要**在源码层**关 SSE2，而「SSE2 是差异来源」这个猜测是错的
+
+2026-12-18 结案（Nanbeige4.3-3B 的 CPU 验证顺带做的）。
+
+**问题**：`tools/oracle/shared/build_llama_oracle.sh` 用 `-U__SSE2__` 声称「把 SSE2 这层
+关掉」，但 **x86-64 上 SSE2 关不掉** —— `ggml/src/ggml-cpu/vec.h` / `vec.cpp` include 的
+`<emmintrin.h>` 等 intrinsics 头文件**自己 `#define __SSE2__`**，预处理阶段又定义回来 ⇒
+`#elif defined(__SSE2__)` 的分支照旧编译 ⇒ 所谓标量 oracle 其实是 **SSE2 oracle**
+（`ggml_v_silu` 走未融合的 `MADD128` 多项式 `exp`；`ggml_vec_cvar_f32` /
+`ggml_vec_soft_max_f32` 的归约还在向量序里）。它与仓库 `RMI_SCALAR=1` 的标量路径
+**不可逐位**：第一个 SwiLU 张量就有 26.5% 的元素差 1–4 ULP（实测最大相对差 3.07e-7）。
+
+**做法**：
+
+- `tools/oracle/nanbeige/build_oracle.sh` 早就在**源码层**切了
+  （`defined(__SSE2__)` → `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))` +
+  `-DGGML_RMI_NO_SSE2`）⇒ 切掉之后整个向量路径落到标量实现（libm `expf`、f64 归约），
+  **正是仓库 `RMI_SCALAR=1` 做的事** ⇒ Nanbeige4.3-3B 的 1733 条记录逐位一致。
+- 共享脚本现在也支持**可选**的真标量：`RMI_ORACLE_SCALAR=1`。**默认不变**（默认是
+  SSE2）—— 共享脚本服务的模型当初就是拿「SSE2 oracle」测出数字的，换默认等于换掉
+  它们已验证的基准。两种模式都验过：`ggml_vec_swiglu_f32` 里的 SSE2 指令数，
+  默认 6、`RMI_ORACLE_SCALAR=1` 时 0。
+- `tools/oracle/nemotron3_nano/build_oracle.sh` 的同类措辞核过了：它本来就没说
+  「`-U__SSE2__` 关掉了 SSE2」，只补了一句「要关得在源码层关」。
+
+**关键结论（与最初的猜测相反）**：**SSE2 不是差异的来源**。Qwen3-0.6B 的 Q4_0 档在
+SSE2 参考与真标量参考下，**首个分叉的位置与数值完全相同** —— `attn_proj` layer 0
+row 0 element 1，引擎 `0x3fcf130e` vs 参考 `0x3fcf130d`（1 ULP）；「a」这个 prompt 下
+11397/13312 个元素不同、逐行相对 L2 最大 1.9e-7，另两个 prompt 上最大的逐行相对 L2
+3.3e-4 / 8.1e-4（那是**激活量化档位翻转**的放大，不是算术错误）。两种参考只有「多少个
+元素不同」略有差别（SSE2 参考的 SiLU 是多项式，会多移几个元素），**首个分叉点不动**
+⇒ 差异在**引擎自己的量化 matmul 归约顺序**里，与 oracle 怎么构建无关 —— 这正是仓库
+既有口径（`tests/inference_parity.rs`：量化 matmul 的累加顺序差是末位差，不该用逐位卡）。
+
+⇒ **教训**：**「参考侧构建方式不同」与「引擎侧算术不同」是两个假设，先测量再下结论。**
+当时的推理链是「SSE2 oracle 与标量 oracle 的 F16 结果逐位相同 ⇒ 与 SSE2 无关」，
+结论对；但推广到「Qwen3 的 1 ULP 也是 SSE2 造成的」就错了 —— 同一个 SSE2 假设被
+用在了第二个问题上。正确的做法是**先造出那个被怀疑的变量**（真标量参考），
+拿它跑一遍同样的对拍，看差异动不动。
+
+**口径**（写进 `docs/develop/GGML_PARITY_BOUNDARY.md`「x86 上把 SSE2 层关掉」与
+「共享 oracle 的『真标量』是可选的」两节）：
+
+- x86 上想拿**真标量**参考，必须在**源码层**关（`-U__SSE2__` 会被 intrinsics 头撤销）；
+- 共享脚本的默认基准**不动**（它是其它模型已验证的数字），真标量是**排错时可选**的；
+- 「x86 对拍预期为红」这类结论不要再基于「参考是 SSE2 参考」写。
+
+### 4.46 TODO-135 结案：F16 KV 的注意力**在任何架构上都不可能与上游逐位** —— 因为上游把 query 与概率也舍入到了 F16
+
+2026-12-18 结案（Nanbeige4.3-3B Q8_0 / F16 KV 对拍，x86-64，llama.cpp `b96806d`）。
+
+**起点是一个错判**：最早的观察是「x86 上首个分叉在 layer 0 的 `attn_values`，6144 个
+元素里 1333 个不同，最大绝对差 2.38e-7（= 1 ULP）」⇒ 判成「末位差，是 F16 点积的
+归约顺序与上游不同，aarch64 上则一致」。**两处都错了**：
+
+1. 只看了**首个**分叉。首个分叉确实只有 1 ULP，但那是 step 0 —— 当时只有一个缓存
+   token，softmax 概率恒为 1，**还没进概率**。step ≥ 1 之后分叉长到
+   `attn_values` 相对 L2 最大 **1.2e-2**、最终 logits 相对 L2 最大 **1.8e-3**。
+2. 「aarch64 上逐位」是**过时**的结论，见下面的历史。
+
+**真正的机制**（`ggml/src/ggml-cpu/ggml-cpu.c`）：
+
+```c
+[GGML_TYPE_F16] = { .from_float = ggml_cpu_fp32_to_fp16,
+                     .vec_dot = ggml_vec_dot_f16,
+                     .vec_dot_type = GGML_TYPE_F16, ... },
+```
+
+F16 KV cache 让上游把注意力算成 `kq = mul_mat(k_f16, q_f32)` 与
+`kqv = mul_mat(v_f16, probs_f32)`；而 `ggml_compute_forward_mul_mat` 里
+`if (src1->type != vec_dot_type) { from_float(...) }` ⇒ **query 与 softmax 概率都被
+舍入到 F16**，两个点积都是 **F16 × F16**（累加器 `ggml_float` = f64）。这一段在 ggml 的
+**通用**代码里 ⇒ **与架构无关**。
+
+**本仓库的做法**（`attention_head_f16` + `dot_f16_f32` / `vec_mad_f16_f32`）：key 是 F16
+（存储格式），**query 与概率保持 F32**，点积在 F32 里累加 ⇒ **本仓库这一侧更精确**。
+
+**三层证据**（Nanbeige4.3-3B Q8_0）：
+
+1. *ggml 层*：同一个 F32 激活、同一个 F16 权重，`mul_mat(F16, F32)` 与
+   `mul_mat(F32, F32)` 的相对差 1.4e-6…1.7e-5（n = 64 / 128 / 3072）—— **只**因为激活
+   被舍入成了 F16。
+2. *模型层*：用 trace 里的 `q_rope` / `k_rope` / `v_proj` 重建 layer 0 的注意力输出，
+   三种候选算术里只有一对能对上：
+   - 「key F16 + query F16 + 概率 F16」对上**上游**的 F16 KV trace，相对 L2 **2.1e-8**；
+   - 「key F16 + query F32 + 概率 F32」对上**本仓库**的 F16 KV trace，相对 L2 **6.1e-7**；
+   - 其它组合都在 1e-4…1e-3，对不上任何一侧。
+3. *差在哪一步*：step 0 两侧只差 1 ULP（还没进概率），step ≥ 1 才分叉 —— 与「上游把
+   query 舍入成 F16 ⇒ 分数变了 ⇒ 概率变了」完全吻合。
+
+**差距落在格式噪声地板以内**：把 KV 从 F32 换成 F16，上游侧 logits 位移 1.6e-3、本仓库
+侧 1.7e-3 ⇒ 两侧的 F16 KV 互差（1.5e-3）**比格式自身的代价还小**。greedy token 两侧
+相同（`[165999,165999]`）。
+
+**历史（为什么文档里有过「aarch64 逐位」的说法）**：Nanbeige4.2 的 PR（`a2221fe4`）里
+`attention_head_f16` **就是上游的算术**（`f32_slice_to_f16(q)` → `dot_f16` →
+`f32_slice_to_f16(probabilities)` → `dot_f16`）⇒ aarch64/NEON 上 F16 KV 逐位一致
+（4618 条记录）测的就是那一版。紧接着的 `29ac375e` 把它**改回仓库基线**
+（`dot_f16_f32` + online softmax，**不**舍入 query 与概率），理由写在提交信息里：
+「Restore the baseline exact math so no other model silently shifts」—— 因为那是
+**所有 llama 族模型共用**的路径。⇒ 逐位性是在那次回退里丢掉的，**与架构无关**；文档里
+「NEON/F16 逐位」的说法从此**失效**，但没人重测过，所以一直留着。
+
+⇒ **口径**：
+
+- F16 KV 的注意力**不声明与上游逐位一致**（任何架构都不声明）；
+- 验收按**误差**（`tests/nanbeige.rs` 的 `F16_KV_ATTENTION_RELATIVE_L2` = 5e-2、
+  `F16_KV_LOGITS_RELATIVE_L2` = 1e-2）加**行为等价**（greedy token 相同）；
+- F32 KV 的注意力**仍然逐位**（本仓库这一侧与上游在 F32 上完全一致）；
+- 要改回上游语义**不是**「修 bug」，是**把更精确的一侧换成更不精确的一侧** ⇒ 按共享
+  算子的规矩逐个调用方取证。
+
+⇒ **教训**：**「首个分叉的量级」不能代表整条路径的量级** —— 1 ULP 的首差常常出现在
+「那个量还没参与计算」的步骤上（这里是 softmax 概率恒为 1 的 step 0）。要量差距就
+**量到路径末尾**（最终 logits），并**按步骤分层看**（step 0 / step ≥ 1 分开看，差异
+出现的位置就是机制的位置）。
+
+### 4.47 TODO-134 的设备侧实现：循环架构在 Vulkan 上的三件新机制，以及「设备比 host 远多少」要有参照物
+
+**做了什么**：nanbeige 的「22 组物理权重跑 44 个逻辑层」在设备侧实现了。仓库原来的
+Vulkan dense 路径（`src/vulkan/dense.rs`）假设「一层一组权重」，
+`DenseShape` 加了两个字段把它撑开：
+
+- `n_physical_layer`：**物理**权重组数（nanbeige = 22）。描述符池按它算容量，权重
+  **只上传一次**，两个 loop 复用同一份 `LayerBindings`。
+- `loop_final_norm`：轮间要不要插 RMSNorm。设备在每个 loop 末尾（最后一个 loop 除外）
+  对残差流做一次**原地** RMSNorm（用 `output_norm` 权重）。原地安全：
+  `rms_norm.comp` 的第二阶段每个 lane 读一个元素、写同一个元素，跨 lane 无依赖。
+
+KV 槽按**逻辑层**切（44 个），注意力读写用的 `layer_index` 是逻辑层号 ⇒ 第二轮不会
+覆盖第一轮。CPU 侧的 dense 路径**不动**（它只认「一层一组权重」），所以 CPU 参考仍是
+与上游逐位对上的那条通用路径；设备侧另开 `eligible_device()`。
+
+**CPU 参考为什么还能逐位**：`eligible()` 拆成了两个 —— `eligible()`（CPU dense 路径，
+仍然只收 `llama`）与 `eligible_device()`（多收 nanbeige 的循环形态）。nanbeige 在 CPU 上
+继续走通用路径（44 个逻辑层），那条路径没被碰过：`tests/nanbeige.rs` 的
+`nanbeige_matches_oracle_bit_for_bit`（F32 KV，1733 条记录，零差异）仍然通过。
+
+**踩到的坑（合成 fixture）**：拿合成 fixture 跑循环架构时先出了 NaN。查下来**不是**循环
+逻辑的问题，而是 fixture 的量纲：scale 0.003 时 K 的量级到 18，F16 KV 直接溢出/失真；
+同样的 scale 下 llama fixture 也一样 NaN（它那个用 F32 KV 的老测试就没事）。⇒
+**合成 fixture 的 scale 是个陷阱**：F16 KV 的量级上限比 F32 严得多，而 fixture 默认
+scale（0.0005）是按 F32 选的。循环架构的 fixture 用默认 scale。
+
+**「设备离 host 多远」要配参照物**：nanbeige 的设备 vs host 最差相对 L2 是 **8.2e-2**，
+单看这个数不知道算不算错。**参照物是 host 自己**：同一 fixture 上，host 自己的 F32 KV
+与 F16 KV 差 **5.2e-2** —— 设备离 host 的距离与 host 自己两种 KV 格式之间的距离同量级
+（机制：`kv_write.comp` 会把 K/V 舍入到 F16 再存，所以设备 arena 里存的**值**与 host 的
+F16 cache 一样；差的是注意力算术：host 用 F16 的 query/概率/点积，设备在 F32 里以不同的
+归约顺序求和 ⇒ 设备站在**更精确**的一侧，44 个逻辑层把这点差别放大）。⇒ 门限定在 **12%**：既有实测的余量，又不让真回归溜过去。功能门限照旧是
+**top-1 token 相同**（32 步 greedy 全同）。
+
+**教训**：
+
+1. **设备路径的验收要看「参照物」，不是看绝对数** —— 量化 + 不同累加顺序本来就有误差，
+   「host 自己的两种格式差多少」才是判断设备是否算错的标尺。
+2. **合成 fixture 要按「最严格的格式」选量纲**（F16 KV），否则你测的是 fixture 的溢出，
+   不是被测代码。
+3. **接线要配「有牙」的测试**：合成 fixture 的设备测试（`nanbeige_loop_device_matches_cpu`）
+   经得起三种改坏 —— 去掉轮间 RMSNorm、让 KV 槽跟着物理层走、让所有逻辑层都读第一组
+   权重，三种都被抓到。真模型测试（要 3B 的 GGUF）验的是数值，合成 fixture 验的是接线。
+
+### 4.48 TODO-004 Q8_0-floor 变体（q8_mixed）：同层选择换 floor dtype，就不再被压制
+
+2026-12-18 完成（§4.44 诊断的后续动作：q4_mixed 的病灶是「floor 层 BF16 化占回
+全部尺寸优势」，处方是 floor 层改 Q8_0）。
+
+**实施**：`convert_breeze.py` 加 `--quant q8_mixed`——与 q4_mixed 共享同一套
+floor 层选择（`_mixed_floor_quant` 单一事实源），只有 floor 层的 payload 从
+BF16 原始字节换成 Q8_0 块编码。顺带修了 `_source_ggml_type` 的一个潜在
+不一致：mixed 模式现在统一返回保守 source dtype，由 `_build` 在知道 shape
+（可量化性）处做 per-tensor 覆盖——非可量化张量恒为 source dtype ggml_type +
+原始字节，q4_mixed 时代「非可量化 above-floor 张量 ggml_type=Q4_0 但 payload
+是原始字节」的边缘错配不再可能。Rust 端零改动（floor 张量本来就在全量 q8_0
+档里被量化，loader/kernel 已支持 embedding 为 Q8_0）。
+
+**五路实测**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
+
+| 档 | frames | 尾部 | 尺寸 | 定位 |
+|---|---|---|---|---|
+| BF16 | 29 | 干净收尾 | 6.6G | ground truth |
+| Q8_0 | 29 | 干净收尾 | 3.6G | 推荐档 |
+| Q4_0 | 45 | 截断不收尾 | 2.1G | 不可用 |
+| Q4_MIXED | 36 | 干净收尾 | 3.6G | 被 Q8_0 压制 |
+| Q8_MIXED | **35** | 干净收尾 | **2.6G** | 真实折中档 |
+
+Q8_MIXED 文件构成：615×BF16（0.24 GiB，norm/codebook 等 must-keep）+
+413×Q4_0（1.15 GiB，hidden 矩阵）+ 55×Q8_0（1.14 GiB，floor 层）+ 32×F32。
+
+**结果**：偏差 +20%（五档里劣于 Q8_0 但好于 Q4_MIXED），尺寸 2.6G =
+Q8_0 的 72%——**不再被任何档全轴压制**，落在 Q8_0 与 Q4_0 之间的真实
+折中位。§4.44 的判断被验证：floor dtype 是那道尺寸闸门。
+
+⇒ **教训：混合精度是一个二维设计空间，别只扫一维。** 层选择（哪些层是 floor）
+与 floor dtype（BF16/Q8_0）是正交旋钮；q4_mixed 只扫了前者（floor=源精度
+「免费保真」），把后者留死，结果尺寸轴全输。诊断出「病灶在哪个轴」之后，
+下一个实验就该拧那个轴的旋钮——本条即 §4.44 教训的直接落地。
+
+
+### 4.49 TODO-004 Q4_K-hidden 变体（qk_mixed）：帧数最近、音频最差——帧数不是充分指标
+
+2026-12-18 完成（§4.48 之后的保真轴实验：q8_mixed 的 +20% 偏差来源是 Q4_0
+hidden 矩阵，处方是把它们换成 Q4_K——同密度（144/256 vs 18/32 字节/元素，
+都是 0.5625）、更精细的 per-block scale，「尺寸不变、保真应该单调不坏」）。
+
+**实施**：`convert_breeze.py` 加 `--quant qk_mixed`——q8_mixed 的 above-floor
+hidden 矩阵从 Q4_0 换 Q4_K（`kquants.quantize_q4_k`），行宽非 256 倍数
+（super-block 对齐不满足）的张量回退 Q8_0。Rust 端零改动：Q4K kernel、
+`QuantizedTensor::from_bytes` 的 Q4K 分发、Breeze transformer 的泛型 loader
+全是现成设施——这正是当初把这些 loader 做成泛型的回报。转换耗时 ~24 分钟
+（Q4_K 的 scale 搜索远慢于 Q4_0 的 make_q4x4）。
+
+实施中两次被 GGUF 写入边界拦下 type/payload 错配（§4.48 教训的即时复验）：
+① narrow 回退在 `_build`（ggml_type=Q4_0）与 `_quantized_payload`（Q8_0
+payload）两处选择不一致，`add_tensor` 的 `_tensor_nbytes` 校验拦下
+（136 != 72）；② `_source_ggml_type` 的 mixed 集合漏了 qk_mixed，非可量化
+张量拿到 Q8_0 type + 原始字节，量化器的整除校验拦下。修复均为「单一选择、
+两处镜像」——每个张量的最终 dtype 只在一处决定，另一处照抄。
+
+**六路实测**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
+
+| 档 | dur | frames | rms | tail300ms | 尺寸 |
+|---|---|---|---|---|---|
+| BF16 | 2.32s | 29 | 858 | 0 | 6.6G |
+| Q8_0 | 2.32s | 29 | 1141 | 0 | 3.6G |
+| Q4_0 | 3.60s | 45 | 1034 | 1208 | 2.1G |
+| Q4_MIXED | 2.88s | 36 | 895 | 0 | 3.6G |
+| Q8_MIXED | 2.80s | 35 | 764 | 0 | 2.6G |
+| QK_MIXED | 2.08s | 26 | **3115** | **768** | 2.9G |
+
+QK_MIXED 构成：615×BF16（0.24 GiB，must-keep）+ 298×Q4_K（0.94 GiB）+
+170×Q8_0（1.54 GiB：55 floor 层 + ~115 narrow 回退层）+ 32×F32。narrow 层
+回退到 Q8_0 而非 Q4_0，文件反而比 q8_mixed 大 ~0.3G——尺寸轴也小输。
+
+**结果**：帧数最接近基线（26/29，-10%），但整体 RMS 是其他档的 3–4 倍、
+尾部不归零、peak 逼近 int16 削顶——**六档里保真最差**。Q4_K 的精细 scale
+没有兑现「同密度换保真」的预期：4-bit code 宽度下的残差噪声主导，
+Breeze 的 RVQ 音频 token 路径对 hidden 矩阵噪声的敏感方式与帧数无关。
+
+⇒ **教训一：TTS 的 e2e 指标必须带波形统计，帧数单独引用会被反读。**
+26/29 帧可以读作「最接近」，也可以读作「说得太快/丢内容」；rms/tail/peak
+才揭示削顶与脏收尾。帧数是必要指标、不是充分指标——表里三列一起看。
+
+⇒ **教训二：「同密度换 dtype」不是白拿的实验。** 尺寸不变的 dtype 换血
+看似零成本，实测给了反例：预期收益（保真单调不坏）必须在单变量实验里
+验证后才能写进档位推荐。结论不变：Q8_0 仍是推荐档，q8_mixed 仍是折中档；
+Q6_K 全替换 / 听感盲评留长期项。
+
+
+### 4.50 TODO-004 Q6_K 全替换（q6_k）：6-bit 比 4-bit 还脏——排查结论是运行时无 bug，模型是混沌阈值
+
+2026-12-21 完成（§4.49 之后的保真轴实验：qk_mixed 的 Q4_K hidden 换成 Q6_K，
+6-bit 权重，210/256 = 0.82 字节/元素，比 Q4_0 的 0.5625 大、比 Q8_0 的 1.0625 小）。
+**预期**：权重更精细 → 保真单调变好。
+
+**实施**：`convert_breeze.py` 加 `--quant q6_k`——learned 2D 权重**全量替换**：行宽是
+256 倍数的张量走 Q6_K（`kquants.quantize_q6_k`），其余（1152 宽的 text_encoder 矩阵、
+2052/32816/262158 宽的非对齐张量）回退 Q8_0；norm/codebook 等 must-keep 张量仍保
+源 dtype。Rust 端零改动（Q6K kernel / `from_bytes` 分发 / 泛型 loader 全是现成设施）。
+转换耗时 ~15 分钟（Q6_K 的 scale 搜索比 Q4_K 略快）。
+
+**e2e**（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：50 frames /
+rms 1780 / 尾部 737 不归零 / 4.00s / 3.1G。文件构成：336×Q6_K（1.98 GiB）+
+132×Q8_0（0.76 GiB）+ 615×BF16（0.24 GiB）+ 32×F32 = 2.97 GiB。
+
+**结果违反单调性**：6-bit 的 Q6_K（rms 1780 / 50 frames）比 4-bit 的 Q4_0
+（rms 1034 / 45 frames）更脏。位宽更高反而更差 = 必然有 bug 的信号，于是展开排查。
+
+**排查结论：运行时没有 bug，转换器也没有。** 逐项排除：
+
+| 怀疑 | 验证方式 | 结论 |
+|---|---|---|
+| 转换器 payload/type 错配 | 两档全部 1115 张量结构审计：dims 与 BF16 逐张量一致、payload 长度精确、解码有限且幅度与 BF16 相符 | 排除 |
+| Rust 解码器布局错 | `kquant_roundtrip` 交叉验证：Python 编码器 ↔ Rust `dequantize_row`，q4_k 7.3% / q6_k 1.8%（与 README 表一致） | 排除 |
+| `vec_dot` 公式错 | 新增 Rust 真值测试 `q6k/q4k_vec_dot_matches_dequantize_truth`（dot vs `dequantize_row` 真值，scalar + dispatched） | 排除 |
+| 生产输入量化约定不匹配 | 测试补上生产 `quantize_row_q8_k`（ggml 有符号 scale：scale=-127/amax、d=1/scale，码与 bsums 同时翻号）——原先只测了测试 helper 的正约定 | 排除 |
+| 某档宽度专属 | 11 个真实张量（Q4_K/Q6_K × in-width 6144/2048/1024）走生产 `QuantizedTensor::matmul` vs numpy：误差 0.62%–0.85% | 排除 |
+| 真实激活分布下的偏差 | e2e 里 dump 前 400 次 `linear()` 的输入输出，离线对 numpy 真值：21 个 backbone linear 误差 0.17%–2.0%（激活 absmax 344 / std 0.02–2.2 的重尾也覆盖到） | 排除 |
+| embedding lookup 路径 | `embedding_lookup_q6_k` / `embedding_lookup_q4_0` 与 numpy **逐位精确** | 排除 |
+| GPU 路径误入 | `--compute cpu` 下 `RMI_GPU_TRACE_MATMUL` 计数为 0（`gpu_matmul_active` 还要看 context 与 thread-local 禁用位，两道门都关着） | 排除 |
+
+**总账：k-quant 的每次 matmul 反而更准。** 用同一份真实激活做受控对比
+（BF16 为真值，权重用各档真实 GGUF payload）：
+
+| 路径 | 权重误差 | 激活误差 | **总误差** |
+|---|---|---|---|
+| Q6_K + Q8_K | 1.8% | 0.29%–2.36% | **1.7%** |
+| Q4_0 + Q8_0 | **8.9%** | 0.04%–1.02% | **6.1%** |
+
+两个可复用的结论：① **Q4_0 的权重误差是 8.9%**（不是常以为的 2%）——同精度换 dtype
+的对比必须先量出各档真实误差；② **k-quant 的隐性代价在激活路径**：k-quant kernel 需要
+Q8_K 激活（每 256 元素一个 scale），Q4_0/Q8_0 用 Q8_0（每 32 元素一个 scale）；重尾激活
+把 scale 拉大，激活量化误差因此差 2–3 倍。k-quant 是拿激活精度换权重精度。
+
+**那为什么更准的档更脏？** 因为 Breeze 的 AR token 选择是**混沌阈值系统**。dump 各档
+lm_head（2048×2052）的逐步 logits：首步 token 各档一致（id 404），但 Q8_MIXED 第 1 步、
+Q6_K 第 2 步、Q4_0 第 3 步就与 BF16 分叉——分叉之后 utterance 等于另一次抽样，
+「帧数 / rms / 尾部」不再是保真的单调读数（§4.49 教训一的加强版：**跨档比较需要
+token 一致率，而不是波形统计**）。失效形态随误差档位不同：
+
+- Q6_K / Q4_0：语音正常，但**句末不停**——尾部多出一段更响的爆音（100ms 包络峰值
+  188 vs 首段 119），tail300ms 不归零；
+- QK_MIXED（body 误差 7.3%）：**全程无静音的连续噪声**（首段谱质心 3815Hz vs BF16
+  2164Hz，rms 95），是最差形态。
+
+⇒ **教训一：违反单调性时，先证明「更贵的那档确实更准」，再去找 bug。**
+本案里 Q6_K 每次 matmul 比 Q4_0 准 3.5 倍，运行时又逐项验证无误——那「更脏」就只能
+来自模型侧的混沌放大，不是数值 bug。位宽单调性只在线性、无采样的路径上成立。
+
+⇒ **教训二：单 seed 的 e2e 指标不足以判定量化档。** 帧数/RMS 在 AR + flow-matching
+的 TTS 上是混沌抽样；要判定保真，需要多 seed + token 一致率 + 感知指标（盲评）。
+这两项长期项仍开放。
+
+⇒ **教训三：k-quant 在 Breeze TTS 上没有部署价值。** Q6_K 3.1G、QK_MIXED 2.9G，
+都比已验证干净的 Q8_MIXED（2.6G）又大又脏；Q6_K 相对 Q8_0 只省 14% 尺寸却换来
+尾部爆音。Q6_K 转换器能力保留（通用、正确、有单测），但不列为 Breeze 推荐档；
+Breeze 的可用档仍是 Q8_0 / Q8_MIXED / Q4_MIXED。
+
+### 4.51 TODO-004 听感轴：首轮非正式试听——内容级保真通过，跨档顺序仍不可读
+
+2026-12-21 完成（§4.50 结案后补上唯一缺失的一维：人耳）。7 档 e2e 产物
+（`out/breeze/{BF16,Q8_0,Q8_MIXED,Q4_MIXED,Q4_0,Q6_K,QK_MIXED}.wav`，同机同日同
+二进制，prompt "你好。" seed 42）交给人耳试听。
+
+**试听反馈（原文口径）**：「基本都能听到你好几个字，音调、节奏各有不同，有的几乎没有
+可用性，但是仍旧能听出是『你好』」⇒ 判**验收通过**。
+
+**这条反馈与 §4.50 的波形结论完全自洽，而且补上了它缺的那一维**：
+
+- 「仍旧能听出是『你好』」⇒ **AR token 序列分叉没有破坏语义内容**。分叉后模型重写的
+  是同一句话的另一种实现（音高、节奏、时长不同），不是噪声——这正是「分叉后
+  utterance 变成另一次抽样」这句话的人耳版本，也说明 §4.50 的「保真轴不是单调量」
+  不是「量化把模型搞坏了」，而是「量化换了实现」。
+- 「有的几乎没有可用性」⇒ 分布的**尾部**确实差到不可用（与波形对上：QK_MIXED 的
+  全程连续噪声 rms 95 / 谱质心 3815Hz；Q6_K 与 Q4_0 的句末爆音）。
+- 「音调、节奏各有不同」⇒ 差异主要落在**韵律实现**上，不是内容上。
+
+⇒ **教训一：波形统计与听感必须成对交付。** §4.50 只用 rms / tail / 谱质心判断，
+结论停在「劣化」；加上试听才看出「劣化的是实现、不是内容」。若当时只交波形，
+很容易把 k-quant 判成「模型被量化搞坏了」而错杀一档。
+
+⇒ **教训二：「验收通过」要写清它覆盖哪一维。** 本次通过覆盖的是**内容级保真**
+（说得还是「你好」），**不覆盖**：① 跨档的优劣顺序（试听明确说音调节奏各异，不能
+据此排出保真序）；② Q6_K / Q4_0 的**句末爆音**——那是真实缺陷（模型没停），即便
+内容对，工程上仍是瑕疵；③ 韵律一致性（同 prompt 跨档应给出可比实现，实际不是）。
+
+⇒ **后续（仍开放）**：正式盲评协议（多 prompt × 多 seed × A/B 随机化打分）+ 词错率
+/ 韵律相似度等可自动化的指标。当前这一轮是**单 prompt、单 seed、非盲、非正式**，
+只能作为方向性证据，不能写成「k-quant 听感达标」的结论——README 的档位推荐维持
+不变：**Q8_0 / Q8_MIXED / Q4_MIXED** 为 Breeze 可用档，Q6_K / QK_MIXED 能力保留但
+不作部署档。

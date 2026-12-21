@@ -71,8 +71,9 @@ cargo run --profile release-fast --bin rust-model-inference -- \
 - 提供的聊天模型使用内嵌 ChatML 默认 system turn。默认关闭 thinking；`--thinking` 使用 `<think>\n` 后缀。没有聊天模板的旧 base GGUF 保留原始 prompt 输入。
 - 验证文件：`Nanbeige4.2-3B-Q8_0.gguf`，4,434,787,248 bytes，SHA-256 `76627e550979d8ea5746cb11922ad10352d91546aa540c0e8292522f8dd9c2b5`；201 tensors（156 Q8_0、45 F32）。
 - Oracle：llama.cpp `b96806d96061049a5b574269b049bf6241d63d46`，CPU、1 thread、flash attention 关闭；分别验证标量/F32 KV、ARM64 NEON/F32 KV 和默认 NEON/F16 KV。`Hello` 的 IDs 为 `[166100,23877]`，两步 greedy 为 `[152518,324]`；每种模式比较 1733 条记录，含 embedding、44 层各 13 个检查点、轮间归一化和每步 166144 个 F32 logits 的原始位模式，CLI 计算和 Session 输出均逐位一致。
-- NEON/F16 KV 另验证 `你好，世界！` 的五个输入 token 和四步 greedy，4618 条记录逐位一致。中文、Unicode、空白、特殊 token 和空输入的六组 Tokenizer IDs 固定在 `tests/nanbeige.rs`。
+- **F16 KV 的口径已更正（2026-12-18）**：4.2 当时记的「NEON/F16 中文四步的 4618 条记录也逐位一致」测的是 **PR 合并前的那版** `attention_head_f16` —— 那一版刻意复刻上游的 F16 算术（把 query 与 softmax 概率也舍入到 F16）。紧接着的 `29ac375e` 把它**改回仓库基线**（`dot_f16_f32` + online softmax，不舍入 query 与概率），因为那是**所有 llama 族模型共用**的路径、不能为 nanbeige 一家改共享算术。⇒ 逐位性是在那次回退里丢掉的，**与架构无关**：上游的 F16 KV 注意力本来就是 F16×F16 的算术，本仓库保留 F32。详见 [`GGML_PARITY_BOUNDARY.md`](../develop/GGML_PARITY_BOUNDARY.md#f16-kv-的注意力上游把-query-与概率也舍入到-f162026-12-18) 与 `COMPLETED_NOTES.md` §4.46。**现在 F16 KV 按误差 + 行为等价验收**（`tests/nanbeige.rs` 的两个 `F16_KV_*` 门限）。
 - F32/F16 KV 下，Rust 单线程单 token 与 4 线程 batch=2 中文 prefill 的完整最终 logits，在标量和 NEON 两种模式分别逐位一致。普通 NEON/F16 CLI 中文聊天通过；其他量化、型号、CPU 架构、JEV 和 server 未纳入本次验证。共享 Q8_0 dispatch 改用现有 ggml NRC1 累加顺序；性能影响未测量。
+- 中文、Unicode、空白、特殊 token 和空输入的六组 Tokenizer IDs 固定在 `tests/nanbeige.rs`。
 
 标量回归（Oracle 构建只操作临时副本）：
 
@@ -84,17 +85,68 @@ RMI_NANBEIGE_MODEL="$MODEL" RMI_NANBEIGE_ORACLE_TRACE=/tmp/nanbeige-oracle.jsonl
   cargo test --profile release-fast --features parity-trace --test nanbeige -- --include-ignored --test-threads=1
 ```
 
-NEON/F16 回归（F32 时删去两处 `RMI_NANBEIGE_F16=1`）：
+F16 KV 回归（**按误差验收**；逐位的那个测试现在只接 F32 KV）：
 
 ```bash
 ORACLE=$(RMI_ORACLE_SIMD=1 sh tools/oracle/nanbeige/build_oracle.sh /Users/gouzi/Documents/git/llama.cpp | tail -n 1)
-RMI_NANBEIGE_F16=1 RMI_PARITY_TRACE=/tmp/nanbeige-neon-f16.jsonl "$ORACLE" -m "$MODEL" -p '你好，世界！' -n 4
-RMI_NANBEIGE_F16=1 RMI_NANBEIGE_PROMPT='你好，世界！' \
-  RMI_NANBEIGE_MODEL="$MODEL" RMI_NANBEIGE_ORACLE_TRACE=/tmp/nanbeige-neon-f16.jsonl \
-  cargo test --profile release-fast --features parity-trace --test nanbeige nanbeige_matches_oracle_bit_for_bit -- --ignored
+RMI_NANBEIGE_F16=1 RMI_PARITY_TRACE=/tmp/nanbeige-f16.jsonl "$ORACLE" -m "$MODEL" -p '你好，世界！' -n 4
+RMI_NANBEIGE_PROMPT='你好，世界！' \
+  RMI_NANBEIGE_MODEL="$MODEL" RMI_NANBEIGE_ORACLE_TRACE_F16=/tmp/nanbeige-f16.jsonl \
+  cargo test --profile release-fast --features parity-trace --test nanbeige \
+    nanbeige_f16_kv_matches_the_oracle_within_the_declared_tolerance -- --ignored
 ```
 
 `RMI_SCALAR` 仅在 `parity-trace` 构建生效；普通构建继续使用现有 SIMD。检查保留首个分叉的 trace 文件，全部通过后清理 Rust trace。
+
+### 3.1 Nanbeige4.3-3B
+
+```bash
+cargo run --profile release-fast --bin rust-model-inference -- \
+  --model models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q8_0.gguf \
+  --prompt "请只回答：北京是哪个国家的首都？" \
+  --max-tokens 32 --temp 0 --threads 4 --max-context 256
+```
+
+- **代码零改动**：架构与 4.2 相同（GGUF `nanbeige`、SPM tokenizer、22 层物理权重循环两次、44 个逻辑层各自保存 KV、第一轮末尾应用 `output_norm`），`src/models/llama/trunk/weights.rs` 的 `layer_loop_config` 直接吃这份 metadata。
+- 与 4.2 的差别只有两个 metadata 值：`rope.freq_base` 70M → **120M**、`context_length` 262144 → **524288**。`num_loops=2`、`skip_loop_final_norm=false`、head_dim 128、48/8 heads、ffn 10752、vocab 166144、`layer_norm_rms_epsilon=1e-5` 全部相同。
+- 验证文件：`Nanbeige4.3-3B-Q8_0.gguf`，4,434,786,912 bytes，SHA-256 `ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097`；201 tensors（156 Q8_0、45 F32），与 4.2 的张量结构逐项相同（字节数差 336，差在 metadata）。来源：`nanbeige/Nanbeige4.3-3B-GGUF`（ModelScope）。
+- Tokenizer 与 4.2 **完全相同**：`Hello` 的 IDs 仍是 `[166100,23877]`，`tests/nanbeige.rs` 里那六组固定 IDs 直接沿用。权重不同 ⇒ greedy 输出不同：4.3 的两步 greedy 是 `[165999,165999]`（4.2 是 `[152518,324]`）。
+- Oracle：llama.cpp `b96806d96061049a5b574269b049bf6241d63d46`，CPU、1 thread、flash attention 关闭。**x86 上的标量 oracle 必须在源码层关掉 SSE2**（见 [`GGML_PARITY_BOUNDARY.md`](../develop/GGML_PARITY_BOUNDARY.md#x86-上把-sse2-层关掉-u__sse2__-救不回来得在源码层关2026-12-18)），关掉之后 1733 条记录（embedding、44 层各 13 个检查点、轮间归一化、每步 166144 个 F32 logits）逐位一致。
+- 聊天模板：GGUF 自带 `tokenizer.chat_template`（含 tool calls 与 thinking），用 `--jinja` 渲染；不指定时走仓库内置的 4.2 ChatML（system turn 是 4.2 那句「你是南北阁……」）。两条路都实测答对「北京是中国的首都。」，`--jinja` 的输出多一个前导换行。
+- 上下文与 KV：KV 成本 352 KiB/token（F32）或 176 KiB/token（F16）—— 44 逻辑层 × 2 × 8 kv heads × 128 dim。32k 上下文 F32 约 11.0 GiB、F16 约 5.5 GiB；模型标称的 512k 在本机（22 GiB 内存）放不下。
+- **KV 精度口径**：F32 KV（CLI 默认）在 x86 标量口径下与 oracle **逐位一致**；**F16 KV 在任何架构上都不与上游逐位** —— 上游的 F16 KV 注意力是 **F16×F16** 的算术（ggml 的 F16 `vec_dot_type` 会把 F32 的 query 与 softmax 概率也舍入到 F16），本仓库保留 F32（更精确的一侧）。实测（Nanbeige4.3-3B Q8_0 / F16 KV，`Hello` 两步）：`attn_values` 相对 L2 最大 1.2e-2、最终 logits 相对 L2 最大 1.8e-3，**两侧的 greedy token 相同**（`[165999,165999]`），且这个互差**小于 F16 格式自身的代价**（上游侧 1.6e-3、本仓库侧 1.7e-3）。F16 KV 按**误差 + 行为等价**验收（`tests/nanbeige.rs` 的 `F16_KV_ATTENTION_RELATIVE_L2` / `F16_KV_LOGITS_RELATIVE_L2`）。机制与证据见 [`GGML_PARITY_BOUNDARY.md`](../develop/GGML_PARITY_BOUNDARY.md#f16-kv-的注意力上游把-query-与概率也舍入到-f162026-12-18) 与 `COMPLETED_NOTES.md` §4.46。
+- 性能：本机（Intel Core Ultra 5 125H，18 线程，AVX2 无 AVX-512）Q8_0、4 线程，生成约 4.8 tok/s。权重每个 token 读两遍（两轮循环），约为同尺寸普通 3B 的一半。
+- **设备端路径（Vulkan）**：已接线。nanbeige 的「22 组物理权重跑 44 个逻辑层」在设备侧实现了 —— 权重只上传一次、两个 loop 复用同一份绑定；KV 槽按**逻辑层**切（44 个槽）；轮间 RMSNorm 在设备上原地做（`rms_norm.comp` 的第二阶段每个 lane 读写同一个元素，跨 lane 无依赖，落地安全）。CPU 的 dense 路径不动（它只认「一层一组权重」），所以 CPU 参考仍是与上游逐位对上的那条通用路径。
+  - 验收按仓库的设备路径口径（**误差 + 行为等价**，不按逐位）：`tests/nanbeige_device.rs` + `examples/vk_model_check nanbeige`。Intel Meteor Lake **核显**上，37 token prompt + 32 步 greedy：最差相对 L2 **8.2e-2**、scaled max 同量级、**top-1 token 全部相同**、KV cache 差 3.4e-2；门限 **12%**。
+  - 参照量：同一 fixture 上 **host 自己的 F32 KV vs F16 KV 差 5.2e-2** —— 设备离 host 的距离与 host 自己两种 KV 格式之间的距离同量级，所以这不是设备算错。机制上：host 的 F16 KV 把 K/V 舍入到 F16 并用 F16 做注意力，设备的 arena 存的是同样 F16 舍入过的 K/V，但注意力在 F32 里以不同的归约顺序求和 ⇒ 设备站在**更精确**的那一侧，44 个逻辑层把这点差别放大。
+  - 性能：核显上**跑不过 CPU**（batch=1，prompt 2.93 vs 5.36 tok/s、decode 2.74 vs 4.92 tok/s、wall 24.3 s vs 13.4 s，-81%），与仓库既有口径一致；**独显上的性能复测仍未做**（TODO-134）。
+  - 不依赖真模型的回归：`src/models/llama/trunk/compute_tests.rs` 的 `nanbeige_loop_device_matches_cpu` 用合成的 2 物理层 × 2 loop fixture 比 CPU 与设备（prefill + 8 步 greedy），测的是接线本身 —— 去掉轮间 RMSNorm、让 KV 槽跟着物理层走、让所有逻辑层都读第一组权重，三种改坏都会被抓到。
+- 未验证：其他量化档；JEV；server 端点；独显上的设备性能。
+
+标量回归（Oracle 构建只操作临时副本）：
+
+```bash
+MODEL=models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q8_0.gguf
+ORACLE=$(sh tools/oracle/nanbeige/build_oracle.sh /path/to/llama.cpp | tail -n 1)
+RMI_PARITY_TRACE=/tmp/nanbeige-oracle.jsonl "$ORACLE" -m "$MODEL" -p Hello -n 2
+RMI_NANBEIGE_MODEL="$MODEL" RMI_NANBEIGE_ORACLE_TRACE=/tmp/nanbeige-oracle.jsonl RMI_SCALAR=1 \
+  cargo test --profile release-fast --features parity-trace --test nanbeige -- --include-ignored --test-threads=1
+```
+
+F16 KV 的对拍（**按误差验收**，不是逐位）：
+
+```bash
+MODEL=models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q8_0.gguf
+ORACLE=$(sh tools/oracle/nanbeige/build_oracle.sh /path/to/llama.cpp | tail -n 1)
+RMI_NANBEIGE_F16=1 RMI_PARITY_TRACE=/tmp/nanbeige-f16.jsonl "$ORACLE" -m "$MODEL" -p Hello -n 2
+RMI_NANBEIGE_MODEL="$MODEL" RMI_NANBEIGE_ORACLE_TRACE_F16=/tmp/nanbeige-f16.jsonl RMI_SCALAR=1 \
+  cargo test --profile release-fast --features parity-trace --test nanbeige \
+    nanbeige_f16_kv_matches_the_oracle_within_the_declared_tolerance -- --ignored --nocapture
+```
+
+另外还有一条**不需要 oracle** 的回归：F32 KV 与 F16 KV 的 logits 相对 L2 必须落在
+F16 格式自身的地板以内，且 greedy token 相同 ——
+`cargo test --profile release-fast --features parity-trace --test nanbeige nanbeige_f16_kv_stays_inside_the_f16_rounding_floor -- --ignored --nocapture`。
 
 ## 4. CLI 路由速查
 
@@ -102,7 +154,7 @@ RMI_NANBEIGE_F16=1 RMI_NANBEIGE_PROMPT='你好，世界！' \
 |---|---|---|---|
 | `llama`（含 MiniCPM5、Granite 之外的 Llama 家族） | Qwen2 风格 | 视 `add_bos_token` | `Verified`（MiniCPM5）/ 默认 |
 | `granite` | Granite 风格 | 视 `add_bos_token` | `Supported` |
-| `nanbeige` | Nanbeige4.2 ChatML；无模板时 raw prompt | GGUF add_bos_token | `Verified`（Q8_0 标量/F32、NEON/F32/F16 KV） |
+| `nanbeige` | Nanbeige4.2 ChatML；无模板时 raw prompt | GGUF add_bos_token | `Verified`（Q8_0 标量/F32 KV；F16 KV 按误差验收） |
 
 ## 5. 与 llama.cpp 的对齐
 

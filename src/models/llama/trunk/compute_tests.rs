@@ -70,6 +70,15 @@ fn llama_auto_keeps_unmeasured_workloads_on_cpu() {
 }
 
 fn fixture_with_scale(scale: f32) -> DenseFixture {
+    dense_fixture(scale, "llama", 1)
+}
+
+/// A dense fixture, optionally in the loop architecture.
+///
+/// `loops > 1` turns it into a Nanbeige-shaped model: the same physical
+/// weight sets run again, the logical layer count is the product, and the
+/// residual stream is RMS-normalised between the loops.
+fn dense_fixture(scale: f32, arch: &str, loops: usize) -> DenseFixture {
     let mut source = DenseFixture {
         metadata: HashMap::new(),
         tensors: HashMap::new(),
@@ -79,7 +88,7 @@ fn fixture_with_scale(scale: f32) -> DenseFixture {
         MetaValue::Bool(false),
     );
     for (name, value) in [
-        ("general.architecture", "llama"),
+        ("general.architecture", arch),
         ("tokenizer.ggml.model", "llama"),
     ] {
         source
@@ -110,12 +119,37 @@ fn fixture_with_scale(scale: f32) -> DenseFixture {
     ] {
         source
             .metadata
-            .insert(format!("llama.{name}"), MetaValue::Uint32(value));
+            .insert(format!("{arch}.{name}"), MetaValue::Uint32(value));
     }
     source.metadata.insert(
-        "llama.attention.layer_norm_rms_epsilon".into(),
+        format!("{arch}.attention.layer_norm_rms_epsilon"),
         MetaValue::Float32(1e-5),
     );
+    if loops > 1 {
+        // The loop architecture's own metadata: the head dimension comes
+        // from the key and the value lengths, the RoPE covers it, and the
+        // loops are announced with the inter-loop norm.
+        for (name, value) in [
+            ("attention.key_length", 64),
+            ("attention.value_length", 64),
+            ("rope.dimension_count", 64),
+        ] {
+            source
+                .metadata
+                .insert(format!("{arch}.{name}"), MetaValue::Uint32(value));
+        }
+        source.metadata.insert(
+            format!("{arch}.rope.freq_base"),
+            MetaValue::Float32(10_000.0),
+        );
+        source
+            .metadata
+            .insert(format!("{arch}.num_loops"), MetaValue::Uint32(loops as u32));
+        source.metadata.insert(
+            format!("{arch}.skip_loop_final_norm"),
+            MetaValue::Bool(false),
+        );
+    }
     let mut add = |name: String, n_in: usize, n_out: usize, norm: bool, seed: usize| {
         let bytes = if norm {
             bytemuck::cast_slice(&vec![1.0f32; n_in]).to_vec()
@@ -527,6 +561,61 @@ fn llama_dense_rejects_unsupported_semantics_before_device_setup() {
             assert!(error.contains("standard Llama"), "{name}: {error}");
         }
     }
+}
+
+/// The loop architecture on the device.
+///
+/// The fixture is a two-weight-set model that runs its layers twice, so the
+/// device has to repeat the weights over four logical layers, give each
+/// logical layer its own KV slot, and normalise the residual stream between
+/// the loops. The host runs the same model on the general path (the dense
+/// CPU path is one weight set per layer), so this compares the two.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn nanbeige_loop_device_matches_cpu() {
+    use crate::compute::{ComputePolicy, UsedBackend};
+    let source = dense_fixture(0.0005, "nanbeige", 2);
+    let mut cpu = LlamaSession::from_source_with_compute(
+        &source,
+        2,
+        KvFormat::F16,
+        96,
+        1,
+        ComputePolicy::Cpu,
+    )
+    .unwrap();
+    let mut gpu = LlamaSession::from_source_with_compute(
+        &source,
+        2,
+        KvFormat::F16,
+        96,
+        1,
+        ComputePolicy::Vulkan,
+    )
+    .unwrap();
+    // The logical layer count is the product of the weight sets and the
+    // loops; the weights are the physical ones.
+    assert_eq!(cpu.config.n_layer, 4);
+    assert_eq!(cpu.weights.layers.len(), 2);
+    let mut reference = cpu.forward_logits_chunked(&[1, 2, 3], 1).unwrap();
+    let mut actual = gpu.forward_logits_chunked(&[1, 2, 3], 1).unwrap();
+    close(&actual, &reference);
+    for step in 0..8 {
+        let best = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32
+        };
+        let token = best(&reference);
+        assert_eq!(best(&actual), token, "step {step}");
+        reference = cpu.forward_logits_chunked(&[token], 1).unwrap();
+        actual = gpu.forward_logits_chunked(&[token], 1).unwrap();
+        close(&actual, &reference);
+    }
+    assert_eq!(gpu.used_backend(), UsedBackend::Vulkan);
 }
 
 #[test]
