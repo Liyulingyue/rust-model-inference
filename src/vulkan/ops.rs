@@ -6363,7 +6363,7 @@ impl<'a> Qwen3Ops<'a> {
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
         // with the existing cooperative reduction on the tested devices.
-        if push.len() == 26 && push[22] == 0 {
+        if push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             if let Some(paired) = self
                 .paired_k_pipeline(pipeline)
@@ -6394,9 +6394,10 @@ impl<'a> Qwen3Ops<'a> {
         // sentinels. A single-slot selected projection still keeps the row
         // kernel because the cooperative dispatch cannot vary its mapping by
         // slot.
-        let all_expert_slots = push.len() == 26 && push[22] != 0 && push[25] >= u32::MAX - 1;
+        let all_expert_slots =
+            push.len() == ROWS_PUSH_WORDS && push[22] != 0 && push[25] >= u32::MAX - 1;
         if matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
-            && push.len() == 26
+            && push.len() == ROWS_PUSH_WORDS
             && ((push[21] == 1 && push[22] == 0) || all_expert_slots)
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
@@ -6430,7 +6431,7 @@ impl<'a> Qwen3Ops<'a> {
         if pipeline == Q4_0_MATMUL
             && self.q8_tiled
             && tiled_matmul_enabled()
-            && push.len() == 26
+            && push.len() == ROWS_PUSH_WORDS
             && push[21] == 1
             && push[22] == 0
             && push[14] == 0
@@ -6449,7 +6450,7 @@ impl<'a> Qwen3Ops<'a> {
         if pipeline == Q8_MATMUL_GROUPED
             && self.q8_tiled
             && tiled_matmul_enabled()
-            && push.len() == 26
+            && push.len() == ROWS_PUSH_WORDS
             && push[22] == 0
             && push[21] == 1
             && push[2] >= 256
@@ -11521,6 +11522,14 @@ pub(crate) fn f32_dot_lanes() -> u32 {
     }
 }
 
+/// The number of push constant words the row matmul recorder builds.
+///
+/// The length is also how the dispatchers recognise a row push (the
+/// k-quant cooperative kernels read slots the row push defines), so the
+/// block and those checks share this constant: growing one without the
+/// other silently stops the cooperative kernels from being selected.
+const ROWS_PUSH_WORDS: usize = 26;
+
 #[allow(clippy::too_many_arguments)]
 fn matmul_rows_push(
     arena_size: usize,
@@ -11533,7 +11542,7 @@ fn matmul_rows_push(
     n_in: usize,
     token_rows: usize,
     input_stride: usize,
-) -> Result<([u32; 27], [u32; 3]), VulkanError> {
+) -> Result<([u32; ROWS_PUSH_WORDS], [u32; 3]), VulkanError> {
     let format = bindings.weight_format(outputs.len())?;
     format.with_mode(bindings.weight_mode).validate()?;
     let (block_elements, block_bytes, _) = format.layout();
@@ -11552,7 +11561,7 @@ fn matmul_rows_push(
     let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
     let is_float = format.with_mode(bindings.weight_mode).uses_f32_input();
     let blocks = n_in / block_elements;
-    let mut push = [0; 27];
+    let mut push = [0; ROWS_PUSH_WORDS];
     if format == GpuWeightFormat::F32 {
         // F32 has no activation scales; scalar Oracle mode sums rounded products widely.
         push[1] = if bindings.weight_mode == GpuMatmulMode::F32Dot16 {
@@ -11681,7 +11690,13 @@ fn matmul_rows_push(
             1
         };
         // The kernel rounds the activation; the serial lane rounds it too.
-        push[26] = 1;
+        //
+        // The flag rides in the Q8_K scale-stride slot, which the float
+        // formats never use: their activations are F32, so the quantized
+        // activation slots stay zero. The push length is a layout sentinel
+        // elsewhere (the k-quant cooperative dispatch checks it), so the
+        // block keeps its size and this flag borrows a dead slot instead.
+        push[20] = 1;
     }
     // Raw-F32 affine input does not use Q8 stride; this slot carries code width.
     match format {

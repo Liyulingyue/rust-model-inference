@@ -14,13 +14,16 @@ layout(push_constant) uniform PC {
     uint output0_word; uint rows0; uint output0_stride;
     uint output1_word; uint rows1; uint output1_stride;
     uint output2_word; uint rows2; uint output2_stride;
-    uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
-    uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
-    // Round the activation to BF16 before the dot, the way the host's
-    // BF16 kernel does when the checkpoint asks for it. The products of a
-    // BF16 weight and a BF16 activation are exact in F32, so this is the
-    // only rounding the contract needs.
+    uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride;
+    // The Q8 activation slots are dead for a float format: its activation
+    // is F32, so the quantized strides stay zero. The last one carries the
+    // flag that tells the kernel to round the activation to BF16 before the
+    // dot, the way the host's BF16 kernel does when the checkpoint asks for
+    // it. The products of a BF16 weight and a BF16 activation are exact in
+    // F32, so this is the only rounding the contract needs.
     uint round_input;
+    uint token_rows;
+    uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
 } pc;
 
 shared vec4 partial[64];
