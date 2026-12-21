@@ -4,11 +4,12 @@ use super::super::types::JevResult;
 use super::jev_labels;
 use super::jev_payload_json;
 use super::jev_system_prompt;
+use super::qwen3::PassForwards;
 use super::run_jev_decision_core;
 use super::verify_label_tokens_single;
 use super::JevScorer;
 use super::PreparedQuestion;
-use crate::app::cli::{resolve_thread_count, KvFormat};
+use crate::app::cli::resolve_thread_count;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
@@ -37,8 +38,9 @@ pub(crate) fn run_jev_decision_hunyuan(
 
 /// Hunyuan JEV scorer — wraps a `Qwen3Model` (Hunyuan reuses
 /// Qwen3's trunk under the hood). The chat template is
-/// `build_hunyuan_chat_prompt`; the forward rebuilds a fresh
-/// `Qwen3Session` per question for ephemeral KV.
+/// `build_hunyuan_chat_prompt`; the passes go through [`PassForwards`], so
+/// each one continues from the KV of the pass before it when their prompts
+/// share leading chunks.
 pub(crate) struct HunyuanJevScorer {
     /// `--jinja` template, resolved once in `new()` where the source is
     /// available; `build_prompt` then renders per question.
@@ -46,6 +48,7 @@ pub(crate) struct HunyuanJevScorer {
     pub(crate) model: crate::models::qwen3::Qwen3Model,
     pub(crate) max_ctx: usize,
     pub(crate) prefill_batch_size: usize,
+    forwards: PassForwards,
 }
 
 impl HunyuanJevScorer {
@@ -71,6 +74,7 @@ impl HunyuanJevScorer {
             model,
             max_ctx,
             prefill_batch_size,
+            forwards: PassForwards::new(),
         })
     }
 }
@@ -124,22 +128,11 @@ impl JevScorer for HunyuanJevScorer {
         &mut self,
         token_ids: Vec<u32>,
     ) -> Result<(Vec<f32>, std::time::Duration), String> {
-        let mut session = crate::models::qwen3::Qwen3Session::new_with_kv_state(
-            &self.model,
-            self.max_ctx.min(token_ids.len() + 1),
-            KvFormat::F16,
-            crate::core::scratchpad::KvLifecycle::Ephemeral,
-        )?;
-        let positions: Vec<[usize; 4]> = (0..token_ids.len()).map(|i| [i, 0, 0, 0]).collect();
-        let input = crate::models::qwen3::Qwen3Input {
-            token_ids: &token_ids,
-            positions: &positions,
-            embeddings: None,
-            deepstack_embeddings: None,
-        };
-        session
-            .forward_logits(input, self.prefill_batch_size)
-            .map_err(|e| format!("Hunyuan forward_logits failed: {e}"))
+        let max_ctx = self.max_ctx;
+        self.forwards
+            .forward_logits(&self.model, token_ids, self.prefill_batch_size, |len| {
+                max_ctx.min(len + 1)
+            })
     }
 
     fn tokenizer(&self) -> &BPETokenizer {

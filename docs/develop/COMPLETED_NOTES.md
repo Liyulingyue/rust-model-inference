@@ -3843,3 +3843,75 @@ CER 0.5，**没有分辨力**。单 prompt 的 CER 只能当「有没有说对�
 ⇒ **工具**：`tools/oracle/breeze/asr_tier_check.py`（numpy + scipy；用法与三个陷阱见
 `tools/oracle/breeze/README.md`）。它同时是 TODO-136 的第一块实现——协议还缺的部分：
 多 prompt × 多 seed 语料矩阵、盲评 A/B、以及 CER 的分辨力门槛。
+### 4.53 JEV 多问题共用前缀 KV（qwen3 / hunyuan-dense）：「续算点对齐到 chunk 边界」让逐位相同成为构造出来的性质
+
+2026-12-20 完成。走 `Qwen3Session` 的两个 JEV scorer（`Qwen3JevScorer` 与
+`HunyuanJevScorer`）；其余 trunk 还没有，见 TODO 的 JEV 条目。
+
+**问题**：`--jev-question × N` 的每个 pass（一个 question 一趟；候选超过 26 个时一组
+一趟）都新建 session，从空 KV 把 context 重新 prefill 一遍。
+
+**做法**：`src/app/jev/single/qwen3.rs` 的 `PassForwards` 记住上一个 pass 的 prompt 与
+它留下的 `KvState`。下一个 prompt 的开头与它相同时，只把**整块**（`prefill_batch_size`
+的整数倍）之前的行搬进新 session（`Qwen3Session::restore_kv_prefix`），前向其余部分。
+
+**逐位相同是构造出来的，不是碰巧**：`prefill_chunks` 从 0 起按 `batch_size` 切块，CPU
+路径每块以 `kv_state.seq_len` 为基址写 KV、按块推进。续算点落在块边界上 ⇒ 之后每个
+chunk 的行，与「完整 prefill 同一个 prompt」时的 chunk 一模一样，注意力读到的缓存行
+也一样 ⇒ 是**同一个计算**。不对齐在夹具模型上也能相等
+（`qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries` 说明 F32/F16 权重下行的组成
+不影响结果），但量化 kernel 的多行路径没有这层保证，所以对齐是必须的，代价只是每个
+pass 多算不到一块。
+
+**为什么不直接复用 session**：scorer 拥有 `Qwen3Model`，而 `Qwen3Session<'model>` 借用
+它 —— 两者放进同一个 struct 就是自引用（TODO-129 那类 transmute）。所以 session 仍然
+每 pass 新建，跨 pass 活下来的只有 `KvState`（纯数据）。新 session 的 KV 缓存按「到目前
+为止最长的 prompt」分配，不按模型的整个上下文。
+
+**验证**：
+
+- 单测 `qwen3_continues_from_another_prompts_kv_like_a_whole_forward`：夹具模型、batch
+  size 1 / 2 / 3 / 7 / 16 / 64，「新 session 续算」与「同一 session 截回」两条路径的
+  logits 与 KV 快照都与整条 prefill 逐位相同。token 用非周期图案，拷错整周期的行不会
+  碰巧对上。
+- 真权重 `tests/jev_shared_prefix.rs`（`--ignored`，需要 `RMI_JEV_SHARED_KV_MODELS`）：
+  5 个问题（含 30 个候选的分组打分与一个 Score 模式），共享开关两遍的概率、分数、
+  置信度、熵、margin 按 bit 相同。
+- 常驻设备 session：`a_resident_session_refuses_to_roll_its_prompt_back`（需要 Vulkan
+  设备）。
+
+**实测**（Q8_0，4 线程，release-fast，Core Ultra 5 125H，context 1031 token）：
+
+| | 不共享 | 共享 |
+| --- | ---: | ---: |
+| Qwen3-0.6B 第 2 题 | 21.6 s | 3.1 s |
+| Qwen3-0.6B 30 候选（3 趟） | 72.1 s | 20.7 s |
+| Qwen3-0.6B 5 题合计 | 158 s | 74 s |
+| Hy-MT2-1.8B 第 2 题 | 36.0 s | 4.0 s |
+| Hy-MT2-1.8B 30 候选（3 趟） | 114 s | 15.5 s |
+| Hy-MT2-1.8B 5 题合计 | 259 s | 97 s |
+
+提速不到「context ÷ 尾部」的比值：尾部的 token 排在 context 之后，注意力要看的行数
+是全程平均的两倍左右。
+
+**边界**（都在 `shared_prefix` 的单测或 TODO 条目里）：
+
+- 换 mode 就换 system prompt ⇒ prompt 从第一个 system token 起分叉 ⇒ 没有可共用的
+  前缀（实测里 Score 模式那题两遍耗时相同：Qwen3-0.6B 是 21.1 s 对 23.5 s）。
+- 新 prompt 比上一个短、且是它的前缀时，最后一行必须自己前向：缓存里只有 K/V，没有
+  logits。
+- 常驻设备 session 拒绝回退（`require_host_kv`）：它每块都校验 `position ==
+  committed_len`。
+
+**踩到的坑**：真权重测试的第一版对所有「第 2 题之后」的 pass 断言提速，被 Score 模式
+那题打脸；单测的第一版让一个容量 70 行的 session 原地续算 95 个 token。
+
+⇒ **教训**：
+
+1. **「复用 KV」不必等于「复用 session」**：缓存是数据，可以搬；session 是借用，搬不了。
+   把要跨调用保留的东西缩到最小（一个 `KvState`），所有权问题就自己消失了。
+2. **共用的判据用 token 序列的公共前缀**，不要分别 tokenize「context」和「question」
+   再拼。BPE 的边界不保证可加，拼出来的 token 不一定等于整条 prompt 的 token，逐位
+   一致就没了。
+3. **「有提速」和「结果相同」要分开断言**：结果相同对一个从不共用的 scorer 也成立，
+   所以真权重测试另有一条计时断言（续算后不到整条 prefill 的一半）。
