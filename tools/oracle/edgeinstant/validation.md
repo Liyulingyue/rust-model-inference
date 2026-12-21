@@ -165,3 +165,57 @@ Q4_K 视频题是设备间偏差最大的样例。原始权重、Q4_K 同格式�
 - 在 `e1d564d9` 基线和本分支用同一输入 `2+2=` 生成三步。Qwen3-0.6B-Q8_0 的 CPU、Auto、Vulkan CLI 输出与 HTTP choices 均未改变。Qwen2.5-0.5B-Instruct-Q4_0 的 CPU、Auto CLI 输出不变，HTTP 文本接口与严格 Vulkan 的原有限制仍在。没有对所有共用调用方宣称真实权重回归。
 - 默认库测试基线为 2262 通过、157 忽略、2 失败。接入后为 2265 通过、157 忽略、2 失败。同样的两个既有逐位断言分别是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。没有修改其判定标准。编译目标仍为原来的 9 个二进制。
 - `cargo clippy --locked --features vulkan,parity-trace --no-deps --lib --bin rust-model-inference --bin rust-model-server` 在基线归档和当前分支均报 11 个错误。逐项比较错误内容、文件和行号一致，涉及其他模型的编码器、扩散模型、Yue2 和 torch28 数学常量。EdgeInstant 模块无剩余 Clippy 诊断。
+
+## PR 420 共享跟踪路径复验（2026-12-21）
+
+在 Apple M4（16 GiB）上下载了 [Qwen4-35B-A3B-GGUF](https://modelscope.ai/models/unsloth/Qwen4-35B-A3B-GGUF) 的 `UD-Q4_K_S` 两个分片及 `mmproj-F16.gguf`，共 35,075,050,016 字节。文件字节数和 SHA-256 与发布清单一致。
+
+| 文件 | SHA-256 |
+|---|---|
+| `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` | `abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080` |
+| `Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf` | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| `mmproj-F16.gguf` | `3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6` |
+
+按 [Qwen4 oracle](../qwen4/README.md) 重新构建固定参考 llama.cpp `230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d`。参考为 CPU 构建，禁用 Metal、Accelerate、BLAS，本机 CMake 未找到 OpenMP。Rust 提交 `41ecc7443b93255854d1dbdee0e6a3937ffd7cd0` 使用 F32 KV、四线程、128 上下文和 64 预填充块。通过 `compare_text.py --threads 4` 的两个固定提示进行贪心对拍。
+
+| 提示 | 输入 ID 数 | 贪心 ID 相同（含 EOS） | 中心化 top-10 交集 RMSE | 平均 top-5 交集 | 结果 |
+|---|---:|---:|---:|---:|---|
+| Hello | 13 | 10/10 | 0.960566 | 4.40000 | 通过 |
+| 你好，请介绍一下你自己。 | 18 | 32/32 | 0.945236 | 4.21875 | 通过 |
+
+沿用 Qwen4 量化测试门槛，要求输入和贪心 ID 精确一致、中心化 RMSE ≤ 1.6、平均 top-5 交集 ≥ 4。修订提交 `59f4d234e893af0903336e92d82b65178beed0c4` 和 `41ecc744` 又在同一配置、关闭 parity 跟踪的情况下分别重跑了完整 42 步。全部输入和输出 ID、`RUST_QWEN35_DEBUG_LOGITS=1` 输出的每一步 top-10 ID 与分数文本相同。
+
+为复现 F2，分别构建 PR 基线 `bca047a29ae90dd368a333278e3d3ca7a67b2563` 和修订提交 `59f4d234`。使用 `cargo build --locked --profile release-fast --features vulkan,parity-trace --bin rust-model-inference`，在每个构建上对英文、中文分别执行 CPU 和 Auto，F32 KV、六步解码。Auto 启用实验性的最终 HC 混合器，预填充和主体 trunk 保持在 CPU。
+
+```sh
+RMI_COMPUTE_TRACE=1 RMI_QWEN4_VULKAN_HC=1 \
+RMI_PARITY_TRACE="$TRACE" \
+RMI_PARITY_FILTER=qwen4.hc_mixed,qwen4.ple_gates,qwen4.output_logits,qwen35.greedy_token_ids \
+  "$B/rust-model-inference" --model "$MODEL" --prompt "$PROMPT" \
+  --compute auto --kv-cache f32 --max-context 64 --prefill-batch-size 32 \
+  --threads 4 --max-tokens 6 --temp 0
+```
+
+`MODEL` 为首个 GGUF 分片。CPU 重复命令时移除 HC 环境变量并改为 `--compute cpu`。按 `(name, layer, step, shape, occurrence)` 匹配记录，检查 `binary_path` 中全部 F32 字节和 `token_ids`。
+
+| 提示 | 请求后端 | 记录数（基线 / 修订） | F32 元素数 | 基线与修订 | 实际 Vulkan HC 行数 |
+|---|---|---:|---:|---|---:|
+| 英文 | CPU | 745 / 745 | 2,964,552 | 逐位一致 | 0 |
+| 英文 | Auto | 745 / 745 | 2,964,552 | 逐位一致 | 6 |
+| 中文 | CPU | 950 / 950 | 3,374,172 | 逐位一致 | 0 |
+| 中文 | Auto | 950 / 950 | 3,374,172 | 逐位一致 | 6 |
+
+每个 Auto 请求的六行均有 `scope=qwen4.output_hc backend=Vulkan rows=1` 的实际分发证据。修订版 CPU 与 Auto 的 12 行 248,320 词 logits 最大绝对误差为 1.90735e-6，最大相对 RMSE 为 6.87416e-8，全部 greedy ID 相同，通过现有 0.05 / 0.003 门槛。Qwen4 的其他权重格式、图像推理及实验性的逐层设备链未纳入此次复验。
+
+共享 trunk 默认保留原有 token-major 与 `trace_all` 行为。EdgeInstant 同步推理入口仅在 `RMI_PARITY_FILTER` 中每个显式检查点名称均以 `edgeinstant.` 开头时采用作用域内的批处理跟踪，退出及错误返回恢复原策略。62 个相关单测通过，22 个需要额外设备或权重的单测保持忽略；普通配置 `cargo check --locked --lib`、Vulkan 加 parity-trace 配置的 CLI 与 server 编译、格式检查和默认值审计均通过。
+
+同一修订版用已有 EdgeInstant Q8_0 Thinker 和投影器复测自身入口。以 `fixtures.json` 为参考运行 `validate.py --compute cpu auto vulkan --kinds text image --routes cli-chat cli-jev cli-grouped http-chat http-jev http-grouped`，分别使用 F32、F16 KV，再在 F16 KV 下对音频运行相同六条入口并补测 `http-stream`。各 KV 使用独立测量目录。输入为文本、256 × 256 红色 PNG、0.32 秒 440 Hz 单声道 WAV。复用 `check.py` 的 ID、文本和 JEV 门槛。
+
+| KV | CPU | Auto（实际 Vulkan） | 严格 Vulkan |
+|---|---:|---:|---:|
+| F32 | 12/12 | 12/12 | 12/12 |
+| F16 | 19/19 | 19/19 | 19/19 |
+
+93 次真实权重请求全部通过，30 组常规或分组 JEV 的 CLI/HTTP 选项概率最大绝对差均为 0。另在严格 Vulkan 的两个 KV 格式下分别关闭过滤跟踪，文本解码批次均为 `[19, 1, 1]`、图片均为 `[64, 21, 1, 1]`，与 `edgeinstant.input,edgeinstant.logits,edgeinstant.audio` 过滤跟踪的批次和生成文本一致。
+
+Q8_0、F16 KV、严格 Vulkan 另运行 `check_voice.py "$B" "$G/edgeinstant-q8_0.gguf" "$W/voice" --compute vulkan --kv-cache f16 --trace`，检查语音专属路由和带过滤跟踪的双工入口。CLI 朗读与 HTTP WAV 的 15,360 个 PCM 样本相同，HTTP WAV 与流式 PCM 同样相同（两项相对 L2 均为 0）。WebSocket 完成录音、非法 ACK 校验、边听边放标记、取消、再次回答及 12 帧播放确认。持续麦克风与播放时钟的验收仍见 [TODO-135](../../../docs/develop/TODO.md#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
