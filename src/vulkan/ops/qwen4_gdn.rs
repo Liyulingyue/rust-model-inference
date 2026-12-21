@@ -454,28 +454,30 @@ impl GdnRuntime {
         )?;
         commands.mark("gdn.conv");
         if state_transposed {
-            self.runtime.ops.record_qwen35_recurrent_ssm_layout_transposed(
-                commands,
-                bound.ssm,
-                self.q,
-                self.k,
-                self.v,
-                self.z,
-                self.beta,
-                self.alpha,
-                self.attn,
-                self.ssm_state,
-                layer,
-                shape.layer_count,
-                shape.n_group,
-                shape.dt_rank,
-                shape.head_v_dim,
-                shape.eps,
-                rows,
-                false,
-                // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
-                true,
-            )?;
+            self.runtime
+                .ops
+                .record_qwen35_recurrent_ssm_layout_transposed(
+                    commands,
+                    bound.ssm,
+                    self.q,
+                    self.k,
+                    self.v,
+                    self.z,
+                    self.beta,
+                    self.alpha,
+                    self.attn,
+                    self.ssm_state,
+                    layer,
+                    shape.layer_count,
+                    shape.n_group,
+                    shape.dt_rank,
+                    shape.head_v_dim,
+                    shape.eps,
+                    rows,
+                    false,
+                    // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
+                    true,
+                )?;
         } else {
             self.runtime.ops.record_qwen35_recurrent_ssm_layout(
                 commands,
