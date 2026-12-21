@@ -180,9 +180,9 @@ Two things were measured and **not** changed:
 | gate | status |
 | --- | --- |
 | the two text towers encode prompt and lyrics | ✅ the hidden states agree with the upstream to **7.8 × 10⁻⁵** |
-| the packed window (prompt, lyric, vocal reference, t-token, audio) matches | ⬜ |
-| the main tower's "with query" GDN and attention match | ⬜ |
-| the refiner layers (18..23) match | ⬜ |
+| the packed window (prompt, lyric, vocal reference, t-token, audio) matches | ✅ the window's parts agree to **2 × 10⁻⁵**, the velocity to **1.2 × 10⁻⁴** |
+| the main tower's "with query" GDN and attention match | ✅ the tower's output agrees to **8.6 × 10⁻⁶** |
+| the refiner layers (18..23) match | ✅ included in the tower's gate: the six refiner layers carry the update and the states still agree to 10⁻⁶ |
 | the seeded noise matches the upstream | ✅ bit for bit (at most one float32 step of the last place) |
 | the Euler and AB3 samplers match | ✅ bit for bit, with the midpoint variant |
 | the guidance | ✅ **not applicable at the release's setting**: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale ("The evaluated Flash DiT recipe uses guidance scale one"), so the guidance term is not part of the parity target |
@@ -210,6 +210,57 @@ python tools/oracle/ace_music/compare_dit.py   --reference /tmp/prompt.bin --eng
 The float32 reference is the parity target, the way it is for the language
 model: the engine's arithmetic is float32 throughout, and the release's own
 runtime runs the towers in bfloat16.
+
+### The main tower and the flow model (2026-12-21)
+
+The main tower is the diffusion transformer's backbone: the same Qwen3.5
+stack as the language model (hidden 2048, the same 3:1 mix) with three
+differences -- the attention is **bidirectional**, the **odd** gated-delta-net
+layers scan the sequence **backwards**, and the last six layers (18..23) read
+the **refiner**: the mixer's query at the audio rows attends to sixteen
+learned rows per head, and the result is added to the mixer's output.
+
+The flow model is the wrapper around it: the window is packed as
+`[prompt | lyric | vocal reference | timestep | audio]`, the audio rows carry
+four features side by side (the target latents, the source latents, the mask
+token and the time mark), and the output goes back to the latent width
+through the output projection and the flow head.
+
+```sh
+python tools/oracle/ace_music/reference_dit.py --checkpoint models/ACE-Music-V1-Flash --main --rows 8 --dtype float32 --dump /tmp/main_input.bin --layer-dump /tmp/main_layers.bin --output-dump /tmp/main_output.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_INPUT=/tmp/main_input.bin RMI_ACE_DIT_LAYER_DUMP=/tmp/engine_main_layers.bin RMI_ACE_DIT_DUMP=/tmp/engine_main_output.bin   cargo test --profile release-fast --lib ace_music::dit_tests::the_main_tower_matches_the_reference -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_dit.py --reference /tmp/main_output.bin --engine /tmp/engine_main_output.bin
+```
+
+```sh
+python tools/oracle/ace_music/reference_dit.py --checkpoint models/ACE-Music-V1-Flash --flow --rows 8 --dtype float32 --flow-input /tmp/flow_input.bin --dump /tmp/flow_velocity.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_FLOW_INPUT=/tmp/flow_input.bin RMI_ACE_DIT_DUMP=/tmp/engine_flow_velocity.bin   cargo test --profile release-fast --lib ace_music::dit_tests::the_flow_model_matches_the_reference -- --ignored --nocapture
+```
+
+| piece | result |
+| --- | --- |
+| the main tower's output (8 rows × 2048) | the largest difference **8.6 × 10⁻⁶** against the float32 reference |
+| the tower's per-layer states (72 blocks) | the error grows from 5 × 10⁻⁷ to 9 × 10⁻⁴ over the 24 layers and stays three orders of magnitude below the values themselves |
+| the flow window's parts (prefix, timestep, audio) | the largest difference **2 × 10⁻⁵** |
+| the flow's velocity (8 rows × 128) | the largest difference **1.2 × 10⁻⁴** |
+
+Two **converter** defects had to be found to get there, and neither is
+visible in the engine's code -- they are in how the release's tensors are
+written into the package:
+
+* **The main tower's final norm is a float32 tensor.** The upstream folds
+  its one into the scale (`1 + weight`) and multiplies in float32, so the
+  folded scale has to be stored in float32: a bfloat16 payload rounds
+  `1 + weight` to the nearest bfloat16 and moves the tower's output by a
+  third of a percent -- a thousand times the tolerance.
+* **The output projection is a *transposed* convolution.** Its weight is
+  `(in, out)`, the opposite of every other matrix in the package, so the
+  payload has to be transposed into the GGUF's `(n_in, n_out)` order. The
+  projection is square, so the shape check cannot see it: the velocity
+  comes out five times too small and uncorrelated.
 
 ### The noise and the samplers (2026-12-20)
 

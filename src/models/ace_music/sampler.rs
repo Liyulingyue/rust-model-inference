@@ -227,7 +227,7 @@ fn midpoint_sample(mut predict: Velocity<'_>, noise: &[f32], times: &[f32]) -> V
 /// The upstream's times are Python floats, so `1 - time` is a double that is
 /// rounded to float32 when it meets the state. Computing it in float32
 /// instead can differ by one step of the last place.
-fn one_minus(time: f32) -> f32 {
+pub(crate) fn one_minus(time: f32) -> f32 {
     (1.0f64 - f64::from(time)) as f32
 }
 

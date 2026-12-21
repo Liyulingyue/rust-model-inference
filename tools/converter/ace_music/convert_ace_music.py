@@ -121,7 +121,12 @@ REFINER_STEMS = ("refiner_key", "refiner_value", "refiner_scale")
 LAYER_RE = re.compile(r"^([^.]+(?:\.[^.]+)*?)\.layers\.(\d+)\.(.+)$")
 
 #: Tensors the trunk reads through ``load_weight_f32``; they stay F32 in
-#: every mode, exactly like the Qwen3.5 releases.
+#: every mode, exactly like the Qwen3.5 releases.  ``refiner_scale`` is
+#: here for the same reason: the upstream keeps it in float32 (it is a
+#: float32 buffer, not a weight), and rounding it to bfloat16 would move
+#: the refiner's update by a fraction of a percent.  ``final_norm.weight``
+#: is the diffusion transformer's own output norm: the upstream folds its
+#: one into the scale, and a bfloat16 payload would round that sum.
 F32_SUFFIXES = (
     "attn_norm.weight",
     "post_attention_norm.weight",
@@ -131,6 +136,8 @@ F32_SUFFIXES = (
     "ssm_dt.bias",
     "ssm_a",
     "output_norm.weight",
+    "final_norm.weight",
+    "refiner_scale",
 )
 
 #: The decoder's seven stream stages, mirroring the upstream ``SpecDecoder``:
@@ -906,6 +913,17 @@ def convert(root: Path, output: Path, quant: str = "bf16") -> dict:
                 # The trunk wants [kernel, channels]; the bytes already are
                 # channel-major, so only the declared dims change.
                 dims = gguf_dims((shape[0], shape[2]))
+            elif name == "dit.model.proj_in.weight":
+                # A one-by-one convolution is a matrix: the flow model applies
+                # it as one, so it is declared as one.  The torch layout is
+                # (out, in), which is the GGUF's (n_in, n_out) order with
+                # the dimensions named -- the bytes need no transpose.
+                dims = (shape[1], shape[0])
+            elif name == "dit.model.proj_out.weight":
+                # The output projection is a *transposed* convolution, so its
+                # torch layout is (in, out): the dims keep that order and the
+                # payload is transposed below.
+                dims = (shape[0], shape[1])
             else:
                 dims = gguf_dims(shape)
             fmt = _target_format(component, name, quant)
@@ -916,6 +934,7 @@ def convert(root: Path, output: Path, quant: str = "bf16") -> dict:
                 fmt.upper() == source_dtype
                 and not name.endswith(".ssm_a")
                 and not zero_centred
+                and name != "dit.model.proj_out.weight"
             ):
                 # Same precision on both sides: stream the payload straight
                 # from the source file instead of holding it in memory.
@@ -943,6 +962,11 @@ def convert(root: Path, output: Path, quant: str = "bf16") -> dict:
                 # trunk multiplies by the weight it is given, so the one is
                 # folded in here.
                 values = np.ascontiguousarray(values + np.float32(1.0), dtype="<f4")
+            if name == "dit.model.proj_out.weight":
+                # The output projection's weight is a transposed convolution's
+                # (in, out) matrix; the GGUF's matrix is (n_in, n_out), so the
+                # payload is transposed here.
+                values = np.ascontiguousarray(values.transpose(1, 0, 2), dtype="<f4")
             raw = np.ascontiguousarray(values, dtype="<f4").tobytes()
             if name.endswith(".ssm_a"):
                 # The trunk multiplies softplus(dt) * ssm_a, so the decay is

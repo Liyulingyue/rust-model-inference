@@ -15,6 +15,8 @@ use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
 use crate::models::qwen35::trunk::Qwen35Config;
 
 pub mod dit;
+pub mod dit_flow;
+pub mod dit_tower;
 pub mod noise;
 pub mod sampler;
 pub mod session;

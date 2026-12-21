@@ -976,7 +976,15 @@ impl<'a> super::weights::HybridTrunk<'a> {
 
         let t0 = std::time::Instant::now();
         for t in 0..n_tokens {
-            let visible = kv_pos + t + 1;
+            // A bidirectional tower's query sees the whole window, not only
+            // the rows before it. The diffusion transformer's main tower is
+            // the one such tower in the repository; every language model is
+            // causal, so the flag is false everywhere else.
+            let visible = if cfg.bidirectional {
+                kv_pos + n_tokens
+            } else {
+                kv_pos + t + 1
+            };
             let selected = selected_rows
                 .map(|rows| rows[t].as_slice())
                 .filter(|row| !row.is_empty());

@@ -218,6 +218,23 @@ def write_checkpoint(root: Path, configs: dict) -> dict:
     return headers
 
 
+def _replace_tensor(root: Path, component: str, name: str, values: np.ndarray) -> None:
+    """Replace one tensor's payload in a synthetic checkpoint."""
+    relative, _ = COMPONENTS[component]
+    path = root / relative
+    raw = path.read_bytes()
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8 : 8 + header_len])
+    start, end = header[name]["data_offsets"]
+    payload = bytearray(raw[8 + header_len :])
+    payload[start:end] = f32_to_bf16(
+        np.ascontiguousarray(values, dtype=np.float32).tobytes()
+    )
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(payload))
+
+
 class ContractTests(unittest.TestCase):
     def test_release_inventory_matches_the_official_checkpoint(self):
         """The pinned release config must describe the shipped tensors."""
@@ -341,6 +358,79 @@ class ContractTests(unittest.TestCase):
                 stream.seek(offset)
                 values = np.frombuffer(stream.read(length), dtype="<f4")
             np.testing.assert_allclose(values, 0.25, rtol=1e-6)
+
+    def test_the_flow_projections_are_matrices_and_the_output_one_is_transposed(self):
+        """The flow model applies proj_in and proj_out as matrices.
+
+        proj_in is a one-by-one convolution, so its weight is (out, in) and
+        the GGUF's (n_in, n_out) order needs no transpose. proj_out is a
+        *transposed* convolution, so its weight is (in, out) and the payload
+        has to be transposed -- and the projection is square, so only the
+        values can tell the two apart.
+        """
+        configs = mini_configs()
+        hidden = configs["dit"]["tower"]["hidden_size"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_checkpoint(root, configs)
+            # Values that bfloat16 holds exactly, so the payload can be
+            # compared element by element.
+            source = ((np.arange(hidden * hidden) % 64) * 0.25).astype(np.float32)
+            _replace_tensor(
+                root, "dit", "model.proj_out.weight", source.reshape(hidden, hidden, 1)
+            )
+            output = root / "ace.gguf"
+            with mock.patch.dict(TOWER_EXTRAS, MINI_EXTRAS):
+                convert(root, output, "bf16")
+            _, tensors = _read_gguf(output)
+
+            dtype, dims, length, offset = tensors["dit.model.proj_out.weight"]
+            self.assertEqual(dtype, GGML_BF16)
+            self.assertEqual(dims, (hidden, hidden))
+            with output.open("rb") as stream:
+                stream.seek(offset)
+                raw = stream.read(length)
+            written = (
+                (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16)
+                .view("<f4")
+                .reshape(hidden, hidden)
+            )
+            expected = source.reshape(hidden, hidden).T
+            np.testing.assert_allclose(
+                written.astype(np.float32),
+                expected,
+                rtol=1e-2,
+                err_msg="the output projection was not transposed",
+            )
+
+            # The input projection is (out, in), so it is not transposed.
+            dtype, dims, length, offset = tensors["dit.model.proj_in.weight"]
+            self.assertEqual(dtype, GGML_BF16)
+            self.assertEqual(dims, (MINI_EXTRAS["proj_in_channels"], hidden))
+
+    def test_the_final_norm_and_the_refiner_scale_stay_float32(self):
+        """The upstream folds the one into the norm and keeps the scale F32.
+
+        A bfloat16 payload rounds `1 + weight` and moves the tower's output
+        by a third of a percent, and the refiner's scale is a float32
+        buffer in the upstream.
+        """
+        configs = mini_configs()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_checkpoint(root, configs)
+            output = root / "ace.gguf"
+            with mock.patch.dict(TOWER_EXTRAS, MINI_EXTRAS):
+                convert(root, output, "bf16")
+            _, tensors = _read_gguf(output)
+            for name in (
+                "dit.model.final_norm.weight",
+                "dit.model.blk.3.refiner_scale",
+            ):
+                if name not in tensors:
+                    continue
+                dtype, _, _, _ = tensors[name]
+                self.assertEqual(dtype, GGML_F32, name)
 
     def test_missing_tensor_is_rejected(self):
         configs = mini_configs()

@@ -137,11 +137,46 @@ curl -s -X POST http://127.0.0.1:8080/v1/chat/completions \
        "max_tokens":16,"temperature":0}'
 ```
 
+## The diffusion transformer
+
+[reference_dit.py](reference_dit.py) transcribes the upstream's `Tower` and
+`FlowText2Music` and runs them, so the engine's three towers and its flow
+wrapper can be compared against the reference's hidden states:
+
+```bash
+# The main tower over a deterministic window.
+python tools/oracle/ace_music/reference_dit.py \
+  --checkpoint models/ACE-Music-V1-Flash --main --rows 8 --dtype float32 \
+  --dump /tmp/main_input.bin --layer-dump /tmp/main_layers.bin --output-dump /tmp/main_output.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_INPUT=/tmp/main_input.bin \
+  cargo test --profile release-fast --lib ace_music::dit_tests::the_main_tower_matches_the_reference -- --ignored --nocapture
+
+# The flow model's forward over the same kind of window.
+python tools/oracle/ace_music/reference_dit.py \
+  --checkpoint models/ACE-Music-V1-Flash --flow --rows 8 --dtype float32 \
+  --flow-input /tmp/flow_input.bin --dump /tmp/flow_velocity.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_FLOW_INPUT=/tmp/flow_input.bin \
+  cargo test --profile release-fast --lib ace_music::dit_tests::the_flow_model_matches_the_reference -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_dit.py \
+  --reference /tmp/main_output.bin --engine /tmp/engine_main_output.bin
+```
+
+[compare_dit.py](compare_dit.py) compares the two dumps and, with `--block`,
+the per-layer dumps block by block — which says the first layer the two
+disagree at.
+
 ## Status
 
 The contract, the converter, the looped language model and the stage
 vocabulary are in place; the language model matches the reference on all
 sixteen steps, and both front-ends reproduce the reference's prompt and its
-greedy output in BF16 and in Q8_0. See [validation.md](validation.md) for the
-gates, including the ones the DiT and the decoder still owe — **the model
-cannot produce audio yet**: what runs today is the language model stage.
+greedy output in BF16 and in Q8_0. The **diffusion transformer is in place
+too**: its text towers agree with the reference to 7.8 × 10⁻⁵, its main
+tower to 8.6 × 10⁻⁶ and its flow velocity to 1.2 × 10⁻⁴, while the seeded
+noise and the samplers are bit for bit. See [validation.md](validation.md) for
+the gates, including the ones the decoder still owes — **the model cannot
+produce audio yet**: what runs today is the language model stage and the
+diffusion transformer's forward.

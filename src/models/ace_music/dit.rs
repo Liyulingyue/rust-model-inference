@@ -178,13 +178,8 @@ impl<'a> TextTower<'a> {
         let positions: Vec<[usize; 4]> = (0..rows).map(|index| [index, index, index, 0]).collect();
         // The per-layer dump localizes a divergence: it says which layer the
         // engine and the reference first disagree at.
-        let mut layer_dump = std::env::var_os("RMI_ACE_DIT_LAYER_DUMP").map(|path| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .unwrap()
-        });
+        let mut layer_dump = std::env::var_os("RMI_ACE_DIT_LAYER_DUMP")
+            .map(|path| std::fs::File::create(path).unwrap());
 
         for index in 0..layers {
             let layer = &self.trunk.layers[index];
