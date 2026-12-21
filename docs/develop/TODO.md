@@ -3908,26 +3908,29 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ---
 
-### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）没有设备路径
+### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）已接线，剩铺开与逐模型 oracle
 
-**现状**（2026-12-19 更新：第 1 步「先测量」**已完成**，见下）：文本塔在设备上，视觉塔不在。
+**现状**（2026-12-21 更新：设备路径**已接线**、默认关，见下）：文本塔在设备上，视觉塔的
+**投影与注意力也有了设备路径**。
 
 - 文本塔（`qwen35moe` / Occamy-1.0）：**完整在设备上** —— trace 显示
   `scope=resident_hybrid_decoder backend=Vulkan`（prefill rows=19、decode rows=1），
   733 个权重张量一次性上传 36.35 GB，之后每 token 41 次 submission；但比 CPU 慢 4 倍
   （3.8 vs 15.2 t/s）→ 见 TODO-055。
-- 视觉塔（mmproj）：**不上设备** —— `src/models/qwen35/vision/mod.rs` 的
-  `matmul_weight_batch` 直接调 `weight.kernel.forward_batched(...)`，而
-  `VulkanKernel::forward_batched` 只是转发给内部的 **CPU** kernel。视觉编码两个后端
-  耗时完全一样（CPU 0.539 s vs Vulkan 0.540 s），CLI 因此如实报
-  `backend=partial mode=mmproj`。
+- 视觉塔（mmproj）：**已有设备路径，默认关** —— 两个开关：
+  `RMI_VISION_DEVICE_ATTENTION=1`（注意力）与 `RMI_VISION_DEVICE_MATMUL=1`（投影）。
+  核显上注意力**持平**、投影**慢 25-38%**（两者一起慢约 20%）；**独显上翻转**（塔级
+  整塔 6.1×、端到端 vision 阶段 3.02×：81.2 s → 26.9 s）。漂移在仓库口径内（塔级相对
+  L2：F16 塔 7.3e-3、BF16 塔 1.7e-3；行为门限 top-1 相同）⇒ 测量与逐段归因见下面
+  「第 1 步 / 之二 / 之三」与 `COMPLETED_NOTES.md` §4.54-§4.56。
 - ZDTaichu5.0 的 RADIO 塔**已经**接上设备（`src/models/zdt/vision/mod.rs:115` 先试
   `weight.try_vulkan_rows(...)`）→ 同一仓库里两种做法并存。
 
 **影响面**：qwen35 的 CLIP 塔是多模型共用的底座（Qwen3.5-0.8B/2B、Qwen3.8-27B、
 OvisOCR3、Sage-A1.5、Holo4-27B、LensVLM-9B、Occamy-1.0、Intern-Decision-0.8B、
 PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12 个），
-改它会改掉所有这些模型的图像输出 → **先测量再决定，不要顺手改**。
+改它会改掉所有这些模型的图像输出 ⇒ **默认关**：测量已经做完（第 1 步 / 之二 / 之三），
+剩下的活是**逐模型跑各自的 oracle**，逐个模型验过再开。
 
 ---
 
@@ -4067,10 +4070,10 @@ CPU − 两者 = **1.256**。
 **第 2 步的结论**：差**在界内**（按仓库的设备路径口径：误差 + 行为等价）⇒ 可以谈铺开，
 但**铺开本身还没做**，剩下的按原条目：
 
-0. **与 Qwen-Drive 那条设备路径的条目合流**：那条目（VLM 常驻设备图 + planner 的线性投影
-   与 joint scene/self KV 的 attention）把本塔列为它的第 ⑤ 项（「CLIP 视觉塔的设备路径
-   （并入 TODO-058）」）⇒ 两边合流后，Qwen-Drive 的视觉路径会走到这里的塔，**那条目的
-   设备覆盖矩阵里「CLIP 视觉塔」那一行要跟着改**（本条目已接线，剩铺开与逐模型 oracle）。
+0. **与 Qwen-Drive 那条设备路径的条目合流 —— 已合**（2026-12-21）：两条目都进了 main，
+   TODO-133（Qwen-Drive 的设备路径）把本塔列为第 ⑤ 项（「CLIP 视觉塔的设备路径（并入
+   TODO-058）」），它的设备覆盖矩阵里「CLIP 视觉塔（mmproj）」那一行已改成「✅ 已有设备
+   路径（注意力 + 投影，默认关）」⇒ 两边对得上。
 1. **逐模型跑各自的 oracle**（≥12 个模型共用这座塔）。Qwen-Drive 的 oracle 工具链是齐的
    （`tools/oracle/qwen_drive/`：llama.cpp 的 VLM/vision trace patch + PyTorch 的 planner
    oracle），**本机只是没有那份 checkpoint**（原始权重 VLM 9.08 GB + planner 2.08 GB +
