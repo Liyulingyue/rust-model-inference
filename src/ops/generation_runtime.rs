@@ -157,6 +157,10 @@ pub trait TextRuntime: Send {
     fn default_top_p(&self) -> Option<f64> {
         None
     }
+    /// The runtime's default top-k when a request omits it.
+    fn default_top_k(&self) -> usize {
+        SamplingParams::default().top_k
+    }
     /// Check request sampling options before starting a streaming response.
     fn validate_temperature(&self, _temperature: f32) -> Result<(), String> {
         Ok(())

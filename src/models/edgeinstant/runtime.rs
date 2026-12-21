@@ -176,6 +176,10 @@ impl Runtime {
 }
 
 impl TextRuntime for Runtime {
+    fn default_top_k(&self) -> usize {
+        0
+    }
+
     fn arch(&self) -> &str {
         ARCH
     }

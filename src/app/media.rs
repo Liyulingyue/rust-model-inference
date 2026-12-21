@@ -57,6 +57,10 @@ pub fn validate_mmproj_capabilities(
 ) -> Result<ProjectorFamily, String> {
     if llm_arch == crate::models::edgeinstant::ARCH {
         crate::models::edgeinstant::validate_projector(mmproj)?;
+        // EdgeInstant's clip metadata uses the Qwen3-VL merger family for
+        // image layout. Its audio tower is EdgeInstant-specific and is
+        // selected by the model module, so this marker must not be reused as
+        // an audio or text-encoder selector.
         return Ok(ProjectorFamily::Qwen3VlMerger);
     }
     if llm_arch == "sensenova_loop" {

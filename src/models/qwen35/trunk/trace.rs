@@ -19,12 +19,12 @@
 /// preserve its normal batch sizes (and therefore the same reductions).
 #[cfg(feature = "parity-trace")]
 pub(crate) fn token_major() -> bool {
+    // Keep the original parity-trace contract for every Qwen3.5 caller.
+    // Filtered traces still use token-major rows because existing Qwen4,
+    // Qwen3.5 and Edge0 oracles depend on that layout. Performance-only
+    // requests do not enable RMI_PARITY_TRACE and therefore take the normal
+    // batched path.
     std::env::var_os("RMI_PARITY_TRACE").is_some()
-        && std::env::var("RMI_PARITY_FILTER").map_or(true, |names| {
-            names.split(',').any(|name| {
-                !name.contains('.') || name.starts_with("loop.") || name.starts_with("edge0.")
-            })
-        })
 }
 
 /// Emit one checkpoint. A no-op unless the crate is built with the

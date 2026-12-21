@@ -1914,7 +1914,6 @@ mod tests {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
             model: Arc::new(Backend::Text(super::super::TextBackend {
-                edge_voice: None,
                 arch: "sophon_realtime".into(),
                 pool: Arc::new(super::super::ComputePool::new(1)),
                 tokenizer: Arc::new(

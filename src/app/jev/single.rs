@@ -14,8 +14,9 @@ use std::time::Instant;
 /// as `qwen35` and its text tower loads through the same `Qwen35Model`, so it
 /// needs no separate scorer. It was missing here while the plain multimodal
 /// gate already accepted it, which left 35B-A3B able to chat but not score.
-const IMAGE_JEV_ARCHES: [&str; 8] = [
+const IMAGE_JEV_ARCHES: [&str; 9] = [
     "sensenova_loop",
+    "edgeinstant",
     "qwen35",
     "qwen35moe",
     "qwen4exp",
@@ -1036,6 +1037,7 @@ mod image_arch_tests {
             "MiniCPM-V 4.7 35B-A3B must be JEV-scorable"
         );
         assert!(image_supported_arch("qwen35"));
+        assert!(image_supported_arch("edgeinstant"));
     }
 
     /// Only the multimodal towers are accepted; a text-only model still errors.

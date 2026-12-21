@@ -928,13 +928,7 @@ fn generate(
         sampling: SamplingParams {
             temperature: request.temperature,
             top_p: request.top_p,
-            top_k: request.top_k.unwrap_or_else(|| {
-                if runtime.arch() == crate::models::edgeinstant::ARCH {
-                    0
-                } else {
-                    SamplingParams::default().top_k
-                }
-            }),
+            top_k: request.top_k.unwrap_or_else(|| runtime.default_top_k()),
             repetition_penalty: 1.0,
             seed: request.seed,
         },
@@ -1156,7 +1150,6 @@ mod http_tests {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
             model: std::sync::Arc::new(super::super::Backend::Text(super::super::TextBackend {
-                edge_voice: None,
                 arch: "unimplemented".into(),
                 pool: std::sync::Arc::new(super::super::ComputePool::new(1)),
                 tokenizer: std::sync::Arc::new(
@@ -3471,6 +3464,41 @@ async fn run_multimodal_text_only(
     // the CLI scorer; folding it into `prompt` puts it in the user turn instead.
     system_prompt: String,
 ) -> Result<Vec<f32>, String> {
+    if state
+        .model
+        .text_backend()
+        .is_some_and(|text| text.arch == crate::models::edgeinstant::ARCH)
+    {
+        let model = Arc::clone(&state.model);
+        let image = std::fs::read(&image_path).map_err(|e| e.to_string())?;
+        return super::compute_task(state.compute, move || {
+            let text = model.text_backend().ok_or("server has no text backend")?;
+            let template = text
+                .compiled_chat_template
+                .as_ref()
+                .as_ref()
+                .ok_or("image scoring requires a chat template")?;
+            let user = crate::models::edgeinstant::user_prompt(&prompt, 0, 1, None)?;
+            let ids = crate::prompt::jinja::render_text_conversation(
+                &*text.tokenizer,
+                template,
+                Some(&system_prompt),
+                &user,
+                Some(false),
+            )?;
+            let mut request = GenerationRequest::new(ids, 1);
+            request.images.push(image);
+            text.runtime
+                .as_ref()
+                .ok_or("server has no text runtime")?
+                .lock()
+                .map_err(|e| e.to_string())?
+                .logits(&request)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
     if state
         .model
         .text_backend()

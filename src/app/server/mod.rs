@@ -97,6 +97,7 @@ fn hy_transcription_task<T: Send + 'static>(
 
 enum Backend {
     Text(TextBackend),
+    EdgeInstant(EdgeInstantBackend),
     Pjit(image_generation::PjitBackend),
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
@@ -155,7 +156,7 @@ impl Backend {
     /// in the error messages that name the loaded model.
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
+            Self::Text(_) | Self::EdgeInstant(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
             Self::PaddleOcrVl(_) => "paddleocr_vl",
@@ -191,8 +192,16 @@ impl Backend {
     fn text_backend(&self) -> Option<&TextBackend> {
         match self {
             Backend::Text(text) => Some(text),
+            Backend::EdgeInstant(backend) => Some(&backend.text),
             Backend::WeVisOne(wevisone) => Some(&wevisone.text),
             Backend::AudioChat(backend) => Some(&backend.text),
+            _ => None,
+        }
+    }
+
+    fn edge_voice(&self) -> Option<&Arc<crate::models::edgeinstant::Voice>> {
+        match self {
+            Backend::EdgeInstant(backend) => backend.voice.as_ref(),
             _ => None,
         }
     }
@@ -200,6 +209,11 @@ impl Backend {
 
 /// WeVisOne backend: the generic text backend plus the components the
 /// image prediction route needs.
+struct EdgeInstantBackend {
+    text: TextBackend,
+    voice: Option<Arc<crate::models::edgeinstant::Voice>>,
+}
+
 struct WeVisOneBackend {
     /// Chat, completions and JEV use the generic text backend.
     text: TextBackend,
@@ -301,7 +315,6 @@ unsafe impl Send for Backend {}
 unsafe impl Sync for Backend {}
 
 struct TextBackend {
-    edge_voice: Option<Arc<crate::models::edgeinstant::Voice>>,
     arch: String,
     pool: Arc<ComputePool>,
     tokenizer: Arc<BPETokenizer>,
@@ -1859,7 +1872,7 @@ fn build_backend(
             options,
         )?)));
     }
-    let (text, wevisone) = build_text(options)?;
+    let (text, wevisone, edge_voice) = build_text(options)?;
     if options.tts_model.is_some() {
         if text.media.is_none() {
             return Err(
@@ -1882,6 +1895,12 @@ fn build_backend(
             decoder: extra.decoder,
             options: extra.options,
         }),
+        None if text.arch == crate::models::edgeinstant::ARCH => {
+            Backend::EdgeInstant(EdgeInstantBackend {
+                text,
+                voice: edge_voice,
+            })
+        }
         None => Backend::Text(text),
     }))
 }
@@ -2210,7 +2229,16 @@ fn build_gliner2_boundary(options: &CliOptions) -> Result<Gliner2BoundaryBackend
     })
 }
 
-fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra>), String> {
+fn build_text(
+    options: &CliOptions,
+) -> Result<
+    (
+        TextBackend,
+        Option<WeVisOneExtra>,
+        Option<Arc<crate::models::edgeinstant::Voice>>,
+    ),
+    String,
+> {
     let prefill_batch_size = options.effective_prefill_batch_size()?;
     let raw_source: Arc<dyn TensorSource> =
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
@@ -2221,7 +2249,14 @@ fn build_text_from_source(
     options: &CliOptions,
     raw_source: Arc<dyn TensorSource>,
     prefill_batch_size: usize,
-) -> Result<(TextBackend, Option<WeVisOneExtra>), String> {
+) -> Result<
+    (
+        TextBackend,
+        Option<WeVisOneExtra>,
+        Option<Arc<crate::models::edgeinstant::Voice>>,
+    ),
+    String,
+> {
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
@@ -2464,7 +2499,6 @@ fn build_text_from_source(
         crate::models::wevisone_vl::Decoder::new(decoder.as_ref(), &pool)?;
     }
     let text = TextBackend {
-        edge_voice,
         arch: arch.to_string(),
         pool,
         tokenizer,
@@ -2484,7 +2518,7 @@ fn build_text_from_source(
         options,
         decoder: wevisone_decoder,
     });
-    Ok((text, wevisone))
+    Ok((text, wevisone, edge_voice))
 }
 
 /// The WeVisOne-specific components a text backend carries on top of
@@ -2983,8 +3017,16 @@ pub fn run_server() {
     } else if template_text {
         let source = Arc::from(source.expect("text source was just checked"));
         options.effective_prefill_batch_size().and_then(|batch| {
-            build_text_from_source(&options, source, batch)
-                .map(|(text, _)| Arc::new(Backend::Text(text)))
+            build_text_from_source(&options, source, batch).map(|(text, _, edge_voice)| {
+                if text.arch == crate::models::edgeinstant::ARCH {
+                    Arc::new(Backend::EdgeInstant(EdgeInstantBackend {
+                        text,
+                        voice: edge_voice,
+                    }))
+                } else {
+                    Arc::new(Backend::Text(text))
+                }
+            })
         })
     } else {
         let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
@@ -3045,9 +3087,10 @@ pub fn run_server() {
         .route("/health", get(health))
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
-        Backend::Text(text) => {
-            let router = router.merge(api::text_backend_routes(text));
-            if text.edge_voice.is_some() {
+        Backend::Text(text) => router.merge(api::text_backend_routes(text)),
+        Backend::EdgeInstant(backend) => {
+            let router = router.merge(api::text_backend_routes(&backend.text));
+            if backend.voice.is_some() {
                 router
                     .route("/v1/audio/speech", post(voice::speech))
                     .route("/v1/realtime", get(voice::realtime))
@@ -3183,6 +3226,7 @@ pub fn run_server() {
         && matches!(
             state.model.as_ref(),
             Backend::Text(_)
+                | Backend::EdgeInstant(_)
                 | Backend::WeVisOne(_)
                 | Backend::AudioChat(_)
                 | Backend::Clm(_)

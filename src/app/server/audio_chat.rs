@@ -109,10 +109,7 @@ fn generate(
         }
     }
     if output_audio {
-        if let Some(voice) = model
-            .text_backend()
-            .and_then(|text| text.edge_voice.as_deref())
-        {
+        if let Some(voice) = model.edge_voice().map(Arc::as_ref) {
             let mut chunks = Vec::new();
             let mut count = 0;
             let mut sink = CancellableSink { sink, cancelled };
@@ -571,10 +568,7 @@ pub(super) async fn handle(
     let output_audio = request.output_audio;
     if output_audio
         && !matches!(state.model.as_ref(), Backend::AudioChat(_))
-        && state
-            .model
-            .text_backend()
-            .is_none_or(|t| t.edge_voice.is_none())
+        && state.model.edge_voice().is_none()
     {
         return error(
             StatusCode::BAD_REQUEST,

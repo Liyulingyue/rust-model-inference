@@ -1,5 +1,5 @@
 //! Native EdgeInstant speech output and duplex voice transport.
-use super::{speech_output::pcm16_bytes, AppState, Backend};
+use super::{speech_output::pcm16_bytes, AppState};
 use crate::models::edgeinstant::{Voice, SAMPLE_RATE};
 use axum::{
     body::Body,
@@ -30,10 +30,11 @@ fn error(status: StatusCode, msg: impl ToString) -> Response {
     (status, Json(json!({"error":msg.to_string()}))).into_response()
 }
 fn acquire(state: &AppState) -> Result<(Arc<Voice>, OwnedSemaphorePermit), StatusCode> {
-    let Backend::Text(text) = state.model.as_ref() else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    let voice = text.edge_voice.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let voice = state
+        .model
+        .edge_voice()
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
     let permit = state
         .generation_slot
         .clone()
