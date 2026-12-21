@@ -284,7 +284,7 @@ must-keep 张量）+ 413×Q4_0（1.15 GiB，hidden 矩阵）+ 55×Q8_0（1.14 Gi
 保精度的下限——代价是 embedding/lm_head 占回全部尺寸优势；q8_mixed 把 floor 降为 Q8_0
 后文件落到 2.6G，保真还略好于 q4_mixed（+20% vs +24%），不再被 Q8_0 全轴压制。
 qk_mixed（Q4_K hidden）帧数最近（26 vs 29）但音频 RMS 劣化（整体 RMS 3115，其他档
-764–1141；尾部 768 不归零）——**帧数不是充分指标**，见 COMPLETED_NOTES §4.46。
+764–1141；尾部 768 不归零）——**帧数不是充分指标**，见 COMPLETED_NOTES §4.49。
 2026-12-21 追加 Q6_K 全替换：50 frames / 192K wav，文件为 336×Q6_K（1.98 GiB）+
 132×Q8_0（0.76 GiB，行宽非 256 倍数的回退层与两张 embedding 表）+ 615×BF16 + 32×F32
 = 2.97 GiB。
