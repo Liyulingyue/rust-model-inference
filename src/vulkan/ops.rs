@@ -291,6 +291,18 @@ impl GpuPrecision {
     }
 }
 
+/// The pipeline numbers are the indices into `OPERATOR_SHADERS`.
+///
+/// A number is not a label: it selects the shader by position, so a
+/// constant that points at the wrong slot makes an operator run another
+/// operator's shader, silently. `operator_indices_match_shader_modules`
+/// checks that the numbers below are exactly the table's indices, so the
+/// two lists cannot drift apart.
+///
+/// A new pipeline is appended to the end of the table and takes the next
+/// index. The three numbers that sit in the middle of the table (29, 50
+/// and 74) are historical: they were inserted after the table had grown,
+/// and the table around them was moved with them.
 const QUANTIZE: usize = 0;
 const QUANTIZE_K: usize = 1;
 const Q8_MATMUL_GROUPED: usize = 2;
@@ -362,8 +374,11 @@ const QWEN35_MOE_ROUTE: usize = 41;
 const QWEN35_MOE_REDUCE: usize = 42;
 const Q5_K_MATMUL_COOPERATIVE: usize = 43;
 const SENSENOVA_MHC: usize = 44;
-/// The register-tiled Q4_0 matmul. It follows the operator table's last
-/// entry, so the index has to follow the table length.
+/// The register-tiled Q4_0 matmul.
+///
+/// It keeps its own slot in the table (74). The comment that used to say
+/// it followed the table's last entry was stale: the table has grown well
+/// past it, and the slot is what the shader selection depends on.
 const Q4_0_MATMUL_TILED: usize = 74;
 
 // The AuK VAE decoder operators.
@@ -462,6 +477,27 @@ const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
 const Q4_K_PAIRS: usize = PACK_EXPERT_PAIRS + 1;
 const Q5_K_PAIRS: usize = Q4_K_PAIRS + 1;
 const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
+
+/// The `expert_slot` push-constant value that selects the activation-row
+/// grouping.
+///
+/// `shaders/glsl/routed_weight_row.glsl` reads `expert_slot` as a mode
+/// rather than as a slot: two reserved values select how the rows are
+/// flattened. `EXPERT_SLOT_ALL_SLOTS` means "one dispatch covers every
+/// selected slot", `EXPERT_SLOT_ACTIVATION_ROW` means "the activation rows
+/// are grouped by token".
+///
+/// The shader's `routed_all_slots()` is true for **both** values (it tests
+/// `>= 0xfffffffe`), so the two modes are ordered rather than exclusive: the
+/// activation-row test is the exact one. A slot number that reached a
+/// reserved value by accident would therefore switch the flattening
+/// silently, which is why the ordinary per-slot path rejects the reserved
+/// range instead of passing it through.
+///
+/// The values are written here and spelled out again in the GLSL include;
+/// `expert_slot_reserved_values_match_the_shader` keeps the two in step.
+pub(crate) const EXPERT_SLOT_ALL_SLOTS: u32 = 0xffff_fffe;
+pub(crate) const EXPERT_SLOT_ACTIVATION_ROW: u32 = 0xffff_ffff;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -5991,6 +6027,15 @@ impl<'a> Qwen3Ops<'a> {
 
     /// Ranges may be views into a shared read-only file mapping or whole
     /// uploaded buffers. Both retain the projection's numerical contract.
+    ///
+    /// The layout is the caller's: this entry point binds the bytes as they
+    /// are and never rearranges them. A mode that reads a *different*
+    /// layout therefore has to be refused rather than bound, because the
+    /// kernel would read the wrong rows without an error -- the folded Q4_0
+    /// modes expect the weights folded against their Q8_0 activations, and
+    /// a raw range carries ggml's own layout. Those modes go through
+    /// [`bind_weight_buffers_mode_layout`], which takes the layout
+    /// explicitly.
     pub(crate) fn bind_weight_ranges_mode(
         &mut self,
         ranges: &[(GpuBuffer, u64, u64)],
@@ -5999,6 +6044,11 @@ impl<'a> Qwen3Ops<'a> {
     ) -> Result<OperatorBindings, VulkanError> {
         for &format in formats {
             format.with_mode(mode).validate()?;
+        }
+        if mode.folded_q4() {
+            return Err(VulkanError::UnsupportedShape(
+                "the folded Q4_0 modes need an explicit weight layout".into(),
+            ));
         }
         let mut bindings = self.bind_weight_ranges(ranges, formats)?;
         bindings.weight_mode = mode;
@@ -7473,8 +7523,8 @@ impl<'a> Qwen3Ops<'a> {
         )?;
         push[24] = as_u32(selection.used, "selected experts")?;
         push[25] = match activation_layout {
-            ExpertActivationLayout::Shared => u32::MAX,
-            ExpertActivationLayout::PerSlot => u32::MAX - 1,
+            ExpertActivationLayout::Shared => EXPERT_SLOT_ACTIVATION_ROW,
+            ExpertActivationLayout::PerSlot => EXPERT_SLOT_ALL_SLOTS,
         };
         let (elements, bytes, _) = format.layout();
         for (slot, &(_, n_out, _)) in outputs.iter().enumerate() {
@@ -7728,7 +7778,18 @@ impl<'a> Qwen3Ops<'a> {
                 "expert IDs",
             )?;
             push[24] = as_u32(selection.used, "selected experts")?;
-            push[25] = as_u32(selection.slot, "expert slot")?;
+            let slot = as_u32(selection.slot, "expert slot")?;
+            // The reserved values are the shader's mode selectors, not slot
+            // numbers: a slot that reached one of them would switch the row
+            // flattening without an error. The selection bound above already
+            // excludes them, but the mode is spelled out here so a new path
+            // cannot rely on that coincidence.
+            if slot >= EXPERT_SLOT_ALL_SLOTS {
+                return Err(VulkanError::UnsupportedShape(
+                    "expert slot collides with the reserved push-constant values".into(),
+                ));
+            }
+            push[25] = slot;
             if weight_only || format == GpuWeightFormat::BF16 {
                 // Adjacent tokens can select different matrices.
                 dispatch[2] =
@@ -16441,6 +16502,46 @@ mod tests {
         // The table has to cover every pipeline, or a new operator could
         // still land outside the check.
         assert_eq!(operators.len(), OPERATOR_SHADERS.len());
+        // The pipeline number *is* the index into the table, so the numbers
+        // have to be the whole range: two constants sharing a value would
+        // make one operator run another's shader, and a gap would leave a
+        // table slot that no constant names.
+        let mut indices: Vec<usize> = operators.iter().map(|(index, _, _)| *index).collect();
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            (0..OPERATOR_SHADERS.len()).collect::<Vec<usize>>(),
+            "the pipeline numbers are not exactly the table indices",
+        );
+    }
+
+    /// The reserved `expert_slot` values have to match the shader.
+    ///
+    /// The Rust side writes them into the push constants and the GLSL
+    /// include spells them out again. Nothing else would notice a drift:
+    /// the shader would read a slot number as a mode (or the other way
+    /// round), and the dispatch would flatten the rows differently without
+    /// an error.
+    #[test]
+    fn expert_slot_reserved_values_match_the_shader() {
+        use super::*;
+        const SHADER: &str = include_str!("../../shaders/glsl/routed_weight_row.glsl");
+        let all_slots = format!("0x{:08x}u", EXPERT_SLOT_ALL_SLOTS);
+        let activation_row = format!("0x{:08x}u", EXPERT_SLOT_ACTIVATION_ROW);
+        // The roles, not just the spellings: the all-slots predicate is the
+        // range test and the activation-row predicate is the exact one.
+        assert!(
+            SHADER.contains(&format!("pc.expert_slot >= {all_slots}")),
+            "the shader does not test the all-slots value {all_slots}",
+        );
+        assert!(
+            SHADER.contains(&format!("pc.expert_slot == {activation_row}")),
+            "the shader does not test the activation-row value {activation_row}",
+        );
+        assert!(
+            EXPERT_SLOT_ALL_SLOTS < EXPERT_SLOT_ACTIVATION_ROW,
+            "the all-slots predicate is a range test, so its value has to be the lower one",
+        );
     }
 
     /// The aligned tier has to reproduce the CPU bit for bit, and no test

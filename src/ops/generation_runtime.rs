@@ -46,7 +46,20 @@ impl GenerationRequest {
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: usize,
-    /// `None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.
+    /// The nucleus threshold, or `None` for the runtime's own default.
+    ///
+    /// `None` means "whatever the runtime's default is", and a runtime
+    /// without a nucleus default does no nucleus filtering at all -- the
+    /// same thing the old `1.0` default meant. `Some(1.0)` asks for the
+    /// same thing explicitly, so the two spellings agree.
+    ///
+    /// Both entry points use `None` the same way: the CLI leaves the field
+    /// unset when `--top-p` is absent, and the HTTP side leaves it unset
+    /// when the request does not carry one. The HTTP API *drops* a `top_p`
+    /// it does not advertise -- a runtime without a nucleus default answers
+    /// `SamplingSupport::Temperature` -- so the same value can reach a
+    /// runtime over HTTP and not over the CLI. That is the API saying which
+    /// knobs it takes, not the sampling contract drifting.
     pub top_p: Option<f64>,
     pub repetition_penalty: f32,
     pub seed: Option<u64>,
@@ -154,6 +167,13 @@ pub trait TextRuntime: Send {
     /// Used by the server to reject requests that would overflow.
     fn context_length(&self) -> usize;
     /// The model's nucleus threshold if it supports per-request `top_p` overrides.
+    ///
+    /// This is the **only** source of a model-specific default: the HTTP
+    /// side reads it to decide whether the API takes a `top_p` at all, and
+    /// the sampler reads it when a request does not carry one. A runtime
+    /// that read the GGUF metadata on the side instead would change the
+    /// HTTP default sampling without the request changing, and the two
+    /// entry points would answer differently.
     fn default_top_p(&self) -> Option<f64> {
         None
     }

@@ -52,18 +52,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **要做什么**：① 把设备侧的 top_p 改成与 CPU 同口径（用加温后的权重）；② 或者
       在测试里加一个 `temperature ≠ 1` 的 top_p 用例，把口径钉住。
       **触发时机**：part 8 把设备采样接进模型会话之前。详见 TODO-117。
-- [ ] **绑权重时只校验「format + mode 的组合」，不校验「数据布局」** ——
-      #403 新增的 `Qwen3Ops::bind_weight_ranges_mode` 用 `GpuMatmulSpec::validate()`
-      放行 format+mode 的组合，但 `allocate_bindings_ranges` **从不按 mode 重排数据**
-      —— 绑定进来的 buffer 是什么布局，取决于调用方的上传方。现有生产调用点
-      （`src/vulkan/qwen35/moe.rs`、`nemotron_h.rs`、`hy.rs`）传的是**已经按设备布局
-      备好**的专家权重（`view(gate, weights.stride_gate)`），所以问题还没暴露。
-      危险在于**需要重排**的 mode（`Q4_0 + FoldedQ8_0 / Q8KInput`）：走这个新入口时
-      数据是未折叠的 ⇒ **静默算错**（不报错、数字不对）。
-      **要做什么**：① 把这个入口限制成「不需要重排的组合」，或在 API 上写明「布局由
-      调用方负责」；② 或者给 `GpuMatmulSpec` 加一个「这个 mode 期望什么布局」的字段，
-      由绑定处核对。
-      **触发时机**：part 4~8 第一次用这个入口接专家权重之前。详见 TODO-110。
+-
 - [ ] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
       `ExpertWindow` 把专家按 **expert id × stride** 摆放（与现有 MoE 权重 buffer 的
       布局一致 ⇒ 现有 shader 的 `chosen * rows` 寻址不用改，这正是它这么设计的原因），
@@ -924,20 +913,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
-- [ ] **pipeline 编号没有单一来源：撞号是静默的** ——
-      `src/vulkan/ops.rs` 里 pipeline 的编号是 `const XXX: usize = N`，而 shader 表是
-      同一文件里一张**按顺序排的数组** ⇒ **编号就是表里的下标**，两张表必须**手工同步**。
-      #404 用**相对**写法（`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`），
-      #405 用**硬编码**（`GATED_CACHED_ATTENTION = 100` …）⇒ 两种风格混用。
-      这次合并 #404 + #405 **恰好没撞**：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
-      #404 的相对编号自动变成 106、107… ⇒ 已逐条核对：111 项的 shader 表与 107 个
-      pipeline 常量**一一对应，0..110 无重复**。
-      ⇒ 但**机制上没有任何东西保证**：下一个分支新增算子时占了别人的号，或把新项
-      插进表中段 ⇒ **撞号不会编译失败**，只会让某个算子**用错 shader**。
-      现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，
-      不查编号与表的一致性。
-      **要做什么**：把编号与 shader 表**绑在一起**（一个宏/一张表同时生成），或加一条
-      测试核对「常量的值 == 它在表里的下标」且「没有两个常量同号」。详见 TODO-118。
+-
 - [ ] **#405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里** ——
       #405 把 `src/vulkan/ops/cached_attention.rs` 重构了（`CachedAttention` 拆成
       `CachedAttentionShape` + `CachedAttentionRegions`，dispatch 抽到
@@ -957,17 +933,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
       `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
       详见 TODO-124。
-- [ ] **`SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同，没有断言钉住** ——
-      `top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），注释写「None uses the
-      runtime's default」；`TextRuntime::default_top_p()` 的默认也是 `None`。
-      **今天没有既有 runtime 读这个字段**（arktts / yue2 / tessera / flung 那些 `top_p` 是各自
-      sampler 的同名字段）⇒ 当前无行为变化。
-      **隐患**：`None` 现在有两个解释 —— HTTP 侧 `parse_request` 用 `default_top_p.is_some()`
-      决定要不要收 `top_p` ⇒ `None` = **不收**；CLI 侧直接透传 ⇒ `None` = **交给 runtime 决定**。
-      ⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」，**HTTP 的默认采样就会
-      静默改变**（CLI 变、HTTP 不变 ⇒ 两条入口输出不同）。
-      **要做什么**：把 `None` 的含义写死并让 `default_top_p()` 与之一致，或把「runtime 的默认
-      top_p」收在一个来源；再补一条单测钉住。详见 TODO-126。
+-
 - [ ] **body 上限应该按模型的 `context_length` 动态算，而不是一个固定常量** ——
       现在两条文本路径都用**固定的 32 MiB**（性质是**内存护栏**，不是策略上限；
       策略上限是模型的上下文，按 token 口径检查 ⇒ 400 + 明确文案）。
@@ -995,18 +961,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       `partials` 只决定是否走成对头的分区 kernel（需要 `paired_heads()`）」；
       并补一条断言「`gate = Some` 且 `partials = None` 时走普通 kernel 且 gate
       被应用」。详见 TODO-128。
-- [ ] **`Weights` 的 lifetime transmute 靠字段声明顺序兜底，没有类型层面的保护** ——
-      MiniCPM5 的 `src/models/minicpm5_moe/weights.rs` 用
-      `transmute::<Weights<'_>, Weights<'static>>` 把借用改成 `'static`，
-      靠的是 `Model` 的字段**声明顺序**（`_source` 必须**最后**声明 ⇒ 先析构
-      `weights`、再析构它借用的 source）。注释写了这个不变量，但**没有任何断言
-      或测试钉住它** ⇒ 将来有人调整字段顺序（或给 `Model` 加一个自己 drop
-      借用数据的字段）就会变成 use-after-free，而编译器不会报错。
-      仓库里同款写法还有 5 处：`gemma4/trunk/weights.rs`（两处）、
-      `inkling2/runtime.rs`、`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs`。
-      **要做什么**：把「source 必须最后声明」变成可检查的东西 —— 例如把 source
-      与 weights 装进同一个 holder，让 holder 的 `Drop` 显式先放 weights；
-      或退一步，至少在类型上加一条注释 + 一条断言字段顺序的测试。详见 TODO-129。
+-
 - [ ] **IQ1_M 和 IQ1_S 的贪心序列与参考不同** —— 这两个是**最低两档 i-quant**
       （1 bit），量化误差大到足以翻掉 token，不是「近似并列」。
       常驻 Vulkan 的打包导出实测：IQ1_M 出 `[2510,33]`、参考 `[34,458]`
@@ -1411,15 +1366,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 ## Low Priority
 
-- [ ] **push constant 用 sentinel 值编码模式，没有类型约束** ——
-      #404 的 `shaders/glsl/routed_weight_row.glsl` 用两个保留值区分模式：
-      `routed_all_slots()` 判 `pc.expert_slot >= 0xfffffffeu`，
-      `routed_activation_row()` 判 `== 0xffffffffu` ⇒ 两个 sentinel 分别控制
-      「索引展平」与「激活行按 token 分组」，**挤在同一批字段里**。
-      危险：任何一条路径误设 `expert_slot = 0xfffffffe` ⇒ 静默走 all-slots 模式
-      ⇒ 结果不对但不报错。
-      **要做什么**：把两个 sentinel 的含义在 include 的注释里写全；或者用两个独立的
-      `uint` 标志位代替（多 4 字节 push constant，但语义自明）。详见 TODO-116。
+-
 - [ ] **device loss 没有独立的错误变体** ——
       `fence_wait_error` 把 timeout、分配失败（host 与 device 两侧）、其它分开，
       但 **device loss 与普通 fence 失败一起落在 `FenceWaitFailed(vk::Result)`**。
@@ -3908,26 +3855,29 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ---
 
-### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）没有设备路径
+### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）已接线，剩铺开与逐模型 oracle
 
-**现状**（2026-12-19 更新：第 1 步「先测量」**已完成**，见下）：文本塔在设备上，视觉塔不在。
+**现状**（2026-12-21 更新：设备路径**已接线**、默认关，见下）：文本塔在设备上，视觉塔的
+**投影与注意力也有了设备路径**。
 
 - 文本塔（`qwen35moe` / Occamy-1.0）：**完整在设备上** —— trace 显示
   `scope=resident_hybrid_decoder backend=Vulkan`（prefill rows=19、decode rows=1），
   733 个权重张量一次性上传 36.35 GB，之后每 token 41 次 submission；但比 CPU 慢 4 倍
   （3.8 vs 15.2 t/s）→ 见 TODO-055。
-- 视觉塔（mmproj）：**不上设备** —— `src/models/qwen35/vision/mod.rs` 的
-  `matmul_weight_batch` 直接调 `weight.kernel.forward_batched(...)`，而
-  `VulkanKernel::forward_batched` 只是转发给内部的 **CPU** kernel。视觉编码两个后端
-  耗时完全一样（CPU 0.539 s vs Vulkan 0.540 s），CLI 因此如实报
-  `backend=partial mode=mmproj`。
+- 视觉塔（mmproj）：**已有设备路径，默认关** —— 两个开关：
+  `RMI_VISION_DEVICE_ATTENTION=1`（注意力）与 `RMI_VISION_DEVICE_MATMUL=1`（投影）。
+  核显上注意力**持平**、投影**慢 25-38%**（两者一起慢约 20%）；**独显上翻转**（塔级
+  整塔 6.1×、端到端 vision 阶段 3.02×：81.2 s → 26.9 s）。漂移在仓库口径内（塔级相对
+  L2：F16 塔 7.3e-3、BF16 塔 1.7e-3；行为门限 top-1 相同）⇒ 测量与逐段归因见下面
+  「第 1 步 / 之二 / 之三」与 `COMPLETED_NOTES.md` §4.54-§4.56。
 - ZDTaichu5.0 的 RADIO 塔**已经**接上设备（`src/models/zdt/vision/mod.rs:115` 先试
   `weight.try_vulkan_rows(...)`）→ 同一仓库里两种做法并存。
 
 **影响面**：qwen35 的 CLIP 塔是多模型共用的底座（Qwen3.5-0.8B/2B、Qwen3.8-27B、
 OvisOCR3、Sage-A1.5、Holo4-27B、LensVLM-9B、Occamy-1.0、Intern-Decision-0.8B、
 PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12 个），
-改它会改掉所有这些模型的图像输出 → **先测量再决定，不要顺手改**。
+改它会改掉所有这些模型的图像输出 ⇒ **默认关**：测量已经做完（第 1 步 / 之二 / 之三），
+剩下的活是**逐模型跑各自的 oracle**，逐个模型验过再开。
 
 ---
 
@@ -4067,10 +4017,10 @@ CPU − 两者 = **1.256**。
 **第 2 步的结论**：差**在界内**（按仓库的设备路径口径：误差 + 行为等价）⇒ 可以谈铺开，
 但**铺开本身还没做**，剩下的按原条目：
 
-0. **与 Qwen-Drive 那条设备路径的条目合流**：那条目（VLM 常驻设备图 + planner 的线性投影
-   与 joint scene/self KV 的 attention）把本塔列为它的第 ⑤ 项（「CLIP 视觉塔的设备路径
-   （并入 TODO-058）」）⇒ 两边合流后，Qwen-Drive 的视觉路径会走到这里的塔，**那条目的
-   设备覆盖矩阵里「CLIP 视觉塔」那一行要跟着改**（本条目已接线，剩铺开与逐模型 oracle）。
+0. **与 Qwen-Drive 那条设备路径的条目合流 —— 已合**（2026-12-21）：两条目都进了 main，
+   TODO-133（Qwen-Drive 的设备路径）把本塔列为第 ⑤ 项（「CLIP 视觉塔的设备路径（并入
+   TODO-058）」），它的设备覆盖矩阵里「CLIP 视觉塔（mmproj）」那一行已改成「✅ 已有设备
+   路径（注意力 + 投影，默认关）」⇒ 两边对得上。
 1. **逐模型跑各自的 oracle**（≥12 个模型共用这座塔）。Qwen-Drive 的 oracle 工具链是齐的
    （`tools/oracle/qwen_drive/`：llama.cpp 的 VLM/vision trace patch + PyTorch 的 planner
    oracle），**本机只是没有那份 checkpoint**（原始权重 VLM 9.08 GB + planner 2.08 GB +
@@ -5714,36 +5664,6 @@ for j in 0..gate_buf.len() {
 `src/models/embeddinggemma2/{text,audio}.rs`、
 TODO-107（第 1/5/6/7 条）、[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.37。
 
-### TODO-110: `bind_weight_ranges_mode` 只校验「format + mode 的组合」，不校验「数据布局」
-
-**现状**（2026-12-16 审阅 #403 时查证）：#403 新增了
-`Qwen3Ops::bind_weight_ranges_mode`，它先用 `format.with_mode(mode).validate()` 放行
-format+mode 的组合，再调 `bind_weight_ranges` 绑定，最后把 `bindings.weight_mode`
-改成调用方要的 mode。
-
-问题在绑定这一侧：`allocate_bindings_ranges` 一直把 `weight_mode` 硬编码成
-`Prepared`，**它从不按 mode 重排数据**。⇒ 绑定进去的 buffer 是什么布局，取决于
-**调用方的上传方**。
-
-现有生产调用点（`src/vulkan/qwen35/moe.rs:39-56`、`src/vulkan/nemotron_h.rs:653`、
-`src/vulkan/hy.rs:472`）传的都是**已经按设备布局备好**的专家权重
-（`view(gate, weights.stride_gate)`），mode 也是 `Prepared` ⇒ 没有暴露。
-
-**危险在哪**：`GpuMatmulSpec::validate` 的白名单里有
-`(Q4_0, FoldedQ8_0 | Q8KInput)` 这类**需要重排**的组合。走这个新入口绑定它们时，
-数据是**未折叠**的 ⇒ 设备按折叠布局读 ⇒ **静默算错**：不报错，只是数字不对。
-
-**为什么现在还没出事**：`bind_weight_ranges_mode` 只有测试在用（`F32 + Dot`，
-不需要重排）。它是为 part 4~8 准备的入口。
-
-**要做什么**（二选一）：
-1. 把这个入口限制成「不需要重排的组合」，或者在文档里写明「**布局由调用方负责**」
-   —— 与现有 `bind_weight_ranges` 的实际语义一致；
-2. 给 `GpuMatmulSpec` 加一个「这个 mode 期望什么布局」的字段，由绑定处核对；
-   更彻底的做法是让绑定函数自己按 mode 重排（那它就不能只接受裸 range）。
-
-**触发时机**：part 4~8 第一次用这个入口接专家权重之前。
-
 ### TODO-111: 专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间
 
 **现状**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
@@ -5888,25 +5808,6 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
 事，数值后果不同）。
 
-### TODO-116: push constant 用 sentinel 值编码模式，没有类型约束
-
-**现状**（2026-12-16 审阅 #404 时查证）：`shaders/glsl/routed_weight_row.glsl` 是
-所有 matmul shader 共用的 include，它用两个保留值区分模式：
-
-- `routed_all_slots()`：`pc.expert_count != 0u && pc.expert_slot >= 0xfffffffeu`
-  ⇒ 「所有 slot 一次 dispatch，索引按 [token][rank] 展平」；
-- `routed_activation_row()`：`pc.expert_slot == 0xffffffffu` ⇒ 「激活行按 token
-  分组（`item / expert_used`）」。
-
-两个 sentinel 控制**两种不同的展平**，挤在同一批 push constant 字段里。
-
-**危险**：任何一条路径把 `expert_slot` 设成 `0xfffffffe` / `0xffffffff`（比如把
-「无专家」的初值写成 -1），就会**静默**走 all-slots 模式 ⇒ 索引与激活分组都变 ⇒
-结果不对但不报错。
-
-**要做什么**：把两个 sentinel 的含义在 include 的注释里写全（含「谁负责设这两个
-值」）；或者用两个独立的 `uint` 标志位代替 sentinel —— 多花 4 字节 push constant，
-但语义自明，也不再靠「保留值」表达意图。
 ### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
 
 **现状**（2026-12-16 审阅 #405 时查证）：
@@ -5944,39 +5845,6 @@ host ⇒ 设备与 CPU 可以共用同一个 draw ⇒ 只要把设备侧的 top_
    「设备与 CPU 同结果」这条验收惯例，不推荐。
 
 **触发时机**：part 8 把设备采样接进模型会话之前。
-
-### TODO-118: pipeline 编号没有单一来源 —— 撞号是静默的
-
-**现状**（2026-12-16 审阅 #405 时查证）：`src/vulkan/ops.rs` 里 pipeline 的编号是
-`const XXX: usize = N`，而 shader 表是同一文件里一张**按顺序排的数组** ⇒ **编号就是
-表里的下标**，两张表必须**手工同步**。
-
-两个分支的写法还**不一致**：
-
-- **#404** 用**相对**表达式：`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`、
-  `PACK_EXPERT_PAIRS = SIGMOID_MOE_ROUTE + 1`…（在 #404 的分支上
-  `ATTENTION_ONLINE_MULTI = 99` ⇒ 100、101…）；
-- **#405** 用**硬编码**：`EMBEDDING_ROPE = 99`、`GATED_CACHED_ATTENTION = 100`、
-  `SAMPLE_CANDIDATES = 101`、`SAMPLE_MERGE = 102`、`SAMPLE_PICK = 103`、
-  `GATED_SHORT_ATTENTION = 104`、`ATTENTION_ONLINE_MULTI = 105`。
-
-**这次合并没有撞号**（2026-12-16 实测）：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
-#404 的相对编号自动变成 106、107… ⇒ 合并结果的 **111 项 shader 表**与 **107 个
-pipeline 常量**一一对应，`0..110` 无重复，表里的顺序与常量值一致 ⇒ **合并结果是自洽的**。
-
-⇒ 但**机制上没有任何东西保证**：撞号**不会编译失败**，只会让某个算子**用错 shader**
-（编号是下标，错了不报错）或者越界 panic。
-现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，**不查**编号
-与表的一致性 ⇒ 这类错误不会被任何测试抓到。
-
-**要做什么**（二选一）：
-1. 把编号与 shader 表**绑在一起**：用一张表（或一个宏）同时生成常量与表项，让
-   「新增一个算子」只有**一个**改动点；
-2. 或者加一条测试：核对「每个 pipeline 常量的值 == 它在 shader 表里的下标」，且
-   「没有两个常量取同一个值」；并约定新算子**一律追加到表尾**（用 `PREV + 1` 派生），
-   不许插段。
-
-**触发时机**：part 8（最后一个算子层）之前 —— 那一层还会再加算子。
 
 ### TODO-124: #405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里
 
@@ -6026,37 +5894,6 @@ F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / d
 
 **触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
 
-
-### TODO-126: `SamplingParams.top_p` 的 `None` 在 HTTP 与 CLI 两侧含义不同
-
-**现状**（2026-12-16 审阅 #406 时查证）：`src/ops/generation_runtime.rs` 的
-`SamplingParams.top_p` 从 `f32`（默认 1.0）改成 `Option<f64>`（默认 `None`），
-注释写「`None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.」；
-同时 `TextRuntime::default_top_p()` 的默认也是 `None`。
-
-**今天没有既有 runtime 读这个字段**（核过所有读取点：`arktts` / `yue2` / `tessera` / `flung`
-那些 `top_p` 是各自 sampler 的**同名字段**，不是这个类型）⇒ **当前无行为变化**，
-HTTP 侧既有模型拿到的仍是 `Temperature` 档、`top_p` 恒 `None`。
-
-**隐患**：`None` 现在有两个解释：
-
-- **HTTP 侧**：`parse_request` 用 `t.default_top_p.is_some()` 决定要不要收 `top_p`
-  ⇒ `None` = **不收**（warn-ignored）；
-- **CLI 侧**：`request.sampling.top_p = options.top_p.map(f64::from)`
-  ⇒ `None` = **交给 runtime 自己决定**。
-
-⇒ 将来某个 runtime 把 `None` 解释成「读模型元数据里的 top_p」（`general.sampling.top_p`
-这类字段仓库里已有），**HTTP 的默认采样就会静默改变** —— 而 CLI 会变、HTTP 不变
-⇒ **两条入口输出不同**，且没有任何断言会响。
-
-**要做什么**：
-① 把 `None` 的含义写死（建议「不做 nucleus 过滤」，与旧默认 1.0 等价），并让
-`default_top_p()` 与之一致；② 或者反过来：把「runtime 的默认 top_p」收在
-`default_top_p()` 这一个来源里，HTTP 侧不要再单独判 `is_some()`；
-③ 补一条单测钉住「`default_top_p() == None` ⇒ HTTP 不接受 `top_p`，CLI 的 `None`
-等价于 1.0（不过滤）」。
-
-**触发时机**：下一个 runtime 要支持 per-request `top_p` 之前（也就是 part 7/8）。
 
 ### TODO-127: body 上限应该按模型的 `context_length` 动态算，而不是一个固定常量
 
@@ -6146,44 +5983,6 @@ inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定
 
 **触发时机**：下一个给这个算子加调用者的时候（现在只有 Aion 和 MiniCPM5）。
 
-### TODO-129: `Weights` 的 lifetime transmute 靠字段声明顺序兜底，没有类型层面的保护
-
-**现状**（2026-12-17 审阅 #359 时查证）：`src/models/minicpm5_moe/weights.rs` 的
-`Model::load` 里：
-
-```rust
-let weights = Weights::load(source.as_ref(), &config, vocab)?;
-// SAFETY: Weights borrow immutable data from the retained Arc. …
-let weights = unsafe { std::mem::transmute::<Weights<'_>, Weights<'static>>(weights) };
-```
-
-`Weights<'w>` 里的每个 `Weight<'w>` 都持有从 GGUF mmap 里借出来的 `&[u8]`。
-transmute 把这些借用谎称成 `'static`，**正确性完全依赖两件事**：
-
-1. 数据真的活得和 `Arc<dyn TensorSource>` 一样久（mmap，不重分配）；
-2. **`Model` 的字段声明顺序** —— Rust 按声明顺序析构字段，所以 `_source` 必须
-   **最后**声明，才能保证「先析构 `weights`（只是 `&[u8]`，析构是空操作）、
-   后析构它借用的 source」。
-
-第 2 条**没有任何类型层面的保护**：注释里写了这个不变量，但没有断言、没有测试。
-将来只要有人给 `Model` 加一个自己 drop 借用数据的字段、或者把 `_source` 挪到
-前面，就会变成 use-after-free，**编译器一声不吭**。
-
-**同一个写法的另外 5 处**：`gemma4/trunk/weights.rs`（两处）、`inkling2/runtime.rs`、
-`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs`。
-
-**要做什么**（择一）：
-① 把「source 活得比借用久」变成类型可表达的：把 source 与 weights 装进同一个
-holder，让 holder 自己管顺序（例如 holder 的 `Drop` 里先 `drop` 借用部分，
-或用 `ManuallyDrop` 明确控制）；
-② 退一步：把不变量写成一条**可执行**的检查（例如一个测试构造 `Model` 后 drop
-它，同时让 source 记录自己被 drop 的时刻，断言 weights 一定先走），并给类型加
-`#[deny]` 风格的文档注释；
-③ 至少把同款写法的 6 处**集中到一个 helper**（例如
-`crate::models::borrowed_from`），让不变量只有一份。
-
-**触发时机**：下一次动 `Model` / `Weights` 的字段布局时。
-
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 
 **现状**（2026-12-17 审阅 #359、改门禁口径时记下）：把 MiniCPM5 的全词表门禁
@@ -6261,40 +6060,6 @@ M4 上的编译差异 —— 仓库已经记过同类问题（TODO-025：「同�
 「aarch64/Linux 上 CPU 路径在近并列处可能与设备路径选到不同的 token」。
 
 **触发时机**：下一次在 aarch64 或 x86 上重跑 MiniCPM5 的 oracle 矩阵时。
----
-
-### TODO-132: 三个模型层的 `load_weight` 变体，一个和共享层重复，两个各有理由
-
-**怎么发现的**（2026-12-17，`scripts/todo_audit.py`）：`src/models/breeze/transformer.rs`
-的文件头写着「See `docs/TODO.md` for the consolidation plan that would fold the
-remaining `load_weight`/`load_weight_any` variants into a single core helper」——
-而 `docs/TODO.md` 早已合并进 `docs/develop/TODO.md`，**那个合并计划在任何文件里
-都没有记录**。⇒ 一个被引用、却从不存在的计划，比没有计划更糟：读的人以为有人管。
-
-**现状**：仓库里确实有四个相关入口。
-
-| 入口 | 签名 | 与别的的关系 |
-|---|---|---|
-| `src/core/tensor.rs::load_weight_any` | `(source, name, n_in, n_out, allowed)` → `Result<Weight>` | **共享层**：查 dims、查格式白名单、字节长度对照声明的格式 |
-| `src/models/gliner_boundary/tensor_util.rs::load_weight` | `(source, name, n_in, n_out)` → `Result<Weight>` | **与共享层几乎重复**（少一个格式白名单参数） |
-| `src/models/qwen35/trunk/weights.rs::load_weight` | `(source, name)` → `Option<Weight>` | **有理由不同**：affine 张量（I32）有自己的布局，且语义是「缺了就 `None` + 警告」而不是报错 |
-| `src/ops/kernel/trellis/load.rs::load_weight` | `(source, name, k, n)` → `Result<Weight>` | **有理由不同**：trellis 的一个逻辑矩阵被拆到不同位宽的若干 vocabulary band 上 |
-
-**要做什么**：① 先确认 gliner_boundary 那个是不是真重复（它是共享层的**更窄**版本：
-少了白名单参数 ⇒ 共享层多一层「这个模型允许哪些格式」的表达）；
-② gliner_boundary 若确认重复 ⇒ 改调共享层，把白名单传进去；
-③ qwen35 与 trellis 那两个**不要合并**——它们的签名差异各有实际理由，合并要引入
-「可选参数」而不是消掉重复；④ 把结论写回 `src/models/breeze/transformer.rs` 的
-文件头（现在那句话的指向已经改成这条）。
-
-**为什么不急**：一个模型的权重加载器，多 20 行；没有数值后果，也没有性能后果。
-**要急的只是那句指向死文件的注释**——它已经骗过一次读者了。
-
-**关联**：`src/core/tensor.rs`（`load_weight_any`）、
-`src/models/gliner_boundary/tensor_util.rs`、`src/models/qwen35/trunk/weights.rs`、
-`src/ops/kernel/trellis/load.rs`、`src/models/breeze/transformer.rs`、
-`scripts/todo_audit.py`（死指针检查）。
-
 ---
 
 ### TODO-133: Qwen-Drive 的设备路径还差「常驻 planner 图」与感知侧的三个算子
