@@ -539,8 +539,7 @@ impl<'a> super::weights::HybridTrunk<'a> {
         }
 
         #[cfg(feature = "parity-trace")]
-        let trace_all =
-            parity_trace::enabled("result_norm") || parity_trace::enabled("result_output");
+        let trace_all = super::trace::token_major();
         #[cfg(not(feature = "parity-trace"))]
         let trace_all = false;
         if scratch.hidden_only && !trace_all {

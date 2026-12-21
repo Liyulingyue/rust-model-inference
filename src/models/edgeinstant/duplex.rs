@@ -169,6 +169,8 @@ impl Voice {
         mut read: impl FnMut() -> Option<Vec<MicrophoneFrame>>,
         mut emit: impl FnMut(Reading) -> bool,
     ) -> Result<()> {
+        #[cfg(feature = "parity-trace")]
+        let _trace = super::outer_trace_scope();
         let mut model = self.prefix_model(DEPTH)?;
         let mut session = HybridSession::new_for_features(
             &mut model,
@@ -282,6 +284,8 @@ impl Voice {
     }
 
     pub(crate) fn candidate(&self, turn: &Turn, reading: Reading) -> Result<(Action, [f32; 3])> {
+        #[cfg(feature = "parity-trace")]
+        let _trace = super::outer_trace_scope();
         let inputs = self.conversation(&turn.history, turn.limit)?;
         let plan = media::Plan::new(&self.opts, &inputs, &turn.audio)?;
         let clip = plan.last_clip().ok_or("Expected a microphone turn")?;

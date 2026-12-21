@@ -1665,6 +1665,122 @@ mod http_tests {
     }
 
     #[tokio::test]
+    async fn edgeinstant_jev_uses_its_resident_media_runtime() {
+        use crate::ops::generation_runtime::{GeneratedText, TextRuntime};
+
+        struct Source(crate::MetaValue);
+        impl crate::core::tensor::TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&crate::MetaValue> {
+                (key == "tokenizer.chat_template").then_some(&self.0)
+            }
+            fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+        struct Runtime(Arc<BPETokenizer>);
+        impl TextRuntime for Runtime {
+            fn arch(&self) -> &str {
+                crate::models::edgeinstant::ARCH
+            }
+            fn context_length(&self) -> usize {
+                1024
+            }
+            fn generate(
+                &mut self,
+                _: &GenerationRequest,
+                _: &mut dyn TokenSink,
+            ) -> Result<GeneratedText, String> {
+                panic!("JEV must use the candidate logits");
+            }
+            fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+                let prompt = String::from_utf8(
+                    request
+                        .token_ids
+                        .iter()
+                        .flat_map(|&id| self.0.token_piece_bytes(id, true))
+                        .collect(),
+                )
+                .unwrap();
+                assert_eq!(prompt.contains("<|image_pad|>"), !request.images.is_empty());
+                assert!(request.images.is_empty() || request.images == [vec![1, 2, 3]]);
+                let mut logits = vec![0.0; self.0.vocab_size()];
+                logits[self.0.token_id("B").unwrap() as usize] = 2.0;
+                Ok(logits)
+            }
+        }
+
+        let mut state = state();
+        let Backend::Text(mut text) = Arc::try_unwrap(state.model).ok().unwrap() else {
+            unreachable!();
+        };
+        let template = "{{ messages[0].content }}|{{ messages[1].content }}";
+        text.source = Arc::new(Source(crate::MetaValue::String(template.into())));
+        text.arch = crate::models::edgeinstant::ARCH.into();
+        text.chat_template = Arc::new(crate::prompt::jinja::Options {
+            jinja: true,
+            file: None,
+        });
+        text.compiled_chat_template = Arc::new(Some(
+            crate::prompt::jinja::JinjaChatTemplate::compile(template, "edgeinstant-jev-test")
+                .unwrap(),
+        ));
+        text.media = Some(crate::models::sophon_realtime::MediaCapabilities {
+            audio: true,
+            video: true,
+        });
+        text.runtime = Some(std::sync::Mutex::new(Box::new(Runtime(
+            text.tokenizer.clone(),
+        ))));
+        state.model = Arc::new(Backend::EdgeInstant(super::super::EdgeInstantBackend {
+            text,
+            voice: None,
+        }));
+
+        let questions = json!([{"text": "q", "options": ["no", "yes"]}]);
+        let text = jev_score(
+            State(state.clone()),
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "context": "ctx", "questions": questions
+                }))
+                .unwrap(),
+            )),
+        )
+        .await;
+        let image = jev_image_score(State(state.clone()), Ok(Json(serde_json::from_value(json!({
+            "context": "ctx", "questions": questions, "image_url": "data:image/png;base64,AQID"
+        })).unwrap()))).await;
+        for response in [text, image] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(result["results"][0]["choice"], "B");
+        }
+
+        let grouped = jev_image_grouped(
+            State(state),
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "image_url": "data:image/png;base64,AQID", "context": "ctx",
+                    "mode": "block_choice", "questions": [{"text": "q", "groups": [
+                        {"label": "first", "options": ["no", "yes"]}
+                    ]}]
+                }))
+                .unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(grouped.status(), StatusCode::OK);
+        let result: Value =
+            serde_json::from_slice(&to_bytes(grouped.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(result["results"][0]["groups"][0]["choice"], "B");
+    }
+
+    #[tokio::test]
     async fn audio_jev_distinguishes_input_errors_from_inference_failures() {
         struct AudioFailure(bool);
         impl crate::ops::generation_runtime::TextRuntime for AudioFailure {
@@ -2787,10 +2903,10 @@ async fn runtime_grouped_jev(
 }
 
 fn text_source(state: &AppState) -> Result<Arc<dyn crate::core::tensor::TensorSource>, String> {
+    if let Some(text) = state.model.text_backend() {
+        return Ok(Arc::clone(&text.source));
+    }
     match state.model.as_ref() {
-        Backend::Text(text) => Ok(Arc::clone(&text.source)),
-        Backend::WeVisOne(wevisone) => Ok(Arc::clone(&wevisone.text.source)),
-        Backend::AudioChat(backend) => Ok(Arc::clone(&backend.text.source)),
         // CLM owns an encoder too; it just scores differently.
         Backend::Clm(clm) => Ok(Arc::clone(&clm.source)),
         other => Err(format!(
@@ -3464,41 +3580,6 @@ async fn run_multimodal_text_only(
     // the CLI scorer; folding it into `prompt` puts it in the user turn instead.
     system_prompt: String,
 ) -> Result<Vec<f32>, String> {
-    if state
-        .model
-        .text_backend()
-        .is_some_and(|text| text.arch == crate::models::edgeinstant::ARCH)
-    {
-        let model = Arc::clone(&state.model);
-        let image = std::fs::read(&image_path).map_err(|e| e.to_string())?;
-        return super::compute_task(state.compute, move || {
-            let text = model.text_backend().ok_or("server has no text backend")?;
-            let template = text
-                .compiled_chat_template
-                .as_ref()
-                .as_ref()
-                .ok_or("image scoring requires a chat template")?;
-            let user = crate::models::edgeinstant::user_prompt(&prompt, 0, 1, None)?;
-            let ids = crate::prompt::jinja::render_text_conversation(
-                &*text.tokenizer,
-                template,
-                Some(&system_prompt),
-                &user,
-                Some(false),
-            )?;
-            let mut request = GenerationRequest::new(ids, 1);
-            request.images.push(image);
-            text.runtime
-                .as_ref()
-                .ok_or("server has no text runtime")?
-                .lock()
-                .map_err(|e| e.to_string())?
-                .logits(&request)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-
     if state
         .model
         .text_backend()

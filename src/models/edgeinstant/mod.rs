@@ -15,6 +15,11 @@ pub const ARCH: &str = "edgeinstant";
 const REVISION: &str = "927510e582bdaf975425fb592f0262249a60af41";
 const WIDTH: usize = 2048;
 
+#[cfg(feature = "parity-trace")]
+fn outer_trace_scope() -> crate::models::qwen35::trunk::trace::OuterTraceScope {
+    crate::models::qwen35::trunk::trace::OuterTraceScope::new("edgeinstant.")
+}
+
 fn expect(source: &dyn TensorSource, key: &str, value: &str) -> Result<(), String> {
     if source.metadata(key).and_then(MetaValue::to_string_val) != Some(value) {
         return Err(format!("Expected {key}={value}"));

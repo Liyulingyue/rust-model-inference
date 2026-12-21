@@ -433,6 +433,9 @@ impl TextRuntime for ComputeTextRuntime {
     fn default_top_p(&self) -> Option<f64> {
         self.inner.default_top_p()
     }
+    fn default_top_k(&self) -> usize {
+        self.inner.default_top_k()
+    }
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
         self.inner.validate_temperature(temperature)
     }
@@ -2174,6 +2177,9 @@ mod tests {
             fn context_length(&self) -> usize {
                 4
             }
+            fn default_top_k(&self) -> usize {
+                0
+            }
             fn validate_request(&self, _: &[u32], _: &[Vec<u8>], _: usize) -> Result<(), String> {
                 Err("probe validation error".into())
             }
@@ -2195,6 +2201,7 @@ mod tests {
             inner: Box::new(Probe("qwen3", ComputePolicy::Cpu)),
             policy: ComputePolicy::Cpu,
         };
+        assert_eq!(runtime.default_top_k(), 0);
         assert_eq!(
             runtime.validate_temperature(0.25).unwrap_err(),
             "probe temperature error"

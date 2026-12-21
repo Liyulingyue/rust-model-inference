@@ -78,6 +78,8 @@ impl Runtime {
         voice: Option<&super::Voice>,
         mut speech: Option<&mut SpeechSink<'_>>,
     ) -> Result<(Vec<f32>, GeneratedText), String> {
+        #[cfg(feature = "parity-trace")]
+        let _trace = super::outer_trace_scope();
         let plan = self.plan(r, audio)?;
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::token_ids(

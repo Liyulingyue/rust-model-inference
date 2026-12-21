@@ -119,6 +119,8 @@ fn duplex_against_reference() {
 #[test]
 #[ignore = "requires BF16 Thinker, projector, voice and live_reference.py output"]
 fn acoustic_window_and_turn_against_reference() {
+    #[cfg(feature = "parity-trace")]
+    let _trace = super::outer_trace_scope();
     use super::duplex::{Action, Reading, Turn};
     use crate::{
         app::text::RuntimeOptions,

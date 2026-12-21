@@ -123,6 +123,8 @@ impl Voice {
         greedy: bool,
         emit: &mut Emit<'_>,
     ) -> Result<()> {
+        #[cfg(feature = "parity-trace")]
+        let _trace = super::outer_trace_scope();
         let text = text.trim();
         let ids = self.opts.tokenizer.encode(
             text,

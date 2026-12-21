@@ -207,13 +207,14 @@ impl Backend {
     }
 }
 
-/// WeVisOne backend: the generic text backend plus the components the
-/// image prediction route needs.
+/// Text and audiovisual inference, with optional native speech output.
 struct EdgeInstantBackend {
     text: TextBackend,
     voice: Option<Arc<crate::models::edgeinstant::Voice>>,
 }
 
+/// WeVisOne backend: the generic text backend plus the components the
+/// image prediction route needs.
 struct WeVisOneBackend {
     /// Chat, completions and JEV use the generic text backend.
     text: TextBackend,
