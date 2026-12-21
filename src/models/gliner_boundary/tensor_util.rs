@@ -7,7 +7,7 @@
 //! [`load_weight`] had to be made ten times. This module is the single copy.
 
 use crate::core::tensor::TensorSource;
-use crate::ops::kernel::{QuantizedTensor, Weight};
+use crate::ops::kernel::Weight;
 
 pub(crate) fn load_vec(
     source: &dyn TensorSource,
@@ -18,30 +18,26 @@ pub(crate) fn load_vec(
         .map_err(|e| format!("{name}: {e}"))
 }
 
+/// Load one boundary-head matrix.
+///
+/// This used to be a copy of the shared loader, and the copy was the
+/// narrower one: it checked the declared shape and then built the weight,
+/// without the format whitelist, without the "no kernel can hold this
+/// format" guard (`QuantizedTensor::from_bytes` panics on such a format,
+/// on the path that reads a user's model file), without the row length
+/// check against the format's block size, and without the byte length
+/// check against the declared shape.
+///
+/// The shared loader does all of that, so the copy is gone: the boundary
+/// heads are the only callers and they have no format of their own to
+/// allow-list.
 pub(crate) fn load_weight<'a>(
     source: &'a dyn TensorSource,
     name: &str,
     n_in: usize,
     n_out: usize,
 ) -> Result<Weight<'a>, String> {
-    let info = source
-        .tensor_info(name)
-        .ok_or_else(|| format!("missing tensor {name}"))?;
-    if info.dims != [n_in as u64, n_out as u64] {
-        return Err(format!(
-            "tensor {name} has dims {:?}, expected [{n_in}, {n_out}]",
-            info.dims
-        ));
-    }
-    let bytes = source
-        .tensor_slice(name)
-        .ok_or_else(|| format!("missing tensor data {name}"))?;
-    Ok(Weight::from_quantized(QuantizedTensor::from_bytes(
-        bytes,
-        info.ggml_type,
-        n_in,
-        n_out,
-    )))
+    crate::core::tensor::load_weight_any(source, name, n_in, n_out, None)
 }
 
 pub(crate) fn apply_linear_full(
