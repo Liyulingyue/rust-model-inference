@@ -1248,6 +1248,20 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 ### TODO-004: Breeze Q4_0 不可用 — per-tensor 混合精度已实现，剩端到端验证
 
+**2026-12-21 状态（Q6_K 全替换已完成并做了运行时根因排查，k-quant 轴结案；详见 COMPLETED_NOTES §4.47）**：
+Q6_K 全替换（`--quant q6_k`）已实施并 e2e——50 frames / rms 1780 / 尾部 737 不归零，
+3.1G（仅比 Q8_0 的 3.6G 小 14%）。因为 Q6_K（6-bit 权重）比 Q4_0（4-bit）更脏，违反
+单调性，触发了完整排查，结论是**运行时没有 bug**：11 个真实张量走生产 matmul 与 numpy
+真值误差 0.62%–0.85%；e2e 真实激活下 21 个 backbone linear 误差 0.17%–2.0%；
+`embedding_lookup_q6_k/q4_0` 与 numpy 逐位精确；两档 GGUF 全部 1115 张量结构审计通过；
+`--compute cpu` 下无任何 GPU dispatch。**总账上 k-quant 反而更准**（Q6_K+Q8_K = 1.7% vs
+Q4_0+Q8_0 = 6.1%，Q4_0 权重误差实为 8.9%），劣化来自 **AR token 选择的混沌阈值**：
+首步 token 各档一致，但 Q8_MIXED 第 1 步、Q6_K 第 2 步、Q4_0 第 3 步即与 BF16 分叉，
+分叉后 utterance 变成另一次抽样，单 seed 的帧数/RMS 不再单调反映保真。
+**部署结论：Breeze 上 k-quant 无价值**（Q6_K 3.1G、QK_MIXED 2.9G 都比已验证干净的
+Q8_MIXED 2.6G 差），Q6_K 转换器能力保留但不列为 Breeze 推荐档。
+**剩余长期项**：听感盲评轴 + 多 seed 稳定性协议（token 一致率 / 感知指标），维持开放。
+
 **2026-12-18 状态（qk_mixed 变体已完成，TODO-004 主体结案；详见 COMPLETED_NOTES §4.44/§4.45/§4.46）**：
 q4_mixed e2e——部分救回（36 frames，+24%，干净收尾）但被 Q8_0 全轴压制；
 **q8_mixed 变体**（floor 层量化到 Q8_0 而非保 BF16）已实施并 e2e：**35 frames

@@ -13,6 +13,10 @@ Precision modes (``--quant`` for the main model):
               Q8_0 instead of keeping BF16 (smaller, TODO-004 variant)
     qk_mixed  q8_mixed with the above-floor hidden matrices in Q4_K instead
               of Q4_0 (k-quant fidelity axis, TODO-004 long-term item)
+    q6_k      full replacement: every quantisable learned 2D weight goes to
+              Q6_K (row widths not a 256-value super-block multiple fall
+              back to Q8_0) — the 6-bit fidelity-threshold data point on
+              the TODO-004 long-term axis (Q4_0 broken / Q8_0 perfect)
 
 The codec (audio) GGUF is always F32 by default; pass ``--codec-quant q8_0``
 to quantise learned 2D tensors inside the codec as well.
@@ -39,6 +43,7 @@ from tools.converter.utils.gguf import (  # noqa: E402
     GGML_F32,
     GGML_Q4_0,
     GGML_Q4K,
+    GGML_Q6K,
     GGML_Q8_0,
     GgufWriter,
     bf16_to_f32,
@@ -49,11 +54,11 @@ from tools.converter.utils.gguf import (  # noqa: E402
     quantize_q4_0,
     quantize_q8_0,
 )
-from tools.converter.utils.kquants import quantize_q4_k  # noqa: E402
+from tools.converter.utils.kquants import quantize_q4_k, quantize_q6_k  # noqa: E402
 
 _ELEMENT_BYTES = {"BF16": 2, "F32": 4}
 
-_MAIN_QUANTS = {"bf16", "f16", "f32", "q8_0", "q4_0", "q4_mixed", "q8_mixed", "qk_mixed"}
+_MAIN_QUANTS = {"bf16", "f16", "f32", "q8_0", "q4_0", "q4_mixed", "q8_mixed", "qk_mixed", "q6_k"}
 _CODEC_QUANTS = {"f32", "q8_0"}
 _QUANT_TO_GGML = {
     "bf16": GGML_BF16,
@@ -64,6 +69,7 @@ _QUANT_TO_GGML = {
     "q4_mixed": GGML_BF16,
     "q8_mixed": GGML_Q8_0,
     "qk_mixed": GGML_Q8_0,
+    "q6_k": GGML_Q6K,
 }
 _QUANT_TO_SUFFIX = {
     "bf16": "BF16",
@@ -74,6 +80,7 @@ _QUANT_TO_SUFFIX = {
     "q4_mixed": "Q4_MIXED",
     "q8_mixed": "Q8_MIXED",
     "qk_mixed": "QK_MIXED",
+    "q6_k": "Q6_K",
 }
 _LEARNED_LEAFS = {"weight"}
 
@@ -342,13 +349,13 @@ def _source_ggml_type(name: str, source_dtype: str, target_quant: str):
     """
     if name.startswith("codec_model.") or _must_keep_source(name):
         return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
-    if target_quant in {"q4_mixed", "q8_mixed", "qk_mixed"}:
-        # Conservative source dtype for every mixed-mode tensor; `_build`
-        # overrides the ggml_type per mixed policy for quantisable learned
-        # 2D weights (where the shape -- and thus quantisability -- is
-        # known).  Non-quantisable tensors therefore always keep a
-        # source-dtype ggml_type, matching the raw payload `_quantized_payload`
-        # emits for them.
+    if target_quant in {"q4_mixed", "q8_mixed", "qk_mixed", "q6_k"}:
+        # Conservative source dtype for every mixed-mode / fallback-mode
+        # tensor; `_build` overrides the ggml_type per policy for
+        # quantisable learned 2D weights (where the shape -- and thus
+        # quantisability -- is known).  Non-quantisable tensors therefore
+        # always keep a source-dtype ggml_type, matching the raw payload
+        # `_quantized_payload` emits for them.
         return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
     if target_quant in {"q8_0", "q4_0"}:
         return {"BF16": GGML_BF16, "F32": GGML_F32}[source_dtype]
@@ -375,11 +382,19 @@ def _quantized_payload(
     Under ``q8_mixed`` the same floor selection applies, but floor layers
     are quantised to Q8_0 instead of keeping BF16 -- the size-conscious
     variant (TODO-004 long-term item).  ``qk_mixed`` is q8_mixed with the
-    above-floor hidden matrices in Q4_K (k-quant fidelity axis).  Tensors
-    that should keep their source dtype (norms, codebooks, eoi,
-    codec_model.*) never reach this helper — they short-circuit in
-    ``_source_ggml_type``.
+    above-floor hidden matrices in Q4_K (k-quant fidelity axis).  ``q6_k``
+    replaces every quantisable learned 2D weight with Q6_K (narrow rows
+    fall back to Q8_0).  Tensors that should keep their source dtype
+    (norms, codebooks, eoi, codec_model.*) never reach this helper —
+    they short-circuit in ``_source_ggml_type``.
     """
+    if target_quant == "q6_k":
+        # Full replacement: quantisable 2D weights with a super-block
+        # multiple row width go to Q6_K; everything else (narrow rows,
+        # non-quantisable tensors) reuses the q8_0 path (raw source
+        # bytes for the non-quantisable ones).
+        if not (_is_quantisable_2d_weight(name, shape) and shape[1] % 256 == 0):
+            target_quant = "q8_0"
     if target_quant in {"q4_mixed", "q8_mixed", "qk_mixed"}:
         per_tensor = _mixed_floor_quant(name)
         if target_quant == "qk_mixed":
@@ -467,6 +482,18 @@ def _quantized_payload(
             raise ValueError(f"{name}: unsupported source dtype {source_dtype}")
         yield quantize_q4_k(f32)
         return
+    if target_quant == "q6_k":
+        # Only reached for quantisable 2D weights whose row width is a
+        # super-block multiple (see the rewrite above).
+        if source_dtype == "BF16":
+            words = np.frombuffer(b"".join(chunks_iter), dtype="<u2")
+            f32 = (words.astype(np.uint32) << np.uint32(16)).view(np.float32).reshape(shape)
+        elif source_dtype == "F32":
+            f32 = np.frombuffer(b"".join(chunks_iter), dtype="<f4").reshape(shape)
+        else:
+            raise ValueError(f"{name}: unsupported source dtype {source_dtype}")
+        yield quantize_q6_k(f32)
+        return
     raise ValueError(f"unsupported target_quant {target_quant!r}")
 
 
@@ -506,6 +533,14 @@ def _build(
             and not name.startswith("codec_model.")
         ):
             ggml_type = GGML_Q8_0 if target_quant == "q8_0" else GGML_Q4_0
+        elif (
+            target_quant == "q6_k"
+            and _is_quantisable_2d_weight(name, shape)
+            and not name.startswith("codec_model.")
+        ):
+            # Full replacement: Q6_K for super-block-aligned rows, Q8_0
+            # for narrow quantisable rows (mirrors _quantized_payload).
+            ggml_type = GGML_Q6K if shape[1] % 256 == 0 else GGML_Q8_0
         elif (
             target_quant in {"q4_mixed", "q8_mixed", "qk_mixed"}
             and _is_quantisable_2d_weight(name, shape)

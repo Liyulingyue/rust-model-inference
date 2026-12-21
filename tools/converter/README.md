@@ -33,7 +33,7 @@ converter/
 |---|---|
 | `arktts/convert_arktts.py` | [Audio8-TTS-Realistic-Air](arktts/README.md)：保留主模型 BF16 payload，展开 codec weight norm，导出共享 bundle ID 的配套 GGUF |
 | `breeze/convert_breeze_plain.py` | 原版未量化导出 |
-| `breeze/convert_breeze.py` | 支持 `--quant bf16/f16/f32/q8_0/q4_0/q4_mixed` 和 `--codec-quant f32/q8_0` |
+| `breeze/convert_breeze.py` | 支持 `--quant bf16/f16/f32/q8_0/q4_0/q4_mixed/q8_mixed/qk_mixed/q6_k` 和 `--codec-quant f32/q8_0` |
 | `bge/convert_bge.py` | BAAI `bge-*` 的 BERT/XLM-R、Mistral、Qwen2/Qwen3、Gemma2 权重转换；支持单文件/分片 safetensors 与 PyTorch ZIP `.bin`，输出 `F32` 或 `Q8_0` |
 | `bge/convert_bge_visual.py` | Visualized BGE `.pth`、BGE-VL CLIP、LLaVA-NeXT、Screenshot 转换；文本、视觉、projector 和 tokenizer 合入一个 GGUF，输出 `F32` 或 `Q8_0` |
 | `clm/convert_clm.py` | CLM 投影头 F32 导出 |
@@ -272,6 +272,7 @@ python -m pytest -q tools/converter/utils/test_kquants.py \
 | `q4_mixed` | `breeze-tts-2-Q4_MIXED.gguf` | floor 层（embedding / lm_head / 低层 encoder）BF16 + 其余 learned 2D Q4_0 | ✅ | 36 frames / 138K wav — 偏差 +24%（Q4_0 的一半），干净收尾；但 3.6G 与 Q8_0 同尺寸、同速度，**无部署优势，Q8_0 仍为推荐档** |
 | `q8_mixed` | `breeze-tts-2-Q8_MIXED.gguf` | 与 q4_mixed 同样的 floor 层选择，但 floor 层量化到 Q8_0（而非保 BF16）+ 其余 learned 2D Q4_0 | ✅ | 35 frames / 134K wav — 偏差 +20%，干净收尾；**2.6G（Q8_0 的 72%）**，尺寸/保真落在 Q8_0 与 Q4_0 之间的真实折中档 |
 | `qk_mixed` | `breeze-tts-2-QK_MIXED.gguf` | q8_mixed + above-floor hidden 矩阵用 Q4_K（行宽非 256 倍数的回退 Q8_0） | ⚠️ | 26 frames（-10%）但 **rms 3115 / 尾部 768——帧数对了，音频特性劣化**（音量结构失真）；保真轴没有白拿 |
+| `q6_k` | `breeze-tts-2-Q6_K.gguf` | learned 2D 权重**全量替换**：行宽 256 倍数的用 Q6_K，其余回退 Q8_0 | ⚠️ | 50 frames / 192K wav — **尾部 737 不归零 + rms 1780**（语音正常但句末多出一段爆音）；3.1G 只比 Q8_0 的 3.6G 小 14%。运行时 k-quant 链路已逐项验证正确，劣化来自 AR token 发散（见下） |
 
 2026-12-18 端到端实测（同机同日同二进制，prompt "你好。" seed 42，`--compute cpu`）：
 BF16 29 / Q8_0 29 / Q4_0 45 / Q4_MIXED 36 / Q8_MIXED 35 / QK_MIXED 26 frames；Q8_0 wav md5 与
@@ -284,7 +285,44 @@ must-keep 张量）+ 413×Q4_0（1.15 GiB，hidden 矩阵）+ 55×Q8_0（1.14 Gi
 后文件落到 2.6G，保真还略好于 q4_mixed（+20% vs +24%），不再被 Q8_0 全轴压制。
 qk_mixed（Q4_K hidden）帧数最近（26 vs 29）但音频 RMS 劣化（整体 RMS 3115，其他档
 764–1141；尾部 768 不归零）——**帧数不是充分指标**，见 COMPLETED_NOTES §4.46。
-长期项（Q6_K 全替换 / 听感盲评轴）维持开放。
+2026-12-21 追加 Q6_K 全替换：50 frames / 192K wav，文件为 336×Q6_K（1.98 GiB）+
+132×Q8_0（0.76 GiB，行宽非 256 倍数的回退层与两张 embedding 表）+ 615×BF16 + 32×F32
+= 2.97 GiB。
+
+### k-quant（Q4_K / Q6_K）在 Breeze TTS 上的结论（2026-12-21）
+
+Q6_K 全替换跑完后，QK_MIXED 与 Q6_K 的 e2e 劣化触发了完整排查。结论是**运行时没有 bug**，
+劣化来自模型本身的敏感性；下面是可复核的证据链：
+
+**运行时链路逐项验证正确**
+
+- 11 个真实张量（Q4_K / Q6_K，in-width 6144 / 2048 / 1024）走生产
+  `QuantizedTensor::matmul`，与 numpy 反量化真值对比误差 0.62%–0.85%（量化噪声量级）；
+- e2e 真实激活下 21 个 backbone linear 的输出与 numpy 真值误差 0.17%–2.0%
+  （激活 absmax 达 344、std 仅 0.02–2.2 的重尾分布也覆盖到了）；
+- `embedding_lookup_q6_k` / `embedding_lookup_q4_0` 与 numpy **逐位精确**；
+- 两档 GGUF 全部 1115 张量结构审计通过：dims 与 BF16 逐张量一致、payload 长度精确、
+  解码有限且幅度与 BF16 相符；
+- e2e 跑在 `--compute cpu` 下**无任何 GPU dispatch**（`RMI_GPU_TRACE_MATMUL` 计数为 0）。
+
+**k-quant 的隐性代价是激活量化路径**：k-quant kernel 需要 Q8_K 激活（每 256 元素一个
+scale），Q4_0/Q8_0 用 Q8_0（每 32 元素一个 scale）。重尾激活把 scale 拉大 → 激活量化误差
+0.29%–2.36%（Q8_K）vs 0.04%–1.02%（Q8_0）。不过总账上 k-quant 仍然更准：
+**Q6_K + Q8_K = 1.7% vs Q4_0 + Q8_0 = 6.1%**（Q4_0 的权重误差其实高达 8.9%，不是常以为的 2%）。
+
+**为什么更准的档反而更脏**：Breeze 的 AR token 选择是混沌阈值系统。首步 token 各档一致
+（id 404），但 Q8_MIXED 第 1 步、Q6_K 第 2 步、Q4_0 第 3 步就与 BF16 分叉；分叉之后
+utterance 等于另一次抽样，「帧数 / rms / 尾部」不再单调反映保真——所以 Q6_K（更准）
+比 Q4_0（更糙）更脏并不矛盾。失效形态也随误差档位不同：Q6_K / Q4_0 是**语音正常但句末
+不停**（尾部多出一段更响的爆音，100ms 包络峰值 188 vs 首段 119）；QK_MIXED（body 误差
+7.3%）则是**全程无静音的连续噪声**（首段谱质心 3815Hz）。
+
+**部署结论**：Breeze TTS 上 k-quant 没有部署价值（Q6_K 3.1G 且更脏，QK_MIXED 2.9G 最脏，
+两者都比已验证干净的 Q8_MIXED 2.6G 差）。Q6_K 转换器能力保留（通用且已验证正确），
+但不列为 Breeze 推荐档；Breeze 的可用档仍是 Q8_0 / Q8_MIXED / Q4_MIXED。
+
+长期项（听感盲评轴 / 多 seed 稳定性协议）维持开放——单 seed 的帧数与 RMS 不足以判定保真，
+需要补 token 一致率与感知指标。
 
 `--codec-quant` 默认 `f32`；可设 `q8_0` 把 Mimi codec 的 learned 2D weight 也量化。
 

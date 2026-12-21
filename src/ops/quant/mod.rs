@@ -3124,6 +3124,90 @@ mod avx2_parity {
     }
 
     #[test]
+    fn q6k_vec_dot_matches_dequantize_truth() {
+        // The dot paths must agree with the dequantize reference on the same
+        // payload: dequantize_row_q6_k is the layout cross-verified against
+        // the Python encoder via the `kquant_roundtrip` example.
+        let ql: [u8; 128] = std::array::from_fn(|i| ((i * 7) % 16) as u8);
+        let qh: [u8; 64] = std::array::from_fn(|i| ((i * 3) % 4) as u8);
+        let scales: [i8; 16] = std::array::from_fn(|i| (i as i8) - 8);
+        let weight = make_q6k_block(&ql, &qh, &scales, 0.25);
+        let input: Vec<f32> = (0..256).map(|i| ((i as i32 - 128) as f32) * 0.02).collect();
+        let q8k = block_q8k(&input);
+
+        let mut decoded = vec![0.0f32; 256];
+        dequantize_row_q6_k(&weight, &mut decoded);
+        let truth: f32 = decoded.iter().zip(&input).map(|(w, x)| w * x).sum();
+        let scalar = vec_dot_q6k_q8k_scalar(&weight, &q8k);
+        let dispatched = vec_dot_q6k_q8k(&weight, &q8k);
+        for (name, dot) in [("scalar", scalar), ("dispatched", dispatched)] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.02,
+                "{name} vec_dot vs dequantize truth: dot={dot} truth={truth} rel={rel}"
+            );
+        }
+
+        // The production input quantizer is the one the runtime feeds the
+        // dot: `quantize_row_q8_k` uses ggml's signed scale (scale = -127/amax,
+        // d = 1/scale), which flips the sign of both the codes and `bsums`.
+        // The dot must consume that convention, not the positive-scale one
+        // the test helper above uses.
+        let production = quantize_row_q8_k(&input);
+        for (name, dot) in [
+            ("scalar", vec_dot_q6k_q8k_scalar(&weight, &production)),
+            ("dispatched", vec_dot_q6k_q8k(&weight, &production)),
+        ] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.05,
+                "{name} vec_dot vs dequantize truth (production Q8_K): \
+                 dot={dot} truth={truth} rel={rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn q4k_vec_dot_matches_dequantize_truth() {
+        // Same cross-check as q6k_vec_dot_matches_dequantize_truth for the
+        // Q4_K dot paths.
+        let ql: [u8; 128] = std::array::from_fn(|i| ((i * 5) % 16) as u8);
+        let qh: [u8; 64] = std::array::from_fn(|i| ((i * 11) % 4) as u8);
+        let scales: [i8; 16] = std::array::from_fn(|i| (i as i8) - 6);
+        let weight = make_q4k_block(&ql, &qh, &scales, 0.4, 0.05);
+        let input: Vec<f32> = (0..256).map(|i| ((i as i32 - 128) as f32) * 0.015).collect();
+        let q8k = block_q8k(&input);
+
+        let mut decoded = vec![0.0f32; 256];
+        dequantize_row_q4_k(&weight, &mut decoded);
+        let truth: f32 = decoded.iter().zip(&input).map(|(w, x)| w * x).sum();
+        let scalar = vec_dot_q4k_q8k_scalar(&weight, &q8k);
+        let dispatched = vec_dot_q4k_q8k(&weight, &q8k);
+        for (name, dot) in [("scalar", scalar), ("dispatched", dispatched)] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.02,
+                "{name} vec_dot vs dequantize truth: dot={dot} truth={truth} rel={rel}"
+            );
+        }
+
+        // Production input quantizer (ggml signed Q8_K scale) -- see the
+        // Q6_K test above for why the convention matters.
+        let production = quantize_row_q8_k(&input);
+        for (name, dot) in [
+            ("scalar", vec_dot_q4k_q8k_scalar(&weight, &production)),
+            ("dispatched", vec_dot_q4k_q8k(&weight, &production)),
+        ] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.05,
+                "{name} vec_dot vs dequantize truth (production Q8_K): \
+                 dot={dot} truth={truth} rel={rel}"
+            );
+        }
+    }
+
+    #[test]
     fn q3k_dequantize_zero_qs_yields_constant() {
         // All-zero qs + zero hmask + scale=1 + d=1:
         //   q_signed = 0 - 4 = -4 (hmask bit not set, all values negative)
