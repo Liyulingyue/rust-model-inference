@@ -3175,7 +3175,9 @@ mod avx2_parity {
         let qh: [u8; 64] = std::array::from_fn(|i| ((i * 11) % 4) as u8);
         let scales: [i8; 16] = std::array::from_fn(|i| (i as i8) - 6);
         let weight = make_q4k_block(&ql, &qh, &scales, 0.4, 0.05);
-        let input: Vec<f32> = (0..256).map(|i| ((i as i32 - 128) as f32) * 0.015).collect();
+        let input: Vec<f32> = (0..256)
+            .map(|i| ((i as i32 - 128) as f32) * 0.015)
+            .collect();
         let q8k = block_q8k(&input);
 
         let mut decoded = vec![0.0f32; 256];
