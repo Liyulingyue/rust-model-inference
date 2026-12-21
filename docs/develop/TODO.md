@@ -75,7 +75,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       「稀疏布局 ⇒ 空间按全量专家算」（现在的 `bounded` 指的是调用方给的 `capacities`
       上限，不是「只放选中的」）。详见 TODO-111。
 - [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
-      2026-12-11 实测（aarch64 20 核，NVIDIA GB10 统一内存，91.3 GB 单一 heap）：
+      2026-12-11 实测（aarch64 20 核，Nvidia 机器的统一内存，91.3 GB 单一 heap）：
       设备路由专家让 MoE 段 30.1 → **22.9 ms/token**（−24%），但设备每 token 读
       1.09 GB 专家权重**把 host 的权重挤出缓存**，host 的注意力慢 4.9 ms、
       hyper-connection 慢 4.1 ms → 端到端持平或更慢。设备注意力档 70.4 ms/token
@@ -345,18 +345,61 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       lane 的活太多 + 每个 SM 只有 2 个 warp 藏不住延迟** ✓：workgroup 从 64 lane 改成
       **128 lane** ✓（一个 lane 一行状态 ✓）→ scan **189 → 126 µs** ✓，decode
       **53.9 → 51.7 ms/token（+4.02% ✓）** ✓，数值逐位不变 ✓（夹具 17/17 ✓、门禁 8/8 ✓）。
-      剩下的 126 µs 里，状态读写的**非合并访问**（lane L 读第 L 行 ✓）可能还占一块 ✓；
-      (2) **三次跨 arena 的拷贝 97 µs/层** ✓（26.5 + 45.6 + 25.2 ✓）—— 每次只搬
-      8–32 KB ✓，贵的是 **transfer 的延迟** ✓ → 换成 compute dispatch 的拷贝 ✓，或者
-      让三个 runtime 共用一个 arena ✓；
+      **剩下的 126 µs 也已做 ✓（2026-12-21）**：状态读写的**非合并访问** ✓ —— 一个
+      lane 拥有一行 ✓，行主序下 warp 读同一列要落在 32 条不同的 cache line 上 ✓，每条
+      只用 4 B ✓，而 lane 自己的私有数组（512 B/lane ✓）把那些 line 挤出去 ✓ → 状态被
+      **取 8 遍** ✓。改成**列主序**（`state[column * head_dim + row]` ✓，只改地址 ✓，
+      数值逐位不变 ✓）：scan **126 → 94–96 µs** ✓，decode **54.0 → 51.1 ms/token
+      （+5.34% ✓，4 轮顺序平衡 ✓）** ✓，夹具 18/18 ✓、门禁 8/8 ✓；
+      (2) ~~**三次跨 arena 的拷贝 97 µs/层**~~ —— **已做 ✓（2026-12-21）**。
+      **更正**：~~贵的是 **transfer 的延迟** ✓~~ —— **不是 ✓**：8 KB 的拷贝本身只要
+      ~12 µs ✓，贵的是**拷贝前后那两条 barrier 的过度同步** ✓：拷贝前那条等到了
+      **HOST stage** ✓（让驱动去刷 host 的脏页 ✓，~13 µs ✓），拷贝后那条声明了
+      **HOST_READ** ✓（让驱动去失效 host 缓存 ✓，~13 µs ✓）。两条都不需要 ✓：host 的
+      写在**提交时就可见** ✓（arena 是 coherent ✓），拷贝出来的区域**没有 host 从
+      设备读** ✓（下一段是 shader 读 ✓）。改成只等 compute stage、且不声明 HOST_READ
+      的拷贝变体 ✓（既有拷贝不动 ✓，staged read 仍要 host 的边 ✓）：三次拷贝
+      **97 → 42 µs/层** ✓，decode **51.0 → 50.6 ms/token（+0.69% ✓，6 轮顺序平衡 ✓）**
+      ✓。**附带结论**：换成 **compute dispatch 的拷贝**（新 shader ✓ + 描述符池 ✓）
+      实测**效果一样** ✓（97 → 40 µs ✓）但**多花 300 行** ✓ → 不做 ✓；
       (3) **router 的 52 µs** ✓（只读 0.5 MB ✓）—— 它的形状（2048→256 ✓）三种布局都是
       ~62 GB/s ✓（夹具 ✓）→ **换布局没用** ✓，贵的是 dispatch 的延迟 ✓（网格只有 128 个
       workgroup ✓）→ 要么把量化和投影合成一个 kernel ✓，要么让它和专家的投影合流 ✓；
+      **更正（2026-12-21）**：上面「换布局没用」的理由不完整 ✓ —— router 的权重在上传时
+      已经**转置成 `[n_in][n_out]`** ✓（`ensure_weight_in_layout` ✓，F32 + Prepared ✓），
+      固定一列的 2048 个元素**跨 1 KB** ✓ → **8 扇区放大** ✓。但**在不改变归约顺序的
+      前提下修不掉** ✓：现在的顺序是「32 个 lane 各持一组 k ✓ + 树形归约 ✓」✓，而
+      同一列的 k 必须**分散在不同 lane** ✓ → 读必然跨步 ✓；改顺序就会动路由 ✓ → 不做 ✓；
       (4) **mixer 的 253 µs** ✓ —— 9 个**串行**的 dispatch ✓（norms → 量化 → 低秩 →
       SiLU → 门 → 逐元素 ✓），每个 4–30 µs ✓；融合**并行**的那几个（四个 norm ✓）没用 ✓，
       要缩的是**依赖链的长度** ✓（低秩投影 8192→256 换 flat 布局反而更慢 ✓，门投影
       256→8192 换 flat 只快 1.3× ✓，不值得 ✓）。
-      **验收**：decode 每 token 进 50 ms 档。
+      **验收**：decode 每 token 进 50 ms 档（现在是 **50.6 ms** ✓）。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
+
+- [ ] **设备每 token 有 ~22 ms 在空转（占 40%）：这比任何单个 kernel 都大** —
+      2026-12-21（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
+      **背景**：每 token 的墙钟 ~55 ms ✓，而**设备自己**（GPU 时间戳 ✓）只忙 ~33 ms ✓
+      （30 个递归层 × 880 µs ✓ + 11 个稠密层 × 610 µs ✓）→ **~22 ms 在空转 ✓**。
+      host 侧的时间线（提交时刻 + fence 返回时刻 ✓，与 GPU 时间戳对齐 ✓）给出每个
+      递归层 **276 µs** 的空转 ✓：
+      - **record 73 µs** —— CPU 录 ~40 个 dispatch ✓，设备此时无事可做 ✓；
+      - **host 的 shared expert 73 µs** —— CPU 算 shared expert 的 3 个投影 ✓；
+      - **fence 唤醒 ~130 µs** —— 从提交返回到 fence 返回 ✓。
+      **为什么重要**：它**比最大的单个 kernel 还大** ✓（scan 94 µs ✓、qkv 88 µs ✓、
+      router 55 µs ✓ 都是它的零头 ✓），而且**不会随设备变快而变小** ✓ —— 再抠 kernel
+      只能拿到它的零头 ✓。
+      **待做**（都需要评估，按可行性排序 ✓）：
+      (1) **host 的 shared expert 上设备** —— 但要与 host **逐位相同** ✓，否则 MoE 的
+      路由会换 ✓、稀疏注意力的选块会换 ✓（门禁 5/8 不过 ✓）→ 见上面那条 ✓；
+      (2) **两个 command buffer 交替**：把下一层的**录制**与当前层的**执行**重叠 ✓
+      （省掉 record 的 73 µs/层 ✓ ≈ 3.8 ms/token ✓）。**前提**：host 写的残差必须在
+      下一层执行**之前**写进去 ✓，而残差 = MoE 输出 + shared expert ✓ → 所以 (2) 也
+      依赖 (1) ✓，或者依赖「残差留在设备上 ✓」（也就是 (1) ✓）；
+      (3) **fence 的唤醒延迟** —— **已排除 ✓**：自旋轮询 `get_fence_status` 实测**慢
+      56%** ✓（1.65 s → 2.57 s ✓，4 轮顺序平衡 ✓）：阻塞等待把核心让出去 ✓，自旋把
+      16 线程要用的 CPU 抢了 ✓。
+      **验收**：decode 每 token 进 45 ms 档 ✓；设备忙时占墙钟 > 80% ✓（GPU 时间戳量 ✓）。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
@@ -753,7 +796,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       整模 logits 的 0.02 CPU/GPU 门槛仍失败；此 MiniCPM 权重尚未验证 GPU。
       见 [Holo4 验证](../../tools/oracle/holo4/README.md)。
 - [~] **decode 每个投影一次 pool dispatch：机制已就位且逐位一致，收益已复测 ——
-      4–8%，不是记着的 1.66×** — 2026-12-14 aarch64 复测（20 核 GB10 统一内存）：
+      4–8%，不是记着的 1.66×** — 2026-12-14 aarch64 复测（20 核 Nvidia 机器的统一内存）：
       **一次 dispatch 的固定代价是 0.82 µs（8 线程），不是条目记着的 26 µs**（差 32 倍）。
       那个 26 µs 是**减出来的**（「44 ms − 23 ms 纯计算下界」），而那个 23 ms 用的是
       ~102 GB/s 的带宽**估计**；同一天的 oracle README 记的**实测**是 53 GB/s
@@ -852,7 +895,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**（CI 那档 Vulkan job 是
       **点名式**地跑 ignored 测试，点了 37 条，**没有它**；"Full unit suite" 不带
       `--ignored`；aarch64 档只跑 aarch64-only 模块）⇒ **改过的路径在 CI 里没有回归网**。
-      **实测**：该测试在**真 GPU**（NVIDIA GB10）上通过 ✓；**Lavapipe 上未验**。
+      **实测**：该测试在**真 GPU**（Nvidia 机器）上通过 ✓；**Lavapipe 上未验**。
       **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
       `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
       详见 TODO-124。
@@ -3175,7 +3218,7 @@ gate、再 SwiGLU、再全部 down），专家的折叠顺序与五个 trace che
 16 线程 **12 µs**。所以这条改动的收益是**分档**的：本机 8 线程约 **0.8%**、
 本机 16 线程约 **18%**。**aarch64 那一档已复测，见下一节。**
 
-#### 2026-12-14 aarch64 复测（共享内存的 aarch64 NVIDIA GB10 那台，TODO-038/039 记的那台机器；驱动 580.173.02）
+#### 2026-12-14 aarch64 复测（共享内存的 aarch64 Nvidia 机器那台，TODO-038/039 记的那台机器；驱动 580.173.02）
 
 复测清单的三项都做了。**结论与记录里的预期不同：aarch64 的 dispatch 代价不是 26 µs，
 是 0.82 µs —— 差 32 倍。于是 1.66× 的预期变成 1.04×。**
@@ -4644,7 +4687,7 @@ CLI/HTTP 结果；没有“只有 attention 测过”的空白。
 Vulkan 设备（TODO-069 最后一条「设备路径的 DSpark 仍不可用」已更正为已实现），
 但**只有 Qwen3.5-2B Q8_0 + 其 DSpark sidecar 一档的实测**。
 
-**已知的数**（本机 aarch64 / NVIDIA GB10，同机对照，prompt `The capital of France is`）：
+**已知的数**（本机 aarch64 / Nvidia 机器，同机对照，prompt `The capital of France is`）：
 
 | | 设备 | CPU | 比值 |
 |---|---|---|---|
@@ -4724,7 +4767,7 @@ dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
 | 两个 connector | `SpeechConnector`（线性投影 + 标准化） | 可能能复用 `weight_only_matmul` 一类的通用 kernel，要逐个看 |
 | Qwen2 decoder | 自回归逐 chunk 解码 | **不能**：设备路径的资格检查 `src/vulkan/qwen3.rs:20` 的 `check_eligibility` 放行的是 `qwen3` / `qwen3vl` / `qwen3vlmoe`，**`qwen2` 不在列**（那里有 `unsupported_architecture_stays_on_cpu` 这个测试守着）。而且 VibeVoice 的 decoder 不是 `Qwen3Model`，是 `src/models/vibevoice_asr/llm.rs` 里自己的 `VibeVoiceAsrLlm`（只复用了 `Qwen3Config` 解析配置）；两者都带 Q/K/V bias，差别在输出头：7B 的 `lm_head` 与输入 embedding **不绑**，而 1.5B 是 `tie_word_embeddings = true` |
 
-**代价多大，先看时间都花在哪。** 2026-12-11 的真权重实测（aarch64 + GB10）：
+**代价多大，先看时间都花在哪。** 2026-12-11 的真权重实测（aarch64 + Nvidia 机器）：
 流式 7B 的 RTF 15.8、流式 1.5B 14.7、离线 7B 13.1 —— 也就是比实时慢十几倍。
 分段看：编码器每个 window 跑一次（整段音频只跑一遍），**decoder 是逐 chunk
 自回归的**，每 chunk 要解码到 EOS 或上限。所以**大头在 decoder，不在编码器**；
@@ -5448,7 +5491,7 @@ dispatch 抽到 `Qwen3Ops::record_cached_attention`。
 ⇒ **#405 改过的 Aion 设备路径，在 CI 里是裸奔的。**（这是既有缺口 —— 这条测试以前也
 不跑 —— 但 #405 恰好重写了它覆盖的代码，缺口现在更值钱。）
 
-**实测**：该测试在**真 GPU**（NVIDIA GB10）上**通过** ✓（rows ∈ {5,1,4,5,3,5,5}、
+**实测**：该测试在**真 GPU**（Nvidia 机器）上**通过** ✓（rows ∈ {5,1,4,5,3,5,5}、
 F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / dim 128）；
 **Lavapipe 上未验**。
 

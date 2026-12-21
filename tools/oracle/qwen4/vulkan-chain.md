@@ -85,7 +85,7 @@ layer tail: 折回注意力的输出 → mix 出专家的 block input →
 ## 真模型实测
 
 Qwen4-35B-A3B（ModelScope `unsloth` 的 Q8_0，两个分片 59,993,231,392 B），aarch64 +
-NVIDIA GB10 统一内存，16 线程，18 token 提示 + 32 token greedy。
+Nvidia 机器的统一内存，16 线程，18 token 提示 + 32 token greedy。
 
 | 指标 | CPU | 设备链 | 差 |
 | --- | ---: | ---: | ---: |
@@ -114,10 +114,19 @@ host 只剩 10 层稠密注意力的稀疏部分），但**端到端仍比 CPU �
 3. **设备的读取仍在「空转」区间**：host 只在 10 层稠密注意力上做事，其余 30 层 host 全闲，
    设备与 host 仍然交替。
 
+> **更正（2026-12-21）**：上面那句「**端到端仍比 CPU 慢 15%**」已经不成立 ✓ ——
+> 设备链现在**比 CPU 快**：decode 1.682 s vs 2.392 s（**+29.7%** ✓）、每 token
+> 74.8 → 52.6 ms ✓、吞吐 13.4 → 19.0 t/s ✓、端到端 6.052 → 5.056 s（**+16.4%** ✓），
+> prefill +7.1% ✓。三处账的现状：**提交数 82 → 52** ✓（递归层合成一次提交 ✓，
+> 11 个稠密层仍是 head + tail 两次 ✓）；设备侧不再是主要的短板 ✓，**host 每层
+> ~275 µs 的开销**（record 73 + shared expert 73 + fence 唤醒 130 ✓）乘以 41 层
+> ≈ **11 ms/token** ✓ 成了最大的那一项 ✓（见下面「判决实验：设备每层空转的 ~11 ms
+> 去哪了」✓）。
+
 ### 判决实验：合并提交不是瓶颈，布局才是
 
 递归层在 head 与 tail 之间 host 什么都不做，所以这两段可以进同一条 command buffer。
-实测（每层，aarch64 + GB10，16 线程）：
+实测（每层，aarch64 + Nvidia 机器，16 线程）：
 
 | | 每层设备时间 | 提交数 |
 | --- | ---: | ---: |
@@ -172,12 +181,12 @@ block 布局里 → 下一步是布局，不是提交结构，也不是共享专
 | 段 | µs | 说明 |
 | --- | ---: | --- |
 | **chain.experts** | **273** | router 81 + route 27 + gate_up 107 + silu 6 + down 51 |
-| gdn.scan | 126 | 状态扫描：只动 64 KB 的状态 ✓（workgroup 改成 128 lane ✓ 之后 ✓，原来 189 ✓） |
+| gdn.scan | **94** | 状态扫描 ✓（128 lane ✓ 之后 126 ✓，**列主序**之后 94 ✓，原来 189 ✓） |
 | gdn.qkv | 96 | 18.4 MB ✓ |
 | gdn.gate / gdn.out | 51 / 55 | 各 8.4 MB ✓ |
 | 两个 mixer | 253 | norms 50 + 低秩 74 + 门 54 + 逐元素 16 |
 | gdn.quant / beta / alpha / conv | 29 / 14 / 12 / 21 | |
-| **chain.copy ×3** | **97** | 三次跨 arena 的拷贝 ✓，每次只搬 8–32 KB ✓ |
+| **chain.copy ×3** | **42** | 三次跨 arena 的拷贝 ✓（97 ✓ 之后 ✓，每次只搬 8–32 KB ✓） |
 | chain.combine ×2 | 13 | |
 
 **多发一遍并行的 dispatch 是免费的** ✓（实测：把 mixer 的四个 norm 多发一遍 ✓，层时间
@@ -187,6 +196,13 @@ block 布局里 → 下一步是布局，不是提交结构，也不是共享专
 18 MB 的 qkv 还慢一倍 ✓。原因是它**每个 lane 的活多** ✓、而 workgroup 只有两个 warp
 藏不住访存延迟 ✓（一个 workgroup 落在一个 SM 上 ✓）→ 改成 128 lane ✓（一个 lane 一行
 ✓）后 189 → 126 µs ✓，decode 快 4.02% ✓。
+
+**剩下的 126 µs 里有一半是访存模式** ✓：一个 lane 拥有一行状态 ✓，行主序下 warp 读
+同一列要落在 32 条不同的 cache line 上 ✓，每条只用 4 B ✓，而 lane 自己的私有数组
+（512 B/lane ✓）把那些 line 挤出去 ✓ → 状态被**取 8 遍** ✓。改成**列主序** ✓
+（`state[column * head_dim + row]` ✓，只改地址 ✓，数值逐位不变 ✓）：**126 → 94 µs** ✓，
+decode **54.0 → 51.1 ms/token（+5.34% ✓，4 轮顺序平衡 ✓）** ✓，夹具 18/18 ✓、
+门禁 8/8 ✓。
 
 ### 设备的账：每 token 2.49 GB，只跑出 35 GB/s
 
@@ -222,7 +238,7 @@ GPU-TRACE 说这不是唤醒：`queue_submit` 只有 15 µs，`wait_for_fences`�
 | flat（`q8_layout`） | 一 warp 一行 | **变序** | 专家在用，稠密投影新接 |
 
 三种布局在同一份权重、同一份激活、同一个量化 kernel 上量（`qwen4_dense_layouts_on_the_model_shapes`，
-GB10，16 线程，rows=1）：
+Nvidia 机器，16 线程，rows=1）：
 
 | 形状 | 用在哪 | native | transposed | **flat** | flat 的优势 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -434,6 +450,52 @@ mixer ~0.37 GB ≈ 2.6 GB。按设备能跑的 150 GB/s 算，地板在 ~17 ms/t
 > attention 3.6 ms (8%)**（other 里现在含设备上的词表投影 2.7–3.4 ms ✓，head 段归零 ✓
 > —— 投影走 `try_forward` 提前返回，不再计入 head 段），forward wall 57.5 ms，
 > **decode 每 token 54.6 ms** ✓。
+
+### 判决实验：设备每层空转的 ~11 ms 去哪了
+
+**测法**：host 侧在提交前后各记一个时刻（`Instant`），与 GPU 时间戳（设备自己的钟）
+对齐。递归层（41 层里的 30 层）一次提交：**墙钟 ~1070 µs，设备忙 ~800 µs**，差的
+**~275 µs** 就是 host 在设备空转时做的事。按提交的时刻排出来，每层的时间线是：
+
+```
+record 73 µs │ 提交 → fence（设备忙 800 + 唤醒 ~130 µs）│ host 的 shared expert 73 µs │ …
+```
+
+- **record 73 µs**：CPU 录 ~40 个 dispatch，设备此时无事可做。拆开看是
+  `combine 11 + mix1 18 + copy1 2 + gdn 9 + copy2 0 + combine2 0 + mix2 6 + copy3 0 +
+  moe 8` µs —— 两个 mixer 的 `record_mix`（18 + 6 µs）是大头。
+- **host 的 shared expert 73 µs**：CPU 算 shared expert 的 3 个投影。
+- **fence 唤醒 ~130 µs**：从 `queue_submit` 返回到 `wait_for_fences` 返回，减去设备
+  自己的忙时。
+
+**所以设备的忙时就在关键路径上**：每层的墙钟 = 设备忙时 + ~275 µs 的 host 开销，
+设备省下的每一 µs 都是墙钟上的一 µs（转置状态那次的对照：设备忙时 886 → 799 µs/层
+✓，墙钟 1154 → 1080 µs/层 ✓，几乎 1:1 ✓；拷贝那次：799 → 783 ✓，墙钟 1080 → 1062 ✓）。
+一个 token 有 52 次提交（30 个递归层各 1 次 + 11 个稠密层各 2 次），host 那 ~275 µs
+就是 **~11 ms/token（占墙钟 20%）** ✓。
+
+#### 排除掉的两个实验（别重做）
+
+- **自旋轮询 fence 慢 56%**（1.65 s → 2.57 s，4 轮顺序平衡）。`wait_for_fences` 是
+  阻塞等待，让出核心；`get_fence_status` 自旋把 16 线程要用的 CPU 抢了。**唤醒延迟
+  不是空洞的主因**。
+- **去掉 host 的 shared expert 反而「慢 26%」——这个实验无效**：没有 shared expert，
+  输出是垃圾文本，可能提前 EOS，decode 自然变短。**任何用「输出变短」解释变快的
+  实验都不成立**（同理，「host 侧更少工作 = 更快」也不能只看时间）。
+
+#### 三次拷贝的 97 µs：贵的是 barrier，不是拷贝
+
+先量了 **compute dispatch 的拷贝**（新 shader + 描述符池 + 两个 buffer 的绑定）：
+拷贝 **97 → 40 µs**，**和「只等 compute stage、且不声明 HOST_READ」的拷贝变体一样
+快**，但多花 300 行 → 不做。
+
+根因是两条 barrier 过度同步：
+- 拷贝前那条等到了 **HOST stage** → 驱动去刷 host 的脏页（~13 µs）；
+- 拷贝后那条声明了 **HOST_READ** → 驱动去失效 host 缓存（~13 µs）。
+
+两条都不需要：host 的写在**提交时就可见**（arena 是 coherent），拷贝出来的区域
+**没有 host 从设备读**（下一段是 shader 读）。改完之后：三次拷贝 **97 → 42 µs/层**，
+设备忙时 800 → 790 µs/层，decode **51.0 → 50.6 ms/token**（6 轮顺序平衡，+0.69%）。
 
 ### 判决实验：设备链下，host 的递归状态快照是纯浪费 —— decode 快 24%
 
