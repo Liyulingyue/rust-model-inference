@@ -91,3 +91,78 @@ pub(crate) fn apply_linear_rows(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tensor::{GGMLType, MetaValue, TensorInfo};
+
+    struct OneTensor {
+        info: TensorInfo,
+        bytes: Vec<u8>,
+    }
+
+    impl TensorSource for OneTensor {
+        fn metadata(&self, _key: &str) -> Option<&MetaValue> {
+            None
+        }
+
+        fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+            (name == "w").then_some(&self.info)
+        }
+
+        fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+            (name == "w").then_some(self.bytes.as_slice())
+        }
+    }
+
+    fn source(ty: GGMLType, bytes: Vec<u8>) -> OneTensor {
+        OneTensor {
+            info: TensorInfo {
+                name: "w".into(),
+                dims: vec![4, 2],
+                ggml_type: ty,
+                offset: 0,
+            },
+            bytes,
+        }
+    }
+
+    /// A format no kernel can hold is an error, not a panic.
+    ///
+    /// The loader this replaced built the weight straight from the bytes,
+    /// so a format the shared kernels cannot read reached
+    /// `QuantizedTensor::from_bytes`, which panics on it -- on the path
+    /// that reads a user's model file. The shared loader reports it.
+    ///
+    /// `Q8_1` is a valid GGML type (it is the activation format of some
+    /// quantizers) and no weight kernel holds it, so it is the case the
+    /// shared loader has to refuse.
+    #[test]
+    fn a_format_without_a_kernel_is_an_error_not_a_panic() {
+        let error = match load_weight(&source(GGMLType::Q8_1, vec![0; 8]), "w", 4, 2) {
+            Err(error) => error,
+            Ok(_) => panic!("a format without a kernel was accepted"),
+        };
+        assert!(
+            error.contains("no weight kernel"),
+            "unexpected error: {error}",
+        );
+    }
+
+    /// A byte length that does not match the declared shape is an error.
+    ///
+    /// The copy this replaced never checked it: it handed the bytes to the
+    /// kernel as they were, so a truncated tensor was read past its end.
+    #[test]
+    fn a_short_tensor_is_an_error() {
+        let error = match load_weight(&source(GGMLType::F32, vec![0; 8]), "w", 4, 2) {
+            Err(error) => error,
+            Ok(_) => panic!("a short tensor was accepted"),
+        };
+        assert!(
+            error.contains("byte length") || error.contains("data length"),
+            "unexpected error: {error}",
+        );
+    }
+}
