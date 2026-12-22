@@ -2957,9 +2957,9 @@ impl BatchedLinearRuntime {
             self.ops.write_f32(self.layout.input, input)?;
         }
         #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
+        let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
+        let mut commands = TokenCommands::begin(context)?;
         if !host_writes_early {
             self.ops.write_f32(self.layout.input, input)?;
         }
@@ -3000,7 +3000,7 @@ impl BatchedLinearRuntime {
             )?;
         }
         // The host reads the output out of the mapping right after the wait.
-        unsafe { self.ops.context.host_read_barrier(commands.command) };
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output[..count].copy_from_slice(self.ops.read_f32(self.layout.output, count)?);
         Ok(())
@@ -3091,9 +3091,9 @@ impl BatchedLinearRuntime {
         }
         let context = self.ops.context;
         #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
+        let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
+        let mut commands = TokenCommands::begin(context)?;
         if !host_writes_early {
             self.ops.write_f32(self.layout.input, input)?;
         }
@@ -3136,7 +3136,7 @@ impl BatchedLinearRuntime {
             )?;
         }
         // The host reads the outputs out of the mapping right after the wait.
-        unsafe { self.ops.context.host_read_barrier(commands.command) };
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         for (slot, output) in outputs.iter_mut().enumerate() {
             let count = output.len();
@@ -3457,7 +3457,7 @@ impl Conv3dRuntime {
             spatial.div_ceil(32),
             &self.ops.context.limits,
         )?;
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         self.ops.write_f32(ir, input)?;
         self.ops.write_f32(wr, weight)?;
         if let Some(bias) = bias {
@@ -3473,7 +3473,7 @@ impl Conv3dRuntime {
             dispatch,
         );
         // The host reads the output out of the mapping right after the wait.
-        unsafe { self.ops.context.host_read_barrier(commands.command) };
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(or, output.len())?);
         Ok(())
@@ -5024,6 +5024,19 @@ mod video_gpu_tests {
     }
 }
 
+impl<'a> TokenCommands<'a> {
+    /// The host reads what this submission writes, out of the mapping.
+    ///
+    /// The fence orders the execution, but the device's writes have to
+    /// reach the host before it reads them: a write that is still in the
+    /// device's cache leaves the host with the contents the previous
+    /// submission left in that range. This records the edge that says the
+    /// writes arrive.
+    pub(crate) fn host_reads_arena(&mut self) {
+        unsafe { self.context.host_read_barrier(self.command) };
+    }
+}
+
 impl AttentionRuntime {
     pub(crate) fn new(
         context: &'static VulkanContext,
@@ -5182,7 +5195,7 @@ impl AttentionRuntime {
             self.ops.write_f32(self.k, k)?;
             self.ops.write_f32(self.v, v)?;
         }
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         self.ops.record_online_attention_banded(
             &commands,
             self.q,
@@ -5199,7 +5212,7 @@ impl AttentionRuntime {
         )?;
         // The host reads the output out of the mapping right after the wait,
         // so the device's writes have to have reached the host by then.
-        unsafe { self.ops.context.host_read_barrier(commands.command) };
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
@@ -5492,7 +5505,7 @@ impl Conv2dRuntime {
         push[16] = as_u32(kernel, "convolution kernel")?;
         push[21] = as_u32(spatial, "convolution pixels")?;
         // Recover any incomplete dispatch before overwriting mapped host memory.
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         let key = (weights.as_ptr() as usize, weights.len());
         let bindings = if let Some((_, bindings)) = self.weights.get(&key) {
             *bindings
@@ -5527,7 +5540,7 @@ impl Conv2dRuntime {
         self.ops
             .record_linear_dispatch(&commands, F16_MATMUL_TILED, bindings, &push, dispatch);
         // The host reads the output out of the mapping right after the wait.
-        unsafe { self.ops.context.host_read_barrier(commands.command) };
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
@@ -6387,7 +6400,7 @@ impl<'a> Qwen3Ops<'a> {
         let Some(staging) = self.staging else {
             // The fence orders execution, but shader writes must also become
             // visible to the host before it reads the mapped logits.
-            unsafe { self.context.host_read_barrier(commands.command) };
+            commands.host_reads_arena();
             self.context.submit_commands(&mut commands.guard)?;
             output.copy_from_slice(self.read_f32(region, output.len())?);
             return Ok(());

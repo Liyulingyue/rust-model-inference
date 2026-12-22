@@ -6323,10 +6323,13 @@ oracle 是**逐位对拍** ⇒ **不可复现的路径过不了逐位对拍**。
 1. **把可复现性做成门**：塔的设备路径每次铺开前要连跑 N 次（同一输入）并要求**逐位相同**。
    现有的 `qwen35_vision_device_f16_difference` 只比「设备 vs CPU」一次，**比不出这种漂移**
    （设备侧两次结果不同这件事，只有「同输入跑两遍」才看得出来）。
-2. **扫一遍别的读回点**：这条 `SHADER_WRITE → HOST_READ` 的边只在
-   `submit_read_f32`、注意力、投影组、conv3d、F16 tiled matmul 上补了；仓库里还有别的
-   「提交完就把映射内存读回 host」的地方（`src/vulkan/qwen35.rs` 的常驻图、
-   `read_output` 等），**逐个确认有没有这条边** —— 这类问题在别的模型上会以同样的形状出现。
+2. **扫一遍别的读回点**（**进行中**）：这条 `SHADER_WRITE → HOST_READ` 的边已经补在
+   `submit_read_f32`、注意力、投影组、conv3d、F16 tiled matmul 上；**Qwen4 的设备路径也有
+   同一个坑**（它自己的注释写着「The caller has to put a barrier before anything that
+   reads what this projection writes」，但调用方没放）⇒ 注意力、词表投影、专家与合流的
+   6 处提交都补上了（`TokenCommands::host_reads_arena`）。**还没扫完**：
+   `src/vulkan/qwen35.rs` 的常驻图、`read_output` 这类由调用方决定读回时机的入口，
+   要逐个确认有没有这条边 —— 这类问题在别的模型上会以同样的形状出现。
 3. **这条结案之前不铺开**（两个开关保持默认关），并把「同一输入跑两遍」加进铺开前的检查表。
 
 **关联**：`src/models/qwen35/vision/mod.rs`（复现测试）、`src/vulkan/ops.rs`
