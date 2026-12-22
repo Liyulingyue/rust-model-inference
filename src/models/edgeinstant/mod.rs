@@ -12,6 +12,14 @@ use crate::core::tensor::{
 use crate::models::qwen35::{Qwen35Config, Qwen35Model};
 
 pub const ARCH: &str = "edgeinstant";
+pub(crate) const NATIVE_PROJECTOR_REQUIRED: &str =
+    "EdgeInstant projector requires the native EdgeInstant runtime";
+pub(crate) const RANKED_SAMPLING: crate::ops::generation_runtime::RankedSampling =
+    crate::ops::generation_runtime::RankedSampling {
+        top_k: Some(0),
+        top_p: Some(1.0),
+        seed: true,
+    };
 const REVISION: &str = "927510e582bdaf975425fb592f0262249a60af41";
 const WIDTH: usize = 2048;
 
@@ -117,6 +125,17 @@ pub(crate) fn thinker(source: &dyn TensorSource) -> Result<Qwen35Model<'_>, Stri
         }
     }
     Qwen35Model::load_trunk(source, c, false)
+}
+
+/// The format markers identify EdgeInstant components even when a projector
+/// also advertises the shared Qwen3-VL image layout.
+pub(crate) fn is_component(source: &dyn TensorSource) -> bool {
+    source.metadata("edgeinstant.revision").is_some()
+        || source
+            .metadata("clip.audio.projector_type")
+            .and_then(MetaValue::to_string_val)
+            .as_deref()
+            == Some(ARCH)
 }
 
 pub(crate) fn validate_projector(source: &dyn TensorSource) -> Result<(), String> {

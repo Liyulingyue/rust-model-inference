@@ -5060,4 +5060,253 @@ mod tests {
             }
         }
     }
+
+    /// Time the recurrent SSM dispatch on its own.
+    ///
+    /// The chunk timing only says how long a whole prefill chunk took; the
+    /// scan needs a number of its own, because a chunk is a mix of the
+    /// recurrent layers, the dense layers and the projections.
+    #[test]
+    #[ignore = "requires a Vulkan device and RMI_QWEN35_MODEL"]
+    fn qwen35_ssm_dispatch_timing() {
+        let path = std::env::var("RMI_QWEN35_MODEL").expect("RMI_QWEN35_MODEL must be set");
+        let source =
+            crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm)
+                .unwrap();
+        let model = super::Qwen35Model::from_source(source.as_ref()).unwrap();
+        let context = crate::vulkan::leaked_test_context();
+        let config = &model.config;
+        let layer_index = config
+            .is_recurrent
+            .iter()
+            .position(|is_recurrent| *is_recurrent)
+            .expect("the model has recurrent layers");
+        let value_heads = config.ssm_dt_rank;
+        let key_heads = config.ssm_n_group;
+        let head_dim = config.head_v_dim();
+        let layer_count = config.n_layer_impl();
+        println!(
+            "model: layers={layer_count} recurrent={} value_heads={value_heads} key_heads={key_heads} \
+             head_dim={head_dim}",
+            config.is_recurrent.iter().filter(|r| **r).count()
+        );
+        for rows in [1usize, 8, 64] {
+            let mut gpu = super::Qwen35VulkanSession::try_new_rows(&model, 256, rows, context)
+                .unwrap()
+                .unwrap();
+            let super::AttentionBindings::Recurrent(recurrent) = &gpu.layers[layer_index].attention
+            else {
+                panic!("layer {layer_index} is not recurrent");
+            };
+            let fill = |count: usize, seed: f32| -> Vec<f32> {
+                (0..count)
+                    .map(|index| ((index as f32 * seed) % 1.0) - 0.5)
+                    .collect()
+            };
+            gpu.ops
+                .write_f32(gpu.layout.q, &fill(rows * key_heads * head_dim, 0.017))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.k, &fill(rows * key_heads * head_dim, 0.031))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.v, &fill(rows * value_heads * head_dim, 0.023))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.z, &fill(rows * value_heads * head_dim, 0.041))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.beta, &fill(rows * value_heads, 0.011))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.alpha, &fill(rows * value_heads, 0.013))
+                .unwrap();
+            // One warm-up pass, then the timed ones.
+            let mut elapsed = Vec::new();
+            for _ in 0..3 {
+                let commands = super::TokenCommands::begin(context).unwrap();
+                gpu.ops
+                    .record_qwen35_recurrent_ssm_layout(
+                        &commands,
+                        recurrent.ssm,
+                        gpu.layout.q,
+                        gpu.layout.k,
+                        gpu.layout.v,
+                        gpu.layout.z,
+                        gpu.layout.beta,
+                        gpu.layout.alpha,
+                        gpu.layout.attn,
+                        gpu.layout.ssm_state,
+                        layer_index,
+                        layer_count,
+                        key_heads,
+                        value_heads,
+                        head_dim,
+                        config.norm_eps,
+                        rows,
+                        gpu.mhc.is_some(),
+                        false,
+                    )
+                    .unwrap();
+                let start = std::time::Instant::now();
+                commands.submit_and_wait().unwrap();
+                elapsed.push(start.elapsed().as_secs_f64());
+            }
+            let best = elapsed.iter().copied().fold(f64::INFINITY, f64::min);
+            println!(
+                "ssm dispatch rows={rows}: best={best:.4}s all={elapsed:?} per_row={:.1}us",
+                best / rows as f64 * 1e6
+            );
+        }
+    }
+
+    /// Time the parts of one layer.
+    ///
+    /// The chunk timing says a prefill chunk takes seconds; this says which
+    /// dispatch inside a layer is responsible.
+    #[test]
+    #[ignore = "requires a Vulkan device and RMI_QWEN35_MODEL"]
+    fn qwen35_layer_part_timing() {
+        let path = std::env::var("RMI_QWEN35_MODEL").expect("RMI_QWEN35_MODEL must be set");
+        let source =
+            crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm)
+                .unwrap();
+        let model = super::Qwen35Model::from_source(source.as_ref()).unwrap();
+        let context = crate::vulkan::leaked_test_context();
+        let config = &model.config;
+        let rows = 64;
+        let mut gpu = super::Qwen35VulkanSession::try_new_rows(&model, 256, rows, context)
+            .unwrap()
+            .unwrap();
+        let recurrent_index = config
+            .is_recurrent
+            .iter()
+            .position(|is_recurrent| *is_recurrent)
+            .expect("the model has recurrent layers");
+        let dense_index = config
+            .is_recurrent
+            .iter()
+            .position(|is_recurrent| !*is_recurrent)
+            .expect("the model has dense layers");
+        let projection = super::RecurrentProjection {
+            qkv: gpu.layout.raw_qkv,
+            z: gpu.layout.z,
+            beta: gpu.layout.beta,
+            alpha: gpu.layout.alpha,
+        };
+        let dense_raw_q = config.n_head * config.n_embd_head();
+        let dense_kv = config.n_head_kv * config.n_embd_head();
+        // Time a dispatch: the recording is CPU-side, the wait is the GPU.
+        let mut timed = |name: &str, record: &mut dyn FnMut(&super::TokenCommands<'_>)| {
+            let mut record_time = 0.0;
+            let mut gpu_time = 0.0;
+            for _ in 0..3 {
+                let commands = super::TokenCommands::begin(context).unwrap();
+                let start = std::time::Instant::now();
+                record(&commands);
+                record_time += start.elapsed().as_secs_f64();
+                let start = std::time::Instant::now();
+                commands.submit_and_wait().unwrap();
+                gpu_time += start.elapsed().as_secs_f64();
+            }
+            println!(
+                "{name}: record={:.4}s gpu={:.4}s",
+                record_time / 3.0,
+                gpu_time / 3.0
+            );
+        };
+        {
+            let super::AttentionBindings::Recurrent(recurrent) =
+                &gpu.layers[recurrent_index].attention
+            else {
+                panic!("layer {recurrent_index} is not recurrent");
+            };
+            let recurrent = *recurrent;
+            timed("recurrent projection", &mut |commands| {
+                gpu.record_recurrent_projection(
+                    commands,
+                    &recurrent,
+                    gpu.layout.normed,
+                    rows,
+                    projection,
+                )
+                .unwrap();
+            });
+            timed("recurrent conv+ssm", &mut |commands| {
+                gpu.record_recurrent_state_update(
+                    commands,
+                    recurrent_index,
+                    &recurrent,
+                    projection,
+                    rows,
+                )
+                .unwrap();
+            });
+        }
+        {
+            let super::AttentionBindings::Dense(dense) = &gpu.layers[dense_index].attention else {
+                panic!("layer {dense_index} is not dense");
+            };
+            let dense = *dense;
+            timed("dense qkv", &mut |commands| {
+                gpu.record_weight_group(
+                    commands,
+                    dense.qkv,
+                    gpu.layout.normed,
+                    [
+                        (gpu.layout.raw_qkv, dense_raw_q),
+                        (gpu.layout.raw_k, dense_kv),
+                        (gpu.layout.v, dense_kv),
+                    ],
+                    config.n_embd,
+                    rows,
+                )
+                .unwrap();
+            });
+            timed("dense attention", &mut |commands| {
+                gpu.record_gated_attention(commands, dense.prepare, 0, dense_index, 0, rows)
+                    .unwrap();
+            });
+            timed("dense output", &mut |commands| {
+                gpu.record_weights(
+                    commands,
+                    dense.output,
+                    gpu.layout.attn,
+                    &[(gpu.layout.projection, config.n_embd)],
+                    config.n_embd,
+                    rows,
+                )
+                .unwrap();
+            });
+            let super::FfnBindings::Dense { gate_up, down } = &gpu.layers[dense_index].ffn else {
+                panic!("layer {dense_index} is not dense");
+            };
+            let (gate_up, down) = (*gate_up, *down);
+            timed("dense ffn gate+up", &mut |commands| {
+                gpu.record_weight_group(
+                    commands,
+                    gate_up,
+                    gpu.layout.normed,
+                    [
+                        (gpu.layout.ffn_gate, config.n_ff),
+                        (gpu.layout.ffn_up, config.n_ff),
+                    ],
+                    config.n_embd,
+                    rows,
+                )
+                .unwrap();
+            });
+            timed("dense ffn down", &mut |commands| {
+                gpu.record_weights(
+                    commands,
+                    down,
+                    gpu.layout.ffn_up,
+                    &[(gpu.layout.down, config.n_embd)],
+                    config.n_ff,
+                    rows,
+                )
+                .unwrap();
+            });
+        }
+    }
 }

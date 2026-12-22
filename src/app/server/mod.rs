@@ -199,6 +199,16 @@ impl Backend {
         }
     }
 
+    /// EdgeInstant scores through its resident runtime even when it is
+    /// started without a projector. Other media runtimes use the same scorer
+    /// after startup has validated their components.
+    fn uses_media_jev_runtime(&self) -> bool {
+        matches!(self, Self::EdgeInstant(_))
+            || self
+                .text_backend()
+                .is_some_and(TextBackend::has_media_capabilities)
+    }
+
     fn edge_voice(&self) -> Option<&Arc<crate::models::edgeinstant::Voice>> {
         match self {
             Backend::EdgeInstant(backend) => backend.voice.as_ref(),
@@ -335,7 +345,11 @@ struct TextBackend {
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
     /// Immutable sampling capability read at startup without locking the runtime per request.
-    default_top_p: Option<f64>,
+    ///
+    /// The runtime is the only authority on which per-request sampling
+    /// overrides reach the sampler, so the HTTP server and the CLI derive
+    /// the same decision from this one value.
+    ranked_sampling: crate::ops::generation_runtime::RankedSampling,
     /// Input capabilities validated with the model's projectors at startup.
     media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
@@ -2410,11 +2424,15 @@ fn build_text_from_source(
     let ngram_requested = options.effective_ngram_draft() > 0;
     let runtime =
         crate::app::text::runtime::build_text_runtime_with_media(&arch, runtime_options, media);
-    let (runtime, context_length, default_top_p) = match runtime {
+    let (runtime, context_length, ranked_sampling) = match runtime {
         Ok(runtime) => {
             let context = runtime.context_length();
-            let default_top_p = runtime.default_top_p();
-            (Some(std::sync::Mutex::new(runtime)), context, default_top_p)
+            let ranked_sampling = runtime.ranked_sampling();
+            (
+                Some(std::sync::Mutex::new(runtime)),
+                context,
+                ranked_sampling,
+            )
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
@@ -2435,7 +2453,11 @@ fn build_text_from_source(
         }
         Err(error) => {
             log::info!("text runtime unavailable: {error}");
-            (None, 0, None)
+            (
+                None,
+                0,
+                crate::ops::generation_runtime::RankedSampling::NONE,
+            )
         }
     };
     // Built once: the `Options` and the compiled template below must always
@@ -2508,7 +2530,7 @@ fn build_text_from_source(
         prefill_batch_size,
         context_length,
         runtime,
-        default_top_p,
+        ranked_sampling,
         media,
         source,
         model_path: Some(model_path),
@@ -3133,7 +3155,7 @@ pub fn run_server() {
         ),
         Backend::AudioChat(backend) => {
             let router = router
-                .merge(api::routes())
+                .merge(api::routes(api::NO_TEXT_CONTEXT))
                 .route("/v1/audio/speech", post(speech_output::handle));
             if backend.realtime.is_some() {
                 router
@@ -3143,11 +3165,11 @@ pub fn run_server() {
                 router
             }
         }
-        Backend::WeVisOne(_) => router.merge(api::routes()).route(
+        Backend::WeVisOne(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
-        Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::UnlimitedOcr(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)),
         Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
@@ -3215,12 +3237,14 @@ pub fn run_server() {
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
-    if let Some(media) = state.model.text_backend().and_then(|text| text.media) {
-        if media.audio {
-            router = router.merge(api::audio_routes());
-        }
-        if media.video {
-            router = router.merge(api::video_routes());
+    if let Some(text) = state.model.text_backend() {
+        if let Some(media) = text.media {
+            if media.audio {
+                router = router.merge(api::audio_routes(text.context_length));
+            }
+            if media.video {
+                router = router.merge(api::video_routes(text.context_length));
+            }
         }
     }
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan

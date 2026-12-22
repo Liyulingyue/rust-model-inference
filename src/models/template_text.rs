@@ -16,11 +16,10 @@ pub(crate) fn for_arch(arch: &str) -> Option<&'static dyn TemplateText> {
         .find_map(|&(name, model)| (arch == name).then_some(model))
 }
 
-const MODELS: &[(&str, &dyn TemplateText)] = &[];
-
-pub(crate) fn supports_ranked_sampling(arch: &str) -> bool {
-    for_arch(arch).is_some_and(TemplateText::supports_ranked_sampling)
-}
+const MODELS: &[(&str, &dyn TemplateText)] = &[(
+    super::minicpm5_moe::ARCH,
+    &super::minicpm5_moe::TEMPLATE_TEXT,
+)];
 
 pub(crate) struct TextTurn<'a> {
     pub(crate) role: &'a str,
@@ -30,11 +29,6 @@ pub(crate) struct TextTurn<'a> {
 }
 
 pub(crate) trait TemplateText: Sync {
-    /// Opt in to per-request top-k, top-p and seed controls.
-    fn supports_ranked_sampling(&self) -> bool {
-        false
-    }
-
     fn load_template(
         &self,
         source: &dyn TensorSource,

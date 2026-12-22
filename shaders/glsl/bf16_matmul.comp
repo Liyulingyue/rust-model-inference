@@ -14,11 +14,22 @@ layout(push_constant) uniform PC {
     uint output0_word; uint rows0; uint output0_stride;
     uint output1_word; uint rows1; uint output1_stride;
     uint output2_word; uint rows2; uint output2_stride;
-    uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
+    uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride;
+    // The Q8 activation slots are dead for a float format: its activation
+    // is F32, so the quantized strides stay zero. The last one carries the
+    // flag that tells the kernel to round the activation to BF16 before the
+    // dot, the way the host's BF16 kernel does when the checkpoint asks for
+    // it. The products of a BF16 weight and a BF16 activation are exact in
+    // F32, so this is the only rounding the contract needs.
+    uint round_input;
+    uint token_rows;
     uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
 } pc;
 
 shared vec4 partial[64];
+// The compensation word of the same accumulation, for the activation modes
+// whose contract is the host's correctly rounded sum.
+shared vec4 partial_low[64];
 
 uint weight_word(uint slot, uint index) {
     if (slot == 0u) return w0.data[index];
@@ -37,6 +48,20 @@ float round_bf16(float value) {
     if ((bits & 0x7f800000u) == 0x7f800000u) return value;
     bits += 0x7fffu + ((bits >> 16u) & 1u);
     return uintBitsToFloat(bits & 0xffff0000u);
+}
+
+// Add one term to a compensated sum.
+//
+// The host's scalar contract accumulates the products in F64 and rounds once
+// at the end, so the device has to carry the sum in more than one F32 word
+// to round the same way. This is the compensation the serial path uses.
+//
+// The words are `precise`: the compensation only carries the sum when the
+// compiler keeps the operations as written.
+void compensated_add(precise inout float high, precise inout float low, float term) {
+    precise float next = high + term;
+    low += abs(high) >= abs(term) ? (high - next) + term : (term - next) + high;
+    high = next;
 }
 
 void main() {
@@ -74,6 +99,7 @@ void main() {
     }
 
     precise vec4 sum = vec4(0.0);
+    precise vec4 sum_low = vec4(0.0);
     uint index = 0u;
     if (pc.reduction_lanes != 0u) {
         // Match dot_bf16_f32's FMA streams and horizontal sum, before the tail.
@@ -83,37 +109,82 @@ void main() {
         row = row * (64u / pc.reduction_lanes) + invocation / pc.reduction_lanes;
         uint vector_end = pc.n_in / pc.reduction_lanes * pc.reduction_lanes;
         precise vec4 acc = vec4(0.0);
+        precise vec4 acc_low = vec4(0.0);
         if (row < rows) {
             uint row_base = expert_base + row * pc.elements_per_row;
             for (uint offset = lane; offset < vector_end; offset += pc.reduction_lanes) {
                 float input_value = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + offset]);
+                if (pc.round_input != 0u) input_value = round_bf16(input_value);
                 float weight = weight_bf16(slot, row_base + offset);
-                acc.x = fma(weight, input_value, acc.x);
+                if (pc.round_input != 0u) {
+                    // The host's contract for this activation mode is the
+                    // scalar one: the products are exact (a BF16 weight times
+                    // a BF16 activation) and the sum is the correctly rounded
+                    // one, which the host gets by accumulating in F64. A
+                    // compensated pair carries the same sum in two F32 words,
+                    // so the rounding matches.
+                    compensated_add(acc.x, acc_low.x, weight * input_value);
+                } else {
+                    acc.x = fma(weight, input_value, acc.x);
+                }
                 // Reuse each weight for four token rows, as in the CPU batch.
                 if (batch_rows == 4u) {
                     if (token_row + 1u < pc.token_rows) {
                         float value = uintBitsToFloat(arena.data[pc.input_word + (token_row + 1u) * pc.input_stride + offset]);
-                        acc.y = fma(weight, value, acc.y);
+                        if (pc.round_input != 0u) {
+                            value = round_bf16(value);
+                            compensated_add(acc.y, acc_low.y, weight * value);
+                        } else {
+                            acc.y = fma(weight, value, acc.y);
+                        }
                     }
                     if (token_row + 2u < pc.token_rows) {
                         float value = uintBitsToFloat(arena.data[pc.input_word + (token_row + 2u) * pc.input_stride + offset]);
-                        acc.z = fma(weight, value, acc.z);
+                        if (pc.round_input != 0u) {
+                            value = round_bf16(value);
+                            compensated_add(acc.z, acc_low.z, weight * value);
+                        } else {
+                            acc.z = fma(weight, value, acc.z);
+                        }
                     }
                     if (token_row + 3u < pc.token_rows) {
                         float value = uintBitsToFloat(arena.data[pc.input_word + (token_row + 3u) * pc.input_stride + offset]);
-                        acc.w = fma(weight, value, acc.w);
+                        if (pc.round_input != 0u) {
+                            value = round_bf16(value);
+                            compensated_add(acc.w, acc_low.w, weight * value);
+                        } else {
+                            acc.w = fma(weight, value, acc.w);
+                        }
                     }
                 }
             }
         }
         // Inactive rows still participate in the workgroup barrier.
         partial[invocation] = acc;
+        partial_low[invocation] = acc_low;
         barrier();
         if (lane != 0u || row >= rows) return;
-        sum = pc.reduction_lanes == 8u
-            ? ((partial[invocation] + partial[invocation + 4u]) + (partial[invocation + 1u] + partial[invocation + 5u]))
-                + ((partial[invocation + 2u] + partial[invocation + 6u]) + (partial[invocation + 3u] + partial[invocation + 7u]))
-            : (partial[invocation] + partial[invocation + 1u]) + (partial[invocation + 2u] + partial[invocation + 3u]);
+        if (pc.round_input != 0u) {
+            // Combine the lanes' compensated sums. Each lane carried its own
+            // columns, so the pair sums the same products the host summed,
+            // in a different order; the compensation is what keeps the
+            // rounding the host's.
+            for (uint batch = 0u; batch < batch_rows; batch++) {
+                precise float high = 0.0;
+                precise float low = 0.0;
+                for (uint other = 0u; other < pc.reduction_lanes; other++) {
+                    compensated_add(high, low, partial[invocation + other][batch]);
+                    compensated_add(high, low, partial_low[invocation + other][batch]);
+                }
+                sum[batch] = high;
+                sum_low[batch] = low;
+            }
+        } else {
+            sum = pc.reduction_lanes == 8u
+                ? ((partial[invocation] + partial[invocation + 4u]) + (partial[invocation + 1u] + partial[invocation + 5u]))
+                    + ((partial[invocation + 2u] + partial[invocation + 6u]) + (partial[invocation + 3u] + partial[invocation + 7u]))
+                : (partial[invocation] + partial[invocation + 1u]) + (partial[invocation + 2u] + partial[invocation + 3u]);
+        }
         index = vector_end;
     } else if (gl_LocalInvocationID.x != 0u || row >= rows) {
         return;
@@ -124,12 +195,21 @@ void main() {
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
     uint row_base = expert_base + row * pc.elements_per_row;
     for (uint batch = 0u; batch < batch_rows && token_row + batch < pc.token_rows; batch++) {
-        precise float value = sum[batch];
+        precise float high = sum[batch];
+        precise float low = sum_low[batch];
         for (uint tail = index; tail < pc.n_in; tail++) {
             float input_value = uintBitsToFloat(arena.data[pc.input_word + (token_row + batch) * pc.input_stride + tail]);
+            if (pc.round_input != 0u) input_value = round_bf16(input_value);
             precise float term = weight_bf16(slot, row_base + tail) * input_value;
-            value += term;
+            if (pc.round_input != 0u) {
+                compensated_add(high, low, term);
+            } else {
+                high += term;
+            }
         }
+        // The plain path has no compensation word, so it keeps the sign of a
+        // zero sum; the compensated path adds the two words together.
+        precise float value = pc.round_input != 0u ? (high + low) : high;
         arena.data[output_word + (token_row + batch) * output_stride + row] = floatBitsToUint(value);
     }
 }

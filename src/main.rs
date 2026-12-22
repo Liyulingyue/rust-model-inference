@@ -1827,6 +1827,7 @@ fn main() {
             prefill_batch_size,
             options.effective_repetition_penalty(),
             &jinja_options,
+            options.thinking,
         ));
     }
 }

@@ -4,6 +4,9 @@ pub mod image_input;
 mod ocr;
 pub mod protocol;
 mod stop;
+#[cfg(test)]
+#[path = "api/template_text_tests.rs"]
+mod template_text_tests;
 mod think;
 pub mod tools;
 
@@ -138,7 +141,9 @@ impl ResponsesStore {
 
 use super::{AppState, Backend, TextBackend};
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
-use crate::ops::generation_runtime::{Flow, GenerationRequest, SamplingParams, TokenSink};
+use crate::ops::generation_runtime::{
+    Flow, GenerationRequest, RankedSampling, SamplingParams, TokenSink,
+};
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
@@ -152,17 +157,50 @@ use axum::{
 use protocol::{Delta, Encoder, Finish, Generation, Protocol, Usage, WireEvent};
 use std::collections::{HashMap, HashSet};
 
-pub fn routes() -> Router<AppState> {
+/// The byte ceiling for a request body.
+///
+/// This is a **memory guard**, not a policy limit. The policy limit is the
+/// model's context, and the server already checks that in tokens ("Prompt (N
+/// tokens) plus output budget (M) exceeds model context (C)" -> 400). A
+/// fixed constant would silently become a second policy limit -- a model
+/// with a 1M-token context would answer 413 for a prompt its own context
+/// check accepts -- so the guard scales with the context instead.
+///
+/// The floor covers the media payloads that ride in the same JSON body: an
+/// image-bearing request carries base64, which inflates the payload by ~33%,
+/// so a 4 MB limit rejected a ~3 MB PNG with 413 before the handler ever saw
+/// it. The per-token allowance is generous enough for UTF-8 text plus JSON
+/// escaping (a 4-byte character escapes to ~12 bytes, and a token is at
+/// least one character).
+pub(crate) fn body_limit_bytes(context_length: usize) -> usize {
+    const MEDIA_FLOOR: usize = 32 * 1024 * 1024;
+    const BYTES_PER_TOKEN: usize = 64;
+    MEDIA_FLOOR.saturating_add(context_length.saturating_mul(BYTES_PER_TOKEN))
+}
+
+/// The body ceiling for a backend with no text context to scale by.
+///
+/// The media floor, unchanged from the fixed constant it replaces.
+pub(crate) const NO_TEXT_CONTEXT: usize = 0;
+
+/// The loaded model's context length, for the body ceiling.
+#[cfg(test)]
+fn context_length(state: &AppState) -> usize {
+    state
+        .model
+        .text_backend()
+        .map(|text| text.context_length)
+        .unwrap_or(0)
+}
+
+pub fn routes(context_length: usize) -> Router<AppState> {
     text_routes()
         .merge(jev_routes())
         .route("/v1/jev/image", post(jev_image_score))
         .route("/v1/jev/image_grouped", post(jev_image_grouped))
-        // 32 MB, not 4 MB: an image-bearing request carries base64, which
-        // inflates the payload by ~33%, so a 4 MB limit rejected a ~3 MB PNG
-        // with 413 before the handler ever saw it. Matches the ceiling the
-        // audio transcription route already uses (64 MB) within the same
-        // order of magnitude.
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit_bytes(
+            context_length,
+        )))
 }
 
 /// Mount JEV handlers and media routes according to the loaded text capability.
@@ -174,14 +212,16 @@ pub(super) fn text_backend_routes(text: &TextBackend) -> Router<AppState> {
             // This is a **memory guard**, not a policy limit. The policy limit is
             // the model's context, and the server already checks that in tokens
             // ("Prompt (N tokens) plus output budget (M) exceeds model context
-            // (C)" → 400). A 1M-token prompt is ~3–5 MB of UTF-8, so Axum's 2 MiB
+            // (C)" -> 400). A 1M-token prompt is ~3-5 MB of UTF-8, so Axum's 2 MiB
             // default would reject a legal prompt before the handler ever saw
             // it, and the caller would get a generic 413 instead of the model's
-            // own 400. Same ceiling as the legacy text path; TODO-127 tracks the
-            // case for deriving it from the context length instead.
-            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+            // own 400. The ceiling is derived from the context length so that it
+            // cannot become a policy limit of its own.
+            .layer(axum::extract::DefaultBodyLimit::max(body_limit_bytes(
+                text.context_length,
+            )))
     } else {
-        routes()
+        routes(text.context_length)
     }
 }
 
@@ -198,7 +238,7 @@ fn text_routes() -> Router<AppState> {
 }
 
 /// Mount for text runtimes with a validated audio projector.
-pub(super) fn audio_routes() -> Router<AppState> {
+pub(super) fn audio_routes(context_length: usize) -> Router<AppState> {
     Router::new()
         .route("/v1/audio/chat", post(super::audio_chat::handle))
         .route("/v1/jev/audio", post(super::audio_chat::jev))
@@ -206,10 +246,12 @@ pub(super) fn audio_routes() -> Router<AppState> {
             "/v1/jev/audio_grouped",
             post(super::audio_chat::jev_grouped),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit_bytes(
+            context_length,
+        )))
 }
 
-pub(super) fn video_routes() -> Router<AppState> {
+pub(super) fn video_routes(context_length: usize) -> Router<AppState> {
     Router::new()
         .route("/v1/video/chat", post(super::audio_chat::handle))
         .route("/v1/jev/video", post(super::audio_chat::jev))
@@ -217,7 +259,9 @@ pub(super) fn video_routes() -> Router<AppState> {
             "/v1/jev/video_grouped",
             post(super::audio_chat::jev_grouped),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit_bytes(
+            context_length,
+        )))
 }
 
 pub(super) fn jev_routes() -> Router<AppState> {
@@ -374,22 +418,32 @@ fn parse_request(
 ) -> Result<Request, String> {
     let text = state.model.text_backend();
     let text_only = text.is_some_and(|text| crate::app::text::is_template_text_arch(&text.arch));
-    let sampling = match text.filter(|_| generates) {
-        Some(t) if crate::models::template_text::supports_ranked_sampling(&t.arch) => {
-            SamplingSupport::Ranked
-        }
-        Some(t) if t.default_top_p.is_some() => SamplingSupport::Nucleus,
-        _ => SamplingSupport::Temperature,
-    };
+    // The runtime decides which per-request sampling overrides reach the
+    // sampler, and the CLI derives the same decision from the same answer.
+    let capability = text
+        .filter(|_| generates)
+        .map_or(RankedSampling::NONE, |text| text.ranked_sampling);
+    let sampling = sampling_support(capability);
     let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
-    // Ranked sampling uses the complete distribution unless the caller opts in.
-    if sampling == SamplingSupport::Ranked {
-        request.top_k.get_or_insert(0);
-    }
+    request.top_k = request.top_k.or(capability.top_k);
     if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
         ocr::options(body, &mut request)?;
     }
     Ok(request)
+}
+
+/// The server's tier for a runtime's sampling capability.
+///
+/// `Ranked` needs all three knobs, because that is the tier that accepts all
+/// three. A runtime that honors fewer gets the tier that matches what it
+/// does honor, and the knobs it does not honor are dropped with a warning
+/// (`validate_options`) rather than silently.
+fn sampling_support(capability: RankedSampling) -> SamplingSupport {
+    match (capability.top_k, capability.top_p, capability.seed) {
+        (Some(_), Some(_), true) => SamplingSupport::Ranked,
+        (_, Some(_), _) => SamplingSupport::Nucleus,
+        _ => SamplingSupport::Temperature,
+    }
 }
 
 async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u16, String)> {
@@ -514,7 +568,7 @@ fn apply_response_request(value: &mut Value, request: &Request, state: &AppState
         state
             .model
             .text_backend()
-            .and_then(|text| text.default_top_p)
+            .and_then(|text| text.ranked_sampling.top_p)
     }) {
         value["top_p"] = Value::from(top_p);
     }
@@ -928,7 +982,10 @@ fn generate(
         sampling: SamplingParams {
             temperature: request.temperature,
             top_p: request.top_p,
-            top_k: request.top_k.unwrap_or_else(|| runtime.default_top_k()),
+            top_k: request
+                .top_k
+                .or(runtime.ranked_sampling().top_k)
+                .unwrap_or_else(|| SamplingParams::default().top_k),
             repetition_penalty: 1.0,
             seed: request.seed,
         },
@@ -997,6 +1054,52 @@ fn generate(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The tier comes from the runtime's capability, so the HTTP server and
+    /// the CLI derive the same decision from the same answer.
+    #[test]
+    fn sampling_support_follows_the_runtime_capability() {
+        assert_eq!(
+            sampling_support(RankedSampling {
+                top_k: Some(0),
+                top_p: Some(0.25),
+                seed: true,
+            }),
+            SamplingSupport::Ranked
+        );
+        assert_eq!(
+            sampling_support(RankedSampling {
+                top_k: None,
+                top_p: Some(0.25),
+                seed: false,
+            }),
+            SamplingSupport::Nucleus
+        );
+        assert_eq!(
+            sampling_support(RankedSampling::NONE),
+            SamplingSupport::Temperature
+        );
+    }
+
+    /// The body ceiling is a memory guard that scales with the context, not a
+    /// second policy limit: a model with a larger context must be able to
+    /// receive a prompt its own token check accepts.
+    #[test]
+    fn body_limit_scales_with_the_context_and_keeps_the_media_floor() {
+        const MEDIA_FLOOR: usize = 32 * 1024 * 1024;
+        // The floor holds for every context, including "no text context".
+        assert_eq!(body_limit_bytes(0), MEDIA_FLOOR);
+        assert_eq!(body_limit_bytes(1), MEDIA_FLOOR + 64);
+        // A bigger context gets a bigger ceiling.
+        let small = body_limit_bytes(32 * 1024);
+        let large = body_limit_bytes(1024 * 1024);
+        assert!(large > small);
+        assert_eq!(large, MEDIA_FLOOR + 1024 * 1024 * 64);
+        // A context that would overflow a byte count saturates instead of
+        // wrapping.
+        assert_eq!(body_limit_bytes(usize::MAX), usize::MAX);
+    }
+
     fn message() -> Message {
         Message {
             role: "user".into(),
@@ -1146,6 +1249,38 @@ mod http_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
         );
     }
+    #[test]
+    fn ranked_request_uses_the_runtime_top_k_default() {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        for default in [0, 19] {
+            let mut state = state();
+            let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
+                unreachable!();
+            };
+            text.ranked_sampling = RankedSampling {
+                top_k: Some(default),
+                top_p: Some(1.0),
+                seed: true,
+            };
+            let request = parse_request(&state, Protocol::Chat, &body, true).unwrap();
+            assert_eq!(request.top_k, Some(default));
+            let mut response = json!({});
+            apply_response_request(&mut response, &request, &state);
+            assert_eq!(response["top_k"], json!(default));
+
+            let mut explicit = body.clone();
+            explicit["top_k"] = json!(7);
+            explicit["top_p"] = json!(0.75);
+            explicit["seed"] = json!(42);
+            let request = parse_request(&state, Protocol::Chat, &explicit, true).unwrap();
+            assert_eq!(request.top_k, Some(7));
+            assert_eq!(request.top_p, Some(0.75));
+            assert_eq!(request.seed, Some(42));
+        }
+        let request = parse_request(&state(), Protocol::Chat, &body, true).unwrap();
+        assert_eq!(request.top_k, None);
+    }
+
     pub(super) fn state() -> AppState {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
@@ -1164,7 +1299,7 @@ mod http_tests {
                 mmproj: None,
                 mmproj_path: None,
                 runtime: None,
-                default_top_p: None,
+                ranked_sampling: RankedSampling::NONE,
                 media: None,
             })),
             model_name: "local".into(),
@@ -1391,9 +1526,15 @@ mod http_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(listener, routes().merge(audio_routes()).with_state(state))
-                .await
-                .unwrap();
+            let context_length = context_length(&state);
+            axum::serve(
+                listener,
+                routes(context_length)
+                    .merge(audio_routes(context_length))
+                    .with_state(state),
+            )
+            .await
+            .unwrap();
         });
         let response = reqwest::Client::new()
             .post(format!("http://{address}/v1/jev/audio_grouped"))
@@ -1680,13 +1821,27 @@ mod http_tests {
                 None
             }
         }
-        struct Runtime(Arc<BPETokenizer>);
+        struct Runtime {
+            tokenizer: Arc<BPETokenizer>,
+            has_projector: bool,
+        }
         impl TextRuntime for Runtime {
             fn arch(&self) -> &str {
                 crate::models::edgeinstant::ARCH
             }
             fn context_length(&self) -> usize {
                 1024
+            }
+            fn validate_request(
+                &self,
+                _: &[u32],
+                images: &[Vec<u8>],
+                _: usize,
+            ) -> Result<(), String> {
+                if !images.is_empty() && !self.has_projector {
+                    return Err("EdgeInstant media requires --mmproj".into());
+                }
+                Ok(())
             }
             fn generate(
                 &mut self,
@@ -1700,84 +1855,104 @@ mod http_tests {
                     request
                         .token_ids
                         .iter()
-                        .flat_map(|&id| self.0.token_piece_bytes(id, true))
+                        .flat_map(|&id| self.tokenizer.token_piece_bytes(id, true))
                         .collect(),
                 )
                 .unwrap();
                 assert_eq!(prompt.contains("<|image_pad|>"), !request.images.is_empty());
-                assert!(request.images.is_empty() || request.images == [vec![1, 2, 3]]);
-                let mut logits = vec![0.0; self.0.vocab_size()];
-                logits[self.0.token_id("B").unwrap() as usize] = 2.0;
+                assert!(
+                    request.images.is_empty()
+                        || self.has_projector && request.images == [vec![1, 2, 3]]
+                );
+                let mut logits = vec![0.0; self.tokenizer.vocab_size()];
+                logits[self.tokenizer.token_id("B").unwrap() as usize] = 2.0;
                 Ok(logits)
             }
         }
 
-        let mut state = state();
-        let Backend::Text(mut text) = Arc::try_unwrap(state.model).ok().unwrap() else {
-            unreachable!();
-        };
-        let template = "{{ messages[0].content }}|{{ messages[1].content }}";
-        text.source = Arc::new(Source(crate::MetaValue::String(template.into())));
-        text.arch = crate::models::edgeinstant::ARCH.into();
-        text.chat_template = Arc::new(crate::prompt::jinja::Options {
-            jinja: true,
-            file: None,
-        });
-        text.compiled_chat_template = Arc::new(Some(
-            crate::prompt::jinja::JinjaChatTemplate::compile(template, "edgeinstant-jev-test")
-                .unwrap(),
-        ));
-        text.media = Some(crate::models::sophon_realtime::MediaCapabilities {
-            audio: true,
-            video: true,
-        });
-        text.runtime = Some(std::sync::Mutex::new(Box::new(Runtime(
-            text.tokenizer.clone(),
-        ))));
-        state.model = Arc::new(Backend::EdgeInstant(super::super::EdgeInstantBackend {
-            text,
-            voice: None,
-        }));
+        for has_projector in [true, false] {
+            let mut state = state();
+            let Backend::Text(mut text) = Arc::try_unwrap(state.model).ok().unwrap() else {
+                unreachable!();
+            };
+            let template = "{{ messages[0].content }}|{{ messages[1].content }}";
+            text.source = Arc::new(Source(crate::MetaValue::String(template.into())));
+            text.arch = crate::models::edgeinstant::ARCH.into();
+            text.chat_template = Arc::new(crate::prompt::jinja::Options {
+                jinja: true,
+                file: None,
+            });
+            text.compiled_chat_template = Arc::new(Some(
+                crate::prompt::jinja::JinjaChatTemplate::compile(template, "edgeinstant-jev-test")
+                    .unwrap(),
+            ));
+            text.media =
+                has_projector.then_some(crate::models::sophon_realtime::MediaCapabilities {
+                    audio: true,
+                    video: true,
+                });
+            text.runtime = Some(std::sync::Mutex::new(Box::new(Runtime {
+                tokenizer: text.tokenizer.clone(),
+                has_projector,
+            })));
+            state.model = Arc::new(Backend::EdgeInstant(super::super::EdgeInstantBackend {
+                text,
+                voice: None,
+            }));
 
-        let questions = json!([{"text": "q", "options": ["no", "yes"]}]);
-        let text = jev_score(
-            State(state.clone()),
-            Ok(Json(
-                serde_json::from_value(json!({
-                    "context": "ctx", "questions": questions
-                }))
-                .unwrap(),
-            )),
-        )
-        .await;
-        let image = jev_image_score(State(state.clone()), Ok(Json(serde_json::from_value(json!({
-            "context": "ctx", "questions": questions, "image_url": "data:image/png;base64,AQID"
-        })).unwrap()))).await;
-        for response in [text, image] {
-            assert_eq!(response.status(), StatusCode::OK);
-            let result: Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
-                    .unwrap();
-            assert_eq!(result["results"][0]["choice"], "B");
+            let single = json!({
+                "context": "ctx", "questions": [{"text": "q", "options": ["no", "yes"]}]
+            });
+            let grouped = json!({
+                "context": "ctx", "mode": "block_choice", "questions": [
+                    {"text": "q", "groups": [{"label": "first", "options": ["no", "yes"]}]}
+                ]
+            });
+            let text_single = jev_score(
+                State(state.clone()),
+                Ok(Json(serde_json::from_value(single.clone()).unwrap())),
+            )
+            .await;
+            let text_grouped = jev_grouped(
+                State(state.clone()),
+                Ok(Json(serde_json::from_value(grouped.clone()).unwrap())),
+            )
+            .await;
+
+            let mut image_single = single;
+            image_single["image_url"] = json!("data:image/png;base64,AQID");
+            let mut image_grouped = grouped;
+            image_grouped["image_url"] = json!("data:image/png;base64,AQID");
+            let image_single = jev_image_score(
+                State(state.clone()),
+                Ok(Json(serde_json::from_value(image_single).unwrap())),
+            )
+            .await;
+            let image_grouped = jev_image_grouped(
+                State(state),
+                Ok(Json(serde_json::from_value(image_grouped).unwrap())),
+            )
+            .await;
+
+            for (response, path, needs_projector) in [
+                (text_single, "/results/0/choice", false),
+                (text_grouped, "/results/0/groups/0/choice", false),
+                (image_single, "/results/0/choice", true),
+                (image_grouped, "/results/0/groups/0/choice", true),
+            ] {
+                let status = response.status();
+                let result: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                if needs_projector && !has_projector {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert!(result.to_string().contains("--mmproj"), "{result}");
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(result.pointer(path), Some(&json!("B")), "{result}");
+                }
+            }
         }
-
-        let grouped = jev_image_grouped(
-            State(state),
-            Ok(Json(
-                serde_json::from_value(json!({
-                    "image_url": "data:image/png;base64,AQID", "context": "ctx",
-                    "mode": "block_choice", "questions": [{"text": "q", "groups": [
-                        {"label": "first", "options": ["no", "yes"]}
-                    ]}]
-                }))
-                .unwrap(),
-            )),
-        )
-        .await;
-        assert_eq!(grouped.status(), StatusCode::OK);
-        let result: Value =
-            serde_json::from_slice(&to_bytes(grouped.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(result["results"][0]["groups"][0]["choice"], "B");
     }
 
     #[tokio::test]
@@ -1886,7 +2061,9 @@ mod http_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(listener, routes().with_state(state()))
+            let state = state();
+            let context_length = context_length(&state);
+            axum::serve(listener, routes(context_length).with_state(state))
                 .await
                 .unwrap();
         });
@@ -2575,11 +2752,7 @@ pub async fn jev_score(
     let questions = score_inputs(req.questions);
     let positive = req.positive.as_deref();
 
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         if let Err(e) = crate::app::jev::prepare_jev_questions(&questions, positive) {
             return jev_error(StatusCode::BAD_REQUEST, e);
         }
@@ -2684,11 +2857,7 @@ async fn jev_grouped(
     };
 
     let questions = grouped_inputs(req.questions);
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         return runtime_grouped_jev(state, req.context, questions, mode, None, None).await;
     }
 
@@ -3027,11 +3196,7 @@ async fn jev_image_score(
             ),
         );
     }
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         let permit = match state.generation_slot.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(e) => return jev_error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
@@ -3166,11 +3331,7 @@ async fn jev_image_grouped(
             ),
         );
     }
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         let mode = if req.mode == "multi_select" {
             crate::app::JevMode::MultiSelect
         } else {

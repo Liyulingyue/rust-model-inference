@@ -603,7 +603,9 @@ pub(super) async fn handle(
             request.max_tokens,
             request.temperature,
         )?;
-        generation.sampling.top_k = runtime.lock().map_err(|e| e.to_string())?.default_top_k();
+        if let Some(top_k) = text.ranked_sampling.top_k {
+            generation.sampling.top_k = top_k;
+        }
         generation.images = images;
         generation.video = video;
         if request.audio.is_none() {

@@ -41,6 +41,8 @@ impl MediaKind {
 pub enum ProjectorFamily {
     Qwen3VlMerger,
     Qwen25Omni,
+    /// EdgeInstant's audiovisual projector, consumed by its native runtime.
+    EdgeInstant,
     /// RADIOv4-H tower plus a ReLU-squared MLP head, as shipped by
     /// ZDTaichu5.0-9B. See `models::zdt::vision`.
     NemotronV2Vl,
@@ -57,11 +59,10 @@ pub fn validate_mmproj_capabilities(
 ) -> Result<ProjectorFamily, String> {
     if llm_arch == crate::models::edgeinstant::ARCH {
         crate::models::edgeinstant::validate_projector(mmproj)?;
-        // EdgeInstant's clip metadata uses the Qwen3-VL merger family for
-        // image layout. Its audio tower is EdgeInstant-specific and is
-        // selected by the model module, so this marker must not be reused as
-        // an audio or text-encoder selector.
-        return Ok(ProjectorFamily::Qwen3VlMerger);
+        return Ok(ProjectorFamily::EdgeInstant);
+    }
+    if crate::models::edgeinstant::is_component(mmproj) {
+        return Err("EdgeInstant projector requires an EdgeInstant Thinker".into());
     }
     if llm_arch == "sensenova_loop" {
         if media != MediaKind::Image {
@@ -676,6 +677,37 @@ mod tests {
             validate_mmproj_capabilities("qwen35", Stub::merger().as_ref(), MediaKind::Image)
                 .expect("LensVLM-9B pairing must be accepted");
         assert_eq!(family, ProjectorFamily::Qwen3VlMerger);
+    }
+
+    #[test]
+    fn edgeinstant_projector_cannot_fall_back_to_the_shared_merger() {
+        let source = Stub::with(
+            vec![
+                ("general.architecture", MetaValue::String("clip".into())),
+                (
+                    "clip.projector_type",
+                    MetaValue::String("qwen3vl_merger".into()),
+                ),
+                (
+                    "clip.audio.projector_type",
+                    MetaValue::String("edgeinstant".into()),
+                ),
+            ],
+            &[],
+        );
+        for arch in ["qwen35", "qwen3vl", "sensenova_loop"] {
+            for kind in [MediaKind::Image, MediaKind::Audio, MediaKind::Video] {
+                assert_eq!(
+                    validate_mmproj_capabilities(arch, source.as_ref(), kind).unwrap_err(),
+                    "EdgeInstant projector requires an EdgeInstant Thinker"
+                );
+            }
+        }
+        assert!(
+            validate_mmproj_capabilities("edgeinstant", source.as_ref(), MediaKind::Image)
+                .unwrap_err()
+                .contains("edgeinstant.revision")
+        );
     }
 
     #[test]

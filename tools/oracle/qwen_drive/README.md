@@ -97,6 +97,74 @@ target/release/rust-model-inference \
 The runtime writes planning JSONL or perception JSON through a same-directory
 temporary file and publishes it with an atomic rename.
 
+## Device path
+
+The planning path takes `--compute vulkan`. Three graphs reach the device:
+
+| Graph | Device coverage |
+| --- | --- |
+| VLM decoder (`qwen35`) | resident device graph, one submission per chunk (`scope=resident_hybrid_decoder backend=Vulkan`) |
+| Planner head (`qwen_drive_planner`), linear layers | the 32 layers' projections (`scope=linear backend=Vulkan rows=50`), BF16 weights uploaded once |
+| Planner head, attention | the attention over the joint scene/self key set runs on the device |
+
+Everything else stays on the host: the CLIP vision tower (mmproj), the
+planner's waypoint mRoPE / RMSNorm / adaLN fusion, and the whole perception
+head. The perception head has no device kernels for
+`grid_sample_bilinear`, `voxel_pool_depth` or `ms_deform_attn`, so the
+perception path still has no complete device path.
+
+Measured on an NVIDIA machine (aarch64, 20 cores, 121 GiB unified memory,
+driver 580.173.02) with the official WOD-E2E demo scene (three views, four
+frames each, 50-point trajectory, `--num-steps 10`):
+
+| Configuration | Wall clock | User CPU | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `--compute cpu` | 16m56.2s | 10594 s | 11.4 GiB |
+| VLM on the device, planner on the host | 10m15.9s | 1388 s | 18.5 GiB |
+| `--compute vulkan`, planner projections on the device | 9m43.6s | 918 s | 19.1 GiB |
+| `--compute vulkan`, planner attention on the device too | 7m34.4s | 791 s | 19.1 GiB |
+| the same, with the shared BF16 projection path parallelised | **3m15.0s** | 778 s | 18.7 GiB |
+
+End to end the device path is 5.22x faster. The phase split is
+`vision=85.3s prefill=761.2s planner=166.7s` on the host and
+`vision=83.4s prefill=100.8s planner=9.4s` on the device: the planner's
+phase drops from 166.7s to 7.6s once its attention leaves the host, because
+the scalar kernel walks the whole scene KV for every query and every head,
+and the prefill drops from 360.4s to 100.8s once the shared BF16 projection
+path stops running one output element per thread (see below).
+
+The device path is numerically close to the CPU path but not bit-identical:
+the trajectories differ by at most 0.0403 m over a 6.4 m range (0.63%). The
+resident VLM graph accounts for nearly all of that and the planner's device
+kernels for the rest, because the BF16 dot product accumulates in a
+different order. The CPU path stays the bit-exact reference.
+
+What the planner still needs is a resident device graph: every projection
+and every attention pays its own fence (about 2.5 ms each), and the joint
+scene/self key set is uploaded again for every layer and step. The mRoPE,
+the RMSNorm and the adaLN fusion also stay on the host, and they need their
+own device kernels (the three-axis waypoint mRoPE is not the four-axis
+interleaved one the text tower uses).
+
+The VLM prefill is the largest remaining phase (100.8s of the 194s), and it
+is held back by the shared Qwen3.5 device path rather than by anything
+Qwen-Drive does. Its projections are BF16 under the llama.cpp contract (the
+activation is rounded to BF16 and the sum is the correctly rounded one, which
+the host gets by accumulating in F64), and the device used to run that
+contract one output element per thread: the weights were re-read for every
+token row, so a chunk's projections moved the whole weight matrix once per
+token row. The device now keeps the contract (a compensated pair carries the
+sum, so the result is still the correctly rounded one) and splits the
+columns over four lanes, which shares each weight read over four token rows
+and makes the reads coalesced. The projections are 3.6x to 4.9x faster and
+the device output is byte for byte the one the serial path produced.
+
+What is left in the prefill is the traffic: every projection still reads the
+activation once per output row, so a tiled matmul (the activation in shared
+memory, several output rows per workgroup) is the next step. The recurrent
+layers are not the problem: their scan takes 7.5ms per 64-row chunk, and
+this VLM has 24 of them out of 32 layers.
+
 ## Validation
 
 ```bash

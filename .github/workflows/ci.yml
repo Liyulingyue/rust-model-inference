@@ -196,6 +196,15 @@ jobs:
       # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
       - name: Every type with a `Default` has a recorded judgement
         run: python3 scripts/default_audit.py --check
+      # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
+      # but that rule is enforced by hand, so it is only as strong as the last
+      # editor. A closed entry can stay in the file, an anchor can point at a
+      # heading that is gone, and a source comment can point at a document that
+      # was archived -- all three are invisible to the compiler and to the test
+      # suite. The check finds them; the few judgement calls are recorded in
+      # the script, the way default_audit.py records them for `Default`.
+      - name: The roadmap keeps its own rules
+        run: python3 scripts/todo_audit.py --check
 
   x86:
     name: x86 dispatch regressions
@@ -530,6 +539,14 @@ jobs:
             sigmoid_moe_route_handles_ties_and_sticky_invalid_rows \
             parallel_q8_k_keeps_first_signed_maximum_and_zero_blocks \
             native_activations_bound_q8_reconstruction_and_swiglu_error
+      - name: MiniCPM5 resident operators on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode \
+            expert_window_reuses_one_layer_without_leaking_ranks_or_kv \
+            device_sampling_matches_model_sampler_and_preserves_replay_logits
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

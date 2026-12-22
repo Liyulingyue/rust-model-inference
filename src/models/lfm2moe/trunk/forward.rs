@@ -81,6 +81,45 @@ pub fn run_inference_with_batch(
     jinja: &crate::prompt::jinja::Options,
     batch_size: usize,
 ) -> Result<(), String> {
+    run_inference_with_batch_turns(
+        source,
+        &[Lfm2Message {
+            role: "user",
+            content: prompt,
+        }],
+        max_tokens,
+        temperature,
+        n_threads_arg,
+        _profile,
+        kv_format,
+        max_context,
+        repetition_penalty,
+        thinking,
+        jinja,
+        batch_size,
+    )
+    .map(drop)
+}
+
+/// Multi-turn entry: renders the whole conversation through the same
+/// precedence as the one-shot path and returns the generated text so the
+/// interactive REPL can append it to its history. One-shot callers use
+/// [`run_inference_with_batch`], which drops the reply.
+#[allow(clippy::too_many_arguments)]
+pub fn run_inference_with_batch_turns(
+    source: &dyn TensorSource,
+    messages: &[Lfm2Message],
+    max_tokens: usize,
+    temperature: f32,
+    n_threads_arg: usize,
+    _profile: bool,
+    kv_format: KvFormat,
+    max_context: usize,
+    repetition_penalty: f32,
+    thinking: bool,
+    jinja: &crate::prompt::jinja::Options,
+    batch_size: usize,
+) -> Result<String, String> {
     let _ = batch_size;
     let t0 = Instant::now();
     let cfg = Lfm2MoeConfig::from_source(source)?;
@@ -123,22 +162,20 @@ pub fn run_inference_with_batch(
     // `--jinja` renders the model's own template. For LFM2.5 that is not
     // cosmetic: the hand-written builder omits `<|im_end|>` entirely, so the
     // two paths genuinely differ. See docs/usage/chat-template.md.
-    let input_tokens = match crate::prompt::jinja::single_turn_tokens(
+    let chat: Vec<crate::prompt::jinja::ChatMessage> = messages
+        .iter()
+        .map(|m| crate::prompt::jinja::ChatMessage::text(m.role, m.content))
+        .collect();
+    let input_tokens = match crate::prompt::jinja::conversation_tokens(
         &tokenizer,
         jinja,
         &|k| source.metadata(k).cloned(),
-        prompt,
+        &chat,
+        true,
         Some(thinking),
     )? {
         Some(ids) => ids,
-        None => build_lfm2_chat_prompt_with_thinking(
-            &tokenizer,
-            &[Lfm2Message {
-                role: "user",
-                content: prompt,
-            }],
-            thinking,
-        )?,
+        None => build_lfm2_chat_prompt_with_thinking(&tokenizer, messages, thinking)?,
     };
     eprintln!(
         "[RUST_TOKENS] n={} ids={:?}",
@@ -418,7 +455,9 @@ pub fn run_inference_with_batch(
         generated_tokens.len(),
         infer_ms
     );
-    Ok(())
+    // The generated text flows back to the interactive REPL so it can
+    // append the assistant turn to its history.
+    Ok(tokenizer.decode(&generated_tokens, false))
 }
 
 /// Run the prefill loop against `prompt_tokens` and return the

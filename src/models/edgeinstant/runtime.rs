@@ -5,7 +5,7 @@ use crate::models::{
     qwen35::trunk::session::resident::{DecoderCache, Output},
 };
 use crate::ops::generation_runtime::{
-    Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
+    Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, TextRuntime, TokenSink,
 };
 use crate::ops::sampling::{apply_repetition_penalty, sample_llama_cpp};
 use rand::{RngCore, SeedableRng};
@@ -122,6 +122,7 @@ impl Runtime {
         let mut decoder = opts.tokenizer.streaming_decoder(false);
         let mut counts = std::collections::HashMap::new();
         let s = &r.sampling;
+        let top_p = s.top_p.or(super::RANKED_SAMPLING.top_p).unwrap_or(1.0) as f32;
         let mut rng = rand::rngs::StdRng::seed_from_u64(s.seed.unwrap_or_else(rand::random));
         for step in 0..r.max_new_tokens {
             if logits.iter().any(|x| !x.is_finite()) {
@@ -136,13 +137,8 @@ impl Runtime {
                 &logits,
             ));
             apply_repetition_penalty(&mut logits, &counts, s.repetition_penalty);
-            let id = sample_llama_cpp(
-                &mut logits,
-                s.top_k,
-                s.top_p.unwrap_or(1.0) as f32,
-                s.temperature,
-                rng.next_u64(),
-            ) as u32;
+            let id =
+                sample_llama_cpp(&mut logits, s.top_k, top_p, s.temperature, rng.next_u64()) as u32;
             if Some(id) == opts.tokenizer.eos_id() {
                 result.finish = Finish::Eos;
                 break;
@@ -178,8 +174,8 @@ impl Runtime {
 }
 
 impl TextRuntime for Runtime {
-    fn default_top_k(&self) -> usize {
-        0
+    fn ranked_sampling(&self) -> RankedSampling {
+        super::RANKED_SAMPLING
     }
 
     fn arch(&self) -> &str {

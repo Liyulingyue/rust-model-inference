@@ -84,6 +84,9 @@ pub fn run_qwen3_family_multimodal(
     };
     let family =
         crate::app::media::validate_mmproj_capabilities(arch, mmproj.as_ref(), media_kind)?;
+    if family == crate::app::media::ProjectorFamily::EdgeInstant {
+        return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+    }
     let mut media = Vec::new();
     let mut media_deepstack_layers: Vec<Vec<f32>> = Vec::new();
     let mut media_grid_shapes = Vec::new();
@@ -129,6 +132,9 @@ pub fn run_qwen3_family_multimodal(
                 let grid = qwen35_smart_resize(first_w, first_h, &encoder.config)?;
                 (grid.image_width(), grid.image_height())
             }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+            }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
             }
@@ -162,6 +168,9 @@ pub fn run_qwen3_family_multimodal(
                 )
                 .map_err(|error| format!("Failed to parse vision encoder: {error}"))?;
                 (encoder.config.image_mean, encoder.config.image_std)
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -263,6 +272,9 @@ pub fn run_qwen3_family_multimodal(
                     media.extend_from_slice(&scratch.projected);
                     media_grid_shapes.push((grid.grid_h, grid.grid_w));
                 }
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -776,6 +788,9 @@ pub fn run_qwen3_family_multimodal_logits(
     };
     let family =
         crate::app::media::validate_mmproj_capabilities(arch, mmproj.as_ref(), media_kind)?;
+    if family == crate::app::media::ProjectorFamily::EdgeInstant {
+        return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+    }
     let mut media = Vec::new();
     let mut media_deepstack_layers: Vec<Vec<f32>> = Vec::new();
     let mut media_grid_shapes = Vec::new();
@@ -820,6 +835,9 @@ pub fn run_qwen3_family_multimodal_logits(
                 }
                 let grid = qwen35_smart_resize(first_w, first_h, &encoder.config)?;
                 (grid.image_width(), grid.image_height())
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -923,6 +941,9 @@ pub fn run_qwen3_family_multimodal_logits(
                     media.extend_from_slice(&scratch.projected);
                     media_grid_shapes.push((grid.grid_h, grid.grid_w));
                 }
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -1582,6 +1603,9 @@ pub(super) fn run_multimodal_with_video_ref(
                 }
             })?;
 
+        if crate::models::edgeinstant::is_component(mmproj_source.as_ref()) {
+            return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+        }
         if arch == crate::models::sensenova_loop::ARCH {
             crate::models::sensenova_loop::validate_components(llm_source, mmproj_source.as_ref())?;
         }

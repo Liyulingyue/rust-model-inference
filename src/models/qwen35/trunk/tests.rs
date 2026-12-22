@@ -2336,6 +2336,7 @@ fn qwen35_cpu_failure_stops_inside_recurrent_scan() {
     assert_eq!(actual.1, expected.1);
 }
 
+#[cfg(test)]
 fn recurrent_fixture_session(
     capacity: usize,
     batch_size: usize,
@@ -2576,6 +2577,7 @@ fn qwen35_mixed_boundaries_preserve_prompt_and_decode_state() {
     }
 }
 
+#[cfg(test)]
 fn snapshot_qwen35_recurrent_state(
     session: &Qwen35Session<'_, '_>,
 ) -> (usize, usize, Vec<u32>, Vec<u32>, Vec<u32>) {
@@ -2621,6 +2623,7 @@ fn snapshot_qwen35_recurrent_state(
     (session.processed_tokens(), committed, kv, conv, ssm)
 }
 
+#[cfg(test)]
 fn run_qwen35_recurrent_fixture(
     prompt_len: usize,
     batch_size: usize,

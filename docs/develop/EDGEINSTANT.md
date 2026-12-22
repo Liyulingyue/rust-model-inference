@@ -42,7 +42,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 | HTTP 入口 | 请求内容 |
 |---|---|
-| `/v1/chat/completions` | 文本用 `messages`。最后一条用户消息的 `content` 也可以是按顺序排列的 `image_url` 和 `text` 数组。对应 CLI 的单图问题在文本前加一个换行。 |
+| `/v1/chat/completions` | 文本用 `messages`。最后一条用户消息的 `content` 也可以是按顺序排列的 `image_url` 和 `text` 数组。对应 CLI 的单图问题在文本前加一个换行。支持 `top_k`、`top_p`、`seed`。 |
 | `/v1/audio/chat`、`/v1/video/chat` | `prompt` 加 `audio` 或 `video`，附件值为文件原始字节的 Base64。生成接口均支持 `stream`、`temperature` 和 `max_tokens`。 |
 | `/v1/jev/score`、`/v1/jev/image`、`/v1/jev/audio`、`/v1/jev/video` | `context` 和 `questions`，每题提供 `text` 与 `options`。有附件时分别用 `image_url`、`audio` 或 `video`。分组路由见[复现说明](../../tools/oracle/edgeinstant/README.md)。 |
 
@@ -50,6 +50,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 - 语言模型为 24 层、宽度 2048 的 Qwen3.5 混合解码器，每四层有一层全注意力，其余为 Gated DeltaNet。16 个线性注意力键头对应 16 个值头，输出与词嵌入绑定，无 MTP。转换器只借用现有 dense Qwen3.5 的名称和形状表，单独处理本模型的归一化偏移、负指数衰减与时间维切片。
 - 使用内嵌模板和 BPE，默认关闭思考。纯文本与音频沿普通位置递增，图像和视频帧对使用空间 M-RoPE。位置维度分配为 `[11, 11, 10, 0]`。先展开占位符再检查输出余量。上限为配置的上下文与 262144 二者中的较小值。每个请求最多 2048 个视觉 token。
+- Thinker 的采样默认 `top_k=0`、`top_p=1.0`，CLI 用 `--top-k`、`--top-p`、`--seed` 覆盖，通用 HTTP 文本和图像生成接受对应 JSON 字段。音频和视频专用聊天入口使用模型默认采样参数和请求的 `temperature`。文本及文本 JEV 可以只加载 Thinker，带媒体的 JEV 需要 `--mmproj`。缺少投影器的图片评分请求返回 HTTP 400 并指出所缺参数。
+- 视听组件在共享分发中使用独立的 EdgeInstant family。GGUF 内的 `qwen3vl_merger` 值描述视觉布局，音频及组件配对由本模型校验。
 - 视频需 PATH 上的 FFmpeg 和 FFprobe。按实际显示时间戳每秒采样两帧，等距时选较早帧。时间戳按帧对取均值，末尾单帧复制。每帧目标像素上限为 65536，应用侧最多采样 768 帧。视频仅提供画面，不自动提取音轨。
 - 使用 16 kHz 单声道音频，最长 600 秒，还受上下文预算约束。Whisper 对数梅尔谱逐秒更新累计峰值，三次步幅为 2 的卷积每 100 帧重新分块，双向注意力每 104 行独立计算，随后投影到 2048 维。音频特征替换填充行，起止标记叠加学习到的嵌入。
 - `--compute cpu|auto|vulkan` 复用混合解码器和共享算子的分发。严格 Vulkan 需要硬件设备和 Vulkan 构建。解码器在设备上执行，采样、媒体解码和梅尔谱等保留在 CPU，音频 Linear 可卸载。同一个服务实例可复用匹配的设备会话。首次请求、缓存未命中或并发占用时仍有权重上传开销。用 `--kv-cache f16|f32` 选择 Thinker 全注意力层的 KV 存储。CPU 按半精度存储键和转置值，Vulkan 每个 32 位字打包两个半精度值。递归状态、Talker 和 codec 缓存仍为 F32。macOS 上的 CPU 语音投影使用仓库线程池，Apple Silicon 另有 NEON 分块计算。

@@ -418,9 +418,12 @@ pub fn run_cli(
         if prompt.is_empty() && !options.jev {
             return Err("EdgeInstant requires a prompt or media".into());
         }
-        request.sampling.seed = options.seed.map(|n| n as u64);
-        request.sampling.top_k = options.top_k.unwrap_or(0);
-        request.sampling.top_p = options.top_p.map(f64::from);
+        super::text::apply_ranked_sampling(
+            &mut request,
+            options,
+            crate::models::edgeinstant::RANKED_SAMPLING,
+            &arch,
+        )?;
     }
     request.images = images;
     request.video = video;
