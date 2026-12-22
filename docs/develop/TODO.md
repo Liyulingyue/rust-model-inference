@@ -6338,13 +6338,17 @@ TODO-058、COMPLETED_NOTES §4.56 / **§4.65** / **§4.66**。
    **逐位相同**（RMSE 0.000e+00），MP4 的 SHA256 也相同 ⇒ **报告里的 q8_0 / q4_k 数字不
    需要因为这条边重量**（与同权参考的实现一致性 45/45 过，最大相对 RMSE 8.90e-6 /
    7.71e-6，阈值 3e-3）。
-2. **新 shader 的 `precise`** —— **这条确实让记录失效**：`tools/oracle/wan21/q4_k_tiled.json`
+2. **新 shader 的 `precise`** —— **数字没失效，但记录失效了**：`tools/oracle/wan21/q4_k_tiled.json`
    记的 `shader_sha256` 是分支尖的 .spv（**28d8affc…**），标 `precise` 后是
-   **8268d16d…** ⇒ **分块 Q4_K 那一档要重量**（96×64、9 帧、4/12 步：时间、
-   `mp4_rmse_over_255_vs_cpu`、以及与同权参考的一致性）。
+   **8268d16d…** ⇒ 记录不再指向它量过的那份 kernel ⇒ **要重量**：96×64、9 帧、4/12 步的
+   **时间**（`precise` 会挡住收缩与重结合 ⇒ kernel 可能变慢）、`mp4_rmse_over_255_vs_cpu`、
+   以及与同权参考的一致性。
+   ⇒ **正确性已经核过**（同日，NVIDIA 机器）：分块那一档**与同权参考 45/45 过**
+   （最大相对 RMSE 2.16e-4，`decoded_mp4` 的 normalized_rmse 0.017797 ≤ 0.03），
+   设备对 CPU 的 `mp4_rmse_over_255` **0.015583**（报告里 0.016538737）⇒ **量级一致**。
 
-**剩下要做的事**：在 96×64、9 帧的画布上重量 q4_k 的分块那一档，把新数字写回
-`tools/oracle/wan21/q4_k_tiled.json`（含新的 `shader_sha256`）⇒ 然后本条即可结案。
+**剩下要做的事**：在 96×64、9 帧的画布上重量 q4_k 分块那一档的**时间**，把新数字与新的
+`shader_sha256` 写回 `tools/oracle/wan21/q4_k_tiled.json` ⇒ 然后本条即可结案。
 **参考环境与权重都已就位**（NVIDIA 机器：官方权重 + 报告同款 torch 2.8.0+cpu /
 transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`），缺的只是**机器空闲**
 （那一档量的是时间）。
