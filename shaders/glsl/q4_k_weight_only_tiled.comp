@@ -47,7 +47,7 @@ void main() {
     // Each lane accumulates four tokens x four columns in registers.
     uint token = (lane / 16u) * 4u;
     uint column = lane % 16u;
-    vec4 acc[4];
+    precise vec4 acc[4];
     for (uint t = 0u; t < 4u; ++t) acc[t] = vec4(0.0);
 
     for (uint start = 0u; start < pc.n_in; start += CHUNK) {
@@ -64,15 +64,18 @@ void main() {
         // of six-bit scales/minima and four pairs of nibble groups.
         uint base = (col * pc.blocks_per_row + start / BLOCK_ELEMENTS) * BLOCK_WORDS;
         uint group = (start / CHUNK) % (BLOCK_ELEMENTS / CHUNK);
-        vec2 dm = unpackHalf2x16(weight_word(slot, base));
+        // The F16 decode and the scale product are marked `precise`, like
+        // the ordinary Q4_K kernel: a contracted scale changes the drift
+        // against the host, and the drift is the contract.
+        precise vec2 dm = unpackHalf2x16(weight_word(slot, base));
         uint shift = (group % 4u) * 8u;
         uint scale = (weight_word(slot, base + 1u) >> shift) & 255u;
         uint minimum = (weight_word(slot, base + 2u) >> shift) & 255u;
         uint hi = (weight_word(slot, base + 3u) >> shift) & 255u;
         scale = group < 4u ? scale & 63u : (hi & 15u) | ((scale >> 6u) << 4u);
         minimum = group < 4u ? minimum & 63u : (hi >> 4u) | ((minimum >> 6u) << 4u);
-        float d = dm.x * float(scale);
-        float m = dm.y * float(minimum);
+        precise float d = dm.x * float(scale);
+        precise float m = dm.y * float(minimum);
         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
             uint word = weight_word(slot, base + 4u + (group / 2u) * 8u + i) >> (4u * (group % 2u));
             weights[i * COLS + lane] = vec4((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 15u) * d - m;
