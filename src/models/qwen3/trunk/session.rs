@@ -706,11 +706,19 @@ impl<'model> Qwen3Session<'model> {
     /// Nothing is cleared: attention never reads past `seq_len`, and the next
     /// forward overwrites the dropped rows.
     ///
-    /// A resident device session checks every chunk against its own count of
-    /// committed tokens and cannot roll that back from here: the call is
-    /// refused, and the caller has to forward the whole prompt.
+    /// A resident device session counts its own committed tokens and checks
+    /// every chunk against that count, so the count moves with the cache: the
+    /// device rows past `len` keep their old values until the next chunk
+    /// writes over them, and nothing reads them in between.
     pub fn truncate_kv(&mut self, len: usize) -> Result<(), String> {
-        self.require_host_kv()?;
+        // A cache does not lend rows it does not hold, and cutting back never
+        // invents them: a length past the cached rows keeps what is there.
+        let len = len.min(self.kv_state.seq_len);
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.truncate(len)
+                .map_err(|error| format!("Qwen3 cannot rewind the device cache: {error}"))?;
+        }
         self.kv_state.truncate(len);
         Ok(())
     }
@@ -802,12 +810,15 @@ impl<'model> Qwen3Session<'model> {
         Ok(())
     }
 
-    /// Rewinding the prompt is a host-side operation.
+    /// Filling a cache from another cache is a host-side operation: the device
+    /// rows are written by a device forward and nowhere else.
     fn require_host_kv(&self) -> Result<(), String> {
         #[cfg(feature = "vulkan")]
         if self.gpu.is_some() {
             return Err(
-                "Qwen3 cannot roll back a resident Vulkan session; forward the whole prompt".into(),
+                "Qwen3 cannot fill a resident Vulkan session from a host cache; \
+                 forward the whole prompt"
+                    .into(),
             );
         }
         Ok(())
@@ -1560,11 +1571,12 @@ mod vulkan_tests {
     }
 
     /// The resident session checks every chunk against its own count of
-    /// committed tokens, and that count is not the host's to move: a caller
-    /// that wants to continue from part of a prompt has to forward it whole.
+    /// committed tokens, and that count moves with the cache now: the device
+    /// rows past the rewound length keep their old values until the next
+    /// chunk writes over them, and nothing reads them in between.
     #[test]
     #[ignore = "requires a Vulkan device"]
-    fn a_resident_session_refuses_to_roll_its_prompt_back() {
+    fn a_resident_session_rewinds_its_prompt() {
         let model = fixture_model();
         let context = crate::vulkan::leaked_test_context();
         let ids = [0, 1, 2, 3];
@@ -1582,10 +1594,48 @@ mod vulkan_tests {
         resident.gpu_contract_validated = true;
         resident.prefill(&input, 2, true).unwrap();
         assert!(resident.gpu.is_some(), "the prompt fell back to the host");
+        // A host copy still cannot fill a device cache: the rows live on the
+        // device, and only a device forward writes them.
         let host = Qwen3Session::new(&model, 9).unwrap();
-        assert!(resident.truncate_kv(2).is_err());
         assert!(resident.restore_kv_prefix(host.kv_state(), 0).is_err());
-        assert_eq!(resident.kv_state().seq_len, ids.len());
+        resident.truncate_kv(2).unwrap();
+        assert_eq!(resident.kv_state().seq_len, 2);
+    }
+
+    /// A rewound session continues from the rows a whole prompt would have
+    /// produced, so its logits are the same bits. The chunks are the same
+    /// rows in the same order, so the forward is the same computation.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn a_rewound_session_scores_the_same_bits_as_a_whole_prompt() {
+        let model = fixture_model();
+        let context = crate::vulkan::leaked_test_context();
+        let ids = [0, 1, 2, 3, 4, 5];
+        let positions: Vec<[usize; 4]> = (0..ids.len()).map(|row| [row, 0, 0, 0]).collect();
+        let resident = || {
+            let mut session = Qwen3Session::new(&model, 9).unwrap();
+            session.gpu =
+                Qwen3VulkanSession::try_new(&model, 9, context, GpuPrecision::Exact, KvFormat::F16)
+                    .unwrap();
+            session.gpu_contract_validated = true;
+            session
+        };
+        let input = |range: std::ops::Range<usize>| Qwen3Input {
+            token_ids: &ids[range.clone()],
+            positions: &positions[range],
+            embeddings: None,
+            deepstack_embeddings: None,
+        };
+        let mut whole = resident();
+        whole.prefill(&input(0..ids.len()), 2, true).unwrap();
+        assert!(whole.gpu.is_some(), "the prompt fell back to the host");
+        let mut rewound = resident();
+        rewound.prefill(&input(0..2), 2, true).unwrap();
+        rewound.truncate_kv(2).unwrap();
+        rewound.prefill(&input(2..ids.len()), 2, true).unwrap();
+        assert_eq!(whole.kv_state().seq_len, ids.len());
+        assert_eq!(rewound.kv_state().seq_len, ids.len());
+        assert_eq!(whole.last_logits(), rewound.last_logits());
     }
 
     #[test]
