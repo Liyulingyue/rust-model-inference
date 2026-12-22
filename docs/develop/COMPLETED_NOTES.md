@@ -4573,6 +4573,9 @@ Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TR
 阈值 0.03）⇒ **量级一致**。**改前 / 改后（那条边）依旧逐位相同**（MP4 的 SHA256 相同）。
 
 ⇒ **结论收紧**：**F1（那条边）与 F3（`precise`）都没有让报告里的数字失效** —— q8_0 / q4_k 的
-tiny 画布与 q4_k 的分块画布，45/45 全过，数字与报告逐个检查点同量级。**真正要更新的是
-记录本身**：`q4_k_tiled.json` 里记的 `shader_sha256`（28d8affc… → **8268d16d…**）已经
-不是这份 kernel 了，**它的时间**也是旧 kernel 在 Apple M4 上量的 ⇒ 见 TODO-141。
+tiny 画布与 q4_k 的分块画布，45/45 全过，数字与报告逐个检查点同量级。**要更新的是记录
+本身**：`q4_k_tiled.json` 里记的 `shader_sha256`（28d8affc… → **8268d16d…**）已经不是
+这份 kernel 了 ⇒ **已就地更新**：哈希改成新的，另加一段 `remeasured`（这台机器上的正确性：
+45/45 过、最大相对 RMSE 2.16e-4、`decoded_rmse_over_2` 6.83e-5、`mp4_rmse_over_255_vs_cpu`
+**0.015583**、**分块 dispatch 1448 次、四个网格与 M4 那次逐项相同**），并写明**时间**仍是
+Apple M4 上量的**旧 kernel**（`precise` 会挡住收缩与重结合 ⇒ kernel 可能变慢）⇒ 见 TODO-141。

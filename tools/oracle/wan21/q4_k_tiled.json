@@ -27,7 +27,8 @@
   },
   "base": "054428ea86454b0289e33552fe0b600170acf3d8",
   "build": "cargo build --locked --release --features vulkan --bin rust-model-inference",
-  "shader_sha256": "28d8affc99451d6045288392c994dae340a676dc545bc27857a7d535d2333792",
+  "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+  "shader_sha256_note": "The kernel in the tree carries the `precise` markings, so its SPIR-V hashes to 8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c. The timings under `measurements` were taken with the kernel before those markings (28d8affc99451d6045288392c994dae340a676dc545bc27857a7d535d2333792); the correctness under `remeasured` was taken with this one. The markings keep the arithmetic from being contracted or reassociated, so the kernel may be slower than the one the timings describe.",
   "timing": "CLI wall seconds including startup, loading, generation and encoding. The four-step series traces one warmup separately per backend and rotates the order in three timed rounds. The twelve-step series uses one additional pair.",
   "four_step_trace": "Time from first DiT patch projection to last output projection. Step boundaries use patch projections. Projection groups [out,in] include host copies and waits. VAE ends at the ffmpeg banner. Device counters are cumulative up to the last DiT projection.",
   "measurements": {
@@ -510,6 +511,41 @@
       "live_allocation_bytes": 757853968,
       "peak_allocation_bytes": 757853968
     }
+  },
+  "remeasured": {
+    "date": "2026-12-22",
+    "why": "The `precise` markings changed the kernel, so the hash this record names no longer identifies the shader in the tree. The correctness was re-measured on another device; the timings were not, because they need an idle machine.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently (torch 2.8.0+cpu, transformers 4.53.3, diffusers 0.35.2, official code 9737cba9c1c3c4d04b33fcad41c111989865d315)",
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "noise_sha256": "165746c3e99aba2cbb946184e5ee4efdffc0be22323bc61218ef9d8dcdbfa29a",
+    "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+    "4/vulkan/cli": {
+      "count": 45,
+      "passed": 45,
+      "max_relative_rmse": 0.00021568949730206587,
+      "min_cosine": 0.9999999767411821,
+      "decoded_rmse_over_2": 0.00006834047479063477,
+      "decoded_mp4_normalized_rmse": 0.017797265494267182,
+      "mp4_rmse_over_255_vs_cpu": 0.015582804,
+      "tiled_q4_k": 1448,
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 960,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[1, 1, 5]": 8
+      }
+    },
+    "notes": [
+      "The tiled dispatch count and the grid distribution are the ones the Apple M4 run recorded: 1448 dispatches, same four grids.",
+      "The read-back edge for the grouped projection changes nothing here: before and after it the video is byte for byte the same.",
+      "The timings under `measurements` are still the Apple M4 ones and still describe the kernel before the `precise` markings."
+    ]
   },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
 }

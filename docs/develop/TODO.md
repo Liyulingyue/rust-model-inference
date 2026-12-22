@@ -6435,8 +6435,14 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
    （最大相对 RMSE 2.16e-4，`decoded_mp4` 的 normalized_rmse 0.017797 ≤ 0.03），
    设备对 CPU 的 `mp4_rmse_over_255` **0.015583**（报告里 0.016538737）⇒ **量级一致**。
 
-**剩下要做的事**：在 96×64、9 帧的画布上重量 q4_k 分块那一档的**时间**，把新数字与新的
-`shader_sha256` 写回 `tools/oracle/wan21/q4_k_tiled.json` ⇒ 然后本条即可结案。
-**参考环境与权重都已就位**（NVIDIA 机器：官方权重 + 报告同款 torch 2.8.0+cpu /
-transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`），缺的只是**机器空闲**
-（那一档量的是时间）。
+**已做**：正确性已在这台机器上核过并写回 `tools/oracle/wan21/q4_k_tiled.json` 的新段
+`remeasured`（45/45 过、最大相对 RMSE 2.16e-4、`decoded_rmse_over_2` 6.83e-5、
+`mp4_rmse_over_255_vs_cpu` 0.015583、分块 dispatch 1448 次且四个网格与 M4 那次逐项相同），
+顶层的 `shader_sha256` 也换成了新的（8268d16d…）并注明**时间**那段仍是 M4 上量的**旧
+kernel**。
+
+**剩下要做的事**：**只有时间** —— 在一台**空闲**的机器上重量 q4_k 分块那一档的时间（4 步与
+12 步、CPU / Auto / Vulkan 三档，轮换顺序各三轮），把新时间写回 `measurements` ⇒
+然后本条即可结案。**参考环境与权重都已就位**（NVIDIA 机器：官方权重 + 报告同款
+torch 2.8.0+cpu / transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`），
+缺的只是**机器空闲**。
