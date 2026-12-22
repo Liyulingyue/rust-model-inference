@@ -4237,6 +4237,12 @@ vocabulary band 上 ⇒ **不合并**（合并要引入「可选参数」，不�
 `TextRuntime::ranked_sampling() -> RankedSampling`（`{ top_k: bool, top_p: Option<f64>,
 seed: bool }`）。
 
+2026-12-22 #420 补充：`RankedSampling.top_k` 扩展为 `Option<usize>`，将 runtime 的
+top-k 默认值一并放入能力描述。`Some(0)` 表示支持覆盖且默认关闭 top-k 截断，`None`
+表示运行时不接受该覆盖，入口沿用通用默认值。MiniCPM5 和 EdgeInstant 都声明 `Some(0)`。
+已识别的 EdgeInstant 在 CLI 预校验中也使用同一能力值，以便 `--seed`、`--top-k` 和 `--top-p`
+到达原生推理入口。
+
 - **一个答案装两件事**：「收不收 per-request `top_p`」与「模型自己的默认 `top_p`」住在
   同一个值里（默认阈值属于它自己的能力）⇒ 这两件事没法各自漂移。
 - **HTTP 侧**：`parse_request` 的档位判定原先有**两个代理** —— arch 代理

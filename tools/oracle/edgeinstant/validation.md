@@ -219,3 +219,47 @@ RMI_PARITY_FILTER=qwen4.hc_mixed,qwen4.ple_gates,qwen4.output_logits,qwen35.gree
 93 次真实权重请求全部通过，30 组常规或分组 JEV 的 CLI/HTTP 选项概率最大绝对差均为 0。另在严格 Vulkan 的两个 KV 格式下分别关闭过滤跟踪，文本解码批次均为 `[19, 1, 1]`、图片均为 `[64, 21, 1, 1]`，与 `edgeinstant.input,edgeinstant.logits,edgeinstant.audio` 过滤跟踪的批次和生成文本一致。
 
 Q8_0、F16 KV、严格 Vulkan 另运行 `check_voice.py "$B" "$G/edgeinstant-q8_0.gguf" "$W/voice" --compute vulkan --kv-cache f16 --trace`，检查语音专属路由和带过滤跟踪的双工入口。CLI 朗读与 HTTP WAV 的 15,360 个 PCM 样本相同，HTTP WAV 与流式 PCM 同样相同（两项相对 L2 均为 0）。WebSocket 完成录音、非法 ACK 校验、边听边放标记、取消、再次回答及 12 帧播放确认。持续麦克风与播放时钟的验收仍见 [TODO-135](../../../docs/develop/TODO.md#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
+
+## PR 420 第二轮审阅与 main 合并复验（2026-12-22）
+
+将上游 `9911e95e2491038e18c096e669e4d21b60fd0814` 合入原 PR 头 `2d2a6950`，合并提交为 `96330f4f`，后续 CLI 预校验修正为 `6d22395ba6fee2b55d594dba3571304139e45baa`。TODO 文档以 main 为底稿保留完整内容，补回 EdgeInstant 的优先清单和 TODO-135，共增加 35 行。main 的其他 TODO 编号未碰撞。
+
+共享采样契约收敛到 `TextRuntime::ranked_sampling()`。其中 `top_k: Option<usize>` 同时表示运行时是否接受覆盖和自身默认值。EdgeInstant 采用 `Some(0)` 与 `top_p=Some(1.0)`，MiniCPM5 保留默认 `Some(0)` 和 GGUF 的 nucleus 默认值。其他不接收覆盖的运行时沿用通用采样参数。以 Q8_0 真权重检查原分支时，CLI 的全局预校验报 `--seed requires Z-Image components, --tts or --tts-model`。修订版将已识别的 Thinker 采样能力传入相同的通用校验，CLI 和 HTTP 使用同一能力值。独立的文字 TTS 及双工任务继续使用各自的参数契约。
+
+本机 Apple M4、4 线程、最大上下文 512、预填充 64、Q8_0 权重、固定 seed 42、温度 0.8、生成上限 6。CPU/F32 KV 使用裸 Thinker 和提示 `Tell me a short story about a fox.`，严格 Vulkan/F16 KV 使用 256×256 红色 PNG 和提示 `Describe this in a creative short phrase.`。CLI 与 `/v1/chat/completions` 在以下八个组合的输出文本全部相同。
+
+| 采样设置 | CPU 文本 | Vulkan 图片 |
+|---|---|---|
+| 省略 top-k / top-p | `In the misty glen` | `A bold canvas of red,` |
+| top-k 0 / top-p 1.0 | `In the misty glen` | `A bold canvas of red,` |
+| top-k 7 / top-p 0.8 | `In the quiet, misty` | `A vivid canvas of crimson,` |
+| top-k 1 / top-p 1.0 | `In the heart of the Whisper` | `A canvas of pure, vibrant` |
+
+复测 CLI 命令为 `--temp 0.8 --seed 42 --max-tokens 6 --threads 4 --max-context 512 --prefill-batch-size 64`，对显式设置附加 `--top-k`、`--top-p`。HTTP 对应字段为 `temperature`、`seed`、`max_tokens`、`top_k`、`top_p`。同一 CPU 样例的 `/v1/responses` 默认和限制设置也与 CLI 文本相同，返回的采样值分别为 0 / 1.0 和 7 / 0.8。两个配置的贪心 CLI 与合并前的二进制生成相同文本。严格 Vulkan 的服务器日志有实际 `decoder backend=Vulkan` 分发。
+
+裸 Thinker 的文本普通与分组 JEV 通过 CLI/HTTP 对拍，P(A) 分别为 0.9999957085 和 0.9999970198，选项均为 A。用同一服务分别请求 `/v1/jev/image` 与 `/v1/jev/image_grouped`，两次均返回 HTTP 400，错误为 `EdgeInstant media requires --mmproj`。投影器具备独立的 `ProjectorFamily::EdgeInstant`，其模型专用标记也用于拒绝与通用 Qwen 投影器的错配。
+
+使用真实 Q8_0 主权重及配套投影器运行 `EDGEINSTANT_GGUF="$G/edgeinstant-q8_0.gguf" cargo test --locked --profile release-fast --features vulkan,parity-trace --test edgeinstant -- --include-ignored`，三项测试全过，包含固定 tokenizer、三个媒体类型的原生 projector family 及错误配对拒绝。
+
+`cargo test --locked --profile release-fast --lib` 在原 PR 和最终代码上分别为 2287 / 2328 通过、161 忽略、1 失败。失败名单与数值相同，均为 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`，在 tokens=5、width=12、stride=16、offset=4 时对应 F32 bit pattern 为 3236000121 与 3236000120。该文件的 Git 内容与原分支一致。新增的采样默认值、CLI 预校验、专属投影器及无投影器 JEV 单测通过。
+
+`cargo check --locked --profile release-fast --lib` 和 `cargo check --locked --profile release-fast --features vulkan,parity-trace --lib --bins` 通过。上游 MiniCPM5 接入实际使用了 `new_with_prepared_lowbit_device`、`TextTurn` 和 `ToolOutput`，共享的 Qwen35 `processed_tokens` 访问器及其纯测试快照辅助函数已限定在测试编译。三类点名的 dead-code 诊断均消失。main 和合并后的二进制目标均为 9 个，默认值审计匹配 150 个类型，346 个 shader manifest 哈希完整。
+
+将 main 的 Git 归档独立构建为相同的 `release-fast`、`vulkan,parity-trace` CLI/server，复测共享调用方。
+
+- Qwen4-35B-A3B UD-Q4_K_S 使用上一轮的两个提示、F32 KV、四线程、六步解码及相同的四项过滤检查点。英文 CPU/Auto 各 745 条，中文 CPU/Auto 各 950 条。总计 3390 条记录和 12,677,448 个 F32 元素，与独立 main 和上轮修订版的记录均逐位相同。Auto 的 12 次最终 HC 混合实际走 Vulkan。CPU/Auto 的全词表 logits 最大绝对误差 1.90735e-6、最大相对 RMSE 6.87416e-8，greedy IDs 全部相同。
+- MiniCPM5-15B-A2.5B Q4_K_M 使用 CPU、F32 KV、四线程、上下文 128，提示 `Write a short creative sentence about a fox.`，温度 0.8、seed 42、上限 5。三个设置（默认、显式 top-k 0、top-k 7 / top-p 0.8）的 CLI、HTTP chat、HTTP responses 在 main 与修订版的文本均为 `The fox slipped through the`。前两个设置返回 top-k 0、top-p 0.949999988079071，第三个返回 7、0.8。保留了 GGUF 的 nucleus 默认值。
+- Qwen3-0.6B Q8_0 作为通用采样能力的调用方，CPU/F32 KV、温度 0、提示 `The capital of France is`、上限 4。main 与修订版的 CLI 生成文本和 HTTP chat 文本均为 `The capital of France`。
+
+继续使用 `validate.py` 和原 `fixtures.json` 回归 EdgeInstant Q8_0，F32 KV 测文本、图片的 CLI/HTTP 生成，F16 KV 测文本、图片、音频的 CLI/HTTP 生成以及普通和分组 JEV，音频另测 HTTP SSE。
+
+| KV | CPU | Auto（实际 Vulkan） | 严格 Vulkan |
+|---|---:|---:|---:|
+| F32 | 4/4 | 4/4 | 4/4 |
+| F16 | 19/19 | 19/19 | 19/19 |
+
+共 69 次真实权重请求通过，18 组 JEV 的 CLI/HTTP 概率均相同。对照上一轮同权重、后端、KV 和输入的 15 次 CLI 生成，60 个检查点中 10,454,016 个 F32 元素及全部输入 ID 逐位一致，18 组 JEV 的跨提交概率最大绝对差为 0。两种 KV 的严格 Vulkan 文本和图像预填充批次分别为 `[19, 1, 1]`、`[64, 21, 1, 1]`，开关 EdgeInstant 过滤跟踪的批次及生成内容一致。
+
+BF16/F16 KV 另在 CPU、严格 Vulkan 上各运行 8 次文本和图片 CLI/HTTP 生成及普通 JEV。CLI 输入 ID、六步 greedy ID 与 `fixtures.json` 的官方参考一致，CLI/HTTP 文本及同后端候选概率完全相同。CPU/Vulkan 六行全词表 logits 最大绝对误差为 0.085976，最大相对 RMSE 为 0.0066084，跨设备 JEV 概率最大绝对差为 3.97563e-5。沿用原有 ID 与概率验收标准，浮点归约差异以误差记录。
+
+Q8_0、F16 KV、严格 Vulkan 的 `check_voice.py --trace` 复测通过。CLI 朗读、HTTP WAV 与流式 PCM 的 15,360 个样本完全相同，两项相对 L2 均为 0。WebSocket 处理非法 ACK、打断、重新回答并确认 12 帧。持续实时性能仍见 TODO-135。
