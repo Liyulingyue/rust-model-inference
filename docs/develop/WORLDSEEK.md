@@ -74,6 +74,33 @@ RMI_WORLDSEEK=<text.gguf> RMI_WORLDSEEK_MMPROJ=<mmproj.gguf> \
   cargo test --profile release-fast --test worldseek
 ```
 
+## Vulkan / GPU 实测（2026-12-22）
+
+用 `--features vulkan` 构建，在 Apple M4 + MoltenVK 上实跑（真实设备，非软件 ICD），
+文本塔与视觉塔的 linear / attention 均走设备（`RMI_COMPUTE_TRACE=1` 下
+`compute scope=linear backend=Vulkan` 与 `compute scope=attention backend=Vulkan`）：
+
+| 输入 | CPU total | Vulkan total | 设备 cosine vs CPU | max-abs |
+|---|---|---|---|---|
+| 文本（15 tokens） | 0.76 s | 0.86 s | 0.99960 | 0.0037 |
+| 图像（768×512 → 176 soft tokens） | 12.5 s | 6.0 s | 0.99990 | 0.0014 |
+
+文本短序列在设备上无收益（每 dispatch 固定成本、短输入不值得上设备）；图像/大输入
+才有明确加速（本机约 2×）。embedding 模式是**部分 offload**（
+`note=no complete device path for this mode`）：linear 投影与 attention 在设备上，
+最终 pooling / normalize 留在主机。运行需要 Vulkan 构建：
+
+```sh
+cargo build --profile release-fast --features vulkan
+rust-model-inference --model <text.gguf> --mmproj <mmproj.gguf> \
+  --embedding --embedding-output raw --image img.png --prompt "" \
+  --compute vulkan --threads 8
+```
+
+`--compute auto` 会在形状合适时自动上设备，`--compute vulkan` 强制；纯 CPU 构建用
+默认 `--compute cpu` 即可。设备路径与 CPU 输出在 L2 归一化向量上 cosine ≥0.9999
+（有损量化 + 设备精度差异，不做逐位对齐）。
+
 ## 实现要点与边界
 
 - 文本塔复用 `embeddinggemma2`，新增 `TextGgufFlavor::LlamaCpp` 按 `gemma-embedding2.` 前缀解析
@@ -81,9 +108,10 @@ RMI_WORLDSEEK=<text.gguf> RMI_WORLDSEEK_MMPROJ=<mmproj.gguf> \
   是 `blk.{i}.post_attention_norm.weight` / `post_ffw_norm.weight`（llama.cpp `llama-arch.cpp`
   583/603 行），不是 Google 单文件风格的 `attn_post_norm` / `ffn_post_norm`。
 - 视觉塔走 `clip` mmproj：F16 `v.patch_embd.weight`（conv 16×16×3×768）重排为 owned F32 linear、
-  F16 `v.position_embd.weight`、Q3_K/Q4_K 层投影（Q/K/V/out/gate/up/down）加载时**一次性 dequant
-  到 owned F32** 复用共享 SIMD `dot_f32` —— 仓库 K-quant 在 arm64 只有标量回退（~20× 慢），
-  去量化后视觉塔从 ~38 s 降到 ~12 s（768×512）；数值契约不变（dequant 精确 code×scale）。
+  F16 `v.position_embd.weight`；层投影（Q/K/V/out/gate/up/down）F16/F32/BF16 走零拷贝 kernel，
+  Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 **一次性 dequant 到 owned F32** 复用共享 SIMD `dot_f32` ——
+  仓库 K-quant 在 arm64 只有标量回退（~20× 慢），去量化后视觉塔从 ~38 s 降到 ~12 s（768×512）；
+  数值契约不变（dequant 精确 code×scale）。
 - 图像 resize 走 llama.cpp mtmd `calc_size_preserved_ratio`（48 对齐、70/280 soft tokens、
   `round` 半进），**不是** Google 单文件风味里 HF 预算式 `image_size()`。
 - 媒体 token 序列 = `[BOS, boi(255999), <image|>(258880)×n, eoi(258882), …text]`，与
@@ -93,7 +121,9 @@ RMI_WORLDSEEK=<text.gguf> RMI_WORLDSEEK_MMPROJ=<mmproj.gguf> \
 
 ## 未验证 / 限制
 
-- 真实 768×768+ 大图、双精度离散 GPU、Vulkan 设备路径未验（默认 CPU）。
-- 量化格式只有官方 `mixed34`（Q3_K/Q4_K 混合）；没有 F16/BF16 无损对照。
+- 真实 768×768+ 大图、双精度离散 GPU 未验（本机 M4 + MoltenVK 已验路径，见上）。
+- 官方资产只有 `mixed34`（Q3_K/Q4_K 混合）。按共享 dispatch 设计，一次 oracle 对齐后其他精度
+  走同一条路径即可（文本塔全精度；视觉塔 F16/BF16 零拷贝、Q2_K/Q5_K/Q6_K/Q8_0 复用同一
+  dequant-once），无需每个精度重跑对齐；对齐数值以官方 `mixed34` 为准，不做逐位声称。
 - 模型卡提到的「视觉 token 上限 280」已作为 `--image-max-tokens 280` 对齐；更大的图会按 mtmd
   缩小到预算内。

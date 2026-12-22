@@ -226,6 +226,86 @@ mod tests {
         EMPTY_SOURCE.get_or_init(|| Arc::new(EmptySource))
     }
 
+    fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mmproj_loader_dequants_kquant_and_q80_rows() {
+        use crate::ops::quant::{
+            dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_k, dequantize_row_q5_k,
+            dequantize_row_q6_k, QK_K,
+        };
+        let n_in = QK_K; // one K-quant block per row
+        let n_out = 4;
+        let cases: &[(GGMLType, usize, fn(&[u8], &mut [f32]))] = &[
+            (
+                GGMLType::Q2K,
+                crate::ops::quant::BLOCK_Q2K_SIZE,
+                dequantize_row_q2_k,
+            ),
+            (
+                GGMLType::Q3K,
+                crate::ops::quant::BLOCK_Q3K_SIZE,
+                dequantize_row_q3_k,
+            ),
+            (
+                GGMLType::Q4K,
+                crate::ops::quant::BLOCK_Q4K_SIZE,
+                dequantize_row_q4_k,
+            ),
+            (
+                GGMLType::Q5K,
+                crate::ops::quant::BLOCK_Q5K_SIZE,
+                dequantize_row_q5_k,
+            ),
+            (
+                GGMLType::Q6K,
+                crate::ops::quant::BLOCK_Q6K_SIZE,
+                dequantize_row_q6_k,
+            ),
+        ];
+        for (i, (qtype, block_bytes, dequantize_row)) in cases.iter().enumerate() {
+            let row_bytes = n_in / QK_K * block_bytes;
+            let payload = pseudo_random_bytes(0xBEEF + i as u64, n_out * row_bytes);
+            let mut expected = vec![0.0f32; n_out * n_in];
+            for row in 0..n_out {
+                let row_bytes_slice = &payload[row * row_bytes..(row + 1) * row_bytes];
+                dequantize_row(row_bytes_slice, &mut expected[row * n_in..(row + 1) * n_in]);
+            }
+            let data = super::dequant_mmproj_to_f32(&payload, *qtype, n_in, n_out, "w").unwrap();
+            assert_eq!(data, expected, "{qtype:?}: row dequant mismatch");
+        }
+
+        // Q8_0 uses 32-element blocks of 34 bytes (f16 scale + 32 x i8).
+        let q80_n_in = 64; // two blocks per row
+        let q80_n_out = 3;
+        let q80_row_bytes = q80_n_in / 32 * 34;
+        let payload = pseudo_random_bytes(0xC0DE, q80_n_out * q80_row_bytes);
+        let mut expected = vec![0.0f32; q80_n_out * q80_n_in];
+        for row in 0..q80_n_out {
+            let bytes = &payload[row * q80_row_bytes..(row + 1) * q80_row_bytes];
+            for bi in 0..q80_n_in / 32 {
+                let boff = bi * 34;
+                let d = f32::from(half::f16::from_le_bytes([bytes[boff], bytes[boff + 1]]));
+                for j in 0..32 {
+                    expected[row * q80_n_in + bi * 32 + j] = bytes[boff + 2 + j] as i8 as f32 * d;
+                }
+            }
+        }
+        let data = super::dequant_mmproj_to_f32(&payload, GGMLType::Q8_0, q80_n_in, q80_n_out, "w")
+            .unwrap();
+        assert_eq!(data, expected, "Q8_0: row dequant mismatch");
+    }
+
     /// The pre-blocking attention, kept as the A/B reference. It is one
     /// (query, head) task at a time with a scalar value reduction -- the form
     /// `cpu_attention` had before the query blocks.
@@ -587,8 +667,8 @@ fn linear_from_gguf<'a>(
 }
 
 /// Load a linear from the `clip` mmproj, keeping the F16/F32/BF16 weights
-/// borrowed and dequantizing K-quantized (Q3_K/Q4_K) weights to an owned F32
-/// buffer once at load time.
+/// borrowed and dequantizing block-quantized (Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0)
+/// weights to an owned F32 buffer once at load time.
 ///
 /// The repo's K-quant kernels only have a SIMD path on x86 (AVX2); on arm64
 /// they fall back to a scalar per-block dot loop that is ~20x slower than the
@@ -606,7 +686,6 @@ fn linear_from_gguf_mmproj<'a>(
     n_out: usize,
 ) -> Result<Linear<'a>, String> {
     use crate::core::tensor::GGMLType;
-    use crate::ops::quant::{dequantize_row_q3_k, dequantize_row_q4_k, QK_K};
     let info = source
         .tensor_info(name)
         .ok_or_else(|| format!("Missing tensor: {name}"))?;
@@ -624,10 +703,9 @@ fn linear_from_gguf_mmproj<'a>(
     if bytes.len() != expected {
         return Err(format!("Invalid tensor data length for {name}"));
     }
-    let block_size = match info.ggml_type {
-        GGMLType::Q3K => crate::ops::quant::BLOCK_Q3K_SIZE,
-        GGMLType::Q4K => crate::ops::quant::BLOCK_Q4K_SIZE,
-        // Non-K-quantized weights keep the borrowed zero-copy kernel.
+    // Non-K-quantized weights keep the borrowed zero-copy kernel; the
+    // block-quantized ones are dequantized to owned F32 once at load time.
+    match info.ggml_type {
         GGMLType::F16 | GGMLType::F32 | GGMLType::BF16 => {
             return Ok(Linear {
                 weight: Weight::from_quantized(QuantizedTensor::from_bytes(
@@ -638,9 +716,70 @@ fn linear_from_gguf_mmproj<'a>(
                 )),
             });
         }
-        other => {
-            return Err(format!("{name}: unsupported mmproj weight dtype {other:?}"));
+        qtype => {
+            let data = dequant_mmproj_to_f32(bytes, qtype, n_in, n_out, name)?;
+            Ok(Linear {
+                weight: Weight::from_quantized(QuantizedTensor::F32 { data, n_in, n_out }),
+            })
         }
+    }
+}
+
+/// Dequantize a block-quantized mmproj linear payload to owned F32 rows.
+///
+/// Q8_0 uses 32-element blocks (34 bytes each) while the K-quants walk
+/// QK_K=256-element blocks, so the geometry is handled per family.
+fn dequant_mmproj_to_f32(
+    bytes: &[u8],
+    ggml_type: crate::core::tensor::GGMLType,
+    n_in: usize,
+    n_out: usize,
+    name: &str,
+) -> Result<Vec<f32>, String> {
+    use crate::core::tensor::GGMLType;
+    use crate::ops::quant::{
+        dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_k, dequantize_row_q5_k,
+        dequantize_row_q6_k, QK_K,
+    };
+    // Q8_0 uses 32-element blocks (34 bytes) instead of the QK_K=256 block the
+    // K-quants walk, so it gets its own geometry.
+    if ggml_type == GGMLType::Q8_0 {
+        const BLOCK_Q8_0: usize = 34;
+        if n_in % 32 != 0 {
+            return Err(format!(
+                "{name}: Q8_0 rows must be a multiple of 32, got {n_in}"
+            ));
+        }
+        let row_bytes = n_in / 32 * BLOCK_Q8_0;
+        if bytes.len() != n_out * row_bytes {
+            return Err(format!(
+                "{name}: Q8_0 payload {} != {} rows x {row_bytes}",
+                bytes.len(),
+                n_out
+            ));
+        }
+        let n = n_in * n_out;
+        let mut data = vec![0.0f32; n];
+        for out in 0..n_out {
+            let row = &bytes[out * row_bytes..(out + 1) * row_bytes];
+            let slot = &mut data[out * n_in..(out + 1) * n_in];
+            for bi in 0..n_in / 32 {
+                let boff = bi * BLOCK_Q8_0;
+                let scale = crate::ops::f16_to_f32(u16::from_le_bytes([row[boff], row[boff + 1]]));
+                for j in 0..32 {
+                    slot[bi * 32 + j] = row[boff + 2 + j] as i8 as f32 * scale;
+                }
+            }
+        }
+        return Ok(data);
+    }
+    let block_size = match ggml_type {
+        GGMLType::Q2K => crate::ops::quant::BLOCK_Q2K_SIZE,
+        GGMLType::Q3K => crate::ops::quant::BLOCK_Q3K_SIZE,
+        GGMLType::Q4K => crate::ops::quant::BLOCK_Q4K_SIZE,
+        GGMLType::Q5K => crate::ops::quant::BLOCK_Q5K_SIZE,
+        GGMLType::Q6K => crate::ops::quant::BLOCK_Q6K_SIZE,
+        other => return Err(format!("{name}: unsupported mmproj weight dtype {other:?}")),
     };
     if n_in % QK_K != 0 {
         return Err(format!(
@@ -661,15 +800,16 @@ fn linear_from_gguf_mmproj<'a>(
     for out in 0..n_out {
         let row = &bytes[out * row_bytes..(out + 1) * row_bytes];
         let slot = &mut data[out * n_in..(out + 1) * n_in];
-        match info.ggml_type {
+        match ggml_type {
+            GGMLType::Q2K => dequantize_row_q2_k(row, slot),
             GGMLType::Q3K => dequantize_row_q3_k(row, slot),
             GGMLType::Q4K => dequantize_row_q4_k(row, slot),
+            GGMLType::Q5K => dequantize_row_q5_k(row, slot),
+            GGMLType::Q6K => dequantize_row_q6_k(row, slot),
             _ => unreachable!("matched above"),
         }
     }
-    Ok(Linear {
-        weight: Weight::from_quantized(QuantizedTensor::F32 { data, n_in, n_out }),
-    })
+    Ok(data)
 }
 
 struct VisionLayer<'a> {
