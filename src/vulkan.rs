@@ -2402,6 +2402,29 @@ impl VulkanContext {
         );
     }
 
+    /// Make the device's writes visible to the host.
+    ///
+    /// The host reads a mapped arena straight out of its mapping, and the
+    /// device wrote it. A fence wait alone leaves the write in the device's
+    /// cache on a device whose host memory is cached on the device side too,
+    /// and the host then reads the previous contents of the range it asked
+    /// for. The barrier says the writes reach the host.
+    pub(crate) unsafe fn host_read_barrier(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&barrier),
+            &[],
+            &[],
+        );
+    }
+
     fn create_instance(
         entry: &ash::Entry,
     ) -> Result<

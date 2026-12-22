@@ -170,9 +170,11 @@ fn device_sampling_handles_tail_tokens_and_repetition() {
             ops.write_f32(logits, values).unwrap();
             ops.write_f32(output, &[f32::from_bits(sticky), f32::NAN])
                 .unwrap();
-            let commands = TokenCommands::begin(context).unwrap();
+            let mut commands = TokenCommands::begin(context).unwrap();
             ops.record_sampling(&commands, scratch, logits, output, vocab, step)
                 .unwrap();
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
             commands.submit_and_wait().unwrap();
             let result = ops.read_f32(output, 2).unwrap();
             (result[0].to_bits(), result[1].to_bits())

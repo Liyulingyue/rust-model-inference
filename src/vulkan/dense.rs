@@ -1874,13 +1874,19 @@ impl DenseVulkanSession {
         }
         let mut token = None;
         match output {
-            DenseOutput::None => commands.submit_and_wait()?,
+            DenseOutput::None => {
+                // The host reads what this submission writes.
+                commands.host_reads_arena();
+                commands.submit_and_wait()?
+            }
             DenseOutput::Logits => {
                 if self.f32_resident {
                     self.logits.resize(config.vocab, 0.0);
                     self.ops
                         .submit_read_f32(commands, self.layout.logits, &mut self.logits)?;
                 } else {
+                    // The host reads what this submission writes.
+                    commands.host_reads_arena();
                     commands.submit_and_wait()?;
                     self.logits
                         .copy_from_slice(self.ops.read_f32(self.layout.logits, config.vocab)?);
