@@ -3217,9 +3217,9 @@ impl BatchedLinearRuntime {
 
         // Begin command buffer once, record all dispatches.
         #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
+        let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
+        let mut commands = TokenCommands::begin(context)?;
         let prequantize_q8k = group
             .iter()
             .all(|(_, spec, _, _)| !spec.uses_f32_input() && spec.format.uses_q8k_activation())
@@ -3265,6 +3265,10 @@ impl BatchedLinearRuntime {
             )?;
             output_regions.push(output_region);
         }
+        // The caller reads the output regions out of the mapping right
+        // after this submission, so the device's writes have to have
+        // reached the host by then.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         Ok(output_regions)
     }

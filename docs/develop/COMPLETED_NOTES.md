@@ -4419,6 +4419,12 @@ Unlimited-OCR、Hunyuan、Nemotron-H、Timestral、Yue2、Qwen4-HC、Expert-Wind
 注释里写着这条契约（「The caller has to put a barrier before anything that reads what this
 projection writes」），只是没人放 ⇒ **契约写在注释里不等于契约成立**。
 
-**扫描口径**（可以照着再查）：**「提交」与「读回」之间必须隔着这条边**。脚本按这个口径
-扫完 `src/`，剩下的那一处是 `read_f32_region` 的映射分支 —— 它读的是**上一次**提交的结果，
+**扫描口径**（可以照着再查）：**写那个区域的提交里必须带着这条边**。脚本按这个口径扫完
+`src/`，剩下的那一处是 `read_f32_region` 的映射分支 —— 它读的是**上一次**提交的结果，
 那次提交自己带着边 ✓。
+
+**⇒ 这条口径本身漏了一处，是被 Wan21 的分支撞出来的**：`record_group_matmul`（共享的
+linear executor 用的分组投影）**在函数内部提交**、把输出区域**返回给调用方**去读 ⇒
+提交与读回之间没有「同一次提交」可插边 ⇒ 边必须加在**那个内部提交**上。脚本按
+「读回点前面 90 行里有 submit」来找 ⇒ 这种「提交藏在 helper 里」的写法它看不见 ⇒
+⇒ **口径要写成「写那个区域的提交」**（按写入方找，不是按读回方找）⇒ 已修。
