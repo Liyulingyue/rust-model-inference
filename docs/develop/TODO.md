@@ -794,22 +794,33 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       一起保存，不只是截断。
       (2) **monolith trunk**（llama / lfm2 / lfm25 / lfm2moe / nemotron_h / falcon-h1 …）
       要先拆出 session API。
-      (3) **设备 session**：`--compute vulkan` / `auto` 建起常驻 session 时不共用，每个
-      pass 仍完整 prefill（`Qwen3Session::truncate_kv` / `restore_kv_prefix` 对设备
-      session 明确返回错误）。这条路径每 pass 还会重建常驻 session、重新上传权重，比
-      KV 共用更值得先做；`DenseVulkanSession` 的 `commit_state.truncate` 是现成的回退
-      原语，缺的是让 session 活过单个 pass。
+      (3) **设备 session**：**已做（2026-12-22）** —— `Qwen3Session::truncate_kv` 不再对
+      设备 session 报「不能回滚」，而是先回退设备缓存
+      （`DenseVulkanSession::truncate` → `commit_state.truncate`，现成的回退原语）再回退
+      主机影子；`restore_kv_prefix` 仍限主机（设备行只有设备前向写得动）。JEV 的
+      `PassForwards` 改成**常驻 session**：一个 pass 结束后 session 留着它的行，下一个
+      pass 回到公共前缀、只前向尾部。实测（L20，Qwen3-0.6B-Q8_0，10 KiB context，
+      4 题）：每题 9.7 s → **0.25 s**（K=4 总 39 s → 10.4 s），「每 pass 从空缓存重来」
+      的告警消失。契约与教训见 COMPLETED_NOTES §4.65。
       (4) **只在相邻两个 pass 之间共用**：换 mode 就换 system prompt，prompt 从第一个
       system token 起分叉，没有可共用的前缀（Score 模式那题实测没有提速）。按公共前缀
       重排 pass 能共用得更多，但会改变输出的顺序。
-- [ ] **JEV Shared prefix batching** — 多个 `--jev-question` 不仅共享 prefix，
-      还可以把 K 个不同 question 的最后 token batch 成一次前向（拼接
-      成 `[prefix; q1_suffix; q2_suffix; ...; qK_suffix]`，attention 阶段
-      mask 让 K 个问题互不干扰）。当 K 个 question 文本相似度高时（典型
-      客服路由、FAQ 分类场景），可以把 prefill 提速近 K×。
-      需要先解决：不同 question 的 last-token 位置索引；padding 到统一
-      长度；attention mask 的构造。当前架构（每 question 一个独立 session）
-      完全不支持此模式，需要结构化改造。
+- [ ] **JEV 多问题合成一次前向（不是共享 prefix）** — 原设想是把 K 个 question 的尾部
+      拼成一次前向（`[prefix; q1_suffix; ...; qK_suffix]`，attention 用 block-diagonal
+      mask 让 K 题互不干扰），声称「prefill 提速近 K×」。
+      **前提已被实测否掉**（2026-12-22，Qwen3-0.6B-Q8_0，4 线程，context 10104 B /
+      3600 汉字）：
+      - K=8 总 282 s vs K=1 总 223 s ⇒ prefix 共享已经把「近 K×」拿到了（K=8 的第
+        2..8 题各 ~7.9 s，第 1 题 217 s 吃掉了整段 context）。
+      - 每题 ~7.9 s 随 context **线性**涨（900 字 1.9 s / 1800 字 4.8 s / 3600 字
+        7.7 s）⇒ 成本是 **suffix 对长 prefix 的 attention**，不是权重读取，也不是 chunk
+        对齐的余数（chunk 16/32/64/128 扫过，每题 7.5–8.5 s，无差别）。
+      - ⇒ 合成一次前向省的是权重读取与 KV 拷贝，**摊薄不了那笔 attention**；要摊薄只能
+        让 prefix 的 KV 更小（量化/低秩），不是 mask 能解决的。
+      - 另有一层：block-diagonal mask 要改 CPU 与 Vulkan 的 attention 内核，而 CPU↔GPU
+        的逐位口径（§1）不允许 mask 改变归约顺序。
+      ⇒ 降为低优先级：等 KV 量化把 suffix 读 cache 的成本降下来之后再评估。
+      完整数据与契约见 COMPLETED_NOTES §4.65。
 - [ ] **JEV instruct-tuned GGUF 文档** — 现状：本地 `models/qwen3-0.6b-gguf/`
       只有 base model Qwen3-0.6B（IQ4_NL / Q4_0 / Q8_0 等量化），不是
       Instruct 变体。OpenJEV 锁定 Qwen3-4B-Instruct-2507。要让 JEV 输出
