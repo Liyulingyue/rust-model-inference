@@ -430,7 +430,9 @@ fn device_chain_seed(
 /// variable to 0 to keep the two submissions apart.
 #[cfg(feature = "vulkan")]
 fn device_chain_merge(scratch: &Qwen35Scratchpad) -> bool {
-    if std::env::var("RMI_QWEN4_VULKAN_CHAIN_MERGE").as_deref() == Ok("0") {
+    // The chain reads the same switch: it has to know whether a recurrent
+    // layer is one submission or two before it records the next one.
+    if !crate::vulkan::qwen4_chain::chain_merge_enabled() {
         return false;
     }
     device_chain(scratch)
