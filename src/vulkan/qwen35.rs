@@ -1896,6 +1896,8 @@ impl Qwen35VulkanSession {
     #[cfg(feature = "parity-trace")]
     fn submit_before_trace(&self, commands: &mut TokenCommands<'_>) -> Result<(), VulkanError> {
         if self.ops.arena_needs_staging() {
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
             commands.submit_and_reopen()?;
         }
         Ok(())
@@ -2432,6 +2434,8 @@ impl Qwen35VulkanSession {
                 // The readback needs the dispatches of this layer to be
                 // done, so the chunk is submitted and a fresh command buffer
                 // takes over.
+                // The host reads what this submission writes.
+                commands.host_reads_arena();
                 commands.submit_and_wait()?;
                 let mut values = vec![0.0f32; rows * config.n_embd];
                 self.ops.read_f32_into(self.layout.x, &mut values)?;
@@ -2570,6 +2574,8 @@ impl Qwen35VulkanSession {
         // Submit the chunk and keep the guard: the trace reads below go
         // through this command buffer, and the submission lock is not
         // reentrant.
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_reopen()?;
         #[cfg(feature = "parity-trace")]
         self.trace_region(
@@ -2614,6 +2620,8 @@ impl Qwen35VulkanSession {
             config.n_embd,
             projection_rows,
         )?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_reopen()?;
 
         #[cfg(feature = "parity-trace")]
@@ -2946,6 +2954,8 @@ impl Qwen35VulkanSession {
                 rows,
             )?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
 
         let mut head_hidden = vec![0.0; rows * n_embd];
@@ -3103,7 +3113,7 @@ impl Qwen35VulkanSession {
                 "Qwen3.5 Vulkan recurrent replay needs the captured layer projections".into(),
             ));
         }
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         let mut recurrent_index = 0usize;
         for (layer_index, &physical) in self.plan.iter().enumerate() {
             let bindings = &self.layers[physical];
@@ -3122,6 +3132,8 @@ impl Qwen35VulkanSession {
             )?;
             recurrent_index += 1;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         self.ops
             .read_f32_into(self.layout.conv_state, &mut self.conv_state)?;

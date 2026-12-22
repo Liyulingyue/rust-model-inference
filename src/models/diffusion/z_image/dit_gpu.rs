@@ -622,6 +622,8 @@ impl DitGpuSession {
         for _ in 0..iterations {
             let mut commands = TokenCommands::begin(self.context)?;
             record(&mut commands)?;
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
             commands.submit_and_wait()?;
         }
         let elapsed = start.elapsed().as_secs_f64() / iterations as f64;
@@ -674,6 +676,8 @@ impl DitGpuSession {
                 }
             }
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let elapsed = start.elapsed().as_secs_f64();
         Ok(elapsed / (iterations * layers.len()) as f64)
@@ -1197,6 +1201,8 @@ mod f16_contract_tests {
                 )
             }
             .unwrap();
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
             commands.submit_and_wait().unwrap();
             session.ops.read_f32_into(layout.out, &mut output).unwrap();
             let expected = -256.0 * FFN_WIDTH as f32;
