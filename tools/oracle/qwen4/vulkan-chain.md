@@ -710,6 +710,48 @@ attention 输出写进块区」这一步留在原地 ✓ —— 录制只录命�
 
 **行为**：门禁 8/8 ✓；64 token 生成与 main 逐字相同 ✓（合并开与关两种模式都验过 ✓）。
 
+### 设备侧的时间都在哪（2026-12-22 的 GPU 时间戳）
+
+把一次 decode 的每个 mark 的间隔按名字汇总（4 个 token，`RMI_GPU_TIMESTAMPS=1` ✓），
+设备自己的时间的分布是：
+
+| 段 | 占设备时间 | 每次 | 说明 |
+| --- | ---: | ---: | --- |
+| `hc.lowrank` | **32.5%** | 38.9 µs | mixer's 8192→256 低秩投影 |
+| `moe.gate_up` | 15.3% | 120.8 µs | 8 个专家的 gate/up，**约 208 GB/s ✓（DRAM 上限）** |
+| `gdn.scan` | 11.5% | 98.2 µs | SSM 扫描 |
+| `moe.down` | 7.0% | 59.4 µs | 8 个专家的 down，**约 212 GB/s ✓（上限）** |
+| `gdn.qkv` | 6.8% | 94.0 µs | |
+| `hc.gate` | 3.3% | 30.5 µs | mixer's 256→8192 |
+| `moe.router` | 3.0% | 57.3 µs | |
+| `hc.norms` | 2.7% | 24.6 µs | 4 个 RMS norm（并行 ✓），**纯 dispatch 延迟** |
+
+**=> 除了 mixer's 低秩投影，设备的活基本都在 DRAM 的上限附近 ✓；低秩投影是唯一
+一块「设备闲着」的地方。**
+
+#### 低秩投影为什么慢：4 个 workgroup
+
+k-quant 的 matmul kernel（`shaders/glsl/q5_0_matmul.comp` ✓）是「**一个 lane 负责
+一个输出行**」的设计 ✓，所以 64 行一个 workgroup ✓（`max_output_rows.div_ceil(64)`
+✓）。8192→256 就是 **4 个 workgroup ✓** —— 一台有上百个 SM 的设备上跑 4 个
+workgroup ✓，96% 的设备闲着 ✓，带宽只有 ~40 GB/s ✓（上限 ~250 ✓）。
+
+**为什么不能拆？** 因为归约顺序被数值契约钉死 ✓：kernel 里 `precise float sum`
+逐块串行累加 ✓，跟 host 的 `src/ops/kernel/q5_0/scalar.rs` 一个顺序 ✓，**拆成
+多段并行就得换顺序，末位就变了 ✓**。
+
+**试过的两条路**：
+1. **仓库里的 split-k kernel**（`RMI_QWEN4_VULKAN_HC_SPLIT_K=1` ✓）：低秩投影
+   **快 4× ✓**（626 → 159 µs ✓），**但门投影也被一起带上了 split-k，慢 7.5× ✗**
+   （42.6 → 321.6 µs ✓，因为它给 8192 个输出行各开一个 workgroup ✓）→ 端到端
+   **慢 1.9% ✗**（6 轮顺序平衡 ✓）。
+2. **split-k 的数值**：**过不了行为门禁 ✗**（4/8 的答案与金标准不符 ✓ —— 归约顺序
+   变了 ✓）。所以 split-k **不能开** ✓。
+
+**=> 结论：低秩投影要提速，必须写一个「归约顺序不变、但并行度更高」的 kernel ✓**
+（TODO 里那条「dense GEMM kernel 本身（M 小的时候的 tiling / split-K）」✓ 就是
+这件事 ✓）。
+
 ## 还没做到的
 
 1. **一次提交覆盖多层**。现在的两次提交是 host 的稀疏注意力切出来的：Q/K/V 要回 host 做
