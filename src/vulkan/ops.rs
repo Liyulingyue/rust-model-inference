@@ -17762,6 +17762,191 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Vulkan device (including software ICDs)"]
+    fn qwen35_half_kv_attention_matches_padded_cpu_on_device() {
+        use super::*;
+
+        const DIM: usize = 4;
+        const HEADS: usize = 2;
+        const LAYERS: usize = 2;
+        const PREFIX: usize = 254;
+        const ROWS: usize = 3;
+        const TOKENS: usize = PREFIX + ROWS;
+        const CAPACITY: usize = 263;
+        const Q_WIDTH: usize = HEADS * DIM;
+        const CACHE_LEN: usize = LAYERS * CAPACITY * DIM;
+
+        // Use the actual dense-prepare shader to fill layer one. The inputs
+        // have unit RMS and identity RoPE, so the keys and queries have a
+        // simple independent CPU reference. V is deliberately rounded in F16.
+        let signed = |i: usize| if i * 7 % 11 < 5 { -1.0 } else { 1.0 };
+        let queries: Vec<f32> = (0..TOKENS * Q_WIDTH).map(signed).collect();
+        let gates: Vec<f32> = (0..TOKENS * Q_WIDTH)
+            .map(|i| (i % 3) as f32 - 1.0)
+            .collect();
+        let raw_q: Vec<f32> = queries
+            .chunks_exact(DIM)
+            .zip(gates.chunks_exact(DIM))
+            .flat_map(|(q, gate)| q.iter().chain(gate).copied())
+            .collect();
+        let raw_k: Vec<f32> = (0..TOKENS * DIM).map(|i| signed(i + 3)).collect();
+        let k_norm = [0.5, 0.75, 1.0, 1.25];
+        let keys: Vec<f32> = raw_k
+            .iter()
+            .zip(k_norm.iter().cycle())
+            .map(|(k, w)| k * w)
+            .collect();
+        let values: Vec<f32> = (0..TOKENS * DIM)
+            .map(|i| ((i * 13 % 37) as f32 - 18.0) / 13.0)
+            .collect();
+        let rope: Vec<f32> = std::iter::repeat_n([1.0, 1.0, 0.0, 0.0], TOKENS)
+            .flatten()
+            .collect();
+        let context = VulkanContext::new().unwrap();
+        let q_norm_buffer =
+            unsafe { context.upload_static(bytemuck::cast_slice(&[1.0f32; DIM])) }.unwrap();
+        let k_norm_buffer =
+            unsafe { context.upload_static(bytemuck::cast_slice(&k_norm)) }.unwrap();
+        let mut full_output = Vec::new();
+        for half_kv in [false, true] {
+            let mut cursor = 0;
+            let raw_q_region = f32_region(&mut cursor, raw_q.len()).unwrap();
+            let raw_k_region = f32_region(&mut cursor, raw_k.len()).unwrap();
+            let v = f32_region(&mut cursor, values.len()).unwrap();
+            let q = f32_region(&mut cursor, queries.len()).unwrap();
+            let gate = f32_region(&mut cursor, gates.len()).unwrap();
+            let cache_words = if half_kv { CACHE_LEN / 2 } else { CACHE_LEN };
+            let cache_k = f32_region(&mut cursor, cache_words).unwrap();
+            let cache_v = f32_region(&mut cursor, cache_words).unwrap();
+            let delta_k = f32_region(&mut cursor, LAYERS * TOKENS * DIM).unwrap();
+            let delta_v = f32_region(&mut cursor, LAYERS * TOKENS * DIM).unwrap();
+            let rope_region = f32_region(&mut cursor, rope.len()).unwrap();
+            let output = f32_region(&mut cursor, ROWS * Q_WIDTH).unwrap();
+            let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+            let bindings = ops.bind_buffers(&[q_norm_buffer, k_norm_buffer]).unwrap();
+            for (region, data) in [
+                (raw_q_region, &raw_q),
+                (raw_k_region, &raw_k),
+                (v, &values),
+                (rope_region, &rope),
+            ] {
+                ops.write_f32(region, data).unwrap();
+            }
+            let zero = vec![0.0; cache_words];
+            ops.write_f32(cache_k, &zero).unwrap();
+            ops.write_f32(cache_v, &zero).unwrap();
+            let commands = TokenCommands::begin(&context).unwrap();
+            ops.record_qwen35_dense_prepare(
+                &commands,
+                bindings,
+                raw_q_region,
+                raw_k_region,
+                v,
+                q,
+                gate,
+                cache_k,
+                cache_v,
+                delta_k,
+                delta_v,
+                rope_region,
+                1,
+                LAYERS,
+                0,
+                CAPACITY,
+                HEADS,
+                1,
+                DIM,
+                DIM,
+                0.0,
+                TOKENS,
+                half_kv,
+            )
+            .unwrap();
+            let tail = |region: ArenaRegion| ArenaRegion {
+                offset: region.offset + PREFIX * Q_WIDTH * 4,
+                size: ROWS * Q_WIDTH * 4,
+            };
+            ops.record_qwen35_attention(
+                &commands,
+                tail(q),
+                tail(gate),
+                cache_k,
+                cache_v,
+                output,
+                1,
+                LAYERS,
+                PREFIX,
+                CAPACITY,
+                HEADS,
+                1,
+                DIM,
+                ROWS,
+                half_kv,
+            )
+            .unwrap();
+            let mut actual = vec![0.0; ROWS * Q_WIDTH];
+            ops.submit_read_f32(commands, output, &mut actual).unwrap();
+
+            if half_kv {
+                // Check the packed writes as well as the attention output.
+                // Layer one starts after the odd physical capacity of layer zero.
+                for (region, reference) in [(cache_k, &keys), (cache_v, &values)] {
+                    let mut words = vec![0.0; cache_words];
+                    ops.read_f32_into(region, &mut words).unwrap();
+                    for (i, pair) in reference.chunks_exact(2).enumerate() {
+                        let lo = u32::from(crate::ops::f32_to_f16(pair[0]));
+                        let hi = u32::from(crate::ops::f32_to_f16(pair[1]));
+                        assert_eq!(
+                            words[CAPACITY * DIM / 2 + i].to_bits(),
+                            lo | (hi << 16),
+                            "packed KV word {i}"
+                        );
+                    }
+                }
+            }
+
+            for row in 0..ROWS {
+                let visible = PREFIX + row + 1;
+                let padded = visible.div_ceil(256) * 256;
+                for head in 0..HEADS {
+                    let q_offset = (PREFIX + row) * Q_WIDTH + head * DIM;
+                    let query = &queries[q_offset..q_offset + DIM];
+                    let mut scores = vec![f32::NEG_INFINITY; padded];
+                    for (score, key) in scores[..visible].iter_mut().zip(keys.chunks_exact(DIM)) {
+                        *score = crate::ops::dot_f32(query, key, DIM) / (DIM as f32).sqrt();
+                    }
+                    crate::ops::softmax_inplace(&mut scores);
+                    let mut column = vec![0.0; padded];
+                    for d in 0..DIM {
+                        for (dst, value) in
+                            column[..visible].iter_mut().zip(values.chunks_exact(DIM))
+                        {
+                            *dst = if half_kv {
+                                crate::ops::f16_to_f32(crate::ops::f32_to_f16(value[d]))
+                            } else {
+                                value[d]
+                            };
+                        }
+                        let expected = crate::ops::dot_f32(&column, &scores, padded)
+                            / (1.0 + (-gates[q_offset + d]).exp());
+                        let got = actual[row * Q_WIDTH + head * DIM + d];
+                        assert!((got - expected).abs() < 2e-4, "half_kv={half_kv}, row={row}, head={head}, dim={d}: {got} vs {expected}");
+                    }
+                }
+            }
+            if half_kv {
+                assert!(actual
+                    .iter()
+                    .zip(&full_output)
+                    .all(|(a, b)| (a - b).abs() < 1e-3));
+            } else {
+                full_output = actual;
+            }
+        }
+        unsafe { context.destroy_completed_buffers(&[q_norm_buffer, k_norm_buffer]) }.unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan device with online attention support"]
     fn qwen35_online_attention_respects_cache_layer_causal_rows_and_gate() {
         use super::*;

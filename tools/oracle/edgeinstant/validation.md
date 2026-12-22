@@ -272,7 +272,8 @@ Q8_0、F16 KV、严格 Vulkan 的 `check_voice.py --trace` 复测通过。CLI �
 
 - `qwen35_half_kv_uses_the_same_padded_value_reduction_for_dense_and_selected_rows` 采用可以用 F16 精确表示的、彼此抵消的 V 和一致的 K。检查 1–257 个可见位置、257/513 两种物理容量、密集/全选/稀疏行。新增单测在修复前于容量 257 的第 16 个输出失败（bits 3183476734 / 3183476736），修复后逐位通过。
 - `qwen35_half_kv_logits_match_f32_on_cpu` 和 `qwen35_half_kv_logits_match_cpu_and_f32_on_device` 使用两层、GQA、奇数容量 263，以 64 行预填充块跨越 256 边界，再单 token 解码。对比每次调用返回的完整 8 词 logits，要求 greedy ID 一致、参考第一二名间距大于 0.002、最大绝对差 ≤ 0.002。CPU F32/F16、严格 Vulkan F32/F16 及同格式 CPU/Vulkan 均通过。
-- 长序列的既有 `qwen35_online_attention_respects_cache_layer_causal_rows_and_gate` 扩展到 F32/F16 两种存储，覆盖两个缓存层的偏移、GQA、4096–4098 个可见位置及门控，与 F64 解析值的绝对误差小于 2e-4。两种存储在 Apple M4 MoltenVK 实测通过。CI 的 Vulkan job 新增专用 Lavapipe 步骤，执行上述两条设备测试。
+- 长序列的既有 `qwen35_online_attention_respects_cache_layer_causal_rows_and_gate` 扩展到 F32/F16 两种存储，覆盖两个缓存层的偏移、GQA、4096–4098 个可见位置及门控，与 F64 解析值的绝对误差小于 2e-4。两种存储在 Apple M4 MoltenVK 实测通过。
+- 首轮远端 CI 在创建严格 Vulkan session 时被生产策略拒绝软件 ICD（`software Vulkan device is not an accelerator`）。CI 现通过 `qwen35_half_kv_attention_matches_padded_cpu_on_device` 直接绑定软件或物理 Vulkan 设备，驱动实际 dense-prepare 与 attention shader。覆盖第二个缓存层、奇数容量 263、255/256/257 可见位置的因果注意力，逐位检查 packed K/V 写入，并与 CPU 的 256 对齐归约结果比较（绝对误差 < 2e-4），F16/F32 设备结果绝对差 < 1e-3。Lavapipe CI 运行此算子门禁和在线注意力门禁，完整 session 的严格 Vulkan 门禁由物理 GPU 运行。 修订后的五条 CPU/设备相关门禁在 M4 MoltenVK 上重新执行，5/5 通过。
 - 当次基线 `3bb4aa96` 的 `cargo test --locked --profile release-fast --lib` 实测 2329 通过、1 失败、161 忽略。合并与修复后实测 2331 通过、1 失败、161 忽略。两次失败均是同一未改动的 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`，在同一位置的 bit pattern 为 3236000121 / 3236000120。
 
 ### 真实权重对拍

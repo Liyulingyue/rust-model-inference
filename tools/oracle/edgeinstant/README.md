@@ -134,13 +134,17 @@ CPU/Vulkan limits.
 The shared Qwen3.5 CPU regression exercises dense and selected rows with
 exactly representable values on both sides of the 256-score boundary. The
 synthetic logit tests compare F32 and F16 storage through prefill and decode,
-and the device tests also cover the packed online-attention kernel above 4096
-tokens. The Vulkan CI job runs both device tests on Lavapipe.
+including a full resident session on an accelerator. Two operator tests bind
+the Vulkan device directly, checking packed cache writes and padded attention
+across the 256-score boundary, as well as the packed online-attention kernel
+above 4096 tokens. The Vulkan CI job runs the operator tests on Lavapipe.
 
 ```sh
 cargo test --locked --profile release-fast --lib qwen35_half_kv
 cargo test --locked --profile release-fast --features vulkan --lib \
   qwen35_half_kv_logits_match_cpu_and_f32_on_device -- --ignored --test-threads=1
+cargo test --locked --profile release-fast --features vulkan --lib \
+  qwen35_half_kv_attention_matches_padded_cpu_on_device -- --ignored --test-threads=1
 cargo test --locked --profile release-fast --features vulkan --lib \
   qwen35_online_attention_respects_cache_layer_causal_rows_and_gate -- --ignored --test-threads=1
 ```

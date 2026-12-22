@@ -575,7 +575,7 @@ jobs:
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          cargo test --locked --features vulkan --lib qwen35_half_kv_logits_match_cpu_and_f32_on_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib qwen35_half_kv_attention_matches_padded_cpu_on_device -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib qwen35_online_attention_respects_cache_layer_causal_rows_and_gate -- --ignored --test-threads=1
       # The decode path's one-row projections land on the cooperative Q8_0
       # kernel, which the older bit-parity test cannot reach: it caps the
