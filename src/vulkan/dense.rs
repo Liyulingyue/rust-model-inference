@@ -1946,6 +1946,19 @@ impl DenseVulkanSession {
         self.commit_state.commit();
     }
 
+    /// Rewind the committed length to `len`, so the next chunk continues from
+    /// there.
+    ///
+    /// The device cache is written by position, so the rows past `len` keep
+    /// their old values until the next chunk overwrites them. Nothing reads
+    /// them in between: the attention of the next chunk only looks at the
+    /// rows the chunk itself writes plus the ones before `len`.
+    pub(crate) fn truncate(&mut self, len: usize) -> Result<(), VulkanError> {
+        self.commit_state
+            .truncate(len)
+            .map_err(VulkanError::UnsupportedShape)
+    }
+
     pub(crate) fn has_external_kv(&self) -> bool {
         self.external_kv.is_some()
     }

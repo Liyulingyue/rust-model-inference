@@ -4429,7 +4429,74 @@ linear executor 用的分组投影）**在函数内部提交**、把输出区域
 「读回点前面 90 行里有 submit」来找 ⇒ 这种「提交藏在 helper 里」的写法它看不见 ⇒
 ⇒ **口径要写成「写那个区域的提交」**（按写入方找，不是按读回方找）⇒ 已修。
 
-### 4.67 Wan2.1 分支的四个问题：pipeline 号回到表下标、shader 的 `precise`、读回的那条边
+### 4.67 JEV 的设备 session 也要共用 prefix：把「回滚」从主机搬到设备
+
+**做了什么**：JEV 多问题模式（`--jev-question × N`）的 prefix 共享原本只在 CPU 上生效
+——`src/app/jev/single/qwen3.rs` 的 `PassForwards` 记住上一个 pass 的 KV，下一个 pass 只
+前向尾部；但 `--compute vulkan` 时每个 pass 仍从空缓存重来，还打印
+`[JEV] scoring every pass from an empty cache: Qwen3 cannot roll back a resident Vulkan
+session`。原因是 `Qwen3Session::truncate_kv` / `restore_kv_prefix` 对设备 session 直接
+报「不能回滚」。
+
+这次把**回滚**本身做成了设备原语：
+
+- `src/vulkan/dense.rs`：`DenseVulkanSession::truncate(len)` → `commit_state.truncate(len)`
+  ——设备侧本来就有 `TokenCommitState`（位置寻址的 committed length），缺的只是一个
+  「把 committed length 往回拨」的入口。
+- `src/models/qwen3/trunk/session.rs`：`truncate_kv(len)` 先回退设备缓存再回退主机影子；
+  `len` 超过已缓存行数时**截断到已缓存行数**（缓存不借出自己没有的行，回退也不造行）
+  ——这条 clamp 语义是既有的，`src/models/qwen3/trunk/tests.rs` 的
+  `qwen3_continues_from_another_prompts_kv_like_a_whole_forward` 一直在守它。
+- `src/app/jev/single/qwen3.rs`（及 grouped / hunyuan 三处）：`PassForwards` 改成**常驻
+  session**——一个 pass 结束后 session 留着它的行，下一个 pass 回到公共前缀、只前向尾部；
+  session 需要扩容时保留旧 token 并记 `held = shared`（旧代码把 `HeldPrompt` 写成空，
+  扩容后 prefix 就不见了）。
+
+**为什么没做字面的「K 个 question 拼一次前向」**：TODO 里那条设想的收益前提被实测否掉
+（Qwen3-0.6B-Q8_0，4 线程，context 10104 B / 3600 汉字）：
+
+| 测量 | 数值 | 结论 |
+| --- | --- | --- |
+| K=1 总耗时 | 222,959 ms | 单题就要把 3600 字 context 整段 prefill |
+| K=8 总耗时 | 282,477 ms | 第 1 题 216,924 ms，第 2..8 题各 ≈7.9 s |
+| 每题随 context 缩放 | 900 字 1.9 s / 1800 字 4.8 s / 3600 字 7.7 s | 成本**随 prefix 线性** |
+| chunk 16/32/64/128 | 每题 7.5–8.5 s | 与 chunk 对齐无关 ⇒ 不是余数问题 |
+
+⇒ 「近 K×」的那笔收益本来就在**共享 prefix**里（K=8 时第 2..8 题只要 7.9 s），而剩下的
+每题 ~7.9 s 是 **suffix 对长 prefix 的 attention**——把 K 个 suffix 拼成一次前向省的是
+权重读取与 KV 拷贝，**摊薄不了那笔 attention**；要摊薄只能让 prefix 的 KV 更小（量化/
+低秩）。另外 block-diagonal mask 要改 CPU 与 Vulkan 的 attention 内核，而 §1 的逐位口径
+不允许 mask 改变归约顺序。⇒ 那条 TODO 降级为低优先级，并按实测改写了描述。
+
+**数值**（L20，Qwen3-0.6B-Q8_0，10 KiB context，4 题，题 1 吃整段 context）：
+
+| | 改前 | 改后 |
+| --- | --- | --- |
+| 每题 | 9,714 / 9,734 / 9,756 / 9,755 ms | **9,638 / 252 / 252 / 252 ms** |
+| 合计 | 38,959 ms | **10,394 ms** |
+| 告警 | 每个 pass 都从空缓存重来 | 无 |
+
+**契约**：
+
+- **CPU 与 GPU 都逐位一致**：CPU 侧 `tests/jev_shared_prefix.rs`（真实权重按 bit 对拍）
+  通过；设备侧新增 `models::qwen3::trunk::session::vulkan_tests`：
+  `a_rewound_session_scores_the_same_bits_as_a_whole_prompt`（回退后继续前向，与整段
+  前向的 logits 逐位相同）、`a_resident_session_rewinds_its_prompt`（常驻 session 能回滚；
+  而 `restore_kv_prefix` 仍限主机，因为设备行只有设备前向写得动）。
+- **`RMI_JEV_SHARED_KV=0`** 仍是关共享的开关。
+
+**已知边界**：session 扩容（后一题比前一题长出整块）时**搬不动设备行**——
+`restore_kv_prefix` 是主机操作，设备行只能由设备前向写 ⇒ 那一 pass 回退整段 prefill
+（正确但慢），之后的 pass 继续共享。`KvState` 没有 in-place grow，设备侧只有
+`reserve_rows` ⇒ 要根治得加一条 device→device 的行迁移，或按最长 prompt 预留容量。
+
+**教训**：**「缓存回退」被当成「主机操作」，是因为早期只有主机这一条路**——但
+`TokenCommitState` 早就记着 committed length，缺的只是一个往回拨的入口；设备缓存不是
+「不能回滚」，只是**没人给它一个能回滚的口子**。同理，**TODO 里的收益估算要用测量校准**：
+「拼一次前向近 K×」听起来成立，可 prefix 共享一做，那笔收益就没了，剩下的每题成本是
+attention 而不是权重读取 ⇒ 照着估算去改内核，会改错地方。
+
+### 4.68 Wan2.1 分支的四个问题：pipeline 号回到表下标、shader 的 `precise`、读回的那条边
 
 审阅 `gouzil-bot:codex/wan21-t2v-1-3b`（Wan2.1-T2V-1.3B 端到端，11 个提交 / 79 个文件 /
 +9120 行）时发现的四个问题，都在这个分支上修掉了。
@@ -4497,7 +4564,7 @@ Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TR
 ⇒ **F1 那条边在这台机器、这个画布上没有动数字**（读早了没发生）⇒ **报告里 q8_0 / q4_k 的
 数字不需要因为 F1 重量**。**真正让记录失效的是 F3**：`q4_k_tiled.json` 里记的
 `shader_sha256` 是 **28d8affc…**（分支尖的 .spv），标 `precise` 后是 **8268d16d…** ⇒
-**分块 Q4_K 那一档要重量**（含它的时间与 `mp4_rmse_over_255_vs_cpu`）⇒ 见 TODO-139。
+**分块 Q4_K 那一档要重量**（含它的时间与 `mp4_rmse_over_255_vs_cpu`）⇒ 见 TODO-141。
 
 **分块 Q4_K 那一档（96×64、9 帧、4 步 —— 唯一会启用分块 kernel 的画布，288 个 token ≥ 16）**
 也重量了：设备路径（分块 kernel）**与同权参考 45/45 过**（最大相对 RMSE 2.16e-4，
@@ -4508,4 +4575,4 @@ Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TR
 ⇒ **结论收紧**：**F1（那条边）与 F3（`precise`）都没有让报告里的数字失效** —— q8_0 / q4_k 的
 tiny 画布与 q4_k 的分块画布，45/45 全过，数字与报告逐个检查点同量级。**真正要更新的是
 记录本身**：`q4_k_tiled.json` 里记的 `shader_sha256`（28d8affc… → **8268d16d…**）已经
-不是这份 kernel 了，**它的时间**也是旧 kernel 在 Apple M4 上量的 ⇒ 见 TODO-139。
+不是这份 kernel 了，**它的时间**也是旧 kernel 在 Apple M4 上量的 ⇒ 见 TODO-141。
