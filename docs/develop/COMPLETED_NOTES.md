@@ -4428,3 +4428,58 @@ linear executor 用的分组投影）**在函数内部提交**、把输出区域
 提交与读回之间没有「同一次提交」可插边 ⇒ 边必须加在**那个内部提交**上。脚本按
 「读回点前面 90 行里有 submit」来找 ⇒ 这种「提交藏在 helper 里」的写法它看不见 ⇒
 ⇒ **口径要写成「写那个区域的提交」**（按写入方找，不是按读回方找）⇒ 已修。
+
+### 4.67 Wan2.1 分支的四个问题：pipeline 号回到表下标、shader 的 `precise`、读回的那条边
+
+审阅 `gouzil-bot:codex/wan21-t2v-1-3b`（Wan2.1-T2V-1.3B 端到端，11 个提交 / 79 个文件 /
++9120 行）时发现的四个问题，都在这个分支上修掉了。
+
+**F1：读回缺边 —— 会动数字，必须在合并前处理。** Wan 的投影走共享的 `LinearExecutor` ⇒
+`record_group_matmul` ⇒ 这个函数**在函数内部提交**、把输出区域**返回给调用方**去读 ⇒
+`SHADER_WRITE → HOST_READ` 那条边**没有地方可插**（提交与读回之间没有「同一次提交」）⇒
+Wan 的那组数字（1440/1448 分块投影组、RMSE 表）是在一条「可能读到上次调用旧值」的路径上
+量的 ⇒ **修好之后数字可能变**（正是视觉塔那个 1.76e-2 的形状）⇒ **这条边落地后要重量
+一遍报告**。
+⇒ 已修：`fix(vulkan): the grouped projection needs the edge too`（`961924c9`，基于 main），
+cherry-pick 进本分支为 `f56fc936`。**这处也是我那轮扫描的漏网**：扫描口径写的是「读回点
+前面有 submit」，而这个提交藏在 helper 里 ⇒ 口径改成「**写那个区域的提交**」（§4.66 末段）。
+
+**F2：log-only 的 pipeline ID 违了 #437 的约定。** 分支给这个 shader 留了一个
+`Q4_K_TILED_TRACE_ID = OPERATOR_SHADERS.len()`（表之外一个「只给日志用」的编号），外加
+第二张名字表 `dispatch_log_name` ⇒ 而 main 的约定是「**pipeline 号就是表下标，新 pipeline
+追加到表尾**」（TODO-118 / §4.58）⇒ ⇒ **shader 进静态表**：`Q4_K_WEIGHT_ONLY_TILED =
+Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TRACE_ID` 与
+`dispatch_log_name` **删掉** ⇒ 有序 trace 里它有自己的名字，不必再靠第二张表。
+
+**F3：新 shader 没把关键算术标 `precise`。** 仓库既有的 `q4_k_matmul.comp` 对 scale/min
+的解码与归约都标了（`precise float q4_scale = ...`）⇒ 不标的话编译器可以收缩/重结合 ⇒
+**与 CPU 的漂移会比阈值的余量更大**，而阈值是在 MoltenVK 上量的 ⇒ 按现有 kernel 的写法
+补标（F16 解码、scale 乘积、累加器），重编译 SPIR-V 并更新 manifest。
+
+**F4：用 `add_shader` 而不是 `shared_shader`。** `add_shader` 每个 arena 编一次，
+`shared_shader` 每个设备一次 ⇒ 进静态表后**每个设备编一次、所有 arena 共用** ⇒ 比
+`shared_shader` 还多一层共享。**兜底也保住了**：这个 kernel 是可选的快路径，设备编不出来
+时仍跑普通投影 —— 表里给它留了占位符（`ATTENTION_SCORES_SHADER`，与别的可选算子同一条
+路），再加一个**设备级标记**（`VulkanContext::tiled_q4_k_compiled`），arena 据此决定用不用
+分块路径。
+
+**F5：host 侧两个守卫要说明为什么查。** `push[17]`（块里的元素数）与 `push[22]`（路由
+专家数）现在有注释：前者把「按 Q4_K 读的 shader」挡在别的布局之外（IQ3_S 与 Q3_K 同为
+110 字节、Q1_0 与 Q4_0 同为 18 字节 ⇒ 要看元素数才分得开），后者为零才说明**不是路由
+专家的提交**（那种提交把一个矩阵的所有专家放在一个 buffer 里，分块解码器不读它）。
+
+**验证**（本分支）：
+
+| 项目 | 结果 |
+| --- | --- |
+| Wan 单测 | 15 passed / 2 ignored ✓ |
+| 转换器 `tools/converter/wan21/test_convert.py` | 7 passed ✓ |
+| oracle 报告校验 `tools/oracle/wan21` | 2 tests OK ✓ |
+| `scripts/vulkan-shaders.sh check` | 通过 ✓（manifest 已更新） |
+| `scripts/todo_audit.py --check` | no drift ✓ |
+| `cargo fmt --check` | 通过 ✓ |
+| 44 个 Vulkan 测试（**串行**） | 失败集合与 main 基线**完全一致**（各 13 个既有失败）✓ |
+| 分块 Q4_K 的设备对 host | `batched_linear_device_review_tiled_weight_only_q4_k` 通过 ✓ |
+
+**还没做**：报告里的数字**要在有 Wan 权重的机器上重量**（F1 的后半段 + F3 的 `precise` 都会
+改漂移）⇒ 见 TODO-139。
