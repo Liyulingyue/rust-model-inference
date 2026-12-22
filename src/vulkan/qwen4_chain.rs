@@ -260,7 +260,7 @@ impl Qwen4DeviceChain {
         let Some(index) = recurrent.get(layer).copied().flatten() else {
             return Err("the layer is not recurrent".into());
         };
-        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
         if !block.is_empty() {
             // The arena is mapped, so this is a host copy into device memory.
             layers
@@ -328,6 +328,8 @@ impl Qwen4DeviceChain {
                 .map_err(|e| e.to_string())?;
             commands.mark("chain.shared");
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         if moe.read_status().map_err(|e| e.to_string())? {
             return Err("the device experts produced a non-finite output".into());
@@ -369,7 +371,7 @@ impl Qwen4DeviceChain {
             return Err("the device chain is not built".into());
         };
         let recurrent_index = recurrent.get(layer).copied().flatten();
-        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
         // The arena is mapped, so this is a host copy into device memory.
         if !block.is_empty() {
             layers
@@ -421,6 +423,8 @@ impl Qwen4DeviceChain {
                     .map_err(|e| e.to_string())?;
             }
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
@@ -460,7 +464,7 @@ impl Qwen4DeviceChain {
             return Err("the device chain is not built".into());
         };
         let recurrent_index = recurrent.get(layer).copied().flatten();
-        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
         match attn_out {
             Some(block) => {
                 // The arena is mapped, so this is a host copy into device memory.
@@ -505,6 +509,8 @@ impl Qwen4DeviceChain {
             moe.record_shared_expert(&commands, layer, rows)
                 .map_err(|e| e.to_string())?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         // The reduction raises a flag when a routed output is not finite.
         if moe.read_status().map_err(|e| e.to_string())? {
@@ -539,7 +545,7 @@ impl Qwen4DeviceChain {
         let Some(layers) = layers.as_mut() else {
             return Err("the device chain is not built".into());
         };
-        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
         layers
             .arena()
             .write_f32(layers.block_region(), block)
@@ -547,6 +553,8 @@ impl Qwen4DeviceChain {
         layers
             .record_combine(&commands, rows)
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         *pending_combine = None;
         ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
