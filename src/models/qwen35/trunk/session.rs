@@ -384,10 +384,6 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let scratch = {
             let mut scratch = scratch;
             if let Some(qwen4) = &mut scratch.qwen4 {
-                qwen4.vulkan_output = crate::vulkan::qwen4::VulkanOutput::for_session(
-                    compute_policy,
-                    &model.trunk().output_weight,
-                );
                 qwen4.vulkan_chain =
                     crate::vulkan::qwen4_chain::Qwen4DeviceChain::for_session(compute_policy);
                 // The chain owns the mixers, the projections and the experts,
@@ -400,6 +396,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     qwen4.vulkan_attn =
                         crate::vulkan::qwen4::VulkanAttention::for_session(compute_policy);
                 }
+                qwen4.vulkan_output = crate::vulkan::qwen4::VulkanOutput::for_session(
+                    compute_policy,
+                    &model.trunk().output_weight,
+                    qwen4.vulkan_chain.is_some(),
+                );
             }
             scratch
         };
@@ -1493,9 +1494,39 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             // the GPU can be retried on the CPU. On the CPU path the
             // snapshot is pure overhead, and it is large: the state of a
             // hybrid model is megabytes per layer.
+            //
+            // The device chain keeps the recurrent state on the device, so
+            // the forward never advances the host's copy: cloning it and
+            // scanning it for finiteness buys nothing there, and the two
+            // together cost more than the whole layer stack (the clone of
+            // 85 MB and the scan of 85 MB are 15 ms a token). The copy is
+            // taken by move instead, so the host's state survives.
             let snapshot_started = std::time::Instant::now();
-            let mut working_conv = self.scratch.conv_states.clone();
-            let mut working_ssm = self.scratch.ssm_states.clone();
+            #[cfg(feature = "vulkan")]
+            let state_on_device = self
+                .scratch
+                .qwen4
+                .as_ref()
+                .is_some_and(|qwen4| qwen4.vulkan_chain.is_some());
+            #[cfg(not(feature = "vulkan"))]
+            let state_on_device = false;
+            let (mut working_conv, mut working_ssm) = if state_on_device {
+                // Move the state out instead of copying it. The forward
+                // never advances the host's copy on the device path, and
+                // the copy of 85 MB costs more than the layer stack does.
+                // The placeholders keep the layer count the forward checks,
+                // and the state goes back where it was after the forward.
+                let conv = std::mem::take(&mut self.scratch.conv_states);
+                let ssm = std::mem::take(&mut self.scratch.ssm_states);
+                self.scratch.conv_states = vec![Vec::new(); conv.len()];
+                self.scratch.ssm_states = vec![Vec::new(); ssm.len()];
+                (conv, ssm)
+            } else {
+                (
+                    self.scratch.conv_states.clone(),
+                    self.scratch.ssm_states.clone(),
+                )
+            };
             let ple_backup = if needs_ple {
                 let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
                 debug_assert_eq!(q4.ple_tokens.len(), base);
@@ -1538,11 +1569,15 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 super::forward::set_cpu_scan_failure(None);
                 let logits = result?;
                 let check_started = std::time::Instant::now();
-                let state_finite = working_conv
-                    .iter()
-                    .flatten()
-                    .chain(working_ssm.iter().flatten())
-                    .all(|value| value.is_finite());
+                // The device chain advances the state on the device, so the
+                // host's copy is not the state the forward produced and
+                // its finiteness says nothing about the run.
+                let state_finite = state_on_device
+                    || working_conv
+                        .iter()
+                        .flatten()
+                        .chain(working_ssm.iter().flatten())
+                        .all(|value| value.is_finite());
                 let state_check_us = check_started.elapsed().as_micros();
                 if std::env::var_os("RMI_STATE_SNAPSHOT_TRACE").is_some() {
                     eprintln!("[state check] scan_us={state_check_us}");
@@ -1564,6 +1599,13 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             logits = match result {
                 Ok(logits) => logits,
                 Err(error) => {
+                    if state_on_device {
+                        // The state went back where it was: the copy the
+                        // CPU would retry from has to be the one the device
+                        // chain left behind.
+                        self.scratch.conv_states = working_conv;
+                        self.scratch.ssm_states = working_ssm;
+                    }
                     if let Some(ple_backup) = ple_backup {
                         let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
                         q4.ple_tokens.truncate(base);

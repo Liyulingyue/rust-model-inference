@@ -3427,9 +3427,11 @@ Q8_0 而非 BF16（长期项，TODO-004 维持开放）。另一个教训：**fr
 指标要看尾部行为，不看总数**——Q4_0 的 45 frames 里有结尾不收尾的病征
 （tail RMS 1207），总数相同也未必健康，总数不同也未必全坏。
 
-### 4.45 TODO-133 结案：x86 上的「标量 oracle」要**在源码层**关 SSE2，而「SSE2 是差异来源」这个猜测是错的
+### 4.45 原 TODO-133 结案：x86 上的「标量 oracle」要**在源码层**关 SSE2，而「SSE2 是差异来源」这个猜测是错的
 
-2026-12-18 结案（Nanbeige4.3-3B 的 CPU 验证顺带做的）。
+2026-12-18 结案（Nanbeige4.3-3B 的 CPU 验证顺带做的）。**编号说明**：这条结案时占的编号
+是 TODO-133；2026-12-21 起 TODO-133 是「Qwen-Drive 的设备路径」那条（见 `TODO.md`），
+所以这里写「原」。
 
 **问题**：`tools/oracle/shared/build_llama_oracle.sh` 用 `-U__SSE2__` 声称「把 SSE2 这层
 关掉」，但 **x86-64 上 SSE2 关不掉** —— `ggml/src/ggml-cpu/vec.h` / `vec.cpp` include 的
@@ -4084,8 +4086,149 @@ CPU − 只搬投影 = 0.408，两者之和 1.255，而 CPU − 两者 = **1.256
 **教训**：**「上不上设备」是逐机制的，机制的收益是可加的，而每个机制的准备成本差着两个
 数量级（1 KB vs 658 MB）** ⇒ 写「塔上设备」的结论时，要同时写清「哪个机制值钱」与
 「哪个机制要付准备成本」，否则换一台机器就会得出相反的读数。
+### 4.57 TODO-116 结案：push constant 的两个 sentinel 有了唯一的定义，误设现在会报错
 
-### 4.57 塔的激活还是单线程的：设备路径上最后一块 CPU 成本，并行化后**逐位不变**
+2026-12-21 完成。`src/vulkan/ops.rs` 与 `shaders/glsl/routed_weight_row.glsl`。
+
+**问题**：那个 include 用两个保留值编码两种展平方式 —— `routed_all_slots()` 判
+`pc.expert_slot >= 0xfffffffeu`，`routed_activation_row()` 判 `== 0xffffffffu`。
+任何一条路径把 `expert_slot` 误设成保留值（例如把「无专家」的初值写成 -1），就会
+**静默**走 all-slots 模式 ⇒ 索引与激活分组都变 ⇒ 结果不对但不报错。
+
+**做法**：
+
+1. Rust 侧定义这两个值（`EXPERT_SLOT_ALL_SLOTS` / `EXPERT_SLOT_ACTIVATION_ROW`），
+   写 `push[25]` 的两处都改用它们 ⇒ 值只写一遍。
+2. GLSL include 把两个值、**谁负责设它们**、以及两个谓词是「有序」而不是互斥写全
+   （`routed_all_slots()` 用的是 `>=`，所以它对**两个**保留值都成立；activation-row
+   那个才是精确测试）。
+3. 普通的 per-slot 路径现在**显式**拒绝保留区间。以前它靠 `selection.slot <
+   selection.used` 顺带排除（`used` 不可能大到 `u32::MAX`）⇒ 那是巧合，不是约束；
+   现在写成一条显式的拒绝。
+4. 新测试 `expert_slot_reserved_values_match_the_shader` 用 `include_str!` 读 GLSL，
+   核对两边的**字面值**与**角色**（all-slots 是范围测试、activation-row 是精确测试）。
+
+**验证**：把 Rust 常量改成 `0xffff_fffd` ⇒ 测试红（实测）。
+
+**没做的**：没有换成两个独立的 `uint` 标志位（那要改 push constant 布局，牵动所有
+include 这个文件的 shader ⇒ 按仓库规范属共享算子改动，要逐调用方举证）。现在两个
+sentinel 的**含义**与**唯一来源**已经写死，风险从「静默算错」变成「有断言」。
+
+### 4.58 TODO-118 结案：pipeline 编号与 shader 表的对应关系现在是机器检查的
+
+2026-12-21 完成。`src/vulkan/ops.rs`。
+
+**核对**：今天的表是 111 项，pipeline 常量是 111 个，值正好是 `0..110` ⇒ **没有撞号**
+（条目里记的 107 个常量是合并时的旧数）。
+
+**之前有什么**：`operator_indices_match_shader_modules` 逐条核对「常量指向的 shader
+对不对」，外加一句「清单长度 == 表长度」。缺的正是条目要的那两条：没有两个常量同号、
+编号没有空档。
+
+**现在补上**：把清单里的下标排序后必须**正好等于** `0..OPERATOR_SHADERS.len()` ⇒
+「同号」「空档」「覆盖全部槽位」一并变成断言。顺带修掉一处过期注释
+（`Q4_0_MATMUL_TILED = 74` 的注释说它「跟在表的最后一项后面」，而表早就长到 111 项
+了 ⇒ 那句话是假的），并在常量区顶部写清约定：**新算子追加到表尾**，29 / 50 / 74 是
+历史上的插段。
+
+**验证**：把 `SAMPLE_PICK` 改成 102（撞号）⇒ 测试红，并指出该槽位上其实是
+`sample_merge`（实测）。
+
+**没做的**：没有把编号与表绑成一个宏（条目的选项 1）—— 那是 111 项的大改，而两张表
+现在已经被测试锁住。
+
+### 4.59 TODO-110 结案：`bind_weight_ranges_mode` 不再能绑到「需要重排」的 mode
+
+2026-12-21 完成。`src/vulkan/ops.rs`。
+
+**问题**：这个入口只校验 format+mode 的组合，`allocate_bindings_ranges` 却**从不按
+mode 重排数据** ⇒ 绑定进来的 buffer 是什么布局，取决于调用方的上传方。而
+`GpuMatmulSpec::validate` 的白名单里有 `(Q4_0, FoldedQ8_0 | Q8KInput)` 这类**需要
+重排**的组合 ⇒ 走这个入口绑定它们时，数据是未折叠的 ⇒ 设备按折叠布局读 ⇒ **静默算错**。
+
+**做法**：折叠那两个 mode（`mode.folded_q4()`）现在**直接报错**（「the folded Q4_0 modes
+need an explicit weight layout」）⇒ 需要那种布局的调用方走
+`bind_weight_buffers_mode_layout`，它带显式的 layout。文档同时写明「布局由调用方
+负责」，与 `bind_weight_ranges` 的实际语义一致。
+
+**影响**：现有生产调用点（`qwen35/moe.rs`、`nemotron_h.rs`、`hy.rs`）传的都是已经按
+设备布局备好的专家权重，mode 也不是折叠的 ⇒ 行为不变；该入口目前只有测试在用
+（F32 + Dot）。这条把「静默算错」变成「绑定就报错」。
+
+### 4.60 TODO-126 结案：`top_p` 的 `None` 是什么意思，写在一处
+
+2026-12-21 完成。`src/ops/generation_runtime.rs`。
+
+**核对**：HTTP 侧用 `default_top_p.is_some()` 决定收不收 `top_p`（`None` = **不收**），
+CLI 侧直接透传（`None` = **交给 runtime 决定**）⇒ 同一个 `None` 的字面含义不同，这是
+条目记的事实。
+
+**但实际行为是一致的**：两侧的 `None` 最后都落到「runtime 没有 nucleus 默认 ⇒ 不做
+nucleus 过滤」，而且**今天没有任何 runtime 读这个字段**（arktts / yue2 / tessera /
+flung 的 `top_p` 是各自 sampler 的同名字段）⇒ 隐患是**潜在的**，不是活的。
+
+**做法**：
+
+1. `SamplingParams::top_p` 的文档写死：`None` = runtime 的默认；runtime 没有默认时
+   就是**不做 nucleus 过滤**（与旧的 `1.0` 等价）；`Some(1.0)` 是同一件事的显式写法。
+2. `TextRuntime::default_top_p()` 的文档写明它是**模型默认的唯一来源**：HTTP 侧用它
+   决定收不收字段，sampler 用它当缺省 ⇒ 将来某个 runtime 若绕过它去读 GGUF 元数据，
+   HTTP 的默认采样会静默改变而 CLI 不会 ⇒ 两条入口输出不同且没有任何断言会响。
+
+**已有的断言**：`protocol.rs` 的 `top_p_is_optional_and_validated_only_for_supporting_backends`
+已经钉住「Temperature 后端丢掉请求里的 `top_p`」。CLI 那一半没法用单测钉（映射在一个
+大函数里），所以写进了文档。
+
+### 4.61 TODO-129 结案：最后一处 `Weights` 的 lifetime transmute 没有了
+
+2026-12-21 完成。`src/models/minicpm5_moe/weights.rs`。
+
+**先核对条目**：它说的「另外 5 处同款写法」早就不存在了 —— `gemma4/trunk/weights.rs`、
+`inkling2/runtime.rs`、`aion/runtime.rs`、`dory/forward.rs`、`dots/llm.rs` 都改成用
+`src/core/loader.rs` 的 `load_static_weight`（它的安全契约写在函数文档里）⇒ 剩下只有
+MiniCPM5 这一处。
+
+**而那条「靠字段声明顺序兜底」的前提本身是错的**：字段析构顺序不承重 —— 权重只持有
+`&[u8]`，析构是空操作；权重被读的时候模型还活着、`Arc` 还在，源不会提前掉 ⇒ 真正的
+不变量只有「模型持有那个 `Arc`」，而那是**类型层面**的事实，不需要靠字段顺序。
+
+**做法**：借用延长的位置收到两个小 helper（`static_bytes` / `static_weight`，各自写明
+安全契约），`Weights` 由此直接产出 `Weight<'static>` ⇒ `Model::load` 里那行
+`transmute::<Weights<'_>, Weights<'static>>` **删掉** ⇒ 模型结构体的字段顺序不再承重，
+「不变量只有一份」这件事落在两个具名的 helper 上，而不是落在字段声明上。
+
+**验证**：MiniCPM5 的 15 条单测全过（含 `projection_rejects_transposed_same_size_tensor`
+与 `rejects_bitnet_storage_and_unsupported_attention_layouts_before_inference`）；数值
+路径没动 —— 同一批字节、同一批 kernel，只是借用的延长点从「整个结构体」挪到了「读到
+字节的那一行」。
+
+### 4.62 TODO-132 结案：四个 `load_weight` 入口的结论落定，重复的那个接回了共享层
+
+2026-12-21 完成。`src/models/gliner_boundary/tensor_util.rs`、
+`src/models/breeze/transformer.rs`。
+
+**核对四个入口**：共享层 `core::tensor::load_weight_any`；gliner_boundary 的
+`load_weight`；qwen35 的 affine 版（`(source, name)` → `Option<Weight>`）；trellis 的
+band 版（`(source, name, k, n)`）。
+
+**结论**：后两个**签名差异各有实际理由** —— affine 张量是 I32、自己的布局，而且语义是
+「缺了就 `None` + 警告」而不是报错；trellis 把一个逻辑矩阵拆到不同位宽的若干
+vocabulary band 上 ⇒ **不合并**（合并要引入「可选参数」，不是消掉重复）。
+
+**gliner_boundary 那个确实是重复，而且是更窄的那份**：它只查形状就直接构造权重，缺了
+共享层的四道检查 —— 「没有 kernel 能持有这个格式」（`QuantizedTensor::from_bytes` 对
+这种格式会 **panic**，而路径正是读用户的模型文件）、「行长对格式 block size 的整除」、
+「字节长度对声明形状」、「F32 的 4 字节对齐」⇒ 现在它转调共享层（白名单传 `None`，
+边界头没有自己的格式白名单）⇒ 顺带把那四道检查补上。
+
+**顺带**：修掉 `src/models/breeze/transformer.rs` 文件头那句指向死文件的注释（它指向
+「合并计划」，而那个计划在任何文件里都不存在 —— 条目记的就是这件事）⇒ 现在指向本
+条目。
+
+---
+
+
+### 4.63 塔的激活还是单线程的：设备路径上最后一块 CPU 成本，并行化后**逐位不变**
 
 **做了什么**：塔的 ViT 层里，CPU 侧的每一步都按行拆给了线程池，**只有激活是串行的**
 （`gelu_ggml_f16_inplace` 是一条逐元素调 libm `tanhf` 的 for 循环）。把激活也按行拆开。
@@ -4121,7 +4264,7 @@ llama.cpp 的 F16 GELU、F32 GELU、GeGLU —— 各跑 1~16 线程）。
 ⇒ 拿「注意力/投影已经上设备」的结论去解释新的瓶颈会指错方向 —— 逐段 profile 要**重跑**，
 不是复用。
 
-### 4.58 塔的设备路径不可复现：**不是 kernel 的错，是 host 读得太早** —— fence 不等于 barrier
+### 4.64 塔的设备路径不可复现：**不是 kernel 的错，是 host 读得太早** —— fence 不等于 barrier
 
 **症状**（TODO-137）：塔的设备路径（注意力 + 投影都上设备）**不是逐次可复现的**。同一个输入
 连跑两遍，大帧的结果不同（1474521/1474560 个值不同，max|d| 3.5e-2 ~ 1.4），而 CPU 塔连跑 5 遍

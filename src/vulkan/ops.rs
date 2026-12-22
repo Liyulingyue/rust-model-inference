@@ -291,6 +291,18 @@ impl GpuPrecision {
     }
 }
 
+/// The pipeline numbers are the indices into `OPERATOR_SHADERS`.
+///
+/// A number is not a label: it selects the shader by position, so a
+/// constant that points at the wrong slot makes an operator run another
+/// operator's shader, silently. `operator_indices_match_shader_modules`
+/// checks that the numbers below are exactly the table's indices, so the
+/// two lists cannot drift apart.
+///
+/// A new pipeline is appended to the end of the table and takes the next
+/// index. The three numbers that sit in the middle of the table (29, 50
+/// and 74) are historical: they were inserted after the table had grown,
+/// and the table around them was moved with them.
 const QUANTIZE: usize = 0;
 const QUANTIZE_K: usize = 1;
 const Q8_MATMUL_GROUPED: usize = 2;
@@ -362,8 +374,11 @@ const QWEN35_MOE_ROUTE: usize = 41;
 const QWEN35_MOE_REDUCE: usize = 42;
 const Q5_K_MATMUL_COOPERATIVE: usize = 43;
 const SENSENOVA_MHC: usize = 44;
-/// The register-tiled Q4_0 matmul. It follows the operator table's last
-/// entry, so the index has to follow the table length.
+/// The register-tiled Q4_0 matmul.
+///
+/// It keeps its own slot in the table (74). The comment that used to say
+/// it followed the table's last entry was stale: the table has grown well
+/// past it, and the slot is what the shader selection depends on.
 const Q4_0_MATMUL_TILED: usize = 74;
 
 // The AuK VAE decoder operators.
@@ -462,6 +477,27 @@ const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
 const Q4_K_PAIRS: usize = PACK_EXPERT_PAIRS + 1;
 const Q5_K_PAIRS: usize = Q4_K_PAIRS + 1;
 const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
+
+/// The `expert_slot` push-constant value that selects the activation-row
+/// grouping.
+///
+/// `shaders/glsl/routed_weight_row.glsl` reads `expert_slot` as a mode
+/// rather than as a slot: two reserved values select how the rows are
+/// flattened. `EXPERT_SLOT_ALL_SLOTS` means "one dispatch covers every
+/// selected slot", `EXPERT_SLOT_ACTIVATION_ROW` means "the activation rows
+/// are grouped by token".
+///
+/// The shader's `routed_all_slots()` is true for **both** values (it tests
+/// `>= 0xfffffffe`), so the two modes are ordered rather than exclusive: the
+/// activation-row test is the exact one. A slot number that reached a
+/// reserved value by accident would therefore switch the flattening
+/// silently, which is why the ordinary per-slot path rejects the reserved
+/// range instead of passing it through.
+///
+/// The values are written here and spelled out again in the GLSL include;
+/// `expert_slot_reserved_values_match_the_shader` keeps the two in step.
+pub(crate) const EXPERT_SLOT_ALL_SLOTS: u32 = 0xffff_fffe;
+pub(crate) const EXPERT_SLOT_ACTIVATION_ROW: u32 = 0xffff_ffff;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -1076,6 +1112,36 @@ pub(crate) enum GpuWeightLayout {
     Transposed,
 }
 
+/// The layout a dense projection should read its weight in.
+///
+/// The transposed Q8_0 layout turns the weight reads into one contiguous
+/// run per warp, which is 2.4-2.7x the bandwidth of the native layout on
+/// the aarch64 box -- but only for a projection with many output rows. The
+/// hyper-connection mixer's low-rank projection reads 11.7 GB/s in it
+/// against 74.1 in the native layout, because a warp would read a tile of
+/// 64 rows it does not need, and the attention's key and value projections
+/// read 16.7 GB/s against 64.4.
+///
+/// The rule is by shape, and the reduction order does not move, so the
+/// numbers are the same either way. The measurements are in
+/// `qwen4_dense_layouts_on_the_model_shapes`.
+pub(crate) fn dense_projection_layout(
+    context: &VulkanContext,
+    format: GpuWeightFormat,
+    n_in: usize,
+    n_out: usize,
+) -> GpuWeightLayout {
+    if format == GpuWeightFormat::Q8_0
+        && context.supports_integer_dot_product()
+        && n_out >= 4096
+        && n_in >= 1024
+    {
+        GpuWeightLayout::Transposed
+    } else {
+        GpuWeightLayout::Native
+    }
+}
+
 impl GpuWeightFormat {
     /// The layout the device kernels should read this weight in.
     ///
@@ -1228,7 +1294,7 @@ impl GpuMatmulSpec {
         self.mode == GpuMatmulMode::WeightOnly || self.format.uses_f32_input()
     }
 
-    fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
+    pub(crate) fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
         if self.mode == GpuMatmulMode::WeightOnly {
             GpuWeightLayout::Native
         } else {
@@ -1946,6 +2012,22 @@ pub(crate) struct TokenCommands<'a> {
     command: vk::CommandBuffer,
     guard: MutexGuard<'a, super::CommandSubmission>,
     held: HeldGuard,
+    /// The marks of this submission: the query each one wrote and its name.
+    ///
+    /// Empty unless the timestamp trace is on, so the common path pays
+    /// nothing for it.
+    marks: std::cell::RefCell<Vec<(u32, &'static str)>>,
+}
+
+/// Whether the timestamp trace is on.
+///
+/// The trace writes a timestamp at every mark of a submission and prints
+/// the timeline after it, so the phases of a layer can be told apart on
+/// the device's own clock instead of on the host's, which only ever sees
+/// the submission as a whole.
+pub(crate) fn timestamps_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_GPU_TIMESTAMPS").is_some())
 }
 
 thread_local! {
@@ -1988,12 +2070,88 @@ impl<'a> TokenCommands<'a> {
             .lock()
             .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
         context.begin_commands(&mut guard)?;
-        Ok(Self {
+        let commands = Self {
             context,
             command: context.command_buffer,
             guard,
             held: HeldGuard::take(),
-        })
+            marks: std::cell::RefCell::new(Vec::new()),
+        };
+        // The first mark of a submission: the time before it is the time
+        // the device spent on whatever the submission started with.
+        commands.mark("begin");
+        Ok(commands)
+    }
+
+    /// Mark a point in the submission and name it.
+    ///
+    /// The mark writes a timestamp into the query pool, so the time
+    /// between two marks is the time the device spent between them. The
+    /// mark does nothing when the trace is off.
+    pub(crate) fn mark(&self, label: &'static str) {
+        let Some(pool) = self.context.timestamp_pool else {
+            return;
+        };
+        if !timestamps_enabled() {
+            return;
+        }
+        let mut marks = self.marks.borrow_mut();
+        let index = marks.len() as u32;
+        if index >= self.context.timestamp_capacity {
+            return;
+        }
+        unsafe {
+            let written = self.context.device.cmd_write_timestamp(
+                self.command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                pool,
+                index,
+            );
+        }
+        marks.push((index, label));
+    }
+
+    /// Read the marks back and print the timeline.
+    ///
+    /// The timestamps are the device's own clock: the gap between two
+    /// marks is the time the device spent between them, which is the
+    /// number the host's clock cannot give (it only sees the submission
+    /// as a whole).
+    fn dump_timestamps(&self) {
+        let Some(pool) = self.context.timestamp_pool else {
+            return;
+        };
+        let marks = self.marks.borrow();
+        if marks.is_empty() {
+            return;
+        }
+        let count = marks.len() as u32;
+        let mut ticks = vec![0u64; count as usize];
+        let read = unsafe {
+            self.context.device.get_query_pool_results(
+                pool,
+                0,
+                count,
+                &mut ticks,
+                vk::QueryResultFlags::WAIT | vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_err() {
+            return;
+        }
+        let period = self.context.timestamp_period as f64;
+        let mut previous = ticks[0] as f64;
+        let mut line = String::from("[gpu time]");
+        for (index, label) in marks.iter() {
+            let now = ticks[*index as usize] as f64;
+            line.push_str(&format!(
+                " {}={:.1}us",
+                label,
+                (now - previous) * period / 1000.0
+            ));
+            previous = now;
+        }
+        eprintln!("{line}");
     }
 
     pub(crate) unsafe fn bind(
@@ -2037,7 +2195,9 @@ impl<'a> TokenCommands<'a> {
     }
 
     pub(crate) fn submit_and_wait(mut self) -> Result<(), VulkanError> {
-        self.context.submit_commands(&mut self.guard)
+        self.context.submit_commands(&mut self.guard)?;
+        self.dump_timestamps();
+        Ok(())
     }
 
     /// Submit what has been recorded, wait for it, and start a fresh command
@@ -2048,6 +2208,8 @@ impl<'a> TokenCommands<'a> {
     /// what it has recorded so far (a host read, say) uses this.
     pub(crate) fn submit_and_reopen(&mut self) -> Result<(), VulkanError> {
         self.context.submit_commands(&mut self.guard)?;
+        self.dump_timestamps();
+        self.marks.borrow_mut().clear();
         self.context.begin_commands(&mut self.guard)?;
         Ok(())
     }
@@ -2065,6 +2227,7 @@ impl<'a> TokenCommands<'a> {
             command: self.context.command_buffer,
             guard: self.guard,
             held: self.held,
+            marks: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -2117,28 +2280,18 @@ impl<'a> TokenCommands<'a> {
             return Ok(());
         }
         unsafe {
-            self.context.record_buffer_copy(
+            // The copy waits for the shader that wrote the source and
+            // leaves an edge for the shader that reads the target. The
+            // edge before the copy does not wait for the host stage: the
+            // host's writes are visible at the submission, and waiting for
+            // them again costs about 55 us a layer here.
+            self.context.record_buffer_copy_device(
                 self.command,
                 *source.arena(),
                 *target.arena(),
                 source_region.offset as u64,
                 target_region.offset as u64,
                 size as u64,
-            );
-            // The copy writes with a transfer, and the shader that reads the
-            // region next needs to see it: the compute barrier only covers
-            // shader writes, so the transfer write needs its own edge.
-            let barrier = vk::MemoryBarrier::builder()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            self.context.device.cmd_pipeline_barrier(
-                self.command,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                std::slice::from_ref(&barrier),
-                &[],
-                &[],
             );
         }
         Ok(())
@@ -2566,8 +2719,26 @@ impl BatchedLinearRuntime {
         n_out: usize,
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
-        let format = spec.format;
         let layout = spec.device_layout(self.ops.context);
+        self.ensure_weight_in_layout(weight_bytes, spec, n_in, n_out, layout, pool)
+    }
+
+    /// Upload a weight in a layout the caller chooses.
+    ///
+    /// The layout is part of the cache key: the same weight bytes can be
+    /// uploaded in the native layout and in the transposed one, and the
+    /// kernel that reads them has to match.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_weight_in_layout(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+        layout: GpuWeightLayout,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+    ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
+        let format = spec.format;
         // The layout is part of the cache key: the same weight bytes can
         // be uploaded in the native layout and in the transposed one, and
         // the kernel that reads them has to match.
@@ -2719,6 +2890,46 @@ impl BatchedLinearRuntime {
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(), VulkanError> {
         let spec = spec.into();
+        let layout = spec.device_layout(self.ops.context);
+        self.matmul_rows_in_layout(
+            weight_bytes,
+            spec,
+            input,
+            rows,
+            n_in,
+            n_out,
+            output,
+            pool,
+            layout,
+        )
+    }
+
+    /// The same matmul with the weight read in a layout the caller chooses.
+    ///
+    /// The transposed layout groups the blocks of a tile of output rows
+    /// together, so a warp reads one contiguous run instead of one sector
+    /// per row: 2.4x the bandwidth of the native layout on the aarch64
+    /// box for a projection with many output rows, and the reduction order
+    /// does not move, so the numbers are the same. The caller picks the
+    /// layout because the shape decides which one wins: a projection with
+    /// few output rows reads slower in it.
+    ///
+    /// The layout travels with the binding, so the upload and the kernel
+    /// that reads the weight always agree on it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_rows_in_layout(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: impl Into<GpuMatmulSpec>,
+        input: &[f32],
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+        output: &mut [f32],
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+        layout: GpuWeightLayout,
+    ) -> Result<(), VulkanError> {
+        let spec = spec.into();
         spec.validate()?;
         let format = spec.format;
 
@@ -2733,7 +2944,8 @@ impl BatchedLinearRuntime {
             output.len(),
         )?;
         let context = self.ops.context;
-        let (key, _) = self.ensure_weight(weight_bytes, spec, n_in, n_out, pool)?;
+        let (key, _) =
+            self.ensure_weight_in_layout(weight_bytes, spec, n_in, n_out, layout, pool)?;
         let bindings = self.weights.get(&key).unwrap().1;
         // The activation copy has to land before the command buffer starts
         // recording. The barrier that begin_commands places is the one that
@@ -5861,6 +6073,45 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// The same dispatch without the barrier that would wait for it.
+    ///
+    /// The caller has to put a barrier before anything that reads what
+    /// this dispatch writes. A dispatch that writes a region nothing else
+    /// touches can run next to the dispatch that follows it.
+    pub(crate) fn record_custom_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: Option<OperatorBindings>,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) -> Result<(), VulkanError> {
+        if pipeline < OPERATOR_SHADERS.len()
+            || pipeline >= self.pipelines.len()
+            || push.len() > 32
+            || dispatch
+                .iter()
+                .enumerate()
+                .any(|(i, &n)| n == 0 || n > self.context.limits.max_compute_work_group_count[i])
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid custom operator dispatch".into(),
+            ));
+        }
+        self.recorded_dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            commands.bind(
+                self.pipelines[pipeline],
+                self.context.pipeline_layout,
+                &[bindings.unwrap_or(self.arena_bindings).descriptor_set],
+                std::slice::from_raw_parts(push.as_ptr().cast(), push.len() * 4),
+            );
+            commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_buffers(
         &mut self,
         buffers: &[GpuBuffer],
@@ -5971,6 +6222,15 @@ impl<'a> Qwen3Ops<'a> {
 
     /// Ranges may be views into a shared read-only file mapping or whole
     /// uploaded buffers. Both retain the projection's numerical contract.
+    ///
+    /// The layout is the caller's: this entry point binds the bytes as they
+    /// are and never rearranges them. A mode that reads a *different*
+    /// layout therefore has to be refused rather than bound, because the
+    /// kernel would read the wrong rows without an error -- the folded Q4_0
+    /// modes expect the weights folded against their Q8_0 activations, and
+    /// a raw range carries ggml's own layout. Those modes go through
+    /// [`bind_weight_buffers_mode_layout`], which takes the layout
+    /// explicitly.
     pub(crate) fn bind_weight_ranges_mode(
         &mut self,
         ranges: &[(GpuBuffer, u64, u64)],
@@ -5979,6 +6239,11 @@ impl<'a> Qwen3Ops<'a> {
     ) -> Result<OperatorBindings, VulkanError> {
         for &format in formats {
             format.with_mode(mode).validate()?;
+        }
+        if mode.folded_q4() {
+            return Err(VulkanError::UnsupportedShape(
+                "the folded Q4_0 modes need an explicit weight layout".into(),
+            ));
         }
         let mut bindings = self.bind_weight_ranges(ranges, formats)?;
         bindings.weight_mode = mode;
@@ -7438,8 +7703,8 @@ impl<'a> Qwen3Ops<'a> {
         )?;
         push[24] = as_u32(selection.used, "selected experts")?;
         push[25] = match activation_layout {
-            ExpertActivationLayout::Shared => u32::MAX,
-            ExpertActivationLayout::PerSlot => u32::MAX - 1,
+            ExpertActivationLayout::Shared => EXPERT_SLOT_ACTIVATION_ROW,
+            ExpertActivationLayout::PerSlot => EXPERT_SLOT_ALL_SLOTS,
         };
         let (elements, bytes, _) = format.layout();
         for (slot, &(_, n_out, _)) in outputs.iter().enumerate() {
@@ -7693,7 +7958,18 @@ impl<'a> Qwen3Ops<'a> {
                 "expert IDs",
             )?;
             push[24] = as_u32(selection.used, "selected experts")?;
-            push[25] = as_u32(selection.slot, "expert slot")?;
+            let slot = as_u32(selection.slot, "expert slot")?;
+            // The reserved values are the shader's mode selectors, not slot
+            // numbers: a slot that reached one of them would switch the row
+            // flattening without an error. The selection bound above already
+            // excludes them, but the mode is spelled out here so a new path
+            // cannot rely on that coincidence.
+            if slot >= EXPERT_SLOT_ALL_SLOTS {
+                return Err(VulkanError::UnsupportedShape(
+                    "expert slot collides with the reserved push-constant values".into(),
+                ));
+            }
+            push[25] = slot;
             if weight_only || format == GpuWeightFormat::BF16 {
                 // Adjacent tokens can select different matrices.
                 dispatch[2] =
@@ -10397,6 +10673,115 @@ impl<'a> Qwen3Ops<'a> {
         repeat_interleave: bool,
         gate_sigmoid: bool,
     ) -> Result<(), VulkanError> {
+        self.record_qwen35_recurrent_ssm_layout_with_state(
+            commands,
+            bindings,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            alpha,
+            output,
+            state,
+            layer,
+            layer_count,
+            k_heads,
+            v_heads,
+            head_dim,
+            eps,
+            rows,
+            repeat_interleave,
+            gate_sigmoid,
+            false,
+        )
+    }
+
+    /// The same scan with the state stored column-major.
+    ///
+    /// The state is a `head_dim` by `head_dim` matrix per value head, and
+    /// one lane owns one row of it. With the row-major layout the warp's
+    /// read of one column lands on `head_dim` different cache lines and
+    /// uses four bytes of each thirty-two; the private array of the row
+    /// (512 bytes a lane) evicts the lines before the next column reads
+    /// them, so the state is fetched eight times over. The column-major
+    /// layout puts a row's elements `head_dim` apart instead, so the warp
+    /// reads them as one contiguous run and the fetch happens once.
+    ///
+    /// Only the addresses change: every lane still sees the same value in
+    /// the same order, so the scan's arithmetic is bit for bit the one it
+    /// was.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_qwen35_recurrent_ssm_layout_transposed(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        gate: ArenaRegion,
+        beta: ArenaRegion,
+        alpha: ArenaRegion,
+        output: ArenaRegion,
+        state: ArenaRegion,
+        layer: usize,
+        layer_count: usize,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        rows: usize,
+        repeat_interleave: bool,
+        gate_sigmoid: bool,
+    ) -> Result<(), VulkanError> {
+        self.record_qwen35_recurrent_ssm_layout_with_state(
+            commands,
+            bindings,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            alpha,
+            output,
+            state,
+            layer,
+            layer_count,
+            k_heads,
+            v_heads,
+            head_dim,
+            eps,
+            rows,
+            repeat_interleave,
+            gate_sigmoid,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_qwen35_recurrent_ssm_layout_with_state(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        gate: ArenaRegion,
+        beta: ArenaRegion,
+        alpha: ArenaRegion,
+        output: ArenaRegion,
+        state: ArenaRegion,
+        layer: usize,
+        layer_count: usize,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        rows: usize,
+        repeat_interleave: bool,
+        gate_sigmoid: bool,
+        state_transposed: bool,
+    ) -> Result<(), VulkanError> {
         if rows == 0
             || layer >= layer_count
             || k_heads == 0
@@ -10486,6 +10871,7 @@ impl<'a> Qwen3Ops<'a> {
             silu_exp_mode(true),
             u32::from(repeat_interleave),
             u32::from(gate_sigmoid),
+            u32::from(state_transposed),
         ];
         let (x, y) = super::dispatch_grid(v_heads, &self.context.limits)?;
         unsafe {
@@ -16296,6 +16682,46 @@ mod tests {
         // The table has to cover every pipeline, or a new operator could
         // still land outside the check.
         assert_eq!(operators.len(), OPERATOR_SHADERS.len());
+        // The pipeline number *is* the index into the table, so the numbers
+        // have to be the whole range: two constants sharing a value would
+        // make one operator run another's shader, and a gap would leave a
+        // table slot that no constant names.
+        let mut indices: Vec<usize> = operators.iter().map(|(index, _, _)| *index).collect();
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            (0..OPERATOR_SHADERS.len()).collect::<Vec<usize>>(),
+            "the pipeline numbers are not exactly the table indices",
+        );
+    }
+
+    /// The reserved `expert_slot` values have to match the shader.
+    ///
+    /// The Rust side writes them into the push constants and the GLSL
+    /// include spells them out again. Nothing else would notice a drift:
+    /// the shader would read a slot number as a mode (or the other way
+    /// round), and the dispatch would flatten the rows differently without
+    /// an error.
+    #[test]
+    fn expert_slot_reserved_values_match_the_shader() {
+        use super::*;
+        const SHADER: &str = include_str!("../../shaders/glsl/routed_weight_row.glsl");
+        let all_slots = format!("0x{:08x}u", EXPERT_SLOT_ALL_SLOTS);
+        let activation_row = format!("0x{:08x}u", EXPERT_SLOT_ACTIVATION_ROW);
+        // The roles, not just the spellings: the all-slots predicate is the
+        // range test and the activation-row predicate is the exact one.
+        assert!(
+            SHADER.contains(&format!("pc.expert_slot >= {all_slots}")),
+            "the shader does not test the all-slots value {all_slots}",
+        );
+        assert!(
+            SHADER.contains(&format!("pc.expert_slot == {activation_row}")),
+            "the shader does not test the activation-row value {activation_row}",
+        );
+        assert!(
+            EXPERT_SLOT_ALL_SLOTS < EXPERT_SLOT_ACTIVATION_ROW,
+            "the all-slots predicate is a range test, so its value has to be the lower one",
+        );
     }
 
     /// The aligned tier has to reproduce the CPU bit for bit, and no test

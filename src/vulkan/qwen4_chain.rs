@@ -274,11 +274,13 @@ impl Qwen4DeviceChain {
             layers
                 .record_combine(&commands, rows)
                 .map_err(|e| e.to_string())?;
+            commands.mark("chain.combine");
             *pending_combine = None;
         }
         layers
             .record_mix(&commands, rows, layer * 2)
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.mix1");
         commands
             .copy_region(
                 layers.arena(),
@@ -287,7 +289,8 @@ impl Qwen4DeviceChain {
                 gdn.input(),
             )
             .map_err(|e| e.to_string())?;
-        gdn.record(&commands, index, rows)
+        commands.mark("chain.copy1");
+        gdn.record(&commands, index, rows, true)
             .map_err(|e| e.to_string())?;
         // The recurrent layer's output is already on the device: hand it to
         // the mixer that folds it back into the residual.
@@ -299,12 +302,15 @@ impl Qwen4DeviceChain {
                 layers.block_region(),
             )
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.copy2");
         layers
             .record_combine(&commands, rows)
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.combine2");
         layers
             .record_mix(&commands, rows, layer * 2 + 1)
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.mix2");
         commands
             .copy_region(
                 layers.arena(),
@@ -313,11 +319,14 @@ impl Qwen4DeviceChain {
                 moe.input(),
             )
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.copy3");
         moe.record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        commands.mark("chain.experts");
         if shared_expert_on_device() {
             moe.record_shared_expert(&commands, layer, rows)
                 .map_err(|e| e.to_string())?;
+            commands.mark("chain.shared");
         }
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         if moe.read_status().map_err(|e| e.to_string())? {
@@ -392,7 +401,7 @@ impl Qwen4DeviceChain {
                         gdn.input(),
                     )
                     .map_err(|e| e.to_string())?;
-                gdn.record(&commands, index, rows)
+                gdn.record(&commands, index, rows, true)
                     .map_err(|e| e.to_string())?;
             }
             None => {
