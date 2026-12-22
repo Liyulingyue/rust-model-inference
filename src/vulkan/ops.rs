@@ -481,6 +481,11 @@ const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
 const Q4_K_PAIRS: usize = PACK_EXPERT_PAIRS + 1;
 const Q5_K_PAIRS: usize = Q4_K_PAIRS + 1;
 const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
+/// The tiled weight-only Q4_K projection.
+///
+/// It is appended to `OPERATOR_SHADERS`, so its index follows every
+/// shared pipeline and the ordered trace names it by that index.
+const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -601,8 +606,20 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
         // The wide kernel and the Qwen3.5 one are the same shader source.
         ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
         QWEN35_ATTENTION => qwen35_attention_shared_bytes() as u32,
+        Q4_K_WEIGHT_ONLY_TILED => q4_k_weight_only_tiled_shared_bytes() as u32,
         _ => 0,
     }
+}
+
+/// The workgroup memory the tiled weight-only Q4_K kernel needs.
+///
+/// The kernel holds the tile's token rows and its output columns in shared
+/// memory, both as `vec4` blocks. The gate keeps a device that cannot hold
+/// them off the kernel: the slot takes the placeholder and the recorder
+/// declines the tiled shape.
+pub(crate) fn q4_k_weight_only_tiled_shared_bytes() -> usize {
+    // Two `vec4` arrays: the tile's token rows and its output columns.
+    (Q4_K_TILE_TOKENS * 8 + Q4_K_TILE_COLS * 8) * 16
 }
 
 /// The workgroup memory the wide online kernel needs.
@@ -800,6 +817,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_k_pairs",
     "q5_k_pairs",
     "q6_k_pairs",
+    "q4_k_weight_only_tiled",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -809,21 +827,7 @@ pub(crate) fn dispatch_log_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("RUST_GPU_DISPATCH_TRACE").as_deref() == Ok("2"))
 }
 
-// Optional pipelines are appended at runtime in device-dependent order.
-// Reserve a log-only ID so the ordered trace can name the actual shader
-// while the aggregate counters keep indexing the logical operator.
-#[cfg(feature = "vulkan")]
-const Q4_K_TILED_TRACE_ID: usize = OPERATOR_SHADERS.len();
-
-#[cfg(feature = "vulkan")]
-fn dispatch_log_name(id: usize) -> &'static str {
-    match id {
-        Q4_K_TILED_TRACE_ID => "q4_k_weight_only_tiled",
-        _ => OPERATOR_SHADER_NAMES.get(id).copied().unwrap_or("?"),
-    }
-}
-
-/// Record one bound dispatch by operator index or log-only ID.
+/// Record one bound dispatch by operator index.
 #[cfg(feature = "vulkan")]
 pub(crate) fn dispatch_log_push(pipeline: usize, set: u64, grid: [u32; 3]) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -921,7 +925,7 @@ pub fn dump_dispatch_log() {
             eprintln!("  -- submit #{epoch} --");
             last_epoch = epoch;
         }
-        let name = dispatch_log_name(pipeline);
+        let name = OPERATOR_SHADER_NAMES.get(pipeline).copied().unwrap_or("?");
         eprintln!("  [{index:5}] {name:26} set={set} grid={x}x{y}x{z}");
     }
 }
@@ -1051,6 +1055,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q4_K_PAIRS_SHADER,
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
+    Q4_K_WEIGHT_ONLY_TILED_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -2638,13 +2643,12 @@ impl BatchedLinearRuntime {
     }
 
     pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
-        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && self.ops.tiled_q4_k.is_none() {
-            // A driver that cannot compile this optional shader can still
-            // run the original compensated projection on the same device.
-            match self.ops.add_shader(Q4_K_WEIGHT_ONLY_TILED_SHADER) {
-                Ok(index) => self.ops.tiled_q4_k = Some(index),
-                Err(error) => log::info!("Using ordinary Vulkan weight-only matmul: {error}"),
-            }
+        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && !self.ops.tiled_q4_k_enabled {
+            // The kernel is one of the device's operator pipelines, so it is
+            // compiled once per device and shared by every arena. A device
+            // that could not build it runs the ordinary compensated
+            // projection on the same device.
+            self.ops.tiled_q4_k_enabled = self.ops.tiled_q4_k_available;
         }
     }
 
@@ -5615,7 +5619,14 @@ pub(crate) struct Qwen3Ops<'a> {
     /// shader's bytes.
     shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
-    tiled_q4_k: Option<usize>,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead.
+    tiled_q4_k_available: bool,
+    /// Whether a model asked for the tiled weight-only Q4_K kernel.
+    tiled_q4_k_enabled: bool,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     paired_k: bool,
@@ -5739,6 +5750,13 @@ pub(crate) fn build_operator_pipelines(
             }
         })
         .collect();
+    // The tiled weight-only Q4_K kernel is an optional fast path: a driver
+    // that cannot build it still runs the ordinary weight-only projection on
+    // the same device. The slot then holds the placeholder the other
+    // optional operators use, and the arena knows the kernel is not there.
+    let tiled_q4_k_slot = operators[Q4_K_WEIGHT_ONLY_TILED];
+    let tiled_q4_k_fits = tiled_q4_k_slot.as_ptr() == Q4_K_WEIGHT_ONLY_TILED_SHADER.as_ptr();
+    let mut tiled_q4_k = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -5758,20 +5776,43 @@ pub(crate) fn build_operator_pipelines(
                         },
                     );
                 }
+                if index == Q4_K_WEIGHT_ONLY_TILED {
+                    tiled_q4_k = true;
+                }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                unsafe {
-                    // These pipelines were built here and are not in the
-                    // device cache yet, so this failure has to release them.
-                    for pipeline in pipelines {
-                        context.device.destroy_pipeline(pipeline, None);
+                if index != Q4_K_WEIGHT_ONLY_TILED {
+                    unsafe {
+                        // These pipelines were built here and are not in the
+                        // device cache yet, so this failure has to release them.
+                        for pipeline in pipelines {
+                            context.device.destroy_pipeline(pipeline, None);
+                        }
                     }
+                    return Err(error);
                 }
-                return Err(error);
+                // The kernel is optional, so the slot takes the placeholder
+                // and the arena runs the ordinary projection.
+                log::info!("Using ordinary Vulkan weight-only matmul: {error}");
+                let placeholder = match context
+                    .create_pipeline(context.pipeline_layout, ATTENTION_SCORES_SHADER)
+                {
+                    Ok(pipeline) => pipeline,
+                    Err(error) => {
+                        unsafe {
+                            for pipeline in pipelines {
+                                context.device.destroy_pipeline(pipeline, None);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                pipelines.push(placeholder);
             }
         }
     }
+    context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     Ok(pipelines)
 }
 
@@ -5987,7 +6028,8 @@ impl<'a> Qwen3Ops<'a> {
             pipelines,
             shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
-            tiled_q4_k: None,
+            tiled_q4_k_available: context.tiled_q4_k_compiled(),
+            tiled_q4_k_enabled: false,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
@@ -6968,7 +7010,9 @@ impl<'a> Qwen3Ops<'a> {
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
                     eprintln!("compute shader=q4_k_weight_only_tiled grid={grid:?}");
                 }
-                (index, Q4_K_TILED_TRACE_ID)
+                // The tiled kernel is one of the table's pipelines, so the
+                // trace names it by its table index.
+                (index, index)
             } else {
                 (self.weight_only_pipeline, pipeline)
             }
@@ -7002,13 +7046,29 @@ impl<'a> Qwen3Ops<'a> {
         bindings: OperatorBindings,
         push: &[u32],
     ) -> Option<(usize, [u32; 3])> {
-        let shader = self.tiled_q4_k?;
+        // The tiled kernel is used only when a model asked for it and the
+        // device built it; otherwise the ordinary weight-only projection
+        // runs.
+        if !self.tiled_q4_k_enabled {
+            return None;
+        }
         // Group validation ensures every weight has the same format.
         // Selected experts can change per token and cannot share a tile.
         if self.weight_only_pipeline != WEIGHT_ONLY_MATMUL
             || bindings.weight_formats[0] != Some(GpuWeightFormat::Q4_K)
             || push.len() != 26
-            // The tiled decoder assumes the GGUF Q4_K block layout.
+            // The tiled decoder assumes the GGUF Q4_K block layout: 256
+            // values in a 144-byte block. `push[1]` is the block's byte
+            // size and `push[17]` its element count -- the count is what
+            // tells the layouts apart, because IQ3_S shares Q3_K's 110
+            // bytes and Q1_0 shares Q4_0's 18. The shader reads the
+            // weight as Q4_K, so a weight of another layout has to be
+            // kept off it.
+            //
+            // `push[22]` is the routed-expert count. It is zero for the
+            // ordinary path; a routed submission keeps every expert of a
+            // matrix in one buffer and shifts the row by the selected
+            // expert, which the tiled decoder does not read.
             || push[1] != 144
             || push[17] != 256
             || push[22] != 0
@@ -7024,7 +7084,7 @@ impl<'a> Qwen3Ops<'a> {
             &self.context.limits,
         )
         .ok()?;
-        Some((shader, grid))
+        Some((Q4_K_WEIGHT_ONLY_TILED, grid))
     }
 
     /// Number of dispatches recorded since this `Qwen3Ops` was created.
@@ -16342,6 +16402,12 @@ mod tests {
             shader_shared_bytes(Q8_TILED, 1),
             "the tiled Q8_0 matmul's gate does not match its shader"
         );
+        const Q4_K_TILED: &str = include_str!("../../shaders/glsl/q4_k_weight_only_tiled.comp");
+        assert_eq!(
+            operator_workgroup_bytes(Q4_K_WEIGHT_ONLY_TILED) as usize,
+            shader_shared_bytes(Q4_K_TILED, 64),
+            "the tiled weight-only Q4_K kernel's gate does not match its shader"
+        );
     }
 
     /// The K-quant shaders have no architecture switch, and their barriers
@@ -16759,6 +16825,11 @@ mod tests {
             (Q4_K_PAIRS, "q4_k_pairs", Q4_K_PAIRS_SHADER),
             (Q5_K_PAIRS, "q5_k_pairs", Q5_K_PAIRS_SHADER),
             (Q6_K_PAIRS, "q6_k_pairs", Q6_K_PAIRS_SHADER),
+            (
+                Q4_K_WEIGHT_ONLY_TILED,
+                "q4_k_weight_only_tiled",
+                Q4_K_WEIGHT_ONLY_TILED_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -20252,14 +20323,23 @@ mod tests {
         assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
     }
 
+    /// The tiled weight-only kernel is one of the table's pipelines.
+    ///
+    /// The pipeline number is the table index, so the ordered trace can
+    /// name the tiled dispatch and the aggregate counters can keep
+    /// indexing the logical operator it replaces.
     #[test]
     fn ordered_trace_distinguishes_tiled_weight_only_from_the_logical_operator() {
         use super::*;
-        assert_eq!(dispatch_log_name(WEIGHT_ONLY_MATMUL), "weight_only_matmul");
         assert_eq!(
-            dispatch_log_name(Q4_K_TILED_TRACE_ID),
+            OPERATOR_SHADER_NAMES[WEIGHT_ONLY_MATMUL],
+            "weight_only_matmul"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q4_K_WEIGHT_ONLY_TILED],
             "q4_k_weight_only_tiled"
         );
+        assert_eq!(Q4_K_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 1);
     }
 
     #[test]
@@ -20274,11 +20354,18 @@ mod tests {
         let spec = format.with_mode(GpuMatmulMode::WeightOnly);
         let mut gpu =
             BatchedLinearRuntime::with_output_slots(context, tokens, width, 129, 6, 3).unwrap();
-        assert!(gpu.ops.tiled_q4_k.is_none());
+        assert!(!gpu.ops.tiled_q4_k_enabled);
         gpu.enable_tiled_weight_only(15);
-        assert!(gpu.ops.tiled_q4_k.is_none());
+        assert!(!gpu.ops.tiled_q4_k_enabled);
         gpu.enable_tiled_weight_only(tokens);
-        let shader = gpu.ops.tiled_q4_k.unwrap();
+        if !gpu.ops.tiled_q4_k_available {
+            // The device did not build the tiled kernel, so the ordinary
+            // projection runs and there is nothing to compare here.
+            eprintln!("the device did not build the tiled Q4_K kernel; skip");
+            return;
+        }
+        assert!(gpu.ops.tiled_q4_k_enabled);
+        let shader = Q4_K_WEIGHT_ONLY_TILED;
         let mut input: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
             .collect();
@@ -20307,7 +20394,7 @@ mod tests {
         if dispatch_log_enabled() {
             use std::sync::atomic::Ordering::Relaxed;
             assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
-            assert_eq!(DISPATCH_LOG[0].load(Relaxed), Q4_K_TILED_TRACE_ID as u64);
+            assert_eq!(DISPATCH_LOG[0].load(Relaxed), shader as u64);
             dispatch_log_reset();
         }
         let mut decoded = vec![0.0; width];
