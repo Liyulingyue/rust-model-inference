@@ -127,8 +127,8 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
         {
             return Err("--enhance cannot be combined with generation, JEV, other task modes or server-side --audio/--out".into());
         }
-        // The mode validates itself; no compute-policy restriction applies
-        // because RE-USE has no device code.
+        // The mode validates itself. RE-USE runs its CPU path; VoxLock
+        // rejects strict Vulkan in its loader instead of falling back.
         return Ok(());
     }
     if options.decision_request.is_some() {

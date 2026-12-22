@@ -1,6 +1,7 @@
 pub mod aion;
 pub mod arktts;
 pub mod audio8;
+pub mod audio_enhancement;
 pub mod bert_family;
 pub mod bge_vl;
 pub mod bitnet;
@@ -72,6 +73,7 @@ pub mod unlimited_ocr;
 pub mod unlimited_svg;
 pub mod vela3;
 pub mod vibevoice_asr;
+pub mod voxlock;
 pub mod wevisone_vl;
 pub mod xing4_0;
 pub mod yue2;

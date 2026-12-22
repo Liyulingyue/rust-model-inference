@@ -1,0 +1,123 @@
+{
+  "date": "2026-12-22",
+  "host": {
+    "os": "macOS Darwin 27.2.0 arm64",
+    "cpu": "Apple M4",
+    "logical_cpus": 10,
+    "rust": "1.100.1",
+    "build_profile": "release-fast"
+  },
+  "oracle": {
+    "pin": "ece71a250e31c13b9a02700d51f65c0b8a8eae1e",
+    "python": "3.9.6",
+    "numpy": "2.0.2",
+    "onnx": "1.19.1",
+    "onnxruntime": "1.19.2",
+    "soundfile": "0.13.1"
+  },
+  "fixtures": {
+    "mix": {
+      "seconds": 3.0,
+      "sha256": "434ff76e6c77210855af3ca5b6104a8e97fcd4c6fa283f86c3e463d5c8f1258d"
+    },
+    "full": {
+      "seconds": 9.0,
+      "sha256": "0800e6d3cd11fe37acd2f47afbcd1665a7d4ad39190e45ba0ce83e320359b6b3"
+    }
+  },
+  "notes": [
+    "Rust wall time includes CLI startup, model loading, inference, and WAV writing.",
+    "ORT total time includes official model construction and inference; inference_seconds is isolate() only.",
+    "The Rust CLI and ORT both use four threads except in the explicit thread-scaling rows.",
+    "No external BLAS or acceleration library is used by Rust."
+  ],
+  "thread_scaling": {
+    "input": "mix",
+    "precision": "fp32",
+    "rust_cli_seconds": {
+      "threads_1_runs": [9.016, 9.048, 9.079],
+      "threads_1_median": 9.048,
+      "threads_4_runs": [6.46, 6.438, 6.48],
+      "threads_4_median": 6.46,
+      "speedup_4_over_1": 1.4
+    },
+    "ort_seconds": {
+      "threads_1_total": 2.048481875,
+      "threads_4_total": 0.679359167
+    }
+  },
+  "rows": [
+    {
+      "input": "mix",
+      "precision": "fp32",
+      "rust_cli_seconds": 6.46,
+      "ort_load_seconds": 0.041423,
+      "ort_inference_seconds": 0.637936167,
+      "ort_total_seconds": 0.679359167,
+      "rust_over_ort": 9.51
+    },
+    {
+      "input": "mix",
+      "precision": "fp16",
+      "rust_cli_seconds": 6.57,
+      "ort_load_seconds": 0.055131458,
+      "ort_inference_seconds": 0.636359583,
+      "ort_total_seconds": 0.691491041,
+      "rust_over_ort": 9.5
+    },
+    {
+      "input": "mix",
+      "precision": "int8",
+      "rust_cli_seconds": 6.61,
+      "ort_load_seconds": 0.0420705,
+      "ort_inference_seconds": 0.49432299999999996,
+      "ort_total_seconds": 0.5363935,
+      "rust_over_ort": 12.32
+    },
+    {
+      "input": "mix",
+      "precision": "int8-full",
+      "rust_cli_seconds": 6.62,
+      "ort_load_seconds": 0.040269041,
+      "ort_inference_seconds": 0.486256916,
+      "ort_total_seconds": 0.5265259569999999,
+      "rust_over_ort": 12.57
+    },
+    {
+      "input": "full",
+      "precision": "fp32",
+      "rust_cli_seconds": 18.57,
+      "ort_load_seconds": 0.0409265,
+      "ort_inference_seconds": 1.836084875,
+      "ort_total_seconds": 1.877011375,
+      "rust_over_ort": 9.89
+    },
+    {
+      "input": "full",
+      "precision": "fp16",
+      "rust_cli_seconds": 18.57,
+      "ort_load_seconds": 0.056001625,
+      "ort_inference_seconds": 1.8382319999999999,
+      "ort_total_seconds": 1.8942336249999998,
+      "rust_over_ort": 9.8
+    },
+    {
+      "input": "full",
+      "precision": "int8",
+      "rust_cli_seconds": 18.56,
+      "ort_load_seconds": 0.038812915999999996,
+      "ort_inference_seconds": 1.424473125,
+      "ort_total_seconds": 1.463286041,
+      "rust_over_ort": 12.68
+    },
+    {
+      "input": "full",
+      "precision": "int8-full",
+      "rust_cli_seconds": 18.53,
+      "ort_load_seconds": 0.040336667,
+      "ort_inference_seconds": 1.402288416,
+      "ort_total_seconds": 1.442625083,
+      "rust_over_ort": 12.84
+    }
+  ]
+}
