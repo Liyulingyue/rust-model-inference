@@ -195,11 +195,15 @@ on the **shared** trunk with the tower's own namespace, width, feed-forward
 and vocabulary.
 
 ```sh
-python tools/oracle/ace_music/reference_dit.py   --checkpoint models/ACE-Music-V1-Flash --tower prompt   --token-ids 248045,8678,198,2,28103 --dtype float32 --dump /tmp/prompt.bin
+python tools/oracle/ace_music/reference_dit.py \
+  --checkpoint models/ACE-Music-V1-Flash --tower prompt \
+  --token-ids 248045,8678,198,2,28103 --dtype float32 --dump /tmp/prompt.bin
 
-RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_DUMP=/tmp/engine_prompt.bin   cargo test --profile release-fast --lib ace_music::dit_tests -- --ignored --nocapture
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_DUMP=/tmp/engine_prompt.bin \
+  cargo test --profile release-fast --lib ace_music::dit_tests -- --ignored --nocapture
 
-python tools/oracle/ace_music/compare_dit.py   --reference /tmp/prompt.bin --engine /tmp/engine_prompt.bin
+python tools/oracle/ace_music/compare_dit.py \
+  --reference /tmp/prompt.bin --engine /tmp/engine_prompt.bin
 ```
 
 | piece | result |
@@ -229,7 +233,8 @@ through the output projection and the flow head.
 ```sh
 python tools/oracle/ace_music/reference_dit.py --checkpoint models/ACE-Music-V1-Flash --main --rows 8 --dtype float32 --dump /tmp/main_input.bin --layer-dump /tmp/main_layers.bin --output-dump /tmp/main_output.bin
 
-RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_INPUT=/tmp/main_input.bin RMI_ACE_DIT_LAYER_DUMP=/tmp/engine_main_layers.bin RMI_ACE_DIT_DUMP=/tmp/engine_main_output.bin   cargo test --profile release-fast --lib ace_music::dit_tests::the_main_tower_matches_the_reference -- --ignored --nocapture
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DIT_INPUT=/tmp/main_input.bin RMI_ACE_DIT_LAYER_DUMP=/tmp/engine_main_layers.bin RMI_ACE_DIT_DUMP=/tmp/engine_main_output.bin \
+  cargo test --profile release-fast --lib ace_music::dit_tests::the_main_tower_matches_the_reference -- --ignored --nocapture
 
 python tools/oracle/ace_music/compare_dit.py --reference /tmp/main_output.bin --engine /tmp/engine_main_output.bin
 ```
@@ -237,7 +242,8 @@ python tools/oracle/ace_music/compare_dit.py --reference /tmp/main_output.bin --
 ```sh
 python tools/oracle/ace_music/reference_dit.py --checkpoint models/ACE-Music-V1-Flash --flow --rows 8 --dtype float32 --flow-input /tmp/flow_input.bin --dump /tmp/flow_velocity.bin
 
-RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_FLOW_INPUT=/tmp/flow_input.bin RMI_ACE_DIT_DUMP=/tmp/engine_flow_velocity.bin   cargo test --profile release-fast --lib ace_music::dit_tests::the_flow_model_matches_the_reference -- --ignored --nocapture
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_FLOW_INPUT=/tmp/flow_input.bin RMI_ACE_DIT_DUMP=/tmp/engine_flow_velocity.bin \
+  cargo test --profile release-fast --lib ace_music::dit_tests::the_flow_model_matches_the_reference -- --ignored --nocapture
 ```
 
 | piece | result |
@@ -320,9 +326,13 @@ noise and the samplers (`dit_noise.py` and `dit_sampling.py`) and the
 spectrogram decoder (`audio_decoder_model.py`).
 
 ```sh
-python tools/oracle/ace_music/reference_pipeline.py   --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json   --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
+python tools/oracle/ace_music/reference_pipeline.py \
+  --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json \
+  --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
 
-RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin   cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json \
+RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin \
+  cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
 
 python tools/oracle/ace_music/compare_dit.py --reference /tmp/waveform.bin --engine /tmp/engine_waveform.bin
 ```
@@ -343,9 +353,12 @@ The two texts the diffusion transformer reads are the upstream's
 `tools/oracle/ace_music/reference_conditions.py`:
 
 ```sh
-python tools/oracle/ace_music/reference_conditions.py   --cases tools/oracle/ace_music/condition_cases.json --dump /tmp/conditions.bin
+python tools/oracle/ace_music/reference_conditions.py \
+  --cases tools/oracle/ace_music/condition_cases.json --dump /tmp/conditions.bin
 
-RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin   cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
+RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json \
+RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin \
+  cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
 ```
 
 | piece | result |
@@ -376,6 +389,7 @@ run says so — "implemented" is not "verified".
 | JEV | ⬜ not applicable | ⬜ | the upstream's protocol is generative; it defines no choice/score semantics and none is claimed |
 | Q4_K_M | ⬜ not run | ⬜ | the upstream's quality validation is a 64-step run, and the stage has no device path to compare against |
 | the DiT and the decoder | ✅ the towers, the flow model and the decoder all match the upstream | ✅ the same (the DiT is BF16 and the decoder F32 in every mode) | phase 2 and phase 3 |
+| the pipeline | ✅ the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 4 |
 
 ### The decoder (2026-12-22)
 

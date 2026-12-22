@@ -131,10 +131,10 @@ prompt can be compared **token by token** against the reference's 43 ids:
 # HTTP: the system turn and the user turn are the request's two messages.
 curl -s -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"ace_music-bf16","messages":[
-        {"role":"system","content":"# Instruction\nGenerate audio semantic tokens based on the given conditions:"},
-        {"role":"user","content":"# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n"}],
-       "max_tokens":16,"temperature":0}'
+  -d '{"model":"ace_music-bf16","messages":[ \
+        {"role":"system","content":"# Instruction\nGenerate audio semantic tokens based on the given conditions:"}, \
+        {"role":"user","content":"# Caption\na warm acoustic guitar\n\n# Lyric\n[Instrumental]\n"}], \
+       "max_tokens":16,"temperature":0}' \
 ```
 
 ## The diffusion transformer
@@ -191,9 +191,13 @@ noise, the sampler and the spectrogram decoder -- so the engine's pipeline
 can be compared against it:
 
 ```bash
-python tools/oracle/ace_music/reference_pipeline.py   --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json   --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
+python tools/oracle/ace_music/reference_pipeline.py \
+  --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json \
+  --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
 
-RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin   cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json \
+RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin \
+  cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
 ```
 
 [reference_conditions.py](reference_conditions.py) transcribes the upstream's
@@ -202,9 +206,12 @@ RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music
 [condition_cases.json](condition_cases.json):
 
 ```bash
-python tools/oracle/ace_music/reference_conditions.py   --cases tools/oracle/ace_music/condition_cases.json --dump /tmp/conditions.bin
+python tools/oracle/ace_music/reference_conditions.py \
+  --cases tools/oracle/ace_music/condition_cases.json --dump /tmp/conditions.bin
 
-RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin   cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
+RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json \
+RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin \
+  cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
 ```
 
 ## The song route
@@ -212,13 +219,18 @@ RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json RMI_ACE_COND
 The CLI renders a song with `--song`:
 
 ```bash
-./target/release-fast/rust-model-inference.exe --song   --model <package>.gguf --caption "a warm acoustic guitar"   --lyrics "[Instrumental]" --duration 2 --out song.wav --seed 42 --threads 8
+./target/release-fast/rust-model-inference.exe --song \
+  --model <package>.gguf --caption "a warm acoustic guitar" \
+  --lyrics "[Instrumental]" --duration 2 --out song.wav --seed 42 --threads 8
 ```
 
 The server serves the same route at `POST /v1/audio/song`:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8080/v1/audio/song   -H 'Content-Type: application/json'   -d '{"caption":"a warm acoustic guitar","lyrics":"[Instrumental]","duration_seconds":2,"seed":42}'   -o song.wav
+curl -s -X POST http://127.0.0.1:8080/v1/audio/song \
+  -H 'Content-Type: application/json' \
+  -d '{"caption":"a warm acoustic guitar","lyrics":"[Instrumental]","duration_seconds":2,"seed":42}' \
+  -o song.wav
 ```
 
 ## Status

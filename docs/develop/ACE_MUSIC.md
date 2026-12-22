@@ -296,8 +296,9 @@ Every cell is a real run against the converted package, not a plan.
 
 | precision | backend | CLI | HTTP |
 | --- | --- | --- | --- |
-| BF16 (13.6 GB, 1466 tensors) | CPU | ✅ 43 prompt tokens, the reference's 16 greedy tokens | ✅ `prompt_tokens: 43`, the reference's text |
+| BF16 (13.6 GB, 1466 tensors) | CPU | ✅ 43 prompt tokens, the reference's 16 greedy tokens; `--song` renders a 48 kHz WAV | ✅ `prompt_tokens: 43`, the reference's text; `POST /v1/audio/song` returns a 48 kHz WAV |
 | Q8_0 (10.3 GB, the LM and the drafter) | CPU | ✅ 43 prompt tokens, the reference's 16 greedy tokens | ✅ `prompt_tokens: 43`, the reference's text |
+| Q8_0, the pipeline | CPU | ✅ the same latents (1.4 × 10⁻⁴) and the same waveform (1.0 × 10⁻⁴) as BF16 — the DiT and the decoder are not quantized | — |
 | BF16 | auto (Vulkan present) | ✅ the device is found and the stage runs on the CPU with the same output | — |
 | BF16 | strict Vulkan | ✅ refused with a clear message (`This hybrid model does not support full-model Vulkan`); no silent fallback | — |
 | Q4_K_M | — | ⬜ **not run**: the upstream's own quality validation is a 64-step run, and the model has no device path to compare against | ⬜ |
@@ -333,6 +334,45 @@ Neither front-end emits the tokenizer's empty `<think>` block: the upstream's
 stage protocol starts the assistant turn on `<think>` itself, so an injected
 empty block would be a prompt the model was never trained on. Tools and
 images are refused — the model has no tool-call grammar and no vision path.
+
+### The song route
+
+The **song route** is the whole pipeline: the language model writes the plan
+and the music tokens, the plan becomes the diffusion transformer's two
+conditions, and the transformer and the decoder turn the tokens into audio.
+
+```bash
+# CLI: the caption and the lyric in, a 48 kHz stereo WAV out.
+./target/release-fast/rust-model-inference.exe --song \
+  --model <ace.gguf> --caption "a warm acoustic guitar" \
+  --lyrics "[Instrumental]" --duration 2 --out song.wav --seed 42 --threads 8
+
+# HTTP: the same fields, the same WAV.
+curl -s -X POST http://127.0.0.1:8080/v1/audio/song \
+  -H 'Content-Type: application/json' \
+  -d '{"caption":"a warm acoustic guitar","lyrics":"[Instrumental]","duration_seconds":2,"seed":42}' \
+  -o song.wav
+```
+
+| flag | meaning |
+| --- | --- |
+| `--caption` | the song's description (the upstream's `--caption`) |
+| `--lyrics` | the song's words; an empty lyric is an instrumental |
+| `--duration` | the song's length in seconds; without it the plan decides (at least 30 s) |
+| `--bpm`, `--keyscale`, `--timesignature`, `--language` | the plan's fields, given instead of written |
+| `--seed` | the seed of the flow's noise (the default 42) |
+| `--steps` | the flow sampler's intervals (the default 16, so 32 forwards for the midpoint) |
+| `--sampler` | `midpoint` (the default), `euler` or `ab3` |
+
+The route is the upstream's **whole-song** recipe: one diffusion pass over
+every frame of the song and one decode. The upstream's default is the
+**streaming** recipe, which cuts the song into windows of 768 frames with a
+256-frame overlap and denoises them one at a time; that one is not
+implemented yet.
+
+The decoder has no device path and the shared convolution kernel is a scalar
+loop, so a song takes **minutes** on the CPU: two seconds of music took 1229
+seconds on eight threads.
 
 ## Change boundary
 
