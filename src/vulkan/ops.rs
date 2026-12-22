@@ -17790,7 +17790,7 @@ mod tests {
             .flat_map(|(q, gate)| q.iter().chain(gate).copied())
             .collect();
         let raw_k: Vec<f32> = (0..TOKENS * DIM).map(|i| signed(i + 3)).collect();
-        let k_norm = [0.5, 0.75, 1.0, 1.25];
+        let k_norm: [f32; DIM] = [0.5, 0.75, 1.0, 1.25];
         let keys: Vec<f32> = raw_k
             .iter()
             .zip(k_norm.iter().cycle())
@@ -17807,7 +17807,7 @@ mod tests {
             unsafe { context.upload_static(bytemuck::cast_slice(&[1.0f32; DIM])) }.unwrap();
         let k_norm_buffer =
             unsafe { context.upload_static(bytemuck::cast_slice(&k_norm)) }.unwrap();
-        let mut full_output = Vec::new();
+        let mut full_output = Vec::<f32>::new();
         for half_kv in [false, true] {
             let mut cursor = 0;
             let raw_q_region = f32_region(&mut cursor, raw_q.len()).unwrap();
@@ -17935,10 +17935,11 @@ mod tests {
                 }
             }
             if half_kv {
+                assert_eq!(actual.len(), full_output.len());
                 assert!(actual
                     .iter()
                     .zip(&full_output)
-                    .all(|(a, b)| (a - b).abs() < 1e-3));
+                    .all(|(&a, &b)| (a - b).abs() < 1e-3));
             } else {
                 full_output = actual;
             }
