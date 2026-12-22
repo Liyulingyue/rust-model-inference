@@ -263,3 +263,37 @@ Q8_0、F16 KV、严格 Vulkan 另运行 `check_voice.py "$B" "$G/edgeinstant-q8_
 BF16/F16 KV 另在 CPU、严格 Vulkan 上各运行 8 次文本和图片 CLI/HTTP 生成及普通 JEV。CLI 输入 ID、六步 greedy ID 与 `fixtures.json` 的官方参考一致，CLI/HTTP 文本及同后端候选概率完全相同。CPU/Vulkan 六行全词表 logits 最大绝对误差为 0.085976，最大相对 RMSE 为 0.0066084，跨设备 JEV 概率最大绝对差为 3.97563e-5。沿用原有 ID 与概率验收标准，浮点归约差异以误差记录。
 
 Q8_0、F16 KV、严格 Vulkan 的 `check_voice.py --trace` 复测通过。CLI 朗读、HTTP WAV 与流式 PCM 的 15,360 个样本完全相同，两项相对 L2 均为 0。WebSocket 处理非法 ACK、打断、重新回答并确认 12 帧。持续实时性能仍见 TODO-135。
+
+## PR 420 第三轮审阅（F12 / F9，2026-12-22）
+
+合入上游 `main@4a10a4a0193079bdaaf740fbdd483300a787aa95`，合并提交 `75c8b990`。共享 Qwen3.5 CPU 注意力的 V 缓存按原有行布局读取。F16 的连续行使用现有 `f16_slice_to_f32` SIMD 转换，选定行按索引转换，均复用 `attention_value_buf` 的 256 对齐零填充和同一 `dot_f32` 归约。K 的 mixed dot 固定为 head dimension，F16 缓存中的 K/V 舍入仍保留。所有使用共享 trunk 常规构造器的既有模型仍按 F32 KV 运行，本次 F16 的生产入口为 EdgeInstant 的常驻 Thinker、语音特征及状态窗口。F32 分支仍复制同一列或按同一选行索引载入。
+
+### 可自动运行的数值门禁
+
+- `qwen35_half_kv_uses_the_same_padded_value_reduction_for_dense_and_selected_rows` 采用可以用 F16 精确表示的、彼此抵消的 V 和一致的 K。检查 1–257 个可见位置、257/513 两种物理容量、密集/全选/稀疏行。新增单测在修复前于容量 257 的第 16 个输出失败（bits 3183476734 / 3183476736），修复后逐位通过。
+- `qwen35_half_kv_logits_match_f32_on_cpu` 和 `qwen35_half_kv_logits_match_cpu_and_f32_on_device` 使用两层、GQA、奇数容量 263，以 64 行预填充块跨越 256 边界，再单 token 解码。对比每次调用返回的完整 8 词 logits，要求 greedy ID 一致、参考第一二名间距大于 0.002、最大绝对差 ≤ 0.002。CPU F32/F16、严格 Vulkan F32/F16 及同格式 CPU/Vulkan 均通过。
+- 长序列的既有 `qwen35_online_attention_respects_cache_layer_causal_rows_and_gate` 扩展到 F32/F16 两种存储，覆盖两个缓存层的偏移、GQA、4096–4098 个可见位置及门控，与 F64 解析值的绝对误差小于 2e-4。两种存储在 Apple M4 MoltenVK 实测通过。CI 的 Vulkan job 新增专用 Lavapipe 步骤，执行上述两条设备测试。
+- 当次基线 `3bb4aa96` 的 `cargo test --locked --profile release-fast --lib` 实测 2329 通过、1 失败、161 忽略。合并与修复后实测 2331 通过、1 失败、161 忽略。两次失败均是同一未改动的 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`，在同一位置的 bit pattern 为 3236000121 / 3236000120。
+
+### 真实权重对拍
+
+复用上一轮的 Apple M4、四线程、同一 Thinker GGUF 和固定媒体。构建使用 `--profile release-fast --features vulkan,parity-trace`。通过 `validate.py --kv-cache f32|f16 --compute cpu vulkan` 分目录执行 Q8_0 文本、图片和声音的 CLI/HTTP 生成，以及 F16 KV 的 CLI/HTTP 普通 JEV。BF16 和 Q4_K 运行两个 KV 格式、两个后端的 CLI 文本。共 44 次请求通过 `check.py`，六组 JEV 的 CLI/HTTP 概率差均为 0，输入 IDs、贪心 IDs 与同一官方固定样例一致。
+
+再用 Q8_0 裸 Thinker 对同一个长提示执行 CPU 和严格 Vulkan 的 F32/F16 KV，输入 391 个 token，均贪心生成 `Paris` 和 EOS。F16 分别用 `--max-context 512 --max-tokens 3` 和 `--max-context 768 --max-tokens 130`，实际 CPU 物理容量 394/521，Vulkan 物理容量 512/768。其它参数为四线程、64 行预填充块和 `--temp 0`。六次请求通过，两种容量下的四行完整 logits 共 993,280 个 F32 元素逐位一致。长提示为 `Please answer the final question in one word.\n`，随后重复 24 次 `The sky is blue, grass is green, and snow is white.\n`，最后为 `Question: What is the capital of France?`。
+
+`compare_kv.py` 逐步读取 248,320 项完整 logits，要求相同输入、完全一致的 top-1 token、所列绝对差和相对 RMSE 门槛。下面的阈值用于所列固定样例。BF16 与各低比特格式的误差分别记录，低比特激活量化可放大 KV 舍入和浮点归约差异。
+
+| 权重 / 样例 | 比较 | max abs 门槛 | 相对 RMSE 门槛 | 实测 max abs | 实测最大相对 RMSE |
+|---|---|---:|---:|---:|---:|
+| Q8_0 文本 / 图片 / 391 token 文本 | 同后端 F16/F32、同 KV CPU/Vulkan | 0.5 | 0.04 | 0.407925 | 0.026013 |
+| Q8_0 音频 | 同后端 F16/F32 | 0.65 | 0.04 | 0.551507 | 0.033704 |
+| Q8_0 音频 | F32 KV CPU/Vulkan | 0.65 | 0.05 | 0.525345 | 0.041197 |
+| Q8_0 音频 | F16 KV CPU/Vulkan | 0.5 | 0.04 | 0.372793 | 0.028365 |
+| BF16 文本 | 同后端 F16/F32、同 KV CPU/Vulkan | 0.15 | 0.015 | 0.077198 | 0.006677 |
+| Q4_K 文本 | 同后端 F16/F32、同 KV CPU/Vulkan | 0.85 | 0.06 | 0.756288 | 0.052835 |
+
+比较的 64 行完整 logits 均满足这组门槛及 top-1 token 一致。使用改动前的独立 `3bb4aa96` 构建补齐 Q8_0 音频和 Q4_K 文本的 F32/F16、CPU/Vulkan 基线（8 次请求）。Q8_0 音频 CPU 的 F16/F32 最大绝对差从 0.588549 降到 0.551507，F32 KV 的 CPU/Vulkan 差值 0.525345 与旧构建相同。Q4_K 文本的同后端 F16/F32 最大绝对差在 CPU 上从 0.650510 变至 0.756288，相对 RMSE 从 0.046217 降至 0.043693；严格 Vulkan 的 0.660287 / 0.045851 保持一致。Q4_K 的 F16 KV CPU/Vulkan 最大绝对差由 0.546122 变至 0.642872，相对 RMSE 由 0.041415 变至 0.052835。greedy ID 均一致。该低比特档已有较大的基线误差，按上表的独立容差记录。这些全词表差值与前文「最大偏差」列的各档参考 top-1 分数差具有不同的比较范围。
+
+Q8_0 长提示的 CPU F16/F32 最大绝对差从 0.287810 降至 0.275905，严格 Vulkan 保持 0.312825。同一后端的旧/新 F32 KV 对照（Q8_0 文本、图片、音频、长提示与 Q4_K 文本）共 10 组、6,472,704 个 F32 比较元素逐位一致；6 组严格 Vulkan F16 KV 旧/新对照的 3,981,312 个 F32 比较元素也逐位一致。Q8_0 CPU F16 KV 的 JEV 旧/新最大概率差 8.85e-5，Vulkan 概率保持一致。CPU 与 Vulkan 下分别使用 Q8_0 F16 KV 运行 `check_voice.py`，CLI/HTTP WAV 与流式 PCM 分别在 13,440 和 15,360 个采样上相对 L2 为 0，WebSocket 打断后重答各确认 12 帧。
+
+共享 trunk 的 Qwen4-35B-A3B UD-Q4_K_S 按上一轮同样的英文/中文、CPU/Auto、F32 KV、六步 decode 命令重跑。与 `3bb4aa96` 及独立 `main@9911e95e` 的四组轨迹 3,390 条检查点、12,677,448 个 F32 元素和 token IDs 逐位一致。Auto 的 12 行最终 HC 均实际执行 Vulkan，CPU/Auto 完整 logits 最大绝对差 1.90735e-6、相对 RMSE 6.87416e-8。其它使用共享 trunk 的既有模型仍通过 F32 的原构造器，相关单测已覆盖，缺少其余真实权重，未逐个复跑真权重推理。

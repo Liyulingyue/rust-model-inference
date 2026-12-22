@@ -104,6 +104,47 @@ python "$O/validate.py" "$B" "$W/fixtures" "$W/half" "$W/oracle/source.json" \
 python "$O/check.py" "$W/oracle" "$W/half" --choices "$J/probabilities.json" --require-all
 ```
 
+Compare the complete logits for the same weights and input using the traces
+from the two directories. For the Q8_0 fixtures, require identical input and
+greedy token IDs, relative RMSE at most 0.04, and maximum absolute logit error
+at most 0.5 for text and image or 0.65 for audio. The audio fixture already
+had a larger error before the KV reduction correction (see [validation.md](validation.md)).
+F16 storage rounds K and V, and device kernels have different floating-point
+reduction orders, so these are tolerance-based comparisons.
+
+```sh
+for mode in cpu vulkan; do
+  for kind in text image; do
+    python "$O/compare_kv.py" "$W/measure/edgeinstant-q8_0-$mode/$kind.jsonl" \
+      "$W/half/edgeinstant-q8_0-$mode/$kind.jsonl" \
+      --max-abs 0.5 --max-relative-rmse 0.04
+  done
+  python "$O/compare_kv.py" "$W/measure/edgeinstant-q8_0-$mode/audio.jsonl" \
+    "$W/half/edgeinstant-q8_0-$mode/audio.jsonl" \
+    --max-abs 0.65 --max-relative-rmse 0.04
+done
+```
+
+For the text-only BF16 and Q4_K regression, use both storage formats and
+compare same-format CPU/Vulkan traces as well. The max-absolute / relative
+RMSE limits are 0.15 / 0.015 and 0.85 / 0.06 respectively. See
+[validation.md](validation.md) for the measured baseline and the audio
+CPU/Vulkan limits.
+
+The shared Qwen3.5 CPU regression exercises dense and selected rows with
+exactly representable values on both sides of the 256-score boundary. The
+synthetic logit tests compare F32 and F16 storage through prefill and decode,
+and the device tests also cover the packed online-attention kernel above 4096
+tokens. The Vulkan CI job runs both device tests on Lavapipe.
+
+```sh
+cargo test --locked --profile release-fast --lib qwen35_half_kv
+cargo test --locked --profile release-fast --features vulkan --lib \
+  qwen35_half_kv_logits_match_cpu_and_f32_on_device -- --ignored --test-threads=1
+cargo test --locked --profile release-fast --features vulkan --lib \
+  qwen35_online_attention_respects_cache_layer_causal_rows_and_gate -- --ignored --test-threads=1
+```
+
 ## Talker, codec and duplex decisions
 
 Use the pinned upstream Python repository for the reference only. Set `UPSTREAM` to its local checkout. Review the repository and snapshot before loading the Python modules. Use the 16 kHz recording from the speech transcription check above. Set `PYTHONPATH` to the repository root or invoke the scripts as modules.

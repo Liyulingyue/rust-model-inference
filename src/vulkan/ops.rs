@@ -17774,14 +17774,7 @@ mod tests {
         const CAPACITY: usize = PREFIX + 16;
         const Q_LEN: usize = ROWS * HEADS * DIM;
         const CACHE_LEN: usize = 2 * CAPACITY * KV_HEADS * DIM;
-        let mut cursor = 0;
-        let q = f32_region(&mut cursor, Q_LEN).unwrap();
-        let gate = f32_region(&mut cursor, Q_LEN).unwrap();
-        let k = f32_region(&mut cursor, CACHE_LEN).unwrap();
-        let v = f32_region(&mut cursor, CACHE_LEN).unwrap();
-        let output = f32_region(&mut cursor, Q_LEN).unwrap();
         let context = VulkanContext::new().unwrap();
-        let mut ops = Qwen3Ops::new_with_size(&context, cursor, 1).unwrap();
         let mut queries = vec![0.0; Q_LEN];
         for head in queries.chunks_exact_mut(DIM) {
             head[0] = (DIM as f32).sqrt();
@@ -17806,44 +17799,69 @@ mod tests {
                 }
             }
         }
-        for (region, data) in [(q, &queries), (gate, &gates), (k, &keys), (v, &values)] {
-            ops.write_f32(region, data).unwrap();
-        }
-        let commands = TokenCommands::begin(&context).unwrap();
-        ops.record_qwen35_attention(
-            &commands,
-            q,
-            gate,
-            k,
-            v,
-            output,
-            1,
-            2,
-            PREFIX - 1,
-            CAPACITY,
-            HEADS,
-            KV_HEADS,
-            DIM,
-            ROWS,
-            false,
-        )
-        .unwrap();
-        commands.submit_and_wait().unwrap();
-        let mut actual = vec![0.0; Q_LEN];
-        ops.read_f32_into(output, &mut actual).unwrap();
-        for (i, &value) in actual.iter().enumerate() {
-            let row = i / (HEADS * DIM);
-            let kv_head = (i / DIM % HEADS) / (HEADS / KV_HEADS);
-            let w1 = if row >= 1 { 8f64.exp() } else { 0.0 };
-            let w2 = if row >= 2 { 9f64.exp() } else { 0.0 };
-            let mean = kv_head as f64
-                + ((i % DIM) % 11) as f64 / 16.0
-                + (8.0 * w1 - 3.0 * w2) / (PREFIX as f64 + w1 + w2);
-            let expected = mean / (1.0 + (-f64::from(gates[i])).exp());
-            assert!(
-                (f64::from(value) - expected).abs() < 2e-4,
-                "output {i}: {value}, expected {expected}"
-            );
+        // All fixture values are representable in F16. Exercise the online
+        // kernel with both its ordinary and packed layer/position strides.
+        for half_kv in [false, true] {
+            let mut cursor = 0;
+            let q = f32_region(&mut cursor, Q_LEN).unwrap();
+            let gate = f32_region(&mut cursor, Q_LEN).unwrap();
+            let cache_words = if half_kv { CACHE_LEN / 2 } else { CACHE_LEN };
+            let k = f32_region(&mut cursor, cache_words).unwrap();
+            let v = f32_region(&mut cursor, cache_words).unwrap();
+            let output = f32_region(&mut cursor, Q_LEN).unwrap();
+            let ops = Qwen3Ops::new_with_size(&context, cursor, 1).unwrap();
+            ops.write_f32(q, &queries).unwrap();
+            ops.write_f32(gate, &gates).unwrap();
+            for (region, data) in [(k, &keys), (v, &values)] {
+                if half_kv {
+                    let packed: Vec<f32> = data
+                        .chunks_exact(2)
+                        .map(|pair| {
+                            let lo = u32::from(crate::ops::f32_to_f16(pair[0]));
+                            let hi = u32::from(crate::ops::f32_to_f16(pair[1]));
+                            f32::from_bits(lo | (hi << 16))
+                        })
+                        .collect();
+                    ops.write_f32(region, &packed).unwrap();
+                } else {
+                    ops.write_f32(region, data).unwrap();
+                }
+            }
+            let commands = TokenCommands::begin(&context).unwrap();
+            ops.record_qwen35_attention(
+                &commands,
+                q,
+                gate,
+                k,
+                v,
+                output,
+                1,
+                2,
+                PREFIX - 1,
+                CAPACITY,
+                HEADS,
+                KV_HEADS,
+                DIM,
+                ROWS,
+                half_kv,
+            )
+            .unwrap();
+            let mut actual = vec![0.0; Q_LEN];
+            ops.submit_read_f32(commands, output, &mut actual).unwrap();
+            for (i, &value) in actual.iter().enumerate() {
+                let row = i / (HEADS * DIM);
+                let kv_head = (i / DIM % HEADS) / (HEADS / KV_HEADS);
+                let w1 = if row >= 1 { 8f64.exp() } else { 0.0 };
+                let w2 = if row >= 2 { 9f64.exp() } else { 0.0 };
+                let mean = kv_head as f64
+                    + ((i % DIM) % 11) as f64 / 16.0
+                    + (8.0 * w1 - 3.0 * w2) / (PREFIX as f64 + w1 + w2);
+                let expected = mean / (1.0 + (-f64::from(gates[i])).exp());
+                assert!(
+                    (f64::from(value) - expected).abs() < 2e-4,
+                    "half_kv={half_kv}, output {i}: {value}, expected {expected}"
+                );
+            }
         }
     }
 

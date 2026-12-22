@@ -1010,33 +1010,26 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 scratch.attention_value_buf[n_attend..n_padded].fill(0.0);
                 for d in 0..n_embd_head {
                     let v_col_start = v_layer_base + d * v_capacity;
-                    if let KvCache::F16(c) = kv_cache {
-                        let v = &c.v[v_col_start..v_col_start + visible];
-                        if let Some(rows) = selected {
-                            for (dst, &cell) in
-                                scratch.attention_value_buf[..n_attend].iter_mut().zip(rows)
-                            {
-                                *dst = crate::ops::f16_to_f32(v[cell]);
+                    let values = &mut scratch.attention_value_buf[..n_attend];
+                    // Only storage precision differs: decode F16 into the
+                    // same padded F32 row used for both dense and selected V.
+                    match (&*kv_cache, selected) {
+                        (KvCache::F16(c), Some(rows)) => {
+                            for (dst, &cell) in values.iter_mut().zip(rows) {
+                                *dst = crate::ops::f16_to_f32(c.v[v_col_start + cell]);
                             }
-                        } else {
-                            scratch.attn_out_buf[out_base + d] = crate::ops::dot_f16_f32(
-                                &scratch.score_buf[..n_attend],
-                                &v[..n_attend],
-                                n_attend,
-                            );
-                            continue;
                         }
-                    } else if let KvCache::F32(c) = kv_cache {
-                        let v_cache = &c.v;
-                        if let Some(rows) = selected {
-                            for (dst, &cell) in
-                                scratch.attention_value_buf[..n_attend].iter_mut().zip(rows)
-                            {
-                                *dst = v_cache[v_col_start + cell];
+                        (KvCache::F16(c), None) => crate::ops::f16_slice_to_f32(
+                            &c.v[v_col_start..v_col_start + n_attend],
+                            values,
+                        ),
+                        (KvCache::F32(c), Some(rows)) => {
+                            for (dst, &cell) in values.iter_mut().zip(rows) {
+                                *dst = c.v[v_col_start + cell];
                             }
-                        } else {
-                            scratch.attention_value_buf[..n_attend]
-                                .copy_from_slice(&v_cache[v_col_start..v_col_start + n_attend]);
+                        }
+                        (KvCache::F32(c), None) => {
+                            values.copy_from_slice(&c.v[v_col_start..v_col_start + n_attend]);
                         }
                     }
                     scratch.attn_out_buf[out_base + d] = dot_f32(
