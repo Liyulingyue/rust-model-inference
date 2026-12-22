@@ -2339,6 +2339,15 @@ main」的合并结果，那时 main 还没有 paddleocr 的类型 ⇒ 检查看
 而且它**一个调用点都没有**（那个 derive 是死的）。§4.2 已更正，并把反例换成
 `AukOptions`。
 
+#### Wan2.1 文生视频的默认值（2026-12-17）
+
+| 类型 | 默认值 | 判定 |
+| --- | --- | --- |
+| `video_generation::Sampling` | 五个采样选项均为 `None` | 合法。省略覆盖项时，由模型使用自己的采样配置。 |
+| `video_generation::Solver` | `UniPc` | 合法。Wan2.1 默认使用 UniPC。 |
+| `wan21::Options` | 832×480、81 帧、16 fps、seed 0、50 步 UniPC、CFG 5、shift 5、负提示词 `None` | 合法。几何和采样参数都在允许范围内。`None` 采用官方默认负提示词。 |
+| `wan21::vae::History` | `frames` 为空 | 合法。第一次因果卷积根据输入形状分配历史帧，并以零填充。 |
+
 **需要复核**：
 
 - ~~**需要在 CI 上复核这个漂移检查真的在跑**~~ —— **已复核（2026-12-13）**：它不只跑通了，
@@ -4410,9 +4419,16 @@ Unlimited-OCR、Hunyuan、Nemotron-H、Timestral、Yue2、Qwen4-HC、Expert-Wind
 注释里写着这条契约（「The caller has to put a barrier before anything that reads what this
 projection writes」），只是没人放 ⇒ **契约写在注释里不等于契约成立**。
 
-**扫描口径**（可以照着再查）：**「提交」与「读回」之间必须隔着这条边**。脚本按这个口径
-扫完 `src/`，剩下的那一处是 `read_f32_region` 的映射分支 —— 它读的是**上一次**提交的结果，
+**扫描口径**（可以照着再查）：**写那个区域的提交里必须带着这条边**。脚本按这个口径扫完
+`src/`，剩下的那一处是 `read_f32_region` 的映射分支 —— 它读的是**上一次**提交的结果，
 那次提交自己带着边 ✓。
+
+**⇒ 这条口径本身漏了一处，是被 Wan21 的分支撞出来的**：`record_group_matmul`（共享的
+linear executor 用的分组投影）**在函数内部提交**、把输出区域**返回给调用方**去读 ⇒
+提交与读回之间没有「同一次提交」可插边 ⇒ 边必须加在**那个内部提交**上。脚本按
+「读回点前面 90 行里有 submit」来找 ⇒ 这种「提交藏在 helper 里」的写法它看不见 ⇒
+⇒ **口径要写成「写那个区域的提交」**（按写入方找，不是按读回方找）⇒ 已修。
+
 ### 4.67 JEV 的设备 session 也要共用 prefix：把「回滚」从主机搬到设备
 
 **做了什么**：JEV 多问题模式（`--jev-question × N`）的 prefix 共享原本只在 CPU 上生效
@@ -4479,3 +4495,84 @@ session`。原因是 `Qwen3Session::truncate_kv` / `restore_kv_prefix` 对设备
 「不能回滚」，只是**没人给它一个能回滚的口子**。同理，**TODO 里的收益估算要用测量校准**：
 「拼一次前向近 K×」听起来成立，可 prefix 共享一做，那笔收益就没了，剩下的每题成本是
 attention 而不是权重读取 ⇒ 照着估算去改内核，会改错地方。
+
+### 4.68 Wan2.1 分支的四个问题：pipeline 号回到表下标、shader 的 `precise`、读回的那条边
+
+审阅 `gouzil-bot:codex/wan21-t2v-1-3b`（Wan2.1-T2V-1.3B 端到端，11 个提交 / 79 个文件 /
++9120 行）时发现的四个问题，都在这个分支上修掉了。
+
+**F1：读回缺边 —— 会动数字，必须在合并前处理。** Wan 的投影走共享的 `LinearExecutor` ⇒
+`record_group_matmul` ⇒ 这个函数**在函数内部提交**、把输出区域**返回给调用方**去读 ⇒
+`SHADER_WRITE → HOST_READ` 那条边**没有地方可插**（提交与读回之间没有「同一次提交」）⇒
+Wan 的那组数字（1440/1448 分块投影组、RMSE 表）是在一条「可能读到上次调用旧值」的路径上
+量的 ⇒ **修好之后数字可能变**（正是视觉塔那个 1.76e-2 的形状）⇒ **这条边落地后要重量
+一遍报告**。
+⇒ 已修：`fix(vulkan): the grouped projection needs the edge too`（`961924c9`，基于 main），
+cherry-pick 进本分支为 `f56fc936`。**这处也是我那轮扫描的漏网**：扫描口径写的是「读回点
+前面有 submit」，而这个提交藏在 helper 里 ⇒ 口径改成「**写那个区域的提交**」（§4.66 末段）。
+
+**F2：log-only 的 pipeline ID 违了 #437 的约定。** 分支给这个 shader 留了一个
+`Q4_K_TILED_TRACE_ID = OPERATOR_SHADERS.len()`（表之外一个「只给日志用」的编号），外加
+第二张名字表 `dispatch_log_name` ⇒ 而 main 的约定是「**pipeline 号就是表下标，新 pipeline
+追加到表尾**」（TODO-118 / §4.58）⇒ ⇒ **shader 进静态表**：`Q4_K_WEIGHT_ONLY_TILED =
+Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TRACE_ID` 与
+`dispatch_log_name` **删掉** ⇒ 有序 trace 里它有自己的名字，不必再靠第二张表。
+
+**F3：新 shader 没把关键算术标 `precise`。** 仓库既有的 `q4_k_matmul.comp` 对 scale/min
+的解码与归约都标了（`precise float q4_scale = ...`）⇒ 不标的话编译器可以收缩/重结合 ⇒
+**与 CPU 的漂移会比阈值的余量更大**，而阈值是在 MoltenVK 上量的 ⇒ 按现有 kernel 的写法
+补标（F16 解码、scale 乘积、累加器），重编译 SPIR-V 并更新 manifest。
+
+**F4：用 `add_shader` 而不是 `shared_shader`。** `add_shader` 每个 arena 编一次，
+`shared_shader` 每个设备一次 ⇒ 进静态表后**每个设备编一次、所有 arena 共用** ⇒ 比
+`shared_shader` 还多一层共享。**兜底也保住了**：这个 kernel 是可选的快路径，设备编不出来
+时仍跑普通投影 —— 表里给它留了占位符（`ATTENTION_SCORES_SHADER`，与别的可选算子同一条
+路），再加一个**设备级标记**（`VulkanContext::tiled_q4_k_compiled`），arena 据此决定用不用
+分块路径。
+
+**F5：host 侧两个守卫要说明为什么查。** `push[17]`（块里的元素数）与 `push[22]`（路由
+专家数）现在有注释：前者把「按 Q4_K 读的 shader」挡在别的布局之外（IQ3_S 与 Q3_K 同为
+110 字节、Q1_0 与 Q4_0 同为 18 字节 ⇒ 要看元素数才分得开），后者为零才说明**不是路由
+专家的提交**（那种提交把一个矩阵的所有专家放在一个 buffer 里，分块解码器不读它）。
+
+**验证**（本分支）：
+
+| 项目 | 结果 |
+| --- | --- |
+| Wan 单测 | 15 passed / 2 ignored ✓ |
+| 转换器 `tools/converter/wan21/test_convert.py` | 7 passed ✓ |
+| oracle 报告校验 `tools/oracle/wan21` | 2 tests OK ✓ |
+| `scripts/vulkan-shaders.sh check` | 通过 ✓（manifest 已更新） |
+| `scripts/todo_audit.py --check` | no drift ✓ |
+| `cargo fmt --check` | 通过 ✓ |
+| 44 个 Vulkan 测试（**串行**） | 失败集合与 main 基线**完全一致**（各 13 个既有失败）✓ |
+| 分块 Q4_K 的设备对 host | `batched_linear_device_review_tiled_weight_only_q4_k` 通过 ✓ |
+
+**在这台机器上重量了（NVIDIA 机器，aarch64）**：官方权重（ModelScope pinned revision
+`020b9e59…`，8 个文件的 size + SHA256 全部对上契约）⇒ 转换出的 **q8_0 与 q4_k 两个 GGUF
+与报告里记录的 bundle 逐字节一致**（size + SHA256）⇒ **量的是同一份权重**。参考用报告同款
+环境（torch 2.8.0+cpu / transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`）。
+
+| 检查（tiny：16×16、5 帧、4 步、seed 42） | q8_0 | q4_k |
+| --- | --- | --- |
+| 与同权参考的实现一致性（45 个检查点） | **45/45 过**，最大相对 RMSE **8.90e-6**，最小 cosine 0.999999999961 | **45/45 过**，最大相对 RMSE **7.71e-6**，最小 cosine 0.999999999970 |
+| 阈值 | 相对 RMSE ≤ 3e-3、cosine ≥ 0.9999 | 同左 |
+| 与报告里记录的数字（Apple M4 / MoltenVK） | 逐个检查点同量级（text.positive 3.7284e-06 → **3.7320e-06**；latent.3 4.9701e-06 → **4.7696e-06**） | 同量级（text.positive 3.6747e-06 → **3.6900e-06**） |
+| 设备路径对 CPU 路径 | 最大相对 RMSE **7.99e-6** ✓ | ✓ |
+| **改前 / 改后（那条边）** | **逐位相同**（44 个检查点、3 遍，RMSE 0.000e+00；MP4 的 SHA256 也相同） | 同左 |
+
+⇒ **F1 那条边在这台机器、这个画布上没有动数字**（读早了没发生）⇒ **报告里 q8_0 / q4_k 的
+数字不需要因为 F1 重量**。**真正让记录失效的是 F3**：`q4_k_tiled.json` 里记的
+`shader_sha256` 是 **28d8affc…**（分支尖的 .spv），标 `precise` 后是 **8268d16d…** ⇒
+**分块 Q4_K 那一档要重量**（含它的时间与 `mp4_rmse_over_255_vs_cpu`）⇒ 见 TODO-141。
+
+**分块 Q4_K 那一档（96×64、9 帧、4 步 —— 唯一会启用分块 kernel 的画布，288 个 token ≥ 16）**
+也重量了：设备路径（分块 kernel）**与同权参考 45/45 过**（最大相对 RMSE 2.16e-4，
+`decoded_mp4` 的 normalized_rmse 0.017797 ≤ 0.03）⇒ **标了 `precise` 之后数字仍在阈值内**；
+设备对 CPU 的 `mp4_rmse_over_255` = **0.015583**（报告里 vulkan 对 cpu 是 0.016538737，
+阈值 0.03）⇒ **量级一致**。**改前 / 改后（那条边）依旧逐位相同**（MP4 的 SHA256 相同）。
+
+⇒ **结论收紧**：**F1（那条边）与 F3（`precise`）都没有让报告里的数字失效** —— q8_0 / q4_k 的
+tiny 画布与 q4_k 的分块画布，45/45 全过，数字与报告逐个检查点同量级。**真正要更新的是
+记录本身**：`q4_k_tiled.json` 里记的 `shader_sha256`（28d8affc… → **8268d16d…**）已经
+不是这份 kernel 了，**它的时间**也是旧 kernel 在 Apple M4 上量的 ⇒ 见 TODO-141。
