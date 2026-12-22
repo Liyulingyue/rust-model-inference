@@ -4398,5 +4398,18 @@ device declined 的既有失败）⇒ 这条边只改了**可见性**，没改�
 会在两次相同的运行之间变化（21 个失败，成员每次不同）⇒ **那批测试并行跑本来就不稳**，
 拿并行的失败清单做前后对比会得到假结论 —— 前后对比要**串行**跑。
 
-**还欠的**：仓库里还有别的「提交完就把映射内存读回 host」的地方（`src/vulkan/qwen35.rs`
-的常驻图、`read_output` 等）没逐个确认有没有这条边 ⇒ TODO-138 第 2 项。
+**扫了一遍别的读回点**：这条边现在补在**所有「提交完就把映射内存读回 host」的地方**上
+——塔的注意力与投影、Qwen4 的注意力/词表投影/专家/合流、Qwen3.5 的常驻图（捕获、MTP
+输出、conv/ssm 状态、逐行 logits、KV delta）、dense 的 logits 与 KV delta、Dory 的
+logits、MiniCPM5-MoE 的路由状态与 logits、ArkTTS、Audio8、Sophon、Z-Image、Tessera、
+Unlimited-OCR、Hunyuan、Nemotron-H、Timestral、Yue2、Qwen4-HC、Expert-Window，
+以及 `zimage_probe` 的五处读回，共 30 余处。
+
+**做法**：边做成命令缓冲上的方法 `TokenCommands::host_reads_arena()` —— **调用方在提交前
+说一句「我要读了」**，不必去摸命令缓冲，也不必知道这条边长什么样。Qwen4 的代码本来就在
+注释里写着这条契约（「The caller has to put a barrier before anything that reads what this
+projection writes」），只是没人放 ⇒ **契约写在注释里不等于契约成立**。
+
+**扫描口径**（可以照着再查）：**「提交」与「读回」之间必须隔着这条边**。脚本按这个口径
+扫完 `src/`，剩下的那一处是 `read_f32_region` 的映射分支 —— 它读的是**上一次**提交的结果，
+那次提交自己带着边 ✓。

@@ -6305,13 +6305,17 @@ oracle 是**逐位对拍** ⇒ **不可复现的路径过不了逐位对拍**。
 1. **把可复现性做成门**：塔的设备路径每次铺开前要连跑 N 次（同一输入）并要求**逐位相同**。
    现有的 `qwen35_vision_device_f16_difference` 只比「设备 vs CPU」一次，**比不出这种漂移**
    （设备侧两次结果不同这件事，只有「同输入跑两遍」才看得出来）。
-2. **扫一遍别的读回点**（**进行中**）：这条 `SHADER_WRITE → HOST_READ` 的边已经补在
-   `submit_read_f32`、注意力、投影组、conv3d、F16 tiled matmul 上；**Qwen4 的设备路径也有
-   同一个坑**（它自己的注释写着「The caller has to put a barrier before anything that
-   reads what this projection writes」，但调用方没放）⇒ 注意力、词表投影、专家与合流的
-   6 处提交都补上了（`TokenCommands::host_reads_arena`）。**还没扫完**：
-   `src/vulkan/qwen35.rs` 的常驻图、`read_output` 这类由调用方决定读回时机的入口，
-   要逐个确认有没有这条边 —— 这类问题在别的模型上会以同样的形状出现。
+2. **~~扫一遍别的读回点~~ —— 已扫完**（2026-12-22）：这条 `SHADER_WRITE → HOST_READ` 的边
+   现在补在**所有「提交完就把映射内存读回 host」的地方**上，共 30 余处：注意力与投影
+   （塔）、Qwen4 的注意力/词表投影/专家/合流、Qwen3.5 的常驻图（捕获、MTP 输出、
+   conv/ssm 状态、逐行 logits、KV delta）、dense 的 logits 与 KV delta、Dory 的 logits、
+   MiniCPM5-MoE 的路由状态与 logits、ArkTTS、Audio8、Sophon、Z-Image、Tessera、
+   Unlimited-OCR、Hunyuan、Nemotron-H、Timestral、Yue2、Qwen4-HC、Expert-Window，
+   以及 `zimage_probe` 的五处读回。边是 `TokenCommands::host_reads_arena()` ——
+   **调用方在提交前说一句「我要读了」**，不用去摸命令缓冲。
+   ⇒ 扫描脚本的口径：**「提交」与「读回」之间必须隔着这条边**；仓库里现在没有例外
+   （脚本扫完剩下的那一处是 `read_f32_region` 的映射分支，读的是**上一次**提交的结果，
+   那次提交自己带着边 ✓）。
 3. **这条结案之前不铺开**（两个开关保持默认关），并把「同一输入跑两遍」加进铺开前的检查表。
 
 **关联**：`src/models/qwen35/vision/mod.rs`（复现测试）、`src/vulkan/ops.rs`

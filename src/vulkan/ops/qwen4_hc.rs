@@ -253,9 +253,9 @@ impl HcRuntime {
         let rt = &self.runtime;
         let op = &rt.ops;
         #[cfg(test)]
-        let commands = (rt.begin_commands)(op.context)?;
+        let mut commands = (rt.begin_commands)(op.context)?;
         #[cfg(not(test))]
-        let commands = super::TokenCommands::begin(op.context)?;
+        let mut commands = super::TokenCommands::begin(op.context)?;
         // The arena is mapped, so uploading while holding the command guard
         // neither submits a transfer nor races a prior uncertain submission.
         op.write_f32(rt.layout.input, input)?;
@@ -330,6 +330,8 @@ impl HcRuntime {
         )?;
         let final_output = rt.layout.output_slot(0)?;
         project(&self.vocabulary, self.mixed, final_output)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let logits = op.read_f32(final_output, output.len())?;
         if logits.iter().any(|x| !x.is_finite()) {
@@ -774,8 +776,10 @@ impl HcLayerRuntime {
     fn submit_mix(&self, rows: usize, mixer: usize) -> Result<Vec<f32>, VulkanError> {
         let rt = &self.runtime;
         let op = &rt.ops;
-        let commands = super::TokenCommands::begin(op.context)?;
+        let mut commands = super::TokenCommands::begin(op.context)?;
         self.record_mix(&commands, rows, mixer)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let hidden = rows * self.width;
         let mixed = op.read_f32(self.mixed, hidden)?;
@@ -793,11 +797,13 @@ impl HcLayerRuntime {
     ) -> Result<Vec<f32>, VulkanError> {
         let rt = &self.runtime;
         let op = &rt.ops;
-        let commands = super::TokenCommands::begin(op.context)?;
+        let mut commands = super::TokenCommands::begin(op.context)?;
         // The arena is mapped, so this is a host copy into device memory.
         op.write_f32(self.block, block)?;
         self.record_combine(&commands, rows)?;
         self.record_mix(&commands, rows, mixer)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let hidden = rows * self.width;
         let mixed = op.read_f32(self.mixed, hidden)?;
