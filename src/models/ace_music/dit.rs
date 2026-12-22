@@ -92,8 +92,7 @@ impl TensorSource for TowerSource {
 /// trunk -- hence the `Arc` and the pointer to its contents.
 pub struct TextTower<'a> {
     kind: TextTowerKind,
-    /// The prefixed view the trunk's weights borrow from. It is declared
-    /// first so it is dropped last.
+    /// The prefixed view the trunk's weights borrow from.
     _view: Arc<dyn TensorSource>,
     trunk: HybridTrunk<'a>,
     /// The tower's own vocabulary size.

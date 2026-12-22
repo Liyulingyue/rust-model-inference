@@ -1,0 +1,56 @@
+[
+  {
+    "caption": "a warm acoustic guitar",
+    "lyrics": "[Instrumental]",
+    "duration_seconds": 30.0,
+    "bpm": "100",
+    "timesignature": "4/4",
+    "keyscale": "C major",
+    "vocal_language": "en"
+  },
+  {
+    "caption": "a bright and uplifting pop track with a driving beat",
+    "lyrics": "the sun is out\nwe sing along",
+    "duration_seconds": 45.5,
+    "bpm": "120",
+    "timesignature": "3/4",
+    "keyscale": "D minor",
+    "vocal_language": "ko"
+  },
+  {
+    "caption": "a field recording of rain",
+    "lyrics": "",
+    "duration_seconds": 12.0,
+    "bpm": null,
+    "timesignature": null,
+    "keyscale": null,
+    "vocal_language": "en"
+  },
+  {
+    "caption": "an instrumental in a minor key",
+    "lyrics": "[Chorus]\n[00:30] [Bridge]",
+    "duration_seconds": 30.0,
+    "bpm": "N/A",
+    "timesignature": "-1",
+    "keyscale": "none",
+    "vocal_language": "unknown"
+  },
+  {
+    "caption": "a song with the language spelled out",
+    "lyrics": "hello world",
+    "duration_seconds": 60.0,
+    "bpm": " 90 ",
+    "timesignature": "time signature 4/4",
+    "keyscale": "A major",
+    "vocal_language": "en, de"
+  },
+  {
+    "caption": "a song with a long caption and a fraction of a second",
+    "lyrics": "la la la",
+    "duration_seconds": 30.1,
+    "bpm": "128.5",
+    "timesignature": "6/8",
+    "keyscale": "F# minor",
+    "vocal_language": "ja"
+  }
+]

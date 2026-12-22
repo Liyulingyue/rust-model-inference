@@ -268,7 +268,7 @@ fn the_flow_model_matches_the_reference() {
         crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm).unwrap(),
     );
     let window = read_flow_input(&input_path).unwrap();
-    let mut model = super::dit_flow::FlowModel::from_source(&source).unwrap();
+    let mut model = super::dit_flow::FlowModel::from_source(Arc::clone(&source)).unwrap();
     assert_eq!(model.hidden(), 2048);
     assert_eq!(model.text_width(), HIDDEN);
 

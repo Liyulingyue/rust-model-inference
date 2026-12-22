@@ -176,6 +176,14 @@ pub fn music_prompt(chat_prompt: &str, plan: &str, score: &str) -> String {
     format!("{chat_prompt}{plan}\n<abc>\n{score}\n\n")
 }
 
+/// The prompt of the music stage of a song without an ABC score.
+///
+/// The upstream's own layout: the chat prompt, the plan and a blank line
+/// where the score would be.
+pub fn music_prompt_without_score(chat_prompt: &str, plan: &str) -> String {
+    format!("{chat_prompt}{plan}\n\n")
+}
+
 impl AceMusicConfig {
     /// The vocabulary rules the stages follow.
     pub fn vocabulary(&self) -> StageVocabulary {

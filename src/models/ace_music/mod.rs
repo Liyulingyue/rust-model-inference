@@ -14,12 +14,17 @@ use std::sync::Arc;
 use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
 use crate::models::qwen35::trunk::Qwen35Config;
 
+pub mod conditions;
+pub mod conditions_tests;
 pub mod decoder;
 pub mod decoder_tests;
 pub mod dit;
 pub mod dit_flow;
 pub mod dit_tower;
 pub mod noise;
+pub mod pipeline;
+pub mod pipeline_tests;
+pub mod plan;
 pub mod sampler;
 pub mod session;
 pub mod stages;

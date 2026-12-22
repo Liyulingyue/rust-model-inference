@@ -25,6 +25,18 @@ pub struct CliOptions {
     /// Parsed option names, excluding their values, for capability-specific validation.
     pub supplied_flags: Vec<String>,
     pub yue2: bool,
+    /// The ACE-Music song route: `--song` renders a waveform.
+    pub song: bool,
+    /// The ACE-Music song's description.
+    pub caption: Option<String>,
+    /// The ACE-Music song's tempo.
+    pub bpm: Option<String>,
+    /// The ACE-Music song's key and mode.
+    pub keyscale: Option<String>,
+    /// The ACE-Music song's time signature.
+    pub timesignature: Option<String>,
+    /// The flow sampler: `euler`, `ab3` or `midpoint`.
+    pub sampler: Option<String>,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -419,6 +431,23 @@ pub struct LongCatCliOptions {
     pub guidance: f32,
     pub seed: u64,
     pub overwrite: bool,
+}
+
+/// The ACE-Music song route: a caption, a lyric and a waveform out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AceMusicCliOptions {
+    pub model: PathBuf,
+    pub caption: String,
+    pub lyrics: String,
+    pub out: PathBuf,
+    pub duration_seconds: Option<f64>,
+    pub bpm: Option<String>,
+    pub keyscale: Option<String>,
+    pub timesignature: Option<String>,
+    pub language: Option<String>,
+    pub seed: u64,
+    pub steps: usize,
+    pub sampler: crate::models::ace_music::sampler::FlowSampler,
 }
 
 #[derive(Debug, Clone, PartialEq)]

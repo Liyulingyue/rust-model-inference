@@ -299,6 +299,69 @@ output:
 | the iSTFT (centre = true, n_fft 4096, hop 480, 48 kHz) matches | ✅ inside the decoder's gate: the complex spectrum agrees to 2 × 10⁻³ (the network's own arithmetic) and the waveform to 2.8 × 10⁻⁶ |
 | the streaming window scheduler matches | ✅ the window schedule is the upstream's `iter_pcm`: unit-tested against it, frame for frame |
 
+## Phase 4 — the pipeline
+
+| gate | status |
+| --- | --- |
+| the condition texts match the upstream | ✅ the two texts the diffusion transformer reads are the upstream's, case for case: six cases, every byte the same |
+| the plan's YAML is read like the upstream's | ✅ the six fields, the folded caption and the placeholder values (`plan.rs`) |
+| the language model's stages follow the upstream's rules | ✅ the plan may not write a music token, the music stage writes nothing else, and the plan is drawn again with another seed when it was not closed (`pipeline.rs`) |
+| the whole pipeline matches the upstream | ✅ the latents agree to **1.4 × 10⁻⁴** and the waveform to **1.0 × 10⁻⁴** (eight frames, 15 360 stereo samples) |
+| the CLI renders a song | ✅ `--song --caption ... --out song.wav`: the plan, the music tokens and the waveform |
+| the HTTP route renders a song | ✅ `POST /v1/audio/song`: the caption and the lyric in, a 48 kHz WAV out |
+
+### The pipeline (2026-12-22)
+
+The reference is the upstream's own chain, transcribed into
+`tools/oracle/ace_music/reference_pipeline.py`: the conditions
+(`acemusic/lm/conditions.py`), the two text towers and the flow model
+(`acemusic/backend/pytorch/dit_tower.py` and `dit_model.py`), the seeded
+noise and the samplers (`dit_noise.py` and `dit_sampling.py`) and the
+spectrogram decoder (`audio_decoder_model.py`).
+
+```sh
+python tools/oracle/ace_music/reference_pipeline.py   --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json   --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin   cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_dit.py --reference /tmp/waveform.bin --engine /tmp/engine_waveform.bin
+```
+
+| piece | result |
+| --- | --- |
+| the audio latents (8 frames × 128) | the largest difference **1.4 × 10⁻⁴** |
+| the waveform (8 frames, 15 360 stereo samples) | the largest difference **1.0 × 10⁻⁴** |
+
+The two numbers are the sampler's own accumulation: sixteen velocity
+evaluations amplify the tower's 10⁻⁶ into 10⁻⁴, and the decoder's 10⁻⁶
+into the same.
+
+### The conditions (2026-12-22)
+
+The two texts the diffusion transformer reads are the upstream's
+(`acemusic/lm/conditions.py`), transcribed into
+`tools/oracle/ace_music/reference_conditions.py`:
+
+```sh
+python tools/oracle/ace_music/reference_conditions.py   --cases tools/oracle/ace_music/condition_cases.json --dump /tmp/conditions.bin
+
+RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin   cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
+```
+
+| piece | result |
+| --- | --- |
+| the caption text and the lyric text of six cases | every byte the same |
+
+Two rules of the upstream are worth writing down, because they are easy to
+get wrong:
+
+* the **instrumental rule comes first**: a lyric without words outside its
+  section tags is `zxx`, whatever the plan says about the language;
+* the plan's language is only used when it is a code: `unknown`, `und`,
+  `zxx`, `None`, `none`, `null` and `N/A` all fall through to the
+  upstream's `py3langid` classifier, which the engine does not ship -- it
+  reports the gap instead of guessing a language.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not

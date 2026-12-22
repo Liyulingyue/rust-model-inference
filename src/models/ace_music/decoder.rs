@@ -908,6 +908,7 @@ pub fn decode_stream(
 ) -> Result<Vec<f32>, String> {
     let per_frame = decoder.samples_per_latent();
     let mut output = Vec::new();
+    // The published position, in samples.
     let mut position = 0usize;
     for window in streaming_windows(frames, chunk, overlap) {
         if window.stable * per_frame <= position {
@@ -916,8 +917,9 @@ pub fn decode_stream(
         let slice = &latent
             [window.start * decoder.latent_channels()..window.end * decoder.latent_channels()];
         let audio = decoder.decode(slice, window.end - window.start, pool)?;
-        let from = position - window.start * per_frame;
-        let to = (window.stable - window.start) * per_frame;
+        // The decoder's waveform is interleaved, so a sample is two values.
+        let from = (position - window.start * per_frame) * 2;
+        let to = (window.stable - window.start) * per_frame * 2;
         output.extend_from_slice(&audio[from..to]);
         position = window.stable * per_frame;
     }

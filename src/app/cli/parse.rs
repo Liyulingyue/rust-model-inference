@@ -39,6 +39,23 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--enhance" => options.enhance = true,
             "--yue2" => options.yue2 = true,
+            "--song" => options.song = true,
+            "--caption" => {
+                options.caption = Some(required_string_value(args, &mut i, "--caption")?);
+            }
+            "--bpm" => {
+                options.bpm = Some(required_string_value(args, &mut i, "--bpm")?);
+            }
+            "--keyscale" => {
+                options.keyscale = Some(required_string_value(args, &mut i, "--keyscale")?);
+            }
+            "--timesignature" => {
+                options.timesignature =
+                    Some(required_string_value(args, &mut i, "--timesignature")?);
+            }
+            "--sampler" => {
+                options.sampler = Some(required_string_value(args, &mut i, "--sampler")?);
+            }
             "--dreamx" => options.dreamx = true,
             "--astronex" => options.astronex = true,
             "--planner" => {

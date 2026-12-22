@@ -125,6 +125,9 @@ pub struct FlowModel<'a> {
     text_width: usize,
     /// The scratch the projections share.
     prepared: PreparedRows,
+    /// The package.  It is the last field so it is dropped last: the
+    /// weights above are zero-copy borrows over its mapping.
+    source: Arc<dyn TensorSource>,
 }
 
 impl<'a> FlowModel<'a> {
@@ -133,11 +136,14 @@ impl<'a> FlowModel<'a> {
     /// The tower's configuration is the language model's -- the two stacks
     /// have the same width, depth, head counts and gated-delta-net
     /// dimensions -- and the projections around it are the release's own.
-    pub fn from_source(source: &'a Arc<dyn TensorSource>) -> Result<Self, String> {
-        let tower = MainTower::from_source(Arc::clone(source))?;
+    pub fn from_source(source: Arc<dyn TensorSource>) -> Result<Self, String> {
+        let tower = MainTower::from_source(Arc::clone(&source))?;
         let hidden = tower.config().n_embd;
         let text_width = metadata_usize(source.as_ref(), "ace_music.dit.text_hidden")?;
-        let view = source.as_ref();
+        // SAFETY: the pointer is the package's inner value, which lives as
+        // long as the package does, and the package is a field of this
+        // struct.
+        let view: &'a dyn TensorSource = unsafe { &*Arc::as_ptr(&source) };
 
         let src_proj = matrix(view, "src_proj.weight", LATENT_CHANNELS, hidden)?;
         let src_bias = bias(view, "src_proj.bias", hidden)?;
@@ -216,6 +222,7 @@ impl<'a> FlowModel<'a> {
             hidden,
             text_width,
             prepared,
+            source,
         })
     }
 

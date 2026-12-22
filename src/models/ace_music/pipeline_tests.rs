@@ -1,0 +1,189 @@
+//! The pipeline against the upstream's reference.
+//!
+//! ```sh
+//! python tools/oracle/ace_music/reference_pipeline.py \
+//!   --checkpoint models/ACE-Music-V1-Flash --input /tmp/song.json \
+//!   --dump /tmp/waveform.bin
+//!
+//! RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=/tmp/song.json \
+//! RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin \
+//!   cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+//! ```
+//!
+//! The reference is the upstream's own pipeline, transcribed into
+//! `tools/oracle/ace_music/reference_pipeline.py`: the conditions, the two
+//! text towers, the flow model, the seeded noise, the sampler and the
+//! spectrogram decoder.
+
+use std::sync::Arc;
+
+use crate::core::tensor::TensorSource;
+use crate::core::thread_pool::ComputePool;
+use crate::core::tokenizer::{EncodeOptions, Tokenizer};
+
+use super::conditions::Condition;
+use super::pipeline::{AceMusicPipeline, SongRequest};
+use super::sampler::FlowSampler;
+
+/// The song the reference run used.
+struct Song {
+    tokens: Vec<u32>,
+    condition: Condition,
+    seed: u64,
+    steps: usize,
+    sampler: FlowSampler,
+}
+
+/// Read the song the reference run used.
+fn read_song(path: &str) -> Song {
+    let raw = std::fs::read_to_string(path).expect("the song file is missing");
+    let value: serde_json::Value = serde_json::from_str(&raw).expect("the song file is not JSON");
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|entry| entry.as_str())
+            .map(|entry| entry.to_string())
+    };
+    let tokens = value
+        .get("tokens")
+        .and_then(|entry| entry.as_array())
+        .expect("the song file has no music tokens")
+        .iter()
+        .map(|entry| entry.as_u64().unwrap_or_default() as u32)
+        .collect();
+    Song {
+        tokens,
+        condition: Condition {
+            caption: value
+                .get("caption")
+                .and_then(|entry| entry.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            lyrics: value
+                .get("lyrics")
+                .and_then(|entry| entry.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            duration_seconds: value
+                .get("duration_seconds")
+                .and_then(|entry| entry.as_f64())
+                .unwrap_or_default(),
+            bpm: text("bpm"),
+            timesignature: text("timesignature"),
+            keyscale: text("keyscale"),
+            vocal_language: text("vocal_language"),
+        },
+        seed: value
+            .get("seed")
+            .and_then(|entry| entry.as_u64())
+            .unwrap_or(42),
+        steps: value
+            .get("steps")
+            .and_then(|entry| entry.as_u64())
+            .unwrap_or(16) as usize,
+        sampler: match value.get("sampler").and_then(|entry| entry.as_str()) {
+            Some("euler") => FlowSampler::Euler,
+            Some("ab3") => FlowSampler::Ab3,
+            _ => FlowSampler::Midpoint,
+        },
+    }
+}
+
+/// The engine's pipeline renders the same song as the upstream's.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL, RMI_ACE_PIPELINE_INPUT and RMI_ACE_PIPELINE_DUMP"]
+fn the_pipeline_matches_the_reference() {
+    let model_path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let input_path = std::env::var("RMI_ACE_PIPELINE_INPUT").unwrap();
+    let dump_path = std::env::var("RMI_ACE_PIPELINE_DUMP").unwrap();
+    let song = read_song(&input_path);
+
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&model_path), crate::ComponentRole::Llm)
+            .unwrap(),
+    );
+    let tokenizer: Arc<dyn Tokenizer> = Arc::from(
+        crate::core::tokenizer::load_tokenizer(|key| source.metadata(key).cloned()).unwrap(),
+    );
+    let mut pipeline = AceMusicPipeline::from_source(Arc::clone(&source)).unwrap();
+    let pool = Arc::new(ComputePool::new(8usize));
+
+    let request = SongRequest {
+        seed: song.seed,
+        steps: song.steps,
+        sampler: song.sampler,
+        ..SongRequest::new(
+            song.condition.caption.clone(),
+            song.condition.lyrics.clone(),
+            song.seed,
+        )
+    };
+    let (latents, frames) = pipeline
+        .denoise(
+            &song.condition,
+            &song.tokens,
+            &request,
+            tokenizer.as_ref(),
+            &pool,
+        )
+        .unwrap();
+    assert_eq!(frames, song.tokens.len());
+    assert!(latents.iter().all(|value| value.is_finite()));
+    let pcm = pipeline.render(&latents, frames, &pool).unwrap();
+    assert!(pcm.iter().all(|value| value.is_finite()));
+    // The decoder's waveform is interleaved stereo: two values per sample.
+    assert_eq!(
+        pcm.len(),
+        frames * 1920 * 2,
+        "the waveform is {} values for {frames} frames",
+        pcm.len()
+    );
+
+    if let Ok(path) = std::env::var("RMI_ACE_PIPELINE_LATENT_DUMP") {
+        let mut file = std::fs::File::create(&path).unwrap();
+        use std::io::Write;
+        for value in &latents {
+            file.write_all(&value.to_le_bytes()).unwrap();
+        }
+        println!("[ace-music] latents written to {path}");
+    }
+
+    let mut file = std::fs::File::create(&dump_path).unwrap();
+    use std::io::Write;
+    for value in &pcm {
+        file.write_all(&value.to_le_bytes()).unwrap();
+    }
+    println!(
+        "[ace-music] {} frames, {} stereo samples written to {dump_path}",
+        frames,
+        pcm.len() / 2
+    );
+}
+
+/// The engine's tokenizer and the reference's tokenizer agree.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL"]
+fn the_condition_texts_tokenize_the_same_way() {
+    let model_path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&model_path), crate::ComponentRole::Llm)
+            .unwrap(),
+    );
+    let tokenizer: Arc<dyn Tokenizer> = Arc::from(
+        crate::core::tokenizer::load_tokenizer(|key| source.metadata(key).cloned()).unwrap(),
+    );
+    // The end-of-text token is the one the condition texts end with, and it
+    // has to be the special token and not the three pieces of its text.
+    let ids = tokenizer.encode(
+        "# Caption\na song\n<|endoftext|>\n",
+        EncodeOptions {
+            add_special: false,
+            parse_special: true,
+        },
+    );
+    let end = tokenizer.token_id("<|endoftext|>").unwrap();
+    assert!(
+        ids.contains(&end),
+        "the end-of-text token is not parsed as one"
+    );
+}
