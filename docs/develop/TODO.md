@@ -6256,3 +6256,81 @@ CPU），nanbeige 还多一层不利因素：权重每个 token 要读两遍（�
 **现状与边界**：Breeze 现有可用档仍是 **Q8_0 / Q8_MIXED / Q4_MIXED**；Q6_K 与
 QK_MIXED 的转换器能力保留但不作部署档（§4.50）。本条不改变任何现有结论，只补
 「怎么可复核地判定一个量化档」。
+
+### TODO-138: 设备 session 的容量只能换、不能长 —— 换 session 时搬不动设备行
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-22 由 JEV 设备路径的 prefix 共享带出）
+
+**现象**：JEV 多问题在设备上共享 prefix（COMPLETED_NOTES §4.67）时，若后一题比前一题
+长出整块（session 的容量不够），那一 pass 只能**整段重新 prefill**：`PassForwards` 的扩容
+分支会另起一个更大的 session，再把旧 session 的行拷进去，而
+`Qwen3Session::restore_kv_prefix` 是**主机操作**（`require_host_kv()`：设备行只有设备前向
+写得动）⇒ 设备上拷不过去 ⇒ 那一 pass 从空缓存开始（正确，但慢一个数量级）。
+
+**为什么这不是「设备不能增长」**：设备 session **能**原地增长 ——
+`DenseVulkanSession::reserve_dense_rows` 会按新的行数重建自己，把 K/V 拷过去并把
+`commit_state` 一起搬走（`src/vulkan/dense.rs`）⇒ **它自己的行在增长后还在**。缺的是
+**session 层面的「长大」入口**：
+
+- `Qwen3Session` 的 `capacity` 在构造时定死（`capacity == 0 || capacity > n_ctx` 即报错），
+  没有 `grow`；
+- 主机影子 `KvState` 的容量也是构造时定死的，且**没有 in-place grow**（只有 `truncate`）
+  ⇒ 主机上只能「新 session + 拷行」（今天 CPU 路径走的就是这条）；
+- 设备路径上主机影子只是账本（`seq_len` / arch / format），设备前向不写它 ⇒ 设备上
+  「换账本」即可，行不用动。
+
+**要做什么**（按代价从低到高）：
+
+1. **JEV 侧：先量出最长的 prompt，一次把 session 开够** ⇒ 根本不增长 ⇒ 边界消失。
+   代价：所有 prompt 要先渲染出来（token id 都在内存里，量级可忽略），内存按最长题算。
+2. **session 侧：给 `Qwen3Session` 加 `grow(new_capacity)`** ——
+   - 设备：`gpu.reserve_rows(model, new_capacity)`（行随 session 一起搬过去）+ 换主机影子；
+   - 主机：要么给 `KvState` 加 in-place grow（把行拷进更大的 buffer），要么沿用
+     「新 session + `restore_kv_prefix`」；
+   ⇒ 之后 JEV 的扩容分支在设备上也不用整段 prefill。
+3. **通用版：设备 → 设备的行拷贝**（把 A 的 [0, n) 行搬进 B）—— 比 1/2 通用得多
+   （HTTP 多会话、prefill 续算、跨请求复用都缺它），但也最贵：需要一条 copy-region 的
+   命令缓冲入口，且**只能搬同一个 token 序列算出来的行**（否则逐位契约不成立）。
+
+**验收**：设备上「扩容后继续从公共前缀前向」的 logits 与整段前向**逐位相同**（形状照
+`models::qwen3::trunk::session::vulkan_tests::a_rewound_session_scores_the_same_bits_as_a_whole_prompt`）；
+JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `prefill_ms`）。
+
+**关联**：`src/models/qwen3/trunk/session.rs`（`restore_kv_prefix` / `truncate_kv` /
+`capacity`）、`src/vulkan/dense.rs`（`reserve_dense_rows` / `truncate`）、
+`src/core/scratchpad.rs`（`KvState`）、`src/app/jev/single/qwen3.rs`（`PassForwards` 的
+扩容分支）、COMPLETED_NOTES §4.67、TODO-063（JEV 的完整设备路径）。
+
+### TODO-139: #420 的 `default_top_k()` 会把采样能力重新分成两个答案
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-22 第二轮审阅 #420 时带出；该 PR 仍 open）
+
+**现象**：#438 已把 `TextRuntime` 的采样能力收成**一个**入口
+`ranked_sampling() -> RankedSampling { top_k: bool, top_p: Option<f64>, seed: bool }`
+（`src/ops/generation_runtime.rs`）——「这个 runtime 支不支持 per-request top_k」与
+「它的 top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait 上**另加**了
+`fn default_top_k(&self) -> usize`（EdgeInstant 覆写为 0 = 不截断分布）。
+
+**为什么危险**：`git merge-tree --write-tree origin/main pr-420` 显示
+`src/ops/generation_runtime.rs` **能自动合并、无文本冲突** ⇒ 合进去之后，trait 上会同时
+存在「top_k 能力（bool）」与「top_k 默认值（usize）」两个答案，HTTP 一处用前者定档位、
+另一处用后者定值 ⇒ 这正是 TODO-126 刚清掉的漂移，会**静默**回来（没有编译错误，也没有
+测试变红）。
+
+**要做什么**（在 #420 的分支上做，不要另开分支绕开它）：
+
+1. **F8（合并前必须做）**：把默认值并回同一个结构，不要另开 trait 方法 ——
+   `RankedSampling { top_k: Option<usize>, top_p: Option<f64>, seed: bool }`
+   （`None` = 不接 per-request top_k）；HTTP 的默认值取
+   `request.top_k.unwrap_or_else(|| capability.top_k.unwrap_or(SamplingParams::default().top_k))`；
+   EdgeInstant 填 `Some(0)`；通用 runtime 填 `None` ⇒ 行为不变；`default_top_k()` 删掉。
+2. **F9**：分支基点落后 main ⇒ `git rebase origin/main`（别手解 `TODO.md` 那处冲突）。
+3. **F10（建议）**：F5 残留的 3 处 dead-code（`new_with_prepared_lowbit_device`、
+   `processed_tokens`、字段 `role` / `text` / `calls` / `call_id`）⇒ 收进 test 模块或
+   标 `#[cfg(test)]`，或在 PR 里写明这是待接线的 API 与接线计划。
+4. **F11（建议）**：`/v1/jev/image` 在 EdgeInstant **不带 mmproj** 时的报错文案会让人
+   以为是 arch 没登记 ⇒ 文案里补一句「需要 mmproj」。
+
+**关联**：#420 的第二轮审阅评论（issuecomment-7933526338）、#438（TODO-126 的
+`ranked_sampling()` 契约）、`src/ops/generation_runtime.rs`、
+`src/app/server/api.rs`（`sampling_support`）、TODO-126。
