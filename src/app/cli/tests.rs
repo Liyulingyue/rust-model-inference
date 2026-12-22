@@ -989,6 +989,30 @@ fn validate_cli_options_enforces_z_image_contract() {
 }
 
 #[test]
+fn identified_ranked_text_runtime_owns_its_sampling_flags() {
+    let options = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "model.gguf",
+        "--prompt",
+        "hello",
+        "--top-k",
+        "7",
+        "--top-p",
+        "0.8",
+        "--seed",
+        "42",
+    ]))
+    .unwrap();
+    let capability = crate::models::edgeinstant::RANKED_SAMPLING;
+    assert!(validate_cli_options(&options).is_err());
+    validate_cli_options_with_sampling(&options, capability).unwrap();
+    assert!(z_image_cli_options_with_sampling(&options, capability)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn z_image_rejects_other_modes_before_model_loading() {
     let base = [
         "rmi",

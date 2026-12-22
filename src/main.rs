@@ -209,6 +209,19 @@ fn main() {
     } else {
         None
     };
+    // The native audiovisual runtime owns these sampling flags even though
+    // it uses the common CLI validators before its model is constructed.
+    let ranked_sampling = if source.as_deref().map(app::arch_of).as_deref()
+        == Some(rust_model_inference::models::edgeinstant::ARCH)
+        && dispatch_mode(&options) == DispatchMode::Model
+        && !options.jev
+        && !options.tts
+        && !options.duplex
+    {
+        rust_model_inference::models::edgeinstant::RANKED_SAMPLING
+    } else {
+        rust_model_inference::ops::generation_runtime::RankedSampling::NONE
+    };
     if options.edgeinstant_voice.is_some()
         && source.as_deref().map(app::arch_of).as_deref()
             != Some(rust_model_inference::models::edgeinstant::ARCH)
@@ -559,10 +572,12 @@ fn main() {
     // (z_image_cli_options, dreamx_cli_options, yue2_cli_options) that would
     // otherwise error out on missing --text-encoder / --dreamx / --yue2.
     if early_auk_arch.is_none() {
-        app::validate_cli_options(&options).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(2);
-        });
+        app::validate_cli_options_with_sampling(&options, ranked_sampling).unwrap_or_else(
+            |error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            },
+        );
     }
     let prefill_batch_size = options
         .effective_prefill_batch_size()
@@ -587,7 +602,7 @@ fn main() {
         })
     };
     let z_image_options = if yue2_options.is_none() && early_auk_arch.is_none() {
-        app::z_image_cli_options(&options).unwrap_or_else(|error| {
+        app::z_image_cli_options_with_sampling(&options, ranked_sampling).unwrap_or_else(|error| {
             eprintln!("{error}");
             std::process::exit(2);
         })

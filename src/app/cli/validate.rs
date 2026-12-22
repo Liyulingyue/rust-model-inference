@@ -1,9 +1,19 @@
 use super::options::{
-    dreamx_cli_options, qwen_drive_cli_options, yue2_cli_options, z_image_cli_options,
+    dreamx_cli_options, qwen_drive_cli_options, yue2_cli_options, z_image_cli_options_with_sampling,
 };
 use super::types::{normalize_tts_language, CliOptions};
+use crate::ops::generation_runtime::RankedSampling;
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    validate_cli_options_with_sampling(options, RankedSampling::NONE)
+}
+
+/// Validate the common flags after a native text runtime has identified the
+/// sampling overrides that belong to it.
+pub fn validate_cli_options_with_sampling(
+    options: &CliOptions,
+    sampling: RankedSampling,
+) -> Result<(), String> {
     if options.tts
         && options.edgeinstant_voice.is_some()
         && options
@@ -423,7 +433,10 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if yue2_cli_options(options)?.is_some() {
         return Ok(());
     }
-    if (options.top_k.is_some() || options.top_p.is_some()) && (!options.tts || options.edit) {
+    if (options.top_k.is_some() && sampling.top_k.is_none()
+        || options.top_p.is_some() && sampling.top_p.is_none())
+        && (!options.tts || options.edit)
+    {
         // The Breeze TTS path is the only one here that takes them; a
         // template-text model validates its own flags against its runtime's
         // capability instead.
@@ -486,7 +499,7 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if options.jev && options.tts_model.is_some() {
         return Err("--tts-model cannot be combined with --jev".into());
     }
-    z_image_cli_options(options)?;
+    z_image_cli_options_with_sampling(options, sampling)?;
     // The Omni -> TTS post-processor only runs inside the multimodal branch,
     // which needs media or a projector; without either (or with an incomplete
     // pair) the flags would be silently ignored.

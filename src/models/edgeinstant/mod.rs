@@ -14,7 +14,7 @@ use crate::models::qwen35::{Qwen35Config, Qwen35Model};
 pub const ARCH: &str = "edgeinstant";
 pub(crate) const NATIVE_PROJECTOR_REQUIRED: &str =
     "EdgeInstant projector requires the native EdgeInstant runtime";
-pub(crate) const RANKED_SAMPLING: crate::ops::generation_runtime::RankedSampling =
+pub const RANKED_SAMPLING: crate::ops::generation_runtime::RankedSampling =
     crate::ops::generation_runtime::RankedSampling {
         top_k: Some(0),
         top_p: Some(1.0),
