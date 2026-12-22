@@ -10,7 +10,7 @@ use super::util::{
 };
 use super::weights::Qwen3Model;
 use crate::core::scratchpad::{
-    ExecutionScratchpad, KvArch, KvCache, KvFormat, KvLifecycle, KvState,
+    ExecutionScratchpad, KvArch, KvCache, KvFormat, KvLayout, KvLifecycle, KvState,
 };
 #[cfg(feature = "parity-trace")]
 use crate::parity_trace;
@@ -367,6 +367,25 @@ fn kv_slice_stats_f32(gpu: &[f32], cpu: &[f32]) -> (f64, f64, usize, f32) {
     (difference, reference, mismatched, worst)
 }
 
+/// Copy the first `len` rows of every layer between two position-major
+/// caches whose layers are `from_capacity` and `to_capacity` rows long.
+fn copy_position_major_prefix<T: Copy>(
+    from: &[T],
+    to: &mut [T],
+    layers: usize,
+    from_capacity: usize,
+    to_capacity: usize,
+    stride: usize,
+    len: usize,
+) {
+    let rows = len * stride;
+    for layer in 0..layers {
+        let source = layer * from_capacity * stride;
+        let target = layer * to_capacity * stride;
+        to[target..target + rows].copy_from_slice(&from[source..source + rows]);
+    }
+}
+
 pub struct Qwen3Session<'model> {
     pub(crate) model: &'model Qwen3Model,
     pub(crate) compute_policy: ComputePolicy,
@@ -680,6 +699,118 @@ impl<'model> Qwen3Session<'model> {
         if let Some(gpu) = &mut self.gpu {
             gpu.reset();
         }
+    }
+
+    /// Keep the KV of the first `len` tokens and drop the rest, so the next
+    /// forward continues from position `len` as if the prompt ended there.
+    /// Nothing is cleared: attention never reads past `seq_len`, and the next
+    /// forward overwrites the dropped rows.
+    ///
+    /// A resident device session checks every chunk against its own count of
+    /// committed tokens and cannot roll that back from here: the call is
+    /// refused, and the caller has to forward the whole prompt.
+    pub fn truncate_kv(&mut self, len: usize) -> Result<(), String> {
+        self.require_host_kv()?;
+        self.kv_state.truncate(len);
+        Ok(())
+    }
+
+    /// Forget this session's prompt and continue from the first `len` tokens
+    /// of `state`, the cache another session of the same model filled. Only
+    /// those rows are copied, so `state` keeps its whole prompt and further
+    /// sessions can continue from it as well.
+    pub fn restore_kv_prefix(&mut self, state: &KvState, len: usize) -> Result<(), String> {
+        self.require_host_kv()?;
+        let arch = &self.kv_state.arch;
+        let stride = arch.n_head_kv * arch.n_embd_head_k.max(arch.n_embd_head_v);
+        let layers = arch.n_layer;
+        if !state.is_compatible_with(arch)
+            || state.format != self.kv_state.format
+            || state.layout != KvLayout::PositionMajor
+            || self.kv_state.layout != KvLayout::PositionMajor
+        {
+            return Err("Qwen3 can only continue from a KV cache of its own layout".into());
+        }
+        // A cache is `[layer][position][kv_head][dim]`, so its length is what
+        // pins where every layer starts.
+        let holds_whole_layers = |state: &KvState| {
+            layers
+                .checked_mul(state.capacity)
+                .and_then(|rows| rows.checked_mul(stride))
+                .is_some_and(|expected| match &state.cache {
+                    KvCache::F16(cache) => cache.k.len() == expected && cache.v.len() == expected,
+                    KvCache::F32(cache) => cache.k.len() == expected && cache.v.len() == expected,
+                })
+        };
+        if len > state.seq_len
+            || len > self.kv_state.capacity
+            || !holds_whole_layers(state)
+            || !holds_whole_layers(&self.kv_state)
+        {
+            return Err(format!(
+                "Qwen3 cannot continue from {len} cached tokens: the other cache holds {} \
+                 and this session has room for {}",
+                state.seq_len, self.kv_state.capacity
+            ));
+        }
+        let own = &mut self.kv_state;
+        match (&state.cache, &mut own.cache) {
+            (KvCache::F16(from), KvCache::F16(to)) => {
+                copy_position_major_prefix(
+                    &from.k,
+                    &mut to.k,
+                    layers,
+                    state.capacity,
+                    own.capacity,
+                    stride,
+                    len,
+                );
+                copy_position_major_prefix(
+                    &from.v,
+                    &mut to.v,
+                    layers,
+                    state.capacity,
+                    own.capacity,
+                    stride,
+                    len,
+                );
+            }
+            (KvCache::F32(from), KvCache::F32(to)) => {
+                copy_position_major_prefix(
+                    &from.k,
+                    &mut to.k,
+                    layers,
+                    state.capacity,
+                    own.capacity,
+                    stride,
+                    len,
+                );
+                copy_position_major_prefix(
+                    &from.v,
+                    &mut to.v,
+                    layers,
+                    state.capacity,
+                    own.capacity,
+                    stride,
+                    len,
+                );
+            }
+            _ => return Err("Qwen3 can only continue from a KV cache of its own format".into()),
+        }
+        own.seq_len = len;
+        own.update_access();
+        Ok(())
+    }
+
+    /// Rewinding the prompt is a host-side operation.
+    fn require_host_kv(&self) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu.is_some() {
+            return Err(
+                "Qwen3 cannot roll back a resident Vulkan session; forward the whole prompt".into(),
+            );
+        }
+        Ok(())
     }
 
     pub fn generate(
@@ -1426,6 +1557,35 @@ mod vulkan_tests {
                 .iter()
                 .any(|&value| { crate::ops::f16_to_f32(crate::ops::f32_to_f16(value)) != value }));
         }
+    }
+
+    /// The resident session checks every chunk against its own count of
+    /// committed tokens, and that count is not the host's to move: a caller
+    /// that wants to continue from part of a prompt has to forward it whole.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn a_resident_session_refuses_to_roll_its_prompt_back() {
+        let model = fixture_model();
+        let context = crate::vulkan::leaked_test_context();
+        let ids = [0, 1, 2, 3];
+        let positions = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]];
+        let input = Qwen3Input {
+            token_ids: &ids,
+            positions: &positions,
+            embeddings: None,
+            deepstack_embeddings: None,
+        };
+        let mut resident = Qwen3Session::new(&model, 9).unwrap();
+        resident.gpu =
+            Qwen3VulkanSession::try_new(&model, 9, context, GpuPrecision::Exact, KvFormat::F16)
+                .unwrap();
+        resident.gpu_contract_validated = true;
+        resident.prefill(&input, 2, true).unwrap();
+        assert!(resident.gpu.is_some(), "the prompt fell back to the host");
+        let host = Qwen3Session::new(&model, 9).unwrap();
+        assert!(resident.truncate_kv(2).is_err());
+        assert!(resident.restore_kv_prefix(host.kv_state(), 0).is_err());
+        assert_eq!(resident.kv_state().seq_len, ids.len());
     }
 
     #[test]

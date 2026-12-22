@@ -271,7 +271,7 @@ check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {

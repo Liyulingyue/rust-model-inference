@@ -10,9 +10,13 @@
 //! Follows the qwen3 / dots convention: no per-model `load_weight` shim —
 //! weights are constructed directly via `Weight::from_quantized(
 //! QuantizedTensor::from_bytes(...))` against the live `tensor_info`.
-//! See `docs/develop/TODO.md` (TODO-131) for the consolidation plan that would
-//! fold the remaining `load_weight`/`load_weight_any` variants into a single
-//! core helper.
+//!
+//! The `load_weight` / `load_weight_any` entries left in the tree are
+//! documented in `docs/develop/TODO.md` (TODO-132): the shared loader, and
+//! the two that stay separate because their signature difference has a
+//! reason (qwen35's affine tensors, the trellis vocabulary bands). The one
+//! that really was a duplicate -- the gliner boundary heads -- now calls
+//! the shared loader.
 use super::{bf, trace};
 use crate::core::tensor::{load_f32_tensor, TensorSource};
 use crate::ops::kernel::{QuantizedTensor, Weight};
@@ -66,7 +70,27 @@ pub(super) fn linear(weight: &Weight<'_>, input: &[f32]) -> Vec<f32> {
     let ni = weight.n_in;
     let no = weight.n_out;
     assert_eq!(input.len() % ni, 0);
-    let mut out = vec![0.0; input.len() / ni * no];
+    let rows = input.len() / ni;
+    let mut out = vec![0.0; rows * no];
+    // Auto device dispatch: the shared `GpuLinear` gate decides per shape
+    // (rows >= 4, `shape_pays_for_dispatch`, policy), mirroring
+    // embeddinggemma2/text.rs `Linear::forward_rows`. `None` pool follows the
+    // dit.rs precedent: the caller stays on its thread (the transformer's
+    // dedicated pool is installed only around the attention fan-out, below),
+    // so there is no ComputePool to hand over. The gate returns false (CPU
+    // stays authoritative) under the CPU policy or when no device is
+    // present.
+    #[cfg(feature = "vulkan")]
+    if weight.try_vulkan_rows(input, &mut out, rows, None) {
+        return out;
+    }
+    // The batched device path above either took the whole batch or declined
+    // it. Per-row CPU kernels handing quantized work to the device one token
+    // at a time would cost far more than the batch they declined, so the
+    // fallback runs with device dispatch disabled, exactly like the
+    // embeddinggemma2 precedent.
+    #[cfg(feature = "vulkan")]
+    let _cpu_scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
     weight.kernel.forward_batched(input, &mut out, ni, no);
     out
 }
@@ -128,9 +152,18 @@ pub(super) struct Transformer<'a> {
     kind: Kind,
     layers: Vec<Layer<'a>>,
     norm: Vec<f32>,
+    /// Fan-out pool for the CPU attention rows. The transformer owns a
+    /// clone of the model pool so `forward` can install it narrowly around
+    /// the attention fan-out: GPU dispatch decisions (`linear`) stay on the
+    /// calling thread, while pure-CPU row work keeps the dedicated pool.
+    pool: std::sync::Arc<rayon::ThreadPool>,
 }
 impl<'a> Transformer<'a> {
-    pub fn load(source: &'a dyn TensorSource, kind: Kind) -> Result<Self, String> {
+    pub fn load(
+        source: &'a dyn TensorSource,
+        kind: Kind,
+        pool: std::sync::Arc<rayon::ThreadPool>,
+    ) -> Result<Self, String> {
         let (hidden, count, heads, kv, hd, ff, _) = kind.dimensions();
         let prefix = kind.prefix();
         let mut layers = Vec::with_capacity(count);
@@ -191,6 +224,7 @@ impl<'a> Transformer<'a> {
             kind,
             layers,
             norm: load_f32_tensor(source, &format!("{prefix}.norm.weight"), &[hidden as u64])?,
+            pool,
         })
     }
 
@@ -328,43 +362,55 @@ impl<'a> Transformer<'a> {
                 (&k[..], &v[..], n)
             };
             let mut attended = vec![0.0; batch * n * heads * hd];
-            attended
-                .par_chunks_mut(heads * hd)
-                .enumerate()
-                .for_each(|(row, output)| {
-                    let b = row / n;
-                    let t = row % n;
-                    for h in 0..heads {
-                        let kh = h / (heads / kv);
-                        let query = &q[(row * heads + h) * hd..(row * heads + h + 1) * hd];
-                        let mut scores = vec![f32::NEG_INFINITY; nk];
-                        for s in 0..nk {
-                            let allowed = if text {
-                                s < lengths[b]
-                                    && (!local || (s <= t && t - s < 256) || (s > t && s - t < 257))
-                            } else {
-                                s <= start + t
-                            };
-                            if allowed {
-                                let off = ((b * nk + s) * kv + kh) * hd;
-                                scores[s] =
-                                    bf(bf(crate::ops::dot_f32(query, &keys[off..off + hd], hd))
-                                        * (hd as f32).sqrt().recip());
-                            }
-                        }
-                        crate::ops::softmax_inplace(&mut scores);
-                        for p in &mut scores {
-                            *p = bf(*p);
-                        }
-                        for d in 0..hd {
-                            let mut sum = 0.0f32;
+            // Scoped install: the GPU gate in `linear` ran on the calling
+            // thread before this point and the CPU rows below are pure host
+            // work, so the fan-out alone borrows the dedicated pool. An
+            // install around the whole forward would move those gate
+            // decisions onto a rayon worker, which the compute contract
+            // (`core/thread_pool.rs`) reserves for the calling thread.
+            self.pool.install(|| {
+                attended
+                    .par_chunks_mut(heads * hd)
+                    .enumerate()
+                    .for_each(|(row, output)| {
+                        let b = row / n;
+                        let t = row % n;
+                        for h in 0..heads {
+                            let kh = h / (heads / kv);
+                            let query = &q[(row * heads + h) * hd..(row * heads + h + 1) * hd];
+                            let mut scores = vec![f32::NEG_INFINITY; nk];
                             for s in 0..nk {
-                                sum += scores[s] * values[((b * nk + s) * kv + kh) * hd + d];
+                                let allowed = if text {
+                                    s < lengths[b]
+                                        && (!local
+                                            || (s <= t && t - s < 256)
+                                            || (s > t && s - t < 257))
+                                } else {
+                                    s <= start + t
+                                };
+                                if allowed {
+                                    let off = ((b * nk + s) * kv + kh) * hd;
+                                    scores[s] = bf(bf(crate::ops::dot_f32(
+                                        query,
+                                        &keys[off..off + hd],
+                                        hd,
+                                    )) * (hd as f32).sqrt().recip());
+                                }
                             }
-                            output[h * hd + d] = bf(sum);
+                            crate::ops::softmax_inplace(&mut scores);
+                            for p in &mut scores {
+                                *p = bf(*p);
+                            }
+                            for d in 0..hd {
+                                let mut sum = 0.0f32;
+                                for s in 0..nk {
+                                    sum += scores[s] * values[((b * nk + s) * kv + kh) * hd + d];
+                                }
+                                output[h * hd + d] = bf(sum);
+                            }
                         }
-                    }
-                });
+                    });
+            });
             if fine_enabled && index == fine_layer && !text {
                 let mut raw = Vec::with_capacity(batch * heads * n * nk);
                 let mut probabilities = Vec::with_capacity(raw.capacity());
@@ -566,15 +612,16 @@ mod tests {
         } else {
             format!("{}.layer.{}", kind.trace(), index - 1)
         };
-        let mut model = Transformer::load(source.as_ref(), kind).unwrap();
+        let pool: std::sync::Arc<rayon::ThreadPool> = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .map(std::sync::Arc::new)
+            .unwrap();
+        let mut model = Transformer::load(source.as_ref(), kind, pool).unwrap();
         let layer = model.layers.remove(index);
         model.layers = vec![layer];
         let mut cache = Cache::default();
         let mut count = 0;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
         for line in records.lines() {
             let record: serde_json::Value = serde_json::from_str(line).unwrap();
             if record["name"] != input_name {
@@ -593,8 +640,8 @@ mod tests {
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect::<Vec<_>>();
             let n = input.len() / kind.dimensions().0;
-            let output = pool
-                .install(|| model.forward(input, &[n], Some(&mut cache), Some(step)))
+            let output = model
+                .forward(input, &[n], Some(&mut cache), Some(step))
                 .unwrap();
             assert_eq!(output.len(), n * kind.dimensions().0);
             count += 1;
@@ -618,7 +665,17 @@ mod tests {
             262158,
         )
         .unwrap();
-        let mut model = Transformer::load(source.as_ref(), Kind::Text).unwrap();
+        let mut model = Transformer::load(
+            source.as_ref(),
+            Kind::Text,
+            std::sync::Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         model.layers.truncate(
             std::env::var("BREEZE_TEXT_LAYERS")
                 .ok()

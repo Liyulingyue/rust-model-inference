@@ -24,8 +24,6 @@ fn validate_breeze_options(options: &CliOptions) -> Result<f32, String> {
         Some("--steps")
     } else if options.language.is_some() {
         Some("--language (Breeze detects language from the prompt)")
-    } else if options.gpu {
-        Some("--gpu")
     } else {
         None
     };
@@ -99,9 +97,14 @@ pub(crate) fn run_breeze_tts_cli(
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
     let threads = resolve_thread_count(options.threads, available);
+    let compute = options.compute_policy();
+    // Hold the scope for the whole run: `configure_cli` enables the device
+    // (Auto warm-up overlaps the model load) and the scope restores the
+    // process state on drop.
+    let _compute_scope = compute.configure_cli()?;
     let temperature = options.temperature.unwrap_or(0.9);
     eprintln!(
-        "Loading Breeze TTS and codec (threads={threads}, temperature={temperature}, cfg_scale={cfg_scale})"
+        "Loading Breeze TTS and codec (threads={threads}, compute={compute:?}, temperature={temperature}, cfg_scale={cfg_scale})"
     );
     let codec = BreezeCodec::from_source(codec_source)?;
     let reference_codes = options
@@ -115,7 +118,7 @@ pub(crate) fn run_breeze_tts_cli(
         })
         .transpose()?;
     let reference = options.ref_text.as_deref().zip(reference_codes.as_deref());
-    let model = BreezeModel::from_source(source, threads)?;
+    let model = BreezeModel::from_source_with_compute(source, threads, compute)?;
     let instruction = options
         .instruction
         .as_deref()

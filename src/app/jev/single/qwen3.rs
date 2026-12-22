@@ -10,6 +10,7 @@ use super::verify_label_tokens_single;
 use super::JevScorer;
 use super::PreparedQuestion;
 use crate::app::cli::{resolve_thread_count, KvFormat};
+use crate::core::scratchpad::KvState;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
@@ -169,14 +170,136 @@ impl JevScorer for Qwen3VisualJevScorer {
 }
 
 /// Qwen3 JEV scorer — owns the `Qwen3Model` (which embeds the
-/// tokenizer + compute pool). Each `forward_logits` rebuilds a
-/// fresh `Qwen3Session` so the KV cache stays ephemeral.
+/// tokenizer + compute pool) and forwards its passes through [`PassForwards`].
 pub(crate) struct Qwen3JevScorer {
     pub(crate) model: crate::models::qwen3::Qwen3Model,
     pub(crate) prefill_batch_size: usize,
     max_context: usize,
     /// `--jinja` template, resolved once in `new()`.
     pub(crate) jinja: Option<crate::prompt::jinja::JinjaChatTemplate>,
+    forwards: PassForwards,
+}
+
+/// Forwards JEV passes over a Qwen3 trunk. Every pass builds a fresh
+/// `Qwen3Session`, but a pass whose prompt starts with tokens the previous
+/// pass already forwarded continues from that pass's KV instead of prefilling
+/// them again. Questions over one context, and the groups of one long
+/// candidate set, all start that way.
+pub(crate) struct PassForwards {
+    /// Whether a pass may continue from the previous pass's KV.
+    shared_kv: bool,
+    /// The previous pass's prompt and the KV its forward left, when the
+    /// forward succeeded.
+    previous: Option<PreviousPrompt>,
+    /// Whether the caller was told why passes are not continuing from each
+    /// other.
+    noted_unshared: bool,
+}
+
+/// The prompt of one JEV pass and the KV a forward of it left.
+struct PreviousPrompt {
+    tokens: Vec<u32>,
+    kv: KvState,
+}
+
+impl PassForwards {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared_kv: shared_kv_enabled(),
+            previous: None,
+            noted_unshared: false,
+        }
+    }
+
+    /// Forwards `token_ids` over `model` and returns the logits of its last
+    /// row. `whole_capacity` says how much KV a forward of a prompt of that
+    /// many tokens needs when it starts from an empty cache.
+    pub(crate) fn forward_logits(
+        &mut self,
+        model: &crate::models::qwen3::Qwen3Model,
+        token_ids: Vec<u32>,
+        batch_size: usize,
+        whole_capacity: impl FnOnce(usize) -> usize,
+    ) -> Result<(Vec<f32>, std::time::Duration), String> {
+        let previous = if self.shared_kv {
+            self.previous.take()
+        } else {
+            None
+        };
+        // Only whole chunks are continued. A chunk that starts where the
+        // chunks of a whole-prompt forward start holds the same rows, so the
+        // forward is the same computation, not merely an equal one.
+        let chunk = batch_size.max(1);
+        let shared = previous.as_ref().map_or(0, |previous| {
+            shared_prefix(&previous.tokens, &token_ids) / chunk * chunk
+        });
+        // Size the KV cache to the longest prompt so far, not to the model's
+        // whole context. `new_with_compute` preallocates
+        // `n_layer * capacity * kv_stride` bytes up front, so a model
+        // advertising a 262144-token context asked for a 15 GB
+        // allocation to score one short prompt and the HTTP server died
+        // with "memory allocation of 15032385536 bytes failed".
+        let kept = previous.as_ref().map_or(0, |previous| previous.kv.capacity);
+        let capacity = kept.max(whole_capacity(token_ids.len()));
+        let mut session = crate::models::qwen3::Qwen3Session::new_with_kv_state(
+            model,
+            capacity,
+            KvFormat::F16,
+            crate::core::scratchpad::KvLifecycle::Ephemeral,
+        )?;
+        let shared = match &previous {
+            Some(previous) if shared > 0 => match session.restore_kv_prefix(&previous.kv, shared) {
+                Ok(()) => shared,
+                Err(error) => {
+                    // A resident device session keeps its own token count and
+                    // cannot roll back: this pass forwards its whole prompt.
+                    if !self.noted_unshared {
+                        self.noted_unshared = true;
+                        eprintln!("[JEV] scoring every pass from an empty cache: {error}");
+                    }
+                    0
+                }
+            },
+            _ => 0,
+        };
+        let positions =
+            crate::models::qwen3::qwen_text_positions(token_ids.len())[shared..].to_vec();
+        let input = crate::models::qwen3::Qwen3Input {
+            token_ids: &token_ids[shared..],
+            positions: &positions,
+            embeddings: None,
+            deepstack_embeddings: None,
+        };
+        let result = session
+            .forward_logits(input, batch_size)
+            .map_err(|e| format!("Qwen3 forward_logits failed: {e}"));
+        // A failed forward leaves rows in the cache that no prompt holds.
+        if result.is_ok() && self.shared_kv {
+            self.previous = Some(PreviousPrompt {
+                tokens: token_ids,
+                kv: session.kv_state,
+            });
+        }
+        result
+    }
+}
+
+/// Whether a pass may continue from the KV of the previous one.
+/// `RMI_JEV_SHARED_KV=0` scores every pass from an empty cache instead.
+fn shared_kv_enabled() -> bool {
+    std::env::var("RMI_JEV_SHARED_KV").as_deref() != Ok("0")
+}
+
+/// The rows of `next` that a forward of `previous` already computed: the
+/// tokens the two prompts share at their start, less the last row, whose
+/// logits the pass has to produce.
+fn shared_prefix(previous: &[u32], next: &[u32]) -> usize {
+    previous
+        .iter()
+        .zip(next)
+        .take_while(|(previous, next)| previous == next)
+        .count()
+        .min(next.len().saturating_sub(1))
 }
 
 impl Qwen3JevScorer {
@@ -205,6 +328,7 @@ impl Qwen3JevScorer {
             prefill_batch_size,
             max_context,
             jinja,
+            forwards: PassForwards::new(),
         })
     }
 
@@ -243,31 +367,35 @@ impl JevScorer for Qwen3JevScorer {
             0,
             self.max_context.min(self.model.config().n_ctx),
         )?;
-        let mut session = crate::models::qwen3::Qwen3Session::new_with_kv_state(
-            &self.model,
-            // Size the KV cache to this prompt, not to the model's whole
-            // context. `new_with_compute` preallocates
-            // `n_layer * capacity * kv_stride` bytes up front, so a model
-            // advertising a 262144-token context asked for a 15 GB
-            // allocation to score one short prompt and the HTTP server died
-            // with "memory allocation of 15032385536 bytes failed".
-            token_ids.len(),
-            KvFormat::F16,
-            crate::core::scratchpad::KvLifecycle::Ephemeral,
-        )?;
-        let positions = crate::models::qwen3::qwen_text_positions(token_ids.len());
-        let input = crate::models::qwen3::Qwen3Input {
-            token_ids: &token_ids,
-            positions: &positions,
-            embeddings: None,
-            deepstack_embeddings: None,
-        };
-        session
-            .forward_logits(input, self.prefill_batch_size)
-            .map_err(|e| format!("Qwen3 forward_logits failed: {e}"))
+        self.forwards
+            .forward_logits(&self.model, token_ids, self.prefill_batch_size, |len| len)
     }
 
     fn tokenizer(&self) -> &BPETokenizer {
         self.model.tokenizer()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_prefix;
+
+    #[test]
+    fn shared_prefix_stops_where_the_prompts_differ() {
+        let first: Vec<u32> = (0..70).collect();
+        let mut second = first[..40].to_vec();
+        second.extend(100..155);
+        assert_eq!(shared_prefix(&first, &second), 40);
+        assert_eq!(shared_prefix(&second, &first), 40);
+    }
+
+    #[test]
+    fn shared_prefix_leaves_the_last_row_to_the_pass() {
+        let prompt: Vec<u32> = (0..70).collect();
+        // A prompt that ends inside the previous one still needs its own last
+        // row: a cache holds keys and values, not logits.
+        assert_eq!(shared_prefix(&prompt, &prompt[..40]), 39);
+        assert_eq!(shared_prefix(&prompt, &prompt), 69);
+        assert_eq!(shared_prefix(&prompt, &[]), 0);
     }
 }

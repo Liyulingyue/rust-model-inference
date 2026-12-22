@@ -484,6 +484,7 @@ pub fn qwen_drive_cli_options(options: &CliOptions) -> Result<Option<QwenDriveCl
         samples,
         steps,
         seed,
+        compute: options.compute_policy(),
     }))
 }
 

@@ -381,7 +381,12 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
         return Ok(());
     }
     if (options.top_k.is_some() || options.top_p.is_some()) && (!options.tts || options.edit) {
-        return Err("--top-k/--top-p require Breeze --tts without --edit".into());
+        // The Breeze TTS path is the only one here that takes them; a
+        // template-text model validates its own flags against its runtime's
+        // capability instead.
+        return Err(
+            "--top-k/--top-p are only honored by the Breeze TTS path (--tts without --edit)".into(),
+        );
     }
     if options
         .top_p
