@@ -23,7 +23,7 @@ use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
 use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
-    Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
+    Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, TextRuntime, TokenSink,
 };
 use crate::ops::sampling::sample_greedy_or_temperature;
 use crate::ops::sampling::{Lfm2MoeSampler, LlamaSampler};
@@ -428,8 +428,8 @@ impl TextRuntime for ComputeTextRuntime {
     fn context_length(&self) -> usize {
         self.inner.context_length()
     }
-    fn default_top_p(&self) -> Option<f64> {
-        self.inner.default_top_p()
+    fn ranked_sampling(&self) -> RankedSampling {
+        self.inner.ranked_sampling()
     }
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
         self.inner.validate_temperature(temperature)

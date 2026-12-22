@@ -4227,8 +4227,86 @@ vocabulary band 上 ⇒ **不合并**（合并要引入「可选参数」，不�
 
 ---
 
+### 4.63 TODO-126 采样旋钮的契约收成一处：runtime 说了算，HTTP 与 CLI 问同一个答案
 
-### 4.63 塔的激活还是单线程的：设备路径上最后一块 CPU 成本，并行化后**逐位不变**
+**接在 §4.60 之后**：#437（`Docs/todo 058 status`）已经把 `None` 的含义**写在一处**
+（文档收口）⇒ 本条补上**结构收口**：写下来还不够，HTTP 与 CLI 得真的从同一个答案
+推导，CLI 那一半也得**能被单测钉住**（§4.60 说它「没法用单测钉（映射在一个大函数里）」）。
+
+**做了什么**：`TextRuntime::default_top_p() -> Option<f64>` 换成
+`TextRuntime::ranked_sampling() -> RankedSampling`（`{ top_k: bool, top_p: Option<f64>,
+seed: bool }`）。
+
+- **一个答案装两件事**：「收不收 per-request `top_p`」与「模型自己的默认 `top_p`」住在
+  同一个值里（默认阈值属于它自己的能力）⇒ 这两件事没法各自漂移。
+- **HTTP 侧**：`parse_request` 的档位判定原先有**两个代理** —— arch 代理
+  `supports_ranked_sampling(&t.arch)`（命中就是 `Ranked` 档）与 `default_top_p.is_some()`
+  （命中就是 `Nucleus` 档）⇒ 现在只问 runtime 的 `ranked_sampling()`。
+  **之前的隐患是实的**：arch 代理排在前面 ⇒ 一个「接 per-request `top_p` 但不在模板档」
+  的 runtime 会被 HTTP 静默丢掉 `top_p`（档位落到 `Temperature` ⇒ 只打一条 warn）。
+- **CLI 侧**：模板档「哪些旋钮透传」从 arch 代理改成**加载后问 runtime**
+  （`apply_ranked_sampling`）⇒ runtime 不接的旋钮**明确报错**（house style：无效组合
+  明确报错，不是静默忽略）；arch 代理 `supports_ranked_sampling`（函数 + trait 方法 +
+  MiniCPM5 的实现）整体退役 ⇒ **不再有第二份 allow-list**。
+- **通用 CLI**：`--top-k/--top-p` 仍然拒绝（通用 runtime 不接 ⇒ 拒绝是对的），但文案从
+  「require Breeze --tts without --edit」（对文本模型是误导）改成
+  「only honored by the Breeze TTS path (--tts without --edit)」。
+- **`None` 的含义钉死**：`SamplingParams.top_p` 的注释写明「`None` = runtime 自己的默认
+  生效」，**两侧同义** ⇒ TODO 里担心的「将来某个 runtime 把 `None` 解释成别的 ⇒ HTTP 变、
+  CLI 不变」不再可能：两侧都只看 runtime 的能力。
+- **seed 不再静默丢弃**：HTTP 侧 `Temperature`/`Nucleus` 档收到 `seed` 时打 warn（原先
+  悄悄丢掉）。
+
+**为什么不是 TODO 给的另一个选项**（「把 `None` 定义成 1.0 / 不做 nucleus 过滤」）：
+MiniCPM5 的默认阈值是 **0.25**（GGUF metadata），它的 `None` 分支就是「取自己的默认」
+⇒ 把 `None` 定义成 1.0 会让它**失去** nucleus 过滤 ⇒ 选「收在一个来源」这条路。
+
+**留下的缺口**：通用文本 CLI 的 `--seed` 仍被静默忽略（通用 runtime 的 sampler 在构造期
+就定下，per-request seed 进不去；模板档的 MiniCPM5 是接 seed 的 ⇒ 同一条命令换个模型
+行为就不同）⇒ 记为 TODO-137。
+
+**教训**：**「这个旋钮我接不接」与「我的默认值是多少」应该是同一个答案**，而不是两个各自
+维护的 allow-list —— 前者是能力、后者是参数，分开放就必然漂移；而 HTTP 与 CLI 各问一次
+就必然不一致 ⇒ **能力只问 runtime，入口只负责转达**。
+
+### 4.64 TODO-127 body 上限从固定常量改成随 `context_length` 增长
+
+**做了什么**：`src/app/server/api.rs` 的四处固定 **32 MiB**（`routes()`、
+`text_backend_routes()` 的模板档分支、`audio_routes()`、`video_routes()`）换成
+`body_limit_bytes(context_length)`：
+
+```
+32 MiB（媒体地板）+ context_length × 64 bytes
+```
+
+- **地板 32 MiB**：与原常量相同 ⇒ base64 图片（膨胀 ~33%）与媒体请求的行为**不变**。
+- **每 token 64 bytes**：token 至少一个字符、UTF-8 最多 4 字节、JSON 转义最坏再翻倍
+  （控制字符转成 `\u00XX`）⇒ 64 是「最大合法 prompt 的字节数」的安全余量；TODO 里的
+  示例是 `context × 8 × 2`，这里取得更宽松，因为**宁可放过也不要把合法 prompt 挡在
+  413**。
+- **接线**：上下文长度在启动时已知（`TextBackend.context_length`，来自 GGUF metadata）
+  ⇒ 文本路由挂载时按它算；音频/视频路由在 `state.model.text_backend()` 可得处按它算；
+  没有文本上下文的 backend（`AudioChat` / `WeVisOne` / `UnlimitedOcr`）传
+  `NO_TEXT_CONTEXT = 0` ⇒ 只剩地板 ⇒ **与改动前逐字节相同**。
+
+**回归测试**（`tests/body_limit_context.rs`，登记进 `scripts/ci-integration-suite.sh`）：
+起真实 `rust-model-server`，打 >2 MiB 的 body，断言拿到的是**模型侧的 400**
+（`Prompt (N tokens) plus output budget (M) exceeds model context (C)`）而不是 413 ⇒
+覆盖 TODO 点名的五个端点：`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、
+`/v1/jev/score`、`/v1/jev/grouped`。第二条（`#[ignore]`）打 **33 MiB**（超过旧的固定
+32 MiB）⇒ 在旧代码下是 413、在新代码下是 400 ⇒ **把「上限随上下文长大」钉成可执行的事实**。
+
+**为什么保留字节上限而不学 llama.cpp 完全不给**：body 在拿到 generation permit **之前**
+就被 `Json` extractor 读完并驻留 ⇒ 「去掉上限」等于无界内存 ⇒ 保留一个**护栏**，但让它
+**随上下文长大**，这样它不会变成第二个策略上限。
+
+**教训**：**护栏与策略上限要分开** —— 策略上限用 token 口径（模型上下文），护栏用字节口径
+（内存）；两者混在一个固定常量里，护栏迟早会变成策略上限 ⇒ **护栏要跟着策略上限的输入
+一起长大**（上下文变 ⇒ 护栏变），否则就会出现「1M token 的 prompt 被 413 挡在 handler
+之前」。
+
+
+### 4.65 塔的激活还是单线程的：设备路径上最后一块 CPU 成本，并行化后**逐位不变**
 
 **做了什么**：塔的 ViT 层里，CPU 侧的每一步都按行拆给了线程池，**只有激活是串行的**
 （`gelu_ggml_f16_inplace` 是一条逐元素调 libm `tanhf` 的 for 循环）。把激活也按行拆开。
@@ -4264,9 +4342,9 @@ llama.cpp 的 F16 GELU、F32 GELU、GeGLU —— 各跑 1~16 线程）。
 ⇒ 拿「注意力/投影已经上设备」的结论去解释新的瓶颈会指错方向 —— 逐段 profile 要**重跑**，
 不是复用。
 
-### 4.64 塔的设备路径不可复现：**不是 kernel 的错，是 host 读得太早** —— fence 不等于 barrier
+### 4.66 塔的设备路径不可复现：**不是 kernel 的错，是 host 读得太早** —— fence 不等于 barrier
 
-**症状**（TODO-137）：塔的设备路径（注意力 + 投影都上设备）**不是逐次可复现的**。同一个输入
+**症状**（TODO-138）：塔的设备路径（注意力 + 投影都上设备）**不是逐次可复现的**。同一个输入
 连跑两遍，大帧的结果不同（1474521/1474560 个值不同，max|d| 3.5e-2 ~ 1.4），而 CPU 塔连跑 5 遍
 **逐字节相同** ⇒ 问题在设备侧。
 
@@ -4321,4 +4399,4 @@ device declined 的既有失败）⇒ 这条边只改了**可见性**，没改�
 拿并行的失败清单做前后对比会得到假结论 —— 前后对比要**串行**跑。
 
 **还欠的**：仓库里还有别的「提交完就把映射内存读回 host」的地方（`src/vulkan/qwen35.rs`
-的常驻图、`read_output` 等）没逐个确认有没有这条边 ⇒ TODO-137 第 2 项。
+的常驻图、`read_output` 等）没逐个确认有没有这条边 ⇒ TODO-138 第 2 项。

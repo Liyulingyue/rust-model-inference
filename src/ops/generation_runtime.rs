@@ -41,6 +41,33 @@ impl GenerationRequest {
     }
 }
 
+/// Which per-request sampling overrides a runtime honors.
+///
+/// The runtime is the only authority. The HTTP server derives its
+/// accept-or-drop decision from it and the CLI derives the same decision
+/// from it, so the two entry points cannot disagree about the same knob.
+/// A runtime that ignores an override says so here, instead of leaving the
+/// caller to infer it from a missing default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RankedSampling {
+    /// A per-request `top_k` reaches the sampler.
+    pub top_k: bool,
+    /// A per-request `top_p` reaches the sampler; this is the model's own
+    /// default threshold.
+    pub top_p: Option<f64>,
+    /// A per-request `seed` reaches the sampler.
+    pub seed: bool,
+}
+
+impl RankedSampling {
+    /// Nothing is honored: the runtime's own defaults apply.
+    pub const NONE: Self = Self {
+        top_k: false,
+        top_p: None,
+        seed: false,
+    };
+}
+
 /// Sampling inputs for the selected runtime.
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
@@ -48,18 +75,19 @@ pub struct SamplingParams {
     pub top_k: usize,
     /// The nucleus threshold, or `None` for the runtime's own default.
     ///
-    /// `None` means "whatever the runtime's default is", and a runtime
-    /// without a nucleus default does no nucleus filtering at all -- the
-    /// same thing the old `1.0` default meant. `Some(1.0)` asks for the
-    /// same thing explicitly, so the two spellings agree.
+    /// `None` means **the runtime's own default applies**, in every entry
+    /// point: the CLI leaves it alone, and the HTTP server fills in the
+    /// model's default when it echoes the request. A runtime without a
+    /// nucleus default does no nucleus filtering at all -- the same thing
+    /// the old `1.0` default meant -- and `Some(1.0)` asks for the same
+    /// thing explicitly, so the two spellings agree.
     ///
-    /// Both entry points use `None` the same way: the CLI leaves the field
-    /// unset when `--top-p` is absent, and the HTTP side leaves it unset
-    /// when the request does not carry one. The HTTP API *drops* a `top_p`
-    /// it does not advertise -- a runtime without a nucleus default answers
-    /// `SamplingSupport::Temperature` -- so the same value can reach a
-    /// runtime over HTTP and not over the CLI. That is the API saying which
-    /// knobs it takes, not the sampling contract drifting.
+    /// It never means "use the caller's default" or "pick one at random":
+    /// a runtime that ignores a per-request override says so through
+    /// [`TextRuntime::ranked_sampling`], and the HTTP API *drops* a
+    /// `top_p` it does not take -- a runtime that does not take one
+    /// answers `SamplingSupport::Temperature`. That is the API saying
+    /// which knobs it takes, not the sampling contract drifting.
     pub top_p: Option<f64>,
     pub repetition_penalty: f32,
     pub seed: Option<u64>,
@@ -166,16 +194,23 @@ pub trait TextRuntime: Send {
     /// Maximum context (prompt + generated) the runtime's KV cache holds.
     /// Used by the server to reject requests that would overflow.
     fn context_length(&self) -> usize;
-    /// The model's nucleus threshold if it supports per-request `top_p` overrides.
+    /// Which per-request sampling overrides this runtime honors.
     ///
+    /// One answer for both entry points. The HTTP server derives its
+    /// accept-or-drop decision from it, and the CLI derives the same
+    /// decision from it, so the two cannot disagree about the same knob.
+    ///
+    /// The model's own default travels with the capability it belongs to:
+    /// "does the runtime honor a per-request `top_p`" and "what is the
+    /// model's default `top_p`" are one answer, not two that can drift.
     /// This is the **only** source of a model-specific default: the HTTP
     /// side reads it to decide whether the API takes a `top_p` at all, and
     /// the sampler reads it when a request does not carry one. A runtime
     /// that read the GGUF metadata on the side instead would change the
     /// HTTP default sampling without the request changing, and the two
     /// entry points would answer differently.
-    fn default_top_p(&self) -> Option<f64> {
-        None
+    fn ranked_sampling(&self) -> RankedSampling {
+        RankedSampling::NONE
     }
     /// Check request sampling options before starting a streaming response.
     fn validate_temperature(&self, _temperature: f32) -> Result<(), String> {
