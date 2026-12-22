@@ -90,6 +90,51 @@ impl EmbeddingGemmaVisionConfig {
             image_std,
         })
     }
+
+    /// Parse the `clip.vision.*` metadata of a llama.cpp `clip` mmproj whose
+    /// `clip.vision.projector_type` is `gemma4v` (WorldSeek-Embedding-Mini).
+    ///
+    /// Unlike the single-GGUF contract, the mmproj does not carry the merge
+    /// size or the soft-token budget: both come from the gemma4v/e2b clip
+    /// convention (`pooling_kernel_size = 3`, `max_soft_tokens = 280`), and
+    /// the position table size is read from the tensor itself.
+    pub fn from_clip_metadata<S: TensorSource + ?Sized>(
+        source: &S,
+        max_soft_tokens: usize,
+    ) -> Result<Self, String> {
+        let get = |key: &str| -> Result<usize, String> {
+            source
+                .metadata(key)
+                .and_then(|v| v.to_u64())
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(|| format!("Missing metadata: {key}"))
+        };
+        let depth = get("clip.vision.block_count")?;
+        let embd = get("clip.vision.embedding_length")?;
+        let intermediate_size = get("clip.vision.feed_forward_length")?;
+        let head_count = get("clip.vision.attention.head_count")?;
+        let patch_size = get("clip.vision.patch_size")?;
+        let projection = get("clip.vision.projection_dim")?;
+        let position_size = source
+            .tensor_info("v.position_embd.weight")
+            .map(|info| info.dims.get(1).copied().unwrap_or(0) as usize)
+            .ok_or("Missing tensor: v.position_embd.weight")?;
+        Ok(Self {
+            depth,
+            embd,
+            intermediate_size,
+            head_count,
+            head_dim: embd / head_count,
+            patch_size,
+            spatial_merge_size: 3,
+            projection_dim: projection,
+            position_embedding_size: position_size,
+            default_output_length: max_soft_tokens,
+            rope_theta: 100.0,
+            image_mean: [0.0f32, 0.0, 0.0],
+            image_std: [1.0f32, 1.0, 1.0],
+        })
+    }
 }
 
 fn decode_f32(data: &[u8], expected: usize) -> Result<Vec<f32>, String> {
@@ -541,6 +586,92 @@ fn linear_from_gguf<'a>(
     })
 }
 
+/// Load a linear from the `clip` mmproj, keeping the F16/F32/BF16 weights
+/// borrowed and dequantizing K-quantized (Q3_K/Q4_K) weights to an owned F32
+/// buffer once at load time.
+///
+/// The repo's K-quant kernels only have a SIMD path on x86 (AVX2); on arm64
+/// they fall back to a scalar per-block dot loop that is ~20x slower than the
+/// shared `dot_f32` SIMD kernel for the tower's 176 x 768→3072 projections.
+/// Weight dequantization is exact (code x scale), so switching the storage to
+/// F32 and using the repo's own `dot_f32` keeps the same lossy tolerance while
+/// making the vision tower usable on Apple Silicon. This is the same
+/// dequant-once strategy the text path documented for Q8_0; it does not touch
+/// the F16 patch/position/projection weights, which already have a fast
+/// borrowed kernel.
+fn linear_from_gguf_mmproj<'a>(
+    source: &'a dyn TensorSource,
+    name: &str,
+    n_in: usize,
+    n_out: usize,
+) -> Result<Linear<'a>, String> {
+    use crate::core::tensor::GGMLType;
+    use crate::ops::quant::{dequantize_row_q3_k, dequantize_row_q4_k, QK_K};
+    let info = source
+        .tensor_info(name)
+        .ok_or_else(|| format!("Missing tensor: {name}"))?;
+    if info.dims != [n_in as u64, n_out as u64] {
+        return Err(format!(
+            "{name}: shape {:?} != [n_in={n_in}, n_out={n_out}]",
+            info.dims
+        ));
+    }
+    let bytes = source
+        .tensor_slice(name)
+        .ok_or_else(|| format!("Missing tensor: {name}"))?;
+    let expected = usize::try_from(info.checked_nbytes().unwrap_or(u64::MAX))
+        .map_err(|_| format!("Invalid tensor byte size: {name}"))?;
+    if bytes.len() != expected {
+        return Err(format!("Invalid tensor data length for {name}"));
+    }
+    let block_size = match info.ggml_type {
+        GGMLType::Q3K => crate::ops::quant::BLOCK_Q3K_SIZE,
+        GGMLType::Q4K => crate::ops::quant::BLOCK_Q4K_SIZE,
+        // Non-K-quantized weights keep the borrowed zero-copy kernel.
+        GGMLType::F16 | GGMLType::F32 | GGMLType::BF16 => {
+            return Ok(Linear {
+                weight: Weight::from_quantized(QuantizedTensor::from_bytes(
+                    bytes,
+                    info.ggml_type,
+                    n_in,
+                    n_out,
+                )),
+            });
+        }
+        other => {
+            return Err(format!("{name}: unsupported mmproj weight dtype {other:?}"));
+        }
+    };
+    if n_in % QK_K != 0 {
+        return Err(format!(
+            "{name}: K-quant rows must be a multiple of {QK_K}, got {n_in}"
+        ));
+    }
+    let row_bytes = n_in / QK_K * block_size;
+    if bytes.len() != n_out * row_bytes {
+        return Err(format!(
+            "{name}: payload {} != {} rows x {row_bytes}",
+            bytes.len(),
+            n_out
+        ));
+    }
+    let n = n_in * n_out;
+    let mut data = Vec::with_capacity(n);
+    data.resize(n, 0.0f32);
+    for out in 0..n_out {
+        let row = &bytes[out * row_bytes..(out + 1) * row_bytes];
+        let slot = &mut data[out * n_in..(out + 1) * n_in];
+        match info.ggml_type {
+            GGMLType::Q3K => dequantize_row_q3_k(row, slot),
+            GGMLType::Q4K => dequantize_row_q4_k(row, slot),
+            _ => unreachable!("matched above"),
+        }
+    }
+    Ok(Linear {
+        weight: Weight::from_quantized(QuantizedTensor::F32 { data, n_in, n_out }),
+    })
+}
+
 struct VisionLayer<'a> {
     input_layernorm: Vec<f32>,
     attn_q_w: Linear<'a>,
@@ -714,6 +845,207 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
             "vision_embed.weight",
             config.embd,
             text_dim,
+        )?;
+
+        Ok(Self {
+            config,
+            source,
+            pool,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
+            patch_input_proj,
+            position_embedding_table,
+            layers,
+            vision_embed,
+        })
+    }
+
+    /// Load a llama.cpp `clip` mmproj whose `clip.vision.projector_type` is
+    /// `gemma4v` (WorldSeek-Embedding-Mini). The tower math is identical to
+    /// the single-GGUF tower; only the tensor names, weight dtypes (the
+    /// mmproj carries Q3_K/Q4_K projections and F16 patch/position/projection
+    /// tables) and the patch-embedder storage (a 4D F16 conv kernel instead
+    /// of a 2D linear) differ.
+    pub fn from_clip_source(
+        source: &'a Arc<dyn TensorSource>,
+        n_threads: usize,
+        max_soft_tokens: usize,
+    ) -> Result<Self, String> {
+        let config =
+            EmbeddingGemmaVisionConfig::from_clip_metadata(source.as_ref(), max_soft_tokens)?;
+        let pool = Arc::new(ComputePool::new(n_threads.max(1)));
+
+        // `v.patch_embd.weight` is a F16 conv kernel [kw=16, kh=16, in_c=3,
+        // out=768] (GGUF dims), stored as PyTorch [out, in_c, kh, kw]
+        // row-major bytes. A stride-16 conv is a per-patch linear; reorder the
+        // kernel into the `patch_input_proj` [out=768, in=768] layout used
+        // by `encode_tower` (in = (kw * ps + kh) * 3 + c).
+        let patch_info = source
+            .tensor_info("v.patch_embd.weight")
+            .ok_or("Missing tensor: v.patch_embd.weight")?;
+        if patch_info.dims != [16, 16, 3, 768] {
+            return Err(format!(
+                "v.patch_embd.weight dims {:?} != [16, 16, 3, 768]",
+                patch_info.dims
+            ));
+        }
+        let patch_raw = source
+            .tensor_slice("v.patch_embd.weight")
+            .ok_or("Missing tensor: v.patch_embd.weight")?;
+        if patch_raw.len() != 16 * 16 * 3 * 768 * 2 {
+            return Err(format!(
+                "v.patch_embd.weight payload {} != {}",
+                patch_raw.len(),
+                16 * 16 * 3 * 768 * 2
+            ));
+        }
+        let mut patch_linear = vec![0.0f32; 768 * 768];
+        for o in 0..768 {
+            for c in 0..3 {
+                for kh in 0..16 {
+                    for kw in 0..16 {
+                        let src = ((o * 3 + c) * 16 + kh) * 16 + kw;
+                        let bits = u16::from_le_bytes([patch_raw[src * 2], patch_raw[src * 2 + 1]]);
+                        let dst = o * 768 + (kh * 16 + kw) * 3 + c;
+                        patch_linear[dst] = crate::ops::f16_to_f32(bits);
+                    }
+                }
+            }
+        }
+        let patch_input_proj = Linear {
+            // Owned F32: the reordered conv kernel is built at load time, so it
+            // cannot borrow the mmproj bytes like the other linears do.
+            weight: Weight::from_quantized(QuantizedTensor::F32 {
+                data: patch_linear,
+                n_in: 768,
+                n_out: 768,
+            }),
+        };
+
+        // `v.position_embd.weight` is F16 [embd, position_size, 2] (GGUF
+        // dims), i.e. PyTorch [2, position_size, embd] row-major bytes — the
+        // same flat order the single-GGUF `position_embedding_table` uses.
+        let pos_raw = source
+            .tensor_slice("v.position_embd.weight")
+            .ok_or("Missing tensor: v.position_embd.weight")?;
+        let expected_pos = 2 * config.position_embedding_size * config.embd;
+        if pos_raw.len() != expected_pos * 2 {
+            return Err(format!(
+                "v.position_embd.weight payload {} != {}",
+                pos_raw.len(),
+                expected_pos * 2
+            ));
+        }
+        let mut position_embedding_table = Vec::with_capacity(expected_pos);
+        for i in 0..expected_pos {
+            let bits = u16::from_le_bytes([pos_raw[i * 2], pos_raw[i * 2 + 1]]);
+            position_embedding_table.push(crate::ops::f16_to_f32(bits));
+        }
+
+        let mut layers = Vec::with_capacity(config.depth);
+        for i in 0..config.depth {
+            let blk = |suffix: &str| format!("v.blk.{i}.{suffix}");
+            let ln1 = decode_f32(
+                source
+                    .tensor_slice(&blk("ln1.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("ln1.weight")))?,
+                config.embd,
+            )?;
+            let attn_q_w = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("attn_q.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let attn_k_w = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("attn_k.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let attn_v_w = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("attn_v.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let out = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("attn_out.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let qn = decode_f32(
+                source
+                    .tensor_slice(&blk("attn_q_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("attn_q_norm.weight")))?,
+                config.head_dim,
+            )?;
+            let kn = decode_f32(
+                source
+                    .tensor_slice(&blk("attn_k_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("attn_k_norm.weight")))?,
+                config.head_dim,
+            )?;
+            let post_attn = decode_f32(
+                source
+                    .tensor_slice(&blk("attn_post_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("attn_post_norm.weight")))?,
+                config.embd,
+            )?;
+            let ln2 = decode_f32(
+                source
+                    .tensor_slice(&blk("ln2.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("ln2.weight")))?,
+                config.embd,
+            )?;
+            let gate = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("ffn_gate.weight"),
+                config.embd,
+                config.intermediate_size,
+            )?;
+            let up = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("ffn_up.weight"),
+                config.embd,
+                config.intermediate_size,
+            )?;
+            let down = linear_from_gguf_mmproj(
+                source.as_ref(),
+                &blk("ffn_down.weight"),
+                config.intermediate_size,
+                config.embd,
+            )?;
+            let post_ffn = decode_f32(
+                source
+                    .tensor_slice(&blk("ffn_post_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("ffn_post_norm.weight")))?,
+                config.embd,
+            )?;
+
+            layers.push(VisionLayer {
+                input_layernorm: ln1,
+                attn_q_w,
+                attn_k_w,
+                attn_v_w,
+                attn_out: out,
+                attn_q_norm: qn,
+                attn_k_norm: kn,
+                post_attention_layernorm: post_attn,
+                pre_ffn_norm: ln2,
+                ffn_gate: gate,
+                ffn_up: up,
+                ffn_down: down,
+                post_ffn_norm: post_ffn,
+            });
+        }
+
+        let vision_embed = linear_from_gguf(
+            source.as_ref(),
+            "mm.input_projection.weight",
+            config.embd,
+            config.projection_dim,
         )?;
 
         Ok(Self {

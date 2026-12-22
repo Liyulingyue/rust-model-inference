@@ -1,0 +1,20 @@
+{
+  "host": "Apple M4 macOS (CPU)",
+  "date": "2026-12-22",
+  "model": "WorldSeek-Embedding-Mini-mixed34.gguf + mmproj",
+  "notes": "Wall-clock includes model load, 8 threads, release-fast. Vision K-quant (Q3_K/Q4_K) projections are dequantized to F32 at load time and run through the shared SIMD dot kernel, which cut the vision tower from ~38s to ~12s on Apple Silicon.",
+  "measurements": [
+    {
+      "case": "text-only (single prompt, L2 embedding)",
+      "seconds": 0.89
+    },
+    {
+      "case": "image-only (768x512, gemma4v tower, 176 soft tokens)",
+      "seconds": 12.30
+    },
+    {
+      "case": "image + text (full multimodal embedding)",
+      "seconds": 13.54
+    }
+  ]
+}

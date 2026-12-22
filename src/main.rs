@@ -1130,6 +1130,31 @@ fn main() {
                     options.threads,
                 )
             }
+        } else if app::arch_of(source.as_ref()) == "gemma-embedding2" {
+            if video.is_some() || audio.is_some() {
+                Err("WorldSeek-Embedding-Mini accepts an image, not video or audio".into())
+            } else {
+                let mmproj_path = explicit_mmproj.unwrap_or_else(|| {
+                    eprintln!("WorldSeek image embedding requires --mmproj");
+                    std::process::exit(1);
+                });
+                rust_model_inference::format::ggufrs::open_model_source(
+                    mmproj_path,
+                    rust_model_inference::format::ggufrs::ComponentRole::Mmproj,
+                )
+                .map_err(|error| {
+                    format!("Failed to load mmproj {}: {error}", mmproj_path.display())
+                })
+                .and_then(|mmproj| {
+                    rust_model_inference::models::embeddinggemma2::compute_media_embedding_mmproj(
+                        source.clone(),
+                        Arc::from(mmproj),
+                        image,
+                        prompt,
+                        options.threads,
+                    )
+                })
+            }
         } else {
             app::run_omni_embedding(
                 source.as_ref(),
