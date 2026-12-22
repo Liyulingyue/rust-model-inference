@@ -4481,5 +4481,23 @@ Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TR
 | 44 个 Vulkan 测试（**串行**） | 失败集合与 main 基线**完全一致**（各 13 个既有失败）✓ |
 | 分块 Q4_K 的设备对 host | `batched_linear_device_review_tiled_weight_only_q4_k` 通过 ✓ |
 
-**还没做**：报告里的数字**要在有 Wan 权重的机器上重量**（F1 的后半段 + F3 的 `precise` 都会
-改漂移）⇒ 见 TODO-139。
+**在这台机器上重量了（NVIDIA 机器，aarch64）**：官方权重（ModelScope pinned revision
+`020b9e59…`，8 个文件的 size + SHA256 全部对上契约）⇒ 转换出的 **q8_0 与 q4_k 两个 GGUF
+与报告里记录的 bundle 逐字节一致**（size + SHA256）⇒ **量的是同一份权重**。参考用报告同款
+环境（torch 2.8.0+cpu / transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`）。
+
+| 检查（tiny：16×16、5 帧、4 步、seed 42） | q8_0 | q4_k |
+| --- | --- | --- |
+| 与同权参考的实现一致性（45 个检查点） | **45/45 过**，最大相对 RMSE **8.90e-6**，最小 cosine 0.999999999961 | **45/45 过**，最大相对 RMSE **7.71e-6**，最小 cosine 0.999999999970 |
+| 阈值 | 相对 RMSE ≤ 3e-3、cosine ≥ 0.9999 | 同左 |
+| 与报告里记录的数字（Apple M4 / MoltenVK） | 逐个检查点同量级（text.positive 3.7284e-06 → **3.7320e-06**；latent.3 4.9701e-06 → **4.7696e-06**） | 同量级（text.positive 3.6747e-06 → **3.6900e-06**） |
+| 设备路径对 CPU 路径 | 最大相对 RMSE **7.99e-6** ✓ | ✓ |
+| **改前 / 改后（那条边）** | **逐位相同**（44 个检查点、3 遍，RMSE 0.000e+00；MP4 的 SHA256 也相同） | 同左 |
+
+⇒ **F1 那条边在这台机器、这个画布上没有动数字**（读早了没发生）⇒ **报告里 q8_0 / q4_k 的
+数字不需要因为 F1 重量**。**真正让记录失效的是 F3**：`q4_k_tiled.json` 里记的
+`shader_sha256` 是 **28d8affc…**（分支尖的 .spv），标 `precise` 后是 **8268d16d…** ⇒
+**分块 Q4_K 那一档要重量**（含它的时间与 `mp4_rmse_over_255_vs_cpu`）⇒ 见 TODO-139。
+
+**还没做**：q4_k 分块那一档（96×64、9 帧）的重量 —— 那是唯一会启用分块 Q4_K kernel 的画布
+（288 个 token ≥ 16），这台机器当时被别的负载占着 ⇒ 见 TODO-139。

@@ -6326,18 +6326,25 @@ TODO-058、COMPLETED_NOTES §4.56 / **§4.65** / **§4.66**。
 
 ### TODO-139: Wan2.1 的报告数字要在**有权重的机器**上重量 —— 读回的那条边与 `precise` 都会改漂移
 
-**状态**（2026-12-22 审阅 `gouzil-bot:codex/wan21-t2v-1-3b` 时撞上）：分支的报告
-（`tools/oracle/wan21/`：54 次生成、CLI/HTTP 对齐、CPU/Vulkan 对齐、RMSE 表）是在
-**Apple M4 / MoltenVK** 上量的，而审阅发现的两处会改数字：
+**状态**（2026-12-22 审阅 `gouzil-bot:codex/wan21-t2v-1-3b` 时撞上；同日已在 NVIDIA 机器上
+重量过 q8_0 / q4_k 的 tiny 画布）：分支的报告（`tools/oracle/wan21/`：54 次生成、CLI/HTTP
+对齐、CPU/Vulkan 对齐、RMSE 表）是在 **Apple M4 / MoltenVK** 上量的，审阅发现的两处里
+**只有一处真的让记录失效**：
 
-1. **读回缺的那条边**：`record_group_matmul` 在函数内部提交、把输出区域返回给调用方去读
-   ⇒ `SHADER_WRITE → HOST_READ` 的边没有地方可插 ⇒ 读到的**可能是上次调用留在同一区域里
-   的旧值** ⇒ 分块投影组（1440/1448）与 RMSE 表**要重量**（见 COMPLETED_NOTES §4.67 的 F1）。
-2. **新 shader 的 `precise`**：补标之后编译器不许收缩/重结合 ⇒ 漂移会变（方向不定，
-   但**会变**）⇒ 阈值的余量要重新核。
+1. ~~**读回缺的那条边**~~ —— **已核，这条不改数字**（2026-12-22，NVIDIA 机器，官方权重
+   pinned revision，q8_0 与 q4_k 两个 GGUF 与报告里记录的 bundle **逐字节一致**）：
+   `record_group_matmul` 在函数内部提交、把输出区域返回给调用方去读 ⇒ 读到的**可能是上次
+   调用留在同一区域里的旧值** ⇒ 但**实测没有发生**：改前 / 改后各跑 3 遍，44 个检查点
+   **逐位相同**（RMSE 0.000e+00），MP4 的 SHA256 也相同 ⇒ **报告里的 q8_0 / q4_k 数字不
+   需要因为这条边重量**（与同权参考的实现一致性 45/45 过，最大相对 RMSE 8.90e-6 /
+   7.71e-6，阈值 3e-3）。
+2. **新 shader 的 `precise`** —— **这条确实让记录失效**：`tools/oracle/wan21/q4_k_tiled.json`
+   记的 `shader_sha256` 是分支尖的 .spv（**28d8affc…**），标 `precise` 后是
+   **8268d16d…** ⇒ **分块 Q4_K 那一档要重量**（96×64、9 帧、4/12 步：时间、
+   `mp4_rmse_over_255_vs_cpu`、以及与同权参考的一致性）。
 
-**本机没有 Wan 权重**（报告是在 Apple M4 上量的）⇒ **这条在本机做不了**：要一台有
-Wan2.1-T2V-1.3B 权重的机器（能跑 Vulkan 的机器 + 权重的拷贝）。
-
-**重量之后要做的事**：把新的 RMSE / cosine 写回 `tools/oracle/wan21/matrix.json` 与
-`reports/`，并按 §4.67 的表格核一遍门禁（相对 RMSE ≤ 0.003、cosine ≥ 0.9999）。
+**剩下要做的事**：在 96×64、9 帧的画布上重量 q4_k 的分块那一档，把新数字写回
+`tools/oracle/wan21/q4_k_tiled.json`（含新的 `shader_sha256`）⇒ 然后本条即可结案。
+**参考环境与权重都已就位**（NVIDIA 机器：官方权重 + 报告同款 torch 2.8.0+cpu /
+transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`），缺的只是**机器空闲**
+（那一档量的是时间）。
