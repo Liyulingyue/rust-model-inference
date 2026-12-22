@@ -14,6 +14,11 @@ pub fn validate_cli_options_with_sampling(
     options: &CliOptions,
     sampling: RankedSampling,
 ) -> Result<(), String> {
+    if options.video_solver.is_some() || options.video_shift.is_some() {
+        return Err(
+            "--video-solver and --video-shift require a supported text-to-video model".into(),
+        );
+    }
     if options.tts
         && options.edgeinstant_voice.is_some()
         && options

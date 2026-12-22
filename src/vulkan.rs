@@ -221,6 +221,13 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead, and this flag keeps that fact out
+    /// of the arenas.
+    tiled_q4_k_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -624,6 +631,7 @@ impl VulkanContext {
                             fence: resources.fence,
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            tiled_q4_k_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -1693,6 +1701,18 @@ impl VulkanContext {
         let pipelines = crate::vulkan::ops::build_operator_pipelines(self)?;
         *cached = Some(pipelines.clone());
         Ok(pipelines)
+    }
+
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn tiled_q4_k_compiled(&self) -> bool {
+        self.tiled_q4_k_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn set_tiled_q4_k_compiled(&self, compiled: bool) {
+        self.tiled_q4_k_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Force the host side cache of a mapped range out to the device.

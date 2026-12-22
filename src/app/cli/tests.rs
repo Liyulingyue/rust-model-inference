@@ -990,7 +990,7 @@ fn validate_cli_options_enforces_z_image_contract() {
 
 #[test]
 fn identified_ranked_text_runtime_owns_its_sampling_flags() {
-    let options = parse_cli_options(&args(&[
+    let mut options = parse_cli_options(&args(&[
         "rmi",
         "--model",
         "model.gguf",
@@ -1010,6 +1010,15 @@ fn identified_ranked_text_runtime_owns_its_sampling_flags() {
     assert!(z_image_cli_options_with_sampling(&options, capability)
         .unwrap()
         .is_none());
+    options.video_solver = Some("unipc".into());
+    assert!(validate_cli_options_with_sampling(&options, capability)
+        .unwrap_err()
+        .contains("require a supported text-to-video model"));
+    options.video_solver = None;
+    options.video_shift = Some(3.0);
+    assert!(validate_cli_options_with_sampling(&options, capability)
+        .unwrap_err()
+        .contains("require a supported text-to-video model"));
 }
 
 #[test]

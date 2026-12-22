@@ -32,6 +32,7 @@ shader_names=(
     trellis
     weight_only_matmul
     weight_only_matmul_extended
+    q4_k_weight_only_tiled
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a

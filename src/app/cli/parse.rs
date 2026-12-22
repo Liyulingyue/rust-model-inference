@@ -240,6 +240,16 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
                 i += 1;
             }
+            "--video-solver" => {
+                options.video_solver = Some(required_string_value(args, &mut i, "--video-solver")?);
+            }
+            "--video-shift" => {
+                options.video_shift = Some(
+                    required_string_value(args, &mut i, "--video-shift")?
+                        .parse()
+                        .map_err(|e| format!("invalid --video-shift: {e}"))?,
+                );
+            }
             "--video-frames" => {
                 let value = args.get(i + 1).ok_or("Missing value for --video-frames")?;
                 options.astronex_frames = Some(

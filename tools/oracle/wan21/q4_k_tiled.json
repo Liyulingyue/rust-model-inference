@@ -1,0 +1,551 @@
+{
+  "date": "2026-12-17",
+  "host": {
+    "cpu": "Apple M4",
+    "gpu": "Apple M4",
+    "ram_gib": 16,
+    "os": "macOS 27.2.1 (26B131), arm64",
+    "vulkan_loader": "1.4.363",
+    "icd": "MoltenVK 1.4.2"
+  },
+  "fixture": {
+    "prompt": "A red kite in the wind.",
+    "negative_prompt": "blur",
+    "width": 96,
+    "height": 64,
+    "frames": 9,
+    "fps": 16,
+    "steps": [4, 12],
+    "seed": 42,
+    "guidance": 5,
+    "shift": 5,
+    "solver": "unipc",
+    "format": "Q4_K",
+    "threads": 8,
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "noise_sha256": "165746c3e99aba2cbb946184e5ee4efdffc0be22323bc61218ef9d8dcdbfa29a"
+  },
+  "base": "054428ea86454b0289e33552fe0b600170acf3d8",
+  "build": "cargo build --locked --release --features vulkan --bin rust-model-inference",
+  "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+  "shader_sha256_note": "The kernel in the tree carries the `precise` markings, so its SPIR-V hashes to 8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c. The timings under `measurements` were taken with the kernel before those markings (28d8affc99451d6045288392c994dae340a676dc545bc27857a7d535d2333792); the correctness under `remeasured` was taken with this one. The markings keep the arithmetic from being contracted or reassociated, so the kernel may be slower than the one the timings describe.",
+  "timing": "CLI wall seconds including startup, loading, generation and encoding. The four-step series traces one warmup separately per backend and rotates the order in three timed rounds. The twelve-step series uses one additional pair.",
+  "four_step_trace": "Time from first DiT patch projection to last output projection. Step boundaries use patch projections. Projection groups [out,in] include host copies and waits. VAE ends at the ffmpeg banner. Device counters are cumulative up to the last DiT projection.",
+  "measurements": {
+    "before": {
+      "binary_sha256": "95100c90eeeac95ae1e961a50a1677693f2cc3fbff3a5dbd907c1d3d9eba503c",
+      "steps_4": {
+        "cpu": {
+          "seconds": [111.87925, 112.42405, 111.17713],
+          "median_s": 111.87925,
+          "mp4_rmse_over_255_vs_cpu": 0.0,
+          "trace": {
+            "denoising_s": 18.541481,
+            "steps_s": [4.851753, 4.560589, 4.544376, 4.584763],
+            "vae_s": 91.811951,
+            "submissions": 0,
+            "tiled_q4_k": 0,
+            "device_linear": 0,
+            "device_attention": 0,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 11.879,
+              "1536x1536": 3.975,
+              "8960x1536": 21.059,
+              "1536x8960": 21.4329
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 15.911
+          }
+        },
+        "vulkan": {
+          "seconds": [136.69795, 137.19581, 137.16331],
+          "median_s": 137.16331,
+          "mp4_rmse_over_255_vs_cpu": 0.016856438,
+          "trace": {
+            "denoising_s": 60.592127,
+            "steps_s": [15.239258, 15.121432, 15.123738, 15.107698],
+            "vae_s": 71.569204,
+            "submissions": 2345,
+            "tiled_q4_k": 0,
+            "device_linear": 1864,
+            "device_attention": 480,
+            "conv_checks": 230,
+            "ms_per_group": {
+              "1536x1536 QKV": 42.5778,
+              "1536x1536": 14.3187,
+              "8960x1536": 82.4138,
+              "1536x8960": 75.4297
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 58.4106
+          }
+        },
+        "auto": {
+          "seconds": [71.65908, 71.79106, 71.67815],
+          "median_s": 71.67815,
+          "mp4_rmse_over_255_vs_cpu": 0.016856438,
+          "trace": {
+            "denoising_s": 60.645066,
+            "steps_s": [15.231819, 15.135036, 15.134154, 15.144056],
+            "vae_s": 5.435167,
+            "submissions": 2141,
+            "tiled_q4_k": 0,
+            "device_linear": 1660,
+            "device_attention": 480,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 42.6572,
+              "1536x1536": 14.3446,
+              "8960x1536": 82.3995,
+              "1536x8960": 75.427
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 58.4442
+          }
+        }
+      },
+      "steps_12": {
+        "cpu": {
+          "seconds": [149.74118],
+          "median_s": 149.74118,
+          "mp4_rmse_over_255_vs_cpu": 0.0
+        },
+        "auto": {
+          "seconds": [192.55566],
+          "median_s": 192.55566,
+          "mp4_rmse_over_255_vs_cpu": 0.023282327
+        }
+      }
+    },
+    "after": {
+      "binary_sha256": "4c74ad5f52247725dc541193c6b19b9dd1e01947da4046fbe8a9b14a643040ed",
+      "steps_4": {
+        "cpu": {
+          "seconds": [134.32069, 129.50448, 133.65309],
+          "median_s": 133.65309,
+          "mp4_rmse_over_255_vs_cpu": 0.0,
+          "trace": {
+            "denoising_s": 19.238557,
+            "steps_s": [4.756119, 4.847171, 4.83289, 4.802377],
+            "vae_s": 113.637966,
+            "submissions": 0,
+            "tiled_q4_k": 0,
+            "device_linear": 0,
+            "device_attention": 0,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 11.6957,
+              "1536x1536": 3.9276,
+              "8960x1536": 21.8772,
+              "1536x8960": 22.576
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 16.3036
+          }
+        },
+        "vulkan": {
+          "seconds": [109.34517, 108.93158, 109.04304],
+          "median_s": 109.04304,
+          "mp4_rmse_over_255_vs_cpu": 0.016538737,
+          "trace": {
+            "denoising_s": 6.717781,
+            "steps_s": [1.800173, 1.658098, 1.602747, 1.656763],
+            "vae_s": 94.876254,
+            "submissions": 2345,
+            "tiled_q4_k": 1448,
+            "device_linear": 1864,
+            "device_attention": 480,
+            "conv_checks": 230,
+            "ms_per_group": {
+              "1536x1536 QKV": 3.1755,
+              "1536x1536": 1.649,
+              "8960x1536": 3.3553,
+              "1536x8960": 4.1995
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 3.7625
+          },
+          "mp4_rmse_over_255_vs_before": 0.017145466
+        },
+        "auto": {
+          "seconds": [18.76987, 18.62222, 18.6504],
+          "median_s": 18.6504,
+          "mp4_rmse_over_255_vs_cpu": 0.014814599,
+          "trace": {
+            "denoising_s": 8.060159,
+            "steps_s": [3.168068, 1.632401, 1.641431, 1.618259],
+            "vae_s": 5.028742,
+            "submissions": 2141,
+            "tiled_q4_k": 1440,
+            "device_linear": 1660,
+            "device_attention": 480,
+            "conv_checks": 0,
+            "ms_per_group": {
+              "1536x1536 QKV": 4.1514,
+              "1536x1536": 2.1018,
+              "8960x1536": 5.1296,
+              "1536x8960": 6.0162
+            },
+            "group_counts": {
+              "1536x1536 QKV": 240,
+              "1536x1536": 720,
+              "8960x1536": 240,
+              "1536x8960": 240
+            },
+            "projection_seconds": 5.1846
+          },
+          "mp4_rmse_over_255_vs_before": 0.016660224
+        }
+      },
+      "steps_12": {
+        "cpu": {
+          "seconds": [167.4863],
+          "median_s": 167.4863,
+          "mp4_rmse_over_255_vs_cpu": 0.0
+        },
+        "auto": {
+          "seconds": [31.67561],
+          "median_s": 31.67561,
+          "mp4_rmse_over_255_vs_cpu": 0.023011014,
+          "mp4_rmse_over_255_vs_before": 0.016030827
+        }
+      }
+    }
+  },
+  "validation": {
+    "4/auto/cli": {
+      "count": 45,
+      "max_relative_rmse": 0.00018887091631924165,
+      "last_latent_relative_rmse": 0.0001423293907307167,
+      "min_cosine": 0.9999999821653868,
+      "decoded_rmse_over_2": 4.906514857524596e-05,
+      "mp4_rmse_over_255": 0.0168214619246616,
+      "tiled_q4_k": 1440,
+      "mp4_sha256": "5266db4c06b642ca9a2383ea8a1f0e3af3eb61909a33c973091e681b0776b7ca",
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 960,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 240
+      }
+    },
+    "4/auto/cli-baseline": {
+      "count": 45,
+      "max_relative_rmse": 0.00014255836937562645,
+      "last_latent_relative_rmse": 0.00010769146733400625,
+      "min_cosine": 0.9999999898424856,
+      "decoded_rmse_over_2": 5.1095719295818035e-05,
+      "mp4_rmse_over_255": 0.016486893579570196,
+      "tiled_q4_k": 0
+    },
+    "4/auto/http": {
+      "count": 45,
+      "max_relative_rmse": 0.00018887091631924165,
+      "last_latent_relative_rmse": 0.0001423293907307167,
+      "min_cosine": 0.9999999821653868,
+      "decoded_rmse_over_2": 4.906514857524596e-05,
+      "mp4_rmse_over_255": 0.0168214619246616,
+      "tiled_q4_k": 1440,
+      "mp4_sha256": "5266db4c06b642ca9a2383ea8a1f0e3af3eb61909a33c973091e681b0776b7ca",
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 960,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 240
+      }
+    },
+    "4/vulkan/cli": {
+      "count": 45,
+      "max_relative_rmse": 0.0002084969358776911,
+      "last_latent_relative_rmse": 0.00015668359555063465,
+      "min_cosine": 0.9999999782646233,
+      "decoded_rmse_over_2": 5.586435788172439e-05,
+      "mp4_rmse_over_255": 0.01654671747685276,
+      "tiled_q4_k": 1448,
+      "mp4_sha256": "8d87eb89bff593b4ab480e33d91db8a84312972ce3b5186a3b1dd28965dad50a",
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 960,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[1, 1, 5]": 8
+      }
+    },
+    "4/vulkan/http": {
+      "count": 45,
+      "max_relative_rmse": 0.0002084969358776911,
+      "last_latent_relative_rmse": 0.00015668359555063465,
+      "min_cosine": 0.9999999782646233,
+      "decoded_rmse_over_2": 5.586435788172439e-05,
+      "mp4_rmse_over_255": 0.01654671747685276,
+      "tiled_q4_k": 1448,
+      "mp4_sha256": "8d87eb89bff593b4ab480e33d91db8a84312972ce3b5186a3b1dd28965dad50a",
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 960,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[1, 1, 5]": 8
+      }
+    },
+    "12/auto/cli": {
+      "count": 117,
+      "max_relative_rmse": 0.00018344900213853343,
+      "last_latent_relative_rmse": 0.00010463405383156213,
+      "min_cosine": 0.9999999832435714,
+      "decoded_rmse_over_2": 5.061997804137606e-05,
+      "mp4_rmse_over_255": 0.015862898206431157,
+      "tiled_q4_k": 4320,
+      "mp4_sha256": "2144882009bb05cd1da078b0f6018cce0dfa20e3843de3b2dc5950f087219568",
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 720,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 2880,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 720
+      }
+    },
+    "12/auto/http": {
+      "count": 117,
+      "max_relative_rmse": 0.00018344900213853343,
+      "last_latent_relative_rmse": 0.00010463405383156213,
+      "min_cosine": 0.9999999832435714,
+      "decoded_rmse_over_2": 5.061997804137606e-05,
+      "mp4_rmse_over_255": 0.015862898206431157,
+      "tiled_q4_k": 4320,
+      "mp4_sha256": "2144882009bb05cd1da078b0f6018cce0dfa20e3843de3b2dc5950f087219568",
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 720,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 2880,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 720
+      }
+    }
+  },
+  "auto_vs_strict_vulkan_4_steps": {
+    "rgb_shape": [
+      9,
+      64,
+      96,
+      3
+    ],
+    "fps": 16.0,
+    "per_frame_rgb_sum_squared_difference": [
+      18996,
+      421565,
+      221022,
+      224344,
+      47680,
+      205780,
+      421764,
+      711667,
+      605253
+    ],
+    "rgb_channel_values": 165888,
+    "rmse_over_255": 0.016334396210298516
+  },
+  "tiny_4_steps_auto": {
+    "scope": "16x16, 5 frames. Compared pre-optimization and tiled-build runs.",
+    "tensor_files_before": {
+      "wan21.decoded": "384cbbd7c6848c18caf54582ecf75e347765c27f3d87d94defe1523e6f6ac3b5",
+      "wan21.dit_s0_t999_cond_block0": "664f2dee802b640eacc2c1e53533617af370cb31b73877f7f6b2f99cb9c999ab",
+      "wan21.dit_s0_t999_cond_block29": "c3f8208870166fe10215fe21a6c4ac3bb1f57f8d532f85adb6b46c5ea36b51f0",
+      "wan21.dit_s0_t999_cond_flow": "e31f5d275478bca1e6ca35ccbebd3f352a512aa35b07a8b73a8b8cf5949a3e00",
+      "wan21.dit_s0_t999_patch": "4c99f23ece9eaca23dac6ffa1a1f5a22437db56360c84265cad4a9ec7a982d7d",
+      "wan21.dit_s0_t999_uncond_block0": "f3037c412bd988027198440af471609d868abe2ccc38cde68dbb085fc0c5bc7c",
+      "wan21.dit_s0_t999_uncond_block29": "de60bd038414718732f6fae9ce1cd1605eeb436c309e0eec116112c47f26f369",
+      "wan21.dit_s0_t999_uncond_flow": "ddb33292501637d41c322b7bc74cc4ce5addfa6f59632334c9a22629962fe77f",
+      "wan21.dit_s1_t937_cond_block0": "7c4a63fa8755c1dc81e5beb14d318d80167e2817b82d852791792a1d2e3ad26b",
+      "wan21.dit_s1_t937_cond_block29": "44fb3a150ebbd43bcfa925190deb91bc17804f0b3e45bb8877f679eea7c450d0",
+      "wan21.dit_s1_t937_cond_flow": "6e58b688c8d21c7cb77bc97146b116ee03d3ba3b431b21918d80d332da6cc75a",
+      "wan21.dit_s1_t937_patch": "b4f711478af9babb0d4481516d1fd5c7f5b66ff2bea2da0f96210535763903ea",
+      "wan21.dit_s1_t937_uncond_block0": "4b179ff257638b15eae9f818ba3e160719f0e3c281dca68b1cacd683973454df",
+      "wan21.dit_s1_t937_uncond_block29": "b926b4ce3c04b572d9ced02ff7b4084ac0deff41bfd9aa5290e90719ed2f8054",
+      "wan21.dit_s1_t937_uncond_flow": "19ce03da9314f272fc27b7959e76cd755bf4f947d9e5419a479f6c70a58c4225",
+      "wan21.dit_s2_t833_cond_block0": "e38ed56a9e7fa3a7b172a9f42385dbda9583893ba57b222e7a1391f047d78126",
+      "wan21.dit_s2_t833_cond_block29": "e626b8bd749f93b4063765d8c3d04406eaed15401b4e64eb6fc0c02cfce1ede5",
+      "wan21.dit_s2_t833_cond_flow": "974fc50956d2c68a9c07293044c8b8c0266268ad113a2db755d35481401bb00e",
+      "wan21.dit_s2_t833_patch": "31bbdca4190604d04a46b9594295d39e9a0b0cbc7d5774b127f46e44e08bc659",
+      "wan21.dit_s2_t833_uncond_block0": "076b9ed54d5b88ebb093edd7f1950c7d7c8f6d57ae46ca5e595eb374a39d77e9",
+      "wan21.dit_s2_t833_uncond_block29": "d9da20b8fc4089ce40000de4d9189c98487ba60e3787be244e0b2dfa93b9128a",
+      "wan21.dit_s2_t833_uncond_flow": "ac46b2218368a56a60c0a172fbb68faa5038ec2b5bcf0b608de5d1644eec6441",
+      "wan21.dit_s3_t624_cond_block0": "6894273ad1cd4d70c408695774fa2eb712b8f139ee83d082c036be48ef24eaf8",
+      "wan21.dit_s3_t624_cond_block29": "a93e834c6b17803691f435f8993a14a18f86856d3a1c42b3137bbf4dd28901d2",
+      "wan21.dit_s3_t624_cond_flow": "988efabd0b292a507a962efef34259729c5d27a2c91f5735270a9051cfee3725",
+      "wan21.dit_s3_t624_patch": "de3c29187c27bd080469f3dadb5f40a9d279650f54568e80a127f91f42a343a0",
+      "wan21.dit_s3_t624_uncond_block0": "d7e2f45695581f4d19fb0362e871f95c3514fc05a4d399da5f4eb6fe0afd9348",
+      "wan21.dit_s3_t624_uncond_block29": "e0b283b616fb38e86d326d5ff336ee39785ea03270555671c23e038254218cb2",
+      "wan21.dit_s3_t624_uncond_flow": "cb65e99e24cc127112af45dc83b61fd1e75f4ed09757bfb4540647295d55838b",
+      "wan21.flow.0": "a15914a5e9a0320106afa698c1c3861ca3c59fb9219ae91133c18a0727e9fedc",
+      "wan21.flow.1": "7250b2108b8ac8ea97c6e901fc228cca9b986b9478ebe7985dbecfe937aa0c37",
+      "wan21.flow.2": "874ba5f024490ee5d2f5076dc5f03f45ed17ea216389147ee8862d095a7c9f1d",
+      "wan21.flow.3": "ac880eb6f1bbe66619128c475e395abdf4ee974cf774ddc2fde8ebe57ffe74fd",
+      "wan21.latent.0": "b3f49e70c019ec8731fa1bb1d1ee03f98140ee10a16a8badb3c712010b0569d7",
+      "wan21.latent.1": "231974c59720422532a2d60ec5062a9c382fe974a2b9d721053c48a1383b938c",
+      "wan21.latent.2": "d71c0e776218f0b406adbf63e7b70fc97e13b7412674e760aa4b349f0b5ba1fd",
+      "wan21.latent.3": "f6132da3766e485bf1e2cc5f4097fcb6f6095eb4a38654a7cd5685a21ef9ca85",
+      "wan21.noise": "8bd5d2141410b301bbd1e716801de1e2d4b0feaf61bf25b3a4e80b9e2d65ffb3",
+      "wan21.sigmas": "f5313586e98fe893ab2fcd048736856ddb09f5c221ad40ea0ff05820253d38fc",
+      "wan21.text.negative": "5b45c1e5e33265bc8ed9b9b0f106efc71401ba989f6cacc31f5037ba9a5e948e",
+      "wan21.text.positive": "8f49edfbac05df49a5f3c80f2a64d8bef36f1d70ade85f8b190b5c7deaccbc7b"
+    },
+    "tensor_files_after": {
+      "wan21.decoded": "384cbbd7c6848c18caf54582ecf75e347765c27f3d87d94defe1523e6f6ac3b5",
+      "wan21.dit_s0_t999_cond_block0": "664f2dee802b640eacc2c1e53533617af370cb31b73877f7f6b2f99cb9c999ab",
+      "wan21.dit_s0_t999_cond_block29": "c3f8208870166fe10215fe21a6c4ac3bb1f57f8d532f85adb6b46c5ea36b51f0",
+      "wan21.dit_s0_t999_cond_flow": "e31f5d275478bca1e6ca35ccbebd3f352a512aa35b07a8b73a8b8cf5949a3e00",
+      "wan21.dit_s0_t999_patch": "4c99f23ece9eaca23dac6ffa1a1f5a22437db56360c84265cad4a9ec7a982d7d",
+      "wan21.dit_s0_t999_uncond_block0": "f3037c412bd988027198440af471609d868abe2ccc38cde68dbb085fc0c5bc7c",
+      "wan21.dit_s0_t999_uncond_block29": "de60bd038414718732f6fae9ce1cd1605eeb436c309e0eec116112c47f26f369",
+      "wan21.dit_s0_t999_uncond_flow": "ddb33292501637d41c322b7bc74cc4ce5addfa6f59632334c9a22629962fe77f",
+      "wan21.dit_s1_t937_cond_block0": "7c4a63fa8755c1dc81e5beb14d318d80167e2817b82d852791792a1d2e3ad26b",
+      "wan21.dit_s1_t937_cond_block29": "44fb3a150ebbd43bcfa925190deb91bc17804f0b3e45bb8877f679eea7c450d0",
+      "wan21.dit_s1_t937_cond_flow": "6e58b688c8d21c7cb77bc97146b116ee03d3ba3b431b21918d80d332da6cc75a",
+      "wan21.dit_s1_t937_patch": "b4f711478af9babb0d4481516d1fd5c7f5b66ff2bea2da0f96210535763903ea",
+      "wan21.dit_s1_t937_uncond_block0": "4b179ff257638b15eae9f818ba3e160719f0e3c281dca68b1cacd683973454df",
+      "wan21.dit_s1_t937_uncond_block29": "b926b4ce3c04b572d9ced02ff7b4084ac0deff41bfd9aa5290e90719ed2f8054",
+      "wan21.dit_s1_t937_uncond_flow": "19ce03da9314f272fc27b7959e76cd755bf4f947d9e5419a479f6c70a58c4225",
+      "wan21.dit_s2_t833_cond_block0": "e38ed56a9e7fa3a7b172a9f42385dbda9583893ba57b222e7a1391f047d78126",
+      "wan21.dit_s2_t833_cond_block29": "e626b8bd749f93b4063765d8c3d04406eaed15401b4e64eb6fc0c02cfce1ede5",
+      "wan21.dit_s2_t833_cond_flow": "974fc50956d2c68a9c07293044c8b8c0266268ad113a2db755d35481401bb00e",
+      "wan21.dit_s2_t833_patch": "31bbdca4190604d04a46b9594295d39e9a0b0cbc7d5774b127f46e44e08bc659",
+      "wan21.dit_s2_t833_uncond_block0": "076b9ed54d5b88ebb093edd7f1950c7d7c8f6d57ae46ca5e595eb374a39d77e9",
+      "wan21.dit_s2_t833_uncond_block29": "d9da20b8fc4089ce40000de4d9189c98487ba60e3787be244e0b2dfa93b9128a",
+      "wan21.dit_s2_t833_uncond_flow": "ac46b2218368a56a60c0a172fbb68faa5038ec2b5bcf0b608de5d1644eec6441",
+      "wan21.dit_s3_t624_cond_block0": "6894273ad1cd4d70c408695774fa2eb712b8f139ee83d082c036be48ef24eaf8",
+      "wan21.dit_s3_t624_cond_block29": "a93e834c6b17803691f435f8993a14a18f86856d3a1c42b3137bbf4dd28901d2",
+      "wan21.dit_s3_t624_cond_flow": "988efabd0b292a507a962efef34259729c5d27a2c91f5735270a9051cfee3725",
+      "wan21.dit_s3_t624_patch": "de3c29187c27bd080469f3dadb5f40a9d279650f54568e80a127f91f42a343a0",
+      "wan21.dit_s3_t624_uncond_block0": "d7e2f45695581f4d19fb0362e871f95c3514fc05a4d399da5f4eb6fe0afd9348",
+      "wan21.dit_s3_t624_uncond_block29": "e0b283b616fb38e86d326d5ff336ee39785ea03270555671c23e038254218cb2",
+      "wan21.dit_s3_t624_uncond_flow": "cb65e99e24cc127112af45dc83b61fd1e75f4ed09757bfb4540647295d55838b",
+      "wan21.flow.0": "a15914a5e9a0320106afa698c1c3861ca3c59fb9219ae91133c18a0727e9fedc",
+      "wan21.flow.1": "7250b2108b8ac8ea97c6e901fc228cca9b986b9478ebe7985dbecfe937aa0c37",
+      "wan21.flow.2": "874ba5f024490ee5d2f5076dc5f03f45ed17ea216389147ee8862d095a7c9f1d",
+      "wan21.flow.3": "ac880eb6f1bbe66619128c475e395abdf4ee974cf774ddc2fde8ebe57ffe74fd",
+      "wan21.latent.0": "b3f49e70c019ec8731fa1bb1d1ee03f98140ee10a16a8badb3c712010b0569d7",
+      "wan21.latent.1": "231974c59720422532a2d60ec5062a9c382fe974a2b9d721053c48a1383b938c",
+      "wan21.latent.2": "d71c0e776218f0b406adbf63e7b70fc97e13b7412674e760aa4b349f0b5ba1fd",
+      "wan21.latent.3": "f6132da3766e485bf1e2cc5f4097fcb6f6095eb4a38654a7cd5685a21ef9ca85",
+      "wan21.noise": "8bd5d2141410b301bbd1e716801de1e2d4b0feaf61bf25b3a4e80b9e2d65ffb3",
+      "wan21.sigmas": "f5313586e98fe893ab2fcd048736856ddb09f5c221ad40ea0ff05820253d38fc",
+      "wan21.text.negative": "5b45c1e5e33265bc8ed9b9b0f106efc71401ba989f6cacc31f5037ba9a5e948e",
+      "wan21.text.positive": "8f49edfbac05df49a5f3c80f2a64d8bef36f1d70ade85f8b190b5c7deaccbc7b"
+    },
+    "mp4_sha256_before": "aeedd2a4fce89c46982539de29af4f002cdc0aed3e8178bb0bef4c4ced0748c5",
+    "mp4_sha256_after": "aeedd2a4fce89c46982539de29af4f002cdc0aed3e8178bb0bef4c4ced0748c5",
+    "other_checks": [
+      "decoded_mp4",
+      "wan21.timesteps",
+      "wan21.token_ids.negative",
+      "wan21.token_ids.positive"
+    ],
+    "check_count": 45,
+    "tensor_file_count": 41,
+    "tiled_q4_k": 0
+  },
+  "text_cache_scope": {
+    "backend": "auto",
+    "entry": "cli",
+    "steps": 1,
+    "width": 16,
+    "height": 16,
+    "frames": 5,
+    "seed": 42,
+    "prompt": "A red kite in a blue sky, moving over a calm lake in the wind. A red kite in a blue sky, moving over a calm lake in the wind. A red kite in a blue sky, moving over a calm lake in the wind. ",
+    "negative_prompt": "blur, noise, pixelated trees, rapid movement of camera and dark clouds. blur, noise, pixelated trees, rapid movement of camera and dark clouds. blur, noise, pixelated trees, rapid movement of camera and dark clouds. ",
+    "positive_negative_tokens": [
+      55,
+      55
+    ],
+    "patch_tokens": 2,
+    "vulkan_linear_groups_by_rows": {
+      "55": 336,
+      "56": 64
+    },
+    "vulkan_dit_attention": 120,
+    "tiled_q4_k": 0
+  },
+  "control_before_auto_4_steps_seconds": 98.11344,
+  "same_release_auto_4_steps_trace": {
+    "RUST_GPU_TILED=0": {
+      "denoising_s": 87.620489,
+      "steps_s": [21.553653, 21.149572, 21.884315, 23.03295],
+      "projection_seconds": 83.9091,
+      "tiled_q4_k": 0,
+      "rgb_sha256": "809ac92ce962a1f5b66d70a7175366cbf987f645edda0f47b2f5240e49eb9971"
+    },
+    "RUST_GPU_TILED=1": {
+      "denoising_s": 10.348752,
+      "steps_s": [4.523694, 1.966804, 1.928971, 1.929283],
+      "projection_seconds": 6.5654,
+      "tiled_q4_k": 1440,
+      "rgb_sha256": "1290dc9082dbc3cf670c211e0247201ce043532509d4d966bcd46d878dcef0cf"
+    },
+    "identical_counters_at_last_projection": {
+      "submissions": 2141,
+      "static_uploads": 410,
+      "static_upload_bytes": 3308422208,
+      "host_write_bytes": 3117293604,
+      "host_read_bytes": 1617887360,
+      "transfer_submissions": 0,
+      "live_allocation_bytes": 757853968,
+      "peak_allocation_bytes": 757853968
+    }
+  },
+  "remeasured": {
+    "date": "2026-12-22",
+    "why": "The `precise` markings changed the kernel, so the hash this record names no longer identifies the shader in the tree. The correctness was re-measured on another device; the timings were not, because they need an idle machine.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently (torch 2.8.0+cpu, transformers 4.53.3, diffusers 0.35.2, official code 9737cba9c1c3c4d04b33fcad41c111989865d315)",
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "noise_sha256": "165746c3e99aba2cbb946184e5ee4efdffc0be22323bc61218ef9d8dcdbfa29a",
+    "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+    "4/vulkan/cli": {
+      "count": 45,
+      "passed": 45,
+      "max_relative_rmse": 0.00021568949730206587,
+      "min_cosine": 0.9999999767411821,
+      "decoded_rmse_over_2": 0.00006834047479063477,
+      "decoded_mp4_normalized_rmse": 0.017797265494267182,
+      "mp4_rmse_over_255_vs_cpu": 0.015582804,
+      "tiled_q4_k": 1448,
+      "trace_grid_counts": {
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 5]": 960,
+        "compute shader=q4_k_weight_only_tiled grid=[24, 1, 15]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[140, 1, 5]": 240,
+        "compute shader=q4_k_weight_only_tiled grid=[1, 1, 5]": 8
+      }
+    },
+    "notes": [
+      "The tiled dispatch count and the grid distribution are the ones the Apple M4 run recorded: 1448 dispatches, same four grids.",
+      "The read-back edge for the grouped projection changes nothing here: before and after it the video is byte for byte the same.",
+      "The timings under `measurements` are still the Apple M4 ones and still describe the kernel before the `precise` markings."
+    ]
+  },
+  "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
+}
