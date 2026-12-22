@@ -106,7 +106,8 @@ fn write_body(dir: &Path, prompt_bytes: usize, envelope: Body) -> PathBuf {
     let mut write_prompt = |file: &mut std::fs::File| {
         while written < prompt_bytes {
             let take = text.len().min(prompt_bytes - written);
-            file.write_all(&text.as_bytes()[..take]).expect("write body");
+            file.write_all(&text.as_bytes()[..take])
+                .expect("write body");
             written += take;
         }
     };
@@ -212,7 +213,8 @@ fn body_over_two_mib_reaches_the_model_side_check() {
         // 413 would mean a byte ceiling rejected the body before the model
         // saw it; the policy limit is the context, and it answers 400.
         assert_eq!(
-            code, 400,
+            code,
+            400,
             "{}: expected the model's own 400, not a body-limit rejection: {text}",
             envelope.path()
         );
