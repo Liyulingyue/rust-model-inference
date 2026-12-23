@@ -88,6 +88,10 @@ pub(super) struct Request {
     /// The flow sampler: `euler`, `ab3` or `midpoint`.
     #[serde(default)]
     pub(super) sampler: Option<String>,
+    /// Whether the song is rendered window by window.  The default is the
+    /// upstream's streaming recipe.
+    #[serde(default)]
+    pub(super) streaming: Option<bool>,
     /// `wav` (the default) or `pcm`.
     #[serde(default)]
     pub(super) response_format: Option<String>,
@@ -140,6 +144,7 @@ pub(super) async fn render(State(state): State<AppState>, Json(req): Json<Reques
         seed: req.seed.unwrap_or(backend.defaults.seed),
         steps: req.steps.unwrap_or(backend.defaults.steps),
         sampler,
+        streaming: req.streaming.unwrap_or(true),
         ..SongRequest::new(
             req.caption.clone(),
             req.lyrics.clone(),

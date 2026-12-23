@@ -375,6 +375,137 @@ get wrong:
   upstream's `py3langid` classifier, which the engine does not ship -- it
   reports the gap instead of guessing a language.
 
+## Phase 5 — the streaming recipe
+
+| gate | status |
+| --- | --- |
+| the window schedule is the upstream's | ✅ `src/models/ace_music/timeline.rs` — the windows, the 256-frame overlap, the 16-frame redo and the published boundary, unit-tested against the upstream's `src/tests/test_timeline.py` |
+| the blend is the upstream's, bit for bit | ✅ [timeline_crosscheck.py](timeline_crosscheck.py) — the upstream's `Timeline` and the engine's transcription side by side over twelve song lengths: **0.0** difference in the published audio and in the agreed latents, every time |
+| the streamed pipeline matches the upstream | ✅ the waveform agrees to **5.9 × 10⁻⁵** and the latents to **4.5 × 10⁻⁵** (eight frames, 15 360 stereo samples) |
+| the **two-window** case matches the upstream | ✅ the latents agree to **8.0 × 10⁻⁵** (300 frames, two windows) — the second window's locked rows, the redo blend and the silence source all land on the upstream's |
+| the song route renders window by window | ✅ the CLI's `--song` and the HTTP route use the upstream's default recipe; `--no-streaming` (and the request's `"streaming": false`) ask for the whole-song one instead |
+
+### The streaming recipe (2026-12-22)
+
+The upstream's default is **not** the whole-song pass: the song is cut into
+windows of 768 frames with a 256-frame overlap, every window is denoised on
+its own, and the windows' audio is blended where they overlap so the
+published sound never moves. `acemusic/timeline.py` is the schedule and
+`acemusic/backend/pytorch/dit.py` is the windowed denoising.
+
+```sh
+python tools/oracle/ace_music/reference_pipeline.py \
+  --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json \
+  --streaming --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json \
+RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin \
+RMI_ACE_PIPELINE_STREAMING=1 \
+  cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_dit.py --reference /tmp/waveform.bin --engine /tmp/engine_waveform.bin
+```
+
+| piece | result |
+| --- | --- |
+| the audio latents (8 frames × 128) | the largest difference **4.5 × 10⁻⁵** |
+| the waveform (8 frames, 15 360 stereo samples) | the largest difference **5.9 × 10⁻⁵** |
+
+### The two-window case (2026-12-23)
+
+The eight-frame case above is a **single** window, so it never touches the
+overlap: the second window is where the recipe's rules live. The song
+[song_case_stream.json](song_case_stream.json) is 300 frames, which the
+upstream's schedule cuts into two windows (0..256 and 256..300, with a
+256-frame overlap and a 16-frame redo).
+
+The upstream's audio and its DiT are separate workers, so the engine has the
+same split: `denoise_streaming` does both, `denoise_streaming_latents` does
+the DiT half alone. The latents are what the streaming recipe *decides* —
+the windows, the locked rows, the redo and the overlap's reference — and the
+decoder's convolution is a scalar loop, so a long song's **audio** takes
+hours on the CPU while its **latents** take seconds.
+
+```sh
+python tools/oracle/ace_music/reference_pipeline.py \
+  --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case_stream.json \
+  --streaming --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case_stream.json \
+RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin \
+RMI_ACE_PIPELINE_STREAMING=1 RMI_ACE_PIPELINE_LATENTS_ONLY=1 \
+  cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+```
+
+| piece | result |
+| --- | --- |
+| the audio latents (300 frames × 128) | the largest difference **8.0 × 10⁻⁵**, the mean **7.2 × 10⁻⁶** |
+
+Broken down by where the difference sits:
+
+| region | what it is | the largest difference |
+| --- | --- | --- |
+| the locked rows (0..240) | window 1's latents, carried into window 2 | 4.7 × 10⁻⁵ |
+| the redo rows (240..256) | the `torch.lerp` blend of the reference and the window | 4.7 × 10⁻⁵ |
+| the new rows (256..300) | the frames only the second window denoises | 8.0 × 10⁻⁵ |
+
+Every region is at the same order as the whole-song gate (1.4 × 10⁻⁴), and
+the overlap region is *not* worse than the rest — which is the point: the
+rules that only the second window exercises are the upstream's.
+
+The **audio** of this case was not measured end to end: the decoder's
+convolution is a scalar loop, and the 556 frames of this song took the
+engine eight hours before the OS killed it. The audio half of the recipe —
+the cross-fade and the published boundary — is covered instead by
+[timeline_crosscheck.py](timeline_crosscheck.py), which agrees with the
+upstream **bit for bit**.
+
+Three things about the recipe are easy to get wrong, and each of them shows
+up as a mismatch in the overlap region only:
+
+* **The window's clean latents are the silence table from its first row.**
+  The upstream repeats the table (`self.silence.repeat(...)[:padded]`) for
+  every window, so the second window's source is *not* the silence table
+  shifted by the window's start.
+* **The redo is a blend, not a copy.** The upstream's `torch.lerp` mixes the
+  reference's rows into the window's last 16 overlapping rows with the
+  weights `linspace(0, 1, 16)`, so the first of them is the reference and
+  the last is the window's own value.
+* **The published boundary moves by the context, not by the hop.** The
+  upstream publishes `end - CONTEXT` frames of a window that is not the
+  last one, and keeps the rest as the *pending* audio; the next window's
+  audio is cross-faded into it over the overlap.
+
+### The timeline's own gate (2026-12-22)
+
+The end-to-end gate above costs hours on the CPU (the decoder's convolution
+is a scalar loop), so the timeline itself gets a gate of its own that runs in
+a second: [timeline_crosscheck.py](timeline_crosscheck.py) writes a second,
+independent transcription of the upstream's `Timeline` in numpy and drives
+it and the engine's transcription with the same windows and the same audio.
+
+```sh
+python tools/oracle/ace_music/timeline_crosscheck.py
+```
+
+| song | published samples | the audio | the latents |
+| --- | --- | --- | --- |
+| 1 frame | 1 920 | **0.0** | **0.0** |
+| 199 frames | 382 080 | **0.0** | **0.0** |
+| 256 frames | 491 520 | **0.0** | **0.0** |
+| 300 frames (two windows) | 576 000 | **0.0** | **0.0** |
+| 768 frames (three windows) | 1 474 560 | **0.0** | **0.0** |
+| 1301 frames (fixed windows) | 2 457 600 | **0.0** | **0.0** |
+
+The difference is **0.0**, not "small": the two sides agree bit for bit,
+including the cross-fade's weights. That last part is worth spelling out,
+because the upstream's fade is `np.linspace(0, 1, samples, dtype=np.float32)`
+— numpy computes it in float64 and casts, while the engine's own arithmetic
+is float32 throughout, so the two only agree if the float32 division lands
+on the same values. It does (the Rust pins numpy's own bits in
+`timeline.rs`'s `the_fade_weights_are_numpy_s_linspace`), but that is a
+property worth *testing* rather than assuming.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -390,6 +521,7 @@ run says so — "implemented" is not "verified".
 | Q4_K_M | ⬜ not run | ⬜ | the upstream's quality validation is a 64-step run, and the stage has no device path to compare against |
 | the DiT and the decoder | ✅ the towers, the flow model and the decoder all match the upstream | ✅ the same (the DiT is BF16 and the decoder F32 in every mode) | phase 2 and phase 3 |
 | the pipeline | ✅ the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 4 |
+| the streaming recipe | ✅ the waveform to 5.9 × 10⁻⁵ and the latents to 4.5 × 10⁻⁵ (one window); the two-window case's latents to 8.0 × 10⁻⁵ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 5 |
 
 ### The decoder (2026-12-22)
 

@@ -40,6 +40,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--enhance" => options.enhance = true,
             "--yue2" => options.yue2 = true,
             "--song" => options.song = true,
+            "--no-streaming" => options.no_streaming = true,
             "--caption" => {
                 options.caption = Some(required_string_value(args, &mut i, "--caption")?);
             }

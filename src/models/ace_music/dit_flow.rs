@@ -534,10 +534,13 @@ pub fn sample(
     if noise.len() != frames * LATENT_CHANNELS {
         return Err("the flow's noise does not match its frame count".into());
     }
-    if redo > reference.len() {
+    // The reference holds whole rows of the latent width, so its rows are
+    // the frames the window keeps.
+    let reference_frames = reference.len() / LATENT_CHANNELS;
+    if redo > reference_frames {
         return Err("the flow cannot redo more rows than it keeps".into());
     }
-    let locked = reference.len() - redo;
+    let locked = reference_frames - redo;
 
     // The state the flow starts at: the noise over the song's frames and
     // the source over the padded ones.
@@ -577,7 +580,7 @@ pub fn sample(
     result[..locked * LATENT_CHANNELS].copy_from_slice(&reference[..locked * LATENT_CHANNELS]);
     // The rows that are redone are blended back in.
     if redo > 0 {
-        for row in locked..reference.len() {
+        for row in locked..reference_frames {
             let blend = if redo == 1 {
                 0.0f32
             } else {

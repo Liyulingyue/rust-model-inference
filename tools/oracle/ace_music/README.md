@@ -200,6 +200,35 @@ RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp
   cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
 ```
 
+`--streaming` switches the reference to the upstream's **streaming recipe**
+(the song cut into windows, each denoised on its own), and
+`RMI_ACE_PIPELINE_STREAMING=1` switches the engine to the same one:
+
+```bash
+python tools/oracle/ace_music/reference_pipeline.py \
+  --checkpoint models/ACE-Music-V1-Flash --input tools/oracle/ace_music/song_case.json \
+  --streaming --dump /tmp/waveform.bin --latent-dump /tmp/latents.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case.json \
+RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin \
+RMI_ACE_PIPELINE_STREAMING=1 \
+  cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+```
+
+`RMI_ACE_PIPELINE_LATENTS_ONLY=1` asks the engine for the **latents** alone.
+The upstream's DiT and its decoder are separate workers, so the engine has
+the same split (`denoise_streaming` does both, `denoise_streaming_latents`
+does the DiT half). The latents are what the streaming recipe decides, and
+the decoder's convolution is a scalar loop — a long song's *audio* takes
+hours on the CPU while its *latents* take seconds:
+
+```bash
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case_stream.json \
+RMI_ACE_PIPELINE_DUMP=/tmp/engine_waveform.bin RMI_ACE_PIPELINE_LATENT_DUMP=/tmp/engine_latents.bin \
+RMI_ACE_PIPELINE_STREAMING=1 RMI_ACE_PIPELINE_LATENTS_ONLY=1 \
+  cargo test --profile release-fast --lib ace_music::pipeline_tests -- --ignored --nocapture
+```
+
 [reference_conditions.py](reference_conditions.py) transcribes the upstream's
 `acemusic/lm/conditions.py` -- the two texts the diffusion transformer reads
 -- and writes them for every case of
@@ -214,6 +243,24 @@ RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin \
   cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
 ```
 
+## The streaming timeline
+
+[timeline_crosscheck.py](timeline_crosscheck.py) is the timeline's own gate.
+It writes a second, independent transcription of the upstream's
+`acemusic/timeline.py` in numpy and drives it and the engine's
+`src/models/ace_music/timeline.rs` with the same windows and the same audio.
+It needs no model and no torch -- only numpy -- and it runs in a second:
+
+```bash
+python tools/oracle/ace_music/timeline_crosscheck.py
+```
+
+The two sides agree **bit for bit** (0.0, not "small") over twelve song
+lengths, including the ones with several windows and the fixed-window
+variant. The cross-fade's weights are part of that: the upstream's fade is
+`np.linspace(0, 1, samples, dtype=np.float32)`, which numpy computes in
+float64 and casts, while the engine's arithmetic is float32 throughout.
+
 ## The song route
 
 The CLI renders a song with `--song`:
@@ -224,6 +271,10 @@ The CLI renders a song with `--song`:
   --lyrics "[Instrumental]" --duration 2 --out song.wav --seed 42 --threads 8
 ```
 
+The song is rendered **window by window** — the upstream's streaming recipe,
+its default. `--no-streaming` asks for the whole-song recipe instead (one
+diffusion pass over every frame, one decode).
+
 The server serves the same route at `POST /v1/audio/song`:
 
 ```bash
@@ -232,6 +283,8 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/song \
   -d '{"caption":"a warm acoustic guitar","lyrics":"[Instrumental]","duration_seconds":2,"seed":42}' \
   -o song.wav
 ```
+
+The request's `"streaming": false` asks for the whole-song recipe there too.
 
 ## Status
 
@@ -246,6 +299,9 @@ to 2.8 × 10⁻⁶ on the waveform (eight frames) and to 3.8 × 10⁻⁶ on two
 frames. The **pipeline** that joins the stages is in place as well: the
 conditions are the upstream's texts (byte for byte), and the whole chain
 agrees with the upstream to 1.4 × 10⁻⁴ on the latents and 1.0 × 10⁻⁴ on the
-waveform. See [validation.md](validation.md) for the
-gates — what is still missing is the upstream's *streaming* recipe (the song
-is rendered in one pass) and the drafter.
+waveform. The **streaming recipe** — the upstream's default — is in place
+too: the waveform agrees to 5.9 × 10⁻⁵, the two-window case's latents to
+8.0 × 10⁻⁵, and the timeline's own arithmetic (the window schedule, the
+cross-fade, the published boundary) agrees with the upstream **bit for bit**.
+See [validation.md](validation.md) for the gates — what is still missing is
+the drafter.

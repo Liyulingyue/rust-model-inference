@@ -45,6 +45,7 @@ pub fn run_ace_music_cli(options: AceMusicCliOptions, n_threads: usize) -> Resul
         seed: options.seed,
         steps: options.steps,
         sampler: options.sampler,
+        streaming: options.streaming,
         ..SongRequest::new(
             options.caption.clone(),
             options.lyrics.clone(),

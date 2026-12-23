@@ -54,6 +54,99 @@ import reference_dit
 import reference_sampler
 
 
+#: The upstream's `acemusic/timeline.py`: the frames of context a window
+#: keeps, the frames a window advances by, and the samples one frame
+#: carries.
+CONTEXT = 256
+HOP = 512
+WINDOW_FRAMES = CONTEXT + HOP
+SAMPLES_PER_FRAME = 1920
+LATENT_DIM = 128
+
+
+class Window:
+    """One window of the song."""
+
+    def __init__(self, start, end, overlap, redo, final):
+        self.start = start
+        self.end = end
+        self.overlap = overlap
+        self.redo = redo
+        self.final = final
+
+    @property
+    def locked(self):
+        return self.overlap - self.redo
+
+    @property
+    def stable_pcm_end(self):
+        frames = self.end if self.final else max(0, self.end - CONTEXT)
+        return frames * SAMPLES_PER_FRAME
+
+
+class Timeline:
+    """The upstream's timeline, transcribed."""
+
+    def __init__(self, redo=16, fixed_window=False):
+        self.redo = redo
+        self.fixed_window = fixed_window
+        self.latent = np.empty((0, LATENT_DIM), np.float32)
+        self.committed = 0
+        self.pending = np.empty((0, 2), np.float32)
+
+    def next_window(self, available, closed):
+        """The next window, if there is one."""
+        previous = len(self.latent)
+        if available <= previous:
+            return None
+        overlap = min(previous, CONTEXT)
+        if self.fixed_window:
+            target = previous - overlap + WINDOW_FRAMES
+        else:
+            target = previous + HOP if previous else CONTEXT
+        if not closed and available < target:
+            return None
+        end = min(available, target)
+        redo = min(overlap, self.redo) if not self.retake else 0
+        return Window(previous - overlap, end, overlap, redo, closed and end == available)
+
+    @property
+    def retake(self):
+        return False
+
+    def reference(self, window):
+        """The latents the window before left behind."""
+        return self.latent[window.start : window.start + window.overlap].copy()
+
+    def accept(self, window, latent, pcm):
+        """Take a window's latents and audio into the timeline."""
+        if len(self.latent) != window.start + window.overlap:
+            raise ValueError("stale DiT window")
+        length = window.end - window.start
+        expected = length * SAMPLES_PER_FRAME
+        if latent.shape != (length, LATENT_DIM) or pcm.shape != (expected, 2):
+            raise ValueError("invalid latent or decoded sample range")
+        offset = self.committed - window.start * SAMPLES_PER_FRAME
+        continuation = pcm[offset:].astype(np.float32, copy=True)
+        fade = min(len(self.pending), len(continuation))
+        if fade:
+            weight = np.linspace(0, 1, fade, dtype=np.float32)[:, None]
+            continuation[:fade] = (1 - weight) * self.pending[:fade] + weight * continuation[:fade]
+        count = min(len(continuation), max(0, window.stable_pcm_end - self.committed))
+        begin = self.committed
+        self.committed += count
+        self.pending = continuation[count:]
+        self.latent = np.concatenate((self.latent[: window.start], latent.astype(np.float32, copy=False)))
+        return begin, continuation[:count]
+
+    def finish(self):
+        """The audio that is still waiting, released at the end of the song."""
+        begin, pcm = self.committed, self.pending
+        self.committed += len(pcm)
+        self.pending = np.empty((0, 2), np.float32)
+        return begin, pcm
+
+
 def evaluations(sampler: str, steps: int) -> int:
     """The upstream's `solver.evaluations`.
 
@@ -102,6 +195,34 @@ def silence_latents(checkpoint: Path, dtype: torch.dtype) -> torch.Tensor:
     return value[0].to(dtype)
 
 
+def decode_window(decoder, window_tensor, latents, chunk, overlap, per_frame):
+    """The upstream's decoder over one window's latents: its own chunk schedule."""
+    frames = len(latents)
+    pieces = []
+    last = max(0, frames - chunk)
+    starts = list(range(0, last, chunk - overlap)) + [last]
+    position = 0
+    for start in starts:
+        end = min(frames, start + chunk)
+        stable_end = end if start == last else end - overlap // 2
+        if stable_end * per_frame <= position:
+            continue
+        features = torch.from_numpy(np.asarray(latents[start:end], dtype=np.float32)).T.unsqueeze(0)
+        with torch.no_grad():
+            left, right = decoder.forward(features)
+        stereo = torch.cat((left, right), dim=0).float()
+        spectrum = torch.complex(stereo[:, 0], stereo[:, 1]).transpose(1, 2)
+        spectrum = torch.nn.functional.pad(spectrum, (0, 0, 0, 1))
+        audio = reference_decoder.istft_center_true(
+            spectrum, 4096, 480, 4096, window_tensor, (end - start) * per_frame
+        )
+        pieces.append(
+            audio.transpose(0, 1)[position - start * per_frame : (stable_end - start) * per_frame]
+        )
+        position = stable_end * per_frame
+    return torch.cat(pieces) if pieces else torch.empty((0, 2))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -109,6 +230,11 @@ def main() -> int:
     parser.add_argument("--dtype", default="float32", choices=("float32", "bfloat16"))
     parser.add_argument("--dump", type=Path, required=True)
     parser.add_argument("--latent-dump", type=Path)
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="the upstream's streaming recipe: the song is cut into windows",
+    )
     args = parser.parse_args()
 
     dtype = torch.float32 if args.dtype == "float32" else torch.bfloat16
@@ -160,28 +286,8 @@ def main() -> int:
 
     sampler = song.get("sampler", "midpoint")
     steps = int(song.get("steps", 16))
-    with torch.no_grad():
-        window = model.prepare_window(source, chunk_mask, codes, prompt, lyric)
-
-        def velocity(x0, eps, raw_t):
-            """The upstream's velocity callback, whole-song edition."""
-            state = (1 - raw_t) * x0 + raw_t * eps
-            value = torch.where(mask[:, None], state, source)
-            time = torch.tensor([raw_t], device=source.device)
-            return model.forward(
-                value, source, chunk_mask, codes, time, prompt, lyric, prepared=window
-            ).float()
-
-        shift = config["sampler"]["shift"]
-        nfe = evaluations(sampler, steps)
-        latents = reference_sampler.flow_sample(
-            sampler, velocity, initial, nfe, shift
-        )[:frames]
-
-    if args.latent_dump:
-        args.latent_dump.write_bytes(
-            np.ascontiguousarray(latents.detach().to(torch.float32).numpy()).tobytes()
-        )
+    shift = config["sampler"]["shift"]
+    nfe = evaluations(sampler, steps)
 
     # The decoder: the upstream's own chunk schedule.
     decoder, decoder_config = reference_decoder.load_decoder(args.checkpoint)
@@ -189,33 +295,109 @@ def main() -> int:
     chunk = decoder_config.get("chunk_frames", 128)
     overlap = decoder_config.get("chunk_overlap", 32)
     per_frame = decoder_config.get("samples_per_latent", 1920)
-    pieces = []
-    last = max(0, frames - chunk)
-    starts = list(range(0, last, chunk - overlap)) + [last]
-    position = 0
-    for start in starts:
-        end = min(frames, start + chunk)
-        stable_end = end if start == last else end - overlap // 2
-        if stable_end * per_frame <= position:
-            continue
-        features = latents[start:end].T.unsqueeze(0)
-        with torch.no_grad():
-            left, right = decoder.forward(features)
-        stereo = torch.cat((left, right), dim=0).float()
-        spectrum = torch.complex(stereo[:, 0], stereo[:, 1]).transpose(1, 2)
-        spectrum = torch.nn.functional.pad(spectrum, (0, 0, 0, 1))
-        audio = reference_decoder.istft_center_true(
-            spectrum, 4096, 480, 4096, window_tensor, (end - start) * per_frame
-        )
-        pieces.append(
-            audio.transpose(0, 1)[position - start * per_frame : (stable_end - start) * per_frame]
-        )
-        position = stable_end * per_frame
-    waveform = torch.cat(pieces) if pieces else torch.empty((0, 2))
 
-    args.dump.write_bytes(
-        np.ascontiguousarray(waveform.detach().to(torch.float32).numpy()).tobytes()
-    )
+    if args.streaming:
+        # The upstream's streaming recipe: the song is cut into windows and
+        # every window is denoised on its own.
+        timeline = Timeline(redo=16)
+        published = []
+        # The language model has written the whole song, so every window can
+        # be cut at once -- the upstream reaches the same schedule as its
+        # tokens arrive.
+        closed = True
+        noise = reference_sampler.seeded_noise(WINDOW_FRAMES, int(song.get("seed", 42))).to(dtype)
+        while True:
+            window = timeline.next_window(frames, closed)
+            if window is None:
+                break
+            window_frames = window.end - window.start
+            window_source = silence.repeat(
+                math.ceil(window_frames / len(silence)), 1
+            )[:window_frames]
+            window_codes = torch.tensor(tokens[window.start : window.end], dtype=torch.long)
+            window_mask = torch.ones(window_frames, dtype=torch.long)
+            window_noise = noise[:window_frames]
+            reference = torch.from_numpy(
+                timeline.reference(window)
+            ).to(dtype)
+            locked = len(reference) - window.redo
+            with torch.no_grad():
+                prepared = model.prepare_window(
+                    window_source, window_mask, window_codes, prompt, lyric
+                )
+
+                def velocity(x0, eps, raw_t, prepared=prepared, window_source=window_source,
+                             window_mask=window_mask, window_codes=window_codes,
+                             reference=reference, locked=locked, window_noise=window_noise):
+                    """The upstream's velocity callback, streaming edition."""
+                    state = (1 - raw_t) * x0 + raw_t * eps
+                    if locked:
+                        state[:locked] = (1 - raw_t) * reference[:locked] + raw_t * window_noise[:locked]
+                    value = torch.where(
+                        window_mask[:, None].bool(), state, window_source
+                    )
+                    time = torch.tensor([raw_t], device=window_source.device)
+                    return model.forward(
+                        value,
+                        window_source,
+                        window_mask,
+                        window_codes,
+                        time,
+                        prompt,
+                        lyric,
+                        prepared=prepared,
+                    ).float()
+
+                initial_window = torch.cat(
+                    (window_noise, window_source[window_frames:])
+                )
+                window_latents = reference_sampler.flow_sample(
+                    sampler, velocity, initial_window, nfe, shift
+                )[:window_frames]
+            # The reference's rows are kept; the rows that are redone are
+            # blended back in.
+            if locked:
+                window_latents[:locked] = reference[:locked]
+            if window.redo:
+                blend = torch.linspace(0, 1, window.redo, device=window_latents.device)[:, None]
+                window_latents[locked : len(reference)] = torch.lerp(
+                    reference[locked:], window_latents[locked : len(reference)], blend
+                )
+            pcm = decode_window(decoder, window_tensor, window_latents, chunk, overlap, per_frame)
+            _, audio = timeline.accept(window, window_latents.numpy(), pcm.numpy())
+            published.append(audio)
+            if window.final:
+                closed = True
+        _, tail = timeline.finish()
+        published.append(tail)
+        waveform = np.concatenate(published) if published else np.empty((0, 2), np.float32)
+        latents = timeline.latent
+    else:
+        with torch.no_grad():
+            window = model.prepare_window(source, chunk_mask, codes, prompt, lyric)
+
+            def velocity(x0, eps, raw_t):
+                """The upstream's velocity callback, whole-song edition."""
+                state = (1 - raw_t) * x0 + raw_t * eps
+                value = torch.where(mask[:, None], state, source)
+                time = torch.tensor([raw_t], device=source.device)
+                return model.forward(
+                    value, source, chunk_mask, codes, time, prompt, lyric, prepared=window
+                ).float()
+
+            latents = reference_sampler.flow_sample(
+                sampler, velocity, initial, nfe, shift
+            )[:frames]
+
+    if args.latent_dump:
+        args.latent_dump.write_bytes(
+            np.ascontiguousarray(np.asarray(latents, dtype=np.float32)).tobytes()
+        )
+
+    if not args.streaming:
+        waveform = decode_window(decoder, window_tensor, latents, chunk, overlap, per_frame)
+
+    args.dump.write_bytes(np.ascontiguousarray(np.asarray(waveform, dtype=np.float32)).tobytes())
     print(
         f"[ace-music] {frames} frames, {steps} steps, "
         f"{waveform.shape[0]} stereo samples written to {args.dump}"

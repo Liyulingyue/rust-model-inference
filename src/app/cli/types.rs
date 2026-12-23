@@ -37,6 +37,8 @@ pub struct CliOptions {
     pub timesignature: Option<String>,
     /// The flow sampler: `euler`, `ab3` or `midpoint`.
     pub sampler: Option<String>,
+    /// Whether the song is rendered in one pass instead of window by window.
+    pub no_streaming: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -448,6 +450,7 @@ pub struct AceMusicCliOptions {
     pub seed: u64,
     pub steps: usize,
     pub sampler: crate::models::ace_music::sampler::FlowSampler,
+    pub streaming: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

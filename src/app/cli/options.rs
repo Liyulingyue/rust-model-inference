@@ -309,6 +309,7 @@ pub fn ace_music_cli_options(options: &CliOptions) -> Result<Option<AceMusicCliO
         seed,
         steps: options.steps.unwrap_or(16),
         sampler,
+        streaming: !options.no_streaming,
     }))
 }
 

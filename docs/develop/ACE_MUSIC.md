@@ -19,12 +19,17 @@ stages is landed too**: the language model writes the plan and the music
 tokens, the plan becomes the diffusion transformer's two conditions (the
 upstream's own texts, byte for byte), and the transformer and the decoder
 turn the tokens into audio — the latents agree with the upstream to
-1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴. The **CLI** (`--song`) and the
+1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴. The **upstream's streaming
+recipe is landed as well**: the song is cut into windows of 768 frames with a
+256-frame overlap, every window is denoised on its own and the windows' audio
+is blended where they overlap — the waveform agrees with the upstream to
+5.9 × 10⁻⁵, the **two-window** case's latents to 8.0 × 10⁻⁵, and the
+timeline's own arithmetic (the window schedule, the cross-fade, the
+published boundary) to the upstream **bit for bit**. The **CLI** (`--song`) and the
 **HTTP** route (`POST /v1/audio/song`) both render a song, and the CLI's
 `--prompt` and the HTTP's chat route still build the upstream's own prompt
 and reproduce its greedy output, in BF16 and in Q8_0. What is still missing
-is the upstream's *streaming* recipe: the song is rendered in one pass, not
-window by window. The pinned reference is
+is the upstream's *drafter* (the DSpark draft model). The pinned reference is
 [tools/oracle/ace_music](../../tools/oracle/ace_music/README.md), the
 converter is `tools/converter/ace_music/`, the engine's contract, execution
 plan and boundary operation are in `src/models/ace_music/`, and the acceptance
@@ -283,7 +288,7 @@ this model makes special.
 | dimension | what it means here | status |
 | --- | --- | --- |
 | CLI | `--model <ace.gguf>` must reach the pipeline, not just the LM stage | ✅ **both** entries are reachable: `--prompt` reaches the **LM stage** (`src/main.rs` routes `ace_music` to the hybrid path) and renders the upstream's ChatML with the reference's 16 greedy tokens, and `--song --caption ... --out song.wav` reaches the **whole pipeline** and writes the waveform |
-| HTTP | the server must expose the same pipeline, with streaming | ✅ **both** entries are reachable: `POST /v1/chat/completions` returns the reference's text with `prompt_tokens: 43`, and `POST /v1/audio/song` renders a song (the caption and the lyric in, a 48 kHz WAV out). The song route is **not** streamed: the upstream's streaming recipe cuts the song into windows, and that recipe is not implemented yet |
+| HTTP | the server must expose the same pipeline, with streaming | ✅ **both** entries are reachable: `POST /v1/chat/completions` returns the reference's text with `prompt_tokens: 43`, and `POST /v1/audio/song` renders a song (the caption and the lyric in, a 48 kHz WAV out). The song route renders the song **window by window**, the upstream's streaming recipe, unless the request asks for `"streaming": false` |
 | JEV | the harness must be able to drive a single stage for the numerical work | ⬜ **not applicable**: the upstream's protocol is generative (it writes music tokens), it defines no choice/score/probability semantics, and none is claimed. The numerical work is done by the reference runtime in `tools/oracle/ace_music/` instead |
 | CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | ✅ the LM stage reuses the trunk's kernels as they are, and its logits agree with the upstream to 8 × 10⁻⁵. The **DiT reuses them too**: its three towers are Qwen3.5 stacks, so they run on the shared trunk — the main tower's output agrees with the upstream to 8.6 × 10⁻⁶ and the flow's velocity to 1.2 × 10⁻⁴. The **decoder** uses the shared convolution kernels and the shared FFT; its waveform agrees with the upstream to 2.8 × 10⁻⁶, but the shared convolution kernel is a scalar loop, so the decoder is slow on the CPU (about 32 seconds for eight frames) |
 | multi-weight dispatch | **five weight sets in one file**: the LM, the loop, the DiT (three towers), the decoder and the drafter have to be dispatched independently, and the LM's tied output head must not be duplicated | ✅ the converter resolves it (namespaces + the tied head stays aliased); the package reads back with 1466 tensors and the expected names |
@@ -363,12 +368,16 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/song \
 | `--seed` | the seed of the flow's noise (the default 42) |
 | `--steps` | the flow sampler's intervals (the default 16, so 32 forwards for the midpoint) |
 | `--sampler` | `midpoint` (the default), `euler` or `ab3` |
+| `--no-streaming` | render the song in one pass instead of window by window |
 
-The route is the upstream's **whole-song** recipe: one diffusion pass over
-every frame of the song and one decode. The upstream's default is the
-**streaming** recipe, which cuts the song into windows of 768 frames with a
-256-frame overlap and denoises them one at a time; that one is not
-implemented yet.
+The route is the upstream's **streaming** recipe, which is the upstream's
+default: the song is cut into windows of 768 frames with a 256-frame
+overlap, every window is denoised on its own (the frames it shares with the
+window before are locked, and the last 16 of them are written again), and
+the windows' audio is blended where they overlap so the published sound
+never moves. `--no-streaming` (and the HTTP request's `"streaming": false`)
+asks for the upstream's **whole-song** recipe instead: one diffusion pass
+over every frame of the song and one decode.
 
 The decoder has no device path and the shared convolution kernel is a scalar
 loop, so a song takes **minutes** on the CPU: two seconds of music took 1229
@@ -380,7 +389,7 @@ The intended blast radius, smallest first:
 
 | file | change |
 | --- | --- |
-| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed, and so are the DiT's three towers (`dit.rs`, `dit_tower.rs`), the flow wrapper (`dit_flow.rs`), the seeded noise, the samplers and the spectrogram decoder (`decoder.rs`); the pipeline that joins the stages is landed too (`conditions.rs`, `plan.rs`, `pipeline.rs`); the drafter and the upstream's streaming recipe still have to come |
+| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed, and so are the DiT's three towers (`dit.rs`, `dit_tower.rs`), the flow wrapper (`dit_flow.rs`), the seeded noise, the samplers and the spectrogram decoder (`decoder.rs`); the pipeline that joins the stages is landed too (`conditions.rs`, `plan.rs`, `pipeline.rs`), and so is the upstream's streaming recipe (`timeline.rs`); the drafter still has to come |
 | `src/core/loader.rs` | **done**: `ace_music` is in the architecture allowlist and reads the LM's dimensions at the architecture prefix |
 | `src/models/hybrid.rs`, `src/models/mod.rs` | **done**: the architecture's dispatch and the capacity hook |
 | `src/models/qwen35/trunk/` | **done**: the layer forward and the tower config now carry what the DiT's towers need — a `bidirectional` flag on the config (false for every other architecture) and the GDN's q/k normalization as a parameter of the layer forward. **No behaviour change for the existing architectures** |
@@ -456,10 +465,11 @@ decision to keep it in BF16 is what makes it that wall.
 | 1 — **done** | the LM stage: the loop, the injection, the stage vocabulary | the logits and the greedy ids match the upstream |
 | 2 — **done** | the DiT: the towers, the packing, the samplers | the towers and the flow's velocity match the upstream (8.6 × 10⁻⁶ and 1.2 × 10⁻⁴); the samplers are bit for bit |
 | 3 — **done** | the decoder and the streaming windows | the waveform matches the upstream (2.8 × 10⁻⁶ over eight frames); the window schedule is the upstream's |
-| 4 — **done** (the drafter and the streaming recipe are not) | the CLI (`--song`), the HTTP entry (`POST /v1/audio/song`), the conditions and the plan | the whole pipeline matches the upstream: the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ |
+| 4 — **done** (the drafter is not) | the CLI (`--song`), the HTTP entry (`POST /v1/audio/song`), the conditions and the plan | the whole pipeline matches the upstream: the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ |
+| 5 — **done** | the upstream's streaming recipe: the timeline, the windowed denoising and the overlap blend | the streamed waveform matches the upstream to 5.9 × 10⁻⁵ (eight frames) and the latents to 4.5 × 10⁻⁵; the **two-window** case's latents to 8.0 × 10⁻⁵ (300 frames), and the timeline's own arithmetic to the upstream **bit for bit** |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that
 produces a checkable output (music tokens), and it reuses the trunk as-is.
 Phase 4's two front-ends are reachable for the LM stage and for the whole
-pipeline; what they still owe is the upstream's **streaming** recipe and the
-**drafter**, not the prompt.
+pipeline; Phase 5 gave the song route the upstream's default recipe. What is
+still owed is the **drafter**, not the prompt.

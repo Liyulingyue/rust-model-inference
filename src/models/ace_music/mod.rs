@@ -29,6 +29,7 @@ pub mod sampler;
 pub mod session;
 pub mod stages;
 pub mod state;
+pub mod timeline;
 
 pub const ARCH: &str = "ace_music";
 

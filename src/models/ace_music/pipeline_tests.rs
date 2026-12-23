@@ -118,26 +118,68 @@ fn the_pipeline_matches_the_reference() {
             song.seed,
         )
     };
-    let (latents, frames) = pipeline
-        .denoise(
-            &song.condition,
-            &song.tokens,
-            &request,
-            tokenizer.as_ref(),
-            &pool,
-        )
-        .unwrap();
+    // The upstream's streaming recipe is the default; the whole-song one
+    // is measured with RMI_ACE_PIPELINE_STREAMING unset.
+    let streaming = std::env::var("RMI_ACE_PIPELINE_STREAMING").is_ok();
+    // The latents only: the decoder's convolution is a scalar loop, so a
+    // long song's audio takes hours on the CPU.  The latents are what the
+    // streaming recipe decides, and they are cheap.
+    let latents_only = std::env::var("RMI_ACE_PIPELINE_LATENTS_ONLY").is_ok();
+    let (latents, pcm, frames) = if streaming {
+        if latents_only {
+            let latents = pipeline
+                .denoise_streaming_latents(
+                    &song.condition,
+                    &song.tokens,
+                    &request,
+                    tokenizer.as_ref(),
+                    &pool,
+                )
+                .unwrap();
+            (latents, Vec::new(), song.tokens.len())
+        } else {
+            let (pcm, latents, frames) = pipeline
+                .denoise_streaming(
+                    &song.condition,
+                    &song.tokens,
+                    &request,
+                    tokenizer.as_ref(),
+                    &pool,
+                )
+                .unwrap();
+            (latents, pcm, frames)
+        }
+    } else {
+        let (latents, frames) = pipeline
+            .denoise(
+                &song.condition,
+                &song.tokens,
+                &request,
+                tokenizer.as_ref(),
+                &pool,
+            )
+            .unwrap();
+        let pcm = pipeline.render(&latents, frames, &pool).unwrap();
+        (latents, pcm, frames)
+    };
     assert_eq!(frames, song.tokens.len());
     assert!(latents.iter().all(|value| value.is_finite()));
-    let pcm = pipeline.render(&latents, frames, &pool).unwrap();
     assert!(pcm.iter().all(|value| value.is_finite()));
     // The decoder's waveform is interleaved stereo: two values per sample.
     assert_eq!(
-        pcm.len(),
-        frames * 1920 * 2,
+        pcm.len() % 2,
+        0,
         "the waveform is {} values for {frames} frames",
         pcm.len()
     );
+    if !streaming {
+        assert_eq!(
+            pcm.len(),
+            frames * 1920 * 2,
+            "the waveform is {} values for {frames} frames",
+            pcm.len()
+        );
+    }
 
     if let Ok(path) = std::env::var("RMI_ACE_PIPELINE_LATENT_DUMP") {
         let mut file = std::fs::File::create(&path).unwrap();

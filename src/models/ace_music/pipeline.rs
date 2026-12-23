@@ -37,6 +37,7 @@ use super::plan::parse_plan;
 use super::sampler::FlowSampler;
 use super::session::AceMusicModel;
 use super::stages::{self, Stage};
+use super::timeline;
 
 /// The number of music tokens one second of music carries.
 pub const MUSIC_TOKEN_RATE: usize = 25;
@@ -51,6 +52,12 @@ pub const MIN_DURATION_SECONDS: f64 = 30.0;
 
 /// The longest song the upstream allows.
 pub const MAX_DURATION_SECONDS: f64 = 600.0;
+
+/// The frames the DiT writes again at the end of every overlap.
+///
+/// The upstream's default (`acemusic/timeline.py`): the redo is 12, 16 or
+/// 32 frames, and the release's own recipe is 16.
+pub const REDO_FRAMES: usize = 16;
 
 /// How many times the plan stage is drawn before the song fails.
 ///
@@ -182,6 +189,11 @@ pub struct SongRequest {
     pub steps: usize,
     /// The flow sampler.
     pub sampler: FlowSampler,
+    /// Whether the song is rendered window by window.
+    ///
+    /// The upstream's default is the streaming recipe; the whole-song
+    /// recipe renders every frame in one pass.
+    pub streaming: bool,
     /// The sampling of the plan stage.
     pub plan_sampling: StageSampling,
     /// The sampling of the music stage.
@@ -202,6 +214,7 @@ impl SongRequest {
             seed,
             steps: 16,
             sampler: FlowSampler::Midpoint,
+            streaming: true,
             plan_sampling: StageSampling::plan(),
             music_sampling: StageSampling::music(),
         }
@@ -284,9 +297,16 @@ impl<'a> AceMusicPipeline<'a> {
     ) -> Result<Song, String> {
         let (plan, music_tokens) = self.run_language_model(request, tokenizer, pool)?;
         let condition = self.condition_of(&plan, request)?;
-        let (latents, frames) =
-            self.denoise(&condition, &music_tokens, request, tokenizer, pool)?;
-        let pcm = self.render(&latents, frames, pool)?;
+        let (latents, pcm, frames) = if request.streaming {
+            let (pcm, latents, frames) =
+                self.denoise_streaming(&condition, &music_tokens, request, tokenizer, pool)?;
+            (latents, pcm, frames)
+        } else {
+            let (latents, frames) =
+                self.denoise(&condition, &music_tokens, request, tokenizer, pool)?;
+            let pcm = self.render(&latents, frames, pool)?;
+            (latents, pcm, frames)
+        };
         Ok(Song {
             plan,
             music_tokens,
@@ -439,6 +459,141 @@ use_abc: false",
             keyscale: request.keyscale.clone().or(meta.keyscale.clone()),
             vocal_language: request.language.clone().or(meta.language.clone()),
         })
+    }
+
+    /// The audio of a song, the upstream's **streaming** way.
+    ///
+    /// The song is cut into windows of 768 frames with a 256-frame overlap;
+    /// every window is denoised on its own -- the frames it shares with the
+    /// window before are locked, and the last 16 of them are written again
+    /// -- and the windows' audio is blended where they overlap.
+    ///
+    /// This is the upstream's default recipe (`acemusic/timeline.py` and
+    /// `acemusic/backend/pytorch/dit.py`).  [`AceMusicPipeline::denoise`] is
+    /// the other one, the whole-song recipe: one pass over every frame.
+    pub fn denoise_streaming(
+        &mut self,
+        condition: &Condition,
+        music_tokens: &[u32],
+        request: &SongRequest,
+        tokenizer: &dyn Tokenizer,
+        pool: &Arc<ComputePool>,
+    ) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
+        let (flow, published) =
+            self.stream_windows(condition, music_tokens, request, tokenizer, pool, true)?;
+        Ok((published, flow.latents().to_vec(), music_tokens.len()))
+    }
+
+    /// The latents of a song, the upstream's **streaming** way, without the
+    /// audio.
+    ///
+    /// The upstream's own DiT and decoder are separate workers: the DiT
+    /// writes a window's latents and the decoder turns them into audio.  This
+    /// is the DiT half on its own -- the windows, the locked rows, the redo
+    /// and the overlap's reference -- which is what the streaming recipe
+    /// actually decides.  The audio it would feed is
+    /// [`AceMusicPipeline::denoise_streaming`]'s.
+    pub fn denoise_streaming_latents(
+        &mut self,
+        condition: &Condition,
+        music_tokens: &[u32],
+        request: &SongRequest,
+        tokenizer: &dyn Tokenizer,
+        pool: &Arc<ComputePool>,
+    ) -> Result<Vec<f32>, String> {
+        let (flow, _) =
+            self.stream_windows(condition, music_tokens, request, tokenizer, pool, false)?;
+        Ok(flow.latents().to_vec())
+    }
+
+    /// The upstream's streaming recipe, window by window.
+    ///
+    /// With `decode` the windows are also turned into audio and blended
+    /// where they overlap; without it only the latents are produced.  The
+    /// return value is the timeline and the published audio.
+    fn stream_windows(
+        &mut self,
+        condition: &Condition,
+        music_tokens: &[u32],
+        request: &SongRequest,
+        tokenizer: &dyn Tokenizer,
+        pool: &Arc<ComputePool>,
+        decode: bool,
+    ) -> Result<(timeline::Timeline, Vec<f32>), String> {
+        let (caption_text, lyric_text) = format_condition(condition)?;
+        let caption_ids = encode(tokenizer, &caption_text)?;
+        let lyric_ids = encode(tokenizer, &lyric_text)?;
+        let prompt_hidden = self.prompt_tower.encode(&caption_ids, pool)?;
+        let lyric_hidden = self.lyric_tower.encode(&lyric_ids, pool)?;
+
+        let frames = music_tokens.len();
+        let shift =
+            metadata_f32(self.source.as_ref(), "ace_music.dit.sampler.shift").unwrap_or(1.0);
+        let forwards = match request.sampler {
+            FlowSampler::Midpoint => request.steps * 2,
+            FlowSampler::Ab3 => request.steps + 1,
+            FlowSampler::Euler => request.steps,
+        };
+        // Every window of a song uses the song's seed, as the upstream does.
+        let noise = seeded_noise(timeline::WINDOW_FRAMES, request.seed);
+
+        let mut flow = timeline::Timeline::new(REDO_FRAMES);
+        let mut published: Vec<f32> = Vec::new();
+        // The language model has written the whole song, so every window
+        // can be cut at once -- the upstream reaches the same schedule as
+        // its tokens arrive.
+        let closed = true;
+        while let Some(window) = flow.next_window(frames, closed) {
+            let window_frames = window.end - window.start;
+            if window_frames > timeline::WINDOW_FRAMES {
+                return Err("the ACE-Music window is longer than the upstream's".into());
+            }
+            // The clean latents of the window: the silence, repeated.  The
+            // upstream repeats the table from its first row for every
+            // window -- the window's own start does not shift it.
+            let mut source = vec![0.0f32; window_frames * LATENT_CHANNELS];
+            for row in 0..window_frames {
+                let silence = row % self.silence_frames;
+                source[row * LATENT_CHANNELS..(row + 1) * LATENT_CHANNELS].copy_from_slice(
+                    &self.silence[silence * LATENT_CHANNELS..(silence + 1) * LATENT_CHANNELS],
+                );
+            }
+            let codes = &music_tokens[window.start..window.end];
+            let chunk_mask = vec![1u32; window_frames];
+            let prepared = self.flow.prepare_window(
+                &source,
+                &chunk_mask,
+                codes,
+                &prompt_hidden,
+                &lyric_hidden,
+                pool,
+            )?;
+            let reference = flow.reference(&window);
+            let window_noise = &noise[..window_frames * LATENT_CHANNELS];
+            let latents = sample(
+                &mut self.flow,
+                &prepared,
+                window_frames,
+                window_noise,
+                &reference,
+                window.redo,
+                forwards,
+                request.sampler,
+                shift,
+                pool,
+            )?;
+            flow.accept_latents(&window, &latents)?;
+            if decode {
+                let pcm = self.render(&latents, window_frames, pool)?;
+                let (_, audio) = flow.accept_audio(&window, &pcm)?;
+                published.extend_from_slice(&audio);
+            }
+        }
+        if decode {
+            let (_, tail) = flow.finish();
+            published.extend_from_slice(&tail);
+        }
+        Ok((flow, published))
     }
 
     /// The audio latents of a song: the conditions, the window and the
