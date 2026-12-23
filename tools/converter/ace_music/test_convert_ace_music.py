@@ -148,6 +148,13 @@ def mini_configs() -> dict:
         "confidence_head_with_markov": True,
         "target_layer_ids": [1, 2],
         "target_layer_ids_by_depth": {"2": [1, 2]},
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000000.0},
+        "max_position_embeddings": 512,
+        # The draft's text limit and its mask: the same id the mini target's
+        # eos token is.
+        "eos_token_id": 63,
+        "mask_token_id": 63,
     }
     return {
         "root": {"model": "ace-music-v1-flash"},
@@ -263,6 +270,19 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(metadata[f"{ARCH}.loop.depth"], 2)
             self.assertEqual(metadata[f"{ARCH}.loop.core_start"], 1)
             self.assertEqual(metadata[f"{ARCH}.tensor_count"], len(written))
+
+            # The draft declares the shape the DSpark loader reads: the
+            # engine loads the draft as a sidecar, so the file has to carry
+            # the same hyper-parameters llama.cpp's DFlash reads.
+            self.assertEqual(metadata[f"{ARCH}.drafter.hidden_size"], 32)
+            self.assertEqual(metadata[f"{ARCH}.drafter.intermediate_size"], 64)
+            self.assertEqual(metadata[f"{ARCH}.drafter.attention_heads"], 2)
+            self.assertEqual(metadata[f"{ARCH}.drafter.attention_heads_kv"], 1)
+            self.assertEqual(metadata[f"{ARCH}.drafter.head_dim"], 32)
+            self.assertEqual(metadata[f"{ARCH}.drafter.text_limit"], 63)
+            self.assertEqual(metadata[f"{ARCH}.drafter.mask_token_id"], 63)
+            self.assertEqual(metadata[f"{ARCH}.drafter.target_layers"], [1, 2])
+            self.assertEqual(metadata["tokenizer.ggml.mask_token_id"], 63)
 
             # The LM, the loop, the DiT, the decoder and the drafter all live
             # in one package, each under its own namespace.

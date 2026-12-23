@@ -1729,7 +1729,7 @@ oracle README 或 usage 文档里，这里不再重复；只列**还没做完的
 
 **待优化**（follow-up，no rush）已挪到上面的 Low Priority 清单里。
 
-### ACE-Music-V1-Flash (循环 LM + flow-matching DiT + 频谱解码器) — 阶段 0–5 已落地（2026-12-23）
+### ACE-Music-V1-Flash (循环 LM + flow-matching DiT + 频谱解码器) — 阶段 0–6a 已落地（2026-12-23）
 
 契约、门与复现命令见
 [`tools/oracle/ace_music/README.md`](../../tools/oracle/ace_music/README.md)
@@ -1743,8 +1743,13 @@ oracle README 或 usage 文档里，这里不再重复；只列**还没做完的
 
 **待完成**：
 
-- **DSpark drafter** —— 五个组件里唯一没接的（`drafter/model.safetensors`，
-  64 张量，5 层，置信度 + markov 头）；
+- **DSpark 投机解码** —— 阶段 6a 已落地：包现在声明草稿的形状，引擎按上游
+  `lm_reduce_drafter.py` 的方式约简（BF16 与 Q8_0 都与上游**逐字节相同**），
+  并把包里的草稿当作 DFlash sidecar 装载，共享的 DSpark 机器不动。还欠
+  6b（逐 visit 的 hidden 抓取 + 逐行 logits）与 6c（投机音乐阶段：验证 +
+  接受，贪心与精确拒绝采样）。**投机要默认关着**：CPU 上一个投机轮要付
+  `(k+1)/(a+1)` 次目标前向，收益要靠实测说话（而且整首歌的大头是解码器，
+  不是 LM）；
 - **解码器的设备路径** —— 共享卷积核是标量循环，一首歌在 CPU 上要几分钟
   （两秒的歌实测 1229 秒）；上游在设备上用 float16 跑，引擎整段留在 CPU；
 - **上游的 `py3langid` 语言判定** —— 计划里没有语言、歌词又有词时上游用它

@@ -256,6 +256,34 @@ A five-layer Qwen3-style stack with a confidence head and a markov head
 (`markov_rank` 256, `block_size` 8, `num_anchors` 512). Its `fc` reads the
 LM's hidden states at the five tapped layers.
 
+The upstream does not load the shipped draft as it is:
+`acemusic/backend/pytorch/lm_reduce_drafter.py` reduces it first — the head
+and the Markov projection keep the rows from the text limit (the target's
+end-of-text id, **248044**) up, the draft's own embedding is dropped because
+vLLM shares the target's, and a `d2t` table maps a draft row to a token id.
+The reduced draft proposes control and music ids only, so the plan and ABC
+stages reject every proposal and decode at the plain speed; the music stage
+is the one that benefits.
+
+The engine applies the same reduction at load time
+(`src/models/ace_music/drafter.rs`) and presents the package's draft as a
+DFlash sidecar, so the shared DSpark machinery
+(`src/models/dflash/`) is reused unchanged. The reduction is **byte-identical**
+to the upstream's own script, in BF16 and in Q8_0 — see
+`tools/oracle/ace_music/drafter_reduce.py` and the gate in
+`tools/oracle/ace_music/validation.md`.
+
+Two conventions differ and both matter: vLLM reads `d2t` as an *offset*
+while the DSpark loader here maps a row to its token id, so the table holds
+`248044 + i`; and the upstream reduces the checkpoint before it is
+quantised while the engine reduces the quantised rows, which is the same
+bytes because a quantised row does not depend on its neighbours.
+
+The draft's *forward* lives in vLLM, so there is no upstream oracle for its
+numbers. What the engine can prove is the contract (the reduction, the
+taps, the vocabulary map) and the effect (the speculation must not change
+the song).
+
 ## What the repo already has
 
 | need | existing code | how close it is |
@@ -265,7 +293,7 @@ LM's hidden states at the five tapped layers.
 | per-visit KV slots and per-visit recurrent state | `src/models/sensenova_loop/mod.rs:552` (the trunk is called with `il = physical`, `cache_slot = visit`) | exact |
 | reading one component out of a multi-component GGUF | `src/models/diffusion/dreamx/text.rs:47` (`TextPrefixSource`) | exact |
 | one GGUF holding several components | `src/models/yue2/` (AR + NAR + VAE under one arch) | exact |
-| the DSpark drafter | `src/models/dflash/` + `tools/converter/inkling2_dspark/` | a different variant (the Inkling draft has `joint_proj` / `ctx_mix`, this one has `fc` / `confidence_head`) |
+| the DSpark drafter | `src/models/dflash/` + `tools/converter/inkling2_dspark/` | **landed** for the contract: this draft has `fc` / `confidence_head` where the Inkling one has `joint_proj` / `ctx_mix`, and `src/models/ace_music/drafter.rs` presents the package's draft as a DFlash sidecar (the shared loader is unchanged) |
 | the iSTFT | `src/models/nemotron_reuse/signal.rs:57` | magnitude/phase input; ACE needs a complex input with `center = true` |
 | the loop's plan and its boundary operation | `src/models/ace_music/` (`LoopPlan`, `inject`) | **landed**: the plan is transcribed from the upstream's expansion, the boundary operation from `loop_boundary.inject` |
 
@@ -285,7 +313,7 @@ visit, which is exactly ACE's loop shape.
 | 6 | the flow samplers | **landed**: `src/models/ace_music/sampler.rs` — Euler, Adams-Bashforth-3 and the midpoint variant, bit for bit against the upstream, with the seeded noise (`src/models/ace_music/noise.rs`, MLX's Threefry2x32 counter) next to it. The APG guidance is not part of the release's recipe: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale |
 | 7 | the spectrogram decoder | **landed**: the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT (`src/models/ace_music/decoder.rs`) — the waveform agrees with the upstream to **2.8 × 10⁻⁶** (eight frames) and to 3.8 × 10⁻⁶ (two frames), and the streaming window schedule is the upstream's `iter_pcm` |
 | 8 | the stage vocabulary | **landed**: `src/models/ace_music/stages.rs` — the plan / abc / music stages, their vocabulary rules and their prompt shapes |
-| 9 | the DSpark variant | a different drafter shape from the Inkling one |
+| 9 | the DSpark variant | **the contract landed**: `src/models/ace_music/drafter.rs` reduces the package's draft the way the upstream does (byte-identical, in BF16 and in Q8_0) and loads it as a DFlash sidecar. The speculation itself — the per-visit capture and the speculative music stage — is not in the engine yet |
 
 ## Coverage matrix
 
@@ -474,9 +502,14 @@ decision to keep it in BF16 is what makes it that wall.
 | 3 — **done** | the decoder and the streaming windows | the waveform matches the upstream (2.8 × 10⁻⁶ over eight frames); the window schedule is the upstream's |
 | 4 — **done** (the drafter is not) | the CLI (`--song`), the HTTP entry (`POST /v1/audio/song`), the conditions and the plan | the whole pipeline matches the upstream: the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ |
 | 5 — **done** | the upstream's streaming recipe: the timeline, the windowed denoising and the overlap blend | the streamed waveform matches the upstream to 5.9 × 10⁻⁵ (eight frames) and the latents to 4.5 × 10⁻⁵; the **two-window** case's latents to 8.0 × 10⁻⁵ (300 frames), and the timeline's own arithmetic to the upstream **bit for bit** |
+| 6a — **done** | the draft's contract: the package declares the draft's shape, the engine reduces it the way the upstream does and loads it as a DSpark sidecar | the reduction is **byte-identical** to `lm_reduce_drafter.py`, in BF16 and in Q8_0 |
+| 6b — **next** | the capture: the tapped visits' hidden states and the target's logits for every row of a batch | the capture agrees with the upstream's loop to 1 × 10⁻⁴ |
+| 6c — **next** | the speculative music stage: the draft block, the verification and the acceptance (greedy and the exact rejection sampling) | the greedy song is **bit-identical** to the plain run, and the stage is measured for speed |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that
 produces a checkable output (music tokens), and it reuses the trunk as-is.
 Phase 4's two front-ends are reachable for the LM stage and for the whole
 pipeline; Phase 5 gave the song route the upstream's default recipe. What is
-still owed is the **drafter**, not the prompt.
+still owed is the **speculation**: the draft's contract is in place, but the
+engine does not draft yet, and the speculation has to earn its keep on the
+CPU before it is worth switching on.

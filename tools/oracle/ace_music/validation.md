@@ -510,6 +510,60 @@ on the same values. It does (the Rust pins numpy's own bits in
 `timeline.rs`'s `the_fade_weights_are_numpy_s_linspace`), but that is a
 property worth *testing* rather than assuming.
 
+## Phase 6 — the DSpark draft model
+
+The draft is the fifth component of the package. The upstream reduces it
+before it runs (`acemusic/backend/pytorch/lm_reduce_drafter.py`): the head
+and the Markov projection keep the rows from the text limit up, the draft's
+own embedding is dropped (the target's is shared) and a `d2t` table maps a
+draft row to a token id. The draft's *forward* lives in vLLM, so there is
+no upstream oracle for its numbers — the gateable parts are the contract
+(the reduction, the taps, the vocabulary map) and the effect.
+
+### Phase 6a — the contract (2026-12-23)
+
+| gate | status |
+| --- | --- |
+| the package declares the draft's shape (`ace_music.drafter.*`) and the mask token | ✅ the converter writes them and both packages were re-converted |
+| the reduction is the upstream's, bit for bit | ✅ **byte-identical** to `lm_reduce_drafter.py`, in BF16 and in Q8_0 |
+| the taps are the upstream's logical visits | ✅ `[1, 6, 23, 26, 29]` for depth 2, checked against the loop's 32 visits |
+| the draft row → token id map | ✅ `d2t[i] = 248044 + i`, 32 801 rows |
+| the package's draft loads as a DSpark sidecar | ✅ `src/models/ace_music/drafter.rs` presents it as one; the shared loader is unchanged |
+| the draft's own embedding is dropped | ✅ the DSpark session embeds with the target's table |
+
+The reduction's gate compares bytes, not numbers:
+
+```sh
+python tools/oracle/ace_music/drafter_reduce.py \
+  --checkpoint models/ACE-Music-V1-Flash --quant bf16 --dump /tmp/drafter_ref.bin
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DRAFTER_DUMP=/tmp/drafter_engine.bin \
+  cargo test --profile release-fast --lib ace_music::drafter_tests -- --ignored --nocapture
+cmp /tmp/drafter_ref.bin /tmp/drafter_engine.bin
+```
+
+| package | the head | the Markov projection | the dump |
+| --- | --- | --- | --- |
+| BF16 | 134 352 896 B (32 801 rows × 2048) | 16 794 112 B | **identical** |
+| Q8_0 | 71 374 976 B | 8 921 872 B | **identical** |
+
+Two conventions differ between the upstream and this repository, and both
+are load-bearing:
+
+* vLLM reads `d2t` as an **offset** (`token = draft_id + d2t[draft_id]`) and
+  the upstream writes a constant; the DSpark loader here maps a row to its
+  token id, so the table holds `248044 + i`.
+* the upstream reduces the checkpoint **before** it is quantised and the
+  engine reduces the **quantised** rows. A quantised row does not depend on
+  its neighbours, so the two are the same bytes — which is what the Q8_0
+  row of the table above measures.
+
+One more trap: the package's `ace_music.drafter.markov_context` means "the
+confidence head reads the Markov context" (the release's
+`confidence_head_with_markov`), while the DSpark loader's
+`has_markov_context` means the *recurrent* Markov head of the Inkling 2
+variant, which is mutually exclusive with the confidence head. The same
+word, two meanings: this draft is the plain one.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -526,6 +580,8 @@ run says so — "implemented" is not "verified".
 | the DiT and the decoder | ✅ the towers, the flow model and the decoder all match the upstream | ✅ the same (the DiT is BF16 and the decoder F32 in every mode) | phase 2 and phase 3 |
 | the pipeline | ✅ the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 4 |
 | the streaming recipe | ✅ the waveform to 5.9 × 10⁻⁵ and the latents to 4.5 × 10⁻⁵ (one window); the two-window case's latents to 8.0 × 10⁻⁵ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 5 |
+| the draft's contract | ✅ the reduction is byte-identical to the upstream's | ✅ the same (the reduction cuts the quantised rows) | phase 6a |
+| the draft's speculation | ⬜ not run | ⬜ | phase 6c: the capture and the speculative music stage are not in the engine yet |
 
 ### The decoder (2026-12-22)
 

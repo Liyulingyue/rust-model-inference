@@ -21,6 +21,8 @@ pub mod decoder_tests;
 pub mod dit;
 pub mod dit_flow;
 pub mod dit_tower;
+pub mod drafter;
+pub mod drafter_tests;
 pub mod noise;
 pub mod pipeline;
 pub mod pipeline_tests;

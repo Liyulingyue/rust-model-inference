@@ -758,11 +758,44 @@ def add_metadata(writer, root: Path, configs: dict) -> None:
         f"{ARCH}.drafter.target_layers_by_depth",
         json.dumps(drafter["target_layer_ids_by_depth"], separators=(",", ":")),
     )
+    # The draft's own shape.  The engine loads it as a DSpark sidecar, so
+    # the file has to declare the same hyper-parameters llama.cpp's DFlash
+    # reads from its metadata.
+    writer.add_meta(f"{ARCH}.drafter.hidden_size", drafter["hidden_size"])
+    writer.add_meta(f"{ARCH}.drafter.intermediate_size", drafter["intermediate_size"])
+    writer.add_meta(f"{ARCH}.drafter.attention_heads", drafter["num_attention_heads"])
+    writer.add_meta(f"{ARCH}.drafter.attention_heads_kv", drafter["num_key_value_heads"])
+    writer.add_meta(f"{ARCH}.drafter.head_dim", drafter["head_dim"])
+    writer.add_meta(f"{ARCH}.drafter.rms_norm_eps", drafter["rms_norm_eps"])
+    writer.add_meta(
+        f"{ARCH}.drafter.rope_theta", float(drafter["rope_parameters"]["rope_theta"])
+    )
+    writer.add_meta(f"{ARCH}.drafter.context_length", drafter["max_position_embeddings"])
+    # The draft's block holds the anchor and its masks, and every slot is a
+    # prediction slot (llama.cpp's DSpark default).
+    writer.add_meta(f"{ARCH}.drafter.sample_from_anchor", True)
+    # The mask the draft fills its block with: a music id, so it is one of
+    # the rows the reduced head keeps.
+    writer.add_meta(f"{ARCH}.drafter.mask_token_id", drafter["mask_token_id"])
+    _require(
+        drafter["eos_token_id"] <= drafter["mask_token_id"] < drafter["vocab_size"],
+        "the draft's mask token is not one of the ids it may propose",
+    )
+    # The upstream's reduction cuts the draft's head to the rows from the
+    # text limit up (acemusic's `lm_reduce_drafter.py`): the draft proposes
+    # control and music ids only.
+    writer.add_meta(f"{ARCH}.drafter.text_limit", drafter["eos_token_id"])
+    _require(
+        drafter["eos_token_id"] == text["eos_token_id"],
+        "the draft's text limit is not the target's eos token",
+    )
+    # The taps of the depth the package serves.
+    writer.add_meta(f"{ARCH}.drafter.target_layers", drafter["target_layer_ids"])
 
-    _add_tokenizer(writer, root, text)
+    _add_tokenizer(writer, root, text, drafter)
 
 
-def _add_tokenizer(writer, root: Path, text: dict) -> None:
+def _add_tokenizer(writer, root: Path, text: dict, drafter: dict) -> None:
     """Write the LM tokenizer in the GGUF metadata."""
     path = root / "lm/tokenizer.json"
     tok = json.loads(path.read_text(encoding="utf-8"))
@@ -783,6 +816,9 @@ def _add_tokenizer(writer, root: Path, text: dict) -> None:
         "token_type": types,
         "merges": [" ".join(p) if isinstance(p, list) else p for p in merges],
         "eos_token_id": text["eos_token_id"],
+        # The draft's mask token: the id the DSpark block fills with.  The
+        # DFlash loader reads it from the tokenizer's namespace.
+        "mask_token_id": drafter["mask_token_id"],
         "add_bos_token": False,
         "add_eos_token": False,
         "normalizer.nfc": True,

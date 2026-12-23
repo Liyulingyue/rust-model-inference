@@ -265,6 +265,33 @@ variant. The cross-fade's weights are part of that: the upstream's fade is
 `np.linspace(0, 1, samples, dtype=np.float32)`, which numpy computes in
 float64 and casts, while the engine's arithmetic is float32 throughout.
 
+## The draft model
+
+The package's fifth component is a DSpark draft. The upstream does not load
+it as it ships: `acemusic/backend/pytorch/lm_reduce_drafter.py` reduces it
+first — the head and the Markov projection keep the rows from the text limit
+(248044) up, the draft's own embedding is dropped because vLLM shares the
+target's, and a `d2t` table maps a draft row to a token id.
+
+[drafter_reduce.py](drafter_reduce.py) transcribes that script and writes
+the reduced draft out; the engine reduces the *converted* package at load
+time and writes the same bytes:
+
+```bash
+python tools/oracle/ace_music/drafter_reduce.py \
+  --checkpoint models/ACE-Music-V1-Flash --quant bf16 --dump /tmp/drafter_ref.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_DRAFTER_DUMP=/tmp/drafter_engine.bin \
+  cargo test --profile release-fast --lib ace_music::drafter_tests -- --ignored --nocapture
+
+cmp /tmp/drafter_ref.bin /tmp/drafter_engine.bin
+```
+
+The two files are **identical**, in BF16 and in Q8_0. The draft's taps are
+the loop's logical visits (`[1, 6, 23, 26, 29]` for depth 2), and the
+engine's own loader presents the package's draft as a DFlash sidecar, so the
+shared DSpark machinery is reused unchanged.
+
 ## The song route
 
 The CLI renders a song with `--song`:
