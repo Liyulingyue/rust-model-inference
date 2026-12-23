@@ -44,6 +44,18 @@ fn the_decoder_matches_the_reference() {
     let frames = latent.len() / 128;
     assert!(frames > 0, "the reference's latent is empty");
 
+    // The device path: the decoder's 2-D convolutions have one (the shared
+    // `conv3d_tiled`), and `RMI_ACE_DECODER_DEVICE=1` asks for it.  The
+    // default stays on the CPU, which is the gate's reference.
+    let _device = if std::env::var_os("RMI_ACE_DECODER_DEVICE").is_some() {
+        Some(
+            crate::compute::ComputePolicy::Vulkan
+                .configure_cli()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let pool = Arc::new(ComputePool::new(4usize));
     let waveform = decoder.decode(&latent, frames, &pool).unwrap();
     assert_eq!(waveform.len(), frames * 1920 * 2);

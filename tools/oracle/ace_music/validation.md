@@ -661,6 +661,46 @@ gained the two things that needs — a flag that turns the greedy pick into
 a draw, and the distribution itself — and its own paths are untouched (the
 buffers grow only when the flag is on).
 
+## Phase 7 — the decoder's device path
+
+The decoder is the song route's bottleneck: the seven stream stages cost
+about 80 gigamultiplies for eight frames, and the shared
+transposed-convolution kernel is a scalar gather loop. Two seconds of
+music took **1229 s** on eight threads.
+
+`RMI_ACE_DECODER_PROFILE=1` prints where the time goes. Measured over
+eight frames on four threads (the numbers are per branch):
+
+| stage | the 3×3 convolution | the transposed convolution | the rest |
+| --- | --- | --- | --- |
+| 0 | 0.53 s | 1.69 s | ~0 |
+| 1 | 0.26 s | 1.49 s | ~0 |
+| 2 | 1.24 s | 3.41 s | ~0 |
+| 3 | 3.43 s | 7.75 s | ~0 |
+| 4 | 3.54 s | 10.64 s | ~0 |
+| 5 | 7.32 s | 19.17 s | ~0 |
+| 6 | 6.3 s | 23.1 s | ~0 |
+
+**Three quarters of the decoder's time is the transposed convolution**
+(the upsampler) and a quarter is the 3×3 convolution; the SnakeBeta
+activations, the nearest upsample and the residual add are free.
+
+The 3×3 convolution already has a device path (the shared
+`conv3d_tiled`), so `--gpu` puts that quarter on the device:
+
+| path | the eight-frame decode | against the upstream |
+| --- | --- | --- |
+| the CPU | 181 s | **2.75 × 10⁻⁶** |
+| the device (the 3×3 convolutions only) | 134 s | **2.68 × 10⁻⁶** |
+
+The device's numbers are *closer* to the upstream than the CPU's, which is
+the expected direction: the upstream itself runs the decoder on the device
+in float16. `RMI_ACE_DECODER_DEVICE=1` asks the decoder's gate for the
+device path.
+
+The transposed convolution has no device kernel. That is the remaining
+three quarters.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -680,6 +720,8 @@ run says so — "implemented" is not "verified".
 | the draft's contract | ✅ the reduction is byte-identical to the upstream's | ✅ the same (the reduction cuts the quantised rows) | phase 6a |
 | the draft's capture | ✅ worst relative 3.4 × 10⁻⁷ against the reference's tapped layers | ✅ the same | phase 6b |
 | the draft's speculation | ✅ the greedy music stage writes the plain run's 50 tokens; ⚠️ **1.7× slower** on the CPU | ✅ the same | phase 6c |
+| the decoder's device path | ✅ the 3×3 convolutions run on the device: 181 s → 134 s, and **2.68 × 10⁻⁶** against the upstream (closer than the CPU's 2.75 × 10⁻⁶) | ✅ the same | phase 7a |
+| the decoder's transposed convolution | ⬜ not on the device: it is three quarters of the decoder's time | ⬜ | phase 7b |
 
 ### The decoder (2026-12-22)
 

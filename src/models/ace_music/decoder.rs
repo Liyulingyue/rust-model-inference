@@ -102,6 +102,34 @@ pub struct SpecDecoder {
     samples_per_latent: usize,
 }
 
+/// The decoder's profiling: the time each stage took.
+///
+/// The decoder's convolution is a scalar loop, so the time it takes is
+/// the whole cost of a song on the CPU.  The profile says where the time
+/// goes: `RMI_ACE_DECODER_PROFILE=1` prints one line per stage.
+struct DecoderProfile {
+    start: std::time::Instant,
+    enabled: bool,
+}
+
+impl DecoderProfile {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            enabled: std::env::var_os("RMI_ACE_DECODER_PROFILE").is_some(),
+        }
+    }
+
+    fn mark(&self, label: &str) {
+        if self.enabled {
+            eprintln!(
+                "[ace-music] decoder profile: {label} {:.3} s",
+                self.start.elapsed().as_secs_f64()
+            );
+        }
+    }
+}
+
 impl SpecDecoder {
     /// Load the decoder.
     pub fn from_source(source: &dyn TensorSource) -> Result<Self, String> {
@@ -216,6 +244,8 @@ impl SpecDecoder {
             return Err("the decoder's latents do not match their frame count".into());
         }
 
+        let profile = DecoderProfile::new();
+
         // The bottleneck: two 1x1 convolutions over the channels, with the
         // shortcut added at the end.  The first activation sits on the
         // latents themselves and the second on the first convolution's
@@ -280,6 +310,7 @@ impl SpecDecoder {
             }
         }
 
+        profile.mark("the bottleneck");
         if std::env::var_os("RMI_ACE_DECODER_TRACE").is_some() {
             eprintln!("[ace-music] decoder: the bottleneck is done");
         }
@@ -313,6 +344,7 @@ impl SpecDecoder {
                 [1, 1],
                 1,
             )?;
+            profile.mark(&format!("the head (half {half})"));
             heads.push((head, head_shape));
         }
 
@@ -369,12 +401,14 @@ impl SpecDecoder {
         shape: [usize; 3],
         pool: &Arc<ComputePool>,
     ) -> Result<(Vec<f32>, [usize; 3]), String> {
+        let profile = DecoderProfile::new();
         let mut current = z.to_vec();
         let mut shape = shape;
         for (index, block) in self.stream.iter().enumerate() {
             let (values, next) = block.forward(&current, shape, pool)?;
             current = values;
             shape = next;
+            profile.mark(&format!("the stream's stage {index}"));
             if std::env::var_os("RMI_ACE_DECODER_TRACE").is_some() {
                 eprintln!(
                     "[ace-music] decoder: stage {index} is {}x{}x{}",
@@ -543,9 +577,12 @@ impl Block {
             ];
         }
 
+        let profile = DecoderProfile::new();
+
         // The activation, the 3x3 convolution, the activation again and the
         // transposed convolution.
         let branch = snake2d(x, &self.alpha, &self.inverse_beta, shape);
+        profile.mark("  the first activation");
         let (branch, branch_shape) = conv2d(
             pool,
             &branch,
@@ -558,7 +595,9 @@ impl Block {
             [1, 1],
             1,
         )?;
+        profile.mark("  the 3x3 convolution");
         let branch = snake2d(&branch, &self.alpha, &self.inverse_beta, branch_shape);
+        profile.mark("  the second activation");
         let (branch, transposed_shape) = conv_transpose3d(
             pool,
             &branch,
@@ -574,6 +613,7 @@ impl Block {
                 groups: 1,
             },
         )?;
+        profile.mark("  the transposed convolution");
         // The transposed convolution is a three-dimensional one with a
         // depth of one.
         let mut branch = branch;
@@ -610,6 +650,7 @@ impl Block {
         for (index, value) in branch.iter_mut().enumerate() {
             *value += shortcut[index];
         }
+        profile.mark("  the residual add");
         Ok((branch, branch_shape))
     }
 }
@@ -917,6 +958,12 @@ pub fn decode_stream(
         let slice = &latent
             [window.start * decoder.latent_channels()..window.end * decoder.latent_channels()];
         let audio = decoder.decode(slice, window.end - window.start, pool)?;
+        if std::env::var_os("RMI_ACE_DECODER_PROFILE").is_some() {
+            eprintln!(
+                "[ace-music] decoder profile: the window {}..{} is done",
+                window.start, window.end
+            );
+        }
         // The decoder's waveform is interleaved, so a sample is two values.
         let from = (position - window.start * per_frame) * 2;
         let to = (window.stable - window.start) * per_frame * 2;

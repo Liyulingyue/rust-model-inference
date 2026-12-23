@@ -244,11 +244,35 @@ undoes both when it loads the weights (`src/models/ace_music/decoder.rs`):
 
 The decoder's waveform agrees with the upstream's to **2.8 × 10⁻⁶** over eight
 frames (30 720 stereo samples) and to 3.8 × 10⁻⁶ over two frames. Its
-CPU path is slow, though: the shared convolution kernel is a scalar loop
-and the seven stages cost about 80 gigamultiplies for eight frames (32
-seconds on four threads). The upstream runs the decoder on the device in
-float16; the engine has no device path for it, so a song is a matter of
-minutes.
+CPU path is slow, though: the seven stages cost about 80 gigamultiplies
+for eight frames, and the shared transposed-convolution kernel is a scalar
+gather loop. The upstream runs the decoder on the device in float16.
+
+`RMI_ACE_DECODER_PROFILE=1` prints where the time goes. Measured over
+eight frames on four threads (two branches, so the numbers are per branch):
+
+| stage | the 3×3 convolution | the transposed convolution | the rest |
+| --- | --- | --- | --- |
+| 0 | 0.53 s | 1.69 s | ~0 |
+| 1 | 0.26 s | 1.49 s | ~0 |
+| 2 | 1.24 s | 3.41 s | ~0 |
+| 3 | 3.43 s | 7.75 s | ~0 |
+| 4 | 3.54 s | 10.64 s | ~0 |
+| 5 | 7.32 s | 19.17 s | ~0 |
+| 6 | 6.3 s | 23.1 s | ~0 |
+
+So **three quarters of the decoder's time is the transposed convolution**
+— the upsampler — and a quarter is the 3×3 convolution. The activations,
+the nearest upsample and the residual add are free.
+
+The decoder's 2-D convolutions already have a device path (the shared
+`conv3d_tiled`), so with `--gpu` the 3×3 convolution runs on the device
+and gets 2.5–7× faster: the eight-frame decode goes from **181 s to 134
+s**. The numbers stay good — the device's waveform is **2.68 × 10⁻⁶**
+from the upstream against the CPU's 2.75 × 10⁻⁶, which is the expected
+direction, since the upstream itself runs the decoder on the device in
+float16. The transposed convolution has no device kernel, and it is the
+one that matters.
 
 ### The drafter
 
@@ -414,9 +438,12 @@ never moves. `--no-streaming` (and the HTTP request's `"streaming": false`)
 asks for the upstream's **whole-song** recipe instead: one diffusion pass
 over every frame of the song and one decode.
 
-The decoder has no device path and the shared convolution kernel is a scalar
-loop, so a song takes **minutes** on the CPU: two seconds of music took 1229
-seconds on eight threads.
+The decoder's 2-D convolutions have a device path (the shared
+`conv3d_tiled`), so `--gpu` puts a quarter of the decoder's work on the
+device. Its **transposed** convolution — three quarters of the time — does
+not, and the shared kernel for it is a scalar gather loop, so a song takes
+**minutes** on the CPU: two seconds of music took 1229 seconds on eight
+threads.
 
 ## Change boundary
 
