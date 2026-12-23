@@ -1073,9 +1073,10 @@ impl LightVaeDecoderCore {
                 None => output,
             });
         }
-        feature_to_rgb(&unpatchify(
-            &decoded.ok_or("DreamX LightVAE produced no frames")?,
-        )?)
+        feature_to_rgb(
+            &unpatchify(&decoded.ok_or("DreamX LightVAE produced no frames")?)?,
+            f32::round,
+        )
     }
 }
 
@@ -1120,8 +1121,9 @@ impl VaeDimensions {
     }
 }
 
-fn astronex_vae_contract(
+fn wan22_vae_contract(
     config_json: &str,
+    label: &str,
 ) -> Result<
     (
         VaeDimensions,
@@ -1131,7 +1133,7 @@ fn astronex_vae_contract(
     String,
 > {
     let config: Value = serde_json::from_str(config_json)
-        .map_err(|error| format!("Invalid Astronex Wan VAE config JSON: {error}"))?;
+        .map_err(|error| format!("Invalid {label} Wan VAE config JSON: {error}"))?;
     if config["_class_name"].as_str() != Some("AutoencoderKLWan")
         || config["in_channels"].as_u64() != Some(12)
         || config["out_channels"].as_u64() != Some(12)
@@ -1157,15 +1159,17 @@ fn astronex_vae_contract(
             .map(|values| values.iter().filter_map(Value::as_bool).collect::<Vec<_>>())
             != Some(vec![false, true, true])
     {
-        return Err("Astronex Wan VAE config does not match AutoencoderKLWan contract".into());
+        return Err(format!(
+            "{label} Wan VAE config does not match AutoencoderKLWan contract"
+        ));
     }
     let parse_stats = |name: &str| -> Result<[f32; LATENT_CHANNELS], String> {
         let values = config[name]
             .as_array()
-            .ok_or_else(|| format!("Astronex Wan VAE config missing {name}"))?;
+            .ok_or_else(|| format!("{label} Wan VAE config missing {name}"))?;
         if values.len() != LATENT_CHANNELS {
             return Err(format!(
-                "Astronex Wan VAE config {name} has {}, expected {LATENT_CHANNELS}",
+                "{label} Wan VAE config {name} has {}, expected {LATENT_CHANNELS}",
                 values.len()
             ));
         }
@@ -1175,14 +1179,14 @@ fn astronex_vae_contract(
                 .as_f64()
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite())
-                .ok_or_else(|| format!("Astronex Wan VAE config {name}[{index}] is not finite"))?;
+                .ok_or_else(|| format!("{label} Wan VAE config {name}[{index}] is not finite"))?;
         }
         Ok(output)
     };
     let latent_mean = parse_stats("latents_mean")?;
     let latent_std = parse_stats("latents_std")?;
     if latent_std.iter().any(|&value| value <= 0.0) {
-        return Err("Astronex Wan VAE latents_std must be positive".into());
+        return Err(format!("{label} Wan VAE latents_std must be positive"));
     }
     Ok((VaeDimensions::RELEASED, latent_mean, latent_std))
 }
@@ -1297,6 +1301,12 @@ pub struct Wan22Vae {
     latent_std: [f32; LATENT_CHANNELS],
 }
 
+#[derive(Clone, Copy)]
+enum LatentScale {
+    Std,
+    InverseStd,
+}
+
 impl Wan22Vae {
     pub fn load(source: Arc<dyn TensorSource>, pool: Arc<ComputePool>) -> Result<Self, String> {
         let graph = VaeGraph::load(source.as_ref())?;
@@ -1321,7 +1331,7 @@ impl Wan22Vae {
             .or_else(|| source.metadata("astronex.vae.config"))
             .and_then(|value| value.to_string_val())
             .ok_or("Invalid Astronex metadata astronex.vae.config_json: expected string")?;
-        let (dimensions, latent_mean, latent_std) = astronex_vae_contract(config_json)?;
+        let (dimensions, latent_mean, latent_std) = wan22_vae_contract(config_json, "Astronex")?;
         let prefixed: Arc<dyn TensorSource> = Arc::new(PrefixSource {
             source,
             actual_prefix: "astronex.vae",
@@ -1329,6 +1339,24 @@ impl Wan22Vae {
         let graph = VaeGraph::load_with_dimensions(prefixed.as_ref(), dimensions)?;
         Ok(Self {
             source: Some(prefixed),
+            pool,
+            graph: Some(graph),
+            latent_mean,
+            latent_std,
+        })
+    }
+
+    /// Load the released 48-channel graph using Diffusers latent statistics.
+    /// The tensor source exposes the graph's `dreamx.video_vae.*` names.
+    pub(crate) fn load_diffusers(
+        source: Arc<dyn TensorSource>,
+        pool: Arc<ComputePool>,
+        config_json: &str,
+    ) -> Result<Self, String> {
+        let (dimensions, latent_mean, latent_std) = wan22_vae_contract(config_json, "Diffusers")?;
+        let graph = VaeGraph::load_with_dimensions(source.as_ref(), dimensions)?;
+        Ok(Self {
+            source: Some(source),
             pool,
             graph: Some(graph),
             latent_mean,
@@ -1344,7 +1372,15 @@ impl Wan22Vae {
         &self,
         frame: &RgbImage,
     ) -> Result<VideoLatent, String> {
-        self.encode_frames_core(std::slice::from_ref(frame))
+        self.encode_frames_core(std::slice::from_ref(frame), LatentScale::Std)
+    }
+
+    /// Run the untiled posterior mode with the official F32 inverse standard deviation.
+    pub(crate) fn encode_frames_diffusers(
+        &self,
+        frames: &[RgbImage],
+    ) -> Result<VideoLatent, String> {
+        self.encode_frames_core(frames, LatentScale::InverseStd)
     }
 
     pub fn encode_frames(&self, frames: &[RgbImage]) -> Result<VideoLatent, String> {
@@ -1363,11 +1399,15 @@ impl Wan22Vae {
         if latent_height > TILE_SIZE[0] || latent_width > TILE_SIZE[1] {
             self.encode_frames_tiled(frames)
         } else {
-            self.encode_frames_core(frames)
+            self.encode_frames_core(frames, LatentScale::Std)
         }
     }
 
-    fn encode_frames_core(&self, frames: &[RgbImage]) -> Result<VideoLatent, String> {
+    fn encode_frames_core(
+        &self,
+        frames: &[RgbImage],
+        scale: LatentScale,
+    ) -> Result<VideoLatent, String> {
         validate_frames(frames)?;
         if frames.len() != 1 && !(frames.len() - 1).is_multiple_of(4) {
             return Err("DreamX VAE frame count must be one plus a multiple of four".into());
@@ -1407,11 +1447,18 @@ impl Wan22Vae {
             return Err("Invalid DreamX VAE posterior channels".into());
         }
         let plane = depth * height * width;
-        let mean = normalize_latent_with_stats(
-            &posterior.data[..LATENT_CHANNELS * plane],
-            &self.latent_mean,
-            &self.latent_std,
-        )?;
+        let raw = &posterior.data[..LATENT_CHANNELS * plane];
+        let mean = match scale {
+            LatentScale::Std => {
+                normalize_latent_with_stats(raw, &self.latent_mean, &self.latent_std)?
+            }
+            LatentScale::InverseStd => {
+                let inverse_std = self.latent_std.map(f32::recip);
+                map_latent(raw, |value, channel| {
+                    (value - self.latent_mean[channel]) * inverse_std[channel]
+                })?
+            }
+        };
         trace_vae_checkpoint(
             "astronex.vae.latent",
             [LATENT_CHANNELS, depth, height, width],
@@ -1425,22 +1472,45 @@ impl Wan22Vae {
         let feature = if latent.shape[2] > TILE_SIZE[0] || latent.shape[3] > TILE_SIZE[1] {
             self.decode_frames_tiled(latent)?
         } else {
-            self.decode_frames_core(latent)?
+            self.decode_frames_core(latent, LatentScale::Std)?
         };
-        feature_to_rgb(&feature)
+        feature_to_rgb(&feature, f32::round)
     }
 
-    fn decode_frames_core(&self, latent: &VideoLatent) -> Result<Feature, String> {
+    /// Interpret the latent with the Diffusers Wan normalization and decode without tiling.
+    pub(crate) fn decode_frames_diffusers(
+        &self,
+        latent: &VideoLatent,
+    ) -> Result<Vec<RgbImage>, String> {
+        feature_to_rgb(
+            &self.decode_frames_core(latent, LatentScale::InverseStd)?,
+            f32::round_ties_even,
+        )
+    }
+
+    fn decode_frames_core(
+        &self,
+        latent: &VideoLatent,
+        scale: LatentScale,
+    ) -> Result<Feature, String> {
         let source = self.source()?;
         let graph = self.graph()?;
         let [channels, depth, height, width] = latent.shape;
         if channels != LATENT_CHANNELS {
             return Err("Invalid DreamX VAE latent channels".into());
         }
-        let raw = Feature::new(
-            denormalize_latent_with_stats(&latent.values, &self.latent_mean, &self.latent_std)?,
-            [channels, depth, height, width],
-        )?;
+        let raw = match scale {
+            LatentScale::Std => {
+                denormalize_latent_with_stats(&latent.values, &self.latent_mean, &self.latent_std)?
+            }
+            LatentScale::InverseStd => {
+                let inverse_std = self.latent_std.map(f32::recip);
+                map_latent(&latent.values, |value, channel| {
+                    value / inverse_std[channel] + self.latent_mean[channel]
+                })?
+            }
+        };
+        let raw = Feature::new(raw, [channels, depth, height, width])?;
         trace_vae_checkpoint("astronex.vae.denormalized", raw.shape, &raw.data, false)?;
         let input = graph.latent_input.forward(source, &self.pool, &raw, None)?;
         let mut cache = CausalCache::default();
@@ -1491,7 +1561,7 @@ impl Wan22Vae {
                         .to_image()
                     })
                     .collect();
-                let tile = self.encode_frames_core(&cropped)?;
+                let tile = self.encode_frames_core(&cropped, LatentScale::Std)?;
                 blend_tile(
                     tile.as_slice(),
                     tile.shape(),
@@ -1521,7 +1591,7 @@ impl Wan22Vae {
             for left in tile_starts(latent_width, TILE_SIZE[1], TILE_STRIDE[1])? {
                 let tile_width = TILE_SIZE[1].min(latent_width - left);
                 let tile = crop_latent(latent, top, left, tile_height, tile_width)?;
-                let decoded = self.decode_frames_core(&tile)?;
+                let decoded = self.decode_frames_core(&tile, LatentScale::Std)?;
                 blend_tile(
                     &decoded.data,
                     decoded.shape,
@@ -1648,7 +1718,7 @@ fn unpatchify(input: &Feature) -> Result<Feature, String> {
     Feature::new(output, [3, depth, output_height, output_width])
 }
 
-fn feature_to_rgb(input: &Feature) -> Result<Vec<RgbImage>, String> {
+fn feature_to_rgb(input: &Feature, round: impl Fn(f32) -> f32) -> Result<Vec<RgbImage>, String> {
     let [channels, depth, height, width] = input.shape;
     if channels != 3 {
         return Err("DreamX VAE RGB feature must have three channels".into());
@@ -1663,7 +1733,7 @@ fn feature_to_rgb(input: &Feature) -> Result<Vec<RgbImage>, String> {
             Rgb(std::array::from_fn(|channel| {
                 let value =
                     input.data[(channel * depth + frame) * spatial + pixel].clamp(-1.0, 1.0);
-                ((value + 1.0) * 127.5).round() as u8
+                round((value + 1.0) * 127.5) as u8
             }))
         }));
     }
@@ -2273,7 +2343,7 @@ mod tests {
             "latents_std": vec![0.75f32; 48]
         })
         .to_string();
-        let (_, mean, std) = astronex_vae_contract(&config).unwrap();
+        let (_, mean, std) = wan22_vae_contract(&config, "Astronex").unwrap();
         assert_eq!(mean, [0.125; 48]);
         assert_eq!(std, [0.75; 48]);
     }

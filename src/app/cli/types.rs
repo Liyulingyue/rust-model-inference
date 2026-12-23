@@ -146,6 +146,8 @@ pub struct CliOptions {
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub threads: usize,
+    /// Records malformed explicit values for modes that validate thread flags.
+    pub invalid_threads: bool,
     /// Tri-state: `--thinking` / `--no-thinking`, `None` when neither was
     /// passed. `None` reaches the chat template as an *undefined* variable,
     /// so the model's own training default applies there. The hand-written
@@ -189,6 +191,8 @@ pub struct CliOptions {
     pub use_xvector: XVectorMode,
     pub use_xvector_supplied: bool,
     pub out: Option<PathBuf>,
+    pub duplex: bool,
+    pub edgeinstant_voice: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
     pub realtime_vad: Option<PathBuf>,
@@ -198,6 +202,8 @@ pub struct CliOptions {
     pub wevisone_request: Option<PathBuf>,
     pub wevisone_decoder: Option<PathBuf>,
     pub video_request: Option<PathBuf>,
+    pub world_action_request: Option<PathBuf>,
+    pub world_action_components: Option<PathBuf>,
     pub timestral_request: Option<PathBuf>,
     pub system_one_request: Option<PathBuf>,
     pub decision_request: Option<PathBuf>,

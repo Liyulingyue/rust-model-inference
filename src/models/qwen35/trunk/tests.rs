@@ -1485,6 +1485,79 @@ fn qwen35_dense_attention_value_uses_ggml_padded_reduction() {
     }
 }
 
+#[test]
+fn qwen35_half_kv_uses_the_same_padded_value_reduction_for_dense_and_selected_rows() {
+    use crate::core::scratchpad::KvFormat;
+
+    // Identical keys give uniform scores in both storage formats. The values
+    // vary, cancel, and are exactly representable in F16, isolating the value
+    // reduction from the rounding of K/V when writing the cache.
+    let mut model = tiny_dense_model([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, -0.5]);
+    model.config.n_ctx = 513;
+    model.layers[0].wq = Some(f32_test_weight(
+        vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        2,
+        4,
+    ));
+    let tokens = 257;
+    let input: Vec<f32> = (0..tokens)
+        .flat_map(|i| [1.0, ((i * 13 % 37) as f32 - 18.0) / 16.0])
+        .collect();
+    let positions = vec![[0; 4]; tokens];
+    let all_rows: Vec<Vec<usize>> = (0..tokens).map(|i| (0..=i).collect()).collect();
+    let sparse_rows: Vec<Vec<usize>> = (0..tokens).map(|i| (0..=i).step_by(3).collect()).collect();
+    let pool = ComputePool::new(1);
+    let run = |format, capacity, selected: Option<&[Vec<usize>]>| {
+        let mut cache = match format {
+            KvFormat::F32 => KvCache::new_f32(1, capacity, 2),
+            KvFormat::F16 => KvCache::new_f16(1, capacity, 2),
+        };
+        let mut scratch = Qwen35Scratchpad::new(&model.config, tokens);
+        model
+            .forward_dense_attn_layer_with(
+                &model.layers[0],
+                0,
+                0,
+                1,
+                &input,
+                tokens,
+                &mut cache,
+                &mut scratch,
+                &pool,
+                &positions,
+                Some(0),
+                false,
+                None,
+                selected,
+                false,
+                #[cfg(feature = "parity-trace")]
+                false,
+            )
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    let dense_reference = run(KvFormat::F32, tokens, None);
+    let sparse_reference = run(KvFormat::F32, tokens, Some(&sparse_rows));
+    assert!(dense_reference
+        .iter()
+        .chain(&sparse_reference)
+        .all(|&bits| f32::from_bits(bits).is_finite()));
+    for capacity in [tokens, model.config.n_ctx] {
+        for (name, selected, expected) in [
+            ("dense", None, &dense_reference),
+            ("all rows", Some(all_rows.as_slice()), &dense_reference),
+            ("sparse", Some(sparse_rows.as_slice()), &sparse_reference),
+        ] {
+            let actual = run(KvFormat::F16, capacity, selected);
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&value, &reference)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(value, reference, "{name}: capacity={capacity}, element={i}");
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------
 // Qwen35Session tests
 // ------------------------------------------------------------------
@@ -2336,6 +2409,7 @@ fn qwen35_cpu_failure_stops_inside_recurrent_scan() {
     assert_eq!(actual.1, expected.1);
 }
 
+#[cfg(test)]
 fn recurrent_fixture_session(
     capacity: usize,
     batch_size: usize,
@@ -2576,6 +2650,7 @@ fn qwen35_mixed_boundaries_preserve_prompt_and_decode_state() {
     }
 }
 
+#[cfg(test)]
 fn snapshot_qwen35_recurrent_state(
     session: &Qwen35Session<'_, '_>,
 ) -> (usize, usize, Vec<u32>, Vec<u32>, Vec<u32>) {
@@ -2621,6 +2696,7 @@ fn snapshot_qwen35_recurrent_state(
     (session.processed_tokens(), committed, kv, conv, ssm)
 }
 
+#[cfg(test)]
 fn run_qwen35_recurrent_fixture(
     prompt_len: usize,
     batch_size: usize,
@@ -2910,6 +2986,214 @@ fn dense_kv_snapshots_return_token_major_post_rotary_values() {
         snapshots[0].value,
         [100.0, 110.0, 120.0, 130.0, 101.0, 111.0, 121.0, 131.0]
     );
+}
+
+#[test]
+fn feature_session_keeps_its_output_contract_across_window_resets() {
+    let mut model = tiny_dense_session_model();
+    let mut session = Qwen35Session::new_for_features(
+        &mut model,
+        2,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    #[cfg(feature = "parity-trace")]
+    if super::trace::token_major() {
+        return;
+    }
+    for _ in 0..3 {
+        session.reset();
+        session.enable_hidden_rows(&[]).unwrap();
+        let logits = session.step(&[1.0; 8], 2, &[[0; 4], [1; 4]]).unwrap();
+        assert!(logits.is_empty());
+        assert_eq!(session.last_hidden(2).unwrap().len(), 8);
+    }
+}
+
+#[test]
+fn independent_feature_windows_reset_on_success_and_error() {
+    let mut model = tiny_dense_session_model();
+    let mut s = Qwen35Session::new_for_features(
+        &mut model,
+        2,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    let positions = [[0; 4], [1; 4]];
+    let expected = s.independent_rows(&[1.; 8], &positions).unwrap();
+    assert_eq!(expected.len(), 8);
+    s.step_features(&[0.5; 4], &positions[..1]).unwrap();
+    assert!(s.independent_rows(&[0.5; 4], &positions).is_err());
+    assert_eq!(expected, s.independent_rows(&[1.; 8], &positions).unwrap());
+    s.step_features(&[0.5; 8], &positions).unwrap();
+}
+
+#[test]
+fn half_kv_snapshots_include_both_prefill_and_decode_at_odd_capacity() {
+    let mut model = tiny_dense_session_model();
+    let mut session = Qwen35Session::new_with_kv(
+        &mut model,
+        3,
+        2,
+        session_pool(),
+        crate::compute::ComputePolicy::Cpu,
+        crate::core::scratchpad::KvFormat::F16,
+    )
+    .unwrap();
+    session.step(&[0.0; 8], 2, &[[0; 4], [1; 4]]).unwrap();
+    session.step(&[0.0; 4], 1, &[[2; 4]]).unwrap();
+    let KvCache::F16(cache) = session.kv_cache_mut() else {
+        panic!("requested F16 KV");
+    };
+    for i in 0..12 {
+        cache.k[i] = crate::ops::f32_to_f16(i as f32);
+        cache.v[i] = crate::ops::f32_to_f16(100. + i as f32);
+    }
+    let snapshots = session.dense_kv_snapshots(&[0], 3).unwrap();
+    assert_eq!(snapshots[0].shape(), [3, 1, 4]);
+    assert_eq!(
+        snapshots[0].key,
+        [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]
+    );
+    assert_eq!(
+        snapshots[0].value,
+        [100., 103., 106., 109., 101., 104., 107., 110., 102., 105., 108., 111.]
+    );
+}
+
+/// Exercise packed KV across two layers, grouped queries, chunk boundaries,
+/// the 256-score boundary, and subsequent single-token decoding.
+#[cfg(test)]
+fn half_kv_logit_fixture(
+    format: crate::core::scratchpad::KvFormat,
+    policy: ComputePolicy,
+) -> Vec<Vec<f32>> {
+    let mut model = tiny_dense_layered_model(2);
+    model.config.n_ctx = 263;
+    model.config.n_head = 2;
+    model.config.key_length = 2;
+    model.config.value_length = 2;
+    model.config.rope_dimension_count = 2;
+    let weight = |rows, phase| {
+        f32_test_weight(
+            (0..4 * rows)
+                .map(|i| ((i * 7 + phase) % 17) as f32 / 13.0 - 0.6)
+                .collect(),
+            4,
+            rows,
+        )
+    };
+    for (index, layer) in model.layers.iter_mut().enumerate() {
+        let phase = index * 3;
+        layer.wq = Some(weight(8, phase));
+        layer.wk = Some(weight(2, phase + 1));
+        layer.wv = Some(weight(2, phase + 2));
+        layer.wo = Some(weight(4, phase + 3));
+        layer.attn_q_norm = Some(vec![0.75, 1.0]);
+        layer.attn_k_norm = Some(vec![1.0, 0.75]);
+        layer.ffn_gate = Some(weight(4, phase + 4));
+        layer.ffn_up = Some(weight(4, phase + 5));
+        layer.ffn_down = Some(weight(4, phase + 6));
+    }
+    model.output_weight = f32_test_weight(
+        vec![
+            1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, -0.25, 0.0, 0.0,
+            0.0, 0.0, 0.25, 0.0, 0.0, 0.0, -0.25, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, -0.25,
+        ],
+        4,
+        8,
+    );
+    let input: Vec<f32> = (0..259)
+        .flat_map(|i| {
+            [
+                1.0 + (i % 3) as f32 / 7.0,
+                ((i % 11) as f32 - 5.0) / 7.0,
+                0.5 + (i % 5) as f32 / 6.0,
+                (i % 7) as f32 / 9.0 - 0.4,
+            ]
+        })
+        .collect();
+    let positions: Vec<_> = (0..259).map(|i| [i; 4]).collect();
+    let mut session =
+        Qwen35Session::new_with_kv(&mut model, 263, 64, session_pool(), policy, format).unwrap();
+    #[cfg(feature = "vulkan")]
+    assert_eq!(
+        session.gpu_enabled_for_test(),
+        policy == ComputePolicy::Vulkan
+    );
+
+    let mut start = 0;
+    let mut output = Vec::new();
+    for rows in [255, 2, 1, 1] {
+        let end = start + rows;
+        output.push(
+            session
+                .step(&input[start * 4..end * 4], rows, &positions[start..end])
+                .unwrap(),
+        );
+        start = end;
+    }
+    output
+}
+
+#[cfg(test)]
+fn assert_half_kv_logits_close(reference: &[Vec<f32>], actual: &[Vec<f32>]) {
+    assert_eq!(reference.len(), actual.len());
+    for (step, (expected, logits)) in reference.iter().zip(actual).enumerate() {
+        assert_eq!(expected.len(), 8);
+        assert_eq!(logits.len(), expected.len());
+        assert!(expected.iter().chain(logits).all(|v| v.is_finite()));
+        let greedy = crate::ops::sampling::argmax(expected);
+        // Make sure the fixture has a meaningful winner, even with rounded KV.
+        let margin = expected[greedy]
+            - expected
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &value)| (i != greedy).then_some(value))
+                .fold(f32::NEG_INFINITY, f32::max);
+        assert!(margin > 0.002, "step {step}: logit margin {margin}");
+        assert_eq!(crate::ops::sampling::argmax(logits), greedy, "step {step}");
+        // F16 storage rounds both K and V. Device arithmetic also uses its
+        // own reduction kernels; compare the complete logit vector.
+        let max_abs = expected
+            .iter()
+            .zip(logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_abs <= 0.002, "step {step}: max logit error {max_abs}");
+    }
+}
+
+#[test]
+fn qwen35_half_kv_logits_match_f32_on_cpu() {
+    use crate::core::scratchpad::KvFormat;
+    let reference = half_kv_logit_fixture(KvFormat::F32, ComputePolicy::Cpu);
+    let half = half_kv_logit_fixture(KvFormat::F16, ComputePolicy::Cpu);
+    assert_half_kv_logits_close(&reference, &half);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn qwen35_half_kv_logits_match_cpu_and_f32_on_device() {
+    use crate::core::scratchpad::KvFormat;
+    crate::ops::enable_gpu();
+    let context = crate::ops::get_vulkan_context().unwrap();
+    let cpu_f32 = half_kv_logit_fixture(KvFormat::F32, ComputePolicy::Cpu);
+    let cpu_f16 = half_kv_logit_fixture(KvFormat::F16, ComputePolicy::Cpu);
+    let before = context.submission_count();
+    let gpu_f32 = half_kv_logit_fixture(KvFormat::F32, ComputePolicy::Vulkan);
+    let gpu_f16 = half_kv_logit_fixture(KvFormat::F16, ComputePolicy::Vulkan);
+    assert!(context.submission_count() > before);
+    assert_half_kv_logits_close(&cpu_f32, &gpu_f32);
+    assert_half_kv_logits_close(&cpu_f16, &gpu_f16);
+    assert_half_kv_logits_close(&gpu_f32, &gpu_f16);
 }
 
 #[test]

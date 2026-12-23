@@ -28,7 +28,7 @@
   "base": "054428ea86454b0289e33552fe0b600170acf3d8",
   "build": "cargo build --locked --release --features vulkan --bin rust-model-inference",
   "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
-  "shader_sha256_note": "The kernel in the tree carries the `precise` markings, so its SPIR-V hashes to 8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c. The timings under `measurements` were taken with the kernel before those markings (28d8affc99451d6045288392c994dae340a676dc545bc27857a7d535d2333792); the correctness under `remeasured` was taken with this one. The markings keep the arithmetic from being contracted or reassociated, so the kernel may be slower than the one the timings describe.",
+  "shader_sha256_note": "The kernel in the tree carries the `precise` markings, so its SPIR-V hashes to 8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c. The timings under `measurements` were taken with the kernel before those markings (28d8affc99451d6045288392c994dae340a676dc545bc27857a7d535d2333792) on an Apple M4; `measurements_nvidia` was measured with this kernel on an NVIDIA machine; the correctness under `remeasured` was taken with this kernel. The markings keep the arithmetic from being contracted or reassociated, so the kernel may be slower than the one the Apple M4 timings describe.",
   "timing": "CLI wall seconds including startup, loading, generation and encoding. The four-step series traces one warmup separately per backend and rotates the order in three timed rounds. The twelve-step series uses one additional pair.",
   "four_step_trace": "Time from first DiT patch projection to last output projection. Step boundaries use patch projections. Projection groups [out,in] include host copies and waits. VAE ends at the ffmpeg banner. Device counters are cumulative up to the last DiT projection.",
   "measurements": {
@@ -546,6 +546,116 @@
       "The read-back edge for the grouped projection changes nothing here: before and after it the video is byte for byte the same.",
       "The timings under `measurements` are still the Apple M4 ones and still describe the kernel before the `precise` markings."
     ]
+  },
+  "measurements_nvidia": {
+    "date": "2026-12-23",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 96,
+      "height": 64,
+      "frames": 9,
+      "fps": 16,
+      "steps": [4, 12],
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8
+    },
+    "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+    "timing": "Same protocol as `measurements`: CLI wall seconds including startup, loading, generation and encoding; one warmup per backend and three timed rounds with the backend order rotated; the twelve-step series one run per backend. The machine was shared with another job, so the wall seconds are an upper bound.",
+    "before": "RUST_GPU_TILED=0: the ordinary weight-only projection",
+    "after": "The tiled Q4_K kernel",
+    "measurements": {
+      "before": {
+        "steps_4": {
+          "cpu": {
+            "seconds": [74.36, 74.38, 74.932],
+            "median_s": 74.38,
+            "tiled_q4_k": [0]
+          },
+          "auto": {
+            "seconds": [15.72, 16.056, 17.438],
+            "median_s": 16.056,
+            "tiled_q4_k": [0],
+            "mp4_rmse_over_255_vs_cpu": 0.017064602957401972
+          },
+          "vulkan": {
+            "seconds": [86.812, 87.985, 96.776],
+            "median_s": 87.985,
+            "tiled_q4_k": [0],
+            "mp4_rmse_over_255_vs_cpu": 0.017064602957401972
+          }
+        },
+        "steps_12": {
+          "cpu": {
+            "seconds": [95.389],
+            "median_s": 95.389,
+            "tiled_q4_k": [0]
+          },
+          "auto": {
+            "seconds": [46.226],
+            "median_s": 46.226,
+            "tiled_q4_k": [0],
+            "mp4_rmse_over_255_vs_cpu": 0.023040032504306866
+          },
+          "vulkan": {
+            "seconds": [120.573],
+            "median_s": 120.573,
+            "tiled_q4_k": [0],
+            "mp4_rmse_over_255_vs_cpu": 0.023040032504306866
+          }
+        }
+      },
+      "after": {
+        "steps_4": {
+          "cpu": {
+            "seconds": [75.269, 75.988, 77.169],
+            "median_s": 75.988,
+            "tiled_q4_k": [0]
+          },
+          "auto": {
+            "seconds": [7.638, 8.03, 8.666],
+            "median_s": 8.03,
+            "tiled_q4_k": [1440],
+            "mp4_rmse_over_255_vs_cpu": 0.01642389998697851
+          },
+          "vulkan": {
+            "seconds": [87.035, 87.922, 87.936],
+            "median_s": 87.922,
+            "tiled_q4_k": [1448],
+            "mp4_rmse_over_255_vs_cpu": 0.01558280437693724
+          }
+        },
+        "steps_12": {
+          "cpu": {
+            "seconds": [96.225],
+            "median_s": 96.225,
+            "tiled_q4_k": [0]
+          },
+          "auto": {
+            "seconds": [16.86],
+            "median_s": 16.86,
+            "tiled_q4_k": [4320],
+            "mp4_rmse_over_255_vs_cpu": 0.0234721553183118
+          },
+          "vulkan": {
+            "seconds": [96.552],
+            "median_s": 96.552,
+            "tiled_q4_k": [4344],
+            "mp4_rmse_over_255_vs_cpu": 0.023223509263603892
+          }
+        }
+      }
+    }
   },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
 }

@@ -100,7 +100,7 @@ fn fixture(reply: &'static str, sampling: SamplingLog) -> AppState {
         sampling,
     })));
     text.ranked_sampling = RankedSampling {
-        top_k: true,
+        top_k: Some(0),
         top_p: Some(0.75),
         seed: true,
     };

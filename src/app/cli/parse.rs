@@ -95,6 +95,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--video-request" => {
                 options.video_request = Some(required_path_value(args, &mut i, "--video-request")?);
             }
+            "--world-action-request" => {
+                options.world_action_request =
+                    Some(required_path_value(args, &mut i, "--world-action-request")?);
+            }
+            "--world-action-components" => {
+                options.world_action_components = Some(required_path_value(
+                    args,
+                    &mut i,
+                    "--world-action-components",
+                )?);
+            }
             "--system-one-request" => {
                 options.system_one_request =
                     Some(required_path_value(args, &mut i, "--system-one-request")?);
@@ -441,9 +452,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 i += 1;
             }
             "--threads" => {
-                if i + 1 < args.len() {
-                    options.threads = args[i + 1].parse().unwrap_or(0);
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(threads) => options.threads = threads,
+                        Err(_) => {
+                            options.threads = 0;
+                            options.invalid_threads = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_threads = true;
                 }
             }
             "--dump-logits" => options.dump_logits = true,
@@ -528,6 +547,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     options.gliner2_schema = Some(args[i + 1].clone());
                     i += 1;
                 }
+            }
+            "--duplex" => options.duplex = true,
+            "--edgeinstant-voice" => {
+                let path = args
+                    .get(i + 1)
+                    .filter(|x| !x.starts_with("--") && !x.is_empty())
+                    .ok_or("--edgeinstant-voice requires a GGUF path")?;
+                options.edgeinstant_voice = Some(path.into());
+                i += 1;
             }
             "--tts-model" => {
                 if i + 1 < args.len() {

@@ -1090,6 +1090,68 @@ fence 失败一起落在 `FenceWaitFailed(vk::Result)` 里。⇒ 处置上这两
 ⇒ 结论：**分类表要按「调用方会怎么处置」来分，而不是按「错误来自哪里」来分** ——
 按来源分出来的两类，调用方还是得自己拆。
 
+### 3.21 「慢」和「不能跑」是两件事：软件 ICD 该拒绝还是该放行，取决于**谁在要设备**
+
+`ComputePolicy::context()` 过去把软件 Vulkan ICD（lavapipe / llvmpipe）当作
+「不是加速器」直接报错 ⇒ **在只有软件 ICD 的机器上，`--compute vulkan` 连启动都
+过不去**。但软件 ICD 是**把 shader 跑在宿主 CPU 上**：它比 AVX2/FMA 核慢，却
+**跑得起来**。⇒ **慢与不能跑是两件事**，把「慢」写成「不能跑」，等于把一条能用的
+路堵死。
+
+⇒ 现口径（`src/compute/mod.rs`）：
+
+| 策略 | 软件 ICD 上的行为 |
+|---|---|
+| `--compute vulkan`（严格） | **照用**软件设备，打一行 `compute requested=Vulkan backend=SoftwareIcd note=slower than the CPU kernels hint=use --compute auto for the CPU path`，然后继续跑 |
+| `--compute auto`（自动） | **仍留 CPU**（那里设备不是用户要的那条路），只把 reason 改成「比 CPU 核慢」 |
+| `--compute cpu` | 不碰设备 |
+
+⇒ **自动策略不能跟着放行**：自动策略的整个意义是「挑更快的那条路」，而软件 ICD
+**永远不是更快的那条** ⇒ 放行它等于把默认路径改成慢几十倍。⇒ **要设备的是用户，
+所以放行与否也按「谁在要」分**。
+
+⇒ **提示语要写「慢在哪、还有哪条路」**：只说「比 CPU 慢」不够 —— 用户在
+`--compute vulkan` 下拿到的不是错误，而是**一台慢几十倍的设备**；提示语是这个
+契约唯一的出口 ⇒ 一行里同时给出**事实**（SoftwareIcd）与**出路**
+（`hint=use --compute auto for the CPU path`）。
+
+⇒ **被跳过的探针不改数值，只改闸门**：三个要求 F16 **逐位相等**的探针
+（`check_attention_scores_match_cpu_reduction` / `check_softmax_f16_rounding` /
+`check_attention_value_reduction`）在软件 ICD 上跳过 —— llvmpipe **不融合乘加**，
+F16 舍入本就不同 ⇒ 要求逐位相等就是在要求「两台机器的舍入结构相同」（§1.1）。
+⇒ 但**闸门变松的后果要单独算**：qwen3/qwen35 的整机 Vulkan session 在软件 ICD 上
+从「被拒 → 回落 CPU」变成「在软件设备上跑」⇒ **更慢、且舍入与 CPU 不同** ⇒
+F32 容差探针（`check_qwen3_f32_kv_contract`）必须照跑，它是那道闸门剩下的部分。
+
+⇒ **逐算子 offload 的闸门没动**：`gpu_matmul_active()` 在软件 ICD 上仍为 `false`
+⇒ 整机 forward 在软件设备上、逐算子 matmul 仍留 CPU ⇒ **混合后端**。⇒ 「软件 ICD
+能跑」这句话只对**显式策略**成立。
+
+### 3.22 运行时自带的采样默认值：**声明 `top_k` 就是改既有端点的默认行为**
+
+`RankedSampling.top_k` 从 `bool` 变成 `Option<usize>`（`src/ops/generation_runtime.rs`）：
+
+| 值 | 含义 | 端点行为 |
+|---|---|---|
+| `None` | 这个 runtime 不声明自己的 `top_k` | 端点不下发 `top_k`，采样器取 `SamplingParams::default().top_k`（= 1） |
+| `Some(n)` | 这个 runtime **自带**默认值 `n` | 端点在用户**没指定** `top_k` 时下发 `n` |
+
+⇒ **`Some(0)` 与旧的 `bool = true` 等价**（旧的 `unwrap_or(0)`），所以既有唯一覆盖它
+的 runtime（MiniCPM5）行为**逐位不变**；其余 runtime 的 `None` 与旧的 `false`
+也等价。⇒ **今天没有回归，但契约变了**：从 `bool` 到 `Option<usize>` 的收益是
+「模型可以声明自己的默认值」，代价是**「声明」这个动作本身会改既有端点的默认
+采样**。
+
+⇒ ⇒ **写新 runtime 时的规矩**：`Some(n)` 不是「我支持 top_k」，而是「**我的默认
+top_k 是 n**」⇒ 一旦填 `Some(19)`，既有端点（CLI 与 HTTP）在用户没给 `--top-k`
+时就会按 19 采样，而**用户没要求过这件事** ⇒ 这属于**改既有端点的默认行为**，
+要在 PR 里点名，而不是当成「模型的能力声明」。
+
+⇒ **对称的坑在 `top_p`**：`sampling_support` 的判定同样从布尔改成了按字段判定 ⇒
+将来出现「声明了 `top_k` 但没声明 `top_p`」的 runtime 时，端点会下发 `top_k`
+而旧代码不会 ⇒ **新增字段的默认值要按「老代码会怎么做」来定**，不是按「新代码
+想怎么做」来定。
+
 ## 4. 流程与工具
 
 ### 4.1 默认线程数上限 8 是**护栏**，不是调优常数
@@ -4246,6 +4308,12 @@ vocabulary band 上 ⇒ **不合并**（合并要引入「可选参数」，不�
 `TextRuntime::ranked_sampling() -> RankedSampling`（`{ top_k: bool, top_p: Option<f64>,
 seed: bool }`）。
 
+2026-12-22 #420 补充：`RankedSampling.top_k` 扩展为 `Option<usize>`，将 runtime 的
+top-k 默认值一并放入能力描述。`Some(0)` 表示支持覆盖且默认关闭 top-k 截断，`None`
+表示运行时不接受该覆盖，入口沿用通用默认值。MiniCPM5 和 EdgeInstant 都声明 `Some(0)`。
+已识别的 EdgeInstant 在 CLI 预校验中也使用同一能力值，以便 `--seed`、`--top-k` 和 `--top-p`
+到达原生推理入口。
+
 - **一个答案装两件事**：「收不收 per-request `top_p`」与「模型自己的默认 `top_p`」住在
   同一个值里（默认阈值属于它自己的能力）⇒ 这两件事没法各自漂移。
 - **HTTP 侧**：`parse_request` 的档位判定原先有**两个代理** —— arch 代理
@@ -4564,7 +4632,7 @@ Q6_K_PAIRS + 1`（表尾），名字进 `OPERATOR_SHADER_NAMES`，`Q4_K_TILED_TR
 ⇒ **F1 那条边在这台机器、这个画布上没有动数字**（读早了没发生）⇒ **报告里 q8_0 / q4_k 的
 数字不需要因为 F1 重量**。**真正让记录失效的是 F3**：`q4_k_tiled.json` 里记的
 `shader_sha256` 是 **28d8affc…**（分支尖的 .spv），标 `precise` 后是 **8268d16d…** ⇒
-**分块 Q4_K 那一档要重量**（含它的时间与 `mp4_rmse_over_255_vs_cpu`）⇒ 见 TODO-141。
+**分块 Q4_K 那一档要重量**（含它的时间与 `mp4_rmse_over_255_vs_cpu`）⇒ **已重量，见本节末**。
 
 **分块 Q4_K 那一档（96×64、9 帧、4 步 —— 唯一会启用分块 kernel 的画布，288 个 token ≥ 16）**
 也重量了：设备路径（分块 kernel）**与同权参考 45/45 过**（最大相对 RMSE 2.16e-4，
@@ -4578,4 +4646,30 @@ tiny 画布与 q4_k 的分块画布，45/45 全过，数字与报告逐个检查
 这份 kernel 了 ⇒ **已就地更新**：哈希改成新的，另加一段 `remeasured`（这台机器上的正确性：
 45/45 过、最大相对 RMSE 2.16e-4、`decoded_rmse_over_2` 6.83e-5、`mp4_rmse_over_255_vs_cpu`
 **0.015583**、**分块 dispatch 1448 次、四个网格与 M4 那次逐项相同**），并写明**时间**仍是
-Apple M4 上量的**旧 kernel**（`precise` 会挡住收缩与重结合 ⇒ kernel 可能变慢）⇒ 见 TODO-141。
+Apple M4 上量的**旧 kernel**（`precise` 会挡住收缩与重结合 ⇒ kernel 可能变慢）。
+
+**时间也重量了**（2026-12-23，同一台 NVIDIA 机器，与报告同口径：CLI 墙钟，含启动、加载、
+生成、编码；每档一遍预热 + 三遍计时、三轮轮换后端顺序；12 步那档一遍）⇒ 写回
+`q4_k_tiled.json` 的新段 `measurements_nvidia`：
+
+| 96×64、9 帧、8 线程 | 普通投影（`RUST_GPU_TILED=0`） | 分块 kernel | 设备对 CPU 的像素 RMSE |
+| --- | --- | --- | --- |
+| 4 步 · cpu | 74.38 s | 75.99 s（分块不用于 CPU ✓） | — |
+| 4 步 · auto | 16.06 s | **8.03 s**（1440 次分块） | 0.017065 → **0.016424** |
+| 4 步 · vulkan | 87.99 s | 87.92 s（1448 次分块） | 0.017065 → **0.015583** |
+| 12 步 · cpu | 95.39 s | 96.23 s | — |
+| 12 步 · auto | 46.23 s | **16.86 s**（4320 次分块） | 0.023040 → 0.023472 |
+| 12 步 · vulkan | 120.57 s | **96.55 s**（4344 次分块） | 0.023040 → **0.023224** |
+
+⇒ **分块 kernel 在 auto 档快 2×**（那档 VAE 也在设备上），**在 vulkan 档 12 步快 20%**；4 步的
+vulkan 档两者持平（墙钟的大半在 CPU 侧的 VAE）。**CPU 路径 before 与 after 逐位相同**
+（像素 RMSE 0.000000000、max_abs 0）⇒ 分块 kernel 不碰 CPU 路径。⚠️ 测量时机器上有别人的
+作业 ⇒ **墙钟是上界**（负载平均 3.0）。
+
+**跑一次要多少资源**（实测）：源权重 16.34 GiB，GGUF 按格式 4.01（q4_k）… 26.74 GiB（f32），
+九种全留 84.10 GiB；宿主内存峰值 **原生 Vulkan 5.35 GiB / 原生 CPU 4.39 GiB**（官方 PyTorch
+参考三段 1.46 / 5.69 / 0.53 GiB）；设备侧 arena 常驻 **722 MiB**、静态权重上传 3.31 GB；
+共享内存 10 KiB（分块 kernel）/ 16 KiB（基线）。
+
+**产物**（视频、逐次计时、正确性证据、复现命令）在仓库的 `out/wan21/`（gitignore 覆盖，
+不入库）。

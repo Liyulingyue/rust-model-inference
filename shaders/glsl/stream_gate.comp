@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(std430,binding=3) readonly buffer Norm { float norm[]; };
+layout(push_constant) uniform Params {
+    uint q,k,v,z,beta,alpha,y,state,layer,kh,vh,dim;
+    float eps;
+    uint rows,lanes,mode,repeat_heads,sigmoid;
+} p;
+shared float sums[64];
+void main(){
+    uint i=gl_LocalInvocationID.x, base=(gl_WorkGroupID.y*p.vh+gl_WorkGroupID.x)*128;
+    float a=x[p.y+base+i], b=x[p.y+base+i+64];
+    sums[i]=a*a+b*b;
+    barrier();
+    for(uint n=32;n>0;n>>=1) {
+        if(i<n) sums[i]+=sums[i+n];
+        barrier();
+    }
+    float inv=inversesqrt(sums[0]/128.0+p.eps);
+    for(uint j=i;j<128;j+=64) {
+        float z=x[p.z+base+j];
+        x[p.y+base+j]*=inv*norm[j]*(p.sigmoid!=0?1.0:z)/(1.0+exp(-z));
+    }
+}

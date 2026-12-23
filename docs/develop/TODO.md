@@ -924,6 +924,8 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
+- [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
+      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
 - [ ] **#405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里** ——
       #405 把 `src/vulkan/ops/cached_attention.rs` 重构了（`CachedAttention` 拆成
@@ -6217,6 +6219,39 @@ CPU），nanbeige 还多一层不利因素：权重每个 token 要读两遍（�
 `src/models/llama/trunk/compute_tests.rs::nanbeige_loop_device_matches_cpu`、
 `tests/nanbeige_device.rs`、`examples/vk_model_check.rs`、`docs/usage/llama.md` §3.1。
 
+### TODO-135: EdgeIn-Omni-2B 在 M4 上持续实时全双工
+
+[PR #420](https://github.com/Liyulingyue/rust-model-inference/pull/420) 的
+[分段实测](../../tools/oracle/edgeinstant/streaming.md)和[逐次记录](../../tools/oracle/edgeinstant/streaming-m4.json)
+以 `4827aa35` 为基线。M4 16 GiB、4 线程、F16 KV，以下按优先顺序推进。
+
+- [ ] **监听**。完整 release 关闭跟踪后，BF16、Q8_0 串行监听中位数分别为
+      685、843 毫秒，预热后的 24 窗各自全部超时。分测音频塔卷积、双向注意力和
+      Thinker 前 8 层的投影，评估把音频特征和状态头输入留在设备上，减少每窗
+      819,232 字节的回读。滑窗移动后保留完整双向上下文，验证跨窗复用的正确性。
+- [ ] **语音合成**。固定条件生成 7 帧共 560 毫秒音频，Vulkan 用时 5.43 秒，
+      同期 MPS 用时 4.70 秒。分别测 Talker、残差码本预测、流式 codec 的提交和等待，
+      评估合并帧内调度、复用中间缓冲，并对照 Auto 的 CPU 合成路径。
+- [ ] **并发调度**。Q8_0 严格 Vulkan 两轮都报麦克风队列满，Auto 播放 0.96 秒
+      累计停顿 235～1040 毫秒。按录放截止时间安排设备任务，检查积压期间的插话、
+      取消、播放确认和重答。手动模式逐帧返回状态，自动模式另报合并数与漏检情况。
+- [ ] **话轮判断**。追踪从语音结束到动作返回的各段排队时间。尝试复用未变化的
+      对话前缀和媒体特征，核对三个位置的隐藏状态。30 帧自动回放只有 7 次状态读取，
+      从采集开始到返回 `listen` 用了 10.14 秒。
+- [ ] **新对话首段**。Q8_0 Auto 从提交到首段 PCM 等待 10.65～12.87 秒。
+      拆分首次设备初始化、权重上传、预填充和首帧合成，评估预热与跨会话共享只读权重，
+      同时记录峰值内存，验证新回答不会继承上次的 KV 和递归状态。单列朗读静音前缀命中。
+
+**验收**。按[复现步骤](../../tools/oracle/edgeinstant/README.md)在同机相近负载下交替跑
+原版 MPS 和 Rust，分开记录冷启动与预热后的中位数、P95 和超时次数。用
+`duplex_clock.py` 复测 BF16、Q8_0 的 Auto 与严格 Vulkan，再用长对话和真实音频设备
+检查持续录放。目标为每 160 毫秒收到监听状态、每 80 毫秒供给一帧音频，零预缓冲下
+无停顿、无队列溢出，打断后历史只包含已确认播放的文字。
+
+每项改动复跑 CPU、Auto、Vulkan 和两种 KV 的对齐。固定条件核对码本、EOS、播放位置与
+波形，允许有损加速算子按误差验收。另查 Q8_0 加 F32 KV 对官方浮点参考的最大绝对差
+0.02429 超过 0.02，以及 Q8_0 Vulkan 独立朗读多出一帧的问题，保留原阈值。
+
 ### TODO-136: 波形输出模型的量化档验收协议 —— ASR 回读已落地，剩语料矩阵 / 客观指标 / 盲评 / 门槛
 
 **状态**（2026-12-21 自 TODO-004 结案时带出；同日补上第一块实现）：Breeze 的量化档位轴已结案
@@ -6412,37 +6447,3 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
 `ranked_sampling()` 契约）、`src/ops/generation_runtime.rs`、
 `src/app/server/api.rs`（`sampling_support`）、TODO-126。
 
-### TODO-141: Wan2.1 的报告数字要在**有权重的机器**上重量 —— 读回的那条边与 `precise` 都会改漂移
-
-**状态**（2026-12-22 审阅 `gouzil-bot:codex/wan21-t2v-1-3b` 时撞上；同日已在 NVIDIA 机器上
-重量过 q8_0 / q4_k 的 tiny 画布）：分支的报告（`tools/oracle/wan21/`：54 次生成、CLI/HTTP
-对齐、CPU/Vulkan 对齐、RMSE 表）是在 **Apple M4 / MoltenVK** 上量的，审阅发现的两处里
-**只有一处真的让记录失效**：
-
-1. ~~**读回缺的那条边**~~ —— **已核，这条不改数字**（2026-12-22，NVIDIA 机器，官方权重
-   pinned revision，q8_0 与 q4_k 两个 GGUF 与报告里记录的 bundle **逐字节一致**）：
-   `record_group_matmul` 在函数内部提交、把输出区域返回给调用方去读 ⇒ 读到的**可能是上次
-   调用留在同一区域里的旧值** ⇒ 但**实测没有发生**：改前 / 改后各跑 3 遍，44 个检查点
-   **逐位相同**（RMSE 0.000e+00），MP4 的 SHA256 也相同 ⇒ **报告里的 q8_0 / q4_k 数字不
-   需要因为这条边重量**（与同权参考的实现一致性 45/45 过，最大相对 RMSE 8.90e-6 /
-   7.71e-6，阈值 3e-3）。
-2. **新 shader 的 `precise`** —— **数字没失效，但记录失效了**：`tools/oracle/wan21/q4_k_tiled.json`
-   记的 `shader_sha256` 是分支尖的 .spv（**28d8affc…**），标 `precise` 后是
-   **8268d16d…** ⇒ 记录不再指向它量过的那份 kernel ⇒ **要重量**：96×64、9 帧、4/12 步的
-   **时间**（`precise` 会挡住收缩与重结合 ⇒ kernel 可能变慢）、`mp4_rmse_over_255_vs_cpu`、
-   以及与同权参考的一致性。
-   ⇒ **正确性已经核过**（同日，NVIDIA 机器）：分块那一档**与同权参考 45/45 过**
-   （最大相对 RMSE 2.16e-4，`decoded_mp4` 的 normalized_rmse 0.017797 ≤ 0.03），
-   设备对 CPU 的 `mp4_rmse_over_255` **0.015583**（报告里 0.016538737）⇒ **量级一致**。
-
-**已做**：正确性已在这台机器上核过并写回 `tools/oracle/wan21/q4_k_tiled.json` 的新段
-`remeasured`（45/45 过、最大相对 RMSE 2.16e-4、`decoded_rmse_over_2` 6.83e-5、
-`mp4_rmse_over_255_vs_cpu` 0.015583、分块 dispatch 1448 次且四个网格与 M4 那次逐项相同），
-顶层的 `shader_sha256` 也换成了新的（8268d16d…）并注明**时间**那段仍是 M4 上量的**旧
-kernel**。
-
-**剩下要做的事**：**只有时间** —— 在一台**空闲**的机器上重量 q4_k 分块那一档的时间（4 步与
-12 步、CPU / Auto / Vulkan 三档，轮换顺序各三轮），把新时间写回 `measurements` ⇒
-然后本条即可结案。**参考环境与权重都已就位**（NVIDIA 机器：官方权重 + 报告同款
-torch 2.8.0+cpu / transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`），
-缺的只是**机器空闲**。

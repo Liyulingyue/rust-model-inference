@@ -108,6 +108,14 @@ BASELINE = [
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    # With no pending GPU work, ticket zero is the first turn to be served.
+    "src/models/edgeinstant/device/mod.rs::Schedule",
+    # A new microphone has no prior observation, onset or pending turn.
+    "src/models/edgeinstant/duplex.rs::Detector",
+    # A reply starts unfinished with no emitted text, frame offsets or ACK.
+    "src/models/edgeinstant/duplex.rs::Playback",
+    # Empty, equally sized K/V queues precede the first speech frame.
+    "src/models/edgeinstant/net.rs::Attention",
     "src/models/flung/config.rs::GenerationDefaults",
     "src/models/flung/model.rs::LayerCache",
     "src/models/funasr/config.rs::FunAsrConfig",
@@ -129,6 +137,14 @@ BASELINE = [
     "src/models/minicpm5_moe/tool_xml.rs::Phase",
     "src/models/minicpm5_moe/tool_xml.rs::Scanner",
     "src/models/minicpmv/vision.rs::MiniCpmV47Scratch",
+    "src/models/motubrain2/dit.rs::Kv",
+    "src/models/motubrain2/dit.rs::Qkv",
+    "src/models/motubrain2/dit/device/layout.rs::Inventory",
+    "src/models/motubrain2/dit/device/layout.rs::Memory",
+    "src/models/motubrain2/dit/device/mod.rs::Profile",
+    "src/models/motubrain2/dit/device/record.rs::Counts",
+    "src/models/motubrain2/dit/device/record.rs::Rms",
+    "src/models/motubrain2/dit/device/schedule.rs::Cost",
     "src/models/ocria/layout/decode.rs::DecodeOptions",
     "src/models/ocria/layout/decode.rs::Grid",
     "src/models/ocria/layout/features.rs::ImgInput",
@@ -151,6 +167,8 @@ BASELINE = [
     "src/models/qwen35/trunk/features.rs::FeatureExtractor",
     "src/models/qwen35/trunk/qwen4_qsa.rs::QsaCache",
     "src/models/qwen35/trunk/scratch.rs::RecurrentReplay",
+    # No device or prefix exists before the first successful inference.
+    "src/models/qwen35/trunk/session/resident.rs::DecoderCache",
     "src/models/qwen35/trunk/session.rs::MtpGeneration",
     "src/models/qwen4/forward.rs::StageTimings",
     "src/models/qwen_drive/scene.rs::SceneMeta",
@@ -173,6 +191,8 @@ BASELINE = [
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
+    # The first microphone window has no previous FFT columns to reuse.
+    "src/ops/audio/frontend.rs::RollingMel",
     "src/ops/generation_runtime.rs::CollectSink",
     "src/ops/generation_runtime.rs::SamplingParams",
     "src/ops/kernel/trellis/decode.rs::Window",
@@ -191,6 +211,7 @@ BASELINE = [
     "src/vulkan/ops.rs::ActivationContracts",
     "src/vulkan/ops.rs::GpuMatmulMode",
     "src/vulkan/ops.rs::GpuWeightLayout",
+    "src/vulkan/ops/linear_graph.rs::GraphStats",
     "src/vulkan/ops/trellis.rs::TrellisBindings",
     "tests/lfm3_synthetic.rs::Source",
     "tests/nanbeige.rs::MapTensorSource",
