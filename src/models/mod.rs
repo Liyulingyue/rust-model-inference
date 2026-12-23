@@ -50,6 +50,7 @@ pub mod mage_vl;
 pub mod mellum;
 pub mod minicpm5_moe;
 pub mod minicpmv;
+pub mod motubrain2;
 pub mod nemotron_h;
 pub mod nemotron_reuse;
 pub mod occamy;

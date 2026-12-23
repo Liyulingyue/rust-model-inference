@@ -3,6 +3,7 @@ mod bandwidth;
 mod cached_attention;
 mod expert_window;
 mod external_kv;
+pub(crate) mod linear_graph;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
@@ -1240,6 +1241,16 @@ impl From<GpuWeightFormat> for GpuMatmulSpec {
 }
 
 impl GpuMatmulSpec {
+    fn transpose_element_bytes(self, n_in: usize) -> Option<usize> {
+        if self.mode != GpuMatmulMode::Prepared || !n_in.is_multiple_of(2) {
+            return None;
+        }
+        match self.format {
+            GpuWeightFormat::BF16 => Some(2),
+            GpuWeightFormat::F32 => Some(4),
+            _ => None,
+        }
+    }
     pub(crate) fn prepared(weight: &crate::ops::kernel::Weight<'_>) -> Result<Self, VulkanError> {
         let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
         Ok(format.with_mode(if weight.kernel.keeps_f32_activation() {
@@ -2632,6 +2643,76 @@ impl BatchedLinearRuntime {
     /// The arena this runtime records into.
     pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
         &self.ops
+    }
+
+    pub(crate) fn prefer_tiled_q4_0_weight_only(&mut self) {}
+
+    fn from_ops(
+        ops: Qwen3Ops<'static>,
+        layout: BatchedLinearLayout,
+        descriptor_capacity: usize,
+    ) -> Self {
+        Self {
+            ops: std::mem::ManuallyDrop::new(ops),
+            layout,
+            weights: HashMap::new(),
+            grouped_weights: HashMap::new(),
+            weight_capacity: descriptor_capacity.saturating_sub(1),
+            transpose_scratch: Vec::new(),
+            staging: None,
+            #[cfg(test)]
+            begin_commands: TokenCommands::begin,
+        }
+    }
+
+    fn weight_slot(
+        &mut self,
+        bytes: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(WeightCacheKey, GpuWeightLayout, Option<GpuBuffer>), VulkanError> {
+        let layout = spec.device_layout(self.ops.context);
+        let key = (
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            n_in,
+            n_out,
+            layout == GpuWeightLayout::Transposed,
+        );
+        if let Some((buffer, bindings)) = self.weights.get(&key) {
+            if bindings.weight_format(1)? != spec.format || bindings.weight_mode != spec.mode {
+                return Err(VulkanError::UnsupportedShape(
+                    "cached weight mode changed".into(),
+                ));
+            }
+            return Ok((key, layout, Some(*buffer)));
+        }
+        self.reserve_descriptor()?;
+        Ok((key, layout, None))
+    }
+
+    fn install_weight(
+        &mut self,
+        key: WeightCacheKey,
+        buffer: GpuBuffer,
+        spec: GpuMatmulSpec,
+        layout: GpuWeightLayout,
+    ) -> Result<(), VulkanError> {
+        let bindings = match self.ops.bind_weight_buffers_mode_layout(
+            &[buffer],
+            &[spec.format],
+            spec.mode,
+            layout,
+        ) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                unsafe { self.ops.context.destroy_buffer(&buffer) };
+                return Err(error);
+            }
+        };
+        self.weights.insert(key, (buffer, bindings));
+        Ok(())
     }
 
     pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
@@ -5139,6 +5220,18 @@ impl AttentionRuntime {
             self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn forward_noncausal_tiled_with_math(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        _math: crate::ops::nn::AttentionMath,
+    ) -> Result<(), VulkanError> {
+        self.forward_noncausal_tiled(q, k, v, output, spec)
     }
 
     /// Full attention when `window == 0`. Otherwise query `p` only sees keys in
@@ -12470,40 +12563,43 @@ fn matmul_rows_push(
                 32
             };
     }
-    if format == GpuWeightFormat::BF16 && bindings.weight_mode != GpuMatmulMode::RoundedBf16 {
-        push[1] = if crate::ops::has_avx2_fma() && n_in >= 8 {
-            8
-        } else if crate::ops::has_neon() && n_in >= 4 {
-            4
-        } else {
-            0
+    if format == GpuWeightFormat::BF16 {
+        push[1] = match bindings.weight_mode {
+            GpuMatmulMode::RoundedBf16 => {
+                // This mode is the host's scalar BF16 contract: the activation is
+                // rounded to BF16, the products of a BF16 weight and a BF16
+                // activation are exact in F32, and the sum is the correctly rounded
+                // one -- the host gets that by accumulating in F64. The device has
+                // to round the same way, so its kernel carries the sum in a
+                // compensated pair and rounds the activation itself.
+                //
+                // The lanes split the columns: four on NEON, eight on AVX2, the
+                // same stream counts the host's vector kernels use. The
+                // compensation is what makes the split safe -- the sum stays the
+                // correctly rounded one whatever order the lanes add up in -- and
+                // the shared weight read over four token rows is what makes it
+                // fast.
+                //
+                // The serial lane is the fallback for a host without a vector
+                // kernel: it is the compensated sum the contract pins, and it is
+                // the path this mode used everywhere before.
+                if crate::ops::has_avx2_fma() && n_in >= 8 {
+                    8
+                } else if crate::ops::has_neon() && n_in >= 4 {
+                    4
+                } else {
+                    1
+                }
+            }
+            // Two independent outputs per workgroup, each with a parallel
+            // tree over 32 lanes. No host SIMD requirement.
+            GpuMatmulMode::F32Activation => 32,
+            _ if crate::ops::has_avx2_fma() && n_in >= 8 => 8,
+            _ if crate::ops::has_neon() && n_in >= 4 => 4,
+            _ => 0,
         };
     }
     if format == GpuWeightFormat::BF16 && bindings.weight_mode == GpuMatmulMode::RoundedBf16 {
-        // This mode is the host's scalar BF16 contract: the activation is
-        // rounded to BF16, the products of a BF16 weight and a BF16
-        // activation are exact in F32, and the sum is the correctly rounded
-        // one -- the host gets that by accumulating in F64. The device has
-        // to round the same way, so its kernel carries the sum in a
-        // compensated pair and rounds the activation itself.
-        //
-        // The lanes split the columns: four on NEON, eight on AVX2, the
-        // same stream counts the host's vector kernels use. The
-        // compensation is what makes the split safe -- the sum stays the
-        // correctly rounded one whatever order the lanes add up in -- and
-        // the shared weight read over four token rows is what makes it
-        // fast.
-        //
-        // The serial lane is the fallback for a host without a vector
-        // kernel: it is the compensated sum the contract pins, and it is
-        // the path this mode used everywhere before.
-        push[1] = if crate::ops::has_avx2_fma() && n_in >= 8 {
-            8
-        } else if crate::ops::has_neon() && n_in >= 4 {
-            4
-        } else {
-            1
-        };
         // The kernel rounds the activation; the serial lane rounds it too.
         //
         // The flag rides in the Q8_K scale-stride slot, which the float

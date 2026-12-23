@@ -14,6 +14,15 @@ pub fn validate_cli_options_with_sampling(
     options: &CliOptions,
     sampling: RankedSampling,
 ) -> Result<(), String> {
+    // The world-action mode owns its own flags, so it is checked before the
+    // other task modes: a world-action request must be refused by the
+    // world-action validator, not answered by another mode's rules.
+    if options.world_action_request.is_some() {
+        return crate::app::world_action::validate_flags(options, options.serve);
+    }
+    if options.world_action_components.is_some() {
+        return Err("--world-action-components requires Motubrain world-action inference".into());
+    }
     if options.video_solver.is_some() || options.video_shift.is_some() {
         return Err(
             "--video-solver and --video-shift require a supported text-to-video model".into(),
