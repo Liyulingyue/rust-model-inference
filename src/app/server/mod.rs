@@ -1,3 +1,4 @@
+mod ace_music;
 pub mod api;
 mod audio;
 mod audio_chat;
@@ -58,7 +59,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE or VoxLock safetensors/ONNX; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)\nMotubrain2.0-Base: --model <Motubrain Base directory|motubrain2.gguf> [--world-action-components components.json] selects POST /v1/world/actions; generation options are unsupported";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE or VoxLock safetensors/ONNX; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)\nACE-Music-V1-Flash: --model <ace.gguf> serves POST /v1/chat/completions (the planning pass) and POST /v1/audio/song (the whole pipeline: {\"caption\",\"lyrics\",\"duration_seconds\",\"seed\",\"steps\",\"sampler\"}); the decoder's convolutions run in the plane-wise form, so a song renders in seconds on the CPU\nMotubrain2.0-Base: --model <Motubrain Base directory|motubrain2.gguf> [--world-action-components components.json] selects POST /v1/world/actions; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -126,7 +127,7 @@ enum Backend {
     /// mmproj metadata says which.
     VibeVoice(VibeVoiceBackend),
     CohereAsr(CohereAsrBackend),
-    AudioEnhancement(Arc<crate::models::audio_enhancement::Model>),
+    AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
     Tts(TtsBackend),
     TagSpeech(speech_output::SpeechBackend),
     AudioChat(audio_chat::AudioChatBackend),
@@ -150,6 +151,10 @@ enum Backend {
     /// script router, four CTC recognizers). Serves `/v1/ocr`.
     Ocria(Arc<crate::models::ocria::Model>),
     Decision(crate::models::decision::Engine),
+    /// ACE-Music-V1-Flash: the language model's text route and the song
+    /// route, which is the whole pipeline -- the plan, the music tokens, the
+    /// diffusion transformer and the spectrogram decoder.
+    AceMusic(ace_music::AceMusicBackend),
     /// Motubrain2.0-Base: the world/action transformer. It answers the
     /// world-action route and nothing else.
     WorldAction(crate::models::motubrain2::Engine),
@@ -161,6 +166,7 @@ impl Backend {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Text(_) | Self::EdgeInstant(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
+            Self::AceMusic(_) => "ace_music",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
             Self::PaddleOcrVl(_) => "paddleocr_vl",
@@ -200,6 +206,7 @@ impl Backend {
             Backend::EdgeInstant(backend) => Some(&backend.text),
             Backend::WeVisOne(wevisone) => Some(&wevisone.text),
             Backend::AudioChat(backend) => Some(&backend.text),
+            Backend::AceMusic(backend) => Some(&backend.text),
             _ => None,
         }
     }
@@ -1613,10 +1620,7 @@ fn build_backend(
     }
     if options.enhance {
         return Ok(Arc::new(Backend::AudioEnhancement(Arc::new(
-            crate::models::audio_enhancement::Model::load(
-                &options.model,
-                options.compute_policy(),
-            )?,
+            crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?,
         ))));
     }
     options.validate_compute_mode()?;
@@ -1904,6 +1908,32 @@ fn build_backend(
                 .transpose()?,
             text,
             speech: speech_output::build_postprocessor(options)?,
+        })));
+    }
+    // The ACE-Music package serves two routes: the language model's own
+    // text route (the planning pass) and the song route, which is the whole
+    // pipeline -- the plan, the music tokens, the diffusion transformer and
+    // the spectrogram decoder.
+    if text.arch == crate::models::ace_music::ARCH {
+        let source = Arc::clone(&text.source);
+        let pool = Arc::clone(&text.pool);
+        let backend_source = Arc::clone(&source);
+        let tokenizer: Arc<dyn crate::core::tokenizer::Tokenizer> =
+            Arc::from(crate::core::tokenizer::load_tokenizer(|key| {
+                source.metadata(key).cloned()
+            })?);
+        let pipeline = crate::models::ace_music::pipeline::AceMusicPipeline::from_source(source)?;
+        return Ok(Arc::new(Backend::AceMusic(ace_music::AceMusicBackend {
+            text,
+            pipeline: std::sync::Mutex::new(pipeline),
+            tokenizer,
+            pool,
+            source: backend_source,
+            defaults: ace_music::Defaults {
+                seed: 42,
+                steps: 16,
+                sampler: crate::models::ace_music::sampler::FlowSampler::Midpoint,
+            },
         })));
     }
     Ok(Arc::new(match wevisone {
@@ -2475,6 +2505,7 @@ fn build_text_from_source(
                     arch.as_str(),
                     crate::models::edgeinstant::ARCH
                         | crate::models::sensenova_loop::ARCH
+                        | crate::models::ace_music::ARCH
                         | "aion_instruct"
                         | "qwen4exp"
                 )
@@ -3178,6 +3209,9 @@ pub fn run_server() {
                 router
             }
         }
+        Backend::AceMusic(backend) => router
+            .merge(api::text_backend_routes(backend.text()))
+            .route("/v1/audio/song", post(ace_music::render)),
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
             "/v1/videos/generations",

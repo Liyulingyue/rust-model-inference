@@ -1,7 +1,7 @@
 use super::types::{
-    AstronexCliOptions, CliOptions, DreamXCliOptions, DreamXOptions, DreamXRefinerOptions,
-    EmbeddingOutput, LongCatCliOptions, PlanningMode, QwenDriveCliOptions, QwenDriveHead,
-    YuE2CliOptions, ZImageCliOptions,
+    AceMusicCliOptions, AstronexCliOptions, CliOptions, DreamXCliOptions, DreamXOptions,
+    DreamXRefinerOptions, EmbeddingOutput, LongCatCliOptions, PlanningMode, QwenDriveCliOptions,
+    QwenDriveHead, YuE2CliOptions, ZImageCliOptions,
 };
 use crate::models::diffusion::astronex_world::{AstronexMode, AstronexOptions};
 use crate::models::diffusion::longcat::LongCatKind;
@@ -194,10 +194,136 @@ pub fn longcat_cli_options(options: &CliOptions) -> Result<Option<LongCatCliOpti
     }))
 }
 
+/// The ACE-Music song route: a caption and a lyric in, a waveform out.
+///
+/// The route is `--song`.  The language model writes the plan and the
+/// music tokens, the diffusion transformer turns them into latents and the
+/// spectrogram decoder renders them.
+pub fn ace_music_cli_options(options: &CliOptions) -> Result<Option<AceMusicCliOptions>, String> {
+    if !options.song {
+        let stray = options.caption.is_some()
+            || options.bpm.is_some()
+            || options.keyscale.is_some()
+            || options.timesignature.is_some()
+            || options.sampler.is_some()
+            || options.song_drafter;
+        return if stray {
+            Err(
+                "--caption, --bpm, --keyscale, --timesignature, --sampler and --song-drafter require --song"
+                    .into(),
+            )
+        } else {
+            Ok(None)
+        };
+    }
+
+    let conflict = if options.yue2 {
+        Some("--yue2")
+    } else if options.tts {
+        Some("--tts")
+    } else if options.edit {
+        Some("--edit")
+    } else if options.audio.is_some() {
+        Some("--audio")
+    } else if options.image.is_some() {
+        Some("--image")
+    } else if options.video.is_some() {
+        Some("--video")
+    } else if options.mmproj.is_some() {
+        Some("--mmproj")
+    } else if options.text_encoder.is_some() {
+        Some("--text-encoder")
+    } else if options.embedding {
+        Some("--embedding")
+    } else if options.jev
+        || options.jev_context.is_some()
+        || !options.jev_questions.is_empty()
+        || options.jev_positive.is_some()
+        || options.jev_output_json
+        || options.jev_multi
+        || !options.jev_blocks.is_empty()
+    {
+        Some("--jev")
+    } else if options.dreamx {
+        Some("--dreamx")
+    } else if options.astronex {
+        Some("--astronex")
+    } else if options.prompt.is_some() {
+        Some("--prompt")
+    } else if options.max_tokens.is_some() {
+        Some("--max-tokens")
+    } else if options.max_context.is_some() {
+        Some("--max-context")
+    } else if options.chat_template.is_some() {
+        Some("--chat-template")
+    } else if options.temperature.is_some() {
+        Some("--temperature")
+    } else if options.top_k.is_some() {
+        Some("--top-k")
+    } else if options.top_p.is_some() {
+        Some("--top-p")
+    } else {
+        None
+    };
+    if let Some(conflict) = conflict {
+        return Err(format!("--song cannot be used with {conflict}"));
+    }
+
+    let model = (!options.model.as_os_str().is_empty())
+        .then(|| options.model.clone())
+        .ok_or("--song requires a non-empty --model")?;
+    let caption = options
+        .caption
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("--song requires a non-empty --caption")?;
+    let out = options
+        .out
+        .clone()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or("--song requires --out")?;
+    if !out
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("wav"))
+    {
+        return Err("--song requires a .wav --out path".into());
+    }
+    let seed = options.seed.unwrap_or(42);
+    let seed = u64::try_from(seed).map_err(|_| "--song requires a non-negative --seed")?;
+    let sampler = match options.sampler.as_deref() {
+        None | Some("midpoint") => crate::models::ace_music::sampler::FlowSampler::Midpoint,
+        Some("euler") => crate::models::ace_music::sampler::FlowSampler::Euler,
+        Some("ab3") => crate::models::ace_music::sampler::FlowSampler::Ab3,
+        Some(other) => {
+            return Err(format!(
+                "--sampler must be one of euler, ab3 or midpoint, got {other:?}"
+            ))
+        }
+    };
+    Ok(Some(AceMusicCliOptions {
+        model,
+        caption,
+        lyrics: options.lyrics.clone().unwrap_or_default(),
+        out,
+        duration_seconds: options.duration_seconds.map(f64::from),
+        bpm: options.bpm.clone(),
+        keyscale: options.keyscale.clone(),
+        timesignature: options.timesignature.clone(),
+        language: options.language.clone(),
+        seed,
+        steps: options.steps.unwrap_or(16),
+        sampler,
+        streaming: !options.no_streaming,
+        drafter: options.song_drafter,
+    }))
+}
+
 pub fn yue2_cli_options(options: &CliOptions) -> Result<Option<YuE2CliOptions>, String> {
     if !options.yue2 {
-        return if options.lyrics.is_some() {
-            Err("--lyrics requires --yue2".into())
+        // The song route takes the lyric too.
+        return if options.lyrics.is_some() && !options.song {
+            Err("--lyrics requires --yue2 or --song".into())
         } else {
             Ok(None)
         };
@@ -246,7 +372,7 @@ pub fn yue2_cli_options(options: &CliOptions) -> Result<Option<YuE2CliOptions>, 
     {
         Some("Qwen-Drive flags")
     } else if options.negative_prompt.is_some()
-        || options.duration_seconds.is_some()
+        || (options.duration_seconds.is_some() && !options.song)
         || options.fps.is_some()
         || options.target_spatial_tokens.is_some()
         || options.refine.is_some()
@@ -492,7 +618,9 @@ pub fn qwen_drive_cli_options(options: &CliOptions) -> Result<Option<QwenDriveCl
 pub fn dreamx_cli_options(options: &CliOptions) -> Result<Option<DreamXCliOptions>, String> {
     let unique_option = if options.negative_prompt.is_some() {
         Some("--negative-prompt")
-    } else if options.duration_seconds.is_some() {
+    } else if options.duration_seconds.is_some() && !options.song {
+        // The song route owns --duration: it is the song's length in
+        // seconds, the same unit the upstream's option carries.
         Some("--duration")
     } else if options.fps.is_some() {
         Some("--fps")
@@ -673,6 +801,7 @@ pub fn z_image_cli_options_with_sampling(
             && !options.tts
             && options.tts_model.is_none()
             && !options.dreamx
+            && !options.song
         {
             Err("--seed requires Z-Image components, --tts or --tts-model".into())
         } else {
