@@ -638,11 +638,28 @@ multiply over nine rows costs nine times a multiply over one. The win of
 speculative decoding is the device's batching, and ACE-Music has no device
 path for its language model yet.
 
-The greedy acceptance is also the reason the feature only works at
-temperature 0: the acceptance compares the draft's token with the token
-the target would write, and a sampled target has no single answer. The
-exact rejection sampling (vLLM's form) is what makes the draft usable at
-the default temperature; it is not in the engine yet.
+### The rejection sampling (2026-12-23)
+
+The greedy acceptance compares the draft's token with the token the target
+would write, and a sampled target has no single answer. The exact
+rejection sampling is what makes the draft usable at the default
+temperature: the draft's proposal is a **draw from its own distribution**
+`q`, it is accepted with the probability `min(1, p(x) / q(x))`, and a
+rejected proposal is replaced by a draw from `norm((p - q)+)`. The result
+is a draw from the target's distribution `p`.
+
+| gate | status |
+| --- | --- |
+| the rejection sampling draws the target's distribution | ✅ 60 000 draws: 0.5 / 0.3 / 0.2 against the target's 0.5 / 0.3 / 0.2 |
+| the target's distribution follows the sampler's chain | ✅ the greedy chain, the top-k and the nucleus |
+| the music stage runs with the rejection sampling | ✅ 50 music tokens, all inside the music block |
+
+The proposal has to be a *draw* from `q`: taking the largest logit breaks
+the theorem, which is why the draft draws when the rejection sampling is
+on and keeps llama.cpp's greedy pick otherwise. The shared DSpark session
+gained the two things that needs — a flag that turns the greedy pick into
+a draw, and the distribution itself — and its own paths are untouched (the
+buffers grow only when the flag is on).
 
 ## Coverage matrix
 

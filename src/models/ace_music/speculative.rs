@@ -300,7 +300,14 @@ where
             session.logits_row(accepted)?
         };
         let proposal = drafts.get(accepted).copied();
-        let decision = accept(&mut logits, proposal, None);
+        // The draft's own distribution over the vocabulary at this
+        // position: the acceptance needs it to weigh the proposal.
+        let distribution = if proposal.is_some() {
+            dflash.draft_distribution(accepted)
+        } else {
+            None
+        };
+        let decision = accept(&mut logits, proposal, distribution);
         if proposal.is_some() && decision.accepted {
             accepted += 1;
             continue;

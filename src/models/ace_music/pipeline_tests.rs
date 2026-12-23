@@ -288,3 +288,50 @@ fn the_speculative_music_stage_writes_the_same_tokens() {
         draft_time.as_secs_f64()
     );
 }
+
+/// The speculative music stage runs with the rejection sampling.
+///
+/// The greedy acceptance is the plain decoding's answer, so it can be
+/// compared with it token for token.  The rejection sampling is the
+/// sampled counterpart: the committed token is a draw from the target's
+/// own distribution, so it cannot be compared with the plain run — but it
+/// has to run, and it has to write the stage's vocabulary.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL"]
+fn the_speculative_music_stage_runs_with_the_rejection_sampling() {
+    let model_path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&model_path), crate::ComponentRole::Llm)
+            .unwrap(),
+    );
+    let tokenizer: Arc<dyn Tokenizer> = Arc::from(
+        crate::core::tokenizer::load_tokenizer(|key| source.metadata(key).cloned()).unwrap(),
+    );
+    let pool = Arc::new(ComputePool::new(8usize));
+
+    let mut request = SongRequest::new("a warm acoustic guitar", "[Instrumental]", 42);
+    request.duration_seconds = Some(2.0);
+    request.drafter = true;
+
+    let mut pipeline = AceMusicPipeline::from_source(Arc::clone(&source)).unwrap();
+    let (plan, music) = pipeline
+        .run_language_model(&request, tokenizer.as_ref(), &pool)
+        .unwrap();
+    assert!(!plan.is_empty());
+    assert!(!music.is_empty());
+    // The music stage's tokens come back as codes: the ids inside the
+    // music block, counted from its first id.
+    let first = pipeline.language_model().config().music_token_first;
+    let last = pipeline.language_model().config().music_token_last;
+    for code in &music {
+        let id = first + code;
+        assert!(
+            id <= last,
+            "the music stage wrote {id}, which is outside the music block"
+        );
+    }
+    println!(
+        "[ace-music] the rejection sampling wrote {} music tokens",
+        music.len()
+    );
+}

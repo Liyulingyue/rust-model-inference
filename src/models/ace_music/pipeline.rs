@@ -765,7 +765,12 @@ fn run_stage(
         Some(drafter) if stage == Stage::Music => {
             session.dspark_set_capture(drafter.taps())?;
             let embedding = drafter.embedding()?;
-            Some(drafter.session(embedding, pool.n_threads(), capacity, DRAFT_ROWS)?)
+            let mut draft = drafter.session(embedding, pool.n_threads(), capacity, DRAFT_ROWS)?;
+            // The rejection sampling needs the draft's proposals to be
+            // draws from its own distribution; the greedy acceptance does
+            // not, and the greedy draft is llama.cpp's.
+            draft.set_sample_drafts(sampling.temperature > 0.0, seed);
+            Some(draft)
         }
         _ => None,
     };
@@ -825,16 +830,47 @@ fn run_stage(
             // The round sees the history the accepted drafts build up: the
             // window penalty looks at the tokens the stage has written.
             let mut round_history = history.clone();
-            let mut accept = |row: &mut Vec<f32>, proposal: Option<u32>, _: Option<&[f32]>| {
-                mask_stage(row, stage, stops, &vocabulary);
-                apply_window_penalty(row, &round_history, sampling.window, sampling.penalty);
-                let token = sampler.sample(row, sampling.temperature, 1.0);
-                let accepted = proposal == Some(token);
-                if accepted {
-                    round_history.push(token);
-                }
-                speculative::Decision { token, accepted }
-            };
+            let mut accept =
+                |row: &mut Vec<f32>, proposal: Option<u32>, distribution: Option<&[f32]>| {
+                    mask_stage(row, stage, stops, &vocabulary);
+                    apply_window_penalty(row, &round_history, sampling.window, sampling.penalty);
+                    // The greedy acceptance compares the draft's token with the
+                    // token the target would write.  The rejection sampling
+                    // weighs the proposal against the target's distribution:
+                    // it accepts it with the probability `min(1, p(x) / q(x))`
+                    // and draws the replacement from `norm((p - q)+)`, so the
+                    // committed token is the target's own draw.
+                    match (proposal, distribution) {
+                        (Some(proposal), Some(distribution)) if sampling.temperature > 0.0 => {
+                            let p = speculative::target_distribution(
+                                row,
+                                sampling.temperature,
+                                sampling.top_k,
+                                sampling.top_p,
+                            );
+                            let q = |id: u32| distribution.get(id as usize).copied().unwrap_or(0.0);
+                            let (token, accepted) = speculative::rejection_sample(
+                                &p,
+                                &q,
+                                proposal,
+                                sampler.rng(sampling.temperature),
+                            );
+                            sampler.commit(token);
+                            if accepted {
+                                round_history.push(token);
+                            }
+                            speculative::Decision { token, accepted }
+                        }
+                        _ => {
+                            let token = sampler.sample(row, sampling.temperature, 1.0);
+                            let accepted = proposal == Some(token);
+                            if accepted {
+                                round_history.push(token);
+                            }
+                            speculative::Decision { token, accepted }
+                        }
+                    }
+                };
             speculative::speculative_step(
                 &mut session,
                 draft,

@@ -336,6 +336,14 @@ runs the target over the whole draft block, and the CPU gains nothing from
 the wider batch — the win of speculative decoding is the device's batching,
 and ACE-Music's language model has no device path yet.
 
+The stage runs with the **rejection sampling** at the default temperature
+and with the greedy acceptance at temperature 0. The rejection sampling is
+vLLM's form: the draft's proposal is a draw from its own distribution
+`q`, it is accepted with the probability `min(1, p(x) / q(x))`, and a
+rejected proposal is replaced by a draw from `norm((p - q)+)`. The result
+is a draw from the target's distribution `p` — the unit test in
+`src/models/ace_music/speculative.rs` measures exactly that.
+
 ## The song route
 
 The CLI renders a song with `--song`:
