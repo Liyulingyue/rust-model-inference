@@ -1,8 +1,8 @@
 # VoxLock
 
-Native Rust CPU adaptation of [arbazsiddiqui/voxlock](https://huggingface.co/arbazsiddiqui/voxlock): causal BSRNN voice isolation with an ECAPA frame-level context encoder and TFMap enrollment attention.
+Native Rust adaptation of [arbazsiddiqui/voxlock](https://huggingface.co/arbazsiddiqui/voxlock): causal BSRNN voice isolation with an ECAPA frame-level context encoder and TFMap enrollment attention.
 
-**Status: Experimental / partial adaptation.** The published F32 safetensors checkpoint and all four official ONNX v2 precision pairs are implemented and numerically aligned on CPU. There are no VoxLock Vulkan kernels; `auto` executes the CPU path and strict `--compute vulkan` is rejected. The CLI and HTTP route accept 16 kHz mono PCM16 WAV; resampling/downmix and the automatic `LiveStream` lock are not implemented.
+**Status: Experimental / partial adaptation.** The published F32 safetensors checkpoint and all four official ONNX v2 precision pairs are implemented and numerically aligned on both CPU and Vulkan. The Vulkan path is hybrid: cross-attention, the six-layer separator (band and band-communication LSTMs, projections, norms, residual) and the masker run on device, while enrollment, STFT/TFMap, band input projection, mask application and ISTFT stay on the host. `--features vulkan` is required for the device path; `auto` selects Vulkan when available and otherwise falls back to CPU, while strict `--compute vulkan` reports a clear error. The CLI and HTTP route accept 16 kHz mono PCM16 WAV; resampling/downmix and the automatic `LiveStream` lock are not implemented.
 
 ## Contract
 
@@ -28,23 +28,15 @@ Native Rust CPU adaptation of [arbazsiddiqui/voxlock](https://huggingface.co/arb
 
 ## Coverage
 
-| Capability | Weights | Compute | Requested backend | CLI | HTTP | Implementation / validation |
-|---|---|---|---|---|---|---|
-| Whole-call isolation | `model.safetensors` F32 | F32 | `cpu` | `--enhance --model <dir|file> ...` | `POST /v1/audio/enhancements` | Implemented / passed |
-| Whole-call isolation | `model.safetensors` F32 | F32 | `auto` | Same | Same | Implemented / passed; actual backend CPU |
-| Whole-call isolation | `model.safetensors` F32 | F32 | `vulkan` | Same, `--compute vulkan` | Server startup | Unimplemented (shared Vulkan kernels absent) / rejection checked |
-| Whole-call isolation | ONNX `enroll` + `chunk` (fp32) | F32 | `cpu` | Same | Same | Implemented / passed |
-| Whole-call isolation | ONNX `enroll` + `chunk` (fp32) | F32 | `auto` | Same | Same | Implemented / passed; actual backend CPU |
-| Whole-call isolation | ONNX `enroll` + `chunk` (fp32) | F32 | `vulkan` | Same | Same | Unimplemented (shared Vulkan kernels absent) / rejection checked |
-| Whole-call isolation | ONNX `enroll_fp16` + `chunk_fp16` | F16 storage, F32 compute | `cpu` | Same | Same | Implemented / passed |
-| Whole-call isolation | ONNX `enroll_fp16` + `chunk_fp16` | F16 storage, F32 compute | `auto` | Same | Same | Implemented / passed; actual backend CPU |
-| Whole-call isolation | ONNX `enroll_fp16` + `chunk_fp16` | F16 storage, F32 compute | `vulkan` | Same | Same | Unimplemented (shared Vulkan kernels absent) / rejection checked |
-| Whole-call isolation | ONNX `enroll` + `chunk_int8` | QInt8 LSTM, F32 compute | `cpu` | Same | Same | Implemented / passed |
-| Whole-call isolation | ONNX `enroll` + `chunk_int8` | QInt8 LSTM, F32 compute | `auto` | Same | Same | Implemented / passed; actual backend CPU |
-| Whole-call isolation | ONNX `enroll` + `chunk_int8` | QInt8 LSTM, F32 compute | `vulkan` | Same | Same | Unimplemented (shared Vulkan kernels absent) / rejection checked |
-| Whole-call isolation | ONNX `enroll` + `chunk_int8_full` | QInt8 LSTM + MatMul, F32 compute | `cpu` | Same | Same | Implemented / passed |
-| Whole-call isolation | ONNX `enroll` + `chunk_int8_full` | QInt8 LSTM + MatMul, F32 compute | `auto` | Same | Same | Implemented / passed; actual backend CPU |
-| Whole-call isolation | ONNX `enroll` + `chunk_int8_full` | QInt8 LSTM + MatMul, F32 compute | `vulkan` | Same | Same | Unimplemented (shared Vulkan kernels absent) / rejection checked |
+| Weights | CPU | Auto (Vulkan build) | Strict Vulkan | CLI / HTTP | Validation |
+|---|---|---|---|---|---|
+| `model.safetensors` F32 | Implemented | Hybrid Vulkan | Hybrid Vulkan | `--enhance --model <dir\|file> ...`, `POST /v1/audio/enhancements` | Passed, 3 s / 9 s |
+| ONNX `enroll` + `chunk` (fp32) | Implemented | Hybrid Vulkan | Hybrid Vulkan | Same | Passed, 3 s / 9 s |
+| ONNX `enroll_fp16` + `chunk_fp16` | Implemented | Hybrid Vulkan | Hybrid Vulkan | Same | Passed, 3 s / 9 s |
+| ONNX `enroll` + `chunk_int8` | Implemented | Hybrid Vulkan | Hybrid Vulkan | Same | Passed, 3 s / 9 s |
+| ONNX `enroll` + `chunk_int8_full` | Implemented | Hybrid Vulkan | Hybrid Vulkan | Same | Passed, 3 s / 9 s |
+
+CPU is always available. In a build without `--features vulkan`, `auto` stays on CPU and strict `--compute vulkan` returns “requires a build with --features vulkan”. In a Vulkan build, `auto` reports `backend=Vulkan` when the device supports the kernels (at least 256 workgroup invocations and 20 KiB shared memory for the wide tiles); otherwise it falls back to CPU with the reason. GPU LSTM weights are stored as FP16 and accumulated in FP32; lossy paths are checked with the tolerances below, not bitwise.
 
 Other upstream formats (BF16, GGUF, Q8_0/Q4_K) are not published by this model; the four official ONNX variants above are the quantized coverage. JEV, text generation, embedding, and tokenizer routes do not apply. The public Rust `Stream` API accepts arbitrary 16 kHz chunks with a pre-enrolled sample and is exercised by the whole-call path; the HTTP/CLI route is non-streaming. Automatic live voice detection (`LiveStream`) is not implemented.
 
@@ -57,13 +49,20 @@ cargo build --locked --profile release-fast \
   --bin rust-model-inference --bin rust-model-server
 ```
 
+For the Vulkan path, add `--features vulkan`. The default build has no Vulkan dependency and stays CPU-only:
+
+```sh
+cargo build --locked --profile release-fast --features vulkan \
+  --bin rust-model-inference --bin rust-model-server
+```
+
 For the safetensors checkpoint, pass the model directory or `model.safetensors`:
 
 ```sh
 target/release-fast/rust-model-inference --enhance \
   --model /path/to/VoxLock \
   --audio input-16k-mono.wav --out isolated.wav \
-  --threads 4 --compute cpu
+  --threads 4 --compute auto
 ```
 
 The official ONNX directory defaults to the FP32 pair. Pass a specific `chunk*.onnx` file to select another official precision; the companion enrollment file is resolved automatically:
@@ -88,7 +87,7 @@ curl --fail -H 'Content-Type: audio/wav' \
   http://127.0.0.1:8080/v1/audio/enhancements --output isolated.wav
 ```
 
-`auto` traces `backend=Cpu`; strict Vulkan is rejected. Invalid media/audio returns HTTP 400, a busy enhancement returns 429, and an unsupported route returns 404.
+Set `RMI_COMPUTE_TRACE=1` to print the chosen backend (`backend=Vulkan` in a Vulkan build, `backend=Cpu` otherwise). Strict `--compute vulkan` is supported with `--features vulkan` and fails clearly when the build or device cannot provide it. Invalid media/audio returns HTTP 400, a busy enhancement returns 429, and an unsupported route returns 404.
 
 ## Reproduce alignment
 
@@ -119,6 +118,8 @@ python tools/oracle/voxlock/reference.py \
   --rust-output /tmp/voxlock-fixtures/rust-mix-fp32.wav
 ```
 
+Repeat the Rust CLI run with `--compute vulkan` (in the `--features vulkan` build) to exercise the hybrid device path; compare both CPU and Vulkan outputs against the same-precision ORT oracle.
+
 `fixture.py` generates deterministic `enroll.wav`, `mix.wav` (3 s), and `full.wav` (9 s, with the first two 3 s segments used as the enrollment speaker). `reference.py` reports max absolute error, RMSE, cosine, model-load/inference time, and pass/fail against the predeclared thresholds. `parity.rs` is a standalone Rust CLI metrics harness for the same comparison; it does not add a Cargo binary target.
 
 The fixed thresholds for Rust versus the **same-precision** ORT output are:
@@ -130,4 +131,4 @@ The fixed thresholds for Rust versus the **same-precision** ORT output are:
 | int8 | 1e-2 | 2e-3 | 0.9999 |
 | int8-full | 2e-2 | 3e-3 | 0.9995 |
 
-F16 and QInt8 paths are intentionally evaluated with numerical tolerances rather than bitwise equality. The measured results, quantization loss relative to FP32, entry/error coverage, and host details are in [validation.md](validation.md); timing data is in [performance.json](performance.json).
+F16 and QInt8 paths, and the GPU FP16-LSTM-weight path, are intentionally evaluated with numerical tolerances rather than bitwise equality. The measured CPU/Vulkan results, quantization loss relative to FP32, entry/error coverage, and host details are in [validation.md](validation.md); original PyTorch and Rust CPU/Vulkan timings are in [performance.json](performance.json).

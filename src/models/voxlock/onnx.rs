@@ -522,28 +522,41 @@ pub(super) fn load_files(
         .iter()
         .enumerate()
         .map(|(group, &(_first, count, bw, _))| {
+            let per_band = 3 * bw;
+            let channels = count * per_band;
+            let w = f32(
+                &chunk,
+                &format!("in_w{group}"),
+                &[count as u64, FEATURE_DIM as u64, per_band as u64],
+            )?;
+            let mut wt = Vec::with_capacity(w.len());
+            for band in 0..count {
+                let start = band * FEATURE_DIM * per_band;
+                wt.extend(transpose2d(
+                    &w[start..start + FEATURE_DIM * per_band],
+                    FEATURE_DIM,
+                    per_band,
+                ));
+            }
             Ok((
                 f32(
                     &chunk,
                     &format!("in_g{group}"),
-                    &[count as u64, (3 * bw) as u64, 1],
+                    &[count as u64, per_band as u64, 1],
                 )?,
                 f32(
                     &chunk,
                     &format!("in_b{group}"),
-                    &[count as u64, (3 * bw) as u64, 1],
+                    &[count as u64, per_band as u64, 1],
                 )?,
-                f32(
-                    &chunk,
-                    &format!("in_w{group}"),
-                    &[count as u64, FEATURE_DIM as u64, (3 * bw) as u64],
-                )?,
+                w,
+                wt,
                 f32(
                     &chunk,
                     &format!("in_c{group}"),
                     &[count as u64, FEATURE_DIM as u64, 1],
                 )?,
-                count * 3 * bw,
+                channels,
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -551,18 +564,21 @@ pub(super) fn load_files(
         .iter()
         .enumerate()
         .map(|(group, &(_, count, bw, _))| {
-            Ok(Linear {
-                w: f32(
+            Ok(Linear::batched(
+                f32(
                     &chunk,
                     &format!("mk_w5_{group}"),
                     &[count as u64, (4 * bw) as u64, 512],
                 )?,
-                b: Some(f32(
+                Some(f32(
                     &chunk,
                     &format!("mk_c5_{group}"),
                     &[count as u64, (4 * bw) as u64, 1],
                 )?),
-            })
+                count,
+                512,
+                4 * bw,
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?;
 
@@ -684,10 +700,12 @@ pub(super) fn load_files(
                     &format!("onnx::LSTM_{}", 3674 + layer * 77),
                     1,
                 )?,
-                band_proj: Linear {
-                    w: transpose2d(&band_proj.0, 256, 128),
-                    b: Some(band_proj_bias),
-                },
+                band_proj: Linear::single(
+                    transpose2d(&band_proj.0, 256, 128),
+                    Some(band_proj_bias),
+                    HIDDEN,
+                    FEATURE_DIM,
+                ),
                 band_comm_norm: (
                     f32(
                         &chunk,
@@ -706,10 +724,12 @@ pub(super) fn load_files(
                     &format!("onnx::LSTM_{}", 3720 + layer * 77),
                     2,
                 )?,
-                band_comm_proj: Linear {
-                    w: comm_proj,
-                    b: Some(comm_proj_bias),
-                },
+                band_comm_proj: Linear::single(
+                    comm_proj,
+                    Some(comm_proj_bias),
+                    2 * HIDDEN,
+                    FEATURE_DIM,
+                ),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -720,16 +740,18 @@ pub(super) fn load_files(
         let mut convs = Vec::new();
         let mut bns = Vec::new();
         for j in 0..7 {
-            convs.push(Conv1d {
-                w: transpose3d(
+            convs.push(Conv1d::new(
+                transpose3d(
                     &f32(&enroll, &format!("{root}.1.convs.{j}.weight"), &[64, 64, 3])?,
                     64,
                     3,
                 ),
-                b: f32(&enroll, &format!("{root}.1.convs.{j}.bias"), &[64])?,
+                f32(&enroll, &format!("{root}.1.convs.{j}.bias"), &[64])?,
                 dilation,
-                pad: dilation,
-            });
+                dilation,
+                64,
+                3,
+            ));
             bns.push([
                 f32(&enroll, &format!("{root}.1.bns.{j}.weight"), &[64])?,
                 f32(&enroll, &format!("{root}.1.bns.{j}.bias"), &[64])?,
@@ -738,12 +760,14 @@ pub(super) fn load_files(
             ]);
         }
         spk_layers.push(SpkLayer {
-            conv0: Conv1d {
-                w: f32(&enroll, &format!("{root}.0.conv.weight"), &[512, 512, 1])?,
-                b: f32(&enroll, &format!("{root}.0.conv.bias"), &[512])?,
-                dilation: 1,
-                pad: 0,
-            },
+            conv0: Conv1d::new(
+                f32(&enroll, &format!("{root}.0.conv.weight"), &[512, 512, 1])?,
+                f32(&enroll, &format!("{root}.0.conv.bias"), &[512])?,
+                1,
+                0,
+                512,
+                1,
+            ),
             bn0: [
                 f32(&enroll, &format!("{root}.0.bn.weight"), &[512])?,
                 f32(&enroll, &format!("{root}.0.bn.bias"), &[512])?,
@@ -756,12 +780,14 @@ pub(super) fn load_files(
             se2_b: f32(&enroll, &format!("{root}.3.linear2.bias"), &[512])?,
             convs: convs.try_into().unwrap(),
             bns: bns.try_into().unwrap(),
-            conv2: Conv1d {
-                w: f32(&enroll, &format!("{root}.2.conv.weight"), &[512, 512, 1])?,
-                b: f32(&enroll, &format!("{root}.2.conv.bias"), &[512])?,
-                dilation: 1,
-                pad: 0,
-            },
+            conv2: Conv1d::new(
+                f32(&enroll, &format!("{root}.2.conv.weight"), &[512, 512, 1])?,
+                f32(&enroll, &format!("{root}.2.conv.bias"), &[512])?,
+                1,
+                0,
+                512,
+                1,
+            ),
             bn2: [
                 f32(&enroll, &format!("{root}.2.bn.weight"), &[512])?,
                 f32(&enroll, &format!("{root}.2.bn.bias"), &[512])?,
@@ -786,73 +812,93 @@ pub(super) fn load_files(
         ));
     }
 
+    let (wq_raw, wq_dims) = matmul_q(&chunk, "onnx::MatMul_3636")?;
+    if wq_dims != [128, 128] {
+        return Err(format!(
+            "VoxLock ONNX query projection shape {wq_dims:?}, expected [128, 128]"
+        ));
+    }
+    let wq = Linear::single(
+        transpose2d(&wq_raw, 128, 128),
+        Some(f32(
+            &chunk,
+            if precision == super::Precision::OnnxInt8Full {
+                "bq_mm_b1.0"
+            } else {
+                "bq"
+            },
+            &[FEATURE_DIM as u64],
+        )?),
+        FEATURE_DIM,
+        FEATURE_DIM,
+    );
+    let (wo_raw, wo_dims) = matmul_q(&chunk, "onnx::MatMul_3646")?;
+    if wo_dims != [128, 128] {
+        return Err(format!(
+            "VoxLock ONNX output projection shape {wo_dims:?}, expected [128, 128]"
+        ));
+    }
+    let wo = Linear::single(
+        transpose2d(&wo_raw, 128, 128),
+        Some(f32(
+            &chunk,
+            if precision == super::Precision::OnnxInt8Full {
+                "bo_mm_b1.0"
+            } else {
+                "bo"
+            },
+            &[FEATURE_DIM as u64],
+        )?),
+        FEATURE_DIM,
+        FEATURE_DIM,
+    );
+    let mk_1 = Linear::batched(
+        f32(&chunk, "mk_w1", &[NBAND as u64, 512, FEATURE_DIM as u64])?,
+        Some(f32(&chunk, "mk_c1", &[NBAND as u64, 512, 1])?),
+        NBAND,
+        FEATURE_DIM,
+        512,
+    );
+    let mk_3 = Linear::batched(
+        f32(&chunk, "mk_w3", &[NBAND as u64, 512, 512])?,
+        Some(f32(&chunk, "mk_c3", &[NBAND as u64, 512, 1])?),
+        NBAND,
+        512,
+        512,
+    );
+    let lw_t = f32(
+        &enroll,
+        "onnx::MatMul_578",
+        &[NBAND as u64, 512, (HEAD_DIM * HEADS) as u64],
+    )?;
+    let wkv = transpose2d(&f32(&enroll, "onnx::MatMul_579", &[128, 256])?, 128, 256);
+    let wkv_t = transpose2d(&wkv, 256, 128);
+
     Ok((
         Weights {
-            wq: Linear {
-                w: {
-                    let (weight, dims) = matmul_q(&chunk, "onnx::MatMul_3636")?;
-                    if dims != [128, 128] {
-                        return Err(format!(
-                            "VoxLock ONNX query projection shape {dims:?}, expected [128, 128]"
-                        ));
-                    }
-                    transpose2d(&weight, 128, 128)
-                },
-                b: Some(f32(
-                    &chunk,
-                    if precision == super::Precision::OnnxInt8Full {
-                        "bq_mm_b1.0"
-                    } else {
-                        "bq"
-                    },
-                    &[FEATURE_DIM as u64],
-                )?),
-            },
-            wo: Linear {
-                w: {
-                    let (weight, dims) = matmul_q(&chunk, "onnx::MatMul_3646")?;
-                    if dims != [128, 128] {
-                        return Err(format!(
-                            "VoxLock ONNX output projection shape {dims:?}, expected [128, 128]"
-                        ));
-                    }
-                    transpose2d(&weight, 128, 128)
-                },
-                b: Some(f32(
-                    &chunk,
-                    if precision == super::Precision::OnnxInt8Full {
-                        "bo_mm_b1.0"
-                    } else {
-                        "bo"
-                    },
-                    &[FEATURE_DIM as u64],
-                )?),
-            },
+            wq,
+            wo,
             in_norm,
             blocks,
             mk_norm: (
                 f32(&chunk, "mk_g", &[NBAND as u64, FEATURE_DIM as u64, 1])?,
                 f32(&chunk, "mk_b", &[NBAND as u64, FEATURE_DIM as u64, 1])?,
             ),
-            mk_1: Linear {
-                w: f32(&chunk, "mk_w1", &[NBAND as u64, 512, FEATURE_DIM as u64])?,
-                b: Some(f32(&chunk, "mk_c1", &[NBAND as u64, 512, 1])?),
-            },
-            mk_3: Linear {
-                w: f32(&chunk, "mk_w3", &[NBAND as u64, 512, 512])?,
-                b: Some(f32(&chunk, "mk_c3", &[NBAND as u64, 512, 1])?),
-            },
+            mk_1,
+            mk_3,
             mk_5,
-            spk_conv: Conv1d {
-                w: transpose3d(
+            spk_conv: Conv1d::new(
+                transpose3d(
                     &f32(&enroll, "spk.layer1.conv.weight", &[512, 80, 5])?,
                     512,
                     5,
                 ),
-                b: f32(&enroll, "spk.layer1.conv.bias", &[512])?,
-                dilation: 1,
-                pad: 2,
-            },
+                f32(&enroll, "spk.layer1.conv.bias", &[512])?,
+                1,
+                2,
+                512,
+                5,
+            ),
             spk_layer1_bn: [
                 f32(&enroll, "spk.layer1.bn.weight", &[512])?,
                 f32(&enroll, "spk.layer1.bn.bias", &[512])?,
@@ -860,9 +906,9 @@ pub(super) fn load_files(
                 f32(&enroll, "spk.layer1.bn.running_var", &[512])?,
             ],
             spk_layers,
-            lw,
+            lw_t,
             lb: f32(&enroll, "lb", &[NBAND as u64, 1, (HEAD_DIM * HEADS) as u64])?,
-            wkv: transpose2d(&f32(&enroll, "onnx::MatMul_579", &[128, 256])?, 128, 256),
+            wkv_t,
             bkv: f32(&enroll, "bkv", &[256])?,
         },
         precision,

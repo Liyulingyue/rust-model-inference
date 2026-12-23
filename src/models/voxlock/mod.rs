@@ -13,6 +13,35 @@ mod safetensors;
 mod signal;
 pub mod weights;
 
+#[cfg(feature = "vulkan")]
+mod gpu;
+#[cfg(feature = "vulkan")]
+pub(super) use gpu::GpuRuntime;
+#[cfg(not(feature = "vulkan"))]
+pub(super) struct GpuRuntime;
+
+#[cfg(not(feature = "vulkan"))]
+impl GpuRuntime {
+    pub(super) fn separator(
+        &self,
+        _feat: &mut [f32],
+        _state: &mut LstmState,
+        _frames: usize,
+    ) -> Result<Vec<f32>, String> {
+        Err("VoxLock GPU path requires a build with --features vulkan".into())
+    }
+
+    pub(super) fn cross_fuse(
+        &self,
+        _feat: &mut [f32],
+        _k: &[f32],
+        _v: &[f32],
+        _frames: usize,
+    ) -> Result<(), String> {
+        Err("VoxLock GPU path requires a build with --features vulkan".into())
+    }
+}
+
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::format::safetensors::SafetensorSource;
@@ -31,6 +60,7 @@ pub const HIDDEN: usize = 256;
 pub const HEADS: usize = 2;
 pub const HEAD_DIM: usize = 64;
 pub const CONTEXT_FRAMES: usize = 298;
+pub(super) const MASKER_TILE: usize = 1200;
 pub const GAIN: f32 = -0.5;
 const SAMPLE_LEN: usize = 3 * SAMPLE_RATE as usize;
 
@@ -60,6 +90,15 @@ impl Precision {
 pub struct Model {
     weights: Arc<Weights>,
     precision: Precision,
+    gpu: Option<Arc<std::sync::Mutex<GpuRuntime>>>,
+    voice_cache: Arc<std::sync::Mutex<Option<VoiceCache>>>,
+}
+
+struct VoiceCache {
+    sample: Vec<f32>,
+    enroll_n: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
 }
 
 fn is_voxlock_safetensors(source: &dyn TensorSource) -> bool {
@@ -95,18 +134,10 @@ pub fn matches_model(path: &Path) -> bool {
 }
 
 /// Load either the official safetensors checkpoint or an ONNX v2 precision pair.
-/// VoxLock has no device kernels; strict Vulkan is rejected instead of falling back.
 pub fn load(path: &Path, compute: ComputePolicy) -> Result<Model, String> {
-    if compute == ComputePolicy::Vulkan {
-        return Err("VoxLock has no Vulkan kernels; use --compute cpu or auto".into());
-    }
     if onnx::is_voxlock_onnx(path) {
         let (weights, precision) = onnx::load(path)?;
-        compute.trace("voxlock", UsedBackend::Cpu, 0);
-        return Ok(Model {
-            weights: Arc::new(weights),
-            precision,
-        });
+        return finish(weights, precision, compute);
     }
     if path.is_dir() {
         let st = path.join("model.safetensors");
@@ -116,11 +147,7 @@ pub fn load(path: &Path, compute: ComputePolicy) -> Result<Model, String> {
         let nested = path.join("onnx/v2");
         if onnx::is_voxlock_onnx(&nested) {
             let (weights, precision) = onnx::load(&nested)?;
-            compute.trace("voxlock", UsedBackend::Cpu, 0);
-            return Ok(Model {
-                weights: Arc::new(weights),
-                precision,
-            });
+            return finish(weights, precision, compute);
         }
         return Err(format!(
             "VoxLock directory {} has neither ONNX enroll/chunk pair nor model.safetensors",
@@ -133,17 +160,45 @@ pub fn load(path: &Path, compute: ComputePolicy) -> Result<Model, String> {
     Err("VoxLock expects model.safetensors or an ONNX v2 directory".into())
 }
 
+fn finish(weights: Weights, precision: Precision, compute: ComputePolicy) -> Result<Model, String> {
+    let mut gpu = None;
+    #[cfg(feature = "vulkan")]
+    if compute != ComputePolicy::Cpu {
+        match gpu::GpuRuntime::new(&weights) {
+            Ok(runtime) => gpu = Some(Arc::new(std::sync::Mutex::new(runtime))),
+            Err(error) if compute == ComputePolicy::Vulkan => {
+                return Err(format!("VoxLock Vulkan runtime: {error}"));
+            }
+            Err(error) => eprintln!(
+                "compute requested=Auto backend=Cpu reason=voxlock_gpu_init_failed: {error}"
+            ),
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    if compute == ComputePolicy::Vulkan {
+        return Err("VoxLock requires a build with --features vulkan".into());
+    }
+    let backend = if gpu.is_some() {
+        UsedBackend::Vulkan
+    } else {
+        UsedBackend::Cpu
+    };
+    compute.trace("voxlock", backend, 0);
+    Ok(Model {
+        weights: Arc::new(weights),
+        precision,
+        gpu,
+        voice_cache: Arc::new(std::sync::Mutex::new(None)),
+    })
+}
+
 fn load_safetensors(path: &Path, compute: ComputePolicy) -> Result<Model, String> {
     let source = SafetensorSource::open(&[path])?;
     if !is_voxlock_safetensors(&source) {
         return Err("safetensors checkpoint is not VoxLock".into());
     }
     let weights = safetensors::load(&source)?;
-    compute.trace("voxlock", UsedBackend::Cpu, 0);
-    Ok(Model {
-        weights: Arc::new(weights),
-        precision: Precision::Safetensors,
-    })
+    finish(weights, Precision::Safetensors, compute)
 }
 
 impl Model {
@@ -164,10 +219,43 @@ impl Model {
             return Ok(Vec::new());
         }
         let (enroll_n, k, v) = self.enroll(sample)?;
+        if mix.len() > PAD && mix.len() % HOP == 0 {
+            let frames = 1 + mix.len() / HOP;
+            if frames <= MASKER_TILE {
+                let mut padded = Vec::with_capacity(mix.len() + 2 * PAD);
+                for index in (1..=PAD).rev() {
+                    padded.push(mix[index]);
+                }
+                padded.extend_from_slice(mix);
+                for index in (mix.len() - PAD - 1..mix.len() - 1).rev() {
+                    padded.push(mix[index]);
+                }
+                let mut state = LstmState::new();
+                let frames_out = self.chunk_model(&padded, &enroll_n, &k, &v, &mut state)?;
+                let done = frames * HOP;
+                let mut ola = vec![0.0; N_FFT + done];
+                let mut env = vec![0.0; N_FFT + done];
+                for frame in 0..frames {
+                    let start = frame * HOP;
+                    for index in 0..N_FFT {
+                        ola[start + index] += frames_out[frame * N_FFT + index];
+                        env[start + index] += signal::WIN2[index];
+                    }
+                }
+                let mut out = vec![0.0; mix.len()];
+                for (index, value) in out.iter_mut().enumerate() {
+                    let energy = env[PAD + index];
+                    *value = ola[PAD + index] / if energy > 1e-11 { energy } else { 1.0 } * GAIN;
+                }
+                return Ok(out);
+            }
+        }
         let mut stream = Stream {
             model_ref: Model {
                 weights: self.weights.clone(),
                 precision: self.precision,
+                gpu: self.gpu.clone(),
+                voice_cache: self.voice_cache.clone(),
             },
             voice: (enroll_n, k, v),
             state: LstmState::new(),
@@ -180,7 +268,7 @@ impl Model {
             n_in: 0,
             n_out: 0,
         };
-        let mut out = stream.push(mix, 100)?;
+        let mut out = stream.push(mix, MASKER_TILE)?;
         out.extend(stream.flush()?);
         out.truncate(mix.len());
         Ok(out)
@@ -213,6 +301,13 @@ impl Model {
     pub(super) fn enroll(&self, sample: &[f32]) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
         validate_sample(sample)?;
         let sample = fit_sample(sample);
+        if let Ok(cache) = self.voice_cache.lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.sample == sample {
+                    return Ok((cached.enroll_n.clone(), cached.k.clone(), cached.v.clone()));
+                }
+            }
+        }
         let padded = signal::reflect_pad(&sample, PAD);
         let (re, im) = signal::stft(&padded, HOP, &signal::HANN);
         let frames = padded.len() / HOP - (N_FFT / HOP) + 1;
@@ -237,6 +332,14 @@ impl Model {
         let (fbank, fbank_frames) = signal::kaldi_fbank(&sample)?;
         let emb = self.weights.speaker_frame_level(&fbank, fbank_frames)?;
         let (k, v) = self.weights.enroll_kv(&emb);
+        if let Ok(mut cache) = self.voice_cache.lock() {
+            *cache = Some(VoiceCache {
+                sample,
+                enroll_n: enroll_n.clone(),
+                k: k.clone(),
+                v: v.clone(),
+            });
+        }
         Ok((enroll_n, k, v))
     }
 
@@ -282,16 +385,28 @@ impl Model {
             self.weights
                 .band_input(group, &sub, &mut feat, first * FEATURE_DIM, frames);
         }
-        self.weights.cross_fuse(&mut feat, k, v, frames);
-        self.weights.separator(&mut feat, state, frames);
-        let er_ei = self.weights.band_masker(&feat, &re, &im, frames);
-        Ok(signal::frame_istft(
+        if let Some(gpu) = &self.gpu {
+            let runtime = gpu
+                .lock()
+                .map_err(|_| "VoxLock GPU runtime lock poisoned".to_string())?;
+            runtime.cross_fuse(&mut feat, k, v, frames)?;
+        } else {
+            self.weights.cross_fuse(&mut feat, k, v, frames);
+        }
+        let gpu_masks = self
+            .weights
+            .separator(&mut feat, state, frames, self.gpu.as_deref())?;
+        let er_ei = self
+            .weights
+            .band_masker(&feat, &re, &im, frames, gpu_masks.as_deref())?;
+        let out = signal::frame_istft(
             &er_ei.0,
             &er_ei.1,
             &signal::FRAME_ISTFT_BR,
             &signal::FRAME_ISTFT_BI,
             frames,
-        ))
+        );
+        Ok(out)
     }
 }
 
@@ -333,6 +448,8 @@ impl Stream {
             model_ref: Model {
                 weights: model.weights.clone(),
                 precision: model.precision,
+                gpu: model.gpu.clone(),
+                voice_cache: model.voice_cache.clone(),
             },
             voice: (enroll_n, k, v),
             state: LstmState::new(),
@@ -394,7 +511,7 @@ impl Stream {
         {
             let buf = self.buf.as_mut().unwrap();
             let available = 1 + (buf.len() - self.buf_pos - N_FFT) / HOP;
-            let frames = frames_per_run.min(available);
+            let frames = frames_per_run.min(available).min(MASKER_TILE);
             let len = (frames - 1) * HOP + N_FFT;
             let seg: Vec<f32> = buf[self.buf_pos..self.buf_pos + len].to_vec();
             let fr = self.model_ref.chunk_model(
@@ -555,6 +672,68 @@ pub(super) fn tensor_f32(
 mod tests {
     use super::*;
 
+    fn read_npy_f32(path: &str) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..6], b"\x93NUMPY");
+        let header = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
+        bytes[10 + header..]
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn enrollment_matches_saved_oracle() {
+        let sample = read_npy_f32("/tmp/voxlock_fixture_enroll3.npy");
+        let expected_n = read_npy_f32("/tmp/vx_oracle_fixture_n.npy");
+        let expected_k = read_npy_f32("/tmp/vx_oracle_fixture_k.npy");
+        let expected_v = read_npy_f32("/tmp/vx_oracle_fixture_v.npy");
+        let model = load(
+            Path::new("/tmp/vx_fp32"),
+            crate::compute::ComputePolicy::Cpu,
+        )
+        .unwrap();
+        let (n, k, v) = model.enroll(&sample).unwrap();
+        for (name, actual, expected) in [
+            ("normalized", &n, &expected_n),
+            ("key", &k, &expected_k),
+            ("value", &v, &expected_v),
+        ] {
+            let max_abs = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_abs < 1e-4, "{name} max_abs={max_abs}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn chunk_frames_match_saved_oracle() {
+        let padded = read_npy_f32("/tmp/vx_chunk_oracle_wav.npy");
+        let enroll_n = read_npy_f32("/tmp/vx_oracle_fixture_n.npy");
+        let k = read_npy_f32("/tmp/vx_oracle_fixture_k.npy");
+        let v = read_npy_f32("/tmp/vx_oracle_fixture_v.npy");
+        let expected = read_npy_f32("/tmp/vx_chunk_oracle_frames.npy");
+        let model = load(
+            Path::new("/tmp/vx_fp32"),
+            crate::compute::ComputePolicy::Cpu,
+        )
+        .unwrap();
+        let mut state = LstmState::new();
+        let actual = model
+            .chunk_model(&padded, &enroll_n, &k, &v, &mut state)
+            .unwrap();
+        let max_abs = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_abs < 5e-4, "chunk frames max_abs={max_abs}");
+    }
+
     #[test]
     fn sample_contract_rejects_short_and_non_finite_input() {
         assert!(ensure_finite(&[0.0, f32::NAN]).is_err());
@@ -570,14 +749,6 @@ mod tests {
         mix.extend_from_slice(&tone);
         let selected = loud_sample(&mix, 15.0);
         assert_eq!(selected, tone);
-    }
-
-    #[test]
-    fn strict_vulkan_is_rejected_without_falling_back() {
-        let error = load(Path::new("unused"), ComputePolicy::Vulkan)
-            .err()
-            .expect("strict Vulkan must fail");
-        assert!(error.contains("no Vulkan kernels"), "{error}");
     }
 
     #[test]

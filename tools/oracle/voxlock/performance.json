@@ -1,11 +1,13 @@
 {
-  "date": "2026-12-22",
+  "date": "2026-12-23",
   "host": {
-    "os": "macOS Darwin 27.2.0 arm64",
+    "os": "macOS Darwin 27.2.1 arm64",
     "cpu": "Apple M4",
     "logical_cpus": 10,
     "rust": "1.100.1",
-    "build_profile": "release-fast"
+    "build_profile": "release-fast",
+    "features": ["vulkan"],
+    "shader_toolchain": "glslang 16.2.0"
   },
   "oracle": {
     "pin": "ece71a250e31c13b9a02700d51f65c0b8a8eae1e",
@@ -26,98 +28,78 @@
     }
   },
   "notes": [
-    "Rust wall time includes CLI startup, model loading, inference, and WAV writing.",
-    "ORT total time includes official model construction and inference; inference_seconds is isolate() only.",
-    "The Rust CLI and ORT both use four threads except in the explicit thread-scaling rows.",
-    "No external BLAS or acceleration library is used by Rust."
+    "Rust hot rows are HTTP requests against a warmed server (median of 5 runs for 3 s and 3 runs for 9 s), excluding model loading; each request includes HTTP and WAV codec.",
+    "Rust cold rows alternate inputs so the 3 s voice cache misses; medians are over 6 runs for 3 s and 4 runs for 9 s.",
+    "PyTorch baseline rows use the official wrapper's extract_speech_from_pcm at the oracle pin, excluding model loading; CPU4/CPU8 set torch.set_num_threads and MPS synchronizes before timing.",
+    "No external BLAS or acceleration library is used by the Rust runtime.",
+    "Full numerical validation, including CPU and Vulkan parity against ONNX Runtime, is in validation.md."
   ],
-  "thread_scaling": {
-    "input": "mix",
-    "precision": "fp32",
-    "rust_cli_seconds": {
-      "threads_1_runs": [9.016, 9.048, 9.079],
-      "threads_1_median": 9.048,
-      "threads_4_runs": [6.46, 6.438, 6.48],
-      "threads_4_median": 6.46,
-      "speedup_4_over_1": 1.4
+  "baseline_pytorch": {
+    "source": "official wrapper /tmp/voxlock-ref @ ece71a25, PyTorch inference_mode",
+    "cpu4": {
+      "mix_seconds": 0.5953,
+      "mix_runs": [0.5956, 0.5976, 0.5953, 0.5938, 0.5948],
+      "full_seconds": 1.64,
+      "full_runs": [1.6471, 1.6378, 1.64, 1.6398, 1.654]
     },
-    "ort_seconds": {
-      "threads_1_total": 2.048481875,
-      "threads_4_total": 0.679359167
+    "cpu8": {
+      "mix_seconds": 0.7071,
+      "mix_runs": [0.7077, 0.7071, 0.7037, 0.7005, 0.7072],
+      "full_seconds": 1.8427,
+      "full_runs": [1.8328, 1.8519, 1.8381, 1.8482, 1.8427]
+    },
+    "mps4": {
+      "mix_seconds": 0.2131,
+      "mix_runs": [0.2151, 0.2131, 0.212, 0.211, 0.2135],
+      "full_seconds": 0.601,
+      "full_runs": [0.6542, 0.6046, 0.5997, 0.5998, 0.601]
     }
   },
-  "rows": [
-    {
-      "input": "mix",
-      "precision": "fp32",
-      "rust_cli_seconds": 6.46,
-      "ort_load_seconds": 0.041423,
-      "ort_inference_seconds": 0.637936167,
-      "ort_total_seconds": 0.679359167,
-      "rust_over_ort": 9.51
+  "rust_http_hot": {
+    "cpu4": {
+      "mix_seconds": 0.5446,
+      "mix_runs": [0.5695, 0.5446, 0.5433, 0.5427, 0.6107],
+      "full_seconds": 1.6136,
+      "full_runs": [1.6182, 1.6136, 1.6119]
     },
-    {
-      "input": "mix",
-      "precision": "fp16",
-      "rust_cli_seconds": 6.57,
-      "ort_load_seconds": 0.055131458,
-      "ort_inference_seconds": 0.636359583,
-      "ort_total_seconds": 0.691491041,
-      "rust_over_ort": 9.5
+    "cpu8": {
+      "mix_seconds": 0.448,
+      "mix_runs": [0.4653, 0.4684, 0.445, 0.448, 0.4418],
+      "full_seconds": 1.3207,
+      "full_runs": [1.3207, 1.3354, 1.316]
     },
-    {
-      "input": "mix",
-      "precision": "int8",
-      "rust_cli_seconds": 6.61,
-      "ort_load_seconds": 0.0420705,
-      "ort_inference_seconds": 0.49432299999999996,
-      "ort_total_seconds": 0.5363935,
-      "rust_over_ort": 12.32
-    },
-    {
-      "input": "mix",
-      "precision": "int8-full",
-      "rust_cli_seconds": 6.62,
-      "ort_load_seconds": 0.040269041,
-      "ort_inference_seconds": 0.486256916,
-      "ort_total_seconds": 0.5265259569999999,
-      "rust_over_ort": 12.57
-    },
-    {
-      "input": "full",
-      "precision": "fp32",
-      "rust_cli_seconds": 18.57,
-      "ort_load_seconds": 0.0409265,
-      "ort_inference_seconds": 1.836084875,
-      "ort_total_seconds": 1.877011375,
-      "rust_over_ort": 9.89
-    },
-    {
-      "input": "full",
-      "precision": "fp16",
-      "rust_cli_seconds": 18.57,
-      "ort_load_seconds": 0.056001625,
-      "ort_inference_seconds": 1.8382319999999999,
-      "ort_total_seconds": 1.8942336249999998,
-      "rust_over_ort": 9.8
-    },
-    {
-      "input": "full",
-      "precision": "int8",
-      "rust_cli_seconds": 18.56,
-      "ort_load_seconds": 0.038812915999999996,
-      "ort_inference_seconds": 1.424473125,
-      "ort_total_seconds": 1.463286041,
-      "rust_over_ort": 12.68
-    },
-    {
-      "input": "full",
-      "precision": "int8-full",
-      "rust_cli_seconds": 18.53,
-      "ort_load_seconds": 0.040336667,
-      "ort_inference_seconds": 1.402288416,
-      "ort_total_seconds": 1.442625083,
-      "rust_over_ort": 12.84
+    "vulkan4": {
+      "mix_seconds": 0.1531,
+      "mix_runs": [0.1763, 0.1531, 0.1509, 0.1531, 0.1523],
+      "full_seconds": 0.4466,
+      "full_runs": [0.4476, 0.443, 0.4466]
     }
-  ]
+  },
+  "rust_http_cold": {
+    "cpu4": {
+      "mix_seconds": 0.5711,
+      "mix_runs": [0.5445, 0.5691, 0.5804, 0.5721, 0.5724, 0.5701],
+      "full_seconds": 1.6392,
+      "full_runs": [1.6153, 1.6394, 1.6422, 1.6389]
+    },
+    "cpu8": {
+      "mix_seconds": 0.4681,
+      "mix_runs": [0.4505, 0.4676, 0.4682, 0.4679, 0.4717, 0.4689],
+      "full_seconds": 1.3364,
+      "full_runs": [1.3167, 1.3394, 1.3484, 1.3334]
+    },
+    "vulkan4": {
+      "mix_seconds": 0.1792,
+      "mix_runs": [0.1529, 0.1785, 0.1844, 0.1799, 0.1773, 0.1803],
+      "full_seconds": 0.4665,
+      "full_runs": [0.4478, 0.4711, 0.4678, 0.4653]
+    }
+  },
+  "speedup_over_pytorch": {
+    "rust_cpu4_vs_pytorch_cpu4": {"mix": 1.093, "full": 1.016},
+    "rust_cpu8_vs_pytorch_cpu8": {"mix": 1.578, "full": 1.395},
+    "rust_cpu8_vs_pytorch_cpu4": {"mix": 1.329, "full": 1.242},
+    "rust_vulkan4_vs_pytorch_mps4": {"mix": 1.392, "full": 1.346},
+    "rust_vulkan4_vs_pytorch_cpu4": {"mix": 3.888, "full": 3.672}
+  }
 }

@@ -964,6 +964,21 @@ impl VulkanContext {
     /// attention weights and the states on top of them. Whether that fits
     /// is a question about the heaps, not about the arithmetic.
     #[cfg(feature = "vulkan")]
+    pub(crate) fn max_compute_work_group_invocations(&self) -> u32 {
+        self.limits.max_compute_work_group_invocations
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn max_compute_shared_memory_size(&self) -> u32 {
+        self.limits.max_compute_shared_memory_size
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn min_storage_buffer_offset_alignment(&self) -> u64 {
+        self.limits.min_storage_buffer_offset_alignment
+    }
+
+    #[cfg(feature = "vulkan")]
     pub(crate) fn memory_report(&self) -> String {
         unsafe {
             let properties = self
