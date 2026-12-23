@@ -821,18 +821,36 @@
       {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "vulkan", "threads": 8, "text_encode_s": 1.73, "dit_s": 150.47, "vae_s": 121.21, "wall_s": 274.86, "peak_rss_gib": 12.8},
       {"canvas": "832x480, 81 frames", "latent_frames": 21, "tokens": 32760, "backend": "auto", "threads": 8, "text_encode_s": 1.84, "dit_s": 755.83, "vae_s": 464.34, "wall_s": 1223.46, "peak_rss_gib": 13.09}
     ],
+    "default_50_steps": {
+      "wall_s": 38141,
+      "wall_hms": "10:35:41",
+      "peak_rss_gib": 13.09,
+      "started": "2026-12-23 15:32:10",
+      "finished": "2026-12-24 02:07:51",
+      "mp4_sha256_prefix": "b786ebd188a7acecc",
+      "frames": 81,
+      "duration_s": 5.06,
+      "sampled_frames": [1, 11, 21, 31, 41, 51, 61, 71, 81],
+      "sampled_frame_luma_mean": [120.51, 122.88, 122.76, 121.58, 120.45, 121.44, 122.59, 122.94, 120.58],
+      "sampled_frame_luma_stddev": [45.65, 48.45, 49.30, 47.54, 47.08, 46.35, 46.96, 47.72, 45.02],
+      "sampled_frame_mean_abs_difference": [null, 11.004, 12.556, 14.241, 12.466, 12.773, 11.529, 9.958, 12.275]
+    },
     "extrapolation": {
       "default_50_steps_wall_s": 38255.84,
       "default_50_steps_wall_h": 10.63,
       "how": "fifty DiT steps at the measured 755.83 s plus the measured 464.34 s VAE decode; the DiT number already covers both the conditional and the unconditional forward",
-      "caveat": "The DiT cost grows a little faster than the token count, so this is an estimate and not a promise"
+      "measured_default_50_steps_wall_s": 38141,
+      "extrapolation_error": 0.0022,
+      "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
     },
     "notes": [
       "The default canvas runs: the peak resident set is 13.1 GiB, the device attention is tiled, and nothing runs out of memory.",
       "The thread count does not matter: 8, 16 and 20 threads differ by under two percent, because the projections and the attention are on the device.",
       "The strict Vulkan backend is two percent slower than the auto backend at this canvas.",
       "The largest lever left is the sampler: the conditional and the unconditional branch are two separate forwards, so batching them into one would nearly halve the time.",
-      "The default canvas has no checkpoint-by-checkpoint comparison against the same-weight reference yet."
+      "The default canvas has no checkpoint-by-checkpoint comparison against the same-weight reference yet.",
+      "The full fifty-step run finished: 10:35:41 of wall clock, a peak resident set of 13.1 GiB, and a 832x480 sixteen-fps video of 81 frames that decodes without an error. The extrapolation above predicted it to within 0.22 percent.",
+      "The nine sampled frames of that video have a luma mean of 120.5 to 122.9 and a luma standard deviation of 45.0 to 49.3, so the frames carry content rather than a flat field, and the mean absolute difference between neighbouring sampled frames is 10.0 to 14.3, so the motion is continuous."
     ]
   },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."

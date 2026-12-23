@@ -101,6 +101,20 @@ class WanReportTests(unittest.TestCase):
             extrapolation['default_50_steps_wall_s'],
             50 * default[0]['dit_s'] + default[0]['vae_s'],
             msg='the extrapolation has to follow from the measured step')
+        # The run it predicted has to be close to the run that happened.
+        run = canvas['default_50_steps']
+        self.assertLess(
+            abs(run['wall_s'] - extrapolation['default_50_steps_wall_s'])
+            / extrapolation['default_50_steps_wall_s'],
+            0.05,
+            msg='the extrapolation has to land near the measured run')
+        self.assertEqual(run['frames'], 81)
+        self.assertEqual(len(run['sampled_frames']), len(run['sampled_frame_luma_mean']))
+        self.assertEqual(len(run['sampled_frames']), len(run['sampled_frame_luma_stddev']))
+        for mean in run['sampled_frame_luma_mean']:
+            self.assertGreater(mean, 1.0, 'the frames carry content, not a flat field')
+        for stddev in run['sampled_frame_luma_stddev']:
+            self.assertGreater(stddev, 1.0, 'the frames carry content, not a flat field')
 
     def test_tiled_comparisons_are_reproducible_from_recorded_values(self):
         report = read('q4_k_tiled.json')
