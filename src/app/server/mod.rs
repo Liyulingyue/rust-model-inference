@@ -22,6 +22,7 @@ mod speech;
 mod speech_output;
 mod video_generation;
 mod voice;
+mod world_action;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -57,7 +58,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)\nMotubrain2.0-Base: --model <Motubrain Base directory|motubrain2.gguf> [--world-action-components components.json] selects POST /v1/world/actions; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -149,6 +150,9 @@ enum Backend {
     /// script router, four CTC recognizers). Serves `/v1/ocr`.
     Ocria(Arc<crate::models::ocria::Model>),
     Decision(crate::models::decision::Engine),
+    /// Motubrain2.0-Base: the world/action transformer. It answers the
+    /// world-action route and nothing else.
+    WorldAction(crate::models::motubrain2::Engine),
 }
 
 impl Backend {
@@ -184,6 +188,7 @@ impl Backend {
             Self::Ocria(_) => "ocria",
             Self::Idol(_) => "idol",
             Self::Decision(_) => "decision",
+            Self::WorldAction(_) => "world-action",
         }
     }
 
@@ -1914,6 +1919,38 @@ fn build_backend(
     }))
 }
 
+/// Whether the server must serve the world-action route for this model.
+///
+/// The Base directory carries the release configuration and the GGUF carries
+/// the architecture name, so both identify the model without loading the
+/// weights. A text model therefore never reaches the world-action backend.
+fn is_world_action_model(options: &CliOptions, arch: Option<&str>) -> bool {
+    crate::models::motubrain2::matches_directory(&options.model)
+        || arch == Some(crate::models::motubrain2::ARCH)
+}
+
+/// Builds the Motubrain2.0-Base engine for the world-action route.
+///
+/// The engine keeps its weights resident, so the file is opened once at
+/// startup, the same way the CLI opens it. The native observation stack is
+/// optional and is loaded from the component manifest the operator passed
+/// at startup; it runs on the CPU, so strict Vulkan refuses it before the
+/// weights are read.
+fn build_world_action(options: &CliOptions) -> Result<crate::models::motubrain2::Engine, String> {
+    let policy = options.compute_policy();
+    crate::models::motubrain2::Engine::validate_compute(policy)?;
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let threads = resolve_thread_count(options.threads, available);
+    let engine = crate::models::motubrain2::Engine::open(&options.model, threads)?;
+    // The device limits are checked against the loaded weights, so the
+    // server refuses a model it could not serve instead of failing the
+    // first request.
+    engine.validate_backend(policy)?;
+    engine.with_observation_components(options.world_action_components.as_deref(), policy)
+}
+
 /// Returns `true` if the GGUF at `path` looks like a Qwen3 rerank
 /// model: `general.architecture = "qwen3"` AND
 /// `<arch>.pooling_type = 4` AND a `cls.output.weight` tensor is
@@ -2960,6 +2997,9 @@ pub fn run_server() {
     let template_text = image_arch
         .as_deref()
         .is_some_and(crate::app::text::is_template_text_arch);
+    // Motubrain2.0-Base answers the world-action route only, so it is
+    // detected before the text backends claim the model.
+    let motubrain2_invocation = is_world_action_model(&options, image_arch.as_deref());
     if let Some(arch) = image_arch.as_deref().filter(|_| template_text) {
         if allow_remote_images {
             eprintln!("Architecture {arch} does not support --allow-remote-images");
@@ -2999,6 +3039,10 @@ pub fn run_server() {
             diffusion::validate_server_options(kind, &options)
         } else if auk_invocation {
             auk::validate_server_options(&options)
+        } else if motubrain2_invocation {
+            // The world-action flags are the model's own surface, so they are
+            // checked here instead of by the generic text validators.
+            crate::app::world_action::validate_flags(&options, true).map(|_| ())
         } else {
             validate_cli_options(&options)
         };
@@ -3032,7 +3076,9 @@ pub fn run_server() {
         ));
         scope
     });
-    let backend = if element_invocation {
+    let backend = if motubrain2_invocation {
+        build_world_action(&options).map(|engine| Arc::new(Backend::WorldAction(engine)))
+    } else if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
     } else if let Some(kind) = video_invocation {
@@ -3241,6 +3287,15 @@ pub fn run_server() {
             post(geometry::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
+        // The world-action request carries the encoded latent, the text
+        // features and the action mask, so it uses the same 384 MiB limit as
+        // the CLI request file.
+        Backend::WorldAction(_) => router.route(
+            "/v1/world/actions",
+            post(world_action::predict).layer(DefaultBodyLimit::max(
+                crate::app::world_action::MAX_REQUEST_BYTES,
+            )),
+        ),
     };
     if let Some(text) = state.model.text_backend() {
         if let Some(media) = text.media {
@@ -3635,5 +3690,69 @@ mod server_mode_tests {
         let error = rerank_probe_flag_conflict(&options).expect("expected conflict");
         assert!(error.contains("--clm-head"), "{error}");
         assert!(!error.contains("--gliner2-decide"), "{error}");
+    }
+
+    #[test]
+    fn world_action_models_are_selected_by_the_release_layout_or_the_arch() {
+        // The GGUF names the world-action architecture.
+        let options = CliOptions {
+            model: PathBuf::from("motubrain2.gguf"),
+            ..Default::default()
+        };
+        assert!(super::is_world_action_model(&options, Some("motubrain2")));
+        assert!(!super::is_world_action_model(&options, Some("qwen3")));
+        assert!(!super::is_world_action_model(&options, None));
+        // The Base directory is recognized by its release configuration.
+        let directory =
+            std::env::temp_dir().join(format!("rmi-motubrain2-selection-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("config.json"),
+            r#"{"video_dim":1,"action_dim":1,"video_rope":1,"bridge_start":1}"#,
+        )
+        .unwrap();
+        let options = CliOptions {
+            model: directory.clone(),
+            ..Default::default()
+        };
+        assert!(super::is_world_action_model(&options, None));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn world_action_server_refuses_the_cli_request_file() {
+        // The HTTP route takes the request in the body, so the CLI input
+        // file is refused instead of being ignored.
+        let options = CliOptions {
+            model: PathBuf::from("motubrain2.gguf"),
+            world_action_request: Some(PathBuf::from("request.json")),
+            serve: true,
+            ..Default::default()
+        };
+        let error = crate::app::world_action::validate_flags(&options, true)
+            .expect_err("the CLI request file must be refused");
+        assert!(error.contains("POST /v1/world/actions"), "{error}");
+        // A text-only flag is not part of the world-action surface.
+        let options = CliOptions {
+            model: PathBuf::from("motubrain2.gguf"),
+            supplied_flags: vec!["--max-tokens".into()],
+            serve: true,
+            ..Default::default()
+        };
+        let error = crate::app::world_action::validate_flags(&options, true)
+            .expect_err("the text flag must be refused");
+        assert!(error.contains("--max-tokens"), "{error}");
+    }
+
+    #[test]
+    fn world_action_backend_reports_a_missing_model() {
+        let options = CliOptions {
+            model: PathBuf::from("/nonexistent/motubrain2.gguf"),
+            ..Default::default()
+        };
+        let Err(error) = super::build_world_action(&options) else {
+            panic!("a missing model must not build a world-action backend");
+        };
+        assert!(error.contains("Motubrain"), "{error}");
     }
 }
