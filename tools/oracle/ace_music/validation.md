@@ -661,7 +661,7 @@ gained the two things that needs — a flag that turns the greedy pick into
 a draw, and the distribution itself — and its own paths are untouched (the
 buffers grow only when the flag is on).
 
-## Phase 7 — the decoder's device path
+## Phase 7 — the decoder's speed
 
 The decoder is the song route's bottleneck: the seven stream stages cost
 about 80 gigamultiplies for eight frames, and the shared
@@ -701,6 +701,91 @@ device path.
 The transposed convolution has no device kernel. That is the remaining
 three quarters.
 
+### 7a — the profiler and the fix (2026-12-23)
+
+The profile is the measurement above; the Vulkan **test** build on this
+branch was broken (a `Qwen35Config` initializer missing the `bidirectional`
+field the ACE-Music work added) and is fixed.
+
+### 7b — the plane-wise 3×3 convolution (2026-12-23)
+
+The shared kernel walks every output element on its own: it contracts the
+kernel axis with one small dot per (input channel, kernel row) and pays the
+address arithmetic for every element. The repo already knew the other form
+is better — `conv3d_pointwise` (the 1×1 path) walks "the whole pixel plane
+once per (out_ch, in_ch) pair so it vectorises over the contiguous plane" —
+and the decoder's layout (`[channels, time, freq]`, freq contiguous) is
+that form's best case.
+
+`conv2d_plane` (`src/ops/nn.rs`) is that form: for every (output channel,
+input channel, kernel row) it contracts the kernel's columns into a row of
+the destination and adds that row. It is **additive** — `conv3d_generic_cpu`
+and `conv_transpose3d` are untouched, so no other model's numbers move.
+
+The arithmetic is the shared kernel's, tap for tap: the kernel's columns
+are summed in the same order and the groups are added to the running sum in
+the same order (the shared kernel contracts the kernel axis with one dot),
+so the two produce the **same bits**. `conv2d_plane_matches_conv2d` asserts
+that, bit for bit, over a matrix of shapes, groups and paddings.
+
+| shape | the shared kernel | the plane-wise form | |
+| --- | --- | --- | --- |
+| 256×32×1024 → 256, 3×3 | 38.6 s (1.0 GFLOP/s) | **0.40 s** (95.8 GFLOP/s) | 96× |
+| 512×32×128 → 512, 3×3 | 6.9 s (2.8 GFLOP/s) | **0.16 s** (118.2 GFLOP/s) | 42× |
+| 128×32×2048 → 2, 7×7 (the head) | 0.29 s | **0.007 s** (246.3 GFLOP/s) | 44× |
+
+### 7c — the transposed convolution's phases (2026-12-23)
+
+A transposed convolution with the stride `(st, sf)` is `st × sf` regular
+correlations, one per phase `(ph, qw)`: the output row `oh` only sees the
+kernel rows `kh` with `kh ≡ (oh + pt) (mod st)`, and the phase's kernel
+reads the source **behind** the output (`ih = q_h − j`), because the
+transposed convolution gathers backwards. The phase's weights are packed
+once, at load time, next to the bundle's own layout conversion.
+
+`conv_transpose2d_phases` is the plane-wise form of a phase: the phase's
+taps are added one by one, in the order the shared kernel visits them, so
+the result is **bit-identical** to `conv_transpose3d`.
+`conv_transpose2d_phases_match_conv_transpose3d` asserts that, bit for bit,
+over a matrix of strides, kernels and paddings.
+
+| shape | the shared kernel | the phase form | |
+| --- | --- | --- | --- |
+| 256×32×512 → 256, kernel 3×4, stride 1×2 | 19.4 s (1.3 GFLOP/s) | **0.22 s** (117.7 GFLOP/s) | 89× |
+| 256×32×256 → 256, kernel 3×4, stride 1×2 | 8.4 s | **0.12 s** (105.7 GFLOP/s) | 69× |
+| 512×32×64 → 512, kernel 4×8, stride 2×4 | 74.1 s (0.5 GFLOP/s) | **0.65 s** (52.7 GFLOP/s) | 114× |
+
+### 7d — the result (2026-12-23)
+
+The eight-frame decode, measured over four threads:
+
+| path | the eight-frame decode | against the upstream |
+| --- | --- | --- |
+| before (the shared kernels) | 181 s | 2.75 × 10⁻⁶ |
+| **the plane-wise forms** | **5.7 s** (31×) | **2.75 × 10⁻⁶** |
+| the device (the 3×3 convolutions only, before) | 134 s | 2.68 × 10⁻⁶ |
+
+The waveform is **unchanged**: the kernels are bit-identical, so the
+largest difference from the upstream is the same 2.75 × 10⁻⁶ it was before
+the change. The per-stage profile (four threads, per branch):
+
+| stage | the 3×3 convolution | the transposed convolution |
+| --- | --- | --- |
+| 0 | 0.088 s (was 0.53 s) | 0.290 s (was 1.69 s) |
+| 1 | 0.094 s (was 0.26 s) | 0.210 s (was 1.49 s) |
+| 2 | 0.102 s (was 1.24 s) | 0.306 s (was 3.41 s) |
+| 3 | 0.130 s (was 3.43 s) | 0.381 s (was 7.75 s) |
+| 4 | 0.090 s (was 3.54 s) | 0.276 s (was 10.64 s) |
+| 5 | 0.137 s (was 7.32 s) | 0.395 s (was 19.17 s) |
+| 6 | 0.219 s (was 6.3 s) | 0.342 s (was 23.1 s) |
+
+The device path is still there and still good (2.68 × 10⁻⁶, closer to the
+upstream than the CPU's), but it is no longer what decides the song's
+time: the CPU's plane-wise forms are. A device kernel for the transposed
+convolution would need a new shader, and the shader gate needs the
+**reproducible toolchain** (CI rebuilds every SPIR-V byte for byte with
+glslang 15.1.0), so it stays deferred.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -721,7 +806,8 @@ run says so — "implemented" is not "verified".
 | the draft's capture | ✅ worst relative 3.4 × 10⁻⁷ against the reference's tapped layers | ✅ the same | phase 6b |
 | the draft's speculation | ✅ the greedy music stage writes the plain run's 50 tokens; ⚠️ **1.7× slower** on the CPU | ✅ the same | phase 6c |
 | the decoder's device path | ✅ the 3×3 convolutions run on the device: 181 s → 134 s, and **2.68 × 10⁻⁶** against the upstream (closer than the CPU's 2.75 × 10⁻⁶) | ✅ the same | phase 7a |
-| the decoder's transposed convolution | ⬜ not on the device: it is three quarters of the decoder's time | ⬜ | phase 7b |
+| the decoder's plane-wise forms | ✅ the 3×3 convolution and the transposed convolution are **bit-identical** to the shared kernels and 42–114× faster: the eight-frame decode 181 s → **5.7 s**, and the waveform is unchanged at **2.75 × 10⁻⁶** | ✅ the same (the decoder is F32 in every mode) | phase 7b, 7c |
+| the decoder's transposed convolution on the device | ⬜ not on the device: the CPU's phase form is fast enough, and a new shader needs the reproducible glslang 15.1.0 toolchain | ⬜ | phase 7d (deferred) |
 
 ### The decoder (2026-12-22)
 

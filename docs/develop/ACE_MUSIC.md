@@ -243,36 +243,78 @@ undoes both when it loads the weights (`src/models/ace_music/decoder.rs`):
   square, so the shapes cannot catch a mistake here.
 
 The decoder's waveform agrees with the upstream's to **2.8 × 10⁻⁶** over eight
-frames (30 720 stereo samples) and to 3.8 × 10⁻⁶ over two frames. Its
-CPU path is slow, though: the seven stages cost about 80 gigamultiplies
-for eight frames, and the shared transposed-convolution kernel is a scalar
-gather loop. The upstream runs the decoder on the device in float16.
+frames (30 720 stereo samples) and to 3.8 × 10⁻⁶ over two frames. The
+upstream runs the decoder on the device in float16.
+
+#### The two convolution forms
+
+The shared kernel (`conv3d_generic_cpu`) walks every output element on its
+own: it contracts the kernel axis with one small dot per (input channel,
+kernel row) and pays the address arithmetic for every element. At the
+decoder's shapes that is **1–3 GFLOP/s**, and the seven stages cost about
+80 gigamultiplies for eight frames.
+
+The repo already knew the other form is better: `conv3d_pointwise` (the 1×1
+path) walks "the whole pixel plane once per (out_ch, in_ch) pair so it
+vectorises over the contiguous plane". The decoder's layout is
+`[channels, time, freq]` with **freq contiguous** — the plane-wise form's
+best case. Two new functions in `src/ops/nn.rs` use it:
+
+* **`conv2d_plane`** — the plane-wise 2-D convolution. For every (output
+  channel, input channel, kernel row) it contracts the kernel's columns into
+  a row of the destination and adds that row, so the vectorised loop is the
+  whole contiguous axis.
+* **`conv_transpose2d_phases`** — the transposed convolution as its
+  `st × sf` phases. The output row `oh` only sees the kernel rows `kh` with
+  `kh ≡ (oh + pt) (mod st)`, and the phase's kernel reads the source
+  **behind** the output (`ih = q_h − j`), because the transposed
+  convolution gathers backwards. The phase's weights are packed once, at
+  load time, next to the bundle's own layout conversion.
+
+Both are the shared kernels' arithmetic, tap for tap, so **the numbers do
+not move**: the 3×3 convolution's kernel columns are summed in the same
+order and the groups are added to the running sum in the same order (the
+shared kernel contracts the kernel axis with one dot), and the phase's taps
+are added one by one, in the order the shared transposed kernel visits
+them. The unit tests assert **bit-identity**
+(`conv2d_plane_matches_conv2d`,
+`conv_transpose2d_phases_match_conv_transpose3d` over a matrix of stride,
+kernel and padding), and the decoder's waveform is unchanged at 2.75 × 10⁻⁶
+from the upstream.
+
+| shape | the shared kernel | the plane-wise form | |
+| --- | --- | --- | --- |
+| the 3×3 convolution, 256×32×1024 → 256 | 38.6 s (1.0 GFLOP/s) | **0.40 s** (95.8 GFLOP/s) | 96× |
+| the 3×3 convolution, 128×32×2048 → 2 (the head) | 0.29 s | **0.007 s** (246 GFLOP/s) | 44× |
+| the transposed convolution, 256×32×512 → 256 | 19.4 s (1.3 GFLOP/s) | **0.22 s** (117.7 GFLOP/s) | 89× |
+| the transposed convolution, 512×32×64, kernel 4×8, stride 2×4 | 74.1 s | **0.65 s** (52.7 GFLOP/s) | 114× |
 
 `RMI_ACE_DECODER_PROFILE=1` prints where the time goes. Measured over
 eight frames on four threads (two branches, so the numbers are per branch):
 
 | stage | the 3×3 convolution | the transposed convolution | the rest |
 | --- | --- | --- | --- |
-| 0 | 0.53 s | 1.69 s | ~0 |
-| 1 | 0.26 s | 1.49 s | ~0 |
-| 2 | 1.24 s | 3.41 s | ~0 |
-| 3 | 3.43 s | 7.75 s | ~0 |
-| 4 | 3.54 s | 10.64 s | ~0 |
-| 5 | 7.32 s | 19.17 s | ~0 |
-| 6 | 6.3 s | 23.1 s | ~0 |
+| 0 | 0.088 s (was 0.53 s) | 0.290 s (was 1.69 s) | ~0 |
+| 1 | 0.094 s (was 0.26 s) | 0.210 s (was 1.49 s) | ~0 |
+| 2 | 0.102 s (was 1.24 s) | 0.306 s (was 3.41 s) | ~0 |
+| 3 | 0.130 s (was 3.43 s) | 0.381 s (was 7.75 s) | ~0 |
+| 4 | 0.090 s (was 3.54 s) | 0.276 s (was 10.64 s) | ~0 |
+| 5 | 0.137 s (was 7.32 s) | 0.395 s (was 19.17 s) | ~0 |
+| 6 | 0.219 s (was 6.3 s) | 0.342 s (was 23.1 s) | ~0 |
 
-So **three quarters of the decoder's time is the transposed convolution**
-— the upsampler — and a quarter is the 3×3 convolution. The activations,
-the nearest upsample and the residual add are free.
+So the **eight-frame decode goes from 181 s to 5.7 s** (31×), and the
+transposed convolution is still the largest piece (it is the upsampler, so
+it does the most work) but it is no longer the bottleneck by an order of
+magnitude. The activations, the nearest upsample and the residual add stay
+free.
 
-The decoder's 2-D convolutions already have a device path (the shared
-`conv3d_tiled`), so with `--gpu` the 3×3 convolution runs on the device
-and gets 2.5–7× faster: the eight-frame decode goes from **181 s to 134
-s**. The numbers stay good — the device's waveform is **2.68 × 10⁻⁶**
-from the upstream against the CPU's 2.75 × 10⁻⁶, which is the expected
-direction, since the upstream itself runs the decoder on the device in
-float16. The transposed convolution has no device kernel, and it is the
-one that matters.
+The decoder's 2-D convolutions also have a device path (the shared
+`conv3d_tiled`), so `--gpu` can put the 3×3 convolution on the device.
+The device's waveform is **2.68 × 10⁻⁶** from the upstream against the
+CPU's 2.75 × 10⁻⁶, which is the expected direction, since the upstream
+itself runs the decoder on the device in float16. The transposed
+convolution still has no device kernel, but on the CPU it is no longer
+what decides the song's time.
 
 ### The drafter
 
@@ -349,7 +391,7 @@ this model makes special.
 | CLI | `--model <ace.gguf>` must reach the pipeline, not just the LM stage | ✅ **both** entries are reachable: `--prompt` reaches the **LM stage** (`src/main.rs` routes `ace_music` to the hybrid path) and renders the upstream's ChatML with the reference's 16 greedy tokens, and `--song --caption ... --out song.wav` reaches the **whole pipeline** and writes the waveform |
 | HTTP | the server must expose the same pipeline, with streaming | ✅ **both** entries are reachable: `POST /v1/chat/completions` returns the reference's text with `prompt_tokens: 43`, and `POST /v1/audio/song` renders a song (the caption and the lyric in, a 48 kHz WAV out). The song route renders the song **window by window**, the upstream's streaming recipe, unless the request asks for `"streaming": false` |
 | JEV | the harness must be able to drive a single stage for the numerical work | ⬜ **not applicable**: the upstream's protocol is generative (it writes music tokens), it defines no choice/score/probability semantics, and none is claimed. The numerical work is done by the reference runtime in `tools/oracle/ace_music/` instead |
-| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | ✅ the LM stage reuses the trunk's kernels as they are, and its logits agree with the upstream to 8 × 10⁻⁵. The **DiT reuses them too**: its three towers are Qwen3.5 stacks, so they run on the shared trunk — the main tower's output agrees with the upstream to 8.6 × 10⁻⁶ and the flow's velocity to 1.2 × 10⁻⁴. The **decoder** uses the shared convolution kernels and the shared FFT; its waveform agrees with the upstream to 2.8 × 10⁻⁶, but the shared convolution kernel is a scalar loop, so the decoder is slow on the CPU (about 32 seconds for eight frames) |
+| CPU SIMD | the LM stage reuses the Qwen3.5 kernels; the DiT and the decoder are new kernels | ✅ the LM stage reuses the trunk's kernels as they are, and its logits agree with the upstream to 8 × 10⁻⁵. The **DiT reuses them too**: its three towers are Qwen3.5 stacks, so they run on the shared trunk — the main tower's output agrees with the upstream to 8.6 × 10⁻⁶ and the flow's velocity to 1.2 × 10⁻⁴. The **decoder** uses the shared FFT and two **new** convolution kernels (`conv2d_plane`, `conv_transpose2d_phases`): they are the shared kernels' arithmetic, bit for bit, but they walk the map's contiguous axis instead of one output element at a time — the eight-frame decode goes from 181 s to 5.7 s and the waveform still agrees with the upstream to 2.8 × 10⁻⁶ |
 | multi-weight dispatch | **five weight sets in one file**: the LM, the loop, the DiT (three towers), the decoder and the drafter have to be dispatched independently, and the LM's tied output head must not be duplicated | ✅ the converter resolves it (namespaces + the tied head stays aliased); the package reads back with 1466 tensors and the expected names |
 | CPU↔GPU auto dispatch | the LM stage can go to the GPU, the DiT is a diffusion graph, the decoder is a convolution stack | 🟡 **the LM stage has no device path**: the loop drives the trunk layer by layer, so the resident executor cannot take it over. `--compute auto` finds the device and runs the stage on the CPU (same output); `--compute vulkan` is refused with a clear message (`This hybrid model does not support full-model Vulkan`), like the other hybrid architectures without a device path |
 | shared-operator impact | the Qwen3.5 trunk is shared with `qwen35`, `qwen35moe`, `qwen4exp`, `edge0` and `sensenova_loop` — **the trunk must not change behaviour for them** | ✅ the trunk is used as it is: `src/models/qwen35/` has no diff on this branch. The model overrides the *contract* it asks for (float32 activations instead of llama.cpp's BF16 narrowing) instead of changing the trunk |
@@ -439,11 +481,11 @@ asks for the upstream's **whole-song** recipe instead: one diffusion pass
 over every frame of the song and one decode.
 
 The decoder's 2-D convolutions have a device path (the shared
-`conv3d_tiled`), so `--gpu` puts a quarter of the decoder's work on the
-device. Its **transposed** convolution — three quarters of the time — does
-not, and the shared kernel for it is a scalar gather loop, so a song takes
-**minutes** on the CPU: two seconds of music took 1229 seconds on eight
-threads.
+`conv3d_tiled`), so `--gpu` can put the 3×3 convolution on the device. Its
+**transposed** convolution does not, but the plane-wise phases (see the
+decoder section) make the CPU path 31× faster, so a song no longer takes
+**minutes**: the eight-frame decode is 5.7 s on four threads, against 181 s
+before the phases.
 
 ## Change boundary
 

@@ -121,9 +121,9 @@ fn the_pipeline_matches_the_reference() {
     // The upstream's streaming recipe is the default; the whole-song one
     // is measured with RMI_ACE_PIPELINE_STREAMING unset.
     let streaming = std::env::var("RMI_ACE_PIPELINE_STREAMING").is_ok();
-    // The latents only: the decoder's convolution is a scalar loop, so a
-    // long song's audio takes hours on the CPU.  The latents are what the
-    // streaming recipe decides, and they are cheap.
+    // The latents only: the decode of a long song is the pipeline's
+    // largest cost, and the latents are what the streaming recipe decides.
+    // The latents are cheap, so a gate can ask for them alone.
     let latents_only = std::env::var("RMI_ACE_PIPELINE_LATENTS_ONLY").is_ok();
     let (latents, pcm, frames) = if streaming {
         if latents_only {

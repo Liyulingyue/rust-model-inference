@@ -28,7 +28,51 @@ use std::sync::Arc;
 use crate::core::tensor::{load_f32_tensor_flat, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::audio::frontend::RealFft;
-use crate::ops::nn::{conv2d, conv_transpose3d, ConvTranspose3dSpec};
+use crate::ops::nn::{conv2d, conv_transpose2d_phases};
+
+/// The decoder's 2-D convolution.
+///
+/// The plane-wise form walks the map's contiguous axis instead of one
+/// output element at a time, and it is the shared kernel's arithmetic, so
+/// the numbers do not move.  A shape it does not cover falls back to the
+/// shared kernel.
+fn conv2d_fast(
+    pool: &ComputePool,
+    input: &[f32],
+    input_shape: [usize; 3],
+    weight: &[f32],
+    weight_shape: [usize; 4],
+    bias: Option<&[f32]>,
+    stride: [usize; 2],
+    padding: [usize; 2],
+) -> Result<(Vec<f32>, [usize; 3]), String> {
+    match crate::ops::nn::conv2d_plane(
+        pool,
+        input,
+        input_shape,
+        weight,
+        weight_shape,
+        bias,
+        stride,
+        padding,
+        [1, 1],
+        1,
+    ) {
+        Some(result) => Ok(result),
+        None => conv2d(
+            pool,
+            input,
+            input_shape,
+            weight,
+            weight_shape,
+            bias,
+            stride,
+            padding,
+            [1, 1],
+            1,
+        ),
+    }
+}
 
 /// The decoder's namespace inside the package.
 const DECODER_PREFIX: &str = "decoder.";
@@ -55,8 +99,12 @@ struct Block {
     /// The 3x3 convolution, `(out, in, 3, 3)`.
     conv1: Vec<f32>,
     conv1_bias: Vec<f32>,
-    /// The transposed convolution, `(in, out, kh, kw)`.
-    transposed: Vec<f32>,
+    /// The transposed convolution's phases.
+    ///
+    /// The transposed convolution is `stride.0 * stride.1` plane-wise
+    /// correlations, one per phase; the phases are the shared kernel's
+    /// arithmetic, so the numbers do not move.
+    transposed: Vec<crate::ops::nn::TransposePhase>,
     transposed_bias: Vec<f32>,
     /// The shortcut's 1x1 convolution, when the block has one.
     projection: Option<(Vec<f32>, Vec<f32>)>,
@@ -104,9 +152,9 @@ pub struct SpecDecoder {
 
 /// The decoder's profiling: the time each stage took.
 ///
-/// The decoder's convolution is a scalar loop, so the time it takes is
-/// the whole cost of a song on the CPU.  The profile says where the time
-/// goes: `RMI_ACE_DECODER_PROFILE=1` prints one line per stage.
+/// The decoder is the song route's largest cost on the CPU, so the profile
+/// says where the time goes: `RMI_ACE_DECODER_PROFILE=1` prints one line
+/// per stage.
 struct DecoderProfile {
     start: std::time::Instant,
     enabled: bool,
@@ -332,7 +380,7 @@ impl SpecDecoder {
                 }
             }
             let (branch, shape) = self.branch(&branch, [channels / 2, time, freq], pool)?;
-            let (head, head_shape) = conv2d(
+            let (head, head_shape) = conv2d_fast(
                 pool,
                 &branch,
                 shape,
@@ -341,8 +389,6 @@ impl SpecDecoder {
                 Some(&self.output_conv_bias),
                 [1, 1],
                 [3, 3],
-                [1, 1],
-                1,
             )?;
             profile.mark(&format!("the head (half {half})"));
             heads.push((head, head_shape));
@@ -510,6 +556,15 @@ impl Block {
             kernel_t,
             kernel_f,
         )?;
+        // The transposed convolution's phases are packed once, here: the
+        // hot loop reads them directly.
+        let transposed = crate::ops::nn::transpose_phases(
+            &transposed,
+            out_ch,
+            out_ch,
+            [kernel_t, kernel_f],
+            [stride.0, stride.1],
+        );
         let transposed_bias = bias(source, &format!("{name}.transposed_conv.bias"), out_ch)?;
         let projection = if in_ch != out_ch || stride != (1, 1) {
             Some((
@@ -547,7 +602,7 @@ impl Block {
         // the nearest upsample.
         let mut shortcut = match &self.projection {
             Some((weight, bias)) => {
-                let (values, _) = conv2d(
+                let (values, _) = conv2d_fast(
                     pool,
                     x,
                     shape,
@@ -556,8 +611,6 @@ impl Block {
                     Some(bias),
                     [1, 1],
                     [0, 0],
-                    [1, 1],
-                    1,
                 )?;
                 values
             }
@@ -583,7 +636,7 @@ impl Block {
         // transposed convolution.
         let branch = snake2d(x, &self.alpha, &self.inverse_beta, shape);
         profile.mark("  the first activation");
-        let (branch, branch_shape) = conv2d(
+        let (branch, branch_shape) = conv2d_fast(
             pool,
             &branch,
             shape,
@@ -592,36 +645,25 @@ impl Block {
             Some(&self.conv1_bias),
             [1, 1],
             [1, 1],
-            [1, 1],
-            1,
         )?;
         profile.mark("  the 3x3 convolution");
         let branch = snake2d(&branch, &self.alpha, &self.inverse_beta, branch_shape);
         profile.mark("  the second activation");
-        let (branch, transposed_shape) = conv_transpose3d(
+        let (branch, transposed_shape) = conv_transpose2d_phases(
             pool,
             &branch,
-            [branch_shape[0], 1, branch_shape[1], branch_shape[2]],
+            [branch_shape[0], branch_shape[1], branch_shape[2]],
             &self.transposed,
-            [out_ch, out_ch, 1, self.kernel.0, self.kernel.1],
+            out_ch,
+            out_ch,
             Some(&self.transposed_bias),
-            ConvTranspose3dSpec {
-                stride: [1, self.stride.0, self.stride.1],
-                padding: [0, self.padding.0, self.padding.1],
-                output_padding: [0, 0, 0],
-                dilation: [1, 1, 1],
-                groups: 1,
-            },
+            [self.kernel.0, self.kernel.1],
+            [self.stride.0, self.stride.1],
+            [self.padding.0, self.padding.1],
         )?;
         profile.mark("  the transposed convolution");
-        // The transposed convolution is a three-dimensional one with a
-        // depth of one.
         let mut branch = branch;
-        let mut branch_shape = [
-            transposed_shape[0],
-            transposed_shape[2],
-            transposed_shape[3],
-        ];
+        let mut branch_shape = transposed_shape;
 
         // The transposed convolution can be a pixel larger than the
         // shortcut; the upstream crops it from the centre.

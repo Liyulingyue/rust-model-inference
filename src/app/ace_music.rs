@@ -4,9 +4,11 @@
 //! plan and the music tokens, the diffusion transformer turns the tokens
 //! into audio latents, and the spectrogram decoder renders them.
 //!
-//! The decoder has no device path and the shared convolution kernel is a
-//! scalar loop, so a song takes minutes on the CPU: the eight frames of the
-//! parity gate took about three minutes.
+//! The decoder's two convolutions run in the plane-wise form (the
+//! `conv2d_plane` and `conv_transpose2d_phases` kernels), which is the
+//! shared kernels' arithmetic bit for bit but 30x faster on the CPU: the
+//! eight frames of the parity gate take 5.7 seconds, against 181 seconds
+//! before.
 
 use std::sync::Arc;
 use std::time::Instant;

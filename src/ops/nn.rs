@@ -2030,6 +2030,219 @@ pub fn conv2d(
     Ok((output, [shape[0], shape[2], shape[3]]))
 }
 
+/// The plane-wise 2-D convolution.
+///
+/// The shared kernel (`conv3d_generic_cpu`) walks every output element on its
+/// own: it contracts the kernel axis with one small dot per (input channel,
+/// kernel row) and pays the address arithmetic for every element.  This one
+/// walks the *plane*: for every (output channel, input channel, kernel row)
+/// it contracts the kernel's columns into a row of the destination and adds
+/// that row, so the vectorised loop is the contiguous axis of the map.
+///
+/// The arithmetic is the shared kernel's, tap for tap: the kernel's columns
+/// are summed in the same order, the groups are added to the running sum in
+/// the same order, and the bias starts the sum the same way.  The two
+/// therefore produce the same bits, which is what lets the caller swap the
+/// kernel without moving the numbers.
+///
+/// `None` means the shape does not fit the plane-wise form and the caller
+/// has to fall back to [`conv2d`]: the form needs a unit stride, a unit
+/// dilation and a kernel width it knows (`1`, `3`, `5` or `7`), because the
+/// kernel's columns have to land on a contiguous run of the source row.
+pub fn conv2d_plane(
+    pool: &ComputePool,
+    input: &[f32],
+    input_shape: [usize; 3],
+    weight: &[f32],
+    weight_shape: [usize; 4],
+    bias: Option<&[f32]>,
+    stride: [usize; 2],
+    padding: [usize; 2],
+    dilation: [usize; 2],
+    groups: usize,
+) -> Option<(Vec<f32>, [usize; 3])> {
+    let [channels, height, width] = input_shape;
+    let [output_channels, weight_channels, kernel_height, kernel_width] = weight_shape;
+    if stride != [1, 1]
+        || dilation != [1, 1]
+        || groups == 0
+        || channels != weight_channels * groups
+        || output_channels % groups != 0
+        || kernel_height == 0
+        || weight_channels == 0
+        || output_channels == 0
+        // The reference arithmetic sums the kernel's columns in f64 and
+        // adds the bias last; the shared kernel keeps that path, so the
+        // plane-wise form steps aside there.
+        || crate::ops::scalar_mode()
+    {
+        return None;
+    }
+    if input.len() != channels * height * width
+        || weight.len() != output_channels * weight_channels * kernel_height * kernel_width
+        || bias.is_some_and(|bias| bias.len() != output_channels)
+    {
+        return None;
+    }
+    let output_height = conv_output(height, kernel_height, 1, padding[0], 1).ok()?;
+    let output_width = conv_output(width, kernel_width, 1, padding[1], 1).ok()?;
+    let output_shape = [output_channels, output_height, output_width];
+    let mut output = vec![0.0f32; output_channels * output_height * output_width];
+    match kernel_width {
+        1 => conv2d_plane_kernel::<1>(
+            pool,
+            input,
+            weight,
+            bias,
+            &mut output,
+            input_shape,
+            weight_shape,
+            output_shape,
+            padding,
+            groups,
+        ),
+        3 => conv2d_plane_kernel::<3>(
+            pool,
+            input,
+            weight,
+            bias,
+            &mut output,
+            input_shape,
+            weight_shape,
+            output_shape,
+            padding,
+            groups,
+        ),
+        5 => conv2d_plane_kernel::<5>(
+            pool,
+            input,
+            weight,
+            bias,
+            &mut output,
+            input_shape,
+            weight_shape,
+            output_shape,
+            padding,
+            groups,
+        ),
+        7 => conv2d_plane_kernel::<7>(
+            pool,
+            input,
+            weight,
+            bias,
+            &mut output,
+            input_shape,
+            weight_shape,
+            output_shape,
+            padding,
+            groups,
+        ),
+        _ => return None,
+    }
+    Some((output, output_shape))
+}
+
+/// The plane-wise kernel, specialised for the kernel's width.
+///
+/// The width is a constant so the inner loop unrolls into one multiply-add
+/// per tap and the vectoriser can hold the whole group in a register.
+#[allow(clippy::too_many_arguments)]
+fn conv2d_plane_kernel<const KW: usize>(
+    pool: &ComputePool,
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    output: &mut [f32],
+    input_shape: [usize; 3],
+    weight_shape: [usize; 4],
+    output_shape: [usize; 3],
+    padding: [usize; 2],
+    groups: usize,
+) {
+    let [_, height, width] = input_shape;
+    let [output_channels, weight_channels, kernel_height, _] = weight_shape;
+    let [_, output_height, output_width] = output_shape;
+    let input_plane = height * width;
+    let output_plane = output_height * output_width;
+    let output_channels_per_group = output_channels / groups;
+    let output_address = output.as_mut_ptr() as usize;
+    // The columns whose whole kernel row lands inside the source row: the
+    // interior, where the vectorised loop runs.  The rest are the two
+    // borders, where the kernel hangs over the edge.
+    let interior_start = padding[1];
+    let interior_end = (width + padding[1] + 1).saturating_sub(KW);
+    // The work is one output row: the rows of a plane are independent, so
+    // a plane with few channels (the head has two) still has enough work
+    // to keep the threads busy.
+    let start = interior_start.min(output_width);
+    let end = interior_end.min(output_width);
+    pool.compute(|thread, threads| {
+        for item in (thread..output_channels * output_height).step_by(threads) {
+            let out_channel = item / output_height;
+            let row = item % output_height;
+            let group = out_channel / output_channels_per_group;
+            // SAFETY: the item is unique to this worker, so the row cannot
+            // alias another worker's writes.
+            let destination_row = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (output_address as *mut f32)
+                        .add(out_channel * output_plane + row * output_width),
+                    output_width,
+                )
+            };
+            match bias {
+                Some(bias) => destination_row.fill(bias[out_channel]),
+                None => destination_row.fill(0.0),
+            }
+            for local_channel in 0..weight_channels {
+                let input_channel = group * weight_channels + local_channel;
+                let source_plane = &input[input_channel * input_plane..][..input_plane];
+                for kernel_row in 0..kernel_height {
+                    let row_shift = kernel_row as isize - padding[0] as isize;
+                    // The source row this kernel row reads.
+                    let source_row_index = row as isize + row_shift;
+                    if source_row_index < 0 || source_row_index >= height as isize {
+                        continue;
+                    }
+                    let source_row = (source_row_index as usize) * width;
+                    let source = &source_plane[source_row..][..width];
+                    let taps = &weight[((out_channel * weight_channels + local_channel)
+                        * kernel_height
+                        + kernel_row)
+                        * KW..][..KW];
+                    if start < end {
+                        // The kernel's columns land on a contiguous run
+                        // of the source row, so the group is one
+                        // multiply-add per tap over that run.
+                        let window = &source[start - padding[1]..end - padding[1] + KW - 1];
+                        let count = end - start;
+                        for (index, value) in destination_row[start..end].iter_mut().enumerate() {
+                            let mut group = 0.0f32;
+                            for tap in 0..KW {
+                                group += taps[tap] * window[tap + index];
+                            }
+                            *value += group;
+                        }
+                    }
+                    // The borders: the kernel hangs over the edge, so
+                    // the taps that fall outside the row are skipped.
+                    let borders = (0..start).chain(end.max(start)..output_width);
+                    for column in borders {
+                        let mut group = 0.0f32;
+                        for tap in 0..KW {
+                            let offset = column as isize + tap as isize - padding[1] as isize;
+                            if offset >= 0 && (offset as usize) < width {
+                                group += taps[tap] * source[offset as usize];
+                            }
+                        }
+                        destination_row[column] += group;
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn conv1d(
     pool: &ComputePool,
     input: &[f32],
@@ -2083,6 +2296,271 @@ pub fn depthwise_conv2d(
         [1; 2],
         input_shape[0],
     )
+}
+
+/// One phase of a transposed convolution.
+///
+/// A transposed convolution with the stride `(st, sf)` is `st * sf` regular
+/// correlations, one per phase `(ph, qw)`: the output row `oh` only sees
+/// the kernel rows `kh` with `kh ≡ (oh + pt) (mod st)`, and the phase's
+/// kernel reads the source **behind** the output (`ih = q_h - j`), because
+/// the transposed convolution gathers backwards.
+///
+/// The phase's kernel is the transposed convolution's own taps, gathered
+/// one phase apart: the phase's row `j` is the kernel's row `ph + j * st`.
+pub struct TransposePhase {
+    /// The phase's kernel size, `(rows, columns)`.
+    pub kernel: [usize; 2],
+    /// The phase's weights, `[out_channel][in_channel][rows][columns]`.
+    pub weights: Vec<f32>,
+}
+
+/// Repack a transposed convolution's `(in, out, kh, kw)` weight into its
+/// `st * sf` phases.
+///
+/// The phase's weights are laid out the way a plain convolution's are
+/// (`out` first), so the phase kernel reads them the way the plane-wise
+/// convolution does.
+pub fn transpose_phases(
+    weight: &[f32],
+    in_channels: usize,
+    out_channels: usize,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+) -> Vec<TransposePhase> {
+    let [kernel_h, kernel_w] = kernel;
+    let [stride_h, stride_w] = stride;
+    let mut phases = Vec::with_capacity(stride_h * stride_w);
+    for phase_h in 0..stride_h {
+        for phase_w in 0..stride_w {
+            // The taps of this phase: the kernel's rows `ph, ph + st, ...`.
+            let rows = kernel_h.saturating_sub(phase_h).div_ceil(stride_h);
+            let columns = kernel_w.saturating_sub(phase_w).div_ceil(stride_w);
+            let mut weights = vec![0.0f32; out_channels * in_channels * rows * columns];
+            for out_channel in 0..out_channels {
+                for in_channel in 0..in_channels {
+                    for row in 0..rows {
+                        for column in 0..columns {
+                            let source = ((in_channel * out_channels + out_channel) * kernel_h
+                                + phase_h
+                                + row * stride_h)
+                                * kernel_w
+                                + phase_w
+                                + column * stride_w;
+                            let target = ((out_channel * in_channels + in_channel) * rows + row)
+                                * columns
+                                + column;
+                            weights[target] = weight[source];
+                        }
+                    }
+                }
+            }
+            phases.push(TransposePhase {
+                kernel: [rows, columns],
+                weights,
+            });
+        }
+    }
+    phases
+}
+
+/// A transposed convolution, as its phases.
+///
+/// The arithmetic is [`conv_transpose3d`]'s, term for term: the phase's
+/// taps are added one by one, in the order the shared kernel visits them,
+/// and the bias starts the sum the same way.  The two therefore produce the
+/// same bits, which is what lets the caller swap the kernel without moving
+/// the numbers.
+///
+/// The dilation is one and the output padding is zero: the shared kernel
+/// gathers at `ih = (oh + pt - kh * dilation) / st`, and a dilation above
+/// one moves the phase's taps off the phase grid.
+pub fn conv_transpose2d_phases(
+    pool: &ComputePool,
+    input: &[f32],
+    input_shape: [usize; 3],
+    phases: &[TransposePhase],
+    in_channels: usize,
+    out_channels: usize,
+    bias: Option<&[f32]>,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+) -> Result<(Vec<f32>, [usize; 3]), String> {
+    let [channels, height, width] = input_shape;
+    let [kernel_h, kernel_w] = kernel;
+    let [stride_h, stride_w] = stride;
+    let [padding_h, padding_w] = padding;
+    if channels != in_channels
+        || in_channels == 0
+        || out_channels == 0
+        || stride_h == 0
+        || stride_w == 0
+        || phases.len() != stride_h * stride_w
+        || input.len() != channels * height * width
+        || bias.is_some_and(|bias| bias.len() != out_channels)
+    {
+        return Err("Invalid transposed-convolution phases".into());
+    }
+    let out_height = (height - 1)
+        .checked_mul(stride_h)
+        .and_then(|value| value.checked_add(kernel_h))
+        .and_then(|value| value.checked_sub(padding_h * 2))
+        .ok_or("transposed-convolution shape overflow")?;
+    let out_width = (width - 1)
+        .checked_mul(stride_w)
+        .and_then(|value| value.checked_add(kernel_w))
+        .and_then(|value| value.checked_sub(padding_w * 2))
+        .ok_or("transposed-convolution shape overflow")?;
+    if out_height == 0 || out_width == 0 {
+        return Err("Invalid transposed-convolution output shape".into());
+    }
+    let output_shape = [out_channels, out_height, out_width];
+    let mut output = vec![0.0f32; out_channels * out_height * out_width];
+
+    for (index, phase) in phases.iter().enumerate() {
+        let phase_h = index / stride_w;
+        let phase_w = index % stride_w;
+        let [rows, columns] = phase.kernel;
+        if rows == 0 || columns == 0 {
+            continue;
+        }
+        // The phase's own rows and columns: the output rows `oh` with
+        // `(oh + pt) % st == ph`, in the order of the source row they read.
+        let row_origin = ceil_div(padding_h as isize - phase_h as isize, stride_h as isize).max(0);
+        let row_end = ceil_div(
+            (out_height + padding_h) as isize - phase_h as isize,
+            stride_h as isize,
+        )
+        .max(0);
+        let column_origin =
+            ceil_div(padding_w as isize - phase_w as isize, stride_w as isize).max(0);
+        let column_end = ceil_div(
+            (out_width + padding_w) as isize - phase_w as isize,
+            stride_w as isize,
+        )
+        .max(0);
+        let row_count = (row_end - row_origin).max(0) as usize;
+        let column_count = (column_end - column_origin).max(0) as usize;
+        if row_count == 0 || column_count == 0 {
+            continue;
+        }
+        let mut plane = vec![0.0f32; out_channels * row_count * column_count];
+        let plane_address = plane.as_mut_ptr() as usize;
+        // The columns whose whole kernel row lands inside the source row:
+        // the interior, where the vectorised loop runs.
+        let interior_start = (columns - 1)
+            .saturating_sub(column_origin as usize)
+            .min(column_count);
+        let interior_end = width
+            .saturating_sub(column_origin as usize)
+            .min(column_count);
+        let interior_count = interior_end.saturating_sub(interior_start);
+        // The source run the interior reads: the widest tap's run, so every
+        // tap's run is a window into it.
+        let window_start =
+            (column_origin + interior_start as isize - (columns - 1) as isize).max(0) as usize;
+        let window_end = (column_origin + interior_end as isize).min(width as isize) as usize;
+        // The work is one output row: the rows of a plane are independent,
+        // so a plane with few channels still has enough work to keep the
+        // threads busy.
+        pool.compute(|thread, threads| {
+            for item in (thread..out_channels * row_count).step_by(threads) {
+                let out_channel = item / row_count;
+                let target = item % row_count;
+                // SAFETY: the item is unique to this worker, so the row
+                // cannot alias another worker's writes.
+                let destination_row = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (plane_address as *mut f32)
+                            .add(out_channel * row_count * column_count + target * column_count),
+                        column_count,
+                    )
+                };
+                match bias {
+                    Some(bias) => destination_row.fill(bias[out_channel]),
+                    None => destination_row.fill(0.0),
+                }
+                for in_channel in 0..in_channels {
+                    let source_plane = &input[in_channel * height * width..][..height * width];
+                    for row in 0..rows {
+                        let weight_row = &phase.weights[(out_channel * in_channels + in_channel)
+                            * rows
+                            * columns
+                            + row * columns..][..columns];
+                        // The source row this tap reads: the phase
+                        // gathers behind the output.
+                        let source_row_index = row_origin + target as isize - row as isize;
+                        if source_row_index < 0 || source_row_index >= height as isize {
+                            continue;
+                        }
+                        let source_row =
+                            &source_plane[source_row_index as usize * width..][..width];
+                        let window = &source_row[window_start..window_end];
+                        for (column, &weight) in weight_row.iter().enumerate() {
+                            // The interior: the tap's whole run of the
+                            // source row lands inside it, so the loop
+                            // vectorises over the contiguous axis.
+                            if interior_count > 0 {
+                                let offset = columns - 1 - column;
+                                let source = &window[offset..offset + interior_count];
+                                for (destination, &value) in destination_row
+                                    [interior_start..interior_end]
+                                    .iter_mut()
+                                    .zip(source)
+                                {
+                                    *destination += weight * value;
+                                }
+                            }
+                            // The borders: the kernel hangs over the
+                            // edge, so the taps that fall outside the
+                            // row are skipped.
+                            for position in 0..interior_start {
+                                let source = column_origin + position as isize - column as isize;
+                                if source >= 0 && (source as usize) < width {
+                                    destination_row[position] +=
+                                        weight * source_row[source as usize];
+                                }
+                            }
+                            for position in interior_end.max(interior_start)..column_count {
+                                let source = column_origin + position as isize - column as isize;
+                                if source >= 0 && (source as usize) < width {
+                                    destination_row[position] +=
+                                        weight * source_row[source as usize];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        // The phase's rows and columns are the output's, strided by the
+        // convolution's stride: every output element belongs to one phase.
+        for out_channel in 0..out_channels {
+            for row in 0..row_count {
+                let output_row = (row_origin as usize + row) * stride_h + phase_h - padding_h;
+                for column in 0..column_count {
+                    let output_column =
+                        (column_origin as usize + column) * stride_w + phase_w - padding_w;
+                    output[out_channel * out_height * out_width
+                        + output_row * out_width
+                        + output_column] =
+                        plane[out_channel * row_count * column_count + row * column_count + column];
+                }
+            }
+        }
+    }
+    Ok((output, output_shape))
+}
+
+/// The ceiling of a signed division.
+fn ceil_div(numerator: isize, denominator: isize) -> isize {
+    let quotient = numerator / denominator;
+    if numerator % denominator != 0 && (numerator > 0) == (denominator > 0) {
+        quotient + 1
+    } else {
+        quotient
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2979,6 +3457,164 @@ mod tests {
         .unwrap();
         assert_eq!(shape, [1, 1, 1, 4]);
         assert_eq!(output, [10.0, 102.0, 20.0, 200.0]);
+    }
+
+    /// The plane-wise form has to be the shared kernel's arithmetic, not
+    /// just close to it: same accumulation order, so the same bits.  A change
+    /// that reordered the taps would still be "correct" numerically and
+    /// would move every number the decoder produces.
+    #[test]
+    fn conv2d_plane_matches_conv2d() {
+        let pool = ComputePool::new(2);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f32 / (1u64 << 53) as f32) - 0.5
+        };
+        for &(channels, out_channels, height, width, kernel, padding, groups) in &[
+            (16usize, 24usize, 5usize, 7usize, 3usize, 1usize, 1usize),
+            (8, 8, 3, 4, 3, 1, 1),
+            (4, 4, 6, 5, 3, 0, 1),
+            (4, 4, 6, 5, 3, 2, 1),
+            (2, 2, 4, 4, 7, 3, 1),
+            (1, 1, 2, 3, 1, 0, 1),
+            (6, 4, 3, 3, 3, 1, 2),
+        ] {
+            let in_per_group = channels / groups;
+            let input: Vec<f32> = (0..channels * height * width).map(|_| next()).collect();
+            let weight: Vec<f32> = (0..out_channels * in_per_group * kernel * kernel)
+                .map(|_| next())
+                .collect();
+            let bias: Vec<f32> = (0..out_channels).map(|_| next()).collect();
+            let (shared, shared_shape) = conv2d(
+                &pool,
+                &input,
+                [channels, height, width],
+                &weight,
+                [out_channels, in_per_group, kernel, kernel],
+                Some(&bias),
+                [1, 1],
+                [padding, padding],
+                [1, 1],
+                groups,
+            )
+            .expect("the shared convolution runs");
+            let (plane, plane_shape) = conv2d_plane(
+                &pool,
+                &input,
+                [channels, height, width],
+                &weight,
+                [out_channels, in_per_group, kernel, kernel],
+                Some(&bias),
+                [1, 1],
+                [padding, padding],
+                [1, 1],
+                groups,
+            )
+            .expect("the plane-wise form covers this shape");
+            assert_eq!(plane_shape, shared_shape);
+            for (index, (a, b)) in plane.iter().zip(&shared).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "element {index} differs: {a} vs {b} ({channels}x{height}x{width}, kernel {kernel}, padding {padding}, groups {groups})"
+                );
+            }
+        }
+    }
+
+    /// The phase decomposition has to be the shared kernel's arithmetic, not
+    /// just close to it: it is a *derivation*, so it has to be bit-identical.
+    /// A change that reordered the taps would still be "correct" numerically
+    /// and would move every number the decoder produces.
+    #[test]
+    fn conv_transpose2d_phases_match_conv_transpose3d() {
+        let pool = ComputePool::new(2);
+        let mut seed = 0x8f3f_73b5_cf1c_9adeu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f32 / (1u64 << 53) as f32) - 0.5
+        };
+        for &(
+            channels,
+            out_channels,
+            height,
+            width,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            padding_h,
+            padding_w,
+        ) in &[
+            (
+                4usize, 6usize, 5usize, 7usize, 3usize, 3usize, 2usize, 2usize, 1usize, 1usize,
+            ),
+            (4, 6, 5, 7, 3, 3, 1, 1, 1, 1),
+            (3, 5, 4, 4, 4, 4, 2, 2, 1, 1),
+            (3, 5, 4, 4, 4, 2, 2, 1, 0, 1),
+            (2, 3, 3, 5, 2, 2, 1, 2, 0, 0),
+            (2, 3, 3, 5, 5, 3, 3, 1, 2, 1),
+            (1, 1, 2, 2, 3, 3, 2, 2, 0, 0),
+            (6, 2, 4, 3, 3, 4, 1, 2, 1, 1),
+        ] {
+            let input: Vec<f32> = (0..channels * height * width).map(|_| next()).collect();
+            let weight: Vec<f32> = (0..channels * out_channels * kernel_h * kernel_w)
+                .map(|_| next())
+                .collect();
+            let bias: Vec<f32> = (0..out_channels).map(|_| next()).collect();
+            let (shared, shared_shape) = conv_transpose3d(
+                &pool,
+                &input,
+                [channels, 1, height, width],
+                &weight,
+                [channels, out_channels, 1, kernel_h, kernel_w],
+                Some(&bias),
+                ConvTranspose3dSpec {
+                    stride: [1, stride_h, stride_w],
+                    padding: [0, padding_h, padding_w],
+                    output_padding: [0; 3],
+                    dilation: [1; 3],
+                    groups: 1,
+                },
+            )
+            .expect("the shared transposed convolution runs");
+            let phases = transpose_phases(
+                &weight,
+                channels,
+                out_channels,
+                [kernel_h, kernel_w],
+                [stride_h, stride_w],
+            );
+            let (plane, plane_shape) = conv_transpose2d_phases(
+                &pool,
+                &input,
+                [channels, height, width],
+                &phases,
+                channels,
+                out_channels,
+                Some(&bias),
+                [kernel_h, kernel_w],
+                [stride_h, stride_w],
+                [padding_h, padding_w],
+            )
+            .expect("the phase decomposition runs");
+            assert_eq!(
+                plane_shape,
+                [shared_shape[0], shared_shape[2], shared_shape[3]]
+            );
+            for (index, (a, b)) in plane.iter().zip(&shared).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "element {index} differs: {a} vs {b} ({channels}x{height}x{width}, kernel {kernel_h}x{kernel_w}, stride {stride_h}x{stride_w}, padding {padding_h}x{padding_w})"
+                );
+            }
+        }
     }
 
     /// The 1x1 fast path has to be the generic kernel's arithmetic, not just
