@@ -25,8 +25,9 @@ pub(crate) fn run_jev_grouped_hunyuan(
         .map(|n| n.get())
         .unwrap_or(4);
     let n_threads = resolve_thread_count(n_threads_arg, available_threads);
-    let mut scorer =
-        HunyuanJevGroupedScorer::new(source.clone(), n_threads, prefill_batch_size, &jinja)?;
+    let (model, jinja) =
+        super::super::single::hunyuan::hunyuan_model(source.clone(), n_threads, &jinja)?;
+    let mut scorer = HunyuanJevGroupedScorer::new(&model, jinja, prefill_batch_size);
     if !output_json {
         eprintln!("compute pool: {} threads (Hunyuan)", n_threads);
     }
@@ -35,29 +36,27 @@ pub(crate) fn run_jev_grouped_hunyuan(
 
 /// Hunyuan JEV grouped scorer — wraps [`hunyuan::HunyuanJevScorer`] (uses
 /// Qwen3Model under the hood + Session API).
-struct HunyuanJevGroupedScorer {
-    inner: super::super::single::hunyuan::HunyuanJevScorer,
+struct HunyuanJevGroupedScorer<'model> {
+    inner: super::super::single::hunyuan::HunyuanJevScorer<'model>,
 }
 
-impl HunyuanJevGroupedScorer {
+impl<'model> HunyuanJevGroupedScorer<'model> {
     fn new(
-        source: Arc<dyn TensorSource>,
-        n_threads: usize,
+        model: &'model crate::models::qwen3::Qwen3Model,
+        jinja: Option<crate::prompt::jinja::JinjaChatTemplate>,
         prefill_batch_size: usize,
-        jinja: &crate::prompt::jinja::Options,
-    ) -> Result<Self, String> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             inner: super::super::single::hunyuan::HunyuanJevScorer::new(
-                source,
-                n_threads,
-                prefill_batch_size,
+                model,
                 jinja,
-            )?,
-        })
+                prefill_batch_size,
+            ),
+        }
     }
 }
 
-impl JevGroupedScorer for HunyuanJevGroupedScorer {
+impl JevGroupedScorer for HunyuanJevGroupedScorer<'_> {
     fn scorer_label(&self) -> &'static str {
         "Hunyuan"
     }

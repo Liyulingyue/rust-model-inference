@@ -1,0 +1,5 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#define STRIPES 8u
+#include "q4_0_weight_only_tiled.glsl"

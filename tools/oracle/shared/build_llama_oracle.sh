@@ -26,6 +26,52 @@ else
     exit 1
 fi
 
+# `RMI_ORACLE_SCALAR=1` turns the SSE2 layer off **in the source**.
+#
+# `-U__SSE2__` on the command line does NOT take that layer off: ggml's own
+# headers include <emmintrin.h>, and the Intel intrinsics headers define
+# `__SSE2__` themselves, so the `#elif defined(__SSE2__)` branches in
+# vec.h / vec.cpp still compile in.  What they carry is the polynomial `exp`
+# behind `ggml_v_silu` (so the SwiGLU product is not libm's `expf`) plus the
+# vector-order reductions in `ggml_vec_cvar_f32` and `ggml_vec_soft_max_f32`.
+# An x86-64 oracle that keeps them is an SSE2 oracle.
+#
+# Why this is opt-in rather than the default: the models verified against
+# this script took their numbers against the SSE2 oracle, so switching the
+# default would move their baseline.  The scalar mode is the *debugging*
+# reference -- the one that matches this repository's `RMI_SCALAR=1` build,
+# so a divergence can be attributed to the engine instead of to the oracle.
+# `tools/oracle/nanbeige/build_oracle.sh` always builds the scalar one,
+# because Nanbeige's own contract is a bit-exact comparison.
+scalar_flags=""
+case "${RMI_ORACLE_SCALAR:-0}" in
+    1) scalar_flags="-DGGML_RMI_NO_SSE2" ;;
+    0) ;;
+    *) echo "RMI_ORACLE_SCALAR must be 0 or 1" >&2; exit 2 ;;
+esac
+python3 - "$llama_dir" "$scalar_flags" <<'PY'
+import sys
+from pathlib import Path
+
+llama_dir = Path(sys.argv[1])
+enable = len(sys.argv) > 2 and sys.argv[2]
+for rel in ("ggml/src/ggml-cpu/vec.h", "ggml/src/ggml-cpu/vec.cpp"):
+    path = llama_dir / rel
+    text = path.read_text()
+    marked = "(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))"
+    if enable:
+        if "GGML_RMI_NO_SSE2" in text:
+            continue
+        if "defined(__SSE2__)" not in text:
+            raise SystemExit(f"{rel}: no __SSE2__ guard to switch off")
+        text = text.replace("defined(__SSE2__)", marked)
+    else:
+        if marked not in text:
+            continue
+        text = text.replace(marked, "defined(__SSE2__)")
+    path.write_text(text)
+PY
+
 # `GGML_NATIVE=OFF` on its own is NOT enough to get a scalar oracle.
 #
 # It only stops cmake from passing -march=native. It does not change ggml's own
@@ -42,20 +88,18 @@ fi
 # arch that claims bit-exact parity through this script has to turn these off
 # explicitly. -ffp-contract=off additionally stops the compiler from fusing
 # multiply-add in the scalar paths.
- #
- # SSE2 is the one layer a cmake flag cannot switch off: it is x86-64
- # baseline. Under SSE2, `ggml_vec_cvar_f32` reduces the LayerNorm variance in
- # f32 with a vector order and `ggml_vec_soft_max_f32` reduces the softmax
- # denominator the same way, while their scalar fallbacks reduce in f64
- # sequentially -- so an SSE2 oracle and a scalar oracle disagree by about
- # one ULP on every normalized activation. `-U__SSE2__` takes that layer off.
- # It is safe here because this script only builds `llama-eval-callback`: the
- # vendored miniaudio (pulled in by the mtmd tools) decides its MP3 SIMD path
- # by architecture rather than by macro and refuses to compile without SSE2.
+#
+# SSE2 is the one layer a cmake flag cannot switch off: it is x86-64
+# baseline. Under SSE2, `ggml_vec_cvar_f32` reduces the LayerNorm variance in
+# f32 with a vector order and `ggml_vec_soft_max_f32` reduces the softmax
+# denominator the same way, while their scalar fallbacks reduce in f64
+# sequentially -- so an SSE2 oracle and a scalar oracle disagree by about
+# one ULP on every normalized activation. That is exactly the layer
+# `RMI_ORACLE_SCALAR=1` switches off in the source (see above).
 cmake -S "$llama_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off" \
-    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off" \
+    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ $scalar_flags -ffp-contract=off" \
+    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ $scalar_flags -ffp-contract=off" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_ACCELERATE=OFF \
     -DGGML_BLAS=OFF \

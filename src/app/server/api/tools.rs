@@ -70,7 +70,7 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // *after* a successful generation, which looked like a prompt problem
         // and was not.
         "hy_v3" => Ok(false),
-        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
         // ACE-Music's language model is a Qwen3.5-2B text stack, and the
         // upstream's own prompt builder (`lm/contract.build_chat_prompt`)
         // emits plain ChatML: `<|im_start|>role\n…<|im_end|>\n` and an
@@ -429,22 +429,26 @@ pub fn build_prompt(
         jinja
     };
     let last_user = messages.iter().rposition(|m| m.role == "user");
-    if matches!(arch, "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop")
-        && messages
-            .iter()
-            .enumerate()
-            .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
+    if matches!(
+        arch,
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop"
+    ) && messages
+        .iter()
+        .enumerate()
+        .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
     {
         return Err("Image input is supported only in the final user message".into());
     }
     // The vision runtime expands one image marker per attachment after resize.
     // Sophon conversations with tool history still need the tool-aware renderer.
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    let template_handles_images = arch == crate::models::sensenova_loop::ARCH
-        || (crate::models::sophon_realtime::is_thinker(source)
-            && messages
-                .iter()
-                .all(|m| m.calls.is_empty() && m.role != "tool"));
+    let template_handles_images = matches!(
+        arch,
+        crate::models::edgeinstant::ARCH | crate::models::sensenova_loop::ARCH
+    ) || (crate::models::sophon_realtime::is_thinker(source)
+        && messages
+            .iter()
+            .all(|m| m.calls.is_empty() && m.role != "tool"));
     if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()
@@ -2334,6 +2338,9 @@ mod tests {
         };
         let (ids, images) = render_sensenova(&messages, &template).unwrap();
         assert_eq!(images, vec![vec![1, 2]]);
+        let edge = render(&sense_nova, "edgeinstant", &messages, &template).unwrap();
+        assert_eq!(edge.0, ids);
+        assert_eq!(edge.1, images);
         let marker = tokenizer.special_token_id("image_pad").unwrap();
         let cli = crate::prompt::jinja::media_conversation_tokens(
             &tokenizer,

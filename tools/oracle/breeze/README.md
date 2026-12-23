@@ -32,3 +32,42 @@ python3 tools/oracle/breeze/compare_breeze_trace.py /path/to/reference.jsonl "$T
 ```
 
 The comparator fails at the first differing F32 bit pattern. Trace a failure through tensor layout, masks, normalization, and matrix dimensions. Use 24 kHz mono reference WAVs when checking the codec.
+
+## Read a quantisation tier back with ASR
+
+Frame counts and RMS cannot rank Breeze quantisation tiers: the model answers
+quantisation noise with a *different* utterance, so those numbers are a chaotic
+read (COMPLETED_NOTES 4.50). `asr_tier_check.py` asks a reproducible question
+instead -- what did the model actually say -- and reports two machine-checkable
+numbers per tier:
+
+- **CER** against the reference text (content fidelity);
+- **gap**, the longest silence between two consecutive recognised words (a TTS
+  run-on defect surfaces here: the tail of the sentence arrives seconds after
+  its head).
+
+```sh
+uv run --with numpy --with scipy python tools/oracle/breeze/asr_tier_check.py \
+    --dir out/breeze --reference '你好。' \
+    --engine target/release-fast/rust-model-inference \
+    --asr-model models/cohere-transcribe-2.0-bf16.gguf \
+    --json /tmp/tiers.json --max-cer 0.5 --max-gap 1.0
+```
+
+The ASR is Cohere Transcribe 2 (16 kHz mono PCM16); Breeze speaks at 24 kHz, so
+the tool resamples first. Three traps the tool closes:
+
+1. **24 kHz -> 16 kHz is a factor of 1.5** (up 2 / down 3). Decimating by 3 and
+   labelling the result 16 kHz plays the audio twice as fast -- the pitch
+   doubles and the recogniser returns *nothing at all*. Use `resample_poly`.
+2. **Keep the recogniser unquantised** (BF16). The repository also ships
+   `cohere-transcribe-2.0-{q4_1,q5_k,q6_k}.gguf`; a quantised recogniser would
+   measure its own noise instead of the tier's.
+3. **One short prompt makes CER coarse.** A two-character reference turns a
+   single substitution into CER 0.5; the protocol needs several prompts before
+   CER says anything finer (see TODO-136).
+
+Measured on the seven Breeze tiers (prompt "你好。", seed 42): every tier
+transcribes to "你好" with CER 0, while the readouts still separate them --
+Q6_K shows a 2.88 s gap between the two words (its run-on tail) and QK_MIXED
+spans 1.68 s of continuous speech against BF16's 0.46 s.

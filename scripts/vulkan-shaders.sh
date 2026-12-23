@@ -4,6 +4,17 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_attention
+    stream_bf16
+    stream_bf16_vector
+    stream_filter
+    stream_gate
+    stream_linear
+    stream_map
+    stream_norm
+    stream_q8
+    stream_scan
+    stream_vector
     bias_gelu
     dory
     dory_matmul
@@ -21,10 +32,13 @@ shader_names=(
     trellis
     weight_only_matmul
     weight_only_matmul_extended
+    q4_k_weight_only_tiled
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
     q4_0_matmul_tiled_dp4a_add
+    q4_0_weight_only_tiled
+    q4_0_weight_only_small
     q4_0_matvec_dp4a
     q4_0_folded_matmul
     q4_0_folded_matmul_dp4a
@@ -63,6 +77,9 @@ shader_names=(
     rms_norm
     rms_norm_compensated
     rms_norm_exact
+    motubrain_rms
+    motubrain_pointwise
+    motubrain_euler
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
@@ -111,6 +128,7 @@ shader_names=(
     attention_online_external
     attention_online_multi
     attention_online_wide
+    attention_noncausal_math
     kv_append_external
     paddleocr_vl_vision
     usvg_vision_attention
@@ -270,7 +288,7 @@ check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {
