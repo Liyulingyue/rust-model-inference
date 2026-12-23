@@ -147,13 +147,15 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       → 时间 = 步数 × 延迟。**再拆 workgroup 没有用**（warp 数由行数定死）。
       要真快只能像 flat / tiled kernel 那样把**归约轴拆给 lane**（再按树相加）——
       但那**改归约顺序** → 末位不同 → 回到那个坑。
-      **一条可以试的路**：设备会让没有依赖的 dispatch **部分重叠**（把共享专家的 gate_up
-      再录一遍、deferred、中间无 barrier，两次的 wall 是 26.0 + 16.4 µs 而不是 26.0 × 2，
-      合起来 99 GB/s 比单个的 81 GB/s 高）。路由专家的 gate_up 已经是带宽受限的
-      （121.7 µs / 25 MB = 215 GB/s），共享专家的 2.1 MB 若能藏进它的时间窗，每层省
-      ~20 µs ≈ 0.8 ms/token ≈ **+1.7%**。要动的是 **barrier 的位置**：路由专家的
-      gate_up 与共享专家的 gate_up 之间不能有 barrier，之后再补一个（`record_moe` 要
-      能把 gate_up 与后面的 silu/down/reduce 分开录，flat gemv 的 `deferred` 已经有）。
+      **试过了，不划算（2026-12-22）**：让共享专家的 gate_up 与路由专家的 gate_up 并发
+      （两者之间不设 barrier，之后再补一个）—— 端到端 **慢 4.6% ~ 7.8%**（10 轮顺序
+      平衡：48.4 → 51.3 ms/token 与 47.9 → 51.6 ms/token）。**连「共享专家不开、只把
+      路由专家 gate_up 的 barrier 挪到同一处」的对照也是慢 4.6%**：录出来的命令流
+      应当完全一样却更慢，**没解释清楚**；能说的结论是**路由专家 gate_up 之后的那个
+      barrier 在这个驱动上是承重的**，动它之前要先有设备级的测量。
+      （设备确实会让没有依赖的 dispatch **部分重叠**：把共享专家的 gate_up 再录一遍、
+      deferred、中间无 barrier，两次的 wall 是 26.0 + 16.4 µs 而不是 26.0 × 2，合起来
+      99 GB/s 比单个的 81 GB/s 高。重叠本身可行，但把它接到链上就亏。）
       **还开着**：① **x86 上核对 host 的 AVX2 Q8_0 kernel 的尾部行归约**（不足 4 行
       一组的走单个累加器，与设备的 mode-8 不同；本模型的 512/2048 行都能被 4 整除，
       尾部不出现，但没有在 x86 上验过）→ 核对后把 `RMI_QWEN4_VULKAN_SHARED` 默认
