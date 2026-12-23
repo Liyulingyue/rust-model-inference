@@ -657,5 +657,136 @@
       }
     }
   },
+  "gpu_efficiency": {
+    "date": "2026-12-23",
+    "why": "The strict Vulkan backend was slower than the CPU one: the convolution check the strict policy turns on costs about as much as the convolution it verifies, and the Wan2.1 decoder has 230 convolutions. The check now runs once per distinct convolution, samples a bounded number of elements, and the CPU kernel sums short rows inline. The decoded pixels are bit for bit the same in every backend.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 96,
+      "height": 64,
+      "frames": 9,
+      "fps": 16,
+      "steps": [4, 12],
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8
+    },
+    "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "timing": "CLI wall seconds including startup, loading, generation and encoding. The two builds alternate within each round so the machine load hits both equally; the four-step series is three rounds, the twelve-step series two rounds. The machine was shared with another job, so the wall seconds are an upper bound.",
+    "changes": [
+      "The convolution check runs once per distinct convolution: a shape the CPU kernel agreed with is trusted from then on, one the device got wrong is refused from then on. The identity is the input shape, the weight shape, the output shape, the groups, the stride, the padding and the dilation.",
+      "The check samples at most 4 096 elements of an output; an output that fits in that is still checked exhaustively. The count was 65 536.",
+      "The CPU convolution kernel sums a row of up to seven taps inline instead of calling `dot_f32`; a row shorter than the vector width is a sequential sum in every implementation `dot_f32` can pick, so the bits are the same."
+    ],
+    "conv_checks": {
+      "before": 230,
+      "after": 50,
+      "note": "Counted with RMI_GPU_VERIFY_TRACE=1 over one four-step run in the strict Vulkan backend."
+    },
+    "conv_check_samples": {
+      "before": 65536,
+      "after": 4096
+    },
+    "measurements": {
+      "steps_4": {
+        "before": {
+          "cpu": {
+            "seconds": [77.08, 76.96, 78.57],
+            "median_s": 77.08,
+            "mp4_sha256_prefix": "3f3933d038568d6c"
+          },
+          "auto": {
+            "seconds": [7.79, 8.17, 7.78],
+            "median_s": 7.79,
+            "mp4_sha256_prefix": "5cfd46fe5663798b"
+          },
+          "vulkan": {
+            "seconds": [85.95, 87.00, 78.26],
+            "median_s": 85.95,
+            "mp4_sha256_prefix": "cb8134e4f8ec7170"
+          }
+        },
+        "after": {
+          "cpu": {
+            "seconds": [65.69, 66.98, 66.41],
+            "median_s": 66.41,
+            "mp4_sha256_prefix": "3f3933d038568d6c"
+          },
+          "auto": {
+            "seconds": [7.81, 8.02, 7.77],
+            "median_s": 7.81,
+            "mp4_sha256_prefix": "5cfd46fe5663798b"
+          },
+          "vulkan": {
+            "seconds": [16.42, 8.66, 8.75],
+            "median_s": 8.75,
+            "mp4_sha256_prefix": "cb8134e4f8ec7170"
+          }
+        }
+      },
+      "steps_12": {
+        "before": {
+          "cpu": {
+            "seconds": [97.43, 99.40],
+            "median_s": 98.415,
+            "mp4_sha256_prefix": "36c97e2fcd78d169"
+          },
+          "auto": {
+            "seconds": [16.80, 18.08],
+            "median_s": 17.44,
+            "mp4_sha256_prefix": "86232876470b6b6b"
+          },
+          "vulkan": {
+            "seconds": [86.00, 96.63],
+            "median_s": 91.315,
+            "mp4_sha256_prefix": "076c65aa7bae4bee"
+          }
+        },
+        "after": {
+          "cpu": {
+            "seconds": [87.10, 86.46],
+            "median_s": 86.78,
+            "mp4_sha256_prefix": "36c97e2fcd78d169"
+          },
+          "auto": {
+            "seconds": [15.79, 17.75],
+            "median_s": 16.77,
+            "mp4_sha256_prefix": "86232876470b6b6b"
+          },
+          "vulkan": {
+            "seconds": [23.98, 18.31],
+            "median_s": 21.145,
+            "mp4_sha256_prefix": "076c65aa7bae4bee"
+          }
+        }
+      }
+    },
+    "stages": {
+      "note": "Instrumented build, CPU backend, four steps: the VAE decoder took 64.4 s, of which the generic CPU convolution kernel took 41.4 s; the attention is three calls of 96 tokens and takes no measurable time.",
+      "cpu_vae_s": 64.37,
+      "cpu_generic_convolution_s": 41.42,
+      "cpu_dit_s": 9.82,
+      "cpu_text_encode_s": 0.87,
+      "auto_vae_s": 0.96,
+      "vulkan_vae_s": 1.64
+    },
+    "notes": [
+      "The decoded pixels are bit for bit the same in every backend before and after: the MP4 SHA-256 is unchanged in all six pairs.",
+      "The check no longer runs on every call, so the promise narrows from `a wrong result cannot reach the rollout` to `every distinct convolution is verified once`. A device that is wrong for some inputs of a shape could get through; the auto backend, which trusts the device outright, is unaffected.",
+      "The first round of the strict Vulkan backend was 16.42 s and the two after it 8.66 s and 8.75 s; the first run of a build pays for reading the weights, so the median of the three is the one to read.",
+      "The wall seconds before the change are the ones the `measurements_nvidia` section recorded for the same fixture, and they agree with the fresh `before` runs to within the machine load."
+    ]
+  },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
 }

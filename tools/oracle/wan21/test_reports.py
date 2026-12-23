@@ -2,6 +2,7 @@
 import json
 import math
 from pathlib import Path
+import statistics
 import unittest
 
 
@@ -61,6 +62,27 @@ class WanReportTests(unittest.TestCase):
                     self.assertNotIn('mp4_sha256', result)
                 else:
                     self.check_metrics(report['same_weight'], row['same_weight'])
+
+    def test_gpu_efficiency_record_is_internally_consistent(self):
+        report = read('q4_k_tiled.json')
+        efficiency = report['gpu_efficiency']
+        for steps in ('steps_4', 'steps_12'):
+            group = efficiency['measurements'][steps]
+            for backend in ('cpu', 'auto', 'vulkan'):
+                before = group['before'][backend]
+                after = group['after'][backend]
+                for case in (before, after):
+                    self.assertTrue(case['seconds'])
+                    self.assertAlmostEqual(
+                        case['median_s'],
+                        statistics.median(case['seconds']),
+                        msg=f'{steps} {backend}')
+                # The decoded pixels have to be the same before and after.
+                self.assertEqual(before['mp4_sha256_prefix'], after['mp4_sha256_prefix'],
+                                 f'{steps} {backend}')
+        self.assertLess(efficiency['conv_checks']['after'], efficiency['conv_checks']['before'])
+        self.assertLess(efficiency['conv_check_samples']['after'],
+                        efficiency['conv_check_samples']['before'])
 
     def test_tiled_comparisons_are_reproducible_from_recorded_values(self):
         report = read('q4_k_tiled.json')
