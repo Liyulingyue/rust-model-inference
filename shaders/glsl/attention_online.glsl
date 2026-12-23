@@ -12,6 +12,7 @@ layout(push_constant) uniform PC {
     uint window; uint grid;
 #ifdef ATTENTION_SIGMOID_GATE
     uint gate_word;
+    uint half_kv;
 #endif
     /// The token-distance band: a query sees the keys within `band` tokens of
     /// it, in both directions. `0` is no band, and the mask is then the
@@ -28,6 +29,15 @@ shared float scores[8][32];
 shared float maximum[8];
 shared float normalizer[8];
 shared float rescale[8];
+#ifdef ATTENTION_SIGMOID_GATE
+float cacheValue(uint base, uint index) {
+    if (pc.half_kv != 0u) return unpackHalf2x16(arena.data[base + index / 2u])[index & 1u];
+    return uintBitsToFloat(arena.data[base + index]);
+}
+#define READ_KV(base,index) cacheValue(base, index)
+#else
+#define READ_KV(base,index) uintBitsToFloat(arena.data[base + index])
+#endif
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint query_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u;
@@ -76,7 +86,7 @@ void main() {
                 uint key = start + i / 128u;
                 uint d = chunk + i % 128u;
                 stage[i / 128u][i % 128u] = key < key_end && d < pc.dim
-                    ? uintBitsToFloat(arena.data[pc.k_word + (key * pc.kv_heads + kv_head) * pc.dim + d]) : 0.0;
+                    ? READ_KV(pc.k_word, (key * pc.kv_heads + kv_head) * pc.dim + d) : 0.0;
             }
             barrier();
             if (visible) {
@@ -107,7 +117,7 @@ void main() {
                 uint key = start + i / 128u;
                 uint d = chunk + i % 128u;
                 stage[i / 128u][i % 128u] = key < key_end && d < pc.dim
-                    ? uintBitsToFloat(arena.data[pc.v_word + (key * pc.kv_heads + kv_head) * pc.dim + d]) : 0.0;
+                    ? READ_KV(pc.v_word, (key * pc.kv_heads + kv_head) * pc.dim + d) : 0.0;
             }
             barrier();
             for (uint d = 0u; d < 4u; d++) {

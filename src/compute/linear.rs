@@ -308,6 +308,19 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         self
     }
 
+    /// Allow ordinary F32 dot products in place of compensated accumulation
+    /// for large weight-only batches. Other executors keep their original sums.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            if self.bindings.iter().any(|b| {
+                b.mode == LinearMode::WeightOnly && b.weight.ggml_type == crate::GGMLType::Q4K
+            }) {
+                runtime.enable_tiled_weight_only(rows.min(self.max_rows));
+            }
+        }
+    }
+
     pub(crate) fn id(&self, index: usize) -> Result<LinearId, ComputeError> {
         if index >= self.bindings.len() {
             return Err(invalid("linear binding index out of range"));

@@ -104,6 +104,8 @@ pub struct CliOptions {
     /// Astronex output latent-frame count. `--frames` remains reserved for
     /// Qwen-Drive's frame manifest, so the video path uses `--video-frames`.
     pub astronex_frames: Option<usize>,
+    pub video_solver: Option<String>,
+    pub video_shift: Option<f64>,
     pub resolution: Option<usize>,
     pub width: Option<usize>,
     pub height: Option<usize>,
@@ -189,6 +191,8 @@ pub struct CliOptions {
     pub use_xvector: XVectorMode,
     pub use_xvector_supplied: bool,
     pub out: Option<PathBuf>,
+    pub duplex: bool,
+    pub edgeinstant_voice: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
     pub realtime_vad: Option<PathBuf>,
@@ -322,16 +326,16 @@ impl CliOptions {
             Some("audio")
         } else if self.video.is_some() {
             Some("video")
+        } else if self.planner.is_some() {
+            Some("planner")
+        } else if self.perception.is_some() {
+            Some("perception")
         } else if self.mmproj.is_some() {
             Some("mmproj")
         } else if self.vae.is_some() {
             Some("vae")
         } else if self.text_encoder.is_some() {
             Some("text-encoder")
-        } else if self.planner.is_some() {
-            Some("planner")
-        } else if self.perception.is_some() {
-            Some("perception")
         } else if self.laya_request.is_some() {
             Some("laya")
         } else if self.longcat_kind.is_some() {
@@ -487,6 +491,12 @@ pub struct QwenDriveCliOptions {
     pub samples: usize,
     pub steps: usize,
     pub seed: i64,
+    /// The requested backend.
+    ///
+    /// Qwen-Drive runs three graphs with different device coverage, so the
+    /// policy travels with the request instead of being read back from the
+    /// process-wide legacy scope.
+    pub compute: crate::compute::ComputePolicy,
 }
 
 pub fn parse_embedding_output(value: Option<&str>) -> Result<EmbeddingOutput, String> {

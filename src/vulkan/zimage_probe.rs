@@ -198,6 +198,8 @@ fn run_probe() -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut head = [0.0f32; 1];
         ops.read_f32_into(out, &mut head)
@@ -306,6 +308,8 @@ fn run_scores_probe() -> Result<(), String> {
             &commands, qkv, cache_k, cache_v, scratch, scores, QKV, HEADS, HEADS, HEAD_WIDTH, ROWS,
         )
         .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut buffer = vec![0.0f32; ROWS * HEADS * ROWS];
         ops.read_f32_into(scores, &mut buffer)
@@ -441,6 +445,8 @@ fn run_qk_norm_rope_probe() -> Result<(), String> {
             ROWS,
         )
         .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut buffer = vec![0.0f32; ROWS * QKV];
         ops.read_f32_into(qkv, &mut buffer)
@@ -543,6 +549,8 @@ fn run_chain_probe() -> Result<(), String> {
             ROWS,
         )
         .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut buffer = vec![0.0f32; ROWS * HIDDEN];
         ops.read_f32_into(out, &mut buffer)
@@ -622,6 +630,8 @@ fn the_packed_kv_cache_holds_the_f16_values() {
         &commands, qkv, cache_k, cache_v, scratch, scores, QKV, HEADS, HEADS, HEAD_WIDTH, ROWS,
     )
     .unwrap();
+    // The host reads what this submission writes.
+    commands.host_reads_arena();
     commands.submit_and_wait().unwrap();
     // The cache holds F16 values two per word; read the words as floats and
     // take their bits.

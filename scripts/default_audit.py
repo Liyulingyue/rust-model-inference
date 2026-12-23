@@ -101,9 +101,21 @@ BASELINE = [
     "src/models/diffusion/pjit/mod.rs::PjitOptions",
     "src/models/diffusion/sensenova_u1/sampler.rs::Options",
     "src/models/diffusion/sensenova_u1/trunk.rs::LayerMeta",
+    "src/models/diffusion/video_generation.rs::Sampling",
+    "src/models/diffusion/video_generation.rs::Solver",
+    "src/models/diffusion/wan21/mod.rs::Options",
+    "src/models/diffusion/wan21/vae.rs::History",
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    # With no pending GPU work, ticket zero is the first turn to be served.
+    "src/models/edgeinstant/device/mod.rs::Schedule",
+    # A new microphone has no prior observation, onset or pending turn.
+    "src/models/edgeinstant/duplex.rs::Detector",
+    # A reply starts unfinished with no emitted text, frame offsets or ACK.
+    "src/models/edgeinstant/duplex.rs::Playback",
+    # Empty, equally sized K/V queues precede the first speech frame.
+    "src/models/edgeinstant/net.rs::Attention",
     "src/models/flung/config.rs::GenerationDefaults",
     "src/models/flung/model.rs::LayerCache",
     "src/models/funasr/config.rs::FunAsrConfig",
@@ -155,6 +167,8 @@ BASELINE = [
     "src/models/qwen35/trunk/features.rs::FeatureExtractor",
     "src/models/qwen35/trunk/qwen4_qsa.rs::QsaCache",
     "src/models/qwen35/trunk/scratch.rs::RecurrentReplay",
+    # No device or prefix exists before the first successful inference.
+    "src/models/qwen35/trunk/session/resident.rs::DecoderCache",
     "src/models/qwen35/trunk/session.rs::MtpGeneration",
     "src/models/qwen4/forward.rs::StageTimings",
     "src/models/qwen_drive/scene.rs::SceneMeta",
@@ -177,6 +191,8 @@ BASELINE = [
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
+    # The first microphone window has no previous FFT columns to reuse.
+    "src/ops/audio/frontend.rs::RollingMel",
     "src/ops/generation_runtime.rs::CollectSink",
     "src/ops/generation_runtime.rs::SamplingParams",
     "src/ops/kernel/trellis/decode.rs::Window",

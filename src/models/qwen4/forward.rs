@@ -742,7 +742,9 @@ impl<'a> HybridTrunk<'a> {
                 }
                 #[cfg(feature = "parity-trace")]
                 trace_residual("qwen4.hc_res_ple_in", il, n_tokens, hc, n_embd, scratch);
+                let t_ple = std::time::Instant::now();
                 self.forward_qwen4_ple(il, n_tokens, base, scratch, pool)?;
+                let ple_us = t_ple.elapsed().as_micros();
                 #[cfg(feature = "parity-trace")]
                 trace_residual("qwen4.hc_res_ple_out", il, n_tokens, hc, n_embd, scratch);
                 #[cfg(feature = "vulkan")]
@@ -754,6 +756,9 @@ impl<'a> HybridTrunk<'a> {
                 if device_layers {
                     let residual = scratch.qwen4.as_ref().unwrap().hc_res.clone();
                     device_write_res(scratch, n_tokens, &residual)?;
+                }
+                if std::env::var_os("RMI_QWEN4_STAGE_TRACE").is_some() {
+                    eprintln!("[qwen4 ple] layer {il}: {ple_us} us");
                 }
             }
             self.forward_qwen4_block(
@@ -773,6 +778,8 @@ impl<'a> HybridTrunk<'a> {
 
         // The final mixer runs on the host, so the residual comes back.
         #[cfg(feature = "vulkan")]
+        let t_read_res = std::time::Instant::now();
+        #[cfg(feature = "vulkan")]
         if device_chain {
             let residual = device_chain_read_res(scratch, n_tokens)?.unwrap();
             copy_residual(scratch, &residual);
@@ -782,8 +789,19 @@ impl<'a> HybridTrunk<'a> {
             let residual = device_read_res(scratch, n_tokens)?.unwrap();
             copy_residual(scratch, &residual);
         }
+        let read_res_us = {
+            #[cfg(feature = "vulkan")]
+            {
+                t_read_res.elapsed().as_micros()
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                0
+            }
+        };
 
         // Final hyper-connection mixer acts as the output norm.
+        let t_hc_mix = std::time::Instant::now();
         let (hidden, _) = {
             let head = self.qwen4.as_ref().ok_or("Qwen4 head mixer missing")?;
             hc_mix(
@@ -799,6 +817,7 @@ impl<'a> HybridTrunk<'a> {
                 pool,
             )?
         };
+        let hc_mix_us = t_hc_mix.elapsed().as_micros();
         scratch.normed_buf[..n_tokens * n_embd].copy_from_slice(&hidden);
 
         let last = &scratch.normed_buf[(n_tokens - 1) * n_embd..n_tokens * n_embd];
@@ -808,6 +827,7 @@ impl<'a> HybridTrunk<'a> {
         let mut result = vec![0.0f32; cfg.vocab_size];
         #[cfg(feature = "vulkan")]
         {
+            let t_vocab = std::time::Instant::now();
             let qs = scratch.qwen4.as_mut().unwrap();
             let stream_width = hc * n_embd;
             let raw_last = &qs.hc_res[(n_tokens - 1) * stream_width..n_tokens * stream_width];
@@ -820,6 +840,13 @@ impl<'a> HybridTrunk<'a> {
             ) {
                 #[cfg(feature = "parity-trace")]
                 trace_head_logits(end - 1, &result);
+                if std::env::var_os("RMI_QWEN4_STAGE_TRACE").is_some() {
+                    eprintln!(
+                        "[qwen4 tail] read_res {read_res_us} us, hc_mix {hc_mix_us} us, \
+                         vocab {} us",
+                        t_vocab.elapsed().as_micros()
+                    );
+                }
                 report_stage_timings(forward_started);
                 return Ok(result);
             }
@@ -1164,6 +1191,10 @@ impl<'a> HybridTrunk<'a> {
         } else {
             scratch.buf[..n_tokens * n_embd].to_vec()
         };
+        // The head is the device's work like the rest of the layer, so it
+        // belongs to the same stage: leaving it out made the "other"
+        // bucket look like waste when it was the dense layers' head.
+        let head_started = std::time::Instant::now();
         // A recurrent layer has no host work between its head and its tail,
         // so the whole layer fits in one submission.
         if recurrent && device_chain_merge(scratch) {
@@ -1197,6 +1228,7 @@ impl<'a> HybridTrunk<'a> {
         }
         let mixed = device_chain_head(scratch, n_tokens, il, &block)?
             .ok_or("the device chain disappeared")?;
+        add_stage_time(|t| &mut t.moe_us, head_started);
         #[cfg(feature = "parity-trace")]
         if crate::parity_trace::enabled("qwen4.hc_mixed") {
             crate::parity_trace::report(crate::parity_trace::checkpoint_rows(

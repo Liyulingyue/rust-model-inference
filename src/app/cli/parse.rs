@@ -251,6 +251,16 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
                 i += 1;
             }
+            "--video-solver" => {
+                options.video_solver = Some(required_string_value(args, &mut i, "--video-solver")?);
+            }
+            "--video-shift" => {
+                options.video_shift = Some(
+                    required_string_value(args, &mut i, "--video-shift")?
+                        .parse()
+                        .map_err(|e| format!("invalid --video-shift: {e}"))?,
+                );
+            }
             "--video-frames" => {
                 let value = args.get(i + 1).ok_or("Missing value for --video-frames")?;
                 options.astronex_frames = Some(
@@ -537,6 +547,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     options.gliner2_schema = Some(args[i + 1].clone());
                     i += 1;
                 }
+            }
+            "--duplex" => options.duplex = true,
+            "--edgeinstant-voice" => {
+                let path = args
+                    .get(i + 1)
+                    .filter(|x| !x.starts_with("--") && !x.is_empty())
+                    .ok_or("--edgeinstant-voice requires a GGUF path")?;
+                options.edgeinstant_voice = Some(path.into());
+                i += 1;
             }
             "--tts-model" => {
                 if i + 1 < args.len() {

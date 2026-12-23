@@ -1,0 +1,41 @@
+#version 450
+// Row-major F32, 32 x 32 output tile. Stage 16 channels of both operands,
+// then each lane owns four rows and four columns. Widths are multiples of 4.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(std430,binding=1) readonly buffer Weights { vec4 w[]; };
+layout(push_constant) uniform Params { uint src,dst,m,k,n,bias,period; } p;
+shared vec4 left[128];
+shared vec4 right[128];
+void main() {
+    uint l=gl_LocalInvocationID.x;
+    uint r=gl_WorkGroupID.y*32, c=gl_WorkGroupID.x*32;
+    uint row=(l/8)*4, col=(l%8)*4;
+    vec4 acc[4];
+    for(uint t=0;t<4;t++) acc[t]=vec4(0.0);
+    for(uint b=0;b<p.k;b+=16) {
+        for(uint i=l;i<128;i+=64) {
+            uint j=i/4, z=b+i%4*4, a=p.src+(r+j)*p.k+z;
+            left[i]=(r+j<p.m && z<p.k)?vec4(x[a],x[a+1],x[a+2],x[a+3]):vec4(0);
+            right[i]=(c+j<p.n && z<p.k)?w[((c+j)*p.k+z)/4]:vec4(0);
+        }
+        barrier();
+        for(uint i=0;i<4;i++) {
+            uint j=col*4+i;
+            vec4 w0=right[j], w1=right[j+4], w2=right[j+8], w3=right[j+12];
+            for(uint t=0;t<4;t++) {
+                vec4 v=left[(row+t)*4+i];
+                acc[t]+=vec4(dot(v,w0),dot(v,w1),dot(v,w2),dot(v,w3));
+            }
+        }
+        barrier();
+    }
+    for(uint t=0;t<4;t++) for(uint j=0;j<4;j++) {
+        uint y=r+row+t, z=c+col+j;
+        if(y<p.m && z<p.n) {
+            float v=acc[t][j];
+            if(p.bias!=0) v+=x[p.bias+z%p.period];
+            x[p.dst+y*p.n+z]=v;
+        }
+    }
+}

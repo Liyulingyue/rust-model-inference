@@ -67,7 +67,7 @@ impl ExpertWindow {
     /// compute from the same id (`chosen * rows`).
     pub(crate) fn stage(
         &mut self,
-        commands: &mut TokenCommands<'_>,
+        mut commands: &mut TokenCommands<'_>,
         ops: &Qwen3Ops<'_>,
         ids: ArenaRegion,
         assignments: usize,
@@ -76,6 +76,8 @@ impl ExpertWindow {
         let selected = self.ids.get_mut(..assignments).ok_or_else(|| {
             VulkanError::UnsupportedShape("expert window selection exceeds capacity".into())
         })?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_reopen()?;
         commands.read_f32_region(ops, ids, selected)?;
         mark_selected(&mut self.selected, selected)?;

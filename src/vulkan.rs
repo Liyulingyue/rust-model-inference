@@ -49,7 +49,11 @@ pub(crate) mod qwen4;
 #[cfg(feature = "vulkan")]
 pub(crate) mod qwen4_chain;
 #[cfg(feature = "vulkan")]
+pub(crate) mod qwen_drive;
+#[cfg(feature = "vulkan")]
 pub(crate) mod timestral;
+#[cfg(feature = "vulkan")]
+pub(crate) mod upload_copier;
 #[cfg(feature = "vulkan")]
 pub(crate) mod weight_transpose;
 #[cfg(feature = "vulkan")]
@@ -219,6 +223,26 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead, and this flag keeps that fact out
+    /// of the arenas.
+    tiled_q4_k_compiled: AtomicBool,
+    /// The timestamp query pool, when the device has timestamp queries.
+    ///
+    /// A mark in a submission writes a timestamp into this pool, and the
+    /// marks are read back after the submission. That is what turns "the
+    /// layer takes this long" into "this phase of the layer takes this
+    /// long": without it the only numbers available are the isolated
+    /// ones, which are measured on an idle device and inflated by the
+    /// submission each of them pays.
+    timestamp_pool: Option<vk::QueryPool>,
+    /// Nanoseconds one timestamp tick is worth.
+    timestamp_period: f32,
+    /// How many timestamps one submission may write.
+    timestamp_capacity: u32,
     /// The keep-alive, built on the first use.
     ///
     /// The device drops to a low clock when it has nothing to do, and the
@@ -576,6 +600,20 @@ impl VulkanContext {
                                 "unavailable"
                             },
                         );
+                        // The timestamp pool: one for the whole session,
+                        // because a query pool cannot be resized and the
+                        // marks of a submission are written into it.
+                        let timestamp_capacity = 512u32;
+                        let timestamp_pool = if candidate.limits.timestamp_period > 0.0 {
+                            let info = vk::QueryPoolCreateInfo::default();
+                            let mut info = info;
+                            info.query_type = vk::QueryType::TIMESTAMP;
+                            info.query_count = timestamp_capacity;
+                            info.flags = vk::QueryPoolCreateFlags::empty();
+                            resources.device.create_query_pool(&info, None).ok()
+                        } else {
+                            None
+                        };
                         return Ok(Self {
                             entry: std::mem::ManuallyDrop::new(entry),
                             instance,
@@ -595,6 +633,10 @@ impl VulkanContext {
                             fence: resources.fence,
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            tiled_q4_k_compiled: AtomicBool::new(false),
+                            timestamp_pool,
+                            timestamp_period: candidate.limits.timestamp_period,
+                            timestamp_capacity,
                             keepalive: Mutex::new(None),
                             io_state: Mutex::new(IoState::default()),
                             mutex: Mutex::new(CommandSubmission::default()),
@@ -837,6 +879,20 @@ impl VulkanContext {
         // Host writes must become visible before the dispatches that consume
         // them, including writes made while this command buffer is recording.
         unsafe { self.host_write_barrier(self.command_buffer) };
+        // The marks of this command buffer write into the query pool, so
+        // the pool starts without results.
+        if let Some(pool) = self.timestamp_pool {
+            if crate::vulkan::ops::timestamps_enabled() {
+                unsafe {
+                    self.device.cmd_reset_query_pool(
+                        self.command_buffer,
+                        pool,
+                        0,
+                        self.timestamp_capacity,
+                    );
+                }
+            }
+        }
         if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
             SUBMIT_TRACE
                 .reset
@@ -923,6 +979,14 @@ impl VulkanContext {
             let properties = self
                 .instance
                 .get_physical_device_memory_properties(self._physical_device);
+            let limits = &self.limits;
+            eprintln!(
+                "[vulkan limits] maxComputeSharedMemorySize={} maxComputeWorkGroupInvocations={} \
+                 maxComputeWorkGroupCount={:?}",
+                limits.max_compute_shared_memory_size,
+                limits.max_compute_work_group_invocations,
+                limits.max_compute_work_group_count
+            );
             let mut heaps: Vec<String> = Vec::new();
             for index in 0..properties.memory_heap_count {
                 let heap = &properties.memory_heaps[index as usize];
@@ -1488,13 +1552,14 @@ impl VulkanContext {
         )
     }
 
-    unsafe fn alloc_buffer(
+    pub(crate) unsafe fn alloc_buffer(
         &self,
         size: u64,
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
         map: bool,
     ) -> Result<GpuBuffer, VulkanError> {
+        let t0 = std::time::Instant::now();
         let buffer = self
             .device
             .create_buffer(
@@ -1513,6 +1578,7 @@ impl VulkanContext {
                 None,
             )
             .map_err(|e| VulkanError::InitFailed(e.to_string()))?;
+        let t_create = t0.elapsed().as_micros();
 
         let mem_reqs = self.device.get_buffer_memory_requirements(buffer);
         let Some(mem_type) = self
@@ -1523,6 +1589,7 @@ impl VulkanContext {
             return Err(VulkanError::OutOfMemory);
         };
 
+        let t1 = std::time::Instant::now();
         let memory = match self.device.allocate_memory(
             &vk::MemoryAllocateInfo {
                 s_type: vk::StructureType::MEMORY_ALLOCATE_INFO,
@@ -1538,6 +1605,7 @@ impl VulkanContext {
                 return Err(VulkanError::OutOfMemory);
             }
         };
+        let t_alloc_mem = t1.elapsed().as_micros();
 
         if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0) {
             self.device.destroy_buffer(buffer, None);
@@ -1545,6 +1613,7 @@ impl VulkanContext {
             return Err(VulkanError::InitFailed(error.to_string()));
         }
 
+        let t2 = std::time::Instant::now();
         let mapped = if map {
             match self
                 .device
@@ -1560,6 +1629,14 @@ impl VulkanContext {
         } else {
             std::ptr::null_mut()
         };
+        let t_map = t2.elapsed().as_micros();
+        if std::env::var_os("RMI_UPLOAD_TRACE").is_some() {
+            eprintln!(
+                "[alloc] {:.1} MB type={mem_type}: create {t_create} us, allocate_memory \
+                 {t_alloc_mem} us, map {t_map} us",
+                size as f64 / 1e6
+            );
+        }
 
         self.count_allocation(mem_reqs.size);
         Ok(GpuBuffer {
@@ -1626,6 +1703,18 @@ impl VulkanContext {
         let pipelines = crate::vulkan::ops::build_operator_pipelines(self)?;
         *cached = Some(pipelines.clone());
         Ok(pipelines)
+    }
+
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn tiled_q4_k_compiled(&self) -> bool {
+        self.tiled_q4_k_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn set_tiled_q4_k_compiled(&self, compiled: bool) {
+        self.tiled_q4_k_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Force the host side cache of a mapped range out to the device.
@@ -1748,10 +1837,13 @@ impl VulkanContext {
         let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
         if !self.is_discrete() {
             let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+            let t_alloc = std::time::Instant::now();
             let buffer = self.alloc_persistently_mapped(padded as u64)?;
+            let alloc_us = t_alloc.elapsed().as_micros();
             let target = buffer.mapped as usize;
             let threads = PARALLEL_UPLOAD_THREADS;
             let rows = n_out.div_ceil(threads).max(1);
+            let t_copy = std::time::Instant::now();
             std::thread::scope(|scope| {
                 let mut first = 0usize;
                 while first < n_out {
@@ -1771,7 +1863,16 @@ impl VulkanContext {
                     first = last;
                 }
             });
+            let copy_us = t_copy.elapsed().as_micros();
+            let t_flush = std::time::Instant::now();
             self.flush_mapped(buffer, 0, size as u64)?;
+            let flush_us = t_flush.elapsed().as_micros();
+            if std::env::var_os("RMI_UPLOAD_TRACE").is_some() {
+                eprintln!(
+                    "[upload flat] {:.1} MB: alloc {alloc_us} us, copy {copy_us} us, flush {flush_us} us",
+                    size as f64 / 1e6
+                );
+            }
             self.count_upload(size);
             return Ok(buffer);
         }
@@ -1836,6 +1937,105 @@ impl VulkanContext {
             return Ok(buffer);
         }
         self.upload_device_static(data)
+    }
+
+    /// Allocate the device memory of a Q8_0 matrix in the flat layout.
+    ///
+    /// The allocation is the expensive half of the upload: the driver
+    /// commits the memory when it is allocated -- 16 GB/s on the aarch64
+    /// box -- while the copy into it runs at 50 GB/s. The two are split
+    /// here so that the copy can run against the allocation of the next
+    /// weight; see [`UploadCopier`].
+    ///
+    /// The buffer holds the flat layout of an `n_in` by `n_out` matrix.
+    pub(crate) unsafe fn alloc_flat_q8_0(
+        &self,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+        self.alloc_persistently_mapped(padded as u64)
+    }
+
+    /// Write a Q8_0 matrix into a buffer allocated by [`alloc_flat_q8_0`].
+    ///
+    /// The layout puts the quantized values of a row in one run and the
+    /// scales of the row in a second run, so a warp can walk a row as one
+    /// stream. The bytes are written straight into the device buffer, so
+    /// the layout costs no second copy of the weight.
+    pub(crate) unsafe fn copy_flat_q8_0_into(
+        &self,
+        address: usize,
+        weight: &[u8],
+        n_in: usize,
+        n_out: usize,
+    ) {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        let threads = PARALLEL_UPLOAD_THREADS;
+        let rows = n_out.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let mut first = 0usize;
+            while first < n_out {
+                let last = (first + rows).min(n_out);
+                scope.spawn(move || {
+                    let destination = std::slice::from_raw_parts_mut(address as *mut u8, size);
+                    crate::vulkan::q8_layout::flatten_q8_0_rows_into(
+                        destination,
+                        weight,
+                        n_in,
+                        n_out,
+                        first,
+                        last,
+                    );
+                });
+                first = last;
+            }
+        });
+    }
+
+    /// Allocate the device memory of a weight, without copying into it.
+    ///
+    /// The size is padded so that a final packed load may read the
+    /// surrounding word.
+    pub(crate) unsafe fn alloc_device_static(&self, size: usize) -> Result<GpuBuffer, VulkanError> {
+        let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+        self.alloc_persistently_mapped(padded as u64)
+    }
+
+    /// Copy bytes into a mapped device buffer, over several threads.
+    ///
+    /// The copy is bound by the page faults of the destination, and
+    /// several threads fault their own pages, so the copy of one weight
+    /// does not have to be one thread's worth of faults in a row.
+    ///
+    /// The bytes past the end of the weight are cleared, because a final
+    /// packed load may read the surrounding word.
+    pub(crate) unsafe fn copy_bytes_into(&self, address: usize, bytes: &[u8], padded: usize) {
+        let size = bytes.len();
+        let threads = PARALLEL_UPLOAD_THREADS;
+        let chunk = size.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let mut start = 0usize;
+            while start < size {
+                let end = (start + chunk).min(size);
+                let source = &bytes[start..end];
+                let offset = start;
+                scope.spawn(move || {
+                    let destination = (address + offset) as *mut u8;
+                    std::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len());
+                });
+                start = end;
+            }
+        });
+        if padded > size {
+            std::ptr::write_bytes((address + size) as *mut u8, 0, padded - size);
+        }
+    }
+
+    /// The size a weight's device memory is padded to.
+    pub(crate) fn padded_size(size: usize) -> usize {
+        size.checked_add(19).unwrap_or(usize::MAX) & !3
     }
 
     /// Same as [`upload_device_static`] for bytes that are produced in place.
@@ -2058,6 +2258,59 @@ impl VulkanContext {
     }
 
     /// Caller holds the command mutex; ranges are aligned and in bounds.
+    /// The copy of a region a shader wrote, with a leaner edge.
+    ///
+    /// The general copy waits for the host stage as well, because the
+    /// host may have written the staging buffer a moment earlier. Here the
+    /// source was written by a shader earlier in the same command buffer
+    /// and the host's writes are already visible -- the submission makes
+    /// them visible -- so the edge only has to wait for the compute
+    /// stage.
+    pub(crate) unsafe fn record_buffer_copy_device(
+        &self,
+        command: vk::CommandBuffer,
+        source: GpuBuffer,
+        target: GpuBuffer,
+        source_offset: u64,
+        target_offset: u64,
+        size: u64,
+    ) {
+        let before = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&before),
+            &[],
+            &[],
+        );
+        self.device.cmd_copy_buffer(
+            command,
+            source.buffer,
+            target.buffer,
+            &[vk::BufferCopy {
+                src_offset: source_offset,
+                dst_offset: target_offset,
+                size,
+            }],
+        );
+        let after = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&after),
+            &[],
+            &[],
+        );
+    }
+
     pub(crate) unsafe fn record_buffer_copy(
         &self,
         command: vk::CommandBuffer,
@@ -2164,6 +2417,29 @@ impl VulkanContext {
             command,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&barrier),
+            &[],
+            &[],
+        );
+    }
+
+    /// Make the device's writes visible to the host.
+    ///
+    /// The host reads a mapped arena straight out of its mapping, and the
+    /// device wrote it. A fence wait alone leaves the write in the device's
+    /// cache on a device whose host memory is cached on the device side too,
+    /// and the host then reads the previous contents of the range it asked
+    /// for. The barrier says the writes reach the host.
+    pub(crate) unsafe fn host_read_barrier(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
             vk::DependencyFlags::empty(),
             std::slice::from_ref(&barrier),
             &[],
@@ -3002,6 +3278,9 @@ impl VulkanContext {
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
+            if let Some(pool) = self.timestamp_pool {
+                self.device.destroy_query_pool(pool, None);
+            }
             self.device.destroy_device(None);
             if let Some((debug_utils, messenger)) = &self.debug_messenger {
                 debug_utils.destroy_debug_utils_messenger(*messenger, None);

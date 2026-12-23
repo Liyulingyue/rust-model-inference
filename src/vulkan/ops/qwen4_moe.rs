@@ -22,6 +22,7 @@ use super::{
 };
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
+use crate::vulkan::upload_copier::UploadCopier;
 
 /// The routed expert projection: one warp per output row.
 const EXPERT_GEMV: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_gemv.spv");
@@ -435,99 +436,145 @@ impl MoeRuntime {
         let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
-        for layer in layers {
-            let gate_up_flat = flat_layout(width);
-            let down_flat = flat_layout(expert_ff);
-            let router = Weight::from_quantized(crate::ops::kernel::QuantizedTensor::from_bytes(
-                &layer.router,
-                layer.router_type,
-                layer.router_n_in,
-                layer.router_n_out,
-            ));
-            let router_spec = GpuMatmulSpec::prepared(&router)?;
-            let (key, _) = runtime.ensure_weight(
-                &layer.router,
-                router_spec,
-                layer.router_n_in,
-                layer.router_n_out,
-                None,
-            )?;
-            let router = runtime.weights[&key].1;
-            // The gate and the up projection read rows of `width`
-            // elements, which is long enough for the flat layout to pay
-            // for itself: the lanes of a warp walk the row as one stream.
-            // The down projection reads rows of `expert_ff` elements,
-            // where the block layout is the faster of the two.
-            let gate_up_buffer = if flat_layout(width) {
-                unsafe { context.upload_flat_q8_0(layer.gate_exps, width, expert_ff * experts)? }
-            } else {
-                buffers.upload_parallel(layer.gate_exps)?
-            };
-            let up_buffer = if flat_layout(width) {
-                unsafe { context.upload_flat_q8_0(layer.up_exps, width, expert_ff * experts)? }
-            } else {
-                buffers.upload_parallel(layer.up_exps)?
-            };
-            let gate_up = runtime
-                .ops
-                .bind_weight_buffers(&[gate_up_buffer, up_buffer], &[layer.format; 2])?;
-            let down_buffer = if flat_layout(expert_ff) {
-                unsafe { context.upload_flat_q8_0(layer.down_exps, expert_ff, width * experts)? }
-            } else {
-                buffers.upload_parallel(layer.down_exps)?
-            };
-            let down = runtime
-                .ops
-                .bind_weight_buffers(&[down_buffer], &[layer.format])?;
-            // The shared expert, when the model has one: a dense gated FFN
-            // that every token goes through.
-            let shared = match (
-                layer.shared_gate,
-                layer.shared_up,
-                layer.shared_down,
-                layer.shared_gate_inp.as_ref(),
-            ) {
-                (Some(gate_bytes), Some(up_bytes), Some(down_bytes), Some(gate_inp)) => {
-                    let gate_buffer = buffers.upload_parallel(gate_bytes)?;
-                    let up_buffer = buffers.upload_parallel(up_bytes)?;
-                    let gate_up = runtime.ops.bind_weight_buffers(
-                        &[gate_buffer, up_buffer],
-                        &[layer.shared_format; 2],
-                    )?;
-                    let down_buffer = buffers.upload_parallel(down_bytes)?;
-                    let down = runtime
-                        .ops
-                        .bind_weight_buffers(&[down_buffer], &[layer.shared_format])?;
-                    // The gate is F32: the host's dot is over the f32
-                    // activation, and the device reads the same row. It is
-                    // one output row, so the sequential F32 kernel would
-                    // spend the whole dot in a single lane; the tiled
-                    // float kernel spreads it over 32.
-                    let gate_buffer = buffers.upload_f32_transposed(gate_inp, width)?;
-                    let gate_inp = runtime
-                        .ops
-                        .bind_weight_buffers(&[gate_buffer], &[GpuWeightFormat::F32])?;
-                    Some(SharedLayer {
-                        gate_up,
-                        down,
-                        gate_inp,
-                        n_ff: layer.n_ff_shexp,
-                    })
+        // The allocation of a weight and the copy into it do not touch the
+        // same thing: the driver commits the memory when it is allocated
+        // (16 GB/s on the aarch64 box) and the copy into the mapping runs at
+        // 50 GB/s, so the copy is waiting on the commit. The copies run on
+        // their own thread while this one allocates the next weight; the
+        // Vulkan calls -- the allocation, the flush and the binding -- stay
+        // here, because the specification does not let an allocation run
+        // against another Vulkan command.
+        std::thread::scope(|scope| {
+            let mut copier = UploadCopier::spawn(&scope, context);
+            for layer in layers {
+                let gate_up_flat = flat_layout(width);
+                let down_flat = flat_layout(expert_ff);
+                let router =
+                    Weight::from_quantized(crate::ops::kernel::QuantizedTensor::from_bytes(
+                        &layer.router,
+                        layer.router_type,
+                        layer.router_n_in,
+                        layer.router_n_out,
+                    ));
+                let router_spec = GpuMatmulSpec::prepared(&router)?;
+                let (key, _) = runtime.ensure_weight(
+                    &layer.router,
+                    router_spec,
+                    layer.router_n_in,
+                    layer.router_n_out,
+                    None,
+                )?;
+                let router = runtime.weights[&key].1;
+                // The gate and the up projection read rows of `width`
+                // elements, which is long enough for the flat layout to pay
+                // for itself: the lanes of a warp walk the row as one stream.
+                // The down projection reads rows of `expert_ff` elements,
+                // where the block layout is the faster of the two.
+                //
+                // All three are allocated before the first copy is waited
+                // for, so the copies of this layer run against the
+                // allocations of the next one.
+                //
+                // `flush` is the size of the bytes the copy wrote: the
+                // flat layout is a different size from the bytes it
+                // came from, and the flush may not cover more than the
+                // buffer holds.
+                let mut copied = 0usize;
+                let (gate_up_buffer, up_buffer, gate_up_flush) = if gate_up_flat {
+                    let gate = unsafe { context.alloc_flat_q8_0(width, expert_ff * experts)? };
+                    copier.queue_flat(&gate, layer.gate_exps, width, expert_ff * experts);
+                    let up = unsafe { context.alloc_flat_q8_0(width, expert_ff * experts)? };
+                    copier.queue_flat(&up, layer.up_exps, width, expert_ff * experts);
+                    copied += 2;
+                    let flush =
+                        crate::vulkan::q8_layout::flat_size(width, expert_ff * experts) as u64;
+                    (gate, up, flush)
+                } else {
+                    let gate = unsafe { context.alloc_device_static(layer.gate_exps.len())? };
+                    copier.queue_bytes(&gate, layer.gate_exps);
+                    let up = unsafe { context.alloc_device_static(layer.up_exps.len())? };
+                    copier.queue_bytes(&up, layer.up_exps);
+                    copied += 2;
+                    (gate, up, layer.gate_exps.len() as u64)
+                };
+                let (down_buffer, down_flush) = if down_flat {
+                    let down = unsafe { context.alloc_flat_q8_0(expert_ff, width * experts)? };
+                    copier.queue_flat(&down, layer.down_exps, expert_ff, width * experts);
+                    copied += 1;
+                    let flush =
+                        crate::vulkan::q8_layout::flat_size(expert_ff, width * experts) as u64;
+                    (down, flush)
+                } else {
+                    let down = unsafe { context.alloc_device_static(layer.down_exps.len())? };
+                    copier.queue_bytes(&down, layer.down_exps);
+                    copied += 1;
+                    (down, layer.down_exps.len() as u64)
+                };
+                for _ in 0..copied {
+                    copier.wait();
                 }
-                (None, None, None, None) => None,
-                _ => return Err(shape("the shared expert's weights do not agree")),
-            };
-            built.push(MoeLayer {
-                router,
-                router_spec,
-                router_format: router_spec.format,
-                gate_up_flat,
-                down_flat,
-                gate_up,
-                down,
-                shared,
-            });
-        }
+                unsafe {
+                    context.flush_mapped(gate_up_buffer, 0, gate_up_flush)?;
+                    context.flush_mapped(up_buffer, 0, gate_up_flush)?;
+                    context.flush_mapped(down_buffer, 0, down_flush)?;
+                }
+                let gate_up = runtime
+                    .ops
+                    .bind_weight_buffers(&[gate_up_buffer, up_buffer], &[layer.format; 2])?;
+                let down = runtime
+                    .ops
+                    .bind_weight_buffers(&[down_buffer], &[layer.format])?;
+                // The shared expert, when the model has one: a dense gated FFN
+                // that every token goes through.
+                let shared = match (
+                    layer.shared_gate,
+                    layer.shared_up,
+                    layer.shared_down,
+                    layer.shared_gate_inp.as_ref(),
+                ) {
+                    (Some(gate_bytes), Some(up_bytes), Some(down_bytes), Some(gate_inp)) => {
+                        let gate_buffer = buffers.upload_parallel(gate_bytes)?;
+                        let up_buffer = buffers.upload_parallel(up_bytes)?;
+                        let gate_up = runtime.ops.bind_weight_buffers(
+                            &[gate_buffer, up_buffer],
+                            &[layer.shared_format; 2],
+                        )?;
+                        let down_buffer = buffers.upload_parallel(down_bytes)?;
+                        let down = runtime
+                            .ops
+                            .bind_weight_buffers(&[down_buffer], &[layer.shared_format])?;
+                        // The gate is F32: the host's dot is over the f32
+                        // activation, and the device reads the same row. It is
+                        // one output row, so the sequential F32 kernel would
+                        // spend the whole dot in a single lane; the tiled
+                        // float kernel spreads it over 32.
+                        let gate_buffer = buffers.upload_f32_transposed(gate_inp, width)?;
+                        let gate_inp = runtime
+                            .ops
+                            .bind_weight_buffers(&[gate_buffer], &[GpuWeightFormat::F32])?;
+                        Some(SharedLayer {
+                            gate_up,
+                            down,
+                            gate_inp,
+                            n_ff: layer.n_ff_shexp,
+                        })
+                    }
+                    (None, None, None, None) => None,
+                    _ => return Err(shape("the shared expert's weights do not agree")),
+                };
+                built.push(MoeLayer {
+                    router,
+                    router_spec,
+                    router_format: router_spec.format,
+                    gate_up_flat,
+                    down_flat,
+                    gate_up,
+                    down,
+                    shared,
+                });
+            }
+            Ok::<(), VulkanError>(())
+        })?;
         let gemv = runtime.ops.add_shader(EXPERT_GEMV)?;
         let flat = runtime.ops.add_shader(EXPERT_FLAT)?;
         let route = runtime.ops.add_shader(MOE_ROUTE)?;
@@ -867,10 +914,12 @@ impl MoeRuntime {
                 self.experts,
             )?;
         }
+        commands.mark("moe.router");
         if stage == MoeStage::Router {
             return Ok(());
         }
         self.record_moe_route(commands, rows)?;
+        commands.mark("moe.route");
         if stage == MoeStage::Route {
             return Ok(());
         } // Every selected expert in one dispatch: the grid carries the
@@ -905,6 +954,7 @@ impl MoeRuntime {
                 },
             )?;
         }
+        commands.mark("moe.gate_up");
         if stage == MoeStage::Experts {
             return Ok(());
         }
@@ -917,6 +967,7 @@ impl MoeRuntime {
             rows * self.used,
             false,
         )?;
+        commands.mark("moe.silu");
         if stage == MoeStage::Silu {
             return Ok(());
         }
@@ -949,7 +1000,9 @@ impl MoeRuntime {
         // token. The hyper-connection's combine folds the block output into
         // the residual streams, so the reduction does not touch a residual
         // of its own.
+        commands.mark("moe.down");
         self.record_reduce(commands, rows)?;
+        commands.mark("moe.reduce");
         Ok(())
     }
 

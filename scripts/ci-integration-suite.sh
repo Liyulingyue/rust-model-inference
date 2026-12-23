@@ -60,6 +60,7 @@ bitnet_embedding_0_6b_e2e_embed
 bitnet_embedding_0_6b_q4_k_m
 bitnet_embedding_270m_e2e_embed
 bitnet_embedding_270m_q4_k_m
+body_limit_context
 cli_http_agreement
 d3_turbo_cli
 decision_cli
@@ -68,6 +69,7 @@ dots_tts_reference
 dreamx_reference
 e5_small_v2
 edge0_tokenizer
+edgeinstant
 embedding_parity
 embeddinggemma_2
 embeddinggemma_2_audio_smoke
