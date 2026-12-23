@@ -1,9 +1,11 @@
+mod relaxed;
 use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::quant::{BlockQ8K, QK_K};
 use crate::ops::{dot_f32, sum_f32, sum_sq_centered_f32, vec_add_into};
+pub(crate) use relaxed::downsample_3x3;
 
 pub use crate::ops::{
     gelu_approx_inplace, gelu_inplace, rms_norm, rms_norm_inplace, rope_neox_partial,
@@ -985,6 +987,108 @@ pub fn attention_on_cpu(
     attention_on_cpu_with_exp(query, key, value, spec, f32::exp)
 }
 
+/// Optional arithmetic for noncausal attention over one unpadded example.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AttentionMath {
+    /// Apply `cap * tanh(logit / cap)` before F32 softmax.
+    Softcap(f32),
+}
+
+impl AttentionMath {
+    pub(crate) fn validate(self, spec: AttentionSpec) -> Result<(), String> {
+        if spec.causal {
+            return Err("Configured attention requires noncausal queries".into());
+        }
+        let Self::Softcap(cap) = self;
+        if !cap.is_finite() || cap <= 0.0 {
+            return Err("Attention logit softcap must be positive and finite".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn attention_on_cpu_with_math(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+    math: AttentionMath,
+) -> Result<Vec<f32>, String> {
+    math.validate(spec)?;
+    spec.validate(query, key, value)?;
+    let AttentionMath::Softcap(cap) = math;
+    let mut output = vec![0.0; query.len()];
+    let group = spec.query_heads / spec.key_value_heads;
+    let kv_stride = spec.key_value_heads * spec.head_dim;
+    let mut scores = [0.0; 512];
+    for (index, (q, out)) in query
+        .chunks_exact(spec.head_dim)
+        .zip(output.chunks_exact_mut(spec.head_dim))
+        .enumerate()
+    {
+        let kv_offset = (index % spec.query_heads / group) * spec.head_dim;
+        let mut maximum = f32::NEG_INFINITY;
+        let mut denominator = 0.0;
+        for start in (0..spec.key_tokens).step_by(scores.len()) {
+            let live = (spec.key_tokens - start).min(scores.len());
+            let block = &mut scores[..live];
+            let keys = key.chunks_exact(kv_stride).skip(start);
+            for (score, k) in block.iter_mut().zip(keys) {
+                let logit = dot_f32(q, &k[kv_offset..kv_offset + spec.head_dim], spec.head_dim)
+                    * spec.scale;
+                *score = (logit / cap).tanh() * cap;
+            }
+            let next_max = block.iter().copied().fold(maximum, f32::max);
+            let rescale = (maximum - next_max).exp();
+            denominator *= rescale;
+            out.iter_mut().for_each(|x| *x *= rescale);
+            for (&score, v) in block.iter().zip(value.chunks_exact(kv_stride).skip(start)) {
+                let p = (score - next_max).exp();
+                denominator += p;
+                crate::ops::vec_scaled_add_inplace(
+                    p,
+                    &v[kv_offset..kv_offset + spec.head_dim],
+                    out,
+                );
+            }
+            maximum = next_max;
+        }
+        out.iter_mut().for_each(|x| *x /= denominator);
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod attention_math_tests {
+    use super::*;
+
+    #[test]
+    fn logit_softcap_is_applied_before_softmax() {
+        let spec = AttentionSpec {
+            query_tokens: 1,
+            key_tokens: 2,
+            query_heads: 1,
+            key_value_heads: 1,
+            head_dim: 1,
+            scale: 0.5,
+            causal: false,
+        };
+        let expected = 1.0 / (1.0 + (2.0 * 2.0f32.tanh()).exp());
+        let output = attention_on_cpu_with_math(
+            &[1.0],
+            &[8.0, 0.0],
+            &[0.0, 1.0],
+            spec,
+            AttentionMath::Softcap(2.0),
+        )
+        .unwrap();
+        assert!(
+            (output[0] - expected).abs() < 1.0e-6,
+            "{output:?} vs {expected}"
+        );
+    }
+}
+
 /// F64 exponential rounded once to F32, for numerically sensitive synthesis.
 pub(crate) fn attention_on_cpu_with_f64_exp(
     query: &[f32],
@@ -1032,6 +1136,18 @@ pub(crate) fn attention_matches_cpu_sampled(
     spec: AttentionSpec,
     rows: &[usize],
 ) -> bool {
+    attention_matches_cpu_sampled_with_math(query, key, value, output, spec, rows, None)
+}
+
+pub(crate) fn attention_matches_cpu_sampled_with_math(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    output: &[f32],
+    spec: AttentionSpec,
+    rows: &[usize],
+    math: Option<AttentionMath>,
+) -> bool {
     if spec.query_heads == 0 || spec.head_dim == 0 || spec.query_tokens == 0 {
         return true;
     }
@@ -1070,12 +1186,12 @@ pub(crate) fn attention_matches_cpu_sampled(
         // token count.
         let mut row_spec = spec;
         row_spec.query_tokens = 1;
-        let Ok(reference) = attention_on_cpu(
-            &query[token * width..(token + 1) * width],
-            key,
-            value,
-            row_spec,
-        ) else {
+        let q = &query[token * width..(token + 1) * width];
+        let reference = match math {
+            Some(math) => attention_on_cpu_with_math(q, key, value, row_spec, math),
+            None => attention_on_cpu(q, key, value, row_spec),
+        };
+        let Ok(reference) = reference else {
             return true;
         };
         if reference.len() != width {
@@ -1412,6 +1528,8 @@ pub fn attention_online_with_bias(
     }
     Ok(output)
 }
+
+mod conv3d_rows;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Conv3dSpec {
@@ -1882,6 +2000,18 @@ fn conv3d_cpu(
     spec: Conv3dSpec,
 ) {
     if let Some(()) = conv3d_pointwise(
+        pool,
+        input,
+        weight,
+        bias,
+        output,
+        input_shape,
+        weight_shape,
+        spec,
+    ) {
+        return;
+    }
+    if let Some(()) = conv3d_rows::run(
         pool,
         input,
         weight,
