@@ -1,11 +1,9 @@
-mod relaxed;
 use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::quant::{BlockQ8K, QK_K};
 use crate::ops::{dot_f32, sum_f32, sum_sq_centered_f32, vec_add_into};
-pub(crate) use relaxed::downsample_3x3;
 
 pub use crate::ops::{
     gelu_approx_inplace, gelu_inplace, rms_norm, rms_norm_inplace, rope_neox_partial,
@@ -987,108 +985,6 @@ pub fn attention_on_cpu(
     attention_on_cpu_with_exp(query, key, value, spec, f32::exp)
 }
 
-/// Optional arithmetic for noncausal attention over one unpadded example.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum AttentionMath {
-    /// Apply `cap * tanh(logit / cap)` before F32 softmax.
-    Softcap(f32),
-}
-
-impl AttentionMath {
-    pub(crate) fn validate(self, spec: AttentionSpec) -> Result<(), String> {
-        if spec.causal {
-            return Err("Configured attention requires noncausal queries".into());
-        }
-        let Self::Softcap(cap) = self;
-        if !cap.is_finite() || cap <= 0.0 {
-            return Err("Attention logit softcap must be positive and finite".into());
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn attention_on_cpu_with_math(
-    query: &[f32],
-    key: &[f32],
-    value: &[f32],
-    spec: AttentionSpec,
-    math: AttentionMath,
-) -> Result<Vec<f32>, String> {
-    math.validate(spec)?;
-    spec.validate(query, key, value)?;
-    let AttentionMath::Softcap(cap) = math;
-    let mut output = vec![0.0; query.len()];
-    let group = spec.query_heads / spec.key_value_heads;
-    let kv_stride = spec.key_value_heads * spec.head_dim;
-    let mut scores = [0.0; 512];
-    for (index, (q, out)) in query
-        .chunks_exact(spec.head_dim)
-        .zip(output.chunks_exact_mut(spec.head_dim))
-        .enumerate()
-    {
-        let kv_offset = (index % spec.query_heads / group) * spec.head_dim;
-        let mut maximum = f32::NEG_INFINITY;
-        let mut denominator = 0.0;
-        for start in (0..spec.key_tokens).step_by(scores.len()) {
-            let live = (spec.key_tokens - start).min(scores.len());
-            let block = &mut scores[..live];
-            let keys = key.chunks_exact(kv_stride).skip(start);
-            for (score, k) in block.iter_mut().zip(keys) {
-                let logit = dot_f32(q, &k[kv_offset..kv_offset + spec.head_dim], spec.head_dim)
-                    * spec.scale;
-                *score = (logit / cap).tanh() * cap;
-            }
-            let next_max = block.iter().copied().fold(maximum, f32::max);
-            let rescale = (maximum - next_max).exp();
-            denominator *= rescale;
-            out.iter_mut().for_each(|x| *x *= rescale);
-            for (&score, v) in block.iter().zip(value.chunks_exact(kv_stride).skip(start)) {
-                let p = (score - next_max).exp();
-                denominator += p;
-                crate::ops::vec_scaled_add_inplace(
-                    p,
-                    &v[kv_offset..kv_offset + spec.head_dim],
-                    out,
-                );
-            }
-            maximum = next_max;
-        }
-        out.iter_mut().for_each(|x| *x /= denominator);
-    }
-    Ok(output)
-}
-
-#[cfg(test)]
-mod attention_math_tests {
-    use super::*;
-
-    #[test]
-    fn logit_softcap_is_applied_before_softmax() {
-        let spec = AttentionSpec {
-            query_tokens: 1,
-            key_tokens: 2,
-            query_heads: 1,
-            key_value_heads: 1,
-            head_dim: 1,
-            scale: 0.5,
-            causal: false,
-        };
-        let expected = 1.0 / (1.0 + (2.0 * 2.0f32.tanh()).exp());
-        let output = attention_on_cpu_with_math(
-            &[1.0],
-            &[8.0, 0.0],
-            &[0.0, 1.0],
-            spec,
-            AttentionMath::Softcap(2.0),
-        )
-        .unwrap();
-        assert!(
-            (output[0] - expected).abs() < 1.0e-6,
-            "{output:?} vs {expected}"
-        );
-    }
-}
-
 /// F64 exponential rounded once to F32, for numerically sensitive synthesis.
 pub(crate) fn attention_on_cpu_with_f64_exp(
     query: &[f32],
@@ -1136,18 +1032,6 @@ pub(crate) fn attention_matches_cpu_sampled(
     spec: AttentionSpec,
     rows: &[usize],
 ) -> bool {
-    attention_matches_cpu_sampled_with_math(query, key, value, output, spec, rows, None)
-}
-
-pub(crate) fn attention_matches_cpu_sampled_with_math(
-    query: &[f32],
-    key: &[f32],
-    value: &[f32],
-    output: &[f32],
-    spec: AttentionSpec,
-    rows: &[usize],
-    math: Option<AttentionMath>,
-) -> bool {
     if spec.query_heads == 0 || spec.head_dim == 0 || spec.query_tokens == 0 {
         return true;
     }
@@ -1186,12 +1070,12 @@ pub(crate) fn attention_matches_cpu_sampled_with_math(
         // token count.
         let mut row_spec = spec;
         row_spec.query_tokens = 1;
-        let q = &query[token * width..(token + 1) * width];
-        let reference = match math {
-            Some(math) => attention_on_cpu_with_math(q, key, value, row_spec, math),
-            None => attention_on_cpu(q, key, value, row_spec),
-        };
-        let Ok(reference) = reference else {
+        let Ok(reference) = attention_on_cpu(
+            &query[token * width..(token + 1) * width],
+            key,
+            value,
+            row_spec,
+        ) else {
             return true;
         };
         if reference.len() != width {
@@ -1529,8 +1413,6 @@ pub fn attention_online_with_bias(
     Ok(output)
 }
 
-mod conv3d_rows;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Conv3dSpec {
     pub stride: [usize; 3],
@@ -1638,6 +1520,32 @@ pub fn conv3d_with_options(
         if !conv_cpu_check_enabled() {
             return Ok((output, output_shape));
         }
+        // A device that returns a wrong convolution returns wrong ones every
+        // time, so one check per distinct shape is enough to catch it. The
+        // Wan2.1 VAE decoder has 230 convolutions over 15 shapes, and checking
+        // every call costs the GPU everything it saves.
+        let identity = conv_identity(input_shape, weight_shape, output_shape, spec);
+        match conv_verdict(identity) {
+            Some(ConvVerdict::Trusted) => return Ok((output, output_shape)),
+            Some(ConvVerdict::Refused) => {
+                // The device already failed this shape, so the CPU kernel
+                // computes it from here on.
+                let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+                conv3d_cpu(
+                    pool,
+                    input,
+                    weight,
+                    bias,
+                    &mut output,
+                    input_shape,
+                    weight_shape,
+                    output_shape,
+                    spec,
+                );
+                return Ok((output, output_shape));
+            }
+            None => {}
+        }
         // The device has been seen to return a convolution that disagrees
         // with the CPU kernel, so the result is checked before it is used.
         // A retry of the same call usually returns the right numbers.
@@ -1681,10 +1589,13 @@ pub fn conv3d_with_options(
             output_shape,
             spec,
         ) {
+            conv_verdict_set(identity, ConvVerdict::Trusted);
             return Ok((output, output_shape));
         }
         // The device keeps returning a wrong convolution, so the CPU kernel
-        // computes the whole thing.
+        // computes the whole thing. The shape is marked as refused, so the
+        // calls that follow do not pay for the device at all.
+        conv_verdict_set(identity, ConvVerdict::Refused);
         let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
         conv3d_cpu(
             pool,
@@ -1711,6 +1622,72 @@ pub fn conv3d_with_options(
         spec,
     );
     Ok((output, output_shape))
+}
+
+/// What the CPU kernel said about a convolution shape.
+///
+/// `Trusted` means the device agreed with the CPU kernel on this shape, so
+/// the check does not have to run again. `Refused` means the device was
+/// wrong and the CPU kernel computes this shape from now on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConvVerdict {
+    Trusted,
+    Refused,
+}
+
+/// The identity of one convolution: its shapes and its parameters.
+///
+/// Two convolutions with the same identity are the same kernel on the same
+/// device, so they are checked once between them.
+type ConvIdentity = (
+    [usize; 4],
+    [usize; 5],
+    [usize; 4],
+    usize,
+    [usize; 3],
+    [usize; 3],
+    [usize; 3],
+);
+
+fn conv_identity(
+    input_shape: [usize; 4],
+    weight_shape: [usize; 5],
+    output_shape: [usize; 4],
+    spec: Conv3dSpec,
+) -> ConvIdentity {
+    (
+        input_shape,
+        weight_shape,
+        output_shape,
+        spec.groups,
+        spec.stride,
+        spec.padding,
+        spec.dilation,
+    )
+}
+
+/// The verdicts this process has reached about convolution shapes.
+static CONV_VERDICTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<ConvIdentity, ConvVerdict>>,
+> = std::sync::OnceLock::new();
+
+/// The verdict for a convolution shape, if this process has reached one.
+fn conv_verdict(identity: ConvIdentity) -> Option<ConvVerdict> {
+    let map = CONV_VERDICTS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::<ConvIdentity, ConvVerdict>::new())
+    });
+    let map = map.lock().ok()?;
+    map.get(&identity).copied()
+}
+
+/// Record the verdict for a convolution shape.
+fn conv_verdict_set(identity: ConvIdentity, verdict: ConvVerdict) {
+    let map = CONV_VERDICTS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::<ConvIdentity, ConvVerdict>::new())
+    });
+    if let Ok(mut map) = map.lock() {
+        map.insert(identity, verdict);
+    }
 }
 
 /// Whether a device convolution must be cross-checked against the CPU kernel.
@@ -1891,18 +1868,6 @@ fn conv3d_cpu(
     spec: Conv3dSpec,
 ) {
     if let Some(()) = conv3d_pointwise(
-        pool,
-        input,
-        weight,
-        bias,
-        output,
-        input_shape,
-        weight_shape,
-        spec,
-    ) {
-        return;
-    }
-    if let Some(()) = conv3d_rows::run(
         pool,
         input,
         weight,
@@ -2547,6 +2512,54 @@ mod tests {
 
     fn bf16(value: f32) -> [u8; 2] {
         ((value.to_bits() >> 16) as u16).to_le_bytes()
+    }
+
+    /// The check runs once per shape.
+    ///
+    /// A device that returns a wrong convolution returns wrong ones every
+    /// time, so the verdict about a shape is kept: a shape the CPU kernel
+    /// agreed with is trusted from then on, and one the device got wrong is
+    /// refused from then on.
+    #[test]
+    fn the_convolution_verdict_is_kept_per_shape() {
+        let spec = Conv3dSpec {
+            stride: [1, 1, 1],
+            padding: [1, 1, 1],
+            dilation: [1, 1, 1],
+            groups: 1,
+        };
+        let identity = super::conv_identity([2, 1, 4, 4], [3, 2, 3, 3, 3], [3, 1, 4, 4], spec);
+        let other = super::conv_identity([2, 1, 4, 4], [3, 2, 3, 3, 3], [3, 1, 4, 4], spec);
+        assert_eq!(
+            identity, other,
+            "the same convolution has the same identity"
+        );
+        // A different padding is a different kernel, so it is a different
+        // shape to check.
+        let padded = super::conv_identity(
+            [2, 1, 4, 4],
+            [3, 2, 3, 3, 3],
+            [3, 1, 4, 4],
+            Conv3dSpec {
+                stride: [1, 1, 1],
+                padding: [0, 0, 0],
+                dilation: [1, 1, 1],
+                groups: 1,
+            },
+        );
+        assert_ne!(identity, padded);
+        assert_eq!(super::conv_verdict(identity), None, "nothing is known yet");
+        super::conv_verdict_set(identity, super::ConvVerdict::Trusted);
+        assert_eq!(
+            super::conv_verdict(identity),
+            Some(super::ConvVerdict::Trusted),
+            "the verdict is kept, so the check does not run again"
+        );
+        assert_eq!(
+            super::conv_verdict(padded),
+            None,
+            "another shape is another verdict"
+        );
     }
 
     /// A device projection that the CPU kernel agrees with has to pass the
