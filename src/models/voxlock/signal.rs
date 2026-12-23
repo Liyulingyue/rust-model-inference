@@ -2168,10 +2168,7 @@ pub(super) fn batched_linear_frames_t_packed_add(
                     let rows_pad = (rows + 3) & !3;
                     projected.resize(rows * output, 0.0);
                     #[cfg(target_arch = "aarch64")]
-                    let use_neon = crate::ops::has_neon();
-                    #[cfg(not(target_arch = "aarch64"))]
-                    let use_neon = false;
-                    if use_neon {
+                    if crate::ops::has_neon() {
                         transposed.resize(input * rows_pad, 0.0);
                         let (source_offset, source_stride) = if frame_major {
                             ((start * bands + band) * input, bands * input)
@@ -2194,7 +2191,6 @@ pub(super) fn batched_linear_frames_t_packed_add(
                             transposed[channel * rows_pad + rows..(channel + 1) * rows_pad]
                                 .fill(0.0);
                         }
-                        #[cfg(target_arch = "aarch64")]
                         matmul_nt_packed_padded_into_seq_out(
                             transposed,
                             rows_pad,
@@ -2204,23 +2200,6 @@ pub(super) fn batched_linear_frames_t_packed_add(
                             projected,
                             rows,
                         );
-                    } else {
-                        let _ = &transposed;
-                        time_major.resize(rows * input, 0.0);
-                        for row in 0..rows {
-                            let frame = start + row;
-                            for channel in 0..input {
-                                time_major[row * input + channel] = if frame_major {
-                                    x[(frame * bands + band) * input + channel]
-                                } else {
-                                    x[(band * frames + frame) * input + channel]
-                                };
-                            }
-                        }
-                        matmul_nt_into_seq(&time_major, rows, input, wt_band, output, projected);
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    if use_neon {
                         let bias = bias.map_or(std::ptr::null(), |values| values.as_ptr());
                         // SAFETY: the projected tile and both channel-major
                         // buffers cover every row and channel touched here.
@@ -2238,6 +2217,19 @@ pub(super) fn batched_linear_frames_t_packed_add(
                         }
                         continue;
                     }
+                    let _ = &transposed;
+                    time_major.resize(rows * input, 0.0);
+                    for row in 0..rows {
+                        let frame = start + row;
+                        for channel in 0..input {
+                            time_major[row * input + channel] = if frame_major {
+                                x[(frame * bands + band) * input + channel]
+                            } else {
+                                x[(band * frames + frame) * input + channel]
+                            };
+                        }
+                    }
+                    matmul_nt_into_seq(&time_major, rows, input, wt_band, output, projected);
                     for row in 0..rows {
                         let frame = start + row;
                         let projected = &projected[row * output..(row + 1) * output];

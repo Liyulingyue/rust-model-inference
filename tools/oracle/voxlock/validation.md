@@ -105,6 +105,8 @@ Performance and GPU review:
 - Rebuilt all VoxLock SPIR-V with glslang 16.2.0 to match the CI shader toolchain; verified `spirv-val` and the shader workgroup-memory limits (wide tiles 20,480 bytes, gated at `20 * 1024`; LSTM workgroups 256 invocations, gated at 256).
 - Checked shader barriers are in uniform control flow, all bounds checks cover partial frames/columns, and the masker group layout matches `apply_band_masks`.
 - Added NEON tail coverage for `transpose_rows_4x4`, `transpose_add_rows_4x4`, and packed GEMM panels across `rows_pad = 4/8/12/16/20` and panel widths 1–12.
+- Gated the fused residual path so non-aarch64 targets never reference NEON-only helpers; the big-endian compile gate covers this path.
+- Recorded `LstmScratch`'s `Default` judgement in `scripts/default_audit.py` (empty scratch vectors are a legal starting state).
 - Removed temporary profiling switches; kept only `VOXLOCK_MODEL_DIR` for tests. The attempted 300 MB workspace-reuse experiment was reverted because it had no stable gain.
 
 Adaptation review:
