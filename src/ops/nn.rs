@@ -1711,7 +1711,21 @@ pub(crate) fn conv_cpu_check_enabled() -> bool {
 
 /// How many elements of a convolution output are checked against the CPU
 /// kernel.
-const GPU_CONV_CHECK_SAMPLES: usize = 65_536;
+///
+/// The check runs once per distinct shape (see `conv_verdict`), so what is
+/// left is the cost of one check. Each sampled element costs a full
+/// convolution over the input channels, so a layer with a thousand input
+/// channels costs a thousand times more per sample than a layer with one:
+/// 65 536 samples of such a layer are two billion multiply-adds, which is
+/// more than the convolution itself. The count is therefore small enough
+/// that the check stays a rounding error next to the work it verifies, and
+/// an output that fits in it is still checked exhaustively.
+///
+/// A systematic error -- a wrong layout, a wrong stride, a different
+/// reduction order -- is in every element, so one sample finds it. The
+/// count only decides how much of a scattered error is caught, and a
+/// scattered error was never what this check was for.
+const GPU_CONV_CHECK_SAMPLES: usize = 4_096;
 
 /// How many elements of every head of an attention result are checked
 /// against the CPU kernel.
