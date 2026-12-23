@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(push_constant) uniform P { uint op,n,dst,src,a,b,c,d,e,f; } p;
+
+void main() {
+    uint i=gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*64;
+    if(i>=p.n) return;
+    uint o=p.dst+i;
+    if(p.op==0) { x[o]=x[p.src+i]; return; }
+    if(p.op==1) {
+        float a=x[p.src+i];
+        if(p.a!=0) a*=x[p.a+i%p.b];
+        x[o]+=a;
+    } else if(p.op==2) {
+        float a=x[p.src+i];
+        x[o]*=a/(1.0+exp(-a));
+    } else if(p.op==3) {
+        // Strided 3x3 im2col from interleaved channels. The learned filter
+        // is stored as [output, input, dy, dx]. Padding has zero value.
+        uint w=p.a, h=p.b, channels=p.c;
+        uint pix=i/(9*channels), t=pix%((w+1)/2), y=pix/((w+1)/2);
+        int u=int(t*2+i%3)-1, v=int(y*2+i/3%3)-1;
+        x[o]=(u<0 || v<0 || u>=int(w) || v>=int(h)) ? 0.0 :
+            x[p.src+(uint(v)*w+uint(u))*channels+i/9%channels];
+    } else if(p.op==4) {
+        // [height, time, channels] -> [time, channels, height].
+        uint h=p.a, w=p.b, c=p.c;
+        x[o]=x[p.src+((i%h)*w+i/(h*c))*c+i/h%c];
+    } else if(p.op==5) {
+        x[o]+=x[p.src+i%p.a];
+    } else if(p.op==6) {
+        x[o]*=x[p.src];
+    } else if(p.op==7) {
+        // NeoX rotary pairs. The phase table is shared across all layers.
+        uint half_dim=p.a/2, pair=i%half_dim;
+        uint phase=p.src+(i/(half_dim*p.b))*p.a+pair*2;
+        uint a=p.dst+(i/half_dim)*p.a+pair;
+        float u=x[a], v=x[a+half_dim], s=x[phase], c=x[phase+1];
+        x[a]=u*c-v*s;
+        x[a+half_dim]=u*s+v*c;
+    } else if(p.op==8) {
+        uint j=i%p.c;
+        float a=x[p.src+i], s=sin(a*exp(x[p.a+j]));
+        x[o]=a+s*s/(exp(x[p.b+j])+1e-9);
+    } else if(p.op==9) {
+        // Expand a causal/dilated convolution from [saved tail, new input].
+        uint t=i/(p.a*p.b), tap=i/p.a%p.b;
+        x[o]=x[p.src+(t+tap*p.c)*p.a+i%p.a];
+    } else if(p.op==10) {
+        uint j=i%p.c;
+        float y=x[p.b+j];
+        for(uint k=0;k<7;k++) y=fma(x[p.src+i+k*p.c],x[p.a+j*7+k],y);
+        x[o]=y;
+    } else if(p.op==11) {
+        x[o]=0.0;
+    }
+}

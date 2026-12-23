@@ -65,6 +65,7 @@ tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
+tools/converter/edgeinstant/test_convert.py
 tools/converter/fastframes_l/test_convert.py
 tools/converter/flung/test_convert.py
 tools/converter/flux3/test_convert_flux3.py
@@ -103,6 +104,7 @@ tools/converter/utils/test_model_metadata.py
 tools/converter/utils/test_quantize_gguf.py
 tools/converter/vibevoice/test_convert_vibevoice_asr.py
 tools/converter/vibevoice/test_convert_vibevoice_asr_original.py
+tools/converter/wan21/test_convert.py
 tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
@@ -156,6 +158,7 @@ tools/oracle/sage_a15
 tools/oracle/sensenova_loop
 tools/oracle/timestral
 tools/oracle/unlimited_ocr
+tools/oracle/wan21
 UNITTEST_DIRS
 
 status=0

@@ -402,11 +402,13 @@ impl VulkanAttention {
             .as_mut()
             .ok_or("the device attention runtime is not built")?;
         runtime.write_input(input).map_err(|e| e.to_string())?;
-        let commands =
+        let mut commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         runtime.read(rows, q, k, v).map_err(|e| e.to_string())?;
         if keepalive > 0 {
@@ -556,13 +558,15 @@ impl VulkanMoe {
         runtime.write_input(input).map_err(|e| e.to_string())?;
         let write_us = write_started.elapsed().as_micros();
         let record_started = std::time::Instant::now();
-        let commands =
+        let mut commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
         let record_us = record_started.elapsed().as_micros();
         let submit_started = std::time::Instant::now();
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let submit_us = submit_started.elapsed().as_micros();
         let read_started = std::time::Instant::now();
@@ -716,7 +720,11 @@ pub(crate) enum VulkanOutput {
 }
 
 impl VulkanOutput {
-    pub(crate) fn for_session(policy: ComputePolicy, weight: &Weight<'_>) -> Option<Self> {
+    pub(crate) fn for_session(
+        policy: ComputePolicy,
+        weight: &Weight<'_>,
+        chain: bool,
+    ) -> Option<Self> {
         let head = std::env::var("RMI_QWEN4_VULKAN_HEAD").as_deref() == Ok("1");
         let mut hc = std::env::var("RMI_QWEN4_VULKAN_HC").as_deref() == Ok("1");
         if policy == ComputePolicy::Auto
@@ -726,7 +734,11 @@ impl VulkanOutput {
             eprintln!("[Qwen4 Vulkan HC] disabled with RMI_F32_ACTIVATIONS or RMI_SCALAR");
             hc = false;
         }
-        let kind = select(policy, head, hc)?;
+        // The chain keeps the residual on the device, so the final mixer
+        // cannot read the host's copy and the whole head stays on the host.
+        // The vocabulary projection does not touch the residual: it is the
+        // last big read of a token, and the device does it 2.4x faster.
+        let kind = select(policy, head || chain, hc)?;
         let label = if kind == OutputKind::Mixer {
             "HC"
         } else {
@@ -856,6 +868,7 @@ impl VulkanOutput {
 pub(crate) struct VulkanHead {
     runtime: BatchedLinearRuntime,
     spec: GpuMatmulSpec,
+    layout: crate::vulkan::ops::GpuWeightLayout,
 }
 
 impl VulkanHead {
@@ -869,9 +882,23 @@ impl VulkanHead {
             GpuWeightFormat::Q8_0 => context.validate_q8_0_activation_contract()?,
             other => return Err(format!("unvalidated output projection format {other:?}")),
         }
+        // The vocabulary projection is the last big read of a token, and it
+        // has as many output rows as the model has words: the transposed
+        // layout reads them 2.4x faster and keeps the reduction order, so
+        // the logits are the same.
+        let layout = crate::vulkan::ops::dense_projection_layout(
+            context,
+            spec.format,
+            weight.n_in,
+            weight.n_out,
+        );
         let runtime = BatchedLinearRuntime::new(context, 1, weight.n_in, weight.n_out, 2)
             .map_err(|e| e.to_string())?;
-        Ok(Self { runtime, spec })
+        Ok(Self {
+            runtime,
+            spec,
+            layout,
+        })
     }
 
     fn forward(
@@ -894,7 +921,7 @@ impl VulkanHead {
             .weight_bytes()
             .ok_or("output has no packed weight bytes")?;
         self.runtime
-            .matmul_rows(
+            .matmul_rows_in_layout(
                 bytes,
                 self.spec,
                 hidden,
@@ -903,6 +930,7 @@ impl VulkanHead {
                 weight.n_out,
                 logits,
                 None,
+                self.layout,
             )
             .map_err(|e| e.to_string())?;
         if logits.iter().any(|v| !v.is_finite()) {

@@ -21,6 +21,7 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
+mod voice;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +57,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
 
 // =============================================================================
 // Backend types
@@ -96,6 +97,7 @@ fn hy_transcription_task<T: Send + 'static>(
 
 enum Backend {
     Text(TextBackend),
+    EdgeInstant(EdgeInstantBackend),
     Pjit(image_generation::PjitBackend),
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
@@ -154,7 +156,7 @@ impl Backend {
     /// in the error messages that name the loaded model.
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
+            Self::Text(_) | Self::EdgeInstant(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
             Self::PaddleOcrVl(_) => "paddleocr_vl",
@@ -190,11 +192,35 @@ impl Backend {
     fn text_backend(&self) -> Option<&TextBackend> {
         match self {
             Backend::Text(text) => Some(text),
+            Backend::EdgeInstant(backend) => Some(&backend.text),
             Backend::WeVisOne(wevisone) => Some(&wevisone.text),
             Backend::AudioChat(backend) => Some(&backend.text),
             _ => None,
         }
     }
+
+    /// EdgeInstant scores through its resident runtime even when it is
+    /// started without a projector. Other media runtimes use the same scorer
+    /// after startup has validated their components.
+    fn uses_media_jev_runtime(&self) -> bool {
+        matches!(self, Self::EdgeInstant(_))
+            || self
+                .text_backend()
+                .is_some_and(TextBackend::has_media_capabilities)
+    }
+
+    fn edge_voice(&self) -> Option<&Arc<crate::models::edgeinstant::Voice>> {
+        match self {
+            Backend::EdgeInstant(backend) => backend.voice.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Text and audiovisual inference, with optional native speech output.
+struct EdgeInstantBackend {
+    text: TextBackend,
+    voice: Option<Arc<crate::models::edgeinstant::Voice>>,
 }
 
 /// WeVisOne backend: the generic text backend plus the components the
@@ -319,7 +345,11 @@ struct TextBackend {
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
     /// Immutable sampling capability read at startup without locking the runtime per request.
-    default_top_p: Option<f64>,
+    ///
+    /// The runtime is the only authority on which per-request sampling
+    /// overrides reach the sampler, so the HTTP server and the CLI derive
+    /// the same decision from this one value.
+    ranked_sampling: crate::ops::generation_runtime::RankedSampling,
     /// Input capabilities validated with the model's projectors at startup.
     media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
@@ -1614,12 +1644,6 @@ fn build_backend(
                 Arc::from(source),
             )?)));
         }
-        if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
-            return Ok(Arc::new(Backend::Video(video_generation::build(
-                options,
-                Arc::from(source),
-            )?)));
-        }
     }
     let decision_source =
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
@@ -1857,7 +1881,7 @@ fn build_backend(
             options,
         )?)));
     }
-    let (text, wevisone) = build_text(options)?;
+    let (text, wevisone, edge_voice) = build_text(options)?;
     if options.tts_model.is_some() {
         if text.media.is_none() {
             return Err(
@@ -1880,6 +1904,12 @@ fn build_backend(
             decoder: extra.decoder,
             options: extra.options,
         }),
+        None if text.arch == crate::models::edgeinstant::ARCH => {
+            Backend::EdgeInstant(EdgeInstantBackend {
+                text,
+                voice: edge_voice,
+            })
+        }
         None => Backend::Text(text),
     }))
 }
@@ -2208,7 +2238,16 @@ fn build_gliner2_boundary(options: &CliOptions) -> Result<Gliner2BoundaryBackend
     })
 }
 
-fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra>), String> {
+fn build_text(
+    options: &CliOptions,
+) -> Result<
+    (
+        TextBackend,
+        Option<WeVisOneExtra>,
+        Option<Arc<crate::models::edgeinstant::Voice>>,
+    ),
+    String,
+> {
     let prefill_batch_size = options.effective_prefill_batch_size()?;
     let raw_source: Arc<dyn TensorSource> =
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
@@ -2219,7 +2258,14 @@ fn build_text_from_source(
     options: &CliOptions,
     raw_source: Arc<dyn TensorSource>,
     prefill_batch_size: usize,
-) -> Result<(TextBackend, Option<WeVisOneExtra>), String> {
+) -> Result<
+    (
+        TextBackend,
+        Option<WeVisOneExtra>,
+        Option<Arc<crate::models::edgeinstant::Voice>>,
+    ),
+    String,
+> {
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
@@ -2306,8 +2352,17 @@ fn build_text_from_source(
         .audio_mmproj
         .as_deref()
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
-    let media =
-        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?;
+    let media = if arch == crate::models::edgeinstant::ARCH {
+        if options.tts_model.is_some() || options.tts_mmproj.is_some() {
+            return Err("EdgeInstant uses --edgeinstant-voice for speech output".into());
+        }
+        Some(MediaCapabilities {
+            audio: mmproj.is_some(),
+            video: mmproj.is_some(),
+        })
+    } else {
+        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?
+    };
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
             crate::models::mage_vl::validate_components(source.as_ref(), vision.as_ref())?;
@@ -2349,22 +2404,39 @@ fn build_text_from_source(
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp)
     .with_audio_mmproj(audio_mmproj);
+    let edge_voice = options
+        .edgeinstant_voice
+        .as_deref()
+        .map(|path| {
+            if arch != crate::models::edgeinstant::ARCH || runtime_options.mmproj.is_none() {
+                return Err("EdgeInstant voice server requires its Thinker and --mmproj".into());
+            }
+            crate::app::audio_chat::open_voice(runtime_options.clone(), path).map(Arc::new)
+        })
+        .transpose()?;
     // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
     let runtime =
         crate::app::text::runtime::build_text_runtime_with_media(&arch, runtime_options, media);
-    let (runtime, context_length, default_top_p) = match runtime {
+    let (runtime, context_length, ranked_sampling) = match runtime {
         Ok(runtime) => {
             let context = runtime.context_length();
-            let default_top_p = runtime.default_top_p();
-            (Some(std::sync::Mutex::new(runtime)), context, default_top_p)
+            let ranked_sampling = runtime.ranked_sampling();
+            (
+                Some(std::sync::Mutex::new(runtime)),
+                context,
+                ranked_sampling,
+            )
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
                 || template_text
                 || matches!(
                     arch.as_str(),
-                    crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
+                    crate::models::edgeinstant::ARCH
+                        | crate::models::sensenova_loop::ARCH
+                        | "aion_instruct"
+                        | "qwen4exp"
                 )
                 || crate::models::inkling2::is_arch(&arch)
                 || dspark_path.is_some()
@@ -2375,7 +2447,11 @@ fn build_text_from_source(
         }
         Err(error) => {
             log::info!("text runtime unavailable: {error}");
-            (None, 0, None)
+            (
+                None,
+                0,
+                crate::ops::generation_runtime::RankedSampling::NONE,
+            )
         }
     };
     // Built once: the `Options` and the compiled template below must always
@@ -2448,7 +2524,7 @@ fn build_text_from_source(
         prefill_batch_size,
         context_length,
         runtime,
-        default_top_p,
+        ranked_sampling,
         media,
         source,
         model_path: Some(model_path),
@@ -2459,7 +2535,7 @@ fn build_text_from_source(
         options,
         decoder: wevisone_decoder,
     });
-    Ok((text, wevisone))
+    Ok((text, wevisone, edge_voice))
 }
 
 /// The WeVisOne-specific components a text backend carries on top of
@@ -2767,6 +2843,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("Text-to-video GGUFs (including Wan2.1 T2V) serve POST /v1/videos/generations and return video/mp4. See docs/usage/wan21.md.");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!(
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
@@ -2836,6 +2913,15 @@ pub fn run_server() {
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
     };
+    let video_invocation = source
+        .as_deref()
+        .and_then(crate::models::diffusion::video_generation::Kind::detect);
+    if video_invocation.is_none()
+        && (options.video_solver.is_some() || options.video_shift.is_some())
+    {
+        eprintln!("--video-solver and --video-shift require a supported text-to-video model");
+        std::process::exit(2);
+    }
     let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()
@@ -2865,6 +2951,12 @@ pub fn run_server() {
         }
     }
     let image_arch = source.as_deref().map(crate::app::arch_of);
+    if options.edgeinstant_voice.is_some()
+        && image_arch.as_deref() != Some(crate::models::edgeinstant::ARCH)
+    {
+        eprintln!("--edgeinstant-voice requires an EdgeInstant Thinker");
+        std::process::exit(2);
+    }
     let template_text = image_arch
         .as_deref()
         .is_some_and(crate::app::text::is_template_text_arch);
@@ -2883,9 +2975,6 @@ pub fn run_server() {
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
-    let video_invocation = source
-        .as_deref()
-        .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
     let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
     // AuK requires a separate VAE GGUF and its options skip the image validators.
@@ -2898,12 +2987,12 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if element_invocation {
+        let validation = if let Some(kind) = video_invocation {
+            crate::app::video_generation::options(kind, &options, true).map(|_| ())
+        } else if element_invocation {
             crate::app::element_recognition::validate_options(&options)
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
-        } else if video_invocation {
-            crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
         } else if let Some(kind) = diffusion_kind {
@@ -2946,14 +3035,29 @@ pub fn run_server() {
     let backend = if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if let Some(kind) = video_invocation {
+        video_generation::build(
+            kind,
+            &options,
+            Arc::from(source.expect("text-to-video model was just detected")),
+        )
+        .map(|backend| Arc::new(Backend::Video(backend)))
     } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else if template_text {
         let source = Arc::from(source.expect("text source was just checked"));
         options.effective_prefill_batch_size().and_then(|batch| {
-            build_text_from_source(&options, source, batch)
-                .map(|(text, _)| Arc::new(Backend::Text(text)))
+            build_text_from_source(&options, source, batch).map(|(text, _, edge_voice)| {
+                if text.arch == crate::models::edgeinstant::ARCH {
+                    Arc::new(Backend::EdgeInstant(EdgeInstantBackend {
+                        text,
+                        voice: edge_voice,
+                    }))
+                } else {
+                    Arc::new(Backend::Text(text))
+                }
+            })
         })
     } else {
         let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
@@ -3015,14 +3119,21 @@ pub fn run_server() {
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
         Backend::Text(text) => router.merge(api::text_backend_routes(text)),
+        Backend::EdgeInstant(backend) => {
+            let router = router.merge(api::text_backend_routes(&backend.text));
+            if backend.voice.is_some() {
+                router
+                    .route("/v1/audio/speech", post(voice::speech))
+                    .route("/v1/realtime", get(voice::realtime))
+            } else {
+                router
+            }
+        }
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
-            // 256 KiB covers the documented 65,536-byte prompt limit even in
-            // its worst JSON encoding (a prompt of all 4-byte characters
-            // escapes to ~12 bytes per character, ~196 KiB); 128 KiB would
-            // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
-            post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+            post(video_generation::generate)
+                .layer(DefaultBodyLimit::max(video_generation::MAX_JSON_BYTES)),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
@@ -3049,7 +3160,7 @@ pub fn run_server() {
         ),
         Backend::AudioChat(backend) => {
             let router = router
-                .merge(api::routes())
+                .merge(api::routes(api::NO_TEXT_CONTEXT))
                 .route("/v1/audio/speech", post(speech_output::handle));
             if backend.realtime.is_some() {
                 router
@@ -3059,11 +3170,11 @@ pub fn run_server() {
                 router
             }
         }
-        Backend::WeVisOne(_) => router.merge(api::routes()).route(
+        Backend::WeVisOne(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
-        Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::UnlimitedOcr(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)),
         Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
@@ -3131,18 +3242,21 @@ pub fn run_server() {
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
-    if let Some(media) = state.model.text_backend().and_then(|text| text.media) {
-        if media.audio {
-            router = router.merge(api::audio_routes());
-        }
-        if media.video {
-            router = router.merge(api::video_routes());
+    if let Some(text) = state.model.text_backend() {
+        if let Some(media) = text.media {
+            if media.audio {
+                router = router.merge(api::audio_routes(text.context_length));
+            }
+            if media.video {
+                router = router.merge(api::video_routes(text.context_length));
+            }
         }
     }
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
         && matches!(
             state.model.as_ref(),
             Backend::Text(_)
+                | Backend::EdgeInstant(_)
                 | Backend::WeVisOne(_)
                 | Backend::AudioChat(_)
                 | Backend::Clm(_)
