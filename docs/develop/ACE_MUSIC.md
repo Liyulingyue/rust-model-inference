@@ -589,7 +589,7 @@ The intended blast radius, smallest first:
 
 | file | change |
 | --- | --- |
-| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed, and so are the DiT's three towers (`dit.rs`, `dit_tower.rs`), the flow wrapper (`dit_flow.rs`), the seeded noise, the samplers and the spectrogram decoder (`decoder.rs`); the pipeline that joins the stages is landed too (`conditions.rs`, `plan.rs`, `pipeline.rs`), and so is the upstream's streaming recipe (`timeline.rs`); the drafter still has to come |
+| `src/models/ace_music/` | **new**: the contract, the plan, the injection, the state table, the loop session and the stage vocabulary are landed, and so are the DiT's three towers (`dit.rs`, `dit_tower.rs`), the flow wrapper (`dit_flow.rs`), the seeded noise, the samplers and the spectrogram decoder (`decoder.rs`); the pipeline that joins the stages is landed too (`conditions.rs`, `plan.rs`, `pipeline.rs`), and so is the upstream's streaming recipe (`timeline.rs`); the draft's contract, capture and speculative stage are landed too (`drafter.rs`, `speculative.rs`) |
 | `src/core/loader.rs` | **done**: `ace_music` is in the architecture allowlist and reads the LM's dimensions at the architecture prefix |
 | `src/models/hybrid.rs`, `src/models/mod.rs` | **done**: the architecture's dispatch and the capacity hook |
 | `src/models/qwen35/trunk/` | **done**: the layer forward and the tower config now carry what the DiT's towers need — a `bidirectional` flag on the config (false for every other architecture) and the GDN's q/k normalization as a parameter of the layer forward. **No behaviour change for the existing architectures** |
@@ -670,11 +670,20 @@ decision to keep it in BF16 is what makes it that wall.
 | 6a — **done** | the draft's contract: the package declares the draft's shape, the engine reduces it the way the upstream does and loads it as a DSpark sidecar | the reduction is **byte-identical** to `lm_reduce_drafter.py`, in BF16 and in Q8_0 |
 | 6b — **done** | the capture: the tapped visits' hidden states and the target's logits for every row of a batch | the capture agrees with the reference's tapped layers to **3.4 × 10⁻⁷** (relative); the batched projection gives the per-row values |
 | 6c — **done** | the speculative music stage: the draft block, the verification, the greedy acceptance and the loop's rollback | the greedy music stage writes the plain run's tokens **token for token**; the rejection sampling draws the target's distribution (60 000 draws, 0.5/0.3/0.2); the stage is measured for speed: **1.7× slower** on the CPU, so the draft is off by default |
+| 7 — **done** | the decoder's two convolutions in the plane-wise form: `conv2d_plane` and the transposed convolution's phase decomposition | both are the shared kernels' arithmetic **bit for bit** (the unit tests assert it); 42–114× faster; the eight-frame decode **181 s → 5.7 s** and the waveform is unchanged at **2.75 × 10⁻⁶** |
+| 8 — **done** | the language rule, compared against the upstream's own rule (with the real `py3langid`) | the engine's rule is the upstream's, case by case: **8/8**, including the three cases where the upstream's own `py3langid` fallback raises |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that
 produces a checkable output (music tokens), and it reuses the trunk as-is.
 Phase 4's two front-ends are reachable for the LM stage and for the whole
-pipeline; Phase 5 gave the song route the upstream's default recipe. What is
-still owed is the **speculation**: the draft's contract is in place, but the
-engine does not draft yet, and the speculation has to earn its keep on the
-CPU before it is worth switching on.
+pipeline; Phase 5 gave the song route the upstream's default recipe;
+Phase 6 landed the draft; Phase 7 took the decoder's cost off the table.
+
+**What is still owed** is in the roadmap
+([`docs/develop/TODO.md`](TODO.md) 的「ACE-Music-V1-Flash」那一节):
+the language model's device path
+(the loop drives the trunk layer by layer, so the resident executor cannot
+take it over — and the speculation is only worth switching on once it is
+there), the mixed Q4_K_M and its quality validation, the transposed
+convolution's own device kernel, and the upstream's `py3langid` rule run the
+way the upstream *meant* it (the pinned release cannot run it at all).
