@@ -72,7 +72,6 @@ pub(crate) fn moe_inputs<'a>(trunk: &'a HybridTrunk<'a>) -> Result<Vec<MoeLayerI
             input.shared_gate = None;
             input.shared_up = None;
             input.shared_down = None;
-            input.shared_gate_inp = None;
         }
         layers.push(input);
     }

@@ -830,4 +830,12 @@ impl Qwen4DeviceChain {
         moe.read_output(&mut output[..rows * moe.width()])
             .map_err(|e| e.to_string())
     }
+
+    /// The device's shared expert term, before the host scales it.
+    pub(crate) fn read_shared_term(&mut self, rows: usize) -> Result<Vec<f32>, String> {
+        let Some(moe) = self.moe.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        moe.shared_term_read(rows).map_err(|e| e.to_string())
+    }
 }
