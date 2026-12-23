@@ -553,6 +553,20 @@ pub(super) async fn jev_grouped(
     }
 }
 
+/// The error text for an audio output request the loaded backend cannot serve.
+///
+/// The Sophon path and every other text backend keep the wording they had
+/// before EdgeInstant: the clients that match on that string keep working.
+/// Only the EdgeInstant backend, which serves its own voice, gets its own
+/// line.
+fn audio_output_requires_message(is_edge_instant: bool) -> &'static str {
+    if is_edge_instant {
+        "audio output requires --edgeinstant-voice for EdgeInstant"
+    } else {
+        "audio output requires --tts-model and --tts-mmproj"
+    }
+}
+
 pub(super) async fn handle(
     State(state): State<AppState>,
     body: Result<Json<Request>, JsonRejection>,
@@ -572,7 +586,7 @@ pub(super) async fn handle(
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "audio output requires --edgeinstant-voice for EdgeInstant or --tts-model and --tts-mmproj for Sophon",
+            audio_output_requires_message(matches!(state.model.as_ref(), Backend::EdgeInstant(_))),
         );
     }
     let permit = match state.generation_slot.clone().try_acquire_owned() {
@@ -709,6 +723,18 @@ pub(super) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_audio_output_error_keeps_the_sophon_wording_for_the_other_backends() {
+        assert_eq!(
+            audio_output_requires_message(false),
+            "audio output requires --tts-model and --tts-mmproj"
+        );
+        assert_eq!(
+            audio_output_requires_message(true),
+            "audio output requires --edgeinstant-voice for EdgeInstant"
+        );
+    }
 
     #[test]
     fn video_and_audio_share_the_same_request() {
