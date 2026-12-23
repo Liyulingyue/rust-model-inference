@@ -209,6 +209,17 @@ impl ComputePolicy {
         matches!(self, Self::Vulkan)
     }
 
+    /// The one line the strict policy prints when it takes a software Vulkan
+    /// device.
+    ///
+    /// The device runs the shaders on the host CPU, so it is slower than the
+    /// kernels, and the automatic policy is the faster path on such a
+    /// machine. The strict policy is an explicit request, so the line says
+    /// what it costs and where the faster path is.
+    #[cfg(feature = "vulkan")]
+    pub(crate) const SOFTWARE_ICD_NOTICE: &str = "compute requested=Vulkan backend=SoftwareIcd \
+         note=slower than the CPU kernels hint=use --compute auto for the CPU path";
+
     pub fn validate_text_arch(self, arch: &str) -> Result<(), String> {
         if self == Self::Vulkan && !Self::has_complete_device_path(arch) {
             // One line per process: the arch is checked at more than one
@@ -302,10 +313,7 @@ impl ComputePolicy {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "compute requested=Vulkan backend=SoftwareIcd \
-                         note=slower than the CPU kernels"
-                    );
+                    eprintln!("{}", Self::SOFTWARE_ICD_NOTICE);
                 }
             }
             Ok(context)
@@ -430,6 +438,13 @@ mod tests {
         }
         assert!(ComputePolicy::Vulkan.context().unwrap().is_some());
         assert!(ComputePolicy::Auto.context().unwrap().is_none());
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn the_software_device_notice_names_the_faster_cpu_policy() {
+        assert!(ComputePolicy::SOFTWARE_ICD_NOTICE.contains("backend=SoftwareIcd"));
+        assert!(ComputePolicy::SOFTWARE_ICD_NOTICE.contains("hint=use --compute auto"));
     }
 
     #[cfg(feature = "vulkan")]
