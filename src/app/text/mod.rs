@@ -68,6 +68,7 @@ mod tests {
                 is_recurrent: Vec::new(),
                 key_length: 2,
                 value_length: 2,
+                bidirectional: false,
                 moe: None,
                 qwen4: None,
             },

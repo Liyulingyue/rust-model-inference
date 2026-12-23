@@ -2353,6 +2353,8 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 | 类型 | 零值 | 判定 |
 |---|---|---|
 | `cohere_asr_v2::alignment::Alignment` | `words: []`、`unaligned: []`、`error: None` | **合法** —— 一条**空的对齐结果**（「没有词、没有未对齐项、没有出错」）。`error: None` 的含义是「没出错」，不是「未设置」⇒ 与 `AukOptions` 那一类无关 ✓ |
+| `ace_music::conditions::Condition` | `caption: ""`、`lyrics: ""`、`duration_seconds: 0.0`、四个 `Option` 都是 `None` | **零值本身不是合法的条件**（`format_condition` 拒绝空的 caption），但 `Default` 只用来填 `Condition::new` 的**可选**字段，零值里那两条非法的部分永远到不了格式化器 ⇒ 无害。四个 `None` 的含义是「**没给**」，由上游自己的 `_meta_text` 变成 `N/A`（那是**上游声明的**口径，不是藏起来的配方）⇒ 与 `AukOptions` 那一类无关 ✓ |
+| `ace_music::plan::Plan` | 六个字段全是 `None` | **合法** —— 「**计划一个字段都没写**」。解析器从 `Plan::default()` 起手，把 YAML 里有的字段填进去 ⇒ 每个 `None` 的含义是「计划没写这个字段」，由上游自己的 `_meta_text` 变成 `N/A` ⇒ 不是「另一条配方」✓ |
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
 

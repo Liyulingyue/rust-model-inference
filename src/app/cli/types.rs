@@ -25,6 +25,27 @@ pub struct CliOptions {
     /// Parsed option names, excluding their values, for capability-specific validation.
     pub supplied_flags: Vec<String>,
     pub yue2: bool,
+    /// The ACE-Music song route: `--song` renders a waveform.
+    pub song: bool,
+    /// The ACE-Music song's description.
+    pub caption: Option<String>,
+    /// The ACE-Music song's tempo.
+    pub bpm: Option<String>,
+    /// The ACE-Music song's key and mode.
+    pub keyscale: Option<String>,
+    /// The ACE-Music song's time signature.
+    pub timesignature: Option<String>,
+    /// The flow sampler: `euler`, `ab3` or `midpoint`.
+    pub sampler: Option<String>,
+    /// Whether the song is rendered in one pass instead of window by window.
+    pub no_streaming: bool,
+    /// Whether the music stage is decoded with the DSpark draft.
+    ///
+    /// The draft is off by default: on the CPU the speculation is slower
+    /// than the plain decoding, because a speculative round runs the
+    /// target over the whole draft block and the CPU gains nothing from
+    /// the wider batch.
+    pub song_drafter: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -427,6 +448,25 @@ pub struct LongCatCliOptions {
     pub guidance: f32,
     pub seed: u64,
     pub overwrite: bool,
+}
+
+/// The ACE-Music song route: a caption, a lyric and a waveform out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AceMusicCliOptions {
+    pub model: PathBuf,
+    pub caption: String,
+    pub lyrics: String,
+    pub out: PathBuf,
+    pub duration_seconds: Option<f64>,
+    pub bpm: Option<String>,
+    pub keyscale: Option<String>,
+    pub timesignature: Option<String>,
+    pub language: Option<String>,
+    pub seed: u64,
+    pub steps: usize,
+    pub sampler: crate::models::ace_music::sampler::FlowSampler,
+    pub streaming: bool,
+    pub drafter: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

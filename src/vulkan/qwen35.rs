@@ -4835,6 +4835,7 @@ mod tests {
             value_length: 4,
             moe: None,
             qwen4: None,
+            bidirectional: false,
         }
     }
 

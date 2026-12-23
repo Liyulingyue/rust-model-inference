@@ -432,6 +432,7 @@ fn dense_test_config(n_ctx: usize) -> Qwen35Config {
         is_recurrent: vec![false],
         key_length: 32,
         value_length: 8,
+        bidirectional: false,
         moe: None,
         qwen4: None,
     }
@@ -460,6 +461,7 @@ fn tiny_dense_model(k_weight: [f32; 4], v_weight: [f32; 4]) -> Qwen35Model<'stat
         is_recurrent: vec![false],
         key_length: 2,
         value_length: 2,
+        bidirectional: false,
         moe: None,
         qwen4: None,
     };
@@ -1591,6 +1593,7 @@ fn tiny_dense_session_model_with_embedding(
         is_recurrent: vec![false],
         key_length: n_embd,
         value_length: n_embd,
+        bidirectional: false,
         moe: None,
         qwen4: None,
     };
@@ -1670,6 +1673,7 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
         is_recurrent: vec![false; n_layer],
         key_length: n_embd,
         value_length: n_embd,
+        bidirectional: false,
         moe: None,
         qwen4: None,
     };
@@ -1845,6 +1849,7 @@ fn tiny_q8_session_model() -> Qwen35Model<'static> {
         is_recurrent: vec![false],
         key_length: 256,
         value_length: 256,
+        bidirectional: false,
         moe: None,
         qwen4: None,
     };
