@@ -500,6 +500,16 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib qwen35_half_kv_attention_matches_padded_cpu_on_device -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib qwen35_online_attention_respects_cache_layer_causal_rows_and_gate -- --ignored --test-threads=1
+      # The whole session on the software ICD: the compute policy takes the
+      # device the strict policy asked for, and the F16 KV path is checked
+      # against the CPU with a declared tolerance. The F16 probes that
+      # demand bit equality are skipped on a software ICD -- it does not
+      # fuse the multiply-add, so its F16 arithmetic rounds differently.
+      - name: The Qwen3.5 F16 KV session agrees with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib qwen35_half_kv_logits_match_cpu_and_f32_on_device -- --ignored --test-threads=1
       - run: 'cargo test --locked --features vulkan --lib vulkan::tests::'
       - run: cargo test --locked --features vulkan --lib woof
       - run: cargo test --locked --features vulkan --lib legacy_auto_requires_gpu_opt_in_before_initializing
