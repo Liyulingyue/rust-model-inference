@@ -6412,37 +6412,3 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
 `ranked_sampling()` 契约）、`src/ops/generation_runtime.rs`、
 `src/app/server/api.rs`（`sampling_support`）、TODO-126。
 
-### TODO-141: Wan2.1 的报告数字要在**有权重的机器**上重量 —— 读回的那条边与 `precise` 都会改漂移
-
-**状态**（2026-12-22 审阅 `gouzil-bot:codex/wan21-t2v-1-3b` 时撞上；同日已在 NVIDIA 机器上
-重量过 q8_0 / q4_k 的 tiny 画布）：分支的报告（`tools/oracle/wan21/`：54 次生成、CLI/HTTP
-对齐、CPU/Vulkan 对齐、RMSE 表）是在 **Apple M4 / MoltenVK** 上量的，审阅发现的两处里
-**只有一处真的让记录失效**：
-
-1. ~~**读回缺的那条边**~~ —— **已核，这条不改数字**（2026-12-22，NVIDIA 机器，官方权重
-   pinned revision，q8_0 与 q4_k 两个 GGUF 与报告里记录的 bundle **逐字节一致**）：
-   `record_group_matmul` 在函数内部提交、把输出区域返回给调用方去读 ⇒ 读到的**可能是上次
-   调用留在同一区域里的旧值** ⇒ 但**实测没有发生**：改前 / 改后各跑 3 遍，44 个检查点
-   **逐位相同**（RMSE 0.000e+00），MP4 的 SHA256 也相同 ⇒ **报告里的 q8_0 / q4_k 数字不
-   需要因为这条边重量**（与同权参考的实现一致性 45/45 过，最大相对 RMSE 8.90e-6 /
-   7.71e-6，阈值 3e-3）。
-2. **新 shader 的 `precise`** —— **数字没失效，但记录失效了**：`tools/oracle/wan21/q4_k_tiled.json`
-   记的 `shader_sha256` 是分支尖的 .spv（**28d8affc…**），标 `precise` 后是
-   **8268d16d…** ⇒ 记录不再指向它量过的那份 kernel ⇒ **要重量**：96×64、9 帧、4/12 步的
-   **时间**（`precise` 会挡住收缩与重结合 ⇒ kernel 可能变慢）、`mp4_rmse_over_255_vs_cpu`、
-   以及与同权参考的一致性。
-   ⇒ **正确性已经核过**（同日，NVIDIA 机器）：分块那一档**与同权参考 45/45 过**
-   （最大相对 RMSE 2.16e-4，`decoded_mp4` 的 normalized_rmse 0.017797 ≤ 0.03），
-   设备对 CPU 的 `mp4_rmse_over_255` **0.015583**（报告里 0.016538737）⇒ **量级一致**。
-
-**已做**：正确性已在这台机器上核过并写回 `tools/oracle/wan21/q4_k_tiled.json` 的新段
-`remeasured`（45/45 过、最大相对 RMSE 2.16e-4、`decoded_rmse_over_2` 6.83e-5、
-`mp4_rmse_over_255_vs_cpu` 0.015583、分块 dispatch 1448 次且四个网格与 M4 那次逐项相同），
-顶层的 `shader_sha256` 也换成了新的（8268d16d…）并注明**时间**那段仍是 M4 上量的**旧
-kernel**。
-
-**剩下要做的事**：**只有时间** —— 在一台**空闲**的机器上重量 q4_k 分块那一档的时间（4 步与
-12 步、CPU / Auto / Vulkan 三档，轮换顺序各三轮），把新时间写回 `measurements` ⇒
-然后本条即可结案。**参考环境与权重都已就位**（NVIDIA 机器：官方权重 + 报告同款
-torch 2.8.0+cpu / transformers 4.53.3 / diffusers 0.35.2 + 官方代码 `9737cba9`），
-缺的只是**机器空闲**。
