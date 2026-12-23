@@ -2,6 +2,10 @@
 
 The pinned reference for the `ace_music` adaptation.
 
+> The ledger for this model is
+> [#432](https://github.com/Liyulingyue/rust-model-inference/issues/432):
+> every ACE-Music step lands there, with its gate and its numbers.
+
 ## What is pinned
 
 | item | value |

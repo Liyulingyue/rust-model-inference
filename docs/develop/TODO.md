@@ -1729,6 +1729,28 @@ oracle README 或 usage 文档里，这里不再重复；只列**还没做完的
 
 **待优化**（follow-up，no rush）已挪到上面的 Low Priority 清单里。
 
+### ACE-Music-V1-Flash (循环 LM + flow-matching DiT + 频谱解码器) — 阶段 0–5 已落地（2026-12-23）
+
+契约、门与复现命令见
+[`tools/oracle/ace_music/README.md`](../../tools/oracle/ace_music/README.md)
+与
+[`validation.md`](../../tools/oracle/ace_music/validation.md)；工程说明见
+[`docs/develop/ACE_MUSIC.md`](ACE_MUSIC.md)。
+
+**总账在 [#432](https://github.com/Liyulingyue/rust-model-inference/issues/432)** ——
+所有 ACE 相关的进展都沉淀在那个 issue 里：正文是当前状态，每落一步发一条
+评论（阶段、提交、门、数字）。要往这个模型上加东西，先去那里记一笔。
+
+**待完成**：
+
+- **DSpark drafter** —— 五个组件里唯一没接的（`drafter/model.safetensors`，
+  64 张量，5 层，置信度 + markov 头）；
+- **解码器的设备路径** —— 共享卷积核是标量循环，一首歌在 CPU 上要几分钟
+  （两秒的歌实测 1229 秒）；上游在设备上用 float16 跑，引擎整段留在 CPU；
+- **上游的 `py3langid` 语言判定** —— 计划里没有语言、歌词又有词时上游用它
+  判定，引擎不做这件事，会明确报出缺口而不是猜一个语言；
+- **Q4_K_M 的 64 步质量验证** —— 故意没跑。
+
 ---
 
 ## SIMD extension inventory

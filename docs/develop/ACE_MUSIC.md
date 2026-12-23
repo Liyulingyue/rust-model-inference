@@ -4,6 +4,13 @@ A three-stage music generator: a looped Qwen3.5-2B language model writes
 music tokens, a flow-matching DiT turns them into audio latents, and a
 spectrogram decoder renders the waveform.
 
+> **The ledger for this model is
+> [#432](https://github.com/Liyulingyue/rust-model-inference/issues/432).**
+> Every ACE-Music step lands there: the issue's body is the current state
+> and what is still owed, and one comment per landing records the step and
+> its gate. This document is the engineering view; the issue is the
+> chronological one.
+
 Current status: **the contract, the converter, the loop's arithmetic, the loop
 session and the stage vocabulary are landed, and the language model's parity
 gate against the upstream reference is closed** — sixteen greedy steps agree

@@ -3,6 +3,10 @@
 Every gate below is a **hard** gate: the adaptation is not "supported" until
 each of them passes. The status column is the truth today, not an intention.
 
+> The ledger for this model is
+> [#432](https://github.com/Liyulingyue/rust-model-inference/issues/432):
+> every ACE-Music step lands there, with its gate and its numbers.
+
 ## Phase 0 — contract (done)
 
 | gate | status |
