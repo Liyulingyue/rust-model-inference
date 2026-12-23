@@ -924,8 +924,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
-- [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
-      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
 - [ ] **#405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里** ——
       #405 把 `src/vulkan/ops/cached_attention.rs` 重构了（`CachedAttention` 拆成
@@ -6219,39 +6217,6 @@ CPU），nanbeige 还多一层不利因素：权重每个 token 要读两遍（�
 `src/models/llama/trunk/compute_tests.rs::nanbeige_loop_device_matches_cpu`、
 `tests/nanbeige_device.rs`、`examples/vk_model_check.rs`、`docs/usage/llama.md` §3.1。
 
-### TODO-135: EdgeIn-Omni-2B 在 M4 上持续实时全双工
-
-[PR #420](https://github.com/Liyulingyue/rust-model-inference/pull/420) 的
-[分段实测](../../tools/oracle/edgeinstant/streaming.md)和[逐次记录](../../tools/oracle/edgeinstant/streaming-m4.json)
-以 `4827aa35` 为基线。M4 16 GiB、4 线程、F16 KV，以下按优先顺序推进。
-
-- [ ] **监听**。完整 release 关闭跟踪后，BF16、Q8_0 串行监听中位数分别为
-      685、843 毫秒，预热后的 24 窗各自全部超时。分测音频塔卷积、双向注意力和
-      Thinker 前 8 层的投影，评估把音频特征和状态头输入留在设备上，减少每窗
-      819,232 字节的回读。滑窗移动后保留完整双向上下文，验证跨窗复用的正确性。
-- [ ] **语音合成**。固定条件生成 7 帧共 560 毫秒音频，Vulkan 用时 5.43 秒，
-      同期 MPS 用时 4.70 秒。分别测 Talker、残差码本预测、流式 codec 的提交和等待，
-      评估合并帧内调度、复用中间缓冲，并对照 Auto 的 CPU 合成路径。
-- [ ] **并发调度**。Q8_0 严格 Vulkan 两轮都报麦克风队列满，Auto 播放 0.96 秒
-      累计停顿 235～1040 毫秒。按录放截止时间安排设备任务，检查积压期间的插话、
-      取消、播放确认和重答。手动模式逐帧返回状态，自动模式另报合并数与漏检情况。
-- [ ] **话轮判断**。追踪从语音结束到动作返回的各段排队时间。尝试复用未变化的
-      对话前缀和媒体特征，核对三个位置的隐藏状态。30 帧自动回放只有 7 次状态读取，
-      从采集开始到返回 `listen` 用了 10.14 秒。
-- [ ] **新对话首段**。Q8_0 Auto 从提交到首段 PCM 等待 10.65～12.87 秒。
-      拆分首次设备初始化、权重上传、预填充和首帧合成，评估预热与跨会话共享只读权重，
-      同时记录峰值内存，验证新回答不会继承上次的 KV 和递归状态。单列朗读静音前缀命中。
-
-**验收**。按[复现步骤](../../tools/oracle/edgeinstant/README.md)在同机相近负载下交替跑
-原版 MPS 和 Rust，分开记录冷启动与预热后的中位数、P95 和超时次数。用
-`duplex_clock.py` 复测 BF16、Q8_0 的 Auto 与严格 Vulkan，再用长对话和真实音频设备
-检查持续录放。目标为每 160 毫秒收到监听状态、每 80 毫秒供给一帧音频，零预缓冲下
-无停顿、无队列溢出，打断后历史只包含已确认播放的文字。
-
-每项改动复跑 CPU、Auto、Vulkan 和两种 KV 的对齐。固定条件核对码本、EOS、播放位置与
-波形，允许有损加速算子按误差验收。另查 Q8_0 加 F32 KV 对官方浮点参考的最大绝对差
-0.02429 超过 0.02，以及 Q8_0 Vulkan 独立朗读多出一帧的问题，保留原阈值。
-
 ### TODO-136: 波形输出模型的量化档验收协议 —— ASR 回读已落地，剩语料矩阵 / 客观指标 / 盲评 / 门槛
 
 **状态**（2026-12-21 自 TODO-004 结案时带出；同日补上第一块实现）：Breeze 的量化档位轴已结案
@@ -6447,3 +6412,61 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
 `ranked_sampling()` 契约）、`src/ops/generation_runtime.rs`、
 `src/app/server/api.rs`（`sampling_support`）、TODO-126。
 
+### TODO-141: Wan2.1 默认档（832×480 / 81 帧 / 50 步）的 CFG 两次前向是串行的
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-23 在 NVIDIA 机器上探测默认档时带出）
+
+**现象**：默认档（`Options::default()`：832×480、81 帧、50 步、CFG 5）在这台机器上**跑得通**
+（实测：1 步墙钟 20:23、峰值 RSS 13.1 GiB、设备注意力分块、不 OOM），但**50 步要约 10.6 小时**。
+时间几乎全在 DiT：81 帧那档一步的 DiT 是 755.83 s（32 760 个 token），VAE 解码 464.34 s。
+
+**为什么值得做**：采样器把 **cond 分支和 uncond 分支串行跑成两次完整前向**
+（`src/models/diffusion/wan21/dit.rs` 的 `Run::predict` 里 `for (b, flow) in flows.iter_mut().enumerate()`，
+每个分支 30 个 block）⇒ 每步的设备工作量是必要量的两倍。**把两个分支拼成一次前向**
+（batch 维）⇒ 理论上接近 **2×**，默认档从 10.6 小时降到 6 小时上下。
+
+**要做什么**：
+
+1. 先量清楚两个分支能不能真的批：注意力是逐 batch 独立的 ⇒ **逐位相同**；投影与 RoPE
+   也要按 batch 切 ⇒ 共享层（`src/compute/linear.rs` / `src/ops/nn.rs`）要能吃 batch 维。
+2. 批处理会动共享层 ⇒ 门禁按老规矩来：**全量 lib 测试 + 44 个 Vulkan 测试（串行）**，
+   改前改后失败集合必须逐项一致；Wan 的成片**逐位不变**（MP4 的 SHA-256 相同）。
+3. 如果共享层吃不了 batch 维，退一步：**只在 Wan 的 DiT 里把两个分支的 token 拼成一行**
+   （self-attention 跨分支会串 ⇒ 不行）⇒ 那就只剩「两个分支的投影批成一次」这一小步，
+   收益看测量结果再定。
+
+**实测数据**（NVIDIA 机器，832×480，Q4_K，1 步，CFG 5）：
+
+| 画布 | latent 帧 | token | 文本编码 | DiT | VAE | 墙钟 | 峰值 RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 9 帧 | 3 | 4 680 | 9.41 s | 68.56 s | 54.01 s | 132.84 s | 12.7 GiB |
+| 21 帧 | 7 | 10 920 | 1.92 s | 146.31 s | 120.07 s | 269.31 s | 12.8 GiB |
+| **81 帧（默认）** | 21 | **32 760** | 1.84 s | **755.83 s** | 464.34 s | **1 223.46 s** | 13.1 GiB |
+
+⇒ 线程数无关（8 / 16 / 20 线程差 <2%，投影与注意力都在设备上）；strict Vulkan 比 auto 慢 2%。
+
+**关联**：`src/models/diffusion/wan21/dit.rs`（`Run::predict`）、`src/models/diffusion/wan21/mod.rs`、
+`docs/develop/WAN21.md`、报告 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段。
+
+### TODO-142: Wan2.1 默认档的 50 步还没有跑完过一次
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-23 在 NVIDIA 机器上探测默认档时带出）
+
+**现象**：默认档（832×480 / 81 帧 / 50 步）**端到端跑完一次**还没有做过。探测只到了 1 步
+（墙钟 20:23，峰值 RSS 13.1 GiB，成片 832×480 / 16 fps / 81 帧），**50 步的外推约 10.6 小时**
+（50 × 755.83 s 的 DiT + 464.34 s 的 VAE）—— 注意 DiT 的每步耗时**比 token 数增长得更快**
+（4 680 → 10 920 → 32 760 个 token 对应 68.56 → 146.31 → 755.83 s）⇒ **外推是估计，不是承诺**。
+
+**为什么重要**：报告里所有的 Wan 数字都在 96×64 / 9 帧那档 ⇒ **默认档从来没有端到端的
+正确性证据**（与同权参考的逐检查点比对）。默认档才是用户真正会跑的那一档。
+
+**要做什么**：
+
+1. 跑一次完整的 50 步（NVIDIA 机器，约 10.6 小时；机器要留给别的作业时选别的时段）。
+2. 把成片与 **同权参考**（官方 Wan PyTorch CPU，`tools/oracle/wan21/reference.py`）比：
+   逐检查点的相对 RMSE 与 cosine，阈值沿用报告里的（相对 RMSE ≤ 3e-3、cosine ≥ 0.9999）。
+   ⚠️ 参考在 CPU 上跑 81 帧会很慢 ⇒ 先量一下参考那一档的耗时，再决定怎么比。
+3. 若第 2 步的数字超阈值 ⇒ 先怀疑 **CFG 批处理**（TODO-141）或采样器，而不是归到「设备不对」。
+
+**关联**：TODO-141、`docs/develop/WAN21.md`、报告 `tools/oracle/wan21/q4_k_tiled.json` 的
+`default_canvas` 段。

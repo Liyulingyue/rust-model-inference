@@ -84,6 +84,24 @@ class WanReportTests(unittest.TestCase):
         self.assertLess(efficiency['conv_check_samples']['after'],
                         efficiency['conv_check_samples']['before'])
 
+    def test_default_canvas_record_is_internally_consistent(self):
+        report = read('q4_k_tiled.json')
+        canvas = report['default_canvas']
+        for run in canvas['runs']:
+            self.assertGreater(run['wall_s'], 0)
+            # The three stages plus the load have to fit in the wall clock.
+            self.assertLess(run['dit_s'] + run['vae_s'], run['wall_s'])
+            self.assertGreater(run['tokens'], 0)
+            self.assertEqual(run['tokens'],
+                             run['latent_frames'] * (480 // 8 // 2) * (832 // 8 // 2))
+        extrapolation = canvas['extrapolation']
+        default = [r for r in canvas['runs'] if r['latent_frames'] == 21]
+        self.assertEqual(len(default), 1)
+        self.assertAlmostEqual(
+            extrapolation['default_50_steps_wall_s'],
+            50 * default[0]['dit_s'] + default[0]['vae_s'],
+            msg='the extrapolation has to follow from the measured step')
+
     def test_tiled_comparisons_are_reproducible_from_recorded_values(self):
         report = read('q4_k_tiled.json')
         for run in ('4/auto', '4/vulkan', '12/auto'):

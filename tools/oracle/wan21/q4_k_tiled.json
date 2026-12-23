@@ -788,5 +788,52 @@
       "The wall seconds before the change are the ones the `measurements_nvidia` section recorded for the same fixture, and they agree with the fresh `before` runs to within the machine load."
     ]
   },
+  "default_canvas": {
+    "date": "2026-12-23",
+    "why": "Every Wan number in this record is on the 96x64 nine-frame canvas. The default options of the model are 832x480, 81 frames and 50 steps, so that canvas had no end-to-end evidence at all.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 832,
+      "height": 480,
+      "frames": [9, 21, 81],
+      "fps": 16,
+      "steps": 1,
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8
+    },
+    "timing": "CLI wall seconds including startup, loading, generation and encoding. The stage split comes from an instrumented build that prints the text encoder, the DiT and the VAE separately. One step means one sampler step, which runs the conditional and the unconditional branch as two forwards.",
+    "runs": [
+      {"canvas": "832x480, 9 frames", "latent_frames": 3, "tokens": 4680, "backend": "auto", "threads": 8, "text_encode_s": 9.41, "dit_s": 68.56, "vae_s": 54.01, "wall_s": 132.84, "peak_rss_gib": 12.73},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "auto", "threads": 8, "text_encode_s": 1.92, "dit_s": 146.31, "vae_s": 120.07, "wall_s": 269.31, "peak_rss_gib": 12.81},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "auto", "threads": 16, "text_encode_s": 1.66, "dit_s": 142.99, "vae_s": 119.68, "wall_s": 265.28, "peak_rss_gib": 12.81},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "auto", "threads": 20, "text_encode_s": 1.73, "dit_s": 142.97, "vae_s": 122.38, "wall_s": 268.06, "peak_rss_gib": 12.81},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "vulkan", "threads": 8, "text_encode_s": 1.73, "dit_s": 150.47, "vae_s": 121.21, "wall_s": 274.86, "peak_rss_gib": 12.8},
+      {"canvas": "832x480, 81 frames", "latent_frames": 21, "tokens": 32760, "backend": "auto", "threads": 8, "text_encode_s": 1.84, "dit_s": 755.83, "vae_s": 464.34, "wall_s": 1223.46, "peak_rss_gib": 13.09}
+    ],
+    "extrapolation": {
+      "default_50_steps_wall_s": 38255.84,
+      "default_50_steps_wall_h": 10.63,
+      "how": "fifty DiT steps at the measured 755.83 s plus the measured 464.34 s VAE decode; the DiT number already covers both the conditional and the unconditional forward",
+      "caveat": "The DiT cost grows a little faster than the token count, so this is an estimate and not a promise"
+    },
+    "notes": [
+      "The default canvas runs: the peak resident set is 13.1 GiB, the device attention is tiled, and nothing runs out of memory.",
+      "The thread count does not matter: 8, 16 and 20 threads differ by under two percent, because the projections and the attention are on the device.",
+      "The strict Vulkan backend is two percent slower than the auto backend at this canvas.",
+      "The largest lever left is the sampler: the conditional and the unconditional branch are two separate forwards, so batching them into one would nearly halve the time.",
+      "The default canvas has no checkpoint-by-checkpoint comparison against the same-weight reference yet."
+    ]
+  },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
 }
