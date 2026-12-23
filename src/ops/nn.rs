@@ -1,9 +1,11 @@
+mod relaxed;
 use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::quant::{BlockQ8K, QK_K};
 use crate::ops::{dot_f32, sum_f32, sum_sq_centered_f32, vec_add_into};
+pub(crate) use relaxed::downsample_3x3;
 
 pub use crate::ops::{
     gelu_approx_inplace, gelu_inplace, rms_norm, rms_norm_inplace, rope_neox_partial,

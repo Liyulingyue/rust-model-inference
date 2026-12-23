@@ -5,6 +5,7 @@ use super::types::{
 };
 use crate::models::diffusion::astronex_world::{AstronexMode, AstronexOptions};
 use crate::models::diffusion::longcat::LongCatKind;
+use crate::ops::generation_runtime::RankedSampling;
 
 /// Parse the explicit Astronex-World video route.  Its components are a
 /// denoiser GGUF plus one `mmproj` GGUF containing UMT5 and the Wan VAE.
@@ -655,8 +656,18 @@ pub fn dreamx_cli_options(options: &CliOptions) -> Result<Option<DreamXCliOption
 }
 
 pub fn z_image_cli_options(options: &CliOptions) -> Result<Option<ZImageCliOptions>, String> {
+    z_image_cli_options_with_sampling(options, RankedSampling::NONE)
+}
+
+/// A previously identified text runtime may own the seed flag even when
+/// there are no diffusion components.
+pub fn z_image_cli_options_with_sampling(
+    options: &CliOptions,
+    sampling: RankedSampling,
+) -> Result<Option<ZImageCliOptions>, String> {
     if options.text_encoder.is_none() && options.vae.is_none() {
         return if options.seed.is_some()
+            && !sampling.seed
             && options.planner.is_none()
             && options.perception.is_none()
             && !options.tts

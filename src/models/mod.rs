@@ -24,6 +24,7 @@ pub mod diffusion;
 pub mod dory;
 pub mod dots;
 pub mod edge0;
+pub mod edgeinstant;
 pub mod embeddinggemma2;
 pub mod falcon_h1;
 pub mod flung;

@@ -10,6 +10,7 @@ pub use generation::*;
 pub use multimodal::*;
 pub use qwen3::{run_chat_runtime, run_hunyuan_inference, run_qwen3_inference};
 pub use runtime::{build_text_runtime, is_template_text_arch, RuntimeOptions};
+pub(crate) use template_cli::apply_ranked_sampling;
 pub use template_cli::{run_template_text_cli, validate_template_text_options};
 pub use tts_bridge::*;
 pub use vision::*;

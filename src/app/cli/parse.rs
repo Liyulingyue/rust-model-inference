@@ -529,6 +529,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     i += 1;
                 }
             }
+            "--duplex" => options.duplex = true,
+            "--edgeinstant-voice" => {
+                let path = args
+                    .get(i + 1)
+                    .filter(|x| !x.starts_with("--") && !x.is_empty())
+                    .ok_or("--edgeinstant-voice requires a GGUF path")?;
+                options.edgeinstant_voice = Some(path.into());
+                i += 1;
+            }
             "--tts-model" => {
                 if i + 1 < args.len() {
                     options.tts_model = Some(args[i + 1].as_str().into());

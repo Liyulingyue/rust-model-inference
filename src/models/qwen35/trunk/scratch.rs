@@ -138,6 +138,8 @@ pub struct Qwen35Scratchpad {
     /// Whether the forward pass should project the logits of every row
     /// instead of only its last one.
     pub collect_all_logits: bool,
+    /// A feature-only pass consumes residual streams and the final norm.
+    pub(super) hidden_only: bool,
     /// Whether the last forward pass projected every row's logits into
     /// `logits_rows`.
     pub logits_rows_collected: bool,
@@ -253,6 +255,7 @@ impl Qwen35Scratchpad {
             capture_recurrent_replay: false,
             logits_rows: Vec::new(),
             collect_all_logits: false,
+            hidden_only: false,
             logits_rows_collected: false,
             layer_capture_at: Vec::new(),
             layer_capture_active: false,
@@ -323,26 +326,24 @@ impl Qwen35Scratchpad {
 // KV cache helpers used by the dense attention forward path
 // ============================================================================
 
-/// Locate the next free slot in layer `il`'s K cache. Scans for the longest
-/// zero prefix of the K rows (the F32 cache is zero-initialized at
-/// construction/reset, so zero = unfilled).
+/// Locate the first zero key row in a cache without explicit positions.
 pub(crate) fn kv_cache_pos(cache: &KvCache, il: usize, k_dim: usize, n_layer: usize) -> usize {
-    if let KvCache::F32(c) = cache {
-        let k_len = c.k.len() / n_layer;
-        let mut pos = 0;
-        for p in 0..k_len / k_dim {
-            if c.k[il * k_len + p * k_dim..il * k_len + (p + 1) * k_dim]
-                .iter()
-                .all(|v| *v == 0.0)
-            {
-                pos = p;
-                break;
-            }
-            pos = p + 1;
-        }
-        pos
-    } else {
-        0
+    fn scan<T>(
+        keys: &[T],
+        il: usize,
+        width: usize,
+        layers: usize,
+        zero: impl Fn(&T) -> bool,
+    ) -> usize {
+        let size = keys.len() / layers;
+        keys[il * size..(il + 1) * size]
+            .chunks_exact(width)
+            .position(|row| row.iter().all(&zero))
+            .unwrap_or(size / width)
+    }
+    match cache {
+        KvCache::F16(c) => scan(&c.k, il, k_dim, n_layer, |x| x & 0x7fff == 0),
+        KvCache::F32(c) => scan(&c.k, il, k_dim, n_layer, |x| *x == 0.),
     }
 }
 
@@ -360,23 +361,27 @@ pub(crate) fn kv_cache_truncate(
     from: usize,
     to: usize,
 ) {
-    if let KvCache::F32(c) = cache {
-        if n_layer == 0 || k_dim == 0 {
+    fn clear<T: Default + Clone>(
+        keys: &mut [T],
+        layers: usize,
+        width: usize,
+        from: usize,
+        to: usize,
+    ) {
+        if layers == 0 || width == 0 {
             return;
         }
-        let k_len = c.k.len() / n_layer;
-        let rows = k_len / k_dim;
-        let to = to.min(rows);
-        if from >= to {
-            return;
-        }
-        for il in 0..n_layer {
-            let base = il * k_len;
-            for pos in from..to {
-                let start = base + pos * k_dim;
-                c.k[start..start + k_dim].fill(0.0);
+        let size = keys.len() / layers;
+        let to = to.min(size / width);
+        if from < to {
+            for layer in keys.chunks_exact_mut(size) {
+                layer[from * width..to * width].fill(T::default());
             }
         }
+    }
+    match cache {
+        KvCache::F16(c) => clear(&mut c.k, n_layer, k_dim, from, to),
+        KvCache::F32(c) => clear(&mut c.k, n_layer, k_dim, from, to),
     }
 }
 
@@ -401,6 +406,19 @@ pub(crate) fn kv_cache_store(
     v_dim: usize,
     pos: usize,
 ) {
+    if let KvCache::F16(c) = cache {
+        let capacity = c.v.len() / n_layer / v_dim;
+        let offset = il * capacity * k_dim + pos * k_dim;
+        for (dst, &src) in c.k[offset..offset + k_data.len()].iter_mut().zip(k_data) {
+            *dst = crate::ops::f32_to_f16(src);
+        }
+        for (t, row) in v_data.chunks_exact(v_dim).enumerate() {
+            for (d, &value) in row.iter().enumerate() {
+                c.v[(il * v_dim + d) * capacity + pos + t] = crate::ops::f32_to_f16(value);
+            }
+        }
+        return;
+    }
     if let KvCache::F32(c) = cache {
         let k_len = c.k.len() / n_layer;
         let v_len = c.v.len() / n_layer;
@@ -422,4 +440,24 @@ pub(crate) fn kv_cache_store(
             }
         }
     }
+}
+
+#[test]
+fn half_dense_kv_stores_position_major_keys_and_transposed_values() {
+    let mut cache = KvCache::new_f16(2, 5, 4);
+    let k = [1., 2., 3., 4., 5., 6., 7., 8.];
+    let v = [-1., -2., -3., -4., -5., -6., -7., -8.];
+    kv_cache_store(&mut cache, 1, 2, 2, 2, &k, &v, 4, 4, 0);
+    assert_eq!(kv_cache_pos(&cache, 0, 4, 2), 0);
+    assert_eq!(kv_cache_pos(&cache, 1, 4, 2), 2);
+    let KvCache::F16(half) = &cache else { panic!() };
+    assert!(half.k[..20].iter().all(|x| *x == 0));
+    assert_eq!(half.k[20..28], k.map(crate::ops::f32_to_f16));
+    for (i, &x) in v.iter().enumerate() {
+        assert_eq!(half.v[20 + i % 4 * 5 + i / 4], crate::ops::f32_to_f16(x));
+    }
+    kv_cache_truncate(&mut cache, 2, 4, 1, 5);
+    assert_eq!(kv_cache_pos(&cache, 1, 4, 2), 1);
+    cache.clear();
+    assert_eq!(kv_cache_pos(&cache, 1, 4, 2), 0);
 }

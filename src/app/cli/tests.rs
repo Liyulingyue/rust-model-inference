@@ -989,6 +989,39 @@ fn validate_cli_options_enforces_z_image_contract() {
 }
 
 #[test]
+fn identified_ranked_text_runtime_owns_its_sampling_flags() {
+    let mut options = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "model.gguf",
+        "--prompt",
+        "hello",
+        "--top-k",
+        "7",
+        "--top-p",
+        "0.8",
+        "--seed",
+        "42",
+    ]))
+    .unwrap();
+    let capability = crate::models::edgeinstant::RANKED_SAMPLING;
+    assert!(validate_cli_options(&options).is_err());
+    validate_cli_options_with_sampling(&options, capability).unwrap();
+    assert!(z_image_cli_options_with_sampling(&options, capability)
+        .unwrap()
+        .is_none());
+    options.video_solver = Some("unipc".into());
+    assert!(validate_cli_options_with_sampling(&options, capability)
+        .unwrap_err()
+        .contains("require a supported text-to-video model"));
+    options.video_solver = None;
+    options.video_shift = Some(3.0);
+    assert!(validate_cli_options_with_sampling(&options, capability)
+        .unwrap_err()
+        .contains("require a supported text-to-video model"));
+}
+
+#[test]
 fn z_image_rejects_other_modes_before_model_loading() {
     let base = [
         "rmi",
@@ -2037,4 +2070,53 @@ fn rejects_conflicting_modes_sizes_and_server_only_input_sources() {
         let cli = crate::app::parse_cli_options(&args).unwrap();
         assert!(super::tessera_options(&cli, server).is_err());
     }
+}
+
+#[test]
+fn edgeinstant_voice_cli_routes_and_conflicts() {
+    let parse = |flags: &[&str]| {
+        let mut values = vec![
+            "rmi",
+            "--model",
+            "thinker.gguf",
+            "--edgeinstant-voice",
+            "voice.gguf",
+        ];
+        values.extend_from_slice(flags);
+        let options = parse_cli_options(&args(&values))?;
+        validate_cli_options(&options)
+    };
+    parse(&["--mmproj", "media.gguf", "--duplex"]).unwrap();
+    parse(&[
+        "--mmproj",
+        "media.gguf",
+        "--tts",
+        "--prompt",
+        "hello",
+        "--out",
+        "test.wav",
+    ])
+    .unwrap();
+    parse(&["--prompt", "hello", "--out", "test.wav"]).unwrap();
+    for flags in [
+        vec!["--duplex"],
+        vec![
+            "--mmproj",
+            "media.gguf",
+            "--tts",
+            "--out",
+            "speech.wav",
+            "--prompt",
+            "hello",
+            "--temp",
+            "0.5",
+        ],
+        vec!["--mmproj", "media.gguf", "--duplex", "--prompt", "bad"],
+        vec!["--tts", "--prompt", "hello", "--out", "speech.wav"],
+        vec!["--prompt", "hello"],
+        vec!["--out", "test.wav", "--jev"],
+    ] {
+        assert!(parse(&flags).is_err(), "{flags:?}");
+    }
+    assert!(parse_cli_options(&args(&["rmi", "--edgeinstant-voice"])).is_err());
 }

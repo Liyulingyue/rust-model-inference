@@ -189,6 +189,8 @@ pub struct CliOptions {
     pub use_xvector: XVectorMode,
     pub use_xvector_supplied: bool,
     pub out: Option<PathBuf>,
+    pub duplex: bool,
+    pub edgeinstant_voice: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
     pub realtime_vad: Option<PathBuf>,
