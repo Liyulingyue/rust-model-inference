@@ -1992,6 +1992,13 @@ fn conv3d_pointwise(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How many taps of a convolution row are summed inline.
+///
+/// Eight is the width of the x86 vector path and sixteen the width of the
+/// NEON one, so a shorter row is a sequential sum in every implementation
+/// `dot_f32` can pick, and the inline sum has the same bits.
+const SHORT_TAP_ROW: usize = 7;
+
 fn conv3d_generic_cpu(
     pool: &ComputePool,
     input: &[f32],
@@ -2070,12 +2077,27 @@ fn conv3d_generic_cpu(
                                 .min(width.saturating_add(spec.padding[2]).saturating_sub(base));
                             if first < last {
                                 let input_width = base + first - spec.padding[2];
-                                sum += dot_f32(
-                                    &input[input_row + input_width
-                                        ..input_row + input_width + last - first],
-                                    &weight[weight_row + first..weight_row + last],
-                                    last - first,
-                                );
+                                let taps = last - first;
+                                let row =
+                                    &input[input_row + input_width..input_row + input_width + taps];
+                                let filter = &weight[weight_row + first..weight_row + last];
+                                if taps <= SHORT_TAP_ROW {
+                                    // A short tap row is a plain sequential sum,
+                                    // and `dot_f32` is that same sum for fewer
+                                    // than eight elements: the vector path
+                                    // needs eight. Doing it here saves the
+                                    // call, the feature dispatch and the
+                                    // bounds checks for every tap of every
+                                    // output element -- the kernel's inner
+                                    // loop -- and the bits are the same.
+                                    let mut acc = 0.0f32;
+                                    for (a, b) in row.iter().zip(filter) {
+                                        acc += a * b;
+                                    }
+                                    sum += acc;
+                                } else {
+                                    sum += dot_f32(row, filter, taps);
+                                }
                             }
                         } else {
                             for kw in 0..kernel_width {
@@ -2526,6 +2548,38 @@ mod tests {
 
     fn bf16(value: f32) -> [u8; 2] {
         ((value.to_bits() >> 16) as u16).to_le_bytes()
+    }
+
+    /// A short row has to be summed the same way whether it is summed
+    /// inline or handed to `dot_f32`.
+    ///
+    /// The inline sum replaces the call for rows shorter than the vector
+    /// width, where `dot_f32` is a plain sequential sum anyway. The bits
+    /// have to be the same, so the inline sum is compared with the call
+    /// bit for bit.
+    ///
+    /// The scalar mode accumulates in F64 inside `dot_f32`, and the
+    /// convolution kernel keeps away from the inline sum there, so there
+    /// is nothing to compare in that mode.
+    #[test]
+    fn the_inline_tap_sum_matches_dot_f32_bit_for_bit() {
+        if crate::ops::scalar_mode() {
+            return;
+        }
+        for taps in 1..=SHORT_TAP_ROW {
+            let row = values(taps);
+            let filter: Vec<f32> = values(taps + 1).into_iter().rev().collect();
+            let mut inline = 0.0f32;
+            for (a, b) in row.iter().zip(filter.iter()) {
+                inline += a * b;
+            }
+            let called = dot_f32(&row, &filter, taps);
+            assert_eq!(
+                inline.to_bits(),
+                called.to_bits(),
+                "{taps} taps: the inline sum and `dot_f32` differ"
+            );
+        }
     }
 
     /// The check runs once per shape.
