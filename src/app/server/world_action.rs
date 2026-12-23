@@ -45,11 +45,7 @@ pub(super) async fn predict(
                 )
             })?
             .map_err(|rejection| {
-                let status = if matches!(rejection, JsonRejection::JsonDataError(_)) {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    rejection.status()
-                };
+                let status = rejection_status(&rejection);
                 error(status, &rejection.body_text())
             })?;
     let model = state.model;
@@ -85,4 +81,52 @@ pub(super) async fn predict(
 
 fn error(status: StatusCode, message: &str) -> ApiError {
     (status, Json(serde_json::json!({"error": message})))
+}
+
+/// The status a rejected request body maps to.
+///
+/// A body that does not match the request schema is a bad request. The
+/// transport failures keep their own status: an unsupported content type
+/// is 415 and an oversized body is 413.
+fn rejection_status(rejection: &JsonRejection) -> StatusCode {
+    if matches!(rejection, JsonRejection::JsonDataError(_)) {
+        StatusCode::BAD_REQUEST
+    } else {
+        rejection.status()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::FromRequest;
+
+    async fn rejection(body: &'static str, content_type: Option<&'static str>) -> JsonRejection {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        if let Some(content_type) = content_type {
+            request.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static(content_type),
+            );
+        }
+        Json::<Request>::from_request(request, &())
+            .await
+            .err()
+            .expect("the body must be rejected")
+    }
+
+    #[tokio::test]
+    async fn world_action_body_failures_keep_their_own_status() {
+        // A missing content type is 415 and a broken body is 400.
+        let missing = rejection("{}", None).await;
+        assert_eq!(missing.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let broken = rejection("{", Some("application/json")).await;
+        assert_eq!(broken.status(), StatusCode::BAD_REQUEST);
+        // A body that does not match the schema is a bad request too.
+        let schema = rejection("{\"unexpected\":1}", Some("application/json")).await;
+        assert_eq!(rejection_status(&schema), StatusCode::BAD_REQUEST);
+    }
 }
