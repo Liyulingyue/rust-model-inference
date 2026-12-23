@@ -1,0 +1,87 @@
+"""Check the committed Wan reports without needing a checkpoint or a GPU."""
+import json
+import math
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def read(name):
+    return json.loads((ROOT / name).read_text(encoding='utf-8'))
+
+
+class WanReportTests(unittest.TestCase):
+    def check_metrics(self, checks, summary):
+        self.assertEqual(len(checks), summary['checkpoints'])
+        self.assertTrue(all(row['passed'] for row in checks.values()))
+        self.assertIsNone(summary['first_outside_threshold'])
+        for key in ('token_ids.positive', 'token_ids.negative', 'timesteps', 'noise'):
+            self.assertTrue(checks['wan21.' + key]['exact'])
+        floating = [v for v in checks.values() if 'cosine' in v and 'normalized_rmse' not in v]
+        metrics = {
+            'max_relative_rmse': max(v['relative_rmse'] for v in floating),
+            'min_cosine': min(v['cosine'] for v in floating),
+            'final_latent_relative_rmse': checks['wan21.latent.3']['relative_rmse'],
+            'rgb_normalized_rmse': checks['wan21.decoded']['normalized_rmse'],
+            'mp4_normalized_rmse': checks['decoded_mp4']['normalized_rmse'],
+        }
+        # Matrix summaries round the full reports to eight significant digits.
+        for key, value in metrics.items():
+            self.assertTrue(math.isclose(summary[key], value, rel_tol=5e-8), key)
+
+    def test_matrix_evidence_matches_each_entry(self):
+        matrix = read('matrix.json')
+        for row in matrix['rows']:
+            for entry in ('cli', 'http'):
+                path = row[entry]['evidence']
+                with self.subTest(path=path, entry=entry):
+                    report = read(path)
+                    self.assertEqual(report['format'], row['format'])
+                    self.assertEqual(report['backend'], row['requested'])
+                    self.assertFalse(report['no_device'])
+                    self.assertEqual(report[entry]['mp4_sha256'], row['cli_http_sha256'])
+                    self.assertEqual(report['cli']['exit_code'], row['cli']['exit'])
+                    self.assertEqual(report['http']['http'], row['http']['status'])
+                    self.check_metrics(report['same_weight'], row['same_weight'])
+                    if row['requested'] != 'cpu':
+                        self.check_metrics(report['vs_cpu'], row['vs_cpu'])
+        for row in matrix['additional']:
+            with self.subTest(path=row['evidence'], entry=row['entry']):
+                report = read(row['evidence'])
+                self.assertEqual(report['format'], row['format'])
+                self.assertEqual(report['backend'], row['requested_backend'])
+                self.assertEqual(report['fixture'], row['fixture'])
+                result = report[row['entry']]
+                for key in ('exit_code', 'http', 'error'):
+                    self.assertEqual(result.get(key), row.get(key))
+                if row['validation'] == 'rejected as expected':
+                    self.assertTrue(report['no_device'] and result['expected_rejection'])
+                    self.assertNotIn('mp4_sha256', result)
+                else:
+                    self.check_metrics(report['same_weight'], row['same_weight'])
+
+    def test_tiled_comparisons_are_reproducible_from_recorded_values(self):
+        report = read('q4_k_tiled.json')
+        for run in ('4/auto', '4/vulkan', '12/auto'):
+            self.assertEqual(report['validation'][run + '/cli'], report['validation'][run + '/http'])
+        for name, case in report['validation'].items():
+            if not name.endswith('-baseline'):
+                self.assertGreater(case['tiled_q4_k'], 0)
+                self.assertEqual(sum(case['trace_grid_counts'].values()), case['tiled_q4_k'], name)
+        video = report['auto_vs_strict_vulkan_4_steps']
+        errors = video['per_frame_rgb_sum_squared_difference']
+        self.assertEqual(len(errors), video['rgb_shape'][0])
+        self.assertEqual(math.prod(video['rgb_shape']), video['rgb_channel_values'])
+        self.assertAlmostEqual(math.sqrt(sum(errors) / video['rgb_channel_values']) / 255,
+                               video['rmse_over_255'])
+        tiny = report['tiny_4_steps_auto']
+        self.assertEqual(tiny['tensor_files_before'], tiny['tensor_files_after'])
+        self.assertEqual(tiny['mp4_sha256_before'], tiny['mp4_sha256_after'])
+        self.assertEqual(len(tiny['tensor_files_before']), tiny['tensor_file_count'])
+        self.assertEqual(tiny['tensor_file_count'] + len(tiny['other_checks']), tiny['check_count'])
+        original = read('reports/tiny/q4_k-auto.json')
+        self.assertEqual(tiny['mp4_sha256_before'], original['cli']['mp4_sha256'])
+        self.assertCountEqual([*tiny['tensor_files_before'], *tiny['other_checks']],
+                              original['same_weight'])

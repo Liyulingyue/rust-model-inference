@@ -170,9 +170,11 @@ impl Device {
         for (region, values) in regions.into_iter().zip(inputs) {
             ops.write_f32(region, values).map_err(|e| e.to_string())?;
         }
-        let commands = TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         ops.record_custom(&commands, *shader, None, &push, [x as u32, y as u32, 1])
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut result = vec![0.0; count];
         ops.read_f32_into(output, &mut result)

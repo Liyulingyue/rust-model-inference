@@ -319,7 +319,11 @@ struct TextBackend {
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
     /// Immutable sampling capability read at startup without locking the runtime per request.
-    default_top_p: Option<f64>,
+    ///
+    /// The runtime is the only authority on which per-request sampling
+    /// overrides reach the sampler, so the HTTP server and the CLI derive
+    /// the same decision from this one value.
+    ranked_sampling: crate::ops::generation_runtime::RankedSampling,
     /// Input capabilities validated with the model's projectors at startup.
     media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
@@ -1617,12 +1621,6 @@ fn build_backend(
                 Arc::from(source),
             )?)));
         }
-        if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
-            return Ok(Arc::new(Backend::Video(video_generation::build(
-                options,
-                Arc::from(source),
-            )?)));
-        }
     }
     let decision_source =
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
@@ -2356,11 +2354,15 @@ fn build_text_from_source(
     let ngram_requested = options.effective_ngram_draft() > 0;
     let runtime =
         crate::app::text::runtime::build_text_runtime_with_media(&arch, runtime_options, media);
-    let (runtime, context_length, default_top_p) = match runtime {
+    let (runtime, context_length, ranked_sampling) = match runtime {
         Ok(runtime) => {
             let context = runtime.context_length();
-            let default_top_p = runtime.default_top_p();
-            (Some(std::sync::Mutex::new(runtime)), context, default_top_p)
+            let ranked_sampling = runtime.ranked_sampling();
+            (
+                Some(std::sync::Mutex::new(runtime)),
+                context,
+                ranked_sampling,
+            )
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
@@ -2378,7 +2380,11 @@ fn build_text_from_source(
         }
         Err(error) => {
             log::info!("text runtime unavailable: {error}");
-            (None, 0, None)
+            (
+                None,
+                0,
+                crate::ops::generation_runtime::RankedSampling::NONE,
+            )
         }
     };
     // Built once: the `Options` and the compiled template below must always
@@ -2451,7 +2457,7 @@ fn build_text_from_source(
         prefill_batch_size,
         context_length,
         runtime,
-        default_top_p,
+        ranked_sampling,
         media,
         source,
         model_path: Some(model_path),
@@ -2770,6 +2776,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("Text-to-video GGUFs (including Wan2.1 T2V) serve POST /v1/videos/generations and return video/mp4. See docs/usage/wan21.md.");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!(
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
@@ -2839,6 +2846,15 @@ pub fn run_server() {
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
     };
+    let video_invocation = source
+        .as_deref()
+        .and_then(crate::models::diffusion::video_generation::Kind::detect);
+    if video_invocation.is_none()
+        && (options.video_solver.is_some() || options.video_shift.is_some())
+    {
+        eprintln!("--video-solver and --video-shift require a supported text-to-video model");
+        std::process::exit(2);
+    }
     let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()
@@ -2886,9 +2902,6 @@ pub fn run_server() {
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
-    let video_invocation = source
-        .as_deref()
-        .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
     let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
     // AuK requires a separate VAE GGUF and its options skip the image validators.
@@ -2901,12 +2914,12 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if element_invocation {
+        let validation = if let Some(kind) = video_invocation {
+            crate::app::video_generation::options(kind, &options, true).map(|_| ())
+        } else if element_invocation {
             crate::app::element_recognition::validate_options(&options)
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
-        } else if video_invocation {
-            crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
         } else if let Some(kind) = diffusion_kind {
@@ -2949,6 +2962,13 @@ pub fn run_server() {
     let backend = if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if let Some(kind) = video_invocation {
+        video_generation::build(
+            kind,
+            &options,
+            Arc::from(source.expect("text-to-video model was just detected")),
+        )
+        .map(|backend| Arc::new(Backend::Video(backend)))
     } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
@@ -3020,12 +3040,9 @@ pub fn run_server() {
         Backend::Text(text) => router.merge(api::text_backend_routes(text)),
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
-            // 256 KiB covers the documented 65,536-byte prompt limit even in
-            // its worst JSON encoding (a prompt of all 4-byte characters
-            // escapes to ~12 bytes per character, ~196 KiB); 128 KiB would
-            // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
-            post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+            post(video_generation::generate)
+                .layer(DefaultBodyLimit::max(video_generation::MAX_JSON_BYTES)),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
@@ -3052,7 +3069,7 @@ pub fn run_server() {
         ),
         Backend::AudioChat(backend) => {
             let router = router
-                .merge(api::routes())
+                .merge(api::routes(api::NO_TEXT_CONTEXT))
                 .route("/v1/audio/speech", post(speech_output::handle));
             if backend.realtime.is_some() {
                 router
@@ -3062,11 +3079,11 @@ pub fn run_server() {
                 router
             }
         }
-        Backend::WeVisOne(_) => router.merge(api::routes()).route(
+        Backend::WeVisOne(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
-        Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::UnlimitedOcr(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)),
         Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
@@ -3134,12 +3151,14 @@ pub fn run_server() {
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
-    if let Some(media) = state.model.text_backend().and_then(|text| text.media) {
-        if media.audio {
-            router = router.merge(api::audio_routes());
-        }
-        if media.video {
-            router = router.merge(api::video_routes());
+    if let Some(text) = state.model.text_backend() {
+        if let Some(media) = text.media {
+            if media.audio {
+                router = router.merge(api::audio_routes(text.context_length));
+            }
+            if media.video {
+                router = router.merge(api::video_routes(text.context_length));
+            }
         }
     }
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan

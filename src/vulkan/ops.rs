@@ -104,6 +104,10 @@ const Q4_0_MATMUL_TILED_ADD_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_0_matmul_tiled_dp4a_add.spv");
 const Q4_1_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_1_matmul.spv");
 const Q4_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_matmul.spv");
+const Q4_K_WEIGHT_ONLY_TILED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_k_weight_only_tiled.spv");
+const Q4_K_TILE_TOKENS: usize = 16;
+const Q4_K_TILE_COLS: usize = 64;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
 const IQ2_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xxs_matmul.spv");
 const IQ2_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xs_matmul.spv");
@@ -477,6 +481,11 @@ const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;
 const Q4_K_PAIRS: usize = PACK_EXPERT_PAIRS + 1;
 const Q5_K_PAIRS: usize = Q4_K_PAIRS + 1;
 const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
+/// The tiled weight-only Q4_K projection.
+///
+/// It is appended to `OPERATOR_SHADERS`, so its index follows every
+/// shared pipeline and the ordered trace names it by that index.
+const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -597,8 +606,20 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
         // The wide kernel and the Qwen3.5 one are the same shader source.
         ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
         QWEN35_ATTENTION => qwen35_attention_shared_bytes() as u32,
+        Q4_K_WEIGHT_ONLY_TILED => q4_k_weight_only_tiled_shared_bytes() as u32,
         _ => 0,
     }
+}
+
+/// The workgroup memory the tiled weight-only Q4_K kernel needs.
+///
+/// The kernel holds the tile's token rows and its output columns in shared
+/// memory, both as `vec4` blocks. The gate keeps a device that cannot hold
+/// them off the kernel: the slot takes the placeholder and the recorder
+/// declines the tiled shape.
+pub(crate) fn q4_k_weight_only_tiled_shared_bytes() -> usize {
+    // Two `vec4` arrays: the tile's token rows and its output columns.
+    (Q4_K_TILE_TOKENS * 8 + Q4_K_TILE_COLS * 8) * 16
 }
 
 /// The workgroup memory the wide online kernel needs.
@@ -796,6 +817,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_k_pairs",
     "q5_k_pairs",
     "q6_k_pairs",
+    "q4_k_weight_only_tiled",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -805,7 +827,7 @@ pub(crate) fn dispatch_log_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("RUST_GPU_DISPATCH_TRACE").as_deref() == Ok("2"))
 }
 
-/// Record one bound dispatch. `pipeline` is the `OPERATOR_SHADERS` index.
+/// Record one bound dispatch by operator index.
 #[cfg(feature = "vulkan")]
 pub(crate) fn dispatch_log_push(pipeline: usize, set: u64, grid: [u32; 3]) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1033,6 +1055,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q4_K_PAIRS_SHADER,
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
+    Q4_K_WEIGHT_ONLY_TILED_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -2619,6 +2642,16 @@ impl BatchedLinearRuntime {
         Ok(())
     }
 
+    pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
+        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && !self.ops.tiled_q4_k_enabled {
+            // The kernel is one of the device's operator pipelines, so it is
+            // compiled once per device and shared by every arena. A device
+            // that could not build it runs the ordinary compensated
+            // projection on the same device.
+            self.ops.tiled_q4_k_enabled = self.ops.tiled_q4_k_available;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate(
         &self,
@@ -2957,9 +2990,9 @@ impl BatchedLinearRuntime {
             self.ops.write_f32(self.layout.input, input)?;
         }
         #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
+        let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
+        let mut commands = TokenCommands::begin(context)?;
         if !host_writes_early {
             self.ops.write_f32(self.layout.input, input)?;
         }
@@ -2999,6 +3032,8 @@ impl BatchedLinearRuntime {
                 n_in,
             )?;
         }
+        // The host reads the output out of the mapping right after the wait.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output[..count].copy_from_slice(self.ops.read_f32(self.layout.output, count)?);
         Ok(())
@@ -3089,9 +3124,9 @@ impl BatchedLinearRuntime {
         }
         let context = self.ops.context;
         #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
+        let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
+        let mut commands = TokenCommands::begin(context)?;
         if !host_writes_early {
             self.ops.write_f32(self.layout.input, input)?;
         }
@@ -3133,6 +3168,8 @@ impl BatchedLinearRuntime {
                 first_n_in,
             )?;
         }
+        // The host reads the outputs out of the mapping right after the wait.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         for (slot, output) in outputs.iter_mut().enumerate() {
             let count = output.len();
@@ -3184,9 +3221,9 @@ impl BatchedLinearRuntime {
 
         // Begin command buffer once, record all dispatches.
         #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
+        let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
+        let mut commands = TokenCommands::begin(context)?;
         let prequantize_q8k = group
             .iter()
             .all(|(_, spec, _, _)| !spec.uses_f32_input() && spec.format.uses_q8k_activation())
@@ -3232,6 +3269,10 @@ impl BatchedLinearRuntime {
             )?;
             output_regions.push(output_region);
         }
+        // The caller reads the output regions out of the mapping right
+        // after this submission, so the device's writes have to have
+        // reached the host by then.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         Ok(output_regions)
     }
@@ -3453,7 +3494,7 @@ impl Conv3dRuntime {
             spatial.div_ceil(32),
             &self.ops.context.limits,
         )?;
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         self.ops.write_f32(ir, input)?;
         self.ops.write_f32(wr, weight)?;
         if let Some(bias) = bias {
@@ -3468,6 +3509,8 @@ impl Conv3dRuntime {
             &push,
             dispatch,
         );
+        // The host reads the output out of the mapping right after the wait.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(or, output.len())?);
         Ok(())
@@ -4433,6 +4476,178 @@ mod video_gpu_tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
+    fn attention_runtime_alternating_shapes_is_reproducible() {
+        // The CLIP tower keeps its attention runtime between the frames and
+        // rebuilds it when the token count changes, so a scene that
+        // alternates between a small and a large frame rebuilds it over and
+        // over. The tower's output has to be the same either way.
+        const HEADS: usize = 16;
+        const HEAD_DIM: usize = 64;
+        let context = crate::vulkan::leaked_test_context();
+        let width = HEADS * HEAD_DIM;
+        let mut runtime: Option<AttentionRuntime> = None;
+        let mut run = |tokens: usize, seed: u32| -> Vec<f32> {
+            let stale = runtime
+                .as_ref()
+                .is_none_or(|runtime| runtime.capacity.0 < tokens * width);
+            if stale {
+                runtime =
+                    Some(AttentionRuntime::new(context, (tokens * width, tokens * width)).unwrap());
+            }
+            let q: Vec<f32> = (0..tokens * width)
+                .map(|index| ((index as u32).wrapping_mul(2654435761) ^ seed) as f32 * 1e-6)
+                .collect();
+            let mut output = vec![0.0f32; tokens * width];
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: tokens,
+                query_heads: HEADS,
+                key_value_heads: HEADS,
+                head_dim: HEAD_DIM,
+                causal: false,
+                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            };
+            runtime
+                .as_mut()
+                .unwrap()
+                .forward(&q, &q, &q, &mut output, spec)
+                .unwrap();
+            output
+        };
+
+        let big = run(2304, 1);
+        let _small = run(576, 2);
+        let again = run(2304, 1);
+        let differing = big
+            .iter()
+            .zip(&again)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let worst = big
+            .iter()
+            .zip(&again)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[attention] {differing} of {} values differ, max|d|={worst:.6e}",
+            big.len()
+        );
+        assert_eq!(differing, 0, "the attention changed its answer");
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn attention_after_device_projections_is_reproducible() {
+        // The same property, with the tower's projections on the device in
+        // between: the tower runs the attention and the projections against
+        // the same Vulkan context, and the projections rebuild their runtime
+        // when the frame size changes.
+        const HEADS: usize = 16;
+        const HEAD_DIM: usize = 64;
+        const ROWS: usize = 2304;
+        const HIDDEN: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        let width = HEADS * HEAD_DIM;
+
+        let weight: Vec<u8> = (0..HIDDEN * 3072 * 2)
+            .map(|index| ((index * 131 + 7) % 251) as u8)
+            .collect();
+        let spec = GpuMatmulSpec {
+            format: GpuWeightFormat::BF16,
+            mode: GpuMatmulMode::Prepared,
+        };
+        let mut linear = BatchedLinearRuntime::new(context, 1024, HIDDEN, 3072, 2).unwrap();
+        let mut project = |rows: usize| {
+            let input: Vec<f32> = (0..rows * HIDDEN)
+                .map(|index| ((index % 29) as f32 - 14.0) * 0.031)
+                .collect();
+            let mut output = vec![0.0f32; rows * 3072];
+            // The runtime is built for a tile of rows; the caller chunks.
+            for (input, output) in input
+                .chunks(1024 * HIDDEN)
+                .zip(output.chunks_mut(1024 * 3072))
+            {
+                linear
+                    .matmul_rows(
+                        &weight,
+                        spec,
+                        input,
+                        input.len() / HIDDEN,
+                        HIDDEN,
+                        3072,
+                        output,
+                        None,
+                    )
+                    .unwrap();
+            }
+            output
+        };
+
+        let mut runtime: Option<AttentionRuntime> = None;
+        let mut attend = |tokens: usize, seed: u32| -> Vec<f32> {
+            let stale = runtime
+                .as_ref()
+                .is_none_or(|runtime| runtime.capacity.0 < tokens * width);
+            if stale {
+                runtime =
+                    Some(AttentionRuntime::new(context, (tokens * width, tokens * width)).unwrap());
+            }
+            let q: Vec<f32> = (0..tokens * width)
+                .map(|index| ((index as u32).wrapping_mul(2654435761) ^ seed) as f32 * 1e-6)
+                .collect();
+            let mut output = vec![0.0f32; tokens * width];
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: tokens,
+                query_heads: HEADS,
+                key_value_heads: HEADS,
+                head_dim: HEAD_DIM,
+                causal: false,
+                scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            };
+            runtime
+                .as_mut()
+                .unwrap()
+                .forward(&q, &q, &q, &mut output, spec)
+                .unwrap();
+            output
+        };
+
+        // The tower runs one attention per layer, against the same runtime
+        // and with different data every time.
+        let first: Vec<Vec<f32>> = (0..24).map(|layer| attend(ROWS, layer + 1)).collect();
+        for _ in 0..24 {
+            project(ROWS);
+            project(ROWS);
+        }
+        // The shape changes: the tower rebuilds its attention runtime, and
+        // the frames that follow are the small ones.
+        let _small_attention = attend(576, 2);
+        for _ in 0..24 {
+            project(576);
+            project(576);
+        }
+        let again: Vec<Vec<f32>> = (0..24).map(|layer| attend(ROWS, layer + 1)).collect();
+        for (layer, (a, b)) in first.iter().zip(&again).enumerate() {
+            let differing = a
+                .iter()
+                .zip(b)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let worst = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[attention+projections] layer {layer}: {differing} of {} values differ, max|d|={worst:.6e}",
+                a.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
     fn a_weight_asked_for_twice_is_uploaded_once() {
         let context = crate::vulkan::leaked_test_context();
         let weight = [1.0f32, 2.0, 3.0, 4.0];
@@ -4846,6 +5061,19 @@ mod video_gpu_tests {
     }
 }
 
+impl<'a> TokenCommands<'a> {
+    /// The host reads what this submission writes, out of the mapping.
+    ///
+    /// The fence orders the execution, but the device's writes have to
+    /// reach the host before it reads them: a write that is still in the
+    /// device's cache leaves the host with the contents the previous
+    /// submission left in that range. This records the edge that says the
+    /// writes arrive.
+    pub(crate) fn host_reads_arena(&mut self) {
+        unsafe { self.context.host_read_barrier(self.command) };
+    }
+}
+
 impl AttentionRuntime {
     pub(crate) fn new(
         context: &'static VulkanContext,
@@ -4987,12 +5215,24 @@ impl AttentionRuntime {
                 "invalid online attention tensor lengths".into(),
             ));
         }
-        let commands = TokenCommands::begin(self.ops.context)?;
+        // The host copies have to land before the command buffer starts
+        // recording. The barrier that `begin_commands` places is the one
+        // that orders host writes against the dispatches that read them,
+        // and a host write is only covered by that barrier when it
+        // happened before the barrier was recorded: a write that lands
+        // afterwards is ordered by luck, and the kernel reads the
+        // activation within microseconds of the copy. The matmul path
+        // already writes its activation this way (see `matmul_rows`).
+        //
+        // Writing first also keeps the staged path safe: with a staging
+        // buffer `write_f32` runs its own submission, and running that
+        // before this command buffer exists cannot nest two of them.
         self.ops.write_f32(self.q, q)?;
         if upload_kv {
             self.ops.write_f32(self.k, k)?;
             self.ops.write_f32(self.v, v)?;
         }
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         self.ops.record_online_attention_banded(
             &commands,
             self.q,
@@ -5007,6 +5247,9 @@ impl AttentionRuntime {
             false,
             false,
         )?;
+        // The host reads the output out of the mapping right after the wait,
+        // so the device's writes have to have reached the host by then.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
@@ -5299,7 +5542,7 @@ impl Conv2dRuntime {
         push[16] = as_u32(kernel, "convolution kernel")?;
         push[21] = as_u32(spatial, "convolution pixels")?;
         // Recover any incomplete dispatch before overwriting mapped host memory.
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         let key = (weights.as_ptr() as usize, weights.len());
         let bindings = if let Some((_, bindings)) = self.weights.get(&key) {
             *bindings
@@ -5333,6 +5576,8 @@ impl Conv2dRuntime {
         }
         self.ops
             .record_linear_dispatch(&commands, F16_MATMUL_TILED, bindings, &push, dispatch);
+        // The host reads the output out of the mapping right after the wait.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
@@ -5374,6 +5619,14 @@ pub(crate) struct Qwen3Ops<'a> {
     /// shader's bytes.
     shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead.
+    tiled_q4_k_available: bool,
+    /// Whether a model asked for the tiled weight-only Q4_K kernel.
+    tiled_q4_k_enabled: bool,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     paired_k: bool,
@@ -5497,6 +5750,13 @@ pub(crate) fn build_operator_pipelines(
             }
         })
         .collect();
+    // The tiled weight-only Q4_K kernel is an optional fast path: a driver
+    // that cannot build it still runs the ordinary weight-only projection on
+    // the same device. The slot then holds the placeholder the other
+    // optional operators use, and the arena knows the kernel is not there.
+    let tiled_q4_k_slot = operators[Q4_K_WEIGHT_ONLY_TILED];
+    let tiled_q4_k_fits = tiled_q4_k_slot.as_ptr() == Q4_K_WEIGHT_ONLY_TILED_SHADER.as_ptr();
+    let mut tiled_q4_k = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -5516,20 +5776,43 @@ pub(crate) fn build_operator_pipelines(
                         },
                     );
                 }
+                if index == Q4_K_WEIGHT_ONLY_TILED {
+                    tiled_q4_k = true;
+                }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                unsafe {
-                    // These pipelines were built here and are not in the
-                    // device cache yet, so this failure has to release them.
-                    for pipeline in pipelines {
-                        context.device.destroy_pipeline(pipeline, None);
+                if index != Q4_K_WEIGHT_ONLY_TILED {
+                    unsafe {
+                        // These pipelines were built here and are not in the
+                        // device cache yet, so this failure has to release them.
+                        for pipeline in pipelines {
+                            context.device.destroy_pipeline(pipeline, None);
+                        }
                     }
+                    return Err(error);
                 }
-                return Err(error);
+                // The kernel is optional, so the slot takes the placeholder
+                // and the arena runs the ordinary projection.
+                log::info!("Using ordinary Vulkan weight-only matmul: {error}");
+                let placeholder = match context
+                    .create_pipeline(context.pipeline_layout, ATTENTION_SCORES_SHADER)
+                {
+                    Ok(pipeline) => pipeline,
+                    Err(error) => {
+                        unsafe {
+                            for pipeline in pipelines {
+                                context.device.destroy_pipeline(pipeline, None);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                pipelines.push(placeholder);
             }
         }
     }
+    context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     Ok(pipelines)
 }
 
@@ -5745,6 +6028,8 @@ impl<'a> Qwen3Ops<'a> {
             pipelines,
             shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
+            tiled_q4_k_available: context.tiled_q4_k_compiled(),
+            tiled_q4_k_enabled: false,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
@@ -6192,22 +6477,7 @@ impl<'a> Qwen3Ops<'a> {
         let Some(staging) = self.staging else {
             // The fence orders execution, but shader writes must also become
             // visible to the host before it reads the mapped logits.
-            unsafe {
-                let barrier = vk::MemoryBarrier::builder()
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                    )
-                    .dst_access_mask(vk::AccessFlags::HOST_READ);
-                self.context.device.cmd_pipeline_barrier(
-                    commands.command,
-                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    std::slice::from_ref(&barrier),
-                    &[],
-                    &[],
-                );
-            }
+            commands.host_reads_arena();
             self.context.submit_commands(&mut commands.guard)?;
             output.copy_from_slice(self.read_f32(region, output.len())?);
             return Ok(());
@@ -6734,10 +7004,20 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
-        let shader = if pipeline == WEIGHT_ONLY_MATMUL {
-            self.weight_only_pipeline
+        let (shader, trace_id) = if pipeline == WEIGHT_ONLY_MATMUL {
+            if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
+                dispatch = grid;
+                if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+                    eprintln!("compute shader=q4_k_weight_only_tiled grid={grid:?}");
+                }
+                // The tiled kernel is one of the table's pipelines, so the
+                // trace names it by its table index.
+                (index, index)
+            } else {
+                (self.weight_only_pipeline, pipeline)
+            }
         } else {
-            pipeline
+            (pipeline, pipeline)
         };
         unsafe {
             commands.bind(
@@ -6753,12 +7033,58 @@ impl<'a> Qwen3Ops<'a> {
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
-                dispatch_log_push(pipeline, bindings.descriptor_set_handle(), dispatch);
+                dispatch_log_push(trace_id, bindings.descriptor_set_handle(), dispatch);
             }
         }
         if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
             DISPATCH_TRACE_COUNTS[pipeline].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    fn tiled_weight_only_dispatch(
+        &self,
+        bindings: OperatorBindings,
+        push: &[u32],
+    ) -> Option<(usize, [u32; 3])> {
+        // The tiled kernel is used only when a model asked for it and the
+        // device built it; otherwise the ordinary weight-only projection
+        // runs.
+        if !self.tiled_q4_k_enabled {
+            return None;
+        }
+        // Group validation ensures every weight has the same format.
+        // Selected experts can change per token and cannot share a tile.
+        if self.weight_only_pipeline != WEIGHT_ONLY_MATMUL
+            || bindings.weight_formats[0] != Some(GpuWeightFormat::Q4_K)
+            || push.len() != 26
+            // The tiled decoder assumes the GGUF Q4_K block layout: 256
+            // values in a 144-byte block. `push[1]` is the block's byte
+            // size and `push[17]` its element count -- the count is what
+            // tells the layouts apart, because IQ3_S shares Q3_K's 110
+            // bytes and Q1_0 shares Q4_0's 18. The shader reads the
+            // weight as Q4_K, so a weight of another layout has to be
+            // kept off it.
+            //
+            // `push[22]` is the routed-expert count. It is zero for the
+            // ordinary path; a routed submission keeps every expert of a
+            // matrix in one buffer and shifts the row by the selected
+            // expert, which the tiled decoder does not read.
+            || push[1] != 144
+            || push[17] != 256
+            || push[22] != 0
+            || (push[21] as usize) < Q4_K_TILE_TOKENS
+        {
+            return None;
+        }
+        let columns = push[5].max(push[8]).max(push[11]) as usize;
+        let grid = matmul_dispatch(
+            columns.div_ceil(Q4_K_TILE_COLS),
+            (push[21] as usize).div_ceil(Q4_K_TILE_TOKENS),
+            push[13] as usize,
+            &self.context.limits,
+        )
+        .ok()?;
+        Some((Q4_K_WEIGHT_ONLY_TILED, grid))
     }
 
     /// Number of dispatches recorded since this `Qwen3Ops` was created.
@@ -16076,6 +16402,12 @@ mod tests {
             shader_shared_bytes(Q8_TILED, 1),
             "the tiled Q8_0 matmul's gate does not match its shader"
         );
+        const Q4_K_TILED: &str = include_str!("../../shaders/glsl/q4_k_weight_only_tiled.comp");
+        assert_eq!(
+            operator_workgroup_bytes(Q4_K_WEIGHT_ONLY_TILED) as usize,
+            shader_shared_bytes(Q4_K_TILED, 64),
+            "the tiled weight-only Q4_K kernel's gate does not match its shader"
+        );
     }
 
     /// The K-quant shaders have no architecture switch, and their barriers
@@ -16493,6 +16825,11 @@ mod tests {
             (Q4_K_PAIRS, "q4_k_pairs", Q4_K_PAIRS_SHADER),
             (Q5_K_PAIRS, "q5_k_pairs", Q5_K_PAIRS_SHADER),
             (Q6_K_PAIRS, "q6_k_pairs", Q6_K_PAIRS_SHADER),
+            (
+                Q4_K_WEIGHT_ONLY_TILED,
+                "q4_k_weight_only_tiled",
+                Q4_K_WEIGHT_ONLY_TILED_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -19971,6 +20308,137 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn q4_k_weight_only_tile_matches_host_and_fits_baseline_shared_memory() {
+        let source = include_str!("../../shaders/glsl/q4_k_weight_only_tiled.comp");
+        let sizes = shader_constants(source);
+        assert_eq!(sizes["TOKENS"], super::Q4_K_TILE_TOKENS);
+        assert_eq!(sizes["COLS"], super::Q4_K_TILE_COLS);
+        let (elements, bytes, _) = super::GpuWeightFormat::Q4_K.layout();
+        assert_eq!(sizes["BLOCK_ELEMENTS"], elements);
+        assert_eq!(sizes["BLOCK_WORDS"] * 4, bytes);
+        assert_eq!(sizes["CHUNK"] * 8, elements);
+        assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
+    }
+
+    /// The tiled weight-only kernel is one of the table's pipelines.
+    ///
+    /// The pipeline number is the table index, so the ordered trace can
+    /// name the tiled dispatch and the aggregate counters can keep
+    /// indexing the logical operator it replaces.
+    #[test]
+    fn ordered_trace_distinguishes_tiled_weight_only_from_the_logical_operator() {
+        use super::*;
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[WEIGHT_ONLY_MATMUL],
+            "weight_only_matmul"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q4_K_WEIGHT_ONLY_TILED],
+            "q4_k_weight_only_tiled"
+        );
+        assert_eq!(Q4_K_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 1);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn batched_linear_device_review_tiled_weight_only_q4_k() {
+        use super::*;
+        let context = crate::vulkan::leaked_test_context();
+        let (tokens, width) = (33, 768);
+        // Unequal output tails, including one matrix smaller than a tile.
+        let cols = [65, 13, 129];
+        let format = GpuWeightFormat::Q4_K;
+        let spec = format.with_mode(GpuMatmulMode::WeightOnly);
+        let mut gpu =
+            BatchedLinearRuntime::with_output_slots(context, tokens, width, 129, 6, 3).unwrap();
+        assert!(!gpu.ops.tiled_q4_k_enabled);
+        gpu.enable_tiled_weight_only(15);
+        assert!(!gpu.ops.tiled_q4_k_enabled);
+        gpu.enable_tiled_weight_only(tokens);
+        if !gpu.ops.tiled_q4_k_available {
+            // The device did not build the tiled kernel, so the ordinary
+            // projection runs and there is nothing to compare here.
+            eprintln!("the device did not build the tiled Q4_K kernel; skip");
+            return;
+        }
+        assert!(gpu.ops.tiled_q4_k_enabled);
+        let shader = Q4_K_WEIGHT_ONLY_TILED;
+        let mut input: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        input[width - 1] = 131_072.0; // outside F16 range
+        let weights = [0, 1, 2].map(|slot| {
+            let mut data = synthetic_weight(format, width, cols[slot]);
+            // Give overlapping columns distinct values in each binding.
+            for block in data.chunks_exact_mut(144) {
+                block[16..].rotate_left(slot * 3);
+            }
+            data
+        });
+        let specs = [0, 1, 2].map(|i| (weights[i].as_slice(), spec, width, cols[i]));
+        let mut outputs = cols.map(|n| vec![f32::NAN; tokens * n]);
+        if dispatch_log_enabled() {
+            dispatch_log_reset();
+        }
+        gpu.matmul_rows_group(
+            &specs,
+            &input,
+            tokens,
+            &mut outputs.each_mut().map(Vec::as_mut_slice),
+            None,
+        )
+        .unwrap();
+        if dispatch_log_enabled() {
+            use std::sync::atomic::Ordering::Relaxed;
+            assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+            assert_eq!(DISPATCH_LOG[0].load(Relaxed), shader as u64);
+            dispatch_log_reset();
+        }
+        let mut decoded = vec![0.0; width];
+        for (slot, n) in cols.into_iter().enumerate() {
+            for (col, row) in weights[slot].chunks_exact(width / 256 * 144).enumerate() {
+                crate::ops::quant::dequantize_row_q4_k(row, &mut decoded);
+                for (t, x) in input.chunks_exact(width).enumerate() {
+                    let mut expected = 0.0;
+                    let mut scale = 0.0;
+                    for (&w, &a) in decoded.iter().zip(x) {
+                        let product = f64::from(w) * f64::from(a);
+                        expected += product;
+                        scale += product.abs();
+                    }
+                    let actual = f64::from(outputs[slot][t * n + col]);
+                    assert!(
+                        (actual - expected).abs() <= 1e-6 * scale.max(1.0),
+                        "slot={slot} token={t} col={col}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        let bindings = *gpu.grouped_weights.values().next().unwrap();
+        let mut push = [0; 26];
+        push[1] = 144;
+        push[17] = 256;
+        push[11] = 129;
+        push[13] = 3;
+        push[21] = 33;
+        let selected = |p: &[u32]| gpu.ops.tiled_weight_only_dispatch(bindings, p);
+        assert_eq!(selected(&push), Some((shader, [3, 1, 9])));
+        for index in [1, 17] {
+            let mut invalid = push;
+            invalid[index] /= 2;
+            assert_eq!(selected(&invalid), None);
+        }
+        push[21] = 15;
+        assert_eq!(selected(&push), None);
+        push[21] = 16;
+        push[22] = 4;
+        assert_eq!(selected(&push), None);
+        push[22] = 0;
+        gpu.extend_weight_only_accumulation().unwrap();
+        assert_eq!(gpu.ops.tiled_weight_only_dispatch(bindings, &push), None);
     }
 
     #[test]

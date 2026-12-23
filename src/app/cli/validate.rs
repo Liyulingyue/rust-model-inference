@@ -4,6 +4,11 @@ use super::options::{
 use super::types::{normalize_tts_language, CliOptions};
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    if options.video_solver.is_some() || options.video_shift.is_some() {
+        return Err(
+            "--video-solver and --video-shift require a supported text-to-video model".into(),
+        );
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }
@@ -127,8 +132,8 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
         {
             return Err("--enhance cannot be combined with generation, JEV, other task modes or server-side --audio/--out".into());
         }
-        // The mode validates itself. RE-USE runs its CPU path; VoxLock
-        // rejects strict Vulkan in its loader instead of falling back.
+        // The mode validates itself. RE-USE runs its CPU path; VoxLock runs
+        // CPU or its hybrid Vulkan path and validates strict Vulkan in the loader.
         return Ok(());
     }
     if options.decision_request.is_some() {
@@ -376,7 +381,12 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
         return Ok(());
     }
     if (options.top_k.is_some() || options.top_p.is_some()) && (!options.tts || options.edit) {
-        return Err("--top-k/--top-p require Breeze --tts without --edit".into());
+        // The Breeze TTS path is the only one here that takes them; a
+        // template-text model validates its own flags against its runtime's
+        // capability instead.
+        return Err(
+            "--top-k/--top-p are only honored by the Breeze TTS path (--tts without --edit)".into(),
+        );
     }
     if options
         .top_p
