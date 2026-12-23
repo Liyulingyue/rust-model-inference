@@ -229,3 +229,62 @@ fn the_condition_texts_tokenize_the_same_way() {
         "the end-of-text token is not parsed as one"
     );
 }
+
+/// The speculative music stage writes the same tokens as the plain one.
+///
+/// The DSpark draft proposes tokens and the target verifies them in one
+/// forward pass. Under the greedy acceptance the committed tokens have to
+/// be the plain run's, token for token — the strongest statement the
+/// speculation can make.
+///
+/// The gate runs the language model's three stages twice: once plain and
+/// once with the draft, and it times the music stage of both. The plan
+/// and the ABC score are not speculative, so only the music stage differs.
+#[test]
+#[ignore = "requires RMI_ACE_MUSIC_MODEL"]
+fn the_speculative_music_stage_writes_the_same_tokens() {
+    let model_path = std::env::var("RMI_ACE_MUSIC_MODEL").unwrap();
+    let source: Arc<dyn TensorSource> = Arc::from(
+        crate::open_model_source(std::path::Path::new(&model_path), crate::ComponentRole::Llm)
+            .unwrap(),
+    );
+    let tokenizer: Arc<dyn Tokenizer> = Arc::from(
+        crate::core::tokenizer::load_tokenizer(|key| source.metadata(key).cloned()).unwrap(),
+    );
+    let pool = Arc::new(ComputePool::new(8usize));
+
+    let mut request = SongRequest::new("a warm acoustic guitar", "[Instrumental]", 42);
+    // The greedy acceptance needs the greedy music stage.
+    request.music_sampling.temperature = 0.0;
+    // A short song: the music stage writes 25 tokens per second, and the
+    // gate is about the tokens, not about the length.
+    request.duration_seconds = Some(2.0);
+
+    let mut plain = AceMusicPipeline::from_source(Arc::clone(&source)).unwrap();
+    let start = std::time::Instant::now();
+    let (plan, music) = plain
+        .run_language_model(&request, tokenizer.as_ref(), &pool)
+        .unwrap();
+    let plain_time = start.elapsed();
+
+    let mut speculative = AceMusicPipeline::from_source(Arc::clone(&source)).unwrap();
+    let mut draft_request = request.clone();
+    draft_request.drafter = true;
+    let start = std::time::Instant::now();
+    let (draft_plan, draft_music) = speculative
+        .run_language_model(&draft_request, tokenizer.as_ref(), &pool)
+        .unwrap();
+    let draft_time = start.elapsed();
+
+    assert_eq!(plan, draft_plan, "the plan differs");
+    assert_eq!(
+        music, draft_music,
+        "the speculative music stage wrote different tokens"
+    );
+    println!(
+        "[ace-music] the music stage: {} tokens, plain {:.1} s, speculative {:.1} s",
+        music.len(),
+        plain_time.as_secs_f64(),
+        draft_time.as_secs_f64()
+    );
+}

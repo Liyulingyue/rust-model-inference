@@ -30,6 +30,7 @@ pub mod pipeline_tests;
 pub mod plan;
 pub mod sampler;
 pub mod session;
+pub mod speculative;
 pub mod stages;
 pub mod state;
 pub mod timeline;

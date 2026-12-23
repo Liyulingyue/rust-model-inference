@@ -145,6 +145,13 @@ pub struct DrafterSource {
 }
 
 impl DrafterSource {
+    /// The package the view reads.
+    pub fn source(&self) -> &Arc<dyn TensorSource> {
+        &self.inner
+    }
+}
+
+impl DrafterSource {
     /// Build the view over the package.
     pub fn new(inner: Arc<dyn TensorSource>, policy: &DrafterPolicy) -> Result<Self, String> {
         let metadata = translate_metadata(inner.as_ref());

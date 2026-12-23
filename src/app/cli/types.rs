@@ -39,6 +39,13 @@ pub struct CliOptions {
     pub sampler: Option<String>,
     /// Whether the song is rendered in one pass instead of window by window.
     pub no_streaming: bool,
+    /// Whether the music stage is decoded with the DSpark draft.
+    ///
+    /// The draft is off by default: on the CPU the speculation is slower
+    /// than the plain decoding, because a speculative round runs the
+    /// target over the whole draft block and the CPU gains nothing from
+    /// the wider batch.
+    pub song_drafter: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -451,6 +458,7 @@ pub struct AceMusicCliOptions {
     pub steps: usize,
     pub sampler: crate::models::ace_music::sampler::FlowSampler,
     pub streaming: bool,
+    pub drafter: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -504,7 +504,7 @@ decision to keep it in BF16 is what makes it that wall.
 | 5 — **done** | the upstream's streaming recipe: the timeline, the windowed denoising and the overlap blend | the streamed waveform matches the upstream to 5.9 × 10⁻⁵ (eight frames) and the latents to 4.5 × 10⁻⁵; the **two-window** case's latents to 8.0 × 10⁻⁵ (300 frames), and the timeline's own arithmetic to the upstream **bit for bit** |
 | 6a — **done** | the draft's contract: the package declares the draft's shape, the engine reduces it the way the upstream does and loads it as a DSpark sidecar | the reduction is **byte-identical** to `lm_reduce_drafter.py`, in BF16 and in Q8_0 |
 | 6b — **done** | the capture: the tapped visits' hidden states and the target's logits for every row of a batch | the capture agrees with the reference's tapped layers to **3.4 × 10⁻⁷** (relative); the batched projection gives the per-row values |
-| 6c — **next** | the speculative music stage: the draft block, the verification and the acceptance (greedy and the exact rejection sampling) | the greedy song is **bit-identical** to the plain run, and the stage is measured for speed |
+| 6c — **done** (the rejection sampling is not) | the speculative music stage: the draft block, the verification, the greedy acceptance and the loop's rollback | the greedy music stage writes the plain run's tokens **token for token**; the stage is measured for speed: **1.7× slower** on the CPU, so the draft is off by default |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that
 produces a checkable output (music tokens), and it reuses the trunk as-is.

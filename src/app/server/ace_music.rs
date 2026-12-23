@@ -92,6 +92,11 @@ pub(super) struct Request {
     /// upstream's streaming recipe.
     #[serde(default)]
     pub(super) streaming: Option<bool>,
+    /// Whether the music stage is decoded with the DSpark draft.  The
+    /// default is off: on the CPU the speculation is slower than the
+    /// plain decoding.
+    #[serde(default)]
+    pub(super) drafter: Option<bool>,
     /// `wav` (the default) or `pcm`.
     #[serde(default)]
     pub(super) response_format: Option<String>,
@@ -145,6 +150,7 @@ pub(super) async fn render(State(state): State<AppState>, Json(req): Json<Reques
         steps: req.steps.unwrap_or(backend.defaults.steps),
         sampler,
         streaming: req.streaming.unwrap_or(true),
+        drafter: req.drafter.unwrap_or(false),
         ..SongRequest::new(
             req.caption.clone(),
             req.lyrics.clone(),

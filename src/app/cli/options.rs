@@ -204,9 +204,13 @@ pub fn ace_music_cli_options(options: &CliOptions) -> Result<Option<AceMusicCliO
             || options.bpm.is_some()
             || options.keyscale.is_some()
             || options.timesignature.is_some()
-            || options.sampler.is_some();
+            || options.sampler.is_some()
+            || options.song_drafter;
         return if stray {
-            Err("--caption, --bpm, --keyscale, --timesignature and --sampler require --song".into())
+            Err(
+                "--caption, --bpm, --keyscale, --timesignature, --sampler and --song-drafter require --song"
+                    .into(),
+            )
         } else {
             Ok(None)
         };
@@ -310,6 +314,7 @@ pub fn ace_music_cli_options(options: &CliOptions) -> Result<Option<AceMusicCliO
         steps: options.steps.unwrap_or(16),
         sampler,
         streaming: !options.no_streaming,
+        drafter: options.song_drafter,
     }))
 }
 

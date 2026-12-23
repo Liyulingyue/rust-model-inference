@@ -606,6 +606,44 @@ target's logits for every row of a batch, and the vocabulary matrix is
 1.1 GB in Q8_0, so the rows are projected in one pass instead of one pass
 per row. The values have to be the per-row kernel's.
 
+### Phase 6c — the speculative music stage (2026-12-23)
+
+The DSpark draft proposes tokens, the target verifies them in **one**
+forward pass over `[anchor, draft_0, ...]`, and the accepted ones are
+committed. Two things make the ACE-Music target different from the Qwen3.5
+one the shared DSpark path was written for:
+
+* the draft reads the loop's **logical visits** (phase 6b ✓);
+* the target's recurrent state cannot be put back by replaying the
+  recurrent layers alone — their inputs are the loop's hidden states — so
+  the rollback runs the whole loop over the accepted rows.
+
+| gate | status |
+| --- | --- |
+| the greedy music stage writes the plain run's tokens | ✅ **50/50 identical**, token for token |
+| the speculation's speed on the CPU | ⚠️ **slower**: 70.1 s against 40.8 s for the same 50 tokens |
+
+The gate runs the language model's three stages twice — once plain and
+once with the draft — and compares the music stage's tokens:
+
+```sh
+RMI_ACE_MUSIC_MODEL=<package>.gguf   cargo test --profile release-fast --lib ace_music::pipeline_tests::the_speculative -- --ignored --nocapture
+```
+
+The speed number is the reason the draft is **off by default**
+(`--song-drafter` and `"drafter": true` turn it on). A speculative round
+runs the target over the whole draft block — nine rows for a block of
+eight — and the CPU gains nothing from the wider batch, because a matrix
+multiply over nine rows costs nine times a multiply over one. The win of
+speculative decoding is the device's batching, and ACE-Music has no device
+path for its language model yet.
+
+The greedy acceptance is also the reason the feature only works at
+temperature 0: the acceptance compares the draft's token with the token
+the target would write, and a sampled target has no single answer. The
+exact rejection sampling (vLLM's form) is what makes the draft usable at
+the default temperature; it is not in the engine yet.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -624,7 +662,7 @@ run says so — "implemented" is not "verified".
 | the streaming recipe | ✅ the waveform to 5.9 × 10⁻⁵ and the latents to 4.5 × 10⁻⁵ (one window); the two-window case's latents to 8.0 × 10⁻⁵ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 5 |
 | the draft's contract | ✅ the reduction is byte-identical to the upstream's | ✅ the same (the reduction cuts the quantised rows) | phase 6a |
 | the draft's capture | ✅ worst relative 3.4 × 10⁻⁷ against the reference's tapped layers | ✅ the same | phase 6b |
-| the draft's speculation | ⬜ not run | ⬜ | phase 6c: the speculative music stage is not in the engine yet |
+| the draft's speculation | ✅ the greedy music stage writes the plain run's 50 tokens; ⚠️ **1.7× slower** on the CPU | ✅ the same | phase 6c |
 
 ### The decoder (2026-12-22)
 

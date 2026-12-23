@@ -316,6 +316,26 @@ taps. That gate is what says the engine's *visit* `i` is the reference's
 *logical layer* `i` — the taps have to point at the same places the
 upstream's draft would read.
 
+## The speculative music stage
+
+The DSpark draft proposes tokens and the target verifies them in one
+forward pass. The engine's implementation is in
+`src/models/ace_music/speculative.rs`:
+
+```bash
+RMI_ACE_MUSIC_MODEL=<package>.gguf   cargo test --profile release-fast --lib ace_music::pipeline_tests::the_speculative -- --ignored --nocapture
+```
+
+The gate compares the music stage's tokens with the plain run's: under the
+greedy acceptance they are **identical**, token for token.
+
+The draft is **off by default** (`--song-drafter`, or `"drafter": true` on
+the HTTP route). The measurement says why: the same 50 music tokens take
+**70.1 s** with the draft and **40.8 s** without it. A speculative round
+runs the target over the whole draft block, and the CPU gains nothing from
+the wider batch — the win of speculative decoding is the device's batching,
+and ACE-Music's language model has no device path yet.
+
 ## The song route
 
 The CLI renders a song with `--song`:

@@ -36,6 +36,7 @@ use super::noise::seeded_noise;
 use super::plan::parse_plan;
 use super::sampler::FlowSampler;
 use super::session::AceMusicModel;
+use super::speculative::{self, Drafter};
 use super::stages::{self, Stage};
 use super::timeline;
 
@@ -67,6 +68,18 @@ pub const PLAN_ATTEMPTS: usize = 5;
 
 /// The upstream's `contract.COT_RETRY_SEED_STRIDE`.
 const COT_RETRY_SEED_STRIDE: u64 = 1_000_003;
+
+/// How many tokens the DSpark draft proposes per round.
+///
+/// The draft's block holds the anchor and its masks, and every slot is a
+/// proposal; the release's block size is eight.
+const DRAFT_TOKENS: usize = 8;
+
+/// How many rows the draft's scratch holds.
+///
+/// The verification runs the anchor and the whole draft in one forward
+/// pass, so the batch is one row longer than the block.
+const DRAFT_ROWS: usize = DRAFT_TOKENS + 1;
 
 /// The seed of one attempt at the plan.
 ///
@@ -198,6 +211,13 @@ pub struct SongRequest {
     pub plan_sampling: StageSampling,
     /// The sampling of the music stage.
     pub music_sampling: StageSampling,
+    /// Whether the music stage is decoded with the DSpark draft.
+    ///
+    /// The draft is off by default: with the rejection sampling the
+    /// tokens differ from the plain run (the distribution is the
+    /// target's, the draw is not), and the speculation has to earn its
+    /// keep on the measured speed.
+    pub drafter: bool,
 }
 
 impl SongRequest {
@@ -217,6 +237,7 @@ impl SongRequest {
             streaming: true,
             plan_sampling: StageSampling::plan(),
             music_sampling: StageSampling::music(),
+            drafter: false,
         }
     }
 }
@@ -319,7 +340,12 @@ impl<'a> AceMusicPipeline<'a> {
     }
 
     /// The language model's two stages: the plan and the music tokens.
-    fn run_language_model(
+    /// Run the language model's three stages: the plan, the ABC score and
+    /// the music tokens.
+    ///
+    /// The plan comes back as its text and the music stage's tokens as
+    /// their ids.
+    pub fn run_language_model(
         &mut self,
         request: &SongRequest,
         tokenizer: &dyn Tokenizer,
@@ -357,6 +383,7 @@ impl<'a> AceMusicPipeline<'a> {
                 1024,
                 &request.plan_sampling,
                 retry_seed(request.seed, attempt),
+                None,
             )?;
             let text = tokenizer.decode(&ids, true);
             if text.contains("</think>") && parse_plan(&text).is_ok() {
@@ -400,6 +427,15 @@ use_abc: false",
         let music_prompt = stages::music_prompt_without_score(&chat, &plan_body);
         let music_ids = encode(tokenizer, &music_prompt)?;
         let budget = (duration * MUSIC_TOKEN_RATE as f64).floor() as usize;
+        // The DSpark draft. It is prepared once and used by the music
+        // stage only: the plan and the ABC score write text, and the
+        // reduced draft proposes control and music ids only.
+        let drafter = if request.drafter {
+            let visits = self.lm.config().plan.len();
+            Some(Drafter::new(Arc::clone(&self.source), visits)?)
+        } else {
+            None
+        };
         let music = run_stage(
             &mut self.lm,
             pool,
@@ -410,6 +446,7 @@ use_abc: false",
             budget,
             &request.music_sampling,
             request.seed,
+            drafter.as_ref(),
         )?;
         // The upstream's `raw_music_tokens_from_ids`: only the ids inside
         // the music block are codes; the stop ids end the stage.
@@ -687,6 +724,11 @@ use_abc: false",
 }
 
 /// Run one stage of the language model and return the ids it wrote.
+///
+/// `drafter` is the DSpark sidecar, and it is only used by the music
+/// stage: the plan and the ABC score write text, and the reduced draft
+/// proposes control and music ids only, so every proposal would be
+/// rejected there.
 fn run_stage(
     model: &mut AceMusicModel<'_>,
     pool: &Arc<ComputePool>,
@@ -697,6 +739,7 @@ fn run_stage(
     max_new: usize,
     sampling: &StageSampling,
     seed: u64,
+    drafter: Option<&Drafter>,
 ) -> Result<Vec<u32>, String> {
     let vocabulary = model.config().vocabulary();
     let mut session = HybridSession::new_with_compute(
@@ -707,7 +750,6 @@ fn run_stage(
         ComputePolicy::legacy(),
     )?;
     let (positions, _) = build_qwen35_positions(prompt_ids, None, &[])?;
-    let mut logits = session.step_with_tokens(prompt_ids, &positions)?;
     let mut sampler = LlamaSampler::new(sampling.top_k, sampling.top_p);
     // The seed is the history's first entry, so a retry with another seed
     // draws another sequence -- the upstream's `contract.cot_retry_seed`.
@@ -716,11 +758,51 @@ fn run_stage(
     let mut history: Vec<u32> = Vec::new();
     let mut written: Vec<u32> = Vec::new();
     let mut position = prompt_ids.len();
-    for _ in 0..max_new {
-        let mut row = logits.clone();
-        mask_stage(&mut row, stage, stops, &vocabulary);
-        apply_window_penalty(&mut row, &history, sampling.window, sampling.penalty);
-        let id = sampler.sample(&mut row, sampling.temperature, 1.0);
+
+    // The DSpark draft. The capture holds the draft's taps: the loop's
+    // logical visits.
+    let mut draft = match drafter {
+        Some(drafter) if stage == Stage::Music => {
+            session.dspark_set_capture(drafter.taps())?;
+            let embedding = drafter.embedding()?;
+            Some(drafter.session(embedding, pool.n_threads(), capacity, DRAFT_ROWS)?)
+        }
+        _ => None,
+    };
+
+    // The prompt is the draft's context: its block attends over the
+    // committed positions.  The prefill runs in chunks the draft's
+    // scratch holds, because the capture's rows and the draft's own rows
+    // have to line up.
+    let mut logits = Vec::new();
+    match draft.as_mut() {
+        Some(draft) => {
+            for (index, chunk) in prompt_ids.chunks(DRAFT_ROWS).enumerate() {
+                let start = index * DRAFT_ROWS;
+                let end = start + chunk.len();
+                let chunk_positions = positions[start..end].to_vec();
+                logits = session.step_with_tokens(chunk, &chunk_positions)?;
+                let flat: Vec<usize> = chunk_positions.iter().map(|position| position[0]).collect();
+                session.dspark_inject(draft, chunk.len(), &flat)?;
+            }
+        }
+        None => {
+            logits = session.step_with_tokens(prompt_ids, &positions)?;
+        }
+    }
+
+    // The anchor the previous round sampled, if there was one.
+    let mut pending: Option<u32> = None;
+    while written.len() < max_new {
+        let id = match pending.take() {
+            Some(id) => id,
+            None => {
+                let mut row = logits.clone();
+                mask_stage(&mut row, stage, stops, &vocabulary);
+                apply_window_penalty(&mut row, &history, sampling.window, sampling.penalty);
+                sampler.sample(&mut row, sampling.temperature, 1.0)
+            }
+        };
         // The upstream appends the token before it checks the stop, so the
         // plan's closing marker is part of the plan it wrote.
         written.push(id);
@@ -731,8 +813,56 @@ fn run_stage(
         if std::env::var_os("RMI_ACE_STAGE_TRACE").is_some() {
             eprintln!("[ace-music] stage {stage:?} wrote {id}");
         }
-        logits = session.step_with_tokens(&[id], &[[position, position, position, 0]])?;
-        position += 1;
+        let Some(draft) = draft.as_mut() else {
+            logits = session.step_with_tokens(&[id], &[[position, position, position, 0]])?;
+            position += 1;
+            continue;
+        };
+
+        // The speculative round: the draft proposes the tokens after the
+        // anchor and the target verifies them in one forward pass.
+        let step = {
+            // The round sees the history the accepted drafts build up: the
+            // window penalty looks at the tokens the stage has written.
+            let mut round_history = history.clone();
+            let mut accept = |row: &mut Vec<f32>, proposal: Option<u32>, _: Option<&[f32]>| {
+                mask_stage(row, stage, stops, &vocabulary);
+                apply_window_penalty(row, &round_history, sampling.window, sampling.penalty);
+                let token = sampler.sample(row, sampling.temperature, 1.0);
+                let accepted = proposal == Some(token);
+                if accepted {
+                    round_history.push(token);
+                }
+                speculative::Decision { token, accepted }
+            };
+            speculative::speculative_step(
+                &mut session,
+                draft,
+                id,
+                position,
+                DRAFT_TOKENS,
+                pool,
+                &mut accept,
+            )?
+        };
+        // The accepted drafts are the target's own tokens.
+        let mut stop = false;
+        for &token in &step.tokens[1..] {
+            written.push(token);
+            history.push(token);
+            if std::env::var_os("RMI_ACE_STAGE_TRACE").is_some() {
+                eprintln!("[ace-music] stage {stage:?} wrote {token} (drafted)");
+            }
+            if stops.contains(&token) {
+                stop = true;
+                break;
+            }
+        }
+        position += step.tokens.len();
+        if stop {
+            break;
+        }
+        pending = Some(step.next);
     }
     Ok(written)
 }

@@ -692,7 +692,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// to say what it would have produced at each drafted position. The
     /// rows are the target's normalized hidden states of the last chunk, so
     /// this only works after a forward that kept them.
-    fn logits_row(&mut self, row: usize) -> Result<Vec<f32>, String> {
+    pub(crate) fn logits_row(&mut self, row: usize) -> Result<Vec<f32>, String> {
         let trunk = self.model.trunk();
         let n_embd = trunk.config.n_embd;
         let vocab = trunk.config.vocab_size;
@@ -982,7 +982,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// The state is tens of megabytes, so the backup keeps its buffers
     /// between rounds and only the contents are copied. It is flat (the
     /// layers back to back) because that is the layout the device keeps.
-    fn save_mtp_state(&mut self) {
+    pub(crate) fn save_mtp_state(&mut self) {
         let conv_len: usize = self.scratch.conv_states.iter().map(Vec::len).sum();
         let ssm_len: usize = self.scratch.ssm_states.iter().map(Vec::len).sum();
         let backup = self
@@ -1005,7 +1005,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     }
 
     /// Put the recurrent state back after a rejected draft.
-    fn restore_mtp_state(&mut self) {
+    pub(crate) fn restore_mtp_state(&mut self) {
         let Some((conv, ssm)) = self.mtp_state_backup.as_ref() else {
             return;
         };
@@ -1224,6 +1224,35 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 
     pub(crate) fn processed_tokens(&self) -> usize {
         self.processed_tokens
+    }
+
+    /// Put the token counter back.
+    ///
+    /// A speculative verification that a rejected draft rolls back runs
+    /// the target's forward again over the accepted rows, and the counter
+    /// has to start from where the round started for the replay to land on
+    /// the same place.
+    pub(crate) fn set_processed_tokens(&mut self, processed: usize) {
+        self.processed_tokens = processed;
+    }
+
+    /// Whether the next forward projects the logits of every row.
+    ///
+    /// A speculative verification needs the target's answer at every
+    /// drafted position, and the vocabulary matrix is read once for the
+    /// whole batch instead of once per row.
+    pub(crate) fn set_collect_all_logits(&mut self, collect: bool) {
+        self.scratch.collect_all_logits = collect;
+    }
+
+    /// Drop the KV entries of the positions in `from..to`.
+    ///
+    /// A rejected draft left its rows behind; the truncation is what makes
+    /// the next forward read the cache as if the draft had never run.
+    pub(crate) fn truncate_kv(&mut self, from: usize, to: usize) {
+        let cfg = &self.model.trunk().config;
+        let k_dim = cfg.n_embd_head() * cfg.n_head_kv;
+        super::scratch::kv_cache_truncate(&mut self.kv_cache, cfg.n_layer_impl(), k_dim, from, to);
     }
 
     /// Clear KV cache and scratch state. Use this between unrelated requests
@@ -1736,7 +1765,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// `layers` are the sidecar's `dflash.target_layers`, in its order: the
     /// draft's encoder fuses the states in exactly that order, so a layer's
     /// capture slot is its index in the list.
-    fn dspark_set_capture(&mut self, layers: &[usize]) -> Result<(), String> {
+    pub(crate) fn dspark_set_capture(&mut self, layers: &[usize]) -> Result<(), String> {
         let (n_layer, n_embd) = {
             let cfg = &self.model.trunk().config;
             (cfg.n_layer_impl(), cfg.n_embd)
@@ -1767,7 +1796,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// does: a rejected row's entry is overwritten by the next draft block,
     /// which starts at the corrected position and spans the whole rejected
     /// range.
-    fn dspark_inject(
+    pub(crate) fn dspark_inject(
         &mut self,
         dflash: &mut DflashSession<'_, '_>,
         rows: usize,
