@@ -223,8 +223,8 @@ RMI_ACE_PIPELINE_STREAMING=1 \
 The upstream's DiT and its decoder are separate workers, so the engine has
 the same split (`denoise_streaming` does both, `denoise_streaming_latents`
 does the DiT half). The latents are what the streaming recipe decides, and
-the decoder's convolution is a scalar loop — a long song's *audio* takes
-hours on the CPU while its *latents* take seconds:
+they are cheap next to the audio: the decoder's eight frames take 5.7 s on
+four threads (181 s before the plane-wise kernels):
 
 ```bash
 RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_PIPELINE_INPUT=tools/oracle/ace_music/song_case_stream.json \
@@ -245,6 +245,48 @@ python tools/oracle/ace_music/reference_conditions.py \
 RMI_ACE_CONDITION_CASES=tools/oracle/ace_music/condition_cases.json \
 RMI_ACE_CONDITION_DUMP=/tmp/conditions.bin \
   cargo test --profile release-fast --lib ace_music::conditions_tests -- --ignored --nocapture
+```
+
+## The language rule
+
+The upstream's `acemusic/lm/conditions.py` decides the DiT's language line
+with three rules: an instrumental is `zxx`; otherwise the plan's first
+language code wins; otherwise the lyrics' own language is classified by
+`py3langid`, restricted to the upstream's `TRAINING_LANGUAGES`.
+
+[reference_language.py](reference_language.py) transcribes that rule
+**including** the `py3langid` fallback (the real package, `py3langid==0.4.0`)
+and writes what every case of [language_cases.json](language_cases.json)
+produces — a language code, or the exception the upstream's own rule raises:
+
+```bash
+python tools/oracle/ace_music/reference_language.py \
+  --cases tools/oracle/ace_music/language_cases.json --dump /tmp/languages.txt
+
+RMI_ACE_LANGUAGE_CASES=tools/oracle/ace_music/language_cases.json \
+RMI_ACE_LANGUAGE_DUMP=/tmp/languages.txt \
+  cargo test --profile release-fast --lib ace_music::language_tests -- --ignored --nocapture
+```
+
+**The third rule raises in the pinned release.** `py3langid`'s model has no
+`nb` class (it has `no` and `nn`), and `set_languages` refuses a code the
+model does not know:
+
+```text
+ValueError: Unknown language code(s): {'nb'}
+```
+
+So a song whose plan carries no language fails on the upstream too, with an
+unhandled `ValueError` instead of a language. The engine refuses the same
+way and says why: the language has to be given explicitly (`--language` on
+the CLI, `"vocal_language"` in the HTTP request). The engine does **not**
+guess a language the upstream would not have produced.
+
+`py3langid` is a dependency of the reference only; it lives in the
+repository's `models/.venv`:
+
+```bash
+models/.venv/Scripts/python.exe -m pip install py3langid==0.4.0
 ```
 
 ## The streaming timeline

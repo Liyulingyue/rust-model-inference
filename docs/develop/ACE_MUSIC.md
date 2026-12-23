@@ -552,6 +552,37 @@ decoder section) make the CPU path 31× faster, so a song no longer takes
 **minutes**: the eight-frame decode is 5.7 s on four threads, against 181 s
 before the phases.
 
+#### The language line
+
+The plan's language becomes the DiT's language line, and the upstream's rule
+has three steps: an instrumental (a lyric with no words outside its
+`[section]` tags) is `zxx`; otherwise the plan's first language code wins;
+otherwise the lyrics' own language is classified by `py3langid`.
+
+**The third step cannot run in the pinned release.** `py3langid==0.4.0`'s
+model has no `nb` class (it has `no` and `nn`), and `set_languages` refuses
+a code the model does not know, so the upstream raises
+
+```text
+ValueError: Unknown language code(s): {'nb'}
+```
+
+before it classifies anything. A song whose plan carries no language
+therefore fails on the upstream too — with an unhandled `ValueError` rather
+than a language. The engine refuses the same way and says why, instead of
+guessing a language the upstream would not have produced: give it with
+`--language` (the CLI) or `"vocal_language"` (the HTTP request). The gate
+is case by case against the upstream's own rule, with the real `py3langid`
+in the reference (`tools/oracle/ace_music/reference_language.py`), and the
+three cases where the upstream raises are cases where the engine refuses
+too.
+
+Running the rule *the upstream meant* (with `nb` dropped) is possible
+without Python — the classifier's n-gram features and its tables are
+portable, and the port was measured and validated against the reference —
+but it is **more than the upstream does**, so it is written down in the
+validation ledger rather than shipped.
+
 ## Change boundary
 
 The intended blast radius, smallest first:

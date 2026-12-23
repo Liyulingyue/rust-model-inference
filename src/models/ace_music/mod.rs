@@ -343,3 +343,7 @@ mod tests;
 #[cfg(test)]
 #[path = "dit_tests.rs"]
 mod dit_tests;
+
+#[cfg(test)]
+#[path = "language_tests.rs"]
+mod language_tests;

@@ -82,10 +82,14 @@ pub fn meta_text(value: Option<&str>) -> String {
 /// 2. otherwise the plan's first language code wins;
 /// 3. otherwise the lyrics' own language is classified by `py3langid`.
 ///
-/// The third step is the one the engine cannot do: `py3langid` is a Python
-/// package with a pickled n-gram model, and the engine has no interpreter.
-/// It reports the gap instead of guessing a language, so the caller can give
-/// the language explicitly.
+/// The third step is the one the engine cannot do, and so is the upstream's:
+/// `py3langid`'s model has no `nb` class (it has `no` and `nn`), and
+/// `set_languages` refuses a code the model does not know, so the upstream
+/// raises `ValueError: Unknown language code(s): {'nb'}` before it
+/// classifies anything (`tools/oracle/ace_music/reference_language.py`
+/// reproduces it).  A song whose plan carries no language therefore fails
+/// on both sides.  The engine says so instead of guessing a language, so the
+/// caller can give the language explicitly.
 pub fn dit_language(planned: Option<&str>, lyrics: &str) -> Result<String, String> {
     let words = strip_section_tags(lyrics);
     if words.trim().is_empty() {
@@ -102,8 +106,9 @@ pub fn dit_language(planned: Option<&str>, lyrics: &str) -> Result<String, Strin
     }
     Err(
         "the plan has no language and the lyric carries words: the upstream classifies \
-         the lyric with py3langid, which the engine does not ship -- give the language \
-         explicitly"
+         the lyric with py3langid, and that classification raises in the pinned release \
+         (py3langid's model has no 'nb' class, so the upstream's own song fails here \
+         too) -- give the language explicitly"
             .to_string(),
     )
 }
@@ -280,6 +285,9 @@ mod tests {
         for planned in ["unknown", "und", "zxx", "None", "none", "null", "N/A", ""] {
             let error = dit_language(Some(planned), "hello world").unwrap_err();
             assert!(error.contains("py3langid"), "{error}");
+            // The upstream's own classification raises there, so the engine
+            // refuses the same way.
+            assert!(error.contains("'nb'"), "{error}");
         }
     }
 

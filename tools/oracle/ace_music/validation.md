@@ -786,6 +786,66 @@ convolution would need a new shader, and the shader gate needs the
 **reproducible toolchain** (CI rebuilds every SPIR-V byte for byte with
 glslang 15.1.0), so it stays deferred.
 
+## Phase 8 — the language rule
+
+The upstream's `acemusic/lm/conditions.py` decides the DiT's language line
+with three rules: an instrumental is `zxx`; otherwise the plan's first
+language code wins; otherwise the lyrics' own language is classified by
+`py3langid`, restricted to the upstream's `TRAINING_LANGUAGES`.
+
+The third rule is the one the engine cannot do — and it turns out the
+**upstream cannot do it either**. `py3langid==0.4.0`'s model has no `nb`
+class (it has `no` and `nn`), and `set_languages` refuses a code the model
+does not know:
+
+```text
+ValueError: Unknown language code(s): {'nb'}
+```
+
+So a song whose plan carries no language fails on the upstream too, with an
+unhandled `ValueError` instead of a language. The engine refuses the same
+way and says why, instead of guessing a language the upstream would not
+have produced.
+
+`tools/oracle/ace_music/reference_language.py` transcribes the upstream's
+rule **with** the real `py3langid` (the package lives in the repository's
+`models/.venv`), and the engine's gate compares the two case by case:
+
+| 门 | 结果 |
+| --- | --- |
+| 上游的规则逐条跑出来 | ✅ `reference_language.py`：8 个用例，3 个 `zxx`、2 个计划里的语言、3 个上游自己抛 `ValueError` |
+| 引擎与上游逐条相同 | ✅ `the_language_rule_matches_the_reference`：8/8（含上游抛错的三条，引擎同样拒绝） |
+| 引擎不猜语言 | ✅ 计划没有语言且歌词有词时，引擎明确报错并让调用方给出语言（CLI 的 `--language`、HTTP 的 `vocal_language`） |
+
+复现：
+
+```sh
+models/.venv/Scripts/python.exe -m pip install py3langid==0.4.0
+
+models/.venv/Scripts/python.exe tools/oracle/ace_music/reference_language.py \
+  --cases tools/oracle/ace_music/language_cases.json --dump /tmp/languages.txt
+
+RMI_ACE_LANGUAGE_CASES=tools/oracle/ace_music/language_cases.json \
+RMI_ACE_LANGUAGE_DUMP=/tmp/languages.txt \
+  cargo test --profile release-fast --lib ace_music::language_tests -- --ignored --nocapture
+```
+
+**如果以后要跑上游「本来想要」的那条规则**（把 `nb` 去掉，模型里的 `no` 与
+`nn` 顶上），配方已经量过、也验过：
+
+* py3langid 的特征是**字节 n-gram**（长度 2–6），模型的 DFA 把它压成一张
+  9.8 M 项的转移表（39 MB）。**DFA 不用带**：它的行为等价于「每个位置取
+  **最长**的、在特征词表里的后缀」——在上游自己的 160 条歌词上**逐个特征
+  的计数完全相同**，在 3000 条随机字节串上也完全相同；
+* 特征词表是 101 381 条字符串（合计约 400 KB），朴素贝叶斯的表是
+  100 053 × 49 个 float16（约 10 MB）；
+* 算术照抄：`log1p(count) · ptc + pc`，再取 argmax（softmax 只影响置信度，
+  上游只取语言码）。
+
+也就是说这条规则**可以**不依赖 Python 跑，只是那 10 MB 的表得进包（GGUF
+的张量），而这已经不是「与上游对齐」，是**比上游多走一步**——所以先记在
+这里，不擅自做。
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -808,6 +868,7 @@ run says so — "implemented" is not "verified".
 | the decoder's device path | ✅ the 3×3 convolutions run on the device: 181 s → 134 s, and **2.68 × 10⁻⁶** against the upstream (closer than the CPU's 2.75 × 10⁻⁶) | ✅ the same | phase 7a |
 | the decoder's plane-wise forms | ✅ the 3×3 convolution and the transposed convolution are **bit-identical** to the shared kernels and 42–114× faster: the eight-frame decode 181 s → **5.7 s**, and the waveform is unchanged at **2.75 × 10⁻⁶** | ✅ the same (the decoder is F32 in every mode) | phase 7b, 7c |
 | the decoder's transposed convolution on the device | ⬜ not on the device: the CPU's phase form is fast enough, and a new shader needs the reproducible glslang 15.1.0 toolchain | ⬜ | phase 7d (deferred) |
+| the language rule | ✅ the engine's rule is the upstream's, case by case: 8/8, including the three cases where the upstream's own `py3langid` fallback raises (`Unknown language code(s): {'nb'}`) — the engine refuses there too, and says why | ✅ the same | phase 8 |
 
 ### The decoder (2026-12-22)
 
