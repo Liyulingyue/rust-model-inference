@@ -2155,7 +2155,7 @@ pub(super) fn batched_linear_frames_t_packed_add(
         .zip(residual.par_chunks(band_width))
         .enumerate()
         .for_each_init(
-            || (Vec::new(), Vec::new(), Vec::new()),
+            || (Vec::<f32>::new(), Vec::<f32>::new(), Vec::<f32>::new()),
             |(transposed, time_major, projected), (band, (dst, residual))| {
                 let wt_band = wt;
                 let wt_packed_band = wt_packed;

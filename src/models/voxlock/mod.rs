@@ -161,19 +161,24 @@ pub fn load(path: &Path, compute: ComputePolicy) -> Result<Model, String> {
 }
 
 fn finish(weights: Weights, precision: Precision, compute: ComputePolicy) -> Result<Model, String> {
-    let mut gpu = None;
     #[cfg(feature = "vulkan")]
-    if compute != ComputePolicy::Cpu {
-        match gpu::GpuRuntime::new(&weights) {
-            Ok(runtime) => gpu = Some(Arc::new(std::sync::Mutex::new(runtime))),
-            Err(error) if compute == ComputePolicy::Vulkan => {
-                return Err(format!("VoxLock Vulkan runtime: {error}"));
+    let gpu = {
+        let mut gpu = None;
+        if compute != ComputePolicy::Cpu {
+            match gpu::GpuRuntime::new(&weights) {
+                Ok(runtime) => gpu = Some(Arc::new(std::sync::Mutex::new(runtime))),
+                Err(error) if compute == ComputePolicy::Vulkan => {
+                    return Err(format!("VoxLock Vulkan runtime: {error}"));
+                }
+                Err(error) => eprintln!(
+                    "compute requested=Auto backend=Cpu reason=voxlock_gpu_init_failed: {error}"
+                ),
             }
-            Err(error) => eprintln!(
-                "compute requested=Auto backend=Cpu reason=voxlock_gpu_init_failed: {error}"
-            ),
         }
-    }
+        gpu
+    };
+    #[cfg(not(feature = "vulkan"))]
+    let gpu: Option<Arc<std::sync::Mutex<GpuRuntime>>> = None;
     #[cfg(not(feature = "vulkan"))]
     if compute == ComputePolicy::Vulkan {
         return Err("VoxLock requires a build with --features vulkan".into());
