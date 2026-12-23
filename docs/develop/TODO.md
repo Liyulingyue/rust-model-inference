@@ -140,14 +140,24 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       routed 输出上逐位相同；金标准门禁 **8/8**（改前 7/8）。
       **试过并否掉的**：transposed Q8_0 布局（down 16.4 → 30.7 µs，慢 1.9×）与 flat
       布局（dense 投影上快 2.7×，但归约顺序不同 → 末位不同）。
-      **还差在哪**：设备的两个投影是**占用率**受限，不是带宽受限——gate_up 2.1 MB /
-      26.0 µs = 81 GB/s（16 个 workgroup），down 1.05 MB / 16.4 µs = 64 GB/s（32 个
-      workgroup），而 DRAM 上限约 250 GB/s、路由专家的 down 能跑到 ~215 GB/s。
-      要再快，得让一个 workgroup 覆盖更少的行（换更多 workgroup），而归约顺序不能动。
+      **还差在哪**：设备的两个投影是**并行度**受限，不是带宽受限——gate_up 2.1 MB /
+      26.0 µs = 81 GB/s（16 个 warp），down 1.05 MB / 16.4 µs = 64 GB/s（64 个 warp），
+      而 DRAM 上限约 250 GB/s、路由专家的 down 能跑到 ~215 GB/s。**一个 lane 一行**，
+      所以并行度 = 输出行数 / 32，每个 warp 串行走完一行的 block，每一步都在等 DRAM
+      → 时间 = 步数 × 延迟。**再拆 workgroup 没有用**（warp 数由行数定死）。
+      要真快只能像 flat / tiled kernel 那样把**归约轴拆给 lane**（再按树相加）——
+      但那**改归约顺序** → 末位不同 → 回到那个坑。
+      **一条可以试的路**：设备会让没有依赖的 dispatch **部分重叠**（把共享专家的 gate_up
+      再录一遍、deferred、中间无 barrier，两次的 wall 是 26.0 + 16.4 µs 而不是 26.0 × 2，
+      合起来 99 GB/s 比单个的 81 GB/s 高）。路由专家的 gate_up 已经是带宽受限的
+      （121.7 µs / 25 MB = 215 GB/s），共享专家的 2.1 MB 若能藏进它的时间窗，每层省
+      ~20 µs ≈ 0.8 ms/token ≈ **+1.7%**。要动的是 **barrier 的位置**：路由专家的
+      gate_up 与共享专家的 gate_up 之间不能有 barrier，之后再补一个（`record_moe` 要
+      能把 gate_up 与后面的 silu/down/reduce 分开录，flat gemv 的 `deferred` 已经有）。
       **还开着**：① **x86 上核对 host 的 AVX2 Q8_0 kernel 的尾部行归约**（不足 4 行
       一组的走单个累加器，与设备的 mode-8 不同；本模型的 512/2048 行都能被 4 整除，
       尾部不出现，但没有在 x86 上验过）→ 核对后把 `RMI_QWEN4_VULKAN_SHARED` 默认
-      打开；② 设备侧的占用率（上面那段）。
+      打开；② 上面那条并发。
       **验收**：`RMI_QWEN4_VULKAN_SHARED=1` 的 decode 不慢于默认路径 —— **已达**
       （+0.6% ~ +0.9%）；默认打开还差 x86 的核对。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md#判决实验2026-12-22共享专家上设备--scale-留在-host路径从慢-20-变成快-0609)。
