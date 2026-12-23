@@ -407,7 +407,72 @@ Every cell is a real run against the converted package, not a plan.
 | Q8_0, the pipeline | CPU | ✅ the same latents (1.4 × 10⁻⁴) and the same waveform (1.0 × 10⁻⁴) as BF16 — the DiT and the decoder are not quantized | — |
 | BF16 | auto (Vulkan present) | ✅ the device is found and the stage runs on the CPU with the same output | — |
 | BF16 | strict Vulkan | ✅ refused with a clear message (`This hybrid model does not support full-model Vulkan`); no silent fallback | — |
-| Q4_K_M | — | ⬜ **not run**: the upstream's own quality validation is a 64-step run, and the model has no device path to compare against | ⬜ |
+| Q4_K_M | — | ⬜ **not run**, and the recipe is written down: see [the Q4_K_M quality validation](#the-q4_k_m-quality-validation) below | ⬜ |
+
+### The Q4_K_M quality validation
+
+The Q4_K_M cell is empty on purpose, and this is what it would take to fill
+it. The recipe is here so the claim can be checked later without re-deriving
+it; **nothing in it was run**.
+
+**What the upstream's own quality run is.** The upstream's quality tables
+([`docs/RESULTS.md`](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/RESULTS.md))
+come from the **WildSongBench** and **ACE Song Bench** benchmarks with the
+*public* scorers (SongBench, SongEval, MuLan, AllMusicCaps, Q3O, AudioBox
+Aesthetics' PQ, and the phoneme error rate): 192 WildSongBench prompts × 2
+songs (the lower-PER one is scored) plus the upstream's own 200 ASB
+prompts. That is an **external quality benchmark**, not a parity gate — the
+engine cannot claim parity with it, and the numbers are only comparable
+against the upstream's own run of the same prompts and seeds.
+
+The upstream's **recipes** are the second thing worth writing down, because
+the earlier version of this document claimed a "64-step" quality run and
+that was wrong — the upstream has no such recipe:
+
+| the upstream's sampler alias | steps | model evaluations |
+| --- | --- | --- |
+| `midpoint` (the default) | 16 | 32 |
+| `euler` | 16 | 16 |
+| `euler16` | 16 | 16 |
+| `ab3` | 15 | 16 |
+| `euler50` | 50 | 50 |
+
+(`acemusic/solver.py`: `evaluations()` counts the forwards — a midpoint
+interval uses two. The DiT config's `sampler.num_steps` is 50, which is what
+`euler50` runs.) The engine's own default is the upstream's default:
+`midpoint` with 16 steps, 32 evaluations ✓.
+
+**The three gaps the Q4_K_M cell has to close, in order.**
+
+1. **The converter cannot emit the mixed Q4_K_M.** `--quant q4_k` writes the
+   *plain* Q4_K (`GGML_Q4K`); Q4_K_M is the *mixed* type (a per-row choice
+   among Q4_K, Q6_K and Q8_0 for the attention and feed-forward weights),
+   which the shared quantizer (`tools/converter/utils/quantize_gguf.py`)
+   does not do for this model. Until it does, the package does not exist.
+2. **The engine's own gates have to be run on that package**: the LM stage's
+   prompt tokens (43 ids) and the 16 greedy tokens against the reference,
+   the pipeline's latents (≤ 1.4 × 10⁻⁴) and waveform (≤ 1 × 10⁻⁴), and
+   the streaming recipe's latents (≤ 4.5 × 10⁻⁵). The DiT and the decoder
+   are F32/BF16 in every mode, so only the LM and the drafter move.
+3. **The quality comparison itself**: the same prompts and seeds as the
+   upstream's run (WildSongBench: seeds `831001 + i` and `831019 + i`;
+   ASB: the upstream's 200 prompts, one song each), rendered with the
+   upstream's recipe, then scored with the public scorers. The comparison is
+   a **mean over the set**, not a per-song gate — the upstream says the same
+   seed gives a different song on different runtimes, and that the SongBench
+   mean has a standard deviation of about 0.03 over prompt resamples.
+
+**What the cell would say when it is filled**: the parity gates from (2)
+are hard gates; the quality number from (3) is a comparison against the
+upstream's published mean, and a difference of the order of 0.03 on the
+SongBench mean is *level* (the upstream's own resampling noise), not a
+regression.
+
+**Why it is not done here**: the quality benchmark needs the public scorers
+(`audiobox-aesthetics`, MuLan, Q3O, the phonemizer) and the upstream's own
+run to compare against, and the converter's mixed Q4_K_M is a separate piece
+of work. The claim in the coverage matrix stays empty until all three are
+run — "implemented" is not "verified".
 
 The prompt is part of the contract, so the entry points are measured on the
 **token ids**, not on the output text: both the CLI and the HTTP entry render

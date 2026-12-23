@@ -798,7 +798,7 @@ run says so — "implemented" is not "verified".
 | CLI (auto) | ✅ the device is found, the stage runs on the CPU | — | no device path for the loop |
 | CLI (strict Vulkan) | ✅ refused with a clear message | — | no silent fallback |
 | JEV | ⬜ not applicable | ⬜ | the upstream's protocol is generative; it defines no choice/score semantics and none is claimed |
-| Q4_K_M | ⬜ not run | ⬜ | the upstream's quality validation is a 64-step run, and the stage has no device path to compare against |
+| Q4_K_M | ⬜ not run | ⬜ | the recipe is written down in `docs/develop/ACE_MUSIC.md` (the upstream's quality run is the WildSongBench/ASB benchmark with the public scorers; its own recipes are 16/15/50 steps, **not** a 64-step run — the earlier claim in this file was wrong) |
 | the DiT and the decoder | ✅ the towers, the flow model and the decoder all match the upstream | ✅ the same (the DiT is BF16 and the decoder F32 in every mode) | phase 2 and phase 3 |
 | the pipeline | ✅ the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 4 |
 | the streaming recipe | ✅ the waveform to 5.9 × 10⁻⁵ and the latents to 4.5 × 10⁻⁵ (one window); the two-window case's latents to 8.0 × 10⁻⁵ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 5 |
