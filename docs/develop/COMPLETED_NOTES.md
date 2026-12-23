@@ -4648,9 +4648,11 @@ vulkan 档两者持平（墙钟的大半在 CPU 侧的 VAE）。**CPU 路径 bef
 **六对 MP4 的 SHA-256 改前改后全部逐位相同** ⇒ 三处改动都不动数字。**严格档现在比 CPU 档
 快 7.6 倍**（4 步：8.75 s vs 66.41 s；改前是 0.90 倍，即比 CPU 还慢）。
 
-**门禁**：44 个 Vulkan 测试（**串行**，改前/改后）**失败集合完全一致**（第一遍「改前」被
-OOM SIGKILL 杀掉 ⇒ 机器空了以后重跑了一遍才作数）；卷积相关单测 69 passed / 7 ignored；
-`cargo fmt --check` 通过；报告自检 `tools/oracle/wan21/test_reports.py` 通过。
+**门禁**：**全量 lib 测试**（2 515 passed / 19 个既有失败）+ 44 个 Vulkan 测试（**串行**）
+在 **main 与本分支之间**跑了两遍 ⇒ **失败集合逐项一致**（那 19 个是既有的失败，两边相同）；
+卷积相关单测 69 passed / 7 ignored；`cargo fmt --check`、`scripts/todo_audit.py --check`、
+报告自检 `tools/oracle/wan21/test_reports.py` 都通过。（第一遍「改前」被 OOM SIGKILL 杀掉 ⇒
+机器空了以后重跑了一遍才作数。）
 
 **承诺的范围（要说清楚）**：核对原本的承诺是 #290 的 Iris PR 写的「**a wrong result cannot
 reach the rollout**」（每次调用都核对）⇒ 现在是「**每种卷积都被核对过一次**」：设备若在某个
