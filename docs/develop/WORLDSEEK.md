@@ -59,14 +59,24 @@ python3 tools/oracle/worldseek/compare_embedding.py \
   --cli target/release-fast/rust-model-inference --threads 8
 ```
 
-2026-12-22（Apple M4 / CPU / 8 线程）结果见
+2026-12-23（Apple M4 / CPU / 8 线程，优化后构建）结果见
 [`tools/oracle/worldseek/validation.md`](../../tools/oracle/worldseek/validation.md)：
 
 | Case | cosine | max-abs |
 |---|---|---|
-| 文本 ×4（含中文） | 0.99938–0.99961 | ≤0.0047 |
-| 图像（768×512 → 768×528，176 soft tokens） | 0.999895 | 0.00152 |
-| 图+文 | 0.999718 | 0.00311 |
+| 文本 ×4（含中文，oracle 为 pin `4fbc76dec`） | 0.99943–0.99959 | ≤0.0046 |
+| 图像（768×512 → 768×528，176 soft tokens） | 0.999788 | 0.002839 |
+| 图+文 | 0.999651 | 0.003547 |
+
+图像/图+文的 oracle 是 llama.cpp master `a1798caa4`（trunk `3d945ca`）；
+旧 pin `4fbc76dec` 的 gemma4v 图像路径与 master 自身相差 cosine 0.9888，不能作为图像 oracle。
+CPU 与 Vulkan 均通过 cosine ≥0.999 契约（Vulkan vs master oracle：文本 0.999501、
+图像 0.999730、图+文 0.999583）。
+
+Q3_K 的 aarch64 dotprod 快路径按 llama.cpp ARM 内核的 16 元素 span 整数分组计算，
+与 scalar 顺序只差浮点尾部（≤1 ULP）；AVX2 与 Vulkan shader 保持 scalar 顺序。
+因此 Q3_K 的 CPU 快路径与 GPU 不再声称逐位一致，按上述有损契约验收；其余 K-quant
+（Q2_K/Q4_K/Q5_K/Q6_K）的 GPU↔CPU 逐位 parity 测试仍通过。
 
 契约测试 `tests/worldseek.rs`（8 项）：
 ```sh
@@ -74,21 +84,31 @@ RMI_WORLDSEEK=<text.gguf> RMI_WORLDSEEK_MMPROJ=<mmproj.gguf> \
   cargo test --profile release-fast --test worldseek
 ```
 
-## Vulkan / GPU 实测（2026-12-22）
+## 性能（2026-12-23，Apple M4 10 核 / 16GB）
 
-用 `--features vulkan` 构建，在 Apple M4 + MoltenVK 上实跑（真实设备，非软件 ICD），
-文本塔与视觉塔的 linear / attention 均走设备（`RMI_COMPUTE_TRACE=1` 下
-`compute scope=linear backend=Vulkan` 与 `compute scope=attention backend=Vulkan`）：
+`/v1/embeddings` 稳态中位（warmup + 5 次，含 HTTP；模型已加载，`release-fast`）。
+本仓库服务用 8 线程；原生 llama.cpp master `a1798caa4` 用 4 线程（P 核；8 线程在
+本机 P/E 核调度下波动极大，不作为对照）。
 
-| 输入 | CPU total | Vulkan total | 设备 cosine vs CPU | max-abs |
-|---|---|---|---|---|
-| 文本（15 tokens） | 0.76 s | 0.86 s | 0.99960 | 0.0037 |
-| 图像（768×512 → 176 soft tokens） | 12.5 s | 6.0 s | 0.99990 | 0.0014 |
+| 输入 | 我们 CPU | 我们 Vulkan（强制） | 我们 auto | llama.cpp CPU | llama.cpp Metal |
+|---|---:|---:|---:|---:|---:|
+| 文本（15 tokens） | 32.9 ms | 258.0 ms | 105.5 ms | 28.3 ms | 10.8 ms |
+| 图像（768×512 → 176 soft tokens） | 2652.8 ms | 2807.1 ms | 3102.6 ms | 518.7 ms | 411.4 ms |
+| 图+文 | 2726.8 ms | 2863.8 ms | 3.6–7.6 s（抖动） | 519.2 ms | 405.4 ms |
 
-文本短序列在设备上无收益（每 dispatch 固定成本、短输入不值得上设备）；图像/大输入
-才有明确加速（本机约 2×）。embedding 模式是**部分 offload**（
-`note=no complete device path for this mode`）：linear 投影与 attention 在设备上，
-最终 pooling / normalize 留在主机。运行需要 Vulkan 构建：
+优化前（同机 8 线程、旧构建）为文本 497 ms、图像 11863 ms、图+文 13088 ms：
+CPU 图像约 **4.5×** 加速，文本约 **15×** 加速，图+文约 **4.8×** 加速。优化后本机
+**CPU 已快于 Vulkan/auto**：
+
+- 大 batch 的量化投影（`rows >= 64`）与视觉大 batch attention 回退 CPU，避免 GPU
+  K-quant shader 逐 token 重读权重与逐层提交开销；
+- 短文本强制 `--compute vulkan` 仍要付每次 dispatch 的固定成本（~258 ms vs CPU 33 ms）。
+
+因此 Apple Silicon 上建议用默认 `--compute cpu`；GPU 的剩余差距主要是 K-quant
+shader 没有 tiled/cooperative 大批量内核（`RMI_GPU_KQUANT_TILED=1` 实测仍慢），
+以及原生 Metal 的融合 attention。embedding 模式仍是部分 offload
+（`note=no complete device path for this mode`），最终 pooling / normalize 留在主机。
+运行 Vulkan 需要：
 
 ```sh
 cargo build --profile release-fast --features vulkan
@@ -98,7 +118,7 @@ rust-model-inference --model <text.gguf> --mmproj <mmproj.gguf> \
 ```
 
 `--compute auto` 会在形状合适时自动上设备，`--compute vulkan` 强制；纯 CPU 构建用
-默认 `--compute cpu` 即可。设备路径与 CPU 输出在 L2 归一化向量上 cosine ≥0.9999
+默认 `--compute cpu` 即可。设备路径与 CPU 输出在 L2 归一化向量上 cosine ≥0.9995
 （有损量化 + 设备精度差异，不做逐位对齐）。
 
 ## 实现要点与边界
@@ -108,10 +128,20 @@ rust-model-inference --model <text.gguf> --mmproj <mmproj.gguf> \
   是 `blk.{i}.post_attention_norm.weight` / `post_ffw_norm.weight`（llama.cpp `llama-arch.cpp`
   583/603 行），不是 Google 单文件风格的 `attn_post_norm` / `ffn_post_norm`。
 - 视觉塔走 `clip` mmproj：F16 `v.patch_embd.weight`（conv 16×16×3×768）重排为 owned F32 linear、
-  F16 `v.position_embd.weight`；层投影（Q/K/V/out/gate/up/down）F16/F32/BF16 走零拷贝 kernel，
-  Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 **一次性 dequant 到 owned F32** 复用共享 SIMD `dot_f32` ——
-  仓库 K-quant 在 arm64 只有标量回退（~20× 慢），去量化后视觉塔从 ~38 s 降到 ~12 s（768×512）；
-  数值契约不变（dequant 精确 code×scale）。
+  F16 `v.position_embd.weight`；层投影（Q/K/V/out/gate/up/down）的 F16/F32/BF16 与
+  Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 **全部零拷贝借用**，量化权重走共享 K-quant 内核。
+- aarch64 新增 Q3_K NEON 内核：dotprod 快路径（llama.cpp ARM 同款按 16 元素 span
+  整数分组，Apple M4 自动选用）与无 dotprod 时的逐位一致 NEON 回退；Q4_K NEON 改为
+  向量累加器并简化 scale/min 解包。`Q3_KKernel` / `Q4_KKernel` 新增 `forward_batched`：
+  每个 token 只量化一次 Q8_K，权重行在 token 间复用；`ops::kernel::dot_batched_rows`
+  按 64 输出行 × 64 token 分块，降低激活矩阵重复读取。
+- CPU attention：文本塔 QK 与 V 加权改用共享 SIMD `dot_f32` / `attention_value_reduce`；
+  视觉塔把 Q/K/V 转成 head-major 连续内存，QK 一次算 4 个 query，V 加权走 NEON 64 维
+  寄存器累加；大 batch 视觉 attention（`rows >= 64`）自动回退 CPU。
+- HTTP 服务启动时缓存 EmbeddingGemma-2 BPE tokenizer 与 WorldSeek mmproj，避免每个请求
+  重建词表 / 重新打开 mmproj。
+- 大 batch 的量化投影（`rows >= 64`）跳过 Vulkan，走 CPU NEON；Vulkan 设备 attention
+  在 `rows >= 64` 时也回退 CPU（768×512 图像实测设备 attention 慢 ~0.8 s）。
 - 图像 resize 走 llama.cpp mtmd `calc_size_preserved_ratio`（48 对齐、70/280 soft tokens、
   `round` 半进），**不是** Google 单文件风味里 HF 预算式 `image_size()`。
 - 媒体 token 序列 = `[BOS, boi(255999), <image|>(258880)×n, eoi(258882), …text]`，与
@@ -122,8 +152,10 @@ rust-model-inference --model <text.gguf> --mmproj <mmproj.gguf> \
 ## 未验证 / 限制
 
 - 真实 768×768+ 大图、双精度离散 GPU 未验（本机 M4 + MoltenVK 已验路径，见上）。
+- Vulkan K-quant 仍缺大批量 tiled/cooperative 内核，本机 M4 上 GPU 路径暂未超过 CPU；
+  原生 llama.cpp Metal 仍有约 7× 优势（见上表）。
 - 官方资产只有 `mixed34`（Q3_K/Q4_K 混合）。按共享 dispatch 设计，一次 oracle 对齐后其他精度
-  走同一条路径即可（文本塔全精度；视觉塔 F16/BF16 零拷贝、Q2_K/Q5_K/Q6_K/Q8_0 复用同一
-  dequant-once），无需每个精度重跑对齐；对齐数值以官方 `mixed34` 为准，不做逐位声称。
+  走同一条路径即可（文本塔全精度；视觉塔 F16/BF16 与 Q2_K–Q8_0 均零拷贝复用同一批
+  内核），无需每个精度重跑对齐；对齐数值以官方 `mixed34` 为准，不做逐位声称。
 - 模型卡提到的「视觉 token 上限 280」已作为 `--image-max-tokens 280` 对齐；更大的图会按 mtmd
   缩小到预算内。

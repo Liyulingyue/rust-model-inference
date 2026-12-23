@@ -57,6 +57,42 @@ pub(crate) fn f32_activations() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("RMI_F32_ACTIVATIONS").is_some())
 }
 
+/// Batched Q8_K dot product with cache tiling over output rows and tokens.
+///
+/// `q8k` holds `n_tokens * blocks` activation blocks and `weight` holds
+/// `n_out` rows of `row_bytes`. Walking one output row across the whole
+/// batch streams the activation matrix once per row; tiling keeps a small
+/// activation slab hot while a tile of weight rows walks it, cutting the
+/// activation traffic by roughly `OUT_TILE`.
+pub(crate) fn dot_batched_rows<F>(
+    weight: &[u8],
+    q8k: &[crate::ops::quant::BlockQ8K],
+    output: &mut [f32],
+    n_tokens: usize,
+    blocks: usize,
+    n_out: usize,
+    row_bytes: usize,
+    dot: F,
+) where
+    F: Fn(&[u8], &[crate::ops::quant::BlockQ8K]) -> f32,
+{
+    const OUT_TILE: usize = 64;
+    const TOKEN_TILE: usize = 64;
+    for out_base in (0..n_out).step_by(OUT_TILE) {
+        let out_end = (out_base + OUT_TILE).min(n_out);
+        for token_base in (0..n_tokens).step_by(TOKEN_TILE) {
+            let token_end = (token_base + TOKEN_TILE).min(n_tokens);
+            for out_idx in out_base..out_end {
+                let row = &weight[out_idx * row_bytes..(out_idx + 1) * row_bytes];
+                for token in token_base..token_end {
+                    let q8 = &q8k[token * blocks..(token + 1) * blocks];
+                    output[token * n_out + out_idx] = dot(row, q8);
+                }
+            }
+        }
+    }
+}
+
 /// The activation quantisation a weight's kernel reads.
 ///
 /// A group of projections may only mix weights that agree here: the Q8_K

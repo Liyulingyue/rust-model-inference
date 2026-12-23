@@ -45,6 +45,17 @@ pub fn compute_embedding(
 ) -> Result<Vec<f32>, String> {
     let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
         .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
+    compute_embedding_with_tokenizer(source, prompt, n_threads_arg, &tokenizer)
+}
+
+/// Same as [`compute_embedding`] with a caller-owned tokenizer: the server
+/// caches it once at startup instead of rebuilding the vocabulary per request.
+pub fn compute_embedding_with_tokenizer(
+    source: &dyn TensorSource,
+    prompt: &str,
+    n_threads_arg: usize,
+    tokenizer: &BPETokenizer,
+) -> Result<Vec<f32>, String> {
     let token_ids = tokenizer.encode(
         prompt,
         EncodeOptions {
@@ -75,6 +86,19 @@ pub fn compute_media_embedding(
     audio: Option<&Path>,
     prompt: &str,
     n_threads: usize,
+) -> Result<Vec<f32>, String> {
+    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
+    compute_media_embedding_with_tokenizer(source, image, audio, prompt, n_threads, &tokenizer)
+}
+
+/// Same as [`compute_media_embedding`] with a caller-owned tokenizer.
+pub fn compute_media_embedding_with_tokenizer(
+    source: Arc<dyn TensorSource>,
+    image: Option<&Path>,
+    audio: Option<&Path>,
+    prompt: &str,
+    n_threads: usize,
+    tokenizer: &BPETokenizer,
 ) -> Result<Vec<f32>, String> {
     if usize::from(image.is_some()) + usize::from(audio.is_some()) != 1 {
         return Err("EmbeddingGemma requires exactly one image or audio input".into());
@@ -126,7 +150,6 @@ pub fn compute_media_embedding(
     let end_id = get_id(&format!("gemma4-embedding.{end}_token_id"))?;
     let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), n_threads)?;
     let rows = soft_tokens.len() / model.config.n_embd;
-    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
     let mut tokens = tokenizer.encode(
         prompt,
         EncodeOptions {
@@ -240,6 +263,21 @@ pub fn compute_media_embedding_mmproj(
     prompt: &str,
     n_threads: usize,
 ) -> Result<Vec<f32>, String> {
+    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
+    compute_media_embedding_mmproj_with_tokenizer(
+        source, mmproj, image, prompt, n_threads, &tokenizer,
+    )
+}
+
+/// Same as [`compute_media_embedding_mmproj`] with a caller-owned tokenizer.
+pub fn compute_media_embedding_mmproj_with_tokenizer(
+    source: Arc<dyn TensorSource>,
+    mmproj: Arc<dyn TensorSource>,
+    image: Option<&Path>,
+    prompt: &str,
+    n_threads: usize,
+    tokenizer: &BPETokenizer,
+) -> Result<Vec<f32>, String> {
     let path = image.ok_or("WorldSeek embedding requires an --image")?;
     let vision =
         EmbeddingGemmaVisionModel::from_clip_source(&mmproj, n_threads, CLIP_MAX_SOFT_TOKENS)?;
@@ -260,7 +298,6 @@ pub fn compute_media_embedding_mmproj(
     let pixels: Vec<f32> = resized.iter().map(|&v| v as f32 / 255.0).collect();
     let soft_tokens = vision.encode(&pixels, height, width)?;
 
-    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
     let get_literal = |literal: &str, what: &str| -> Result<u32, String> {
         tokenizer
             .token_id(literal)

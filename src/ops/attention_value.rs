@@ -130,23 +130,78 @@ unsafe fn attention_value_reduce_neon(
     // The accumulation order per element is unchanged: for a fixed dimension
     // the terms still arrive in token order, so the result is the one the
     // dimension-outer form produced.
+    let zero = vdupq_n_f32(0.0);
     let mut dim = 0;
-    while dim + 4 <= head_width {
-        // Up to eight 4-wide accumulators (32 dimensions) are held at once.
-        let blocks = (head_width - dim).min(32) / 4;
-        let mut acc = [vdupq_n_f32(0.0); 8];
+    while dim + 64 <= head_width {
+        let mut a0 = zero;
+        let mut a1 = zero;
+        let mut a2 = zero;
+        let mut a3 = zero;
+        let mut a4 = zero;
+        let mut a5 = zero;
+        let mut a6 = zero;
+        let mut a7 = zero;
+        let mut a8 = zero;
+        let mut a9 = zero;
+        let mut a10 = zero;
+        let mut a11 = zero;
+        let mut a12 = zero;
+        let mut a13 = zero;
+        let mut a14 = zero;
+        let mut a15 = zero;
         for token in 0..n_tokens {
             let start = base + token * row_stride + head_offset + dim;
             let weight = vdupq_n_f32(scores[token]);
-            for block in 0..blocks {
-                let v = vld1q_f32(values.as_ptr().add(start + block * 4));
-                acc[block] = vfmaq_f32(acc[block], weight, v);
-            }
+            let values = values.as_ptr().add(start);
+            a0 = vfmaq_f32(a0, weight, vld1q_f32(values));
+            a1 = vfmaq_f32(a1, weight, vld1q_f32(values.add(4)));
+            a2 = vfmaq_f32(a2, weight, vld1q_f32(values.add(8)));
+            a3 = vfmaq_f32(a3, weight, vld1q_f32(values.add(12)));
+            a4 = vfmaq_f32(a4, weight, vld1q_f32(values.add(16)));
+            a5 = vfmaq_f32(a5, weight, vld1q_f32(values.add(20)));
+            a6 = vfmaq_f32(a6, weight, vld1q_f32(values.add(24)));
+            a7 = vfmaq_f32(a7, weight, vld1q_f32(values.add(28)));
+            a8 = vfmaq_f32(a8, weight, vld1q_f32(values.add(32)));
+            a9 = vfmaq_f32(a9, weight, vld1q_f32(values.add(36)));
+            a10 = vfmaq_f32(a10, weight, vld1q_f32(values.add(40)));
+            a11 = vfmaq_f32(a11, weight, vld1q_f32(values.add(44)));
+            a12 = vfmaq_f32(a12, weight, vld1q_f32(values.add(48)));
+            a13 = vfmaq_f32(a13, weight, vld1q_f32(values.add(52)));
+            a14 = vfmaq_f32(a14, weight, vld1q_f32(values.add(56)));
+            a15 = vfmaq_f32(a15, weight, vld1q_f32(values.add(60)));
         }
-        for block in 0..blocks {
-            vst1q_f32(output.as_mut_ptr().add(dim + block * 4), acc[block]);
+        let output = output.as_mut_ptr().add(dim);
+        vst1q_f32(output, a0);
+        vst1q_f32(output.add(4), a1);
+        vst1q_f32(output.add(8), a2);
+        vst1q_f32(output.add(12), a3);
+        vst1q_f32(output.add(16), a4);
+        vst1q_f32(output.add(20), a5);
+        vst1q_f32(output.add(24), a6);
+        vst1q_f32(output.add(28), a7);
+        vst1q_f32(output.add(32), a8);
+        vst1q_f32(output.add(36), a9);
+        vst1q_f32(output.add(40), a10);
+        vst1q_f32(output.add(44), a11);
+        vst1q_f32(output.add(48), a12);
+        vst1q_f32(output.add(52), a13);
+        vst1q_f32(output.add(56), a14);
+        vst1q_f32(output.add(60), a15);
+        dim += 64;
+    }
+    while dim + 8 <= head_width {
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        for token in 0..n_tokens {
+            let start = base + token * row_stride + head_offset + dim;
+            let weight = vdupq_n_f32(scores[token]);
+            let values = values.as_ptr().add(start);
+            acc0 = vfmaq_f32(acc0, weight, vld1q_f32(values));
+            acc1 = vfmaq_f32(acc1, weight, vld1q_f32(values.add(4)));
         }
-        dim += blocks * 4;
+        vst1q_f32(output.as_mut_ptr().add(dim), acc0);
+        vst1q_f32(output.as_mut_ptr().add(dim + 4), acc1);
+        dim += 8;
     }
     while dim < head_width {
         let mut sum = 0.0f32;

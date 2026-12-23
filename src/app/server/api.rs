@@ -1650,6 +1650,8 @@ mod http_tests {
                 source: std::sync::Arc::new(UnimplementedSource),
                 mmproj_path: None,
                 n_threads: 1,
+                mmproj_source: None,
+                gemma_tokenizer: None,
             },
         ));
         let body: JevScoreRequest = serde_json::from_value(json!({

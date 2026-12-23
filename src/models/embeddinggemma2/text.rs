@@ -447,8 +447,20 @@ impl Linear<'_> {
         // shape decides, and the policy only says whether the device is
         // allowed at all -- a tower that waits for the policy to name the
         // device never takes it under `--compute auto`.
+        // The GPU K-quant shaders read a whole weight row per token, which
+        // loses to the CPU NEON kernels once the batch is large (see the
+        // vision tower's `forward_rows`). Keep big quantized batches on the
+        // host; small ones still take the device when the policy allows it.
         #[cfg(feature = "vulkan")]
-        if self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
+        let quantized_large_batch = rows >= 64
+            && !matches!(
+                self.weight.ggml_type,
+                crate::core::tensor::GGMLType::F32
+                    | crate::core::tensor::GGMLType::F16
+                    | crate::core::tensor::GGMLType::BF16
+            );
+        #[cfg(feature = "vulkan")]
+        if !quantized_large_batch && self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
             return;
         }
         // The batched device path above either took the whole batch or
@@ -1181,26 +1193,27 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
                             // SAFETY: k holds n_tokens * n_kv * head_dim elements.
                             let k_vec =
                                 unsafe { std::slice::from_raw_parts(k_ptr.add(k_off), head_dim) };
-                            let mut s = 0.0f32;
-                            for d in 0..head_dim {
-                                s += q_vec[d] * k_vec[d];
-                            }
-                            scores[slot] = s * scale;
+                            scores[slot] = crate::ops::dot_f32(q_vec, k_vec, head_dim) * scale;
                         }
                         // Softmax in fp32 (HF upcasts for stability).
-                        crate::ops::softmax::softmax_inplace(&mut scores[..j_end - j_start]);
-                        // Weighted V sum over the same window.
-                        out_vec.fill(0.0);
-                        for (slot, j) in (j_start..j_end).enumerate() {
-                            let v_off = j * n_kv * head_dim + kv_h * head_dim;
-                            // SAFETY: v holds n_tokens * n_kv * head_dim elements.
-                            let v_vec =
-                                unsafe { std::slice::from_raw_parts(v_ptr.add(v_off), head_dim) };
-                            let s = scores[slot];
-                            for d in 0..head_dim {
-                                out_vec[d] += s * v_vec[d];
-                            }
-                        }
+                        let n_window = j_end - j_start;
+                        crate::ops::softmax::softmax_inplace(&mut scores[..n_window]);
+                        // Weighted V sum over the same window, through the
+                        // shared SIMD reduction.
+                        // SAFETY: v holds n_tokens * n_kv * head_dim elements.
+                        let v_all = unsafe {
+                            std::slice::from_raw_parts(v_ptr, n_tokens * n_kv * head_dim)
+                        };
+                        crate::ops::attention_value_reduce(
+                            v_all,
+                            &scores[..n_window],
+                            &mut out_vec,
+                            j_start * n_kv * head_dim,
+                            n_kv * head_dim,
+                            kv_h * head_dim,
+                            n_window,
+                            head_dim,
+                        );
                         let dst_off = i * attn_dim + h * head_dim;
                         // SAFETY: every (token, head) owns this slice.
                         unsafe { std::slice::from_raw_parts_mut(out_ptr.add(dst_off), head_dim) }

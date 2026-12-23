@@ -360,6 +360,13 @@ struct EmbeddingBackend {
     /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
     /// ones that clamp.
     n_threads: usize,
+    /// WorldSeek `gemma-embedding2` mmproj opened once at startup, so a media
+    /// request does not re-open the file.
+    mmproj_source: Option<Arc<dyn TensorSource>>,
+    /// EmbeddingGemma-2 BPE tokenizer built once at startup (immutable, read
+    /// from the GGUF metadata): rebuilding the vocabulary per request was a
+    /// large share of a short text request.
+    gemma_tokenizer: Option<Arc<BPETokenizer>>,
 }
 
 struct AsrBackend {
@@ -819,13 +826,23 @@ async fn embeddings(
     }
     let source = backend.source.clone();
     let n_threads = backend.n_threads;
+    let gemma_tokenizer = backend.gemma_tokenizer.clone();
+    let mmproj_source = backend.mmproj_source.clone();
     let result = match compute_task(state.compute, move || {
         let mut data = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             let embedding = match item {
-                EmbeddingItem::Text(prompt) => {
-                    compute_embedding(source.as_ref(), prompt, n_threads)?
-                }
+                EmbeddingItem::Text(prompt) => match gemma_tokenizer.as_deref() {
+                    Some(tokenizer) => {
+                        crate::models::embeddinggemma2::compute_embedding_with_tokenizer(
+                            source.as_ref(),
+                            prompt,
+                            n_threads,
+                            tokenizer,
+                        )?
+                    }
+                    None => compute_embedding(source.as_ref(), prompt, n_threads)?,
+                },
                 EmbeddingItem::Media {
                     prompt,
                     image,
@@ -861,13 +878,25 @@ async fn embeddings(
                     let video_path = video.as_ref().map(|_| temp_path.as_path());
                     let audio_path = audio.as_ref().map(|_| temp_path.as_path());
                     let result = if eg2 {
-                        crate::models::embeddinggemma2::compute_media_embedding(
-                            source.clone(),
-                            image_path,
-                            audio_path,
-                            prompt,
-                            n_threads,
-                        )
+                        match gemma_tokenizer.as_deref() {
+                            Some(tokenizer) => {
+                                crate::models::embeddinggemma2::compute_media_embedding_with_tokenizer(
+                                    source.clone(),
+                                    image_path,
+                                    audio_path,
+                                    prompt,
+                                    n_threads,
+                                    tokenizer,
+                                )
+                            }
+                            None => crate::models::embeddinggemma2::compute_media_embedding(
+                                source.clone(),
+                                image_path,
+                                audio_path,
+                                prompt,
+                                n_threads,
+                            ),
+                        }
                     } else if worldseek {
                         if audio.is_some() || video.is_some() {
                             Err(
@@ -875,19 +904,29 @@ async fn embeddings(
                                     .into(),
                             )
                         } else {
-                            let mmproj = crate::format::ggufrs::open_model_source(
-                                mmproj_path
-                                    .as_deref()
-                                    .ok_or("WorldSeek image embedding requires --mmproj")?,
-                                crate::format::ggufrs::ComponentRole::Mmproj,
-                            )
-                            .map_err(|error| format!("Failed to load mmproj: {error}"))?;
-                            crate::models::embeddinggemma2::compute_media_embedding_mmproj(
+                            let tokenizer = gemma_tokenizer.as_deref().ok_or(
+                                "WorldSeek image embedding requires a loaded tokenizer",
+                            )?;
+                            let mmproj = match mmproj_source.clone() {
+                                Some(mmproj) => mmproj,
+                                None => {
+                                    let mmproj = crate::format::ggufrs::open_model_source(
+                                        mmproj_path
+                                            .as_deref()
+                                            .ok_or("WorldSeek image embedding requires --mmproj")?,
+                                        crate::format::ggufrs::ComponentRole::Mmproj,
+                                    )
+                                    .map_err(|error| format!("Failed to load mmproj: {error}"))?;
+                                    std::sync::Arc::from(mmproj)
+                                }
+                            };
+                            crate::models::embeddinggemma2::compute_media_embedding_mmproj_with_tokenizer(
                                 source.clone(),
-                                std::sync::Arc::from(mmproj),
+                                mmproj,
                                 image_path,
                                 prompt,
                                 n_threads,
+                                tokenizer,
                             )
                         }
                     } else if bge_visual {
@@ -1935,13 +1974,35 @@ fn build_backend(
     }
     if options.embedding {
         let source = open_or_exit(&options.model, ComponentRole::Llm);
-        if source
+        let arch = source
             .metadata("general.architecture")
-            .and_then(crate::MetaValue::to_string_val)
-            == Some("qwen4exp")
-        {
+            .and_then(crate::MetaValue::to_string_val);
+        if arch == Some("qwen4exp") {
             return Err("Qwen4 does not support --embedding".into());
         }
+        // EmbeddingGemma-2 (Google single-GGUF `gemma4-embedding` and the
+        // WorldSeek `gemma-embedding2` text + mmproj flavor) rebuild their BPE
+        // tokenizer from the GGUF metadata per request through
+        // `app::compute_embedding`. Build it once here instead, and open the
+        // WorldSeek mmproj once as well.
+        let gemma_tokenizer = match arch {
+            Some("gemma-embedding2") | Some("gemma4-embedding") => Some(Arc::new(
+                BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
+                    .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?,
+            )),
+            _ => None,
+        };
+        let mmproj_source: Option<Arc<dyn TensorSource>> = if arch == Some("gemma-embedding2") {
+            match &options.mmproj {
+                Some(path) => Some(Arc::from(
+                    crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
+                        .map_err(|error| format!("Failed to load mmproj: {error}"))?,
+                )),
+                None => None,
+            }
+        } else {
+            None
+        };
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
@@ -1951,6 +2012,8 @@ fn build_backend(
                     .map(|value| value.get())
                     .unwrap_or(4),
             ),
+            mmproj_source,
+            gemma_tokenizer,
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries

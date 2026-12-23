@@ -39,6 +39,48 @@ mod tests {
 
         assert!(output.iter().all(|value| *value == 1.0));
     }
+
+    #[test]
+    fn batched_matches_per_token_dot() {
+        use crate::ops::quant::{
+            quantize_row_q8_k_into, vec_dot_q4k_q8k, BlockQ8K, BLOCK_Q4K_SIZE, QK_K,
+        };
+
+        let n_in = QK_K;
+        let n_out = 2;
+        let n_tokens = 3;
+        let row_bytes = BLOCK_Q4K_SIZE;
+        let mut weight = vec![0u8; n_out * row_bytes];
+        for (index, value) in weight.iter_mut().enumerate() {
+            *value = (index * 37 + 11) as u8;
+        }
+        for out in 0..n_out {
+            let row = out * row_bytes;
+            weight[row..row + 2]
+                .copy_from_slice(&crate::ops::f32_to_f16(0.5 + out as f32 * 0.25).to_le_bytes());
+            weight[row + 2..row + 4].copy_from_slice(&crate::ops::f32_to_f16(0.125).to_le_bytes());
+        }
+        let input: Vec<f32> = (0..n_tokens * n_in)
+            .map(|index| (index as f32 * 0.013).sin())
+            .collect();
+        let mut expected = vec![0.0f32; n_tokens * n_out];
+        let mut q8k = [BlockQ8K {
+            d: 0.0,
+            qs: [0; 256],
+            bsums: [0; 16],
+        }];
+        for token in 0..n_tokens {
+            quantize_row_q8_k_into(&input[token * n_in..(token + 1) * n_in], &mut q8k);
+            for out in 0..n_out {
+                expected[token * n_out + out] =
+                    vec_dot_q4k_q8k(&weight[out * row_bytes..(out + 1) * row_bytes], &q8k);
+            }
+        }
+        let kernel = Q4_KKernel::new(&weight, n_in, n_out);
+        let mut actual = vec![0.0f32; n_tokens * n_out];
+        kernel.forward_batched(&input, &mut actual, n_in, n_out);
+        assert_eq!(actual, expected);
+    }
 }
 
 impl<'a> Kernel for Q4_KKernel<'a> {
@@ -169,5 +211,87 @@ impl<'a> Kernel for Q4_KKernel<'a> {
                 input_q8_k,
             );
         }
+    }
+
+    /// Batched matmul over f32 activations: quantize each token to Q8_K once
+    /// and keep each output weight row resident while walking the token
+    /// batch. The trait default would quantize the token to Q8_0 (unused by
+    /// Q4_K), re-quantize it to Q8_K, and re-read every weight row per token.
+    fn forward_batched(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
+        let n_tokens = input.len() / n_in;
+        debug_assert_eq!(input.len(), n_tokens * n_in);
+        debug_assert_eq!(output.len(), n_tokens * n_out);
+        #[cfg(feature = "vulkan")]
+        if crate::ops::gpu_matmul_active() {
+            for token in 0..n_tokens {
+                self.forward_prepared(
+                    &input[token * n_in..(token + 1) * n_in],
+                    &[],
+                    &[],
+                    None,
+                    &mut output[token * n_out..(token + 1) * n_out],
+                    n_in,
+                    n_out,
+                    0,
+                    1,
+                );
+            }
+            return;
+        }
+        let blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+        let mut q8k = vec![
+            crate::ops::quant::BlockQ8K {
+                d: 0.0,
+                qs: [0; 256],
+                bsums: [0; 16],
+            };
+            n_tokens * blocks
+        ];
+        for token in 0..n_tokens {
+            let input_row = &input[token * n_in..(token + 1) * n_in];
+            crate::ops::quant::quantize_row_q8_k_into(
+                input_row,
+                &mut q8k[token * blocks..(token + 1) * blocks],
+            );
+        }
+        let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q4K_SIZE;
+        #[cfg(target_arch = "x86_64")]
+        if crate::ops::has_avx2_fma() {
+            super::dot_batched_rows(
+                self.weight,
+                &q8k,
+                output,
+                n_tokens,
+                blocks,
+                n_out,
+                row_bytes,
+                |row, q8| unsafe { crate::ops::quant::vec_dot_q4k_q8k_avx2_direct(row, q8) },
+            );
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+            super::dot_batched_rows(
+                self.weight,
+                &q8k,
+                output,
+                n_tokens,
+                blocks,
+                n_out,
+                row_bytes,
+                |row, q8| unsafe { crate::ops::quant::neon_k::vec_dot_q4k_q8k_neon(row, q8) },
+            );
+            return;
+        }
+        super::dot_batched_rows(
+            self.weight,
+            &q8k,
+            output,
+            n_tokens,
+            blocks,
+            n_out,
+            row_bytes,
+            crate::ops::quant::vec_dot_q4k_q8k,
+        );
     }
 }
