@@ -300,6 +300,21 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
         for (visit, &physical) in self.config.plan.visits.iter().enumerate() {
             let layer = &trunk.layers[physical];
 
+            // The per-visit capture: the residual stream at the top of the
+            // visit is the layer's input, which is what the DSpark draft
+            // reads. The slot index is the *visit*, not the physical layer:
+            // the draft's taps name the loop's logical visits.
+            if scratch.layer_capture_active {
+                if let Some(slot) = scratch.layer_capture_at.get(visit).copied().flatten() {
+                    let at = slot * rows * width;
+                    let end = at + rows * width;
+                    if end <= scratch.layer_capture_hidden.len() {
+                        scratch.layer_capture_hidden[at..end]
+                            .copy_from_slice(&hidden[..rows * width]);
+                    }
+                }
+            }
+
             if trace {
                 trace_state(
                     &hidden,
@@ -412,14 +427,44 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
         }
         scratch.normed_buf[..rows * width].copy_from_slice(&hidden);
         let mut logits = vec![0.0f32; trunk.config.vocab_size];
-        trunk.output_weight.quantize_and_matmul_with_scratch(
-            &hidden[(rows - 1) * width..],
-            &mut scratch.q8k_buf,
-            &mut scratch.q8_buf,
-            &mut scratch.scale_buf,
-            &mut logits,
-            pool,
-        );
+        if scratch.collect_all_logits && rows > 1 {
+            // Every row's logits in one projection: the vocabulary matrix
+            // is 1.1 GB in Q8_0, and projecting the rows one at a time
+            // reads it once per row. The batched kernel reads it once and
+            // serves the rows from the tile, and its values are the
+            // per-row kernel's.
+            let normed = &hidden[..rows * width];
+            scratch
+                .logits_rows
+                .resize(rows * trunk.config.vocab_size, 0.0);
+            scratch
+                .prepared
+                .prepare(
+                    normed,
+                    rows,
+                    width,
+                    trunk.output_weight.needs_q8_0_activation(),
+                    trunk.output_weight.uses_q8_k(),
+                )
+                .map_err(|error| format!("ACE-Music output projection shape: {error}"))?;
+            scratch
+                .prepared
+                .matmul(&trunk.output_weight, normed, &mut scratch.logits_rows, pool)
+                .map_err(|error| format!("ACE-Music output projection: {error}"))?;
+            let vocab = trunk.config.vocab_size;
+            logits.copy_from_slice(&scratch.logits_rows[(rows - 1) * vocab..rows * vocab]);
+            scratch.logits_rows_collected = true;
+        } else {
+            scratch.logits_rows_collected = false;
+            trunk.output_weight.quantize_and_matmul_with_scratch(
+                &hidden[(rows - 1) * width..],
+                &mut scratch.q8k_buf,
+                &mut scratch.q8_buf,
+                &mut scratch.scale_buf,
+                &mut logits,
+                pool,
+            );
+        }
         Ok(logits)
     }
 

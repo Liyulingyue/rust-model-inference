@@ -564,6 +564,48 @@ confidence head reads the Markov context" (the release's
 variant, which is mutually exclusive with the confidence head. The same
 word, two meanings: this draft is the plain one.
 
+### Phase 6b — the capture (2026-12-23)
+
+The draft reads the target's hidden state at a few **logical visits** of the
+loop. The engine captures them at the top of the visit — the layer's input,
+before the core block's injection — and the reference captures the same
+states at the same logical layers.
+
+| gate | status |
+| --- | --- |
+| the capture matches the reference's tapped layers | ✅ worst relative **3.4 × 10⁻⁷**, worst absolute 9.2 × 10⁻⁵ over 4 steps × 5 taps |
+| a batch's rows all get their logits | ✅ the batched projection gives the per-row projection's values |
+
+```sh
+python tools/oracle/ace_music/reference_lm.py \
+  --checkpoint models/ACE-Music-V1-Flash --max-tokens 4 --dtype float32 \
+  --dump-taps /tmp/taps_ref.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_TAPS_DUMP=/tmp/taps_engine.bin \
+  cargo test --profile release-fast --lib ace_music::capture_tests -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_capture.py \
+  --reference /tmp/taps_ref.bin --engine /tmp/taps_engine.bin
+```
+
+| step | tap 1 | tap 6 | tap 23 | tap 26 | tap 29 |
+| --- | --- | --- | --- | --- | --- |
+| 0 (the prefill) | 6.0e-07 | 7.6e-06 | 3.1e-05 | 4.6e-05 | 9.5e-06 |
+| 1 | 3.8e-06 | 1.6e-06 | 3.1e-05 | 1.5e-05 | 1.7e-05 |
+| 2 | 3.9e-07 | 2.4e-06 | 1.5e-05 | 3.1e-05 | 9.2e-05 |
+| 3 | 1.1e-06 | 7.6e-06 | 7.6e-06 | 1.5e-05 | 3.1e-05 |
+
+The numbers are the largest absolute difference of a hidden state; the
+residual stream's magnitude is a few hundred, so the relative difference is
+three orders of magnitude smaller. This gate is what says the engine's
+*visit* `i` is the reference's *logical layer* `i` — the taps have to point
+at the same places the upstream's draft would read.
+
+The second gate is the batched projection: the verification needs the
+target's logits for every row of a batch, and the vocabulary matrix is
+1.1 GB in Q8_0, so the rows are projected in one pass instead of one pass
+per row. The values have to be the per-row kernel's.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not
@@ -581,7 +623,8 @@ run says so — "implemented" is not "verified".
 | the pipeline | ✅ the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 4 |
 | the streaming recipe | ✅ the waveform to 5.9 × 10⁻⁵ and the latents to 4.5 × 10⁻⁵ (one window); the two-window case's latents to 8.0 × 10⁻⁵ | ✅ the same numbers (the DiT and the decoder are not quantized) | phase 5 |
 | the draft's contract | ✅ the reduction is byte-identical to the upstream's | ✅ the same (the reduction cuts the quantised rows) | phase 6a |
-| the draft's speculation | ⬜ not run | ⬜ | phase 6c: the capture and the speculative music stage are not in the engine yet |
+| the draft's capture | ✅ worst relative 3.4 × 10⁻⁷ against the reference's tapped layers | ✅ the same | phase 6b |
+| the draft's speculation | ⬜ not run | ⬜ | phase 6c: the speculative music stage is not in the engine yet |
 
 ### The decoder (2026-12-22)
 

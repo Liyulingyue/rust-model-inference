@@ -261,6 +261,21 @@ def load_looped_model(checkpoint: Path, *, device, dtype):
     return model, config
 
 
+def _tap_hook(tap: int, store: list[torch.Tensor]):
+    """Keep the last row of a logical layer's input.
+
+    The draft reads the hidden state at the top of a visit, which is the
+    input of the layer that visit runs. The last row is the one the
+    comparison uses, the same convention the parity work follows.
+    """
+
+    def hook(module, args):
+        hidden = args[0]
+        store.append(hidden[0, -1].detach().float().cpu())
+
+    return hook
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -274,6 +289,16 @@ def main() -> None:
     parser.add_argument("--topk", action="store_true", help="print the top-5 at every step")
     parser.add_argument(
         "--dump-logits", type=Path, help="write every step's float32 logits to this file"
+    )
+    parser.add_argument(
+        "--dump-taps",
+        type=Path,
+        help="write the hidden state at every tapped logical layer to this file",
+    )
+    parser.add_argument(
+        "--taps",
+        default="1,6,23,26,29",
+        help="the logical layers the DSpark draft reads (the upstream's taps for depth 2)",
     )
     parser.add_argument("--prompt-only", action="store_true", help="print the prompt and stop")
     args = parser.parse_args()
@@ -300,6 +325,17 @@ def main() -> None:
     cache = None
     produced: list[int] = []
     collected: list[torch.Tensor] = []
+    # The DSpark draft reads the hidden state at a few logical layers: the
+    # upstream's taps for this depth. The engine captures the same states at
+    # the top of the matching visits, so the two are compared.
+    taps = [int(value) for value in args.taps.split(",") if value.strip()]
+    tapped: list[torch.Tensor] = []
+    if args.dump_taps:
+        layers = model.model.layers
+        for tap in taps:
+            if not 0 <= tap < len(layers):
+                raise SystemExit(f"the tap {tap} is outside the {len(layers)} logical layers")
+            layers[tap].register_forward_pre_hook(_tap_hook(tap, tapped))
     # The prefill is the whole prompt; every step after it feeds **one**
     # token on top of the cache, as the upstream's `sample` does. Feeding the
     # whole sequence again would append it to the cache a second time, which
@@ -331,6 +367,14 @@ def main() -> None:
         # One float32 row of logits per step, for compare_logits.py.
         torch.stack(collected).numpy().tofile(args.dump_logits)
         print(f"[reference] logits written to {args.dump_logits}")
+    if args.dump_taps:
+        # The hidden state at every tapped logical layer, one row per step
+        # and tap, for the capture's gate.
+        torch.stack(tapped).numpy().tofile(args.dump_taps)
+        print(
+            f"[reference] tapped hidden states written to {args.dump_taps} "
+            f"({len(tapped)} rows, taps {taps})"
+        )
 
 
 if __name__ == "__main__":

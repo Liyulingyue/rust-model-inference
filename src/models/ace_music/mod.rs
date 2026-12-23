@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
 use crate::models::qwen35::trunk::Qwen35Config;
 
+pub mod capture_tests;
 pub mod conditions;
 pub mod conditions_tests;
 pub mod decoder;

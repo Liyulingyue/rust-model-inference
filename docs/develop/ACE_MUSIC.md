@@ -313,7 +313,7 @@ visit, which is exactly ACE's loop shape.
 | 6 | the flow samplers | **landed**: `src/models/ace_music/sampler.rs` — Euler, Adams-Bashforth-3 and the midpoint variant, bit for bit against the upstream, with the seeded noise (`src/models/ace_music/noise.rs`, MLX's Threefry2x32 counter) next to it. The APG guidance is not part of the release's recipe: the config's `cfg_scale` is one and the PyTorch backend refuses any other scale |
 | 7 | the spectrogram decoder | **landed**: the SnakeBeta convolutions, the frequency/time upsampling and the complex iSTFT (`src/models/ace_music/decoder.rs`) — the waveform agrees with the upstream to **2.8 × 10⁻⁶** (eight frames) and to 3.8 × 10⁻⁶ (two frames), and the streaming window schedule is the upstream's `iter_pcm` |
 | 8 | the stage vocabulary | **landed**: `src/models/ace_music/stages.rs` — the plan / abc / music stages, their vocabulary rules and their prompt shapes |
-| 9 | the DSpark variant | **the contract landed**: `src/models/ace_music/drafter.rs` reduces the package's draft the way the upstream does (byte-identical, in BF16 and in Q8_0) and loads it as a DFlash sidecar. The speculation itself — the per-visit capture and the speculative music stage — is not in the engine yet |
+| 9 | the DSpark variant | **the contract and the capture landed**: `src/models/ace_music/drafter.rs` reduces the package's draft the way the upstream does (byte-identical, in BF16 and in Q8_0) and loads it as a DFlash sidecar; the engine captures the draft's taps at the top of the matching visits (worst relative 3.4 × 10⁻⁷ against the reference). The speculation itself — the speculative music stage — is not in the engine yet |
 
 ## Coverage matrix
 
@@ -503,7 +503,7 @@ decision to keep it in BF16 is what makes it that wall.
 | 4 — **done** (the drafter is not) | the CLI (`--song`), the HTTP entry (`POST /v1/audio/song`), the conditions and the plan | the whole pipeline matches the upstream: the latents to 1.4 × 10⁻⁴ and the waveform to 1.0 × 10⁻⁴ |
 | 5 — **done** | the upstream's streaming recipe: the timeline, the windowed denoising and the overlap blend | the streamed waveform matches the upstream to 5.9 × 10⁻⁵ (eight frames) and the latents to 4.5 × 10⁻⁵; the **two-window** case's latents to 8.0 × 10⁻⁵ (300 frames), and the timeline's own arithmetic to the upstream **bit for bit** |
 | 6a — **done** | the draft's contract: the package declares the draft's shape, the engine reduces it the way the upstream does and loads it as a DSpark sidecar | the reduction is **byte-identical** to `lm_reduce_drafter.py`, in BF16 and in Q8_0 |
-| 6b — **next** | the capture: the tapped visits' hidden states and the target's logits for every row of a batch | the capture agrees with the upstream's loop to 1 × 10⁻⁴ |
+| 6b — **done** | the capture: the tapped visits' hidden states and the target's logits for every row of a batch | the capture agrees with the reference's tapped layers to **3.4 × 10⁻⁷** (relative); the batched projection gives the per-row values |
 | 6c — **next** | the speculative music stage: the draft block, the verification and the acceptance (greedy and the exact rejection sampling) | the greedy song is **bit-identical** to the plain run, and the stage is measured for speed |
 
 Phase 1 is the one that unblocks the rest: it is the smallest piece that

@@ -292,6 +292,30 @@ the loop's logical visits (`[1, 6, 23, 26, 29]` for depth 2), and the
 engine's own loader presents the package's draft as a DFlash sidecar, so the
 shared DSpark machinery is reused unchanged.
 
+## The capture
+
+The draft reads the target's hidden state at a few logical visits of the
+loop. The engine captures them at the top of the visit — the layer's input,
+before the core block's injection — and the reference captures the same
+states at the same logical layers:
+
+```bash
+python tools/oracle/ace_music/reference_lm.py \
+  --checkpoint models/ACE-Music-V1-Flash --max-tokens 4 --dtype float32 \
+  --dump-taps /tmp/taps_ref.bin
+
+RMI_ACE_MUSIC_MODEL=<package>.gguf RMI_ACE_TAPS_DUMP=/tmp/taps_engine.bin \
+  cargo test --profile release-fast --lib ace_music::capture_tests -- --ignored --nocapture
+
+python tools/oracle/ace_music/compare_capture.py \
+  --reference /tmp/taps_ref.bin --engine /tmp/taps_engine.bin
+```
+
+The worst relative difference is **3.4 × 10⁻⁷** over four steps and five
+taps. That gate is what says the engine's *visit* `i` is the reference's
+*logical layer* `i` — the taps have to point at the same places the
+upstream's draft would read.
+
 ## The song route
 
 The CLI renders a song with `--song`:
