@@ -29,7 +29,9 @@ impl<'model, 'weights> LinearBinding<'model, 'weights> {
     /// ordinary projection, independent of the number of rows in a tile.
     #[cfg(feature = "vulkan")]
     pub(crate) fn graph_spec(self) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
-        gpu_compatible(self)?;
+        // The graph path has no opt-in channel: it only carries the float
+        // weights the device graph supports.
+        gpu_compatible(self, false)?;
         gpu_spec(self, GpuMatmulMode::Prepared)
     }
 
@@ -57,6 +59,9 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
     pool: Arc<ComputePool>,
     prepared: PreparedRows,
     tiled_weight_only: bool,
+    /// Run prepared Q1_0, Q2_K, Q3_K and IQ projections on the device.
+    #[cfg(feature = "vulkan")]
+    prepared_lowbit_device: bool,
     #[cfg(feature = "vulkan")]
     runtime: Option<crate::vulkan::ops::BatchedLinearRuntime>,
     #[cfg(feature = "vulkan")]
@@ -72,13 +77,18 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearExecutor<'model, 'weights> {
+    /// Opt in to device execution for prepared Q1_0, Q2_K, Q3_K and IQ
+    /// projections. The device decodes the packed row itself; the CPU
+    /// contract is the same prepared Q8_K dot the row shaders transcribe
+    /// (`src/vulkan/kquant_parity.rs`), and the device path is checked by
+    /// `linear_executor_dispatches_prepared_lowbit_weights`.
     pub(crate) fn new_with_prepared_lowbit_device(
         policy: ComputePolicy,
         bindings: Vec<LinearBinding<'model, 'weights>>,
         max_rows: usize,
         pool: Arc<ComputePool>,
     ) -> Result<Self, ComputeError> {
-        Self::new(policy, bindings, max_rows, pool)
+        Self::new_inner(policy, bindings, max_rows, pool, true)
     }
 
     pub(crate) fn policy(&self) -> ComputePolicy {
@@ -112,6 +122,18 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         max_rows: usize,
         pool: Arc<ComputePool>,
     ) -> Result<Self, ComputeError> {
+        Self::new_inner(policy, bindings, max_rows, pool, false)
+    }
+
+    fn new_inner(
+        policy: ComputePolicy,
+        bindings: Vec<LinearBinding<'model, 'weights>>,
+        max_rows: usize,
+        pool: Arc<ComputePool>,
+        prepared_lowbit_device: bool,
+    ) -> Result<Self, ComputeError> {
+        #[cfg(not(feature = "vulkan"))]
+        let _ = prepared_lowbit_device;
         #[cfg(feature = "vulkan")]
         let device_check = false;
         let policy = if crate::ops::scalar_mode() {
@@ -193,7 +215,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 }
             }
             if policy == ComputePolicy::Vulkan {
-                gpu_compatible(*binding)?;
+                gpu_compatible(*binding, prepared_lowbit_device)?;
             }
             max_n_in = max_n_in.max(w.n_in);
             max_n_out = max_n_out.max(w.n_out);
@@ -204,7 +226,9 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             .map_err(|_| ComputeError::State("linear executor identity exhausted".into()))?;
         #[cfg(feature = "vulkan")]
         let runtime = if use_vulkan_for_outputs(policy, max_rows * max_n_out)
-            && bindings.iter().any(|b| gpu_compatible(*b).is_ok())
+            && bindings
+                .iter()
+                .any(|b| gpu_compatible(*b, prepared_lowbit_device).is_ok())
         {
             match policy.context()? {
                 Some(context) => {
@@ -248,6 +272,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             pool,
             prepared: PreparedRows::new(max_rows, max_n_in),
             tiled_weight_only: false,
+            #[cfg(feature = "vulkan")]
+            prepared_lowbit_device,
             #[cfg(feature = "vulkan")]
             runtime,
             #[cfg(feature = "vulkan")]
@@ -584,7 +610,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         let mut total = 0usize;
         // Validate the entire group before the first upload or output write.
         for (index, (binding, output)) in bindings.iter().zip(outputs.iter()).enumerate() {
-            gpu_compatible(*binding)?;
+            gpu_compatible(*binding, self.prepared_lowbit_device)?;
             let w = binding.weight;
             let bytes = w.kernel.weight_bytes().unwrap();
             for previous in &bindings[..index] {
@@ -765,7 +791,10 @@ fn checked_elements(rows: usize, width: usize) -> Result<usize, ComputeError> {
     }
     Ok(count)
 }
-fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
+fn gpu_compatible(
+    binding: LinearBinding<'_, '_>,
+    prepared_lowbit_device: bool,
+) -> Result<(), ComputeError> {
     use crate::GGMLType;
     if binding.weight.ggml_type == GGMLType::F16
         && binding.mode != LinearMode::WeightOnly
@@ -788,27 +817,31 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
             "kernel has no immutable storage view".into(),
         ));
     }
-    // Q2_K / Q3_K / IQ2_XS / IQ4_XS have device weight-only decoders but no
-    // verified prepared-mode executor path yet; allow them only in the mode
-    // whose shader decodes the packed row on the device.
-    let weight_only_lowbit = binding.mode == LinearMode::WeightOnly
-        && matches!(
-            binding.weight.ggml_type,
-            GGMLType::Q2K
-                | GGMLType::Q3K
-                | GGMLType::IQ2_XXS
-                | GGMLType::IQ3_XXS
-                | GGMLType::IQ2_XS
-                | GGMLType::IQ2_S
-                | GGMLType::IQ3_S
-                | GGMLType::IQ1_S
-                | GGMLType::IQ1_M
-                | GGMLType::Q1_0
-                | GGMLType::NVFP4
-                | GGMLType::IQ4_NL
-                | GGMLType::IQ4_XS
-        );
-    if !weight_only_lowbit
+    // Q1_0 consumes four Q8_0 sub-blocks. The K and IQ formats share the
+    // Q8_K preparation with Q4_K. Their row shaders transcribe the CPU
+    // prepared kernel (`src/vulkan/kquant_parity.rs`), so the device may run
+    // them in prepared mode once the caller opts in; the weight-only
+    // decoders stay available for the callers that ask for them.
+    let lowbit_contract = match binding.weight.ggml_type {
+        GGMLType::Q1_0
+        | GGMLType::Q2K
+        | GGMLType::Q3K
+        | GGMLType::IQ2_XXS
+        | GGMLType::IQ3_XXS
+        | GGMLType::IQ2_XS
+        | GGMLType::IQ2_S
+        | GGMLType::IQ3_S
+        | GGMLType::IQ1_S
+        | GGMLType::IQ1_M
+        | GGMLType::IQ4_NL
+        | GGMLType::IQ4_XS => {
+            binding.mode == LinearMode::WeightOnly
+                || (binding.mode == LinearMode::Prepared && prepared_lowbit_device)
+        }
+        GGMLType::NVFP4 => binding.mode == LinearMode::WeightOnly,
+        _ => false,
+    };
+    if !lowbit_contract
         && !matches!(
             binding.weight.ggml_type,
             GGMLType::F32
@@ -854,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_compatible_allows_lowbit_weight_only_but_not_prepared() {
+    fn gpu_compatible_allows_opted_in_lowbit_prepared_activations() {
         use crate::GGMLType;
         for kind in [
             GGMLType::Q2K,
@@ -874,22 +907,30 @@ mod tests {
             let (block, bytes) = kind.type_traits();
             let data = vec![0u8; bytes];
             let weight = weight_for(kind, block, &data);
+            let eligible = |mode, opt_in| {
+                gpu_compatible(
+                    LinearBinding {
+                        weight: &weight,
+                        mode,
+                    },
+                    opt_in,
+                )
+                .is_ok()
+            };
             assert!(
-                gpu_compatible(LinearBinding {
-                    weight: &weight,
-                    mode: LinearMode::WeightOnly,
-                })
-                .is_ok(),
+                eligible(LinearMode::WeightOnly, false),
                 "{kind:?} weight-only"
             );
             assert!(
-                gpu_compatible(LinearBinding {
-                    weight: &weight,
-                    mode: LinearMode::Prepared,
-                })
-                .is_err(),
-                "{kind:?} prepared"
+                !eligible(LinearMode::Prepared, false),
+                "{kind:?} default prepared"
             );
+            assert_eq!(
+                eligible(LinearMode::Prepared, true),
+                weight.uses_q8_k() || kind == crate::GGMLType::Q1_0,
+                "{kind:?} opt-in prepared"
+            );
+            assert!(!eligible(LinearMode::Forward, true), "{kind:?} forward");
         }
     }
 
