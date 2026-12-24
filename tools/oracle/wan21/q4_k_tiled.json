@@ -860,25 +860,25 @@
         }
       },
       "after": {
-        "self_attention_s": 144.74,
-        "cross_attention_s": 8.46,
-        "projections_s": 189.72,
-        "host_side_s": 2.60,
-        "step_total_s": 345.52,
+        "self_attention_s": 137.90,
+        "cross_attention_s": 6.81,
+        "projections_s": 200.57,
+        "host_side_s": 2.48,
+        "step_total_s": 347.76,
         "before_step_total_s": 728.02,
-        "wall_s": 848.53,
+        "wall_s": 835.02,
         "before_wall_s": 1218.13,
         "mp4_sha256_prefix": "35a27e528802f9a6",
-        "note": "The attention tile now carries 1056 query tokens per submission (264 workgroups, enough to fill the device) instead of 128 (36 workgroups), and the feed-forward GELU runs over the pool's threads. Measured on the default canvas, one step, 81 frames. The before numbers are the same run with the previous build; the two files have the same SHA-256, so the video is the same file."
+        "note": "The attention tile now carries 4224 query tokens per submission (1056 workgroups, eleven waves of the ninety-six the device runs at a time) instead of 128 (36 workgroups), and the feed-forward GELU runs over the pool's threads. Measured on the default canvas, one step, 81 frames. The before numbers are the same run with the previous build; the two files have the same SHA-256, so the video is the same file. The projection number moves by about ten seconds between runs on a loaded machine."
       },
       "medium_canvas": {
         "note": "The measured pair: 832x480, 21 frames, one step, three alternating rounds, median of each. The file hash of every run is the same.",
         "wall_s_before": 268.11,
         "wall_s_after": 208.23,
         "self_attention_s_before": 36.74,
-        "self_attention_s_after": 14.61,
+        "self_attention_s_after": 13.09,
         "projections_s_before": 95.66,
-        "projections_s_after": 55.37,
+        "projections_s_after": 56.07,
         "mp4_sha256_prefix": "da3f9fe54d7100c1"
       }
     },

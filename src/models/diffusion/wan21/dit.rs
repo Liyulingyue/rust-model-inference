@@ -25,10 +25,12 @@ const EPS: f32 = 1e-6;
 /// and the attention takes two and a half times longer than it does with a
 /// tile that fills the device.
 ///
-/// Two hundred and fifty-six workgroups fill it: the kernel needs a block
-/// of forty-eight queries per head, and the device runs two blocks per
-/// multiprocessor.
-const ATTENTION_WORKGROUPS: usize = 256;
+/// The device runs ninety-six of them at a time (forty-eight
+/// multiprocessors, two blocks each, the kernel's block holding
+/// forty-eight queries per head), so a thousand and fifty-six is eleven
+/// full waves: the bench measures it at four and a half percent less
+/// than the two hundred and fifty-six that fill it once.
+const ATTENTION_WORKGROUPS: usize = 1056;
 const ATTENTION_QUERIES_PER_WORKGROUP: usize = 48;
 const ATTENTION_TILE_TOKENS: usize =
     ATTENTION_WORKGROUPS.div_ceil(HEADS) * ATTENTION_QUERIES_PER_WORKGROUP;

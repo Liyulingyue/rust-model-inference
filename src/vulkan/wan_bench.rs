@@ -85,7 +85,7 @@ fn wan_attention_tile_sizes() {
         scale: (HEAD_DIM as f32).sqrt().recip(),
     };
 
-    for tile in [128usize, 256, 512, 1024, 2048, 4096, 8192] {
+    for tile in [128usize, 256, 512, 1024, 1056, 2112, 4224, 8448] {
         let mut runtime = AttentionRuntime::new(context, (tile * WIDTH, TOKENS * WIDTH)).unwrap();
         let mut output = vec![0.0; TOKENS * WIDTH];
         // The first call uploads the keys and the values, so it is not the
