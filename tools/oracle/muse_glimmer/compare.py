@@ -2,6 +2,7 @@
 """Compare one greedy decoding receipt against the pinned llama.cpp oracle."""
 import argparse
 from array import array
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -37,6 +38,38 @@ def measure(ref, actual):
     return result | {"kl": max(0.0, kl)}
 
 
+def layer_errors(records, directory, media):
+    """Measure matching checkpoints independently of the end-to-end verdict."""
+    occurrences = Counter()
+    metrics = {}
+    for row in records:
+        if not row["name"].startswith("muse-glimmer.") or "binary_path" not in row:
+            continue
+        name = row["name"].split(".", 1)[1]
+        # mtmd and the runtime split mixed text/media prefill at different boundaries.
+        if media and name not in {"after_posemb", "layer_out", "encoder_out", "vision"}:
+            continue
+        if name == "vision":
+            name = "projected"
+        if row.get("layer") is not None:
+            name += f"-{row['layer']}"
+        count = occurrences[name]
+        occurrences[name] += 1
+        key = f"{name}.{count}" if count else name
+        source = directory / f"{key}.f32"
+        if not source.is_file():
+            continue
+        ref = read_f32(source)
+        actual = read_f32(Path(row["binary_path"]))
+        # llama.cpp selects the requested logits row before the final residual.
+        if name.startswith("l_out-") and len(ref) == row["shape"][-1]:
+            actual = actual[-len(ref):]
+        metrics[key] = errors(ref, actual)
+    if not metrics:
+        raise ValueError("no layer checkpoints in common")
+    return metrics
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("oracle_ids", type=Path)
@@ -44,6 +77,7 @@ def main():
     parser.add_argument("rust_trace", type=Path)
     parser.add_argument("--media", action="store_true", help="Compare expanded image or video token IDs")
     parser.add_argument("--projection", type=Path, nargs="+", help="Projected tensors in image or video frame-pair order")
+    parser.add_argument("--layers", type=Path, help="Directory of matching oracle checkpoints")
     args = parser.parse_args()
     records = [json.loads(line) for line in args.rust_trace.read_text().splitlines()]
     reference = {line.split()[0]: line.split()[1:] for line in args.oracle_ids.read_text().splitlines()}
@@ -82,6 +116,8 @@ def main():
               "shared_history": metrics}
     if divergence:
         report["first_divergence"] = divergence
+    if args.layers:
+        report["layers"] = layer_errors(records, args.layers, args.media)
     if args.projection:
         images = [r for r in records if r["name"] == "muse-glimmer.vision"]
         if len(images) != len(args.projection):

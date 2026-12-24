@@ -29,6 +29,13 @@ python3 tools/oracle/muse_glimmer/compare.py \
 
 图片和视频可额外检查投影向量。先创建一个空目录作为 `MUSE_ORACLE_TRACE_DIR`，将它传给 C++ 进程。Rust 的 `RMI_PARITY_FILTER` 中保留 `muse-glimmer.vision`。给 `compare.py` 追加 `--media --projection "$MUSE_ORACLE_TRACE_DIR/projected.f32"`。视频按帧对顺序传入所有投影文件，首个文件为 `projected.f32`，后续依次为 `projected.1.f32`、`projected.2.f32` 等。单个向量用 `projection`，多组用 `projections`，分别报告相对 L2 与最大绝对误差，`shared_history` 给出每一步 logits 的相对 L2、最大绝对误差和 KL。
 
-`compare.py` 在输入 ID、生成 ID 或 logits 数值门槛未通过时返回 1。首次 greedy 分歧仍使用相同的历史，`first_divergence` 报告从 1 开始的步号、两侧选出的 ID，以及各自所选 token 相对另一候选的 logits 差值。分叉后只记录 ID。定位首个分叉时可在上面的参考命令前设置 `MUSE_ORACLE_NO_REPACK=1 MUSE_ORACLE_TRACE_DIR=/tmp/muse-layers`，先创建该目录。Rust 设置 `RMI_PARITY_FILTER=muse-glimmer.embd_norm,muse-glimmer.attn_norm,muse-glimmer.Qcur,muse-glimmer.attn_out,muse-glimmer.attn_gated,muse-glimmer.ffn_gate,muse-glimmer.l_out`。对照第一层、第一个全局层和随后的滑窗层，以及所有 residual。最后一层参考仅导出最后一行。
+`compare.py` 在输入 ID、生成 ID 或 logits 数值门槛未通过时返回 1。首次 greedy 分歧仍使用相同的历史，`first_divergence` 报告从 1 开始的步号、两侧选出的 ID，以及各自所选 token 相对另一候选的 logits 差值。分叉后只记录 ID。
+
+### 逐层误差定位
+
+先用空目录设置 `MUSE_ORACLE_TRACE_DIR`，按上文导出参考和 Rust trace。向同一次 `compare.py` 命令追加 `--layers "$MUSE_ORACLE_TRACE_DIR"`，在 `layers` 里读取各检查点的相对 L2 与最大绝对误差。诊断默认保留参考的 CPU 重排。`--layers` 不改变通过条件。找不到匹配的层时会报错。
+
+- 短文本使用同一 prefill 批次。设置 `RMI_PARITY_FILTER=muse-glimmer.prompt_ids,muse-glimmer.generated_id,muse-glimmer.logits,muse-glimmer.embd_norm,muse-glimmer.attn_norm,muse-glimmer.Qcur,muse-glimmer.attn_out,muse-glimmer.attn_gated,muse-glimmer.ffn_norm,muse-glimmer.ffn_gate,muse-glimmer.ffn_swiglu,muse-glimmer.l_out`。前 5 层可分别看 FFN 归一化、门投影与下投影前的激活。残差覆盖所有层，最后一层只比较参考选择的末行。
+- 视频使用 `--media`，将 `--layers` 放在投影文件列表之后。过滤器中保留 `muse-glimmer.after_posemb`、`muse-glimmer.layer_out`、`muse-glimmer.encoder_out`、`muse-glimmer.vision` 以及原有的输入、生成和 logits。查看第 0、1、48、49 个视觉块及像素重排和最终投影。帧对按文件后缀区分，例如第二组的最终投影的报告键为 `projected.1`。两端混合预填充的切块边界不同，媒体模式的逐层比较限于视觉路径。
 
 [使用说明](../../../docs/develop/MUSE_GLIMMER.md)包含 CLI 与 HTTP 启动命令。转换原始 BF16 safetensors 可用 [convert.sh](../../converter/muse_glimmer/convert.sh)，它使用同一版 llama.cpp 的转换器完成 Q/K 排列、RMSNorm 折叠和双帧卷积权重导出。

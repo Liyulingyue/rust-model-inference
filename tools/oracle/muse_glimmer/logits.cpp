@@ -35,17 +35,20 @@ static bool trace_layer(ggml_tensor * tensor, bool query, void * opaque) {
     const std::string name = ggml_get_name(tensor);
     const auto dash = name.rfind('-');
     const auto layer = dash == std::string::npos ? std::string() : name.substr(dash + 1);
+    const bool visual_block = name == "layer_out-0" || name == "layer_out-1"
+                           || name == "layer_out-48" || name == "layer_out-49";
     const bool selected = name == "embd_norm" || name == "projected" || name.rfind("l_out-", 0) == 0
-        || name == "after_posemb" || name == "encoder_out" || name == "layer_out-0" || name == "layer_out-49"
+        || name == "after_posemb" || name == "encoder_out" || visual_block
         || ((name.rfind("attn_norm-", 0) == 0 || name.rfind("Qcur-", 0) == 0
              || name.rfind("attn_out-", 0) == 0 || name.rfind("attn_gated-", 0) == 0
-             || name.rfind("ffn_gate-", 0) == 0)
-            && (layer == "0" || layer == "3" || layer == "4"));
+             || name.rfind("ffn_norm-", 0) == 0 || name.rfind("ffn_gate-", 0) == 0
+             || name.rfind("ffn_swiglu-", 0) == 0)
+            && (layer == "0" || layer == "1" || layer == "2" || layer == "3" || layer == "4"));
     if (query) {
         return selected && tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor);
     }
     auto occurrence = trace.occurrences[name]++;
-    if (occurrence == 0 || name == "projected") {
+    if (occurrence == 0 || name == "projected" || visual_block || name == "after_posemb" || name == "encoder_out") {
         std::vector<float> values(ggml_nelements(tensor));
         ggml_backend_tensor_get(tensor, values.data(), 0, values.size() * sizeof(float));
         const auto suffix = occurrence == 0 ? std::string() : "." + std::to_string(occurrence);

@@ -269,7 +269,7 @@ impl<'a> Vision<'a> {
                 vec_add_into(&down, output);
             }
             #[cfg(feature = "parity-trace")]
-            if layer == 0 || layer + 1 == DEPTH {
+            if layer < 2 || layer + 2 >= DEPTH {
                 super::trace("muse-glimmer.layer_out", Some(layer), grid.order.len(), &x);
             }
         }

@@ -8,8 +8,7 @@ use crate::core::thread_pool::ComputePool;
 use crate::models::llama::trunk::forward::run_attention_chunked;
 use crate::ops::nn::{checked_len, Linear};
 use crate::ops::{
-    rms_norm, rms_norm_inplace, rms_unit_inplace, rope_norm, sigmoid_inplace, silu_mul_inplace,
-    vec_add_into, vec_mul_inplace,
+    rms_norm, rms_norm_inplace, rms_unit_inplace, rope_norm, silu_mul_inplace, vec_add_into,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -433,14 +432,14 @@ impl<'m, 'a> Session<'m, 'a> {
         for (index, (layer, cache)) in layers.iter().zip(&mut self.cache).enumerate() {
             let _ = index;
             #[cfg(feature = "parity-trace")]
-            let trace_layer = matches!(index, 0 | 3 | 4);
+            let trace_layer = index <= 4;
             for (row, out) in x
                 .chunks_exact(hidden)
                 .zip(normalized.chunks_exact_mut(hidden))
             {
                 rms_norm(row, &layer.attn_norm, out, eps);
             }
-            let [mut q, mut k, v, mut gate] = Linear::forward_group(
+            let [mut q, mut k, v, gate] = Linear::forward_group(
                 [&layer.q, &layer.k, &layer.v, &layer.gate],
                 exec,
                 &normalized,
@@ -492,8 +491,10 @@ impl<'m, 'a> Session<'m, 'a> {
             if trace_layer {
                 trace("muse-glimmer.attn_out", Some(index), rows, &attn);
             }
-            sigmoid_inplace(&mut gate);
-            vec_mul_inplace(&gate, &mut attn);
+            // A rounded sigmoid can shift the next projection to a different activation bin.
+            for (value, gate) in attn.iter_mut().zip(gate) {
+                *value /= 1.0 + (-gate).exp();
+            }
             #[cfg(feature = "parity-trace")]
             if trace_layer {
                 trace("muse-glimmer.attn_gated", Some(index), rows, &attn);
@@ -513,9 +514,14 @@ impl<'m, 'a> Session<'m, 'a> {
                 Linear::forward_group([&layer.ffn_gate, &layer.ffn_up], exec, &normalized, rows)?;
             #[cfg(feature = "parity-trace")]
             if trace_layer {
+                trace("muse-glimmer.ffn_norm", Some(index), rows, &normalized);
                 trace("muse-glimmer.ffn_gate", Some(index), rows, &gate);
             }
             silu_mul_inplace(&gate, &mut up);
+            #[cfg(feature = "parity-trace")]
+            if trace_layer {
+                trace("muse-glimmer.ffn_swiglu", Some(index), rows, &up);
+            }
             let [mut down] = Linear::forward_group([&layer.ffn_down], exec, &up, rows)?;
             for row in down.chunks_exact_mut(hidden) {
                 rms_norm_inplace(row, &layer.post_ffn, POST_NORM_EPS);
