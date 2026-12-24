@@ -161,15 +161,14 @@ slots = 13 * seconds + (tail + 7) // 8
 引擎那一侧的时间戳是**准的**（0.00-3.12 与 3.52-7.14，正好是那两个 TTS
 片段）。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
+### 4.2 设备路径的一个限制：arena 装不下长输出预算
+
+设备的常驻解码器把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
+输出预算）增长，而 arena 必须 ≤ 卡的 `maxStorageBufferRange` ⇒ **输出预算
+在设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token，见 §5.1）。这一条记在
+`docs/develop/TODO.md`（TODO-145）。
+
 其余的缺口见 `docs/develop/TODO.md`。
-
----
-
-## 4.2 设备路径的一个限制：arena 装不下长输出预算
-
-见 §5.1：设备的常驻解码器把整个 KV 缓存放在一个 arena 里，arena 随容量
-增长，于是**输出预算**成了设备上的硬上限（RTX 3060 Ti 上 ≈ 17 600
-token）。这一条记在 `docs/develop/TODO.md`（TODO-145）。
 
 ---
 
