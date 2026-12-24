@@ -430,7 +430,9 @@ fn device_chain_seed(
 /// variable to 0 to keep the two submissions apart.
 #[cfg(feature = "vulkan")]
 fn device_chain_merge(scratch: &Qwen35Scratchpad) -> bool {
-    if std::env::var("RMI_QWEN4_VULKAN_CHAIN_MERGE").as_deref() == Ok("0") {
+    // The chain reads the same switch: it has to know whether a recurrent
+    // layer is one submission or two before it records the next one.
+    if !crate::vulkan::qwen4_chain::chain_merge_enabled() {
         return false;
     }
     device_chain(scratch)
@@ -472,6 +474,24 @@ fn device_chain_shared_expert(
     pool: &ComputePool,
 ) -> Result<(), String> {
     let n_embd = expert_input.len() / rows.max(1);
+    // The device's shared expert computed the term. With the scale on the
+    // device the routed output it wrote already carries the scaled shared
+    // term, and the host has nothing to add. With the scale on the host
+    // the term comes back, and the host scales it with the same sigmoid
+    // the CPU path uses, so the two paths agree bit for bit.
+    let device_term = if crate::vulkan::qwen4_chain::shared_expert_on_device() {
+        if device_chain_shared_scale_on_device(scratch) {
+            None
+        } else {
+            Some(device_chain_read_shared_term(scratch, rows)?)
+        }
+    } else {
+        None
+    };
+    if device_term.is_none() && crate::vulkan::qwen4_chain::shared_expert_on_device() {
+        // The device scaled the term itself.
+        return Ok(());
+    }
     for token in 0..rows {
         let row = &expert_input[token * n_embd..(token + 1) * n_embd];
         let target = &mut scratch.buf[token * n_embd..(token + 1) * n_embd];
@@ -481,19 +501,60 @@ fn device_chain_shared_expert(
             &mut scratch.prepared,
             pool,
         )?;
-        crate::models::qwen35::trunk::moe::add_shared_expert(
-            moe,
-            moe_cfg,
-            row,
-            target,
-            &mut scratch.prepared,
-            pool,
-            gate,
-            layer,
-            base + token,
-        )?;
+        match &device_term {
+            Some(term) => {
+                let term = &term[token * n_embd..(token + 1) * n_embd];
+                crate::models::qwen35::trunk::moe::add_shared_expert_term(
+                    moe,
+                    moe_cfg,
+                    target,
+                    term,
+                    gate,
+                    layer,
+                    base + token,
+                )?;
+            }
+            None => {
+                crate::models::qwen35::trunk::moe::add_shared_expert(
+                    moe,
+                    moe_cfg,
+                    row,
+                    target,
+                    &mut scratch.prepared,
+                    pool,
+                    gate,
+                    layer,
+                    base + token,
+                )?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether the device scales the shared expert's term itself.
+#[cfg(feature = "vulkan")]
+fn device_chain_shared_scale_on_device(scratch: &Qwen35Scratchpad) -> bool {
+    scratch
+        .qwen4
+        .as_ref()
+        .and_then(|q| q.vulkan_chain.as_ref())
+        .map(|chain| chain.shared_scale_on_device())
+        .unwrap_or(false)
+}
+
+/// Read the device's shared expert term back, for the host to scale.
+#[cfg(feature = "vulkan")]
+fn device_chain_read_shared_term(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+) -> Result<Vec<f32>, String> {
+    let chain = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_chain.as_mut())
+        .ok_or("the device chain disappeared")?;
+    chain.read_shared_term(rows)
 }
 
 /// The head of a layer on the device chain.
@@ -1211,18 +1272,19 @@ impl<'a> HybridTrunk<'a> {
             let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
                 .ok_or("the device chain disappeared")?;
 
-            if !crate::vulkan::qwen4_chain::shared_expert_on_device() {
-                device_chain_shared_expert(
-                    scratch,
-                    n_tokens,
-                    il,
-                    base,
-                    &expert_input,
-                    moe,
-                    moe_cfg,
-                    pool,
-                )?;
-            }
+            // The host always scales the shared expert: with the device's
+            // shared expert the term comes back from the device, and
+            // without it the host computes the term itself.
+            device_chain_shared_expert(
+                scratch,
+                n_tokens,
+                il,
+                base,
+                &expert_input,
+                moe,
+                moe_cfg,
+                pool,
+            )?;
             add_stage_time(|t| &mut t.moe_us, moe_started);
             return Ok(());
         }
@@ -1328,18 +1390,19 @@ impl<'a> HybridTrunk<'a> {
         // device's routed output is the routed term, and the shared term is
         // added to it here with the same code the host path uses, so both
         // paths see the same number.
-        if !crate::vulkan::qwen4_chain::shared_expert_on_device() {
-            device_chain_shared_expert(
-                scratch,
-                n_tokens,
-                il,
-                base,
-                &expert_input,
-                moe,
-                moe_cfg,
-                pool,
-            )?;
-        }
+        // The host always scales the shared expert: with the device's
+        // shared expert the term comes back from the device, and without
+        // it the host computes the term itself.
+        device_chain_shared_expert(
+            scratch,
+            n_tokens,
+            il,
+            base,
+            &expert_input,
+            moe,
+            moe_cfg,
+            pool,
+        )?;
         add_stage_time(|t| &mut t.moe_us, moe_started);
         Ok(())
     }
