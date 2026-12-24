@@ -195,9 +195,41 @@ JSON 对象的字符串**（OpenAI 的转写接口只有一个 `text` 字段，�
 
 ### 5.1 设备路径
 
-**文本塔**走仓库既有的 `qwen3vl` 设备会话（0.6B 那族用的同一个），
-**音频塔**在 CPU 上——这一族没有音频塔的设备路径（CLI 会打
-`compute requested=Vulkan backend=partial mode=audio`）。
+**文本塔**走仓库既有的 `qwen3vl` 设备会话（0.6B 那族用的同一个）。
+
+**音频塔**也有一半在设备上：**Transformer 与 projector** 走设备
+（`src/models/qwen3/asr/device.rs`），**卷积栈**仍在 CPU 上——三次
+stride-2 卷积的输入只有 128 条 mel，输出每个 token 一行 7 680 个数，
+搬上设备反而比留在 CPU 慢（卷积占整座塔的 0.5 s，Transformer 占 3.9 s）。
+
+实测（RTX 3060 Ti，104 个 token 的窗口）：
+
+| | CPU | 设备 |
+| --- | --- | --- |
+| 卷积栈 | 0.49 s | 0.49 s（CPU） |
+| Transformer + projector | **3.86 s** | **0.31 s**（12×） |
+| 音频嵌入与对方的相对 L2 | — | **9.4e-7**（最大绝对偏差 1.1e-7） |
+| 端到端的答案 | — | **逐字相同** |
+
+设备那侧的算术顺序与 CPU 不同（matmul 的归约分到 lane 上、注意力是
+online softmax、LayerNorm 是树形归约），所以两边**不逐位相同**，但差的是
+舍入的量级：音频嵌入相对 L2 **9.4e-7**，答案逐字相同。门在
+`src/models/qwen3/asr/device_tests.rs`（相对 L2 ≤ 1e-5）。
+
+设备的算子有三个是这条路线**新写**的（`shaders/glsl/`）：
+
+| shader | 做什么 |
+| --- | --- |
+| `layer_norm.comp` | 逐行的 LayerNorm（均值与**总体**方差，带 weight 与 bias） |
+| `add_bias.comp` | 把一个 bias 加到区域的每一行（投影核不带 bias） |
+| `bias_gelu.comp` | 上游的 `erf` GELU（仓库里已有，这条路线复用） |
+
+权重**原样**上设备：GGUF 的投影是行主序 `[n_out][n_in]`，而共享的 matmul
+kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转置）。
+
+**0.6B 那条路线仍然在 CPU 上跑音频塔**：它的 mmproj 是 **Q8_0**，而设备
+的 Q8_0 投影与主机的 Q8_0 契约对不上（两边的音频嵌入差 **4%**，见
+TODO-146）⇒ 这条路线只对**浮点权重**（F16/BF16）开放设备路径。
 
 设备上有一个**容量上限**：常驻解码器把**整个 KV 缓存放在同一个 arena**
 里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的

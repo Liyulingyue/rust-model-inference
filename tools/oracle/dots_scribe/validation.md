@@ -137,6 +137,44 @@ land exactly on the two clips.
 The card: **NVIDIA GeForce RTX 3060 Ti**.  Its `maxStorageBufferRange` is
 **4 294 967 295** (4 GiB − 1, the driver's value for this device).
 
+### The audio tower
+
+The tower's **Transformer and projector** run on the device
+(`src/models/qwen3/asr/device.rs`); its convolution stack stays on the
+host.  Measured over the 104-token window:
+
+| | CPU | device |
+| --- | --- | --- |
+| the convolution stack | 0.49 s | 0.49 s (the host) |
+| the Transformer and the projector | **3.86 s** | **0.31 s** (12x) |
+| the audio embeddings' relative L2 against the host's | -- | **9.4e-7** (the largest absolute difference is 1.1e-7) |
+| the answer | -- | **byte identical** |
+
+The device reduces in a different order -- the matmul kernels reduce across
+lanes, the attention's softmax is online, the LayerNorm's reduction is a
+tree -- so the two sides are not bit for bit equal.  They are equal to
+within the rounding: the relative L2 of the embeddings is 9.4e-7 and the
+answer is byte identical.  The gate is in
+`src/models/qwen3/asr/device_tests.rs` (relative L2 <= 1e-5), and it runs
+against this checkpoint with `RMI_QWEN3A_MMPROJ` set.
+
+Three shaders are new for this path (`shaders/glsl/`): `layer_norm.comp`
+(a row-wise LayerNorm with the population variance), `add_bias.comp` (the
+bias of a projection, which the projection kernels do not carry) and the
+repository's `bias_gelu.comp` (the upstream's `erf` GELU, reused).
+
+The weights go to the device **as they are**: the GGUF stores a projection
+row-major `[n_out][n_in]`, and that is the layout the shared matmul kernels
+read, so the host does not repack 600 MB.
+
+**The 0.6B member of the family stays on the host**: its mmproj is Q8_0,
+and the device's Q8_0 projection does not reproduce the host's Q8_0
+contract for this shape -- the two sides' embeddings are 4% apart.  The
+device path is therefore open to the **float** formats (F16/BF16) only;
+see TODO-146.
+
+### The text tower
+
 The device's resident decoder keeps the **whole KV cache in one arena**, so
 the arena grows with the *capacity* -- the prompt plus the output budget:
 

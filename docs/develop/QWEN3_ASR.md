@@ -362,6 +362,20 @@ for time_index in 0..time {
 
 ---
 
+## 4.7 音频塔的设备路径
+
+音频塔的 **Transformer 与 projector** 有一条设备路径
+（`src/models/qwen3/asr/device.rs`），卷积栈仍在 CPU 上。BF16 权重下，两边
+的音频嵌入相对 L2 是 **9.4e-7**，答案逐字相同（dots.scribe-mini 那条路线
+的实测，设备快 12 倍）。
+
+**Q8_0 权重没有设备契约**：0.6B 这族的 mmproj 是 Q8_0，设备与主机的音频
+嵌入差 **4%**（每一行都差，不是逐层累积的漂移）⇒ 设备路径对 Q8_0 直接
+说「不支持」，塔留在 CPU 上，行为与改动前**一模一样**。原因与下一步记在
+`docs/develop/TODO.md`（TODO-146）。
+
+---
+
 ## 5. 不要碰的地方
 
 - **`apply_conv2d` 的字节切片模式 `bytes[oc * patch_len * 2..]`** —— 这是 `[oc, ic, ky, kx]` layout 的隐式依赖。任何 SIMD tile 重构都要么保留这个模式，要么显式加载时重排。

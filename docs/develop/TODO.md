@@ -6905,3 +6905,52 @@ token 数与该动的旋钮 `--max-tokens`），`--compute auto` 则退回 CPU�
 `src/models/dots_scribe/runtime.rs`（错误说明）、
 `docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、
 TODO-142（dots.scribe 的解码约束）。
+
+### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-25 的 dots.scribe-mini 适配收尾时
+量出来的；音频塔的**浮点权重**（F16/BF16）已经有设备路径，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**现象**：音频塔的设备路径（`src/models/qwen3/asr/device.rs`）已经跑通，
+但它只对**浮点权重**开放。0.6B 那族的 mmproj 是 **Q8_0**，设备与主机的
+音频嵌入差 **4%**（相对 L2 0.0527）——每一行都差 4~6%，不是逐层累积的
+漂移，而是第一层就已经不同。
+
+| 权重 | 设备与主机的音频嵌入（相对 L2） |
+| --- | --- |
+| BF16（dots.scribe-mini 的 mmproj） | **9.4e-7** ✓ |
+| Q8_0（0.6B 那族的 mmproj） | **5.3e-2** ✗ |
+
+**已经查到的**：BF16 那一侧说明**管线的结构是对的**（同样的算子、同样的
+布局、同样的顺序），所以差在 **Q8_0 专属**的那一步——激活的 Q8_0 量化
+与/或设备的 Q8_0 matmul（`token_rows > 1` 时走的是 tiled 的那条路）。
+
+两边各自的契约是清楚的：
+
+* 主机（`src/models/qwen3/asr/mel_encoder.rs`）：`quantize_q8_0_into` 把
+  激活量化成 int8 + **F16 收窄**的 scale，再用 `forward_prepared` 做
+  int32 点积；
+* 设备（`src/vulkan/ops.rs`）：`quantize_q8_0.comp` 量化（模式由主机的
+  归约方式决定），`q8_matmul_tiled_dp4a.comp` 做 int32 点积。
+
+还没查清的是这两者为什么对不上——可能性有：量化的**舍入模式**
+（`round_away` 与 `round_even_stable`）、scale 的收窄、或者 tiled kernel
+的 **block scale** 应用位置。
+
+**要做什么**：
+
+1. **先量**：把 0.6B 的 mmproj 在主机上量化一次，把量化后的 int8 与
+   scale 导出来，再让设备量化同一段激活 ⇒ 逐块比对 int8 与 scale ⇒
+   差在量化还是在点积。
+2. 若差在量化：对齐 `cpu_mode`（`quantize_q8_0.comp` 的模式选择）。
+3. 若差在点积：查 tiled kernel 的 block scale 与主机 `forward_prepared`
+   的乘法顺序。
+4. **门**：Q8_0 的相对 L2 ≤ 1e-5（与 BF16 同一个门），加上 0.6B 的转写
+   文本不变。
+
+**关联**：`src/models/qwen3/asr/device.rs`（设备路径与它的格式门）、
+`src/models/qwen3/asr/mel_encoder.rs`（主机的 Q8_0 路径）、
+`src/vulkan/ops.rs`（Q8_0 的量化与 matmul）、
+`shaders/glsl/quantize_q8_0.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
+`docs/develop/QWEN3_ASR.md`。

@@ -11,5 +11,9 @@
 //! - `runtime` depends on `core::*`, `format::*`, `models::qwen3::base`,
 //!   and `super::audio_processor` and `super::model`.
 
+#[cfg(feature = "vulkan")]
+pub mod device;
+#[cfg(all(test, feature = "vulkan"))]
+mod device_tests;
 pub mod mel_encoder;
 pub mod model;

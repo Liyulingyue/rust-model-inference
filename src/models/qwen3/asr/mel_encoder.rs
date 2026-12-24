@@ -64,10 +64,10 @@ struct F16Tensor {
 }
 
 pub(in crate::models::qwen3) struct AudioLinear {
-    weight: Weight<'static>,
-    input: usize,
-    output: usize,
-    bias: Vec<f32>,
+    pub(in crate::models::qwen3) weight: Weight<'static>,
+    pub(in crate::models::qwen3) input: usize,
+    pub(in crate::models::qwen3) output: usize,
+    pub(in crate::models::qwen3) bias: Vec<f32>,
 }
 
 struct Conv2dWeights {
@@ -115,15 +115,15 @@ impl AudioEmbeddings {
     }
 }
 
-struct AudioTransformerLayer {
-    ln1: LayerNormWeights,
-    q: AudioLinear,
-    k: AudioLinear,
-    v: AudioLinear,
-    output: AudioLinear,
-    ln2: LayerNormWeights,
-    up: AudioLinear,
-    down: AudioLinear,
+pub(in crate::models::qwen3) struct AudioTransformerLayer {
+    pub(in crate::models::qwen3) ln1: LayerNormWeights,
+    pub(in crate::models::qwen3) q: AudioLinear,
+    pub(in crate::models::qwen3) k: AudioLinear,
+    pub(in crate::models::qwen3) v: AudioLinear,
+    pub(in crate::models::qwen3) output: AudioLinear,
+    pub(in crate::models::qwen3) ln2: LayerNormWeights,
+    pub(in crate::models::qwen3) up: AudioLinear,
+    pub(in crate::models::qwen3) down: AudioLinear,
 }
 
 struct AudioScratch {
@@ -152,6 +152,12 @@ pub struct Qwen3AudioModel {
     post_ln: LayerNormWeights,
     projector_1: AudioLinear,
     projector_2: AudioLinear,
+    /// The Transformer's device session, when the policy asked for one.
+    ///
+    /// The convolution stack stays on the host, so the session owns the
+    /// Transformer and the projector only.
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<Option<super::device::AudioDevice>>,
     #[cfg(test)]
     encoded_window_tokens: std::sync::Mutex<Vec<usize>>,
 }
@@ -288,9 +294,68 @@ impl Qwen3AudioModel {
             post_ln,
             projector_1,
             projector_2,
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             #[cfg(test)]
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Put the Transformer's device session in place, when the policy asks
+    /// for one.
+    ///
+    /// The audio tower is a **partial** device path: the convolution stack
+    /// stays on the host whatever the policy says.  So a device that cannot
+    /// host the Transformer is a note, not an error -- the tower runs on the
+    /// host and says so.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device(&self) {
+        self.enable_device_with(crate::compute::ComputePolicy::legacy());
+    }
+
+    /// The same, with the policy spelled out.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device_with(&self, policy: crate::compute::ComputePolicy) {
+        if policy == crate::compute::ComputePolicy::Cpu {
+            return;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("[GPU] Qwen3-ASR audio tower unavailable: {error}");
+                return;
+            }
+        };
+        // The widest window the tower sees: eight chunks of a hundred
+        // frames, thirteen tokens each.
+        let max_tokens = (WINDOW_FRAMES / CHUNK_FRAMES) * 13;
+        match super::device::AudioDevice::new(
+            context,
+            self.config.hidden,
+            self.config.ffn,
+            self.config.heads,
+            self.config.projection,
+            self.config.epsilon,
+            max_tokens,
+            &self.layers,
+            &self.post_ln,
+            &self.projector_1,
+            &self.projector_2,
+        ) {
+            Ok(device) => {
+                if let Ok(mut guard) = self.device.lock() {
+                    *guard = Some(device);
+                }
+                eprintln!("[GPU] Qwen3-ASR audio tower: the Transformer runs on the device");
+            }
+            Err(error) => {
+                eprintln!(
+                    "[GPU] Qwen3-ASR audio tower unavailable: {error}. \
+                     The tower runs on the host."
+                );
+            }
+        }
     }
 
     pub(crate) fn encode(&self, windows: &[MelWindow]) -> Result<AudioEmbeddings, String> {
@@ -355,6 +420,20 @@ impl Qwen3AudioModel {
             .map_err(|_| "Audio test counter poisoned".to_string())?
             .push(hidden.tokens);
         add_position_embeddings(&mut hidden, &self.positions, self.config.hidden)?;
+        #[cfg(feature = "vulkan")]
+        if let Some(values) = self.encode_window_on_device(&hidden)? {
+            eprintln!(
+                "    [enc-window] tokens={} conv={:.3}s device={:.3}s",
+                hidden.tokens,
+                (tw1 - tw0).as_secs_f64(),
+                (std::time::Instant::now() - tw1).as_secs_f64(),
+            );
+            return Ok(AudioEmbeddings {
+                values,
+                tokens: hidden.tokens,
+                dim: self.config.projection,
+            });
+        }
         let head_dim = self
             .config
             .hidden
@@ -482,6 +561,31 @@ impl Qwen3AudioModel {
             tokens: hidden.tokens,
             dim: self.config.projection,
         })
+    }
+
+    /// Run the Transformer and the projector on the device.
+    ///
+    /// `Ok(None)` means the tower has no device session, so the caller runs
+    /// the host path.  A device that fails mid-run is a fallback, not an
+    /// error: the tower is a partial device path, and the host's answer is
+    /// the same one.
+    #[cfg(feature = "vulkan")]
+    fn encode_window_on_device(&self, hidden: &AudioHidden) -> Result<Option<Vec<f32>>, String> {
+        let mut guard = self
+            .device
+            .lock()
+            .map_err(|_| "Audio device lock poisoned".to_string())?;
+        let Some(device) = guard.as_mut() else {
+            return Ok(None);
+        };
+        match device.encode(&hidden.values, hidden.tokens) {
+            Ok(values) => Ok(Some(values)),
+            Err(error) => {
+                eprintln!("[GPU] Qwen3-ASR audio tower: {error}. The tower runs on the host.");
+                *guard = None;
+                Ok(None)
+            }
+        }
     }
 
     fn encode_convolution(&self, window: &MelWindow) -> Result<AudioHidden, String> {
@@ -2047,6 +2151,8 @@ mod tests {
             post_ln: norm(),
             projector_1: zero_q8_linear(hidden, hidden),
             projector_2: zero_q8_linear(hidden, hidden),
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -3016,6 +3122,8 @@ mod tests {
             },
             projector_1: zero_q8_linear(32, 32),
             projector_2: zero_q8_linear(32, 32),
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         }
     }

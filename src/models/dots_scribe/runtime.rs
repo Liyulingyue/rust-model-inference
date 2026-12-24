@@ -53,6 +53,8 @@ impl ScribeRuntime {
     ) -> Result<Self, String> {
         let audio = Qwen3AudioModel::from_source(audio_source, decoder.pool())
             .map_err(|error| format!("dots.scribe audio tower: {error}"))?;
+        #[cfg(feature = "vulkan")]
+        audio.enable_device();
         if audio.config().projection != decoder.config().n_embd {
             return Err(format!(
                 "dots.scribe audio projection width {} does not match the decoder's {}",

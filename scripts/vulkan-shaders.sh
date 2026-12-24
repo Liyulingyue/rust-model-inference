@@ -107,6 +107,8 @@ shader_names=(
     keepalive
     silu_mul
     add
+    add_bias
+    layer_norm
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
