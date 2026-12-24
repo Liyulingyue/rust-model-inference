@@ -127,7 +127,7 @@ enum Backend {
     /// mmproj metadata says which.
     VibeVoice(VibeVoiceBackend),
     CohereAsr(CohereAsrBackend),
-    AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
+    AudioEnhancement(Arc<crate::models::audio_enhancement::Model>),
     Tts(TtsBackend),
     TagSpeech(speech_output::SpeechBackend),
     AudioChat(audio_chat::AudioChatBackend),
@@ -1620,7 +1620,10 @@ fn build_backend(
     }
     if options.enhance {
         return Ok(Arc::new(Backend::AudioEnhancement(Arc::new(
-            crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?,
+            crate::models::audio_enhancement::Model::load(
+                &options.model,
+                options.compute_policy(),
+            )?,
         ))));
     }
     options.validate_compute_mode()?;
