@@ -170,6 +170,20 @@ impl Qwen3VulkanSession {
     ) -> Result<(), VulkanError> {
         self.reserve_dense_rows(&dense_weights(model)?, rows)
     }
+
+    pub(crate) fn resize_for_request(
+        self,
+        model: &Qwen3Model,
+        capacity: usize,
+        precision: GpuPrecision,
+    ) -> Result<Self, VulkanError> {
+        self.resize_empty(
+            &dense_weights(model)?,
+            capacity,
+            capacity.min(crate::core::prefill::DEFAULT_PREFILL_BATCH_SIZE),
+            precision,
+        )
+    }
 }
 
 fn dense_shape(model: &Qwen3Model, kv_format: KvFormat) -> DenseShape {

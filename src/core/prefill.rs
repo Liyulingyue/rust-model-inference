@@ -53,9 +53,27 @@ pub fn checked_prefill_batch_size(value: Option<usize>) -> Result<usize, String>
 /// `batch_size == 1` reduces to `0..1, 1..2, 2..3, …` — the legacy
 /// per-token loop.
 pub(crate) fn prefill_chunks(len: usize, batch_size: usize) -> impl Iterator<Item = Range<usize>> {
-    (0..len)
-        .step_by(batch_size)
-        .map(move |start| start..(start + batch_size).min(len))
+    prefill_chunks_with_balance(len, batch_size, false)
+}
+
+/// Use the minimum number of chunks and optionally distribute rows evenly
+/// among them. The larger chunks come first.
+pub(crate) fn prefill_chunks_with_balance(
+    len: usize,
+    batch_size: usize,
+    balance: bool,
+) -> impl Iterator<Item = Range<usize>> {
+    let count = len.div_ceil(batch_size);
+    let (rows, extra) = if balance && count != 0 {
+        (len / count, len % count)
+    } else {
+        (batch_size, 0)
+    };
+    (0..count).map(move |index| {
+        let start = index * rows + index.min(extra);
+        let size = (rows + usize::from(index < extra)).min(len - start);
+        start..start + size
+    })
 }
 
 /// Dispatch skeleton for trunks that can process a contiguous chunk of
@@ -185,6 +203,35 @@ mod tests {
     fn prefill_chunks_with_batch_larger_than_input_yields_single_chunk() {
         let ranges = prefill_chunks(3, 16).collect::<Vec<_>>();
         assert_eq!(ranges, [0..3]);
+    }
+
+    #[test]
+    fn balanced_prefill_chunks_cover_input_with_no_short_tail() {
+        for (len, batch_size) in [
+            (0, 64),
+            (1, 1),
+            (17, 64),
+            (64, 64),
+            (65, 64),
+            (128, 64),
+            (4033, 64),
+        ] {
+            let chunks: Vec<_> = prefill_chunks_with_balance(len, batch_size, true).collect();
+            assert_eq!(chunks.len(), len.div_ceil(batch_size));
+            let mut next = 0;
+            for chunk in &chunks {
+                assert_eq!(chunk.start, next);
+                assert!(!chunk.is_empty() && chunk.len() <= batch_size);
+                assert!(chunk.len().abs_diff(chunks[0].len()) <= 1);
+                if len > batch_size && batch_size == 64 {
+                    assert!(chunk.len() >= 32);
+                }
+                next = chunk.end;
+            }
+            assert_eq!(next, len);
+        }
+        assert!(prefill_chunks_with_balance(103, 64, true).eq([0..52, 52..103]));
+        assert!(prefill_chunks_with_balance(143, 64, true).eq([0..48, 48..96, 96..143]));
     }
 
     // -- Smoke test: a toy ChunkedPrefill implementation that just

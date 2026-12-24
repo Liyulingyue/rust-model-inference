@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word; uint output_word; uint weight_word; uint bias_word;
+    uint width; uint rows; float eps;
+} pc;
+shared float partial[64];
+shared float mean;
+shared float scale;
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = row * pc.width;
+    float sum = 0.0;
+    for (uint i = lane; i < pc.width; i += 64u)
+        sum += arena.data[pc.input_word + base + i];
+    partial[lane] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) partial[lane] += partial[lane + s];
+        barrier();
+    }
+    if (lane == 0u) mean = partial[0] / float(pc.width);
+    barrier();
+    sum = 0.0;
+    for (uint i = lane; i < pc.width; i += 64u) {
+        float x = arena.data[pc.input_word + base + i] - mean;
+        sum += x * x;
+    }
+    partial[lane] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) partial[lane] += partial[lane + s];
+        barrier();
+    }
+    if (lane == 0u) scale = inversesqrt(partial[0] / float(pc.width) + pc.eps);
+    barrier();
+    for (uint i = lane; i < pc.width; i += 64u) {
+        precise float x = (arena.data[pc.input_word + base + i] - mean) * scale;
+        precise float y = x * arena.data[pc.weight_word + i] + arena.data[pc.bias_word + i];
+        arena.data[pc.output_word + base + i] = y;
+    }
+}

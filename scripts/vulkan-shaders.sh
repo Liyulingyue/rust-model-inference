@@ -16,6 +16,10 @@ shader_names=(
     stream_scan
     stream_vector
     bias_gelu
+    bias_relu
+    fsmn_shift
+    layer_norm_rows
+    split_qkv_rows
     dory
     dory_matmul
     q8_matmul
@@ -115,8 +119,12 @@ shader_names=(
     q8_matmul_tiled_dp4a_transposed
     q8_matmul_tiled_dp4a_wide_transposed
     q8_matmul_tiled_dp4a_wide_add_transposed
+    q8_matmul_tiled_dp4a_compact
     f16_matmul_tiled
+    f16_weight_only_tiled
+    f16_prepared_tiled
     attention_scores_tiled
+    attention_prepared_f16_fused
     float_matmul_tiled
     float_matmul_small
     embedding_rope
@@ -289,6 +297,7 @@ check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
+        attention_prepared_f16_fused.spv) limit=128 ;;
         attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '

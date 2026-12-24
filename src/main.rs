@@ -134,6 +134,7 @@ fn dispatch_audio_arch(arch: &str) -> Result<AudioRoute, String> {
         | "paraformer"
         | "audio8_asr_infinite"
         | "cohere_asr_v2"
+        | "funasr_nano"
         | "hy_v3" => Ok(AudioRoute::Asr),
         "qwen2vl" | "qwen3vlmoe" => Ok(AudioRoute::Multimodal),
         "gemma4" => Ok(AudioRoute::Gemma4),
@@ -1976,6 +1977,7 @@ mod tests {
 
     #[test]
     fn architecture_aware_audio_dispatch_preserves_asr() {
+        assert_eq!(dispatch_audio_arch("funasr_nano").unwrap(), AudioRoute::Asr);
         assert_eq!(dispatch_audio_arch("qwen3vl").unwrap(), AudioRoute::Asr);
         assert_eq!(dispatch_audio_arch("hy_v3").unwrap(), AudioRoute::Asr);
         assert_eq!(

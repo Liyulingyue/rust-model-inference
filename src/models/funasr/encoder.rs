@@ -12,6 +12,8 @@
 //! The adaptor projects encoder output [T, 512] → [T, 1024] for the Qwen3 LLM:
 //!   linear1(512→2048) → relu → linear2(2048→1024) → 2 transformer layers
 
+use crate::compute::linear::{LinearBinding, LinearExecutor};
+use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::loader::load_static_weight;
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
@@ -25,6 +27,9 @@ use crate::ops::{
     vec_sub_scalar_inplace,
 };
 use std::sync::Arc;
+
+#[cfg(feature = "vulkan")]
+mod device;
 
 const LN_EPS: f32 = 1e-5;
 
@@ -79,6 +84,9 @@ pub struct FunAsrEncoder {
     tp_encoders: Vec<SanmLayer>,
     tp_norm: LayerNorm,
     adaptor: Adaptor,
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<Option<device::DeviceEncoder>>,
+    _source: Arc<dyn TensorSource>,
 }
 
 impl FunAsrEncoder {
@@ -139,46 +147,185 @@ impl FunAsrEncoder {
                 linear2,
                 blocks,
             },
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
+            _source: source,
         })
     }
 
     pub fn encode(&self, fbank: &[f32], t: usize) -> Result<Vec<f32>, String> {
+        self.encode_with_compute(fbank, t, ComputePolicy::Cpu)
+    }
+
+    pub(crate) fn encode_with_compute(
+        &self,
+        fbank: &[f32],
+        t: usize,
+        policy: ComputePolicy,
+    ) -> Result<Vec<f32>, String> {
         let d = self.config.input_size;
         let d_model = self.config.output_size;
-        if fbank.len() != t * d {
+        if t == 0 || t.checked_mul(d) != Some(fbank.len()) {
             return Err(format!("fbank len {} != {} * {}", fbank.len(), t, d));
         }
+        #[cfg(feature = "vulkan")]
+        let policy = if policy != ComputePolicy::Cpu
+            && !crate::ops::scalar_mode()
+            && !crate::core::thread_pool::gpu_matmul_disabled()
+            && self.linear_weights().iter().all(|linear| {
+                t.checked_mul(linear.out_dim)
+                    .is_some_and(|count| policy.shape_pays_for_dispatch(count))
+            }) {
+            match self.encode_resident(fbank, t, policy) {
+                Ok(Some(output)) => return Ok(output),
+                Ok(None) => policy,
+                Err(error) if policy == ComputePolicy::Auto => {
+                    log::warn!("FunASR resident encoder CPU fallback: {error}");
+                    ComputePolicy::Cpu
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            policy
+        };
+        let mut execution = EncoderExecution::new(self, t, policy)?;
 
         let n_head = self.config.attention_heads;
         let dk = d_model / n_head;
         let kernel = self.config.kernel_size;
 
-        let mut x =
-            self.sanm_layer_fwd(&self.enc0, fbank, t, d, d_model, n_head, dk, kernel, false);
+        let mut x = self.sanm_layer_fwd(
+            &self.enc0,
+            fbank,
+            t,
+            d,
+            d_model,
+            n_head,
+            dk,
+            kernel,
+            false,
+            &mut execution,
+        )?;
 
         for layer in &self.encoders {
-            x = self.sanm_layer_fwd(layer, &x, t, d_model, d_model, n_head, dk, kernel, true);
+            x = self.sanm_layer_fwd(
+                layer,
+                &x,
+                t,
+                d_model,
+                d_model,
+                n_head,
+                dk,
+                kernel,
+                true,
+                &mut execution,
+            )?;
         }
 
-        x = layernorm_fwd(&self.after_norm, &x, t, &self.pool);
+        x = layernorm_fwd_eps(
+            &self.after_norm,
+            &x,
+            t,
+            &self.pool,
+            self.config.layer_norm_eps,
+        );
 
         for layer in &self.tp_encoders {
-            x = self.sanm_layer_fwd(layer, &x, t, d_model, d_model, n_head, dk, kernel, true);
+            x = self.sanm_layer_fwd(
+                layer,
+                &x,
+                t,
+                d_model,
+                d_model,
+                n_head,
+                dk,
+                kernel,
+                true,
+                &mut execution,
+            )?;
         }
 
-        x = layernorm_fwd(&self.tp_norm, &x, t, &self.pool);
+        x = layernorm_fwd_eps(&self.tp_norm, &x, t, &self.pool, self.config.layer_norm_eps);
 
-        x = linear_fwd(&self.adaptor.linear1, &x, t, &self.pool);
-        relu_inplace(&mut x);
-        x = linear_fwd(&self.adaptor.linear2, &x, t, &self.pool);
+        x = execution.linear_relu_pair(&self.adaptor.linear1, &self.adaptor.linear2, &x, t)?;
 
         let adp_n_head = self.config.adp_attention_heads;
         let adp_dk = self.config.adp_llm_dim / adp_n_head;
         for layer in &self.adaptor.blocks {
-            x = self.adp_layer_fwd(layer, &x, t, self.config.adp_llm_dim, adp_n_head, adp_dk);
+            x = self.adp_layer_fwd(
+                layer,
+                &x,
+                t,
+                self.config.adp_llm_dim,
+                adp_n_head,
+                adp_dk,
+                &mut execution,
+            )?;
         }
 
         Ok(x)
+    }
+
+    fn linear_weights(&self) -> Vec<&Linear> {
+        let mut weights = Vec::new();
+        for layer in std::iter::once(&self.enc0)
+            .chain(&self.encoders)
+            .chain(&self.tp_encoders)
+        {
+            weights.extend([&layer.qkv, &layer.linear_out, &layer.ff_w1, &layer.ff_w2]);
+        }
+        weights.extend([&self.adaptor.linear1, &self.adaptor.linear2]);
+        for layer in &self.adaptor.blocks {
+            weights.extend([
+                &layer.q,
+                &layer.k,
+                &layer.v,
+                &layer.linear_out,
+                &layer.ff_w1,
+                &layer.ff_w2,
+            ]);
+        }
+        weights
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn encode_resident(
+        &self,
+        input: &[f32],
+        frames: usize,
+        policy: ComputePolicy,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let Some(context) = policy.context().map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        let mut slot = self
+            .device
+            .lock()
+            .map_err(|_| "FunASR device cache poisoned".to_string())?;
+        if slot
+            .as_ref()
+            .is_none_or(|device| device.capacity() < frames)
+        {
+            let setup = crate::vulkan::ops::timestamps_enabled().then(std::time::Instant::now);
+            let previous = slot.take();
+            *slot = Some(
+                device::DeviceEncoder::new(self, context, frames, previous)
+                    .map_err(|error| error.to_string())?,
+            );
+            if let Some(started) = setup {
+                eprintln!(
+                    "[gpu setup] encoder={:.3}ms",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        match slot.as_mut().unwrap().forward(input, frames, policy) {
+            Ok(output) => Ok(Some(output)),
+            Err(error) => {
+                *slot = None;
+                Err(error.to_string())
+            }
+        }
     }
 
     #[inline]
@@ -193,16 +340,17 @@ impl FunAsrEncoder {
         dk: usize,
         kernel: usize,
         residual: bool,
-    ) -> Vec<f32> {
-        let normed = layernorm_fwd(&layer.norm1, x, t, &self.pool);
+        execution: &mut EncoderExecution<'_>,
+    ) -> Result<Vec<f32>, String> {
+        let normed = layernorm_fwd_eps(&layer.norm1, x, t, &self.pool, self.config.layer_norm_eps);
 
-        let qkv = linear_fwd(&layer.qkv, &normed, t, &self.pool);
+        let qkv = execution.linear(&layer.qkv, &normed, t)?;
         let (q, k, v) = split_qkv(&qkv, t, out_dim);
 
         let fsmn = fsmn_shift_accumulate(&v, t, out_dim, kernel, &layer.fsmn, &self.pool);
 
-        let attn = multi_head_attention(&q, &k, &v, t, out_dim, n_head, dk, &self.pool);
-        let o = linear_fwd(&layer.linear_out, &attn, t, &self.pool);
+        let attn = execution.attention(&q, &k, &v, t, out_dim, n_head, dk)?;
+        let o = execution.linear(&layer.linear_out, &attn, t)?;
 
         let mut h = o;
         vec_add_into(&fsmn, &mut h);
@@ -210,13 +358,11 @@ impl FunAsrEncoder {
             vec_add_into(&x[..t * out_dim], &mut h);
         }
 
-        let normed2 = layernorm_fwd(&layer.norm2, &h, t, &self.pool);
-        let ff1 = linear_fwd(&layer.ff_w1, &normed2, t, &self.pool);
-        let mut ff1_relu = ff1;
-        relu_inplace(&mut ff1_relu);
-        let ff2 = linear_fwd(&layer.ff_w2, &ff1_relu, t, &self.pool);
+        let normed2 =
+            layernorm_fwd_eps(&layer.norm2, &h, t, &self.pool, self.config.layer_norm_eps);
+        let ff2 = execution.linear_relu_pair(&layer.ff_w1, &layer.ff_w2, &normed2, t)?;
 
-        add_residual(&h, &ff2, t * out_dim)
+        Ok(add_residual(&h, &ff2, t * out_dim))
     }
 
     #[inline]
@@ -228,25 +374,159 @@ impl FunAsrEncoder {
         dim: usize,
         n_head: usize,
         dk: usize,
-    ) -> Vec<f32> {
-        let normed = layernorm_fwd(&layer.norm1, x, t, &self.pool);
+        execution: &mut EncoderExecution<'_>,
+    ) -> Result<Vec<f32>, String> {
+        let normed = layernorm_fwd_eps(&layer.norm1, x, t, &self.pool, self.config.layer_norm_eps);
 
-        let q = linear_fwd(&layer.q, &normed, t, &self.pool);
-        let k = linear_fwd(&layer.k, &normed, t, &self.pool);
-        let v = linear_fwd(&layer.v, &normed, t, &self.pool);
-        let attn = multi_head_attention(&q, &k, &v, t, dim, n_head, dk, &self.pool);
-        let o = linear_fwd(&layer.linear_out, &attn, t, &self.pool);
+        let q = execution.linear(&layer.q, &normed, t)?;
+        let k = execution.linear(&layer.k, &normed, t)?;
+        let v = execution.linear(&layer.v, &normed, t)?;
+        let attn = execution.attention(&q, &k, &v, t, dim, n_head, dk)?;
+        let o = execution.linear(&layer.linear_out, &attn, t)?;
 
         let mut h = add_residual(x, &o, t * dim);
 
-        let normed2 = layernorm_fwd(&layer.norm2, &h, t, &self.pool);
-        let ff1 = linear_fwd(&layer.ff_w1, &normed2, t, &self.pool);
-        let mut ff1_relu = ff1;
-        relu_inplace(&mut ff1_relu);
-        let ff2 = linear_fwd(&layer.ff_w2, &ff1_relu, t, &self.pool);
+        let normed2 =
+            layernorm_fwd_eps(&layer.norm2, &h, t, &self.pool, self.config.layer_norm_eps);
+        let ff2 = execution.linear_relu_pair(&layer.ff_w1, &layer.ff_w2, &normed2, t)?;
 
         h = add_residual(&h, &ff2, t * dim);
-        h
+        Ok(h)
+    }
+}
+
+struct EncoderExecution<'a> {
+    pool: &'a ComputePool,
+    policy: ComputePolicy,
+    linear: LinearExecutor<'a, 'static>,
+    #[cfg(feature = "vulkan")]
+    attention: Option<crate::vulkan::ops::AttentionRuntime>,
+}
+
+impl<'a> EncoderExecution<'a> {
+    fn new(model: &'a FunAsrEncoder, frames: usize, policy: ComputePolicy) -> Result<Self, String> {
+        policy.check_build()?;
+        let bindings = model
+            .linear_weights()
+            .into_iter()
+            .map(|linear| LinearBinding::forward_preserving_f16(&linear.weight))
+            .collect();
+        let executor = LinearExecutor::new(policy, bindings, frames, Arc::clone(&model.pool))
+            .map_err(|error| error.to_string())?;
+        if policy == ComputePolicy::Vulkan && !executor.uses_vulkan() {
+            return Err("FunASR Vulkan encoder projections are unavailable".into());
+        }
+        let mut execution = Self {
+            pool: &model.pool,
+            policy,
+            linear: executor,
+            #[cfg(feature = "vulkan")]
+            attention: None,
+        };
+        #[cfg(feature = "vulkan")]
+        if let Some(context) = execution.linear.vulkan_context() {
+            let plane = frames
+                .checked_mul(model.config.adp_llm_dim.max(model.config.output_size))
+                .ok_or("FunASR attention size overflow")?;
+            match crate::vulkan::ops::AttentionRuntime::new(context, (plane, plane)) {
+                Ok(runtime) => execution.attention = Some(runtime),
+                Err(error) if policy == ComputePolicy::Auto => {
+                    log::warn!("FunASR attention CPU fallback: {error}")
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(execution)
+    }
+
+    fn linear(
+        &mut self,
+        linear: &Linear,
+        input: &[f32],
+        frames: usize,
+    ) -> Result<Vec<f32>, String> {
+        let id = self
+            .linear
+            .id_for(&linear.weight)
+            .map_err(|error| error.to_string())?;
+        let mut output = vec![0.; frames * linear.out_dim];
+        self.linear
+            .run(id, input, frames, &mut output)
+            .map_err(|error| error.to_string())?;
+        for row in output.chunks_exact_mut(linear.out_dim) {
+            vec_add_into(&linear.bias, row);
+        }
+        Ok(output)
+    }
+
+    fn linear_relu_pair(
+        &mut self,
+        first: &Linear,
+        second: &Linear,
+        input: &[f32],
+        frames: usize,
+    ) -> Result<Vec<f32>, String> {
+        let ids = [first, second].map(|linear| self.linear.id_for(&linear.weight));
+        let [first_id, second_id] = ids;
+        let mut output = vec![0.; frames * second.out_dim];
+        self.linear
+            .run_relu_pair(
+                [
+                    first_id.map_err(|e| e.to_string())?,
+                    second_id.map_err(|e| e.to_string())?,
+                ],
+                input,
+                &first.bias,
+                frames,
+                &mut output,
+            )
+            .map_err(|e| e.to_string())?;
+        for row in output.chunks_exact_mut(second.out_dim) {
+            vec_add_into(&second.bias, row);
+        }
+        Ok(output)
+    }
+
+    fn attention(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        frames: usize,
+        dim: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<Vec<f32>, String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(runtime) = &mut self.attention {
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: frames,
+                key_tokens: frames,
+                query_heads: heads,
+                key_value_heads: heads,
+                head_dim,
+                causal: false,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+            };
+            let mut output = vec![0.; q.len()];
+            match runtime.forward(q, k, v, &mut output, spec) {
+                Ok(()) => {
+                    self.policy
+                        .trace("funasr_attention", UsedBackend::Vulkan, frames);
+                    return Ok(output);
+                }
+                Err(error) if self.policy == ComputePolicy::Auto => {
+                    log::warn!("FunASR attention CPU fallback: {error}");
+                    self.attention = None;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        self.policy
+            .trace("funasr_attention", UsedBackend::Cpu, frames);
+        Ok(multi_head_attention(
+            q, k, v, frames, dim, heads, head_dim, self.pool,
+        ))
     }
 }
 
@@ -404,6 +684,16 @@ pub(crate) fn linear_fwd(lin: &Linear, input: &[f32], t: usize, pool: &ComputePo
 
 #[inline]
 pub(crate) fn layernorm_fwd(ln: &LayerNorm, x: &[f32], t: usize, pool: &ComputePool) -> Vec<f32> {
+    layernorm_fwd_eps(ln, x, t, pool, LN_EPS)
+}
+
+fn layernorm_fwd_eps(
+    ln: &LayerNorm,
+    x: &[f32],
+    t: usize,
+    pool: &ComputePool,
+    eps: f32,
+) -> Vec<f32> {
     let dim = ln.dim;
     let weight = &ln.weight;
     let bias = &ln.bias;
@@ -420,7 +710,7 @@ pub(crate) fn layernorm_fwd(ln: &LayerNorm, x: &[f32], t: usize, pool: &ComputeP
             let mean = (sum_f32(input_row) as f32) / dim as f32;
             let variance_sum = sum_sq_centered_f32(input_row, mean);
             let var = (variance_sum / dim as f64) as f32;
-            let rstd = 1.0 / (var + LN_EPS).sqrt();
+            let rstd = 1.0 / (var + eps).sqrt();
             // output[i] = (input[i] - mean) * rstd * weight[i] + bias[i]
             //
             // SIMD path (replaces the previous two scalar `for i in
@@ -894,6 +1184,70 @@ mod parity_tests {
     use crate::core::thread_pool::ComputePool;
     #[cfg(target_arch = "aarch64")]
     use crate::ops::kernel::{QuantizedTensor, Weight};
+
+    #[test]
+    fn encoder_projection_consumes_cpu_fallback_once() {
+        use super::{EncoderExecution, LinearBinding, LinearExecutor};
+        use crate::compute::ComputePolicy;
+        use crate::ops::kernel::Kernel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Counting(Arc<AtomicUsize>);
+        impl Kernel for Counting {
+            fn forward_prequantized(
+                &self,
+                _: &[u8],
+                _: &[f32],
+                _: &mut [f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) {
+                unreachable!()
+            }
+            fn forward(&self, input: &[f32], output: &mut [f32], _: usize, _: usize) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                output[0] = input[0] * 2.0;
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let linear = super::Linear {
+            weight: crate::ops::kernel::Weight {
+                kernel: Box::new(Counting(Arc::clone(&calls))),
+                ggml_type: crate::core::tensor::GGMLType::F32,
+                n_in: 1,
+                n_out: 1,
+            },
+            bias: vec![3.0],
+            in_dim: 1,
+            out_dim: 1,
+        };
+        let pool = Arc::new(ComputePool::new(2));
+        for policy in [ComputePolicy::Cpu, ComputePolicy::Auto] {
+            calls.store(0, Ordering::Relaxed);
+            let executor = LinearExecutor::new(
+                policy,
+                vec![LinearBinding::forward_preserving_f16(&linear.weight)],
+                3,
+                Arc::clone(&pool),
+            )
+            .unwrap();
+            let mut execution = EncoderExecution {
+                pool: &pool,
+                policy,
+                linear: executor,
+                #[cfg(feature = "vulkan")]
+                attention: None,
+            };
+            assert_eq!(
+                execution.linear(&linear, &[1.0, 2.0, 3.0], 3).unwrap(),
+                [5.0, 7.0, 9.0]
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+        }
+    }
 
     #[test]
     fn layernorm_rounds_sum_before_dividing_like_ggml() {

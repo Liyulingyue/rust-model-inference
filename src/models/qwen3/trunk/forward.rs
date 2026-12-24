@@ -194,6 +194,38 @@ impl Qwen3Model {
         self.generate_with_asr_trace(input, options, true, repetition_penalty)
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn generate_asr_cached(
+        &self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        repetition_penalty: f32,
+        cache: &mut Option<super::session::Qwen3DeviceCache>,
+    ) -> Result<Qwen3Generation, String> {
+        use crate::core::scratchpad::{KvFormat, KvLifecycle};
+        validate_generation(self, &input, &options)?;
+        let capacity = checked_session_capacity(
+            input.token_ids.len(),
+            options.max_new_tokens,
+            self.config.n_ctx,
+        )?;
+        let mut session = Qwen3Session::new_with_compute_cached(
+            self,
+            capacity,
+            KvFormat::F16,
+            KvLifecycle::Ephemeral,
+            ComputePolicy::legacy(),
+            Some(&mut *cache),
+        )?;
+        let result = session.generate_with_asr_trace(input, options, true, repetition_penalty);
+        if result.is_ok() {
+            if let (Some(cache), Some(gpu)) = (cache.as_mut(), session.gpu.take()) {
+                cache.session = Some(gpu);
+            }
+        }
+        result
+    }
+
     fn generate_with_asr_trace(
         &self,
         input: Qwen3Input<'_>,
