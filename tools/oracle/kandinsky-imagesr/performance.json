@@ -1312,5 +1312,60 @@
       "rust_vulkan_vs_pytorch_cpu_relative_rmse": 0.02512238
     },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
+  "apple_m4_v120": {
+    "date": "2026-12-24",
+    "host": "Apple M4, 16 GiB unified memory, macOS 27.2, arm64, MoltenVK",
+    "profile": "release-fast",
+    "threads": 8,
+    "reference": "Kandinsky ImageSR 1.2.0 @ 83ef6c71, PyTorch 2.10.0 MPS",
+    "conditions": "Serialized traced runs on the same host. The CLI includes startup and PNG writing; HTTP starts after server startup.",
+    "cases": {
+      "bf16_x2": {
+        "factor": 2,
+        "tiles": 1,
+        "reference_load_s": 33.9472,
+        "reference_inference_s": 136.3642,
+        "cpu_cli_wall_s": 904.38,
+        "cpu_http_s": 1230.1964,
+        "auto_cli_wall_s": 248.90,
+        "auto_http_s": 245.2491,
+        "auto_device_submissions_per_render": 11565,
+        "strict_vulkan_cli_wall_s": 245.02,
+        "strict_vulkan_http_s": 245.7152,
+        "strict_vulkan_device_submissions_per_render": 12077
+      },
+      "q8_x2": {
+        "factor": 2,
+        "tiles": 1,
+        "reference_load_s": 14.9781,
+        "reference_inference_s": 53.8802,
+        "auto_cli_wall_s": 1300.59,
+        "auto_http_s": 1380.5057,
+        "auto_device_submissions_per_render": 11565,
+        "strict_vulkan_cli_wall_s": 1305.81,
+        "strict_vulkan_http_s": [1074.8751, 1088.8443],
+        "strict_vulkan_device_submissions_per_render": 12077,
+        "strict_vulkan_notes": "Two isolated HTTP reruns succeeded. One earlier attempt returned ERROR_DEVICE_LOST after 1169.39 s and 5648 device submissions."
+      },
+      "bf16_x4_auto": {
+        "factor": 4,
+        "tiles": 2,
+        "reference_load_s": 29.9370,
+        "reference_inference_s": 416.0116,
+        "auto_cli_wall_s": 464.88,
+        "auto_http_s": 454.0304,
+        "auto_device_submissions_per_render": 23129
+      },
+      "bf16_x1_auto": {
+        "factor": 1,
+        "tiles": 1,
+        "reference_load_s": 28.3686,
+        "reference_inference_s": 123.9656,
+        "auto_cli_wall_s": 242.10,
+        "auto_http_s": 236.3211,
+        "auto_device_submissions_per_render": 11565
+      }
+    }
   }
 }
