@@ -466,7 +466,7 @@ impl Qwen4DeviceChain {
         let Some(index) = recurrent.get(layer).copied().flatten() else {
             return Err("the layer is not recurrent".into());
         };
-        let commands = Self::begin_next(context, next_secondary)?;
+        let mut commands = Self::begin_next(context, next_secondary)?;
         // The fold uses the injection weights the previous mix wrote, so it
         // has to come before this layer's mix overwrites them.
         if *pending_combine == Some(layer.wrapping_sub(1)) {
@@ -527,6 +527,8 @@ impl Qwen4DeviceChain {
                 .map_err(|e| e.to_string())?;
             commands.mark("chain.shared");
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         *pending_combine = Some(layer);
         Ok(commands)
     }
@@ -604,7 +606,7 @@ impl Qwen4DeviceChain {
             return Err("the device chain is not built".into());
         };
         let recurrent_index = recurrent.get(layer).copied().flatten();
-        let commands = Self::begin_next(context, next_secondary)?;
+        let mut commands = Self::begin_next(context, next_secondary)?;
         // The fold uses the injection weights the previous mix wrote, so it
         // has to come before this layer's mix overwrites them.
         if *pending_combine == Some(layer.wrapping_sub(1)) {
@@ -649,6 +651,8 @@ impl Qwen4DeviceChain {
                     .map_err(|e| e.to_string())?;
             }
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         Ok(commands)
     }
 
@@ -744,7 +748,7 @@ impl Qwen4DeviceChain {
         let Some(layers) = layers.as_mut() else {
             return Err("the device chain is not built".into());
         };
-        let commands = Self::begin_next(context, next_secondary)?;
+        let mut commands = Self::begin_next(context, next_secondary)?;
         if recurrent_copy {
             // The recurrent layer's output is on the device already.
             let gdn = gdn.as_ref().ok_or("the recurrent runtime is not built")?;
@@ -780,6 +784,8 @@ impl Qwen4DeviceChain {
             moe.record_shared_expert(&commands, layer, rows)
                 .map_err(|e| e.to_string())?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         *pending_combine = Some(layer);
         Ok(commands)
     }
@@ -807,7 +813,7 @@ impl Qwen4DeviceChain {
         let Some(layers) = layers.as_mut() else {
             return Err("the device chain is not built".into());
         };
-        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
         layers
             .arena()
             .write_f32(layers.block_region(), block)
@@ -815,6 +821,8 @@ impl Qwen4DeviceChain {
         layers
             .record_combine(&commands, rows)
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         *pending_combine = None;
         ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);

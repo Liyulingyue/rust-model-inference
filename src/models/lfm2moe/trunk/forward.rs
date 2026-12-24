@@ -28,7 +28,7 @@
 //! | `q8_buf`       | `n_embd * 3`       (quantize the shortconv in_proj output)
 //! | `scale_buf`    | `n_ff`             (FFN Q8_0 scales, n_ff / 32 floats)
 //! | `q8k_buf`      | `n_ff`             (FFN Q8_K blocks, n_ff / 256 blocks)
-//! | `gate_buf`     | `max(n_ff, 3*n_embd)` (dense FFN gate, OR shortconv in_proj �?b∥c∥x)
+//! | `gate_buf`     | `max(n_ff, 3*n_embd)` (dense FFN gate, OR shortconv in_proj output (the b∥c∥x concat))
 //! | `up_buf`       | `max(n_ff, 3*n_embd)` (dense FFN up   OR shortconv in_proj scratch)
 //!
 //! All three local `max_n_in` calculations in `forward_layer`,
@@ -252,7 +252,7 @@ pub fn run_inference_with_batch_turns(
     print!("Output: ");
     io::stdout().flush().unwrap();
 
-    // Chunked prefill dispatch �?see `core::prefill` and
+    // Chunked prefill dispatch — see `core::prefill` and
     // `docs/develop/PREFILL_ABSTRACTION.md`. Per-step body is
     // the legacy per-token forward; the outer loop is
     // marked so a future `Lfm2MoESession` + `ChunkedPrefill`
@@ -468,7 +468,7 @@ pub fn run_inference_with_batch_turns(
 /// logits entry point. Mirrors the per-step body of
 /// [`run_inference_with_batch`] minus the autoregressive sampling
 /// loop. The `batch_size` argument is accepted for trait
-/// compatibility but ignored at runtime �?the LFM2-MoE prefill
+/// compatibility but ignored at runtime — the LFM2-MoE prefill
 /// walks the per-token path today (the MoE router hidden state
 /// and the SSM shortconv state both step one token at a time).
 pub fn run_forward_logits_lfm2moe_with_batch(
@@ -710,7 +710,7 @@ pub(super) fn forward_layer(
     let q8_buf_ptr = scratch.q8_buf.as_mut_ptr() as *mut u8;
     let scale_buf_ptr = scratch.scale_buf.as_mut_ptr();
     let q8k_buf_ptr = scratch.q8k_buf.as_mut_ptr();
-    // Scratch Q8 / scale / q8k slice width �?must equal the value used in
+    // Scratch Q8 / scale / q8k slice width — must equal the value used in
     // ExecutionScratchpad::new and in forward_attention/forward_shortconv.
     // See the module-level "Scratch buffer sizing invariant" table.
     let max_n_in = (cfg.n_embd * 3).max(n_embd_q).max(cfg.n_ff);
@@ -888,11 +888,11 @@ pub(super) fn forward_layer(
 /// mirroring llama.cpp `build_moe_ffn(gating_op=sigmoid, norm_w=true)`.
 ///
 /// The caller has already computed `normed = ffn_norm(x)` and quantized it
-/// (`input_q8/sc/q8k`, sized `n_embd`) �?the gate/up pass consumes those.
+/// (`input_q8/sc/q8k`, sized `n_embd`) — the gate/up pass consumes those.
 /// Expert gate/up outputs share the `gate_buf`/`up_buf` scratch in
 /// `n_expert_used * n_ff_exp` slots. The scratch is sized
 /// `max(n_ff, n_embd * 3)` (see module header), so we additionally rely on
-/// `n_ff >= n_expert_used * n_ff_exp` being true for MoE layers �?this is
+/// `n_ff >= n_expert_used * n_ff_exp` being true for MoE layers — this is
 /// an architectural invariant of LFM2-MoE, not something we enforce here.
 /// If you change the model definition or scratch sizing, double-check both
 /// the dense-FFN path AND the MoE experts still fit in `gate_buf`/`up_buf`.
@@ -1172,7 +1172,7 @@ fn forward_attention(
     let sc = &scale_buf[..n_embd / 32];
     let q8k = &q8k_buf[..n_embd / 256];
 
-    // Q8 matmul (Q/K/V) �?parallel scalar path.
+    // Q8 matmul (Q/K/V) — parallel scalar path.
     {
         let input_ptr = normed_ptr;
         let q8_ptr = q8.as_ptr();
@@ -1493,7 +1493,7 @@ fn forward_attention(
     let sc = &scale_buf[..n_embd_q / 32];
     let q8k = &q8k_buf[..n_embd_q / 256];
 
-    // Q8 matmul (output projection) �?parallel scalar path.
+    // Q8 matmul (output projection) — parallel scalar path.
     {
         let q8_ptr = q8.as_ptr();
         let sc_ptr = sc.as_ptr();
@@ -1545,7 +1545,7 @@ fn forward_shortconv(
 
     // Keep in sync with forward_layer and forward_attention (see module header).
     // Note: shortconv never touches the QKV/QK matmul path, so n_embd_q drops
-    // out �?only the FFN width (n_ff) and the in_proj output (3*n_embd) matter.
+    // out — only the FFN width (n_ff) and the in_proj output (3*n_embd) matter.
     let max_n_in = (n_embd * 3).max(cfg.n_ff);
     let q8_buf = unsafe { std::slice::from_raw_parts_mut(q8_buf_ptr, max_n_in) };
     let scale_buf = unsafe { std::slice::from_raw_parts_mut(scale_buf_ptr, max_n_in / 32) };
@@ -1572,7 +1572,7 @@ fn forward_shortconv(
     let sc = &scale_buf[..n_embd / 32];
     let q8k = &q8k_buf[..n_embd / 256];
 
-    // Q8 matmul (in_proj) �?parallel scalar path.
+    // Q8 matmul (in_proj) — parallel scalar path.
     {
         let input_ptr = normed_ptr;
         let q8_ptr = q8.as_ptr();
@@ -1598,7 +1598,7 @@ fn forward_shortconv(
     let c = &bcx[n_embd..2 * n_embd];
     let x = &bcx[2 * n_embd..3 * n_embd];
 
-    // bx = b * x. SIMD: copy b �?bx (memcpy), then bx *= x (vec_mul_inplace).
+    // bx = b * x. SIMD: copy b — bx (memcpy), then bx *= x (vec_mul_inplace).
     let mut bx: Vec<f32> = b.to_vec();
     vec_mul_inplace(x, bx.as_mut_slice());
 
@@ -1640,9 +1640,9 @@ fn forward_shortconv(
         bx_buf[ci * l_buf + d_conv] = bx[ci];
     }
 
-    // Update state: sliding window �?shift left one row, append b*x as the
+    // Update state: sliding window — shift left one row, append b*x as the
     // newest entry (matches llama.cpp's new_conv = last d_conv columns of
-    // (state �?bx)). During prefill, the post-state is reconstructed by the
+    // (state — bx)). During prefill, the post-state is reconstructed by the
     // caller from the accumulated b*x history.
     // Update state: sliding window — shift left one row, append b*x as the
     // newest entry (llama.cpp's new_conv = the last d_conv columns of

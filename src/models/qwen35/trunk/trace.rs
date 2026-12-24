@@ -15,6 +15,56 @@
 //! checkpoint writes one record per `(name, layer, step)` instead, so a wrong
 //! number is attributable.
 
+#[cfg(feature = "parity-trace")]
+thread_local! {
+    static OUTER_TRACE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opt in at a model entry point whose own checkpoints must retain the
+/// production batching. Only an explicit filter consisting entirely of the
+/// model's checkpoints permits this. Restore the previous policy on exit.
+#[cfg(feature = "parity-trace")]
+pub(crate) struct OuterTraceScope {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "parity-trace")]
+impl OuterTraceScope {
+    pub(crate) fn new(prefix: &str) -> Self {
+        let outer_only = std::env::var("RMI_PARITY_FILTER")
+            .is_ok_and(|filter| outer_only_filter(&filter, prefix));
+        Self::set(outer_only)
+    }
+
+    fn set(outer_only: bool) -> Self {
+        let previous = OUTER_TRACE_ONLY.replace(outer_only);
+        Self {
+            previous,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "parity-trace")]
+impl Drop for OuterTraceScope {
+    fn drop(&mut self) {
+        OUTER_TRACE_ONLY.set(self.previous);
+    }
+}
+
+#[cfg(feature = "parity-trace")]
+fn outer_only_filter(filter: &str, prefix: &str) -> bool {
+    !prefix.is_empty() && filter.split(',').all(|name| name.starts_with(prefix))
+}
+
+/// Preserve the original token-major contract for all trunk callers by
+/// default, including when they use a model-qualified parity filter.
+#[cfg(feature = "parity-trace")]
+pub(crate) fn token_major() -> bool {
+    std::env::var_os("RMI_PARITY_TRACE").is_some() && !OUTER_TRACE_ONLY.get()
+}
+
 /// Emit one checkpoint. A no-op unless the crate is built with the
 /// `parity-trace` feature and `RMI_PARITY_TRACE` is set.
 pub(crate) fn checkpoint(
@@ -79,6 +129,36 @@ pub(crate) fn ids(name: &str, layer: usize, step: usize, values: &[u32]) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "parity-trace")]
+    #[test]
+    fn outer_trace_requires_an_explicit_model_only_filter_and_restores_scope() {
+        use super::{outer_only_filter, OuterTraceScope, OUTER_TRACE_ONLY};
+
+        assert!(outer_only_filter("model.input,model.logits", "model."));
+        for filter in [
+            "",
+            "qwen4.hc_mixed",
+            "qwen35.greedy_token_ids",
+            "model.input,result_output",
+        ] {
+            assert!(!outer_only_filter(filter, "model."));
+        }
+        assert!(!OUTER_TRACE_ONLY.get());
+        {
+            let _outer = OuterTraceScope::set(true);
+            assert!(OUTER_TRACE_ONLY.get());
+            assert!(!std::thread::spawn(|| OUTER_TRACE_ONLY.get())
+                .join()
+                .unwrap());
+            {
+                let _inner = OuterTraceScope::set(false);
+                assert!(!OUTER_TRACE_ONLY.get());
+            }
+            assert!(OUTER_TRACE_ONLY.get());
+        }
+        assert!(!OUTER_TRACE_ONLY.get());
+    }
+
     /// The oracle writes `ffn_moe_topk` as I32; this side writes f32 so both
     /// traces share one join key. That only works if every expert id survives
     /// the widening exactly, which is what makes "the same experts were

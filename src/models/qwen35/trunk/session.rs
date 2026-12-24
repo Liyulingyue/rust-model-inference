@@ -23,13 +23,14 @@ use super::weights::{HybridTrunk, Qwen35Model};
 use crate::core::prefill::{
     checked_prefill_batch_size, prefill_chunks, DEFAULT_PREFILL_BATCH_SIZE,
 };
-use crate::core::scratchpad::KvCache;
+use crate::core::scratchpad::{KvCache, KvFormat};
 use crate::core::thread_pool::ComputePool;
 use crate::models::dflash::DflashSession;
 #[cfg(feature = "vulkan")]
 use crate::vulkan::qwen35::{commit_shadow_state_chunk, Qwen35VulkanSession};
 
 mod qwen4_mtp;
+pub(crate) mod resident;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen35DenseKvSnapshot {
@@ -261,8 +262,13 @@ pub(super) fn dense_kv_chunk_is_finite(
     base_position: usize,
     rows: usize,
 ) -> bool {
-    let KvCache::F32(values) = cache else {
-        return false;
+    let finite = |key: bool, range: std::ops::Range<usize>| match cache {
+        KvCache::F32(c) => (if key { &c.k } else { &c.v })
+            .get(range)
+            .is_some_and(|chunk| chunk.iter().all(|value| value.is_finite())),
+        KvCache::F16(c) => (if key { &c.k } else { &c.v })
+            .get(range)
+            .is_some_and(|chunk| chunk.iter().all(|value| value & 0x7c00 != 0x7c00)),
     };
     let stride = config.n_embd_gqa();
     let layer_len = capacity * stride;
@@ -272,21 +278,13 @@ pub(super) fn dense_kv_chunk_is_finite(
         }
         let key_start = layer * layer_len + base_position * stride;
         let key_end = key_start + rows * stride;
-        if !values
-            .k
-            .get(key_start..key_end)
-            .is_some_and(|chunk| chunk.iter().all(|value| value.is_finite()))
-        {
+        if !finite(true, key_start..key_end) {
             return false;
         }
         let value_base = layer * layer_len;
         for dimension in 0..stride {
             let start = value_base + dimension * capacity + base_position;
-            if !values
-                .v
-                .get(start..start + rows)
-                .is_some_and(|chunk| chunk.iter().all(|value| value.is_finite()))
-            {
+            if !finite(false, start..start + rows) {
                 return false;
             }
         }
@@ -357,6 +355,96 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         row_logits: usize,
         recurrent_capture: bool,
     ) -> Result<Self, String> {
+        Self::new_with_options(
+            model,
+            capacity,
+            prefill_batch_size,
+            pool,
+            compute_policy,
+            row_logits,
+            recurrent_capture,
+            KvFormat::F32,
+            false,
+            #[cfg(feature = "vulkan")]
+            None,
+        )
+    }
+
+    /// Select dense KV storage independently of the recurrent state, which
+    /// remains F32. The optional half layout has no speculative rollback.
+    #[cfg(test)]
+    pub(crate) fn new_with_kv(
+        model: &'a mut M,
+        capacity: usize,
+        prefill_batch_size: usize,
+        pool: Arc<ComputePool>,
+        compute_policy: ComputePolicy,
+        kv_format: KvFormat,
+    ) -> Result<Self, String> {
+        Self::new_with_options(
+            model,
+            capacity,
+            prefill_batch_size,
+            pool,
+            compute_policy,
+            0,
+            false,
+            kv_format,
+            false,
+            #[cfg(feature = "vulkan")]
+            None,
+        )
+    }
+
+    /// Feature extraction needs neither logits nor a resident vocabulary matrix.
+    /// This mode is fixed for the lifetime of the session on both backends.
+    pub(crate) fn new_for_features(
+        model: &'a mut M,
+        capacity: usize,
+        prefill_batch_size: usize,
+        pool: Arc<ComputePool>,
+        compute_policy: ComputePolicy,
+        kv_format: KvFormat,
+    ) -> Result<Self, String> {
+        if model.trunk().mtp.is_some() {
+            return Err("Feature extraction does not support a draft head".into());
+        }
+        #[cfg(feature = "vulkan")]
+        if model.stream_routing().is_some() {
+            return Err("Feature extraction requires a plain hybrid trunk".into());
+        }
+        #[cfg(feature = "parity-trace")]
+        let features_only = !super::trace::token_major();
+        #[cfg(not(feature = "parity-trace"))]
+        let features_only = true;
+        Self::new_with_options(
+            model,
+            capacity,
+            prefill_batch_size,
+            pool,
+            compute_policy,
+            0,
+            false,
+            kv_format,
+            features_only,
+            #[cfg(feature = "vulkan")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_options(
+        model: &'a mut M,
+        capacity: usize,
+        prefill_batch_size: usize,
+        pool: Arc<ComputePool>,
+        compute_policy: ComputePolicy,
+        row_logits: usize,
+        recurrent_capture: bool,
+        kv_format: KvFormat,
+        features_only: bool,
+        #[cfg(feature = "vulkan")] reuse: Option<Qwen35VulkanSession>,
+    ) -> Result<Self, String> {
         compute_policy.check_build()?;
         let _scope = compute_policy.cpu_scope();
         let prefill_batch_size = checked_prefill_batch_size(Some(prefill_batch_size))?;
@@ -371,7 +459,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         if compute_policy == ComputePolicy::Vulkan && !model.supports_vulkan() {
             return Err("This hybrid model does not support full-model Vulkan".into());
         }
-        let kv_cache = KvCache::new_f32(cfg.n_layer_impl(), capacity, cfg.n_embd_gqa());
+        let allocate = match kv_format {
+            KvFormat::F32 => KvCache::new_f32,
+            KvFormat::F16 => KvCache::new_f16,
+        };
+        let kv_cache = allocate(cfg.n_layer_impl(), capacity, cfg.n_embd_gqa());
         let mtp_cache = model
             .trunk()
             .mtp
@@ -379,7 +471,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             .map(|_| KvCache::new_f32(1, capacity, cfg.n_embd_gqa()));
         let mtp_pending_hidden = vec![0.0f32; cfg.n_embd];
         let mtp_state_backup = None;
-        let scratch = Qwen35Scratchpad::new(cfg, capacity.min(prefill_batch_size));
+        let mut scratch = Qwen35Scratchpad::new(cfg, capacity.min(prefill_batch_size));
+        scratch.hidden_only = features_only;
         #[cfg(feature = "vulkan")]
         let scratch = {
             let mut scratch = scratch;
@@ -405,37 +498,45 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             scratch
         };
         #[cfg(feature = "vulkan")]
-        let (gpu, full_model_gpu_failed) = match if model.supports_vulkan() {
-            compute_policy
-                .context()
-                .map_err(|error| error.to_string())?
+        let (gpu, full_model_gpu_failed) = if let Some(device) = reuse {
+            (Some(device), false)
         } else {
-            None
-        } {
-            Some(context) => match Qwen35VulkanSession::try_new_rows_with_routing(
-                model.trunk(),
-                capacity,
-                capacity.min(prefill_batch_size),
-                context,
-                model.stream_routing(),
-                row_logits,
-                recurrent_capture,
-            ) {
-                Ok(None) if compute_policy == ComputePolicy::Vulkan => {
-                    return Err("Qwen3.5 configuration is unsupported for full-model Vulkan".into());
-                }
-                Ok(gpu) => (gpu, false),
-                Err(error) if compute_policy == ComputePolicy::Vulkan => {
-                    return Err(error.to_string())
-                }
-                Err(error) => {
-                    eprintln!(
+            match if model.supports_vulkan() {
+                compute_policy
+                    .context()
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            } {
+                Some(context) => match Qwen35VulkanSession::try_new_with_kv(
+                    model.trunk(),
+                    capacity,
+                    capacity.min(prefill_batch_size),
+                    context,
+                    model.stream_routing(),
+                    row_logits,
+                    recurrent_capture,
+                    kv_format == KvFormat::F16,
+                    features_only,
+                ) {
+                    Ok(None) if compute_policy == ComputePolicy::Vulkan => {
+                        return Err(
+                            "Qwen3.5 configuration is unsupported for full-model Vulkan".into()
+                        );
+                    }
+                    Ok(gpu) => (gpu, false),
+                    Err(error) if compute_policy == ComputePolicy::Vulkan => {
+                        return Err(error.to_string())
+                    }
+                    Err(error) => {
+                        eprintln!(
                         "[GPU] Qwen3.5 Vulkan session unavailable: {error}. Falling back to CPU."
                     );
-                    (None, true)
-                }
-            },
-            None => (None, false),
+                        (None, true)
+                    }
+                },
+                None => (None, false),
+            }
         };
         Ok(Self {
             model,
@@ -500,6 +601,143 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     }
     pub fn scratch_mut(&mut self) -> &mut Qwen35Scratchpad {
         &mut self.scratch
+    }
+    /// Enable normalized output readback together with intermediate residual
+    /// streams. Consumers read the last row before the next step overwrites it.
+    pub(crate) fn enable_hidden_rows(&mut self, layers: &[usize]) -> Result<(), String> {
+        self.dspark_set_capture(layers)?;
+        self.mtp_collect_hidden = true;
+        Ok(())
+    }
+
+    /// Evaluate fixed embeddings without consuming a vocabulary projection.
+    /// Selected layer captures are relative to the last physical chunk.
+    pub(crate) fn step_features(
+        &mut self,
+        embeddings: &[f32],
+        positions: &[[usize; 4]],
+    ) -> Result<(), String> {
+        self.step(embeddings, positions.len(), positions).map(drop)
+    }
+
+    /// Explicit opt-in for streaming consumers that admit different GPU
+    /// reductions. Other decoders retain the ordinary arithmetic contract.
+    pub(crate) fn enable_streaming(&mut self) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &mut self.gpu {
+            if let Err(e) = gpu.enable_streaming() {
+                if self.compute_policy == ComputePolicy::Vulkan {
+                    return Err(e.to_string());
+                }
+                eprintln!("[GPU] Retaining standard decoder kernels: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate an independent sequence. A full window fits one device
+    /// chunk, so only its normalized output needs to cross back to the host.
+    /// Both paths leave the session empty, including after a failed dispatch.
+    pub(crate) fn independent_rows(
+        &mut self,
+        embeddings: &[f32],
+        positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, String> {
+        if self.processed_tokens != 0 {
+            self.reset();
+        }
+        #[cfg(all(feature = "vulkan", feature = "parity-trace"))]
+        let trace_single_rows = super::trace::token_major();
+        #[cfg(all(feature = "vulkan", not(feature = "parity-trace")))]
+        let trace_single_rows = false;
+        #[cfg(feature = "vulkan")]
+        if self.scratch.hidden_only
+            && !trace_single_rows
+            && !positions.is_empty()
+            && positions.len() <= self.prefill_batch_size
+            && self.config().moe.is_none()
+        {
+            if let Some(gpu) = self.gpu.as_mut() {
+                // The standalone path never mutates the host KV, scratch or
+                // position. Clear the device state without rebuilding all
+                // host buffers. Discard the device on any failure.
+                let result = gpu.feature_window(embeddings, positions).and_then(|rows| {
+                    gpu.reset()?;
+                    Ok(rows)
+                });
+                match result {
+                    Ok(rows) => {
+                        self.compute_policy.trace(
+                            "feature_window",
+                            crate::compute::UsedBackend::Vulkan,
+                            positions.len(),
+                        );
+                        return Ok(rows);
+                    }
+                    Err(e) => {
+                        self.gpu = None;
+                        self.full_model_gpu_failed = true;
+                        if self.compute_policy == ComputePolicy::Vulkan {
+                            return Err(e.to_string());
+                        }
+                        eprintln!("[GPU] Feature window disabled: {e}");
+                    }
+                }
+            }
+        }
+        let result = self.normalized_rows(embeddings, positions);
+        self.reset();
+        result
+    }
+
+    /// Materialize all normalized rows even when tracing splits a GPU batch.
+    fn normalized_rows(
+        &mut self,
+        embeddings: &[f32],
+        positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, String> {
+        let width = self.model.trunk().config.n_embd;
+        if positions.is_empty() || positions.len().checked_mul(width) != Some(embeddings.len()) {
+            return Err("Invalid hidden row dimensions".into());
+        }
+        self.enable_hidden_rows(&[])?;
+        let batch = self.prefill_batch_size;
+        #[cfg(all(feature = "vulkan", feature = "parity-trace"))]
+        let batch = if self.gpu_available() && super::trace::token_major() {
+            1
+        } else {
+            batch
+        };
+        let mut hidden = Vec::with_capacity(embeddings.len());
+        for (x, p) in embeddings
+            .chunks(width * batch)
+            .zip(positions.chunks(batch))
+        {
+            self.step_features(x, p)?;
+            hidden.extend_from_slice(self.last_hidden(p.len())?);
+        }
+        Ok(hidden)
+    }
+
+    pub(crate) fn capture_batch_size(&self) -> usize {
+        #[cfg(feature = "parity-trace")]
+        if super::trace::token_major() {
+            return 1;
+        }
+        self.prefill_batch_size
+    }
+
+    pub(crate) fn captured_row(&self, slot: usize, from_end: usize) -> Result<&[f32], String> {
+        let width = self.model.trunk().config.n_embd;
+        let n = self.last_step_tokens;
+        if from_end >= n || !self.scratch.layer_capture_at.contains(&Some(slot)) {
+            return Err("Invalid captured row or layer".into());
+        }
+        let offset = (slot * n + n - 1 - from_end) * width;
+        self.scratch
+            .layer_capture_hidden
+            .get(offset..offset + width)
+            .ok_or_else(|| "Missing captured row".into())
     }
     pub fn last_hidden(&self, tokens: usize) -> Result<&[f32], String> {
         if tokens > self.last_step_tokens {
@@ -693,7 +931,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// to say what it would have produced at each drafted position. The
     /// rows are the target's normalized hidden states of the last chunk, so
     /// this only works after a forward that kept them.
-    fn logits_row(&mut self, row: usize) -> Result<Vec<f32>, String> {
+    pub(crate) fn logits_row(&mut self, row: usize) -> Result<Vec<f32>, String> {
         let trunk = self.model.trunk();
         let n_embd = trunk.config.n_embd;
         let vocab = trunk.config.vocab_size;
@@ -983,7 +1221,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// The state is tens of megabytes, so the backup keeps its buffers
     /// between rounds and only the contents are copied. It is flat (the
     /// layers back to back) because that is the layout the device keeps.
-    fn save_mtp_state(&mut self) {
+    pub(crate) fn save_mtp_state(&mut self) {
         let conv_len: usize = self.scratch.conv_states.iter().map(Vec::len).sum();
         let ssm_len: usize = self.scratch.ssm_states.iter().map(Vec::len).sum();
         let backup = self
@@ -1006,7 +1244,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     }
 
     /// Put the recurrent state back after a rejected draft.
-    fn restore_mtp_state(&mut self) {
+    pub(crate) fn restore_mtp_state(&mut self) {
         let Some((conv, ssm)) = self.mtp_state_backup.as_ref() else {
             return;
         };
@@ -1166,9 +1404,6 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             .capacity
             .checked_mul(kv_width)
             .ok_or_else(|| "Qwen3.5 KV layer stride overflow".to_string())?;
-        let KvCache::F32(cache) = &self.kv_cache else {
-            return Err("Qwen3.5 dense KV snapshots require F32 cache".into());
-        };
         let mut seen = std::collections::HashSet::with_capacity(layers.len());
         let mut snapshots = Vec::with_capacity(layers.len());
         for &layer in layers {
@@ -1189,13 +1424,23 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 .ok_or_else(|| "Qwen3.5 KV snapshot offset overflow".to_string())?;
             let mut key = vec![0.0; values];
             let mut value = vec![0.0; values];
-            key.copy_from_slice(&cache.k[base..base + values]);
+            match &self.kv_cache {
+                KvCache::F32(cache) => key.copy_from_slice(&cache.k[base..base + values]),
+                KvCache::F16(cache) => {
+                    for (dst, &src) in key.iter_mut().zip(&cache.k[base..base + values]) {
+                        *dst = crate::ops::f16_to_f32(src);
+                    }
+                }
+            }
             for token in 0..tokens {
                 for head in 0..kv_heads {
                     for dim in 0..head_dim {
                         let dst = (token * kv_heads + head) * head_dim + dim;
                         let src = base + (head * head_dim + dim) * self.capacity + token;
-                        value[dst] = cache.v[src];
+                        value[dst] = match &self.kv_cache {
+                            KvCache::F32(cache) => cache.v[src],
+                            KvCache::F16(cache) => crate::ops::f16_to_f32(cache.v[src]),
+                        };
                     }
                 }
             }
@@ -1223,17 +1468,52 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         self.next_position = position;
     }
 
+    /// The counter of the tokens the session has processed.
+    ///
+    /// The tests read it, and so does the ACE-Music speculative round: it
+    /// has to know where the round started to roll the counter back.
     pub(crate) fn processed_tokens(&self) -> usize {
         self.processed_tokens
     }
 
-    /// Clear KV cache and scratch state. Use this between unrelated requests
-    /// to free the previous prompt's attention state. Does NOT reallocate
-    /// (just zeros in place).
+    /// Put the token counter back.
+    ///
+    /// A speculative verification that a rejected draft rolls back runs
+    /// the target's forward again over the accepted rows, and the counter
+    /// has to start from where the round started for the replay to land on
+    /// the same place.
+    pub(crate) fn set_processed_tokens(&mut self, processed: usize) {
+        self.processed_tokens = processed;
+    }
+
+    /// Whether the next forward projects the logits of every row.
+    ///
+    /// A speculative verification needs the target's answer at every
+    /// drafted position, and the vocabulary matrix is read once for the
+    /// whole batch instead of once per row.
+    pub(crate) fn set_collect_all_logits(&mut self, collect: bool) {
+        self.scratch.collect_all_logits = collect;
+    }
+
+    /// Drop the KV entries of the positions in `from..to`.
+    ///
+    /// A rejected draft left its rows behind; the truncation is what makes
+    /// the next forward read the cache as if the draft had never run.
+    pub(crate) fn truncate_kv(&mut self, from: usize, to: usize) {
+        let cfg = &self.model.trunk().config;
+        let k_dim = cfg.n_embd_head() * cfg.n_head_kv;
+        super::scratch::kv_cache_truncate(&mut self.kv_cache, cfg.n_layer_impl(), k_dim, from, to);
+    }
+
+    /// Clear the KV cache and replace the per-request scratch state. Keep
+    /// session-level output settings and resident device weights.
     pub fn reset(&mut self) {
         let cfg = &self.model.trunk().config;
-        self.kv_cache = KvCache::new_f32(cfg.n_layer_impl(), self.capacity, cfg.n_embd_gqa());
+        self.kv_cache.clear();
         let mut fresh = Qwen35Scratchpad::new(cfg, self.capacity.min(self.prefill_batch_size));
+        // The vocabulary projection is selected at session creation. A fresh
+        // microphone window must keep the same contract as the resident GPU.
+        fresh.hidden_only = self.scratch.hidden_only;
         #[cfg(feature = "vulkan")]
         if let (Some(new), Some(old)) = (&mut fresh.qwen4, &mut self.scratch.qwen4) {
             // Uploaded head weights are immutable; only CPU sequence state resets.
@@ -1332,7 +1612,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 
         // The trace schema is token-major and contains every prompt row's logits.
         #[cfg(feature = "parity-trace")]
-        let trace_each_token = std::env::var_os("RMI_PARITY_TRACE").is_some();
+        let trace_each_token = super::trace::token_major();
         #[cfg(not(feature = "parity-trace"))]
         let trace_each_token = false;
         // GPU tracing flushes each layer and records the same token-major schema.
@@ -1378,13 +1658,31 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         gpu.set_capture_after(&capture.points)
                             .map_err(|error| error.to_string())?;
                     }
-                    let result = if rows == 1 {
+                    let intermediate = range.end < n_tokens
+                        && !collect_logits
+                        && !trace_each_token
+                        && !self.scratch.hidden_only
+                        && gpu.streaming_enabled();
+                    let result = if intermediate {
+                        gpu.forward_prefill_chunk(
+                            chunk_embeddings,
+                            base,
+                            chunk_positions,
+                            rows,
+                            true,
+                        )
+                    } else if rows == 1 {
                         gpu.forward_token(chunk_embeddings, base, chunk_positions[0])
                     } else {
                         gpu.forward_chunk(chunk_embeddings, base, chunk_positions, rows)
                     }
                     .map_err(|error| error.to_string())?;
-                    if result.logits.len() != self.model.trunk().config.vocab_size
+                    let expected_logits = if self.scratch.hidden_only || intermediate {
+                        0
+                    } else {
+                        vocab_size
+                    };
+                    if result.logits.len() != expected_logits
                         || result.logits.iter().any(|value| !value.is_finite())
                     {
                         return Err("invalid Qwen3.5 Vulkan logits".into());
@@ -1470,8 +1768,10 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             #[cfg(feature = "vulkan")]
             let _gpu_matmul_scope = ComputePool::disable_gpu_matmul_for_scope();
             self.scratch.x[..rows * n_embd].copy_from_slice(chunk_embeddings);
-            // Preserve the existing CPU decode path; only a failed GPU chunk needs a retry snapshot.
-            let direct_decode = n_tokens == 1 && !is_qwen4;
+            // F16 stores can overflow on finite input. Keep the transactional path
+            // so a rejected row cannot advance recurrent state.
+            let direct_decode =
+                n_tokens == 1 && !is_qwen4 && matches!(self.kv_cache, KvCache::F32(_));
             #[cfg(feature = "vulkan")]
             let direct_decode = direct_decode && gpu_error.is_none();
             #[cfg(test)]
@@ -1778,7 +2078,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// `layers` are the sidecar's `dflash.target_layers`, in its order: the
     /// draft's encoder fuses the states in exactly that order, so a layer's
     /// capture slot is its index in the list.
-    fn dspark_set_capture(&mut self, layers: &[usize]) -> Result<(), String> {
+    pub(crate) fn dspark_set_capture(&mut self, layers: &[usize]) -> Result<(), String> {
         let (n_layer, n_embd) = {
             let cfg = &self.model.trunk().config;
             (cfg.n_layer_impl(), cfg.n_embd)
@@ -1809,7 +2109,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// does: a rejected row's entry is overwritten by the next draft block,
     /// which starts at the corrected position and spans the whole rejected
     /// range.
-    fn dspark_inject(
+    pub(crate) fn dspark_inject(
         &mut self,
         dflash: &mut DflashSession<'_, '_>,
         rows: usize,

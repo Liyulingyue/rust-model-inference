@@ -12,8 +12,8 @@ use crate::core::tensor::{MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
 use crate::ops::generation_runtime::{
-    stop_after_sample, Finish, Flow, GeneratedText, GenerationRequest, StepAction, TextRuntime,
-    TokenSink,
+    stop_after_sample, Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, StepAction,
+    TextRuntime, TokenSink,
 };
 use crate::ops::sampling::{apply_repetition_penalty, greedy_checked};
 use crate::prompt::jinja::JinjaChatTemplate;
@@ -121,8 +121,12 @@ impl TextRuntime for MiniCpm5Runtime {
         self.context
     }
 
-    fn default_top_p(&self) -> Option<f64> {
-        Some(f64::from(self.default_top_p))
+    fn ranked_sampling(&self) -> RankedSampling {
+        RankedSampling {
+            top_k: Some(0),
+            top_p: Some(f64::from(self.default_top_p)),
+            seed: true,
+        }
     }
 
     fn validate_request(
@@ -368,7 +372,14 @@ mod tests {
     fn runtime_uses_explicit_nucleus_or_gguf_default_and_preserves_greedy_tokens() {
         let options = runtime_options(1, Some(0.25));
         let mut runtime = MiniCpm5Runtime::new(options).unwrap();
-        assert_eq!(runtime.default_top_p(), Some(0.25));
+        assert_eq!(
+            runtime.ranked_sampling(),
+            RankedSampling {
+                top_k: Some(0),
+                top_p: Some(0.25),
+                seed: true,
+            }
+        );
         let mut request = GenerationRequest::new(vec![0], 1);
         let seed = (0..1000)
             .find(|&seed| (0.7..0.75).contains(&StdRng::seed_from_u64(seed).gen::<f64>()))
@@ -401,7 +412,7 @@ mod tests {
         for metadata in [None, Some(-0.1)] {
             let options = runtime_options(1, metadata);
             let mut runtime = MiniCpm5Runtime::new(options).unwrap();
-            assert_eq!(runtime.default_top_p(), Some(f64::from(0.95_f32)));
+            assert_eq!(runtime.ranked_sampling().top_p, Some(f64::from(0.95_f32)));
             request.sampling.top_p = None;
             assert_eq!(
                 runtime

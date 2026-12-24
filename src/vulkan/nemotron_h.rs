@@ -1059,7 +1059,7 @@ impl NemotronHVulkanSession {
             self.ops
                 .write_f32(self.layout.rope, &self.rope[..rows * config.rope_dim])?;
         }
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         for layer_index in layer_start..layer_end {
             let bindings = &self.layers[layer_index];
             match bindings {
@@ -1197,6 +1197,8 @@ impl NemotronHVulkanSession {
                 }
             }
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         Ok(())
     }
@@ -1284,7 +1286,7 @@ impl NemotronHVulkanSession {
             config.norm_eps,
         )?;
         commands.submit_and_wait()?;
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         self.record_weights(
             &commands,
             self.output,
@@ -1293,6 +1295,8 @@ impl NemotronHVulkanSession {
             n_embd,
             1,
         )?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         self.ops
             .read_f32_into(self.layout.logits, &mut self.logits)?;

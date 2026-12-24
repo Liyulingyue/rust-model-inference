@@ -1,0 +1,42 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(std430,binding=1) readonly buffer W0 { uvec2 w0[]; };
+layout(std430,binding=2) readonly buffer W1 { uvec2 w1[]; };
+layout(std430,binding=3) readonly buffer W2 { uvec2 w2[]; };
+layout(push_constant) uniform Params {
+    uint src,lanes,k,stride;
+    uvec3 out0; uint out1_at,out1_n,out1_stride,out2_at,out2_n,out2_stride;
+    uint groups,unused,input_stride,q_stride,scale_stride,sum_stride,k_stride,ks_stride,m;
+} p;
+// Sixteen lanes per output with coalesced loads. Decode and short tails
+// do not amortize the shared 32-row tile.
+shared float sums[64];
+void main() {
+    uint g=gl_WorkGroupID.z%p.groups, l=gl_LocalInvocationID.x;
+    uvec3 dst=g==0?p.out0:(g==1?uvec3(p.out1_at,p.out1_n,p.out1_stride):
+        uvec3(p.out2_at,p.out2_n,p.out2_stride));
+    uint r=gl_WorkGroupID.z/p.groups, c=gl_WorkGroupID.x*4+l/16;
+    uint lane=l%16;
+    float acc=0;
+    for(uint k=lane*4;k<p.k;k+=64) {
+        uint a=p.src+r*p.input_stride+k;
+        vec4 u=vec4(x[a],x[a+1],x[a+2],x[a+3]);
+        if (p.lanes==1) {
+            uvec4 bits=floatBitsToUint(u);
+            uvec4 rounded=(bits+0x7fffu+((bits>>16)&1u))&0xffff0000u;
+            u=mix(uintBitsToFloat(rounded),u,equal(bits&0x7f800000u,uvec4(0x7f800000u)));
+        }
+        uint index=(min(c,dst.y-1)*p.stride+k)/4;
+        uvec2 v=g==0?w0[index]:(g==1?w1[index]:w2[index]);
+        vec4 w=uintBitsToFloat(uvec4(v.x<<16,v.x&0xffff0000u,v.y<<16,v.y&0xffff0000u));
+        acc+=dot(u,w);
+    }
+    sums[l]=acc;
+    barrier();
+    if(lane==0 && c<dst.y) {
+        float y=0;
+        for(uint i=l;i<l+16;i+=4)y+=(sums[i]+sums[i+1])+(sums[i+2]+sums[i+3]);
+        x[dst.x+r*dst.z+c]=y;
+    }
+}

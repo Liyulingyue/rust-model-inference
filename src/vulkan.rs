@@ -33,6 +33,8 @@ pub(crate) mod matmul_q4k;
 #[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
+mod memory_budget;
+#[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
 pub(crate) mod ops;
@@ -232,6 +234,13 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead, and this flag keeps that fact out
+    /// of the arenas.
+    tiled_q4_k_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -666,6 +675,7 @@ impl VulkanContext {
                             secondary_mutex: Mutex::new(CommandSubmission::default()),
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            tiled_q4_k_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -1811,6 +1821,18 @@ impl VulkanContext {
         Ok(pipelines)
     }
 
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn tiled_q4_k_compiled(&self) -> bool {
+        self.tiled_q4_k_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn set_tiled_q4_k_compiled(&self, compiled: bool) {
+        self.tiled_q4_k_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Force the host side cache of a mapped range out to the device.
     ///
     /// The arena and the weight uploads are plain copies into mapped memory.
@@ -2511,6 +2533,29 @@ impl VulkanContext {
             command,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&barrier),
+            &[],
+            &[],
+        );
+    }
+
+    /// Make the device's writes visible to the host.
+    ///
+    /// The host reads a mapped arena straight out of its mapping, and the
+    /// device wrote it. A fence wait alone leaves the write in the device's
+    /// cache on a device whose host memory is cached on the device side too,
+    /// and the host then reads the previous contents of the range it asked
+    /// for. The barrier says the writes reach the host.
+    pub(crate) unsafe fn host_read_barrier(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
             vk::DependencyFlags::empty(),
             std::slice::from_ref(&barrier),
             &[],

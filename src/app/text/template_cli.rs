@@ -5,7 +5,7 @@ use crate::app::jev::{self, JevInputs};
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
-use crate::ops::generation_runtime::{GenerationRequest, StdoutSink};
+use crate::ops::generation_runtime::{GenerationRequest, RankedSampling, StdoutSink};
 use crate::prompt::jinja::{render_text_conversation, Options};
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,14 +13,17 @@ use std::time::Instant;
 /// Reject options that would divert this model into a different task backend
 /// or that the selected entry point would otherwise ignore.
 pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Result<(), String> {
-    validate_options(
-        arch,
-        options,
-        crate::models::template_text::supports_ranked_sampling(arch),
-    )
+    validate_options(arch, options)
 }
 
-fn validate_options(arch: &str, options: &CliOptions, ranked: bool) -> Result<(), String> {
+/// The flags this entry point handles.
+///
+/// `--top-k` and `--top-p` are listed here even though not every template
+/// model honors them: the runtime decides, once it is loaded, and a knob it
+/// does not honor is an error rather than a silent drop. Deciding it from
+/// the architecture instead would be a second allow-list that could
+/// disagree with the runtime's own answer.
+fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
     for flag in &options.supplied_flags {
         let common = matches!(
             flag.as_str(),
@@ -62,7 +65,7 @@ fn validate_options(arch: &str, options: &CliOptions, ranked: bool) -> Result<()
                     | "--no-thinking"
                     | "--bench"
                     | "--profile"
-            ) || (ranked && matches!(flag.as_str(), "--top-k" | "--top-p"))
+            ) || matches!(flag.as_str(), "--top-k" | "--top-p")
         };
         if !common && !for_mode {
             let mode = if options.serve {
@@ -221,15 +224,11 @@ pub fn run_template_text_cli(
     let (max_tokens, temperature) = resolve_cli_generation_options(options);
     let mut request = GenerationRequest::new(tokens, max_tokens);
     request.sampling.temperature = temperature;
-    if crate::models::template_text::supports_ranked_sampling(&arch) {
-        request.sampling.top_k = options.top_k.unwrap_or(0);
-        request.sampling.top_p = options.top_p.map(f64::from);
-    }
+    // The runtime is the authority on which per-request sampling overrides
+    // reach the sampler -- the same answer the HTTP server uses. A knob the
+    // runtime does not honor is an error, not a silent drop.
+    apply_ranked_sampling(&mut request, options, runtime.ranked_sampling(), &arch)?;
     request.sampling.repetition_penalty = options.effective_repetition_penalty();
-    request.sampling.seed = options
-        .seed
-        .map(|seed| u64::try_from(seed).map_err(|_| "--seed must be nonnegative"))
-        .transpose()?;
     let started = Instant::now();
     let generated = runtime.generate(&request, &mut StdoutSink)?;
     println!();
@@ -240,6 +239,39 @@ pub fn run_template_text_cli(
             generated.token_ids.len(),
             started.elapsed().as_secs_f64()
         );
+    }
+    Ok(())
+}
+
+/// Apply the per-request sampling overrides the runtime honors.
+///
+/// The runtime's capability decides: a knob it honors is passed through, and
+/// a knob it does not honor is an error rather than a silent drop. The HTTP
+/// server derives the same decision from the same capability, so the two
+/// entry points cannot disagree about the same knob.
+pub(crate) fn apply_ranked_sampling(
+    request: &mut GenerationRequest,
+    options: &CliOptions,
+    ranked: RankedSampling,
+    arch: &str,
+) -> Result<(), String> {
+    if let Some(default) = ranked.top_k {
+        request.sampling.top_k = options.top_k.unwrap_or(default);
+    } else if options.top_k.is_some() {
+        return Err(format!("--top-k is not supported by {arch}"));
+    }
+    if ranked.top_p.is_some() {
+        request.sampling.top_p = options.top_p.map(f64::from);
+    } else if options.top_p.is_some() {
+        return Err(format!("--top-p is not supported by {arch}"));
+    }
+    if ranked.seed {
+        request.sampling.seed = options
+            .seed
+            .map(|seed| u64::try_from(seed).map_err(|_| "--seed must be nonnegative"))
+            .transpose()?;
+    } else if options.seed.is_some() {
+        return Err(format!("--seed is not supported by {arch}"));
     }
     Ok(())
 }
@@ -267,12 +299,83 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let options = crate::app::parse_cli_options(&argv).unwrap();
+            assert_eq!(validate_options("ranked", &options).is_ok(), ok, "{args:?}");
+            // The architecture no longer decides the sampling knobs -- the
+            // runtime does, once it is loaded -- but the mode still does.
+            let other_ok = if options.jev || options.serve {
+                false
+            } else {
+                ok
+            };
             assert_eq!(
-                validate_options("ranked", &options, true).is_ok(),
-                ok,
+                validate_template_text_options("other", &options).is_ok(),
+                other_ok,
                 "{args:?}"
             );
-            assert!(validate_template_text_options("other", &options).is_err());
+        }
+    }
+
+    /// The runtime's capability decides, and a knob it does not honor is an
+    /// error rather than a silent drop.
+    #[test]
+    fn ranked_sampling_follows_the_runtime_capability() {
+        let argv = [
+            "rmi",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "A",
+            "--top-k",
+            "25",
+            "--top-p",
+            "0.94",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let options = crate::app::parse_cli_options(&argv).unwrap();
+
+        // A runtime that honors both passes them through.
+        let mut request = GenerationRequest::new(vec![0], 1);
+        apply_ranked_sampling(
+            &mut request,
+            &options,
+            RankedSampling {
+                top_k: Some(0),
+                top_p: Some(0.25),
+                seed: true,
+            },
+            "arch",
+        )
+        .unwrap();
+        assert_eq!(request.sampling.top_k, 25);
+        // The CLI carries top_p as f32, so the value is the f32 one.
+        assert!(
+            (request.sampling.top_p.unwrap() - 0.94).abs() < 1e-6,
+            "{:?}",
+            request.sampling.top_p
+        );
+
+        // A runtime that honors neither rejects them.
+        let mut request = GenerationRequest::new(vec![0], 1);
+        let error = apply_ranked_sampling(&mut request, &options, RankedSampling::NONE, "arch")
+            .unwrap_err();
+        assert!(error.contains("--top-k"), "{error}");
+
+        let options = crate::app::parse_cli_options(&argv[..5]).unwrap();
+        for (default, expected) in [(Some(0), 0), (Some(19), 19), (None, 1)] {
+            let mut request = GenerationRequest::new(vec![0], 1);
+            apply_ranked_sampling(
+                &mut request,
+                &options,
+                RankedSampling {
+                    top_k: default,
+                    ..RankedSampling::NONE
+                },
+                "arch",
+            )
+            .unwrap();
+            assert_eq!(request.sampling.top_k, expected);
         }
     }
 

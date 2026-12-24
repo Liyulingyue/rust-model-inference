@@ -539,9 +539,13 @@ impl<'a> super::weights::HybridTrunk<'a> {
         }
 
         #[cfg(feature = "parity-trace")]
-        let trace_all = std::env::var_os("RMI_PARITY_TRACE").is_some();
+        let trace_all = super::trace::token_major();
         #[cfg(not(feature = "parity-trace"))]
         let trace_all = false;
+        if scratch.hidden_only && !trace_all {
+            scratch.logits_rows_collected = false;
+            return Ok(Vec::new());
+        }
         let mut result = vec![0.0f32; cfg.vocab_size];
         if scratch.collect_all_logits && !trace_all && n_tokens > 1 {
             // Every row's logits in one projection: the vocabulary matrix is
@@ -967,16 +971,22 @@ impl<'a> super::weights::HybridTrunk<'a> {
         let _n_kv = kv_pos + n_tokens;
         let scale = 1.0 / (n_embd_head as f32).sqrt();
 
-        let (k_cache, v_cache) = match kv_cache {
-            KvCache::F32(c) => (&c.k, &c.v),
-            _ => return vec![0.0; n_tokens * n_embd],
+        let (k_len, v_len) = match kv_cache {
+            KvCache::F32(c) => (c.k.len() / cache_layers, c.v.len() / cache_layers),
+            KvCache::F16(c) => (c.k.len() / cache_layers, c.v.len() / cache_layers),
         };
-        let k_len = k_cache.len() / cache_layers;
-        let v_len = v_cache.len() / cache_layers;
 
         let t0 = std::time::Instant::now();
         for t in 0..n_tokens {
-            let visible = kv_pos + t + 1;
+            // A bidirectional tower's query sees the whole window, not only
+            // the rows before it. The diffusion transformer's main tower is
+            // the one such tower in the repository; every language model is
+            // causal, so the flag is false everywhere else.
+            let visible = if cfg.bidirectional {
+                kv_pos + n_tokens
+            } else {
+                kv_pos + t + 1
+            };
             let selected = selected_rows
                 .map(|rows| rows[t].as_slice())
                 .filter(|row| !row.is_empty());
@@ -989,11 +999,12 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 for s in 0..n_attend {
                     let cell = selected.map_or(s, |rows| rows[s]);
                     let k_off = cache_slot * k_len + cell * k_dim + kv_h * n_embd_head;
-                    let dot = dot_f32(
-                        &scratch.q_buf[q_off..q_off + n_embd_head],
-                        &k_cache[k_off..k_off + n_embd_head],
-                        n_embd_head,
-                    );
+                    let q = &scratch.q_buf[q_off..q_off + n_embd_head];
+                    let range = k_off..k_off + n_embd_head;
+                    let dot = match kv_cache {
+                        KvCache::F32(c) => dot_f32(q, &c.k[range], n_embd_head),
+                        KvCache::F16(c) => crate::ops::dot_f16_f32(q, &c.k[range], n_embd_head),
+                    };
                     scratch.score_buf[s] = dot * scale;
                 }
                 scratch.score_buf[n_attend..n_padded].fill(f32::NEG_INFINITY);
@@ -1007,15 +1018,27 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 scratch.attention_value_buf[n_attend..n_padded].fill(0.0);
                 for d in 0..n_embd_head {
                     let v_col_start = v_layer_base + d * v_capacity;
-                    if let Some(rows) = selected {
-                        for (dst, &cell) in
-                            scratch.attention_value_buf[..n_attend].iter_mut().zip(rows)
-                        {
-                            *dst = v_cache[v_col_start + cell];
+                    let values = &mut scratch.attention_value_buf[..n_attend];
+                    // Only storage precision differs: decode F16 into the
+                    // same padded F32 row used for both dense and selected V.
+                    match (&*kv_cache, selected) {
+                        (KvCache::F16(c), Some(rows)) => {
+                            for (dst, &cell) in values.iter_mut().zip(rows) {
+                                *dst = crate::ops::f16_to_f32(c.v[v_col_start + cell]);
+                            }
                         }
-                    } else {
-                        scratch.attention_value_buf[..n_attend]
-                            .copy_from_slice(&v_cache[v_col_start..v_col_start + n_attend]);
+                        (KvCache::F16(c), None) => crate::ops::f16_slice_to_f32(
+                            &c.v[v_col_start..v_col_start + n_attend],
+                            values,
+                        ),
+                        (KvCache::F32(c), Some(rows)) => {
+                            for (dst, &cell) in values.iter_mut().zip(rows) {
+                                *dst = c.v[v_col_start + cell];
+                            }
+                        }
+                        (KvCache::F32(c), None) => {
+                            values.copy_from_slice(&c.v[v_col_start..v_col_start + n_attend]);
+                        }
                     }
                     scratch.attn_out_buf[out_base + d] = dot_f32(
                         &scratch.attention_value_buf[..n_padded],
