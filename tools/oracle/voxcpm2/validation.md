@@ -113,3 +113,26 @@ The BF16 natural-stop fixture produced 30,720 samples and decisions `[0, 0, 0, 1
 | Vulkan | 3.7117e-6 | 9.3349e-6 | 3.1804e-4 | 1.5259e-5 |
 
 With both Vulkan ICD variables set to a missing file, Auto executed 610 CPU and zero GPU projection groups per combined request. The CLI, `--serve` WAV and incremental PCM passed the same-weight comparison (worst PCM relative RMSE 3.554e-4). Strict Vulkan rejected startup with exit codes 1 (CLI) and 2 (server). The loopback tests verified model discovery, an unavailable chat route (404), concurrent speech rejection (429), cancellation after the first patch and a subsequent successful request. The slot was available again after 0.21 seconds on both Auto without an ICD and strict Vulkan with a device. Negative cases covered invalid text, seed, sampling bounds, model ID, format, unsupported fields, malformed conditioning, incomplete pairs and tokenizer-only aliases (400).
+
+## Review follow-up
+
+On 2026-12-24, the branch was merged with upstream `94bbd898` and tested on
+the same Apple M4. The older head `6df60da2` had eight successful checks in
+[PR CI run 49729011226](https://github.com/Liyulingyue/rust-model-inference/actions/runs/49729011226).
+The new upstream CPU library baseline was 2,459 passed, 193 ignored and one
+failed, the same one-ULP attention-value assertion documented above.
+
+- The 4 CLI integration tests passed. The added cases use a metadata-only GGUF
+  to check that oversized text, a blank instruction and a PCM16 WAV over 30
+  seconds produce input errors before model loading. The default audit passed
+  with 172 tracked types. The nine binary targets match upstream. All Vulkan
+  shaders passed the manifest, rebuild and SPIR-V checks.
+- On the real BF16 combined request, strict Vulkan and Auto without an ICD
+  each passed the CLI WAV, HTTP WAV, raw PCM and streamed PCM comparisons.
+  Worst PCM relative RMSE was 3.5490e-4 and 3.5539e-4 respectively. While a
+  stream was active, a malformed reference returned 400 and a valid competing
+  request returned 429. Both services accepted a valid one-patch request
+  after disconnect. CLI and server rejected strict Vulkan without an ICD.
+- Sending a buffered request with the returned `x-audio-seed` reproduced
+  the WAV when all other parameters matched. An unknown output format and
+  an incompatible streaming WAV request returned distinct 400 errors.
