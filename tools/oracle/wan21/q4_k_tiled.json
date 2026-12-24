@@ -853,5 +853,88 @@
       "The nine sampled frames of that video have a luma mean of 120.5 to 122.9 and a luma standard deviation of 45.0 to 49.3, so the frames carry content rather than a flat field, and the mean absolute difference between neighbouring sampled frames is 10.0 to 14.3, so the motion is continuous."
     ]
   },
+  "default_canvas_validation": {
+    "date": "2026-12-24",
+    "why": "Every Wan number in this record is on the 96x64 nine-frame canvas. The default options -- 832x480, 81 frames -- had no checkpoint-by-checkpoint evidence at all, and the CPU reference cannot reach that canvas because the attention is quadratic there.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313, and CUDA 13.0 for the reference)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 832,
+      "height": 480,
+      "frames": 81,
+      "fps": 16,
+      "steps": 4,
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8,
+      "note": "Four steps, not fifty: the canvas and the frame count are what this entry is about, and the fifty-step run is recorded under `default_canvas`."
+    },
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "reference": "Official Wan PyTorch with the same Q4_K GGUF decoded independently. The text stage runs on the CPU (as in the recorded reports), the denoiser and the decoder on the GPU through `reference.py --device cuda`, and both devices draw the noise on the CPU with the same seed, so the two runs start from the same latent.",
+    "timing": "The reference drew the four denoising steps in about eight minutes and the 81-frame decode in about eight; the candidate took 4287.22 s with a peak resident set of 13.2 GiB.",
+    "checks": {
+      "count": 45,
+      "passed": 45,
+      "noise": "exact",
+      "patch": {
+        "relative_rmse": 0.0,
+        "cosine": 0.9999999999999999
+      },
+      "text_positive": {
+        "relative_rmse": 3.690037841879021e-06,
+        "cosine": 0.9999999999931846,
+        "note": "The same number the 96x64 canvas recorded, so the text path is the same one."
+      },
+      "block0": {
+        "relative_rmse": 8.19875833627596e-06,
+        "cosine": 0.9999999999690433
+      },
+      "flow_3": {
+        "relative_rmse": 0.000545946315232283,
+        "cosine": 0.9999998727325319
+      },
+      "latent_3": {
+        "relative_rmse": 0.000726658531115486,
+        "cosine": 0.9999998037753303
+      },
+      "decoded": {
+        "relative_rmse": 0.0008484602711143907,
+        "cosine": 0.9999997416812086,
+        "normalized_rmse": 0.00018489275340558592
+      },
+      "decoded_mp4": {
+        "relative_rmse": 0.008196738299198127,
+        "cosine": 0.9999664386283029,
+        "normalized_rmse": 0.005418020692894404
+      }
+    },
+    "thresholds": {
+      "relative_rmse": 0.003,
+      "cosine": 0.9999
+    },
+    "different_weights_comparison": {
+      "note": "A first run compared the candidate against the official BF16 checkpoint instead of the same GGUF. The text context already differed by 15.5 percent there, which is the quantization gap and not a defect: the noise, the patch projection, the sigmas and the timesteps were bit for bit the same.",
+      "text_positive_relative_rmse": 0.15526287717146459,
+      "latent_3_relative_rmse": 0.1575038523007539,
+      "decoded_mp4_relative_rmse": 0.07380668174744866,
+      "decoded_mp4_cosine": 0.9972734013093041,
+      "picture": "The two videos show the same kite in the same sky at the same place, with the same thin line running to the lower right; the outline differs a little."
+    },
+    "notes": [
+      "The candidate and the reference start from the same latent: the noise checkpoint is exact.",
+      "The first patch projection is exact as well, and the sigma and timestep tables are exact, so the shape, the weight layout and the sampler agree before anything else runs.",
+      "The reference needed the GPU to reach this canvas: the same official classes on the CPU would take weeks at 32 760 tokens, and `reference.py --device cuda` reaches it in minutes. The CPU path of that script is unchanged: re-running the 16x16 fixture reproduces all forty checkpoint files bit for bit.",
+      "The recorded reports stay on the CPU reference; this canvas is the one place the GPU reference is used, and it is the same Q4_K GGUF on both sides."
+    ]
+  },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
 }

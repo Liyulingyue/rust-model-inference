@@ -116,6 +116,41 @@ class WanReportTests(unittest.TestCase):
         for stddev in run['sampled_frame_luma_stddev']:
             self.assertGreater(stddev, 1.0, 'the frames carry content, not a flat field')
 
+    def test_default_canvas_validation_is_internally_consistent(self):
+        report = read('q4_k_tiled.json')
+        entry = report['default_canvas_validation']
+        checks = entry['checks']
+        self.assertEqual(checks['passed'], checks['count'])
+        # Every floating point checkpoint has to stay inside the thresholds
+        # `compare.py` applies: the decoded pixels against a normalized
+        # threshold, every other checkpoint against the relative one, and the
+        # video against the normalized one over 255.
+        for key, value in checks.items():
+            if not isinstance(value, dict):
+                continue
+            if key == 'decoded':
+                self.assertLessEqual(value['normalized_rmse'], 0.015, key)
+                continue
+            if key == 'decoded_mp4':
+                # The video is compared over 255, so it carries its own
+                # normalized threshold.
+                self.assertLessEqual(value['normalized_rmse'], 0.03, key)
+                continue
+            self.assertGreaterEqual(value['relative_rmse'], 0.0, key)
+            self.assertLessEqual(value['relative_rmse'], entry['thresholds']['relative_rmse'], key)
+            self.assertGreaterEqual(value['cosine'], entry['thresholds']['cosine'], key)
+        self.assertLessEqual(checks['decoded_mp4']['normalized_rmse'], 0.03)
+        self.assertEqual(checks['noise'], 'exact')
+        self.assertEqual(checks['patch']['relative_rmse'], 0.0)
+        # The candidate and the reference start from the same latent: the
+        # patch projection comes out bit for bit, so its cosine is one up to
+        # the rounding of the sum.
+        self.assertAlmostEqual(checks['patch']['cosine'], 1.0, places=12)
+        other = entry['different_weights_comparison']
+        self.assertGreater(other['text_positive_relative_rmse'],
+                           checks['text_positive']['relative_rmse'],
+                           'the quantization gap has to be larger than the same-weight gap')
+
     def test_tiled_comparisons_are_reproducible_from_recorded_values(self):
         report = read('q4_k_tiled.json')
         for run in ('4/auto', '4/vulkan', '12/auto'):
