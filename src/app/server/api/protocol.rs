@@ -1,12 +1,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use crate::prompt::tool::{Tool, ToolCall, ToolChoice};
+
 #[derive(Clone, Copy, Debug)]
 pub enum Protocol {
     Chat,
     Anthropic,
     Responses,
 }
+
+/// Additional sampling fields accepted by the selected text runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplingSupport {
+    Temperature,
+    Nucleus,
+    /// Accept top_k, top_p and an optional seed.
+    Ranked,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
@@ -17,25 +29,6 @@ pub struct Message {
     pub images: Vec<crate::app::server::api::image_input::ImageRef>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Tool {
-    pub name: String,
-    pub description: Option<String>,
-    pub parameters: Value,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: Value,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ToolChoice {
-    Auto,
-    None,
-    Required,
-    Named(String),
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub model: Option<String>,
     pub messages: Vec<Message>,
@@ -43,6 +36,9 @@ pub struct Request {
     pub choice: ToolChoice,
     pub max_tokens: usize,
     pub temperature: f32,
+    pub top_p: Option<f64>,
+    pub top_k: Option<usize>,
+    pub seed: Option<u64>,
     pub stream: bool,
     pub include_usage: bool,
     pub stop: Vec<String>,
@@ -106,10 +102,67 @@ pub struct WireEvent {
 
 impl Protocol {
     pub fn parse(&self, body: &Value) -> Result<Request, String> {
+        self.parse_for_backend(body, false, SamplingSupport::Temperature)
+    }
+
+    pub(super) fn parse_for_backend(
+        &self,
+        body: &Value,
+        text_only: bool,
+        sampling: SamplingSupport,
+    ) -> Result<Request, String> {
         if !body.is_object() {
             return Err("request must be a JSON object".into());
         }
-        validate_options(body, *self)?;
+        if text_only {
+            if body.get("audio").is_some_and(|v| !v.is_null())
+                || body
+                    .get("modalities")
+                    .is_some_and(|v| !v.is_null() && *v != json!(["text"]))
+            {
+                return Err("This model only supports the text modality".into());
+            }
+            for key in ["prediction", "functions", "function_call"] {
+                if body.get(key).is_some_and(|value| !value.is_null()) {
+                    return Err(format!("This model does not support {key}"));
+                }
+            }
+        }
+        validate_options(body, *self, sampling)?;
+        let top_k = if sampling == SamplingSupport::Ranked {
+            body.get("top_k")
+                .filter(|v| !v.is_null())
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("top_k must be a nonnegative integer")
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let seed = if sampling == SamplingSupport::Ranked {
+            body.get("seed")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_u64().ok_or("seed must be a nonnegative integer"))
+                .transpose()?
+        } else {
+            None
+        };
+        let top_p = if sampling != SamplingSupport::Temperature {
+            body.get("top_p")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|&p| p > 0.0 && p <= 1.0)
+                        .ok_or("top_p must be a finite number in (0, 1]")
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let image_input = !text_only;
         let model = optional_string(body, "model")?;
         let previous_response_id = optional_string(body, "previous_response_id")?;
         if previous_response_id.is_some() && !matches!(self, Self::Responses) {
@@ -117,9 +170,9 @@ impl Protocol {
         }
         let instructions = optional_string(body, "instructions")?;
         let mut messages = match self {
-            Self::Chat => chat_messages(body)?,
-            Self::Anthropic => anthropic_messages(body)?,
-            Self::Responses => response_messages(body)?,
+            Self::Chat => chat_messages(body, image_input)?,
+            Self::Anthropic => anthropic_messages(body, image_input)?,
+            Self::Responses => response_messages(body, image_input)?,
         };
         if messages.is_empty() {
             return Err("at least one input message is required".into());
@@ -183,7 +236,6 @@ impl Protocol {
                 },
                 _ => None,
             },
-            _ => None,
         };
         // System instructions are already messages for Anthropic; Responses instructions
         // remain separate so the continuation layer can apply the current instruction.
@@ -195,6 +247,9 @@ impl Protocol {
             choice,
             max_tokens,
             temperature: temperature as f32,
+            top_p,
+            top_k,
+            seed,
             stream,
             include_usage,
             stop,
@@ -310,7 +365,11 @@ fn parse_stop(value: Option<&Value>) -> Result<Vec<String>, String> {
     }
     Ok(result)
 }
-fn validate_options(body: &Value, protocol: Protocol) -> Result<(), String> {
+fn validate_options(
+    body: &Value,
+    protocol: Protocol,
+    sampling: SamplingSupport,
+) -> Result<(), String> {
     // Permissive pass: log unsupported fields and keep going instead of
     // returning 400. Two tiers so the default log stays useful but a
     // `RUST_LOG=debug` operator can see everything.
@@ -327,6 +386,11 @@ fn validate_options(body: &Value, protocol: Protocol) -> Result<(), String> {
         ("frequency_penalty", 0.0),
         ("presence_penalty", 0.0),
     ] {
+        if (key == "top_p" && sampling != SamplingSupport::Temperature)
+            || (key == "top_k" && sampling == SamplingSupport::Ranked)
+        {
+            continue;
+        }
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             if v.as_f64() != Some(default) {
                 log::warn!(
@@ -334,6 +398,17 @@ fn validate_options(body: &Value, protocol: Protocol) -> Result<(), String> {
                     v
                 );
             }
+        }
+    }
+
+    // The seed has no "default" to compare against, so it gets its own
+    // warning: a per-request seed is only meaningful for a runtime that
+    // takes one.
+    if sampling != SamplingSupport::Ranked {
+        if let Some(v) = body.get("seed").filter(|v| !v.is_null()) {
+            log::warn!(
+                "seed={v} requested but this model does not take a per-request seed; field ignored"
+            );
         }
     }
 
@@ -412,6 +487,9 @@ fn validate_options(body: &Value, protocol: Protocol) -> Result<(), String> {
         "parallel_tool_calls",
         "store",
     ] {
+        if key == "seed" && sampling == SamplingSupport::Ranked {
+            continue;
+        }
         if body.get(key).filter(|v| !v.is_null()).is_some() {
             log::debug!("{key} is unsupported by the local text server; field ignored");
         }
@@ -466,6 +544,7 @@ fn content_parts(
     content: &Value,
     nullable: bool,
     allow_remote: bool,
+    allow_images: bool,
 ) -> Result<(String, Vec<ImageRef>), String> {
     match content {
         Value::Null if nullable => Ok((String::new(), Vec::new())),
@@ -476,6 +555,9 @@ fn content_parts(
             for b in blocks {
                 let before = images.len();
                 match b.get("type").and_then(Value::as_str) {
+                    Some("image_url" | "input_image" | "image") if !allow_images => {
+                        return Err("This model does not support image input".into());
+                    }
                     Some("text" | "input_text" | "output_text") => {
                         if b.get("cache_control").is_some() {
                             return Err("prompt cache_control is unsupported".into());
@@ -548,8 +630,8 @@ fn content_parts(
 
 /// Text-only view of `content`, for call sites that cannot carry images
 /// (system turns, tool results, the Anthropic top-level `system`).
-fn text_content(content: &Value, nullable: bool) -> Result<String, String> {
-    let (text, images) = content_parts(content, nullable, false)?;
+fn text_content(content: &Value, nullable: bool, image_input: bool) -> Result<String, String> {
+    let (text, images) = content_parts(content, nullable, false, image_input)?;
     if !images.is_empty() {
         return Err("images are not allowed in this message position".into());
     }
@@ -586,7 +668,7 @@ fn json_arguments(value: &Value) -> Result<Value, String> {
     }
     Ok(arguments)
 }
-fn chat_messages(body: &Value) -> Result<Vec<Message>, String> {
+fn chat_messages(body: &Value, image_input: bool) -> Result<Vec<Message>, String> {
     let mut result = Vec::new();
     for m in array(body, "messages")? {
         let role = required_string(m, "role")?;
@@ -606,6 +688,7 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>, String> {
             m.get("content").unwrap_or(&Value::Null),
             nullable,
             allow_remote_images(),
+            image_input,
         )?;
         if !images.is_empty() && role != "user" {
             return Err(format!(
@@ -640,10 +723,10 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>, String> {
     }
     Ok(result)
 }
-fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
+fn anthropic_messages(body: &Value, image_input: bool) -> Result<Vec<Message>, String> {
     let mut result = Vec::new();
     if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
-        result.push(message("system", text_content(system, false)?));
+        result.push(message("system", text_content(system, false, image_input)?));
     }
     for m in array(body, "messages")? {
         let role = required_string(m, "role")?;
@@ -654,7 +737,7 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
         }
         let content = m.get("content").ok_or("message requires content")?;
         if !content.is_array() {
-            let (text, images) = content_parts(content, false, allow_remote_images())?;
+            let (text, images) = content_parts(content, false, allow_remote_images(), image_input)?;
             if !images.is_empty() && role != "user" {
                 return Err(format!(
                     "images are only supported on user turns, not {role}"
@@ -680,6 +763,9 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
                     )?,
                 }),
                 Some("image") if role == "user" => {
+                    if !image_input {
+                        return Err("This model does not support image input".into());
+                    }
                     // Anthropic's image block: {"source": {"type": "base64", "data": ...}}
                     // or {"source": {"type": "url", "url": ...}}.
                     let source = block
@@ -712,7 +798,11 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
                     let is_error = optional_bool(block, "is_error", false)?;
                     let mut tool = message(
                         "tool",
-                        text_content(block.get("content").unwrap_or(&json!("")), false)?,
+                        text_content(
+                            block.get("content").unwrap_or(&json!("")),
+                            false,
+                            image_input,
+                        )?,
                     );
                     if is_error {
                         tool.text = format!("Tool error: {}", tool.text);
@@ -735,10 +825,13 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
     }
     Ok(result)
 }
-fn response_messages(body: &Value) -> Result<Vec<Message>, String> {
+fn response_messages(body: &Value, image_input: bool) -> Result<Vec<Message>, String> {
     let input = body.get("input").ok_or("Responses requires input")?;
     if input.is_string() {
-        return Ok(vec![message("user", text_content(input, false)?)]);
+        return Ok(vec![message(
+            "user",
+            text_content(input, false, image_input)?,
+        )]);
     }
     let mut result: Vec<Message> = Vec::new();
     for item in input
@@ -749,7 +842,7 @@ fn response_messages(body: &Value) -> Result<Vec<Message>, String> {
             "message"=>{
                 let role=required_string(item,"role")?;
                 if !matches!(role.as_str(),"user"|"assistant"|"system"|"developer"){return Err(format!("unsupported Responses message role {role}"));}
-                let (text,images)=content_parts(item.get("content").ok_or("message requires content")?,false,allow_remote_images())?;
+                let (text,images)=content_parts(item.get("content").ok_or("message requires content")?,false,allow_remote_images(),image_input)?;
                 if !images.is_empty() && role!="user" {return Err(format!("images are only supported on user turns, not {role}"));}
                 if role=="assistant"&&result.last().is_some_and(|m|m.role=="assistant"&&m.call_id.is_none()) {result.last_mut().unwrap().text.push_str(&text);} else {result.push(message_with_images(&role,text,images));}
             }
@@ -757,7 +850,7 @@ fn response_messages(body: &Value) -> Result<Vec<Message>, String> {
                 let call=ToolCall{id:required_string(item,"call_id")?,name:required_string(item,"name")?,arguments:json_arguments(item.get("arguments").ok_or("function_call requires arguments")?)?};
                 if result.last().is_some_and(|m|m.role=="assistant"&&m.call_id.is_none()){result.last_mut().unwrap().calls.push(call);}else{let mut m=message("assistant",String::new());m.calls.push(call);result.push(m);}
             }
-            "function_call_output"=>{let mut m=message("tool",text_content(item.get("output").ok_or("function_call_output requires output")?,false)?);m.call_id=Some(required_string(item,"call_id")?);result.push(m);}
+            "function_call_output"=>{let mut m=message("tool",text_content(item.get("output").ok_or("function_call_output requires output")?,false,image_input)?);m.call_id=Some(required_string(item,"call_id")?);result.push(m);}
             other=>return Err(format!("unsupported Responses input item {other}; item references and media are unsupported")),
         }
     }
@@ -1474,6 +1567,85 @@ mod tests {
         assert!(Protocol::Chat.parse(&body).is_ok());
     }
     #[test]
+    fn top_k_is_optional_and_validated_only_for_supporting_backends() {
+        let mut body = json!({"model":"model", "messages":[{"role":"user","content":"test"}]});
+        for (value, expected) in [
+            (json!(40), Some(40)),
+            (json!(0), Some(0)),
+            (Value::Null, None),
+        ] {
+            body["top_k"] = value;
+            body["seed"] = json!(42);
+            let parsed = Protocol::Chat
+                .parse_for_backend(&body, true, SamplingSupport::Ranked)
+                .unwrap();
+            assert_eq!(parsed.top_k, expected);
+            assert_eq!(parsed.seed, Some(42));
+        }
+        for value in [json!(-1), json!(1.5), json!("40")] {
+            body["top_k"] = value;
+            assert!(Protocol::Chat
+                .parse_for_backend(&body, true, SamplingSupport::Ranked)
+                .unwrap_err()
+                .starts_with("top_k"));
+            assert_eq!(Protocol::Chat.parse(&body).unwrap().top_k, None);
+            body["seed"] = body["top_k"].take();
+            assert!(Protocol::Chat
+                .parse_for_backend(&body, true, SamplingSupport::Ranked)
+                .unwrap_err()
+                .starts_with("seed"));
+            assert_eq!(Protocol::Chat.parse(&body).unwrap().seed, None);
+        }
+    }
+
+    #[test]
+    fn top_p_is_optional_and_validated_only_for_supporting_backends() {
+        let messages = json!({"messages":[{"role":"user","content":"Hi"}]});
+        for (protocol, mut body) in [
+            (Protocol::Chat, messages.clone()),
+            (Protocol::Anthropic, messages),
+            (Protocol::Responses, json!({"input":"Hi"})),
+        ] {
+            assert_eq!(
+                protocol
+                    .parse_for_backend(&body, true, SamplingSupport::Nucleus)
+                    .unwrap()
+                    .top_p,
+                None
+            );
+            for (value, expected) in [
+                (Value::Null, None),
+                (json!(0.25), Some(0.25)),
+                (json!(1.0), Some(1.0)),
+                (json!(1e-100), Some(1e-100)),
+            ] {
+                body["top_p"] = value;
+                assert_eq!(
+                    protocol
+                        .parse_for_backend(&body, true, SamplingSupport::Nucleus)
+                        .unwrap()
+                        .top_p,
+                    expected
+                );
+                assert_eq!(protocol.parse(&body).unwrap().top_p, None);
+            }
+            for value in [
+                json!(0),
+                json!(-0.1),
+                json!(1.000_000_01),
+                json!("0.5"),
+                json!(true),
+            ] {
+                body["top_p"] = value;
+                assert!(protocol
+                    .parse_for_backend(&body, true, SamplingSupport::Nucleus)
+                    .unwrap_err()
+                    .starts_with("top_p"));
+                assert_eq!(protocol.parse(&body).unwrap().top_p, None);
+            }
+        }
+    }
+    #[test]
     fn chat_stream_has_role_tool_fragments_usage_and_done() {
         let e = events(Protocol::Chat, Finish::Tools);
         let first: Value = serde_json::from_str(&e[0].data).unwrap();
@@ -1734,6 +1906,38 @@ mod tests {
         assert!(Protocol::Responses
             .parse(&json!({"input":"Hi","max_tokens":1}))
             .is_err());
+    }
+
+    #[test]
+    fn text_only_protocols_reject_image_parts_before_loading() {
+        let not_an_image = "missing/fixture.png";
+        let requests = [
+            (
+                Protocol::Chat,
+                json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":not_an_image}}]}]}),
+            ),
+            (
+                Protocol::Anthropic,
+                json!({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":not_an_image}}]}]}),
+            ),
+            (
+                Protocol::Anthropic,
+                json!({"system":[{"type":"image","source":{"type":"url","url":not_an_image}}],"messages":[{"role":"user","content":"hello"}]}),
+            ),
+            (
+                Protocol::Responses,
+                json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":not_an_image}]}]}),
+            ),
+        ];
+        for (protocol, request) in requests {
+            let error = protocol
+                .parse_for_backend(&request, true, SamplingSupport::Temperature)
+                .unwrap_err();
+            assert!(
+                error.contains("does not support image input"),
+                "{protocol:?}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -196,6 +196,15 @@ jobs:
       # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
       - name: Every type with a `Default` has a recorded judgement
         run: python3 scripts/default_audit.py --check
+      # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
+      # but that rule is enforced by hand, so it is only as strong as the last
+      # editor. A closed entry can stay in the file, an anchor can point at a
+      # heading that is gone, and a source comment can point at a document that
+      # was archived -- all three are invisible to the compiler and to the test
+      # suite. The check finds them; the few judgement calls are recorded in
+      # the script, the way default_audit.py records them for `Default`.
+      - name: The roadmap keeps its own rules
+        run: python3 scripts/todo_audit.py --check
 
   x86:
     name: x86 dispatch regressions
@@ -314,7 +323,16 @@ jobs:
       - run: cargo test --locked --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
       - name: Q8 dispatch without F16C
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
+          # The runner ships a preconfigured Microsoft apt source that
+          # answers 403 from time to time, and `apt-get update` returns
+          # non-zero when any one source fails. With `update && install`
+          # the install never ran, and the step died on the next line with
+          # "qemu-x86_64: command not found" -- the Ubuntu sources were
+          # fetched from the same run, so one source failing does not have
+          # to take the install down with it.
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-user
+          qemu-x86_64 --version
           cargo test --locked --lib --no-run --message-format=json > target/x86-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           qemu-x86_64 -cpu Haswell,-f16c "$test_bin" --exact ops::kernel::q8_0::dispatch::tests::avx2_without_f16c_uses_scalar --ignored
@@ -328,7 +346,12 @@ jobs:
       # trapping.
       - name: The AVX2 test modules skip on a host without AVX2
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
+          # See the note on the step above: the update and the install are
+          # separate commands, because one unreachable apt source must not
+          # keep the packages from being installed.
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-user
+          qemu-x86_64 --version
           cargo test --locked --lib --no-run --message-format=json > target/x86-avx2-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-avx2-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           for module in ops::kernel::bf16::avx2 ops::kernel::f16::avx2 ops::kernel::f32::avx2 ops::kernel::q4_0::avx2 ops::kernel::q4_1::avx2; do
@@ -368,7 +391,15 @@ jobs:
       # exits 101 -- which is why this job used to die in its first step.
       - name: Install the aarch64 cross toolchain
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
+          # The update and the install are separate commands: the runner's
+          # preconfigured Microsoft apt source answers 403 from time to
+          # time, and `apt-get update` returns non-zero when any one source
+          # fails -- which used to keep these packages from being installed
+          # at all.
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
+          qemu-x86_64 --version
+          aarch64-linux-gnu-gcc --version
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
@@ -425,7 +456,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install the s390x cross toolchain
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-s390x-linux-gnu
+          # The update and the install are separate commands, because one
+          # unreachable apt source must not keep the packages from being
+          # installed -- see the note in the aarch64 job.
+          sudo apt-get update || true
+          sudo apt-get install -y gcc-s390x-linux-gnu
+          s390x-linux-gnu-gcc --version
       - name: Compile the big-endian path
         run: |
           rustup target add s390x-unknown-linux-gnu
@@ -440,7 +476,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+      - name: Install the shader tools
+        run: |
+          # The update and the install are separate commands, because one
+          # unreachable apt source must not keep the packages from being
+          # installed -- see the note in the aarch64 job.
+          sudo apt-get update || true
+          sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+          glslangValidator --version
       - run: bash scripts/vulkan-shaders.sh check
       - run: cargo check --locked --features vulkan --lib
       - run: cargo check --locked --features vulkan --bin rust-model-inference
@@ -451,6 +494,22 @@ jobs:
       - run: cargo check --locked --all-targets
       - run: cargo check --locked --all-targets --features vulkan,parity-trace
       - run: 'cargo test --locked --features vulkan --lib compute::'
+      - name: Qwen3.5 F16 KV attention agrees with CPU and F32 on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib qwen35_half_kv_attention_matches_padded_cpu_on_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib qwen35_online_attention_respects_cache_layer_causal_rows_and_gate -- --ignored --test-threads=1
+      # The whole session on the software ICD: the compute policy takes the
+      # device the strict policy asked for, and the F16 KV path is checked
+      # against the CPU with a declared tolerance. The F16 probes that
+      # demand bit equality are skipped on a software ICD -- it does not
+      # fuse the multiply-add, so its F16 arithmetic rounds differently.
+      - name: The Qwen3.5 F16 KV session agrees with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib qwen35_half_kv_logits_match_cpu_and_f32_on_device -- --ignored --test-threads=1
       - run: 'cargo test --locked --features vulkan --lib vulkan::tests::'
       - run: cargo test --locked --features vulkan --lib woof
       - run: cargo test --locked --features vulkan --lib legacy_auto_requires_gpu_opt_in_before_initializing
@@ -484,6 +543,26 @@ jobs:
           cargo test --locked --features vulkan --lib vulkan::ops::tests::wide_quantized_matvec_runs_on_vulkan -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib vulkan::ops::tests::q1_0_and_nvfp4_prepared_matmul_match_q8_0_reference -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib vulkan::ops::tests::iq4_nl_prepared_matmul_matches_q8k_reference -- --ignored --test-threads=1
+      - name: Grouped and routed Vulkan projections on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            selected_lowbit_expert_matmul_matches_cpu_with_strided_rows \
+            selected_packed_experts_ \
+            packed_expert_pairs_do_not_cross_tiles_or_drop_odd_assignments \
+            shared_projection_groups_reuse_only_compatible_activations \
+            sigmoid_moe_route_handles_ties_and_sticky_invalid_rows \
+            parallel_q8_k_keeps_first_signed_maximum_and_zero_blocks \
+            native_activations_bound_q8_reconstruction_and_swiglu_error
+      - name: MiniCPM5 resident operators on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode \
+            expert_window_reuses_one_layer_without_leaking_ranks_or_kv \
+            device_sampling_matches_model_sampler_and_preserves_replay_logits
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -495,6 +574,14 @@ jobs:
       # against the CPU with a declared tolerance rather than demanding the
       # same bits, so they hold on a software ICD; the F16 probes demand bit
       # equality with the CPU's F16 dot, which is why they are not in here.
+      - name: Gated attention, embedding and sampling on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv \
+            packed_embedding_rope_matches_lookup_and_long_position_recurrence \
+            device_sampling_handles_tail_tokens_and_repetition
       - name: Qwen3 F32 KV device contract on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

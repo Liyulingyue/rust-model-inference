@@ -44,7 +44,11 @@ pub unsafe fn matmul_f32_vs_f32_neon(
             index += 4;
         }
         while index < n_in {
-            total += *(weight_ptr.add((row_off + index) * 4) as *const f32) * *input_ptr.add(index);
+            let w = weight_ptr
+                .add((row_off + index) * 4)
+                .cast::<f32>()
+                .read_unaligned();
+            total += w * *input_ptr.add(index);
             index += 1;
         }
         *output_ptr.add(output_index) = total;
@@ -129,7 +133,10 @@ pub unsafe fn matmul_f32_vs_f32_neon_tiled(
                     }
                     // The scalar tail: the same order as the per-token kernel.
                     while index < n_in {
-                        let w = *(weight_ptr.add((row_off + index) * 4) as *const f32);
+                        let w = weight_ptr
+                            .add((row_off + index) * 4)
+                            .cast::<f32>()
+                            .read_unaligned();
                         for token in 0..group_len {
                             totals[token] +=
                                 w * *input_ptr.add((token_group + token) * n_in + index);

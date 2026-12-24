@@ -1,6 +1,7 @@
 pub mod jinja;
 pub(crate) mod jinja_compat;
 pub mod legacy;
+pub(crate) mod tool;
 
 /// Single-user Nanbeige4.2 chat template, including the embedded default system turn.
 pub fn build_nanbeige_chat_prompt(prompt: &str, thinking: bool) -> String {

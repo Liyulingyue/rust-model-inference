@@ -113,6 +113,11 @@ impl GpuLinear {
         // more than the CPU kernel for one row (measured on the YuE2 lm_head:
         // 2048x184704 takes ~70 ms on the device vs ~8 ms on the CPU). Require a
         // few rows so the tiling batches them; batched shapes stay on the device.
+        //
+        // The size threshold below is the automatic policy's judgement: a shape
+        // too small to cover the submission stays on the host. The strict
+        // policy has no threshold -- `--compute vulkan` asks for the device, so
+        // it takes the shape however small it is.
         if !offload_enabled()
             || rows < 4
             || n_in == 0
@@ -125,9 +130,9 @@ impl GpuLinear {
                     .ok()
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(usize::MAX)
-            || rows
-                .checked_mul(n_out)
-                .is_none_or(|outputs| outputs < min_gpu_matmul_outputs())
+            || rows.checked_mul(n_out).is_none_or(|outputs| {
+                !crate::compute::ComputePolicy::legacy().shape_pays_for_dispatch(outputs)
+            })
         {
             if std::env::var_os("RMI_GPU_TRACE_MATMUL").is_some() {
                 eprintln!("[gpu-matmul] gate-rejected rows={rows} n_in={n_in} n_out={n_out}");
@@ -515,6 +520,26 @@ mod tests {
         let mut output = [0.0];
         wrapped.forward_prepared_ggml(&[3.0], &[], &[], None, &mut output, 1, 1, 0, 1);
         assert_eq!(output, [3.0]);
+    }
+
+    #[test]
+    fn the_size_threshold_is_the_automatic_policy_s_only() {
+        use crate::compute::ComputePolicy;
+        let minimum = min_gpu_matmul_outputs();
+        if minimum == 0 {
+            // The environment lowered the threshold on purpose; there is no
+            // size left for the policies to disagree about.
+            return;
+        }
+        let small = minimum - 1;
+        // The automatic policy judges by size.
+        assert!(!ComputePolicy::Auto.shape_pays_for_dispatch(small));
+        assert!(ComputePolicy::Auto.shape_pays_for_dispatch(minimum));
+        // The strict policy asks for the device, so it has no threshold.
+        assert!(ComputePolicy::Vulkan.shape_pays_for_dispatch(small));
+        assert!(ComputePolicy::Vulkan.shape_pays_for_dispatch(1));
+        // The CPU policy never takes the device.
+        assert!(!ComputePolicy::Cpu.shape_pays_for_dispatch(usize::MAX));
     }
 
     #[test]

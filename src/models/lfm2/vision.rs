@@ -910,4 +910,5 @@ pub fn run_multimodal(
         max_context,
         1.0, // repetition_penalty disabled for multimodal path
     )
+    .map(drop)
 }

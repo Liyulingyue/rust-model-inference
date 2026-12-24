@@ -190,7 +190,7 @@ impl<'a> ByteReader<'a> {
 }
 
 pub struct GGUFLoader {
-    mmap: Mmap,
+    mmap: std::sync::Arc<Mmap>,
     pub version: u32,
     pub alignment: u64,
     data_offset: usize,
@@ -364,7 +364,7 @@ impl GGUFLoader {
         }
 
         Ok(Self {
-            mmap,
+            mmap: std::sync::Arc::new(mmap),
             version,
             alignment: alignment as u64,
             data_offset: padded_data_offset,
@@ -455,12 +455,14 @@ pub fn model_config_from_source<S: TensorSource + ?Sized>(
             | "minimind2moe"
             | "qwen3vl"
             | "qwen3vlmoe"
+            | "edgeinstant"
             | "qwen35"
             | "qwen35moe"
             | "qwen4exp"
             | "thx02"
             | "edge0"
             | "sensenova_loop"
+            | "ace_music"
             | "qwen3tts"
             | "llama"
             | "exaone"
@@ -708,8 +710,10 @@ pub fn model_config_from_source<S: TensorSource + ?Sized>(
         || arch == "qwen35moe"
         || arch == "qwen4exp"
         || arch == "thx02"
+        || arch == "edgeinstant"
         || arch == "edge0"
         || arch == "sensenova_loop"
+        || arch == "ace_music"
         || arch == "nanbeige"
         || arch == "mellum"
         || arch == "hy_v3"
@@ -831,6 +835,10 @@ pub fn model_config_from_source<S: TensorSource + ?Sized>(
 }
 
 impl TensorSource for GGUFLoader {
+    fn mapped_file(&self) -> Option<std::sync::Arc<Mmap>> {
+        Some(std::sync::Arc::clone(&self.mmap))
+    }
+
     fn metadata(&self, key: &str) -> Option<&MetaValue> {
         GGUFLoader::metadata(self, key)
     }

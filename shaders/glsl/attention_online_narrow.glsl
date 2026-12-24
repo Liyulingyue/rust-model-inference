@@ -19,6 +19,13 @@ layout(push_constant) uniform PC {
     // `window x window` block of the `grid`-wide patch grid matches its own,
     // which is the vit_merger's block-diagonal mask.
     uint window; uint grid;
+    /// The token-distance band: a query sees the keys within `band` tokens of
+    /// it, in both directions. `0` is no band, and the mask is then the
+    /// `window x window` block of the patch grid above.
+    ///
+    /// The offset is fixed so every kernel that shares this push array reads
+    /// the band from the same word.
+    layout(offset = 64) uint band;
 } pc;
 const uint QUERIES = 16u;
 shared float query_stage[QUERIES][128];
@@ -30,6 +37,11 @@ shared float rescale[QUERIES];
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint query_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * QUERIES;
+    /// The keys a banded workgroup reads. The keys outside the range are
+    /// invisible to every query of the workgroup, so the softmax does not
+    /// see them either.
+    uint key_begin = pc.band == 0u ? 0u : (query_base > pc.band ? query_base - pc.band : 0u);
+    uint key_end = pc.band == 0u ? pc.keys : min(pc.keys, query_base + QUERIES + pc.band);
     uint head = gl_WorkGroupID.z;
     uint kv_head = head / (pc.q_heads / pc.kv_heads);
     for (uint i = lane; i < QUERIES * 128u; i += 32u) {
@@ -42,14 +54,14 @@ void main() {
     vec4 output_value[QUERIES];
     for (uint q = 0u; q < QUERIES; q++) output_value[q] = vec4(0.0);
     barrier();
-    for (uint start = 0u; start < pc.keys; start += 32u) {
-        uint live = min(32u, pc.keys - start);
+    for (uint start = key_begin; start < key_end; start += 32u) {
+        uint live = min(32u, key_end - start);
         for (uint i = lane; i < 1024u; i += 32u) {
             uint d = i / 8u;
             uint key = start + (i % 8u) * 4u;
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
-                if (key + j < pc.keys && d < pc.dim) {
+                if (key + j < key_end && d < pc.dim) {
                     value[j] = uintBitsToFloat(KEY_DATA[pc.k_word + ((key + j) * pc.kv_heads + kv_head) * pc.dim + d]);
                 }
             }
@@ -72,9 +84,11 @@ void main() {
             bool in_window = pc.window == 0u
                 || ((query_row / pc.grid) / pc.window == (key_row / pc.grid) / pc.window
                     && ((query_row % pc.grid) / pc.window == (key_row % pc.grid) / pc.window));
+            bool in_band = pc.band == 0u
+                || (query_row > key_row ? query_row - key_row : key_row - query_row) <= pc.band;
             bool visible = key < live && query_row < pc.queries
                 && (pc.causal == 0u || key_row <= query_row + pc.keys - pc.queries)
-                && in_window;
+                && (pc.band != 0u ? in_band : in_window);
             scores[query][key] = visible ? score[q][d] * pc.scale : -3.402823466e38;
         }
         barrier();
@@ -98,7 +112,7 @@ void main() {
             uint d = (i % 32u) * 4u;
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
-                if (key < pc.keys && d + j < pc.dim) {
+                if (key < key_end && d + j < pc.dim) {
                     value[j] = uintBitsToFloat(VALUE_DATA[pc.v_word + (key * pc.kv_heads + kv_head) * pc.dim + d + j]);
                 }
             }

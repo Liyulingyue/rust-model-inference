@@ -25,6 +25,27 @@ pub struct CliOptions {
     /// Parsed option names, excluding their values, for capability-specific validation.
     pub supplied_flags: Vec<String>,
     pub yue2: bool,
+    /// The ACE-Music song route: `--song` renders a waveform.
+    pub song: bool,
+    /// The ACE-Music song's description.
+    pub caption: Option<String>,
+    /// The ACE-Music song's tempo.
+    pub bpm: Option<String>,
+    /// The ACE-Music song's key and mode.
+    pub keyscale: Option<String>,
+    /// The ACE-Music song's time signature.
+    pub timesignature: Option<String>,
+    /// The flow sampler: `euler`, `ab3` or `midpoint`.
+    pub sampler: Option<String>,
+    /// Whether the song is rendered in one pass instead of window by window.
+    pub no_streaming: bool,
+    /// Whether the music stage is decoded with the DSpark draft.
+    ///
+    /// The draft is off by default: on the CPU the speculation is slower
+    /// than the plain decoding, because a speculative round runs the
+    /// target over the whole draft block and the CPU gains nothing from
+    /// the wider batch.
+    pub song_drafter: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -104,6 +125,8 @@ pub struct CliOptions {
     /// Astronex output latent-frame count. `--frames` remains reserved for
     /// Qwen-Drive's frame manifest, so the video path uses `--video-frames`.
     pub astronex_frames: Option<usize>,
+    pub video_solver: Option<String>,
+    pub video_shift: Option<f64>,
     pub resolution: Option<usize>,
     pub width: Option<usize>,
     pub height: Option<usize>,
@@ -144,6 +167,8 @@ pub struct CliOptions {
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub threads: usize,
+    /// Records malformed explicit values for modes that validate thread flags.
+    pub invalid_threads: bool,
     /// Tri-state: `--thinking` / `--no-thinking`, `None` when neither was
     /// passed. `None` reaches the chat template as an *undefined* variable,
     /// so the model's own training default applies there. The hand-written
@@ -162,6 +187,9 @@ pub struct CliOptions {
     /// asked for it. Without this flag the guard would also reject the
     /// default and block plain-text Qwen3-VL entirely.
     pub kv_format_explicit: bool,
+    /// The legacy parser falls back to F16 for unknown values. Entry points
+    /// that validate all their options can reject that fallback explicitly.
+    pub invalid_kv_cache: bool,
     /// True when `--serve` was passed. The server owns the WeVisOne
     /// prediction route, so it accepts `--wevisone-decoder` without a
     /// `--wevisone-request` file.
@@ -184,6 +212,8 @@ pub struct CliOptions {
     pub use_xvector: XVectorMode,
     pub use_xvector_supplied: bool,
     pub out: Option<PathBuf>,
+    pub duplex: bool,
+    pub edgeinstant_voice: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
     pub realtime_vad: Option<PathBuf>,
@@ -193,6 +223,8 @@ pub struct CliOptions {
     pub wevisone_request: Option<PathBuf>,
     pub wevisone_decoder: Option<PathBuf>,
     pub video_request: Option<PathBuf>,
+    pub world_action_request: Option<PathBuf>,
+    pub world_action_components: Option<PathBuf>,
     pub timestral_request: Option<PathBuf>,
     pub system_one_request: Option<PathBuf>,
     pub decision_request: Option<PathBuf>,
@@ -315,16 +347,16 @@ impl CliOptions {
             Some("audio")
         } else if self.video.is_some() {
             Some("video")
+        } else if self.planner.is_some() {
+            Some("planner")
+        } else if self.perception.is_some() {
+            Some("perception")
         } else if self.mmproj.is_some() {
             Some("mmproj")
         } else if self.vae.is_some() {
             Some("vae")
         } else if self.text_encoder.is_some() {
             Some("text-encoder")
-        } else if self.planner.is_some() {
-            Some("planner")
-        } else if self.perception.is_some() {
-            Some("perception")
         } else if self.laya_request.is_some() {
             Some("laya")
         } else if self.longcat_kind.is_some() {
@@ -418,6 +450,25 @@ pub struct LongCatCliOptions {
     pub overwrite: bool,
 }
 
+/// The ACE-Music song route: a caption, a lyric and a waveform out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AceMusicCliOptions {
+    pub model: PathBuf,
+    pub caption: String,
+    pub lyrics: String,
+    pub out: PathBuf,
+    pub duration_seconds: Option<f64>,
+    pub bpm: Option<String>,
+    pub keyscale: Option<String>,
+    pub timesignature: Option<String>,
+    pub language: Option<String>,
+    pub seed: u64,
+    pub steps: usize,
+    pub sampler: crate::models::ace_music::sampler::FlowSampler,
+    pub streaming: bool,
+    pub drafter: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct YuE2CliOptions {
     pub model: PathBuf,
@@ -480,6 +531,12 @@ pub struct QwenDriveCliOptions {
     pub samples: usize,
     pub steps: usize,
     pub seed: i64,
+    /// The requested backend.
+    ///
+    /// Qwen-Drive runs three graphs with different device coverage, so the
+    /// policy travels with the request instead of being read back from the
+    /// process-wide legacy scope.
+    pub compute: crate::compute::ComputePolicy,
 }
 
 pub fn parse_embedding_output(value: Option<&str>) -> Result<EmbeddingOutput, String> {

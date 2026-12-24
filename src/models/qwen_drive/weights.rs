@@ -11,11 +11,26 @@ pub struct HeadLinear<'a> {
     bias: Option<Vec<f32>>,
     input: usize,
     output: usize,
+    /// The same matrix as a device-capable kernel.
+    ///
+    /// The planner matrices are row-major BF16, which is the layout the
+    /// shared kernel and the Vulkan backend both read, so the device path
+    /// works on the very same bytes instead of a second copy. Perception
+    /// weights are converted into an owned buffer at load time, so they
+    /// keep the CPU path.
+    #[cfg(feature = "vulkan")]
+    device: Option<crate::ops::kernel::Weight<'a>>,
 }
 
 #[derive(Default)]
 pub struct HeadLinearScratch {
     rounded: Vec<u8>,
+    /// BF16-rounded activations for the device path.
+    ///
+    /// The CPU path rounds the activations to BF16 before the dot, and the
+    /// device has to see the same operands to stay comparable.
+    #[cfg(feature = "vulkan")]
+    rounded_input: Vec<f32>,
 }
 
 fn checked_matrix<'a, S: TensorSource + ?Sized>(
@@ -181,6 +196,15 @@ impl<'a> HeadLinear<'a> {
                 .transpose()?,
             input,
             output,
+            #[cfg(feature = "vulkan")]
+            device: Some(crate::ops::kernel::Weight::from_quantized(
+                crate::ops::kernel::QuantizedTensor::from_bytes(
+                    weight,
+                    GGMLType::BF16,
+                    input,
+                    output,
+                ),
+            )),
         })
     }
 
@@ -208,6 +232,8 @@ impl<'a> HeadLinear<'a> {
                 .transpose()?,
             input,
             output,
+            #[cfg(feature = "vulkan")]
+            device: None,
         })
     }
 
@@ -245,6 +271,8 @@ impl<'a> HeadLinear<'a> {
             bias: Some(bias),
             input,
             output: rows.end - rows.start,
+            #[cfg(feature = "vulkan")]
+            device: None,
         })
     }
 
@@ -278,6 +306,25 @@ impl<'a> HeadLinear<'a> {
                 self.input,
                 self.output
             ));
+        }
+        // The device path sees the same BF16-rounded activations as the CPU
+        // path, so the two agree on the operands and differ only in the
+        // accumulation order. The rounding is only worth its cost when the
+        // device is actually in play.
+        #[cfg(feature = "vulkan")]
+        if crate::ops::kernel::vulkan::offload_enabled() {
+            if let Some(weight) = self.device.as_ref() {
+                scratch.rounded_input.clear();
+                scratch.rounded_input.extend(
+                    input
+                        .iter()
+                        .map(|value| crate::ops::bf16_to_f32(crate::ops::f32_to_bf16(*value))),
+                );
+                if weight.try_vulkan_rows(&scratch.rounded_input, output, rows, Some(pool)) {
+                    self.finish_rows(output);
+                    return Ok(());
+                }
+            }
         }
         match &self.weight {
             HeadWeight::Planner(weight) => {
@@ -330,6 +377,15 @@ impl<'a> HeadLinear<'a> {
                 }
             }
         }
+        self.finish_rows(output);
+        Ok(())
+    }
+
+    /// Add the bias and round the projection to BF16.
+    ///
+    /// Both the CPU and the device path end here, so the two agree on the
+    /// epilogue and differ only in the accumulation order of the dot.
+    fn finish_rows(&self, output: &mut [f32]) {
         for output in output.chunks_exact_mut(self.output) {
             if let Some(bias) = &self.bias {
                 for (value, bias) in output.iter_mut().zip(bias) {
@@ -340,7 +396,6 @@ impl<'a> HeadLinear<'a> {
                 *value = crate::ops::bf16_to_f32(crate::ops::f32_to_bf16(*value));
             }
         }
-        Ok(())
     }
 }
 
@@ -440,6 +495,8 @@ mod tests {
             bias: Some(bias),
             input: INPUT,
             output: OUTPUT,
+            #[cfg(feature = "vulkan")]
+            device: None,
         };
         let mut single = vec![0.0; ROWS * OUTPUT];
         let mut parallel = vec![0.0; ROWS * OUTPUT];

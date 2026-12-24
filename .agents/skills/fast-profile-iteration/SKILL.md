@@ -41,6 +41,10 @@ description: Use when 在 rust-model-inference 中需要快速验证改动（编
 - 只在**改了某个集成测试**（`tests/` 下的文件）时，才加 `--test <那个文件名>`。
 - **不要**用 `--tests` 或 `--all-targets` 代替"我先全编一遍再说"——那是把验证推迟到几十分钟后。
 - CI 已经跑 `--all-targets`（`.github/workflows/ci.yml`），本地不必重复。
+- **也不要轮询等远端 CI 变绿**：它是**合并门禁**，不是本地验证的一环；本地能验的先在
+  本地验完，CI 状态查一次、原样报告即可。**唯一例外**是本地没有那个环境（目标架构、
+  字节序、带 GPU 的 runner、软件 ICD、只有 CI 才有的权重），那时那一档 CI 就是唯一
+  的验证路径。详见 `reviewing-model-changes` skill 的「远端 CI 是门禁」。
 
 **磁盘是这条规则的后半段**：每次全量编都在 `target/<profile>/deps` 留下 GB 级的
 `.rlib` / `.rmeta` / `.pdb`；**切分支会再叠一份**（Cargo 按 hash 分文件，旧的不删）。
@@ -117,3 +121,5 @@ x86 机器上的失败名单不同（少 NEON 那一组），所以**先跑一�
 - 不要因为 release-fast 名字带"fast"就以为它不做优化——它仍然有 LTO 和高级别 opt，只是去掉了 codegen-units 拆分和符号剥离等发布用步骤。
 - 不要在 fast 模式下编出二进制拿去发布——`release-fast` 不剥离 panic 符号、没有 panic=abort，不适合生产。
 - **不要在切分支的同时囤积编译产物**——`target` 里每个分支一份，磁盘先于编译先垮。
+- **不要轮询等 CI 变绿**——CI 是门禁不是结论来源；轮询等一个「已经会自己跑完」的
+  状态，只会把墙钟花在拿不到新信息的地方（本地缺环境时除外，见上文）。

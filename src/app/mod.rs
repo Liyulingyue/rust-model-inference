@@ -1,9 +1,11 @@
+pub mod ace_music;
 pub(crate) mod asr;
 pub mod audio;
 pub mod audio_chat;
 pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;
+mod duplex;
 pub mod element_recognition;
 pub mod flung;
 pub mod geometry;
@@ -22,21 +24,24 @@ pub mod text;
 pub(crate) mod tts;
 pub mod video_generation;
 pub mod wevisone_vl;
+pub mod world_action;
 pub(crate) mod yue2;
 
 pub use crate::models::qwen3::embedding::{
     compute_embedding as qwen3_compute_embedding, run_embedding as qwen3_run_embedding,
 };
+pub use ace_music::run_ace_music_cli;
 pub use asr::run_asr_cli;
 pub use cli::{
-    astronex_cli_options, dreamx_cli_options, inference_step_budget, init_rayon_global_pool,
-    longcat_cli_options, normalize_tts_language, parse_cli_options, per_second,
-    qwen_drive_cli_options, resolve_cli_generation_options, resolve_thread_count,
-    transcription_options, validate_cli_options, validate_qwen3vl_decoder_mode, yue2_cli_options,
-    z_image_cli_options, AstronexCliOptions, CliOptions, DreamXCliOptions, DreamXOptions,
-    DreamXRefinerOptions, EmbeddingOutput, JevBlockInput, KvFormat, LatentUpsampleKind,
-    LongCatCliOptions, PlanningMode, QwenDriveCliOptions, QwenDriveHead, RefinerDecoderKind,
-    YuE2CliOptions, ZImageCliOptions, DEFAULT_THREAD_CAP,
+    ace_music_cli_options, astronex_cli_options, dreamx_cli_options, inference_step_budget,
+    init_rayon_global_pool, longcat_cli_options, normalize_tts_language, parse_cli_options,
+    per_second, qwen_drive_cli_options, resolve_cli_generation_options, resolve_thread_count,
+    transcription_options, validate_cli_options, validate_cli_options_with_sampling,
+    validate_qwen3vl_decoder_mode, yue2_cli_options, z_image_cli_options,
+    z_image_cli_options_with_sampling, AceMusicCliOptions, AstronexCliOptions, CliOptions,
+    DreamXCliOptions, DreamXOptions, DreamXRefinerOptions, EmbeddingOutput, JevBlockInput,
+    KvFormat, LatentUpsampleKind, LongCatCliOptions, PlanningMode, QwenDriveCliOptions,
+    QwenDriveHead, RefinerDecoderKind, YuE2CliOptions, ZImageCliOptions, DEFAULT_THREAD_CAP,
 };
 pub use diffusion::{
     read_f32_file, run_astronex_cli, run_auk_cli, run_dreamx_cli, run_ernie_image_cli,

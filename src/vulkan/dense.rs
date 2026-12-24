@@ -15,7 +15,18 @@ use crate::ops::kernel::Weight;
 pub(crate) struct DenseShape {
     pub n_embd: usize,
     pub n_ff: usize,
+    /// Logical layers: the layers that own a KV slot.
+    ///
+    /// For a loop architecture this is the physical layer count times the
+    /// number of loops (Nanbeige: 22 physical weights, 44 logical layers).
     pub n_layer: usize,
+    /// Physical weight sets. A loop architecture repeats the same weights
+    /// over `n_layer / n_physical_layer` logical layers, so the weights are
+    /// uploaded once and every logical layer reuses them.
+    pub n_physical_layer: usize,
+    /// The residual stream is RMS-normalised at the end of every loop but
+    /// the last, between the loops.
+    pub loop_final_norm: bool,
     pub n_head: usize,
     pub n_head_kv: usize,
     pub n_embd_head_k: usize,
@@ -1311,7 +1322,7 @@ impl DenseVulkanSession {
             layout = build_layout(true)?;
         }
         let descriptor_capacity = config
-            .n_layer
+            .n_physical_layer
             .checked_mul(if f32_resident {
                 10 + usize::from(external)
             } else {
@@ -1830,14 +1841,19 @@ impl DenseVulkanSession {
             }
         }
         let mut submissions = 1;
-        for (layer_index, bindings) in self.layers.iter().enumerate() {
+        // The logical layer owns the KV slot; the physical layer owns the
+        // weights. A loop architecture repeats the physical layers, so the
+        // weights are read once per loop and every logical layer keeps its
+        // own KV.
+        for logical_layer in 0..config.n_layer {
+            let bindings = &self.layers[logical_layer % config.n_physical_layer];
             record_dense_layer(
                 &self.ops,
                 &commands,
                 &self.layout,
                 bindings,
                 config,
-                layer_index,
+                logical_layer,
                 self.capacity,
                 base_position,
                 rows,
@@ -1845,6 +1861,24 @@ impl DenseVulkanSession {
                 self.f32_resident,
                 self.external_kv.as_ref(),
             )?;
+            // The end of a loop but not the end of the model: the residual
+            // stream is RMS-normalised before the next loop reads it.
+            if config.loop_final_norm
+                && (logical_layer + 1) % config.n_physical_layer == 0
+                && logical_layer + 1 < config.n_layer
+            {
+                self.ops.record_rms_norm_rows(
+                    &commands,
+                    self.output_norm,
+                    self.layout.x,
+                    self.layout.x,
+                    config.n_embd,
+                    config.eps,
+                    rows,
+                    config.n_embd,
+                    config.n_embd,
+                )?;
+            }
             #[cfg(test)]
             if let Some(row) = failure {
                 commands.submit_and_wait()?;
@@ -1852,8 +1886,8 @@ impl DenseVulkanSession {
                     "injected dense GPU failure after row {row}"
                 )));
             }
-            let completed_layers = layer_index + 1;
-            if completed_layers < self.layers.len()
+            let completed_layers = logical_layer + 1;
+            if completed_layers < config.n_layer
                 && completed_layers.is_multiple_of(self.layers_per_submission)
             {
                 if self.f32_resident {
@@ -1900,13 +1934,19 @@ impl DenseVulkanSession {
         }
         let mut token = None;
         match output {
-            DenseOutput::None => commands.submit_and_wait()?,
+            DenseOutput::None => {
+                // The host reads what this submission writes.
+                commands.host_reads_arena();
+                commands.submit_and_wait()?
+            }
             DenseOutput::Logits => {
                 if self.f32_resident {
                     self.logits.resize(config.vocab, 0.0);
                     self.ops
                         .submit_read_f32(commands, self.layout.logits, &mut self.logits)?;
                 } else {
+                    // The host reads what this submission writes.
+                    commands.host_reads_arena();
                     commands.submit_and_wait()?;
                     self.logits
                         .copy_from_slice(self.ops.read_f32(self.layout.logits, config.vocab)?);
@@ -1966,6 +2006,19 @@ impl DenseVulkanSession {
         self.commit_state.commit();
     }
 
+    /// Rewind the committed length to `len`, so the next chunk continues from
+    /// there.
+    ///
+    /// The device cache is written by position, so the rows past `len` keep
+    /// their old values until the next chunk overwrites them. Nothing reads
+    /// them in between: the attention of the next chunk only looks at the
+    /// rows the chunk itself writes plus the ones before `len`.
+    pub(crate) fn truncate(&mut self, len: usize) -> Result<(), VulkanError> {
+        self.commit_state
+            .truncate(len)
+            .map_err(VulkanError::UnsupportedShape)
+    }
+
     pub(crate) fn has_external_kv(&self) -> bool {
         self.external_kv.is_some()
     }
@@ -1988,6 +2041,8 @@ fn weight_only_dense_batches_layer_submissions() {
         n_embd: WIDTH,
         n_ff: WIDTH,
         n_layer: 9,
+        n_physical_layer: 9,
+        loop_final_norm: false,
         n_head: 1,
         n_head_kv: 1,
         n_embd_head_k: WIDTH,
@@ -2079,6 +2134,8 @@ fn resident_dense_mixed_groups_match_single_and_chunked_prefill() {
         n_embd: WIDTH,
         n_ff: WIDTH,
         n_layer: 18,
+        n_physical_layer: 18,
+        loop_final_norm: false,
         n_head: 1,
         n_head_kv: 1,
         n_embd_head_k: WIDTH,
@@ -2182,6 +2239,8 @@ fn resident_dense_top1_reads_one_word_and_rejects_non_finite_logits() {
         n_embd: WIDTH,
         n_ff: WIDTH,
         n_layer: 1,
+        n_physical_layer: 1,
+        loop_final_norm: false,
         n_head: 1,
         n_head_kv: 1,
         n_embd_head_k: WIDTH,
@@ -2357,7 +2416,9 @@ impl DenseWeights<'_> {
         let invalid =
             || VulkanError::UnsupportedShape("invalid dense geometry or norm weights".into());
         if c.n_layer == 0
-            || self.layers.len() != c.n_layer
+            || c.n_physical_layer == 0
+            || self.layers.len() != c.n_physical_layer
+            || c.n_layer % c.n_physical_layer != 0
             || c.n_head == 0
             || c.n_head_kv == 0
             || !c.n_head.is_multiple_of(c.n_head_kv)

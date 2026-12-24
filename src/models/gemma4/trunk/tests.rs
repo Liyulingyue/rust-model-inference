@@ -1155,6 +1155,61 @@ fn f32_projection_rejects_missing_or_wrong_backing_storage() {
     }
 }
 
+/// The linear executor rejects a non-finite input in every build. The host
+/// paths -- the F32 weights, the output head and the CPU fallback that
+/// follows a device failure -- have to reject it themselves: a poisoned
+/// activation that travels into the logits is a silent wrong answer.
+#[test]
+fn host_projections_reject_a_non_finite_input() {
+    let weight_bytes = [0x3c00u16, 0x3c00]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect::<Vec<u8>>();
+    let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+        &weight_bytes,
+        GGMLType::BF16,
+        2,
+        1,
+    ));
+    let poisoned = [1.0f32, f32::NAN];
+    let model = deterministic_model(Arc::new(AtomicUsize::new(0)));
+    let mut linear = Gemma4PrefillLinear::default();
+    let mut prepared = PreparedRows::new(1, 2);
+    let mut q8 = vec![0u8; 2 * 2];
+    let mut scales = vec![0.0f32; 1];
+    let mut output = vec![0.0f32; 1];
+    let error = prefill_matmul_rows(
+        "blk.0.attn_output.weight",
+        &weight,
+        &poisoned,
+        &mut output,
+        1,
+        &model,
+        &mut linear,
+        model.pool(),
+        &mut prepared,
+        &mut q8,
+        &mut scales,
+    )
+    .unwrap_err();
+    assert!(error.contains("non-finite"), "{error}");
+    assert!(error.contains("blk.0.attn_output.weight"), "{error}");
+
+    // The output head runs on the host as well.
+    let mut output = vec![0.0f32; 1];
+    let error = matmul(
+        "token_embd.weight (tied output)",
+        &weight,
+        &poisoned,
+        &mut output,
+        &ComputePool::new(1),
+        &mut q8,
+        &mut scales,
+    )
+    .unwrap_err();
+    assert!(error.contains("non-finite"), "{error}");
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn per_layer_f32_projection_matches_pinned_neon_dot_bits() {

@@ -819,6 +819,80 @@ fn qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries() {
     }
 }
 
+/// A forward that continues from the start of another prompt's cache is the
+/// same computation as a forward of the whole prompt, not merely an equal
+/// one: the rows of every chunk are the rows the whole-prompt forward reads.
+#[test]
+fn qwen3_continues_from_another_prompts_kv_like_a_whole_forward() {
+    let model = deterministic_session_model(256);
+    // A pattern with no short period, so that copying the wrong rows cannot
+    // happen to copy equal ones.
+    let token = |index: usize| ((index as u32).wrapping_mul(0x9E37_79B1) >> 29) & 7;
+    let first: Vec<u32> = (0..70).map(token).collect();
+    let second: Vec<u32> = (0..95)
+        .map(|index| token(index) ^ u32::from(index >= 40))
+        .collect();
+    let logits = |session: &Qwen3Session<'_>| {
+        session
+            .last_logits()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    for batch_size in [1, 2, 3, 7, 16, 64] {
+        // Whole chunks only, which is where a whole-prompt forward starts its
+        // own chunks.
+        let shared = 40 / batch_size * batch_size;
+        let mut whole = Qwen3Session::new(&model, second.len()).unwrap();
+        prefill_qwen3_tokens(&mut whole, &second, batch_size).unwrap();
+
+        // Room for the longer prompt: this session continues in place.
+        let mut source = Qwen3Session::new(&model, second.len()).unwrap();
+        prefill_qwen3_tokens(&mut source, &first, batch_size).unwrap();
+        // Another session picks up the shared rows of that cache.
+        let mut restored = Qwen3Session::new(&model, second.len() + 5).unwrap();
+        restored
+            .restore_kv_prefix(source.kv_state(), shared)
+            .unwrap();
+        assert_eq!(restored.kv_state().seq_len, shared);
+        prefill_qwen3_tokens(&mut restored, &second[shared..], batch_size).unwrap();
+        // The same session, cut back to the shared rows.
+        source.truncate_kv(shared).unwrap();
+        prefill_qwen3_tokens(&mut source, &second[shared..], batch_size).unwrap();
+
+        for (name, session) in [("restored", &restored), ("cut back", &source)] {
+            assert_eq!(
+                logits(session),
+                logits(&whole),
+                "{name} logits, batch={batch_size}"
+            );
+            assert_eq!(
+                snapshot_qwen3_kv(session.kv_state()),
+                snapshot_qwen3_kv(whole.kv_state()),
+                "{name} KV, batch={batch_size}"
+            );
+        }
+    }
+
+    // A cache does not lend rows it does not hold, and cutting back never
+    // invents them.
+    let mut source = Qwen3Session::new(&model, first.len()).unwrap();
+    prefill_qwen3_tokens(&mut source, &first, 8).unwrap();
+    let held = source.kv_state().seq_len;
+    let mut other = Qwen3Session::new(&model, first.len() - 10).unwrap();
+    assert!(other
+        .restore_kv_prefix(source.kv_state(), held + 1)
+        .is_err());
+    assert!(other.restore_kv_prefix(source.kv_state(), held).is_err());
+    assert_eq!(
+        other.kv_state().seq_len,
+        0,
+        "a refused restore leaves the session as it was"
+    );
+    source.truncate_kv(held + 10).unwrap();
+    assert_eq!(source.kv_state().seq_len, held);
+}
+
 #[test]
 fn qwen3_four_axis_positions_and_deepstack_match_across_chunks() {
     let mut model = deterministic_session_model(128);

@@ -787,13 +787,13 @@ pub fn dequantize_row_q3_k(block_bytes: &[u8], output: &mut [f32]) {
         let mut q_off = 0usize;
         let mut out_idx = 0usize;
         for _n in 0..(QK_K / 128) {
-            for _j in 0..4 {
+            for shift in [0, 2, 4, 6] {
                 let scale_a = (scales_signed[is] as i32) - 32;
                 is += 1;
                 let dl_a = d_all * scale_a as f32;
                 for l in 0..16usize {
                     let q_byte = qs[q_off + l];
-                    let q_low = (q_byte & 0x3) as i32;
+                    let q_low = ((q_byte >> shift) & 0x3) as i32;
                     let q_signed = q_low - if hmask[l] & m != 0 { 0 } else { 4 };
                     output[out_base + out_idx] = dl_a * q_signed as f32;
                     out_idx += 1;
@@ -803,7 +803,7 @@ pub fn dequantize_row_q3_k(block_bytes: &[u8], output: &mut [f32]) {
                 let dl_b = d_all * scale_b as f32;
                 for l in 0..16usize {
                     let q_byte = qs[q_off + 16 + l];
-                    let q_low = (q_byte & 0x3) as i32;
+                    let q_low = ((q_byte >> shift) & 0x3) as i32;
                     let q_signed = q_low - if hmask[16 + l] & m != 0 { 0 } else { 4 };
                     output[out_base + out_idx] = dl_b * q_signed as f32;
                     out_idx += 1;
@@ -3124,6 +3124,92 @@ mod avx2_parity {
     }
 
     #[test]
+    fn q6k_vec_dot_matches_dequantize_truth() {
+        // The dot paths must agree with the dequantize reference on the same
+        // payload: dequantize_row_q6_k is the layout cross-verified against
+        // the Python encoder via the `kquant_roundtrip` example.
+        let ql: [u8; 128] = std::array::from_fn(|i| ((i * 7) % 16) as u8);
+        let qh: [u8; 64] = std::array::from_fn(|i| ((i * 3) % 4) as u8);
+        let scales: [i8; 16] = std::array::from_fn(|i| (i as i8) - 8);
+        let weight = make_q6k_block(&ql, &qh, &scales, 0.25);
+        let input: Vec<f32> = (0..256).map(|i| ((i as i32 - 128) as f32) * 0.02).collect();
+        let q8k = block_q8k(&input);
+
+        let mut decoded = vec![0.0f32; 256];
+        dequantize_row_q6_k(&weight, &mut decoded);
+        let truth: f32 = decoded.iter().zip(&input).map(|(w, x)| w * x).sum();
+        let scalar = vec_dot_q6k_q8k_scalar(&weight, &q8k);
+        let dispatched = vec_dot_q6k_q8k(&weight, &q8k);
+        for (name, dot) in [("scalar", scalar), ("dispatched", dispatched)] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.02,
+                "{name} vec_dot vs dequantize truth: dot={dot} truth={truth} rel={rel}"
+            );
+        }
+
+        // The production input quantizer is the one the runtime feeds the
+        // dot: `quantize_row_q8_k` uses ggml's signed scale (scale = -127/amax,
+        // d = 1/scale), which flips the sign of both the codes and `bsums`.
+        // The dot must consume that convention, not the positive-scale one
+        // the test helper above uses.
+        let production = quantize_row_q8_k(&input);
+        for (name, dot) in [
+            ("scalar", vec_dot_q6k_q8k_scalar(&weight, &production)),
+            ("dispatched", vec_dot_q6k_q8k(&weight, &production)),
+        ] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.05,
+                "{name} vec_dot vs dequantize truth (production Q8_K): \
+                 dot={dot} truth={truth} rel={rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn q4k_vec_dot_matches_dequantize_truth() {
+        // Same cross-check as q6k_vec_dot_matches_dequantize_truth for the
+        // Q4_K dot paths.
+        let ql: [u8; 128] = std::array::from_fn(|i| ((i * 5) % 16) as u8);
+        let qh: [u8; 64] = std::array::from_fn(|i| ((i * 11) % 4) as u8);
+        let scales: [i8; 16] = std::array::from_fn(|i| (i as i8) - 6);
+        let weight = make_q4k_block(&ql, &qh, &scales, 0.4, 0.05);
+        let input: Vec<f32> = (0..256)
+            .map(|i| ((i as i32 - 128) as f32) * 0.015)
+            .collect();
+        let q8k = block_q8k(&input);
+
+        let mut decoded = vec![0.0f32; 256];
+        dequantize_row_q4_k(&weight, &mut decoded);
+        let truth: f32 = decoded.iter().zip(&input).map(|(w, x)| w * x).sum();
+        let scalar = vec_dot_q4k_q8k_scalar(&weight, &q8k);
+        let dispatched = vec_dot_q4k_q8k(&weight, &q8k);
+        for (name, dot) in [("scalar", scalar), ("dispatched", dispatched)] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.02,
+                "{name} vec_dot vs dequantize truth: dot={dot} truth={truth} rel={rel}"
+            );
+        }
+
+        // Production input quantizer (ggml signed Q8_K scale) -- see the
+        // Q6_K test above for why the convention matters.
+        let production = quantize_row_q8_k(&input);
+        for (name, dot) in [
+            ("scalar", vec_dot_q4k_q8k_scalar(&weight, &production)),
+            ("dispatched", vec_dot_q4k_q8k(&weight, &production)),
+        ] {
+            let rel = ((dot - truth) / truth.abs().max(1e-6)).abs();
+            assert!(
+                rel < 0.05,
+                "{name} vec_dot vs dequantize truth (production Q8_K): \
+                 dot={dot} truth={truth} rel={rel}"
+            );
+        }
+    }
+
+    #[test]
     fn q3k_dequantize_zero_qs_yields_constant() {
         // All-zero qs + zero hmask + scale=1 + d=1:
         //   q_signed = 0 - 4 = -4 (hmask bit not set, all values negative)
@@ -4327,6 +4413,27 @@ mod avx2_kq_parity {
 #[cfg(test)]
 mod k_quant_layout_tests {
     use super::*;
+
+    #[test]
+    fn q3_k_embedding_decodes_each_packed_bit_plane() {
+        let mut block = [0; BLOCK_Q3K_SIZE];
+        block[..32].fill(0b1010_0101);
+        block[32..64].fill(0b1110_0100);
+        block[64..96].fill(0b0001_1011);
+        // Each sub-scale is encoded as 33, which decodes to +1.
+        block[96..104].fill(0x11);
+        block[104..108].fill(0xaa);
+        block[108..110].copy_from_slice(&0x3c00u16.to_le_bytes());
+
+        let mut out = [0.0; QK_K];
+        dequantize_row_q3_k(&block, &mut out);
+        for (plane, expected) in out
+            .chunks_exact(32)
+            .zip([0., -3., 2., -1., -1., 2., -3., 0.])
+        {
+            assert_eq!(plane, &[expected; 32]);
+        }
+    }
 
     /// Build a Q5_K super-block whose codes are known, so the decoder's
     /// layout is pinned: a 2-byte F16 scale, a 2-byte F16 minimum, twelve

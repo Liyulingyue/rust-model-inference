@@ -84,6 +84,9 @@ pub fn run_qwen3_family_multimodal(
     };
     let family =
         crate::app::media::validate_mmproj_capabilities(arch, mmproj.as_ref(), media_kind)?;
+    if family == crate::app::media::ProjectorFamily::EdgeInstant {
+        return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+    }
     let mut media = Vec::new();
     let mut media_deepstack_layers: Vec<Vec<f32>> = Vec::new();
     let mut media_grid_shapes = Vec::new();
@@ -129,6 +132,9 @@ pub fn run_qwen3_family_multimodal(
                 let grid = qwen35_smart_resize(first_w, first_h, &encoder.config)?;
                 (grid.image_width(), grid.image_height())
             }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+            }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
             }
@@ -162,6 +168,9 @@ pub fn run_qwen3_family_multimodal(
                 )
                 .map_err(|error| format!("Failed to parse vision encoder: {error}"))?;
                 (encoder.config.image_mean, encoder.config.image_std)
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -263,6 +272,9 @@ pub fn run_qwen3_family_multimodal(
                     media.extend_from_slice(&scratch.projected);
                     media_grid_shapes.push((grid.grid_h, grid.grid_w));
                 }
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -776,6 +788,9 @@ pub fn run_qwen3_family_multimodal_logits(
     };
     let family =
         crate::app::media::validate_mmproj_capabilities(arch, mmproj.as_ref(), media_kind)?;
+    if family == crate::app::media::ProjectorFamily::EdgeInstant {
+        return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+    }
     let mut media = Vec::new();
     let mut media_deepstack_layers: Vec<Vec<f32>> = Vec::new();
     let mut media_grid_shapes = Vec::new();
@@ -820,6 +835,9 @@ pub fn run_qwen3_family_multimodal_logits(
                 }
                 let grid = qwen35_smart_resize(first_w, first_h, &encoder.config)?;
                 (grid.image_width(), grid.image_height())
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -923,6 +941,9 @@ pub fn run_qwen3_family_multimodal_logits(
                     media.extend_from_slice(&scratch.projected);
                     media_grid_shapes.push((grid.grid_h, grid.grid_w));
                 }
+            }
+            crate::app::media::ProjectorFamily::EdgeInstant => {
+                return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
             }
             crate::app::media::ProjectorFamily::MiniCpmV47 => {
                 return Err(MINICPMV47_CANVAS_ONLY_MSG.to_string());
@@ -1236,6 +1257,9 @@ pub fn run_qwen35_family_multimodal_logits(
     let max_seq = (prompt_tokens.len() + 1)
         .min(llm.trunk().config.context_limit())
         .min(max_context);
+    // The ACE-Music package's loop starts from a per-position table whose
+    // size is the session's capacity.
+    llm.set_capacity(max_seq);
     let prompt_embd = inject_vision_embeddings(
         llm.trunk(),
         &prompt_tokens,
@@ -1522,6 +1546,7 @@ pub(super) fn run_multimodal_with_video_ref(
         && arch != "qwen3vl"
         && arch != "edge0"
         && arch != "sensenova_loop"
+        && arch != "ace_music"
     {
         return Err(format!(
             "Only qwen35, qwen35moe, qwen3vl, and edge0 architectures are supported \
@@ -1582,6 +1607,9 @@ pub(super) fn run_multimodal_with_video_ref(
                 }
             })?;
 
+        if crate::models::edgeinstant::is_component(mmproj_source.as_ref()) {
+            return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+        }
         if arch == crate::models::sensenova_loop::ARCH {
             crate::models::sensenova_loop::validate_components(llm_source, mmproj_source.as_ref())?;
         }
@@ -1847,6 +1875,23 @@ pub(super) fn run_multimodal_with_video_ref(
                 }
             }
         }
+        (false, None) if arch == crate::models::ace_music::ARCH => {
+            // ACE-Music's language model is driven by the upstream's own
+            // prompt protocol (`contract.build_chat_prompt`): the system turn
+            // with the upstream's instruction, the user prompt verbatim and
+            // the assistant opener -- no think block, no Jinja template.
+            // The CLI's `--prompt` is therefore the *user* prompt, the text
+            // `prepare_user_prompt` builds out of a caption and a lyric, and
+            // the CLI renders the same ChatML the reference was run with.
+            let text = crate::models::ace_music::stages::build_chat_prompt(prompt);
+            tokenizer.encode(
+                &text,
+                EncodeOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+        }
         _ => {
             // The HTTP `build_prompt` path picks its renderer the same way:
             // the checkpoint's own chat template when Jinja2 is on, the
@@ -2066,6 +2111,9 @@ pub(super) fn run_multimodal_with_video_ref(
     }
     let max_seq = requested.min(context_limit);
     let ple_media_token = config.qwen4.as_ref().map(|q4| q4.ple_media_token());
+    // The ACE-Music package's loop starts from a per-position table whose
+    // size is the session's capacity.
+    llm.set_capacity(max_seq);
     let mut all_tokens = prompt_tokens.clone();
 
     if mtp_draft > 0 && dspark_drafts == 0 {
