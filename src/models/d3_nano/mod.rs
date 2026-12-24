@@ -1,0 +1,168 @@
+//! Standalone d3.1-nano decision checkpoint.
+//!
+//! The model shares the Qwen3.5 prefix-bidirectional D3 graph and
+//! `d3-code-readout-v1` protocol with `d3_turbo`, but has an explicit 2B
+//! contract without the optional spatial/System One extensions.
+use crate::compute::ComputePolicy;
+use crate::models::d3_turbo::{self, Profile};
+use serde_json::Value;
+use std::path::Path;
+
+pub const ARCH: &str = "d3_nano";
+pub const MODEL_NAME: &str = "vllm-sr/d3.1-nano";
+
+fn read_json(path: &Path) -> Option<Value> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+}
+
+pub(crate) fn contract_matches(path: &Path) -> bool {
+    if !path.is_dir() || path.join("vela3_config.json").is_file() {
+        return false;
+    }
+    let Some(decision) = read_json(&path.join("decision_config.json")) else {
+        return false;
+    };
+    if decision["format_id"] != "d3-code-readout-v1"
+        || decision["attention_mode"] != "prefix_bidir"
+        || !decision["systemone"].is_null()
+        || decision["base_model"] != "Qwen/Qwen3.5-2B"
+    {
+        return false;
+    }
+    let Some(config) = read_json(&path.join("config.json")) else {
+        return false;
+    };
+    if config["model_type"] != "qwen3_5"
+        || config["text_config"]["hidden_size"].as_u64() != Some(2048)
+        || config["text_config"]["num_hidden_layers"].as_u64() != Some(24)
+    {
+        return false;
+    }
+    true
+}
+
+pub fn matches_model(path: &Path) -> bool {
+    if !contract_matches(path) {
+        return false;
+    }
+    match read_json(&path.join("MODEL_MANIFEST.json")) {
+        Some(manifest) => {
+            manifest["model_name"] == "d3.1-nano" && manifest["repo_id"] == "vllm-sr/d3.1-nano"
+        }
+        None => true,
+    }
+}
+
+pub fn validate_request(request: &Value) -> Result<(), String> {
+    d3_turbo::validate_request(request)
+}
+
+pub struct Engine {
+    inner: d3_turbo::Engine,
+}
+
+impl Engine {
+    pub fn load(
+        path: &Path,
+        threads: usize,
+        compute: ComputePolicy,
+        max_context: usize,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            inner: d3_turbo::Engine::load_profile(
+                path,
+                threads,
+                compute,
+                max_context,
+                Profile::Nano,
+            )?,
+        })
+    }
+
+    pub fn decide(&self, request: &Value) -> Result<Value, String> {
+        self.inner.decide(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model_dir(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("d3-nano-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_vec(&json!({
+                "model_type": "qwen3_5",
+                "text_config": {"hidden_size": 2048, "num_hidden_layers": 24}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("decision_config.json"),
+            serde_json::to_vec(&json!({
+                "format_id": "d3-code-readout-v1",
+                "attention_mode": "prefix_bidir",
+                "base_model": "Qwen/Qwen3.5-2B",
+                "systemone": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn explicit_contract_separates_d3_1_nano_from_its_neighbours() {
+        let root = model_dir("matches");
+        assert!(matches_model(&root));
+
+        std::fs::write(
+            root.join("MODEL_MANIFEST.json"),
+            br#"{"model_name":"d3.1-nano","repo_id":"vllm-sr/d3.1-nano"}"#,
+        )
+        .unwrap();
+        assert!(matches_model(&root));
+
+        let mut decision: Value =
+            serde_json::from_slice(&std::fs::read(root.join("decision_config.json")).unwrap())
+                .unwrap();
+        decision["attention_mode"] = json!("noncausal_full_attention");
+        std::fs::write(
+            root.join("decision_config.json"),
+            serde_json::to_vec(&decision).unwrap(),
+        )
+        .unwrap();
+        assert!(!matches_model(&root));
+
+        decision["attention_mode"] = json!("prefix_bidir");
+        decision["systemone"] = json!({"question_types": ["box"]});
+        std::fs::write(
+            root.join("decision_config.json"),
+            serde_json::to_vec(&decision).unwrap(),
+        )
+        .unwrap();
+        assert!(!matches_model(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_conflicting_manifest_is_not_silently_routed_to_d3_turbo() {
+        let root = model_dir("conflict");
+        std::fs::write(
+            root.join("MODEL_MANIFEST.json"),
+            br#"{"model_name":"d3-turbo","repo_id":"vllm-sr/d3-turbo"}"#,
+        )
+        .unwrap();
+        assert!(contract_matches(&root));
+        assert!(!matches_model(&root));
+        assert!(!d3_turbo::matches_model(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

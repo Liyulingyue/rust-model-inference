@@ -1,0 +1,15 @@
+{
+  "state": "A short clip from a test camera.",
+  "videos": ["models/d3.1-nano/assets/example-video.mp4"],
+  "questions": {
+    "direction": {
+      "type": "choice",
+      "instructions": "Which way does the square move?",
+      "criteria": {
+        "right": "From left to right",
+        "left": "From right to left",
+        "still": "It does not move"
+      }
+    }
+  }
+}

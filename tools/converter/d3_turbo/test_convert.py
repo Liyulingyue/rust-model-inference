@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import json
+import errno
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,6 +92,8 @@ class MatrixFormats(unittest.TestCase):
                     convert(root, output, "bf16")
             self.assertEqual(partial.read_bytes(), b"keep other partial")
             self.assertFalse(output.exists())
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps({"schema": "informational"}))
+            convert(root, root / "informational-manifest.gguf", "bf16")
             save(root / "readout.safetensors", [("weight", list(head.shape), head, "BF16")])
             with self.assertRaisesRegex(ValueError, "readout must use F32"):
                 convert(root, root / "bad-readout.gguf", "bf16")
@@ -99,6 +102,45 @@ class MatrixFormats(unittest.TestCase):
         for value in [np.inf, np.nan, 1e10]:
             with self.assertRaises(ValueError):
                 encode_matrix(np.full((1, 32), value, np.float32), "f16")
+
+    def test_publish_falls_back_when_the_volume_has_no_hard_links(self):
+        def save(path, tensors):
+            header, data = {}, bytearray()
+            for name, shape, values, dtype in tensors:
+                payload = values.astype("<f4").tobytes()
+                start = len(data)
+                data.extend(payload)
+                header[name] = dict(dtype=dtype, shape=shape, data_offsets=[start, len(data)])
+            encoded = json.dumps(header).encode()
+            path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in CONFIG_FILES:
+                (root / name).write_text("{}")
+            (root / "config.json").write_text(
+                json.dumps({"model_type": "qwen3_5", "text_config": {"hidden_size": 32}})
+            )
+            (root / "decision_config.json").write_text(
+                json.dumps({"format_id": "d3-code-readout-v1", "attention_mode": "prefix_bidir"})
+            )
+            matrix = np.zeros((1, 32), dtype=np.float32)
+            save(root / "model.safetensors", [("language_model.x.weight", [1, 32], matrix, "F32")])
+            save(
+                root / "readout.safetensors",
+                [("weight", [255, 32], np.zeros((255, 32), dtype=np.float32), "F32")],
+            )
+            output = root / "portable.gguf"
+            with patch.object(
+                Path,
+                "hardlink_to",
+                side_effect=OSError(errno.EOPNOTSUPP, "no hard links"),
+            ):
+                convert(root, output, "f32")
+                self.assertTrue(output.is_file())
+                with self.assertRaises(FileExistsError):
+                    convert(root, output, "f32")
+            self.assertFalse(output.with_suffix(".gguf.partial").exists())
 
 
 if __name__ == "__main__":

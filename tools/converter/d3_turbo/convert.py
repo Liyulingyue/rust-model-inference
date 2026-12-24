@@ -1,14 +1,17 @@
-"""Stream standalone d3 weights to GGUF, keeping at most a few matrix rows in RAM.
+"""Stream standalone D3 weights to GGUF, keeping at most a few matrix rows in RAM.
 
 python -m tools.converter.d3_turbo.convert models/d3-turbo models/d3-turbo-q8_0.gguf --type q8_0
+python -m tools.converter.d3_nano.convert models/d3.1-nano models/d3.1-nano-q8_0.gguf --type q8_0
 """
 import argparse
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+import errno
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -23,23 +26,44 @@ from tools.converter.utils.quantize_gguf import BLOCK_FORMATS, FILE_TYPES
 FORMATS = ("f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q4_k", "q5_k", "q6_k")
 CONFIG_FILES = ("config.json", "decision_config.json", "tokenizer.json", "tokenizer_config.json",
                 "chat_template.jinja", "preprocessor_config.json", "video_preprocessor_config.json")
+ARCHITECTURES = {"d3_turbo": "vllm-sr/d3-turbo", "d3_nano": "vllm-sr/d3.1-nano"}
 
 
 def verify_manifest(root, names):
     path = root / "modelscope-files.json"
+    if path.is_file():
+        manifest = json.loads(path.read_text())
+        files = {item["Path"]: item for item in manifest["files"]}
+        for name in names:
+            expected = files[name]
+            source = root / name
+            if source.stat().st_size != expected["Size"]:
+                raise ValueError(f"source size differs from ModelScope manifest: {name}")
+            with source.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != expected["Sha256"]:
+                raise ValueError(f"source SHA256 differs from ModelScope manifest: {name}")
+        return manifest
+    path = root / "MODEL_MANIFEST.json"
     if not path.is_file():
         return None
     manifest = json.loads(path.read_text())
-    files = {item["Path"]: item for item in manifest["files"]}
+    hashes = manifest.get("files_sha256") or {}
+    sizes = manifest.get("files_bytes") or {}
+    if not hashes and not sizes:
+        return manifest
+    if not isinstance(hashes, dict) or not isinstance(sizes, dict):
+        raise ValueError("MODEL_MANIFEST.json has an invalid file hash table")
     for name in names:
-        expected = files[name]
+        if name not in hashes or name not in sizes:
+            raise ValueError(f"source is absent from MODEL_MANIFEST.json: {name}")
         source = root / name
-        if source.stat().st_size != expected["Size"]:
-            raise ValueError(f"source size differs from ModelScope manifest: {name}")
+        if source.stat().st_size != sizes[name]:
+            raise ValueError(f"source size differs from MODEL_MANIFEST.json: {name}")
         with source.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != expected["Sha256"]:
-            raise ValueError(f"source SHA256 differs from ModelScope manifest: {name}")
+        if digest != hashes[name]:
+            raise ValueError(f"source SHA256 differs from MODEL_MANIFEST.json: {name}")
     return manifest
 
 
@@ -66,13 +90,60 @@ def encode_matrix(values, kind):
     return dtype, quantizer(flat) if quantizer else quantize_k(kind, flat)
 
 
-def convert(root, output, kind, workers=1):
-    root, output = Path(root), Path(output)
-    config = json.loads((root / "config.json").read_text())
-    decision = json.loads((root / "decision_config.json").read_text())
+def detect_architecture(root, config, decision, manifest):
+    if manifest and manifest.get("model_name") in ("d3-turbo", "d3.1-nano"):
+        return "d3_nano" if manifest["model_name"] == "d3.1-nano" else "d3_turbo"
+    text = config.get("text_config") or {}
+    if (
+        decision.get("systemone") is None
+        and decision.get("base_model") == "Qwen/Qwen3.5-2B"
+        and text.get("hidden_size") == 2048
+        and text.get("num_hidden_layers") == 24
+    ):
+        return "d3_nano"
+    return "d3_turbo"
+
+
+def validate_architecture(root, config, decision, architecture):
+    if architecture not in ARCHITECTURES:
+        raise ValueError(f"unsupported D3 architecture: {architecture}")
     if config.get("model_type") != "qwen3_5" or decision.get("format_id") != "d3-code-readout-v1" \
             or decision.get("attention_mode") != "prefix_bidir":
         raise ValueError("expected an explicit prefix_bidir d3 Qwen3.5 checkpoint")
+    if architecture == "d3_nano":
+        text = config.get("text_config") or {}
+        if decision.get("systemone") is not None \
+                or decision.get("base_model") != "Qwen/Qwen3.5-2B" \
+                or text.get("hidden_size") != 2048 \
+                or text.get("num_hidden_layers") != 24:
+            raise ValueError("d3_nano requires the d3.1-nano Qwen3.5-2B contract without systemone")
+        manifest = root / "MODEL_MANIFEST.json"
+        if manifest.is_file():
+            info = json.loads(manifest.read_text())
+            if info.get("model_name") != "d3.1-nano" or info.get("repo_id") != "vllm-sr/d3.1-nano":
+                raise ValueError("d3_nano requires the vllm-sr/d3.1-nano MODEL_MANIFEST.json")
+            if (
+                not isinstance(info.get("files_sha256"), dict)
+                or not info["files_sha256"]
+                or not isinstance(info.get("files_bytes"), dict)
+                or not info["files_bytes"]
+            ):
+                raise ValueError("d3_nano MODEL_MANIFEST.json requires files_sha256 and files_bytes")
+
+
+def convert(root, output, kind, workers=1, architecture=None):
+    root, output = Path(root), Path(output)
+    config = json.loads((root / "config.json").read_text())
+    decision = json.loads((root / "decision_config.json").read_text())
+    manifest_path = root / "MODEL_MANIFEST.json"
+    manifest_info = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
+    detected = detect_architecture(root, config, decision, manifest_info)
+    if architecture is None:
+        architecture = detected
+    elif manifest_info and manifest_info.get("model_name") in ("d3-turbo", "d3.1-nano") \
+            and detected != architecture:
+        raise ValueError(f"MODEL_MANIFEST.json selects {detected}, not {architecture}")
+    validate_architecture(root, config, decision, architecture)
     if kind not in FORMATS:
         raise ValueError(f"unsupported d3 weight format: {kind}")
     if not isinstance(workers, int) or workers < 1:
@@ -80,12 +151,24 @@ def convert(root, output, kind, workers=1):
     partial = output.with_name(output.name + ".partial")
     if output.exists() or partial.exists():
         raise FileExistsError(f"refusing to overwrite {output} or {partial}")
-    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    shards = sorted(set(index.values()))
-    if any(Path(name).name != name for name in shards):
-        raise ValueError("d3 shards must be local filenames")
-    manifest = verify_manifest(root, [*shards, "readout.safetensors", "model.safetensors.index.json", *CONFIG_FILES])
-    sources = [open_safetensors(root / name) for name in shards + ["readout.safetensors"]]
+    index_path = root / "model.safetensors.index.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text())["weight_map"]
+        shards = sorted(set(index.values()))
+        if any(Path(name).name != name for name in shards):
+            raise ValueError("d3 shards must be local filenames")
+        manifest = verify_manifest(
+            root, [*shards, "readout.safetensors", "model.safetensors.index.json", *CONFIG_FILES])
+        model_files = shards
+        expected_owners = set(index) | {"weight"}
+    else:
+        if not (root / "model.safetensors").is_file():
+            raise ValueError("d3 requires model.safetensors or model.safetensors.index.json")
+        manifest = verify_manifest(
+            root, ["model.safetensors", "readout.safetensors", *CONFIG_FILES])
+        model_files = ["model.safetensors"]
+        expected_owners = None
+    sources = [open_safetensors(root / name) for name in model_files + ["readout.safetensors"]]
     owners = {}
     for source in sources:
         for name in source.header:
@@ -94,23 +177,27 @@ def convert(root, output, kind, workers=1):
             if name in owners:
                 raise ValueError(f"duplicate d3 tensor {name}")
             owners[name] = source
-    if set(owners) != set(index) | {"weight"}:
+    if expected_owners is not None and set(owners) != expected_owners:
         raise ValueError("d3 shard inventory differs from index/readout")
+    if owners.get("weight") is None or Path(owners["weight"].path).name != "readout.safetensors":
+        raise ValueError("d3 readout tensor must come from readout.safetensors")
     hidden = config["text_config"]["hidden_size"]
     if owners["weight"].header["weight"]["shape"] != [255, hidden] or owners["weight"].header["weight"]["dtype"] != "F32":
         raise ValueError("d3 readout must use F32 storage with shape [255, hidden_size]")
     writer = GgufWriter(partial)
-    writer.add_meta("general.architecture", "d3_turbo")
-    writer.add_meta("general.name", "vllm-sr/d3-turbo")
+    writer.add_meta("general.architecture", architecture)
+    writer.add_meta("general.name", ARCHITECTURES[architecture])
     writer.add_meta("general.file_type", FILE_TYPES[kind])
-    writer.add_meta("d3_turbo.compute_dtype", "float32")
+    writer.add_meta(f"{architecture}.compute_dtype", "float32")
     for name in CONFIG_FILES:
         data = (root / name).read_bytes()
-        writer.add_meta("d3_turbo." + name, data.decode())
-        writer.add_meta("d3_turbo." + name + ".sha256", hashlib.sha256(data).hexdigest())
+        writer.add_meta(architecture + "." + name, data.decode())
+        writer.add_meta(architecture + "." + name + ".sha256", hashlib.sha256(data).hexdigest())
     if manifest is not None:
-        writer.add_meta("d3_turbo.source_revision", manifest["revision"])
-        writer.add_meta("d3_turbo.source_manifest", json.dumps(manifest))
+        revision = manifest.get("revision") or manifest.get("built_utc")
+        if revision:
+            writer.add_meta(f"{architecture}.source_revision", revision)
+        writer.add_meta(f"{architecture}.source_manifest", json.dumps(manifest))
     source_types = {"F32": (GGML_F32, 4), "F16": (GGML_F16, 2), "BF16": (GGML_BF16, 2)}
     for name, source in owners.items():
         info = source.header[name]
@@ -155,8 +242,24 @@ def convert(root, output, kind, workers=1):
     try:
         with (ProcessPoolExecutor(max_workers=workers) if workers > 1 and kind in ("q4_k", "q5_k", "q6_k") else nullcontext(None)) as pool:
             writer.write()
-        # Publishing with a hard link atomically refuses a destination created during conversion.
-        output.hardlink_to(partial)
+        # Publishing with a hard link atomically refuses a destination created during
+        # conversion. ExFAT and some network filesystems have no hard links: reserve the
+        # destination exclusively and atomically replace that reservation with the file.
+        try:
+            output.hardlink_to(partial)
+        except OSError as error:
+            unsupported = {
+                errno.EPERM,
+                errno.EXDEV,
+                errno.ENOSYS,
+                getattr(errno, "EOPNOTSUPP", -1),
+                getattr(errno, "ENOTSUP", -1),
+            }
+            if error.errno not in unsupported:
+                raise
+            with output.open("xb"):
+                pass
+            os.replace(partial, output)
     finally:
         partial.unlink(missing_ok=True)
 
