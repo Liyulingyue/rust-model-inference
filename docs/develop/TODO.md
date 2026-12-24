@@ -6799,7 +6799,7 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
 `tools/converter/dots_scribe/`（转换器）、
 `tools/oracle/dots_scribe/`（对拍）、TODO-140（Q4_K_M 的配方）。
 
-### TODO-143: 仓库的 ASR 音频塔把窗口的**补零位置**也算进了注意力
+### TODO-144: 仓库的 ASR 音频塔把窗口的**补零位置**也算进了注意力
 
 **状态**：⚠️ 已知偏差，未排期。（2026-12-24 的 dots.scribe-mini 适配对拍时
 量出来的；dots.scribe 这一条路线本身已落地，见
