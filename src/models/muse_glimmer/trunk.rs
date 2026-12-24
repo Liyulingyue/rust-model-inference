@@ -8,7 +8,8 @@ use crate::core::thread_pool::ComputePool;
 use crate::models::llama::trunk::forward::run_attention_chunked;
 use crate::ops::nn::{checked_len, Linear};
 use crate::ops::{
-    rms_norm, rms_norm_inplace, rms_unit_inplace, rope_norm, silu_mul_inplace, vec_add_into,
+    rms_norm, rms_norm_inplace, rms_unit_inplace, rope_norm, sigmoid_inplace, silu_mul_inplace,
+    vec_add_into, vec_mul_inplace,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -439,7 +440,7 @@ impl<'m, 'a> Session<'m, 'a> {
             {
                 rms_norm(row, &layer.attn_norm, out, eps);
             }
-            let [mut q, mut k, v, gate] = Linear::forward_group(
+            let [mut q, mut k, v, mut gate] = Linear::forward_group(
                 [&layer.q, &layer.k, &layer.v, &layer.gate],
                 exec,
                 &normalized,
@@ -491,8 +492,11 @@ impl<'m, 'a> Session<'m, 'a> {
             if trace_layer {
                 trace("muse-glimmer.attn_out", Some(index), rows, &attn);
             }
-            for (value, gate) in attn.iter_mut().zip(gate) {
-                *value /= 1.0 + (-gate).exp();
+            sigmoid_inplace(&mut gate);
+            vec_mul_inplace(&gate, &mut attn);
+            #[cfg(feature = "parity-trace")]
+            if trace_layer {
+                trace("muse-glimmer.attn_gated", Some(index), rows, &attn);
             }
             let [mut attn] = Linear::forward_group([&layer.attn_out], exec, &attn, rows)?;
             for row in attn.chunks_exact_mut(hidden) {
@@ -528,7 +532,7 @@ impl<'m, 'a> Session<'m, 'a> {
         rms_norm_inplace(last, output_norm, eps);
         let [mut values] = Linear::forward_group([output], exec, last, 1)?;
         for value in &mut values {
-            *value = (*value * (cfg.logit_scale / cfg.softcap)).tanh() * cfg.softcap;
+            *value = (*value * cfg.logit_scale / cfg.softcap).tanh() * cfg.softcap;
         }
         exec.policy().trace(
             "muse-glimmer.linear",
