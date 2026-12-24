@@ -2083,6 +2083,18 @@ impl TokenDispatchPlan {
 pub(crate) struct TokenCommands<'a> {
     context: &'a VulkanContext,
     command: vk::CommandBuffer,
+    /// The fence this submission waits on.
+    ///
+    /// The context's fence belongs to the command buffer every other path
+    /// uses; a submission into the second command buffer waits on the
+    /// second fence.
+    fence: vk::Fence,
+    /// The first timestamp this submission writes.
+    ///
+    /// The second command buffer writes into the second half of the
+    /// timestamp pool, so the two submissions' timelines do not overwrite
+    /// each other.
+    mark_base: u32,
     guard: MutexGuard<'a, super::CommandSubmission>,
     held: HeldGuard,
     /// The marks of this submission: the query each one wrote and its name.
@@ -2121,6 +2133,16 @@ impl HeldGuard {
         HELD_GUARDS.with(|held| held.set(held.get() + 1));
         Self
     }
+
+    /// A guard for a command buffer that is not the context's.
+    ///
+    /// The count is there to stop a thread from recording into the
+    /// context's command buffer while it holds that buffer's lock. A
+    /// second command buffer has its own lock, so recording into it is
+    /// not the same hazard and the count stays where it is.
+    fn none() -> Self {
+        Self
+    }
 }
 
 impl Drop for HeldGuard {
@@ -2142,16 +2164,46 @@ impl<'a> TokenCommands<'a> {
             .mutex
             .lock()
             .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
-        context.begin_commands(&mut guard)?;
+        context.begin_commands(&mut guard, context.command_buffer, 0)?;
         let commands = Self {
             context,
             command: context.command_buffer,
+            fence: context.fence,
+            mark_base: 0,
             guard,
             held: HeldGuard::take(),
             marks: std::cell::RefCell::new(Vec::new()),
         };
         // The first mark of a submission: the time before it is the time
         // the device spent on whatever the submission started with.
+        commands.mark("begin");
+        Ok(commands)
+    }
+
+    /// Begin the context's second command buffer.
+    ///
+    /// The Qwen4 chain records the next layer while the device runs the
+    /// current one, which needs a command buffer of its own: the first
+    /// one is still in flight, and it must not be recorded again until
+    /// the device is done with it.
+    pub(crate) fn begin_secondary(context: &'a VulkanContext) -> Result<Self, VulkanError> {
+        let mut guard = context
+            .secondary_mutex
+            .lock()
+            .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
+        // The second command buffer writes into the second half of the
+        // timestamp pool.
+        let mark_base = context.timestamp_capacity;
+        context.begin_commands(&mut guard, context.secondary_command_buffer, mark_base)?;
+        let commands = Self {
+            context,
+            command: context.secondary_command_buffer,
+            fence: context.secondary_fence,
+            mark_base,
+            guard,
+            held: HeldGuard::none(),
+            marks: std::cell::RefCell::new(Vec::new()),
+        };
         commands.mark("begin");
         Ok(commands)
     }
@@ -2169,8 +2221,9 @@ impl<'a> TokenCommands<'a> {
             return;
         }
         let mut marks = self.marks.borrow_mut();
-        let index = marks.len() as u32;
-        if index >= self.context.timestamp_capacity {
+        let index = self.mark_base + marks.len() as u32;
+        // Each command buffer owns one half of the pool.
+        if index >= self.mark_base + self.context.timestamp_capacity {
             return;
         }
         unsafe {
@@ -2199,11 +2252,14 @@ impl<'a> TokenCommands<'a> {
             return;
         }
         let count = marks.len() as u32;
+        // The second command buffer writes into the second half of the
+        // pool, so the read starts there.
+        let base = self.mark_base;
         let mut ticks = vec![0u64; count as usize];
         let read = unsafe {
             self.context.device.get_query_pool_results(
                 pool,
-                0,
+                base,
                 count,
                 &mut ticks,
                 vk::QueryResultFlags::WAIT | vk::QueryResultFlags::TYPE_64,
@@ -2215,8 +2271,10 @@ impl<'a> TokenCommands<'a> {
         let period = self.context.timestamp_period as f64;
         let mut previous = ticks[0] as f64;
         let mut line = String::from("[gpu time]");
-        for (index, label) in marks.iter() {
-            let now = ticks[*index as usize] as f64;
+        // The ticks were read from `base`, so the mark's place in the
+        // submission is the place in the read, not its index in the pool.
+        for (position, (_, label)) in marks.iter().enumerate() {
+            let now = ticks[position] as f64;
             line.push_str(&format!(
                 " {}={:.1}us",
                 label,
@@ -2269,7 +2327,8 @@ impl<'a> TokenCommands<'a> {
 
     pub(crate) fn submit_and_wait(mut self) -> Result<(), VulkanError> {
         self.mark("end");
-        self.context.submit_commands(&mut self.guard)?;
+        self.context
+            .submit_commands(&mut self.guard, self.command, self.fence)?;
         self.dump_timestamps();
         Ok(())
     }
@@ -2282,11 +2341,30 @@ impl<'a> TokenCommands<'a> {
     /// what it has recorded so far (a host read, say) uses this.
     pub(crate) fn submit_and_reopen(&mut self) -> Result<(), VulkanError> {
         self.mark("end");
-        self.context.submit_commands(&mut self.guard)?;
+        self.context
+            .submit_commands(&mut self.guard, self.command, self.fence)?;
         self.dump_timestamps();
         self.marks.borrow_mut().clear();
-        self.context.begin_commands(&mut self.guard)?;
+        self.context
+            .begin_commands(&mut self.guard, self.command, self.mark_base)?;
         self.mark("begin");
+        Ok(())
+    }
+
+    /// Submit the recorded dispatches without waiting for them.
+    ///
+    /// The chain that records the next layer while the device runs the
+    /// current one waits later: the host has work to do in between, and
+    /// that work is what the device overlaps with.
+    pub(crate) fn submit_nowait(&mut self) -> Result<(), VulkanError> {
+        self.context
+            .submit_commands_nowait(&mut self.guard, self.command, self.fence)
+    }
+
+    /// Wait for a submission that was made with `submit_nowait`.
+    pub(crate) fn wait(&mut self) -> Result<(), VulkanError> {
+        self.context.wait_fence(self.fence)?;
+        self.dump_timestamps();
         Ok(())
     }
 
@@ -2394,7 +2472,8 @@ impl<'a> TokenCommands<'a> {
         self.context.submit_transfer_commands(&mut self.guard)?;
         // The guard is still held, so the fresh command buffer has to be
         // opened before the caller records into it again.
-        self.context.begin_commands(&mut self.guard)?;
+        self.context
+            .begin_commands(&mut self.guard, self.command, self.mark_base)?;
         self.context
             .counters
             .host_read_bytes
@@ -6820,7 +6899,8 @@ impl<'a> Qwen3Ops<'a> {
             // The fence orders execution, but shader writes must also become
             // visible to the host before it reads the mapped logits.
             commands.host_reads_arena();
-            self.context.submit_commands(&mut commands.guard)?;
+            self.context
+                .submit_commands(&mut commands.guard, commands.command, commands.fence)?;
             output.copy_from_slice(self.read_f32(region, output.len())?);
             return Ok(());
         };
@@ -6839,7 +6919,8 @@ impl<'a> Qwen3Ops<'a> {
                 0,
                 bytes,
             );
-            self.context.submit_commands(&mut commands.guard)?;
+            self.context
+                .submit_commands(&mut commands.guard, commands.command, commands.fence)?;
             self.context.invalidate_mapped(staging, 0, bytes)?;
             std::ptr::copy_nonoverlapping(staging.mapped.cast(), output.as_mut_ptr(), output.len());
         }

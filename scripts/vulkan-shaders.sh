@@ -29,6 +29,8 @@ shader_names=(
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
+    f32_dot_scale
+    sigmoid_scale_add
     q8_expert_flat
     q8_expert_gemv
     q2_k_matmul
@@ -109,7 +111,6 @@ shader_names=(
     keepalive
     silu_mul
     add
-    sigmoid_scale_add
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
