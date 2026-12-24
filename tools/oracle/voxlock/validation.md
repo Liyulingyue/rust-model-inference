@@ -78,6 +78,7 @@ These numbers compare the official ORT precision output with the official ORT fp
 | Invalid WAV / wrong HTTP content type / unsupported route | CLI clear error; HTTP 400 / 400 / 404 |
 | Concurrent HTTP enhancement requests | First request 200, second 429 with `audio enhancement is busy` |
 | Model contracts | `cargo test --lib models::voxlock --features vulkan`: **23 passed, 0 failed, 12 ignored**; the 12 ignored real-weight CPU/GPU tests passed separately |
+| Repository-wide suite on the x86_64 host | `cargo test --lib --features vulkan`: 2674 passed, 1 failed, 482 ignored; the single failure is `models::gemma4::trunk::tests::failed_later_gemma4_chunk_preserves_successful_prefix`, which fails identically on the unmodified branch (fixed upstream in `gouzil-bot:codex/gemma4-release-non-finite-guard`) |
 | Existing RE-USE tests after shared dispatch refactor | `cargo test --lib models::nemotron_reuse`: **5 passed, 0 failed, 1 ignored** |
 | Binary targets | No `Cargo.toml`/`Cargo.lock` or `src/bin` change; `cargo metadata --locked --no-deps` lists the existing binary set only |
 
@@ -95,6 +96,51 @@ Same host, Apple M4 (10 logical CPUs), `release-fast`, no model loading in the t
 | Rust Vulkan | `0.153 s` | `0.447 s` | `1.39× / 1.35×` vs MPS |
 
 Cold-request medians (alternating inputs so the voice cache misses): Rust CPU4 `0.571 / 1.639 s`, CPU8 `0.468 / 1.336 s`, Vulkan `0.179 / 0.467 s`. Rust CPU8 is also `1.33× / 1.24×` faster than PyTorch CPU4, and Rust Vulkan is `3.89× / 3.67×` faster than PyTorch CPU4. CPU4 versus PyTorch CPU4 is a modest gain (especially at 9 s); CPU8 and Vulkan are the clearly faster configurations. No external BLAS or acceleration library is used by Rust.
+
+## x86_64 host verification
+
+Host: Linux x86_64, Intel Xeon Silver 4410Y (48 logical CPUs), 2x NVIDIA L20, `release-fast` with `--features vulkan`. Oracle environment: Python 3.12, ONNX Runtime 1.32.0, NumPy 2.5.3, same oracle pin `ece71a2` and model revision `1df3074a`. The eight published files were fetched from the same model repository and verified against the SHA256 table above.
+
+Same-precision parity, CPU and Vulkan, over all five weight paths and both the fast path (`mix.wav`, 3 s) and the streaming path (`mix_odd.wav`, 48,001 samples, not a multiple of 128, and `long.wav`, 10 s, two chunks): **24 of 24 runs pass** the thresholds above.
+
+| Weights | CPU max_abs / RMSE / cosine | Vulkan max_abs / RMSE / cosine |
+|---|---|---|
+| safetensors F32 (3 s) | `0.0000610 / 0.0000219 / 0.9999999` | `0.0001831 / 0.0000478 / 0.9999998` |
+| safetensors F32 (streaming) | `0.0000610 / 0.0000219 / 0.9999999` | `0.0001831 / 0.0000478 / 0.9999998` |
+| safetensors F32 (10 s) | `0.0000610 / 0.0000226 / 0.9999998` | `0.0001526 / 0.0000375 / 0.9999996` |
+| ONNX fp16 | `0.0001526 / 0.0000384 / 0.9999998` | `0.0001526 / 0.0000384 / 0.9999998` |
+| ONNX int8 | `0.005096 / 0.000655 / 0.9999622` | `0.005127 / 0.000660 / 0.9999614` |
+| ONNX int8-full | `0.010068 / 0.001514 / 0.9996182` | `0.010103 / 0.001517 / 0.9996178` |
+
+The streaming path is numerically identical to the fast path, so the whole-call and the chunked API agree with the oracle on the same fixture.
+
+HTTP `POST /v1/audio/enhancements` output is byte-identical to the CLI Vulkan output for the same weights (`max_abs` 0 between the two files) and passes the fp32 threshold against the oracle.
+
+### x86_64 performance
+
+Hot HTTP requests, model preloaded, `--threads 16`, median of three runs:
+
+| Backend | 3 s | 10 s |
+|---|---:|---:|
+| CPU | `17.63–18.52 s` | `60.91–61.60 s` |
+| Vulkan (NVIDIA L20) | `0.158–0.253 s` | `0.510–0.604 s` |
+
+CLI thread scaling on 3 s of audio, CPU, wall clock including model load: 1 thread `17.14 s`, 4 threads `4.96 s`, 8 threads `3.90 s`, 16 threads `18.41 s`, 48 threads `20.00 s`. Scaling collapses past eight threads.
+
+The CPU path uses the NEON packed-panel GEMM on aarch64 (`weights.rs`, `matmul_nt_packed_rows_into`) and the scalar `matmul_nt_into` on x86_64, which makes x86_64 CPU inference roughly 6x slower than the M4 numbers in the table above (`0.545 s` for 3 s at four threads). The Vulkan path is host independent: 3 s takes `0.153 s` on the M4 and `0.16 s` on the L20. Use `--threads 8` or the Vulkan backend on x86_64.
+
+## Guard verification
+
+The quantized-layout, finiteness and length guards were checked against deliberately broken models:
+
+| Check | Before | After |
+|---|---|---|
+| Quantized LSTM stored in the ONNX layout `(directions, 4H, input)` (24 tensors transposed) | Loaded silently, output `max_abs 0.3737`, cosine `0.8699` against the ORT int8 reference | Read with the matching permutation; output matches the official file exactly (`max_abs 0.005096`, cosine `0.9999622`) |
+| NaN quantization scale in the int8 model | Loaded, ran the full inference, then failed in the WAV writer with `PCM contains a non-finite sample` (HTTP 400) | Rejected at load: `VoxLock ONNX non-finite scale onnx::LSTM_3672_scale` |
+| NaN float initializer | Rejected at load: `VoxLock ONNX non-finite initializer mk_c5_0` | Unchanged |
+| 601 s input | Accepted, occupying the single enhancement slot for hours on the CPU path | Rejected: `VoxLock input must be at most 600 s, got 601.0 s` (HTTP 400) |
+| 600 s input | Accepted | Accepted, output 19,200,044 bytes |
+| Model failure inside the enhancement route | HTTP 400 | HTTP 500 |
 
 ## Self-review fixes
 

@@ -81,3 +81,29 @@ pub mod wevisone_vl;
 pub mod xing4_0;
 pub mod yue2;
 pub mod zdt;
+
+/// Why an audio enhancement request failed.
+///
+/// `Input` is a problem with the submitted audio (bad container, wrong format,
+/// too long); `Internal` is a model or runtime defect. The HTTP layer answers
+/// `400` and `500` respectively, so a broken checkpoint is never reported as a
+/// bad upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnhanceError {
+    Input(String),
+    Internal(String),
+}
+
+impl EnhanceError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Input(message) | Self::Internal(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for EnhanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}

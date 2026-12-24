@@ -2,7 +2,7 @@
 
 Native Rust adaptation of [arbazsiddiqui/voxlock](https://huggingface.co/arbazsiddiqui/voxlock): causal BSRNN voice isolation with an ECAPA frame-level context encoder and TFMap enrollment attention.
 
-**Status: Experimental / partial adaptation.** The published F32 safetensors checkpoint and all four official ONNX v2 precision pairs are implemented and numerically aligned on both CPU and Vulkan. The Vulkan path is hybrid: cross-attention, the six-layer separator (band and band-communication LSTMs, projections, norms, residual) and the masker run on device, while enrollment, STFT/TFMap, band input projection, mask application and ISTFT stay on the host. `--features vulkan` is required for the device path; `auto` selects Vulkan when available and otherwise falls back to CPU, while strict `--compute vulkan` reports a clear error. The CLI and HTTP route accept 16 kHz mono PCM16 WAV; resampling/downmix and the automatic `LiveStream` lock are not implemented.
+**Status: Experimental / partial adaptation.** The published F32 safetensors checkpoint and all four official ONNX v2 precision pairs are implemented and numerically aligned on both CPU and Vulkan. The Vulkan path is hybrid: cross-attention, the six-layer separator (band and band-communication LSTMs, projections, norms, residual) and the masker run on device, while enrollment, STFT/TFMap, band input projection, mask application and ISTFT stay on the host. `--features vulkan` is required for the device path; `auto` selects Vulkan when available and otherwise falls back to CPU, while strict `--compute vulkan` reports a clear error. The CLI and HTTP route accept 16 kHz mono PCM16 WAV of at most 10 minutes; resampling/downmix and the automatic `LiveStream` lock are not implemented. The whole-call API rejects longer input (the public streaming API has no limit), because the CPU path runs slower than real time and a single long upload would hold the server's enhancement slot for hours.
 
 ## Contract
 
@@ -23,6 +23,8 @@ Native Rust adaptation of [arbazsiddiqui/voxlock](https://huggingface.co/arbazsi
 | `onnx/v2/chunk_fp16.onnx` | 38,947,947 | `c4850d3bff7cacfed360ef4708a448ced1b6bf0eb43aff06e764099c9db02e3b` |
 | `onnx/v2/chunk_int8.onnx` | 56,560,589 | `c50ffdc8d723fd4f91cb08889f3d0143491f95967b705f35c444a0b4afe88172` |
 | `onnx/v2/chunk_int8_full.onnx` | 53,918,181 | `74370a17831ef80bb834d9824f6ba36b3168ebbf472d47c3b23432049c577ad4` |
+
+The quantized ONNX LSTM weights are accepted in either storage layout: ORT's `(directions, input, 4H)` quantization layout or the ONNX LSTM layout `(directions, 4H, input)`. The loader picks the permutation from the tensor's own dims, so a checkpoint that already stores the data ONNX-shaped is read correctly instead of being transposed on the wrong axes. Quantization scales and the dequantized weights are checked for `inf`/`NaN` at load time, like the float path.
 
 `model.safetensors` contains 795 tensors. The inference path validates every tensor it uses (754 F32 tensors); the 29 `num_batches_tracked` counters and 12 ECAPA head tensors are not part of the exported frame-level enrollment path. The ONNX loader validates all used shapes/dtypes, the `fbank.mel` table, and the STFT basis; F16 and QInt8 values are dequantized to F32, including the per-direction LSTM scales and zero points.
 
@@ -87,7 +89,9 @@ curl --fail -H 'Content-Type: audio/wav' \
   http://127.0.0.1:8080/v1/audio/enhancements --output isolated.wav
 ```
 
-Set `RMI_COMPUTE_TRACE=1` to print the chosen backend (`backend=Vulkan` in a Vulkan build, `backend=Cpu` otherwise). Strict `--compute vulkan` is supported with `--features vulkan` and fails clearly when the build or device cannot provide it. Invalid media/audio returns HTTP 400, a busy enhancement returns 429, and an unsupported route returns 404.
+Set `RMI_COMPUTE_TRACE=1` to print the chosen backend (`backend=Vulkan` in a Vulkan build, `backend=Cpu` otherwise). Strict `--compute vulkan` is supported with `--features vulkan` and fails clearly when the build or device cannot provide it. Invalid media/audio returns HTTP 400, a busy enhancement returns 429, and an unsupported route returns 404. A failure inside the model (for example a checkpoint that produces a non-finite sample) returns HTTP 500 instead of being reported as a bad request.
+
+The CPU path uses a NEON packed GEMM on aarch64 and a scalar one on x86_64, so the CPU numbers below are aarch64 figures; on x86_64 expect roughly 6x slower CPU inference and use `--threads 8` or the Vulkan backend. The Vulkan path is host independent.
 
 ## Reproduce alignment
 
@@ -119,6 +123,15 @@ python tools/oracle/voxlock/reference.py \
 ```
 
 Repeat the Rust CLI run with `--compute vulkan` (in the `--features vulkan` build) to exercise the hybrid device path; compare both CPU and Vulkan outputs against the same-precision ORT oracle.
+
+The real-weight tests are marked `#[ignore]` because they need the checkpoint and the saved oracle tensors. Point them at a local copy with `VOXLOCK_MODEL_DIR` (the model root; the ONNX pair is resolved from its `onnx/v2` subdirectory) and run them with `--include-ignored`:
+
+```sh
+VOXLOCK_MODEL_DIR=/path/to/VoxLock cargo test --locked --features vulkan \
+  --lib models::voxlock -- --include-ignored
+```
+
+The saved oracle tensors the ignored tests read are `voxlock_fixture_enroll3.npy`, `vx_oracle_fixture_{n,k,v}.npy`, `vx_chunk_oracle_wav.npy` and `vx_chunk_oracle_frames.npy`; regenerate them with the pinned oracle when the signal path changes.
 
 `fixture.py` generates deterministic `enroll.wav`, `mix.wav` (3 s), and `full.wav` (9 s, with the first two 3 s segments used as the enrollment speaker). `reference.py` reports max absolute error, RMSE, cosine, model-load/inference time, and pass/fail against the predeclared thresholds. `parity.rs` is a standalone Rust CLI metrics harness for the same comparison; it does not add a Cargo binary target.
 
