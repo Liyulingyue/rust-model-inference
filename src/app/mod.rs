@@ -74,7 +74,7 @@ pub use text::{
     run_multimodal_with_video_capture_text, run_qwen35_family_multimodal_logits,
     run_qwen3_family_multimodal, run_qwen3_family_multimodal_logits, run_shared_inference,
 };
-pub use tts::{run_tts_cli, run_voxcpm2_cli, synthesize_tts_to_wav};
+pub use tts::{run_tts_cli, synthesize_tts_to_wav, try_run_voxcpm2_cli};
 pub use yue2::run_yue2_cli;
 
 use crate::core::tensor::TensorSource;

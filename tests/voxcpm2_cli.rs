@@ -11,12 +11,6 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rmi-voxcpm2-{}-{}.gguf",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
         let mut gguf = b"GGUF".to_vec();
         gguf.extend(3u32.to_le_bytes());
         gguf.extend(0u64.to_le_bytes());
@@ -25,7 +19,17 @@ impl Fixture {
         gguf.extend(8u32.to_le_bytes()); // GGUF string.
         push_string(&mut gguf, "voxcpm2");
         gguf.resize(gguf.len().next_multiple_of(32), 0);
-        fs::write(&path, gguf).unwrap();
+        Self::write("gguf", &gguf)
+    }
+
+    fn write(ext: &str, bytes: &[u8]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rmi-voxcpm2-{}-{}.{ext}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, bytes).unwrap();
         Self(path)
     }
 }
@@ -150,4 +154,76 @@ fn bad_budgets_and_conflicting_devices_never_load_weights() {
             expected,
         );
     }
+}
+
+#[test]
+fn oversized_or_blank_content_never_loads_weights() {
+    const BIN: &str = env!("CARGO_BIN_EXE_rust-model-inference");
+    let model = Fixture::new();
+    let text = "x".repeat(16_385);
+    fails_with(
+        run(
+            BIN,
+            &model.0,
+            &["--tts", "--prompt", &text, "--out", "unused.wav"],
+        ),
+        "at most 16384 UTF-8 bytes",
+    );
+
+    let file = Fixture::write("txt", text.as_bytes());
+    fails_with(
+        run(
+            BIN,
+            &model.0,
+            &[
+                "--tts",
+                "--input",
+                file.0.to_str().unwrap(),
+                "--out",
+                "unused.wav",
+            ],
+        ),
+        "at most 16384 UTF-8 bytes",
+    );
+
+    fails_with(
+        run(
+            BIN,
+            &model.0,
+            &[
+                "--tts",
+                "--prompt",
+                "Hi.",
+                "--instruction",
+                " ",
+                "--out",
+                "unused.wav",
+            ],
+        ),
+        "instruction is blank or too long",
+    );
+
+    let wav = rust_model_inference::format::wav::encode_wav_pcm16_channels(
+        &vec![0.0; 30 * 16_000 + 1],
+        16_000,
+        1,
+    )
+    .unwrap();
+    let audio = Fixture::write("wav", &wav);
+    fails_with(
+        run(
+            BIN,
+            &model.0,
+            &[
+                "--tts",
+                "--prompt",
+                "Hi.",
+                "--reference",
+                audio.0.to_str().unwrap(),
+                "--out",
+                "unused.wav",
+            ],
+        ),
+        "conditioning WAV must be at most 30 seconds",
+    );
 }

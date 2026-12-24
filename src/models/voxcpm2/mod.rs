@@ -69,6 +69,45 @@ pub(crate) struct SpeechRequest {
     pub sampling: Sampling,
 }
 
+impl SpeechRequest {
+    /// Validate request content independently of the loaded tokenizer and weights.
+    pub fn validate_shape(&self) -> Result<(), String> {
+        self.sampling.validate()?;
+        if self.text.trim().is_empty() || self.text.len() > MAX_TEXT_BYTES {
+            return Err(format!(
+                "VoxCPM2 input must be nonempty and at most {MAX_TEXT_BYTES} UTF-8 bytes"
+            ));
+        }
+        if self.continuation.is_empty() != self.transcript.is_none() {
+            return Err("VoxCPM2 continuation requires both audio and a transcript".into());
+        }
+        if let Some(transcript) = &self.transcript {
+            if transcript.trim().is_empty() || transcript.len() > MAX_TEXT_BYTES {
+                return Err("VoxCPM2 continuation transcript is blank or too long".into());
+            }
+            if self.instruction.is_some() {
+                return Err(
+                    "VoxCPM2 instruction cannot be combined with a continuation transcript".into(),
+                );
+            }
+        }
+        if self.instruction.as_deref().is_some_and(|instruction| {
+            let trimmed = instruction.trim();
+            trimmed.is_empty() || trimmed.len() > MAX_TEXT_BYTES
+        }) {
+            return Err("VoxCPM2 instruction is blank or too long".into());
+        }
+        for samples in [&self.reference, &self.continuation] {
+            if samples.len() > MAX_AUDIO_SECONDS * REFERENCE_RATE as usize
+                || samples.iter().any(|s| !s.is_finite())
+            {
+                return Err(format!("VoxCPM2 conditioning audio must be finite and at most {MAX_AUDIO_SECONDS} seconds"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct PreparedSpeech {
     tokens: Vec<u32>,
     reference: Vec<f32>,
@@ -156,6 +195,7 @@ impl Model {
     }
 
     pub fn prepare(&self, request: SpeechRequest) -> Result<PreparedSpeech, String> {
+        request.validate_shape()?;
         let SpeechRequest {
             text,
             instruction,
@@ -164,37 +204,8 @@ impl Model {
             transcript,
             sampling,
         } = request;
-        sampling.validate()?;
-        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
-            return Err(format!(
-                "VoxCPM2 input must be nonempty and at most {MAX_TEXT_BYTES} UTF-8 bytes"
-            ));
-        }
-        if continuation.is_empty() != transcript.is_none() {
-            return Err("VoxCPM2 continuation requires both audio and a transcript".into());
-        }
-        if let Some(transcript) = &transcript {
-            if transcript.trim().is_empty() || transcript.len() > MAX_TEXT_BYTES {
-                return Err("VoxCPM2 continuation transcript is blank or too long".into());
-            }
-            if instruction.is_some() {
-                return Err(
-                    "VoxCPM2 instruction cannot be combined with a continuation transcript".into(),
-                );
-            }
-        }
-        for samples in [&reference, &continuation] {
-            if samples.len() > MAX_AUDIO_SECONDS * REFERENCE_RATE as usize
-                || samples.iter().any(|s| !s.is_finite())
-            {
-                return Err(format!("VoxCPM2 conditioning audio must be finite and at most {MAX_AUDIO_SECONDS} seconds"));
-            }
-        }
         let text = if let Some(instruction) = instruction {
             let instruction = instruction.trim();
-            if instruction.is_empty() || instruction.len() > MAX_TEXT_BYTES {
-                return Err("VoxCPM2 instruction is blank or too long".into());
-            }
             text::normalize(&format!("({instruction}){text}"))
         } else {
             text::normalize(&text)

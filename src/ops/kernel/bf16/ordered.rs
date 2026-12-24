@@ -1,5 +1,8 @@
 /// Accumulate in input order. Each lane represents a different token, so
 /// splitting work across output rows never changes a dot's reduction tree.
+/// The ordered mode uses FMA on SIMD-capable hosts. If the batched kernel
+/// is unavailable (including scalar mode), dispatch keeps the native dot's
+/// reduction and can round differently.
 /// Packing twelve token rows lets six neighboring outputs reuse each load.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ordered_batch(

@@ -1,6 +1,6 @@
 # Reproducing VoxCPM2 speech parity
 
-[Usage](../../../docs/develop/VOXCPM2.md) · [Results](validation.md) · [Measurements](performance.json)
+[Usage](../../../docs/usage/voxcpm2.md) · [Results](validation.md) · [Measurements](performance.json)
 
 Run from the repository root. The Python tools here are offline checks. Production inference uses the existing Rust CLI and server. The checks use generated signals for both conditioning clips and require no recording of a person.
 

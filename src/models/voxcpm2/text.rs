@@ -106,11 +106,12 @@ impl Text {
                     .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
                 && self.0.token_to_id(&clean).is_some()
             {
-                result.extend(
-                    clean
-                        .chars()
-                        .map(|c| self.0.token_to_id(&c.to_string()).unwrap_or(0)),
-                );
+                for c in clean.chars() {
+                    let id = self.0.token_to_id(&c.to_string()).ok_or_else(|| {
+                        format!("VoxCPM2 tokenizer cannot split {piece:?}: missing Han token {c:?}")
+                    })?;
+                    result.push(id);
+                }
             } else {
                 result.push(id);
             }
@@ -151,4 +152,15 @@ fn tokenizer_matches_openbmb_unicode_and_control_sequences() {
         assert_eq!(text.encode(&input).unwrap(), ids, "{input:?}");
     }
     assert!(Text::load(&json, &config.replace("<|speaker_id|>", "<|other|>"), 73448).is_err());
+}
+
+#[test]
+fn han_split_reports_a_missing_character_token() {
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab([("你好".into(), 0), ("你".into(), 1)].into_iter().collect())
+        .build()
+        .unwrap();
+    let text = Text(Tokenizer::new(model));
+    let error = text.encode("你好").unwrap_err();
+    assert!(error.contains("missing Han token '好'"), "{error}");
 }

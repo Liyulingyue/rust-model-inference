@@ -223,7 +223,7 @@ fn main() {
         ));
         return;
     }
-    let source = if options.model.is_file() {
+    let mut source = if options.model.is_file() {
         open_model_source(&options.model, ComponentRole::Llm).ok()
     } else {
         None
@@ -290,12 +290,8 @@ fn main() {
         app::run_or_exit(app::element_recognition::run_cli(&options, source));
         return;
     }
-    if source
-        .as_deref()
-        .is_some_and(rust_model_inference::models::voxcpm2::matches_source)
-    {
-        let source = source.expect("VoxCPM2 source was just checked");
-        app::run_or_exit(app::run_voxcpm2_cli(&options, Arc::from(source)));
+    if let Some(result) = app::try_run_voxcpm2_cli(&options, &mut source) {
+        app::run_or_exit(result);
         return;
     }
     if options.image_upscale {

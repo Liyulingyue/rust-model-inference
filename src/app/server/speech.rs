@@ -92,12 +92,16 @@ pub(super) struct VoxCpm2Request {
 
 impl VoxCpm2Request {
     fn is_pcm(&self) -> Result<bool, String> {
-        match (self.response_format.as_deref(), self.stream) {
-            (Some("pcm"), _) | (None, true) => Ok(true),
-            (Some("wav") | None, false) => Ok(false),
-            (_, true) => Err("Streaming VoxCPM2 requires response_format=pcm".into()),
-            _ => Err("response_format must be wav or pcm".into()),
+        let pcm = match self.response_format.as_deref() {
+            Some("pcm") => true,
+            Some("wav") => false,
+            None => self.stream,
+            Some(_) => return Err("response_format must be wav or pcm".into()),
+        };
+        if self.stream && !pcm {
+            return Err("Streaming VoxCPM2 requires response_format=pcm".into());
         }
+        Ok(pcm)
     }
 
     fn into_request(self, defaults: voxcpm2::Sampling) -> Result<voxcpm2::SpeechRequest, String> {
@@ -251,28 +255,29 @@ pub(super) async fn synthesize_voxcpm2(
         Ok(value) => value,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let Ok(permit) = state.generation_slot.clone().try_acquire_owned() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "Speech model is busy");
-    };
     let streaming = request.stream;
     let model = Arc::clone(&backend.model);
     let defaults = backend.defaults;
-    let (prepared, permit) = match compute_task(state.compute, move || {
-        let prepared = request
+    // Conditioning decode and tokenization only read model metadata. Reserve
+    // the generation slot after the request is validated.
+    let prepared = match tokio::task::spawn_blocking(move || {
+        request
             .into_request(defaults)
-            .and_then(|r| model.prepare(r));
-        (prepared, permit)
+            .and_then(|r| model.prepare(r))
     })
     .await
     {
-        Ok((Ok(request), permit)) => (request, permit),
-        Ok((Err(e), _)) => return error(StatusCode::BAD_REQUEST, e),
+        Ok(Ok(request)) => request,
+        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
         Err(e) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Speech worker failed: {e}"),
+                format!("Speech preparation worker failed: {e}"),
             )
         }
+    };
+    let Ok(permit) = state.generation_slot.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Speech model is busy");
     };
 
     let model = Arc::clone(&backend.model);
@@ -318,13 +323,17 @@ pub(super) async fn synthesize_voxcpm2(
     let mut guard = super::api::CancellationGuard::new(Arc::clone(&cancelled));
     let result = compute_task(state.compute, move || {
         let _permit = permit;
-        let (samples, _) = model.synthesize(&prepared, || cancelled.load(Ordering::Relaxed))?;
-        speech_bytes(&samples, pcm)
+        let (samples, stats) = model.synthesize(&prepared, || cancelled.load(Ordering::Relaxed))?;
+        Ok::<_, String>((speech_bytes(&samples, pcm)?, stats.seed))
     })
     .await;
     guard.disarm();
     match result {
-        Ok(Ok(bytes)) => (voxcpm2_headers(pcm), bytes).into_response(),
+        Ok(Ok((bytes, seed))) => {
+            let mut response = (voxcpm2_headers(pcm), bytes).into_response();
+            response.headers_mut().insert("x-audio-seed", seed.into());
+            response
+        }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -464,11 +473,15 @@ mod tests {
         let speech = request.into_request(defaults).unwrap();
         assert_eq!(speech.sampling.seed, Some(0));
         assert_eq!(speech.sampling.steps, 5);
-        assert!(parse(serde_json::json!({
-            "input":"Hi", "stream":true, "response_format":"wav"
-        }))
-        .is_pcm()
-        .is_err());
+        for (format, expected) in [
+            ("mp3", "response_format must be wav or pcm"),
+            ("wav", "Streaming VoxCPM2 requires response_format=pcm"),
+        ] {
+            let request = parse(serde_json::json!({
+                "input": "Hi", "stream": true, "response_format": format,
+            }));
+            assert_eq!(request.is_pcm().unwrap_err(), expected);
+        }
         for bad in [
             serde_json::json!({"input":"Hi", "prompt_text":"unpaired"}),
             serde_json::json!({"input":"Hi", "reference_audio_base64":"not wav"}),

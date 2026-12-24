@@ -107,6 +107,7 @@ impl ToyStack {
                 layers: 2,
                 epsilon: 1.0e-5,
             },
+            AttentionMode::Causal,
         )
     }
 }
@@ -162,6 +163,10 @@ fn causal_chunking_and_decode_match_full_prefill_with_rope_and_gqa() {
     let mut executor = Executor::Linear(executor);
     let rope = Rope::build(4, 4, 16.0, &[1.0, 2.0], 1.0);
     let input: Vec<_> = (0..32).map(|i| (i as f32 * 0.871).sin()).collect();
+    let err = stack
+        .forward(&mut executor, input.clone(), 4, 1, Some(&rope), None)
+        .unwrap_err();
+    assert!(err.contains("attention mode"));
     let mut reference = stack
         .forward(
             &mut executor,
@@ -217,6 +222,32 @@ fn reject_mislabelled_storage_and_wrong_projection_dtype() {
     fixture.0.get_mut(name).unwrap().0.ggml_type = GGMLType::BF16;
     let error = fixture.load().err().unwrap();
     assert!(error.contains(name) && error.contains("F32"));
+}
+
+#[test]
+fn projection_storage_tracks_converter_block_alignment() {
+    let projection = "decoder.layers.0.self_attn.q_proj.weight";
+    let head = "enc_to_lm_proj.weight";
+    assert_eq!(
+        projection_storage(projection, &[256, 128], GGMLType::Q4K),
+        GGMLType::Q4K
+    );
+    assert_eq!(
+        projection_storage(projection, &[128, 256], GGMLType::Q4K),
+        GGMLType::BF16
+    );
+    assert_eq!(
+        projection_storage(projection, &[128, 256], GGMLType::Q8_0),
+        GGMLType::Q8_0
+    );
+    assert_eq!(
+        projection_storage(head, &[256, 128], GGMLType::Q8_0),
+        GGMLType::BF16
+    );
+    assert_eq!(
+        projection_storage(head, &[256, 128], GGMLType::F32),
+        GGMLType::F32
+    );
 }
 
 #[test]

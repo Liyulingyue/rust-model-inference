@@ -77,7 +77,14 @@ pub(super) struct Kv {
     v: Vec<f32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttentionMode {
+    Causal,
+    Bidirectional,
+}
+
 pub(super) struct Stack<'a> {
+    attention: AttentionMode,
     shape: StackShape,
     blocks: Vec<Block<'a>>,
     norm: Vec<f32>,
@@ -88,6 +95,7 @@ impl<'a> Stack<'a> {
         source: &'a dyn TensorSource,
         name: &str,
         shape: StackShape,
+        attention: AttentionMode,
     ) -> Result<Self, String> {
         let mut blocks = Vec::with_capacity(shape.layers);
         for i in 0..shape.layers {
@@ -133,6 +141,7 @@ impl<'a> Stack<'a> {
             &[shape.width as u64],
         )?;
         Ok(Self {
+            attention,
             shape,
             blocks,
             norm,
@@ -168,11 +177,20 @@ impl<'a> Stack<'a> {
         rope: Option<&Rope>,
         mut cache: Option<&mut [Kv]>,
     ) -> Result<Vec<f32>, String> {
+        let causal = self.attention == AttentionMode::Causal;
+        if causal != cache.is_some()
+            || causal && batch != 1
+            || cache
+                .as_ref()
+                .is_some_and(|kv| kv.len() != self.blocks.len())
+        {
+            return Err("VoxCPM2 attention mode, batch and KV cache do not agree".into());
+        }
         let exec = match exec {
             Executor::Linear(exec) => exec,
             #[cfg(feature = "vulkan")]
             Executor::Resident(run) => {
-                return run.forward(self, hidden, tokens, batch, rope, cache.is_some())
+                return run.forward(self, hidden, tokens, batch, rope, causal)
             }
         };
         let rows = tokens * batch;
@@ -182,7 +200,6 @@ impl<'a> Stack<'a> {
         let offset = cache
             .as_ref()
             .map_or(0, |cache| cache[0].k.len() / kv_width);
-        debug_assert!(cache.is_none() || batch == 1);
         for (index, block) in self.blocks.iter().enumerate() {
             let norm = rms_norm_rows(&hidden, rows, &block.attn_norm, shape.epsilon)?;
             let [mut q, mut k, v] =
@@ -201,7 +218,7 @@ impl<'a> Stack<'a> {
                 query_heads: shape.heads,
                 key_value_heads: shape.kv_heads,
                 head_dim: shape.head_dim,
-                causal: cache.is_some(),
+                causal,
                 scale: (shape.head_dim as f32).sqrt().recip(),
             };
             let attn = if let Some(cache) = cache.as_mut() {

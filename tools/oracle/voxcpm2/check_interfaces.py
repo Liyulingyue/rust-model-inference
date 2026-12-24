@@ -167,6 +167,9 @@ def post(port, body, status=200):
         assert response.getheader("x-audio-channels") == "1"
         if body.get("stream"):
             assert response.chunked
+        else:
+            seed = response.getheader("x-audio-seed")
+            assert seed is not None and 0 <= int(seed) < 2**32, seed
         return read_audio(data, pcm)
     finally:
         conn.close()
@@ -189,13 +192,15 @@ def check_disconnect(port):
         with conn.getresponse() as response:
             assert response.status == 200 and response.chunked
             assert len(response.read(15360)) == 15360
+            post(port, {"input": "Invalid reference", "reference_audio_base64": "?"}, 400)
             post(port, {"input": "Busy?", "max_tokens": 1}, 429)
     finally:
         conn.close()
     start = time.monotonic()
     while time.monotonic() - start < 120:
-        if post(port, {"input": ""}, (400, 429)) == 400:
-            return {"release_s": time.monotonic() - start, "model": models["data"][0]["id"]}
+        probe = {"input": "Ready?", "steps": 1, "max_tokens": 1, "seed": 0}
+        if post(port, probe, (200, 429)) == 200:
+            return {"recovery_s": time.monotonic() - start, "model": models["data"][0]["id"]}
         time.sleep(0.1)
     raise TimeoutError("Generation slot was not released after disconnect")
 
@@ -257,7 +262,8 @@ def main():
             if args.disconnect:
                 save("disconnect", check_disconnect(port))
             for bad in [{"input": ""}, {"seed": -1}, {"steps": 0}, {"cfg_scale": -1}, {"model": "wrong"},
-                        {"max_tokens": 0}, {"stream": True, "response_format": "wav"}, {"voice": "unknown"},
+                        {"max_tokens": 0}, {"stream": True, "response_format": "wav"},
+                        {"stream": True, "response_format": "mp3"}, {"voice": "unknown"},
                         {"prompt_text": "missing audio"}, {"reference_audio_base64": "aGVsbG8="},
                         {"input": "Hi", "prompt_audio_base64": "?"}, {"prompt_text": "", "prompt_audio_base64": "?"},
                         {"input": "<|audio_prompt_start|>"}]:

@@ -14,4 +14,4 @@ The output directory must exist. Choose a new file name for each export. Storage
 - AudioVAE has 312 source tensors. The converter verifies the integer sample-rate boundaries and uses the encoder mean for inference. It omits the unused log variance head and folds convolution weight normalization offline. All 233 resulting `audio_vae.*` tensors remain F32, including transposed convolution weights and rate embeddings.
 - GGUF dimensions reverse PyTorch dimensions. Original network names are unchanged. `general.architecture` is `voxcpm2`, `general.file_type` and `voxcpm2.converter_version` (1) are UINT32. `voxcpm2.format` is the lowercase storage name. `voxcpm2.config.json`, `voxcpm2.tokenizer.json` and `voxcpm2.tokenizer_config.json` embed the original JSON. The separate tokenizer configuration is needed for literal special tokens.
 
-[Usage](../../../docs/develop/VOXCPM2.md) · [Independent export audit and inference checks](../../oracle/voxcpm2/README.md)
+[Usage](../../../docs/usage/voxcpm2.md) · [Independent export audit and inference checks](../../oracle/voxcpm2/README.md)

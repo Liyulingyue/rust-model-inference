@@ -8331,6 +8331,9 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        // The small shader has a separate BF16 mode. Width alone cannot
+        // distinguish BF16 from F16.
+        const SMALL_BF16_FLAG_WORD: usize = 1;
         let format = bindings.weight_format(outputs.len())?;
         if n_in % 2 != 0
             || !matches!(
@@ -8363,6 +8366,7 @@ impl<'a> Qwen3Ops<'a> {
             && outputs[0].1.is_multiple_of(2)
             && n_in.is_multiple_of(64)
         {
+            push[SMALL_BF16_FLAG_WORD] = 1;
             let dispatch = row_dispatch(outputs[0].1.div_ceil(16), 1, &self.context.limits)?;
             self.record_linear_dispatch(commands, FLOAT_MATMUL_SMALL, bindings, &push, dispatch);
             return Ok(());
@@ -8384,6 +8388,7 @@ impl<'a> Qwen3Ops<'a> {
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
             } else if small {
+                pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
                 (FLOAT_MATMUL_TILED, 64, 32)

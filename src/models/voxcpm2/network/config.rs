@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::fmt::Display;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Config {
@@ -53,6 +54,21 @@ struct LocalConfig {
     kv_channels: usize,
 }
 
+impl LocalConfig {
+    fn validate(&self, field: &str) -> Result<(), String> {
+        for (name, actual, expected) in [
+            ("hidden_dim", self.hidden_dim, 1024),
+            ("ffn_dim", self.ffn_dim, 4096),
+            ("num_heads", self.num_heads, 16),
+            ("num_layers", self.num_layers, 12),
+            ("kv_channels", self.kv_channels, 128),
+        ] {
+            expect_value(&format!("{field}.{name}"), actual, expected)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct DitConfig {
     #[serde(flatten)]
@@ -93,49 +109,75 @@ impl Config {
         let config: Self = serde_json::from_str(json)
             .map_err(|error| format!("Invalid voxcpm2.config.json: {error}"))?;
         let lm = &config.lm_config;
-        let base = config.base();
-        let valid_shape = |s: StackShape, expected: [usize; 6]| {
-            [s.width, s.ffn, s.heads, s.kv_heads, s.head_dim, s.layers] == expected
-        };
-        if config.architecture != "voxcpm2"
-            || !valid_shape(base, [2048, 6144, 16, 2, 128, 28])
-            || !valid_shape(config.encoder(), [1024, 4096, 16, 2, 128, 12])
-            || !valid_shape(config.dit(), [1024, 4096, 16, 2, 128, 12])
-            || lm.vocab_size != 73448
-            || lm.bos_token_id != 1
-            || lm.eos_token_id != 2
-            || lm.use_mup
-            || lm.no_rope
-            || config.residual_lm_num_layers != 8
-            || !config.residual_lm_no_rope
-            || config.scalar_quantization_latent_dim != 512
-            || config.scalar_quantization_scale != 9
-            || config.patch_size != 4
-            || config.feat_dim != 64
-            || config.dit_config.dit_mean_mode
-            || config.dit_config.cfm_config.solver != "euler"
-        {
-            return Err(
-                "Configuration does not match the VoxCPM2 language and diffusion stacks".into(),
-            );
-        }
+        expect_value("architecture", config.architecture.as_str(), "voxcpm2")?;
+        expect_value("lm_config.hidden_size", lm.hidden_size, 2048)?;
+        expect_value("lm_config.intermediate_size", lm.intermediate_size, 6144)?;
+        expect_value("lm_config.num_attention_heads", lm.num_attention_heads, 16)?;
+        expect_value("lm_config.num_key_value_heads", lm.num_key_value_heads, 2)?;
+        expect_value("lm_config.kv_channels", lm.kv_channels, 128)?;
+        expect_value("lm_config.num_hidden_layers", lm.num_hidden_layers, 28)?;
+        expect_value("lm_config.vocab_size", lm.vocab_size, 73448)?;
+        expect_value("lm_config.bos_token_id", lm.bos_token_id, 1)?;
+        expect_value("lm_config.eos_token_id", lm.eos_token_id, 2)?;
+        expect_value("lm_config.use_mup", lm.use_mup, false)?;
+        expect_value("lm_config.no_rope", lm.no_rope, false)?;
+        expect_value("lm_config.rope_theta", lm.rope_theta, 10000.0)?;
+        expect_value("lm_config.rms_norm_eps", lm.rms_norm_eps, 1.0e-5)?;
+        expect_value(
+            "lm_config.max_position_embeddings",
+            lm.max_position_embeddings,
+            32768,
+        )?;
+        expect_value("residual_lm_num_layers", config.residual_lm_num_layers, 8)?;
+        expect_value("residual_lm_no_rope", config.residual_lm_no_rope, true)?;
+        expect_value(
+            "scalar_quantization_latent_dim",
+            config.scalar_quantization_latent_dim,
+            512,
+        )?;
+        expect_value(
+            "scalar_quantization_scale",
+            config.scalar_quantization_scale,
+            9,
+        )?;
+        expect_value("patch_size", config.patch_size, 4)?;
+        expect_value("feat_dim", config.feat_dim, 64)?;
+        expect_value("max_length", config.max_length, 8192)?;
+        config.encoder_config.validate("encoder_config")?;
+        config.dit_config.stack.validate("dit_config")?;
+        expect_value(
+            "dit_config.dit_mean_mode",
+            config.dit_config.dit_mean_mode,
+            false,
+        )?;
+        expect_value(
+            "dit_config.cfm_config.solver",
+            config.dit_config.cfm_config.solver.as_str(),
+            "euler",
+        )?;
+
         let rope = &lm.rope_scaling;
-        if config.max_length != 8192
-            || lm.max_position_embeddings != 32768
-            || rope.original_max_position_embeddings != 32768
-            || rope.kind != "longrope"
-            || lm.rope_theta != 10000.0
-            || base.epsilon != 1.0e-5
-            || [&rope.short_factor, &rope.long_factor]
-                .iter()
-                .any(|factors| {
-                    factors.len() != base.head_dim / 2
-                        || factors.iter().any(|factor| {
-                            !factor.is_finite() || *factor <= 0.0 || !factor.recip().is_finite()
-                        })
-                })
-        {
-            return Err("Invalid VoxCPM2 context, RMSNorm or LongRoPE configuration".into());
+        expect_value(
+            "lm_config.rope_scaling.type",
+            rope.kind.as_str(),
+            "longrope",
+        )?;
+        expect_value(
+            "lm_config.rope_scaling.original_max_position_embeddings",
+            rope.original_max_position_embeddings,
+            32768,
+        )?;
+        for (name, factors) in [
+            ("short_factor", &rope.short_factor),
+            ("long_factor", &rope.long_factor),
+        ] {
+            let field = format!("lm_config.rope_scaling.{name}");
+            expect_value(&format!("{field}.len"), factors.len(), lm.kv_channels / 2)?;
+            for (index, &factor) in factors.iter().enumerate() {
+                if !factor.is_finite() || factor <= 0.0 || !factor.recip().is_finite() {
+                    return Err(format!("VoxCPM2 {field}[{index}] must be positive with a finite reciprocal, got {factor}"));
+                }
+            }
         }
         Ok(config)
     }
@@ -216,5 +258,145 @@ impl Config {
             &scale.short_factor,
             1.0,
         )
+    }
+}
+
+fn expect_value<T: PartialEq + Display>(field: &str, actual: T, expected: T) -> Result<(), String> {
+    if actual != expected {
+        return Err(format!("VoxCPM2 {field} must be {expected}, got {actual}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn valid_config() -> Value {
+        let local = json!({"hidden_dim": 1024, "ffn_dim": 4096, "num_heads": 16, "num_layers": 12, "kv_channels": 128});
+        let mut dit = local.clone();
+        dit["dit_mean_mode"] = json!(false);
+        dit["cfm_config"] = json!({"solver": "euler"});
+        json!({
+            "architecture": "voxcpm2",
+            "lm_config": {
+                "hidden_size": 2048, "intermediate_size": 6144,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "kv_channels": 128,
+                "num_hidden_layers": 28, "vocab_size": 73448, "bos_token_id": 1, "eos_token_id": 2,
+                "use_mup": false, "no_rope": false, "rope_theta": 10000.0,
+                "rms_norm_eps": 1.0e-5, "max_position_embeddings": 32768,
+                "rope_scaling": {
+                    "type": "longrope", "original_max_position_embeddings": 32768,
+                    "short_factor": vec![1.0; 64], "long_factor": vec![2.0; 64],
+                },
+            },
+            "encoder_config": local, "dit_config": dit,
+            "residual_lm_num_layers": 8, "residual_lm_no_rope": true,
+            "scalar_quantization_latent_dim": 512, "scalar_quantization_scale": 9,
+            "max_length": 8192, "patch_size": 4, "feat_dim": 64,
+        })
+    }
+
+    #[test]
+    fn parse_released_stack_geometry_without_weights() {
+        let parsed = Config::parse(&valid_config().to_string()).unwrap();
+        assert_eq!(parsed.context_len(), 8192);
+        assert_eq!(parsed.residual().layers, 8);
+        for shape in [
+            parsed.base(),
+            parsed.residual(),
+            parsed.encoder(),
+            parsed.dit(),
+        ] {
+            assert_eq!(shape.q_width(), 2048);
+            assert_eq!(shape.kv_width(), 256);
+        }
+    }
+
+    #[test]
+    fn parser_reports_each_invalid_field() {
+        let valid = valid_config();
+        let check = |field: &str, value: Value| {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(&format!("/{}", field.replace('.', "/")))
+                .unwrap() = value;
+            let error = Config::parse(&bad.to_string()).unwrap_err();
+            assert!(
+                error.contains(&format!("VoxCPM2 {field}")),
+                "{field}: {error}"
+            );
+            assert!(
+                error.contains("must be") && error.contains("got"),
+                "{error}"
+            );
+        };
+        for field in [
+            "lm_config.hidden_size",
+            "lm_config.intermediate_size",
+            "lm_config.num_attention_heads",
+            "lm_config.num_key_value_heads",
+            "lm_config.kv_channels",
+            "lm_config.num_hidden_layers",
+            "lm_config.vocab_size",
+            "lm_config.bos_token_id",
+            "lm_config.eos_token_id",
+            "lm_config.rope_theta",
+            "lm_config.rms_norm_eps",
+            "lm_config.max_position_embeddings",
+            "lm_config.rope_scaling.original_max_position_embeddings",
+            "residual_lm_num_layers",
+            "scalar_quantization_latent_dim",
+            "scalar_quantization_scale",
+            "patch_size",
+            "feat_dim",
+            "max_length",
+        ] {
+            check(field, json!(0));
+        }
+        for prefix in ["encoder_config", "dit_config"] {
+            for field in [
+                "hidden_dim",
+                "ffn_dim",
+                "num_heads",
+                "num_layers",
+                "kv_channels",
+            ] {
+                check(&format!("{prefix}.{field}"), json!(0));
+            }
+        }
+        for field in [
+            "lm_config.use_mup",
+            "lm_config.no_rope",
+            "dit_config.dit_mean_mode",
+        ] {
+            check(field, json!(true));
+        }
+        check("residual_lm_no_rope", json!(false));
+        for field in [
+            "architecture",
+            "lm_config.rope_scaling.type",
+            "dit_config.cfm_config.solver",
+        ] {
+            check(field, json!("other"));
+        }
+    }
+
+    #[test]
+    fn parser_reports_longrope_factor_lengths_and_indices() {
+        for (name, value) in [("short_factor", 0.0), ("long_factor", 1.0e-45)] {
+            let mut bad = valid_config();
+            let factors = &mut bad["lm_config"]["rope_scaling"][name];
+            factors.as_array_mut().unwrap().pop();
+            let error = Config::parse(&bad.to_string()).unwrap_err();
+            assert!(error.contains(&format!(
+                "lm_config.rope_scaling.{name}.len must be 64, got 63"
+            )));
+            let factors = &mut bad["lm_config"]["rope_scaling"][name];
+            factors.as_array_mut().unwrap().push(json!(1.0));
+            factors[5] = json!(value);
+            let error = Config::parse(&bad.to_string()).unwrap_err();
+            assert!(error.contains(&format!("lm_config.rope_scaling.{name}[5]")));
+        }
     }
 }

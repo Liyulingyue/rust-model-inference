@@ -5,7 +5,7 @@ mod transformer;
 use self::config::Config;
 #[cfg(feature = "vulkan")]
 use self::transformer::device;
-use self::transformer::{Kv, Rope, Stack};
+use self::transformer::{AttentionMode, Kv, Rope, Stack};
 use crate::compute::linear::LinearExecutor;
 use crate::compute::ComputePolicy;
 use crate::core::{tensor::TensorSource, thread_pool::ComputePool};
@@ -61,8 +61,13 @@ impl<'a> Network<'a> {
                 config.vocab_size(),
                 false,
             )?,
-            base: Stack::load(source, "base_lm", config.base())?,
-            residual: Stack::load(source, "residual_lm", config.residual())?,
+            base: Stack::load(source, "base_lm", config.base(), AttentionMode::Causal)?,
+            residual: Stack::load(
+                source,
+                "residual_lm",
+                config.residual(),
+                AttentionMode::Causal,
+            )?,
             local: PatchEncoder::load(source, &config)?,
             dit: Dit::load(source, &config)?,
             fsq_in: dense("fsq_layer.in_proj", width, config.fsq_dim())?,
@@ -456,7 +461,12 @@ impl<'a> PatchEncoder<'a> {
                 "feat_encoder.special_token",
                 &[width as u64, 1, 1, 1],
             )?,
-            stack: Stack::load(source, "feat_encoder.encoder", config.encoder())?,
+            stack: Stack::load(
+                source,
+                "feat_encoder.encoder",
+                config.encoder(),
+                AttentionMode::Bidirectional,
+            )?,
             patch_size: config.patch_size(),
         })
     }
@@ -544,7 +554,12 @@ impl<'a> Dit<'a> {
             output: linear(source, &format!("{prefix}.out_proj"), width, feat, true)?,
             time: TimeMlp::load(source, &format!("{prefix}.time_mlp"), width)?,
             delta_time: TimeMlp::load(source, &format!("{prefix}.delta_time_mlp"), width)?,
-            stack: Stack::load(source, &format!("{prefix}.decoder"), config.dit())?,
+            stack: Stack::load(
+                source,
+                &format!("{prefix}.decoder"),
+                config.dit(),
+                AttentionMode::Bidirectional,
+            )?,
             time_freqs,
         })
     }
@@ -633,14 +648,28 @@ fn check_storage(source: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<
             "VoxCPM2 {format} requires general.file_type={file_type}"
         ));
     }
-    let expected = if dims.len() == 2 && (name.contains(".self_attn.") || name.contains(".mlp.")) {
-        projection
-    } else if format == "f32" {
-        GGMLType::F32
-    } else {
-        GGMLType::BF16
-    };
+    let expected = projection_storage(name, dims, projection);
     require_tensor_meta(source, name, dims, &[expected]).map(|_| ())
+}
+
+fn projection_storage(
+    name: &str,
+    dims: &[u64],
+    projection: crate::core::tensor::GGMLType,
+) -> crate::core::tensor::GGMLType {
+    use crate::core::tensor::GGMLType;
+    // GGUF stores the input dimension first. The converter keeps BF16 when
+    // the input row cannot hold an integral number of quantization blocks.
+    match dims {
+        [input, _]
+            if (name.contains(".self_attn.") || name.contains(".mlp."))
+                && input.is_multiple_of(projection.type_traits().0 as u64) =>
+        {
+            projection
+        }
+        _ if projection == GGMLType::F32 => GGMLType::F32,
+        _ => GGMLType::BF16,
+    }
 }
 
 fn linear<'a>(
