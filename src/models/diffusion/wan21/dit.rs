@@ -35,15 +35,29 @@ const ATTENTION_QUERIES_PER_WORKGROUP: usize = 48;
 const ATTENTION_TILE_TOKENS: usize =
     ATTENTION_WORKGROUPS.div_ceil(HEADS) * ATTENTION_QUERIES_PER_WORKGROUP;
 
-/// The token rows one projection call carries.
+/// The token rows one packed projection call carries.
 ///
-/// The F32 projections (the patch embedding and the head) pick their
-/// kernel by the rows the call carries: a call of thirty-two rows or
-/// fewer sums the input dimension in a tree, a bigger one sums it in
-/// order, and the two sums differ in their last bits. The tile is
-/// therefore part of the numbers the model produces, and changing it
-/// changes the video.
-const PROJECTION_ROWS: usize = 128;
+/// The device runs the packed projections faster in bigger batches: the
+/// bench measures a Q4_K projection of the Wan's shapes at 1.0 tera MACs
+/// per second with a hundred and twenty-eight rows per call and 1.6 with
+/// a thousand and twenty-eight, and the round trips per call shrink with
+/// it.
+///
+/// The packed kernels give the same numbers for any batch size (the bench
+/// compares them bit for bit), so this changes the time and not the
+/// video.
+const PACKED_PROJECTION_ROWS: usize = 1024;
+
+/// The token rows the F32 projection call carries.
+///
+/// The F32 projections pick their kernel by the rows the call carries: a
+/// call of thirty-two rows or fewer sums the input dimension in a tree, a
+/// bigger one sums it in order, and the two sums differ in their last
+/// bits. The tile is therefore part of the numbers the model produces,
+/// and changing it changes the video -- so the one F32 projection of the
+/// DiT (the patch embedding) keeps the batch its numbers were measured
+/// with.
+const F32_PROJECTION_ROWS: usize = 128;
 
 struct AttentionWeights<'a> {
     q: Linear<'a>,
@@ -156,13 +170,11 @@ impl<'a> Dit<'a> {
         let grid = grid(shape)?;
         let tokens = checked_len("Wan DiT grid", &grid)?;
         let mut bindings = vec![
-            &self.patch,
             &self.text[0],
             &self.text[1],
             &self.time[0],
             &self.time[1],
             &self.time_proj,
-            &self.head,
         ];
         for block in &self.blocks {
             for a in [&block.attn, &block.cross] {
@@ -176,7 +188,24 @@ impl<'a> Dit<'a> {
                 .into_iter()
                 .map(Linear::weight_only_binding)
                 .collect(),
-            PROJECTION_ROWS,
+            PACKED_PROJECTION_ROWS,
+            Arc::clone(pool),
+        )
+        .map_err(|e| e.to_string())?;
+        // Two projections keep the small batches: the patch embedding,
+        // because it is F32 and its numbers depend on the rows its call
+        // carries (see `F32_PROJECTION_ROWS`), and the head, because its
+        // output is so narrow (sixty-four columns) that a call of more
+        // than a hundred and twenty-eight rows would be big enough for
+        // the device -- and the device's sum and the host's are not the
+        // same number.
+        let mut small_executor = LinearExecutor::new(
+            policy,
+            vec![
+                Linear::weight_only_binding(&self.patch),
+                Linear::weight_only_binding(&self.head),
+            ],
+            F32_PROJECTION_ROWS,
             Arc::clone(pool),
         )
         .map_err(|e| e.to_string())?;
@@ -202,9 +231,17 @@ impl<'a> Dit<'a> {
         // Rebuilding the cache must use a fresh executor to preserve those sums.
         #[cfg(feature = "vulkan")]
         executor.enable_tiled_weight_only(tokens);
+        // The small executor needs the same switch: the head projection is a
+        // packed one, and the device runs a packed projection through the
+        // tiled kernel only after the switch is on. Without it the head
+        // takes the ordinary weight-only kernel and sums its row in a
+        // different order, which changes the video.
+        #[cfg(feature = "vulkan")]
+        small_executor.enable_tiled_weight_only(tokens);
         Ok(Run {
             dit: self,
             executor,
+            small_executor,
             attention: Attention::new(policy, tokens, Arc::clone(pool))?,
             keys_values,
             shape,
@@ -654,6 +691,7 @@ pub(crate) mod step_time {
 pub(super) struct Run<'m, 'a> {
     dit: &'m Dit<'a>,
     executor: LinearExecutor<'m, 'a>,
+    small_executor: LinearExecutor<'m, 'a>,
     attention: Attention,
     keys_values: [Vec<[Vec<f32>; 2]>; 2],
     shape: [usize; 4],
@@ -676,7 +714,7 @@ impl Run<'_, '_> {
         let mut patches = vec![0.; latent.len()];
         patch_indices(self.shape, |index, input, _| patches[input] = latent[index]);
         let ex = &mut self.executor;
-        let [patches] = project(ex, [&self.dit.patch], &patches)?;
+        let [patches] = project(&mut self.small_executor, [&self.dit.patch], &patches)?;
         // The integer model timestep can repeat while sigma keeps decreasing.
         let prefix = format!("dit_s{step}_t{timestep}");
         super::trace(&format!("{prefix}_patch"), &[self.tokens, DIM], &patches)?;
@@ -715,7 +753,7 @@ impl Run<'_, '_> {
                 }
             }
             let norm = modulated(&x, &shift_scale[..DIM], &shift_scale[DIM..])?;
-            let [output] = project(ex, [&self.dit.head], &norm)?;
+            let [output] = project(&mut self.small_executor, [&self.dit.head], &norm)?;
             flow.resize(latent.len(), 0.);
             patch_indices(self.shape, |idx, _, out| flow[idx] = output[out]);
             super::trace(&format!("{prefix}_{branch}_flow"), &self.shape, flow)?;
