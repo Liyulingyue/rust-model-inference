@@ -58,6 +58,25 @@ pub(crate) fn shared_expert_on_device() -> bool {
     matches!(std::env::var("RMI_QWEN4_VULKAN_SHARED").as_deref(), Ok("1"))
 }
 
+/// Whether the device scales the shared expert's term itself.
+///
+/// The device can reproduce the host's scale: the repository transcribes
+/// glibc's `expf` in `glibc_expf.glsl`, and the gate's dot follows the
+/// host's left-to-right order. The exponential needs a device with
+/// `shaderFloat64`, so a device without it keeps the scale on the host.
+///
+/// `RMI_QWEN4_VULKAN_SHARED_SCALE=device` asks for the device's scale;
+/// the default leaves the scale on the host.
+pub(crate) fn shared_scale_on_device() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("RMI_QWEN4_VULKAN_SHARED_SCALE").as_deref(),
+            Ok("device")
+        )
+    })
+}
+
 /// What a recorded submission is for.
 ///
 /// The chain records a submission before the layer that uses it runs, and
@@ -209,7 +228,7 @@ impl Qwen4DeviceChain {
             .map_err(|e| e.to_string())?;
 
         let moe_inputs = crate::vulkan::qwen4::moe_inputs(trunk)?;
-        let moe = MoeRuntime::new(
+        let mut moe = MoeRuntime::new(
             self.context,
             rows,
             config.n_embd,
@@ -220,6 +239,13 @@ impl Qwen4DeviceChain {
             &moe_inputs,
         )
         .map_err(|e| e.to_string())?;
+        // The device's scale needs a device with `shaderFloat64`: the
+        // exponential is glibc's `expf`, transcribed in double precision.
+        moe.set_shared_scale_on_device(
+            shared_expert_on_device()
+                && shared_scale_on_device()
+                && self.context.supports_shader_float64(),
+        );
 
         // The recurrent layers keep their state on the device: the state is
         // 85 MB a token, so moving it back and forth would cost more than
@@ -829,6 +855,17 @@ impl Qwen4DeviceChain {
         };
         moe.read_output(&mut output[..rows * moe.width()])
             .map_err(|e| e.to_string())
+    }
+
+    /// Whether the device scales the shared expert's term itself.
+    ///
+    /// The host then has nothing to add: the routed output it reads back
+    /// already carries the scaled shared term.
+    pub(crate) fn shared_scale_on_device(&self) -> bool {
+        self.moe
+            .as_ref()
+            .map(|moe| moe.shared_scale_on_device())
+            .unwrap_or(false)
     }
 
     /// The device's shared expert term, before the host scales it.

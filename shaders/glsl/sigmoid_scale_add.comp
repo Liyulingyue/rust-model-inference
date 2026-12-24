@@ -1,0 +1,40 @@
+#version 450
+
+// The shared expert's term, scaled by its gate and added to the routed
+// output. The gate is one value per token, so the scale is one value per
+// row: `target[row][i] += sigmoid(gate[row]) * addition[row][i]`.
+//
+// The scale is not computed here: the gate's kernel computes the sigmoid
+// with the host's exponential and puts it in the arena, one value per row.
+// The exponential is f64 and slow on this class of device, and this kernel
+// runs a workgroup per 64 elements of a row, so every lane of every
+// workgroup would otherwise pay for it.
+//
+// `precise` keeps the compiler from contracting the multiply and the add:
+// the host rounds the product, then the sum, one rounding each.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint target_word;
+    uint addition_word;
+    uint scale_word;
+    uint count;
+    uint rows;
+    uint row_stride;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.z;
+    if (row >= pc.rows) return;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint index = group * 64u + gl_LocalInvocationID.x;
+    if (index >= pc.count) return;
+    uint offset = index + row * pc.row_stride;
+    float target = uintBitsToFloat(arena.data[pc.target_word + offset]);
+    float addition = uintBitsToFloat(arena.data[pc.addition_word + offset]);
+    float scale = uintBitsToFloat(arena.data[pc.scale_word + row]);
+    precise float scaled = scale * addition;
+    arena.data[pc.target_word + offset] = floatBitsToUint(target + scaled);
+}

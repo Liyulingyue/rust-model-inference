@@ -474,14 +474,24 @@ fn device_chain_shared_expert(
     pool: &ComputePool,
 ) -> Result<(), String> {
     let n_embd = expert_input.len() / rows.max(1);
-    // The device's shared expert computed the two projections; the term
-    // comes back for the host to scale. The host's scale is the one the
-    // CPU path uses, so the two paths agree bit for bit.
+    // The device's shared expert computed the term. With the scale on the
+    // device the routed output it wrote already carries the scaled shared
+    // term, and the host has nothing to add. With the scale on the host
+    // the term comes back, and the host scales it with the same sigmoid
+    // the CPU path uses, so the two paths agree bit for bit.
     let device_term = if crate::vulkan::qwen4_chain::shared_expert_on_device() {
-        Some(device_chain_read_shared_term(scratch, rows)?)
+        if device_chain_shared_scale_on_device(scratch) {
+            None
+        } else {
+            Some(device_chain_read_shared_term(scratch, rows)?)
+        }
     } else {
         None
     };
+    if device_term.is_none() && crate::vulkan::qwen4_chain::shared_expert_on_device() {
+        // The device scaled the term itself.
+        return Ok(());
+    }
     for token in 0..rows {
         let row = &expert_input[token * n_embd..(token + 1) * n_embd];
         let target = &mut scratch.buf[token * n_embd..(token + 1) * n_embd];
@@ -520,6 +530,17 @@ fn device_chain_shared_expert(
         }
     }
     Ok(())
+}
+
+/// Whether the device scales the shared expert's term itself.
+#[cfg(feature = "vulkan")]
+fn device_chain_shared_scale_on_device(scratch: &Qwen35Scratchpad) -> bool {
+    scratch
+        .qwen4
+        .as_ref()
+        .and_then(|q| q.vulkan_chain.as_ref())
+        .map(|chain| chain.shared_scale_on_device())
+        .unwrap_or(false)
 }
 
 /// Read the device's shared expert term back, for the host to scale.

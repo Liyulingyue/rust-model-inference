@@ -589,9 +589,14 @@ impl VulkanContext {
                 match Self::create_candidate_resources(&instance, &candidate) {
                     Ok(resources) => {
                         eprintln!(
-                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {})",
+                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {}, shader f64: {})",
                             candidate.name,
                             if candidate.integer_dot_product {
+                                "supported"
+                            } else {
+                                "unavailable"
+                            },
+                            if candidate.shader_float64 {
                                 "supported"
                             } else {
                                 "unavailable"
