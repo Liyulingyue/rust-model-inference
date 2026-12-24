@@ -657,5 +657,284 @@
       }
     }
   },
+  "gpu_efficiency": {
+    "date": "2026-12-23",
+    "why": "The strict Vulkan backend was slower than the CPU one: the convolution check the strict policy turns on costs about as much as the convolution it verifies, and the Wan2.1 decoder has 230 convolutions. The check now runs once per distinct convolution, samples a bounded number of elements, and the CPU kernel sums short rows inline. The decoded pixels are bit for bit the same in every backend.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 96,
+      "height": 64,
+      "frames": 9,
+      "fps": 16,
+      "steps": [4, 12],
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8
+    },
+    "shader_sha256": "8268d16de544c2d3c3d8b51dbd050b4a300b3d02482633f29765762a6ecf171c",
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "timing": "CLI wall seconds including startup, loading, generation and encoding. The two builds alternate within each round so the machine load hits both equally; the four-step series is three rounds, the twelve-step series two rounds. The machine was shared with another job, so the wall seconds are an upper bound.",
+    "changes": [
+      "The convolution check runs once per distinct convolution: a shape the CPU kernel agreed with is trusted from then on, one the device got wrong is refused from then on. The identity is the input shape, the weight shape, the output shape, the groups, the stride, the padding and the dilation.",
+      "The check samples at most 4 096 elements of an output; an output that fits in that is still checked exhaustively. The count was 65 536.",
+      "The CPU convolution kernel sums a row of up to seven taps inline instead of calling `dot_f32`; a row shorter than the vector width is a sequential sum in every implementation `dot_f32` can pick, so the bits are the same."
+    ],
+    "conv_checks": {
+      "before": 230,
+      "after": 50,
+      "note": "Counted with RMI_GPU_VERIFY_TRACE=1 over one four-step run in the strict Vulkan backend."
+    },
+    "conv_check_samples": {
+      "before": 65536,
+      "after": 4096
+    },
+    "measurements": {
+      "steps_4": {
+        "before": {
+          "cpu": {
+            "seconds": [77.08, 76.96, 78.57],
+            "median_s": 77.08,
+            "mp4_sha256_prefix": "3f3933d038568d6c"
+          },
+          "auto": {
+            "seconds": [7.79, 8.17, 7.78],
+            "median_s": 7.79,
+            "mp4_sha256_prefix": "5cfd46fe5663798b"
+          },
+          "vulkan": {
+            "seconds": [85.95, 87.00, 78.26],
+            "median_s": 85.95,
+            "mp4_sha256_prefix": "cb8134e4f8ec7170"
+          }
+        },
+        "after": {
+          "cpu": {
+            "seconds": [65.69, 66.98, 66.41],
+            "median_s": 66.41,
+            "mp4_sha256_prefix": "3f3933d038568d6c"
+          },
+          "auto": {
+            "seconds": [7.81, 8.02, 7.77],
+            "median_s": 7.81,
+            "mp4_sha256_prefix": "5cfd46fe5663798b"
+          },
+          "vulkan": {
+            "seconds": [16.42, 8.66, 8.75],
+            "median_s": 8.75,
+            "mp4_sha256_prefix": "cb8134e4f8ec7170"
+          }
+        }
+      },
+      "steps_12": {
+        "before": {
+          "cpu": {
+            "seconds": [97.43, 99.40],
+            "median_s": 98.415,
+            "mp4_sha256_prefix": "36c97e2fcd78d169"
+          },
+          "auto": {
+            "seconds": [16.80, 18.08],
+            "median_s": 17.44,
+            "mp4_sha256_prefix": "86232876470b6b6b"
+          },
+          "vulkan": {
+            "seconds": [86.00, 96.63],
+            "median_s": 91.315,
+            "mp4_sha256_prefix": "076c65aa7bae4bee"
+          }
+        },
+        "after": {
+          "cpu": {
+            "seconds": [87.10, 86.46],
+            "median_s": 86.78,
+            "mp4_sha256_prefix": "36c97e2fcd78d169"
+          },
+          "auto": {
+            "seconds": [15.79, 17.75],
+            "median_s": 16.77,
+            "mp4_sha256_prefix": "86232876470b6b6b"
+          },
+          "vulkan": {
+            "seconds": [23.98, 18.31],
+            "median_s": 21.145,
+            "mp4_sha256_prefix": "076c65aa7bae4bee"
+          }
+        }
+      }
+    },
+    "stages": {
+      "note": "Instrumented build, CPU backend, four steps: the VAE decoder took 64.4 s, of which the generic CPU convolution kernel took 41.4 s; the attention is three calls of 96 tokens and takes no measurable time.",
+      "cpu_vae_s": 64.37,
+      "cpu_generic_convolution_s": 41.42,
+      "cpu_dit_s": 9.82,
+      "cpu_text_encode_s": 0.87,
+      "auto_vae_s": 0.96,
+      "vulkan_vae_s": 1.64
+    },
+    "notes": [
+      "The decoded pixels are bit for bit the same in every backend before and after: the MP4 SHA-256 is unchanged in all six pairs.",
+      "The check no longer runs on every call, so the promise narrows from `a wrong result cannot reach the rollout` to `every distinct convolution is verified once`. A device that is wrong for some inputs of a shape could get through; the auto backend, which trusts the device outright, is unaffected.",
+      "The first round of the strict Vulkan backend was 16.42 s and the two after it 8.66 s and 8.75 s; the first run of a build pays for reading the weights, so the median of the three is the one to read.",
+      "The wall seconds before the change are the ones the `measurements_nvidia` section recorded for the same fixture, and they agree with the fresh `before` runs to within the machine load."
+    ]
+  },
+  "default_canvas": {
+    "date": "2026-12-23",
+    "why": "Every Wan number in this record is on the 96x64 nine-frame canvas. The default options of the model are 832x480, 81 frames and 50 steps, so that canvas had no end-to-end evidence at all.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 832,
+      "height": 480,
+      "frames": [9, 21, 81],
+      "fps": 16,
+      "steps": 1,
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8
+    },
+    "timing": "CLI wall seconds including startup, loading, generation and encoding. The stage split comes from an instrumented build that prints the text encoder, the DiT and the VAE separately. One step means one sampler step, which runs the conditional and the unconditional branch as two forwards.",
+    "runs": [
+      {"canvas": "832x480, 9 frames", "latent_frames": 3, "tokens": 4680, "backend": "auto", "threads": 8, "text_encode_s": 9.41, "dit_s": 68.56, "vae_s": 54.01, "wall_s": 132.84, "peak_rss_gib": 12.73},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "auto", "threads": 8, "text_encode_s": 1.92, "dit_s": 146.31, "vae_s": 120.07, "wall_s": 269.31, "peak_rss_gib": 12.81},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "auto", "threads": 16, "text_encode_s": 1.66, "dit_s": 142.99, "vae_s": 119.68, "wall_s": 265.28, "peak_rss_gib": 12.81},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "auto", "threads": 20, "text_encode_s": 1.73, "dit_s": 142.97, "vae_s": 122.38, "wall_s": 268.06, "peak_rss_gib": 12.81},
+      {"canvas": "832x480, 21 frames", "latent_frames": 7, "tokens": 10920, "backend": "vulkan", "threads": 8, "text_encode_s": 1.73, "dit_s": 150.47, "vae_s": 121.21, "wall_s": 274.86, "peak_rss_gib": 12.8},
+      {"canvas": "832x480, 81 frames", "latent_frames": 21, "tokens": 32760, "backend": "auto", "threads": 8, "text_encode_s": 1.84, "dit_s": 755.83, "vae_s": 464.34, "wall_s": 1223.46, "peak_rss_gib": 13.09}
+    ],
+    "default_50_steps": {
+      "wall_s": 38141,
+      "wall_hms": "10:35:41",
+      "peak_rss_gib": 13.09,
+      "started": "2026-12-23 15:32:10",
+      "finished": "2026-12-24 02:07:51",
+      "mp4_sha256_prefix": "b786ebd188a7acecc",
+      "frames": 81,
+      "duration_s": 5.06,
+      "sampled_frames": [1, 11, 21, 31, 41, 51, 61, 71, 81],
+      "sampled_frame_luma_mean": [120.51, 122.88, 122.76, 121.58, 120.45, 121.44, 122.59, 122.94, 120.58],
+      "sampled_frame_luma_stddev": [45.65, 48.45, 49.30, 47.54, 47.08, 46.35, 46.96, 47.72, 45.02],
+      "sampled_frame_mean_abs_difference": [null, 11.004, 12.556, 14.241, 12.466, 12.773, 11.529, 9.958, 12.275]
+    },
+    "extrapolation": {
+      "default_50_steps_wall_s": 38255.84,
+      "default_50_steps_wall_h": 10.63,
+      "how": "fifty DiT steps at the measured 755.83 s plus the measured 464.34 s VAE decode; the DiT number already covers both the conditional and the unconditional forward",
+      "measured_default_50_steps_wall_s": 38141,
+      "extrapolation_error": 0.0022,
+      "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
+    },
+    "notes": [
+      "The default canvas runs: the peak resident set is 13.1 GiB, the device attention is tiled, and nothing runs out of memory.",
+      "The thread count does not matter: 8, 16 and 20 threads differ by under two percent, because the projections and the attention are on the device.",
+      "The strict Vulkan backend is two percent slower than the auto backend at this canvas.",
+      "The largest lever left is the sampler: the conditional and the unconditional branch are two separate forwards, so batching them into one would nearly halve the time.",
+      "The default canvas has no checkpoint-by-checkpoint comparison against the same-weight reference yet.",
+      "The full fifty-step run finished: 10:35:41 of wall clock, a peak resident set of 13.1 GiB, and a 832x480 sixteen-fps video of 81 frames that decodes without an error. The extrapolation above predicted it to within 0.22 percent.",
+      "The nine sampled frames of that video have a luma mean of 120.5 to 122.9 and a luma standard deviation of 45.0 to 49.3, so the frames carry content rather than a flat field, and the mean absolute difference between neighbouring sampled frames is 10.0 to 14.3, so the motion is continuous."
+    ]
+  },
+  "default_canvas_validation": {
+    "date": "2026-12-24",
+    "why": "Every Wan number in this record is on the 96x64 nine-frame canvas. The default options -- 832x480, 81 frames -- had no checkpoint-by-checkpoint evidence at all, and the CPU reference cannot reach that canvas because the attention is quadratic there.",
+    "host": {
+      "cpu": "NVIDIA machine (aarch64, 20 cores)",
+      "gpu": "NVIDIA machine (Vulkan 1.4.313, and CUDA 13.0 for the reference)",
+      "ram_gib": 121,
+      "os": "Linux aarch64"
+    },
+    "fixture": {
+      "prompt": "A red kite in the wind.",
+      "negative_prompt": "blur",
+      "width": 832,
+      "height": 480,
+      "frames": 81,
+      "fps": 16,
+      "steps": 4,
+      "seed": 42,
+      "guidance": 5,
+      "shift": 5,
+      "solver": "unipc",
+      "format": "Q4_K",
+      "threads": 8,
+      "note": "Four steps, not fifty: the canvas and the frame count are what this entry is about, and the fifty-step run is recorded under `default_canvas`."
+    },
+    "gguf_sha256": "a69966aa4ba93db2576e6a877c4b58fe8de6a1e9452d4e9f6ef125843c43f539",
+    "reference": "Official Wan PyTorch with the same Q4_K GGUF decoded independently. The text stage runs on the CPU (as in the recorded reports), the denoiser and the decoder on the GPU through `reference.py --device cuda`, and both devices draw the noise on the CPU with the same seed, so the two runs start from the same latent.",
+    "timing": "The reference drew the four denoising steps in about eight minutes and the 81-frame decode in about eight; the candidate took 4287.22 s with a peak resident set of 13.2 GiB.",
+    "checks": {
+      "count": 45,
+      "passed": 45,
+      "noise": "exact",
+      "patch": {
+        "relative_rmse": 0.0,
+        "cosine": 0.9999999999999999
+      },
+      "text_positive": {
+        "relative_rmse": 3.690037841879021e-06,
+        "cosine": 0.9999999999931846,
+        "note": "The same number the 96x64 canvas recorded, so the text path is the same one."
+      },
+      "block0": {
+        "relative_rmse": 8.19875833627596e-06,
+        "cosine": 0.9999999999690433
+      },
+      "flow_3": {
+        "relative_rmse": 0.000545946315232283,
+        "cosine": 0.9999998727325319
+      },
+      "latent_3": {
+        "relative_rmse": 0.000726658531115486,
+        "cosine": 0.9999998037753303
+      },
+      "decoded": {
+        "relative_rmse": 0.0008484602711143907,
+        "cosine": 0.9999997416812086,
+        "normalized_rmse": 0.00018489275340558592
+      },
+      "decoded_mp4": {
+        "relative_rmse": 0.008196738299198127,
+        "cosine": 0.9999664386283029,
+        "normalized_rmse": 0.005418020692894404
+      }
+    },
+    "thresholds": {
+      "relative_rmse": 0.003,
+      "cosine": 0.9999
+    },
+    "different_weights_comparison": {
+      "note": "A first run compared the candidate against the official BF16 checkpoint instead of the same GGUF. The text context already differed by 15.5 percent there, which is the quantization gap and not a defect: the noise, the patch projection, the sigmas and the timesteps were bit for bit the same.",
+      "text_positive_relative_rmse": 0.15526287717146459,
+      "latent_3_relative_rmse": 0.1575038523007539,
+      "decoded_mp4_relative_rmse": 0.07380668174744866,
+      "decoded_mp4_cosine": 0.9972734013093041,
+      "picture": "The two videos show the same kite in the same sky at the same place, with the same thin line running to the lower right; the outline differs a little."
+    },
+    "notes": [
+      "The candidate and the reference start from the same latent: the noise checkpoint is exact.",
+      "The first patch projection is exact as well, and the sigma and timestep tables are exact, so the shape, the weight layout and the sampler agree before anything else runs.",
+      "The reference needed the GPU to reach this canvas: the same official classes on the CPU would take weeks at 32 760 tokens, and `reference.py --device cuda` reaches it in minutes. The CPU path of that script is unchanged: re-running the 16x16 fixture reproduces all forty checkpoint files bit for bit.",
+      "The recorded reports stay on the CPU reference; this canvas is the one place the GPU reference is used, and it is the same Q4_K GGUF on both sides."
+    ]
+  },
   "validation_reference": "Official Wan PyTorch CPU with the same Q4_K GGUF decoded independently. The extra cli-baseline entry is the earlier Auto build."
 }

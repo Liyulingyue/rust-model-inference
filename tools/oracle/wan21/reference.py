@@ -1,4 +1,10 @@
-"""Wan2.1 CPU reference using the pinned Wan repository's own model classes."""
+"""Wan2.1 reference using the pinned Wan repository's own model classes.
+
+The default device is the CPU, which is what the recorded reports were
+measured with. `--device cuda` runs the same official model classes on
+the GPU; the noise is still generated on the CPU with the same seed, so
+the two devices start from the same latent.
+"""
 import argparse
 import gc
 import importlib.util
@@ -57,19 +63,28 @@ class Weights:
     def __init__(self, args):
         self.scratch = args.output.resolve()
         self.gguf = args.gguf
+        self.device = torch.device(args.device)
         if self.gguf:
             from tools.converter.utils.gguf import _read_gguf
             _, self.entries = _read_gguf(self.gguf)
 
+    def place(self, tensor):
+        """Move a tensor to the device the run uses.
+
+        The CPU path keeps the tensor where it is: the expanded weights are
+        file backed there, and the OS reclaims them when the mapping closes.
+        """
+        return tensor if self.device.type == "cpu" else tensor.to(self.device)
+
     def get(self, component, name, state, rows=None):
         if not self.gguf:
-            return (state[name] if rows is None else state[name][rows]).float()
+            return self.place((state[name] if rows is None else state[name][rows]).float())
         from tools.oracle.thx02.oracle import dequantize
         kind, dims, size, offset = self.entries[f"{component}.{name}"]
         shape = tuple(reversed(dims))
         if kind == 0:
             mapped = np.memmap(self.gguf, dtype="<f4", offset=offset, mode="c", shape=shape)
-            return torch.from_numpy(mapped if rows is None else mapped[rows])
+            return self.place(torch.from_numpy(mapped if rows is None else mapped[rows]))
         raw = np.memmap(self.gguf, dtype=np.uint8, offset=offset, shape=(size,), mode="r")
         if rows is not None:
             raw = raw.reshape(shape[0], -1)[rows].flatten()
@@ -89,7 +104,7 @@ class Weights:
             with tempfile.TemporaryFile(dir=self.scratch) as file:
                 values.tofile(file)
                 values = np.memmap(file, dtype="<f4", mode="c", shape=shape)
-        return torch.from_numpy(values)
+        return self.place(torch.from_numpy(values))
 
     def fill(self, component, model, state, prefix=""):
         model.load_state_dict({
@@ -101,7 +116,7 @@ class Weights:
 def text_stage(args, weights, trace):
     mod_dir = args.official / "wan/modules"
     tok = module("wan_cpu.tokenizers", mod_dir / "tokenizers.py")
-    with patch.object(torch.cuda, "current_device", return_value="cpu"):
+    with patch.object(torch.cuda, "current_device", return_value=args.device):
         t5 = module("wan_cpu.t5", mod_dir / "t5.py")
     tokenizer = tok.HuggingfaceTokenizer(str(args.model_dir / "google/umt5-xxl"),
                                          seq_len=512, clean="whitespace", local_files_only=True)
@@ -110,6 +125,7 @@ def text_stage(args, weights, trace):
     state = {} if weights.gguf else torch.load(
         args.model_dir / "models_t5_umt5-xxl-enc-bf16.pth", map_location="cpu", mmap=True,
         weights_only=True)
+    encoder.to_empty(device=weights.device)
     ids, masks = tokenizer([args.prompt, args.negative], return_mask=True, add_special_tokens=True)
     branches = ["positive", "negative"]
     # Padding keys are masked in each encoder layer and padding queries are discarded.
@@ -148,7 +164,7 @@ def dit_stage(args, weights, trace):
         sched = module("wan_cpu.unipc", args.official / "wan/utils/fm_solvers_unipc.py")
         solver = sched.FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=1,
                                                    use_dynamic_shifting=False)
-        solver.set_timesteps(args.steps, device="cpu", shift=args.shift)
+        solver.set_timesteps(args.steps, device=args.device, shift=args.shift)
     else:
         sched = module("wan_cpu.dpm", args.official / "wan/utils/fm_solvers.py")
         solver = sched.FlowDPMSolverMultistepScheduler(num_train_timesteps=1000, shift=1,
@@ -162,19 +178,24 @@ def dit_stage(args, weights, trace):
     trace.write("sigmas", solver.sigmas)
     with torch.device("meta"):
         model = mod.WanModel(dim=1536, ffn_dim=8960, num_heads=12, num_layers=30).eval()
+    model.to_empty(device=weights.device)
     state = {} if weights.gguf else load_file(args.model_dir / "diffusion_pytorch_model.safetensors")
     weights.fill("dit", model, state)
     del state
-    model.freqs = torch.cat([mod.rope_params(1024, dim) for dim in (44, 42, 42)], dim=1)
+    model.freqs = weights.place(
+        torch.cat([mod.rope_params(1024, dim) for dim in (44, 42, 42)], dim=1))
     shape = (16, (args.frames - 1) // 4 + 1, args.height // 8, args.width // 8)
     if args.noise:
         x = torch.from_numpy(np.fromfile(args.noise, dtype="<f4").reshape(shape))
     else:
+        # The noise is generated on the CPU with the same seed on every
+        # device, so the CPU and the GPU runs start from the same latent.
         x = torch.randn(shape, generator=torch.Generator().manual_seed(args.seed))
+    x = weights.place(x)
     trace.write("noise", x)
-    contexts = [torch.from_numpy(np.fromfile(trace.directory / f"wan21.text.{branch}.f32",
-                                             dtype="<f4").reshape(512, 4096))
-                for branch in ("positive", "negative")]
+    contexts = [weights.place(torch.from_numpy(
+        np.fromfile(trace.directory / f"wan21.text.{branch}.f32", dtype="<f4").reshape(512, 4096)))
+        for branch in ("positive", "negative")]
     for step, t in enumerate(solver.timesteps):
         prefix = f"dit_s{step}_t{int(t)}"
         flows = []
@@ -213,16 +234,16 @@ def vae_stage(args, weights, trace):
             weights.fill("vae", net, {})
             return net
         with patch.object(mod, "_video_vae", decoder_from_gguf):
-            vae = mod.WanVAE(device="cpu")
+            vae = mod.WanVAE(device=args.device)
     else:
-        vae = mod.WanVAE(vae_pth=args.model_dir / "Wan2.1_VAE.pth", device="cpu")
+        vae = mod.WanVAE(vae_pth=args.model_dir / "Wan2.1_VAE.pth", device=args.device)
     vae.model.float()
     shape = (16, (args.frames - 1) // 4 + 1, args.height // 8, args.width // 8)
     latent = np.fromfile(trace.directory / f"wan21.latent.{args.steps-1}.f32",
                          dtype="<f4").reshape(shape)
-    decoded, = vae.decode([torch.from_numpy(latent)])
+    decoded, = vae.decode([weights.place(torch.from_numpy(latent))])
     trace.write("decoded", decoded)
-    rgb = ((decoded.permute(1, 2, 3, 0) + 1) * 127.5).to(torch.uint8).contiguous().numpy()
+    rgb = ((decoded.permute(1, 2, 3, 0) + 1) * 127.5).to(torch.uint8).cpu().contiguous().numpy()
     rgb.tofile(trace.directory / "reference.rgb")
     import imageio_ffmpeg
 
@@ -252,6 +273,8 @@ def arguments():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--solver", choices=["unipc", "dpm++"], default="unipc")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--device", default="cpu",
+                        help="cpu (the recorded reports) or cuda (the same classes on the GPU)")
     parser.add_argument("--stage", choices=["all", "text", "dit", "vae"], default="all")
     return parser.parse_args()
 
