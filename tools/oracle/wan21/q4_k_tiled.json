@@ -847,15 +847,39 @@
       "note": "Where one denoising step goes on the default canvas, measured with RMI_WAN_STEP_TIME=1 and RMI_GPU_LINEAR_PROFILE=1. One step, sixty blocks: the sampler runs the conditional and the unconditional branch as two forwards, so the block count is thirty layers times two.",
       "canvas": "832x480, 81 frames, four steps configured, one step measured",
       "blocks": 60,
-      "self_attention_s": 375.06,
-      "cross_attention_s": 18.64,
-      "projections_s": 335.00,
-      "host_side_s": 2.60,
-      "linear_profile": {
-        "write_input_s": 2.92,
-        "record_and_submit_s": 75.97,
-        "read_back_s": 5.69,
-        "note": "The profile covers the single projection path; the projections that go three at a time are not in it. What is left of the 335.00 s is the device side of that path, so the projections are device time, not synchronisation."
+      "before": {
+        "self_attention_s": 375.06,
+        "cross_attention_s": 18.64,
+        "projections_s": 335.00,
+        "host_side_s": 2.60,
+        "linear_profile": {
+          "write_input_s": 2.92,
+          "record_and_submit_s": 75.97,
+          "read_back_s": 5.69,
+          "note": "The profile covers the single projection path; the projections that go three at a time are not in it. What is left of the 335.00 s is the device side of that path, so the projections are device time, not synchronisation."
+        }
+      },
+      "after": {
+        "self_attention_s": 144.74,
+        "cross_attention_s": 8.46,
+        "projections_s": 189.72,
+        "host_side_s": 2.60,
+        "step_total_s": 345.52,
+        "before_step_total_s": 728.02,
+        "wall_s": 848.53,
+        "before_wall_s": 1218.13,
+        "mp4_sha256_prefix": "35a27e528802f9a6",
+        "note": "The attention tile now carries 1056 query tokens per submission (264 workgroups, enough to fill the device) instead of 128 (36 workgroups), and the feed-forward GELU runs over the pool's threads. Measured on the default canvas, one step, 81 frames. The before numbers are the same run with the previous build; the two files have the same SHA-256, so the video is the same file."
+      },
+      "medium_canvas": {
+        "note": "The measured pair: 832x480, 21 frames, one step, three alternating rounds, median of each. The file hash of every run is the same.",
+        "wall_s_before": 268.11,
+        "wall_s_after": 208.23,
+        "self_attention_s_before": 36.74,
+        "self_attention_s_after": 14.61,
+        "projections_s_before": 95.66,
+        "projections_s_after": 55.37,
+        "mp4_sha256_prefix": "da3f9fe54d7100c1"
       }
     },
     "vs_pytorch_cuda": {

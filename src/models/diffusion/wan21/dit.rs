@@ -16,6 +16,33 @@ const TEXT_DIM: usize = 4096;
 const PATCH: usize = 64;
 const EPS: f32 = 1e-6;
 
+/// The query tokens one attention submission carries.
+///
+/// The online attention kernel's workgroup holds forty-eight queries, so
+/// the tile decides how many workgroups a submission has: a tile of a
+/// hundred and twenty-eight queries is thirty-six workgroups, which the
+/// device runs on thirty-six of its multiprocessors while the rest wait,
+/// and the attention takes two and a half times longer than it does with a
+/// tile that fills the device.
+///
+/// Two hundred and fifty-six workgroups fill it: the kernel needs a block
+/// of forty-eight queries per head, and the device runs two blocks per
+/// multiprocessor.
+const ATTENTION_WORKGROUPS: usize = 256;
+const ATTENTION_QUERIES_PER_WORKGROUP: usize = 48;
+const ATTENTION_TILE_TOKENS: usize =
+    ATTENTION_WORKGROUPS.div_ceil(HEADS) * ATTENTION_QUERIES_PER_WORKGROUP;
+
+/// The token rows one projection call carries.
+///
+/// The F32 projections (the patch embedding and the head) pick their
+/// kernel by the rows the call carries: a call of thirty-two rows or
+/// fewer sums the input dimension in a tree, a bigger one sums it in
+/// order, and the two sums differ in their last bits. The tile is
+/// therefore part of the numbers the model produces, and changing it
+/// changes the video.
+const PROJECTION_ROWS: usize = 128;
+
 struct AttentionWeights<'a> {
     q: Linear<'a>,
     k: Linear<'a>,
@@ -147,7 +174,7 @@ impl<'a> Dit<'a> {
                 .into_iter()
                 .map(Linear::weight_only_binding)
                 .collect(),
-            128,
+            PROJECTION_ROWS,
             Arc::clone(pool),
         )
         .map_err(|e| e.to_string())?;
@@ -181,6 +208,7 @@ impl<'a> Dit<'a> {
             shape,
             rotation: Rotation::new(grid),
             tokens,
+            pool: Arc::clone(pool),
         })
     }
 }
@@ -313,7 +341,10 @@ impl Attention {
         let device = match policy.context().map_err(|e| e.to_string())? {
             Some(ctx) => match crate::vulkan::ops::AttentionRuntime::new(
                 ctx,
-                (_tokens.min(128) * DIM, _tokens.max(TEXT_ROWS) * DIM),
+                (
+                    _tokens.min(ATTENTION_TILE_TOKENS) * DIM,
+                    _tokens.max(TEXT_ROWS) * DIM,
+                ),
             ) {
                 Ok(dev) => Some(dev),
                 Err(e) if policy == ComputePolicy::Vulkan => return Err(e.to_string()),
@@ -434,6 +465,38 @@ fn modulated(x: &[f32], shift: &[f32], scale: &[f32]) -> Result<Vec<f32>, String
     Ok(norm)
 }
 
+/// The GELU of the feed-forward layer, over the pool's threads.
+///
+/// The activation is element-wise, so the threads split the values and
+/// every element keeps the number the single-threaded kernel gives it: the
+/// same tanh, the same order, the same bits. On the default canvas the
+/// feed-forward layer's intermediate is five billion elements, and one
+/// thread spends longer on them than the device spends on the whole
+/// projection.
+fn gelu_inplace_parallel(pool: &ComputePool, values: &mut [f32]) {
+    let workers = pool.n_threads();
+    if workers <= 1 || values.len() < 1 << 16 {
+        gelu_inplace(values);
+        return;
+    }
+    let chunk = values.len().div_ceil(workers);
+    let base = values.as_mut_ptr();
+    let len = values.len();
+    pool.compute(|worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(len);
+        if start < end {
+            // SAFETY: the workers write to disjoint ranges of one slice, so
+            // no two of them touch the same element.
+            let part = unsafe { std::slice::from_raw_parts_mut(base.add(start), end - start) };
+            gelu_inplace(part);
+        }
+    });
+}
+
 fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
     for (row, y) in x.chunks_exact_mut(DIM).zip(update.chunks_exact(DIM)) {
         for c in 0..DIM {
@@ -443,6 +506,7 @@ fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
 }
 
 impl<'a> Block<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         ex: &mut LinearExecutor<'_, 'a>,
@@ -451,6 +515,7 @@ impl<'a> Block<'a> {
         kv: &[Vec<f32>; 2],
         time: &[f32],
         x: &mut [f32],
+        pool: &ComputePool,
     ) -> Result<(), String> {
         let e: Vec<_> = self
             .modulation
@@ -524,7 +589,7 @@ impl<'a> Block<'a> {
             let norm = modulated(tile, part(3), part(4))?;
             let started = step_time::enabled().then(std::time::Instant::now);
             let [mut h] = project(ex, [&self.up], &norm)?;
-            gelu_inplace(&mut h);
+            gelu_inplace_parallel(pool, &mut h);
             let [update] = project(ex, [&self.down], &h)?;
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
@@ -592,6 +657,7 @@ pub(super) struct Run<'m, 'a> {
     shape: [usize; 4],
     rotation: Rotation,
     tokens: usize,
+    pool: Arc<ComputePool>,
 }
 
 impl Run<'_, '_> {
@@ -636,6 +702,7 @@ impl Run<'_, '_> {
                     &self.keys_values[b][i],
                     &time,
                     &mut x,
+                    &self.pool,
                 )?;
                 if i == 0 || i == 29 {
                     super::trace(
