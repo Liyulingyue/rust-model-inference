@@ -37,7 +37,7 @@ target/release-fast/rust-model-inference --model "$MODEL" \
 
 `--compute cpu` 使用原生 Rust SIMD 和线程池。`auto` 在有设备时混合执行，也可回退 CPU。`vulkan` 要求可用的物理设备，并要求 DiT 注意力和线性投影走设备。
 
-严格 Vulkan 模式下，CLI 和 HTTP 服务在加载模型时会打印一次 `backend=partial arch=wan21`。umT5 相对位置偏置注意力、RoPE、归一化、采样器和张量布局在 CPU 上执行。VAE 卷积和注意力由共享分发选择后端，严格模式还会在 CPU 上核对设备卷积：**每种形状只核对一次**（设备若卷积算错，每次都会错，核对一次就够；Wan 的 VAE 解码器有 230 次卷积，逐次核对会把设备的收益吃光），抽样规模也压到 4 096 个元素（装得下的输出仍然逐个穷举）。`RMI_COMPUTE_TRACE=1` 记录投影、DiT 注意力和 Vulkan 提交计数。
+严格 Vulkan 模式下，CLI 和 HTTP 服务在加载模型时会打印一次 `backend=partial arch=wan21`。umT5 相对位置偏置注意力、RoPE、归一化、采样器和张量布局在 CPU 上执行。VAE 卷积和注意力由共享分发选择后端，严格模式还会在 CPU 上核对设备卷积：**每种形状只核对一次**（设备若卷积算错，每次都会错，核对一次就够；Wan 的 VAE 解码器有 230 次卷积，逐次核对会把设备的收益吃光），抽样规模也压到 4 096 个元素（装得下的输出仍然逐个穷举）。`RMI_COMPUTE_TRACE=1` 记录投影、DiT 注意力和 Vulkan 提交计数。`RMI_WAN_STEP_TIME=1` 把去噪的每一步拆开：自注意力、交叉注意力、投影与主机侧各占多少（默认档上这两块各占一半，见 `docs/develop/TODO.md` TODO-144）。
 
 ## HTTP
 

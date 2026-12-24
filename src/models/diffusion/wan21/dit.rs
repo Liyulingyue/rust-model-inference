@@ -463,36 +463,124 @@ impl<'a> Block<'a> {
         {
             let norm = modulated(x, part(0), part(1))?;
             let a = &self.attn;
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [q, k, v] = project(ex, [&a.q, &a.k, &a.v], &norm)?;
             let mut q = rms_norm_rows(&q, rows, &a.norm_q, EPS)?;
             let mut k = rms_norm_rows(&k, rows, &a.norm_k, EPS)?;
             rot.apply(&mut q);
             rot.apply(&mut k);
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let attention = step_time::enabled().then(std::time::Instant::now);
             let result = attn.forward(&q, &k, &v)?;
+            if let Some(attention) = attention {
+                step_time::add(&step_time::SELF_ATTN, attention.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [update] = project(ex, [&a.o], &result)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             gated_add(x, &update, part(2));
+            if let Some(started) = started {
+                step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
+            }
         }
         {
             let norm =
                 layer_norm_rows(x, rows, Some(&self.norm_weight), Some(&self.norm_bias), EPS)?;
             let a = &self.cross;
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [q] = project(ex, [&a.q], &norm)?;
             let q = rms_norm_rows(&q, rows, &a.norm_q, EPS)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let attention = step_time::enabled().then(std::time::Instant::now);
             let result = attn.forward(&q, &kv[0], &kv[1])?;
+            if let Some(attention) = attention {
+                step_time::add(
+                    &step_time::CROSS_ATTN,
+                    attention.elapsed().as_nanos() as u64,
+                );
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [update] = project(ex, [&a.o], &result)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             for (xi, delta) in x.iter_mut().zip(update) {
                 *xi += delta;
+            }
+            if let Some(started) = started {
+                step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
         }
         // The feed-forward layer is token-local; bound its 8960-wide intermediate.
         for tile in x.chunks_mut(ex.max_rows() * DIM) {
             let norm = modulated(tile, part(3), part(4))?;
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [mut h] = project(ex, [&self.up], &norm)?;
             gelu_inplace(&mut h);
             let [update] = project(ex, [&self.down], &h)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             gated_add(tile, &update, part(5));
+            if let Some(started) = started {
+                step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
+            }
+        }
+        if step_time::enabled() {
+            step_time::BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+/// Where a DiT step goes, measured on request.
+///
+/// The device side of a step is one number in the wall clock, so the
+/// split is worth having: `RMI_WAN_STEP_TIME=1` prints the attention,
+/// the projections and the host side of every step.
+pub(crate) mod step_time {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static SELF_ATTN: AtomicU64 = AtomicU64::new(0);
+    pub static CROSS_ATTN: AtomicU64 = AtomicU64::new(0);
+    pub static PROJECT: AtomicU64 = AtomicU64::new(0);
+    pub static HOST_SIDE: AtomicU64 = AtomicU64::new(0);
+    pub static BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the split is asked for.
+    pub fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("RMI_WAN_STEP_TIME").is_some())
+    }
+
+    pub fn add(bucket: &AtomicU64, nanos: u64) {
+        bucket.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// Print the split of the steps that ran since the last call.
+    pub fn dump(step: usize) {
+        if !enabled() {
+            return;
+        }
+        let seconds = |bucket: &AtomicU64| bucket.swap(0, Ordering::Relaxed) as f64 / 1e9;
+        eprintln!(
+            "[WAN-STEP-TIME] step={step} blocks={} self_attention={:.2}s cross_attention={:.2}s \
+             projections={:.2}s host_side={:.2}s",
+            BLOCKS.swap(0, Ordering::Relaxed),
+            seconds(&SELF_ATTN),
+            seconds(&CROSS_ATTN),
+            seconds(&PROJECT),
+            seconds(&HOST_SIDE),
+        );
     }
 }
 

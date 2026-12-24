@@ -843,6 +843,21 @@
       "extrapolation_error": 0.0022,
       "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
     },
+    "step_split": {
+      "note": "Where one denoising step goes on the default canvas, measured with RMI_WAN_STEP_TIME=1 and RMI_GPU_LINEAR_PROFILE=1. One step, sixty blocks: the sampler runs the conditional and the unconditional branch as two forwards, so the block count is thirty layers times two.",
+      "canvas": "832x480, 81 frames, four steps configured, one step measured",
+      "blocks": 60,
+      "self_attention_s": 375.06,
+      "cross_attention_s": 18.64,
+      "projections_s": 335.00,
+      "host_side_s": 2.60,
+      "linear_profile": {
+        "write_input_s": 2.92,
+        "record_and_submit_s": 75.97,
+        "read_back_s": 5.69,
+        "note": "The profile covers the single projection path; the projections that go three at a time are not in it. What is left of the 335.00 s is the device side of that path, so the projections are device time, not synchronisation."
+      }
+    },
     "vs_pytorch_cuda": {
       "note": "Same machine, same GPU, the same Q4_K GGUF, the same canvas, the same noise file, the same four steps and the same guidance. The reference is the official Wan PyTorch on CUDA; the candidate is this repository on Vulkan. Both runs write the same trace (about 2.5 GB over four steps, a few seconds each), so the trace does not decide the ratio.",
       "steps_4": {
