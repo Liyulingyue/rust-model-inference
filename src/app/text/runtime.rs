@@ -23,7 +23,7 @@ use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
 use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
-    Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
+    Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, TextRuntime, TokenSink,
 };
 use crate::ops::sampling::sample_greedy_or_temperature;
 use crate::ops::sampling::{Lfm2MoeSampler, LlamaSampler};
@@ -373,9 +373,11 @@ pub(crate) fn build_text_runtime_with_media(
         Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
     } else if matches!(
         arch,
-        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "ace_music"
     ) {
         Box::new(HybridTextRuntime::new(options)?)
+    } else if arch == crate::models::edgeinstant::ARCH {
+        Box::new(crate::models::edgeinstant::Runtime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
@@ -428,8 +430,8 @@ impl TextRuntime for ComputeTextRuntime {
     fn context_length(&self) -> usize {
         self.inner.context_length()
     }
-    fn default_top_p(&self) -> Option<f64> {
-        self.inner.default_top_p()
+    fn ranked_sampling(&self) -> RankedSampling {
+        self.inner.ranked_sampling()
     }
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
         self.inner.validate_temperature(temperature)
@@ -1498,6 +1500,9 @@ impl HybridTextRuntime {
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
         let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
+        // The ACE-Music package's loop starts from a per-position table whose
+        // size is the cache's capacity.
+        model.set_capacity(options.capacity_for(model.trunk().config.n_ctx));
         if arch == "qwen4exp" && options.mtp_draft > 0 && !model.trunk().has_mtp_head() {
             return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
         }
@@ -2172,6 +2177,13 @@ mod tests {
             fn context_length(&self) -> usize {
                 4
             }
+            fn ranked_sampling(&self) -> RankedSampling {
+                RankedSampling {
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    seed: true,
+                }
+            }
             fn validate_request(&self, _: &[u32], _: &[Vec<u8>], _: usize) -> Result<(), String> {
                 Err("probe validation error".into())
             }
@@ -2193,6 +2205,8 @@ mod tests {
             inner: Box::new(Probe("qwen3", ComputePolicy::Cpu)),
             policy: ComputePolicy::Cpu,
         };
+        assert_eq!(runtime.ranked_sampling(), runtime.inner.ranked_sampling());
+        assert_eq!(runtime.ranked_sampling().top_k, Some(0));
         assert_eq!(
             runtime.validate_temperature(0.25).unwrap_err(),
             "probe temperature error"

@@ -6,7 +6,7 @@ use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
 use rust_model_inference::models::qwen3::embedding::print_embedding;
-use rust_model_inference::models::unlimited_svg;
+use rust_model_inference::models::{motubrain2, unlimited_svg};
 use rust_model_inference::open_model_source;
 use rust_model_inference::ops;
 use rust_model_inference::DreamXConfig;
@@ -19,6 +19,8 @@ MTP draft head: --mtp-draft N turns the Qwen3.5 decode into a speculative one: t
 Chat template: --jinja renders the GGUF's own `tokenizer.chat_template` (a Jinja2 program) with minijinja instead of the built-in per-architecture builder; --chat-template-file <path.jinja> overrides it and implies --jinja. --chat-template <name> still selects a built-in preset (chatml/llama3/gemma/lfm2/glm4/exaone/phi/none). Both are off by default, so token ids are unchanged unless you ask. tests/jinja_chat_template_ab.rs compares the two paths on real GGUFs: Qwen3 is asserted to match token for token, and LFM2.5 records a known divergence where the template is the correct one.\n\nLongCat Image Edit: --kind edit|turbo --model <transformer.gguf> --components <dir> --input <image.png> --instruction TEXT --out edited.png [--side 1024] [--steps N] [--guidance F32] [--seed N]; <dir> holds text_encoder/, vae/ and tokenizer/ safetensors, shared by both kinds; the two kinds use different Flux schedules so the step/guidance defaults differ (Edit 50/4.5, Turbo 8/1.0)\n\nQwen-Image-2.1 / Turbo: add --qwen-image-turbo for the Turbo checkpoint (fixed 8-step schedule, CFG 1); --model <qwen-image-2.1-Q8_0.gguf> --text-encoder <Qwen3-VL-8B.gguf> --vae <Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors> --prompt TEXT --out image.png [--width N --height N --steps N --cfg N --seed N] [--image reference.png --mmproj vision.gguf --reference another.png]\nAstronex-World: --astronex --model <Astronex-World-BF16.gguf> --mmproj <mmproj-Astronex-World.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps 8 --cfg-scale N --seed N] [--image first-frame.png] | T2V or first-frame I2V; causal 8-frame blocks, 20-frame KV window, 8-step Flow-UniPC; add --gpu with the Vulkan build; writing the video needs ffmpeg on PATH\n\nUnlimited-OCR-2: --model <official-safetensors-directory-or-native.gguf> --image first.png [--reference next.png ...] [--prompt TEXT] [--max-tokens N] [--max-context N] [--out result.txt --overwrite] | 1024px base, greedy OCR; --compute auto / --gpu hybrid offload; --compute vulkan requires a usable device and moves the linear projections only; CLI/HTTP OCR; see tools/oracle/unlimited_ocr/README.md\n\nMage-Flow: --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> --prompt TEXT --out image.png [--resolution N | --width N --height N] [--steps N --cfg N --seed N --noise fixed.f32] [--image reference.png --mmproj vision.gguf --reference another.png]\n\nSenseNova-U1.6-8B-MoT: --model <dir>/SenseNova-U1.6-8B-MoT-Q8_0.gguf --prompt TEXT --out image.png [--width N --height N (multiples of 32) --steps N --cfg F32 --seed N] | single unified GGUF (Qwen3-8B dual-branch trunk + two vision embedding towers + pixel-space ConvDecoder head, no VAE); the tokenizer files (vocab.json/merges.txt) are read from the directory holding --model; --compute auto / --gpu with the Vulkan build offloads the linear projections to the device (attention/conv/decoder stay on the host); text-to-image only (no --image/--reference, no think mode)\n\nRerank mode: --rerank --rerank-query <TEXT> [--rerank-doc <TEXT> ...] | [--rerank-documents <FILE>] [--rerank-instruction <TEXT>] [--rerank-max-tokens N] | cross-encoder scoring; backend picked by GGUF arch (jina-bert-v2 + cls.weight/cls.bias → bert forward, qwen3 + cls.output.weight + pooling_type=4 → qwen3 trunk + 2-class head); one sigmoid'd score per document in [0, 1]\n\nJEV mode: --jev --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | single-forward-pass decision scoring over candidate labels A/B/C/…\n\nJEV grouped: --jev --jev-multi [--jev-option <pos> --jev-option <neg> ...] (pairs) or --jev-block <label> --jev-option <a> [--jev-option <b> ...] (blocks)\n\nServer mode: --serve [--host 0.0.0.0] [--port 8080] --model <path> [--mmproj ...] [--tts] [--embedding] | Image generation (P-JiT, Z-Image, ERNIE-Image): --serve --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> serves POST /v1/images/generations; the model is recognized by its weights, and the prompt comes with the request\n\nCLM mode: --jev --clm-head <clm-heads.gguf> --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | cosine scoring via CLM projection heads on the chosen encoder (state = context, blank line, question; candidates verbatim\n\nGLiNER2 mode: --jev --gliner2-decide --model <gliner2-decide.gguf> --jev-context <text> [--gliner2-schema <json> | --jev-question <name> --jev-option <a> [--jev-option <b> ...]] | one DeBERTa-v3 pass scores every label of every task; --gliner2-schema takes a classify_text-shaped mapping: {intent: [a, b], aspects: {labels: [x], multi_label: true, cls_threshold: 0.4}}
 
 Sophon Thinker audio input uses --audio-mmproj <audio-projector.gguf>.\n\n
+ACE-Music-V1-Flash song mode: --song --model <ace.gguf> --caption TEXT [--lyrics TEXT] --out song.wav [--duration SECONDS] [--bpm N] [--keyscale S] [--timesignature S] [--language CODE] [--seed N] [--steps N] [--sampler euler|ab3|midpoint] [--no-streaming] [--song-drafter] [--threads N] | 48 kHz stereo music: the language model writes the plan and the music tokens, the diffusion transformer turns them into latents and the spectrogram decoder renders them; the song is rendered window by window (the upstream's streaming recipe) unless --no-streaming asks for one pass over the whole song; the decoder's convolutions run in the plane-wise form, so a song renders in seconds on the CPU; --song-drafter decodes the music stage with the package's DSpark draft (off by default: on the CPU the speculation is slower than the plain decoding); HTTP POST /v1/audio/song takes the same fields; see tools/oracle/ace_music/README.md
+
 PiVo-1.4M: --tts --model pivo-F32.gguf --prompt TEXT --out speech.wav [--voice Pi|Vo] [--speed 0.5..2] [--pronunciations JSON] | English, 16 kHz mono; bundled vocoder, no --mmproj; CPU/Auto; HTTP /v1/audio/speech; see tools/oracle/pivo/README.md
 
 Underdog-Woof: --tts --model woof-f32.gguf --prompt TEXT --out speech.wav [--voice juno|mira] [--seed U32] [--temperature 0.5] | English, 24 kHz mono; bundled decoder, no --mmproj; HTTP /v1/audio/speech accepts voice, seed, temperature, normalize and response_format wav|pcm
@@ -30,6 +32,7 @@ enum DispatchMode {
     DreamX,
     QwenDrive,
     Yue2,
+    Song,
     Tts,
     Laya,
     Timestral,
@@ -47,7 +50,9 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
         DispatchMode::QwenDrive
     } else if options.yue2 {
         DispatchMode::Yue2
-    } else if options.tts {
+    } else if options.song {
+        DispatchMode::Song
+    } else if options.tts && options.edgeinstant_voice.is_none() {
         DispatchMode::Tts
     } else if options.laya_request.is_some() {
         DispatchMode::Laya
@@ -180,7 +185,10 @@ fn main() {
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("MiniMax-H3 --model <first.gguf> (--prompt <text> [--image <first>] [--reference <last>] | --video-request <file.json|->) --out <video.mp4> [--steps N --video-frames N --width W --height H --seed N]");
+        println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
+        println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f16|f32] [--edgeinstant-voice <voice.gguf> --out answer.wav]. Add --tts to read the prompt. Use --duplex with --mmproj and --edgeinstant-voice for JSONL voice sessions.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
+        println!("Wan2.1 T2V: --model <wan21.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps N --cfg N --seed N --negative-prompt TEXT --video-solver unipc|dpm++ --video-shift N] [--compute cpu|auto|vulkan]. See docs/usage/wan21.md.");
         return;
     }
     // \n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nGLiNER2 boundary mode: --jev --gliner2-boundary --model <gliner2.5-boundary.gguf> --jev-context <text> --gliner2-schema <json> | span extraction; the schema is {\"entities\":[\"person\",\"location\"],\"entity_descriptions\":{...}} (the dict form {\"entities\":{\"person\":[...]}} is also accepted). Output is (start, end) word spans per field; --jev-output json for machine-readable.\n\nServer mode: --serve delegates to app::server::run_server which has its
@@ -204,6 +212,16 @@ fn main() {
         eprintln!("--transcript-mode requires --audio");
         std::process::exit(2);
     }
+    if options.world_action_request.is_some() || motubrain2::matches_directory(&options.model) {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        app::run_or_exit(app::world_action::run_cli(
+            &options,
+            app::resolve_thread_count(options.threads, available),
+        ));
+        return;
+    }
     let source = if options.model.is_file() {
         // A video model is selected by its GGUF architecture. Preserve split
         // loader errors before the generic Astronex flag validation runs.
@@ -215,6 +233,60 @@ fn main() {
     } else {
         None
     };
+    // The native audiovisual runtime owns these sampling flags even though
+    // it uses the common CLI validators before its model is constructed.
+    let ranked_sampling = if source.as_deref().map(app::arch_of).as_deref()
+        == Some(rust_model_inference::models::edgeinstant::ARCH)
+        && dispatch_mode(&options) == DispatchMode::Model
+        && !options.jev
+        && !options.tts
+        && !options.duplex
+    {
+        rust_model_inference::models::edgeinstant::RANKED_SAMPLING
+    } else {
+        rust_model_inference::ops::generation_runtime::RankedSampling::NONE
+    };
+    if options.edgeinstant_voice.is_some()
+        && source.as_deref().map(app::arch_of).as_deref()
+            != Some(rust_model_inference::models::edgeinstant::ARCH)
+    {
+        app::run_or_exit(Err(
+            "--edgeinstant-voice requires an EdgeInstant Thinker".into()
+        ));
+        return;
+    }
+    if source.as_deref().is_some_and(motubrain2::matches_source) {
+        app::run_or_exit(app::world_action::validate_flags(&options, false));
+        return;
+    }
+    if options.world_action_components.is_some() {
+        eprintln!(
+            "--world-action-components requires a Motubrain Base directory or motubrain2 GGUF"
+        );
+        std::process::exit(2);
+    }
+    if let Some(kind) = source
+        .as_deref()
+        .and_then(rust_model_inference::models::diffusion::video_generation::Kind::detect)
+    {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let threads = app::resolve_thread_count(options.threads, available);
+        app::init_rayon_global_pool(threads);
+        app::run_or_exit(app::video_generation::run_cli(
+            kind,
+            Arc::from(source.expect("text-to-video model was just detected")),
+            &options,
+            threads,
+        ));
+        return;
+    }
+    if options.video_solver.is_some() || options.video_shift.is_some() {
+        app::run_or_exit(Err(
+            "--video-solver and --video-shift require a supported text-to-video model".into(),
+        ));
+    }
     if rust_model_inference::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()
@@ -358,15 +430,6 @@ fn main() {
         if rust_model_inference::models::tessera::matches(source.as_ref()) {
             app::init_rayon_global_pool(n_threads);
             app::run_or_exit(app::run_tessera_cli(Arc::from(source), &options, n_threads));
-            return;
-        }
-        if rust_model_inference::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
-            app::init_rayon_global_pool(n_threads);
-            app::run_or_exit(app::video_generation::run_cli(
-                Arc::from(source),
-                &options,
-                n_threads,
-            ));
             return;
         }
     }
@@ -568,10 +631,12 @@ fn main() {
     // (z_image_cli_options, dreamx_cli_options, yue2_cli_options) that would
     // otherwise error out on missing --text-encoder / --dreamx / --yue2.
     if early_auk_arch.is_none() {
-        app::validate_cli_options(&options).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(2);
-        });
+        app::validate_cli_options_with_sampling(&options, ranked_sampling).unwrap_or_else(
+            |error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            },
+        );
     }
     let prefill_batch_size = options
         .effective_prefill_batch_size()
@@ -595,8 +660,16 @@ fn main() {
             std::process::exit(2);
         })
     };
+    let ace_music_options = if early_auk_arch.is_some() {
+        None
+    } else {
+        app::ace_music_cli_options(&options).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        })
+    };
     let z_image_options = if yue2_options.is_none() && early_auk_arch.is_none() {
-        app::z_image_cli_options(&options).unwrap_or_else(|error| {
+        app::z_image_cli_options_with_sampling(&options, ranked_sampling).unwrap_or_else(|error| {
             eprintln!("{error}");
             std::process::exit(2);
         })
@@ -658,6 +731,13 @@ fn main() {
         DispatchMode::Yue2 => {
             app::run_or_exit(app::run_yue2_cli(
                 yue2_options.expect("validated YuE2 options"),
+                n_threads,
+            ));
+            return;
+        }
+        DispatchMode::Song => {
+            app::run_or_exit(app::run_ace_music_cli(
+                ace_music_options.expect("validated ACE-Music options"),
                 n_threads,
             ));
             return;
@@ -1066,6 +1146,32 @@ fn main() {
         app::run_or_exit(Err(
             "speculative decoding requires a text-only prompt".into()
         ));
+        return;
+    }
+
+    if arch == rust_model_inference::models::edgeinstant::ARCH {
+        if options.embedding
+            || tts_mmproj.is_some()
+            || options.voice.is_some()
+            || options.chat_template.is_some()
+            || options.rerank
+            || (options.tts && options.edgeinstant_voice.is_none())
+            || options.dump_logits
+            || tts_model.is_some()
+            || options.effective_mtp_draft() > 0
+            || options.dspark_model.is_some()
+            || options.effective_ngram_draft() > 0
+        {
+            app::run_or_exit(Err(
+                "Unsupported EdgeInstant task or speculative decoding option".into(),
+            ));
+        } else {
+            app::run_or_exit(app::audio_chat::run_cli(
+                source.clone(),
+                &options,
+                n_threads,
+            ));
+        }
         return;
     }
 
@@ -1644,7 +1750,7 @@ fn main() {
         app::run_or_exit(validate_speculative_arch(arch, &options));
         if matches!(
             arch,
-            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "ace_music"
         ) {
             // `--mtp-draft` turns the decode into a speculative one: the
             // MTP draft head proposes tokens and the target verifies them.

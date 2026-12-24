@@ -33,6 +33,10 @@ void main() {
         gate += uintBitsToFloat(arena.data[pc.bias_word + index]);
         up += uintBitsToFloat(arena.data[pc.bias_word + pc.count + index]);
     }
+    if (pc.exp_mode == 3u) {
+        arena.data[dst] = floatBitsToUint((gate / (1.0 + exp(-gate))) * up);
+        return;
+    }
     float exponential = silu_exponential(0.0 - gate, pc.exp_mode, index, pc.count);
     precise float denominator = 1.0 + exponential;
     precise float activated = divide_finite_normal(gate, denominator);

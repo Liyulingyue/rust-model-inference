@@ -1874,13 +1874,19 @@ impl DenseVulkanSession {
         }
         let mut token = None;
         match output {
-            DenseOutput::None => commands.submit_and_wait()?,
+            DenseOutput::None => {
+                // The host reads what this submission writes.
+                commands.host_reads_arena();
+                commands.submit_and_wait()?
+            }
             DenseOutput::Logits => {
                 if self.f32_resident {
                     self.logits.resize(config.vocab, 0.0);
                     self.ops
                         .submit_read_f32(commands, self.layout.logits, &mut self.logits)?;
                 } else {
+                    // The host reads what this submission writes.
+                    commands.host_reads_arena();
                     commands.submit_and_wait()?;
                     self.logits
                         .copy_from_slice(self.ops.read_f32(self.layout.logits, config.vocab)?);
@@ -1938,6 +1944,19 @@ impl DenseVulkanSession {
 
     pub(crate) fn commit_token(&mut self) {
         self.commit_state.commit();
+    }
+
+    /// Rewind the committed length to `len`, so the next chunk continues from
+    /// there.
+    ///
+    /// The device cache is written by position, so the rows past `len` keep
+    /// their old values until the next chunk overwrites them. Nothing reads
+    /// them in between: the attention of the next chunk only looks at the
+    /// rows the chunk itself writes plus the ones before `len`.
+    pub(crate) fn truncate(&mut self, len: usize) -> Result<(), VulkanError> {
+        self.commit_state
+            .truncate(len)
+            .map_err(VulkanError::UnsupportedShape)
     }
 
     pub(crate) fn has_external_kv(&self) -> bool {
