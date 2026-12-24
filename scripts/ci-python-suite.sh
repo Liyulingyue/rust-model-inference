@@ -61,6 +61,7 @@ tools/converter/bge/test_convert_bge_visual.py
 tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
+tools/converter/d3_nano/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
