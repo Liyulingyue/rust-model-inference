@@ -1,6 +1,7 @@
 //! The dots.scribe protocol's own tests.
 
 use super::prompt::{audio_span, chat_prompt, AUDIO_PAD_TOKEN, SYSTEM_PROMPT, USER_PROMPT};
+use super::runtime::explain_decode_error;
 use super::schema;
 
 #[test]
@@ -146,4 +147,24 @@ fn the_json_writer_keeps_the_upstreams_key_order() {
         parsed.to_json(),
         r#"{"speaker_count":1,"segments":[{"speaker":"speaker_0","start_s":0.5,"end_s":1.5,"text":"x"}]}"#
     );
+}
+
+#[test]
+fn the_device_arena_error_names_the_token_count() {
+    // The device's resident decoder holds the KV cache for the whole
+    // capacity in one arena, so a long output budget can outgrow the
+    // card's `maxStorageBufferRange`.  The route has to say which knob
+    // moves the failure.
+    let error = explain_decode_error(
+        "Unsupported shape: Vulkan arena exceeds max_storage_buffer_range",
+        22_675,
+    );
+    assert!(error.contains("22675"), "{error}");
+    assert!(error.contains("--max-tokens"), "{error}");
+}
+
+#[test]
+fn an_ordinary_decode_error_is_left_alone() {
+    let error = explain_decode_error("the tokenizer gave up", 42);
+    assert_eq!(error, "dots.scribe decode: the tokenizer gave up");
 }

@@ -6790,14 +6790,19 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
 4. **长录音**——上游的上下文是 81 920 token（音频、时间标记、提示词与输出
    共享），默认输出预算 22 000 token；仓库的 CLI 默认 `--max-tokens` 远小于
    那个数，长会议需要显式给。
-5. **设备路径**——音频塔与文本塔都在 CPU 上（Qwen3-ASR 那族一直没有设备
-   路径）。
+5. **设备路径**——**文本塔**在设备上（仓库既有的 `qwen3vl` 设备会话；
+   它的 F32 注意力按 CPU 的顺序归约，所以 logits 与 CPU 逐位一致，答案
+   与 CPU 逐字相同）；**音频塔**仍然只在 CPU 上（这一族没有它的设备
+   路径，CLI 会打 `backend=partial mode=audio`）。但设备的常驻解码器把
+   整个 KV 缓存放在一个 arena 里，arena 随**容量**增长 ⇒ **输出预算在
+   设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token）——见 TODO-145。
 
 **关联**：`src/models/dots_scribe/`（协议层）、
 `src/ops/generation_runtime.rs`（采样路径）、
 `src/app/asr/dots_scribe.rs`（CLI）、`src/app/server/mod.rs`（HTTP）、
 `tools/converter/dots_scribe/`（转换器）、
-`tools/oracle/dots_scribe/`（对拍）、TODO-140（Q4_K_M 的配方）。
+`tools/oracle/dots_scribe/`（对拍）、TODO-140（Q4_K_M 的配方）、
+TODO-145（设备 arena 的容量上限）。
 
 ### TODO-144: 仓库的 ASR 音频塔把窗口的**补零位置**也算进了注意力
 
@@ -6848,4 +6853,55 @@ XGrammar 与防复读都关掉时）会复读、时间戳漂移。
 **关联**：`src/models/qwen3/asr/mel_encoder.rs`（塔与注意力）、
 `src/ops/audio/frontend.rs`（log-Mel）、`src/models/dots_scribe/`（这一条
 路线）、`docs/develop/QWEN3_ASR.md`（那篇只验了「文本正确」）、
+TODO-142（dots.scribe 的解码约束）。
+
+### TODO-145: 设备的常驻解码器把 **KV 缓存整个放进一个 arena**，于是输出预算成了设备上的硬上限
+
+**状态**：⚠️ 已知限制，未排期。（2026-12-24 的 dots.scribe-mini 适配
+收尾时量出来的；dots.scribe 这一条路线本身已落地，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**现象**：设备的常驻解码器（`src/vulkan/dense.rs`）给 KV 缓存开**一段
+arena**，而 arena 必须 ≤ 卡的 `maxStorageBufferRange`。arena 随**容量**
+（提示词 + 输出预算）线性增长，于是**输出预算**在设备上有了硬上限：
+
+| 量 | 实测值（RTX 3060 Ti，`maxStorageBufferRange` = 4 294 967 295） |
+| --- | --- |
+| arena 每 token 的开销 | ≈ 233 KB（**F32** 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2 = 229 376 B，加上注意力分数） |
+| arena 的固定部分 | ≈ 22 MB |
+| 装得下的容量 | ≈ 18 300 token |
+| 装得下的输出预算 | ≈ 17 600 token（dots.scribe 的提示词是 675） |
+
+实测的边界：`--max-tokens` 2 048 / 4 096 / 8 192 / 16 384 / 17 600 **通**
+（答案与 CPU 逐字相同），17 800 / 19 000 / 22 000（默认）**不通**
+（`Vulkan arena exceeds max_storage_buffer_range`；17 800 时 arena 是
+4 336 422 400 B，19 000 时是 4 616 588 800 B）。
+
+**为什么它先撞上 1.7B**：0.6B 那族在设备上没问题——它的塔浅（18 层）、
+KV 头维小（896/8/64 ⇒ 每 token 约 1/4），容量上限宽得多。dots.scribe
+的 1.7B 是这一族里第一个**默认输出预算就装不下**的成员（上游的预算是
+22 000 token，为长会议准备的）。
+
+**已经做的**：路线把这条错误讲清楚了（`explain_decode_error`：给出
+token 数与该动的旋钮 `--max-tokens`），`--compute auto` 则退回 CPU，
+两种情况答案逐字相同。
+
+**要做什么**：
+
+1. **F16 的设备 KV 缓存**——arena 里那段 KV 是 **F32** 的（`kv_k` /
+   `kv_v` 都是 `f32_region`），而 host 侧的 KV 本来就可以是 F16
+   （`KvFormat::F16`）。把它做成 F16 ⇒ arena 每 token 的开销减半 ⇒
+   容量上限翻倍（≈ 36 600 token），默认预算就装得下了。**这是共享代码的
+   改动**（`src/vulkan/ops.rs` 的 arena 布局 + 注意力 kernel 要读 F16
+   的缓存）⇒ 要按「改前/改后」的对照来提交。
+2. **或者**：把 KV 缓存挪出常驻 arena（仓库已有 `external_kv` 那条路，
+   但它只对 F32 常驻那套生效）⇒ arena 只留激活，容量不再是约束。
+3. **门**：设备与 CPU 的 logits 仍然逐位一致（现在就是），且在
+   `--max-tokens 22 000`（默认预算）下设备路径能跑完一段长录音。
+
+**关联**：`src/vulkan/dense.rs`（arena 布局）、`src/vulkan/ops.rs`
+（`build_rows_with_attention` 的 `kv_k` / `kv_v` 区域）、
+`src/models/qwen3/trunk/session.rs`（容量与 KV 格式）、
+`src/models/dots_scribe/runtime.rs`（错误说明）、
+`docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、
 TODO-142（dots.scribe 的解码约束）。

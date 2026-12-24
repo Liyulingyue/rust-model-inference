@@ -158,7 +158,7 @@ impl ScribeRuntime {
                 },
                 1.0,
             )
-            .map_err(|error| format!("dots.scribe decode: {error}"))?;
+            .map_err(|error| explain_decode_error(&error, required))?;
 
         let text = truncate_at_stop(
             self.decoder.tokenizer(),
@@ -253,4 +253,25 @@ fn truncate_at_stop(tokenizer: &BPETokenizer, token_ids: &[u32], text: &str) -> 
         return text.to_string();
     }
     kept
+}
+
+/// The decode error, with the knob that moves it when the device is what
+/// refused.
+///
+/// The device's resident decoder holds the whole KV cache in one arena, so
+/// the arena grows with the *capacity* -- the prompt plus the output
+/// budget.  A long budget can outgrow the card's
+/// `maxStorageBufferRange`, and the shared layer then says so in terms of
+/// bytes.  The one number that actually moves the failure is the token
+/// count, so the route says which one it is.
+pub(crate) fn explain_decode_error(error: &str, required: usize) -> String {
+    if error.contains("max_storage_buffer_range") {
+        format!(
+            "dots.scribe decode: {error} -- the device's Vulkan arena holds this model's \
+             KV cache for {required} tokens (the prompt plus the output budget); \
+             lower the output budget (--max-tokens)"
+        )
+    } else {
+        format!("dots.scribe decode: {error}")
+    }
 }

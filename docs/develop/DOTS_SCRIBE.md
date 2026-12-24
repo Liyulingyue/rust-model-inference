@@ -165,6 +165,14 @@ slots = 13 * seconds + (tail + 7) // 8
 
 ---
 
+## 4.2 设备路径的一个限制：arena 装不下长输出预算
+
+见 §5.1：设备的常驻解码器把整个 KV 缓存放在一个 arena 里，arena 随容量
+增长，于是**输出预算**成了设备上的硬上限（RTX 3060 Ti 上 ≈ 17 600
+token）。这一条记在 `docs/develop/TODO.md`（TODO-145）。
+
+---
+
 ## 5. 用法
 
 ```sh
@@ -185,6 +193,27 @@ curl -F file=@meeting.wav http://127.0.0.1:8080/v1/audio/transcriptions
 CLI 在 stdout 打印那个 JSON 对象；HTTP 的 `text` 字段里装的是**同一个
 JSON 对象的字符串**（OpenAI 的转写接口只有一个 `text` 字段，而这一路
 的答案不是纯文本）。
+
+### 5.1 设备路径
+
+**文本塔**走仓库既有的 `qwen3vl` 设备会话（0.6B 那族用的同一个），
+**音频塔**在 CPU 上——这一族没有音频塔的设备路径（CLI 会打
+`compute requested=Vulkan backend=partial mode=audio`）。
+
+设备上有一个**容量上限**：常驻解码器把**整个 KV 缓存放在同一个 arena**
+里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的
+`maxStorageBufferRange`。实测（RTX 3060 Ti，上限 4 294 967 295 B）：
+
+| 量 | 值 |
+| --- | --- |
+| arena 每 token 的开销 | ≈ 233 KB（F32 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2） |
+| 装得下的容量 | ≈ 18 300 token |
+| 装得下的输出预算 | ≈ 17 600 token（提示词 675） |
+
+⇒ `--compute vulkan` 在这张卡上需要 `--max-tokens` ≲ 17 600；默认预算
+22 000 装不下，`--compute vulkan` 直接报错（错误里写明 token 数与该动的
+旋钮），`--compute auto` 则退回 CPU——**两种情况的答案逐字相同**（设备
+的 F32 注意力按 CPU 的顺序归约，logits 与 CPU 逐位一致）。
 
 ---
 

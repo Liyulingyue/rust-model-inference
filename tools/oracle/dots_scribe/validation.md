@@ -116,7 +116,7 @@ land exactly on the two clips.
 
 | format | CPU | Auto | Vulkan | CLI | HTTP | JEV |
 | --- | --- | --- | --- | --- | --- | --- |
-| BF16 (the checkpoint's own) | ✓ | ✓ (same as CPU) | — (the Qwen3-ASR family has no device path) | ✓ | ✓ | — (not a scoring model) |
+| BF16 (the checkpoint's own) | ✓ | ✓ (the device when its arena holds the KV cache, otherwise the host -- the answer is the same either way) | ✓ (the **text tower** on the device, the **audio tower** on the host; the output budget has to fit the card's arena) | ✓ | ✓ | — (not a scoring model) |
 | Q8_0 | not run | | | | | |
 | Q4_K_M | not run (the converter has no k-quants) | | | | | |
 
@@ -125,8 +125,47 @@ land exactly on the two clips.
   eight threads (the audio tower 1.8 s, the rest the text tower).
 * **HTTP** -- `POST /v1/audio/transcriptions` with the same file: the same
   JSON object, byte identical to the CLI's.
-* **Auto** -- the same as CPU: the model has no device path, so the
-  dispatcher leaves the whole route on the host.
+* **Auto** -- the text tower goes to the device when the card's arena holds
+  the KV cache; with the default output budget the session does not fit, the
+  dispatcher says so ("[GPU] Qwen3 Vulkan session unavailable: ... Falling
+  back to CPU.") and leaves the route on the host.  The answer is **byte
+  identical** either way: the device's F32 attention reduces in the CPU's
+  order, so the device's logits are the CPU's bit for bit.
+
+## The device
+
+The card: **NVIDIA GeForce RTX 3060 Ti**.  Its `maxStorageBufferRange` is
+**4 294 967 295** (4 GiB − 1, the driver's value for this device).
+
+The device's resident decoder keeps the **whole KV cache in one arena**, so
+the arena grows with the *capacity* -- the prompt plus the output budget:
+
+| quantity | value |
+| --- | --- |
+| the arena's cost per token | **≈ 233 KB** (the F32 KV cache: 28 layers x 1024 elements x 4 B x 2 = 229 376 B, plus the attention scores) |
+| the arena's fixed part | ≈ 22 MB |
+| the capacity that fits | **≈ 18 300 tokens** |
+| the output budget that fits | **≈ 17 600 tokens** (the prompt is 675) |
+
+Measured on this card (`--compute vulkan`, the same recording):
+
+| `--max-tokens` | the device |
+| --- | --- |
+| 2 048, 4 096, 8 192, 16 384, 17 600 | ✓ the answer is byte identical to the host's |
+| 17 800 | ✗ `Vulkan arena exceeds max_storage_buffer_range` -- the arena is 4 336 422 400 B, the limit 4 294 967 295 B |
+| 19 000 | ✗ the same -- the arena is 4 616 588 800 B |
+| 22 000 (the default) | ✗ the same |
+
+So `--compute vulkan` needs `--max-tokens` at or below ≈ 17 600 on this
+card, and `--compute auto` with the default budget falls back to the host
+and answers the same thing.  The route's error names the token count and
+the knob (`--max-tokens`) instead of passing the shared layer's byte
+message on unchanged (`src/models/dots_scribe/runtime.rs::explain_decode_error`).
+
+The **audio tower is host-only**: the family has no device path for it, and
+the CLI says so (`compute requested=Vulkan backend=partial mode=audio`).
+The text tower's device session is the shared `qwen3vl` one, and it is the
+**same** one the 0.6B member of the family uses.
 
 ## What was **not** measured
 
@@ -141,8 +180,13 @@ land exactly on the two clips.
   are Chinese, and the upstream's own card quotes Chinese and English
   meetings; the engine's prompt handling is byte-identical either way, but
   a Chinese recording was not run.
-* **The device** -- the audio tower and the text tower are CPU only, as
-  they are for the 0.6B member of the family.
-* **A token-level comparison** -- the reference's rotary embedding cannot be
-  reproduced in this environment (see above), so the two sides' logits
+* **The device's own audio tower** -- the audio tower has no device path at
+  all, so it was not measured on the card (the whole tower runs on the host
+  in every run above).
+* **A card with a bigger `maxStorageBufferRange`** -- the measurements
+  above are this card's; the budget that fits is a property of the card,
+  not of the model.
+* **A token-level comparison** -- the reference's rotary embedding cannot
+  be reproduced in this environment (see above), so the two sides' logits
   cannot be compared token by token.
+
