@@ -65,6 +65,7 @@ tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
+tools/converter/edgeinstant/test_convert.py
 tools/converter/fastframes_l/test_convert.py
 tools/converter/flung/test_convert.py
 tools/converter/flux3/test_convert_flux3.py
@@ -118,6 +119,7 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02
 PYTEST_DIRS

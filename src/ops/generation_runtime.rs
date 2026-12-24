@@ -50,8 +50,9 @@ impl GenerationRequest {
 /// caller to infer it from a missing default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RankedSampling {
-    /// A per-request `top_k` reaches the sampler.
-    pub top_k: bool,
+    /// A per-request `top_k` reaches the sampler; this is the runtime's own
+    /// default. `Some(0)` selects the complete distribution.
+    pub top_k: Option<usize>,
     /// A per-request `top_p` reaches the sampler; this is the model's own
     /// default threshold.
     pub top_p: Option<f64>,
@@ -62,7 +63,7 @@ pub struct RankedSampling {
 impl RankedSampling {
     /// Nothing is honored: the runtime's own defaults apply.
     pub const NONE: Self = Self {
-        top_k: false,
+        top_k: None,
         top_p: None,
         seed: false,
     };
@@ -200,9 +201,8 @@ pub trait TextRuntime: Send {
     /// accept-or-drop decision from it, and the CLI derives the same
     /// decision from it, so the two cannot disagree about the same knob.
     ///
-    /// The model's own default travels with the capability it belongs to:
-    /// "does the runtime honor a per-request `top_p`" and "what is the
-    /// model's default `top_p`" are one answer, not two that can drift.
+    /// The model's own defaults travel with their capabilities. Supporting
+    /// a per-request `top_k` or `top_p` includes the respective default.
     /// This is the **only** source of a model-specific default: the HTTP
     /// side reads it to decide whether the API takes a `top_p` at all, and
     /// the sampler reads it when a request does not carry one. A runtime

@@ -69,6 +69,7 @@ dots_tts_reference
 dreamx_reference
 e5_small_v2
 edge0_tokenizer
+edgeinstant
 embedding_parity
 embeddinggemma_2
 embeddinggemma_2_audio_smoke

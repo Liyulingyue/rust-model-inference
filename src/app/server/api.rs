@@ -420,15 +420,12 @@ fn parse_request(
     let text_only = text.is_some_and(|text| crate::app::text::is_template_text_arch(&text.arch));
     // The runtime decides which per-request sampling overrides reach the
     // sampler, and the CLI derives the same decision from the same answer.
-    let sampling = match text.filter(|_| generates) {
-        Some(t) => sampling_support(t.ranked_sampling),
-        None => SamplingSupport::Temperature,
-    };
+    let capability = text
+        .filter(|_| generates)
+        .map_or(RankedSampling::NONE, |text| text.ranked_sampling);
+    let sampling = sampling_support(capability);
     let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
-    // Ranked sampling uses the complete distribution unless the caller opts in.
-    if sampling == SamplingSupport::Ranked {
-        request.top_k.get_or_insert(0);
-    }
+    request.top_k = request.top_k.or(capability.top_k);
     if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
         ocr::options(body, &mut request)?;
     }
@@ -443,7 +440,7 @@ fn parse_request(
 /// (`validate_options`) rather than silently.
 fn sampling_support(capability: RankedSampling) -> SamplingSupport {
     match (capability.top_k, capability.top_p, capability.seed) {
-        (true, Some(_), true) => SamplingSupport::Ranked,
+        (Some(_), Some(_), true) => SamplingSupport::Ranked,
         (_, Some(_), _) => SamplingSupport::Nucleus,
         _ => SamplingSupport::Temperature,
     }
@@ -987,6 +984,7 @@ fn generate(
             top_p: request.top_p,
             top_k: request
                 .top_k
+                .or(runtime.ranked_sampling().top_k)
                 .unwrap_or_else(|| SamplingParams::default().top_k),
             repetition_penalty: 1.0,
             seed: request.seed,
@@ -1063,7 +1061,7 @@ mod tests {
     fn sampling_support_follows_the_runtime_capability() {
         assert_eq!(
             sampling_support(RankedSampling {
-                top_k: true,
+                top_k: Some(0),
                 top_p: Some(0.25),
                 seed: true,
             }),
@@ -1071,7 +1069,7 @@ mod tests {
         );
         assert_eq!(
             sampling_support(RankedSampling {
-                top_k: false,
+                top_k: None,
                 top_p: Some(0.25),
                 seed: false,
             }),
@@ -1251,6 +1249,38 @@ mod http_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
         );
     }
+    #[test]
+    fn ranked_request_uses_the_runtime_top_k_default() {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        for default in [0, 19] {
+            let mut state = state();
+            let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
+                unreachable!();
+            };
+            text.ranked_sampling = RankedSampling {
+                top_k: Some(default),
+                top_p: Some(1.0),
+                seed: true,
+            };
+            let request = parse_request(&state, Protocol::Chat, &body, true).unwrap();
+            assert_eq!(request.top_k, Some(default));
+            let mut response = json!({});
+            apply_response_request(&mut response, &request, &state);
+            assert_eq!(response["top_k"], json!(default));
+
+            let mut explicit = body.clone();
+            explicit["top_k"] = json!(7);
+            explicit["top_p"] = json!(0.75);
+            explicit["seed"] = json!(42);
+            let request = parse_request(&state, Protocol::Chat, &explicit, true).unwrap();
+            assert_eq!(request.top_k, Some(7));
+            assert_eq!(request.top_p, Some(0.75));
+            assert_eq!(request.seed, Some(42));
+        }
+        let request = parse_request(&state(), Protocol::Chat, &body, true).unwrap();
+        assert_eq!(request.top_k, None);
+    }
+
     pub(super) fn state() -> AppState {
         AppState {
             compute: crate::compute::ComputePolicy::Cpu,
@@ -1773,6 +1803,156 @@ mod http_tests {
         .unwrap();
         let response = jev_image_score(State(state), Ok(Json(body))).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn edgeinstant_jev_uses_its_resident_media_runtime() {
+        use crate::ops::generation_runtime::{GeneratedText, TextRuntime};
+
+        struct Source(crate::MetaValue);
+        impl crate::core::tensor::TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&crate::MetaValue> {
+                (key == "tokenizer.chat_template").then_some(&self.0)
+            }
+            fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+        struct Runtime {
+            tokenizer: Arc<BPETokenizer>,
+            has_projector: bool,
+        }
+        impl TextRuntime for Runtime {
+            fn arch(&self) -> &str {
+                crate::models::edgeinstant::ARCH
+            }
+            fn context_length(&self) -> usize {
+                1024
+            }
+            fn validate_request(
+                &self,
+                _: &[u32],
+                images: &[Vec<u8>],
+                _: usize,
+            ) -> Result<(), String> {
+                if !images.is_empty() && !self.has_projector {
+                    return Err("EdgeInstant media requires --mmproj".into());
+                }
+                Ok(())
+            }
+            fn generate(
+                &mut self,
+                _: &GenerationRequest,
+                _: &mut dyn TokenSink,
+            ) -> Result<GeneratedText, String> {
+                panic!("JEV must use the candidate logits");
+            }
+            fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+                let prompt = String::from_utf8(
+                    request
+                        .token_ids
+                        .iter()
+                        .flat_map(|&id| self.tokenizer.token_piece_bytes(id, true))
+                        .collect(),
+                )
+                .unwrap();
+                assert_eq!(prompt.contains("<|image_pad|>"), !request.images.is_empty());
+                assert!(
+                    request.images.is_empty()
+                        || self.has_projector && request.images == [vec![1, 2, 3]]
+                );
+                let mut logits = vec![0.0; self.tokenizer.vocab_size()];
+                logits[self.tokenizer.token_id("B").unwrap() as usize] = 2.0;
+                Ok(logits)
+            }
+        }
+
+        for has_projector in [true, false] {
+            let mut state = state();
+            let Backend::Text(mut text) = Arc::try_unwrap(state.model).ok().unwrap() else {
+                unreachable!();
+            };
+            let template = "{{ messages[0].content }}|{{ messages[1].content }}";
+            text.source = Arc::new(Source(crate::MetaValue::String(template.into())));
+            text.arch = crate::models::edgeinstant::ARCH.into();
+            text.chat_template = Arc::new(crate::prompt::jinja::Options {
+                jinja: true,
+                file: None,
+            });
+            text.compiled_chat_template = Arc::new(Some(
+                crate::prompt::jinja::JinjaChatTemplate::compile(template, "edgeinstant-jev-test")
+                    .unwrap(),
+            ));
+            text.media =
+                has_projector.then_some(crate::models::sophon_realtime::MediaCapabilities {
+                    audio: true,
+                    video: true,
+                });
+            text.runtime = Some(std::sync::Mutex::new(Box::new(Runtime {
+                tokenizer: text.tokenizer.clone(),
+                has_projector,
+            })));
+            state.model = Arc::new(Backend::EdgeInstant(super::super::EdgeInstantBackend {
+                text,
+                voice: None,
+            }));
+
+            let single = json!({
+                "context": "ctx", "questions": [{"text": "q", "options": ["no", "yes"]}]
+            });
+            let grouped = json!({
+                "context": "ctx", "mode": "block_choice", "questions": [
+                    {"text": "q", "groups": [{"label": "first", "options": ["no", "yes"]}]}
+                ]
+            });
+            let text_single = jev_score(
+                State(state.clone()),
+                Ok(Json(serde_json::from_value(single.clone()).unwrap())),
+            )
+            .await;
+            let text_grouped = jev_grouped(
+                State(state.clone()),
+                Ok(Json(serde_json::from_value(grouped.clone()).unwrap())),
+            )
+            .await;
+
+            let mut image_single = single;
+            image_single["image_url"] = json!("data:image/png;base64,AQID");
+            let mut image_grouped = grouped;
+            image_grouped["image_url"] = json!("data:image/png;base64,AQID");
+            let image_single = jev_image_score(
+                State(state.clone()),
+                Ok(Json(serde_json::from_value(image_single).unwrap())),
+            )
+            .await;
+            let image_grouped = jev_image_grouped(
+                State(state),
+                Ok(Json(serde_json::from_value(image_grouped).unwrap())),
+            )
+            .await;
+
+            for (response, path, needs_projector) in [
+                (text_single, "/results/0/choice", false),
+                (text_grouped, "/results/0/groups/0/choice", false),
+                (image_single, "/results/0/choice", true),
+                (image_grouped, "/results/0/groups/0/choice", true),
+            ] {
+                let status = response.status();
+                let result: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                if needs_projector && !has_projector {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert!(result.to_string().contains("--mmproj"), "{result}");
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(result.pointer(path), Some(&json!("B")), "{result}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -2572,11 +2752,7 @@ pub async fn jev_score(
     let questions = score_inputs(req.questions);
     let positive = req.positive.as_deref();
 
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         if let Err(e) = crate::app::jev::prepare_jev_questions(&questions, positive) {
             return jev_error(StatusCode::BAD_REQUEST, e);
         }
@@ -2681,11 +2857,7 @@ async fn jev_grouped(
     };
 
     let questions = grouped_inputs(req.questions);
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         return runtime_grouped_jev(state, req.context, questions, mode, None, None).await;
     }
 
@@ -2900,10 +3072,10 @@ async fn runtime_grouped_jev(
 }
 
 fn text_source(state: &AppState) -> Result<Arc<dyn crate::core::tensor::TensorSource>, String> {
+    if let Some(text) = state.model.text_backend() {
+        return Ok(Arc::clone(&text.source));
+    }
     match state.model.as_ref() {
-        Backend::Text(text) => Ok(Arc::clone(&text.source)),
-        Backend::WeVisOne(wevisone) => Ok(Arc::clone(&wevisone.text.source)),
-        Backend::AudioChat(backend) => Ok(Arc::clone(&backend.text.source)),
         // CLM owns an encoder too; it just scores differently.
         Backend::Clm(clm) => Ok(Arc::clone(&clm.source)),
         other => Err(format!(
@@ -3024,11 +3196,7 @@ async fn jev_image_score(
             ),
         );
     }
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         let permit = match state.generation_slot.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(e) => return jev_error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
@@ -3163,11 +3331,7 @@ async fn jev_image_grouped(
             ),
         );
     }
-    if state
-        .model
-        .text_backend()
-        .is_some_and(TextBackend::has_media_capabilities)
-    {
+    if state.model.uses_media_jev_runtime() {
         let mode = if req.mode == "multi_select" {
             crate::app::JevMode::MultiSelect
         } else {

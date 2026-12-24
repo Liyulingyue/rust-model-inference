@@ -249,14 +249,14 @@ pub fn run_template_text_cli(
 /// a knob it does not honor is an error rather than a silent drop. The HTTP
 /// server derives the same decision from the same capability, so the two
 /// entry points cannot disagree about the same knob.
-fn apply_ranked_sampling(
+pub(crate) fn apply_ranked_sampling(
     request: &mut GenerationRequest,
     options: &CliOptions,
     ranked: RankedSampling,
     arch: &str,
 ) -> Result<(), String> {
-    if ranked.top_k {
-        request.sampling.top_k = options.top_k.unwrap_or(0);
+    if let Some(default) = ranked.top_k {
+        request.sampling.top_k = options.top_k.unwrap_or(default);
     } else if options.top_k.is_some() {
         return Err(format!("--top-k is not supported by {arch}"));
     }
@@ -341,7 +341,7 @@ mod tests {
             &mut request,
             &options,
             RankedSampling {
-                top_k: true,
+                top_k: Some(0),
                 top_p: Some(0.25),
                 seed: true,
             },
@@ -361,6 +361,22 @@ mod tests {
         let error = apply_ranked_sampling(&mut request, &options, RankedSampling::NONE, "arch")
             .unwrap_err();
         assert!(error.contains("--top-k"), "{error}");
+
+        let options = crate::app::parse_cli_options(&argv[..5]).unwrap();
+        for (default, expected) in [(Some(0), 0), (Some(19), 19), (None, 1)] {
+            let mut request = GenerationRequest::new(vec![0], 1);
+            apply_ranked_sampling(
+                &mut request,
+                &options,
+                RankedSampling {
+                    top_k: default,
+                    ..RankedSampling::NONE
+                },
+                "arch",
+            )
+            .unwrap();
+            assert_eq!(request.sampling.top_k, expected);
+        }
     }
 
     #[test]

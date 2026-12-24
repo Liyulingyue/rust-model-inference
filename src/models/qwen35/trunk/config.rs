@@ -27,6 +27,18 @@ pub struct Qwen35Config {
     pub is_recurrent: Vec<bool>,
     pub key_length: usize,
     pub value_length: usize,
+    /// Whether the tower's attention is **not** causal.
+    ///
+    /// Every language model in the repository is causal, so this is false
+    /// everywhere by default. The diffusion transformer's main tower is not:
+    /// the upstream builds it with `is_causal = not bidirectional`, and the
+    /// tower it drives is a bidirectional audio stack whose attention sees
+    /// the whole window.
+    ///
+    /// The flag belongs to the *tower*, not to the package: the same package
+    /// holds the causal language model and the bidirectional main tower, so
+    /// the flag cannot come from the package's metadata.
+    pub bidirectional: bool,
     /// MoE block, present only for `qwen35moe`.
     ///
     /// MiniCPM-V 4.7 35B-A3B pairs 256 routed experts (top-8, softmax gating,
@@ -593,6 +605,7 @@ impl Qwen35Config {
             is_recurrent,
             key_length,
             value_length,
+            bidirectional: false,
             moe,
             qwen4,
         })

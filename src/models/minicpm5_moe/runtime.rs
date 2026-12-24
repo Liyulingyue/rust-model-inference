@@ -123,7 +123,7 @@ impl TextRuntime for MiniCpm5Runtime {
 
     fn ranked_sampling(&self) -> RankedSampling {
         RankedSampling {
-            top_k: true,
+            top_k: Some(0),
             top_p: Some(f64::from(self.default_top_p)),
             seed: true,
         }
@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(
             runtime.ranked_sampling(),
             RankedSampling {
-                top_k: true,
+                top_k: Some(0),
                 top_p: Some(0.25),
                 seed: true,
             }
