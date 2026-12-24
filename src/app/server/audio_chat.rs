@@ -1,5 +1,6 @@
 use super::{AppState, Backend};
 use crate::app::audio_chat::Media;
+use crate::models::template_text::{self, PlainTextSink};
 use crate::ops::generation_runtime::{CollectSink, Flow, GenerationRequest, TokenSink, VideoInput};
 use axum::{
     extract::{rejection::JsonRejection, State},
@@ -39,6 +40,7 @@ pub(super) struct Request {
     temperature: f32,
     #[serde(default)]
     stream: bool,
+    enable_thinking: Option<bool>,
     #[serde(default)]
     output_audio: bool,
 }
@@ -152,10 +154,17 @@ fn generate(
     let result = {
         let mut runtime = runtime.lock().map_err(|e| e.to_string())?;
         let mut sink = CancellableSink { sink, cancelled };
-        if audio.is_empty() {
-            runtime.generate(request, &mut sink)?
-        } else {
+        if !audio.is_empty() {
             runtime.generate_audio(request, audio, &mut sink)?
+        } else if let Some(parser) =
+            template_text::for_arch(runtime.arch()).and_then(|m| m.plain_text_parser())
+        {
+            let mut parsed = PlainTextSink::new(parser, &mut sink);
+            let mut result = runtime.generate(request, &mut parsed)?;
+            result.text = parsed.finish()?;
+            result
+        } else {
+            runtime.generate(request, &mut sink)?
         }
     };
     if cancelled() {
@@ -344,11 +353,17 @@ pub(super) fn score_media(
     let text = model
         .text_backend()
         .ok_or_else(|| internal("server has no text runtime".into()))?;
-    let template = text
-        .chat_template
-        .resolve(&|key| text.source.metadata(key).cloned())
-        .map_err(internal)?
-        .ok_or_else(|| internal("candidate scoring requires a chat template".into()))?;
+    let resolved;
+    let template = if crate::models::template_text::supports_media(&text.arch) {
+        text.compiled_chat_template.as_ref().as_ref()
+    } else {
+        resolved = text
+            .chat_template
+            .resolve(&|key| text.source.metadata(key).cloned())
+            .map_err(internal)?;
+        resolved.as_ref()
+    }
+    .ok_or_else(|| internal("candidate scoring requires a chat template".into()))?;
     let mut runtime = text
         .runtime
         .as_ref()
@@ -358,7 +373,7 @@ pub(super) fn score_media(
     crate::app::audio_chat::validate_score(
         runtime.as_ref(),
         &text.tokenizer,
-        &template,
+        template,
         media,
         context,
         questions,
@@ -368,7 +383,7 @@ pub(super) fn score_media(
     crate::app::audio_chat::score(
         runtime.as_mut(),
         &text.tokenizer,
-        &template,
+        template,
         media,
         context,
         questions,
@@ -599,24 +614,57 @@ pub(super) async fn handle(
             .text_backend()
             .ok_or("server is not running a text model")?;
         let runtime = text.runtime.as_ref().ok_or("server has no text runtime")?;
+        let media_adapter = template_text::for_arch(&text.arch).filter(|m| m.supports_media());
+        if request.enable_thinking.is_some() && media_adapter.is_none() {
+            return Err(format!(
+                "Architecture {} does not accept enable_thinking on this route",
+                text.arch
+            ));
+        }
         let images = decode_images(&request.images)?;
         let video = decode_video(request.video.as_deref(), text)?;
-        let prompt = crate::app::audio_chat::user_prompt(
-            &text.arch,
-            &request.prompt,
-            usize::from(request.audio.is_some()),
-            images.len(),
-            video.as_deref(),
-        )?;
-        let mut generation = crate::app::audio_chat::request(
-            text.source.as_ref(),
-            &text.tokenizer,
-            &text.chat_template,
-            &prompt,
-            Some(false),
-            request.max_tokens,
-            request.temperature,
-        )?;
+        let mut generation = if let Some(adapter) = media_adapter {
+            if request.audio.is_some() {
+                return Err(format!(
+                    "Architecture {} does not accept audio input",
+                    text.arch
+                ));
+            }
+            let template = text
+                .compiled_chat_template
+                .as_ref()
+                .as_ref()
+                .ok_or("media conversation requires a chat template")?;
+            let ids = adapter.render_single(
+                &text.tokenizer,
+                template,
+                None,
+                &request.prompt,
+                images.len(),
+                video.is_some(),
+                request.enable_thinking,
+            )?;
+            let mut generation = GenerationRequest::new(ids, request.max_tokens);
+            generation.sampling.temperature = request.temperature;
+            generation
+        } else {
+            let prompt = crate::app::audio_chat::user_prompt(
+                &text.arch,
+                &request.prompt,
+                usize::from(request.audio.is_some()),
+                images.len(),
+                video.as_deref(),
+            )?;
+            crate::app::audio_chat::request(
+                text.source.as_ref(),
+                &text.tokenizer,
+                &text.chat_template,
+                &prompt,
+                Some(false),
+                request.max_tokens,
+                request.temperature,
+            )?
+        };
         if let Some(top_k) = text.ranked_sampling.top_k {
             generation.sampling.top_k = top_k;
         }

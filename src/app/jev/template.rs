@@ -56,13 +56,29 @@ impl<'a> TemplateScorer<'a> {
     }
 
     fn render(&self, system: &str, user: &str) -> Result<Vec<u32>, String> {
-        let ids = render_text_conversation(
-            self.tokenizer,
-            self.template,
-            Some(system),
-            user,
-            Some(false),
-        )?;
+        let ids = if let Some(adapter) = crate::models::template_text::for_arch(self.runtime.arch())
+            .filter(|m| m.supports_media())
+        {
+            let mut ids = adapter.render_single(
+                self.tokenizer,
+                self.template,
+                Some(system),
+                user,
+                0,
+                false,
+                Some(false),
+            )?;
+            adapter.candidate_prefix(self.tokenizer, &mut ids)?;
+            ids
+        } else {
+            render_text_conversation(
+                self.tokenizer,
+                self.template,
+                Some(system),
+                user,
+                Some(false),
+            )?
+        };
         let context = self.runtime.context_length();
         if ids.len() > context {
             return Err(format!(

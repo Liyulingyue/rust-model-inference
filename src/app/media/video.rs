@@ -112,6 +112,7 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
         return Err("video input must be a local file".into());
     }
     let edgeinstant = arch == crate::models::edgeinstant::ARCH;
+    let muse = arch == crate::models::muse_glimmer::ARCH;
     let mut probe = input("ffprobe");
     let fields = if edgeinstant {
         probe.arg("-show_frames");
@@ -181,11 +182,22 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
                     .filter(|&n| n > 0)
             })
             .ok_or("video metadata does not contain a frame count")?;
-        let indices = sample_frames(total, fps)?;
-        let timestamps = patch_timestamps(&indices, fps);
-        let count = indices.len();
-        let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
-        (indices, timestamps, target_w, target_h)
+        if muse {
+            let (indices, timestamps) =
+                crate::models::muse_glimmer::video::sample_frames(total, fps);
+            let (target_w, target_h) =
+                crate::models::muse_glimmer::vision::target_dimensions(width, height, true)?;
+            if u64::from(target_w) * u64::from(target_h) * indices.len() as u64 > 256_000_000 {
+                return Err("Muse Glimmer video exceeds decoded pixel budget".into());
+            }
+            (indices, timestamps, target_w as usize, target_h as usize)
+        } else {
+            let indices = sample_frames(total, fps)?;
+            let timestamps = patch_timestamps(&indices, fps);
+            let count = indices.len();
+            let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
+            (indices, timestamps, target_w, target_h)
+        }
     };
     let count = indices.len();
     let (width, height) = if edgeinstant {
@@ -235,6 +247,13 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
             frames.push(
                 if (width as usize, height as usize) == (target_w, target_h) {
                     frame
+                } else if muse {
+                    image::imageops::resize(
+                        &frame,
+                        target_w as u32,
+                        target_h as u32,
+                        image::imageops::FilterType::Lanczos3,
+                    )
                 } else {
                     resize(&frame, target_w, target_h)?
                 },
@@ -249,6 +268,8 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
     crate::parity_trace::report(crate::parity_trace::token_ids(
         if edgeinstant {
             "edgeinstant.video.frame_indices"
+        } else if muse {
+            "muse-glimmer.video.frame_indices"
         } else {
             "sophon.video.frame_indices"
         },

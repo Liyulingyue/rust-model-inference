@@ -2430,6 +2430,11 @@ fn build_text_from_source(
             audio: mmproj.is_some(),
             video: mmproj.is_some(),
         })
+    } else if crate::models::template_text::supports_media(&arch) && mmproj.is_some() {
+        Some(MediaCapabilities {
+            audio: false,
+            video: true,
+        })
     } else {
         MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?
     };
@@ -3035,7 +3040,7 @@ pub fn run_server() {
     // detected before the text backends claim the model.
     let motubrain2_invocation = is_world_action_model(&options, image_arch.as_deref());
     if let Some(arch) = image_arch.as_deref().filter(|_| template_text) {
-        if allow_remote_images {
+        if allow_remote_images && !crate::models::template_text::supports_media(arch) {
             eprintln!("Architecture {arch} does not support --allow-remote-images");
             std::process::exit(2);
         }
