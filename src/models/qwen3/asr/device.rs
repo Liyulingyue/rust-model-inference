@@ -213,34 +213,23 @@ impl AudioDevice {
         // contract for this shape -- the two sides' embeddings are 4% apart
         // -- so the tower stays on the host for a quantized checkpoint.  The
         // float formats agree to 1e-6, and that is the path the device takes.
-        for layer in layers {
-            for linear in [
-                &layer.q,
-                &layer.k,
-                &layer.v,
-                &layer.output,
-                &layer.up,
-                &layer.down,
-            ] {
-                if !matches!(
-                    linear.weight.ggml_type,
-                    crate::core::tensor::GGMLType::F16 | crate::core::tensor::GGMLType::BF16
-                ) {
-                    return Err(VulkanError::UnsupportedShape(
-                        "the audio tower's quantized weights have no device contract".into(),
-                    ));
-                }
-            }
-        }
-        if !matches!(
-            projector_1.weight.ggml_type,
-            crate::core::tensor::GGMLType::F16 | crate::core::tensor::GGMLType::BF16
-        ) || !matches!(
-            projector_2.weight.ggml_type,
-            crate::core::tensor::GGMLType::F16 | crate::core::tensor::GGMLType::BF16
-        ) {
+        let quantized = layers
+            .iter()
+            .flat_map(|layer| {
+                [
+                    &layer.q,
+                    &layer.k,
+                    &layer.v,
+                    &layer.output,
+                    &layer.up,
+                    &layer.down,
+                ]
+            })
+            .chain([projector_1, projector_2])
+            .find(|linear| !has_device_contract(linear));
+        if quantized.is_some() {
             return Err(VulkanError::UnsupportedShape(
-                "the audio tower's quantized projector has no device contract".into(),
+                "the audio tower's quantized weights have no device contract".into(),
             ));
         }
         // The arena holds the activations of the widest window, the
@@ -627,4 +616,16 @@ impl AudioDevice {
 /// The arena word of a region: the shaders address the arena in words.
 fn word(region: ArenaRegion) -> u32 {
     (region.offset / 4) as u32
+}
+
+/// Whether the device's projection for this weight reproduces the host's
+/// contract.
+///
+/// The float formats do: their embeddings agree to 1e-6.  The Q8_0 format
+/// does not -- see TODO-146.
+fn has_device_contract(linear: &AudioLinear) -> bool {
+    matches!(
+        linear.weight.ggml_type,
+        crate::core::tensor::GGMLType::F16 | crate::core::tensor::GGMLType::BF16
+    )
 }
