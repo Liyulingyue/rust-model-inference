@@ -1,0 +1,256 @@
+//! The dots.scribe-mini runtime: the prompt protocol, the audio, the answer.
+//!
+//! The route is the shared Qwen3-ASR one -- the same audio tower, the same
+//! text trunk -- with the dots.scribe protocol on top: the TM2S time
+//! markers inside the audio span, the Chinese prompts, and a JSON answer
+//! instead of a plain transcript.
+
+use std::sync::Arc;
+
+use crate::core::tensor::TensorSource;
+use crate::core::thread_pool::ComputePool;
+use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+use crate::models::qwen3::asr::mel_encoder::Qwen3AudioModel;
+use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input, Qwen3Model};
+use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows};
+use crate::ops::audio::transformer::checked_product;
+
+use super::prompt;
+use super::schema::{self, ScribeTranscript};
+
+/// The upstream's stop tokens (`dots.scribe.mini.STOP_IDS`).
+const STOP_IDS: [u32; 2] = [151643, 151645];
+
+/// The upstream's default output budget.
+pub const DEFAULT_MAX_NEW_TOKENS: usize = 22_000;
+
+/// The options for one transcription.
+#[derive(Debug, Clone)]
+pub struct ScribeOptions {
+    pub max_new_tokens: usize,
+}
+
+impl Default for ScribeOptions {
+    fn default() -> Self {
+        Self {
+            max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
+        }
+    }
+}
+
+/// The dots.scribe-mini runtime.
+pub struct ScribeRuntime {
+    decoder: Arc<Qwen3Model>,
+    audio: Qwen3AudioModel,
+    prefill_batch_size: usize,
+}
+
+impl ScribeRuntime {
+    pub fn new(
+        decoder: Arc<Qwen3Model>,
+        audio_source: Arc<dyn TensorSource>,
+        prefill_batch_size: usize,
+    ) -> Result<Self, String> {
+        let audio = Qwen3AudioModel::from_source(audio_source, decoder.pool())
+            .map_err(|error| format!("dots.scribe audio tower: {error}"))?;
+        if audio.config().projection != decoder.config().n_embd {
+            return Err(format!(
+                "dots.scribe audio projection width {} does not match the decoder's {}",
+                audio.config().projection,
+                decoder.config().n_embd
+            ));
+        }
+        Ok(Self {
+            decoder,
+            audio,
+            prefill_batch_size,
+        })
+    }
+
+    /// Transcribe one recording.
+    pub fn transcribe_wav(
+        &self,
+        wav: &[u8],
+        options: &ScribeOptions,
+    ) -> Result<ScribeTranscript, String> {
+        if options.max_new_tokens == 0 {
+            return Err("dots.scribe needs a positive token budget".to_string());
+        }
+        let samples =
+            decode_pcm16_wav(wav).map_err(|error| format!("dots.scribe WAV: {error:?}"))?;
+        let windows =
+            log_mel_windows(&samples).map_err(|error| format!("dots.scribe mel: {error:?}"))?;
+        let frames = windows.iter().try_fold(0usize, |total, window| {
+            total
+                .checked_add(window.valid_frames)
+                .ok_or_else(|| "dots.scribe frame count overflow".to_string())
+        })?;
+        let audio = self
+            .audio
+            .encode(&windows)
+            .map_err(|error| format!("dots.scribe audio encode: {error}"))?;
+
+        let (span, slots) = prompt::audio_span(frames)?;
+        // The engine's tower keeps every post-convolution position of every
+        // chunk, including the ones the upstream masks away: the upstream
+        // counts the *valid* positions of the last chunk only
+        // (`_post_cnn_length`), and its TM2S layout is defined on that
+        // count.  The positions the upstream keeps are the engine's first
+        // ones -- same padded input, same convolution -- so the surplus is
+        // dropped at the end.
+        if slots > audio.tokens {
+            return Err(format!(
+                "dots.scribe audio slot mismatch: the span holds {slots} slots, the tower produced {}",
+                audio.tokens
+            ));
+        }
+        let audio = audio.truncated(slots)?;
+        let prompt_text = prompt::chat_prompt(&span);
+        let token_ids = self.decoder.tokenizer().encode(
+            &prompt_text,
+            EncodeOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        );
+        if let Some(path) = std::env::var_os("RMI_DOTS_SCRIBE_AUDIO_DUMP") {
+            let mut bytes = Vec::with_capacity(audio.values.len() * 4);
+            for value in &audio.values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            std::fs::write(path, bytes)
+                .map_err(|error| format!("dots.scribe audio dump: {error}"))?;
+        }
+        if let Some(path) = std::env::var_os("RMI_DOTS_SCRIBE_PROMPT_DUMP") {
+            let mut bytes = Vec::with_capacity(token_ids.len() * 4);
+            for token in &token_ids {
+                bytes.extend_from_slice(&token.to_le_bytes());
+            }
+            std::fs::write(path, bytes)
+                .map_err(|error| format!("dots.scribe prompt dump: {error}"))?;
+        }
+        let (positions, pad_rows) = self.build_positions(&token_ids, slots)?;
+        let embeddings = self.replace_audio_embeddings(&token_ids, &pad_rows, &audio)?;
+        let prompt_tokens = token_ids.len();
+        let required = prompt_tokens
+            .checked_add(options.max_new_tokens)
+            .ok_or_else(|| "dots.scribe context length overflow".to_string())?;
+        if required > self.decoder.config().n_ctx {
+            return Err(format!(
+                "dots.scribe needs {required} tokens; the decoder's context is {}",
+                self.decoder.config().n_ctx
+            ));
+        }
+
+        let generation = self
+            .decoder
+            .generate_asr(
+                Qwen3Input {
+                    token_ids: &token_ids,
+                    positions: &positions,
+                    embeddings: Some(&embeddings),
+                    deepstack_embeddings: None,
+                },
+                Qwen3GenerateOptions {
+                    max_new_tokens: options.max_new_tokens,
+                    temperature: 0.0,
+                    prefill_batch_size: self.prefill_batch_size,
+                },
+                1.0,
+            )
+            .map_err(|error| format!("dots.scribe decode: {error}"))?;
+
+        let text = truncate_at_stop(
+            self.decoder.tokenizer(),
+            &generation.token_ids,
+            &generation.text,
+        );
+        Ok(schema::parse(&text))
+    }
+
+    /// The prompt's positions, and the rows the audio embeddings go into.
+    ///
+    /// The audio slots sit between the TM2S markers, so they are not
+    /// contiguous: the markers are ordinary text tokens and keep the text
+    /// positions, the slots keep the audio ones.
+    fn build_positions(
+        &self,
+        token_ids: &[u32],
+        slots: usize,
+    ) -> Result<(Vec<[usize; 4]>, Vec<usize>), String> {
+        let audio_pad = self
+            .decoder
+            .tokenizer()
+            .special_token_id("audio_pad")
+            .ok_or_else(|| "the tokenizer is missing the audio_pad token".to_string())?;
+        let mut positions = Vec::with_capacity(token_ids.len());
+        let mut pad_rows = Vec::with_capacity(slots);
+        for (index, &token) in token_ids.iter().enumerate() {
+            if token == audio_pad {
+                pad_rows.push(index);
+                positions.push([index; 4]);
+            } else {
+                positions.push([index, index, index, 0]);
+            }
+        }
+        if pad_rows.len() != slots {
+            return Err(format!(
+                "dots.scribe prompt holds {} audio slots, expected {slots}",
+                pad_rows.len()
+            ));
+        }
+        Ok((positions, pad_rows))
+    }
+
+    /// Put the audio tower's rows into the prompt's audio slots.
+    fn replace_audio_embeddings(
+        &self,
+        token_ids: &[u32],
+        pad_rows: &[usize],
+        audio: &crate::models::qwen3::asr::mel_encoder::AudioEmbeddings,
+    ) -> Result<Vec<f32>, String> {
+        let dim = self.decoder.config().n_embd;
+        let expected = checked_product("dots.scribe audio values", audio.tokens, dim)?;
+        if audio.dim != dim
+            || audio.values.len() != expected
+            || audio.values.iter().any(|value| !value.is_finite())
+        {
+            return Err("dots.scribe audio embeddings are invalid".to_string());
+        }
+        let mut embeddings = self
+            .decoder
+            .embed_tokens(token_ids)
+            .map_err(|error| format!("dots.scribe embeddings: {error}"))?;
+        for (audio_row, &prompt_row) in pad_rows.iter().enumerate() {
+            let source_start = checked_product("dots.scribe audio offset", audio_row, dim)?;
+            let source_end = source_start + dim;
+            let destination_start = checked_product("dots.scribe prompt offset", prompt_row, dim)?;
+            let destination_end = destination_start + dim;
+            let source = audio
+                .values
+                .get(source_start..source_end)
+                .ok_or_else(|| "dots.scribe audio range".to_string())?;
+            let destination = embeddings
+                .get_mut(destination_start..destination_end)
+                .ok_or_else(|| "dots.scribe prompt range".to_string())?;
+            destination.copy_from_slice(source);
+        }
+        Ok(embeddings)
+    }
+}
+
+/// Cut the answer at the upstream's second stop token.
+///
+/// The engine stops at the tokenizer's end-of-turn token; the upstream also
+/// stops at `<|endoftext|>`, so an answer that carries that token is cut
+/// here instead.
+fn truncate_at_stop(tokenizer: &BPETokenizer, token_ids: &[u32], text: &str) -> String {
+    let Some(position) = token_ids.iter().position(|&token| token == STOP_IDS[0]) else {
+        return text.to_string();
+    };
+    let kept = tokenizer.decode(&token_ids[..position], false);
+    if kept.trim().is_empty() {
+        return text.to_string();
+    }
+    kept
+}

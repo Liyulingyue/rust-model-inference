@@ -119,6 +119,10 @@ enum Backend {
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
+    /// The dots.scribe-mini checkpoints: a `qwen3vl` decoder plus a `clip`
+    /// mmproj, with the TM2S protocol on top.  The answer is a JSON
+    /// object, not a plain transcript.
+    DotsScribe(DotsScribeBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
     /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
@@ -173,6 +177,7 @@ impl Backend {
             Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
+            Self::DotsScribe(_) => "dots-scribe",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
             Self::VibeVoice(_) => "vibevoice",
@@ -406,6 +411,13 @@ struct EmbeddingBackend {
 
 struct AsrBackend {
     runtime: Arc<AsrRuntime>,
+}
+
+/// The dots.scribe-mini backend: the speaker-attributed transcription
+/// runtime, plus the token budget the requests use.
+struct DotsScribeBackend {
+    runtime: Arc<crate::models::dots_scribe::runtime::ScribeRuntime>,
+    max_new_tokens: usize,
 }
 
 /// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
@@ -1198,6 +1210,39 @@ async fn do_transcribe(
                     .into_response(),
             }
         }
+        Backend::DotsScribe(backend) => {
+            let runtime = backend.runtime.clone();
+            let max_new_tokens = backend.max_new_tokens;
+            let wav = wav;
+            let result = compute_task(state.compute, move || {
+                runtime.transcribe_wav(
+                    &wav,
+                    &crate::models::dots_scribe::runtime::ScribeOptions { max_new_tokens },
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => (
+                    StatusCode::OK,
+                    Json(TranscriptionResponse {
+                        text: value.to_json(),
+                    }),
+                )
+                    .into_response(),
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("dots.scribe worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         Backend::HySimulMt(backend) => {
             let runtime = backend.runtime.clone();
             let language = language.unwrap_or_else(|| backend.language.clone());
@@ -1816,6 +1861,9 @@ fn build_backend(
         if is_cohere_asr_v2_gguf(&options.model) {
             return Ok(Arc::new(Backend::CohereAsr(build_cohere_asr(options)?)));
         }
+        if is_dots_scribe_gguf(&options.model) {
+            return Ok(Arc::new(Backend::DotsScribe(build_dots_scribe(options)?)));
+        }
         if is_hy_simulmt_gguf(&options.model) {
             return Ok(Arc::new(Backend::HySimulMt(build_hy_simulmt(options)?)));
         }
@@ -2093,6 +2141,49 @@ fn is_audio8_gguf(path: &std::path::Path) -> bool {
 /// Returns `true` when the GGUF at `name` is a Cohere Transcribe 2
 /// checkpoint. The probe is also used before the `--audio` branch to
 /// reject `--transcript-mode` on other architectures.
+/// True when the file holds a dots.scribe-mini checkpoint.
+///
+/// The 0.6B member of the family shares the `qwen3vl` architecture and the
+/// `qwen3a` projector, so the shapes alone cannot tell the two apart: the
+/// converter's own `dots_scribe.protocol` marker decides.
+fn is_dots_scribe_gguf(path: &std::path::Path) -> bool {
+    crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+        .ok()
+        .is_some_and(|source| crate::app::asr::dots_scribe::is_dots_scribe(source.as_ref()))
+}
+
+fn build_dots_scribe(options: &CliOptions) -> Result<DotsScribeBackend, String> {
+    use crate::models::dots_scribe::runtime::{ScribeOptions, ScribeRuntime};
+    let prefill_batch_size = options.effective_prefill_batch_size()?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
+        llm_source.metadata(k).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(options.threads));
+    let decoder = Arc::new(Qwen3Model::from_source(
+        llm_source.clone(),
+        tokenizer,
+        pool,
+    )?);
+    if decoder.config().architecture != "qwen3vl" {
+        return Err("--audio requires a qwen3vl decoder".into());
+    }
+    let audio_source = match options.mmproj.as_deref() {
+        Some(path) => Arc::from(open_or_exit(path, ComponentRole::Mmproj)),
+        None => {
+            open_bundled_audio_source(&options.model)?.ok_or("raw GGUF ASR requires --mmproj")?
+        }
+    };
+    let runtime = ScribeRuntime::new(decoder, audio_source, prefill_batch_size)?;
+    Ok(DotsScribeBackend {
+        runtime: Arc::new(runtime),
+        max_new_tokens: options
+            .max_tokens
+            .unwrap_or(crate::models::dots_scribe::runtime::DEFAULT_MAX_NEW_TOKENS),
+    })
+}
+
 fn is_cohere_asr_v2_gguf(path: &std::path::Path) -> bool {
     crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
         .ok()
@@ -3270,6 +3361,7 @@ pub fn run_server() {
         Backend::Asr(_)
         | Backend::Audio8(_)
         | Backend::CohereAsr(_)
+        | Backend::DotsScribe(_)
         | Backend::HySimulMt(_)
         | Backend::VibeVoice(_) => router
             .route(
