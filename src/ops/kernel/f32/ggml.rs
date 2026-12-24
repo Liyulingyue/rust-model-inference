@@ -280,7 +280,11 @@ pub mod neon {
             let s1 = vaddq_f32(sum[1], sum[3]);
             let mut sumf = vaddvq_f32(vaddq_f32(s0, s1));
             while i < n_in {
-                sumf += *(weight_ptr.add((row_off + i) * 4) as *const f32) * *input_ptr.add(i);
+                let w = weight_ptr
+                    .add((row_off + i) * 4)
+                    .cast::<f32>()
+                    .read_unaligned();
+                sumf += w * *input_ptr.add(i);
                 i += 1;
             }
             *output_ptr.add(out_idx) = sumf;

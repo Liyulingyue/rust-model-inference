@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) fn validate_cli_flags(options: &CliOptions) -> Result<(), String> {
-    let unsupported = if options.srt {
-        Some("--srt (timestamps are not implemented)")
-    } else if options.out.is_some() {
+    let unsupported = if options.out.is_some() {
         Some("--out (the transcript is written to stdout)")
     } else if options.output.is_some() {
         Some("--output")
@@ -80,6 +78,7 @@ pub(super) fn run_cohere_asr_cli(options: &CliOptions) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| "verbatim".into()),
         max_tokens: options.max_tokens,
+        timestamps: options.srt,
     };
     crate::models::cohere_asr_v2::validate_transcribe_options(&request_options)?;
     let path = options
@@ -90,7 +89,9 @@ pub(super) fn run_cohere_asr_cli(options: &CliOptions) -> Result<(), String> {
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
     let samples =
         decode_pcm16_wav(&wav).map_err(|error| format!("Cohere ASR v2 WAV: {error:?}"))?;
-    let compute = options.compute_policy();
+    let compute = options
+        .compute_policy()
+        .resolve_for_one_shot(crate::models::cohere_asr_v2::ARCH);
     let _scope = compute.enter_legacy_scope();
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let available = std::thread::available_parallelism()
@@ -113,8 +114,39 @@ pub(super) fn run_cohere_asr_cli(options: &CliOptions) -> Result<(), String> {
         loaded.as_secs_f64(),
         (total - loaded).as_secs_f64(),
     );
-    println!("{}", result.text);
+    if options.srt {
+        if let Some(error) = &result.alignment_error {
+            eprintln!("Cohere ASR v2 word timestamps: {error}");
+        }
+        for (index, word) in result.words.iter().enumerate() {
+            println!("{}", srt_entry(index + 1, word));
+        }
+    } else {
+        println!("{}", result.text);
+    }
     Ok(())
+}
+
+/// One SRT entry of a word, with its times in milliseconds.
+fn srt_entry(index: usize, word: &crate::models::cohere_asr_v2::WordTiming) -> String {
+    fn timestamp(milliseconds: i64) -> String {
+        let seconds = milliseconds / 1000;
+        format!(
+            "{:02}:{:02}:{:02},{:03}",
+            seconds / 3600,
+            (seconds % 3600) / 60,
+            seconds % 60,
+            milliseconds % 1000
+        )
+    }
+    let start = (word.start * 1000.0).round() as i64;
+    let end = (word.end * 1000.0).round() as i64;
+    format!(
+        "{index}\n{} --> {}\n{}\n",
+        timestamp(start),
+        timestamp(end),
+        word.text
+    )
 }
 
 #[cfg(test)]
@@ -122,10 +154,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_timestamp_and_output_flags_before_loading() {
+    fn rejects_output_and_sampling_flags_before_loading() {
         let mut options = CliOptions::default();
         options.srt = true;
-        assert!(validate_cli_flags(&options).unwrap_err().contains("--srt"));
+        assert!(validate_cli_flags(&options).is_ok());
         options.srt = false;
         options.out = Some("transcript.txt".into());
         assert!(validate_cli_flags(&options).unwrap_err().contains("--out"));

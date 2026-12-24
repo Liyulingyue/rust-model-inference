@@ -181,11 +181,20 @@ def emit_f32(gguf: GgufWriter, name: str, tensor: Tensor) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def add_tokenizer_metadata(gguf: GgufWriter, model_dir: Path, llm_cfg: dict) -> None:
-    vocab = json.loads((model_dir / "vocab.json").read_text(encoding="utf-8"))
-    added = json.loads((model_dir / "added_tokens.json").read_text(encoding="utf-8"))
-    tok_cfg = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
-    merges = (model_dir / "merges.txt").read_text(encoding="utf-8").splitlines()
+def add_tokenizer_metadata(
+    gguf: GgufWriter,
+    tokenizer_dir: Path,
+    llm_cfg: dict,
+) -> None:
+    vocab = json.loads((tokenizer_dir / "vocab.json").read_text(encoding="utf-8"))
+    added = json.loads((tokenizer_dir / "added_tokens.json").read_text(encoding="utf-8"))
+    tok_cfg = json.loads((tokenizer_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+    merges = (tokenizer_dir / "merges.txt").read_text(encoding="utf-8").splitlines()
+    # Some checkpoints ship the `merges.txt` with the `#version: 0.2` header
+    # (the 1.5B streaming one does). It is not a merge pair, and writing it
+    # into the GGUF would add a bogus merge rank.
+    if merges and merges[0].startswith("#version"):
+        merges = merges[1:]
 
     all_tokens: dict[int, str] = {int(tid): token for token, tid in vocab.items()}
     added_entries = [{"id": int(tid), "content": token} for token, tid in added.items()]
@@ -258,9 +267,11 @@ def export_llm(
     shards: ShardedSafetensors,
     overwrite: bool,
     quant: str = "q8",
+    tokenizer_dir: Path | None = None,
 ) -> None:
     if quant not in _LLM_QUANTS:
         raise ValueError(f"unsupported --quant {quant!r}; choices: {sorted(_LLM_QUANTS)}")
+    tokenizer_dir = tokenizer_dir or model_dir
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     llm_cfg = cfg["decoder_config"]
     n_layer = llm_cfg["num_hidden_layers"]
@@ -287,7 +298,7 @@ def export_llm(
     gguf.add_meta("qwen2.attention.layer_norm_rms_epsilon", llm_cfg["rms_norm_eps"])
     gguf.add_meta("qwen2.rope.dimension_count", n_embd_head)
     gguf.add_meta("qwen2.rope.freq_base", llm_cfg.get("rope_theta", 1_000_000.0))
-    n_vocab = add_tokenizer_metadata(gguf, model_dir, llm_cfg)
+    n_vocab = add_tokenizer_metadata(gguf, tokenizer_dir, llm_cfg)
     gguf.add_meta("qwen2.vocab_size", n_vocab)
 
     embed_kind = quant
@@ -404,27 +415,63 @@ def encoder_tensor_shapes(cfg_side: dict, vae_dim: int) -> dict[str, tuple[int, 
     return shapes
 
 
-def export_mmproj(model_dir: Path, out_path: Path, shards: ShardedSafetensors, overwrite: bool) -> None:
+def export_mmproj(
+    model_dir: Path,
+    out_path: Path,
+    shards: ShardedSafetensors,
+    overwrite: bool,
+) -> None:
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    preproc = json.loads((model_dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     acoustic = cfg["acoustic_tokenizer_config"]
     semantic = cfg["semantic_tokenizer_config"]
     decoder_cfg = cfg["decoder_config"]
     n_embd = decoder_cfg["hidden_size"]
 
+    # The streaming checkpoints publish the frame geometry in
+    # preprocessor_config.json; the offline (non-streaming) checkpoint has
+    # neither that file nor the two config keys, so the official processor
+    # defaults apply (VibeVoiceASRProcessor: 24000 Hz / 3200) and there is
+    # no chunking at all -- chunk_frames = 0 marks the offline mode.
+    preprocessor_path = model_dir / "preprocessor_config.json"
+    if preprocessor_path.is_file():
+        preproc = json.loads(preprocessor_path.read_text(encoding="utf-8"))
+        chunk_frames = int(preproc["chunk_frames"])
+        lookahead_frames = int(preproc["lookahead_frames"])
+    else:
+        preproc = {}
+        chunk_frames = 0
+        lookahead_frames = 0
+    # The upstream processor normalizes the audio level only when the
+    # checkpoint's preprocessor_config.json asks for it. The streaming
+    # checkpoints publish `normalize_audio: false`; the offline checkpoint
+    # ships no preprocessor_config.json, so the processor's default of `true`
+    # applies to it.
+    normalize_audio = bool(preproc.get("normalize_audio", True))
+    # The frame geometry lives in preprocessor_config.json for the streaming
+    # checkpoints; the offline one publishes neither that file nor the two
+    # config keys, so the official processor defaults apply
+    # (VibeVoiceASRProcessor: 24000 Hz / 3200).
+    sample_rate = int(
+        preproc.get("target_sample_rate", cfg.get("target_sample_rate", 24000))
+    )
+    compress_ratio = int(
+        preproc.get("speech_tok_compress_ratio", cfg.get("speech_tok_compress_ratio", 3200))
+    )
+
     gguf = GgufWriter(out_path)
     gguf.add_meta("general.architecture", "clip")
-    gguf.add_meta("general.name", "VibeVoice-ASR-Streaming-7B-mmproj")
+    gguf.add_meta("general.name", f"{model_dir.name}-mmproj")
     gguf.add_meta("general.file_type", 32)  # mostly BF16
     gguf.add_meta("clip.has_vision_encoder", False)
     gguf.add_meta("clip.has_audio_encoder", True)
     gguf.add_meta("clip.has_gen_audio_encoder", False)
     gguf.add_meta("clip.audio.projector_type", "vibevoice_asr")
 
-    gguf.add_meta("vibevoice.sample_rate", cfg["target_sample_rate"])
-    gguf.add_meta("vibevoice.compress_ratio", cfg["speech_tok_compress_ratio"])
-    gguf.add_meta("vibevoice.chunk_frames", preproc["chunk_frames"])
-    gguf.add_meta("vibevoice.lookahead_frames", preproc["lookahead_frames"])
+    gguf.add_meta("vibevoice.sample_rate", sample_rate)
+    gguf.add_meta("vibevoice.compress_ratio", compress_ratio)
+    gguf.add_meta("vibevoice.normalize_audio", normalize_audio)
+    gguf.add_meta("vibevoice.chunk_frames", chunk_frames)
+    gguf.add_meta("vibevoice.lookahead_frames", lookahead_frames)
     gguf.add_meta("vibevoice.llm_hidden_size", n_embd)
     gguf.add_meta("vibevoice.acoustic.vae_dim", cfg["acoustic_vae_dim"])
     gguf.add_meta("vibevoice.semantic.vae_dim", cfg["semantic_vae_dim"])
@@ -494,12 +541,17 @@ def export_model(
     out_dir: Path,
     overwrite: bool,
     quant: str = "q8",
+    tokenizer_dir: Path | None = None,
 ) -> tuple[Path, Path]:
     model_dir = model_dir.resolve()
     out_dir = out_dir.resolve()
-    for name in ("model.safetensors.index.json", "config.json", "vocab.json"):
+    tokenizer_dir = (tokenizer_dir or model_dir).resolve()
+    for name in ("model.safetensors.index.json", "config.json"):
         if not (model_dir / name).is_file():
             raise FileNotFoundError(f"missing required input path: {model_dir / name}")
+    for name in ("vocab.json", "merges.txt", "added_tokens.json", "tokenizer_config.json"):
+        if not (tokenizer_dir / name).is_file():
+            raise FileNotFoundError(f"missing required input path: {tokenizer_dir / name}")
     out_dir.mkdir(parents=True, exist_ok=True)
     llm_path, mmproj_path = output_paths(model_dir, out_dir, quant)
     if not overwrite and (llm_path.exists() or mmproj_path.exists()):
@@ -509,7 +561,7 @@ def export_model(
     print(f"exporting VibeVoice ASR from {model_dir} (quant={quant})")
     shards = ShardedSafetensors(model_dir)
     try:
-        export_llm(model_dir, llm_path, shards, overwrite, quant)
+        export_llm(model_dir, llm_path, shards, overwrite, quant, tokenizer_dir)
         export_mmproj(model_dir, mmproj_path, shards, overwrite)
         covered = set(shards.weight_map)
         # the acoustic tokenizer decoder is intentionally not exported: ASR
@@ -563,11 +615,20 @@ def main() -> None:
         help="LLM precision: bf16/f16/f32/q8_0/q4_0 (default q8_0)",
     )
     parser.add_argument("--out-dir", default=None, help="output directory (default: model dir parent)")
+    parser.add_argument(
+        "--tokenizer-dir",
+        default=None,
+        help="directory holding vocab.json / merges.txt / added_tokens.json / "
+        "tokenizer_config.json (default: the model dir). The offline "
+        "microsoft/VibeVoice-ASR checkpoint ships no tokenizer, so it has to "
+        "be pointed at one.",
+    )
     parser.add_argument("--overwrite", action="store_true", help="replace existing output files")
     args = parser.parse_args()
     model_dir = validated_dir(args.model_dir, must_exist=True)
     out_dir = validated_dir(args.out_dir or str(model_dir.parent), must_exist=False)
-    export_model(model_dir, out_dir, args.overwrite, args.quant)
+    tokenizer_dir = validated_dir(args.tokenizer_dir, must_exist=True) if args.tokenizer_dir else None
+    export_model(model_dir, out_dir, args.overwrite, args.quant, tokenizer_dir)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,70 @@
+{
+  "cases": [
+    {
+      "name": "greeting",
+      "prompt": "你好，请介绍一下你自己。",
+      "limit": 32
+    },
+    {
+      "name": "history",
+      "prompt": "请用三点介绍人工智能的发展历史，并说明今天的现状。",
+      "limit": 32
+    },
+    {
+      "name": "arithmetic",
+      "prompt": "1+1 等于几？只回答数字。",
+      "limit": 8
+    },
+    {
+      "name": "translation",
+      "prompt": "把「今天天气很好」翻译成英文。",
+      "limit": 16
+    },
+    {
+      "name": "poem",
+      "prompt": "写一句关于秋天的诗。",
+      "limit": 24
+    },
+    {
+      "name": "capital",
+      "prompt": "中国的首都是哪里？顺带说说它的历史。",
+      "limit": 32
+    },
+    {
+      "name": "code",
+      "prompt": "用 Python 写一个打印斐波那契数列的函数，只要代码。",
+      "limit": 48
+    },
+    {
+      "name": "science",
+      "prompt": "为什么天空是蓝色的？用三句话解释。",
+      "limit": 48
+    }
+  ],
+  "answers": {
+    "greeting": [
+      "你好！我是通义千问（Qwen），由阿里巴巴通义实验室自主研发的大语言模型。\n\n**我能做什么：**\n\n- **对话交流**"
+    ],
+    "history": [
+      "人工智能（AI）的发展是一段充满起伏与突破的旅程。以下通过三个关键阶段为您梳理其历史，并解析当前的现状：\n\n### 一"
+    ],
+    "arithmetic": [
+      "2"
+    ],
+    "translation": [
+      "The user's message is in Chinese: \"把「今天天气很好」翻译成"
+    ],
+    "poem": [
+      "autumn leaves gently fall,\n painting the world in gold and thrall.\n a crisp breeze whispers through the air,"
+    ],
+    "capital": [
+      "中国的首都北京，有着超过800年的建都历史。金朝于1153年在此建立“中都”，元朝忽必"
+    ],
+    "code": [
+      "```python\ndef fibonacci(n):\n    \"\"\"打印前 n 项斐波那契数列\"\"\"\n    a, b = 0, 1\n for _ in range(n):\n        print(a, end=' ')"
+    ],
+    "science": [
+      "阳光由各种颜色组成，当它进入大气层时，波长较短的蓝光会被空气分子向各个方向散射得更强烈（瑞散射），而波长较长的红光则 mostly 直线穿过。这种被散射的蓝光充满整个"
+    ]
+  }
+}

@@ -45,6 +45,15 @@ qemu=${CI_AARCH64_QEMU:-qemu-aarch64}
 sysroot=${CI_AARCH64_SYSROOT:-/usr/aarch64-linux-gnu}
 
 filters=()
+# Every line of the list below is a filter -- the drift check matches each
+# one against the emulator's test names, so a comment inside the list would
+# read as a filter that matches nothing. Keep the notes above the list.
+#
+# The two grouped-rows tests carry the Q5_0 and Q5_1 fixtures. They are here
+# because the four-row Q4_0 fast path only exists on aarch64
+# (`scalar_q4_0_bytes` is `#[cfg(target_arch = "aarch64")]`): an x86 runner
+# never enters it, so the grouped-rows tests cannot see a wrong block stride
+# there, and without naming them the aarch64 job would not run them at all.
 while read -r name; do
   [[ -n "$name" ]] && filters+=("$name")
 done <<'LIST'
@@ -55,6 +64,9 @@ ops::kernel::f32::neon_q8
 ops::kernel::q1_0::neon
 ops::matmul::neon_tests::neon_dot_f32_matches_ggml_four_accumulator_reduction
 ops::matmul::neon_tests::neon_f16_attention_dot
+ops::matmul::neon_tests::prepared_rows_match_sequential_matmul_bits_and_reuse_storage
+ops::matmul::neon_tests::prepared_group_matches_mixed_format_sequential_bits
+ops::activation::gelu::tests::gelu_ggml_f16_approx
 ops::quant::neon_k
 ops::quant::neon_parity
 ops::quant::iq_tables

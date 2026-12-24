@@ -1,11 +1,15 @@
-//! Unit tests for AukAudio DSP edits and AukOptions::instruct wiring.
+//! Unit tests for AukAudio DSP edits and the AuK recipe constants.
 //!
 //! These run in <1s each (no GGUF load). They verify:
 //! - pitch_shift: preserves sample count + sample_rate; spectral content shifts
 //! - speed_change: changes sample count by 1/rate; preserves sample_rate
 //! - volume_change: amplitude scales by 10^(dB/20)
-//! - Instruct TTS plumbing: the prompt template inserts `<instruct=...>\n` when
-//!   instruct is Some, and the encoder consumes it correctly.
+//! - The recipe constants: the AuK-Flash pinned grid is the upstream sway
+//!   warp at four steps.
+//!
+//! **Not** covered here: the instruct-TTS prompt template. It is built inside
+//! `AukTextEncoder::encode_with_audio`, which needs the real Qwen2.5-Omni
+//! tokenizer and weights, so there is no weight-free way to assert it.
 
 use rust_model_inference::models::diffusion::auk::AukAudio;
 use rust_model_inference::models::diffusion::auk::AukOptions;
@@ -115,12 +119,36 @@ fn volume_change_zero_is_identity() {
     }
 }
 
+/// The two public recipe constants have to agree with each other: the
+/// AuK-Flash grid **is** the upstream sway warp at four steps.
+///
+/// `AukOptions` deliberately has **no** `Default`: the derived zero value
+/// (`sway_sampling_coef: None`) is the *uniform* grid, which is a different
+/// schedule and therefore different numbers, so `..Default::default()`
+/// would silently change the render. That absence is guarded by the
+/// `compile_fail` doctest on the struct; this test pins the values the two
+/// shipped recipes are built from.
 #[test]
-fn auK_options_default_is_instruct_none() {
-    let opts = AukOptions::default();
-    assert!(opts.instruct.is_none());
-    assert_eq!(opts.steps, 0);
-    assert_eq!(opts.sample_rate, 0);
+fn the_flash_grid_is_the_upstream_sway_warp_at_four_steps() {
+    let coefficient = AukOptions::UPSTREAM_SWAY_SAMPLING_COEF;
+    assert_eq!(coefficient, -1.0, "the upstream entry point uses -1.0");
+
+    let steps = 4usize;
+    let pi = std::f32::consts::PI;
+    let warped: Vec<f32> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            t + coefficient * ((pi / 2.0 * t).cos() - 1.0 + t)
+        })
+        .collect();
+    let pinned = rust_model_inference::models::diffusion::auk::FLASH_TIME_GRID;
+    assert_eq!(warped.len(), pinned.len());
+    for (got, want) in warped.iter().zip(pinned.iter()) {
+        assert!(
+            (got - want).abs() < 1e-6,
+            "sway grid {got} != pinned Flash grid {want}"
+        );
+    }
 }
 
 fn count_zero_crossings(samples: &[f64]) -> usize {

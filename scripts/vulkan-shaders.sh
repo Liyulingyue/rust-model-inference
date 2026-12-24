@@ -4,6 +4,17 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_attention
+    stream_bf16
+    stream_bf16_vector
+    stream_filter
+    stream_gate
+    stream_linear
+    stream_map
+    stream_norm
+    stream_q8
+    stream_scan
+    stream_vector
     bias_gelu
     dory
     dory_matmul
@@ -21,10 +32,13 @@ shader_names=(
     trellis
     weight_only_matmul
     weight_only_matmul_extended
+    q4_k_weight_only_tiled
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
     q4_0_matmul_tiled_dp4a_add
+    q4_0_weight_only_tiled
+    q4_0_weight_only_small
     q4_0_matvec_dp4a
     q4_0_folded_matmul
     q4_0_folded_matmul_dp4a
@@ -37,6 +51,19 @@ shader_names=(
     q1_0_matmul
     nvfp4_matmul
     iq4_nl_matmul
+    iq1_m_matmul
+    iq1_s_matmul
+    iq2_s_matmul
+    iq2_xs_matmul
+    iq2_xxs_matmul
+    iq3_s_matmul
+    iq3_xxs_matmul
+    iq4_xs_matmul
+    pack_expert_pairs
+    q4_k_pairs
+    q5_k_pairs
+    q6_k_pairs
+    sigmoid_moe_route
     nemotron_moe_route
     nemotron_moe_reduce
     q5_k_matmul
@@ -50,6 +77,9 @@ shader_names=(
     rms_norm
     rms_norm_compensated
     rms_norm_exact
+    motubrain_rms
+    motubrain_pointwise
+    motubrain_euler
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
@@ -75,6 +105,7 @@ shader_names=(
     keepalive
     silu_mul
     add
+    sigmoid_scale_add
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
@@ -87,8 +118,19 @@ shader_names=(
     attention_scores_tiled
     float_matmul_tiled
     float_matmul_small
+    embedding_rope
+    gated_cached_attention
+    sample_candidates
+    sample_merge
+    sample_pick
+    gated_short_attention
     attention_online
+    attention_online_external
+    attention_online_multi
     attention_online_wide
+    attention_noncausal_math
+    kv_append_external
+    paddleocr_vl_vision
     usvg_vision_attention
     usvg_vision_relative_bias
     usvg_vision_layout
@@ -211,11 +253,42 @@ check_hashes() {
     fi
 }
 
+# The workgroup memory a shader declares has to fit what Vulkan guarantees,
+# or the host has to gate the operator.
+#
+# A device that cannot hold a shader cannot create its pipeline, and the
+# operator pipelines are all created up front -- so a shader the device
+# cannot hold would take the **whole device path** down instead of the one
+# operator declining. Vulkan only guarantees 16 KiB of workgroup memory, so
+# a shader over that needs a gate.
+check_workgroup_memory() {
+    local shader="$1"
+    # The operators whose shader needs more than 16 KiB. Each one has a gate
+    # in `operator_workgroup_bytes` (src/vulkan/ops.rs), and the numbers
+    # there are pinned to the shader source by
+    # `the_gated_operators_shared_memory_matches_their_shaders`. The external
+    # KV kernel is not in the operator table -- it is added on demand -- so
+    # its gate is `online_external_shared_bytes` in the external KV path.
+    case "${shader##*/}" in
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv)
+            return 0
+            ;;
+    esac
+    local bytes
+    bytes=$(python3 "$root_dir/scripts/shader-workgroup-memory.py" "$shader" | cut -f1)
+    if ((bytes > 16384)); then
+        printf "%s: needs %s bytes of workgroup memory; Vulkan only guarantees 16384\n" \
+            "$shader" "$bytes" >&2
+        printf "  give the operator a gate (operator_workgroup_bytes in src/vulkan/ops.rs) or make the shader fit\n" >&2
+        return 1
+    fi
+}
+
 check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {
@@ -253,6 +326,7 @@ case "${1:-check}" in
             rebuilt="$temp_dir/$name.spv"
             spirv-val --target-env vulkan1.1 "$checked_in"
             check_workgroup_limit "$checked_in"
+            check_workgroup_memory "$checked_in"
             if ! compile_shader_or_keep "$name" "$rebuilt" 2>"$temp_dir/$name.log"; then
                 cat "$temp_dir/$name.log" >&2
                 exit 1

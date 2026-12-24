@@ -1,0 +1,36 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(push_constant) uniform P { uint src,dst,width,scale,bias; float eps; } p;
+shared float v[64];
+float reduce(float a) {
+    uint i=gl_LocalInvocationID.x;
+    v[i]=a;
+    barrier();
+    for(uint n=32;n>0;n>>=1) {
+        if(i<n) v[i]+=v[i+n];
+        barrier();
+    }
+    float y=v[0];
+    barrier();
+    return y;
+}
+void main() {
+    uint r=gl_WorkGroupID.x*p.width, i=gl_LocalInvocationID.x;
+    float m=0.0;
+    if(p.bias!=0) {
+        for(uint j=i;j<p.width;j+=64) m+=x[p.src+r+j];
+        m=reduce(m)/float(p.width);
+    }
+    float a=0.0;
+    for(uint j=i;j<p.width;j+=64) {
+        float y=x[p.src+r+j]-m;
+        a=fma(y,y,a);
+    }
+    float inv=inversesqrt(reduce(a)/float(p.width)+p.eps);
+    for(uint j=i;j<p.width;j+=64) {
+        float y=(x[p.src+r+j]-m)*inv*x[p.scale+j];
+        if(p.bias!=0) y+=x[p.bias+j];
+        x[p.dst+r+j]=y;
+    }
+}

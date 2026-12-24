@@ -29,6 +29,9 @@ pub(super) fn encode_qwen35_frame_pairs(
     pool: &Arc<ComputePool>,
 ) -> Result<(Vec<VisionGrid>, Vec<f32>), String> {
     use crate::app::media::ProjectorFamily;
+    if family == ProjectorFamily::EdgeInstant {
+        return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
+    }
     let frames = if is_video {
         if !matches!(
             family,

@@ -106,7 +106,7 @@ impl Audio8GpuCompute {
                 .insert(key, (weight_buffer, bindings));
             bindings
         };
-        let commands = TokenCommands::begin(self.ops.context()).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(self.ops.context()).map_err(|e| e.to_string())?;
         self.ops
             .record_rms_norm_rows(
                 &commands,
@@ -120,6 +120,8 @@ impl Audio8GpuCompute {
                 count,
             )
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         output.copy_from_slice(
             self.ops
@@ -141,10 +143,12 @@ impl Audio8GpuCompute {
         self.ops
             .write_f32(self.silu_up, up)
             .map_err(|e| e.to_string())?;
-        let commands = TokenCommands::begin(self.ops.context()).map_err(|e| e.to_string())?;
+        let mut commands = TokenCommands::begin(self.ops.context()).map_err(|e| e.to_string())?;
         self.ops
             .record_silu_mul_rows(&commands, self.silu_gate, self.silu_up, count, 1)
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         gate.copy_from_slice(
             self.ops

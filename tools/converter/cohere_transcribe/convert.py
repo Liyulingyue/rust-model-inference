@@ -6,6 +6,12 @@ The checkpoint is a BF16 encoder-decoder Transformer:
 * an 8-layer decoder (1024 wide, 8 query / 4 KV heads, cross-attention),
 * a tied 16384-token BPE embedding and a 128-bin log-mel front end.
 
+The smaller ``cohere-transcribe-2.0-nano`` checkpoint keeps the same
+contract with a narrower encoder (768 wide, 24 layers) and a shallower
+decoder (4 layers); both are described by the profile table below, which
+the converter detects from the released ``config.json`` and records in the
+GGUF as ``cohere_asr_v2.profile``.
+
 The converter streams ``model.safetensors``, validates the full tensor
 inventory against the released contract, and writes a self-contained GGUF:
 the tokenizer JSON, the processor contract and the prompt template are
@@ -19,6 +25,9 @@ Usage:
 
     models/.venv/bin/python -m tools.converter.cohere_transcribe.convert \
         models/cohere-transcribe-2.0 models/cohere-transcribe-2.0-bf16.gguf
+
+    models/.venv/bin/python -m tools.converter.cohere_transcribe.convert \
+        models/cohere-transcribe-2.0-nano models/cohere-transcribe-2.0-nano-bf16.gguf
 
     models/.venv/bin/python -m tools.converter.cohere_transcribe.convert \
         models/cohere-transcribe-2.0 models/cohere-transcribe-2.0-q4_k.gguf \
@@ -43,6 +52,9 @@ import numpy as np
 from tools.converter.utils.gguf import (
     GGML_Q4K,
     GGML_Q4_0,
+    GGML_Q4_1,
+    GGML_Q5K,
+    GGML_Q6K,
     GGML_Q8_0,
     GGML_BF16,
     GGML_F16,
@@ -59,20 +71,63 @@ from tools.converter.cohere_transcribe.frontend import frontend_tables
 
 ARCH = "cohere_asr_v2"
 KP = "cohere_asr_v2"
-SOURCE_SHA256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
-SOURCE_BYTES = 4_294_823_566
 TOKENIZER_SHA256 = "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
-CONFIG_SHA256 = "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68"
 PROCESSOR_SHA256 = "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
 GENERATION_SHA256 = "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
 
+# The released checkpoints of the Cohere Transcribe 2 family. The profile is
+# detected from `config.json`, whose SHA256 pins the whole configuration
+# contract; every other hash pins the files the converter reads.
+PROFILES: dict[str, dict] = {
+    "2.0": {
+        "config_sha256": "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68",
+        "source_sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+        "source_bytes": 4_294_823_566,
+        "tensors": 1827,
+        "encoder_hidden_size": 1280,
+        "encoder_layers": 48,
+        "encoder_ffn_dim": 3840,
+        "decoder_layers": 8,
+        "decoder_encoder_hidden_size": 1280,
+        "word_boundary_layer": 24,
+    },
+    "2.0-nano": {
+        "config_sha256": "257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95",
+        "source_sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
+        "source_bytes": 912_147_414,
+        "tensors": 939,
+        "encoder_hidden_size": 768,
+        "encoder_layers": 24,
+        "encoder_ffn_dim": 2304,
+        "decoder_layers": 4,
+        "decoder_encoder_hidden_size": 768,
+        "word_boundary_layer": 18,
+    },
+}
+
 MATRIX_TYPES = {"bf16", "f16", "f32"}
-QUANTIZED_TYPES = {"q8_0", "q4_0", "q4_k"}
-FILE_TYPES = {"f32": 0, "f16": 1, "bf16": 32, "q8_0": 7, "q4_0": 2, "q4_k": 14}
-QUANT_TYPES = {"q8_0": GGML_Q8_0, "q4_0": GGML_Q4_0, "q4_k": GGML_Q4K}
+QUANTIZED_TYPES = {"q8_0", "q4_0", "q4_1", "q4_k", "q5_k", "q6_k"}
+FILE_TYPES = {
+    "f32": 0,
+    "f16": 1,
+    "bf16": 32,
+    "q8_0": 7,
+    "q4_0": 2,
+    "q4_1": 3,
+    "q4_k": 14,
+    "q5_k": 16,
+    "q6_k": 18,
+}
+QUANT_TYPES = {
+    "q8_0": GGML_Q8_0,
+    "q4_0": GGML_Q4_0,
+    "q4_1": GGML_Q4_1,
+    "q4_k": GGML_Q4K,
+    "q5_k": GGML_Q5K,
+    "q6_k": GGML_Q6K,
+}
 
 SKIPPED = [re.compile(r"encoder\.layers\.\d+\.conv\.batch_norm\.num_batches_tracked")]
-UNIMPLEMENTED = [re.compile(r"aux_ctc\..*")]
 CHUNK_BYTES = 8 * 1024 * 1024
 
 
@@ -100,8 +155,20 @@ def require_sha256(path: Path, expected: str) -> None:
     require(actual == expected, f"unexpected {path.name} SHA256 {actual}; expected {expected}")
 
 
-def validate_contract(model_dir: Path) -> tuple[dict, dict, dict, dict, bytes]:
-    require_sha256(model_dir / "config.json", CONFIG_SHA256)
+def detect_profile(model_dir: Path) -> tuple[str, dict]:
+    """The profile of the checkpoint in `model_dir`, detected from its config."""
+    config_path = model_dir / "config.json"
+    require(config_path.is_file(), "missing config.json")
+    digest = sha256_file(config_path)
+    for name, profile in PROFILES.items():
+        if profile["config_sha256"] == digest:
+            return name, profile
+    raise ValueError(f"unknown config.json SHA256 {digest}; expected one of the released profiles")
+
+
+def validate_contract(
+    model_dir: Path, profile: dict
+) -> tuple[dict, dict, dict, dict, bytes]:
     require_sha256(model_dir / "processor_config.json", PROCESSOR_SHA256)
     require_sha256(model_dir / "generation_config.json", GENERATION_SHA256)
     require_sha256(model_dir / "tokenizer.json", TOKENIZER_SHA256)
@@ -128,10 +195,10 @@ def validate_contract(model_dir: Path) -> tuple[dict, dict, dict, dict, bytes]:
     dec = cfg.get("decoder_config", {})
     expected_enc = {
         "model_type": "cohere_asr_v2_encoder",
-        "hidden_size": 1280,
-        "num_hidden_layers": 48,
+        "hidden_size": profile["encoder_hidden_size"],
+        "num_hidden_layers": profile["encoder_layers"],
         "num_attention_heads": 8,
-        "intermediate_size": 3840,
+        "intermediate_size": profile["encoder_ffn_dim"],
         "attention_bias": False,
         "mlp_bias": True,
         "rms_norm_eps": 2.44140625e-10,
@@ -158,7 +225,7 @@ def validate_contract(model_dir: Path) -> tuple[dict, dict, dict, dict, bytes]:
         "model_type": "cohere_asr_v2_decoder",
         "vocab_size": 16384,
         "hidden_size": 1024,
-        "num_hidden_layers": 8,
+        "num_hidden_layers": profile["decoder_layers"],
         "num_attention_heads": 8,
         "num_key_value_heads": 4,
         "head_dim": 128,
@@ -170,7 +237,7 @@ def validate_contract(model_dir: Path) -> tuple[dict, dict, dict, dict, bytes]:
         "pad_token_id": 2,
         "bos_token_id": 4,
         "eos_token_id": 3,
-        "encoder_hidden_size": 1280,
+        "encoder_hidden_size": profile["decoder_encoder_hidden_size"],
     }
     for key, value in expected_dec.items():
         require(dec.get(key) == value, f"decoder_config.{key} is not {value!r}")
@@ -178,6 +245,19 @@ def validate_contract(model_dir: Path) -> tuple[dict, dict, dict, dict, bytes]:
         dec.get("rope_parameters") == {"rope_type": "default", "rope_theta": 10000.0},
         "unexpected decoder RoPE parameters",
     )
+
+    align = cfg.get("alignment_head_config", {})
+    expected_align = {
+        "model_type": "cohere_asr_v2_alignment_head",
+        "word_timestamp_layer": 8,
+        "vocab_size": 14965,
+        "hidden_size": 256,
+        "kernel_size": 5,
+        "word_boundary_dilations": [1, 2, 4, 8],
+        "word_boundary_layer": profile["word_boundary_layer"],
+    }
+    for key, value in expected_align.items():
+        require(align.get(key) == value, f"alignment_head_config.{key} is not {value!r}")
 
     fe = proc.get("feature_extractor", {})
     expected_fe = {
@@ -257,15 +337,15 @@ def validate_contract(model_dir: Path) -> tuple[dict, dict, dict, dict, bytes]:
     return cfg, proc, gen, tok, tokenizer_bytes
 
 
-def source_contract(model_dir: Path):
-    cfg, proc, gen, tok, tokenizer_bytes = validate_contract(model_dir)
+def source_contract(model_dir: Path, profile: dict):
+    cfg, proc, gen, tok, tokenizer_bytes = validate_contract(model_dir, profile)
     model_path = model_dir / "model.safetensors"
     require(model_path.is_file(), "missing model.safetensors")
-    require(model_path.stat().st_size == SOURCE_BYTES, "unexpected model.safetensors size")
-    require_sha256(model_path, SOURCE_SHA256)
+    require(model_path.stat().st_size == profile["source_bytes"], "unexpected model.safetensors size")
+    require_sha256(model_path, profile["source_sha256"])
     source = open_safetensors(model_path)
     header = {name: info for name, info in source.header.items() if name != "__metadata__"}
-    require(len(header) == 1827, "unexpected safetensors tensor count")
+    require(len(header) == profile["tensors"], "unexpected safetensors tensor count")
     metadata = source.header.get("__metadata__") or {}
     require(metadata.get("residual_stream_scale") == "64", "unexpected residual_stream_scale")
     return cfg, proc, gen, tok, tokenizer_bytes, source, header
@@ -282,6 +362,7 @@ def tensor_payload(
     expected_shape: tuple[int, ...],
     *,
     outtype: str,
+    dims: tuple[int, ...] | None = None,
 ) -> tuple[int, tuple[int, ...], bytes]:
     info = source.header[key]
     require(info["dtype"] == "BF16", f"{key}: expected BF16 source, got {info['dtype']}")
@@ -289,21 +370,23 @@ def tensor_payload(
     tensor = source.get(key)
     raw = tensor.raw
     require(len(raw) == math.prod(expected_shape) * 2, f"{key}: truncated payload")
+    shape = gguf_dims(expected_shape) if dims is None else dims
     if outtype == "bf16":
-        return GGML_BF16, gguf_dims(expected_shape), raw
+        return GGML_BF16, shape, raw
     f32 = np.frombuffer(bf16_to_f32_bytes(raw), dtype="<f4")
     if outtype == "f32":
-        return GGML_F32, gguf_dims(expected_shape), f32.astype("<f4").tobytes()
+        return GGML_F32, shape, f32.astype("<f4").tobytes()
     require(outtype == "f16", f"{key}: unsupported matrix type {outtype}")
     require(
         np.isfinite(f32).all() and float(np.abs(f32).max(initial=0.0)) <= 65504.0,
         f"{key}: values do not fit F16",
     )
-    return GGML_F16, gguf_dims(expected_shape), f32.astype("<f2").tobytes()
+    return GGML_F16, shape, f32.astype("<f2").tobytes()
 
 
 def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int, tuple[int, ...], int]]:
-    cfg, proc, gen, tok, tokenizer_bytes, source, header = source_contract(model_dir)
+    profile_name, profile = detect_profile(model_dir)
+    cfg, proc, gen, tok, tokenizer_bytes, source, header = source_contract(model_dir, profile)
     enc = cfg["encoder_config"]
     dec = cfg["decoder_config"]
     n_enc = enc["num_hidden_layers"]
@@ -320,10 +403,11 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
 
     writer = GgufWriter(partial)
     writer.add_meta("general.architecture", ARCH)
-    writer.add_meta("general.name", "Cohere Transcribe 2")
+    writer.add_meta("general.name", "Cohere Transcribe 2" + ("" if profile_name == "2.0" else " Nano"))
     writer.add_meta("general.license", "apache-2.0")
     writer.add_meta("general.file_type", FILE_TYPES[outtype])
-    writer.add_meta(f"{KP}.source_sha256", SOURCE_SHA256)
+    writer.add_meta(f"{KP}.profile", profile_name)
+    writer.add_meta(f"{KP}.source_sha256", profile["source_sha256"])
     writer.add_meta(f"{KP}.vocab_size", cfg["vocab_size"])
     writer.add_meta(f"{KP}.encoder.n_layers", n_enc)
     writer.add_meta(f"{KP}.encoder.d_model", enc["hidden_size"])
@@ -351,6 +435,7 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
     writer.add_meta(f"{KP}.decoder.start_token_id", cfg["decoder_start_token_id"])
     writer.add_meta(f"{KP}.decoder.max_length", int(gen["max_length"]))
     writer.add_meta(f"{KP}.decoder.eos_token_id", cfg["eos_token_id"])
+    writer.add_meta(f"{KP}.decoder.encoder_hidden_size", dec["encoder_hidden_size"])
     writer.add_meta(f"{KP}.residual_stream_scale", 64.0)
     writer.add_meta(f"{KP}.audio.sample_rate", proc["feature_extractor"]["sampling_rate"])
     writer.add_meta(f"{KP}.audio.n_mels", proc["feature_extractor"]["feature_size"])
@@ -369,10 +454,45 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
         f"{KP}.auto_language_token", "<|" + proc["prompt_slots"]["language"]["auto"] + "|>"
     )
     writer.add_meta(f"{KP}.prompt_template", proc["prompt_template"])
-    writer.add_meta(f"{KP}.timestamp_heads", "unimplemented")
+    writer.add_meta(f"{KP}.timestamp_heads", "word_ctc_boundary")
+    align_cfg = cfg["alignment_head_config"]
+    writer.add_meta(
+        f"{KP}.alignment.word_timestamp_layer", int(align_cfg["word_timestamp_layer"])
+    )
+    writer.add_meta(
+        f"{KP}.alignment.word_boundary_layer", int(align_cfg["word_boundary_layer"])
+    )
+    writer.add_meta(f"{KP}.alignment.vocab_size", int(align_cfg["vocab_size"]))
+    writer.add_meta(f"{KP}.alignment.hidden_size", int(align_cfg["hidden_size"]))
+    writer.add_meta(f"{KP}.alignment.kernel_size", int(align_cfg["kernel_size"]))
+    writer.add_meta(
+        f"{KP}.alignment.dilations", [int(value) for value in align_cfg["word_boundary_dilations"]]
+    )
+    alignment_bytes = (model_dir / "alignment_tokenizer" / "tokenizer.json").read_bytes()
+    alignment_json = json.loads(alignment_bytes)
+    alignment_vocab = alignment_json["model"]["vocab"]
+    require("▁" in alignment_vocab, "the alignment tokenizer has no word-start token")
+    blank_id = int(alignment_vocab["▁"])
+    require(
+        blank_id == int(align_cfg["vocab_size"]) - 1,
+        "the alignment tokenizer's blank is not the last class",
+    )
+    writer.add_meta(f"{KP}.alignment.blank_id", blank_id)
+    writer.add_meta(
+        f"{KP}.alignment.boundary_window_frames",
+        int(proc["word_boundary_window_frames"]),
+    )
+    writer.add_meta(
+        f"{KP}.alignment.boundary_penalty", float(proc["word_boundary_penalty"])
+    )
+    writer.add_meta(
+        f"{KP}.alignment.boundary_min_duration_frames",
+        int(proc["word_boundary_min_duration_frames"]),
+    )
 
     writer.add_meta("tokenizer.ggml.model", "huggingface")
     writer.add_meta("tokenizer.huggingface.json", tokenizer_bytes.decode("utf-8"))
+    writer.add_meta("tokenizer.huggingface.alignment_json", alignment_bytes.decode("utf-8"))
     writer.add_meta("tokenizer.ggml.bos_token_id", dec["bos_token_id"])
     writer.add_meta("tokenizer.ggml.eos_token_id", dec["eos_token_id"])
     writer.add_meta("tokenizer.ggml.padding_token_id", dec["pad_token_id"])
@@ -404,8 +524,17 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
             inventory[name] = (GGML_F32, dims, nbytes)
             counts["f32"] += 1
             return
-        require(len(shape) == 2, f"{key}: a projection must be 2-D, got {shape}")
-        dims = gguf_dims(shape)
+        if kind == "conv1x1":
+            # A 1x1 convolution kernel is a projection with a trailing axis
+            # of one; the GGUF keeps the two matrix dimensions.
+            require(
+                len(shape) == 3 and shape[2] == 1,
+                f"{key}: expected a 1x1 kernel, got {shape}",
+            )
+            dims = gguf_dims(shape[:2])
+        else:
+            require(len(shape) == 2, f"{key}: a projection must be 2-D, got {shape}")
+            dims = gguf_dims(shape)
         ggml_type = {
             "bf16": GGML_BF16,
             "f16": GGML_F16,
@@ -415,7 +544,7 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
 
         def chunks() -> Iterator[bytes]:
             actual_type, actual_dims, raw = tensor_payload(
-                source, key, shape, outtype=matrix_type
+                source, key, shape, outtype=matrix_type, dims=dims
             )
             require(actual_type == ggml_type, f"{key}: unexpected output type")
             require(actual_dims == dims, f"{key}: unexpected output dims")
@@ -519,16 +648,42 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
             add(f"{dst}.ffn_{projection}.weight", f"{src}.ffn.{projection}_proj.weight")
     add("dec.out_norm.weight", f"{dp}.final_norm.weight", "f32")
 
+    # The word timestamp (CTC) head and the word boundary head. The CTC head
+    # is a 1x1 convolution over the encoder's block 8 output, so its weight
+    # is a plain projection; the boundary head is a small dilated CNN over
+    # the spectrogram frames.
+    alignment_hidden = enc["hidden_size"]
+    alignment_width = 256
+    add("align.ts.head.weight", "aux_ctc.heads.8.net.1.weight", "conv1x1")
+    add("align.ts.head.bias", "aux_ctc.heads.8.net.1.bias", "f32")
+    add("align.bnd.proj.weight", "aux_ctc.boundary_head.enc_proj.weight")
+    add("align.bnd.proj.bias", "aux_ctc.boundary_head.enc_proj.bias", "f32")
+    add("align.bnd.sub", "aux_ctc.boundary_head.sub", "f32")
+    add("align.bnd.mel.weight", "aux_ctc.boundary_head.mel_proj.weight", "f32")
+    add("align.bnd.mel.bias", "aux_ctc.boundary_head.mel_proj.bias", "f32")
+    for block in range(4):
+        src = f"aux_ctc.boundary_head.blocks.{block}"
+        dst = f"align.bnd.blk.{block}"
+        add(f"{dst}.norm.weight", f"{src}.norm.weight", "f32")
+        add(f"{dst}.norm.bias", f"{src}.norm.bias", "f32")
+        add(f"{dst}.conv.weight", f"{src}.conv.weight", "f32")
+        add(f"{dst}.conv.bias", f"{src}.conv.bias", "f32")
+        add(f"{dst}.pw.weight", f"{src}.pw.weight", "f32")
+        add(f"{dst}.pw.bias", f"{src}.pw.bias", "f32")
+    add("align.bnd.out.weight", "aux_ctc.boundary_head.out.weight", "f32")
+    add("align.bnd.out.bias", "aux_ctc.boundary_head.out.bias", "f32")
+    require(alignment_hidden == enc["hidden_size"], "unexpected encoder width")
+    require(alignment_width == 256, "unexpected alignment head width")
+
     leftover = [
         name
         for name in header
-        if name not in used
-        and not any(pattern.fullmatch(name) for pattern in SKIPPED + UNIMPLEMENTED)
+        if name not in used and not any(pattern.fullmatch(name) for pattern in SKIPPED)
     ]
     require(not leftover, f"{len(leftover)} tensors were not converted: {leftover[:8]}")
     skipped = [name for name in header if name not in used]
     if skipped:
-        print(f"skipped {len(skipped)} training/timestamp tensors (timestamps are unimplemented)")
+        print(f"skipped {len(skipped)} training tensors (batch-norm counters)")
 
     partial.touch(exist_ok=False)
     try:
@@ -546,11 +701,17 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
 
         if actual_output.exists():
             raise FileExistsError(actual_output)
+        # The word timestamp heads are a few kilobytes of small matrices
+        # and they decide the word boundaries, so they keep their float
+        # type instead of crossing to a 4-bit block format.
+        keep = ("dec.emb.weight",) + tuple(
+            sorted(name for name in inventory if name.startswith("align."))
+        )
         quantize_gguf(
             output,
             actual_output,
             target_format=outtype,
-            keep=("dec.emb.weight",),
+            keep=keep,
             progress_every=200,
         )
         output.unlink()
@@ -570,6 +731,10 @@ def expected_quantized_inventory(
             final_type = GGML_F32
         elif name == "dec.emb.weight":
             final_type = GGML_BF16
+        elif name.startswith("align."):
+            # The timestamp heads stay in their source float type; see
+            # the `keep` list in `convert`.
+            final_type = ggml_type
         else:
             require(target is not None, f"missing quantized type for {outtype}")
             final_type = target
@@ -585,8 +750,21 @@ def verify(
     metadata, tensors = _read_gguf(output)
     require(metadata.get("general.architecture") == ARCH, "wrong GGUF architecture")
     require(metadata.get("general.file_type") == FILE_TYPES[outtype], "wrong GGUF file type")
-    require(metadata.get(f"{KP}.source_sha256") == SOURCE_SHA256, "wrong source SHA256")
-    require(metadata.get(f"{KP}.timestamp_heads") == "unimplemented", "unexpected timestamp heads")
+    profile_name = metadata.get(f"{KP}.profile")
+    require(profile_name in PROFILES, f"unknown Cohere ASR v2 profile {profile_name!r}")
+    profile = PROFILES[profile_name]
+    require(
+        metadata.get(f"{KP}.source_sha256") == profile["source_sha256"],
+        "wrong source SHA256",
+    )
+    require(
+        metadata.get(f"{KP}.timestamp_heads") == "word_ctc_boundary",
+        "unexpected timestamp heads",
+    )
+    require(
+        "tokenizer.huggingface.alignment_json" in metadata,
+        "missing embedded alignment tokenizer",
+    )
     require("tokenizer.huggingface.json" in metadata, "missing embedded tokenizer")
     expected = expected_quantized_inventory(inventory, outtype)
     require(set(tensors) == set(expected), "GGUF tensor inventory differs from the contract")

@@ -358,7 +358,7 @@ impl<'model> YuE2VulkanSession<'model> {
         // their workgroups fixed (see docs/usage/yue2.md, Vulkan history section).
         let profile = std::env::var("YUE2_GPU_PROFILE").is_ok();
         let t_start = std::time::Instant::now();
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         self.ops.write_f32(self.layout.x, input)?;
         for row in 0..rows {
             fill_rope_neox(
@@ -439,6 +439,7 @@ impl<'model> YuE2VulkanSession<'model> {
                 kv_count,
                 rows,
                 kv_count,
+                false,
             )?;
             self.ops.record_attention_rows(
                 &commands,
@@ -568,6 +569,8 @@ impl<'model> YuE2VulkanSession<'model> {
             1,
         )?;
         let t_submit = std::time::Instant::now();
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let t_read = std::time::Instant::now();
         self.ops

@@ -38,8 +38,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.converter.cohere_transcribe.frontend import frontend_tables
-
-SOURCE_SHA256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+from tools.converter.cohere_transcribe.convert import PROFILES, detect_profile
 
 
 class Weights:
@@ -49,8 +48,9 @@ class Weights:
             for chunk in iter(lambda: source.read(1 << 20), b""):
                 digest.update(chunk)
         actual = digest.hexdigest()
-        if actual != SOURCE_SHA256:
-            raise ValueError(f"model.safetensors SHA256 {actual}; expected {SOURCE_SHA256}")
+        expected = source_sha256(path.parent)
+        if actual != expected:
+            raise ValueError(f"model.safetensors SHA256 {actual}; expected {expected}")
         self.f = safe_open(path, framework="pt")
         self.meta = self.f.metadata() or {}
 
@@ -59,6 +59,12 @@ class Weights:
 
     def has(self, k):
         return k in self.f.keys()
+
+
+def source_sha256(model_dir):
+    """The released SHA256 of the checkpoint of `model_dir`, by its profile."""
+    _name, profile = detect_profile(Path(model_dir))
+    return profile["source_sha256"]
 
 
 def rms_norm(x, w, eps):

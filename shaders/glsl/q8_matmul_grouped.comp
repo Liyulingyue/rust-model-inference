@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 64) in;
 
@@ -17,6 +18,8 @@ layout(push_constant) uniform PC {
     uint group_count; uint reduction_mode; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
     uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
 } pc;
+
+#include "routed_weight_row.glsl"
 
 const uint CHUNK_BLOCKS = 64u;
 shared uint input_words[CHUNK_BLOCKS * 8u];
@@ -50,7 +53,7 @@ uint weight_word(uint slot, uint index) {
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint token_row = gl_WorkGroupID.z / pc.group_count;
+    uint token_row = routed_activation_row();
     uint slot = gl_WorkGroupID.z % pc.group_count;
     if (slot >= pc.group_count) return;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + lane;
@@ -67,7 +70,9 @@ void main() {
     // identical, because a non-MoE stack keeps expert_count at zero.
     uint expert_index = 0u;
     if (pc.expert_count != 0u) {
-        uint expert = arena.data[pc.expert_ids_word + token_row * pc.expert_used + pc.expert_slot];
+        uint index = routed_all_slots() ? gl_WorkGroupID.z / pc.group_count
+                                        : token_row * pc.expert_used + pc.expert_slot;
+        uint expert = arena.data[pc.expert_ids_word + index];
         expert_index = min(expert, pc.expert_count - 1u);
     }
     row_offset += expert_index * (rows * blocks_per_row * 34u);
@@ -127,5 +132,5 @@ void main() {
     uint output_word = slot == 0u
         ? pc.output0_word
         : (slot == 1u ? pc.output1_word : pc.output2_word);
-    arena.data[output_word + token_row * (slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride)) + row] = floatBitsToUint(sum);
+    arena.data[output_word + routed_output_offset(rows, (slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride))) + row] = floatBitsToUint(sum);
 }

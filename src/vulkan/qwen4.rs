@@ -9,11 +9,137 @@ use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
     qwen4_attn::{AttentionLayerInput, AttentionRuntime},
+    qwen4_gdn::{GdnLayerInput, GdnShape},
     qwen4_hc::{HcLayerRuntime, HcRuntime, MixerInput},
     qwen4_moe::{MoeLayerInput, MoeRuntime},
     BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
 };
 use crate::vulkan::VulkanContext;
+
+/// The mixer weights of every layer, in the order the chain records them.
+///
+/// Two mixers per layer: the attention mixer first, the feed-forward mixer
+/// second. The layer index `il` owns `il * 2` and `il * 2 + 1`.
+pub(crate) fn hc_mixer_inputs<'a>(
+    trunk: &'a HybridTrunk<'a>,
+) -> Result<Vec<MixerInput<'a>>, String> {
+    let mut mixers = Vec::new();
+    for layer in &trunk.layers {
+        let ql = layer.qwen4.as_ref().ok_or("missing Qwen4 layer weights")?;
+        mixers.push(MixerInput {
+            gamma: &ql.hc_attn_norm,
+            down: &ql.hc_attn_down,
+            up: &ql.hc_attn_up,
+            inject: Some(&ql.hc_attn_inject),
+        });
+        mixers.push(MixerInput {
+            gamma: &ql.hc_ffn_norm,
+            down: &ql.hc_ffn_down,
+            up: &ql.hc_ffn_up,
+            inject: Some(&ql.hc_ffn_inject),
+        });
+    }
+    Ok(mixers)
+}
+
+/// The attention projections of every layer.
+///
+/// A recurrent layer has no dense attention, so it gets no entry.
+pub(crate) fn attention_inputs<'a>(
+    trunk: &'a HybridTrunk<'a>,
+) -> Vec<Option<AttentionLayerInput<'a>>> {
+    trunk
+        .layers
+        .iter()
+        .map(|layer| match (&layer.wq, &layer.wk, &layer.wv) {
+            (Some(q), Some(k), Some(v)) => Some(AttentionLayerInput { q, k, v }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The routed expert tables of every layer.
+pub(crate) fn moe_inputs<'a>(trunk: &'a HybridTrunk<'a>) -> Result<Vec<MoeLayerInput<'a>>, String> {
+    let mut layers = Vec::with_capacity(trunk.layers.len());
+    // The shared expert's weights stay off the device while the host owns
+    // the shared term: 137 MB and 164 descriptor sets for a path that is
+    // not taken.
+    let shared = crate::vulkan::qwen4_chain::shared_expert_on_device();
+    for layer in &trunk.layers {
+        let moe = layer.moe.as_ref().ok_or("missing Qwen4 routed experts")?;
+        let mut input = MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?;
+        if !shared {
+            input.shared_gate = None;
+            input.shared_up = None;
+            input.shared_down = None;
+            input.shared_gate_inp = None;
+        }
+        layers.push(input);
+    }
+    Ok(layers)
+}
+
+/// The recurrent layers' weights and shapes, for the device chain.
+///
+/// The recurrent layers are the ones with a state: they keep a convolution
+/// state and a scan state, and the device keeps both.
+pub(crate) fn gdn_inputs<'a>(
+    trunk: &'a HybridTrunk<'a>,
+) -> Result<(GdnShape, Vec<GdnLayerInput<'a>>), String> {
+    let config = &trunk.config;
+    let shape = GdnShape {
+        n_embd: config.n_embd,
+        conv_dim: config.conv_dim(),
+        key_dim: config.key_dim(),
+        value_dim: config.value_dim(),
+        d_conv: config.ssm_d_conv,
+        n_group: config.ssm_n_group,
+        dt_rank: config.ssm_dt_rank,
+        head_v_dim: config.ssm_d_inner / config.ssm_dt_rank,
+        eps: config.norm_eps,
+        layer_count: config
+            .is_recurrent
+            .iter()
+            .filter(|recurrent| **recurrent)
+            .count(),
+    };
+    let mut layers = Vec::new();
+    for (index, layer) in trunk.layers.iter().enumerate() {
+        if !config.is_recurrent[index] {
+            continue;
+        }
+        layers.push(GdnLayerInput {
+            qkv: layer.wqkv.as_ref().ok_or("missing recurrent QKV weight")?,
+            gate: layer
+                .wqkv_gate
+                .as_ref()
+                .ok_or("missing recurrent gate weight")?,
+            beta: layer
+                .ssm_beta
+                .as_ref()
+                .ok_or("missing recurrent beta weight")?,
+            alpha: layer
+                .ssm_alpha
+                .as_ref()
+                .ok_or("missing recurrent alpha weight")?,
+            output: layer
+                .ssm_out
+                .as_ref()
+                .ok_or("missing recurrent output weight")?,
+            conv: layer
+                .ssm_conv1d
+                .as_ref()
+                .ok_or("missing recurrent convolution weight")?,
+            dt: layer.ssm_dt.as_ref().ok_or("missing recurrent step size")?,
+            a: layer.ssm_a.as_ref().ok_or("missing recurrent decay")?,
+            norm: layer
+                .ssm_norm
+                .as_ref()
+                .ok_or("missing recurrent output normalization")?,
+        });
+    }
+    Ok((shape, layers))
+}
 
 /// The in-layer hyper-connection adapter.
 ///
@@ -65,22 +191,7 @@ impl VulkanLayers {
         }
         let config = &trunk.config;
         let q4 = config.qwen4.as_ref().ok_or("missing Qwen4 config")?;
-        let mut mixers = Vec::new();
-        for layer in &trunk.layers {
-            let ql = layer.qwen4.as_ref().ok_or("missing Qwen4 layer weights")?;
-            mixers.push(MixerInput {
-                gamma: &ql.hc_attn_norm,
-                down: &ql.hc_attn_down,
-                up: &ql.hc_attn_up,
-                inject: Some(&ql.hc_attn_inject),
-            });
-            mixers.push(MixerInput {
-                gamma: &ql.hc_ffn_norm,
-                down: &ql.hc_ffn_down,
-                up: &ql.hc_ffn_up,
-                inject: Some(&ql.hc_ffn_inject),
-            });
-        }
+        let mixers = hc_mixer_inputs(trunk)?;
         let runtime = HcLayerRuntime::new(
             self.context,
             rows,
@@ -242,13 +353,7 @@ impl VulkanAttention {
         if self.runtime.is_some() {
             return Ok(());
         }
-        let mut layers = Vec::with_capacity(trunk.layers.len());
-        for layer in &trunk.layers {
-            layers.push(match (&layer.wq, &layer.wk, &layer.wv) {
-                (Some(q), Some(k), Some(v)) => Some(AttentionLayerInput { q, k, v }),
-                _ => None,
-            });
-        }
+        let layers = attention_inputs(trunk);
         let started = std::time::Instant::now();
         let runtime = AttentionRuntime::new(self.context, rows, trunk.config.n_embd, &layers)
             .map_err(|e| e.to_string())?;
@@ -297,11 +402,13 @@ impl VulkanAttention {
             .as_mut()
             .ok_or("the device attention runtime is not built")?;
         runtime.write_input(input).map_err(|e| e.to_string())?;
-        let commands =
+        let mut commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         runtime.read(rows, q, k, v).map_err(|e| e.to_string())?;
         if keepalive > 0 {
@@ -381,11 +488,7 @@ impl VulkanMoe {
             .moe
             .as_ref()
             .ok_or("missing Qwen4 expert parameters")?;
-        let mut layers = Vec::with_capacity(trunk.layers.len());
-        for layer in &trunk.layers {
-            let moe = layer.moe.as_ref().ok_or("missing Qwen4 routed experts")?;
-            layers.push(MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?);
-        }
+        let layers = moe_inputs(trunk)?;
         let started = std::time::Instant::now();
         let runtime = MoeRuntime::new(
             self.context,
@@ -455,13 +558,15 @@ impl VulkanMoe {
         runtime.write_input(input).map_err(|e| e.to_string())?;
         let write_us = write_started.elapsed().as_micros();
         let record_started = std::time::Instant::now();
-        let commands =
+        let mut commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
         let record_us = record_started.elapsed().as_micros();
         let submit_started = std::time::Instant::now();
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let submit_us = submit_started.elapsed().as_micros();
         let read_started = std::time::Instant::now();
@@ -615,7 +720,11 @@ pub(crate) enum VulkanOutput {
 }
 
 impl VulkanOutput {
-    pub(crate) fn for_session(policy: ComputePolicy, weight: &Weight<'_>) -> Option<Self> {
+    pub(crate) fn for_session(
+        policy: ComputePolicy,
+        weight: &Weight<'_>,
+        chain: bool,
+    ) -> Option<Self> {
         let head = std::env::var("RMI_QWEN4_VULKAN_HEAD").as_deref() == Ok("1");
         let mut hc = std::env::var("RMI_QWEN4_VULKAN_HC").as_deref() == Ok("1");
         if policy == ComputePolicy::Auto
@@ -625,7 +734,11 @@ impl VulkanOutput {
             eprintln!("[Qwen4 Vulkan HC] disabled with RMI_F32_ACTIVATIONS or RMI_SCALAR");
             hc = false;
         }
-        let kind = select(policy, head, hc)?;
+        // The chain keeps the residual on the device, so the final mixer
+        // cannot read the host's copy and the whole head stays on the host.
+        // The vocabulary projection does not touch the residual: it is the
+        // last big read of a token, and the device does it 2.4x faster.
+        let kind = select(policy, head || chain, hc)?;
         let label = if kind == OutputKind::Mixer {
             "HC"
         } else {
@@ -755,6 +868,7 @@ impl VulkanOutput {
 pub(crate) struct VulkanHead {
     runtime: BatchedLinearRuntime,
     spec: GpuMatmulSpec,
+    layout: crate::vulkan::ops::GpuWeightLayout,
 }
 
 impl VulkanHead {
@@ -768,9 +882,23 @@ impl VulkanHead {
             GpuWeightFormat::Q8_0 => context.validate_q8_0_activation_contract()?,
             other => return Err(format!("unvalidated output projection format {other:?}")),
         }
+        // The vocabulary projection is the last big read of a token, and it
+        // has as many output rows as the model has words: the transposed
+        // layout reads them 2.4x faster and keeps the reduction order, so
+        // the logits are the same.
+        let layout = crate::vulkan::ops::dense_projection_layout(
+            context,
+            spec.format,
+            weight.n_in,
+            weight.n_out,
+        );
         let runtime = BatchedLinearRuntime::new(context, 1, weight.n_in, weight.n_out, 2)
             .map_err(|e| e.to_string())?;
-        Ok(Self { runtime, spec })
+        Ok(Self {
+            runtime,
+            spec,
+            layout,
+        })
     }
 
     fn forward(
@@ -793,7 +921,7 @@ impl VulkanHead {
             .weight_bytes()
             .ok_or("output has no packed weight bytes")?;
         self.runtime
-            .matmul_rows(
+            .matmul_rows_in_layout(
                 bytes,
                 self.spec,
                 hidden,
@@ -802,6 +930,7 @@ impl VulkanHead {
                 weight.n_out,
                 logits,
                 None,
+                self.layout,
             )
             .map_err(|e| e.to_string())?;
         if logits.iter().any(|v| !v.is_finite()) {

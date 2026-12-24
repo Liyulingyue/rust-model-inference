@@ -1,0 +1,68 @@
+{
+  "date": "2026-12-17",
+  "host": {
+    "cpu": "Apple M4",
+    "gpu": "Apple M4",
+    "ram_gib": 16,
+    "os": "macOS 27.2.1 (26B131), arm64",
+    "vulkan_loader": "1.4.363",
+    "icd": "MoltenVK 1.4.2"
+  },
+  "fixture": {
+    "prompt": "A red kite in the wind.",
+    "negative_prompt": "blur",
+    "width": 16,
+    "height": 16,
+    "frames": 5,
+    "fps": 16,
+    "steps": 4,
+    "seed": 42,
+    "guidance": 5,
+    "shift": 5,
+    "solver": "unipc"
+  },
+  "native": {
+    "profile": "release-fast",
+    "threads": 8,
+    "parity_trace": true,
+    "compute_trace": true
+  },
+  "oracle_f32": {
+    "torch": "2.8.0",
+    "threads": 4,
+    "text_seconds": 51.37,
+    "dit_seconds": 44.09,
+    "vae_and_encode_seconds": 2.92,
+    "total_seconds": 98.38
+  },
+  "notes": "Single measurements on the same host with background load and different cache state. CLI includes loading and encoding. HTTP request duration starts after health check. Device counters stop at the last traced DiT operation.",
+  "samples": [
+    {"format": "f32", "backend": "cpu", "cli_seconds": 90.084, "http_request_seconds": 61.732, "http_startup_and_request_seconds": 64.068, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "f32", "backend": "auto", "cli_seconds": 183.115, "http_request_seconds": 144.17, "http_startup_and_request_seconds": 145.643, "static_upload_bytes": 20173554752, "traced_submissions": 937},
+    {"format": "f32", "backend": "vulkan", "cli_seconds": 206.436, "http_request_seconds": 229.495, "http_startup_and_request_seconds": 231.626, "static_upload_bytes": 24193008704, "traced_submissions": 2345},
+    {"format": "f16", "backend": "cpu", "cli_seconds": 42.446, "http_request_seconds": 40.747, "http_startup_and_request_seconds": 42.863, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "f16", "backend": "auto", "cli_seconds": 44.659, "http_request_seconds": 28.608, "http_startup_and_request_seconds": 29.646, "static_upload_bytes": 10086777920, "traced_submissions": 937},
+    {"format": "f16", "backend": "vulkan", "cli_seconds": 98.213, "http_request_seconds": 73.639, "http_startup_and_request_seconds": 75.194, "static_upload_bytes": 12096504896, "traced_submissions": 2345},
+    {"format": "bf16", "backend": "cpu", "cli_seconds": 37.742, "http_request_seconds": 37.017, "http_startup_and_request_seconds": 39.111, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "bf16", "backend": "auto", "cli_seconds": 71.882, "http_request_seconds": 74.745, "http_startup_and_request_seconds": 75.993, "static_upload_bytes": 10086777920, "traced_submissions": 937},
+    {"format": "bf16", "backend": "vulkan", "cli_seconds": 85.207, "http_request_seconds": 122.573, "http_startup_and_request_seconds": 124.751, "static_upload_bytes": 12096504896, "traced_submissions": 2345},
+    {"format": "q8_0", "backend": "cpu", "cli_seconds": 30.041, "http_request_seconds": 28.07, "http_startup_and_request_seconds": 30.232, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "q8_0", "backend": "auto", "cli_seconds": 15.162, "http_request_seconds": 15.319, "http_startup_and_request_seconds": 15.694, "static_upload_bytes": 5358601280, "traced_submissions": 937},
+    {"format": "q8_0", "backend": "vulkan", "cli_seconds": 40.589, "http_request_seconds": 24.281, "http_startup_and_request_seconds": 24.658, "static_upload_bytes": 6426268736, "traced_submissions": 2345},
+    {"format": "q4_0", "backend": "cpu", "cli_seconds": 28.561, "http_request_seconds": 24.229, "http_startup_and_request_seconds": 26.325, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "q4_0", "backend": "auto", "cli_seconds": 37.582, "http_request_seconds": 34.695, "http_startup_and_request_seconds": 36.753, "static_upload_bytes": 2836907072, "traced_submissions": 937},
+    {"format": "q4_0", "backend": "vulkan", "cli_seconds": 61.824, "http_request_seconds": 50.6, "http_startup_and_request_seconds": 53.83, "static_upload_bytes": 3402142784, "traced_submissions": 2345},
+    {"format": "q4_1", "backend": "cpu", "cli_seconds": 25.118, "http_request_seconds": 28.975, "http_startup_and_request_seconds": 31.264, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "q4_1", "backend": "auto", "cli_seconds": 15.741, "http_request_seconds": 15.322, "http_startup_and_request_seconds": 15.749, "static_upload_bytes": 3152118848, "traced_submissions": 937},
+    {"format": "q4_1", "backend": "vulkan", "cli_seconds": 35.152, "http_request_seconds": 25.787, "http_startup_and_request_seconds": 26.163, "static_upload_bytes": 3780158528, "traced_submissions": 2345},
+    {"format": "q4_k", "backend": "cpu", "cli_seconds": 32.294, "http_request_seconds": 29.215, "http_startup_and_request_seconds": 31.595, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "q4_k", "backend": "auto", "cli_seconds": 16.348, "http_request_seconds": 16.09, "http_startup_and_request_seconds": 16.44, "static_upload_bytes": 2836907072, "traced_submissions": 937},
+    {"format": "q4_k", "backend": "vulkan", "cli_seconds": 35.525, "http_request_seconds": 26.524, "http_startup_and_request_seconds": 26.878, "static_upload_bytes": 3402480704, "traced_submissions": 2345},
+    {"format": "q5_k", "backend": "cpu", "cli_seconds": 36.692, "http_request_seconds": 32.67, "http_startup_and_request_seconds": 34.843, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "q5_k", "backend": "auto", "cli_seconds": 17.187, "http_request_seconds": 20.099, "http_startup_and_request_seconds": 20.474, "static_upload_bytes": 3467330624, "traced_submissions": 937},
+    {"format": "q5_k", "backend": "vulkan", "cli_seconds": 37.022, "http_request_seconds": 27.417, "http_startup_and_request_seconds": 27.794, "static_upload_bytes": 4158499904, "traced_submissions": 2345},
+    {"format": "q6_k", "backend": "cpu", "cli_seconds": 52.633, "http_request_seconds": 39.183, "http_startup_and_request_seconds": 42.71, "static_upload_bytes": 0, "traced_submissions": 0},
+    {"format": "q6_k", "backend": "auto", "cli_seconds": 22.933, "http_request_seconds": 17.748, "http_startup_and_request_seconds": 18.128, "static_upload_bytes": 4137155648, "traced_submissions": 937},
+    {"format": "q6_k", "backend": "vulkan", "cli_seconds": 44.031, "http_request_seconds": 33.708, "http_startup_and_request_seconds": 34.403, "static_upload_bytes": 4961770304, "traced_submissions": 2345}
+  ]
+}

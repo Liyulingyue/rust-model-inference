@@ -801,6 +801,9 @@ pub(super) fn prefill_matmul_rows(
         }
         return Ok(());
     }
+    // The executor is not the one running this projection, so the input
+    // check is ours to make.
+    ensure_finite_input(name, input)?;
     prepared.prepare(
         input,
         rows,
@@ -854,6 +857,9 @@ fn matmul_group_rows<const N: usize>(
                 .map_err(|error| error.to_string());
         }
     }
+    // The executor is not the one running this group, so the input check
+    // is ours to make.
+    ensure_finite_input(projections[0].0, input)?;
     let need_q8 = projections
         .iter()
         .any(|(_, weight, _)| weight.needs_q8_0_activation());
@@ -958,6 +964,7 @@ pub(super) fn matmul(
             weight.n_out
         ));
     }
+    ensure_finite_input(name, input)?;
     if weight.ggml_type == GGMLType::F32 {
         let values = weight
             .kernel
@@ -1654,7 +1661,7 @@ pub(super) fn softcap(value: f32, cap: f32) -> f32 {
 pub(super) fn ggml_geglu_fp16_inplace(gate: &mut [f32], up: &[f32]) {
     // Scalar reference; matches llama.cpp GEGLU with f16 GELU table entries.
     //
-    // === TODO-002: SIMD GeGLU (`tanh_approx`) ===
+    // === TODO-002: SIMD GeGLU (`tanh_approx`) — 已结案 ===
     //
     // An AVX2+F16C SIMD version was prototyped (see git history) but
     // reverted because tanh lacks native SIMD on x86 and the
@@ -1671,13 +1678,22 @@ pub(super) fn ggml_geglu_fp16_inplace(gate: &mut [f32], up: &[f32]) {
     //   3. Schraudolph-style fast exp via bit manipulation — too
     //      imprecise (5-10% error) for gate values outside (-2, 2).
     //
-    // The SIMD version showed ~0.5% drift on the gelu output (after
-    // f16 round-trip) and caused occasional top-K token flips on a few
-    // gemma4 reference prompts. The scalar path remains the safe
-    // reference. See `docs/TODO.md` TODO-002 for full analysis and
-    // recovery plan (likely a `[7/6]` padé + per-call opt-in feature
-    // flag once precision is characterised against the llama.cpp
-    // pinned Oracle).
+    // The prototype drifted ~0.5% on the gelu output (after the f16
+    // round-trip) and flipped top-K tokens on a few gemma4 reference
+    // prompts. What that prototype missed is that the drift came from the
+    // **missing F16 rounding**, not from the approximation: llama.cpp keeps
+    // the F16-rounded gate and stores the activation as F16 before it
+    // multiplies by `up`, and dropping those two roundings costs 5e-4
+    // instead of 2e-7.
+    //
+    // The vectorised variant now exists as
+    // `crate::ops::gelu_ggml_f16_approx_mul_inplace`: it keeps both
+    // roundings and only swaps libm's `tanhf` for the Cephes-based
+    // `tanh_approx_avx2` (max abs error 1.8e-7 against libm). Whether a
+    // model takes it is that model's own decision -- gemma4 keeps the
+    // scalar path here, because its pinned llama.cpp Oracle is bit-exact
+    // and the drift (~1e-7) would show up in the pre-softmax logits.
+    // Measurements and the lessons: `docs/develop/COMPLETED_NOTES.md` §4.38.
     assert_eq!(gate.len(), up.len());
     for (gate, up) in gate.iter_mut().zip(up) {
         let x = *gate;
@@ -1708,6 +1724,27 @@ fn ensure_finite(name: &str, values: &[f32]) -> Result<(), String> {
         }
     }
     let _ = (name, values);
+    Ok(())
+}
+
+/// Reject a non-finite projection input.
+///
+/// The linear executor rejects a non-finite input in every build
+/// (`src/compute/linear.rs`), so the host paths only need the check where
+/// the executor is not the one running the projection: the F32 weights,
+/// the output head and the CPU fallback that follows a device failure. A
+/// non-finite input poisons every tensor downstream, so it has to surface
+/// as an error there instead of travelling into the logits.
+fn ensure_finite_input(name: &str, values: &[f32]) -> Result<(), String> {
+    if let Some((index, value)) = values
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(format!(
+            "{name} received a non-finite input value {value:?} at index {index}"
+        ));
+    }
     Ok(())
 }
 

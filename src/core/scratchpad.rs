@@ -416,6 +416,17 @@ impl KvState {
         }
         self.update_access();
     }
+
+    /// Keep the first `len` cached tokens and drop the rest, so the next
+    /// append continues from position `len` as if the sequence ended there.
+    ///
+    /// The dropped rows keep their values. The decoders that read these
+    /// caches never look past `seq_len`, and the next append overwrites those
+    /// rows before anything else can.
+    pub fn truncate(&mut self, len: usize) {
+        self.seq_len = len.min(self.seq_len);
+        self.update_access();
+    }
 }
 
 #[cfg(test)]
@@ -466,6 +477,21 @@ mod tests {
         let mut state = KvState::new(arch, KvFormat::F16, 128);
         state.last_access = std::time::Instant::now() - Duration::from_secs(3600);
         assert!(!state.is_expired());
+    }
+
+    #[test]
+    fn kv_state_truncate_keeps_the_prefix_and_never_grows() {
+        let arch = make_arch();
+        let mut state = KvState::new(arch, KvFormat::F16, 128);
+        state.seq_len = 40;
+        state.truncate(24);
+        assert_eq!(state.seq_len, 24);
+        assert_eq!(state.capacity, 128);
+        state.truncate(100);
+        assert_eq!(
+            state.seq_len, 24,
+            "truncating past the end must not invent rows"
+        );
     }
 
     #[test]

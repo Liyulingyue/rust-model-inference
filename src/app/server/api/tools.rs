@@ -1,5 +1,6 @@
 use super::protocol::{Delta, Message, Tool, ToolCall, ToolChoice};
 use crate::core::tensor::TensorSource;
+use crate::models::template_text::{self, TextTurn, ToolOutput, ToolOutputParser};
 use crate::{
     prompt::{build_qwen_chat_prompt, QwenMessage},
     BPETokenizer,
@@ -69,7 +70,13 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // *after* a successful generation, which looked like a prompt problem
         // and was not.
         "hy_v3" => Ok(false),
-        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
+        // ACE-Music's language model is a Qwen3.5-2B text stack, and the
+        // upstream's own prompt builder (`lm/contract.build_chat_prompt`)
+        // emits plain ChatML: `<|im_start|>role\n…<|im_end|>\n` and an
+        // assistant opener. It rides the Qwen3.5 renderer; `build_prompt`
+        // refuses tools for it, because the model has no tool-call grammar.
+        crate::models::ace_music::ARCH => Ok(true),
         // Llama-family archs go through the CLI prompt builder
         // (`llama::trunk::build_prompt_tokens`) and don't support tool
         // prompting. They are accepted here so `build_prompt` returns Ok
@@ -95,27 +102,7 @@ fn tag_name(name: &str) -> Result<(), String> {
 }
 
 fn validate_tools(tools: &[Tool], choice: &ToolChoice) -> Result<(), String> {
-    let mut names = std::collections::HashSet::new();
-    for tool in tools {
-        tag_name(&tool.name)?;
-        if !names.insert(tool.name.as_str()) {
-            return Err(format!("Duplicate tool definition: {}", tool.name));
-        }
-        if let Some(properties) = tool.parameters.get("properties").and_then(Value::as_object) {
-            for name in properties.keys() {
-                tag_name(name)?;
-            }
-        }
-    }
-    match choice {
-        ToolChoice::Required if tools.is_empty() => {
-            Err("Required tool choice needs a tool definition".into())
-        }
-        ToolChoice::Named(name) if !names.contains(name.as_str()) => {
-            Err(format!("Unknown named tool: {name}"))
-        }
-        _ => Ok(()),
-    }
+    crate::prompt::tool::validate_tools(tools, choice, tag_name)
 }
 
 pub fn build_prompt(
@@ -131,6 +118,27 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    if let Some(model) = template_text::for_arch(arch) {
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err(format!("Architecture {arch} does not support image input"));
+        }
+        if messages.is_empty() {
+            return Err("No messages provided".into());
+        }
+        let template = compiled_jinja.ok_or("Text runtime requires a compiled chat template")?;
+        let turns: Vec<_> = messages
+            .iter()
+            .map(|message| TextTurn {
+                role: &message.role,
+                text: &message.text,
+                calls: &message.calls,
+                call_id: message.call_id.as_deref(),
+            })
+            .collect();
+        let ids =
+            model.render_prompt(tokenizer, template, &turns, tools, choice, enable_thinking)?;
+        return Ok((ids, Vec::new()));
+    }
     if arch == "aion_instruct" {
         validate_tools(tools, choice)?;
         if messages.is_empty() {
@@ -421,22 +429,26 @@ pub fn build_prompt(
         jinja
     };
     let last_user = messages.iter().rposition(|m| m.role == "user");
-    if matches!(arch, "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop")
-        && messages
-            .iter()
-            .enumerate()
-            .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
+    if matches!(
+        arch,
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop"
+    ) && messages
+        .iter()
+        .enumerate()
+        .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
     {
         return Err("Image input is supported only in the final user message".into());
     }
     // The vision runtime expands one image marker per attachment after resize.
     // Sophon conversations with tool history still need the tool-aware renderer.
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    let template_handles_images = arch == crate::models::sensenova_loop::ARCH
-        || (crate::models::sophon_realtime::is_thinker(source)
-            && messages
-                .iter()
-                .all(|m| m.calls.is_empty() && m.role != "tool"));
+    let template_handles_images = matches!(
+        arch,
+        crate::models::edgeinstant::ARCH | crate::models::sensenova_loop::ARCH
+    ) || (crate::models::sophon_realtime::is_thinker(source)
+        && messages
+            .iter()
+            .all(|m| m.calls.is_empty() && m.role != "tool"));
     if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()
@@ -563,6 +575,11 @@ pub fn build_prompt(
         return Ok((ids, Vec::new()));
     }
     let qwen35 = is_qwen35(arch)?;
+    // ACE-Music rides the Qwen3.5 renderer, but its turns are the upstream's
+    // own: `contract.build_chat_prompt` inserts the system prompt rstripped
+    // and the user prompt verbatim, so the whitespace of the user turn has
+    // to survive.
+    let ace_music = arch == crate::models::ace_music::ARCH;
     // LFM2 / LFM2.5 have their own `role\n{content}\n` template. Rendering
     // them with qwen ChatML happens to work (the model copes) but diverges
     // from the CLI and from the official Jinja template — and it is the
@@ -622,6 +639,17 @@ pub fn build_prompt(
         }
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err("Image input is unsupported for Dory text generation".into());
+        }
+    }
+    // ACE-Music writes a song's plan, score and music tokens; it has no
+    // tool-call grammar, and a tools preamble would be a prompt it was never
+    // trained on. Refuse it rather than render a prompt the model ignores.
+    if arch == crate::models::ace_music::ARCH {
+        if !tools.is_empty() {
+            return Err("Function tools are unsupported for ACE-Music text generation".into());
+        }
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err("Image input is unsupported for ACE-Music text generation".into());
         }
     }
     let llama_family = matches!(
@@ -695,7 +723,7 @@ pub fn build_prompt(
             .collect();
         // Llama-family templates bake the `THINK_MARK` opener into the
         // assistant turn by default (matches the CLI sentinel). Reasoning
-        // models (k2-horizon, MiniCPM5) accept `enable_thinking = false`
+        // models such as k2-horizon accept `enable_thinking = false`
         // to suppress the reasoning block in the prompt tail; for plain
         // llama / nanbeige / granite / glm4 the flag is ignored.
         let thinking = enable_thinking.unwrap_or(false);
@@ -798,7 +826,12 @@ pub fn build_prompt(
                 }
                 turns.push((
                     "system".into(),
-                    if qwen35 {
+                    if ace_music {
+                        // The upstream's `build_chat_prompt` rstrips its
+                        // system prompt (`SYSTEM_PROMPT.rstrip()`) and keeps
+                        // the leading whitespace it has.
+                        message.text.trim_end().into()
+                    } else if qwen35 {
                         message.text.trim().into()
                     } else {
                         message.text.clone()
@@ -807,7 +840,14 @@ pub fn build_prompt(
             }
             "user" => turns.push((
                 "user".into(),
-                if qwen35 {
+                if ace_music {
+                    // Verbatim: the upstream inserts the user prompt into
+                    // `user\n{user_prompt}\n` without touching it, and its
+                    // prepared prompt ends with a newline. Trimming it here
+                    // dropped that newline and made the HTTP entry's prompt
+                    // one token shorter than the reference's (42 against 43).
+                    message.text.clone()
+                } else if qwen35 {
                     message.text.trim().into()
                 } else {
                     message.text.clone()
@@ -936,7 +976,13 @@ pub fn build_prompt(
             "enable_thinking=false is ignored for WeVisOne: its chat template has no thinking mode"
         );
     }
-    let thinking = enable_thinking.unwrap_or(false) || wevisone;
+    // ACE-Music's upstream prompt is built by `contract.build_chat_prompt`,
+    // which serializes **without** the tokenizer's default completed empty
+    // think block -- its docstring says so: the stage protocol starts the
+    // assistant turn on `<think>`, so an injected empty block would be a
+    // prompt the model was never trained on. `thinking = true` is what omits
+    // the block in the Qwen renderer.
+    let thinking = enable_thinking.unwrap_or(false) || wevisone || ace_music;
     let ids = build_qwen_chat_prompt(tokenizer, &messages, thinking)?;
     Ok((ids, attached_images))
 }
@@ -949,6 +995,7 @@ pub struct OutputParser {
     open: &'static str,
     close: &'static str,
     markers: &'static [&'static str],
+    model_parser: Option<Box<dyn ToolOutputParser>>,
     qwen35: bool,
     tools: HashMap<String, Value>,
     choice: ToolChoice,
@@ -966,7 +1013,8 @@ pub struct OutputParser {
 
 impl OutputParser {
     pub fn new(arch: &str, tools: &[Tool], choice: &ToolChoice) -> Self {
-        let plain_text = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        let ocr = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        let model = template_text::for_arch(arch);
         // Inkling 2 spells a tool call out with its own markers, so the
         // runtime reports the call instead of the text carrying it: nothing
         // has to be scanned out of the stream.
@@ -976,28 +1024,35 @@ impl OutputParser {
         } else {
             (OPEN, CLOSE, MARKERS)
         };
-        let arch = if plain_text {
+        let arch_kind = if ocr || model.is_some() {
             Ok(false)
         } else {
             is_qwen35(arch)
         };
-        let error = arch
-            .as_ref()
-            .err()
-            .cloned()
-            .or_else(|| validate_tools(tools, choice).err());
-        let error = error.or_else(|| {
-            (plain_text
-                && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None)))
-            .then(|| "Unlimited-OCR does not support tools".into())
-        });
+        let parser = match model {
+            Some(model) => model.tool_parser(tools, choice).map(Some),
+            None => arch_kind.clone().and_then(|_| {
+                validate_tools(tools, choice)?;
+                if ocr
+                    && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None))
+                {
+                    return Err("Unlimited-OCR does not support tools".into());
+                }
+                Ok(None)
+            }),
+        };
+        let (model_parser, error) = match parser {
+            Ok(parser) => (parser, None),
+            Err(error) => (None, Some(error)),
+        };
         Self {
-            plain_text,
+            plain_text: ocr,
             structured_calls,
             open,
             close,
             markers,
-            qwen35: arch.unwrap_or(false),
+            model_parser,
+            qwen35: arch_kind.unwrap_or(false),
             tools: tools
                 .iter()
                 .map(|t| (t.name.clone(), t.parameters.clone()))
@@ -1042,13 +1097,17 @@ impl OutputParser {
                 ));
             }
         }
+        Ok(self.emit_call(name.to_owned(), arguments.clone()))
+    }
+
+    fn emit_call(&mut self, name: String, arguments: Map<String, Value>) -> Vec<Delta> {
         let index = self.calls.len();
         let id = format!("call_{}", next_call_id());
         let deltas = vec![
             Delta::ToolStart {
                 index,
                 id: id.clone(),
-                name: name.to_owned(),
+                name: name.clone(),
             },
             Delta::ToolArguments {
                 index,
@@ -1058,11 +1117,11 @@ impl OutputParser {
         ];
         self.calls.push(ToolCall {
             id,
-            name: name.to_owned(),
-            arguments: Value::Object(arguments.clone()),
+            name,
+            arguments: Value::Object(arguments),
         });
         self.post_call_whitespace.clear();
-        Ok(deltas)
+        deltas
     }
 
     pub fn push(&mut self, text: &str) -> Result<Vec<Delta>, String> {
@@ -1072,24 +1131,38 @@ impl OutputParser {
         if self.finished {
             return Err("Output parser already finished".into());
         }
-        if self.plain_text {
-            let mut deltas = Vec::new();
-            self.emit_text(text.to_owned(), &mut deltas)?;
-            return Ok(deltas);
-        }
-        if self.structured_calls {
+        if self.plain_text || self.structured_calls {
             // The tool call never travels through the text: the runtime
             // reports it through `push_tool_call`.
             let mut deltas = Vec::new();
             self.emit_text(text.to_owned(), &mut deltas)?;
             return Ok(deltas);
         }
-        self.pending.push_str(text);
-        let result = self.drain();
+        let result = if self.model_parser.is_some() {
+            self.push_model_text(text)
+        } else {
+            self.pending.push_str(text);
+            self.drain()
+        };
         if let Err(error) = &result {
             self.error = Some(error.clone());
         }
         result
+    }
+
+    fn push_model_text(&mut self, text: &str) -> Result<Vec<Delta>, String> {
+        let parser = self.model_parser.as_mut().expect("model parser selected");
+        let tools_enabled = !matches!(self.choice, ToolChoice::None);
+        let mut deltas = Vec::new();
+        for output in parser.push(text, &self.tools, tools_enabled)? {
+            match output {
+                ToolOutput::Text(text) => self.emit_text(text, &mut deltas)?,
+                ToolOutput::Call { name, arguments } => {
+                    deltas.extend(self.push_tool_call(&name, &arguments)?);
+                }
+            }
+        }
+        Ok(deltas)
     }
 
     pub fn finish(&mut self) -> Result<Vec<Delta>, String> {
@@ -1100,20 +1173,23 @@ impl OutputParser {
             return Ok(vec![]);
         }
         let result = (|| {
-            let mut deltas = self.drain()?;
-            if !self.structured_calls
-                && (self.in_call
+            let mut deltas = Vec::new();
+            if let Some(parser) = &mut self.model_parser {
+                let tail = parser.finish()?;
+                self.emit_text(tail, &mut deltas)?;
+            } else if !self.plain_text && !self.structured_calls {
+                deltas = self.drain()?;
+                if self.in_call
                     || (self.pending.len() > 1
                         && self
                             .markers
                             .iter()
-                            .any(|tag| tag.starts_with(self.pending.as_str()))))
-            {
-                return Err("truncated tool call or delimiter at end of generation".into());
-            }
-            if !self.pending.is_empty() {
-                let text = std::mem::take(&mut self.pending);
-                self.emit_text(text, &mut deltas)?;
+                            .any(|tag| tag.starts_with(self.pending.as_str())))
+                {
+                    return Err("truncated tool call or delimiter at end of generation".into());
+                }
+                let tail = std::mem::take(&mut self.pending);
+                self.emit_text(tail, &mut deltas)?;
             }
             match &self.choice {
                 ToolChoice::Required if self.calls.is_empty() => {
@@ -1145,6 +1221,10 @@ impl OutputParser {
         &self.calls
     }
 
+    pub(super) fn answer_prefix(&self) -> Option<&'static str> {
+        self.model_parser.as_ref()?.answer_prefix()
+    }
+
     fn emit_text(&mut self, text: String, deltas: &mut Vec<Delta>) -> Result<(), String> {
         if !self.calls.is_empty() && text.trim().is_empty() {
             self.post_call_whitespace.push_str(&text);
@@ -1170,23 +1250,7 @@ impl OutputParser {
                         return Err("Tool call exceeds the 1 MiB parse limit".into());
                     }
                     let (name, arguments) = self.parse_call(&self.pending[..end])?;
-                    let index = self.calls.len();
-                    let id = format!("call_{}", next_call_id());
-                    deltas.push(Delta::ToolStart {
-                        index,
-                        id: id.clone(),
-                        name: name.clone(),
-                    });
-                    deltas.push(Delta::ToolArguments {
-                        index,
-                        fragment: Value::Object(arguments.clone()).to_string(),
-                    });
-                    deltas.push(Delta::ToolEnd { index });
-                    self.calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments: Value::Object(arguments),
-                    });
+                    deltas.extend(self.emit_call(name, arguments));
                     self.pending.drain(..end + self.close.len());
                     self.in_call = false;
                     self.scan = 0;
@@ -1502,7 +1566,7 @@ mod tests {
         .unwrap()
     }
 
-    fn prompt_ids(enable_thinking: Option<bool>) -> Vec<u32> {
+    fn prompt_ids_for_arch(arch: &str, enable_thinking: Option<bool>) -> Vec<u32> {
         let tokenizer = thinking_tokenizer();
         let source = MetadataOnly(HashMap::new());
         let messages = vec![Message {
@@ -1515,7 +1579,7 @@ mod tests {
         let (ids, _) = build_prompt(
             &source,
             &tokenizer,
-            "qwen3",
+            arch,
             &messages,
             &[],
             &ToolChoice::Auto,
@@ -1533,9 +1597,9 @@ mod tests {
         // training default". Handing the template an explicit `false` used
         // to inject the empty think block into every thinking-tuned model,
         // which is what turned a normal answer into a meta-comment loop.
-        let missing = prompt_ids(None);
-        let enabled = prompt_ids(Some(true));
-        let disabled = prompt_ids(Some(false));
+        let missing = prompt_ids_for_arch("qwen3", None);
+        let enabled = prompt_ids_for_arch("qwen3", Some(true));
+        let disabled = prompt_ids_for_arch("qwen3", Some(false));
         assert_eq!(
             missing, enabled,
             "an absent enable_thinking must render like the thinking default"
@@ -1544,6 +1608,16 @@ mod tests {
             missing, disabled,
             "an explicit false must still be able to turn the reasoning block off"
         );
+    }
+
+    #[test]
+    fn minicpm5_http_defaults_to_direct_answer_like_the_cli() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let default = prompt_ids_for_arch(arch, None);
+        let disabled = prompt_ids_for_arch(arch, Some(false));
+        let enabled = prompt_ids_for_arch(arch, Some(true));
+        assert_eq!(default, disabled);
+        assert_ne!(default, enabled);
     }
 
     /// `hy_v3` reaches the whitelist twice per request: once from
@@ -1615,6 +1689,202 @@ mod tests {
             assert!(wire.3);
         }
         (text, parser.calls().to_vec())
+    }
+
+    #[test]
+    fn minicpm5_xml_preserves_typed_arguments_across_every_stream_split() {
+        let raw = concat!(
+            "查找：<function name=\"lookup\">",
+            "<param name=\"city\"><![CDATA[ 杭州 \"\n</param> </function> & ]]></param>",
+            "<param name=\"count\">2</param><param name=\"ratio\">0.5</param>",
+            "<param name=\"ok\">true</param><param name=\"filter\">{\"x\":1}</param>",
+            "<param name=\"items\">[1,\"a\"]</param><param name=\"empty\">null</param>",
+            "</function>\n<function name=\"lookup\"><param name=\"city\">南京</param></function>"
+        );
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let want = json!({"city": " 杭州 \"\n</param> </function> & ", "count":2,
+                          "ratio":0.5, "ok":true, "filter":{"x":1},
+                          "items":[1,"a"], "empty":null});
+        for split in raw.char_indices().map(|(i, _)| i).chain([raw.len()]) {
+            let (text, calls) = replay(arch, raw, split);
+            assert_eq!(text, "查找：");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].arguments, want);
+            assert_eq!(calls[1].arguments, json!({"city":"南京"}));
+            assert_ne!(calls[0].id, calls[1].id);
+        }
+        let mut parser = OutputParser::new(arch, &tools(), &ToolChoice::Auto);
+        for ch in raw.chars() {
+            parser.push(&ch.to_string()).unwrap();
+        }
+        assert_eq!(parser.calls()[0].arguments, want);
+        parser.finish().unwrap();
+    }
+
+    #[test]
+    fn minicpm5_xml_rejects_bad_calls_before_emitting_events() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let mut declarations = tools();
+        declarations.push(Tool {
+            name: "status".into(),
+            description: None,
+            parameters: json!({"type":"object","properties":{}}),
+        });
+        for (raw, choice, error) in [
+            (
+                r#"<function name="status"></function>"#,
+                ToolChoice::Named("lookup".into()),
+                "Named tool choice",
+            ),
+            (
+                r#"<function name="status"></function>"#,
+                ToolChoice::None,
+                "while tools are disabled",
+            ),
+            (
+                r#"<function name="lookup"><param name="city">x</param><param name="city">y</param></function>"#,
+                ToolChoice::Auto,
+                "Duplicate tool parameter",
+            ),
+            (
+                r#"<function name="lookup"><param name="city">x</param><param name="count">2.5</param></function>"#,
+                ToolChoice::Auto,
+                "declared type",
+            ),
+            (
+                r#"<function name="lookup"></function>"#,
+                ToolChoice::Auto,
+                "Missing required tool parameter",
+            ),
+            (
+                r#"<function name="lookup"><param name="city"><![CDATA[x </function>"#,
+                ToolChoice::Auto,
+                "truncated tool call",
+            ),
+            (
+                "ordinary text",
+                ToolChoice::Required,
+                "produced no tool call",
+            ),
+        ] {
+            let mut parser = OutputParser::new(arch, &declarations, &choice);
+            let result = parser.push(raw).and_then(|events| {
+                assert!(events.iter().all(|event| matches!(event, Delta::Text(_))));
+                parser.finish()
+            });
+            let actual = result.unwrap_err();
+            assert!(actual.contains(error), "expected {error}: {actual}");
+            assert!(parser.calls().is_empty());
+        }
+        let mut parser = OutputParser::new(arch, &declarations, &ToolChoice::Required);
+        parser
+            .push(r#"<function name="status"></function>"#)
+            .unwrap();
+        parser.finish().unwrap();
+        assert_eq!(parser.calls()[0].arguments, json!({}));
+    }
+
+    #[test]
+    fn minicpm5_without_tools_preserves_literal_xml() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let example = "<function name=\"lookup\"><param name=\"city\">杭州</param></function>";
+        for choice in [ToolChoice::Auto, ToolChoice::None] {
+            let mut parser = OutputParser::new(arch, &[], &choice);
+            for ch in example.chars() {
+                let text = ch.to_string();
+                assert!(
+                    matches!(parser.push(&text).unwrap().as_slice(), [Delta::Text(s)] if s == &text)
+                );
+            }
+            assert!(parser.finish().unwrap().is_empty());
+            assert_eq!(parser.text(), example);
+            assert!(parser.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn minicpm5_xml_prompt_keeps_typed_history_and_filters_named_tools() {
+        // The embedded GGUF template interpolates argument values directly.
+        let template = crate::prompt::jinja::JinjaChatTemplate::compile_huggingface(
+            concat!(
+                "{%- for tool in tools %}{{ tool | tojson(ensure_ascii=False) }}\n{% endfor %}",
+                "{%- for turn in messages %}{{ turn.role }}|{{ turn.content }}\n",
+                "{%- for call in turn.tool_calls %}<function name=\"{{ call.function.name }}\">",
+                "{%- for key, value in call.function.arguments.items() %}<param name=\"{{ key }}\">",
+                "{%- if value is string and '<' in value %}<![CDATA[{{ value }}]]>",
+                "{%- else %}{{ value }}{% endif %}</param>{% endfor %}</function>",
+                "{% endfor %}{% endfor %}",
+                "{{ 'think' if enable_thinking else 'answer' }}"
+            ),
+            "MiniCPM5 template input contract",
+        ).unwrap();
+        let request = crate::app::server::api::protocol::Protocol::Chat.parse(&json!({
+            "messages":[
+                {"role":"developer","content":"local catalog"},
+                {"role":"user","content":"Look up 杭州."},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"lookup","arguments":
+                        r#"{"city":"杭州<市>","count":2,"active":true,"datum":null,"filter":{"any":[false,3]}}"#}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"Found two records."}
+            ],
+            "tools":[
+                {"type":"function","function":{"name":"lookup","description":"本地目录","parameters":{
+                    "type":"object",
+                    "properties":{
+                        "city":{"type":"string"},
+                        "count":{"type":"integer"},
+                        "active":{"type":"boolean"},
+                        "datum":{"type":"null"},
+                        "filter":{"type":"object"}
+                    }
+                }}},
+                {"type":"function","function":{"name":"unrelated"}}
+            ],
+            "tool_choice":{"type":"function","function":{"name":"lookup"}}
+        })).unwrap();
+        let tokenizer = tokenizer();
+        let render = |choice: &ToolChoice| {
+            let (ids, images) = build_prompt(
+                source().as_ref(),
+                &tokenizer,
+                crate::models::minicpm5_moe::ARCH,
+                &request.messages,
+                &request.tools,
+                choice,
+                None,
+                &Default::default(),
+                Some(&template),
+            )
+            .unwrap();
+            assert!(images.is_empty());
+            tokenizer.decode(&ids, true)
+        };
+        let named = render(&request.choice);
+        assert!(named.contains(r#""description": "本地目录""#), "{named}");
+        assert!(!named.contains("unrelated"), "{named}");
+        let disabled = render(&ToolChoice::None);
+        assert!(!disabled.contains("本地目录"), "{disabled}");
+        for rendered in [named, disabled] {
+            assert!(rendered.contains("system|local catalog"), "{rendered}");
+            for expected in [
+                r#"<function name="lookup">"#,
+                r#"<param name="city"><![CDATA[杭州<市>]]></param>"#,
+                r#"<param name="count">2</param>"#,
+                r#"<param name="active">true</param>"#,
+                r#"<param name="datum">null</param>"#,
+            ] {
+                assert!(rendered.contains(expected), "{rendered}");
+            }
+            let filter = rendered.split_once(r#"<param name="filter">"#).unwrap().1;
+            let filter = filter.split_once("</param>").unwrap().0;
+            assert_eq!(
+                serde_json::from_str::<Value>(filter).unwrap(),
+                json!({"any":[false,3]})
+            );
+            assert!(rendered.contains("tool|Found two records."), "{rendered}");
+            assert!(rendered.ends_with("answer"), "{rendered}");
+        }
     }
 
     #[test]
@@ -2068,6 +2338,9 @@ mod tests {
         };
         let (ids, images) = render_sensenova(&messages, &template).unwrap();
         assert_eq!(images, vec![vec![1, 2]]);
+        let edge = render(&sense_nova, "edgeinstant", &messages, &template).unwrap();
+        assert_eq!(edge.0, ids);
+        assert_eq!(edge.1, images);
         let marker = tokenizer.special_token_id("image_pad").unwrap();
         let cli = crate::prompt::jinja::media_conversation_tokens(
             &tokenizer,

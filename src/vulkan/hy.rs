@@ -717,7 +717,7 @@ impl HyVulkanSession {
             )));
         }
         // Acquire the shared submission guard before touching mapped arena bytes.
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         self.ops.write_f32(self.layout.x, input)?;
         for row in 0..rows {
             let slot = base_position + row;
@@ -730,6 +730,8 @@ impl HyVulkanSession {
         for (layer_index, bindings) in self.layers.iter().enumerate() {
             self.record_layer(&commands, bindings, layer_index, base_position, rows)?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         // The last hidden row feeds the CPU-side output norm and
         // vocabulary projection.
@@ -855,6 +857,7 @@ impl HyVulkanSession {
             n_attn_kv,
             rows,
             n_attn_kv,
+            false,
         )?;
         self.ops.record_attention_scores_f32_rows(
             commands,

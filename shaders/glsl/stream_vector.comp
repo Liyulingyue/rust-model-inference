@@ -1,0 +1,32 @@
+#version 450
+// Dot products for short causal batches, odd input widths and scalar heads.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(std430,binding=1) readonly buffer Weights { uint w[]; };
+layout(push_constant) uniform Params { uint src,dst,m,k,n,bias,period,bf16; } p;
+shared float sums[64];
+void main() {
+    uint l=gl_LocalInvocationID.x, row=gl_WorkGroupID.y, col=gl_WorkGroupID.x;
+    uint a=p.src+row*p.k, b=col*p.k;
+    float v=0;
+    if(p.bf16!=0) {
+        for(uint i=l*2;i<p.k;i+=128) {
+            uint pair=w[(b+i)/2];
+            v=fma(x[a+i],uintBitsToFloat(pair<<16),v);
+            v=fma(x[a+i+1],uintBitsToFloat(pair&0xffff0000u),v);
+        }
+    } else {
+        for(uint i=l;i<p.k;i+=64) v=fma(x[a+i],uintBitsToFloat(w[b+i]),v);
+    }
+    sums[l]=v;
+    barrier();
+    for(uint n=32;n!=0;n>>=1) {
+        if(l<n) sums[l]+=sums[l+n];
+        barrier();
+    }
+    if(l==0) {
+        float y=sums[0];
+        if(p.bias!=0) y+=x[p.bias+col%p.period];
+        x[p.dst+row*p.n+col]=y;
+    }
+}

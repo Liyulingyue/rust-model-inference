@@ -1,0 +1,13 @@
+{
+  "tokens": [12, 3456, 789, 1024, 2048, 4096, 8192, 16384],
+  "caption": "a warm acoustic guitar",
+  "lyrics": "[Instrumental]",
+  "duration_seconds": 30.0,
+  "bpm": "100",
+  "timesignature": "4/4",
+  "keyscale": "C major",
+  "vocal_language": "en",
+  "seed": 42,
+  "steps": 16,
+  "sampler": "midpoint"
+}

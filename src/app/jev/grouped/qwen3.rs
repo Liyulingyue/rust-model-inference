@@ -26,13 +26,9 @@ pub(crate) fn run_jev_grouped_qwen3(
         .map(|n| n.get())
         .unwrap_or(4);
     let n_threads = resolve_thread_count(n_threads_arg, available_threads);
-    let mut scorer = Qwen3JevGroupedScorer::new(
-        source.clone(),
-        n_threads,
-        prefill_batch_size,
-        &jinja,
-        max_context,
-    )?;
+    let prepared = super::super::single::qwen3::jev_model(source.clone(), n_threads, &jinja)?;
+    let super::super::single::qwen3::JevModel { model, jinja } = prepared;
+    let mut scorer = Qwen3JevGroupedScorer::new(&model, jinja, prefill_batch_size, max_context);
     if !output_json {
         eprintln!("compute pool: {} threads", scorer.pool().n_threads());
     }
@@ -41,27 +37,25 @@ pub(crate) fn run_jev_grouped_qwen3(
 
 /// Qwen3 JEV grouped scorer — wraps [`qwen3::Qwen3JevScorer`] for the
 /// Qwen3Model + Session API.
-struct Qwen3JevGroupedScorer {
-    inner: super::super::single::qwen3::Qwen3JevScorer,
+struct Qwen3JevGroupedScorer<'model> {
+    inner: super::super::single::qwen3::Qwen3JevScorer<'model>,
 }
 
-impl Qwen3JevGroupedScorer {
+impl<'model> Qwen3JevGroupedScorer<'model> {
     fn new(
-        source: Arc<dyn TensorSource>,
-        n_threads: usize,
+        model: &'model crate::models::qwen3::Qwen3Model,
+        jinja: Option<crate::prompt::jinja::JinjaChatTemplate>,
         prefill_batch_size: usize,
-        jinja: &crate::prompt::jinja::Options,
         max_context: usize,
-    ) -> Result<Self, String> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             inner: super::super::single::qwen3::Qwen3JevScorer::new(
-                source,
-                n_threads,
-                prefill_batch_size,
+                model,
                 jinja,
+                prefill_batch_size,
                 max_context,
-            )?,
-        })
+            ),
+        }
     }
 
     fn pool(&self) -> Arc<ComputePool> {
@@ -69,7 +63,7 @@ impl Qwen3JevGroupedScorer {
     }
 }
 
-impl JevGroupedScorer for Qwen3JevGroupedScorer {
+impl JevGroupedScorer for Qwen3JevGroupedScorer<'_> {
     fn scorer_label(&self) -> &'static str {
         "Qwen3"
     }

@@ -6,11 +6,20 @@
 //! energy-based chunker, greedy decoding and chunk-text joining. The
 //! tensor math lives in [`encoder`], [`decoder`], [`mel`] and [`linear`].
 //!
-//! Timestamp/alignment heads are intentionally not loaded: their separate
-//! 14965-class vocabulary and word-boundary refinement are outside the
-//! transcription path. The converter records that as
-//! `cohere_asr_v2.timestamp_heads = "unimplemented"`.
+//! The GGUF records which release it was converted from as
+//! `cohere_asr_v2.profile` (`2.0` or `2.0-nano`), and the shapes are
+//! validated against that profile: the full release has a 48-layer
+//! 1280-wide encoder and an 8-layer decoder, the nano release a 24-layer
+//! 768-wide encoder and a 4-layer decoder.
+//!
+//! The word timestamp heads are loaded when the checkpoint declares them:
+//! `cohere_asr_v2.timestamp_heads = "word_ctc_boundary"` keeps the CTC head
+//! and the word boundary head in the GGUF, and the word times are computed
+//! on request (`--srt`, `response_format=verbose_json`). A GGUF without
+//! that key is rejected, so a checkpoint with a different timestamp layout
+//! cannot be mistaken for this transcription path.
 
+mod alignment;
 mod decoder;
 mod encoder;
 mod linear;
@@ -20,23 +29,20 @@ use crate::compute::ComputePolicy;
 use crate::core::tensor::{MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::audio::frontend::decode_pcm16_wav;
+pub use alignment::WordTiming;
+use alignment::{AlignmentConfig, AlignmentHeads};
 use std::sync::Arc;
 
 pub const ARCH: &str = "cohere_asr_v2";
 
-const ENCODER_D_MODEL: usize = 1280;
-const ENCODER_LAYERS: usize = 48;
 const ENCODER_HEADS: usize = 8;
-const ENCODER_HEAD_DIM: usize = 160;
-const ENCODER_FFN: usize = 3840;
 const ENCODER_CONV_KERNEL: usize = 9;
-const RMS_NORM_EPS: f32 = 2.441_406_25e-10;
+const RMS_NORM_EPS: f32 = 2.4414062e-10;
 const ROPE_THETA: f32 = 10_000.0;
 const FF_RESIDUAL_SCALE: f32 = 0.5;
 const SUBSAMPLING_CHANNELS: usize = 256;
 
 const DECODER_D_MODEL: usize = 1024;
-const DECODER_LAYERS: usize = 8;
 const DECODER_HEADS: usize = 8;
 const DECODER_KV_HEADS: usize = 4;
 const DECODER_HEAD_DIM: usize = 128;
@@ -96,6 +102,41 @@ pub(crate) struct EncoderConfig {
     pub(crate) ff_residual_scale: f32,
 }
 
+/// The released Cohere Transcribe 2 checkpoints. The GGUF records the
+/// profile as `cohere_asr_v2.profile`; it pins the shapes that differ
+/// between the full release and the nano one, everything else is shared.
+#[derive(Debug, Clone, Copy)]
+struct Profile {
+    id: &'static str,
+    encoder_d_model: usize,
+    encoder_layers: usize,
+    encoder_ffn: usize,
+    decoder_layers: usize,
+    decoder_encoder_hidden_size: usize,
+    word_boundary_layer: usize,
+}
+
+const PROFILES: &[Profile] = &[
+    Profile {
+        id: "2.0",
+        encoder_d_model: 1280,
+        encoder_layers: 48,
+        encoder_ffn: 3840,
+        decoder_layers: 8,
+        decoder_encoder_hidden_size: 1280,
+        word_boundary_layer: 24,
+    },
+    Profile {
+        id: "2.0-nano",
+        encoder_d_model: 768,
+        encoder_layers: 24,
+        encoder_ffn: 2304,
+        decoder_layers: 4,
+        decoder_encoder_hidden_size: 768,
+        word_boundary_layer: 18,
+    },
+];
+
 #[derive(Debug, Clone)]
 pub(crate) struct DecoderConfig {
     pub(crate) n_layers: usize,
@@ -125,6 +166,9 @@ pub struct TranscribeOptions {
     pub language: Option<String>,
     pub transcript_mode: String,
     pub max_tokens: Option<usize>,
+    /// Also compute the word times. They cost a second pass over the
+    /// encoder's states, so they are opt-in.
+    pub timestamps: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +187,10 @@ pub struct Transcription {
     pub token_ids: Vec<u32>,
     pub prompt_ids: Vec<u32>,
     pub chunks: Vec<ChunkTranscription>,
+    /// The word times, when they were asked for.
+    pub words: Vec<WordTiming>,
+    /// Why the word times are partial, if they are.
+    pub alignment_error: Option<String>,
 }
 
 /// Validate request options before entering the model. Both entries call
@@ -167,6 +215,9 @@ pub struct Model {
     decoder_config: DecoderConfig,
     audio: AudioConfig,
     tokenizer: tokenizers::Tokenizer,
+    /// The vocabulary of the word timestamp head.
+    alignment_tokenizer: tokenizers::Tokenizer,
+    alignment: AlignmentHeads,
     mel: mel::MelFrontend,
     encoder: encoder::Encoder,
     decoder: decoder::Decoder,
@@ -231,6 +282,23 @@ fn meta_string_array(source: &dyn TensorSource, key: &str) -> Result<Vec<String>
         .collect()
 }
 
+fn meta_usize_array(source: &dyn TensorSource, key: &str) -> Result<Vec<usize>, String> {
+    let Some(MetaValue::Array(_, values)) = source.metadata(key) else {
+        return Err(format!(
+            "missing or invalid Cohere ASR v2 metadata: {key}; expected an integer array"
+        ));
+    };
+    values
+        .iter()
+        .map(|value| {
+            value
+                .to_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| format!("invalid Cohere ASR v2 metadata element: {key}"))
+        })
+        .collect()
+}
+
 fn expect_usize(source: &dyn TensorSource, key: &str, expected: usize) -> Result<usize, String> {
     let value = meta_usize(source, key)?;
     if value != expected {
@@ -255,6 +323,15 @@ fn expect_f64(source: &dyn TensorSource, key: &str, expected: f64) -> Result<f64
     Ok(value)
 }
 
+fn read_profile(source: &dyn TensorSource) -> Result<Profile, String> {
+    let id = meta_string(source, "cohere_asr_v2.profile")?;
+    PROFILES
+        .iter()
+        .copied()
+        .find(|profile| profile.id == id)
+        .ok_or_else(|| format!("unsupported Cohere ASR v2 profile: {id}"))
+}
+
 fn read_contract(
     source: &dyn TensorSource,
 ) -> Result<(EncoderConfig, DecoderConfig, AudioConfig), String> {
@@ -267,12 +344,25 @@ fn read_contract(
                 .unwrap_or("<missing>")
         ));
     }
+    let profile = read_profile(source)?;
     let enc = EncoderConfig {
-        n_layers: expect_usize(source, "cohere_asr_v2.encoder.n_layers", ENCODER_LAYERS)?,
-        d_model: expect_usize(source, "cohere_asr_v2.encoder.d_model", ENCODER_D_MODEL)?,
+        n_layers: expect_usize(
+            source,
+            "cohere_asr_v2.encoder.n_layers",
+            profile.encoder_layers,
+        )?,
+        d_model: expect_usize(
+            source,
+            "cohere_asr_v2.encoder.d_model",
+            profile.encoder_d_model,
+        )?,
         n_heads: expect_usize(source, "cohere_asr_v2.encoder.n_heads", ENCODER_HEADS)?,
-        head_dim: expect_usize(source, "cohere_asr_v2.encoder.head_dim", ENCODER_HEAD_DIM)?,
-        ffn_dim: expect_usize(source, "cohere_asr_v2.encoder.ffn_dim", ENCODER_FFN)?,
+        head_dim: expect_usize(
+            source,
+            "cohere_asr_v2.encoder.head_dim",
+            profile.encoder_d_model / ENCODER_HEADS,
+        )?,
+        ffn_dim: expect_usize(source, "cohere_asr_v2.encoder.ffn_dim", profile.encoder_ffn)?,
         conv_kernel: expect_usize(
             source,
             "cohere_asr_v2.encoder.conv_kernel",
@@ -304,7 +394,11 @@ fn read_contract(
         SUBSAMPLING_CHANNELS,
     )?;
     let dec = DecoderConfig {
-        n_layers: expect_usize(source, "cohere_asr_v2.decoder.n_layers", DECODER_LAYERS)?,
+        n_layers: expect_usize(
+            source,
+            "cohere_asr_v2.decoder.n_layers",
+            profile.decoder_layers,
+        )?,
         d_model: expect_usize(source, "cohere_asr_v2.decoder.d_model", DECODER_D_MODEL)?,
         n_heads: expect_usize(source, "cohere_asr_v2.decoder.n_heads", DECODER_HEADS)?,
         n_kv_heads: expect_usize(source, "cohere_asr_v2.decoder.n_kv_heads", DECODER_KV_HEADS)?,
@@ -312,7 +406,11 @@ fn read_contract(
         ffn_dim: expect_usize(source, "cohere_asr_v2.decoder.ffn_dim", DECODER_FFN)?,
         max_ctx: expect_usize(source, "cohere_asr_v2.decoder.max_ctx", DECODER_MAX_CTX)?,
         vocab_size: expect_usize(source, "cohere_asr_v2.vocab_size", VOCAB_SIZE)?,
-        encoder_hidden_size: ENCODER_D_MODEL,
+        encoder_hidden_size: expect_usize(
+            source,
+            "cohere_asr_v2.decoder.encoder_hidden_size",
+            profile.decoder_encoder_hidden_size,
+        )?,
         rms_norm_eps: expect_f64(
             source,
             "cohere_asr_v2.decoder.rms_norm_eps",
@@ -341,7 +439,7 @@ fn read_contract(
         DECODER_START_TOKEN_ID as usize,
     )?;
     expect_f64(source, "cohere_asr_v2.residual_stream_scale", 64.0)?;
-    if meta_string(source, "cohere_asr_v2.timestamp_heads")? != "unimplemented" {
+    if meta_string(source, "cohere_asr_v2.timestamp_heads")? != "word_ctc_boundary" {
         return Err("unsupported Cohere ASR v2 timestamp-head layout".into());
     }
     let audio = AudioConfig {
@@ -365,7 +463,7 @@ fn read_contract(
     expect_f64(source, "cohere_asr_v2.audio.dither", f64::from(DITHER))?;
     if enc.d_model != enc.n_heads * enc.head_dim
         || dec.d_model != dec.n_heads * dec.head_dim
-        || dec.n_heads % dec.n_kv_heads != 0
+        || !dec.n_heads.is_multiple_of(dec.n_kv_heads)
     {
         return Err("inconsistent Cohere ASR v2 head dimensions".into());
     }
@@ -395,6 +493,61 @@ fn read_contract(
         return Err("unsupported Cohere ASR v2 prompt template".into());
     }
     Ok((enc, dec, audio))
+}
+
+/// The contract of the two alignment heads of the checkpoint.
+fn read_alignment_config(
+    source: &dyn TensorSource,
+    profile: &Profile,
+) -> Result<AlignmentConfig, String> {
+    Ok(AlignmentConfig {
+        word_timestamp_layer: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.word_timestamp_layer",
+            8,
+        )?,
+        word_boundary_layer: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.word_boundary_layer",
+            profile.word_boundary_layer,
+        )?,
+        vocab_size: expect_usize(source, "cohere_asr_v2.alignment.vocab_size", 14965)?,
+        hidden_size: expect_usize(source, "cohere_asr_v2.alignment.hidden_size", 256)?,
+        kernel_size: expect_usize(source, "cohere_asr_v2.alignment.kernel_size", 5)?,
+        dilations: meta_usize_array(source, "cohere_asr_v2.alignment.dilations")?,
+        blank_id: u32::try_from(expect_usize(
+            source,
+            "cohere_asr_v2.alignment.blank_id",
+            14964,
+        )?)
+        .map_err(|_| "Cohere ASR v2 alignment blank token overflow".to_string())?,
+        boundary_window_frames: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.boundary_window_frames",
+            48,
+        )?,
+        boundary_penalty: expect_f64(source, "cohere_asr_v2.alignment.boundary_penalty", 0.05)?,
+        boundary_min_duration_frames: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.boundary_min_duration_frames",
+            6,
+        )?,
+        subsampling_factor: 8,
+    })
+}
+
+/// The vocabulary of the word timestamp head, the alignment tokenizer.
+///
+/// It is a separate BPE over the folded words of a transcript, with the
+/// word-start marker as its blank.
+fn load_alignment_tokenizer(source: &dyn TensorSource) -> Result<tokenizers::Tokenizer, String> {
+    let json = meta_string(source, "tokenizer.huggingface.alignment_json")?;
+    let tokenizer = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+        .map_err(|error| format!("invalid Cohere ASR v2 alignment tokenizer: {error}"))?;
+    if tokenizer.token_to_id("\u{2581}").is_none() {
+        return Err("Cohere ASR v2 alignment tokenizer has no word-start token".into());
+    }
+    Ok(tokenizer)
 }
 
 fn load_tokenizer(source: &dyn TensorSource) -> Result<tokenizers::Tokenizer, String> {
@@ -503,15 +656,24 @@ impl Model {
         policy: ComputePolicy,
     ) -> Result<Self, String> {
         policy.check_build()?;
+        // The model has no complete device path: the shared linear
+        // projections are the only device-capable part, so the rest stays
+        // on the host. `--compute vulkan` still asks for a real device and
+        // gets the projections offloaded, like the other partial
+        // architectures.
+        policy.validate_text_arch(ARCH)?;
         let (encoder_config, decoder_config, audio) = read_contract(source.as_ref())?;
+        let profile = read_profile(source.as_ref())?;
         let tokenizer = load_tokenizer(source.as_ref())?;
-        if policy == ComputePolicy::Vulkan {
-            return Err(
-                "Cohere ASR v2 has no complete Vulkan path: only shared linear projections are \
-                 device-capable; use --compute auto to offload those projections"
-                    .into(),
-            );
-        }
+        let alignment_tokenizer = load_alignment_tokenizer(source.as_ref())?;
+        let alignment_config = read_alignment_config(source.as_ref(), &profile)?;
+        let alignment = AlignmentHeads::load(
+            source.as_ref(),
+            alignment_config,
+            encoder_config.d_model,
+            policy,
+            Arc::clone(&pool),
+        )?;
         let mel = mel::MelFrontend::load(source.as_ref())?;
         let encoder =
             encoder::Encoder::load(source.as_ref(), &encoder_config, policy, Arc::clone(&pool))?;
@@ -521,6 +683,8 @@ impl Model {
             decoder_config,
             audio,
             tokenizer,
+            alignment_tokenizer,
+            alignment,
             mel,
             encoder,
             decoder,
@@ -577,9 +741,21 @@ impl Model {
         );
         let mut chunks = Vec::with_capacity(ranges.len());
         let mut token_ids = Vec::new();
+        let mut words: Vec<WordTiming> = Vec::new();
+        let mut alignment_error: Option<String> = None;
+        let capture_layers = if options.timestamps {
+            let config = self.alignment.config();
+            let mut layers = vec![config.word_timestamp_layer, config.word_boundary_layer];
+            layers.sort_unstable();
+            layers
+        } else {
+            Vec::new()
+        };
         for (start_sample, end_sample) in ranges {
             let (features, mel_frames) = self.mel.log_mel(&samples[start_sample..end_sample])?;
-            let (encoded, encoder_frames) = self.encoder.forward(&features, mel_frames)?;
+            let (encoded, encoder_frames, captures) =
+                self.encoder
+                    .forward_captured(&features, mel_frames, &capture_layers)?;
             let mut session = self.decoder.session(&encoded, encoder_frames)?;
             let generated = greedy_decode(
                 &mut session,
@@ -591,6 +767,25 @@ impl Model {
             #[cfg(feature = "parity-trace")]
             crate::parity_trace::report(crate::parity_trace::token_ids("ids", &generated));
             token_ids.extend_from_slice(&generated);
+            if options.timestamps {
+                let chunk_words = self.align_chunk(
+                    &text,
+                    language,
+                    &captures,
+                    &features,
+                    mel_frames,
+                    encoder_frames,
+                );
+                let offset = start_sample as f32 / self.audio.sample_rate as f32;
+                for mut word in chunk_words.words {
+                    word.start += offset;
+                    word.end += offset;
+                    words.push(word);
+                }
+                if chunk_words.error.is_some() && alignment_error.is_none() {
+                    alignment_error = chunk_words.error;
+                }
+            }
             chunks.push(ChunkTranscription {
                 text,
                 token_ids: generated,
@@ -606,7 +801,79 @@ impl Model {
             token_ids,
             prompt_ids,
             chunks,
+            words,
+            alignment_error,
         })
+    }
+
+    /// The word times of one chunk's transcript.
+    fn align_chunk(
+        &self,
+        text: &str,
+        language: Option<&str>,
+        captures: &[(usize, Vec<f32>)],
+        features: &[f32],
+        mel_frames: usize,
+        encoder_frames: usize,
+    ) -> alignment::Alignment {
+        let config = self.alignment.config();
+        let timestamp_states = captures
+            .iter()
+            .find(|(layer, _)| *layer == config.word_timestamp_layer)
+            .map(|(_, states)| states.as_slice())
+            .unwrap_or(&[]);
+        let boundary_states = captures
+            .iter()
+            .find(|(layer, _)| *layer == config.word_boundary_layer)
+            .map(|(_, states)| states.as_slice())
+            .unwrap_or(&[]);
+        if timestamp_states.is_empty() || boundary_states.is_empty() {
+            return alignment::Alignment {
+                error: Some("the encoder states of the alignment heads are missing".into()),
+                ..alignment::Alignment::default()
+            };
+        }
+        let ctc_logits = match self
+            .alignment
+            .word_timestamp_logits(timestamp_states, encoder_frames)
+        {
+            Ok(logits) => logits,
+            Err(error) => {
+                return alignment::Alignment {
+                    error: Some(error),
+                    ..alignment::Alignment::default()
+                }
+            }
+        };
+        let boundary_logits = match self.alignment.word_boundary_logits(
+            boundary_states,
+            encoder_frames,
+            features,
+            mel_frames,
+        ) {
+            Ok(logits) => logits,
+            Err(error) => {
+                return alignment::Alignment {
+                    error: Some(error),
+                    ..alignment::Alignment::default()
+                }
+            }
+        };
+        alignment::align_words(
+            config,
+            text,
+            language,
+            &alignment::Tokenizers {
+                transcript: &self.tokenizer,
+                alignment: &self.alignment_tokenizer,
+            },
+            &alignment::HeadLogits {
+                ctc: &ctc_logits,
+                ctc_frames: encoder_frames,
+                boundary: Some(&boundary_logits),
+                mel_frames,
+            },
+        )
     }
 
     fn prompt_ids(&self, language: Option<&str>, mode: &str) -> Vec<u32> {
@@ -849,6 +1116,7 @@ fn find_split_point_energy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tensor::{MetaValue, MetaValueType};
 
     fn chunk_text(text: &str) -> ChunkTranscription {
         ChunkTranscription {
@@ -859,6 +1127,301 @@ mod tests {
             mel_frames: 0,
             encoder_frames: 0,
         }
+    }
+
+    /// A GGUF source that only carries metadata, for the contract checks.
+    struct MetaSource {
+        values: std::collections::HashMap<String, MetaValue>,
+    }
+
+    impl MetaSource {
+        fn new(profile: &Profile) -> Self {
+            let mut values = std::collections::HashMap::new();
+            let mut put = |key: &str, value: MetaValue| {
+                values.insert(key.to_string(), value);
+            };
+            put("general.architecture", MetaValue::String(ARCH.to_string()));
+            put(
+                "cohere_asr_v2.profile",
+                MetaValue::String(profile.id.to_string()),
+            );
+            put(
+                "cohere_asr_v2.encoder.n_layers",
+                MetaValue::Uint64(profile.encoder_layers as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.d_model",
+                MetaValue::Uint64(profile.encoder_d_model as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.n_heads",
+                MetaValue::Uint64(ENCODER_HEADS as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.head_dim",
+                MetaValue::Uint64((profile.encoder_d_model / ENCODER_HEADS) as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.ffn_dim",
+                MetaValue::Uint64(profile.encoder_ffn as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.conv_kernel",
+                MetaValue::Uint64(ENCODER_CONV_KERNEL as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.rms_norm_eps",
+                MetaValue::Float64(f64::from(RMS_NORM_EPS)),
+            );
+            put(
+                "cohere_asr_v2.encoder.rope_theta",
+                MetaValue::Float64(f64::from(ROPE_THETA)),
+            );
+            put(
+                "cohere_asr_v2.encoder.ff_residual_scale",
+                MetaValue::Float64(f64::from(FF_RESIDUAL_SCALE)),
+            );
+            put("cohere_asr_v2.encoder.qk_norm", MetaValue::Bool(true));
+            put(
+                "cohere_asr_v2.encoder.subsampling_factor",
+                MetaValue::Uint64(8),
+            );
+            put(
+                "cohere_asr_v2.encoder.subsampling_channels",
+                MetaValue::Uint64(SUBSAMPLING_CHANNELS as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.n_layers",
+                MetaValue::Uint64(profile.decoder_layers as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.d_model",
+                MetaValue::Uint64(DECODER_D_MODEL as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.n_heads",
+                MetaValue::Uint64(DECODER_HEADS as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.n_kv_heads",
+                MetaValue::Uint64(DECODER_KV_HEADS as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.head_dim",
+                MetaValue::Uint64(DECODER_HEAD_DIM as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.ffn_dim",
+                MetaValue::Uint64(DECODER_FFN as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.max_ctx",
+                MetaValue::Uint64(DECODER_MAX_CTX as u64),
+            );
+            put(
+                "cohere_asr_v2.vocab_size",
+                MetaValue::Uint64(VOCAB_SIZE as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.encoder_hidden_size",
+                MetaValue::Uint64(profile.decoder_encoder_hidden_size as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.rms_norm_eps",
+                MetaValue::Float64(f64::from(RMS_NORM_EPS)),
+            );
+            put(
+                "cohere_asr_v2.decoder.rope_theta",
+                MetaValue::Float64(f64::from(ROPE_THETA)),
+            );
+            put(
+                "cohere_asr_v2.decoder.max_length",
+                MetaValue::Uint64(MAX_GENERATION_LENGTH as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.eos_token_id",
+                MetaValue::Uint64(EOS_TOKEN_ID as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.start_token_id",
+                MetaValue::Uint64(DECODER_START_TOKEN_ID as u64),
+            );
+            put(
+                "cohere_asr_v2.residual_stream_scale",
+                MetaValue::Float64(64.0),
+            );
+            put(
+                "cohere_asr_v2.timestamp_heads",
+                MetaValue::String("word_ctc_boundary".to_string()),
+            );
+            put(
+                "cohere_asr_v2.alignment.word_timestamp_layer",
+                MetaValue::Uint64(8),
+            );
+            put(
+                "cohere_asr_v2.alignment.word_boundary_layer",
+                MetaValue::Uint64(profile.word_boundary_layer as u64),
+            );
+            put(
+                "cohere_asr_v2.alignment.vocab_size",
+                MetaValue::Uint64(14965),
+            );
+            put(
+                "cohere_asr_v2.alignment.hidden_size",
+                MetaValue::Uint64(256),
+            );
+            put("cohere_asr_v2.alignment.kernel_size", MetaValue::Uint64(5));
+            put(
+                "cohere_asr_v2.alignment.dilations",
+                MetaValue::Array(
+                    MetaValueType::Uint64,
+                    [1u64, 2, 4, 8]
+                        .iter()
+                        .map(|value| MetaValue::Uint64(*value))
+                        .collect(),
+                ),
+            );
+            put("cohere_asr_v2.alignment.blank_id", MetaValue::Uint64(14964));
+            put(
+                "cohere_asr_v2.alignment.boundary_window_frames",
+                MetaValue::Uint64(48),
+            );
+            put(
+                "cohere_asr_v2.alignment.boundary_penalty",
+                MetaValue::Float64(0.05),
+            );
+            put(
+                "cohere_asr_v2.alignment.boundary_min_duration_frames",
+                MetaValue::Uint64(6),
+            );
+            put(
+                "tokenizer.huggingface.alignment_json",
+                MetaValue::String("{}".to_string()),
+            );
+            put(
+                "cohere_asr_v2.audio.sample_rate",
+                MetaValue::Uint64(SAMPLE_RATE as u64),
+            );
+            put(
+                "cohere_asr_v2.audio.max_clip_s",
+                MetaValue::Float64(MAX_AUDIO_CLIP_S),
+            );
+            put(
+                "cohere_asr_v2.audio.overlap_chunk_s",
+                MetaValue::Float64(OVERLAP_CHUNK_S),
+            );
+            put(
+                "cohere_asr_v2.audio.n_mels",
+                MetaValue::Uint64(N_MELS as u64),
+            );
+            put("cohere_asr_v2.audio.n_fft", MetaValue::Uint64(N_FFT as u64));
+            put(
+                "cohere_asr_v2.audio.hop_length",
+                MetaValue::Uint64(HOP_LENGTH as u64),
+            );
+            put(
+                "cohere_asr_v2.audio.win_length",
+                MetaValue::Uint64(WIN_LENGTH as u64),
+            );
+            put(
+                "cohere_asr_v2.audio.preemphasis",
+                MetaValue::Float64(f64::from(PREEMPHASIS)),
+            );
+            put(
+                "cohere_asr_v2.audio.dither",
+                MetaValue::Float64(f64::from(DITHER)),
+            );
+            put(
+                "cohere_asr_v2.supported_languages",
+                MetaValue::Array(
+                    MetaValueType::String,
+                    LANGUAGES
+                        .iter()
+                        .map(|(language, _)| MetaValue::String((*language).to_string()))
+                        .collect(),
+                ),
+            );
+            put(
+                "cohere_asr_v2.transcript_modes",
+                MetaValue::Array(
+                    MetaValueType::String,
+                    ["verbatim", "clean"]
+                        .iter()
+                        .map(|mode| MetaValue::String((*mode).to_string()))
+                        .collect(),
+                ),
+            );
+            put(
+                "cohere_asr_v2.auto_language_token",
+                MetaValue::String("<|unklang|>".to_string()),
+            );
+            put(
+                "cohere_asr_v2.prompt_template",
+                MetaValue::Array(
+                    MetaValueType::String,
+                    [
+                        "▁",
+                        "<|startofcontext|>",
+                        "<|startoftranscript|>",
+                        "<|pnc|>",
+                        "<|{transcript_mode}|>",
+                        "<|{language}|>",
+                    ]
+                    .iter()
+                    .map(|part| MetaValue::String((*part).to_string()))
+                    .collect(),
+                ),
+            );
+            Self { values }
+        }
+    }
+
+    impl TensorSource for MetaSource {
+        fn metadata(&self, key: &str) -> Option<&MetaValue> {
+            self.values.get(key)
+        }
+        fn tensor_info(&self, _name: &str) -> Option<&crate::core::tensor::TensorInfo> {
+            None
+        }
+        fn tensor_slice(&self, _name: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn contract_follows_the_released_profile() {
+        for profile in PROFILES {
+            let source = MetaSource::new(profile);
+            let (enc, dec, _audio) = read_contract(&source).unwrap();
+            assert_eq!(enc.n_layers, profile.encoder_layers);
+            assert_eq!(enc.d_model, profile.encoder_d_model);
+            assert_eq!(enc.ffn_dim, profile.encoder_ffn);
+            assert_eq!(enc.n_heads * enc.head_dim, enc.d_model);
+            assert_eq!(dec.n_layers, profile.decoder_layers);
+            assert_eq!(dec.encoder_hidden_size, profile.decoder_encoder_hidden_size);
+        }
+    }
+
+    #[test]
+    fn contract_rejects_a_profile_that_does_not_match_the_shapes() {
+        let full = PROFILES[0];
+        let source = MetaSource::new(&full);
+        // The nano shapes under the full profile are refused.
+        let mut nano = MetaSource::new(&PROFILES[1]);
+        nano.values.insert(
+            "cohere_asr_v2.encoder.d_model".to_string(),
+            MetaValue::Uint64(full.encoder_d_model as u64),
+        );
+        assert!(read_contract(&source).is_ok());
+        assert!(read_contract(&nano).is_err());
+        // An unknown profile is refused before the shapes are read.
+        let mut unknown = MetaSource::new(&full);
+        unknown.values.insert(
+            "cohere_asr_v2.profile".to_string(),
+            MetaValue::String("2.0-tiny".to_string()),
+        );
+        let error = read_contract(&unknown).unwrap_err();
+        assert!(error.contains("profile"), "{error}");
     }
 
     #[test]
@@ -1014,6 +1577,7 @@ mod tests {
                     language: Some("en".into()),
                     transcript_mode: "verbatim".into(),
                     max_tokens: Some(64),
+                    timestamps: false,
                 },
             )
             .unwrap();

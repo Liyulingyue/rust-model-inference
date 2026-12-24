@@ -1,6 +1,8 @@
 use super::Weight;
 use crate::core::thread_pool::ComputePool;
 
+mod tiled;
+
 fn dot_wide(a: &[f32], b: &[f32]) -> f32 {
     let (a, a_tail) = a.as_chunks::<8>();
     let (b, b_tail) = b.as_chunks::<8>();

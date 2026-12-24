@@ -23,6 +23,7 @@ layout(push_constant) uniform PC {
     // grows.
     uint padded_length;
     uint reduction_lanes;
+    uint half_kv;
 } pc;
 
 shared float scores[4096];
@@ -32,6 +33,11 @@ shared float lane_sum[64];
 #include "f32_dot.glsl"
 #include "host_libm.glsl"
 #include "f32_divide.glsl"
+
+float cacheValue(uint base, uint index) {
+    if (pc.half_kv != 0u) return unpackHalf2x16(arena.data[base + index / 2u])[index & 1u];
+    return uintBitsToFloat(arena.data[base + index]);
+}
 
 void main() {
     uint head = gl_WorkGroupID.x;
@@ -50,8 +56,7 @@ void main() {
     // lane 0 to serialise the whole attention row.
     for (uint token = lane; token < padded; token += 64u) {
         if (token < sequence_length) {
-            uint k_base = pc.cache_k_word
-                + (pc.layer * pc.capacity + token) * kv_count
+            uint k_base = (pc.layer * pc.capacity + token) * kv_count
                 + kv_head * pc.head_dim;
             // Match `dot_f32_avx2`: eight independent accumulators then a
             // horizontal sum. A single accumulator drifts enough over 100+
@@ -63,14 +68,14 @@ void main() {
             for (uint index = 0u; index < vector_end; index++) {
                 uint stream = index % width;
                 dot[stream] = fma(uintBitsToFloat(arena.data[q_base + index]),
-                    uintBitsToFloat(arena.data[k_base + index]), dot[stream]);
+                    cacheValue(pc.cache_k_word, k_base + index), dot[stream]);
             }
             precise float total = pc.reduction_lanes == 0u ? 0.0
                 : reduce_f32_dot(dot, pc.reduction_lanes);
             vec2 wide_total = vec2(0.0);
             for (uint index = vector_end; index < pc.head_dim; index++) {
                 precise float term = uintBitsToFloat(arena.data[q_base + index])
-                    * uintBitsToFloat(arena.data[k_base + index]);
+                    * cacheValue(pc.cache_k_word, k_base + index);
                 if (pc.reduction_lanes == 0u) wide_total = add_f32_wide(wide_total, term);
                 else total += term;
             }
@@ -131,9 +136,9 @@ void main() {
         precise float value = 0.0;
         vec2 wide_value = vec2(0.0);
         for (uint token = 0u; token < sequence_length; token++) {
-            uint v_index = pc.cache_v_word + (pc.layer * pc.capacity + token) * kv_count
+            uint v_index = (pc.layer * pc.capacity + token) * kv_count
                 + kv_head * pc.head_dim + index;
-            float v = uintBitsToFloat(arena.data[v_index]);
+            float v = cacheValue(pc.cache_v_word, v_index);
             if (pc.reduction_lanes != 0u) {
                 uint stream = token % width;
                 acc[stream] = fma(scores[token], v, acc[stream]);

@@ -5,7 +5,7 @@
 //! architecture family behind the shared [`TextRuntime`] shape:
 //!
 //! * [`LlamaTextRuntime`] — llama / nanbeige / exaone / k2-horizon / granite /
-//!   MiniCPM5, driving `LlamaSession::forward_logits_per_token`.
+//!   MiniCPM5-1B, driving `LlamaSession::forward_logits_per_token`.
 //! * [`Qwen3TextRuntime`] — qwen3 / qwen3vl text-only, driving the existing
 //!   `generate_streaming_until` (already sink-shaped).
 //! * [`HybridTextRuntime`] — qwen35 / edge0, with explicit model dispatch.
@@ -23,7 +23,7 @@ use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
 use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
-    Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
+    Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, TextRuntime, TokenSink,
 };
 use crate::ops::sampling::sample_greedy_or_temperature;
 use crate::ops::sampling::{Lfm2MoeSampler, LlamaSampler};
@@ -248,6 +248,40 @@ pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
     ))
 }
 
+/// The architectures that use the plain-text Jinja transport and the shared
+/// runtime-backed JEV scorer.
+pub fn is_template_text_arch(arch: &str) -> bool {
+    crate::models::template_text::for_arch(arch).is_some()
+}
+
+pub(crate) fn resolve_text_template(
+    arch: &str,
+    source: &dyn TensorSource,
+    options: &crate::prompt::jinja::Options,
+) -> Result<Option<crate::prompt::jinja::JinjaChatTemplate>, String> {
+    if let Some(model) = crate::models::template_text::for_arch(arch) {
+        let template_override = options
+            .file
+            .as_deref()
+            .map(|path| {
+                let origin = path.display().to_string();
+                std::fs::read_to_string(path)
+                    .map(|template| (template, origin.clone()))
+                    .map_err(|error| format!("cannot read chat template {origin}: {error}"))
+            })
+            .transpose()?;
+        return model
+            .load_template(
+                source,
+                template_override
+                    .as_ref()
+                    .map(|(template, origin)| (template.as_str(), origin.as_str())),
+            )
+            .map(Some);
+    }
+    options.resolve(&|key| source.metadata(key).cloned())
+}
+
 /// Build the per-arch runtime. Returns `None` for archs this pass does not
 /// cover (the server keeps its `Fallback` 501 for those).
 pub fn build_text_runtime(
@@ -339,13 +373,17 @@ pub(crate) fn build_text_runtime_with_media(
         Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
     } else if matches!(
         arch,
-        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "ace_music"
     ) {
         Box::new(HybridTextRuntime::new(options)?)
+    } else if arch == crate::models::edgeinstant::ARCH {
+        Box::new(crate::models::edgeinstant::Runtime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
         Box::new(crate::models::aion::runtime::AionTextRuntime::new(options)?)
+    } else if let Some(model) = crate::models::template_text::for_arch(arch) {
+        model.build_runtime(options)?
     } else if crate::models::inkling2::is_arch(arch) {
         Box::new(crate::models::inkling2::runtime::InklingTextRuntime::new(
             options,
@@ -391,6 +429,9 @@ impl TextRuntime for ComputeTextRuntime {
     }
     fn context_length(&self) -> usize {
         self.inner.context_length()
+    }
+    fn ranked_sampling(&self) -> RankedSampling {
+        self.inner.ranked_sampling()
     }
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
         self.inner.validate_temperature(temperature)
@@ -1459,6 +1500,9 @@ impl HybridTextRuntime {
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
         let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
+        // The ACE-Music package's loop starts from a per-position table whose
+        // size is the cache's capacity.
+        model.set_capacity(options.capacity_for(model.trunk().config.n_ctx));
         if arch == "qwen4exp" && options.mtp_draft > 0 && !model.trunk().has_mtp_head() {
             return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
         }
@@ -2133,6 +2177,13 @@ mod tests {
             fn context_length(&self) -> usize {
                 4
             }
+            fn ranked_sampling(&self) -> RankedSampling {
+                RankedSampling {
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    seed: true,
+                }
+            }
             fn validate_request(&self, _: &[u32], _: &[Vec<u8>], _: usize) -> Result<(), String> {
                 Err("probe validation error".into())
             }
@@ -2154,6 +2205,8 @@ mod tests {
             inner: Box::new(Probe("qwen3", ComputePolicy::Cpu)),
             policy: ComputePolicy::Cpu,
         };
+        assert_eq!(runtime.ranked_sampling(), runtime.inner.ranked_sampling());
+        assert_eq!(runtime.ranked_sampling().top_k, Some(0));
         assert_eq!(
             runtime.validate_temperature(0.25).unwrap_err(),
             "probe temperature error"

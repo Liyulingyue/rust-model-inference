@@ -198,6 +198,8 @@ fn run_probe() -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut head = [0.0f32; 1];
         ops.read_f32_into(out, &mut head)
@@ -282,8 +284,10 @@ fn run_scores_probe() -> Result<(), String> {
         }
     };
     let qkv = region(ROWS * QKV * 4, 4);
-    let cache_k = region(ROWS * HIDDEN * 4, 4);
-    let cache_v = region(ROWS * HIDDEN * 4, 4);
+    // The keys and the values are F16 values, so the cache holds two per
+    // word.
+    let cache_k = region(ROWS * HIDDEN * 2, 4);
+    let cache_v = region(ROWS * HIDDEN * 2, 4);
     let scratch = region(ROWS * HIDDEN * 4, 4);
     let scores = region(ROWS * HEADS * ROWS * 4, 4);
     let arena_bytes = cursor.next_power_of_two();
@@ -304,6 +308,8 @@ fn run_scores_probe() -> Result<(), String> {
             &commands, qkv, cache_k, cache_v, scratch, scores, QKV, HEADS, HEADS, HEAD_WIDTH, ROWS,
         )
         .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut buffer = vec![0.0f32; ROWS * HEADS * ROWS];
         ops.read_f32_into(scores, &mut buffer)
@@ -439,6 +445,8 @@ fn run_qk_norm_rope_probe() -> Result<(), String> {
             ROWS,
         )
         .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut buffer = vec![0.0f32; ROWS * QKV];
         ops.read_f32_into(qkv, &mut buffer)
@@ -515,8 +523,10 @@ fn run_chain_probe() -> Result<(), String> {
         }
     };
     let qkv = region(ROWS * QKV * 4, 4);
-    let cache_k = region(ROWS * HIDDEN * 4, 4);
-    let cache_v = region(ROWS * HIDDEN * 4, 4);
+    // The keys and the values are F16 values, so the cache holds two per
+    // word.
+    let cache_k = region(ROWS * HIDDEN * 2, 4);
+    let cache_v = region(ROWS * HIDDEN * 2, 4);
     let scratch = region(ROWS * HIDDEN * 4, 4);
     let scores = region(ROWS * HEADS * ROWS * 4, 4);
     let out = region(ROWS * HIDDEN * 4, 4);
@@ -539,6 +549,8 @@ fn run_chain_probe() -> Result<(), String> {
             ROWS,
         )
         .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let mut buffer = vec![0.0f32; ROWS * HIDDEN];
         ops.read_f32_into(out, &mut buffer)
@@ -573,4 +585,149 @@ fn run_chain_probe() -> Result<(), String> {
     }
     eprintln!("{PASSES} passes over the same input: every value identical");
     Ok(())
+}
+
+/// Does the packed K and V cache hold the F16 values it should?
+///
+/// The keys and the values are F16 values -- the projection that produced
+/// them was an F16 one -- and the cache keeps them two per word. Packing
+/// them changes no numbers, so this checks the cache against the F16 values
+/// the projection would have produced, and the scores against the CPU's
+/// convention.
+#[test]
+fn the_packed_kv_cache_holds_the_f16_values() {
+    if std::env::var("RUST_ZIMAGE_VK_PROBE").is_err() {
+        return;
+    }
+    crate::ops::float::enable_gpu();
+    let Some(context) = crate::ops::get_vulkan_context() else {
+        return;
+    };
+    const ROWS: usize = 96;
+    let mut cursor = 0usize;
+    let mut region = |elements: usize, align: usize| {
+        cursor = cursor.div_ceil(align) * align;
+        let start = cursor;
+        cursor += elements;
+        crate::vulkan::ops::ArenaRegion {
+            offset: start,
+            size: elements,
+        }
+    };
+    let qkv = region(ROWS * QKV * 4, 4);
+    let cache_k = region(ROWS * HIDDEN * 2, 4);
+    let cache_v = region(ROWS * HIDDEN * 2, 4);
+    let scratch = region(ROWS * HIDDEN * 4, 4);
+    let scores = region(ROWS * HEADS * ROWS * 4, 4);
+    let arena_bytes = cursor.next_power_of_two();
+    let mut ops = Qwen3Ops::new_device_local_with_size(&context, arena_bytes, 8).unwrap();
+    let input: Vec<f32> = (0..ROWS * QKV)
+        .map(|i| ((i % 251) as f32 / 251.0) - 0.5)
+        .collect();
+    ops.write_f32(qkv, &input).unwrap();
+    let mut commands = TokenCommands::begin(&context).unwrap();
+    ops.record_diy_attention_scores(
+        &commands, qkv, cache_k, cache_v, scratch, scores, QKV, HEADS, HEADS, HEAD_WIDTH, ROWS,
+    )
+    .unwrap();
+    // The host reads what this submission writes.
+    commands.host_reads_arena();
+    commands.submit_and_wait().unwrap();
+    // The cache holds F16 values two per word; read the words as floats and
+    // take their bits.
+    let words = ROWS * HIDDEN * 2 / 4;
+    let mut raw = vec![0.0f32; words];
+    ops.read_f32_into(cache_k, &mut raw).unwrap();
+    let mut mismatches = 0;
+    let mut first = None;
+    for row in 0..ROWS {
+        for index in 0..HIDDEN {
+            let element = row * HIDDEN + index;
+            let word = raw[element / 2].to_bits();
+            let bits = if element % 2 == 0 {
+                word & 0xffff
+            } else {
+                word >> 16
+            };
+            let source = input[row * QKV + HIDDEN + index];
+            let want = crate::ops::float::f32_to_f16(source);
+            if bits != want as u32 {
+                mismatches += 1;
+                if first.is_none() {
+                    first = Some((element, bits, want));
+                }
+            }
+        }
+    }
+    eprintln!("K cache: {mismatches} of {} values differ", ROWS * HIDDEN);
+
+    // The same check for the values.
+    let mut vraw = vec![0.0f32; words];
+    ops.read_f32_into(cache_v, &mut vraw).unwrap();
+    let mut vmismatches = 0;
+    let mut vfirst = None;
+    for row in 0..ROWS {
+        for index in 0..HIDDEN {
+            let element = row * HIDDEN + index;
+            let word = vraw[element / 2].to_bits();
+            let bits = if element % 2 == 0 {
+                word & 0xffff
+            } else {
+                word >> 16
+            };
+            let source = input[row * QKV + 2 * HIDDEN + index];
+            let want = crate::ops::float::f32_to_f16(source);
+            if bits != want as u32 {
+                vmismatches += 1;
+                if vfirst.is_none() {
+                    vfirst = Some((element, bits, want));
+                }
+            }
+        }
+    }
+    eprintln!("V cache: {vmismatches} of {} values differ", ROWS * HIDDEN);
+    if let Some((element, got, want)) = vfirst {
+        eprintln!("  first at {element}: got {got:#06x} want {want:#06x}");
+    }
+
+    // The scores, against the CPU's convention.
+    let mut score_buffer = vec![0.0f32; ROWS * HEADS * ROWS];
+    ops.read_f32_into(scores, &mut score_buffer).unwrap();
+    let scale = 1.0 / (HEAD_WIDTH as f32).sqrt();
+    let mut worst = 0.0f32;
+    let mut worst_at = (0usize, 0usize, 0usize);
+    for query in 0..ROWS {
+        for head in 0..HEADS {
+            for token in 0..ROWS {
+                let mut sum = 0.0f32;
+                for d in 0..HEAD_WIDTH {
+                    let q = crate::ops::float::f16_to_f32(crate::ops::float::f32_to_f16(
+                        input[query * QKV + head * HEAD_WIDTH + d],
+                    ));
+                    let k = crate::ops::float::f16_to_f32(crate::ops::float::f32_to_f16(
+                        input[token * QKV + HIDDEN + head * HEAD_WIDTH + d],
+                    ));
+                    sum += q * k;
+                }
+                let want = sum * scale;
+                let got = score_buffer[(query * HEADS + head) * ROWS + token];
+                let delta = (got - want).abs();
+                if delta > worst {
+                    worst = delta;
+                    worst_at = (query, head, token);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "scores: worst |Δ| = {worst:.6e} at query {} head {} token {}",
+        worst_at.0, worst_at.1, worst_at.2
+    );
+    if let Some((element, got, want)) = first {
+        eprintln!("  first at {element}: got {got:#06x} want {want:#06x}");
+    }
+    assert_eq!(
+        mismatches, 0,
+        "the packed K cache does not hold the F16 values"
+    );
 }

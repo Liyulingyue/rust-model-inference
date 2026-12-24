@@ -198,7 +198,7 @@ impl Device {
         let packed = packed_rows(tokens, ids.iter().map(|&id| id as usize))?;
         graph.ops.write_f32(s.tokens, &packed)?;
         let start = graph.projection_count.get();
-        let cmd = TokenCommands::begin(self.context)?;
+        let mut cmd = TokenCommands::begin(self.context)?;
         let groups = [(CONTEXT * WIDTH / 64) as u32, 1, 1];
         graph.custom(
             &cmd,
@@ -247,6 +247,9 @@ impl Device {
                 },
                 0,
                 0,
+                HEADS * (WIDTH / HEADS),
+                false,
+                false,
             )?;
             graph.project(&cmd, &b.out.matrix, s.attn, s.projection, CONTEXT)?;
             self.residual(&cmd, &b.out)?;
@@ -261,6 +264,8 @@ impl Device {
             self.residual(&cmd, &b.fc2)?;
         }
         self.norm(&cmd, s.hidden, &self.final_norm)?;
+        // The host reads what this submission writes.
+        cmd.host_reads_arena();
         cmd.submit_and_wait()?;
         let mut states = vec![0.; CONTEXT * WIDTH];
         graph.ops.read_f32_into(s.norm, &mut states)?;

@@ -15,7 +15,7 @@
 
 use super::{
     f32_region, region, ArenaRegion, BatchedLinearLayout, BatchedLinearRuntime, GpuMatmulSpec,
-    OperatorBindings, TokenCommands, VulkanError,
+    GpuWeightFormat, OperatorBindings, TokenCommands, VulkanError,
 };
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
@@ -30,9 +30,9 @@ pub(crate) struct AttentionLayerInput<'a> {
 
 /// One layer's bound weights. A layer without dense attention has none.
 struct AttentionLayer {
-    q: Option<OperatorBindings>,
-    k: Option<OperatorBindings>,
-    v: Option<OperatorBindings>,
+    q: Option<AttentionProjection>,
+    k: Option<AttentionProjection>,
+    v: Option<AttentionProjection>,
 }
 
 /// The attention projections of a model, resident on the device.
@@ -104,9 +104,9 @@ impl AttentionRuntime {
                 ));
             }
             built.push(AttentionLayer {
-                q: Some(bind(&mut runtime.ops, &mut buffers, layer.q)?),
-                k: Some(bind(&mut runtime.ops, &mut buffers, layer.k)?),
-                v: Some(bind(&mut runtime.ops, &mut buffers, layer.v)?),
+                q: Some(bind(context, &mut runtime.ops, &mut buffers, layer.q)?),
+                k: Some(bind(context, &mut runtime.ops, &mut buffers, layer.k)?),
+                v: Some(bind(context, &mut runtime.ops, &mut buffers, layer.v)?),
             });
         }
         let layout = &runtime.layout;
@@ -133,6 +133,11 @@ impl AttentionRuntime {
         self.runtime.layout.input
     }
 
+    /// The arena this runtime records into.
+    pub(crate) fn arena(&self) -> &super::Qwen3Ops<'_> {
+        self.runtime.ops()
+    }
+
     /// Write the block input into the arena.
     pub(crate) fn write_input(&self, values: &[f32]) -> Result<(), VulkanError> {
         self.runtime.ops.write_f32(self.input(), values)
@@ -157,17 +162,17 @@ impl AttentionRuntime {
             ));
         }
         let input = self.runtime.layout.input;
-        for (bindings, region, width) in [
-            (bound.q, self.q, self.q_dim),
-            (bound.k, self.k, self.k_dim),
-            (bound.v, self.v, self.v_dim),
+        for (projection, region, width) in [
+            (bound.q.as_ref(), self.q, self.q_dim),
+            (bound.k.as_ref(), self.k, self.k_dim),
+            (bound.v.as_ref(), self.v, self.v_dim),
         ] {
-            let Some(bindings) = bindings else {
+            let Some(projection) = projection else {
                 return Err(VulkanError::UnsupportedShape(
                     "the layer has no dense attention".into(),
                 ));
             };
-            self.record_projection(commands, bindings, input, region, width, rows)?;
+            self.record_projection(commands, projection, input, region, width, rows)?;
         }
         Ok(())
     }
@@ -195,7 +200,7 @@ impl AttentionRuntime {
     fn record_projection(
         &self,
         commands: &TokenCommands<'_>,
-        bindings: OperatorBindings,
+        projection: &AttentionProjection,
         input: ArenaRegion,
         output: ArenaRegion,
         width: usize,
@@ -203,35 +208,78 @@ impl AttentionRuntime {
     ) -> Result<(), VulkanError> {
         let layout = &self.runtime.layout;
         let outputs = [(output, width, width * 4)];
-        self.runtime.ops.record_weight_matmul_rows(
-            commands,
-            bindings,
-            input,
-            layout.q8,
-            layout.scales,
-            layout.sums,
-            self.q8k,
-            self.q8k_scales,
-            &outputs,
-            self.width,
-            rows,
-            self.width,
-        )
+        match projection {
+            AttentionProjection::Block(bindings) => self.runtime.ops.record_weight_matmul_rows(
+                commands,
+                *bindings,
+                input,
+                layout.q8,
+                layout.scales,
+                layout.sums,
+                self.q8k,
+                self.q8k_scales,
+                &outputs,
+                self.width,
+                rows,
+                self.width,
+            ),
+            AttentionProjection::Flat(flat) => flat.record(
+                self.runtime.ops(),
+                commands,
+                layout.size,
+                input,
+                layout.q8,
+                layout.scales,
+                layout.sums,
+                output,
+                rows,
+                self.width,
+            ),
+        }
     }
 }
 
+/// One projection of the attention, in the layout it is read in.
+///
+/// The queries read their weights in the flat layout, where a warp walks
+/// a row as one stream; the keys and the values -- two heads of 256, so
+/// 512 outputs -- stay in ggml's own layout, because the flat one has
+/// nothing to gain on that few output rows.
+enum AttentionProjection {
+    /// ggml's own layout, read by the shared matmul.
+    Block(OperatorBindings),
+    /// The flat layout, read by the flat projection.
+    Flat(super::qwen4_flat::FlatProjection),
+}
+
 /// Upload one weight and bind it.
+///
+/// The projection reads the weight in the flat layout when the shape
+/// wants it: the queries read 2.7 times faster that way. The flat copy
+/// is made on the host when the weight is uploaded, and only that copy is
+/// kept, so the device holds one copy of the weight and not two.
 fn bind(
+    context: &'static VulkanContext,
     ops: &mut super::Qwen3Ops<'_>,
     buffers: &mut UploadedBuffers,
     weight: &Weight<'_>,
-) -> Result<OperatorBindings, VulkanError> {
+) -> Result<AttentionProjection, VulkanError> {
     let format = GpuMatmulSpec::prepared(weight)?;
     let bytes = weight.kernel.device_weight_bytes().ok_or_else(|| {
         VulkanError::UnsupportedShape("attention weight has no device bytes".into())
     })?;
+    let (n_in, n_out) = (weight.n_in, weight.n_out);
+    if format.format == GpuWeightFormat::Q8_0 && super::qwen4_flat::flat_layout(n_out, n_in) {
+        return Ok(AttentionProjection::Flat(
+            super::qwen4_flat::FlatProjection::new(context, ops, &bytes, n_in, n_out)?,
+        ));
+    }
     let buffer = buffers.upload(&bytes)?;
-    ops.bind_weight_buffers_mode(&[buffer], &[format.format], format.mode)
+    Ok(AttentionProjection::Block(ops.bind_weight_buffers_mode(
+        &[buffer],
+        &[format.format],
+        format.mode,
+    )?))
 }
 
 #[cfg(test)]

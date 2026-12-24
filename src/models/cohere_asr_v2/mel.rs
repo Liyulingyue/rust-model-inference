@@ -7,9 +7,12 @@
 //! the runtime never recomputes them.
 //!
 //! The official feature extractor adds deterministic Gaussian dither seeded
-//! by the chunk length. Torch's generator is not reproduced bit-for-bit here
-//! (it is a lossy preprocessing step); the dither amplitude is the same and
-//! `RMI_COHERE_ASR_DITHER=0` disables it for checkpoint-level comparisons.
+//! by the chunk length. Torch's generator is not reproduced bit-for-bit here:
+//! the noise is a different realization of the same distribution, which moves
+//! the word boundaries by up to one frame (the per-feature normalization
+//! amplifies it in the quiet mel bins) and changes a few transcripts. The
+//! dither is on by default because the released transcripts were generated
+//! with it; `RMI_COHERE_ASR_DITHER=0` turns it off.
 
 use crate::core::tensor::load_f32_tensor;
 use crate::core::tensor::TensorSource;
@@ -138,8 +141,8 @@ impl MelFrontend {
 /// Deterministic unit-variance Gaussian noise.
 ///
 /// The official extractor uses `torch.randn` seeded by the valid sample
-/// count. Reproducing MT19937 exactly would buy nothing here: dither is a
-/// lossy pre-processing step, and the checkpoint comparison disables it.
+/// count. Torch's generator is not reproduced bit-for-bit here, so the noise
+/// is a different realization of the same distribution.
 fn add_dither(samples: &mut [f32], amplitude: f32, seed: u64) {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut next = || {

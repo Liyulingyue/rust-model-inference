@@ -4,12 +4,10 @@ use crate::compute::dense::{run_dense_layer, DenseCpu, DenseOp};
 use crate::core::scratchpad::KvCache;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 
-pub(super) fn eligible(s: &LlamaSession<'_>) -> Result<(), String> {
+/// The shape checks that do not depend on how many layers the model has.
+fn eligible_shape(s: &LlamaSession<'_>) -> Result<(), String> {
     let c = &s.config;
-    if s.arch != "llama"
-        || s.loop_final_norm
-        || c.n_layer != s.weights.layers.len()
-        || s.sliding_window != 0
+    if s.sliding_window != 0
         || s.attn_softcap != 0.0
         || s.final_logit_softcap != 0.0
         || s.embedding_scale != 0.0
@@ -30,6 +28,39 @@ pub(super) fn eligible(s: &LlamaSession<'_>) -> Result<(), String> {
         })
     {
         return Err("full dense execution requires standard Llama: no SWA, softcap, scaling, partial/YaRN RoPE, bias or post-norm".into());
+    }
+    Ok(())
+}
+
+/// The CPU dense path needs one weight set per layer: it walks
+/// `weights.layers` and never repeats them.
+pub(super) fn eligible(s: &LlamaSession<'_>) -> Result<(), String> {
+    eligible_shape(s)?;
+    let c = &s.config;
+    if s.arch != "llama" || s.loop_final_norm || c.n_layer != s.weights.layers.len() {
+        return Err("the CPU dense path needs one weight set per layer".into());
+    }
+    Ok(())
+}
+
+/// The device path also runs the loop architectures.
+///
+/// Nanbeige runs the same physical layers twice, so the logical layer count
+/// is a multiple of the weight count and the residual stream is
+/// RMS-normalised between the loops. The device keeps the weights bound
+/// once and repeats them, with a KV slot per logical layer.
+pub(super) fn eligible_device(s: &LlamaSession<'_>) -> Result<(), String> {
+    eligible_shape(s)?;
+    let c = &s.config;
+    let physical = s.weights.layers.len();
+    if s.arch == "nanbeige" {
+        if physical == 0 || c.n_layer < physical || c.n_layer % physical != 0 {
+            return Err("the loop architecture needs a whole number of weight loops".into());
+        }
+        return Ok(());
+    }
+    if s.arch != "llama" || s.loop_final_norm || c.n_layer != physical {
+        return Err("the device dense path needs one weight set per layer".into());
     }
     Ok(())
 }
@@ -196,7 +227,11 @@ pub(super) fn gpu_shape(s: &LlamaSession<'_>) -> crate::vulkan::dense::DenseShap
     crate::vulkan::dense::DenseShape {
         n_embd: c.n_embd,
         n_ff: c.n_ff,
+        // The logical layer count owns the KV slots; the physical count owns
+        // the weights. A loop architecture repeats the weights.
         n_layer: c.n_layer,
+        n_physical_layer: s.weights.layers.len(),
+        loop_final_norm: s.loop_final_norm,
         n_head: c.n_head,
         n_head_kv: c.n_head_kv,
         n_embd_head_k: c.n_embd_head_k,
@@ -211,6 +246,9 @@ pub(super) fn gpu_shape(s: &LlamaSession<'_>) -> crate::vulkan::dense::DenseShap
         approximate_silu_multiline: false,
         attention_mode: crate::vulkan::ops::AttentionMode::OnlineF32,
         compensated_rms_norm: false,
+        // The llama path runs the online F32 attention, whose reductions
+        // are not the F32 KV ones; the flag does not apply to it.
+        f32_kv_cpu_reductions: false,
     }
 }
 
@@ -314,7 +352,7 @@ impl LlamaSession<'_> {
                 return Err("Vulkan session unavailable; create a new session to retry".into());
             }
             let width = self.config.n_embd;
-            let supported = eligible(self);
+            let supported = eligible_device(self);
             if let Some(gpu) = &mut self.gpu {
                 let result = (|| {
                     supported?;

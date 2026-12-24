@@ -430,6 +430,9 @@ impl<'m, 'w> Device<'m, 'w> {
             },
             0,
             0,
+            HEADS * HEAD_DIM,
+            false,
+            false,
         )?;
         self.project(cmd, b.proj, s.tmp, s.norm, rows)?;
         self.gate(cmd, x, s.norm, b.mod_bias, 2, rows)?;
@@ -711,7 +714,7 @@ impl<'m, 'w> Device<'m, 'w> {
         ops.write_f32(s.confidence, &draw.confidence)?;
         ops.write_f32(s.commit_conf, commit_conf)?;
         ops.write_f32(s.gumbels, gumbels)?;
-        let cmd = TokenCommands::begin(ops.context())?;
+        let mut cmd = TokenCommands::begin(ops.context())?;
         ops.record_custom(
             &cmd,
             self.commit_shader,
@@ -730,6 +733,8 @@ impl<'m, 'w> Device<'m, 'w> {
             ],
             [1, 1, 1],
         )?;
+        // The host reads what this submission writes.
+        cmd.host_reads_arena();
         cmd.submit_and_wait()?;
         let ids = self
             .graph

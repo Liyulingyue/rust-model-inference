@@ -123,7 +123,49 @@ impl AukAudio {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The recipe for one AuK render.
+///
+/// **There is deliberately no `Default`.** A zero-valued recipe is not a legal
+/// recipe: `steps` / `sample_rate` / `duration_sec` would be `0`, and
+/// `sway_sampling_coef: None` is *not* the upstream default -- the official
+/// `infer_auk.py` warps the flow-matching time grid with
+/// `sway_sampling_coef = -1.0`
+/// ([`AukOptions::UPSTREAM_SWAY_SAMPLING_COEF`]), while `None` means the
+/// **uniform** grid, which is a different schedule and therefore different
+/// numbers. A `derive(Default)` would let `..Default::default()` silently
+/// switch the render to that other schedule, so every construction site
+/// spells the recipe out and a missing field is a compile error.
+///
+/// The two recipes the pipeline ships:
+///
+/// * **AuK-Base** -- `sway_sampling_coef: Some(-1.0)` (or whatever the
+///   caller asks for), `time_grid: None`, and the model's own step count.
+/// * **AuK-Flash** -- `sway_sampling_coef: None`,
+///   `time_grid: Some(FLASH_TIME_GRID.to_vec())`, 4 steps and CFG off.
+///
+/// A full recipe, spelled out:
+///
+/// ```
+/// use rust_model_inference::models::diffusion::auk::AukOptions;
+///
+/// let options = AukOptions {
+///     steps: 32,
+///     sample_rate: 24_000,
+///     duration_sec: 1,
+///     seed: 0,
+///     guidance_scale: 2.0,
+///     instruct: None,
+///     sway_sampling_coef: Some(AukOptions::UPSTREAM_SWAY_SAMPLING_COEF),
+///     time_grid: None,
+/// };
+/// # let _ = options;
+/// ```
+///
+/// ```compile_fail
+/// // There is no `Default`: a half-filled recipe must not compile.
+/// let options = rust_model_inference::models::diffusion::auk::AukOptions::default();
+/// ```
+#[derive(Debug, Clone, PartialEq)]
 pub struct AukOptions {
     pub steps: usize,
     pub sample_rate: u32,
@@ -151,6 +193,18 @@ pub struct AukOptions {
     /// `[0.0, 0.07612049579620361, 0.2928932309150696, 0.6173166036605835, 1.0]`
     /// (and disables sway entirely).
     pub time_grid: Option<Vec<f32>>,
+}
+
+impl AukOptions {
+    /// The sway coefficient the upstream AuK entry point uses.
+    ///
+    /// The official `infer_auk.py` warps the flow-matching time grid with
+    /// `sway_sampling_coef = -1.0`. `None` is **not** that value -- `None`
+    /// means the uniform grid, which is a different schedule. The CLI
+    /// (`src/app/diffusion.rs`) and the HTTP entry point
+    /// (`src/app/server/auk.rs`) both fall back to this coefficient, so it
+    /// lives here instead of being written out twice.
+    pub const UPSTREAM_SWAY_SAMPLING_COEF: f32 = -1.0;
 }
 
 pub struct AukPipeline {
