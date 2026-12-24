@@ -1,13 +1,16 @@
-//! EmbeddingGemma-2 (Google) — multimodal encoder (text + vision + audio).
+//! EmbeddingGemma-2 family — multimodal encoder (text + vision [+ audio]).
 //!
-//! `arch = "gemma4-embedding"` — a single-GGUF multi-section encoder that
-//! produces 768-dim embeddings via mean pooling + a learned projection.
-//! The text backbone is `gemma4-text` (bidirectional + PLE block + 5-norm
-//! sandwich + sliding window attention with per-layer head_dim/kv_heads).
-//! The vision tower is `gemma4-vision` (SigLIP-style + axial RoPE, 16
-//! layers). The audio tower is `gemma4-audio` (Conformer, 12 layers).
+//! Two GGUF contracts share the same forward math:
+//! - `arch = "gemma4-embedding"` (Google EmbeddingGemma-2): a single-GGUF
+//!   multi-section encoder, converted by
+//!   `tools/converter/embeddinggemma2/convert_embeddinggemma2.py` (BF16, custom
+//!   tensor names, `gemma4-embedding.*` metadata). Produces 768-dim embeddings
+//!   via mean pooling + a learned projection; text/vision/audio in one file.
+//! - `arch = "gemma-embedding2"` text + `clip` mmproj (`projector_type =
+//!   gemma4v`) (WorldSeek-Embedding-Mini): the llama.cpp-native split GGUF,
+//!   quantized (Q3_K/Q4_K), with llama.cpp tensor names and `gemma-embedding2.*`
+//!   metadata. Produces 768-dim L2-normalized embeddings; text + vision.
 //!
-//! Reference for tensor naming: `tools/converter/embeddinggemma2/convert_embeddinggemma2.py`.
 //! End-to-end forward path lives in this module; convert metadata + tensor
 //! contract tests live in `tests/embeddinggemma_2.rs`.
 
@@ -25,6 +28,16 @@ pub use audio::{EmbeddingGemmaAudioConfig, EmbeddingGemmaAudioModel};
 pub use text::{EmbeddingGemmaTextConfig, EmbeddingGemmaTextModel};
 pub use vision::{EmbeddingGemmaVisionConfig, EmbeddingGemmaVisionModel};
 
+fn l2_normalize(values: &mut [f32]) {
+    let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        let inv = 1.0 / norm;
+        for value in values.iter_mut() {
+            *value *= inv;
+        }
+    }
+}
+
 pub fn compute_embedding(
     source: &dyn TensorSource,
     prompt: &str,
@@ -32,6 +45,17 @@ pub fn compute_embedding(
 ) -> Result<Vec<f32>, String> {
     let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
         .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
+    compute_embedding_with_tokenizer(source, prompt, n_threads_arg, &tokenizer)
+}
+
+/// Same as [`compute_embedding`] with a caller-owned tokenizer: the server
+/// caches it once at startup instead of rebuilding the vocabulary per request.
+pub fn compute_embedding_with_tokenizer(
+    source: &dyn TensorSource,
+    prompt: &str,
+    n_threads_arg: usize,
+    tokenizer: &BPETokenizer,
+) -> Result<Vec<f32>, String> {
     let token_ids = tokenizer.encode(
         prompt,
         EncodeOptions {
@@ -42,7 +66,16 @@ pub fn compute_embedding(
     if token_ids.is_empty() {
         return Err("Embedding input produced no tokens".into());
     }
-    EmbeddingGemmaTextModel::from_source(source, n_threads_arg)?.forward(&token_ids)
+    let model = EmbeddingGemmaTextModel::from_source(source, n_threads_arg)?;
+    let mut embedding = model.forward(&token_ids)?;
+    // The llama.cpp `gemma-embedding2` contract (WorldSeek) outputs
+    // L2-normalized vectors (llama-server's `/v1/embeddings` default and the
+    // model card both normalize); the Google single-GGUF path returns the raw
+    // mean-pooled projection.
+    if model.config.flavor == text::TextGgufFlavor::LlamaCpp {
+        l2_normalize(&mut embedding);
+    }
+    Ok(embedding)
 }
 
 /// Encode a single image or audio file, optionally followed by text. All
@@ -53,6 +86,19 @@ pub fn compute_media_embedding(
     audio: Option<&Path>,
     prompt: &str,
     n_threads: usize,
+) -> Result<Vec<f32>, String> {
+    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
+    compute_media_embedding_with_tokenizer(source, image, audio, prompt, n_threads, &tokenizer)
+}
+
+/// Same as [`compute_media_embedding`] with a caller-owned tokenizer.
+pub fn compute_media_embedding_with_tokenizer(
+    source: Arc<dyn TensorSource>,
+    image: Option<&Path>,
+    audio: Option<&Path>,
+    prompt: &str,
+    n_threads: usize,
+    tokenizer: &BPETokenizer,
 ) -> Result<Vec<f32>, String> {
     if usize::from(image.is_some()) + usize::from(audio.is_some()) != 1 {
         return Err("EmbeddingGemma requires exactly one image or audio input".into());
@@ -104,7 +150,6 @@ pub fn compute_media_embedding(
     let end_id = get_id(&format!("gemma4-embedding.{end}_token_id"))?;
     let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), n_threads)?;
     let rows = soft_tokens.len() / model.config.n_embd;
-    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
     let mut tokens = tokenizer.encode(
         prompt,
         EncodeOptions {
@@ -151,6 +196,142 @@ fn image_size(
         h = (height / width).min(budget) * align;
     }
     Ok((w, h))
+}
+
+/// The llama.cpp `clip` (`gemma4v`) soft-token limits, matching
+/// `tools/mtmd/mtmd-model.cpp`: 70 min / 280 max soft tokens, each covering a
+/// `patch * merge` square.
+const CLIP_MIN_SOFT_TOKENS: usize = 70;
+const CLIP_MAX_SOFT_TOKENS: usize = 280;
+
+/// Aspect-ratio preserving resize grid for a llama.cpp `clip` mmproj
+/// (`gemma4v` projector). This mirrors mtmd's `calc_size_preserved_ratio`:
+/// round each side to the `patch * merge` alignment first, then scale down
+/// only if the area exceeds the max-pixel budget and up only if it falls
+/// below the min-pixel budget. It intentionally differs from the HF
+/// `image_size()` above, which always scales the whole image into the budget.
+fn clip_image_size(
+    width: usize,
+    height: usize,
+    patch: usize,
+    merge: usize,
+) -> Result<(usize, usize), String> {
+    if width == 0 || height == 0 || patch == 0 || merge == 0 {
+        return Err("invalid clip image dimensions".into());
+    }
+    let align = patch * merge;
+    let max_pixels = CLIP_MAX_SOFT_TOKENS * align * align;
+    let min_pixels = CLIP_MIN_SOFT_TOKENS * align * align;
+    let round_align = |x: f64| (x / align as f64).round() as usize * align;
+    let mut w = round_align(width as f64).max(align);
+    let mut h = round_align(height as f64).max(align);
+    if w * h > max_pixels {
+        let beta = ((width * height) as f64 / max_pixels as f64).sqrt();
+        h = ((height as f64 / beta) / align as f64).floor() as usize * align;
+        w = ((width as f64 / beta) / align as f64).floor() as usize * align;
+        w = w.max(align);
+        h = h.max(align);
+        // limit_long_edge: a very thin image can still exceed the budget after
+        // the floor; cut the long edge back to the budget.
+        if w * h > max_pixels {
+            if w >= h {
+                w = (max_pixels / h / align) as usize * align;
+                w = w.max(align);
+            }
+            if w * h > max_pixels {
+                h = (max_pixels / w / align) as usize * align;
+                h = h.max(align);
+            }
+        }
+    } else if w * h < min_pixels {
+        let beta = (min_pixels as f64 / (width * height) as f64).sqrt();
+        h = ((height as f64 * beta) / align as f64).ceil() as usize * align;
+        w = ((width as f64 * beta) / align as f64).ceil() as usize * align;
+        w = w.max(align);
+        h = h.max(align);
+    }
+    Ok((w, h))
+}
+
+/// Encode an image (optionally with a text prompt) for the llama.cpp
+/// `gemma-embedding2` text GGUF + a separate `clip` mmproj
+/// (`projector_type = gemma4v`). Returns the 768-dim L2-normalized embedding.
+pub fn compute_media_embedding_mmproj(
+    source: Arc<dyn TensorSource>,
+    mmproj: Arc<dyn TensorSource>,
+    image: Option<&Path>,
+    prompt: &str,
+    n_threads: usize,
+) -> Result<Vec<f32>, String> {
+    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())?;
+    compute_media_embedding_mmproj_with_tokenizer(
+        source, mmproj, image, prompt, n_threads, &tokenizer,
+    )
+}
+
+/// Same as [`compute_media_embedding_mmproj`] with a caller-owned tokenizer.
+pub fn compute_media_embedding_mmproj_with_tokenizer(
+    source: Arc<dyn TensorSource>,
+    mmproj: Arc<dyn TensorSource>,
+    image: Option<&Path>,
+    prompt: &str,
+    n_threads: usize,
+    tokenizer: &BPETokenizer,
+) -> Result<Vec<f32>, String> {
+    let path = image.ok_or("WorldSeek embedding requires an --image")?;
+    let vision =
+        EmbeddingGemmaVisionModel::from_clip_source(&mmproj, n_threads, CLIP_MAX_SOFT_TOKENS)?;
+    let rgb = crate::app::media::decode_image(path)?.to_rgb8();
+    let (width, height) = clip_image_size(
+        rgb.width() as usize,
+        rgb.height() as usize,
+        vision.config.patch_size,
+        vision.config.spatial_merge_size,
+    )?;
+    let resized = crate::models::gemma4::vision::resize_bicubic_pillow(
+        rgb.as_raw(),
+        rgb.width() as usize,
+        rgb.height() as usize,
+        width,
+        height,
+    )?;
+    let pixels: Vec<f32> = resized.iter().map(|&v| v as f32 / 255.0).collect();
+    let soft_tokens = vision.encode(&pixels, height, width)?;
+
+    let get_literal = |literal: &str, what: &str| -> Result<u32, String> {
+        tokenizer
+            .token_id(literal)
+            .ok_or_else(|| format!("Tokenizer has no {what} token {literal:?}"))
+    };
+    let boi = get_literal("<|image>", "begin-of-image")?;
+    let eoi = get_literal("<image|>", "end-of-image")?;
+    let media_id = get_literal("<|image|>", "image placeholder")?;
+    let bos = tokenizer.bos_id().ok_or("Tokenizer has no BOS token")?;
+
+    let mut tokens = tokenizer.encode(
+        prompt,
+        EncodeOptions {
+            add_special: true,
+            parse_special: true,
+        },
+    );
+    if tokens.contains(&media_id) {
+        return Err(
+            "media placeholders are inserted automatically; omit them from --prompt".into(),
+        );
+    }
+    let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), n_threads)?;
+    let rows = soft_tokens.len() / model.config.n_embd;
+    let offset = usize::from(tokens.first() == Some(&bos));
+    tokens.splice(
+        offset..offset,
+        std::iter::once(boi)
+            .chain(std::iter::repeat_n(media_id, rows))
+            .chain(std::iter::once(eoi)),
+    );
+    let mut embedding = model.forward_with_soft_tokens(&tokens, media_id, &soft_tokens)?;
+    l2_normalize(&mut embedding);
+    Ok(embedding)
 }
 
 #[cfg(test)]

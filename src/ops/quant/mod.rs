@@ -932,6 +932,14 @@ pub fn vec_dot_q3k_q8k(q3k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_q3k_q8k_avx2(q3k_data, q8k) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_q3k_q8k_neon_dotprod(q3k_data, q8k) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() {
+        return unsafe { self::neon_k::vec_dot_q3k_q8k_neon(q3k_data, q8k) };
+    }
     vec_dot_q3k_q8k_scalar(q3k_data, q8k)
 }
 

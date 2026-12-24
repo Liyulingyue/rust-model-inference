@@ -4,7 +4,9 @@
 #![cfg(target_arch = "aarch64")]
 
 use crate::ops::f16_to_f32;
-use crate::ops::quant::{BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE, KVALUES_IQ4NL};
+use crate::ops::quant::{
+    BlockQ8K, BLOCK_Q3K_SIZE, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE, KVALUES_IQ4NL,
+};
 
 /// The IQ2_XXS dot product × Q8_K, aarch64 NEON.
 ///
@@ -1067,29 +1069,29 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
             vreinterpret_u8_u64(packed_lo),
             vreinterpret_u8_u64(packed_hi),
         );
-        let scales_v = vget_low_u8(packed_u8); // 8 bytes = scales
         let mins_v = vget_high_u8(packed_u8); // 8 bytes = mins
+        let scales = [
+            utmp0 as u8,
+            (utmp0 >> 8) as u8,
+            (utmp0 >> 16) as u8,
+            (utmp0 >> 24) as u8,
+            utmp1 as u8,
+            (utmp1 >> 8) as u8,
+            (utmp1 >> 16) as u8,
+            (utmp1 >> 24) as u8,
+        ];
 
-        // --- Min correction via NEON: sum(mins[j/2] * bsums[j]) ---
-        // bsums is [i16; 16], mins is [u8; 8] -> each min applies to 2 bsums.
-        // Build [m0,m0, m1,m1, ..., m7,m7] from [m0..m7]: vzip1 duplicates
-        // the low 4 elements, vzip2 the high 4.
-        let mins_dup_lo = vzip1_u8(mins_v, mins_v); // [m0,m0,m1,m1,m2,m2,m3,m3]
-        let mins_dup_hi = vzip2_u8(mins_v, mins_v); // [m4,m4,m5,m5,m6,m6,m7,m7]
-        let mins_dup16 = vcombine_u8(mins_dup_lo, mins_dup_hi); // 16 bytes
-        let mins_i16 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mins_dup16))); // 8 x i16
-        let mins_i16_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(mins_dup16))); // 8 x i16
-        let bsums_v = vld1q_s16(q8k[i].bsums.as_ptr());
-        let bsums_v_hi = vld1q_s16(q8k[i].bsums.as_ptr().add(8));
-        let min_prod = vmull_s16(vget_low_s16(mins_i16), vget_low_s16(bsums_v));
-        let min_prod2 = vmull_s16(vget_high_s16(mins_i16), vget_high_s16(bsums_v));
-        let min_prod3 = vmull_s16(vget_low_s16(mins_i16_hi), vget_low_s16(bsums_v_hi));
-        let min_prod4 = vmull_s16(vget_high_s16(mins_i16_hi), vget_high_s16(bsums_v_hi));
-        let min_sum_lo = vaddvq_s32(min_prod);
-        let min_sum_hi = vaddvq_s32(min_prod2);
-        let min_sum_lo2 = vaddvq_s32(min_prod3);
-        let min_sum_hi2 = vaddvq_s32(min_prod4);
-        let min_sum = min_sum_lo + min_sum_hi + min_sum_lo2 + min_sum_hi2;
+        // Each min applies to two adjacent bsums (two 16-element Q8_K
+        // sub-blocks), so pairwise-add the bsums before the 16-bit multiply.
+        let bsums_lo = vld1q_s16(q8k[i].bsums.as_ptr());
+        let bsums_hi = vld1q_s16(q8k[i].bsums.as_ptr().add(8));
+        let bsums = vpaddq_s16(bsums_lo, bsums_hi);
+        let mins = vreinterpretq_s16_u16(vmovl_u8(mins_v));
+        let min_prod = vaddq_s32(
+            vmull_s16(vget_low_s16(bsums), vget_low_s16(mins)),
+            vmull_s16(vget_high_s16(bsums), vget_high_s16(mins)),
+        );
+        let min_sum = vaddvq_s32(min_prod);
         // ggml accumulates the two terms into the running total as two
         // separate operations, in this order:
         //
@@ -1106,55 +1108,349 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
         // --- Main dot product: 8 groups of 32 values ---
         let q4_ptr = q4k_data.as_ptr().add(boff + 16);
         let q8_ptr = q8k[i].qs.as_ptr();
-
-        let mut group_sums = [0i32; 8];
+        let zero = vdupq_n_s32(0);
+        let mut acc_low = zero;
+        let mut acc_high = zero;
 
         for j in 0..4 {
-            // Load 32 bytes of Q4 nibbles (two 16-byte loads)
-            let q4bits_lo = vld1q_u8(q4_ptr.add(j * 32));
-            let q4bits_hi = vld1q_u8(q4_ptr.add(j * 32 + 16));
+            let q4_lo = vld1q_u8(q4_ptr.add(j * 32));
+            let q4_hi = vld1q_u8(q4_ptr.add(j * 32 + 16));
 
-            let q4_l0 = vandq_u8(q4bits_lo, lo_mask);
-            let q4_h0 = vshrq_n_u8(q4bits_lo, 4);
-            let q4_l1 = vandq_u8(q4bits_hi, lo_mask);
-            let q4_h1 = vshrq_n_u8(q4bits_hi, 4);
+            let q4_l0 = vreinterpretq_s8_u8(vandq_u8(q4_lo, lo_mask));
+            let q4_l1 = vreinterpretq_s8_u8(vandq_u8(q4_hi, lo_mask));
+            let q4_h0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q4_lo));
+            let q4_h1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q4_hi));
 
-            let q8_g0 = vld1q_s8(q8_ptr.add(j * 64) as *const i8);
-            let q8_g0b = vld1q_s8(q8_ptr.add(j * 64 + 16) as *const i8);
-            let q8_g1 = vld1q_s8(q8_ptr.add(j * 64 + 32) as *const i8);
-            let q8_g1b = vld1q_s8(q8_ptr.add(j * 64 + 48) as *const i8);
+            let q8_l0 = vld1q_s8(q8_ptr.add(j * 64) as *const i8);
+            let q8_l1 = vld1q_s8(q8_ptr.add(j * 64 + 16) as *const i8);
+            let q8_h0 = vld1q_s8(q8_ptr.add(j * 64 + 32) as *const i8);
+            let q8_h1 = vld1q_s8(q8_ptr.add(j * 64 + 48) as *const i8);
 
-            let dot_g0 = vdotq_s32(
-                vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(q4_l0), q8_g0),
-                vreinterpretq_s8_u8(q4_l1),
-                q8_g0b,
-            );
-            group_sums[2 * j] = vaddvq_s32(dot_g0);
-
-            let dot_g1 = vdotq_s32(
-                vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(q4_h0), q8_g1),
-                vreinterpretq_s8_u8(q4_h1),
-                q8_g1b,
-            );
-            group_sums[2 * j + 1] = vaddvq_s32(dot_g1);
+            let low_dot = vdotq_s32(vdotq_s32(zero, q4_l0, q8_l0), q4_l1, q8_l1);
+            let high_dot = vdotq_s32(vdotq_s32(zero, q4_h0, q8_h0), q4_h1, q8_h1);
+            acc_low = vmlaq_n_s32(acc_low, low_dot, scales[j * 2] as i32);
+            acc_high = vmlaq_n_s32(acc_high, high_dot, scales[j * 2 + 1] as i32);
         }
 
-        // Apply scales via NEON: sum(scales[g] * group_sums[g]) for g=0..8
-        // scales_v is u8x8, group_sums is [i32; 8]
-        let scales_wide = vmovl_u8(scales_v); // u16x8
-        let scales_lo = vget_low_u16(scales_wide); // u16x4
-        let scales_hi = vget_high_u16(scales_wide); // u16x4
-        let scales_i32_lo = vreinterpretq_s32_u32(vmovl_u16(scales_lo)); // i32x4
-        let scales_i32_hi = vreinterpretq_s32_u32(vmovl_u16(scales_hi)); // i32x4
-        let group_lo = vld1q_s32(group_sums.as_ptr()); // i32x4
-        let group_hi = vld1q_s32(group_sums.as_ptr().add(4)); // i32x4
-        let prod_lo = vmulq_s32(scales_i32_lo, group_lo);
-        let prod_hi = vmulq_s32(scales_i32_hi, group_hi);
-        let main_sum = vaddvq_s32(prod_lo) + vaddvq_s32(prod_hi);
+        let main_sum = vaddvq_s32(vaddq_s32(acc_low, acc_high));
         total += d * main_sum as f32;
     }
 
     total
+}
+
+#[inline(always)]
+unsafe fn q3k_signed_scales_ptr(ptr: *const u8) -> [i8; 16] {
+    // Callers have already checked the complete 110-byte block.
+    let aux0 = u32::from_le(std::ptr::read_unaligned(ptr as *const u32));
+    let aux1 = u32::from_le(std::ptr::read_unaligned(ptr.add(4) as *const u32));
+    let aux2 = u32::from_le(std::ptr::read_unaligned(ptr.add(8) as *const u32));
+    let words = [
+        (aux0 & 0x0f0f_0f0f) | ((aux2 & 0x0303_0303) << 4),
+        (aux1 & 0x0f0f_0f0f) | (((aux2 >> 2) & 0x0303_0303) << 4),
+        ((aux0 >> 4) & 0x0f0f_0f0f) | (((aux2 >> 4) & 0x0303_0303) << 4),
+        ((aux1 >> 4) & 0x0f0f_0f0f) | (((aux2 >> 6) & 0x0303_0303) << 4),
+    ];
+    let mut scales = [0i8; 16];
+    for (word_index, word) in words.into_iter().enumerate() {
+        let bytes = word.to_le_bytes();
+        for j in 0..4 {
+            scales[word_index * 4 + j] = (bytes[j] as i32 - 32) as i8;
+        }
+    }
+    scales
+}
+
+/// Bit-for-bit NEON kernel for Q3_K × Q8_K.
+///
+/// The scalar kernel is the canonical Q3_K order on aarch64 (the Vulkan
+/// shader and the AVX2 kernel both transcribe it), so this kernel keeps the
+/// exact same integer grouping and float epilogue instead of using the
+/// faster dotprod grouping.
+///
+/// The scalar kernel's integer part is `aux32[l] = Σ_{e ≡ l (mod 8)}
+/// scale(e / 16) · q3(e) · act(e)`: the elements at `l` and `l + 8` of a
+/// sixteen-element span share a lane. Here each span's two products per lane
+/// are summed exactly as an i16 pair with `vmull_s8`, widened to i32,
+/// multiplied by the span's signed scale and accumulated with `vmlal_n_s16`.
+/// The epilogue adds `d_total · aux32[l]` sequentially for `l = 0..8` per
+/// block, like the scalar loop, so the result matches it bit for bit.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn vec_dot_q3k_q8k_neon(q3k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let mut sumf = 0.0f32;
+
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * BLOCK_Q3K_SIZE;
+        if boff + BLOCK_Q3K_SIZE > q3k_data.len() {
+            break;
+        }
+
+        let scales = q3k_signed_scales_ptr(q3k_data.as_ptr().add(boff + 96));
+
+        let hmask_lo = vld1q_u8(q3k_data.as_ptr().add(boff));
+        let hmask_hi = vld1q_u8(q3k_data.as_ptr().add(boff + 16));
+        let qs_ptr = q3k_data.as_ptr().add(boff + 32);
+        let q8_ptr = q8_block.qs.as_ptr();
+
+        let mask3 = vdupq_n_u8(3);
+        let four = vdupq_n_u8(4);
+        let zero16 = vdupq_n_s16(0);
+        let mut acc_lo = vdupq_n_s32(0);
+        let mut acc_hi = vdupq_n_s32(0);
+
+        for k in 0..8usize {
+            let q_off = (k / 4) * 32;
+            let shift = (k % 4) * 2;
+            let q_lo = vld1q_u8(qs_ptr.add(q_off));
+            let q_hi = vld1q_u8(qs_ptr.add(q_off + 16));
+            let (ql_lo, ql_hi) = match shift {
+                0 => (vandq_u8(q_lo, mask3), vandq_u8(q_hi, mask3)),
+                2 => (
+                    vandq_u8(vshrq_n_u8::<2>(q_lo), mask3),
+                    vandq_u8(vshrq_n_u8::<2>(q_hi), mask3),
+                ),
+                4 => (
+                    vandq_u8(vshrq_n_u8::<4>(q_lo), mask3),
+                    vandq_u8(vshrq_n_u8::<4>(q_hi), mask3),
+                ),
+                _ => (
+                    vandq_u8(vshrq_n_u8::<6>(q_lo), mask3),
+                    vandq_u8(vshrq_n_u8::<6>(q_hi), mask3),
+                ),
+            };
+            let bit = vdupq_n_u8(1u8 << k);
+            let high_lo = vtstq_u8(hmask_lo, bit);
+            let high_hi = vtstq_u8(hmask_hi, bit);
+            let q3_lo = vsubq_s8(
+                vreinterpretq_s8_u8(ql_lo),
+                vreinterpretq_s8_u8(vbicq_u8(four, high_lo)),
+            );
+            let q3_hi = vsubq_s8(
+                vreinterpretq_s8_u8(ql_hi),
+                vreinterpretq_s8_u8(vbicq_u8(four, high_hi)),
+            );
+            let act_lo = vld1q_s8(q8_ptr.add(k * 32) as *const i8);
+            let act_hi = vld1q_s8(q8_ptr.add(k * 32 + 16) as *const i8);
+
+            // Span 2k: elements 0..16 of this plane.
+            let pair_lo = vmlal_s8(
+                vmlal_s8(zero16, vget_low_s8(q3_lo), vget_low_s8(act_lo)),
+                vget_high_s8(q3_lo),
+                vget_high_s8(act_lo),
+            );
+            let scale_lo = scales[2 * k] as i16;
+            acc_lo = vmlal_n_s16(acc_lo, vget_low_s16(pair_lo), scale_lo);
+            acc_hi = vmlal_high_n_s16(acc_hi, pair_lo, scale_lo);
+
+            // Span 2k + 1: elements 16..32 of this plane.
+            let pair_hi = vmlal_s8(
+                vmlal_s8(zero16, vget_low_s8(q3_hi), vget_low_s8(act_hi)),
+                vget_high_s8(q3_hi),
+                vget_high_s8(act_hi),
+            );
+            let scale_hi = scales[2 * k + 1] as i16;
+            acc_lo = vmlal_n_s16(acc_lo, vget_low_s16(pair_hi), scale_hi);
+            acc_hi = vmlal_high_n_s16(acc_hi, pair_hi, scale_hi);
+        }
+
+        let d = f16_to_f32(u16::from_le(std::ptr::read_unaligned(
+            q3k_data.as_ptr().add(boff + 108) as *const u16,
+        )));
+        let d_total = d * q8_block.d;
+        let f_lo = vcvtq_f32_s32(acc_lo);
+        let f_hi = vcvtq_f32_s32(acc_hi);
+        sumf += d_total * vgetq_lane_f32::<0>(f_lo);
+        sumf += d_total * vgetq_lane_f32::<1>(f_lo);
+        sumf += d_total * vgetq_lane_f32::<2>(f_lo);
+        sumf += d_total * vgetq_lane_f32::<3>(f_lo);
+        sumf += d_total * vgetq_lane_f32::<0>(f_hi);
+        sumf += d_total * vgetq_lane_f32::<1>(f_hi);
+        sumf += d_total * vgetq_lane_f32::<2>(f_hi);
+        sumf += d_total * vgetq_lane_f32::<3>(f_hi);
+    }
+
+    sumf
+}
+
+/// NEON dotprod kernel for Q3_K × Q8_K.
+///
+/// Each 16-element group is reduced with `vdotq_s32` and its signed scale is
+/// applied as an integer before the block's single float scale. This is the
+/// grouping used by llama.cpp's ARM kernel and is materially faster than the
+/// bit-exact form above on Apple Silicon. The integer sum is exact; only the
+/// final float grouping differs from the scalar kernel, which is within the
+/// lossy-quantization contract.
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn q3k_lane_low0<const HIGH_SHIFT: i32>(
+    q3bits: std::arch::aarch64::uint8x16_t,
+    qh: std::arch::aarch64::uint8x16_t,
+    mask: std::arch::aarch64::uint8x16_t,
+    q8: std::arch::aarch64::int8x16_t,
+    mask3: std::arch::aarch64::uint8x16_t,
+    zero: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+
+    let q3 = vsubq_s8(
+        vreinterpretq_s8_u8(vandq_u8(q3bits, mask3)),
+        vreinterpretq_s8_u8(vshlq_n_u8::<HIGH_SHIFT>(vbicq_u8(mask, qh))),
+    );
+    vdotq_s32(zero, q3, q8)
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn q3k_lane_low<const SHIFT: i32, const HIGH_SHIFT: i32>(
+    q3bits: std::arch::aarch64::uint8x16_t,
+    qh: std::arch::aarch64::uint8x16_t,
+    mask: std::arch::aarch64::uint8x16_t,
+    q8: std::arch::aarch64::int8x16_t,
+    mask3: std::arch::aarch64::uint8x16_t,
+    zero: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+
+    let q3 = vsubq_s8(
+        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<SHIFT>(q3bits), mask3)),
+        vreinterpretq_s8_u8(vshlq_n_u8::<HIGH_SHIFT>(vbicq_u8(mask, qh))),
+    );
+    vdotq_s32(zero, q3, q8)
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn q3k_lane_high0<const SHIFT: i32>(
+    q3bits: std::arch::aarch64::uint8x16_t,
+    qh: std::arch::aarch64::uint8x16_t,
+    mask: std::arch::aarch64::uint8x16_t,
+    q8: std::arch::aarch64::int8x16_t,
+    mask3: std::arch::aarch64::uint8x16_t,
+    zero: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+
+    let q3 = vsubq_s8(
+        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<SHIFT>(q3bits), mask3)),
+        vreinterpretq_s8_u8(vbicq_u8(mask, qh)),
+    );
+    vdotq_s32(zero, q3, q8)
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn q3k_lane_high<const SHIFT: i32, const HIGH_SHIFT: i32>(
+    q3bits: std::arch::aarch64::uint8x16_t,
+    qh: std::arch::aarch64::uint8x16_t,
+    mask: std::arch::aarch64::uint8x16_t,
+    q8: std::arch::aarch64::int8x16_t,
+    mask3: std::arch::aarch64::uint8x16_t,
+    zero: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+
+    let high = vshrq_n_u8::<HIGH_SHIFT>(vbicq_u8(mask, qh));
+    let q3 = vsubq_s8(
+        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<SHIFT>(q3bits), mask3)),
+        vreinterpretq_s8_u8(high),
+    );
+    vdotq_s32(zero, q3, q8)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_q3k_q8k_neon_dotprod(q3k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let mask3 = vdupq_n_u8(0x03);
+    let m0 = vdupq_n_u8(0x01);
+    let m1 = vdupq_n_u8(0x02);
+    let m2 = vdupq_n_u8(0x04);
+    let m3 = vdupq_n_u8(0x08);
+    let zero = vdupq_n_s32(0);
+    let mut sum = 0.0f32;
+
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * BLOCK_Q3K_SIZE;
+        if boff + BLOCK_Q3K_SIZE > q3k_data.len() {
+            break;
+        }
+
+        let scales = q3k_signed_scales_ptr(q3k_data.as_ptr().add(boff + 96));
+        let mut qh_lo = vld1q_u8(q3k_data.as_ptr().add(boff));
+        let mut qh_hi = vld1q_u8(q3k_data.as_ptr().add(boff + 16));
+        let q3 = q3k_data.as_ptr().add(boff + 32);
+        let q8 = q8_block.qs.as_ptr() as *const i8;
+        let mut acc = zero;
+
+        for group in 0..2usize {
+            let q3_lo = vld1q_u8(q3.add(group * 32));
+            let q3_hi = vld1q_u8(q3.add(group * 32 + 16));
+            let q8_base = group * 128;
+            let s = &scales[group * 8..group * 8 + 8];
+            let q8_0 = vld1q_s8(q8.add(q8_base));
+            let q8_1 = vld1q_s8(q8.add(q8_base + 16));
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_low0::<2>(q3_lo, qh_lo, m0, q8_0, mask3, zero),
+                s[0] as i32,
+            );
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_low0::<2>(q3_hi, qh_hi, m0, q8_1, mask3, zero),
+                s[1] as i32,
+            );
+            let q8_2 = vld1q_s8(q8.add(q8_base + 32));
+            let q8_3 = vld1q_s8(q8.add(q8_base + 48));
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_low::<2, 1>(q3_lo, qh_lo, m1, q8_2, mask3, zero),
+                s[2] as i32,
+            );
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_low::<2, 1>(q3_hi, qh_hi, m1, q8_3, mask3, zero),
+                s[3] as i32,
+            );
+            let q8_4 = vld1q_s8(q8.add(q8_base + 64));
+            let q8_5 = vld1q_s8(q8.add(q8_base + 80));
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_high0::<4>(q3_lo, qh_lo, m2, q8_4, mask3, zero),
+                s[4] as i32,
+            );
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_high0::<4>(q3_hi, qh_hi, m2, q8_5, mask3, zero),
+                s[5] as i32,
+            );
+            let q8_6 = vld1q_s8(q8.add(q8_base + 96));
+            let q8_7 = vld1q_s8(q8.add(q8_base + 112));
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_high::<6, 1>(q3_lo, qh_lo, m3, q8_6, mask3, zero),
+                s[6] as i32,
+            );
+            acc = vmlaq_n_s32(
+                acc,
+                q3k_lane_high::<6, 1>(q3_hi, qh_hi, m3, q8_7, mask3, zero),
+                s[7] as i32,
+            );
+
+            if group == 0 {
+                qh_lo = vshrq_n_u8::<4>(qh_lo);
+                qh_hi = vshrq_n_u8::<4>(qh_hi);
+            }
+        }
+
+        let d = f16_to_f32(u16::from_le(std::ptr::read_unaligned(
+            q3k_data.as_ptr().add(boff + 108) as *const u16,
+        )));
+        sum += d * q8_block.d * vaddvq_s32(acc) as f32;
+    }
+
+    sum
 }
 
 /// The dot product of one 32-element Q5_K group.
@@ -1570,9 +1866,96 @@ mod tests {
 
     use super::*;
     use crate::ops::quant::{
-        vec_dot_q4k_q8k_scalar, vec_dot_q5k_q8k_scalar, vec_dot_q6k_q8k, vec_dot_q6k_q8k_scalar,
-        BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE,
+        vec_dot_q3k_q8k_scalar, vec_dot_q4k_q8k_scalar, vec_dot_q5k_q8k_scalar, vec_dot_q6k_q8k,
+        vec_dot_q6k_q8k_scalar, BlockQ8K, BLOCK_Q3K_SIZE, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE,
+        BLOCK_Q6K_SIZE,
     };
+
+    #[test]
+    fn q3k_neon_matches_scalar_bits() {
+        let mut bytes = Vec::new();
+        let mut activations = Vec::new();
+        for seed in 0..9usize {
+            let mut block = vec![0u8; BLOCK_Q3K_SIZE];
+            for (index, value) in block[..108].iter_mut().enumerate() {
+                *value = (index * 131 + seed * 53) as u8;
+            }
+            block[108..110]
+                .copy_from_slice(&crate::ops::f32_to_f16(0.125 + seed as f32 * 0.25).to_le_bytes());
+            bytes.extend(block);
+            let qs = std::array::from_fn(|index| (index * 193 + seed * 29) as u8 as i8);
+            let bsums = std::array::from_fn(|group| {
+                qs[group * 16..group * 16 + 16]
+                    .iter()
+                    .map(|&v| v as i16)
+                    .sum()
+            });
+            activations.push(BlockQ8K {
+                d: 0.03125,
+                qs,
+                bsums,
+            });
+        }
+        for blocks in [0usize, 1, 2, 9] {
+            let input = &activations[..blocks];
+            let weights = &bytes[..blocks * BLOCK_Q3K_SIZE];
+            let expected = vec_dot_q3k_q8k_scalar(weights, input);
+            let actual = unsafe { vec_dot_q3k_q8k_neon(weights, input) };
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "blocks={blocks}: neon={actual:e} scalar={expected:e}"
+            );
+        }
+        // A trailing partial block is ignored, like the scalar kernel.
+        let partial = &bytes[..bytes.len() - 1];
+        let expected = vec_dot_q3k_q8k_scalar(partial, &activations);
+        let actual = unsafe { vec_dot_q3k_q8k_neon(partial, &activations) };
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn q3k_neon_dotprod_matches_scalar_within_rounding() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let mut bytes = Vec::new();
+        let mut activations = Vec::new();
+        for seed in 0..64usize {
+            let mut block = vec![0u8; BLOCK_Q3K_SIZE];
+            for (index, value) in block[..108].iter_mut().enumerate() {
+                *value = (index * 131 + seed * 53) as u8;
+            }
+            block[108..110].copy_from_slice(
+                &crate::ops::f32_to_f16(0.125 + (seed % 9) as f32 * 0.25).to_le_bytes(),
+            );
+            bytes.extend(block);
+            let qs = std::array::from_fn(|index| (index * 193 + seed * 29) as u8 as i8);
+            let bsums = std::array::from_fn(|group| {
+                qs[group * 16..group * 16 + 16]
+                    .iter()
+                    .map(|&v| v as i16)
+                    .sum()
+            });
+            activations.push(BlockQ8K {
+                d: 0.03125 * (1.0 + (seed % 7) as f32),
+                qs,
+                bsums,
+            });
+        }
+        for blocks in [1usize, 2, 9, 64] {
+            let input = &activations[..blocks];
+            let weights = &bytes[..blocks * BLOCK_Q3K_SIZE];
+            let expected = vec_dot_q3k_q8k_scalar(weights, input);
+            let actual = unsafe { vec_dot_q3k_q8k_neon_dotprod(weights, input) };
+            let limit = expected.abs().max(1.0) * 1.0e-5;
+            assert!(
+                (actual - expected).abs() <= limit,
+                "blocks={blocks}: dotprod={actual:e} scalar={expected:e} diff={:e} limit={limit:e}",
+                (actual - expected).abs()
+            );
+        }
+    }
 
     #[test]
     fn q6k_neon_matches_scalar_signed_scales_and_block_boundaries() {

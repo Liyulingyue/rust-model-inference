@@ -5214,6 +5214,13 @@ Q2_K / Q3_K / Q6_K 已修复并验证（2026-12-07，x86_64 + NVIDIA L20 实测�
 `push[14]` 可移植模式删除。三份规范顺序与「标量顺序」的浮点尾部见
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §1.4。
 
+**2026-12-23 WorldSeek 优化补记**：aarch64 新增 Q3_K NEON 内核——有 dotprod 时走
+llama.cpp ARM 同款的 16 元素 span 整数分组（`vec_dot_q3k_q8k_neon_dotprod`），无 dotprod
+时走与 scalar 逐位一致的 `vec_dot_q3k_q8k_neon`。前者与 scalar 顺序只差浮点尾部
+（≤1 ULP），因此 Q3_K 的 AVX2 / Vulkan shader 继续实现 scalar 顺序，CPU 快路径与 GPU
+按有损 cosine/max-abs 契约验收（GPU↔CPU parity 测试在 aarch64 对 Q3_K 以 scalar 顺序为
+参考）；Q2_K/Q4_K/Q5_K/Q6_K 的逐位 parity 不变。
+
 **TODO-082 结案后仍留的测试缺口**（2026-12-05）：
 
 - Lavapipe 上 Q5_K 只能验到容差（llvmpipe 不做融合乘加）；硬件设备上仍逐位。

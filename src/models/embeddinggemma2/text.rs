@@ -15,7 +15,7 @@
 //! Implementation note: first-pass version dequantizes Q8_0 → F32 once per
 //! weight and uses dot_f32. Single-threaded. Optimize in a follow-up.
 
-use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
+use crate::core::tensor::{GGMLType, MetaValue, MetaValueType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use std::sync::Arc;
@@ -27,6 +27,69 @@ pub const SLIDING_WINDOW: usize = 512;
 /// Full-attention layer indices (every 6th, matching the E2B/E4B
 /// `sliding_window_pattern` convention).
 pub const FULL_ATTENTION_LAYERS: &[usize] = &[5, 11, 17, 23];
+
+/// Which GGUF contract a text GGUF speaks.
+///
+/// Google's EmbeddingGemma-2 ships as a single `gemma4-embedding` GGUF whose
+/// metadata keys and tensor names are produced by
+/// `tools/converter/embeddinggemma2/convert_embeddinggemma2.py` (BF16 weights,
+/// custom `gemma4-embedding.*` / `text_embproj.weight` / `blk.*.ple_*` names).
+/// WorldSeek-Embedding-Mini reuses the same text backbone but ships as the
+/// llama.cpp-native `gemma-embedding2` GGUF contract: `gemma-embedding2.*`
+/// metadata with `attention.key_length` / `key_length_swa` and quantized
+/// (Q3_K/Q4_K) tensors named `output.weight` / `blk.*.inp_gate.weight` /
+/// `blk.*.layer_output_scale.weight` and friends. The forward math is
+/// identical; only parsing and tensor naming differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextGgufFlavor {
+    /// Google single-GGUF `gemma4-embedding` contract (BF16, custom names).
+    Google,
+    /// llama.cpp `gemma-embedding2` contract (quantized, llama.cpp names).
+    LlamaCpp,
+}
+
+impl TextGgufFlavor {
+    fn from_arch(arch: Option<&str>) -> Self {
+        if arch == Some("gemma-embedding2") {
+            TextGgufFlavor::LlamaCpp
+        } else {
+            TextGgufFlavor::Google
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            TextGgufFlavor::Google => "gemma4-embedding.",
+            TextGgufFlavor::LlamaCpp => "gemma-embedding2.",
+        }
+    }
+
+    /// The text-embedding projection tensor: `text_embproj.weight` in the
+    /// Google contract, `output.weight` in the llama.cpp one.
+    fn text_embproj_name(self) -> &'static str {
+        match self {
+            TextGgufFlavor::Google => "text_embproj.weight",
+            TextGgufFlavor::LlamaCpp => "output.weight",
+        }
+    }
+
+    /// The per-layer 1-value scalar tensor. The single-GGUF converter stores
+    /// it as a bare 2/4-byte patch (`blk.{i}.layer_scalar`), llama.cpp stores
+    /// a real F32 weight (`blk.{i}.layer_output_scale.weight`).
+    fn layer_scalar_name(self, layer: usize) -> String {
+        match self {
+            TextGgufFlavor::Google => format!("blk.{layer}.layer_scalar"),
+            TextGgufFlavor::LlamaCpp => format!("blk.{layer}.layer_output_scale.weight"),
+        }
+    }
+
+    fn layer_weight(self, layer: usize, local: &str, llm_local: &str) -> String {
+        match self {
+            TextGgufFlavor::Google => format!("blk.{layer}.{local}"),
+            TextGgufFlavor::LlamaCpp => format!("blk.{layer}.{llm_local}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EmbeddingGemmaTextConfig {
@@ -41,6 +104,13 @@ pub struct EmbeddingGemmaTextConfig {
     pub n_vocab: usize,
     pub per_layer_width: usize,
     pub n_ctx: usize,
+    /// The per-layer attention sliding window (512 for the Google contract,
+    /// read from metadata for the llama.cpp one).
+    pub sliding_window: usize,
+    /// Output embedding width: 768 for both contracts, but read from
+    /// `embedding_length_out` in the llama.cpp one.
+    pub embedding_dim: usize,
+    pub flavor: TextGgufFlavor,
 }
 
 impl EmbeddingGemmaTextConfig {
@@ -61,7 +131,7 @@ impl EmbeddingGemmaTextConfig {
         }
     }
     pub fn sliding_window(&self) -> usize {
-        SLIDING_WINDOW
+        self.sliding_window
     }
     pub fn from_metadata<S: TensorSource + ?Sized>(source: &S) -> Result<Self, String> {
         let get = |key: &str| -> Result<usize, String> {
@@ -71,19 +141,41 @@ impl EmbeddingGemmaTextConfig {
                 .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| format!("Missing metadata: {key}"))
         };
-        let n_embd = get("gemma4-embedding.embedding_length")?;
-        let n_layer = get("gemma4-embedding.block_count")?;
-        let n_head = get("gemma4-embedding.attention.head_count")?;
-        let n_ff = get("gemma4-embedding.feed_forward_length")?;
-        let n_vocab = get("gemma4-embedding.vocab_size")?;
-        let n_ctx = get("gemma4-embedding.context_length")?;
+        let flavor =
+            TextGgufFlavor::from_arch(source.metadata("general.architecture").and_then(|value| {
+                match value {
+                    MetaValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                }
+            }));
+        let prefix = flavor.prefix();
+        let get_prefixed = |key: &str| get(&format!("{prefix}{key}"));
+        let n_embd = get_prefixed("embedding_length")?;
+        let n_layer = get_prefixed("block_count")?;
+        let n_head = get_prefixed("attention.head_count")?;
+        let n_ff = get_prefixed("feed_forward_length")?;
+        let n_ctx = get_prefixed("context_length")?;
         let rope_freq_base_full = source
-            .metadata("gemma4-embedding.rope.freq_base_full")
+            .metadata(&format!(
+                "{prefix}rope.{}",
+                if flavor == TextGgufFlavor::Google {
+                    "freq_base_full"
+                } else {
+                    "freq_base"
+                }
+            ))
             .and_then(|v| v.to_f64())
             .map(|v| v as f32)
             .unwrap_or(1_000_000.0);
         let rope_freq_base_sliding = source
-            .metadata("gemma4-embedding.rope.freq_base_sliding")
+            .metadata(&format!(
+                "{prefix}rope.{}",
+                if flavor == TextGgufFlavor::Google {
+                    "freq_base_sliding"
+                } else {
+                    "freq_base_swa"
+                }
+            ))
             .and_then(|v| v.to_f64())
             .map(|v| v as f32)
             .unwrap_or(10_000.0);
@@ -100,12 +192,70 @@ impl EmbeddingGemmaTextConfig {
                     MetaValue::String(s) => s.parse().ok(),
                     MetaValue::Uint32(n) => Some(*n as usize),
                     MetaValue::Uint64(n) => Some(*n as usize),
+                    MetaValue::Int32(n) => usize::try_from(*n).ok(),
+                    MetaValue::Int64(n) => usize::try_from(*n).ok(),
+                    MetaValue::Uint16(n) => Some(*n as usize),
+                    MetaValue::Int16(n) => usize::try_from(*n).ok(),
+                    MetaValue::Uint8(n) => Some(*n as usize),
+                    MetaValue::Int8(n) => usize::try_from(*n).ok(),
                     _ => None,
                 })
                 .collect())
         };
-        let head_dims = parse_int_array("gemma4-embedding.attention.head_dim_per_layer")?;
-        let kv_heads = parse_int_array("gemma4-embedding.attention.head_count_kv_per_layer")?;
+        let head_dims = match flavor {
+            TextGgufFlavor::Google => {
+                parse_int_array("gemma4-embedding.attention.head_dim_per_layer")?
+            }
+            TextGgufFlavor::LlamaCpp => {
+                // llama.cpp stores the per-layer head dimension as two
+                // scalars plus the sliding/non-sliding pattern:
+                // `key_length` (full-attention layers) and `key_length_swa`
+                // (sliding layers), with `sliding_window_pattern` telling
+                // which layers are full.
+                let key_length = get_prefixed("attention.key_length")?;
+                let key_length_swa = get_prefixed("attention.key_length_swa")?;
+                let pattern = match source
+                    .metadata(&format!("{prefix}attention.sliding_window_pattern"))
+                {
+                    Some(MetaValue::Array(MetaValueType::Bool, values)) => values,
+                    Some(other) => {
+                        return Err(format!(
+                            "Invalid metadata {prefix}attention.sliding_window_pattern: expected Bool array, got {other:?}"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "Missing metadata: {prefix}attention.sliding_window_pattern"
+                        ));
+                    }
+                };
+                if pattern.len() != n_layer {
+                    return Err(format!(
+                        "sliding_window_pattern length {} != block_count {n_layer}",
+                        pattern.len()
+                    ));
+                }
+                pattern
+                    .iter()
+                    .map(|v| {
+                        let MetaValue::Bool(sliding) = v else {
+                            return Err(format!(
+                                "Invalid {prefix}attention.sliding_window_pattern element {v:?}"
+                            ));
+                        };
+                        Ok(if *sliding { key_length_swa } else { key_length })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+            }
+        };
+        let kv_heads = match flavor {
+            TextGgufFlavor::Google => {
+                parse_int_array("gemma4-embedding.attention.head_count_kv_per_layer")?
+            }
+            TextGgufFlavor::LlamaCpp => {
+                parse_int_array(&format!("{prefix}attention.head_count_kv"))?
+            }
+        };
         if head_dims.len() != n_layer {
             return Err(format!(
                 "head_dim_per_layer length {} != block_count {n_layer}",
@@ -125,6 +275,21 @@ impl EmbeddingGemmaTextConfig {
                 d0 as usize
             })
             .ok_or("Missing tensor: per_layer_model_proj.weight")?;
+        let n_vocab = match flavor {
+            TextGgufFlavor::Google => get_prefixed("vocab_size")?,
+            TextGgufFlavor::LlamaCpp => source
+                .tensor_info("token_embd.weight")
+                .map(|info| info.dims.get(1).copied().unwrap_or(0) as usize)
+                .ok_or("Missing tensor: token_embd.weight")?,
+        };
+        let sliding_window = match flavor {
+            TextGgufFlavor::Google => SLIDING_WINDOW,
+            TextGgufFlavor::LlamaCpp => get_prefixed("attention.sliding_window")?,
+        };
+        let embedding_dim = match flavor {
+            TextGgufFlavor::Google => EMBEDDING_DIM,
+            TextGgufFlavor::LlamaCpp => get_prefixed("embedding_length_out")?,
+        };
         Ok(Self {
             n_embd,
             n_layer,
@@ -137,7 +302,31 @@ impl EmbeddingGemmaTextConfig {
             n_vocab,
             per_layer_width: per_layer_all,
             n_ctx,
+            sliding_window,
+            embedding_dim,
+            flavor,
         })
+    }
+}
+
+/// The token embedding table, kept as read-only bytes when quantized and as a
+/// decoded F32 buffer for the legacy BF16 single-GGUF contract.
+enum TokenTable<'a> {
+    Plain(Vec<f32>),
+    Quantized(Weight<'a>),
+}
+
+impl TokenTable<'_> {
+    fn row(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
+        match self {
+            TokenTable::Plain(values) => {
+                let start = token_id as usize * n_embd;
+                out.copy_from_slice(&values[start..start + n_embd]);
+            }
+            TokenTable::Quantized(weight) => {
+                weight.kernel.embedding_lookup(token_id, n_embd, out);
+            }
+        }
     }
 }
 
@@ -258,8 +447,20 @@ impl Linear<'_> {
         // shape decides, and the policy only says whether the device is
         // allowed at all -- a tower that waits for the policy to name the
         // device never takes it under `--compute auto`.
+        // The GPU K-quant shaders read a whole weight row per token, which
+        // loses to the CPU NEON kernels once the batch is large (see the
+        // vision tower's `forward_rows`). Keep big quantized batches on the
+        // host; small ones still take the device when the policy allows it.
         #[cfg(feature = "vulkan")]
-        if self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
+        let quantized_large_batch = rows >= 64
+            && !matches!(
+                self.weight.ggml_type,
+                crate::core::tensor::GGMLType::F32
+                    | crate::core::tensor::GGMLType::F16
+                    | crate::core::tensor::GGMLType::BF16
+            );
+        #[cfg(feature = "vulkan")]
+        if !quantized_large_batch && self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
             return;
         }
         // The batched device path above either took the whole batch or
@@ -379,7 +580,7 @@ struct LayerWeights<'a> {
 pub struct EmbeddingGemmaTextModel<'a> {
     pub config: EmbeddingGemmaTextConfig,
     pub(super) pool: Arc<ComputePool>,
-    pub(super) token_embd: Vec<f32>,
+    pub(super) token_embd: TokenTable<'a>,
     pub(super) text_embproj: Linear<'a>,
     pub(super) per_layer_model_proj: Linear<'a>,
     pub(super) per_layer_proj_norm: Vec<f32>,
@@ -403,9 +604,6 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
             decode_f32(raw, expected)
         };
 
-        // Token embedding: dequantize token_embd to F32 (vocab × n_embd).
-        // The GGUF stores it as `[n_embd, n_vocab]` (reversed); we want
-        // `[vocab, n_embd]` for direct lookup.
         let token_info = source
             .tensor_info("token_embd.weight")
             .ok_or("Missing tensor: token_embd.weight")?;
@@ -421,28 +619,43 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
                 token_info.dims, config.n_embd, config.n_vocab
             ));
         }
-        // The GGUF tensor is stored as raw bf16 bytes in PyTorch flat layout
-        // [n_vocab, n_embd] (vocab-major). Just decode the raw bytes directly
-        // into the token_embd vec (no transpose needed).
-        let mut token_embd = vec![0.0f32; config.n_vocab * config.n_embd];
-        if token_info.ggml_type != GGMLType::BF16 {
-            return Err(format!(
-                "token_embd expected BF16, got {:?}",
-                token_info.ggml_type
-            ));
-        }
-        let n = config.n_vocab * config.n_embd;
-        if token_raw.len() != n * 2 {
-            return Err(format!(
-                "token_embd raw len {} != n * 2 = {}",
-                token_raw.len(),
-                n * 2
-            ));
-        }
-        for k in 0..n {
-            let bits = u16::from_le_bytes([token_raw[k * 2], token_raw[k * 2 + 1]]);
-            token_embd[k] = f32::from_bits((bits as u32) << 16);
-        }
+        let token_embd = match config.flavor {
+            // The single-GGUF converter keeps the table as raw BF16 bytes in
+            // the PyTorch flat layout [n_vocab, n_embd] (vocab-major); decode
+            // them into the lookup vec (no transpose needed).
+            TextGgufFlavor::Google => {
+                if token_info.ggml_type != GGMLType::BF16 {
+                    return Err(format!(
+                        "token_embd expected BF16, got {:?}",
+                        token_info.ggml_type
+                    ));
+                }
+                let n = config.n_vocab * config.n_embd;
+                if token_raw.len() != n * 2 {
+                    return Err(format!(
+                        "token_embd raw len {} != n * 2 = {}",
+                        token_raw.len(),
+                        n * 2
+                    ));
+                }
+                let mut values = vec![0.0f32; n];
+                for k in 0..n {
+                    let bits = u16::from_le_bytes([token_raw[k * 2], token_raw[k * 2 + 1]]);
+                    values[k] = f32::from_bits((bits as u32) << 16);
+                }
+                TokenTable::Plain(values)
+            }
+            // The llama.cpp GGUF stores a quantized table (Q3_K here); keep
+            // the bytes borrowed and let the kernel decode the requested row.
+            TextGgufFlavor::LlamaCpp => {
+                TokenTable::Quantized(Weight::from_quantized(QuantizedTensor::from_bytes(
+                    token_raw,
+                    token_info.ggml_type,
+                    config.n_embd,
+                    config.n_vocab,
+                )))
+            }
+        };
 
         // text_embproj: HF nn.Linear(hidden_size, embedding_dim).weight has shape
         // [embedding_dim, hidden_size]. GGUF tensor dims are
@@ -451,20 +664,25 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         // (verified). Our Linear::forward expects matrix `[n_out, n_in]`
         // row-major, so we pass through the dequantized flat buffer directly
         // with (n_in=hidden_size, n_out=embedding_dim).
+        let text_embproj_name = config.flavor.text_embproj_name();
         let te_info = source
-            .tensor_info("text_embproj.weight")
-            .ok_or("Missing tensor: text_embproj.weight")?;
+            .tensor_info(text_embproj_name)
+            .ok_or_else(|| format!("Missing tensor: {text_embproj_name}"))?;
         if te_info.dims.len() != 2
             || te_info.dims[0] as usize != config.n_embd
-            || te_info.dims[1] as usize != EMBEDDING_DIM
+            || te_info.dims[1] as usize != config.embedding_dim
         {
             return Err(format!(
                 "text_embproj.weight dims {:?} != [{}, {}]",
-                te_info.dims, config.n_embd, EMBEDDING_DIM
+                te_info.dims, config.n_embd, config.embedding_dim
             ));
         }
-        let text_embproj =
-            linear_from_gguf(source, "text_embproj.weight", config.n_embd, EMBEDDING_DIM)?;
+        let text_embproj = linear_from_gguf(
+            source,
+            text_embproj_name,
+            config.n_embd,
+            config.embedding_dim,
+        )?;
 
         // per_layer_model_proj: GGUF stores [per_layer_w, n_embd]; we want
         // [n_embd, per_layer_w] for matvec.
@@ -493,19 +711,30 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         for i in 0..config.n_layer {
             let head_dim = config.head_dim(i);
             let kv_heads = config.kv_heads(i);
+            let flavor = config.flavor;
 
             let attn_norm = get_f32(&format!("blk.{i}.attn_norm.weight"), config.n_embd)?;
-            if i == 0 {}
             let post_attention_norm = get_f32(
-                &format!("blk.{i}.post_attention_norm.weight"),
+                &flavor.layer_weight(
+                    i,
+                    "post_attention_norm.weight",
+                    "post_attention_norm.weight",
+                ),
                 config.n_embd,
             )?;
-            let pre_ffn_norm = get_f32(&format!("blk.{i}.pre_ffn_norm.weight"), config.n_embd)?;
-            let post_ffn_norm = get_f32(&format!("blk.{i}.post_ffn_norm.weight"), config.n_embd)?;
+            let pre_ffn_norm = get_f32(
+                &flavor.layer_weight(i, "pre_ffn_norm.weight", "ffn_norm.weight"),
+                config.n_embd,
+            )?;
+            let post_ffn_norm = get_f32(
+                &flavor.layer_weight(i, "post_ffn_norm.weight", "post_ffw_norm.weight"),
+                config.n_embd,
+            )?;
 
+            let layer_scalar_name = flavor.layer_scalar_name(i);
             let ls_raw = source
-                .tensor_slice(&format!("blk.{i}.layer_scalar"))
-                .ok_or_else(|| format!("Missing tensor: blk.{i}.layer_scalar"))?;
+                .tensor_slice(&layer_scalar_name)
+                .ok_or_else(|| format!("Missing tensor: {layer_scalar_name}"))?;
             let layer_scalar = if ls_raw.len() == 4 {
                 decode_f32(ls_raw, 1)?[0]
             } else if ls_raw.len() == 2 {
@@ -513,7 +742,7 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
                 f32::from_bits((bits as u32) << 16)
             } else {
                 return Err(format!(
-                    "blk.{i}.layer_scalar payload {} bytes (expected 2 BF16 or 4 F32)",
+                    "{layer_scalar_name} payload {} bytes (expected 2 BF16 or 4 F32)",
                     ls_raw.len()
                 ));
             };
@@ -521,19 +750,22 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
             // ple_input_gate: per-layer, [n_embd, n_embd] → input gate.
             let ple_input_gate = linear_from_gguf(
                 source,
-                &format!("blk.{i}.ple_input_gate.weight"),
+                &flavor.layer_weight(i, "ple_input_gate.weight", "inp_gate.weight"),
                 config.n_embd,
                 config.n_embd,
             )?;
             // ple_projection: per-layer, [n_embd, n_embd] → final projection.
             let ple_projection = linear_from_gguf(
                 source,
-                &format!("blk.{i}.ple_projection.weight"),
+                &flavor.layer_weight(i, "ple_projection.weight", "proj.weight"),
                 config.n_embd,
                 config.n_embd,
             )?;
             // ple_post_norm: per-layer, [n_embd] (norm on the per-layer-input-gate output).
-            let ple_post_norm = get_f32(&format!("blk.{i}.ple_post_norm.weight"), config.n_embd)?;
+            let ple_post_norm = get_f32(
+                &flavor.layer_weight(i, "ple_post_norm.weight", "post_norm.weight"),
+                config.n_embd,
+            )?;
 
             let attn_q = linear_from_gguf(
                 source,
@@ -664,6 +896,7 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         let scale = (n_embd as f32).sqrt();
         let mut x = vec![0.0f32; n_tokens * n_embd];
         let mut media_offset = 0;
+        let mut token_row = vec![0.0f32; n_embd];
         for (i, &tid) in token_ids.iter().enumerate() {
             if let Some((id, values)) = media {
                 if tid == id {
@@ -676,9 +909,9 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
             if (tid as usize) >= cfg.n_vocab {
                 return Err(format!("token id {tid} out of range"));
             }
-            let src = &self.token_embd[tid as usize * n_embd..(tid as usize + 1) * n_embd];
+            self.token_embd.row(tid, n_embd, &mut token_row);
             for j in 0..n_embd {
-                x[i * n_embd + j] = src[j] * scale;
+                x[i * n_embd + j] = token_row[j] * scale;
             }
         }
 
@@ -718,17 +951,18 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
             );
         }
 
-        let mut pooled = vec![0.0f32; EMBEDDING_DIM];
-        let mut proj = vec![0.0f32; n_tokens * EMBEDDING_DIM];
+        let embedding_dim = cfg.embedding_dim;
+        let mut pooled = vec![0.0f32; embedding_dim];
+        let mut proj = vec![0.0f32; n_tokens * embedding_dim];
         self.text_embproj
             .forward_rows(&self.pool, &x_normed, &mut proj, n_tokens);
         for t in 0..n_tokens {
-            for j in 0..EMBEDDING_DIM {
-                pooled[j] += proj[t * EMBEDDING_DIM + j];
+            for j in 0..embedding_dim {
+                pooled[j] += proj[t * embedding_dim + j];
             }
         }
         let inv_n = 1.0 / n_tokens as f32;
-        for j in 0..EMBEDDING_DIM {
+        for j in 0..embedding_dim {
             pooled[j] *= inv_n;
         }
         Ok(pooled)
@@ -959,26 +1193,27 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
                             // SAFETY: k holds n_tokens * n_kv * head_dim elements.
                             let k_vec =
                                 unsafe { std::slice::from_raw_parts(k_ptr.add(k_off), head_dim) };
-                            let mut s = 0.0f32;
-                            for d in 0..head_dim {
-                                s += q_vec[d] * k_vec[d];
-                            }
-                            scores[slot] = s * scale;
+                            scores[slot] = crate::ops::dot_f32(q_vec, k_vec, head_dim) * scale;
                         }
                         // Softmax in fp32 (HF upcasts for stability).
-                        crate::ops::softmax::softmax_inplace(&mut scores[..j_end - j_start]);
-                        // Weighted V sum over the same window.
-                        out_vec.fill(0.0);
-                        for (slot, j) in (j_start..j_end).enumerate() {
-                            let v_off = j * n_kv * head_dim + kv_h * head_dim;
-                            // SAFETY: v holds n_tokens * n_kv * head_dim elements.
-                            let v_vec =
-                                unsafe { std::slice::from_raw_parts(v_ptr.add(v_off), head_dim) };
-                            let s = scores[slot];
-                            for d in 0..head_dim {
-                                out_vec[d] += s * v_vec[d];
-                            }
-                        }
+                        let n_window = j_end - j_start;
+                        crate::ops::softmax::softmax_inplace(&mut scores[..n_window]);
+                        // Weighted V sum over the same window, through the
+                        // shared SIMD reduction.
+                        // SAFETY: v holds n_tokens * n_kv * head_dim elements.
+                        let v_all = unsafe {
+                            std::slice::from_raw_parts(v_ptr, n_tokens * n_kv * head_dim)
+                        };
+                        crate::ops::attention_value_reduce(
+                            v_all,
+                            &scores[..n_window],
+                            &mut out_vec,
+                            j_start * n_kv * head_dim,
+                            n_kv * head_dim,
+                            kv_h * head_dim,
+                            n_window,
+                            head_dim,
+                        );
                         let dst_off = i * attn_dim + h * head_dim;
                         // SAFETY: every (token, head) owns this slice.
                         unsafe { std::slice::from_raw_parts_mut(out_ptr.add(dst_off), head_dim) }
@@ -1141,9 +1376,12 @@ mod tests {
                 n_vocab: 1,
                 per_layer_width: 2,
                 n_ctx: 1024,
+                sliding_window: SLIDING_WINDOW,
+                embedding_dim: EMBEDDING_DIM,
+                flavor: TextGgufFlavor::Google,
             },
             pool,
-            token_embd: vec![],
+            token_embd: TokenTable::Plain(vec![]),
             text_embproj: zero(),
             per_layer_model_proj: zero(),
             per_layer_proj_norm: vec![1.0; 2],

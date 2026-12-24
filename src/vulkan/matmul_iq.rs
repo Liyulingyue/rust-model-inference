@@ -71,7 +71,24 @@ pub fn cpu_iq_vec_dot(format: GpuWeightFormat) -> fn(&[u8], &[crate::ops::quant:
         GpuWeightFormat::IQ1_S => crate::ops::quant::vec_dot_iq1_s_q8k,
         GpuWeightFormat::IQ1_M => crate::ops::quant::vec_dot_iq1_m_q8k,
         GpuWeightFormat::Q2_K => crate::ops::quant::vec_dot_q2k_q8k,
-        GpuWeightFormat::Q3_K => crate::ops::quant::vec_dot_q3k_q8k,
+        // The Q3_K shader transcribes the scalar order (as does the AVX2
+        // kernel). On aarch64 the production CPU kernel is the dotprod fast
+        // path, which applies the integer scales per 16-element span and
+        // rounds once per block like llama.cpp's ARM kernel: it differs from
+        // the scalar order by at most one ULP in the float epilogue. Check
+        // the shader against the order it implements; the fast path is
+        // covered by its own rounding test and by the end-to-end cosine /
+        // max-abs contract.
+        GpuWeightFormat::Q3_K => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                crate::ops::quant::vec_dot_q3k_q8k_scalar
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                crate::ops::quant::vec_dot_q3k_q8k
+            }
+        }
         GpuWeightFormat::Q4_K => crate::ops::quant::vec_dot_q4k_q8k,
         GpuWeightFormat::Q5_K => crate::ops::quant::vec_dot_q5k_q8k,
         GpuWeightFormat::Q6_K => crate::ops::quant::vec_dot_q6k_q8k,

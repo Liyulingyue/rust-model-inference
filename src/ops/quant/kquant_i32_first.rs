@@ -46,13 +46,20 @@
 //! aarch64 CPU kernel does**, because that is the order the GPU shaders have
 //! to reproduce for `gpu == cpu` to hold bit for bit on every machine.
 //!
-//! * **Q2_K and Q3_K** have no NEON kernel: aarch64 runs the scalar
-//!   kernels, so those kernels' float order is the canonical order. Their
-//!   integer part is not a plain dot product either -- it is eight
-//!   separately-scaled sub-block sums that the scalar kernel rounds one by
-//!   one -- so there is nothing to factor into this module: the scalar
-//!   kernels *are* the reference, and the AVX2 kernels and the Vulkan
-//!   shaders transcribe them.
+//! * **Q2_K** has no NEON kernel: aarch64 runs the scalar kernel, so that
+//!   kernel's float order is the canonical order. Its integer part is not a
+//!   plain dot product either -- it is eight separately-scaled sub-block
+//!   sums that the scalar kernel rounds one by one -- so there is nothing to
+//!   factor into this module: the scalar kernel *is* the reference, and the
+//!   AVX2 kernel and the Vulkan shader transcribe it.
+//! * **Q3_K** keeps the scalar order in the scalar, AVX2 and Vulkan
+//!   implementations. Its aarch64 dotprod fast path
+//!   (`neon_k::vec_dot_q3k_q8k_neon_dotprod`) follows llama.cpp's ARM
+//!   grouping: it applies the signed scale per 16-element span, sums the
+//!   scaled products exactly in integers, and rounds once per block. That
+//!   differs from the scalar order by at most one ULP in the float epilogue
+//!   (pinned by `q3k_neon_dotprod_matches_scalar_within_rounding`), which is
+//!   inside the lossy K-quant contract rather than a bitwise match.
 //! * **Q6_K** is like Q4_K and Q5_K: its production aarch64 kernel
 //!   (`neon_k::vec_dot_q6k_q8k_neon`) sums each group's products in
 //!   integers and rounds once per super-block with one fused multiply-add

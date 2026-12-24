@@ -196,9 +196,11 @@ unsafe fn hsum_i32(v: std::arch::x86_64::__m256i) -> i32 {
 
 /// AVX2 SIMD kernel for Q3_K × Q8_K dot product.
 ///
-/// Transcribes `vec_dot_q3k_q8k_scalar`'s order bit for bit: like Q2_K,
-/// the scalar kernel is the canonical Q3_K order (aarch64 runs it, so the
-/// Vulkan shader has to match it, and so does this kernel on x86).
+/// Transcribes `vec_dot_q3k_q8k_scalar`'s order bit for bit: like Q2_K, the
+/// scalar kernel is the order the Vulkan shader implements, so this kernel
+/// matches it on x86. (On aarch64 the production dotprod kernel follows
+/// llama.cpp's per-span integer grouping instead, differing by at most one
+/// ULP in the float epilogue; see `vec_dot_q3k_q8k_neon_dotprod`.)
 ///
 /// The scalar kernel's integer part is `aux32[l] = Σ_{e ≡ l (mod 8)}
 /// scale(e/16)·q3(e)·act(e)`: the element at position `l` of a sixteen-element

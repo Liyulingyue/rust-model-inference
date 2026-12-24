@@ -90,6 +90,51 @@ impl EmbeddingGemmaVisionConfig {
             image_std,
         })
     }
+
+    /// Parse the `clip.vision.*` metadata of a llama.cpp `clip` mmproj whose
+    /// `clip.vision.projector_type` is `gemma4v` (WorldSeek-Embedding-Mini).
+    ///
+    /// Unlike the single-GGUF contract, the mmproj does not carry the merge
+    /// size or the soft-token budget: both come from the gemma4v/e2b clip
+    /// convention (`pooling_kernel_size = 3`, `max_soft_tokens = 280`), and
+    /// the position table size is read from the tensor itself.
+    pub fn from_clip_metadata<S: TensorSource + ?Sized>(
+        source: &S,
+        max_soft_tokens: usize,
+    ) -> Result<Self, String> {
+        let get = |key: &str| -> Result<usize, String> {
+            source
+                .metadata(key)
+                .and_then(|v| v.to_u64())
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(|| format!("Missing metadata: {key}"))
+        };
+        let depth = get("clip.vision.block_count")?;
+        let embd = get("clip.vision.embedding_length")?;
+        let intermediate_size = get("clip.vision.feed_forward_length")?;
+        let head_count = get("clip.vision.attention.head_count")?;
+        let patch_size = get("clip.vision.patch_size")?;
+        let projection = get("clip.vision.projection_dim")?;
+        let position_size = source
+            .tensor_info("v.position_embd.weight")
+            .map(|info| info.dims.get(1).copied().unwrap_or(0) as usize)
+            .ok_or("Missing tensor: v.position_embd.weight")?;
+        Ok(Self {
+            depth,
+            embd,
+            intermediate_size,
+            head_count,
+            head_dim: embd / head_count,
+            patch_size,
+            spatial_merge_size: 3,
+            projection_dim: projection,
+            position_embedding_size: position_size,
+            default_output_length: max_soft_tokens,
+            rope_theta: 100.0,
+            image_mean: [0.0f32, 0.0, 0.0],
+            image_std: [1.0f32, 1.0, 1.0],
+        })
+    }
 }
 
 fn decode_f32(data: &[u8], expected: usize) -> Result<Vec<f32>, String> {
@@ -179,6 +224,75 @@ mod tests {
 
     fn empty_source<'a>() -> &'a Arc<dyn TensorSource> {
         EMPTY_SOURCE.get_or_init(|| Arc::new(EmptySource))
+    }
+
+    fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    struct OneTensorSource {
+        info: TensorInfo,
+        data: Vec<u8>,
+    }
+
+    impl TensorSource for OneTensorSource {
+        fn metadata(&self, _: &str) -> Option<&MetaValue> {
+            None
+        }
+        fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+            (name == "w").then_some(&self.info)
+        }
+        fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+            (name == "w").then_some(self.data.as_slice())
+        }
+    }
+
+    #[test]
+    fn mmproj_loader_keeps_quantized_weights_borrowed() {
+        use crate::ops::kernel::Kernel;
+
+        let cases: &[(GGMLType, usize, usize)] = &[
+            (GGMLType::Q2K, 256, 4),
+            (GGMLType::Q3K, 256, 4),
+            (GGMLType::Q4K, 256, 4),
+            (GGMLType::Q5K, 256, 4),
+            (GGMLType::Q6K, 256, 4),
+            (GGMLType::Q8_0, 64, 3),
+            (GGMLType::F16, 64, 3),
+            (GGMLType::F32, 16, 2),
+            (GGMLType::BF16, 16, 2),
+        ];
+        for (index, &(qtype, n_in, n_out)) in cases.iter().enumerate() {
+            let (block_elements, block_bytes) = qtype.type_traits();
+            let row_bytes = n_in / block_elements * block_bytes;
+            let data = pseudo_random_bytes(0x51A7 + index as u64, n_out * row_bytes);
+            let source = OneTensorSource {
+                info: TensorInfo {
+                    name: "w".to_string(),
+                    dims: vec![n_in as u64, n_out as u64],
+                    ggml_type: qtype,
+                    offset: 0,
+                },
+                data,
+            };
+            let linear = super::linear_from_gguf(&source, "w", n_in, n_out).unwrap();
+            assert_eq!(linear.weight.ggml_type, qtype, "{qtype:?}");
+            assert_eq!(linear.weight.n_in, n_in);
+            assert_eq!(linear.weight.n_out, n_out);
+            assert_eq!(
+                linear.weight.kernel.weight_bytes(),
+                Some(source.data.as_slice()),
+                "{qtype:?}: the loader must keep the GGUF bytes borrowed"
+            );
+        }
     }
 
     /// The pre-blocking attention, kept as the A/B reference. It is one
@@ -418,6 +532,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn batched_qk_scores_match_dot_f32() {
+        let n_patches = 19usize;
+        let head_dim = 64usize;
+        let query_base = 3usize;
+        let query_count = 6usize;
+        let mut state = 0xCAFE_BABEu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let q: Vec<f32> = (0..n_patches * head_dim)
+            .map(|_| (next() as f32 / u64::MAX as f32) * 2.0 - 1.0)
+            .collect();
+        let k: Vec<f32> = (0..n_patches * head_dim)
+            .map(|_| (next() as f32 / u64::MAX as f32) * 2.0 - 1.0)
+            .collect();
+        let mut rows = vec![0.0f32; query_count * n_patches];
+        super::qk_scores_block(
+            &q,
+            &k,
+            head_dim,
+            n_patches,
+            query_base,
+            query_count,
+            &mut rows,
+        );
+        for local in 0..query_count {
+            let query = &q[(query_base + local) * head_dim..][..head_dim];
+            for patch in 0..n_patches {
+                let key = &k[patch * head_dim..][..head_dim];
+                let expected = crate::ops::dot_f32(query, key, head_dim);
+                assert_eq!(
+                    rows[local * n_patches + patch].to_bits(),
+                    expected.to_bits(),
+                    "query {local}, patch {patch}"
+                );
+            }
+        }
+    }
 }
 
 /// One linear projection over the borrowed GGUF bytes.
@@ -449,8 +606,22 @@ impl Linear<'_> {
     fn forward_rows(&self, pool: &ComputePool, input: &[f32], output: &mut [f32], rows: usize) {
         debug_assert_eq!(input.len(), rows * self.weight.n_in);
         debug_assert_eq!(output.len(), rows * self.weight.n_out);
+        // The GPU K-quant shaders read a whole weight row per token (the
+        // Q3_K shader is one token per workgroup; the Q4_K/Q5_K row kernel is
+        // the default and the tiled DP4A path is off by default). On a large
+        // batch that re-reads every weight row per token and loses to the CPU
+        // NEON kernels: the 1584-patch vision tower took ~28 s on the device
+        // against ~3 s on the host. Keep big quantized batches on the host.
         #[cfg(feature = "vulkan")]
-        if self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
+        let quantized_large_batch = rows >= 64
+            && !matches!(
+                self.weight.ggml_type,
+                crate::core::tensor::GGMLType::F32
+                    | crate::core::tensor::GGMLType::F16
+                    | crate::core::tensor::GGMLType::BF16
+            );
+        #[cfg(feature = "vulkan")]
+        if !quantized_large_batch && self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
             return;
         }
         // The batched device path above either took the whole batch or
@@ -555,6 +726,133 @@ struct VisionLayer<'a> {
     ffn_up: Linear<'a>,
     ffn_down: Linear<'a>,
     post_ffn_norm: Vec<f32>,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_4_queries_neon(
+    q0: *const f32,
+    q1: *const f32,
+    q2: *const f32,
+    q3: *const f32,
+    k: *const f32,
+    n: usize,
+) -> [f32; 4] {
+    use std::arch::aarch64::*;
+
+    debug_assert_eq!(n % 16, 0);
+    let zero = vdupq_n_f32(0.0);
+    let mut a00 = zero;
+    let mut a01 = zero;
+    let mut a02 = zero;
+    let mut a03 = zero;
+    let mut a10 = zero;
+    let mut a11 = zero;
+    let mut a12 = zero;
+    let mut a13 = zero;
+    let mut a20 = zero;
+    let mut a21 = zero;
+    let mut a22 = zero;
+    let mut a23 = zero;
+    let mut a30 = zero;
+    let mut a31 = zero;
+    let mut a32 = zero;
+    let mut a33 = zero;
+
+    let mut d = 0;
+    while d < n {
+        let k0 = vld1q_f32(k.add(d));
+        let k1 = vld1q_f32(k.add(d + 4));
+        let k2 = vld1q_f32(k.add(d + 8));
+        let k3 = vld1q_f32(k.add(d + 12));
+
+        a00 = vfmaq_f32(a00, vld1q_f32(q0.add(d)), k0);
+        a01 = vfmaq_f32(a01, vld1q_f32(q0.add(d + 4)), k1);
+        a02 = vfmaq_f32(a02, vld1q_f32(q0.add(d + 8)), k2);
+        a03 = vfmaq_f32(a03, vld1q_f32(q0.add(d + 12)), k3);
+        a10 = vfmaq_f32(a10, vld1q_f32(q1.add(d)), k0);
+        a11 = vfmaq_f32(a11, vld1q_f32(q1.add(d + 4)), k1);
+        a12 = vfmaq_f32(a12, vld1q_f32(q1.add(d + 8)), k2);
+        a13 = vfmaq_f32(a13, vld1q_f32(q1.add(d + 12)), k3);
+        a20 = vfmaq_f32(a20, vld1q_f32(q2.add(d)), k0);
+        a21 = vfmaq_f32(a21, vld1q_f32(q2.add(d + 4)), k1);
+        a22 = vfmaq_f32(a22, vld1q_f32(q2.add(d + 8)), k2);
+        a23 = vfmaq_f32(a23, vld1q_f32(q2.add(d + 12)), k3);
+        a30 = vfmaq_f32(a30, vld1q_f32(q3.add(d)), k0);
+        a31 = vfmaq_f32(a31, vld1q_f32(q3.add(d + 4)), k1);
+        a32 = vfmaq_f32(a32, vld1q_f32(q3.add(d + 8)), k2);
+        a33 = vfmaq_f32(a33, vld1q_f32(q3.add(d + 12)), k3);
+        d += 16;
+    }
+
+    [
+        vaddvq_f32(vaddq_f32(vaddq_f32(a00, a02), vaddq_f32(a01, a03))),
+        vaddvq_f32(vaddq_f32(vaddq_f32(a10, a12), vaddq_f32(a11, a13))),
+        vaddvq_f32(vaddq_f32(vaddq_f32(a20, a22), vaddq_f32(a21, a23))),
+        vaddvq_f32(vaddq_f32(vaddq_f32(a30, a32), vaddq_f32(a31, a33))),
+    ]
+}
+
+fn qk_scores_block(
+    q: &[f32],
+    k: &[f32],
+    head_dim: usize,
+    n_patches: usize,
+    query_base: usize,
+    query_count: usize,
+    rows: &mut [f32],
+) {
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && head_dim % 16 == 0 {
+        unsafe {
+            let q_ptr = q.as_ptr();
+            let k_ptr = k.as_ptr();
+            let rows_ptr = rows.as_mut_ptr();
+            let mut local = 0;
+            while local + 4 <= query_count {
+                let q0 = q_ptr.add((query_base + local) * head_dim);
+                let q1 = q0.add(head_dim);
+                let q2 = q1.add(head_dim);
+                let q3 = q2.add(head_dim);
+                for patch in 0..n_patches {
+                    let scores = dot_f32_4_queries_neon(
+                        q0,
+                        q1,
+                        q2,
+                        q3,
+                        k_ptr.add(patch * head_dim),
+                        head_dim,
+                    );
+                    *rows_ptr.add(local * n_patches + patch) = scores[0];
+                    *rows_ptr.add((local + 1) * n_patches + patch) = scores[1];
+                    *rows_ptr.add((local + 2) * n_patches + patch) = scores[2];
+                    *rows_ptr.add((local + 3) * n_patches + patch) = scores[3];
+                }
+                local += 4;
+            }
+            while local < query_count {
+                let query = std::slice::from_raw_parts(
+                    q_ptr.add((query_base + local) * head_dim),
+                    head_dim,
+                );
+                for patch in 0..n_patches {
+                    let key = std::slice::from_raw_parts(k_ptr.add(patch * head_dim), head_dim);
+                    *rows_ptr.add(local * n_patches + patch) =
+                        crate::ops::dot_f32(query, key, head_dim);
+                }
+                local += 1;
+            }
+        }
+        return;
+    }
+
+    for local in 0..query_count {
+        let query = &q[(query_base + local) * head_dim..][..head_dim];
+        for patch in 0..n_patches {
+            let key = &k[patch * head_dim..][..head_dim];
+            rows[local * n_patches + patch] = crate::ops::dot_f32(query, key, head_dim);
+        }
+    }
 }
 
 pub struct EmbeddingGemmaVisionModel<'a> {
@@ -729,6 +1027,207 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
         })
     }
 
+    /// Load a llama.cpp `clip` mmproj whose `clip.vision.projector_type` is
+    /// `gemma4v` (WorldSeek-Embedding-Mini). The tower math is identical to
+    /// the single-GGUF tower; only the tensor names, weight dtypes (the
+    /// mmproj carries Q3_K/Q4_K projections and F16 patch/position/projection
+    /// tables) and the patch-embedder storage (a 4D F16 conv kernel instead
+    /// of a 2D linear) differ.
+    pub fn from_clip_source(
+        source: &'a Arc<dyn TensorSource>,
+        n_threads: usize,
+        max_soft_tokens: usize,
+    ) -> Result<Self, String> {
+        let config =
+            EmbeddingGemmaVisionConfig::from_clip_metadata(source.as_ref(), max_soft_tokens)?;
+        let pool = Arc::new(ComputePool::new(n_threads.max(1)));
+
+        // `v.patch_embd.weight` is a F16 conv kernel [kw=16, kh=16, in_c=3,
+        // out=768] (GGUF dims), stored as PyTorch [out, in_c, kh, kw]
+        // row-major bytes. A stride-16 conv is a per-patch linear; reorder the
+        // kernel into the `patch_input_proj` [out=768, in=768] layout used
+        // by `encode_tower` (in = (kw * ps + kh) * 3 + c).
+        let patch_info = source
+            .tensor_info("v.patch_embd.weight")
+            .ok_or("Missing tensor: v.patch_embd.weight")?;
+        if patch_info.dims != [16, 16, 3, 768] {
+            return Err(format!(
+                "v.patch_embd.weight dims {:?} != [16, 16, 3, 768]",
+                patch_info.dims
+            ));
+        }
+        let patch_raw = source
+            .tensor_slice("v.patch_embd.weight")
+            .ok_or("Missing tensor: v.patch_embd.weight")?;
+        if patch_raw.len() != 16 * 16 * 3 * 768 * 2 {
+            return Err(format!(
+                "v.patch_embd.weight payload {} != {}",
+                patch_raw.len(),
+                16 * 16 * 3 * 768 * 2
+            ));
+        }
+        let mut patch_linear = vec![0.0f32; 768 * 768];
+        for o in 0..768 {
+            for c in 0..3 {
+                for kh in 0..16 {
+                    for kw in 0..16 {
+                        let src = ((o * 3 + c) * 16 + kh) * 16 + kw;
+                        let bits = u16::from_le_bytes([patch_raw[src * 2], patch_raw[src * 2 + 1]]);
+                        let dst = o * 768 + (kh * 16 + kw) * 3 + c;
+                        patch_linear[dst] = crate::ops::f16_to_f32(bits);
+                    }
+                }
+            }
+        }
+        let patch_input_proj = Linear {
+            // Owned F32: the reordered conv kernel is built at load time, so it
+            // cannot borrow the mmproj bytes like the other linears do.
+            weight: Weight::from_quantized(QuantizedTensor::F32 {
+                data: patch_linear,
+                n_in: 768,
+                n_out: 768,
+            }),
+        };
+
+        // `v.position_embd.weight` is F16 [embd, position_size, 2] (GGUF
+        // dims), i.e. PyTorch [2, position_size, embd] row-major bytes — the
+        // same flat order the single-GGUF `position_embedding_table` uses.
+        let pos_raw = source
+            .tensor_slice("v.position_embd.weight")
+            .ok_or("Missing tensor: v.position_embd.weight")?;
+        let expected_pos = 2 * config.position_embedding_size * config.embd;
+        if pos_raw.len() != expected_pos * 2 {
+            return Err(format!(
+                "v.position_embd.weight payload {} != {}",
+                pos_raw.len(),
+                expected_pos * 2
+            ));
+        }
+        let mut position_embedding_table = Vec::with_capacity(expected_pos);
+        for i in 0..expected_pos {
+            let bits = u16::from_le_bytes([pos_raw[i * 2], pos_raw[i * 2 + 1]]);
+            position_embedding_table.push(crate::ops::f16_to_f32(bits));
+        }
+
+        let mut layers = Vec::with_capacity(config.depth);
+        for i in 0..config.depth {
+            let blk = |suffix: &str| format!("v.blk.{i}.{suffix}");
+            let ln1 = decode_f32(
+                source
+                    .tensor_slice(&blk("ln1.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("ln1.weight")))?,
+                config.embd,
+            )?;
+            let attn_q_w = linear_from_gguf(
+                source.as_ref(),
+                &blk("attn_q.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let attn_k_w = linear_from_gguf(
+                source.as_ref(),
+                &blk("attn_k.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let attn_v_w = linear_from_gguf(
+                source.as_ref(),
+                &blk("attn_v.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let out = linear_from_gguf(
+                source.as_ref(),
+                &blk("attn_out.weight"),
+                config.embd,
+                config.embd,
+            )?;
+            let qn = decode_f32(
+                source
+                    .tensor_slice(&blk("attn_q_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("attn_q_norm.weight")))?,
+                config.head_dim,
+            )?;
+            let kn = decode_f32(
+                source
+                    .tensor_slice(&blk("attn_k_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("attn_k_norm.weight")))?,
+                config.head_dim,
+            )?;
+            let post_attn = decode_f32(
+                source
+                    .tensor_slice(&blk("attn_post_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("attn_post_norm.weight")))?,
+                config.embd,
+            )?;
+            let ln2 = decode_f32(
+                source
+                    .tensor_slice(&blk("ln2.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("ln2.weight")))?,
+                config.embd,
+            )?;
+            let gate = linear_from_gguf(
+                source.as_ref(),
+                &blk("ffn_gate.weight"),
+                config.embd,
+                config.intermediate_size,
+            )?;
+            let up = linear_from_gguf(
+                source.as_ref(),
+                &blk("ffn_up.weight"),
+                config.embd,
+                config.intermediate_size,
+            )?;
+            let down = linear_from_gguf(
+                source.as_ref(),
+                &blk("ffn_down.weight"),
+                config.intermediate_size,
+                config.embd,
+            )?;
+            let post_ffn = decode_f32(
+                source
+                    .tensor_slice(&blk("ffn_post_norm.weight"))
+                    .ok_or_else(|| format!("Missing tensor: {}", blk("ffn_post_norm.weight")))?,
+                config.embd,
+            )?;
+
+            layers.push(VisionLayer {
+                input_layernorm: ln1,
+                attn_q_w,
+                attn_k_w,
+                attn_v_w,
+                attn_out: out,
+                attn_q_norm: qn,
+                attn_k_norm: kn,
+                post_attention_layernorm: post_attn,
+                pre_ffn_norm: ln2,
+                ffn_gate: gate,
+                ffn_up: up,
+                ffn_down: down,
+                post_ffn_norm: post_ffn,
+            });
+        }
+
+        let vision_embed = linear_from_gguf(
+            source.as_ref(),
+            "mm.input_projection.weight",
+            config.embd,
+            config.projection_dim,
+        )?;
+
+        Ok(Self {
+            config,
+            source,
+            pool,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
+            patch_input_proj,
+            position_embedding_table,
+            layers,
+            vision_embed,
+        })
+    }
+
     /// Encode an image to pooled vision-tower tokens (one 768-dim row per
     /// `spatial_merge_size` square), before the multimodal text projector.
     ///
@@ -875,6 +1374,17 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
         rows: usize,
         attn_out: &mut [f32],
     ) -> bool {
+        if std::env::var_os("RMI_GPU_ATTENTION_OFF").is_some() {
+            return false;
+        }
+        // Measured on the 768x512 image (1584 patches, Apple M4/MoltenVK):
+        // the device attention took ~0.8 s more than the CPU path because the
+        // 16 layers of small submissions are dominated by dispatch and fence
+        // latency. Keep large batches on the host; small images can still use
+        // the device.
+        if rows >= 64 {
+            return false;
+        }
         let spec = crate::ops::nn::AttentionSpec {
             query_tokens: rows,
             key_tokens: rows,
@@ -924,14 +1434,34 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
         let embd = self.config.embd;
         let n_head = self.config.head_count;
         let head_dim = self.config.head_dim;
+        // Head-major copies make each head's Q/K/V contiguous. The attention
+        // reduction then walks a 64-wide head row instead of striding by the
+        // full hidden width (768) for every token, and the QK loop can reuse
+        // one key vector across four queries.
+        let head_stride = n_patches * head_dim;
+        let mut q_heads = vec![0.0f32; n_head * head_stride];
+        let mut k_heads = vec![0.0f32; n_head * head_stride];
+        let mut v_heads = vec![0.0f32; n_head * head_stride];
+        for head in 0..n_head {
+            let head_off = head * head_dim;
+            for patch in 0..n_patches {
+                let src = patch * embd + head_off;
+                let dst = head * head_stride + patch * head_dim;
+                q_heads[dst..dst + head_dim].copy_from_slice(&q[src..src + head_dim]);
+                k_heads[dst..dst + head_dim].copy_from_slice(&k[src..src + head_dim]);
+                v_heads[dst..dst + head_dim].copy_from_slice(&v[src..src + head_dim]);
+            }
+        }
+
         // One query block per (head, block) task. A block of queries shares
         // each K vector, so the key traffic is divided by the block size; the
-        // score rows stay one per query, which is what keeps the softmax
-        // reduction order of a single (query, head) pair.
+        // score rows stay one per query, which keeps the softmax reduction
+        // order of a single (query, head) pair.
         let query_blocks = n_patches.div_ceil(ATTENTION_QUERY_BLOCK);
         let tasks = query_blocks * n_head;
-        let q_ptr = q.as_ptr();
-        let k_ptr = k.as_ptr();
+        let q_ptr = q_heads.as_ptr();
+        let k_ptr = k_heads.as_ptr();
+        let v_ptr = v_heads.as_ptr();
         let out_ptr = attn_out.as_mut_ptr();
         let threads = self.pool.n_threads().max(1);
         // `threads` score rows, each `ATTENTION_QUERY_BLOCK * n_patches`.
@@ -957,23 +1487,21 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
                 let query_base = block * ATTENTION_QUERY_BLOCK;
                 let query_count = (n_patches - query_base).min(ATTENTION_QUERY_BLOCK);
                 let head_off = head * head_dim;
+                let head_base = head * head_stride;
                 // SAFETY: the pointers come from slices the caller checked.
                 unsafe {
-                    // Key-major: each K vector is read once for the whole
-                    // query block. The products, and their order, are the
-                    // same as one query at a time.
-                    for j in 0..n_patches {
-                        let k_j =
-                            std::slice::from_raw_parts(k_ptr.add(j * embd + head_off), head_dim);
-                        for local in 0..query_count {
-                            let query = query_base + local;
-                            let q_q = std::slice::from_raw_parts(
-                                q_ptr.add(query * embd + head_off),
-                                head_dim,
-                            );
-                            rows[local * n_patches + j] = crate::ops::dot_f32(q_q, k_j, head_dim);
-                        }
-                    }
+                    let q_head = std::slice::from_raw_parts(q_ptr.add(head_base), head_stride);
+                    let k_head = std::slice::from_raw_parts(k_ptr.add(head_base), head_stride);
+                    let v_head = std::slice::from_raw_parts(v_ptr.add(head_base), head_stride);
+                    qk_scores_block(
+                        q_head,
+                        k_head,
+                        head_dim,
+                        n_patches,
+                        query_base,
+                        query_count,
+                        &mut rows[..query_count * n_patches],
+                    );
                     for local in 0..query_count {
                         let query = query_base + local;
                         let row = &mut rows[local * n_patches..(local + 1) * n_patches];
@@ -988,7 +1516,7 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
                             *value = 0.0;
                         }
                         crate::ops::attention_value_reduce(
-                            v, row, out_q, 0, embd, head_off, n_patches, head_dim,
+                            v_head, row, out_q, 0, head_dim, 0, n_patches, head_dim,
                         );
                     }
                 }

@@ -402,6 +402,13 @@ struct EmbeddingBackend {
     /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
     /// ones that clamp.
     n_threads: usize,
+    /// WorldSeek `gemma-embedding2` mmproj opened once at startup, so a media
+    /// request does not re-open the file.
+    mmproj_source: Option<Arc<dyn TensorSource>>,
+    /// EmbeddingGemma-2 BPE tokenizer built once at startup (immutable, read
+    /// from the GGUF metadata): rebuilding the vocabulary per request was a
+    /// large share of a short text request.
+    gemma_tokenizer: Option<Arc<BPETokenizer>>,
 }
 
 struct AsrBackend {
@@ -493,6 +500,10 @@ struct EmbeddingRequest {
     model: Option<String>,
     /// Text inputs for the text-only embedding path. Optional when
     /// `audio`/`image`/`video` is present (multimodal path).
+    /// Also accepts the OpenAI content-list form the llama.cpp server uses
+    /// (`[{"content": [{"type": "image_url", ...}, {"type": "text", ...}]}]`):
+    /// each object produces one embedding and its media blocks are folded
+    /// into the same `image`/`audio`/`video` fields used below.
     #[serde(default)]
     input: Option<serde_json::Value>,
     #[serde(default)]
@@ -517,6 +528,153 @@ struct EmbeddingRequest {
     /// document ..."). Defaults to "" when omitted.
     #[serde(default)]
     prompt: Option<String>,
+}
+
+/// One normalized `/v1/embeddings` input once the top-level `image`/`audio`/
+/// `video` fields and the OpenAI content-list form are folded together.
+#[derive(Debug)]
+enum EmbeddingItem {
+    Text(String),
+    Media {
+        prompt: String,
+        /// Media bytes as base64; decoded by the compute worker. Kept as
+        /// the payload string (with any `data:<mime>;base64,` prefix
+        /// stripped) so every source shape shares one decode path.
+        image: Option<String>,
+        audio: Option<String>,
+        video: Option<String>,
+    },
+}
+
+/// The base64 payload of a `data:<mime>;base64,<payload>` URL (or a bare
+/// base64 blob) as a string, matching what `/v1/embeddings` already decodes.
+fn data_url_base64(source: &str) -> Result<String, String> {
+    let source = source.trim();
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return Err(
+            "remote URLs are not supported; send a base64 data URL (data:<mime>;base64,...)".into(),
+        );
+    }
+    if let Some(rest) = source.strip_prefix("data:") {
+        let (header, body) = rest
+            .split_once(',')
+            .ok_or("malformed data URL: missing comma")?;
+        if !header.contains(";base64") {
+            return Err("only base64 data URLs are supported (data:<mime>;base64,<data>)".into());
+        }
+        Ok(body.to_string())
+    } else {
+        Ok(source.to_string())
+    }
+}
+
+/// Parse one OpenAI content-list object (`{"content": ...}`) into an
+/// [`EmbeddingItem`]. A `content` string is text; an array is scanned for
+/// `text`, `image_url`, `video_url` and `input_audio` blocks. Media-bearing
+/// items become a single-media [`EmbeddingItem::Media`].
+fn content_list_item(item: &serde_json::Value) -> Result<EmbeddingItem, String> {
+    let object = match item {
+        serde_json::Value::String(text) => {
+            return Ok(EmbeddingItem::Text(text.clone()));
+        }
+        value => value.as_object().ok_or_else(|| {
+            "embedding input must be a string or an object with a content field".to_string()
+        })?,
+    };
+    let content = object
+        .get("content")
+        .ok_or_else(|| "embedding input object requires a content field".to_string())?;
+    let mut prompt = String::new();
+    let mut image = None;
+    let mut audio = None;
+    let mut video = None;
+    match content {
+        serde_json::Value::String(text) => prompt.push_str(text),
+        serde_json::Value::Array(blocks) => {
+            for block in blocks {
+                let kind = block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("content block requires a type")?;
+                match kind {
+                    "text" => {
+                        if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                            prompt.push_str(text);
+                        }
+                    }
+                    "image_url" => {
+                        let url = block
+                            .get("image_url")
+                            .and_then(|v| v.get("url").or(Some(v)))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("image_url block requires a string url")?;
+                        image = Some(data_url_base64(url)?);
+                    }
+                    "video_url" => {
+                        let url = block
+                            .get("video_url")
+                            .and_then(|v| v.get("url").or(Some(v)))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("video_url block requires a string url")?;
+                        video = Some(data_url_base64(url)?);
+                    }
+                    "input_audio" => {
+                        let data = block
+                            .get("input_audio")
+                            .and_then(|v| v.get("data"))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("input_audio block requires base64 data")?;
+                        audio = Some(data.to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported content block type {other:?}; only text, image_url, \
+                             video_url and input_audio are supported"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => return Err("content must be a string or an array of content blocks".into()),
+    }
+    if image.is_some() || audio.is_some() || video.is_some() {
+        Ok(EmbeddingItem::Media {
+            prompt,
+            image,
+            audio,
+            video,
+        })
+    } else {
+        Ok(EmbeddingItem::Text(prompt))
+    }
+}
+
+/// Normalize a `/v1/embeddings` request into one [`EmbeddingItem`] per
+/// returned vector. The top-level `image`/`audio`/`video` fields win over
+/// `input`; otherwise `input` may be a string, an array of strings, or an
+/// array of OpenAI content-list objects.
+fn parse_embedding_items(req: &EmbeddingRequest) -> Result<Vec<EmbeddingItem>, String> {
+    if req.audio.is_some() || req.image.is_some() || req.video.is_some() {
+        return Ok(vec![EmbeddingItem::Media {
+            prompt: req.prompt.clone().unwrap_or_default(),
+            image: req.image.clone(),
+            audio: req.audio.clone(),
+            video: req.video.clone(),
+        }]);
+    }
+    let Some(input) = &req.input else {
+        return Err("embedding input is required when audio/image/video are not set".into());
+    };
+    match input {
+        serde_json::Value::String(text) => Ok(vec![EmbeddingItem::Text(text.clone())]),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return Ok(vec![]);
+            }
+            items.iter().map(content_list_item).collect()
+        }
+        _ => Err("embedding input must be string or array of strings or content list".into()),
+    }
 }
 
 #[derive(Serialize)]
@@ -639,16 +797,29 @@ async fn embeddings(
         )
             .into_response();
     };
-    let has_media = req.audio.is_some() || req.image.is_some() || req.video.is_some();
-    if has_media {
-        let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
-        // EmbeddingGemma-2 keeps its text, vision and audio towers in one
-        // GGUF, so a media request needs no mmproj: it goes straight to the
-        // model's own vision or audio tower. The CLI has had that branch
-        // since the model was adapted; the server did not, so every media
-        // request was refused with "requires --mmproj".
-        let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
-        if bge_visual && (req.audio.is_some() || req.video.is_some()) {
+    let items = match parse_embedding_items(&req) {
+        Ok(value) => value,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    };
+    let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
+    // EmbeddingGemma-2 keeps its text, vision and audio towers in one
+    // GGUF, so a media request needs no mmproj: it goes straight to the
+    // model's own vision or audio tower.
+    let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
+    let worldseek = crate::app::arch_of(backend.source.as_ref()) == "gemma-embedding2";
+    for item in &items {
+        let EmbeddingItem::Media {
+            image,
+            audio,
+            video,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if bge_visual && (audio.is_some() || video.is_some()) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -657,7 +828,7 @@ async fn embeddings(
             )
                 .into_response();
         }
-        if eg2 && req.video.is_some() {
+        if eg2 && video.is_some() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -666,19 +837,9 @@ async fn embeddings(
             )
                 .into_response();
         }
-        let mmproj_path = backend.mmproj_path.clone();
-        if !bge_visual && !eg2 && mmproj_path.is_none() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "Multimodal embedding requires --mmproj on server startup".into(),
-                }),
-            )
-                .into_response();
-        }
-        let media_count = usize::from(req.audio.is_some())
-            + usize::from(req.image.is_some())
-            + usize::from(req.video.is_some());
+        let media_count = usize::from(audio.is_some())
+            + usize::from(image.is_some())
+            + usize::from(video.is_some());
         if media_count != 1 {
             return (
                 StatusCode::BAD_REQUEST,
@@ -688,140 +849,152 @@ async fn embeddings(
             )
                 .into_response();
         }
-        let media_b64 = req
-            .audio
-            .as_ref()
-            .or(req.image.as_ref())
-            .or(req.video.as_ref())
-            .cloned()
-            .unwrap();
-        let ext = if req.audio.is_some() {
-            "wav"
-        } else if req.image.is_some() {
-            "jpg"
-        } else {
-            "mp4"
-        };
-        let prompt = req.prompt.unwrap_or_default();
-        let source = backend.source.clone();
-        let n_threads = backend.n_threads;
-        let result = match compute_task(state.compute, move || {
-            let temp_path = std::env::temp_dir().join(format!(
-                "rmi-media-{}.{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-                ext
-            ));
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(media_b64.trim())
-                .map_err(|error| format!("Invalid base64 media payload: {error}"))?;
-            std::fs::write(&temp_path, &bytes)
-                .map_err(|error| format!("Failed to write media temp file: {error}"))?;
-            let image_path = if req.image.is_some() {
-                Some(temp_path.as_path())
-            } else {
-                None
-            };
-            let video_path = if req.video.is_some() {
-                Some(temp_path.as_path())
-            } else {
-                None
-            };
-            let audio_path = if req.audio.is_some() {
-                Some(temp_path.as_path())
-            } else {
-                None
-            };
-            let result = if eg2 {
-                crate::models::embeddinggemma2::compute_media_embedding(
-                    source.clone(),
-                    image_path,
-                    audio_path,
-                    &prompt,
-                    n_threads,
-                )
-            } else if bge_visual {
-                crate::models::bge_vl::compute_embedding(source.as_ref(), &prompt, image_path, 0)
-            } else {
-                crate::app::run_omni_embedding(
-                    source.as_ref(),
-                    mmproj_path
-                        .as_deref()
-                        .ok_or("Multimodal embedding requires --mmproj")?,
-                    image_path,
-                    video_path,
-                    audio_path,
-                    &prompt,
-                    0,
-                )
-            };
-            let _ = std::fs::remove_file(&temp_path);
-            let embedding = result?;
-            Ok::<_, String>(EmbeddingObject {
-                object: "embedding".to_string(),
-                embedding,
-                index: 0,
-            })
-        })
-        .await
-        {
-            Ok(Ok(object)) => vec![object],
-            Ok(Err(error)) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error }),
-                )
-                    .into_response();
-            }
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: format!("embedding worker failed: {error}"),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let total_tokens: usize = result.len();
-        let response = EmbeddingResponse {
-            object: "list".to_string(),
-            data: result,
-            model: state.model_name.clone(),
-            usage: EmbeddingUsage {
-                prompt_tokens: total_tokens,
-                total_tokens,
-            },
-        };
-        return (StatusCode::OK, Json(response)).into_response();
     }
-    let inputs: Result<Vec<String>, String> = match req.input {
-        Some(serde_json::Value::String(text)) => Ok(vec![text]),
-        Some(serde_json::Value::Array(items)) => items
-            .into_iter()
-            .map(|item| {
-                item.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| "embedding input must be string or array of strings".to_string())
-            })
-            .collect(),
-        Some(_) => Err("embedding input must be string or array of strings".into()),
-        None => Err("embedding input is required when audio/image/video are not set".into()),
-    };
-    let inputs = match inputs {
-        Ok(value) => value,
-        Err(error) => {
-            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
-        }
-    };
+    let mmproj_path = backend.mmproj_path.clone();
+    if !bge_visual
+        && !eg2
+        && mmproj_path.is_none()
+        && items
+            .iter()
+            .any(|item| matches!(item, EmbeddingItem::Media { .. }))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "Multimodal embedding requires --mmproj on server startup".into(),
+            }),
+        )
+            .into_response();
+    }
     let source = backend.source.clone();
-    let backend_n_threads = backend.n_threads;
+    let n_threads = backend.n_threads;
+    let gemma_tokenizer = backend.gemma_tokenizer.clone();
+    let mmproj_source = backend.mmproj_source.clone();
     let result = match compute_task(state.compute, move || {
-        let mut data = Vec::with_capacity(inputs.len());
-        for (index, prompt) in inputs.iter().enumerate() {
-            let embedding = compute_embedding(source.as_ref(), prompt, backend_n_threads)?;
+        let mut data = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let embedding = match item {
+                EmbeddingItem::Text(prompt) => match gemma_tokenizer.as_deref() {
+                    Some(tokenizer) => {
+                        crate::models::embeddinggemma2::compute_embedding_with_tokenizer(
+                            source.as_ref(),
+                            prompt,
+                            n_threads,
+                            tokenizer,
+                        )?
+                    }
+                    None => compute_embedding(source.as_ref(), prompt, n_threads)?,
+                },
+                EmbeddingItem::Media {
+                    prompt,
+                    image,
+                    audio,
+                    video,
+                } => {
+                    let media_b64 =
+                        audio.as_ref().or(image.as_ref()).or(video.as_ref()).ok_or(
+                            "multimodal embedding requires an image, audio or video input",
+                        )?;
+                    let ext = if audio.is_some() {
+                        "wav"
+                    } else if image.is_some() {
+                        "jpg"
+                    } else {
+                        "mp4"
+                    };
+                    let temp_path = std::env::temp_dir().join(format!(
+                        "rmi-media-{}-{}.{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0),
+                        index,
+                        ext
+                    ));
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(media_b64.trim())
+                        .map_err(|error| format!("Invalid base64 media payload: {error}"))?;
+                    std::fs::write(&temp_path, &bytes)
+                        .map_err(|error| format!("Failed to write media temp file: {error}"))?;
+                    let image_path = image.as_ref().map(|_| temp_path.as_path());
+                    let video_path = video.as_ref().map(|_| temp_path.as_path());
+                    let audio_path = audio.as_ref().map(|_| temp_path.as_path());
+                    let result = if eg2 {
+                        match gemma_tokenizer.as_deref() {
+                            Some(tokenizer) => {
+                                crate::models::embeddinggemma2::compute_media_embedding_with_tokenizer(
+                                    source.clone(),
+                                    image_path,
+                                    audio_path,
+                                    prompt,
+                                    n_threads,
+                                    tokenizer,
+                                )
+                            }
+                            None => crate::models::embeddinggemma2::compute_media_embedding(
+                                source.clone(),
+                                image_path,
+                                audio_path,
+                                prompt,
+                                n_threads,
+                            ),
+                        }
+                    } else if worldseek {
+                        if audio.is_some() || video.is_some() {
+                            Err(
+                                "WorldSeek-Embedding-Mini accepts an image, not video or audio"
+                                    .into(),
+                            )
+                        } else {
+                            let tokenizer = gemma_tokenizer.as_deref().ok_or(
+                                "WorldSeek image embedding requires a loaded tokenizer",
+                            )?;
+                            let mmproj = match mmproj_source.clone() {
+                                Some(mmproj) => mmproj,
+                                None => {
+                                    let mmproj = crate::format::ggufrs::open_model_source(
+                                        mmproj_path
+                                            .as_deref()
+                                            .ok_or("WorldSeek image embedding requires --mmproj")?,
+                                        crate::format::ggufrs::ComponentRole::Mmproj,
+                                    )
+                                    .map_err(|error| format!("Failed to load mmproj: {error}"))?;
+                                    std::sync::Arc::from(mmproj)
+                                }
+                            };
+                            crate::models::embeddinggemma2::compute_media_embedding_mmproj_with_tokenizer(
+                                source.clone(),
+                                mmproj,
+                                image_path,
+                                prompt,
+                                n_threads,
+                                tokenizer,
+                            )
+                        }
+                    } else if bge_visual {
+                        crate::models::bge_vl::compute_embedding(
+                            source.as_ref(),
+                            prompt,
+                            image_path,
+                            0,
+                        )
+                    } else {
+                        crate::app::run_omni_embedding(
+                            source.as_ref(),
+                            mmproj_path
+                                .as_deref()
+                                .ok_or("Multimodal embedding requires --mmproj")?,
+                            image_path,
+                            video_path,
+                            audio_path,
+                            prompt,
+                            0,
+                        )
+                    };
+                    let _ = std::fs::remove_file(&temp_path);
+                    result?
+                }
+            };
             data.push(EmbeddingObject {
                 object: "embedding".to_string(),
                 embedding,
@@ -1837,13 +2010,35 @@ fn build_backend(
     }
     if options.embedding {
         let source = open_or_exit(&options.model, ComponentRole::Llm);
-        if source
+        let arch = source
             .metadata("general.architecture")
-            .and_then(crate::MetaValue::to_string_val)
-            == Some("qwen4exp")
-        {
+            .and_then(crate::MetaValue::to_string_val);
+        if arch == Some("qwen4exp") {
             return Err("Qwen4 does not support --embedding".into());
         }
+        // EmbeddingGemma-2 (Google single-GGUF `gemma4-embedding` and the
+        // WorldSeek `gemma-embedding2` text + mmproj flavor) rebuild their BPE
+        // tokenizer from the GGUF metadata per request through
+        // `app::compute_embedding`. Build it once here instead, and open the
+        // WorldSeek mmproj once as well.
+        let gemma_tokenizer = match arch {
+            Some("gemma-embedding2") | Some("gemma4-embedding") => Some(Arc::new(
+                BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
+                    .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?,
+            )),
+            _ => None,
+        };
+        let mmproj_source: Option<Arc<dyn TensorSource>> = if arch == Some("gemma-embedding2") {
+            match &options.mmproj {
+                Some(path) => Some(Arc::from(
+                    crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
+                        .map_err(|error| format!("Failed to load mmproj: {error}"))?,
+                )),
+                None => None,
+            }
+        } else {
+            None
+        };
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
@@ -1853,6 +2048,8 @@ fn build_backend(
                     .map(|value| value.get())
                     .unwrap_or(4),
             ),
+            mmproj_source,
+            gemma_tokenizer,
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries
@@ -3791,5 +3988,106 @@ mod server_mode_tests {
             panic!("a missing model must not build a world-action backend");
         };
         assert!(error.contains("Motubrain"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod embedding_request_tests {
+    use super::{data_url_base64, parse_embedding_items, EmbeddingItem};
+
+    fn request(input: Option<serde_json::Value>) -> super::EmbeddingRequest {
+        super::EmbeddingRequest {
+            model: None,
+            input,
+            encoding_format: None,
+            audio: None,
+            image: None,
+            video: None,
+            prompt: None,
+        }
+    }
+
+    #[test]
+    fn content_list_text_and_image_blocks_become_items() {
+        let items = parse_embedding_items(&request(Some(serde_json::json!([
+            "plain text item",
+            {
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                    {"type": "text", "text": "cat"}
+                ]
+            }
+        ]))))
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        match (&items[0], &items[1]) {
+            (EmbeddingItem::Text(text), EmbeddingItem::Media { prompt, image, .. }) => {
+                assert_eq!(text, "plain text item");
+                assert_eq!(prompt, "cat");
+                assert_eq!(image.as_deref(), Some("aGVsbG8="));
+            }
+            other => panic!("unexpected items: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn content_list_audio_and_video_blocks_are_folded() {
+        let items = parse_embedding_items(&request(Some(serde_json::json!([
+            {
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "c2FtcGxl"}},
+                    {"type": "text", "text": "caption"}
+                ]
+            },
+            {
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,dmlkZW8="}}
+                ]
+            }
+        ]))))
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        match (&items[0], &items[1]) {
+            (EmbeddingItem::Media { prompt, audio, .. }, EmbeddingItem::Media { video, .. }) => {
+                assert_eq!(prompt, "caption");
+                assert_eq!(audio.as_deref(), Some("c2FtcGxl"));
+                assert_eq!(video.as_deref(), Some("dmlkZW8="));
+            }
+            other => panic!("unexpected items: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn content_list_rejects_non_media_blocks() {
+        let error = parse_embedding_items(&request(Some(serde_json::json!([
+            {"content": [{"type": "audio_url", "audio_url": {"url": "x"}}]}
+        ]))))
+        .unwrap_err();
+        assert!(error.contains("unsupported content block type"), "{error}");
+    }
+
+    #[test]
+    fn data_url_base64_accepts_the_two_source_shapes() {
+        assert_eq!(
+            data_url_base64("data:image/png;base64,aGVsbG8=").unwrap(),
+            "aGVsbG8="
+        );
+        assert_eq!(data_url_base64("c2FtcGxl").unwrap(), "c2FtcGxl");
+        assert!(data_url_base64("https://example.com/a.png").is_err());
+        assert!(data_url_base64("data:image/png,abc").is_err());
+    }
+
+    #[test]
+    fn top_level_media_fields_win_over_input() {
+        let mut reference = request(Some(serde_json::json!(["ignored text"])));
+        reference.image = Some("dG9wLWxldmVs".to_string());
+        let items = parse_embedding_items(&reference).unwrap();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EmbeddingItem::Media { image, .. } => {
+                assert_eq!(image.as_deref(), Some("dG9wLWxldmVs"));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
     }
 }

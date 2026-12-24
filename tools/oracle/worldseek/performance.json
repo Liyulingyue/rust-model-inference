@@ -1,0 +1,68 @@
+{
+  "host": "Apple M4 macOS (10-core, 16GB)",
+  "date": "2026-12-23",
+  "model": "WorldSeek-Embedding-Mini-mixed34.gguf + mmproj",
+  "notes": "Steady-state /v1/embeddings request latency (warmup + 5 samples, median), HTTP included, model loaded once, release-fast. Rust server uses 8 threads; native llama.cpp master a1798caa4 uses 4 threads (P-cores; 8-thread runs on this host are unstable under P/E scheduling). Vulkan is forced --compute vulkan on Apple M4 + MoltenVK; large quantized batches and large-batch vision attention fall back to CPU. Not comparable to the earlier wall-clock numbers that included model load.",
+  "measurements": [
+    {
+      "backend": "rust-cpu",
+      "case": "text-only (single prompt, L2 embedding)",
+      "seconds": 0.0329
+    },
+    {
+      "backend": "rust-cpu",
+      "case": "image-only (768x512, gemma4v tower, 176 soft tokens)",
+      "seconds": 2.6528
+    },
+    {
+      "backend": "rust-cpu",
+      "case": "image + text (full multimodal embedding)",
+      "seconds": 2.7268
+    },
+    {
+      "backend": "rust-vulkan",
+      "case": "text-only (single prompt, L2 embedding)",
+      "seconds": 0.2580
+    },
+    {
+      "backend": "rust-vulkan",
+      "case": "image-only (768x512, gemma4v tower, 176 soft tokens)",
+      "seconds": 2.8071
+    },
+    {
+      "backend": "rust-vulkan",
+      "case": "image + text (full multimodal embedding)",
+      "seconds": 2.8638
+    },
+    {
+      "backend": "llama.cpp-cpu (master a1798caa4, 4 threads, -ngl 0)",
+      "case": "text-only (single prompt, L2 embedding)",
+      "seconds": 0.0283
+    },
+    {
+      "backend": "llama.cpp-cpu (master a1798caa4, 4 threads, -ngl 0)",
+      "case": "image-only (768x512, gemma4v tower, 176 soft tokens)",
+      "seconds": 0.5187
+    },
+    {
+      "backend": "llama.cpp-cpu (master a1798caa4, 4 threads, -ngl 0)",
+      "case": "image + text (full multimodal embedding)",
+      "seconds": 0.5192
+    },
+    {
+      "backend": "llama.cpp-metal (master a1798caa4, 4 threads, -ngl 99)",
+      "case": "text-only (single prompt, L2 embedding)",
+      "seconds": 0.0108
+    },
+    {
+      "backend": "llama.cpp-metal (master a1798caa4, 4 threads, -ngl 99)",
+      "case": "image-only (768x512, gemma4v tower, 176 soft tokens)",
+      "seconds": 0.4114
+    },
+    {
+      "backend": "llama.cpp-metal (master a1798caa4, 4 threads, -ngl 99)",
+      "case": "image + text (full multimodal embedding)",
+      "seconds": 0.4054
+    }
+  ]
+}
