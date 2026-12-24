@@ -7,12 +7,9 @@ use crate::app::cli::{resolve_thread_count, CliOptions};
 use crate::app::open_or_exit;
 use crate::core::tensor::{MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
-use crate::core::tokenizer::BPETokenizer;
 use crate::format::ggufrs::ComponentRole;
-use crate::models::funasr::encoder::FunAsrEncoder;
-use crate::models::funasr::model::{format_srt_entry, transcribe_segment};
+use crate::models::funasr::model::{decode_wav, format_srt_entry, FunAsrRuntime};
 use crate::models::funasr::vad::FsmnVad;
-use crate::models::qwen3::Qwen3Model;
 use crate::ops::audio::frontend::decode_pcm16_wav_any;
 
 const SAMPLE_RATE: usize = 16_000;
@@ -21,15 +18,24 @@ const SAMPLE_RATE: usize = 16_000;
 pub fn run_funasr_cli(options: &CliOptions, prefill_batch_size: usize) -> Result<(), String> {
     let started = Instant::now();
 
-    let enc_path = options
-        .mmproj
-        .as_deref()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("Fun-ASR-Nano requires --mmproj (encoder GGUF)")?;
-
-    // Load encoder
-    let enc_source: Arc<dyn TensorSource> =
-        Arc::from(open_or_exit(enc_path, ComponentRole::Mmproj));
+    crate::models::funasr::model::transcription_prompt(options.language.as_deref())?;
+    let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let (enc_source, llm_source) = if crate::models::funasr::is_bundled_funasr(source.as_ref()) {
+        if options.mmproj.is_some() {
+            return Err("Bundled Fun-ASR-Nano already contains its encoder; omit --mmproj".into());
+        }
+        crate::models::funasr::bundled_sources(source)?
+    } else {
+        let enc_path = options
+            .mmproj
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or("Fun-ASR-Nano requires --mmproj (encoder GGUF)")?;
+        (
+            Arc::from(open_or_exit(enc_path, ComponentRole::Mmproj)),
+            source,
+        )
+    };
     if !crate::models::funasr::is_funasr_encoder(enc_source.as_ref()) {
         return Err(format!(
             "Expected encoder architecture {:?}, got {:?}",
@@ -47,42 +53,12 @@ pub fn run_funasr_cli(options: &CliOptions, prefill_batch_size: usize) -> Result
         options.threads,
         available,
     )));
-    let encoder = FunAsrEncoder::new(Arc::clone(&enc_source), Arc::clone(&pool))?;
+    let runtime = FunAsrRuntime::new(enc_source, llm_source, Arc::clone(&pool))?;
+    let config = runtime.config();
     eprintln!(
         "Fun-ASR-Nano encoder: {}+{} layers, d_model={}, adp_llm_dim={}",
-        encoder.config.num_blocks,
-        encoder.config.tp_blocks,
-        encoder.config.output_size,
-        encoder.config.adp_llm_dim,
+        config.num_blocks, config.tp_blocks, config.output_size, config.adp_llm_dim,
     );
-
-    // Load LLM (Qwen3-0.6B)
-    let llm_source: Arc<dyn TensorSource> =
-        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
-    let arch = llm_source
-        .metadata("general.architecture")
-        .and_then(MetaValue::to_string_val)
-        .unwrap_or_default();
-    if arch != "qwen3" {
-        return Err(format!(
-            "Fun-ASR-Nano LLM must be architecture \"qwen3\", got {arch:?}"
-        ));
-    }
-    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
-        llm_source.metadata(key).cloned()
-    })?);
-    let decoder = Arc::new(Qwen3Model::from_source(
-        llm_source,
-        tokenizer,
-        Arc::clone(&pool),
-    )?);
-    let n_embd = decoder.config().n_embd;
-    if n_embd != encoder.config.adp_llm_dim as usize {
-        return Err(format!(
-            "LLM embedding dim {n_embd} != encoder adp_llm_dim {}",
-            encoder.config.adp_llm_dim
-        ));
-    }
     let load_done = started.elapsed();
     eprintln!("Models loaded in {:.3}s", load_done.as_secs_f64());
 
@@ -90,30 +66,7 @@ pub fn run_funasr_cli(options: &CliOptions, prefill_batch_size: usize) -> Result
     let audio_path = options.audio.as_ref().expect("validated audio option");
     let wav_bytes = std::fs::read(audio_path)
         .map_err(|e| format!("Failed to read {}: {e}", audio_path.display()))?;
-    let decoded =
-        decode_pcm16_wav_any(&wav_bytes).map_err(|e| format!("WAV decode error: {e:?}"))?;
-    let samples: Vec<f32> = if decoded.channels == 1 {
-        decoded.samples
-    } else {
-        decoded
-            .samples
-            .chunks(decoded.channels as usize)
-            .map(|chunk| chunk.iter().sum::<f32>() / chunk.len() as f32)
-            .collect()
-    };
-    let samples = if decoded.sample_rate as usize == SAMPLE_RATE {
-        samples
-    } else {
-        eprintln!(
-            "Warning: audio sample rate {} != {SAMPLE_RATE}, resampling (basic linear)",
-            decoded.sample_rate
-        );
-        crate::models::funasr::model::linear_resample(
-            &samples,
-            decoded.sample_rate as usize,
-            SAMPLE_RATE,
-        )
-    };
+    let samples = decode_wav(&wav_bytes, None)?;
     eprintln!(
         "Audio: {} samples ({:.1}s)",
         samples.len(),
@@ -178,11 +131,9 @@ pub fn run_funasr_cli(options: &CliOptions, prefill_batch_size: usize) -> Result
             );
         }
 
-        let text = transcribe_segment(
-            &encoder,
-            &decoder,
+        let text = runtime.transcribe(
             seg,
-            n_embd,
+            options.language.as_deref(),
             max_tokens,
             prefill_batch_size,
             rep_penalty,

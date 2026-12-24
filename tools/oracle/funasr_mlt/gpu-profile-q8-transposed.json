@@ -1,0 +1,422 @@
+{
+  "variant": "q8-transposed",
+  "runs": [
+    {
+      "format": "Q8_0",
+      "repeat": 0,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "log": "models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798074447674870000/Q8_0-0.log",
+      "setup_ms": {
+        "encoder": 516.382,
+        "decoder": 978.432
+      },
+      "wall_ms": {
+        "encoder": 740.0,
+        "generate": 1775.0,
+        "total": 2638.0
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.412299999999998,
+          "encoder.matmul": 184.77530000000007,
+          "encoder.bias_relu": 2.3060000000000014,
+          "encoder.split_qkv": 0.4057000000000001,
+          "encoder.fsmn": 0.5210999999999999,
+          "encoder.attention": 17.542399999999997,
+          "encoder.residual": 0.9708,
+          "end": 0.0269
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.015300000000000001,
+          "decoder.input": 0.0117,
+          "decoder.rms_norm": 2.2605000000000004,
+          "decoder.qkv": 79.32390000000001,
+          "decoder.qk_rope": 3.9588999999999994,
+          "decoder.kv_write": 0.36089999999999994,
+          "decoder.attention": 24.796000000000003,
+          "decoder.attn_out": 70.03249999999998,
+          "decoder.residual": 0.5978000000000001,
+          "decoder.gate_up": 77.0708,
+          "decoder.silu": 0.5921000000000001,
+          "decoder.ffn_down": 104.25579999999998,
+          "end": 0.0056,
+          "decoder.lm_head": 0.6377999999999999
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.0966,
+          "decoder.input": 0.1859,
+          "decoder.rms_norm": 26.04339999999995,
+          "decoder.qkv": 38.74909999999994,
+          "decoder.qk_rope": 22.52520000000002,
+          "decoder.kv_write": 4.339399999999999,
+          "decoder.attention": 106.63859999999991,
+          "decoder.attn_out": 24.67019999999998,
+          "decoder.residual": 9.698499999999981,
+          "decoder.gate_up": 36.970499999999966,
+          "decoder.silu": 6.609599999999989,
+          "decoder.ffn_down": 28.924599999999973,
+          "decoder.lm_head": 12.8117,
+          "end": 0.06849999999999998
+        }
+      },
+      "device_total_ms": {
+        "encoder": 208.96050000000008,
+        "prefill": 363.9196,
+        "token": 318.3317999999997
+      },
+      "counts": {
+        "encoder": {
+          "submissions": 9,
+          "begin": 9,
+          "encoder.layer_norm": 146,
+          "encoder.matmul": 294,
+          "encoder.bias_relu": 294,
+          "encoder.split_qkv": 70,
+          "encoder.fsmn": 70,
+          "encoder.attention": 72,
+          "encoder.residual": 144,
+          "end": 9
+        },
+        "prefill": {
+          "submissions": 2,
+          "begin": 2,
+          "decoder.prefill": 2,
+          "decoder.input": 2,
+          "decoder.rms_norm": 114,
+          "decoder.qkv": 56,
+          "decoder.qk_rope": 56,
+          "decoder.kv_write": 56,
+          "decoder.attention": 56,
+          "decoder.attn_out": 56,
+          "decoder.residual": 112,
+          "decoder.gate_up": 56,
+          "decoder.silu": 56,
+          "decoder.ffn_down": 56,
+          "end": 2,
+          "decoder.lm_head": 1
+        },
+        "token": {
+          "submissions": 20,
+          "begin": 20,
+          "decoder.token": 20,
+          "decoder.input": 20,
+          "decoder.rms_norm": 1140,
+          "decoder.qkv": 560,
+          "decoder.qk_rope": 560,
+          "decoder.kv_write": 560,
+          "decoder.attention": 560,
+          "decoder.attn_out": 560,
+          "decoder.residual": 1120,
+          "decoder.gate_up": 560,
+          "decoder.silu": 560,
+          "decoder.ffn_down": 560,
+          "decoder.lm_head": 20,
+          "end": 20
+        }
+      }
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 1,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "log": "models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798074447674870000/Q8_0-1.log",
+      "setup_ms": {
+        "encoder": 189.102,
+        "decoder": 117.693
+      },
+      "wall_ms": {
+        "encoder": 402.0,
+        "generate": 897.0,
+        "total": 1365.0
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.350099999999999,
+          "encoder.matmul": 173.69570000000007,
+          "encoder.bias_relu": 2.354900000000001,
+          "encoder.split_qkv": 0.4075,
+          "encoder.fsmn": 1.3719999999999994,
+          "encoder.attention": 16.623800000000006,
+          "encoder.residual": 0.9898999999999997,
+          "end": 0.0262
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.1785,
+          "decoder.input": 0.0095,
+          "decoder.rms_norm": 2.2531999999999996,
+          "decoder.qkv": 74.50280000000001,
+          "decoder.qk_rope": 3.6918,
+          "decoder.kv_write": 0.44839999999999997,
+          "decoder.attention": 23.5988,
+          "decoder.attn_out": 68.76289999999999,
+          "decoder.residual": 0.6629000000000002,
+          "decoder.gate_up": 75.65469999999998,
+          "decoder.silu": 0.5773999999999999,
+          "decoder.ffn_down": 103.14679999999998,
+          "end": 0.0059,
+          "decoder.lm_head": 0.6573
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.1211,
+          "decoder.input": 0.2973,
+          "decoder.rms_norm": 24.098699999999976,
+          "decoder.qkv": 38.67479999999998,
+          "decoder.qk_rope": 21.486199999999997,
+          "decoder.kv_write": 5.642099999999992,
+          "decoder.attention": 110.72210000000003,
+          "decoder.attn_out": 26.556699999999967,
+          "decoder.residual": 9.709499999999977,
+          "decoder.gate_up": 36.91549999999998,
+          "decoder.silu": 4.8088999999999915,
+          "decoder.ffn_down": 28.702100000000016,
+          "decoder.lm_head": 12.916499999999997,
+          "end": 0.08079999999999998
+        }
+      },
+      "device_total_ms": {
+        "encoder": 197.82010000000008,
+        "prefill": 354.1509,
+        "token": 320.7322999999999
+      },
+      "counts": {
+        "encoder": {
+          "submissions": 9,
+          "begin": 9,
+          "encoder.layer_norm": 146,
+          "encoder.matmul": 294,
+          "encoder.bias_relu": 294,
+          "encoder.split_qkv": 70,
+          "encoder.fsmn": 70,
+          "encoder.attention": 72,
+          "encoder.residual": 144,
+          "end": 9
+        },
+        "prefill": {
+          "submissions": 2,
+          "begin": 2,
+          "decoder.prefill": 2,
+          "decoder.input": 2,
+          "decoder.rms_norm": 114,
+          "decoder.qkv": 56,
+          "decoder.qk_rope": 56,
+          "decoder.kv_write": 56,
+          "decoder.attention": 56,
+          "decoder.attn_out": 56,
+          "decoder.residual": 112,
+          "decoder.gate_up": 56,
+          "decoder.silu": 56,
+          "decoder.ffn_down": 56,
+          "end": 2,
+          "decoder.lm_head": 1
+        },
+        "token": {
+          "submissions": 20,
+          "begin": 20,
+          "decoder.token": 20,
+          "decoder.input": 20,
+          "decoder.rms_norm": 1140,
+          "decoder.qkv": 560,
+          "decoder.qk_rope": 560,
+          "decoder.kv_write": 560,
+          "decoder.attention": 560,
+          "decoder.attn_out": 560,
+          "decoder.residual": 1120,
+          "decoder.gate_up": 560,
+          "decoder.silu": 560,
+          "decoder.ffn_down": 560,
+          "decoder.lm_head": 20,
+          "end": 20
+        }
+      }
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 2,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "log": "models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798074447674870000/Q8_0-2.log",
+      "setup_ms": {
+        "encoder": 177.175,
+        "decoder": 114.348
+      },
+      "wall_ms": {
+        "encoder": 389.0,
+        "generate": 900.0,
+        "total": 1354.0
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.416199999999999,
+          "encoder.matmul": 173.86010000000005,
+          "encoder.bias_relu": 2.2407000000000017,
+          "encoder.split_qkv": 0.4097000000000001,
+          "encoder.fsmn": 0.5017999999999998,
+          "encoder.attention": 16.672799999999995,
+          "encoder.residual": 0.9272000000000001,
+          "end": 0.0277
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.008199999999999999,
+          "decoder.input": 0.0076,
+          "decoder.rms_norm": 2.165999999999999,
+          "decoder.qkv": 73.71320000000001,
+          "decoder.qk_rope": 3.6991000000000014,
+          "decoder.kv_write": 0.3444,
+          "decoder.attention": 23.685599999999997,
+          "decoder.attn_out": 68.72880000000002,
+          "decoder.residual": 0.5819,
+          "decoder.gate_up": 76.86789999999999,
+          "decoder.silu": 0.5867999999999999,
+          "decoder.ffn_down": 103.18350000000001,
+          "end": 0.0057,
+          "decoder.lm_head": 0.6365
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.30490000000000006,
+          "decoder.input": 0.0842,
+          "decoder.rms_norm": 26.472499999999965,
+          "decoder.qkv": 38.48949999999998,
+          "decoder.qk_rope": 20.390299999999996,
+          "decoder.kv_write": 6.339900000000003,
+          "decoder.attention": 109.48929999999997,
+          "decoder.attn_out": 24.63419999999997,
+          "decoder.residual": 12.585799999999981,
+          "decoder.gate_up": 37.13199999999999,
+          "decoder.silu": 6.5227999999999895,
+          "decoder.ffn_down": 32.09230000000002,
+          "decoder.lm_head": 12.777899999999999,
+          "end": 0.05939999999999998
+        }
+      },
+      "device_total_ms": {
+        "encoder": 197.05620000000005,
+        "prefill": 354.21520000000004,
+        "token": 327.3749999999999
+      },
+      "counts": {
+        "encoder": {
+          "submissions": 9,
+          "begin": 9,
+          "encoder.layer_norm": 146,
+          "encoder.matmul": 294,
+          "encoder.bias_relu": 294,
+          "encoder.split_qkv": 70,
+          "encoder.fsmn": 70,
+          "encoder.attention": 72,
+          "encoder.residual": 144,
+          "end": 9
+        },
+        "prefill": {
+          "submissions": 2,
+          "begin": 2,
+          "decoder.prefill": 2,
+          "decoder.input": 2,
+          "decoder.rms_norm": 114,
+          "decoder.qkv": 56,
+          "decoder.qk_rope": 56,
+          "decoder.kv_write": 56,
+          "decoder.attention": 56,
+          "decoder.attn_out": 56,
+          "decoder.residual": 112,
+          "decoder.gate_up": 56,
+          "decoder.silu": 56,
+          "decoder.ffn_down": 56,
+          "end": 2,
+          "decoder.lm_head": 1
+        },
+        "token": {
+          "submissions": 20,
+          "begin": 20,
+          "decoder.token": 20,
+          "decoder.input": 20,
+          "decoder.rms_norm": 1140,
+          "decoder.qkv": 560,
+          "decoder.qk_rope": 560,
+          "decoder.kv_write": 560,
+          "decoder.attention": 560,
+          "decoder.attn_out": 560,
+          "decoder.residual": 1120,
+          "decoder.gate_up": 560,
+          "decoder.silu": 560,
+          "decoder.ffn_down": 560,
+          "decoder.lm_head": 20,
+          "end": 20
+        }
+      }
+    }
+  ],
+  "summary": {
+    "Q8_0": {
+      "device_total_ms": {
+        "encoder": 197.82010000000008,
+        "prefill": 354.21520000000004,
+        "token": 320.7322999999999
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.412299999999998,
+          "encoder.matmul": 173.86010000000005,
+          "encoder.bias_relu": 2.3060000000000014,
+          "encoder.split_qkv": 0.4075,
+          "encoder.fsmn": 0.5210999999999999,
+          "encoder.attention": 16.672799999999995,
+          "encoder.residual": 0.9708,
+          "end": 0.0269
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.015300000000000001,
+          "decoder.input": 0.0095,
+          "decoder.rms_norm": 2.2531999999999996,
+          "decoder.qkv": 74.50280000000001,
+          "decoder.qk_rope": 3.6991000000000014,
+          "decoder.kv_write": 0.36089999999999994,
+          "decoder.attention": 23.685599999999997,
+          "decoder.attn_out": 68.76289999999999,
+          "decoder.residual": 0.5978000000000001,
+          "decoder.gate_up": 76.86789999999999,
+          "decoder.silu": 0.5867999999999999,
+          "decoder.ffn_down": 103.18350000000001,
+          "end": 0.0057,
+          "decoder.lm_head": 0.6377999999999999
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.1211,
+          "decoder.input": 0.1859,
+          "decoder.rms_norm": 26.04339999999995,
+          "decoder.qkv": 38.67479999999998,
+          "decoder.qk_rope": 21.486199999999997,
+          "decoder.kv_write": 5.642099999999992,
+          "decoder.attention": 109.48929999999997,
+          "decoder.attn_out": 24.67019999999998,
+          "decoder.residual": 9.709499999999977,
+          "decoder.gate_up": 36.970499999999966,
+          "decoder.silu": 6.5227999999999895,
+          "decoder.ffn_down": 28.924599999999973,
+          "decoder.lm_head": 12.8117,
+          "end": 0.06849999999999998
+        }
+      },
+      "setup_ms": {
+        "encoder": 189.102,
+        "decoder": 117.693
+      },
+      "wall_ms": {
+        "encoder": 402.0,
+        "generate": 900.0,
+        "total": 1365.0
+      },
+      "total_device_ms": 878.6464
+    }
+  }
+}

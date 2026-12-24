@@ -1,0 +1,40 @@
+diff --git a/src/arch/funasr_nano/model.cpp b/src/arch/funasr_nano/model.cpp
+--- a/src/arch/funasr_nano/model.cpp
++++ b/src/arch/funasr_nano/model.cpp
+@@ -694,6 +694,11 @@
+     const int fake_token_len = compute_fake_token_len(T_lfr, hp.adaptor_use_low_frame_rate);
+ 
+     const char * lang    = (params != nullptr) ? params->language : nullptr;
++    if (lang != nullptr && std::strcmp(lang, "ko") == 0) {
++        lang = "韩文";
++    } else if (lang != nullptr && std::strcmp(lang, "en") == 0) {
++        lang = "英文";
++    }
+     const bool   use_itn = resolve_use_itn(*cm, params);
+ 
+     // Hotword list, fitted to the room the context window leaves after the
+@@ -715,6 +720,11 @@
+     }
+ 
+     const int T_prompt   = static_cast<int>(prompt_ids.size());
++    std::fprintf(stderr, "oracle_prompt_ids:");
++    for (int32_t token : prompt_ids) {
++        std::fprintf(stderr, " %d", token);
++    }
++    std::fprintf(stderr, "\n");
+     const int T_audio    = fake_token_len;
+     const int prefix_len = fbank_beg;
+     const int suffix_len = T_prompt - prefix_len - T_audio;
+@@ -986,6 +996,12 @@
+         generated_ids.pop_back();
+     }
+ 
++    std::fprintf(stderr, "oracle_generated_ids:");
++    for (int32_t token : generated_ids) {
++        std::fprintf(stderr, " %d", token);
++    }
++    std::fprintf(stderr, "\n");
++
+     std::string transcript = cm->tok.decode(generated_ids.data(), static_cast<int>(generated_ids.size()));
+ 
+     cc->t_decode_us = ggml_time_us() - t_dec_start;

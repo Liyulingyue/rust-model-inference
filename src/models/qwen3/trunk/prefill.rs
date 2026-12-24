@@ -10,7 +10,7 @@ use super::util::{
     validate_token_ids,
 };
 use super::weights::Qwen3Model;
-use crate::core::prefill::{checked_prefill_batch_size, prefill_chunks};
+use crate::core::prefill::{checked_prefill_batch_size, prefill_chunks_with_balance};
 use crate::core::scratchpad::{KvCache, KvLifecycle};
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::rope::rope_neox_inplace;
@@ -64,8 +64,8 @@ const MODEL_CONTRACT_DECODE_STEPS: usize = 16;
 /// The Vulkan arena is sized for the prefill chunk's row count and is
 /// mirrored by a staging buffer of the same size, so a bigger batch means a
 /// bigger device allocation on top of the uploaded weights. On a shared
-/// memory budget that is enough to lose the device, so the GPU path keeps
-/// the default 64-row chunks no matter how large the batch is.
+/// memory budget that is enough to lose the device, so the GPU caps prefill
+/// chunks at 64 rows.
 #[cfg(feature = "vulkan")]
 const VULKAN_MAX_PREFILL_ROWS: usize = 64;
 
@@ -228,12 +228,16 @@ impl Qwen3Session<'_> {
         let trace_resident_logits = trace_each_token
             && std::env::var("RMI_PARITY_FILTER")
                 .is_ok_and(|filter| filter.split(',').any(|name| name == RESIDENT_LOGITS_TRACE));
-        let chunk_size = batch_size;
+        #[cfg(not(feature = "vulkan"))]
+        let (chunk_size, balance) = (batch_size, false);
         #[cfg(feature = "vulkan")]
-        let chunk_size = if self.gpu.is_some() {
-            chunk_size.min(VULKAN_MAX_PREFILL_ROWS)
+        let (chunk_size, balance) = if self.gpu.is_some() {
+            let cap = batch_size.min(VULKAN_MAX_PREFILL_ROWS);
+            // Balancing a 64-row limit keeps every chunk of a split prompt
+            // at 32+ rows. Smaller requested batches keep their grouping.
+            (cap, cap == VULKAN_MAX_PREFILL_ROWS)
         } else {
-            chunk_size
+            (batch_size, false)
         };
         let max_rows = chunk_size.min(self.capacity);
         let weight_only = self.model.uses_weight_only_projections();
@@ -263,7 +267,7 @@ impl Qwen3Session<'_> {
             && self.kv_state.seq_len == 0
             && need_logits;
         let started = Instant::now();
-        for range in prefill_chunks(input.token_ids.len(), chunk_size) {
+        for range in prefill_chunks_with_balance(input.token_ids.len(), chunk_size, balance) {
             let base = self.kv_state.seq_len;
             let project_last_logits = need_logits && range.end == input.token_ids.len();
             #[cfg(feature = "vulkan")]

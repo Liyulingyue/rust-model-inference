@@ -1,0 +1,450 @@
+{
+  "runs": [
+    {
+      "format": "Q8_0",
+      "repeat": 0,
+      "policy": "cpu",
+      "seconds": 0.6817577080073534,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.109,
+      "generate": 0.374,
+      "total": 0.544
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 0,
+      "policy": "vulkan",
+      "seconds": 1.5466306250018533,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.397,
+      "generate": 0.904,
+      "total": 1.361
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 1,
+      "policy": "vulkan",
+      "seconds": 1.4980368329997873,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.384,
+      "generate": 0.869,
+      "total": 1.311
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 1,
+      "policy": "cpu",
+      "seconds": 0.6468431249959394,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.115,
+      "generate": 0.335,
+      "total": 0.51
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 2,
+      "policy": "cpu",
+      "seconds": 0.6313524169963785,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.104,
+      "generate": 0.327,
+      "total": 0.491
+    },
+    {
+      "format": "Q8_0",
+      "repeat": 2,
+      "policy": "vulkan",
+      "seconds": 1.5003794170042966,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.382,
+      "generate": 0.88,
+      "total": 1.322
+    },
+    {
+      "format": "Q4_K_M",
+      "repeat": 0,
+      "policy": "cpu",
+      "seconds": 0.679599999988568,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.109,
+      "generate": 0.372,
+      "total": 0.541
+    },
+    {
+      "format": "Q4_K_M",
+      "repeat": 0,
+      "policy": "vulkan",
+      "seconds": 1.2454448750067968,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.296,
+      "generate": 0.703,
+      "total": 1.06
+    },
+    {
+      "format": "Q4_K_M",
+      "repeat": 1,
+      "policy": "vulkan",
+      "seconds": 1.228864666991285,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.279,
+      "generate": 0.712,
+      "total": 1.054
+    },
+    {
+      "format": "Q4_K_M",
+      "repeat": 1,
+      "policy": "cpu",
+      "seconds": 0.6643785839987686,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.106,
+      "generate": 0.359,
+      "total": 0.526
+    },
+    {
+      "format": "Q4_K_M",
+      "repeat": 2,
+      "policy": "cpu",
+      "seconds": 0.6882209999894258,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.106,
+      "generate": 0.383,
+      "total": 0.549
+    },
+    {
+      "format": "Q4_K_M",
+      "repeat": 2,
+      "policy": "vulkan",
+      "seconds": 1.2768264999904204,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.297,
+      "generate": 0.733,
+      "total": 1.093
+    },
+    {
+      "format": "Q5_K_M",
+      "repeat": 0,
+      "policy": "cpu",
+      "seconds": 0.8013778750027996,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.142,
+      "generate": 0.45,
+      "total": 0.652
+    },
+    {
+      "format": "Q5_K_M",
+      "repeat": 0,
+      "policy": "vulkan",
+      "seconds": 1.1080844579992117,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.25,
+      "generate": 0.626,
+      "total": 0.936
+    },
+    {
+      "format": "Q5_K_M",
+      "repeat": 1,
+      "policy": "vulkan",
+      "seconds": 1.119999624992488,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.251,
+      "generate": 0.627,
+      "total": 0.938
+    },
+    {
+      "format": "Q5_K_M",
+      "repeat": 1,
+      "policy": "cpu",
+      "seconds": 0.7915608330076793,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.142,
+      "generate": 0.45,
+      "total": 0.653
+    },
+    {
+      "format": "Q5_K_M",
+      "repeat": 2,
+      "policy": "cpu",
+      "seconds": 0.7902563329989789,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.143,
+      "generate": 0.452,
+      "total": 0.654
+    },
+    {
+      "format": "Q5_K_M",
+      "repeat": 2,
+      "policy": "vulkan",
+      "seconds": 1.124754042000859,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.248,
+      "generate": 0.633,
+      "total": 0.942
+    },
+    {
+      "format": "Q6_K",
+      "repeat": 0,
+      "policy": "cpu",
+      "seconds": 0.8086046249954961,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.148,
+      "generate": 0.465,
+      "total": 0.672
+    },
+    {
+      "format": "Q6_K",
+      "repeat": 0,
+      "policy": "vulkan",
+      "seconds": 1.0933042499964358,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.244,
+      "generate": 0.613,
+      "total": 0.917
+    },
+    {
+      "format": "Q6_K",
+      "repeat": 1,
+      "policy": "vulkan",
+      "seconds": 1.1044342500099447,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.245,
+      "generate": 0.621,
+      "total": 0.926
+    },
+    {
+      "format": "Q6_K",
+      "repeat": 1,
+      "policy": "cpu",
+      "seconds": 0.8172254999954021,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.144,
+      "generate": 0.473,
+      "total": 0.679
+    },
+    {
+      "format": "Q6_K",
+      "repeat": 2,
+      "policy": "cpu",
+      "seconds": 0.8005931249936111,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.142,
+      "generate": 0.467,
+      "total": 0.668
+    },
+    {
+      "format": "Q6_K",
+      "repeat": 2,
+      "policy": "vulkan",
+      "seconds": 1.1015705829922808,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.243,
+      "generate": 0.616,
+      "total": 0.921
+    },
+    {
+      "format": "F16",
+      "repeat": 0,
+      "policy": "cpu",
+      "seconds": 1.3492223750072299,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.371,
+      "generate": 0.775,
+      "total": 1.205
+    },
+    {
+      "format": "F16",
+      "repeat": 0,
+      "policy": "vulkan",
+      "seconds": 2.0427377079904545,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.557,
+      "generate": 1.23,
+      "total": 1.847
+    },
+    {
+      "format": "F16",
+      "repeat": 1,
+      "policy": "vulkan",
+      "seconds": 2.034298458005651,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.564,
+      "generate": 1.215,
+      "total": 1.845
+    },
+    {
+      "format": "F16",
+      "repeat": 1,
+      "policy": "cpu",
+      "seconds": 1.3265728340047644,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.391,
+      "generate": 0.739,
+      "total": 1.189
+    },
+    {
+      "format": "F16",
+      "repeat": 2,
+      "policy": "cpu",
+      "seconds": 1.3049575000040932,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.36,
+      "generate": 0.75,
+      "total": 1.167
+    },
+    {
+      "format": "F16",
+      "repeat": 2,
+      "policy": "vulkan",
+      "seconds": 2.0562952920008684,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.562,
+      "generate": 1.231,
+      "total": 1.854
+    },
+    {
+      "format": "BF16",
+      "repeat": 0,
+      "policy": "cpu",
+      "seconds": 1.7258846250042552,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.596,
+      "generate": 0.926,
+      "total": 1.584
+    },
+    {
+      "format": "BF16",
+      "repeat": 0,
+      "policy": "vulkan",
+      "seconds": 1.4719807079964085,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.357,
+      "generate": 0.866,
+      "total": 1.281
+    },
+    {
+      "format": "BF16",
+      "repeat": 1,
+      "policy": "vulkan",
+      "seconds": 1.4729595839889953,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.349,
+      "generate": 0.87,
+      "total": 1.279
+    },
+    {
+      "format": "BF16",
+      "repeat": 1,
+      "policy": "cpu",
+      "seconds": 1.7631612909899559,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.594,
+      "generate": 0.969,
+      "total": 1.622
+    },
+    {
+      "format": "BF16",
+      "repeat": 2,
+      "policy": "cpu",
+      "seconds": 1.748683208003058,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.607,
+      "generate": 0.936,
+      "total": 1.6
+    },
+    {
+      "format": "BF16",
+      "repeat": 2,
+      "policy": "vulkan",
+      "seconds": 1.501599625000381,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.359,
+      "generate": 0.878,
+      "total": 1.297
+    }
+  ],
+  "summary": {
+    "Q8_0": {
+      "cpu": {
+        "encoder": 0.109,
+        "generate": 0.335,
+        "total": 0.51,
+        "seconds": 0.647
+      },
+      "vulkan": {
+        "encoder": 0.384,
+        "generate": 0.88,
+        "total": 1.322,
+        "seconds": 1.5
+      }
+    },
+    "Q4_K_M": {
+      "cpu": {
+        "encoder": 0.106,
+        "generate": 0.372,
+        "total": 0.541,
+        "seconds": 0.68
+      },
+      "vulkan": {
+        "encoder": 0.296,
+        "generate": 0.712,
+        "total": 1.06,
+        "seconds": 1.245
+      }
+    },
+    "Q5_K_M": {
+      "cpu": {
+        "encoder": 0.142,
+        "generate": 0.45,
+        "total": 0.653,
+        "seconds": 0.792
+      },
+      "vulkan": {
+        "encoder": 0.25,
+        "generate": 0.627,
+        "total": 0.938,
+        "seconds": 1.12
+      }
+    },
+    "Q6_K": {
+      "cpu": {
+        "encoder": 0.144,
+        "generate": 0.467,
+        "total": 0.672,
+        "seconds": 0.809
+      },
+      "vulkan": {
+        "encoder": 0.244,
+        "generate": 0.616,
+        "total": 0.921,
+        "seconds": 1.102
+      }
+    },
+    "F16": {
+      "cpu": {
+        "encoder": 0.371,
+        "generate": 0.75,
+        "total": 1.189,
+        "seconds": 1.327
+      },
+      "vulkan": {
+        "encoder": 0.562,
+        "generate": 1.23,
+        "total": 1.847,
+        "seconds": 2.043
+      }
+    },
+    "BF16": {
+      "cpu": {
+        "encoder": 0.596,
+        "generate": 0.936,
+        "total": 1.6,
+        "seconds": 1.749
+      },
+      "vulkan": {
+        "encoder": 0.357,
+        "generate": 0.87,
+        "total": 1.281,
+        "seconds": 1.473
+      }
+    }
+  }
+}

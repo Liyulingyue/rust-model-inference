@@ -1,0 +1,409 @@
+{
+  "variant": "auto",
+  "runs": [
+    {"format":"Q8_0","repeat":0,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q8_0-0.log","setup_ms":{"encoder":1361.747,"decoder":1035.72},"wall_ms":{"encoder":1593.0,"generate":1788.0,"total":3506.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.4247999999999994,"encoder.matmul":189.13719999999992,"encoder.bias_relu":2.4449000000000023,"encoder.split_qkv":0.4245000000000001,"encoder.fsmn":0.5216999999999998,"encoder.attention":17.675400000000003,"encoder.residual":0.9788,"end":0.034},"prefill":{"begin":0.0,"decoder.prefill":0.0103,"decoder.input":0.0111,"decoder.rms_norm":2.2232000000000003,"decoder.qkv":79.6473,"decoder.qk_rope":3.881,"decoder.kv_write":0.36089999999999994,"decoder.attention":23.7966,"decoder.attn_out":69.55130000000001,"decoder.residual":0.6066,"decoder.gate_up":78.02310000000001,"decoder.silu":0.7007000000000003,"decoder.ffn_down":103.82710000000003,"end":0.006,"decoder.lm_head":0.6316},"token":{"begin":0.0,"decoder.token":0.12300000000000001,"decoder.input":0.0774,"decoder.rms_norm":21.886099999999974,"decoder.qkv":35.90069999999996,"decoder.qk_rope":20.831300000000017,"decoder.kv_write":4.3564,"decoder.attention":102.13709999999998,"decoder.attn_out":23.862999999999982,"decoder.residual":7.014599999999964,"decoder.gate_up":34.32469999999997,"decoder.silu":4.3298999999999905,"decoder.ffn_down":26.583100000000023,"decoder.lm_head":12.621600000000003,"end":0.0693}},"device_total_ms":{"encoder":213.64129999999992,"prefill":363.27680000000004,"token":294.11819999999983},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q8_0","repeat":1,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q8_0-1.log","setup_ms":{"encoder":164.465,"decoder":110.417},"wall_ms":{"encoder":380.0,"generate":869.0,"total":1309.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.2690999999999986,"encoder.matmul":177.16669999999988,"encoder.bias_relu":2.2735999999999987,"encoder.split_qkv":0.40209999999999985,"encoder.fsmn":0.49209999999999987,"encoder.attention":16.6296,"encoder.residual":0.9924999999999999,"end":0.026699999999999998},"prefill":{"begin":0.0,"decoder.prefill":0.0069,"decoder.input":0.9191,"decoder.rms_norm":2.177599999999999,"decoder.qkv":74.5758,"decoder.qk_rope":3.614599999999999,"decoder.kv_write":0.5116,"decoder.attention":23.3272,"decoder.attn_out":68.5227,"decoder.residual":0.6789000000000004,"decoder.gate_up":75.58919999999999,"decoder.silu":0.6464999999999999,"decoder.ffn_down":103.035,"end":0.0056,"decoder.lm_head":0.6451},"token":{"begin":0.0,"decoder.token":0.15560000000000002,"decoder.input":0.1674,"decoder.rms_norm":23.576399999999968,"decoder.qkv":37.36919999999998,"decoder.qk_rope":19.108000000000015,"decoder.kv_write":4.829799999999987,"decoder.attention":103.77910000000004,"decoder.attn_out":24.330099999999977,"decoder.residual":6.411299999999953,"decoder.gate_up":35.960299999999954,"decoder.silu":4.536199999999993,"decoder.ffn_down":28.182600000000047,"decoder.lm_head":12.690800000000001,"end":0.1587}},"device_total_ms":{"encoder":200.25239999999988,"prefill":354.25579999999997,"token":301.2554999999999},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q8_0","repeat":2,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q8_0-2.log","setup_ms":{"encoder":165.284,"decoder":108.626},"wall_ms":{"encoder":381.0,"generate":867.0,"total":1310.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.317799999999999,"encoder.matmul":177.8319999999999,"encoder.bias_relu":2.287100000000002,"encoder.split_qkv":0.44300000000000006,"encoder.fsmn":0.49299999999999994,"encoder.attention":16.617299999999997,"encoder.residual":1.0173000000000005,"end":0.0323},"prefill":{"begin":0.0,"decoder.prefill":0.0098,"decoder.input":0.0078,"decoder.rms_norm":2.1974,"decoder.qkv":74.13119999999999,"decoder.qk_rope":3.689099999999999,"decoder.kv_write":0.3587000000000001,"decoder.attention":23.988200000000006,"decoder.attn_out":69.03110000000001,"decoder.residual":0.6178000000000005,"decoder.gate_up":76.61860000000001,"decoder.silu":0.6347999999999997,"decoder.ffn_down":103.6828,"end":0.0054,"decoder.lm_head":0.6359},"token":{"begin":0.0,"decoder.token":0.1267,"decoder.input":0.0988,"decoder.rms_norm":25.795699999999957,"decoder.qkv":37.42199999999994,"decoder.qk_rope":22.59770000000001,"decoder.kv_write":4.554899999999998,"decoder.attention":105.69950000000001,"decoder.attn_out":24.41789999999998,"decoder.residual":9.177199999999933,"decoder.gate_up":38.33459999999997,"decoder.silu":5.470800000000004,"decoder.ffn_down":28.522300000000012,"decoder.lm_head":12.7651,"end":0.17990000000000003}},"device_total_ms":{"encoder":201.0397999999999,"prefill":355.6086,"token":315.1630999999998},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q4_K_M","repeat":0,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q4_K_M-0.log","setup_ms":{"encoder":364.134,"decoder":913.42},"wall_ms":{"encoder":495.0,"generate":1532.0,"total":2150.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.5990999999999995,"encoder.matmul":91.39080000000001,"encoder.bias_relu":2.454300000000001,"encoder.split_qkv":0.44800000000000006,"encoder.fsmn":0.5532999999999998,"encoder.attention":17.485500000000005,"encoder.residual":1.0801,"end":0.057600000000000005},"prefill":{"begin":0.0,"decoder.prefill":0.0104,"decoder.input":0.0109,"decoder.rms_norm":2.228800000000001,"decoder.qkv":60.920500000000004,"decoder.qk_rope":4.0566,"decoder.kv_write":0.4880999999999999,"decoder.attention":23.927100000000003,"decoder.attn_out":70.67369999999998,"decoder.residual":0.6036000000000004,"decoder.gate_up":56.74189999999998,"decoder.silu":0.8298000000000002,"decoder.ffn_down":36.18859999999999,"end":0.0054,"decoder.lm_head":0.42319999999999997},"token":{"begin":0.0,"decoder.token":0.12350000000000001,"decoder.input":0.07189999999999999,"decoder.rms_norm":22.76799999999991,"decoder.qkv":20.861299999999986,"decoder.qk_rope":21.276300000000028,"decoder.kv_write":6.792000000000001,"decoder.attention":102.97750000000012,"decoder.attn_out":25.07129999999998,"decoder.residual":9.552399999999977,"decoder.gate_up":22.630800000000026,"decoder.silu":3.1572999999999976,"decoder.ffn_down":22.533699999999968,"decoder.lm_head":8.0124,"end":0.05889999999999999}},"device_total_ms":{"encoder":116.06870000000002,"prefill":257.10859999999997,"token":265.8873},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q4_K_M","repeat":1,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q4_K_M-1.log","setup_ms":{"encoder":163.007,"decoder":94.113},"wall_ms":{"encoder":290.0,"generate":742.0,"total":1097.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.2822,"encoder.matmul":86.83799999999998,"encoder.bias_relu":2.567100000000001,"encoder.split_qkv":0.40670000000000006,"encoder.fsmn":0.5146999999999998,"encoder.attention":16.7282,"encoder.residual":1.0429000000000002,"end":0.0271},"prefill":{"begin":0.0,"decoder.prefill":0.0056,"decoder.input":0.0072,"decoder.rms_norm":2.1148000000000007,"decoder.qkv":56.02649999999999,"decoder.qk_rope":3.7005,"decoder.kv_write":0.3664000000000001,"decoder.attention":23.841,"decoder.attn_out":70.63299999999998,"decoder.residual":0.6118000000000002,"decoder.gate_up":56.38409999999999,"decoder.silu":0.7531000000000001,"decoder.ffn_down":35.721099999999986,"end":0.0056,"decoder.lm_head":0.4006},"token":{"begin":0.0,"decoder.token":0.4231,"decoder.input":0.3171000000000001,"decoder.rms_norm":28.179799999999886,"decoder.qkv":23.99959999999999,"decoder.qk_rope":23.05320000000004,"decoder.kv_write":7.774299999999998,"decoder.attention":107.41040000000005,"decoder.attn_out":26.831599999999987,"decoder.residual":11.34469999999997,"decoder.gate_up":23.5059,"decoder.silu":4.376899999999992,"decoder.ffn_down":27.542799999999943,"decoder.lm_head":8.019599999999999,"end":0.05969999999999999}},"device_total_ms":{"encoder":110.40689999999998,"prefill":250.57129999999995,"token":292.83869999999985},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q4_K_M","repeat":2,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q4_K_M-2.log","setup_ms":{"encoder":155.344,"decoder":83.847},"wall_ms":{"encoder":280.0,"generate":713.0,"total":1055.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.2653999999999987,"encoder.matmul":86.20350000000003,"encoder.bias_relu":2.371500000000002,"encoder.split_qkv":0.4003000000000001,"encoder.fsmn":0.5167,"encoder.attention":16.494399999999995,"encoder.residual":1.0352999999999999,"end":0.0302},"prefill":{"begin":0.0,"decoder.prefill":0.009899999999999999,"decoder.input":0.0058,"decoder.rms_norm":2.225,"decoder.qkv":55.541999999999994,"decoder.qk_rope":3.7573000000000008,"decoder.kv_write":0.3887000000000001,"decoder.attention":23.611099999999993,"decoder.attn_out":70.05930000000001,"decoder.residual":0.8171,"decoder.gate_up":56.039699999999996,"decoder.silu":0.6861,"decoder.ffn_down":35.77189999999999,"end":0.009,"decoder.lm_head":0.42310000000000003},"token":{"begin":0.0,"decoder.token":0.08490000000000002,"decoder.input":0.11639999999999998,"decoder.rms_norm":25.423799999999922,"decoder.qkv":22.503099999999993,"decoder.qk_rope":20.691699999999994,"decoder.kv_write":9.027799999999994,"decoder.attention":105.71760000000005,"decoder.attn_out":26.262199999999968,"decoder.residual":7.772399999999948,"decoder.gate_up":22.51,"decoder.silu":3.914499999999999,"decoder.ffn_down":22.42439999999998,"decoder.lm_head":7.935200000000002,"end":0.058099999999999985}},"device_total_ms":{"encoder":109.31730000000003,"prefill":249.34599999999998,"token":274.44209999999987},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q5_K_M","repeat":0,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q5_K_M-0.log","setup_ms":{"encoder":376.792,"decoder":705.397},"wall_ms":{"encoder":479.0,"generate":1263.0,"total":1866.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.404199999999999,"encoder.matmul":59.71150000000001,"encoder.bias_relu":2.6346000000000007,"encoder.split_qkv":0.5227,"encoder.fsmn":0.5601000000000002,"encoder.attention":18.374699999999997,"encoder.residual":1.0014,"end":0.026000000000000002},"prefill":{"begin":0.0,"decoder.prefill":0.017599999999999998,"decoder.input":0.011699999999999999,"decoder.rms_norm":2.2044000000000006,"decoder.qkv":20.729899999999994,"decoder.qk_rope":3.9642,"decoder.kv_write":0.3691,"decoder.attention":25.115199999999994,"decoder.attn_out":75.0469,"decoder.residual":0.5721000000000003,"decoder.gate_up":26.880799999999994,"decoder.silu":0.8173000000000004,"decoder.ffn_down":15.059000000000003,"end":0.0057,"decoder.lm_head":0.5922000000000001},"token":{"begin":0.0,"decoder.token":0.9830999999999999,"decoder.input":0.07930000000000001,"decoder.rms_norm":23.603699999999943,"decoder.qkv":25.091699999999943,"decoder.qk_rope":22.437800000000006,"decoder.kv_write":9.46900000000001,"decoder.attention":105.47580000000004,"decoder.attn_out":29.234199999999994,"decoder.residual":8.97999999999998,"decoder.gate_up":22.556300000000007,"decoder.silu":4.085699999999994,"decoder.ffn_down":23.515000000000015,"decoder.lm_head":7.937499999999999,"end":0.09509999999999999}},"device_total_ms":{"encoder":85.2352,"prefill":171.38609999999997,"token":283.54419999999993},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q5_K_M","repeat":1,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q5_K_M-1.log","setup_ms":{"encoder":154.663,"decoder":92.623},"wall_ms":{"encoder":244.0,"generate":645.0,"total":956.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.2424999999999993,"encoder.matmul":51.81230000000001,"encoder.bias_relu":2.448200000000002,"encoder.split_qkv":0.40740000000000004,"encoder.fsmn":0.5099999999999998,"encoder.attention":16.571199999999994,"encoder.residual":1.0396999999999998,"end":0.033299999999999996},"prefill":{"begin":0.0,"decoder.prefill":0.0633,"decoder.input":0.0062,"decoder.rms_norm":2.213599999999999,"decoder.qkv":18.84230000000001,"decoder.qk_rope":3.6234000000000006,"decoder.kv_write":0.3470000000000002,"decoder.attention":23.640399999999996,"decoder.attn_out":69.8096,"decoder.residual":0.5675000000000003,"decoder.gate_up":25.766800000000003,"decoder.silu":0.5772,"decoder.ffn_down":14.668600000000005,"end":0.0053,"decoder.lm_head":0.3963},"token":{"begin":0.0,"decoder.token":0.17650000000000002,"decoder.input":0.07980000000000001,"decoder.rms_norm":24.251299999999947,"decoder.qkv":22.289500000000004,"decoder.qk_rope":21.74100000000001,"decoder.kv_write":8.076500000000003,"decoder.attention":109.37100000000004,"decoder.attn_out":26.753800000000002,"decoder.residual":8.155299999999977,"decoder.gate_up":24.459199999999996,"decoder.silu":3.899399999999994,"decoder.ffn_down":26.346200000000007,"decoder.lm_head":8.2433,"end":0.07100000000000001}},"device_total_ms":{"encoder":75.0646,"prefill":160.5275,"token":283.9138},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q5_K_M","repeat":2,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q5_K_M-2.log","setup_ms":{"encoder":154.062,"decoder":91.234},"wall_ms":{"encoder":245.0,"generate":643.0,"total":948.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.3697,"encoder.matmul":52.04529999999998,"encoder.bias_relu":2.515900000000001,"encoder.split_qkv":0.4058,"encoder.fsmn":1.3789999999999993,"encoder.attention":16.488699999999994,"encoder.residual":1.0534000000000001,"end":0.026},"prefill":{"begin":0.0,"decoder.prefill":0.0059,"decoder.input":0.007899999999999999,"decoder.rms_norm":2.2437999999999994,"decoder.qkv":19.171,"decoder.qk_rope":3.801499999999999,"decoder.kv_write":0.35780000000000006,"decoder.attention":23.843,"decoder.attn_out":69.73959999999998,"decoder.residual":0.6605000000000002,"decoder.gate_up":25.8522,"decoder.silu":0.6530999999999998,"decoder.ffn_down":14.814200000000005,"end":0.0055,"decoder.lm_head":0.4016},"token":{"begin":0.0,"decoder.token":0.0765,"decoder.input":0.06699999999999998,"decoder.rms_norm":25.33139999999993,"decoder.qkv":25.535699999999974,"decoder.qk_rope":21.94220000000001,"decoder.kv_write":11.808200000000006,"decoder.attention":105.1739,"decoder.attn_out":28.463299999999983,"decoder.residual":11.069599999999978,"decoder.gate_up":22.60449999999999,"decoder.silu":3.6655999999999933,"decoder.ffn_down":24.448199999999993,"decoder.lm_head":8.1242,"end":0.07859999999999999}},"device_total_ms":{"encoder":76.28379999999999,"prefill":161.55759999999998,"token":288.38889999999986},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q6_K","repeat":0,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q6_K-0.log","setup_ms":{"encoder":417.824,"decoder":772.265},"wall_ms":{"encoder":514.0,"generate":1304.0,"total":1948.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.5119000000000002,"encoder.matmul":55.25729999999998,"encoder.bias_relu":2.6282000000000005,"encoder.split_qkv":0.4565000000000001,"encoder.fsmn":0.6608999999999999,"encoder.attention":18.6141,"encoder.residual":1.1635999999999997,"end":0.0252},"prefill":{"begin":0.0,"decoder.prefill":0.0106,"decoder.input":0.0108,"decoder.rms_norm":2.2381999999999995,"decoder.qkv":31.2317,"decoder.qk_rope":3.9689,"decoder.kv_write":0.5018999999999999,"decoder.attention":25.188999999999993,"decoder.attn_out":15.708900000000005,"decoder.residual":0.8562000000000003,"decoder.gate_up":43.92069999999999,"decoder.silu":0.6418000000000003,"decoder.ffn_down":21.355600000000006,"end":0.0056,"decoder.lm_head":0.43289999999999995},"token":{"begin":0.0,"decoder.token":0.0732,"decoder.input":0.07250000000000001,"decoder.rms_norm":22.87619999999993,"decoder.qkv":20.76619999999998,"decoder.qk_rope":19.153000000000016,"decoder.kv_write":4.42129999999999,"decoder.attention":103.71139999999998,"decoder.attn_out":31.42030000000003,"decoder.residual":6.790399999999977,"decoder.gate_up":22.539799999999993,"decoder.silu":4.281999999999994,"decoder.ffn_down":36.761400000000016,"decoder.lm_head":8.141399999999999,"end":0.0593}},"device_total_ms":{"encoder":81.31769999999997,"prefill":146.0728,"token":281.0683999999999},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q6_K","repeat":1,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q6_K-1.log","setup_ms":{"encoder":168.243,"decoder":94.852},"wall_ms":{"encoder":253.0,"generate":615.0,"total":928.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.2451999999999996,"encoder.matmul":46.337399999999946,"encoder.bias_relu":2.472400000000002,"encoder.split_qkv":0.4840000000000002,"encoder.fsmn":0.5268999999999998,"encoder.attention":16.535200000000014,"encoder.residual":0.9809999999999999,"end":0.031},"prefill":{"begin":0.0,"decoder.prefill":0.0063,"decoder.input":0.0075,"decoder.rms_norm":2.1712000000000002,"decoder.qkv":28.6589,"decoder.qk_rope":3.6617999999999995,"decoder.kv_write":0.3708,"decoder.attention":23.941600000000005,"decoder.attn_out":14.357199999999999,"decoder.residual":0.6072000000000004,"decoder.gate_up":39.64029999999999,"decoder.silu":0.5757999999999998,"decoder.ffn_down":20.529099999999996,"end":0.0052,"decoder.lm_head":0.4128},"token":{"begin":0.0,"decoder.token":0.08730000000000002,"decoder.input":0.0999,"decoder.rms_norm":22.20549999999995,"decoder.qkv":20.35399999999999,"decoder.qk_rope":20.930999999999973,"decoder.kv_write":4.652999999999987,"decoder.attention":105.11420000000005,"decoder.attn_out":29.32880000000003,"decoder.residual":10.581699999999975,"decoder.gate_up":24.925100000000004,"decoder.silu":5.306299999999997,"decoder.ffn_down":39.43319999999996,"decoder.lm_head":8.227499999999997,"end":0.0686}},"device_total_ms":{"encoder":69.61309999999996,"prefill":134.9457,"token":291.3160999999999},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"Q6_K","repeat":2,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/Q6_K-2.log","setup_ms":{"encoder":166.174,"decoder":96.786},"wall_ms":{"encoder":252.0,"generate":620.0,"total":934.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.4273999999999996,"encoder.matmul":45.264100000000035,"encoder.bias_relu":2.8662000000000005,"encoder.split_qkv":0.4291999999999999,"encoder.fsmn":0.5154999999999998,"encoder.attention":16.445399999999996,"encoder.residual":1.9634999999999974,"end":0.028999999999999998},"prefill":{"begin":0.0,"decoder.prefill":0.05,"decoder.input":0.0062,"decoder.rms_norm":2.3000000000000007,"decoder.qkv":28.7215,"decoder.qk_rope":3.744199999999999,"decoder.kv_write":0.3871000000000001,"decoder.attention":23.9339,"decoder.attn_out":14.088700000000006,"decoder.residual":0.7367000000000002,"decoder.gate_up":40.178000000000004,"decoder.silu":0.6986999999999999,"decoder.ffn_down":21.1508,"end":0.0058,"decoder.lm_head":0.4178},"token":{"begin":0.0,"decoder.token":0.30429999999999996,"decoder.input":0.1624,"decoder.rms_norm":25.394699999999972,"decoder.qkv":21.721000000000032,"decoder.qk_rope":18.720100000000016,"decoder.kv_write":5.4668,"decoder.attention":105.05949999999989,"decoder.attn_out":30.044600000000024,"decoder.residual":9.643299999999972,"decoder.gate_up":23.61259999999997,"decoder.silu":3.7034999999999956,"decoder.ffn_down":39.09399999999998,"decoder.lm_head":8.275099999999998,"end":0.055199999999999985}},"device_total_ms":{"encoder":69.94030000000002,"prefill":136.41940000000002,"token":291.25709999999987},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"F16","repeat":0,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/F16-0.log","setup_ms":{"encoder":982.006,"decoder":2272.398},"wall_ms":{"encoder":1369.0,"generate":3365.0,"total":4870.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":3.5184999999999986,"encoder.matmul":340.8945000000001,"encoder.bias_relu":3.6560999999999995,"encoder.split_qkv":0.42950000000000016,"encoder.fsmn":0.5313999999999998,"encoder.attention":17.836700000000004,"encoder.residual":1.0673000000000001,"end":0.0271},"prefill":{"begin":0.0,"decoder.prefill":0.041,"decoder.input":0.051199999999999996,"decoder.rms_norm":3.0832000000000006,"decoder.qkv":153.97159999999997,"decoder.qk_rope":3.8215999999999988,"decoder.kv_write":0.37400000000000005,"decoder.attention":23.766099999999998,"decoder.attn_out":71.08849999999998,"decoder.residual":0.7061999999999997,"decoder.gate_up":218.01660000000004,"decoder.silu":0.6479,"decoder.ffn_down":105.33829999999999,"end":0.0066,"decoder.lm_head":1.8433},"token":{"begin":0.0,"decoder.token":0.19499999999999998,"decoder.input":0.14210000000000003,"decoder.rms_norm":22.902799999999953,"decoder.qkv":39.58390000000002,"decoder.qk_rope":19.35400000000001,"decoder.kv_write":3.8385999999999973,"decoder.attention":105.61519999999996,"decoder.attn_out":37.34660000000002,"decoder.residual":6.164599999999971,"decoder.gate_up":51.12570000000001,"decoder.silu":3.938900000000002,"decoder.ffn_down":54.46729999999991,"decoder.lm_head":37.4135,"end":0.08089999999999999}},"device_total_ms":{"encoder":367.9611000000001,"prefill":582.7561,"token":382.16909999999984},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"F16","repeat":1,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/F16-1.log","setup_ms":{"encoder":194.672,"decoder":192.784},"wall_ms":{"encoder":566.0,"generate":1237.0,"total":1864.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.3553999999999977,"encoder.matmul":330.46530000000024,"encoder.bias_relu":2.932100000000001,"encoder.split_qkv":0.5737999999999999,"encoder.fsmn":0.5675,"encoder.attention":17.266799999999996,"encoder.residual":1.0695999999999997,"end":0.0278},"prefill":{"begin":0.0,"decoder.prefill":0.0072,"decoder.input":0.0063999999999999994,"decoder.rms_norm":2.258,"decoder.qkv":149.42639999999994,"decoder.qk_rope":3.7388000000000003,"decoder.kv_write":0.37359999999999993,"decoder.attention":23.8615,"decoder.attn_out":71.77509999999998,"decoder.residual":0.699,"decoder.gate_up":219.4486,"decoder.silu":0.6571999999999999,"decoder.ffn_down":107.53489999999996,"end":0.0054,"decoder.lm_head":1.8632},"token":{"begin":0.0,"decoder.token":0.09240000000000001,"decoder.input":0.09709999999999999,"decoder.rms_norm":23.922900000000002,"decoder.qkv":39.38010000000003,"decoder.qk_rope":18.380900000000022,"decoder.kv_write":3.481599999999998,"decoder.attention":104.09269999999998,"decoder.attn_out":37.27720000000008,"decoder.residual":5.429699999999979,"decoder.gate_up":51.411100000000076,"decoder.silu":3.6693999999999978,"decoder.ffn_down":53.99379999999991,"decoder.lm_head":37.1665,"end":0.065}},"device_total_ms":{"encoder":355.25830000000025,"prefill":581.6552999999999,"token":378.46040000000005},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"F16","repeat":2,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/F16-2.log","setup_ms":{"encoder":208.412,"decoder":190.626},"wall_ms":{"encoder":577.0,"generate":1253.0,"total":1888.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.4838999999999998,"encoder.matmul":329.6111000000003,"encoder.bias_relu":2.6538000000000013,"encoder.split_qkv":0.4382000000000001,"encoder.fsmn":0.5848,"encoder.attention":17.1409,"encoder.residual":0.9975000000000003,"end":0.0288},"prefill":{"begin":0.0,"decoder.prefill":0.0063,"decoder.input":0.008899999999999998,"decoder.rms_norm":2.2310000000000003,"decoder.qkv":148.3948999999999,"decoder.qk_rope":3.9031999999999996,"decoder.kv_write":0.37350000000000005,"decoder.attention":23.8964,"decoder.attn_out":72.37190000000001,"decoder.residual":0.6789000000000001,"decoder.gate_up":219.404,"decoder.silu":0.6376,"decoder.ffn_down":106.52610000000003,"end":0.007200000000000001,"decoder.lm_head":1.8220999999999998},"token":{"begin":0.0,"decoder.token":0.1038,"decoder.input":0.1234,"decoder.rms_norm":23.273099999999985,"decoder.qkv":39.93110000000001,"decoder.qk_rope":18.63699999999998,"decoder.kv_write":3.1444999999999967,"decoder.attention":105.59129999999995,"decoder.attn_out":37.4336,"decoder.residual":6.116499999999982,"decoder.gate_up":51.605900000000034,"decoder.silu":3.685699999999998,"decoder.ffn_down":54.82179999999994,"decoder.lm_head":37.8632,"end":0.06560000000000002}},"device_total_ms":{"encoder":353.9390000000003,"prefill":580.262,"token":382.3964999999999},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"BF16","repeat":0,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/BF16-0.log","setup_ms":{"encoder":939.245,"decoder":2073.221},"wall_ms":{"encoder":1073.0,"generate":2769.0,"total":3974.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.838,"encoder.matmul":92.8536,"encoder.bias_relu":2.416400000000002,"encoder.split_qkv":0.5701000000000002,"encoder.fsmn":0.5730999999999997,"encoder.attention":17.859199999999998,"encoder.residual":1.9967999999999995,"end":0.0321},"prefill":{"begin":0.0,"decoder.prefill":0.022,"decoder.input":0.0123,"decoder.rms_norm":2.4068,"decoder.qkv":50.939099999999996,"decoder.qk_rope":4.147399999999999,"decoder.kv_write":0.3706,"decoder.attention":26.037699999999997,"decoder.attn_out":28.923200000000005,"decoder.residual":0.6393000000000004,"decoder.gate_up":67.9787,"decoder.silu":0.793,"decoder.ffn_down":40.54349999999999,"end":0.0055,"decoder.lm_head":1.1231},"token":{"begin":0.0,"decoder.token":0.0929,"decoder.input":0.12069999999999999,"decoder.rms_norm":24.045500000000004,"decoder.qkv":31.372000000000018,"decoder.qk_rope":18.3115,"decoder.kv_write":3.3952999999999953,"decoder.attention":106.17589999999998,"decoder.attn_out":52.58830000000006,"decoder.residual":5.983599999999985,"decoder.gate_up":38.470700000000015,"decoder.silu":3.5704999999999947,"decoder.ffn_down":76.49650000000001,"decoder.lm_head":21.725299999999997,"end":0.0648}},"device_total_ms":{"encoder":119.1393,"prefill":223.94219999999999,"token":382.41350000000006},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"BF16","repeat":1,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/BF16-1.log","setup_ms":{"encoder":268.716,"decoder":200.932},"wall_ms":{"encoder":398.0,"generate":880.0,"total":1341.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.286599999999999,"encoder.matmul":91.01219999999999,"encoder.bias_relu":2.3060000000000014,"encoder.split_qkv":0.3982,"encoder.fsmn":0.5081999999999999,"encoder.attention":17.041199999999996,"encoder.residual":0.9437000000000001,"end":0.0438},"prefill":{"begin":0.0,"decoder.prefill":0.006,"decoder.input":0.0082,"decoder.rms_norm":2.6820000000000004,"decoder.qkv":47.2991,"decoder.qk_rope":3.7316,"decoder.kv_write":0.36149999999999993,"decoder.attention":23.928499999999993,"decoder.attn_out":26.752200000000002,"decoder.residual":0.6911999999999996,"decoder.gate_up":65.59530000000001,"decoder.silu":0.6624,"decoder.ffn_down":39.9834,"end":0.0049,"decoder.lm_head":1.1197000000000001},"token":{"begin":0.0,"decoder.token":0.14379999999999998,"decoder.input":0.1078,"decoder.rms_norm":22.23789999999997,"decoder.qkv":31.32360000000004,"decoder.qk_rope":17.763399999999994,"decoder.kv_write":3.2788999999999913,"decoder.attention":104.81970000000001,"decoder.attn_out":52.287899999999986,"decoder.residual":6.08809999999996,"decoder.gate_up":38.9021,"decoder.silu":3.4793999999999983,"decoder.ffn_down":75.87089999999996,"decoder.lm_head":23.045699999999997,"end":0.08339999999999999}},"device_total_ms":{"encoder":114.53989999999999,"prefill":212.82600000000002,"token":379.4325999999999},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}},
+    {"format":"BF16","repeat":2,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","log":"models/Fun-ASR-MLT-Nano-2512/gpu-profile-1798075603079128000/BF16-2.log","setup_ms":{"encoder":228.059,"decoder":191.76},"wall_ms":{"encoder":354.0,"generate":868.0,"total":1284.0},"device_ms":{"encoder":{"begin":0.0,"encoder.layer_norm":2.3874999999999997,"encoder.matmul":88.78740000000002,"encoder.bias_relu":2.4589000000000003,"encoder.split_qkv":0.4582999999999998,"encoder.fsmn":0.5476,"encoder.attention":16.8036,"encoder.residual":1.0239000000000005,"end":0.0358},"prefill":{"begin":0.0,"decoder.prefill":0.0063,"decoder.input":0.007,"decoder.rms_norm":2.1551,"decoder.qkv":47.397700000000015,"decoder.qk_rope":3.721999999999999,"decoder.kv_write":0.43470000000000003,"decoder.attention":23.569200000000002,"decoder.attn_out":26.509800000000006,"decoder.residual":0.5598000000000001,"decoder.gate_up":65.13259999999998,"decoder.silu":0.6531999999999998,"decoder.ffn_down":39.85429999999999,"end":0.0052,"decoder.lm_head":1.1179000000000001},"token":{"begin":0.0,"decoder.token":0.08960000000000001,"decoder.input":0.08230000000000001,"decoder.rms_norm":24.21909999999999,"decoder.qkv":31.05629999999999,"decoder.qk_rope":17.670299999999994,"decoder.kv_write":3.751899999999996,"decoder.attention":104.65310000000002,"decoder.attn_out":52.125400000000035,"decoder.residual":4.912699999999984,"decoder.gate_up":38.30819999999999,"decoder.silu":4.002399999999996,"decoder.ffn_down":76.42610000000002,"decoder.lm_head":22.111199999999997,"end":0.06599999999999999}},"device_total_ms":{"encoder":112.50300000000001,"prefill":211.1248,"token":379.4746},"counts":{"encoder":{"submissions":9,"begin":9,"encoder.layer_norm":146,"encoder.matmul":294,"encoder.bias_relu":294,"encoder.split_qkv":70,"encoder.fsmn":70,"encoder.attention":72,"encoder.residual":144,"end":9},"prefill":{"submissions":2,"begin":2,"decoder.prefill":2,"decoder.input":2,"decoder.rms_norm":114,"decoder.qkv":56,"decoder.qk_rope":56,"decoder.kv_write":56,"decoder.attention":56,"decoder.attn_out":56,"decoder.residual":112,"decoder.gate_up":56,"decoder.silu":56,"decoder.ffn_down":56,"end":2,"decoder.lm_head":1},"token":{"submissions":20,"begin":20,"decoder.token":20,"decoder.input":20,"decoder.rms_norm":1140,"decoder.qkv":560,"decoder.qk_rope":560,"decoder.kv_write":560,"decoder.attention":560,"decoder.attn_out":560,"decoder.residual":1120,"decoder.gate_up":560,"decoder.silu":560,"decoder.ffn_down":560,"decoder.lm_head":20,"end":20}}}
+  ],
+  "summary": {
+    "Q8_0": {
+      "total_device_ms": 871.0362999999998,
+      "device_total_ms": {
+        "encoder": 201.0397999999999,
+        "prefill": 355.6086,
+        "token": 301.2554999999999
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.317799999999999,
+          "encoder.matmul": 177.8319999999999,
+          "encoder.bias_relu": 2.287100000000002,
+          "encoder.split_qkv": 0.4245000000000001,
+          "encoder.fsmn": 0.49299999999999994,
+          "encoder.attention": 16.6296,
+          "encoder.residual": 0.9924999999999999,
+          "end": 0.0323
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.0098,
+          "decoder.input": 0.0111,
+          "decoder.rms_norm": 2.1974,
+          "decoder.qkv": 74.5758,
+          "decoder.qk_rope": 3.689099999999999,
+          "decoder.kv_write": 0.36089999999999994,
+          "decoder.attention": 23.7966,
+          "decoder.attn_out": 69.03110000000001,
+          "decoder.residual": 0.6178000000000005,
+          "decoder.gate_up": 76.61860000000001,
+          "decoder.silu": 0.6464999999999999,
+          "decoder.ffn_down": 103.6828,
+          "end": 0.0056,
+          "decoder.lm_head": 0.6359
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.1267,
+          "decoder.input": 0.0988,
+          "decoder.rms_norm": 23.576399999999968,
+          "decoder.qkv": 37.36919999999998,
+          "decoder.qk_rope": 20.831300000000017,
+          "decoder.kv_write": 4.554899999999998,
+          "decoder.attention": 103.77910000000004,
+          "decoder.attn_out": 24.330099999999977,
+          "decoder.residual": 7.014599999999964,
+          "decoder.gate_up": 35.960299999999954,
+          "decoder.silu": 4.536199999999993,
+          "decoder.ffn_down": 28.182600000000047,
+          "decoder.lm_head": 12.690800000000001,
+          "end": 0.1587
+        }
+      },
+      "setup_ms": {
+        "encoder": 165.284,
+        "decoder": 110.417
+      },
+      "wall_ms": {
+        "encoder": 381.0,
+        "generate": 869.0,
+        "total": 1310.0
+      }
+    },
+    "Q4_K_M": {
+      "total_device_ms": 639.0645999999999,
+      "device_total_ms": {
+        "encoder": 110.40689999999998,
+        "prefill": 250.57129999999995,
+        "token": 274.44209999999987
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.2822,
+          "encoder.matmul": 86.83799999999998,
+          "encoder.bias_relu": 2.454300000000001,
+          "encoder.split_qkv": 0.40670000000000006,
+          "encoder.fsmn": 0.5167,
+          "encoder.attention": 16.7282,
+          "encoder.residual": 1.0429000000000002,
+          "end": 0.0302
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.009899999999999999,
+          "decoder.input": 0.0072,
+          "decoder.rms_norm": 2.225,
+          "decoder.qkv": 56.02649999999999,
+          "decoder.qk_rope": 3.7573000000000008,
+          "decoder.kv_write": 0.3887000000000001,
+          "decoder.attention": 23.841,
+          "decoder.attn_out": 70.63299999999998,
+          "decoder.residual": 0.6118000000000002,
+          "decoder.gate_up": 56.38409999999999,
+          "decoder.silu": 0.7531000000000001,
+          "decoder.ffn_down": 35.77189999999999,
+          "end": 0.0056,
+          "decoder.lm_head": 0.42310000000000003
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.12350000000000001,
+          "decoder.input": 0.11639999999999998,
+          "decoder.rms_norm": 25.423799999999922,
+          "decoder.qkv": 22.503099999999993,
+          "decoder.qk_rope": 21.276300000000028,
+          "decoder.kv_write": 7.774299999999998,
+          "decoder.attention": 105.71760000000005,
+          "decoder.attn_out": 26.262199999999968,
+          "decoder.residual": 9.552399999999977,
+          "decoder.gate_up": 22.630800000000026,
+          "decoder.silu": 3.914499999999999,
+          "decoder.ffn_down": 22.533699999999968,
+          "decoder.lm_head": 8.0124,
+          "end": 0.05889999999999999
+        }
+      },
+      "setup_ms": {
+        "encoder": 163.007,
+        "decoder": 94.113
+      },
+      "wall_ms": {
+        "encoder": 290.0,
+        "generate": 742.0,
+        "total": 1097.0
+      }
+    },
+    "Q5_K_M": {
+      "total_device_ms": 526.2302999999998,
+      "device_total_ms": {
+        "encoder": 76.28379999999999,
+        "prefill": 161.55759999999998,
+        "token": 283.9138
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.3697,
+          "encoder.matmul": 52.04529999999998,
+          "encoder.bias_relu": 2.515900000000001,
+          "encoder.split_qkv": 0.40740000000000004,
+          "encoder.fsmn": 0.5601000000000002,
+          "encoder.attention": 16.571199999999994,
+          "encoder.residual": 1.0396999999999998,
+          "end": 0.026000000000000002
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.017599999999999998,
+          "decoder.input": 0.007899999999999999,
+          "decoder.rms_norm": 2.213599999999999,
+          "decoder.qkv": 19.171,
+          "decoder.qk_rope": 3.801499999999999,
+          "decoder.kv_write": 0.35780000000000006,
+          "decoder.attention": 23.843,
+          "decoder.attn_out": 69.8096,
+          "decoder.residual": 0.5721000000000003,
+          "decoder.gate_up": 25.8522,
+          "decoder.silu": 0.6530999999999998,
+          "decoder.ffn_down": 14.814200000000005,
+          "end": 0.0055,
+          "decoder.lm_head": 0.4016
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.17650000000000002,
+          "decoder.input": 0.07930000000000001,
+          "decoder.rms_norm": 24.251299999999947,
+          "decoder.qkv": 25.091699999999943,
+          "decoder.qk_rope": 21.94220000000001,
+          "decoder.kv_write": 9.46900000000001,
+          "decoder.attention": 105.47580000000004,
+          "decoder.attn_out": 28.463299999999983,
+          "decoder.residual": 8.97999999999998,
+          "decoder.gate_up": 22.60449999999999,
+          "decoder.silu": 3.899399999999994,
+          "decoder.ffn_down": 24.448199999999993,
+          "decoder.lm_head": 8.1242,
+          "end": 0.07859999999999999
+        }
+      },
+      "setup_ms": {
+        "encoder": 154.663,
+        "decoder": 92.623
+      },
+      "wall_ms": {
+        "encoder": 245.0,
+        "generate": 645.0,
+        "total": 956.0
+      }
+    },
+    "Q6_K": {
+      "total_device_ms": 497.6167999999999,
+      "device_total_ms": {
+        "encoder": 69.94030000000002,
+        "prefill": 136.41940000000002,
+        "token": 291.25709999999987
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.4273999999999996,
+          "encoder.matmul": 46.337399999999946,
+          "encoder.bias_relu": 2.6282000000000005,
+          "encoder.split_qkv": 0.4565000000000001,
+          "encoder.fsmn": 0.5268999999999998,
+          "encoder.attention": 16.535200000000014,
+          "encoder.residual": 1.1635999999999997,
+          "end": 0.028999999999999998
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.0106,
+          "decoder.input": 0.0075,
+          "decoder.rms_norm": 2.2381999999999995,
+          "decoder.qkv": 28.7215,
+          "decoder.qk_rope": 3.744199999999999,
+          "decoder.kv_write": 0.3871000000000001,
+          "decoder.attention": 23.941600000000005,
+          "decoder.attn_out": 14.357199999999999,
+          "decoder.residual": 0.7367000000000002,
+          "decoder.gate_up": 40.178000000000004,
+          "decoder.silu": 0.6418000000000003,
+          "decoder.ffn_down": 21.1508,
+          "end": 0.0056,
+          "decoder.lm_head": 0.4178
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.08730000000000002,
+          "decoder.input": 0.0999,
+          "decoder.rms_norm": 22.87619999999993,
+          "decoder.qkv": 20.76619999999998,
+          "decoder.qk_rope": 19.153000000000016,
+          "decoder.kv_write": 4.652999999999987,
+          "decoder.attention": 105.05949999999989,
+          "decoder.attn_out": 30.044600000000024,
+          "decoder.residual": 9.643299999999972,
+          "decoder.gate_up": 23.61259999999997,
+          "decoder.silu": 4.281999999999994,
+          "decoder.ffn_down": 39.09399999999998,
+          "decoder.lm_head": 8.227499999999997,
+          "end": 0.0593
+        }
+      },
+      "setup_ms": {
+        "encoder": 168.243,
+        "decoder": 96.786
+      },
+      "wall_ms": {
+        "encoder": 253.0,
+        "generate": 620.0,
+        "total": 934.0
+      }
+    },
+    "F16": {
+      "total_device_ms": 1316.5975,
+      "device_total_ms": {
+        "encoder": 355.25830000000025,
+        "prefill": 581.6552999999999,
+        "token": 382.16909999999984
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.4838999999999998,
+          "encoder.matmul": 330.46530000000024,
+          "encoder.bias_relu": 2.932100000000001,
+          "encoder.split_qkv": 0.4382000000000001,
+          "encoder.fsmn": 0.5675,
+          "encoder.attention": 17.266799999999996,
+          "encoder.residual": 1.0673000000000001,
+          "end": 0.0278
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.0072,
+          "decoder.input": 0.008899999999999998,
+          "decoder.rms_norm": 2.258,
+          "decoder.qkv": 149.42639999999994,
+          "decoder.qk_rope": 3.8215999999999988,
+          "decoder.kv_write": 0.37359999999999993,
+          "decoder.attention": 23.8615,
+          "decoder.attn_out": 71.77509999999998,
+          "decoder.residual": 0.699,
+          "decoder.gate_up": 219.404,
+          "decoder.silu": 0.6479,
+          "decoder.ffn_down": 106.52610000000003,
+          "end": 0.0066,
+          "decoder.lm_head": 1.8433
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.1038,
+          "decoder.input": 0.1234,
+          "decoder.rms_norm": 23.273099999999985,
+          "decoder.qkv": 39.58390000000002,
+          "decoder.qk_rope": 18.63699999999998,
+          "decoder.kv_write": 3.481599999999998,
+          "decoder.attention": 105.59129999999995,
+          "decoder.attn_out": 37.34660000000002,
+          "decoder.residual": 6.116499999999982,
+          "decoder.gate_up": 51.411100000000076,
+          "decoder.silu": 3.685699999999998,
+          "decoder.ffn_down": 54.46729999999991,
+          "decoder.lm_head": 37.4135,
+          "end": 0.06560000000000002
+        }
+      },
+      "setup_ms": {
+        "encoder": 208.412,
+        "decoder": 192.784
+      },
+      "wall_ms": {
+        "encoder": 577.0,
+        "generate": 1253.0,
+        "total": 1888.0
+      }
+    },
+    "BF16": {
+      "total_device_ms": 706.7984999999999,
+      "device_total_ms": {
+        "encoder": 114.53989999999999,
+        "prefill": 212.82600000000002,
+        "token": 379.4746
+      },
+      "device_ms": {
+        "encoder": {
+          "begin": 0.0,
+          "encoder.layer_norm": 2.3874999999999997,
+          "encoder.matmul": 91.01219999999999,
+          "encoder.bias_relu": 2.416400000000002,
+          "encoder.split_qkv": 0.4582999999999998,
+          "encoder.fsmn": 0.5476,
+          "encoder.attention": 17.041199999999996,
+          "encoder.residual": 1.0239000000000005,
+          "end": 0.0358
+        },
+        "prefill": {
+          "begin": 0.0,
+          "decoder.prefill": 0.0063,
+          "decoder.input": 0.0082,
+          "decoder.rms_norm": 2.4068,
+          "decoder.qkv": 47.397700000000015,
+          "decoder.qk_rope": 3.7316,
+          "decoder.kv_write": 0.3706,
+          "decoder.attention": 23.928499999999993,
+          "decoder.attn_out": 26.752200000000002,
+          "decoder.residual": 0.6393000000000004,
+          "decoder.gate_up": 65.59530000000001,
+          "decoder.silu": 0.6624,
+          "decoder.ffn_down": 39.9834,
+          "end": 0.0052,
+          "decoder.lm_head": 1.1197000000000001
+        },
+        "token": {
+          "begin": 0.0,
+          "decoder.token": 0.0929,
+          "decoder.input": 0.1078,
+          "decoder.rms_norm": 24.045500000000004,
+          "decoder.qkv": 31.32360000000004,
+          "decoder.qk_rope": 17.763399999999994,
+          "decoder.kv_write": 3.3952999999999953,
+          "decoder.attention": 104.81970000000001,
+          "decoder.attn_out": 52.287899999999986,
+          "decoder.residual": 5.983599999999985,
+          "decoder.gate_up": 38.470700000000015,
+          "decoder.silu": 3.5704999999999947,
+          "decoder.ffn_down": 76.42610000000002,
+          "decoder.lm_head": 22.111199999999997,
+          "end": 0.06599999999999999
+        }
+      },
+      "setup_ms": {
+        "encoder": 268.716,
+        "decoder": 200.932
+      },
+      "wall_ms": {
+        "encoder": 398.0,
+        "generate": 880.0,
+        "total": 1341.0
+      }
+    }
+  }
+}

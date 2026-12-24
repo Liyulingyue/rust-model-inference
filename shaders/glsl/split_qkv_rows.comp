@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word; uint q_word; uint k_word; uint v_word; uint width;
+} pc;
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint channel = group * 64u + gl_LocalInvocationID.x;
+    if (channel >= pc.width) return;
+    uint i = gl_WorkGroupID.z * pc.width + channel;
+    uint source = pc.input_word + gl_WorkGroupID.z * pc.width * 3u + channel;
+    arena.data[pc.q_word + i] = arena.data[source];
+    arena.data[pc.k_word + i] = arena.data[source + pc.width];
+    arena.data[pc.v_word + i] = arena.data[source + 2u * pc.width];
+}

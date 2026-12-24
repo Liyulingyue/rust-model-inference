@@ -1,0 +1,127 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "f16_rounding.glsl"
+#include "f16_dot.glsl"
+#include "exp_accurate.glsl"
+#include "softmax_f16_reduction.glsl"
+
+// One causal query/head per workgroup, with scores and F16 probabilities
+// retained in shared memory. Keep the prepared F16, 16-stream arithmetic.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint q_word; uint k_word; uint v_word; uint out_word;
+    uint layer; uint capacity; uint q_heads; uint kv_heads;
+    uint base_position; uint rows;
+    float scale;
+    uint scores_word;
+} pc;
+
+const uint DIM = 128u;
+const uint MAX_KEYS = 1024u;
+shared float query[DIM];
+shared float scores[MAX_KEYS];
+shared float partial[64];
+shared float partial_error[64];
+shared float inverse_sum;
+
+float kv_value(uint word) {
+    uint bits = arena.data[word];
+    uint exponent = (bits >> 23u) & 255u;
+    // KV writes already round normal values to F16. Keep the full RTE
+    // conversion for arbitrary callers and subnormal/cache edge cases.
+    if ((bits & 8191u) == 0u && exponent >= 113u && exponent <= 142u) {
+        return uintBitsToFloat(bits);
+    }
+    return round_f16_rte(uintBitsToFloat(bits));
+}
+
+float key_dot(uint base) {
+    precise float acc[32];
+    [[unroll]] for (uint s = 0u; s < 16u; s++) acc[s] = 0.0;
+    for (uint k = 0u; k < DIM; k += 16u) {
+        [[unroll]] for (uint s = 0u; s < 16u; s++) {
+            acc[s] = fma(query[k + s], kv_value(base + k + s), acc[s]);
+        }
+    }
+    return reduce_float16(acc);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint row = gl_WorkGroupID.z;
+    if (head >= pc.q_heads || row >= pc.rows) return;
+    uint visible = pc.base_position + row + 1u;
+    uint kv_head = head / (pc.q_heads / pc.kv_heads);
+    uint stride = pc.kv_heads * DIM;
+    uint kv_offset = pc.layer * pc.capacity * stride + kv_head * DIM;
+    uint q_offset = (row * pc.q_heads + head) * DIM;
+    query[lane] = kv_value(pc.q_word + q_offset + lane);
+    barrier();
+
+    for (uint t = lane; t < visible; t += DIM) {
+        scores[t] = key_dot(pc.k_word + kv_offset + t * stride) * pc.scale;
+    }
+    barrier();
+    // Keep exactly the 64-lane compensated softmax tree of the original.
+    if (lane < 64u) {
+        float maximum = -1.0 / 0.0;
+        for (uint t = lane; t < visible; t += 64u) maximum = max(maximum, scores[t]);
+        partial[lane] = maximum;
+    }
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) partial[lane] = max(partial[lane], partial[lane + step]);
+        barrier();
+    }
+    float peak = partial[0];
+    barrier();
+
+    if (lane < 64u) {
+        float sum = 0.0;
+        float error = 0.0;
+        for (uint t = lane; t < visible; t += 64u) {
+            float value = exp_accurate(scores[t] - peak);
+            scores[t] = value;
+            add_pair(sum, error, value, 0.0);
+        }
+        partial[lane] = sum;
+        partial_error[lane] = error;
+    }
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            float high = partial[lane];
+            float low = partial_error[lane];
+            add_pair(high, low, partial[lane + step], partial_error[lane + step]);
+            partial[lane] = high;
+            partial_error[lane] = low;
+        }
+        barrier();
+    }
+    if (lane == 0u) inverse_sum = softmax_inverse(partial[0], partial_error[0]);
+    barrier();
+    uint score_base = pc.scores_word + (row * pc.q_heads + head) * (pc.base_position + pc.rows);
+    for (uint t = lane; t < visible; t += DIM) {
+        float probability = round_f16_rte(scores[t] * inverse_sum);
+        scores[t] = probability;
+        arena.data[score_base + t] = floatBitsToUint(probability);
+    }
+    barrier();
+
+    // One lane per output dimension, retaining the existing 16 streams.
+    precise float acc[32];
+    [[unroll]] for (uint s = 0u; s < 16u; s++) acc[s] = 0.0;
+    for (uint block = 0u; block < visible; block += 16u) {
+        [[unroll]] for (uint s = 0u; s < 16u; s++) {
+            uint t = block + s;
+            if (t < visible) {
+                uint offset = pc.v_word + kv_offset + t * stride + lane;
+                acc[s] = fma(scores[t], kv_value(offset), acc[s]);
+            }
+        }
+    }
+    arena.data[pc.out_word + q_offset + lane] = floatBitsToUint(reduce_float16(acc));
+}

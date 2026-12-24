@@ -175,10 +175,11 @@ fn full_f32(name: &str, occurrence: usize, values: &[f32]) -> io::Result<PathBuf
     } else {
         PathBuf::from(format!("{}.{}.{}.f32", trace.display(), name, occurrence))
     };
-    let mut file = std::fs::File::create(&path)?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
     for value in values {
         file.write_all(&value.to_le_bytes())?;
     }
+    file.flush()?;
     Ok(path)
 }
 
