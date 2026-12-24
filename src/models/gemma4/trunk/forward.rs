@@ -801,6 +801,9 @@ pub(super) fn prefill_matmul_rows(
         }
         return Ok(());
     }
+    // The executor is not the one running this projection, so the input
+    // check is ours to make.
+    ensure_finite_input(name, input)?;
     prepared.prepare(
         input,
         rows,
@@ -854,6 +857,9 @@ fn matmul_group_rows<const N: usize>(
                 .map_err(|error| error.to_string());
         }
     }
+    // The executor is not the one running this group, so the input check
+    // is ours to make.
+    ensure_finite_input(projections[0].0, input)?;
     let need_q8 = projections
         .iter()
         .any(|(_, weight, _)| weight.needs_q8_0_activation());
@@ -958,6 +964,7 @@ pub(super) fn matmul(
             weight.n_out
         ));
     }
+    ensure_finite_input(name, input)?;
     if weight.ggml_type == GGMLType::F32 {
         let values = weight
             .kernel
@@ -1717,6 +1724,27 @@ fn ensure_finite(name: &str, values: &[f32]) -> Result<(), String> {
         }
     }
     let _ = (name, values);
+    Ok(())
+}
+
+/// Reject a non-finite projection input.
+///
+/// The linear executor rejects a non-finite input in every build
+/// (`src/compute/linear.rs`), so the host paths only need the check where
+/// the executor is not the one running the projection: the F32 weights,
+/// the output head and the CPU fallback that follows a device failure. A
+/// non-finite input poisons every tensor downstream, so it has to surface
+/// as an error there instead of travelling into the logits.
+fn ensure_finite_input(name: &str, values: &[f32]) -> Result<(), String> {
+    if let Some((index, value)) = values
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(format!(
+            "{name} received a non-finite input value {value:?} at index {index}"
+        ));
+    }
     Ok(())
 }
 
