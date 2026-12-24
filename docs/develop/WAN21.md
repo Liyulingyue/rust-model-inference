@@ -118,6 +118,12 @@ GGUF）逐检查点比对 **45/45 过**：`noise` 与 `patch` 逐位相同、`te
 （与 96×64 那档记的 3.6900e-06 一致）、`latent.3` 7.27e-4、`decoded` 8.48e-4、成片
 `normalized_rmse` 5.42e-3（阈值 0.03）。
 
+**但速度差官方一个量级**（同一块 GPU、同一份权重、同一画布、同一份噪声、同样的 4 步）：
+DiT **慢 18.6×**（3 777.8 s vs 203.0 s）、VAE **慢 8.0×**（493.8 s vs 61.5 s）、合计
+**慢 16.2×** ⇒ **默认档 50 步要 10 h 36 min，官方 PyTorch 约 43 min**。差距在 **kernel 质量**
+上（注意力是 PyTorch 的 flash SDPA，我们是自写 shader；线性层是 cuBLAS 对自写 shader；
+VAE 卷积是 cuDNN 对自写 shader），不在算法上 ⇒ **TODO-144** 记着这件事与该怎么做。
+
 ## F32 最小样例
 
 2026-12-17，Apple M4，16 GiB 统一内存，macOS 27.2.1，Vulkan Loader 1.4.363 与 MoltenVK 1.4.2。测量使用 F32、16×16、5 帧、4 步 UniPC、CFG 5、shift 5、seed 42、batch 1。墙钟包含启动、加载、推理和 MP4 编码。每项为单次诊断测量，期间有其他验证任务。[原始时长和计数](../../tools/oracle/wan21/performance.json)

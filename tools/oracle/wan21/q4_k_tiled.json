@@ -843,8 +843,30 @@
       "extrapolation_error": 0.0022,
       "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
     },
+    "vs_pytorch_cuda": {
+      "note": "Same machine, same GPU, the same Q4_K GGUF, the same canvas, the same noise file, the same four steps and the same guidance. The reference is the official Wan PyTorch on CUDA; the candidate is this repository on Vulkan. Both runs write the same trace (about 2.5 GB over four steps, a few seconds each), so the trace does not decide the ratio.",
+      "steps_4": {
+        "dit": {"candidate_s": 3777.8, "reference_s": 203.0, "slower_by": 18.61},
+        "vae": {"candidate_s": 493.8, "reference_s": 61.5, "slower_by": 8.03},
+        "total": {"candidate_s": 4271.6, "reference_s": 264.5, "slower_by": 16.15}
+      },
+      "steps_50": {
+        "candidate_wall": "10:35:41",
+        "candidate_s": 38141,
+        "reference_s": 2650,
+        "reference_note": "extrapolated from the four step run; the fifty step run needs no trace, so the reference would be faster than the extrapolation",
+        "slower_by": 14.4
+      },
+      "attribution": [
+        "Attention: 32 760 tokens over 40 heads, quadratic. The reference uses the flash or memory efficient SDPA of PyTorch, a Triton template jitted for sm_121; this repository uses its own Vulkan shader.",
+        "Linear layers: the reference uses cuBLAS; this repository uses its own shader plus the weight uploads and the read back.",
+        "Convolutions in the VAE: the reference uses cuDNN; this repository uses its own shader."
+      ],
+      "caveat": "The difference is in the kernels, not in the algorithm: the schedule, the sampler, the guidance, the weights, the canvas and the frame count are the same on both sides. The gap is what TODO-144 is about."
+    },
     "notes": [
       "The default canvas runs: the peak resident set is 13.1 GiB, the device attention is tiled, and nothing runs out of memory.",
+      "The default canvas is correct but not usable: it is 16 times slower than the official PyTorch on the same GPU, so it serves as a correctness baseline only (TODO-144).",
       "The thread count does not matter: 8, 16 and 20 threads differ by under two percent, because the projections and the attention are on the device.",
       "The strict Vulkan backend is two percent slower than the auto backend at this canvas.",
       "The largest lever left is the sampler: the conditional and the unconditional branch are two separate forwards, so batching them into one would nearly halve the time.",
