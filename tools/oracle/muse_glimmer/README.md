@@ -1,0 +1,34 @@
+# Muse Glimmer 1.5 Oracle
+
+使用 [llama.cpp d5805a310531](https://github.com/ggml-org/llama.cpp/tree/d5805a310531ead22814f7be4c148252bb0bcb4b)。这一版本同时支持 `muse-glimmer` 文本和 [1.5 投影器](https://github.com/ggml-org/llama.cpp/pull/35153)。主权重及投影器的 revision、SHA-256 和覆盖矩阵见[验证记录](validation.md)。
+
+在该版本的 llama.cpp 构建完成后，用仓库根目录下的命令编译对照程序。构建参数使用 `-DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF`。
+
+```sh
+llama_dir=/path/to/llama.cpp
+c++ -O2 -std=c++17 -Wno-deprecated-declarations \
+  -I"$llama_dir/include" -I"$llama_dir/ggml/include" -I"$llama_dir/tools/mtmd" \
+  -L"$llama_dir/build/bin" -Wl,-rpath,"$llama_dir/build/bin" \
+  tools/oracle/muse_glimmer/logits.cpp -lmtmd -lllama -lggml -lggml-base -o /tmp/muse-oracle
+
+cargo build --locked --profile release-fast --features vulkan,parity-trace \
+  --bin rust-model-inference --bin rust-model-server
+
+printf 'The capital of France is' > /tmp/muse-prompt.txt
+/tmp/muse-oracle "$model" /tmp/muse-prompt.txt 8 8 64 f32 /tmp/muse-reference.f32 \
+  > /tmp/muse-reference.ids
+RMI_PARITY_TRACE=/tmp/muse-rust.jsonl RMI_COMPUTE_TRACE=1 \
+  target/release-fast/rust-model-inference --model "$model" --threads 8 --compute cpu \
+  --max-context 512 --kv-cache f32 --prefill-batch-size 64 --temp 0 --max-tokens 8 --bench \
+  --prompt "$(cat /tmp/muse-prompt.txt)"
+python3 tools/oracle/muse_glimmer/compare.py \
+  /tmp/muse-reference.ids /tmp/muse-reference.f32 /tmp/muse-rust.jsonl
+```
+
+`logits.cpp` 的末尾可追加 `MMPROJ MEDIA` 来运行 llama.cpp 的视觉通路。参考提示使用模型模板渲染的文本和一个图像 `<|patch|>` 或视频 `<|video|>` 标记。`compare.py --media` 核对展开后的 token IDs 与长度。新一轮写入 trace 时使用新路径。双方使用同一日期，图片用例和低预算视频用例设 `--no-thinking`，高预算视频设 `--thinking`。配套的原始 CLI 提问、像素及 token 数见[实测输入](validation.md#实测)。
+
+单张图片可额外检查投影向量。先创建一个空目录作为 `MUSE_ORACLE_TRACE_DIR`，将它传给 C++ 进程。Rust 的 `RMI_PARITY_FILTER` 中保留 `muse-glimmer.vision`。给 `compare.py` 追加 `--media --projection "$MUSE_ORACLE_TRACE_DIR/projected.f32"`。`projection` 独立报告相对 L2 与最大绝对误差，`shared_history` 给出每一步 logits 的相对 L2、最大绝对误差和 KL。
+
+`compare.py` 在输入 ID、生成 ID 或 logits 数值门槛未通过时返回 1。首次 greedy 分歧仍使用相同的历史，之后的步只记录 ID。定位首个分叉时可在上面的参考命令前设置 `MUSE_ORACLE_NO_REPACK=1 MUSE_ORACLE_TRACE_DIR=/tmp/muse-layers`，先创建该目录。Rust 设置 `RMI_PARITY_FILTER=muse-glimmer.embd_norm,muse-glimmer.attn_norm,muse-glimmer.Qcur,muse-glimmer.attn_out,muse-glimmer.ffn_gate,muse-glimmer.l_out`。对照第一层、第一个全局层和随后的滑窗层，以及所有 residual。最后一层参考仅导出最后一行。
+
+[使用说明](../../../docs/develop/MUSE_GLIMMER.md)包含 CLI 与 HTTP 启动命令。转换原始 BF16 safetensors 可用 [convert.sh](../../converter/muse_glimmer/convert.sh)，它使用同一版 llama.cpp 的转换器完成 Q/K 排列、RMSNorm 折叠和双帧卷积权重导出。
