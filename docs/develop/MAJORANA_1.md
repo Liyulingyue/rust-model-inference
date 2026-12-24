@@ -1,0 +1,27 @@
+# Majorana 1
+
+Majorana 1 is a packed 1.716-bit text release of the Inkling 2 loop model.
+The repository supports it through a verified materialization step followed by
+the existing `inkling2_loop` GGUF runtime.
+
+```bash
+python3 -m tools.converter.majorana_1.materialize \
+  models/Majorana-1 models/Majorana-1/materialized --threads 6
+python3 -m tools.converter.majorana_1.convert \
+  models/Majorana-1/materialized \
+  models/Majorana-1/gguf/Majorana-1-BF16.gguf \
+  --llama-cpp /path/to/llama.cpp --outtype bf16
+target/release-fast/rust-model-inference \
+  --model models/Majorana-1/gguf/Majorana-1-BF16.gguf \
+  --prompt 'The capital of France is' --max-tokens 6 --temp 0
+```
+
+Use `--compute cpu`, `--compute auto`, or `--compute vulkan` with a Vulkan
+build. The model is text-only with the published Majorana asset because its
+vision and MTP weights are not included. The current validation scope and
+remaining matrix rows are in [the oracle record](../../tools/oracle/majorana_1/validation.md).
+
+The BF16 and Q4_K mixed exports have been exercised on real weights. Q4_K keeps
+the 1,152-wide expert down projection in Q8_0 because a 256-value K block does
+not divide that row width. The Auto and strict Vulkan paths offload the output
+projection and leave the loop, attention, routing, and experts on the CPU.
