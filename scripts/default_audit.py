@@ -72,6 +72,8 @@ BASELINE = [
     "src/core/tokenizer/mod.rs::EncodeOptions",
     "src/core/tokenizer/ugm.rs::NaiveTrie",
     "src/format/ggufrs.rs::ExportOptions",
+    "src/models/ace_music/conditions.rs::Condition",
+    "src/models/ace_music/plan.rs::Plan",
     "src/models/arktts/device.rs::Arena",
     "src/models/arktts/mod.rs::Sampling",
     "src/models/arktts/transformer.rs::Cache",

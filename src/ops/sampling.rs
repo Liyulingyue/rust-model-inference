@@ -339,22 +339,38 @@ impl LlamaSampler {
         self.all_tokens.extend_from_slice(prompt_tokens);
     }
 
+    /// The draw the sampler would use.
+    ///
+    /// It is seeded from the token history, so a prompt is reproducible.
+    /// The speculative path needs the same number for its own draw.
+    pub fn rng(&self, temperature: f32) -> u64 {
+        if temperature <= 0.0 {
+            return 0;
+        }
+        // Deterministic per prompt: seed from the full token history.
+        let mut rng = 0u64.wrapping_add(0x9E3779B97F4A7C15);
+        for &t in &self.all_tokens {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(t as u64);
+        }
+        rng
+    }
+
+    /// Record a token that was committed without being drawn here.
+    ///
+    /// The speculative path commits the tokens the draft proposed; the
+    /// history is what seeds the next draw, so those tokens have to be in
+    /// it.
+    pub fn commit(&mut self, token: u32) {
+        *self.token_counts.entry(token).or_insert(0) += 1;
+        self.all_tokens.push(token);
+    }
+
     /// Sample the next token id from `logits`.
     pub fn sample(&mut self, logits: &mut [f32], temperature: f32, repetition_penalty: f32) -> u32 {
         apply_repetition_penalty(logits, &self.token_counts, repetition_penalty);
-        let rng_u64 = if temperature <= 0.0 {
-            0
-        } else {
-            // Deterministic per prompt: seed from the full token history.
-            let mut rng = 0u64.wrapping_add(0x9E3779B97F4A7C15);
-            for &t in &self.all_tokens {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(t as u64);
-            }
-            rng
-        };
+        let rng_u64 = self.rng(temperature);
         let chosen = sample_llama_cpp(logits, self.top_k, self.top_p, temperature, rng_u64) as u32;
-        *self.token_counts.entry(chosen).or_insert(0) += 1;
-        self.all_tokens.push(chosen);
+        self.commit(chosen);
         chosen
     }
 }

@@ -14,6 +14,7 @@ pub enum HybridTextModel<'a> {
     Qwen4(Qwen4Model<'a>),
     Edge0(Edge0Model<'a>),
     SenseNova(crate::models::sensenova_loop::SenseNovaLoopModel<'a>),
+    AceMusic(crate::models::ace_music::session::AceMusicModel<'a>),
 }
 
 impl<'a> HybridTextModel<'a> {
@@ -34,7 +35,21 @@ impl<'a> HybridTextModel<'a> {
                 Ok(Self::Qwen35(crate::models::edgeinstant::thinker(source)?))
             }
             Some("edge0") => Ok(Self::Edge0(Edge0Model::from_source(source)?)),
+            Some("ace_music") => Ok(Self::AceMusic(
+                crate::models::ace_music::session::AceMusicModel::from_source(source)?,
+            )),
             arch => Err(format!("Unsupported hybrid architecture: {arch:?}")),
+        }
+    }
+
+    /// Tell the model how many token positions it has to cover.
+    ///
+    /// The ACE-Music package builds its loop's initial state table from the
+    /// KV cache's capacity, which the caller only knows after the model is
+    /// loaded.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        if let Self::AceMusic(model) = self {
+            model.set_capacity(capacity);
         }
     }
 
@@ -44,6 +59,7 @@ impl<'a> HybridTextModel<'a> {
             Self::Qwen4(model) => model,
             Self::Edge0(model) => &model.trunk,
             Self::SenseNova(model) => &model.trunk,
+            Self::AceMusic(model) => &model.trunk,
         }
     }
 }
@@ -70,6 +86,9 @@ impl<'m> HybridTrunkModel<'m> for HybridTextModel<'m> {
                 model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
             }
             Self::SenseNova(model) => {
+                model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
+            }
+            Self::AceMusic(model) => {
                 model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
             }
             Self::Edge0(model) => {

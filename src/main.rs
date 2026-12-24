@@ -19,6 +19,8 @@ MTP draft head: --mtp-draft N turns the Qwen3.5 decode into a speculative one: t
 Chat template: --jinja renders the GGUF's own `tokenizer.chat_template` (a Jinja2 program) with minijinja instead of the built-in per-architecture builder; --chat-template-file <path.jinja> overrides it and implies --jinja. --chat-template <name> still selects a built-in preset (chatml/llama3/gemma/lfm2/glm4/exaone/phi/none). Both are off by default, so token ids are unchanged unless you ask. tests/jinja_chat_template_ab.rs compares the two paths on real GGUFs: Qwen3 is asserted to match token for token, and LFM2.5 records a known divergence where the template is the correct one.\n\nLongCat Image Edit: --kind edit|turbo --model <transformer.gguf> --components <dir> --input <image.png> --instruction TEXT --out edited.png [--side 1024] [--steps N] [--guidance F32] [--seed N]; <dir> holds text_encoder/, vae/ and tokenizer/ safetensors, shared by both kinds; the two kinds use different Flux schedules so the step/guidance defaults differ (Edit 50/4.5, Turbo 8/1.0)\n\nQwen-Image-2.1 / Turbo: add --qwen-image-turbo for the Turbo checkpoint (fixed 8-step schedule, CFG 1); --model <qwen-image-2.1-Q8_0.gguf> --text-encoder <Qwen3-VL-8B.gguf> --vae <Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors> --prompt TEXT --out image.png [--width N --height N --steps N --cfg N --seed N] [--image reference.png --mmproj vision.gguf --reference another.png]\nAstronex-World: --astronex --model <Astronex-World-BF16.gguf> --mmproj <mmproj-Astronex-World.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps 8 --cfg-scale N --seed N] [--image first-frame.png] | T2V or first-frame I2V; causal 8-frame blocks, 20-frame KV window, 8-step Flow-UniPC; add --gpu with the Vulkan build; writing the video needs ffmpeg on PATH\n\nUnlimited-OCR-2: --model <official-safetensors-directory-or-native.gguf> --image first.png [--reference next.png ...] [--prompt TEXT] [--max-tokens N] [--max-context N] [--out result.txt --overwrite] | 1024px base, greedy OCR; --compute auto / --gpu hybrid offload; --compute vulkan requires a usable device and moves the linear projections only; CLI/HTTP OCR; see tools/oracle/unlimited_ocr/README.md\n\nMage-Flow: --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> --prompt TEXT --out image.png [--resolution N | --width N --height N] [--steps N --cfg N --seed N --noise fixed.f32] [--image reference.png --mmproj vision.gguf --reference another.png]\n\nSenseNova-U1.6-8B-MoT: --model <dir>/SenseNova-U1.6-8B-MoT-Q8_0.gguf --prompt TEXT --out image.png [--width N --height N (multiples of 32) --steps N --cfg F32 --seed N] | single unified GGUF (Qwen3-8B dual-branch trunk + two vision embedding towers + pixel-space ConvDecoder head, no VAE); the tokenizer files (vocab.json/merges.txt) are read from the directory holding --model; --compute auto / --gpu with the Vulkan build offloads the linear projections to the device (attention/conv/decoder stay on the host); text-to-image only (no --image/--reference, no think mode)\n\nRerank mode: --rerank --rerank-query <TEXT> [--rerank-doc <TEXT> ...] | [--rerank-documents <FILE>] [--rerank-instruction <TEXT>] [--rerank-max-tokens N] | cross-encoder scoring; backend picked by GGUF arch (jina-bert-v2 + cls.weight/cls.bias → bert forward, qwen3 + cls.output.weight + pooling_type=4 → qwen3 trunk + 2-class head); one sigmoid'd score per document in [0, 1]\n\nJEV mode: --jev --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | single-forward-pass decision scoring over candidate labels A/B/C/…\n\nJEV grouped: --jev --jev-multi [--jev-option <pos> --jev-option <neg> ...] (pairs) or --jev-block <label> --jev-option <a> [--jev-option <b> ...] (blocks)\n\nServer mode: --serve [--host 0.0.0.0] [--port 8080] --model <path> [--mmproj ...] [--tts] [--embedding] | Image generation (P-JiT, Z-Image, ERNIE-Image): --serve --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> serves POST /v1/images/generations; the model is recognized by its weights, and the prompt comes with the request\n\nCLM mode: --jev --clm-head <clm-heads.gguf> --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | cosine scoring via CLM projection heads on the chosen encoder (state = context, blank line, question; candidates verbatim\n\nGLiNER2 mode: --jev --gliner2-decide --model <gliner2-decide.gguf> --jev-context <text> [--gliner2-schema <json> | --jev-question <name> --jev-option <a> [--jev-option <b> ...]] | one DeBERTa-v3 pass scores every label of every task; --gliner2-schema takes a classify_text-shaped mapping: {intent: [a, b], aspects: {labels: [x], multi_label: true, cls_threshold: 0.4}}
 
 Sophon Thinker audio input uses --audio-mmproj <audio-projector.gguf>.\n\n
+ACE-Music-V1-Flash song mode: --song --model <ace.gguf> --caption TEXT [--lyrics TEXT] --out song.wav [--duration SECONDS] [--bpm N] [--keyscale S] [--timesignature S] [--language CODE] [--seed N] [--steps N] [--sampler euler|ab3|midpoint] [--no-streaming] [--song-drafter] [--threads N] | 48 kHz stereo music: the language model writes the plan and the music tokens, the diffusion transformer turns them into latents and the spectrogram decoder renders them; the song is rendered window by window (the upstream's streaming recipe) unless --no-streaming asks for one pass over the whole song; the decoder's convolutions run in the plane-wise form, so a song renders in seconds on the CPU; --song-drafter decodes the music stage with the package's DSpark draft (off by default: on the CPU the speculation is slower than the plain decoding); HTTP POST /v1/audio/song takes the same fields; see tools/oracle/ace_music/README.md
+
 PiVo-1.4M: --tts --model pivo-F32.gguf --prompt TEXT --out speech.wav [--voice Pi|Vo] [--speed 0.5..2] [--pronunciations JSON] | English, 16 kHz mono; bundled vocoder, no --mmproj; CPU/Auto; HTTP /v1/audio/speech; see tools/oracle/pivo/README.md
 
 Underdog-Woof: --tts --model woof-f32.gguf --prompt TEXT --out speech.wav [--voice juno|mira] [--seed U32] [--temperature 0.5] | English, 24 kHz mono; bundled decoder, no --mmproj; HTTP /v1/audio/speech accepts voice, seed, temperature, normalize and response_format wav|pcm
@@ -30,6 +32,7 @@ enum DispatchMode {
     DreamX,
     QwenDrive,
     Yue2,
+    Song,
     Tts,
     Laya,
     Timestral,
@@ -47,6 +50,8 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
         DispatchMode::QwenDrive
     } else if options.yue2 {
         DispatchMode::Yue2
+    } else if options.song {
+        DispatchMode::Song
     } else if options.tts && options.edgeinstant_voice.is_none() {
         DispatchMode::Tts
     } else if options.laya_request.is_some() {
@@ -636,6 +641,14 @@ fn main() {
             std::process::exit(2);
         })
     };
+    let ace_music_options = if early_auk_arch.is_some() {
+        None
+    } else {
+        app::ace_music_cli_options(&options).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        })
+    };
     let z_image_options = if yue2_options.is_none() && early_auk_arch.is_none() {
         app::z_image_cli_options_with_sampling(&options, ranked_sampling).unwrap_or_else(|error| {
             eprintln!("{error}");
@@ -699,6 +712,13 @@ fn main() {
         DispatchMode::Yue2 => {
             app::run_or_exit(app::run_yue2_cli(
                 yue2_options.expect("validated YuE2 options"),
+                n_threads,
+            ));
+            return;
+        }
+        DispatchMode::Song => {
+            app::run_or_exit(app::run_ace_music_cli(
+                ace_music_options.expect("validated ACE-Music options"),
                 n_threads,
             ));
             return;
@@ -1711,7 +1731,7 @@ fn main() {
         app::run_or_exit(validate_speculative_arch(arch, &options));
         if matches!(
             arch,
-            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "ace_music"
         ) {
             // `--mtp-draft` turns the decode into a speculative one: the
             // MTP draft head proposes tokens and the target verifies them.
