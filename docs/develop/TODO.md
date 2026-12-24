@@ -156,6 +156,33 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （设备确实会让没有依赖的 dispatch **部分重叠**：把共享专家的 gate_up 再录一遍、
       deferred、中间无 barrier，两次的 wall 是 26.0 + 16.4 µs 而不是 26.0 × 2，合起来
       99 GB/s 比单个的 81 GB/s 高。重叠本身可行，但把它接到链上就亏。）
+      **更正与补充（2026-12-24）：「保持设备接线」与「scale 在哪边」是两件事。**
+      上一条把「scale 留在 host」写成了唯一的做法，其实那是**接线之后的一个选择**：
+      设备仍然算共享专家的两个投影（接线不变），只是 scale 由谁算可以是变体。新增
+      开关 `RMI_QWEN4_VULKAN_SHARED_SCALE=host|device`（**默认 host**）：`device` 时
+      设备连 gate 的 F32 点积、sigmoid 与 `out += scale * term` 一起做，host 一行
+      都不碰。
+      **设备端可以做到逐位相同，但要两件事**：① gate 的点积必须按 host 的**左到右**
+      顺序（host 的 NEON 是「每 4 个乘积分开乘、分开加」，见
+      `src/ops/kernel/f32/neon.rs`）→ 新 shader `f32_dot_scale.comp`：**乘积并行算、
+      lane 0 顺序相加**（顺序不能拆，但乘积可以并行）；② **设备的 f32 除法不是正确
+      舍入**（实测约 **1/8** 的参数差 1 ULP）→ 商要在 **f64** 里取、再舍入一次到 f32
+      （单次舍入 vs 双重舍入的差别约 1/5 亿，可忽略）。exp 用仓库已有的
+      `glibc_expf.glsl`（glibc `expf` 的逐位转写，需 `shaderFloat64`；本机支持，
+      不支持的设备自动留在 host）。**没有 `shaderFloat64` 的设备走 host 那条**。
+      **判据**：新夹具 `qwen4_shared_gate_and_scale_match_the_host`（4096 行）——
+      gate 与 scale 都与 host **0 个元素不同**；金标准门禁 **8/8**（device 变体在
+      修掉除法之前是 5/8，capital/code/science 三题不同）。
+      **测到的**：device 变体端到端 **61.8 ms/token**，host 变体 **47.9** → **慢
+      29%**（8 轮逐轮轮换取中位：48.16 / 47.89 / 61.84）。**慢的原因不是 kernel**：
+      GPU 时间戳上 dot 24 µs + scale_add 4 µs，而**链上多出的 dispatch 让 host 早到
+      早等**——fence 等待 +240 µs/提交（1538.8 → 1938.1 ms / 1666 次提交），stage
+      trace 上 attention 段 3.5 → 10 ms/token。对照实验：给 host 变体**加一个无害的
+      额外 dispatch**只多 0.6 ms/token（48.3 vs 47.9），所以不是 dispatch 的数量，
+      是**host 不再读回 term 之后，链的时序变了**。
+      **结论**：**scale 留在 host**（默认）；`device` 变体留着——它是「设备端能逐位
+      复现 host 的 sigmoid」这件事的证据，也是以后链的时序改了之后可以重测的开关。
+
       **还开着**：① **x86 上核对 host 的 AVX2 Q8_0 kernel 的尾部行归约**（不足 4 行
       一组的走单个累加器，与设备的 mode-8 不同；本模型的 512/2048 行都能被 4 整除，
       尾部不出现，但没有在 x86 上验过）→ 核对后把 `RMI_QWEN4_VULKAN_SHARED` 默认

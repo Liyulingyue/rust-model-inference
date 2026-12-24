@@ -437,6 +437,49 @@ mode-8 相同（`hsum_ps` 的形状一样），但它的**尾部行**（不足 4
 跑在第 ~28 个 token 就分岔）。所以逐字对比只能当「这次碰巧一样」的旁证，判据要用
 **逐位的夹具**与**金标准门禁**。
 
+### 判决实验（2026-12-24）：scale 在 host 还是在设备，是接线之后的另一个开关
+
+上一节把「scale 留在 host」写成了唯一的做法，其实**「保持设备接线」与「scale 由谁
+算」是两件事**：设备照样算共享专家的两个投影（接线不变），scale 的位置只是接线
+之后的一个变体。新增开关 `RMI_QWEN4_VULKAN_SHARED_SCALE=host|device`，**默认 host**；
+`device` 时设备连 gate 的 F32 点积、sigmoid 与 `out += scale * term` 一起做，host 一行
+都不碰（host 不再读回 term）。
+
+**设备端可以做到逐位相同，但有两道坎**：
+
+1. **gate 的点积顺序**。host 的 NEON 是「每 4 个乘积分开乘、分开加、左到右累加」
+   （`src/ops/kernel/f32/neon.rs`），所以设备不能按树相加。新 shader
+   `f32_dot_scale.comp`：**乘积并行算、lane 0 顺序相加**（顺序不能拆，乘积可以并行）。
+   一个 lane 自己串行读 2048 个权重时是**访存延迟**受限（实测 ~275 µs/层），
+   改成并行算乘积后降到 **24 µs**。
+2. **设备的 f32 除法不是正确舍入**。`1 / (1 + exp(-gate))` 里，exp 与加法都与 host
+   逐位相同（用仓库已有的 `glibc_expf.glsl` 转写 glibc 的 `expf`，需 `shaderFloat64`），
+   但**除法**在约 **1/8** 的参数上差 1 ULP → scale 差 1 ULP → 整行差 → 门禁 5/8
+   （capital / code / science 三题不同）。改法：**商在 f64 里取，再舍入一次到 f32**
+   （单次舍入 vs 双重舍入的差别约 1/5 亿）→ 512 个 gate 上与 host **0 个不同**。
+
+**判据**：新夹具 `qwen4_shared_gate_and_scale_match_the_host`（4096 行）—— gate 与
+scale 都与 host **0 个元素不同**；金标准门禁 **8/8**（三个变体：SHARED=0、
+SHARED=1+scale=host、SHARED=1+scale=device 全过）。
+
+**测到的**（8 轮逐轮轮换，取中位，32 token greedy）：
+
+| | ms/token |
+| --- | ---: |
+| `RMI_QWEN4_VULKAN_SHARED=0` | 48.16 |
+| `RMI_QWEN4_VULKAN_SHARED=1` + `SCALE=host` | **47.89** |
+| `RMI_QWEN4_VULKAN_SHARED=1` + `SCALE=device` | **61.84（慢 29%）** |
+
+**慢的原因不是 kernel**：GPU 时间戳上 dot 24 µs + scale_add 4 µs。真正的账在
+**链的时序**上 —— fence 等待 1538.8 → 1938.1 ms（1666 次提交，+240 µs/提交），
+stage trace 上 attention 段 3.5 → 10 ms/token：**host 提前做完，得多等设备**。
+对照实验：给 host 变体**加一个无害的额外 dispatch**只多 0.6 ms/token
+（48.3 vs 47.9），所以**不是 dispatch 的数量**，是 host 不再读回 term 之后链的
+等待位置变了。
+
+**结论**：**scale 留在 host**（默认）。`device` 变体留着：它是「设备端能逐位复现
+host 的 sigmoid」这件事的证据，也是以后链的时序改了之后可以重测的开关。
+
 ### 判决实验：设备端每层的时间去哪了
 
 设备链的 decode 是 41 层 × 每层一次提交。**每层 1600 µs 的分布**（分相实测，每段
@@ -882,6 +925,12 @@ workgroup ✓，96% 的设备闲着 ✓，带宽只有 ~40 GB/s ✓（上限 ~25
 # 设备链（一次提交覆盖一层）
 RMI_QWEN4_VULKAN_CHAIN=1 <cli> --model <gguf> --prompt '你好，请介绍一下你自己。' \
   --max-tokens 32 --temp 0 --compute auto --max-context 128 --threads 16
+
+# 共享专家上设备（默认关），scale 的位置是另一个开关（默认 host）
+RMI_QWEN4_VULKAN_CHAIN=1 RMI_QWEN4_VULKAN_SHARED=1 \
+  RMI_QWEN4_VULKAN_SHARED_SCALE=host|device <cli> --model <gguf> \
+  --prompt '你好，请介绍一下你自己。' --max-tokens 32 --temp 0 --compute auto \
+  --max-context 128 --threads 16
 
 # 提交数与每次提交的分解
 RUST_GPU_SUBMIT_TRACE=1 <cli> --model <gguf> --max-tokens 2 --compute auto
