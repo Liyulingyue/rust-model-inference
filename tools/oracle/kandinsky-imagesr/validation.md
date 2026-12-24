@@ -1,5 +1,33 @@
 # Kandinsky ImageSR 2.0 validation
 
+The current contract pin is ModelScope `e71c10730bc3a65a65742e97d110ff517397544d`, GGUF `c00b2b5c9a3406f67d7eea096036506e3b69dbe4`, and reference source `83ef6c71adf153be4a8c7ef1bef62a26a72ccb18` (Kandinsky ImageSR 1.2.0). The sections below dated before 2026-12-24 record the earlier 1.1.1 pin; their retained traces remain historical evidence, while the current pin is revalidated here.
+
+## v1.2.0 revalidation on Apple M4
+
+On 2026-12-24, an Apple M4 with 16 GiB unified memory (macOS 27.2, arm64, MoltenVK) verified the three release hashes: transformer `ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af`, VAE `f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3`, and Q8_0 GGUF `4e56a9da4e37f0114283d2a62bdcf240a7047a3e2252d9fd73568b8f4aff5ac7`. The reference used the 30,281-byte wheel `1f0de54f72a80e4f63c994a4f1709d17fbde1ac6d8e8711f9061a300fb6bfffc`, built from source `83ef6c71`, with PyTorch 2.10.0, Diffusers 0.43.0, transformers 5.24.1, and gguf 0.19.0. The official MPS reference ran without device-guard patching; only BF16 non-linear GGUF buffers were materialized before the official loader.
+
+The 157 × 113 fixture was used at ×1 and ×2, and the 257 × 113 fixture at ×4. CLI and HTTP used `--threads 8`, creativity 4 (`t=0.15`), and the same input and weights. Timings include parity tracing; CLI timings include model load and PNG output, HTTP timings start after server startup. Auto recorded Vulkan plus CPU operators and 11,565 device submissions per ×1/×2 render (23,129 for ×4); strict Vulkan recorded 12,077.
+
+| Transformer | Backend | CLI | HTTP | CLI/HTTP decoded RGB | PNG PSNR / max RGB | VAE encode relative RMSE | DiT prediction relative RMSE | Corrected latent relative RMSE | Wall time CLI / HTTP |
+| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Released BF16 | Auto | Pass | Pass | Identical (`685ec26b…`) | 55.99361 dB / 6 | 0.0106367 | 0.0837896 | 0.0152034 | 248.90 / 245.25 s |
+| Released BF16 | Strict Vulkan | Pass | Pass | Identical (`afd42e5d…`) | 55.99386 dB / 6 | 0.0106367 | 0.0837896 | 0.0152034 | 245.02 / 245.72 s |
+| Released BF16 | CPU | Pass | Pass | Identical (`cce06042…`) | 54.93173 dB / 18 | 0.0142335 | 0.0709971 | 0.0175350 | 904.38 / 1230.20 s |
+| Released Q8_0 | Auto | Pass | Pass | Identical (`ca01bffe…`) | 55.68031 dB / 11 | 0.0106367 | 0.0842701 | 0.0152440 | 1300.59 / 1380.51 s |
+| Released Q8_0 | Strict Vulkan | Pass | Pass | Identical (`e7be900c…`) | 55.68008 dB / 11 | 0.0106367 | 0.0842701 | 0.0152440 | 1305.81 / 1074.88 s |
+
+The exact tile check passed at 0. The corrected latent and final PNG passed their fixed gates. The diagnostic DiT-prediction gate (0.06) remained over tolerance. This is an input-sensitive intermediate: two official references using the same weights and source but PyTorch 2.10 versus 2.16 differ by 0.0266 at VAE encode and 0.0922 at DiT prediction, while their final PNGs differ by 54.38 dB PSNR. The native result is therefore closer to the pinned 2.10 reference at DiT prediction than the 2.16 reference is, and the task output remains above 55 dB. The gate is retained as a diagnostic failure rather than converted into a bitwise requirement.
+
+One first Q8_0 strict Vulkan HTTP attempt returned HTTP 500 after 1169.39 s and 5,648 device submissions with `compute device failure: GPU fence wait failed (ERROR_DEVICE_LOST)`. Two isolated reruns completed at 1074.88 s and 1088.84 s (the latter under `caffeinate`), both with 12,077 submissions and decoded RGB SHA-256 `e7be900c…`, identical to the strict CLI. This remains an intermittent MoltenVK device-loss observation on this M4; the successful reruns do not erase the failed attempt.
+
+The ×4 BF16 Auto path exercised two tiles on the 257 × 113 fixture. CLI and HTTP both produced 1028 × 452 RGB with identical decoded SHA-256 `e108285f…`, 23,129 device submissions, and 55.89337 dB overall / 55.89671 dB in the overlap (maximum RGB error 4). Both tile extractions were exact; corrected-latent relative RMSE was 0.03858 and 0.03489 (both within 0.04), while VAE encode was 0.02857 / 0.02885 and DiT prediction was 0.09260 / 0.07254. CLI and HTTP wall times were 464.88 s and 454.03 s.
+
+The ×1 BF16 Auto path produced the 157 × 113 output through both entries with identical decoded SHA-256 `5fac1f87…`, 11,565 device submissions, and 54.89962 dB PSNR (maximum RGB error 4). Its exact tile check passed; VAE encode and corrected-latent relative RMSE were 0.02192 and 0.02281, while the DiT diagnostic was 0.06617. CLI and HTTP wall times were 242.10 s and 236.32 s.
+
+On the rebuilt binary, HTTP boundary checks returned 400 for factor 3, 422 for an unknown option, 404 on `/v1/images/generate`, and 400 before decoding pixels for a 1025 × 1024 input at ×4 (`Kandinsky ImageSR HTTP requests are limited to 16 Mi output pixels`). A real render disconnected after 35 s; device submissions stopped at 5,889 and remained there for a 15 s stable window. A second valid request was accepted at 70 s total (35 s after disconnect), and `/health` remained 200. This exercises the cooperative cancellation path between VAE/DiT blocks and proves the single-generation slot is released only after the worker exits.
+
+The v1.2 decoder runs GroupNorm under BF16 autocast and keeps its F32 output before the next convolution on CUDA, ROCm, and MPS. Native code now preserves that boundary; the encoder continues to match MPS BF16 GroupNorm's F32-moment/BF16-output path. A unit test pins both cast points.
+
 Validation host on 2026-11-30 was Linux x86_64 with AMD EPYC 9334 and AMD Radeon Graphics (RADV NAVI31, Mesa 25.2.8). The fixed PyTorch reference ran on the same GPU with ROCm 7.2.4. Model weights and trace blobs were stored on the validation host. See [weights and reproduction](README.md).
 
 ## Calibration and review fixes

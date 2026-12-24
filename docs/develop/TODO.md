@@ -1606,21 +1606,17 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
       时间戳 marker、占位符 ID），再更新模型列表。
 
-- [ ] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — 16 MiB 输入可解码成
-      64 Mi 像素；`Blend` 为整图分配约 1 GiB，单渲染 slot + `spawn_blocking` 没有
-      timeout，极端长宽比可产生数万 tile。先决定 HTTP 专用上限/超时，再保留 CLI 的
-      64 Mi。详见 [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
+- [x] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — HTTP 已限制为 16 Mi
+      输出和 64 tile，并在 DiT/VAE 块间协作取消；CLI 保留 64 Mi。详见
+      [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
 
-- [ ] **Kandinsky ImageSR：未接入设备投影 stale 检查** — upstream 已给
-      `LinearExecutor` 增加 `enable_device_check()`，ImageSR 的 DiT/VAE executor 没有
-      调用；attention 有 sampled CPU 检查，projection 没有同类保护。评估 strict
-      Vulkan 下是否 opt-in（只覆盖 BF16），或记录不启用理由。详见
+- [x] **Kandinsky ImageSR：未接入设备投影 stale 检查** — 明确不启用全量 CPU
+      投影复核；理由与量化权重边界已写入模型代码和验证记录。详见
       [TODO-092](#todo-092-kandinsky-imagesr未接入设备投影-stale-检查)。
 
-- [~] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
-      `for_each_chunk_mut` 的单测已补（pool 宽度、partial chunk、顺序），
-      `Norm` / `Conv` / `upsample` 的 1/3/8 线程 bit-identical 测试已加；
-      真实权重 oracle 仍待 Kandinsky 权重。详见
+- [x] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** — 多线程测试与
+      v1.2.0 真实权重记录已补齐：×2 的 BF16 覆盖 CPU、Auto 和严格 Vulkan，Q8_0
+      覆盖 Auto 和严格 Vulkan，均含 CLI/HTTP；BF16 Auto 另覆盖 ×1 与 ×4 双 tile。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
 
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
@@ -5396,6 +5392,12 @@ HTTP 侧只限制编码输入 16 MiB（`src/app/image_upscale.rs`），但 16 Mi
 **验收**：超出 HTTP 上限的请求在进入 VAE/DiT 前被拒绝；长任务可取消或有明确
 timeout；文档不再把 CLI 和 HTTP 的 64 Mi 混为一谈。
 
+**2026-12-24 完成**：HTTP 在解码像素前执行 16 Mi 输出与 64 tile 上限；`Model::upscale_with_cancel`
+在 tile 与 DiT/VAE 块间检查客户端断开，取消前继续持有 generation slot，worker 退出后才释放。
+实测 1025×1024 ×4 返回 400；断开真实渲染后设备提交数停在 5889，并在 15 秒窗口内保持不变；
+断连 35 秒后第二个有效请求被接受，`/health` 仍为 200。CLI 保持 64 Mi；没有硬 timeout，
+避免截断合法慢渲染。
+
 ### TODO-092: Kandinsky ImageSR：未接入设备投影 stale 检查
 
 **现状**（2026-12-08）：upstream 给共享 `LinearExecutor` 增加了
@@ -5420,6 +5422,11 @@ Q8_0/Q4 等量化 DiT 权重不会被检查。
 
 **验收**：有明确的启用/不启用决策；若启用，strict Vulkan 的 parity 和性能都有
 记录；若禁用，后续 review 不再把它当成遗漏。
+
+**2026-12-24 决定：不启用全量检查**。ImageSR 每 tile 约 12k 次设备投影，逐次 CPU
+复核会复制整张 BF16 计算图，且共享 helper 本身不覆盖 Q8_0/Q4 量化权重。代码注释和
+v1.2.0 验证记录明确这一决策；strict Vulkan 仍由真实权重 BF16/Q8_0 的 CLI/HTTP 矩阵验证，
+attention 保留 sampled CPU 检查。
 
 ### TODO-093: Kandinsky ImageSR：ComputePool chunk helper 测试面不足
 
@@ -5450,10 +5457,15 @@ ComputePool 迁移。
    1/3/8 线程的 bit-identical 测试。**已完成**。
 3. 重跑真实权重 oracle：至少 CPU / Auto / strict Vulkan × CLI/HTTP × ×2；最好加
    ×4 双 tile seam，确认 `for_each_chunk_mut` 的静态分区没有改变 stage gates 或
-   最终 RGB。**仍待**。
+   最终 RGB。**已完成**。
 
 **验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
 CLI/HTTP 结果；没有“只有 attention 测过”的空白。
+
+**2026-12-24 完成**：Apple M4 上用 v1.2.0 真实权重跑过 ×2 的 BF16 CPU/Auto/strict
+Vulkan、Q8_0 Auto/strict Vulkan CLI/HTTP，以及 BF16 Auto 的 ×1/×4 双 tile。每个
+CLI/HTTP 对解码 RGB 相同；×4 接缝和最终 PNG 门槛通过。详细数字与诊断门槛见
+[`tools/oracle/kandinsky-imagesr/validation.md`](../../tools/oracle/kandinsky-imagesr/validation.md)。
 
 ### TODO-099: DSpark 的设备目标路径只在小模型上测过 —— 大模型上的收益未验证 — ❌ 未做
 

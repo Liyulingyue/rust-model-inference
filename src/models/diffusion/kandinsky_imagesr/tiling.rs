@@ -3,6 +3,14 @@ use image::RgbImage;
 
 pub(super) const OVERLAP_DIVISOR: usize = 4;
 
+pub(super) fn count(length: usize, tile: usize) -> usize {
+    if length <= tile {
+        return 1;
+    }
+    let stride = (OVERLAP_DIVISOR - 1) * tile / OVERLAP_DIVISOR;
+    (length - tile).div_ceil(stride) + 1
+}
+
 pub(super) fn positions(length: usize, tile: usize) -> Vec<usize> {
     let end = length.saturating_sub(tile);
     let stride = (OVERLAP_DIVISOR - 1) * tile / OVERLAP_DIVISOR;
@@ -138,6 +146,9 @@ mod tests {
 
     #[test]
     fn covers_the_last_tile_once_and_replicates_a_tiny_input() {
+        for (length, tile) in [(1, 256), (256, 256), (257, 256), (448, 256), (450, 256)] {
+            assert_eq!(count(length, tile), positions(length, tile).len());
+        }
         assert_eq!(positions(1, 256), [0]);
         assert_eq!(positions(448, 256), [0, 192]);
         assert_eq!(positions(450, 256), [0, 192, 194]);

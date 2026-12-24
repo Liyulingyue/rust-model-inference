@@ -29,9 +29,22 @@ impl Norm {
 
     fn forward(&self, run: &Run<'_, '_, '_>, x: &[f32], side: usize) -> Result<Vec<f32>, String> {
         let channels = self.weight.len();
-        let bf16_output = cfg!(target_os = "macos");
-        if bf16_output || !run.bf16_stats {
-            // The macOS reference keeps F32 moments and writes BF16 before SiLU.
+        if !run.bf16_stats {
+            // ImageSR 1.2 decodes under BF16 autocast. CUDA, ROCm and MPS keep
+            // GroupNorm's output in F32; the next projection or convolution
+            // consumes it under BF16 autocast.
+            return group_norm_ncthw(
+                x,
+                [channels, 1, side, side],
+                GROUPS,
+                &self.weight,
+                &self.bias,
+                GROUP_NORM_EPS,
+            );
+        }
+        if cfg!(target_os = "macos") {
+            // Encoder BF16 GroupNorm on MPS keeps F32 moments and rounds its
+            // output before SiLU, matching the reference without autocast.
             let mut output = group_norm_ncthw(
                 x,
                 [channels, 1, side, side],
@@ -40,9 +53,7 @@ impl Norm {
                 &self.bias,
                 GROUP_NORM_EPS,
             )?;
-            if bf16_output {
-                round(&mut output);
-            }
+            round(&mut output);
             return Ok(output);
         }
         let plane = side * side;
@@ -202,6 +213,9 @@ impl<'a> Resnet<'a> {
         x: Vec<f32>,
         side: usize,
     ) -> Result<Vec<f32>, String> {
+        if (run.cancelled)() {
+            return Err("Kandinsky ImageSR inference cancelled".into());
+        }
         let norm = self.norm1.silu(run, &x, side)?;
         let first = self.conv1.forward(run, &norm, side, false)?;
         drop(norm);
@@ -380,6 +394,9 @@ impl<'a> Half<'a> {
         }
         for (index, stage) in self.stages.iter().enumerate() {
             for block in &stage.blocks {
+                if (run.cancelled)() {
+                    return Err("Kandinsky ImageSR inference cancelled".into());
+                }
                 x = block.forward(run, x, side)?;
             }
             if let Some(conv) = &stage.resample {
@@ -414,6 +431,7 @@ pub(super) struct Run<'r, 'm, 'a> {
     pub attention: &'r mut Attention<'m>,
     pub pool: &'m ComputePool,
     pub bf16_stats: bool,
+    pub cancelled: &'r dyn Fn() -> bool,
 }
 
 pub(super) struct Vae<'a> {
@@ -517,6 +535,7 @@ mod tests {
             attention: &mut attention,
             pool: &pool,
             bf16_stats: true,
+            cancelled: &|| false,
         };
         let norm = Norm {
             weight: (0..GROUPS)
@@ -549,6 +568,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decoder_group_norm_preserves_f32_before_the_next_convolution() {
+        let pool = Arc::new(ComputePool::new(1));
+        let weight = Weight::from_quantized(QuantizedTensor::F32 {
+            data: vec![1.0],
+            n_in: 1,
+            n_out: 1,
+        });
+        let mut linear = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding::weight_only(&weight)],
+            1,
+            Arc::clone(&pool),
+        )
+        .unwrap();
+        let mut attention = Attention::new(&pool, ComputePolicy::Cpu).unwrap();
+        let run = Run {
+            linear: &mut linear,
+            attention: &mut attention,
+            pool: &pool,
+            bf16_stats: false,
+            cancelled: &|| false,
+        };
+        let norm = Norm {
+            weight: vec![0.7; GROUPS],
+            bias: vec![-0.2; GROUPS],
+        };
+        let input: Vec<_> = (0..GROUPS * 4)
+            .map(|index| (index as f32 * 0.37).sin() * 1.5)
+            .collect();
+        let actual = norm.forward(&run, &input, 2).unwrap();
+        let expected = group_norm_ncthw(
+            &input,
+            [GROUPS, 1, 2, 2],
+            GROUPS,
+            &norm.weight,
+            &norm.bias,
+            GROUP_NORM_EPS,
+        )
+        .unwrap();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert!(actual
+            .iter()
+            .any(|value| value.to_bits() != bf16(*value).to_bits()));
+    }
+
     fn conv_output(threads: usize, downsample: bool) -> Vec<f32> {
         let pool = pool(threads);
         let weight = Weight::from_quantized(QuantizedTensor::F32 {
@@ -575,6 +649,7 @@ mod tests {
             attention: &mut attention,
             pool: &pool,
             bf16_stats: true,
+            cancelled: &|| false,
         };
         let side = if downsample { 6 } else { 5 };
         let input: Vec<_> = (0..side * side)
@@ -656,6 +731,7 @@ mod tests {
             attention: &mut attention,
             pool: &pool,
             bf16_stats: true,
+            cancelled: &|| false,
         };
         let norm = Norm {
             weight: vec![1.0; GROUPS],

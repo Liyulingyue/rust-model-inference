@@ -137,6 +137,7 @@ impl<'a> Dit<'a> {
         step: usize,
         exec: &mut LinearExecutor<'_, 'a>,
         attention: &mut Attention<'_>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>, String> {
         let rope = rotary_table();
         let mut patches = pack(latent, LATENT);
@@ -146,6 +147,9 @@ impl<'a> Dit<'a> {
         trace("dit.embed", None, &[TOKENS, WIDTH], &x);
         let mut norm = vec![0.0; x.len()];
         for (index, block) in self.blocks.iter().enumerate() {
+            if cancelled() {
+                return Err("Kandinsky ImageSR inference cancelled".into());
+            }
             let m = &block.modulation[step * 6 * WIDTH..(step + 1) * 6 * WIDTH];
             modulate(&x, &mut norm, &m[..WIDTH], &m[WIDTH..2 * WIDTH]);
             let mut q = block.q.forward(exec, &norm)?;
