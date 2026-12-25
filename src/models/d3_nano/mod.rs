@@ -44,15 +44,25 @@ pub(crate) fn contract_matches(path: &Path) -> bool {
 }
 
 pub fn matches_model(path: &Path) -> bool {
-    if !contract_matches(path) {
-        return false;
+    contract_matches(path)
+}
+
+pub(crate) fn validate_manifest(path: &Path) -> Result<(), String> {
+    let manifest_path = path.join("MODEL_MANIFEST.json");
+    if !manifest_path.is_file() {
+        return Ok(());
     }
-    match read_json(&path.join("MODEL_MANIFEST.json")) {
-        Some(manifest) => {
-            manifest["model_name"] == "d3.1-nano" && manifest["repo_id"] == "vllm-sr/d3.1-nano"
-        }
-        None => true,
+    let data = std::fs::read(&manifest_path)
+        .map_err(|error| format!("d3.1-nano MODEL_MANIFEST.json: {error}"))?;
+    let manifest: Value = serde_json::from_slice(&data)
+        .map_err(|error| format!("d3.1-nano MODEL_MANIFEST.json: {error}"))?;
+    if manifest["model_name"] != "d3.1-nano" || manifest["repo_id"] != "vllm-sr/d3.1-nano" {
+        return Err(
+            "d3.1-nano requires MODEL_MANIFEST.json with model_name=d3.1-nano and repo_id=vllm-sr/d3.1-nano"
+                .into(),
+        );
     }
+    Ok(())
 }
 
 pub fn validate_request(request: &Value) -> Result<(), String> {
@@ -70,6 +80,7 @@ impl Engine {
         compute: ComputePolicy,
         max_context: usize,
     ) -> Result<Self, String> {
+        validate_manifest(path)?;
         Ok(Self {
             inner: d3_turbo::Engine::load_profile(
                 path,
@@ -129,6 +140,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches_model(&root));
+        assert!(validate_manifest(&root).is_ok());
 
         let mut decision: Value =
             serde_json::from_slice(&std::fs::read(root.join("decision_config.json")).unwrap())
@@ -153,16 +165,22 @@ mod tests {
     }
 
     #[test]
-    fn a_conflicting_manifest_is_not_silently_routed_to_d3_turbo() {
+    fn conflicting_manifest_is_an_explicit_error_not_turbo_fallback() {
         let root = model_dir("conflict");
         std::fs::write(
             root.join("MODEL_MANIFEST.json"),
-            br#"{"model_name":"d3-turbo","repo_id":"vllm-sr/d3-turbo"}"#,
+            br#"{"schema":"informational"}"#,
         )
         .unwrap();
         assert!(contract_matches(&root));
-        assert!(!matches_model(&root));
+        assert!(matches_model(&root));
         assert!(!d3_turbo::matches_model(&root));
+        let error = validate_manifest(&root).unwrap_err();
+        assert!(error.contains("MODEL_MANIFEST.json"), "{error}");
+        let error = Engine::load(&root, 1, ComputePolicy::Cpu, 8192)
+            .err()
+            .unwrap();
+        assert!(error.contains("MODEL_MANIFEST.json"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

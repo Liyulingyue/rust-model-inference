@@ -90,6 +90,9 @@ class D3NanoConversion(unittest.TestCase):
             self.assertEqual(tensors["weight"][0], GGML_F32)
             self.assertNotIn("d3_turbo.config.json", metadata)
 
+            with self.assertRaisesRegex(ValueError, "selects d3_nano"):
+                convert(root, root / "wrong-arch.gguf", "bf16", architecture="d3_turbo")
+
             manifest["files_sha256"]["model.safetensors"] = "0" * 64
             (root / "MODEL_MANIFEST.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "MODEL_MANIFEST"):

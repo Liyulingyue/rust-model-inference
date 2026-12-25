@@ -54,6 +54,10 @@ included when the GGUF contains F16 matrices. The independent Q4_1 reference
 also accounts for its separately rounded Q8_1 sum. Never substitute an original
 F32 checkpoint comparison for a same-weight quantized comparison.
 
+`--activation-contract auto|division|reciprocal` selects the Q8 activation
+rounding formula; `auto` follows the host kernel (`x86_64` AVX2+FMA uses
+`127/amax`, scalar/NEON/unknown hosts use `1/(amax/127)`).
+
 `make_media.py` creates small deterministic image/video requests on that host.
 Video checks require FFmpeg/ffprobe and the official runtime's OpenCV decoder.
 `protocol_fixture.py` regenerates prompt/layout and spatial distribution goldens

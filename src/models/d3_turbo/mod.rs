@@ -253,7 +253,10 @@ impl Engine {
                     .metadata(&format!("{}.{name}", profile.arch()))
                     .and_then(MetaValue::to_string_val)
                     .map(str::to_owned)
-                    .ok_or_else(|| format!("d3 {} GGUF missing {name}", profile.arch()))
+                    .ok_or_else(|| match profile {
+                        Profile::Turbo => format!("d3 GGUF missing {name}"),
+                        Profile::Nano => format!("d3 {} GGUF missing {name}", profile.arch()),
+                    })
             } else {
                 std::fs::read_to_string(path.join(name)).map_err(|e| format!("d3 {name}: {e}"))
             }
@@ -287,7 +290,13 @@ impl Engine {
         if token_config["chat_template"].as_str() != Some(&template) {
             return Err("d3 chat template differs from tokenizer_config".into());
         }
-        let chat = JinjaChatTemplate::compile(&template, "d3-turbo checkpoint")?;
+        let chat = JinjaChatTemplate::compile(
+            &template,
+            match profile {
+                Profile::Turbo => "d3-turbo checkpoint",
+                Profile::Nano => "d3.1-nano checkpoint",
+            },
+        )?;
         let literal = |name: &str| {
             token_config[name]
                 .as_str()
@@ -757,9 +766,12 @@ impl Engine {
         if let (Some(device), Some(before)) = (device, before) {
             let stats = device.compute_stats().since(before);
             if self.compute == ComputePolicy::Vulkan && input_tokens > 0 && stats.submissions == 0 {
+                let scope = match self.profile {
+                    Profile::Turbo => "d3-turbo",
+                    Profile::Nano => self.profile.arch(),
+                };
                 return Err(format!(
-                    "{} Vulkan request executed no device operators",
-                    self.profile.arch()
+                    "{scope} Vulkan request executed no device operators"
                 ));
             }
             if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {

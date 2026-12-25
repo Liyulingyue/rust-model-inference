@@ -5,7 +5,10 @@ a second full F32 model; no Rust converter or decoder is used by this reference.
 """
 import contextlib
 import functools
+from pathlib import Path
 import platform
+import subprocess
+import sys
 
 import numpy as np
 import torch
@@ -33,16 +36,36 @@ class Weights:
         return torch.from_numpy(np.array(values.reshape(shape), dtype=np.float32, copy=True))
 
 
+def _x86_has_avx2_fma():
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return False
+    try:
+        if sys.platform.startswith("linux"):
+            flags = Path("/proc/cpuinfo").read_text().lower()
+            return "avx2" in flags and "fma" in flags
+        if sys.platform == "darwin":
+            features = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.features", "machdep.cpu.leaf7_features"],
+                capture_output=True, text=True, check=False,
+            ).stdout.lower()
+            return "avx2" in features and "fma" in features
+    except OSError:
+        pass
+    return False
+
+
 def default_q8_contract():
     """Which Q8 activation formula the host's production kernel uses.
 
-    x86_64 AVX2 computes `id = 127/amax`, while the scalar and aarch64 NEON
-    kernels compute `id = 1/(amax/127)`. The two differ by one ULP on rare
-    rounding boundaries; an explicit contract keeps the reference aligned
-    with the kernel under test instead of reporting a single code flip as a
-    projection error.
+    x86_64 with AVX2+FMA computes `id = 127/amax`, while the scalar and
+    aarch64 NEON kernels compute `id = 1/(amax/127)`. The two differ by one
+    ULP on rare rounding boundaries; an explicit contract keeps the reference
+    aligned with the kernel under test instead of reporting a single code
+    flip as a projection error. Hosts where the feature probe is unavailable
+    fall back to the scalar contract; pass `--activation-contract` to
+    override.
     """
-    return "division" if platform.machine() in ("x86_64", "AMD64") else "reciprocal"
+    return "division" if _x86_has_avx2_fma() else "reciprocal"
 
 
 def _q8_inverse(maximum, contract):

@@ -29,42 +29,53 @@ CONFIG_FILES = ("config.json", "decision_config.json", "tokenizer.json", "tokeni
 ARCHITECTURES = {"d3_turbo": "vllm-sr/d3-turbo", "d3_nano": "vllm-sr/d3.1-nano"}
 
 
+def _verify_manifest_file(root, name, size, sha256, label):
+    source = root / name
+    if source.stat().st_size != size:
+        raise ValueError(f"source size differs from {label}: {name}")
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != sha256:
+        raise ValueError(f"source SHA256 differs from {label}: {name}")
+
+
 def verify_manifest(root, names):
-    path = root / "modelscope-files.json"
-    if path.is_file():
+    for label in ("modelscope-files.json", "MODEL_MANIFEST.json"):
+        path = root / label
+        if not path.is_file():
+            continue
         manifest = json.loads(path.read_text())
-        files = {item["Path"]: item for item in manifest["files"]}
+        files = manifest.get("files")
+        if files is not None:
+            if not isinstance(files, list):
+                raise ValueError(f"{label} has an invalid files list")
+            entries = {}
+            for item in files:
+                if not isinstance(item, dict) or not isinstance(item.get("Path"), str):
+                    raise ValueError(f"{label} has an invalid files entry")
+                entries[item["Path"]] = item
+            for name in names:
+                if name not in entries:
+                    raise ValueError(f"source is absent from {label}: {name}")
+                entry = entries[name]
+                if not isinstance(entry.get("Size"), int) or not isinstance(entry.get("Sha256"), str):
+                    raise ValueError(f"{label} has an invalid entry for {name}")
+                _verify_manifest_file(root, name, entry["Size"], entry["Sha256"], label)
+            return manifest
+        hashes = manifest.get("files_sha256")
+        sizes = manifest.get("files_bytes")
+        if hashes is None and sizes is None:
+            raise ValueError(f"{label} has no files or files_sha256/files_bytes table")
+        if not isinstance(hashes, dict) or not hashes or not isinstance(sizes, dict) or not sizes:
+            raise ValueError(f"{label} has an invalid file hash table")
         for name in names:
-            expected = files[name]
-            source = root / name
-            if source.stat().st_size != expected["Size"]:
-                raise ValueError(f"source size differs from ModelScope manifest: {name}")
-            with source.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if digest != expected["Sha256"]:
-                raise ValueError(f"source SHA256 differs from ModelScope manifest: {name}")
+            if name not in hashes or name not in sizes:
+                raise ValueError(f"source is absent from {label}: {name}")
+            if not isinstance(sizes[name], int) or not isinstance(hashes[name], str):
+                raise ValueError(f"{label} has an invalid entry for {name}")
+            _verify_manifest_file(root, name, sizes[name], hashes[name], label)
         return manifest
-    path = root / "MODEL_MANIFEST.json"
-    if not path.is_file():
-        return None
-    manifest = json.loads(path.read_text())
-    hashes = manifest.get("files_sha256") or {}
-    sizes = manifest.get("files_bytes") or {}
-    if not hashes and not sizes:
-        return manifest
-    if not isinstance(hashes, dict) or not isinstance(sizes, dict):
-        raise ValueError("MODEL_MANIFEST.json has an invalid file hash table")
-    for name in names:
-        if name not in hashes or name not in sizes:
-            raise ValueError(f"source is absent from MODEL_MANIFEST.json: {name}")
-        source = root / name
-        if source.stat().st_size != sizes[name]:
-            raise ValueError(f"source size differs from MODEL_MANIFEST.json: {name}")
-        with source.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != hashes[name]:
-            raise ValueError(f"source SHA256 differs from MODEL_MANIFEST.json: {name}")
-    return manifest
+    return None
 
 
 def encode_matrix(values, kind):
@@ -140,9 +151,8 @@ def convert(root, output, kind, workers=1, architecture=None):
     detected = detect_architecture(root, config, decision, manifest_info)
     if architecture is None:
         architecture = detected
-    elif manifest_info and manifest_info.get("model_name") in ("d3-turbo", "d3.1-nano") \
-            and detected != architecture:
-        raise ValueError(f"MODEL_MANIFEST.json selects {detected}, not {architecture}")
+    elif detected != architecture:
+        raise ValueError(f"checkpoint contract selects {detected}, not {architecture}")
     validate_architecture(root, config, decision, architecture)
     if kind not in FORMATS:
         raise ValueError(f"unsupported d3 weight format: {kind}")
@@ -271,4 +281,4 @@ if __name__ == "__main__":
     parser.add_argument("--type", choices=FORMATS, default="bf16")
     parser.add_argument("--workers", type=int, default=1, help="bounded parallel K-quant conversion")
     args = parser.parse_args()
-    convert(args.model, args.output, args.type, args.workers)
+    convert(args.model, args.output, args.type, args.workers, architecture="d3_turbo")
