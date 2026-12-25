@@ -8,7 +8,8 @@ use crate::core::thread_pool::ComputePool;
 use crate::models::llama::trunk::forward::run_attention_chunked;
 use crate::ops::nn::{checked_len, Linear};
 use crate::ops::{
-    rms_norm, rms_norm_inplace, rms_unit_inplace, rope_norm, silu_mul_inplace, vec_add_into,
+    rms_norm, rms_norm_inplace, rms_unit_inplace, rope_norm, sigmoid_inplace, vec_add_into,
+    vec_mul_inplace,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -253,6 +254,13 @@ impl<'a> Model<'a> {
     }
 }
 
+// On the negative tail, exp(-x) overflows while SiLU(x) is still representable.
+fn stable_silu(gate: f32) -> f32 {
+    let z = (-gate.abs()).exp();
+    let numerator = if gate < 0.0 { gate * z } else { gate };
+    numerator / (1.0 + z)
+}
+
 struct Cache {
     data: KvCache,
     len: usize,
@@ -491,10 +499,9 @@ impl<'m, 'a> Session<'m, 'a> {
             if trace_layer {
                 trace("muse-glimmer.attn_out", Some(index), rows, &attn);
             }
-            // A rounded sigmoid can shift the next projection to a different activation bin.
-            for (value, gate) in attn.iter_mut().zip(gate) {
-                *value /= 1.0 + (-gate).exp();
-            }
+            let mut gate = gate;
+            sigmoid_inplace(&mut gate);
+            vec_mul_inplace(&gate, &mut attn);
             #[cfg(feature = "parity-trace")]
             if trace_layer {
                 trace("muse-glimmer.attn_gated", Some(index), rows, &attn);
@@ -517,7 +524,9 @@ impl<'m, 'a> Session<'m, 'a> {
                 trace("muse-glimmer.ffn_norm", Some(index), rows, &normalized);
                 trace("muse-glimmer.ffn_gate", Some(index), rows, &gate);
             }
-            silu_mul_inplace(&gate, &mut up);
+            for (value, gate) in up.iter_mut().zip(gate) {
+                *value *= stable_silu(gate);
+            }
             #[cfg(feature = "parity-trace")]
             if trace_layer {
                 trace("muse-glimmer.ffn_swiglu", Some(index), rows, &up);
@@ -564,6 +573,15 @@ impl<'m, 'a> Session<'m, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silu_preserves_the_negative_tail() {
+        for x in [-90.0_f32, -3.0, -0.01, 0.0, 0.01, 3.0, 100.0] {
+            let expected = f64::from(x) / (1.0 + (-f64::from(x)).exp());
+            let error = (f64::from(stable_silu(x)) - expected).abs();
+            assert!(error <= 2e-6 * expected.abs());
+        }
+    }
 
     #[test]
     fn window_cache_preserves_first_queries_history_across_compaction() {
