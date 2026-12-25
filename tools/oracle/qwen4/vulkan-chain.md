@@ -1021,6 +1021,37 @@ workgroup ✓，96% 的设备闲着 ✓，带宽只有 ~40 GB/s ✓（上限 ~25
 （TODO 里那条「dense GEMM kernel 本身（M 小的时候的 tiling / split-K）」✓ 就是
 这件事 ✓）。
 
+#### 2026-12-25：lane-row Q8_0 kernel（已落地）
+
+**更正上一条的分析（Q8_0 的实际路径）**：在实测的 main 上，这个形状（单 token、
+256 输出行、无专家选择）的 Q8_0 投影并不走 `q8_matmul_grouped` 的 4 workgroup
+路径，而是被 `record_linear_dispatch_inner` 切到 `q8_matmul_cooperative_dp4a`
+（2 行/workgroup、DP4A）；`hc.lowrank` mark 实测 36.5 µs/次（含 quantize+inject+
+down，约 61 GB/s）—— 仍然远低于 ~250 GB/s 上限，但「4 个 workgroup」这个数字
+不适用于这个形状。原来引的 `q5_0_matmul.comp` 是 k-quant 的例子，不是 Q8_0
+这里的 kernel。
+
+**做法**：新增 `shaders/glsl/q8_matmul_lane_row.comp`（+ `_dp4a` 变体，设备支持
+integer dot product 时原位替换）：1 个输出行 1 个 workgroup，64 lane 并行算每块
+的 int 点积，lane 0 按块号顺序做 float 累加（NEON 用 `fma`、scalar 用 `+`，
+与 CPU 契约逐位同序）；每块按 9 个连续 word 读（f16 scale + 32 B 体），每 256 块
+一个 chunk（共享内存 2 KiB）。选择门槛：单 token、无专家选择、`q8_dot_mode()!=8`、
+输出行数 `< 2048`；开关 `RUST_GPU_Q8_LANE_ROW=0`（默认开）。
+旧路径保留为回退，语义不变。
+
+**实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）**：
+- GPU 时间戳（8 token，同窗口）：`hc.lowrank` mark 2776 → 1816 µs（36.5 → 23.9
+  µs/次，-34.6%）；临时拆 mark 得纯 down 18.4 µs/次 ≈ **121 GB/s**；`gdn.beta/alpha`
+  418/410 → 347/335 µs。
+- 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：旧 **45.475** → 新 **43.867 ms/token**
+  （**-3.54%**）。
+- 验证：新增夹具 `vulkan_q8_lane_row_matches_grouped_bits` 与旧 kernel 逐位相同
+  （5 组形状 × rows 1/3 × mode 0/1；scalar 用 `RUST_GPU_DP4A=0` 也过）；qwen4 夹具
+  19/19；行为门禁 8/8（SHARED=0 / SHARED=1 SCALE=host / SHARED=1 SCALE=device）；
+  lib 套件仍是基线 6 失败。
+- 放弃的尝试：权重先 staging 到 shared 再算，结果 `hc.lowrank` 反而回到 2820 µs
+  窗口（bank conflict + 额外 barrier），没有采用。
+
 ## 还没做到的
 
 1. **一次提交覆盖多层**。现在的两次提交是 host 的稀疏注意力切出来的：Q/K/V 要回 host 做
@@ -1064,6 +1095,9 @@ RUST_GPU_SUBMIT_TRACE=1 <cli> --model <gguf> --max-tokens 2 --compute auto
 
 # host 侧的分账（注意力 / MoE / HC / 词表投影）
 RMI_QWEN4_STAGE_TRACE=1 <cli> --model <gguf> --prompt '你好' --max-tokens 32 --compute cpu
+
+# 关闭 lane-row Q8_0 kernel（默认开；用于 A/B 回退）
+RUST_GPU_Q8_LANE_ROW=0 <cli> --model <gguf> --compute auto ...
 
 # 逐层 mixed 行对拍（CPU vs 设备链）
 RMI_PARITY_TRACE=$OUT/cpu.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \

@@ -29,6 +29,18 @@ use std::sync::MutexGuard;
 const QUANTIZE_Q8_0_SHADER: &[u8] = include_bytes!("../../shaders/bin/quantize_q8_0.spv");
 const QUANTIZE_Q8_K_SHADER: &[u8] = include_bytes!("../../shaders/bin/quantize_q8_k.spv");
 const Q8_MATMUL_GROUPED_SHADER: &[u8] = include_bytes!("../../shaders/bin/q8_matmul_grouped.spv");
+/// One output row per workgroup, 64 lanes over its blocks.
+///
+/// The per-row kernel gives each lane an output row, so a projection with few
+/// output rows leaves the device idle. This twin keeps the CPU reduction order
+/// bit for bit while giving every row a workgroup. The recorder picks it for
+/// small Q8_0 projections on hosts whose reduction is serial (`q8_dot_mode()`
+/// is 0 or 1); `RUST_GPU_Q8_LANE_ROW=0` turns it off.
+const Q8_MATMUL_LANE_ROW_SHADER: &[u8] = include_bytes!("../../shaders/bin/q8_matmul_lane_row.spv");
+/// Packed 4x8 variant of `Q8_MATMUL_LANE_ROW_SHADER`, dropped in at the same
+/// pipeline index when the device reports `shaderIntegerDotProduct`.
+const Q8_MATMUL_LANE_ROW_DP4A_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_matmul_lane_row_dp4a.spv");
 /// Packed 4x8 int8 dot-product variant of `Q8_MATMUL_GROUPED_SHADER`. Requires
 /// the device to report `shaderIntegerDotProduct`; selected in
 /// [`Qwen3Ops::new_with_size`] and kept at the same pipeline index so every
@@ -487,6 +499,9 @@ const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
 /// It is appended to `OPERATOR_SHADERS`, so its index follows every
 /// shared pipeline and the ordered trace names it by that index.
 const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
+/// The one-row-per-workgroup Q8_0 matmul. Appended to `OPERATOR_SHADERS`, so
+/// its index follows every shared pipeline.
+const Q8_MATMUL_LANE_ROW: usize = Q4_K_WEIGHT_ONLY_TILED + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -529,6 +544,24 @@ pub(crate) fn tiled_matmul_enabled() -> bool {
             .unwrap_or(true)
     })
 }
+
+/// True when small Q8_0 projections may use the one-row-per-workgroup kernel.
+pub(crate) fn q8_lane_row_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RUST_GPU_Q8_LANE_ROW")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Output-row count below which the one-row-per-workgroup Q8_0 kernel runs.
+///
+/// The per-row kernel covers 64 rows per workgroup, so below 2048 rows it
+/// offers fewer than 32 workgroups and leaves the device idle. Wider
+/// projections already fill the device and keep the per-row kernel, which
+/// does not re-read its activation per output row.
+const Q8_LANE_ROW_MAX_OUTPUTS: usize = 2048;
 
 pub(crate) fn require_tiled_attention(context: &VulkanContext) -> Result<(), VulkanError> {
     let limits = &context.limits;
@@ -819,6 +852,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q5_k_pairs",
     "q6_k_pairs",
     "q4_k_weight_only_tiled",
+    "q8_matmul_lane_row",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1057,6 +1091,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
     Q4_K_WEIGHT_ONLY_TILED_SHADER,
+    Q8_MATMUL_LANE_ROW_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -5863,6 +5898,8 @@ pub(crate) fn build_operator_pipelines(
         .map(|(index, shader)| {
             if index == Q8_MATMUL_GROUPED && force_dp4a {
                 Q8_MATMUL_GROUPED_DP4A_SHADER
+            } else if index == Q8_MATMUL_LANE_ROW && force_dp4a {
+                Q8_MATMUL_LANE_ROW_DP4A_SHADER
             } else if index == Q4_0_FOLDED_MATMUL
                 && force_dp4a
                 && context.supports_integer_dot_product()
@@ -7177,6 +7214,30 @@ impl<'a> Qwen3Ops<'a> {
             ) {
                 pipeline = Q4_0_MATVEC_DP4A;
                 dispatch = grid;
+            }
+        }
+        // Small Q8_0 projections leave the per-row kernel (64 rows per
+        // workgroup) with only a handful of workgroups: the mixer's low-rank
+        // down projection has 256 rows, which is four. The lane-row kernel
+        // gives every output row its own workgroup and keeps the float
+        // accumulation in one lane in block order, so its output is bit for
+        // bit the per-row kernel's. AVX2's eight fused streams are excluded:
+        // that reduction needs the eight per-stream accumulators.
+        if pipeline == Q8_MATMUL_GROUPED
+            && q8_lane_row_enabled()
+            && push.len() == ROWS_PUSH_WORDS
+            && push[22] == 0
+            && push[21] == 1
+            && push[14] != 8
+        {
+            let columns = push[5].max(push[8]).max(push[11]) as usize;
+            if columns < Q8_LANE_ROW_MAX_OUTPUTS {
+                if let Ok(grid) =
+                    matmul_dispatch(columns, 1, push[13] as usize, &self.context.limits)
+                {
+                    pipeline = Q8_MATMUL_LANE_ROW;
+                    dispatch = grid;
+                }
             }
         }
         if pipeline == Q8_MATMUL_GROUPED
@@ -17122,6 +17183,11 @@ mod tests {
                 "q4_k_weight_only_tiled",
                 Q4_K_WEIGHT_ONLY_TILED_SHADER,
             ),
+            (
+                Q8_MATMUL_LANE_ROW,
+                "q8_matmul_lane_row",
+                Q8_MATMUL_LANE_ROW_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -18902,18 +18968,132 @@ mod tests {
         ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
         commands.submit_and_wait().unwrap();
         assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+        let expected_pipeline = if q8_lane_row_enabled() && q8_dot_mode() != 8 {
+            Q8_MATMUL_LANE_ROW
+        } else {
+            Q8_MATMUL_COOPERATIVE
+        };
         assert_eq!(
             DISPATCH_LOG[0].load(Relaxed),
-            Q8_MATMUL_COOPERATIVE as u64,
-            "the decode shape must select the cooperative kernel"
+            expected_pipeline as u64,
+            "the decode shape must select the cooperative or lane-row kernel"
         );
         let actual = ops.read_f32(layout.output, OUTPUTS).unwrap();
         for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(
                 actual.to_bits(),
                 expected.to_bits(),
-                "cooperative Q8 width={WIDTH} at {index}"
+                "decode Q8 width={WIDTH} at {index}"
             );
+        }
+    }
+
+    /// The one-row-per-workgroup Q8_0 kernel must agree with the per-row
+    /// kernel bit for bit, over multiple block counts, output widths and
+    /// token rows, in both serial reduction modes.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_q8_lane_row_matches_grouped_bits() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        for (n_in, n_out) in [
+            (2048usize, 32usize),
+            (4096, 256),
+            (8192, 256),
+            (12288, 512),
+            (8192, 33),
+        ] {
+            let weight = synthetic_q8_weight(n_in, n_out, 11);
+            for rows in [1usize, 3] {
+                let mut cursor = 0;
+                let q8 = region(&mut cursor, rows * n_in).unwrap();
+                let scales = f32_region(&mut cursor, rows * n_in / 32).unwrap();
+                let sums = f32_region(&mut cursor, rows * n_in / 32).unwrap();
+                let grouped_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                let lane_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+                let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+                let bindings = ops
+                    .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+                    .unwrap();
+                let q8_bytes: Vec<u8> = (0..rows * n_in)
+                    .map(|index| ((index * 37 + 11) % 251) as u8)
+                    .collect();
+                let packed: Vec<f32> = q8_bytes
+                    .chunks_exact(4)
+                    .map(|word| f32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+                    .collect();
+                ops.write_f32(q8, &packed).unwrap();
+                let input_scales: Vec<f32> = (0..rows * n_in / 32)
+                    .map(|index| 0.002 + ((index * 13) % 23) as f32 * 0.0009)
+                    .collect();
+                ops.write_f32(scales, &input_scales).unwrap();
+                let (mut grouped_push, grouped_grid) = matmul_rows_push(
+                    cursor,
+                    &context.limits,
+                    bindings,
+                    q8,
+                    scales,
+                    Some(sums),
+                    &[(grouped_output, n_out, n_out * 4)],
+                    n_in,
+                    rows,
+                    n_in,
+                )
+                .unwrap();
+                let (mut lane_push, _) = matmul_rows_push(
+                    cursor,
+                    &context.limits,
+                    bindings,
+                    q8,
+                    scales,
+                    Some(sums),
+                    &[(lane_output, n_out, n_out * 4)],
+                    n_in,
+                    rows,
+                    n_in,
+                )
+                .unwrap();
+                let lane_grid = matmul_dispatch(n_out, rows, 1, &context.limits).unwrap();
+                for mode in [0u32, 1u32] {
+                    grouped_push[14] = mode;
+                    lane_push[14] = mode;
+                    // The per-row kernel ignores the token-row word; keep the
+                    // recorder's small-matvec selections from taking over this
+                    // explicit comparison dispatch.
+                    grouped_push[21] = 2;
+                    ops.write_f32(grouped_output, &vec![f32::NAN; rows * n_out])
+                        .unwrap();
+                    ops.write_f32(lane_output, &vec![f32::NAN; rows * n_out])
+                        .unwrap();
+                    let commands = TokenCommands::begin(&context).unwrap();
+                    ops.record_linear_dispatch(
+                        &commands,
+                        Q8_MATMUL_GROUPED,
+                        bindings,
+                        &grouped_push,
+                        grouped_grid,
+                    );
+                    ops.record_linear_dispatch(
+                        &commands,
+                        Q8_MATMUL_LANE_ROW,
+                        bindings,
+                        &lane_push,
+                        lane_grid,
+                    );
+                    commands.submit_and_wait().unwrap();
+                    let grouped = ops.read_f32(grouped_output, rows * n_out).unwrap();
+                    let lane = ops.read_f32(lane_output, rows * n_out).unwrap();
+                    for (index, (left, right)) in grouped.iter().zip(lane.iter()).enumerate() {
+                        assert_eq!(
+                            left.to_bits(),
+                            right.to_bits(),
+                            "lane-row Q8 n_in={n_in} n_out={n_out} rows={rows} mode={mode} index={index}"
+                        );
+                    }
+                }
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
         }
     }
 
@@ -18964,7 +19144,17 @@ mod tests {
                 width,
             )
             .unwrap();
-            let (expected_pipeline, expected_grid) = if ops.q8_tiled && tiled_matmul_enabled() {
+            let lane_row = q8_lane_row_enabled()
+                && q8_dot_mode() != 8
+                && rows == 1
+                && outputs < Q8_LANE_ROW_MAX_OUTPUTS
+                && !limited_grid;
+            let (expected_pipeline, expected_grid) = if lane_row {
+                (
+                    Q8_MATMUL_LANE_ROW,
+                    matmul_dispatch_for_test(outputs, 1, 1).unwrap(),
+                )
+            } else if ops.q8_tiled && tiled_matmul_enabled() {
                 (expected_pipeline, expected_grid)
             } else {
                 (Q8_MATMUL_GROUPED, grid)
@@ -20836,7 +21026,12 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q4_K_WEIGHT_ONLY_TILED],
             "q4_k_weight_only_tiled"
         );
-        assert_eq!(Q4_K_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 1);
+        assert!(Q4_K_WEIGHT_ONLY_TILED < OPERATOR_SHADERS.len());
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q8_MATMUL_LANE_ROW],
+            "q8_matmul_lane_row"
+        );
+        assert_eq!(Q8_MATMUL_LANE_ROW, OPERATOR_SHADERS.len() - 1);
     }
 
     #[test]
