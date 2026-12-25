@@ -25,10 +25,25 @@ const uint TN = 8u;
 // them with two vector loads, and the weights of the chunk, one row per
 // channel with a pad so the rows do not share a bank. The results go into
 // the same memory once the chunk is spent, so one array holds all three.
+//
+// The array is a vector array, so the lane's eight tokens come out of the
+// shared memory in two reads of four instead of eight reads of one.
 const uint X_WORDS = CHUNK * TOKENS;
 const uint W_WORDS = CHANNELS * (CHUNK + 1u);
 const uint OUT_WORDS = CHANNELS * (TOKENS + 1u);
-shared float scratch[max(X_WORDS + W_WORDS, OUT_WORDS)];
+const uint SCRATCH_WORDS = max(X_WORDS + W_WORDS, OUT_WORDS);
+shared vec4 scratch[SCRATCH_WORDS / 4u];
+
+// One value of the shared memory.
+void store_word(uint index, float value) {
+    scratch[index >> 2u][index & 3u] = value;
+}
+
+// One value of the shared memory.
+float load_word(uint index) {
+    return scratch[index >> 2u][index & 3u];
+}
+
 // The place of a token in the output, and the offsets the kernel adds to it.
 //
 // The three quotients are the expensive part of the gather, and they do not
@@ -98,9 +113,10 @@ void main() {
     uint spatial = pc.output_depth * pc.output_height * pc.output_width;
     uint live = min(TOKENS, spatial - token_base);
     uint n_in = pc.input_channels * pc.kd * pc.kh * pc.kw;
-    float acc[TM][TN];
+    // The lane's TM channels and its TN tokens, four tokens at a time.
+    vec4 acc[TM][TN / 4u];
     for (uint m = 0u; m < TM; m++) {
-        for (uint n = 0u; n < TN; n++) acc[m][n] = 0.0;
+        for (uint q = 0u; q < TN / 4u; q++) acc[m][q] = vec4(0.0);
     }
     for (uint chunk = 0u; chunk < n_in; chunk += CHUNK) {
         uint count = min(CHUNK, n_in - chunk);
@@ -113,7 +129,7 @@ void main() {
         for (uint idx = lane; idx < count * TOKENS; idx += 32u) {
             uint t = idx % TOKENS;
             uint i = idx / TOKENS;
-            scratch[i * TOKENS + t] = t < live ? fetch(place, offset) : 0.0;
+            store_word(i * TOKENS + t, t < live ? fetch(place, offset) : 0.0);
             offset = next_of(offset);
         }
         // The lanes take the consecutive elements of one channel, so the
@@ -123,20 +139,26 @@ void main() {
             uint i = idx % CHUNK;
             if (i < count) {
                 uint column = min(column_base + c, pc.output_channels - 1u);
-                scratch[X_WORDS + c * (CHUNK + 1u) + i] =
-                    uintBitsToFloat(arena.data[pc.weight_word + column * n_in + chunk + i]);
+                store_word(
+                    X_WORDS + c * (CHUNK + 1u) + i,
+                    uintBitsToFloat(arena.data[pc.weight_word + column * n_in + chunk + i])
+                );
             }
         }
         barrier();
         for (uint i = 0u; i < count; i++) {
             float wreg[TM];
             [[unroll]] for (uint m = 0u; m < TM; m++) {
-                wreg[m] = scratch[X_WORDS + (cg + CHANNELS / TM * m) * (CHUNK + 1u) + i];
+                wreg[m] = load_word(X_WORDS + (cg + CHANNELS / TM * m) * (CHUNK + 1u) + i);
             }
-            for (uint n = 0u; n < TN; n++) {
-                float x = scratch[i * TOKENS + tg * TN + n];
+            // The lane's tokens of this element, four at a time: the four
+            // values are four tokens of the same element, so the multiply
+            // add is the same one the scalar form does.
+            uint base = i * TOKENS + tg * TN;
+            [[unroll]] for (uint q = 0u; q < TN / 4u; q++) {
+                vec4 x = scratch[(base + 4u * q) >> 2u];
                 [[unroll]] for (uint m = 0u; m < TM; m++) {
-                    acc[m][n] = fma(wreg[m], x, acc[m][n]);
+                    acc[m][q] = fma(vec4(wreg[m]), x, acc[m][q]);
                 }
             }
         }
@@ -147,8 +169,11 @@ void main() {
     for (uint m = 0u; m < TM; m++) {
         uint column = min(column_base + cg + CHANNELS / TM * m, pc.output_channels - 1u);
         float bias = uintBitsToFloat(arena.data[pc.bias_word + column]);
-        for (uint n = 0u; n < TN; n++) {
-            scratch[(cg + CHANNELS / TM * m) * (TOKENS + 1u) + tg * TN + n] = acc[m][n] + bias;
+        uint base = (cg + CHANNELS / TM * m) * (TOKENS + 1u) + tg * TN;
+        for (uint q = 0u; q < TN / 4u; q++) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                store_word(base + 4u * q + j, acc[m][q][j] + bias);
+            }
         }
     }
     barrier();
@@ -157,7 +182,7 @@ void main() {
         uint t = idx & 31u;
         if (t < live && column_base + c < pc.output_channels) {
             arena.data[pc.output_word + (column_base + c) * spatial + token_base + t] =
-                floatBitsToUint(scratch[c * (TOKENS + 1u) + t]);
+                floatBitsToUint(load_word(c * (TOKENS + 1u) + t));
         }
     }
 }
