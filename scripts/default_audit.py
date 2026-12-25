@@ -192,6 +192,8 @@ BASELINE = [
     "src/models/unlimited_svg/decoder.rs::Cache",
     "src/models/vela3/decoder.rs::DecisionUsage",
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
+    # Empty scratch vectors are a legal starting state; the first step resizes them.
+    "src/models/voxlock/weights.rs::LstmScratch",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
     # The first microphone window has no previous FFT columns to reuse.

@@ -171,6 +171,16 @@ shader_names=(
     tessera_clip
     tessera_sample
     tessera_commit
+    voxlock_lstm_gate4_f16
+    voxlock_lstm_gate4_b8_f16
+    voxlock_batched_gemm
+    voxlock_batched_gemm_wide
+    voxlock_batched_gemm_arena
+    voxlock_projection
+    voxlock_band_norm
+    voxlock_comm_norm
+    voxlock_residual_add
+    voxlock_cross_fuse
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
@@ -266,14 +276,14 @@ check_hashes() {
 # a shader over that needs a gate.
 check_workgroup_memory() {
     local shader="$1"
-    # The operators whose shader needs more than 16 KiB. Each one has a gate
-    # in `operator_workgroup_bytes` (src/vulkan/ops.rs), and the numbers
-    # there are pinned to the shader source by
-    # `the_gated_operators_shared_memory_matches_their_shaders`. The external
-    # KV kernel is not in the operator table -- it is added on demand -- so
-    # its gate is `online_external_shared_bytes` in the external KV path.
+    # The operators whose shader needs more than 16 KiB. The shared operators
+    # have a gate in `operator_workgroup_bytes` (src/vulkan/ops.rs), pinned to
+    # the shader source by `the_gated_operators_shared_memory_matches_their_shaders`.
+    # The external KV kernel is added on demand and gated by
+    # `online_external_shared_bytes`; the two VoxLock tiles are gated by
+    # `WIDE_TILE_SHARED_BYTES` in src/models/voxlock/gpu.rs.
     case "${shader##*/}" in
-        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv)
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
             return 0
             ;;
     esac
@@ -292,6 +302,8 @@ check_workgroup_limit() {
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
         attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
+        voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
+        voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {

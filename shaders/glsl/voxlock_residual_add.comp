@@ -1,0 +1,23 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+
+layout(push_constant) uniform PC {
+    uint feature_word;
+    uint projection_word;
+    uint frames;
+} pc;
+
+void main() {
+    uint channel = gl_LocalInvocationID.x;
+    uint band = gl_WorkGroupID.x;
+    for (uint frame = 0u; frame < pc.frames; ++frame) {
+        uint feature = pc.feature_word
+            + (band * 128u + channel) * pc.frames + frame;
+        uint projection = pc.projection_word
+            + (frame * 32u + band) * 128u + channel;
+        arena.data[feature] += arena.data[projection];
+    }
+}

@@ -1,0 +1,66 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+
+layout(push_constant) uniform PC {
+    uint feature_word;
+    uint projection_word;
+    uint output_word;
+    uint frames;
+    uint gamma_word;
+    uint beta_word;
+} pc;
+
+shared float reduce[128];
+
+void main() {
+    uint channel = gl_LocalInvocationID.x;
+    uint frame = gl_WorkGroupID.x;
+    float local_sum = 0.0;
+    for (uint band = 0u; band < 32u; ++band) {
+        uint feature = pc.feature_word
+            + (band * 128u + channel) * pc.frames + frame;
+        uint projection = pc.projection_word
+            + (band * pc.frames + frame) * 128u + channel;
+        float value = arena.data[feature] + arena.data[projection];
+        arena.data[feature] = value;
+        local_sum += value;
+    }
+    reduce[channel] = local_sum;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (channel < stride) {
+            reduce[channel] += reduce[channel + stride];
+        }
+        barrier();
+    }
+    float mean = reduce[0] / 4096.0;
+    barrier();
+    float local_var = 0.0;
+    for (uint band = 0u; band < 32u; ++band) {
+        uint feature = pc.feature_word
+            + (band * 128u + channel) * pc.frames + frame;
+        float difference = arena.data[feature] - mean;
+        local_var += difference * difference;
+    }
+    reduce[channel] = local_var;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (channel < stride) {
+            reduce[channel] += reduce[channel + stride];
+        }
+        barrier();
+    }
+    float inverse = 1.0 / sqrt(reduce[0] / 4096.0 + 1e-5);
+    float gamma = arena.data[pc.gamma_word + channel];
+    float beta = arena.data[pc.beta_word + channel];
+    for (uint band = 0u; band < 32u; ++band) {
+        uint feature = pc.feature_word
+            + (band * 128u + channel) * pc.frames + frame;
+        float normalized = (arena.data[feature] - mean) * inverse * gamma + beta;
+        uint destination = pc.output_word + (frame * 32u + band) * 128u + channel;
+        arena.data[destination] = normalized;
+    }
+}
