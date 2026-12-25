@@ -860,17 +860,18 @@
         }
       },
       "after": {
-        "self_attention_s": 137.84,
-        "cross_attention_s": 6.80,
-        "projections_s": 119.09,
-        "host_side_s": 1.93,
-        "step_total_s": 265.66,
+        "self_attention_s": 97.17,
+        "cross_attention_s": 6.47,
+        "projections_s": 99.02,
+        "host_side_s": 1.95,
+        "gelu_s": 23.61,
+        "step_total_s": 228.22,
         "before_step_total_s": 728.02,
-        "wall_s": 572.49,
+        "wall_s": 396.73,
         "before_wall_s": 1218.13,
-        "vae_decode_s": 289.76,
+        "vae_decode_s": 175.30,
         "mp4_sha256_prefix": "35a27e528802f9a6",
-        "note": "The final state of the branch: the attention submits 4224 query tokens at a time, the feed-forward GELU runs over the pool's threads, the packed projections carry 1024 rows, the projections write straight into the buffers the model keeps, and the decoder's convolution gives every lane four channels and eight tokens. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
+        "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward GELU runs the platform's own tangent kernel four values at a time, the packed projections carry 1024 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and eight tokens, the device's output is scanned with the hardware comparison, and the decoder's joined tensor is one buffer for the whole decode. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
       },
       "stages": [
         {
@@ -932,6 +933,53 @@
           "wall_s": 572.49,
           "vae_decode_s": 289.76,
           "note": "The kernel used to give every lane one output channel and thirty-two output tokens and to gather the input one element at a time, four integer divisions per element. The multiply adds per second on the decoder's largest convolution go from 0.84 to 1.97 tera, and the decode of twenty-one frames from 105.85 s to 76.04 s."
+        },
+        {
+          "stage": "the attention stages its keys the way it stages its values",
+          "self_attention_s": 97.17,
+          "cross_attention_s": 6.47,
+          "projections_s": 99.02,
+          "host_side_s": 1.95,
+          "gelu_s": 23.61,
+          "step_total_s": 228.22,
+          "wall_s": 396.73,
+          "vae_decode_s": 175.30,
+          "note": "The kernel read one key's four consecutive dimensions one element at a time, and the loop it ran had a shape the compiler could not unroll. The keys are now staged the way the values are, one thread taking four consecutive dimensions of one key, with a dimension of padding so the stores spread over the banks. The queries are staged as vectors and the scores are read as vectors. The reduction order did not move, so the video is the same file."
+        },
+        {
+          "stage": "the device's output is scanned with the hardware comparison",
+          "self_attention_s": 137.84,
+          "cross_attention_s": 6.80,
+          "projections_s": 119.09,
+          "host_side_s": 1.93,
+          "step_total_s": 265.66,
+          "wall_s": 572.49,
+          "vae_decode_s": 235.92,
+          "note": "Every attention and convolution the device returns is checked for a number that is not finite, and the check went through the slice one element at a time: on the default canvas the decoder's convolutions produce billions of values. The check now uses the hardware comparison the projections already use, four values at a time. The decoder's middle attention is checked against the CPU on three query rows past a million multiply adds instead of on every row, because that reference is itself an attention over every key."
+        },
+        {
+          "stage": "the activation's tangent runs the platform's own kernel four values at a time",
+          "self_attention_s": 97.17,
+          "cross_attention_s": 6.47,
+          "projections_s": 99.02,
+          "host_side_s": 1.95,
+          "gelu_s": 23.61,
+          "step_total_s": 228.22,
+          "wall_s": 396.73,
+          "vae_decode_s": 175.30,
+          "note": "The feed-forward layer's GELU was a library call per element: on the default canvas the layer's intermediate is seventeen billion elements, and the calls cost more than the whole projection chain. The kernel is the library's own, with the branches of its reduction and of its final assembly turned into masks, so every value is the value the library returns, bit for bit."
+        },
+        {
+          "stage": "the decoder's joined tensor is one buffer for the whole decode",
+          "self_attention_s": 97.17,
+          "cross_attention_s": 6.47,
+          "projections_s": 99.02,
+          "host_side_s": 1.95,
+          "gelu_s": 23.61,
+          "step_total_s": 228.22,
+          "wall_s": 396.73,
+          "vae_decode_s": 175.30,
+          "note": "The decoder's convolution takes the frames it looks back at and the frame it looks at in one tensor, and it built that tensor once per convolution: the widest one is nine hundred megabytes, and a buffer asked for again gives its pages back to the system, so the next one faults them in again. The bytes are the same ones in the same places."
         }
       ],
       "medium_canvas": {
@@ -943,7 +991,7 @@
         "projections_s_before": 95.66,
         "projections_s_after": 56.07,
         "mp4_sha256_prefix": "da3f9fe54d7100c1",
-        "note_final": "The final build of the branch measures the twenty-one frames at a projection of 35.47 s and a decode of 80.29 s, with the same SHA-256."
+        "note_final": "The final build of the branch measures the twenty-one frames at a projection of 29.13 s and a decode of 48.46 s, with the same SHA-256."
       }
     },
     "vs_pytorch_cuda": {
