@@ -59,7 +59,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)\nACE-Music-V1-Flash: --model <ace.gguf> serves POST /v1/chat/completions (the planning pass) and POST /v1/audio/song (the whole pipeline: {\"caption\",\"lyrics\",\"duration_seconds\",\"seed\",\"steps\",\"sampler\"}); the decoder's convolutions run in the plane-wise form, so a song renders in seconds on the CPU\nMotubrain2.0-Base: --model <Motubrain Base directory|motubrain2.gguf> [--world-action-components components.json] selects POST /v1/world/actions; generation options are unsupported";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE or VoxLock safetensors/ONNX; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)\nACE-Music-V1-Flash: --model <ace.gguf> serves POST /v1/chat/completions (the planning pass) and POST /v1/audio/song (the whole pipeline: {\"caption\",\"lyrics\",\"duration_seconds\",\"seed\",\"steps\",\"sampler\"}); the decoder's convolutions run in the plane-wise form, so a song renders in seconds on the CPU\nMotubrain2.0-Base: --model <Motubrain Base directory|motubrain2.gguf> [--world-action-components components.json] selects POST /v1/world/actions; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -119,6 +119,10 @@ enum Backend {
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
+    /// The dots.scribe-mini checkpoints: a `qwen3vl` decoder plus a `clip`
+    /// mmproj, with the TM2S protocol on top.  The answer is a JSON
+    /// object, not a plain transcript.
+    DotsScribe(DotsScribeBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
     /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
@@ -127,7 +131,7 @@ enum Backend {
     /// mmproj metadata says which.
     VibeVoice(VibeVoiceBackend),
     CohereAsr(CohereAsrBackend),
-    AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
+    AudioEnhancement(Arc<crate::models::audio_enhancement::Model>),
     Tts(TtsBackend),
     TagSpeech(speech_output::SpeechBackend),
     AudioChat(audio_chat::AudioChatBackend),
@@ -174,6 +178,7 @@ impl Backend {
             Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
+            Self::DotsScribe(_) => "dots-scribe",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
             Self::VibeVoice(_) => "vibevoice",
@@ -411,6 +416,13 @@ struct EmbeddingBackend {
 
 struct AsrBackend {
     runtime: Arc<AsrRuntime>,
+}
+
+/// The dots.scribe-mini backend: the speaker-attributed transcription
+/// runtime, plus the token budget the requests use.
+struct DotsScribeBackend {
+    runtime: Arc<crate::models::dots_scribe::runtime::ScribeRuntime>,
+    max_new_tokens: usize,
 }
 
 /// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
@@ -1203,6 +1215,39 @@ async fn do_transcribe(
                     .into_response(),
             }
         }
+        Backend::DotsScribe(backend) => {
+            let runtime = backend.runtime.clone();
+            let max_new_tokens = backend.max_new_tokens;
+            let wav = wav;
+            let result = compute_task(state.compute, move || {
+                runtime.transcribe_wav(
+                    &wav,
+                    &crate::models::dots_scribe::runtime::ScribeOptions { max_new_tokens },
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => (
+                    StatusCode::OK,
+                    Json(TranscriptionResponse {
+                        text: value.to_json(),
+                    }),
+                )
+                    .into_response(),
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("dots.scribe worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         Backend::HySimulMt(backend) => {
             let runtime = backend.runtime.clone();
             let language = language.unwrap_or_else(|| backend.language.clone());
@@ -1625,7 +1670,10 @@ fn build_backend(
     }
     if options.enhance {
         return Ok(Arc::new(Backend::AudioEnhancement(Arc::new(
-            crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?,
+            crate::models::audio_enhancement::Model::load(
+                &options.model,
+                options.compute_policy(),
+            )?,
         ))));
     }
     options.validate_compute_mode()?;
@@ -1820,6 +1868,9 @@ fn build_backend(
     if options.audio.is_some() && !audio_chat {
         if is_cohere_asr_v2_gguf(&options.model) {
             return Ok(Arc::new(Backend::CohereAsr(build_cohere_asr(options)?)));
+        }
+        if is_dots_scribe_gguf(&options.model) {
+            return Ok(Arc::new(Backend::DotsScribe(build_dots_scribe(options)?)));
         }
         if is_hy_simulmt_gguf(&options.model) {
             return Ok(Arc::new(Backend::HySimulMt(build_hy_simulmt(options)?)));
@@ -2098,6 +2149,49 @@ fn is_audio8_gguf(path: &std::path::Path) -> bool {
 /// Returns `true` when the GGUF at `name` is a Cohere Transcribe 2
 /// checkpoint. The probe is also used before the `--audio` branch to
 /// reject `--transcript-mode` on other architectures.
+/// True when the file holds a dots.scribe-mini checkpoint.
+///
+/// The 0.6B member of the family shares the `qwen3vl` architecture and the
+/// `qwen3a` projector, so the shapes alone cannot tell the two apart: the
+/// converter's own `dots_scribe.protocol` marker decides.
+fn is_dots_scribe_gguf(path: &std::path::Path) -> bool {
+    crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+        .ok()
+        .is_some_and(|source| crate::app::asr::dots_scribe::is_dots_scribe(source.as_ref()))
+}
+
+fn build_dots_scribe(options: &CliOptions) -> Result<DotsScribeBackend, String> {
+    use crate::models::dots_scribe::runtime::{ScribeOptions, ScribeRuntime};
+    let prefill_batch_size = options.effective_prefill_batch_size()?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
+        llm_source.metadata(k).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(options.threads));
+    let decoder = Arc::new(Qwen3Model::from_source(
+        llm_source.clone(),
+        tokenizer,
+        pool,
+    )?);
+    if decoder.config().architecture != "qwen3vl" {
+        return Err("--audio requires a qwen3vl decoder".into());
+    }
+    let audio_source = match options.mmproj.as_deref() {
+        Some(path) => Arc::from(open_or_exit(path, ComponentRole::Mmproj)),
+        None => {
+            open_bundled_audio_source(&options.model)?.ok_or("raw GGUF ASR requires --mmproj")?
+        }
+    };
+    let runtime = ScribeRuntime::new(decoder, audio_source, prefill_batch_size)?;
+    Ok(DotsScribeBackend {
+        runtime: Arc::new(runtime),
+        max_new_tokens: options
+            .max_tokens
+            .unwrap_or(crate::models::dots_scribe::runtime::DEFAULT_MAX_NEW_TOKENS),
+    })
+}
+
 fn is_cohere_asr_v2_gguf(path: &std::path::Path) -> bool {
     crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
         .ok()
@@ -3286,6 +3380,7 @@ pub fn run_server() {
         Backend::Asr(_)
         | Backend::Audio8(_)
         | Backend::CohereAsr(_)
+        | Backend::DotsScribe(_)
         | Backend::HySimulMt(_)
         | Backend::VibeVoice(_) => router
             .route(

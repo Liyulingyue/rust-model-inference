@@ -31,6 +31,87 @@ pub fn gelu_erf(x: f32) -> f32 {
     0.5 * x * (1.0 + unsafe { erff(x * std::f32::consts::FRAC_1_SQRT_2) })
 }
 
+/// The Chebyshev coefficients of `erf(z) / z` as a polynomial in `z^2`,
+/// over `z in [0, 4]` (`u = z^2 / 8 - 1` in `[-1, 1]`).
+///
+/// Degree 22, fitted against 60-digit arithmetic: the double-precision error
+/// is below `1e-12`, and the rounded f32 value is the correctly rounded
+/// `erf` on every sampled f32 input.  The coefficients are the shortest
+/// decimal strings that round-trip to these exact doubles, so the shader's
+/// `double` literals are the same bits.
+const ERF_CHEBYSHEV: [f64; 23] = [
+    0.485_912_956_902_863_3,
+    -0.345_407_855_004_949_97,
+    0.161_829_101_213_645_9,
+    -0.076_482_756_105_508_63,
+    0.034_669_936_800_507_26,
+    -0.014_811_864_147_814_713,
+    0.005_922_937_956_231_756,
+    -0.002_211_840_658_810_045_7,
+    0.000_771_415_427_840_046_1,
+    -0.000_251_596_587_809_436_04,
+    7.688_658_221_065_151e-5,
+    -2.206_549_593_903_022_3e-5,
+    5.961_274_041_201_154e-6,
+    -1.519_775_071_026_256_7e-6,
+    3.664_930_431_843_165e-7,
+    -8.378_998_360_434_231e-8,
+    1.820_144_856_110_073e-8,
+    -3.764_477_759_276_426e-9,
+    7.427_369_502_339_985e-10,
+    -1.400_554_914_085_096_3e-10,
+    2.530_025_981_785_802e-11,
+    -4.492_783_538_429_882e-12,
+    7.276_313_779_763_726e-13,
+];
+
+/// `erf` by the polynomial above rather than by libc's `erff`.
+///
+/// libc's `erff` is not portable: on this machine (Windows, the UCRT) 60%
+/// of the inputs differ from glibc's by 1 to 4 ULP -- and the audio tower's
+/// Q8_0 activation quantization turns a one-ULP difference into a flipped
+/// int8 byte (one flip moves a row by 2e-4, and the next layer amplifies it;
+/// see TODO-146).  The polynomial's arithmetic is the same on the host and
+/// on the device (`bias_gelu_exact.comp` transcribes it: Clenshaw's
+/// recurrence in f64, no fused multiply-add), so the two sides agree bit
+/// for bit on every platform.
+///
+/// For `|z| >= 4` the f32 `erf` is exactly `±1`, so the polynomial covers
+/// the whole range the f32 result can distinguish.
+fn erf_exact(z: f32) -> f32 {
+    if z >= 4.0 {
+        return 1.0;
+    }
+    if z <= -4.0 {
+        return -1.0;
+    }
+    let z = f64::from(z);
+    let t = z * z;
+    let u = t * 0.125 - 1.0;
+    let mut b1 = 0.0f64;
+    let mut b2 = 0.0f64;
+    for coefficient in ERF_CHEBYSHEV[1..].iter().rev() {
+        let b0 = 2.0 * u * b1 - b2 + coefficient;
+        b2 = b1;
+        b1 = b0;
+    }
+    let value = z * (u * b1 - b2 + ERF_CHEBYSHEV[0]);
+    value as f32
+}
+
+/// `gelu_erf`, with `erf` evaluated by [`erf_exact`] instead of libc.
+///
+/// The audio tower's GELU: the device's `bias_gelu_exact.comp` transcribes
+/// this function, and the host's `apply_gelu_erf_exact` calls it, so the two
+/// sides agree bit for bit.  The operations are written out (no fused
+/// multiply-add) and in the same order as the shader.
+#[inline]
+pub fn gelu_erf_exact(x: f32) -> f32 {
+    let erf = erf_exact(x * std::f32::consts::FRAC_1_SQRT_2);
+    let one_plus = 1.0 + erf;
+    (0.5 * x) * one_plus
+}
+
 /// SIMD in-place GELU using the exact erf form (`gelu_erf` per element).
 ///
 /// The VibeVoice ASR encoder uses this variant: it dispatches the per-token
@@ -540,6 +621,42 @@ mod tests {
         close(gelu_erf(0.0), 0.0);
         close(gelu_erf(1.0), 0.841_344_7);
         close(gelu_erf(-1.0), -0.158_655_26);
+    }
+
+    #[test]
+    fn gelu_erf_exact_tracks_the_libc_erf_and_pins_its_bits() {
+        // The polynomial's double-precision error is below 1e-12, so it
+        // agrees with libc's `erff` to a few ULP of the f32 result.
+        for index in -20_000..=20_000 {
+            let x = index as f32 * 0.001;
+            let exact = gelu_erf_exact(x);
+            let libc = gelu_erf(x);
+            assert!(
+                (exact - libc).abs() <= 1e-6 * libc.abs().max(1.0),
+                "x={x}: exact={exact}, libc={libc}"
+            );
+        }
+        // The extremes saturate exactly.
+        assert_eq!(gelu_erf_exact(100.0), 100.0);
+        assert_eq!(gelu_erf_exact(-100.0), 0.0);
+        assert_eq!(gelu_erf_exact(0.0), 0.0);
+        // The bits the shader (`bias_gelu_exact.comp`) transcribes: the two
+        // sides are bit for bit, so these are the contract.
+        let expected = [
+            (-3.25f32, 3_136_671_360u32),
+            (-1.0, 3_189_929_606),
+            (-0.125, 3_177_613_494),
+            (0.0, 0),
+            (0.75, 1_058_307_280),
+            (2.5, 1_075_773_863),
+        ];
+        for (input, bits) in expected {
+            assert_eq!(
+                gelu_erf_exact(input).to_bits(),
+                bits,
+                "input {input}: the polynomial's arithmetic changed"
+            );
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

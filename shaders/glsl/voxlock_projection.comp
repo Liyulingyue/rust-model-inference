@@ -1,0 +1,93 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint weight_word;
+    uint bias_word;
+    uint frames;
+    uint n_in;
+} pc;
+
+const uint FRAME_TILE = 32u;
+const uint CHUNK = 32u;
+const uint OUTPUT = 128u;
+
+shared float input_stage[FRAME_TILE * CHUNK];
+shared vec4 weight_stage[CHUNK * 32u];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint frame_base = gl_WorkGroupID.x * FRAME_TILE;
+    uint column_group = lane % 32u;
+    uint frame_group = lane / 32u;
+    vec4 accumulators[8];
+    [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+        accumulators[t] = vec4(0.0);
+    }
+
+    for (uint chunk = 0u; chunk < pc.n_in; chunk += CHUNK) {
+        uint count = min(CHUNK, pc.n_in - chunk);
+        [[unroll]] for (uint load = 0u; load < 8u; ++load) {
+            uint index = lane + load * 128u;
+            uint token = index / CHUNK;
+            uint k = index % CHUNK;
+            uint frame = frame_base + token;
+            input_stage[index] = frame < pc.frames && k < count
+                ? arena.data[pc.input_word + frame * pc.n_in + chunk + k]
+                : 0.0;
+        }
+        [[unroll]] for (uint load = 0u; load < 8u; ++load) {
+            uint index = lane + load * 128u;
+            uint k = index / 32u;
+            uint column = (index % 32u) * 4u;
+            vec4 weight = vec4(0.0);
+            if (k < count) {
+                uint offset = pc.weight_word + (chunk + k) * OUTPUT + column;
+                weight = vec4(
+                    arena.data[offset],
+                    arena.data[offset + 1u],
+                    arena.data[offset + 2u],
+                    arena.data[offset + 3u]
+                );
+            }
+            weight_stage[index] = weight;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < CHUNK; ++k) {
+            vec4 weight = weight_stage[k * 32u + column_group];
+            [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                accumulators[t] = fma(
+                    weight,
+                    vec4(input_stage[(frame_group * 8u + t) * CHUNK + k]),
+                    accumulators[t]
+                );
+            }
+        }
+        barrier();
+    }
+
+    uint column = column_group * 4u;
+    vec4 bias = vec4(
+        arena.data[pc.bias_word + column],
+        arena.data[pc.bias_word + column + 1u],
+        arena.data[pc.bias_word + column + 2u],
+        arena.data[pc.bias_word + column + 3u]
+    );
+    [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+        uint frame = frame_base + frame_group * 8u + t;
+        if (frame < pc.frames) {
+            vec4 value = accumulators[t] + bias;
+            uint offset = pc.output_word + frame * OUTPUT + column;
+            arena.data[offset] = value.x;
+            arena.data[offset + 1u] = value.y;
+            arena.data[offset + 2u] = value.z;
+            arena.data[offset + 3u] = value.w;
+        }
+    }
+}

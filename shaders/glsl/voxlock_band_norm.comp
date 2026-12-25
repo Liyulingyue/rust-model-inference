@@ -1,0 +1,49 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint frames;
+    uint gamma_word;
+    uint beta_word;
+} pc;
+
+shared float reduce[128];
+
+void main() {
+    uint channel = gl_LocalInvocationID.x;
+    uint workgroup = gl_WorkGroupID.x;
+    uint band = workgroup / pc.frames;
+    uint frame = workgroup % pc.frames;
+    uint feature = pc.input_word + (band * 128u + channel) * pc.frames + frame;
+    float value = arena.data[feature];
+    reduce[channel] = value;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (channel < stride) {
+            reduce[channel] += reduce[channel + stride];
+        }
+        barrier();
+    }
+    float mean = reduce[0] / 128.0;
+    barrier();
+    float difference = value - mean;
+    reduce[channel] = difference * difference;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (channel < stride) {
+            reduce[channel] += reduce[channel + stride];
+        }
+        barrier();
+    }
+    float inverse = 1.0 / sqrt(reduce[0] / 128.0 + 1e-5);
+    float normalized = difference * inverse
+        * arena.data[pc.gamma_word + band * 128u + channel]
+        + arena.data[pc.beta_word + band * 128u + channel];
+    uint destination = pc.output_word + (band * pc.frames + frame) * 128u + channel;
+    arena.data[destination] = normalized;
+}

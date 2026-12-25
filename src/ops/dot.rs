@@ -966,6 +966,43 @@ pub fn dot_f32(a: &[f32], b: &[f32], n: usize) -> f32 {
     dot_f32_scalar(a, b, n)
 }
 
+/// The F32 dot in **one** reduction order, for the paths a device has to
+/// reproduce bit for bit.
+///
+/// `dot_f32` picks its order from the machine it runs on: the x86 AVX2
+/// kernel's eight-lane FMA tree, the aarch64 NEON kernel's four
+/// accumulators, a scalar fallback, or ggml's f64 accumulator.  The Qwen3-ASR
+/// audio tower needs the device's attention to reproduce the host's dot
+/// **bit for bit**, and the attention's score and value reductions are the
+/// two places where the order shows up (TODO-146), so the tower uses this
+/// order instead.
+///
+/// It is the x86 AVX2 tree, written out: eight lanes, each accumulating
+/// every eighth element with one fused multiply-add, then the horizontal
+/// sum `((L0+L4)+(L1+L5)) + ((L2+L6)+(L3+L7))`, then the elements past the
+/// last full vector, one at a time, added to that sum.  On an x86 host with
+/// AVX2 and FMA this is bit for bit what `dot_f32` computes; on every other
+/// host it is the same bits as well, which is the point -- the order no
+/// longer depends on the machine.
+pub fn dot_f32_reference_order(a: &[f32], b: &[f32], n: usize) -> f32 {
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut lanes = [0.0f32; 8];
+    let mut index = 0;
+    while index + 8 <= n {
+        for lane in 0..8 {
+            lanes[lane] = a[index + lane].mul_add(b[index + lane], lanes[lane]);
+        }
+        index += 8;
+    }
+    let mut sum = (lanes[0] + lanes[4]) + (lanes[1] + lanes[5]);
+    sum += (lanes[2] + lanes[6]) + (lanes[3] + lanes[7]);
+    while index < n {
+        sum += a[index] * b[index];
+        index += 1;
+    }
+    sum
+}
+
 #[inline(always)]
 pub fn vec_scale_f32(y: &mut [f32], v: f32) {
     #[cfg(target_arch = "x86_64")]
@@ -1851,9 +1888,41 @@ unsafe fn sum_sq_centered_f32_neon(values: &[f32], mean: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        sum_f32, sum_sq_centered_f32, sum_sq_f32, vec_mad_per_channel_f32,
-        vec_mad_per_channel_f32_broadcast,
+        dot_f32, dot_f32_reference_order, sum_f32, sum_sq_centered_f32, sum_sq_f32,
+        vec_mad_per_channel_f32, vec_mad_per_channel_f32_broadcast,
     };
+
+    /// The reference order is the x86 AVX2 tree, written out, so that every
+    /// architecture computes the same bits.  On an x86 host with AVX2 and
+    /// FMA it has to be bit for bit what `dot_f32` computes -- that is what
+    /// makes the audio tower's host numbers unchanged by the switch to it
+    /// (TODO-146).
+    #[test]
+    fn the_reference_dot_is_the_avx2_dot_bit_for_bit() {
+        if !crate::ops::has_avx2_fma() || crate::ops::scalar_mode() {
+            return;
+        }
+        // A deterministic spread, and every length that exercises the tail:
+        // the head dim is 64 (no tail), the token count is 104 (no tail),
+        // and the short rows have one.
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for index in 0..512usize {
+            let x = ((index * 37 % 251) as f32 - 125.0) * 0.03125;
+            let y = ((index * 91 % 241) as f32 - 120.0) * 0.015625;
+            a.push(x);
+            b.push(y);
+        }
+        for n in [
+            0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 103, 104, 105, 127, 128, 512,
+        ] {
+            assert_eq!(
+                dot_f32_reference_order(&a, &b, n).to_bits(),
+                dot_f32(&a, &b, n).to_bits(),
+                "the reference order differs from the AVX2 dot at n = {n}"
+            );
+        }
+    }
 
     /// Times the BF16 dot product against its scalar and AVX2 halves.
     ///
