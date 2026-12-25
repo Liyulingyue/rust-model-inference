@@ -438,6 +438,24 @@ fn device_chain_merge(scratch: &Qwen35Scratchpad) -> bool {
     device_chain(scratch)
 }
 
+/// Keeps the pool's workers awake for as long as it lives.
+///
+/// The device chain leaves the host with nothing to do between the layers,
+/// so the pool's workers would park and the sparse attention would pay for
+/// waking them. The guard puts them back to parking when the run is over,
+/// whichever way it ends.
+#[cfg(feature = "vulkan")]
+struct KeepWarm<'a> {
+    pool: &'a ComputePool,
+}
+
+#[cfg(feature = "vulkan")]
+impl Drop for KeepWarm<'_> {
+    fn drop(&mut self) {
+        self.pool.set_keep_warm(false);
+    }
+}
+
 /// One recurrent layer of the device chain, in one submission.
 #[cfg(feature = "vulkan")]
 fn device_chain_layer_merged(
@@ -765,6 +783,17 @@ impl<'a> HybridTrunk<'a> {
         // The device chain owns the residual for the whole layer stack too.
         #[cfg(feature = "vulkan")]
         let device_chain = device_chain(scratch);
+        // The host has nothing to do between the layers on this path, and
+        // the sparse attention wants the pool's workers when it gets there.
+        // A parked worker costs tens of microseconds to wake, so the
+        // workers keep their cores instead.
+        #[cfg(feature = "vulkan")]
+        let _keep_warm = if device_chain {
+            pool.set_keep_warm(true);
+            Some(KeepWarm { pool })
+        } else {
+            None
+        };
         #[cfg(feature = "vulkan")]
         if device_chain {
             let embedding = scratch.x[..n_tokens * n_embd].to_vec();
