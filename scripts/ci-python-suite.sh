@@ -16,7 +16,7 @@
 #   unittest found 371. `--import-mode=importlib` is required: several
 #   directories hold a `test_convert.py`, and the default import mode
 #   cannot import two modules with the same basename.
-# * the two **oracle** directories whose helpers use relative imports
+# * the **oracle** directories whose helpers use relative imports
 #   (`from .oracle import ...`) also go to pytest: a relative import needs
 #   a package, and pytest imports them as `tools.oracle.<dir>.<module>`.
 # * the other **oracle** directories import their siblings by bare name
@@ -81,6 +81,7 @@ tools/converter/ming_image/test_convert_ming_image.py
 tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
+tools/converter/minimax_h3/test_convert.py
 tools/converter/neohorse/test_convert_neohorse.py
 tools/converter/ocria/test_convert_ocria_layout.py
 tools/converter/ovisocr3/test_convert_ovisocr3.py
@@ -119,6 +120,7 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/minimax_h3
 tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02

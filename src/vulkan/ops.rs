@@ -145,6 +145,8 @@ const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_e
 const Q4_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_pairs.spv");
 const Q5_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q5_k_pairs.spv");
 const Q6_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_pairs.spv");
+const Q8_0_WEIGHT_ONLY_TILED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_0_weight_only_tiled.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
@@ -487,6 +489,7 @@ const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
 /// It is appended to `OPERATOR_SHADERS`, so its index follows every
 /// shared pipeline and the ordered trace names it by that index.
 const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
+const Q8_0_WEIGHT_ONLY_TILED: usize = Q4_K_WEIGHT_ONLY_TILED + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -819,6 +822,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q5_k_pairs",
     "q6_k_pairs",
     "q4_k_weight_only_tiled",
+    "q8_0_weight_only_tiled",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1057,6 +1061,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
     Q4_K_WEIGHT_ONLY_TILED_SHADER,
+    Q8_0_WEIGHT_ONLY_TILED_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -2721,6 +2726,11 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    pub(crate) fn enable_tiled_q8_0_weight_only(&mut self) {
+        self.ops.tiled_q8_0_weight_only =
+            self.ops.context.tiled_q8_0_compiled.load(Ordering::Relaxed);
+    }
+
     /// The arena this runtime records into.
     pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
         &self.ops
@@ -3437,6 +3447,111 @@ impl BatchedLinearRuntime {
         commands.host_reads_arena();
         commands.submit_and_wait()?;
         Ok(output_regions)
+    }
+
+    /// Run both projections and the packed SwiGLU between them in one
+    /// submission. The compact activation reuses the consumed input slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn packed_swiglu(
+        &mut self,
+        [first, second]: [(&[u8], GpuMatmulSpec); 2],
+        input: &[f32],
+        rows: usize,
+        [n_in, hidden, n_out]: [usize; 3],
+        bias: Option<&[f32]>,
+        output: &mut [f32],
+        pool: &crate::core::thread_pool::ComputePool,
+    ) -> Result<(), VulkanError> {
+        let packed = product("SwiGLU packed width", &[2, hidden])?;
+        if bias.is_some_and(|bias| bias.len() != packed) {
+            return Err(VulkanError::UnsupportedShape(
+                "SwiGLU bias width mismatch".into(),
+            ));
+        }
+        self.validate(
+            first.0,
+            first.1,
+            input.len(),
+            rows,
+            n_in,
+            packed,
+            product("SwiGLU packed activation", &[rows, packed])?,
+        )?;
+        self.validate(
+            second.0,
+            second.1,
+            product("SwiGLU activation", &[rows, hidden])?,
+            rows,
+            hidden,
+            n_out,
+            output.len(),
+        )?;
+        let context = self.ops.context;
+        let packed_output = self.layout.output_slot(0)?;
+        let profile = linear_profile_enabled();
+        let write_start = profile.then(std::time::Instant::now);
+        self.write_input(input)?;
+        let bias_region = if let Some(values) = bias {
+            let region = self.layout.output_slot(1)?;
+            self.ops.write_f32(region, values)?;
+            Some(region)
+        } else {
+            None
+        };
+        let record_start = profile.then(std::time::Instant::now);
+        let (first_key, _) = self.ensure_weight(first.0, first.1, n_in, packed, Some(pool))?;
+        let (second_key, _) = self.ensure_weight(second.0, second.1, hidden, n_out, Some(pool))?;
+        #[cfg(test)]
+        let commands = (self.begin_commands)(context)?;
+        #[cfg(not(test))]
+        let commands = TokenCommands::begin(context)?;
+        self.record_projection(
+            &commands,
+            self.weights[&first_key].1,
+            first.1,
+            self.layout.input,
+            packed_output,
+            rows,
+            n_in,
+            packed,
+        )?;
+        self.ops.record_silu_mul_strided(
+            &commands,
+            packed_output,
+            packed_output.shifted(f32_bytes(hidden)?),
+            self.layout.input,
+            hidden,
+            rows,
+            packed,
+            false,
+            bias_region,
+        )?;
+        self.record_projection(
+            &commands,
+            self.weights[&second_key].1,
+            second.1,
+            self.layout.input,
+            packed_output,
+            rows,
+            hidden,
+            n_out,
+        )?;
+        commands.submit_and_wait()?;
+        let read_start = profile.then(std::time::Instant::now);
+        output.copy_from_slice(self.read_output(packed_output, output.len())?);
+        if let (Some(write), Some(record), Some(read)) = (write_start, record_start, read_start) {
+            record_linear_profile(
+                (record - write).as_nanos() as u64,
+                (read - record).as_nanos() as u64,
+                read.elapsed().as_nanos() as u64,
+            );
+        }
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err(VulkanError::InitFailed(
+                "Vulkan SwiGLU produced nonfinite output".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5803,6 +5918,7 @@ pub(crate) struct Qwen3Ops<'a> {
     tiled_q4_k_enabled: bool,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
+    tiled_q8_0_weight_only: bool,
     paired_k: bool,
     native_activations: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
@@ -5837,6 +5953,24 @@ impl<'a> Qwen3Ops<'a> {
     /// live command buffer instead of routing the data through the host.
     pub(crate) fn arena(&self) -> &GpuBuffer {
         &self.arena
+    }
+}
+
+// Optional tiles keep their pipeline indices even when the driver rejects them.
+// Only dispatch a tiled grid if the original module actually compiled.
+fn compile_operator(
+    index: usize,
+    shader: &[u8],
+    create: impl Fn(&[u8]) -> Result<vk::Pipeline, VulkanError>,
+) -> Result<(vk::Pipeline, bool), VulkanError> {
+    let optional = matches!(index, Q4_K_WEIGHT_ONLY_TILED | Q8_0_WEIGHT_ONLY_TILED);
+    match create(shader) {
+        Ok(pipeline) => Ok((pipeline, optional && shader != ATTENTION_SCORES_SHADER)),
+        Err(error) if optional && shader != ATTENTION_SCORES_SHADER => {
+            log::info!("Using ordinary Vulkan weight-only matmul: {error}");
+            create(ATTENTION_SCORES_SHADER).map(|pipeline| (pipeline, false))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -5925,13 +6059,8 @@ pub(crate) fn build_operator_pipelines(
             }
         })
         .collect();
-    // The tiled weight-only Q4_K kernel is an optional fast path: a driver
-    // that cannot build it still runs the ordinary weight-only projection on
-    // the same device. The slot then holds the placeholder the other
-    // optional operators use, and the arena knows the kernel is not there.
-    let tiled_q4_k_slot = operators[Q4_K_WEIGHT_ONLY_TILED];
-    let tiled_q4_k_fits = tiled_q4_k_slot.as_ptr() == Q4_K_WEIGHT_ONLY_TILED_SHADER.as_ptr();
     let mut tiled_q4_k = false;
+    let mut tiled_q8_0 = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -5939,8 +6068,10 @@ pub(crate) fn build_operator_pipelines(
         if std::env::var_os("RMI_VK_TRACE_COMPILE").is_some() {
             eprintln!("[compile] #{index} {}", OPERATOR_SHADER_NAMES[index]);
         }
-        match context.create_pipeline(context.pipeline_layout, shader) {
-            Ok(pipeline) => {
+        match compile_operator(index, shader, |code| {
+            context.create_pipeline(context.pipeline_layout, code)
+        }) {
+            Ok((pipeline, compiled)) => {
                 if index == Q8_MATMUL_GROUPED {
                     eprintln!(
                         "[GPU] Q8_0 matmul: {}",
@@ -5952,42 +6083,28 @@ pub(crate) fn build_operator_pipelines(
                     );
                 }
                 if index == Q4_K_WEIGHT_ONLY_TILED {
-                    tiled_q4_k = true;
+                    tiled_q4_k = compiled;
+                }
+                if index == Q8_0_WEIGHT_ONLY_TILED {
+                    tiled_q8_0 = compiled;
                 }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED {
-                    unsafe {
-                        // These pipelines were built here and are not in the
-                        // device cache yet, so this failure has to release them.
-                        for pipeline in pipelines {
-                            context.device.destroy_pipeline(pipeline, None);
-                        }
+                unsafe {
+                    // Even a failed placeholder must release the uncached pipelines.
+                    for pipeline in pipelines {
+                        context.device.destroy_pipeline(pipeline, None);
                     }
-                    return Err(error);
                 }
-                // The kernel is optional, so the slot takes the placeholder
-                // and the arena runs the ordinary projection.
-                log::info!("Using ordinary Vulkan weight-only matmul: {error}");
-                let placeholder = match context
-                    .create_pipeline(context.pipeline_layout, ATTENTION_SCORES_SHADER)
-                {
-                    Ok(pipeline) => pipeline,
-                    Err(error) => {
-                        unsafe {
-                            for pipeline in pipelines {
-                                context.device.destroy_pipeline(pipeline, None);
-                            }
-                        }
-                        return Err(error);
-                    }
-                };
-                pipelines.push(placeholder);
+                return Err(error);
             }
         }
     }
-    context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
+    context.set_tiled_q4_k_compiled(tiled_q4_k);
+    context
+        .tiled_q8_0_compiled
+        .store(tiled_q8_0, Ordering::Relaxed);
     Ok(pipelines)
 }
 
@@ -6210,6 +6327,7 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_score_reduction: 0,
             paired_k: false,
             native_activations: false,
+            tiled_q8_0_weight_only: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -8373,7 +8491,23 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The transposed kernel reads the transposed layout, so the layout
         // of the binding -- not a global flag -- decides which kernel runs.
-        let pipeline = if weight_only {
+        let pipeline = if weight_only
+            && self.tiled_q8_0_weight_only
+            && tiled_matmul_enabled()
+            && format == GpuWeightFormat::Q8_0
+            && selection.is_none()
+            && token_rows >= 16
+        {
+            // The shader reuses each decoded block across 16 activation rows.
+            let columns = outputs.iter().map(|&(_, width, _)| width).max().unwrap();
+            dispatch = matmul_dispatch(
+                columns.div_ceil(32),
+                token_rows.div_ceil(16),
+                outputs.len(),
+                &self.context.limits,
+            )?;
+            Q8_0_WEIGHT_ONLY_TILED
+        } else if weight_only {
             WEIGHT_ONLY_MATMUL
         } else if bindings.weight_mode.folded_q4() {
             Q4_0_FOLDED_MATMUL
@@ -11690,17 +11824,50 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         approximate: bool,
     ) -> Result<(), VulkanError> {
+        self.record_silu_mul_strided(
+            commands,
+            gate,
+            up,
+            output,
+            count,
+            rows,
+            count,
+            approximate,
+            None,
+        )
+    }
+
+    /// The source can have two half-rows packed side by side. The following
+    /// projection always reads compact output rows.
+    #[allow(clippy::too_many_arguments)]
+    fn record_silu_mul_strided(
+        &self,
+        commands: &TokenCommands<'_>,
+        gate: ArenaRegion,
+        up: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        rows: usize,
+        input_stride: usize,
+        approximate: bool,
+        bias: Option<ArenaRegion>,
+    ) -> Result<(), VulkanError> {
         let push = [
-            self.f32_rows_word(gate, rows, count, count, "SiLU gate")?,
-            self.f32_rows_word(up, rows, count, count, "SiLU multiplier")?,
+            self.f32_rows_word(gate, rows, input_stride, count, "SiLU gate")?,
+            self.f32_rows_word(up, rows, input_stride, count, "SiLU multiplier")?,
             as_u32(count, "SiLU length")?,
             as_u32(rows, "silu_mul rows")?,
-            as_u32(count, "silu_mul row stride")?,
+            as_u32(input_stride, "silu_mul input stride")?,
             self.f32_rows_word(output, rows, count, count, "SiLU output")?,
             if self.native_activations {
                 3
             } else {
                 silu_exp_mode(approximate)
+            },
+            as_u32(count, "silu_mul output stride")?,
+            match bias {
+                Some(region) => self.f32_word(region, input_stride, "packed SiLU bias")?,
+                None => u32::MAX,
             },
         ];
         let [x, y, z] = row_dispatch(count.div_ceil(64), rows, &self.context.limits)?;
@@ -17122,6 +17289,11 @@ mod tests {
                 "q4_k_weight_only_tiled",
                 Q4_K_WEIGHT_ONLY_TILED_SHADER,
             ),
+            (
+                Q8_0_WEIGHT_ONLY_TILED,
+                "q8_0_weight_only_tiled",
+                Q8_0_WEIGHT_ONLY_TILED_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -19927,6 +20099,68 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_tiled_q8_0_weight_only_matches_row_kernel() {
+        use super::{synthetic_weight, BatchedLinearRuntime, GpuMatmulMode, GpuWeightFormat};
+        let context = crate::vulkan::leaked_test_context();
+        let n_in = 352;
+        let widths = [65, 33, 11];
+        let weights = widths.map(|width| synthetic_weight(GpuWeightFormat::Q8_0, n_in, width));
+        let spec = GpuWeightFormat::Q8_0.with_mode(GpuMatmulMode::WeightOnly);
+        let projections =
+            std::array::from_fn::<_, 3, _>(|i| (weights[i].as_slice(), spec, n_in, widths[i]));
+        let mut runtime =
+            BatchedLinearRuntime::with_output_slots(context, 33, n_in, 65, 8, 3).unwrap();
+        for rows in [7, 16, 33] {
+            let input: Vec<_> = (0..rows * n_in)
+                .map(|i| ((i * 53 % 197) as f32 - 98.0) / 41.0)
+                .collect();
+            let mut expected = widths.map(|width| vec![f32::NAN; rows * width]);
+            let mut actual = expected.clone();
+            runtime.ops.tiled_q8_0_weight_only = false;
+            runtime
+                .matmul_rows_group(
+                    &projections,
+                    &input,
+                    rows,
+                    &mut expected.each_mut().map(Vec::as_mut_slice),
+                    None,
+                )
+                .unwrap();
+            runtime.enable_tiled_q8_0_weight_only();
+            assert!(
+                runtime.ops.tiled_q8_0_weight_only,
+                "tiled kernel unavailable"
+            );
+            runtime
+                .matmul_rows_group(
+                    &projections,
+                    &input,
+                    rows,
+                    &mut actual.each_mut().map(Vec::as_mut_slice),
+                    None,
+                )
+                .unwrap();
+            for (actual, expected) in actual.iter().zip(&expected) {
+                let (error, reference) = actual.iter().zip(expected).fold(
+                    (0.0_f64, 0.0_f64),
+                    |(error, reference), (&actual, &expected)| {
+                        let delta = f64::from(actual) - f64::from(expected);
+                        (
+                            error + delta * delta,
+                            reference + f64::from(expected).powi(2),
+                        )
+                    },
+                );
+                assert!(
+                    (error / reference).sqrt() < 1e-5,
+                    "rows={rows}, error={error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f32_group_keeps_single_projection_semantics() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
         let context = crate::vulkan::leaked_test_context();
@@ -20822,6 +21056,34 @@ mod tests {
 
     /// The tiled weight-only kernel is one of the table's pipelines.
     ///
+    #[test]
+    fn only_optional_weight_tiles_can_substitute_a_failed_pipeline() {
+        use super::*;
+        let reject = |shader: &[u8]| {
+            if shader == ATTENTION_SCORES_SHADER {
+                Ok(vk::Pipeline::null())
+            } else {
+                Err(VulkanError::OutOfMemory)
+            }
+        };
+        for index in [Q4_K_WEIGHT_ONLY_TILED, Q8_0_WEIGHT_ONLY_TILED] {
+            let shader = OPERATOR_SHADERS[index];
+            assert!(!compile_operator(index, shader, reject).unwrap().1);
+            assert!(
+                !compile_operator(index, ATTENTION_SCORES_SHADER, reject)
+                    .unwrap()
+                    .1
+            );
+            assert!(
+                compile_operator(index, shader, |_| Ok(vk::Pipeline::null()))
+                    .unwrap()
+                    .1
+            );
+            assert!(compile_operator(index, shader, |_| Err(VulkanError::OutOfMemory)).is_err());
+        }
+        assert!(compile_operator(WEIGHT_ONLY_MATMUL, WEIGHT_ONLY_MATMUL_SHADER, reject).is_err());
+    }
+
     /// The pipeline number is the table index, so the ordered trace can
     /// name the tiled dispatch and the aggregate counters can keep
     /// indexing the logical operator it replaces.
@@ -20836,7 +21098,10 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q4_K_WEIGHT_ONLY_TILED],
             "q4_k_weight_only_tiled"
         );
-        assert_eq!(Q4_K_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q8_0_WEIGHT_ONLY_TILED],
+            "q8_0_weight_only_tiled"
+        );
     }
 
     #[test]

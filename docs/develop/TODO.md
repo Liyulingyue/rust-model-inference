@@ -909,6 +909,42 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 和 64 token 请求，分别记录首段延迟与后续吞吐。单独跟踪调度和屏障数。按[现有数值容差](../../tools/oracle/minicpm5_moe/validation.md#release-alignment-on-q4_k_m)
 对照相同 token 历史的全词表误差，单列已有超差和新增分叉。
 
+### MiniMax-H3 Vulkan 与端到端性能
+
+PR #415 已完成 Q8_0 分块投影、SwiGLU 合并和长序列注意力抽检。组件级真实权重对照通过，
+但最新 kernel 的完整入口性能还没有替换旧版本数据。严格 Vulkan 的长序列 Attention 时间戳约为
+86 ms（1,797 行）到 560 ms（4,059 行），当前 DiT 和视频 VAE 仍会在每个 block 或 tile 之间回到主机编排。
+
+- [ ] **P1 跨设备验证 Q8_0 分块投影**。在 NVIDIA、AMD 上分别复测 DiT 前两层和视频 VAE，
+      记录驱动、实际分派、误差及加速比，现有 4.82× 和 6.58× 数据来自 Apple M3 Max。
+- [ ] **P1 升级 Diffusers 时复核参考噪声系数**。当前锁定版本先把时间步转到样本精度。
+      对照 v0.43.0 时从原始双精度时间步计算 `1 - t` 后再转 F32，重跑首尾帧和混合参考的固定输入对齐。
+- [ ] **P0 补齐最新 Q8_0 kernel 的 30-step 端到端性能矩阵**。用同一 Q8_0 权重分别重跑
+      CLI 和 HTTP 的 CPU、Auto、严格 Vulkan，记录真实后端、提交数、墙钟、视频潜变量、RGB 和 PCM
+      指标。更新 [`performance.json`](../../tools/oracle/minimax_h3/performance.json) 和
+      [`MINIMAX_H3.md`](MINIMAX_H3.md) 的主表，不能继续沿用旧 kernel 的 30-step 数字。
+- [ ] **P0 补齐 124 帧长视频的最新 kernel 复测**。执行 30-step FL2VA 长轨迹，保留每次更新的
+      潜变量、最终 MP4、逐帧 RGB RMSE、双声道 PCM 误差和音视频封装检查。单独报告累计误差，避免用
+      22 帧短样例代替长视频证据。
+- [ ] **P1 复测 Ref2VA 的真实图片参考路径**。使用最新 kernel 运行 CLI、HTTP、Auto 和严格 Vulkan，
+      覆盖图片预处理、参考条件、DiT、视频 VAE、音频 VAE 以及最终 MP4，补齐新 kernel 对 Ref2VA 的入口证据。
+- [ ] **P0 让 DiT block 的 Q8_0 权重跨调度步驻留**。当前
+      [`transformer.rs`](../../src/models/diffusion/minimax_h3/transformer.rs) 每次调用 `block`
+      都创建新的执行器，30 个调度点会重复设备侧权重准备。设计有上限的 block 级 runtime 或共享
+      权重缓存，先量上传、提交和显存占用，再以完整轨迹误差验收，避免一次性常驻 50 个 block 造成内存压力。
+- [ ] **P0 把 Attention 和逐元素算子接成连续 GPU 图**。当前 QKV 拆分、RMSNorm、RoPE、残差、
+      布局重排和部分回读仍在主机执行。优先复用现有 online attention kernel，让 QKV、归一化、旋转、
+      Attention 输出和残差在同一设备缓冲区中流转，减少逐层提交与主机同步。每次融合都要保留 CPU、
+      Auto、严格 Vulkan 的数值门禁。
+- [ ] **P1 建立 H3 全链路传输与同步时间线**。统一记录权重上传、激活写入、command submit、设备
+      计算、barrier、主机回读、主机算子和视频封装，按 DiT、Attention、视频 VAE、音频 VAE 分段统计。
+      先用时间线确认收益最大的同步点，再决定融合和驻留的顺序。
+- [ ] **P1 为其他权重格式评估同类分块 kernel**。对 F16、BF16、Q4、Q5、Q6 分别测量现有通用
+      路径的权重读取、解量化、提交和回读成本，只为实际受益的形状增加 tiled kernel。每种新增格式
+      需要独立的 CPU、Auto、严格 Vulkan 数值对照，不能把 Q8_0 的收益外推到其他格式。
+- [ ] **P1 减少视频 VAE 空间分块之间的主机编排**。结合 Attention 时间戳和四块解码的逐帧 RMSE，
+      评估重叠区混合、卷积、Attention、SwiGLU 和回读能否在设备上连续执行，优先处理高分辨率长视频。
+
 ### JEV 决策评分 follow-ups
 
 `--jev` 已在 `src/app/jev/single.rs::run_jev_decision` 中按 `general.architecture`
@@ -1056,18 +1092,10 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （相对 L2 ≤ 8.2e-2，top-1 token 全同，门限 12%）。
       **要做什么**：在**独显**上复测交替基准与显存占用 —— 核显只验了「跑得对」，没验
       「跑得快」，而按仓库既有的实测口径（见「设备路径比 CPU 慢」那条），核显上设备
-      路径**跑不过 CPU**（本机 -81%），验不出性能差距。详见 TODO-134。- [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
-      #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
-      只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
-      **只在测试里被调用** ⇒ 这条分支现在**不可达**。
-      数值差异有三处：① 真 exp vs 近似指数；② 量化侧 `signed_scale == 2` 用
-      `roundEven`（最近偶数）而其余模式用 `nearest_int` / `round_away`；③
-      `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用原生除法而不是
-      `divide_finite_normal`。
-      ⇒ **一旦 part 8 在生产启用 native activations，所有走该路径的模型的 SwiGLU
-      数值都会变**，逐位 oracle 记录随之失效。
-      **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
-      逐位参考的差异上限」。详见 TODO-115。
+      路径**跑不过 CPU**（本机 -81%），验不出性能差距。详见 TODO-134。
+- [ ] **记录 Vulkan native activations 的数值边界**。MiniCPM5-MoE 的设备会话和专家执行路径
+      已启用该模式。改动该路径或接入其他模型时，重跑受影响模型的真实权重对照，记录误差上限。
+      详见 [TODO-115](#todo-115-记录-vulkan-native-activations-的数值边界)。
 - [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
       再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
@@ -6011,37 +6039,16 @@ scale 之前解包**。
 
 **触发时机**：part 8 把 pairs 接进模型会话之前。
 
-### TODO-115: native activations 一旦启用，SiLU 的数值就会变
+### TODO-115: 记录 Vulkan native activations 的数值边界
 
-**现状**（2026-12-16 审阅 #404 时查证）：#404 给 `shaders/glsl/silu_mul.comp` 加了
-一个分支：
+MiniCPM5-MoE 的[设备会话](../../src/models/minicpm5_moe/device.rs)和
+[专家执行路径](../../src/models/minicpm5_moe/expert.rs)在生产中调用 `enable_native_activations()`。
+#404 为该模式启用了 `silu_mul.comp` 的 `exp_mode == 3u` 分支，使用 GLSL 的 `exp` 和原生除法。
+#415 恢复了合并中遗漏的分支，同时保留 packed SwiGLU 的 bias 与输出步长。
 
-```glsl
-if (pc.exp_mode == 3u) {
-    arena.data[pc.output_word + index] = floatBitsToUint((gate / (1.0 + exp(-gate))) * up);
-    return;
-}
-```
-
-host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
-`self.native_activations` 为真时写入（`src/vulkan/ops.rs` 的 SiLU 记录处）⇒ 而
-`enable_native_activations()` **当前只在测试里被调用** ⇒ **这条分支现在不可达**。
-
-**数值差异有三处**（启用后全部生效）：
-1. **真 `exp` 取代近似指数**（`silu_exponential` 的近似与真值有差）；
-2. 量化侧 `signed_scale == 2` 用 `roundEven`（**最近偶数**），而其余模式用
-   `nearest_int` / `round_away`；
-3. `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用**原生除法**，而不是
-   `divide_finite_normal`。
-
-**为什么要紧**：native activations 的卖点是「不再为了量化而损失精度」，但它的实现
-**同时改了激活函数的数值** ⇒ 一旦在生产启用，**所有走该路径的模型的 SwiGLU 数值都会
-变**，逐位 oracle 记录随之失效，而这条变更与「激活不量化」这件事本身绑在一起，容易
-被当成同一件事而漏掉记录。
-
-**要做什么**：启用前重跑受影响模型的 oracle 对拍，并记下「native activations 与逐位
-参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
-事，数值后果不同）。
+该模式的量化路径也使用 `roundEven` 和原生除法。对照结果需注明实际启用的 SiLU 和量化路径。
+改动该行为或为其他模型启用时，用同一真实权重和固定输入重跑受影响模型的 oracle，
+在模型验证记录中报告误差上限以及生成或任务输出。
 
 ### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
 

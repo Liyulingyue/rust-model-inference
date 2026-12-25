@@ -33,6 +33,7 @@ pub mod kandinsky_imagesr;
 pub mod longcat;
 pub mod mage_flow;
 pub mod ming_image;
+pub mod minimax_h3;
 pub mod pig;
 pub mod pjit;
 pub mod qwen_image_2_1;

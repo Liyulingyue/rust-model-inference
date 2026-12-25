@@ -222,6 +222,35 @@ pub(crate) fn try_attention(
     value: &[f32],
     spec: crate::ops::nn::AttentionSpec,
 ) -> Option<Vec<f32>> {
+    try_attention_checked(query, key, value, spec, None)
+}
+
+/// Only the pooled, unmasked path opts into the same stale-result check
+/// used for other long sequences. A causal row cannot be checked in
+/// isolation because its visible key range depends on its position.
+fn attention_check_rows(spec: crate::ops::nn::AttentionSpec) -> Option<[usize; 9]> {
+    if spec.causal || spec.query_tokens < 256 || spec.key_tokens < 256 {
+        return None;
+    }
+    Some(std::array::from_fn(|i| i * (spec.query_tokens - 1) / 8))
+}
+
+pub(crate) fn try_pooled_attention(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: crate::ops::nn::AttentionSpec,
+) -> Option<Vec<f32>> {
+    try_attention_checked(query, key, value, spec, attention_check_rows(spec))
+}
+
+fn try_attention_checked(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: crate::ops::nn::AttentionSpec,
+    rows: Option<[usize; 9]>,
+) -> Option<Vec<f32>> {
     if !offload_enabled() || spec.head_dim > 1024 {
         return None;
     }
@@ -250,6 +279,12 @@ pub(crate) fn try_attention(
             .unwrap()
             .forward(query, key, value, &mut output, spec)
     })();
+    let agrees = |data: &[f32]| match &rows {
+        Some(rows) => {
+            crate::ops::nn::attention_matches_cpu_sampled(query, key, value, data, spec, rows)
+        }
+        None => crate::ops::nn::attention_matches_cpu(query, key, value, data, spec),
+    };
     match result {
         Ok(()) if output.iter().all(|v| v.is_finite()) => {
             // The device has been seen to return the numbers of an earlier
@@ -257,7 +292,7 @@ pub(crate) fn try_attention(
             // kernel before it is used. A retry of the same call usually
             // returns the right numbers, and a retry keeps the bits of a
             // healthy run.
-            if crate::ops::nn::attention_matches_cpu(query, key, value, &output, spec) {
+            if agrees(&output) {
                 return Some(output);
             }
             let mut attempts = 0;
@@ -274,7 +309,7 @@ pub(crate) fn try_attention(
                 if !retry.iter().all(|v| v.is_finite()) {
                     break;
                 }
-                if crate::ops::nn::attention_matches_cpu(query, key, value, &retry, spec) {
+                if agrees(&retry) {
                     return Some(retry);
                 }
             }
@@ -1834,6 +1869,32 @@ mod tests {
             }
         }
         eprintln!("PROBE churn 64 轮全部通过");
+    }
+
+    #[test]
+    fn pooled_attention_samples_boundaries_only_for_long_unmasked_sequences() {
+        let mut spec = crate::ops::nn::AttentionSpec {
+            query_tokens: 4059,
+            key_tokens: 4059,
+            query_heads: 56,
+            key_value_heads: 56,
+            head_dim: 128,
+            causal: false,
+            scale: 128f32.sqrt().recip(),
+        };
+        let rows = attention_check_rows(spec).unwrap();
+        assert_eq!(rows[0], 0);
+        assert_eq!(rows[4], 2029);
+        assert_eq!(rows[8], 4058);
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        spec.causal = true;
+        assert!(attention_check_rows(spec).is_none());
+        spec.causal = false;
+        spec.query_tokens = 255;
+        assert!(attention_check_rows(spec).is_none());
+        spec.query_tokens = 256;
+        spec.key_tokens = 255;
+        assert!(attention_check_rows(spec).is_none());
     }
 
     #[test]

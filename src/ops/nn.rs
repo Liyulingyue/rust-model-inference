@@ -210,6 +210,37 @@ impl<'a> Linear<'a> {
         Ok(outputs)
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn try_packed_swiglu(
+        [first, second]: [&Self; 2],
+        executor: &mut LinearExecutor<'_, 'a>,
+        input: &[f32],
+        rows: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let ids = [first, second].map(|layer| executor.id_for(&layer.weight));
+        let [first_id, second_id] = ids;
+        let Some(mut result) = executor
+            .try_packed_swiglu(
+                [
+                    first_id.map_err(|e| e.to_string())?,
+                    second_id.map_err(|e| e.to_string())?,
+                ],
+                input,
+                rows,
+                first.bias(),
+            )
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if let Some(bias) = second.bias() {
+            for row in result.chunks_exact_mut(second.n_out()) {
+                vec_add_into(bias, row);
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub fn embedding_lookup(&self, token_id: u32, output: &mut [f32]) -> Result<(), String> {
         if token_id as usize >= self.n_out() || output.len() != self.n_in() {
             return Err("Invalid embedding lookup".into());
@@ -1460,6 +1491,82 @@ pub fn attention_online(
         }
     }
     Ok(output)
+}
+
+/// Online attention for long, owned sequences. Each CPU worker keeps a
+/// contiguous head so a key or value scan does not stride by a full token.
+/// The device, scalar and short-sequence paths keep their usual batching.
+pub(crate) fn attention_online_pooled(
+    [mut query, key, value]: [Vec<f32>; 3],
+    spec: AttentionSpec,
+    pool: &ComputePool,
+) -> Result<Vec<f32>, String> {
+    if spec.key_tokens < 1024
+        || spec.query_heads != spec.key_value_heads
+        || spec.query_heads < 2
+        || crate::ops::scalar_mode()
+    {
+        return attention_online(&query, &key, &value, spec);
+    }
+    spec.validate(&query, &key, &value)?;
+    #[cfg(feature = "vulkan")]
+    if let Some(output) =
+        crate::ops::kernel::vulkan::try_pooled_attention(&query, &key, &value, spec)
+    {
+        return Ok(output);
+    }
+    if pool.n_threads() == 1 || pool.is_dispatching_here() {
+        return Ok(attention_online_cpu(&query, &key, &value, spec));
+    }
+    let one = AttentionSpec {
+        query_heads: 1,
+        key_value_heads: 1,
+        ..spec
+    };
+    let width = spec.query_heads * spec.head_dim;
+    let results: Vec<_> = (0..spec.query_heads)
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    pool.compute(|worker, workers| {
+        for head in (worker..spec.query_heads).step_by(workers) {
+            let start = head * spec.head_dim;
+            let gather = |input: &[f32]| {
+                let mut packed = Vec::with_capacity(input.len() / spec.query_heads);
+                for token in input.chunks_exact(width) {
+                    packed.extend_from_slice(&token[start..start + spec.head_dim]);
+                }
+                packed
+            };
+            let _ = results[head].set(attention_online_cpu(
+                &gather(&query),
+                &gather(&key),
+                &gather(&value),
+                one,
+            ));
+        }
+    });
+    // All reads have completed, so reuse Q for the token-major result.
+    for (head, result) in results.into_iter().enumerate() {
+        let output = result.into_inner().ok_or("missing attention head")?;
+        let start = head * spec.head_dim;
+        for (dst, src) in query
+            .chunks_exact_mut(width)
+            .zip(output.chunks_exact(spec.head_dim))
+        {
+            dst[start..start + spec.head_dim].copy_from_slice(src);
+        }
+    }
+    Ok(query)
+}
+
+fn attention_online_cpu(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+) -> Vec<f32> {
+    attention_on_cpu(query, key, value, spec)
+        .expect("attention_online_pooled validates all tensor shapes")
 }
 
 pub fn attention_online_with_bias(
