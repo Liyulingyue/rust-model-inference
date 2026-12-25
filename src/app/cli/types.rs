@@ -252,7 +252,8 @@ pub struct CliOptions {
     /// Cross-encoder rerank: rank a query against a list of documents.
     /// Backend chosen by the loaded GGUF's architecture
     /// (`jina-bert-v2` + `cls.weight`/`cls.bias` → bert_family forward,
-    /// `qwen3` + `cls.output.weight` + `pooling_type=4` → qwen3 trunk).
+    /// `qwen3` + `cls.output.weight` + `pooling_type=4` → qwen3 trunk,
+    /// `qwen35` + scalar-reward markers → Kreflux-Reward-9B).
     pub rerank: bool,
     /// Rerank query (mandatory when `rerank = true`).
     pub rerank_query: Option<String>,
@@ -260,9 +261,11 @@ pub struct CliOptions {
     pub rerank_documents: Vec<String>,
     /// Newline-separated documents file (alternative to `--rerank-doc *`).
     pub rerank_documents_file: Option<PathBuf>,
-    /// Optional instruction / system prompt (qwen3 path only).
+    /// Optional instruction / system prompt (qwen3 path only; rejected by
+    /// Kreflux because its prompt contract has no instruction slot).
     pub rerank_instruction: Option<String>,
-    /// Soft word-based cap on per-doc length (0 = unlimited; default 512).
+    /// Qwen3/Jina: soft word cap (0 = unlimited, default 512). Kreflux:
+    /// token cap with left truncation (0 = full context, default 4096).
     pub rerank_max_tokens: Option<usize>,
 }
 

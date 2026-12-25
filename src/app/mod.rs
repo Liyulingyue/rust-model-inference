@@ -257,6 +257,9 @@ pub fn run_embedding(
 /// - `qwen3` with `pooling_type = 4` + `cls.output.weight`: causal prefill
 ///   of the standard ChatML prompt + last-token classification head
 ///   (`src/models/qwen3::trunk`).
+/// - `qwen35` with the Kreflux scalar-reward markers: render the checkpoint's
+///   user/assistant chat template, left-truncate to 4096 tokens by default,
+///   and project the last normalized hidden state to one raw reward logit.
 ///
 /// Anything else returns an error rather than falling back to a generic
 /// embedder — rerank is a deliberately arch-locked contract and silently
@@ -267,6 +270,8 @@ pub fn run_rerank(
     documents: &[String],
     n_threads_arg: usize,
     instruction: Option<&str>,
+    max_tokens: Option<usize>,
+    prefill_batch_size: usize,
 ) -> Result<Vec<f32>, String> {
     let arch = arch_of(source.as_ref());
     match arch.as_str() {
@@ -283,10 +288,29 @@ pub fn run_rerank(
             n_threads_arg,
             instruction,
         ),
+        "qwen35" => {
+            if instruction.is_some() {
+                return Err(
+                    "--rerank-instruction is not supported by Kreflux-Reward-9B; \
+                     its prompt contract is user/assistant messages only"
+                        .into(),
+                );
+            }
+            let pool = Arc::new(crate::core::thread_pool::ComputePool::new(
+                n_threads_arg.max(1),
+            ));
+            let mut model = crate::models::qwen35::Qwen35RewardModel::from_source(
+                source.as_ref(),
+                pool,
+                prefill_batch_size,
+            )?;
+            model.score_responses(query, documents, max_tokens)
+        }
         other => Err(format!(
             "--rerank does not support architecture {other:?}; \
-             expected jina-bert-v2 (with cls.weight + cls.bias) or qwen3 \
-             (with pooling_type=4 + cls.output.weight)"
+             expected jina-bert-v2 (with cls.weight + cls.bias), qwen3 \
+             (with pooling_type=4 + cls.output.weight), or qwen35 \
+             (with qwen35.classifier.task=scalar_reward)"
         )),
     }
 }

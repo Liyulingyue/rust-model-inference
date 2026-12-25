@@ -73,6 +73,7 @@ tools/converter/gliner/test_convert_boundary.py
 tools/converter/gliner/test_convert_gliner.py
 tools/converter/idol/test_convert_idol.py
 tools/converter/kandinsky_imagesr/test_convert.py
+tools/converter/kreflux_reward/test_convert.py
 tools/converter/laya/test_convert_laya.py
 tools/converter/mage_flow/test_convert_mage_flow.py
 tools/converter/mage_flow/test_convert_qwen3vl_vision.py
