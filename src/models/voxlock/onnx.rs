@@ -219,11 +219,18 @@ fn f32_values(data: &[u8], dims: &[u64]) -> Result<Vec<f32>, String> {
 }
 
 /// Dequantize ORT `quantize_dynamic` QInt8 LSTM W/R matrices.
-/// The stored tensor is `(directions, input, 4H)` and ONNX LSTM expects
-/// `(directions, 4H, input)` with `(q - zero_point[dir]) * scale[dir]`.
+///
+/// ORT stores the quantized tensor as `(directions, input, 4H)`, but an export
+/// that already carries ONNX-shaped `(directions, 4H, input)` data is equally
+/// valid. The two are told apart by their dims, and each is read with the
+/// matching permutation: the storage layout is transposed into the ONNX
+/// layout, the ONNX layout is read as it is. Reading both as the storage
+/// layout silently mixes the gates of an ONNX-shaped checkpoint.
 fn dequant_lstm(
     data: &[u8],
     dims: &[u64],
+    quantized_dims: &[u64],
+    float_dims: &[u64],
     scale: &[f32],
     zero_point: &[i8],
 ) -> Result<Vec<f32>, String> {
@@ -239,14 +246,28 @@ fn dequant_lstm(
     {
         return Err("truncated quantized LSTM initializer".into());
     }
-    let mut out = vec![0.0; directions * cols * rows];
+    let quantized = dims == quantized_dims;
+    let float = dims == float_dims;
+    if !quantized && !float {
+        return Err(format!(
+            "VoxLock quantized LSTM shape {dims:?}, expected {quantized_dims:?} or {float_dims:?}"
+        ));
+    }
+    let mut out = vec![0.0; directions * rows * cols];
     for d in 0..directions {
         let factor = scale[d];
         let zero = i32::from(zero_point[d]);
         for r in 0..rows {
             for c in 0..cols {
-                out[(d * cols + c) * rows + r] =
+                let value =
                     (i32::from(data[(d * rows + r) * cols + c] as i8) - zero) as f32 * factor;
+                if quantized {
+                    // stored (directions, input, 4H) -> ONNX (directions, 4H, input)
+                    out[(d * cols + c) * rows + r] = value;
+                } else {
+                    // stored (directions, 4H, input) -> ONNX (directions, 4H, input)
+                    out[(d * rows + r) * cols + c] = value;
+                }
             }
         }
     }
@@ -271,16 +292,27 @@ fn dequant_matmul(
         .collect())
 }
 
-fn f32_scales(inits: &Initializers, name: &str) -> Option<Vec<f32>> {
-    let (_, dtype, data) = inits.get(name)?;
+/// Per-tensor quantization scales of a quantized initializer.
+///
+/// A non-finite scale turns every dequantized weight into `inf`/`NaN`, so it is
+/// rejected here instead of surfacing as a non-finite output much later.
+fn f32_scales(inits: &Initializers, name: &str) -> Result<Vec<f32>, String> {
+    let (_, dtype, data) = inits
+        .get(name)
+        .ok_or_else(|| format!("VoxLock ONNX missing initializer {name}"))?;
     if *dtype != 1 || data.len() % 4 != 0 {
-        return None;
+        return Err(format!(
+            "VoxLock ONNX initializer {name} is not a float32 scale"
+        ));
     }
-    Some(
-        data.chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect(),
-    )
+    let scales: Vec<f32> = data
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    if scales.iter().any(|value| !value.is_finite()) {
+        return Err(format!("VoxLock ONNX non-finite scale {name}"));
+    }
+    Ok(scales)
 }
 
 fn i8_zero_points(inits: &Initializers, name: &str) -> Option<Vec<i8>> {
@@ -289,6 +321,18 @@ fn i8_zero_points(inits: &Initializers, name: &str) -> Option<Vec<i8>> {
         return None;
     }
     Some(data.iter().map(|&v| v as i8).collect())
+}
+
+/// Reject a dequantized initializer that carries `inf`/`NaN`.
+///
+/// The float path validates its initializers at load time; the quantized path
+/// has to do the same after dequantization, otherwise a broken scale only
+/// shows up as a non-finite output at the very end of a full inference.
+fn ensure_finite_values(values: &[f32], name: &str) -> Result<(), String> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(format!("VoxLock ONNX non-finite initializer {name}"));
+    }
+    Ok(())
 }
 
 /// PyTorch `(out, in/groups, k)` -> Rust `(out, k, in/groups)` for kernel > 1.
@@ -471,10 +515,12 @@ pub(super) fn load_files(
                 ));
             }
             let scale = f32_scales(inits, &format!("{base}_scale"))
-                .ok_or_else(|| format!("VoxLock quantized {key} has no scale"))?;
+                .map_err(|error| format!("VoxLock quantized {key}: {error}"))?;
             let zero = i8_zero_points(inits, &format!("{base}_zero_point"))
                 .ok_or_else(|| format!("VoxLock quantized {key} has no zero point"))?;
-            return Ok((dequant_matmul(data, dims, &scale, &zero)?, dims.clone()));
+            let values = dequant_matmul(data, dims, &scale, &zero)?;
+            ensure_finite_values(&values, &key)?;
+            return Ok((values, dims.clone()));
         }
         let mm_key = format!("{base}_mm_t0_a1.0_quantized");
         if let Some((dims, dtype, data)) = inits.get(&mm_key) {
@@ -484,10 +530,12 @@ pub(super) fn load_files(
                 ));
             }
             let scale = f32_scales(inits, &format!("{base}_mm_t0_a1.0_scale"))
-                .ok_or_else(|| format!("VoxLock quantized {mm_key} has no scale"))?;
+                .map_err(|error| format!("VoxLock quantized {mm_key}: {error}"))?;
             let zero = i8_zero_points(inits, &format!("{base}_mm_t0_a1.0_zero_point"))
                 .ok_or_else(|| format!("VoxLock quantized {mm_key} has no zero point"))?;
-            return Ok((dequant_matmul(data, dims, &scale, &zero)?, dims.clone()));
+            let values = dequant_matmul(data, dims, &scale, &zero)?;
+            ensure_finite_values(&values, &mm_key)?;
+            return Ok((values, dims.clone()));
         }
         if base.starts_with("t.sep_model.separator.separation.") && base.contains("band_comm.proj")
         {
@@ -500,7 +548,11 @@ pub(super) fn load_files(
         }
         f32_dims(inits, base)
     };
-    let lstm_q = |inits: &Initializers, base: &str| -> Result<(Vec<f32>, Vec<u64>), String> {
+    let lstm_q = |inits: &Initializers,
+                  base: &str,
+                  quantized_dims: &[u64],
+                  float_dims: &[u64]|
+     -> Result<(Vec<f32>, Vec<u64>), String> {
         let key = format!("{base}_quantized");
         if let Some((dims, dtype, data)) = inits.get(&key) {
             if *dtype != 2 && *dtype != 3 {
@@ -509,12 +561,20 @@ pub(super) fn load_files(
                 ));
             }
             let scale = f32_scales(inits, &format!("{base}_scale"))
-                .ok_or_else(|| format!("VoxLock quantized {key} has no scale"))?;
+                .map_err(|error| format!("VoxLock quantized {key}: {error}"))?;
             let zero = i8_zero_points(inits, &format!("{base}_zero_point"))
                 .ok_or_else(|| format!("VoxLock quantized {key} has no zero point"))?;
-            return Ok((dequant_lstm(data, dims, &scale, &zero)?, dims.clone()));
+            let values = dequant_lstm(data, dims, quantized_dims, float_dims, &scale, &zero)?;
+            ensure_finite_values(&values, &key)?;
+            return Ok((values, dims.clone()));
         }
-        f32_dims(inits, base)
+        let (values, dims) = f32_dims(inits, base)?;
+        if dims != float_dims {
+            return Err(format!(
+                "VoxLock ONNX LSTM {base} shape {dims:?}, expected {float_dims:?}"
+            ));
+        }
+        Ok((values, dims))
     };
     let groups = super::signal::band_groups();
 
@@ -586,8 +646,6 @@ pub(super) fn load_files(
         .map(|layer| {
             let load_lstm =
                 |w: &str, r: &str, b: &str, directions: usize| -> Result<Lstm, String> {
-                    let (w, w_dims) = lstm_q(&chunk, w)?;
-                    let (r, r_dims) = lstm_q(&chunk, r)?;
                     let quantized_w = [
                         directions as u64,
                         FEATURE_DIM as u64,
@@ -600,16 +658,8 @@ pub(super) fn load_files(
                     ];
                     let quantized_r = [directions as u64, HIDDEN as u64, (4 * HIDDEN) as u64];
                     let float_r = [directions as u64, (4 * HIDDEN) as u64, HIDDEN as u64];
-                    if w_dims != quantized_w && w_dims != float_w {
-                        return Err(format!(
-                            "VoxLock ONNX LSTM W shape {w_dims:?}, expected {quantized_w:?} or {float_w:?}"
-                        ));
-                    }
-                    if r_dims != quantized_r && r_dims != float_r {
-                        return Err(format!(
-                            "VoxLock ONNX LSTM R shape {r_dims:?}, expected {quantized_r:?} or {float_r:?}"
-                        ));
-                    }
+                    let (w, _) = lstm_q(&chunk, w, &quantized_w, &float_w)?;
+                    let (r, _) = lstm_q(&chunk, r, &quantized_r, &float_r)?;
                     Ok(Lstm::from_onnx(
                         w,
                         r,
@@ -926,12 +976,23 @@ pub(super) fn load(path: &Path) -> Result<(Weights, super::Precision), String> {
 mod tests {
     use super::*;
 
+    /// Directory that holds the official `enroll.onnx` / `chunk.onnx` pair.
+    ///
+    /// `VOXLOCK_MODEL_DIR` points at the model root for the other VoxLock
+    /// tests, so the pair is resolved from it as well: the directory itself
+    /// when it holds the pair, its `onnx/v2` subdirectory otherwise.
     pub(super) fn model_base() -> std::path::PathBuf {
-        std::env::var_os("VOXLOCK_MODEL_DIR")
+        let path = std::env::var_os("VOXLOCK_MODEL_DIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from("/Volumes/ROG银-2T/llm_models/VoxLock/onnx/v2")
-            })
+            .unwrap_or_else(|| std::path::PathBuf::from("/Volumes/ROG银-2T/llm_models/VoxLock"));
+        if path.join("chunk.onnx").is_file() {
+            return path;
+        }
+        let nested = path.join("onnx").join("v2");
+        if nested.join("chunk.onnx").is_file() {
+            return nested;
+        }
+        path
     }
 
     #[test]
@@ -941,6 +1002,74 @@ mod tests {
             transpose3d(&raw, 2, 3),
             vec![0., 3., 1., 4., 2., 5., 6., 9., 7., 10., 8., 11.]
         );
+    }
+
+    #[test]
+    fn quantized_lstm_reads_both_storage_layouts() {
+        // A quantized LSTM weight is stored either in ORT's storage layout
+        // (directions, input, 4H) or already ONNX-shaped (directions, 4H, input).
+        // Both must dequantize to the same ONNX-ordered values.
+        let input = 2usize;
+        let hidden = 3usize;
+        let quantized_dims = [1u64, input as u64, (4 * hidden) as u64];
+        let float_dims = [1u64, (4 * hidden) as u64, input as u64];
+        let storage: Vec<u8> = (0..input * 4 * hidden).map(|value| value as u8).collect();
+        let scale = [0.5f32];
+        let zero = [0i8];
+
+        let from_storage = dequant_lstm(
+            &storage,
+            &quantized_dims,
+            &quantized_dims,
+            &float_dims,
+            &scale,
+            &zero,
+        )
+        .unwrap();
+        for gate in 0..4 * hidden {
+            for column in 0..input {
+                assert_eq!(
+                    from_storage[gate * input + column],
+                    storage[column * 4 * hidden + gate] as f32 * 0.5
+                );
+            }
+        }
+
+        let mut onnx_shaped = vec![0u8; 4 * hidden * input];
+        for gate in 0..4 * hidden {
+            for column in 0..input {
+                onnx_shaped[gate * input + column] = storage[column * 4 * hidden + gate];
+            }
+        }
+        let from_float = dequant_lstm(
+            &onnx_shaped,
+            &float_dims,
+            &quantized_dims,
+            &float_dims,
+            &scale,
+            &zero,
+        )
+        .unwrap();
+        assert_eq!(from_float, from_storage);
+    }
+
+    #[test]
+    fn quantized_lstm_rejects_an_unknown_layout() {
+        let dims = [1u64, 7, 9];
+        let data = vec![0u8; 63];
+        let error = dequant_lstm(&data, &dims, &[1, 2, 12], &[1, 12, 2], &[1.0], &[0]).unwrap_err();
+        assert!(error.contains("expected"), "{error}");
+    }
+
+    #[test]
+    fn rejects_non_finite_quantization_scale() {
+        let mut inits: Initializers = HashMap::new();
+        inits.insert(
+            "onnx::LSTM_3672_scale".to_string(),
+            (vec![1], 1, f32::NAN.to_le_bytes().to_vec()),
+        );
+        let error = f32_scales(&inits, "onnx::LSTM_3672_scale").unwrap_err();
+        assert!(error.contains("non-finite"), "{error}");
     }
 
     #[test]

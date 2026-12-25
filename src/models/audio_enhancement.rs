@@ -1,6 +1,7 @@
 //! Shared dispatch for the two supported PCM16 WAV enhancement models.
 
 use crate::compute::ComputePolicy;
+use crate::models::EnhanceError;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,9 +27,13 @@ impl Model {
         }
     }
 
-    pub fn enhance_wav(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    /// Enhance a PCM16 WAV request.
+    ///
+    /// A failure caused by the request is [`EnhanceError::Input`]; a failure
+    /// caused by the model or the runtime is [`EnhanceError::Internal`].
+    pub fn enhance_wav(&self, bytes: &[u8]) -> Result<Vec<u8>, EnhanceError> {
         match self {
-            Self::Reuse(model) => model.enhance_wav(bytes),
+            Self::Reuse(model) => model.enhance_wav(bytes).map_err(EnhanceError::Input),
             Self::VoxLock(model) => model.isolate_wav(bytes, None),
         }
     }

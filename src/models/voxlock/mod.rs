@@ -45,6 +45,7 @@ impl GpuRuntime {
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::format::safetensors::SafetensorSource;
+use crate::models::EnhanceError;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -63,6 +64,12 @@ pub const CONTEXT_FRAMES: usize = 298;
 pub(super) const MASKER_TILE: usize = 1200;
 pub const GAIN: f32 = -0.5;
 const SAMPLE_LEN: usize = 3 * SAMPLE_RATE as usize;
+
+/// Longest input accepted by the whole-call API, in seconds.
+///
+/// The CPU path runs slower than real time, so an unbounded upload can hold the
+/// server's single enhancement slot for hours. The streaming API has no limit.
+pub const MAX_INPUT_SECONDS: usize = 600;
 
 pub(crate) use weights::Weights;
 
@@ -212,18 +219,24 @@ impl Model {
     }
 
     pub fn isolate(&self, mix: &[f32], sample: &[f32]) -> Result<Vec<f32>, String> {
-        ensure_finite(mix)?;
-        ensure_finite(sample)?;
+        self.isolate_inner(mix, sample)
+            .map_err(|error| error.message().to_string())
+    }
+
+    fn isolate_inner(&self, mix: &[f32], sample: &[f32]) -> Result<Vec<f32>, EnhanceError> {
+        ensure_finite(mix).map_err(EnhanceError::Input)?;
+        ensure_finite(sample).map_err(EnhanceError::Input)?;
         if sample.len() < SAMPLE_LEN {
-            return Err(format!(
+            return Err(EnhanceError::Input(format!(
                 "VoxLock voice sample must be at least {SAMPLE_LEN} samples (3 s), got {}",
                 sample.len()
-            ));
+            )));
         }
         if mix.is_empty() {
             return Ok(Vec::new());
         }
-        let (enroll_n, k, v) = self.enroll(sample)?;
+        check_input_length(mix)?;
+        let (enroll_n, k, v) = self.enroll(sample).map_err(EnhanceError::Internal)?;
         if mix.len() > PAD && mix.len() % HOP == 0 {
             let frames = 1 + mix.len() / HOP;
             if frames <= MASKER_TILE {
@@ -236,7 +249,9 @@ impl Model {
                     padded.push(mix[index]);
                 }
                 let mut state = LstmState::new();
-                let frames_out = self.chunk_model(&padded, &enroll_n, &k, &v, &mut state)?;
+                let frames_out = self
+                    .chunk_model(&padded, &enroll_n, &k, &v, &mut state)
+                    .map_err(EnhanceError::Internal)?;
                 let done = frames * HOP;
                 let mut ola = vec![0.0; N_FFT + done];
                 let mut env = vec![0.0; N_FFT + done];
@@ -273,21 +288,34 @@ impl Model {
             n_in: 0,
             n_out: 0,
         };
-        let mut out = stream.push(mix, MASKER_TILE)?;
-        out.extend(stream.flush()?);
+        let mut out = stream
+            .push(mix, MASKER_TILE)
+            .map_err(EnhanceError::Internal)?;
+        out.extend(stream.flush().map_err(EnhanceError::Internal)?);
         out.truncate(mix.len());
         Ok(out)
     }
 
-    pub fn isolate_wav(&self, bytes: &[u8], sample: Option<&[f32]>) -> Result<Vec<u8>, String> {
+    /// Isolate the target speaker in a 16 kHz mono PCM16 WAV.
+    ///
+    /// Problems with the request are reported as [`EnhanceError::Input`] and
+    /// model or runtime failures as [`EnhanceError::Internal`], so the HTTP
+    /// layer can answer `400` and `500` respectively.
+    pub fn isolate_wav(
+        &self,
+        bytes: &[u8],
+        sample: Option<&[f32]>,
+    ) -> Result<Vec<u8>, EnhanceError> {
         let decoded = crate::ops::audio::frontend::decode_pcm16_wav_any(bytes)
-            .map_err(|e| format!("VoxLock WAV: {e:?}"))?;
+            .map_err(|e| EnhanceError::Input(format!("VoxLock WAV: {e:?}")))?;
         if decoded.sample_rate != SAMPLE_RATE || decoded.channels != 1 {
-            return Err("VoxLock requires a 16 kHz mono PCM16 WAV".into());
+            return Err(EnhanceError::Input(
+                "VoxLock requires a 16 kHz mono PCM16 WAV".into(),
+            ));
         }
         let voice = match sample {
             Some(value) => {
-                validate_sample(value)?;
+                validate_sample(value).map_err(EnhanceError::Input)?;
                 value.to_vec()
             }
             None => {
@@ -298,8 +326,9 @@ impl Model {
                 value
             }
         };
-        let isolated = self.isolate(&decoded.samples, &voice)?;
+        let isolated = self.isolate_inner(&decoded.samples, &voice)?;
         crate::format::wav::encode_wav_pcm16_channels(&isolated, SAMPLE_RATE, 1)
+            .map_err(EnhanceError::Internal)
     }
 
     /// Enroll tower: normalized sample magnitude spectrum + per-band attention K/V.
@@ -624,6 +653,17 @@ fn fit_sample(sample: &[f32]) -> Vec<f32> {
     loud_sample(sample, 30.0)[..SAMPLE_LEN].to_vec()
 }
 
+/// Reject input the whole-call API cannot process in a bounded time.
+fn check_input_length(mix: &[f32]) -> Result<(), EnhanceError> {
+    if mix.len() > SAMPLE_RATE as usize * MAX_INPUT_SECONDS {
+        return Err(EnhanceError::Input(format!(
+            "VoxLock input must be at most {MAX_INPUT_SECONDS} s, got {:.1} s",
+            mix.len() as f64 / SAMPLE_RATE as f64
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_finite(samples: &[f32]) -> Result<(), String> {
     if samples.iter().any(|v| !v.is_finite()) {
         Err("VoxLock expects finite PCM samples".into())
@@ -737,6 +777,20 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_abs < 5e-4, "chunk frames max_abs={max_abs}");
+    }
+
+    #[test]
+    fn whole_call_rejects_input_longer_than_the_limit() {
+        let limit = vec![0.0f32; SAMPLE_RATE as usize * MAX_INPUT_SECONDS];
+        assert!(check_input_length(&limit).is_ok());
+        let over = vec![0.0f32; SAMPLE_RATE as usize * (MAX_INPUT_SECONDS + 1)];
+        let error = check_input_length(&over).unwrap_err();
+        assert!(matches!(error, EnhanceError::Input(_)));
+        assert!(
+            error.message().contains("at most 600 s"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
