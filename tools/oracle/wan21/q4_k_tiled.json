@@ -860,18 +860,18 @@
         }
       },
       "after": {
-        "self_attention_s": 97.17,
-        "cross_attention_s": 6.47,
-        "projections_s": 99.02,
-        "host_side_s": 1.95,
-        "gelu_s": 23.61,
-        "step_total_s": 228.22,
+        "self_attention_s": 97.29,
+        "cross_attention_s": 5.91,
+        "projections_s": 84.03,
+        "host_side_s": 2.07,
+        "gelu_s": 21.65,
+        "step_total_s": 210.95,
         "before_step_total_s": 728.02,
-        "wall_s": 396.73,
+        "wall_s": 363.06,
         "before_wall_s": 1218.13,
-        "vae_decode_s": 175.30,
+        "vae_decode_s": 156.73,
         "mp4_sha256_prefix": "35a27e528802f9a6",
-        "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward GELU runs the platform's own tangent kernel four values at a time, the packed projections carry 1024 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and eight tokens, the device's output is scanned with the hardware comparison, and the decoder's joined tensor is one buffer for the whole decode. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
+        "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward GELU runs the platform's own tangent kernel four values at a time, the packed projections carry 4096 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and eight tokens, the device's output is scanned with the hardware comparison, the decoder's joined tensor is one buffer for the whole decode, and the copies between the arena and the host use the host's threads. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
       },
       "stages": [
         {
@@ -980,6 +980,30 @@
           "wall_s": 396.73,
           "vae_decode_s": 175.30,
           "note": "The decoder's convolution takes the frames it looks back at and the frame it looks at in one tensor, and it built that tensor once per convolution: the widest one is nine hundred megabytes, and a buffer asked for again gives its pages back to the system, so the next one faults them in again. The bytes are the same ones in the same places."
+        },
+        {
+          "stage": "the packed projections carry 4096 rows",
+          "self_attention_s": 97.29,
+          "cross_attention_s": 6.47,
+          "projections_s": 91.16,
+          "host_side_s": 2.04,
+          "gelu_s": 23.61,
+          "step_total_s": 221.57,
+          "wall_s": 389.07,
+          "vae_decode_s": 175.30,
+          "note": "The bench measures a Q4_K projection of the Wan's shapes at 1.5 tera MACs per second with 1024 rows per call and 1.8 with 4096, and the round trips per call shrink with it. The packed kernels give the same numbers for any batch size, so this changes the time and not the video."
+        },
+        {
+          "stage": "the copies between the arena and the host use the host's threads",
+          "self_attention_s": 97.29,
+          "cross_attention_s": 5.91,
+          "projections_s": 84.03,
+          "host_side_s": 2.07,
+          "gelu_s": 21.65,
+          "step_total_s": 210.95,
+          "wall_s": 363.06,
+          "vae_decode_s": 156.73,
+          "note": "The arena is host-visible memory on a unified device, so every value the device produces is copied by the host, and the copy is a plain memory move: one thread moves about four gigabytes a second and sixteen move about twenty. The bytes land in the same places; the threads only split the work."
         }
       ],
       "medium_canvas": {
@@ -991,7 +1015,7 @@
         "projections_s_before": 95.66,
         "projections_s_after": 56.07,
         "mp4_sha256_prefix": "da3f9fe54d7100c1",
-        "note_final": "The final build of the branch measures the twenty-one frames at a projection of 29.13 s and a decode of 48.46 s, with the same SHA-256."
+        "note_final": "The final build of the branch measures the twenty-one frames at a projection of 24.97 s and a decode of 42.24 s, with the same SHA-256."
       }
     },
     "vs_pytorch_cuda": {

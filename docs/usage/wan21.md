@@ -39,6 +39,12 @@ target/release-fast/rust-model-inference --model "$MODEL" \
 
 严格 Vulkan 模式下，CLI 和 HTTP 服务在加载模型时会打印一次 `backend=partial arch=wan21`。umT5 相对位置偏置注意力、RoPE、归一化、采样器和张量布局在 CPU 上执行。VAE 卷积和注意力由共享分发选择后端，严格模式还会在 CPU 上核对设备卷积：**每种形状只核对一次**（设备若卷积算错，每次都会错，核对一次就够；Wan 的 VAE 解码器有 230 次卷积，逐次核对会把设备的收益吃光），抽样规模也压到 4 096 个元素（装得下的输出仍然逐个穷举）。`RMI_COMPUTE_TRACE=1` 记录投影、DiT 注意力和 Vulkan 提交计数。`RMI_WAN_STEP_TIME=1` 把去噪的每一步拆开：自注意力、交叉注意力、投影与主机侧各占多少，投影里还单列出 GELU 多少（默认档上 GELU 是主机侧最大的一块，VAE 解码器里主机与设备之间来回搬的数是另一块，两处见 `docs/develop/TODO.md` TODO-144）。
 
+⚠️ **线程数**：默认档上主机侧的那几段是**设备闲着的**，所以给模型的线程数比语言模型
+解码那一档多更好：本机（20 核）上 `--threads 16` 比 `--threads 8` 让 21 帧口径的一步从
+42.9 s 降到 38.4 s、默认档（81 帧）的墙钟从 363.06 s 降到 355.01 s，成片不变。CLI
+的默认是 8（`DEFAULT_THREAD_CAP`，按语言模型解码的曲线定的），要吃满一台大机器得
+自己传 `--threads`。
+
 ## HTTP
 
 ```sh
