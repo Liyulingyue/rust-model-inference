@@ -1,0 +1,166 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : enable
+#extension GL_GOOGLE_include_directive : require
+#include "exp_exact.glsl"
+
+// The audio tower's attention, transcription of the host's arithmetic.
+//
+// The host materializes the attention: it writes a row of scores, softmaxes
+// it, and contracts the values against it.  The device's own attention is an
+// **online** softmax, which is a different algorithm: it keeps a running
+// maximum and a running sum and rescales at the end, so it computes
+// different numbers -- 2e-7 to 5e-7 apart, which is enough to flip an int8
+// byte in the Q8_0 path and to move the tower's embeddings by 3.7%.
+//
+// So this shader is the host's three steps, in the host's order:
+//
+//   1. the scores: `dot(query_head, key_head) * scale`, with the dot in the
+//      one reduction order every architecture computes (eight lanes, each
+//      accumulating every eighth element with one fused multiply-add, then
+//      the horizontal sum, then the tail) -- `dot_f32_reference_order` in
+//      `src/ops/dot.rs`;
+//   2. the softmax: the row maximum, the exponential of every score below
+//      it, their sum **in token order** in f64, `1 / sum` rounded to f32,
+//      and every score multiplied by it -- `attention_softmax_exact` in
+//      `src/ops/audio/transformer.rs`, with the exponential transcribed by
+//      `exp_exact.glsl`;
+//   3. the values: the same dot, this time across the **tokens**, against
+//      the scores.
+//
+// The arithmetic order is the host's, written out; `precise` keeps the
+// compiler from reassociating it or contracting it into a fused multiply-add
+// where the host has a separate rounding.
+//
+// One workgroup handles one (head, query token) pair: the scores of that
+// row live in the workgroup's memory, the softmax's sum is sequential (the
+// host sums in token order, and a tree would give a different f64), and the
+// values are contracted one dimension per thread.
+//
+// The transcription needs `shaderFloat64`, the same rule as the exact
+// LayerNorm and the exact GELU: a device without it keeps the online
+// attention, which the float weights pass the gate with.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint query_word;
+    uint key_word;
+    uint value_word;
+    uint output_word;
+    uint heads;
+    uint head_dim;
+    uint tokens;
+    uint width;
+    float scale;
+} pc;
+
+// The audio tower's widest window holds 104 tokens.
+const uint MAX_TOKENS = 128u;
+
+shared float scores[MAX_TOKENS];
+shared float reduction[64];
+shared float row_max;
+shared float row_scale;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint query_token = gl_WorkGroupID.y;
+    uint head_start = head * pc.head_dim;
+    uint query_base = pc.query_word + query_token * pc.width + head_start;
+
+    // ---- the scores -------------------------------------------------------
+    for (uint token = lane; token < pc.tokens; token += 64u) {
+        uint key_base = pc.key_word + token * pc.width + head_start;
+        float lanes[8];
+        for (uint l = 0u; l < 8u; l++) {
+            lanes[l] = 0.0;
+        }
+        uint d = 0u;
+        for (; d + 8u <= pc.head_dim; d += 8u) {
+            for (uint l = 0u; l < 8u; l++) {
+                float q = uintBitsToFloat(arena.data[query_base + d + l]);
+                float k = uintBitsToFloat(arena.data[key_base + d + l]);
+                lanes[l] = fma(q, k, lanes[l]);
+            }
+        }
+        precise float sum = ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5]))
+                          + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]));
+        for (; d < pc.head_dim; d++) {
+            precise float q = uintBitsToFloat(arena.data[query_base + d]);
+            precise float k = uintBitsToFloat(arena.data[key_base + d]);
+            precise float product = q * k;
+            sum = sum + product;
+        }
+        scores[token] = sum * pc.scale;
+    }
+    barrier();
+
+    // ---- the row maximum --------------------------------------------------
+    float local_max = -3.4028234663852886e38;
+    for (uint token = lane; token < pc.tokens; token += 64u) {
+        local_max = max(local_max, scores[token]);
+    }
+    reduction[lane] = local_max;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+        }
+        barrier();
+    }
+    row_max = reduction[0];
+    barrier();
+
+    // ---- the exponential --------------------------------------------------
+    for (uint token = lane; token < pc.tokens; token += 64u) {
+        scores[token] = exp_exact(scores[token] - row_max);
+    }
+    barrier();
+
+    // ---- the sum, in token order ------------------------------------------
+    // The host sums the exponentials in token order, in f64; a tree would
+    // give a different f64, and the scale rounded out of it would differ.
+    if (lane == 0u) {
+        precise double sum = 0.0lf;
+        for (uint token = 0u; token < pc.tokens; token++) {
+            sum = sum + double(scores[token]);
+        }
+        row_scale = float(1.0lf / sum);
+    }
+    barrier();
+
+    for (uint token = lane; token < pc.tokens; token += 64u) {
+        scores[token] = scores[token] * row_scale;
+    }
+    barrier();
+
+    // ---- the values -------------------------------------------------------
+    // The dot is across the tokens now, against the scores.
+    for (uint dimension = lane; dimension < pc.head_dim; dimension += 64u) {
+        float lanes[8];
+        for (uint l = 0u; l < 8u; l++) {
+            lanes[l] = 0.0;
+        }
+        uint token = 0u;
+        for (; token + 8u <= pc.tokens; token += 8u) {
+            for (uint l = 0u; l < 8u; l++) {
+                uint index = pc.value_word + (token + l) * pc.width + head_start + dimension;
+                float v = uintBitsToFloat(arena.data[index]);
+                lanes[l] = fma(v, scores[token + l], lanes[l]);
+            }
+        }
+        precise float sum = ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5]))
+                          + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]));
+        for (; token < pc.tokens; token++) {
+            uint index = pc.value_word + token * pc.width + head_start + dimension;
+            precise float v = uintBitsToFloat(arena.data[index]);
+            precise float s = scores[token];
+            precise float product = v * s;
+            sum = sum + product;
+        }
+        uint out_index = pc.output_word + query_token * pc.width + head_start + dimension;
+        arena.data[out_index] = floatBitsToUint(sum);
+    }
+}

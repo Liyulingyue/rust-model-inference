@@ -6908,40 +6908,40 @@ TODO-142（dots.scribe 的解码约束）。
 
 ### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-25 查清了根因；LayerNorm 与 GELU 两半
-都已修掉，**剩下的是 attention**）
+**状态**：✅ 已修（2026-12-25）。三份逐字转写补齐，Q8_0 的音频塔在设备上与主机
+**逐位相同**，门开了。
 
 **结论先写**：Q8_0 的音频塔**不能**只靠"把误差压小"上设备。Q8_0 的激活量化是
 **混沌敏感**的：激活的 int8 只有 8 位有效位，一个值只要动一个 ULP，就可能跨过
 取整边界、把自己的字节改掉 1。**改掉一个字节，它那一行的 896 个输出就全都动
-约 2e-4**，而下一层的量化再把它放大一轮。实测：0.6B 那族的音频塔，第 5 层翻
-了一个字节，**整座塔的嵌入就差了 3.8%**（关掉 LayerNorm 的误差后；修之前是
-5.3%）。
+约 2e-4**，而下一层的量化再把它放大一轮。
+
+修完之后（实测，RTX 3060 Ti，104 个 token 的窗口）：
 
 | 权重 | 设备与主机的音频嵌入（相对 L2） | 转写文本 |
 | --- | --- | --- |
-| BF16（dots.scribe-mini 的 mmproj） | **6.19e-7** ✓ | 逐字相同 ✓ |
-| Q8_0（0.6B 那族的 mmproj） | **3.74e-2** ✗ | 逐字相同 ✓（四段录音实测） |
+| **Q8_0**（0.6B 那族的 mmproj） | **0**（逐位相同）✓ | 逐字相同 ✓ |
+| BF16（dots.scribe-mini 的 mmproj） | **7.8e-7** ✓ | 逐字相同 ✓ |
 
-⇒ **转写文本是稳的，嵌入不是。** 但这不够：仓库的规矩是设备路径不能静默地算出
-不同的值，而 3.7% 的嵌入差就是另一个模型了——只是这一次的贪心解码恰好挑了同样的
-token。**所以门还是关着的**：Q8_0 的音频塔留在主机上，行为与改动前完全一样。
+⇒ **Q8_0 的门开了**：0.6B 那族的音频塔现在也走设备（`has_device_contract` 保留
+Q8_0），转写文本与改动前**逐字相同**（三段录音实测）。
 
 **根因（逐层量出来的）**。把两边的中间量逐层导出来对（每层的残差流、q/k/v、
-attention 输出、投影、FFN 的 up/down），第一处分叉的位置和原因就出来了：
+attention 输出、投影、FFN 的 up/down），第一处分叉的位置和原因就出来了——**三处**
+分叉，每一处都要一份**逐字转写主机算法**的设备算子：
 
-1. **LayerNorm**（**已修**）。主机的统计量是 **f64** 累加（`sum_f32` /
+1. **LayerNorm**。主机的统计量是 **f64** 累加（`sum_f32` /
    `sum_sq_centered_f32`）再舍入到 f32，逆标准差是 `1.0 / (var + eps).sqrt()`；
-   而 `layer_norm.comp` 用的是 **f32** 的 64  lane 树形归约加
+   而 `layer_norm.comp` 用的是 **f32** 的 64 lane 树形归约加
    `inversesqrt`（GLSL 允许它有 2 ULP 的误差）。两者差约 1e-6 相对误差——
-   对浮点权重无所谓（6.19e-7 的门过得去），**对 Q8_0 致命**：它足以把一个字节翻
-   过去。修法是仓库里已有的老路数：写一个**逐字转写主机算法**的
-   `layer_norm_exact.comp`（f64 累加 + 主机那个组序 `((s0+s2)+(s1+s3)) +
-   ((s4+s6)+(s5+s7))` + `1.0 / sqrt`，`precise` 挡住 FMA 缩合），需要
-   `shaderFloat64`，没有它的设备退回原来那个快的。
+   对浮点权重无所谓，**对 Q8_0 致命**：它足以把一个字节翻过去。修法是仓库里
+   已有的老路数：写一个**逐字转写主机算法**的 `layer_norm_exact.comp`
+   （f64 累加 + 主机那个组序 `((s0+s2)+(s1+s3)) + ((s4+s6)+(s5+s7))` +
+   `1.0 / sqrt`，`precise` 挡住 FMA 缩合），需要 `shaderFloat64`，没有它的设备
+   退回原来那个快的。
    **修完之后**：q/k/v 与输出投影在第 0–5 层**逐位相同** ✓，分叉点从第 5 层的
    q 挪到了第 5 层的 down。
-2. **GELU**（**已修**）。主机的 `gelu_erf` 用的是 libc 的 `erff`，设备的
+2. **GELU**。主机的 `gelu_erf` 用的是 libc 的 `erff`，设备的
    `bias_gelu.comp` 用的是 Abramowitz-Stegun 7.1.26 的近似（外加 `exp(-z²)`）。
    两者差约 5e-7，**足以在第 5 层把 `down` 那个投影的字节翻掉**（实测：13 行里
    翻了 1 行）。
@@ -6955,39 +6955,49 @@ attention 输出、投影、FFN 的 up/down），第一处分叉的位置和原�
    **顺带修掉了一个跨平台隐患**：旧的主机 `erff` 是平台相关的 ⇒ **Q8_0 音频塔
    的嵌入在 Linux 与 Windows 之间本来就可能差几个百分点**（同样的 int8 字节
    翻转机制）。现在主机自己也是平台无关的了。
-   **主机行为未变**：换成平台无关的 `erf` 之后，主机的 Q8_0 塔本身也变了，所以
-   单独验过——四段录音（PiVo TTS 合成，改动前后各跑一次）转写文本**逐字相同**
-   ✓，BF16 塔的设备距离从 8.7e-7 降到 **6.19e-7**。
-3. **attention**（**剩下的那半**）。设备走的是 online softmax，主机是物化后
-   softmax，两者差 2e-7~5e-7 相对误差；**这一项现在就是唯一还在分叉的地方**
-   （LayerNorm 与 GELU 都已逐位相同）。误差本身不大，但它**足以翻 int8 字节**
-   ⇒ Q8_0 那条路线仍然差 3.74e-2。
-
-**要做什么**：
-
-1. **给 attention 写一份逐字转写**。要复刻主机的三样东西：
-   - **分数的点积**：主机的 `dot_f32` 在 x86-64 AVX2 上是**八路 FMA 累加器**
-     （`hsum_ps` 的顺序 `((L4+L0)+(L5+L1))+((L6+L2)+(L7+L3))`），仓库已有
-     `attention_scores_f32.comp` 的 `reduction_mode == 8` 就是它的转写 ✓；
-   - **softmax**：主机的 `softmax_inplace` 是 **max → `(v-max).exp()` →
-     f64 顺序累加 → `1/sum` → 逐个乘**，而 `exp` 是 libc 的（**平台相关**，
-     且 `exp_accurate.glsl` / `glibc_expf.glsl` 都不是它）。要么把主机那一侧
-     也换成平台无关的 exp（像 `erf` 那样两边都用同一份），要么逐平台转写；
+3. **attention**。设备走的是 online softmax（边扫边改最大值与归一化因子），主机
+   是物化后 softmax，两者是两套算法，差 2e-7~5e-7 相对误差——**足以翻 int8
+   字节**。修法是**把主机的注意力也变成平台无关、顺序无关的**，再逐字转写：
+   - **分数的点积**：主机的 `dot_f32` 的归约顺序是**跟着机器走的**（x86-64
+     AVX2 是八路 FMA 累加器 + `hsum_ps` 的树 `((L4+L0)+(L5+L1))+((L6+L2)+(L7+L3))`，
+     aarch64 NEON 是四个累加器，还有标量与 ggml 的 f64 两种）。新的
+     `dot_f32_reference_order`（`src/ops/dot.rs`）把那个 AVX2 的树**写出来**，
+     于是**每一种架构都算出同一串 bit**（在 x86-64 AVX2 上它与 `dot_f32`
+     **逐位相同**，有单测钉住）。
+   - **softmax**：主机的 `softmax_inplace` 是 **max → `(v-max).exp()` → f64
+     按 token 顺序累加 → `1/sum` → 逐个乘**。其中 `exp` 是 libc 的
+     `expf`——**同样是平台相关的**（`exp_accurate.glsl` / `glibc_expf.glsl`
+     都不是它）。照 `erf` 的老路数，把主机那一侧换成平台无关的
+     `exp_exact`（`src/ops/math/exp.rs`：f64 里的范围归约 + Taylor 多项式 +
+     一次舍入到 f32，就是**正确舍入**的值），设备的 `exp_exact.glsl`
+     **逐字转写**它。
    - **值的点积**：主机的 `dot_f32(column, scores, tokens)` 是**跨 token 的
      AVX2 树**（token 数可达 104，不是 head_dim 的倍数，尾巴要按主机的顺序
-     接在归约和之后）——仓库现有的 `attention_values_f32_kv.comp` 的
-     `reduction_mode == 1` 是**顺序和**，与它不同。
-   两侧的顺序一旦统一，Q8_0 那条路线的分叉就该消失。
-2. **门**：Q8_0 的相对 L2 ≤ 1e-5（与 BF16 同一个门）**加上** 0.6B 的转写文本
-   不变；两者都要，且要在**多段录音**上测（现在的四段只是抽样）。
+     接在归约和之后）——仓库原有的 `attention_values_f32_kv.comp` 的
+     `reduction_mode == 1` 是**顺序和**，与它不同，所以另写了一份
+     `attention_exact.comp`（一个 workgroup 负责一个 (head, query token)，
+     分数行放在工作组内存里，softmax 的和按 token 顺序算，值再按同一个树跨
+     token 归约）。
+
+**主机行为**：换掉 `erf` 与 `exp` 之后，主机的 Q8_0 塔本身也变了（那两处的
+最后一位可能不同），所以单独验过——**四段录音**（PiVo TTS 合成，改动前后各跑
+一次）转写文本**逐字相同** ✓；设备那一侧与主机**逐位相同** ✓；CPU 与设备的
+转写文本也**逐字相同** ✓。
+
+**剩下的那 7.8e-7**（浮点权重那边）是**权重本身**的归约顺序：F16/BF16 的乘积
+在 f32 里不精确，累加顺序看得出来。Q8_0 反而是精确的那一个——int8 乘 int8 的
+乘积与它们的和在 f32 里是精确的，所以设备的分块归约顺序看不出来。
 
 **关联**：`src/models/qwen3/asr/device.rs`（设备路径与它的格式门）、
 `src/models/qwen3/asr/mel_encoder.rs`（主机的 Q8_0 路径）、
 `src/ops/activation/gelu.rs`（平台无关的 `gelu_erf_exact`）、
+`src/ops/math/exp.rs`（平台无关的 `exp_exact`）、
+`src/ops/dot.rs`（`dot_f32_reference_order`）、
+`src/ops/audio/transformer.rs`（`full_attention_exact_into`）、
 `shaders/glsl/layer_norm_exact.comp`（主机 LayerNorm 的逐字转写）、
 `shaders/glsl/bias_gelu_exact.comp`（主机 GELU 的逐字转写）、
-`shaders/glsl/attention_scores_f32.comp`（模式 8 = 主机的 AVX2 树）、
-`shaders/glsl/attention_values_f32_kv.comp`（值的归约）、
+`shaders/glsl/attention_exact.comp` + `shaders/glsl/exp_exact.glsl`
+（主机注意力的逐字转写）、
 `src/vulkan/ops.rs`（Q8_0 的量化与 matmul）、
 `docs/develop/QWEN3_ASR.md`。
 

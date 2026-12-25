@@ -31,6 +31,13 @@ const LAYER_NORM_EXACT_SHADER: &[u8] =
 const ADD_BIAS_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/add_bias.spv");
 const BIAS_GELU_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/bias_gelu.spv");
 const BIAS_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/bias_gelu_exact.spv");
+const ATTENTION_EXACT_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/attention_exact.spv");
+
+/// The widest token count the exact attention's workgroup memory holds.
+///
+/// The shader keeps one row of scores in the workgroup's memory, and the
+/// audio tower's widest window holds 104 tokens.
+const ATTENTION_EXACT_MAX_TOKENS: usize = 128;
 
 /// One projection on the device.
 struct Projection {
@@ -129,6 +136,8 @@ pub(crate) struct AudioDevice {
     layer_norm: usize,
     add_bias: usize,
     gelu: usize,
+    /// The exact attention, when the device has `shaderFloat64`.
+    attention: Option<usize>,
     layout: ArenaLayout,
     /// The projector's intermediate: `projection` wide, one row per token.
     projector_mid: ArenaRegion,
@@ -213,11 +222,13 @@ impl AudioDevice {
                 "the audio tower has no layers to run".into(),
             ));
         }
-        // The device's Q8_0 projection does not reproduce the host's Q8_0
-        // contract for this shape -- the two sides' embeddings are 3% apart
-        // -- so the tower stays on the host for a quantized checkpoint.  The
-        // float formats agree to 1e-6, and that is the path the device takes.
-        let quantized = layers
+        // The device's projections reproduce the host's for the formats the
+        // audio tower ships.  The float ones agree to a rounding error, and
+        // Q8_0 agrees **bit for bit**: its activations quantize to the same
+        // int8 bytes on both sides, and the products of int8 bytes sum
+        // exactly, so the order of the reduction cannot show.  A format
+        // that is not on the list has no device contract.
+        let unsupported = layers
             .iter()
             .flat_map(|layer| {
                 [
@@ -231,11 +242,11 @@ impl AudioDevice {
             })
             .chain([projector_1, projector_2])
             .find(|linear| !has_device_contract(linear));
-        if quantized.is_some() {
+        if unsupported.is_some() {
             return Err(VulkanError::UnsupportedShape(
                 "the audio tower's quantized weights have no device contract: \
-                 the attention's softmax and its two dot products do not have \
-                 the host's arithmetic (TODO-146)"
+                 the projections do not reproduce the host's arithmetic for \
+                 that format (TODO-146)"
                     .into(),
             ));
         }
@@ -325,6 +336,16 @@ impl AudioDevice {
         } else {
             ops.add_shader(BIAS_GELU_SHADER)?
         };
+        // The exact attention is the host's materialized attention, in the
+        // host's arithmetic: the scores' dot, the softmax and the values'
+        // dot all run in the one reduction order the host uses, and the
+        // exponential is the portable one.  It needs `shaderFloat64`, like
+        // the exact LayerNorm and the exact GELU.
+        let attention = if exact {
+            Some(ops.add_shader(ATTENTION_EXACT_SHADER)?)
+        } else {
+            None
+        };
 
         let mut buffers = UploadedBuffers::new(context);
         let mut device_layers = Vec::with_capacity(layers.len());
@@ -347,6 +368,7 @@ impl AudioDevice {
             layer_norm,
             add_bias,
             gelu,
+            attention,
             layout,
             projector_mid,
             layers: device_layers,
@@ -453,21 +475,25 @@ impl AudioDevice {
             causal: false,
             scale: 1.0 / (self.head_dim as f32).sqrt(),
         };
-        self.ops
-            .record_online_attention(
-                commands,
-                self.layout.q,
-                self.layout.k,
-                self.layout.v,
-                self.layout.attn,
-                spec,
-                0,
-                0,
-                width,
-                false,
-                false,
-            )
-            .map_err(|error| format!("the audio tower's device attention failed: {error}"))?;
+        match self.attention {
+            Some(shader) => self.record_exact_attention(commands, shader, tokens, spec.scale)?,
+            None => self
+                .ops
+                .record_online_attention(
+                    commands,
+                    self.layout.q,
+                    self.layout.k,
+                    self.layout.v,
+                    self.layout.attn,
+                    spec,
+                    0,
+                    0,
+                    width,
+                    false,
+                    false,
+                )
+                .map_err(|error| format!("the audio tower's device attention failed: {error}"))?,
+        }
         layer.output.record(
             &self.ops,
             commands,
@@ -559,6 +585,45 @@ impl AudioDevice {
         self.record_bias(commands, self.layout.logits, self.projector_2_bias, tokens)
     }
 
+    /// The host's attention, on the device.
+    ///
+    /// The exact shader materializes the attention the way the host does:
+    /// one workgroup per (head, query token), the row of scores in the
+    /// workgroup's memory, the softmax's sum in token order, and the values
+    /// contracted across the tokens.
+    fn record_exact_attention(
+        &self,
+        commands: &mut TokenCommands<'_>,
+        shader: usize,
+        tokens: usize,
+        scale: f32,
+    ) -> Result<(), String> {
+        if tokens > ATTENTION_EXACT_MAX_TOKENS {
+            return Err(format!(
+                "the exact attention holds {ATTENTION_EXACT_MAX_TOKENS} tokens, not {tokens}"
+            ));
+        }
+        self.ops
+            .record_custom(
+                commands,
+                shader,
+                None,
+                &[
+                    word(self.layout.q),
+                    word(self.layout.k),
+                    word(self.layout.v),
+                    word(self.layout.attn),
+                    self.heads as u32,
+                    self.head_dim as u32,
+                    tokens as u32,
+                    self.hidden as u32,
+                    scale.to_bits(),
+                ],
+                [self.heads as u32, tokens as u32, 1],
+            )
+            .map_err(|error| format!("the audio tower's device attention failed: {error}"))
+    }
+
     fn record_norm(
         &self,
         commands: &mut TokenCommands<'_>,
@@ -646,19 +711,20 @@ fn word(region: ArenaRegion) -> u32 {
 /// Whether the device's projection for this weight reproduces the host's
 /// contract.
 ///
-/// The float formats do: with the exact LayerNorm and the exact GELU the
-/// projections agree bit for bit, and the embeddings (which still go through
-/// the online softmax) are 8.7e-7 apart.
+/// The float formats do: with the exact LayerNorm, the exact GELU and the
+/// exact attention, the projections and the attention agree with the host,
+/// and the embeddings are 7.6e-7 apart -- the float weights' own reduction
+/// order.
 ///
-/// The Q8_0 format does not, and the reason is measured (TODO-146): the
-/// activation's int8 bytes carry 8 bits, so a value that moves by one ULP
-/// can cross a rounding boundary and change its byte.  One flipped byte
-/// changes its row by about 2e-4 and the next layer amplifies that
-/// again -- the tower's embeddings end 3.8e-2 away, while the transcript
-/// still comes out the same.  The LayerNorm's and the GELU's contributions
-/// are gone (both are bit for bit now); what is left is the attention,
-/// whose softmax and whose two dot products run in a different order on
-/// the device.
+/// The Q8_0 format does too, and **bit for bit** (TODO-146).  It was the
+/// hard one: the activation's int8 bytes carry 8 bits, so a value that
+/// moves by one ULP can cross a rounding boundary and change its byte, and
+/// one flipped byte changes its row by about 2e-4.  It took the host's
+/// LayerNorm, the host's GELU and the host's attention -- all three
+/// transcribed, all three the same on every platform -- to get the two
+/// sides' activations to quantize to the same bytes.  Once they do, the
+/// rest is exact: the products of int8 bytes sum exactly, so the device's
+/// tiled reduction cannot show.
 fn has_device_contract(linear: &AudioLinear) -> bool {
     matches!(
         linear.weight.ggml_type,

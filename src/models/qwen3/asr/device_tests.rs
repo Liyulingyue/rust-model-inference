@@ -22,16 +22,19 @@ use crate::vulkan::ops::{ArenaRegion, Qwen3Ops, TokenCommands};
 const GATE: f32 = 1e-5;
 
 /// A window of pseudo-random mel values.
-fn window() -> MelWindow {
-    let mut values = vec![0.0f32; MEL_BINS * CHUNK_FRAMES];
+///
+/// `frames` is the window's length: one chunk (thirteen tokens) or the
+/// widest window the tower sees (eight chunks, 104 tokens).
+fn window(frames: usize) -> MelWindow {
+    let mut values = vec![0.0f32; MEL_BINS * frames];
     for (index, value) in values.iter_mut().enumerate() {
         let phase = index as f32 * 0.37;
         *value = phase.sin() * 0.5 + phase.cos() * 0.25;
     }
     MelWindow {
         values,
-        frames: CHUNK_FRAMES,
-        valid_frames: CHUNK_FRAMES,
+        frames,
+        valid_frames: frames,
     }
 }
 
@@ -57,28 +60,45 @@ fn the_device_transformer_matches_the_host() {
     let pool = Arc::new(ComputePool::new(8));
     let model = Qwen3AudioModel::from_source(source, pool).expect("the audio tower loads");
 
-    let host = model.encode(&[window()]).expect("the host encodes");
-    model.enable_device_with(crate::compute::ComputePolicy::Vulkan);
-    let device = model.encode(&[window()]).expect("the device encodes");
-
-    assert_eq!(host.tokens, device.tokens, "the token counts differ");
-    assert_eq!(host.dim, device.dim, "the embedding widths differ");
-    assert!(host.tokens > 0, "the window produced no tokens");
-    let distance = relative_l2(&host.values, &device.values);
-    let largest = host
-        .values
+    // One chunk (thirteen tokens) and the widest window the tower sees
+    // (eight chunks, 104 tokens): the second one is the shape the tower
+    // runs on, and the one the measurements are over.
+    //
+    // The host's runs come first, all of them: once the device session is in
+    // place every run goes to the device, so a host run after it would
+    // compare the device against itself.
+    let windows = [
+        window(CHUNK_FRAMES),
+        window(crate::ops::audio::frontend::WINDOW_FRAMES),
+    ];
+    let hosts: Vec<_> = windows
         .iter()
-        .zip(&device.values)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0f32, f32::max);
-    println!(
-        "[asr-device] the device's embeddings are {distance} from the host's (the gate is {GATE}; \
-         the largest absolute difference is {largest})"
-    );
-    assert!(
-        distance <= GATE,
-        "the device's embeddings are {distance} away from the host's (the gate is {GATE})"
-    );
+        .map(|window| model.encode(&[window.clone()]).expect("the host encodes"))
+        .collect();
+    model.enable_device_with(crate::compute::ComputePolicy::Vulkan);
+    for (window, host) in windows.iter().zip(&hosts) {
+        let device = model.encode(&[window.clone()]).expect("the device encodes");
+
+        assert_eq!(host.tokens, device.tokens, "the token counts differ");
+        assert_eq!(host.dim, device.dim, "the embedding widths differ");
+        assert!(host.tokens > 0, "the window produced no tokens");
+        let distance = relative_l2(&host.values, &device.values);
+        let largest = host
+            .values
+            .iter()
+            .zip(&device.values)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "[asr-device] {} tokens: the device's embeddings are {distance} from the host's \
+             (the gate is {GATE}; the largest absolute difference is {largest})",
+            host.tokens
+        );
+        assert!(
+            distance <= GATE,
+            "the device's embeddings are {distance} away from the host's (the gate is {GATE})"
+        );
+    }
 }
 
 /// Run a custom shader over an arena of `values` and read the region back.
@@ -232,6 +252,91 @@ fn the_device_exact_gelu_matches_the_host_bits() {
                 actual.to_bits(),
                 expected.to_bits(),
                 "row {row} column {column}: x={x}, device {actual:?} vs host {expected:?}"
+            );
+        }
+    }
+}
+
+/// The exact attention reproduces the host's bits, not just its rounding.
+///
+/// The attention is the last place where the two sides used to diverge: the
+/// device's is an online softmax, the host's is materialized, and the two
+/// differ by 2e-7 to 5e-7 relative -- enough to flip an int8 byte in the
+/// Q8_0 path (TODO-146).  "Close" is not a contract here: the Q8_0
+/// activation quantization turns a one-ULP difference into a flipped byte.
+///
+/// The shapes cover the tail of the value dot (13 tokens is one group of
+/// eight plus five, 26 is three groups plus two), the widest window (104
+/// tokens) and a head dim that is not a multiple of eight.
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn the_device_exact_attention_matches_the_host_bits() {
+    const ATTENTION_EXACT_SHADER: &[u8] =
+        include_bytes!("../../../../shaders/bin/attention_exact.spv");
+
+    for (tokens, heads, head_dim) in [
+        (13usize, 14usize, 64usize),
+        (26, 14, 64),
+        (104, 14, 64),
+        (13, 4, 60),
+    ] {
+        let width = heads * head_dim;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state & 0xffff) as f32 / 65535.0) * 4.0 - 2.0
+        };
+        let query: Vec<f32> = (0..tokens * width).map(|_| next()).collect();
+        let key: Vec<f32> = (0..tokens * width).map(|_| next()).collect();
+        let value: Vec<f32> = (0..tokens * width).map(|_| next()).collect();
+
+        let mut arena = Vec::with_capacity(tokens * width * 4);
+        arena.extend_from_slice(&query);
+        arena.extend_from_slice(&key);
+        arena.extend_from_slice(&value);
+        arena.extend_from_slice(&vec![0.0f32; tokens * width]);
+        let device = run_custom(
+            ATTENTION_EXACT_SHADER,
+            &arena,
+            &[
+                0,
+                (tokens * width) as u32,
+                (tokens * width * 2) as u32,
+                (tokens * width * 3) as u32,
+                heads as u32,
+                head_dim as u32,
+                tokens as u32,
+                width as u32,
+                (1.0f32 / (head_dim as f32).sqrt()).to_bits(),
+            ],
+            [heads as u32, tokens as u32, 1],
+            ArenaRegion {
+                offset: tokens * width * 3 * 4,
+                size: tokens * width * 4,
+            },
+        );
+
+        let mut scores = Vec::new();
+        let mut host = Vec::new();
+        crate::ops::audio::transformer::full_attention_exact_into(
+            &query,
+            &key,
+            &value,
+            tokens,
+            heads,
+            head_dim,
+            &mut scores,
+            &mut host,
+        )
+        .expect("the host's attention");
+        for (index, (expected, actual)) in host.iter().zip(&device).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{tokens} tokens, {heads} heads, head dim {head_dim}, value {index}: \
+                 device {actual:?} vs host {expected:?}"
             );
         }
     }

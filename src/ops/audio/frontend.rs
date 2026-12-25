@@ -204,6 +204,7 @@ pub(crate) fn decode_pcm16_wav_any_bounded(
     })
 }
 
+#[derive(Clone)]
 pub struct MelWindow {
     pub values: Vec<f32>,
     pub frames: usize,

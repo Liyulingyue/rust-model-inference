@@ -1,5 +1,5 @@
 use crate::ops::audio::transformer::{
-    apply_gelu_erf, apply_gelu_erf_exact, checked_product, full_attention_into, layer_norm,
+    apply_gelu_erf, apply_gelu_erf_exact, checked_product, full_attention_exact_into, layer_norm,
     layer_norm_rows, reserved_f32, resize_f32, LayerNormWeights,
 };
 #[cfg(test)]
@@ -482,7 +482,7 @@ impl Qwen3AudioModel {
                 &mut scratch.q8,
                 &mut scratch.scales,
             )?;
-            full_attention_into(
+            full_attention_exact_into(
                 &scratch.q,
                 &scratch.k,
                 &scratch.v,
@@ -1306,7 +1306,7 @@ fn full_attention(
 ) -> Result<Vec<f32>, String> {
     let mut scores = reserved_f32("attention scores", tokens)?;
     let mut output = Vec::new();
-    full_attention_into(
+    full_attention_exact_into(
         query,
         key,
         value,

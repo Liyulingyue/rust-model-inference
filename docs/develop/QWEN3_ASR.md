@@ -365,27 +365,40 @@ for time_index in 0..time {
 ## 4.7 音频塔的设备路径
 
 音频塔的 **Transformer 与 projector** 有一条设备路径
-（`src/models/qwen3/asr/device.rs`），卷积栈仍在 CPU 上。BF16 权重下，两边
-的音频嵌入相对 L2 是 **6.19e-7**，答案逐字相同（dots.scribe-mini 那条路线
-的实测，设备快 12 倍）。
+（`src/models/qwen3/asr/device.rs`），卷积栈仍在 CPU 上。实测（RTX 3060 Ti，
+104 个 token 的窗口）：
 
-**LayerNorm 与 GELU 都是逐字转写主机算法的那一份**（`layer_norm_exact.comp`、
-`bias_gelu_exact.comp`）：
-主机的统计量是 f64 累加再舍入到 f32，逆标准差是 `1.0 / (var + eps).sqrt()`；
-快的那一份用 f32 的树形归约加 `inversesqrt`，差约 1e-6 相对误差。GELU 这边，
-主机原来的 `gelu_erf` 用的是 libc 的 `erff`（**平台相关**：Windows 的 UCRT 与
-Linux 的 glibc 有 60% 的输入差 1–4 ULP），现在换成平台无关的 `gelu_erf_exact`
-（f64 里的 23 项 Chebyshev 多项式，舍入到 f32 就是正确舍入的值），设备那份
-**逐字转写**它。对浮点权重无所谓，**对 Q8_0 致命**（见下）。两份逐字转写都需要
+| 权重 | 设备与主机的音频嵌入（相对 L2） | 转写文本 |
+| --- | --- | --- |
+| **Q8_0**（0.6B 那族的 mmproj） | **0**（**逐位相同**） | 逐字相同 ✓ |
+| BF16（dots.scribe-mini 的 mmproj） | **7.8e-7** | 逐字相同 ✓ |
+
+设备比主机快 12 倍（Transformer + projector 3.86 s → 0.31 s）。
+
+**三处都是逐字转写主机算法的那一份**：
+
+| 算子 | 转写 | 主机那一侧 |
+| --- | --- | --- |
+| LayerNorm | `layer_norm_exact.comp` | 统计量是 f64 累加再舍入到 f32，逆标准差是 `1.0 / (var + eps).sqrt()`；快的那一份用 f32 的树形归约加 `inversesqrt`，差约 1e-6 相对误差 |
+| GELU | `bias_gelu_exact.comp` | 原来的 `gelu_erf` 用 libc 的 `erff`（**平台相关**：Windows 的 UCRT 与 Linux 的 glibc 有 60% 的输入差 1–4 ULP），换成平台无关的 `gelu_erf_exact`（f64 里的 23 项 Chebyshev 多项式，舍入到 f32 就是正确舍入的值） |
+| attention | `attention_exact.comp` | 分数的点积用 `dot_f32_reference_order`（**唯一**的归约顺序，八路 FMA 累加器 + `hsum_ps` 的树 + 尾巴）；softmax 用 `attention_softmax_exact`（max → `(v-max).exp()` → f64 **按 token 顺序**累加 → `1/sum` → 逐个乘），其中的 `exp` 是 `exp_exact`——**平台无关**的（libc 的 `expf` 同样是平台相关的），f64 里算、一次舍入到 f32 |
+
+设备那侧原本走的是 **online softmax**（边扫边改最大值与归一化因子），与主机的
+物化 softmax 是两套算法，差 2e-7~5e-7 相对误差。这三份转写都需要
 `shaderFloat64`，没有它的设备退回快的那一份，行为与改动前一样。
 
-**Q8_0 权重没有设备契约**：0.6B 这族的 mmproj 是 Q8_0。Q8_0 的激活量化是
-**混沌敏感**的——int8 只有 8 位有效位，一个值动一个 ULP 就可能跨过取整边界、
-把自己的字节改掉 1；改掉一个字节，那一行的输出全都动约 2e-4，下一层的量化
-再放大一轮。实测第 5 层翻了一个字节，**整座塔的嵌入差 3.7%**（转写文本仍然
-逐字相同，四段录音实测，但嵌入已经不是同一个模型了）。⇒ 设备路径对 Q8_0
-直接说「不支持」，塔留在 CPU 上，行为与改动前**一模一样**。根因、逐层量出来的
-证据与下一步记在 `docs/develop/TODO.md`（TODO-146）。
+**Q8_0 的门开了**：Q8_0 的激活量化是**混沌敏感**的——int8 只有 8 位有效位，
+一个值动一个 ULP 就可能跨过取整边界、把自己的字节改掉 1；改掉一个字节，
+那一行的输出全都动约 2e-4，下一层的量化再放大一轮。在三份转写之前，第 5 层
+翻了一个字节，**整座塔的嵌入差 3.7%**（转写文本仍然逐字相同，但嵌入已经不是
+同一个模型了）⇒ 设备路径当时对 Q8_0 直接说「不支持」。三份转写补齐之后，两边
+的激活量化出**同样的 int8 字节**，后面的事就都是精确的：int8 乘 int8 的乘积与
+它们的和在 f32 里是**精确**的，所以设备的分块归约顺序看不出来 ⇒ 两边的嵌入
+**逐位相同**（相对 L2 = 0）。逐层量出来的证据记在 `docs/develop/TODO.md`
+（TODO-146）。
+
+浮点权重那边还有 7.8e-7 的差（不是 0）：那是**权重本身**的归约顺序——F16/BF16
+的乘积在 f32 里不精确，累加顺序看得出来。Q8_0 反而是精确的那一个。
 
 ---
 
