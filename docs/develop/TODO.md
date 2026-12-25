@@ -238,6 +238,23 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **验收**：decode 的每 token 墙钟从 79 ms 继续往下走。
       **风险**：末位数字会变（设备链的速度对它敏感），所以必须重新量端到端、重新过
       行为门禁。**关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上两条。
+      **已做（2026-12-25）：上面第 (2) 条「连续 2~3 个递归层录进同一条 command
+      buffer」实现了** —— 3 递归 + 1 稠密的布局里，三个递归层之间 host 没有任何活，
+      而 device 的 scale 变体里 host 一层都不碰 ⇒ 一段递归层共用一个 command buffer
+      （`src/vulkan/qwen4_chain.rs` 的 `record_segment`，开关
+      `RMI_QWEN4_VULKAN_CHAIN_SEGMENT=0` 可退回每层一次提交）。
+      **测到的**：merged 提交 **30 → 11/token**；每 token **63.23 → 59.49 ms**
+      （8 轮轮换中位）⇒ **一次提交约值 195 µs**。门禁 8/8（三变体）、逐层状态
+      140 条逐位相同 ✓。
+      **还开着**：**把时钟升上去**。decode 期间 GPU 的 SM 时钟停在 **208 MHz**
+      （最高 3003 MHz；`nvidia-smi dmon` 实测：只有 prefill 的那 1 秒冲到 2400–2540
+      MHz，decode 全程 208 MHz，SM 利用率 ~46%）。**设备链有一半时间是闲的，驱动就
+      把它压在最低档**，而这对**延迟型** kernel 最贵（device 的 gate 点积是 4096 次
+      串行 FMA + 一次 f64 指数；仓库里早有的「1 行 7–12 GB/s vs 64 行 90–103 GB/s」
+      就是同一个现象）。⇒ **下一步不是「少算」，是「让设备有更密的活」**：decode 每
+      轮只有 1 行 ⇒ 每个 kernel 都填不满 ⇒ 时钟升不上去。可能的做法：MTP 草稿
+      （仓库已有 `n_nextn`）或连续批处理，让一次提交里有几行。
+      **验收**：decode 的 SM 时钟离开 208 MHz，或每 token 的墙钟在同样行数下继续下降。
 
 - [x] **mixer 的四个流归一化之间不要写 barrier：decode 快 6.5–7.1%** —
       2026-12-16（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
