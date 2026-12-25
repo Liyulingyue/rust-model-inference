@@ -25,7 +25,8 @@ CPU、Auto、严格 Vulkan 均支持 CLI 和 HTTP。
 LayerNorm、FSMN、QKV 拆分、bias/ReLU、attention 和残差都在设备工作区内计算。
 模型复用设备权重及工作区，连续 HTTP 请求和 CLI 分段共享权重，解码 KV 在每次请求时重置。
 Auto 在所有投影达到设备阈值时使用同一常驻编码路径，否则保留逐算子混合分发。
-Fbank、位置输入准备和采样仍在主机侧。MoltenVK 上 Auto 按 Qwen3 精度策略保留 CPU 解码。
+Fbank、位置输入准备和采样仍在主机侧。MoltenVK 上 Auto 按 Qwen3 精度策略保留 CPU 解码；
+NVIDIA 设备具备 `shaderFloat64`，Auto 与严格 Vulkan 一样全程走设备。
 
 ```bash
 cargo build --release --features vulkan --bin rust-model-inference --bin rust-model-server
@@ -67,6 +68,13 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions \
 服务端支持单次最长 30 秒的音频段、JSON 文本输出、贪心解码，超过时请分段提交；
 token 级时间戳、热词自定义 prompt 尚未接入。VAD、chunk 与 SRT 分段仍可使用 CLI。
 详见[验证记录](../../tools/oracle/funasr_mlt/validation.md)。
+
+### 与官方上游对齐
+
+转写结果以官方上游 FunASR（`QwenAudio/Fun-ASR` 的 `model.py`）为基准核对：
+Linux + NVIDIA L20 上六档权重、三种后端、CLI 与 HTTP 共 72/72 组通过，
+prompt IDs、生成 IDs 与转写文本逐项一致。复现步骤与记录见
+[验证记录](../../tools/oracle/funasr_mlt/validation.md#official-upstream-reference-on-linux-and-nvidia)。
 
 ## 模型文件
 

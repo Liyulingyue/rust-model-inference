@@ -1,5 +1,11 @@
 # Fun-ASR-MLT-Nano-2512 validation
 
+2026-12-25, Intel Xeon Silver 4410Y, x86_64 Linux 6.14, NVIDIA L20
+(driver 575.64.03, NVIDIA Vulkan ICD), the same six bundled GGUF files,
+the official upstream FunASR as the reference, CLI and HTTP, with CPU,
+Auto and strict Vulkan compute. 72/72 passed; see
+[Official upstream reference on Linux and NVIDIA](#official-upstream-reference-on-linux-and-nvidia).
+
 2026-12-23, Apple M3 Max, arm64 macOS, MoltenVK 1.4.2. Bundled GGUF,
 language-controlled offline transcription, CLI and HTTP, with CPU, Auto
 and strict Vulkan compute.
@@ -17,6 +23,77 @@ and strict Vulkan compute.
   vocabulary size 151936.
 - The bundled contract uses LayerNorm epsilon `1e-12`, 31 languages, and
   `use_low_frame_rate=false`.
+
+## Official upstream reference on Linux and NVIDIA
+
+2026-12-25, Intel Xeon Silver 4410Y, x86_64 Linux 6.14, NVIDIA L20
+(driver 575.64.03, `libGLX_nvidia.so.0` ICD). The reference is the
+**official upstream FunASR** (`QwenAudio/Fun-ASR` `model.py` with
+`funasr` 1.4.30 and the `FunAudioLLM/Fun-ASR-MLT-Nano-2512` checkpoint
+`cf67a93`), not the third-party `transcribe.cpp` used for the MoltenVK
+run. `official_reference.py` collects the upstream text plus the prompt
+and generated token ids; `verify.py --official-reference` replays them.
+
+| GGUF storage | File bytes | Reference | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
+| --- | ---: | --- | --- | --- | --- |
+| Q8_0 | 891,271,392 | upstream FunASR | 2/2 + 2/2 | 2/2 + 2/2 | 2/2 + 2/2 |
+| Q4_K_M | 556,975,328 | upstream FunASR | 2/2 + 2/2 | 2/2 + 2/2 | 2/2 + 2/2 |
+| Q5_K_M | 631,129,312 | upstream FunASR | 2/2 + 2/2 | 2/2 + 2/2 | 2/2 + 2/2 |
+| Q6_K | 690,744,544 | upstream FunASR | 2/2 + 2/2 | 2/2 + 2/2 | 2/2 + 2/2 |
+| F16 | 1,667,504,352 | upstream FunASR | 2/2 + 2/2 | 2/2 + 2/2 | 2/2 + 2/2 |
+| BF16 | 1,667,504,352 | upstream FunASR | 2/2 + 2/2 | 2/2 + 2/2 | 2/2 + 2/2 |
+
+**72/72 passed** (36 CLI, 18 multipart HTTP, 18 JSON HTTP). Every prompt
+id array, every generated id array and every transcript matched the
+upstream reference byte for byte; the upstream `generate()` keeps the
+trailing `<|im_end|>` id, so the comparison drops it. The recorded
+arrays, dispatch counts and timings are in
+[official-verification-linux-nvidia-l20.json](official-verification-linux-nvidia-l20.json).
+
+- The Korean sample (103 prompt ids, 20 generated ids) and the English
+  sample (143 prompt ids, 20 generated ids) produce the upstream
+  transcripts: `조금만 생각을 하면서 살면 훨씬 편할 거야.` and
+  `The tribal chieftain called for the boy, and presented him with fifty pieces of gold.`
+- All 24 strict Vulkan runs recorded 294 encoder/adaptor linear projections,
+  72 noncausal attention operations in the resident encoder and 22 resident
+  decoder dispatches, with zero CPU decoder dispatches.
+- All 24 Auto runs on this host took the same full-device path as strict
+  Vulkan (294 + 72 device dispatches, resident encoder, 22 device decoder
+  dispatches, zero CPU linear or attention dispatches). MoltenVK keeps CPU
+  decoding in Auto because it lacks `shaderFloat64`; the NVIDIA device has
+  it, so Auto does not fall back.
+- The frontend matches the upstream Kaldi frontend: with the upstream
+  dither disabled, the 80-mel LFR features agree to 1.6e-4 max and 3.5e-6
+  mean over the 77x560 matrix. The upstream `WavFrontend` defaults to
+  Kaldi `dither=1.0`, which adds Gaussian noise to the int16-scaled
+  waveform, so the upstream features are not reproducible run to run;
+  `official_reference.py` turns the dither off to compare the
+  deterministic pipeline.
+
+### Root cause found by the upstream reference: the AVX2 strict F16 dot
+
+The upstream reference did not match at first: the Rust encoder produced
+about half of the upstream encoder output, and every transcript differed
+in wording (for example `조 금만 ...` instead of `조금만 ...`). The
+weights, the frontend and the prompt ids were all verified against the
+upstream checkpoint and matched, so the fault was in the projection
+arithmetic.
+
+`dot_f16_f16_strict_avx2` reduced its four f64 accumulator lanes with
+`_mm_add_sd(lo, hi)`, which only adds the low double of each 128-bit
+half, so the upper double of both halves was dropped and the strict F16
+dot returned roughly half of the real product on AVX2+F16C hosts. The
+FunASR encoder uses `forward_f16_strict` for its F16 projections, so
+every encoder layer was halved. The NEON path sums both lanes, which is
+why the MoltenVK validation never saw it and why the third-party
+`transcribe.cpp` reference (a separate llama.cpp implementation) did not
+expose it either.
+
+The fix sums all four doubles of each lane and a regression test compares
+the strict F16 forward against a scalar reference over 16, 24 and 560
+columns. After the fix the encoder output matches the upstream within
+about 1% relative (the residual is the F16 activation rounding the
+strict path applies), and all 72 rows above match token for token.
 
 ## Scope and coverage
 

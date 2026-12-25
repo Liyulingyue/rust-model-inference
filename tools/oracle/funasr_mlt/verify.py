@@ -156,12 +156,15 @@ def main():
     parser.add_argument("--formats", nargs="+", choices=FORMATS, default=list(FORMATS))
     parser.add_argument("--policies", nargs="+", choices=("cpu", "auto", "vulkan"),
                         default=["cpu", "auto", "vulkan"])
+    parser.add_argument("--official-reference", type=Path, default=None,
+                        help="JSON from official_reference.py; replaces the transcribe.cpp oracle")
     args = parser.parse_args()
     models = args.models.resolve()
     binaries = args.bin_dir.resolve()
     work = models / f"matrix-{time.time_ns()}"
     work.mkdir()
     oracle = models / "transcribe.cpp/build/bin/transcribe-cli"
+    official = json.loads(args.official_reference.read_text()) if args.official_reference else None
     result = {"work": str(work), "references": {}, "runs": []}
     if args.resume:
         result = json.loads(args.output.read_text())
@@ -189,6 +192,18 @@ def main():
         with model.open("rb") as stream:
             assert hashlib.file_digest(stream, "sha256").hexdigest() == FORMATS[quant], model
         expected = result["references"].get(quant)
+        if expected is None and official is not None:
+            expected = {}
+            for sample, hint in CASES:
+                entry = official[sample]
+                ids = {name: list(values) for name, values in entry["ids"].items()}
+                generated = ids.get("asr.generated_ids")
+                if generated and generated[-1] == 151645:
+                    # The official generate() keeps the trailing EOS; the trace stops before it.
+                    ids["asr.generated_ids"] = generated[:-1]
+                expected[sample] = {"text": entry["text"], "ids": ids,
+                                    "seconds": entry.get("seconds", 0.0), "backend": "official"}
+            result["references"][quant] = expected
         if expected is None:
             expected = {}
             # The pinned ggml CPU F16 path returns a repeated token 0 on M3 Max.

@@ -2,13 +2,48 @@
 
 - Upstream checkpoint: [FunAudioLLM/Fun-ASR-MLT-Nano-2512](https://huggingface.co/FunAudioLLM/Fun-ASR-MLT-Nano-2512/tree/cf67a93).
 - GGUF: [handy-computer/Fun-ASR-MLT-Nano-2512-gguf](https://huggingface.co/handy-computer/Fun-ASR-MLT-Nano-2512-gguf/tree/08f28dadd984030331802b2f9fbd9ecac97bf834).
-- Reference: [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/tree/c5f26f94503e1dfe1ba48856e08feff4e74915a9), with MLT ITN enabled by default.
+- Reference: the official upstream FunASR
+  ([QwenAudio/Fun-ASR](https://github.com/QwenAudio/Fun-ASR) `model.py` with
+  `funasr`), and for the macOS run also
+  [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/tree/c5f26f94503e1dfe1ba48856e08feff4e74915a9),
+  with MLT ITN enabled by default.
 
 The bundled GGUF has 1,260 tensors and stores the complete encoder, adaptor,
 Qwen3-0.6B decoder and tokenizer. The adapter in `src/models/funasr/bundled.rs`
 validates the released contract and exposes existing loader names. FSMN
 weights are repacked from channel-major to tap-major; matrix payloads are
 borrowed without copying. All LFR frames enter the decoder.
+
+## Reproduce against the official upstream FunASR
+
+The upstream reference needs `funasr`, `torchaudio` and the official
+`model.py` in the working directory. Clone
+[QwenAudio/Fun-ASR](https://github.com/QwenAudio/Fun-ASR) next to the
+checkpoint directory so `remote_code="./model.py"` resolves, then collect
+the reference transcripts and token ids:
+
+```sh
+python3 tools/oracle/funasr_mlt/official_reference.py \
+  --model-dir FunAudioLLM/Fun-ASR-MLT-Nano-2512 \
+  --samples-dir models/Fun-ASR-MLT-Nano-2512 \
+  --output tools/oracle/funasr_mlt/official-reference.json
+```
+
+`verify.py --official-reference` then replays that JSON instead of
+building the third-party `transcribe.cpp`:
+
+```sh
+cargo build --locked --profile release-fast --features vulkan,parity-trace \
+  --bin rust-model-inference --bin rust-model-server
+python3 tools/oracle/funasr_mlt/verify.py \
+  --official-reference tools/oracle/funasr_mlt/official-reference.json \
+  --output tools/oracle/funasr_mlt/official-verification-linux-nvidia-l20.json
+```
+
+The upstream `WavFrontend` defaults to Kaldi `dither=1.0`, which adds
+Gaussian noise to the waveform, so the upstream features are not
+reproducible between runs. `official_reference.py` disables the dither to
+compare the deterministic pipeline that the Rust frontend implements.
 
 ## Reproduce
 
