@@ -3,7 +3,7 @@ use super::CliOptions;
 
 pub fn run_enhancement(options: &CliOptions) -> Result<(), String> {
     let model =
-        crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?;
+        crate::models::audio_enhancement::Model::load(&options.model, options.compute_policy())?;
     let input = options
         .audio
         .as_deref()
