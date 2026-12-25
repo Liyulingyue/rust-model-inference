@@ -1619,6 +1619,11 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       覆盖 Auto 和严格 Vulkan，均含 CLI/HTTP；BF16 Auto 另覆盖 ×1 与 ×4 双 tile。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
 
+- [ ] **Kandinsky ImageSR：v1.2 剩余验证、诊断门限与 MoltenVK 平台风险** —
+      最终优化二进制补了 BF16 CLI/HTTP；Q8_0 CPU、最终 Q8 HTTP、转换格式全矩阵、
+      DiT/×4 VAE 诊断项和一次历史 `ERROR_DEVICE_LOST` 仍需收口。详见
+      [TODO-095](#todo-095-kandinsky-imagesrv12-剩余验证诊断门限与-moltenvk-平台风险)。
+
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
       `qwen3vl.compensated_rms_norm` 一次解析到类型化配置，供 prefill、session
@@ -5496,6 +5501,39 @@ FMA/归约重排属于有损路径，最终 PNG 分别达到 56.60 dB（对优�
 
 **验收**：继续压缩 VAE wide attention 与提交次数，所有数值门限和最终 PNG 不退化；
 新算子必须在无该共享内存能力的设备上保留回退路径。
+
+### TODO-095: Kandinsky ImageSR：v1.2 剩余验证、诊断门限与 MoltenVK 平台风险
+
+**2026-12-25 现状**：当前 v1.2.0 pin 的真实权重验证覆盖 released BF16 的
+CPU/Auto/strict Vulkan 和 released Q8_0 的 Auto/strict Vulkan；最终 rebase 后
+BF16 strict Vulkan CLI/HTTP 均完成（HTTP 168.30 s，PNG 与 CLI 一致），Q8_0
+strict Vulkan CLI 和同形状 Q8 Oracle trace 也完成。以下项目仍未闭环，不能把
+“CI 全绿”理解为所有格式和后端都已实机覆盖。
+
+**待做**：
+
+1. **最终优化二进制的 Q8_0 CPU 与 Q8_0 HTTP**：最终源码只重跑了 BF16 HTTP；
+   Q8_0 HTTP 是性能提交前的记录，Q8_0 CPU 的 v1.2 实机矩阵尚未重跑。补 ×1/×2
+   的 Q8_0 CPU CLI/HTTP 和最终 Q8_0 HTTP，逐项对比 Q8 Oracle 与 PNG 门限。
+2. **转换格式的 v1.2 全矩阵**：F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K
+   的转换/启动检查与旧 1.1.1 的 99 组记录不能替代当前 pin 的实机验证。至少逐档补
+   ×2 的 CPU/Auto/strict Vulkan × CLI/HTTP，BF16/Q8_0 再保留 ×1 与 ×4 双 tile；
+   每行写明实际权重哈希、后端、入口和阶段门槛。
+3. **诊断门限**：DiT prediction relative RMSE 仍超过 0.06（BF16 约 0.06599，
+   Q8_0 约 0.06691），×4 VAE encode 仍超过 0.025；最终 PNG 与 corrected latent
+   通过。保持现有门限不放宽，先固定 PyTorch 2.10 参考并定位版本/中间层漂移；若
+   改用版本稳定的次级参考，必须先写清预注册阈值和变更理由。
+4. **MoltenVK device-loss 风险**：曾有一次 Q8_0 strict Vulkan HTTP 在 5,648 次提交
+   后返回 `ERROR_DEVICE_LOST`，随后两次隔离复跑成功，最终版本未复现。补带驱动/
+   MoltenVK/构建信息的长时压力测试与失败后的设备路径处置；未复现前保留为平台风险，
+   不要用成功复跑抹掉失败记录。
+5. **性能 backlog**：VAE wide attention（约 21 s）、host im2col/scatter（约 8 s）、
+   Q8 F32 反量化路径和约 1.2 万次提交的优化继续放在 TODO-094，不在本条重复计数。
+
+**验收**：当前 pin 的每个适用权重格式 × CPU/Auto/strict Vulkan × CLI/HTTP 都有
+独立证据或明确的失败/限制；诊断门限有固定决策且不事后放宽；最终 Q8 HTTP 与 CLI
+一致；device-loss 有压力证据或明确处置。完成后更新 `validation.md`、模型清单与
+本 TODO，并把 TODO-094 的性能状态单独保留。
 
 ### TODO-099: DSpark 的设备目标路径只在小模型上测过 —— 大模型上的收益未验证 — ❌ 未做
 
