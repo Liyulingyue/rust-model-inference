@@ -262,7 +262,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **同日再进一步**：**稠密层的 tail 顺带装上它后面那段递归层**（两者之间没有 host
       的活）⇒ 提交 **34 → 25/token**（merged 11 → 2，9 段跟着前一个稠密层的 tail 走），
       每 token **46.88 → 45.44 ms**（host 的 scale 47.37）⇒ device 变体比 host 的
-      scale 快 **4.1%**。
+      scale 快 **4.1%**。再一条小的：**GDN 的 qkv/gate 去掉各自的收尾 barrier**
+      （写不相交的区域，alpha 之后那条显式 barrier 已覆盖四条）⇒ **45.50 → 45.28 ms**
+      （0.5%）。**现在设备链 45.28 ms/token，CPU 路径 80.65 ⇒ 1.78×**。
       **还开着**：**每层 ~33 个 dispatch、每层 ~1.2 ms，而 GPU 时间戳上每个 mark 之间
       只有几微秒的活** ⇒ 成本在 **dispatch 的延迟与 barrier** 上，不在算术上。
       **⇒ 下一步是「少 dispatch / 少 barrier」，不是「少算」。**

@@ -557,6 +557,10 @@ gate/scale/不加、也不写 block），一段就是几十毫秒 ⇒ worker 全
 同一次 A/B：host 的 scale 47.37、device 每层一次提交 49.02、device + 分段 45.44
 ⇒ **device 变体比 host 的 scale 快 4.1%**。
 
+**再一条小的（同日）**：GDN 的 qkv 与 gate 两个投影原来各自以一条 barrier 收尾，但它们
+写的是不相交的区域、读的是同一份预量化结果，而 alpha 之后那条显式 barrier 已经覆盖
+四条投影 ⇒ 改成 deferred。**45.50 → 45.28 ms/token**（8 轮中位，0.5%），门禁过。
+
 **⇒ 更正上一节的结论：`scale 留 host` 不再成立。** device 变体现在是最快的一条
 （比 host 的 scale 快 1.3%），它的代价是 host 每层都不碰（这正是分段的必要条件）。
 默认仍是 host：**1.3% 的差在测量噪声量级**，而 device 变体把 host 的每层工作整个去掉，
