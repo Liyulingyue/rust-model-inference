@@ -68,7 +68,7 @@ the first clip runs 0.00-3.11 s, the second 3.51-7.17 s.
 | --- | --- |
 | the **prompt's token ids** | **675 vs 675, byte identical** (`RMI_DOTS_SCRIBE_PROMPT_DUMP` on both sides) -- the prompts, the TM2S markers and the tokenization are the same |
 | the **audio slots** | 94 on both sides (`slots = 13 * 7 + (17 + 7) // 8`) |
-| the **audio embeddings** | 94 x 2048 on both sides; the mean per-row cosine is **0.998** and the best alignment is at shift 0 (no time shift) |
+| the **audio embeddings** | 94 x 2048 on both sides; the mean per-row cosine is **1.0** (the smallest is 0.9999993) and the best alignment is at shift 0 (no time shift); the relative L2 is **2.7e-4** |
 | the **words** | the reference's first five segments' texts, joined, are **exactly** the engine's two segments' texts, joined: *"Good morning. This is the first speaker in the meeting."* + *"Yes, I can hear you clearly. Let us begin the discussion."* |
 
 ### What does not agree
@@ -79,6 +79,24 @@ the first clip runs 0.00-3.11 s, the second 3.51-7.17 s.
 | the timestamps | 0.05-1.77 / 2.49-3.77 / 4.49-5.77 / 6.05-7.65 / 8.65-9.65 -- they drift past the end of the recording (7.17 s) | 0.00-3.12 and 3.52-7.14 -- **exactly** the two clips |
 | the speaker labels | `speaker_1`, `speaker_2` | `speaker_0`, `speaker_1` |
 | `strict_json_ok` | false (the answer was truncated) | true |
+
+### The audio tower against the upstream
+
+The reference can dump the upstream's own audio embeddings
+(`RMI_DOTS_SCRIBE_AUDIO_DUMP`), and the engine can dump its own
+(`RMI_DOTS_SCRIBE_AUDIO_DUMP` in the dots.scribe runtime).  Point by point
+on the same recording:
+
+| | before | after |
+| --- | --- | --- |
+| the relative L2 of the embeddings | 6.6e-2 | **2.7e-4** |
+| the largest absolute difference | 2.5e-2 | **1.0e-4** |
+| the mean per-row cosine | 0.998 | **1.0** |
+
+The "after" column is the audio tower keeping only the **valid**
+post-convolution positions -- the upstream drops the padded ones from the
+sequence before the Transformer runs -- and the front end padding the tail
+with silence instead of reflecting it (TODO-144).
 
 ### Why the reference degenerates
 
