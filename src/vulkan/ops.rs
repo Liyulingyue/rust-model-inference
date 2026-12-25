@@ -2791,6 +2791,7 @@ impl BatchedLinearRuntime {
             weight_capacity: descriptor_capacity.saturating_sub(1),
             transpose_scratch: Vec::new(),
             staging: None,
+            bias_relu_pipeline: None,
             #[cfg(test)]
             begin_commands: TokenCommands::begin,
         }
@@ -2844,6 +2845,7 @@ impl BatchedLinearRuntime {
         };
         self.weights.insert(key, (buffer, bindings));
         Ok(())
+    }
 
     pub(crate) fn ops_mut(&mut self) -> &mut Qwen3Ops<'static> {
         &mut self.ops
@@ -2855,9 +2857,8 @@ impl BatchedLinearRuntime {
         binding: crate::compute::linear::LinearBinding<'_, '_>,
         pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<ResidentLinear, VulkanError> {
-        crate::compute::linear::gpu_compatible(binding, false)
-            .map_err(|error| VulkanError::UnsupportedShape(error.to_string()))?;
-        let spec = crate::compute::linear::gpu_spec(binding, false)
+        let spec = binding
+            .graph_spec()
             .map_err(|error| VulkanError::UnsupportedShape(error.to_string()))?;
         let weight = binding.weight;
         let bytes = weight.kernel.weight_bytes().ok_or_else(|| {
@@ -8988,8 +8989,6 @@ impl<'a> Qwen3Ops<'a> {
                 ],
             );
         }
-        let tiled_pipeline = if format == GpuWeightFormat::Q4_0 {
-
         let tiled_pipeline = if compact {
             Q8_MATMUL_TILED_COMPACT
         } else if format == GpuWeightFormat::Q4_0 {

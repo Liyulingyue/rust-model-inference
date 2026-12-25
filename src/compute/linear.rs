@@ -436,7 +436,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                     let weight = binding.weight;
                     Ok::<_, ComputeError>((
                         weight.kernel.weight_bytes().unwrap(),
-                        gpu_spec(binding, self.dot_contract)?,
+                        gpu_spec(binding, self.bf16_mode)?,
                         weight.n_in,
                         weight.n_out,
                     ))
