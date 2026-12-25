@@ -8,7 +8,10 @@
 //!   "documents": ["doc1", "doc2", ...],
 //!   "top_n": 3,                       // optional, default: all
 //!   "return_documents": false,        // optional, default false
-//!   "max_tokens_per_doc": 512         // optional, soft word-based cap
+//!   "max_tokens_per_doc": 512,        // optional; Qwen3/Jina word cap,
+//!                                     // Kreflux token cap (default 4096)
+//!   "instruction": "...",             // Qwen3 only; rejected by Kreflux
+//!   "thinking": false                 // Kreflux fixes this to false
 //! }
 //! ```
 //!
@@ -37,12 +40,11 @@ use std::sync::Arc;
 
 use axum::{
     extract::State,
-    http::StatusCode,
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
 
-use super::{AppState, Backend, RerankKind};
+use super::{AppState, Backend};
 use crate::models::bert_family::compute_rerank_score;
 use crate::models::qwen3::trunk::{qwen_text_positions, Qwen3Input, Qwen3Model, Qwen3Session};
 
@@ -58,6 +60,10 @@ pub struct RerankRequest {
     pub return_documents: Option<bool>,
     #[serde(default)]
     pub max_tokens_per_doc: Option<usize>,
+    #[serde(default)]
+    pub instruction: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -130,9 +136,21 @@ fn score_one_doc(
     document: &str,
     instruction: &str,
 ) -> Result<f32, String> {
-    match backend.kind {
-        RerankKind::Qwen3 => score_one_doc_qwen3(backend, query, document, instruction),
-        RerankKind::JinaBertV2 => score_one_doc_jina(backend, query, document),
+    match &backend.runtime {
+        super::RerankRuntime::Qwen3 { model, tokenizer } => score_one_doc_qwen3(
+            model,
+            tokenizer,
+            backend.context_length,
+            query,
+            document,
+            instruction,
+        ),
+        super::RerankRuntime::JinaBertV2 { source, .. } => {
+            score_one_doc_jina(source, query, document)
+        }
+        super::RerankRuntime::Qwen35Reward(_) => {
+            Err("internal error: Qwen3.5 reward is scored as a response batch".into())
+        }
     }
 }
 
@@ -140,17 +158,16 @@ fn score_one_doc(
 /// last-token post-RMSNorm hidden state projected through
 /// `cls.output.weight` (2 logits); return softmax([yes, no])[yes].
 fn score_one_doc_qwen3(
-    backend: &super::RerankBackend,
+    model: &Arc<&'static Qwen3Model>,
+    tokenizer: &Arc<crate::core::tokenizer::BPETokenizer>,
+    context_length: usize,
     query: &str,
     document: &str,
     instruction: &str,
 ) -> Result<f32, String> {
-    let raw: &'static Qwen3Model = **backend
-        .model
-        .as_ref()
-        .expect("qwen3 rerank backend must carry a model");
+    let raw: &'static Qwen3Model = **model;
     let prompt = render_prompt(instruction, query, document);
-    let token_ids = backend.tokenizer.encode(
+    let token_ids = tokenizer.encode(
         &prompt,
         crate::core::tokenizer::EncodeOptions {
             add_special: false,
@@ -161,10 +178,9 @@ fn score_one_doc_qwen3(
     if n == 0 {
         return Err("empty rerank tokenization".into());
     }
-    if n > backend.context_length {
+    if n > context_length {
         return Err(format!(
-            "rerank prompt length {n} exceeds model context {}",
-            backend.context_length
+            "rerank prompt length {n} exceeds model context {context_length}"
         ));
     }
     let positions = qwen_text_positions(n);
@@ -202,14 +218,10 @@ fn score_one_doc_qwen3(
 /// logit. Apply sigmoid to put it on `[0, 1]` so the JSON
 /// `relevance_score` matches the Qwen3 path's scale.
 fn score_one_doc_jina(
-    backend: &super::RerankBackend,
+    source: &Arc<dyn crate::TensorSource>,
     query: &str,
     document: &str,
 ) -> Result<f32, String> {
-    let source = backend
-        .jina_source
-        .as_ref()
-        .expect("jina rerank backend must carry a TensorSource");
     let logit = compute_rerank_score(
         source.as_ref(),
         query,
@@ -222,6 +234,49 @@ fn score_one_doc_jina(
     // Sigmoid to map raw logit to [0, 1] for the JSON response.
     let score = 1.0f32 / (1.0f32 + (-logit).exp());
     Ok(clamp_f32(score, 0.0, 1.0))
+}
+
+fn score_documents(
+    backend: &super::RerankBackend,
+    query: &str,
+    documents: &[String],
+    max_tokens_per_doc: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    if let super::RerankRuntime::Qwen35Reward(runtime) = &backend.runtime {
+        let mut session = runtime
+            .session
+            .lock()
+            .map_err(|_| "Kreflux reward model lock was poisoned".to_string())?;
+        let result = if session.can_score(max_tokens_per_doc) {
+            session.score_responses(query, documents, max_tokens_per_doc)
+        } else {
+            let mut model = crate::models::qwen35::Qwen35RewardModel::from_source(
+                runtime.source.as_ref(),
+                Arc::clone(&runtime.pool),
+                backend.prefill_batch_size,
+            )?;
+            model.score_responses(query, documents, max_tokens_per_doc)
+        };
+        drop(session);
+        return result;
+    }
+
+    // Qwen3/Jina retain their legacy soft word cap. The Kreflux branch above
+    // applies its model-card token truncation inside the models layer.
+    let max_words = max_tokens_per_doc.unwrap_or(512);
+    let truncated: Vec<String> = documents
+        .iter()
+        .map(|document| truncate_words(document, max_words))
+        .collect();
+    let instruction = DEFAULT_INSTRUCTION;
+    let mut scores = Vec::with_capacity(truncated.len());
+    for (index, document) in truncated.iter().enumerate() {
+        scores.push(
+            score_one_doc(backend, query, document, instruction)
+                .map_err(|error| format!("document {index}: {error}"))?,
+        );
+    }
+    Ok(scores)
 }
 
 pub async fn rerank(
@@ -256,33 +311,38 @@ pub async fn rerank(
         )
             .into_response();
     }
+    if matches!(&backend.runtime, super::RerankRuntime::Qwen35Reward(_)) {
+        if req.instruction.is_some() {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(RerankError {
+                    error: "instruction is not supported by Kreflux-Reward-9B; its prompt contract is user/assistant messages only".into(),
+                }),
+            )
+                .into_response();
+        }
+        if req.thinking == Some(true) {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(RerankError {
+                    error: "thinking=true is not supported by Kreflux-Reward-9B; enable_thinking is fixed false".into(),
+                }),
+            )
+                .into_response();
+        }
+    }
 
-    // Pre-truncate documents to keep prefill bounded. `0` → unlimited.
-    let max_words = req.max_tokens_per_doc.unwrap_or(512);
-    let truncated: Vec<String> = req
-        .documents
-        .iter()
-        .map(|d| truncate_words(d, max_words))
-        .collect();
-
-    let instruction = DEFAULT_INSTRUCTION;
-
-    // Run scoring sequentially. Per-doc sessions are independent; a
-    // future batched implementation could prefill all (query+doc_i)
-    // prompts in one graph for ~Nx throughput.
-    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(truncated.len());
-    for (idx, doc) in truncated.iter().enumerate() {
-        match score_one_doc(backend, &req.query, doc, instruction) {
-            Ok(score) => scored.push((idx, score)),
-            Err(e) => {
+    let mut scored: Vec<(usize, f32)> =
+        match score_documents(backend, &req.query, &req.documents, req.max_tokens_per_doc) {
+            Ok(scores) => scores.into_iter().enumerate().collect(),
+            Err(error) => {
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(RerankError { error: e }),
+                    Json(RerankError { error }),
                 )
                     .into_response();
             }
-        }
-    }
+        };
 
     scored.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)

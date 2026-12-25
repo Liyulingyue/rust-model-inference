@@ -53,6 +53,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import sys
 from pathlib import Path
@@ -182,6 +183,29 @@ def quantize_tensor(name: str, raw: bytes, source_type: int, dims: tuple[int, ..
     return _quantize_one(name, raw, source_type, dims, target_format, keep)
 
 
+def _publish(temporary: Path, output: Path) -> None:
+    try:
+        os.link(temporary, output)
+    except OSError as error:
+        if error.errno not in (
+            errno.ENOTSUP,
+            errno.EPERM,
+            errno.ENOSYS,
+            errno.EXDEV,
+        ):
+            raise
+        # exFAT and some network volumes cannot hard-link. Reserve the name
+        # exclusively after the completed export is ready, then atomically
+        # move the temporary file into that reservation.
+        with output.open("xb"):
+            pass
+        try:
+            os.replace(temporary, output)
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
+
+
 def quantize_gguf(
     source: Path, output: Path, *,
     target_format: str = "q8_0",
@@ -246,9 +270,7 @@ def quantize_gguf(
     temporary.touch(exist_ok=False)
     try:
         writer.write()
-        # `Path.hardlink_to` is Python 3.10+; `os.link` has the same
-        # destination-from-source argument order on every supported version.
-        os.link(temporary, output)
+        _publish(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
     print(

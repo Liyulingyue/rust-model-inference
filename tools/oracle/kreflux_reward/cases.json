@@ -1,0 +1,27 @@
+[
+  {
+    "id": "python-sort",
+    "prompt": "How can I return a sorted copy of a Python list called values without changing the original?",
+    "response": "Call sorted(values). It returns a new list and leaves values unchanged."
+  },
+  {
+    "id": "python-sort-wrong",
+    "prompt": "How can I return a sorted copy of a Python list called values without changing the original?",
+    "response": "Call values.sort(). It sorts the original list in place."
+  },
+  {
+    "id": "capital-fact",
+    "prompt": "What is the capital of France?",
+    "response": "Paris is the capital of France."
+  },
+  {
+    "id": "capital-wrong",
+    "prompt": "What is the capital of France?",
+    "response": "Lyon is the capital of France."
+  },
+  {
+    "id": "unicode-whitespace",
+    "prompt": "Cafe\u0301  or café?\nReply with the NFC spelling and keep the leading space.",
+    "response": "  café"
+  }
+]

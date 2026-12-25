@@ -307,31 +307,37 @@ struct ClmBackend {
     context_length: usize,
 }
 
-/// The two cross-encoder rerank families this server understands.
+/// Cross-encoder runtimes served by `/v1/rerank`.
 ///
-/// `Qwen3` reuses the qwen3 trunk (causal prefill + last-token
-/// classification head). `JinaBertV2` reuses the bert-encoder forward loop
-/// (bidirectional CLS token + `cls.weight` linear projection), which is
-/// structurally different: no causal mask, no Qwen3Session.
-enum RerankKind {
-    Qwen3,
-    JinaBertV2,
+/// Qwen3 uses a causal prefill plus a 2-class head (softmax yes/no), Jina
+/// uses a bidirectional CLS projection, and Kreflux-Reward-9B uses the
+/// Qwen3.5 trunk plus its single raw scalar reward head. Each runtime owns
+/// the state it needs; the handler only supplies query/documents and sorts
+/// the returned scores.
+enum RerankRuntime {
+    Qwen3 {
+        /// Leaked to `'static` so per-request sessions borrow without
+        /// re-loading the 28-layer trunk.
+        model: Arc<&'static Qwen3Model>,
+        tokenizer: Arc<BPETokenizer>,
+    },
+    Qwen35Reward(Qwen35RewardRuntime),
+    JinaBertV2 {
+        source: Arc<dyn TensorSource>,
+        _tokenizer: Arc<BPETokenizer>,
+    },
+}
+
+struct Qwen35RewardRuntime {
+    source: &'static Arc<dyn TensorSource>,
+    pool: Arc<ComputePool>,
+    session: Mutex<crate::models::qwen35::reward::Qwen35RewardSession>,
 }
 
 struct RerankBackend {
-    /// Qwen3 model loaded with the optional `cls.output.weight` rerank
-    /// head. Leaked to `'static` so per-request `Qwen3Session`s can
-    /// borrow from it without re-loading. `None` for `JinaBertV2`.
-    model: Option<Arc<&'static Qwen3Model>>,
-    tokenizer: Arc<BPETokenizer>,
+    runtime: RerankRuntime,
     prefill_batch_size: usize,
     context_length: usize,
-    /// jina-bert-v2 backend keeps the raw `TensorSource` and reuses the
-    /// shared `bert_family::compute_rerank_score` for scoring. `None` for
-    /// `Qwen3` (the qwen3 path doesn't need it).
-    jina_source: Option<Arc<dyn TensorSource>>,
-    /// Selects the per-doc scoring path in `rerank::score_one_doc`.
-    kind: RerankKind,
 }
 
 unsafe impl Send for Backend {}
@@ -1839,6 +1845,11 @@ fn build_backend(
         return Ok(Arc::new(Backend::Asr(build_asr(options)?)));
     }
     if options.embedding {
+        if is_qwen35_reward_gguf(&options.model) {
+            return Err(
+                "Kreflux-Reward-9B is a scalar reward model; --embedding is unsupported".into(),
+            );
+        }
         let source = open_or_exit(&options.model, ComponentRole::Llm);
         if source
             .metadata("general.architecture")
@@ -1868,7 +1879,10 @@ fn build_backend(
     // Decision/forecast architectures select their own task pipelines; rerank
     // needs this probe because it shares an architecture with text generation.
     // See docs/develop/SERVER_BACKEND_SELECTION.md.
-    if is_rerank_gguf(&options.model) || is_jina_rerank_gguf(&options.model) {
+    if is_rerank_gguf(&options.model)
+        || is_qwen35_reward_gguf(&options.model)
+        || is_jina_rerank_gguf(&options.model)
+    {
         // The probe outranks the flag-driven backends below, so a caller
         // who explicitly selected one of them would have it silently
         // dropped (their flag ignored, the rerank backend served).
@@ -2004,7 +2018,7 @@ fn build_world_action(options: &CliOptions) -> Result<crate::models::motubrain2:
 fn rerank_probe_flag_conflict(options: &CliOptions) -> Option<String> {
     let model = options.model.display();
     let reranker =
-        format!("{model} looks like a Qwen3 reranker (pooling_type=4 + cls.output.weight)");
+        format!("{model} looks like a rerank/reward model (classifier head in the GGUF)");
     if let Some(head) = &options.clm_head {
         return Some(format!(
             "--clm-head selects the CLM backend, but {reranker}; the probe wins and {} \
@@ -2058,11 +2072,37 @@ fn is_rerank_gguf(path: &std::path::Path) -> bool {
     loader.tensor_info("cls.output.weight").is_some()
 }
 
+/// Kreflux-Reward-9B: Qwen3.5 text trunk plus the explicit scalar-reward
+/// markers written by `tools/converter/kreflux_reward`. The marker keeps
+/// 3-class Qwen3.5 NLI checkpoints from being routed through this path.
+fn is_qwen35_reward_gguf(path: &std::path::Path) -> bool {
+    use crate::MetaValue;
+    let Ok(loader) = crate::GGUFLoader::from_file(path) else {
+        return false;
+    };
+    let arch = loader
+        .metadata("general.architecture")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    let task = loader
+        .metadata("qwen35.classifier.task")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    let prompt_format = loader
+        .metadata("qwen35.classifier.prompt_format")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    arch == "qwen35"
+        && task == "scalar_reward"
+        && prompt_format == "kreflux_reward_v1"
+        && loader.tensor_info("cls.output.weight").is_some()
+}
+
 /// Returns `true` when the GGUF at `path` looks like a jina-bert-v2
 /// reranker: `arch = jina-bert-v2` AND the `cls.weight` + `cls.bias`
 /// classification tensors are present. Parallel probe to
-/// [`is_rerank_gguf`] — used by the same dispatcher to choose
-/// `RerankKind::JinaBertV2` over `RerankKind::Qwen3`.
+/// [`is_rerank_gguf`] — used by the same dispatcher to choose the Jina
+/// runtime over the Qwen3 runtime.
 fn is_jina_rerank_gguf(path: &std::path::Path) -> bool {
     use crate::MetaValue;
     let Ok(loader) = crate::GGUFLoader::from_file(path) else {
@@ -2152,13 +2192,45 @@ fn build_timestral(options: &CliOptions) -> Result<TimestralBackend, String> {
 }
 
 fn build_rerank(options: &CliOptions) -> Result<RerankBackend, String> {
+    if is_qwen35_reward_gguf(&options.model) {
+        if options.thinking == Some(true) {
+            return Err(
+                "Kreflux-Reward-9B fixes enable_thinking=false and cannot run with --thinking"
+                    .into(),
+            );
+        }
+        if options.kv_format_explicit && options.kv_format != KvFormat::F32 {
+            return Err("Kreflux-Reward-9B currently requires --kv-cache f32".into());
+        }
+        let prefill_batch_size = options.effective_prefill_batch_size()?;
+        let source: Arc<dyn TensorSource> =
+            Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+        let source: &'static Arc<dyn TensorSource> = Box::leak(Box::new(source));
+        let pool = Arc::new(ComputePool::new(options.threads));
+        let model = crate::models::qwen35::Qwen35RewardModel::from_source(
+            source.as_ref(),
+            Arc::clone(&pool),
+            prefill_batch_size,
+        )?;
+        let context_length = model.context_length();
+        let resident_capacity =
+            context_length.min(crate::models::qwen35::reward::DEFAULT_MAX_TOKENS);
+        let session = Box::new(model).into_static_session(resident_capacity)?;
+        return Ok(RerankBackend {
+            runtime: RerankRuntime::Qwen35Reward(Qwen35RewardRuntime {
+                source,
+                pool,
+                session: Mutex::new(session),
+            }),
+            prefill_batch_size,
+            context_length,
+        });
+    }
     if is_jina_rerank_gguf(&options.model) {
         // jina-bert-v2 cross-encoder reranker. No qwen3 trunk: the forward
         // loop lives in `bert_family::compute_rerank_score`, which takes
-        // `&dyn TensorSource` directly. The tokenizer here is unused by
-        // the scoring path itself (compute_rerank_score builds tokens
-        // internally) but we still keep one so future endpoints
-        // (e.g. /v1/rerank echoes the input) can decode.
+        // `&dyn TensorSource` directly and builds tokens internally. Keep the
+        // tokenizer validation at startup for the existing backend contract.
         let source: Arc<dyn TensorSource> =
             Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
         let tokenizer = Arc::new(
@@ -2171,12 +2243,12 @@ fn build_rerank(options: &CliOptions) -> Result<RerankBackend, String> {
             .map(|v| v as usize)
             .unwrap_or(8192);
         return Ok(RerankBackend {
-            model: None,
-            tokenizer,
+            runtime: RerankRuntime::JinaBertV2 {
+                source,
+                _tokenizer: tokenizer,
+            },
             prefill_batch_size: 0,
             context_length,
-            jina_source: Some(source),
-            kind: RerankKind::JinaBertV2,
         });
     }
 
@@ -2198,12 +2270,12 @@ fn build_rerank(options: &CliOptions) -> Result<RerankBackend, String> {
     // on `Qwen3Session` is satisfied for the server lifetime.
     let model: &'static Qwen3Model = Box::leak(Box::new(model));
     Ok(RerankBackend {
-        model: Some(Arc::new(model)),
-        tokenizer,
+        runtime: RerankRuntime::Qwen3 {
+            model: Arc::new(model),
+            tokenizer,
+        },
         prefill_batch_size,
         context_length,
-        jina_source: None,
-        kind: RerankKind::Qwen3,
     })
 }
 

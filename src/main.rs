@@ -183,6 +183,7 @@ fn main() {
         println!("\nPaddleOCR-VL: --model <safetensors directory or GGUF> --image <path|-> [--prompt OCR:] [--max-tokens N] [--out result.txt --overwrite] [--compute cpu|auto|vulkan]. Use the official task prompt for tables, formulas, charts, seals or spotting.");
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
+        println!("\nKreflux-Reward-9B (the Rerank mode summary above describes the legacy Jina/Qwen3 normalization): --model <Kreflux-Reward-9B-*.gguf> --rerank --rerank-query <PROMPT> --rerank-doc <RESPONSE> [--rerank-doc ...] [--rerank-max-tokens N] [--compute cpu|auto|vulkan] | text-only scalar reward scoring; relevance_score is the raw reward logit; --rerank-instruction, --thinking, --mmproj, --embedding, JEV and non-F32 KV are rejected; see docs/usage/kreflux-reward-9b.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f16|f32] [--edgeinstant-voice <voice.gguf> --out answer.wav]. Add --tts to read the prompt. Use --duplex with --mmproj and --edgeinstant-voice for JSONL voice sessions.");
@@ -1038,6 +1039,20 @@ fn main() {
         .metadata("general.architecture")
         .and_then(MetaValue::to_string_val)
         .unwrap_or_default();
+    let is_kreflux_reward = arch == "qwen35"
+        && rust_model_inference::models::qwen35::validate_reward_contract(source.as_ref()).is_ok();
+    if options.jev && is_kreflux_reward {
+        app::run_or_exit(Err(
+            "Kreflux-Reward-9B has a scalar reward head and no LM head; JEV is unsupported".into(),
+        ));
+        return;
+    }
+    if options.embedding && is_kreflux_reward {
+        app::run_or_exit(Err(
+            "Kreflux-Reward-9B is a scalar reward model; --embedding is unsupported".into(),
+        ));
+        return;
+    }
     if arch == "qwen4exp" {
         if options.kv_format_explicit && options.kv_format != app::KvFormat::F32 {
             app::run_or_exit(Err("Qwen4 supports only --kv-cache f32".into()));
@@ -1278,6 +1293,28 @@ fn main() {
     }
 
     if options.rerank {
+        if is_kreflux_reward {
+            if options
+                .mmproj
+                .as_deref()
+                .is_some_and(|path| !path.as_os_str().is_empty())
+            {
+                eprintln!(
+                    "Inference error: Kreflux-Reward-9B is text-only and does not accept --mmproj"
+                );
+                std::process::exit(1);
+            }
+            if options.thinking == Some(true) {
+                eprintln!(
+                    "Inference error: Kreflux-Reward-9B fixes enable_thinking=false and cannot run with --thinking"
+                );
+                std::process::exit(1);
+            }
+            if options.kv_format_explicit && options.kv_format != app::KvFormat::F32 {
+                eprintln!("Inference error: Kreflux-Reward-9B currently requires --kv-cache f32");
+                std::process::exit(1);
+            }
+        }
         // Load documents from --rerank-doc (repeatable) and/or
         // --rerank-documents <file>. The CLI validator in
         // `validate_cli_options` already required at least one source;
@@ -1298,11 +1335,11 @@ fn main() {
                 }
             }
         }
-        // Soft per-doc word-based truncation (qwen3 path); the jina
-        // path already runs per-doc and the limit is enforced by
-        // context_length inside compute_rerank_score.
+        // Qwen3/Jina keep the legacy soft word cap. Kreflux-Reward-9B uses
+        // its model-card contract instead: tokenize the full rendered chat
+        // and left-truncate to `--rerank-max-tokens` (default 4096).
         let max_words = options.rerank_max_tokens.unwrap_or(512);
-        let docs: Vec<String> = if max_words == 0 {
+        let docs: Vec<String> = if is_kreflux_reward || max_words == 0 {
             docs
         } else {
             docs.into_iter()
@@ -1333,6 +1370,8 @@ fn main() {
             &docs,
             n_threads,
             options.rerank_instruction.as_deref(),
+            options.rerank_max_tokens,
+            prefill_batch_size,
         ) {
             Ok(scores) => scores,
             Err(error) => {
@@ -1341,7 +1380,9 @@ fn main() {
             }
         };
         // jina-bert-v2 returns raw CLS logits, qwen3 returns softmaxed
-        // yes_probabilities. Normalize to `[0, 1]` for a unified column.
+        // yes_probabilities, and qwen35 reward returns its raw scalar logit.
+        // Only Jina is normalized here; reward scores are intentionally
+        // relative within a prompt and are not calibrated probabilities.
         let scores: Vec<f32> = if arch == "jina-bert-v2" {
             scores
                 .iter()
