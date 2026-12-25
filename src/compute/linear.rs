@@ -715,7 +715,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 let data = runtime.read_output(region, count)?;
                 // The device's numbers go straight into the caller's buffer:
                 // a staging buffer would only add a copy of them.
-                output[..].copy_from_slice(data);
+                crate::vulkan::ops::copy_f32_into(output, data);
             }
             if profile {
                 read_ns += t_read.elapsed().as_nanos() as u64;

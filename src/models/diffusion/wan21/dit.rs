@@ -39,14 +39,14 @@ const ATTENTION_TILE_TOKENS: usize =
 ///
 /// The device runs the packed projections faster in bigger batches: the
 /// bench measures a Q4_K projection of the Wan's shapes at 1.0 tera MACs
-/// per second with a hundred and twenty-eight rows per call and 1.6 with
-/// a thousand and twenty-eight, and the round trips per call shrink with
-/// it.
+/// per second with a hundred and twenty-eight rows per call, 1.5 with a
+/// thousand and twenty-eight and 1.8 with four thousand, and the round
+/// trips per call shrink with it.
 ///
 /// The packed kernels give the same numbers for any batch size (the bench
 /// compares them bit for bit), so this changes the time and not the
 /// video.
-const PACKED_PROJECTION_ROWS: usize = 1024;
+const PACKED_PROJECTION_ROWS: usize = 4096;
 
 /// The token rows the F32 projection call carries.
 ///

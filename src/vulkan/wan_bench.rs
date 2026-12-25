@@ -184,7 +184,7 @@ fn wan_projection_shapes() {
         ("ffn_dn", 8960, DIM, 1),
     ] {
         let weights: Vec<Vec<u8>> = (0..count).map(|_| synthetic_q4_k(n_in, n_out)).collect();
-        for rows in [128usize, 2048] {
+        for rows in [128usize, 1024, 2048, 4096] {
             let mut runtime =
                 BatchedLinearRuntime::with_output_slots(context, rows, n_in, n_out, 16, 3).unwrap();
             runtime.enable_tiled_weight_only(rows);
@@ -194,32 +194,37 @@ fn wan_projection_shapes() {
                 .map(|weight| (weight.as_slice(), spec, n_in, n_out))
                 .collect();
             let mut outputs: Vec<Vec<f32>> = (0..count).map(|_| vec![0.0; rows * n_out]).collect();
-            runtime
-                .matmul_rows_group(
-                    &specs,
-                    &input,
-                    rows,
-                    &mut outputs
-                        .iter_mut()
-                        .map(Vec::as_mut_slice)
-                        .collect::<Vec<_>>(),
-                    None,
-                )
-                .unwrap();
-            let started = Instant::now();
-            runtime
-                .matmul_rows_group(
-                    &specs,
-                    &input,
-                    rows,
-                    &mut outputs
-                        .iter_mut()
-                        .map(Vec::as_mut_slice)
-                        .collect::<Vec<_>>(),
-                    None,
-                )
-                .unwrap();
-            let seconds = started.elapsed().as_secs_f64();
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                runtime
+                    .matmul_rows_group(
+                        &specs,
+                        &input,
+                        rows,
+                        &mut outputs
+                            .iter_mut()
+                            .map(Vec::as_mut_slice)
+                            .collect::<Vec<_>>(),
+                        None,
+                    )
+                    .unwrap();
+                let started = Instant::now();
+                runtime
+                    .matmul_rows_group(
+                        &specs,
+                        &input,
+                        rows,
+                        &mut outputs
+                            .iter_mut()
+                            .map(Vec::as_mut_slice)
+                            .collect::<Vec<_>>(),
+                        None,
+                    )
+                    .unwrap();
+                samples.push(started.elapsed().as_secs_f64());
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let seconds = samples[samples.len() / 2];
             let macs = count as f64 * rows as f64 * n_in as f64 * n_out as f64;
             println!(
                 "{label} rows {rows:6}: {seconds:7.4} s  ({:.3} T MAC/s)",

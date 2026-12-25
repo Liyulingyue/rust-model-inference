@@ -521,6 +521,58 @@ fn silu_exp_mode(approximate: bool) -> u32 {
     }
 }
 
+/// The number of host threads a copy between the arena and the host uses.
+///
+/// The arena is host-visible memory on a unified device, so every value
+/// the device produces is copied by the host, and the copy is a plain
+/// memory move: one thread moves about four gigabytes a second and
+/// sixteen move about twenty. A copy smaller than a mebibyte is left to
+/// one thread, because starting the threads costs more than the copy.
+const COPY_THREADS: usize = 16;
+
+/// The bytes a copy gives to each thread.
+const COPY_CHUNK: usize = 1 << 20;
+
+/// Copy bytes with the host's threads.
+///
+/// The bytes land in the same places they would with one thread: the
+/// threads only split the work.
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    let len = src.len();
+    if len != dst.len() {
+        return;
+    }
+    let threads = COPY_THREADS.min(len / COPY_CHUNK);
+    if threads <= 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let chunk = len.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (target, source) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
+            scope.spawn(move || target.copy_from_slice(source));
+        }
+    });
+}
+
+/// Copy floats from the host into the arena with the host's threads.
+///
+/// The values land in the same places they would with one thread: the
+/// threads only split the work.
+pub(crate) fn copy_f32_into(dst: &mut [f32], src: &[f32]) {
+    if dst.len() != src.len() {
+        return;
+    }
+    // SAFETY: the two slices have the same length, so their byte views
+    // have the same length too, and both are alive for the call.
+    unsafe {
+        copy_bytes(
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4),
+            std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len() * 4),
+        );
+    }
+}
+
 pub(crate) fn tiled_matmul_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -3335,7 +3387,8 @@ impl BatchedLinearRuntime {
         commands.submit_and_wait()?;
         for (slot, output) in outputs.iter_mut().enumerate() {
             let count = output.len();
-            output.copy_from_slice(self.ops.read_f32(self.layout.output_slot(slot)?, count)?);
+            let source = self.ops.read_f32(self.layout.output_slot(slot)?, count)?;
+            copy_f32_into(output, source);
         }
         Ok(())
     }
@@ -3674,7 +3727,7 @@ impl Conv3dRuntime {
         // The host reads the output out of the mapping right after the wait.
         commands.host_reads_arena();
         commands.submit_and_wait()?;
-        output.copy_from_slice(self.ops.read_f32(or, output.len())?);
+        copy_f32_into(output, self.ops.read_f32(or, output.len())?);
         Ok(())
     }
 }
@@ -6595,11 +6648,11 @@ impl<'a> Qwen3Ops<'a> {
             return Ok(());
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                self.arena.mapped.add(region.offset),
-                data.len(),
-            );
+            // The bytes land in the same place; the threads only split
+            // the work.
+            let destination =
+                std::slice::from_raw_parts_mut(self.arena.mapped.add(region.offset), data.len());
+            copy_bytes(destination, data);
             self.context
                 .flush_mapped(self.arena, region.offset as u64, data.len() as u64)?;
         }

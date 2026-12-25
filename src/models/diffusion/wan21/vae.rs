@@ -935,13 +935,14 @@ mod tests {
             shape: [1, 2, 3, 1, 1],
         };
         let mut history = History::default();
+        let mut scratch: Vec<f32> = Vec::new();
         let mut got = Vec::new();
         for (a, b) in [(1., 10.), (2., 20.), (3., 30.)] {
             let x = Video {
                 data: vec![a, b],
                 shape: [2, 1, 1, 1],
             };
-            got.extend(conv.run(&x, Some(&mut history), &pool).unwrap().data);
+            got.extend(conv.run(&x, Some(&mut history), &pool, &mut scratch).unwrap().data);
         }
         assert_eq!(got, [63., 178., 334.]);
     }
@@ -955,15 +956,20 @@ mod tests {
             shape: [2, 1, 3, 1, 1],
         };
         let mut history = History::default();
+        let mut scratch: Vec<f32> = Vec::new();
         let input = |frames: &[f32]| Video {
             data: frames.to_vec(),
             shape: [1, frames.len(), 1, 1],
         };
-        let first = temporal_upsample(input(&[7.]), &conv, true, &mut history, &pool).unwrap();
+        let first =
+            temporal_upsample(input(&[7.]), &conv, true, &mut history, &pool, &mut scratch).unwrap();
         assert_eq!(first.data, [7.]);
-        let next = temporal_upsample(input(&[3., 5.]), &conv, false, &mut history, &pool).unwrap();
+        let next =
+            temporal_upsample(input(&[3., 5.]), &conv, false, &mut history, &pool, &mut scratch)
+                .unwrap();
         assert_eq!(next.data, [3., 6., 8., 10.]);
-        let last = temporal_upsample(input(&[4.]), &conv, false, &mut history, &pool).unwrap();
+        let last =
+            temporal_upsample(input(&[4.]), &conv, false, &mut history, &pool, &mut scratch).unwrap();
         assert_eq!(last.data, [12., 8.]);
     }
 }
