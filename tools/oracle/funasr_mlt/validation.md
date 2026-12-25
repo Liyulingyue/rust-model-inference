@@ -95,6 +95,28 @@ columns. After the fix the encoder output matches the upstream within
 about 1% relative (the residual is the F16 activation rounding the
 strict path applies), and all 72 rows above match token for token.
 
+### Shared operator impact
+
+`dot_f16_f16_strict_avx2` is shared, so the change reaches every caller
+of `forward_f16_strict`: the FunASR encoder CPU path
+(`src/models/funasr/encoder.rs`) and the `LinearExecutor` F16 modes
+(`src/compute/linear.rs`). Both the bundled MLT model and the base
+Fun-ASR-Nano model ship F16 encoder weights, so both were affected.
+Same host, same audio (`zh.wav`, 16 kHz mono), only the kernel change
+between the two columns:
+
+| Model | Before the fix | After the fix | Upstream reference |
+| --- | --- | --- | --- |
+| Fun-ASR-MLT-Nano-2512 (Q8_0) | `开放时间：早上九点至下午五点。` | `開放時間早上九點至下午五點。` | `開放時間早上九點至下午五點。` |
+| Fun-ASR-Nano base (F16 encoder) | `/sil` | `开放时间早上九点至下午五点。` | `开饭时间早上九点至下午五点。` |
+
+The base model is a Chinese-only checkpoint, so it is compared against
+its own upstream checkpoint rather than the MLT one; it now produces a
+sensible transcript instead of the `/sil` garbage the halved encoder
+produced on x86. The remaining difference from the upstream base
+transcript is one word, which the F16 activation rounding of the strict
+path explains.
+
 ## Scope and coverage
 
 CPU inference reuses the existing encoder, frontend, Qwen3 trunk and
