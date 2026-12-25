@@ -12,6 +12,30 @@ const STD: [f32; 16] = [
     1.6382, 1.1253, 2.8251, 1.9160,
 ];
 
+/// Temporary: where the decoder's time goes.
+pub(crate) static VAE_PROFILE: [std::sync::atomic::AtomicU64; 16] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub(crate) fn profile_add(slot: usize, seconds: f64) {
+    VAE_PROFILE[slot].fetch_add((seconds * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct Video {
     data: Vec<f32>,
     shape: [usize; 4],
@@ -55,30 +79,59 @@ impl Conv {
         x: &Video,
         history: Option<&mut History>,
         pool: &ComputePool,
+        scratch: &mut Vec<f32>,
     ) -> Result<Video, String> {
         let [c, t, h, w] = x.shape;
         let [_, _, kt, kh, kw] = self.shape;
         let plane = h * w;
-        let padded;
+        let join_start = std::time::Instant::now();
         let (data, depth) = if let Some(history) = history {
             let prior = kt - 1;
             let depth = t + prior;
             history.frames.resize(c * prior * plane, 0.);
-            let mut joined = Vec::with_capacity(c * depth * plane);
-            for (saved, cur) in history
+            // The joined tensor is the biggest the decoder builds, and it is
+            // built once per frame: a buffer that is asked for again gives
+            // its pages back to the system, and the next one faults them in
+            // again. The decoder's scratch keeps one buffer for the whole
+            // decode.
+            let needed = c * depth * plane;
+            if scratch.len() < needed {
+                scratch.resize(needed, 0.);
+            }
+            let joined = &mut scratch[..needed];
+            for (channel, (saved, cur)) in history
                 .frames
                 .chunks_exact_mut(prior * plane)
                 .zip(x.data.chunks_exact(t * plane))
+                .enumerate()
             {
-                joined.extend_from_slice(saved);
-                joined.extend_from_slice(cur);
-                saved.copy_from_slice(&joined[joined.len() - prior * plane..]);
+                let base = channel * depth * plane;
+                joined[base..base + prior * plane].copy_from_slice(saved);
+                joined[base + prior * plane..base + depth * plane].copy_from_slice(cur);
+                // The history becomes the last frames of the joined tensor.
+                saved.copy_from_slice(
+                    &joined[base + depth * plane - prior * plane..base + depth * plane],
+                );
             }
-            padded = joined;
-            (&padded[..], depth)
+            (&joined[..], depth)
         } else {
             (&x.data[..], t)
         };
+        let join_time = join_start.elapsed().as_secs_f64();
+        if std::env::var_os("RMI_WAN_STEP_TIME").is_some() {
+            eprintln!(
+                "[CONV-SHAPE] in_c={} out_c={} kt={} kh={} kw={} depth={} h={} w={} join={:.3}s",
+                c,
+                self.shape[0],
+                kt,
+                kh,
+                kw,
+                depth,
+                h,
+                w,
+                join_time,
+            );
+        }
         let (data, shape) = conv3d_with_options(
             pool,
             data,
@@ -364,19 +417,41 @@ impl Residual {
         mut x: Video,
         cache: &mut [History; 2],
         pool: &ComputePool,
+        scratch: &mut Vec<f32>,
     ) -> Result<Video, String> {
         // The normalization writes a new tensor, so the input stays whole:
         // the shortcut's input and the residual's addend are the input
         // itself, and neither needs a copy of it.
+        let profile = std::env::var_os("RMI_WAN_STEP_TIME").is_some();
+        let mut now = std::time::Instant::now();
         let normalized = normalize_copy(pool, &x, &self.norm1, true);
         let skip = match &self.shortcut {
-            Some(conv) => conv.run(&x, None, pool)?.data,
+            Some(conv) => conv.run(&x, None, pool, scratch)?.data,
             None => std::mem::take(&mut x.data),
         };
-        let mut x = self.conv1.run(&normalized, Some(&mut cache[0]), pool)?;
+        if profile {
+            profile_add(0, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
+        let mut x = self.conv1.run(&normalized, Some(&mut cache[0]), pool, scratch)?;
+        if profile {
+            profile_add(2, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
         normalize(pool, &mut x, &self.norm2, true);
-        let mut x = self.conv2.run(&x, Some(&mut cache[1]), pool)?;
+        if profile {
+            profile_add(3, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
+        let mut x = self.conv2.run(&x, Some(&mut cache[1]), pool, scratch)?;
+        if profile {
+            profile_add(4, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
         add_residual(pool, &mut x.data, &skip);
+        if profile {
+            profile_add(5, now.elapsed().as_secs_f64());
+        }
         Ok(x)
     }
 }
@@ -387,15 +462,26 @@ struct Attention {
     proj: Conv,
 }
 impl Attention {
-    fn run(&self, mut x: Video, pool: &ComputePool) -> Result<Video, String> {
+    fn run(
+        &self,
+        mut x: Video,
+        pool: &ComputePool,
+        scratch: &mut Vec<f32>,
+    ) -> Result<Video, String> {
         // The middle block runs before temporal expansion.
         let [c, t, h, w] = x.shape;
         debug_assert_eq!(t, 1);
         // The normalization writes a new tensor, so the input stays whole:
         // the residual's addend is the input itself, and it needs no copy.
+        let profile = std::env::var_os("RMI_WAN_STEP_TIME").is_some();
+        let mut now = std::time::Instant::now();
         let mut normalized = normalize_copy(pool, &x, &self.norm, false);
         let residual = std::mem::take(&mut x.data);
-        let projected = self.qkv.run(&normalized, None, pool)?;
+        let projected = self.qkv.run(&normalized, None, pool, scratch)?;
+        if profile {
+            profile_add(9, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
         let n = h * w;
         let rows: Vec<Vec<f32>> = projected
             .data
@@ -406,6 +492,10 @@ impl Attention {
                     .collect()
             })
             .collect();
+        if profile {
+            profile_add(10, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
         let attended = attention_online(
             &rows[0],
             &rows[1],
@@ -425,7 +515,14 @@ impl Attention {
         for (idx, v) in normalized.data.iter_mut().enumerate() {
             *v = attended[(idx % n) * c + idx / n];
         }
-        let mut x = self.proj.run(&normalized, None, pool)?;
+        if profile {
+            profile_add(11, now.elapsed().as_secs_f64());
+            now = std::time::Instant::now();
+        }
+        let mut x = self.proj.run(&normalized, None, pool, scratch)?;
+        if profile {
+            profile_add(13, now.elapsed().as_secs_f64());
+        }
         add_residual(pool, &mut x.data, &residual);
         Ok(x)
     }
@@ -480,6 +577,7 @@ fn temporal_upsample(
     first: bool,
     history: &mut History,
     pool: &ComputePool,
+    scratch: &mut Vec<f32>,
 ) -> Result<Video, String> {
     // The first latent bypasses the time convolution entirely, including its cache.
     if first {
@@ -487,7 +585,7 @@ fn temporal_upsample(
     }
     let [c, t, h, w] = x.shape;
     let plane = h * w;
-    let doubled = conv.run(&x, Some(history), pool)?;
+    let doubled = conv.run(&x, Some(history), pool, scratch)?;
     // The output holds every plane of the doubled tensor twice, in the
     // order the decoder reads them: the channel, then the frame, then the
     // half of the pair.
@@ -557,7 +655,12 @@ fn spatial_upsample_copy(pool: &ComputePool, src: &[f32], dst: &mut [f32], rows:
     });
 }
 
-fn spatial_upsample(pool: &ComputePool, x: Video, conv: &Conv) -> Result<Video, String> {
+fn spatial_upsample(
+    pool: &ComputePool,
+    x: Video,
+    conv: &Conv,
+    scratch: &mut Vec<f32>,
+) -> Result<Video, String> {
     let [c, t, h, w] = x.shape;
     let rows = c * t * h;
     let mut data = vec![0f32; rows * 4 * w];
@@ -569,6 +672,7 @@ fn spatial_upsample(pool: &ComputePool, x: Video, conv: &Conv) -> Result<Video, 
         },
         None,
         pool,
+        scratch,
     )
 }
 
@@ -677,7 +781,20 @@ impl Decoder {
         let mut mid_cache: [[History; 2]; 2] = Default::default();
         let mut block_cache: [[[History; 2]; 3]; 4] = Default::default();
         let mut time_cache: [History; 2] = Default::default();
+        // One buffer for the joined tensor of every convolution of the
+        // decode: the decoder builds it once per frame, and a fresh one
+        // gives its pages back to the system every time.
+        let mut scratch: Vec<f32> = Vec::new();
         let plane = h * w;
+        let profile = std::env::var_os("RMI_WAN_STEP_TIME").is_some();
+        let mut buckets = [0f64; 9];
+        let mut now = std::time::Instant::now();
+        let mut mark = |slot: usize, buckets: &mut [f64; 9]| {
+            if profile {
+                buckets[slot] += now.elapsed().as_secs_f64();
+                now = std::time::Instant::now();
+            }
+        };
         for f in 0..t {
             let mut data = Vec::with_capacity(c * plane);
             for ch in 0..c {
@@ -696,24 +813,41 @@ impl Decoder {
                 },
                 None,
                 pool,
+                &mut scratch,
             )?;
-            let x = self.input.run(&x, Some(&mut input_cache), pool)?;
-            let x = self.middle[0].run(x, &mut mid_cache[0], pool)?;
-            let x = self.attn.run(x, pool)?;
-            let mut x = self.middle[1].run(x, &mut mid_cache[1], pool)?;
+            mark(0, &mut buckets);
+            let x = self.input.run(&x, Some(&mut input_cache), pool, &mut scratch)?;
+            mark(1, &mut buckets);
+            let x = self.middle[0].run(x, &mut mid_cache[0], pool, &mut scratch)?;
+            mark(2, &mut buckets);
+            let x = self.attn.run(x, pool, &mut scratch)?;
+            mark(3, &mut buckets);
+            let mut x = self.middle[1].run(x, &mut mid_cache[1], pool, &mut scratch)?;
+            mark(4, &mut buckets);
             for (stage_idx, stage) in self.stages.iter().enumerate() {
                 for (block, history) in stage.blocks.iter().zip(&mut block_cache[stage_idx]) {
-                    x = block.run(x, history, pool)?;
+                    x = block.run(x, history, pool, &mut scratch)?;
                 }
+                mark(5, &mut buckets);
                 if let Some(conv) = &stage.time {
-                    x = temporal_upsample(x, conv, f == 0, &mut time_cache[stage_idx], pool)?;
+                    x = temporal_upsample(
+                        x,
+                        conv,
+                        f == 0,
+                        &mut time_cache[stage_idx],
+                        pool,
+                        &mut scratch,
+                    )?;
                 }
+                mark(6, &mut buckets);
                 if let Some(conv) = &stage.space {
-                    x = spatial_upsample(pool, x, conv)?;
+                    x = spatial_upsample(pool, x, conv, &mut scratch)?;
                 }
+                mark(7, &mut buckets);
             }
             normalize(pool, &mut x, &self.norm, true);
-            let rgb = self.head.run(&x, Some(&mut head_cache), pool)?;
+            let rgb = self.head.run(&x, Some(&mut head_cache), pool, &mut scratch)?;
+            mark(8, &mut buckets);
             let pos = if f == 0 { 0 } else { 1 + 4 * (f - 1) };
             let pixels = plane * 64;
             for (ch, src) in rgb.data.chunks_exact(rgb.shape[1] * pixels).enumerate() {
@@ -722,6 +856,34 @@ impl Decoder {
                     *dst = value.clamp(-1., 1.);
                 }
             }
+        }
+        if profile {
+            eprintln!(
+                "[WAN-VAE-PROFILE] post={:.2}s input={:.2}s middle0={:.2}s attn={:.2}s \
+                 middle1={:.2}s blocks={:.2}s time_up={:.2}s space_up={:.2}s",
+                buckets[0],
+                buckets[1],
+                buckets[2],
+                buckets[3],
+                buckets[4],
+                buckets[5],
+                buckets[6],
+                buckets[7],
+            );
+            let inner: Vec<f64> = VAE_PROFILE
+                .iter()
+                .map(|value| value.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9)
+                .collect();
+            eprintln!(
+                "[WAN-VAE-PROFILE] skip={:.2}s norm1={:.2}s conv1={:.2}s norm2={:.2}s \
+                 conv2={:.2}s add={:.2}s",
+                inner[0], inner[1], inner[2], inner[3], inner[4], inner[5],
+            );
+            eprintln!(
+                "[WAN-VAE-PROFILE] attn_qkv={:.2}s attn_shuffle={:.2}s attn_run={:.2}s \
+                 attn_proj={:.2}s",
+                inner[9], inner[10], inner[11], inner[13],
+            );
         }
         Ok(output)
     }
