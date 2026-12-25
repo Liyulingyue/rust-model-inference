@@ -570,7 +570,8 @@ unsafe fn dot_f16_f16_strict_avx2(weight: &[u8], input: &[u16]) -> f32 {
     for lane in sums {
         let hi = _mm256_extractf128_pd::<1>(lane);
         let lo = _mm256_castpd256_pd128(lane);
-        sum += _mm_cvtsd_f64(_mm_add_sd(lo, hi));
+        let both = _mm_add_pd(lo, hi);
+        sum += _mm_cvtsd_f64(both) + _mm_cvtsd_f64(_mm_unpackhi_pd(both, both));
     }
     while i < input.len() {
         let bits = u16::from_le_bytes([weight[i * 2], weight[i * 2 + 1]]);
@@ -624,6 +625,38 @@ mod tests {
             bytes.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn strict_f16_forward_matches_scalar_reference() {
+        for n_in in [16usize, 24, 560] {
+            let n_out = 3usize;
+            let mut weights = Vec::with_capacity(n_out * n_in);
+            for index in 0..n_out * n_in {
+                weights.push(f16::from_f32(((index * 37) % 89) as f32 / 16.0 - 2.0));
+            }
+            let bytes = f16_bytes(&weights);
+            let input: Vec<f32> = (0..n_in)
+                .map(|index| ((index * 53) % 71) as f32 / 23.0 - 1.5)
+                .collect();
+            let kernel = F16Kernel::new(&bytes);
+            let mut output = vec![0.0f32; n_out];
+            assert!(kernel.forward_f16_strict(&input, &mut output, n_in, n_out));
+            for row in 0..n_out {
+                let mut sum = 0.0f64;
+                for col in 0..n_in {
+                    let weight = weights[row * n_in + col].to_f32();
+                    let activation = f16::from_f32(input[col]).to_f32();
+                    sum += f64::from(weight * activation);
+                }
+                let expected = sum as f32;
+                assert!(
+                    (output[row] - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "n_in={n_in} row={row}: {} != {expected}",
+                    output[row]
+                );
+            }
+        }
     }
 
     #[test]
