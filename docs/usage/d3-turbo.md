@@ -27,7 +27,9 @@ Only compatible language-model matrices use the selected format; vision,
 normalization, convolution auxiliaries and the readout remain F32. K formats
 accept `--workers 8` for bounded parallel conversion. Existing outputs and
 partial files are never overwritten. A supplied ModelScope manifest is verified
-before its source revision is embedded in the GGUF.
+before its source revision (when the manifest records `revision` or `built_utc`)
+is embedded in the GGUF; both the `files` list and `files_sha256`/`files_bytes`
+tables are supported, and a manifest without either is rejected.
 
 Save a request such as:
 

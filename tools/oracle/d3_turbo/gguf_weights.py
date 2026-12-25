@@ -5,6 +5,10 @@ a second full F32 model; no Rust converter or decoder is used by this reference.
 """
 import contextlib
 import functools
+from pathlib import Path
+import platform
+import subprocess
+import sys
 
 import numpy as np
 import torch
@@ -19,8 +23,8 @@ class Weights:
         self.reader = GGUFReader(str(path))
         self.tensors = {t.name: t for t in self.reader.tensors}
         field = self.reader.get_field("general.architecture")
-        if field is None or field.contents() != "d3_turbo":
-            raise ValueError("expected standalone d3_turbo GGUF")
+        if field is None or field.contents() not in ("d3_turbo", "d3_nano"):
+            raise ValueError("expected standalone d3_turbo or d3_nano GGUF")
 
     def value(self, name, indices=None):
         tensor = self.tensors[name]
@@ -32,7 +36,52 @@ class Weights:
         return torch.from_numpy(np.array(values.reshape(shape), dtype=np.float32, copy=True))
 
 
-def activation_roundtrip(value, kind):
+def _x86_has_avx2_fma():
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return False
+    try:
+        if sys.platform.startswith("linux"):
+            flags = Path("/proc/cpuinfo").read_text().lower()
+            return "avx2" in flags and "fma" in flags
+        if sys.platform == "darwin":
+            features = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.features", "machdep.cpu.leaf7_features"],
+                capture_output=True, text=True, check=False,
+            ).stdout.lower()
+            return "avx2" in features and "fma" in features
+    except OSError:
+        pass
+    return False
+
+
+def default_q8_contract():
+    """Which Q8 activation formula the host's production kernel uses.
+
+    x86_64 with AVX2+FMA computes `id = 127/amax`, while the scalar and
+    aarch64 NEON kernels compute `id = 1/(amax/127)`. The two differ by one
+    ULP on rare rounding boundaries; an explicit contract keeps the reference
+    aligned with the kernel under test instead of reporting a single code
+    flip as a projection error. Hosts where the feature probe is unavailable
+    fall back to the scalar contract; pass `--activation-contract` to
+    override.
+    """
+    return "division" if _x86_has_avx2_fma() else "reciprocal"
+
+
+def _q8_inverse(maximum, contract):
+    if contract is None:
+        contract = default_q8_contract()
+    scale = torch.div(maximum, torch.full_like(maximum, 127.))
+    if contract == "reciprocal":
+        inverse = torch.where(scale > 0, torch.div(torch.ones_like(scale), scale), 0.)
+    elif contract == "division":
+        inverse = torch.where(maximum > 0, torch.div(torch.full_like(maximum, 127.), maximum), 0.)
+    else:
+        raise ValueError(f"unknown Q8 activation contract: {contract}")
+    return inverse, scale.half().float()
+
+
+def activation_roundtrip(value, kind, q8_contract=None):
     """The CPU block activation contract; float reductions remain PyTorch's own."""
     if kind == 1:
         # PreparedRows uses the shared F16 kernel's F16 activation contract.
@@ -41,9 +90,7 @@ def activation_roundtrip(value, kind):
     blocks = value.float().reshape(*value.shape[:-1], -1, width)
     maximum = blocks.abs().amax(-1, keepdim=True)
     if width == 32:
-        # Scalar / Tensor uses reciprocal multiplication, which changes Q8 rounding boundaries.
-        inverse = torch.where(maximum > 0, torch.div(torch.full_like(maximum, 127.), maximum), 0.)
-        scale = torch.div(maximum, torch.full_like(maximum, 127.)).half().float()
+        inverse, scale = _q8_inverse(maximum, q8_contract)
     else:
         signed = blocks.gather(-1, blocks.abs().argmax(-1, keepdim=True))
         inverse = torch.where(maximum > 0, torch.div(torch.full_like(signed, -127.), signed), 0.)
@@ -51,12 +98,12 @@ def activation_roundtrip(value, kind):
     return (torch.round(blocks * inverse).clamp(-127, 127) * scale).reshape(value.shape)
 
 
-def q4_1_min_correction(value, tensor):
+def q4_1_min_correction(value, tensor, q8_contract=None):
     """Q8_1 stores a separately F16-rounded block sum for the Q4_1 minimum."""
     blocks = value.float().reshape(*value.shape[:-1], -1, 32)
     maximum = blocks.abs().amax(-1)
-    inverse = torch.where(maximum > 0, torch.div(torch.full_like(maximum, 127.), maximum), 0.)
-    integers = torch.round(blocks * inverse.unsqueeze(-1)).clamp(-127, 127).sum(-1)
+    inverse, _ = _q8_inverse(maximum.unsqueeze(-1), q8_contract)
+    integers = torch.round(blocks * inverse).clamp(-127, 127).sum(-1)
     scale = torch.div(maximum, torch.full_like(maximum, 127.))
     difference = (integers * scale).half().float() - integers * scale.half().float()
     packed = tensor.data.reshape(-1, value.shape[-1] // 32, 20)
@@ -65,7 +112,7 @@ def q4_1_min_correction(value, tensor):
 
 
 @contextlib.contextmanager
-def stream_gguf(model, weights, activation_quantization=False):
+def stream_gguf(model, weights, activation_quantization=False, q8_contract=None):
     saved = []
 
     def wrap(module, prefix):
@@ -97,9 +144,9 @@ def stream_gguf(model, weights, activation_quantization=False):
 
         @functools.wraps(original)
         def forward(value):
-            output = original(activation_roundtrip(value, kind))
+            output = original(activation_roundtrip(value, kind, q8_contract))
             if kind == 3:
-                output = output + q4_1_min_correction(value, weights.tensors[name])
+                output = output + q4_1_min_correction(value, weights.tensors[name], q8_contract)
             return output
 
         module.forward = forward

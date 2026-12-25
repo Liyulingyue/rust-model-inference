@@ -11,15 +11,16 @@ use std::{path::Path, sync::Arc};
 
 pub enum Engine {
     Thx02(super::thx02::Engine),
+    D3Nano(super::d3_nano::Engine),
     D3Turbo(super::d3_turbo::Engine),
 }
 
 pub fn is_arch(arch: &str) -> bool {
-    matches!(arch, "thx02" | "d3_turbo")
+    matches!(arch, "thx02" | super::d3_nano::ARCH | super::d3_turbo::ARCH)
 }
 
 pub fn is_model_directory(path: &Path) -> bool {
-    super::d3_turbo::matches_model(path)
+    super::d3_nano::matches_model(path) || super::d3_turbo::matches_model(path)
 }
 
 pub fn validate_request(
@@ -27,7 +28,15 @@ pub fn validate_request(
     source: Option<&dyn TensorSource>,
     request: &Value,
 ) -> Result<(), String> {
-    if super::d3_turbo::matches_model(path)
+    if super::d3_nano::matches_model(path)
+        || source.is_some_and(|s| {
+            s.metadata("general.architecture")
+                .and_then(MetaValue::to_string_val)
+                == Some(super::d3_nano::ARCH)
+        })
+    {
+        super::d3_nano::validate_request(request)
+    } else if super::d3_turbo::matches_model(path)
         || source.is_some_and(|s| {
             s.metadata("general.architecture")
                 .and_then(MetaValue::to_string_val)
@@ -48,6 +57,14 @@ impl Engine {
         context: usize,
         compute: ComputePolicy,
     ) -> Result<Self, String> {
+        if super::d3_nano::matches_model(path) {
+            if thinker_path.is_some() {
+                return Err("d3.1-nano has no thinker component".into());
+            }
+            return Ok(Self::D3Nano(super::d3_nano::Engine::load(
+                path, threads, compute, context,
+            )?));
+        }
         if super::d3_turbo::matches_model(path) {
             if thinker_path.is_some() {
                 return Err("d3-turbo has no thinker component".into());
@@ -100,6 +117,9 @@ impl Engine {
             Some(super::thx02::ARCH) => Ok(Self::Thx02(super::thx02::Engine::new(
                 source, thinker, pool, context, compute,
             )?)),
+            Some(super::d3_nano::ARCH) if thinker.is_none() => Ok(Self::D3Nano(
+                super::d3_nano::Engine::load(path, threads, compute, context)?,
+            )),
             Some(super::d3_turbo::ARCH) if thinker.is_none() => Ok(Self::D3Turbo(
                 super::d3_turbo::Engine::load(path, threads, compute, context)?,
             )),
@@ -109,18 +129,21 @@ impl Engine {
     pub fn validate_request(&self, request: &Value) -> Result<(), String> {
         match self {
             Self::Thx02(_) => super::thx02::validate_request(request),
+            Self::D3Nano(_) => super::d3_nano::validate_request(request),
             Self::D3Turbo(_) => super::d3_turbo::validate_request(request),
         }
     }
     pub fn decide(&self, request: &Value) -> Result<Value, String> {
         match self {
             Self::Thx02(engine) => engine.decide(request),
+            Self::D3Nano(engine) => engine.decide(request),
             Self::D3Turbo(engine) => engine.decide(request),
         }
     }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Thx02(_) => "THX-02",
+            Self::D3Nano(_) => super::d3_nano::MODEL_NAME,
             Self::D3Turbo(_) => "vllm-sr/d3-turbo",
         }
     }
@@ -133,9 +156,14 @@ pub fn system_one(
     threads: usize,
     compute: ComputePolicy,
 ) -> Result<Value, String> {
-    let native = adapter.is_none() && (super::d3_turbo::matches_model(path) || path.is_file());
+    let native = adapter.is_none()
+        && (super::d3_nano::matches_model(path)
+            || super::d3_turbo::matches_model(path)
+            || path.is_file());
     if native {
-        if super::d3_turbo::matches_model(path) {
+        if super::d3_nano::matches_model(path) {
+            super::d3_nano::validate_request(request)?;
+        } else if super::d3_turbo::matches_model(path) {
             super::d3_turbo::validate_request(request)?;
         }
         Engine::from_path(path, None, threads, usize::MAX, compute)?.decide(request)

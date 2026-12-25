@@ -1,6 +1,8 @@
 import tempfile
 import unittest
 import json
+import errno
+import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,6 +93,10 @@ class MatrixFormats(unittest.TestCase):
                     convert(root, output, "bf16")
             self.assertEqual(partial.read_bytes(), b"keep other partial")
             self.assertFalse(output.exists())
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps({"schema": "informational"}))
+            with self.assertRaisesRegex(ValueError, "files_sha256"):
+                convert(root, root / "informational-manifest.gguf", "bf16")
+            (root / "MODEL_MANIFEST.json").unlink()
             save(root / "readout.safetensors", [("weight", list(head.shape), head, "BF16")])
             with self.assertRaisesRegex(ValueError, "readout must use F32"):
                 convert(root, root / "bad-readout.gguf", "bf16")
@@ -99,6 +105,100 @@ class MatrixFormats(unittest.TestCase):
         for value in [np.inf, np.nan, 1e10]:
             with self.assertRaises(ValueError):
                 encode_matrix(np.full((1, 32), value, np.float32), "f16")
+
+    def test_publish_falls_back_when_the_volume_has_no_hard_links(self):
+        def save(path, tensors):
+            header, data = {}, bytearray()
+            for name, shape, values, dtype in tensors:
+                payload = values.astype("<f4").tobytes()
+                start = len(data)
+                data.extend(payload)
+                header[name] = dict(dtype=dtype, shape=shape, data_offsets=[start, len(data)])
+            encoded = json.dumps(header).encode()
+            path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in CONFIG_FILES:
+                (root / name).write_text("{}")
+            (root / "config.json").write_text(
+                json.dumps({"model_type": "qwen3_5", "text_config": {"hidden_size": 32}})
+            )
+            (root / "decision_config.json").write_text(
+                json.dumps({"format_id": "d3-code-readout-v1", "attention_mode": "prefix_bidir"})
+            )
+            matrix = np.zeros((1, 32), dtype=np.float32)
+            save(root / "model.safetensors", [("language_model.x.weight", [1, 32], matrix, "F32")])
+            save(
+                root / "readout.safetensors",
+                [("weight", [255, 32], np.zeros((255, 32), dtype=np.float32), "F32")],
+            )
+            output = root / "portable.gguf"
+            with patch.object(
+                Path,
+                "hardlink_to",
+                side_effect=OSError(errno.EOPNOTSUPP, "no hard links"),
+            ):
+                convert(root, output, "f32")
+                self.assertTrue(output.is_file())
+                with self.assertRaises(FileExistsError):
+                    convert(root, output, "f32")
+            self.assertFalse(output.with_suffix(".gguf.partial").exists())
+
+    def test_legacy_manifest_files_array_is_still_verified(self):
+        def save(path, tensors):
+            header, data = {}, bytearray()
+            for name, shape, values, dtype in tensors:
+                payload = values.astype("<f4").tobytes()
+                start = len(data)
+                data.extend(payload)
+                header[name] = dict(dtype=dtype, shape=shape, data_offsets=[start, len(data)])
+            encoded = json.dumps(header).encode()
+            path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in CONFIG_FILES:
+                (root / name).write_text("{}")
+            (root / "config.json").write_text(
+                json.dumps({"model_type": "qwen3_5", "text_config": {"hidden_size": 64}})
+            )
+            (root / "decision_config.json").write_text(
+                json.dumps({"format_id": "d3-code-readout-v1", "attention_mode": "prefix_bidir"})
+            )
+            matrix = np.zeros((1, 64), dtype=np.float32)
+            save(root / "model.safetensors", [("language_model.x.weight", [1, 64], matrix, "F32")])
+            head = np.zeros((255, 64), dtype=np.float32)
+            save(root / "readout.safetensors", [("weight", list(head.shape), head, "F32")])
+            names = [*CONFIG_FILES, "model.safetensors", "readout.safetensors"]
+            manifest = {
+                "revision": "legacy-revision",
+                "files": [
+                    {
+                        "Path": name,
+                        "Size": (root / name).stat().st_size,
+                        "Sha256": hashlib.sha256((root / name).read_bytes()).hexdigest(),
+                    }
+                    for name in names
+                ],
+            }
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps(manifest))
+            output = root / "legacy.gguf"
+            convert(root, output, "f32")
+            metadata, _ = read_gguf_directory(output)
+            self.assertEqual(metadata["d3_turbo.source_revision"], "legacy-revision")
+
+            (root / "video_preprocessor_config.json").write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "MODEL_MANIFEST.json"):
+                convert(root, root / "tampered.gguf", "f32")
+            (root / "video_preprocessor_config.json").write_text("{}")
+
+            manifest["files"] = [
+                entry for entry in manifest["files"] if entry["Path"] != "model.safetensors"
+            ]
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "absent from MODEL_MANIFEST.json"):
+                convert(root, root / "missing.gguf", "f32")
 
 
 if __name__ == "__main__":

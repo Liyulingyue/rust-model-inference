@@ -1,0 +1,52 @@
+{
+  "status": "reference-only; not an acceptance gate",
+  "host": "Apple M4 (arm64), 16 GiB, macOS 27.2.1",
+  "build": "release-fast; vulkan,parity-trace; Rust 1.100.1; MoltenVK 1.4.2",
+  "python": "Torch 2.16.0, Transformers 5.17.0, external gguf dequantizer",
+  "threads": 8,
+  "request": "tools/oracle/d3_nano/text.json",
+  "request_sha256": "5bfe745aa468277c36eb4ad53de66fe1ca58077a9797c1592433e1ba8707f5ca",
+  "request_tokens": 210,
+  "method": "wall clock including process start and model load; two runs per Rust path, one official run",
+  "measurements": {
+    "raw_cpu": {
+      "model": "models/d3.1-nano",
+      "command": "rust-model-inference --model models/d3.1-nano --system-one-request tools/oracle/d3_nano/text.json --compute cpu --threads 8",
+      "seconds": [15.36, 9.40]
+    },
+    "raw_auto": {
+      "model": "models/d3.1-nano",
+      "command": "rust-model-inference --model models/d3.1-nano --system-one-request tools/oracle/d3_nano/text.json --compute auto --threads 8",
+      "seconds": [4.92, 4.79],
+      "actual_backend": "mixed"
+    },
+    "raw_vulkan": {
+      "model": "models/d3.1-nano",
+      "command": "rust-model-inference --model models/d3.1-nano --system-one-request tools/oracle/d3_nano/text.json --compute vulkan --threads 8",
+      "seconds": [4.96, 4.90],
+      "actual_backend": "mixed"
+    },
+    "q8_0_cpu": {
+      "model": "d3.1-nano-q8_0.gguf",
+      "command": "rust-model-inference --model d3.1-nano-q8_0.gguf --system-one-request tools/oracle/d3_nano/text.json --compute cpu --threads 8",
+      "seconds": [4.74, 2.96]
+    },
+    "official_bf16_cpu": {
+      "command": "official runtime, BF16 CPU",
+      "seconds": [152.69]
+    },
+    "f32_oracle_streamed": {
+      "command": "tools/oracle/d3_nano/trace.py --model models/d3.1-nano --request tools/oracle/d3_nano/text.json --threads 8",
+      "inference_seconds": 6.4
+    }
+  },
+  "one_json_cli_seconds": {
+    "request": "tools/oracle/d3_nano/one.json",
+    "request_sha256": "4aab3d0c977698c0899449432989d20c1ffa6132d3e0567b46770dac672b5068",
+    "request_tokens": 117,
+    "raw": {"cpu": 2.54, "auto": 2.05, "vulkan": 2.07},
+    "q8_0": {"cpu": 3.08, "auto": 3.06, "vulkan": 3.08},
+    "q4_k": {"cpu": 2.60, "auto": 27.17, "vulkan": 27.31}
+  },
+  "gap_attribution": "Only eligible matrix projections run on Vulkan; delta scan, norms, softmax and small projections stay on CPU. K-quant device runs are dominated by per-projection weight upload/conversion. Timings are single-host samples and are not a controlled benchmark or an acceptance gate."
+}

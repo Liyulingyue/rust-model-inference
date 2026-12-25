@@ -62,6 +62,7 @@ bitnet_embedding_270m_e2e_embed
 bitnet_embedding_270m_q4_k_m
 body_limit_context
 cli_http_agreement
+d3_nano_cli
 d3_turbo_cli
 decision_cli
 dory_q5_k_m

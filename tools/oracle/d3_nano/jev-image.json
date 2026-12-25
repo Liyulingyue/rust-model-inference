@@ -1,0 +1,11 @@
+{
+  "context": "The customer says the blender arrived cracked and attached the receipt.",
+  "questions": [
+    {
+      "text": "Does the receipt list the blender?",
+      "options": ["Yes", "No"]
+    }
+  ],
+  "positive": "A",
+  "image_url": "models/d3.1-nano/assets/example-receipt.png"
+}
