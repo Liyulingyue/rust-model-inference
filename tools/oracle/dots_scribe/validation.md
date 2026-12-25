@@ -147,31 +147,69 @@ host.  Measured over the 104-token window:
 | --- | --- | --- |
 | the convolution stack | 0.49 s | 0.49 s (the host) |
 | the Transformer and the projector | **3.86 s** | **0.31 s** (12x) |
-| the audio embeddings' relative L2 against the host's | -- | **9.4e-7** (the largest absolute difference is 1.1e-7) |
+| the audio embeddings' relative L2 against the host's | -- | **7.8e-7** (the largest absolute difference is 7.8e-8) |
 | the answer | -- | **byte identical** |
 
-The device reduces in a different order -- the matmul kernels reduce across
-lanes, the attention's softmax is online, the LayerNorm's reduction is a
-tree -- so the two sides are not bit for bit equal.  They are equal to
-within the rounding: the relative L2 of the embeddings is 9.4e-7 and the
-answer is byte identical.  The gate is in
-`src/models/qwen3/asr/device_tests.rs` (relative L2 <= 1e-5), and it runs
-against this checkpoint with `RMI_QWEN3A_MMPROJ` set.
+Three of the tower's operators are **transcriptions of the host's
+arithmetic**:
 
-Three shaders are new for this path (`shaders/glsl/`): `layer_norm.comp`
-(a row-wise LayerNorm with the population variance), `add_bias.comp` (the
-bias of a projection, which the projection kernels do not carry) and the
-repository's `bias_gelu.comp` (the upstream's `erf` GELU, reused).
+| operator | the device's | what it reproduces |
+| --- | --- | --- |
+| LayerNorm | `layer_norm_exact.comp` | the f64 accumulation, the CPU's group order and `1.0 / sqrt(variance + eps)` instead of the fast shader's f32 tree and `inversesqrt` (which agree with the host to about 1e-6) |
+| GELU | `bias_gelu_exact.comp` | the host's `gelu_erf_exact` -- a 23-term Chebyshev polynomial for `erf` in f64 (whose f32 rounding is the correctly rounded value) |
+| attention | `attention_exact.comp` (+ `exp_exact.glsl`) | the host's **materialized** attention: the score dot, the softmax and the value dot, all in the one reduction order every architecture computes |
+
+The transcriptions need `shaderFloat64`.  A device without it keeps the fast
+shaders, which the float weights still pass the gate with; the **Q8_0** tower
+stays on the host there, because the int8 bytes are the attention's softmax to
+decide and the online softmax is enough to flip one.
+
+For the GELU and for the attention's exponential the **host** moved first:
+libc's `erff` and libc's `expf` are both **platform dependent** (on this
+Windows host the UCRT and the Linux glibc differ by 1 to 4 ULP on 60% of
+the `erf` inputs), so a transcription of either would have needed one
+shader per platform.  The host now uses `gelu_erf_exact` and `exp_exact`,
+both computed in f64 and rounded once, and the shaders transcribe those.
+The two sides are therefore bit for bit equal on **every** platform, and the
+host is no longer platform dependent either.
+
+The host's own numbers moved with those changes, so the transcripts were
+re-measured: three recordings (synthesized with the repository's PiVo TTS)
+transcribe **byte identically** before and after, on this checkpoint and on
+the 0.6B Q8_0 one.
+
+The two sides are still not bit for bit equal on this checkpoint, but the
+difference is now the **weights'** own reduction order: an F16/BF16 product
+is not exact in f32, so the order of the accumulation shows.  The relative
+L2 of the embeddings is 7.8e-7 and the answer is byte identical.  The gate
+is in `src/models/qwen3/asr/device_tests.rs` (relative L2 <= 1e-5), and it
+runs against this checkpoint with `RMI_QWEN3A_MMPROJ` set.
+
+Six shaders are new for this path (`shaders/glsl/`): `layer_norm_exact.comp`
+(the host's LayerNorm, transcribed), `layer_norm.comp` (the fast LayerNorm
+for devices without `shaderFloat64`), `add_bias.comp` (the bias of a
+projection, which the projection kernels do not carry), `bias_gelu_exact.comp`
+(the host's GELU, transcribed), `attention_exact.comp` with `exp_exact.glsl`
+(the host's attention, transcribed), and the repository's `bias_gelu.comp`
+(the upstream's `erf` GELU, reused).
 
 The weights go to the device **as they are**: the GGUF stores a projection
 row-major `[n_out][n_in]`, and that is the layout the shared matmul kernels
 read, so the host does not repack 600 MB.
 
-**The 0.6B member of the family stays on the host**: its mmproj is Q8_0,
-and the device's Q8_0 projection does not reproduce the host's Q8_0
-contract for this shape -- the two sides' embeddings are 4% apart.  The
-device path is therefore open to the **float** formats (F16/BF16) only;
-see TODO-146.
+**The 0.6B member of the family now runs its audio tower on the device
+too**: its mmproj is Q8_0.  The Q8_0 activation quantization is chaotically
+sensitive -- an int8 byte carries 8 bits, so a value that moves by one ULP
+can cross a rounding boundary and flip its byte; one flipped byte moves its
+row by about 2e-4 and the next layer amplifies it.  Before the three
+transcriptions above, that was enough to move the tower's embeddings by
+**3.7%** -- a different model's -- even though the transcript came out the
+same.  With them, the two sides quantize their activations to the **same
+int8 bytes**, and from there everything is exact: the products of int8 bytes
+and their sums are exact in f32, so the device's tiled reduction cannot
+show.  The measured relative L2 of the two sides' embeddings is **0** --
+bit for bit -- over both the 13-token and the 104-token windows, and the
+transcripts are byte identical on the CPU and on the device alike.
 
 ### The text tower
 

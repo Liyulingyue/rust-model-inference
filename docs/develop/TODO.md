@@ -6854,15 +6854,19 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
    重复就罚它」的 logits 处理器。仓库的采样路径需要一个新的钩子。
 3. **Q4_K_M 的质量验证**——上游只发布 BF16；转换器的 `--quant q8_0` 已就位
    （未跑），Q4_K_M 还没接。配方照 ACE-Music 那条（见 TODO-140 第 3 条）。
+   **Q8_0 这一档现在值得先跑**：音频塔的 Q8_0 设备契约已经补齐
+   （TODO-146），mmproj 减半之后 1.7B 那族的设备路径才装得下它的 KV 缓存
+   （arena 的上限见 TODO-145）。
 4. **长录音**——上游的上下文是 81 920 token（音频、时间标记、提示词与输出
    共享），默认输出预算 22 000 token；仓库的 CLI 默认 `--max-tokens` 远小于
    那个数，长会议需要显式给。
 5. **设备路径**——**文本塔**在设备上（仓库既有的 `qwen3vl` 设备会话；
    它的 F32 注意力按 CPU 的顺序归约，所以 logits 与 CPU 逐位一致，答案
-   与 CPU 逐字相同）；**音频塔**仍然只在 CPU 上（这一族没有它的设备
-   路径，CLI 会打 `backend=partial mode=audio`）。但设备的常驻解码器把
-   整个 KV 缓存放在一个 arena 里，arena 随**容量**增长 ⇒ **输出预算在
-   设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token）——见 TODO-145。
+   与 CPU 逐字相同）；**音频塔的 Transformer 与 projector 也走设备**了
+   （卷积栈留在 CPU 上；音频嵌入与 CPU 相对 L2 7.8e-7，答案逐字相同——
+   详见 TODO-146）。但设备的常驻解码器把整个 KV 缓存放在一个 arena 里，
+   arena 随**容量**增长 ⇒ **输出预算在设备上是硬上限**（RTX 3060 Ti 上
+   ≈ 17 600 token）——见 TODO-145。
 
 **关联**：`src/models/dots_scribe/`（协议层）、
 `src/ops/generation_runtime.rs`（采样路径）、
@@ -6973,51 +6977,104 @@ token 数与该动的旋钮 `--max-tokens`），`--compute auto` 则退回 CPU�
 `docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、
 TODO-142（dots.scribe 的解码约束）。
 
-### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约
+### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约（已修：三份逐字转写）
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-25 的 dots.scribe-mini 适配收尾时
-量出来的；音频塔的**浮点权重**（F16/BF16）已经有设备路径，见
-`docs/develop/DOTS_SCRIBE.md`）
+**状态**：✅ 已修（2026-12-25）。三份逐字转写补齐，Q8_0 的音频塔在设备上与主机
+**逐位相同**，门开了。
 
-**现象**：音频塔的设备路径（`src/models/qwen3/asr/device.rs`）已经跑通，
-但它只对**浮点权重**开放。0.6B 那族的 mmproj 是 **Q8_0**，设备与主机的
-音频嵌入差 **4%**（相对 L2 0.0527）——每一行都差 4~6%，不是逐层累积的
-漂移，而是第一层就已经不同。
+**结论先写**：Q8_0 的音频塔**不能**只靠"把误差压小"上设备。Q8_0 的激活量化是
+**混沌敏感**的：激活的 int8 只有 8 位有效位，一个值只要动一个 ULP，就可能跨过
+取整边界、把自己的字节改掉 1。**改掉一个字节，它那一行的 896 个输出就全都动
+约 2e-4**，而下一层的量化再把它放大一轮。
 
-| 权重 | 设备与主机的音频嵌入（相对 L2） |
-| --- | --- |
-| BF16（dots.scribe-mini 的 mmproj） | **9.4e-7** ✓ |
-| Q8_0（0.6B 那族的 mmproj） | **5.3e-2** ✗ |
+修完之后（实测，RTX 3060 Ti，104 个 token 的窗口）：
 
-**已经查到的**：BF16 那一侧说明**管线的结构是对的**（同样的算子、同样的
-布局、同样的顺序），所以差在 **Q8_0 专属**的那一步——激活的 Q8_0 量化
-与/或设备的 Q8_0 matmul（`token_rows > 1` 时走的是 tiled 的那条路）。
+| 权重 | 设备与主机的音频嵌入（相对 L2） | 转写文本 |
+| --- | --- | --- |
+| **Q8_0**（0.6B 那族的 mmproj） | **0**（逐位相同）✓ | 逐字相同 ✓ |
+| BF16（dots.scribe-mini 的 mmproj） | **7.8e-7** ✓ | 逐字相同 ✓ |
 
-两边各自的契约是清楚的：
+⇒ **Q8_0 的门开了**：0.6B 那族的音频塔现在也走设备（`has_device_contract` 保留
+Q8_0），转写文本与改动前**逐字相同**（三段录音实测）。
 
-* 主机（`src/models/qwen3/asr/mel_encoder.rs`）：`quantize_q8_0_into` 把
-  激活量化成 int8 + **F16 收窄**的 scale，再用 `forward_prepared` 做
-  int32 点积；
-* 设备（`src/vulkan/ops.rs`）：`quantize_q8_0.comp` 量化（模式由主机的
-  归约方式决定），`q8_matmul_tiled_dp4a.comp` 做 int32 点积。
+**根因（逐层量出来的）**。把两边的中间量逐层导出来对（每层的残差流、q/k/v、
+attention 输出、投影、FFN 的 up/down），第一处分叉的位置和原因就出来了——**三处**
+分叉，每一处都要一份**逐字转写主机算法**的设备算子：
 
-还没查清的是这两者为什么对不上——可能性有：量化的**舍入模式**
-（`round_away` 与 `round_even_stable`）、scale 的收窄、或者 tiled kernel
-的 **block scale** 应用位置。
+1. **LayerNorm**。主机的统计量是 **f64** 累加（`sum_f32` /
+   `sum_sq_centered_f32`）再舍入到 f32，逆标准差是 `1.0 / (var + eps).sqrt()`；
+   而 `layer_norm.comp` 用的是 **f32** 的 64 lane 树形归约加
+   `inversesqrt`（GLSL 允许它有 2 ULP 的误差）。两者差约 1e-6 相对误差——
+   对浮点权重无所谓，**对 Q8_0 致命**：它足以把一个字节翻过去。修法是仓库里
+   已有的老路数：写一个**逐字转写主机算法**的 `layer_norm_exact.comp`
+   （f64 累加 + 主机那个组序 `((s0+s2)+(s1+s3)) + ((s4+s6)+(s5+s7))` +
+   `1.0 / sqrt`，`precise` 挡住 FMA 缩合），需要 `shaderFloat64`，没有它的设备
+   退回原来那个快的。
+   **修完之后**：q/k/v 与输出投影在第 0–5 层**逐位相同** ✓，分叉点从第 5 层的
+   q 挪到了第 5 层的 down。
+2. **GELU**。主机的 `gelu_erf` 用的是 libc 的 `erff`，设备的
+   `bias_gelu.comp` 用的是 Abramowitz-Stegun 7.1.26 的近似（外加 `exp(-z²)`）。
+   两者差约 5e-7，**足以在第 5 层把 `down` 那个投影的字节翻掉**（实测：13 行里
+   翻了 1 行）。
+   修法与 LayerNorm 不同：**不是**去转写 libc 的 `erff`（它是**平台相关**的：
+   本机 Windows 的 UCRT 与 Linux 的 glibc 有 **60%** 的输入差 1–4 ULP，转写就得
+   一平台一份），而是**把主机那一侧也换成平台无关的**：`gelu_erf_exact` 用一个
+   23 项的 Chebyshev 多项式在 f64 里算 `erf`（双精度误差 < 1e-12，舍入到 f32
+   就是**正确舍入**的值），设备的 `bias_gelu_exact.comp` **逐字转写**它
+   （同样的 Clenshaw 递推、同样不缩合成 FMA）。两边因此在**任何平台**上都
+   逐位相同 ✓。
+   **顺带修掉了一个跨平台隐患**：旧的主机 `erff` 是平台相关的 ⇒ **Q8_0 音频塔
+   的嵌入在 Linux 与 Windows 之间本来就可能差几个百分点**（同样的 int8 字节
+   翻转机制）。现在主机自己也是平台无关的了。
+3. **attention**。设备走的是 online softmax（边扫边改最大值与归一化因子），主机
+   是物化后 softmax，两者是两套算法，差 2e-7~5e-7 相对误差——**足以翻 int8
+   字节**。修法是**把主机的注意力也变成平台无关、顺序无关的**，再逐字转写：
+   - **分数的点积**：主机的 `dot_f32` 的归约顺序是**跟着机器走的**（x86-64
+     AVX2 是八路 FMA 累加器 + `hsum_ps` 的树 `((L4+L0)+(L5+L1))+((L6+L2)+(L7+L3))`，
+     aarch64 NEON 是四个累加器，还有标量与 ggml 的 f64 两种）。新的
+     `dot_f32_reference_order`（`src/ops/dot.rs`）把那个 AVX2 的树**写出来**，
+     于是**每一种架构都算出同一串 bit**（在 x86-64 AVX2 上它与 `dot_f32`
+     **逐位相同**，有单测钉住）。
+   - **softmax**：主机的 `softmax_inplace` 是 **max → `(v-max).exp()` → f64
+     按 token 顺序累加 → `1/sum` → 逐个乘**。其中 `exp` 是 libc 的
+     `expf`——**同样是平台相关的**（`exp_accurate.glsl` / `glibc_expf.glsl`
+     都不是它）。照 `erf` 的老路数，把主机那一侧换成平台无关的
+     `exp_exact`（`src/ops/math/exp.rs`：f64 里的范围归约 + Taylor 多项式 +
+     一次舍入到 f32，就是**正确舍入**的值），设备的 `exp_exact.glsl`
+     **逐字转写**它。
+   - **值的点积**：主机的 `dot_f32(column, scores, tokens)` 是**跨 token 的
+     AVX2 树**（token 数可达 104，不是 head_dim 的倍数，尾巴要按主机的顺序
+     接在归约和之后）——仓库原有的 `attention_values_f32_kv.comp` 的
+     `reduction_mode == 1` 是**顺序和**，与它不同，所以另写了一份
+     `attention_exact.comp`（一个 workgroup 负责一个 (head, query token)，
+     分数行放在工作组内存里，softmax 的和按 token 顺序算，值再按同一个树跨
+     token 归约）。
 
-**要做什么**：
+**主机行为**：换掉 `erf` 与 `exp` 之后，主机的 Q8_0 塔本身也变了（那两处的
+最后一位可能不同），所以单独验过——**四段录音**（PiVo TTS 合成，改动前后各跑
+一次）转写文本**逐字相同** ✓；设备那一侧与主机**逐位相同** ✓；CPU 与设备的
+转写文本也**逐字相同** ✓。
 
-1. **先量**：把 0.6B 的 mmproj 在主机上量化一次，把量化后的 int8 与
-   scale 导出来，再让设备量化同一段激活 ⇒ 逐块比对 int8 与 scale ⇒
-   差在量化还是在点积。
-2. 若差在量化：对齐 `cpu_mode`（`quantize_q8_0.comp` 的模式选择）。
-3. 若差在点积：查 tiled kernel 的 block scale 与主机 `forward_prepared`
-   的乘法顺序。
-4. **门**：Q8_0 的相对 L2 ≤ 1e-5（与 BF16 同一个门），加上 0.6B 的转写
-   文本不变。
+**`shaderFloat64` 是前提**：三份转写都要它。没有它的设备上，浮点权重退回快的
+那一份（差约 1e-6，门过得去），而 **Q8_0 的塔留在主机上**——它的 int8 字节正是
+attention 的 softmax 决定的，online softmax 够翻一个字节，所以那条路没有
+契约（`has_device_contract` 把 `exact` 也算进去）。
+
+**剩下的那 7.8e-7**（浮点权重那边）是**权重本身**的归约顺序：F16/BF16 的乘积
+在 f32 里不精确，累加顺序看得出来。Q8_0 反而是精确的那一个——int8 乘 int8 的
+乘积与它们的和在 f32 里是精确的，所以设备的分块归约顺序看不出来。
 
 **关联**：`src/models/qwen3/asr/device.rs`（设备路径与它的格式门）、
 `src/models/qwen3/asr/mel_encoder.rs`（主机的 Q8_0 路径）、
+`src/ops/activation/gelu.rs`（平台无关的 `gelu_erf_exact`）、
+`src/ops/math/exp.rs`（平台无关的 `exp_exact`）、
+`src/ops/dot.rs`（`dot_f32_reference_order`）、
+`src/ops/audio/transformer.rs`（`full_attention_exact_into`）、
+`shaders/glsl/layer_norm_exact.comp`（主机 LayerNorm 的逐字转写）、
+`shaders/glsl/bias_gelu_exact.comp`（主机 GELU 的逐字转写）、
+`shaders/glsl/attention_exact.comp` + `shaders/glsl/exp_exact.glsl`
+（主机注意力的逐字转写）、
 `src/vulkan/ops.rs`（Q8_0 的量化与 matmul）、
-`shaders/glsl/quantize_q8_0.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
 `docs/develop/QWEN3_ASR.md`。
+
+

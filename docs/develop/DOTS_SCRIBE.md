@@ -208,28 +208,49 @@ stride-2 卷积的输入只有 128 条 mel，输出每个 token 一行 7 680 个
 | --- | --- | --- |
 | 卷积栈 | 0.49 s | 0.49 s（CPU） |
 | Transformer + projector | **3.86 s** | **0.31 s**（12×） |
-| 音频嵌入与对方的相对 L2 | — | **9.4e-7**（最大绝对偏差 1.1e-7） |
+| 音频嵌入与对方的相对 L2 | — | **7.8e-7**（最大绝对偏差 7.8e-8） |
 | 端到端的答案 | — | **逐字相同** |
 
-设备那侧的算术顺序与 CPU 不同（matmul 的归约分到 lane 上、注意力是
-online softmax、LayerNorm 是树形归约），所以两边**不逐位相同**，但差的是
-舍入的量级：音频嵌入相对 L2 **9.4e-7**，答案逐字相同。门在
+三处算子用的是**逐字转写主机算法**的那一份：
+
+| 算子 | 转写 | 差在哪 |
+| --- | --- | --- |
+| LayerNorm | `layer_norm_exact.comp` | 主机是 f64 累加再舍入到 f32、逆标准差是 `1.0 / (var + eps).sqrt()`，快的那一份用 f32 树形归约加 `inversesqrt`（差约 1e-6 相对误差） |
+| GELU | `bias_gelu_exact.comp` | 主机的 `gelu_erf_exact` 是 f64 的 23 项 Chebyshev 多项式（libc 的 `erff` **平台相关**：Windows 的 UCRT 与 Linux 的 glibc 有 60% 的输入差 1–4 ULP） |
+| attention | `attention_exact.comp` + `exp_exact.glsl` | 设备原本走 **online softmax**，主机是物化后 softmax（差 2e-7~5e-7）。现在分数的点积用 `dot_f32_reference_order`（**唯一**的归约顺序，每种架构同一串 bit），softmax 用平台无关的 `exp_exact`（f64 里算、一次舍入到 f32） |
+
+三份逐字转写都需要 `shaderFloat64`。**没有它的设备**：浮点权重退回快的那一份
+（差约 1e-6，门过得去，行为与改动前一样）；而 **Q8_0 的塔留在主机上**——它的
+int8 字节正是 attention 的 softmax 决定的，online softmax 与物化 softmax 那点
+差就够翻一个字节，所以那条路没有契约，设备会话建不起来。
+
+设备那侧剩下的算术顺序与 CPU 不同（**权重本身**的归约顺序：F16/BF16 的乘积
+在 f32 里不精确），所以两边**不逐位相同**，但差的是舍入的量级：音频嵌入相对
+L2 **7.8e-7**，答案逐字相同。门在
 `src/models/qwen3/asr/device_tests.rs`（相对 L2 ≤ 1e-5）。
 
-设备的算子有三个是这条路线**新写**的（`shaders/glsl/`）：
+设备的算子有五个是这条路线**新写**的（`shaders/glsl/`）：
 
 | shader | 做什么 |
 | --- | --- |
-| `layer_norm.comp` | 逐行的 LayerNorm（均值与**总体**方差，带 weight 与 bias） |
+| `layer_norm_exact.comp` | 逐行 LayerNorm，**逐字转写主机算法**（f64 累加、主机的组序、`1.0 / sqrt`）；需 `shaderFloat64` |
+| `layer_norm.comp` | 快的那个 LayerNorm（f32 树形归约 + `inversesqrt`），没有 f64 的设备用 |
 | `add_bias.comp` | 把一个 bias 加到区域的每一行（投影核不带 bias） |
 | `bias_gelu.comp` | 上游的 `erf` GELU（仓库里已有，这条路线复用） |
+| `bias_gelu_exact.comp` | 主机 GELU 的逐字转写（`gelu_erf_exact`，f64 的 Chebyshev 多项式） |
+| `attention_exact.comp` + `exp_exact.glsl` | 主机注意力的逐字转写（物化 softmax、唯一归约顺序、平台无关的 `exp`）；需 `shaderFloat64` |
 
 权重**原样**上设备：GGUF 的投影是行主序 `[n_out][n_in]`，而共享的 matmul
 kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转置）。
 
-**0.6B 那条路线仍然在 CPU 上跑音频塔**：它的 mmproj 是 **Q8_0**，而设备
-的 Q8_0 投影与主机的 Q8_0 契约对不上（两边的音频嵌入差 **4%**，见
-TODO-146）⇒ 这条路线只对**浮点权重**（F16/BF16）开放设备路径。
+**0.6B 那族（Q8_0 的 mmproj）现在也走设备了**。Q8_0 的激活量化是**混沌敏感**
+的——int8 只有 8 位有效位，一个值动一个 ULP 就可能跨过取整边界、换个字节；
+换个字节，那一行就动约 2e-4，下一层再放大一轮。在上面那三份转写补齐之前，
+第 5 层翻了一个字节，整座塔的嵌入就差 **3.7%**（转写文本仍然逐字相同，但嵌入
+已经不是同一个模型了）⇒ 那时 Q8_0 的塔只能留在 CPU 上。补齐之后，两边的激活
+量化出**同样的 int8 字节**，后面的事就都是精确的：int8 乘 int8 的乘积与它们
+的和在 f32 里是精确的，设备的分块归约顺序看不出来 ⇒ 两边的嵌入**逐位相同**
+（相对 L2 = **0**）。**转写文本也逐字相同**（CPU 与设备各跑一遍，逐字比对）。
 
 设备上有一个**容量上限**：常驻解码器把**整个 KV 缓存放在同一个 arena**
 里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的

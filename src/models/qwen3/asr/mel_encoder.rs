@@ -1,6 +1,6 @@
 use crate::ops::audio::transformer::{
-    apply_gelu_erf, checked_product, full_attention_into, layer_norm, layer_norm_rows,
-    reserved_f32, resize_f32, LayerNormWeights,
+    apply_gelu_erf, apply_gelu_erf_exact, checked_product, full_attention_exact_into, layer_norm,
+    layer_norm_rows, reserved_f32, resize_f32, LayerNormWeights,
 };
 #[cfg(test)]
 use crate::ops::audio::transformer::{attention_softmax, transpose_value_head};
@@ -342,6 +342,8 @@ impl Qwen3AudioModel {
             &self.post_ln,
             &self.projector_1,
             &self.projector_2,
+            // The exact LayerNorm needs `shaderFloat64`.
+            context.supports_shader_float64(),
         ) {
             Ok(device) => {
                 if let Ok(mut guard) = self.device.lock() {
@@ -480,7 +482,7 @@ impl Qwen3AudioModel {
                 &mut scratch.q8,
                 &mut scratch.scales,
             )?;
-            full_attention_into(
+            full_attention_exact_into(
                 &scratch.q,
                 &scratch.k,
                 &scratch.v,
@@ -1304,7 +1306,7 @@ fn full_attention(
 ) -> Result<Vec<f32>, String> {
     let mut scores = reserved_f32("attention scores", tokens)?;
     let mut output = Vec::new();
-    full_attention_into(
+    full_attention_exact_into(
         query,
         key,
         value,
@@ -1390,7 +1392,7 @@ fn audio_ffn(
         &mut scratch.q8,
         &mut scratch.scales,
     )?;
-    apply_gelu_erf(&mut scratch.ffn_up)?;
+    apply_gelu_erf_exact(&mut scratch.ffn_up)?;
     down.project(
         &scratch.ffn_up,
         rows,
@@ -1428,7 +1430,7 @@ fn audio_projector(
         &mut scratch.q8,
         &mut scratch.scales,
     )?;
-    apply_gelu_erf(&mut scratch.ffn_up)?;
+    apply_gelu_erf_exact(&mut scratch.ffn_up)?;
     second.project(
         &scratch.ffn_up,
         rows,

@@ -92,6 +92,81 @@ pub fn exp_inplace(values: &mut [f32]) {
     }
 }
 
+// The exact exponential's constants.  They are written out in full so that
+// the Rust and the GLSL sides parse them to the same doubles: the shader
+// (`shaders/glsl/exp_exact.glsl`) transcribes this function, and the audio
+// tower's Q8_0 activation quantization turns a one-ULP difference into a
+// flipped int8 byte (TODO-146).
+const EXP_EXACT_LOG2_E: f64 = 1.442_695_040_888_963_4;
+const EXP_EXACT_LN2_HI: f64 = 0.693_147_180_369_123_84;
+const EXP_EXACT_LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+const EXP_EXACT_COEFFS: [f64; 16] = [
+    1.000_000_000_000_000_00,
+    1.000_000_000_000_000_00,
+    5.000_000_000_000_000_00e-1,
+    1.666_666_666_666_666_57e-1,
+    4.166_666_666_666_666_44e-2,
+    8.333_333_333_333_333_22e-3,
+    1.388_888_888_888_888_94e-3,
+    1.984_126_984_126_984_13e-4,
+    2.480_158_730_158_730_16e-5,
+    2.755_731_922_398_589_25e-6,
+    2.755_731_922_398_588_83e-7,
+    2.505_210_838_544_172_02e-8,
+    2.087_675_698_786_810_02e-9,
+    1.605_904_383_682_161_33e-10,
+    1.147_074_559_772_972_45e-11,
+    7.647_163_731_819_816_41e-13,
+];
+
+/// `exp`, in the one form a device can reproduce bit for bit.
+///
+/// libc's `expf` is **platform dependent**: the glibc and the UCRT
+/// implementations differ by about one ULP on a few percent of the inputs,
+/// so a transcription of it would need one shader per platform -- the same
+/// trouble the audio tower's `erf` had (TODO-146).  This function computes
+/// the exponential in f64 instead -- a range reduction against a split
+/// `ln 2`, a Taylor polynomial, and one rounding to f32 -- so it is the
+/// correctly rounded value on every platform, and
+/// `shaders/glsl/exp_exact.glsl` transcribes it.
+///
+/// The result is zero once it falls below the f32 subnormal range: the
+/// device may flush a subnormal to zero and the host may not, and the
+/// audio tower's softmax must not depend on which.
+///
+/// Only the Qwen3-ASR audio tower's attention uses this; every other model
+/// keeps libc's `exp`.
+pub fn exp_exact(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > 88.722_839_355_468_75 {
+        return f32::INFINITY;
+    }
+    if x < -103.972_084_045_410_16 {
+        return 0.0;
+    }
+    // n = round(x * log2(e)), and r = x - n * ln2, so that exp(x) is
+    // 2**n * exp(r) with r inside [-ln2/2, ln2/2].
+    let scaled = EXP_EXACT_LOG2_E * f64::from(x);
+    let rounded = scaled.round_ties_even();
+    let n = rounded as i32;
+    let nf = f64::from(n);
+    let r = (f64::from(x) - nf * EXP_EXACT_LN2_HI) - nf * EXP_EXACT_LN2_LO;
+    // exp(r) = sum(r**k / k!), by Horner.
+    let mut polynomial = EXP_EXACT_COEFFS[15];
+    for index in (0..15).rev() {
+        polynomial = polynomial * r + EXP_EXACT_COEFFS[index];
+    }
+    // 2**n, built from the exponent field: n is inside [-150, 128] here.
+    let scale = f64::from_bits(((n + 1023) as u64) << 52);
+    let value = polynomial * scale;
+    if value < f64::from(f32::MIN_POSITIVE) {
+        return 0.0;
+    }
+    value as f32
+}
+
 /// `exp` of every value, by the target's fast path when it has one.
 ///
 /// Nothing outside this module calls this: softmax, tanh and SiLU call the
@@ -267,6 +342,76 @@ pub(crate) unsafe fn exp_approx_neon(
         vmulq_f32(s1, s1),
         vbslq_f32(c, vmulq_f32(vfmaq_f32(s2, s2, j), s1), vfmaq_f32(k, k, j)),
     )
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::{
+        exp_exact, EXP_EXACT_COEFFS, EXP_EXACT_LN2_HI, EXP_EXACT_LN2_LO, EXP_EXACT_LOG2_E,
+    };
+
+    /// The polynomial's coefficients are `1/k!`, and the shader writes the
+    /// same decimals: a literal that is one ULP off would make the device's
+    /// exponential differ from the host's, and the audio tower's Q8_0
+    /// activation quantization would turn that into a flipped int8 byte.
+    /// This pins the literals against the exact division.
+    #[test]
+    fn the_exact_exponentials_coefficients_are_the_factorials() {
+        let mut factorial = 1.0f64;
+        for (index, coefficient) in EXP_EXACT_COEFFS.iter().enumerate() {
+            if index > 0 {
+                factorial *= index as f64;
+            }
+            assert_eq!(
+                *coefficient,
+                1.0 / factorial,
+                "coefficient {index} is not 1/{index}!"
+            );
+        }
+    }
+
+    /// The range reduction's constants: `log2(e)`, and the split `ln 2`
+    /// whose two halves have to add up to `ln 2` -- that is what makes
+    /// `x - n * ln2` keep its precision.
+    #[test]
+    fn the_exact_exponentials_constants_are_the_range_reductions() {
+        assert_eq!(EXP_EXACT_LOG2_E, 1.0 / std::f64::consts::LN_2);
+        assert_eq!(EXP_EXACT_LN2_HI + EXP_EXACT_LN2_LO, std::f64::consts::LN_2);
+    }
+
+    /// The exponential is computed in f64 and rounded once, so it is the
+    /// correctly rounded f32 value: at most one ULP away from the true
+    /// exponential over the whole range that matters.
+    #[test]
+    fn exp_exact_is_the_correctly_rounded_value() {
+        for step in 0..20000 {
+            let x = -90.0 + step as f32 * (180.0 / 19999.0);
+            let got = exp_exact(x);
+            let expected = f64::from(x).exp() as f32;
+            if !expected.is_finite() {
+                assert_eq!(got, expected, "exp_exact({x})");
+                continue;
+            }
+            let ulp = (expected.abs() * f32::EPSILON).max(f32::MIN_POSITIVE);
+            assert!(
+                (got - expected).abs() <= ulp,
+                "exp_exact({x}) = {got}, the correctly rounded value is {expected}"
+            );
+        }
+    }
+
+    /// The two ends of the range are pinned: the overflow is `inf` and the
+    /// underflow is zero, and the subnormal range is zeroed on purpose (the
+    /// device may flush a subnormal and the host may not).
+    #[test]
+    fn exp_exact_saturates_at_both_ends() {
+        assert_eq!(exp_exact(0.0), 1.0);
+        assert_eq!(exp_exact(-0.0), 1.0);
+        assert!(exp_exact(100.0).is_infinite());
+        assert_eq!(exp_exact(-1000.0), 0.0);
+        assert_eq!(exp_exact(-90.0), 0.0);
+        assert!(exp_exact(f32::NAN).is_nan());
+    }
 }
 
 #[cfg(test)]
