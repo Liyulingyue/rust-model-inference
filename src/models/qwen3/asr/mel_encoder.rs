@@ -342,6 +342,8 @@ impl Qwen3AudioModel {
             &self.post_ln,
             &self.projector_1,
             &self.projector_2,
+            // The exact LayerNorm needs `shaderFloat64`.
+            context.supports_shader_float64(),
         ) {
             Ok(device) => {
                 if let Ok(mut guard) = self.device.lock() {

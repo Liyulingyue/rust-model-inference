@@ -6908,49 +6908,68 @@ TODO-142（dots.scribe 的解码约束）。
 
 ### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-25 的 dots.scribe-mini 适配收尾时
-量出来的；音频塔的**浮点权重**（F16/BF16）已经有设备路径，见
-`docs/develop/DOTS_SCRIBE.md`）
+**状态**：⚠️ 已知缺口，未排期。（2026-12-25 查清了根因；LayerNorm 那一半已经修掉，
+剩下的一半是 GELU 的 `erf`）
 
-**现象**：音频塔的设备路径（`src/models/qwen3/asr/device.rs`）已经跑通，
-但它只对**浮点权重**开放。0.6B 那族的 mmproj 是 **Q8_0**，设备与主机的
-音频嵌入差 **4%**（相对 L2 0.0527）——每一行都差 4~6%，不是逐层累积的
-漂移，而是第一层就已经不同。
+**结论先写**：Q8_0 的音频塔**不能**只靠"把误差压小"上设备。Q8_0 的激活量化是
+**混沌敏感**的：激活的 int8 只有 8 位有效位，一个值只要动一个 ULP，就可能跨过
+取整边界、把自己的字节改掉 1。**改掉一个字节，它那一行的 896 个输出就全都动
+约 2e-4**，而下一层的量化再把它放大一轮。实测：0.6B 那族的音频塔，第 5 层翻
+了一个字节，**整座塔的嵌入就差了 3.8%**（关掉 LayerNorm 的误差后；修之前是
+5.3%）。
 
-| 权重 | 设备与主机的音频嵌入（相对 L2） |
-| --- | --- |
-| BF16（dots.scribe-mini 的 mmproj） | **9.4e-7** ✓ |
-| Q8_0（0.6B 那族的 mmproj） | **5.3e-2** ✗ |
+| 权重 | 设备与主机的音频嵌入（相对 L2） | 转写文本 |
+| --- | --- | --- |
+| BF16（dots.scribe-mini 的 mmproj） | **8.7e-7** ✓ | 逐字相同 ✓ |
+| Q8_0（0.6B 那族的 mmproj） | **3.8e-2** ✗ | 逐字相同 ✓（三段录音实测） |
 
-**已经查到的**：BF16 那一侧说明**管线的结构是对的**（同样的算子、同样的
-布局、同样的顺序），所以差在 **Q8_0 专属**的那一步——激活的 Q8_0 量化
-与/或设备的 Q8_0 matmul（`token_rows > 1` 时走的是 tiled 的那条路）。
+⇒ **转写文本是稳的，嵌入不是。** 但这不够：仓库的规矩是设备路径不能静默地算出
+不同的值，而 3.8% 的嵌入差就是另一个模型了——只是这一次的贪心解码恰好挑了同样的
+token。**所以门还是关着的**：Q8_0 的音频塔留在主机上，行为与改动前完全一样。
 
-两边各自的契约是清楚的：
+**根因（逐层量出来的）**。把两边的中间量逐层导出来对（每层的残差流、q/k/v、
+attention 输出、投影、FFN 的 up/down），第一处分叉的位置和原因就出来了：
 
-* 主机（`src/models/qwen3/asr/mel_encoder.rs`）：`quantize_q8_0_into` 把
-  激活量化成 int8 + **F16 收窄**的 scale，再用 `forward_prepared` 做
-  int32 点积；
-* 设备（`src/vulkan/ops.rs`）：`quantize_q8_0.comp` 量化（模式由主机的
-  归约方式决定），`q8_matmul_tiled_dp4a.comp` 做 int32 点积。
-
-还没查清的是这两者为什么对不上——可能性有：量化的**舍入模式**
-（`round_away` 与 `round_even_stable`）、scale 的收窄、或者 tiled kernel
-的 **block scale** 应用位置。
+1. **LayerNorm**（已修）。主机的统计量是 **f64** 累加（`sum_f32` /
+   `sum_sq_centered_f32`）再舍入到 f32，逆标准差是 `1.0 / (var + eps).sqrt()`；
+   而 `layer_norm.comp` 用的是 **f32** 的 64  lane 树形归约加
+   `inversesqrt`（GLSL 允许它有 2 ULP 的误差）。两者差约 1e-6 相对误差——
+   对浮点权重无所谓（8.7e-7 的门过得去），**对 Q8_0 致命**：它足以把一个字节翻
+   过去。修法是仓库里已有的老路数：写一个**逐字转写主机算法**的
+   `layer_norm_exact.comp`（f64 累加 + 主机那个组序 `((s0+s2)+(s1+s3)) +
+   ((s4+s6)+(s5+s7))` + `1.0 / sqrt`，`precise` 挡住 FMA 缩合），需要
+   `shaderFloat64`，没有它的设备退回原来那个快的。
+   **修完之后**：q/k/v 与输出投影在第 0–5 层**逐位相同** ✓，分叉点从第 5 层的
+   q 挪到了第 5 层的 down。
+2. **GELU**（剩下的那半）。主机的 `gelu_erf` 用的是 libc 的 `erff`，设备的
+   `bias_gelu.comp` 用的是 Abramowitz-Stegun 7.1.26 的近似（外加 `exp(-z²)`）。
+   两者差约 5e-7，**足以在第 5 层把 `down` 那个投影的字节翻掉**（实测：13 行里
+   翻了 1 行）。
+3. **attention**（不翻字节）。设备走的是 online softmax，主机是物化后
+   softmax，两者差 2e-7~4e-7；实测**没有**翻到字节（输出投影逐位相同）✓，
+   但余量很小。
 
 **要做什么**：
 
-1. **先量**：把 0.6B 的 mmproj 在主机上量化一次，把量化后的 int8 与
-   scale 导出来，再让设备量化同一段激活 ⇒ 逐块比对 int8 与 scale ⇒
-   差在量化还是在点积。
-2. 若差在量化：对齐 `cpu_mode`（`quantize_q8_0.comp` 的模式选择）。
-3. 若差在点积：查 tiled kernel 的 block scale 与主机 `forward_prepared`
-   的乘法顺序。
-4. **门**：Q8_0 的相对 L2 ≤ 1e-5（与 BF16 同一个门），加上 0.6B 的转写
-   文本不变。
+1. **给 GELU 写一个 `erf` 的逐字转写**（像仓库已有的 `glibc_expf.glsl` 那样）。
+   难点：主机的 `erff` 是**平台相关**的（Linux 的 glibc 与 Windows 的 UCRT 差
+   1 ULP 左右），所以设备侧要么按平台各写一份，要么先把主机那一侧变成平台无关
+   的（而那会改掉 0.6B 既有路线的数字 ✗）。
+   **顺带一个发现**：主机的 `erff` 是平台相关的 ⇒ **Q8_0 音频塔的嵌入在
+   Linux 与 Windows 之间本来就可能差几个百分点**（同样的 int8 字节翻转机制）。
+   这件事该单独记一笔并查一下 0.6B 那条路线的跨平台复现。
+2. **GELU 之后**：attention 的 online softmax 还差 2e-7，虽然目前不翻字节，
+   但余量太小；要么也给设备写一个物化 softmax 的版本（与主机同序），要么把
+   误差门定成"不翻字节"并测足够多的样本。
+3. **门**：Q8_0 的相对 L2 ≤ 1e-5（与 BF16 同一个门）**加上** 0.6B 的转写文本
+   不变；两者都要，且要在**多段录音**上测（现在的三段只是抽样）。
 
 **关联**：`src/models/qwen3/asr/device.rs`（设备路径与它的格式门）、
 `src/models/qwen3/asr/mel_encoder.rs`（主机的 Q8_0 路径）、
+`shaders/glsl/layer_norm_exact.comp`（主机 LayerNorm 的逐字转写）、
+`shaders/glsl/bias_gelu.comp`（设备的 GELU 近似）、
+`shaders/glsl/glibc_expf.glsl`（`erf` 逐字转写的先例）、
 `src/vulkan/ops.rs`（Q8_0 的量化与 matmul）、
-`shaders/glsl/quantize_q8_0.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
 `docs/develop/QWEN3_ASR.md`。
+
+

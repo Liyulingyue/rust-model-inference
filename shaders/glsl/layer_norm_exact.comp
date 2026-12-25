@@ -1,0 +1,218 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// Layer normalization over one row, with the **host's** arithmetic.
+//
+// The mean and the variance come from an f64 accumulation, the division by
+// the width is done in f64, and the single rounding to f32 happens where
+// the host rounds. The inverse is `1.0 / sqrt(variance + eps)`, not
+// `inversesqrt`: the host's `1.0 / (variance + epsilon).sqrt()` is two
+// correctly rounded operations, and `inversesqrt` is allowed two ULP of its
+// own.
+//
+// Why the transcription matters: the Q8_0 activation quantization is
+// **chaotically sensitive**. The activation's int8 bytes carry 8 bits, so a
+// value that moves by one ULP can land on the other side of a rounding
+// boundary and change its byte by one. One flipped byte changes every
+// output of its row by about 2e-4, and the next layer's quantization
+// amplifies that again: in the Qwen3-ASR audio tower one flipped byte in
+// layer 5 moved the tower's embeddings by 5%.
+//
+// The reduction's group order is the CPU's shared reference order -- groups
+// of eight, the tree `((s0+s2)+(s1+s3)) + ((s4+s6)+(s5+s7))`, the tail
+// accumulated separately and added last -- because that is the order the
+// host's AVX2 kernel, its NEON kernel and its scalar fallback all produce
+// (`sum_sq_f32_reference_order` in `src/ops/dot.rs`).
+//
+// The transcription needs `shaderFloat64`, the same rule as the softmax's
+// glibc expf parity: devices without it reject the recording and the caller
+// falls back to the host instead of quietly computing different values.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint weight_word;
+    uint bias_word;
+    uint width;
+    float eps;
+} pc;
+
+const uint MAX_GROUPS = 512u;
+
+shared double group_sums[MAX_GROUPS];
+shared float mean_value;
+shared float inverse_std;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * pc.width;
+    uint groups = pc.width / 8u;
+
+    // ---- the mean ---------------------------------------------------------
+    // The host: `sum_f32(input)` in f64, then `(sum / n) as f32`.
+    if (groups <= MAX_GROUPS) {
+        for (uint g = lane; g < groups; g += 64u) {
+            uint i = g * 8u;
+            precise double s0 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 0u]));
+            precise double s1 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 1u]));
+            precise double s2 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 2u]));
+            precise double s3 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 3u]));
+            precise double s4 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 4u]));
+            precise double s5 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 5u]));
+            precise double s6 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 6u]));
+            precise double s7 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 7u]));
+            precise double lo = (s0 + s2) + (s1 + s3);
+            precise double hi = (s4 + s6) + (s5 + s7);
+            group_sums[g] = lo + hi;
+        }
+        barrier();
+        if (lane == 0u) {
+            precise double acc = 0.0lf;
+            for (uint g = 0u; g < groups; g++) {
+                acc = acc + group_sums[g];
+            }
+            precise double tail = 0.0lf;
+            for (uint i = groups * 8u; i < pc.width; i++) {
+                precise float value = uintBitsToFloat(arena.data[pc.input_word + row + i]);
+                tail = tail + double(value);
+            }
+            acc = acc + tail;
+            mean_value = float(acc / double(pc.width));
+        }
+    } else {
+        if (lane == 0u) {
+            precise double acc = 0.0lf;
+            precise double tail = 0.0lf;
+            uint i = 0u;
+            for (; i + 8u <= pc.width; i += 8u) {
+                precise double s0 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 0u]));
+                precise double s1 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 1u]));
+                precise double s2 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 2u]));
+                precise double s3 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 3u]));
+                precise double s4 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 4u]));
+                precise double s5 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 5u]));
+                precise double s6 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 6u]));
+                precise double s7 = double(uintBitsToFloat(arena.data[pc.input_word + row + i + 7u]));
+                precise double lo = (s0 + s2) + (s1 + s3);
+                precise double hi = (s4 + s6) + (s5 + s7);
+                acc = acc + (lo + hi);
+            }
+            for (; i < pc.width; i++) {
+                precise float value = uintBitsToFloat(arena.data[pc.input_word + row + i]);
+                tail = tail + double(value);
+            }
+            acc = acc + tail;
+            mean_value = float(acc / double(pc.width));
+        }
+    }
+    barrier();
+
+    // ---- the variance -----------------------------------------------------
+    // The host: the centred squares in f32, widened to f64 and summed, then
+    // `(sum / n) as f32`.
+    float mean = mean_value;
+    if (groups <= MAX_GROUPS) {
+        for (uint g = lane; g < groups; g += 64u) {
+            uint i = g * 8u;
+            precise float d0 = uintBitsToFloat(arena.data[pc.input_word + row + i + 0u]) - mean;
+            precise float d1 = uintBitsToFloat(arena.data[pc.input_word + row + i + 1u]) - mean;
+            precise float d2 = uintBitsToFloat(arena.data[pc.input_word + row + i + 2u]) - mean;
+            precise float d3 = uintBitsToFloat(arena.data[pc.input_word + row + i + 3u]) - mean;
+            precise float d4 = uintBitsToFloat(arena.data[pc.input_word + row + i + 4u]) - mean;
+            precise float d5 = uintBitsToFloat(arena.data[pc.input_word + row + i + 5u]) - mean;
+            precise float d6 = uintBitsToFloat(arena.data[pc.input_word + row + i + 6u]) - mean;
+            precise float d7 = uintBitsToFloat(arena.data[pc.input_word + row + i + 7u]) - mean;
+            precise double s0 = double(d0 * d0);
+            precise double s1 = double(d1 * d1);
+            precise double s2 = double(d2 * d2);
+            precise double s3 = double(d3 * d3);
+            precise double s4 = double(d4 * d4);
+            precise double s5 = double(d5 * d5);
+            precise double s6 = double(d6 * d6);
+            precise double s7 = double(d7 * d7);
+            precise double lo = (s0 + s2) + (s1 + s3);
+            precise double hi = (s4 + s6) + (s5 + s7);
+            group_sums[g] = lo + hi;
+        }
+        barrier();
+        if (lane == 0u) {
+            precise double acc = 0.0lf;
+            for (uint g = 0u; g < groups; g++) {
+                acc = acc + group_sums[g];
+            }
+            precise double tail = 0.0lf;
+            for (uint i = groups * 8u; i < pc.width; i++) {
+                precise float value = uintBitsToFloat(arena.data[pc.input_word + row + i]) - mean;
+                tail = tail + double(value * value);
+            }
+            acc = acc + tail;
+            precise float variance = float(acc / double(pc.width));
+            // `precise` keeps the compiler from folding the division and
+            // the square root into an approximate reciprocal square root:
+            // the host's `1.0 / (variance + epsilon).sqrt()` is two
+            // correctly rounded operations.
+            precise float shifted = variance + pc.eps;
+            precise float root = sqrt(shifted);
+            precise float inverse = 1.0 / root;
+            inverse_std = inverse;
+        }
+    } else {
+        if (lane == 0u) {
+            precise double acc = 0.0lf;
+            precise double tail = 0.0lf;
+            uint i = 0u;
+            for (; i + 8u <= pc.width; i += 8u) {
+                precise float d0 = uintBitsToFloat(arena.data[pc.input_word + row + i + 0u]) - mean;
+                precise float d1 = uintBitsToFloat(arena.data[pc.input_word + row + i + 1u]) - mean;
+                precise float d2 = uintBitsToFloat(arena.data[pc.input_word + row + i + 2u]) - mean;
+                precise float d3 = uintBitsToFloat(arena.data[pc.input_word + row + i + 3u]) - mean;
+                precise float d4 = uintBitsToFloat(arena.data[pc.input_word + row + i + 4u]) - mean;
+                precise float d5 = uintBitsToFloat(arena.data[pc.input_word + row + i + 5u]) - mean;
+                precise float d6 = uintBitsToFloat(arena.data[pc.input_word + row + i + 6u]) - mean;
+                precise float d7 = uintBitsToFloat(arena.data[pc.input_word + row + i + 7u]) - mean;
+                precise double s0 = double(d0 * d0);
+                precise double s1 = double(d1 * d1);
+                precise double s2 = double(d2 * d2);
+                precise double s3 = double(d3 * d3);
+                precise double s4 = double(d4 * d4);
+                precise double s5 = double(d5 * d5);
+                precise double s6 = double(d6 * d6);
+                precise double s7 = double(d7 * d7);
+                precise double lo = (s0 + s2) + (s1 + s3);
+                precise double hi = (s4 + s6) + (s5 + s7);
+                acc = acc + (lo + hi);
+            }
+            for (; i < pc.width; i++) {
+                precise float value = uintBitsToFloat(arena.data[pc.input_word + row + i]) - mean;
+                tail = tail + double(value * value);
+            }
+            acc = acc + tail;
+            precise float variance = float(acc / double(pc.width));
+            // `precise` keeps the compiler from folding the division and
+            // the square root into an approximate reciprocal square root:
+            // the host's `1.0 / (variance + epsilon).sqrt()` is two
+            // correctly rounded operations.
+            precise float shifted = variance + pc.eps;
+            precise float root = sqrt(shifted);
+            precise float inverse = 1.0 / root;
+            inverse_std = inverse;
+        }
+    }
+    barrier();
+
+    // ---- the normalisation ------------------------------------------------
+    // The host: `(*input - mean) * inverse_std * weight + bias`.
+    for (uint d = lane; d < pc.width; d += 64u) {
+        precise float value = uintBitsToFloat(arena.data[pc.input_word + row + d]);
+        precise float scale = uintBitsToFloat(arena.data[pc.weight_word + d]);
+        precise float bias = uintBitsToFloat(arena.data[pc.bias_word + d]);
+        precise float centered = value - mean;
+        precise float normalized = centered * inverse_std;
+        precise float scaled = normalized * scale;
+        precise float biased = scaled + bias;
+        arena.data[pc.output_word + row + d] = floatBitsToUint(biased);
+    }
+}

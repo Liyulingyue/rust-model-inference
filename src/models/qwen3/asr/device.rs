@@ -26,6 +26,8 @@ use crate::vulkan::ops::{
 use crate::vulkan::{VulkanContext, VulkanError};
 
 const LAYER_NORM_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/layer_norm.spv");
+const LAYER_NORM_EXACT_SHADER: &[u8] =
+    include_bytes!("../../../../shaders/bin/layer_norm_exact.spv");
 const ADD_BIAS_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/add_bias.spv");
 const BIAS_GELU_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/bias_gelu.spv");
 
@@ -197,6 +199,7 @@ impl AudioDevice {
         post_ln: &LayerNormWeights,
         projector_1: &AudioLinear,
         projector_2: &AudioLinear,
+        exact_layer_norm: bool,
     ) -> Result<Self, VulkanError> {
         let head_dim = hidden
             .checked_div(heads)
@@ -229,7 +232,9 @@ impl AudioDevice {
             .find(|linear| !has_device_contract(linear));
         if quantized.is_some() {
             return Err(VulkanError::UnsupportedShape(
-                "the audio tower's quantized weights have no device contract".into(),
+                "the audio tower's quantized weights have no device contract: \
+                 the GELU's approximation of the host's erf flips an int8 byte (TODO-146)"
+                    .into(),
             ));
         }
         // The arena holds the activations of the widest window, the
@@ -297,7 +302,16 @@ impl AudioDevice {
         )?;
         drop(constants);
 
-        let layer_norm = ops.add_shader(LAYER_NORM_SHADER)?;
+        // The exact LayerNorm reproduces the host's arithmetic: the f64
+        // reduction, the single rounding to f32 and the `1.0 / sqrt`
+        // inverse. It needs `shaderFloat64`, so a device without it keeps
+        // the fast one -- which agrees with the host to about 1e-6 and is
+        // enough for the float weights.
+        let layer_norm = if exact_layer_norm {
+            ops.add_shader(LAYER_NORM_EXACT_SHADER)?
+        } else {
+            ops.add_shader(LAYER_NORM_SHADER)?
+        };
         let add_bias = ops.add_shader(ADD_BIAS_SHADER)?;
         let gelu = ops.add_shader(BIAS_GELU_SHADER)?;
 
@@ -621,8 +635,18 @@ fn word(region: ArenaRegion) -> u32 {
 /// Whether the device's projection for this weight reproduces the host's
 /// contract.
 ///
-/// The float formats do: their embeddings agree to 1e-6.  The Q8_0 format
-/// does not -- see TODO-146.
+/// The float formats do: with the exact LayerNorm the projections agree
+/// bit for bit, and the embeddings (which still go through the online
+/// softmax) are 8.7e-7 apart.
+///
+/// The Q8_0 format does not, and the reason is measured (TODO-146): the
+/// activation's int8 bytes carry 8 bits, so a value that moves by one ULP
+/// can cross a rounding boundary and change its byte.  One flipped byte
+/// changes its row by about 2e-4 and the next layer amplifies that
+/// again -- the tower's embeddings end 3.8e-2 away, while the transcript
+/// still comes out the same.  The LayerNorm's contribution is gone (the
+/// exact transcription is bit for bit); what is left is the GELU, whose
+/// device form is an approximation of the host's libc `erff`.
 fn has_device_contract(linear: &AudioLinear) -> bool {
     matches!(
         linear.weight.ggml_type,

@@ -64,6 +64,16 @@ fn the_device_transformer_matches_the_host() {
     assert_eq!(host.dim, device.dim, "the embedding widths differ");
     assert!(host.tokens > 0, "the window produced no tokens");
     let distance = relative_l2(&host.values, &device.values);
+    let largest = host
+        .values
+        .iter()
+        .zip(&device.values)
+        .map(|(left, right)| (left - right).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "[asr-device] the device's embeddings are {distance} from the host's (the gate is {GATE}; \
+         the largest absolute difference is {largest})"
+    );
     assert!(
         distance <= GATE,
         "the device's embeddings are {distance} away from the host's (the gate is {GATE})"

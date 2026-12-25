@@ -109,6 +109,7 @@ shader_names=(
     add
     add_bias
     layer_norm
+    layer_norm_exact
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
