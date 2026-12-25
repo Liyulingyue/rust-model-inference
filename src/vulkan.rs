@@ -24,6 +24,8 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) mod wan_bench;
 // The K-quant shader arithmetic, simulated on the CPU, for the tests only:
 // nothing outside the tests calls it, so a non-test build would only warn
 // about it. It needs no device and no GPU feature beyond the module it lives

@@ -16,6 +16,49 @@ const TEXT_DIM: usize = 4096;
 const PATCH: usize = 64;
 const EPS: f32 = 1e-6;
 
+/// The query tokens one attention submission carries.
+///
+/// The online attention kernel's workgroup holds forty-eight queries, so
+/// the tile decides how many workgroups a submission has: a tile of a
+/// hundred and twenty-eight queries is thirty-six workgroups, which the
+/// device runs on thirty-six of its multiprocessors while the rest wait,
+/// and the attention takes two and a half times longer than it does with a
+/// tile that fills the device.
+///
+/// The device runs ninety-six of them at a time (forty-eight
+/// multiprocessors, two blocks each, the kernel's block holding
+/// forty-eight queries per head), so a thousand and fifty-six is eleven
+/// full waves: the bench measures it at four and a half percent less
+/// than the two hundred and fifty-six that fill it once.
+const ATTENTION_WORKGROUPS: usize = 1056;
+const ATTENTION_QUERIES_PER_WORKGROUP: usize = 48;
+const ATTENTION_TILE_TOKENS: usize =
+    ATTENTION_WORKGROUPS.div_ceil(HEADS) * ATTENTION_QUERIES_PER_WORKGROUP;
+
+/// The token rows one packed projection call carries.
+///
+/// The device runs the packed projections faster in bigger batches: the
+/// bench measures a Q4_K projection of the Wan's shapes at 1.0 tera MACs
+/// per second with a hundred and twenty-eight rows per call and 1.6 with
+/// a thousand and twenty-eight, and the round trips per call shrink with
+/// it.
+///
+/// The packed kernels give the same numbers for any batch size (the bench
+/// compares them bit for bit), so this changes the time and not the
+/// video.
+const PACKED_PROJECTION_ROWS: usize = 1024;
+
+/// The token rows the F32 projection call carries.
+///
+/// The F32 projections pick their kernel by the rows the call carries: a
+/// call of thirty-two rows or fewer sums the input dimension in a tree, a
+/// bigger one sums it in order, and the two sums differ in their last
+/// bits. The tile is therefore part of the numbers the model produces,
+/// and changing it changes the video -- so the one F32 projection of the
+/// DiT (the patch embedding) keeps the batch its numbers were measured
+/// with.
+const F32_PROJECTION_ROWS: usize = 128;
+
 struct AttentionWeights<'a> {
     q: Linear<'a>,
     k: Linear<'a>,
@@ -127,13 +170,11 @@ impl<'a> Dit<'a> {
         let grid = grid(shape)?;
         let tokens = checked_len("Wan DiT grid", &grid)?;
         let mut bindings = vec![
-            &self.patch,
             &self.text[0],
             &self.text[1],
             &self.time[0],
             &self.time[1],
             &self.time_proj,
-            &self.head,
         ];
         for block in &self.blocks {
             for a in [&block.attn, &block.cross] {
@@ -147,7 +188,24 @@ impl<'a> Dit<'a> {
                 .into_iter()
                 .map(Linear::weight_only_binding)
                 .collect(),
-            128,
+            PACKED_PROJECTION_ROWS,
+            Arc::clone(pool),
+        )
+        .map_err(|e| e.to_string())?;
+        // Two projections keep the small batches: the patch embedding,
+        // because it is F32 and its numbers depend on the rows its call
+        // carries (see `F32_PROJECTION_ROWS`), and the head, because its
+        // output is so narrow (sixty-four columns) that a call of more
+        // than a hundred and twenty-eight rows would be big enough for
+        // the device -- and the device's sum and the host's are not the
+        // same number.
+        let mut small_executor = LinearExecutor::new(
+            policy,
+            vec![
+                Linear::weight_only_binding(&self.patch),
+                Linear::weight_only_binding(&self.head),
+            ],
+            F32_PROJECTION_ROWS,
             Arc::clone(pool),
         )
         .map_err(|e| e.to_string())?;
@@ -173,14 +231,23 @@ impl<'a> Dit<'a> {
         // Rebuilding the cache must use a fresh executor to preserve those sums.
         #[cfg(feature = "vulkan")]
         executor.enable_tiled_weight_only(tokens);
+        // The small executor needs the same switch: the head projection is a
+        // packed one, and the device runs a packed projection through the
+        // tiled kernel only after the switch is on. Without it the head
+        // takes the ordinary weight-only kernel and sums its row in a
+        // different order, which changes the video.
+        #[cfg(feature = "vulkan")]
+        small_executor.enable_tiled_weight_only(tokens);
         Ok(Run {
             dit: self,
             executor,
+            small_executor,
             attention: Attention::new(policy, tokens, Arc::clone(pool))?,
             keys_values,
             shape,
             rotation: Rotation::new(grid),
             tokens,
+            pool: Arc::clone(pool),
         })
     }
 }
@@ -313,7 +380,10 @@ impl Attention {
         let device = match policy.context().map_err(|e| e.to_string())? {
             Some(ctx) => match crate::vulkan::ops::AttentionRuntime::new(
                 ctx,
-                (_tokens.min(128) * DIM, _tokens.max(TEXT_ROWS) * DIM),
+                (
+                    _tokens.min(ATTENTION_TILE_TOKENS) * DIM,
+                    _tokens.max(TEXT_ROWS) * DIM,
+                ),
             ) {
                 Ok(dev) => Some(dev),
                 Err(e) if policy == ComputePolicy::Vulkan => return Err(e.to_string()),
@@ -434,6 +504,38 @@ fn modulated(x: &[f32], shift: &[f32], scale: &[f32]) -> Result<Vec<f32>, String
     Ok(norm)
 }
 
+/// The GELU of the feed-forward layer, over the pool's threads.
+///
+/// The activation is element-wise, so the threads split the values and
+/// every element keeps the number the single-threaded kernel gives it: the
+/// same tanh, the same order, the same bits. On the default canvas the
+/// feed-forward layer's intermediate is five billion elements, and one
+/// thread spends longer on them than the device spends on the whole
+/// projection.
+fn gelu_inplace_parallel(pool: &ComputePool, values: &mut [f32]) {
+    let workers = pool.n_threads();
+    if workers <= 1 || values.len() < 1 << 16 {
+        gelu_inplace(values);
+        return;
+    }
+    let chunk = values.len().div_ceil(workers);
+    let base = values.as_mut_ptr();
+    let len = values.len();
+    pool.compute(|worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(len);
+        if start < end {
+            // SAFETY: the workers write to disjoint ranges of one slice, so
+            // no two of them touch the same element.
+            let part = unsafe { std::slice::from_raw_parts_mut(base.add(start), end - start) };
+            gelu_inplace(part);
+        }
+    });
+}
+
 fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
     for (row, y) in x.chunks_exact_mut(DIM).zip(update.chunks_exact(DIM)) {
         for c in 0..DIM {
@@ -443,6 +545,7 @@ fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
 }
 
 impl<'a> Block<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         ex: &mut LinearExecutor<'_, 'a>,
@@ -451,6 +554,7 @@ impl<'a> Block<'a> {
         kv: &[Vec<f32>; 2],
         time: &[f32],
         x: &mut [f32],
+        pool: &ComputePool,
     ) -> Result<(), String> {
         let e: Vec<_> = self
             .modulation
@@ -463,47 +567,137 @@ impl<'a> Block<'a> {
         {
             let norm = modulated(x, part(0), part(1))?;
             let a = &self.attn;
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [q, k, v] = project(ex, [&a.q, &a.k, &a.v], &norm)?;
             let mut q = rms_norm_rows(&q, rows, &a.norm_q, EPS)?;
             let mut k = rms_norm_rows(&k, rows, &a.norm_k, EPS)?;
             rot.apply(&mut q);
             rot.apply(&mut k);
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let attention = step_time::enabled().then(std::time::Instant::now);
             let result = attn.forward(&q, &k, &v)?;
+            if let Some(attention) = attention {
+                step_time::add(&step_time::SELF_ATTN, attention.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [update] = project(ex, [&a.o], &result)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             gated_add(x, &update, part(2));
+            if let Some(started) = started {
+                step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
+            }
         }
         {
             let norm =
                 layer_norm_rows(x, rows, Some(&self.norm_weight), Some(&self.norm_bias), EPS)?;
             let a = &self.cross;
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [q] = project(ex, [&a.q], &norm)?;
             let q = rms_norm_rows(&q, rows, &a.norm_q, EPS)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let attention = step_time::enabled().then(std::time::Instant::now);
             let result = attn.forward(&q, &kv[0], &kv[1])?;
+            if let Some(attention) = attention {
+                step_time::add(
+                    &step_time::CROSS_ATTN,
+                    attention.elapsed().as_nanos() as u64,
+                );
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [update] = project(ex, [&a.o], &result)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             for (xi, delta) in x.iter_mut().zip(update) {
                 *xi += delta;
+            }
+            if let Some(started) = started {
+                step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
         }
         // The feed-forward layer is token-local; bound its 8960-wide intermediate.
         for tile in x.chunks_mut(ex.max_rows() * DIM) {
             let norm = modulated(tile, part(3), part(4))?;
+            let started = step_time::enabled().then(std::time::Instant::now);
             let [mut h] = project(ex, [&self.up], &norm)?;
-            gelu_inplace(&mut h);
+            gelu_inplace_parallel(pool, &mut h);
             let [update] = project(ex, [&self.down], &h)?;
+            if let Some(started) = started {
+                step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+            }
+            let started = step_time::enabled().then(std::time::Instant::now);
             gated_add(tile, &update, part(5));
+            if let Some(started) = started {
+                step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
+            }
+        }
+        if step_time::enabled() {
+            step_time::BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+/// Where a DiT step goes, measured on request.
+///
+/// The device side of a step is one number in the wall clock, so the
+/// split is worth having: `RMI_WAN_STEP_TIME=1` prints the attention,
+/// the projections and the host side of every step.
+pub(crate) mod step_time {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static SELF_ATTN: AtomicU64 = AtomicU64::new(0);
+    pub static CROSS_ATTN: AtomicU64 = AtomicU64::new(0);
+    pub static PROJECT: AtomicU64 = AtomicU64::new(0);
+    pub static HOST_SIDE: AtomicU64 = AtomicU64::new(0);
+    pub static BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the split is asked for.
+    pub fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("RMI_WAN_STEP_TIME").is_some())
+    }
+
+    pub fn add(bucket: &AtomicU64, nanos: u64) {
+        bucket.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// Print the split of the steps that ran since the last call.
+    pub fn dump(step: usize) {
+        if !enabled() {
+            return;
+        }
+        let seconds = |bucket: &AtomicU64| bucket.swap(0, Ordering::Relaxed) as f64 / 1e9;
+        eprintln!(
+            "[WAN-STEP-TIME] step={step} blocks={} self_attention={:.2}s cross_attention={:.2}s \
+             projections={:.2}s host_side={:.2}s",
+            BLOCKS.swap(0, Ordering::Relaxed),
+            seconds(&SELF_ATTN),
+            seconds(&CROSS_ATTN),
+            seconds(&PROJECT),
+            seconds(&HOST_SIDE),
+        );
     }
 }
 
 pub(super) struct Run<'m, 'a> {
     dit: &'m Dit<'a>,
     executor: LinearExecutor<'m, 'a>,
+    small_executor: LinearExecutor<'m, 'a>,
     attention: Attention,
     keys_values: [Vec<[Vec<f32>; 2]>; 2],
     shape: [usize; 4],
     rotation: Rotation,
     tokens: usize,
+    pool: Arc<ComputePool>,
 }
 
 impl Run<'_, '_> {
@@ -520,7 +714,7 @@ impl Run<'_, '_> {
         let mut patches = vec![0.; latent.len()];
         patch_indices(self.shape, |index, input, _| patches[input] = latent[index]);
         let ex = &mut self.executor;
-        let [patches] = project(ex, [&self.dit.patch], &patches)?;
+        let [patches] = project(&mut self.small_executor, [&self.dit.patch], &patches)?;
         // The integer model timestep can repeat while sigma keeps decreasing.
         let prefix = format!("dit_s{step}_t{timestep}");
         super::trace(&format!("{prefix}_patch"), &[self.tokens, DIM], &patches)?;
@@ -548,6 +742,7 @@ impl Run<'_, '_> {
                     &self.keys_values[b][i],
                     &time,
                     &mut x,
+                    &self.pool,
                 )?;
                 if i == 0 || i == 29 {
                     super::trace(
@@ -558,7 +753,7 @@ impl Run<'_, '_> {
                 }
             }
             let norm = modulated(&x, &shift_scale[..DIM], &shift_scale[DIM..])?;
-            let [output] = project(ex, [&self.dit.head], &norm)?;
+            let [output] = project(&mut self.small_executor, [&self.dit.head], &norm)?;
             flow.resize(latent.len(), 0.);
             patch_indices(self.shape, |idx, _, out| flow[idx] = output[out]);
             super::trace(&format!("{prefix}_{branch}_flow"), &self.shape, flow)?;

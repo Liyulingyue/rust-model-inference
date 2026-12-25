@@ -178,6 +178,7 @@ impl Engine {
             let mut run = dit.prepare(shape, [&positive, &negative], policy, &self.pool)?;
             for (step, timestep) in timesteps.into_iter().enumerate() {
                 let flow = run.predict(&latent, step, timestep, options.guidance)?;
+                dit::step_time::dump(step);
                 trace(&format!("flow.{step}"), &shape, &flow)?;
                 latent = sampler.step(&flow, timestep, &latent)?;
                 trace(&format!("latent.{step}"), &shape, &latent)?;
