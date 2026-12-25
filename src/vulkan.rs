@@ -230,6 +230,8 @@ pub struct VulkanContext {
     /// weight-only projection instead, and this flag keeps that fact out
     /// of the arenas.
     tiled_q4_k_compiled: AtomicBool,
+    /// The per-device Q8_0 fast path can fail independently of Q4_K.
+    tiled_q8_0_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -634,6 +636,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
+                            tiled_q8_0_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,

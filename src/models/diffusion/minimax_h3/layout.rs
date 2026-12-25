@@ -97,6 +97,7 @@ impl Sequence {
                 } else {
                     time
                 };
+                // The pinned Diffusers scheduler casts the timestep to the sample dtype before subtraction.
                 let noise = noise_video(&mut rng, shape);
                 for (v, n) in z.iter_mut().zip(noise) {
                     *v = aug * *v + (1. - aug) * n;

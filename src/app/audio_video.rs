@@ -41,6 +41,8 @@ pub(super) struct Request {
     width: Option<usize>,
     height: Option<usize>,
     frames: Option<usize>,
+    #[serde(default)]
+    allow_short_video: bool,
     fps: Option<usize>,
     steps: Option<usize>,
     seed: Option<u64>,
@@ -66,7 +68,11 @@ pub(super) fn defaults(cli: &CliOptions, server: bool) -> Result<Options, String
             || (server && flag == "--serve")
             || (!server
                 && (matches!(flag.as_str(), "--out" | "--overwrite" | "--video-request")
-                    || (!json && matches!(flag.as_str(), "--image" | "--reference" | "--prompt"))));
+                    || (!json
+                        && matches!(
+                            flag.as_str(),
+                            "--image" | "--reference" | "--prompt" | "--allow-short-video"
+                        ))));
         if !supported {
             return Err(format!("unsupported joint video generation option {flag}"));
         }
@@ -79,6 +85,10 @@ pub(super) fn defaults(cli: &CliOptions, server: bool) -> Result<Options, String
         width: cli.width,
         height: cli.height,
         frames: cli.astronex_frames.unwrap_or(defaults.frames),
+        allow_short_video: cli
+            .supplied_flags
+            .iter()
+            .any(|flag| flag == "--allow-short-video"),
         steps: cli.steps.unwrap_or(defaults.steps),
         seed: cli
             .seed
@@ -110,6 +120,7 @@ impl Request {
             width: self.width.or(default.width),
             height: self.height.or(default.height),
             frames: self.frames.unwrap_or(default.frames),
+            allow_short_video: self.allow_short_video || default.allow_short_video,
             steps: self.steps.unwrap_or(default.steps),
             seed: self.seed.unwrap_or(default.seed),
             flow_shift: self.flow_shift.unwrap_or(default.flow_shift),
@@ -531,6 +542,7 @@ fn request(cli: &CliOptions, variant: Variant) -> Result<Request, String> {
         width: None,
         height: None,
         frames: None,
+        allow_short_video: false,
         fps: None,
         steps: None,
         seed: None,
@@ -622,6 +634,19 @@ mod tests {
             args.extend(extra.iter().map(|s| s.to_string()));
             crate::app::parse_cli_options(&args).unwrap()
         };
+        assert!(defaults(&parse(&["--video-frames", "22"]), false).is_err());
+        assert!(defaults(&parse(&["--serve", "--allow-short-video"]), true).is_err());
+        for http in [false, true] {
+            let mut body = json!({"prompt":"cat", "frames":22});
+            let req: Request = serde_json::from_value(body.clone()).unwrap();
+            assert!(req
+                .validate(&Options::default(), Variant::Fl2va, http)
+                .is_err());
+            body["allow_short_video"] = json!(true);
+            let req: Request = serde_json::from_value(body).unwrap();
+            req.validate(&Options::default(), Variant::Fl2va, http)
+                .unwrap();
+        }
         let cli = parse(&[
             "--prompt",
             "cat",
@@ -631,6 +656,7 @@ mod tests {
             "b.png",
             "--out",
             "x.mp4",
+            "--allow-short-video",
             "--video-frames",
             "22",
             "--steps",

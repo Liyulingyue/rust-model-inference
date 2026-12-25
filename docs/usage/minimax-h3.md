@@ -72,7 +72,7 @@ TEXT
 
 ```sh
 "$BIN/rust-model-inference" --model "$FL" --prompt "$PROMPT" \
-  --width 384 --height 256 --video-frames 22 --steps 30 \
+  --width 384 --height 256 --video-frames 22 --allow-short-video --steps 30 \
   --compute cpu --threads 8 --seed 42 --out cat-short.mp4
 ```
 
@@ -84,7 +84,7 @@ TEXT
 
 ```sh
 "$BIN/rust-model-inference" --model "$FL" --prompt 'A cat' \
-  --width 32 --height 32 --video-frames 22 --steps 2 --seed 42 \
+  --width 32 --height 32 --video-frames 22 --allow-short-video --steps 2 --seed 42 \
   --compute cpu --threads 8 --out probe.mp4
 ffprobe -v error -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames,sample_rate,channels probe.mp4
 ```
@@ -127,7 +127,7 @@ JSON
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/videos/generations \
   -H 'Content-Type: application/json' \
-  -d '{"prompt":"A cat","width":32,"height":32,"frames":22,"steps":2,"seed":42}' \
+  -d '{"prompt":"A cat","width":32,"height":32,"frames":22,"allow_short_video":true,"steps":2,"seed":42}' \
   -o response.mp4
 ```
 
@@ -150,7 +150,8 @@ curl --fail-with-body http://127.0.0.1:8080/v1/videos/generations \
 |---|---|
 | `prompt` | 必填，非空，至多 65536 个 UTF-8 字节。请勿手填图像或视频占位 token |
 | `width`、`height` | 同时提供，均为 32 的正倍数，面积不超过 2048²，宽高比在 1:4 到 4:1 之间。默认按首个关键帧或 16:9 计算 |
-| `frames`、`fps` | 默认 124 帧，固定 24 fps。22 至 345 帧，向上对齐为 `17n + 5`。模型卡推荐 4 至 15 秒，固定版本 Diffusers 默认使用至少 5 秒，短序列仅用于诊断 |
+| `frames`、`fps` | 默认 124 帧，固定 24 fps。向上对齐到 `17n + 5` 后须为 124 至 345 帧。例如请求 108 帧会对齐到 124 帧 |
+| `allow_short_video` | 默认关闭。诊断时可在 CLI 加 `--allow-short-video`，或在 CLI JSON 和 HTTP 请求中设置 `"allow_short_video": true`，允许对齐后为 22 至 107 帧的短序列 |
 | `steps` | 2 至 1000，默认 30。含终点的 sigma 数量，网络求值次数为 `steps - 1` |
 | `seed` | 非负，默认 42。固定种子可复现实验输入，不保证跨硬件逐位相同 |
 | `flow_shift`、`audio_flow_shift` | 视频和音频调度的正数偏移，默认 12 和 3。可分别指定小数，两个 FP32 调度网格都须严格递减 |

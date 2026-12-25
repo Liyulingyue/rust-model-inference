@@ -306,9 +306,9 @@ PyTorch 时间含各层权重读取。测试与分片转换、整模推理等并
 
 ## 回归和回退
 
-- `scripts/ci-python-suite.sh` 已包含转换器和比较工具的测试。用 CI 的 `pytest --import-mode=importlib` 运行 H3 用例时，35 项通过，1 项需要设置 `H3_BIN`。指定已构建的 CLI 和服务器后本地 36 项全部通过。需要可执行文件的测试会核对 CLI 两种输入和服务器启动时的缺分片错误。
-- 帧数向上对齐另做两次 Q8_0 CPU 请求，不重复计入入口矩阵和计时表。FL2VA CLI 的 `--video-frames 120` 实际输出 124 帧，Ref2VA 混合参考 HTTP 的 `frames=23` 输出 39 帧。两者均符合固定 Diffusers 的 `align_num_frames(n, 17, 5)`。以对齐后帧数的 `duration`、`mixed` 为参考，重新比较所有检查点并解码 MP4，RGB RMSE 最大为 0.0001243，PCM 相对 RMSE 最大为 0.00029576。
-- 同一 CPU 服务实例另做了连续请求检查。启动时指定 Q8_0 FL2VA、32×32、22 帧、2 个调度点、seed 42。请求只传模型名与 `A cat`，中间插入无效的 Base64 图片。三次状态依次为 200、400、200。两次成功响应分别耗时 81.011 秒和 85.791 秒，均通过同权重检查与 MP4 解码。此项不重复计入上表。
+- `scripts/ci-python-suite.sh` 已包含转换器和比较工具的测试。用 CI 的 `pytest --import-mode=importlib` 运行 H3 用例时，35 项通过，2 项因 CI 未设置 `H3_BIN` 跳过。指定已构建的 CLI 和服务器后本地 37 项全部通过。两项测试覆盖 CLI 任务互斥，以及 CLI 两种输入和服务器启动时的缺分片错误。
+- 帧数向上对齐另做两次 Q8_0 CPU 请求，不重复计入入口矩阵和计时表。FL2VA CLI 的 `--video-frames 120` 实际输出 124 帧，Ref2VA 混合参考 HTTP 的 `frames=23` 输出 39 帧（现在复测需传 `allow_short_video=true`）。两者均符合固定 Diffusers 的 `align_num_frames(n, 17, 5)`。以对齐后帧数的 `duration`、`mixed` 为参考，重新比较所有检查点并解码 MP4，RGB RMSE 最大为 0.0001243，PCM 相对 RMSE 最大为 0.00029576。
+- 同一 CPU 服务实例另做了连续请求检查。当时启动时指定 Q8_0 FL2VA、32×32、22 帧、2 个调度点、seed 42。请求只传模型名与 `A cat`（当前版本需在每次请求中补充 `frames=22` 和 `allow_short_video=true`），中间插入无效的 Base64 图片。三次状态依次为 200、400、200。两次成功响应分别耗时 81.011 秒和 85.791 秒，均通过同权重检查与 MP4 解码。此项不重复计入上表。
 - HTTP 并发复查使用 FL2VA 的 30 点调度，后端为 CPU、Auto、Vulkan。计算期间 `/health` 和 `/v1/models` 返回 200，含有无效图片数据的另一次请求返回 429。在空闲 CPU 服务上同一请求返回 400。上述两种情况也都检查了超过 2 MiB 的 JSON 请求，确认请求已通过路由层。
 - 同机 `d78c44a08` 干净上游的 `cargo test --locked --lib` 有 2262 项通过、2 项失败、157 项忽略。该分支为 2281 项通过、2 项失败、172 项忽略。相同的失败是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。未改动上述共享算子或放宽其断言。`cargo clippy` 的 21 项错误和基线相同。
 - 两个可执行入口、全部 9 个二进制目标名称及路径与基线核对。Qwen3-0.6B 的 Q4_0、Q4_K_M 在 CPU、Auto 和 Vulkan 上用 `Hello`、温度 0、最多 5 个 token、4 线程得到相同的 `Hello! How can I`。

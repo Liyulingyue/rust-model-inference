@@ -23,6 +23,7 @@ pub struct Options {
     pub width: Option<usize>,
     pub height: Option<usize>,
     pub frames: usize,
+    pub allow_short_video: bool,
     pub steps: usize,
     pub seed: u64,
     pub flow_shift: f64,
@@ -37,6 +38,7 @@ impl Default for Options {
             width: None,
             height: None,
             frames: 124,
+            allow_short_video: false,
             steps: 30,
             seed: 42,
             flow_shift: 12.,
@@ -87,6 +89,9 @@ impl Options {
         }
         if !(22..=345).contains(&self.frames) {
             return Err("H3 frames must be in 22..=345 at 24 fps".into());
+        }
+        if self.aligned_frames() < 124 && !self.allow_short_video {
+            return Err("H3 requires at least 124 aligned frames at 24 fps. For diagnostics, set allow_short_video to true or use --allow-short-video".into());
         }
         if !(2..=1000).contains(&self.steps) {
             return Err("H3 steps must be 2..=1000 (including terminal sigma)".into());

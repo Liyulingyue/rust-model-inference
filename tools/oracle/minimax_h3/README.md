@@ -9,6 +9,8 @@
 - Transformers 4.57.3 的 Qwen3-VL、Qwen2TokenizerFast 和图像/视频处理器。使用 PyTorch CPU，8 线程，FP32 运算。加载 `source` 时将原始 BF16 权重提升到 FP32，保持源参数的舍入值。GGUF 测试用独立的 Python `gguf` 包解量化，再调用同一参考模块。音频卷积直接交给官方实现归一化，Rust 侧在转换时折叠。
 - 参考使用单样本、原始提示词 `A cat`、seed 42。为了控制内存，逐层载入 Qwen 解码器和 DiT 参数，分别执行 Transformers 层和 Diffusers 完整 forward。`--prefix` 专用于定位前两层 DiT，给视频和音频不同的时间 0.25、0.75，文本取三层输出。完整任务使用第 50 层、正常双调度和两路真实解码器。
 
+固定版本的[参考噪声实现](https://github.com/huggingface/diffusers/blob/f53d552036a0d1bd5570782a39cd40cfabf112bc/src/diffusers/schedulers/scheduling_minimax_h3.py#L216-L221)先将时间步转成样本精度，再计算 `1 - t`。本套 FP32 参考在 `t = 0.999` 时使用约 `0.0009999871`。[新版调度器](https://github.com/huggingface/diffusers/blob/v0.43.0/src/diffusers/schedulers/scheduling_minimax_h3.py#L269-L272)对 Python 标量先做双精度减法。升级时需要同步更新 Rust 和参考输入。
+
 完整请求的参考解码调用固定 Diffusers 版本中的[三个后处理步骤](https://github.com/huggingface/diffusers/blob/f53d552036a0d1bd5570782a39cd40cfabf112bc/src/diffusers/modular_pipelines/minimax_h3/decoders.py)。`MiniMaxH3AfterDenoiseStep` 移除参考行、还原视频补丁和左右声道。`MiniMaxH3VideoDecodeStep` 和 `MiniMaxH3AudioDecodeStep` 依次加载对应 VAE 进行解码。用已有的最后一次更新结果复查时，把 `latents.video.N.f32` 和 `latents.audio.N.f32` 复制到新目录，运行 `components --component decode`，传入原来的帧数、尺寸、精度和调度点数。`N` 等于调度点数减二。
 
 ## 环境

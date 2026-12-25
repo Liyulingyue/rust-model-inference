@@ -32,8 +32,9 @@ float decode_weight(uint slot, uint column, uint block, uint k) {
     uint base = (column * pc.blocks_per_row + block) * 34u;
     uint offset = base + 2u + k;
     float scale = unpackHalf2x16(weight_word(slot, base / 4u))[(base % 4u) / 2u];
-    int packed = int(weight_word(slot, offset / 4u));
-    int code = bitfieldExtract(packed, int(offset % 4u) * 8, 8);
+    uint packed = weight_word(slot, offset / 4u);
+    uint octet = bitfieldExtract(packed, int(offset % 4u) * 8, 8);
+    int code = bitfieldExtract(int(octet), 0, 8);
     return scale * float(code);
 }
 

@@ -771,6 +771,10 @@ PR #415 已完成 Q8_0 分块投影、SwiGLU 合并和长序列注意力抽检�
 但最新 kernel 的完整入口性能还没有替换旧版本数据。严格 Vulkan 的长序列 Attention 时间戳约为
 86 ms（1,797 行）到 560 ms（4,059 行），当前 DiT 和视频 VAE 仍会在每个 block 或 tile 之间回到主机编排。
 
+- [ ] **P1 跨设备验证 Q8_0 分块投影**。在 NVIDIA、AMD 上分别复测 DiT 前两层和视频 VAE，
+      记录驱动、实际分派、误差及加速比，现有 4.82× 和 6.58× 数据来自 Apple M3 Max。
+- [ ] **P1 升级 Diffusers 时复核参考噪声系数**。当前锁定版本先把时间步转到样本精度。
+      对照 v0.43.0 时从原始双精度时间步计算 `1 - t` 后再转 F32，重跑首尾帧和混合参考的固定输入对齐。
 - [ ] **P0 补齐最新 Q8_0 kernel 的 30-step 端到端性能矩阵**。用同一 Q8_0 权重分别重跑
       CLI 和 HTTP 的 CPU、Auto、严格 Vulkan，记录真实后端、提交数、墙钟、视频潜变量、RGB 和 PCM
       指标。更新 [`performance.json`](../../tools/oracle/minimax_h3/performance.json) 和

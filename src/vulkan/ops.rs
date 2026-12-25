@@ -2646,7 +2646,8 @@ pub(crate) struct BatchedLinearRuntime {
 
 impl BatchedLinearRuntime {
     pub(crate) fn enable_tiled_q8_0_weight_only(&mut self) {
-        self.ops.tiled_q8_0_weight_only = true;
+        self.ops.tiled_q8_0_weight_only =
+            self.ops.context.tiled_q8_0_compiled.load(Ordering::Relaxed);
     }
 
     /// The arena this runtime records into.
@@ -5874,6 +5875,24 @@ impl<'a> Qwen3Ops<'a> {
     }
 }
 
+// Optional tiles keep their pipeline indices even when the driver rejects them.
+// Only dispatch a tiled grid if the original module actually compiled.
+fn compile_operator(
+    index: usize,
+    shader: &[u8],
+    create: impl Fn(&[u8]) -> Result<vk::Pipeline, VulkanError>,
+) -> Result<(vk::Pipeline, bool), VulkanError> {
+    let optional = matches!(index, Q4_K_WEIGHT_ONLY_TILED | Q8_0_WEIGHT_ONLY_TILED);
+    match create(shader) {
+        Ok(pipeline) => Ok((pipeline, optional && shader != ATTENTION_SCORES_SHADER)),
+        Err(error) if optional && shader != ATTENTION_SCORES_SHADER => {
+            log::info!("Using ordinary Vulkan weight-only matmul: {error}");
+            create(ATTENTION_SCORES_SHADER).map(|pipeline| (pipeline, false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Compile the operator pipelines for this device.
 ///
 /// The set belongs to the device: every arena that records dispatches
@@ -5959,13 +5978,8 @@ pub(crate) fn build_operator_pipelines(
             }
         })
         .collect();
-    // The tiled weight-only Q4_K kernel is an optional fast path: a driver
-    // that cannot build it still runs the ordinary weight-only projection on
-    // the same device. The slot then holds the placeholder the other
-    // optional operators use, and the arena knows the kernel is not there.
-    let tiled_q4_k_slot = operators[Q4_K_WEIGHT_ONLY_TILED];
-    let tiled_q4_k_fits = tiled_q4_k_slot.as_ptr() == Q4_K_WEIGHT_ONLY_TILED_SHADER.as_ptr();
     let mut tiled_q4_k = false;
+    let mut tiled_q8_0 = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -5973,8 +5987,10 @@ pub(crate) fn build_operator_pipelines(
         if std::env::var_os("RMI_VK_TRACE_COMPILE").is_some() {
             eprintln!("[compile] #{index} {}", OPERATOR_SHADER_NAMES[index]);
         }
-        match context.create_pipeline(context.pipeline_layout, shader) {
-            Ok(pipeline) => {
+        match compile_operator(index, shader, |code| {
+            context.create_pipeline(context.pipeline_layout, code)
+        }) {
+            Ok((pipeline, compiled)) => {
                 if index == Q8_MATMUL_GROUPED {
                     eprintln!(
                         "[GPU] Q8_0 matmul: {}",
@@ -5986,42 +6002,28 @@ pub(crate) fn build_operator_pipelines(
                     );
                 }
                 if index == Q4_K_WEIGHT_ONLY_TILED {
-                    tiled_q4_k = true;
+                    tiled_q4_k = compiled;
+                }
+                if index == Q8_0_WEIGHT_ONLY_TILED {
+                    tiled_q8_0 = compiled;
                 }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED {
-                    unsafe {
-                        // These pipelines were built here and are not in the
-                        // device cache yet, so this failure has to release them.
-                        for pipeline in pipelines {
-                            context.device.destroy_pipeline(pipeline, None);
-                        }
+                unsafe {
+                    // Even a failed placeholder must release the uncached pipelines.
+                    for pipeline in pipelines {
+                        context.device.destroy_pipeline(pipeline, None);
                     }
-                    return Err(error);
                 }
-                // The kernel is optional, so the slot takes the placeholder
-                // and the arena runs the ordinary projection.
-                log::info!("Using ordinary Vulkan weight-only matmul: {error}");
-                let placeholder = match context
-                    .create_pipeline(context.pipeline_layout, ATTENTION_SCORES_SHADER)
-                {
-                    Ok(pipeline) => pipeline,
-                    Err(error) => {
-                        unsafe {
-                            for pipeline in pipelines {
-                                context.device.destroy_pipeline(pipeline, None);
-                            }
-                        }
-                        return Err(error);
-                    }
-                };
-                pipelines.push(placeholder);
+                return Err(error);
             }
         }
     }
-    context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
+    context.set_tiled_q4_k_compiled(tiled_q4_k);
+    context
+        .tiled_q8_0_compiled
+        .store(tiled_q8_0, Ordering::Relaxed);
     Ok(pipelines)
 }
 
@@ -20042,6 +20044,10 @@ mod tests {
                 )
                 .unwrap();
             runtime.enable_tiled_q8_0_weight_only();
+            assert!(
+                runtime.ops.tiled_q8_0_weight_only,
+                "tiled kernel unavailable"
+            );
             runtime
                 .matmul_rows_group(
                     &projections,
@@ -20967,6 +20973,34 @@ mod tests {
 
     /// The tiled weight-only kernel is one of the table's pipelines.
     ///
+    #[test]
+    fn only_optional_weight_tiles_can_substitute_a_failed_pipeline() {
+        use super::*;
+        let reject = |shader: &[u8]| {
+            if shader == ATTENTION_SCORES_SHADER {
+                Ok(vk::Pipeline::null())
+            } else {
+                Err(VulkanError::OutOfMemory)
+            }
+        };
+        for index in [Q4_K_WEIGHT_ONLY_TILED, Q8_0_WEIGHT_ONLY_TILED] {
+            let shader = OPERATOR_SHADERS[index];
+            assert!(!compile_operator(index, shader, reject).unwrap().1);
+            assert!(
+                !compile_operator(index, ATTENTION_SCORES_SHADER, reject)
+                    .unwrap()
+                    .1
+            );
+            assert!(
+                compile_operator(index, shader, |_| Ok(vk::Pipeline::null()))
+                    .unwrap()
+                    .1
+            );
+            assert!(compile_operator(index, shader, |_| Err(VulkanError::OutOfMemory)).is_err());
+        }
+        assert!(compile_operator(WEIGHT_ONLY_MATMUL, WEIGHT_ONLY_MATMUL_SHADER, reject).is_err());
+    }
+
     /// The pipeline number is the table index, so the ordered trace can
     /// name the tiled dispatch and the aggregate counters can keep
     /// indexing the logical operator it replaces.

@@ -79,6 +79,13 @@ pub fn validate_cli_options_with_sampling(
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }
+    if options
+        .supplied_flags
+        .iter()
+        .any(|flag| flag == "--allow-short-video")
+    {
+        return Err("--allow-short-video requires MiniMax-H3 CLI generation".into());
+    }
     if options.video_request.is_some() {
         return Err(
             "--video-request is for video generation in the CLI and cannot be combined with other task modes or --serve".into(),

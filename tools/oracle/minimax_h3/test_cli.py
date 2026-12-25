@@ -43,7 +43,7 @@ class VideoRouting(unittest.TestCase):
             writer.write()
             out = Path(tmp) / "out.mp4"
             for binary, flags in (
-                ("rust-model-inference", ["--prompt", "A cat", "--video-frames", "22", "--out", out]),
+                ("rust-model-inference", ["--prompt", "A cat", "--video-frames", "22", "--allow-short-video", "--out", out]),
                 ("rust-model-inference", ["--video-request", "-", "--out", out]),
                 ("rust-model-server", ["--host", "127.0.0.1", "--port", "0"]),
             ):

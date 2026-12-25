@@ -39,6 +39,8 @@ def check_bundle(path, case):
 def inputs(oracle, case):
     """Use the exact media that generated the conditioning sequence."""
     request = {k: case[k] for k in ("width", "height", "frames", "steps", "seed")}
+    if case["frames"] <= 107:  # Last 17n + 5 grid point below 124.
+        request["allow_short_video"] = True
     for key in ("flow_shift", "audio_flow_shift"):
         if key in case:
             request[key] = case[key]
@@ -179,6 +181,8 @@ def run(args):
                 command.extend(
                     ["--prompt", request["prompt"], "--fps", "24", "--video-frames", str(case["frames"])]
                 )
+                if request.get("allow_short_video"):
+                    command.append("--allow-short-video")
                 for field in ("width", "height", "steps", "seed"):
                     command.extend(["--" + field, str(case[field])])
                 for ref, file in zip(request.get("references", []), files, strict=True):

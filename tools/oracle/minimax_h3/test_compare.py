@@ -312,6 +312,8 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(inputs(root, dict(case, reference=None))[0]["prompt"], prompt)
             req, refs = inputs(root, dict(case, reference="both"))
             self.assertEqual(req["prompt"], prompt)
+            self.assertTrue(req["allow_short_video"])
+            self.assertNotIn("allow_short_video", inputs(root, dict(case, frames=124, reference=None))[0])
             self.assertEqual([p.name for p in refs], ["reference.png", "last.png"])
             self.assertNotEqual(req["references"][0]["data"], req["references"][1]["data"])
             req, refs = inputs(root, dict(case, reference="mixed"))

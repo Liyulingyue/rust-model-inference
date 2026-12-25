@@ -325,7 +325,12 @@ fn h3_resident_operator_timings() {
             .collect();
         runtime.write_input(&input).unwrap();
         for tiled in [false, true] {
-            runtime.ops.tiled_q8_0_weight_only = tiled;
+            if tiled {
+                runtime.enable_tiled_q8_0_weight_only();
+                if !runtime.ops.tiled_q8_0_weight_only {
+                    break;
+                }
+            }
             let (device_ms, wall_ms) = measure(&|commands| {
                 runtime
                     .record_projection(

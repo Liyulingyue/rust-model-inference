@@ -2,6 +2,15 @@ use super::*;
 use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
 use std::collections::HashMap;
 
+#[test]
+fn swiglu_reads_gate_before_value_in_each_row() {
+    let output = swiglu(vec![0., 1., 3., 4., -1., 2., 5., 6.], 2);
+    assert_eq!(output.len(), 4);
+    for (actual, expected) in output.iter().zip([0., 2.9242344, -1.3447071, 10.569565]) {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+}
+
 #[derive(Default)]
 struct Stub {
     meta: HashMap<String, MetaValue>,
@@ -436,6 +445,7 @@ fn dit_prefix_matches_diffusers() {
         width: Some(width),
         height: Some(height),
         frames,
+        allow_short_video: true,
         seed,
         ..Options::default()
     };
@@ -510,7 +520,14 @@ fn validates_partition_specific_references_and_geometry() {
     assert!(options.validate().is_err());
     options.frames = 0;
     assert!(options.validate().is_err());
+    options.frames = 108;
+    assert_eq!(options.aligned_frames(), 124);
+    options.validate().unwrap();
+    options.frames = 107;
+    assert!(options.validate().is_err());
     options.frames = 22;
+    assert!(options.validate().is_err());
+    options.allow_short_video = true;
     options.width = Some(32);
     assert!(options.validate().is_err());
     options.height = Some(32);
@@ -775,6 +792,7 @@ fn reference_duration_budgets_apply_per_modality_after_trimming() {
 fn validates_media_before_accelerator_setup() {
     let opts = Options {
         frames: 22,
+        allow_short_video: true,
         canvas_short_edge: 64,
         reference_image_short_edge: 32,
         ..Default::default()
