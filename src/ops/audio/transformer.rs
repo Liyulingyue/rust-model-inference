@@ -1,6 +1,6 @@
 //! Stateless audio transformer operations shared by audio encoders.
 use crate::core::tensor::{load_f32_tensor, TensorSource};
-use crate::ops::{dot_f32, gelu_erf, sum_f32, sum_sq_centered_f32};
+use crate::ops::{dot_f32, gelu_erf, gelu_erf_exact, sum_f32, sum_sq_centered_f32};
 
 #[cfg(test)]
 mod tests {
@@ -160,6 +160,26 @@ pub(crate) fn apply_gelu_erf(values: &mut [f32]) -> Result<(), String> {
     }
     for value in values {
         *value = gelu_erf(*value);
+        if !value.is_finite() {
+            return Err("Non-finite audio GELU output".into());
+        }
+    }
+    Ok(())
+}
+
+/// `apply_gelu_erf`, with `erf` evaluated by the portable polynomial.
+///
+/// The Qwen3-ASR audio tower's GELU: the device's `bias_gelu_exact.comp`
+/// transcribes `gelu_erf_exact`, so the two sides agree bit for bit on
+/// every platform.  libc's `erff` differs between glibc and the UCRT (1 to
+/// 4 ULP on 60% of the inputs), and the tower's Q8_0 activation
+/// quantization turns a one-ULP difference into a flipped int8 byte.
+pub(crate) fn apply_gelu_erf_exact(values: &mut [f32]) -> Result<(), String> {
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+        return Err("Invalid audio GELU input".into());
+    }
+    for value in values {
+        *value = gelu_erf_exact(*value);
         if !value.is_finite() {
             return Err("Non-finite audio GELU output".into());
         }

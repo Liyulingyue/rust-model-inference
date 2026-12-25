@@ -16,6 +16,7 @@ shader_names=(
     stream_scan
     stream_vector
     bias_gelu
+    bias_gelu_exact
     dory
     dory_matmul
     q8_matmul

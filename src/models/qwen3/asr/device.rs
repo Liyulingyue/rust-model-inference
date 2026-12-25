@@ -30,6 +30,7 @@ const LAYER_NORM_EXACT_SHADER: &[u8] =
     include_bytes!("../../../../shaders/bin/layer_norm_exact.spv");
 const ADD_BIAS_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/add_bias.spv");
 const BIAS_GELU_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/bias_gelu.spv");
+const BIAS_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/bias_gelu_exact.spv");
 
 /// One projection on the device.
 struct Projection {
@@ -199,7 +200,7 @@ impl AudioDevice {
         post_ln: &LayerNormWeights,
         projector_1: &AudioLinear,
         projector_2: &AudioLinear,
-        exact_layer_norm: bool,
+        exact: bool,
     ) -> Result<Self, VulkanError> {
         let head_dim = hidden
             .checked_div(heads)
@@ -213,7 +214,7 @@ impl AudioDevice {
             ));
         }
         // The device's Q8_0 projection does not reproduce the host's Q8_0
-        // contract for this shape -- the two sides' embeddings are 4% apart
+        // contract for this shape -- the two sides' embeddings are 3% apart
         // -- so the tower stays on the host for a quantized checkpoint.  The
         // float formats agree to 1e-6, and that is the path the device takes.
         let quantized = layers
@@ -233,7 +234,8 @@ impl AudioDevice {
         if quantized.is_some() {
             return Err(VulkanError::UnsupportedShape(
                 "the audio tower's quantized weights have no device contract: \
-                 the GELU's approximation of the host's erf flips an int8 byte (TODO-146)"
+                 the attention's softmax and its two dot products do not have \
+                 the host's arithmetic (TODO-146)"
                     .into(),
             ));
         }
@@ -304,16 +306,25 @@ impl AudioDevice {
 
         // The exact LayerNorm reproduces the host's arithmetic: the f64
         // reduction, the single rounding to f32 and the `1.0 / sqrt`
-        // inverse. It needs `shaderFloat64`, so a device without it keeps
-        // the fast one -- which agrees with the host to about 1e-6 and is
-        // enough for the float weights.
-        let layer_norm = if exact_layer_norm {
+        // inverse. It and the exact GELU need `shaderFloat64`; a device
+        // without it keeps the fast ones, which agree with the host to
+        // about 1e-6 -- enough for the float weights, not for Q8_0.
+        let layer_norm = if exact {
             ops.add_shader(LAYER_NORM_EXACT_SHADER)?
         } else {
             ops.add_shader(LAYER_NORM_SHADER)?
         };
         let add_bias = ops.add_shader(ADD_BIAS_SHADER)?;
-        let gelu = ops.add_shader(BIAS_GELU_SHADER)?;
+        // The exact GELU transcribes the host's `gelu_erf_exact` (a
+        // Chebyshev polynomial for erf, f64, no fused multiply-add): the
+        // device's `bias_gelu.comp` is an A-S 7.1.26 approximation of the
+        // host's libc `erff`, and that difference is enough to flip an
+        // int8 byte in the Q8_0 path.
+        let gelu = if exact {
+            ops.add_shader(BIAS_GELU_EXACT_SHADER)?
+        } else {
+            ops.add_shader(BIAS_GELU_SHADER)?
+        };
 
         let mut buffers = UploadedBuffers::new(context);
         let mut device_layers = Vec::with_capacity(layers.len());
@@ -635,21 +646,24 @@ fn word(region: ArenaRegion) -> u32 {
 /// Whether the device's projection for this weight reproduces the host's
 /// contract.
 ///
-/// The float formats do: with the exact LayerNorm the projections agree
-/// bit for bit, and the embeddings (which still go through the online
-/// softmax) are 8.7e-7 apart.
+/// The float formats do: with the exact LayerNorm and the exact GELU the
+/// projections agree bit for bit, and the embeddings (which still go through
+/// the online softmax) are 8.7e-7 apart.
 ///
 /// The Q8_0 format does not, and the reason is measured (TODO-146): the
 /// activation's int8 bytes carry 8 bits, so a value that moves by one ULP
 /// can cross a rounding boundary and change its byte.  One flipped byte
 /// changes its row by about 2e-4 and the next layer amplifies that
 /// again -- the tower's embeddings end 3.8e-2 away, while the transcript
-/// still comes out the same.  The LayerNorm's contribution is gone (the
-/// exact transcription is bit for bit); what is left is the GELU, whose
-/// device form is an approximation of the host's libc `erff`.
+/// still comes out the same.  The LayerNorm's and the GELU's contributions
+/// are gone (both are bit for bit now); what is left is the attention,
+/// whose softmax and whose two dot products run in a different order on
+/// the device.
 fn has_device_contract(linear: &AudioLinear) -> bool {
     matches!(
         linear.weight.ggml_type,
-        crate::core::tensor::GGMLType::F16 | crate::core::tensor::GGMLType::BF16
+        crate::core::tensor::GGMLType::F16
+            | crate::core::tensor::GGMLType::BF16
+            | crate::core::tensor::GGMLType::Q8_0
     )
 }

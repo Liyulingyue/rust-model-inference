@@ -1,6 +1,6 @@
 use crate::ops::audio::transformer::{
-    apply_gelu_erf, checked_product, full_attention_into, layer_norm, layer_norm_rows,
-    reserved_f32, resize_f32, LayerNormWeights,
+    apply_gelu_erf, apply_gelu_erf_exact, checked_product, full_attention_into, layer_norm,
+    layer_norm_rows, reserved_f32, resize_f32, LayerNormWeights,
 };
 #[cfg(test)]
 use crate::ops::audio::transformer::{attention_softmax, transpose_value_head};
@@ -1392,7 +1392,7 @@ fn audio_ffn(
         &mut scratch.q8,
         &mut scratch.scales,
     )?;
-    apply_gelu_erf(&mut scratch.ffn_up)?;
+    apply_gelu_erf_exact(&mut scratch.ffn_up)?;
     down.project(
         &scratch.ffn_up,
         rows,
@@ -1430,7 +1430,7 @@ fn audio_projector(
         &mut scratch.q8,
         &mut scratch.scales,
     )?;
-    apply_gelu_erf(&mut scratch.ffn_up)?;
+    apply_gelu_erf_exact(&mut scratch.ffn_up)?;
     second.project(
         &scratch.ffn_up,
         rows,

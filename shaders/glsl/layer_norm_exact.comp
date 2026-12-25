@@ -1,5 +1,8 @@
 #version 450
 #extension GL_ARB_gpu_shader_fp64 : enable
+#extension GL_GOOGLE_include_directive : require
+#include "f32_divide.glsl"
+#include "f32_norm.glsl"
 
 // Layer normalization over one row, with the **host's** arithmetic.
 //
@@ -150,14 +153,12 @@ void main() {
             }
             acc = acc + tail;
             precise float variance = float(acc / double(pc.width));
-            // `precise` keeps the compiler from folding the division and
-            // the square root into an approximate reciprocal square root:
-            // the host's `1.0 / (variance + epsilon).sqrt()` is two
-            // correctly rounded operations.
-            precise float shifted = variance + pc.eps;
-            precise float root = sqrt(shifted);
-            precise float inverse = 1.0 / root;
-            inverse_std = inverse;
+            // The host computes `1.0 / (variance + epsilon).sqrt()` -- two
+            // correctly rounded operations.  The GPU's `1.0 / sqrt` is not
+            // correctly rounded (a few ULP), which is enough to flip an
+            // int8 byte in the Q8_0 path, so the exact helpers do the
+            // rounding the host does.
+            inverse_std = inverse_sqrt_f32(variance + pc.eps);
         }
     } else {
         if (lane == 0u) {
@@ -191,14 +192,12 @@ void main() {
             }
             acc = acc + tail;
             precise float variance = float(acc / double(pc.width));
-            // `precise` keeps the compiler from folding the division and
-            // the square root into an approximate reciprocal square root:
-            // the host's `1.0 / (variance + epsilon).sqrt()` is two
-            // correctly rounded operations.
-            precise float shifted = variance + pc.eps;
-            precise float root = sqrt(shifted);
-            precise float inverse = 1.0 / root;
-            inverse_std = inverse;
+            // The host computes `1.0 / (variance + epsilon).sqrt()` -- two
+            // correctly rounded operations.  The GPU's `1.0 / sqrt` is not
+            // correctly rounded (a few ULP), which is enough to flip an
+            // int8 byte in the Q8_0 path, so the exact helpers do the
+            // rounding the host does.
+            inverse_std = inverse_sqrt_f32(variance + pc.eps);
         }
     }
     barrier();

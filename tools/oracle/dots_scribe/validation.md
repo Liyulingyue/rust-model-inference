@@ -147,7 +147,7 @@ host.  Measured over the 104-token window:
 | --- | --- | --- |
 | the convolution stack | 0.49 s | 0.49 s (the host) |
 | the Transformer and the projector | **3.86 s** | **0.31 s** (12x) |
-| the audio embeddings' relative L2 against the host's | -- | **8.7e-7** (the largest absolute difference is 7.1e-8) |
+| the audio embeddings' relative L2 against the host's | -- | **6.19e-7** (the largest absolute difference is 4.9e-8) |
 | the answer | -- | **byte identical** |
 
 The LayerNorm is a **transcription of the host's arithmetic**
@@ -157,18 +157,33 @@ The LayerNorm is a **transcription of the host's arithmetic**
 needs `shaderFloat64`; a device without it keeps the fast shader, which the
 float weights still pass the gate with.
 
-The device reduces in a different order -- the matmul kernels reduce across
-lanes, the attention's softmax is online -- so the two sides are not bit
-for bit equal.  They are equal to within the rounding: the relative L2 of
-the embeddings is 8.7e-7 and the answer is byte identical.  The gate is in
-`src/models/qwen3/asr/device_tests.rs` (relative L2 <= 1e-5), and it runs
+The GELU is a transcription too (`bias_gelu_exact.comp`), and here the
+**host** moved first: the host's `gelu_erf` used libc's `erff`, which is
+**platform dependent** (on this Windows host the UCRT and the Linux glibc
+differ by 1 to 4 ULP on 60% of the inputs), so a transcription of it would
+have needed one shader per platform.  The host now uses `gelu_erf_exact`, a
+23-term Chebyshev polynomial for `erf` in f64 (whose f32 rounding is the
+correctly rounded value), and the shader transcribes that.  The two sides
+are therefore bit for bit equal on **every** platform, and the host is no
+longer platform dependent either.
+
+The host's own numbers moved with that change, so the transcripts were
+re-measured: four recordings (synthesized with the repository's PiVo TTS)
+transcribe **byte identically** before and after.
+
+The device still reduces in a different order -- the matmul kernels reduce
+across lanes, the attention's softmax is online -- so the two sides are not
+bit for bit equal.  They are equal to within the rounding: the relative L2
+of the embeddings is 6.19e-7 and the answer is byte identical.  The gate is
+in `src/models/qwen3/asr/device_tests.rs` (relative L2 <= 1e-5), and it runs
 against this checkpoint with `RMI_QWEN3A_MMPROJ` set.
 
-Four shaders are new for this path (`shaders/glsl/`): `layer_norm_exact.comp`
+Five shaders are new for this path (`shaders/glsl/`): `layer_norm_exact.comp`
 (the host's LayerNorm, transcribed), `layer_norm.comp` (the fast LayerNorm
 for devices without `shaderFloat64`), `add_bias.comp` (the bias of a
-projection, which the projection kernels do not carry) and the repository's
-`bias_gelu.comp` (the upstream's `erf` GELU, reused).
+projection, which the projection kernels do not carry), `bias_gelu_exact.comp`
+(the host's GELU, transcribed) and the repository's `bias_gelu.comp` (the
+upstream's `erf` GELU, reused).
 
 The weights go to the device **as they are**: the GGUF stores a projection
 row-major `[n_out][n_in]`, and that is the layout the shared matmul kernels
@@ -178,13 +193,14 @@ read, so the host does not repack 600 MB.
 The Q8_0 activation quantization is chaotically sensitive -- an int8 byte
 carries 8 bits, so a value that moves by one ULP can cross a rounding
 boundary and flip its byte; one flipped byte moves its row by about 2e-4
-and the next layer amplifies it.  With the exact LayerNorm in place one
-flip is still left, and it comes from the GELU (the device's
-`bias_gelu.comp` is an A-S 7.1.26 approximation, the host's is libc
-`erff`): the two sides' embeddings are **3.8e-2** apart.  The transcript
-still comes out byte identical on the three recordings measured, but the
-embeddings are a different model's, so the device path is open to the
-**float** formats (F16/BF16) only; see TODO-146.
+and the next layer amplifies it.  With the exact LayerNorm and the exact
+GELU in place, the attention is the **only** place the two sides still
+diverge (the device's softmax is online, the host's is materialized; they
+differ by 2e-7 to 5e-7 relative), and that is enough to flip a byte: the
+two sides' embeddings are **3.74e-2** apart.  The transcript still comes
+out byte identical on the four recordings measured, but the embeddings are
+a different model's, so the device path is open to the **float** formats
+(F16/BF16) only; see TODO-146.
 
 ### The text tower
 
