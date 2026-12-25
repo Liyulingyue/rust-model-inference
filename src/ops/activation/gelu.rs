@@ -399,12 +399,8 @@ unsafe fn gelu_inplace_neon(values: &mut [f32]) {
         let one = vdupq_n_f32(1.0);
         let lin = vaddq_f32(x, vmulq_f32(c, x3));
         let inner = vmulq_f32(sq2opi, lin);
-        let mut buf = [0.0f32; 4];
-        vst1q_f32(buf.as_mut_ptr(), inner);
-        for value in &mut buf {
-            *value = value.tanh();
-        }
-        let y = vld1q_f32(buf.as_ptr());
+        // The tangent is the platform's own kernel, four values at a time.
+        let y = crate::ops::math::tanh_exact::tanh_four(inner);
         let one_plus_y = vaddq_f32(one, y);
         let result = vmulq_f32(half, vmulq_f32(x, one_plus_y));
         vst1q_f32(values.as_mut_ptr().add(i), result);

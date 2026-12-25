@@ -3,6 +3,7 @@
 pub mod exp;
 pub mod sigmoid;
 pub mod tanh;
+pub mod tanh_exact;
 pub mod torch28;
 
 pub use exp::{exp_approx_inplace, exp_inplace};
