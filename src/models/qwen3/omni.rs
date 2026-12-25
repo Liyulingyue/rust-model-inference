@@ -74,6 +74,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 k: AudioLinear::load(
                     &source,
@@ -82,6 +83,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 v: AudioLinear::load(
                     &source,
@@ -90,6 +92,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 output: AudioLinear::load(
                     &source,
@@ -98,6 +101,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 ln2: LayerNormWeights::load(source.as_ref(), &format!("{prefix}.ln2"), &hidden)?,
                 up: AudioLinear::load(
@@ -107,6 +111,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.ffn,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 down: AudioLinear::load(
                     &source,
@@ -115,6 +120,7 @@ impl Qwen25OmniAudioModel {
                     config.ffn,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
             });
         }
@@ -126,6 +132,7 @@ impl Qwen25OmniAudioModel {
             config.hidden,
             config.projection,
             GGMLType::F16,
+            config.layers,
         )?;
         Ok(Self {
             _source: source,

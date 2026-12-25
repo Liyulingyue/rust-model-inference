@@ -1,6 +1,8 @@
 //! Stateless audio transformer operations shared by audio encoders.
 use crate::core::tensor::{load_f32_tensor, TensorSource};
-use crate::ops::{dot_f32, gelu_erf, sum_f32, sum_sq_centered_f32};
+use crate::ops::{
+    dot_f32, dot_f32_reference_order, gelu_erf, gelu_erf_exact, sum_f32, sum_sq_centered_f32,
+};
 
 #[cfg(test)]
 mod tests {
@@ -167,8 +169,60 @@ pub(crate) fn apply_gelu_erf(values: &mut [f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// `apply_gelu_erf`, with `erf` evaluated by the portable polynomial.
+///
+/// The Qwen3-ASR audio tower's GELU: the device's `bias_gelu_exact.comp`
+/// transcribes `gelu_erf_exact`, so the two sides agree bit for bit on
+/// every platform.  libc's `erff` differs between glibc and the UCRT (1 to
+/// 4 ULP on 60% of the inputs), and the tower's Q8_0 activation
+/// quantization turns a one-ULP difference into a flipped int8 byte.
+pub(crate) fn apply_gelu_erf_exact(values: &mut [f32]) -> Result<(), String> {
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+        return Err("Invalid audio GELU input".into());
+    }
+    for value in values {
+        *value = gelu_erf_exact(*value);
+        if !value.is_finite() {
+            return Err("Non-finite audio GELU output".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn attention_softmax(scores: &mut [f32]) -> Result<(), String> {
     crate::ops::softmax_inplace(scores);
+    if scores.iter().any(|score| !score.is_finite()) {
+        return Err("Invalid attention softmax".into());
+    }
+    Ok(())
+}
+
+/// `attention_softmax`, with the exponential the device can reproduce.
+///
+/// The Qwen3-ASR audio tower's attention: the device's `attention_exact.comp`
+/// transcribes this, so the two sides agree bit for bit on every platform.
+/// libc's `expf` is platform dependent -- the glibc and the UCRT
+/// implementations differ by about one ULP on a few percent of the inputs --
+/// and the tower's Q8_0 activation quantization turns a one-ULP difference
+/// into a flipped int8 byte (TODO-146).
+///
+/// The order is the host's: the row maximum, then the exponential of every
+/// score below it, then the sum of those in **token order** in f64, then
+/// `1 / sum` rounded to f32, then every score multiplied by it.
+pub(crate) fn attention_softmax_exact(scores: &mut [f32]) -> Result<(), String> {
+    if scores.is_empty() {
+        return Err("Invalid attention softmax".into());
+    }
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f64;
+    for score in scores.iter_mut() {
+        *score = crate::ops::math::exp_exact(*score - max);
+        sum += f64::from(*score);
+    }
+    let scale = (1.0 / sum) as f32;
+    for score in scores.iter_mut() {
+        *score *= scale;
+    }
     if scores.iter().any(|score| !score.is_finite()) {
         return Err("Invalid attention softmax".into());
     }
@@ -248,6 +302,89 @@ pub(crate) fn full_attention_into(
             for dimension in 0..head_dim {
                 let column = &value_columns[dimension * tokens..(dimension + 1) * tokens];
                 output_row[dimension] = dot_f32(column, scores, tokens);
+            }
+        }
+    }
+    if output.iter().any(|value| !value.is_finite()) {
+        return Err("Non-finite attention output".into());
+    }
+    Ok(())
+}
+
+/// `full_attention_into`, in the order the device's exact attention shader
+/// reproduces.
+///
+/// The Qwen3-ASR audio tower's attention (TODO-146).  It differs from
+/// `full_attention_into` in the two places where the host's arithmetic is
+/// machine dependent:
+///
+/// * the two dot products use `dot_f32_reference_order`, the one reduction
+///   order every architecture computes, instead of `dot_f32`, whose order
+///   follows the machine it runs on;
+/// * the softmax uses `attention_softmax_exact`, whose exponential is the
+///   portable one the shader transcribes, instead of libc's.
+///
+/// On an x86 host with AVX2 and FMA the dots are bit for bit what `dot_f32`
+/// computes; the exponential is the one thing that moves, and it moves by
+/// at most one ULP on the few percent of the inputs where libc's `expf` is
+/// not the correctly rounded value.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn full_attention_exact_into(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    scores: &mut Vec<f32>,
+    output: &mut Vec<f32>,
+) -> Result<(), String> {
+    if tokens == 0 || heads == 0 || head_dim == 0 {
+        return Err("Attention dimensions must be non-zero".into());
+    }
+    let width = checked_product("attention width", heads, head_dim)?;
+    let len = checked_product("attention values", tokens, width)?;
+    if query.len() != len
+        || key.len() != len
+        || value.len() != len
+        || query
+            .iter()
+            .chain(key)
+            .chain(value)
+            .any(|value| !value.is_finite())
+    {
+        return Err("Invalid full attention tensors".into());
+    }
+    resize_f32(scores, "attention scores", tokens)?;
+    resize_f32(output, "attention output", len)?;
+    let value_columns_len = checked_product("attention value columns", tokens, head_dim)?;
+    let mut value_columns = reserved_f32("attention value columns", value_columns_len)?;
+    output.fill(0.0);
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    for head in 0..heads {
+        transpose_value_head(value, tokens, width, head, head_dim, &mut value_columns);
+        for query_token in 0..tokens {
+            let query_start = query_token * width + head * head_dim;
+            let query_head = &query[query_start..query_start + head_dim];
+            for key_token in 0..tokens {
+                let key_start = key_token * width + head * head_dim;
+                let dot = dot_f32_reference_order(
+                    query_head,
+                    &key[key_start..key_start + head_dim],
+                    head_dim,
+                );
+                let score = dot * scale;
+                if !score.is_finite() {
+                    return Err("Non-finite attention score".into());
+                }
+                scores[key_token] = score;
+            }
+            attention_softmax_exact(&mut scores[..tokens])?;
+            let output_start = query_token * width + head * head_dim;
+            let output_row = &mut output[output_start..output_start + head_dim];
+            for dimension in 0..head_dim {
+                let column = &value_columns[dimension * tokens..(dimension + 1) * tokens];
+                output_row[dimension] = dot_f32_reference_order(column, scores, tokens);
             }
         }
     }

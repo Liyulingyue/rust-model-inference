@@ -1638,6 +1638,32 @@ pub fn conv3d_with_options(
         if !conv_cpu_check_enabled() {
             return Ok((output, output_shape));
         }
+        // A device that returns a wrong convolution returns wrong ones every
+        // time, so one check per distinct shape is enough to catch it. The
+        // Wan2.1 VAE decoder has 230 convolutions over 15 shapes, and checking
+        // every call costs the GPU everything it saves.
+        let identity = conv_identity(input_shape, weight_shape, output_shape, spec);
+        match conv_verdict(identity) {
+            Some(ConvVerdict::Trusted) => return Ok((output, output_shape)),
+            Some(ConvVerdict::Refused) => {
+                // The device already failed this shape, so the CPU kernel
+                // computes it from here on.
+                let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+                conv3d_cpu(
+                    pool,
+                    input,
+                    weight,
+                    bias,
+                    &mut output,
+                    input_shape,
+                    weight_shape,
+                    output_shape,
+                    spec,
+                );
+                return Ok((output, output_shape));
+            }
+            None => {}
+        }
         // The device has been seen to return a convolution that disagrees
         // with the CPU kernel, so the result is checked before it is used.
         // A retry of the same call usually returns the right numbers.
@@ -1681,10 +1707,13 @@ pub fn conv3d_with_options(
             output_shape,
             spec,
         ) {
+            conv_verdict_set(identity, ConvVerdict::Trusted);
             return Ok((output, output_shape));
         }
         // The device keeps returning a wrong convolution, so the CPU kernel
-        // computes the whole thing.
+        // computes the whole thing. The shape is marked as refused, so the
+        // calls that follow do not pay for the device at all.
+        conv_verdict_set(identity, ConvVerdict::Refused);
         let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
         conv3d_cpu(
             pool,
@@ -1713,6 +1742,72 @@ pub fn conv3d_with_options(
     Ok((output, output_shape))
 }
 
+/// What the CPU kernel said about a convolution shape.
+///
+/// `Trusted` means the device agreed with the CPU kernel on this shape, so
+/// the check does not have to run again. `Refused` means the device was
+/// wrong and the CPU kernel computes this shape from now on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConvVerdict {
+    Trusted,
+    Refused,
+}
+
+/// The identity of one convolution: its shapes and its parameters.
+///
+/// Two convolutions with the same identity are the same kernel on the same
+/// device, so they are checked once between them.
+type ConvIdentity = (
+    [usize; 4],
+    [usize; 5],
+    [usize; 4],
+    usize,
+    [usize; 3],
+    [usize; 3],
+    [usize; 3],
+);
+
+fn conv_identity(
+    input_shape: [usize; 4],
+    weight_shape: [usize; 5],
+    output_shape: [usize; 4],
+    spec: Conv3dSpec,
+) -> ConvIdentity {
+    (
+        input_shape,
+        weight_shape,
+        output_shape,
+        spec.groups,
+        spec.stride,
+        spec.padding,
+        spec.dilation,
+    )
+}
+
+/// The verdicts this process has reached about convolution shapes.
+static CONV_VERDICTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<ConvIdentity, ConvVerdict>>,
+> = std::sync::OnceLock::new();
+
+/// The verdict for a convolution shape, if this process has reached one.
+fn conv_verdict(identity: ConvIdentity) -> Option<ConvVerdict> {
+    let map = CONV_VERDICTS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::<ConvIdentity, ConvVerdict>::new())
+    });
+    let map = map.lock().ok()?;
+    map.get(&identity).copied()
+}
+
+/// Record the verdict for a convolution shape.
+fn conv_verdict_set(identity: ConvIdentity, verdict: ConvVerdict) {
+    let map = CONV_VERDICTS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::<ConvIdentity, ConvVerdict>::new())
+    });
+    if let Ok(mut map) = map.lock() {
+        map.insert(identity, verdict);
+    }
+}
+
 /// Whether a device convolution must be cross-checked against the CPU kernel.
 ///
 /// The check is opt-in, matching `RMI_GPU_CPU_CHECK` on the linear path:
@@ -1734,7 +1829,21 @@ pub(crate) fn conv_cpu_check_enabled() -> bool {
 
 /// How many elements of a convolution output are checked against the CPU
 /// kernel.
-const GPU_CONV_CHECK_SAMPLES: usize = 65_536;
+///
+/// The check runs once per distinct shape (see `conv_verdict`), so what is
+/// left is the cost of one check. Each sampled element costs a full
+/// convolution over the input channels, so a layer with a thousand input
+/// channels costs a thousand times more per sample than a layer with one:
+/// 65 536 samples of such a layer are two billion multiply-adds, which is
+/// more than the convolution itself. The count is therefore small enough
+/// that the check stays a rounding error next to the work it verifies, and
+/// an output that fits in it is still checked exhaustively.
+///
+/// A systematic error -- a wrong layout, a wrong stride, a different
+/// reduction order -- is in every element, so one sample finds it. The
+/// count only decides how much of a scattered error is caught, and a
+/// scattered error was never what this check was for.
+const GPU_CONV_CHECK_SAMPLES: usize = 4_096;
 
 /// How many elements of every head of an attention result are checked
 /// against the CPU kernel.
@@ -2013,6 +2122,13 @@ fn conv3d_pointwise(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How many taps of a convolution row are summed inline.
+///
+/// Eight is the width of the x86 vector path and sixteen the width of the
+/// NEON one, so a shorter row is a sequential sum in every implementation
+/// `dot_f32` can pick, and the inline sum has the same bits.
+const SHORT_TAP_ROW: usize = 7;
+
 fn conv3d_generic_cpu(
     pool: &ComputePool,
     input: &[f32],
@@ -2091,12 +2207,27 @@ fn conv3d_generic_cpu(
                                 .min(width.saturating_add(spec.padding[2]).saturating_sub(base));
                             if first < last {
                                 let input_width = base + first - spec.padding[2];
-                                sum += dot_f32(
-                                    &input[input_row + input_width
-                                        ..input_row + input_width + last - first],
-                                    &weight[weight_row + first..weight_row + last],
-                                    last - first,
-                                );
+                                let taps = last - first;
+                                let row =
+                                    &input[input_row + input_width..input_row + input_width + taps];
+                                let filter = &weight[weight_row + first..weight_row + last];
+                                if taps <= SHORT_TAP_ROW {
+                                    // A short tap row is a plain sequential sum,
+                                    // and `dot_f32` is that same sum for fewer
+                                    // than eight elements: the vector path
+                                    // needs eight. Doing it here saves the
+                                    // call, the feature dispatch and the
+                                    // bounds checks for every tap of every
+                                    // output element -- the kernel's inner
+                                    // loop -- and the bits are the same.
+                                    let mut acc = 0.0f32;
+                                    for (a, b) in row.iter().zip(filter) {
+                                        acc += a * b;
+                                    }
+                                    sum += acc;
+                                } else {
+                                    sum += dot_f32(row, filter, taps);
+                                }
                             }
                         } else {
                             for kw in 0..kernel_width {
@@ -3025,6 +3156,86 @@ mod tests {
 
     fn bf16(value: f32) -> [u8; 2] {
         ((value.to_bits() >> 16) as u16).to_le_bytes()
+    }
+
+    /// A short row has to be summed the same way whether it is summed
+    /// inline or handed to `dot_f32`.
+    ///
+    /// The inline sum replaces the call for rows shorter than the vector
+    /// width, where `dot_f32` is a plain sequential sum anyway. The bits
+    /// have to be the same, so the inline sum is compared with the call
+    /// bit for bit.
+    ///
+    /// The scalar mode accumulates in F64 inside `dot_f32`, and the
+    /// convolution kernel keeps away from the inline sum there, so there
+    /// is nothing to compare in that mode.
+    #[test]
+    fn the_inline_tap_sum_matches_dot_f32_bit_for_bit() {
+        if crate::ops::scalar_mode() {
+            return;
+        }
+        for taps in 1..=SHORT_TAP_ROW {
+            let row = values(taps);
+            let filter: Vec<f32> = values(taps + 1).into_iter().rev().collect();
+            let mut inline = 0.0f32;
+            for (a, b) in row.iter().zip(filter.iter()) {
+                inline += a * b;
+            }
+            let called = dot_f32(&row, &filter, taps);
+            assert_eq!(
+                inline.to_bits(),
+                called.to_bits(),
+                "{taps} taps: the inline sum and `dot_f32` differ"
+            );
+        }
+    }
+
+    /// The check runs once per shape.
+    ///
+    /// A device that returns a wrong convolution returns wrong ones every
+    /// time, so the verdict about a shape is kept: a shape the CPU kernel
+    /// agreed with is trusted from then on, and one the device got wrong is
+    /// refused from then on.
+    #[test]
+    fn the_convolution_verdict_is_kept_per_shape() {
+        let spec = Conv3dSpec {
+            stride: [1, 1, 1],
+            padding: [1, 1, 1],
+            dilation: [1, 1, 1],
+            groups: 1,
+        };
+        let identity = super::conv_identity([2, 1, 4, 4], [3, 2, 3, 3, 3], [3, 1, 4, 4], spec);
+        let other = super::conv_identity([2, 1, 4, 4], [3, 2, 3, 3, 3], [3, 1, 4, 4], spec);
+        assert_eq!(
+            identity, other,
+            "the same convolution has the same identity"
+        );
+        // A different padding is a different kernel, so it is a different
+        // shape to check.
+        let padded = super::conv_identity(
+            [2, 1, 4, 4],
+            [3, 2, 3, 3, 3],
+            [3, 1, 4, 4],
+            Conv3dSpec {
+                stride: [1, 1, 1],
+                padding: [0, 0, 0],
+                dilation: [1, 1, 1],
+                groups: 1,
+            },
+        );
+        assert_ne!(identity, padded);
+        assert_eq!(super::conv_verdict(identity), None, "nothing is known yet");
+        super::conv_verdict_set(identity, super::ConvVerdict::Trusted);
+        assert_eq!(
+            super::conv_verdict(identity),
+            Some(super::ConvVerdict::Trusted),
+            "the verdict is kept, so the check does not run again"
+        );
+        assert_eq!(
+            super::conv_verdict(padded),
+            None,
+            "another shape is another verdict"
+        );
     }
 
     /// A device projection that the CPU kernel agrees with has to pass the

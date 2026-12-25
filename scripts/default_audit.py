@@ -87,6 +87,7 @@ BASELINE = [
     "src/models/cohere_asr_v2/alignment.rs::Alignment",
     "src/models/cohere_asr_v2/mod.rs::TranscribeOptions",
     "src/models/dflash/trunk/session.rs::DsparkDraft",
+    "src/models/dots_scribe/runtime.rs::ScribeOptions",
     "src/models/diffusion/abot_world_iris/dit.rs::Kv",
     "src/models/diffusion/abot_world_iris/dit.rs::LayerCache",
     "src/models/diffusion/abot_world_iris/fantasy.rs::Cache",
@@ -191,6 +192,8 @@ BASELINE = [
     "src/models/unlimited_svg/decoder.rs::Cache",
     "src/models/vela3/decoder.rs::DecisionUsage",
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
+    # Empty scratch vectors are a legal starting state; the first step resizes them.
+    "src/models/voxlock/weights.rs::LstmScratch",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
     # The first microphone window has no previous FFT columns to reuse.

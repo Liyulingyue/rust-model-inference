@@ -197,6 +197,14 @@ struct Inner {
     /// the common case -- a pool that is used back to back -- does not pay
     /// for the parking machinery at all.
     parked: AtomicUsize,
+    /// Whether the workers should stay awake while they have nothing to do.
+    ///
+    /// A parked worker costs tens of microseconds to wake, and a path that
+    /// leaves the pool untouched for a whole layer pays that on the host's
+    /// next parallel region. The device chain sets this while it runs: the
+    /// host has nothing to do between the layers, so the workers may as well
+    /// keep their cores.
+    keep_warm: AtomicBool,
     /// The pool this worker belongs to.
     ///
     /// The worker marks the pool as the one its job runs under, so a job
@@ -249,6 +257,7 @@ impl ComputePool {
                     park: std::sync::Mutex::new(()),
                     park_signal: std::sync::Condvar::new(),
                     parked: AtomicUsize::new(0),
+                    keep_warm: AtomicBool::new(false),
                     id,
                     #[cfg(feature = "vulkan")]
                     gpu_matmul_disabled: AtomicBool::new(false),
@@ -275,6 +284,7 @@ impl ComputePool {
             park: std::sync::Mutex::new(()),
             park_signal: std::sync::Condvar::new(),
             parked: AtomicUsize::new(0),
+            keep_warm: AtomicBool::new(false),
             id,
             #[cfg(feature = "vulkan")]
             gpu_matmul_disabled: AtomicBool::new(false),
@@ -309,6 +319,18 @@ impl ComputePool {
 
     pub fn n_threads(&self) -> usize {
         self.n_threads
+    }
+
+    /// Whether the workers should keep their cores while they are idle.
+    ///
+    /// A device path that leaves the pool untouched for a whole layer pays
+    /// for the wake-up on the host's next parallel region: the workers
+    /// park after two milliseconds, and the sparse attention's region then
+    /// starts tens of microseconds late per worker. The device chain sets
+    /// this while it runs, because the host has nothing to do between the
+    /// layers and the workers may as well keep their cores.
+    pub fn set_keep_warm(&self, keep_warm: bool) {
+        self.inner.keep_warm.store(keep_warm, Ordering::Relaxed);
     }
 
     /// Whether this thread is running a job of this pool right now.
@@ -600,6 +622,14 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
             if yields > 0 {
                 yields -= 1;
                 std::thread::yield_now();
+                continue;
+            }
+            if inner.keep_warm.load(Ordering::Relaxed) {
+                // The pool is expected to be used again soon, so the worker
+                // keeps its core instead of parking: waking a parked worker
+                // costs tens of microseconds, which is more than the
+                // attention's parallel region saves.
+                yields = WAIT_YIELDS;
                 continue;
             }
             // Park until the dispatcher publishes a new epoch. The epoch is

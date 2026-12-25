@@ -1,0 +1,24 @@
+#version 450
+
+// Add a bias to every row of a region.
+//
+// The bias holds one row's worth of values, and the region holds many rows:
+// the x dispatch walks the row, the y dispatch the column.  The projection
+// kernels do not carry a bias, so the affine part of a projection is added
+// here.
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint target_word;
+    uint bias_word;
+    uint width;
+} pc;
+
+void main() {
+    uint column = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (column >= pc.width) return;
+    uint index = gl_WorkGroupID.y * pc.width + column;
+    arena.data[pc.target_word + index] = arena.data[pc.target_word + index]
+        + arena.data[pc.bias_word + column];
+}

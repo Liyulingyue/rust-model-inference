@@ -67,7 +67,7 @@ impl Kind {
             (Self::Wan21, ComputePolicy::Vulkan) => Some(
                 "compute requested=Vulkan backend=partial arch=wan21 offload=linear,dit_attention \
                  cpu=umt5_relative_bias_attention,rope,normalization,sampler \
-                 vae=shared_cpu_vulkan conv_check=cpu",
+                 vae=shared_cpu_vulkan conv_check=cpu_once_per_shape",
             ),
             _ => None,
         }
