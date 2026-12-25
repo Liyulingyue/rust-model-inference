@@ -87,6 +87,7 @@ BASELINE = [
     "src/models/cohere_asr_v2/alignment.rs::Alignment",
     "src/models/cohere_asr_v2/mod.rs::TranscribeOptions",
     "src/models/dflash/trunk/session.rs::DsparkDraft",
+    "src/models/dots_scribe/runtime.rs::ScribeOptions",
     "src/models/diffusion/abot_world_iris/dit.rs::Kv",
     "src/models/diffusion/abot_world_iris/dit.rs::LayerCache",
     "src/models/diffusion/abot_world_iris/fantasy.rs::Cache",

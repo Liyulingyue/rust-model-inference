@@ -6753,3 +6753,204 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
 `src/vulkan/dense.rs`（常驻设备图）、TODO-063（JEV 的完整设备路径）、
 TODO-069 / TODO-072（投机解码的设备侧）、#432。
 
+### TODO-142: dots.scribe-mini 的解码约束与量化都还缺
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-24 的 dots.scribe-mini 适配收尾时
+带出；协议、转换器、CLI 与 HTTP 路线已落地，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**现象**：`dots.scribe-mini` 的答案是一个 JSON 对象，上游在**解码**上还有
+两件引擎做不到的事：
+
+1. **XGrammar 的 JSON 约束**——上游把答案的 schema 编译成 XGrammar 语法，
+   用它遮蔽 logits（`dots_scribe/mini_decoding.py` 的
+   `xgr.contrib.hf.LogitsProcessor`）。仓库的 venv 里没有 XGrammar，引擎也
+   没有「语法约束采样」这个东西。
+2. **防复读**——上游的 `TextGuard` 是一个 logits processor：它在 `text`
+   值里看到重复的后缀就把下一次出现的概率压下去；它还压掉「第三个完全
+   一样的片段」。引擎的贪心解码没有 logits processor 的钩子。
+
+⇒ 引擎这一路的答案**可能不是合法 JSON**（`strict_json_ok` 会是 `false`），
+也可能复读。对拍时**两侧都关着**这两条，所以对拍比的是模型行为，不是解码
+器差别。
+
+**还欠的**：
+
+1. **语法约束采样**（引擎侧）——仓库里没有任何「按语法遮蔽 logits」的原语。
+   要做的话，最小的形状是一个**增量式**的 JSON 状态机：每步给合法 token
+   集合打掩码。XGrammar 是现成的实现，但它是 Rust 侧没有的 Python 依赖；
+   自己写一个 JSON 子集的增量状态机是可做的（上游的 schema 只用对象、
+   数组、字符串、数字、整数五种类型），但要接进 `src/ops/generation_runtime.rs`
+   的采样路径。
+2. **防复读**（引擎侧）——比第 1 条小得多：一个「最近 48 个 token 里某个
+   token 出现 12 次以上就罚它」+「最近 16 个 token 是某个短模式的 3–4 次
+   重复就罚它」的 logits 处理器。仓库的采样路径需要一个新的钩子。
+3. **Q4_K_M 的质量验证**——上游只发布 BF16；转换器的 `--quant q8_0` 已就位
+   （未跑），Q4_K_M 还没接。配方照 ACE-Music 那条（见 TODO-140 第 3 条）。
+4. **长录音**——上游的上下文是 81 920 token（音频、时间标记、提示词与输出
+   共享），默认输出预算 22 000 token；仓库的 CLI 默认 `--max-tokens` 远小于
+   那个数，长会议需要显式给。
+5. **设备路径**——**文本塔**在设备上（仓库既有的 `qwen3vl` 设备会话；
+   它的 F32 注意力按 CPU 的顺序归约，所以 logits 与 CPU 逐位一致，答案
+   与 CPU 逐字相同）；**音频塔**仍然只在 CPU 上（这一族没有它的设备
+   路径，CLI 会打 `backend=partial mode=audio`）。但设备的常驻解码器把
+   整个 KV 缓存放在一个 arena 里，arena 随**容量**增长 ⇒ **输出预算在
+   设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token）——见 TODO-145。
+
+**关联**：`src/models/dots_scribe/`（协议层）、
+`src/ops/generation_runtime.rs`（采样路径）、
+`src/app/asr/dots_scribe.rs`（CLI）、`src/app/server/mod.rs`（HTTP）、
+`tools/converter/dots_scribe/`（转换器）、
+`tools/oracle/dots_scribe/`（对拍）、TODO-140（Q4_K_M 的配方）、
+TODO-145（设备 arena 的容量上限）。
+
+### TODO-144: 仓库的 ASR 音频塔把窗口的**补零位置**也算进了注意力
+
+**状态**：⚠️ 已知偏差，未排期。（2026-12-24 的 dots.scribe-mini 适配对拍时
+量出来的；dots.scribe 这一条路线本身已落地，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**现象**：把引擎的音频嵌入与上游的逐点对比（同一段 7.17 s 的录音）：
+
+| 量 | 值 |
+| --- | --- |
+| 形状 | 94 × 2048（两边一致 ✓） |
+| 最大绝对偏差 | 2.5e-2 |
+| 平均绝对偏差 | 4.7e-4 |
+| 相对 L2 | **6.6e-2** |
+| 偏差随行号的变化 | 前 8 行 ≤ 1.8e-3，最后 8 行 7.6e-4 → **2.5e-2**（**越靠后越大**） |
+
+**根因**（已定位，不是猜的）：
+
+* 上游的音频塔只保留**有效**的卷积后位置（`_post_cnn_length`：三次
+  stride-2 向上取整），无效的那些被 mask 掉，**不参与注意力**；
+* 仓库的音频塔（`src/models/qwen3/asr/mel_encoder.rs`）把**窗口里每一个**
+  位置都算进了注意力——包括补零的那些 ⇒ 有效行会被后面的补零位置影响 ⇒
+  偏差**随行号增大** ✓ 与实测一致 ✓。
+
+顺带还有第二个来源：仓库的 log-Mel 与 Whisper 的特征提取器**不是逐位相同**
+的（0.6B 那条 ASR 路线当时只验到「转写文本正确」，没有验过逐位）⇒ 第一行
+就有 1.8e-3 的偏差。
+
+**为什么要记**：这条偏差对 **Qwen3-ASR-0.6B 的既有 ASR 路线同样成立**
+（同一个塔）——它的转写正确，但与上游不是逐位一致；短录音时补零位置少、
+影响小，长录音会变明显。dots.scribe-mini 这一条路线上，它表现为：引擎
+给出的答案**时间戳精确**（与录音逐秒对得上），而上游自己那条路径（把
+XGrammar 与防复读都关掉时）会复读、时间戳漂移。
+
+**要做什么**：
+
+1. **先量**：把塔的注意力改成「按有效位置 mask」（`MelWindow.valid_frames`
+   已经在手 ✓），在 0.6B 的既有录音上跑一遍 ⇒ 看转写文本是否变化、时间戳
+   变化多少、音频嵌入的相对 L2 降到多少。**这是共享代码的改动**，会动到
+   0.6B 的数字 ⇒ 要按「改前/改后」的对照来提交，别混在别的改动里。
+2. **mel 的逐位**：把仓库的 `compute_log_mel` 与 Whisper 的
+   `WhisperFeatureExtractor` 逐点对比（同一段 PCM）⇒ 找出剩下的那 1.8e-3
+   是在哪一步（滤波器、log、归一化、还是窗函数）。
+3. **门**：音频嵌入的相对 L2 ≤ 1e-3（逐位或近逐位），加上 0.6B 与 1.7B 的
+   转写文本不变。
+
+**关联**：`src/models/qwen3/asr/mel_encoder.rs`（塔与注意力）、
+`src/ops/audio/frontend.rs`（log-Mel）、`src/models/dots_scribe/`（这一条
+路线）、`docs/develop/QWEN3_ASR.md`（那篇只验了「文本正确」）、
+TODO-142（dots.scribe 的解码约束）。
+
+### TODO-145: 设备的常驻解码器把 **KV 缓存整个放进一个 arena**，于是输出预算成了设备上的硬上限
+
+**状态**：⚠️ 已知限制，未排期。（2026-12-24 的 dots.scribe-mini 适配
+收尾时量出来的；dots.scribe 这一条路线本身已落地，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**现象**：设备的常驻解码器（`src/vulkan/dense.rs`）给 KV 缓存开**一段
+arena**，而 arena 必须 ≤ 卡的 `maxStorageBufferRange`。arena 随**容量**
+（提示词 + 输出预算）线性增长，于是**输出预算**在设备上有了硬上限：
+
+| 量 | 实测值（RTX 3060 Ti，`maxStorageBufferRange` = 4 294 967 295） |
+| --- | --- |
+| arena 每 token 的开销 | ≈ 233 KB（**F32** 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2 = 229 376 B，加上注意力分数） |
+| arena 的固定部分 | ≈ 22 MB |
+| 装得下的容量 | ≈ 18 300 token |
+| 装得下的输出预算 | ≈ 17 600 token（dots.scribe 的提示词是 675） |
+
+实测的边界：`--max-tokens` 2 048 / 4 096 / 8 192 / 16 384 / 17 600 **通**
+（答案与 CPU 逐字相同），17 800 / 19 000 / 22 000（默认）**不通**
+（`Vulkan arena exceeds max_storage_buffer_range`；17 800 时 arena 是
+4 336 422 400 B，19 000 时是 4 616 588 800 B）。
+
+**为什么它先撞上 1.7B**：0.6B 那族在设备上没问题——它的塔浅（18 层）、
+KV 头维小（896/8/64 ⇒ 每 token 约 1/4），容量上限宽得多。dots.scribe
+的 1.7B 是这一族里第一个**默认输出预算就装不下**的成员（上游的预算是
+22 000 token，为长会议准备的）。
+
+**已经做的**：路线把这条错误讲清楚了（`explain_decode_error`：给出
+token 数与该动的旋钮 `--max-tokens`），`--compute auto` 则退回 CPU，
+两种情况答案逐字相同。
+
+**要做什么**：
+
+1. **F16 的设备 KV 缓存**——arena 里那段 KV 是 **F32** 的（`kv_k` /
+   `kv_v` 都是 `f32_region`），而 host 侧的 KV 本来就可以是 F16
+   （`KvFormat::F16`）。把它做成 F16 ⇒ arena 每 token 的开销减半 ⇒
+   容量上限翻倍（≈ 36 600 token），默认预算就装得下了。**这是共享代码的
+   改动**（`src/vulkan/ops.rs` 的 arena 布局 + 注意力 kernel 要读 F16
+   的缓存）⇒ 要按「改前/改后」的对照来提交。
+2. **或者**：把 KV 缓存挪出常驻 arena（仓库已有 `external_kv` 那条路，
+   但它只对 F32 常驻那套生效）⇒ arena 只留激活，容量不再是约束。
+3. **门**：设备与 CPU 的 logits 仍然逐位一致（现在就是），且在
+   `--max-tokens 22 000`（默认预算）下设备路径能跑完一段长录音。
+
+**关联**：`src/vulkan/dense.rs`（arena 布局）、`src/vulkan/ops.rs`
+（`build_rows_with_attention` 的 `kv_k` / `kv_v` 区域）、
+`src/models/qwen3/trunk/session.rs`（容量与 KV 格式）、
+`src/models/dots_scribe/runtime.rs`（错误说明）、
+`docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、
+TODO-142（dots.scribe 的解码约束）。
+
+### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-25 的 dots.scribe-mini 适配收尾时
+量出来的；音频塔的**浮点权重**（F16/BF16）已经有设备路径，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**现象**：音频塔的设备路径（`src/models/qwen3/asr/device.rs`）已经跑通，
+但它只对**浮点权重**开放。0.6B 那族的 mmproj 是 **Q8_0**，设备与主机的
+音频嵌入差 **4%**（相对 L2 0.0527）——每一行都差 4~6%，不是逐层累积的
+漂移，而是第一层就已经不同。
+
+| 权重 | 设备与主机的音频嵌入（相对 L2） |
+| --- | --- |
+| BF16（dots.scribe-mini 的 mmproj） | **9.4e-7** ✓ |
+| Q8_0（0.6B 那族的 mmproj） | **5.3e-2** ✗ |
+
+**已经查到的**：BF16 那一侧说明**管线的结构是对的**（同样的算子、同样的
+布局、同样的顺序），所以差在 **Q8_0 专属**的那一步——激活的 Q8_0 量化
+与/或设备的 Q8_0 matmul（`token_rows > 1` 时走的是 tiled 的那条路）。
+
+两边各自的契约是清楚的：
+
+* 主机（`src/models/qwen3/asr/mel_encoder.rs`）：`quantize_q8_0_into` 把
+  激活量化成 int8 + **F16 收窄**的 scale，再用 `forward_prepared` 做
+  int32 点积；
+* 设备（`src/vulkan/ops.rs`）：`quantize_q8_0.comp` 量化（模式由主机的
+  归约方式决定），`q8_matmul_tiled_dp4a.comp` 做 int32 点积。
+
+还没查清的是这两者为什么对不上——可能性有：量化的**舍入模式**
+（`round_away` 与 `round_even_stable`）、scale 的收窄、或者 tiled kernel
+的 **block scale** 应用位置。
+
+**要做什么**：
+
+1. **先量**：把 0.6B 的 mmproj 在主机上量化一次，把量化后的 int8 与
+   scale 导出来，再让设备量化同一段激活 ⇒ 逐块比对 int8 与 scale ⇒
+   差在量化还是在点积。
+2. 若差在量化：对齐 `cpu_mode`（`quantize_q8_0.comp` 的模式选择）。
+3. 若差在点积：查 tiled kernel 的 block scale 与主机 `forward_prepared`
+   的乘法顺序。
+4. **门**：Q8_0 的相对 L2 ≤ 1e-5（与 BF16 同一个门），加上 0.6B 的转写
+   文本不变。
+
+**关联**：`src/models/qwen3/asr/device.rs`（设备路径与它的格式门）、
+`src/models/qwen3/asr/mel_encoder.rs`（主机的 Q8_0 路径）、
+`src/vulkan/ops.rs`（Q8_0 的量化与 matmul）、
+`shaders/glsl/quantize_q8_0.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
+`docs/develop/QWEN3_ASR.md`。

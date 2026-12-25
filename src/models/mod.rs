@@ -25,6 +25,7 @@ pub mod dflash;
 pub mod diffusion;
 pub mod dory;
 pub mod dots;
+pub mod dots_scribe;
 pub mod edge0;
 pub mod edgeinstant;
 pub mod embeddinggemma2;

@@ -25,6 +25,22 @@ use crate::ops::audio::frontend::{
     split_mel_windows, AsrAudioError, MelWindow, CHUNK_FRAMES, MEL_BINS, WINDOW_FRAMES,
 };
 
+/// The audio tower's convolution width (`downsample_hidden_size`). Both
+/// published members of the family -- the 0.6B checkpoint and the 1.7B one
+/// behind `dots.scribe-mini` -- use 480, and the mmproj metadata carries no
+/// key for it, so it stays a constant here.
+const CONV_WIDTH: usize = 480;
+
+/// The convolution output's width: `CONV_WIDTH` channels times the 16 mel
+/// bands the three stride-two convolutions leave behind (128 -> 64 -> 32 ->
+/// 16). This is the `conv_out` projection's input width.
+const CONV_OUT_LENGTH: usize = CONV_WIDTH * 16;
+
+/// The position table's length (`max_source_positions`). The upstream's
+/// table is a computed sinusoid, not a parameter, so the length comes from
+/// the checkpoint's config -- and both family members use 1500.
+const POSITION_COUNT: usize = 1500;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Qwen3AudioConfig {
     pub hidden: usize,
@@ -48,10 +64,10 @@ struct F16Tensor {
 }
 
 pub(in crate::models::qwen3) struct AudioLinear {
-    weight: Weight<'static>,
-    input: usize,
-    output: usize,
-    bias: Vec<f32>,
+    pub(in crate::models::qwen3) weight: Weight<'static>,
+    pub(in crate::models::qwen3) input: usize,
+    pub(in crate::models::qwen3) output: usize,
+    pub(in crate::models::qwen3) bias: Vec<f32>,
 }
 
 struct Conv2dWeights {
@@ -72,15 +88,42 @@ pub(crate) struct AudioEmbeddings {
     pub dim: usize,
 }
 
-struct AudioTransformerLayer {
-    ln1: LayerNormWeights,
-    q: AudioLinear,
-    k: AudioLinear,
-    v: AudioLinear,
-    output: AudioLinear,
-    ln2: LayerNormWeights,
-    up: AudioLinear,
-    down: AudioLinear,
+impl AudioEmbeddings {
+    /// Keep the first `tokens` rows.
+    ///
+    /// The upstream keeps only the *valid* post-convolution positions of the
+    /// last chunk (its `_post_cnn_length`), while the tower here keeps
+    /// every position of every chunk.  The positions the upstream keeps are
+    /// the tower's first ones -- the padded input and the convolution are
+    /// the same -- so the surplus sits at the end.
+    pub(crate) fn truncated(&self, tokens: usize) -> Result<Self, String> {
+        if tokens > self.tokens {
+            return Err(format!(
+                "cannot keep {tokens} of the {} audio rows",
+                self.tokens
+            ));
+        }
+        let values = checked_product("audio rows", tokens, self.dim)?;
+        if values > self.values.len() {
+            return Err("audio rows overflow the embeddings".to_string());
+        }
+        Ok(Self {
+            values: self.values[..values].to_vec(),
+            tokens,
+            dim: self.dim,
+        })
+    }
+}
+
+pub(in crate::models::qwen3) struct AudioTransformerLayer {
+    pub(in crate::models::qwen3) ln1: LayerNormWeights,
+    pub(in crate::models::qwen3) q: AudioLinear,
+    pub(in crate::models::qwen3) k: AudioLinear,
+    pub(in crate::models::qwen3) v: AudioLinear,
+    pub(in crate::models::qwen3) output: AudioLinear,
+    pub(in crate::models::qwen3) ln2: LayerNormWeights,
+    pub(in crate::models::qwen3) up: AudioLinear,
+    pub(in crate::models::qwen3) down: AudioLinear,
 }
 
 struct AudioScratch {
@@ -109,6 +152,12 @@ pub struct Qwen3AudioModel {
     post_ln: LayerNormWeights,
     projector_1: AudioLinear,
     projector_2: AudioLinear,
+    /// The Transformer's device session, when the policy asked for one.
+    ///
+    /// The convolution stack stays on the host, so the session owns the
+    /// Transformer and the projector only.
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<Option<super::device::AudioDevice>>,
     #[cfg(test)]
     encoded_window_tokens: std::sync::Mutex<Vec<usize>>,
 }
@@ -128,14 +177,18 @@ impl Qwen3AudioModel {
             &source,
             "a.conv_out.weight",
             None,
-            7680,
+            CONV_OUT_LENGTH,
             config.hidden,
             GGMLType::F16,
+            config.layers,
         )?;
         let positions = load_f32_tensor(
             source.as_ref(),
             "a.position_embd.weight",
-            &[to_u64(config.hidden, "audio hidden width")?, 1500],
+            &[
+                to_u64(config.hidden, "audio hidden width")?,
+                to_u64(POSITION_COUNT, "audio position count")?,
+            ],
         )?;
         let hidden_dim = [to_u64(config.hidden, "audio hidden width")?];
         let mut layers = Vec::new();
@@ -157,6 +210,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 k: AudioLinear::load(
                     &source,
@@ -165,6 +219,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 v: AudioLinear::load(
                     &source,
@@ -173,6 +228,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 output: AudioLinear::load(
                     &source,
@@ -181,6 +237,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 ln2: LayerNormWeights::load(
                     source.as_ref(),
@@ -194,6 +251,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.ffn,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 down: AudioLinear::load(
                     &source,
@@ -202,6 +260,7 @@ impl Qwen3AudioModel {
                     config.ffn,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
             });
         }
@@ -213,6 +272,7 @@ impl Qwen3AudioModel {
             config.hidden,
             config.hidden,
             GGMLType::Q8_0,
+            config.layers,
         )?;
         let projector_2 = AudioLinear::load(
             &source,
@@ -221,6 +281,7 @@ impl Qwen3AudioModel {
             config.hidden,
             config.projection,
             GGMLType::Q8_0,
+            config.layers,
         )?;
         Ok(Self {
             source,
@@ -233,9 +294,68 @@ impl Qwen3AudioModel {
             post_ln,
             projector_1,
             projector_2,
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             #[cfg(test)]
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Put the Transformer's device session in place, when the policy asks
+    /// for one.
+    ///
+    /// The audio tower is a **partial** device path: the convolution stack
+    /// stays on the host whatever the policy says.  So a device that cannot
+    /// host the Transformer is a note, not an error -- the tower runs on the
+    /// host and says so.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device(&self) {
+        self.enable_device_with(crate::compute::ComputePolicy::legacy());
+    }
+
+    /// The same, with the policy spelled out.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device_with(&self, policy: crate::compute::ComputePolicy) {
+        if policy == crate::compute::ComputePolicy::Cpu {
+            return;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("[GPU] Qwen3-ASR audio tower unavailable: {error}");
+                return;
+            }
+        };
+        // The widest window the tower sees: eight chunks of a hundred
+        // frames, thirteen tokens each.
+        let max_tokens = (WINDOW_FRAMES / CHUNK_FRAMES) * 13;
+        match super::device::AudioDevice::new(
+            context,
+            self.config.hidden,
+            self.config.ffn,
+            self.config.heads,
+            self.config.projection,
+            self.config.epsilon,
+            max_tokens,
+            &self.layers,
+            &self.post_ln,
+            &self.projector_1,
+            &self.projector_2,
+        ) {
+            Ok(device) => {
+                if let Ok(mut guard) = self.device.lock() {
+                    *guard = Some(device);
+                }
+                eprintln!("[GPU] Qwen3-ASR audio tower: the Transformer runs on the device");
+            }
+            Err(error) => {
+                eprintln!(
+                    "[GPU] Qwen3-ASR audio tower unavailable: {error}. \
+                     The tower runs on the host."
+                );
+            }
+        }
     }
 
     pub(crate) fn encode(&self, windows: &[MelWindow]) -> Result<AudioEmbeddings, String> {
@@ -300,6 +420,20 @@ impl Qwen3AudioModel {
             .map_err(|_| "Audio test counter poisoned".to_string())?
             .push(hidden.tokens);
         add_position_embeddings(&mut hidden, &self.positions, self.config.hidden)?;
+        #[cfg(feature = "vulkan")]
+        if let Some(values) = self.encode_window_on_device(&hidden)? {
+            eprintln!(
+                "    [enc-window] tokens={} conv={:.3}s device={:.3}s",
+                hidden.tokens,
+                (tw1 - tw0).as_secs_f64(),
+                (std::time::Instant::now() - tw1).as_secs_f64(),
+            );
+            return Ok(AudioEmbeddings {
+                values,
+                tokens: hidden.tokens,
+                dim: self.config.projection,
+            });
+        }
         let head_dim = self
             .config
             .hidden
@@ -427,6 +561,31 @@ impl Qwen3AudioModel {
             tokens: hidden.tokens,
             dim: self.config.projection,
         })
+    }
+
+    /// Run the Transformer and the projector on the device.
+    ///
+    /// `Ok(None)` means the tower has no device session, so the caller runs
+    /// the host path.  A device that fails mid-run is a fallback, not an
+    /// error: the tower is a partial device path, and the host's answer is
+    /// the same one.
+    #[cfg(feature = "vulkan")]
+    fn encode_window_on_device(&self, hidden: &AudioHidden) -> Result<Option<Vec<f32>>, String> {
+        let mut guard = self
+            .device
+            .lock()
+            .map_err(|_| "Audio device lock poisoned".to_string())?;
+        let Some(device) = guard.as_mut() else {
+            return Ok(None);
+        };
+        match device.encode(&hidden.values, hidden.tokens) {
+            Ok(values) => Ok(Some(values)),
+            Err(error) => {
+                eprintln!("[GPU] Qwen3-ASR audio tower: {error}. The tower runs on the host.");
+                *guard = None;
+                Ok(None)
+            }
+        }
     }
 
     fn encode_convolution(&self, window: &MelWindow) -> Result<AudioHidden, String> {
@@ -587,6 +746,7 @@ impl AudioLinear {
         input: usize,
         output: usize,
         kind: GGMLType,
+        audio_layers: usize,
     ) -> Result<Self, String> {
         // Trust the tensor's actual ggml_type when present — some
         // Unsloth re-quantization rounds trip Q8_0 → BF16 (or F16 ↔ BF16)
@@ -601,7 +761,8 @@ impl AudioLinear {
             && matches!(kind, GGMLType::F16 | GGMLType::BF16))
             || (matches!(kind, GGMLType::F16 | GGMLType::BF16)
                 && is_qwen25_omni_audio_linear(weight_name))
-            || (matches!(kind, GGMLType::Q8_0 | GGMLType::BF16) && is_q8_audio_linear(weight_name));
+            || (matches!(kind, GGMLType::Q8_0 | GGMLType::BF16)
+                && is_q8_audio_linear(weight_name, audio_layers));
         if !allowed {
             return Err(format!(
                 "Unsupported audio linear tensor {weight_name} type {kind:?}"
@@ -867,7 +1028,7 @@ fn q8_worker_output_partition(
     Some(start..end)
 }
 
-fn is_q8_audio_linear(name: &str) -> bool {
+fn is_q8_audio_linear(name: &str, layers: usize) -> bool {
     if matches!(name, "mm.a.mlp.1.weight" | "mm.a.mlp.2.weight") {
         return true;
     }
@@ -877,7 +1038,7 @@ fn is_q8_audio_linear(name: &str) -> bool {
     else {
         return false;
     };
-    layer.parse::<usize>().is_ok_and(|layer| layer < 18)
+    layer.parse::<usize>().is_ok_and(|layer| layer < layers)
         && matches!(
             suffix,
             "attn_q.weight"
@@ -1350,11 +1511,16 @@ fn require_bool(source: &dyn TensorSource, key: &str, expected: bool) -> Result<
     }
 }
 
-fn require_u32(source: &dyn TensorSource, key: &str, expected: u32) -> Result<u32, String> {
+/// A metadata value that carries a shape.
+///
+/// The Qwen3-A family has more than one member -- the 0.6B tower and the
+/// 1.7B one behind `dots.scribe-mini` -- so the widths and the depths are
+/// read from the mmproj's own metadata instead of being pinned here.
+fn read_u32(source: &dyn TensorSource, key: &str) -> Result<u32, String> {
     match source.metadata(key) {
-        Some(MetaValue::Uint32(value)) if *value == expected => Ok(*value),
+        Some(MetaValue::Uint32(value)) if *value > 0 => Ok(*value),
         _ => Err(format!(
-            "Invalid Qwen3A metadata {key}: expected {expected}"
+            "Invalid Qwen3A metadata {key}: expected a positive uint32"
         )),
     }
 }
@@ -1406,28 +1572,72 @@ pub(crate) fn validate_qwen3a_source(
     require_string(source, "general.type", "mmproj")?;
     require_bool(source, "clip.has_audio_encoder", true)?;
     require_string(source, "clip.audio.projector_type", "qwen3a")?;
-    let hidden = usize::try_from(require_u32(source, "clip.audio.embedding_length", 896)?)
+    let hidden = usize::try_from(read_u32(source, "clip.audio.embedding_length")?)
         .map_err(|_| "clip.audio.embedding_length does not fit usize")?;
-    let ffn = usize::try_from(require_u32(source, "clip.audio.feed_forward_length", 3584)?)
+    let ffn = usize::try_from(read_u32(source, "clip.audio.feed_forward_length")?)
         .map_err(|_| "clip.audio.feed_forward_length does not fit usize")?;
-    let layers = usize::try_from(require_u32(source, "clip.audio.block_count", 18)?)
+    let layers = usize::try_from(read_u32(source, "clip.audio.block_count")?)
         .map_err(|_| "clip.audio.block_count does not fit usize")?;
-    let heads = usize::try_from(require_u32(source, "clip.audio.attention.head_count", 14)?)
+    let heads = usize::try_from(read_u32(source, "clip.audio.attention.head_count")?)
         .map_err(|_| "clip.audio.attention.head_count does not fit usize")?;
-    let mel_bins = usize::try_from(require_u32(source, "clip.audio.num_mel_bins", 128)?)
+    let mel_bins = usize::try_from(read_u32(source, "clip.audio.num_mel_bins")?)
         .map_err(|_| "clip.audio.num_mel_bins does not fit usize")?;
-    let projection = usize::try_from(require_u32(source, "clip.audio.projection_dim", 1024)?)
+    let projection = usize::try_from(read_u32(source, "clip.audio.projection_dim")?)
         .map_err(|_| "clip.audio.projection_dim does not fit usize")?;
     require_f32(source, "clip.audio.attention.layer_norm_epsilon", 1e-5)?;
 
-    for i in 0..18 {
+    // Every width below comes from the mmproj metadata, so the family's
+    // other member (the 1.7B tower behind `dots.scribe-mini`: d_model 1024,
+    // 24 layers, 16 heads, ffn 4096, projection 2048) loads through the
+    // same path as the 0.6B one (896 / 18 / 14 / 3584 / 1024).
+    let hidden_dim = to_u64(hidden, "audio hidden width")?;
+    let ffn_dim = to_u64(ffn, "audio FFN width")?;
+    let projection_dim = to_u64(projection, "audio projection width")?;
+    let conv_width = to_u64(CONV_WIDTH, "audio convolution width")?;
+    let conv_out_length = to_u64(CONV_OUT_LENGTH, "audio convolution output width")?;
+    let position_count = to_u64(POSITION_COUNT, "audio position count")?;
+
+    // The widths come from the metadata, so the tensors that encode them
+    // are checked against it first: a tensor that drifted is reported
+    // against the key it drifted from, not only against its own name.
+    let mut expect_shape = |name: &str, dims: &[u64], key: &str| -> Result<(), String> {
+        match source.tensor_info(name) {
+            Some(info) if info.dims == dims => Ok(()),
+            Some(info) => Err(format!(
+                "Invalid Qwen3A tensor {name}: shape {:?}; expected {:?} (from {key})",
+                info.dims, dims
+            )),
+            None => Err(format!("Missing Qwen3A tensor: {name}")),
+        }
+    };
+    expect_shape(
+        "a.post_ln.weight",
+        &[hidden_dim],
+        "clip.audio.embedding_length",
+    )?;
+    expect_shape(
+        "a.blk.0.ffn_up.bias",
+        &[ffn_dim],
+        "clip.audio.feed_forward_length",
+    )?;
+    expect_shape(
+        "mm.a.mlp.2.bias",
+        &[projection_dim],
+        "clip.audio.projection_dim",
+    )?;
+
+    for i in 0..layers {
         let prefix = format!("a.blk.{i}");
         for name in ["attn_q", "attn_k", "attn_v", "attn_out"] {
-            require_audio_linear_tensor(source, &format!("{prefix}.{name}.weight"), &[896, 896])?;
+            require_audio_linear_tensor(
+                source,
+                &format!("{prefix}.{name}.weight"),
+                &[hidden_dim, hidden_dim],
+            )?;
             require_tensor(
                 source,
                 &format!("{prefix}.{name}.bias"),
-                &[896],
+                &[hidden_dim],
                 GGMLType::F32,
             )?;
         }
@@ -1435,49 +1645,77 @@ pub(crate) fn validate_qwen3a_source(
             require_tensor(
                 source,
                 &format!("{prefix}.{name}.weight"),
-                &[896],
+                &[hidden_dim],
                 GGMLType::F32,
             )?;
             require_tensor(
                 source,
                 &format!("{prefix}.{name}.bias"),
-                &[896],
+                &[hidden_dim],
                 GGMLType::F32,
             )?;
         }
-        require_audio_linear_tensor(source, &format!("{prefix}.ffn_up.weight"), &[896, 3584])?;
+        require_audio_linear_tensor(
+            source,
+            &format!("{prefix}.ffn_up.weight"),
+            &[hidden_dim, ffn_dim],
+        )?;
         require_tensor(
             source,
             &format!("{prefix}.ffn_up.bias"),
-            &[3584],
+            &[ffn_dim],
             GGMLType::F32,
         )?;
-        require_audio_linear_tensor(source, &format!("{prefix}.ffn_down.weight"), &[3584, 896])?;
+        require_audio_linear_tensor(
+            source,
+            &format!("{prefix}.ffn_down.weight"),
+            &[ffn_dim, hidden_dim],
+        )?;
         require_tensor(
             source,
             &format!("{prefix}.ffn_down.bias"),
-            &[896],
+            &[hidden_dim],
             GGMLType::F32,
         )?;
     }
     for (name, dims, ggml_type) in [
-        ("a.position_embd.weight", &[896, 1500][..], GGMLType::F32),
-        ("a.conv2d.1.weight", &[3, 3, 1, 480][..], GGMLType::F16),
-        ("a.conv2d.1.bias", &[1, 1, 480][..], GGMLType::F32),
-        ("a.conv2d.2.weight", &[3, 3, 480, 480][..], GGMLType::F16),
-        ("a.conv2d.2.bias", &[1, 1, 480][..], GGMLType::F32),
-        ("a.conv2d.3.weight", &[3, 3, 480, 480][..], GGMLType::F16),
-        ("a.conv2d.3.bias", &[1, 1, 480][..], GGMLType::F32),
-        ("a.conv_out.weight", &[7680, 896][..], GGMLType::F16),
-        ("a.post_ln.weight", &[896][..], GGMLType::F32),
-        ("a.post_ln.bias", &[896][..], GGMLType::F32),
-        ("mm.a.mlp.1.bias", &[896][..], GGMLType::F32),
-        ("mm.a.mlp.2.bias", &[1024][..], GGMLType::F32),
+        (
+            "a.position_embd.weight",
+            &[hidden_dim, position_count][..],
+            GGMLType::F32,
+        ),
+        (
+            "a.conv2d.1.weight",
+            &[3, 3, 1, conv_width][..],
+            GGMLType::F16,
+        ),
+        ("a.conv2d.1.bias", &[1, 1, conv_width][..], GGMLType::F32),
+        (
+            "a.conv2d.2.weight",
+            &[3, 3, conv_width, conv_width][..],
+            GGMLType::F16,
+        ),
+        ("a.conv2d.2.bias", &[1, 1, conv_width][..], GGMLType::F32),
+        (
+            "a.conv2d.3.weight",
+            &[3, 3, conv_width, conv_width][..],
+            GGMLType::F16,
+        ),
+        ("a.conv2d.3.bias", &[1, 1, conv_width][..], GGMLType::F32),
+        (
+            "a.conv_out.weight",
+            &[conv_out_length, hidden_dim][..],
+            GGMLType::F16,
+        ),
+        ("a.post_ln.weight", &[hidden_dim][..], GGMLType::F32),
+        ("a.post_ln.bias", &[hidden_dim][..], GGMLType::F32),
+        ("mm.a.mlp.1.bias", &[hidden_dim][..], GGMLType::F32),
+        ("mm.a.mlp.2.bias", &[projection_dim][..], GGMLType::F32),
     ] {
         require_tensor(source, name, dims, ggml_type)?;
     }
-    require_audio_linear_tensor(source, "mm.a.mlp.1.weight", &[896, 896])?;
-    require_audio_linear_tensor(source, "mm.a.mlp.2.weight", &[896, 1024])?;
+    require_audio_linear_tensor(source, "mm.a.mlp.1.weight", &[hidden_dim, hidden_dim])?;
+    require_audio_linear_tensor(source, "mm.a.mlp.2.weight", &[hidden_dim, projection_dim])?;
 
     Ok(Qwen3AudioConfig {
         hidden,
@@ -1913,6 +2151,8 @@ mod tests {
             post_ln: norm(),
             projector_1: zero_q8_linear(hidden, hidden),
             projector_2: zero_q8_linear(hidden, hidden),
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -2280,12 +2520,17 @@ mod tests {
 
     #[test]
     fn audio_linear_loader_accepts_only_fixed_q8_names() {
-        assert!(is_q8_audio_linear("a.blk.0.attn_q.weight"));
-        assert!(is_q8_audio_linear("a.blk.17.ffn_down.weight"));
-        assert!(is_q8_audio_linear("mm.a.mlp.2.weight"));
-        assert!(!is_q8_audio_linear("a.blk.18.attn_q.weight"));
-        assert!(!is_q8_audio_linear("a.blk.x.attn_q.weight"));
-        assert!(!is_q8_audio_linear("a.blk.0.other.weight"));
+        // The window follows the loaded tower's depth: the 0.6B tower has 18
+        // layers, the 1.7B one behind `dots.scribe-mini` has 24.
+        assert!(is_q8_audio_linear("a.blk.0.attn_q.weight", 18));
+        assert!(is_q8_audio_linear("a.blk.17.ffn_down.weight", 18));
+        assert!(!is_q8_audio_linear("a.blk.18.attn_q.weight", 18));
+        assert!(is_q8_audio_linear("a.blk.18.attn_q.weight", 24));
+        assert!(is_q8_audio_linear("a.blk.23.ffn_down.weight", 24));
+        assert!(!is_q8_audio_linear("a.blk.24.attn_q.weight", 24));
+        assert!(is_q8_audio_linear("mm.a.mlp.2.weight", 18));
+        assert!(!is_q8_audio_linear("a.blk.x.attn_q.weight", 18));
+        assert!(!is_q8_audio_linear("a.blk.0.other.weight", 18));
     }
 
     #[test]
@@ -2865,6 +3110,7 @@ mod tests {
                 7680,
                 896,
                 GGMLType::F16,
+                18,
             )
             .unwrap(),
             source,
@@ -2876,6 +3122,8 @@ mod tests {
             },
             projector_1: zero_q8_linear(32, 32),
             projector_2: zero_q8_linear(32, 32),
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         }
     }

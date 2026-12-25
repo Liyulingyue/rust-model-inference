@@ -1,0 +1,254 @@
+# dots.scribe-mini — 实现笔记
+
+`dots-studio/dots.scribe-mini` 是 `Qwen/Qwen3-ASR-1.7B` 的微调版，做的是
+**带说话人分离的转写**：答案不是一段文字，而是一个 JSON 对象——
+
+```json
+{"speaker_count":2,"segments":[
+  {"speaker":"speaker_0","start_s":0.0,"end_s":3.12,"text":"Good morning. ..."},
+  {"speaker":"speaker_1","start_s":3.52,"end_s":7.14,"text":"Yes, I can hear you ..."}]}
+```
+
+上游只发布了 BF16 权重（没有 GGUF），所以这一条路线包含**转换器**、
+**运行时层**和**一条新的协议**三部分。
+
+---
+
+## 1. 它与仓库里既有的 Qwen3-ASR 是什么关系
+
+dots.scribe-mini **就是**一个 Qwen3-ASR-1.7B：音频塔 + 文本塔，架构与
+0.6B 那个同族。仓库里已经有的部分：
+
+| 复用的东西 | 在哪 |
+| --- | --- |
+| 音频塔（log-Mel → 3×conv2d → Transformer → projector） | `src/models/qwen3/asr/mel_encoder.rs` |
+| 文本塔（Qwen3 trunk，M-RoPE 的 `qwen3vl` 架构） | `src/models/qwen3/trunk/` |
+| GGUF 的 `clip` / `qwen3a` mmproj 约定 | `docs/develop/QWEN3_ASR.md` |
+
+**没有**复用的部分，就是 dots.scribe 自己的协议（`src/models/dots_scribe/`）：
+
+* `prompt.rs` —— 上游的中文系统提示词与用户提示词（逐字节照抄），以及
+  **TM2S 时间标记**；
+* `schema.rs` —— 答案的 schema 与它的「修复」规则；
+* `runtime.rs` —— 把上面两样接到既有的音频塔与文本塔上。
+
+### 1.1 音频塔的形状是**读出来的**，不是写死的
+
+0.6B 的塔是 `d_model 896 / 18 层 / 14 头 / ffn 3584 / projection 1024`；
+1.7B 的塔是 `d_model 1024 / 24 层 / 16 头 / ffn 4096 / projection 2048`。
+原来的 `validate_qwen3a_source()` 把这些数字**逐个写死**，所以 1.7B 的
+mmproj 根本进不来。现在这些宽度全部从 mmproj 自己的 metadata 读：
+
+```
+clip.audio.embedding_length      -> hidden
+clip.audio.feed_forward_length   -> ffn
+clip.audio.block_count           -> layers
+clip.audio.attention.head_count  -> heads
+clip.audio.projection_dim        -> projection
+```
+
+0.6B 的行为因此**一字未变**（同样的 metadata，同样的数字），而 1.7B 走的是同
+一条路径。唯一仍然是常量的是卷积宽度 480 与位置表长度 1500——两个族的成员
+都一样，而且 mmproj 的 metadata 里没有对应的键。
+
+### 1.2 位置表**不是参数**
+
+上游的 `SinusoidsPositionEmbedding` 是一个 `persistent=False` 的 buffer，
+**不在 checkpoint 里**。它按
+
+```
+inv = exp(-log(10000) / (channels // 2 - 1) * arange(channels // 2))
+table = cat([sin(t * inv), cos(t * inv)])
+```
+
+算出来，再加到卷积输出上。转换器照这个公式算一张 **float32** 的表，写进
+`a.position_embd.weight`（llama.cpp 也算同一张表，但它在写盘前把值收窄到
+float16，误差 1.2e-4；这里的值是上游自己加到激活上的那些）。
+
+对照实验：仓库里 0.6B 的 mmproj 那张表与公式的最大偏差是 **1.22e-4**
+（float16 的舍入），公式本身是对的。
+
+### 1.3 「音频槽」数：引擎比上游多算几个
+
+上游的音频槽数是
+
+```
+seconds, tail = divmod(frames, 100)
+slots = 13 * seconds + (tail + 7) // 8
+```
+
+即**最后那一块只算它自己的有效位置**（`_post_cnn_length`：三次 stride-2
+向上取整）。仓库的音频塔则是**每一块都算满 13 个位置**——最后那块多出来
+的位置上游用 mask 掉了。
+
+两者的**前** `slots` 个位置是**逐位相同**的（同样的补零输入、同样的卷积），
+所以 dots.scribe 这一层把多出来的行**从末尾截掉**即可
+（`AudioEmbeddings::truncated`）。这一步只作用在 dots.scribe 的路线上，
+0.6B 的 ASR 路线**没有动**。
+
+---
+
+## 2. TM2S 时间标记
+
+上游每**两秒**在音频槽之间插一个整数的秒数，模型据此摆时间戳：
+
+```
+0<|audio_pad|>×13 2<|audio_pad|>×13 4<|audio_pad|>×13 ...
+```
+
+标记落在第几个槽，是 `ceil(second * 100 * slots / frames)`。上游用
+`Decimal` 除法算这个商（28 位精度），本仓库用**整数**算——两者在
+`frames = 1..200000` 上**逐个相同**（已逐个对拍，见
+`tools/oracle/dots_scribe/`）。
+
+槽数与标记位置的例子（上游自己的算术）：
+
+| frames | slots | 标记落在第几个字符 |
+| --- | --- | --- |
+| 100 | 13 | 0 |
+| 800 | 104 | 0, 339, 678, 1017 |
+| 1000 | 130 | 0, 339, 678, 1017, 1356 |
+| 1600 | 208 | 0, 339, …, 2035, 2375 |
+
+---
+
+## 3. 答案的 schema
+
+上游的 `parse_scribe_json` 做两件事：**校验**与**修复**。本仓库的
+`schema.rs` 是同一套规则：
+
+* 顶层只能有 `speaker_count` 和 `segments`；
+* 每个片段只能有 `speaker` / `start_s` / `end_s` / `text`；
+* `speaker` 必须是 `speaker_N`；
+* `0 <= start_s < end_s`，时间戳四舍五入到两位；
+* `text` 非空；
+* 片段按时间排序；
+* `speaker_count` 等于不同说话人的个数。
+
+**能修的就修，修不了的丢掉**：围栏（```）、多余的前后缀、乱序的片段、
+错的 `speaker_count`——修完置 `strict_json_ok = false`。时间戳的舍入用
+**十进制格式化**而不是 `f64::round`，因为 Python 的 `round` 是「四舍六入
+五成双」。
+
+---
+
+## 4. 已知缺口
+
+上游在**解码**上还有两件引擎做不到的事：
+
+1. **XGrammar 的 JSON 约束**（`mini_decoding.py`）：上游把 schema 编译成
+   XGrammar 语法并用它遮蔽 logits。仓库里没有 XGrammar，也没有
+   「语法约束采样」这个东西。
+2. **防复读**（同一文件里的 `TextGuard`）：一个 logits processor，压低
+   `text` 值里重复后缀的下一次出现概率。
+
+这两条**两侧都关着**跑对拍（参考脚本里也是），所以对拍比的是模型的
+行为，而不是两个解码器的差别。引擎这两条缺口的实际影响：答案**可能**不是
+合法 JSON（`strict_json_ok` 会是 `false`），也可能复读。
+
+### 4.1 对拍时上游那条路径本身是**坏的**——原因查到了
+
+对拍用的参考脚本跑的是 Transformers 5.22 自带的 Qwen3-ASR 类（上游自己的
+`qwen-asr` 包钉死 transformers 4.57，在 5.22 上**跑不起来**）。而 5.22 的
+**rope 工具没有实现 interleaved M-RoPE**——checkpoint 的 text config 要的
+是 `interleaved = true` / `mrope_interleaved = true`，仓库的主干实现了
+（`rope_mrope_interleaved`），Transformers 的 `modeling_rope_utils.py`
+只认 `mrope_section`，那两个标志只出现在配置类的「rope 校验时忽略」名单里
+⇒ **参考侧的位置是错的** ⇒ 它读 TM2S 标记的时间基准是错的 ⇒ 时间戳一路
+漂到录音之外（7.17 秒的录音，它报到 49 秒），随后答案开始复读。
+
+⇒ 所以对拍只能比**文字**（比得上：两边的词一模一样），比不了时间戳与分段；
+引擎那一侧的时间戳是**准的**（0.00-3.12 与 3.52-7.14，正好是那两个 TTS
+片段）。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
+
+### 4.2 设备路径的一个限制：arena 装不下长输出预算
+
+设备的常驻解码器把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
+输出预算）增长，而 arena 必须 ≤ 卡的 `maxStorageBufferRange` ⇒ **输出预算
+在设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token，见 §5.1）。这一条记在
+`docs/develop/TODO.md`（TODO-145）。
+
+其余的缺口见 `docs/develop/TODO.md`。
+
+---
+
+## 5. 用法
+
+```sh
+# 转换（BF16 保真；q8_0 省一半）
+python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant bf16
+
+# CLI
+rust-model-inference \
+  --model models/dots.scribe-mini/gguf/dots.scribe-mini-BF16.gguf \
+  --mmproj models/dots.scribe-mini/gguf/dots.scribe-mini-mmproj-BF16.gguf \
+  --audio meeting.wav --threads 8
+
+# HTTP
+rust-model-inference --serve --model ...gguf --mmproj ...mmproj.gguf
+curl -F file=@meeting.wav http://127.0.0.1:8080/v1/audio/transcriptions
+```
+
+CLI 在 stdout 打印那个 JSON 对象；HTTP 的 `text` 字段里装的是**同一个
+JSON 对象的字符串**（OpenAI 的转写接口只有一个 `text` 字段，而这一路
+的答案不是纯文本）。
+
+### 5.1 设备路径
+
+**文本塔**走仓库既有的 `qwen3vl` 设备会话（0.6B 那族用的同一个）。
+
+**音频塔**也有一半在设备上：**Transformer 与 projector** 走设备
+（`src/models/qwen3/asr/device.rs`），**卷积栈**仍在 CPU 上——三次
+stride-2 卷积的输入只有 128 条 mel，输出每个 token 一行 7 680 个数，
+搬上设备反而比留在 CPU 慢（卷积占整座塔的 0.5 s，Transformer 占 3.9 s）。
+
+实测（RTX 3060 Ti，104 个 token 的窗口）：
+
+| | CPU | 设备 |
+| --- | --- | --- |
+| 卷积栈 | 0.49 s | 0.49 s（CPU） |
+| Transformer + projector | **3.86 s** | **0.31 s**（12×） |
+| 音频嵌入与对方的相对 L2 | — | **9.4e-7**（最大绝对偏差 1.1e-7） |
+| 端到端的答案 | — | **逐字相同** |
+
+设备那侧的算术顺序与 CPU 不同（matmul 的归约分到 lane 上、注意力是
+online softmax、LayerNorm 是树形归约），所以两边**不逐位相同**，但差的是
+舍入的量级：音频嵌入相对 L2 **9.4e-7**，答案逐字相同。门在
+`src/models/qwen3/asr/device_tests.rs`（相对 L2 ≤ 1e-5）。
+
+设备的算子有三个是这条路线**新写**的（`shaders/glsl/`）：
+
+| shader | 做什么 |
+| --- | --- |
+| `layer_norm.comp` | 逐行的 LayerNorm（均值与**总体**方差，带 weight 与 bias） |
+| `add_bias.comp` | 把一个 bias 加到区域的每一行（投影核不带 bias） |
+| `bias_gelu.comp` | 上游的 `erf` GELU（仓库里已有，这条路线复用） |
+
+权重**原样**上设备：GGUF 的投影是行主序 `[n_out][n_in]`，而共享的 matmul
+kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转置）。
+
+**0.6B 那条路线仍然在 CPU 上跑音频塔**：它的 mmproj 是 **Q8_0**，而设备
+的 Q8_0 投影与主机的 Q8_0 契约对不上（两边的音频嵌入差 **4%**，见
+TODO-146）⇒ 这条路线只对**浮点权重**（F16/BF16）开放设备路径。
+
+设备上有一个**容量上限**：常驻解码器把**整个 KV 缓存放在同一个 arena**
+里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的
+`maxStorageBufferRange`。实测（RTX 3060 Ti，上限 4 294 967 295 B）：
+
+| 量 | 值 |
+| --- | --- |
+| arena 每 token 的开销 | ≈ 233 KB（F32 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2） |
+| 装得下的容量 | ≈ 18 300 token |
+| 装得下的输出预算 | ≈ 17 600 token（提示词 675） |
+
+⇒ `--compute vulkan` 在这张卡上需要 `--max-tokens` ≲ 17 600；默认预算
+22 000 装不下，`--compute vulkan` 直接报错（错误里写明 token 数与该动的
+旋钮），`--compute auto` 则退回 CPU——**两种情况的答案逐字相同**（设备
+的 F32 注意力按 CPU 的顺序归约，logits 与 CPU 逐位一致）。
+
+---
+
+## 6. 复现与证据
+
+`tools/oracle/dots_scribe/README.md`（怎么跑）与
+`tools/oracle/dots_scribe/validation.md`（跑了什么、结果是什么、哪些没跑）。
