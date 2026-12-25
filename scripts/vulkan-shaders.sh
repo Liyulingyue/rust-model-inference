@@ -181,6 +181,8 @@ shader_names=(
     voxlock_comm_norm
     voxlock_residual_add
     voxlock_cross_fuse
+    q8_matmul_lane_row
+    q8_matmul_lane_row_dp4a
 )
 manifest="$root_dir/shaders/manifest.sha256"
 

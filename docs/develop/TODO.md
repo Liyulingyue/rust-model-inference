@@ -553,7 +553,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **验收**：decode 每 token 进 45 ms 档 ✓；设备忙时占墙钟 > 80% ✓（GPU 时间戳量 ✓）。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
-- [ ] **mixer 的低秩投影（8192→256）占设备时间的 32.5%，而它只跑 4 个 workgroup** —
+- [x] **mixer 的低秩投影（8192→256）占设备时间的 32.5%，而它只跑 4 个 workgroup** —
       2026-12-22（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
       **背景**：GPU 时间戳按 mark 汇总（4 个 token ✓，`RMI_GPU_TIMESTAMPS=1` ✓）：
       `hc.lowrank` 占设备时间 **32.5%** ✓（38.9 µs/次 ✓，80 次/token ✓），而
@@ -575,6 +575,42 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       ✓（flat 布局试过 ✓，更慢 ✓）。
       **验收**：低秩投影的带宽进 100 GB/s 档 ✓；decode 每 token 进 45 ms 档 ✓；
       行为门禁 8/8 ✓（数值逐位不变 ✓）。
+      **已完成（2026-12-25，分支 `feat/qwen4-chain-next`）**：
+      **更正**：原来说的「一个 lane 一个输出行、64 行一个 workgroup、256 行只有
+      4 个 workgroup」在 main 上不适用于这个 Q8_0 形状 —— `record_linear_dispatch_inner`
+      对「单 token、输出 ≤4096、无专家选择」的 Q8_0 会把 `q8_matmul_grouped` 切到
+      `q8_matmul_cooperative_dp4a`（2 行/workgroup、DP4A）；实测 `hc.lowrank` mark
+      是 **36.5 µs/次**（含 quantize+inject+down，约 61 GB/s），仍远低于上限。
+      原来引的 `q5_0_matmul.comp` 是 k-quant 的例子，不是这个 Q8_0 形状的 kernel。
+      **做了什么**：新增变体 kernel `shaders/glsl/q8_matmul_lane_row.comp`（以及
+      `q8_matmul_lane_row_dp4a.comp`，设备支持 integer dot product 时在
+      `build_operator_pipelines` 原位替换）：**1 个输出行 1 个 workgroup**、64 lane
+      并行算块点积（int 精确），lane 0 按块号顺序做 `fma`/`+`（与 host 的
+      NEON/scalar 契约逐位同序）；每块按 9 个连续 word 读（f16 scale + 32 B 体），
+      256 块一个 chunk（2 KiB 共享内存）。递归器在 `Q8_MATMUL_GROUPED` 路径上只对
+      `push[22]==0`（无专家选择）、`push[21]==1`（单 token）、`push[14]!=8`（非
+      AVX2 八流）、输出行数 `< 2048` 时选择它；`RUST_GPU_Q8_LANE_ROW=0` 可关闭
+      （默认开）。旧路径（grouped / cooperative）语义不变，保留为回退。
+      **实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0，设备链 + SHARED=1 +
+      SCALE=device）**：
+      - GPU 时间戳（8 token，同窗口 x76 次）：`hc.lowrank` mark 2776.2 → 1816.1 µs
+        （**36.5 → 23.9 µs/次**，-34.6%）；临时在 inject 与 down 之间加时间戳拆出
+        纯 down：18.4 µs/次 → **2.23 MB / 18.4 µs ≈ 121 GB/s**（拆开后的 mark 会
+        加同步，仅用于这一项）；`gdn.beta`/`gdn.alpha` 也由 418/410 → 347/335 µs。
+      - 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换，`--max-tokens 32 --temp 0`，中位数）：
+        旧二进制 **45.475 ms/token** → 新二进制 **43.867 ms/token**（**-3.54%**，
+        -1.61 ms/token；45 ms 档达成）。
+      **验证**：
+      - `vulkan_q8_lane_row_matches_grouped_bits`（新增夹具，5 组
+        (n_in, n_out) × rows 1/3 × mode 0/1）与旧 kernel **逐位相同**；
+        `RUST_GPU_DP4A=0`（scalar lane-row）同样通过；`RUST_GPU_Q8_LANE_ROW=0`
+        可回退。
+      - qwen4 夹具 19/19；lib 套件基线 6 失败不变（2699 passed / 6 failed）。
+      - 金标准门禁 8/8 三个变体（SHARED=0、SHARED=1 SCALE=host、
+        SHARED=1 SCALE=device）。
+      **试过但放弃**：把权重块先 staging 到 shared 再算（想合并读取）反而更慢
+      （`hc.lowrank` 2820 µs 窗口，比原路径还慢），因为 shared bank conflict +
+      额外 barrier 抵消了合并收益；最终保留直接读 + 9-word 展开。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
 - [x] **把稠密层的 head/tail 也提前录制：递归层之外还有 11 个稠密层** —
