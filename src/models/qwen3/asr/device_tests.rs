@@ -102,6 +102,13 @@ fn the_device_transformer_matches_the_host() {
 }
 
 /// Run a custom shader over an arena of `values` and read the region back.
+///
+/// The three shaders this drives are the transcriptions of the host's
+/// arithmetic, and they are compared to the host **bit for bit**.  That
+/// needs a hardware device with `shaderFloat64`: a software ICD does not
+/// fuse the multiply-add, so its f32 arithmetic rounds differently from the
+/// host's, and the comparison would fail for a reason that is not the
+/// contract's fault.  The same guard as `src/vulkan/dory.rs`.
 fn run_custom(
     shader: &[u8],
     arena: &[f32],
@@ -113,6 +120,10 @@ fn run_custom(
         .context()
         .expect("the policy")
         .expect("a Vulkan context");
+    assert!(
+        !context.is_software_icd() && context.supports_shader_float64(),
+        "the exact-arithmetic shaders need a hardware Vulkan device with shaderFloat64"
+    );
     let mut ops = Qwen3Ops::new_device_local_with_size(context, arena.len() * 4, 4)
         .expect("the device arena");
     let pipeline = ops.add_shader(shader).expect("the shader");

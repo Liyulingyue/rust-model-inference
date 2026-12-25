@@ -159,8 +159,10 @@ arithmetic**:
 | GELU | `bias_gelu_exact.comp` | the host's `gelu_erf_exact` -- a 23-term Chebyshev polynomial for `erf` in f64 (whose f32 rounding is the correctly rounded value) |
 | attention | `attention_exact.comp` (+ `exp_exact.glsl`) | the host's **materialized** attention: the score dot, the softmax and the value dot, all in the one reduction order every architecture computes |
 
-The transcriptions need `shaderFloat64`; a device without it keeps the fast
-shaders, which the float weights still pass the gate with.
+The transcriptions need `shaderFloat64`.  A device without it keeps the fast
+shaders, which the float weights still pass the gate with; the **Q8_0** tower
+stays on the host there, because the int8 bytes are the attention's softmax to
+decide and the online softmax is enough to flip one.
 
 For the GELU and for the attention's exponential the **host** moved first:
 libc's `erff` and libc's `expf` are both **platform dependent** (on this

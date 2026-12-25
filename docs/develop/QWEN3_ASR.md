@@ -385,7 +385,12 @@ for time_index in 0..time {
 
 设备那侧原本走的是 **online softmax**（边扫边改最大值与归一化因子），与主机的
 物化 softmax 是两套算法，差 2e-7~5e-7 相对误差。这三份转写都需要
-`shaderFloat64`，没有它的设备退回快的那一份，行为与改动前一样。
+`shaderFloat64`。**没有它的设备**：浮点权重退回快的那一份（LayerNorm 用 f32
+树形归约 + `inversesqrt`，attention 走 online softmax），差约 1e-6，门过得去，
+行为与改动前一样；而 **Q8_0 的塔直接留在主机上**——它的激活量化出来的 int8
+字节正是由 attention 的 softmax 决定的，online softmax 与物化 softmax 那点差
+就够翻一个字节（嵌入差 3.7%），所以那条路没有契约，设备会话建不起来（错误里
+写明要 `shaderFloat64`）。
 
 **Q8_0 的门开了**：Q8_0 的激活量化是**混沌敏感**的——int8 只有 8 位有效位，
 一个值动一个 ULP 就可能跨过取整边界、把自己的字节改掉 1；改掉一个字节，

@@ -228,6 +228,15 @@ impl AudioDevice {
         // int8 bytes on both sides, and the products of int8 bytes sum
         // exactly, so the order of the reduction cannot show.  A format
         // that is not on the list has no device contract.
+        //
+        // The Q8_0 contract needs the **exact** path, though: it is the
+        // attention's softmax that decides those int8 bytes, and without
+        // the exact attention the device's softmax is online while the
+        // host's is materialized.  The two differ by 2e-7 to 5e-7 relative,
+        // which is enough to flip a byte and to move the tower's embeddings
+        // by 3.7% -- a different model's.  The exact path needs
+        // `shaderFloat64`, so a device without it keeps the Q8_0 tower on
+        // the host.
         let unsupported = layers
             .iter()
             .flat_map(|layer| {
@@ -241,12 +250,12 @@ impl AudioDevice {
                 ]
             })
             .chain([projector_1, projector_2])
-            .find(|linear| !has_device_contract(linear));
+            .find(|linear| !has_device_contract(linear.weight.ggml_type, exact));
         if unsupported.is_some() {
             return Err(VulkanError::UnsupportedShape(
-                "the audio tower's quantized weights have no device contract: \
-                 the projections do not reproduce the host's arithmetic for \
-                 that format (TODO-146)"
+                "the audio tower's weights have no device contract: the \
+                 Q8_0 activations need the exact attention, and it needs \
+                 shaderFloat64 (TODO-146)"
                     .into(),
             ));
         }
@@ -714,7 +723,8 @@ fn word(region: ArenaRegion) -> u32 {
 /// The float formats do: with the exact LayerNorm, the exact GELU and the
 /// exact attention, the projections and the attention agree with the host,
 /// and the embeddings are 7.6e-7 apart -- the float weights' own reduction
-/// order.
+/// order.  They also pass without the exact path, since the fast shaders
+/// agree with the host to about 1e-6, which is inside the gate.
 ///
 /// The Q8_0 format does too, and **bit for bit** (TODO-146).  It was the
 /// hard one: the activation's int8 bytes carry 8 bits, so a value that
@@ -725,11 +735,46 @@ fn word(region: ArenaRegion) -> u32 {
 /// sides' activations to quantize to the same bytes.  Once they do, the
 /// rest is exact: the products of int8 bytes sum exactly, so the device's
 /// tiled reduction cannot show.
-fn has_device_contract(linear: &AudioLinear) -> bool {
-    matches!(
-        linear.weight.ggml_type,
-        crate::core::tensor::GGMLType::F16
-            | crate::core::tensor::GGMLType::BF16
-            | crate::core::tensor::GGMLType::Q8_0
-    )
+///
+/// But the bytes are the attention's softmax to decide, so Q8_0 needs the
+/// **exact** path: without it the device's softmax is online, the host's is
+/// materialized, and they differ enough to flip a byte.  The exact path
+/// needs `shaderFloat64`, so `exact` gates Q8_0.
+fn has_device_contract(ggml_type: crate::core::tensor::GGMLType, exact: bool) -> bool {
+    match ggml_type {
+        crate::core::tensor::GGMLType::F16 | crate::core::tensor::GGMLType::BF16 => true,
+        crate::core::tensor::GGMLType::Q8_0 => exact,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_device_contract;
+    use crate::core::tensor::GGMLType;
+
+    /// The format gate, and the `shaderFloat64` gate behind it.
+    ///
+    /// The float weights pass either way: the fast shaders agree with the
+    /// host to about 1e-6, which is inside the tower's gate.
+    ///
+    /// Q8_0 does **not**.  Its activations quantize to int8 bytes, and it is
+    /// the attention's softmax that decides those bytes: the device's online
+    /// softmax and the host's materialized one differ enough to flip one,
+    /// and a flipped byte moves the tower's embeddings by 3.7%.  So the
+    /// quantized tower needs the exact path, and the exact path needs
+    /// `shaderFloat64`.  A device without it keeps the Q8_0 tower on the
+    /// host rather than computing a different model's numbers.
+    #[test]
+    fn the_quantized_tower_needs_the_exact_path() {
+        assert!(has_device_contract(GGMLType::F16, true));
+        assert!(has_device_contract(GGMLType::F16, false));
+        assert!(has_device_contract(GGMLType::BF16, true));
+        assert!(has_device_contract(GGMLType::BF16, false));
+        assert!(has_device_contract(GGMLType::Q8_0, true));
+        assert!(!has_device_contract(GGMLType::Q8_0, false));
+        // A format with no device contract at all.
+        assert!(!has_device_contract(GGMLType::F32, true));
+        assert!(!has_device_contract(GGMLType::Q4K, true));
+    }
 }

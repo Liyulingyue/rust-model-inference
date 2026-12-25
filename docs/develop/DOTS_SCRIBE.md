@@ -219,8 +219,10 @@ stride-2 卷积的输入只有 128 条 mel，输出每个 token 一行 7 680 个
 | GELU | `bias_gelu_exact.comp` | 主机的 `gelu_erf_exact` 是 f64 的 23 项 Chebyshev 多项式（libc 的 `erff` **平台相关**：Windows 的 UCRT 与 Linux 的 glibc 有 60% 的输入差 1–4 ULP） |
 | attention | `attention_exact.comp` + `exp_exact.glsl` | 设备原本走 **online softmax**，主机是物化后 softmax（差 2e-7~5e-7）。现在分数的点积用 `dot_f32_reference_order`（**唯一**的归约顺序，每种架构同一串 bit），softmax 用平台无关的 `exp_exact`（f64 里算、一次舍入到 f32） |
 
-三份逐字转写都需要 `shaderFloat64`，没有它的设备退回快的那一份（浮点权重下
-两份都过得了门）。
+三份逐字转写都需要 `shaderFloat64`。**没有它的设备**：浮点权重退回快的那一份
+（差约 1e-6，门过得去，行为与改动前一样）；而 **Q8_0 的塔留在主机上**——它的
+int8 字节正是 attention 的 softmax 决定的，online softmax 与物化 softmax 那点
+差就够翻一个字节，所以那条路没有契约，设备会话建不起来。
 
 设备那侧剩下的算术顺序与 CPU 不同（**权重本身**的归约顺序：F16/BF16 的乘积
 在 f32 里不精确），所以两边**不逐位相同**，但差的是舍入的量级：音频嵌入相对
