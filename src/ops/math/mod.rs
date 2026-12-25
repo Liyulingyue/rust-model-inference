@@ -1,6 +1,7 @@
 //! Shared mathematical primitives used by model kernels.
 
 pub mod exp;
+pub mod exp_exact;
 pub mod sigmoid;
 pub mod tanh;
 pub mod tanh_exact;

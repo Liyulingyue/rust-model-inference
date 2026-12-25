@@ -213,6 +213,83 @@ fn channel_square_sums(pool: &ComputePool, data: &[f32], scales: &mut [f32], c: 
     });
 }
 
+/// Scale and activate one channel of the decoder's normalization.
+///
+/// The scale of a pixel and the activation of a value are numbers of their
+/// own, so the four values of a vector keep the bits the single-threaded
+/// kernel gives them: the vector form does the same multiplications, the
+/// same exponential, the same sum and the same division, in the same order.
+#[inline]
+fn scale_channel(
+    src: *const f32,
+    dst: *mut f32,
+    scales: *const f32,
+    g: f32,
+    n: usize,
+    silu: bool,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() {
+        // SAFETY: the caller gives a valid channel of each buffer, and the
+        // vector form does the same arithmetic as the scalar loop below.
+        unsafe { scale_channel_neon(src, dst, scales, g, n, silu) };
+        return;
+    }
+    unsafe {
+        for pixel in 0..n {
+            let value = *src.add(pixel);
+            let mut value = value * (*scales.add(pixel) * g);
+            if silu {
+                value /= 1. + (-value).exp();
+            }
+            *dst.add(pixel) = value;
+        }
+    }
+}
+
+/// The vector form of [`scale_channel`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scale_channel_neon(
+    src: *const f32,
+    dst: *mut f32,
+    scales: *const f32,
+    g: f32,
+    n: usize,
+    silu: bool,
+) {
+    use std::arch::aarch64::*;
+    let gv = vdupq_n_f32(g);
+    let mut pixel = 0usize;
+    if silu {
+        let one = vdupq_n_f32(1.0);
+        while pixel + 4 <= n {
+            let scale = vmulq_f32(vld1q_f32(scales.add(pixel)), gv);
+            let value = vmulq_f32(vld1q_f32(src.add(pixel)), scale);
+            let exponent = crate::ops::math::exp_exact::exp_four(vnegq_f32(value));
+            let result = vdivq_f32(value, vaddq_f32(one, exponent));
+            vst1q_f32(dst.add(pixel), result);
+            pixel += 4;
+        }
+    } else {
+        while pixel + 4 <= n {
+            let scale = vmulq_f32(vld1q_f32(scales.add(pixel)), gv);
+            let value = vmulq_f32(vld1q_f32(src.add(pixel)), scale);
+            vst1q_f32(dst.add(pixel), value);
+            pixel += 4;
+        }
+    }
+    while pixel < n {
+        let value = *src.add(pixel);
+        let mut value = value * (*scales.add(pixel) * g);
+        if silu {
+            value /= 1. + (-value).exp();
+        }
+        *dst.add(pixel) = value;
+        pixel += 1;
+    }
+}
+
 /// The scale of a pixel and the activation of a value, in place.
 ///
 /// The scale of a pixel is a number of its own and the activation of a
@@ -229,22 +306,24 @@ fn apply_scale_in_place(
 ) {
     let workers = pool.n_threads();
     if workers <= 1 || data.len() < 1 << 12 {
-        for (channel, &g) in (0..c).zip(gamma) {
+        let scale_ptr = scales.as_ptr();
+        let src_ptr = data.as_ptr();
+        let dst_ptr = data.as_mut_ptr();
+        for (channel, &g) in gamma.iter().enumerate().take(c) {
             let base = channel * n;
-            for pixel in 0..n {
-                let value = data[base + pixel];
-                let mut value = value * (scales[pixel] * g);
-                if silu {
-                    value /= 1. + (-value).exp();
-                }
-                data[base + pixel] = value;
-            }
+            scale_channel(
+                unsafe { src_ptr.add(base) },
+                unsafe { dst_ptr.add(base) },
+                scale_ptr,
+                g,
+                n,
+                silu,
+            );
         }
         return;
     }
     let chunk = c.div_ceil(workers);
     let scale_ptr = scales.as_ptr();
-    let gamma_ptr = gamma.as_ptr();
     let data_ptr = data.as_mut_ptr();
     pool.compute(move |worker, _| {
         if worker >= workers {
@@ -255,21 +334,18 @@ fn apply_scale_in_place(
         if start >= end {
             return;
         }
-        // SAFETY: the worker owns the channels [start, end), so the values
-        // it writes are the ones no other worker writes.
-        let mine =
-            unsafe { std::slice::from_raw_parts_mut(data_ptr.add(start * n), (end - start) * n) };
         for (offset, &g) in gamma[start..end].iter().enumerate() {
-            let base = offset * n;
-            for pixel in 0..n {
-                let scale = unsafe { *scale_ptr.add(pixel) };
-                let mut value = mine[base + pixel];
-                value *= scale * g;
-                if silu {
-                    value /= 1. + (-value).exp();
-                }
-                mine[base + pixel] = value;
-            }
+            // SAFETY: the worker owns the channels [start, end), so the
+            // values it writes are the ones no other worker writes.
+            let base = (start + offset) * n;
+            scale_channel(
+                unsafe { data_ptr.add(base) },
+                unsafe { data_ptr.add(base) },
+                scale_ptr,
+                g,
+                n,
+                silu,
+            );
         }
     });
 }
@@ -291,22 +367,24 @@ fn apply_scale_copy(
 ) {
     let workers = pool.n_threads();
     if workers <= 1 || src.len() < 1 << 12 {
-        for (channel, &g) in (0..c).zip(gamma) {
+        let scale_ptr = scales.as_ptr();
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        for (channel, &g) in gamma.iter().enumerate().take(c) {
             let base = channel * n;
-            for pixel in 0..n {
-                let value = src[base + pixel];
-                let mut value = value * (scales[pixel] * g);
-                if silu {
-                    value /= 1. + (-value).exp();
-                }
-                dst[base + pixel] = value;
-            }
+            scale_channel(
+                unsafe { src_ptr.add(base) },
+                unsafe { dst_ptr.add(base) },
+                scale_ptr,
+                g,
+                n,
+                silu,
+            );
         }
         return;
     }
     let chunk = c.div_ceil(workers);
     let scale_ptr = scales.as_ptr();
-    let gamma_ptr = gamma.as_ptr();
     let src_ptr = src.as_ptr();
     let dst_ptr = dst.as_mut_ptr();
     pool.compute(move |worker, _| {
@@ -318,23 +396,19 @@ fn apply_scale_copy(
         if start >= end {
             return;
         }
-        // SAFETY: the worker owns the channels [start, end) of both buffers,
-        // so the values it writes are the ones no other worker writes.
-        let source =
-            unsafe { std::slice::from_raw_parts(src_ptr.add(start * n), (end - start) * n) };
-        let mine =
-            unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(start * n), (end - start) * n) };
         for (offset, &g) in gamma[start..end].iter().enumerate() {
-            let base = offset * n;
-            for pixel in 0..n {
-                let scale = unsafe { *scale_ptr.add(pixel) };
-                let mut value = source[base + pixel];
-                value *= scale * g;
-                if silu {
-                    value /= 1. + (-value).exp();
-                }
-                mine[base + pixel] = value;
-            }
+            // SAFETY: the worker owns the channels [start, end) of both
+            // buffers, so the values it writes are the ones no other worker
+            // writes.
+            let base = (start + offset) * n;
+            scale_channel(
+                unsafe { src_ptr.add(base) },
+                unsafe { dst_ptr.add(base) },
+                scale_ptr,
+                g,
+                n,
+                silu,
+            );
         }
     });
 }
