@@ -76,6 +76,9 @@ pub fn validate_cli_options_with_sampling(
     {
         return Err("EdgeInstant voice requires --out <wav> in CLI mode and cannot be combined with other speech components, thinking or scoring".into());
     }
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        return crate::app::tts::drama3_options(options).map(|_| ());
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }

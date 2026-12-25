@@ -158,6 +158,9 @@ pub struct CliOptions {
     pub overwrite: bool,
     pub allow_memory_overcommit: bool,
     pub temperature: Option<f32>,
+    /// Records malformed or missing explicit `--temp` values for modes that
+    /// validate temperature flags.
+    pub invalid_temperature: bool,
     pub cfg_scale: Option<f32>,
     /// Sway sampling coefficient for the AuK flow-matching time grid.
     /// `None` (the default) uses the official `-1.0` warp.

@@ -417,9 +417,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--overwrite" => options.overwrite = true,
             "--allow-memory-overcommit" => options.allow_memory_overcommit = true,
             "--temp" => {
-                if i + 1 < args.len() {
-                    options.temperature = Some(args[i + 1].parse().unwrap_or(0.6));
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(temperature) => options.temperature = Some(temperature),
+                        Err(_) => {
+                            options.temperature = Some(0.6);
+                            options.invalid_temperature = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_temperature = true;
                 }
             }
             "--temperature" => {

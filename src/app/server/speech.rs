@@ -17,6 +17,52 @@ pub(super) struct PivoBackend {
     pub(super) defaults: crate::models::pivo::SpeechRequest,
 }
 
+pub(super) struct Drama3Backend {
+    pub(super) model: Arc<crate::models::drama3::Model>,
+    pub(super) defaults: crate::models::drama3::Options,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Drama3Request {
+    model: Option<String>,
+    input: String,
+    voice: Option<String>,
+    reference_text: Option<String>,
+    #[serde(alias = "max_frames")]
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_k: Option<usize>,
+    top_p: Option<f32>,
+    seed: Option<u64>,
+    response_format: Option<String>,
+}
+
+impl Drama3Request {
+    fn options(
+        &self,
+        defaults: &crate::models::drama3::Options,
+    ) -> Result<crate::models::drama3::Options, String> {
+        use crate::models::drama3;
+        drama3::validate_text(&self.input)?;
+        if self.voice.is_some() != self.reference_text.is_some() {
+            return Err("Drama 3 requires both voice and reference_text for a reference".into());
+        }
+        if let Some(text) = &self.reference_text {
+            drama3::validate_text(text)?;
+        }
+        let options = drama3::Options {
+            max_frames: self.max_tokens.unwrap_or(defaults.max_frames),
+            temperature: self.temperature.unwrap_or(defaults.temperature),
+            top_k: self.top_k.unwrap_or(defaults.top_k),
+            top_p: self.top_p.unwrap_or(defaults.top_p),
+            seed: self.seed.unwrap_or(defaults.seed),
+        };
+        options.validate()?;
+        Ok(options)
+    }
+}
+
 pub(super) struct UnderdogWoofBackend {
     pub(super) model: Arc<crate::models::underdog_woof::Model>,
     pub(super) defaults: crate::models::underdog_woof::SpeechRequest,
@@ -89,6 +135,70 @@ pub(super) async fn synthesize(
                 };
                 (status, e.to_string())
             })
+        },
+    )
+    .await
+}
+
+fn decode_drama3_voice(voice: &str) -> Result<Vec<f32>, String> {
+    use base64::Engine as _;
+    // References must be supplied in the request. Never fetch a URL or
+    // interpret the client's voice as a file on the server.
+    let data = voice
+        .strip_prefix("data:audio/wav;base64,")
+        .ok_or("Drama 3 voice must be a data:audio/wav;base64,... URL")?;
+    if data.len() > crate::app::tts::DRAMA3_REFERENCE_BYTES.div_ceil(3) * 4 {
+        return Err("Drama 3 reference WAV must be at most 16 MiB".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("invalid reference WAV base64: {e}"))?;
+    crate::app::tts::drama3_reference(&bytes)
+}
+
+pub(super) async fn synthesize_drama3(
+    State(state): State<AppState>,
+    request: Result<Json<Drama3Request>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match request {
+        Ok(req) => req,
+        Err(e) if e.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return error(StatusCode::BAD_REQUEST, e.body_text());
+        }
+        Err(e) => return e.into_response(),
+    };
+    let Backend::Drama3(backend) = state.model.as_ref() else {
+        return error(StatusCode::BAD_REQUEST, "Server is not running Drama 3");
+    };
+    let options = match req.options(&backend.defaults) {
+        Ok(options) => options,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let model = backend.model.clone();
+    synthesize_response(
+        state,
+        req.model,
+        req.response_format,
+        crate::models::drama3::SAMPLE_RATE,
+        move || {
+            // Decode and resample only after the shared generation slot is held.
+            match req.voice.as_deref().zip(req.reference_text.as_deref()) {
+                Some((voice, text)) => {
+                    let samples =
+                        decode_drama3_voice(voice).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    model
+                        .validate_prompt(&req.input, Some((text, samples.len())))
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    model.synthesize_with_reference(&req.input, &options, text, &samples)
+                }
+                None => {
+                    model
+                        .validate_prompt(&req.input, None)
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    model.synthesize(&req.input, &options)
+                }
+            }
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
         },
     )
     .await
@@ -188,6 +298,69 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drama3_http_checks_the_input_and_preserves_server_defaults() {
+        let defaults = crate::models::drama3::Options {
+            seed: 23,
+            top_k: 5,
+            ..Default::default()
+        };
+        let request: Drama3Request = serde_json::from_value(serde_json::json!({
+            "input":"Hi.", "temperature":0.0,"top_p":0.8,"max_tokens":2,"response_format":"pcm"
+        }))
+        .unwrap();
+        let sampling = request.options(&defaults).unwrap();
+        assert_eq!(
+            (sampling.max_frames, sampling.temperature, sampling.top_p),
+            (2, 0.0, 0.8)
+        );
+        assert_eq!((sampling.top_k, sampling.seed), (5, 23));
+        for value in [
+            serde_json::json!({"input":" "}),
+            serde_json::json!({"input":"Hi.","max_frames":0}),
+            serde_json::json!({"input":"Hi.","top_p":1.1}),
+            serde_json::json!({"input":"Hi.","seed":-1}),
+            serde_json::json!({"input":"Hi.","voice":"ignored"}),
+            serde_json::json!({"input":"Hi.","stream":true}),
+        ] {
+            if let Ok(request) = serde_json::from_value::<Drama3Request>(value.clone()) {
+                assert!(request.options(&defaults).is_err(), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn drama3_reference_accepts_inline_pcm16_and_never_reads_server_paths() {
+        use base64::Engine as _;
+        let bytes =
+            crate::format::wav::encode_wav_pcm16_channels(&[0.25, 0.0, -0.25, 0.0], 44_100, 2)
+                .unwrap();
+        let voice = format!(
+            "data:audio/wav;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        let mut request: Drama3Request = serde_json::from_value(serde_json::json!({
+            "input":"Hi.", "voice":voice, "reference_text":"Test."
+        }))
+        .unwrap();
+        let defaults = crate::models::drama3::Options::default();
+        request.options(&defaults).unwrap();
+        assert_eq!(
+            decode_drama3_voice(&voice).unwrap(),
+            [8191.0 / 65536.0, -8191.0 / 65536.0]
+        );
+        request.voice = None;
+        assert!(request.options(&defaults).is_err());
+        for invalid in [
+            "file:///tmp/voice.wav",
+            "https://example.com/voice.wav",
+            "data:audio/wav;base64,!",
+            "data:audio/wav;base64,AA==",
+        ] {
+            assert!(decode_drama3_voice(invalid).is_err());
+        }
+    }
 
     #[test]
     fn woof_http_request_accepts_native_controls_and_rejects_unrelated_fields() {
