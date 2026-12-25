@@ -860,17 +860,80 @@
         }
       },
       "after": {
-        "self_attention_s": 137.90,
-        "cross_attention_s": 6.81,
-        "projections_s": 200.57,
-        "host_side_s": 2.48,
-        "step_total_s": 347.76,
+        "self_attention_s": 137.84,
+        "cross_attention_s": 6.80,
+        "projections_s": 119.09,
+        "host_side_s": 1.93,
+        "step_total_s": 265.66,
         "before_step_total_s": 728.02,
-        "wall_s": 835.02,
+        "wall_s": 572.49,
         "before_wall_s": 1218.13,
+        "vae_decode_s": 289.76,
         "mp4_sha256_prefix": "35a27e528802f9a6",
-        "note": "The attention tile now carries 4224 query tokens per submission (1056 workgroups, eleven waves of the ninety-six the device runs at a time) instead of 128 (36 workgroups), and the feed-forward GELU runs over the pool's threads. Measured on the default canvas, one step, 81 frames. The before numbers are the same run with the previous build; the two files have the same SHA-256, so the video is the same file. The projection number moves by about ten seconds between runs on a loaded machine."
+        "note": "The final state of the branch: the attention submits 4224 query tokens at a time, the feed-forward GELU runs over the pool's threads, the packed projections carry 1024 rows, the projections write straight into the buffers the model keeps, and the decoder's convolution gives every lane four channels and eight tokens. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
       },
+      "stages": [
+        {
+          "stage": "the branch's starting point",
+          "self_attention_s": 375.06,
+          "cross_attention_s": 18.64,
+          "projections_s": 335.00,
+          "host_side_s": 2.60,
+          "step_total_s": 728.02,
+          "wall_s": 1218.13
+        },
+        {
+          "stage": "the attention submits 4224 tokens at a time",
+          "self_attention_s": 137.90,
+          "cross_attention_s": 6.81,
+          "projections_s": 331.93,
+          "host_side_s": 2.65,
+          "step_total_s": 347.76,
+          "wall_s": 835.02,
+          "note": "A submission of 128 query tokens is 36 workgroups, so the device's forty-eight multiprocessors ran thirty-six of them, one block each. The tile is now eighty-eight query groups times twelve heads, which is 1056 workgroups, eleven waves of the ninety-six the device runs at a time."
+        },
+        {
+          "stage": "the feed-forward GELU runs over the pool's threads",
+          "self_attention_s": 137.35,
+          "cross_attention_s": 6.91,
+          "projections_s": 189.72,
+          "host_side_s": 2.48,
+          "step_total_s": 345.52,
+          "wall_s": 848.53,
+          "note": "The activation is element-wise, so the pool's threads can split it and every element keeps the number the single-threaded kernel gives it: the same tanh, the same order, the same bits."
+        },
+        {
+          "stage": "the packed projections carry 1024 rows",
+          "self_attention_s": 137.35,
+          "cross_attention_s": 6.91,
+          "projections_s": 175.23,
+          "host_side_s": 2.55,
+          "step_total_s": 322.04,
+          "wall_s": 815.34,
+          "note": "The packed kernels give the same numbers for any batch size, so the tile of the packed projections is not part of the numbers the model produces. The two F32 projections keep their hundred and twenty-eight rows."
+        },
+        {
+          "stage": "the projections write into the buffers the model keeps",
+          "self_attention_s": 137.64,
+          "cross_attention_s": 6.74,
+          "projections_s": 118.81,
+          "host_side_s": 1.91,
+          "step_total_s": 265.10,
+          "wall_s": 673.08,
+          "note": "The device's numbers went through the executor's staging buffer, then the chunk's own vector, then the model's accumulator: three passes over the output, and a buffer of more than thirty-two megabytes gives its pages back to the system when it is dropped, so the next one faults them in again."
+        },
+        {
+          "stage": "the decoder's convolution gives every lane four channels and eight tokens",
+          "self_attention_s": 137.84,
+          "cross_attention_s": 6.80,
+          "projections_s": 119.09,
+          "host_side_s": 1.93,
+          "step_total_s": 265.66,
+          "wall_s": 572.49,
+          "vae_decode_s": 289.76,
+          "note": "The kernel used to give every lane one output channel and thirty-two output tokens and to gather the input one element at a time, four integer divisions per element. The multiply adds per second on the decoder's largest convolution go from 0.84 to 1.97 tera, and the decode of twenty-one frames from 105.85 s to 76.04 s."
+        }
+      ],
       "medium_canvas": {
         "note": "The measured pair: 832x480, 21 frames, one step, three alternating rounds, median of each. The file hash of every run is the same.",
         "wall_s_before": 268.11,
@@ -879,7 +942,8 @@
         "self_attention_s_after": 13.09,
         "projections_s_before": 95.66,
         "projections_s_after": 56.07,
-        "mp4_sha256_prefix": "da3f9fe54d7100c1"
+        "mp4_sha256_prefix": "da3f9fe54d7100c1",
+        "note_final": "The final build of the branch measures the twenty-one frames at a projection of 35.47 s and a decode of 80.29 s, with the same SHA-256."
       }
     },
     "vs_pytorch_cuda": {
@@ -894,7 +958,11 @@
         "candidate_s": 38141,
         "reference_s": 2650,
         "reference_note": "extrapolated from the four step run; the fifty step run needs no trace, so the reference would be faster than the extrapolation",
-        "slower_by": 14.4
+        "slower_by": 14.4,
+        "candidate_wall_after": "3:47:00",
+        "candidate_s_after": 13620,
+        "slower_by_after": 5.14,
+        "after_note": "The after numbers are extrapolated from the one step run of the default canvas: fifty steps of 265.66 s, the decode of 289.76 s, and the text encoder and the load. The before numbers are the measured fifty step run of 2026-12-23."
       },
       "attribution": [
         "Attention: 32 760 tokens over 40 heads, quadratic. The reference uses the flash or memory efficient SDPA of PyTorch, a Triton template jitted for sm_121; this repository uses its own Vulkan shader.",
