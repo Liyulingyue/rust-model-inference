@@ -1384,25 +1384,30 @@ impl<'a> HybridTrunk<'a> {
             .moe
             .as_ref()
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
-        let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
-            .ok_or("the device chain disappeared")?;
-        // The shared expert is the host's unless the device ran it: the
-        // device's routed output is the routed term, and the shared term is
-        // added to it here with the same code the host path uses, so both
-        // paths see the same number.
-        // The host always scales the shared expert: with the device's
-        // shared expert the term comes back from the device, and without
-        // it the host computes the term itself.
-        device_chain_shared_expert(
-            scratch,
-            n_tokens,
-            il,
-            base,
-            &expert_input,
-            moe,
-            moe_cfg,
-            pool,
-        )?;
+        // With the scale on the device the host has nothing to read: the
+        // device copied the block itself and the shared term is already in
+        // it.
+        if !device_chain_shared_scale_on_device(scratch) {
+            let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
+                .ok_or("the device chain disappeared")?;
+            // The shared expert is the host's unless the device ran it: the
+            // device's routed output is the routed term, and the shared term
+            // is added to it here with the same code the host path uses, so
+            // both paths see the same number.
+            // The host always scales the shared expert: with the device's
+            // shared expert the term comes back from the device, and
+            // without it the host computes the term itself.
+            device_chain_shared_expert(
+                scratch,
+                n_tokens,
+                il,
+                base,
+                &expert_input,
+                moe,
+                moe_cfg,
+                pool,
+            )?;
+        }
         add_stage_time(|t| &mut t.moe_us, moe_started);
         Ok(())
     }

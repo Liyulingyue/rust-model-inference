@@ -342,8 +342,11 @@ impl Qwen4DeviceChain {
             Some(_) => return Err("the recorded submission is not a whole layer".into()),
             None => self.record_merged(rows, layer)?,
         };
-        if !block.is_empty() {
+        if !block.is_empty() && !self.chained_on_device() {
             // The arena is mapped, so this is a host copy into device memory.
+            // With the scale on the device the device copied the block
+            // itself, so the host's copy would only overwrite it with the
+            // same bytes.
             let layers = self
                 .layers
                 .as_ref()
@@ -382,6 +385,20 @@ impl Qwen4DeviceChain {
             );
         }
         Ok(())
+    }
+
+    /// Whether the device carries the block from one layer to the next.
+    ///
+    /// The host's scale is the host's business: it reads the shared term
+    /// back, scales it and adds it to the routed output, and the next
+    /// layer's block is that row. With the scale on the device the routed
+    /// output already carries the shared term, so the device can copy it
+    /// to the block region itself -- and the host has nothing to read.
+    fn chained_on_device(&self) -> bool {
+        self.moe
+            .as_ref()
+            .map(|moe| moe.shared_scale_on_device())
+            .unwrap_or(false)
     }
 
     /// The layer after this one, when there is one and it can be recorded
@@ -443,6 +460,9 @@ impl Qwen4DeviceChain {
         rows: usize,
         layer: usize,
     ) -> Result<TokenCommands<'static>, String> {
+        // The device carries the block on its own when the scale is on the
+        // device; see `chained_on_device`.
+        let chained = self.chained_on_device();
         let Self {
             context,
             layers,
@@ -527,6 +547,22 @@ impl Qwen4DeviceChain {
                 .map_err(|e| e.to_string())?;
             commands.mark("chain.shared");
         }
+        // The device carries the block on its own: the routed output, with
+        // the shared term already in it, goes to the block region, and the
+        // next layer's fold reads it from there. The host then does not
+        // have to read the output back and write it again -- and it does
+        // not have to read anything at all, which is what lets several
+        // layers share one submission.
+        if chained {
+            commands
+                .copy_region(
+                    moe.arena(),
+                    moe.output(),
+                    layers.arena(),
+                    layers.block_region(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         // The host reads what this submission writes.
         commands.host_reads_arena();
         *pending_combine = Some(layer);
@@ -553,8 +589,11 @@ impl Qwen4DeviceChain {
             Some(_) => return Err("the recorded submission is not a layer head".into()),
             None => self.record_head(rows, layer)?,
         };
-        if !block.is_empty() {
+        if !block.is_empty() && !self.chained_on_device() {
             // The arena is mapped, so this is a host copy into device memory.
+            // With the scale on the device the device copied the block
+            // itself, so the host's copy would only overwrite it with the
+            // same bytes.
             let layers = self
                 .layers
                 .as_ref()
@@ -735,6 +774,9 @@ impl Qwen4DeviceChain {
         layer: usize,
         recurrent_copy: bool,
     ) -> Result<TokenCommands<'static>, String> {
+        // The device carries the block on its own when the scale is on the
+        // device; see `chained_on_device`.
+        let chained = self.chained_on_device();
         let Self {
             context,
             layers,
@@ -784,6 +826,17 @@ impl Qwen4DeviceChain {
             moe.record_shared_expert(&commands, layer, rows)
                 .map_err(|e| e.to_string())?;
         }
+        // The device carries the block on its own: see `record_merged`.
+        if chained {
+            commands
+                .copy_region(
+                    moe.arena(),
+                    moe.output(),
+                    layers.arena(),
+                    layers.block_region(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         // The host reads what this submission writes.
         commands.host_reads_arena();
         *pending_combine = Some(layer);
@@ -801,6 +854,9 @@ impl Qwen4DeviceChain {
         // it. So the early recording is dropped and the layer is recorded
         // again where it is used.
         self.pending = None;
+        // With the scale on the device the device copied the block itself;
+        // see `chained_on_device`.
+        let chained = self.chained_on_device();
         let Self {
             context,
             layers,
@@ -814,10 +870,14 @@ impl Qwen4DeviceChain {
             return Err("the device chain is not built".into());
         };
         let mut commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
-        layers
-            .arena()
-            .write_f32(layers.block_region(), block)
-            .map_err(|e| e.to_string())?;
+        if !chained {
+            // With the scale on the device the device copied the block
+            // itself; see `chained_on_device`.
+            layers
+                .arena()
+                .write_f32(layers.block_region(), block)
+                .map_err(|e| e.to_string())?;
+        }
         layers
             .record_combine(&commands, rows)
             .map_err(|e| e.to_string())?;
