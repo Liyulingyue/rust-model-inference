@@ -1672,6 +1672,73 @@ pub fn conv3d_with_options(
     bias: Option<&[f32]>,
     spec: Conv3dSpec,
 ) -> Result<(Vec<f32>, [usize; 4]), String> {
+    let output_len = checked_len("Conv3D output", &conv3d_output_shape(input_shape, weight_shape, spec)?)?;
+    let mut output = vec![0.0; output_len];
+    let shape =
+        conv3d_with_options_into(pool, input, input_shape, weight, weight_shape, bias, spec, &mut output)?;
+    Ok((output, shape))
+}
+
+/// The shape a convolution writes.
+///
+/// The geometry is checked here, so the caller can ask for the shape before
+/// it has a buffer for the values.
+pub fn conv3d_output_shape(
+    input_shape: [usize; 4],
+    weight_shape: [usize; 5],
+    spec: Conv3dSpec,
+) -> Result<[usize; 4], String> {
+    let [input_channels, depth, height, width] = input_shape;
+    let [output_channels, weight_channels, kernel_depth, kernel_height, kernel_width] =
+        weight_shape;
+    if spec.groups == 0
+        || input_channels % spec.groups != 0
+        || output_channels % spec.groups != 0
+        || weight_channels != input_channels / spec.groups
+        || spec.stride.contains(&0)
+        || spec.dilation.contains(&0)
+    {
+        return Err("Invalid Conv3D tensors".into());
+    }
+    let output_depth = conv_output(
+        depth,
+        kernel_depth,
+        spec.stride[0],
+        spec.padding[0],
+        spec.dilation[0],
+    )?;
+    let output_height = conv_output(
+        height,
+        kernel_height,
+        spec.stride[1],
+        spec.padding[1],
+        spec.dilation[1],
+    )?;
+    let output_width = conv_output(
+        width,
+        kernel_width,
+        spec.stride[2],
+        spec.padding[2],
+        spec.dilation[2],
+    )?;
+    Ok([output_channels, output_depth, output_height, output_width])
+}
+
+/// The convolution into a buffer the caller owns.
+///
+/// The buffer has to hold every value of the output: the kernel writes all
+/// of them, so a caller that reuses a buffer does not have to clear it.
+#[allow(clippy::too_many_arguments)]
+pub fn conv3d_with_options_into(
+    pool: &ComputePool,
+    input: &[f32],
+    input_shape: [usize; 4],
+    weight: &[f32],
+    weight_shape: [usize; 5],
+    bias: Option<&[f32]>,
+    spec: Conv3dSpec,
+    output: &mut [f32],
+) -> Result<[usize; 4], String> {
     let [input_channels, depth, height, width] = input_shape;
     let [output_channels, weight_channels, kernel_depth, kernel_height, kernel_width] =
         weight_shape;
@@ -1710,13 +1777,15 @@ pub fn conv3d_with_options(
     )?;
     let output_shape = [output_channels, output_depth, output_height, output_width];
     let output_len = checked_len("Conv3D output", &output_shape)?;
-    let mut output = vec![0.0; output_len];
+    if output.len() != output_len {
+        return Err("Conv3D output buffer has the wrong length".into());
+    }
     #[cfg(feature = "vulkan")]
     if crate::ops::kernel::vulkan::try_conv3d(
         input,
         weight,
         bias,
-        &mut output,
+        output,
         input_shape,
         weight_shape,
         output_shape,
@@ -1726,7 +1795,7 @@ pub fn conv3d_with_options(
         // about as much as the convolution itself, so it is opt-in like the
         // linear `RMI_GPU_CPU_CHECK` path; see `conv_cpu_check_enabled`.
         if !conv_cpu_check_enabled() {
-            return Ok((output, output_shape));
+            return Ok(output_shape);
         }
         // A device that returns a wrong convolution returns wrong ones every
         // time, so one check per distinct shape is enough to catch it. The
@@ -1734,7 +1803,7 @@ pub fn conv3d_with_options(
         // every call costs the GPU everything it saves.
         let identity = conv_identity(input_shape, weight_shape, output_shape, spec);
         match conv_verdict(identity) {
-            Some(ConvVerdict::Trusted) => return Ok((output, output_shape)),
+            Some(ConvVerdict::Trusted) => return Ok(output_shape),
             Some(ConvVerdict::Refused) => {
                 // The device already failed this shape, so the CPU kernel
                 // computes it from here on.
@@ -1744,13 +1813,13 @@ pub fn conv3d_with_options(
                     input,
                     weight,
                     bias,
-                    &mut output,
+                    output,
                     input_shape,
                     weight_shape,
                     output_shape,
                     spec,
                 );
-                return Ok((output, output_shape));
+                return Ok(output_shape);
             }
             None => {}
         }
@@ -1775,7 +1844,7 @@ pub fn conv3d_with_options(
                 input,
                 weight,
                 bias,
-                &mut output,
+                output,
                 input_shape,
                 weight_shape,
                 output_shape,
@@ -1791,14 +1860,14 @@ pub fn conv3d_with_options(
             input,
             weight,
             bias,
-            &output,
+            output,
             input_shape,
             weight_shape,
             output_shape,
             spec,
         ) {
             conv_verdict_set(identity, ConvVerdict::Trusted);
-            return Ok((output, output_shape));
+            return Ok(output_shape);
         }
         // The device keeps returning a wrong convolution, so the CPU kernel
         // computes the whole thing. The shape is marked as refused, so the
@@ -1810,26 +1879,26 @@ pub fn conv3d_with_options(
             input,
             weight,
             bias,
-            &mut output,
+            output,
             input_shape,
             weight_shape,
             output_shape,
             spec,
         );
-        return Ok((output, output_shape));
+        return Ok(output_shape);
     }
     conv3d_cpu(
         pool,
         input,
         weight,
         bias,
-        &mut output,
+        output,
         input_shape,
         weight_shape,
         output_shape,
         spec,
     );
-    Ok((output, output_shape))
+    Ok(output_shape)
 }
 
 /// What the CPU kernel said about a convolution shape.

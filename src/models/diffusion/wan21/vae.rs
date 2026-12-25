@@ -1,7 +1,9 @@
 //! Wan2.1 causal video decoder. Each iteration consumes one latent frame.
 use crate::core::tensor::{load_f32_tensor_flat, require_tensor_meta, GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
-use crate::ops::nn::{attention_online, conv3d_with_options, AttentionSpec, Conv3dSpec};
+use crate::ops::nn::{
+    attention_online, conv3d_output_shape, conv3d_with_options_into, AttentionSpec, Conv3dSpec,
+};
 
 const MEAN: [f32; 16] = [
     -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
@@ -32,6 +34,8 @@ pub(crate) static VAE_PROFILE: [std::sync::atomic::AtomicU64; 16] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+pub(crate) static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn profile_add(slot: usize, seconds: f64) {
     VAE_PROFILE[slot].fetch_add((seconds * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
 }
@@ -39,6 +43,109 @@ pub(crate) fn profile_add(slot: usize, seconds: f64) {
 struct Video {
     data: Vec<f32>,
     shape: [usize; 4],
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        // The tensor goes back to the pool, so the next one of the same size
+        // finds its pages where they are.
+        give_buffer(std::mem::take(&mut self.data));
+    }
+}
+
+/// The buffers the decoder's tensors come from.
+///
+/// The decoder builds tensors of hundreds of megabytes, and a buffer the
+/// allocator hands back gives its pages to the system: the next one faults
+/// them in again, and the decode spends more time on the pages than on the
+/// convolution. The pool keeps them.
+static POOL: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
+
+/// The most buffers the pool keeps.
+///
+/// The decoder holds a few tensors at once, so a handful of buffers is
+/// enough; the rest would only keep memory that nothing needs.
+const POOL_BUFFERS: usize = 16;
+
+/// The bytes the pool keeps at most.
+const POOL_BUDGET: usize = 4 << 30;
+
+/// The bytes the pool keeps.
+///
+/// The pool's pages are the ones the decoder would fault in again, so it
+/// keeps as many as the decoder's own tensors need and no more: a machine
+/// with little memory keeps less.
+fn pool_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(memory) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(total) = memory.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            }) {
+                // An eighth of the memory, and at least a gigabyte.
+                return POOL_BUDGET.min((total as usize * 1024 / 8).max(1 << 30));
+            }
+        }
+        POOL_BUDGET
+    })
+}
+
+/// The smallest buffer the pool keeps.
+///
+/// The small tensors are cheap to make, and the pool's slots are for the
+/// big ones.
+const POOL_MINIMUM: usize = 1 << 18;
+
+
+/// A buffer of `len` values, from the pool when it has one.
+///
+/// The values in it are the ones the last tensor had: every caller writes
+/// all of them before they are read.
+fn take_buffer(len: usize) -> Vec<f32> {
+    let mut pool = POOL.lock().unwrap_or_else(|error| error.into_inner());
+    // The smallest buffer that fits: a big one is worth keeping for the
+    // big tensors.
+    let mut best: Option<usize> = None;
+    for (index, buffer) in pool.iter().enumerate() {
+        if buffer.capacity() >= len
+            && best.is_none_or(|chosen| buffer.capacity() < pool[chosen].capacity())
+        {
+            best = Some(index);
+        }
+    }
+    if let Some(index) = best {
+        let mut buffer = pool.remove(index);
+        if buffer.len() > len {
+            buffer.truncate(len);
+        } else {
+            buffer.resize(len, 0.0);
+        }
+        return buffer;
+    }
+    vec![0.0; len]
+}
+
+/// A buffer back to the pool.
+fn give_buffer(buffer: Vec<f32>) {
+    if buffer.capacity() < POOL_MINIMUM {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|error| error.into_inner());
+    pool.push(buffer);
+    // The pool keeps the buffers in the order they come back, so the ones
+    // the decoder asks for again and again stay in it.
+    let mut total = 0usize;
+    let mut keep = 0usize;
+    for buffer in pool.iter() {
+        if keep >= POOL_BUFFERS || total + buffer.capacity() > pool_budget() {
+            break;
+        }
+        total += buffer.capacity();
+        keep += 1;
+    }
+    pool.truncate(keep);
 }
 
 #[derive(Default)]
@@ -157,19 +264,27 @@ impl Conv {
                 join_time,
             );
         }
-        let (data, shape) = conv3d_with_options(
+        let spec = Conv3dSpec {
+            padding: [0, kh / 2, kw / 2],
+            ..Default::default()
+        };
+        let shape = conv3d_output_shape([c, depth, h, w], self.shape, spec)?;
+        let len = shape.iter().product::<usize>();
+        let mut output = take_buffer(len);
+        conv3d_with_options_into(
             pool,
             data,
             [c, depth, h, w],
             &self.weights,
             self.shape,
             Some(&self.bias),
-            Conv3dSpec {
-                padding: [0, kh / 2, kw / 2],
-                ..Default::default()
-            },
+            spec,
+            &mut output,
         )?;
-        Ok(Video { data, shape })
+        Ok(Video {
+            data: output,
+            shape,
+        })
     }
 }
 
@@ -442,7 +557,7 @@ fn normalize_copy(pool: &ComputePool, x: &Video, gamma: &[f32], silu: bool) -> V
     for scale in &mut scales {
         *scale = (c as f32).sqrt() / scale.sqrt().max(1e-12);
     }
-    let mut data = vec![0f32; x.data.len()];
+    let mut data = take_buffer(x.data.len());
     apply_scale_copy(pool, &x.data, &mut data, &scales, gamma, silu, c, n);
     Video {
         data,
@@ -525,7 +640,10 @@ impl Residual {
         let mut now = std::time::Instant::now();
         let normalized = normalize_copy(pool, &x, &self.norm1, true);
         let skip = match &self.shortcut {
-            Some(conv) => conv.run(&x, None, pool, scratch)?.data,
+            Some(conv) => {
+                let mut shortcut = conv.run(&x, None, pool, scratch)?;
+                std::mem::take(&mut shortcut.data)
+            }
             None => std::mem::take(&mut x.data),
         };
         if profile {
@@ -762,7 +880,7 @@ fn spatial_upsample(
 ) -> Result<Video, String> {
     let [c, t, h, w] = x.shape;
     let rows = c * t * h;
-    let mut data = vec![0f32; rows * 4 * w];
+    let mut data = take_buffer(rows * 4 * w);
     spatial_upsample_copy(pool, &x.data, &mut data, rows, w);
     conv.run(
         &Video {
@@ -1041,7 +1159,8 @@ mod tests {
                 data: vec![a, b],
                 shape: [2, 1, 1, 1],
             };
-            got.extend(conv.run(&x, Some(&mut history), &pool, &mut scratch).unwrap().data);
+            let out = conv.run(&x, Some(&mut history), &pool, &mut scratch).unwrap();
+            got.extend(out.data.iter().copied());
         }
         assert_eq!(got, [63., 178., 334.]);
     }
