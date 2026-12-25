@@ -851,7 +851,7 @@ fn matmul_group_rows<const N: usize>(
                     ids.map(Result::unwrap),
                     input,
                     rows,
-                    projections.map(|(_, _, output)| output),
+                    &mut projections.map(|(_, _, output)| output),
                 )
                 .map(|_| ())
                 .map_err(|error| error.to_string());

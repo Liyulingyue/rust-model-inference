@@ -701,7 +701,7 @@ fn project<const N: usize>(
     for start in (0..rows).step_by(tile) {
         let end = (start + tile).min(rows);
         let mut index = 0;
-        let slices = outputs.each_mut().map(|output| {
+        let mut slices = outputs.each_mut().map(|output| {
             let width = layers[index].n_out();
             index += 1;
             &mut output[start * width..end * width]
@@ -711,7 +711,7 @@ fn project<const N: usize>(
                 ids,
                 &input[start * input_width..end * input_width],
                 end - start,
-                slices,
+                &mut slices,
             )
             .map_err(|err| format!("T5Gemma linear: {err}"))?;
         *device_linears += used

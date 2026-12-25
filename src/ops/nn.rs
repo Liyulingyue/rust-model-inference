@@ -197,7 +197,7 @@ impl<'a> Linear<'a> {
                 ids.try_into().unwrap(),
                 input,
                 rows,
-                outputs.each_mut().map(|output| output.as_mut_slice()),
+                &mut outputs.each_mut().map(|output| output.as_mut_slice()),
             )
             .map_err(|e| e.to_string())?;
         for (linear, output) in linears.iter().zip(&mut outputs) {
@@ -208,6 +208,40 @@ impl<'a> Linear<'a> {
             }
         }
         Ok(outputs)
+    }
+
+    /// Run a group of projections into buffers the caller owns.
+    ///
+    /// The buffers are written in full: the projections fill every element
+    /// of them, so a caller may hand over room it has not filled yet. That
+    /// saves the copy that `forward_group` makes when it hands its own
+    /// vectors back.
+    pub(crate) fn forward_group_into<const N: usize>(
+        linears: [&Self; N],
+        executor: &mut LinearExecutor<'_, 'a>,
+        input: &[f32],
+        rows: usize,
+        mut outputs: [&mut [f32]; N],
+    ) -> Result<(), String> {
+        let mut ids = Vec::with_capacity(N);
+        for (linear, output) in linears.iter().zip(&outputs) {
+            let want = checked_len("linear group output", &[rows, linear.n_out()])?;
+            if output.len() != want {
+                return Err("linear group output length mismatch".into());
+            }
+            ids.push(executor.id_for(&linear.weight).map_err(|e| e.to_string())?);
+        }
+        executor
+            .run_group(ids.try_into().unwrap(), input, rows, &mut outputs)
+            .map_err(|e| e.to_string())?;
+        for (linear, output) in linears.iter().zip(&mut outputs) {
+            if let Some(bias) = &linear.bias {
+                for row in output.chunks_exact_mut(linear.n_out()) {
+                    vec_add_into(bias, row);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn embedding_lookup(&self, token_id: u32, output: &mut [f32]) -> Result<(), String> {
@@ -782,6 +816,31 @@ pub fn rms_norm_rows(
         return Err("Invalid RMSNorm tensors".into());
     }
     let mut output = vec![0.0; input.len()];
+    rms_norm_rows_into(input, rows, weight, epsilon, &mut output)?;
+    Ok(output)
+}
+
+/// The row-wise root mean square normalization, into a buffer the caller owns.
+///
+/// The buffer is written in full, so a caller may hand over room it has
+/// not filled yet.
+pub fn rms_norm_rows_into(
+    input: &[f32],
+    rows: usize,
+    weight: &[f32],
+    epsilon: f32,
+    output: &mut [f32],
+) -> Result<(), String> {
+    let width = weight.len();
+    if rows == 0
+        || width == 0
+        || input.len() != checked_len("RMSNorm input", &[rows, width])?
+        || output.len() != input.len()
+        || !epsilon.is_finite()
+        || epsilon < 0.0
+    {
+        return Err("Invalid RMSNorm tensors".into());
+    }
     for row in 0..rows {
         let range = row * width..(row + 1) * width;
         if crate::ops::scalar_mode() {
@@ -798,7 +857,7 @@ pub fn rms_norm_rows(
             rms_norm(&input[range.clone()], weight, &mut output[range], epsilon);
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 pub fn layer_norm_rows(
@@ -823,6 +882,37 @@ pub fn layer_norm_rows(
         return Err("Invalid LayerNorm tensors".into());
     }
     let mut output = vec![0.0; input.len()];
+    layer_norm_rows_into(input, rows, weight, bias, epsilon, &mut output)?;
+    Ok(output)
+}
+
+/// The row-wise layer normalization, into a buffer the caller owns.
+///
+/// The buffer is written in full, so a caller may hand over room it has
+/// not filled yet.
+pub fn layer_norm_rows_into(
+    input: &[f32],
+    rows: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    epsilon: f32,
+    output: &mut [f32],
+) -> Result<(), String> {
+    let width = weight
+        .map(<[f32]>::len)
+        .or_else(|| bias.map(<[f32]>::len))
+        .ok_or("LayerNorm requires a weight or bias")?;
+    if rows == 0
+        || width == 0
+        || weight.is_some_and(|values| values.len() != width)
+        || bias.is_some_and(|values| values.len() != width)
+        || input.len() != checked_len("LayerNorm input", &[rows, width])?
+        || output.len() != input.len()
+        || !epsilon.is_finite()
+        || epsilon < 0.0
+    {
+        return Err("Invalid LayerNorm tensors".into());
+    }
     for row in 0..rows {
         let range = row * width..(row + 1) * width;
         let values = &input[range.clone()];
@@ -854,7 +944,7 @@ pub fn layer_norm_rows(
                     + bias.map_or(0.0, |bias| bias[index]);
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 pub fn group_norm_ncthw(

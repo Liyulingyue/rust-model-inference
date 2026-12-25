@@ -215,11 +215,25 @@ impl<'a> Dit<'a> {
                 return Err("Wan DiT requires a 512 by 4096 context".into());
             }
             let used = context_projection_rows(context, TEXT_DIM);
-            let [mut x] = project(&mut executor, [&self.text[0]], &context[..used * TEXT_DIM])?;
-            gelu_inplace(&mut x);
-            let [x] = project(&mut executor, [&self.text[1]], &x)?;
+            let mut hidden = [Vec::new()];
+            project(
+                &mut executor,
+                [&self.text[0]],
+                &context[..used * TEXT_DIM],
+                &mut hidden,
+            )?;
+            gelu_inplace(&mut hidden[0]);
+            let mut projected = [Vec::new()];
+            project(&mut executor, [&self.text[1]], &hidden[0], &mut projected)?;
             for b in &self.blocks {
-                let [k, mut v] = project(&mut executor, [&b.cross.k, &b.cross.v], &x)?;
+                let mut kv = [Vec::new(), Vec::new()];
+                project(
+                    &mut executor,
+                    [&b.cross.k, &b.cross.v],
+                    &projected[0],
+                    &mut kv,
+                )?;
+                let [k, mut v] = kv;
                 let mut k = rms_norm_rows(&k, used, &b.cross.norm_k, EPS)?;
                 restore_context_rows(&mut k, DIM);
                 restore_context_rows(&mut v, DIM);
@@ -248,6 +262,7 @@ impl<'a> Dit<'a> {
             rotation: Rotation::new(grid),
             tokens,
             pool: Arc::clone(pool),
+            buffers: Buffers::default(),
         })
     }
 }
@@ -271,25 +286,70 @@ fn restore_context_rows(rows: &mut Vec<f32>, width: usize) {
     }
 }
 
+/// The projection's output buffers, kept between the calls.
+///
+/// A step writes tens of gigabytes through these buffers. A buffer that
+/// is thrown away gives its pages back to the system, and the next one
+/// faults them in again, one page at a time, so the buffers are kept and
+/// written again.
+#[derive(Default)]
+struct Buffers {
+    /// The self attention's queries, keys and values.
+    qkv: [Vec<f32>; 3],
+    /// The self attention's normalized queries and keys.
+    normed: [Vec<f32>; 2],
+    /// The cross attention's normalized input.
+    cross_norm: [Vec<f32>; 1],
+    /// The self attention's output projection.
+    update: [Vec<f32>; 1],
+    /// The cross attention's query.
+    cross_q: [Vec<f32>; 1],
+    /// The cross attention's normalized query.
+    cross_q_norm: [Vec<f32>; 1],
+    /// The cross attention's output projection.
+    cross_update: [Vec<f32>; 1],
+    /// The feed-forward layer's intermediate.
+    hidden: [Vec<f32>; 1],
+    /// The feed-forward layer's output projection.
+    hidden_update: [Vec<f32>; 1],
+    /// The prediction head.
+    head: [Vec<f32>; 1],
+}
+
 pub(super) fn project<'a, const N: usize>(
     executor: &mut LinearExecutor<'_, 'a>,
     weights: [&Linear<'a>; N],
     input: &[f32],
-) -> Result<[Vec<f32>; N], String> {
+    outputs: &mut [Vec<f32>; N],
+) -> Result<(), String> {
     let width = weights[0].n_in();
-    let tile = width * executor.max_rows();
-    if input.len() <= tile {
-        return Linear::forward_group(weights, executor, input, input.len() / width);
-    }
-    let mut outputs =
-        std::array::from_fn(|i| Vec::with_capacity(input.len() / width * weights[i].n_out()));
-    for part in input.chunks(tile) {
-        let group = Linear::forward_group(weights, executor, part, part.len() / width)?;
-        for (out, values) in outputs.iter_mut().zip(group) {
-            out.extend(values);
+    let rows = input.len() / width;
+    for (index, linear) in weights.iter().enumerate() {
+        let len = rows * linear.n_out();
+        if outputs[index].len() < len {
+            outputs[index].resize(len, 0.0);
+        } else {
+            outputs[index].truncate(len);
         }
     }
-    Ok(outputs)
+    let tile = width * executor.max_rows();
+    if input.len() <= tile {
+        let slices = outputs.each_mut().map(|output| output.as_mut_slice());
+        return Linear::forward_group_into(weights, executor, input, rows, slices);
+    }
+    let mut offset = 0usize;
+    for part in input.chunks(tile) {
+        let part_rows = part.len() / width;
+        // Every output holds `rows` rows of its own width, so the chunk's
+        // rows are the same range in every one of them.
+        let slices = outputs.each_mut().map(|output| {
+            let n_out = output.len() / rows;
+            &mut output[offset * n_out..(offset + part_rows) * n_out]
+        });
+        Linear::forward_group_into(weights, executor, part, part_rows, slices)?;
+        offset += part_rows;
+    }
+    Ok(())
 }
 
 fn grid([c, f, h, w]: [usize; 4]) -> Result<[usize; 3], String> {
@@ -544,6 +604,44 @@ fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
     }
 }
 
+/// The row-wise root mean square normalization, into a buffer the caller owns.
+///
+/// The buffer is kept between the calls, so it is only given the room it
+/// needs when it grows.
+fn rms_norm_rows_into(
+    input: &[f32],
+    rows: usize,
+    weight: &[f32],
+    output: &mut Vec<f32>,
+) -> Result<(), String> {
+    if output.len() < input.len() {
+        output.resize(input.len(), 0.0);
+    } else {
+        output.truncate(input.len());
+    }
+    crate::ops::nn::rms_norm_rows_into(input, rows, weight, EPS, output)
+}
+
+/// The row-wise layer normalization, into a buffer the caller owns.
+///
+/// The buffer is kept between the calls, so it is only given the room it
+/// needs when it grows.
+fn layer_norm_rows_into(
+    input: &[f32],
+    rows: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    epsilon: f32,
+    output: &mut Vec<f32>,
+) -> Result<(), String> {
+    if output.len() < input.len() {
+        output.resize(input.len(), 0.0);
+    } else {
+        output.truncate(input.len());
+    }
+    crate::ops::nn::layer_norm_rows_into(input, rows, weight, bias, epsilon, output)
+}
+
 impl<'a> Block<'a> {
     #[allow(clippy::too_many_arguments)]
     fn forward(
@@ -555,6 +653,7 @@ impl<'a> Block<'a> {
         time: &[f32],
         x: &mut [f32],
         pool: &ComputePool,
+        buffers: &mut Buffers,
     ) -> Result<(), String> {
         let e: Vec<_> = self
             .modulation
@@ -568,42 +667,54 @@ impl<'a> Block<'a> {
             let norm = modulated(x, part(0), part(1))?;
             let a = &self.attn;
             let started = step_time::enabled().then(std::time::Instant::now);
-            let [q, k, v] = project(ex, [&a.q, &a.k, &a.v], &norm)?;
-            let mut q = rms_norm_rows(&q, rows, &a.norm_q, EPS)?;
-            let mut k = rms_norm_rows(&k, rows, &a.norm_k, EPS)?;
-            rot.apply(&mut q);
-            rot.apply(&mut k);
+            project(ex, [&a.q, &a.k, &a.v], &norm, &mut buffers.qkv)?;
+            rms_norm_rows_into(&buffers.qkv[0], rows, &a.norm_q, &mut buffers.normed[0])?;
+            rms_norm_rows_into(&buffers.qkv[1], rows, &a.norm_k, &mut buffers.normed[1])?;
+            rot.apply(&mut buffers.normed[0]);
+            rot.apply(&mut buffers.normed[1]);
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let attention = step_time::enabled().then(std::time::Instant::now);
-            let result = attn.forward(&q, &k, &v)?;
+            let result = attn.forward(&buffers.normed[0], &buffers.normed[1], &buffers.qkv[2])?;
             if let Some(attention) = attention {
                 step_time::add(&step_time::SELF_ATTN, attention.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            let [update] = project(ex, [&a.o], &result)?;
+            project(ex, [&a.o], &result, &mut buffers.update)?;
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            gated_add(x, &update, part(2));
+            gated_add(x, &buffers.update[0], part(2));
             if let Some(started) = started {
                 step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
         }
         {
-            let norm =
-                layer_norm_rows(x, rows, Some(&self.norm_weight), Some(&self.norm_bias), EPS)?;
+            layer_norm_rows_into(
+                x,
+                rows,
+                Some(&self.norm_weight),
+                Some(&self.norm_bias),
+                EPS,
+                &mut buffers.cross_norm[0],
+            )?;
+            let norm = &buffers.cross_norm[0];
             let a = &self.cross;
             let started = step_time::enabled().then(std::time::Instant::now);
-            let [q] = project(ex, [&a.q], &norm)?;
-            let q = rms_norm_rows(&q, rows, &a.norm_q, EPS)?;
+            project(ex, [&a.q], norm, &mut buffers.cross_q)?;
+            rms_norm_rows_into(
+                &buffers.cross_q[0],
+                rows,
+                &a.norm_q,
+                &mut buffers.cross_q_norm[0],
+            )?;
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let attention = step_time::enabled().then(std::time::Instant::now);
-            let result = attn.forward(&q, &kv[0], &kv[1])?;
+            let result = attn.forward(&buffers.cross_q_norm[0], &kv[0], &kv[1])?;
             if let Some(attention) = attention {
                 step_time::add(
                     &step_time::CROSS_ATTN,
@@ -611,12 +722,12 @@ impl<'a> Block<'a> {
                 );
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            let [update] = project(ex, [&a.o], &result)?;
+            project(ex, [&a.o], &result, &mut buffers.cross_update)?;
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            for (xi, delta) in x.iter_mut().zip(update) {
+            for (xi, delta) in x.iter_mut().zip(&buffers.cross_update[0]) {
                 *xi += delta;
             }
             if let Some(started) = started {
@@ -627,14 +738,18 @@ impl<'a> Block<'a> {
         for tile in x.chunks_mut(ex.max_rows() * DIM) {
             let norm = modulated(tile, part(3), part(4))?;
             let started = step_time::enabled().then(std::time::Instant::now);
-            let [mut h] = project(ex, [&self.up], &norm)?;
-            gelu_inplace_parallel(pool, &mut h);
-            let [update] = project(ex, [&self.down], &h)?;
+            project(ex, [&self.up], &norm, &mut buffers.hidden)?;
+            let gelu_started = step_time::enabled().then(std::time::Instant::now);
+            gelu_inplace_parallel(pool, &mut buffers.hidden[0]);
+            if let Some(started) = gelu_started {
+                step_time::add(&step_time::GELU, started.elapsed().as_nanos() as u64);
+            }
+            project(ex, [&self.down], &buffers.hidden[0], &mut buffers.hidden_update)?;
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            gated_add(tile, &update, part(5));
+            gated_add(tile, &buffers.hidden_update[0], part(5));
             if let Some(started) = started {
                 step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
@@ -658,6 +773,7 @@ pub(crate) mod step_time {
     pub static CROSS_ATTN: AtomicU64 = AtomicU64::new(0);
     pub static PROJECT: AtomicU64 = AtomicU64::new(0);
     pub static HOST_SIDE: AtomicU64 = AtomicU64::new(0);
+    pub static GELU: AtomicU64 = AtomicU64::new(0);
     pub static BLOCKS: AtomicU64 = AtomicU64::new(0);
 
     /// Whether the split is asked for.
@@ -678,12 +794,13 @@ pub(crate) mod step_time {
         let seconds = |bucket: &AtomicU64| bucket.swap(0, Ordering::Relaxed) as f64 / 1e9;
         eprintln!(
             "[WAN-STEP-TIME] step={step} blocks={} self_attention={:.2}s cross_attention={:.2}s \
-             projections={:.2}s host_side={:.2}s",
+             projections={:.2}s host_side={:.2}s gelu={:.2}s",
             BLOCKS.swap(0, Ordering::Relaxed),
             seconds(&SELF_ATTN),
             seconds(&CROSS_ATTN),
             seconds(&PROJECT),
             seconds(&HOST_SIDE),
+            seconds(&GELU),
         );
     }
 }
@@ -698,6 +815,7 @@ pub(super) struct Run<'m, 'a> {
     rotation: Rotation,
     tokens: usize,
     pool: Arc<ComputePool>,
+    buffers: Buffers,
 }
 
 impl Run<'_, '_> {
@@ -714,35 +832,48 @@ impl Run<'_, '_> {
         let mut patches = vec![0.; latent.len()];
         patch_indices(self.shape, |index, input, _| patches[input] = latent[index]);
         let ex = &mut self.executor;
-        let [patches] = project(&mut self.small_executor, [&self.dit.patch], &patches)?;
+        let mut patch_buffer = [Vec::new()];
+        project(
+            &mut self.small_executor,
+            [&self.dit.patch],
+            &patches,
+            &mut patch_buffer,
+        )?;
+        let patches = &patch_buffer[0];
         // The integer model timestep can repeat while sigma keeps decreasing.
         let prefix = format!("dit_s{step}_t{timestep}");
-        super::trace(&format!("{prefix}_patch"), &[self.tokens, DIM], &patches)?;
-        let [mut e] = project(ex, [&self.dit.time[0]], &timestep_embedding(timestep))?;
-        silu_inplace(&mut e);
-        let [e] = project(ex, [&self.dit.time[1]], &e)?;
+        super::trace(&format!("{prefix}_patch"), &[self.tokens, DIM], patches)?;
+        let mut time_emb = [Vec::new()];
+        project(ex, [&self.dit.time[0]], &timestep_embedding(timestep), &mut time_emb)?;
+        silu_inplace(&mut time_emb[0]);
+        let mut time_hidden = [Vec::new()];
+        project(ex, [&self.dit.time[1]], &time_emb[0], &mut time_hidden)?;
         let mut shift_scale = self.dit.head_modulation.clone();
         for row in shift_scale.chunks_exact_mut(DIM) {
-            for (v, t) in row.iter_mut().zip(&e) {
+            for (v, t) in row.iter_mut().zip(&time_hidden[0]) {
                 *v += t;
             }
         }
-        let mut e = e;
-        silu_inplace(&mut e);
-        let [time] = project(ex, [&self.dit.time_proj], &e)?;
+        silu_inplace(&mut time_hidden[0]);
+        let mut time_proj = [Vec::new()];
+        project(ex, [&self.dit.time_proj], &time_hidden[0], &mut time_proj)?;
+        let time = &time_proj[0];
         let mut flows = [Vec::new(), Vec::new()];
+        let mut x = Vec::new();
         for (b, flow) in flows.iter_mut().enumerate() {
             let branch = if b == 0 { "cond" } else { "uncond" };
-            let mut x = patches.clone();
+            x.clear();
+            x.extend_from_slice(patches);
             for (i, block) in self.dit.blocks.iter().enumerate() {
                 block.forward(
                     ex,
                     &mut self.attention,
                     &self.rotation,
                     &self.keys_values[b][i],
-                    &time,
+                    time,
                     &mut x,
                     &self.pool,
+                    &mut self.buffers,
                 )?;
                 if i == 0 || i == 29 {
                     super::trace(
@@ -753,8 +884,14 @@ impl Run<'_, '_> {
                 }
             }
             let norm = modulated(&x, &shift_scale[..DIM], &shift_scale[DIM..])?;
-            let [output] = project(&mut self.small_executor, [&self.dit.head], &norm)?;
+            project(
+                &mut self.small_executor,
+                [&self.dit.head],
+                &norm,
+                &mut self.buffers.head,
+            )?;
             flow.resize(latent.len(), 0.);
+            let output = &self.buffers.head[0];
             patch_indices(self.shape, |idx, _, out| flow[idx] = output[out]);
             super::trace(&format!("{prefix}_{branch}_flow"), &self.shape, flow)?;
         }

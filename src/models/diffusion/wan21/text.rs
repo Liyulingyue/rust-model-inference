@@ -99,8 +99,9 @@ pub(super) fn encode(
                 tokens,
                 TextDimensions::RELEASED,
                 |linear, values| {
-                    let [output] = project(&mut executor, [linear], values)?;
-                    Ok(output)
+                    let mut output = [Vec::new()];
+                    project(&mut executor, [linear], values, &mut output)?;
+                    Ok(output[0].clone())
                 },
             )?;
         }

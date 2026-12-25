@@ -229,6 +229,95 @@ fn wan_projection_shapes() {
     }
 }
 
+/// The VAE decoder's convolutions, at the shapes the default canvas runs.
+///
+/// The decoder's residual blocks are most of its time, and every one of
+/// them is a 3x3x3 convolution of a few hundred channels over a hundred
+/// thousand pixels. The bench measures one call of each shape, so the
+/// kernel can be worked on without a whole decode.
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn wan_vae_convolutions() {
+    use crate::ops::nn::Conv3dSpec;
+    let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
+    println!("device: {}", context.device_name());
+
+    // (label, in_channels, out_channels, kernel, output shape)
+    for (label, in_c, out_c, kernel, shape) in [
+        (
+            "stage0",
+            384usize,
+            384usize,
+            [3usize, 3, 3],
+            [384usize, 1, 60, 104],
+        ),
+        ("stage1", 384, 384, [3, 3, 3], [384, 1, 120, 208]),
+        ("stage2", 192, 192, [3, 3, 3], [192, 1, 240, 416]),
+        ("stage3", 96, 96, [3, 3, 3], [96, 1, 480, 832]),
+        ("head", 96, 3, [3, 3, 3], [3, 1, 480, 832]),
+    ] {
+        let wshape = [out_c, in_c, kernel[0], kernel[1], kernel[2]];
+        let weight: Vec<f32> = (0..wshape.iter().product())
+            .map(|i| (i as f32 * 0.31).cos())
+            .collect();
+        let bias: Vec<f32> = (0..out_c).map(|i| i as f32 * 0.01).collect();
+        let input: Vec<f32> = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let spec = Conv3dSpec {
+            padding: [0, kernel[1] / 2, kernel[2] / 2],
+            ..Default::default()
+        };
+        let mut runtime = crate::vulkan::ops::Conv3dRuntime::new(
+            context,
+            [input.len(), weight.len(), input.len(), out_c],
+        )
+        .unwrap();
+        let mut output = vec![0.0; input.len()];
+        let out_shape = [
+            out_c,
+            shape[1],
+            shape[2] * (kernel[1] / 2 * 2 + 1) / 2,
+            shape[3] * (kernel[2] / 2 * 2 + 1) / 2,
+        ];
+        runtime
+            .forward(
+                &input,
+                &weight,
+                Some(&bias),
+                &mut output,
+                shape,
+                wshape,
+                out_shape,
+                spec,
+            )
+            .unwrap();
+        let started = Instant::now();
+        let repeats = 3;
+        for _ in 0..repeats {
+            runtime
+                .forward(
+                    &input,
+                    &weight,
+                    Some(&bias),
+                    &mut output,
+                    shape,
+                    wshape,
+                    out_shape,
+                    spec,
+                )
+                .unwrap();
+        }
+        let seconds = started.elapsed().as_secs_f64() / repeats as f64;
+        let macs = (out_c * in_c * kernel[0] * kernel[1] * kernel[2]) as f64
+            * (out_shape[1] * out_shape[2] * out_shape[3]) as f64;
+        println!(
+            "{label:6} {out_c}x{in_c}x{kernel:?}: {seconds:7.3} s  ({:.3} T MAC/s)",
+            macs / seconds / 1e12,
+        );
+    }
+}
+
 /// Does the number of rows a projection call carries change its numbers?
 #[test]
 #[ignore = "requires a Vulkan device"]

@@ -483,7 +483,7 @@ fn project<const N: usize>(
             ids,
             input,
             rows,
-            projections.map(|(_, out)| out.as_mut_slice()),
+            &mut projections.map(|(_, out)| out.as_mut_slice()),
         )
         .map_err(|e| e.to_string())?;
     Ok(())

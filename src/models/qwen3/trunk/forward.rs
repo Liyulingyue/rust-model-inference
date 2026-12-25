@@ -410,7 +410,7 @@ fn project_tokens<const N: usize>(
                 ids,
                 &input[start * n_in..end * n_in],
                 end - start,
-                projections.each_mut().map(|(weight, output, _)| {
+                &mut projections.each_mut().map(|(weight, output, _)| {
                     &mut output[start * weight.n_out..end * weight.n_out]
                 }),
             )

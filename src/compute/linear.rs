@@ -65,8 +65,6 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
     #[cfg(feature = "vulkan")]
     runtime: Option<crate::vulkan::ops::BatchedLinearRuntime>,
     #[cfg(feature = "vulkan")]
-    staging: Vec<f32>,
-    #[cfg(feature = "vulkan")]
     bf16_mode: GpuMatmulMode,
     /// Cross-check a device projection against the CPU kernel before the
     /// caller uses it. Some devices hand back the numbers of an earlier call
@@ -277,8 +275,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             #[cfg(feature = "vulkan")]
             runtime,
             #[cfg(feature = "vulkan")]
-            staging: Vec::new(),
-            #[cfg(feature = "vulkan")]
             bf16_mode: GpuMatmulMode::Prepared,
             #[cfg(feature = "vulkan")]
             device_check,
@@ -373,21 +369,26 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         rows: usize,
         output: &mut [f32],
     ) -> Result<UsedBackend, ComputeError> {
-        self.run_group([id], input, rows, [output])
+        self.run_group([id], input, rows, &mut [output])
             .map(|backends| backends[0])
     }
 
+    /// Run a group of projections into buffers the caller owns.
+    ///
+    /// The outputs are written in full: every element of every buffer comes
+    /// back from the projection, so a caller may hand over room it has not
+    /// filled yet.
     pub(crate) fn run_group<const N: usize>(
         &mut self,
         ids: [LinearId; N],
         input: &[f32],
         rows: usize,
-        mut outputs: [&mut [f32]; N],
+        outputs: &mut [&mut [f32]; N],
     ) -> Result<[UsedBackend; N], ComputeError> {
         if N == 0 || rows == 0 || rows > self.max_rows {
             return Err(invalid("linear rows exceed capacity or group is empty"));
         }
-        for (id, output) in ids.iter().zip(&outputs) {
+        for (id, output) in ids.iter().zip(&*outputs) {
             if id.owner != self.owner || id.slot >= self.bindings.len() {
                 return Err(invalid("linear ID belongs to another executor"));
             }
@@ -398,7 +399,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 return Err(invalid("linear input/output length mismatch"));
             }
         }
-        if input.iter().any(|v| !v.is_finite()) {
+        if !crate::ops::float::all_finite(input) {
             return Err(invalid("linear input contains non-finite values"));
         }
         let bindings = ids.map(|id| self.bindings[id.slot]);
@@ -421,17 +422,17 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 outputs.iter().map(|output| output.len()).max().unwrap_or(0),
             )
         {
-            let attempt = self.run_gpu(&bindings, input, rows, &mut outputs);
+            let attempt = self.run_gpu(&bindings, input, rows, outputs);
             match attempt {
                 Ok(()) => {
                     if self.device_check
-                        && !self.group_matches_cpu(&bindings, input, rows, &outputs)
+                        && !self.group_matches_cpu(&bindings, input, rows, outputs)
                     {
-                        let retry = self.run_gpu(&bindings, input, rows, &mut outputs);
+                        let retry = self.run_gpu(&bindings, input, rows, outputs);
                         if retry.is_err()
-                            || !self.group_matches_cpu(&bindings, input, rows, &outputs)
+                            || !self.group_matches_cpu(&bindings, input, rows, outputs)
                         {
-                            self.recompute_group_on_cpu(&bindings, input, rows, &mut outputs)?;
+                            self.recompute_group_on_cpu(&bindings, input, rows, outputs)?;
                         }
                     }
                     self.policy.trace("host_linear", UsedBackend::Vulkan, rows);
@@ -462,7 +463,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 .map_err(ComputeError::InvalidInput)?;
         }
         if bindings.iter().all(|b| b.mode == LinearMode::Prepared) {
-            let mut slots = outputs.into_iter();
+            let mut slots = outputs.iter_mut().map(|output| &mut **output);
             self.prepared
                 .matmul_group(
                     input,
@@ -471,7 +472,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 )
                 .map_err(ComputeError::InvalidInput)?;
         } else {
-            for (binding, output) in bindings.into_iter().zip(outputs) {
+            for (binding, output) in bindings.into_iter().zip(outputs.iter_mut()) {
+                let output = &mut **output;
                 let weight = binding.weight;
                 match binding.mode {
                     LinearMode::Prepared => self
@@ -662,10 +664,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                     &mut outputs[..],
                     Some(self.pool.as_ref()),
                 )?;
-                if outputs
-                    .iter()
-                    .any(|output| output.iter().any(|v| !v.is_finite()))
-                {
+                if outputs.iter().any(|output| !crate::ops::float::all_finite(output)) {
                     return Err(ComputeError::Device(
                         "linear produced non-finite output".into(),
                     ));
@@ -673,7 +672,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 return Ok(());
             }
         }
-        self.staging.resize(total, 0.0);
 
         // Build the group spec for batched recording.
         // Each binding becomes (weight_bytes, spec, rows, n_out).
@@ -703,9 +701,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         let n_in = bindings[0].weight.n_in;
         let mut record_ns = 0;
         let mut read_ns = 0;
-        let mut offset = 0;
         // Reuse the eight slots for larger groups, including repeated IDs.
-        for (batch, batch_outputs) in group.chunks(8).zip(outputs.chunks(8)) {
+        for (batch, batch_outputs) in group.chunks(8).zip(outputs[..].chunks_mut(8)) {
             let t_record = std::time::Instant::now();
             let output_regions =
                 runtime.record_group_matmul(batch, n_in, Some(self.pool.as_ref()))?;
@@ -713,11 +710,12 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 record_ns += t_record.elapsed().as_nanos() as u64;
             }
             let t_read = std::time::Instant::now();
-            for (region, output) in output_regions.into_iter().zip(batch_outputs) {
+            for (region, output) in output_regions.into_iter().zip(batch_outputs.iter_mut()) {
                 let count = output.len();
                 let data = runtime.read_output(region, count)?;
-                self.staging[offset..offset + count].copy_from_slice(data);
-                offset += count;
+                // The device's numbers go straight into the caller's buffer:
+                // a staging buffer would only add a copy of them.
+                output[..].copy_from_slice(data);
             }
             if profile {
                 read_ns += t_read.elapsed().as_nanos() as u64;
@@ -728,15 +726,10 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             crate::vulkan::ops::record_linear_profile(write_ns, record_ns, read_ns);
         }
 
-        if self.staging.iter().any(|v| !v.is_finite()) {
+        if outputs.iter().any(|output| !crate::ops::float::all_finite(output)) {
             return Err(ComputeError::Device(
                 "linear produced non-finite output".into(),
             ));
-        }
-        let mut offset = 0;
-        for output in outputs {
-            output.copy_from_slice(&self.staging[offset..offset + output.len()]);
-            offset += output.len();
         }
         Ok(())
     }
@@ -1000,7 +993,7 @@ mod tests {
         let input = [1.0f32, 2.0];
         let mut good = vec![0.0f32; 2];
         executor
-            .run_group([executor.id(0).unwrap()], &input, 1, [&mut good])
+            .run_group([executor.id(0).unwrap()], &input, 1, &mut [&mut good])
             .unwrap();
         assert_eq!(good, vec![1.0, 2.0]);
 
@@ -1050,7 +1043,7 @@ mod tests {
             let mut out_b = vec![f32::NAN; rows * 2];
             assert_eq!(
                 executor
-                    .run_group(ids, &input[..rows * 2], rows, [&mut out_a, &mut out_b])
+                    .run_group(ids, &input[..rows * 2], rows, &mut [&mut out_a, &mut out_b])
                     .unwrap(),
                 [UsedBackend::Cpu; 2],
             );
@@ -1120,7 +1113,7 @@ mod tests {
                         ids,
                         &vec![1.0; actual_rows * 4],
                         actual_rows,
-                        [&mut out_big, &mut out_small],
+                        &mut [&mut out_big, &mut out_small],
                     )
                     .unwrap(),
                 [expected; 2]
@@ -1162,7 +1155,7 @@ mod tests {
                     std::array::from_fn(|i| ids[i % 2]),
                     input,
                     rows,
-                    outputs.each_mut().map(|output| output.as_mut_slice()),
+                    &mut outputs.each_mut().map(|output| output.as_mut_slice()),
                 )
                 .unwrap();
             assert_eq!(backends, [UsedBackend::Vulkan; N]);
@@ -1274,7 +1267,7 @@ mod tests {
                                 ids,
                                 &vec![1.0; count * 4],
                                 count,
-                                outputs.each_mut().map(|output| output.as_mut_slice()),
+                                &mut outputs.each_mut().map(|output| output.as_mut_slice()),
                             )
                             .unwrap(),
                         [expected; 3]
@@ -1355,7 +1348,7 @@ mod tests {
                     ids,
                     &input,
                     rows,
-                    outputs.each_mut().map(|output| output.as_mut_slice()),
+                    &mut outputs.each_mut().map(|output| output.as_mut_slice()),
                 )
                 .unwrap(),
             [UsedBackend::Vulkan; 3]
@@ -1505,7 +1498,7 @@ mod tests {
             let input: Vec<_> = (0..rows * k).map(|i| (i as f32 * 0.137).sin()).collect();
             let mut group = widths.map(|n| vec![f32::NAN; n * rows]);
             assert_eq!(
-                gpu.run_group(ids, &input, rows, group.each_mut().map(Vec::as_mut_slice))
+                gpu.run_group(ids, &input, rows, &mut group.each_mut().map(Vec::as_mut_slice))
                     .unwrap(),
                 [UsedBackend::Vulkan; 3]
             );
@@ -1574,7 +1567,7 @@ mod tests {
                 .collect();
             let mut grouped = columns.map(|cols| vec![f32::NAN; rows * cols]);
             let used = gpu
-                .run_group(ids, &input, rows, grouped.each_mut().map(Vec::as_mut_slice))
+                .run_group(ids, &input, rows, &mut grouped.each_mut().map(Vec::as_mut_slice))
                 .unwrap();
             assert_eq!(used, [UsedBackend::Vulkan; 2]);
             for (i, group) in grouped.iter().enumerate() {
@@ -1744,7 +1737,7 @@ mod tests {
         }
         let mut short = [456.0];
         assert!(executor
-            .run_group([id, id], &[1.0; 3], 1, [&mut output, &mut short])
+            .run_group([id, id], &[1.0; 3], 1, &mut [&mut output, &mut short])
             .is_err());
         assert_eq!(output, [123.0; 2]);
         assert_eq!(short, [456.0]);
@@ -1796,7 +1789,7 @@ mod tests {
         let id = executor.id(0).unwrap();
         let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
         executor
-            .run_group([id, id], &[1.0; 96], 3, [&mut a, &mut b])
+            .run_group([id, id], &[1.0; 96], 3, &mut [&mut a, &mut b])
             .unwrap();
         assert_eq!(a, [127.0; 3]);
         assert_eq!(a, b);

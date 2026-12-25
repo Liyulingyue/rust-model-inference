@@ -493,7 +493,8 @@ impl<'m, 'w> AionSession<'m, 'w> {
             ];
             let [attn_norm, q_norm, k_norm, ffn_norm] = &layer.norms;
             normalize_rows(x, norm, attn_norm, cfg.norm_eps);
-            self.linear.run_group([wq, wk, wv], norm, rows, [q, k, v])?;
+            self.linear
+                .run_group([wq, wk, wv], norm, rows, &mut [q, k, v])?;
             #[cfg(feature = "parity-trace")]
             trace_projections(
                 Some(i),
@@ -563,7 +564,7 @@ impl<'m, 'w> AionSession<'m, 'w> {
             );
             vec_add_into(residual, x);
             normalize_rows(x, norm, ffn_norm, cfg.norm_eps);
-            self.linear.run_group([wg, wu], norm, rows, [gate, up])?;
+            self.linear.run_group([wg, wu], norm, rows, &mut [gate, up])?;
             #[cfg(feature = "parity-trace")]
             trace_projections(
                 Some(i),

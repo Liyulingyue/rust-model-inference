@@ -186,7 +186,14 @@ impl Engine {
         }
         // The VAE uses the ordinary shared convolution dispatch. Strict mode
         // already requires real device execution for DiT and text projections.
+        let decode_started = std::time::Instant::now();
         let decoded = self.decoder.decode(&latent, shape, &self.pool)?;
+        if std::env::var_os("RMI_WAN_STEP_TIME").is_some() {
+            eprintln!(
+                "[WAN-STEP-TIME] vae_decode={:.2}s",
+                decode_started.elapsed().as_secs_f64()
+            );
+        }
         #[cfg(feature = "vulkan")]
         if policy == ComputePolicy::Vulkan && crate::vulkan::gpu_broken() {
             return Err("Wan Vulkan device failed during video decoding".into());

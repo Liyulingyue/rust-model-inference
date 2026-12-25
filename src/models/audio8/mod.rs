@@ -210,7 +210,7 @@ impl Linear {
                 [q_id, k_id, v_id],
                 input,
                 1,
-                [&mut q_out, &mut k_out, &mut v_out],
+                &mut [&mut q_out, &mut k_out, &mut v_out],
             )
             .map_err(|error| error.to_string())?;
         Ok((q_out, k_out, v_out))
@@ -229,7 +229,12 @@ impl Linear {
         let mut gate_out = vec![0.0; n_out];
         let mut up_out = vec![0.0; n_out];
         self.executor
-            .run_group([gate_id, up_id], input, 1, [&mut gate_out, &mut up_out])
+            .run_group(
+                [gate_id, up_id],
+                input,
+                1,
+                &mut [&mut gate_out, &mut up_out],
+            )
             .map_err(|error| error.to_string())?;
         Ok((gate_out, up_out))
     }
