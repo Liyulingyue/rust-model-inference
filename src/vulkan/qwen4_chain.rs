@@ -96,6 +96,13 @@ enum PendingKind {
 struct PendingLayer {
     commands: TokenCommands<'static>,
     kind: PendingKind,
+    /// The segment the commands cover: the first layer and how many.
+    ///
+    /// A segment is a run of recurrent layers in one command buffer. The
+    /// host asks for the first layer of the run and the device does the
+    /// rest of it, so the host has to know which layers the submission
+    /// already covered.
+    segment: Option<(usize, usize)>,
 }
 
 /// Whether the chain records the next submission ahead of its use.
@@ -115,6 +122,19 @@ pub(crate) fn chain_merge_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         !matches!(
             std::env::var("RMI_QWEN4_VULKAN_CHAIN_MERGE").as_deref(),
+            Ok("0")
+        )
+    })
+}
+
+/// Whether a run of recurrent layers shares one submission.
+///
+/// `RMI_QWEN4_VULKAN_CHAIN_SEGMENT=0` keeps one layer per submission.
+fn segment_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("RMI_QWEN4_VULKAN_CHAIN_SEGMENT").as_deref(),
             Ok("0")
         )
     })
@@ -142,6 +162,11 @@ pub(crate) struct Qwen4DeviceChain {
     /// own to do meanwhile. The submission then follows the host's work
     /// for the previous layer.
     pending: Option<PendingLayer>,
+    /// The segment the last submission covered: the first layer and how many.
+    ///
+    /// The layers inside it ran with the first one, so the host has nothing
+    /// to do for them.
+    done_segment: Option<(usize, usize)>,
     /// Whether the next recording goes into the second command buffer.
     ///
     /// The two alternate: the buffer that was just submitted is still in
@@ -186,6 +211,7 @@ impl Qwen4DeviceChain {
             recurrent: Vec::new(),
             pending_combine: None,
             pending: None,
+            done_segment: None,
             next_secondary: false,
             ple_layer: None,
             disabled: false,
@@ -326,21 +352,41 @@ impl Qwen4DeviceChain {
     /// device, and the block output stays there. So the whole layer fits in
     /// one command buffer, and the submission overhead is paid once instead
     /// of twice.
+    ///
+    /// When the device owns the scale there is no host work in a layer at
+    /// all, so a run of recurrent layers shares one submission: the device
+    /// does them back to back and the host waits once. The layers inside
+    /// the run come back here as well, and they have nothing left to do.
     pub(crate) fn layer_merged(
         &mut self,
         rows: usize,
         layer: usize,
         block: &[f32],
     ) -> Result<(), String> {
+        // A layer inside a run that the device already did with the first
+        // one: the host has nothing to add to it.
+        if let Some((first, count)) = self.done_segment {
+            if layer >= first && layer < first + count {
+                return Ok(());
+            }
+        }
         let started = std::time::Instant::now();
         let pre = pre_record_enabled();
-        // The commands for this layer were recorded while the device ran
-        // the previous one. The first layer of a run has no previous one,
-        // so it is recorded here.
-        let mut commands = match self.pending.take() {
-            Some(pending) if pending.kind == PendingKind::Merged => pending.commands,
+        // The commands for this run were recorded while the device ran the
+        // previous one. The first layer of a run has no previous one, so it
+        // is recorded here.
+        let (mut commands, segment) = match self.pending.take() {
+            Some(pending) if pending.kind == PendingKind::Merged => {
+                let segment = pending
+                    .segment
+                    .ok_or("the recorded submission has no segment")?;
+                (pending.commands, segment)
+            }
             Some(_) => return Err("the recorded submission is not a whole layer".into()),
-            None => self.record_merged(rows, layer)?,
+            None => {
+                let count = self.segment_len(layer);
+                (self.record_segment(rows, layer, count)?, (layer, count))
+            }
         };
         if !block.is_empty() && !self.chained_on_device() {
             // The arena is mapped, so this is a host copy into device memory.
@@ -356,14 +402,15 @@ impl Qwen4DeviceChain {
                 .write_f32(layers.block_region(), block)
                 .map_err(|e| e.to_string())?;
         }
-        // Submit, and record the next layer while the device runs this one.
+        // Submit, and record the next run while the device runs this one.
         commands.submit_nowait().map_err(|e| e.to_string())?;
         if pre {
-            if let Some(next) = self.next_layer(layer) {
-                let (next_commands, kind) = self.record_next(rows, next)?;
+            if let Some(next) = self.next_layer(segment.0 + segment.1 - 1) {
+                let (next_commands, kind, next_segment) = self.record_next(rows, next)?;
                 self.pending = Some(PendingLayer {
                     commands: next_commands,
                     kind,
+                    segment: next_segment,
                 });
             }
         }
@@ -377,14 +424,56 @@ impl Qwen4DeviceChain {
         {
             return Err("the device experts produced a non-finite output".into());
         }
+        self.done_segment = Some(segment);
         ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             eprintln!(
-                "qwen4.chain merged layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                "qwen4.chain merged layer={layer} layers={} backend=Vulkan rows={rows} elapsed_us={}",
+                segment.1,
                 started.elapsed().as_micros()
             );
         }
         Ok(())
+    }
+
+    /// Whether several recurrent layers share one submission.
+    ///
+    /// The host has to have nothing to do in the layers between them: with
+    /// the host's scale the host reads the shared term back, scales it and
+    /// adds it to the routed output, and that is host work per layer. With
+    /// the device's scale the term is already in the routed output, the
+    /// device carries the block to the next layer, and the host reads
+    /// nothing at all.
+    ///
+    /// `RMI_QWEN4_VULKAN_CHAIN_SEGMENT=0` keeps one layer per submission,
+    /// which is the A/B against the run.
+    fn segments_enabled(&self) -> bool {
+        chain_merge_enabled() && self.chained_on_device() && segment_enabled()
+    }
+
+    /// The layers one submission covers, starting at `layer`.
+    ///
+    /// A run ends at a dense layer, because the host's sparse attention
+    /// sits between its head and its tail, and at the PLE layer, because
+    /// that one reads the residual on the host. The PLE layer's own layer
+    /// is on the far side of the host's work, so a run may start at it.
+    fn segment_len(&self, layer: usize) -> usize {
+        if !self.segments_enabled() {
+            return 1;
+        }
+        let mut count = 1;
+        let mut next = layer + 1;
+        while next < self.recurrent.len() {
+            if self.recurrent[next].is_none() {
+                break;
+            }
+            if self.ple_layer == Some(next) {
+                break;
+            }
+            count += 1;
+            next += 1;
+        }
+        count
     }
 
     /// Whether the device carries the block from one layer to the next.
@@ -422,18 +511,24 @@ impl Qwen4DeviceChain {
     /// Record the first submission of a layer.
     ///
     /// A recurrent layer is one submission when the chain merges it, and a
-    /// dense layer starts with its head.
+    /// dense layer starts with its head. A run of recurrent layers is one
+    /// submission when the device owns the scale.
     fn record_next(
         &mut self,
         rows: usize,
         layer: usize,
-    ) -> Result<(TokenCommands<'static>, PendingKind), String> {
+    ) -> Result<(TokenCommands<'static>, PendingKind, Option<(usize, usize)>), String> {
         let recurrent = self.recurrent.get(layer).copied().flatten();
         match recurrent {
             Some(_) if chain_merge_enabled() => {
-                Ok((self.record_merged(rows, layer)?, PendingKind::Merged))
+                let count = self.segment_len(layer);
+                Ok((
+                    self.record_segment(rows, layer, count)?,
+                    PendingKind::Merged,
+                    Some((layer, count)),
+                ))
             }
-            _ => Ok((self.record_head(rows, layer)?, PendingKind::Head)),
+            _ => Ok((self.record_head(rows, layer)?, PendingKind::Head, None)),
         }
     }
 
@@ -454,11 +549,18 @@ impl Qwen4DeviceChain {
         Ok(commands)
     }
 
-    /// Record one recurrent layer's device work.
-    fn record_merged(
+    /// Record the device work of a run of recurrent layers.
+    ///
+    /// One command buffer covers the whole run: each layer folds the
+    /// previous one's block into the residual, mixes its own input, runs
+    /// the recurrent layer and the experts, and leaves the block for the
+    /// next one. The regions the layers share are reused in order, and the
+    /// copies between them are what order the layers.
+    fn record_segment(
         &mut self,
         rows: usize,
-        layer: usize,
+        first: usize,
+        count: usize,
     ) -> Result<TokenCommands<'static>, String> {
         // The device carries the block on its own when the scale is on the
         // device; see `chained_on_device`.
@@ -483,89 +585,91 @@ impl Qwen4DeviceChain {
         let Some(moe) = moe.as_ref() else {
             return Err("the expert runtime is not built".into());
         };
-        let Some(index) = recurrent.get(layer).copied().flatten() else {
-            return Err("the layer is not recurrent".into());
-        };
         let mut commands = Self::begin_next(context, next_secondary)?;
-        // The fold uses the injection weights the previous mix wrote, so it
-        // has to come before this layer's mix overwrites them.
-        if *pending_combine == Some(layer.wrapping_sub(1)) {
+        for layer in first..first + count {
+            let Some(index) = recurrent.get(layer).copied().flatten() else {
+                return Err("the layer is not recurrent".into());
+            };
+            // The fold uses the injection weights the previous mix wrote, so
+            // it has to come before this layer's mix overwrites them.
+            if *pending_combine == Some(layer.wrapping_sub(1)) {
+                layers
+                    .record_combine(&commands, rows)
+                    .map_err(|e| e.to_string())?;
+                commands.mark("chain.combine");
+                *pending_combine = None;
+            }
             layers
-                .record_combine(&commands, rows)
+                .record_mix(&commands, rows, layer * 2)
                 .map_err(|e| e.to_string())?;
-            commands.mark("chain.combine");
-            *pending_combine = None;
-        }
-        layers
-            .record_mix(&commands, rows, layer * 2)
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.mix1");
-        commands
-            .copy_region(
-                layers.arena(),
-                layers.mixed_region(),
-                gdn.arena(),
-                gdn.input(),
-            )
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.copy1");
-        gdn.record(&commands, index, rows, true)
-            .map_err(|e| e.to_string())?;
-        // The recurrent layer's output is already on the device: hand it to
-        // the mixer that folds it back into the residual.
-        commands
-            .copy_region(
-                gdn.arena(),
-                gdn.output(),
-                layers.arena(),
-                layers.block_region(),
-            )
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.copy2");
-        layers
-            .record_combine(&commands, rows)
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.combine2");
-        layers
-            .record_mix(&commands, rows, layer * 2 + 1)
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.mix2");
-        commands
-            .copy_region(
-                layers.arena(),
-                layers.mixed_region(),
-                moe.arena(),
-                moe.input(),
-            )
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.copy3");
-        moe.record_moe(&commands, layer, rows)
-            .map_err(|e| e.to_string())?;
-        commands.mark("chain.experts");
-        if shared_expert_on_device() {
-            moe.record_shared_expert(&commands, layer, rows)
-                .map_err(|e| e.to_string())?;
-            commands.mark("chain.shared");
-        }
-        // The device carries the block on its own: the routed output, with
-        // the shared term already in it, goes to the block region, and the
-        // next layer's fold reads it from there. The host then does not
-        // have to read the output back and write it again -- and it does
-        // not have to read anything at all, which is what lets several
-        // layers share one submission.
-        if chained {
+            commands.mark("chain.mix1");
             commands
                 .copy_region(
-                    moe.arena(),
-                    moe.output(),
+                    layers.arena(),
+                    layers.mixed_region(),
+                    gdn.arena(),
+                    gdn.input(),
+                )
+                .map_err(|e| e.to_string())?;
+            commands.mark("chain.copy1");
+            gdn.record(&commands, index, rows, true)
+                .map_err(|e| e.to_string())?;
+            // The recurrent layer's output is already on the device: hand it to
+            // the mixer that folds it back into the residual.
+            commands
+                .copy_region(
+                    gdn.arena(),
+                    gdn.output(),
                     layers.arena(),
                     layers.block_region(),
                 )
                 .map_err(|e| e.to_string())?;
+            commands.mark("chain.copy2");
+            layers
+                .record_combine(&commands, rows)
+                .map_err(|e| e.to_string())?;
+            commands.mark("chain.combine2");
+            layers
+                .record_mix(&commands, rows, layer * 2 + 1)
+                .map_err(|e| e.to_string())?;
+            commands.mark("chain.mix2");
+            commands
+                .copy_region(
+                    layers.arena(),
+                    layers.mixed_region(),
+                    moe.arena(),
+                    moe.input(),
+                )
+                .map_err(|e| e.to_string())?;
+            commands.mark("chain.copy3");
+            moe.record_moe(&commands, layer, rows)
+                .map_err(|e| e.to_string())?;
+            commands.mark("chain.experts");
+            if shared_expert_on_device() {
+                moe.record_shared_expert(&commands, layer, rows)
+                    .map_err(|e| e.to_string())?;
+                commands.mark("chain.shared");
+            }
+            // The device carries the block on its own: the routed output, with
+            // the shared term already in it, goes to the block region, and the
+            // next layer's fold reads it from there. The host then does not
+            // have to read the output back and write it again -- and it does
+            // not have to read anything at all, which is what lets several
+            // layers share one submission.
+            if chained {
+                commands
+                    .copy_region(
+                        moe.arena(),
+                        moe.output(),
+                        layers.arena(),
+                        layers.block_region(),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            *pending_combine = Some(layer);
         }
         // The host reads what this submission writes.
         commands.host_reads_arena();
-        *pending_combine = Some(layer);
         Ok(commands)
     }
 
@@ -611,6 +715,7 @@ impl Qwen4DeviceChain {
             self.pending = Some(PendingLayer {
                 commands: tail,
                 kind: PendingKind::Tail,
+                segment: None,
             });
         }
         commands.wait().map_err(|e| e.to_string())?;
@@ -732,10 +837,11 @@ impl Qwen4DeviceChain {
         commands.submit_nowait().map_err(|e| e.to_string())?;
         if pre {
             if let Some(next) = self.next_layer(layer) {
-                let (next_commands, kind) = self.record_next(rows, next)?;
+                let (next_commands, kind, next_segment) = self.record_next(rows, next)?;
                 self.pending = Some(PendingLayer {
                     commands: next_commands,
                     kind,
+                    segment: next_segment,
                 });
             }
         }
