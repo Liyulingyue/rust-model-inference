@@ -95,26 +95,242 @@ impl Conv {
     }
 }
 
-fn normalize(x: &mut Video, gamma: &[f32], silu: bool) {
+/// The sum of the squares of a video's channels, over the pool's threads.
+///
+/// The sum of one pixel runs over the channels in order, so the threads
+/// take the pixels and not the channels: every pixel keeps the sum, and
+/// the arithmetic, the single-threaded kernel gives it.
+fn channel_square_sums(pool: &ComputePool, data: &[f32], scales: &mut [f32], c: usize, n: usize) {
+    let workers = pool.n_threads();
+    if workers <= 1 || n < 1 << 12 {
+        for channel in data.chunks_exact(n) {
+            for (sum, &value) in scales.iter_mut().zip(channel) {
+                *sum += value * value;
+            }
+        }
+        return;
+    }
+    let chunk = n.div_ceil(workers);
+    let data_ptr = data.as_ptr();
+    let scale_ptr = scales.as_mut_ptr();
+    pool.compute(move |worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(n);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the pixels [start, end), so the scales it
+        // writes are the ones no other worker writes.
+        let mine = unsafe { std::slice::from_raw_parts_mut(scale_ptr.add(start), end - start) };
+        for channel in 0..c {
+            let base = channel * n;
+            for (offset, sum) in mine.iter_mut().enumerate() {
+                let value = unsafe { *data_ptr.add(base + start + offset) };
+                *sum += value * value;
+            }
+        }
+    });
+}
+
+/// The scale of a pixel and the activation of a value, in place.
+///
+/// The scale of a pixel is a number of its own and the activation of a
+/// value is a number of its own, so the threads take the channels and
+/// every value keeps the bits the single-threaded kernel gives it.
+fn apply_scale_in_place(
+    pool: &ComputePool,
+    data: &mut [f32],
+    scales: &[f32],
+    gamma: &[f32],
+    silu: bool,
+    c: usize,
+    n: usize,
+) {
+    let workers = pool.n_threads();
+    if workers <= 1 || data.len() < 1 << 12 {
+        for (channel, &g) in (0..c).zip(gamma) {
+            let base = channel * n;
+            for pixel in 0..n {
+                let value = data[base + pixel];
+                let mut value = value * (scales[pixel] * g);
+                if silu {
+                    value /= 1. + (-value).exp();
+                }
+                data[base + pixel] = value;
+            }
+        }
+        return;
+    }
+    let chunk = c.div_ceil(workers);
+    let scale_ptr = scales.as_ptr();
+    let gamma_ptr = gamma.as_ptr();
+    let data_ptr = data.as_mut_ptr();
+    pool.compute(move |worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(c);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the channels [start, end), so the values
+        // it writes are the ones no other worker writes.
+        let mine =
+            unsafe { std::slice::from_raw_parts_mut(data_ptr.add(start * n), (end - start) * n) };
+        for (offset, &g) in gamma[start..end].iter().enumerate() {
+            let base = offset * n;
+            for pixel in 0..n {
+                let scale = unsafe { *scale_ptr.add(pixel) };
+                let mut value = mine[base + pixel];
+                value *= scale * g;
+                if silu {
+                    value /= 1. + (-value).exp();
+                }
+                mine[base + pixel] = value;
+            }
+        }
+    });
+}
+
+/// The scale of a pixel and the activation of a value, into a new tensor.
+///
+/// The source and the destination are separate buffers, so the threads take
+/// the channels of both and every value keeps the bits the single-threaded
+/// kernel gives it.
+fn apply_scale_copy(
+    pool: &ComputePool,
+    src: &[f32],
+    dst: &mut [f32],
+    scales: &[f32],
+    gamma: &[f32],
+    silu: bool,
+    c: usize,
+    n: usize,
+) {
+    let workers = pool.n_threads();
+    if workers <= 1 || src.len() < 1 << 12 {
+        for (channel, &g) in (0..c).zip(gamma) {
+            let base = channel * n;
+            for pixel in 0..n {
+                let value = src[base + pixel];
+                let mut value = value * (scales[pixel] * g);
+                if silu {
+                    value /= 1. + (-value).exp();
+                }
+                dst[base + pixel] = value;
+            }
+        }
+        return;
+    }
+    let chunk = c.div_ceil(workers);
+    let scale_ptr = scales.as_ptr();
+    let gamma_ptr = gamma.as_ptr();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    pool.compute(move |worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(c);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the channels [start, end) of both buffers,
+        // so the values it writes are the ones no other worker writes.
+        let source =
+            unsafe { std::slice::from_raw_parts(src_ptr.add(start * n), (end - start) * n) };
+        let mine =
+            unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(start * n), (end - start) * n) };
+        for (offset, &g) in gamma[start..end].iter().enumerate() {
+            let base = offset * n;
+            for pixel in 0..n {
+                let scale = unsafe { *scale_ptr.add(pixel) };
+                let mut value = source[base + pixel];
+                value *= scale * g;
+                if silu {
+                    value /= 1. + (-value).exp();
+                }
+                mine[base + pixel] = value;
+            }
+        }
+    });
+}
+
+/// The decoder's normalization, in place.
+///
+/// The scale of a pixel is the sum of the squares of its channels, and the
+/// sum runs over the channels in order, so the threads take the pixels and
+/// not the channels: every pixel keeps the sum, and the arithmetic, the
+/// single-threaded kernel gives it.
+fn normalize(pool: &ComputePool, x: &mut Video, gamma: &[f32], silu: bool) {
     let [c, t, h, w] = x.shape;
     let n = t * h * w;
     let mut scales = vec![0f32; n];
-    for channel in x.data.chunks_exact(n) {
-        for (sum, &value) in scales.iter_mut().zip(channel) {
-            *sum += value * value;
-        }
-    }
+    channel_square_sums(pool, &x.data, &mut scales, c, n);
     for scale in &mut scales {
         *scale = (c as f32).sqrt() / scale.sqrt().max(1e-12);
     }
-    for (channel, &g) in x.data.chunks_exact_mut(n).zip(gamma) {
-        for (value, &scale) in channel.iter_mut().zip(&scales) {
-            *value *= scale * g;
-            if silu {
-                *value /= 1. + (-*value).exp();
-            }
-        }
+    apply_scale_in_place(pool, &mut x.data, &scales, gamma, silu, c, n);
+}
+
+/// The decoder's normalization, into a new tensor.
+///
+/// The input stays whole, so a caller that needs the input afterwards --
+/// the residual's shortcut -- needs no copy of it.
+fn normalize_copy(pool: &ComputePool, x: &Video, gamma: &[f32], silu: bool) -> Video {
+    let [c, t, h, w] = x.shape;
+    let n = t * h * w;
+    let mut scales = vec![0f32; n];
+    channel_square_sums(pool, &x.data, &mut scales, c, n);
+    for scale in &mut scales {
+        *scale = (c as f32).sqrt() / scale.sqrt().max(1e-12);
     }
+    let mut data = vec![0f32; x.data.len()];
+    apply_scale_copy(pool, &x.data, &mut data, &scales, gamma, silu, c, n);
+    Video {
+        data,
+        shape: x.shape,
+    }
+}
+
+/// The addition of a residual, over the pool's threads.
+///
+/// Every value is added to its own addend, so the threads take the values
+/// and every value keeps the bits the single-threaded kernel gives it.
+fn add_residual(pool: &ComputePool, data: &mut [f32], addend: &[f32]) {
+    let workers = pool.n_threads();
+    if workers <= 1 || data.len() < 1 << 12 {
+        for (value, &s) in data.iter_mut().zip(addend) {
+            *value += s;
+        }
+        return;
+    }
+    let chunk = data.len().div_ceil(workers);
+    let data_ptr = data.as_mut_ptr();
+    let addend_ptr = addend.as_ptr();
+    let len = data.len();
+    pool.compute(move |worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(len);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the values [start, end), so the values it
+        // writes are the ones no other worker writes.
+        let mine = unsafe { std::slice::from_raw_parts_mut(data_ptr.add(start), end - start) };
+        let theirs = unsafe { std::slice::from_raw_parts(addend_ptr.add(start), end - start) };
+        for (value, &s) in mine.iter_mut().zip(theirs) {
+            *value += s;
+        }
+    });
 }
 
 struct Residual {
@@ -149,17 +365,18 @@ impl Residual {
         cache: &mut [History; 2],
         pool: &ComputePool,
     ) -> Result<Video, String> {
+        // The normalization writes a new tensor, so the input stays whole:
+        // the shortcut's input and the residual's addend are the input
+        // itself, and neither needs a copy of it.
+        let normalized = normalize_copy(pool, &x, &self.norm1, true);
         let skip = match &self.shortcut {
             Some(conv) => conv.run(&x, None, pool)?.data,
-            None => x.data.clone(),
+            None => std::mem::take(&mut x.data),
         };
-        normalize(&mut x, &self.norm1, true);
-        let mut x = self.conv1.run(&x, Some(&mut cache[0]), pool)?;
-        normalize(&mut x, &self.norm2, true);
+        let mut x = self.conv1.run(&normalized, Some(&mut cache[0]), pool)?;
+        normalize(pool, &mut x, &self.norm2, true);
         let mut x = self.conv2.run(&x, Some(&mut cache[1]), pool)?;
-        for (v, s) in x.data.iter_mut().zip(skip) {
-            *v += s;
-        }
+        add_residual(pool, &mut x.data, &skip);
         Ok(x)
     }
 }
@@ -174,9 +391,11 @@ impl Attention {
         // The middle block runs before temporal expansion.
         let [c, t, h, w] = x.shape;
         debug_assert_eq!(t, 1);
-        let residual = x.data.clone();
-        normalize(&mut x, &self.norm, false);
-        let projected = self.qkv.run(&x, None, pool)?;
+        // The normalization writes a new tensor, so the input stays whole:
+        // the residual's addend is the input itself, and it needs no copy.
+        let mut normalized = normalize_copy(pool, &x, &self.norm, false);
+        let residual = std::mem::take(&mut x.data);
+        let projected = self.qkv.run(&normalized, None, pool)?;
         let n = h * w;
         let rows: Vec<Vec<f32>> = projected
             .data
@@ -201,15 +420,58 @@ impl Attention {
                 scale: 1. / (c as f32).sqrt(),
             },
         )?;
-        for (idx, v) in x.data.iter_mut().enumerate() {
+        // The normalized tensor is spent: the attention result takes its
+        // place, so the tensor is written over instead of a new one.
+        for (idx, v) in normalized.data.iter_mut().enumerate() {
             *v = attended[(idx % n) * c + idx / n];
         }
-        let mut x = self.proj.run(&x, None, pool)?;
-        for (v, s) in x.data.iter_mut().zip(residual) {
-            *v += s;
-        }
+        let mut x = self.proj.run(&normalized, None, pool)?;
+        add_residual(pool, &mut x.data, &residual);
         Ok(x)
     }
+}
+
+/// The temporal upsample's copy, over the pool's threads.
+///
+/// The copy moves whole planes around, so the threads take the planes and
+/// every value keeps the bits the single-threaded kernel gives it.
+fn temporal_upsample_copy(
+    pool: &ComputePool,
+    src: &[f32],
+    dst: &mut [f32],
+    planes: usize,
+    plane: usize,
+) {
+    let workers = pool.n_threads();
+    if workers <= 1 || planes < 1 << 12 {
+        for index in 0..planes {
+            let start = index * plane;
+            dst[start..start + plane].copy_from_slice(&src[start..start + plane]);
+        }
+        return;
+    }
+    let chunk = planes.div_ceil(workers);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    pool.compute(move |worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(planes);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the planes [start, end), so the values it
+        // writes are the ones no other worker writes.
+        let mine = unsafe {
+            std::slice::from_raw_parts_mut(dst_ptr.add(start * plane), (end - start) * plane)
+        };
+        let theirs = unsafe {
+            std::slice::from_raw_parts(src_ptr.add(start * plane), (end - start) * plane)
+        };
+        mine.copy_from_slice(theirs);
+    });
 }
 
 fn temporal_upsample(
@@ -226,12 +488,16 @@ fn temporal_upsample(
     let [c, t, h, w] = x.shape;
     let plane = h * w;
     let doubled = conv.run(&x, Some(history), pool)?;
-    let mut data = Vec::with_capacity(doubled.data.len());
+    // The output holds every plane of the doubled tensor twice, in the
+    // order the decoder reads them: the channel, then the frame, then the
+    // half of the pair.
+    let mut data = vec![0f32; c * t * 2 * plane];
     for channel in 0..c {
         for frame in 0..t {
             for part in 0..2 {
-                let start = ((part * c + channel) * t + frame) * plane;
-                data.extend_from_slice(&doubled.data[start..start + plane]);
+                let source = ((part * c + channel) * t + frame) * plane;
+                let target = ((channel * t + frame) * 2 + part) * plane;
+                data[target..target + plane].copy_from_slice(&doubled.data[source..source + plane]);
             }
         }
     }
@@ -241,16 +507,61 @@ fn temporal_upsample(
     })
 }
 
-fn spatial_upsample(x: Video, conv: &Conv, pool: &ComputePool) -> Result<Video, String> {
-    let [c, t, h, w] = x.shape;
-    let mut data = Vec::with_capacity(x.data.len() * 4);
-    for row in x.data.chunks_exact(w) {
-        let start = data.len();
-        for &v in row {
-            data.extend_from_slice(&[v, v]);
+/// The spatial upsample's copy, over the pool's threads.
+///
+/// The copy repeats every value and every row, so the threads take the
+/// rows and every value keeps the bits the single-threaded kernel gives it.
+fn spatial_upsample_copy(pool: &ComputePool, src: &[f32], dst: &mut [f32], rows: usize, w: usize) {
+    let workers = pool.n_threads();
+    if workers <= 1 || rows < 1 << 12 {
+        for row in 0..rows {
+            let source = &src[row * w..(row + 1) * w];
+            let target = &mut dst[row * 4 * w..(row + 1) * 4 * w];
+            for (index, &value) in source.iter().enumerate() {
+                target[2 * index] = value;
+                target[2 * index + 1] = value;
+            }
+            let (head, tail) = target.split_at_mut(2 * w);
+            tail.copy_from_slice(head);
         }
-        data.extend_from_within(start..);
+        return;
     }
+    let chunk = rows.div_ceil(workers);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    pool.compute(move |worker, _| {
+        if worker >= workers {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(rows);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the rows [start, end), so the values it
+        // writes are the ones no other worker writes.
+        let mine = unsafe {
+            std::slice::from_raw_parts_mut(dst_ptr.add(start * 4 * w), (end - start) * 4 * w)
+        };
+        let theirs =
+            unsafe { std::slice::from_raw_parts(src_ptr.add(start * w), (end - start) * w) };
+        for (row, source) in theirs.chunks_exact(w).enumerate() {
+            let target = &mut mine[row * 4 * w..(row + 1) * 4 * w];
+            for (index, &value) in source.iter().enumerate() {
+                target[2 * index] = value;
+                target[2 * index + 1] = value;
+            }
+            let (head, tail) = target.split_at_mut(2 * w);
+            tail.copy_from_slice(head);
+        }
+    });
+}
+
+fn spatial_upsample(pool: &ComputePool, x: Video, conv: &Conv) -> Result<Video, String> {
+    let [c, t, h, w] = x.shape;
+    let rows = c * t * h;
+    let mut data = vec![0f32; rows * 4 * w];
+    spatial_upsample_copy(pool, &x.data, &mut data, rows, w);
     conv.run(
         &Video {
             data,
@@ -398,10 +709,10 @@ impl Decoder {
                     x = temporal_upsample(x, conv, f == 0, &mut time_cache[stage_idx], pool)?;
                 }
                 if let Some(conv) = &stage.space {
-                    x = spatial_upsample(x, conv, pool)?;
+                    x = spatial_upsample(pool, x, conv)?;
                 }
             }
-            normalize(&mut x, &self.norm, true);
+            normalize(pool, &mut x, &self.norm, true);
             let rgb = self.head.run(&x, Some(&mut head_cache), pool)?;
             let pos = if f == 0 { 0 } else { 1 + 4 * (f - 1) };
             let pixels = plane * 64;
