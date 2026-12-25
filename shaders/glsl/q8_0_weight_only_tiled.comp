@@ -1,0 +1,131 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// A 64-token x 64-column tile for Q8_0 weights with F32 activations. The
+// packed Q8_0 rows stay in device memory and are decoded once into shared
+// memory for all sixty-four tokens in the tile. Half the lanes stage the
+// weights and the other half stage the activations, then all 128 lanes
+// compute eight tokens by four columns each.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC {
+    uint input_word; uint block_bytes; uint n_in; uint blocks_per_row;
+    uint output0_word; uint rows0; uint stride0;
+    uint output1_word; uint rows1; uint stride1;
+    uint output2_word; uint rows2; uint stride2;
+    uint group_count; uint unused; uint input_stride;
+    uint reserved[5]; uint token_rows;
+} pc;
+
+const uint TOKENS = 64u;
+const uint COLS = 64u;
+const uint CHUNK = 32u;
+const uint BLOCK_BYTES = 34u;
+const uint BLOCK_WORDS = 9u;
+shared vec4 activations[TOKENS * 8u];
+shared vec4 weights[COLS * 8u];
+
+uint weight_word(uint slot, uint word) {
+    if (slot == 0u) return w0.data[word];
+    if (slot == 1u) return w1.data[word];
+    return w2.data[word];
+}
+
+float half_at(uint slot, uint offset) {
+    vec2 pair = unpackHalf2x16(weight_word(slot, offset / 4u));
+    return pair[(offset / 2u) % 2u];
+}
+
+uint word_at_byte(uint slot, uint offset) {
+    uint word = offset / 4u;
+    uint shift = (offset % 4u) * 8u;
+    if (shift == 0u) return weight_word(slot, word);
+    uint low = weight_word(slot, word);
+    uint high = weight_word(slot, word + 1u);
+    return (low >> shift) | (high << (32u - shift));
+}
+
+int signed_byte(uint value) {
+    return bitfieldExtract(int(value), 0, 8);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_base = (gl_WorkGroupID.z / pc.group_count) * TOKENS;
+    uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * COLS;
+    uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    uint output_word = slot == 0u
+        ? pc.output0_word
+        : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint stride = slot == 0u ? pc.stride0 : (slot == 1u ? pc.stride1 : pc.stride2);
+    if (token_base >= pc.token_rows || column_base >= rows) return;
+
+    uint token = (lane / 16u) * 8u;
+    uint column = lane % 16u;
+    vec4 acc[8];
+    for (uint t = 0u; t < 8u; ++t) acc[t] = vec4(0.0);
+
+    for (uint start = 0u; start < pc.n_in; start += CHUNK) {
+        if (lane < 64u) {
+            uint col = min(column_base + lane, rows - 1u);
+            uint base = (col * pc.blocks_per_row + start / CHUNK) * BLOCK_BYTES;
+            precise float scale = half_at(slot, base);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                uint word = word_at_byte(slot, base + 2u + i * 4u);
+                weights[i * COLS + lane] = vec4(
+                    float(signed_byte(word)),
+                    float(signed_byte(word >> 8u)),
+                    float(signed_byte(word >> 16u)),
+                    float(signed_byte(word >> 24u))
+                ) * scale;
+            }
+        } else {
+            for (uint i = lane - 64u; i < TOKENS * 8u; i += 64u) {
+                uint row = token_base + i / 8u;
+                uint index = pc.input_word + row * pc.input_stride + start + (i % 8u) * 4u;
+                activations[i] = row < pc.token_rows
+                    ? uintBitsToFloat(uvec4(
+                        arena.data[index],
+                        arena.data[index + 1u],
+                        arena.data[index + 2u],
+                        arena.data[index + 3u]
+                    ))
+                    : vec4(0.0);
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            uint offset = k * COLS + column;
+            vec4 first = weights[offset];
+            vec4 second = weights[offset + 16u];
+            vec4 third = weights[offset + 32u];
+            vec4 fourth = weights[offset + 48u];
+            [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                vec4 act = activations[(token + t) * 8u + k];
+                acc[t] += vec4(
+                    dot(first, act),
+                    dot(second, act),
+                    dot(third, act),
+                    dot(fourth, act)
+                );
+            }
+        }
+        barrier();
+    }
+
+    for (uint t = 0u; t < 8u; ++t) {
+        uint row = token_base + token + t;
+        if (row >= pc.token_rows) break;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint out_col = column_base + column + c * 16u;
+            if (out_col < rows) {
+                arena.data[output_word + row * stride + out_col] = floatBitsToUint(acc[t][c]);
+            }
+        }
+    }
+}

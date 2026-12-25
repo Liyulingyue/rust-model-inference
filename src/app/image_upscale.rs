@@ -96,6 +96,14 @@ fn convert_to_srgb(image: &DynamicImage, icc_profile: &[u8]) -> Result<RgbImage,
 }
 
 pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String> {
+    decode_with_limits(bytes, options, false)
+}
+
+pub(super) fn decode_http(bytes: &[u8], options: Options) -> Result<RgbImage, String> {
+    decode_with_limits(bytes, options, true)
+}
+
+fn decode_with_limits(bytes: &[u8], options: Options, http: bool) -> Result<RgbImage, String> {
     if bytes.len() > IMAGE_BYTES {
         return Err("Image exceeds the 16 MiB input limit".into());
     }
@@ -105,7 +113,11 @@ pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String>
         .into_decoder()
         .map_err(|e| e.to_string())?;
     let (width, height) = decoder.dimensions();
-    options.dimensions(width, height)?;
+    if http {
+        options.validate_http(width, height)?;
+    } else {
+        options.dimensions(width, height)?;
+    }
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let profile = decoder
         .icc_profile()
@@ -217,6 +229,19 @@ mod tests {
                 .expect_err("an unusable ICC profile should reject the image");
             assert!(error.contains("ICC profile"), "{error}");
         }
+    }
+
+    #[test]
+    fn http_decode_applies_the_output_limit_before_decoding_pixels() {
+        use image::ExtendedColorType::Rgb8;
+        let mut bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        encoder
+            .write_image(&vec![0; 1025 * 1024 * 3], 1025, 1024, Rgb8)
+            .unwrap();
+        let error = decode_http(&bytes, Options::default()).unwrap_err();
+        assert!(error.contains("16 Mi output pixels"), "{error}");
+        assert!(decode(&bytes, Options::default()).is_ok());
     }
 
     #[test]

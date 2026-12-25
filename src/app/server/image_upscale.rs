@@ -1,6 +1,7 @@
 //! Prompt-free image super-resolution exposed only on the image-upscale backend.
+use super::api::CancellationGuard;
 use super::{compute_task, encoding::decode_data_url, AppState, Backend};
-use crate::app::image_upscale::decode;
+use crate::app::image_upscale::decode_http;
 use crate::models::diffusion::kandinsky_imagesr::Options;
 use axum::{
     extract::{rejection::JsonRejection, State},
@@ -10,6 +11,10 @@ use axum::{
 };
 use image::ImageEncoder;
 use serde::Deserialize;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,11 +45,18 @@ pub(super) async fn upscale(
             "Image super-resolution is busy".into(),
         )
     })?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cancellation_guard = CancellationGuard::new(cancelled.clone());
+    let worker_cancelled = cancelled.clone();
     let png = compute_task(state.compute, move || {
         let _permit = permit;
         let payload = decode_data_url(&req.image).map_err(bad_request)?;
-        let image = decode(&payload.bytes, req.options).map_err(bad_request)?;
-        let rgb = model.upscale(&image, req.options).map_err(internal)?;
+        let image = decode_http(&payload.bytes, req.options).map_err(bad_request)?;
+        let rgb = model
+            .upscale_with_cancel(&image, req.options, &|| {
+                worker_cancelled.load(Ordering::Relaxed)
+            })
+            .map_err(internal)?;
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
             .write_image(
@@ -58,5 +70,6 @@ pub(super) async fn upscale(
     })
     .await
     .map_err(|e| internal(e.to_string()))??;
+    cancellation_guard.disarm();
     Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
 }

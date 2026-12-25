@@ -2,7 +2,6 @@ use super::math::{bf16, floats, for_each_chunk_mut, round, Attention, Projection
 use super::{trace, LATENT, LATENT_CHANNELS, TILE};
 use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::core::tensor::TensorSource;
-use crate::ops::nn::group_norm_ncthw;
 use crate::ops::{sum_f32, sum_sq_centered_f32};
 use crate::ComputePool;
 
@@ -12,6 +11,60 @@ pub(super) const LAYERS_PER_BLOCK: usize = 2;
 pub(super) const GROUPS: usize = 32;
 pub(super) const IMAGE_CHANNELS: usize = 3;
 const GROUP_NORM_EPS: f32 = 1e-6;
+
+static CONV_PROFILE: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
+static STAGE_PROFILE: std::sync::Mutex<[u64; 5]> = std::sync::Mutex::new([0; 5]);
+
+fn profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_KANDINSKY_PROFILE").is_some())
+}
+
+fn conv_profile_add(index: usize, duration: std::time::Duration) {
+    if !profile_enabled() {
+        return;
+    }
+    if let Ok(mut guard) = CONV_PROFILE.lock() {
+        guard[index] += duration.as_nanos() as u64;
+    }
+}
+
+fn stage_profile_add(index: usize, duration: std::time::Duration) {
+    if !profile_enabled() {
+        return;
+    }
+    if let Ok(mut guard) = STAGE_PROFILE.lock() {
+        guard[index] += duration.as_nanos() as u64;
+    }
+}
+
+pub(super) fn dump_conv_profile(stage: &str) {
+    if !profile_enabled() {
+        return;
+    }
+    if let Ok(mut guard) = CONV_PROFILE.lock() {
+        let entry = std::mem::take(&mut *guard);
+        let ms = |value: u64| value as f64 / 1e6;
+        eprintln!(
+            "[KANDINSKY-PROFILE] {stage} conv im2col {:.1}ms linear {:.1}ms scatter {:.1}ms",
+            ms(entry[0]),
+            ms(entry[1]),
+            ms(entry[2]),
+        );
+    }
+    if let Ok(mut guard) = STAGE_PROFILE.lock() {
+        let entry = std::mem::take(&mut *guard);
+        let ms = |value: u64| value as f64 / 1e6;
+        eprintln!(
+            "[KANDINSKY-PROFILE] {stage} norm {:.1}ms silu_round {:.1}ms add {:.1}ms upsample {:.1}ms transpose {:.1}ms",
+            ms(entry[0]),
+            ms(entry[1]),
+            ms(entry[2]),
+            ms(entry[3]),
+            ms(entry[4]),
+        );
+    }
+}
 
 struct Norm {
     weight: Vec<f32>,
@@ -29,20 +82,53 @@ impl Norm {
 
     fn forward(&self, run: &Run<'_, '_, '_>, x: &[f32], side: usize) -> Result<Vec<f32>, String> {
         let channels = self.weight.len();
-        let bf16_output = cfg!(target_os = "macos");
-        if bf16_output || !run.bf16_stats {
-            // The macOS reference keeps F32 moments and writes BF16 before SiLU.
-            let mut output = group_norm_ncthw(
-                x,
-                [channels, 1, side, side],
-                GROUPS,
-                &self.weight,
-                &self.bias,
-                GROUP_NORM_EPS,
-            )?;
-            if bf16_output {
-                round(&mut output);
+        if !run.bf16_stats || cfg!(target_os = "macos") {
+            // ImageSR 1.2 decodes under BF16 autocast. CUDA, ROCm and MPS keep
+            // GroupNorm's output in F32; the next projection or convolution
+            // consumes it under BF16 autocast. Encoder BF16 GroupNorm on MPS
+            // keeps F32 moments and rounds its output before SiLU.
+            let plane = side * side;
+            if plane == 0 || x.len() != channels * plane || channels % GROUPS != 0 {
+                return Err("Invalid Kandinsky ImageSR GroupNorm geometry".into());
             }
+            let group_channels = channels / GROUPS;
+            let group_len = group_channels * plane;
+            let mut output = vec![0.0; x.len()];
+            let pool = run.pool;
+            let bf16_stats = run.bf16_stats;
+            for_each_chunk_mut(pool, &mut output, group_len, |group, out| {
+                let input = &x[group * group_len..(group + 1) * group_len];
+                let (mean, variance) = if crate::ops::scalar_mode() {
+                    let mut sum = 0.0f32;
+                    for &value in input {
+                        sum += value;
+                    }
+                    let mean = sum / group_len as f32;
+                    let mut variance = 0.0f32;
+                    for &value in input {
+                        let centered = value - mean;
+                        variance += centered * centered;
+                    }
+                    (mean, variance / group_len as f32)
+                } else {
+                    let mean = (sum_f32(input) / group_len as f64) as f32;
+                    (
+                        mean,
+                        (sum_sq_centered_f32(input, mean) / group_len as f64) as f32,
+                    )
+                };
+                let inverse = 1.0 / (variance + GROUP_NORM_EPS).sqrt();
+                for (channel_offset, dst) in out.chunks_exact_mut(plane).enumerate() {
+                    let channel = group * group_channels + channel_offset;
+                    let src = &input[channel_offset * plane..(channel_offset + 1) * plane];
+                    for (out, &value) in dst.iter_mut().zip(src) {
+                        *out = (value - mean) * inverse * self.weight[channel] + self.bias[channel];
+                    }
+                }
+                if bf16_stats {
+                    round(out);
+                }
+            });
             return Ok(output);
         }
         let plane = side * side;
@@ -77,9 +163,19 @@ impl Norm {
     }
 
     fn silu(&self, run: &Run<'_, '_, '_>, x: &[f32], side: usize) -> Result<Vec<f32>, String> {
+        let stage = profile_enabled().then(std::time::Instant::now);
         let mut out = self.forward(run, x, side)?;
-        crate::ops::silu_inplace(&mut out);
-        round(&mut out);
+        if let Some(stage) = stage {
+            stage_profile_add(0, stage.elapsed());
+        }
+        let stage = profile_enabled().then(std::time::Instant::now);
+        for_each_chunk_mut(run.pool, &mut out, 16 * 1024, |_, chunk| {
+            crate::ops::silu_inplace(chunk);
+        });
+        for_each_chunk_mut(run.pool, &mut out, 16 * 1024, |_, chunk| round(chunk));
+        if let Some(stage) = stage {
+            stage_profile_add(1, stage.elapsed());
+        }
         Ok(out)
     }
 }
@@ -133,35 +229,134 @@ impl<'a> Conv<'a> {
         for start in (0..area).step_by(tile) {
             let count = (area - start).min(tile);
             let patches = &mut patches[..count * width];
+            let stage = profile_enabled().then(std::time::Instant::now);
             for_each_chunk_mut(run.pool, patches, width, |i, patch| {
                 let pixel = start + i;
-                let y = (pixel / out_side * stride) as isize - pad as isize;
-                let x0 = (pixel % out_side * stride) as isize - pad as isize;
-                for (channel, kernel) in patch
-                    .chunks_exact_mut(self.kernel * self.kernel)
-                    .enumerate()
-                {
-                    let plane = &x[channel * side * side..(channel + 1) * side * side];
-                    for (j, value) in kernel.iter_mut().enumerate() {
-                        let iy = (y + (j / self.kernel) as isize) as usize;
-                        let ix = (x0 + (j % self.kernel) as isize) as usize;
-                        *value = if iy < side && ix < side {
-                            plane[iy * side + ix]
-                        } else {
-                            0.0
-                        };
-                    }
-                }
+                let row = pixel / out_side;
+                let col = pixel - row * out_side;
+                let y = (row * stride) as isize - pad as isize;
+                let x0 = (col * stride) as isize - pad as isize;
+                fill_conv_patch(patch, x, side, self.input, self.kernel, y, x0);
             });
+            if let Some(stage) = stage {
+                conv_profile_add(0, stage.elapsed());
+            }
             let projected = &mut projected[..count * self.output];
+            let stage = profile_enabled().then(std::time::Instant::now);
             self.linear.project(run.linear, patches, projected, true)?;
-            for (channel, plane) in out.chunks_exact_mut(area).enumerate() {
+            if let Some(stage) = stage {
+                conv_profile_add(1, stage.elapsed());
+            }
+            let stage = profile_enabled().then(std::time::Instant::now);
+            for_each_chunk_mut(run.pool, &mut out, area, |channel, plane| {
                 for (i, pixel) in plane[start..start + count].iter_mut().enumerate() {
                     *pixel = projected[i * self.output + channel];
                 }
+            });
+            if let Some(stage) = stage {
+                conv_profile_add(2, stage.elapsed());
             }
         }
         Ok(out)
+    }
+}
+
+fn fill_conv_patch(
+    patch: &mut [f32],
+    x: &[f32],
+    side: usize,
+    channels: usize,
+    kernel: usize,
+    y: isize,
+    x0: isize,
+) {
+    match kernel {
+        1 => fill_conv_patch_1(patch, x, side, channels, y, x0),
+        3 => fill_conv_patch_3(patch, x, side, channels, y, x0),
+        _ => fill_conv_patch_generic(patch, x, side, channels, kernel, y, x0),
+    }
+}
+
+fn fill_conv_patch_1(
+    patch: &mut [f32],
+    x: &[f32],
+    side: usize,
+    channels: usize,
+    y: isize,
+    x0: isize,
+) {
+    debug_assert_eq!(patch.len(), channels);
+    let plane = side * side;
+    if y < 0 || x0 < 0 || y as usize >= side || x0 as usize >= side {
+        patch.fill(0.0);
+        return;
+    }
+    let offset = y as usize * side + x0 as usize;
+    for (channel, value) in patch.iter_mut().enumerate() {
+        *value = x[channel * plane + offset];
+    }
+}
+
+fn fill_conv_patch_3(
+    patch: &mut [f32],
+    x: &[f32],
+    side: usize,
+    channels: usize,
+    y: isize,
+    x0: isize,
+) {
+    debug_assert_eq!(patch.len(), channels * 9);
+    let plane = side * side;
+    // The bounds of the nine taps depend only on the pixel, not on the
+    // channel; computing them once removes two divisions per tap.
+    let mut offsets = [plane; 9];
+    for ky in 0..3 {
+        let iy = y + ky as isize;
+        if iy < 0 || iy as usize >= side {
+            continue;
+        }
+        for kx in 0..3 {
+            let ix = x0 + kx as isize;
+            if ix < 0 || ix as usize >= side {
+                continue;
+            }
+            offsets[ky * 3 + kx] = iy as usize * side + ix as usize;
+        }
+    }
+    for (channel, dst) in patch.chunks_exact_mut(9).enumerate() {
+        let plane = &x[channel * plane..(channel + 1) * plane];
+        for (value, &offset) in dst.iter_mut().zip(&offsets) {
+            *value = if offset < plane.len() {
+                plane[offset]
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
+fn fill_conv_patch_generic(
+    patch: &mut [f32],
+    x: &[f32],
+    side: usize,
+    channels: usize,
+    kernel: usize,
+    y: isize,
+    x0: isize,
+) {
+    debug_assert_eq!(patch.len(), channels * kernel * kernel);
+    let plane = side * side;
+    for (channel, dst) in patch.chunks_exact_mut(kernel * kernel).enumerate() {
+        let source = &x[channel * plane..(channel + 1) * plane];
+        for (j, value) in dst.iter_mut().enumerate() {
+            let iy = y + (j / kernel) as isize;
+            let ix = x0 + (j % kernel) as isize;
+            *value = if iy >= 0 && ix >= 0 && (iy as usize) < side && (ix as usize) < side {
+                source[iy as usize * side + ix as usize]
+            } else {
+                0.0
+            };
+        }
     }
 }
 
@@ -202,6 +397,10 @@ impl<'a> Resnet<'a> {
         x: Vec<f32>,
         side: usize,
     ) -> Result<Vec<f32>, String> {
+        if (run.cancelled)() {
+            return Err("Kandinsky ImageSR inference cancelled".into());
+        }
+        let pool = run.pool;
         let norm = self.norm1.silu(run, &x, side)?;
         let first = self.conv1.forward(run, &norm, side, false)?;
         drop(norm);
@@ -213,7 +412,11 @@ impl<'a> Resnet<'a> {
             Some(conv) => conv.forward(run, &x, side, false)?,
             None => x,
         };
-        add(&mut out, &residual);
+        let stage = profile_enabled().then(std::time::Instant::now);
+        add(pool, &mut out, &residual);
+        if let Some(stage) = stage {
+            stage_profile_add(2, stage.elapsed());
+        }
         Ok(out)
     }
 }
@@ -265,20 +468,31 @@ impl<'a> Middle<'a> {
         x: Vec<f32>,
         side: usize,
     ) -> Result<Vec<f32>, String> {
+        let pool = run.pool;
         let mut x = self.first.forward(run, x, side)?;
         let area = side * side;
         let mut norm = self.norm.forward(run, &x, side)?;
-        round(&mut norm);
-        let rows = transpose(&norm, MID_CHANNELS, area);
+        for_each_chunk_mut(pool, &mut norm, 16 * 1024, |_, chunk| round(chunk));
+        let stage = profile_enabled().then(std::time::Instant::now);
+        let rows = transpose(pool, &norm, MID_CHANNELS, area);
+        if let Some(stage) = stage {
+            stage_profile_add(4, stage.elapsed());
+        }
         drop(norm);
-        let q = self.q.forward(run.linear, &rows)?;
-        let k = self.k.forward(run.linear, &rows)?;
-        let v = self.v.forward(run.linear, &rows)?;
+        let [q, k, v] = Projection::forward3([&self.q, &self.k, &self.v], run.linear, &rows)?;
         drop(rows);
         let attended = run.attention.run(&q, &k, &v, 1, MID_CHANNELS)?;
         drop((q, k, v));
         let projected = self.out.forward(run.linear, &attended)?;
-        add(&mut x, &transpose(&projected, area, MID_CHANNELS));
+        let stage = profile_enabled().then(std::time::Instant::now);
+        add(
+            pool,
+            &mut x,
+            &transpose(pool, &projected, area, MID_CHANNELS),
+        );
+        if let Some(stage) = stage {
+            stage_profile_add(2, stage.elapsed());
+        }
         self.last.forward(run, x, side)
     }
 }
@@ -380,6 +594,9 @@ impl<'a> Half<'a> {
         }
         for (index, stage) in self.stages.iter().enumerate() {
             for block in &stage.blocks {
+                if (run.cancelled)() {
+                    return Err("Kandinsky ImageSR inference cancelled".into());
+                }
                 x = block.forward(run, x, side)?;
             }
             if let Some(conv) = &stage.resample {
@@ -387,7 +604,11 @@ impl<'a> Half<'a> {
                     x = conv.forward(run, &x, side, true)?;
                     side /= 2;
                 } else {
+                    let stage = profile_enabled().then(std::time::Instant::now);
                     x = upsample(&x, side, run.pool);
+                    if let Some(stage) = stage {
+                        stage_profile_add(3, stage.elapsed());
+                    }
                     side *= 2;
                     x = conv.forward(run, &x, side, false)?;
                 }
@@ -414,6 +635,7 @@ pub(super) struct Run<'r, 'm, 'a> {
     pub attention: &'r mut Attention<'m>,
     pub pool: &'m ComputePool,
     pub bf16_stats: bool,
+    pub cancelled: &'r dyn Fn() -> bool,
 }
 
 pub(super) struct Vae<'a> {
@@ -456,19 +678,24 @@ impl<'a> Vae<'a> {
     }
 }
 
-fn add(x: &mut [f32], residual: &[f32]) {
-    for (x, &residual) in x.iter_mut().zip(residual) {
-        *x = bf16(*x + residual);
-    }
+fn add(pool: &ComputePool, x: &mut [f32], residual: &[f32]) {
+    const CHUNK: usize = 16 * 1024;
+    for_each_chunk_mut(pool, x, CHUNK, |chunk_index, chunk| {
+        let start = chunk_index * CHUNK;
+        let len = chunk.len();
+        for (value, &residual) in chunk.iter_mut().zip(&residual[start..start + len]) {
+            *value = bf16(*value + residual);
+        }
+    });
 }
 
-fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+fn transpose(pool: &ComputePool, x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0; x.len()];
-    for (i, row) in out.chunks_exact_mut(rows).enumerate() {
+    for_each_chunk_mut(pool, &mut out, rows, |i, row| {
         for (j, value) in row.iter_mut().enumerate() {
             *value = x[j * cols + i];
         }
-    }
+    });
     out
 }
 
@@ -491,6 +718,7 @@ mod tests {
     use super::*;
     use crate::compute::ComputePolicy;
     use crate::ops::kernel::{QuantizedTensor, Weight};
+    use crate::ops::nn::group_norm_ncthw;
     use std::sync::Arc;
 
     fn pool(threads: usize) -> Arc<ComputePool> {
@@ -517,6 +745,7 @@ mod tests {
             attention: &mut attention,
             pool: &pool,
             bf16_stats: true,
+            cancelled: &|| false,
         };
         let norm = Norm {
             weight: (0..GROUPS)
@@ -549,6 +778,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decoder_group_norm_preserves_f32_before_the_next_convolution() {
+        let pool = Arc::new(ComputePool::new(1));
+        let weight = Weight::from_quantized(QuantizedTensor::F32 {
+            data: vec![1.0],
+            n_in: 1,
+            n_out: 1,
+        });
+        let mut linear = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding::weight_only(&weight)],
+            1,
+            Arc::clone(&pool),
+        )
+        .unwrap();
+        let mut attention = Attention::new(&pool, ComputePolicy::Cpu).unwrap();
+        let run = Run {
+            linear: &mut linear,
+            attention: &mut attention,
+            pool: &pool,
+            bf16_stats: false,
+            cancelled: &|| false,
+        };
+        let norm = Norm {
+            weight: vec![0.7; GROUPS],
+            bias: vec![-0.2; GROUPS],
+        };
+        let input: Vec<_> = (0..GROUPS * 4)
+            .map(|index| (index as f32 * 0.37).sin() * 1.5)
+            .collect();
+        let actual = norm.forward(&run, &input, 2).unwrap();
+        let expected = group_norm_ncthw(
+            &input,
+            [GROUPS, 1, 2, 2],
+            GROUPS,
+            &norm.weight,
+            &norm.bias,
+            GROUP_NORM_EPS,
+        )
+        .unwrap();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert!(actual
+            .iter()
+            .any(|value| value.to_bits() != bf16(*value).to_bits()));
+    }
+
     fn conv_output(threads: usize, downsample: bool) -> Vec<f32> {
         let pool = pool(threads);
         let weight = Weight::from_quantized(QuantizedTensor::F32 {
@@ -575,6 +859,7 @@ mod tests {
             attention: &mut attention,
             pool: &pool,
             bf16_stats: true,
+            cancelled: &|| false,
         };
         let side = if downsample { 6 } else { 5 };
         let input: Vec<_> = (0..side * side)
@@ -634,6 +919,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn specialized_im2col_matches_the_reference_formula() {
+        for side in [1usize, 2, 5, 17] {
+            for channels in [1usize, 3, 8] {
+                let input: Vec<f32> = (0..channels * side * side)
+                    .map(|index| (index as f32 * 0.37).sin())
+                    .collect();
+                for kernel in [1usize, 3] {
+                    for downsample in [false, true] {
+                        let out_side = if downsample { side / 2 } else { side };
+                        if out_side == 0 {
+                            continue;
+                        }
+                        let stride = if downsample { 2 } else { 1 };
+                        let pad = if downsample { 0 } else { kernel / 2 };
+                        for pixel in 0..out_side * out_side {
+                            let row = pixel / out_side;
+                            let col = pixel % out_side;
+                            let y = (row * stride) as isize - pad as isize;
+                            let x0 = (col * stride) as isize - pad as isize;
+                            let mut actual = vec![0.0; channels * kernel * kernel];
+                            fill_conv_patch(&mut actual, &input, side, channels, kernel, y, x0);
+                            let mut expected = vec![0.0; channels * kernel * kernel];
+                            for (channel, dst) in
+                                expected.chunks_exact_mut(kernel * kernel).enumerate()
+                            {
+                                let plane =
+                                    &input[channel * side * side..(channel + 1) * side * side];
+                                for (j, value) in dst.iter_mut().enumerate() {
+                                    let iy = y + (j / kernel) as isize;
+                                    let ix = x0 + (j % kernel) as isize;
+                                    *value = if iy >= 0
+                                        && ix >= 0
+                                        && (iy as usize) < side
+                                        && (ix as usize) < side
+                                    {
+                                        plane[iy as usize * side + ix as usize]
+                                    } else {
+                                        0.0
+                                    };
+                                }
+                            }
+                            assert_eq!(
+                                actual, expected,
+                                "side={side} channels={channels} kernel={kernel} downsample={downsample} pixel={pixel}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn encoder_group_norm_matches_the_macos_reference() {
@@ -656,6 +994,7 @@ mod tests {
             attention: &mut attention,
             pool: &pool,
             bf16_stats: true,
+            cancelled: &|| false,
         };
         let norm = Norm {
             weight: vec![1.0; GROUPS],

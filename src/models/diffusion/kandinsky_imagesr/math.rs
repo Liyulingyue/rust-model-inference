@@ -134,7 +134,7 @@ impl<'a> Projection<'a> {
             exec.run(id, x, x.len() / self.weight.n_in, y)
                 .map_err(|e| e.to_string())?;
         }
-        finish_projection(output, self.bias.as_deref(), convolution);
+        finish_projection(output, self.bias.as_deref(), convolution, exec.pool());
         Ok(())
     }
 
@@ -147,19 +147,73 @@ impl<'a> Projection<'a> {
         self.project(exec, input, &mut output, false)?;
         Ok(output)
     }
+
+    pub(super) fn forward3(
+        projections: [&Projection<'a>; 3],
+        exec: &mut LinearExecutor<'_, 'a>,
+        input: &[f32],
+    ) -> Result<[Vec<f32>; 3], String> {
+        let n_in = projections[0].weight.n_in;
+        if projections
+            .iter()
+            .any(|projection| projection.weight.n_in != n_in)
+            || n_in == 0
+            || !input.len().is_multiple_of(n_in)
+        {
+            return Err("Kandinsky ImageSR grouped projection shapes disagree".into());
+        }
+        let rows = input.len() / n_in;
+        let mut outputs: [Vec<f32>; 3] =
+            std::array::from_fn(|index| vec![0.0; rows * projections[index].weight.n_out]);
+        let ids = [
+            exec.id_for(&projections[0].weight)
+                .map_err(|error| error.to_string())?,
+            exec.id_for(&projections[1].weight)
+                .map_err(|error| error.to_string())?,
+            exec.id_for(&projections[2].weight)
+                .map_err(|error| error.to_string())?,
+        ];
+        let tile = exec.max_rows();
+        for (chunk, x) in input.chunks(tile * n_in).enumerate() {
+            let chunk_rows = x.len() / n_in;
+            let start = chunk * tile;
+            let widths = projections.map(|projection| projection.weight.n_out);
+            let [output0, output1, output2] = outputs.each_mut();
+            let slices: [&mut [f32]; 3] = [
+                &mut output0[start * widths[0]..(start + chunk_rows) * widths[0]],
+                &mut output1[start * widths[1]..(start + chunk_rows) * widths[1]],
+                &mut output2[start * widths[2]..(start + chunk_rows) * widths[2]],
+            ];
+            exec.run_group(ids, x, chunk_rows, slices)
+                .map_err(|error| error.to_string())?;
+        }
+        for (projection, output) in projections.into_iter().zip(&mut outputs) {
+            finish_projection(output, projection.bias.as_deref(), false, exec.pool());
+        }
+        Ok(outputs)
+    }
 }
 
-fn finish_projection(output: &mut [f32], bias: Option<&[f32]>, convolution: bool) {
+fn round_parallel(pool: &ComputePool, values: &mut [f32]) {
+    for_each_chunk_mut(pool, values, 16 * 1024, |_, chunk| round(chunk));
+}
+
+fn finish_projection(
+    output: &mut [f32],
+    bias: Option<&[f32]>,
+    convolution: bool,
+    pool: &ComputePool,
+) {
     if let Some(bias) = bias {
         // PyTorch on CUDA and ROCm materializes the BF16 convolution before adding bias.
         if convolution && !cfg!(target_os = "macos") {
-            round(output);
+            round_parallel(pool, output);
         }
-        for row in output.chunks_exact_mut(bias.len()) {
+        for_each_chunk_mut(pool, output, bias.len(), |_, row| {
             crate::ops::vec_add_into(bias, row);
-        }
+        });
     }
-    round(output);
+    round_parallel(pool, output);
 }
 
 pub(super) struct Attention<'a> {
@@ -180,8 +234,13 @@ impl<'a> Attention<'a> {
                     .ok_or("Vulkan attention requires a device")?;
                 let max_elements = (super::LATENT * super::LATENT * super::vae::MID_CHANNELS)
                     .max(super::dit::TOKENS * super::dit::WIDTH);
-                crate::vulkan::ops::AttentionRuntime::new(context, (max_elements, max_elements))
-                    .map_err(|e| e.to_string())
+                let mut runtime = crate::vulkan::ops::AttentionRuntime::new(
+                    context,
+                    (max_elements, max_elements),
+                )
+                .map_err(|e| e.to_string())?;
+                runtime.enable_compact_attention();
+                Ok(runtime)
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -227,7 +286,7 @@ impl<'a> Attention<'a> {
                 ) {
                     self.policy
                         .trace("kandinsky_imagesr.attention", UsedBackend::Vulkan, tokens);
-                    round(&mut out);
+                    round_parallel(self.pool, &mut out);
                     return Ok(out);
                 }
             }
@@ -243,12 +302,12 @@ impl<'a> Attention<'a> {
         }
         self.policy
             .trace("kandinsky_imagesr.attention", UsedBackend::Cpu, tokens);
-        let batch_width = width * 16;
+        let batch_width = width * 32;
         let mut chunks = vec![Ok(Vec::new()); q.len().div_ceil(batch_width)];
         for_each_chunk_mut(self.pool, &mut chunks, 1, |batch, chunk| {
             let start = batch * batch_width;
             let queries = &q[start..(start + batch_width).min(q.len())];
-            chunk[0] = attention_on_cpu(
+            chunk[0] = crate::ops::nn::attention_on_cpu_batched(
                 queries,
                 k,
                 v,
@@ -262,7 +321,7 @@ impl<'a> Attention<'a> {
         for chunk in chunks {
             output.extend(chunk?);
         }
-        round(&mut output);
+        round_parallel(self.pool, &mut output);
         Ok(output)
     }
 }
@@ -339,10 +398,11 @@ mod tests {
 
     #[test]
     fn convolution_matches_the_reference_bias_cast() {
+        let pool = ComputePool::new(1);
         let mut conv = [1.003];
         let mut linear = conv;
-        finish_projection(&mut conv, Some(&[-1.0]), true);
-        finish_projection(&mut linear, Some(&[-1.0]), false);
+        finish_projection(&mut conv, Some(&[-1.0]), true, &pool);
+        finish_projection(&mut linear, Some(&[-1.0]), false, &pool);
         let expected = if cfg!(target_os = "macos") {
             linear[0]
         } else {
@@ -350,5 +410,119 @@ mod tests {
         };
         assert!((conv[0] - expected).abs() < 1e-5, "{conv:?}");
         assert!(linear[0] > 0.0029);
+    }
+
+    #[test]
+    fn grouped_projection_matches_separate_projections_bitwise() {
+        let pool = std::sync::Arc::new(ComputePool::new(2));
+        let n_in = 7;
+        let n_out = 5;
+        let rows = 19;
+        let projections: Vec<_> = (0..3)
+            .map(|projection| {
+                let weight = Weight::from_quantized(QuantizedTensor::F32 {
+                    data: (0..n_in * n_out)
+                        .map(|index| (index + projection * 11) as f32 * 0.013 - 0.4)
+                        .collect(),
+                    n_in,
+                    n_out,
+                });
+                Projection::from_parts(weight, Some(vec![projection as f32 * 0.07 - 0.1; n_out]))
+            })
+            .collect();
+        let input: Vec<_> = (0..rows * n_in)
+            .map(|index| (index as f32 * 0.19).sin())
+            .collect();
+        let bindings: Vec<_> = projections.iter().map(Projection::binding).collect();
+        let mut grouped = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            bindings.clone(),
+            8,
+            std::sync::Arc::clone(&pool),
+        )
+        .unwrap();
+        let actual = Projection::forward3(
+            [&projections[0], &projections[1], &projections[2]],
+            &mut grouped,
+            &input,
+        )
+        .unwrap();
+        let mut separate = LinearExecutor::new(ComputePolicy::Cpu, bindings, 8, pool).unwrap();
+        let expected: Vec<_> = projections
+            .iter()
+            .map(|projection| projection.forward(&mut separate, &input).unwrap())
+            .collect();
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn grouped_projection_gpu_matches_separate_projections_bitwise() {
+        crate::ops::enable_gpu();
+        let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
+        let pool = std::sync::Arc::new(ComputePool::new(2));
+        let n_in = 128;
+        let n_out = 64;
+        let rows = 37;
+        let storage: Vec<_> = (0..3)
+            .map(|projection| {
+                (0..n_out * n_in)
+                    .flat_map(|index| {
+                        let value = ((index * 17 + projection * 13) % 97) as f32 / 32.0 - 1.5;
+                        crate::ops::f32_to_bf16(value).to_le_bytes()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let projections: Vec<_> = storage
+            .iter()
+            .map(|bytes| {
+                let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+                    bytes,
+                    GGMLType::BF16,
+                    n_in,
+                    n_out,
+                ));
+                Projection::from_parts(weight, None)
+            })
+            .collect();
+        let input: Vec<_> = (0..rows * n_in)
+            .map(|index| (index as f32 * 0.113).sin())
+            .collect();
+        let bindings: Vec<_> = projections.iter().map(Projection::binding).collect();
+        let mut grouped = LinearExecutor::new(
+            ComputePolicy::Vulkan,
+            bindings.clone(),
+            16,
+            std::sync::Arc::clone(&pool),
+        )
+        .unwrap();
+        let actual = Projection::forward3(
+            [&projections[0], &projections[1], &projections[2]],
+            &mut grouped,
+            &input,
+        )
+        .unwrap();
+        let mut separate = LinearExecutor::new(ComputePolicy::Vulkan, bindings, 16, pool).unwrap();
+        let expected: Vec<_> = projections
+            .iter()
+            .map(|projection| projection.forward(&mut separate, &input).unwrap())
+            .collect();
+        for (projection, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "projection={projection}"
+            );
+        }
     }
 }

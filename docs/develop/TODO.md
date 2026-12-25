@@ -1606,22 +1606,23 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
       时间戳 marker、占位符 ID），再更新模型列表。
 
-- [ ] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — 16 MiB 输入可解码成
-      64 Mi 像素；`Blend` 为整图分配约 1 GiB，单渲染 slot + `spawn_blocking` 没有
-      timeout，极端长宽比可产生数万 tile。先决定 HTTP 专用上限/超时，再保留 CLI 的
-      64 Mi。详见 [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
+- [x] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — HTTP 已限制为 16 Mi
+      输出和 64 tile，并在 DiT/VAE 块间协作取消；CLI 保留 64 Mi。详见
+      [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
 
-- [ ] **Kandinsky ImageSR：未接入设备投影 stale 检查** — upstream 已给
-      `LinearExecutor` 增加 `enable_device_check()`，ImageSR 的 DiT/VAE executor 没有
-      调用；attention 有 sampled CPU 检查，projection 没有同类保护。评估 strict
-      Vulkan 下是否 opt-in（只覆盖 BF16），或记录不启用理由。详见
+- [x] **Kandinsky ImageSR：未接入设备投影 stale 检查** — 明确不启用全量 CPU
+      投影复核；理由与量化权重边界已写入模型代码和验证记录。详见
       [TODO-092](#todo-092-kandinsky-imagesr未接入设备投影-stale-检查)。
 
-- [~] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
-      `for_each_chunk_mut` 的单测已补（pool 宽度、partial chunk、顺序），
-      `Norm` / `Conv` / `upsample` 的 1/3/8 线程 bit-identical 测试已加；
-      真实权重 oracle 仍待 Kandinsky 权重。详见
+- [x] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** — 多线程测试与
+      v1.2.0 真实权重记录已补齐：×2 的 BF16 覆盖 CPU、Auto 和严格 Vulkan，Q8_0
+      覆盖 Auto 和严格 Vulkan，均含 CLI/HTTP；BF16 Auto 另覆盖 ×1 与 ×4 双 tile。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
+
+- [ ] **Kandinsky ImageSR：v1.2 剩余验证、诊断门限与 MoltenVK 平台风险** —
+      最终优化二进制补了 BF16 CLI/HTTP；Q8_0 CPU、最终 Q8 HTTP、转换格式全矩阵、
+      DiT/×4 VAE 诊断项和一次历史 `ERROR_DEVICE_LOST` 仍需收口。详见
+      [TODO-095](#todo-095-kandinsky-imagesrv12-剩余验证诊断门限与-moltenvk-平台风险)。
 
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
@@ -5396,6 +5397,12 @@ HTTP 侧只限制编码输入 16 MiB（`src/app/image_upscale.rs`），但 16 Mi
 **验收**：超出 HTTP 上限的请求在进入 VAE/DiT 前被拒绝；长任务可取消或有明确
 timeout；文档不再把 CLI 和 HTTP 的 64 Mi 混为一谈。
 
+**2026-12-24 完成**：HTTP 在解码像素前执行 16 Mi 输出与 64 tile 上限；`Model::upscale_with_cancel`
+在 tile 与 DiT/VAE 块间检查客户端断开，取消前继续持有 generation slot，worker 退出后才释放。
+实测 1025×1024 ×4 返回 400；断开真实渲染后设备提交数停在 5889，并在 15 秒窗口内保持不变；
+断连 35 秒后第二个有效请求被接受，`/health` 仍为 200。CLI 保持 64 Mi；没有硬 timeout，
+避免截断合法慢渲染。
+
 ### TODO-092: Kandinsky ImageSR：未接入设备投影 stale 检查
 
 **现状**（2026-12-08）：upstream 给共享 `LinearExecutor` 增加了
@@ -5420,6 +5427,11 @@ Q8_0/Q4 等量化 DiT 权重不会被检查。
 
 **验收**：有明确的启用/不启用决策；若启用，strict Vulkan 的 parity 和性能都有
 记录；若禁用，后续 review 不再把它当成遗漏。
+
+**2026-12-24 决定：不启用全量检查**。ImageSR 每 tile 约 12k 次设备投影，逐次 CPU
+复核会复制整张 BF16 计算图，且共享 helper 本身不覆盖 Q8_0/Q4 量化权重。代码注释和
+v1.2.0 验证记录明确这一决策；strict Vulkan 仍由真实权重 BF16/Q8_0 的 CLI/HTTP 矩阵验证，
+attention 保留 sampled CPU 检查。
 
 ### TODO-093: Kandinsky ImageSR：ComputePool chunk helper 测试面不足
 
@@ -5450,10 +5462,78 @@ ComputePool 迁移。
    1/3/8 线程的 bit-identical 测试。**已完成**。
 3. 重跑真实权重 oracle：至少 CPU / Auto / strict Vulkan × CLI/HTTP × ×2；最好加
    ×4 双 tile seam，确认 `for_each_chunk_mut` 的静态分区没有改变 stage gates 或
-   最终 RGB。**仍待**。
+   最终 RGB。**已完成**。
 
 **验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
 CLI/HTTP 结果；没有“只有 attention 测过”的空白。
+
+**2026-12-24 完成**：Apple M4 上用 v1.2.0 真实权重跑过 ×2 的 BF16 CPU/Auto/strict
+Vulkan、Q8_0 Auto/strict Vulkan CLI/HTTP，以及 BF16 Auto 的 ×1/×4 双 tile。每个
+CLI/HTTP 对解码 RGB 相同；×4 接缝和最终 PNG 门槛通过。详细数字与诊断门槛见
+[`tools/oracle/kandinsky-imagesr/validation.md`](../../tools/oracle/kandinsky-imagesr/validation.md)。
+
+### TODO-094: Kandinsky ImageSR：CPU/Vulkan 性能继续收敛 — 🟡 部分完成
+
+**2026-12-25 进展**：Apple M4、16 GiB、`release-fast`、157×113 ×1 单 tile、8 线程。
+CPU BF16 从 961.31 s 降到 230.21 s（约 4.2×），其中 DiT attention 46.84 s；
+strict Vulkan BF16 总 168.31 s，扣除首次权重读取/转置/上传 36.02 s 后纯推理
+132.29 s，对固定 PyTorch 2.10 MPS 参考 123.97 s 为 1.07×；Q8_0 strict Vulkan
+总 129.13 s，纯推理 112.80 s，对同形状 ×1 traced 参考 56.02 s 为 2.01×。优化包括 AArch64 BF16
+4×4 NEON 微内核、CPU 批量 attention 的 4×4 分数分块与寄存器分块 value 累加、
+Vulkan 64×64 float tile、64-token Q8_0 weight-only tile、32 KiB 设备上的 compact
+32-query attention、typed 权重转置直写 mapped upload buffer，以及 VAE im2col /
+host stage 并行化。BF16 strict Vulkan 输出与优化前逐字节一致；CPU 与 Q8 的
+FMA/归约重排属于有损路径，最终 PNG 分别达到 56.60 dB（对优化前 CPU）和
+56.03 dB（对 BF16 GPU），完整阶段指标与诊断限制见
+[`tools/oracle/kandinsky-imagesr/validation.md`](../../tools/oracle/kandinsky-imagesr/validation.md)。
+
+**剩余热点**：
+
+1. VAE mid attention（dim=512、16384 tokens）仍走 wide kernel，在 BF16 Vulkan
+   约 21 s；需要为 32 KiB shared memory 设计专用分组，同时保持当前门限。
+2. VAE 的 host im2col/scatter 在 decode 约 8 s，且单 tile 仍有约 1.2 万次提交；
+   下一步是减少 host/device 往返或融合相邻 stage。
+3. Q8_0 为保持 weight-only oracle，仍用 F32 激活和反量化 float dot；改走 int8
+   激活点积会额外引入激活量化误差，必须重新校准 Q8 oracle 后才能考虑。
+4. 对 PyTorch 2.16 MPS 的 BF16 41.36 s 参考仍有约 3.2×差距，主要来自 MPS
+   tensor-core GEMM 与融合卷积；当前便携 Vulkan 路径没有 cooperative matrix，
+   glslang 也不暴露对应扩展。
+
+**验收**：继续压缩 VAE wide attention 与提交次数，所有数值门限和最终 PNG 不退化；
+新算子必须在无该共享内存能力的设备上保留回退路径。
+
+### TODO-095: Kandinsky ImageSR：v1.2 剩余验证、诊断门限与 MoltenVK 平台风险
+
+**2026-12-25 现状**：当前 v1.2.0 pin 的真实权重验证覆盖 released BF16 的
+CPU/Auto/strict Vulkan 和 released Q8_0 的 Auto/strict Vulkan；最终 rebase 后
+BF16 strict Vulkan CLI/HTTP 均完成（HTTP 168.30 s，PNG 与 CLI 一致），Q8_0
+strict Vulkan CLI 和同形状 Q8 Oracle trace 也完成。以下项目仍未闭环，不能把
+“CI 全绿”理解为所有格式和后端都已实机覆盖。
+
+**待做**：
+
+1. **最终优化二进制的 Q8_0 CPU 与 Q8_0 HTTP**：最终源码只重跑了 BF16 HTTP；
+   Q8_0 HTTP 是性能提交前的记录，Q8_0 CPU 的 v1.2 实机矩阵尚未重跑。补 ×1/×2
+   的 Q8_0 CPU CLI/HTTP 和最终 Q8_0 HTTP，逐项对比 Q8 Oracle 与 PNG 门限。
+2. **转换格式的 v1.2 全矩阵**：F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K
+   的转换/启动检查与旧 1.1.1 的 99 组记录不能替代当前 pin 的实机验证。至少逐档补
+   ×2 的 CPU/Auto/strict Vulkan × CLI/HTTP，BF16/Q8_0 再保留 ×1 与 ×4 双 tile；
+   每行写明实际权重哈希、后端、入口和阶段门槛。
+3. **诊断门限**：DiT prediction relative RMSE 仍超过 0.06（BF16 约 0.06599，
+   Q8_0 约 0.06691），×4 VAE encode 仍超过 0.025；最终 PNG 与 corrected latent
+   通过。保持现有门限不放宽，先固定 PyTorch 2.10 参考并定位版本/中间层漂移；若
+   改用版本稳定的次级参考，必须先写清预注册阈值和变更理由。
+4. **MoltenVK device-loss 风险**：曾有一次 Q8_0 strict Vulkan HTTP 在 5,648 次提交
+   后返回 `ERROR_DEVICE_LOST`，随后两次隔离复跑成功，最终版本未复现。补带驱动/
+   MoltenVK/构建信息的长时压力测试与失败后的设备路径处置；未复现前保留为平台风险，
+   不要用成功复跑抹掉失败记录。
+5. **性能 backlog**：VAE wide attention（约 21 s）、host im2col/scatter（约 8 s）、
+   Q8 F32 反量化路径和约 1.2 万次提交的优化继续放在 TODO-094，不在本条重复计数。
+
+**验收**：当前 pin 的每个适用权重格式 × CPU/Auto/strict Vulkan × CLI/HTTP 都有
+独立证据或明确的失败/限制；诊断门限有固定决策且不事后放宽；最终 Q8 HTTP 与 CLI
+一致；device-loss 有压力证据或明确处置。完成后更新 `validation.md`、模型清单与
+本 TODO，并把 TODO-094 的性能状态单独保留。
 
 ### TODO-099: DSpark 的设备目标路径只在小模型上测过 —— 大模型上的收益未验证 — ❌ 未做
 

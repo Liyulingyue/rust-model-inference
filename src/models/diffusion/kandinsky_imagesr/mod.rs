@@ -16,12 +16,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 const ARCH: &str = "kandinsky-imagesr";
 const TILE: usize = 1024;
 const LATENT: usize = TILE >> (vae::BLOCK_OUT_CHANNELS.len() - 1);
 const LATENT_CHANNELS: usize = 16;
 const VAE_SCALE: f64 = 0.3611;
+const MAX_OUTPUT_PIXELS: usize = 64 * 1024 * 1024;
+const HTTP_MAX_OUTPUT_PIXELS: usize = 16 * 1024 * 1024;
+const HTTP_MAX_TILES: usize = 64;
 const WEIGHTS: &str = "diffusion_pytorch_model.safetensors";
 const TRANSFORMER_CLASS: &str = "KandinskyImageSRBakedTransformer3DModel";
 const DEFAULT_CREATIVITY: usize = 4;
@@ -94,11 +98,32 @@ impl Options {
             .zip(side(height))
             .filter(|&(w, h)| {
                 w.checked_mul(h)
-                    .is_some_and(|area| (1..=64 * 1024 * 1024).contains(&area))
+                    .is_some_and(|area| (1..=MAX_OUTPUT_PIXELS).contains(&area))
             })
             .ok_or_else(|| {
                 "Kandinsky ImageSR requires a nonempty output of at most 64 Mi pixels".into()
             })
+    }
+
+    pub fn validate_http(self, width: u32, height: u32) -> Result<(usize, usize), String> {
+        self.validate()?;
+        let dimensions = self.dimensions(width, height)?;
+        if dimensions.0 * dimensions.1 > HTTP_MAX_OUTPUT_PIXELS {
+            return Err(format!(
+                "Kandinsky ImageSR HTTP requests are limited to {} Mi output pixels",
+                HTTP_MAX_OUTPUT_PIXELS / (1024 * 1024)
+            ));
+        }
+        let input_tile = TILE / self.upscale_factor;
+        let tiles = tiling::count(height as usize, input_tile)
+            .checked_mul(tiling::count(width as usize, input_tile))
+            .unwrap_or(usize::MAX);
+        if tiles > HTTP_MAX_TILES {
+            return Err(format!(
+                "Kandinsky ImageSR HTTP requests are limited to {HTTP_MAX_TILES} tiles"
+            ));
+        }
+        Ok(dimensions)
     }
 }
 
@@ -224,6 +249,18 @@ impl Model {
     }
 
     pub fn upscale(&self, image: &RgbImage, options: Options) -> Result<DiffusionRgb, String> {
+        self.upscale_with_cancel(image, options, &|| false)
+    }
+
+    pub fn upscale_with_cancel(
+        &self,
+        image: &RgbImage,
+        options: Options,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DiffusionRgb, String> {
+        ensure_active(cancelled)?;
+        let profile = std::env::var_os("RMI_KANDINSKY_PROFILE").is_some();
+        let started = Instant::now();
         let (step, t) = options.timestep()?;
         let (width, height) = options.dimensions(image.width(), image.height())?;
         let factor = options.upscale_factor;
@@ -239,6 +276,18 @@ impl Model {
         let mut vae_exec =
             LinearExecutor::new(self.policy, vae.bindings(), 2048, self.pool.clone())
                 .map_err(|e| e.to_string())?;
+        let loaded = Instant::now();
+        #[cfg(feature = "vulkan")]
+        {
+            dit_exec.enable_tiled_weight_only(512);
+            dit_exec.enable_tiled_q8_0_weight_only(512);
+            vae_exec.enable_tiled_weight_only(2048);
+            vae_exec.enable_tiled_q8_0_weight_only(2048);
+        }
+        // ImageSR makes roughly 12k device projections per tile. The shared
+        // full CPU cross-check would duplicate all BF16 projection work, so it
+        // stays opt-in for other models; strict Vulkan parity is covered by the
+        // same-weight validation matrix rather than an always-on projection check.
         if self.policy == ComputePolicy::Vulkan
             && !(dit_exec.uses_vulkan() && vae_exec.uses_vulkan())
         {
@@ -253,26 +302,55 @@ impl Model {
         );
         let mut blend = tiling::Blend::new(width, height);
         let latent_shape = [LATENT_CHANNELS, LATENT, LATENT];
+        let mut encode_time = std::time::Duration::ZERO;
+        let mut dit_time = std::time::Duration::ZERO;
+        let mut decode_time = std::time::Duration::ZERO;
         for (row, &top) in tops.iter().enumerate() {
             let wy = tiling::hann(row == 0, row + 1 == tops.len());
             for (col, &left) in lefts.iter().enumerate() {
+                ensure_active(cancelled)?;
                 let wx = tiling::hann(col == 0, col + 1 == lefts.len());
                 let pixels = tiling::tile(image, top, left, factor);
                 trace("tile", None, &[vae::IMAGE_CHANNELS, TILE, TILE], &pixels);
+                let stage = Instant::now();
                 let mut latent = vae.encode(
                     &mut vae::Run {
                         linear: &mut vae_exec,
                         attention: &mut attention,
                         pool: &self.pool,
                         bf16_stats: true,
+                        cancelled,
                     },
                     &pixels,
                 )?;
+                encode_time += stage.elapsed();
+                if profile {
+                    vae::dump_conv_profile("encode");
+                    crate::ops::nn::dump_attention_profile("encode");
+                    #[cfg(feature = "vulkan")]
+                    crate::vulkan::ops::dump_linear_profile();
+                }
+                ensure_active(cancelled)?;
                 for value in &mut latent {
                     *value *= vae_scale;
                 }
                 trace("vae.encoded", None, &latent_shape, &latent);
-                let prediction = dit.forward(&latent, step, &mut dit_exec, &mut attention)?;
+                let stage = Instant::now();
+                let prediction = dit.forward(
+                    &latent,
+                    step,
+                    &mut dit_exec,
+                    &mut attention,
+                    &self.pool,
+                    cancelled,
+                )?;
+                dit_time += stage.elapsed();
+                if profile {
+                    crate::ops::nn::dump_attention_profile("dit");
+                    #[cfg(feature = "vulkan")]
+                    crate::vulkan::ops::dump_linear_profile();
+                }
+                ensure_active(cancelled)?;
                 trace("dit.prediction", None, &latent_shape, &prediction);
                 for (z, v) in latent.iter_mut().zip(prediction) {
                     *z -= t * v;
@@ -282,15 +360,25 @@ impl Model {
                 for value in &mut latent {
                     *value = math::bf16(*value / vae_scale);
                 }
+                let stage = Instant::now();
                 let decoded = vae.decode(
                     &mut vae::Run {
                         linear: &mut vae_exec,
                         attention: &mut attention,
                         pool: &self.pool,
                         bf16_stats: false,
+                        cancelled,
                     },
                     &latent,
                 )?;
+                decode_time += stage.elapsed();
+                if profile {
+                    vae::dump_conv_profile("decode");
+                    crate::ops::nn::dump_attention_profile("decode");
+                    #[cfg(feature = "vulkan")]
+                    crate::vulkan::ops::dump_linear_profile();
+                }
+                ensure_active(cancelled)?;
                 super::common::require_finite(&decoded, "Kandinsky ImageSR VAE output")?;
                 trace(
                     "vae.decoded",
@@ -301,11 +389,30 @@ impl Model {
                 blend.add(&decoded, top * factor, left * factor, &wy, &wx);
             }
         }
+        if profile {
+            let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
+            eprintln!(
+                "[KANDINSKY-PROFILE] load {:.1}ms encode {:.1}ms dit {:.1}ms decode {:.1}ms total {:.1}ms",
+                ms(loaded.duration_since(started)),
+                ms(encode_time),
+                ms(dit_time),
+                ms(decode_time),
+                ms(started.elapsed()),
+            );
+        }
         Ok(DiffusionRgb {
             width: width as u32,
             height: height as u32,
             bytes: blend.finish(),
         })
+    }
+}
+
+fn ensure_active(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        Err("Kandinsky ImageSR inference cancelled".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -450,5 +557,35 @@ mod tests {
         o.one_step_t = Some(0.123);
         assert!(o.validate().is_err());
         assert!(o.dimensions(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn http_limits_bound_output_pixels_and_tiles() {
+        let x4 = Options {
+            upscale_factor: 4,
+            ..Options::default()
+        };
+        assert_eq!(x4.validate_http(1024, 1024).unwrap(), (4096, 4096));
+        let too_many_pixels = x4.validate_http(1025, 1024).unwrap_err();
+        assert!(too_many_pixels.contains("16 Mi output pixels"));
+        let too_many_tiles = x4.validate_http(1, 65_536).unwrap_err();
+        assert!(too_many_tiles.contains("64 tiles"));
+        let unsupported = Options {
+            upscale_factor: 3,
+            ..Options::default()
+        };
+        assert!(unsupported
+            .validate_http(1, 1)
+            .unwrap_err()
+            .contains("1, 2 or 4"));
+    }
+
+    #[test]
+    fn cancellation_is_reported_before_work_starts() {
+        assert_eq!(
+            ensure_active(&|| true).unwrap_err(),
+            "Kandinsky ImageSR inference cancelled"
+        );
+        ensure_active(&|| false).unwrap();
     }
 }
