@@ -99,20 +99,45 @@ impl Conv {
                 scratch.resize(needed, 0.);
             }
             let joined = &mut scratch[..needed];
-            for (channel, (saved, cur)) in history
-                .frames
-                .chunks_exact_mut(prior * plane)
-                .zip(x.data.chunks_exact(t * plane))
-                .enumerate()
-            {
-                let base = channel * depth * plane;
-                joined[base..base + prior * plane].copy_from_slice(saved);
-                joined[base + prior * plane..base + depth * plane].copy_from_slice(cur);
-                // The history becomes the last frames of the joined tensor.
-                saved.copy_from_slice(
-                    &joined[base + depth * plane - prior * plane..base + depth * plane],
-                );
-            }
+            // The channels are independent of each other, so the threads
+            // take a channel each: the widest join moves nine hundred
+            // megabytes, and one thread moves about four gigabytes a
+            // second.
+            let workers = pool.n_threads().min(c);
+            let chunk = c.div_ceil(workers);
+            let joined_ptr = joined.as_mut_ptr();
+            let history_ptr = history.frames.as_mut_ptr();
+            let current_ptr = x.data.as_ptr();
+            pool.compute(move |worker, _| {
+                if worker >= workers {
+                    return;
+                }
+                let first = worker * chunk;
+                let last = (first + chunk).min(c);
+                for channel in first..last {
+                    // SAFETY: the worker owns the channel, so the values it
+                    // writes are the ones no other worker writes.
+                    let saved = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            history_ptr.add(channel * prior * plane),
+                            prior * plane,
+                        )
+                    };
+                    let current = unsafe {
+                        std::slice::from_raw_parts(current_ptr.add(channel * t * plane), t * plane)
+                    };
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            joined_ptr.add(channel * depth * plane),
+                            depth * plane,
+                        )
+                    };
+                    out[..prior * plane].copy_from_slice(saved);
+                    out[prior * plane..].copy_from_slice(current);
+                    // The history becomes the last frames of the joined tensor.
+                    saved.copy_from_slice(&out[depth * plane - prior * plane..]);
+                }
+            });
             (&joined[..], depth)
         } else {
             (&x.data[..], t)
