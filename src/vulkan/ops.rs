@@ -564,7 +564,7 @@ pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 /// are shared by every warp of the workgroup.
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
-    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 4 * 4
+    group * 128 * 4 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
 }
 
 /// The workgroup memory the external F32 KV attention needs.
@@ -21238,7 +21238,7 @@ mod tests {
                         cpu_ids,
                         input,
                         rows,
-                        expected.each_mut().map(Vec::as_mut_slice)
+                        &mut expected.each_mut().map(Vec::as_mut_slice)
                     )
                     .unwrap(),
                     [UsedBackend::Cpu; N]
@@ -21249,7 +21249,7 @@ mod tests {
                         gpu_ids,
                         input,
                         rows,
-                        actual.each_mut().map(Vec::as_mut_slice)
+                        &mut actual.each_mut().map(Vec::as_mut_slice)
                     )
                     .unwrap(),
                     [UsedBackend::Vulkan; N]
