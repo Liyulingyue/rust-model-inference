@@ -1112,6 +1112,582 @@ fn attention_on_cpu_with_exp(
     result
 }
 
+/// CPU attention over a batch of queries that share one key/value history.
+///
+/// Each query sees exactly the same arithmetic in the same order as
+/// [`attention_on_cpu`], but the key loop sits outside the query loop so the
+/// batch reuses each loaded key and value vector. The scalar path streamed the
+/// whole K/V history once per query, which made long full attention memory
+/// bound on the CPU.
+pub(crate) fn attention_on_cpu_batched(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+) -> Result<Vec<f32>, String> {
+    attention_batched_with_exp(query, key, value, spec, f32::exp)
+}
+
+thread_local! {
+    /// Reused score scratch for the batched CPU attention. The buffer is one
+    /// `query_tokens * key_tokens` block per worker; reallocating and faulting
+    /// it for every tile cost more than the attention itself at 4096 keys.
+    static ATTENTION_SCORES: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static ATTENTION_PROFILE: std::sync::Mutex<Option<[u64; 3]>> = std::sync::Mutex::new(None);
+
+fn attention_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_KANDINSKY_PROFILE").is_some())
+}
+
+/// Print the scores / softmax / value split of the batched CPU attention.
+pub(crate) fn dump_attention_profile(stage: &str) {
+    if !attention_profile_enabled() {
+        return;
+    }
+    if let Ok(mut guard) = ATTENTION_PROFILE.lock() {
+        if let Some(entry) = guard.take() {
+            let ms = |value: u64| value as f64 / 1e6;
+            eprintln!(
+                "[KANDINSKY-PROFILE] {stage} attention scores {:.1}ms softmax {:.1}ms values {:.1}ms",
+                ms(entry[0]),
+                ms(entry[1]),
+                ms(entry[2]),
+            );
+        }
+    }
+}
+
+fn attention_batched_with_exp(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+    exp: fn(f32) -> f32,
+) -> Result<Vec<f32>, String> {
+    spec.validate(query, key, value)?;
+    ATTENTION_SCORES.with(|scratch| {
+        let mut scores = scratch.borrow_mut();
+        scores.clear();
+        scores.resize(spec.query_tokens * spec.key_tokens, f32::NEG_INFINITY);
+        attention_batched_with_scores(query, key, value, spec, exp, &mut scores)
+    })
+}
+
+fn attention_batched_with_scores(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+    exp: fn(f32) -> f32,
+    scores: &mut [f32],
+) -> Result<Vec<f32>, String> {
+    let dim = spec.head_dim;
+    let keys = spec.key_tokens;
+    let tokens = spec.query_tokens;
+    let width = spec.query_heads * dim;
+    let kv_stride = spec.key_value_heads * dim;
+    let group_size = spec.query_heads / spec.key_value_heads;
+    let mut output = vec![0.0; query.len()];
+    let mut normalizers = vec![0.0f32; tokens];
+    let profile = attention_profile_enabled();
+    let mut scores_ns = 0u64;
+    let mut softmax_ns = 0u64;
+    let mut values_ns = 0u64;
+    for head in 0..spec.query_heads {
+        let kv_offset = (head / group_size) * dim;
+        let started = profile.then(std::time::Instant::now);
+        fill_attention_scores(query, key, scores, spec, head, kv_offset);
+        if let Some(started) = started {
+            scores_ns += started.elapsed().as_nanos() as u64;
+        }
+        // Softmax weights per query token, in the same key order as the
+        // single-query path.
+        let started = profile.then(std::time::Instant::now);
+        for token in 0..tokens {
+            let row = &mut scores[token * keys..(token + 1) * keys];
+            let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut normalizer = 0.0;
+            for score in row.iter_mut() {
+                if score.is_finite() {
+                    let weight = exp(*score - maximum);
+                    *score = weight;
+                    normalizer += weight;
+                }
+            }
+            normalizers[token] = normalizer;
+        }
+        if let Some(started) = started {
+            softmax_ns += started.elapsed().as_nanos() as u64;
+        }
+        // Normalize once per (token, key); masked entries become zero so the
+        // value loop is branch-free. Dividing here is the same division the
+        // scalar path performs per key.
+        for token in 0..tokens {
+            let normalizer = normalizers[token];
+            for weight in &mut scores[token * keys..(token + 1) * keys] {
+                *weight = if weight.is_finite() {
+                    *weight / normalizer
+                } else {
+                    0.0
+                };
+            }
+        }
+        // Value accumulation keeps the key order per query. Blocking over
+        // dimensions and query tokens keeps the accumulators in registers:
+        // the old per-key loop read and wrote the whole output row for every
+        // key, which made the phase memory-bound on the output.
+        let started = profile.then(std::time::Instant::now);
+        // The register-blocked kernel re-reads the value slice once per token
+        // group, so it wins while the per-head value matrix stays in cache.
+        // A larger matrix (the VAE mid-block attention at 16384 tokens) is
+        // cheaper to stream once per query batch instead.
+        let blocked = keys * dim * std::mem::size_of::<f32>() <= 8 * 1024 * 1024;
+        if blocked {
+            #[cfg(target_arch = "aarch64")]
+            if crate::ops::has_neon() && dim >= 16 {
+                // SAFETY: the slices cover the validated query/key/value
+                // tensors; the kernel writes each output element once.
+                unsafe {
+                    accumulate_values_neon(
+                        value,
+                        scores,
+                        &mut output,
+                        keys,
+                        kv_stride,
+                        kv_offset,
+                        width,
+                        dim,
+                        tokens,
+                        head,
+                    );
+                }
+            } else {
+                accumulate_values_scalar(
+                    value,
+                    scores,
+                    &mut output,
+                    keys,
+                    kv_stride,
+                    kv_offset,
+                    width,
+                    dim,
+                    tokens,
+                    head,
+                    0,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                accumulate_values_scalar(
+                    value,
+                    scores,
+                    &mut output,
+                    keys,
+                    kv_stride,
+                    kv_offset,
+                    width,
+                    dim,
+                    tokens,
+                    head,
+                    0,
+                );
+            }
+        } else {
+            for key_token in 0..keys {
+                let value_start = key_token * kv_stride + kv_offset;
+                let value_row = &value[value_start..value_start + dim];
+                for token in 0..tokens {
+                    let probability = scores[token * keys + key_token];
+                    if probability == 0.0 {
+                        continue;
+                    }
+                    let out_start = token * width + head * dim;
+                    crate::ops::vec_scaled_add_inplace(
+                        probability,
+                        value_row,
+                        &mut output[out_start..out_start + dim],
+                    );
+                }
+            }
+        }
+        if let Some(started) = started {
+            values_ns += started.elapsed().as_nanos() as u64;
+        }
+    }
+    if profile {
+        if let Ok(mut guard) = ATTENTION_PROFILE.lock() {
+            let entry = guard.get_or_insert([0, 0, 0]);
+            entry[0] += scores_ns;
+            entry[1] += softmax_ns;
+            entry[2] += values_ns;
+        }
+    }
+    Ok(output)
+}
+
+/// Accumulate normalized attention probabilities against the value rows with
+/// the same per-key order. Each lane group keeps four tokens × four `vec4`
+/// dimensions in registers for the whole key walk. The fused multiply-add
+/// removes one rounding per product compared with the scalar path, so the
+/// result agrees closely but not bit for bit.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn accumulate_values_neon(
+    value: &[f32],
+    scores: &[f32],
+    output: &mut [f32],
+    keys: usize,
+    kv_stride: usize,
+    kv_offset: usize,
+    width: usize,
+    dim: usize,
+    tokens: usize,
+    head: usize,
+) {
+    use std::arch::aarch64::*;
+
+    let value_ptr = value.as_ptr();
+    let scores_ptr = scores.as_ptr();
+    let output_ptr = output.as_mut_ptr();
+    let head_offset = head * dim;
+    let chunks = dim / 16;
+    for chunk in 0..chunks {
+        let dimension = chunk * 16;
+        let mut token_base = 0;
+        while token_base < tokens {
+            let group = (tokens - token_base).min(4);
+            let zero = vdupq_n_f32(0.0);
+            let mut acc = [[zero; 4]; 4];
+            for key in 0..keys {
+                let value_row = value_ptr.add(key * kv_stride + kv_offset + dimension);
+                let first = vld1q_f32(value_row);
+                let second = vld1q_f32(value_row.add(4));
+                let third = vld1q_f32(value_row.add(8));
+                let fourth = vld1q_f32(value_row.add(12));
+                for token in 0..group {
+                    let probability =
+                        vdupq_n_f32(*scores_ptr.add((token_base + token) * keys + key));
+                    acc[token][0] = vfmaq_f32(acc[token][0], first, probability);
+                    acc[token][1] = vfmaq_f32(acc[token][1], second, probability);
+                    acc[token][2] = vfmaq_f32(acc[token][2], third, probability);
+                    acc[token][3] = vfmaq_f32(acc[token][3], fourth, probability);
+                }
+            }
+            for token in 0..group {
+                let out = output_ptr.add((token_base + token) * width + head_offset + dimension);
+                vst1q_f32(out, acc[token][0]);
+                vst1q_f32(out.add(4), acc[token][1]);
+                vst1q_f32(out.add(8), acc[token][2]);
+                vst1q_f32(out.add(12), acc[token][3]);
+            }
+            token_base += group;
+        }
+    }
+    // Dimensions past the last full 16-wide chunk keep the scalar order.
+    let tail = chunks * 16;
+    if tail < dim {
+        accumulate_values_scalar(
+            value, scores, output, keys, kv_stride, kv_offset, width, dim, tokens, head, tail,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_values_scalar(
+    value: &[f32],
+    scores: &[f32],
+    output: &mut [f32],
+    keys: usize,
+    kv_stride: usize,
+    kv_offset: usize,
+    width: usize,
+    dim: usize,
+    tokens: usize,
+    head: usize,
+    start: usize,
+) {
+    let head_offset = head * dim;
+    for token in 0..tokens {
+        let out_start = token * width + head_offset;
+        for key in 0..keys {
+            let probability = scores[token * keys + key];
+            let value_start = key * kv_stride + kv_offset;
+            for dimension in start..dim {
+                output[out_start + dimension] += probability * value[value_start + dimension];
+            }
+        }
+    }
+}
+
+fn fill_attention_scores(
+    query: &[f32],
+    key: &[f32],
+    scores: &mut [f32],
+    spec: AttentionSpec,
+    head: usize,
+    kv_offset: usize,
+) {
+    let dim = spec.head_dim;
+    let keys = spec.key_tokens;
+    let width = spec.query_heads * dim;
+    let kv_stride = spec.key_value_heads * dim;
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() {
+        // SAFETY: the NEON kernel has the same reduction order as `dot_f32`
+        // and the slices below cover the validated query and key tensors.
+        unsafe {
+            fill_attention_scores_neon(query, key, scores, spec, head, kv_offset);
+        }
+        return;
+    }
+    for key_token in 0..keys {
+        let key_start = key_token * kv_stride + kv_offset;
+        let key_row = &key[key_start..key_start + dim];
+        for token in 0..spec.query_tokens {
+            let query_start = token * width + head * dim;
+            let score = if spec.key_visible(token, key_token) {
+                crate::ops::dot_f32(&query[query_start..query_start + dim], key_row, dim)
+                    * spec.scale
+            } else {
+                f32::NEG_INFINITY
+            };
+            scores[token * keys + key_token] = score;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fill_attention_scores_neon(
+    query: &[f32],
+    key: &[f32],
+    scores: &mut [f32],
+    spec: AttentionSpec,
+    head: usize,
+    kv_offset: usize,
+) {
+    let dim = spec.head_dim;
+    let keys = spec.key_tokens;
+    let width = spec.query_heads * dim;
+    let kv_stride = spec.key_value_heads * dim;
+    let tokens = spec.query_tokens;
+    let base = head * dim;
+
+    // Four queries against four keys share every query and key load: one
+    // 128-bit load per row feeds four FMA accumulators. A single accumulator
+    // per dot changes the summation order, so the result is close to (not
+    // bitwise equal to) the four-accumulator `dot_f32_neon` path.
+    let mut key_base = 0;
+    while key_base + 4 <= keys {
+        let mut key_rows: [&[f32]; 4] = [&[]; 4];
+        for (offset, row) in key_rows.iter_mut().enumerate() {
+            let start = (key_base + offset) * kv_stride + kv_offset;
+            *row = &key[start..start + dim];
+        }
+        let mut token = 0;
+        while token + 4 <= tokens {
+            let mut visible = true;
+            for query_offset in 0..4 {
+                for key_offset in 0..4 {
+                    visible &= spec.key_visible(token + query_offset, key_base + key_offset);
+                }
+            }
+            if visible {
+                let mut query_rows: [&[f32]; 4] = [&[]; 4];
+                for (offset, row) in query_rows.iter_mut().enumerate() {
+                    let start = (token + offset) * width + base;
+                    *row = &query[start..start + dim];
+                }
+                let dots = dot4x4_f32_neon(query_rows, key_rows, dim);
+                for query_offset in 0..4 {
+                    for key_offset in 0..4 {
+                        scores[(token + query_offset) * keys + key_base + key_offset] =
+                            dots[query_offset][key_offset] * spec.scale;
+                    }
+                }
+            } else {
+                for query_offset in 0..4 {
+                    let current = token + query_offset;
+                    let query_start = current * width + base;
+                    let query_row = &query[query_start..query_start + dim];
+                    for key_offset in 0..4 {
+                        scores[current * keys + key_base + key_offset] =
+                            if spec.key_visible(current, key_base + key_offset) {
+                                crate::ops::dot::dot_f32_neon(query_row, key_rows[key_offset], dim)
+                                    * spec.scale
+                            } else {
+                                f32::NEG_INFINITY
+                            };
+                    }
+                }
+            }
+            token += 4;
+        }
+        while token < tokens {
+            let query_start = token * width + base;
+            let query_row = &query[query_start..query_start + dim];
+            for key_offset in 0..4 {
+                scores[token * keys + key_base + key_offset] = if spec
+                    .key_visible(token, key_base + key_offset)
+                {
+                    crate::ops::dot::dot_f32_neon(query_row, key_rows[key_offset], dim) * spec.scale
+                } else {
+                    f32::NEG_INFINITY
+                };
+            }
+            token += 1;
+        }
+        key_base += 4;
+    }
+    // Tail keys keep the four-query kernel.
+    while key_base < keys {
+        let key_start = key_base * kv_stride + kv_offset;
+        let key_row = &key[key_start..key_start + dim];
+        let mut token = 0;
+        while token + 4 <= tokens {
+            let visible = spec.key_visible(token, key_base)
+                && spec.key_visible(token + 1, key_base)
+                && spec.key_visible(token + 2, key_base)
+                && spec.key_visible(token + 3, key_base);
+            if visible {
+                let first = token * width + base;
+                let second = (token + 1) * width + base;
+                let third = (token + 2) * width + base;
+                let fourth = (token + 3) * width + base;
+                let values = dot4_f32_neon(
+                    [
+                        &query[first..first + dim],
+                        &query[second..second + dim],
+                        &query[third..third + dim],
+                        &query[fourth..fourth + dim],
+                    ],
+                    key_row,
+                    dim,
+                );
+                for (offset, &value) in values.iter().enumerate() {
+                    scores[(token + offset) * keys + key_base] = value * spec.scale;
+                }
+            } else {
+                for offset in 0..4 {
+                    let current = token + offset;
+                    let query_start = current * width + base;
+                    scores[current * keys + key_base] = if spec.key_visible(current, key_base) {
+                        crate::ops::dot::dot_f32_neon(
+                            &query[query_start..query_start + dim],
+                            key_row,
+                            dim,
+                        ) * spec.scale
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                }
+            }
+            token += 4;
+        }
+        while token < tokens {
+            let query_start = token * width + base;
+            scores[token * keys + key_base] = if spec.key_visible(token, key_base) {
+                crate::ops::dot::dot_f32_neon(&query[query_start..query_start + dim], key_row, dim)
+                    * spec.scale
+            } else {
+                f32::NEG_INFINITY
+            };
+            token += 1;
+        }
+        key_base += 1;
+    }
+}
+
+/// Sixteen F32 dots between four query rows and four key rows. Each row pair
+/// keeps one `vec4` accumulator, so a load feeds four FMA instructions. The
+/// single accumulator changes the summation order relative to
+/// [`crate::ops::dot::dot_f32_neon`], so callers compare with a tolerance.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot4x4_f32_neon(queries: [&[f32]; 4], keys: [&[f32]; 4], dim: usize) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+
+    let zero = vdupq_n_f32(0.0);
+    let mut acc = [[zero; 4]; 4];
+    let mut index = 0;
+    while index + 4 <= dim {
+        let query_vectors = [
+            vld1q_f32(queries[0].as_ptr().add(index)),
+            vld1q_f32(queries[1].as_ptr().add(index)),
+            vld1q_f32(queries[2].as_ptr().add(index)),
+            vld1q_f32(queries[3].as_ptr().add(index)),
+        ];
+        let key_vectors = [
+            vld1q_f32(keys[0].as_ptr().add(index)),
+            vld1q_f32(keys[1].as_ptr().add(index)),
+            vld1q_f32(keys[2].as_ptr().add(index)),
+            vld1q_f32(keys[3].as_ptr().add(index)),
+        ];
+        for query in 0..4 {
+            for key in 0..4 {
+                acc[query][key] =
+                    vfmaq_f32(acc[query][key], query_vectors[query], key_vectors[key]);
+            }
+        }
+        index += 4;
+    }
+    let mut dots = [[0.0f32; 4]; 4];
+    for query in 0..4 {
+        for key in 0..4 {
+            let mut sum = vaddvq_f32(acc[query][key]);
+            let mut tail = index;
+            while tail < dim {
+                sum += queries[query][tail] * keys[key][tail];
+                tail += 1;
+            }
+            dots[query][key] = sum;
+        }
+    }
+    dots
+}
+
+/// Four independent F32 dots against one key vector. Each query keeps the
+/// four-accumulator reduction order of [`crate::ops::dot::dot_f32_neon`], so
+/// the result is bitwise identical; sharing the key loads is the only change.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot4_f32_neon(queries: [&[f32]; 4], key: &[f32], n: usize) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+    let mut i = 0;
+    while i + 16 <= n {
+        let k0 = vld1q_f32(key.as_ptr().add(i));
+        let k1 = vld1q_f32(key.as_ptr().add(i + 4));
+        let k2 = vld1q_f32(key.as_ptr().add(i + 8));
+        let k3 = vld1q_f32(key.as_ptr().add(i + 12));
+        for (query, lanes) in queries.iter().zip(acc.iter_mut()) {
+            let pointer = query.as_ptr();
+            lanes[0] = vfmaq_f32(lanes[0], vld1q_f32(pointer.add(i)), k0);
+            lanes[1] = vfmaq_f32(lanes[1], vld1q_f32(pointer.add(i + 4)), k1);
+            lanes[2] = vfmaq_f32(lanes[2], vld1q_f32(pointer.add(i + 8)), k2);
+            lanes[3] = vfmaq_f32(lanes[3], vld1q_f32(pointer.add(i + 12)), k3);
+        }
+        i += 16;
+    }
+    let mut out = [0.0f32; 4];
+    for (index, (query, lanes)) in queries.iter().zip(acc.iter()).enumerate() {
+        let low = vaddq_f32(lanes[0], lanes[2]);
+        let high = vaddq_f32(lanes[1], lanes[3]);
+        let mut sum = vaddvq_f32(vaddq_f32(low, high));
+        let mut tail = i;
+        while tail < n {
+            sum += query[tail] * key[tail];
+            tail += 1;
+        }
+        out[index] = sum;
+    }
+    out
+}
+
 /// Whether the CPU attention is the one being computed right now.
 pub(crate) fn attention_is_on_cpu() -> bool {
     ATTENTION_ON_CPU.with(|flag| flag.get())
@@ -4020,6 +4596,57 @@ mod tests {
                     a.to_bits(),
                     b.to_bits(),
                     "channel {index} differs: {a} vs {b} ({channels}x{height}x{width}, {out_channels} out, groups {groups})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_cpu_attention_matches_the_scalar_path_closely() {
+        for &(tokens, keys, heads, kv_heads, dim, causal) in &[
+            (1usize, 1usize, 1usize, 1usize, 1usize, false),
+            (5, 13, 4, 2, 8, false),
+            (16, 65, 20, 20, 128, false),
+            (7, 19, 6, 3, 17, true),
+            // Per-head value slice above the register-blocked threshold, so
+            // the streaming value path is covered too.
+            (2, 5000, 1, 1, 512, false),
+        ] {
+            let spec = AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: keys,
+                query_heads: heads,
+                key_value_heads: kv_heads,
+                head_dim: dim,
+                causal,
+                scale: (dim as f32).sqrt().recip(),
+            };
+            let query: Vec<f32> = (0..tokens * heads * dim)
+                .map(|index| ((index * 37 % 101) as f32 - 50.0) * 0.011)
+                .collect();
+            let key: Vec<f32> = (0..keys * kv_heads * dim)
+                .map(|index| ((index * 53 % 89) as f32 - 44.0) * 0.013)
+                .collect();
+            let value: Vec<f32> = (0..keys * kv_heads * dim)
+                .map(|index| ((index * 29 % 97) as f32 - 48.0) * 0.017)
+                .collect();
+            let expected = attention_on_cpu(&query, &key, &value, spec).unwrap();
+            let actual = attention_on_cpu_batched(&query, &key, &value, spec).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            let error = actual
+                .iter()
+                .zip(&expected)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                error <= 2.0e-5,
+                "tokens={tokens} keys={keys} heads={heads} kv_heads={kv_heads} dim={dim} causal={causal}: max_abs={error}"
+            );
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                let tolerance = 2.0e-6 * expected.abs().max(1.0);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "tokens={tokens} keys={keys} heads={heads} kv_heads={kv_heads} dim={dim} causal={causal} index={index}: {actual} vs {expected}"
                 );
             }
         }

@@ -241,6 +241,12 @@ pub struct VulkanContext {
     /// weight-only projection instead, and this flag keeps that fact out
     /// of the arenas.
     tiled_q4_k_compiled: AtomicBool,
+    /// Whether the device built the tiled weight-only Q8_0 kernel.
+    ///
+    /// Same contract as [`Self::tiled_q4_k_compiled`]: the kernel is an
+    /// optional fast path, and a driver that cannot build it keeps running
+    /// the ordinary weight-only projection on the same device.
+    tiled_q8_0_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -676,6 +682,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
+                            tiled_q8_0_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -1845,6 +1852,18 @@ impl VulkanContext {
     /// Record whether the device built the tiled weight-only Q4_K kernel.
     pub(crate) fn set_tiled_q4_k_compiled(&self, compiled: bool) {
         self.tiled_q4_k_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the device built the tiled weight-only Q8_0 kernel.
+    pub(crate) fn tiled_q8_0_compiled(&self) -> bool {
+        self.tiled_q8_0_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the tiled weight-only Q8_0 kernel.
+    pub(crate) fn set_tiled_q8_0_compiled(&self, compiled: bool) {
+        self.tiled_q8_0_compiled
             .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 

@@ -42,25 +42,26 @@ pub(crate) fn transpose_matrix(
     pool: Option<&ComputePool>,
 ) {
     match elem_bytes {
-        2 => transpose_matrix_impl::<2>(packed, weight, n_in, n_out, pool),
-        4 => transpose_matrix_impl::<4>(packed, weight, n_in, n_out, pool),
+        2 => transpose_matrix_typed::<u16, 4>(packed, weight, n_in, n_out, pool),
+        4 => transpose_matrix_typed::<u32, 2>(packed, weight, n_in, n_out, pool),
         _ => {}
     }
 }
 
-fn transpose_matrix_impl<const E: usize>(
+fn transpose_matrix_typed<T: Copy + Default, const PACK: usize>(
     packed: &mut [u8],
     weight: &[u8],
     n_in: usize,
     n_out: usize,
     pool: Option<&ComputePool>,
 ) {
+    let elem = std::mem::size_of::<T>();
     if n_in == 0 || n_out == 0 {
         return;
     }
     let size = n_in
         .checked_mul(n_out)
-        .and_then(|n| n.checked_mul(E))
+        .and_then(|n| n.checked_mul(elem))
         .expect("transpose dimensions overflow");
     assert!(
         packed.len() >= size && weight.len() >= size,
@@ -71,7 +72,7 @@ fn transpose_matrix_impl<const E: usize>(
     let blocks = n_in.div_ceil(COL_BLOCK);
     let chunk = COL_BLOCK
         .checked_mul(n_out)
-        .and_then(|n| n.checked_mul(E))
+        .and_then(|n| n.checked_mul(elem))
         .expect("transpose dimensions overflow");
     match pool {
         Some(pool) if pool.n_threads() > 1 && !pool.is_dispatching_here() => {
@@ -80,7 +81,7 @@ fn transpose_matrix_impl<const E: usize>(
                 let start = blocks * ith / nth;
                 let end = blocks * (ith + 1) / nth;
                 // The tile is reused across the blocks of this worker.
-                let mut tile = vec![0u8; ROW_BLOCK * COL_BLOCK * E];
+                let mut tile = vec![T::default(); ROW_BLOCK * COL_BLOCK];
                 for index in start..end {
                     let k0 = index * COL_BLOCK;
                     let cols = (n_in - k0).min(COL_BLOCK);
@@ -89,20 +90,20 @@ fn transpose_matrix_impl<const E: usize>(
                     // runs of the destination and no other worker writes
                     // them, so the derived slices never overlap.
                     let dst = unsafe {
-                        std::slice::from_raw_parts_mut(base.add(index * chunk), cols * n_out * E)
+                        std::slice::from_raw_parts_mut(base.add(index * chunk), cols * n_out * elem)
                     };
-                    transpose_block::<E>(dst, weight, n_in, n_out, k0, cols, &mut tile);
+                    transpose_block::<T, PACK>(dst, weight, n_in, n_out, k0, cols, &mut tile);
                 }
             });
         }
         _ => {
-            let mut tile = vec![0u8; ROW_BLOCK * COL_BLOCK * E];
+            let mut tile = vec![T::default(); ROW_BLOCK * COL_BLOCK];
             for index in 0..blocks {
                 let k0 = index * COL_BLOCK;
                 let cols = (n_in - k0).min(COL_BLOCK);
                 let offset = index * chunk;
-                transpose_block::<E>(
-                    &mut packed[offset..offset + cols * n_out * E],
+                transpose_block::<T, PACK>(
+                    &mut packed[offset..offset + cols * n_out * elem],
                     weight,
                     n_in,
                     n_out,
@@ -120,21 +121,18 @@ fn transpose_matrix_impl<const E: usize>(
 /// `dst` holds the destination rows of those columns: the transposed
 /// layout stores the output row `r` of column `k` at `k * n_out + r`, so
 /// the block is `cols` rows of `n_out` elements each.
-fn transpose_block<const E: usize>(
+fn transpose_block<T: Copy, const PACK: usize>(
     dst: &mut [u8],
     weight: &[u8],
     n_in: usize,
     n_out: usize,
     k0: usize,
     cols: usize,
-    tile: &mut [u8],
+    tile: &mut [T],
 ) {
-    // Elements of one store: the destination run of a column is contiguous
-    // in the output rows, so a run is written in one go instead of one
-    // store per element. The width has to stay a compile time constant:
-    // a runtime width turns the packed store into a call per run and
-    // costs about four times the throughput.
-    let group: usize = 8 / E;
+    let elem = std::mem::size_of::<T>();
+    let dst_ptr = dst.as_mut_ptr();
+    let src_ptr = weight.as_ptr();
     let mut rb = 0;
     while rb < n_out {
         let rows = (n_out - rb).min(ROW_BLOCK);
@@ -142,29 +140,52 @@ fn transpose_block<const E: usize>(
         for r in 0..rows {
             let source = (rb + r) * n_in + k0;
             let target = r * cols;
-            tile[target * E..(target + cols) * E]
-                .copy_from_slice(&weight[source * E..(source + cols) * E]);
+            // SAFETY: both ranges are in bounds and the tile row is written
+            // exactly once. The source and the tile storage may be unaligned
+            // for `T`, so the copy goes through bytes.
+            let src =
+                unsafe { std::slice::from_raw_parts(src_ptr.add(source * elem), cols * elem) };
+            let dst_tile = unsafe {
+                std::slice::from_raw_parts_mut(
+                    tile.as_mut_ptr().add(target).cast::<u8>(),
+                    cols * elem,
+                )
+            };
+            dst_tile.copy_from_slice(src);
         }
         // Scatter: one contiguous run of the destination per input column.
-        // The elements of a run come from one tile row each, so they are
-        // packed into a single store instead of one store per element.
+        // Pack `PACK` elements into one 8-byte store; copying one element
+        // at a time through `copy_from_slice` turned every two bytes into a
+        // memmove call.
         for k in 0..cols {
-            let destination = (k * n_out + rb) * E;
+            let destination = (k * n_out + rb) * elem;
             let mut r = 0;
-            while r + group <= rows {
-                let mut word = [0u8; 8];
-                for g in 0..group {
-                    let source = (r + g) * cols + k;
-                    word[g * E..(g + 1) * E].copy_from_slice(&tile[source * E..(source + 1) * E]);
+            while r + PACK <= rows {
+                let mut chunk = [tile[0]; PACK];
+                for (slot, item) in chunk.iter_mut().enumerate() {
+                    *item = tile[(r + slot) * cols + k];
                 }
-                dst[destination + r * E..destination + (r + group) * E]
-                    .copy_from_slice(&word[..group * E]);
-                r += group;
+                // SAFETY: `destination + r * elem` has room for PACK
+                // elements because `r + PACK <= rows`, and the destination
+                // may be unaligned for T.
+                unsafe {
+                    std::ptr::write_unaligned(
+                        dst_ptr.add(destination + r * elem).cast::<[T; PACK]>(),
+                        chunk,
+                    );
+                }
+                r += PACK;
             }
             while r < rows {
-                let source = r * cols + k;
-                dst[destination + r * E..destination + (r + 1) * E]
-                    .copy_from_slice(&tile[source * E..(source + 1) * E]);
+                let value = tile[r * cols + k];
+                // SAFETY: `r < rows` keeps the destination in bounds, and it
+                // may be unaligned for T.
+                unsafe {
+                    std::ptr::write_unaligned(
+                        dst_ptr.add(destination + r * elem).cast::<T>(),
+                        value,
+                    );
+                }
                 r += 1;
             }
         }

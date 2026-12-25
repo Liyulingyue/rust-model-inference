@@ -5467,6 +5467,36 @@ Vulkan、Q8_0 Auto/strict Vulkan CLI/HTTP，以及 BF16 Auto 的 ×1/×4 双 til
 CLI/HTTP 对解码 RGB 相同；×4 接缝和最终 PNG 门槛通过。详细数字与诊断门槛见
 [`tools/oracle/kandinsky-imagesr/validation.md`](../../tools/oracle/kandinsky-imagesr/validation.md)。
 
+### TODO-094: Kandinsky ImageSR：CPU/Vulkan 性能继续收敛 — 🟡 部分完成
+
+**2026-12-25 进展**：Apple M4、16 GiB、`release-fast`、157×113 ×1 单 tile、8 线程。
+CPU BF16 从 961.31 s 降到 230.21 s（约 4.2×），其中 DiT attention 46.84 s；
+strict Vulkan BF16 总 168.31 s，扣除首次权重读取/转置/上传 36.02 s 后纯推理
+132.29 s，对固定 PyTorch 2.10 MPS 参考 123.97 s 为 1.07×；Q8_0 strict Vulkan
+总 129.13 s，纯推理 112.80 s，对同形状 ×1 traced 参考 56.02 s 为 2.01×。优化包括 AArch64 BF16
+4×4 NEON 微内核、CPU 批量 attention 的 4×4 分数分块与寄存器分块 value 累加、
+Vulkan 64×64 float tile、64-token Q8_0 weight-only tile、32 KiB 设备上的 compact
+32-query attention、typed 权重转置直写 mapped upload buffer，以及 VAE im2col /
+host stage 并行化。BF16 strict Vulkan 输出与优化前逐字节一致；CPU 与 Q8 的
+FMA/归约重排属于有损路径，最终 PNG 分别达到 56.60 dB（对优化前 CPU）和
+56.03 dB（对 BF16 GPU），完整阶段指标与诊断限制见
+[`tools/oracle/kandinsky-imagesr/validation.md`](../../tools/oracle/kandinsky-imagesr/validation.md)。
+
+**剩余热点**：
+
+1. VAE mid attention（dim=512、16384 tokens）仍走 wide kernel，在 BF16 Vulkan
+   约 21 s；需要为 32 KiB shared memory 设计专用分组，同时保持当前门限。
+2. VAE 的 host im2col/scatter 在 decode 约 8 s，且单 tile 仍有约 1.2 万次提交；
+   下一步是减少 host/device 往返或融合相邻 stage。
+3. Q8_0 为保持 weight-only oracle，仍用 F32 激活和反量化 float dot；改走 int8
+   激活点积会额外引入激活量化误差，必须重新校准 Q8 oracle 后才能考虑。
+4. 对 PyTorch 2.16 MPS 的 BF16 41.36 s 参考仍有约 3.2×差距，主要来自 MPS
+   tensor-core GEMM 与融合卷积；当前便携 Vulkan 路径没有 cooperative matrix，
+   glslang 也不暴露对应扩展。
+
+**验收**：继续压缩 VAE wide attention 与提交次数，所有数值门限和最终 PNG 不退化；
+新算子必须在无该共享内存能力的设备上保留回退路径。
+
 ### TODO-099: DSpark 的设备目标路径只在小模型上测过 —— 大模型上的收益未验证 — ❌ 未做
 
 **状态**：❌ 未做（2026-12-09 记下）。PR #346 把 DSpark 的 target 路径接上了

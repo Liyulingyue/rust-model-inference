@@ -77,6 +77,10 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearExecutor<'model, 'weights> {
+    pub(crate) fn pool(&self) -> &ComputePool {
+        self.pool.as_ref()
+    }
+
     /// Opt in to device execution for prepared Q1_0, Q2_K, Q3_K and IQ
     /// projections. The device decodes the packed row itself; the CPU
     /// contract is the same prepared Q8_K dot the row shaders transcribe
@@ -343,6 +347,17 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 b.mode == LinearMode::WeightOnly && b.weight.ggml_type == crate::GGMLType::Q4K
             }) {
                 runtime.enable_tiled_weight_only(rows.min(self.max_rows));
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_tiled_q8_0_weight_only(&mut self, rows: usize) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            if self.bindings.iter().any(|b| {
+                b.mode == LinearMode::WeightOnly && b.weight.ggml_type == crate::GGMLType::Q8_0
+            }) {
+                runtime.enable_tiled_q8_0_weight_only(rows.min(self.max_rows));
             }
         }
     }
@@ -655,6 +670,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 })
                 .collect::<Result<_, ComputeError>>()?;
             if specs.iter().all(|(_, spec, _, _)| *spec == specs[0].1) {
+                let profile = crate::vulkan::ops::linear_profile_enabled();
+                let started = profile.then(std::time::Instant::now);
                 runtime.matmul_rows_group(
                     &specs,
                     input,
@@ -662,6 +679,13 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                     &mut outputs[..],
                     Some(self.pool.as_ref()),
                 )?;
+                if let Some(started) = started {
+                    crate::vulkan::ops::record_linear_profile(
+                        0,
+                        started.elapsed().as_nanos() as u64,
+                        0,
+                    );
+                }
                 if outputs
                     .iter()
                     .any(|output| output.iter().any(|v| !v.is_finite()))

@@ -1,8 +1,9 @@
-use super::math::{bf16, floats, round, Attention, Projection};
+use super::math::{bf16, floats, for_each_chunk_mut, round, Attention, Projection};
 use super::{trace, LATENT, LATENT_CHANNELS, TIMESTEPS};
 use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::core::tensor::TensorSource;
 use crate::ops::{dot_f32, gelu_erf_inplace, rms_norm_inplace, sum_f32, sum_sq_centered_f32};
+use crate::ComputePool;
 
 pub(super) const WIDTH: usize = 2560;
 pub(super) const FF: usize = 10240;
@@ -137,6 +138,7 @@ impl<'a> Dit<'a> {
         step: usize,
         exec: &mut LinearExecutor<'_, 'a>,
         attention: &mut Attention<'_>,
+        pool: &ComputePool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>, String> {
         let rope = rotary_table();
@@ -146,41 +148,76 @@ impl<'a> Dit<'a> {
         let mut x = self.input.forward(exec, &patches)?;
         trace("dit.embed", None, &[TOKENS, WIDTH], &x);
         let mut norm = vec![0.0; x.len()];
+        let profile = std::env::var_os("RMI_KANDINSKY_PROFILE").is_some();
+        let mut attention_time = std::time::Duration::ZERO;
+        let mut host_time = [std::time::Duration::ZERO; 4];
         for (index, block) in self.blocks.iter().enumerate() {
             if cancelled() {
                 return Err("Kandinsky ImageSR inference cancelled".into());
             }
             let m = &block.modulation[step * 6 * WIDTH..(step + 1) * 6 * WIDTH];
-            modulate(&x, &mut norm, &m[..WIDTH], &m[WIDTH..2 * WIDTH]);
-            let mut q = block.q.forward(exec, &norm)?;
-            let mut k = block.k.forward(exec, &norm)?;
-            let v = block.v.forward(exec, &norm)?;
-            rotate_heads(&mut q, &block.query_norm, &rope);
-            rotate_heads(&mut k, &block.key_norm, &rope);
+            let stage = profile.then(std::time::Instant::now);
+            modulate(pool, &x, &mut norm, &m[..WIDTH], &m[WIDTH..2 * WIDTH]);
+            if let Some(stage) = stage {
+                host_time[0] += stage.elapsed();
+            }
+            let [mut q, mut k, v] =
+                Projection::forward3([&block.q, &block.k, &block.v], exec, &norm)?;
+            let stage = profile.then(std::time::Instant::now);
+            rotate_heads(pool, &mut q, &block.query_norm, &rope);
+            rotate_heads(pool, &mut k, &block.key_norm, &rope);
+            if let Some(stage) = stage {
+                host_time[1] += stage.elapsed();
+            }
             if index == 0 {
                 trace("dit.q", Some(index), &[TOKENS, HEADS, HEAD_DIM], &q);
             }
+            let stage = profile.then(std::time::Instant::now);
             let attended = attention.run(&q, &k, &v, HEADS, HEAD_DIM)?;
+            if let Some(stage) = stage {
+                attention_time += stage.elapsed();
+            }
             drop((q, k, v));
             let projected = block.attention_out.forward(exec, &attended)?;
-            gated_add(&mut x, &projected, &m[2 * WIDTH..3 * WIDTH]);
+            let stage = profile.then(std::time::Instant::now);
+            gated_add(pool, &mut x, &projected, &m[2 * WIDTH..3 * WIDTH]);
             let bias = &block.xattn_bias[step * WIDTH..(step + 1) * WIDTH];
-            for row in x.chunks_exact_mut(WIDTH) {
+            for_each_chunk_mut(pool, &mut x, WIDTH, |_, row| {
                 for (value, &b) in row.iter_mut().zip(bias) {
                     *value = bf16(*value + b);
                 }
+            });
+            if let Some(stage) = stage {
+                host_time[2] += stage.elapsed();
             }
+            let stage = profile.then(std::time::Instant::now);
             modulate(
+                pool,
                 &x,
                 &mut norm,
                 &m[3 * WIDTH..4 * WIDTH],
                 &m[4 * WIDTH..5 * WIDTH],
             );
+            if let Some(stage) = stage {
+                host_time[0] += stage.elapsed();
+            }
             let mut hidden = block.up.forward(exec, &norm)?;
-            gelu_erf_inplace(&mut hidden);
-            round(&mut hidden);
+            let stage = profile.then(std::time::Instant::now);
+            for_each_chunk_mut(pool, &mut hidden, 16 * 1024, |_, chunk| {
+                gelu_erf_inplace(chunk);
+            });
+            for_each_chunk_mut(pool, &mut hidden, 16 * 1024, |_, chunk| {
+                round(chunk);
+            });
+            if let Some(stage) = stage {
+                host_time[3] += stage.elapsed();
+            }
             let projected = block.down.forward(exec, &hidden)?;
-            gated_add(&mut x, &projected, &m[5 * WIDTH..]);
+            let stage = profile.then(std::time::Instant::now);
+            gated_add(pool, &mut x, &projected, &m[5 * WIDTH..]);
+            if let Some(stage) = stage {
+                host_time[2] += stage.elapsed();
+            }
             if index == 0 || index == BLOCKS / 2 - 1 || index == BLOCKS - 1 {
                 trace("dit.block", Some(index), &[TOKENS, WIDTH], &x);
             }
@@ -194,31 +231,46 @@ impl<'a> Dit<'a> {
             .zip(&self.out_mod_bias)
             .map(|(row, &bias)| bf16(dot_f32(row, &time, TIME_WIDTH) + bias))
             .collect();
-        modulate(&x, &mut norm, &modulation[..WIDTH], &modulation[WIDTH..]);
+        modulate(
+            pool,
+            &x,
+            &mut norm,
+            &modulation[..WIDTH],
+            &modulation[WIDTH..],
+        );
+        if profile {
+            eprintln!(
+                "[KANDINSKY-PROFILE] dit attention {:.1}ms modulate {:.1}ms rotate {:.1}ms gated_bias {:.1}ms gelu_round {:.1}ms",
+                attention_time.as_secs_f64() * 1000.0,
+                host_time[0].as_secs_f64() * 1000.0,
+                host_time[1].as_secs_f64() * 1000.0,
+                host_time[2].as_secs_f64() * 1000.0,
+                host_time[3].as_secs_f64() * 1000.0,
+            );
+        }
         Ok(unpack(&self.output.forward(exec, &norm)?, LATENT))
     }
 }
 
-fn modulate(input: &[f32], out: &mut [f32], shift: &[f32], scale: &[f32]) {
-    for (x, y) in input.chunks_exact(WIDTH).zip(out.chunks_exact_mut(WIDTH)) {
+fn modulate(pool: &ComputePool, input: &[f32], out: &mut [f32], shift: &[f32], scale: &[f32]) {
+    for_each_chunk_mut(pool, out, WIDTH, |row, y| {
+        let x = &input[row * WIDTH..(row + 1) * WIDTH];
         let mean = (sum_f32(x) / WIDTH as f64) as f32;
         let var = (sum_sq_centered_f32(x, mean) / WIDTH as f64) as f32;
         let inv = (var + 1e-5).sqrt().recip();
         for i in 0..WIDTH {
             y[i] = bf16((x[i] - mean) * inv * (1.0 + scale[i]) + shift[i]);
         }
-    }
+    });
 }
 
-fn gated_add(target: &mut [f32], branch: &[f32], gate: &[f32]) {
-    for (a, b) in target
-        .chunks_exact_mut(WIDTH)
-        .zip(branch.chunks_exact(WIDTH))
-    {
+fn gated_add(pool: &ComputePool, target: &mut [f32], branch: &[f32], gate: &[f32]) {
+    for_each_chunk_mut(pool, target, WIDTH, |row, a| {
+        let b = &branch[row * WIDTH..(row + 1) * WIDTH];
         for i in 0..WIDTH {
             a[i] = bf16(a[i] + gate[i] * b[i]);
         }
-    }
+    });
 }
 
 fn rotary_table() -> Vec<[(f32, f32); HEAD_DIM / 2]> {
@@ -244,9 +296,15 @@ fn rotary_table() -> Vec<[(f32, f32); HEAD_DIM / 2]> {
         .collect()
 }
 
-fn rotate_heads(input: &mut [f32], norm: &[f32], rope: &[[(f32, f32); HEAD_DIM / 2]]) {
-    for (token, angles) in input.chunks_exact_mut(WIDTH).zip(rope) {
-        for head in token.chunks_exact_mut(HEAD_DIM) {
+fn rotate_heads(
+    pool: &ComputePool,
+    input: &mut [f32],
+    norm: &[f32],
+    rope: &[[(f32, f32); HEAD_DIM / 2]],
+) {
+    for_each_chunk_mut(pool, input, WIDTH, |token, values| {
+        let angles = &rope[token];
+        for head in values.chunks_exact_mut(HEAD_DIM) {
             rms_norm_inplace(head, norm, f32::EPSILON);
             round(head);
             for (pair, &(sin, cos)) in head.chunks_exact_mut(2).zip(angles) {
@@ -255,7 +313,7 @@ fn rotate_heads(input: &mut [f32], norm: &[f32], rope: &[[(f32, f32); HEAD_DIM /
                 pair[1] = bf16(sin * a + cos * b);
             }
         }
-    }
+    });
 }
 
 fn pack(latent: &[f32], side: usize) -> Vec<f32> {
