@@ -111,6 +111,8 @@ BASELINE = [
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    "src/models/drama3/attention.rs::Attention",
+    "src/models/drama3/mod.rs::Options",
     # With no pending GPU work, ticket zero is the first turn to be served.
     "src/models/edgeinstant/device/mod.rs::Schedule",
     # A new microphone has no prior observation, onset or pending turn.

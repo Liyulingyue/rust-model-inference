@@ -4,6 +4,8 @@
 
 原生目录推理接在已有 TTS CLI 和 `POST /v1/audio/speech`。精度与设备支持仍为 Experimental。使用方式及模型许可见[运行说明](../../tools/oracle/drama3/README.md)，版本和误差见[验收记录](../../tools/oracle/drama3/validation.md)。
 
+`--max-tokens` 在 Drama 3 中表示生成帧数，而不是文本 token 数；范围为 1–2048，默认 256，每帧输出 2048 个采样点。
+
 ## 试听和对照
 
 使用 `--temp 0.7 --seed 42 --max-tokens 48` 合成“你好。”时，CPU 在第 26 帧后遇到 EOS，输出 1.207 秒单声道音频。CLI 446.303 秒，已有服务的 HTTP 请求 440.541 秒，两份 WAV 字节一致。相同输入设为贪心时，官方参考和 Rust 都进入重复的近静音序列。贪心用于逐位置数值对照。试听使用采样设置。

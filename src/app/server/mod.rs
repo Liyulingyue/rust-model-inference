@@ -3706,12 +3706,8 @@ mod server_mode_tests {
         ] {
             let mut flags = vec!["--tts", "--serve"];
             flags.extend_from_slice(&extra);
-            assert!(
-                options(&flags)
-                    .and_then(|o| validate_cli_options(&o))
-                    .is_err(),
-                "{flags:?}"
-            );
+            let parsed = options(&flags).unwrap_or_else(|error| panic!("{flags:?}: {error}"));
+            assert!(validate_cli_options(&parsed).is_err(), "{flags:?}");
         }
         std::fs::remove_file(path.join("config.json")).unwrap();
         std::fs::remove_dir(path).unwrap();

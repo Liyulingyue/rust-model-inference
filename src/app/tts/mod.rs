@@ -169,6 +169,12 @@ pub(crate) fn drama3_options(
             return Err(format!("Drama 3 --tts does not support {flag}"));
         }
     }
+    if options.invalid_temperature {
+        return Err("Invalid --temp value".into());
+    }
+    if options.invalid_threads {
+        return Err("Invalid --threads value".into());
+    }
     if let Some(flag) = &options.invalid_budget_flag {
         return Err(format!("Drama 3 requires a positive integer for {flag}"));
     }
@@ -1207,5 +1213,30 @@ pub(crate) mod tests {
         assert_eq!(predicted.len(), 2);
         assert_eq!(predicted[0][0], 7);
         assert_eq!(predicted[1][15], 108);
+    }
+
+    #[test]
+    fn drama3_options_rejects_malformed_legacy_numeric_flags() {
+        let options = crate::app::cli::CliOptions {
+            tts: true,
+            serve: true,
+            invalid_temperature: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            drama3_options(&options).unwrap_err(),
+            "Invalid --temp value"
+        );
+
+        let options = crate::app::cli::CliOptions {
+            tts: true,
+            serve: true,
+            invalid_threads: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            drama3_options(&options).unwrap_err(),
+            "Invalid --threads value"
+        );
     }
 }

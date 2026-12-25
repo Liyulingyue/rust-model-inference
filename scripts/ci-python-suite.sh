@@ -63,6 +63,7 @@ tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
+tools/converter/drama3/test_convert.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
 tools/converter/edgeinstant/test_convert.py
@@ -137,6 +138,7 @@ tools/oracle/bge
 tools/oracle/breeze
 tools/oracle/d3_turbo
 tools/oracle/dory
+tools/oracle/drama3
 tools/oracle/fastframes_l
 tools/oracle/flux3
 tools/oracle/holo4

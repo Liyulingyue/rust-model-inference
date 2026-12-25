@@ -417,9 +417,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--overwrite" => options.overwrite = true,
             "--allow-memory-overcommit" => options.allow_memory_overcommit = true,
             "--temp" => {
-                if i + 1 < args.len() {
-                    options.temperature = Some(args[i + 1].parse().unwrap_or(0.6));
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(temperature) => options.temperature = Some(temperature),
+                        Err(_) => {
+                            options.temperature = Some(0.6);
+                            options.invalid_temperature = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_temperature = true;
                 }
             }
             "--temperature" => {
@@ -880,23 +888,6 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
         }
         i += 1;
-    }
-    // The legacy --temp and --threads parsers silently use a default for
-    // malformed numbers. Don't turn a requested greedy/low-thread Drama 3
-    // run into a sampled or multi-threaded one.
-    if options.tts && options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
-        for &i in &parsed_flags {
-            let value = args.get(i + 1);
-            match args[i].as_str() {
-                "--temp" if value.and_then(|s| s.parse::<f32>().ok()).is_none() => {
-                    return Err("Invalid --temp value".into());
-                }
-                "--threads" if value.and_then(|s| s.parse::<usize>().ok()).is_none() => {
-                    return Err("Invalid --threads value".into());
-                }
-                _ => {}
-            }
-        }
     }
     options.supplied_flags = parsed_flags
         .iter()
