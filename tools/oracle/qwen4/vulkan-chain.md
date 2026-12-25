@@ -545,6 +545,18 @@ gate/scale/不加、也不写 block），一段就是几十毫秒 ⇒ worker 全
 | `SHARED=1` + `SCALE=device`（每层一次提交） | 49.12 ms |
 | **`SHARED=1` + `SCALE=device`（分段）** | **46.88 ms** |
 
+**再加一条（同日）：稠密层的 tail 顺带装上它后面那段递归层** —— 稠密层的专家和后面
+那段递归层之间**没有 host 的活**（tail 把 block 留在设备上，那段的第一层自己折回）。
+于是 tail 的 command buffer 连那段一起录：
+
+| | 提交/token | 每 token（8 轮中位） |
+| --- | ---: | ---: |
+| 分段（11 次 merged + 10 head + 10 tail + 1 PLE + 2） | 34 | 46.88 ms |
+| **tail 携带下一段（2 次 merged + 10 head + 10 tail + 1 PLE + 2）** | **25** | **45.44 ms** |
+
+同一次 A/B：host 的 scale 47.37、device 每层一次提交 49.02、device + 分段 45.44
+⇒ **device 变体比 host 的 scale 快 4.1%**。
+
 **⇒ 更正上一节的结论：`scale 留 host` 不再成立。** device 变体现在是最快的一条
 （比 host 的 scale 快 1.3%），它的代价是 host 每层都不碰（这正是分段的必要条件）。
 默认仍是 host：**1.3% 的差在测量噪声量级**，而 device 变体把 host 的每层工作整个去掉，
