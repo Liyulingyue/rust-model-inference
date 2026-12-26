@@ -194,6 +194,30 @@ impl Qwen3Model {
         self.generate_with_asr_trace(input, options, true, repetition_penalty)
     }
 
+    /// `generate_asr` with a per-step hook on the logits
+    /// (`Qwen3Session::generate_with_asr_trace_and_processor`).
+    pub(crate) fn generate_asr_with_processor(
+        &self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        repetition_penalty: f32,
+        processor: &mut dyn FnMut(&mut [f32], &[u32]),
+    ) -> Result<Qwen3Generation, String> {
+        validate_generation(self, &input, &options)?;
+        let capacity = checked_session_capacity(
+            input.token_ids.len(),
+            options.max_new_tokens,
+            self.config.n_ctx,
+        )?;
+        Qwen3Session::new(self, capacity)?.generate_with_asr_trace_and_processor(
+            input,
+            options,
+            true,
+            repetition_penalty,
+            Some(processor),
+        )
+    }
+
     fn generate_with_asr_trace(
         &self,
         input: Qwen3Input<'_>,
