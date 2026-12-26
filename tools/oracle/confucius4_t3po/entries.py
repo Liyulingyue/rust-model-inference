@@ -79,7 +79,7 @@ def main():
         with (out / f"{name}.log").open("w") as log:
             result = subprocess.run(cmd, input=source, text=True, stdout=subprocess.PIPE, stderr=log,
                                     timeout=TIMEOUT, check=True, env=env)
-        return result.stdout.strip()
+        return result.stdout.removesuffix("\n")
 
     for direction, chunk, mode in SAMPLES:
         data = cli(mode, "--translate", direction, "--latency-mode", mode, "--max-tokens", "8",

@@ -1,23 +1,8 @@
 //! Q4_0 NEON (aarch64) matmul kernel.
 //!
 //! 32-element blocks, 18-byte layout (2-byte F16 scale + 16-byte nibbles).
-//! Strategy mirrors the AVX2 kernel in `avx2.rs`:
-//!  1. Load the 16 packed nibble bytes as two `uint8x16_t` lanes.
-//!  2. Compute `corrected_dot = sum(nibble * input) - 8 * sum(input)` via
-//!     `vdotq_u32` (u8 × i8 → u32 madd-of-pairs) on the interleaved
-//!     `low | (high << 8)` representation.
-//!  3. Per-block: `acc = vfmaq_f32(d_v * scale_v, dc_v, acc)` then hsum.
-//!
-//! `vdotq_u32` is the ARMv8.4-A "UDOT" instruction. Most aarch64
-//! machines we target (M1/M2, Graviton 3+, Apple A14+, Ampere Altra)
-//! implement it. For CPUs without UDOT we fall through to the scalar
-//! path in `mod.rs::forward_prequantized`, which already uses
-//! `matmul_q4_0_scalar_range`.
-//!
-//! **Precision contract**: identical to AVX2 (≤ 1 ULP drift vs scalar).
-//! Same computation: corrected dot product computed via the
-//! `nib_total - 8 * sum_input` algebraic identity so we never materialise
-//! `(nibble - 8)` per element.
+//! Both paths use signed SDOT. The single row subtracts the zero-point
+//! correction after summing. Four rows share pre-centered nibbles.
 
 #![cfg(target_arch = "aarch64")]
 

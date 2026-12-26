@@ -32,8 +32,6 @@ fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
         translation::Session::new(
             direction,
             options.latency_mode.as_deref().unwrap_or("native"),
-            vec![],
-            "",
         )?;
         if options.supplied_flags.iter().any(|f| f == "--prompt")
             && options
@@ -216,8 +214,6 @@ pub fn run_template_text_cli(
         let mut session = translation::Session::new(
             direction,
             options.latency_mode.as_deref().unwrap_or("native"),
-            vec![],
-            "",
         )?;
         let template = template
             .as_ref()

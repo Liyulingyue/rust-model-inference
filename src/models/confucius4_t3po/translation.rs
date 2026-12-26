@@ -79,39 +79,37 @@ fn split(source: &str, zh2en: bool) -> impl Iterator<Item = &str> {
 }
 
 impl Session {
-    pub(crate) fn new(
-        direction: &str,
-        mode: &str,
-        history: Vec<(String, String)>,
-        pending: &str,
-    ) -> Result<Self, String> {
+    pub(crate) fn new(direction: &str, mode: &str) -> Result<Self, String> {
         let zh2en = match direction {
             "zh2en" => true,
             "en2zh" => false,
             _ => return Err("translation direction must be zh2en or en2zh".into()),
         };
-        let tau = match mode.trim().to_ascii_lowercase().as_str() {
-            "" | "native" => 0.0,
-            "low" => 0.9375009536743164,
-            "high" => -0.39,
+        let tau = match mode.trim() {
+            s if s.is_empty() || s.eq_ignore_ascii_case("native") => 0.0,
+            s if s.eq_ignore_ascii_case("low") => 0.9375009536743164,
+            s if s.eq_ignore_ascii_case("high") => -0.39,
             _ => return Err("latency mode must be low, native or high".into()),
         };
-        let skip = history.len().saturating_sub(WINDOW);
-        let history = history
-            .into_iter()
-            .skip(skip)
-            .map(|(s, t)| (clean(&s), clean(&t)))
-            .collect();
-        let mut session = Self {
+        Ok(Self {
             zh2en,
             tau,
             buffer: String::new(),
             units: 0,
             latin_tail: false,
-            history,
-        };
-        session.append(pending);
-        Ok(session)
+            history: Vec::new(),
+        })
+    }
+
+    pub(crate) fn with_state(mut self, history: Vec<(String, String)>, pending: &str) -> Self {
+        let skip = history.len().saturating_sub(WINDOW);
+        self.history = history
+            .into_iter()
+            .skip(skip)
+            .map(|(s, t)| (clean(&s), clean(&t)))
+            .collect();
+        self.append(pending);
+        self
     }
 
     // A split Latin word counts once even if it arrived in several ASR updates.

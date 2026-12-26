@@ -19,8 +19,9 @@ def dispatch(log, policy):
         raise ValueError(f"unexpected CPU dispatch in {log}")
     if policy == "vulkan" and (host or not gpu or not submits):
         raise ValueError(f"missing strict Vulkan dispatch in {log}")
-    if policy == "auto" and not (gpu or host or "scope=decoder backend=Cpu " in text):
-        raise ValueError(f"missing Auto dispatch in {log}")
+    if policy == "auto":
+        if bool(gpu) != bool(submits) or not (gpu or host or "scope=decoder backend=Cpu " in text):
+            raise ValueError(f"inconsistent Auto dispatch in {log}")
     return dict(cpu_projection_calls=host, vulkan_projection_calls=gpu, submissions=submits)
 
 

@@ -54,11 +54,9 @@ pub(super) async fn translate(
             "max_tokens must be positive and below the context length",
         );
     }
-    let mut session = match Session::new(
+    let session = match Session::new(
         &req.direction,
         req.latency_mode.as_deref().unwrap_or("native"),
-        req.history,
-        &req.pending,
     ) {
         Ok(session) => session,
         Err(e) => return error(Protocol::Chat, 400, e),
@@ -66,11 +64,14 @@ pub(super) async fn translate(
     let Ok(permit) = state.generation_slot.clone().try_acquire_owned() else {
         return error(Protocol::Chat, 429, "Another generation is running");
     };
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(8);
+    // At most one event per chunk and flush. A slow reader must not hold the decoder lock.
+    let capacity = req.chunks.len() + usize::from(flush);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, axum::Error>>(capacity);
     let stream = req.stream;
     let final_tx = tx.clone();
     let run = move || -> Result<Value, TranslationError> {
         let _permit = permit;
+        let mut session = session.with_state(req.history, &req.pending);
         let text = state
             .model
             .text_backend()

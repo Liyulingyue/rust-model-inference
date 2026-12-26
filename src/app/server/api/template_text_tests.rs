@@ -286,22 +286,54 @@ async fn minicpm5_incomplete_xml_is_private_with_tools_and_literal_without_them(
     server.abort();
 }
 
-#[tokio::test]
-async fn confucius4_t3po_routes_preserve_state_and_reject_unknown_controls() {
-    let mut state = fixture("Hello!", Arc::default());
+fn translation_fixture(reply: &'static str, sampling: SamplingLog) -> AppState {
+    let mut state = fixture(reply, sampling);
     let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
         unreachable!()
     };
     text.arch = crate::models::confucius4_t3po::ARCH.into();
+    state
+}
+
+#[tokio::test]
+async fn confucius4_t3po_idle_sse_reader_releases_generation_slot() {
+    let calls = Arc::default();
+    let state = translation_fixture("Hi", Arc::clone(&calls));
+    let slot = state.generation_slot.clone();
+    let request = serde_json::from_value(json!({
+        "direction": "zh2en", "chunks": vec!["好"; 12], "stream": true
+    }))
+    .unwrap();
+    let response =
+        super::translations::translate(super::State(state), Ok(super::Json(request))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Don't poll the SSE body. A slow reader must not keep the decoder locked.
+    let _permit = tokio::time::timeout(Duration::from_secs(5), slot.acquire())
+        .await
+        .expect("generation slot held by the response body")
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 12);
+    drop(response);
+}
+
+#[tokio::test]
+async fn confucius4_t3po_routes_preserve_state_and_reject_unknown_controls() {
+    let state = translation_fixture("Hello!", Arc::default());
     let slot = state.generation_slot.clone();
     let (url, server) = serve(state).await;
     let path = "/v1/translations";
     let body = json!({"direction":"zh2en","chunks":["学 Ru","st"],"flush":false});
     let first = post_json(&url, path, &body).await;
     assert_eq!(first, json!({"events":[],"pending":"学 Rust","history":[]}));
-    let next = json!({"direction":"zh2en","pending":first["pending"],"chunks":["。"]});
+    let next = json!({
+        "direction":"zh2en","pending":first["pending"],
+        "history":[["我","I"]],"chunks":["。"]
+    });
     let reply = post_json(&url, path, &next).await;
-    assert_eq!(reply["history"], json!([["学 Rust。", "Hello!"]]));
+    assert_eq!(
+        reply["history"],
+        json!([["我", "I"], ["学 Rust。", "Hello!"]])
+    );
     assert_eq!(reply["pending"], "");
     let sse = post(
         &url,
@@ -343,11 +375,7 @@ async fn confucius4_t3po_routes_preserve_state_and_reject_unknown_controls() {
 
 #[test]
 fn confucius4_t3po_validates_chat_controls_before_streaming() {
-    let mut state = fixture("", Arc::default());
-    let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
-        unreachable!()
-    };
-    text.arch = crate::models::confucius4_t3po::ARCH.into();
+    let state = translation_fixture("", Arc::default());
     let parse = |mut body: Value| {
         body["messages"] = json!([{"role":"user","content":"Hello"}]);
         body["max_tokens"] = json!(8);

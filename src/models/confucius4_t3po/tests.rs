@@ -129,7 +129,7 @@ fn ranked_sampling_draws_from_the_retained_probability_mass() {
 #[test]
 fn streaming_policy_preserves_pending_and_commits_once() {
     use translation::*;
-    let mut session = Session::new("zh2en", "low", vec![], "").unwrap();
+    let mut session = Session::new("zh2en", "low").unwrap();
     let mut prompts = vec![];
     let mut answers = ["", "<TRANS> Try Rust¦now§<|im_end|>", ""].into_iter();
     for (input, expected) in [
@@ -179,7 +179,7 @@ fn translation_thresholds_and_history_match_the_provider() {
         ("中".repeat(199) + "a", true, true),
         ("中".repeat(198) + "a", false, false),
     ] {
-        let mut session = Session::new("zh2en", "high", vec![], "").unwrap();
+        let mut session = Session::new("zh2en", "high").unwrap();
         let mut called = false;
         session
             .step(Some(&text), |_, settings| {
@@ -199,7 +199,9 @@ fn translation_thresholds_and_history_match_the_provider() {
         assert_eq!(session.pending(), text);
     }
     let history = (0..32).map(|i| (i.to_string(), "a§".to_owned())).collect();
-    let mut session = Session::new("en2zh", "native", history, " look ").unwrap();
+    let mut session = Session::new("en2zh", "native")
+        .unwrap()
+        .with_state(history, " look ");
     session
         .step(Some("  at \t this "), |msg, params| {
             assert!(
@@ -293,8 +295,9 @@ fn replay_reference() {
         Arc::new(BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned()).unwrap());
     let template = Template.load_template(source.as_ref(), None).unwrap();
     for case in &cases {
-        let session =
-            translation::Session::new(&case.direction, "native", case.history.clone(), "").unwrap();
+        let session = translation::Session::new(&case.direction, "native")
+            .unwrap()
+            .with_state(case.history.clone(), "");
         let user = session.message(&case.source);
         let ids = render_text_conversation(
             tokenizer.as_ref(),

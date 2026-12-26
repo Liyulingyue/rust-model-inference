@@ -40,6 +40,21 @@ def test_strict_vulkan_requires_submissions_and_no_host_projection(tmp_path):
             dispatch(log, "vulkan")
 
 
+def test_auto_can_fall_back_but_must_submit_device_work_it_claims(tmp_path):
+    log = tmp_path / "trace"
+    cpu = "scope=host_linear backend=Cpu op=k\n"
+    gpu = "scope=host_linear backend=Vulkan op=q\n"
+    stats = "ComputeStats { submissions: 3 }\n"
+    log.write_text(cpu)
+    assert dispatch(log, "auto")["submissions"] == 0
+    log.write_text(cpu + gpu + stats)
+    assert dispatch(log, "auto")["submissions"] == 3
+    for text in (cpu + gpu, cpu + stats):
+        log.write_text(text)
+        with pytest.raises(ValueError):
+            dispatch(log, "auto")
+
+
 def test_mismatched_inputs_cannot_overwrite_a_reference(tmp_path, monkeypatch, capsys):
     cases = tmp_path / "cases.json"
     cases.write_text("[]")
