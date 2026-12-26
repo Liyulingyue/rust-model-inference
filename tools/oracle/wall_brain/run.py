@@ -30,7 +30,10 @@ OPTIONS = ["red", "blue"]
 def environment(trace, logits):
     names = [f"wall_brain.{k}" for k in TRACES if k != "logits" or logits]
     return dict(
-        os.environ, RMI_PARITY_TRACE=str(trace), RMI_PARITY_FILTER=",".join(names)
+        os.environ,
+        RMI_COMPUTE_TRACE="1",
+        RMI_PARITY_TRACE=str(trace),
+        RMI_PARITY_FILTER=",".join(names),
     )
 
 
@@ -159,14 +162,29 @@ def main():
     if not groups:
         parser.error("no test cases for these kinds and modes")
     results = {}
+    http_offset = 0
 
     def save(key, start, result):
+        nonlocal http_offset
         seconds = time.perf_counter() - start
+        cli = key.startswith("cli-")
+        with (out / (key + ".log" if cli else "http.log")).open("rb") as log:
+            if not cli:
+                log.seek(http_offset)
+            trace = log.read()
+            if not cli:
+                http_offset = log.tell()
         print(key, round(seconds, 3), str(result)[:240], flush=True)
         results[key] = {
             "seconds": seconds,
             "result": result,
             "prefill_limit": args.prefill_batch_size,
+            "vulkan_rows": [
+                int(line.rsplit(b"=", 1)[1])
+                for line in trace.splitlines()
+                if b"scope=resident_hybrid_decoder backend=Vulkan rows=" in line
+            ],
+            "reused": b"compute decoder_reused=true" in trace,
         }
         (out / "results.json").write_text(
             json.dumps(results, ensure_ascii=False, indent=2)

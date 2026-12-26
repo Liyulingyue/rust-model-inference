@@ -122,12 +122,16 @@ def compare(root, same, original, compute, cpu=None):
             "seconds": round(entry["seconds"], 5),
             "vision_submits": submits[1] - submits[0],
             "decoder_submits": submits[-1] - submits[1],
+            "vulkan_rows": entry["vulkan_rows"],
+            "reused": entry["reused"],
         }
         report[key] = row
         if compute == "cpu" and any(submits):
             raise ValueError(f"{key}: unexpected CPU device submission")
         if compute == "vulkan" and row["decoder_submits"] <= 0:
             raise ValueError(f"{key}: Vulkan decoder did not submit")
+        if bool(row["decoder_submits"]) != bool(row["vulkan_rows"]):
+            raise ValueError(f"{key}: submissions disagree with committed Vulkan rows")
         if kind == "video" and values(records, "video.frame_indices", "token_ids") != [
             [0, 2, 5, 7]
         ]:
@@ -153,6 +157,13 @@ def compare(root, same, original, compute, cpu=None):
         ):
             raise ValueError(f"{key}: mismatched template or token IDs")
         (positions,) = values(records, "mrope_positions", "usize_values")
+        if row["vulkan_rows"]:
+            prompt_len = len(positions) // 4
+            batch = entry["prefill_limit"]
+            chunks = [min(batch, prompt_len - i) for i in range(0, prompt_len, batch)]
+            # Two preparation counters, then prefill and one counter per decode.
+            if row["vulkan_rows"] != chunks + [1] * (len(submits) - 3):
+                raise ValueError(f"{key}: incomplete or mistiled Vulkan decode")
         if (
             not np.array(positions).reshape(-1, 4)[:, :3].tolist()
             == ref["positions"]
