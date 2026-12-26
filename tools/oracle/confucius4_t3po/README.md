@@ -84,6 +84,25 @@ done
 - 先运行 CPU 回放，再运行 Auto 和严格 Vulkan。探针发现当前目录下有 CPU 结果时，另按上述阈值直接比较设备与 CPU 的 logits 和 token，写入 `vs_cpu.json`。
 - `replay.log` 和入口的各个 `*.log` 保存运算分发。`scope=decoder backend=Cpu` 描述主机解码循环，投影实际位置查 `scope=host_linear` 及 `device_cumulative`。无驱动测试可仅对测试子进程设置 `VK_DRIVER_FILES` 和 `VK_ICD_FILENAMES` 指向不存在的 ICD 清单。
 
+### 双段续译
+
+下面单独回放官方 Q5_K_M、F32 KV 的两组双段输入。中文第二段带上已提交的历史，英文第一段的预期是 EOS 等待，第二段补齐原文。四个提示词包含 34 个输出位置。使用独立目录，保留上面的五条用例。
+
+```sh
+python "$O/fixtures.py" "$HF" "$T/streaming" --streaming
+python "$O/verify.py" "$MODEL" "$T/streaming" "$OUT/streaming" --kv f32 \
+  --reference "$T/llama_logits"
+for policy in cpu auto vulkan; do
+  python "$O/verify.py" "$MODEL" "$T/streaming" "$OUT/streaming" --kv f32 \
+    --compute "$policy" --rust "$REPLAY"
+done
+```
+
+也可将下列两组输入分别送入 CLI 的 stdin 或 HTTP 的 `chunks`，设 `max_tokens=32` 和 `latency_mode=native`。分次请求时，第一次传 `flush=false`，第二次传回上次的 `pending` 与 `history`。
+
+- `zh2en` 用 `["这个方法的核心思想是","把一个大问题分成几个小问题。"]`。
+- `en2zh` 用 `["The train to Shanghai","leaves at 8:30 tomorrow morning."]`。
+
 ## 计时
 
 只选 `hello`，每个进程使用空 KV。先顺序读取整个文件预热页缓存。每个 `hello.json` 中第一项是 236 个 token 的预填充秒数，其后四项是逐 token 解码秒数。分别取预填充和四步总耗时的中位数。数值门槛失败时先留存 `metrics.json`，勿将本轮计时当作验收通过。
