@@ -36,7 +36,10 @@ class WallBrainConversion(unittest.TestCase):
                 "linear_num_value_heads": 32,
                 "linear_key_head_dim": 128,
                 "linear_value_head_dim": 128,
-                "layer_types": ["linear_attention"],
+                "layer_types": ["linear_attention", "full_attention"],
+                "head_dim": 256,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
                 "linear_conv_kernel_dim": 4,
             },
             "vision_config": {
@@ -60,6 +63,11 @@ class WallBrainConversion(unittest.TestCase):
         self.assertEqual(specs["v.patch_embd.weight.1"].frame, 1)
         self.assertEqual(specs["v.patch_embd.weight.1"].output_shape, (1152, 3, 16, 16))
         self.assertEqual(wall.storage(specs["output.weight"], "q4_k_m"), "q6_k")
+        self.assertEqual(
+            wall.storage(specs["blk.1.attn_output.weight"], "q4_k_m"), "q4_k"
+        )
+        self.assertEqual(wall.storage(specs["blk.1.attn_v.weight"], "q4_k_m"), "q6_k")
+        self.assertEqual(wall.storage(specs["blk.0.ffn_down.weight"], "q4_k_m"), "q6_k")
         self.assertEqual(wall.storage(specs["blk.0.ffn_gate.weight"], "q4_k_m"), "q4_k")
         for fmt in wall.FORMATS:
             self.assertEqual(

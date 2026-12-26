@@ -55,7 +55,9 @@ def specs(config):
 
 def storage(spec, fmt):
     if fmt == "q4_k_m":
-        if spec.name.endswith(("attn_v.weight", "ffn_down.weight", "output.weight")):
+        if spec.name == "output.weight" or spec.name.endswith(
+            (".attn_v.weight", ".ffn_down.weight")
+        ):
             return "q6_k"
         return "q4_k"
     return fmt
