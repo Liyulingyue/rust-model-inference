@@ -30,6 +30,7 @@
 
 | 仓库 | 对应范围 | 用途 | 固定提交 | 本地入口 / 证据 | 状态 |
 |---|---|---|---|---|---|
+| [netease-youdao/Confucius4-T3PO](https://github.com/netease-youdao/Confucius4-T3PO) | 中英双向文本同传 | 提示词、等待策略、OpenAI 客户端事件 | `0ac9d0c806f8f139ebaa83d394ffbd5057ff3ae3` | [复现](../../tools/oracle/confucius4_t3po/README.md) | 固定提交，按事件与 token 核对 |
 | [ggml-org/ggml](https://github.com/ggml-org/ggml) | 通用 GGUF、量化和 CPU kernel | 对照量化格式、NEON/AVX kernel、RoPE 和 reduction 顺序 | 未固定 | [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md) | `Reference only` |
 | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | 文本、Embedding、Jina Embeddings v5 Omni、Qwen3.5/Qwen3.8、Gemma 4、Qwen3-TTS、Qwen-Drive、Nemotron-3 Nano 4B 和性能基准 | 生成 token、checkpoint、logits、Embedding、音频及性能对照 | 按用途固定，见 §「llama.cpp 固定版本」 | `tools/oracle/shared/`、`tools/oracle/gemma4/`、`tools/oracle/qwen3_tts/`、`tools/oracle/qwen_drive/` 和对应 `tests/*_reference.rs` | `Pinned Oracle` |
 | [hqu-little-boy/asr.cpp](https://github.com/hqu-little-boy/asr.cpp) | Qwen3-ASR | C++/GGML 行为参考 | 未固定 | 当前没有 checkout、builder 或外部 Oracle 测试；现有回归见 [`src/format/ggufrs.rs`](../../src/format/ggufrs.rs) | `Reference only` |
@@ -52,6 +53,7 @@
 
 | 用途 | 固定提交 | 构建 / 测试入口 |
 |---|---|---|
+| Confucius4-T3PO 同权重多步 logits | `5202104b59ada9005db079eea43882a2b7bf5802` | [数值对齐](../../tools/oracle/confucius4_t3po/README.md) |
 | 通用 scalar 位级回归（Q4_0、Q4_K_M 等基础回归） | `749f688fcaa4c472ec034b08cb8a907c45cfaa02` | [`tools/oracle/shared/build_llama_oracle.sh`](../../tools/oracle/shared/build_llama_oracle.sh)、[`tests/inference_parity.rs`](../../tests/inference_parity.rs)；亦供 MiniCPM5 `dump_tokens_oracle`、LFM2-MoE layer dump 使用 |
 | Qwen3.5 / Qwen3.8-27B | `b96806d96061049a5b574269b049bf6241d63d46` | [`tools/oracle/qwen35/build_qwen35_oracle.sh`](../../tools/oracle/qwen35/build_qwen35_oracle.sh)、[`tests/qwen35_reference.rs`](../../tests/qwen35_reference.rs) |
 | Qwen-Drive-1.0-4B VLM（qwen2vl/qwen3vl mtmd-debug） | `b96806d96061049a5b574269b049bf6241d63d46`（同 Qwen3.5） | [`tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh`](../../tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh)（复用 Qwen3.5 pin，patch 替换为 `qwen_drive_vlm_trace.patch`，target `mtmd-debug`）、[`tests/qwen_drive_vlm_reference.rs`](../../tests/qwen_drive_vlm_reference.rs) |
