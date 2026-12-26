@@ -9,7 +9,11 @@ use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
 mod device;
+#[cfg(feature = "vulkan")]
+pub(super) use device::s3;
 
+pub(super) const S3_DIM: usize = 1280;
+pub(super) const S3_BINS: usize = 128;
 const DIM: usize = 1024;
 const MELS: usize = 80;
 const BINS: usize = FFT_SIZE / 2 + 1;

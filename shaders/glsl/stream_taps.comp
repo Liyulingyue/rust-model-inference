@@ -13,6 +13,18 @@ void main() {
     if (c >= p.width) return;
     uint history = branch * (p.taps-1u) * p.width;
     uint base = p.src + branch * p.rows * p.width;
+    // The centered S3 filter adds the value and its depthwise convolution.
+    if (p.stride != 0u && p.left != 0u) {
+        float sum = 0.;
+        for (uint k=0u; k<p.taps; k++) {
+            int r = int(row+k)-int(p.taps/2u);
+            if (r>=0 && r<int(p.rows))
+                sum += x[p.left+c*p.taps+k]*x[base+uint(r)*p.width+c];
+        }
+        uint i = row*p.width+c;
+        x[p.dst+i] += x[base+i]+sum;
+        return;
+    }
     uint out_at = p.dst + ((branch * p.rows + row) * p.width + c) * p.taps;
     for (uint tap = 0u; tap < p.taps; tap++) {
         uint t = row + tap;

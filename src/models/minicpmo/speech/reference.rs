@@ -1,12 +1,10 @@
 //! Voice conditioning from a 16 kHz reference. The speaker vector, S3 codes
 //! and aligned 24 kHz mel all participate in building the flow prefix.
+use super::super::audio::{S3_BINS as BINS, S3_DIM as D};
 use super::*;
 use crate::models::dots::speaker::{kaldi_fbank, CamPlus};
 use crate::ops::audio::frontend::RealFft;
 use crate::ops::{dot_f32, gelu_erf_inplace, rope_neox_inplace, vec_add_into};
-
-const D: usize = 1280;
-const BINS: usize = 128;
 
 pub(super) fn validate(s: &dyn TensorSource) -> Result<()> {
     check_arch(s, "minicpmo_reference")?;
@@ -88,7 +86,38 @@ impl Encoder<'_> {
         let filters = self.param("s3.filters", &[201, 128])?;
         super::super::audio::whisper_features(pcm, &filters, pcm.len() / 160)
     }
+
+    // A single compressed block needs the ordinary projection bindings.
+    #[cfg(feature = "vulkan")]
+    fn float_s3(&self) -> bool {
+        let projections = [
+            "attn.query",
+            "attn.key",
+            "attn.value",
+            "attn.out",
+            "mlp.0",
+            "mlp.2",
+        ];
+        (0..6).all(|i| {
+            projections.iter().all(|name| {
+                self.source
+                    .tensor_info(&format!("s3.blocks.{i}.{name}.weight"))
+                    .is_some_and(|w| matches!(w.ggml_type, GGMLType::F16 | GGMLType::F32))
+            })
+        })
+    }
+
     fn s3_digits(&self, mel: &[f32], cancel: &dyn Fn() -> bool) -> Result<Vec<f32>> {
+        #[cfg(feature = "vulkan")]
+        if crate::compute::ComputePolicy::legacy() != crate::compute::ComputePolicy::Cpu
+            && self.float_s3()
+        {
+            if let Some(digits) = super::super::device::tower(|ctx| {
+                super::super::audio::s3(ctx, self.source, mel, cancel)
+            })? {
+                return Ok(digits);
+            }
+        }
         let y = self.convolution("s3.conv1", mel, BINS, 2, D, GGMLType::F32)?;
         let mut x = self.convolution("s3.conv2", &y, D, 2, D, GGMLType::F32)?;
         let rows = x.len() / D;

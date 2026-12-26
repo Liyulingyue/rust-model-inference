@@ -190,12 +190,13 @@ impl Device {
         Ok(m)
     }
 
-    pub fn whisper_filter(
+    pub fn audio_filter(
         &mut self,
         source: &dyn TensorSource,
         name: &str,
         width: usize,
         output: usize,
+        packed: bool,
     ) -> Result<(Matrix, usize)> {
         let m = self.load_matrix(
             source,
@@ -209,8 +210,8 @@ impl Device {
         let bias = source
             .tensor_info(&key)
             .ok_or_else(|| format!("Missing {key}"))?;
-        if !m.packed || (bias.dims != [output as u64] && bias.dims != [1, output as u64]) {
-            return Err(format!("Invalid F16 convolution: {name}"));
+        if m.packed != packed || (bias.dims != [output as u64] && bias.dims != [1, output as u64]) {
+            return Err(format!("Invalid audio convolution: {name}"));
         }
         Ok((m, self.load_param(source, &key, &bias.dims)?))
     }
