@@ -1494,6 +1494,17 @@ impl BPETokenizer {
             .map(|s| s.as_str())
             .unwrap_or("")
     }
+
+    /// Whether the id is a row the vocabulary was padded with
+    /// (`tokenizer.ggml.token_type` = UNUSED), not a token.
+    ///
+    /// A padded row is not something a model can be allowed to pick: it
+    /// decodes to nothing.  The dots.scribe grammar constraint hides them
+    /// the way XGrammar does, where an id the tokenizer does not know is an
+    /// empty string.
+    pub fn token_is_unused(&self, id: u32) -> bool {
+        self.token_types.get(id as usize) == Some(&TokenType::Unused)
+    }
 }
 
 pub struct StreamingDecoder<'a> {

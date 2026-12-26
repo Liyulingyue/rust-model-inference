@@ -6826,6 +6826,13 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
 带出；协议、转换器、CLI 与 HTTP 路线已落地，见
 `docs/develop/DOTS_SCRIBE.md`）
 
+**已还的：JSON 语法约束**（2026-12-27，下面第 1 条）。上游把答案的 schema 编译成
+XGrammar 语法再遮蔽 logits；引擎这一侧把它做成**字节级 DFA**（`grammar.rs`）：
+答案的每一个字节都过一遍自动机，一个状态一张词表掩码，掩码按状态缓存。上游钉的
+`xgrammar==0.1.33` 在 Windows 上有轮子，装进 `models/.venv` 就能当**对照**用——
+引擎的掩码与它的**逐位相同**（见下面的「怎么确认」）。dots.scribe 这一路默认
+开着，`--no-json-grammar` 关掉。
+
 **已还的：防复读**（2026-12-26，下面第 2 条）。上游的 `TextGuard` 逐条搬进
 `src/models/dots_scribe/guard.rs`，接在解码循环新增的一个**可选** logits 钩子上
 （`Qwen3Session::generate_with_asr_trace_and_processor`；其它调用方全传 `None`，
@@ -6837,6 +6844,17 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
 故意改错 19 处，测试必须报错——第一版漏了 4 处真漏洞（16 token 的长模式、只看
 最近 48 个 token 的窗口、第三个片段写到和第二个一样长就停、三个 token 的
 顺序），补完才收（19 处里 17 处被抓，剩下 2 处是改了也不变的等价变异）。
+
+**语法约束的对照**（2026-12-27）：上游的 `xgrammar==0.1.33` 装进 `models/.venv`
+（`tools/oracle/dots_scribe/requirements.txt`），拿它自己编出来的语法当标准：
+* **521 条整串**逐字节对（`grammar_cases.txt` 的 `S` 行：XGrammar 接受前几个
+  字节、整串是不是一个完整答案）；
+* **193 条合成用例**（`T`/`E` 行）：真实词表里没有的 token——半个多字节字符、
+  过长编码、含 NUL 的 token——问 XGrammar 允不允许；
+* **125 次游走、7 859 步**（`W` 行）：每一步 XGrammar 的掩码与引擎的**逐位相同**
+  （掩码的 SHA-256）；
+* 变异检查：把移植故意改错 19 处，18 处被抓（剩下 1 处在只有分词器的那条路径上，
+  由上面的游走回放抓住）。
 
 **实测**：正常录音开/关 guard 的答案逐字节相同、一次不触发；一段 40 遍
 「buffalo」的录音，关 guard 时贪心解码停不下来（3000 token 预算跑满，553 秒，
@@ -6887,7 +6905,13 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
    arena 随**容量**增长 ⇒ **输出预算在设备上是硬上限**（RTX 3060 Ti 上
    ≈ 17 600 token）——见 TODO-145。
 
-**关联**：`src/models/dots_scribe/`（协议层；`guard.rs` 是防复读）、
+上面第 1、2 条**已经还了**（2026-12-26/27，见上面的「已还的」两段）：防复读是
+`guard.rs`，JSON 语法约束是 `grammar.rs`（上游那份 schema 的字节级 DFA，接在
+同一个 logits 钩子上、排在防复读之后，与上游的 processor 顺序一致；它只管
+dots.scribe 这一族的 schema，不是通用的「按语法采样」原语）。两条都默认开着，
+各有一个 `--no-text-guard` / `--no-json-grammar` 可以关掉。
+
+**关联**：`src/models/dots_scribe/`（协议层；`guard.rs` 是防复读、`grammar.rs` 是语法约束）、
 `src/ops/generation_runtime.rs`（采样路径）、
 `src/app/asr/dots_scribe.rs`（CLI）、`src/app/server/mod.rs`（HTTP）、
 `tools/converter/dots_scribe/`（转换器）、

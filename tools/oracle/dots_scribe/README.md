@@ -91,6 +91,15 @@ of them now:
   which the Rust tests replay step by step -- see `validation.md`, "The
   anti-repetition guard".  The comparison below was recorded with *both*
   sides running without it; on that recording the guard does not fire.
+* **The JSON grammar.** The upstream's XGrammar grammar masks the logits
+  with the answer's schema.  It is **ported** as a byte-level DFA
+  (`src/models/dots_scribe/grammar.rs`, on by default; `--no-json-grammar`
+  turns it off).  The upstream pins `xgrammar==0.1.33`, which has a Windows
+  wheel: install it into `models/.venv` (`requirements.txt` here) and
+  `grammar_cases.py` asks *it* what it accepts -- whole strings, the bytes
+  no real vocabulary holds, and the mask at every step of 125 random walks.
+  The Rust tests replay the answers; see `validation.md`, "The JSON grammar
+  constraint".
 
 That is why the comparison is a **text** comparison and not a token
 comparison: two greedy decoders that differ only in the prompt's
@@ -111,4 +120,7 @@ agreement with the upstream *on the same recording*.
 | `system_prompt.txt`, `user_prompt.txt` | the upstream's prompts, verbatim |
 | `guard_cases.py` | draws 400 random answers and runs the upstream's `TextGuard` on them |
 | `guard_cases.txt` | what it answered, step by step -- the Rust port's test fixture |
+| `grammar_cases.py` | asks the upstream's own XGrammar what its schema accepts, and writes the answers down |
+| `grammar_cases.txt` | the same answers -- the Rust port's test fixture |
+| `requirements.txt` | the oracle's Python packages (`xgrammar` is the upstream's own) |
 | `validation.md` | what was measured, and what was not |

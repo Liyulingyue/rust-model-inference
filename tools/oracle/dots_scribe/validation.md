@@ -161,6 +161,52 @@ that repeats in Chinese, and the stuttering recording without the guard
 on the device (9 minutes on the host; the point is the runaway, not where
 it runs).
 
+## The JSON grammar constraint
+
+The upstream compiles the answer's schema into an XGrammar grammar and masks
+the logits with it (`mini_decoding.py`).  The engine's side is a **byte-level
+DFA** over the same schema (`src/models/dots_scribe/grammar.rs`), on by
+default; `--no-json-grammar` turns it off.
+
+The upstream pins `xgrammar==0.1.33`, which has a Windows wheel, so it can be
+installed into `models/.venv` (`tools/oracle/dots_scribe/requirements.txt`) and
+used as the **oracle**: the expectations below are XGrammar's own answers, not
+a second implementation.
+
+| what | how | result |
+| --- | --- | --- |
+| the schema's semantics | `tools/oracle/dots_scribe/grammar_cases.py` asks XGrammar, with the upstream's schema and the dots.scribe tokenizer, what it accepts: 521 whole strings (the hand-written ones plus mutants), each split at the byte where it leaves the language | the engine's `alive_prefix` and `accepts` agree **byte for byte** on all 521 (362 of them leave the language) |
+| the bytes no real vocabulary holds | 193 **synthetic** tokens: half a character, an overlong encoding, a NUL inside a token, every byte after a backslash | XGrammar's answer for each is in the fixture (`T`/`E` lines) and the engine's DFA agrees on all 193 |
+| the mask, step by step | 125 random walks through the grammar, 7 859 steps; at each step the fixture holds the number of allowed tokens and the SHA-256 of the packed bitmask | the engine's mask is **bit-identical** to XGrammar's at every step of every walk |
+| can the tests fail? | a **mutation check**: 19 deliberate breakages of the port (the count's number rule, the number's leading zero, the speaker's pattern, the key order, the control bytes, the quote, the backslash, the lead and continuation byte ranges, the escape set, the hex digits, the NUL cut, the empty token, the stop tokens, the padded rows) | 18 caught by the unit tests; the 19th (the tokenizer's padded rows) is caught by the walk replay above |
+| the cost | the mask is built once per state: 1.6 ms for a state over the whole vocabulary, 0.015 ms for a cached one; the automaton and every token's bytes: 39 ms, once per transcription | the same recording takes **41 s with the grammar and 41 s without** |
+| the answers | the three recordings, the 60 s meeting, the noise and the silence | **byte-identical** with and without the grammar, and the grammar never fired once (the model's answers were already valid JSON) |
+
+The semantics, as measured:
+
+* one compact object, its keys in the schema's order, no other keys, no
+  whitespace anywhere;
+* `speaker_count` is `0` or `-?[1-9][0-9]*` -- `-0` and a leading zero are
+  refused;
+* `start_s` and `end_s` are JSON numbers (`-0`, `0.5`, `1e5`, `1E+05` are
+  allowed; `00`, `+1`, `1.`, `.5` are not);
+* `speaker` is `speaker_` plus one or two digits, no leading zero
+  (`speaker_0` and `speaker_55` are allowed, `speaker_00` and `speaker_100`
+  are not);
+* `text` is a JSON string, **by bytes**: ASCII from a space to DEL (except
+  `"` and `\`), a character in the UTF-8 *shape* (a lead byte `C0`..`F7` and
+  one to three continuation bytes `80`..`BF` -- XGrammar does not refuse an
+  overlong encoding or a surrogate), or an escape (`" \ / b f n r t`, and `u`
+  with four hex digits).  `F8`..`FF` are refused;
+* a token whose text holds a NUL is **cut there**, the way XGrammar cuts it;
+* the two stop tokens are allowed once the answer is complete -- and then they
+  are the only tokens that are.
+
+**Not measured**: a recording whose answer the grammar would have to change --
+on every recording here the model's greedy pick was already valid JSON, so the
+mask never fired.  Whether the grammar helps on an input where the model
+*would* leave the schema is not measured.
+
 ## The coverage matrix
 
 | format | CPU | Auto | Vulkan | CLI | HTTP | JEV |

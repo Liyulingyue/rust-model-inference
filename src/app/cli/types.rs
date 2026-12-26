@@ -49,6 +49,9 @@ pub struct CliOptions {
     /// dots.scribe only: turns the upstream's anti-repetition guard off,
     /// so the greedy decode runs bare (`--no-text-guard`).
     pub no_text_guard: bool,
+    /// dots.scribe only: turns the upstream's JSON grammar off, so the
+    /// answer is not held to its schema (`--no-json-grammar`).
+    pub no_json_grammar: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
