@@ -1856,6 +1856,7 @@ impl ArenaLayout {
             n_deepstack_layers,
             false,
             false,
+            false,
         )
     }
 
@@ -1873,6 +1874,7 @@ impl ArenaLayout {
         n_deepstack_layers: usize,
         online_attention: bool,
         external_kv: bool,
+        kv_is_f16: bool,
     ) -> Result<Self, VulkanError> {
         if [
             n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, n_layer, capacity, rows,
@@ -1900,6 +1902,13 @@ impl ArenaLayout {
                 product("KV delta", &[n_layer, rows, kv_len])?,
             )
         };
+        // The KV cache's own format decides how many bytes it takes.  An
+        // F16 cache holds two values per word, so it needs half the bytes
+        // an F32 one does -- and the arena is what limits how many tokens
+        // the device can hold (TODO-145).  The recorders address the cache
+        // by element count and pick the f16 or the f32 word helper from the
+        // same flag, so their bounds checks agree with this layout.
+        let kv_bytes = if kv_is_f16 { 2 } else { 4 };
         let mut cursor = 0usize;
 
         let x = f32_region(&mut cursor, product("x rows", &[rows, n_embd])?)?;
@@ -1928,10 +1937,10 @@ impl ArenaLayout {
             product("q8k_scales rows", &[rows, q8_len.div_ceil(256)])?,
         )?;
         let scores = f32_region(&mut cursor, score_len)?;
-        let kv_k = f32_region(&mut cursor, kv_cache_len)?;
-        let kv_v = f32_region(&mut cursor, kv_cache_len)?;
-        let kv_delta_k = f32_region(&mut cursor, kv_delta_len)?;
-        let kv_delta_v = f32_region(&mut cursor, kv_delta_len)?;
+        let kv_k = region_bytes(&mut cursor, kv_cache_len, kv_bytes)?;
+        let kv_v = region_bytes(&mut cursor, kv_cache_len, kv_bytes)?;
+        let kv_delta_k = region_bytes(&mut cursor, kv_delta_len, kv_bytes)?;
+        let kv_delta_v = region_bytes(&mut cursor, kv_delta_len, kv_bytes)?;
         let rope = f32_region(&mut cursor, product("RoPE rows", &[rows, head_dim])?)?;
         let deepstack = f32_region(
             &mut cursor,
@@ -2009,6 +2018,22 @@ fn product(label: &str, values: &[usize]) -> Result<usize, VulkanError> {
 
 pub(crate) fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaRegion, VulkanError> {
     let size = elements.checked_mul(4).ok_or_else(|| {
+        VulkanError::UnsupportedShape("Vulkan arena byte size overflows usize".into())
+    })?;
+    region(cursor, size)
+}
+
+/// A region of `elements` values of `bytes` each.
+///
+/// The KV cache is the one region whose element width is not four bytes:
+/// an F16 cache holds two values per word, and the arena is what limits
+/// how many tokens the device can hold (TODO-145).
+pub(crate) fn region_bytes(
+    cursor: &mut usize,
+    elements: usize,
+    bytes: usize,
+) -> Result<ArenaRegion, VulkanError> {
+    let size = elements.checked_mul(bytes).ok_or_else(|| {
         VulkanError::UnsupportedShape("Vulkan arena byte size overflows usize".into())
     })?;
     region(cursor, size)
@@ -6812,6 +6837,43 @@ impl<'a> Qwen3Ops<'a> {
         })
     }
 
+    /// Read `count` F16 values out of the arena, widened to f32.
+    ///
+    /// The F16 KV cache is packed two values per word, so it is read as
+    /// bytes and widened here (TODO-145).
+    pub(crate) fn read_f16(
+        &self,
+        region: ArenaRegion,
+        count: usize,
+    ) -> Result<Vec<f32>, VulkanError> {
+        let bytes = count
+            .checked_mul(2)
+            .ok_or_else(|| VulkanError::UnsupportedShape("host read size overflow".into()))?;
+        self.byte_word(region, bytes, "host read")?;
+        if self.staging.is_some() {
+            return Err(VulkanError::UnsupportedShape(
+                "device arena cannot expose mapped bytes".into(),
+            ));
+        }
+        // The dispatch that produced these values may have finished only
+        // microseconds ago, so make the device writes visible to the host
+        // before reading them out of the mapping.
+        unsafe {
+            self.context
+                .invalidate_mapped(self.arena, region.offset as u64, bytes as u64)?;
+        }
+        self.context
+            .counters
+            .host_read_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        let raw =
+            unsafe { std::slice::from_raw_parts(self.arena.mapped.add(region.offset), bytes) };
+        Ok(raw
+            .chunks_exact(2)
+            .map(|pair| crate::ops::f16_to_f32(u16::from_le_bytes([pair[0], pair[1]])))
+            .collect())
+    }
+
     /// Read a region of the arena back into `output`.
     ///
     /// This begins its own command buffer, so it must not be called while the
@@ -8898,6 +8960,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             1,
+            false,
             AttentionMode::PreparedF16,
         )
     }
@@ -8979,6 +9042,7 @@ impl<'a> Qwen3Ops<'a> {
             cache_v,
             scores,
             output,
+            false,
             layer,
             layer_count,
             base,
@@ -9411,6 +9475,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_heads: usize,
         head_dim: usize,
         rows: usize,
+        kv_is_f16: bool,
         mode: AttentionMode,
     ) -> Result<(), VulkanError> {
         if matches!(mode, AttentionMode::F32Kv) {
@@ -9461,7 +9526,11 @@ impl<'a> Qwen3Ops<'a> {
             .ok_or(VulkanError::OutOfMemory)?;
         let push = [
             self.f32_rows_word(q, rows, q_count, q_count, "attention query")?,
-            self.f32_rows_word(cache_k, 1, cache_count, cache_count, "attention K cache")?,
+            if kv_is_f16 {
+                self.f16_rows_word(cache_k, 1, cache_count, cache_count, "attention K cache")?
+            } else {
+                self.f32_rows_word(cache_k, 1, cache_count, cache_count, "attention K cache")?
+            },
             self.f32_rows_word(scores, rows, score_count, score_count, "attention scores")?,
             as_u32(layer, "attention layer")?,
             as_u32(sequence_length, "attention sequence length")?,
@@ -9475,6 +9544,7 @@ impl<'a> Qwen3Ops<'a> {
             // 0 keeps the decoder's causal limit; the DiT path passes 1.
             0,
             mode.reduction(head_dim),
+            u32::from(kv_is_f16),
         ];
         let [x, y, z] = row_dispatch(score_count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
@@ -10548,6 +10618,7 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_attention_rows(
         &self,
         commands: &TokenCommands<'_>,
@@ -10556,6 +10627,7 @@ impl<'a> Qwen3Ops<'a> {
         cache_v: ArenaRegion,
         scores: ArenaRegion,
         output: ArenaRegion,
+        kv_is_f16: bool,
         layer: usize,
         layer_count: usize,
         base_position: usize,
@@ -10573,7 +10645,11 @@ impl<'a> Qwen3Ops<'a> {
             &[layer_count, capacity, kv_heads, head_dim],
         )?;
         self.f32_rows_word(output, rows, output_count, output_count, "attention output")?;
-        self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?;
+        if kv_is_f16 {
+            self.f16_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?;
+        } else {
+            self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?;
+        }
         row_dispatch(q_heads, rows, &self.context.limits)?;
         row_dispatch(output_count.div_ceil(64), rows, &self.context.limits)?;
         self.record_attention_scores_rows(
@@ -10589,6 +10665,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            kv_is_f16,
             mode,
         )?;
         match mode {
@@ -10620,7 +10697,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
-            false,
+            kv_is_f16,
             mode,
             false,
         )
@@ -16026,6 +16103,7 @@ fn check_attention_scores_f32_one_order(
         1,
         HEAD_DIM,
         1,
+        false,
         AttentionMode::F32Kv,
     )
     .map_err(|error| error.to_string())?;
@@ -19510,6 +19588,7 @@ mod tests {
                 layout.kv_v,
                 layout.scores,
                 output,
+                false,
                 1,
                 2,
                 2,
@@ -19537,6 +19616,7 @@ mod tests {
                     layout.kv_v,
                     layout.scores,
                     layout.attn,
+                    false,
                     1,
                     2,
                     2,

@@ -280,6 +280,13 @@ fn record_dense_layer(
                             Qwen3Ops::record_kv_write_rows
                         }
                     };
+                    // The F16 KV path stores the cache packed two values per
+                    // word, so the arena holds half as many bytes for it
+                    // (TODO-145).  The values are the same ones the F32
+                    // path would hold, rounded to F16 -- and the attention
+                    // rounds its F32 reads to F16 as well, so the two paths
+                    // compute the same numbers.
+                    let kv_is_f16 = matches!(config.attention_mode, AttentionMode::PreparedF16);
                     write(
                         ops,
                         commands,
@@ -296,7 +303,7 @@ fn record_dense_layer(
                         kv_count,
                         rows,
                         kv_count,
-                        false,
+                        kv_is_f16,
                     )?;
                 }
                 DenseOp::Attention if online_f32_attention => {
@@ -337,6 +344,10 @@ fn record_dense_layer(
                     )?;
                 }
                 DenseOp::Attention => {
+                    // The F16 KV path stores the cache packed two values per
+                    // word, so the arena holds half as many bytes for it
+                    // (TODO-145).
+                    let kv_is_f16 = matches!(config.attention_mode, AttentionMode::PreparedF16);
                     ops.record_attention_rows(
                         &commands,
                         layout.q,
@@ -344,6 +355,7 @@ fn record_dense_layer(
                         layout.kv_v,
                         layout.scores,
                         layout.attn,
+                        kv_is_f16,
                         layer_index,
                         config.n_layer,
                         base_position,
@@ -1247,6 +1259,7 @@ impl DenseVulkanSession {
                 config.n_deepstack_layers,
                 f32_resident,
                 external_kv,
+                matches!(config.attention_mode, AttentionMode::PreparedF16),
             )
         };
         let mut layout = build_layout(false)?;
@@ -1493,6 +1506,9 @@ impl DenseVulkanSession {
         // shortcut: growing beyond the initial chunk capacity reuploads weights;
         // retain uploads separately if resizing becomes frequent.
         let mut replacement = Self::new(self.config, weights, self.capacity, rows, self.context)?;
+        // The cache is copied word for word, so it is the same copy whether
+        // the cache holds F32 values or packed F16 ones: `count` is a number
+        // of words here, and the replacement stores the same format.
         let count = self.layout.kv_k.size / 4;
         replacement.ops.write_f32(
             replacement.layout.kv_k,
@@ -1910,10 +1926,19 @@ impl DenseVulkanSession {
         }
         let invalid_kv = if !self.f32_resident {
             let delta_count = config.n_layer * rows * kv_count;
-            self.k_delta[..delta_count]
-                .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_k, delta_count)?);
-            self.v_delta[..delta_count]
-                .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_v, delta_count)?);
+            // The F16 KV path packs the deltas two values per word, so they
+            // come back as F16 and are widened here (TODO-145).
+            if matches!(config.attention_mode, AttentionMode::PreparedF16) {
+                self.k_delta[..delta_count]
+                    .copy_from_slice(&self.ops.read_f16(self.layout.kv_delta_k, delta_count)?);
+                self.v_delta[..delta_count]
+                    .copy_from_slice(&self.ops.read_f16(self.layout.kv_delta_v, delta_count)?);
+            } else {
+                self.k_delta[..delta_count]
+                    .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_k, delta_count)?);
+                self.v_delta[..delta_count]
+                    .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_v, delta_count)?);
+            }
             self.k_delta[..delta_count]
                 .iter()
                 .chain(&self.v_delta[..delta_count])

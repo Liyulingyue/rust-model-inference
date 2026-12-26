@@ -2122,6 +2122,23 @@ fn edgeinstant_voice_cli_routes_and_conflicts() {
 }
 
 #[test]
+fn the_text_guard_flag_parses_and_is_off_unless_given() {
+    let without =
+        parse_cli_options(&args(&["rmi", "--model", "m.gguf", "--audio", "a.wav"])).unwrap();
+    assert!(!without.no_text_guard);
+    let with = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "m.gguf",
+        "--audio",
+        "a.wav",
+        "--no-text-guard",
+    ]))
+    .unwrap();
+    assert!(with.no_text_guard);
+}
+
+#[test]
 fn wall_brain_keeps_repeated_camera_views_in_order() {
     let args = ["rmi", "--image", "start.png", "--image", "current.png"].map(String::from);
     let opts = parse_cli_options(&args).unwrap();

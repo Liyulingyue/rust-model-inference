@@ -49,7 +49,8 @@ table are float32.
 | the Chinese prompts | `src/models/dots_scribe/prompt.rs` | byte for byte from the upstream's `prompts/*.txt` at `14662d7b` |
 | the TM2S markers | `src/models/dots_scribe/prompt.rs::audio_span` | the upstream's own arithmetic, recomputed in Python for `frames = 1..200000`: **0 differences**; the slot counts and the marker offsets are pinned in the unit tests |
 | the answer's schema | `src/models/dots_scribe/schema.rs` | the upstream's `parse_scribe_json` rule for rule; the repair cases and the rounding are pinned in the unit tests |
-| the engine's own tests | `cargo test --profile release-fast --lib dots_scribe` | 11/11 |
+| the anti-repetition guard | `src/models/dots_scribe/guard.rs` | the upstream's `TextGuard`, rule for rule -- the section "The anti-repetition guard" below |
+| the engine's own tests | `cargo test --profile release-fast --lib dots_scribe` | 26/26 (13 of them the guard's, below) |
 
 ## The end-to-end comparison
 
@@ -68,7 +69,7 @@ the first clip runs 0.00-3.11 s, the second 3.51-7.17 s.
 | --- | --- |
 | the **prompt's token ids** | **675 vs 675, byte identical** (`RMI_DOTS_SCRIBE_PROMPT_DUMP` on both sides) -- the prompts, the TM2S markers and the tokenization are the same |
 | the **audio slots** | 94 on both sides (`slots = 13 * 7 + (17 + 7) // 8`) |
-| the **audio embeddings** | 94 x 2048 on both sides; the mean per-row cosine is **0.998** and the best alignment is at shift 0 (no time shift) |
+| the **audio embeddings** | 94 x 2048 on both sides; the mean per-row cosine is **1.0** (the smallest is 0.9999993) and the best alignment is at shift 0 (no time shift); the relative L2 is **2.7e-4** |
 | the **words** | the reference's first five segments' texts, joined, are **exactly** the engine's two segments' texts, joined: *"Good morning. This is the first speaker in the meeting."* + *"Yes, I can hear you clearly. Let us begin the discussion."* |
 
 ### What does not agree
@@ -79,6 +80,24 @@ the first clip runs 0.00-3.11 s, the second 3.51-7.17 s.
 | the timestamps | 0.05-1.77 / 2.49-3.77 / 4.49-5.77 / 6.05-7.65 / 8.65-9.65 -- they drift past the end of the recording (7.17 s) | 0.00-3.12 and 3.52-7.14 -- **exactly** the two clips |
 | the speaker labels | `speaker_1`, `speaker_2` | `speaker_0`, `speaker_1` |
 | `strict_json_ok` | false (the answer was truncated) | true |
+
+### The audio tower against the upstream
+
+The reference can dump the upstream's own audio embeddings
+(`RMI_DOTS_SCRIBE_AUDIO_DUMP`), and the engine can dump its own
+(`RMI_DOTS_SCRIBE_AUDIO_DUMP` in the dots.scribe runtime).  Point by point
+on the same recording:
+
+| | before | after |
+| --- | --- | --- |
+| the relative L2 of the embeddings | 6.6e-2 | **2.7e-4** |
+| the largest absolute difference | 2.5e-2 | **1.0e-4** |
+| the mean per-row cosine | 0.998 | **1.0** |
+
+The "after" column is the audio tower keeping only the **valid**
+post-convolution positions -- the upstream drops the padded ones from the
+sequence before the Transformer runs -- and the front end padding the tail
+with silence instead of reflecting it (TODO-144).
 
 ### Why the reference degenerates
 
@@ -111,6 +130,54 @@ segmentation and the timestamps do not ✗, and the reason is a limitation of
 the reference harness (and of the upstream's own transformers path, which
 needs its guards), not a defect of the engine -- the engine's timestamps
 land exactly on the two clips.
+
+## The anti-repetition guard
+
+The upstream's `TextGuard` (`dots_scribe/mini_decoding.py`) is ported
+(`src/models/dots_scribe/guard.rs`) and runs by default on this route;
+`--no-text-guard` turns it off.  It is a logits processor on the greedy
+decode: inside a `text` value it damps the next token of a repeating
+suffix, and it damps the continuation of a third identical segment.  What
+was checked, and against what:
+
+| what | how | result |
+| --- | --- | --- |
+| `loop_penalties`, rule for rule | 13 input lists; the expected maps are the upstream's own function's | equal, 13/13 |
+| the state machine (`text_start`, `starts`, `escaped`, the penalties) | the upstream's state after each of 22 tokens of one answer, pinned | equal at every step |
+| the rules' boundaries, by hand | 12 / 23 / 24 / 40 copies of one token; an alternating value; a third identical segment 9, 10 and 11 tokens in, and one that has grown as long as the second; patterns of 15, 16 and 17 tokens; 0-40 tokens before the pattern | the upstream's number in every case |
+| **400 random answers** | `tools/oracle/dots_scribe/guard_cases.py` draws them with a fixed seed from a 13-token vocabulary and a loose JSON shape and runs the **upstream's own** `TextGuard` at every step; the file is `guard_cases.txt` -- 35 629 tokens, 7 693 penalties (5 114 repeating patterns, of which 262 need the 14-16-token ones; 648 stuck tokens; 1 931 third segments) | the port's penalties equal the upstream's after **every** token of **every** case |
+| can the tests fail? | a **mutation check**: 19 deliberate breakages of the port (thresholds, penalties, window sizes, escaping, the segment rule's bounds, the first-step skip), each run against the tests | 17 caught; the 2 survivors are equivalent mutants -- a change with no observable behaviour |
+
+Then with the model (CPU, BF16, `--threads 8`, one binary, the guard on
+and off):
+
+| recording | guard off | guard on |
+| --- | --- | --- |
+| `speaker_a.wav`, `speaker_b.wav`, `meeting.wav` | the answers above | **byte identical**, 0 firings |
+| a 60 s meeting (the two clips ten times over) -- 10 segments, 2 speakers | a valid answer | **byte identical**, 0 firings |
+| 30 s of silence, 10 s and 30 s of white noise, a 30 s chirp, 40 s of a synthesized melody | one segment, "嗯。" | **byte identical**, 0 firings |
+| **40 x "buffalo"** (PiVo TTS, 19.96 s), `--max-tokens 3000` | **the decode does not stop**: the budget runs out after **553.5 s** and the answer never closes -- `{"speaker_count":0,"segments":[]}`, `strict_json_ok = false` | **47.5 s**, one well-formed answer (one segment, 0.00-19.93 s, `strict_json_ok = true`); 16 firings, 6 of which changed the greedy pick |
+
+The same binary on the device (`--compute vulkan`, RTX 3060 Ti,
+`--max-tokens 3000`): `meeting.wav` and the stuttering recording give
+**byte-identical** answers and byte-identical guard logs (0 and 16
+firings) -- the guard acts on the logits the sampler sees, and the
+device's logits are the host's.
+
+The stuttering row is the guard's purpose and its price at once.  The recording
+really says "buffalo" forty times; the answer keeps 25 of them, because
+where the pattern repeats the guard damps the next repetition and the
+decoder moves on.  That is the upstream's trade-off, made the same way.
+
+`RMI_DOTS_SCRIBE_GUARD_LOG=<file>` writes one line per firing: the step,
+the greedy pick without the guard, the pick with it, the token damped, the
+penalty, the token's text.
+
+**Not measured**: a recording that makes the engine loop the *segment* way
+(none of the inputs above did -- only the text-value rule fired), speech
+that repeats in Chinese, and the stuttering recording without the guard
+on the device (9 minutes on the host; the point is the runaway, not where
+it runs).
 
 ## The coverage matrix
 
@@ -214,34 +281,48 @@ transcripts are byte identical on the CPU and on the device alike.
 ### The text tower
 
 The device's resident decoder keeps the **whole KV cache in one arena**, so
-the arena grows with the *capacity* -- the prompt plus the output budget:
+the arena grows with the *capacity* -- the prompt plus the output budget,
+and the arena has to stay within the card's `maxStorageBufferRange`
+(4 294 967 295 B on this one).
 
-| quantity | value |
-| --- | --- |
-| the arena's cost per token | **≈ 233 KB** (the F32 KV cache: 28 layers x 1024 elements x 4 B x 2 = 229 376 B, plus the attention scores) |
-| the arena's fixed part | ≈ 22 MB |
-| the capacity that fits | **≈ 18 300 tokens** |
-| the output budget that fits | **≈ 17 600 tokens** (the prompt is 675) |
+**The arena's KV cache is allocated in the KV's own format** (since
+2026-12-26, TODO-145).  The CLI's default KV format is F16, and before that
+change the arena stored it as F32 regardless -- twice the bytes for nothing,
+since the attention rounded the values back to F16 on read.
 
-Measured on this card (`--compute vulkan`, the same recording):
+| `--kv-cache` | the arena's cost per token | the output budget that fits |
+| --- | --- | --- |
+| `f16` (the default) | **≈ 118 KB** (28 layers x 1024 elements x 2 B x 2, plus the attention scores) | **≈ 35 000 tokens** (the prompt is 675) |
+| `f32` | ≈ 233 KB (28 layers x 1024 elements x 4 B x 2) | ≈ 17 600 tokens |
+
+Measured on this card (`--compute vulkan`, the default KV format, the same
+recording):
 
 | `--max-tokens` | the device |
 | --- | --- |
-| 2 048, 4 096, 8 192, 16 384, 17 600 | ✓ the answer is byte identical to the host's |
-| 17 800 | ✗ `Vulkan arena exceeds max_storage_buffer_range` -- the arena is 4 336 422 400 B, the limit 4 294 967 295 B |
-| 19 000 | ✗ the same -- the arena is 4 616 588 800 B |
-| 22 000 (the default) | ✗ the same |
+| 17 800 | ✓ (before the change: ✗, the arena was 4 336 422 400 B) |
+| **22 000 (the default)** | **✓ -- the answer is byte identical to the host's** (before: ✗, 4 616 588 800 B at 19 000) |
+| 30 000, 33 000, 35 000 | ✓ |
+| 35 500 | ✗ `Vulkan arena exceeds max_storage_buffer_range` |
 
-So `--compute vulkan` needs `--max-tokens` at or below ≈ 17 600 on this
-card, and `--compute auto` with the default budget falls back to the host
-and answers the same thing.  The route's error names the token count and
-the knob (`--max-tokens`) instead of passing the shared layer's byte
-message on unchanged (`src/models/dots_scribe/runtime.rs::explain_decode_error`).
+So the default budget fits on this card now, and `--compute vulkan` needs no
+`--max-tokens` for it.  Past the limit the route's error names the token
+count and the knob (`--max-tokens`) instead of passing the shared layer's
+byte message on unchanged
+(`src/models/dots_scribe/runtime.rs::explain_decode_error`), and
+`--compute auto` falls back to the host and answers the same thing.
 
-The **audio tower is host-only**: the family has no device path for it, and
-the CLI says so (`compute requested=Vulkan backend=partial mode=audio`).
-The text tower's device session is the shared `qwen3vl` one, and it is the
-**same** one the 0.6B member of the family uses.
+The F16 path computes the same numbers as before the change: the cache holds
+the host's F16 values, and the attention used to round an F32 cache to F16
+on read -- rounding an F16 value to F16 is the identity.  Three recordings
+on each package (the 0.6B Q8_0 one and this BF16 one) answer byte
+identically on the device and on the host, and this checkpoint's device
+answer is byte identical to the one the F32 arena gave.
+
+The **audio tower**'s Transformer and projector run on the device too (the
+section above); its convolution stack stays on the host.  The text tower's
+device session is the shared `qwen3vl` one, and it is the **same** one the
+0.6B member of the family uses.
 
 ## What was **not** measured
 
@@ -250,15 +331,17 @@ The text tower's device session is the shared `qwen3vl` one, and it is the
 * **Q8_0 and Q4_K_M** -- the converter can write Q8_0 (`--quant q8_0`), but
   no quality run was made.
 * **Long recordings** -- the recording is 7.17 s.  The upstream's context
-  is 81 920 tokens and its output budget 22 000; the engine's CLI needs
-  an explicit `--max-tokens` for a long meeting.
+  is 81 920 tokens and its output budget 22 000; a longer meeting needs a
+  bigger `--max-tokens`, and on the device that is capped at ≈ 35 000 tokens
+  on this card.
 * **Chinese** -- the recording is English (the PiVo voices).  The prompts
   are Chinese, and the upstream's own card quotes Chinese and English
   meetings; the engine's prompt handling is byte-identical either way, but
   a Chinese recording was not run.
-* **The device's own audio tower** -- the audio tower has no device path at
-  all, so it was not measured on the card (the whole tower runs on the host
-  in every run above).
+* **A device without `shaderFloat64`** -- this card has it.  Without it the
+  audio tower's exact shaders are not built: the float weights fall back to
+  the fast ones and the Q8_0 tower stays on the host.  That branch was not
+  run on hardware.
 * **A card with a bigger `maxStorageBufferRange`** -- the measurements
   above are this card's; the budget that fits is a property of the card,
   not of the model.

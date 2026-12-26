@@ -68,7 +68,7 @@ float16，误差 1.2e-4；这里的值是上游自己加到激活上的那些）
 对照实验：仓库里 0.6B 的 mmproj 那张表与公式的最大偏差是 **1.22e-4**
 （float16 的舍入），公式本身是对的。
 
-### 1.3 「音频槽」数：引擎比上游多算几个
+### 1.3 「音频槽」数：塔现在与上游**一样**了
 
 上游的音频槽数是
 
@@ -78,13 +78,15 @@ slots = 13 * seconds + (tail + 7) // 8
 ```
 
 即**最后那一块只算它自己的有效位置**（`_post_cnn_length`：三次 stride-2
-向上取整）。仓库的音频塔则是**每一块都算满 13 个位置**——最后那块多出来
-的位置上游用 mask 掉了。
+向上取整）。仓库的音频塔**原来**是每一块都算满 13 个位置——最后那块多出来的
+位置上游用 mask 掉了（上游是把它们从序列里**整个丢掉**，不是加 mask）。
 
-两者的**前** `slots` 个位置是**逐位相同**的（同样的补零输入、同样的卷积），
-所以 dots.scribe 这一层把多出来的行**从末尾截掉**即可
-（`AudioEmbeddings::truncated`）。这一步只作用在 dots.scribe 的路线上，
-0.6B 的 ASR 路线**没有动**。
+**2026-12-26 起，塔与上游一样了**（TODO-144）：塔在进 Transformer 之前按
+上游的 `_post_cnn_length` 把每块的有效位置**挑出来**，所以位置数就是上游的
+那个数（7.17 s 的录音：94 个，不是 104 个）。dots.scribe 这一层的
+`AudioEmbeddings::truncated` 于是变成了一次**空操作**（它保留着，因为它是
+一道断言：槽数与嵌入数对不上就报错）。0.6B 的 ASR 路线**同样**受益——它的
+提示词里的音频 token 数是按嵌入数建的，所以那一处也对上了上游。
 
 ---
 
@@ -134,17 +136,19 @@ slots = 13 * seconds + (tail + 7) // 8
 
 ## 4. 已知缺口
 
-上游在**解码**上还有两件引擎做不到的事：
+上游在**解码**上有两件引擎原先做不到的事，现在补上了一件：
 
 1. **XGrammar 的 JSON 约束**（`mini_decoding.py`）：上游把 schema 编译成
    XGrammar 语法并用它遮蔽 logits。仓库里没有 XGrammar，也没有
-   「语法约束采样」这个东西。
+   「语法约束采样」这个东西——**仍缺**（`docs/develop/TODO.md` 的
+   TODO-142 第 1 条）。
 2. **防复读**（同一文件里的 `TextGuard`）：一个 logits processor，压低
-   `text` 值里重复后缀的下一次出现概率。
+   `text` 值里重复后缀的下一次出现概率，以及「第三个一模一样的片段」
+   的下一个 token——**已移植**，这一路默认开着（§4.3）。
 
-这两条**两侧都关着**跑对拍（参考脚本里也是），所以对拍比的是模型的
-行为，而不是两个解码器的差别。引擎这两条缺口的实际影响：答案**可能**不是
-合法 JSON（`strict_json_ok` 会是 `false`），也可能复读。
+XGrammar 那一条**两侧都关着**跑对拍（参考脚本里也是），所以对拍比的是模型的
+行为，而不是两个解码器的差别。引擎这一条缺口的实际影响：答案**可能**不是
+合法 JSON（`strict_json_ok` 会是 `false`）。
 
 ### 4.1 对拍时上游那条路径本身是**坏的**——原因查到了
 
@@ -161,12 +165,61 @@ slots = 13 * seconds + (tail + 7) // 8
 引擎那一侧的时间戳是**准的**（0.00-3.12 与 3.52-7.14，正好是那两个 TTS
 片段）。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
-### 4.2 设备路径的一个限制：arena 装不下长输出预算
+### 4.2 设备路径的一个限制：arena 装不下很长的输出预算
 
 设备的常驻解码器把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
 输出预算）增长，而 arena 必须 ≤ 卡的 `maxStorageBufferRange` ⇒ **输出预算
-在设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token，见 §5.1）。这一条记在
-`docs/develop/TODO.md`（TODO-145）。
+在设备上是硬上限**。
+
+2026-12-26 之前这个上限是 ≈ 17 600 token（RTX 3060 Ti），**默认预算 22 000
+装不下**——根因是 arena 里的 KV 缓存不管会话的格式一律按 F32 分配，而 CLI 的
+默认格式本来就是 F16（那 2 倍的字节什么都没买到）。按 KV 自己的格式分配
+之后，上限是 **≈ 35 000 token**，默认预算装得下（见 §5.1）。`--kv-cache f32`
+那一档的上限没变（≈ 17 600）。这一条记在 `docs/develop/TODO.md`（TODO-145）。
+
+### 4.3 防复读：上游的 `TextGuard`，已移植（默认开着）
+
+上游的 `TextGuard`（`dots_scribe/mini_decoding.py`）是贪心解码**每一步**都跑
+的 logits processor。它只看解码器**已经选出的** token（提示词不算答案），认出
+答案在 JSON 里的位置，然后把「会让复读继续下去」的那个 token 的 logit **减**
+25 或 50——是减，不是遮蔽，领先得足够多的 token 照样赢。两条规则：
+
+* **`text` 值卡住了**（`loop_penalties`）。值从 `"text":"` 之后那个 token 算起，
+  到第一个没被转义的 `"` 为止；只看这个值**最近 48 个** token。
+  * 最近 32 个 token 里出现 ≥ 12 次的 token 罚 25（只看最后 3 个 token 里
+    出现过的那些）；
+  * 长度为 p 的后缀在末尾重复 4 次（p = 1）或 3 次（2 ≤ p ≤ 16）⇒ 罚这个
+    模式的**下一个** token 50。
+* **第三个一模一样的片段**。片段从 `speaker` 键算起。前两个片段逐 token 相同、
+  等长；正在写的第三个至少写了 10 个 token、还比第二个短、并且与第二个逐
+  token 相同 ⇒ 罚「第二个片段在这个位置的下一个 token」50。写到和第二个一样
+  长就不再罚。
+
+JSON 里每个片段都会出现的东西（引号、逗号、时间戳）不受循环规则的影响：它
+只在 `text` 值**里面**生效。
+
+实现是 `src/models/dots_scribe/guard.rs`（逐条移植），接在共享解码循环的一个
+**可选** logits 钩子上（`Qwen3Session::generate_with_asr_trace_and_processor`；
+其它调用方全传 `None`，数字不变）。dots.scribe 这一路默认开着，
+`--no-text-guard` 关掉（HTTP 服务同一个启动参数）。`RMI_DOTS_SCRIBE_GUARD_LOG`
+指向一个文件时，每次触发记一行：步数、不加 guard 时贪心会选的 token、加了之后
+选的 token、被罚的 token、罚值。
+
+**实测**（CPU，BF16，逐条数字在 `tools/oracle/dots_scribe/validation.md`）：
+
+| 输入 | guard 关 | guard 开 |
+| --- | --- | --- |
+| 三段正常录音（speaker_a / speaker_b / meeting）、60 秒会议（10 个片段） | 合法答案 | **逐字节相同**，一次没触发 |
+| 静音、白噪声、扫频、合成音乐（30–40 秒） | 一句「嗯。」 | 逐字节相同，一次没触发 |
+| 40 遍「buffalo」的口吃录音（19.96 秒） | **停不下来**：3000 token 预算跑满，553 秒，答案没闭合（`strict_json=false`，0 个片段） | **47 秒**出一份合法转写；触发 16 次，其中 6 次改掉了贪心原本的选择 |
+
+设备路径（`--compute vulkan`，RTX 3060 Ti）上，`meeting` 与口吃录音这两段的
+答案和 guard 日志都与 CPU **逐字节相同**（guard 作用在采样器看到的 logits 上，
+而设备的 logits 就是主机的）。
+
+「口吃」那一行是代价的另一面：音频里真的在重复时，guard 会**提前收尾**——40 遍
+buffalo 的转写只留了 25 遍（每隔几个换成一个句号）。这是上游的设计取舍，
+引擎与它一致。
 
 其余的缺口见 `docs/develop/TODO.md`。
 
@@ -187,6 +240,9 @@ rust-model-inference \
 # HTTP
 rust-model-inference --serve --model ...gguf --mmproj ...mmproj.gguf
 curl -F file=@meeting.wav http://127.0.0.1:8080/v1/audio/transcriptions
+
+# 防复读 guard 默认开着（§4.3）；--no-text-guard 让贪心解码裸跑，--serve 也认；
+# --max-tokens N 是输出预算
 ```
 
 CLI 在 stdout 打印那个 JSON 对象；HTTP 的 `text` 字段里装的是**同一个
@@ -254,18 +310,26 @@ kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转
 
 设备上有一个**容量上限**：常驻解码器把**整个 KV 缓存放在同一个 arena**
 里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的
-`maxStorageBufferRange`。实测（RTX 3060 Ti，上限 4 294 967 295 B）：
+`maxStorageBufferRange`（RTX 3060 Ti 上是 4 294 967 295 B）。
 
-| 量 | 值 |
-| --- | --- |
-| arena 每 token 的开销 | ≈ 233 KB（F32 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2） |
-| 装得下的容量 | ≈ 18 300 token |
-| 装得下的输出预算 | ≈ 17 600 token（提示词 675） |
+**arena 里的 KV 缓存按 KV 自己的格式分配**（2026-12-26 起，TODO-145）。CLI 的
+默认 KV 格式是 F16，所以默认那一档每个 token 只花 F16 的钱：
 
-⇒ `--compute vulkan` 在这张卡上需要 `--max-tokens` ≲ 17 600；默认预算
-22 000 装不下，`--compute vulkan` 直接报错（错误里写明 token 数与该动的
-旋钮），`--compute auto` 则退回 CPU——**两种情况的答案逐字相同**（设备
-的 F32 注意力按 CPU 的顺序归约，logits 与 CPU 逐位一致）。
+| `--kv-cache` | arena 每 token 的开销 | 装得下的输出预算 |
+| --- | --- | --- |
+| `f16`（默认） | ≈ 118 KB（28 层 × 1024 元素 × 2 B × 2，加注意力分数） | **≈ 35 000 token**（提示词 675） |
+| `f32` | ≈ 233 KB（28 层 × 1024 元素 × 4 B × 2） | ≈ 17 600 token |
+
+实测的边界（默认那一档，`--compute vulkan`）：`--max-tokens` 22 000（默认）/
+30 000 / 33 000 / 35 000 **通**，35 500 **不通**（`Vulkan arena exceeds
+max_storage_buffer_range`）。⇒ 默认预算在这张卡上**装得下**，不用再调
+`--max-tokens`；超过上限时 `--compute vulkan` 直接报错（错误里写明 token 数与
+该动的旋钮），`--compute auto` 则退回 CPU——**三种情况的答案逐字相同**。
+
+F16 那一档设备与主机算的是同一串数：缓存里存的就是主机那个 F16 的值，而
+attention 的 kernel 以前对 F32 的缓存做 `round_f16_rte`，现在直接从打包的
+F16 里取——**F16 再舍到 F16 是恒等**。`--kv-cache f32` 那一档要的是「设备与
+CPU 的 F32 缓存逐位一致」，所以它的 arena 没动。
 
 ---
 

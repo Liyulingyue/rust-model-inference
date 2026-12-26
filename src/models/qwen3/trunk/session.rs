@@ -1131,6 +1131,7 @@ impl<'model> Qwen3Session<'model> {
             repetition_penalty,
             false,
             Some(&mut on_token),
+            None,
         )
     }
 
@@ -1153,9 +1154,48 @@ impl<'model> Qwen3Session<'model> {
                 self.capacity
             ));
         }
-        self.generate_inner(input, options, repetition_penalty, asr_trace, None)
+        self.generate_inner(input, options, repetition_penalty, asr_trace, None, None)
     }
 
+    /// The same generation with a per-step hook on the logits.
+    ///
+    /// The processor sees the logits before the next token is picked, and
+    /// the tokens picked so far -- empty on the first step, the one that
+    /// follows the prompt.  It can change the logits in place (the
+    /// dots.scribe route damps a repeating token, the way the upstream's
+    /// `TextGuard` does).  Nothing else uses it: every other caller passes
+    /// `None` and gets the same numbers as before.
+    pub(crate) fn generate_with_asr_trace_and_processor(
+        &mut self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        asr_trace: bool,
+        repetition_penalty: f32,
+        processor: Option<&mut dyn FnMut(&mut [f32], &[u32])>,
+    ) -> Result<Qwen3Generation, String> {
+        validate_generation(self.model, &input, &options)?;
+        let required = checked_session_capacity(
+            input.token_ids.len(),
+            options.max_new_tokens,
+            self.model.config.n_ctx,
+        )?;
+        if required > self.capacity {
+            return Err(format!(
+                "Generation requires capacity {required}; session has {}",
+                self.capacity
+            ));
+        }
+        self.generate_inner(
+            input,
+            options,
+            repetition_penalty,
+            asr_trace,
+            None,
+            processor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn generate_inner(
         &mut self,
         input: Qwen3Input<'_>,
@@ -1163,6 +1203,7 @@ impl<'model> Qwen3Session<'model> {
         repetition_penalty: f32,
         asr_trace: bool,
         mut on_token: Option<&mut dyn FnMut(&str) -> bool>,
+        mut logits_processor: Option<&mut dyn FnMut(&mut [f32], &[u32])>,
     ) -> Result<Qwen3Generation, String> {
         let model = self.model;
         let _config = &model.config;
@@ -1245,6 +1286,9 @@ impl<'model> Qwen3Session<'model> {
                     &token_counts,
                     repetition_penalty,
                 );
+            }
+            if let Some(processor) = logits_processor.as_mut() {
+                processor(&mut self.scratch.logits, &generated_tokens);
             }
             let token_id = sample_token(&self.scratch.logits, options.temperature)?;
             if model.tokenizer.eos_id() == Some(token_id)
