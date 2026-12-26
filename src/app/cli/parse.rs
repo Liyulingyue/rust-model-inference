@@ -599,7 +599,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--image" => {
                 if i + 1 < args.len() {
-                    options.image = Some(args[i + 1].as_str().into());
+                    if let Some(previous) = options.image.replace(args[i + 1].as_str().into()) {
+                        options.previous_images.push(previous);
+                    }
                     i += 1;
                 }
             }

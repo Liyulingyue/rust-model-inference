@@ -33,6 +33,12 @@ pub(crate) fn user_prompt(
     if arch == crate::models::edgeinstant::ARCH {
         return crate::models::edgeinstant::user_prompt(prompt, audios, images, video);
     }
+    if arch == "qwen35" {
+        if audios != 0 {
+            return Err("this model does not accept audio".into());
+        }
+        return crate::models::wall_brain::user_prompt(prompt, images, video);
+    }
     let user = crate::models::sophon_realtime::audio::prompt_text(prompt, audios);
     if let Some(video) = video {
         return crate::models::sophon_realtime::video::prompt_text(&user, images, video);
@@ -350,8 +356,10 @@ pub fn run_cli(
         .transpose()?
         .map(Arc::new);
     let images = options
-        .image
+        .previous_images
         .iter()
+        .filter(|_| crate::models::wall_brain::is_model(source.as_ref()))
+        .chain(options.image.iter())
         .map(|path| std::fs::read(path).map_err(|e| format!("image: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
     let open_mmproj = |component: &std::path::Path| {
@@ -407,7 +415,9 @@ pub fn run_cli(
         &template,
         &prompt,
         Some(
-            (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
+            (options.video.is_some()
+                || arch == crate::models::edgeinstant::ARCH
+                || arch == "qwen35")
                 && options.thinking.unwrap_or(false),
         ),
         max_tokens,

@@ -67,7 +67,7 @@ const REMOTE_MAX_REDIRECTS: usize = 3;
 /// True for loopback / RFC1918 / link-local / unspecified addresses. Rejecting
 /// these is what keeps `--allow-remote-images` from turning the inference
 /// server into an internal-network probe (SSRF).
-fn is_private_ip(ip: std::net::IpAddr) -> bool {
+pub(super) fn is_private_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             v4.is_loopback()

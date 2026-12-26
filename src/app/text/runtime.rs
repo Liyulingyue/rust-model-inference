@@ -1445,6 +1445,8 @@ impl Qwen3TextRuntime {
 
 pub struct HybridTextRuntime {
     compute: crate::compute::ComputePolicy,
+    kv_format: KvFormat,
+    wall_brain: bool,
     // A fresh session borrows the selected model mutably per request.
     model: Mutex<crate::models::hybrid::HybridTextModel<'static>>,
     _source: Arc<dyn TensorSource>,
@@ -1499,7 +1501,25 @@ impl HybridTextRuntime {
             )
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
-        let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
+        let wall_brain = crate::models::wall_brain::is_model(source.as_ref());
+        let mut model = if wall_brain {
+            if options.mtp_draft != 0 || options.ngram_draft != 0 || options.dspark_model.is_some()
+            {
+                return Err("Wall-Brain does not include a speculative decoder".into());
+            }
+            crate::models::hybrid::HybridTextModel::Qwen35(crate::models::wall_brain::load(
+                source.as_ref(),
+                &options.tokenizer,
+                options.mmproj.as_deref(),
+            )?)
+        } else {
+            crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?
+        };
+        let kv_format = if wall_brain {
+            options.kv_format
+        } else {
+            KvFormat::F32
+        };
         // The ACE-Music package's loop starts from a per-position table whose
         // size is the cache's capacity.
         model.set_capacity(options.capacity_for(model.trunk().config.n_ctx));
@@ -1508,12 +1528,13 @@ impl HybridTextRuntime {
         }
         if options.compute == crate::compute::ComputePolicy::Vulkan {
             let capacity = options.capacity_for(model.trunk().config.n_ctx);
-            crate::models::qwen35::trunk::HybridSession::new_with_compute(
+            crate::models::qwen35::trunk::HybridSession::new_with_kv(
                 &mut model,
                 capacity,
                 options.prefill_batch_size,
                 options.pool.clone(),
                 options.compute,
+                kv_format,
             )?;
         }
         // SAFETY: source outlives the runtime (see LlamaTextRuntime::new).
@@ -1521,6 +1542,8 @@ impl HybridTextRuntime {
             unsafe { std::mem::transmute(model) };
         Ok(Self {
             compute: options.compute,
+            kv_format,
+            wall_brain,
             model: Mutex::new(model),
             _source: source,
             tokenizer: options.tokenizer,
@@ -1535,6 +1558,81 @@ impl HybridTextRuntime {
             ngram_draft: options.ngram_draft,
             ngram_lookup: options.ngram_lookup,
         })
+    }
+
+    #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+    fn trace_submissions(&self) {
+        let name = "qwen35.vulkan.submissions";
+        if self.wall_brain && crate::parity_trace::enabled(name) {
+            let submits = self
+                .compute
+                .context()
+                .ok()
+                .flatten()
+                .map_or(0, |ctx| ctx.submission_count());
+            crate::parity_trace::report(crate::parity_trace::usize_values(
+                name,
+                &[1],
+                &[submits as usize],
+            ));
+        }
+    }
+
+    fn media_plan(
+        &self,
+        ids: &[u32],
+        images: &[Vec<u8>],
+        video: Option<&crate::ops::generation_runtime::VideoInput>,
+        max_tokens: usize,
+    ) -> Result<crate::models::wall_brain::Plan, String> {
+        if (!images.is_empty() || video.is_some()) && self.mmproj.is_none() {
+            return Err("Wall-Brain media requires --mmproj".into());
+        }
+        let plan = crate::models::wall_brain::Plan::new(ids, images, video)?;
+        let capacity = plan
+            .ids
+            .len()
+            .checked_add(max_tokens)
+            .ok_or("context length overflow")?;
+        if capacity > self.context_length() {
+            return Err(format!(
+                "request needs {capacity} tokens, exceeds context limit {}",
+                self.context_length()
+            ));
+        }
+        Ok(plan)
+    }
+
+    fn prepare_prefill(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>, Vec<[usize; 4]>), String> {
+        if self.wall_brain {
+            let video = request.video.as_deref();
+            let plan = self.media_plan(
+                &request.token_ids,
+                &request.images,
+                video,
+                request.max_new_tokens,
+            )?;
+            if !request.images.is_empty() || video.is_some() {
+                let projector = self.mmproj.as_deref().ok_or("missing --mmproj")?;
+                let projected = plan.encode(projector, &request.images, video, &self.pool)?;
+                let model = self.model.lock().map_err(|e| e.to_string())?;
+                return plan.prefill(model.trunk(), &projected);
+            }
+        } else {
+            self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
+        }
+        if request.images.is_empty() {
+            Ok((
+                request.token_ids.clone(),
+                None,
+                crate::models::qwen35::build_qwen35_positions(&request.token_ids, None, &[])?.0,
+            ))
+        } else {
+            self.prepare_image_prefill(&request.token_ids, &request.images)
+        }
     }
 }
 
@@ -1558,12 +1656,86 @@ impl TextRuntime for HybridTextRuntime {
         Ok(())
     }
 
+    fn preflight_prompt(
+        &self,
+        ids: &[u32],
+        images: &[Vec<u8>],
+        max_tokens: usize,
+    ) -> Result<Option<usize>, String> {
+        if self.wall_brain {
+            let tokens = self.media_plan(ids, images, None, max_tokens)?.ids.len();
+            // A valid header can hide a truncated image. Reject it before starting SSE.
+            for bytes in images {
+                crate::app::media::decode_image_bytes(bytes)?;
+            }
+            return Ok(Some(tokens));
+        }
+        self.validate_request(ids, images, max_tokens)?;
+        Ok(None)
+    }
+
+    fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
+        if !self.wall_brain {
+            return Err("this text runtime does not support video input".into());
+        }
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        self.media_plan(
+            &request.token_ids,
+            &request.images,
+            Some(video),
+            request.max_new_tokens,
+        )?;
+        Ok(())
+    }
+
+    fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+        if !self.wall_brain {
+            return Err("this text runtime does not support candidate scoring".into());
+        }
+        let _scope = self.compute.enter_legacy_scope();
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        let (ids, embeddings, positions) = self.prepare_prefill(request)?;
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        let mut model = self.model.lock().map_err(|e| e.to_string())?;
+        let mut session = crate::models::qwen35::trunk::HybridSession::new_with_kv(
+            &mut *model,
+            ids.len(),
+            self.prefill_batch_size,
+            self.pool.clone(),
+            self.compute,
+            self.kv_format,
+        )?;
+        let logits = match embeddings {
+            Some(rows) => session.step(&rows, ids.len(), &positions),
+            None => session.step_with_tokens(&ids, &positions),
+        }?;
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen35.jev.logits") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint(
+                "qwen35.jev.logits",
+                None,
+                &[logits.len()],
+                &logits,
+            ));
+        }
+        Ok(logits)
+    }
+
     fn validate_request(
         &self,
         token_ids: &[u32],
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<(), String> {
+        if self.wall_brain {
+            return self
+                .media_plan(token_ids, images, None, max_new_tokens)
+                .map(|_| ());
+        }
         let mut prompt_len = token_ids.len();
         if !images.is_empty() {
             if self.arch == "qwen4exp" && self.mtp_draft > 0 {
@@ -1648,29 +1820,28 @@ impl TextRuntime for HybridTextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.compute.enter_legacy_scope();
-        self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
         // A Qwen4 request must not silently fall back to plain decoding when
         // the server was started with --mtp-draft.
         self.validate_temperature(request.sampling.temperature)?;
         if self.arch == "qwen4exp" && self.mtp_draft > 0 && request.video.is_some() {
             return Err("--mtp-draft needs a text-only prompt".into());
         }
-        // Image path: expand the prompt with vision placeholders, inject the
-        // projected embeddings, and prefill through `session.step` (which takes
-        // embeddings rather than token ids). Mirrors the CLI multimodal path.
-        //
-        // NOTE: the embedding injection needs `&Qwen35Model`, but
-        // `Qwen35Session` needs `&mut Qwen35Model`, and the mutex is not
-        // reentrant — so the image preparation runs BEFORE the session borrow.
-        let (prefill_ids, prefill_embeddings, prefill_positions) = if request.images.is_empty() {
-            (
-                request.token_ids.clone(),
-                None,
-                crate::models::qwen35::build_qwen35_positions(&request.token_ids, None, &[])?.0,
-            )
-        } else {
-            self.prepare_image_prefill(&request.token_ids, &request.images)?
-        };
+        // Prepare embeddings before locking the model for the session.
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        let (prefill_ids, prefill_embeddings, prefill_positions) = self.prepare_prefill(request)?;
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        #[cfg(feature = "parity-trace")]
+        if self.wall_brain {
+            use crate::parity_trace::{report, token_ids, usize_values};
+            report(token_ids("qwen35.prompt_ids", &prefill_ids));
+            report(usize_values(
+                "qwen35.mrope_positions",
+                &[prefill_positions.len(), 4],
+                prefill_positions.as_flattened(),
+            ));
+        }
         // The DSpark sidecar takes over drafting when one is attached: the
         // per-round budget is the MTP count when both flags are set (the
         // CLI's rule) and otherwise the DSpark block size default of 8,
@@ -1754,7 +1925,16 @@ impl TextRuntime for HybridTextRuntime {
         // The same round may reject a draft, and the rollback replays the
         // recurrent state from the layers' projections, so the arena has to
         // hold those as well.
-        let mut session =
+        let mut session = if self.kv_format == KvFormat::F16 {
+            crate::models::qwen35::trunk::HybridSession::new_with_kv(
+                &mut *model,
+                capacity,
+                self.prefill_batch_size,
+                self.pool.clone(),
+                self.compute,
+                self.kv_format,
+            )?
+        } else {
             crate::models::qwen35::trunk::HybridSession::new_with_compute_and_row_logits(
                 &mut *model,
                 capacity,
@@ -1763,7 +1943,8 @@ impl TextRuntime for HybridTextRuntime {
                 self.compute,
                 mtp_overhead,
                 dspark_drafts > 0 || self.mtp_draft > 0,
-            )?;
+            )?
+        };
         let eos_id = self.tokenizer.eos_id();
         let im_end_id = self.tokenizer.special_token_id("im_end");
         let mut decoder = self.tokenizer.streaming_decoder(false);
@@ -1806,6 +1987,18 @@ impl TextRuntime for HybridTextRuntime {
             } else {
                 session.step_with_tokens(&token_ids[token_ids.len() - 1..], &decode_positions)?
             };
+            #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+            self.trace_submissions();
+            #[cfg(feature = "parity-trace")]
+            if self.wall_brain && crate::parity_trace::enabled("qwen35.logits") {
+                crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                    "qwen35.logits",
+                    None,
+                    Some(step),
+                    &[logits.len()],
+                    &logits,
+                ));
+            }
             let Some(id) = sample_step(&logits, request.sampling.temperature, eos_id, im_end_id)?
             else {
                 finish = Finish::Eos;
@@ -1960,6 +2153,13 @@ impl TextRuntime for HybridTextRuntime {
                     }
                 }
             }
+        }
+        #[cfg(feature = "parity-trace")]
+        if self.wall_brain {
+            crate::parity_trace::report(crate::parity_trace::token_ids(
+                "qwen35.greedy_token_ids",
+                &token_ids,
+            ));
         }
         let tail = decoder.finish();
         if !tail.is_empty() && finish != Finish::Cancelled {
@@ -2414,6 +2614,8 @@ mod tests {
         model.config.n_ctx = 64;
         HybridTextRuntime {
             compute: crate::compute::ComputePolicy::Cpu,
+            kv_format: KvFormat::F32,
+            wall_brain: false,
             model: Mutex::new(crate::models::hybrid::HybridTextModel::Qwen35(model)),
             _source: Arc::new(StubSource),
             tokenizer: Arc::new(stub_tokenizer()),
@@ -2428,6 +2630,39 @@ mod tests {
             ngram_draft: 0,
             ngram_lookup: crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
         }
+    }
+
+    #[test]
+    fn wall_brain_preflight_requires_matching_media_and_context() {
+        use super::*;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 8);
+        runtime.wall_brain = true;
+        assert_eq!(runtime.preflight_prompt(&[1, 2], &[], 6).unwrap(), Some(2));
+        assert!(runtime
+            .preflight_prompt(&[1, 2], &[], 7)
+            .unwrap_err()
+            .contains("context"));
+        assert!(runtime.preflight_prompt(&[248056], &[], 2).is_err());
+        assert!(runtime.preflight_prompt(&[248057], &[], 2).is_err());
+        assert!(runtime
+            .preflight_prompt(&[248056], &[vec![1]], 2)
+            .unwrap_err()
+            .contains("--mmproj"));
+
+        runtime.mmproj = Some(Arc::new(StubSource));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(64, 64)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut bytes = png.into_inner();
+        assert_eq!(
+            runtime
+                .preflight_prompt(&[248056], std::slice::from_ref(&bytes), 2)
+                .unwrap(),
+            Some(4)
+        );
+        bytes.truncate(48);
+        assert!(runtime.preflight_prompt(&[248056], &[bytes], 2).is_err());
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub(super) fn prepare(model: &Model, request: &Request) -> Result<PromptResult, 
         input_tokens: ids.len(),
         ids,
         images,
+        video: None,
     })
 }
 
