@@ -1526,10 +1526,12 @@ impl HybridTextRuntime {
         if options.compute == crate::compute::ComputePolicy::Vulkan {
             let capacity = options.capacity_for(model.trunk().config.n_ctx);
             if let Some((cache, kv)) = &resident {
+                // A larger probe would be evicted before the first request. Long requests
+                // still get their full capacity in lease_decoder.
                 cache.lease(
                     &mut model,
                     &source,
-                    capacity,
+                    capacity.min(resident::MAX_IDLE_CAPACITY),
                     options.prefill_batch_size,
                     options.pool.clone(),
                     options.compute,

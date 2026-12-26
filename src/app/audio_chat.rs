@@ -338,6 +338,17 @@ pub(crate) fn open_voice(
     crate::models::edgeinstant::Voice::new(opts, weights.into())
 }
 
+fn cli_thinking(arch: &str, options: &super::CliOptions) -> Option<bool> {
+    if arch == "qwen35" {
+        // The checkpoint's template distinguishes an omitted flag from --no-thinking.
+        return options.thinking;
+    }
+    Some(
+        (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
+            && options.thinking.unwrap_or(false),
+    )
+}
+
 pub fn run_cli(
     source: Arc<dyn TensorSource>,
     options: &super::CliOptions,
@@ -414,12 +425,7 @@ pub fn run_cli(
         &tokenizer,
         &template,
         &prompt,
-        Some(
-            (options.video.is_some()
-                || arch == crate::models::edgeinstant::ARCH
-                || arch == "qwen35")
-                && options.thinking.unwrap_or(false),
-        ),
+        cli_thinking(&arch, options),
         max_tokens,
         temperature,
     )?;
@@ -592,6 +598,21 @@ pub fn run_cli(
 mod tests {
     use super::*;
     use crate::ops::generation_runtime::{GeneratedText, TextRuntime, TokenSink};
+
+    #[test]
+    fn wall_brain_preserves_the_templates_default_thinking_mode() {
+        for thinking in [None, Some(false), Some(true)] {
+            let options = crate::app::CliOptions {
+                thinking,
+                ..Default::default()
+            };
+            assert_eq!(cli_thinking("qwen35", &options), thinking);
+            assert_eq!(
+                cli_thinking(crate::models::edgeinstant::ARCH, &options),
+                Some(thinking.unwrap_or(false))
+            );
+        }
+    }
 
     #[test]
     fn grouped_audio_scoring_preserves_media_and_normalizes_each_group() {

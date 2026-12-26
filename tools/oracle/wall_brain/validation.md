@@ -87,19 +87,25 @@
 
 在 Transformers 内部保持反量化权重不变，将每个输入嵌入分量替换为向正无穷方向相邻的 F32 数，输入的相对 L2 为 0.000000088。开启 Q8_K 激活量化再反量化时，两次运行的 logits 相对 L2 为 0.044571，关闭时为 0.000002168。四次首选 token 均为 16。这表明激活量化会放大微小差异，不能单凭这一项排除其他实现差异。保留原阈值和超限记录。详见[逐层记录](activation_drift.json)及[复现方法](README.md#量化误差定位)。
 
+### 默认参数回归
+
+* 初次实现把空的 CLI thinking 选项当作 `false`，与官方模板的默认行为相差 2 个 token。改为透传可选值。对上方文本样例分别省略、开启和关闭 thinking，官方处理器、CLI 与聊天 API 的完整输入 ID 均匹配，长度为 160、160、162。HTTP 的 `prompt_tokens` 与之相符。矩阵使用显式关闭。
+* 默认上下文为 8,192。严格 Vulkan 初始检查曾分配超出空闲缓存上限的解码器，下一次请求会重新上传权重。以无投影的 Q8_0 和 `--prompt "Say hi." --no-thinking --temp 0 --max-tokens 1 --compute vulkan` 检查。修复前后均生成 token 12675。静态上传从 855 次、16,871,692,352 字节降至 429 次、8,435,847,232 字节。修复后首次请求的日志为 `decoder_reused=true layers=32 capacity=2048`。
+* 长输入采用 `"red " * 2016 + "What is the repeated color?"`，保持默认上下文，设置预填充为 256、最多生成 1 个 token。严格 Vulkan 处理了与官方模板逐项相同的 2,164 个输入 ID，分成八块 256 行和一块 116 行，返回 `red`（1114）。该请求超出复用容量，另建解码器，包含启动在内静态上传 16,871,692,352 字节。
+
 ### 请求校验
 
 用真实权重测试 17 项拒绝请求，覆盖缺少或错配视觉组件、原始占位符没有对应媒体、上下文超限、音频、混传、重复视频、非法数据 URL、未启用的网络下载、本地文件和私网地址。额外测试合法 PNG 头后截断的数据以及展开后超出上下文的视频。两者均在流开始前返回 HTTP 400。
 
 ## 测试与基线
 
-在同一台机器对基线和适配分支分别执行 `cargo test --locked --lib`。基线 2,504 通过、3 失败、202 忽略。适配分支 2,518 通过、3 失败、202 忽略。两次失败的测试相同，均未修改其断言。
+在同一台机器对基线和适配分支分别执行 `cargo test --locked --lib`。基线 2,504 通过、3 失败、202 忽略。适配分支 2,519 通过、3 失败、202 忽略。两次失败的测试相同，均未修改其断言。
 
 * `models::qwen3::asr::mel_encoder::tests::full_attention_reduces_values_like_ggml_f32_dot`
 * `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`
 * `ops::rope::tests::mrope_matches_ggml_sincos_bits`
 
-开启 `vulkan,parity-trace` 后，`cargo test --locked --features vulkan,parity-trace --lib wall_brain` 的 14 项通过。Python 使用 `python -m pytest -q --import-mode=importlib tools/{converter,oracle}/{wall_brain,thx02}`，67 项及 805 个子测试通过。Cargo 的 9 个二进制目标名称及路径与基线相同。
+开启 `vulkan,parity-trace` 后，`cargo test --locked --features vulkan,parity-trace --lib wall_brain` 的 15 项通过。Python 使用 `python -m pytest -q --import-mode=importlib tools/{converter,oracle}/{wall_brain,thx02}`，67 项及 805 个子测试通过。Cargo 的 9 个二进制目标名称及路径与基线相同。
 
 
 另用独立的 Python 3.12 环境运行 `scripts/ci-python-suite.sh`，使用 CI 的 NumPy 2.3.4、ONNX 1.23.2 和 Transformers 5.2.0，沿用本机 torch 2.9.1。pytest 555 通过、56 跳过、1,037 个子测试通过，转换工具另有 3 条浮点转换告警。unittest 执行 28 组共 133 项，其中 3 项跳过。该环境只用于回归，真实模型参考使用 Transformers 5.6.2。
