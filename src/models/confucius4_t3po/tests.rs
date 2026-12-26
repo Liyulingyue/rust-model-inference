@@ -351,6 +351,9 @@ fn projection_formats() {
     use std::{env, fs, path::PathBuf, sync::Arc};
     let dir = PathBuf::from(env::var_os("T3PO_PROJECTION_DIR").unwrap());
     let x = fs::read(dir.join("x.f32")).unwrap();
+    let x: &[f32] = bytemuck::cast_slice(&x);
+    let batch = x.len() / 5120;
+    assert!(matches!(batch, 1 | 128) && x.len() == batch * 5120);
     let pool = Arc::new(ComputePool::new(8));
     let mut failures = Vec::new();
     for &kind in MATRICES {
@@ -360,7 +363,7 @@ fn projection_formats() {
         assert_eq!(packed.len(), 5120 * 1024 / block * bytes);
         let expected = fs::read(prefix.with_extension("f32")).unwrap();
         let reference: &[f32] = bytemuck::cast_slice(&expected);
-        assert_eq!(reference.len(), 1024);
+        assert_eq!(reference.len(), batch * 1024);
         let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&packed, kind, 5120, 1024));
         for policy in [
             ComputePolicy::Cpu,
@@ -375,18 +378,13 @@ fn projection_formats() {
             let mut exec = LinearExecutor::new_with_prepared_lowbit_device(
                 policy,
                 vec![binding],
-                1,
+                batch,
                 pool.clone(),
             )
             .unwrap();
-            let mut actual = vec![0.; 1024];
+            let mut actual = vec![0.; reference.len()];
             let used = exec
-                .run(
-                    exec.id(0).unwrap(),
-                    bytemuck::cast_slice(&x),
-                    1,
-                    &mut actual,
-                )
+                .run(exec.id(0).unwrap(), x, batch, &mut actual)
                 .unwrap();
             if policy == ComputePolicy::Vulkan {
                 assert_eq!(used, UsedBackend::Vulkan);
@@ -394,19 +392,21 @@ fn projection_formats() {
             if policy == ComputePolicy::Cpu {
                 assert_eq!(used, UsedBackend::Cpu);
             }
-            let mut error = 0.;
-            let mut aa = 0.;
-            let mut bb = 0.;
-            let mut dot = 0.;
-            for (&a, &b) in reference.iter().zip(&actual) {
-                let (a, b) = (a as f64, b as f64);
-                error += (a - b).powi(2);
-                aa += a * a;
-                bb += b * b;
-                dot += a * b;
+            let (mut rel_l2, mut cosine) = (0_f64, 1_f64);
+            for (want, got) in reference.chunks_exact(1024).zip(actual.chunks_exact(1024)) {
+                let (mut error, mut aa, mut bb, mut dot) = (0., 0., 0., 0.);
+                for (&a, &b) in want.iter().zip(got) {
+                    let (a, b) = (a as f64, b as f64);
+                    error += (a - b).powi(2);
+                    aa += a * a;
+                    bb += b * b;
+                    dot += a * b;
+                }
+                let (l2, cos) = ((error / aa).sqrt(), dot / (aa * bb).sqrt());
+                assert!(l2.is_finite() && cos.is_finite(), "{kind:?} {policy:?}");
+                rel_l2 = rel_l2.max(l2);
+                cosine = cosine.min(cos);
             }
-            let rel_l2 = (error / aa).sqrt();
-            let cosine = dot / (aa * bb).sqrt();
             println!("projection {kind:?} {policy:?} {used:?} {rel_l2:.9} {cosine:.9}");
             if !(rel_l2 <= 0.05 && cosine >= 0.998) {
                 failures.push((kind, policy));
