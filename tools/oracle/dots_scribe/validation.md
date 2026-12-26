@@ -232,34 +232,48 @@ transcripts are byte identical on the CPU and on the device alike.
 ### The text tower
 
 The device's resident decoder keeps the **whole KV cache in one arena**, so
-the arena grows with the *capacity* -- the prompt plus the output budget:
+the arena grows with the *capacity* -- the prompt plus the output budget,
+and the arena has to stay within the card's `maxStorageBufferRange`
+(4 294 967 295 B on this one).
 
-| quantity | value |
-| --- | --- |
-| the arena's cost per token | **≈ 233 KB** (the F32 KV cache: 28 layers x 1024 elements x 4 B x 2 = 229 376 B, plus the attention scores) |
-| the arena's fixed part | ≈ 22 MB |
-| the capacity that fits | **≈ 18 300 tokens** |
-| the output budget that fits | **≈ 17 600 tokens** (the prompt is 675) |
+**The arena's KV cache is allocated in the KV's own format** (since
+2026-12-26, TODO-145).  The CLI's default KV format is F16, and before that
+change the arena stored it as F32 regardless -- twice the bytes for nothing,
+since the attention rounded the values back to F16 on read.
 
-Measured on this card (`--compute vulkan`, the same recording):
+| `--kv-cache` | the arena's cost per token | the output budget that fits |
+| --- | --- | --- |
+| `f16` (the default) | **≈ 118 KB** (28 layers x 1024 elements x 2 B x 2, plus the attention scores) | **≈ 35 000 tokens** (the prompt is 675) |
+| `f32` | ≈ 233 KB (28 layers x 1024 elements x 4 B x 2) | ≈ 17 600 tokens |
+
+Measured on this card (`--compute vulkan`, the default KV format, the same
+recording):
 
 | `--max-tokens` | the device |
 | --- | --- |
-| 2 048, 4 096, 8 192, 16 384, 17 600 | ✓ the answer is byte identical to the host's |
-| 17 800 | ✗ `Vulkan arena exceeds max_storage_buffer_range` -- the arena is 4 336 422 400 B, the limit 4 294 967 295 B |
-| 19 000 | ✗ the same -- the arena is 4 616 588 800 B |
-| 22 000 (the default) | ✗ the same |
+| 17 800 | ✓ (before the change: ✗, the arena was 4 336 422 400 B) |
+| **22 000 (the default)** | **✓ -- the answer is byte identical to the host's** (before: ✗, 4 616 588 800 B at 19 000) |
+| 30 000, 33 000, 35 000 | ✓ |
+| 35 500 | ✗ `Vulkan arena exceeds max_storage_buffer_range` |
 
-So `--compute vulkan` needs `--max-tokens` at or below ≈ 17 600 on this
-card, and `--compute auto` with the default budget falls back to the host
-and answers the same thing.  The route's error names the token count and
-the knob (`--max-tokens`) instead of passing the shared layer's byte
-message on unchanged (`src/models/dots_scribe/runtime.rs::explain_decode_error`).
+So the default budget fits on this card now, and `--compute vulkan` needs no
+`--max-tokens` for it.  Past the limit the route's error names the token
+count and the knob (`--max-tokens`) instead of passing the shared layer's
+byte message on unchanged
+(`src/models/dots_scribe/runtime.rs::explain_decode_error`), and
+`--compute auto` falls back to the host and answers the same thing.
 
-The **audio tower is host-only**: the family has no device path for it, and
-the CLI says so (`compute requested=Vulkan backend=partial mode=audio`).
-The text tower's device session is the shared `qwen3vl` one, and it is the
-**same** one the 0.6B member of the family uses.
+The F16 path computes the same numbers as before the change: the cache holds
+the host's F16 values, and the attention used to round an F32 cache to F16
+on read -- rounding an F16 value to F16 is the identity.  Three recordings
+on each package (the 0.6B Q8_0 one and this BF16 one) answer byte
+identically on the device and on the host, and this checkpoint's device
+answer is byte identical to the one the F32 arena gave.
+
+The **audio tower**'s Transformer and projector run on the device too (the
+section above); its convolution stack stays on the host.  The text tower's
+device session is the shared `qwen3vl` one, and it is the **same** one the
+0.6B member of the family uses.
 
 ## What was **not** measured
 
@@ -268,15 +282,17 @@ The text tower's device session is the shared `qwen3vl` one, and it is the
 * **Q8_0 and Q4_K_M** -- the converter can write Q8_0 (`--quant q8_0`), but
   no quality run was made.
 * **Long recordings** -- the recording is 7.17 s.  The upstream's context
-  is 81 920 tokens and its output budget 22 000; the engine's CLI needs
-  an explicit `--max-tokens` for a long meeting.
+  is 81 920 tokens and its output budget 22 000; a longer meeting needs a
+  bigger `--max-tokens`, and on the device that is capped at ≈ 35 000 tokens
+  on this card.
 * **Chinese** -- the recording is English (the PiVo voices).  The prompts
   are Chinese, and the upstream's own card quotes Chinese and English
   meetings; the engine's prompt handling is byte-identical either way, but
   a Chinese recording was not run.
-* **The device's own audio tower** -- the audio tower has no device path at
-  all, so it was not measured on the card (the whole tower runs on the host
-  in every run above).
+* **A device without `shaderFloat64`** -- this card has it.  Without it the
+  audio tower's exact shaders are not built: the float weights fall back to
+  the fast ones and the Q8_0 tower stays on the host.  That branch was not
+  run on hardware.
 * **A card with a bigger `maxStorageBufferRange`** -- the measurements
   above are this card's; the budget that fits is a property of the card,
   not of the model.

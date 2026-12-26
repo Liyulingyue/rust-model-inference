@@ -274,6 +274,7 @@ impl AudioDevice {
             0,
             true,
             true,
+            false,
         )?;
         let mut cursor = layout.total_size();
         // The projector's intermediate is as wide as the **first** projection

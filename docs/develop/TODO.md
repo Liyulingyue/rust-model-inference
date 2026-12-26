@@ -6860,13 +6860,12 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
 4. **长录音**——上游的上下文是 81 920 token（音频、时间标记、提示词与输出
    共享），默认输出预算 22 000 token；仓库的 CLI 默认 `--max-tokens` 远小于
    那个数，长会议需要显式给。
-5. **设备路径**——**文本塔**在设备上（仓库既有的 `qwen3vl` 设备会话；
-   它的 F32 注意力按 CPU 的顺序归约，所以 logits 与 CPU 逐位一致，答案
-   与 CPU 逐字相同）；**音频塔的 Transformer 与 projector 也走设备**了
-   （卷积栈留在 CPU 上；音频嵌入与 CPU 相对 L2 7.8e-7，答案逐字相同——
-   详见 TODO-146）。但设备的常驻解码器把整个 KV 缓存放在一个 arena 里，
-   arena 随**容量**增长 ⇒ **输出预算在设备上是硬上限**（RTX 3060 Ti 上
-   ≈ 17 600 token）——见 TODO-145。
+5. **设备路径**——文本塔在设备上（仓库既有的 `qwen3vl` 设备会话），音频塔的
+   Transformer 与 projector 也走设备（卷积栈留在 CPU 上，答案逐字相同，详见
+   TODO-146）。设备的常驻解码器把整个 KV 缓存放在一个 arena 里，arena 随
+   **容量**增长 ⇒ 输出预算在设备上仍是硬上限，但 arena 里的 KV 按 KV 自己的
+   格式分配之后（默认是 F16），RTX 3060 Ti 上是 **≈ 35 000 token**，上游的默认
+   预算 22 000 装得下（TODO-145）；`--kv-cache f32` 那一档仍是 ≈ 17 600。
 
 **关联**：`src/models/dots_scribe/`（协议层）、
 `src/ops/generation_runtime.rs`（采样路径）、
@@ -6957,54 +6956,78 @@ TODO-145（设备 arena 的容量上限）。
 
 ### TODO-145: 设备的常驻解码器把 **KV 缓存整个放进一个 arena**，于是输出预算成了设备上的硬上限
 
-**状态**：⚠️ 已知限制，未排期。（2026-12-24 的 dots.scribe-mini 适配
-收尾时量出来的；dots.scribe 这一条路线本身已落地，见
-`docs/develop/DOTS_SCRIBE.md`）
+**状态**：✅ 已修一半（2026-12-26）：arena 里的 KV 缓存按 **KV 自己的格式**分配
+之后，默认（F16）那一档的输出预算上限从 ≈ 17 600 token 翻到 **≈ 35 000**，
+上游的默认预算 22 000 装得下了。`--kv-cache f32` 那一档的上限没变（它本来就是
+F32 的缓存），彻底不设限还得把 KV 挪出 arena（见最后）。
 
-**现象**：设备的常驻解码器（`src/vulkan/dense.rs`）给 KV 缓存开**一段
+**现象**（修之前）：设备的常驻解码器（`src/vulkan/dense.rs`）给 KV 缓存开**一段
 arena**，而 arena 必须 ≤ 卡的 `maxStorageBufferRange`。arena 随**容量**
 （提示词 + 输出预算）线性增长，于是**输出预算**在设备上有了硬上限：
 
-| 量 | 实测值（RTX 3060 Ti，`maxStorageBufferRange` = 4 294 967 295） |
+| 量 | 修之前（RTX 3060 Ti，`maxStorageBufferRange` = 4 294 967 295） |
 | --- | --- |
 | arena 每 token 的开销 | ≈ 233 KB（**F32** 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2 = 229 376 B，加上注意力分数） |
 | arena 的固定部分 | ≈ 22 MB |
 | 装得下的容量 | ≈ 18 300 token |
 | 装得下的输出预算 | ≈ 17 600 token（dots.scribe 的提示词是 675） |
 
-实测的边界：`--max-tokens` 2 048 / 4 096 / 8 192 / 16 384 / 17 600 **通**
-（答案与 CPU 逐字相同），17 800 / 19 000 / 22 000（默认）**不通**
-（`Vulkan arena exceeds max_storage_buffer_range`；17 800 时 arena 是
-4 336 422 400 B，19 000 时是 4 616 588 800 B）。
+实测的边界：`--max-tokens` 2 048 / 4 096 / 8 192 / 16 384 / 17 600 **通**，
+17 800 / 19 000 / 22 000（默认）**不通**（`Vulkan arena exceeds
+max_storage_buffer_range`；17 800 时 arena 是 4 336 422 400 B）。
 
-**为什么它先撞上 1.7B**：0.6B 那族在设备上没问题——它的塔浅（18 层）、
-KV 头维小（896/8/64 ⇒ 每 token 约 1/4），容量上限宽得多。dots.scribe
-的 1.7B 是这一族里第一个**默认输出预算就装不下**的成员（上游的预算是
-22 000 token，为长会议准备的）。
+**根因**：arena 的 `kv_k` / `kv_v` / `kv_delta_*` 四个区域是 `f32_region`——
+**不管会话的 KV 格式是什么，都按 F32 分配**。而 CLI 的默认 KV 格式本来就是
+**F16**（`--kv-cache` 缺省是 `f16`）：主机那一侧按 F16 算，设备却把同样的值
+按 F32 存进 arena，读的时候再用 `round_f16_rte` 舍回 F16。也就是说那 2 倍的
+字节**什么都没买到**。
 
-**已经做的**：路线把这条错误讲清楚了（`explain_decode_error`：给出
-token 数与该动的旋钮 `--max-tokens`），`--compute auto` 则退回 CPU，
-两种情况答案逐字相同。
+**修法**：让这四个区域按 KV 自己的格式分配（`ArenaLayout::build_rows_with_attention`
+多一个 `kv_is_f16`，F16 时每个元素 2 B），并让读写两侧认得这个布局：
 
-**要做什么**：
+* `kv_write.comp` 本来就有 `kv_is_f16`（两个 F16 装一个 word），常驻解码器
+  在 `PreparedF16` 模式下把它打开；
+* `attention_scores.comp` 多一个 `kv_is_f16`：开了之后 key 从打包的 F16 里取
+  （`f16_half`），不再对 F32 做 `round_f16_rte`——**F16 再舍到 F16 是恒等**，
+  所以两条路算出的数**一个不差**；`attention_values.comp` 早就认得 F16 的缓存；
+* KV 增量读回主机那一步（`read_f16`）按 F16 解包。
 
-1. **F16 的设备 KV 缓存**——arena 里那段 KV 是 **F32** 的（`kv_k` /
-   `kv_v` 都是 `f32_region`），而 host 侧的 KV 本来就可以是 F16
-   （`KvFormat::F16`）。把它做成 F16 ⇒ arena 每 token 的开销减半 ⇒
-   容量上限翻倍（≈ 36 600 token），默认预算就装得下了。**这是共享代码的
-   改动**（`src/vulkan/ops.rs` 的 arena 布局 + 注意力 kernel 要读 F16
-   的缓存）⇒ 要按「改前/改后」的对照来提交。
-2. **或者**：把 KV 缓存挪出常驻 arena（仓库已有 `external_kv` 那条路，
-   但它只对 F32 常驻那套生效）⇒ arena 只留激活，容量不再是约束。
-3. **门**：设备与 CPU 的 logits 仍然逐位一致（现在就是），且在
-   `--max-tokens 22 000`（默认预算）下设备路径能跑完一段长录音。
+**修完之后**（同一张卡，dots.scribe-mini，`--compute vulkan`）：
 
-**关联**：`src/vulkan/dense.rs`（arena 布局）、`src/vulkan/ops.rs`
-（`build_rows_with_attention` 的 `kv_k` / `kv_v` 区域）、
+| `--max-tokens` | 修之前 | 修之后 |
+| --- | --- | --- |
+| 17 600 | ✓ | ✓ |
+| 17 800 | ✗ | ✓ |
+| **22 000（默认预算）** | **✗ 装不下** | **✓ 通** |
+| 30 000 / 33 000 / 35 000 | ✗ | ✓ |
+| 35 500 | ✗ | ✗（arena 又超了） |
+
+⇒ 默认那一档的输出预算上限 **≈ 35 000 token**（容量 ≈ 35 900），每 token 的
+开销从 ≈ 233 KB 降到 ≈ 118 KB。
+
+**行为没变**：三段录音 × 两个包（Qwen3-ASR-0.6B 的 Q8_0、dots.scribe-mini 的
+BF16）在设备上的答案与主机**逐字相同**；dots.scribe 在设备上的答案与改动前
+（F32 的 arena）**逐字相同**。
+
+**`--kv-cache f32` 那一档**：它的缓存本来就是 F32，arena 没变，上限仍是
+≈ 17 600 token——那一档要的是「设备与 CPU 的 F32 缓存逐位一致」，不能改成 F16。
+
+**还欠的**（要彻底不设限）：把 KV 缓存挪出常驻 arena。仓库已有 `external_kv`
+那条路（`ExternalKv`：每层一对自己的 buffer，各自 ≤ 上限），但它只接在
+**F32 常驻**那套上（`new_f32_resident`），非驻驻的 `qwen3vl` 会话没接。
+
+**既有的一条**：`qwen3_vulkan_prefill_batches_match_bits_kv_and_submissions`
+在 batch = 128 时数出 2 次提交而不是 1 次（65 行 > `max_rows` 64 ⇒
+`reserve_dense_rows` 重建会话）。改动前就是这个数（stash 掉这次改动跑过），
+不是这次带出来的，记在这儿免得下次再查。
+
+**关联**：`src/vulkan/ops.rs`（`build_rows_with_attention`、`record_attention_rows`、
+`read_f16`）、`src/vulkan/dense.rs`（常驻解码器的 KV 写入与增量读回）、
+`shaders/glsl/attention_scores.comp`（key 从打包的 F16 里取）、
+`shaders/glsl/kv_write.comp`（本来就有的 F16 写入）、
 `src/models/qwen3/trunk/session.rs`（容量与 KV 格式）、
 `src/models/dots_scribe/runtime.rs`（错误说明）、
-`docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、
-TODO-142（dots.scribe 的解码约束）。
+`docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、TODO-142（dots.scribe 的解码约束）。
 
 ### TODO-146: 音频塔的 **Q8_0** 权重还没有设备契约（已修：三份逐字转写）
 
