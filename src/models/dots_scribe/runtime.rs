@@ -15,6 +15,7 @@ use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Generation, Qwen3Input, Qw
 use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows};
 use crate::ops::audio::transformer::checked_product;
 
+use super::grammar::JsonGrammar;
 use super::guard::{GuardTokens, TextGuard};
 use super::prompt;
 use super::schema::{self, ScribeTranscript};
@@ -32,6 +33,9 @@ pub struct ScribeOptions {
     /// Whether the upstream's anti-repetition guard (`guard::TextGuard`)
     /// runs over the greedy decode.  On by default, as in the upstream.
     pub text_guard: bool,
+    /// Whether the answer is held to the upstream's JSON grammar
+    /// (`grammar::JsonGrammar`).  On by default, as in the upstream.
+    pub json_grammar: bool,
 }
 
 impl Default for ScribeOptions {
@@ -39,6 +43,7 @@ impl Default for ScribeOptions {
         Self {
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
             text_guard: true,
+            json_grammar: true,
         }
     }
 }
@@ -160,8 +165,8 @@ impl ScribeRuntime {
             temperature: 0.0,
             prefill_batch_size: self.prefill_batch_size,
         };
-        let generation = if options.text_guard {
-            self.generate_guarded(input, generate, required)?
+        let generation = if options.text_guard || options.json_grammar {
+            self.generate_constrained(input, generate, required, options)?
         } else {
             self.decoder
                 .generate_asr(input, generate, 1.0)
@@ -176,46 +181,76 @@ impl ScribeRuntime {
         Ok(schema::parse(&text))
     }
 
-    /// The greedy decode under the upstream's anti-repetition guard.
+    /// The greedy decode under the upstream's two decoding constraints, in
+    /// the upstream's order: the anti-repetition guard adjusts the logits
+    /// (`guard`), then the JSON grammar hides the tokens that would take
+    /// the answer out of its schema (`grammar`).  Either can be off.
     ///
-    /// The guard sees the picked tokens at every step and damps the one
-    /// that would continue a repetition (`guard`).  With
-    /// `RMI_DOTS_SCRIBE_GUARD_LOG` naming a file, every firing is written
-    /// there: the step, the token, the penalty, and the token the greedy
-    /// pick would have taken without it.
-    fn generate_guarded(
+    /// `RMI_DOTS_SCRIBE_GUARD_LOG` and `RMI_DOTS_SCRIBE_GRAMMAR_LOG` name
+    /// files that receive one line per firing: the guard's penalty, and
+    /// the token the grammar took away from the greedy pick.
+    fn generate_constrained(
         &self,
         input: Qwen3Input<'_>,
         options: Qwen3GenerateOptions,
         required: usize,
+        settings: &ScribeOptions,
     ) -> Result<Qwen3Generation, String> {
         let tokenizer = self.decoder.tokenizer();
-        let mut guard = TextGuard::new(GuardTokens::from_tokenizer(tokenizer)?);
-        let log_path = std::env::var_os("RMI_DOTS_SCRIBE_GUARD_LOG");
-        let mut log = Vec::new();
+        let mut guard = match settings.text_guard {
+            true => Some(TextGuard::new(GuardTokens::from_tokenizer(tokenizer)?)),
+            false => None,
+        };
+        let mut grammar = settings
+            .json_grammar
+            .then(|| JsonGrammar::new(tokenizer, STOP_IDS));
+        let guard_log = std::env::var_os("RMI_DOTS_SCRIBE_GUARD_LOG");
+        let grammar_log = std::env::var_os("RMI_DOTS_SCRIBE_GRAMMAR_LOG");
+        let mut guard_lines = Vec::new();
+        let mut grammar_lines = Vec::new();
         let generation = self
             .decoder
             .generate_asr_with_processor(input, options, 1.0, &mut |logits, generated| {
-                let without = greedy_pick(logits);
-                let penalties =
-                    guard.apply(logits, generated, &|token| tokenizer.decode(&[token], true));
-                if log_path.is_some() {
-                    let with = greedy_pick(logits);
-                    for (token, penalty) in &penalties {
-                        let piece = tokenizer.decode(&[*token], false);
-                        log.push(format!(
-                            "{}\t{}\t{}\t{token}\t{penalty}\t{piece}\n",
+                if let Some(guard) = guard.as_mut() {
+                    let without = greedy_pick(logits);
+                    let penalties =
+                        guard.apply(logits, generated, &|token| tokenizer.decode(&[token], true));
+                    if guard_log.is_some() {
+                        let with = greedy_pick(logits);
+                        for (token, penalty) in &penalties {
+                            let piece = tokenizer.decode(&[*token], false);
+                            guard_lines.push(format!(
+                                "{}\t{}\t{}\t{token}\t{penalty}\t{piece}\n",
+                                generated.len(),
+                                without.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                                with.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                            ));
+                        }
+                    }
+                }
+                if let Some(grammar) = grammar.as_mut() {
+                    if let Some(&token) = generated.last() {
+                        grammar.advance(token);
+                    }
+                    let moved = grammar.apply(logits);
+                    if let (true, Some((blocked, chosen))) = (grammar_log.is_some(), moved) {
+                        grammar_lines.push(format!(
+                            "{}\t{blocked}\t{chosen}\t{}\t{}\n",
                             generated.len(),
-                            without.map_or_else(|| "-".to_string(), |token| token.to_string()),
-                            with.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                            tokenizer.decode(&[blocked], false),
+                            tokenizer.decode(&[chosen], false),
                         ));
                     }
                 }
             })
             .map_err(|error| explain_decode_error(&error, required))?;
-        if let Some(path) = log_path {
-            std::fs::write(&path, log.concat())
+        if let Some(path) = guard_log {
+            std::fs::write(&path, guard_lines.concat())
                 .map_err(|error| format!("dots.scribe guard log: {error}"))?;
+        }
+        if let Some(path) = grammar_log {
+            std::fs::write(&path, grammar_lines.concat())
+                .map_err(|error| format!("dots.scribe grammar log: {error}"))?;
         }
         Ok(generation)
     }
