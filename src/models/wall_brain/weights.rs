@@ -1,6 +1,7 @@
 use crate::core::tensor::{require_tensor_type, GGMLType, MetaValue, TensorSource};
 use crate::core::tokenizer::BPETokenizer;
 use crate::models::qwen35::{vision::clip_config::ClipVisionConfig, Qwen35Config, Qwen35Model};
+use crate::ops::kernel::Weight;
 
 const REVISION: &str = "a43ed80d4ca82e06f4c5109aa5e6630b2e52991b";
 const REVISION_KEY: &str = "wall_brain.source_revision";
@@ -99,17 +100,36 @@ pub(crate) fn load(source: &dyn TensorSource) -> Result<Qwen35Model<'_>, String>
         return Err("incompatible Wall-Brain text configuration".into());
     }
     validate_decoder(source)?;
-    let mut model = Qwen35Model::load_trunk(source, c, false)?;
+    let mut model = Qwen35Model::load_trunk_with(source, c, false, load_projection)?;
     model.interleaved_mrope = true;
     Ok(model)
 }
 
+const MATRICES: &[GGMLType] = {
+    use GGMLType::*;
+    &[F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4K, Q5K, Q6K]
+};
+
+// Keep F32 activations and the native SIMD kernels instead of Qwen3.5's scalar BF16 oracle.
+fn load_projection<'a>(source: &'a dyn TensorSource, name: &str) -> Option<Weight<'a>> {
+    let &[width, rows] = source.tensor_info(name)?.dims.as_slice() else {
+        return None;
+    };
+    crate::core::tensor::load_weight_any(
+        source,
+        name,
+        width.try_into().ok()?,
+        rows.try_into().ok()?,
+        Some(MATRICES),
+    )
+    .ok()
+}
+
 fn validate_decoder(source: &dyn TensorSource) -> Result<(), String> {
     use GGMLType::*;
-    let matrices = &[F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4K, Q5K, Q6K];
     // The shared trunk permits tied embeddings. This checkpoint has a distinct output head.
     for name in ["output.weight", "token_embd.weight"] {
-        require_tensor_type(source, name, &[4096, 248320], matrices)?;
+        require_tensor_type(source, name, &[4096, 248320], MATRICES)?;
     }
     require_tensor_type(source, "output_norm.weight", &[4096], &[F32])?;
     for i in 0..32 {
@@ -117,7 +137,7 @@ fn validate_decoder(source: &dyn TensorSource) -> Result<(), String> {
             require_tensor_type(source, &format!("blk.{i}.{name}"), dims, kinds)
         };
         let linear = |name: &str, input, output| {
-            check(&format!("{name}.weight"), &[input, output], matrices)
+            check(&format!("{name}.weight"), &[input, output], MATRICES)
         };
         for name in ["attn_norm.weight", "post_attention_norm.weight"] {
             check(name, &[4096], &[F32])?;
@@ -243,9 +263,28 @@ mod tests {
         fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
             self.output.as_ref().filter(|t| t.name == name)
         }
-        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
-            None
+        fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+            (name == "probe").then_some(&[0x80, 0x3f])
         }
+    }
+
+    #[test]
+    fn wall_brain_bf16_storage_preserves_f32_activations() {
+        let stub = Stub {
+            arch: MetaValue::String("qwen35".into()),
+            revision: Some(MetaValue::String(REVISION.into())),
+            output: Some(TensorInfo {
+                name: "probe".into(),
+                dims: vec![1, 1],
+                ggml_type: GGMLType::BF16,
+                offset: 0,
+            }),
+        };
+        let w = load_projection(&stub, "probe").unwrap();
+        let mut out = [0.0];
+        w.kernel
+            .forward_prepared(&[1.003], &[], &[], None, &mut out, 1, 1, 0, 1);
+        assert!((out[0] - 1.003).abs() < 1e-5, "{out:?}");
     }
 
     #[test]
