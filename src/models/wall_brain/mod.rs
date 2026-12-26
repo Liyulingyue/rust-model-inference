@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 mod weights;
 pub use weights::is_model;
-pub(crate) use weights::load;
+pub(crate) use weights::{load, validate_components};
 use weights::{IMAGE, VIDEO};
 const FACTOR: usize = 32;
 

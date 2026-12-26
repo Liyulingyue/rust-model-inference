@@ -15,29 +15,11 @@ pub fn is_model(source: &dyn TensorSource) -> bool {
         && source.metadata(REVISION_KEY).is_some()
 }
 
-pub(crate) fn load<'a>(
-    source: &'a dyn TensorSource,
+pub(crate) fn validate_components(
+    source: &dyn TensorSource,
     tokenizer: &BPETokenizer,
     projector: Option<&dyn TensorSource>,
-) -> Result<Qwen35Model<'a>, String> {
-    if source
-        .metadata(REVISION_KEY)
-        .and_then(MetaValue::to_string_val)
-        != Some(REVISION)
-        || !matches!(
-            source.metadata("qwen35.rope.mrope_interleaved"),
-            Some(MetaValue::Bool(true))
-        )
-        || source
-            .metadata("tokenizer.chat_template")
-            .and_then(MetaValue::to_string_val)
-            .is_none_or(str::is_empty)
-    {
-        return Err(
-            "Wall-Brain requires the pinned Qwen3.5 weights, interleaved M-RoPE and chat template"
-                .into(),
-        );
-    }
+) -> Result<(), String> {
     if tokenizer.vocab_size() != 248320
         || tokenizer.eos_id() != Some(248044)
         || tokenizer.add_bos()
@@ -65,6 +47,28 @@ pub(crate) fn load<'a>(
     }
     if let Some(p) = projector {
         validate_projector(p)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load(source: &dyn TensorSource) -> Result<Qwen35Model<'_>, String> {
+    if source
+        .metadata(REVISION_KEY)
+        .and_then(MetaValue::to_string_val)
+        != Some(REVISION)
+        || !matches!(
+            source.metadata("qwen35.rope.mrope_interleaved"),
+            Some(MetaValue::Bool(true))
+        )
+        || source
+            .metadata("tokenizer.chat_template")
+            .and_then(MetaValue::to_string_val)
+            .is_none_or(str::is_empty)
+    {
+        return Err(
+            "Wall-Brain requires the pinned Qwen3.5 weights, interleaved M-RoPE and chat template"
+                .into(),
+        );
     }
     let c = Qwen35Config::from_source(source)?;
     if (
@@ -254,6 +258,10 @@ mod tests {
         assert!(!is_model(&stub));
         stub.revision = Some(MetaValue::String(REVISION.into()));
         assert!(is_model(&stub));
+        let error = crate::models::hybrid::HybridTextModel::from_source(&stub)
+            .err()
+            .expect("the hybrid loader must validate the marked checkpoint");
+        assert!(error.contains("Wall-Brain"), "{error}");
         assert!(validate_projector(&stub).unwrap_err().contains("--mmproj"));
         stub.arch = MetaValue::String("qwen35moe".into());
         assert!(!is_model(&stub));

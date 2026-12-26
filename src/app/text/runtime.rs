@@ -1446,7 +1446,6 @@ impl Qwen3TextRuntime {
 pub struct HybridTextRuntime {
     compute: crate::compute::ComputePolicy,
     kv_format: KvFormat,
-    wall_brain: bool,
     // A fresh session borrows the selected model mutably per request.
     model: Mutex<crate::models::hybrid::HybridTextModel<'static>>,
     _source: Arc<dyn TensorSource>,
@@ -1501,25 +1500,21 @@ impl HybridTextRuntime {
             )
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
-        let wall_brain = crate::models::wall_brain::is_model(source.as_ref());
-        let mut model = if wall_brain {
+        let kv_format = if crate::models::wall_brain::is_model(source.as_ref()) {
             if options.mtp_draft != 0 || options.ngram_draft != 0 || options.dspark_model.is_some()
             {
                 return Err("Wall-Brain does not include a speculative decoder".into());
             }
-            crate::models::hybrid::HybridTextModel::Qwen35(crate::models::wall_brain::load(
+            crate::models::wall_brain::validate_components(
                 source.as_ref(),
                 &options.tokenizer,
                 options.mmproj.as_deref(),
-            )?)
-        } else {
-            crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?
-        };
-        let kv_format = if wall_brain {
+            )?;
             options.kv_format
         } else {
             KvFormat::F32
         };
+        let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
         // The ACE-Music package's loop starts from a per-position table whose
         // size is the cache's capacity.
         model.set_capacity(options.capacity_for(model.trunk().config.n_ctx));
@@ -1543,7 +1538,6 @@ impl HybridTextRuntime {
         Ok(Self {
             compute: options.compute,
             kv_format,
-            wall_brain,
             model: Mutex::new(model),
             _source: source,
             tokenizer: options.tokenizer,
@@ -1560,10 +1554,14 @@ impl HybridTextRuntime {
         })
     }
 
+    fn is_wall_brain(&self) -> bool {
+        crate::models::wall_brain::is_model(self._source.as_ref())
+    }
+
     #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
     fn trace_submissions(&self) {
         let name = "qwen35.vulkan.submissions";
-        if self.wall_brain && crate::parity_trace::enabled(name) {
+        if crate::parity_trace::enabled(name) && self.is_wall_brain() {
             let submits = self
                 .compute
                 .context()
@@ -1607,7 +1605,7 @@ impl HybridTextRuntime {
         &self,
         request: &GenerationRequest,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>, Vec<[usize; 4]>), String> {
-        if self.wall_brain {
+        if self.is_wall_brain() {
             let video = request.video.as_deref();
             let plan = self.media_plan(
                 &request.token_ids,
@@ -1662,7 +1660,7 @@ impl TextRuntime for HybridTextRuntime {
         images: &[Vec<u8>],
         max_tokens: usize,
     ) -> Result<Option<usize>, String> {
-        if self.wall_brain {
+        if self.is_wall_brain() {
             let tokens = self.media_plan(ids, images, None, max_tokens)?.ids.len();
             // A valid header can hide a truncated image. Reject it before starting SSE.
             for bytes in images {
@@ -1675,7 +1673,7 @@ impl TextRuntime for HybridTextRuntime {
     }
 
     fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
-        if !self.wall_brain {
+        if !self.is_wall_brain() {
             return Err("this text runtime does not support video input".into());
         }
         let video = request.video.as_deref().ok_or("missing video input")?;
@@ -1689,7 +1687,7 @@ impl TextRuntime for HybridTextRuntime {
     }
 
     fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
-        if !self.wall_brain {
+        if !self.is_wall_brain() {
             return Err("this text runtime does not support candidate scoring".into());
         }
         let _scope = self.compute.enter_legacy_scope();
@@ -1731,7 +1729,7 @@ impl TextRuntime for HybridTextRuntime {
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<(), String> {
-        if self.wall_brain {
+        if self.is_wall_brain() {
             return self
                 .media_plan(token_ids, images, None, max_new_tokens)
                 .map(|_| ());
@@ -1833,7 +1831,7 @@ impl TextRuntime for HybridTextRuntime {
         #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
         self.trace_submissions();
         #[cfg(feature = "parity-trace")]
-        if self.wall_brain {
+        if self.is_wall_brain() {
             use crate::parity_trace::{report, token_ids, usize_values};
             report(token_ids("qwen35.prompt_ids", &prefill_ids));
             report(usize_values(
@@ -1990,7 +1988,7 @@ impl TextRuntime for HybridTextRuntime {
             #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
             self.trace_submissions();
             #[cfg(feature = "parity-trace")]
-            if self.wall_brain && crate::parity_trace::enabled("qwen35.logits") {
+            if crate::parity_trace::enabled("qwen35.logits") && self.is_wall_brain() {
                 crate::parity_trace::report(crate::parity_trace::checkpoint_at(
                     "qwen35.logits",
                     None,
@@ -2155,7 +2153,7 @@ impl TextRuntime for HybridTextRuntime {
             }
         }
         #[cfg(feature = "parity-trace")]
-        if self.wall_brain {
+        if self.is_wall_brain() {
             crate::parity_trace::report(crate::parity_trace::token_ids(
                 "qwen35.greedy_token_ids",
                 &token_ids,
@@ -2615,7 +2613,6 @@ mod tests {
         HybridTextRuntime {
             compute: crate::compute::ComputePolicy::Cpu,
             kv_format: KvFormat::F32,
-            wall_brain: false,
             model: Mutex::new(crate::models::hybrid::HybridTextModel::Qwen35(model)),
             _source: Arc::new(StubSource),
             tokenizer: Arc::new(stub_tokenizer()),
@@ -2635,8 +2632,23 @@ mod tests {
     #[test]
     fn wall_brain_preflight_requires_matching_media_and_context() {
         use super::*;
+        use crate::core::tensor::MetaValue;
+        use crate::models::qwen3::trunk::tests::MapTensorSource;
         let mut runtime = tiny_hybrid_runtime("qwen35", 8);
-        runtime.wall_brain = true;
+        runtime._source = Arc::new(MapTensorSource {
+            metadata: [
+                (
+                    "general.architecture".into(),
+                    MetaValue::String("qwen35".into()),
+                ),
+                (
+                    "wall_brain.source_revision".into(),
+                    MetaValue::String("test".into()),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        });
         assert_eq!(runtime.preflight_prompt(&[1, 2], &[], 6).unwrap(), Some(2));
         assert!(runtime
             .preflight_prompt(&[1, 2], &[], 7)
