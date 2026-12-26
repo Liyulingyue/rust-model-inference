@@ -1,4 +1,5 @@
 //! Shared JSONL/WebSocket event loop for live voice. Model work stays off the I/O thread.
+pub(crate) mod minicpmo;
 use crate::{format::wav::pcm16_bytes, models::edgeinstant::Voice};
 use crate::{
     models::edgeinstant::duplex::{
@@ -409,7 +410,7 @@ enum Transport {
     Stdio(Lines<BufReader<Stdin>>),
 }
 impl Transport {
-    async fn recv(&mut self) -> Option<Result<Command, String>> {
+    async fn recv<T: serde::de::DeserializeOwned>(&mut self) -> Option<Result<T, String>> {
         let line = match self {
             Self::Web(ws) => loop {
                 match ws.recv().await? {
@@ -534,7 +535,7 @@ async fn drive(
                 Some(e)=>s.event(e,&mut pending),
                 None=>break,
             },
-            input=timeout(Duration::from_secs(300),transport.recv())=>match input{
+            input=timeout(Duration::from_secs(300),transport.recv::<Command>())=>match input{
                 Ok(Some(command))=>command.and_then(|cmd|s.command(cmd)).map(|e|pending.extend(e)),
                 _=>break,
             }

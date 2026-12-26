@@ -48,34 +48,42 @@ pub fn prepare(
     ids.extend_from_slice(&prompt[at..]);
     let mut embeddings = model.embed_tokens(&ids)?;
     for (i, frame) in frames.iter().enumerate() {
-        let size = crate::models::minicpmv::slicing::slice_grid(
-            crate::models::minicpmv::ImageSize {
-                width: frame.width() as usize,
-                height: frame.height() as usize,
-            },
-            448,
-            14,
-            1,
-        )
-        .overview_size;
-        if size.width > 980 || size.height > 980 {
-            return Err("MiniCPM-o video aspect ratio exceeds position table".into());
-        }
-        let tile = image::imageops::resize(
-            frame,
-            size.width as u32,
-            size.height as u32,
-            image::imageops::FilterType::CatmullRom,
-        );
         let start = at + i * (QUERIES + 2) + 1;
         embeddings[start * WIDTH..(start + QUERIES) * WIDTH]
-            .copy_from_slice(&vision::encode(projector, &tile, pool)?);
+            .copy_from_slice(&encode_frame(projector, frame, pool)?);
     }
     Ok(Prefill {
         positions: qwen_text_positions(ids.len()),
         tokens: ids,
         embeddings,
     })
+}
+
+pub(super) fn encode_frame(
+    projector: &dyn TensorSource,
+    frame: &image::RgbImage,
+    pool: &Arc<ComputePool>,
+) -> Result<Vec<f32>, String> {
+    let size = crate::models::minicpmv::slicing::slice_grid(
+        crate::models::minicpmv::ImageSize {
+            width: frame.width() as usize,
+            height: frame.height() as usize,
+        },
+        448,
+        14,
+        1,
+    )
+    .overview_size;
+    if size.width > 980 || size.height > 980 {
+        return Err("MiniCPM-o video aspect ratio exceeds position table".into());
+    }
+    let tile = image::imageops::resize(
+        frame,
+        size.width as u32,
+        size.height as u32,
+        image::imageops::FilterType::CatmullRom,
+    );
+    vision::encode(projector, &tile, pool)
 }
 
 #[cfg(test)]

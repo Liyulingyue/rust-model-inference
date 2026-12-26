@@ -1087,6 +1087,20 @@ impl<'model> Qwen3Session<'model> {
         {
             self.gpu = None;
         }
+        self.append_hidden_rows(input, normalize)
+    }
+
+    /// Append one batch to a host KV cache, including projection offload.
+    /// Known continuations need hidden states without the vocabulary head.
+    pub(crate) fn append_hidden_rows(
+        &mut self,
+        input: Qwen3Input<'_>,
+        normalize: bool,
+    ) -> Result<Vec<f32>, String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu.is_some() {
+            return Err("Resident Vulkan does not export hidden rows".into());
+        }
         self.prefill(&input, input.token_ids.len(), false)?;
         let width = self.model.config.n_embd;
         if !normalize {

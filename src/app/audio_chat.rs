@@ -385,7 +385,15 @@ pub fn run_cli(
             .with_max_context(options.effective_max_context())
             .with_mmproj(mmproj)
             .with_audio_mmproj(audio_mmproj);
+    let omni = if crate::models::minicpmo::matches(source.as_ref()) && options.tts_model.is_some() {
+        Some(super::minicpmo::load(runtime_options.clone(), options)?)
+    } else {
+        None
+    };
     if options.duplex {
+        if let Some(engine) = omni {
+            return super::duplex::minicpmo::stdio(engine, options);
+        }
         let path = options
             .edgeinstant_voice
             .as_deref()
@@ -398,39 +406,98 @@ pub fn run_cli(
         file: options.chat_template_file.clone(),
     };
     let (max_tokens, temperature) = super::resolve_cli_generation_options(options);
-    let prompt = user_prompt(
-        media_arch,
-        options.prompt.as_deref().unwrap_or_default(),
-        usize::from(audio.is_some()),
-        images.len(),
-        video.as_deref(),
-    )?;
-    let mut request = request(
-        source.as_ref(),
-        &tokenizer,
-        &template,
-        &prompt,
-        Some(
-            (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
-                && options.thinking.unwrap_or(false),
-        ),
-        max_tokens,
-        temperature,
-    )?;
-    request.sampling.repetition_penalty = options.effective_repetition_penalty();
-    if arch == crate::models::edgeinstant::ARCH {
-        if prompt.is_empty() && !options.jev {
-            return Err("EdgeInstant requires a prompt or media".into());
-        }
-        super::text::apply_ranked_sampling(
-            &mut request,
-            options,
-            crate::models::edgeinstant::RANKED_SAMPLING,
-            &arch,
+    // Plain readings use literal text and their own MiniCPM-o conditioning template.
+    let build_request = || -> Result<GenerationRequest, String> {
+        let prompt = user_prompt(
+            media_arch,
+            options.prompt.as_deref().unwrap_or_default(),
+            usize::from(audio.is_some()),
+            images.len(),
+            video.as_deref(),
         )?;
+        let mut request = request(
+            source.as_ref(),
+            &tokenizer,
+            &template,
+            &prompt,
+            Some(
+                (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
+                    && options.thinking.unwrap_or(false),
+            ),
+            max_tokens,
+            temperature,
+        )?;
+        request.sampling.repetition_penalty = options.effective_repetition_penalty();
+        if arch == crate::models::edgeinstant::ARCH {
+            if prompt.is_empty() && !options.jev {
+                return Err("EdgeInstant requires a prompt or media".into());
+            }
+            super::text::apply_ranked_sampling(
+                &mut request,
+                options,
+                crate::models::edgeinstant::RANKED_SAMPLING,
+                &arch,
+            )?;
+        }
+        request.images = images;
+        request.video = video;
+        Ok(request)
+    };
+    if let Some(engine) = omni {
+        let _scope = engine.compute.enter_legacy_scope();
+        let out = options
+            .out
+            .as_deref()
+            .ok_or("MiniCPM-o speech requires --out <wav>")?;
+        let reference = super::minicpmo::read_reference(options)?;
+        let seed = super::minicpmo::seed(options)?;
+        let mut samples = Vec::new();
+        let mut emit = |chunk: &[f32]| {
+            samples.extend_from_slice(chunk);
+            Ok(())
+        };
+        if options.tts {
+            let limit = options.max_tokens.unwrap_or(2048);
+            let count = engine.synthesize(
+                options.prompt.as_deref().unwrap_or_default(),
+                reference.as_deref(),
+                options.temperature.unwrap_or(0.8),
+                seed,
+                limit,
+                &|| false,
+                &mut emit,
+            )?;
+            if count == limit {
+                eprintln!("MiniCPM-o reached the speech code limit ({limit}). The recording may be truncated.")
+            }
+        } else {
+            let mut request = build_request()?;
+            request.sampling.seed = Some(seed);
+            let images = request
+                .images
+                .iter()
+                .map(|b| super::media::decode_image_bytes(b))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut clips = audio.into_iter().collect();
+            engine.prepare_reply(&mut request, &mut clips, reference.as_deref())?;
+            engine.reply(
+                &request,
+                &clips,
+                &images,
+                reference.as_deref(),
+                &mut StdoutSink,
+                &|| false,
+                &mut emit,
+            )?;
+            println!();
+        }
+        if samples.is_empty() {
+            return Err("MiniCPM-o generated no speech".into());
+        }
+        let wav = crate::format::wav::encode_wav_pcm16_channels(&samples, 24000, 1)?;
+        return super::write_output_atomically(out, &wav, false);
     }
-    request.images = images;
-    request.video = video;
+    let request = build_request()?;
     let mut speech = if let Some(path) = options.tts_model.as_deref() {
         super::tts::validate_tag_speech_options(options)?;
         let codec = options

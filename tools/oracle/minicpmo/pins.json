@@ -53,5 +53,95 @@
     "sha256": "ae6af22ad3b7f1a7bf667922af84b9eb3e2199cc86f402702eaf9b054054788d",
     "size": 8707877536,
     "revision": "0d51a44d8ca5cc619a787cb7c9f062bcc53e5249"
+  },
+  "assets/token2wav/campplus.onnx": {
+    "size": 28303423,
+    "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "assets/token2wav/flow.pt": {
+    "size": 623466603,
+    "sha256": "15ccff24256ff61537c7f8b51e025116b83405f3fb017b54b008fc97da115446",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "assets/token2wav/flow.yaml": {
+    "size": 1099,
+    "sha256": "723295d37bf11f5f1b896ca4f2f4c81ebc2fbb3e51b753c2507ef8461c751486",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "assets/token2wav/hift.pt": {
+    "size": 83390254,
+    "sha256": "3386cc880324d4e98e05987b99107f49e40ed925b8ecc87c1f4939432d429879",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "assets/token2wav/speech_tokenizer_v2_25hz.onnx": {
+    "size": 496082973,
+    "sha256": "d43342aa12163a80bf07bffb94c9de2e120a8df2f9917cd2f642e7f4219c6f71",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "token2wav-gguf/encoder.gguf": {
+    "size": 151339008,
+    "sha256": "7f8d265da594eaf5e1de2db8f5f1867dbcb0bb75ef5878fadf2952347116f4d0",
+    "revision": "36ff8807cc1acaae08847d6c7d28f3f960c5e035"
+  },
+  "token2wav-gguf/flow_extra.gguf": {
+    "size": 13663328,
+    "sha256": "c67611aa7d02500fe395a7798bf0bfdfb55c74d37ba93934ca74d82b4e63f78d",
+    "revision": "36ff8807cc1acaae08847d6c7d28f3f960c5e035"
+  },
+  "token2wav-gguf/flow_matching.gguf": {
+    "size": 458250240,
+    "sha256": "eda6069f3edeb5dd3a87fbf2aedb2ddd1b46f3273926c4fcf09b24476a39cab8",
+    "revision": "36ff8807cc1acaae08847d6c7d28f3f960c5e035"
+  },
+  "token2wav-gguf/hifigan2.gguf": {
+    "size": 83242816,
+    "sha256": "1b8b3bf5d8d3066aeee4324fdcdd41aefce170d0ee907645858de408d82835c2",
+    "revision": "36ff8807cc1acaae08847d6c7d28f3f960c5e035"
+  },
+  "token2wav-gguf/prompt_cache.gguf": {
+    "size": 211613152,
+    "sha256": "81fe6f541ebe0b67db06a1e395df928da47991dc9637c2cf47d6c59d5b979f2c",
+    "revision": "0a12716b4c986184389d39508cc3bf52d56bc06f"
+  },
+  "tts/MiniCPM-o-4_5-projector-F16.gguf": {
+    "size": 14948640,
+    "sha256": "4b1b5b377358a5e594a304ff6ea5d52df606a9ba7d886c4299d232f0c67dd1fd",
+    "revision": "8769d29f62777d43b4d6732fa1e4a8d30429dfc8"
+  },
+  "tts/MiniCPM-o-4_5-tts-F16.gguf": {
+    "size": 1157244416,
+    "sha256": "c7be3748a863dd6966ae7eed42600b7f41ca67affb03729ff245247f0e5ea088",
+    "revision": "8769d29f62777d43b4d6732fa1e4a8d30429dfc8"
+  },
+  "model-00004-of-00004.safetensors": {
+    "size": 2866549964,
+    "sha256": "f61addf4747c94fedcaee059e5d9918ed15543beec494404139a99f2f86c9b31",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "utils.py": {
+    "size": 95702,
+    "sha256": "0372698343830d4a96524f56a91a8cabf628fd7c57dde8b25db43eed1f6042c1",
+    "revision": "2fe207f7438aa3303085cd610fcb94005a0a84ec"
+  },
+  "tokenization_minicpmo_fast.py": {
+    "size": 3249,
+    "sha256": "c9c71d0d7ef0c113829e2d810619c9e0a69cffe04c732c4d80599b40a33bc7bf",
+    "revision": "4b496726769eda4e699918233e340b6179edbe1a"
+  },
+  "README.md": {
+    "size": 85896,
+    "sha256": "bfe6cc2c9935873b310c71b8724a950d116ed3a7dcb6973f3d0d41e4a56e221c",
+    "revision": "87cd4b2f2af6be1635479df4830f91803b48f9e9"
+  },
+  "configuration_minicpmo.py": {
+    "size": 10135,
+    "sha256": "b0c56c192d4aa57d3dc358338a4a93413b8b68e7c7a7c5b82a5af35afab1d86a",
+    "revision": "c35af0c68ac6e0f4846eeab18a65743426bac254"
+  },
+  "model.safetensors.index.json": {
+    "size": 117202,
+    "sha256": "e578de05a95804bb15237a6fd7c236414e0160cd76751da82c9f7f0d134596e7",
+    "revision": "57e2a63b47677b063558c717054de405d88a43d1"
   }
 }

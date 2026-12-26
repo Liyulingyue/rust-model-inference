@@ -7,6 +7,9 @@ use crate::ComputePool;
 use std::ops::Range;
 use std::sync::Arc;
 pub mod audio;
+pub(crate) mod conversation;
+pub(crate) mod duplex;
+pub(crate) mod speech;
 pub mod video;
 mod vision;
 
@@ -361,6 +364,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official vision GGUF and 64x4096 llama.cpp output"]
     fn red_tile_oracle() {
+        let _scope = speech::tests::compute();
         use crate::format::ggufrs::{open_model_source, ComponentRole};
         let path = std::env::var_os("MINICPMO_VISION").unwrap();
         let source = open_model_source(std::path::Path::new(&path), ComponentRole::Mmproj).unwrap();
@@ -374,6 +378,7 @@ mod tests {
     #[test]
     #[ignore = "requires audio GGUF, mono 16 kHz WAV and reference projector output"]
     fn whisper_oracle() {
+        let _scope = speech::tests::compute();
         use crate::format::ggufrs::{open_model_source, ComponentRole};
         let path = std::env::var_os("MINICPMO_AUDIO").unwrap();
         let source = open_model_source(std::path::Path::new(&path), ComponentRole::Mmproj).unwrap();
@@ -386,7 +391,7 @@ mod tests {
         compare(&actual, "MINICPMO_AUDIO_F32", 0.05);
     }
 
-    fn compare(actual: &[f32], file: &str, limit: f64) {
+    pub(super) fn compare(actual: &[f32], file: &str, limit: f64) {
         let expected = std::fs::read(std::env::var_os(file).unwrap()).unwrap();
         assert_eq!(expected.len(), actual.len() * 4);
         let mut norm = 0.;

@@ -2073,6 +2073,71 @@ fn rejects_conflicting_modes_sizes_and_server_only_input_sources() {
 }
 
 #[test]
+fn minicpmo_speech_and_duplex_share_the_bundle_only() {
+    let dir = std::env::temp_dir().join(format!("minicpmo-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let check = |flags: &[&str]| {
+        let mut values = vec![
+            "rmi",
+            "--model",
+            "omni.gguf",
+            "--tts-model",
+            "tts.gguf",
+            "--tts-mmproj",
+            dir.to_str().unwrap(),
+        ];
+        values.extend_from_slice(flags);
+        validate_cli_options(&parse_cli_options(&args(&values))?)
+    };
+    let live = ["--audio-mmproj", "mic.gguf", "--duplex"];
+    assert!(check(&live).is_err());
+    let marker = dir.join("flow_matching.gguf");
+    std::fs::write(&marker, []).unwrap();
+    check(&live).unwrap();
+    check(&["--audio-mmproj", "mic.gguf", "--serve"]).unwrap();
+    check(&["--tts", "--prompt", "Hello", "--out", "read.wav"]).unwrap();
+    check(&[
+        "--tts",
+        "--prompt",
+        "Hello",
+        "--audio-mmproj",
+        "mic.gguf",
+        "--ref-audio",
+        "voice.wav",
+        "--out",
+        "read.wav",
+    ])
+    .unwrap();
+    check(&[
+        "--mmproj",
+        "frame.gguf",
+        "--image",
+        "red.png",
+        "--prompt",
+        "Color?",
+        "--out",
+        "reply.wav",
+    ])
+    .unwrap();
+    assert!(check(&["--duplex"]).is_err());
+    assert!(check(&[
+        "--duplex",
+        "--audio-mmproj",
+        "mic.gguf",
+        "--prompt",
+        "Hello"
+    ])
+    .is_err());
+    assert!(check(&["--duplex", "--audio-mmproj", "mic.gguf", "--out", "a.wav"]).is_err());
+    std::fs::remove_file(marker).unwrap();
+    let cache = dir.join("prompt_cache.gguf");
+    std::fs::write(&cache, []).unwrap();
+    check(&live).unwrap(); // Leave missing flow tensors to the component loader.
+    std::fs::remove_file(cache).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn edgeinstant_voice_cli_routes_and_conflicts() {
     let parse = |flags: &[&str]| {
         let mut values = vec![

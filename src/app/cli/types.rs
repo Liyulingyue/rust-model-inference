@@ -279,6 +279,16 @@ pub struct JevBlockInput {
 }
 
 impl CliOptions {
+    /// Distinguish Token2Wav from ordinary GGUF-RS component directories.
+    pub fn has_token2wav(&self) -> bool {
+        self.tts_model.is_some()
+            && self.tts_mmproj.as_deref().is_some_and(|path| {
+                ["flow_matching.gguf", "flow_extra.gguf", "prompt_cache.gguf"]
+                    .iter()
+                    .any(|name| path.join(name).is_file())
+            })
+    }
+
     pub fn compute_policy(&self) -> crate::compute::ComputePolicy {
         self.compute.unwrap_or(if self.gpu {
             crate::compute::ComputePolicy::Auto

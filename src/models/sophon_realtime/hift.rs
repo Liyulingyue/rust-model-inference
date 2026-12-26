@@ -557,7 +557,7 @@ fn elu(values: &mut [f64]) {
         }
     }
 }
-fn leaky(values: &mut [f32], slope: f32) {
+pub(crate) fn leaky(values: &mut [f32], slope: f32) {
     for x in values {
         if *x < 0.0 {
             *x *= slope;
@@ -571,7 +571,7 @@ fn add(left: &mut [f32], right: &[f32]) -> Result<(), String> {
     crate::ops::vec_add_into(right, left);
     Ok(())
 }
-fn snake(values: &mut [f32], frames: usize, alpha: &[f32]) -> Result<(), String> {
+pub(crate) fn snake(values: &mut [f32], frames: usize, alpha: &[f32]) -> Result<(), String> {
     if frames == 0 || values.len() != frames * alpha.len() {
         return Err("invalid Snake dimensions".into());
     }
@@ -608,7 +608,11 @@ fn nearest(
         .flat_map(|&v| std::iter::repeat_n(v, scale))
         .collect())
 }
-fn reflect_left_one(input: &[f32], channels: usize, frames: usize) -> Result<Vec<f32>, String> {
+pub(crate) fn reflect_left_one(
+    input: &[f32],
+    channels: usize,
+    frames: usize,
+) -> Result<Vec<f32>, String> {
     if frames < 2 || input.len() != channels * frames {
         return Err("HiFT reflection requires at least 2 frames".into());
     }
@@ -709,7 +713,7 @@ fn hann() -> [f32; 16] {
         (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / 16.0).cos()) as f32
     })
 }
-fn source_spectrum(source: &[f32]) -> Result<(Vec<f32>, usize), String> {
+pub(crate) fn source_spectrum(source: &[f32]) -> Result<(Vec<f32>, usize), String> {
     if source.len() <= 8 {
         return Err("HiFT excitation too short for reflection STFT".into());
     }
@@ -739,7 +743,7 @@ fn source_spectrum(source: &[f32]) -> Result<(Vec<f32>, usize), String> {
     }
     Ok((output, frames))
 }
-fn waveform(spectral: &[f32], frames: usize) -> Result<Vec<f32>, String> {
+pub(crate) fn waveform(spectral: &[f32], frames: usize) -> Result<Vec<f32>, String> {
     if frames < 2 || spectral.len() != 18 * frames {
         return Err("invalid HiFT output spectrum".into());
     }

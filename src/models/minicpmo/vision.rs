@@ -15,6 +15,56 @@ pub(super) struct Encoder<'a> {
     pub(super) pool: &'a Arc<ComputePool>,
 }
 
+// Every query in these non-causal encoders sees the same key window.
+// Split only the queries, keeping the shared CPU kernel's reduction order.
+pub(super) fn attend(
+    pool: &ComputePool,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    width: usize,
+    heads: usize,
+) -> Result<Vec<f32>, String> {
+    let dim = width / heads;
+    let run = |rows: &[f32]| {
+        attention_on_cpu(
+            rows,
+            k,
+            v,
+            AttentionSpec {
+                query_tokens: rows.len() / width,
+                key_tokens: k.len() / width,
+                query_heads: heads,
+                key_value_heads: heads,
+                head_dim: dim,
+                causal: false,
+                scale: (dim as f32).sqrt().recip(),
+            },
+        )
+    };
+    let span = (q.len() / width).div_ceil(pool.n_threads()).max(4) * width;
+    if q.len() <= span {
+        return run(q);
+    }
+    let parts: Vec<_> = q
+        .chunks(span)
+        .map(|rows| (rows, std::sync::OnceLock::new()))
+        .collect();
+    pool.compute(|i, _| {
+        if let Some((rows, part)) = parts.get(i) {
+            part.get_or_init(|| run(rows));
+        }
+    });
+    let mut output = Vec::with_capacity(q.len());
+    for (_, part) in parts {
+        output.extend(
+            part.into_inner()
+                .ok_or("Missing encoder attention rows")??,
+        );
+    }
+    Ok(output)
+}
+
 impl Encoder<'_> {
     pub(super) fn norm(
         &self,
@@ -42,32 +92,67 @@ impl Encoder<'_> {
         output: usize,
         bias: bool,
     ) -> Result<Vec<f32>, String> {
-        let linear = Linear::from_source(
+        self.forward(&self.projection(name, input, output, bias)?, x)
+    }
+
+    fn projection(
+        &self,
+        name: &str,
+        input: usize,
+        output: usize,
+        bias: bool,
+    ) -> Result<Linear<'_>, String> {
+        Linear::from_source(
             self.source,
             &format!("{name}.weight"),
             bias.then(|| format!("{name}.bias")).as_deref(),
             input,
             output,
-        )?;
-        self.forward(&linear, x)
+        )?
+        .with_weight_only()
     }
 
     pub(super) fn forward(&self, linear: &Linear<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
-        let rows = x.len() / linear.n_in();
+        self.project_group([linear], x).map(|[out]| out)
+    }
+
+    pub(super) fn qkv(
+        &self,
+        prefix: &str,
+        x: &[f32],
+        width: usize,
+    ) -> Result<[Vec<f32>; 3], String> {
+        let load = |suffix| self.projection(&format!("{prefix}{suffix}"), width, width, true);
+        self.project_group([&load("q")?, &load("k")?, &load("v")?], x)
+    }
+
+    fn project_group<const N: usize>(
+        &self,
+        layers: [&Linear<'_>; N],
+        x: &[f32],
+    ) -> Result<[Vec<f32>; N], String> {
+        let rows = x.len() / layers[0].n_in();
         let policy = crate::compute::ComputePolicy::legacy();
         if policy == crate::compute::ComputePolicy::Cpu {
-            return linear.forward(self.pool, x, rows);
+            let mut outputs = std::array::from_fn(|_| Vec::new());
+            for (out, linear) in outputs.iter_mut().zip(layers) {
+                *out = linear.forward_tiled(self.pool, x, rows)?;
+            }
+            return Ok(outputs);
         }
         // Keep activations in F32 for the F16 towers. The default F16
         // activation binding selects a CPU-only reduction on strict Vulkan.
         let mut executor = crate::compute::linear::LinearExecutor::new(
             policy,
-            vec![linear.weight_only_binding()],
+            layers
+                .iter()
+                .map(|linear| linear.weight_only_binding())
+                .collect(),
             rows,
             self.pool.clone(),
         )
         .map_err(|e| e.to_string())?;
-        Linear::forward_group([linear], &mut executor, x, rows).map(|[out]| out)
+        Linear::forward_group(layers, &mut executor, x, rows)
     }
 
     fn attention(
@@ -79,22 +164,15 @@ impl Encoder<'_> {
         width: usize,
         heads: usize,
     ) -> Result<Vec<f32>, String> {
-        let dim = width / heads;
         let project =
             |suffix: &str, x| self.project(&format!("{name}{suffix}"), x, width, width, true);
-        let mixed = attention_on_cpu(
+        let mixed = attend(
+            self.pool,
             &project("q", q)?,
             &project("k", k)?,
             &project("v", v)?,
-            AttentionSpec {
-                query_tokens: q.len() / width,
-                key_tokens: k.len() / width,
-                query_heads: heads,
-                key_value_heads: heads,
-                head_dim: dim,
-                causal: false,
-                scale: (dim as f32).sqrt().recip(),
-            },
+            width,
+            heads,
         )?;
         project("out", &mixed)
     }
@@ -199,4 +277,25 @@ pub(super) fn encode(
     }
     let encoder = Encoder { source, pool };
     encoder.resample(&encoder.tower(tile, w, h)?, w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_splits_queries_without_splitting_the_key_window() {
+        let rows = |n| {
+            (0..n * 128)
+                .map(|x| (x as f32 * 0.04).sin())
+                .collect::<Vec<_>>()
+        };
+        let (q, k, v) = (rows(19), rows(71), rows(71));
+        let serial = attend(&ComputePool::new(1), &q, &k, &v, 128, 2).unwrap();
+        let parallel = attend(&ComputePool::new(4), &q, &k, &v, 128, 2).unwrap();
+        assert_eq!(parallel.len(), q.len());
+        for (a, b) in parallel.iter().zip(serial) {
+            assert!((a - b).abs() < 1e-6)
+        }
+    }
 }

@@ -2,7 +2,7 @@
 use super::{vision::Encoder, WIDTH};
 use crate::core::tensor::TensorSource;
 use crate::ops::audio::frontend::{periodic_hann_window, reflect_pad, RealFft, FFT_SIZE, HOP};
-use crate::ops::nn::{attention_on_cpu, load_float_values, AttentionSpec};
+use crate::ops::nn::load_float_values;
 use crate::ops::{dot_f32, gelu_erf_inplace, vec_add_into, vec_scaled_add_inplace};
 use crate::ComputePool;
 use std::sync::Arc;
@@ -70,7 +70,15 @@ pub fn expand(prompt: &[u32], clips: &[Vec<f32>], budget: usize) -> Result<Vec<u
 
 fn log_mel(source: &dyn TensorSource, samples: &[f32]) -> Result<Vec<f32>, String> {
     let n = frames(samples.len())?;
-    let filters = source
+    let filters = whisper_filters(source)?;
+    // The official feature extractor pads to 30 s before STFT and trims after it.
+    let mut wave = samples.to_vec();
+    wave.resize(480000, 0.);
+    whisper_features(&wave, &filters, n)
+}
+
+fn whisper_filters(source: &dyn TensorSource) -> Result<Vec<f32>, String> {
+    source
         .metadata("filters")
         .and_then(|v| v.to_arr())
         .filter(|a| a.len() == MELS * BINS)
@@ -80,18 +88,26 @@ fn log_mel(source: &dyn TensorSource, samples: &[f32]) -> Result<Vec<f32>, Strin
             v.to_f64()
                 .map(|f| f as f32)
                 .filter(|x| x.is_finite())
-                .ok_or("invalid mel coefficient")
+                .ok_or_else(|| "invalid mel coefficient".to_owned())
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    // The official feature extractor pads to 30 s before STFT and trims after it.
-    let mut wave = samples.to_vec();
-    wave.resize(480000, 0.);
-    let padded = reflect_pad(&wave).map_err(|e| format!("{e:?}"))?;
+        .collect()
+}
+
+pub(super) fn whisper_features(
+    wave: &[f32],
+    filters: &[f32],
+    n: usize,
+) -> Result<Vec<f32>, String> {
+    mel_rows(wave, filters, n, true)
+}
+
+fn mel_rows(wave: &[f32], filters: &[f32], n: usize, dynamic: bool) -> Result<Vec<f32>, String> {
+    let padded = reflect_pad(wave).map_err(|e| format!("{e:?}"))?;
     let hann = periodic_hann_window();
     let mut fft = RealFft::new(FFT_SIZE).map_err(|e| format!("{e:?}"))?;
     let mut power = [0.; BINS];
     let mut row = [0.; FFT_SIZE];
-    let mut mel = Vec::with_capacity(n * MELS);
+    let mut mel = Vec::with_capacity(n * (filters.len() / BINS));
     for i in 0..n {
         for j in 0..FFT_SIZE {
             row[j] = padded[i * HOP + j] * hann[j];
@@ -101,7 +117,11 @@ fn log_mel(source: &dyn TensorSource, samples: &[f32]) -> Result<Vec<f32>, Strin
             mel.push(dot_f32(&power, filter, BINS).max(1e-10).log10())
         }
     }
-    let floor = mel.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 8.;
+    let floor = if dynamic {
+        mel.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 8.
+    } else {
+        -10.
+    };
     for value in &mut mel {
         *value = ((*value).max(floor) + 4.) / 4.;
     }
@@ -109,12 +129,14 @@ fn log_mel(source: &dyn TensorSource, samples: &[f32]) -> Result<Vec<f32>, Strin
 }
 
 impl Encoder<'_> {
-    fn convolution(
+    pub(super) fn convolution(
         &self,
         name: &str,
         input: &[f32],
         width: usize,
         stride: usize,
+        out: usize,
+        ty: crate::core::tensor::GGMLType,
     ) -> Result<Vec<f32>, String> {
         let rows = input.len() / width;
         let mut windows = vec![0.; rows.div_ceil(stride) * width * 3];
@@ -129,7 +151,7 @@ impl Encoder<'_> {
             }
         }
         let name_weight = format!("{name}.weight");
-        let dims = [3, width as u64, DIM as u64];
+        let dims = [3, width as u64, out as u64];
         let info = self
             .source
             .tensor_info(&name_weight)
@@ -139,22 +161,30 @@ impl Encoder<'_> {
             .tensor_slice(&name_weight)
             .ok_or("missing audio convolution data")?;
         if info.dims != dims
-            || info.ggml_type != crate::core::tensor::GGMLType::F16
+            || info.ggml_type != ty
             || info.checked_nbytes() != Some(data.len() as u64)
         {
             return Err(format!("Invalid convolution: {name}"));
         }
         let weight = crate::ops::kernel::Weight::from_quantized(
-            crate::ops::kernel::QuantizedTensor::from_bytes(data, info.ggml_type, 3 * width, DIM),
+            crate::ops::kernel::QuantizedTensor::from_bytes(data, info.ggml_type, 3 * width, out),
         );
-        let bias = load_float_values(self.source, &format!("{name}.bias"), &[1, DIM as u64])?;
+        let key = format!("{name}.bias");
+        let bias = self
+            .source
+            .tensor_info(&key)
+            .ok_or("missing audio convolution bias")?;
+        if bias.dims != [out as u64] && bias.dims != [1, out as u64] {
+            return Err(format!("Invalid convolution bias: {key}"));
+        }
+        let bias = load_float_values(self.source, &key, &bias.dims)?;
         let linear = crate::ops::nn::Linear::from_weight(weight, Some(bias))?;
         let mut out = self.forward(&linear, &windows)?;
         gelu_erf_inplace(&mut out);
         Ok(out)
     }
 
-    fn block(&self, index: usize, x: &mut [f32]) -> Result<(), String> {
+    fn block(&self, index: usize, x: &mut [f32], cache: &mut AudioKv) -> Result<(), String> {
         let prefix = format!("encoder.blocks.{index}");
         let n = x.len() / DIM;
         let a = self.norm(&format!("{prefix}.attn_ln"), x, DIM, 1e-5)?;
@@ -162,25 +192,20 @@ impl Encoder<'_> {
             self.project(&format!("{prefix}.attn.{name}"), input, DIM, DIM, bias)
         };
         let q = proj("query", &a, true)?;
-        let k = proj("key", &a, false)?;
-        let v = proj("value", &a, true)?;
+        let past = cache.keys.len() / DIM;
+        cache.keys.extend(proj("key", &a, false)?);
+        cache.values.extend(proj("value", &a, true)?);
         let mut mixed = Vec::with_capacity(x.len());
         // Each query sees the current second and all earlier chunks.
         for (i, chunk) in q.chunks(CHUNK * DIM).enumerate() {
-            let end = ((i + 1) * CHUNK).min(n);
-            mixed.extend(attention_on_cpu(
+            let end = past + ((i + 1) * CHUNK).min(n);
+            mixed.extend(super::vision::attend(
+                self.pool,
                 chunk,
-                &k[..end * DIM],
-                &v[..end * DIM],
-                AttentionSpec {
-                    query_tokens: chunk.len() / DIM,
-                    key_tokens: end,
-                    query_heads: 16,
-                    key_value_heads: 16,
-                    head_dim: 64,
-                    scale: 0.125,
-                    causal: false,
-                },
+                &cache.keys[..end * DIM],
+                &cache.values[..end * DIM],
+                DIM,
+                16,
             )?);
         }
         vec_add_into(&proj("out", &mixed, true)?, x);
@@ -201,14 +226,32 @@ pub(super) fn encode(
     samples: &[f32],
 ) -> Result<Vec<f32>, String> {
     let enc = Encoder { source, pool };
-    let first = enc.convolution("encoder.conv1", &log_mel(source, samples)?, MELS, 1)?;
-    let mut x = enc.convolution("encoder.conv2", &first, DIM, 2)?;
+    let first = enc.convolution(
+        "encoder.conv1",
+        &log_mel(source, samples)?,
+        MELS,
+        1,
+        DIM,
+        crate::core::tensor::GGMLType::F16,
+    )?;
+    let mut x = enc.convolution(
+        "encoder.conv2",
+        &first,
+        DIM,
+        2,
+        DIM,
+        crate::core::tensor::GGMLType::F16,
+    )?;
     let positions = load_float_values(source, "encoder.positional_embedding", &[1024, 1500])?;
     vec_add_into(&positions[..x.len()], &mut x);
     for layer in 0..24 {
-        enc.block(layer, &mut x)?
+        enc.block(layer, &mut x, &mut AudioKv::default())?
     }
-    let hidden = enc.norm("encoder.ln_post", &x, DIM, 1e-5)?;
+    project(&enc, &x)
+}
+
+fn project(enc: &Encoder<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
+    let hidden = enc.norm("encoder.ln_post", x, DIM, 1e-5)?;
     let mut ff = enc.project("audio_projector.linear1", &hidden, DIM, WIDTH, true)?;
     for v in &mut ff {
         *v = v.max(0.);
@@ -226,9 +269,118 @@ pub(super) fn encode(
     Ok(out)
 }
 
+#[derive(Default)]
+struct AudioKv {
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+
+/// 1 s microphone units. The first 1035 ms are left padded and aligned
+/// to a 10 ms hop. The remaining 5 ms are carried into the next unit.
+#[derive(Default)]
+pub(super) struct AudioStream {
+    wave: Vec<f32>,
+    carry: Vec<f32>,
+    layers: [AudioKv; 24],
+}
+
+impl AudioStream {
+    pub(super) fn append(
+        &mut self,
+        source: &dyn TensorSource,
+        pool: &Arc<ComputePool>,
+        pcm: &[f32],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>, String> {
+        if pcm.len() != 16_000 || pcm.iter().any(|x| !x.is_finite() || x.abs() > 1.) {
+            return Err("MiniCPM-o duplex requires one second of mono audio at 16 kHz".into());
+        }
+        let first = self.wave.is_empty();
+        if first {
+            self.wave.resize(560, 0.)
+        }
+        self.wave.append(&mut self.carry);
+        self.wave.extend_from_slice(&pcm[..15920]);
+        self.carry.extend_from_slice(&pcm[15920..]);
+        if self.wave.len() >= 480000 {
+            self.wave.drain(..160000);
+        }
+        let n = self.wave.len() / HOP;
+        let features = mel_rows(
+            &self.wave,
+            &whisper_filters(source)?,
+            n,
+            self.wave.len() >= 80000,
+        )?;
+        let mel = &features[(n - if first { 103 } else { 105 }) * MELS..(n - 1) * MELS];
+        let enc = Encoder { source, pool };
+        let y = enc.convolution(
+            "encoder.conv1",
+            mel,
+            MELS,
+            1,
+            DIM,
+            crate::core::tensor::GGMLType::F16,
+        )?;
+        let conv = enc.convolution(
+            "encoder.conv2",
+            &y,
+            DIM,
+            2,
+            DIM,
+            crate::core::tensor::GGMLType::F16,
+        )?;
+        let mut x = conv[usize::from(!first) * DIM..conv.len() - DIM].to_vec();
+        let mut past = self.layers[0].keys.len() / DIM;
+        if past + conv.len() / DIM >= 1500 {
+            self.layers = Default::default();
+            past = 0;
+        }
+        let pos = load_float_values(source, "encoder.positional_embedding", &[1024, 1500])?;
+        vec_add_into(&pos[past * DIM..(past + CHUNK) * DIM], &mut x);
+        for (i, cache) in self.layers.iter_mut().enumerate() {
+            if cancel() {
+                return Err("audio streaming cancelled".into());
+            }
+            enc.block(i, &mut x, cache)?;
+        }
+        project(&enc, &x)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires audio weights and streaming reference units"]
+    fn streaming_whisper_oracle() {
+        let _scope = super::super::speech::tests::compute();
+        use crate::format::ggufrs::{open_model_source, ComponentRole};
+        let source = open_model_source(
+            std::path::Path::new(&std::env::var_os("MINICPMO_AUDIO").unwrap()),
+            ComponentRole::Mmproj,
+        )
+        .unwrap();
+        let wave = std::fs::read(std::env::var_os("MINICPMO_WAV").unwrap()).unwrap();
+        let pcm = crate::ops::audio::frontend::decode_pcm16_wav(&wave).unwrap();
+        let mut state = AudioStream::default();
+        let pool = Arc::new(ComputePool::new(8));
+        let mut out = vec![];
+        let bytes = std::fs::metadata(std::env::var_os("MINICPMO_STREAM_F32").unwrap())
+            .unwrap()
+            .len() as usize;
+        let units = bytes / (10 * WIDTH * 4);
+        assert!((1..=pcm.len() / 16000).contains(&units));
+        for unit in pcm.chunks_exact(16000).take(units) {
+            out.extend(
+                state
+                    .append(source.as_ref(), &pool, unit, &|| false)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(out.len(), units * 10 * WIDTH);
+        super::super::tests::compare(&out, "MINICPMO_STREAM_F32", 0.05);
+    }
     #[test]
     fn clipped_inputs_fail_before_looking_up_weights() {
         assert!(frames(0).is_err());
