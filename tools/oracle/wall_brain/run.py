@@ -20,6 +20,7 @@ TRACES = (
     "greedy_token_ids",
     "video.frame_indices",
     "vulkan.submissions",
+    "prefill_limit",
 )
 CONTEXT = "The robot holds a red square."
 QUESTION = "What is the color?"
@@ -27,7 +28,7 @@ OPTIONS = ["red", "blue"]
 
 
 def environment(trace, logits):
-    names = [f"qwen35.{k}" for k in TRACES if k != "logits" or logits]
+    names = [f"wall_brain.{k}" for k in TRACES if k != "logits" or logits]
     return dict(
         os.environ, RMI_PARITY_TRACE=str(trace), RMI_PARITY_FILTER=",".join(names)
     )
@@ -162,7 +163,11 @@ def main():
     def save(key, start, result):
         seconds = time.perf_counter() - start
         print(key, round(seconds, 3), str(result)[:240], flush=True)
-        results[key] = {"seconds": seconds, "result": result}
+        results[key] = {
+            "seconds": seconds,
+            "result": result,
+            "prefill_limit": args.prefill_batch_size,
+        }
         (out / "results.json").write_text(
             json.dumps(results, ensure_ascii=False, indent=2)
         )

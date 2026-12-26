@@ -19,6 +19,11 @@ pub(crate) use weights::{load, validate_components};
 use weights::{IMAGE, VIDEO};
 const FACTOR: usize = 32;
 
+#[cfg(feature = "parity-trace")]
+pub(crate) fn outer_trace_scope() -> crate::models::qwen35::trunk::trace::OuterTraceScope {
+    crate::models::qwen35::trunk::trace::OuterTraceScope::new("wall_brain.")
+}
+
 pub(crate) fn user_prompt(
     text: &str,
     images: usize,

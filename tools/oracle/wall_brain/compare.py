@@ -54,7 +54,7 @@ def traces(path):
 
 
 def values(records, key, field):
-    return [r[field] for r in records if r["name"] == "qwen35." + key]
+    return [r[field] for r in records if r["name"] == "wall_brain." + key]
 
 
 def logits(records):
@@ -106,12 +106,16 @@ def compare(root, same, original, compute, cpu=None):
             records = []
             for event in stream:
                 records.append(event)
-                if (chat and event["name"] == "qwen35.greedy_token_ids") or (
+                if (chat and event["name"] == "wall_brain.greedy_token_ids") or (
                     not chat
                     and len(values(records, "vulkan.submissions", "usize_values")) == 3
                 ):
                     break
         submits = [v[0] for v in values(records, "vulkan.submissions", "usize_values")]
+        if values(records, "prefill_limit", "usize_values") != [
+            [entry["prefill_limit"]]
+        ]:
+            raise ValueError(f"{key}: parity trace changed the session's prefill limit")
         if len(submits) < 3:
             raise ValueError(f"{key}: build with --features vulkan,parity-trace")
         row = {

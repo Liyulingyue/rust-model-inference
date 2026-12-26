@@ -1560,7 +1560,7 @@ impl HybridTextRuntime {
 
     #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
     fn trace_submissions(&self) {
-        let name = "qwen35.vulkan.submissions";
+        let name = "wall_brain.vulkan.submissions";
         if crate::parity_trace::enabled(name) && self.is_wall_brain() {
             let submits = self
                 .compute
@@ -1690,6 +1690,8 @@ impl TextRuntime for HybridTextRuntime {
         if !self.is_wall_brain() {
             return Err("this text runtime does not support candidate scoring".into());
         }
+        #[cfg(feature = "parity-trace")]
+        let _trace = crate::models::wall_brain::outer_trace_scope();
         let _scope = self.compute.enter_legacy_scope();
         #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
         self.trace_submissions();
@@ -1705,6 +1707,12 @@ impl TextRuntime for HybridTextRuntime {
             self.compute,
             self.kv_format,
         )?;
+        #[cfg(feature = "parity-trace")]
+        crate::parity_trace::report(crate::parity_trace::usize_values(
+            "wall_brain.prefill_limit",
+            &[1],
+            &[session.capture_batch_size()],
+        ));
         let logits = match embeddings {
             Some(rows) => session.step(&rows, ids.len(), &positions),
             None => session.step_with_tokens(&ids, &positions),
@@ -1712,9 +1720,9 @@ impl TextRuntime for HybridTextRuntime {
         #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
         self.trace_submissions();
         #[cfg(feature = "parity-trace")]
-        if crate::parity_trace::enabled("qwen35.jev.logits") {
+        if crate::parity_trace::enabled("wall_brain.jev.logits") {
             crate::parity_trace::report(crate::parity_trace::checkpoint(
-                "qwen35.jev.logits",
+                "wall_brain.jev.logits",
                 None,
                 &[logits.len()],
                 &logits,
@@ -1818,6 +1826,10 @@ impl TextRuntime for HybridTextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.compute.enter_legacy_scope();
+        #[cfg(feature = "parity-trace")]
+        let _trace = self
+            .is_wall_brain()
+            .then(crate::models::wall_brain::outer_trace_scope);
         // A Qwen4 request must not silently fall back to plain decoding when
         // the server was started with --mtp-draft.
         self.validate_temperature(request.sampling.temperature)?;
@@ -1833,9 +1845,9 @@ impl TextRuntime for HybridTextRuntime {
         #[cfg(feature = "parity-trace")]
         if self.is_wall_brain() {
             use crate::parity_trace::{report, token_ids, usize_values};
-            report(token_ids("qwen35.prompt_ids", &prefill_ids));
+            report(token_ids("wall_brain.prompt_ids", &prefill_ids));
             report(usize_values(
-                "qwen35.mrope_positions",
+                "wall_brain.mrope_positions",
                 &[prefill_positions.len(), 4],
                 prefill_positions.as_flattened(),
             ));
@@ -1943,6 +1955,14 @@ impl TextRuntime for HybridTextRuntime {
                 dspark_drafts > 0 || self.mtp_draft > 0,
             )?
         };
+        #[cfg(feature = "parity-trace")]
+        if self.is_wall_brain() {
+            crate::parity_trace::report(crate::parity_trace::usize_values(
+                "wall_brain.prefill_limit",
+                &[1],
+                &[session.capture_batch_size()],
+            ));
+        }
         let eos_id = self.tokenizer.eos_id();
         let im_end_id = self.tokenizer.special_token_id("im_end");
         let mut decoder = self.tokenizer.streaming_decoder(false);
@@ -1988,9 +2008,9 @@ impl TextRuntime for HybridTextRuntime {
             #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
             self.trace_submissions();
             #[cfg(feature = "parity-trace")]
-            if crate::parity_trace::enabled("qwen35.logits") && self.is_wall_brain() {
+            if crate::parity_trace::enabled("wall_brain.logits") && self.is_wall_brain() {
                 crate::parity_trace::report(crate::parity_trace::checkpoint_at(
-                    "qwen35.logits",
+                    "wall_brain.logits",
                     None,
                     Some(step),
                     &[logits.len()],
@@ -2155,7 +2175,7 @@ impl TextRuntime for HybridTextRuntime {
         #[cfg(feature = "parity-trace")]
         if self.is_wall_brain() {
             crate::parity_trace::report(crate::parity_trace::token_ids(
-                "qwen35.greedy_token_ids",
+                "wall_brain.greedy_token_ids",
                 &token_ids,
             ));
         }

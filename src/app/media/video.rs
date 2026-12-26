@@ -262,7 +262,7 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
         if edgeinstant {
             "edgeinstant.video.frame_indices"
         } else if arch == "qwen35" {
-            "qwen35.video.frame_indices"
+            "wall_brain.video.frame_indices"
         } else {
             "sophon.video.frame_indices"
         },
