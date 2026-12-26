@@ -1,0 +1,57 @@
+{
+  "config.json": {
+    "sha256": "b0c03cf9f0cfc1178ade50e4ba62727ca7a77aa6a6a71eda6668d8f289e96c1d",
+    "size": 6439,
+    "revision": "3738fda81427611283513622279b8e1db5192111"
+  },
+  "modeling_minicpmo.py": {
+    "sha256": "25359f891d1aa81de16b51a24a97b8c8262b83ce3920c36b92be441fde8e4282",
+    "size": 214356,
+    "revision": "438cf37032d6a94b57d7d7a6cb6eda040c4cc922"
+  },
+  "modeling_navit_siglip.py": {
+    "sha256": "1a40a58cb7dfa93f723685f860d1cf3caf3a0ecf52b7904db0c4007aacd1536f",
+    "size": 42559,
+    "revision": "53bbc51f6deecc968a224f24ebab2ec2d696012d"
+  },
+  "preprocessor_config.json": {
+    "sha256": "10350f12d5636b24e19265d72c5543b462251f54ca18afaa147f6f2ece9591e0",
+    "size": 842,
+    "revision": "a3859dcfba5e2699bb540de9dbd66924731d9224"
+  },
+  "processing_minicpmo.py": {
+    "sha256": "3a1f017339b92c2fa768d7737db76cc4689d2280b68a71866b06f7dedc8ac1c2",
+    "size": 67284,
+    "revision": "ed1892166c319f460d571d2f8e78c4b761dd65a1"
+  },
+  "tokenizer.json": {
+    "sha256": "6d55eb34389b8c87403763cc1d80447d91c85c7cd39cd5e3c0dc2d49edad989d",
+    "size": 11437712,
+    "revision": "496083694b409d50c08fda063a09faa11bb03d62"
+  },
+  "tokenizer_config.json": {
+    "sha256": "cb1325fdb3b0b9f38b64607399d3e163fbe32bf49c273c229755a0dbce83f813",
+    "size": 101726,
+    "revision": "5b0ab117f3e6ec45027fef35a89b2c1ad44fcefc"
+  },
+  "MiniCPM-o-4_5-Q4_K_M.gguf": {
+    "sha256": "1237a97ee081b8abebc47aa7dad565701e8f5f904cdc92f6723ac4281bbc0932",
+    "size": 5026714400,
+    "revision": "616a214bf53b6f9c1e3e8432a1f10108de49a090"
+  },
+  "audio/MiniCPM-o-4_5-audio-F16.gguf": {
+    "sha256": "d5b188ac7feaf98e17175c3f9bd14bf269301bfd187439fdaa3e3a494fc32ef7",
+    "size": 660167904,
+    "revision": "f3c94d101d49bf1b79b66eebcb1572bcddc2fb63"
+  },
+  "vision/MiniCPM-o-4_5-vision-F16.gguf": {
+    "sha256": "1453678cc4e4fe18de241952962e234f265cb8dda780773526103ab8ba82f421",
+    "size": 1095113184,
+    "revision": "191ff925987753f339e3c520b66271bd9c4313cc"
+  },
+  "MiniCPM-o-4_5-Q8_0.gguf": {
+    "sha256": "ae6af22ad3b7f1a7bf667922af84b9eb3e2199cc86f402702eaf9b054054788d",
+    "size": 8707877536,
+    "revision": "0d51a44d8ca5cc619a787cb7c9f062bcc53e5249"
+  }
+}

@@ -34,19 +34,20 @@ pub fn run_chat_runtime(
         .resolve(&|k| options.source.metadata(k).cloned())?
         .ok_or("image model requires a chat template")?;
     let sophon = crate::models::sophon_realtime::is_thinker(options.source.as_ref());
+    let minicpmo = crate::models::minicpmo::matches(options.source.as_ref());
     let ids = crate::prompt::jinja::render_tokens(
         options.tokenizer.as_ref(),
         &template,
         &[crate::prompt::jinja::ChatMessage {
             role: "user".into(),
-            content: if image.is_some() {
+            content: if image.is_some() && !minicpmo {
                 serde_json::json!([{"type":"image"},{"type":"text","text":prompt}])
             } else {
                 serde_json::json!(prompt)
             },
         }],
         true,
-        Some(thinking.unwrap_or(!sophon)),
+        Some(thinking.unwrap_or(!sophon && !minicpmo)),
     )?;
     if sophon && image.is_some() {
         let marker = options

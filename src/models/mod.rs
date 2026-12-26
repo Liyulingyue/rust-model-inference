@@ -52,6 +52,7 @@ pub mod llama;
 pub mod mage_vl;
 pub mod mellum;
 pub mod minicpm5_moe;
+pub mod minicpmo;
 pub mod minicpmv;
 pub mod motubrain2;
 pub mod nemotron_h;

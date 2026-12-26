@@ -118,6 +118,56 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    let minicpmo = crate::models::minicpmo::matches(source);
+    let enable_thinking = enable_thinking.or_else(|| minicpmo.then_some(false));
+    if minicpmo && messages.iter().any(|m| !m.images.is_empty()) {
+        if !tools.is_empty()
+            || messages
+                .iter()
+                .any(|m| !m.calls.is_empty() || m.role == "tool" || m.call_id.is_some())
+        {
+            return Err("MiniCPM-o image turns cannot include tools".into());
+        }
+        let mut turns = Vec::new();
+        let mut images = Vec::new();
+        for message in messages {
+            if message.text.contains("<image>") {
+                return Err("MiniCPM-o reserves <image> for attached images".into());
+            }
+            if !message.images.is_empty() && message.role != "user" {
+                return Err("MiniCPM-o images require a user message".into());
+            }
+            let mut content = String::new();
+            let mut start = 0;
+            for image in &message.images {
+                let end = image.text_offset.unwrap_or(0);
+                content.push_str(
+                    message
+                        .text
+                        .get(start..end)
+                        .ok_or("invalid image/text content order")?,
+                );
+                content.push_str("<image>");
+                images.push(image.bytes.clone());
+                start = end;
+            }
+            content.push_str(&message.text[start..]);
+            turns.push(crate::prompt::jinja::ChatMessage::text(
+                &message.role,
+                &content,
+            ));
+        }
+        let ids = crate::prompt::jinja::conversation_tokens_with(
+            tokenizer,
+            compiled_jinja,
+            &turns,
+            true,
+            enable_thinking,
+        )?
+        .ok_or("MiniCPM-o requires its chat template")?;
+        crate::models::minicpmo::verify_images(&ids, images.len())?;
+        return Ok((ids, images));
+    }
     if let Some(model) = template_text::for_arch(arch) {
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err(format!("Architecture {arch} does not support image input"));

@@ -1,0 +1,42 @@
+{
+  "date": "2026-12-26",
+  "host": "Apple M3 Max",
+  "os": "27.3",
+  "threads": 8,
+  "prompt_tokens": 26,
+  "generated_tokens": 14,
+  "batch": 1,
+  "metric": "single CLI wall time including startup, seconds",
+  "runs": [
+    {
+      "weights": "Q4_K_M",
+      "engine": "llama.cpp CPU",
+      "seconds": 3.666
+    },
+    {
+      "weights": "Q4_K_M",
+      "engine": "Rust CPU",
+      "seconds": 1.648
+    },
+    {
+      "weights": "Q4_K_M",
+      "engine": "Rust Vulkan",
+      "seconds": 11.928
+    },
+    {
+      "weights": "Q8_0",
+      "engine": "llama.cpp CPU",
+      "seconds": 5.1
+    },
+    {
+      "weights": "Q8_0",
+      "engine": "Rust CPU",
+      "seconds": 1.989
+    },
+    {
+      "weights": "Q8_0",
+      "engine": "Rust Vulkan",
+      "seconds": 4.507
+    }
+  ]
+}

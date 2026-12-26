@@ -151,23 +151,35 @@ fn get_refine_size(
 /// small image (area <= one tile) takes the overview only, rather than being
 /// sliced once one side exceeds the tile size.
 pub fn get_slice_instructions(cfg: &MiniCpmV47Config, original: ImageSize) -> SliceInstructions {
-    let slice_size = cfg.image_size;
+    slice_grid(
+        original,
+        cfg.image_size,
+        cfg.slice_align(),
+        cfg.max_slice_nums,
+    )
+}
+
+pub(crate) fn slice_grid(
+    original: ImageSize,
+    slice_size: usize,
+    align: usize,
+    limit: usize,
+) -> SliceInstructions {
     let area = original.width as f32 * original.height as f32;
     let ratio = area / (slice_size * slice_size) as f32;
     if ratio <= 1.0 {
         return SliceInstructions {
-            overview_size: get_best_resize(original, slice_size, cfg.slice_align(), true),
+            overview_size: get_best_resize(original, slice_size, align, true),
             refined_size: ImageSize::ZERO,
             grid_size: ImageSize::ZERO,
             slices: Vec::new(),
         };
     }
 
-    let align = cfg.slice_align();
     let overview_size = get_best_resize(original, slice_size, align, false);
     let log_ratio = (original.width as f32 / original.height as f32).ln();
-    let multiple = (ratio.ceil() as usize).min(cfg.max_slice_nums);
-    let best_grid = get_best_grid(cfg.max_slice_nums, multiple, log_ratio);
+    let multiple = (ratio.ceil() as usize).min(limit);
+    let best_grid = get_best_grid(limit, multiple, log_ratio);
     let refined_size = get_refine_size(original, best_grid, slice_size, align, true);
 
     let grid_x = refined_size.width / best_grid.width;

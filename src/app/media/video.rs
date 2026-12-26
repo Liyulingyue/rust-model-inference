@@ -181,20 +181,32 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
                     .filter(|&n| n > 0)
             })
             .ok_or("video metadata does not contain a frame count")?;
-        let indices = sample_frames(total, fps)?;
-        let timestamps = patch_timestamps(&indices, fps);
-        let count = indices.len();
-        let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
-        (indices, timestamps, target_w, target_h)
+        if arch == crate::models::minicpmo::video::PROFILE {
+            let (indices, timestamps) = crate::models::minicpmo::video::sample(total, fps)?;
+            let scale = (448.0 / (width.max(height) as f64)).min(1.);
+            (
+                indices,
+                timestamps,
+                ((width as f64 * scale) as usize).max(1),
+                ((height as f64 * scale) as usize).max(1),
+            )
+        } else {
+            let indices = sample_frames(total, fps)?;
+            let timestamps = patch_timestamps(&indices, fps);
+            let count = indices.len();
+            let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
+            (indices, timestamps, target_w, target_h)
+        }
     };
     let count = indices.len();
-    let (width, height) = if edgeinstant {
+    let scale_with_ffmpeg = edgeinstant || arch == crate::models::minicpmo::video::PROFILE;
+    let (width, height) = if scale_with_ffmpeg {
         (target_w as u32, target_h as u32)
     } else {
         (width, height)
     };
     let pixels = u64::from(width) * u64::from(height);
-    let scale = if edgeinstant {
+    let scale = if scale_with_ffmpeg {
         format!(",scale={width}:{height}")
     } else {
         String::new()

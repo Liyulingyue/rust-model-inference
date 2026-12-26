@@ -2525,8 +2525,15 @@ fn build_text_from_source(
             video: mmproj.is_some(),
         })
     } else {
-        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?
+        crate::app::text::runtime::media_capabilities_for(
+            source.as_ref(),
+            mmproj.as_deref(),
+            audio_mmproj.as_deref(),
+        )?
     };
+    if crate::models::minicpmo::matches(source.as_ref()) {
+        crate::models::minicpmo::validate(source.as_ref(), &tokenizer, mmproj.as_deref())?;
+    }
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
             crate::models::mage_vl::validate_components(source.as_ref(), vision.as_ref())?;
@@ -2637,6 +2644,7 @@ fn build_text_from_source(
         jinja: options.jinja
             || media.is_some()
             || template_text
+            || crate::models::minicpmo::matches(source.as_ref())
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
             || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),

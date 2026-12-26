@@ -1001,8 +1001,11 @@ fn main() {
         }
     };
     let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
-    if options.audio_mmproj.is_some() && !sophon {
-        app::run_or_exit(Err("--audio-mmproj requires a Sophon thinker".into()));
+    let minicpmo = rust_model_inference::models::minicpmo::matches(source.as_ref());
+    if options.audio_mmproj.is_some() && !sophon && !minicpmo {
+        app::run_or_exit(Err(
+            "--audio-mmproj requires a Sophon thinker or MiniCPM-o 4.5".into(),
+        ));
         return;
     }
     if rust_model_inference::models::decision::is_arch(&app::arch_of(source.as_ref())) {
@@ -1168,6 +1171,30 @@ fn main() {
         return;
     }
 
+    if minicpmo
+        && (audio.is_some() || video.is_some() || options.audio_mmproj.is_some())
+        && !options.embedding
+    {
+        if (audio.is_none() && video.is_none())
+            || (video.is_some() && image.is_some())
+            || (audio.is_some() && options.audio_mmproj.is_none())
+            || tts_model.is_some()
+            || options.bench
+            || options.dump_logits
+            || options.profile
+        {
+            app::run_or_exit(Err(
+                "MiniCPM-o: pass --video or --audio with --audio-mmproj for text output".into(),
+            ));
+            return;
+        }
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
     if sophon
         && (audio.is_some()
             || video.is_some()
@@ -1401,7 +1428,26 @@ fn main() {
     }
 
     let sophon_image = sophon && image.is_some() && video.is_none() && !options.embedding;
-    if !options.jev && (arch == "mage_vl" || sophon_image) {
+    if !options.jev
+        && (arch == "mage_vl"
+            || sophon_image
+            || (minicpmo
+                && (!prompt.is_empty() || image.is_some() || explicit_mmproj.is_some())
+                && !options.bench
+                && !options.dump_logits
+                && !options.profile))
+    {
+        if minicpmo
+            && (video.is_some()
+                || audio.is_some()
+                || prompt.is_empty()
+                || options.chat_template.is_some())
+        {
+            app::run_or_exit(Err(
+                "MiniCPM-o 4.5 image chat requires --prompt and its GGUF template".into(),
+            ));
+            return;
+        }
         if arch == "mage_vl"
             && (video.is_some()
                 || audio.is_some()

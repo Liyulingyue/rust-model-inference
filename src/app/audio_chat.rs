@@ -30,6 +30,9 @@ pub(crate) fn user_prompt(
     images: usize,
     video: Option<&VideoInput>,
 ) -> Result<String, String> {
+    if arch == crate::models::minicpmo::video::PROFILE {
+        return crate::models::minicpmo::user_prompt(prompt, audios, images, video.is_some());
+    }
     if arch == crate::models::edgeinstant::ARCH {
         return crate::models::edgeinstant::user_prompt(prompt, audios, images, video);
     }
@@ -338,6 +341,7 @@ pub fn run_cli(
     threads: usize,
 ) -> Result<(), String> {
     let arch = super::arch_of(source.as_ref());
+    let media_arch = crate::models::minicpmo::media_arch(source.as_ref(), &arch);
     let audio = options
         .audio
         .as_deref()
@@ -346,7 +350,7 @@ pub fn run_cli(
     let video = options
         .video
         .as_deref()
-        .map(|path| super::media::video::decode(path, &arch))
+        .map(|path| super::media::video::decode(path, media_arch))
         .transpose()?
         .map(Arc::new);
     let images = options
@@ -395,7 +399,7 @@ pub fn run_cli(
     };
     let (max_tokens, temperature) = super::resolve_cli_generation_options(options);
     let prompt = user_prompt(
-        &arch,
+        media_arch,
         options.prompt.as_deref().unwrap_or_default(),
         usize::from(audio.is_some()),
         images.len(),
