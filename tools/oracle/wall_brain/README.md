@@ -1,0 +1,73 @@
+# Wall-Brain-9B-0930 对齐
+
+从仓库根目录运行。[下载和转换](../../../docs/develop/WALL_BRAIN.md)使用 ModelScope 的 `X-Square-Robot/wall-brain-9B-0930`，revision 为 `a43ed80d4ca82e06f4c5109aa5e6630b2e52991b`。`M` 指向下载目录，`LLM` 和 `VISION` 指向待测的一对 GGUF。请给每次运行分配新的输出目录，避免混用旧的 trace。
+
+## 参考实现
+
+使用原始的 `AutoProcessor` 和 `Qwen3_5ForConditionalGeneration`。固定 Python 3.12、Transformers 5.6.2、tokenizers 0.22.2、torch 2.9.1、torchvision 0.24.1、NumPy 2.5.3、Pillow 13.0.0、PyAV 16.0.1，测试机使用带 libx264rgb 的 FFmpeg 9.1。生成固定 8 个 CPU 线程、batch 1、seed 0、greedy、关闭 thinking、最多生成 4 个 token。
+
+```sh
+export W=target/wall-oracle
+export HF_HOME="$M/.hf" HF_HUB_OFFLINE=1
+python -m tools.oracle.wall_brain.reference "$M" "$W/source" --dtype bfloat16
+python -m tools.oracle.wall_brain.reference "$M" "$W/f32" --dtype float32
+```
+
+原始 BF16 是质量基准。为了单独测实现差异，另用 llama.cpp `7d7f0287530bc8981690f361d8c1627dbae1c99a` 的 `gguf-py` 读取实际 GGUF 的数值，复用 [THX-02 的逆变换](../thx02/oracle.py)，恢复 16:32 头顺序、卷积布局、两帧 patch、RMSNorm 和 `A_log`，装入相同的 Transformers 模型，用 F32 推理。该过程只用 gguf-py 解码权重。它不会调用 llama.cpp 推理。装入展开后的 9B 权重需要约 38 GB 内存，另需运行时工作空间。
+
+```sh
+# LLAMA_CPP 指向以上提交的干净 checkout
+export PYTHONPATH="$LLAMA_CPP/gguf-py${PYTHONPATH:+:$PYTHONPATH}"
+python -m tools.oracle.wall_brain.reference "$M" "$W/restored" \
+    --gguf "$LLM" "$VISION" --activation-qdq --stream-weights
+```
+
+`--stream-weights` 按需恢复当前 token 的嵌入行和每个 Linear 的权重，前向结束后释放。生成多步时会反复读盘，计时包含权重恢复。内存充足时可以去掉该参数。
+
+`--activation-qdq` 只在量化 Linear 前模拟 Q8_0 或 Q8_K 激活的量化与反量化。它保留官方 attention、Gated DeltaNet 和生成循环。该参考不模拟 Q4_1 内核对偏移项分块和的额外 F16 舍入，设备和 SIMD 内核的舍入、累加次序与此近似参考可能有差异。可去掉该参数，单独观察权重舍入。用 `--inputs-only` 可以只核对 tokenizer 和网格。
+
+## 真实入口
+
+```sh
+cargo build --locked --profile release-fast --features vulkan,parity-trace \
+    --bin rust-model-inference --bin rust-model-server
+for backend in cpu auto vulkan; do
+    python -m tools.oracle.wall_brain.run "$LLM" "$W/$backend" \
+        --mmproj "$VISION" --compute "$backend" --kv f32
+    python -m tools.oracle.wall_brain.compare "$W/$backend" "$W/restored" "$W/source" \
+        --compute "$backend" --cpu "$W/cpu" > "$W/$backend.json"
+done
+python -m pytest -q tools/converter/wall_brain tools/oracle/wall_brain
+```
+
+每次 `run` 启动两个现有二进制，CLI 每个样例一次，HTTP 使用同一个本地服务和空闲端口。固定 8 线程、上下文 1,024、F32 KV，改用 F16 KV 时传 `--kv f16`。以上命令使用每块 64 token 的默认预填充配置。按[矩阵](coverage.csv)的 `prefill` 列复现其他组合时，给 `run` 传 `--prefill-batch-size 256`，以减少从外盘反复读取权重。每次请求仍然只有一条序列。
+
+`results.json` 保存结果、墙钟时间，以及从 `RMI_COMPUTE_TRACE=1` 获取的解码器复用和设备实际执行行数。JSONL 保存提交计数、预填充上限、token IDs、位置和 CLI 的 logits 二进制文件路径。比较前请保留原来的 trace 目录。HTTP 流式和非流式输出都要对照 CLI。
+
+| 样例 | CLI 输入 | HTTP 请求 |
+|---|---|---|
+| text / image / pair / video | `--prompt`，可附一张图、两次 `--image` 或一次 `--video` | `POST /v1/chat/completions`，JSON 及 SSE |
+| video | 同一视频和提示词 | 另测 `POST /v1/video/chat`，JSON 及 SSE |
+| JEV 文本 / 图片 / 视频 | `--jev`，单选和 `--jev-multi` | `/v1/jev/{score,grouped,image,image_grouped,video,video_grouped}` |
+
+样例及完整请求分别见 [fixtures.py](fixtures.py) 和 [run.py](run.py)。补充的正反顺序任务使用 `--kinds placed removed`，参考和 Rust 都传相同参数，Rust 另传 `--modes chat`。仅测文本时可省略视觉 GGUF，给 Rust 传 `--kinds text`。
+
+比较器分别报告 Rust 对同权重参考的 `implementation`、同权重参考对原始 BF16 的 `conversion`、Rust 对原始 BF16 的 `quality` 和设备对 CPU 的 `cpu`。遇到首个贪心分歧，比较包括分歧步在内的共同输入前缀，记录从零开始的步号、两个候选 ID 和参考分差。详细结果见[验证记录](validation.md)、[覆盖矩阵](coverage.csv)和[性能记录](performance.json)。
+
+## 量化误差定位
+
+以 Q4_K 语言、F16 视觉的文本预填充为例。下面的额外跟踪会记录 32 层的输出，不能替代上面常规批量的生成验证。`$W/cpu` 和 `$W/restored` 必须对应这一组文件，CPU 的预填充块为 256。
+
+```sh
+export PROMPT="$(python -c 'from tools.oracle.wall_brain.fixtures import PROMPTS; print(PROMPTS["text"], end="")')"
+export FILTER="$(python -c 'print(",".join(f"l_out-{i}" for i in range(32)))')"
+RMI_PARITY_FILTER="$FILTER,wall_brain.prompt_ids,wall_brain.logits" \
+RMI_PARITY_TRACE="$W/layers.jsonl" \
+target/release-fast/rust-model-inference --model "$LLM" --mmproj "$VISION" \
+    --compute cpu --threads 8 --kv-cache f32 --max-context 1024 --prefill-batch-size 256 \
+    --no-thinking --temp 0 --max-tokens 1 --prompt "$PROMPT"
+python -m tools.oracle.wall_brain.activation_drift "$M" "$W/restored" "$W/cpu" \
+    "$W/layers.jsonl" "$W/drift.json" --gguf "$LLM" "$VISION"
+```
+
+先检查跟踪时的首步 logits 能否复现原始测量，再比较连续运行与每层重置输入两种情况。重置时，先记录当前层的误差，然后把该层的 Rust 输出送入下一层 Transformers。最后仅在 Transformers 里把每个输入嵌入分量改为向正无穷方向相邻的 F32 值，分别开启和关闭激活量化。两组对照都保留同一套反量化权重。
