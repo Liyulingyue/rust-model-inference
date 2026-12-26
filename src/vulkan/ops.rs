@@ -1533,6 +1533,8 @@ pub(crate) fn required_activation_contracts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RopeLayout {
     Neox,
+    /// Split halves with separately rounded products, as in Torch's eager rotation.
+    NeoxUnfused,
     Interleaved,
     /// Qwen3-VL's M-RoPE.
     ///
@@ -5827,6 +5829,7 @@ pub(crate) struct Qwen3Ops<'a> {
     /// Whether a model asked for the tiled weight-only Q4_K kernel.
     tiled_q4_k_enabled: bool,
     rms_norm_fast_pipeline: usize,
+    ordered_bf16_vector: bool,
     q8_tiled: bool,
     paired_k: bool,
     native_activations: bool,
@@ -6233,6 +6236,7 @@ impl<'a> Qwen3Ops<'a> {
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
+            ordered_bf16_vector: false,
             paired_k: false,
             native_activations: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
@@ -6320,6 +6324,12 @@ impl<'a> Qwen3Ops<'a> {
     /// eight-lane tree the CPU's `dot_f32` uses.
     pub(crate) fn f32_kv_cpu_reductions_active(&self) -> bool {
         self.f32_kv_score_reduction == 8 && self.f32_kv_value_reduction == 1
+    }
+
+    /// Use 64 FMA streams for a single token instead of padding it to
+    /// a 32-token tile. Only transposed BF16 projections opt in.
+    pub(crate) fn enable_ordered_bf16_vector(&mut self) {
+        self.ordered_bf16_vector = true;
     }
 
     /// Opt-in to parallel row reductions and native transcendental functions.
@@ -8466,6 +8476,9 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        // The small shader has a separate BF16 mode. Width alone cannot
+        // distinguish BF16 from F16.
+        const SMALL_BF16_FLAG_WORD: usize = 1;
         let format = bindings.weight_format(outputs.len())?;
         if n_in % 2 != 0
             || !matches!(
@@ -8490,6 +8503,19 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         push[16] = if format == GpuWeightFormat::F32 { 4 } else { 2 };
+        if self.ordered_bf16_vector
+            && format == GpuWeightFormat::BF16
+            && token_rows == 1
+            && outputs.len() == 1
+            && outputs[0].1 >= 4
+            && outputs[0].1.is_multiple_of(2)
+            && n_in.is_multiple_of(64)
+        {
+            push[SMALL_BF16_FLAG_WORD] = 1;
+            let dispatch = row_dispatch(outputs[0].1.div_ceil(16), 1, &self.context.limits)?;
+            self.record_linear_dispatch(commands, FLOAT_MATMUL_SMALL, bindings, &push, dispatch);
+            return Ok(());
+        }
         // Each projection keeps the kernel it would use alone, including mixed widths.
         for small in [false, true] {
             let mut pass = push;
@@ -8507,6 +8533,7 @@ impl<'a> Qwen3Ops<'a> {
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
             } else if small {
+                pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
                 (FLOAT_MATMUL_TILED, 64, 32)
@@ -9260,6 +9287,7 @@ impl<'a> Qwen3Ops<'a> {
                     // The CPU's M-RoPE rotation fuses on every architecture;
                     // the NeoX path only fuses where the CPU does.
                     RopeLayout::MropeInterleaved => true,
+                    RopeLayout::NeoxUnfused => false,
                     _ => crate::ops::has_neon(),
                 }) << 3),
             eps.to_bits(),

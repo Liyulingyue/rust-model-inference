@@ -1113,6 +1113,17 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **VoxCPM2 降低合成延迟并复核长句停点** — M4 上生成 2.56 秒音频，
+      热请求在 CPU 上用时 21.55 秒，在 Vulkan 上仍需 10.87 秒。先测 DiT 每步
+      三次提交和读回的成本，再评估 AudioVAE 加速。长句的块数与分叉点随主机
+      变（M4 与 x86-64 的翻转点不同），重测时要连主机一起记。详见
+      [TODO-147](#todo-147-voxcpm2-合成延迟与长句停点)。
+
+- [ ] **VoxCPM2 的有序 BF16 归约换回 SIMD** — BF16 的多 token 投影目前走
+      有序标量核，不走 AVX2/AVX-512 分块核；先在有 AVX-512 的机器上实现并
+      逐位比对有序 SIMD 归约，再量这条代价。详见
+      [TODO-148](#todo-148-voxcpm2-的有序-bf16-归约把-simd-分块核换成了有序标量核)。
+
 - [ ] **nanbeige 的设备端路径已接线，剩独显上的性能复测** ——
       `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
       轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
@@ -7129,4 +7140,61 @@ attention 的 softmax 决定的，online softmax 够翻一个字节，所以那�
 `src/vulkan/ops.rs`（Q8_0 的量化与 matmul）、
 `docs/develop/QWEN3_ASR.md`。
 
+### TODO-147: VoxCPM2 合成延迟与长句停点
 
+2026-12-16 在 Apple M4（16 GiB，4 线程）用 `3640eac`、BF16、10 步、
+seed 123 跑 `greeting`。关闭跟踪后，16 块音频共 2.56 秒，HTTP WAV 热请求
+两次均值为 CPU 21.55 秒、Vulkan 10.87 秒。按耗时除以音频时长计算，
+实时率分别为 8.42 和 4.25，持续实时合成需要降到 1 以内。
+
+- [ ] **先测扩散循环的同步开销。** 每块的第一个 Euler 步跳过模型求值，余下
+      9 步各调用一次 [`Dit::predict`](../../src/models/voxcpm2/network.rs)，依次执行
+      输入投影、DiT 主干和输出投影。
+      [设备路径](../../src/models/voxcpm2/network/transformer/device.rs)每段都提交并读回，
+      CPU 拼接两路输入、截取输出并做 CFG 和 Euler 更新。仅这三段就有
+      16 × 9 × 3 = 432 次提交，生成阶段共 655 次。主干每次读回 22 行，
+      输出投影只用每路的最后 4 行。先计时区分计算与等待，再试把两次投影、
+      输入拼接和主干放进同一命令缓冲区，只读回两路预测。若同步等待仍占大头，
+      再将 CFG 和 Euler 更新留在设备上。用端到端耗时验证收益，提交次数占比
+      不能直接推算耗时占比。
+- [ ] **分开测解码和冷启动。** [AudioVAE](../../src/models/voxcpm2/mod.rs)
+      在 CPU 上解码，流式路径每块同步调用 `decode_chunk`。测首块延迟和整段
+      解码耗时，再决定是否将卷积移到设备。另测权重转置、上传和 KV 分配，
+      严格 Vulkan 启动需准备约 4.28 GB 静态数据，短句 `natural` 的单次 CLI
+      含加载耗时 9.85 秒，高于 CPU 的 6.52 秒。复用权重只惠及后续请求。
+- [ ] **优化时保留独立生成对照。** `journey` 第 7 块的语义差异与 FSQ 第 243 列
+      （从 0 起）变化一档吻合。生成的音频块会作为下一步输入，舍入误差可能
+      逐步放大。官方在 48 块停止，CPU 为 47 块，Auto 和 Vulkan 为 49 块，
+      每块相差 160 毫秒。**这组块数是 Apple M4 的记录，换主机会变**：
+      2026-12-26 在 x86-64（Intel Core Ultra 5 125H）用同一份 BF16 权重重跑
+      `greeting`，官方与 Auto、Vulkan 都是 16 块，**CPU 是 15 块**——分叉点在
+      第 7 块（前 6 块的语义相对误差约 1.2e-07，第 7 块跳到 7.3e-03，
+      正是那次 FSQ 档位翻转），随后逐块放大，第 14 块的停止判定翻转。
+      同一台机器上逐块回放官方历史的 16 块时，CPU 的潜变量相对 RMSE 是
+      4.81e-05、Vulkan 是 3.42e-05，停止判定零分歧 ⇒ 分叉来自自由生成时的
+      单次离散翻转，不是实现错误。先对照量化前的值与舍入边界，再用相同历史
+      逐步重放定位误差。`greeting` 的设备路径也要复查潜变量和停止分数。沿用
+      [原容差和完整长度检查](../../tools/oracle/voxcpm2/validation.md#longer-speech)，
+      单步重放通过后仍须验证独立生成，不能裁剪波形或放宽阈值。
+
+按[计时说明](../../tools/oracle/voxcpm2/README.md#timing)分别跑 `--case natural`
+和 `--case greeting`，对比 CPU、Auto、严格 Vulkan 的单次 CLI、服务首请求、
+后续 WAV 和流式整段耗时。另开跟踪核对[提交与传输计数](../../tools/oracle/voxcpm2/performance.json)。
+
+### TODO-148: VoxCPM2 的有序 BF16 归约把 SIMD 分块核换成了有序标量核
+
+VoxCPM2 的投影要按输入顺序累加，才能与 OpenBMB 的 Torch eager 对齐。
+[`ordered_batch`](../../src/ops/kernel/bf16/ordered.rs) 保留每个 token 的
+独立累加链（跨 token 并行，链内按输入顺序），但它在
+[`forward_batched_rows`](../../src/ops/kernel/bf16/mod.rs) 里**先于**
+AVX2/AVX-512 的分块核被选中，所以 x86-64 上 BF16 的多 token 投影不再走
+SIMD 分块核；单 token 解码仍走 SIMD 点积。
+
+- [ ] **在有 AVX-512 的机器上实现有序 SIMD 归约。** 保持输入顺序的 FMA
+      累加（每个 token 一条链，跨 token 并行），同时用上 AVX-512 的 16 个
+      f32 通道。实现后与现在的有序标量核**逐位**比对，再用同一请求比较
+      多 token 投影的耗时。
+- [ ] **量化这条代价。** 分开测「有序标量」「有序 SIMD」「默认 SIMD 分块」
+      三条路径的耗时，说明多 token 投影在预填里的占比，再决定是否保留
+      有序路径。当前 `performance.json` 只有端到端时间，没有拆分归约方式的
+      代价。

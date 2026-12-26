@@ -25,6 +25,7 @@ pub mod scalar;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivationMode {
     F32,
+    OrderedF32,
     RoundedBf16,
     ScalarReference,
 }
@@ -285,7 +286,16 @@ impl<'a> Kernel for BF16Kernel<'a> {
     }
 
     fn rounds_bf16_input(&self) -> bool {
-        self.activation != ActivationMode::F32
+        matches!(
+            self.activation,
+            ActivationMode::RoundedBf16 | ActivationMode::ScalarReference
+        )
+    }
+
+    fn prefer_ordered_batches(&mut self) {
+        if self.activation == ActivationMode::F32 {
+            self.activation = ActivationMode::OrderedF32;
+        }
     }
     fn bf16_bytes(&self) -> Option<&[u8]> {
         Some(self.weight)
@@ -338,8 +348,8 @@ impl<'a> Kernel for BF16Kernel<'a> {
         let n_tokens = input.len() / n_in;
         debug_assert_eq!(input.len(), n_tokens * n_in);
         debug_assert_eq!(output.len(), n_tokens * n_out);
-        // Token-tiled path when available: identical per-(row, token) values,
-        // weight rows reused from L1/L2 instead of re-streamed per token.
+        // Reuse weight rows across tokens. OrderedF32 explicitly requests
+        // input-order accumulation for batches, independent of the SIMD dot.
         if n_tokens >= 2 && self.supports_token_tiled_batching(n_in) {
             self.forward_batched_rows(input, output, n_in, n_out, n_tokens, 0, n_out);
             return;
@@ -389,6 +399,23 @@ impl<'a> Kernel for BF16Kernel<'a> {
     ) -> bool {
         if self.rounds_bf16_input() {
             return false;
+        }
+        if self.activation == ActivationMode::OrderedF32
+            && n_tokens >= 2
+            && self.supports_token_tiled_batching(n_in)
+        {
+            super::ordered::ordered_batch(
+                self.weight,
+                input,
+                output,
+                n_in,
+                n_out,
+                n_tokens,
+                row_start,
+                row_end,
+                |bits| f32::from_bits(u32::from(bits) << 16),
+            );
+            return true;
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -487,6 +514,23 @@ mod tests {
         assert!((batch[0] - 16.0).abs() < 1e-6);
         assert!((batch[1] - 16.125).abs() < 1e-6);
         assert!(kernel.rounds_bf16_input());
+    }
+
+    #[test]
+    fn ordering_is_opt_in_and_does_not_override_input_rounding() {
+        let data = [0; 64];
+        let mut kernel = BF16Kernel::new(&data);
+        assert_eq!(kernel.activation, ActivationMode::F32);
+        kernel.prefer_ordered_batches();
+        assert_eq!(kernel.activation, ActivationMode::OrderedF32);
+        assert!(!kernel.rounds_bf16_input());
+        for mut other in [
+            BF16Kernel::with_rounded_input(&data),
+            BF16Kernel::with_bf16_input(&data),
+        ] {
+            other.prefer_ordered_batches();
+            assert!(other.rounds_bf16_input());
+        }
     }
 
     #[test]

@@ -25,6 +25,8 @@ PiVo-1.4M: --tts --model pivo-F32.gguf --prompt TEXT --out speech.wav [--voice P
 
 Underdog-Woof: --tts --model woof-f32.gguf --prompt TEXT --out speech.wav [--voice juno|mira] [--seed U32] [--temperature 0.5] | English, 24 kHz mono; bundled decoder, no --mmproj; HTTP /v1/audio/speech accepts voice, seed, temperature, normalize and response_format wav|pcm
 
+VoxCPM2 --tts --model VoxCPM2-BF16.gguf (--prompt TEXT | --input FILE|-) --out speech.wav [--instruction STYLE] [--reference WAV] [--ref-audio WAV --ref-text TEXT] [--seed U32] [--steps N] [--cfg-scale F] [--max-tokens PATCHES] | 48 kHz mono, HTTP /v1/audio/speech supports streaming PCM
+
 AuK TTS mode: --model auk-base-f16.gguf --vae auk-vae-f32.gguf [--text-encoder qwen2.5-omni-3b-q8_0.gguf] --prompt \"<TEXT>\" --out speech.wav [--steps N (default 32)] [--resolution SR (default 24000)] [--duration-seconds N (default 1)] [--cfg-scale α (default 2.0)] [--auk-sway α (default -1.0, sway-warped time grid)] [--auk-flash (pin the AuK-Flash recipe: 4 steps, cfg 0, official time grid)] [--instruction \"<voice/style>\" (instruct TTS)] [--ref-audio ref.wav (CFMEdit reference voice with audio tower)] | 24 kHz mono speech generation";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchMode {
@@ -233,7 +235,7 @@ fn main() {
         ));
         return;
     }
-    let source = if options.model.is_file() {
+    let mut source = if options.model.is_file() {
         open_model_source(&options.model, ComponentRole::Llm).ok()
     } else {
         None
@@ -298,6 +300,10 @@ fn main() {
             .is_some_and(rust_model_inference::models::paddleocr_vl::matches_source)
     {
         app::run_or_exit(app::element_recognition::run_cli(&options, source));
+        return;
+    }
+    if let Some(result) = app::try_run_voxcpm2_cli(&options, &mut source) {
+        app::run_or_exit(result);
         return;
     }
     if options.image_upscale {
