@@ -72,9 +72,10 @@ engine's trunk *does* implement it
 ⇒ The comparison is a **text-level** one.  The numbers are in
 [`validation.md`](validation.md).
 
-## The two deliberate differences
+## The deliberate difference, and the one that is closed
 
-The upstream constrains the **decoding**, and the engine cannot:
+The upstream constrains the **decoding** in two ways.  The engine has one
+of them now:
 
 * **XGrammar.** The upstream compiles its JSON schema into an XGrammar
   grammar and masks the logits with it (`mini_decoding.py`).  XGrammar is
@@ -82,9 +83,14 @@ The upstream constrains the **decoding**, and the engine cannot:
   grammar-constrained sampler at all, so *both* sides of the comparison run
   without it.
 * **The anti-repetition guard.** The upstream's `TextGuard` is a logits
-  processor that damps a repeating suffix inside a `text` value.  The
-  engine's greedy decoder has no hook for a logits processor, so *both*
-  sides run without it.
+  processor that damps a repeating suffix inside a `text` value and the
+  continuation of a third identical segment.  It is **ported**
+  (`src/models/dots_scribe/guard.rs`, on by default; `--no-text-guard`
+  turns it off) and checked against the upstream's own code: `guard_cases.py`
+  runs that code over 400 random answers and writes `guard_cases.txt`,
+  which the Rust tests replay step by step -- see `validation.md`, "The
+  anti-repetition guard".  The comparison below was recorded with *both*
+  sides running without it; on that recording the guard does not fire.
 
 That is why the comparison is a **text** comparison and not a token
 comparison: two greedy decoders that differ only in the prompt's
@@ -103,4 +109,6 @@ agreement with the upstream *on the same recording*.
 | `make_meeting.py` | the two-speaker fixture builder |
 | `compare.py` | the reference/engine comparison |
 | `system_prompt.txt`, `user_prompt.txt` | the upstream's prompts, verbatim |
+| `guard_cases.py` | draws 400 random answers and runs the upstream's `TextGuard` on them |
+| `guard_cases.txt` | what it answered, step by step -- the Rust port's test fixture |
 | `validation.md` | what was measured, and what was not |

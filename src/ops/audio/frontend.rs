@@ -924,8 +924,112 @@ pub(crate) fn split_mel_windows(
 }
 
 pub(crate) fn log_mel_windows(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudioError> {
-    let log_mel = compute_log_mel(samples)?;
+    let log_mel = compute_log_mel_asr(samples)?;
     split_mel_windows(&log_mel.normalized, log_mel.frames)
+}
+
+/// The Qwen3-ASR front end: the upstream's `Qwen3ASRFeatureExtractor`.
+///
+/// It is `compute_log_mel` with three differences, all three taken from the
+/// upstream, and all three changing the numbers rather than the last bit
+/// (TODO-144):
+///
+/// * the tail is **silence**, not a reflection: the upstream zero-pads the
+///   waveform to thirty seconds and computes the STFT over that, so the
+///   frames near the end see zeros past the last sample.  `compute_log_mel`
+///   reflects instead, which moved the last Mel frame by 6.8e-3 -- and with
+///   it the last chunk's convolution output, the rows built from it, and
+///   (through the attention) every other row;
+/// * the frame count is `ceil(samples / hop)`, the upstream's rescaled
+///   attention mask.  `compute_log_mel` keeps `samples / hop + 1`, which is
+///   one frame more when the sample count is a multiple of the hop;
+/// * the floor is `1e-10` (the upstream's `clamp(min=1e-10)`).
+///
+/// The Mel filter bank, the Hann window, the normalization (`(x + 4) / 4`
+/// with the `max - 8` clamp) and the reflection at the **start** are the
+/// same on both sides.
+pub(crate) fn compute_log_mel_asr(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
+    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(AsrAudioError::Invalid(
+            "audio samples must be non-empty and finite".into(),
+        ));
+    }
+    let padded = whisper_pad(samples)?;
+    let frames = samples
+        .len()
+        .checked_add(HOP - 1)
+        .and_then(|length| length.checked_div(HOP))
+        .ok_or_else(|| AsrAudioError::Invalid("effective frame count overflow".into()))?;
+    compute_log_mel_from_padded::<false>(&padded, frames, 1e-10, None)
+}
+
+#[cfg(test)]
+mod asr_front_end_tests {
+    use super::{compute_log_mel, compute_log_mel_asr};
+
+    /// The ASR front end is the upstream's `Qwen3ASRFeatureExtractor`, and
+    /// three things about it are contracts rather than accidents (TODO-144):
+    ///
+    /// * the frame count is `ceil(samples / hop)`, the upstream's rescaled
+    ///   attention mask -- `samples / hop + 1` is one frame more when the
+    ///   sample count is a multiple of the hop;
+    /// * the tail is **silence**: the upstream zero-pads the waveform to
+    ///   thirty seconds before the STFT, so the frames near the end see
+    ///   zeros, while `compute_log_mel` reflects the signal's end;
+    /// * the floor is `1e-10`, the upstream's `clamp(min=1e-10)`, so the
+    ///   silent bins sit at `(log10(1e-10) + 4) / 4 = -1.5`.
+    ///
+    /// The frames **before** the tail are the same as the old front end's:
+    /// the change only moves the tail.
+    #[test]
+    fn the_asr_front_end_counts_frames_and_pads_the_tail_with_silence() {
+        use super::LogMel;
+
+        let samples: Vec<f32> = (0..1600).map(|index| (index as f32 * 0.05).sin()).collect();
+        let asr = compute_log_mel_asr(&samples).expect("the ASR front end");
+        let old = compute_log_mel(&samples).expect("the old front end");
+
+        // The frame count is the upstream's rescaled attention mask:
+        // ceil(samples / hop).  The old front end keeps one frame more.
+        assert_eq!(asr.frames, 10, "ceil(1600 / 160) frames");
+        assert_eq!(old.frames, 11, "the old front end keeps one frame more");
+
+        // The upstream clamps the Mel spectrum at 1e-10; the old front end
+        // uses llama.cpp's 2^-24.  A silent bin sits at the log of the
+        // floor, so the two differ there and nowhere else.
+        let quietest = |mel: &LogMel| mel.raw.iter().copied().fold(f32::MAX, f32::min);
+        assert_eq!(quietest(&asr), -10.0, "the floor is not 1e-10");
+        assert_eq!(quietest(&old), (5.960_464_5e-8f32).log10());
+
+        // The frames before the tail carry the same signal: the loudest bin
+        // of each frame is the same on both sides.
+        let loudest = |mel: &LogMel, frame: usize| {
+            (0..128)
+                .map(|index| mel.raw[index * mel.frames + frame])
+                .fold(f32::MIN, f32::max)
+        };
+        for frame in 0..8 {
+            assert_eq!(
+                loudest(&asr, frame).to_bits(),
+                loudest(&old, frame).to_bits(),
+                "frame {frame} moved"
+            );
+        }
+
+        // A loud last sample: the old front end reflects the signal's end
+        // into the tail frames, the ASR front end pads the tail with
+        // silence.
+        let mut loud = samples.clone();
+        loud[1599] = 50.0;
+        let asr = compute_log_mel_asr(&loud).expect("the ASR front end");
+        let old = compute_log_mel(&loud).expect("the old front end");
+        let asr_last = loudest(&asr, asr.frames - 1);
+        let old_last = loudest(&old, old.frames - 2);
+        assert!(
+            asr_last < old_last,
+            "the tail is still reflected: {asr_last} against {old_last}"
+        );
+    }
 }
 
 #[cfg(test)]

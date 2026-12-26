@@ -414,10 +414,11 @@ struct AsrBackend {
 }
 
 /// The dots.scribe-mini backend: the speaker-attributed transcription
-/// runtime, plus the token budget the requests use.
+/// runtime, plus the options the requests use.
 struct DotsScribeBackend {
     runtime: Arc<crate::models::dots_scribe::runtime::ScribeRuntime>,
     max_new_tokens: usize,
+    text_guard: bool,
 }
 
 /// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
@@ -1212,13 +1213,13 @@ async fn do_transcribe(
         }
         Backend::DotsScribe(backend) => {
             let runtime = backend.runtime.clone();
-            let max_new_tokens = backend.max_new_tokens;
+            let options = crate::models::dots_scribe::runtime::ScribeOptions {
+                max_new_tokens: backend.max_new_tokens,
+                text_guard: backend.text_guard,
+            };
             let wav = wav;
             let result = compute_task(state.compute, move || {
-                runtime.transcribe_wav(
-                    &wav,
-                    &crate::models::dots_scribe::runtime::ScribeOptions { max_new_tokens },
-                )
+                runtime.transcribe_wav(&wav, &options)
             })
             .await;
             match result {
@@ -2184,6 +2185,7 @@ fn build_dots_scribe(options: &CliOptions) -> Result<DotsScribeBackend, String> 
         max_new_tokens: options
             .max_tokens
             .unwrap_or(crate::models::dots_scribe::runtime::DEFAULT_MAX_NEW_TOKENS),
+        text_guard: !options.no_text_guard,
     })
 }
 

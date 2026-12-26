@@ -11,10 +11,11 @@ use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
 use crate::models::qwen3::asr::mel_encoder::Qwen3AudioModel;
-use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input, Qwen3Model};
+use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Generation, Qwen3Input, Qwen3Model};
 use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows};
 use crate::ops::audio::transformer::checked_product;
 
+use super::guard::{GuardTokens, TextGuard};
 use super::prompt;
 use super::schema::{self, ScribeTranscript};
 
@@ -28,12 +29,16 @@ pub const DEFAULT_MAX_NEW_TOKENS: usize = 22_000;
 #[derive(Debug, Clone)]
 pub struct ScribeOptions {
     pub max_new_tokens: usize,
+    /// Whether the upstream's anti-repetition guard (`guard::TextGuard`)
+    /// runs over the greedy decode.  On by default, as in the upstream.
+    pub text_guard: bool,
 }
 
 impl Default for ScribeOptions {
     fn default() -> Self {
         Self {
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
+            text_guard: true,
         }
     }
 }
@@ -144,23 +149,24 @@ impl ScribeRuntime {
             ));
         }
 
-        let generation = self
-            .decoder
-            .generate_asr(
-                Qwen3Input {
-                    token_ids: &token_ids,
-                    positions: &positions,
-                    embeddings: Some(&embeddings),
-                    deepstack_embeddings: None,
-                },
-                Qwen3GenerateOptions {
-                    max_new_tokens: options.max_new_tokens,
-                    temperature: 0.0,
-                    prefill_batch_size: self.prefill_batch_size,
-                },
-                1.0,
-            )
-            .map_err(|error| explain_decode_error(&error, required))?;
+        let input = Qwen3Input {
+            token_ids: &token_ids,
+            positions: &positions,
+            embeddings: Some(&embeddings),
+            deepstack_embeddings: None,
+        };
+        let generate = Qwen3GenerateOptions {
+            max_new_tokens: options.max_new_tokens,
+            temperature: 0.0,
+            prefill_batch_size: self.prefill_batch_size,
+        };
+        let generation = if options.text_guard {
+            self.generate_guarded(input, generate, required)?
+        } else {
+            self.decoder
+                .generate_asr(input, generate, 1.0)
+                .map_err(|error| explain_decode_error(&error, required))?
+        };
 
         let text = truncate_at_stop(
             self.decoder.tokenizer(),
@@ -168,6 +174,50 @@ impl ScribeRuntime {
             &generation.text,
         );
         Ok(schema::parse(&text))
+    }
+
+    /// The greedy decode under the upstream's anti-repetition guard.
+    ///
+    /// The guard sees the picked tokens at every step and damps the one
+    /// that would continue a repetition (`guard`).  With
+    /// `RMI_DOTS_SCRIBE_GUARD_LOG` naming a file, every firing is written
+    /// there: the step, the token, the penalty, and the token the greedy
+    /// pick would have taken without it.
+    fn generate_guarded(
+        &self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        required: usize,
+    ) -> Result<Qwen3Generation, String> {
+        let tokenizer = self.decoder.tokenizer();
+        let mut guard = TextGuard::new(GuardTokens::from_tokenizer(tokenizer)?);
+        let log_path = std::env::var_os("RMI_DOTS_SCRIBE_GUARD_LOG");
+        let mut log = Vec::new();
+        let generation = self
+            .decoder
+            .generate_asr_with_processor(input, options, 1.0, &mut |logits, generated| {
+                let without = greedy_pick(logits);
+                let penalties =
+                    guard.apply(logits, generated, &|token| tokenizer.decode(&[token], true));
+                if log_path.is_some() {
+                    let with = greedy_pick(logits);
+                    for (token, penalty) in &penalties {
+                        let piece = tokenizer.decode(&[*token], false);
+                        log.push(format!(
+                            "{}\t{}\t{}\t{token}\t{penalty}\t{piece}\n",
+                            generated.len(),
+                            without.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                            with.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                        ));
+                    }
+                }
+            })
+            .map_err(|error| explain_decode_error(&error, required))?;
+        if let Some(path) = log_path {
+            std::fs::write(&path, log.concat())
+                .map_err(|error| format!("dots.scribe guard log: {error}"))?;
+        }
+        Ok(generation)
     }
 
     /// The prompt's positions, and the rows the audio embeddings go into.
@@ -239,6 +289,13 @@ impl ScribeRuntime {
         }
         Ok(embeddings)
     }
+}
+
+/// The token the greedy pick takes from these logits -- the sampler's own
+/// argmax, so the guard log's two columns are the picks the decode loop
+/// would have made with and without the guard.
+fn greedy_pick(logits: &[f32]) -> Option<u32> {
+    (!logits.is_empty()).then(|| crate::ops::sampling::argmax(logits) as u32)
 }
 
 /// Cut the answer at the upstream's second stop token.

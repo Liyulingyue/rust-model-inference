@@ -46,6 +46,9 @@ pub struct CliOptions {
     /// target over the whole draft block and the CPU gains nothing from
     /// the wider batch.
     pub song_drafter: bool,
+    /// dots.scribe only: turns the upstream's anti-repetition guard off,
+    /// so the greedy decode runs bare (`--no-text-guard`).
+    pub no_text_guard: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
