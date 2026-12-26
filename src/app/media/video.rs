@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PACKET_BYTES: usize = 32_000_000;
+pub(crate) const MAX_PACKET_BYTES: usize = 32_000_000;
 const MAX_FRAME_PIXELS: u64 = 8_294_400;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(120);
 static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
@@ -181,10 +181,22 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
                     .filter(|&n| n > 0)
             })
             .ok_or("video metadata does not contain a frame count")?;
-        let indices = sample_frames(total, fps)?;
+        let indices = if arch == "qwen35" && total == 1 {
+            vec![0]
+        } else {
+            sample_frames(total, fps)?
+        };
         let timestamps = patch_timestamps(&indices, fps);
         let count = indices.len();
-        let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
+        let (target_w, target_h) = if arch == "qwen35" {
+            crate::models::wall_brain::resized_dimensions(
+                width as usize,
+                height as usize,
+                Some(count),
+            )?
+        } else {
+            resized_dimensions(width as usize, height as usize, count)?
+        };
         (indices, timestamps, target_w, target_h)
     };
     let count = indices.len();
@@ -249,6 +261,8 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
     crate::parity_trace::report(crate::parity_trace::token_ids(
         if edgeinstant {
             "edgeinstant.video.frame_indices"
+        } else if arch == "qwen35" {
+            "wall_brain.video.frame_indices"
         } else {
             "sophon.video.frame_indices"
         },

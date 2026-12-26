@@ -2516,7 +2516,16 @@ fn build_text_from_source(
         .audio_mmproj
         .as_deref()
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
-    let media = if arch == crate::models::edgeinstant::ARCH {
+    let wall_brain = crate::models::wall_brain::is_model(source.as_ref());
+    let media = if wall_brain {
+        if options.tts_model.is_some() || options.tts_mmproj.is_some() || audio_mmproj.is_some() {
+            return Err("Wall-Brain does not support speech components".into());
+        }
+        Some(MediaCapabilities {
+            audio: false,
+            video: mmproj.is_some(),
+        })
+    } else if arch == crate::models::edgeinstant::ARCH {
         if options.tts_model.is_some() || options.tts_mmproj.is_some() {
             return Err("EdgeInstant uses --edgeinstant-voice for speech output".into());
         }
@@ -2595,6 +2604,7 @@ fn build_text_from_source(
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
                 || template_text
+                || wall_brain
                 || matches!(
                     arch.as_str(),
                     crate::models::edgeinstant::ARCH

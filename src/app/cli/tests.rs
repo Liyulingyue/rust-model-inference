@@ -2120,3 +2120,23 @@ fn edgeinstant_voice_cli_routes_and_conflicts() {
     }
     assert!(parse_cli_options(&args(&["rmi", "--edgeinstant-voice"])).is_err());
 }
+
+#[test]
+fn wall_brain_keeps_repeated_camera_views_in_order() {
+    let args = ["rmi", "--image", "start.png", "--image", "current.png"].map(String::from);
+    let opts = parse_cli_options(&args).unwrap();
+    assert_eq!(
+        opts.previous_images,
+        [std::path::PathBuf::from("start.png")]
+    );
+    assert_eq!(opts.image.unwrap(), std::path::PathBuf::from("current.png"));
+}
+
+#[test]
+fn wall_brain_can_detect_extra_videos_without_changing_the_legacy_path() {
+    let args = ["rmi", "--video", "first.mp4", "--video", "last.mp4"].map(String::from);
+    assert!(!parse_cli_options(&args[..3]).unwrap().multiple_videos);
+    let opts = parse_cli_options(&args).unwrap();
+    assert!(opts.multiple_videos);
+    assert_eq!(opts.video.unwrap(), std::path::PathBuf::from("last.mp4"));
+}

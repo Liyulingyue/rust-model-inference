@@ -104,6 +104,7 @@ tools/converter/utils/test_model_metadata.py
 tools/converter/utils/test_quantize_gguf.py
 tools/converter/vibevoice/test_convert_vibevoice_asr.py
 tools/converter/vibevoice/test_convert_vibevoice_asr_original.py
+tools/converter/wall_brain/test_convert.py
 tools/converter/wan21/test_convert.py
 tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
@@ -122,6 +123,7 @@ done <<'PYTEST_DIRS'
 tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02
+tools/oracle/wall_brain
 PYTEST_DIRS
 
 # The oracle directories whose tests import their siblings by **bare** name

@@ -428,6 +428,15 @@ pub fn build_prompt(
     } else {
         jinja
     };
+    let wall_brain = crate::models::wall_brain::is_model(source);
+    if wall_brain
+        && (!tools.is_empty()
+            || messages
+                .iter()
+                .any(|m| !m.calls.is_empty() || m.role == "tool"))
+    {
+        return Err("Wall-Brain tool calls are unsupported".into());
+    }
     let last_user = messages.iter().rposition(|m| m.role == "user");
     if matches!(
         arch,
@@ -445,10 +454,11 @@ pub fn build_prompt(
     let template_handles_images = matches!(
         arch,
         crate::models::edgeinstant::ARCH | crate::models::sensenova_loop::ARCH
-    ) || (crate::models::sophon_realtime::is_thinker(source)
-        && messages
-            .iter()
-            .all(|m| m.calls.is_empty() && m.role != "tool"));
+    ) || wall_brain
+        || (crate::models::sophon_realtime::is_thinker(source)
+            && messages
+                .iter()
+                .all(|m| m.calls.is_empty() && m.role != "tool"));
     if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()

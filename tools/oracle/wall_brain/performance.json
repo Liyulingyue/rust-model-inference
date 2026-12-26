@@ -1,0 +1,196 @@
+{
+  "date_utc": "2026-12-26",
+  "machine": {
+    "soc": "Apple M3 Max",
+    "cpu_cores": 16,
+    "ram_gib": 64,
+    "os": "macOS 27.3 arm64",
+    "vulkan": "Apple M3 Max via MoltenVK",
+    "shader_f16": false,
+    "storage": "shared external exFAT volume"
+  },
+  "checkpoint": {
+    "revision": "a43ed80d4ca82e06f4c5109aa5e6630b2e52991b",
+    "language": "BF16",
+    "vision": "BF16",
+    "gguf_files": [
+      "Wall-Brain-9B-0930-BF16.gguf",
+      "mmproj-Wall-Brain-9B-0930-BF16.gguf"
+    ]
+  },
+  "workload": {
+    "batch": 1,
+    "threads": 8,
+    "max_new_tokens": 4,
+    "do_sample": false,
+    "enable_thinking": false,
+    "cases": {
+      "text": {
+        "prompt_tokens": 162,
+        "output_ids_including_stop": [
+          16,
+          220,
+          17,
+          220
+        ],
+        "output": "1 2 "
+      },
+      "image": {
+        "prompt_tokens": 160,
+        "output_ids_including_stop": [
+          1114,
+          248046
+        ],
+        "output": "red"
+      }
+    }
+  },
+  "protocol": {
+    "order": [
+      "warmup text",
+      "text",
+      "image",
+      "text",
+      "image"
+    ],
+    "timer": "time.perf_counter",
+    "unit": "seconds",
+    "transformers": "5.6.2 / torch 2.9.1, CPU BF16. Time generate() with preprocessed inputs, use_cache=True.",
+    "rust": "release-fast --features vulkan,parity-trace (tracing off), 127.0.0.1 POST /v1/chat/completions, non-streaming. Includes preprocessing and response. --max-context 1024 --kv-cache f32 --prefill-batch-size 64. Vision on CPU.",
+    "caveat": "Shared disk, CPU and memory with other workloads. Cold page-ins can dominate elapsed time. These are observations, not an isolated speed ratio."
+  },
+  "elapsed_seconds": {
+    "transformers": {
+      "warmup_text": 190.13497,
+      "text": [
+        230.15105,
+        227.68716
+      ],
+      "image": [
+        180.6714,
+        96.72437
+      ],
+      "median": {
+        "text": 228.91911,
+        "image": 138.69788
+      }
+    },
+    "cpu": {
+      "warmup_text": 44.5384,
+      "text": [
+        17.19719,
+        21.46964
+      ],
+      "image": [
+        25.41412,
+        23.75746
+      ],
+      "median": {
+        "text": 19.33341,
+        "image": 24.58579
+      }
+    },
+    "vulkan": {
+      "warmup_text": 61.51009,
+      "text": [
+        79.83377,
+        64.08845
+      ],
+      "image": [
+        83.17853,
+        64.61247
+      ],
+      "median": {
+        "text": 71.96111,
+        "image": 73.8955
+      }
+    }
+  },
+  "before_native_bf16_cpu_seconds": {
+    "warmup_text": 371.4058,
+    "text": [
+      408.46802,
+      321.34171
+    ],
+    "image": [
+      310.14551,
+      182.41954
+    ],
+    "median": {
+      "text": 364.90486,
+      "image": 246.28253
+    }
+  },
+  "decoder_reuse": {
+    "weights": [
+      "Wall-Brain-9B-0930-Q8_0.gguf",
+      "mmproj-Wall-Brain-9B-0930-F16.gguf"
+    ],
+    "compute": "vulkan",
+    "before": "66ac0bca",
+    "after": "1e51e002",
+    "trace": "RMI_COMPUTE_TRACE=1, parity trace off. Use the same server workload, order and timer as above. Count device allocations uploaded at the last decoder step of each request, including startup.",
+    "measurements": {
+      "before": {
+        "warmup_text": 8.3224,
+        "text": [
+          13.31442,
+          22.52078
+        ],
+        "image": [
+          23.48638,
+          11.8972
+        ],
+        "median": {
+          "text": 17.9176,
+          "image": 17.69179
+        },
+        "decoder_reused": 0,
+        "cumulative_static_uploads": [
+          855,
+          1281,
+          1707,
+          2133,
+          2559
+        ],
+        "cumulative_static_upload_bytes": [
+          16871692352,
+          25307537472,
+          33743382592,
+          42179227712,
+          50615072832
+        ]
+      },
+      "after": {
+        "warmup_text": 10.7333,
+        "text": [
+          16.08285,
+          18.03989
+        ],
+        "image": [
+          39.59086,
+          18.08205
+        ],
+        "median": {
+          "text": 17.06137,
+          "image": 28.83646
+        },
+        "decoder_reused": 5,
+        "cumulative_static_uploads": [
+          429,
+          429,
+          429,
+          429,
+          429
+        ],
+        "cumulative_static_upload_bytes": [
+          8435847232,
+          8435847232,
+          8435847232,
+          8435847232,
+          8435847232
+        ]
+      }
+    }
+  }
+}

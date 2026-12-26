@@ -82,8 +82,11 @@ pub struct CliOptions {
     pub enhance: bool,
     pub ref_audio: Option<PathBuf>,
     pub ref_text: Option<String>,
+    /// Earlier --image arguments in camera order. Single-image modes keep the last path.
+    pub previous_images: Vec<PathBuf>,
     pub image: Option<PathBuf>,
     pub video: Option<PathBuf>,
+    pub multiple_videos: bool,
     pub vae: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub prompt: Option<String>,

@@ -599,7 +599,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--image" => {
                 if i + 1 < args.len() {
-                    options.image = Some(args[i + 1].as_str().into());
+                    if let Some(previous) = options.image.replace(args[i + 1].as_str().into()) {
+                        options.previous_images.push(previous);
+                    }
                     i += 1;
                 }
             }
@@ -608,7 +610,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     .get(i + 1)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or("Missing value for --video")?;
-                options.video = Some(value.as_str().into());
+                options.multiple_videos |= options.video.replace(value.as_str().into()).is_some();
                 i += 1;
             }
             "--vae" => {
