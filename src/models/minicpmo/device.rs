@@ -302,7 +302,7 @@ impl Device {
             ]
             .map(|v| v as u32),
             [
-                matrix.output.div_ceil(64) as u32,
+                matrix.output.div_ceil(32) as u32,
                 rows.div_ceil(32) as u32,
                 1,
             ],
