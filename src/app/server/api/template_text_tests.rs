@@ -354,7 +354,11 @@ fn confucius4_t3po_validates_chat_controls_before_streaming() {
         body["stream"] = json!(true);
         super::parse_request(&state, super::Protocol::Chat, &body, true)
     };
-    let req=parse(json!({"min_tokens":1,"logit_bias":{"151645":-0.5},"repetition_penalty":1.0,"temperature":0})).unwrap();
+    let req = parse(json!({
+        "min_tokens": 1, "logit_bias": {"151645": -0.5},
+        "repetition_penalty": 1.0, "temperature": 0
+    }))
+    .unwrap();
     assert_eq!(req.controls.min_tokens, Some(1));
     assert_eq!(req.controls.logit_bias.unwrap()[&151645], -0.5);
     assert_eq!(req.controls.repetition_penalty, Some(1.0));

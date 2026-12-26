@@ -39,9 +39,9 @@ fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
             && options
                 .prompt
                 .as_deref()
-                .is_none_or(|text| text.trim().is_empty())
+                .is_none_or(|text| text.trim().is_empty() || text.starts_with("--"))
         {
-            return Err("--prompt requires nonempty text".into());
+            return Err("--prompt requires text. Use stdin for input starting with --".into());
         }
     }
     if translation::supports(arch) {

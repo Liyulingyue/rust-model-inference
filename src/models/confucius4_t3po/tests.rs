@@ -97,11 +97,11 @@ fn bias_then_repetition_then_minimum_length() {
     };
     let seen = HashMap::from([(10, 1), (11, 1)]);
     runtime::adjust(&mut logits, &settings, &seen, 0).unwrap();
-    assert_eq!((logits[10], logits[11]), (2., -4.));
+    assert!((logits[10] - 2.).abs() < 1e-6 && (logits[11] + 4.).abs() < 1e-6);
     assert!(STOP.iter().all(|&i| logits[i as usize] == f32::MIN));
     logits.fill(0.);
     runtime::adjust(&mut logits, &settings, &seen, 1).unwrap();
-    assert_eq!(logits[STOP[1] as usize], 100.);
+    assert!((logits[STOP[1] as usize] - 100.).abs() < 1e-6);
     settings.logit_bias = vec![(VOCAB as u32, 0.)];
     assert!(runtime::adjust(&mut logits, &settings, &seen, 0).is_err());
 }
@@ -187,7 +187,10 @@ fn translation_thresholds_and_history_match_the_provider() {
                 assert_eq!(settings.min_tokens, usize::from(forced));
                 assert_eq!(settings.logit_bias.is_empty(), forced);
                 if !forced {
-                    assert_eq!(settings.logit_bias, vec![(151643, 0.39), (151645, 0.4095)]);
+                    let [(151643, a), (151645, b)] = settings.logit_bias.as_slice() else {
+                        panic!("expected both stop token biases")
+                    };
+                    assert!((a - 0.39).abs() < 1e-6 && (b - 0.4095).abs() < 1e-6);
                 }
                 Ok("< WAIT >".into())
             })
@@ -228,6 +231,8 @@ fn translation_cli_is_explicit_and_exclusive() {
         ("--prompt text --repetition-penalty bad", false),
         ("--prompt text --latency-mode low", false),
         ("--translate zh2en --prompt", false),
+        ("--translate zh2en --prompt --thinking", false),
+        ("--prompt --gpu --translate en2zh", false),
         ("--translate zh2en --max-tokens 0", false),
     ] {
         let argv = format!("rmi --model m.gguf {args}")
