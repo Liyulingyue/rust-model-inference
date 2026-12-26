@@ -51,6 +51,24 @@ fn media_prompt(
     system: &str,
     payload: &str,
 ) -> Result<Vec<u32>, String> {
+    if let Some(adapter) =
+        crate::models::template_text::for_arch(arch).filter(|m| m.supports_media())
+    {
+        if !media.audio.is_empty() {
+            return Err(format!("Architecture {arch} does not accept audio input"));
+        }
+        let mut ids = adapter.render_single(
+            tokenizer,
+            template,
+            Some(system),
+            payload,
+            media.images.len(),
+            media.video.is_some(),
+            Some(false),
+        )?;
+        adapter.candidate_prefix(tokenizer, &mut ids)?;
+        return Ok(ids);
+    }
     crate::prompt::jinja::render_text_conversation(
         tokenizer,
         template,

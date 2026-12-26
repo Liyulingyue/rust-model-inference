@@ -206,9 +206,15 @@ pub fn routes(context_length: usize) -> Router<AppState> {
 /// Mount JEV handlers and media routes according to the loaded text capability.
 pub(super) fn text_backend_routes(text: &TextBackend) -> Router<AppState> {
     if crate::app::text::is_template_text_arch(&text.arch) {
-        text_routes()
+        let mut router = text_routes()
             .route("/v1/jev/score", post(template_jev_score))
-            .route("/v1/jev/grouped", post(template_jev_grouped))
+            .route("/v1/jev/grouped", post(template_jev_grouped));
+        if text.media.is_some() && crate::models::template_text::supports_media(&text.arch) {
+            router = router
+                .route("/v1/jev/image", post(jev_image_score))
+                .route("/v1/jev/image_grouped", post(jev_image_grouped));
+        }
+        router
             // This is a **memory guard**, not a policy limit. The policy limit is
             // the model's context, and the server already checks that in tokens
             // ("Prompt (N tokens) plus output budget (M) exceeds model context
@@ -417,7 +423,10 @@ fn parse_request(
     generates: bool,
 ) -> Result<Request, String> {
     let text = state.model.text_backend();
-    let text_only = text.is_some_and(|text| crate::app::text::is_template_text_arch(&text.arch));
+    let text_only = text.is_some_and(|text| {
+        crate::app::text::is_template_text_arch(&text.arch)
+            && !crate::models::template_text::supports_media(&text.arch)
+    });
     // The runtime decides which per-request sampling overrides reach the
     // sampler, and the CLI derives the same decision from the same answer.
     let capability = text

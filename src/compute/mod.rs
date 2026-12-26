@@ -133,7 +133,7 @@ impl ComputePolicy {
                 | "qwen4exp"
                 | "edge0"
                 | "sensenova_loop"
-        )
+        ) || crate::models::template_text::supports_media(arch)
     }
 
     /// The architectures whose device path loses to the CPU on a one-shot

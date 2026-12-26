@@ -1,0 +1,20 @@
+{
+  "host": "Apple M3 Max, 64 GiB, macOS arm64",
+  "model": "Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "request": {
+    "prompt": "The capital of France is",
+    "input_tokens": 6,
+    "generated_tokens": 8,
+    "temperature": 0,
+    "threads": 8,
+    "prefill_batch_size": 64,
+    "kv_cache": "f32"
+  },
+  "samples": [
+    {"runtime": "llama.cpp d5805a310531", "backend": "cpu", "seconds": 4.3518},
+    {"runtime": "rust-model-inference", "backend": "cpu", "seconds": 14.110},
+    {"runtime": "rust-model-inference", "backend": "auto", "seconds": 26.922, "vulkan_submissions": 581},
+    {"runtime": "rust-model-inference", "backend": "vulkan", "seconds": 38.509, "vulkan_submissions": 1673}
+  ],
+  "scope": "One traced request after loading on the same busy host. Rust includes session setup and first-use weight uploads. Attention, KV, normalization and sampling run on CPU. Device dispatch covers linear projections."
+}

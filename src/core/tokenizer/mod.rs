@@ -52,6 +52,7 @@ enum PreTokenizer {
     /// `i` + `Phone`) and digits are chunked 1-3 at a time. Mirrors
     /// llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O`.
     Gpt4o,
+    O200k,
     Inkling2,
     /// JetBrains Mellum 2.1 (`tokenizer.ggml.pre = "mellum2"`). Mirrors
     /// llama.cpp's `LLAMA_VOCAB_PRE_TYPE_MELLUM2`, which splits the text
@@ -912,7 +913,20 @@ impl BPETokenizer {
                     }
                 }
                 Some(MetaValue::String(value)) if value == "gpt-4o" => PreTokenizer::Gpt4o,
-                Some(MetaValue::String(value)) if value == "inkling2" => PreTokenizer::Inkling2,
+                Some(MetaValue::String(value)) if value == "llama4" => PreTokenizer::O200k,
+                Some(MetaValue::String(value)) if value == "inkling2" => {
+                    if get_meta("general.architecture")
+                        .as_ref()
+                        .and_then(MetaValue::to_string_val)
+                        == Some("muse-glimmer")
+                    {
+                        // Meta's INT4 export uses the llama.cpp GPT4O alias with ignore-merges.
+                        ignore_merges = true;
+                        PreTokenizer::O200k
+                    } else {
+                        PreTokenizer::Inkling2
+                    }
+                }
                 Some(MetaValue::String(value)) if value == "glm4" => PreTokenizer::Minicpm5,
                 // Mistral 3 / Tekken (`harshatheg/Ministral-3-3B-Instruct-2512-GGUF`):
                 // vocab is GPT-2 byte-level BPE with a Mistral-flavored
@@ -933,7 +947,7 @@ impl BPETokenizer {
                 Some(MetaValue::String(value)) if value == "mellum2" => PreTokenizer::Mellum2,
                 Some(MetaValue::String(value)) => {
                     return Err(format!(
-                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2, qwen35 or qwen4, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, inkling2, tekken, mellum2, or glm4"
+                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2, qwen35 or qwen4, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, llama4, inkling2, tekken, mellum2, or glm4"
                     ));
                 }
                 _ => return Err("Missing or invalid tokenizer.ggml.pre".into()),
@@ -2476,6 +2490,19 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
     if pre == PreTokenizer::HunyuanDense {
         return scan_hunyuan_dense_ranges(text);
     }
+    if pre == PreTokenizer::O200k {
+        use tokenizers::utils::SysRegex;
+        static PATTERN: std::sync::OnceLock<SysRegex> = std::sync::OnceLock::new();
+        let pattern = PATTERN.get_or_init(|| {
+            SysRegex::new(concat!(
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+                r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ))
+            .expect("valid o200k pre-tokenizer pattern")
+        });
+        return regex_ranges(text, pattern);
+    }
     if pre == PreTokenizer::Inkling2 {
         return scan_inkling2_ranges(text);
     }
@@ -2747,6 +2774,10 @@ fn scan_inkling2_ranges(text: &str) -> Vec<Range<usize>> {
         ))
         .expect("valid Inkling 2 pre-tokenizer pattern")
     });
+    regex_ranges(text, pattern)
+}
+
+fn regex_ranges(text: &str, pattern: &tokenizers::utils::SysRegex) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     for (a, b) in pattern.find_iter(text) {
@@ -2768,6 +2799,15 @@ fn inkling2_preserves_uncased_letters_and_combining_marks() {
     assert_eq!(
         scan_qwen_words("  中文 cafe\u{301}1234", PreTokenizer::Inkling2),
         [" ", " 中文", " cafe\u{301}", "123", "4"]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn llama4_o200k_splits_unicode_case_and_keeps_cjk_prefix() {
+    assert_eq!(
+        scan_qwen_words("jeÉté 中文 a's1234", PreTokenizer::O200k),
+        ["je", "Été", " 中文", " a's", "123", "4"]
     );
 }
 

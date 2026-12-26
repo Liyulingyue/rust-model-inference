@@ -696,7 +696,7 @@ pub fn expand_vision_placeholders(
 /// to a bare string used to drop an image-only message entirely, because the
 /// single part was `{"type": "image"}`, `.get("text")` was absent, and it
 /// silently became `""`.
-fn build_user_content(media: &[MediaPart], user_text: &str) -> Value {
+pub(crate) fn build_user_content(media: &[MediaPart], user_text: &str) -> Value {
     if media.is_empty() {
         return Value::String(user_text.to_string());
     }

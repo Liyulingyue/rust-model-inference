@@ -119,25 +119,55 @@ pub fn build_prompt(
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
     if let Some(model) = template_text::for_arch(arch) {
-        if messages.iter().any(|m| !m.images.is_empty()) {
+        if !model.supports_media() && messages.iter().any(|m| !m.images.is_empty()) {
             return Err(format!("Architecture {arch} does not support image input"));
         }
         if messages.is_empty() {
             return Err("No messages provided".into());
         }
         let template = compiled_jinja.ok_or("Text runtime requires a compiled chat template")?;
-        let turns: Vec<_> = messages
+        let mut images = Vec::new();
+        let turns = messages
             .iter()
-            .map(|message| TextTurn {
-                role: &message.role,
-                text: &message.text,
-                calls: &message.calls,
-                call_id: message.call_id.as_deref(),
+            .map(|message| {
+                let content = if message.images.is_empty() {
+                    None
+                } else {
+                    if message.role != "user" {
+                        return Err("Image attachments require a user turn".into());
+                    }
+                    let mut parts = Vec::new();
+                    let mut offset = 0;
+                    for image in &message.images {
+                        let end = image.text_offset.unwrap_or(0);
+                        let text = message
+                            .text
+                            .get(offset..end)
+                            .ok_or("invalid image/text content ordering")?;
+                        if !text.is_empty() {
+                            parts.push(json!({"type":"text", "text":text}));
+                        }
+                        parts.push(json!({"type":"image"}));
+                        images.push(image.bytes.clone());
+                        offset = end;
+                    }
+                    if offset < message.text.len() {
+                        parts.push(json!({"type":"text", "text": &message.text[offset..]}));
+                    }
+                    Some(Value::Array(parts))
+                };
+                Ok::<_, String>(TextTurn {
+                    role: &message.role,
+                    text: &message.text,
+                    content,
+                    calls: &message.calls,
+                    call_id: message.call_id.as_deref(),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let ids =
             model.render_prompt(tokenizer, template, &turns, tools, choice, enable_thinking)?;
-        return Ok((ids, Vec::new()));
+        return Ok((ids, images));
     }
     if arch == "aion_instruct" {
         validate_tools(tools, choice)?;
