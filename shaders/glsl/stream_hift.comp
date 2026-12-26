@@ -1,0 +1,37 @@
+#version 450
+// HiFT buffers are time-major between convolutions, channel-major at the
+// CPU upsampler. Each output time step sees centered, zero-padded taps.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(push_constant) uniform Params {
+    uint op, dst, src, frames, channels, aux, kernel, dilation;
+} p;
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    uint i = t*p.channels+c;
+    uint ch = c*p.frames+t;
+    if (p.op == 0u) {
+        x[p.dst+i] = x[p.src+ch];
+    } else if (p.op == 1u) {
+        x[p.dst+i] = x[p.src+i]+x[p.aux+ch];
+    } else if (p.op == 2u) {
+        x[p.dst+i] = x[p.src+i];
+    } else if (p.op == 3u) {
+        float alpha = x[p.aux+c];
+        for (uint k=0u; k<p.kernel; k++) {
+            int row = int(t) + (int(k)-int(p.kernel/2u))*int(p.dilation);
+            float y = 0.;
+            if (row>=0 && row<int(p.frames)) {
+                y = x[p.src+uint(row)*p.channels+c];
+                float s = sin(alpha*y);
+                y += s*s/(alpha+1e-9);
+            }
+            x[p.dst+i*p.kernel+k] = y;
+        }
+    } else {
+        float y = x[p.src+i];
+        if (p.aux != 0u) y += x[p.dst+ch];
+        if (p.aux == 2u) y /= 3.;
+        x[p.dst+ch] = y;
+    }
+}

@@ -1,0 +1,346 @@
+{
+  "date": "2026-12-26",
+  "host": "Apple M3 Max",
+  "os": "27.3",
+  "threads": 8,
+  "prompt_tokens": 26,
+  "generated_tokens": 14,
+  "batch": 1,
+  "metric": "single CLI wall time including startup, seconds",
+  "runs": [
+    {
+      "weights": "Q4_K_M",
+      "engine": "llama.cpp CPU",
+      "seconds": 3.666
+    },
+    {
+      "weights": "Q4_K_M",
+      "engine": "Rust CPU",
+      "seconds": 1.648
+    },
+    {
+      "weights": "Q4_K_M",
+      "engine": "Rust Vulkan",
+      "seconds": 11.928
+    },
+    {
+      "weights": "Q8_0",
+      "engine": "llama.cpp CPU",
+      "seconds": 5.1
+    },
+    {
+      "weights": "Q8_0",
+      "engine": "Rust CPU",
+      "seconds": 1.989
+    },
+    {
+      "weights": "Q8_0",
+      "engine": "Rust Vulkan",
+      "seconds": 4.507
+    }
+  ],
+  "speech": {
+    "measured": "2026-12-26 UTC",
+    "unit": "seconds",
+    "batch": 1,
+    "threads": 8,
+    "summary": "Median of three separate processes per entry, one benchmark at a time, other system load varied. Excludes model load.",
+    "reference": {
+      "conditioning": "llama.cpp CPU, F32 KV",
+      "talker": "Transformers CPU, original shard and published GGUF head",
+      "flow": "Step-Audio2 CPU, 50 Mel frames, 302 cached frames",
+      "hift": "HiFT CPU, 50 Mel frames and shared excitation"
+    },
+    "timings": [
+      {
+        "stage": "conditioning",
+        "language": "Q4_K_M",
+        "reference": [
+          2.3798,
+          1.4122,
+          0.5711
+        ],
+        "cpu": [
+          4.0283,
+          1.249,
+          1.4122
+        ],
+        "auto": [
+          21.2981,
+          20.8708,
+          30.7809
+        ],
+        "vulkan": [
+          31.535,
+          31.9543,
+          24.6306
+        ]
+      },
+      {
+        "stage": "conditioning",
+        "language": "Q8_0",
+        "reference": [
+          3.295,
+          3.2497,
+          2.3384
+        ],
+        "cpu": [
+          1.3919,
+          1.4471,
+          2.2932
+        ],
+        "auto": [
+          5.8118,
+          5.8351,
+          3.5588
+        ],
+        "vulkan": [
+          14.7389,
+          12.1416,
+          3.637
+        ]
+      },
+      {
+        "stage": "talker",
+        "language": "Q4_K_M",
+        "reference": [
+          0.4112,
+          0.2885,
+          0.4673
+        ],
+        "cpu": [
+          0.2164,
+          0.1003,
+          0.1144
+        ],
+        "auto": [
+          0.2052,
+          0.1052,
+          0.1158
+        ],
+        "vulkan": [
+          0.2188,
+          0.1076,
+          0.1029
+        ]
+      },
+      {
+        "stage": "talker",
+        "language": "Q8_0",
+        "reference": [
+          0.3664,
+          0.4079,
+          0.3202
+        ],
+        "cpu": [
+          0.1035,
+          0.1125,
+          0.0951
+        ],
+        "auto": [
+          0.1058,
+          0.1002,
+          0.0932
+        ],
+        "vulkan": [
+          0.104,
+          0.2514,
+          0.1002
+        ]
+      },
+      {
+        "stage": "flow",
+        "reference": [
+          0.5022,
+          0.6425,
+          0.4089
+        ],
+        "cpu": [
+          1.2517,
+          1.3094,
+          1.3114
+        ],
+        "auto": [
+          2.7476,
+          2.1366,
+          3.5472
+        ],
+        "vulkan": [
+          3.9265,
+          2.7497,
+          2.5572
+        ]
+      },
+      {
+        "stage": "hift",
+        "reference": [
+          0.1023,
+          0.1017,
+          0.0834
+        ],
+        "cpu": [
+          0.5144,
+          0.3163,
+          0.4054
+        ],
+        "auto": [
+          0.4928,
+          0.3086,
+          0.326
+        ],
+        "vulkan": [
+          0.4526,
+          0.3099,
+          0.3212
+        ]
+      }
+    ],
+    "concurrent_runs": {
+      "note": "Earlier measurements with other validation running. The stage summary uses the sequential runs above.",
+      "timings": [
+        {
+          "stage": "conditioning",
+          "language": "Q4_K_M",
+          "reference": [
+            5.0007,
+            4.4897,
+            3.9672
+          ],
+          "cpu": [
+            9.369,
+            9.6468,
+            17.853
+          ],
+          "auto": [
+            29.4376,
+            30.4573,
+            15.5413
+          ],
+          "vulkan": [
+            30.4021,
+            22.0741,
+            18.9882
+          ]
+        },
+        {
+          "stage": "conditioning",
+          "language": "Q8_0",
+          "reference": [
+            3.8794,
+            5.1693,
+            8.6398
+          ],
+          "cpu": [
+            8.204,
+            16.4005,
+            9.3334
+          ],
+          "auto": [
+            20.4132,
+            24.4638,
+            35.731
+          ],
+          "vulkan": [
+            51.1973,
+            10.9521,
+            2.8102
+          ]
+        },
+        {
+          "stage": "talker",
+          "language": "Q4_K_M",
+          "reference": [
+            1.0733,
+            1.3091,
+            1.437
+          ],
+          "cpu": [
+            1.3947,
+            1.7545,
+            2.0963
+          ],
+          "auto": [
+            0.2112,
+            0.2845,
+            0.1
+          ],
+          "vulkan": [
+            0.7613,
+            0.5541,
+            0.1456
+          ]
+        },
+        {
+          "stage": "talker",
+          "language": "Q8_0",
+          "reference": [
+            1.0764,
+            1.5045,
+            1.0011
+          ],
+          "cpu": [
+            0.4389,
+            0.2129,
+            0.5893
+          ],
+          "auto": [
+            0.8358,
+            0.3898,
+            0.0847
+          ],
+          "vulkan": [
+            0.9459,
+            0.7334,
+            0.1116
+          ]
+        },
+        {
+          "stage": "flow",
+          "reference": [
+            1.2486,
+            1.5268,
+            1.6713
+          ],
+          "cpu": [
+            4.2854,
+            6.115,
+            5.2586
+          ],
+          "auto": [
+            4.8851,
+            1.8705,
+            2.8188
+          ],
+          "vulkan": [
+            3.1231,
+            6.9806,
+            2.8635
+          ]
+        },
+        {
+          "stage": "hift",
+          "reference": [
+            0.2043,
+            0.3553,
+            0.2897
+          ],
+          "cpu": [
+            0.9171,
+            0.658,
+            0.857
+          ],
+          "auto": [
+            0.5089,
+            0.6297,
+            0.4712
+          ],
+          "vulkan": [
+            1.3507,
+            0.4945,
+            0.4607
+          ]
+        }
+      ]
+    }
+  }
+}

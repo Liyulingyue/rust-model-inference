@@ -809,7 +809,7 @@ impl Conv {
     }
 }
 
-fn cosine_euler(
+pub(crate) fn cosine_euler(
     noise: &[f32],
     steps: usize,
     mut velocity: impl FnMut(&[f32], f32) -> Result<Vec<f32>, String>,

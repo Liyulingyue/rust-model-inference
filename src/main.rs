@@ -52,7 +52,7 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
         DispatchMode::Yue2
     } else if options.song {
         DispatchMode::Song
-    } else if options.tts && options.edgeinstant_voice.is_none() {
+    } else if options.tts && options.edgeinstant_voice.is_none() && !options.has_token2wav() {
         DispatchMode::Tts
     } else if options.laya_request.is_some() {
         DispatchMode::Laya
@@ -185,6 +185,8 @@ fn main() {
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
+        println!("MiniCPM-o 4.5 speech: --model <language.gguf> --tts-model <tts.gguf> --tts-mmproj <token2wav-gguf directory> [--audio-mmproj <audio.gguf> [--ref-audio voice.wav]] [--mmproj <vision.gguf>]");
+        println!("  Read with --tts --prompt TEXT --out speech.wav, answer with --prompt TEXT [--audio WAV] --out reply.wav, or use --duplex with --audio-mmproj for JSONL.");
         println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f16|f32] [--edgeinstant-voice <voice.gguf> --out answer.wav]. Add --tts to read the prompt. Use --duplex with --mmproj and --edgeinstant-voice for JSONL voice sessions.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         println!("Wan2.1 T2V: --model <wan21.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps N --cfg N --seed N --negative-prompt TEXT --video-solver unipc|dpm++ --video-shift N] [--compute cpu|auto|vulkan]. See docs/usage/wan21.md.");
@@ -1001,8 +1003,11 @@ fn main() {
         }
     };
     let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
-    if options.audio_mmproj.is_some() && !sophon {
-        app::run_or_exit(Err("--audio-mmproj requires a Sophon thinker".into()));
+    let minicpmo = rust_model_inference::models::minicpmo::matches(source.as_ref());
+    if options.audio_mmproj.is_some() && !sophon && !minicpmo {
+        app::run_or_exit(Err(
+            "--audio-mmproj requires a Sophon thinker or MiniCPM-o 4.5".into(),
+        ));
         return;
     }
     if rust_model_inference::models::decision::is_arch(&app::arch_of(source.as_ref())) {
@@ -1168,6 +1173,43 @@ fn main() {
         return;
     }
 
+    if options.has_token2wav() && !minicpmo {
+        app::run_or_exit(Err(
+            "Token2Wav requires the MiniCPM-o 4.5 language model".into()
+        ));
+        return;
+    }
+    if minicpmo && tts_model.is_some() {
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
+    if minicpmo
+        && (audio.is_some() || video.is_some() || options.audio_mmproj.is_some())
+        && !options.embedding
+    {
+        if (audio.is_none() && video.is_none())
+            || (video.is_some() && image.is_some())
+            || (audio.is_some() && options.audio_mmproj.is_none())
+            || options.bench
+            || options.dump_logits
+            || options.profile
+        {
+            app::run_or_exit(Err(
+                "MiniCPM-o: pass --video or --audio with --audio-mmproj for text output".into(),
+            ));
+            return;
+        }
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
     if sophon
         && (audio.is_some()
             || video.is_some()
@@ -1401,7 +1443,26 @@ fn main() {
     }
 
     let sophon_image = sophon && image.is_some() && video.is_none() && !options.embedding;
-    if !options.jev && (arch == "mage_vl" || sophon_image) {
+    if !options.jev
+        && (arch == "mage_vl"
+            || sophon_image
+            || (minicpmo
+                && (!prompt.is_empty() || image.is_some() || explicit_mmproj.is_some())
+                && !options.bench
+                && !options.dump_logits
+                && !options.profile))
+    {
+        if minicpmo
+            && (video.is_some()
+                || audio.is_some()
+                || prompt.is_empty()
+                || options.chat_template.is_some())
+        {
+            app::run_or_exit(Err(
+                "MiniCPM-o 4.5 image chat requires --prompt and its GGUF template".into(),
+            ));
+            return;
+        }
         if arch == "mage_vl"
             && (video.is_some()
                 || audio.is_some()

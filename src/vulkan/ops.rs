@@ -5804,6 +5804,8 @@ pub(crate) struct Qwen3Ops<'a> {
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     paired_k: bool,
+    short_q4: Option<usize>,
+    short_q8: Option<usize>,
     native_activations: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
     ///
@@ -6209,6 +6211,8 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
             paired_k: false,
+            short_q4: None,
+            short_q8: None,
             native_activations: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
@@ -7033,6 +7037,62 @@ impl<'a> Qwen3Ops<'a> {
         self.paired_k = tiled_matmul_enabled();
     }
 
+    pub(crate) fn enable_short_projection(&mut self, format: GpuWeightFormat) {
+        if self.precision != GpuPrecision::Fast || !tiled_matmul_enabled() {
+            return;
+        }
+        let code: &[u8] = match format {
+            GpuWeightFormat::Q4_K => include_bytes!("../../shaders/bin/q4_k_quads.spv"),
+            GpuWeightFormat::Q8_0 if self.context.apple_subgroup_reduction() => {
+                include_bytes!("../../shaders/bin/q8_matmul_short.spv")
+            }
+            _ => return,
+        };
+        match self.add_shader(code) {
+            Ok(kernel) if format == GpuWeightFormat::Q4_K => self.short_q4 = Some(kernel),
+            Ok(kernel) => self.short_q8 = Some(kernel),
+            Err(error) => eprintln!("[GPU] Using ordinary {format:?} projections: {error}"),
+        }
+    }
+
+    // Selected experts and transposed weights need different layouts.
+    fn short_projection(
+        &self,
+        pipeline: usize,
+        layout: GpuWeightLayout,
+        push: &[u32],
+    ) -> Option<(usize, [u32; 3])> {
+        if (self.short_q4.is_none() && self.short_q8.is_none())
+            || layout != GpuWeightLayout::Native
+            || push.len() != ROWS_PUSH_WORDS
+            || push[22] != 0
+        {
+            return None;
+        }
+        let rows = push[21] as usize;
+        let (kernel, cols, tile) = match pipeline {
+            Q4_K_PAIRS if rows > 2 => (self.short_q4?, 16, 4),
+            Q8_MATMUL_GROUPED
+            | Q8_MATMUL_COOPERATIVE
+            | Q8_MATMUL_GROUPED_TILED_WIDE
+            | Q8_MATMUL_GROUPED_TILED_WIDE_ADD
+                if push[2].is_multiple_of(64) && rows <= 16 =>
+            {
+                (self.short_q8?, 4, 7)
+            }
+            _ => return None,
+        };
+        let columns = push[5].max(push[8]).max(push[11]) as usize;
+        let grid = matmul_dispatch(
+            columns.div_ceil(cols),
+            rows.div_ceil(tile),
+            push[13] as usize,
+            &self.context.limits,
+        )
+        .ok()?;
+        Some((kernel, grid))
+    }
+
     fn paired_k_pipeline(&self, ordinary: usize) -> Option<usize> {
         match ordinary {
             Q4_K_MATMUL if self.paired_k => Some(Q4_K_PAIRS),
@@ -7201,7 +7261,11 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
-        let (shader, trace_id) = if pipeline == WEIGHT_ONLY_MATMUL {
+        let short = self.short_projection(pipeline, bindings.weight_layout, push);
+        let (shader, trace_id) = if let Some((shader, grid)) = short {
+            dispatch = grid;
+            (shader, pipeline)
+        } else if pipeline == WEIGHT_ONLY_MATMUL {
             if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
                 dispatch = grid;
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
@@ -20147,6 +20211,69 @@ mod tests {
                 if let Some(index) = actual.iter().zip(expected.iter()).position(|(a, b)| a != b) {
                     panic!("Q8_0 projection changed at {index} in round {round} replay {replay}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Apple Vulkan with arithmetic subgroups"]
+    fn short_projections_match_ordinary_with_partial_tiles() {
+        use super::{
+            BatchedLinearRuntime,
+            GpuWeightFormat::{Q4_K, Q8_0},
+            GpuWeightLayout,
+        };
+        const WIDTH: usize = 768;
+        const OUTPUTS: usize = 65;
+        let context = crate::vulkan::leaked_test_context();
+        if !context.apple_subgroup_reduction() || !super::tiled_matmul_enabled() {
+            return;
+        }
+        for format in [Q4_K, Q8_0] {
+            let weight = super::synthetic_weight(format, WIDTH, OUTPUTS);
+            let mut runtime = BatchedLinearRuntime::new(context, 64, WIDTH, OUTPUTS, 2).unwrap();
+            runtime.ops.enable_paired_k_quants();
+            runtime.ops.enable_short_projection(format);
+            let ops = &runtime.ops;
+            let shader = ops.short_q4.or(ops.short_q8).expect("short pipeline");
+            for rows in [1, 2, 3, 11, 13, 16, 17, 28, 64] {
+                let input: Vec<_> = (0..rows * WIDTH)
+                    .map(|i| ((i * 29 % 251) as f32 - 125.) / 97.)
+                    .collect();
+                let mut project = |kernel| {
+                    let ops = &mut runtime.ops;
+                    match format {
+                        Q4_K => ops.short_q4 = kernel,
+                        _ => ops.short_q8 = kernel,
+                    }
+                    let mut out = vec![f32::NAN; rows * OUTPUTS];
+                    runtime
+                        .matmul_rows_in_layout(
+                            &weight,
+                            format,
+                            &input,
+                            rows,
+                            WIDTH,
+                            OUTPUTS,
+                            &mut out,
+                            None,
+                            GpuWeightLayout::Native,
+                        )
+                        .unwrap();
+                    out
+                };
+                let expected = project(None);
+                let actual = project(Some(shader));
+                let norm = expected.iter().map(|x| x * x).sum::<f32>();
+                let error = expected
+                    .iter()
+                    .zip(&actual)
+                    .map(|(x, y)| (x - y).powi(2))
+                    .sum::<f32>();
+                assert!(
+                    (error / norm).sqrt() < 1e-5,
+                    "{format:?} {rows} rows: {error} / {norm}"
+                );
             }
         }
     }

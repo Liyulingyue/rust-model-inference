@@ -1,0 +1,63 @@
+#version 450
+// Step-Audio conformer. One group per query and 64-channel head.
+// The position table starts at the oldest key. The shifted row
+// accounts for the retained history in the relative-position dot.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { vec4 x[]; };
+layout(push_constant) uniform Params {
+    uint q, k, v, dst, pos, u, bias, keys;
+} p;
+shared float scores[704];
+shared float parts[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x, head = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint h = 16u*head, q = p.q/4u + row*128u + h;
+    float maximum = -3.402823e38;
+    for (uint j=lane; j<p.keys; j+=64u) {
+        uint k = p.k/4u + j*128u + h;
+        uint pos = p.pos/4u + (gl_NumWorkGroups.x-1u-row+j)*128u + h;
+        float content = 0., location = 0.;
+        for (uint i=0u; i<16u; ++i) {
+            vec4 z = x[q+i];
+            content += dot(z + x[p.u/4u+h+i], x[k+i]);
+            location += dot(z + x[p.bias/4u+h+i], x[pos+i]);
+        }
+        scores[j] = 0.125 * (content + location);
+        maximum = max(maximum, scores[j]);
+    }
+    parts[lane] = maximum;
+    barrier();
+    for (uint n=32u; n!=0u; n>>=1u) {
+        if (lane<n) parts[lane] = max(parts[lane], parts[lane+n]);
+        barrier();
+    }
+    maximum = parts[0];
+    barrier();
+    float sum = 0.;
+    for (uint j=lane; j<p.keys; j+=64u) {
+        scores[j] = exp(scores[j] - maximum);
+        sum += scores[j];
+    }
+    parts[lane] = sum;
+    barrier();
+    for (uint n=32u; n!=0u; n>>=1u) {
+        if (lane<n) parts[lane] += parts[lane+n];
+        barrier();
+    }
+    // Split the time axis four ways. All four partials fit in scores.
+    vec4 y = vec4(0.);
+    for (uint j=lane/16u; j<p.keys; j+=4u)
+        y += scores[j] * x[p.v/4u + j*128u + h + lane%16u];
+    barrier();
+    for (uint i=0u; i<4u; ++i) scores[lane*4u+i] = y[i];
+    barrier();
+    if (lane<16u) {
+        for (uint i=0u; i<4u; ++i) {
+            uint t = lane*4u+i;
+            y[i] += scores[t+64u] + scores[t+128u] + scores[t+192u];
+        }
+        x[p.dst/4u+row*128u+h+lane] = y / parts[0];
+    }
+}

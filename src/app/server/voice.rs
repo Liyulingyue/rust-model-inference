@@ -1,4 +1,4 @@
-//! Native EdgeInstant speech output and duplex voice transport.
+//! Native speech output and duplex voice transport.
 use super::{speech_output::pcm16_bytes, AppState};
 use crate::models::edgeinstant::{Voice, SAMPLE_RATE};
 use axum::{
@@ -25,6 +25,8 @@ pub(super) struct Request {
     stream: bool,
     temperature: Option<f32>,
     seed: Option<u64>,
+    reference_audio: Option<String>,
+    max_tokens: Option<usize>,
 }
 fn error(status: StatusCode, msg: impl ToString) -> Response {
     (status, Json(json!({"error":msg.to_string()}))).into_response()
@@ -44,6 +46,7 @@ fn acquire(state: &AppState) -> Result<(Arc<Voice>, OwnedSemaphorePermit), Statu
 }
 
 pub(super) async fn speech(State(state): State<AppState>, Json(req): Json<Request>) -> Response {
+    let omni = state.model.omni_voice().cloned();
     let fmt = req
         .response_format
         .as_deref()
@@ -52,20 +55,38 @@ pub(super) async fn speech(State(state): State<AppState>, Json(req): Json<Reques
         || req.stream && fmt != "pcm"
         || req.voice.as_deref().is_some_and(|x| x != "default")
         || req.model.as_ref().is_some_and(|x| x.trim().is_empty())
-        || !matches!(req.temperature, None | Some(0.0 | 0.9))
+        || omni.is_none()
+            && (!matches!(req.temperature, None | Some(0.0 | 0.9))
+                || req.reference_audio.is_some()
+                || req.max_tokens.is_some())
+        || req.temperature.is_some_and(|t| !(0.0..=2.).contains(&t))
+        || req.max_tokens.is_some_and(|n| !(1..=2048).contains(&n))
+        || req.input.trim().is_empty()
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "Expected default voice, temperature 0 or 0.9, wav or pcm (streaming requires pcm)",
+            if omni.is_some() {
+                "Expected non-empty input, default voice, temperature 0–2, max_tokens 1–2048 and wav or pcm (streaming requires pcm)"
+            } else {
+                "Expected default voice, temperature 0 or 0.9, wav or pcm (streaming requires pcm)"
+            },
         );
     }
+    let sample_rate = if omni.is_some() {
+        crate::models::minicpmo::speech::SAMPLE_RATE as u32
+    } else {
+        SAMPLE_RATE
+    };
     let pcm = fmt == "pcm";
-    let (voice, permit) = match acquire(&state) {
-        Ok(v) => v,
-        Err(status) => return error(status, "Voice unavailable or busy"),
+    let edge = state.model.edge_voice().cloned();
+    if edge.is_none() && omni.is_none() {
+        return error(StatusCode::NOT_FOUND, "Voice unavailable");
+    }
+    let Ok(permit) = state.generation_slot.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Voice busy");
     };
     let (tx, mut rx) = mpsc::channel::<Result<Vec<u8>, String>>(8);
-    tokio::task::spawn_blocking(move || {
+    super::compute_task(state.compute, move || {
         let _permit = permit;
         let mut samples = Vec::new();
         let mut emit = |block: &[f32], _: usize| {
@@ -76,12 +97,33 @@ pub(super) async fn speech(State(state): State<AppState>, Json(req): Json<Reques
                 !tx.is_closed()
             }
         };
-        match voice.synthesize(
-            &req.input,
-            req.seed.unwrap_or(42),
-            req.temperature == Some(0.),
-            &mut emit,
-        ) {
+        let seed = req.seed.unwrap_or(42);
+        let result = if let Some(voice) = omni {
+            super::audio_chat::reference(req.reference_audio.as_deref(), &voice).and_then(|pcm| {
+                voice
+                    .synthesize(
+                        &req.input,
+                        pcm.as_deref(),
+                        req.temperature.unwrap_or(0.8),
+                        seed,
+                        req.max_tokens.unwrap_or(2048),
+                        &|| tx.is_closed(),
+                        &mut |block| {
+                            if emit(block, 0) {
+                                Ok(())
+                            } else {
+                                Err("speech cancelled".into())
+                            }
+                        },
+                    )
+                    .map(|_| ())
+            })
+        } else if let Some(voice) = edge {
+            voice.synthesize(&req.input, seed, req.temperature == Some(0.), &mut emit)
+        } else {
+            Err("Missing voice model".into())
+        };
+        match result {
             Err(e) => {
                 let _ = tx.blocking_send(Err(e));
             }
@@ -89,7 +131,7 @@ pub(super) async fn speech(State(state): State<AppState>, Json(req): Json<Reques
                 let data = if pcm {
                     pcm16_bytes(&samples)
                 } else {
-                    crate::format::wav::encode_wav_pcm16_channels(&samples, SAMPLE_RATE, 1)
+                    crate::format::wav::encode_wav_pcm16_channels(&samples, sample_rate, 1)
                 };
                 let _ = tx.blocking_send(data);
             }
@@ -123,6 +165,21 @@ pub(super) async fn speech(State(state): State<AppState>, Json(req): Json<Reques
 }
 
 pub(super) async fn realtime(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    if let Some(voice) = state.model.omni_voice().cloned() {
+        if voice.forbidden.is_none() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Duplex requires the original tokenizer_config.json in --tts-mmproj",
+            );
+        }
+        let Ok(permit) = state.generation_slot.clone().try_acquire_owned() else {
+            return error(StatusCode::TOO_MANY_REQUESTS, "Voice busy");
+        };
+        return ws
+            .max_message_size(crate::app::minicpmo::VOICE_MESSAGE_LIMIT)
+            .max_frame_size(crate::app::minicpmo::VOICE_MESSAGE_LIMIT)
+            .on_upgrade(move |ws| crate::app::duplex::minicpmo::run(ws, voice, permit));
+    }
     let (voice, permit) = match acquire(&state) {
         Ok(v) => v,
         Err(status) => return error(status, "Voice unavailable or busy"),

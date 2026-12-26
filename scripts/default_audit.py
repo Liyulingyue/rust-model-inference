@@ -51,6 +51,10 @@ BASELINE = [
     "src/app/cli/types.rs::EmbeddingOutput",
     "src/app/cli/types.rs::JevBlockInput",
     "src/app/cli/types.rs::JevQuestion",
+    # Explicit upstream temperatures and the stock voice are valid without session.update.
+    "src/app/duplex/minicpmo.rs::Config",
+    # A new microphone unit starts with neither samples nor a video frame.
+    "src/app/duplex/minicpmo.rs::Input",
     "src/app/jev/adapters/gliner2_boundary.rs::LongDocumentOptions",
     "src/app/server/api.rs::ResponsesStore",
     "src/app/server/api/think.rs::ThinkFilter",
@@ -139,6 +143,10 @@ BASELINE = [
     "src/models/minicpm5_moe/tool_xml.rs::Parser",
     "src/models/minicpm5_moe/tool_xml.rs::Phase",
     "src/models/minicpm5_moe/tool_xml.rs::Scanner",
+    # Empty K/V, waveform and carry select the first input unit or prompt prefill.
+    "src/models/minicpmo/audio.rs::AudioKv",
+    "src/models/minicpmo/audio.rs::AudioStream",
+    "src/models/minicpmo/speech/flow.rs::Kv",
     "src/models/minicpmv/vision.rs::MiniCpmV47Scratch",
     "src/models/motubrain2/dit.rs::Kv",
     "src/models/motubrain2/dit.rs::Qkv",

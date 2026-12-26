@@ -233,6 +233,29 @@ impl<'a> Linear<'a> {
         self.forward_impl(pool, input, rows, false)
     }
 
+    /// Opt into panel reuse for a dense, multi-row host projection.
+    /// Unlike exact reduction paths, activations stay in F32 for F16 weights.
+    pub(crate) fn forward_tiled(
+        &self,
+        pool: &ComputePool,
+        input: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        if rows == 0 || input.len() != checked_len("linear input", &[rows, self.n_in()])? {
+            return Err("Invalid linear input shape".into());
+        }
+        let mut y = vec![0.; checked_len("linear output", &[rows, self.n_out()])?];
+        if !self.weight.try_dense_panels(input, &mut y, pool)? {
+            return self.forward(pool, input, rows);
+        }
+        if let Some(bias) = &self.bias {
+            for row in y.chunks_exact_mut(self.n_out()) {
+                vec_add_into(bias, row)
+            }
+        }
+        Ok(y)
+    }
+
     /// Forward a projection and repair a device result that the CPU kernel
     /// does not agree with.
     ///

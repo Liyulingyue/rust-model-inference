@@ -41,6 +41,8 @@ pub(super) struct Request {
     stream: bool,
     #[serde(default)]
     output_audio: bool,
+    reference_audio: Option<String>,
+    seed: Option<u64>,
 }
 
 fn default_tokens() -> usize {
@@ -48,7 +50,7 @@ fn default_tokens() -> usize {
 }
 
 impl Request {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, spoken_replies: bool) -> Result<(), String> {
         if self.max_tokens == 0
             || !self.temperature.is_finite()
             || !(0.0..=2.0).contains(&self.temperature)
@@ -56,6 +58,12 @@ impl Request {
             return Err(
                 "max_tokens must be positive and temperature must be finite in [0,2]".into(),
             );
+        }
+        if spoken_replies
+            && self.output_audio
+            && (!self.prompt.trim().is_empty() || !self.images.is_empty())
+        {
+            return Ok(());
         }
         validate_attachments(self.audio.as_deref(), self.video.as_deref())
     }
@@ -89,6 +97,7 @@ fn generate(
     audio: &[Vec<f32>],
     sink: &mut dyn TokenSink,
     output_audio: bool,
+    reference: Option<&[f32]>,
     stream: Option<&tokio::sync::mpsc::Sender<Result<Event, axum::Error>>>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Value, String> {
@@ -109,6 +118,38 @@ fn generate(
         }
     }
     if output_audio {
+        if let Some(voice) = model.omni_voice() {
+            let images = request
+                .images
+                .iter()
+                .map(|b| crate::app::media::decode_image_bytes(b))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut count = 0;
+            let mut pcm = vec![];
+            let reply = voice.reply(
+                request,
+                audio,
+                &images,
+                reference,
+                sink,
+                cancelled,
+                &mut |chunk| {
+                    count += chunk.len();
+                    if let Some(tx) = stream {
+                        tx.blocking_send(Ok(audio_event(chunk)?))
+                            .map_err(|_| "speech cancelled")?;
+                    } else {
+                        pcm.extend_from_slice(chunk)
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut response = json!({"text":reply.text,"token_ids":reply.ids,"samples":count,"speech_tokens":reply.codes});
+            if stream.is_none() {
+                response["audio"] = wav_payload(&pcm)?
+            }
+            return Ok(response);
+        }
         if let Some(voice) = model.edge_voice().map(Arc::as_ref) {
             let mut chunks = Vec::new();
             let mut count = 0;
@@ -285,6 +326,19 @@ fn upload_bytes(encoded: &str, kind: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+pub(super) fn reference(
+    encoded: Option<&str>,
+    voice: &crate::models::minicpmo::conversation::VoiceEngine,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(data) = encoded else { return Ok(None) };
+    if voice.audio.is_none() || voice.speech.reference.is_none() {
+        return Err(
+            "Voice cloning requires --audio-mmproj and token2wav-gguf/reference.gguf".into(),
+        );
+    }
+    crate::app::minicpmo::reference_base64(data).map(Some)
+}
+
 fn decode_audio(
     audio: Option<&str>,
     model: &Backend,
@@ -312,9 +366,12 @@ fn decode_video(
         return Err("video input requires --mmproj with the vision component".into());
     }
     let bytes = upload_bytes(video, "video")?;
-    crate::app::media::video::decode_upload(&bytes, &text.arch)
-        .map(Arc::new)
-        .map(Some)
+    crate::app::media::video::decode_upload(
+        &bytes,
+        crate::models::minicpmo::media_arch(text.source.as_ref(), &text.arch),
+    )
+    .map(Arc::new)
+    .map(Some)
 }
 
 fn decode_images(images: &[String]) -> Result<Vec<Vec<u8>>, String> {
@@ -575,12 +632,22 @@ pub(super) async fn handle(
         Ok(Json(value)) => value,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
-    if let Err(e) = request.validate() {
-        return error(StatusCode::BAD_REQUEST, e);
-    }
     let stream = request.stream;
     let output_audio = request.output_audio;
+    let omni = state.model.omni_voice().cloned();
+    if let Err(e) = request.validate(omni.is_some()) {
+        return error(StatusCode::BAD_REQUEST, e);
+    }
+    if (request.reference_audio.is_some() || request.seed.is_some())
+        && (!output_audio || omni.is_none())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "reference_audio and seed require MiniCPM-o output_audio",
+        );
+    }
     if output_audio
+        && omni.is_none()
         && !matches!(state.model.as_ref(), Backend::AudioChat(_))
         && state.model.edge_voice().is_none()
     {
@@ -602,7 +669,7 @@ pub(super) async fn handle(
         let images = decode_images(&request.images)?;
         let video = decode_video(request.video.as_deref(), text)?;
         let prompt = crate::app::audio_chat::user_prompt(
-            &text.arch,
+            crate::models::minicpmo::media_arch(text.source.as_ref(), &text.arch),
             &request.prompt,
             usize::from(request.audio.is_some()),
             images.len(),
@@ -622,47 +689,67 @@ pub(super) async fn handle(
         }
         generation.images = images;
         generation.video = video;
-        if request.audio.is_none() {
-            runtime
-                .lock()
-                .map_err(|e| e.to_string())?
-                .validate_video_request(&generation)?;
-            return Ok((generation, Vec::new(), permit));
-        }
-        let prompt_len = if let Some(video) = generation
-            .video
-            .as_deref()
-            .filter(|_| text.arch != crate::models::edgeinstant::ARCH)
-        {
-            crate::models::sophon_realtime::video::expand_ids(
-                &text.tokenizer,
-                &generation.token_ids,
-                video,
-            )?
-            .len()
+        generation.sampling.seed = request.seed;
+        let mut audio = if request.audio.is_none() {
+            Vec::new()
         } else {
-            generation.token_ids.len()
+            let prompt_len = if let Some(video) = generation.video.as_deref().filter(|_| {
+                text.arch != crate::models::edgeinstant::ARCH
+                    && !crate::models::minicpmo::matches(text.source.as_ref())
+            }) {
+                crate::models::sophon_realtime::video::expand_ids(
+                    &text.tokenizer,
+                    &generation.token_ids,
+                    video,
+                )?
+                .len()
+            } else {
+                generation.token_ids.len()
+            };
+            let available = text
+                .context_length
+                .checked_sub(prompt_len.saturating_sub(1))
+                .and_then(|n| n.checked_sub(request.max_tokens))
+                .filter(|&n| n > 0)
+                .ok_or("audio prompt plus output budget exceeds context")?;
+            // Each 2560 waveform samples consumes at least one audio token.
+            let max_samples = available
+                .checked_mul(2560)
+                .ok_or("audio sample budget overflow")?
+                .min(16_000 * 600);
+            decode_audio(request.audio.as_deref(), model.as_ref(), max_samples)?
         };
-        let available = text
-            .context_length
-            .checked_sub(prompt_len.saturating_sub(1))
-            .and_then(|n| n.checked_sub(request.max_tokens))
-            .filter(|&n| n > 0)
-            .ok_or("audio prompt plus output budget exceeds context")?;
-        // Each 2560 waveform samples consumes at least one audio token.
-        let max_samples = available
-            .checked_mul(2560)
-            .ok_or("audio sample budget overflow")?
-            .min(16_000 * 600);
-        let audio = decode_audio(request.audio.as_deref(), model.as_ref(), max_samples)?;
-        runtime
-            .lock()
-            .map_err(|e| e.to_string())?
-            .validate_audio_request(&generation, &audio)?;
-        Ok((generation, audio, permit))
+        let reference = if let Some(voice) = omni.filter(|_| output_audio) {
+            let pcm = reference(request.reference_audio.as_deref(), &voice)?;
+            voice.prepare_reply(&mut generation, &mut audio, pcm.as_deref())?;
+            pcm
+        } else {
+            None
+        };
+        let runtime = runtime.lock().map_err(|e| e.to_string())?;
+        if !audio.is_empty() {
+            runtime.validate_audio_request(&generation, &audio)?;
+        } else if generation.video.is_some() {
+            runtime.validate_video_request(&generation)?;
+        } else {
+            if generation
+                .token_ids
+                .len()
+                .saturating_add(request.max_tokens)
+                > text.context_length
+            {
+                return Err("speech prompt plus output budget exceeds context".into());
+            }
+            runtime.validate_request(
+                &generation.token_ids,
+                &generation.images,
+                request.max_tokens,
+            )?;
+        }
+        Ok((generation, audio, reference, permit))
     })
     .await;
-    let (request, audio, permit) = match prepared {
+    let (request, audio, reference, permit) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -678,6 +765,7 @@ pub(super) async fn handle(
                 &audio,
                 &mut CollectSink::default(),
                 output_audio,
+                reference.as_deref(),
                 None,
                 &|| cancelled.load(Ordering::Relaxed),
             )
@@ -701,6 +789,7 @@ pub(super) async fn handle(
                 &audio,
                 &mut StreamSink(tx.clone()),
                 output_audio,
+                reference.as_deref(),
                 Some(&tx),
                 &|| tx.is_closed(),
             )
@@ -763,6 +852,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_spoken_reply_can_use_a_standalone_prompt() {
+        let mut req: Request =
+            serde_json::from_value(json!({"prompt":"Hello","output_audio":true})).unwrap();
+        assert!(req.validate(true).is_ok());
+        assert!(req.validate(false).is_err());
+        req.output_audio = false;
+        assert!(req.validate(true).is_err());
+        req.output_audio = true;
+        req.prompt.clear();
+        assert!(req.validate(true).is_err());
+        req.images.push("a".into());
+        assert!(req.validate(true).is_ok());
+    }
+
+    #[test]
     fn validates_budget_and_rejects_file_or_url_inputs() {
         for value in [
             json!({}),
@@ -771,7 +875,7 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<Request>(value)
                 .unwrap()
-                .validate()
+                .validate(false)
                 .is_err());
         }
         for invalid in ["", "file:///tmp/a.wav", "https://example.com/a.wav"] {

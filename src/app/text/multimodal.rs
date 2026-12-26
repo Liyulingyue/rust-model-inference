@@ -736,6 +736,54 @@ pub fn run_qwen3_family_multimodal_logits(
     use crate::core::scratchpad::{KvFormat as Qwen3KvFormat, KvLifecycle};
     use crate::models::qwen3::Qwen3Session;
 
+    if crate::models::minicpmo::matches(llm_source) {
+        if video_path.is_some() || audio_path.is_some() {
+            return Err("MiniCPM-o visual JEV requires a still image".into());
+        }
+        let vision =
+            open_model_source(mmproj_path, ComponentRole::Mmproj).map_err(|e| e.to_string())?;
+        let tokenizer = Arc::new(crate::BPETokenizer::from_gguf_metadata(|k| {
+            llm_source.metadata(k).cloned()
+        })?);
+        crate::models::minicpmo::validate(llm_source, &tokenizer, Some(vision.as_ref()))?;
+        let template =
+            crate::prompt::jinja::template_from_source(&|k| llm_source.metadata(k).cloned())
+                .ok_or("missing MiniCPM-o template")??;
+        let mut messages = Vec::new();
+        if let Some(system) = system_prompt {
+            messages.push(crate::prompt::jinja::ChatMessage::text("system", system));
+        }
+        messages.push(crate::prompt::jinja::ChatMessage::text("user", prompt));
+        let ids = crate::prompt::jinja::render_tokens(
+            tokenizer.as_ref(),
+            &template,
+            &messages,
+            true,
+            Some(false),
+        )?;
+        let pool = Arc::new(ComputePool::new(resolve_thread_count(
+            n_threads_arg,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        )));
+        let model = Qwen3Model::from_source(model_source, tokenizer.clone(), pool.clone())?;
+        let image = decode_image(image_path.ok_or("MiniCPM-o visual JEV needs an image")?)?;
+        let prepared = crate::models::minicpmo::prepare(
+            &model,
+            &tokenizer,
+            vision.as_ref(),
+            &ids,
+            &[image],
+            &pool,
+            max_context.min(model.config().n_ctx),
+        )?;
+        let mut session = Qwen3Session::new_with_kv_state(
+            &model,
+            prepared.tokens.len(),
+            Qwen3KvFormat::F32,
+            KvLifecycle::Ephemeral,
+        )?;
+        return session.forward_logits(prepared.as_input(), prefill_batch_size);
+    }
     if crate::app::arch_of(llm_source) == "mage_vl" {
         if video_path.is_some() || audio_path.is_some() {
             return Err("Mage-VL-Cowork supports image/text input only".into());
