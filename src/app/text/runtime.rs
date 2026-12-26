@@ -19,7 +19,9 @@
 //! decode loops.
 use crate::app::cli::KvFormat;
 use crate::core::tensor::TensorSource;
+use crate::models::hybrid::HybridTextModel;
 use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
+use crate::models::qwen35::trunk::session::resident;
 use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
@@ -1445,9 +1447,9 @@ impl Qwen3TextRuntime {
 
 pub struct HybridTextRuntime {
     compute: crate::compute::ComputePolicy,
-    kv_format: KvFormat,
+    resident: Option<(Box<resident::DecoderCache>, KvFormat)>,
     // A fresh session borrows the selected model mutably per request.
-    model: Mutex<crate::models::hybrid::HybridTextModel<'static>>,
+    model: Mutex<HybridTextModel<'static>>,
     _source: Arc<dyn TensorSource>,
     tokenizer: Arc<crate::core::tokenizer::BPETokenizer>,
     pool: Arc<crate::core::thread_pool::ComputePool>,
@@ -1500,7 +1502,7 @@ impl HybridTextRuntime {
             )
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
-        let kv_format = if crate::models::wall_brain::is_model(source.as_ref()) {
+        let resident = if crate::models::wall_brain::is_model(source.as_ref()) {
             if options.mtp_draft != 0 || options.ngram_draft != 0 || options.dspark_model.is_some()
             {
                 return Err("Wall-Brain does not include a speculative decoder".into());
@@ -1510,9 +1512,9 @@ impl HybridTextRuntime {
                 &options.tokenizer,
                 options.mmproj.as_deref(),
             )?;
-            options.kv_format
+            Some((Box::<resident::DecoderCache>::default(), options.kv_format))
         } else {
-            KvFormat::F32
+            None
         };
         let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
         // The ACE-Music package's loop starts from a per-position table whose
@@ -1523,21 +1525,32 @@ impl HybridTextRuntime {
         }
         if options.compute == crate::compute::ComputePolicy::Vulkan {
             let capacity = options.capacity_for(model.trunk().config.n_ctx);
-            crate::models::qwen35::trunk::HybridSession::new_with_kv(
-                &mut model,
-                capacity,
-                options.prefill_batch_size,
-                options.pool.clone(),
-                options.compute,
-                kv_format,
-            )?;
+            if let Some((cache, kv)) = &resident {
+                cache.lease(
+                    &mut model,
+                    &source,
+                    capacity,
+                    options.prefill_batch_size,
+                    options.pool.clone(),
+                    options.compute,
+                    *kv,
+                    resident::Output::Logits,
+                )?;
+            } else {
+                crate::models::qwen35::trunk::HybridSession::new_with_compute(
+                    &mut model,
+                    capacity,
+                    options.prefill_batch_size,
+                    options.pool.clone(),
+                    options.compute,
+                )?;
+            }
         }
         // SAFETY: source outlives the runtime (see LlamaTextRuntime::new).
-        let model: crate::models::hybrid::HybridTextModel<'static> =
-            unsafe { std::mem::transmute(model) };
+        let model: HybridTextModel<'static> = unsafe { std::mem::transmute(model) };
         Ok(Self {
             compute: options.compute,
-            kv_format,
+            resident,
             model: Mutex::new(model),
             _source: source,
             tokenizer: options.tokenizer,
@@ -1574,6 +1587,30 @@ impl HybridTextRuntime {
                 &[submits as usize],
             ));
         }
+    }
+
+    fn lease_decoder<'a>(
+        &'a self,
+        model: &'a mut HybridTextModel<'static>,
+        required: usize,
+    ) -> Result<resident::Lease<'a, 'static, HybridTextModel<'static>>, String> {
+        let (cache, kv) = self.resident.as_ref().ok_or("expected a plain decoder")?;
+        // Keep one device allocation across short chats and JEV, without reusing their prefixes.
+        let capacity = if self.compute == crate::compute::ComputePolicy::Cpu {
+            required
+        } else {
+            required.max(self.max_context.min(resident::MAX_IDLE_CAPACITY))
+        };
+        cache.lease(
+            model,
+            &self._source,
+            capacity,
+            self.prefill_batch_size,
+            self.pool.clone(),
+            self.compute,
+            *kv,
+            resident::Output::Logits,
+        )
     }
 
     fn media_plan(
@@ -1699,14 +1736,7 @@ impl TextRuntime for HybridTextRuntime {
         #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
         self.trace_submissions();
         let mut model = self.model.lock().map_err(|e| e.to_string())?;
-        let mut session = crate::models::qwen35::trunk::HybridSession::new_with_kv(
-            &mut *model,
-            ids.len(),
-            self.prefill_batch_size,
-            self.pool.clone(),
-            self.compute,
-            self.kv_format,
-        )?;
+        let mut session = self.lease_decoder(&mut model, ids.len())?;
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::usize_values(
             "wall_brain.prefill_limit",
@@ -1935,17 +1965,12 @@ impl TextRuntime for HybridTextRuntime {
         // The same round may reject a draft, and the rollback replays the
         // recurrent state from the layers' projections, so the arena has to
         // hold those as well.
-        let mut session = if self.kv_format == KvFormat::F16 {
-            crate::models::qwen35::trunk::HybridSession::new_with_kv(
-                &mut *model,
-                capacity,
-                self.prefill_batch_size,
-                self.pool.clone(),
-                self.compute,
-                self.kv_format,
-            )?
+        let (mut lease, mut plain);
+        let session = if self.resident.is_some() {
+            lease = self.lease_decoder(&mut model, capacity)?;
+            &mut *lease
         } else {
-            crate::models::qwen35::trunk::HybridSession::new_with_compute_and_row_logits(
+            plain = crate::models::qwen35::trunk::HybridSession::new_with_compute_and_row_logits(
                 &mut *model,
                 capacity,
                 self.prefill_batch_size,
@@ -1953,7 +1978,8 @@ impl TextRuntime for HybridTextRuntime {
                 self.compute,
                 mtp_overhead,
                 dspark_drafts > 0 || self.mtp_draft > 0,
-            )?
+            )?;
+            &mut plain
         };
         #[cfg(feature = "parity-trace")]
         if self.is_wall_brain() {
@@ -2632,7 +2658,7 @@ mod tests {
         model.config.n_ctx = 64;
         HybridTextRuntime {
             compute: crate::compute::ComputePolicy::Cpu,
-            kv_format: KvFormat::F32,
+            resident: None,
             model: Mutex::new(crate::models::hybrid::HybridTextModel::Qwen35(model)),
             _source: Arc::new(StubSource),
             tokenizer: Arc::new(stub_tokenizer()),
@@ -2649,8 +2675,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wall_brain_preflight_requires_matching_media_and_context() {
+    fn tiny_wall_brain_runtime() -> super::HybridTextRuntime {
         use super::*;
         use crate::core::tensor::MetaValue;
         use crate::models::qwen3::trunk::tests::MapTensorSource;
@@ -2669,6 +2694,28 @@ mod tests {
             .into(),
             ..Default::default()
         });
+        runtime.resident = Some((Box::default(), KvFormat::F32));
+        runtime
+    }
+
+    #[test]
+    fn wall_brain_scoring_starts_with_fresh_state_after_a_different_prompt() {
+        use super::*;
+        let mut runtime = tiny_wall_brain_runtime();
+        let a = GenerationRequest::new(vec![0, 1, 0], 1);
+        let b = GenerationRequest::new(vec![7, 7], 1);
+        let first = runtime.logits(&a).unwrap();
+        let second = runtime.logits(&b).unwrap();
+        let again = runtime.logits(&a).unwrap();
+        assert!(first.iter().zip(&second).any(|(a, b)| (a - b).abs() > 1e-5));
+        assert_eq!(first.len(), again.len());
+        assert!(first.iter().zip(again).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    #[test]
+    fn wall_brain_preflight_requires_matching_media_and_context() {
+        use super::*;
+        let mut runtime = tiny_wall_brain_runtime();
         assert_eq!(runtime.preflight_prompt(&[1, 2], &[], 6).unwrap(), Some(2));
         assert!(runtime
             .preflight_prompt(&[1, 2], &[], 7)

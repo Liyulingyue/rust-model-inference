@@ -372,6 +372,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 
     /// Select dense KV storage independently of the recurrent state, which
     /// remains F32. The optional half layout has no speculative rollback.
+    #[cfg(test)]
     pub(crate) fn new_with_kv(
         model: &'a mut M,
         capacity: usize,
