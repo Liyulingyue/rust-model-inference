@@ -6,6 +6,9 @@ use crate::models::sophon_realtime::hift::{
 };
 use crate::ops::{nn, vec_add_into};
 
+#[cfg(feature = "vulkan")]
+mod device;
+
 const HOP: usize = 480;
 const HARMONICS: usize = 9;
 const OVERLAP: usize = 8;
@@ -16,6 +19,8 @@ pub(super) struct Vocoder {
     source: Vec<f32>,
     speech: Vec<f32>,
     random: Noise,
+    #[cfg(feature = "vulkan")]
+    device: Option<device::Residuals>,
     pub(super) finished: bool,
 }
 
@@ -26,6 +31,8 @@ impl Vocoder {
             source: vec![],
             speech: vec![],
             random: Noise::new(seed.wrapping_add(1)),
+            #[cfg(feature = "vulkan")]
+            device: None,
             finished: false,
         }
     }
@@ -75,7 +82,7 @@ impl Vocoder {
         let f0 = decoder.pitch(&mel, frames)?;
         let mut source = decoder.excitation(&f0, noise)?;
         source[..self.source.len()].copy_from_slice(&self.source);
-        let mut pcm = decoder.wave(&mel, &source, cancel)?;
+        let mut pcm = decoder.wave(self, &mel, &source, cancel)?;
         let first = self.speech.is_empty();
         // Symmetric Hamming window, with the previous tail fading out.
         let window = |i: usize| {
@@ -261,7 +268,13 @@ impl Encoder<'_> {
         Ok(x)
     }
 
-    fn wave(&self, mel: &[f32], source: &[f32], cancel: &dyn Fn() -> bool) -> Result<Vec<f32>> {
+    fn wave(
+        &self,
+        _vocoder: &mut Vocoder,
+        mel: &[f32],
+        source: &[f32],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>> {
         let (spectrum, _) = source_spectrum(source)?;
         let mut x = self.filter("conv_pre", mel, [512, MEL, 7], 1, 3, 1)?;
         for (stage, (rate, kernel, down, source_kernel)) in
@@ -304,6 +317,11 @@ impl Encoder<'_> {
                 down / 2,
                 1,
             )?;
+            #[cfg(feature = "vulkan")]
+            if let Some(output) = _vocoder.stage(self.source, stage, &x, &s, cancel)? {
+                x = output;
+                continue;
+            }
             let s = self.resblock(
                 &format!("source_resblocks.{stage}"),
                 s,
@@ -363,7 +381,9 @@ mod tests {
         compare("excitation", &source, 0.05);
         let excitation = fixture("excitation");
         let start = std::time::Instant::now();
-        let pcm = net.wave(&mel, &excitation, &|| false).unwrap();
+        let pcm = net
+            .wave(&mut Vocoder::new(17), &mel, &excitation, &|| false)
+            .unwrap();
         eprintln!("hift seconds {}", start.elapsed().as_secs_f64());
         compare("waveform", &pcm, 0.1);
         let mut stream = Vocoder::new(17);

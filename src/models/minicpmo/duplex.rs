@@ -79,6 +79,7 @@ pub(crate) struct Session<'a> {
     forbidden: &'a [u32],
     recent: VecDeque<u32>,
     speaking: bool,
+    pending_suffix: Option<[u32; 2]>,
     temp: f32,
     rng: rand::rngs::StdRng,
 }
@@ -115,6 +116,7 @@ impl<'a> Session<'a> {
                 .ok_or("Missing MiniCPM-o duplex token mask")?,
             recent: VecDeque::new(),
             speaking: false,
+            pending_suffix: None,
             temp,
             rng: rand::rngs::StdRng::seed_from_u64(seed),
         })
@@ -125,7 +127,8 @@ impl<'a> Session<'a> {
         if self.prefix + needed > high {
             return Err("MiniCPM-o duplex unit exceeds context".into());
         }
-        let mut length = self.decoder.kv_state.seq_len;
+        let mut length =
+            self.decoder.kv_state.seq_len + 2 * usize::from(self.pending_suffix.is_some());
         if length + needed <= high {
             return Ok(());
         }
@@ -138,6 +141,7 @@ impl<'a> Session<'a> {
             length -= unit.ids.len();
         }
         self.decoder.truncate_kv(self.prefix)?;
+        self.pending_suffix = None;
         for unit in &self.units {
             if cancel() {
                 return Err("duplex cancelled".into());
@@ -157,8 +161,10 @@ impl<'a> Session<'a> {
         let unit = self.units.back_mut().ok_or("Missing interrupted unit")?;
         let remove = 2;
         let suffix = [TURN_END, CHUNK_END, END_UNIT];
-        self.decoder
-            .truncate_kv(self.decoder.kv_state.seq_len - remove)?;
+        if self.pending_suffix.take().is_none() {
+            self.decoder
+                .truncate_kv(self.decoder.kv_state.seq_len - remove)?;
+        }
         feed(&mut self.decoder, &suffix, None, false)?;
         unit.ids.truncate(unit.ids.len() - remove);
         unit.rows.truncate(unit.ids.len() * WIDTH);
@@ -177,7 +183,15 @@ impl<'a> Session<'a> {
             UNIT_BUDGET + usize::from(frame.is_some()) * (QUERIES + 2),
             cancel,
         )?;
-        let mut ids = vec![UNIT];
+        // The last two markers need no logits. On a resident decoder put
+        // them in the next prefill to save an entire pass over the weights.
+        let mut ids = self
+            .pending_suffix
+            .take()
+            .map(Vec::from)
+            .unwrap_or_default();
+        let carried = ids.len();
+        ids.push(UNIT);
         let mut rows = self.engine.llm.embed_tokens(&ids)?;
         if let Some(frame) = frame {
             let vision = self
@@ -206,6 +220,10 @@ impl<'a> Session<'a> {
         ids.extend([0; 10]);
         rows.extend(mic);
         feed(&mut self.decoder, &ids, Some(&rows), true)?;
+        if carried != 0 {
+            ids.drain(..carried);
+            rows.drain(..carried * WIDTH);
+        }
         let mut chunk = Chunk {
             ids: vec![],
             hidden: vec![],
@@ -240,11 +258,17 @@ impl<'a> Session<'a> {
             // The initial listen/speak control is never a conditioning row.
             if j > 0 {
                 chunk.ids.push(id);
-                chunk.hidden.extend_from_slice(&self.decoder.scratch.normed);
+                self.decoder.extend_last_hidden(&mut chunk.hidden)?;
             }
         }
         let suffix = [*tokens.last().ok_or("Missing duplex terminator")?, END_UNIT];
-        feed(&mut self.decoder, &suffix, None, false)?;
+        #[cfg(feature = "vulkan")]
+        if self.decoder.gpu.is_some() {
+            self.pending_suffix = Some(suffix);
+        }
+        if self.pending_suffix.is_none() {
+            feed(&mut self.decoder, &suffix, None, false)?;
+        }
         ids.extend_from_slice(&tokens);
         ids.push(END_UNIT);
         rows.extend(self.engine.llm.embed_tokens(&ids[rows.len() / WIDTH..])?);

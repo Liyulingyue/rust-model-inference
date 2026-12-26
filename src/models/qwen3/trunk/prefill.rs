@@ -67,7 +67,7 @@ const MODEL_CONTRACT_DECODE_STEPS: usize = 16;
 /// memory budget that is enough to lose the device, so the GPU path keeps
 /// the default 64-row chunks no matter how large the batch is.
 #[cfg(feature = "vulkan")]
-const VULKAN_MAX_PREFILL_ROWS: usize = 64;
+pub(super) const VULKAN_MAX_PREFILL_ROWS: usize = 64;
 
 impl Qwen3PrefillScratch {
     pub(super) fn new(max_rows: usize, model: &Qwen3Model) -> Self {

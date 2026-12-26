@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Native GGUF Q8_0. Each 32-lane subgroup handles two columns and up
+// to seven rows. A signed 32-byte dot fits exactly in an F32 mantissa.
+// Only the reduction of scaled blocks changes order in the fast tier.
+layout(local_size_x=64) in;
+layout(std430, binding=0) buffer Arena { uint x[]; };
+layout(std430, binding=1) readonly buffer W0 { uint w0[]; };
+layout(std430, binding=2) readonly buffer W1 { uint w1[]; };
+layout(std430, binding=3) readonly buffer W2 { uint w2[]; };
+layout(push_constant) uniform Params {
+    uint input_at, scales, width, blocks;
+    uint outputs[9];
+    uint groups, mode, input_stride, q_stride, scale_stride, unused[3], rows;
+} p;
+
+uint word(uint slot, uint i) {
+    return slot == 0u ? w0[i] : slot == 1u ? w1[i] : w2[i];
+}
+
+vec4 bytes(uint code) {
+    return vec4(ivec4(code) << ivec4(24, 16, 8, 0) >> 24);
+}
+
+void main() {
+    uint slot = gl_WorkGroupID.z % p.groups;
+    uint start = gl_WorkGroupID.z / p.groups * 7u;
+    uint col = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x)*4u + gl_SubgroupID*2u;
+    uint columns = p.outputs[slot*3u+1u];
+    if (col >= columns) return;
+    uint lane = gl_SubgroupInvocationID;
+    vec2 sum[7];
+    for (uint i=0u; i<7u; i++) sum[i] = vec2(0.);
+    for (uint b=lane; b<p.blocks; b+=32u) {
+        vec4 w[16];
+        vec2 scales;
+        [[unroll]] for (uint j=0u; j<2u; j++) {
+            // A 34-byte block starts on alternate halves of a word.
+            uint at = ((min(col+j, columns-1u)*p.blocks+b)*17u);
+            uint last = word(slot, at/2u);
+            scales[j] = unpackHalf2x16(last)[at%2u];
+            [[unroll]] for (uint i=0u; i<8u; i++) {
+                uint q = word(slot, at/2u+i+1u);
+                w[j*8u+i] = bytes(at%2u != 0u ? q : (last>>16u)|(q<<16u));
+                last = q;
+            }
+        }
+        [[unroll]] for (uint t=0u; t<7u; t++) {
+            uint row = start+t;
+            if (row >= p.rows) break;
+            uint addr = p.input_at+row*p.q_stride+b*8u;
+            float d = uintBitsToFloat(x[p.scales+row*p.scale_stride+b]);
+            vec2 dots = vec2(0.);
+            [[unroll]] for (uint i=0u; i<8u; i++) {
+                vec4 y = bytes(x[addr+i]);
+                dots += vec2(dot(w[i],y), dot(w[i+8u],y));
+            }
+            sum[t] += (d*scales)*dots;
+        }
+    }
+    for (uint t=0u; t<7u && start+t<p.rows; t++) {
+        vec2 value = subgroupAdd(sum[t]);
+        if (lane == 0u) {
+            uint dst = p.outputs[slot*3u]+(start+t)*p.outputs[slot*3u+2u]+col;
+            x[dst] = floatBitsToUint(value.x);
+            if (col+1u < columns) x[dst+1u] = floatBitsToUint(value.y);
+        }
+    }
+}

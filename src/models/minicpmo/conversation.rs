@@ -63,9 +63,12 @@ impl VoiceEngine {
     }
 
     pub(super) fn session(&self) -> Result<Qwen3Session<'_>, String> {
-        // Resident Vulkan returns logits only. The projection path also
-        // retains the normalized hidden state required by the speech head.
-        Qwen3Session::new_with_projection_compute(
+        let new = if crate::ops::scalar_mode() {
+            Qwen3Session::new_with_projection_compute
+        } else {
+            Qwen3Session::new_with_compute
+        };
+        new(
             &self.llm,
             self.capacity,
             self.kv,
@@ -302,7 +305,7 @@ impl VoiceEngine {
                 continue;
             }
             ids.push(token);
-            hidden.extend_from_slice(&decoder.scratch.normed);
+            decoder.extend_last_hidden(&mut hidden)?;
             let delta = stream.push(token);
             if !delta.is_empty() && matches!(sink.push_text(&delta), Flow::Stop) {
                 return Err("speech cancelled".into());

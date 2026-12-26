@@ -1,0 +1,37 @@
+#version 450
+// Time-major causal filters. Previous and next tails are distinct so
+// adjacent output rows can read the same left context in parallel.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float x[]; };
+layout(push_constant) uniform Params {
+    uint src, dst, left, tail, width, rows, mish, taps, repeat_rows, available, stride, skip;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y, branch = gl_WorkGroupID.z;
+    if (c >= p.width) return;
+    uint history = branch * (p.taps-1u) * p.width;
+    uint base = p.src + branch * p.rows * p.width;
+    uint out_at = p.dst + ((branch * p.rows + row) * p.width + c) * p.taps;
+    for (uint tap = 0u; tap < p.taps; tap++) {
+        uint t = row + tap;
+        float y;
+        if (p.stride != 0u) {
+            // Centred Whisper convolution, dropping the carry rows of conv2.
+            t = (row + p.skip) * p.stride + tap;
+            y = t > 0u && t <= p.available ? x[base + (t-1u)*p.width+c] : 0.;
+        } else if (p.left == 0u) {
+            // The look-ahead convolution reads a zero-padded final chunk.
+            y = t < p.available ? x[base + t*p.width+c] : 0.;
+        } else if (t < p.taps-1u) {
+            y = x[p.left + history + t*p.width + c];
+        } else {
+            y = x[base + ((t+1u-p.taps)/p.repeat_rows)*p.width + c];
+            if (p.mish != 0u) y *= tanh(log(1.0 + exp(y)));
+        }
+        x[out_at + tap] = y;
+        if (p.tail != 0u && row+1u == p.rows && tap != 0u)
+            x[p.tail + history + (tap-1u)*p.width + c] = y;
+    }
+}

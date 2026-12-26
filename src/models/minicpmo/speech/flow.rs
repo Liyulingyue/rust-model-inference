@@ -7,6 +7,17 @@ use crate::ops::{
     dot_f32, gelu_inplace, silu_inplace, softmax_inplace, vec_add_into, vec_scaled_add_inplace,
 };
 
+#[cfg(feature = "vulkan")]
+mod conformer;
+#[cfg(feature = "vulkan")]
+mod device;
+
+// At most ten seconds of reference (50 Hz), retained history and a final chunk.
+#[cfg(feature = "vulkan")]
+const MAX_PROMPT_FRAMES: usize = 10 * 50;
+#[cfg(feature = "vulkan")]
+const MAX_FRAMES: usize = MAX_PROMPT_FRAMES + HISTORY + 2 * (CHUNK + LOOKAHEAD - 1);
+
 const D: usize = 512;
 const HEAD: usize = 64;
 const DEPTH: usize = 16;
@@ -95,6 +106,9 @@ pub(super) struct Cache {
     blocks: Vec<Block>,
     modulation: [Vec<Vec<f32>>; STEPS],
     prompt_rows: usize,
+    // Only immutable weights and scratch are shared between utterances.
+    #[cfg(feature = "vulkan")]
+    estimator: Arc<std::sync::Mutex<Option<device::Estimator>>>,
 }
 
 impl Cache {
@@ -113,6 +127,8 @@ impl Cache {
             ],
             modulation: Default::default(),
             prompt_rows: 0,
+            #[cfg(feature = "vulkan")]
+            estimator: Default::default(),
         }
     }
     pub(super) fn freeze_prompt(&mut self) {
@@ -310,16 +326,30 @@ fn residual(x: &mut [f32], update: &[f32], params: &[f32]) {
     }
 }
 
+fn guidance(mut out: Vec<f32>) -> Vec<f32> {
+    let n = out.len() / 2;
+    let (guided, unconditional) = out.split_at_mut(n);
+    for (a, b) in guided.iter_mut().zip(unconditional) {
+        *a = 1.7 * *a - 0.7 * *b;
+    }
+    out.truncate(n);
+    out
+}
+
+fn time_features(t: f32) -> [f32; 256] {
+    let mut features = [0.; 256];
+    for i in 0..128 {
+        let freq = (-10000f32.ln() * i as f32 / 128.).exp();
+        let (s, c) = (t * 1000. * freq).sin_cos();
+        features[i] = c;
+        features[i + 128] = s;
+    }
+    features
+}
+
 impl Encoder<'_> {
     fn timestep(&self, t: f32) -> Result<Vec<f32>> {
-        let mut features = [0.; 256];
-        for i in 0..128 {
-            let freq = (-10000f32.ln() * i as f32 / 128.).exp();
-            let (s, c) = (t * 1000. * freq).sin_cos();
-            features[i] = c;
-            features[i + 128] = s;
-        }
-        let mut h = self.linear("estimator.t_embedder.mlp.0", &features, 256, D)?;
+        let mut h = self.linear("estimator.t_embedder.mlp.0", &time_features(t), 256, D)?;
         silu_inplace(&mut h);
         let mut out = self.linear("estimator.t_embedder.mlp.2", &h, D, D)?;
         silu_inplace(&mut out);
@@ -328,9 +358,9 @@ impl Encoder<'_> {
 
     fn dit(
         &self,
-        mut x: Vec<f32>,
-        time: f32,
+        input: &[f32],
         blocks: &mut [Block],
+        time: f32,
         modulation: &mut Vec<Vec<f32>>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>> {
@@ -349,7 +379,7 @@ impl Encoder<'_> {
                 2 * D,
             )?);
         }
-        x = self.linear("estimator.in_proj", &x, 320, D)?;
+        let mut x = self.linear("estimator.in_proj", input, 320, D)?;
         let branch_len = x.len() / 2;
         for (i, pair) in blocks.chunks_exact_mut(2).enumerate() {
             check_cancel(cancel)?;
@@ -399,23 +429,35 @@ impl Encoder<'_> {
                 ff,
             );
         }
-        let mut out = self.linear(
+        self.linear(
             "estimator.final_layer.linear",
             &modulate(&x, &modulation[DEPTH])?,
             D,
             MEL,
-        )?;
-        let n = out.len() / 2;
-        let (guided, unconditional) = out.split_at_mut(n);
-        for (a, b) in guided.iter_mut().zip(unconditional) {
-            *a = 1.7 * *a - 0.7 * *b
-        }
-        out.truncate(n);
-        Ok(out)
+        )
     }
 }
 
 impl Speech {
+    // Build the reusable workspace while the listener consumes the first units.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn prepare_voice(
+        &self,
+        reference: Option<&[f32]>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Voice>> {
+        if crate::compute::ComputePolicy::legacy()
+            .context()
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let voice = self.voice(reference, cancel)?;
+        drop(device::acquire(&voice.0.estimator, self)?);
+        Ok(Some(voice))
+    }
+
     fn encode_codes(
         &self,
         cache: &mut Cache,
@@ -429,6 +471,27 @@ impl Speech {
         let mut emb = vec![0.; codes.len() * D];
         for (&id, row) in codes.iter().zip(emb.chunks_exact_mut(D)) {
             input.embedding_lookup(id, row)?;
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            let shared = cache.estimator.clone();
+            let guard = device::acquire(&shared, self)?;
+            if let Some(mut slot) = guard {
+                if let Some(gpu) = slot.as_ref() {
+                    match gpu.encoder.run(cache, &emb, last, cancel) {
+                        Ok(mu) => return Ok(mu),
+                        Err(e)
+                            if crate::compute::ComputePolicy::legacy()
+                                == crate::compute::ComputePolicy::Auto
+                                && !cancel() =>
+                        {
+                            *slot = None;
+                            eprintln!("[GPU] MiniCPM-o encoder retrying with host KV: {e}");
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
         let mut x = net.flow_embed("", &emb)?;
         if last {
@@ -495,10 +558,13 @@ impl Speech {
         if mu.len() != condition.len() {
             return Err("Mismatched flow condition length".into());
         }
+        #[cfg(feature = "vulkan")]
+        let mut estimator = device::acquire(&cache.estimator, self)?;
         let mut steps = cache
             .blocks
             .chunks_exact_mut(DEPTH * 2)
-            .zip(&mut cache.modulation);
+            .zip(&mut cache.modulation)
+            .enumerate();
         let mel = cosine_euler(initial, STEPS, |x, time| {
             let mut input = Vec::with_capacity(8 * x.len());
             for ((row, feat), cond) in x
@@ -515,9 +581,32 @@ impl Speech {
                 input.extend_from_slice(row);
                 input.resize(input.len() + 3 * MEL, 0.);
             }
-            let (blocks, modulation) = steps.next().ok_or("Missing flow step")?;
-            net.dit(input, time, blocks, modulation, cancel)
+            let (_step, (blocks, modulation)) = steps.next().ok_or("Missing flow step")?;
+            #[cfg(feature = "vulkan")]
+            if let Some(gpu) = estimator
+                .as_deref_mut()
+                .and_then(Option::as_mut)
+                .filter(|gpu| gpu.accepts(&input, blocks))
+            {
+                match gpu.run(&input, blocks, _step, time, cancel) {
+                    Ok(out) => return Ok(guidance(out)),
+                    Err(e)
+                        if crate::compute::ComputePolicy::legacy()
+                            == crate::compute::ComputePolicy::Auto
+                            && !cancel() =>
+                    {
+                        if let Some(slot) = estimator.as_deref_mut() {
+                            *slot = None;
+                        }
+                        eprintln!("[GPU] MiniCPM-o flow retrying with host KV: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(guidance(net.dit(&input, blocks, time, modulation, cancel)?))
         })?;
+        #[cfg(feature = "vulkan")]
+        drop(estimator);
         if cache.prompt_rows > 0 {
             cache.bound();
         }

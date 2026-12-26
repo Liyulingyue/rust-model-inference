@@ -6,6 +6,9 @@ use crate::ops::nn::{attention_on_cpu, layer_norm_rows, load_float_values, Atten
 use crate::ComputePool;
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan")]
+mod device;
+
 const D: usize = 1152;
 const PATCH: usize = 14;
 const SIDE: usize = 70;
@@ -230,6 +233,10 @@ impl Encoder<'_> {
         for (row, id) in x.chunks_exact_mut(D).zip(positions) {
             crate::ops::vec_add_into(&table[id * D..(id + 1) * D], row);
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(rows) = super::device::tower(|ctx| device::tower(self.source, ctx, &x, w))? {
+            return Ok(rows);
+        }
         for layer in 0..27 {
             let p = format!("v.blk.{layer}");
             let a = self.norm(&format!("{p}.ln1"), &x, D, 1e-6)?;
@@ -242,7 +249,7 @@ impl Encoder<'_> {
             let update = self.project(&format!("{p}.ffn_up"), &ff, 4304, D, true)?;
             crate::ops::vec_add_into(&update, &mut x);
         }
-        self.norm("v.post_ln", &x, D, 1e-6)
+        self.resample(&self.norm("v.post_ln", &x, D, 1e-6)?, w)
     }
 
     fn resample(&self, hidden: &[f32], w: usize) -> Result<Vec<f32>, String> {
@@ -276,7 +283,7 @@ pub(super) fn encode(
         return Err("MiniCPM-o tile exceeds the learned position grid".into());
     }
     let encoder = Encoder { source, pool };
-    encoder.resample(&encoder.tower(tile, w, h)?, w)
+    encoder.tower(tile, w, h)
 }
 
 #[cfg(test)]

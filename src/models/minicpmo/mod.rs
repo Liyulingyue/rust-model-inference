@@ -8,6 +8,8 @@ use std::ops::Range;
 use std::sync::Arc;
 pub mod audio;
 pub(crate) mod conversation;
+#[cfg(feature = "vulkan")]
+mod device;
 pub(crate) mod duplex;
 pub(crate) mod speech;
 pub mod video;

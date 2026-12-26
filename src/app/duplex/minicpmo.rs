@@ -230,8 +230,13 @@ fn render(
     out: &Events,
 ) -> Result<(), String> {
     let _scope = engine.compute.enter_legacy_scope();
-    let mut template = None;
     let mut talker = Talker::new(&engine.speech, cfg.seed)?;
+    #[cfg(feature = "vulkan")]
+    let mut template = engine
+        .speech
+        .prepare_voice(cfg.reference.as_deref(), &|| out.tx.is_closed())?;
+    #[cfg(not(feature = "vulkan"))]
+    let mut template = None;
     let mut stream = None;
     let mut seq = 0;
     let mut current = 0;

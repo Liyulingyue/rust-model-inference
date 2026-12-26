@@ -1,0 +1,75 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Row-major F16/F32 weights, F32 activations. Each lane produces eight
+// rows of four columns. Input widths are multiples of 8, outputs of 4.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer Weights { uvec4 w[]; };
+layout(push_constant) uniform Params {
+    uint src, dst, rows, width, columns, packed, bias, activation, residual, gain;
+} p;
+shared vec4 inputs[256];
+shared vec4 weights[512];
+
+vec4 load_weight(uint index) {
+    if (p.packed == 0u) return uintBitsToFloat(w[index / 4u]);
+    uvec4 page = w[index / 8u];
+    uvec2 pair = index % 8u == 0u ? page.xy : page.zw;
+    return vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y));
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u, row = gl_WorkGroupID.y * 32u;
+    uint a = id % 16u, b = id / 16u;
+    vec4 sum[8];
+    for (uint i = 0u; i < 8u; i++) sum[i] = vec4(0.);
+    for (uint k = 0u; k < p.width; k += 32u) {
+        for (uint i = id; i < 256u; i += 64u) {
+            uint r = row + i / 8u;
+            inputs[i] = r < p.rows && k + (i%8u)*4u < p.width ? x[(p.src + r*p.width + k)/4u + i%8u] : vec4(0.);
+        }
+        for (uint i = id; i < 128u; i += 64u) {
+            uint c = col + (i / 8u)*4u;
+            uint offset = i % 8u;
+            mat4 block = mat4(0.);
+            if (c < p.columns && k + offset*4u < p.width) {
+                for (uint j = 0u; j < 4u; j++)
+                    block[j] = load_weight((c+j)*p.width + k + offset*4u);
+            }
+            mat4 trans = transpose(block);
+            for (uint j = 0u; j < 4u; j++) weights[(4u*offset+j)*16u+i/8u] = trans[j];
+        }
+        barrier();
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint base = i*64u + a;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                vec4 v = inputs[(b+j*4u)*8u+i];
+                sum[j] += v.x * weights[base];
+                sum[j] += v.y * weights[base+16u];
+                sum[j] += v.z * weights[base+32u];
+                sum[j] += v.w * weights[base+48u];
+            }
+        }
+        barrier();
+    }
+    uint c = col + 4u*a;
+    if (c >= p.columns) return;
+    vec4 bias = p.bias == 0u ? vec4(0.) : x[(p.bias+c)/4u];
+    vec4 gain = p.gain == 0u ? vec4(1.) : x[(p.gain+c)/4u];
+    for (uint j = 0u; j < 8u; j++) {
+        uint r = row + b + j*4u;
+        if (r >= p.rows) break;
+        uint dst = (p.dst+r*p.columns+c)/4u;
+        vec4 y = sum[j] + bias;
+        if (p.activation == 1u) y = max(y, vec4(0.));
+        if (p.activation == 2u) y *= 0.5 * (1.0 + tanh(0.7978845608*y*(1.0+0.044715*y*y)));
+        if (p.activation == 3u) y /= 1.0 + exp(-y);
+        if (p.activation == 4u) y = max(y, 0.01*y);
+        // Adaptive LayerNorm stores shift, scale delta, then (optionally) gate.
+        if (p.activation == 5u && (c / p.width) % 3u == 1u) y += 1.0;
+        if (p.residual != 0u) y = x[dst] + gain*y;
+        x[dst] = y;
+    }
+}

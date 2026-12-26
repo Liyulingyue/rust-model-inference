@@ -7,6 +7,9 @@ use crate::ops::{dot_f32, gelu_erf_inplace, vec_add_into, vec_scaled_add_inplace
 use crate::ComputePool;
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan")]
+mod device;
+
 const DIM: usize = 1024;
 const MELS: usize = 80;
 const BINS: usize = FFT_SIZE / 2 + 1;
@@ -225,10 +228,15 @@ pub(super) fn encode(
     pool: &Arc<ComputePool>,
     samples: &[f32],
 ) -> Result<Vec<f32>, String> {
+    let mel = log_mel(source, samples)?;
+    #[cfg(feature = "vulkan")]
+    if let Some(rows) = super::device::tower(|ctx| device::Whisper::clip(ctx, source, &mel))? {
+        return Ok(rows);
+    }
     let enc = Encoder { source, pool };
     let first = enc.convolution(
         "encoder.conv1",
-        &log_mel(source, samples)?,
+        &mel,
         MELS,
         1,
         DIM,
@@ -257,6 +265,10 @@ fn project(enc: &Encoder<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
         *v = v.max(0.);
     }
     let projected = enc.project("audio_projector.linear2", &ff, WIDTH, WIDTH, true)?;
+    Ok(pool_rows(&projected))
+}
+
+fn pool_rows(projected: &[f32]) -> Vec<f32> {
     let mut out = vec![0.; projected.len() / (WIDTH * STEP) * WIDTH];
     for (row, group) in out
         .chunks_exact_mut(WIDTH)
@@ -266,7 +278,7 @@ fn project(enc: &Encoder<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
             vec_scaled_add_inplace(0.2, value, row);
         }
     }
-    Ok(out)
+    out
 }
 
 #[derive(Default)]
@@ -282,6 +294,8 @@ pub(super) struct AudioStream {
     wave: Vec<f32>,
     carry: Vec<f32>,
     layers: [AudioKv; 24],
+    #[cfg(feature = "vulkan")]
+    device: Option<device::Whisper>,
 }
 
 impl AudioStream {
@@ -313,6 +327,36 @@ impl AudioStream {
             self.wave.len() >= 80000,
         )?;
         let mel = &features[(n - if first { 103 } else { 105 }) * MELS..(n - 1) * MELS];
+        let mut past = self.layers[0].keys.len() / DIM;
+        if past + (mel.len() / MELS).div_ceil(2) >= 1500 {
+            self.layers = Default::default();
+            past = 0;
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            use crate::compute::ComputePolicy;
+            let policy = ComputePolicy::legacy();
+            if policy == ComputePolicy::Cpu {
+                self.device = None;
+            } else if first {
+                if let Some(context) = policy.context().map_err(|e| e.to_string())? {
+                    match device::Whisper::new(context, source) {
+                        Ok(gpu) => self.device = Some(gpu),
+                        Err(err) => eprintln!("[GPU] MiniCPM-o uses per-projection audio: {err}"),
+                    }
+                }
+            }
+            if let Some(gpu) = &self.device {
+                match gpu.forward(mel, past, Some(&mut self.layers), cancel) {
+                    Ok(rows) => return Ok(rows),
+                    Err(e) if policy == ComputePolicy::Auto && !cancel() => {
+                        self.device = None;
+                        eprintln!("[GPU] MiniCPM-o microphone retrying with host KV: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let enc = Encoder { source, pool };
         let y = enc.convolution(
             "encoder.conv1",
@@ -331,11 +375,6 @@ impl AudioStream {
             crate::core::tensor::GGMLType::F16,
         )?;
         let mut x = conv[usize::from(!first) * DIM..conv.len() - DIM].to_vec();
-        let mut past = self.layers[0].keys.len() / DIM;
-        if past + conv.len() / DIM >= 1500 {
-            self.layers = Default::default();
-            past = 0;
-        }
         let pos = load_float_values(source, "encoder.positional_embedding", &[1024, 1500])?;
         vec_add_into(&pos[past * DIM..(past + CHUNK) * DIM], &mut x);
         for (i, cache) in self.layers.iter_mut().enumerate() {

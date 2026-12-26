@@ -456,6 +456,11 @@ impl<'model> Qwen3Session<'model> {
         lifecycle: KvLifecycle,
         compute_policy: ComputePolicy,
     ) -> Result<Self, String> {
+        // Speech, scoring and ordinary requests can each create a fresh session.
+        #[cfg(feature = "vulkan")]
+        let minicpmo = compute_policy != ComputePolicy::Cpu
+            && !crate::ops::scalar_mode()
+            && crate::models::minicpmo::matches(model.source.as_ref());
         let projection_only = model.config.architecture == crate::models::mage_vl::ARCH;
         if projection_only {
             compute_policy.validate_text_arch(crate::models::mage_vl::ARCH)?;
@@ -590,8 +595,11 @@ impl<'model> Qwen3Session<'model> {
             Some(context) => {
                 // The tier is resolved once, here: the model's declaration
                 // against the device's capabilities. Nothing is measured.
-                let precision =
-                    resolve_gpu_precision(context, compute_policy == ComputePolicy::Vulkan);
+                let precision = resolve_gpu_precision(
+                    context,
+                    compute_policy == ComputePolicy::Vulkan
+                        || (minicpmo && context.is_apple_integrated()),
+                );
                 match precision {
                     None => {
                         if compute_policy == ComputePolicy::Vulkan {
@@ -602,8 +610,8 @@ impl<'model> Qwen3Session<'model> {
                         (None, false)
                     }
                     Some(precision) => {
-                        match Qwen3VulkanSession::try_new(
-                            model, capacity, context, precision, kv_format,
+                        match Qwen3VulkanSession::try_new_with_streaming(
+                            model, capacity, context, precision, kv_format, minicpmo,
                         ) {
                             Ok(None) if compute_policy == ComputePolicy::Vulkan => {
                                 return Err(
@@ -681,6 +689,16 @@ impl<'model> Qwen3Session<'model> {
         };
         if projection_only && compute_policy != ComputePolicy::Cpu {
             session.enable_projection_offload(compute_policy, 1)?;
+        }
+        // Keep the previous projection path if Auto declined a resident tier.
+        #[cfg(feature = "vulkan")]
+        if minicpmo
+            && compute_policy == ComputePolicy::Auto
+            && session.gpu.is_none()
+            && !session.full_model_gpu_failed
+            && !projection_only
+        {
+            session.enable_projection_offload(compute_policy, capacity.min(32))?;
         }
         Ok(session)
     }
@@ -1090,7 +1108,18 @@ impl<'model> Qwen3Session<'model> {
         self.append_hidden_rows(input, normalize)
     }
 
-    /// Append one batch to a host KV cache, including projection offload.
+    /// Append the normalized row of the token that just produced logits.
+    pub(crate) fn extend_last_hidden(&self, out: &mut Vec<f32>) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &self.gpu {
+            out.extend(gpu.read_hidden().map_err(|e| e.to_string())?);
+            return Ok(());
+        }
+        out.extend_from_slice(&self.scratch.normed);
+        Ok(())
+    }
+
+    /// Append one batch to KV, including resident or projection offload.
     /// Known continuations need hidden states without the vocabulary head.
     pub(crate) fn append_hidden_rows(
         &mut self,
@@ -1098,18 +1127,28 @@ impl<'model> Qwen3Session<'model> {
         normalize: bool,
     ) -> Result<Vec<f32>, String> {
         #[cfg(feature = "vulkan")]
-        if self.gpu.is_some() {
-            return Err("Resident Vulkan does not export hidden rows".into());
+        if self.gpu.is_some() && input.token_ids.len() > super::prefill::VULKAN_MAX_PREFILL_ROWS {
+            return Err("Hidden rows must fit in one resident prefill chunk".into());
         }
         self.prefill(&input, input.token_ids.len(), false)?;
         let width = self.model.config.n_embd;
+        let rows = input.token_ids.len();
+        let residual = &self.prefill_scratch.x[..rows * width];
+        #[cfg(feature = "vulkan")]
+        let residual = match &self.gpu {
+            Some(gpu) => gpu.residual_rows(rows).map_err(|e| e.to_string())?,
+            None => residual,
+        };
         if !normalize {
-            return Ok(self.prefill_scratch.x[..input.token_ids.len() * width].to_vec());
+            return Ok(residual.to_vec());
         }
-        let mut output = vec![0.0; input.token_ids.len() * width];
-        for (row, destination) in output.chunks_exact_mut(width).enumerate() {
+        let mut output = vec![0.0; rows * width];
+        for (row, destination) in residual
+            .chunks_exact(width)
+            .zip(output.chunks_exact_mut(width))
+        {
             crate::ops::rms_norm(
-                &self.prefill_scratch.x[row * width..(row + 1) * width],
+                row,
                 &self.model.output_norm,
                 destination,
                 self.model.config.eps,
@@ -1545,6 +1584,66 @@ mod vulkan_tests {
             );
             session.prefill(&input, 3, true).unwrap();
             assert!(session.gpu.is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn resident_hidden_rows_survive_decode_and_rewind() {
+        let model = fixture_model();
+        let ids = [0, 1, 2, 3];
+        let positions = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]];
+        let embeddings = model.embed_tokens(&ids).unwrap();
+        let width = model.config.n_embd;
+        for kv in [KvFormat::F32, KvFormat::F16] {
+            let mut cpu = Qwen3Session::new_with_compute(
+                &model,
+                9,
+                kv,
+                KvLifecycle::Ephemeral,
+                ComputePolicy::Cpu,
+            )
+            .unwrap();
+            let mut gpu = Qwen3Session::new_with_compute(
+                &model,
+                9,
+                kv,
+                KvLifecycle::Ephemeral,
+                ComputePolicy::Vulkan,
+            )
+            .unwrap();
+            for normalize in [true, false] {
+                let prompt = || Qwen3Input {
+                    token_ids: &ids[..3],
+                    positions: &positions[..3],
+                    embeddings: Some(&embeddings[..3 * width]),
+                    deepstack_embeddings: None,
+                };
+                let expected = cpu.append_hidden_rows(prompt(), normalize).unwrap();
+                let actual = gpu.append_hidden_rows(prompt(), normalize).unwrap();
+                assert_eq!(actual.len(), 3 * width);
+                assert!(relative_l2(&actual, &expected) < 0.005);
+                let next = Qwen3Input {
+                    token_ids: &ids[3..],
+                    positions: &positions[3..],
+                    embeddings: None,
+                    deepstack_embeddings: None,
+                };
+                for _ in 0..2 {
+                    cpu.prefill(&next, 1, true).unwrap();
+                    gpu.prefill(&next, 1, true).unwrap();
+                    assert!(gpu.gpu.is_some());
+                    assert!(relative_l2(gpu.last_logits(), cpu.last_logits()) < 0.005);
+                    let mut last = Vec::new();
+                    gpu.extend_last_hidden(&mut last).unwrap();
+                    assert_eq!(last.len(), width);
+                    assert!(relative_l2(&last, &cpu.scratch.normed) < 0.005);
+                    cpu.truncate_kv(3).unwrap();
+                    gpu.truncate_kv(3).unwrap();
+                }
+                cpu.reset_kv();
+                gpu.reset_kv();
+            }
         }
     }
 

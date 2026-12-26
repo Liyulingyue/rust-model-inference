@@ -605,12 +605,12 @@ impl VulkanContext {
                             } else {
                                 "unavailable"
                             },
-                            if candidate.shader_float64 {
+                            if candidate.shader_float16 {
                                 "supported"
                             } else {
                                 "unavailable"
                             },
-                            if candidate.shader_float16 {
+                            if candidate.shader_float64 {
                                 "supported"
                             } else {
                                 "unavailable"
@@ -823,6 +823,26 @@ impl VulkanContext {
             ));
         }
         lines.join("\n")
+    }
+
+    pub(crate) fn apple_subgroup_reduction(&self) -> bool {
+        // File imports already require an integrated Apple GPU and Vulkan 1.1.
+        if !self.external_memory_host {
+            return false;
+        }
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::builder().push_next(&mut subgroup);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self._physical_device, &mut props)
+        };
+        subgroup.subgroup_size == 32
+            && subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
     }
 
     pub(crate) fn is_apple_integrated(&self) -> bool {

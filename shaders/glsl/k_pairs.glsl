@@ -1,4 +1,4 @@
-// A workgroup computes 16 output columns for one or two rows sharing a
+// A workgroup computes 16 output columns for one, two or four rows sharing a
 // weight matrix. A pair of activation bytes x, y is represented by x + 65536*y
 // modulo 2^32. We can take both integer dot products with one multiply-add
 // until the low sum no longer fits in signed 16 bits. Eight Q4/Q5 products
@@ -20,13 +20,27 @@ layout(push_constant) uniform PC {
     uint experts; uint ids; uint used; uint layout_tag;
 } pc;
 
-shared uint input_pair[256];
+// Dense short batches can reuse the same codes for two independent pairs.
+// Keep the routed and singleton kernels at their original register width.
+#ifdef K_QUADS
+#define PACKED uvec2
+#define OFFSETS uvec4
+#define INTS ivec4
+#define FLOATS vec4
+#else
+#define PACKED uint
+#define OFFSETS uvec2
+#define INTS ivec2
+#define FLOATS vec2
+#endif
+
+shared PACKED input_pair[256];
 #if K_BITS != 6
-shared uint sums[64];
-shared ivec2 minimum_parts[64];
+shared PACKED sums[64];
+shared INTS minimum_parts[64];
 #endif
 #if K_BITS == 4
-shared ivec2 main_parts[64];
+shared INTS main_parts[64];
 #else
 shared vec2 streams[64];
 #endif
@@ -43,6 +57,16 @@ uint window(uint slot, uint i, bool misaligned) {
 }
 #endif
 
+#ifdef K_QUADS
+uvec4 load_pair(uvec4 offsets, uint relative, bool paired) {
+    return uvec4(arena.data[offsets.x + relative], arena.data[offsets.y + relative],
+                 arena.data[offsets.z + relative], arena.data[offsets.w + relative]);
+}
+
+ivec4 unpack_pair(uvec2 pair) {
+    return ivec4(bitfieldExtract(ivec2(pair), 0, 16), ivec2(pair + 0x8000u) >> 16).xzyw;
+}
+#else
 uvec2 load_pair(uvec2 offsets, uint relative, bool paired) {
     return uvec2(arena.data[offsets.x + relative],
                  paired ? arena.data[offsets.y + relative] : 0u);
@@ -52,9 +76,10 @@ ivec2 unpack_pair(uint pair) {
     // The half-range bias cancels a borrow from a negative low sum.
     return ivec2(bitfieldExtract(int(pair), 0, 16), int(pair + 0x8000u) >> 16);
 }
+#endif
 
-uint dot_pair(uint w, uint offset) {
-    uint acc = 0u;
+PACKED dot_pair(uint w, uint offset) {
+    PACKED acc = PACKED(0u);
     for (int k = 0; k < 4; ++k) {
         uint code = bitfieldExtract(w, 8 * k, 8);
 #if K_BITS == 6
@@ -68,6 +93,13 @@ uint dot_pair(uint w, uint offset) {
 void main() {
     uint item = gl_WorkGroupID.z / pc.groups;
     uint slot = gl_WorkGroupID.z % pc.groups;
+#ifdef K_QUADS
+    item *= 4u;
+    bool paired = true;
+    bool routed = false;
+    uint expert = 0u;
+    uvec4 inputs = min(item + uvec4(0u, 1u, 2u, 3u), uvec4(pc.tokens - 1u));
+#else
     bool routed = pc.experts != 0u;
     uint mate;
     if (routed) {
@@ -82,6 +114,7 @@ void main() {
     uint expert = routed ? min(arena.data[pc.ids + item], pc.experts - 1u) : 0u;
     uvec2 inputs = uvec2(item, mate);
     if (routed && pc.layout_tag == 0xffffffffu) inputs /= pc.used;
+#endif
     uint invocation = gl_LocalInvocationID.x;
     uint lane = invocation & 3u;
     uint column = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 16u
@@ -89,19 +122,23 @@ void main() {
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     bool valid = column < rows;
     uint row = (valid ? column : 0u) + expert * rows;
-    vec2 total = vec2(0);
+    FLOATS total = FLOATS(0);
 #if K_BITS == 5
     vec2 correction = vec2(0);
 #endif
     for (uint b = 0u; b < pc.blocks; ++b) {
-        uvec2 q8 = pc.q8_word + inputs * pc.q8_stride + b * 64u;
-        vec2 scale = uintBitsToFloat(load_pair(
+        OFFSETS q8 = pc.q8_word + inputs * pc.q8_stride + b * 64u;
+        FLOATS scale = uintBitsToFloat(load_pair(
             pc.scales_word + inputs * pc.scales_stride, b, paired));
-        ivec2 x = ivec2(load_pair(q8, invocation, paired));
-        uint subsum = 0u;
+        INTS x = INTS(load_pair(q8, invocation, paired));
+        PACKED subsum = PACKED(0u);
         for (int k = 0; k < 4; ++k) {
-            ivec2 q = bitfieldExtract(x, 8 * k, 8);
+            INTS q = bitfieldExtract(x, 8 * k, 8);
+#ifdef K_QUADS
+            uvec2 packet = uvec2(q.xz) + (uvec2(q.yw) << 16u);
+#else
             uint packet = uint(q.x) + (uint(q.y) << 16u);
+#endif
             input_pair[4u * invocation + k] = packet;
             subsum += packet;
         }
@@ -110,7 +147,7 @@ void main() {
 #endif
         barrier();
         uint block = row * pc.blocks + b;
-        ivec2 main_sum = ivec2(0);
+        INTS main_sum = INTS(0);
 #if K_BITS == 6
         uint base = (block * 210u) >> 2u;
         bool odd = (block & 1u) != 0u;
@@ -147,7 +184,7 @@ void main() {
         uint s = word(slot, base + 1u);
         uint m = word(slot, base + 2u);
         uint ext = word(slot, base + 3u);
-        ivec2 minimum = ivec2(0);
+        INTS minimum = INTS(0);
         for (uint p = 0u; p < 4u; ++p) {
             uint shift = 16u * (p & 1u);
             uint scales = p < 2u ? s & 0x3f3f3f3fu
@@ -188,8 +225,8 @@ void main() {
 #endif
             }
 #if K_BITS == 4
-            total = fma(-factors.y * scale, vec2(minimum), total);
-            total = fma(factors.x * scale, vec2(main_sum), total);
+            total = fma(-factors.y * scale, FLOATS(minimum), total);
+            total = fma(factors.x * scale, FLOATS(main_sum), total);
 #else
             correction = fma(-factors.y * scale, vec2(minimum), correction);
 #endif
@@ -211,6 +248,11 @@ void main() {
 #endif
     uint dest = (slot == 0u ? pc.output0 : (slot == 1u ? pc.output1 : pc.output2)) + column;
     uint stride = routed ? rows : (slot == 0u ? pc.stride0 : (slot == 1u ? pc.stride1 : pc.stride2));
+#ifdef K_QUADS
+    for (uint i = 0u; i < 4u && item + i < pc.tokens; ++i)
+        arena.data[dest + (item + i) * stride] = floatBitsToUint(total[i]);
+#else
     arena.data[dest + item * stride] = floatBitsToUint(total.x);
     if (paired) arena.data[dest + mate * stride] = floatBitsToUint(total.y);
+#endif
 }
