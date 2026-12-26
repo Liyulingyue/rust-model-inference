@@ -14,12 +14,13 @@
 //!   interleaved with the audio slots (`prompt::audio_span`);
 //! * the answer's schema and its repair rules (`schema`).
 //!
-//! The upstream also constrains the *decoding*.  Its anti-repetition
-//! guard is ported (`guard`, on by default); its XGrammar JSON schema has
-//! no counterpart in the engine.  See `docs/develop/DOTS_SCRIBE.md` for
-//! what that costs and `docs/develop/TODO.md` for the entry that tracks
-//! it.
+//! The upstream also constrains the *decoding*.  Both of its constraints
+//! are ported and on by default: the anti-repetition guard (`guard`) and
+//! the JSON grammar its XGrammar schema compiles to (`grammar`).  See
+//! `docs/develop/DOTS_SCRIBE.md` for what they cost and
+//! `docs/develop/TODO.md` for the entry that tracks them.
 
+pub(crate) mod grammar;
 pub(crate) mod guard;
 pub mod prompt;
 pub mod runtime;

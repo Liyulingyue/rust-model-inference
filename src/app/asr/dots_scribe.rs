@@ -61,6 +61,7 @@ pub fn run_dots_scribe_cli(
                 .max_tokens
                 .unwrap_or(crate::models::dots_scribe::runtime::DEFAULT_MAX_NEW_TOKENS),
             text_guard: !options.no_text_guard,
+            json_grammar: !options.no_json_grammar,
         },
     )?;
     eprintln!(

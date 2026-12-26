@@ -134,19 +134,18 @@ slots = 13 * seconds + (tail + 7) // 8
 
 ## 4. 已知缺口
 
-上游在**解码**上有两件引擎原先做不到的事，现在补上了一件：
+上游在**解码**上有两件约束，现在**两件都补上了**：
 
 1. **XGrammar 的 JSON 约束**（`mini_decoding.py`）：上游把 schema 编译成
-   XGrammar 语法并用它遮蔽 logits。仓库里没有 XGrammar，也没有
-   「语法约束采样」这个东西——**仍缺**（`docs/develop/TODO.md` 的
-   TODO-142 第 1 条）。
+   XGrammar 语法并用它遮蔽 logits。引擎这一侧把它做成**字节级 DFA**
+   （`grammar.rs`）——**已移植**，这一路默认开着（§4.4）。
 2. **防复读**（同一文件里的 `TextGuard`）：一个 logits processor，压低
    `text` 值里重复后缀的下一次出现概率，以及「第三个一模一样的片段」
    的下一个 token——**已移植**，这一路默认开着（§4.3）。
 
-XGrammar 那一条**两侧都关着**跑对拍（参考脚本里也是），所以对拍比的是模型的
-行为，而不是两个解码器的差别。引擎这一条缺口的实际影响：答案**可能**不是
-合法 JSON（`strict_json_ok` 会是 `false`）。
+对拍（`tools/oracle/dots_scribe/`）是**两侧都关着**这两条跑的（参考脚本里也是），
+所以对拍比的是模型的行为，而不是两个解码器的差别。引擎这一侧现在两条都开着，
+答案**一定**是合法 JSON（`strict_json_ok` 只会是 `true`）。
 
 ### 4.1 对拍时上游那条路径本身是**坏的**——原因查到了
 
@@ -214,6 +213,43 @@ JSON 里每个片段都会出现的东西（引号、逗号、时间戳）不受
 buffalo 的转写只留了 25 遍（每隔几个换成一个句号）。这是上游的设计取舍，
 引擎与它一致。
 
+### 4.4 JSON 语法约束：上游的 XGrammar 语法，做成字节级 DFA
+
+上游把答案的 schema 编译成 XGrammar 语法（`compile_json_schema(schema,
+any_whitespace=False, separators=(",", ":"))`），每一步用它遮蔽 logits。引擎
+这一侧不做通用语法引擎，只做**这一份 schema**——但做的是同一件事：
+
+`src/models/dots_scribe/grammar.rs` 把那份 schema 写成一个**字节级**的自动机
+（Thompson 构造 ⇒ NFA ⇒ 子集构造 ⇒ DFA），然后：
+
+* 每一步查一张转移表（状态 × 字节 ⇒ 状态），得到当前状态**允许的 token 掩码**；
+* 掩码**按状态缓存**——一份答案走过的状态只有二十几个，每个状态扫一遍词表
+  （15 万个 token）只做一次：**1.6 ms**；缓存命中 **0.015 ms**；
+* 建自动机与读每个 token 的字节：**39 ms**（每次转写一次）。
+
+实测的代价：**0**（同一段录音，开着语法与关掉语法都是 41 秒）。
+
+**语义**（上游 `xgrammar==0.1.33` 的实测，`tools/oracle/dots_scribe/validation.md`
+逐条记着）：一个紧凑的对象，键的顺序就是 schema 的顺序，没有别的键，没有空白；
+`speaker_count` 是 `0` 或 `-?[1-9][0-9]*`（`-0`、前导零都拒）；`start_s` /
+`end_s` 是标准 JSON 数字；`speaker` 是 `speaker_` 加一两位数字（无前导零）；
+`text` 是 JSON 字符串，**按字节**看——ASCII 从空格到 DEL（不含 `"` 与 `\`）、
+一个 UTF-8 形状的字符（首字节 `C0`..`F7`，后续字节 `80`..`BF`；不过长编码、
+不排代理区）、或者一个转义（`" \ / b f n r t`，`u` 加四个十六进制位）。token
+的文本里如果有 NUL，**在 NUL 处截断**（上游也这么截）。
+
+**上游的工具当对照**：上游钉的是 `xgrammar==0.1.33`，它在 Windows 上有轮子，
+装进 `models/.venv` 就能用（`tools/oracle/dots_scribe/requirements.txt`）。于是
+期望值不用另写第二份实现——直接问上游：
+
+* 521 条整串，逐字节对（上游接受前几个字节、整串是不是完整答案）；
+* 193 条**合成**用例：真实词表里没有的 token（半个多字节字符、过长编码、含
+  NUL 的 token、转义后的各种字节），问上游允不允许；
+* 125 次随机游走、7 859 步，每一步上游的掩码与引擎的**逐位相同**（掩码的
+  SHA-256）。
+
+引擎的掩码与上游的逐位相同 ⇒ 两条约束的语义是同一套，不只是「差不多」。
+
 其余的缺口见 `docs/develop/TODO.md`。
 
 ---
@@ -234,7 +270,8 @@ rust-model-inference \
 rust-model-inference --serve --model ...gguf --mmproj ...mmproj.gguf
 curl -F file=@meeting.wav http://127.0.0.1:8080/v1/audio/transcriptions
 
-# 防复读 guard 默认开着（§4.3）；--no-text-guard 让贪心解码裸跑，--serve 也认；
+# 防复读 guard 默认开着（§4.3），JSON 语法约束也默认开着（§4.4）；
+# --no-text-guard / --no-json-grammar 让贪心解码裸跑，--serve 也认；
 # --max-tokens N 是输出预算
 ```
 
