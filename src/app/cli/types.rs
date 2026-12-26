@@ -87,6 +87,8 @@ pub struct CliOptions {
     pub vae: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub prompt: Option<String>,
+    pub translate: Option<String>,
+    pub latency_mode: Option<String>,
     pub lyrics: Option<String>,
     pub negative_prompt: Option<String>,
     pub chat_template: Option<String>,
@@ -103,6 +105,8 @@ pub struct CliOptions {
     pub max_context: Option<usize>,
     /// First token or context budget flag without a positive integer value.
     pub invalid_budget_flag: Option<String>,
+    /// Keep track of legacy fallback values for runtimes with strict sampling validation.
+    pub invalid_sampling_flag: Option<String>,
     pub prefill_batch_size: Option<usize>,
     /// Number of tokens the MTP draft head proposes per speculative
     /// decoding round. `None` (or zero) keeps the plain one-token-at-a-time

@@ -91,6 +91,10 @@ pub struct SamplingParams {
     /// which knobs it takes, not the sampling contract drifting.
     pub top_p: Option<f64>,
     pub repetition_penalty: f32,
+    /// Number of initial positions at which stop tokens must be masked.
+    pub min_tokens: usize,
+    /// Per-token additive logit offsets, before the repetition penalty.
+    pub logit_bias: Vec<(u32, f32)>,
     pub seed: Option<u64>,
 }
 
@@ -101,6 +105,8 @@ impl Default for SamplingParams {
             top_k: 1,
             top_p: None,
             repetition_penalty: 1.0,
+            min_tokens: 0,
+            logit_bias: Vec::new(),
             seed: None,
         }
     }

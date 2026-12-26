@@ -28,6 +28,14 @@ pub struct Message {
     /// Decoded image bytes attached to this turn (empty for text-only).
     pub images: Vec<crate::app::server::api::image_input::ImageRef>,
 }
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DecodeControls {
+    pub min_tokens: Option<usize>,
+    pub logit_bias: Option<std::collections::BTreeMap<u32, f32>>,
+    pub repetition_penalty: Option<f32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub model: Option<String>,
@@ -39,6 +47,8 @@ pub struct Request {
     pub top_p: Option<f64>,
     pub top_k: Option<usize>,
     pub seed: Option<u64>,
+    #[serde(skip)]
+    pub controls: DecodeControls,
     pub stream: bool,
     pub include_usage: bool,
     pub stop: Vec<String>,
@@ -98,6 +108,33 @@ pub enum Delta {
 pub struct WireEvent {
     pub event: Option<&'static str>,
     pub data: String,
+}
+
+impl DecodeControls {
+    pub(super) fn parse(body: &Value, limit: usize, vocab: usize) -> Result<Self, String> {
+        let controls: Self =
+            Self::deserialize(body).map_err(|e| format!("Invalid decoding options: {e}"))?;
+        if controls.min_tokens.is_some_and(|n| n > limit) {
+            return Err("min_tokens must not exceed max_tokens".into());
+        }
+        if controls
+            .logit_bias
+            .iter()
+            .flatten()
+            .any(|(&token, &bias)| token as usize >= vocab || !(-100.0..=100.0).contains(&bias))
+        {
+            return Err(
+                "logit_bias needs vocabulary token IDs and finite biases in [-100, 100]".into(),
+            );
+        }
+        if controls
+            .repetition_penalty
+            .is_some_and(|p| !p.is_finite() || p <= 0.0)
+        {
+            return Err("repetition_penalty must be positive and finite".into());
+        }
+        Ok(controls)
+    }
 }
 
 impl Protocol {
@@ -250,6 +287,7 @@ impl Protocol {
             top_p,
             top_k,
             seed,
+            controls: DecodeControls::default(),
             stream,
             include_usage,
             stop,
@@ -483,7 +521,6 @@ fn validate_options(
         "conversation",
         "functions",
         "function_call",
-        "logit_bias",
         "parallel_tool_calls",
         "store",
     ] {

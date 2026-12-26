@@ -140,6 +140,12 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--adapter" => {
                 options.adapter = Some(required_path_value(args, &mut i, "--adapter")?);
             }
+            "--translate" => {
+                options.translate = Some(required_string_value(args, &mut i, "--translate")?);
+            }
+            "--latency-mode" => {
+                options.latency_mode = Some(required_string_value(args, &mut i, "--latency-mode")?);
+            }
             "--prompt" => {
                 if i + 1 < args.len() {
                     options.prompt = Some(args[i + 1].clone());
@@ -192,8 +198,12 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 }
             }
             "--repetition-penalty" => {
+                let parsed = args.get(i + 1).and_then(|s| s.parse::<f32>().ok());
+                if parsed.is_none() {
+                    options.invalid_sampling_flag = Some("--repetition-penalty".into());
+                }
                 if i + 1 < args.len() {
-                    let v: f32 = args[i + 1].parse().unwrap_or(1.0);
+                    let v = parsed.unwrap_or(1.0);
                     if v <= 0.0 {
                         return Err(format!(
                             "--repetition-penalty must be > 0 (1.0 = disabled, > 1.0 = suppress repeats)"
@@ -417,8 +427,12 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--overwrite" => options.overwrite = true,
             "--allow-memory-overcommit" => options.allow_memory_overcommit = true,
             "--temp" => {
+                let parsed = args.get(i + 1).and_then(|s| s.parse::<f32>().ok());
+                if parsed.is_none() {
+                    options.invalid_sampling_flag = Some("--temp".into());
+                }
                 if i + 1 < args.len() {
-                    options.temperature = Some(args[i + 1].parse().unwrap_or(0.6));
+                    options.temperature = Some(parsed.unwrap_or(0.6));
                     i += 1;
                 }
             }
@@ -885,6 +899,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
         .iter()
         .map(|index| args[*index].clone())
         .collect();
+    if options.latency_mode.is_some() && options.translate.is_none() {
+        return Err("--latency-mode requires --translate".into());
+    }
     if !options.image_upscale
         && (options.upscale_factor.is_some()
             || options.creativity.is_some()
