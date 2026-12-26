@@ -54,6 +54,26 @@ python -m pytest -q tools/converter/wall_brain tools/oracle/wall_brain
 
 比较器分别报告 Rust 对同权重参考的 `implementation`、同权重参考对原始 BF16 的 `conversion`、Rust 对原始 BF16 的 `quality` 和设备对 CPU 的 `cpu`。遇到首个贪心分歧，比较包括分歧步在内的共同输入前缀，记录从零开始的步号、两个候选 ID 和参考分差。详细结果见[验证记录](validation.md)、[覆盖矩阵](coverage.csv)和[性能记录](performance.json)。
 
+## 模板默认值与长输入
+
+用 Q8_0 语言权重单独测试。下列三个短请求只改变 thinking 选项。将各自 JSONL 中的 `wall_brain.prompt_ids` 与 `AutoProcessor.apply_chat_template` 的 `input_ids` 逐项比较。处理器传入一个 user 文本块，设置 `tokenize=True, add_generation_prompt=True`，依次省略 `enable_thinking`、设为 `True`、设为 `False`。聊天接口对同一条消息分别省略开关、传 `"enable_thinking": true`、传 `"chat_template_kwargs": {"enable_thinking": false}`，同时核对 `usage.prompt_tokens`。
+
+```sh
+BIN=target/release-fast/rust-model-inference
+PROMPT="$(python -c 'from tools.oracle.wall_brain.fixtures import PROMPTS; print(PROMPTS["text"], end="")')"
+export RMI_PARITY_FILTER=wall_brain.prompt_ids,wall_brain.greedy_token_ids
+for flag in "" --thinking --no-thinking; do
+    RMI_PARITY_TRACE="$W/template${flag}.jsonl" "$BIN" --model "$LLM" --compute cpu \
+        --threads 8 --max-context 512 --prefill-batch-size 256 --temp 0 --max-tokens 1 \
+        --prompt "$PROMPT" $flag
+done
+LONG="$(python -c 'print("red " * 2016 + "What is the repeated color?")')"
+RMI_COMPUTE_TRACE=1 RMI_PARITY_TRACE="$W/long.jsonl" "$BIN" --model "$LLM" --compute vulkan \
+    --threads 8 --no-thinking --prefill-batch-size 256 --temp 0 --max-tokens 1 --prompt "$LONG"
+```
+
+长输入保留默认上下文。在 `scope=resident_hybrid_decoder backend=Vulkan` 日志中核对每次的 `rows`，总和应等于模板展开后的 2,164 个 token。
+
 ## 量化误差定位
 
 以 Q4_K 语言、F16 视觉的文本预填充为例。下面的额外跟踪会记录 32 层的输出，不能替代上面常规批量的生成验证。`$W/cpu` 和 `$W/restored` 必须对应这一组文件，CPU 的预填充块为 256。
