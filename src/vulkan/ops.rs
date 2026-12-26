@@ -7078,7 +7078,7 @@ impl<'a> Qwen3Ops<'a> {
             | Q8_MATMUL_GROUPED_TILED_WIDE_ADD
                 if push[2].is_multiple_of(64) && rows <= 64 =>
             {
-                (self.short_q8?, 4, 7)
+                (self.short_q8?, 8, 16)
             }
             _ => return None,
         };
@@ -20216,7 +20216,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Apple Vulkan with arithmetic subgroups"]
+    #[ignore = "requires Apple Vulkan with subgroup arithmetic and shuffle"]
     fn short_projections_match_ordinary_with_partial_tiles() {
         use super::{
             BatchedLinearRuntime,
@@ -20236,7 +20236,7 @@ mod tests {
             runtime.ops.enable_short_projection(format);
             let ops = &runtime.ops;
             let shader = ops.short_q4.or(ops.short_q8).expect("short pipeline");
-            for rows in [1, 2, 3, 11, 13, 16, 17, 28, 32, 63, 64] {
+            for rows in [1, 2, 3, 11, 13, 15, 16, 17, 28, 31, 32, 33, 63, 64] {
                 let input: Vec<_> = (0..rows * WIDTH)
                     .map(|i| ((i * 29 % 251) as f32 - 125.) / 97.)
                     .collect();

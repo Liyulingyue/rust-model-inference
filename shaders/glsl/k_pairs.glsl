@@ -120,6 +120,10 @@ void main() {
     uint column = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 16u
         + invocation / 4u;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+#ifdef K_QUADS
+    // K and V can be narrower than Q. Only skip whole groups before barriers.
+    if ((column & ~15u) >= rows) return;
+#endif
     bool valid = column < rows;
     uint row = (valid ? column : 0u) + expert * rows;
     FLOATS total = FLOATS(0);

@@ -842,7 +842,7 @@ impl VulkanContext {
                 .contains(vk::ShaderStageFlags::COMPUTE)
             && subgroup
                 .supported_operations
-                .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE)
     }
 
     pub(crate) fn is_apple_integrated(&self) -> bool {
