@@ -393,6 +393,8 @@ pub struct Qwen3Session<'model> {
     pub(crate) scratch: ExecutionScratchpad,
     pub(super) prefill_scratch: Qwen3PrefillScratch,
     pub(super) hidden_linear: Option<crate::compute::linear::LinearExecutor<'model, 'static>>,
+    // Keep the prepared low-bit contract when a larger prefill rebuilds the executor.
+    prepared_lowbit_device: bool,
     pub(crate) capacity: usize,
     #[cfg(feature = "vulkan")]
     pub(crate) gpu: Option<Qwen3VulkanSession>,
@@ -414,6 +416,20 @@ impl<'model> Qwen3Session<'model> {
         lifecycle: KvLifecycle,
         policy: ComputePolicy,
     ) -> Result<Self, String> {
+        Self::new_with_projection_options(model, capacity, kv_format, lifecycle, policy, 32, false)
+    }
+
+    /// Size the host-driven executor for the requested batch and opt in to
+    /// device kernels for prepared low-bit activations when the model allows them.
+    pub(crate) fn new_with_projection_options(
+        model: &'model Qwen3Model,
+        capacity: usize,
+        kv_format: KvFormat,
+        lifecycle: KvLifecycle,
+        policy: ComputePolicy,
+        batch: usize,
+        prepared_lowbit_device: bool,
+    ) -> Result<Self, String> {
         policy.check_build()?;
         if policy == ComputePolicy::Vulkan && crate::ops::scalar_mode() {
             return Err("projection offload requires non-scalar execution".into());
@@ -424,7 +440,8 @@ impl<'model> Qwen3Session<'model> {
             if model.config.moe.is_some() {
                 return Err("projection offload requires a dense decoder".into());
             }
-            session.enable_projection_offload(policy, 32.min(capacity))?;
+            session.prepared_lowbit_device = prepared_lowbit_device;
+            session.enable_projection_offload(policy, batch.min(capacity))?;
         }
         session.compute_policy = policy;
         Ok(session)
@@ -669,6 +686,7 @@ impl<'model> Qwen3Session<'model> {
             },
             prefill_scratch: Qwen3PrefillScratch::new(1, model),
             hidden_linear: None,
+            prepared_lowbit_device: false,
             capacity,
             #[cfg(feature = "vulkan")]
             gpu,
@@ -1047,8 +1065,13 @@ impl<'model> Qwen3Session<'model> {
                 })
             })
             .collect();
+        let build = if self.prepared_lowbit_device {
+            LinearExecutor::new_with_prepared_lowbit_device
+        } else {
+            LinearExecutor::new
+        };
         self.hidden_linear = Some(
-            LinearExecutor::new(
+            build(
                 projection_policy,
                 bindings,
                 max_rows,

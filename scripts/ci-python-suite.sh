@@ -61,6 +61,7 @@ tools/converter/bge/test_convert_bge_visual.py
 tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
+tools/converter/confucius4_t3po/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
@@ -119,6 +120,7 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/confucius4_t3po
 tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02

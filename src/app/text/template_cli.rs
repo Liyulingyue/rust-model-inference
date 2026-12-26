@@ -5,6 +5,7 @@ use crate::app::jev::{self, JevInputs};
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+use crate::models::translation;
 use crate::ops::generation_runtime::{GenerationRequest, RankedSampling, StdoutSink};
 use crate::prompt::jinja::{render_text_conversation, Options};
 use std::sync::Arc;
@@ -24,6 +25,31 @@ pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Resul
 /// the architecture instead would be a second allow-list that could
 /// disagree with the runtime's own answer.
 fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
+    if let Some(direction) = &options.translate {
+        if !translation::supports(arch) {
+            return Err(format!("Architecture {arch} does not support --translate"));
+        }
+        translation::Session::new(
+            direction,
+            options.latency_mode.as_deref().unwrap_or("native"),
+        )?;
+        if options.supplied_flags.iter().any(|f| f == "--prompt")
+            && options
+                .prompt
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty() || text.starts_with("--"))
+        {
+            return Err("--prompt requires text. Use stdin for input starting with --".into());
+        }
+    }
+    if translation::supports(arch) {
+        if options.thinking == Some(true) {
+            return Err(format!("Architecture {arch} does not support --thinking"));
+        }
+        if let Some(flag) = &options.invalid_sampling_flag {
+            return Err(format!("{flag} requires a number"));
+        }
+    }
     for flag in &options.supplied_flags {
         let common = matches!(
             flag.as_str(),
@@ -39,6 +65,11 @@ fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
         );
         let for_mode = if options.serve {
             flag == "--serve"
+        } else if options.translate.is_some() {
+            matches!(
+                flag.as_str(),
+                "--translate" | "--latency-mode" | "--prompt" | "--max-tokens" | "--n-gen"
+            )
         } else if options.jev {
             matches!(
                 flag.as_str(),
@@ -101,7 +132,11 @@ fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
     if !options.effective_repetition_penalty().is_finite() {
         return Err("--repetition-penalty must be finite".into());
     }
-    if !options.serve && !options.jev && options.prompt.as_deref().is_none_or(str::is_empty) {
+    if options.translate.is_none()
+        && !options.serve
+        && !options.jev
+        && options.prompt.as_deref().is_none_or(str::is_empty)
+    {
         return Err(format!("Architecture {arch} requires a nonempty --prompt for CLI generation; use --jev for scoring or --serve for HTTP"));
     }
     if options.bench
@@ -136,7 +171,7 @@ pub fn run_template_text_cli(
     source: Arc<dyn TensorSource>,
     options: &CliOptions,
 ) -> Result<(), String> {
-    let arch = crate::app::arch_of(source.as_ref());
+    let arch = super::text_arch(source.as_ref()).to_owned();
     validate_template_text_options(&arch, options)?;
     let jev = jev::build_jev_inputs(options)?;
     let prefill_batch_size = options.effective_prefill_batch_size()?;
@@ -174,6 +209,37 @@ pub fn run_template_text_cli(
     .with_max_context(options.effective_max_context())
     .with_prefill_batch_size(prefill_batch_size);
     let mut runtime = super::build_text_runtime(&arch, runtime_options)?;
+    if let Some(direction) = &options.translate {
+        use std::io::{BufRead, Write};
+        let mut session = translation::Session::new(
+            direction,
+            options.latency_mode.as_deref().unwrap_or("native"),
+        )?;
+        let template = template
+            .as_ref()
+            .ok_or("translation requires a chat template")?;
+        let limit = options.max_tokens.unwrap_or(translation::MAX_TOKENS);
+        let mut out = std::io::stdout().lock();
+        let mut emit = |chunk: Option<&str>| -> Result<(), String> {
+            if let Some(event) =
+                session.translate(chunk, runtime.as_mut(), &tokenizer, template, limit)?
+            {
+                serde_json::to_writer(&mut out, &event).map_err(|e| e.to_string())?;
+                writeln!(out)
+                    .and_then(|_| out.flush())
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        if let Some(prompt) = &options.prompt {
+            emit(Some(prompt))?;
+        } else {
+            for line in std::io::stdin().lock().lines() {
+                emit(Some(&line.map_err(|e| e.to_string())?))?;
+            }
+        }
+        return emit(None);
+    }
     if let Some(inputs) = jev {
         let mut scorer = jev::TemplateScorer::new(
             runtime.as_mut(),
@@ -229,6 +295,11 @@ pub fn run_template_text_cli(
     // runtime does not honor is an error, not a silent drop.
     apply_ranked_sampling(&mut request, options, runtime.ranked_sampling(), &arch)?;
     request.sampling.repetition_penalty = options.effective_repetition_penalty();
+    if translation::supports(&arch) {
+        request.sampling.temperature = options.temperature.unwrap_or(translation::TEMPERATURE);
+        request.sampling.repetition_penalty =
+            options.repetition_penalty.unwrap_or(translation::PENALTY);
+    }
     let started = Instant::now();
     let generated = runtime.generate(&request, &mut StdoutSink)?;
     println!();

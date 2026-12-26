@@ -2435,11 +2435,7 @@ fn build_text_from_source(
     // Snapshot the few metadata fields we need before moving `raw_source`
     // into the (optional) Phi3Source wrapper. Reading them through `&raw_source`
     // creates borrows that would otherwise block the move.
-    let arch: String = raw_source
-        .metadata("general.architecture")
-        .and_then(crate::MetaValue::to_string_val)
-        .map(str::to_string)
-        .unwrap_or_default();
+    let arch = crate::app::text::text_arch(raw_source.as_ref()).to_owned();
     if arch == "qwen4exp" && options.kv_format_explicit && options.kv_format != KvFormat::F32 {
         return Err("Qwen4 supports only --kv-cache f32".into());
     }
@@ -3067,6 +3063,10 @@ pub fn run_server() {
     };
     // The standalone server binary enters here without a literal --serve flag.
     options.serve = true;
+    if options.translate.is_some() {
+        eprintln!("Use POST /v1/translations to select a direction in server mode");
+        std::process::exit(2);
+    }
     if let Err(error) = reject_unsupported_server_modes(&options) {
         eprintln!("{error}");
         std::process::exit(2);
@@ -3096,7 +3096,7 @@ pub fn run_server() {
     let source = source.filter(|source| {
         element_invocation
             || !options.image_upscale
-            || crate::app::text::is_template_text_arch(&crate::app::arch_of(source.as_ref()))
+            || crate::app::text::is_template_text_arch(crate::app::text::text_arch(source.as_ref()))
     });
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
@@ -3115,7 +3115,9 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let image_arch = source.as_deref().map(crate::app::arch_of);
+    let image_arch = source
+        .as_deref()
+        .map(|s| crate::app::text::text_arch(s).to_owned());
     if options.edgeinstant_voice.is_some()
         && image_arch.as_deref() != Some(crate::models::edgeinstant::ARCH)
     {

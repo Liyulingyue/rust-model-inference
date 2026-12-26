@@ -285,3 +285,157 @@ async fn minicpm5_incomplete_xml_is_private_with_tools_and_literal_without_them(
     assert!(value["choices"][0]["message"]["tool_calls"].is_null());
     server.abort();
 }
+
+fn translation_fixture(reply: &'static str, sampling: SamplingLog) -> AppState {
+    let mut state = fixture(reply, sampling);
+    let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
+        unreachable!()
+    };
+    text.arch = crate::models::confucius4_t3po::ARCH.into();
+    state
+}
+
+#[tokio::test]
+async fn confucius4_t3po_idle_sse_reader_releases_generation_slot() {
+    let calls = Arc::default();
+    let state = translation_fixture("Hi", Arc::clone(&calls));
+    let slot = state.generation_slot.clone();
+    let request = serde_json::from_value(json!({
+        "direction": "zh2en", "chunks": vec!["好"; 12], "stream": true
+    }))
+    .unwrap();
+    let response =
+        super::translations::translate(super::State(state), Ok(super::Json(request))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Don't poll the SSE body. A slow reader must not keep the decoder locked.
+    let _permit = tokio::time::timeout(Duration::from_secs(5), slot.acquire())
+        .await
+        .expect("generation slot held by the response body")
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 12);
+    drop(response);
+}
+
+#[tokio::test]
+async fn confucius4_t3po_resume_preserves_ambiguous_word_boundaries() {
+    let (url, server) = serve(translation_fixture("", Arc::default())).await;
+    let path = "/v1/translations";
+    let first = post_json(
+        &url,
+        path,
+        &json!({
+            "direction":"zh2en","chunks":["天气's","20°C"],"flush":false
+        }),
+    )
+    .await;
+    assert_eq!(first["pending"], "天气's20°C");
+    assert_eq!(first["pending_breaks"], json!(["天气's".len()]));
+    let mut next = json!({
+        "direction":"zh2en","pending":first["pending"],"pending_breaks":first["pending_breaks"],
+        "chunks":["上海"],"flush":false
+    });
+    let resumed = post_json(&url, path, &next).await;
+    assert_eq!(resumed["events"], json!([{"type":"wait","source_units":8}]));
+    assert_eq!(resumed["pending_breaks"], first["pending_breaks"]);
+    for invalid in [json!([1]), json!([0]), json!([6, 3]), json!([99])] {
+        next["pending_breaks"] = invalid;
+        assert_eq!(
+            post(&url, path, &next).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn confucius4_t3po_routes_preserve_state_and_reject_unknown_controls() {
+    let state = translation_fixture("Hello!", Arc::default());
+    let slot = state.generation_slot.clone();
+    let (url, server) = serve(state).await;
+    let path = "/v1/translations";
+    let body = json!({"direction":"zh2en","chunks":["学 Ru","st"],"flush":false});
+    let first = post_json(&url, path, &body).await;
+    assert_eq!(first, json!({"events":[],"pending":"学 Rust","history":[]}));
+    let next = json!({
+        "direction":"zh2en","pending":first["pending"],
+        "history":[["我","I"]],"chunks":["。"]
+    });
+    let reply = post_json(&url, path, &next).await;
+    assert_eq!(
+        reply["history"],
+        json!([["我", "I"], ["学 Rust。", "Hello!"]])
+    );
+    assert_eq!(reply["pending"], "");
+    let sse = post(
+        &url,
+        path,
+        &json!({"direction":"en2zh","chunks":["Hello"],"stream":true}),
+    )
+    .await
+    .text()
+    .await
+    .unwrap();
+    assert!(
+        sse.contains("\"type\":\"translation\"") && sse.contains("\"type\":\"done\""),
+        "{sse}"
+    );
+    for invalid in [
+        json!({}),
+        json!({"direction":"zh2fr","chunks":["hi"]}),
+        json!({"direction":"zh2en","chunks":["啊"],"max_tokens":0}),
+        json!({"direction":"en2zh","chunks":["Hi"],"latency_mode":"fast"}),
+    ] {
+        assert_eq!(
+            post(&url, path, &invalid).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let _permit = slot.try_acquire().unwrap();
+    assert_eq!(
+        post(&url, path, &next).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    server.abort();
+    let (url, server) = serve(fixture("answer", Arc::default())).await;
+    assert_eq!(
+        post(&url, path, &body).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    server.abort();
+}
+
+#[test]
+fn confucius4_t3po_validates_chat_controls_before_streaming() {
+    let state = translation_fixture("", Arc::default());
+    let parse = |mut body: Value| {
+        body["messages"] = json!([{"role":"user","content":"Hello"}]);
+        body["max_tokens"] = json!(8);
+        body["stream"] = json!(true);
+        super::parse_request(&state, super::Protocol::Chat, &body, true)
+    };
+    let req = parse(json!({
+        "min_tokens": 1, "logit_bias": {"151645": -0.5},
+        "repetition_penalty": 1.0, "temperature": 0
+    }))
+    .unwrap();
+    assert_eq!(req.controls.min_tokens, Some(1));
+    assert_eq!(req.controls.logit_bias.unwrap()[&151645], -0.5);
+    assert_eq!(req.controls.repetition_penalty, Some(1.0));
+    assert_eq!(
+        parse(json!({})).unwrap().controls.repetition_penalty,
+        Some(1.05)
+    );
+    let defaults = parse(json!({"min_tokens":null,"logit_bias":null,"temperature":null})).unwrap();
+    assert_eq!(defaults.temperature, 0.7);
+    assert!(defaults.controls.logit_bias.is_none() && defaults.controls.min_tokens.is_none());
+    for bad in [
+        json!({"min_tokens":9}),
+        json!({"min_tokens":-1}),
+        json!({"logit_bias":{"-1":0.5}}),
+        json!({"logit_bias":{"152065":0.5}}),
+        json!({"logit_bias":{"150":-101}}),
+        json!({"repetition_penalty":0}),
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}

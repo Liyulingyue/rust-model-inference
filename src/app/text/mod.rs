@@ -6,6 +6,7 @@ mod template_cli;
 mod tts_bridge;
 mod vision;
 
+pub use crate::models::template_text::text_arch;
 pub use generation::*;
 pub use multimodal::*;
 pub use qwen3::{run_chat_runtime, run_hunyuan_inference, run_qwen3_inference};
