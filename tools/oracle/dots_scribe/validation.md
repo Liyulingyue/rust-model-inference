@@ -28,6 +28,11 @@ weights are BF16 (exactly the checkpoint's), the convolutions are float16
 and the narrower mantissa), and the norms, the biases and the position
 table are float32.
 
+`--quant q8_0` writes a second pair, `dots.scribe-mini-Q8_0.gguf`
+(2 165 036 032 B, 53% of the BF16 one) and `dots.scribe-mini-mmproj-Q8_0.gguf`
+(355 709 376 B, 55%).  There the linears are Q8_0; the convolutions stay
+float16 and the norms, the biases and the position table stay float32.
+
 ## The conversion
 
 `tools/converter/dots_scribe/convert_dots_scribe.py` reads the checkpoint's
@@ -117,7 +122,7 @@ land exactly on the two clips.
 | format | CPU | Auto | Vulkan | CLI | HTTP | JEV |
 | --- | --- | --- | --- | --- | --- | --- |
 | BF16 (the checkpoint's own) | ✓ | ✓ (the device when its arena holds the KV cache, otherwise the host -- the answer is the same either way) | ✓ (the **text tower** on the device, the **audio tower** on the host; the output budget has to fit the card's arena) | ✓ | ✓ | — (not a scoring model) |
-| Q8_0 | not run | | | | | |
+| Q8_0 | ✓ (byte identical to BF16 on the three recordings) | not run | ✓ (both towers on the device, byte identical to the host) | ✓ | not run | — |
 | Q4_K_M | not run (the converter has no k-quants) | | | | | |
 
 * **CLI** -- `--model ... --mmproj ... --audio meeting.wav`: the JSON object
@@ -243,12 +248,45 @@ the CLI says so (`compute requested=Vulkan backend=partial mode=audio`).
 The text tower's device session is the shared `qwen3vl` one, and it is the
 **same** one the 0.6B member of the family uses.
 
+### The Q8_0 tier
+
+`python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant q8_0`
+was run for the first time on 2026-12-26 (the converter had the path, but
+no package had been produced).  Measured on the same card, eight threads,
+an idle machine, on top of #461 (the device columns need its arena change
+for the default output budget):
+
+| | BF16 | Q8_0 |
+| --- | --- | --- |
+| the text tower / the audio tower | 4 069 676 032 B / 641 774 016 B | **2 165 036 032 B / 355 709 376 B** |
+| the answer, host, against BF16's | -- | **byte identical** on the three recordings |
+| the answer, device, against its own host's | byte identical | **byte identical** on the three recordings |
+| the audio embeddings against BF16's (relative L2 / the mean per-row cosine) | -- | **1.48e-2 / 0.99989** |
+| the meeting (7.17 s), host | 25.2 s | **15.8 s** |
+| the meeting, device | 26.1 s | 15.0 s |
+| `speaker_a` / `speaker_b`, host | 17.9 s / 16.8 s | **10.6 s / 9.6 s** |
+| `speaker_a` / `speaker_b`, device | -- | 12.3 s / 11.6 s |
+
+The audio tower's Transformer runs on the device for the Q8_0 mmproj too
+(the log says so), and the default output budget fits.
+
+Two things these numbers do and do not say.  The audio embeddings are
+**1.5% apart** from the BF16 package's -- that is the quantization itself
+(the weights are different numbers), not a device or a tower defect -- and
+the text tower still transcribes the same words, speakers and timestamps
+on these three recordings.  Q8_0 is **faster** than BF16 on this host
+(15.8 s against 25.2 s), and a timing taken while the machine is busy says
+the opposite: a first measurement taken during a build read 52.8 s for
+Q8_0 against 43.0 s for BF16, and was discarded.
+
+Not measured for this tier: HTTP, `--compute auto`, Chinese, long
+recordings, and Q4_K_M (the converter has no k-quants).
+
 ## What was **not** measured
 
 * **The XGrammar JSON constraint** -- not part of this environment, and the
   engine has no grammar-constrained sampler at all.
-* **Q8_0 and Q4_K_M** -- the converter can write Q8_0 (`--quant q8_0`), but
-  no quality run was made.
+* **Q4_K_M** -- the converter has no k-quants.  (Q8_0 is measured above.)
 * **Long recordings** -- the recording is 7.17 s.  The upstream's context
   is 81 920 tokens and its output budget 22 000; the engine's CLI needs
   an explicit `--max-tokens` for a long meeting.

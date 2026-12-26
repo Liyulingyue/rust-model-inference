@@ -177,6 +177,7 @@ slots = 13 * seconds + (tail + 7) // 8
 ```sh
 # 转换（BF16 保真；q8_0 省一半）
 python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant bf16
+python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant q8_0
 
 # CLI
 rust-model-inference \
@@ -192,6 +193,13 @@ curl -F file=@meeting.wav http://127.0.0.1:8080/v1/audio/transcriptions
 CLI 在 stdout 打印那个 JSON 对象；HTTP 的 `text` 字段里装的是**同一个
 JSON 对象的字符串**（OpenAI 的转写接口只有一个 `text` 字段，而这一路
 的答案不是纯文本）。
+
+**Q8_0 那一档量过了**（2026-12-26，三段录音，空载，RTX 3060 Ti）：文本塔
+4.07 GB → **2.17 GB**，音频塔 642 MB → **356 MB**；主机的答案与 BF16 档
+**逐字节相同**，设备上的答案与主机**逐字节相同**（音频塔也走设备）；CPU 上
+反而**更快**（7.17 s 的录音 15.8 s，BF16 是 25.2 s）。音频嵌入与 BF16 档差
+**1.5%**（相对 L2）——那是量化本身（权重就是另一串数），文字、说话人与
+时间戳在这三段上没变。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
 ### 5.1 设备路径
 
