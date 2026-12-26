@@ -20,6 +20,7 @@ layout(push_constant) uniform PC {
     uint rows;
     uint full_attention;
     uint reduction_mode;
+    uint kv_is_f16;
 } pc;
 
 void add_pair(inout float high, inout float low, float value) {
@@ -42,8 +43,7 @@ void main() {
     if (token >= pc.base_position + row + 1u) return;
     uint kv_head = head / (pc.q_heads / pc.kv_heads);
     uint q_base = pc.q_word + (row * pc.q_heads + head) * pc.head_dim;
-    uint key_base = pc.cache_k_word
-        + (pc.layer * pc.capacity + token) * (pc.kv_heads * pc.head_dim)
+    uint key_element = (pc.layer * pc.capacity + token) * (pc.kv_heads * pc.head_dim)
         + kv_head * pc.head_dim;
     precise float sum = 0.0;
     precise float correction = 0.0;
@@ -56,7 +56,13 @@ void main() {
     for (uint dimension = 0u; dimension < pc.head_dim; dimension++) {
         float query = uintBitsToFloat(arena.data[q_base + dimension]);
         if (!online) query = round_f16_rte(query);
-        float key = round_f16_rte(uintBitsToFloat(arena.data[key_base + dimension]));
+        // The key cache may be packed two F16 values per word.  Rounding an
+        // F16 value to F16 is the identity, so the two paths agree on every
+        // key -- only the arena's size differs.
+        uint element = key_element + dimension;
+        float key = pc.kv_is_f16 != 0u
+            ? f16_half(arena.data[pc.cache_k_word + element / 2u], element)
+            : round_f16_rte(uintBitsToFloat(arena.data[pc.cache_k_word + element]));
         precise float product = query * key;
         if (dimension < prefix) {
             uint lane = dimension % width;

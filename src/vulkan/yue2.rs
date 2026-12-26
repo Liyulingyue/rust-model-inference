@@ -448,6 +448,7 @@ impl<'model> YuE2VulkanSession<'model> {
                 self.layout.kv_v,
                 self.layout.scores,
                 self.layout.attn,
+                false,
                 layer_index,
                 config.layers,
                 base_position,

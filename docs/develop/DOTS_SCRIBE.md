@@ -161,12 +161,17 @@ slots = 13 * seconds + (tail + 7) // 8
 引擎那一侧的时间戳是**准的**（0.00-3.12 与 3.52-7.14，正好是那两个 TTS
 片段）。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
-### 4.2 设备路径的一个限制：arena 装不下长输出预算
+### 4.2 设备路径的一个限制：arena 装不下很长的输出预算
 
 设备的常驻解码器把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
 输出预算）增长，而 arena 必须 ≤ 卡的 `maxStorageBufferRange` ⇒ **输出预算
-在设备上是硬上限**（RTX 3060 Ti 上 ≈ 17 600 token，见 §5.1）。这一条记在
-`docs/develop/TODO.md`（TODO-145）。
+在设备上是硬上限**。
+
+2026-12-26 之前这个上限是 ≈ 17 600 token（RTX 3060 Ti），**默认预算 22 000
+装不下**——根因是 arena 里的 KV 缓存不管会话的格式一律按 F32 分配，而 CLI 的
+默认格式本来就是 F16（那 2 倍的字节什么都没买到）。按 KV 自己的格式分配
+之后，上限是 **≈ 35 000 token**，默认预算装得下（见 §5.1）。`--kv-cache f32`
+那一档的上限没变（≈ 17 600）。这一条记在 `docs/develop/TODO.md`（TODO-145）。
 
 其余的缺口见 `docs/develop/TODO.md`。
 
@@ -254,18 +259,26 @@ kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转
 
 设备上有一个**容量上限**：常驻解码器把**整个 KV 缓存放在同一个 arena**
 里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的
-`maxStorageBufferRange`。实测（RTX 3060 Ti，上限 4 294 967 295 B）：
+`maxStorageBufferRange`（RTX 3060 Ti 上是 4 294 967 295 B）。
 
-| 量 | 值 |
-| --- | --- |
-| arena 每 token 的开销 | ≈ 233 KB（F32 的 KV 缓存：28 层 × 1024 元素 × 4 B × 2） |
-| 装得下的容量 | ≈ 18 300 token |
-| 装得下的输出预算 | ≈ 17 600 token（提示词 675） |
+**arena 里的 KV 缓存按 KV 自己的格式分配**（2026-12-26 起，TODO-145）。CLI 的
+默认 KV 格式是 F16，所以默认那一档每个 token 只花 F16 的钱：
 
-⇒ `--compute vulkan` 在这张卡上需要 `--max-tokens` ≲ 17 600；默认预算
-22 000 装不下，`--compute vulkan` 直接报错（错误里写明 token 数与该动的
-旋钮），`--compute auto` 则退回 CPU——**两种情况的答案逐字相同**（设备
-的 F32 注意力按 CPU 的顺序归约，logits 与 CPU 逐位一致）。
+| `--kv-cache` | arena 每 token 的开销 | 装得下的输出预算 |
+| --- | --- | --- |
+| `f16`（默认） | ≈ 118 KB（28 层 × 1024 元素 × 2 B × 2，加注意力分数） | **≈ 35 000 token**（提示词 675） |
+| `f32` | ≈ 233 KB（28 层 × 1024 元素 × 4 B × 2） | ≈ 17 600 token |
+
+实测的边界（默认那一档，`--compute vulkan`）：`--max-tokens` 22 000（默认）/
+30 000 / 33 000 / 35 000 **通**，35 500 **不通**（`Vulkan arena exceeds
+max_storage_buffer_range`）。⇒ 默认预算在这张卡上**装得下**，不用再调
+`--max-tokens`；超过上限时 `--compute vulkan` 直接报错（错误里写明 token 数与
+该动的旋钮），`--compute auto` 则退回 CPU——**三种情况的答案逐字相同**。
+
+F16 那一档设备与主机算的是同一串数：缓存里存的就是主机那个 F16 的值，而
+attention 的 kernel 以前对 F32 的缓存做 `round_f16_rte`，现在直接从打包的
+F16 里取——**F16 再舍到 F16 是恒等**。`--kv-cache f32` 那一档要的是「设备与
+CPU 的 F32 缓存逐位一致」，所以它的 arena 没动。
 
 ---
 
