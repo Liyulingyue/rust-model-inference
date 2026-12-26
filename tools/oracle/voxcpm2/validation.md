@@ -1,6 +1,6 @@
 # VoxCPM2 validation
 
-2026-12-16, Mac mini M4 (arm64, 16 GiB), macOS 27.2.1, MoltenVK, Rust 1.100.1, Python 3.12.16, Torch 2.15.0. Rust used the repository's `release-fast` profile with LTO off, debug info disabled and the native CPU target. All speech runs used four threads, one utterance, seed 123 (321 for `journey`), CFG 2, F32 activations and F32 KV.
+2026-12-16, Mac mini M4 (arm64, 16 GiB), macOS 27.2.1, MoltenVK, Rust 1.100.1, Python 3.12.16, Torch 2.15.0. Rust used the repository's `release-fast` profile with LTO off, debug info disabled and the native CPU target. All speech runs used four threads, one utterance, seed 123 (321 for `journey`), CFG 2, F32 activations and F32 KV. The F16 rows of the per-request matrix were re-measured on 2026-12-26 on x86-64 (Intel Core Ultra 5 125H, Vulkan on the Intel iGPU) after the F16 path started to honour the ordered reduction; see [Same-weight comparisons](#same-weight-comparisons).
 
 ## Contract
 
@@ -31,7 +31,7 @@ These limits allow for F32 reduction order, flow integration, nonlinear codec am
 
 The model and its codec, network and tokenizer live under `src/models/voxcpm2`. CLI and HTTP share request preparation, sampling, inference and decoding. The server decodes conditioning WAVs and validates requests before acquiring the generation slot. It holds that slot for the lifetime of the generation worker. Buffered responses report the effective seed in `x-audio-seed`. Streaming waits for a successful first patch.
 
-The follow-up to `31c7fb5` adds an opt-in input-order FMA reduction for batched BF16, a split-half RoPE mode with separate products and an opt-in transposed BF16 single-vector Vulkan kernel. Default BF16, rounded-input and scalar contracts remain in place. The tiled upload helper shared with the PaddleOCR-VL and Unlimited-OCR vision paths uses the same byte permutation as the existing resident dense path, writing directly to the mapped upload buffer. No dependency, executable or default backend policy changed. The PaddleOCR-VL and Unlimited-OCR callers use the same transposed byte layout. The packing test covers unaligned BF16 and F32 storage. Their full model runs were not repeated with the shared upload change.
+The follow-up to `31c7fb5` adds an opt-in input-order FMA reduction for batched BF16 and F16, a split-half RoPE mode with separate products and an opt-in transposed BF16 single-vector Vulkan kernel. Default BF16, rounded-input, F16×F16 and scalar contracts remain in place; only a model that asks for the ordered reduction gets it. The F16 path keeps its F32 activations and widens the stored weight, so the F16 export no longer rounds the activation to F16 once per token. The tiled upload helper shared with the PaddleOCR-VL and Unlimited-OCR vision paths uses the same byte permutation as the existing resident dense path, writing directly to the mapped upload buffer. No dependency, executable or default backend policy changed. The PaddleOCR-VL and Unlimited-OCR callers use the same transposed byte layout. The packing test covers unaligned BF16 and F32 storage, and a second test asserts that the resident upload and the staged uploads produce the same bytes for the same matrix. Their full model runs were not repeated with the shared upload change.
 
 Each transformer stack runs RMS normalization, QKV projections, attention, residual additions and gated feed-forward layers in one command buffer per stack call. The two causal stacks have separate F32 KV ranges. A request owns the arena until generation ends. Only its successfully written prefix is visible. Encoder patches and guidance branches each have a separate attention domain. Smaller devices that cannot build the graph still have the host-driven projection path. The test runner can require resident execution explicitly.
 
@@ -47,7 +47,7 @@ The first six numeric columns are worst relative RMSE across all requests and ba
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | BF16 | 8.4522e-06 | 2.4623e-05 | 0.00038037 | 0.00038037 | 0.00038037 | 7.3502e-05 | 0 | 1 |
 | F32 | 1.2376e-05 | 3.8559e-05 | 0.00038506 | 0.00038506 | 0.00038506 | 7.4523e-05 | 0 | 1 |
-| F16 | 1.218e-05 | 3.9305e-05 | 0.00038664 | 0.00038664 | 0.00038663 | 5.5243e-05 | 1.1659e-05 | 1 |
+| F16 | 5.199e-06 | 1.634e-05 | 0.0003756 | 0.0003756 | 0.0003755 | 4.444e-05 | 4.786e-06 | 1 |
 | Q8_0 | 0.0017246 | 0.0027796 | 0.0027701 | 0.0027701 | 0.0027494 | 4.516e-05 | 0.1146 | 0.99918 |
 | Q4_0 | 1.3511e-05 | 2.5752e-05 | 0.00049526 | 0.00049526 | 0.00049525 | 4.0976e-05 | 0.88417 | 0.94827 |
 | Q4_1 | 1.3852e-05 | 3.6412e-05 | 0.00058757 | 0.00058757 | 0.00058756 | 4.6858e-05 | 0.82125 | 0.97384 |
@@ -55,7 +55,9 @@ The first six numeric columns are worst relative RMSE across all requests and ba
 | Q5_K | 1.0045e-05 | 2.2815e-05 | 0.00039789 | 0.00039789 | 0.00039789 | 4.6708e-05 | 0.50336 | 0.98948 |
 | Q6_K | 6.8904e-06 | 1.991e-05 | 0.00041341 | 0.00041341 | 0.00041341 | 3.8391e-05 | 0.79212 | 0.98077 |
 
-The largest same-weight PCM relative RMSE was 0.0027702 and the smallest PCM cosine was 0.99999618. Maximum stop logit error was 0.008780. All prefix IDs, stop decisions and sample counts matched. The observed initial noise difference was zero. On the combined BF16 request, CPU executed 610 projection groups. Auto and Vulkan each executed 34 heads, two base LM calls, two residual LM calls, two encoder calls and four DiT calls. Each device CLI recorded 45 submissions including initialization, down from 615 for strict Vulkan. Every device row required a resident graph, checked the number of DiT calls and verified no further static weight uploads across HTTP requests.
+The largest same-weight PCM relative RMSE was 0.0027702 and the smallest PCM cosine was 0.99999618. Maximum stop logit error was 0.008780. All prefix IDs, stop decisions and sample counts matched. The observed initial noise difference was at most 2.38419e-07, against a limit of 2e-5. On the combined BF16 request, CPU executed 610 projection groups. Auto and Vulkan each executed 34 heads, two base LM calls, two residual LM calls, two encoder calls and four DiT calls. Each device CLI recorded 45 submissions including initialization, down from 615 for strict Vulkan. Every device row required a resident graph, checked the number of DiT calls and verified no further static weight uploads across HTTP requests.
+
+The F16 rows were re-measured on 2026-12-26 on x86-64 (Intel Core Ultra 5 125H, Vulkan on the Intel iGPU, Torch 2.15.0) after the F16 path started to honour the ordered reduction; the other 96 rows are the 2026-12-16 Apple M4 record. The two hosts agree on the same-weight columns within their own noise floor (about 1e-06), and the reference itself is host dependent at that scale, so the F16 export-drift column is relative to a source reference re-measured on the x86-64 host while the other rows are relative to the M4 source reference. The F16 row improved on every column: the F16 weights now keep F32 activations and the input order instead of the F16×F16 contract, which cut the worst latent error from 1.218e-05 to 5.199e-06 and the worst waveform error from 3.9305e-05 to 1.634e-05.
 
 ### Locating the Q8_0 continuation difference
 

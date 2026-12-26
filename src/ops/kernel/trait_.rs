@@ -21,8 +21,11 @@ pub trait Kernel: Send + Sync {
     /// Kernels without an F16 contract retain their normal path.
     fn use_f32_activation(&mut self) {}
 
-    /// Prefer an input-ordered FMA reduction for batched projections on
-    /// kernels that support it. Single-vector decode keeps the native dot.
+    /// Ask the kernel for an input-ordered FMA reduction on batched
+    /// projections. Kernels that support it keep the activation in F32 and
+    /// accumulate a batch in the input order; single-vector decode keeps the
+    /// native dot. The default does nothing, so a kernel that never asks
+    /// keeps its own reduction.
     fn prefer_ordered_batches(&mut self) {}
 
     /// Whether prepared F16 projections keep their input in F32.
@@ -237,9 +240,12 @@ pub trait Kernel: Send + Sync {
     /// `[row_start, row_end)` in ONE call, reusing each weight row across
     /// tokens (L2 panel blocking) instead of re-streaming the weight matrix
     /// once per token. `input` is token-major `n_tokens × n_in`; `output` is
-    /// `n_tokens × n_out`. Default modes preserve the per-token dot order.
-    /// An explicit `prefer_ordered_batches` request can select the batched
-    /// reduction used by the model. Return false for the per-token loop.
+    /// `n_tokens × n_out`. Unless the kernel was asked for an ordered
+    /// reduction, the per-(row, token) values must be bit-identical to the
+    /// per-token path — only the loop order changes. An ordered kernel keeps
+    /// the input order of the dot on purpose, so its batched values may
+    /// differ from the per-token path in the last bits.
+    /// Return false for the per-token loop.
     fn forward_batched_rows(
         &self,
         _input: &[f32],

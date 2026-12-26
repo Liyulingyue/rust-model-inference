@@ -4,8 +4,11 @@
 /// is unavailable (including scalar mode), dispatch keeps the native dot's
 /// reduction and can round differently.
 /// Packing twelve token rows lets six neighboring outputs reuse each load.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn ordered_batch(
+///
+/// The weight bytes are decoded by the caller, so the BF16 and F16 kernels
+/// share one implementation: both keep the activation in F32 and only the
+/// stored weight is widened.
+pub(crate) fn ordered_batch<D>(
     weights: &[u8],
     input: &[f32],
     output: &mut [f32],
@@ -14,7 +17,10 @@ pub(super) fn ordered_batch(
     tokens: usize,
     start: usize,
     end: usize,
-) {
+    decode: D,
+) where
+    D: Fn(u16) -> f32,
+{
     const T: usize = 12;
     const C: usize = 6;
     let mut packed = vec![[0.0; T]; n_in];
@@ -36,7 +42,7 @@ pub(super) fn ordered_batch(
             for (k, x) in packed.iter().enumerate() {
                 for c in 0..C {
                     let b = u16::from_le_bytes([w[c][k * 2], w[c][k * 2 + 1]]);
-                    let weight = f32::from_bits(u32::from(b) << 16);
+                    let weight = decode(b);
                     for lane in 0..T {
                         acc[c][lane] = x[lane].mul_add(weight, acc[c][lane]);
                     }
@@ -54,8 +60,34 @@ pub(super) fn ordered_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::kernel::bf16::{ActivationMode, BF16Kernel};
     use crate::ops::kernel::Kernel;
+
+    fn bf16(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    fn check<D>(decode: D, weights: &[u8], n_in: usize, n_out: usize, rows: usize)
+    where
+        D: Fn(u16) -> f32,
+    {
+        let x: Vec<f32> = (0..n_in * rows).map(|i| (i as f32 * 0.7).cos()).collect();
+        let mut y = vec![f32::NAN; rows * n_out];
+        ordered_batch(weights, &x, &mut y, n_in, n_out, rows, 2, 11, &decode);
+        for (i, &v) in y.iter().enumerate() {
+            let (row, col) = (i / n_out, i % n_out);
+            if !(2..11).contains(&col) {
+                assert!(v.is_nan());
+                continue;
+            }
+            let mut sum = 0f32;
+            for k in 0..n_in {
+                let pos = (col * n_in + k) * 2;
+                let weight = decode(u16::from_le_bytes([weights[pos], weights[pos + 1]]));
+                sum = x[row * n_in + k].mul_add(weight, sum);
+            }
+            assert!((v - sum).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn input_order_survives_partial_token_tiles_and_worker_boundaries() {
@@ -63,39 +95,15 @@ mod tests {
         let w: Vec<_> = (0..width * columns)
             .flat_map(|i| crate::ops::f32_to_bf16((i as f32 * 0.19).sin()).to_le_bytes())
             .collect();
-        let x: Vec<_> = (0..width * rows).map(|i| (i as f32 * 0.7).cos()).collect();
-        let mut y = vec![f32::NAN; rows * columns];
-        ordered_batch(&w, &x, &mut y, width, columns, rows, 2, 11);
-        for (i, &v) in y.iter().enumerate() {
-            let (row, col) = (i / columns, i % columns);
-            if !(2..11).contains(&col) {
-                assert!(v.is_nan());
-                continue;
-            }
-            let mut expected = 0f32;
-            for k in 0..width {
-                let pos = (col * width + k) * 2;
-                let weight = crate::ops::bf16_to_f32(u16::from_le_bytes([w[pos], w[pos + 1]]));
-                expected = x[row * width + k].mul_add(weight, expected);
-            }
-            assert!((v - expected).abs() < 1e-6);
-        }
+        check(bf16, &w, width, columns, rows);
     }
 
     #[test]
-    fn ordering_is_opt_in_and_does_not_override_input_rounding() {
-        let data = [0; 64];
-        let mut kernel = BF16Kernel::new(&data);
-        assert_eq!(kernel.activation, ActivationMode::F32);
-        kernel.prefer_ordered_batches();
-        assert_eq!(kernel.activation, ActivationMode::OrderedF32);
-        assert!(!kernel.rounds_bf16_input());
-        for mut other in [
-            BF16Kernel::with_rounded_input(&data),
-            BF16Kernel::with_bf16_input(&data),
-        ] {
-            other.prefer_ordered_batches();
-            assert!(other.rounds_bf16_input());
-        }
+    fn the_f16_decoder_keeps_the_same_input_order() {
+        let (width, rows, columns) = (37, 17, 13);
+        let w: Vec<_> = (0..width * columns)
+            .flat_map(|i| crate::ops::f32_to_f16((i as f32 * 0.19).sin()).to_le_bytes())
+            .collect();
+        check(crate::ops::f16_to_f32, &w, width, columns, rows);
     }
 }

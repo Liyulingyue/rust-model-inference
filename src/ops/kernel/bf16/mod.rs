@@ -20,7 +20,6 @@ pub mod avx512;
 pub mod neon;
 #[cfg(target_arch = "aarch64")]
 pub mod neon_q8;
-mod ordered;
 pub mod scalar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,7 +404,7 @@ impl<'a> Kernel for BF16Kernel<'a> {
             && n_tokens >= 2
             && self.supports_token_tiled_batching(n_in)
         {
-            ordered::ordered_batch(
+            super::ordered::ordered_batch(
                 self.weight,
                 input,
                 output,
@@ -414,6 +413,7 @@ impl<'a> Kernel for BF16Kernel<'a> {
                 n_tokens,
                 row_start,
                 row_end,
+                |bits| f32::from_bits(u32::from(bits) << 16),
             );
             return true;
         }
@@ -514,6 +514,23 @@ mod tests {
         assert!((batch[0] - 16.0).abs() < 1e-6);
         assert!((batch[1] - 16.125).abs() < 1e-6);
         assert!(kernel.rounds_bf16_input());
+    }
+
+    #[test]
+    fn ordering_is_opt_in_and_does_not_override_input_rounding() {
+        let data = [0; 64];
+        let mut kernel = BF16Kernel::new(&data);
+        assert_eq!(kernel.activation, ActivationMode::F32);
+        kernel.prefer_ordered_batches();
+        assert_eq!(kernel.activation, ActivationMode::OrderedF32);
+        assert!(!kernel.rounds_bf16_input());
+        for mut other in [
+            BF16Kernel::with_rounded_input(&data),
+            BF16Kernel::with_bf16_input(&data),
+        ] {
+            other.prefer_ordered_batches();
+            assert!(other.rounds_bf16_input());
+        }
     }
 
     #[test]

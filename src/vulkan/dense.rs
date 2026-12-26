@@ -963,7 +963,59 @@ fn transpose_projection_bytes<const BYTES: usize>(matrix: DenseWeight<'_>, out: 
 
 #[cfg(test)]
 mod transpose_tests {
-    use super::{transpose_f32_weights, transpose_projection_bytes, DenseWeight, GGMLType};
+    use super::{
+        transpose_f32_weights, transpose_half_bytes, transpose_projection_bytes, DenseWeight,
+        GGMLType,
+    };
+
+    /// The resident upload replaced the staged uploads for the vision paths
+    /// of PaddleOCR-VL and Unlimited-OCR. Both must produce the same bytes,
+    /// or those callers would silently read a different weight layout.
+    #[test]
+    fn the_resident_upload_matches_the_staged_uploads_byte_for_byte() {
+        const N_IN: usize = 66;
+        const N_OUT: usize = 67;
+        let bytes: Vec<_> = (0..N_IN * N_OUT * 4)
+            .map(|i| (i.wrapping_mul(16777619) >> 6) as u8)
+            .collect();
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        let staged_f32 = transpose_f32_weights(&values, N_IN).expect("valid F32 matrix");
+        let mut resident_f32 = vec![0u8; N_IN * N_OUT * 4];
+        transpose_projection_bytes::<4>(
+            DenseWeight {
+                bytes: &bytes,
+                ggml_type: GGMLType::F32,
+                n_in: N_IN,
+                n_out: N_OUT,
+            },
+            &mut resident_f32,
+        );
+        assert_eq!(
+            resident_f32,
+            bytemuck::cast_slice::<f32, u8>(&staged_f32).to_vec()
+        );
+
+        let half_bytes: Vec<_> = bytes
+            .chunks_exact(2)
+            .flat_map(|chunk| [chunk[0], chunk[1]])
+            .take(N_IN * N_OUT * 2)
+            .collect();
+        let staged_half = transpose_half_bytes(&half_bytes, N_IN).expect("valid half matrix");
+        let mut resident_half = vec![0u8; N_IN * N_OUT * 2];
+        transpose_projection_bytes::<2>(
+            DenseWeight {
+                bytes: &half_bytes,
+                ggml_type: GGMLType::BF16,
+                n_in: N_IN,
+                n_out: N_OUT,
+            },
+            &mut resident_half,
+        );
+        assert_eq!(resident_half, staged_half);
+    }
 
     #[test]
     fn resident_packing_preserves_unaligned_weight_bytes() {

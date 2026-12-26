@@ -27,6 +27,8 @@ diff -u "$o/exports.json" "$w/exports.json"
 
 Skip the conversion loop if the files already exist. `audit.py` verifies each source SHA-256, then reads the actual directory, tensor types, dimensions and metadata with gguf-py. All network values in the three floating exports are checked against the corresponding storage cast. [exports.json](exports.json) records the observed file hashes and the SHA-256 of each sorted JSON list of name, PyTorch shape and storage. An export hash difference warrants inspection of storage, converter dependencies and payloads before comparing inference.
 
+The file hash also covers the AudioVAE's pre-folded weight-norm values. Torch folds those in F32 and rounds the last bit by whatever reduction its kernel runs, so the same converter, the same sources and the same torch version produce a different file hash on another host (macOS Accelerate against Linux MKL/OpenBLAS). The layout digest and the value checks are the stable anchors; a file hash that only differs in the folded values is the expected cross-platform outcome, not a broken export.
+
 ## Official model
 
 ```sh

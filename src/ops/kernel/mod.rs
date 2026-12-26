@@ -26,7 +26,8 @@ pub mod i2_s;
 pub mod iq4_nl;
 pub mod iq4_xs;
 pub mod mlx_affine;
-pub(crate) mod nvfp4;
+pub mod nvfp4;
+pub(crate) mod ordered;
 pub mod q1_0;
 pub mod q2_k;
 pub mod q3_k;
@@ -391,9 +392,11 @@ impl PreparedRows {
             // Token-tiled batching: kernels that opt in process their whole
             // row range for ALL activation rows in one call, keeping the
             // weight panel and the input panel resident in L2 instead of
-            // re-streaming the weight matrix once per token. Kernels preserve
-            // the default dot order unless the model explicitly requested
-            // ordered batches. Single-token calls keep the generic loop.
+            // re-streaming the weight matrix once per token. Without an
+            // explicit `prefer_ordered_batches` request the per-(row, token)
+            // values stay bit-identical to the per-token loop below; an
+            // ordered kernel keeps the input order on purpose.
+            // Single-token calls keep the generic loop.
             let tiled_batched = !batched_q4
                 && !batched_q8
                 && self.rows >= 2

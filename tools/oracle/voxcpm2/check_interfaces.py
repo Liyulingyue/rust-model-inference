@@ -175,6 +175,29 @@ def post(port, body, status=200):
         conn.close()
 
 
+def check_body_limit(port):
+    """The route caps the request body at 64 MiB. The server answers 413 and
+    closes the connection, so the body is written while the response is read."""
+    payload = json.dumps({"input": "x",
+                           "reference_audio_base64": "A" * (65 * 1024 * 1024)}).encode()
+    conn = HTTPConnection("127.0.0.1", port, timeout=900)
+    try:
+        conn.putrequest("POST", "/v1/audio/speech")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(len(payload)))
+        conn.endheaders()
+        try:
+            conn.send(payload)
+        except OSError:
+            pass  # The server may close the connection while the body arrives.
+        response = conn.getresponse()
+        data = response.read()
+        assert response.status == 413, (response.status, data[:200])
+        return {"status": response.status}
+    finally:
+        conn.close()
+
+
 def check_disconnect(port):
     conn = HTTPConnection("127.0.0.1", port, timeout=300)
     try:
@@ -268,6 +291,7 @@ def main():
                         {"input": "Hi", "prompt_audio_base64": "?"}, {"prompt_text": "", "prompt_audio_base64": "?"},
                         {"input": "<|audio_prompt_start|>"}]:
                 post(port, {"input": "Hello", **bad}, 400)
+            save("body_limit", check_body_limit(port))
             for case in args.cases:
                 for mode in modes:
                     result = http(args, port, log, inputs, output, case, native_request(case), mode)
