@@ -201,7 +201,8 @@ fn translation_thresholds_and_history_match_the_provider() {
     let history = (0..32).map(|i| (i.to_string(), "a§".to_owned())).collect();
     let mut session = Session::new("en2zh", "native")
         .unwrap()
-        .with_state(history, " look ");
+        .with_state(history, " look ", &[])
+        .unwrap();
     session
         .step(Some("  at \t this "), |msg, params| {
             assert!(
@@ -297,7 +298,8 @@ fn replay_reference() {
     for case in &cases {
         let session = translation::Session::new(&case.direction, "native")
             .unwrap()
-            .with_state(case.history.clone(), "");
+            .with_state(case.history.clone(), "", &[])
+            .unwrap();
         let user = session.message(&case.source);
         let ids = render_text_conversation(
             tokenizer.as_ref(),

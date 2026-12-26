@@ -50,6 +50,7 @@ pub(crate) struct Session {
     buffer: String,
     units: usize,
     latin_tail: bool,
+    pub pending_breaks: Vec<usize>,
     pub history: Vec<(String, String)>,
 }
 
@@ -97,19 +98,34 @@ impl Session {
             buffer: String::new(),
             units: 0,
             latin_tail: false,
+            pending_breaks: Vec::new(),
             history: Vec::new(),
         })
     }
 
-    pub(crate) fn with_state(mut self, history: Vec<(String, String)>, pending: &str) -> Self {
+    pub(crate) fn with_state(
+        mut self,
+        history: Vec<(String, String)>,
+        pending: &str,
+        breaks: &[usize],
+    ) -> Result<Self, TranslationError> {
         let skip = history.len().saturating_sub(WINDOW);
         self.history = history
             .into_iter()
             .skip(skip)
             .map(|(s, t)| (clean(&s), clean(&t)))
             .collect();
-        self.append(pending);
-        self
+        let mut start = 0;
+        for &end in breaks {
+            if !self.zh2en || end <= start || end >= pending.len() || !pending.is_char_boundary(end)
+            {
+                return Err(TranslationError::Input("invalid pending_breaks".into()));
+            }
+            self.append(&pending[start..end]);
+            start = end;
+        }
+        self.append(&pending[start..]);
+        Ok(self)
     }
 
     // A split Latin word counts once even if it arrived in several ASR updates.
@@ -121,6 +137,11 @@ impl Session {
             let latin = self.zh2en && LATIN.is_match(part);
             if !part.trim().is_empty() && !(i == 0 && self.latin_tail && latin) {
                 self.units += 1;
+                // Preserve ASR boundaries a fresh split would lose, e.g. "'s" followed by "20".
+                let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '-');
+                if i == 0 && self.zh2en && self.buffer.ends_with(word) && part.starts_with(word) {
+                    self.pending_breaks.push(before);
+                }
             }
             if !self.zh2en && !self.buffer.is_empty() {
                 self.buffer.push(' ');
@@ -205,6 +226,7 @@ impl Session {
             self.history.remove(0);
         }
         self.buffer.clear();
+        self.pending_breaks.clear();
         self.units = 0;
         self.latin_tail = false;
         Ok(Some(Event::Translation {

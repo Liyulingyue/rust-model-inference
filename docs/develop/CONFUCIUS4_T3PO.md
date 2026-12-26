@@ -38,6 +38,8 @@ printf '%s\n' 'Good morning.' | "$BIN/rust-model-inference" --model "$MODEL" \
 
 `POST /v1/translations` 只在加载本模型时注册。请求体提供方向 `zh2en` 或 `en2zh`、最多 64 段新增文字和可选状态。每个请求的最后默认强制翻译，连续请求请显式传 `"flush":false`，并将响应中的 `pending` 和 `history` 一起传回。历史保留最近 30 对。不同用户之间无需共享会话标识。
 
+中译英时，若重新拼接会改变词边界，响应还会带有 `pending_breaks`。例如先收到 `high-`、再收到 `speed`，直接拼接后会把原来两个单位算成一个。请把该字段与 `pending` 一起原样传回。它记录字符串内严格递增的 UTF-8 字节偏移，译文提交后自动清空。
+
 ```sh
 curl -sS http://127.0.0.1:8080/v1/translations -H 'Content-Type: application/json' \
   -d '{"direction":"zh2en","latency_mode":"high","chunks":["我"],"flush":false}'
@@ -47,7 +49,7 @@ curl -N http://127.0.0.1:8080/v1/translations -H 'Content-Type: application/json
   -d '{"direction":"zh2en","latency_mode":"high","pending":"我","history":[],"chunks":[],"stream":true}'
 ```
 
-SSE 逐段发送 `wait` 或 `translation`。最后的 `done` 事件带上新的 `pending` 和 `history`。参数错误返回 400，生成槽被占用时返回 429，推理失败返回 500。流开始后发生的错误通过 `error` 事件返回。只有收到成功响应或 `done` 才应保存新状态。
+SSE 逐段发送 `wait` 或 `translation`。最后的 `done` 事件带上新的 `pending`、`history` 和可能存在的 `pending_breaks`。参数错误返回 400，生成槽被占用时返回 429，推理失败返回 500。流开始后发生的错误通过 `error` 事件返回。只有收到成功响应或 `done` 才应保存新状态。
 
 | `latency_mode` | 等待参数 τ | 行为 |
 |---|---:|---|

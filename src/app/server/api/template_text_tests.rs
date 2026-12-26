@@ -317,6 +317,37 @@ async fn confucius4_t3po_idle_sse_reader_releases_generation_slot() {
 }
 
 #[tokio::test]
+async fn confucius4_t3po_resume_preserves_ambiguous_word_boundaries() {
+    let (url, server) = serve(translation_fixture("", Arc::default())).await;
+    let path = "/v1/translations";
+    let first = post_json(
+        &url,
+        path,
+        &json!({
+            "direction":"zh2en","chunks":["天气's","20°C"],"flush":false
+        }),
+    )
+    .await;
+    assert_eq!(first["pending"], "天气's20°C");
+    assert_eq!(first["pending_breaks"], json!(["天气's".len()]));
+    let mut next = json!({
+        "direction":"zh2en","pending":first["pending"],"pending_breaks":first["pending_breaks"],
+        "chunks":["上海"],"flush":false
+    });
+    let resumed = post_json(&url, path, &next).await;
+    assert_eq!(resumed["events"], json!([{"type":"wait","source_units":8}]));
+    assert_eq!(resumed["pending_breaks"], first["pending_breaks"]);
+    for invalid in [json!([1]), json!([0]), json!([6, 3]), json!([99])] {
+        next["pending_breaks"] = invalid;
+        assert_eq!(
+            post(&url, path, &next).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn confucius4_t3po_routes_preserve_state_and_reject_unknown_controls() {
     let state = translation_fixture("Hello!", Arc::default());
     let slot = state.generation_slot.clone();

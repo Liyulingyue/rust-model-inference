@@ -17,6 +17,8 @@ pub(super) struct Request {
     #[serde(default)]
     pending: String,
     #[serde(default)]
+    pending_breaks: Vec<usize>,
+    #[serde(default)]
     history: Vec<(String, String)>,
     max_tokens: Option<usize>,
     flush: Option<bool>,
@@ -71,7 +73,7 @@ pub(super) async fn translate(
     let final_tx = tx.clone();
     let run = move || -> Result<Value, TranslationError> {
         let _permit = permit;
-        let mut session = session.with_state(req.history, &req.pending);
+        let mut session = session.with_state(req.history, &req.pending, &req.pending_breaks)?;
         let text = state
             .model
             .text_backend()
@@ -114,6 +116,9 @@ pub(super) async fn translate(
             }
         }
         let mut result = json!({"pending":session.pending(),"history":session.history});
+        if !session.pending_breaks.is_empty() {
+            result["pending_breaks"] = json!(session.pending_breaks);
+        }
         if stream {
             result["type"] = json!("done");
         } else {
