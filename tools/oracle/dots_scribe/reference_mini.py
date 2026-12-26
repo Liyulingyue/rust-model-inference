@@ -135,8 +135,10 @@ def build_renamed_checkpoint(model_dir: Path) -> Path:
 
 # The upstream's `dots_scribe.mini_decoding.TextGuard`, verbatim: it damps
 # the next token of a repeating suffix inside a `text` value, and a third
-# identical segment.  The engine has no logits-processor hook, so this is
-# the one upstream decoding feature the reference can switch on.
+# identical segment.  The reference switches it on with `--guard`.  The
+# engine's port (`src/models/dots_scribe/guard.rs`, on by default) is
+# checked against *this* copy: `guard_cases.py` runs it over random answers
+# and the Rust tests replay the answers step by step.
 
 
 def loop_penalties(tokens: list[int]) -> dict[int, float]:
@@ -274,7 +276,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--guard", action="store_true",
-        help="the upstream's anti-repetition guard (the engine has no such hook)",
+        help="the upstream's anti-repetition guard (the engine runs its port by default)",
     )
     args = parser.parse_args()
 

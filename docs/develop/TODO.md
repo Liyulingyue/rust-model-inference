@@ -6822,9 +6822,27 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
 
 ### TODO-142: dots.scribe-mini 的解码约束与量化都还缺
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-24 的 dots.scribe-mini 适配收尾时
+**状态**：⚠️ 部分已还，其余未排期。（2026-12-24 的 dots.scribe-mini 适配收尾时
 带出；协议、转换器、CLI 与 HTTP 路线已落地，见
 `docs/develop/DOTS_SCRIBE.md`）
+
+**已还的：防复读**（2026-12-26，下面第 2 条）。上游的 `TextGuard` 逐条搬进
+`src/models/dots_scribe/guard.rs`，接在解码循环新增的一个**可选** logits 钩子上
+（`Qwen3Session::generate_with_asr_trace_and_processor`；其它调用方全传 `None`，
+数字不变）；dots.scribe 这一路默认开着，`--no-text-guard` 关掉。
+
+**怎么确认搬对了**：期望值全部来自上游自己的代码，不另写第二份实现——手挑的
+边界用例逐个钉死，再加 400 条随机回答（35 629 个 token、7 693 次处罚）逐步对比
+（`tools/oracle/dots_scribe/guard_cases.txt`）。然后做一遍**变异检查**：把移植
+故意改错 19 处，测试必须报错——第一版漏了 4 处真漏洞（16 token 的长模式、只看
+最近 48 个 token 的窗口、第三个片段写到和第二个一样长就停、三个 token 的
+顺序），补完才收（19 处里 17 处被抓，剩下 2 处是改了也不变的等价变异）。
+
+**实测**：正常录音开/关 guard 的答案逐字节相同、一次不触发；一段 40 遍
+「buffalo」的录音，关 guard 时贪心解码停不下来（3000 token 预算跑满，553 秒，
+答案不闭合、0 个片段），开 guard 47 秒出一份合法转写。代价：音频里真的在重复
+时，转写会提前收尾（40 遍只留 25 遍）——这是上游的设计取舍。数字见
+`tools/oracle/dots_scribe/validation.md`。
 
 **现象**：`dots.scribe-mini` 的答案是一个 JSON 对象，上游在**解码**上还有
 两件引擎做不到的事：
@@ -6835,11 +6853,12 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
    没有「语法约束采样」这个东西。
 2. **防复读**——上游的 `TextGuard` 是一个 logits processor：它在 `text`
    值里看到重复的后缀就把下一次出现的概率压下去；它还压掉「第三个完全
-   一样的片段」。引擎的贪心解码没有 logits processor 的钩子。
+   一样的片段」。~~引擎的贪心解码没有 logits processor 的钩子。~~ **已还**
+   （见上）。
 
-⇒ 引擎这一路的答案**可能不是合法 JSON**（`strict_json_ok` 会是 `false`），
-也可能复读。对拍时**两侧都关着**这两条，所以对拍比的是模型行为，不是解码
-器差别。
+⇒ 没有 XGrammar，引擎这一路的答案**可能不是合法 JSON**（`strict_json_ok`
+会是 `false`）。对拍时 XGrammar **两侧都关着**，所以对拍比的是模型行为，
+不是解码器差别。
 
 **还欠的**：
 
@@ -6867,7 +6886,7 @@ TODO-069 / TODO-072（投机解码的设备侧）、#432。
    格式分配之后（默认是 F16），RTX 3060 Ti 上是 **≈ 35 000 token**，上游的默认
    预算 22 000 装得下（TODO-145）；`--kv-cache f32` 那一档仍是 ≈ 17 600。
 
-**关联**：`src/models/dots_scribe/`（协议层）、
+**关联**：`src/models/dots_scribe/`（协议层；`guard.rs` 是防复读）、
 `src/ops/generation_runtime.rs`（采样路径）、
 `src/app/asr/dots_scribe.rs`（CLI）、`src/app/server/mod.rs`（HTTP）、
 `tools/converter/dots_scribe/`（转换器）、

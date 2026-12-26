@@ -49,7 +49,8 @@ table are float32.
 | the Chinese prompts | `src/models/dots_scribe/prompt.rs` | byte for byte from the upstream's `prompts/*.txt` at `14662d7b` |
 | the TM2S markers | `src/models/dots_scribe/prompt.rs::audio_span` | the upstream's own arithmetic, recomputed in Python for `frames = 1..200000`: **0 differences**; the slot counts and the marker offsets are pinned in the unit tests |
 | the answer's schema | `src/models/dots_scribe/schema.rs` | the upstream's `parse_scribe_json` rule for rule; the repair cases and the rounding are pinned in the unit tests |
-| the engine's own tests | `cargo test --profile release-fast --lib dots_scribe` | 11/11 |
+| the anti-repetition guard | `src/models/dots_scribe/guard.rs` | the upstream's `TextGuard`, rule for rule -- the section "The anti-repetition guard" below |
+| the engine's own tests | `cargo test --profile release-fast --lib dots_scribe` | 26/26 (13 of them the guard's, below) |
 
 ## The end-to-end comparison
 
@@ -129,6 +130,54 @@ segmentation and the timestamps do not ✗, and the reason is a limitation of
 the reference harness (and of the upstream's own transformers path, which
 needs its guards), not a defect of the engine -- the engine's timestamps
 land exactly on the two clips.
+
+## The anti-repetition guard
+
+The upstream's `TextGuard` (`dots_scribe/mini_decoding.py`) is ported
+(`src/models/dots_scribe/guard.rs`) and runs by default on this route;
+`--no-text-guard` turns it off.  It is a logits processor on the greedy
+decode: inside a `text` value it damps the next token of a repeating
+suffix, and it damps the continuation of a third identical segment.  What
+was checked, and against what:
+
+| what | how | result |
+| --- | --- | --- |
+| `loop_penalties`, rule for rule | 13 input lists; the expected maps are the upstream's own function's | equal, 13/13 |
+| the state machine (`text_start`, `starts`, `escaped`, the penalties) | the upstream's state after each of 22 tokens of one answer, pinned | equal at every step |
+| the rules' boundaries, by hand | 12 / 23 / 24 / 40 copies of one token; an alternating value; a third identical segment 9, 10 and 11 tokens in, and one that has grown as long as the second; patterns of 15, 16 and 17 tokens; 0-40 tokens before the pattern | the upstream's number in every case |
+| **400 random answers** | `tools/oracle/dots_scribe/guard_cases.py` draws them with a fixed seed from a 13-token vocabulary and a loose JSON shape and runs the **upstream's own** `TextGuard` at every step; the file is `guard_cases.txt` -- 35 629 tokens, 7 693 penalties (5 114 repeating patterns, of which 262 need the 14-16-token ones; 648 stuck tokens; 1 931 third segments) | the port's penalties equal the upstream's after **every** token of **every** case |
+| can the tests fail? | a **mutation check**: 19 deliberate breakages of the port (thresholds, penalties, window sizes, escaping, the segment rule's bounds, the first-step skip), each run against the tests | 17 caught; the 2 survivors are equivalent mutants -- a change with no observable behaviour |
+
+Then with the model (CPU, BF16, `--threads 8`, one binary, the guard on
+and off):
+
+| recording | guard off | guard on |
+| --- | --- | --- |
+| `speaker_a.wav`, `speaker_b.wav`, `meeting.wav` | the answers above | **byte identical**, 0 firings |
+| a 60 s meeting (the two clips ten times over) -- 10 segments, 2 speakers | a valid answer | **byte identical**, 0 firings |
+| 30 s of silence, 10 s and 30 s of white noise, a 30 s chirp, 40 s of a synthesized melody | one segment, "嗯。" | **byte identical**, 0 firings |
+| **40 x "buffalo"** (PiVo TTS, 19.96 s), `--max-tokens 3000` | **the decode does not stop**: the budget runs out after **553.5 s** and the answer never closes -- `{"speaker_count":0,"segments":[]}`, `strict_json_ok = false` | **47.5 s**, one well-formed answer (one segment, 0.00-19.93 s, `strict_json_ok = true`); 16 firings, 6 of which changed the greedy pick |
+
+The same binary on the device (`--compute vulkan`, RTX 3060 Ti,
+`--max-tokens 3000`): `meeting.wav` and the stuttering recording give
+**byte-identical** answers and byte-identical guard logs (0 and 16
+firings) -- the guard acts on the logits the sampler sees, and the
+device's logits are the host's.
+
+The stuttering row is the guard's purpose and its price at once.  The recording
+really says "buffalo" forty times; the answer keeps 25 of them, because
+where the pattern repeats the guard damps the next repetition and the
+decoder moves on.  That is the upstream's trade-off, made the same way.
+
+`RMI_DOTS_SCRIBE_GUARD_LOG=<file>` writes one line per firing: the step,
+the greedy pick without the guard, the pick with it, the token damped, the
+penalty, the token's text.
+
+**Not measured**: a recording that makes the engine loop the *segment* way
+(none of the inputs above did -- only the text-value rule fired), speech
+that repeats in Chinese, and the stuttering recording without the guard
+on the device (9 minutes on the host; the point is the runaway, not where
+it runs).
 
 ## The coverage matrix
 
