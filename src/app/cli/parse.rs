@@ -610,7 +610,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     .get(i + 1)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or("Missing value for --video")?;
-                options.video = Some(value.as_str().into());
+                options.multiple_videos |= options.video.replace(value.as_str().into()).is_some();
                 i += 1;
             }
             "--vae" => {

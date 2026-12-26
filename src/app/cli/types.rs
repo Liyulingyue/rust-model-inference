@@ -86,6 +86,7 @@ pub struct CliOptions {
     pub previous_images: Vec<PathBuf>,
     pub image: Option<PathBuf>,
     pub video: Option<PathBuf>,
+    pub multiple_videos: bool,
     pub vae: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub prompt: Option<String>,

@@ -1144,7 +1144,13 @@ fn main() {
     }
 
     if rust_model_inference::models::wall_brain::is_model(source.as_ref()) {
-        if audio.is_some()
+        if options.multiple_videos {
+            app::run_or_exit(Err("Wall-Brain accepts only one --video per request".into()));
+        } else if options.effective_repetition_penalty() != 1.0 {
+            app::run_or_exit(Err(
+                "Wall-Brain does not support --repetition-penalty".into()
+            ));
+        } else if audio.is_some()
             || options.audio_mmproj.is_some()
             || options.embedding
             || options.rerank
