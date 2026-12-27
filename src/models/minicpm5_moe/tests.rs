@@ -239,7 +239,7 @@ fn tiny_model_layers(layers: usize) -> Source {
 }
 
 #[cfg(target_endian = "little")]
-pub(super) fn runtime_options(
+pub(crate) fn runtime_options(
     threads: usize,
     top_p: Option<f64>,
 ) -> crate::app::text::RuntimeOptions {
@@ -248,6 +248,10 @@ pub(super) fn runtime_options(
 
     let mut source = tiny_model();
     source.metadata.extend([
+        (
+            "tokenizer.chat_template".into(),
+            MetaValue::String("{{ messages[0].content }}".into()),
+        ),
         (
             "tokenizer.ggml.model".into(),
             MetaValue::String("gpt2".into()),

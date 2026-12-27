@@ -4339,9 +4339,8 @@ top-k 默认值一并放入能力描述。`Some(0)` 表示支持覆盖且默认�
   （`apply_ranked_sampling`）⇒ runtime 不接的旋钮**明确报错**（house style：无效组合
   明确报错，不是静默忽略）；arch 代理 `supports_ranked_sampling`（函数 + trait 方法 +
   MiniCPM5 的实现）整体退役 ⇒ **不再有第二份 allow-list**。
-- **通用 CLI**：`--top-k/--top-p` 仍然拒绝（通用 runtime 不接 ⇒ 拒绝是对的），但文案从
-  「require Breeze --tts without --edit」（对文本模型是误导）改成
-  「only honored by the Breeze TTS path (--tts without --edit)」。
+- **通用 CLI** 在 TODO-126 时仍会提前拒绝 `--top-k` 和 `--top-p`，并提示 Breeze TTS。
+  后续 TODO-137 把文本生成的校验移到了选定解码器之后，见下文。
 - **`None` 的含义钉死**：`SamplingParams.top_p` 的注释写明「`None` = runtime 自己的默认
   生效」，**两侧同义** ⇒ TODO 里担心的「将来某个 runtime 把 `None` 解释成别的 ⇒ HTTP 变、
   CLI 不变」不再可能：两侧都只看 runtime 的能力。
@@ -4352,9 +4351,15 @@ top-k 默认值一并放入能力描述。`Some(0)` 表示支持覆盖且默认�
 MiniCPM5 的默认阈值是 **0.25**（GGUF metadata），它的 `None` 分支就是「取自己的默认」
 ⇒ 把 `None` 定义成 1.0 会让它**失去** nucleus 过滤 ⇒ 选「收在一个来源」这条路。
 
-**留下的缺口**：通用文本 CLI 的 `--seed` 仍被静默忽略（通用 runtime 的 sampler 在构造期
-就定下，per-request seed 进不去；模板档的 MiniCPM5 是接 seed 的 ⇒ 同一条命令换个模型
-行为就不同）⇒ 记为 TODO-137。
+**TODO-137 补充**（2026-12-28）：普通文本命令的 `--seed` 曾被 Z-Image 的预校验
+提前拒绝，而 `run_chat_runtime` 等入口在构造请求时也没有传递种子。现在通用文本 CLI
+把 `--seed`、`--top-k`、`--top-p` 留到选定解码器后校验。构造 `GenerationRequest`
+时用 `apply_ranked_sampling` 读取运行时声明的能力与默认值。直接调用模型的旧入口和
+交互模式使用 `RankedSampling::NONE`，在生成或读取 stdin 前报出不支持的参数和架构。
+
+MiniCPM5-MoE 和 EdgeInstant 将非负种子交给每次请求的随机数生成器，0 也是有效种子。
+省略时保留 `None`，由原采样器选择初始状态。HTTP 继续对不支持的种子记录警告并忽略。
+验证种子要用正温度、多个候选及相同提示词模板，贪心解码只能用来检查默认行为。
 
 **教训**：**「这个旋钮我接不接」与「我的默认值是多少」应该是同一个答案**，而不是两个各自
 维护的 allow-list —— 前者是能力、后者是参数，分开放就必然漂移；而 HTTP 与 CLI 各问一次

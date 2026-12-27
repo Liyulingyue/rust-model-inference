@@ -1585,19 +1585,13 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
 
-- [ ] **通用文本 CLI 的 `--seed` 被静默忽略** ——
-      通用 runtime 的 sampler 在**构造期**就按 GGUF metadata 定下
-      （`LlamaSampler::new(top_k, top_p)`）⇒ per-request 的 seed 进不去 ⇒ CLI 传了
-      `--seed` 也影响不了输出；而模板档的 MiniCPM5 **是**接 seed 的（`sampling.seed`
-      ⇒ `StdRng::seed_from_u64`）⇒ 同一条命令，换个模型行为就不同。
-      **为什么现在才记**：TODO-126 把「这个旋钮我接不接」收成了 runtime 的一个能力
-      （`TextRuntime::ranked_sampling()`），通用 runtime 的答案是「不接」⇒ 但通用 CLI
-      **根本没把 seed 传下去**（`run_chat_runtime` 的签名里没有 seed）⇒ 于是它连
-      「被拒绝」都不是，是**静默无效**。
-      **要做什么**：① 把 seed 打通到 `run_chat_runtime`，按 runtime 的能力决定透传还是
-      明确报错（house style：无效组合明确报错，不是静默忽略）；② 注意这是**行为变更** ——
-      一直给通用文本模型传 `--seed` 的脚本会从「静默无效」变成「报错」⇒ 要不要这么严，
-      取决于是否接受这个破坏性变更。详见 TODO-137。
+- [ ] **部分文本解码器仍会忽略重复惩罚或温度大小** ——
+      `src/app/text/multimodal.rs` 的混合解码和 `src/models/lfm2/trunk/forward.rs` 的
+      `run_inference_stream` 收到 `_repetition_penalty` 后没有使用。Qwen3-VL 的
+      `run_shared_inference` 和 Spark 的 CLI 入口也没有传递重复惩罚。
+      另见 `src/models/spark/trunk/forward.rs` 的 `sample_token`，正温度只切换到采样，
+      未按温度缩放 logits。后续应按解码器明确支持范围，配合固定 logits 验证
+      `--repetition-penalty` 和不同正温度的效果，保留默认输出。
 
 ## Low Priority
 
@@ -6206,33 +6200,6 @@ F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / d
 `requires a Vulkan device` 的没被点到 —— 同一类缺口。
 
 **触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
-
-
-### TODO-137: 通用文本 CLI 的 `--seed` 被静默忽略
-
-**现状**（2026-12-22 落实 TODO-126 时查证）：`--seed` 在 CLI 里有值
-（`CliOptions.seed`），但**通用文本路径根本没有把它传下去** ——
-`src/app/text/qwen3.rs` 的 `run_chat_runtime` 签名里没有 seed，
-`src/app/text/runtime.rs` 构造 sampler 时用的是 **GGUF metadata** 的
-`top_k` / `top_p`（`src/models/llama/trunk/forward.rs` 的 `sample_defaults`）⇒
-per-request 的 seed 无处可去 ⇒ **输出不受 `--seed` 影响**。
-
-⇒ 与之相对：模板档的 MiniCPM5 **接** seed（`src/models/minicpm5_moe/runtime.rs` 的
-`sampling.seed` ⇒ `StdRng::seed_from_u64`）⇒ 同一条命令换个模型行为就不同 ⇒ 这是
-「同一旋钮在两条路径上语义不同」的又一个实例，与 TODO-126 同源。
-
-**为什么不能靠预加载校验解决**：`src/app/cli/validate.rs` 的预加载校验在**模型加载
-之前**跑 ⇒ 不知道这个模型接不接 seed ⇒ 而 `--seed` 在别的路径（diffusion / TTS /
-图像）上是**合法**的 ⇒ 不能全局拒绝 ⇒ 只能像 TODO-126 那样**加载后问 runtime**
-（`TextRuntime::ranked_sampling().seed`）。
-
-**要做什么**：① `run_chat_runtime` 收下 seed，按 runtime 的能力透传或**明确报错**；
-② 决定要不要**报错**：house style 是「无效组合明确报错」，但一直给通用文本模型传
-`--seed` 的脚本会从「静默无效」变成「报错」⇒ 这是**破坏性变更**，需要先确认口径；
-③ 顺带清一遍别的 CLI 旋钮有没有同款静默无效（`--temperature` / `--repetition-penalty`
-在通用路径是**接**的 ⇒ 没问题）。
-
-**触发时机**：下一个要接 per-request seed 的通用 runtime 之前。
 
 ### TODO-128: `record_cached_attention` 的 gate / partials 契约只存在于测试里
 
