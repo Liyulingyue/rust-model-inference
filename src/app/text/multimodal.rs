@@ -1985,6 +1985,9 @@ pub(super) fn run_multimodal_with_video_ref(
             }
         }
     };
+    if prompt_ids.is_empty() {
+        return Err("Chat template rendered an empty prompt".into());
+    }
     if is_video {
         expand_qwen35_video(
             &mut prompt_ids,
@@ -2114,39 +2117,24 @@ pub(super) fn run_multimodal_with_video_ref(
     // the session has to be sized by rows, not by tokens.
     let n_prompt = prompt_tokens.len();
     let prompt_rows = prompt_embd.len() / n_embd_row;
-    // A DFlash sidecar takes over the drafting when one is named: the MTP
-    // draft count (defaulting to 8, the typical DSpark block size) becomes
-    // the per-round budget, clamped by the sidecar's trained block size.
-    let dspark_drafts = match dspark_model {
-        Some(_) => {
-            if mtp_draft > 0 {
-                mtp_draft
-            } else {
-                8
-            }
-        }
-        None => 0,
-    };
-    // The n-gram lookup drafts when a budget is named. It is exclusive with
-    // the other axes (validated at parse time and by the runtime gate), so
-    // reaching here with ngram_draft > 0 means the other two are off.
+    let (dspark_drafts, mtp_overhead) =
+        super::runtime::draft_budget(mtp_draft, dspark_model.is_some(), ngram_draft)?;
     let ngram_drafts = ngram_draft;
-    // The speculative path writes the KV of the drafted tokens before it
-    // knows whether the target accepts them, so the cache needs room for
-    // one round of drafts on top of the committed tokens.
-    let mtp_overhead = if mtp_draft > 0 || dspark_drafts > 0 || ngram_drafts > 0 {
-        mtp_draft.max(dspark_drafts).max(ngram_drafts) + 1
-    } else {
-        0
-    };
     let context_limit = config.context_limit().min(max_context);
     let requested = prompt_rows
         .checked_add(max_tokens)
         .and_then(|rows| rows.checked_add(mtp_overhead))
         .ok_or("generation context length overflow")?;
-    if config.qwen4.is_some() && requested > context_limit {
+    if requested > context_limit
+        && (config.qwen4.is_some() || crate::models::unimerge::is_model(llm_source))
+    {
+        let model = if config.qwen4.is_some() {
+            "Qwen4"
+        } else {
+            "UniMerge"
+        };
         return Err(format!(
-            "Qwen4 needs {requested} tokens, exceeds context limit {context_limit}"
+            "{model} needs {requested} tokens, exceeds context limit {context_limit}"
         ));
     }
     let max_seq = requested.min(context_limit);

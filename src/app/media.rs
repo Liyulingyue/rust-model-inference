@@ -688,6 +688,33 @@ mod tests {
     }
 
     #[test]
+    fn unimerge_rejects_a_truncated_decoder_before_loading_layers() {
+        for (size, width, blocks, nextn, key) in [
+            ("2B", 2048, 21, 1, "block_count"),
+            ("4B", 2560, 33, 2, "nextn_predict_layers"),
+            ("2B", 2560, 25, 1, "embedding_length"),
+            ("9B", 4096, 33, 1, "output.weight"),
+            ("2B", 2048, 25, 1, "blk.24.nextn.eh_proj.weight"),
+        ] {
+            let name = format!("UniMerge-Qwen3.5-{size}-General-10in1");
+            let source = Stub::with(
+                vec![
+                    ("general.name", MetaValue::String(name)),
+                    ("general.architecture", MetaValue::String("qwen35".into())),
+                    ("qwen35.block_count", MetaValue::Uint32(blocks)),
+                    ("qwen35.embedding_length", MetaValue::Uint32(width)),
+                    ("qwen35.nextn_predict_layers", MetaValue::Uint32(nextn)),
+                ],
+                &[],
+            );
+            let error = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())
+                .err()
+                .expect("incomplete UniMerge decoder");
+            assert!(error.contains(key), "{key}: {error}");
+        }
+    }
+
+    #[test]
     fn unimerge_requires_the_matching_vision_checkpoint() {
         let text = |name: &str| {
             Stub::with(

@@ -39,6 +39,35 @@ pub fn is_model(source: &dyn TensorSource) -> bool {
 }
 
 pub(crate) fn load_trunk(source: &dyn TensorSource) -> Result<HybridTrunk<'_>, String> {
+    let width = width(source).ok_or("unknown UniMerge checkpoint")?;
+    let layers = if width == 2048 { 24 } else { 32 };
+    for (key, value) in [
+        ("qwen35.embedding_length", width),
+        ("qwen35.block_count", layers + 1),
+        ("qwen35.nextn_predict_layers", 1),
+    ] {
+        if source.metadata(key).and_then(MetaValue::to_u64) != Some(value) {
+            return Err(format!("UniMerge decoder requires {key} = {value}"));
+        }
+    }
+    // The shared loader permits a tied head and no MTP. These checkpoints fix both.
+    let require = |key: &str, dims: &[u64]| {
+        if source.tensor_info(key).is_none_or(|info| info.dims != dims) {
+            return Err(format!(
+                "UniMerge decoder requires {key} with shape {dims:?}"
+            ));
+        }
+        Ok(())
+    };
+    if width == 4096 {
+        require("output.weight", &[width, 248320])?;
+    } else if source.tensor_info("output.weight").is_some() {
+        return Err("UniMerge 2B and 4B tie output.weight to token_embd.weight".into());
+    }
+    let next = format!("blk.{layers}.nextn");
+    require(&format!("{next}.eh_proj.weight"), &[2 * width, width])?;
+    require(&format!("{next}.shared_head_norm.weight"), &[width])?;
+    require("token_embd.weight", &[width, 248320])?;
     let config = Qwen35Config::from_source(source)?;
     HybridTrunk::load_trunk_with(source, config, false, |source, name| {
         let mut weight = load_weight(source, name)?;

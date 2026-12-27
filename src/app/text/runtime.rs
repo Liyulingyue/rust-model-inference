@@ -1476,10 +1476,56 @@ fn strict_mtp_target(arch: &str, source: &dyn TensorSource, sidecar: bool) -> bo
     arch == "qwen4exp" || (!sidecar && crate::models::unimerge::is_model(source))
 }
 
+// Speculative verification writes a full round of drafts and the target token
+// into the KV cache before it knows which tokens will be accepted.
+pub(super) fn draft_budget(
+    mtp: usize,
+    sidecar: bool,
+    ngram: usize,
+) -> Result<(usize, usize), String> {
+    let dspark = match (sidecar, mtp) {
+        (false, _) => 0,
+        (true, 0) => 8,
+        (true, n) => n,
+    };
+    let overhead = match mtp.max(dspark).max(ngram) {
+        0 => 0,
+        n => n.checked_add(1).ok_or("draft length overflow")?,
+    };
+    Ok((dspark, overhead))
+}
+
 impl HybridTextRuntime {
-    fn requires_mtp(&self) -> bool {
-        self.mtp_draft > 0
-            && strict_mtp_target(&self.arch, self._source.as_ref(), self.dspark.is_some())
+    fn greedy_text_option(&self) -> Option<&'static str> {
+        if self.dspark.is_some() {
+            Some("--dspark-model")
+        } else if self.ngram_draft > 0 {
+            Some("--ngram-draft")
+        } else if self.mtp_draft > 0 && strict_mtp_target(&self.arch, self._source.as_ref(), false)
+        {
+            Some("--mtp-draft")
+        } else {
+            None
+        }
+    }
+
+    fn check_capacity(
+        &self,
+        prompt: usize,
+        generated: usize,
+        drafts: usize,
+    ) -> Result<usize, String> {
+        let capacity = prompt
+            .checked_add(generated)
+            .and_then(|length| length.checked_add(drafts))
+            .ok_or("context length overflow")?;
+        let limit = self.context_length();
+        if capacity > limit {
+            return Err(format!(
+                "request needs {capacity} tokens, exceeds context limit {limit}"
+            ));
+        }
+        Ok(capacity)
     }
 
     pub fn new(options: RuntimeOptions) -> Result<Self, String> {
@@ -1563,8 +1609,10 @@ impl TextRuntime for HybridTextRuntime {
     }
 
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
-        if self.requires_mtp() && temperature != 0.0 {
-            return Err("--mtp-draft needs greedy decoding (temperature 0)".into());
+        if temperature != 0.0 {
+            if let Some(option) = self.greedy_text_option() {
+                return Err(format!("{option} needs greedy decoding (temperature 0)"));
+            }
         }
         Ok(())
     }
@@ -1577,8 +1625,8 @@ impl TextRuntime for HybridTextRuntime {
     ) -> Result<(), String> {
         let mut prompt_len = token_ids.len();
         if !images.is_empty() {
-            if self.requires_mtp() {
-                return Err("--mtp-draft needs a text-only prompt".into());
+            if let Some(option) = self.greedy_text_option() {
+                return Err(format!("{option} needs a text-only prompt"));
             }
             if self.compute == crate::compute::ComputePolicy::Vulkan
                 && !vulkan_allows_images(&self.arch)
@@ -1641,15 +1689,8 @@ impl TextRuntime for HybridTextRuntime {
             }
             .ok_or("context length overflow")?;
         }
-        let capacity = prompt_len
-            .checked_add(max_new_tokens)
-            .ok_or("context length overflow")?;
-        if capacity > self.context_length() {
-            return Err(format!(
-                "request needs {capacity} tokens, exceeds context limit {}",
-                self.context_length()
-            ));
-        }
+        let (_, overhead) = draft_budget(self.mtp_draft, self.dspark.is_some(), self.ngram_draft)?;
+        self.check_capacity(prompt_len, max_new_tokens, overhead)?;
         Ok(())
     }
 
@@ -1710,70 +1751,10 @@ impl TextRuntime for HybridTextRuntime {
                 self.prepare_image_prefill(&request.token_ids, &request.images)?;
             (ids, Some(embeddings), positions)
         };
-        // The DSpark sidecar takes over drafting when one is attached: the
-        // per-round budget is the MTP count when both flags are set (the
-        // CLI's rule) and otherwise the DSpark block size default of 8,
-        // clamped by the sidecar's trained block size at draft time.
-        let dspark_drafts = if self.dspark.is_some() {
-            if self.mtp_draft > 0 {
-                self.mtp_draft
-            } else {
-                8
-            }
-        } else {
-            0
-        };
-        if dspark_drafts > 0 {
-            // The CLI's guards, as request-time errors: the sidecar embeds
-            // the prompt tokens itself through the target's embedding
-            // table, so an image prompt (whose rows are projected vision
-            // embeddings) cannot use it, and a sampled token would need a
-            // rejection scheme the sidecar path does not implement.
-            if !request.images.is_empty() {
-                return Err(
-                    "--dspark-model needs a text-only prompt: the vision path expands the \
-                     prompt into projected embedding rows"
-                        .into(),
-                );
-            }
-            if request.sampling.temperature > 0.0 {
-                return Err("--dspark-model needs greedy decoding (temperature 0)".into());
-            }
-        }
-        if self.ngram_draft > 0 {
-            // Same request-time guards as the DSpark path: the lookup works
-            // on token ids (an image prompt's rows are projected vision
-            // embeddings), and the verification is batched greedy.
-            if !request.images.is_empty() {
-                return Err(
-                    "--ngram-draft needs a text-only prompt: the vision path expands the \
-                     prompt into projected embedding rows"
-                        .into(),
-                );
-            }
-            if request.sampling.temperature > 0.0 {
-                return Err("--ngram-draft needs greedy decoding (temperature 0)".into());
-            }
-        }
-        // The speculative path writes the KV of the drafted tokens before it
-        // knows whether the target accepts them, so the cache needs room for
-        // one round of drafts on top of the committed tokens.
-        let mtp_overhead = if self.mtp_draft > 0 || dspark_drafts > 0 || self.ngram_draft > 0 {
-            self.mtp_draft.max(dspark_drafts).max(self.ngram_draft) + 1
-        } else {
-            0
-        };
-        let capacity = prefill_ids
-            .len()
-            .checked_add(request.max_new_tokens)
-            .and_then(|length| length.checked_add(mtp_overhead))
-            .ok_or("context length overflow")?;
-        if capacity > self.context_length() {
-            return Err(format!(
-                "request needs {capacity} tokens, exceeds context limit {}",
-                self.context_length()
-            ));
-        }
+        let (dspark_drafts, mtp_overhead) =
+            draft_budget(self.mtp_draft, self.dspark.is_some(), self.ngram_draft)?;
+        let capacity =
+            self.check_capacity(prefill_ids.len(), request.max_new_tokens, mtp_overhead)?;
         let mut next_text_position = prefill_positions
             .iter()
             .flat_map(|p| &p[..3])
@@ -2646,12 +2627,32 @@ mod tests {
             ]
             .into(),
         ));
-        runtime.validate_temperature(0.0).unwrap();
-        assert!(runtime.validate_temperature(0.7).is_err());
-        assert!(runtime
-            .preflight_prompt(&[0], &[Vec::new()], 1)
-            .unwrap_err()
-            .contains("text-only"));
+        for (mtp, ngram, sidecar, available) in [
+            (2, 0, false, 41),
+            (0, 2, false, 41),
+            (0, 0, true, 35),
+            (2, 0, true, 41),
+        ] {
+            runtime.mtp_draft = mtp;
+            runtime.ngram_draft = ngram;
+            runtime.dspark = sidecar.then(|| Arc::new(StubSource) as Arc<dyn TensorSource>);
+            runtime.validate_temperature(0.0).unwrap();
+            assert!(runtime.validate_temperature(0.7).is_err());
+            assert!(runtime
+                .preflight_prompt(&[0], &[Vec::new()], 1)
+                .unwrap_err()
+                .contains("text-only"));
+            runtime.preflight_prompt(&[0; 20], &[], available).unwrap();
+            assert!(runtime
+                .preflight_prompt(&[0; 20], &[], available + 1)
+                .unwrap_err()
+                .contains("65 tokens"));
+        }
+        runtime.dspark = None;
+        runtime.mtp_draft = usize::MAX;
+        assert!(runtime.preflight_prompt(&[0], &[], 1).is_err());
+        runtime.mtp_draft = 2;
+        runtime.max_context = 5;
 
         runtime.mmproj = Some(Arc::new(StubSource));
         let marker = runtime.tokenizer.special_token_id("video_pad").unwrap();
@@ -2932,7 +2933,8 @@ impl HybridTextRuntime {
             &request.token_ids,
             video,
         )?;
-        self.validate_request(&ids, &[], request.max_new_tokens)?;
+        // Scoring needs only prefill, even on a server configured with a draft head.
+        self.check_capacity(ids.len(), request.max_new_tokens, 0)?;
         Ok(ids)
     }
 

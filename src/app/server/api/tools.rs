@@ -105,11 +105,14 @@ fn validate_tools(tools: &[Tool], choice: &ToolChoice) -> Result<(), String> {
     crate::prompt::tool::validate_tools(tools, choice, tag_name)
 }
 
-fn validate_image_markers(
+fn validate_template_tokens(
     tokenizer: &BPETokenizer,
     ids: &[u32],
     count: usize,
 ) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err("Chat template rendered an empty prompt".into());
+    }
     if count > 0 {
         let marker = tokenizer
             .special_token_id("image_pad")
@@ -362,7 +365,7 @@ pub fn build_prompt(
                     parse_special: true,
                 },
             );
-            validate_image_markers(tokenizer, &ids, images.len())?;
+            validate_template_tokens(tokenizer, &ids, images.len())?;
             return Ok((ids, images));
         }
         return Ok((
@@ -553,7 +556,7 @@ pub fn build_prompt(
             )?
         };
         if let Some(ids) = ids {
-            validate_image_markers(tokenizer, &ids, attached_images.len())?;
+            validate_template_tokens(tokenizer, &ids, attached_images.len())?;
             return Ok((ids, attached_images));
         }
     }
@@ -1628,6 +1631,27 @@ mod tests {
         source.0.remove(key);
         options.chat_template_file = Some("custom.jinja".into());
         validate_unimerge_options(&options, &source).unwrap();
+
+        let empty = crate::prompt::jinja::JinjaChatTemplate::compile(
+            "{% if false %}ignored{% endif %}",
+            "conditional template",
+        )
+        .unwrap();
+        for available in [Vec::new(), tools()] {
+            assert!(build_prompt(
+                &source,
+                &tokenizer(),
+                "qwen35",
+                &user_message(),
+                &available,
+                &ToolChoice::Auto,
+                None,
+                &Default::default(),
+                Some(&empty),
+            )
+            .unwrap_err()
+            .contains("empty"));
+        }
     }
 
     #[test]
