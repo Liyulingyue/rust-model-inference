@@ -23,7 +23,10 @@ uint word(uint slot, uint i) {
 }
 
 vec4 bytes(uint code) {
-    return vec4(ivec4(code) << ivec4(24, 16, 8, 0) >> 24);
+    // Flip the sign bit to bias each byte by 128. At 2^23 the F32 spacing
+    // is one, so these mantissa bits convert exactly before we undo both biases.
+    return uintBitsToFloat(((uvec4(code ^ 0x80808080u) >> uvec4(0, 8, 16, 24)) & 255u)
+                           | 0x4b000000u) - (8388608. + 128.);
 }
 
 void main() {
@@ -52,6 +55,8 @@ void main() {
                     last = q;
                 }
             }
+            // Both lanes supply a partial dot, but only the owner contributes its scale.
+            if ((lane & 1u) != (b & 1u)) scales = vec4(0.);
             [[unroll]] for (uint t=0u; t<16u; t++) {
                 uint row = start+t;
                 if (row >= p.rows) break;
@@ -63,7 +68,7 @@ void main() {
                     dots += vec4(dot(w[i],y), dot(w[i+4u],y), dot(w[i+8u],y), dot(w[i+12u],y));
                 }
                 dots += subgroupShuffleXor(dots,1u);
-                if ((lane & 1u) == (b & 1u)) sum[t] += (d*scales)*dots;
+                sum[t] += (d*scales)*dots;
             }
         }
     }
