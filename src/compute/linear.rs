@@ -480,25 +480,39 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             );
             match attempt {
                 Ok(()) => {
-                    if !crate::ops::float::all_finite(output) {
-                        return Err(ComputeError::Device(
-                            "feed-forward produced non-finite output".into(),
-                        ));
+                    if crate::ops::float::all_finite(output) {
+                        return Ok(true);
                     }
-                    Ok(true)
+                    // The device's numbers are not usable. The host's path
+                    // runs instead, as it does for an ordinary projection.
+                    self.fallback(ComputeError::Device(
+                        "feed-forward produced non-finite output".into(),
+                    ))?;
+                    Ok(false)
                 }
                 Err(error) => {
-                    if self.policy == ComputePolicy::Vulkan {
-                        return Err(error.into());
-                    }
-                    log::info!("compute feed-forward: CPU fallback: {error}");
-                    if !matches!(error, crate::vulkan::VulkanError::UnsupportedShape(_)) {
-                        self.runtime = None;
-                    }
+                    self.fallback(error.into())?;
                     Ok(false)
                 }
             }
         }
+    }
+
+    /// Give up on the device for the rest of the executor's life.
+    ///
+    /// A request the device cannot serve is not a failure: the caller's own
+    /// path takes over. A device that answers with numbers that are not
+    /// usable is a different matter, so the device is dropped and the rest
+    /// of the run goes to the host.
+    fn fallback(&mut self, error: ComputeError) -> Result<(), ComputeError> {
+        if self.policy == ComputePolicy::Vulkan {
+            return Err(error);
+        }
+        log::info!("compute feed-forward: CPU fallback: {error}");
+        if !matches!(error, ComputeError::Unsupported(_)) {
+            self.runtime = None;
+        }
+        Ok(())
     }
 
     /// Run a group of projections into buffers the caller owns.
