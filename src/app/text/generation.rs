@@ -43,7 +43,7 @@ pub fn run_inference(
     max_tokens: usize,
     temperature: f32,
     n_threads_arg: usize,
-    thinking: bool,
+    thinking: impl Into<Option<bool>>,
     bench: bool,
     profile: bool,
     kv_format: KvFormat,
@@ -61,6 +61,10 @@ pub fn run_inference(
         .and_then(|v| v.to_string_val())
         .map(|s| s.to_string())
         .unwrap_or_default();
+
+    // Leave the toggle unset for templates that choose their own default.
+    let enable_thinking = thinking.into();
+    let thinking = enable_thinking.unwrap_or_else(|| crate::models::inkling2::is_arch(&arch));
 
     // Phi-3 / Phi-4 stores attention and FFN as fused QKV / fused
     // gate-up tensors. Wrap the source so the llama trunk sees the
@@ -398,7 +402,7 @@ pub fn run_inference(
             kv_format,
             repetition_penalty,
             chat_template,
-            thinking,
+            enable_thinking,
             jinja,
         )
     } else {
@@ -596,7 +600,7 @@ pub fn run_interactive(
                         max_tokens,
                         temperature,
                         n_threads_arg,
-                        thinking.unwrap_or_else(|| crate::models::inkling2::is_arch(&arch)),
+                        thinking,
                         false,
                         false,
                         KvFormat::F16,
