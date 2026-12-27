@@ -56,7 +56,7 @@ curl --fail-with-body -sSN "$url" -H 'Content-Type: application/json' \
   -d '{"input":"你好。","instruction":"轻声","seed":123,"stream":true}' -o hello.pcm
 ```
 
-`input` 必填。`model` 如提供应与 `/v1/models` 返回的名称一致。`seed`、`steps`、`cfg_scale` 和 `max_tokens` 可覆盖启动参数 `--seed`、`--steps`、`--cfg-scale` 和 `--max-tokens` 设置的采样默认值。每次 HTTP 请求单独提供风格指令、音色参考或续写参数。`--instruction`、`--reference`、`--ref-audio` 和 `--ref-text` 用于单次 CLI 合成。`reference_audio_base64` 传独立参考 WAV，`prompt_audio_base64` 和 `prompt_text` 成对传续写音频和转写。音频字段是完整 WAV 文件的标准 Base64，整个 JSON 请求体上限 64 MiB。
+`input` 必填。`model` 如提供应与 `/v1/models` 返回的名称一致。`seed`、`steps`、`cfg_scale` 和 `max_tokens` 可覆盖启动参数 `--seed`、`--steps`、`--cfg-scale` 和 `--max-tokens` 设置的采样默认值。服务启动时也可以带 `--instruction STYLE`，它成为每个请求的默认风格指令；请求里的 `instruction` 会替换它。每次 HTTP 请求单独提供风格指令、音色参考或续写参数。`--reference`、`--ref-audio` 和 `--ref-text` 只用于单次 CLI 合成（服务端的对应字段是 `reference_audio_base64` 与成对的 `prompt_audio_base64`/`prompt_text`）。`reference_audio_base64` 传独立参考 WAV，`prompt_audio_base64` 和 `prompt_text` 成对传续写音频和转写。音频字段是完整 WAV 文件的标准 Base64，整个 JSON 请求体上限 64 MiB。
 
 默认返回 `audio/wav`，也可用 `response_format: "pcm"` 获取裸 S16LE。`stream: true` 省略格式或指定 `pcm`，按音频块输出，无 WAV 头或 SSE 封装。响应头 `x-audio-sample-rate` 为 `48000`，`x-audio-channels` 为 `1`。非流式 WAV 和 PCM 还返回 `x-audio-seed`，值为生成该音频的种子，包含内部重试时递增过的种子。和官方实现一样，流式解码从空状态开始且不重试。非流式续写使用最多三块历史音频预热解码器，裁去历史部分。因此续写的两种输出开头可能不同。
 

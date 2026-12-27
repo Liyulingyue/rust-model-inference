@@ -39,9 +39,13 @@ pub(crate) fn validate_voxcpm2_options(options: &CliOptions) -> Result<Sampling,
                     | "--ref-audio"
                     | "--ref-text"
                     | "--reference"
-                    | "--instruction"
             );
-        if !(common || cli || options.serve && flag == "--serve") {
+        // The style instruction is the one content flag a server may carry:
+        // it becomes the default for every request, and a request may
+        // override it. The audio flags stay per request (the HTTP fields
+        // cover them).
+        let shared = flag.as_str() == "--instruction";
+        if !(common || cli || shared || options.serve && flag == "--serve") {
             return Err(format!("VoxCPM2 --tts does not support {flag}"));
         }
     }
@@ -205,4 +209,31 @@ fn run_voxcpm2_cli(options: &CliOptions, source: Arc<dyn TensorSource>) -> Resul
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_voxcpm2_options;
+
+    fn options(args: &[&str]) -> crate::app::cli::CliOptions {
+        let mut all = vec!["rmi", "--tts"];
+        all.extend_from_slice(args);
+        crate::app::cli::parse_cli_options(&all.into_iter().map(str::to_string).collect::<Vec<_>>())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_server_may_carry_an_instruction_but_not_the_audio_flags() {
+        let served = options(&["--serve", "--instruction", "轻声"]);
+        validate_voxcpm2_options(&served).unwrap();
+        assert_eq!(served.instruction.as_deref(), Some("轻声"));
+        for flag in [
+            vec!["--serve", "--reference", "ref.wav"],
+            vec!["--serve", "--ref-audio", "ref.wav", "--ref-text", "你好"],
+            vec!["--serve", "--prompt", "你好"],
+        ] {
+            let error = validate_voxcpm2_options(&options(&flag)).unwrap_err();
+            assert!(error.contains("does not support"), "{error}");
+        }
+    }
 }

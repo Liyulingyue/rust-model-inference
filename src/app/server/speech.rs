@@ -27,6 +27,9 @@ pub(super) struct UnderdogWoofBackend {
 pub(super) struct VoxCpm2Backend {
     model: Arc<voxcpm2::Model>,
     defaults: voxcpm2::Sampling,
+    /// The style instruction the server was started with. A request that
+    /// carries its own instruction replaces it.
+    instruction: Option<String>,
 }
 
 pub(super) fn build_voxcpm2(
@@ -46,6 +49,7 @@ pub(super) fn build_voxcpm2(
     Ok(VoxCpm2Backend {
         model: Arc::new(model),
         defaults,
+        instruction: options.instruction.clone(),
     })
 }
 
@@ -104,7 +108,11 @@ impl VoxCpm2Request {
         Ok(pcm)
     }
 
-    fn into_request(self, defaults: voxcpm2::Sampling) -> Result<voxcpm2::SpeechRequest, String> {
+    fn into_request(
+        self,
+        defaults: voxcpm2::Sampling,
+        instruction: Option<String>,
+    ) -> Result<voxcpm2::SpeechRequest, String> {
         let sampling = voxcpm2::Sampling {
             steps: self.steps.unwrap_or(defaults.steps),
             max_patches: self.max_tokens.unwrap_or(defaults.max_patches),
@@ -129,7 +137,8 @@ impl VoxCpm2Request {
         };
         Ok(voxcpm2::SpeechRequest {
             text: self.input,
-            instruction: self.instruction,
+            // A request's own instruction replaces the server's default.
+            instruction: self.instruction.or(instruction),
             reference: audio(self.reference_audio_base64)?,
             continuation: audio(self.prompt_audio_base64)?,
             transcript: self.prompt_text,
@@ -258,11 +267,12 @@ pub(super) async fn synthesize_voxcpm2(
     let streaming = request.stream;
     let model = Arc::clone(&backend.model);
     let defaults = backend.defaults;
+    let instruction = backend.instruction.clone();
     // Conditioning decode and tokenization only read model metadata. Reserve
     // the generation slot after the request is validated.
     let prepared = match tokio::task::spawn_blocking(move || {
         request
-            .into_request(defaults)
+            .into_request(defaults, instruction)
             .and_then(|r| model.prepare(r))
     })
     .await
@@ -452,6 +462,21 @@ mod tests {
     }
 
     #[test]
+    fn voxcpm2_request_uses_the_server_instruction_and_lets_a_request_replace_it() {
+        let parse = |value| serde_json::from_value::<VoxCpm2Request>(value).unwrap();
+        let defaults = voxcpm2::Sampling::default();
+        let request = parse(serde_json::json!({"input":"你好"}));
+        let speech = request.into_request(defaults, Some("轻声".into())).unwrap();
+        assert_eq!(speech.instruction.as_deref(), Some("轻声"));
+        let request = parse(serde_json::json!({"input":"你好", "instruction":"轻快"}));
+        let speech = request.into_request(defaults, Some("轻声".into())).unwrap();
+        assert_eq!(speech.instruction.as_deref(), Some("轻快"));
+        let request = parse(serde_json::json!({"input":"你好"}));
+        let speech = request.into_request(defaults, None).unwrap();
+        assert_eq!(speech.instruction, None);
+    }
+
+    #[test]
     fn voxcpm2_request_applies_overrides_and_requires_pcm_streams() {
         let parse = |value| serde_json::from_value::<VoxCpm2Request>(value).unwrap();
         let defaults = voxcpm2::Sampling {
@@ -463,14 +488,14 @@ mod tests {
             "input":"你好", "stream":true, "steps":7, "max_tokens":9, "cfg_scale":1.25,
         }));
         assert!(request.is_pcm().unwrap());
-        let speech = request.into_request(defaults).unwrap();
+        let speech = request.into_request(defaults, None).unwrap();
         assert_eq!(speech.sampling.seed, Some(17));
         assert_eq!(speech.sampling.steps, 7);
         assert_eq!(speech.sampling.cfg, 1.25);
         assert_eq!(speech.sampling.max_patches, 9);
         let request = parse(serde_json::json!({"input":"Hi", "seed":0}));
         assert!(!request.is_pcm().unwrap());
-        let speech = request.into_request(defaults).unwrap();
+        let speech = request.into_request(defaults, None).unwrap();
         assert_eq!(speech.sampling.seed, Some(0));
         assert_eq!(speech.sampling.steps, 5);
         for (format, expected) in [
@@ -487,7 +512,7 @@ mod tests {
             serde_json::json!({"input":"Hi", "reference_audio_base64":"not wav"}),
             serde_json::json!({"input":"Hi", "cfg_scale":0.0}),
         ] {
-            assert!(parse(bad).into_request(defaults).is_err());
+            assert!(parse(bad).into_request(defaults, None).is_err());
         }
         assert!(serde_json::from_value::<VoxCpm2Request>(serde_json::json!({
             "input":"Hi", "temperature":0.5

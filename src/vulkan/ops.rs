@@ -5994,6 +5994,15 @@ pub(crate) fn build_operator_pipelines(
     Ok(pipelines)
 }
 
+/// The small float matmul shader reads one F32 word per weight in its
+/// regular path and decodes two-byte weights as BF16 in its ordered path.
+/// Any other format would be read as garbage, so the dispatcher refuses it
+/// instead of handing the shader weights it cannot decode. F16 has its own
+/// tiled kernel.
+fn small_shader_decodes(format: GpuWeightFormat) -> bool {
+    matches!(format, GpuWeightFormat::F32)
+}
+
 impl<'a> Qwen3Ops<'a> {
     /// Access the Vulkan context.
     pub(crate) fn context(&self) -> &'a VulkanContext {
@@ -8449,6 +8458,9 @@ impl<'a> Qwen3Ops<'a> {
             && outputs[0].1.is_multiple_of(2)
             && n_in.is_multiple_of(64)
         {
+            // The only two-byte path of the small shader. The shader decodes
+            // these weights as BF16, so the format check above is what keeps
+            // F16 away from it.
             push[SMALL_BF16_FLAG_WORD] = 1;
             let dispatch = row_dispatch(outputs[0].1.div_ceil(16), 1, &self.context.limits)?;
             self.record_linear_dispatch(commands, FLOAT_MATMUL_SMALL, bindings, &push, dispatch);
@@ -8471,6 +8483,15 @@ impl<'a> Qwen3Ops<'a> {
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
             } else if small {
+                // The regular path of the small shader reads one F32 word
+                // per weight; its ordered path is the only place where
+                // two-byte weights are decoded, and that path is BF16.
+                if !small_shader_decodes(format) {
+                    return Err(VulkanError::UnsupportedShape(
+                        "the small float matmul shader decodes F32 words and BF16 weights only"
+                            .into(),
+                    ));
+                }
                 pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
@@ -12887,6 +12908,19 @@ pub(crate) fn matmul_dispatch_for_test(
         ..Default::default()
     };
     matmul_dispatch(output_rows, token_rows, grouped_weights, &limits)
+}
+
+#[cfg(test)]
+#[test]
+fn the_small_shader_only_accepts_the_formats_it_can_decode() {
+    // The regular path of the shader reads one F32 word per weight.
+    assert!(small_shader_decodes(GpuWeightFormat::F32));
+    // Its ordered path is the only place that decodes two-byte weights and
+    // that path is BF16, so neither two-byte format may reach the regular
+    // path.
+    assert!(!small_shader_decodes(GpuWeightFormat::BF16));
+    assert!(!small_shader_decodes(GpuWeightFormat::F16));
+    assert!(!small_shader_decodes(GpuWeightFormat::Q8_0));
 }
 
 fn validate_attention_shape(

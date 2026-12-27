@@ -1,9 +1,21 @@
 /// Accumulate in input order. Each lane represents a different token, so
 /// splitting work across output rows never changes a dot's reduction tree.
-/// The ordered mode uses FMA on SIMD-capable hosts. If the batched kernel
+/// The ordered mode reduces with fused multiply-add. If the batched kernel
 /// is unavailable (including scalar mode), dispatch keeps the native dot's
 /// reduction and can round differently.
 /// Packing twelve token rows lets six neighboring outputs reuse each load.
+///
+/// **Contract boundary.** When this path runs it accumulates with `mul_add`,
+/// so every product is rounded once, and the result does not depend on
+/// whether the host has an FMA instruction: `mul_add` has single-rounding
+/// semantics everywhere. The path is only taken on hosts that can tile
+/// batches (`supports_token_tiled_batching`); elsewhere dispatch keeps the
+/// native dot. The per-token path is that native dot: it uses FMA where the
+/// target has it and a separate multiply and add where it does not, so on a
+/// host without FMA the two paths differ in the last bits. A model that asks
+/// for the ordered reduction therefore gets one reduction order across hosts
+/// for its batched projections, and the single-token decode keeps the native
+/// dot.
 ///
 /// The weight bytes are decoded by the caller, so the BF16 and F16 kernels
 /// share one implementation: both keep the activation in F32 and only the
