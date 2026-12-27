@@ -1,11 +1,26 @@
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
 from tools.oracle.wall_brain.compare import delta, emitted, scores
+from tools.oracle.wall_brain.fixtures import DEFAULT_KINDS
+from tools.oracle.wall_brain.run import chat
 
 
 class Comparison(unittest.TestCase):
+    def test_video_segmentation_is_a_separate_longer_sample(self):
+        clip = Mock()
+        clip.read_bytes.return_value = b"clip"
+        self.assertEqual(DEFAULT_KINDS, ["text", "image", "pair", "video"])
+        brief = chat("video", [clip])
+        segment = chat("segment", [clip])
+        self.assertEqual((brief["max_tokens"], segment["max_tokens"]), (4, 64))
+        video, prompt = segment["messages"][0]["content"]
+        self.assertEqual(video, brief["messages"][0]["content"][0])
+        self.assertEqual(video["type"], "video_url")
+        self.assertIn("start_s, end_s", prompt["text"])
+
     def test_compare_through_first_mismatch_including_eos(self):
         expected = np.array([[1, 0], [1, 2], [1, 0]])
         actual = np.array([[1, 0], [2, 1], [0, 100]])

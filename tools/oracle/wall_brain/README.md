@@ -4,7 +4,7 @@
 
 ## 参考实现
 
-使用原始的 `AutoProcessor` 和 `Qwen3_5ForConditionalGeneration`。固定 Python 3.12、Transformers 5.6.2、tokenizers 0.22.2、torch 2.9.1、torchvision 0.24.1、NumPy 2.5.3、Pillow 13.0.0、PyAV 16.0.1，测试机使用带 libx264rgb 的 FFmpeg 9.1。生成固定 8 个 CPU 线程、batch 1、seed 0、greedy、关闭 thinking、最多生成 4 个 token。
+使用原始的 `AutoProcessor` 和 `Qwen3_5ForConditionalGeneration`。固定 Python 3.12、Transformers 5.6.2、tokenizers 0.22.2、torch 2.9.1、torchvision 0.24.1、NumPy 2.5.3、Pillow 13.0.0、PyAV 16.0.1，测试机使用带 libx264rgb 的 FFmpeg 9.1。生成固定 8 个 CPU 线程、batch 1、seed 0、greedy、关闭 thinking。默认四个样例各生成至多 4 个 token，另有 64 个 token 上限的分段样例。
 
 ```sh
 export W=target/wall-oracle
@@ -53,6 +53,25 @@ python -m pytest -q tools/converter/wall_brain tools/oracle/wall_brain
 样例及完整请求分别见 [fixtures.py](fixtures.py) 和 [run.py](run.py)。补充的正反顺序任务使用 `--kinds placed removed`，参考和 Rust 都传相同参数，Rust 另传 `--modes chat`。仅测文本时可省略视觉 GGUF，给 Rust 传 `--kinds text`。
 
 比较器分别报告 Rust 对同权重参考的 `implementation`、同权重参考对原始 BF16 的 `conversion`、Rust 对原始 BF16 的 `quality` 和设备对 CPU 的 `cpu`。遇到首个贪心分歧，比较包括分歧步在内的共同输入前缀，记录从零开始的步号、两个候选 ID 和参考分差。详细结果见[验证记录](validation.md)、[覆盖矩阵](coverage.csv)和[性能记录](performance.json)。
+
+## 视频分段
+
+选用 `--kinds segment`，用同一段移动方块视频和模型卡的分段提示词验证连续解码。参考和 Rust 都把输出预算设为 64。下面的命令用 Q8_0 语言权重配 F16 视觉塔。比较器在误差超限时先写报告，再以非零状态退出。此例三种后端均有超限步，详见[分段实测](validation.md#视频分段)。
+
+```sh
+S="$W/segment"
+python -m tools.oracle.wall_brain.reference "$M" "$S/source" --kinds segment --dtype bfloat16
+python -m tools.oracle.wall_brain.reference "$M" "$S/restored" --kinds segment \
+    --gguf "$LLM" "$VISION" --activation-qdq --stream-weights
+for backend in cpu auto vulkan; do
+    python -m tools.oracle.wall_brain.run "$LLM" "$S/$backend" --mmproj "$VISION" \
+        --compute "$backend" --kv f32 --prefill-batch-size 256 --kinds segment --modes chat native
+done
+for backend in cpu auto vulkan; do
+    python -m tools.oracle.wall_brain.compare "$S/$backend" "$S/restored" "$S/source" \
+        --compute "$backend" --cpu "$S/cpu" > "$S/$backend.json"
+done
+```
 
 ## 模板默认值与长输入
 

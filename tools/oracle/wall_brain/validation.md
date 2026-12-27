@@ -33,7 +33,7 @@
 
 ## 对齐与设备证据
 
-测试环境为 2026-12-26 至 27 日的 Apple M3 Max（16 核、64 GiB），macOS 27.3 arm64，Rust 1.99.1，Python 3.12.13。使用 `release-fast` 和 `vulkan,parity-trace`。Vulkan 报告支持 int8 点积和 F64 着色器，不支持 F16 着色器。存储为 F16 或 BF16 不代表执行原生半精度着色器。视觉预处理、分词与采样在主机上执行。视觉塔的设备提交取决于投影文件和设备选项。解码器使用已有混合后端，Q8_0 的设备日志包含 `packed int8 dot product`。
+测试环境为 2026-12-26 至 28 日的 Apple M3 Max（16 核、64 GiB），macOS 27.3 arm64，Rust 1.99.1，Python 3.12.13。使用 `release-fast` 和 `vulkan,parity-trace`。Vulkan 报告支持 int8 点积和 F64 着色器，不支持 F16 着色器。存储为 F16 或 BF16 不代表执行原生半精度着色器。视觉预处理、分词与采样在主机上执行。视觉塔的设备提交取决于投影文件和设备选项。解码器使用已有混合后端，Q8_0 的设备日志包含 `packed int8 dot product`。
 
 [输入记录](inputs.json)包含每个样例的完整 token ID、视频及图像网格和位置摘要。摘要按原始位置顺序，将每个三元组的 T、H、W 分量分别编码为小端 u32 后计算 SHA-256。四个基础样例共 684 个输入 token。CLI、普通 HTTP、SSE 和原生视频接口逐项核对原始值。
 
@@ -80,6 +80,24 @@
 额外按模型卡的初始状态和当前状态提问。两幅 209×142 图都缩放至 224×128。按照“框外、框内”的顺序，原始 BF16、同权重参考和 Rust 都回答 `yes`，倒序则都回答 `no`。CPU 和 Vulkan 分别验证 CLI、HTTP、SSE 共 6 项，严格设备解码各提交 85 次。4 步最大相对 L2 对同权重参考分别为 0.014458、0.016251，跨设备为 0.014436。同权重参考对原始 BF16 为 0.046932，Rust 两条路径对原始 BF16 分别为 0.042678、0.039947。量化导致的偏移超过同权重实现的误差上限，单独记录，不作为同权重验收值。合成图仅覆盖顺序、缩放与简单空间关系。
 
 设置 `VK_DRIVER_FILES` 与 `VK_ICD_FILENAMES` 指向不存在的驱动文件，CLI 和服务端的严格 Vulkan 启动均以退出码 2 拒绝。Auto 的无投影文本请求使用 F16 KV，CLI、HTTP、SSE 均回退 CPU，零提交，4 步 token 相同，最大相对 L2 为 0.019534。
+
+### 视频分段
+
+推荐的 Q8_0 + F16 在默认四项测试中通过验收，但在[长回答测试](README.md#视频分段)中有超限步。这个附加样例不计入矩阵。使用同一段 8 帧视频和模型卡的分段提示词，关闭 thinking，预算 64 个 token，预填充块 256，F32 KV。每个后端各执行 5 次请求，覆盖 CLI、聊天和原生视频接口，两种 HTTP 接口均测普通和流式响应。
+
+208 个输入 token、三轴位置与取帧索引均一致。原始 BF16、还原参考及 Rust 三后端生成的 42 步首选 token 完全一致，含结束符。Auto 和严格 Vulkan 每次实际执行 249 行，分别为 727 或 714 次、714 次解码器提交。下表的步号从 0 起，超过 0.03 的步骤仍判超限。
+
+| 比较 | 最大相对 L2 | 最大绝对误差 | 最小余弦 | 相对 L2 超限步 |
+|---|---:|---:|---:|---|
+| CPU 对同权重 | 0.050695 | 0.534256 | 0.998779 | 2、3、4、20、21 |
+| Auto 和严格 Vulkan 对同权重 | 0.048459 | 0.515564 | 0.998892 | 2、4、12、20、21 |
+| Auto 和严格 Vulkan 对 CPU | 0.038688 | 0.500806 | 0.999273 | 3、4、20、21 |
+
+还原参考对原始 BF16 的最大相对 L2 为 0.082335。Rust CPU 对原始 BF16 为 0.073600，Auto 和严格 Vulkan 均为 0.090562。
+
+用同一对 GGUF 在 Transformers 内复测前 22 步。仅在预填充时对 `model.get_input_embeddings()` 注册前向钩子，把返回值 `x` 替换成 `torch.nextafter(x, torch.full_like(x, torch.inf))`。增量解码不做扰动。嵌入的相对 L2 为 8.76 × 10⁻⁸。开启激活量化后，对照有无扰动的两次运行，最大相对 L2 为 0.038886，超限步也是 2、3、4、20、21。关闭激活量化后，最大值为 0.000003524。四次运行的首选 token 都相同。该对照说明这里的输出对激活量化敏感，不能排除其他实现差异。
+
+视频只包含一个向右移动的红色方块。原始 BF16 的回答提到了画面中没有的机械臂，数组结尾还多了一组 `}]`。用 Python `json.loads` 解析生成文本会报 `Extra data`。各接口返回的生成文本都保留了这一结果。HTTP 响应封套本身可解析，不能据此判定生成内容符合任务要求。
 
 ### Q8_0 语言权重配 Q8_0 视觉塔
 
@@ -155,7 +173,7 @@ Q6_K 的第一轮批量验证中，macOS 在两次映射读取时都报告了卷
 * `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`
 * `ops::rope::tests::mrope_matches_ggml_sincos_bits`
 
-开启 `vulkan,parity-trace` 后，`cargo test --locked --features vulkan,parity-trace --lib wall_brain` 的 15 项通过。Python 使用 `python -m pytest -q --import-mode=importlib tools/{converter,oracle}/{wall_brain,thx02}`，67 项及 805 个子测试通过。Cargo 的 9 个二进制目标名称及路径与基线相同。
+开启 `vulkan,parity-trace` 后，`cargo test --locked --features vulkan,parity-trace --lib wall_brain` 的 15 项通过。Python 使用 `python -m pytest -q --import-mode=importlib tools/{converter,oracle}/{wall_brain,thx02}`，68 项及 805 个子测试通过。Cargo 的 9 个二进制目标名称及路径与基线相同。
 
 在独立构建目录对比上游 `16264996` 和合入该提交后的分支 `8c5b8316`。双方在同一位置新增 CLI 测试，解冲突后保留两组用例。对 37 个文件逐个核对，合并前后的 PR 增删内容相同。两边都设 `CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0`，执行 `cargo test --offline --locked --lib -- --test-threads 6`。目标分支 2,521 通过，合并结果 2,536 通过。逐项比较测试名、重名次数和结果，原有 2,726 项保持一致，包括上述 3 个失败和 202 个忽略。新增 15 项均通过。
 
@@ -165,4 +183,4 @@ Q6_K 的第一轮批量验证中，macOS 在两次映射读取时都报告了卷
 
 再以更新后的上游 `b8f0d40f` 和它与 `8c5b8316` 的试合并树 `a908ab21` 做同样的隔离对照。默认配置分别通过 2,551、2,566 项，均为 3 失败、205 忽略。启用 `vulkan,parity-trace` 分别通过 2,769、2,784 项，均为 11 失败、500 忽略。去除两个子进程重复输出的测试后，原有 2,759 项和 3,280 项的测试名、出现次数和结果逐项相同，两种配置各新增 15 项通过。
 
-另用独立的 Python 3.12 环境运行 `scripts/ci-python-suite.sh`，使用 CI 的 NumPy 2.3.4、ONNX 1.23.2 和 Transformers 5.2.0，沿用本机 torch 2.9.1。pytest 555 通过、56 跳过、1,037 个子测试通过，转换工具另有 3 条浮点转换告警。unittest 执行 28 组共 133 项，其中 3 项跳过。该环境只用于回归，真实模型参考使用 Transformers 5.6.2。
+另用独立的 Python 3.12 环境运行 `scripts/ci-python-suite.sh`，使用 CI 的 NumPy 2.3.4、ONNX 1.23.2 和 Transformers 5.2.0，使用 torch 2.9.1。pytest 556 通过、56 跳过、1,037 个子测试通过，转换工具另有 3 条浮点转换告警。unittest 执行 28 组共 133 项，其中 3 项跳过。该环境只用于回归，真实模型参考使用 Transformers 5.6.2。

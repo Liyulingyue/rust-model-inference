@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .fixtures import DEFAULT_KINDS, PROMPTS, fixtures
+from .fixtures import DEFAULT_KINDS, PROMPTS, VIDEO_KINDS, fixtures, token_limit
 
 TRACES = (
     "prompt_ids",
@@ -46,7 +46,7 @@ def chat(kind, paths):
     for path in paths:
         key, mime = (
             ("video_url", "video/mp4")
-            if kind == "video"
+            if kind in VIDEO_KINDS
             else ("image_url", "image/png")
         )
         content.append(
@@ -56,7 +56,7 @@ def chat(kind, paths):
     return {
         "messages": [{"role": "user", "content": content}],
         "temperature": 0,
-        "max_tokens": 4,
+        "max_tokens": token_limit(kind),
         "chat_template_kwargs": {"enable_thinking": False},
     }
 
@@ -155,8 +155,8 @@ def main():
         for kind in args.kinds
         if (
             mode == "chat"
-            or (mode == "native" and kind == "video")
-            or (mode in ("jev", "grouped") and len(files[kind]) <= 1)
+            or (mode == "native" and kind in VIDEO_KINDS)
+            or (mode in ("jev", "grouped") and kind in ("text", "image", "video"))
         )
     ]
     if not groups:
@@ -204,9 +204,11 @@ def main():
             "0",
         ]
         for path in paths:
-            cmd.extend(["--video" if kind == "video" else "--image", path])
+            cmd.extend(["--video" if kind in VIDEO_KINDS else "--image", path])
         if mode == "chat":
-            cmd.extend(["--prompt", PROMPTS[kind], "--max-tokens", "4"])
+            cmd.extend(
+                ["--prompt", PROMPTS[kind], "--max-tokens", str(token_limit(kind))]
+            )
         else:
             cmd.extend(
                 [
@@ -283,7 +285,7 @@ def main():
                         {
                             "video": encoded(paths[0]),
                             "prompt": PROMPTS[kind],
-                            "max_tokens": 4,
+                            "max_tokens": token_limit(kind),
                             "temperature": 0,
                         },
                     )

@@ -18,13 +18,13 @@ from transformers import (
     initialization,
 )
 
-from .fixtures import DEFAULT_KINDS, PROMPTS, fixtures
+from .fixtures import DEFAULT_KINDS, PROMPTS, VIDEO_KINDS, fixtures, token_limit
 
 
 def inputs(processor, kind, paths):
     content = []
     for path in paths:
-        key = "video" if kind == "video" else "image"
+        key = "video" if kind in VIDEO_KINDS else "image"
         content.append({"type": key, key: str(path)})
     content.append({"type": "text", "text": PROMPTS[kind]})
     return processor.apply_chat_template(
@@ -211,7 +211,7 @@ def main():
             **batch,
             do_sample=False,
             use_cache=True,
-            max_new_tokens=4,
+            max_new_tokens=token_limit(kind),
             return_dict_in_generate=True,
             output_logits=True,
         )

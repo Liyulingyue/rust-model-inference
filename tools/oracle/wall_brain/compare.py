@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .fixtures import VIDEO_KINDS
+
 MAX_RL2 = 0.03
 
 
@@ -132,9 +134,9 @@ def compare(root, same, original, compute, cpu=None):
             raise ValueError(f"{key}: Vulkan decoder did not submit")
         if bool(row["decoder_submits"]) != bool(row["vulkan_rows"]):
             raise ValueError(f"{key}: submissions disagree with committed Vulkan rows")
-        if kind == "video" and values(records, "video.frame_indices", "token_ids") != [
-            [0, 2, 5, 7]
-        ]:
+        if kind in VIDEO_KINDS and values(
+            records, "video.frame_indices", "token_ids"
+        ) != [[0, 2, 5, 7]]:
             raise ValueError(f"{key}: wrong sampled frames")
         if not chat:
             current = scores(data if api == "cli" else data["results"][0])

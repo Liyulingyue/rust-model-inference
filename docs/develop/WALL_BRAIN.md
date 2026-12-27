@@ -55,6 +55,8 @@ print(response.json()["choices"][0]["message"]["content"])
 
 视频数据 URL 受服务请求体上限和 32,000,000 字节解码前文件上限约束。HTTP(S) 视频只在显式启用 `--allow-remote-images` 时接受，拒绝内网地址和重定向。原生 `/v1/video/chat` 的 `video` 字段直接传裸 Base64。候选打分使用 `--jev` 或 `/v1/jev/score`、`/v1/jev/image`、`/v1/jev/video`，分组分别使用 `grouped`、`image_grouped`、`video_grouped`。
 
+分段和定位都是自由文本生成。即使在提示词里指定 JSON，仍需校验结构和实际内容。以[分段测试](../../tools/oracle/wall_brain/validation.md#视频分段)为例，原始模型和 Rust 都生成了多余的闭合符号，还描述了画面中不存在的机械臂。较长回答中也有部分步骤的 logits 误差超出阈值。
+
 ## 与通用 Qwen3.5 的关系
 
 语言 GGUF 使用 `qwen35`，视觉侧使用 `clip` 和 `qwen3vl_merger`。两者必须带有相同的 `wall_brain.source_revision`。这个标记显式选择专用加载校验、交错 M-RoPE、模板、媒体处理与候选打分。普通 Qwen3.5 保留原入口。32 层中每四层有一层全注意力，Gated DeltaNet 的 16 个 K 头与 32 个 V 头由转换器调整顺序。保留独立的 `output.weight`。发布权重不含 MTP 层。

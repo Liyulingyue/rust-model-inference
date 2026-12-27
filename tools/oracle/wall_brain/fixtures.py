@@ -12,11 +12,21 @@ PROMPTS = {
     "video": "Which direction does the red square move? Answer with only left or right.",
 }
 DEFAULT_KINDS = list(PROMPTS)
+VIDEO_KINDS = ("video", "segment")
+PROMPTS["segment"] = (
+    "Divide the video into consecutive subtasks. For each one, "
+    "return start_s, end_s, and a brief action description. "
+    "Use seconds and return a JSON array."
+)
 for kind in ("placed", "removed"):
     PROMPTS[kind] = (
         "Goal: put the red block inside the blue box. The images show the initial and current states. "
         "Is the block inside the box now? Answer only yes or no."
     )
+
+
+def token_limit(kind):
+    return 64 if kind == "segment" else 4
 
 
 def fixtures(directory: Path):
@@ -71,7 +81,7 @@ def fixtures(directory: Path):
         "text": [],
         "image": [red],
         "pair": [red, blue],
-        "video": [clip],
+        **{kind: [clip] for kind in VIDEO_KINDS},
         "placed": views,
         "removed": views[::-1],
     }
