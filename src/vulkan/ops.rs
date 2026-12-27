@@ -107,6 +107,11 @@ const Q4_1_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_1_matmul.
 const Q4_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_matmul.spv");
 const Q4_K_WEIGHT_ONLY_TILED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_weight_only_tiled.spv");
+/// The Wan's GELU, with the platform's own tangent.
+///
+/// The host's GELU calls the platform's `tanhf`; the kernel is the same
+/// arithmetic in the same order, so the two agree bit for bit.
+const WAN_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_gelu_exact.spv");
 const Q4_K_TILE_TOKENS: usize = 16;
 const Q4_K_TILE_COLS: usize = 64;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
@@ -487,6 +492,8 @@ const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
 /// It is appended to `OPERATOR_SHADERS`, so its index follows every
 /// shared pipeline and the ordered trace names it by that index.
 const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
+/// The Wan's exact GELU, appended after the tiled Q4_K kernel.
+const WAN_GELU_EXACT: usize = Q4_K_WEIGHT_ONLY_TILED + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -871,6 +878,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q5_k_pairs",
     "q6_k_pairs",
     "q4_k_weight_only_tiled",
+    "wan_gelu_exact",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1109,6 +1117,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
     Q4_K_WEIGHT_ONLY_TILED_SHADER,
+    WAN_GELU_EXACT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -11777,6 +11786,42 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// The Wan's GELU, in place, over `count` values.
+    ///
+    /// The kernel is the host's GELU with the platform's tangent, so the
+    /// values it writes are the values the host would write, bit for bit.
+    pub(crate) fn record_gelu_exact(
+        &self,
+        commands: &TokenCommands<'_>,
+        region: ArenaRegion,
+        count: usize,
+    ) -> Result<(), VulkanError> {
+        let push = [
+            self.f32_word(region, count, "GELU input")?,
+            self.f32_word(region, count, "GELU output")?,
+            as_u32(count, "GELU length")?,
+        ];
+        let [x, y, z] = row_dispatch(count.div_ceil(64), 1, &self.context.limits)?;
+        unsafe {
+            commands.bind(
+                self.pipelines[WAN_GELU_EXACT],
+                self.context.pipeline_layout,
+                &[self.arena_bindings.descriptor_set],
+                bytemuck::cast_slice(&push),
+            );
+            commands.dispatch(x, y, z);
+            commands.barrier();
+        }
+        if dispatch_log_enabled() {
+            dispatch_log_push(
+                WAN_GELU_EXACT,
+                self.arena_bindings.descriptor_set_handle(),
+                [x, y, z],
+            );
+        }
+        Ok(())
+    }
+
     /// `target[channel] = target[channel] * scale[channel] + shift[channel]`,
     /// in place, over `rows` rows of `count` values each.
     ///
@@ -17175,6 +17220,7 @@ mod tests {
                 "q4_k_weight_only_tiled",
                 Q4_K_WEIGHT_ONLY_TILED_SHADER,
             ),
+            (WAN_GELU_EXACT, "wan_gelu_exact", WAN_GELU_EXACT_SHADER),
         ];
 
         for (index, name, shader) in operators {

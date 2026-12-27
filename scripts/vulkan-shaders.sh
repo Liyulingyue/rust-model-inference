@@ -169,6 +169,7 @@ shader_names=(
     tessera_clip
     tessera_sample
     tessera_commit
+    wan_gelu_exact
 )
 manifest="$root_dir/shaders/manifest.sha256"
 

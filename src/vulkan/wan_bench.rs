@@ -168,6 +168,128 @@ fn wan_projection_row_chunks() {
 
 /// The Wan's projections: the query/key/value one and the two feed-forward
 /// ones, at the row counts the model runs them with.
+/// The device's GELU against the host's, in time as well as in bits.
+///
+/// The feed-forward layer's activation is the one value of the step that
+/// the host spends the most time on, so the device has to be faster than
+/// the host for the intermediate to stay on the device.
+#[test]
+#[ignore = "requires a Vulkan device"]
+#[cfg(target_arch = "aarch64")]
+fn wan_gelu_exact_speed() {
+    use crate::vulkan::ops::{ArenaRegion, Qwen3Ops, TokenCommands};
+    let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
+    let count = 1 << 26;
+    let ops = Qwen3Ops::new_device_local_with_size(context, count * 4 + (1 << 20), 1).unwrap();
+    let region = ArenaRegion {
+        offset: 0,
+        size: count * 4,
+    };
+    let mut values: Vec<f32> = Vec::with_capacity(count);
+    let mut state = 0x1234_5678u32;
+    while values.len() < count {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        values.push(((state >> 8) as f32 / 16_777_216.0) * 40.0 - 20.0);
+    }
+    ops.write_f32(region, &values).unwrap();
+    // The device.
+    let commands = TokenCommands::begin(context).unwrap();
+    let started = std::time::Instant::now();
+    ops.record_gelu_exact(&commands, region, count).unwrap();
+    commands.submit_and_wait().unwrap();
+    let device = started.elapsed().as_secs_f64();
+    // The host, over the pool's threads.
+    let pool = crate::core::thread_pool::ComputePool::new(8);
+    let mut host_values = values.clone();
+    let started = std::time::Instant::now();
+    crate::ops::gelu_inplace(&mut host_values);
+    let host = started.elapsed().as_secs_f64();
+    println!(
+        "GELU {count} values: device {device:.3} s ({:.2} G/s), host {host:.3} s ({:.2} G/s)",
+        count as f64 / device / 1e9,
+        count as f64 / host / 1e9,
+    );
+    let _ = pool;
+}
+
+/// The device's GELU against the host's, bit for bit.
+///
+/// The device's kernel is the host's arithmetic with the platform's
+/// tangent, so the two have to agree on every value: the Wan's video is
+/// the file the host's numbers make.
+#[test]
+#[ignore = "requires a Vulkan device"]
+#[cfg(target_arch = "aarch64")]
+fn wan_gelu_exact_matches_the_host_bit_for_bit() {
+    use crate::vulkan::ops::{ArenaRegion, Qwen3Ops, TokenCommands};
+    let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
+    // The values the feed-forward produces, and the edges of the ranges
+    // the platform's tangent splits at.
+    let mut values: Vec<f32> = Vec::with_capacity(1 << 20);
+    let mut state = 0x1234_5678u32;
+    while values.len() < (1 << 20) - 64 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        values.push(((state >> 8) as f32 / 16_777_216.0) * 40.0 - 20.0);
+    }
+    for edge in [
+        0.0f32,
+        -0.0,
+        1e-45,
+        -1e-45,
+        1e-30,
+        -1e-30,
+        0.5,
+        -0.5,
+        1.0,
+        -1.0,
+        7.9,
+        -7.9,
+        8.0,
+        -8.0,
+        19.7,
+        -19.7,
+        22.0,
+        -22.0,
+        22.5,
+        -22.5,
+        1e30,
+        -1e30,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
+        values.push(edge);
+        values.push(-edge);
+    }
+    let count = values.len();
+    let ops = Qwen3Ops::new_device_local_with_size(context, count * 4 + (1 << 20), 1).unwrap();
+    let region = ArenaRegion {
+        offset: 0,
+        size: count * 4,
+    };
+    ops.write_f32(region, &values).unwrap();
+    let commands = TokenCommands::begin(context).unwrap();
+    ops.record_gelu_exact(&commands, region, count).unwrap();
+    commands.submit_and_wait().unwrap();
+    let got = ops.read_f32(region, count).unwrap();
+    let mut expected = values.clone();
+    crate::ops::gelu_inplace(&mut expected);
+    let mut mismatches = 0usize;
+    for (index, (got, expected)) in got.iter().zip(expected.iter()).enumerate() {
+        if got.to_bits() != expected.to_bits() {
+            mismatches += 1;
+            if mismatches < 10 {
+                eprintln!(
+                    "GELU mismatch at {index}: got {got:e} ({:08x}), expected {expected:e} ({:08x})",
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "the device's GELU differs from the host's");
+}
+
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn wan_projection_shapes() {
