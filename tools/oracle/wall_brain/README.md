@@ -4,7 +4,7 @@
 
 ## 参考实现
 
-使用原始的 `AutoProcessor` 和 `Qwen3_5ForConditionalGeneration`。固定 Python 3.12、Transformers 5.6.2、tokenizers 0.22.2、torch 2.9.1、torchvision 0.24.1、NumPy 2.5.3、Pillow 13.0.0、PyAV 16.0.1，测试机使用带 libx264rgb 的 FFmpeg 9.1。生成固定 8 个 CPU 线程、batch 1、seed 0、greedy、关闭 thinking。默认四个样例各生成至多 4 个 token，另有 64 个 token 上限的分段样例。
+使用原始的 `AutoProcessor` 和 `Qwen3_5ForConditionalGeneration`。固定 Python 3.12、Transformers 5.6.2、tokenizers 0.22.2、torch 2.9.1、torchvision 0.24.1、NumPy 2.5.3、Pillow 13.0.0、PyAV 16.0.1，测试机使用带 libx264rgb 的 FFmpeg 9.1。参考环境未安装 torchcodec，Transformers 使用 torchvision 解码视频。线性注意力使用 PyTorch 实现。生成固定 8 个 CPU 线程、batch 1、seed 0、greedy、关闭 thinking。默认四个样例各生成至多 4 个 token，另有 64 个 token 上限的分段样例。
 
 ```sh
 export W=target/wall-oracle
@@ -56,7 +56,7 @@ python -m pytest -q tools/converter/wall_brain tools/oracle/wall_brain
 
 ## 视频分段
 
-选用 `--kinds segment`，用同一段移动方块视频和模型卡的分段提示词验证连续解码。参考和 Rust 都把输出预算设为 64。给每组权重分配独立的输出目录，并指定对应的 `LLM` 与 `VISION`。比较器在误差超限时先写报告，再以非零状态退出。Q8_0 配 F16 的三种后端均有超限步。BF16 配 BF16 通过数值验收。详见[分段实测](validation.md#视频分段)。
+选用 `--kinds segment`，用同一段移动方块视频和模型卡的分段提示词验证连续解码。参考和 Rust 都把输出预算设为 64。给每组权重分配独立的输出目录，并指定对应的 `LLM` 与 `VISION`。比较器在误差超限时先写报告，再以非零状态退出。Q8_0 分别搭配 F16 和 F32 视觉塔时，三种后端均有超限步。BF16 配 BF16 和 F16 配 F16 通过数值验收。详见[分段实测](validation.md#视频分段)。
 
 ```sh
 S="$W/segment"

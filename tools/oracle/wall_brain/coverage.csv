@@ -2,9 +2,9 @@ case,gguf,mmproj,kv,prefill,requested,decoder,impl,cli,route,http,sse,vision_sub
 text,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 text,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 text,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-text,f16,f16,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-text,f16,f16,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-text,f16,f16,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+text,f16,f16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00443172,0.000362589,0.99999993,-,-,0.00819314,0.00821689,yes,yes,-,pass
+text,f16,f16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..48,165,1/3,4,0.00539589,0.000504603,0.99999992,0.000431514,-,0.00819314,0.00816967,yes,yes,-,pass
+text,f16,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.00539589,0.000504603,0.99999992,0.000431514,-,0.00819314,0.00816967,yes,yes,-,pass
 text,bf16,bf16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000277519,1.6134e-05,1.00000000,-,-,0.0081937,0.00819085,yes,yes,-,pass
 text,bf16,bf16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..48,165,1/3,4,0.000289917,1.61321e-05,1.00000000,1.21355e-06,-,0.0081937,0.00819093,yes,yes,-,pass
 text,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000289917,1.61321e-05,1.00000000,1.21355e-06,-,0.0081937,0.00819093,yes,yes,-,pass
@@ -32,9 +32,9 @@ text,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions
 image,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 image,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 image,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-image,f16,f16,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-image,f16,f16,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-image,f16,f16,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+image,f16,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.00411415,0.000419292,0.99999991,-,-,0.00785289,0.00767013,yes,yes,-,pass
+image,f16,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..30,161,2/3,2,0.00439477,0.000508093,0.99999987,0.000302698,-,0.00785289,0.00760363,yes,yes,-,pass
+image,f16,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.00439477,0.000508093,0.99999987,0.000302698,-,0.00785289,0.00760363,yes,yes,-,pass
 image,bf16,bf16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000156403,1.52954e-05,1.00000000,-,-,0.00785276,0.00784517,yes,yes,-,pass
 image,bf16,bf16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..30,161,2/3,2,0.000156403,1.55714e-05,1.00000000,9.16483e-07,-,0.00785276,0.0078449,yes,yes,-,pass
 image,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.000156403,1.55714e-05,1.00000000,9.16483e-07,-,0.00785276,0.0078449,yes,yes,-,pass
@@ -62,9 +62,9 @@ image,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,m
 two images,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 two images,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 two images,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-two images,f16,f16,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-two images,f16,f16,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-two images,f16,f16,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+two images,f16,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00539112,0.000500264,0.99999988,-,-,0.0106292,0.0104872,yes,yes,-,pass
+two images,f16,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..48,176,2/3,4,0.00569344,0.000702867,0.99999976,0.000509785,-,0.0106292,0.0107046,yes,yes,-,pass
+two images,f16,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.00569344,0.000702867,0.99999976,0.000509785,-,0.0106292,0.0107046,yes,yes,-,pass
 two images,bf16,bf16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000223637,1.46611e-05,1.00000000,-,-,0.0106298,0.0106323,yes,yes,-,pass
 two images,bf16,bf16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..48,176,2/3,4,0.000226498,1.47256e-05,1.00000000,8.96783e-07,-,0.0106298,0.0106324,yes,yes,-,pass
 two images,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.000226498,1.47256e-05,1.00000000,8.96783e-07,-,0.0106298,0.0106324,yes,yes,-,pass
@@ -92,9 +92,9 @@ two images,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/comple
 video,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 video,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 video,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-video,f16,f16,f32,256,cpu,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-video,f16,f16,f32,256,auto,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-video,f16,f16,f32,256,vulkan,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+video,f16,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00490189,0.000412393,0.99999994,-,-,0.00943022,0.00946979,yes,yes,-,pass
+video,f16,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..30,190,4/5,2,0.00575757,0.000474939,0.99999989,0.000428489,-,0.00943022,0.00940884,yes,yes,-,pass
+video,f16,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.00575757,0.000474939,0.99999989,0.000428489,-,0.00943022,0.00940884,yes,yes,-,pass
 video,bf16,bf16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.000610352,3.20092e-05,1.00000000,-,-,0.00943137,0.0094292,yes,yes,-,pass
 video,bf16,bf16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..30,190,4/5,2,0.000621796,3.22139e-05,1.00000000,1.06171e-06,-,0.00943137,0.00942921,yes,yes,-,pass
 video,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.000621796,3.22139e-05,1.00000000,1.06171e-06,-,0.00943137,0.00942921,yes,yes,-,pass
@@ -122,9 +122,9 @@ video,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/v
 JEV text,f32,f32,f32,256,cpu,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 JEV text,f32,f32,f32,256,auto,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 JEV text,f32,f32,f32,256,vulkan,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV text,f16,f16,f32,256,cpu,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV text,f16,f16,f32,256,auto,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV text,f16,f16,f32,256,vulkan,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV text,f16,f16,f32,256,cpu,cpu,yes,A 0.999904/A 0.999751,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,f16,f16,f32,256,auto,cpu+vulkan,yes,A 0.999904/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9..21,69..75,2/4,-,-,-,-,-,5.96046e-07,-,-,-,-,-,pass
+JEV text,f16,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999904/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,5.96046e-07,-,-,-,-,-,pass
 JEV text,bf16,bf16,f32,256,cpu,cpu,yes,A 0.999905/A 0.999751,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
 JEV text,bf16,bf16,f32,256,auto,cpu+vulkan,yes,A 0.999905/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9..21,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
 JEV text,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,A 0.999905/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
@@ -152,9 +152,9 @@ JEV text,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999917/A 0.999691,/v1/jev/
 JEV image,f32,f32,f32,256,cpu,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 JEV image,f32,f32,f32,256,auto,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 JEV image,f32,f32,f32,256,vulkan,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV image,f16,f16,f32,256,cpu,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV image,f16,f16,f32,256,auto,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV image,f16,f16,f32,256,vulkan,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV image,f16,f16,f32,256,cpu,cpu,yes,A 0.999527/A 0.998842,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,f16,f16,f32,256,auto,cpu+vulkan,yes,A 0.999526/A 0.998841,/v1/jev/image+image_grouped,match,n/a,0,9..21,75..81,2/4,-,-,-,-,-,8.4e-07,-,-,-,-,-,pass
+JEV image,f16,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999526/A 0.998841,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,8.4e-07,-,-,-,-,-,pass
 JEV image,bf16,bf16,f32,256,cpu,cpu,yes,A 0.999526/A 0.998843,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
 JEV image,bf16,bf16,f32,256,auto,cpu+vulkan,yes,A 0.999526/A 0.998843,/v1/jev/image+image_grouped,match,n/a,0,9..21,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
 JEV image,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,A 0.999526/A 0.998843,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
@@ -182,9 +182,9 @@ JEV image,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999719/A 0.998824,/v1/jev
 JEV video,f32,f32,f32,256,cpu,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 JEV video,f32,f32,f32,256,auto,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
 JEV video,f32,f32,f32,256,vulkan,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV video,f16,f16,f32,256,cpu,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV video,f16,f16,f32,256,auto,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
-JEV video,f16,f16,f32,256,vulkan,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV video,f16,f16,f32,256,cpu,cpu,yes,A 0.999772/A 0.998466,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,f16,f16,f32,256,auto,cpu+vulkan,yes,A 0.999773/A 0.998465,/v1/jev/video+video_grouped,match,n/a,0,9..21,101..107,2/4,-,-,-,-,-,4.76837e-07,-,-,-,-,-,pass
+JEV video,f16,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999773/A 0.998465,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,4.76837e-07,-,-,-,-,-,pass
 JEV video,bf16,bf16,f32,256,cpu,cpu,yes,A 0.999772/A 0.998467,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
 JEV video,bf16,bf16,f32,256,auto,cpu+vulkan,yes,A 0.999772/A 0.998467,/v1/jev/video+video_grouped,match,n/a,0,9..21,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
 JEV video,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,A 0.999772/A 0.998467,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
@@ -230,3 +230,24 @@ JEV image,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,A 0.999560/A 0.998739,/v1/jev/im
 JEV video,q8_0,f16,f32,64,cpu,cpu,yes,A 0.999788/A 0.998457,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
 JEV video,q8_0,f16,f32,64,auto,cpu+vulkan,yes,A 0.999805/A 0.998336,/v1/jev/video+video_grouped,match,n/a,0,34..47,101..107,2/4,-,-,-,-,-,0.000120938,-,-,-,-,-,pass
 JEV video,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,A 0.999805/A 0.998336,/v1/jev/video+video_grouped,match,n/a,0,34,101..107,4/4,-,-,-,-,-,0.000120938,-,-,-,-,-,pass
+text,q8_0,f32,f32,64,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.206429,0.0198228,0.99980531,-,-,0.0215007,0.0239696,yes,yes,-,pass
+text,q8_0,f32,f32,64,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,102..115,165,1/3,4,0.225143,0.0169608,0.99985703,0.0185038,-,0.0215007,0.021102,yes,yes,-,pass
+text,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,102,165,3/3,4,0.225143,0.0169608,0.99985703,0.0185038,-,0.0215007,0.021102,yes,yes,-,pass
+image,q8_0,f32,f32,64,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.176647,0.0138003,0.99990543,-,-,0.017275,0.0160891,yes,yes,-,pass
+image,q8_0,f32,f32,64,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,68..81,161,2/3,2,0.228503,0.012751,0.99991878,0.014517,-,0.017275,0.0191152,yes,yes,-,pass
+image,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,68,161,3/3,2,0.228503,0.012751,0.99991878,0.014517,-,0.017275,0.0191152,yes,yes,-,pass
+two images,q8_0,f32,f32,64,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.196645,0.0152942,0.99989868,-,-,0.0216468,0.0183184,yes,yes,-,pass
+two images,q8_0,f32,f32,64,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,102..115,176,2/3,4,0.165988,0.0169718,0.99986745,0.0149673,-,0.0216468,0.0199421,yes,yes,-,pass
+two images,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,102,176,3/3,4,0.165988,0.0169718,0.99986745,0.0149673,-,0.0216468,0.0199421,yes,yes,-,pass
+video,q8_0,f32,f32,64,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.217256,0.0152057,0.99988634,-,-,0.0190441,0.0180896,yes,yes,-,pass
+video,q8_0,f32,f32,64,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,68..81,190,4/5,2,0.196507,0.0160308,0.99988616,0.0158356,-,0.0190441,0.0207447,yes,yes,-,pass
+video,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,68,190,5/5,2,0.196507,0.0160308,0.99988616,0.0158356,-,0.0190441,0.0207447,yes,yes,-,pass
+JEV text,q8_0,f32,f32,64,cpu,cpu,yes,A 0.999916/A 0.999762,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q8_0,f32,f32,64,auto,cpu+vulkan,yes,A 0.999907/A 0.999749,/v1/jev/score+grouped,match,n/a,0,34..47,69..75,2/4,-,-,-,-,-,1.32322e-05,-,-,-,-,-,pass
+JEV text,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,A 0.999907/A 0.999749,/v1/jev/score+grouped,match,n/a,0,34,69..75,4/4,-,-,-,-,-,1.32322e-05,-,-,-,-,-,pass
+JEV image,q8_0,f32,f32,64,cpu,cpu,yes,A 0.999528/A 0.998789,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q8_0,f32,f32,64,auto,cpu+vulkan,yes,A 0.999544/A 0.998714,/v1/jev/image+image_grouped,match,n/a,0,34..47,75..81,2/4,-,-,-,-,-,7.4923e-05,-,-,-,-,-,pass
+JEV image,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,A 0.999544/A 0.998714,/v1/jev/image+image_grouped,match,n/a,0,34,75..81,4/4,-,-,-,-,-,7.4923e-05,-,-,-,-,-,pass
+JEV video,q8_0,f32,f32,64,cpu,cpu,yes,A 0.999781/A 0.998515,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q8_0,f32,f32,64,auto,cpu+vulkan,yes,A 0.999777/A 0.998366,/v1/jev/video+video_grouped,match,n/a,0,34..47,101..107,2/4,-,-,-,-,-,0.000149012,-,-,-,-,-,pass
+JEV video,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,A 0.999777/A 0.998366,/v1/jev/video+video_grouped,match,n/a,0,34,101..107,4/4,-,-,-,-,-,0.000149012,-,-,-,-,-,pass

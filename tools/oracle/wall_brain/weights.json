@@ -10,6 +10,17 @@
       "F32": 177
     }
   },
+  "Wall-Brain-9B-0930-F16.gguf": {
+    "architecture": "qwen35",
+    "bytes": 17920697824,
+    "file_type": 1,
+    "layout_sha256": "80fb566cb7e00bb16ca912b7e0a3ddbc03c2ad3e2beaee9e19aef42ec9b4ed27",
+    "sha256": "88e7e0945d792f18725e4e9b5986134d04e74d951a47072960e5c41fb565e737",
+    "types": {
+      "F16": 250,
+      "F32": 177
+    }
+  },
   "Wall-Brain-9B-0930-Q4_0.gguf": {
     "architecture": "qwen35",
     "bytes": 5051131360,
@@ -108,6 +119,16 @@
     "types": {
       "F16": 112,
       "F32": 222
+    }
+  },
+  "mmproj-Wall-Brain-9B-0930-F32.gguf": {
+    "architecture": "clip",
+    "bytes": 1824061568,
+    "file_type": 0,
+    "layout_sha256": "32baaec3584d2c029d78c594d63e7951a2cfc36716ed0c8dccf439177898cdb9",
+    "sha256": "b62a31c9bba3017674916e1e3bfcd77cd88ac0c38fa116a84d9e3f4c2e931934",
+    "types": {
+      "F32": 334
     }
   },
   "mmproj-Wall-Brain-9B-0930-Q8_0.gguf": {
