@@ -55,6 +55,17 @@
       "Q6_K": 41
     }
   },
+  "Wall-Brain-9B-0930-Q5_K.gguf": {
+    "architecture": "qwen35",
+    "bytes": 6170224096,
+    "file_type": 16,
+    "layout_sha256": "c411a6803e54b91a12f49a5d5412afb32890b85d68f064a2a2677a377bd7c0a8",
+    "sha256": "7db7b242e7445053bf38d0dcbb52cb7769266e5739f8ab6cc8faa8d9b0012dce",
+    "types": {
+      "F32": 177,
+      "Q5_K": 250
+    }
+  },
   "Wall-Brain-9B-0930-Q6_K.gguf": {
     "architecture": "qwen35",
     "bytes": 7359260128,
