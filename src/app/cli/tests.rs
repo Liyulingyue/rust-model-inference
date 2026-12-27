@@ -2137,3 +2137,20 @@ fn the_text_guard_flag_parses_and_is_off_unless_given() {
     .unwrap();
     assert!(with.no_text_guard);
 }
+
+#[test]
+fn the_json_grammar_flag_parses_and_is_off_unless_given() {
+    let without =
+        parse_cli_options(&args(&["rmi", "--model", "m.gguf", "--audio", "a.wav"])).unwrap();
+    assert!(!without.no_json_grammar);
+    let with = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "m.gguf",
+        "--audio",
+        "a.wav",
+        "--no-json-grammar",
+    ]))
+    .unwrap();
+    assert!(with.no_json_grammar);
+}

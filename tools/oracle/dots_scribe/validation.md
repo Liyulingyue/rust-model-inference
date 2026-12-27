@@ -28,6 +28,11 @@ weights are BF16 (exactly the checkpoint's), the convolutions are float16
 and the narrower mantissa), and the norms, the biases and the position
 table are float32.
 
+`--quant q8_0` writes a second pair, `dots.scribe-mini-Q8_0.gguf`
+(2 165 036 032 B, 53% of the BF16 one) and `dots.scribe-mini-mmproj-Q8_0.gguf`
+(355 709 376 B, 55%).  There the linears are Q8_0; the convolutions stay
+float16 and the norms, the biases and the position table stay float32.
+
 ## The conversion
 
 `tools/converter/dots_scribe/convert_dots_scribe.py` reads the checkpoint's
@@ -179,12 +184,58 @@ that repeats in Chinese, and the stuttering recording without the guard
 on the device (9 minutes on the host; the point is the runaway, not where
 it runs).
 
+## The JSON grammar constraint
+
+The upstream compiles the answer's schema into an XGrammar grammar and masks
+the logits with it (`mini_decoding.py`).  The engine's side is a **byte-level
+DFA** over the same schema (`src/models/dots_scribe/grammar.rs`), on by
+default; `--no-json-grammar` turns it off.
+
+The upstream pins `xgrammar==0.1.33`, which has a Windows wheel, so it can be
+installed into `models/.venv` (`tools/oracle/dots_scribe/requirements.txt`) and
+used as the **oracle**: the expectations below are XGrammar's own answers, not
+a second implementation.
+
+| what | how | result |
+| --- | --- | --- |
+| the schema's semantics | `tools/oracle/dots_scribe/grammar_cases.py` asks XGrammar, with the upstream's schema and the dots.scribe tokenizer, what it accepts: 521 whole strings (the hand-written ones plus mutants), each split at the byte where it leaves the language | the engine's `alive_prefix` and `accepts` agree **byte for byte** on all 521 (362 of them leave the language) |
+| the bytes no real vocabulary holds | 193 **synthetic** tokens: half a character, an overlong encoding, a NUL inside a token, every byte after a backslash | XGrammar's answer for each is in the fixture (`T`/`E` lines) and the engine's DFA agrees on all 193 |
+| the mask, step by step | 125 random walks through the grammar, 7 859 steps; at each step the fixture holds the number of allowed tokens and the SHA-256 of the packed bitmask | the engine's mask is **bit-identical** to XGrammar's at every step of every walk |
+| can the tests fail? | a **mutation check**: 19 deliberate breakages of the port (the count's number rule, the number's leading zero, the speaker's pattern, the key order, the control bytes, the quote, the backslash, the lead and continuation byte ranges, the escape set, the hex digits, the NUL cut, the empty token, the stop tokens, the padded rows) | 18 caught by the unit tests; the 19th (the tokenizer's padded rows) is caught by the walk replay above |
+| the cost | the mask is built once per state: 1.6 ms for a state over the whole vocabulary, 0.015 ms for a cached one; the automaton and every token's bytes: 39 ms, once per transcription | the same recording takes **41 s with the grammar and 41 s without** |
+| the answers | the three recordings, the 60 s meeting, the noise and the silence | **byte-identical** with and without the grammar, and the grammar never fired once (the model's answers were already valid JSON) |
+
+The semantics, as measured:
+
+* one compact object, its keys in the schema's order, no other keys, no
+  whitespace anywhere;
+* `speaker_count` is `0` or `-?[1-9][0-9]*` -- `-0` and a leading zero are
+  refused;
+* `start_s` and `end_s` are JSON numbers (`-0`, `0.5`, `1e5`, `1E+05` are
+  allowed; `00`, `+1`, `1.`, `.5` are not);
+* `speaker` is `speaker_` plus one or two digits, no leading zero
+  (`speaker_0` and `speaker_55` are allowed, `speaker_00` and `speaker_100`
+  are not);
+* `text` is a JSON string, **by bytes**: ASCII from a space to DEL (except
+  `"` and `\`), a character in the UTF-8 *shape* (a lead byte `C0`..`F7` and
+  one to three continuation bytes `80`..`BF` -- XGrammar does not refuse an
+  overlong encoding or a surrogate), or an escape (`" \ / b f n r t`, and `u`
+  with four hex digits).  `F8`..`FF` are refused;
+* a token whose text holds a NUL is **cut there**, the way XGrammar cuts it;
+* the two stop tokens are allowed once the answer is complete -- and then they
+  are the only tokens that are.
+
+**Not measured**: a recording whose answer the grammar would have to change --
+on every recording here the model's greedy pick was already valid JSON, so the
+mask never fired.  Whether the grammar helps on an input where the model
+*would* leave the schema is not measured.
+
 ## The coverage matrix
 
 | format | CPU | Auto | Vulkan | CLI | HTTP | JEV |
 | --- | --- | --- | --- | --- | --- | --- |
 | BF16 (the checkpoint's own) | ✓ | ✓ (the device when its arena holds the KV cache, otherwise the host -- the answer is the same either way) | ✓ (the **text tower** on the device, the **audio tower** on the host; the output budget has to fit the card's arena) | ✓ | ✓ | — (not a scoring model) |
-| Q8_0 | not run | | | | | |
+| Q8_0 | ✓ (byte identical to BF16 on the three recordings) | not run | ✓ (both towers on the device, byte identical to the host) | ✓ | not run | — |
 | Q4_K_M | not run (the converter has no k-quants) | | | | | |
 
 * **CLI** -- `--model ... --mmproj ... --audio meeting.wav`: the JSON object
@@ -324,12 +375,45 @@ section above); its convolution stack stays on the host.  The text tower's
 device session is the shared `qwen3vl` one, and it is the **same** one the
 0.6B member of the family uses.
 
+### The Q8_0 tier
+
+`python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant q8_0`
+was run for the first time on 2026-12-26 (the converter had the path, but
+no package had been produced).  Measured on the same card, eight threads,
+an idle machine, on top of #461 (the device columns need its arena change
+for the default output budget):
+
+| | BF16 | Q8_0 |
+| --- | --- | --- |
+| the text tower / the audio tower | 4 069 676 032 B / 641 774 016 B | **2 165 036 032 B / 355 709 376 B** |
+| the answer, host, against BF16's | -- | **byte identical** on the three recordings |
+| the answer, device, against its own host's | byte identical | **byte identical** on the three recordings |
+| the audio embeddings against BF16's (relative L2 / the mean per-row cosine) | -- | **1.48e-2 / 0.99989** |
+| the meeting (7.17 s), host | 25.2 s | **15.8 s** |
+| the meeting, device | 26.1 s | 15.0 s |
+| `speaker_a` / `speaker_b`, host | 17.9 s / 16.8 s | **10.6 s / 9.6 s** |
+| `speaker_a` / `speaker_b`, device | -- | 12.3 s / 11.6 s |
+
+The audio tower's Transformer runs on the device for the Q8_0 mmproj too
+(the log says so), and the default output budget fits.
+
+Two things these numbers do and do not say.  The audio embeddings are
+**1.5% apart** from the BF16 package's -- that is the quantization itself
+(the weights are different numbers), not a device or a tower defect -- and
+the text tower still transcribes the same words, speakers and timestamps
+on these three recordings.  Q8_0 is **faster** than BF16 on this host
+(15.8 s against 25.2 s), and a timing taken while the machine is busy says
+the opposite: a first measurement taken during a build read 52.8 s for
+Q8_0 against 43.0 s for BF16, and was discarded.
+
+Not measured for this tier: HTTP, `--compute auto`, Chinese, long
+recordings, and Q4_K_M (the converter has no k-quants).
+
 ## What was **not** measured
 
 * **The XGrammar JSON constraint** -- not part of this environment, and the
   engine has no grammar-constrained sampler at all.
-* **Q8_0 and Q4_K_M** -- the converter can write Q8_0 (`--quant q8_0`), but
-  no quality run was made.
+* **Q4_K_M** -- the converter has no k-quants.  (Q8_0 is measured above.)
 * **Long recordings** -- the recording is 7.17 s.  The upstream's context
   is 81 920 tokens and its output budget 22 000; a longer meeting needs a
   bigger `--max-tokens`, and on the device that is capped at ≈ 35 000 tokens
