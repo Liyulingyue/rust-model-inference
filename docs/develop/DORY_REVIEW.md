@@ -11,9 +11,8 @@
 
 ## 结论
 
-Dory 1.0 的实现是**完整且正确的**，文档里列出的两个最大缺口（只有 AMD 验证过、
-性能从未 benchmark）本次都补上了，并且补上之后没有发现任何数值或契约偏差。
-剩下的发现只有两条是「应该改」，其余是未验收范围。
+以下硬件结果来自原审阅。TODO-054 后续复验更新了 F1 和 F3，
+[聊天模板对拍记录](../../tools/oracle/dory/chat-validation.md) 给出了修复前后的输入、logits 和输出。
 
 | 项 | 结论 |
 |---|---|
@@ -22,8 +21,8 @@ Dory 1.0 的实现是**完整且正确的**，文档里列出的两个最大缺�
 | Vulkan 设备路径 | ✓ aarch64 上 5 个硬件测试全过，GPU↔CPU **逐位一致** |
 | 性能 | ✓ 拿到首个基线：设备路径比 CPU 快 **2.7×** |
 | CLI / HTTP / JEV | ✓ 三条入口都实测通（见下表） |
-| 文档一致性 | ✗ 三处与实测不符（CLI/HTTP 的提示分叉、JEV 的 backend 提示、缺 BOS），已记在发现里 |
-| 未验收 | 完整 262 144 上下文；chat template 本身 |
+| 提示与后端报告 | F1、F3 已修，F2 的既有 GGUF 覆盖规则保持不变 |
+| 未验收 | 完整 262 144 上下文、模板的工具和 `medium_effort` 分支 |
 
 ## 一、已验证（带证据）
 
@@ -88,6 +87,8 @@ prefill（多行并行）。这也解释了为什么 Dory 的设备路径在数�
 
 ### 1.3 三条入口
 
+下表保留 2026-11-05 的旧提示和设备基线。当前聊天示例及计数见 [Dory 用法](../usage/dory.md)。
+
 | 入口 | 方式 | 结果 |
 |---|---|---|
 | CLI 文本 | `--compute cpu` | `Hello! How can I help you today?` |
@@ -99,60 +100,25 @@ prefill（多行并行）。这也解释了为什么 Dory 的设备路径在数�
 | HTTP | `/v1/messages/count_tokens` | 200，`input_tokens=19` |
 | HTTP | `/v1/jev/score` | 200，`Blue` 0.9461，`confidence=0.9461` |
 
-服务端与 JEV 的实测值和 `SUPPORTED_MODELS.md` 里记的 0.9157 不同 —— 那是**不同的
-提示格式**（文档里那条走的是 CLI 的 `--jev-context` + 选项路径，这里走的是 HTTP 的
-`context` + `questions` 字段），不是回归。
+不同的 JEV 问题和候选会改变分布。对比 CLI 与 HTTP 时需固定 context、问题、选项与模板设置。
 
 ## 二、发现清单
 
-### [必须改] F1：CLI 与 HTTP 给 Dory 的默认提示**不一致**，而且都不等于模型自带模板
+### [已修] F1：CLI 与 HTTP 默认使用同一份 GGUF 模板
 
-**位置**：
-- CLI：`src/models/dory/forward.rs:773` → `prompt::legacy::format_chat("dory", …)`；
-- HTTP：`src/app/server/api/tools.rs:554` → `prompt::build_qwen_chat_prompt(…)`；
-- 两条路都在 `src/prompt/legacy.rs:124` 把 `dory` 映射到 `ChatTemplate::ChatML`。
+在 `b8f0d40f` 上用 `What color is the sky?` 复现。CLI 用手写 ChatML，HTTP 走 Qwen
+渲染器。两端都缺少模型规定的空 system 轮。HTTP 还追加了带双换行的空思考块。
 
-**事实**（用仓库自己的 tokenizer 把每条路径的 token id 全部打出来）：
-
-| 路径 | 结尾形态 | token 数 |
+| 输入路径 | assistant 角色换行之后的内容 | token 数 |
 |---|---|---|
-| **CLI** 内置 | `<\|im_start\|>user\n{q}<\|im_end\|>\n<\|im_start\|>assistant\n` | **15** |
-| **HTTP** 内置 | `<\|im_start\|>user\n{q}<\|im_end\|>\n<\|im_start\|>assistant\n<think>\n</think>\n` | **19** |
-| 模型自带模板（`enable_thinking=false`） | `<\|im_start\|>system\n<\|im_end\|>\n<\|im_start\|>user\n{q}<\|im_end\|>\n<\|im_start\|>assistant\n<think></think>` | 22 |
-| 模型自带模板（`enable_thinking=true`） | …`<\|im_start\|>assistant\n<think>\n` | 22 |
+| 旧 CLI | 空 | 15 |
+| 旧 HTTP | `<think>\n\n</think>\n\n` | 19 |
+| 当前 CLI、HTTP、NVIDIA 模板，默认或显式开启 | `<think>\n` | 22 |
+| 同上，显式关闭 | `<think></think>` | 22 |
 
-**差在哪**：
-
-1. **CLI 与 HTTP 差一个 think 块**。HTTP 走 `build_qwen_chat_prompt` →
-   `append_qwen_assistant_prefix(…, enable_thinking=false)`，它会补一个**空 think 块**
-   `<think>\n</think>\n`（id 12, 1267, 13, 1267）；CLI 走 `ChatTemplate::ChatML::render`，
-   **一个 think 标记都没有**。
-2. **模型自带模板还多一个空 system 轮** `<\|im_start\|>system\n<\|im_end\|>\n`
-   （模板里 `{%- set system_message = "" %}` 让 `{%- if system_message is defined %}`
-   成立，于是**总是**输出这一轮）。
-3. **模型自带模板的 think 块没有换行**（`<think></think>`），HTTP 的有
-   （`<think>\n</think>\n`）。
-
-**行为差异**（同一权重、同一问题、贪心、8 线程，两次跑都稳定）：
-
-| 入口 | 输出 |
-|---|---|
-| CLI 内置 | `The sky appears blue during the day due to Rayleigh scattering` |
-| HTTP `/v1/chat/completions` | `The sky is most commonly perceived as blue during the day because the Earth's atmosphere scatteres sunlight (` |
-| CLI `--chat-template-file`（渲染等价的用户轮） | `The sky is typically blue during the day due to the scattering` |
-
-**为什么是问题**：
-
-- **CLI ↔ HTTP 不一致**，而仓库自己的 `tests/cli_http_agreement.rs` 只覆盖
-  llama / qwen3 / qwen35，**没有 dory** —— 这条分叉正好落在覆盖矩阵的盲区里。
-- Dory 是 reasoning 模型，`<think>` 是它训练时的「开始思考」信号。CLI 给零个
-  think 标记（模型直接开始答），HTTP 给一个**空** think 块，模型自带模板给一个
-  **开着的** think 块 —— 三种都不是对方。
-- 参考实现（模型自带模板）还会加 **BOS**，见 F2。
-
-**建议修法**：让 `dory` 的两条入口都走模型自带模板（最省事：`default_template`
-对 `dory` 改成「渲染 GGUF 模板」，CLI 与 HTTP 共用同一份渲染），并把 dory 加进
-`tests/cli_http_agreement.rs` 的覆盖列表，锁住两条入口逐 token 一致。
+`src/models/dory/prompt.rs` 统一选择模板并保留未设置的 thinking 参数。
+`tests/cli_http_agreement.rs` 对照独立参考 ID、完整文本、服务端缓存与非缓存路径和贪心续写，
+覆盖单轮、带 system 的多轮和历史思考内容。该 GGUF 的显式 BOS 设置见 F2。
 
 ### [已修] F2：强制 BOS 的语义与 llama.cpp 不一致 —— **Dory 本身是对的，错的是别的 arch**
 
@@ -240,35 +206,15 @@ Dory 的 GGUF 明写 `add_bos_token = false`，参考实现因此**不加** BOS�
 **前向**，不是**提示构造**。BOS 属于提示构造，所以整条对拍链路都看不见它。
 30B 这边同样的道理：oracle 验前向，提示构造要单独对 token id。
 
-### [建议改] F3：`--compute vulkan --jev` 对 Dory 打出的「没有完整设备路径」提示是错的
+### [已修] F3：JEV 按评分器与架构报告设备路径
 
-**位置**：`src/app/cli/types.rs:240`（`vulkan_partial_mode()`）与
-`src/app/server/mod.rs:1911`。
+旧 CLI 在读到架构前就打印 `backend=partial mode=jev`，服务端也会在启动时打印。
+现在两端对文本评分器共用 `ComputePolicy::has_complete_device_path`。Dory 的单次和分组
+JEV 都用 `run_forward_logits_dory`，能走完整的 Vulkan 前向。缺少完整设备路径的评分器仍有提示。
 
-**现象**：`--compute vulkan --jev` 打印
-
-```
-compute requested=Vulkan backend=partial mode=jev note=no complete device path for this mode; only the offloadable parts run on the device
-```
-
-**但 Dory 的 JEV 前向确实整条在设备上**：
-
-| 路径 | prefill | 概率 |
-|---|---|---|
-| Vulkan | 5886 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-| CPU | 24646 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-
-4.2× 的差距和完全一致的概率说明整条前向走了设备（`run_forward_logits_dory` 用
-`ComputePolicy::legacy()`，而 `legacy()` 读的是 `--compute` 设进去的 legacy scope）。
-
-**为什么是问题**：`vulkan_partial_mode()` 只看**模式**（jev / rerank / tts …），
-不看 **arch**；而 `ComputePolicy::has_complete_device_path()` 里 **`dory` 是在列的**
-（`src/compute/mod.rs:91`）。两个判断各管一个轴，于是对 Dory 打出了一句事实相反的
-提示。服务端那条注释（"the projections move to the device, the rest stays on the
-host"）描述的是 qwen3 那种部分 offload 的模型，对 Dory 也不成立。
-
-**建议修法**：打印前先问 `has_complete_device_path(arch)`；Dory 这类有整图设备路径的
-arch 不该打这句提示，或者把提示改成按 arch 措辞。
+架构支持与设备可用性需分开验证。用 `RMI_COMPUTE_TRACE=1` 查看实际前向，
+严格 Vulkan 在缺少 `shaderFloat64` 时返回错误，Auto 可回退 CPU。
+设备初始化日志中的 FP16、FP64 能力已按对应字段输出。
 
 ### [观察] F4：无效请求也会付设备初始化的时间
 
@@ -311,15 +257,14 @@ arch 不该打这句提示，或者把提示改成按 arch 措辞。
 `'-'` 是 MLP 层，仓库用同一套 `layer_pattern` 规则分类；`per_loop` / `last_loop`
 只影响 recurrent 层的 KV 落点（参考实现 `cache_layer.push_back(… last_loop ? p : il)`）。
 
-**没找到前向路径的正确性缺陷。** 剩下的风险在别处：提示构造（F1、F2）与设备路径的
-覆盖（F3、§一）。
+本次审阅未找到前向路径的正确性缺陷。后续变更仅涉及提示构造与设备报告。
 
 ## 四、仍未验收的范围
 
 | 范围 | 状态 | 说明 |
 |---|---|---|
 | 完整 262 144 上下文 | 未验收 | GGUF 声明 `dory.context_length = 262144`。要验收需要一条 262k token 的提示；设备侧还要看 KV 区域能不能放进 `maxStorageBufferRange`（aarch64 上是 4 GiB，Dory 初始化就要 3.0 GB）。**这是当前最大的未覆盖面。** |
-| GGUF 自带 chat template 本身 | 未验收 | F1 说明了默认路径与它不同；模板本身（含 tools / `<think>` / `medium_effort` 分支）在本仓库只被 `--jinja` 走过，没有对拍。 |
+| 模板扩展分支 | 部分 | 纯文本和 thinking 已对拍。Dory 文本接口拒绝工具和图片，`medium_effort` 未接入。 |
 | Q6_K | 仅为计算路径 | Q6_K 文件是由 Q5_K 重新量化得到的测试文件，不代表官方原生 Q6 的质量。 |
 | 其它 GPU / 驱动 | 部分 | 现在有 AMD RADV NAVI31 与 aarch64 Vulkan 主机两家；软件 ICD（lavapipe 等）会被 `is_software_icd()` 拒绝。 |
 
@@ -346,7 +291,7 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
 M="$PWD/models/NVIDIA-Nemotron-Labs-Dory1.0-4B-GGUF/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf"
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
   ./target/release-fast/rust-model-inference --model "$M" --prompt "Hello" \
-  --max-tokens 16 --compute vulkan --threads 8
+  --max-tokens 16 --compute vulkan --threads 8 --chat-template chatml
 ```
 
 更多证据见 [oracle README](../../tools/oracle/dory/README.md) 的

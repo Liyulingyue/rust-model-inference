@@ -10,6 +10,14 @@ SHA-256 `96080be49ffd67b916018b7bdef8c484762576fb52780e10ab98ac4978a660e0`.
 Its contract is `dory`, 72 physical / 192 virtual layers, four recurrent loops,
 `per_loop` KV, and a 1024-token sliding window on SWA layers.
 
+For chat prompts, [replay the pinned chat implementation](chat-validation.md).
+Passing `--chat` as the last argument reads a JSON object with `messages` and
+optional `enable_thinking`. The harness saves the exact prompt beside the
+manifest as `$RMI_PARITY_TRACE.prompt.txt`. Without the flag, it still
+tokenizes the supplied file verbatim. Earlier CLI performance measurements
+below used the built-in ChatML preset. Add `--chat-template chatml` to replay
+that input with the current CLI.
+
 ## Reproduce
 
 Run from the repository root. A C/C++ compiler, CMake, Rust and Python 3 are
@@ -387,8 +395,8 @@ The CPU/GPU comparison was **bit-identical** here, not merely inside the 1%
 gate: every reported `relative_l2` and `scaled_max_abs` was exactly `0`. The
 README's gates stay at 1%; zero is the observation, not a relaxed threshold.
 
-Server and JEV surfaces were exercised on the same host against the same
-artifact with `--compute vulkan`:
+The following measurements used the same artifact with `--compute vulkan`
+before the chat prompt fix in TODO-054.
 
 | Surface | Observation |
 |---|---|
@@ -397,12 +405,9 @@ artifact with `--compute vulkan`:
 | `/v1/messages/count_tokens` | 200, `input_tokens=19` |
 | CLI `--compute vulkan` | produced the expected answer |
 
-This closes the "validated on RADV only" gap recorded below. It does **not**
-close the three other gaps this file still lists: the full 262 144-token context
-is still unverified, the GGUF's own chat template is still not what the default
-path renders, and the CLI and the HTTP server do not render the same prompt for
-Dory at all (15 versus 19 tokens, and they produce different greedy text). See
-`docs/develop/DORY_REVIEW.md`.
+This adds a second hardware baseline. The full 262 144-token context
+remains unverified. See [the current chat replay](chat-validation.md) for
+the default prompt and token counts.
 
 ## Acceptance
 
@@ -589,9 +594,8 @@ distribution (Blue 0.9157, Green 0.0644, Red 0.0199).
 `src/app/jev/grouped/dory.rs` adds the grouped variant, so `--jev --jev-multi`
 and `POST /v1/jev/grouped` work too.
 
-Dory ships a ChatML `tokenizer.chat_template`, so the CLI renders the prompt
-with ChatML by default and `--jinja` renders the checkpoint's own template
-(including its `<think>` block). Feeding the raw prompt to this chat model
-produced incoherent text; the ChatML default fixed it. The parity replay is
-unaffected because it feeds explicit token ids from a prompt file rather than
-going through the chat template.
+Dory chat loads the GGUF template by default. The CLI and server leave
+`enable_thinking` unset unless supplied, so this checkpoint opens a thinking
+block. Use `--no-thinking` or `"enable_thinking": false` for a direct answer.
+JEV retains its label-scoring prefix. Explicit `--jinja` or a template file
+opts JEV into template rendering with thinking disabled.

@@ -159,9 +159,7 @@ builder，于是同一条消息有三种提示（用仓库自己的 tokenizer �
 细节、证据与修法见 [DORY_REVIEW.md](DORY_REVIEW.md) 的 F1（同一族模型、同一
 个模板、同一个问题）。
 
-**BOS 的差别**：4B 的 GGUF 写 `add_bos_token = true`，所以它**有** BOS；
-Dory 的 GGUF 写 `false`，而 llama.cpp 对 pixtral 预分词家族强制 `add_bos = true`
-→ Dory 的提示比参考实现少一个 `<s>`（见 DORY_REVIEW.md 的 F2）。
+Nemotron-3 Nano 4B 的 GGUF 写明 `add_bos_token = true`。Dory 的配置和参考结果见下一节。
 
 ### 1.6 提示的 BOS：30B 与 Dory 不同
 
@@ -181,7 +179,7 @@ llama.cpp 的规则是两步（`src/llama-vocab.cpp`）：
 
 仓库原先写成 `bool_meta(add_bos_token)? || forced_add_bos` —— **强制值赢过 GGUF**，
 而且只有 falcon-h1 设过强制值。结果是 30B 少了 `<s>`。已修（见
-[DORY_REVIEW.md](DORY_REVIEW.md) F2 与 [TODO.md](TODO.md) TODO-054 F2）。
+[DORY_REVIEW.md](DORY_REVIEW.md) F2）。
 
 ## 2. 阻塞项（按必须做的顺序）
 

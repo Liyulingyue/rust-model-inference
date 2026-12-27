@@ -4833,3 +4833,15 @@ DiT 与 VAE 在 GPU 上跑）⇒ 候选侧是本仓库的 CLI（`--features pari
 **记录**：`q4_k_tiled.json` 新段 `default_canvas_validation`（45/45 的逐项数字、异权重那一遍
 的数字与归因、口径说明）＋ 报告自检里一条新测试（阈值按 `compare.py` 的实际口径：解码像素
 用 normalized、逐检查点用相对 RMSE、成片用 0.03）。**TODO-142 结案**（这条从路线图移出）。
+
+### 4.72 Dory 的提示要按完整 token 序列核对（TODO-054）
+
+`What color is the sky?` 的旧 CLI 提示有 15 个 token，旧 HTTP 提示有 19 个。
+官方 Q5_K_M 模板保留空 system 轮，默认开启 thinking。开启和关闭均为 22 个 token，
+最后两个 ID 分别为 `[12, 1010]` 和 `[12, 13]`。旧 HTTP 关闭思考时，前 8 个贪心
+token 恰好与参考相同，但首步 logits 的相对 L2 误差为 0.5051。仅检查长度或输出文本
+都会漏掉偏差。
+
+CLI 和 HTTP 现在共用模型模板，省略的开关交给模板决定。JEV 保留其标签评分前缀，
+设备路径提示等到确定评分器和架构后再发。判断实际执行后端用 `RMI_COMPUTE_TRACE=1`。
+详见[逐层对拍和复现步骤](../../tools/oracle/dory/chat-validation.md)与[用法](../usage/dory.md)。
