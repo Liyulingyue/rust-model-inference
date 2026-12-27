@@ -1533,6 +1533,8 @@ pub(crate) fn required_activation_contracts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RopeLayout {
     Neox,
+    /// Split halves with separately rounded products, as in Torch's eager rotation.
+    NeoxUnfused,
     Interleaved,
     /// Qwen3-VL's M-RoPE.
     ///
@@ -5827,6 +5829,7 @@ pub(crate) struct Qwen3Ops<'a> {
     /// Whether a model asked for the tiled weight-only Q4_K kernel.
     tiled_q4_k_enabled: bool,
     rms_norm_fast_pipeline: usize,
+    ordered_bf16_vector: bool,
     q8_tiled: bool,
     paired_k: bool,
     native_activations: bool,
@@ -6014,6 +6017,15 @@ pub(crate) fn build_operator_pipelines(
     }
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     Ok(pipelines)
+}
+
+/// The small float matmul shader reads one F32 word per weight in its
+/// regular path and decodes two-byte weights as BF16 in its ordered path.
+/// Any other format would be read as garbage, so the dispatcher refuses it
+/// instead of handing the shader weights it cannot decode. F16 has its own
+/// tiled kernel.
+fn small_shader_decodes(format: GpuWeightFormat) -> bool {
+    matches!(format, GpuWeightFormat::F32)
 }
 
 impl<'a> Qwen3Ops<'a> {
@@ -6233,6 +6245,7 @@ impl<'a> Qwen3Ops<'a> {
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
+            ordered_bf16_vector: false,
             paired_k: false,
             native_activations: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
@@ -6320,6 +6333,12 @@ impl<'a> Qwen3Ops<'a> {
     /// eight-lane tree the CPU's `dot_f32` uses.
     pub(crate) fn f32_kv_cpu_reductions_active(&self) -> bool {
         self.f32_kv_score_reduction == 8 && self.f32_kv_value_reduction == 1
+    }
+
+    /// Use 64 FMA streams for a single token instead of padding it to
+    /// a 32-token tile. Only transposed BF16 projections opt in.
+    pub(crate) fn enable_ordered_bf16_vector(&mut self) {
+        self.ordered_bf16_vector = true;
     }
 
     /// Opt-in to parallel row reductions and native transcendental functions.
@@ -8466,6 +8485,9 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        // The small shader has a separate BF16 mode. Width alone cannot
+        // distinguish BF16 from F16.
+        const SMALL_BF16_FLAG_WORD: usize = 1;
         let format = bindings.weight_format(outputs.len())?;
         if n_in % 2 != 0
             || !matches!(
@@ -8490,6 +8512,22 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         push[16] = if format == GpuWeightFormat::F32 { 4 } else { 2 };
+        if self.ordered_bf16_vector
+            && format == GpuWeightFormat::BF16
+            && token_rows == 1
+            && outputs.len() == 1
+            && outputs[0].1 >= 4
+            && outputs[0].1.is_multiple_of(2)
+            && n_in.is_multiple_of(64)
+        {
+            // The only two-byte path of the small shader. The shader decodes
+            // these weights as BF16, so the format check above is what keeps
+            // F16 away from it.
+            push[SMALL_BF16_FLAG_WORD] = 1;
+            let dispatch = row_dispatch(outputs[0].1.div_ceil(16), 1, &self.context.limits)?;
+            self.record_linear_dispatch(commands, FLOAT_MATMUL_SMALL, bindings, &push, dispatch);
+            return Ok(());
+        }
         // Each projection keeps the kernel it would use alone, including mixed widths.
         for small in [false, true] {
             let mut pass = push;
@@ -8507,6 +8545,16 @@ impl<'a> Qwen3Ops<'a> {
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
             } else if small {
+                // The regular path of the small shader reads one F32 word
+                // per weight; its ordered path is the only place where
+                // two-byte weights are decoded, and that path is BF16.
+                if !small_shader_decodes(format) {
+                    return Err(VulkanError::UnsupportedShape(
+                        "the small float matmul shader decodes F32 words and BF16 weights only"
+                            .into(),
+                    ));
+                }
+                pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
                 (FLOAT_MATMUL_TILED, 64, 32)
@@ -9260,6 +9308,7 @@ impl<'a> Qwen3Ops<'a> {
                     // The CPU's M-RoPE rotation fuses on every architecture;
                     // the NeoX path only fuses where the CPU does.
                     RopeLayout::MropeInterleaved => true,
+                    RopeLayout::NeoxUnfused => false,
                     _ => crate::ops::has_neon(),
                 }) << 3),
             eps.to_bits(),
@@ -12936,6 +12985,19 @@ pub(crate) fn matmul_dispatch_for_test(
         ..Default::default()
     };
     matmul_dispatch(output_rows, token_rows, grouped_weights, &limits)
+}
+
+#[cfg(test)]
+#[test]
+fn the_small_shader_only_accepts_the_formats_it_can_decode() {
+    // The regular path of the shader reads one F32 word per weight.
+    assert!(small_shader_decodes(GpuWeightFormat::F32));
+    // Its ordered path is the only place that decodes two-byte weights and
+    // that path is BF16, so neither two-byte format may reach the regular
+    // path.
+    assert!(!small_shader_decodes(GpuWeightFormat::BF16));
+    assert!(!small_shader_decodes(GpuWeightFormat::F16));
+    assert!(!small_shader_decodes(GpuWeightFormat::Q8_0));
 }
 
 fn validate_attention_shape(

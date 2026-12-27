@@ -1920,6 +1920,10 @@ impl Kernel for VulkanKernel<'_> {
         self.inner.use_f32_activation();
     }
 
+    fn prefer_ordered_batches(&mut self) {
+        self.inner.prefer_ordered_batches();
+    }
+
     fn keeps_f32_activation(&self) -> bool {
         self.inner.keeps_f32_activation()
     }

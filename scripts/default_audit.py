@@ -192,6 +192,15 @@ BASELINE = [
     "src/models/unlimited_svg/decoder.rs::Cache",
     "src/models/vela3/decoder.rs::DecisionUsage",
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
+    # VoxCPM2 starts each utterance without convolution history or KV.
+    "src/models/voxcpm2/codec.rs::DecodeStageState",
+    "src/models/voxcpm2/codec.rs::DecodeState",
+    "src/models/voxcpm2/codec.rs::EncodeStageState",
+    "src/models/voxcpm2/codec.rs::EncoderState",
+    "src/models/voxcpm2/codec/convolution.rs::ConvContext",
+    # Public OpenBMB defaults, with a fresh seed unless explicitly set.
+    "src/models/voxcpm2/mod.rs::Sampling",
+    "src/models/voxcpm2/network/transformer.rs::Kv",
     # Empty scratch vectors are a legal starting state; the first step resizes them.
     "src/models/voxlock/weights.rs::LstmScratch",
     "src/models/yue2/protocol.rs::SamplingConfig",
