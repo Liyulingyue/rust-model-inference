@@ -3460,28 +3460,16 @@ pub fn run_server() {
             }
         }
     }
-    if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
-        && matches!(
-            state.model.as_ref(),
-            Backend::Text(_)
-                | Backend::EdgeInstant(_)
-                | Backend::WeVisOne(_)
-                | Backend::AudioChat(_)
-                | Backend::Clm(_)
-                | Backend::Gliner2(_)
-        )
-    {
-        // The JEV routes score with the same text forward pass, so they
-        // take the same device path as the chat routes: the projections
-        // move to the device, the rest stays on the host. The model's own
-        // contract gate decides whether its numbers still agree with the
-        // CPU, so there is nothing to refuse here -- but the caller asked
-        // for a device and gets a partial one, so say so once.
-        eprintln!(
-            "compute requested=Vulkan backend=partial mode=jev \
-             note=no complete device path for this mode; any \
-             offloadable parts run on the device"
-        );
+    if matches!(
+        state.model.as_ref(),
+        Backend::Text(_)
+            | Backend::EdgeInstant(_)
+            | Backend::WeVisOne(_)
+            | Backend::AudioChat(_)
+            | Backend::Clm(_)
+            | Backend::Gliner2(_)
+    ) {
+        options.report_jev_device_path(state.model.text_backend().map(|text| text.arch.as_str()));
     }
     let app = router.layer(CorsLayer::permissive()).with_state(state);
 

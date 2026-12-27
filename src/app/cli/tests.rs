@@ -81,7 +81,7 @@ fn compute_policy_options_are_shared_and_unambiguous() {
 
 #[test]
 fn compute_vulkan_reports_modes_without_a_complete_device_path() {
-    for mode in ["--embedding", "--jev", "--tts", "--yue2", "--dreamx"] {
+    for mode in ["--embedding", "--tts", "--yue2", "--dreamx"] {
         let options = parse_cli_options(&args(&["rmi", "--compute", "vulkan", mode])).unwrap();
         // The mode no longer blocks the request: `--compute vulkan` asks
         // for a device, and the mode is reported instead.
@@ -100,6 +100,26 @@ fn compute_vulkan_reports_modes_without_a_complete_device_path() {
     assert!(options.vulkan_partial_mode().is_none());
     assert!(options.validate_compute_model("gemma4").is_ok());
     assert!(options.validate_compute_model("qwen3").is_ok());
+}
+
+#[test]
+fn jev_waits_for_the_scorer_before_reporting_a_partial_device_path() {
+    for compute in ["cpu", "auto", "vulkan"] {
+        // Server startup has no --jev flag but offers the same scorer.
+        for mode in ["--jev", "--serve"] {
+            let options = parse_cli_options(&args(&["rmi", "--compute", compute, mode])).unwrap();
+            assert_eq!(options.vulkan_partial_mode(), None);
+            for arch in ["dory", "qwen3"] {
+                assert!(!options.jev_device_path_is_partial(Some(arch)));
+            }
+            for arch in [Some("qwen2"), None] {
+                assert_eq!(
+                    options.jev_device_path_is_partial(arch),
+                    compute == "vulkan"
+                );
+            }
+        }
+    }
 }
 
 #[test]
