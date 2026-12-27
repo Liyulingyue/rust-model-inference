@@ -232,7 +232,7 @@ python3 "$O/duplex.py" "$D" --url ws://127.0.0.1:8080/v1/duplex --cancel
 python3 "$O/compare.py" "$D/cli.wav" "$D/ws.wav"
 ```
 
-For a timed CPU replay, use the same server and feed 500 packets of 20 ms each. The client reads replies between packets and prints timestamps in seconds. With `--paced --cancel` it interrupts on the first audio packet and keeps sending the rest of the microphone recording. Without pacing, the cancellation probe interrupts at response creation.
+For a timed replay, use the same server and feed 500 packets of 20 ms each. The client reads replies between packets and prints timestamps in seconds. With `--paced --cancel` it interrupts on the first audio packet and keeps sending the rest of the microphone recording. Without pacing, the cancellation probe interrupts at response creation.
 
 ```bash
 python3 "$O/duplex.py" "$D" --url ws://127.0.0.1:8080/v1/realtime --paced \
@@ -240,6 +240,30 @@ python3 "$O/duplex.py" "$D" --url ws://127.0.0.1:8080/v1/realtime --paced \
 python3 "$O/compare.py" "$D/cli.wav" "$D/paced.wav"
 python3 "$O/duplex.py" "$D" --url ws://127.0.0.1:8080/v1/duplex --paced --cancel
 ```
+
+### Compare CPU and Vulkan
+
+Build both entry points once with `cargo build --release --locked --features vulkan`. Keep the fixture, thread count, KV precision and language weights fixed. The fixture sets seed 17, text temperature 0 and speech temperature 0.8. For a second run with greedy speech, set `tts_temperature` to 0 in the first JSON line for **both** backends. Always record the number of generated PCM samples. Sampling can change the amount of synthesis even when all language tokens agree.
+
+```bash
+live=(--model "$MINICPMO_LLM" --threads 8 --max-context 512 --kv-cache f32
+      --audio-mmproj "$MINICPMO_AUDIO" --tts-model "$M/tts/MiniCPM-o-4_5-tts-F16.gguf"
+      --tts-mmproj "$W")
+for mode in cpu vulkan; do
+  time target/release/rust-model-inference "${live[@]}" --compute "$mode" --duplex \
+    --temp 0 --seed 17 < "$D/input.jsonl" > "$D/$mode.jsonl"
+  python3 "$O/duplex.py" "$D" --events "$D/$mode.jsonl" \
+    --tokens "$D/tokens.jsonl" --output "$D/$mode.wav"
+done
+```
+
+Alternate the order for repeat runs. CLI time includes process startup and final audio drain. For server timing run `target/release/rust-model-server "${live[@]}" --compute "$mode" --host 127.0.0.1 --port 8080` for each policy. Use a fresh connection for every replay. Record the first request separately. Unpaced `session.closed` measures throughput with input available immediately. Paced `session.closed` includes the ten seconds of input. Subtract `response.created` from the first `response.audio.delta` for synthesis latency. Time from connection to first audio also includes listening and the model's decision.
+
+For the thread sweep, repeat the CLI test at 8, 12 and 16 threads on both backends. Rotate the starting thread count each round. For the separate low-contention run, check for other Rust inference, server and compiler processes before starting, once per second during a trial and at request boundaries. Start when the reported GPU utilization is below 90%. Keep trials with overlapping processes separate and repeat that configuration. Use three fresh server processes per device and weight file. Each serves an unpaced cold connection, an unpaced warm connection and a paced warm connection in that order. Leave tracing off while timing.
+
+For an equal-duration comparison, match the cumulative sample counts in `PCM samples per packet` to the corresponding `response.audio.delta` timestamps. The first three packets of this replay each contain 24,000 mono PCM16 samples. Compare the third timestamp across backends. The last packet can differ in length. To estimate how much extra buffering continuous playback would need, take the maximum of `arrival[i] - arrival[0] - sum(samples[:i]) / 24000` over all packets. This assumes immediate local playback once the buffer is full and excludes hardware latency.
+
+For a separate diagnostic run, prefix the command with `RMI_COMPUTE_TRACE=1`. Check the backend of `resident_decoder`, `minicpmo_microphone`, `minicpmo_conformer`, `minicpmo_dit` and `minicpmo_hift`. Use the maximum cumulative submission and static upload counters in that process. Imported read-only pages are excluded from static uploads. These counters do not measure physical memory traffic.
 
 To repeat the microphone check with F16 language KV, pass `--kv-cache f16` to the CLI and server. Build a separate reference from `duplex.cpp` with `conf.type_k = conf.type_v = GGML_TYPE_F16` and regenerate the token file. Compare each waveform with the corresponding CLI at that KV precision.
 
@@ -278,6 +302,68 @@ ffmpeg -v error -stream_loop -1 -i "$MINICPMO_WAV" -t 31 -ar 16000 -ac 1 "$D/win
 python3 "$O/audio.py" "$MINICPMO_AUDIO" "$D/window.wav" "$D/window.f32" --duplex
 MINICPMO_WAV="$D/window.wav" MINICPMO_STREAM_F32="$D/window.f32" \
   cargo test --release --locked --lib streaming_whisper_oracle -- --ignored --nocapture
+```
+
+### Three-turn interruption
+
+Concatenate two copies of the padded ten-second microphone input, the Daniel sample from the [speaker check](#run-comparisons) padded to twelve seconds, and 20 ms of silence. Send the 1,601 PCM16 packets at 20 ms intervals. Pause when twelve full seconds of input are waiting for decisions. At the first audio delta of response 2, send `{"type":"response.cancel","response_id":2}`. Keep reading and sending until the last packet, then finish the session. Check for 33 decisions, one cancellation, no deltas for the cancelled ID after acknowledgement and complete responses 1 and 3. Repeat with `--max-context 512` and `128`.
+
+To isolate timing differences between builds, set both temperatures to zero. Send one second of packets at a time and wait for the corresponding decision. After decision 18, wait for the first audio packet of response 2 if needed. Cancel before sending the next second and wait for the acknowledgement. Compare the text, every frame's token IDs and the PCM of the completed responses between builds.
+
+### Live server comparison
+
+Use an explicit question for this comparison. An isolated statement can yield only listen events. On macOS prepare the question as follows, then run the independent microphone and token commands from [Duplex replay](#duplex-replay) in this new directory.
+
+```bash
+Q="$D/question"
+mkdir -p "$Q"
+say -v Samantha -o "$Q/query.aiff" \
+  'The yellow umbrella costs seven dollars. How much does the yellow umbrella cost?'
+ffmpeg -v error -i "$Q/query.aiff" -ar 16000 -ac 1 -c:a pcm_s16le "$Q/query.wav"
+python3 "$O/duplex.py" "$Q" --prepare "$W/tokenizer_config.json" "$Q/query.wav"
+python3 "$O/audio.py" "$MINICPMO_AUDIO" "$Q/microphone.wav" "$Q/mic.f32" --duplex
+/tmp/cpmo-duplex "$MINICPMO_LLM" "$Q/mic.f32" "$Q/mask.txt" > "$Q/tokens.jsonl"
+```
+
+The unpadded PCM had 77,099 samples, or 4.8186875 s. Its SHA-256 was `0426645192af9eceeaf6431c96bf6fcb9357b0ed9b7432897d1c6a9387c95706`. A different system voice can change the duration. Recompute the end-of-input offset and the reference decisions in that case. Check the decision sequence without a reference voice first. Adding a voice changes the language prefix.
+
+For the Mandarin check, repeat the same commands in a separate directory with `say -v Tingting` and the question “黄色雨伞的价格是七元。请问这把雨伞多少钱？” The unpadded input had 80,427 samples. Its PCM16 SHA-256 was `0a15faa9ae976e74b19f2de5684fdc995e69ed62024946beda243ef3eff65c19`. Score each frame's complete ID list against its own language reference and also concatenate the text deltas. This separates a change in the emission time of a word from a change in the answer.
+
+For a separate first-audio measurement, use [OpenBMB/llama.cpp-omni at a64932ec](https://github.com/OpenBMB/llama.cpp-omni/tree/a64932ec615e1463158129feaf2f0752d0c07a2e) with all the official sidecars beside the language GGUF. Build the `llama-omni-server` target twice in Release with `GGML_ACCELERATE=OFF`, `GGML_BLAS=OFF` and `GGML_METAL=OFF` or `ON`. The CPU build prevents accidental offload by the TTS and Flow backends. The only source change in these runs was binding the server to `127.0.0.1` in `tools/server/server-omni.cpp`. That version otherwise listens on all interfaces. Run from a directory containing the original `tools/omni/assets`. Use one session per process.
+
+```bash
+# B points to the CPU or Metal build. Use 0 for CPU, 99 for Metal.
+"$B/bin/llama-omni-server" --offline -m "$MINICPMO_LLM" -ngl "$LAYERS" \
+  -c 4096 -t 8 --seed 17 --host 127.0.0.1 --port 8080
+```
+
+Send this initial message to `ws://127.0.0.1:8080/backend` and time the wait for `session.created`. Keep the default listen scale of 1. Use text temperature 0.01 on both servers for this comparison. At the pinned revision, [the WebSocket handler](https://github.com/OpenBMB/llama.cpp-omni/blob/a64932ec615e1463158129feaf2f0752d0c07a2e/tools/server/ws_handler.cpp#L250-L255) also passes text temperature to [the speech sampler](https://github.com/OpenBMB/llama.cpp-omni/blob/a64932ec615e1463158129feaf2f0752d0c07a2e/tools/omni/omni.cpp#L3189-L3244). A zero value selects greedy speech even with `tts_temperature` set to 0.8. Keep the other fixtures at text temperature zero for their deterministic ID comparisons.
+
+```json
+{"type":"session.init","payload":{"mode":"full_duplex","use_tts":true,"config":{"temperature":0.01,"tts_temperature":0.8,"listen_prob_scale":1}}}
+```
+
+Start the input clock after that event, or after `session.updated` for Rust. Use the same ten one-second units from `input.jsonl` for both servers, one per second with the first at 1 s. Read responses while sending. Send the Rust append messages unchanged. For the upstream server convert each unit to little-endian F32 and wrap it as follows.
+
+```python
+pcm = np.frombuffer(base64.b64decode(unit["audio"]), "<i2").astype("<f4") / 32768.0
+message = {"type": "input.append", "input": {"audio": base64.b64encode(pcm).decode()}}
+```
+
+Record the first nonempty upstream `kind=audio` or Rust `response.audio.delta`. Count a missing packet as a miss. Check that the first packet has finite samples and nonzero RMS after decoding F32 upstream or PCM16 in Rust. Its timestamp includes any leading padding. The upstream server lacks the Rust final drain event, so compare only first audio across runtimes. Record the time from connection and the time from the start of the input clock separately. For this fixture subtract 4.8186875 s from the latter to measure the wait after the question.
+
+Check the words in the audio as well as the text. For an estimate of when speech starts, split the concatenated 24 kHz waveform into 480-sample windows. Find the first three consecutive windows whose RMS values each reach 10% of the loudest window. Reject a near-silent clip if no window exceeds −45 dBFS. Start each packet at the later of its arrival and the end of the previous packet. Add the first qualifying window's offset within its packet to that start time. This estimates playback on an ideal client, without device latency.
+
+The servers use their own system prompts, sampling and turn policies. Upstream includes a reference WAV in the language prompt. Match it with the upstream recording, 4,096 positions and F16 KV. Set `OMNI` to the path of the upstream checkout and `mode` to `cpu` or `vulkan`. In the first line of `$Q/voice/input.jsonl`, change `temperature` to 0.01 and leave `tts_temperature` at 0.8. Send the update and ten units to `/v1/realtime` on the same schedule. Send `session.finish` after the last unit.
+
+```bash
+mkdir -p "$Q/voice"
+python3 "$O/duplex.py" "$Q/voice" --prepare "$W/tokenizer_config.json" "$Q/query.wav" \
+  --reference "$OMNI/tools/omni/assets/default_ref_audio/default_ref_audio.wav"
+target/release/rust-model-server --model "$MINICPMO_LLM" --threads 8 --max-context 4096 \
+  --kv-cache f16 --compute "$mode" --audio-mmproj "$MINICPMO_AUDIO" \
+  --tts-model "$M/tts/MiniCPM-o-4_5-tts-F16.gguf" --tts-mmproj "$W" \
+  --host 127.0.0.1 --port 8080
 ```
 
 ## Scoring

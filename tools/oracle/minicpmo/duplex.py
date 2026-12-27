@@ -180,11 +180,15 @@ def compare(events, args):
     assert (
         response[0]["type"] == "response.created"
         and response[-1]["type"] == "response.done"
+        and not response[-1].get("incomplete")
     )
     assert {e["response_id"] for e in response} == {1}
     audio = [e for e in response if e["type"] == "response.audio.delta"]
     assert [e["seq"] for e in audio] == list(range(1, response[-1]["frames"] + 1))
-    pcm = b"".join(base64.b64decode(e["delta"], validate=True) for e in audio)
+    packets = [base64.b64decode(e["delta"], validate=True) for e in audio]
+    assert all(packet and len(packet) % 2 == 0 for packet in packets)
+    print("PCM samples per packet", [len(packet) // 2 for packet in packets])
+    pcm = b"".join(packets)
     samples = np.frombuffer(pcm, dtype="<i2")
     assert len(samples) > 24000 and np.std(samples) > 10
     text = "".join(e["delta"] for e in response if e["type"] == "response.text.delta")

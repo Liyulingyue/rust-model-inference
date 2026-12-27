@@ -2,7 +2,213 @@
 
 **Experimental** · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. [File hashes](pins.json) · [Reproduction](README.md) · [CLI and HTTP examples](../../../docs/develop/MINICPMO.md) · [Timings](performance.json).
 
+## Live GPU path
+
+The speech session needs both normalized rows for known continuations and the latest hidden row during generation. The previous projection path kept the KV cache on the host to obtain them. The resident Qwen3 decoder now exposes the final residual rows of a single prefill and the normalized last row. The caller splits long continuations into batches of 32. The last two control tokens of a duplex unit need no logits. A resident session includes them in the next prefill, counts them when evicting history and replaces them on interruption.
+
+The MiniCPM-o model signature selects the Apple fast tier in Auto, file-backed projection bindings and the short Q8 kernel for speech, offline requests and scoring. Other Qwen3 models retain their previous defaults. The native Q8 kernel needs 32-lane subgroups with arithmetic and shuffle, a width divisible by 64 and at most 64 input rows. Each subgroup computes four columns and up to 16 rows. A pair of lanes shares two 34-byte blocks. The lanes exchange partial integer dots before applying the block scale, keeping the original F32 reduction order. Scaling the partial dots first was slightly faster in a prototype, but changed a decision with an image and reference voice. Q4_K uses a four-row kernel on batches larger than two. It skips entire workgroups outside the narrower K and V outputs in grouped projections. A trial that also grouped Q6_K in fours passed projection tests but raised the teacher-forced Q4_K_M TTS hidden error to 0.06560, above 0.05. Retaining pairs for Q6_K brought this back to 0.02870. Complete aligned read-only pages can be imported on Apple unified memory. Ineligible ranges use ordinary uploads.
+
+Streaming Whisper runs both convolutions, 24 encoder layers and the projector in one submission per input second. CPU pooling provides ten rows. The speech renderer submits both Conformer rates together, runs the two guidance branches in one submission per Euler step and dispatches the HiFT residual blocks once per rate. Each voice keeps its own prompt and history. New keys, values and filter tails commit after readback so Auto can retry with host state. Voice preparation can overlap microphone processing. A reference prompt uses bidirectional attention, so the encoder processes all its rows at once, up to 500 Mel frames. The TTS decoder, speaker encoder, signal preparation, pitch, excitation, upsampling and inverse STFT retain CPU work.
+
+When all 36 S3 block projections use F16 or F32, the two input convolutions, six bidirectional blocks with rotary embeddings and centered depthwise filters, and final projection run in one submission. BF16 and quantized matrices retain the per-projection path. A mixed fixture with only the last block's attention output changed to BF16 selected this path and matched 93/93 reference codes on all three policies.
+
+### Alignment after the change
+
+The optimized test profile on M3 Max passed 28 checks for each of two language files and three policies, including ten file-backed checks per combination. These use the original fixtures and tolerances below. The raw language target remains diagnostic. Errors are relative L2. Logits cover all 16 teacher-forced steps. The greedy run starts from text and computes its own language rows.
+
+| Language | Policy | Raw language | Semantic | Fused input | TTS hidden | Logits | Greedy codes |
+|---|---|---:|---:|---:|---:|---:|---|
+| Q4_K_M | CPU | 0.09219 | 0.04650 | 0.001552 | 0.04139 | 0.01337 | 16/16 |
+| Q4_K_M | Auto | 0.08736 | 0.04125 | 0.001377 | 0.02882 | 0.01232 | 16/16 |
+| Q4_K_M | Vulkan | 0.08736 | 0.04125 | 0.001377 | 0.02870 | 0.01228 | 16/16 |
+| Q8_0 | CPU | 0.04016 | 0.01748 | 0.000583 | 0.01838 | 0.005488 | split at 1 |
+| Q8_0 | Auto | 0.03902 | 0.01532 | 0.000511 | 0.01114 | 0.004008 | 16/16 |
+| Q8_0 | Vulkan | 0.03902 | 0.01532 | 0.000511 | 0.01106 | 0.004029 | 16/16 |
+
+Q4_K_M raw hidden rows still exceed 0.05. On this Q8_0 probe both GPU policies now select 1490 at the first step. CPU still selects 770. With the reference language rows all six runs match 16/16 codes. Preserve the original first-divergence check for hardware and policies where those two codes exchange rank.
+
+For a sensitivity check, rebuild [duplex.cpp](duplex.cpp) with only `conf.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED` added before creating the context. Run both versions with `--speech` and compare the four 4,096-element rows. The default reference enabled Flash Attention and reproduced the original rows. Switching it off kept the prompt IDs identical and moved the reference by 0.08612 on Q4_K_M and 0.03768 on Q8_0. Against the disabled setting, Q4_K_M measured 0.09353 on CPU and 0.08725 on both GPU policies. Q8_0 measured 0.03890 and 0.03774 respectively. The main comparison retains the default reference and the original target.
+
+| Policy | Max Mel L2 over four chunks | Continuous 83,520-sample PCM L2 | First cloned Mel L2, F32 S3 |
+|---|---:|---:|---:|
+| CPU | 6.44e-7 | 0.001206 | 1.10e-6 |
+| Auto | 4.64e-7 | 0.000813 | 1.04e-6 |
+| Vulkan | 4.61e-7 | 0.001862 | 1.06e-6 |
+
+Both device policies produced ten Whisper rows per second. Relative L2 was 2.48e-6 for two seconds and 2.43e-6 for 31 seconds, covering waveform eviction and the 30-second attention reset. The fixed-noise waveform comparison isolates acoustic drift from the different code sequences possible during sampling.
+
+The offline Whisper path reuses the same convolutions and 24 encoder blocks. It recomputes each layer’s KV for the clip and attends in 50-row windows, including a final partial window. Against the [independent CPU reference](audio.py), inputs of 1,600, 16,001, 17,413 and 480,000 samples produced exactly 1, 10, 11 and 300 pooled rows. The maximum relative L2 was 3.68e-6 for Vulkan and Auto, and 8.45e-4 for CPU. The 37-row transcription fixture measured 2.54e-6 on both device policies.
+
+After patch extraction, the 27 SigLIP blocks and the 64-query resampler share one submission per tile. Against the independent red-tile fixture, the final rows had relative L2 of 0.005719 on Vulkan and 0.005763 on CPU. In a Q4_K_M image CLI probe, moving the resampler into that submission reduced the process total from 25 submissions to 19. Static uploads fell from 405,460,032 to 228,250,688 bytes and reads to the host from 92,529,868 to 35,382,476 bytes. Both runs already used the resident language and vision paths.
+
+The speaker and S3 probe and the first cloned chunk were also checked with each BF16, F16, Q8_0, Q6_K, Q5_K and Q4_K S3 export. Across seven formats and three policies all 93 ternary codes agreed with the matching ONNX reference. The largest first-chunk Mel error was 1.28e-6. The 8,000-, 17,023- and 160,000-sample probes all passed on all three policies, with a maximum first-chunk error of 2.13e-6.
+
+On the ten-second reference test, preparing the cloned prompt and comparing its next chunk, including the separate frontend test, took 729 cumulative Vulkan submissions with a 27-code batch limit, 94 with full-length batches, and 18 after grouping S3. In the last two runs, static uploads dropped from 988,390,464 to 1,336,384 bytes, the tracked allocation peak remained 779,419,824 bytes and 250/250 codes matched. The grouped projection's pre-quantization error was 6.41e-6. These counters exclude the host process and do not measure physical GPU memory use.
+
+### Q8 projection follow-up
+
+At `9f6b8284` the Apple Q8 shader flips the sign bit of each byte and inserts the biased value into a float with exponent 23. The spacing is exactly one there. Subtracting 2²³ + 128 recovers the signed integer. The two lanes keep the same partial dot product, scaling and reduction order. The non-owner masks its scale once per block, outside the loop over prompt rows. The hardware test's synthetic weights cover every byte value at every position in a packed word. Projection results are still checked by relative L2.
+
+The Q8_0 language file contains 254 Q8_0 and 145 F32 tensors. Q4_K_M contains 217 Q4_K, 37 Q6_K and 145 F32 tensors. It does not select this shader. The six sets of 28 checks above were rerun after the shader update. All six passed, with the same measured errors and speech codes. The three new hardware tests and the six existing hardware and model checks passed as well.
+
+In a separate `release-fast` experiment, four shader variants rotated through the same CLI replay in eight balanced rounds. All 32 outputs contained 78,720 samples and had the same WAV digest. The previous shader took 5.059 s at the median. Masking alone took 4.890 s and changing both operations took 4.766 s, with a median paired reduction of 5.3%. A separate one-row pipeline took 4.735 s. The shipping implementation keeps a single Q8 shader.
+
+### Mandarin frame boundary
+
+The [Mandarin question](README.md#live-server-comparison) asks the price of a yellow umbrella. The release CLI matched all ten frames and 24 IDs on both language files and all three policies at `ea99af22`. It answered “这把黄色雨伞的价格是七元。” The same-policy WebSocket replays returned the same text and audio.
+
+A separate `release-fast` diagnostic on Q4_K_M showed why the frame comparison matters. Both GPU policies delayed “七” from the seventh input unit to the eighth while preserving the answer and the ten listen/speak decisions. The first 16 rows with a common prefix had relative logit L2 of 0.02954. At the split, the reference scored token 99612 at 25.01071 and the chunk terminator at 24.93825. The corresponding GPU scores were 25.03105 and 25.03895. CPU matched all 24 IDs. This diagnostic used temporary tracing in a separate build.
+
+### Last speech packet
+
+The Q4_K_M CPU recording had a very short final syllable. The [transcription checks](entrypoints.md#checking-the-words-in-the-generated-wavs) sometimes missed “元”. In a diagnostic copy of `9f6b8284` we recorded the speech codes passed to `Stream::decode`. We then increased the last unit's budget from 25 to 50 without changing the microphone, language IDs, earlier speech chunks or seed. Q4_K_M CPU sampled EOS immediately after its 25th final code, with probability 0.947. Its PCM was identical with both budgets. The upstream Python duplex loop draws up to 26 codes and discards the last draw. We retained its 25-code output limit.
+
+For an independent check we passed the captured codes to the original Step-Audio2 Flow and HiFT modules used by [speech.py](speech.py). Use the default speaker cache, the five Euler steps, the same Flow noise (seed 17, 156 × 80 values placed after the 302 cached frames) and excitation noise (seed 18). The first Mandarin unit supplied 15 codes, the next two 25 each. The reference processed windows of 15, 28, 28 and 3 codes, retaining three lookahead codes each time before the final flush. We used the original eight-frame overlap and left-padded the first non-final packet to one second.
+
+All six 25-code diagnostic replays reproduced the release PCM. Each had 24,000, 24,000, 24,000 and 6,720 samples per packet. The table compares decoded Rust PCM16 against float reference output, including the final 280 ms separately.
+
+| Question | Language | Policy | Whole PCM relative L2 | Last packet relative L2 | Codes emitted in last unit with budget 50 |
+|---|---|---|---:|---:|---:|
+| Mandarin | Q4_K_M | CPU | 0.000466 | 0.000627 | 25 |
+| Mandarin | Q4_K_M | Vulkan | 0.000502 | 0.000275 | 26 |
+| Mandarin | Q8_0 | CPU | 0.000365 | 0.000295 | 25 |
+| Mandarin | Q8_0 | Vulkan | 0.000382 | 0.000344 | 25 |
+| English | Q4_K_M | CPU | 0.000772 | 0.001528 | 25 |
+| English | Q8_0 | Vulkan | 0.000748 | 0.000754 | 25 |
+
+The same short ending was audible with the independent acoustic renderer. This isolates the issue from packet loss and waveform cropping in the Rust transport. A matching transcript or waveform alone cannot guarantee clear pronunciation.
+
+### Live timing
+
+The [release build](performance.json) at `ea99af22` was tested on a 40-core M3 Max with 64 GiB of unified memory. The CLI and server executables were byte-identical on a repeat build. Timing runs used eight threads and disabled compute tracing. Each entry below is a median of three runs in seconds. The input is the same ten-second microphone replay on both quantizations. CLI runs include process startup and draining the last speech packet. Each server handled one cold request, three unpaced and three paced replays, then two cancellation checks. The cold request and cancellations are excluded from the medians.
+
+| Language | Policy | CLI | CLI greedy voice | Unpaced WS | Paced WS | Connection to first PCM | Decision to first PCM |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Q4_K_M | CPU | 13.571 | 9.809 | 9.441 | 12.029 | 6.833 | 0.965 |
+| Q4_K_M | Vulkan | 5.730 | 5.862 | 4.638 | 10.229 | 5.901 | 0.498 |
+| Q4_K_M | Auto | — | — | 4.470 | 10.259 | 6.278 | 0.844 |
+| Q8_0 | CPU | 10.804 | 7.626 | 12.042 | 14.821 | 7.916 | 1.529 |
+| Q8_0 | Vulkan | 5.525 | 5.732 | 4.489 | 10.247 | 5.942 | 0.520 |
+| Q8_0 | Auto | — | — | 6.617 | 10.234 | 6.429 | 1.014 |
+
+Unpaced clients send all input as quickly as the socket accepts it. Paced clients send 20 ms of audio every 20 ms. Both columns end at `session.closed`. The two rightmost columns are paced. Decision latency starts at `response.created`. Connection latency also includes waiting for the speaker. The first packet can contain padding. These are application timestamps on loopback, without a physical microphone or speaker.
+
+Every completed replay used the same ten control decisions and the same 24 (Q4_K_M) or 21 (Q8_0) reference IDs. With speech temperature 0.8, Q4_K_M generated 97,920 samples on CPU and 93,120 on Vulkan and Auto. With greedy speech the CLI produced 100,800 and 98,880 samples on CPU and Vulkan. Q8_0 produced 78,720 samples in both cases. The CLI and the CPU and Vulkan WebSocket sweeps started without another Rust inference or compiler process. Some later trials, including Auto, overlapped other applications. The [run records](performance.json) include background load samples.
+
+#### Equal output duration
+
+A second sweep reversed the order of the six servers and recorded every packet length. Each served one cold request, three unpaced requests and three paced requests. In all 42 replays, the first three packets were 24,000 samples each. Only the fourth packet varied in length. The table uses the three paced trials per server. Arrival times start at connection. The last two columns estimate additional buffering from the observed arrival times, using the [24 kHz playback calculation](README.md#duplex-replay).
+
+| Language | Policy | Median first packet (s) | Median 72,000 samples (s) | Median buffer (s) | Worst buffer (s) |
+|---|---|---:|---:|---:|---:|
+| Q4_K_M | CPU | 6.847 | 10.963 | 2.085 | 2.327 |
+| Q4_K_M | Vulkan | 5.866 | 7.945 | 0.055 | 1.942 |
+| Q4_K_M | Auto | 9.712 | 11.693 | 0.062 | 0.323 |
+| Q8_0 | CPU | 7.091 | 11.844 | 2.513 | 3.329 |
+| Q8_0 | Vulkan | 5.902 | 7.866 | 0.119 | 0.136 |
+| Q8_0 | Auto | 6.679 | 8.299 | 0.000 | 0.434 |
+
+Other workloads were active during this sweep. Vulkan beat CPU at the same output duration on both files by median arrival time. Individual results varied. The slowest Q4_K_M Vulkan replay reached the third packet at 12.568 s, and the median Q4_K_M Auto run was slower than CPU. A short median buffer is insufficient to guarantee gapless playback.
+
+#### Comparison with OpenBMB's Live server
+
+The first tests at text temperature zero measured packet delivery even when the speech was unusable. We retained the original records in `live.question` and `q8_followup.question` for diagnosis. Use [the repeat with audible speech](#first-audio-from-the-live-servers) for speed comparisons.
+
+The upstream [speech sampler](https://github.com/OpenBMB/llama.cpp-omni/blob/a64932ec615e1463158129feaf2f0752d0c07a2e/tools/omni/omni.cpp#L3189-L3244) uses greedy speech when the text temperature is zero. Four sweeps on CPU and Metal gave the correct price in the text but every one of the 48 upstream recordings of speech codes had the same failure. The first code was followed by 51 copies of 4299. In a separate capture of the packets from the last 12 of those sessions, the loudest 20 ms window in each output was between −48.7 and −45.4 dBFS. Listening to the waveforms revealed a click followed by near silence. Even a nonzero first-packet RMS allowed these through. The Rust recordings in this capture contained the answer.
+
+We set text temperature to 0.01 on **both** servers and kept speech temperature at 0.8. This enabled the upstream speech sampling path. We checked the actual recordings before using the new packet times. The original Rust CLI, WebSocket and ID tests still use zero text temperature.
+
+The earlier CLI implementation at `74ee37e6` took 67.125 s on Q4_K_M Vulkan and 18.825 s on Q8_0 Vulkan in a separate three-run sweep, compared with 10.537 and 7.372 s on CPU. The Q4_K_M Vulkan output was 88,320 samples on that revision. The input, reference IDs and setup match the default CLI replay. Background load varied between sweeps. Use the within-revision CPU and Vulkan measurements to judge speed.
+
+### Final release timing
+
+We ran [the same replay](README.md#compare-cpu-and-vulkan) at `9f6b8284`. During the first set of 60 processes, no other Rust inference, server or compiler process was visible at launch, in one-second checks or at request boundaries. Overall GPU utilization before launch ranged from 0% to 87%. The host was shared. [The measurements](performance.json) under `q8_followup` summarize this set and the separate runs with other Rust jobs. The `repeat` section contains individual measurements from an independent rebuild. We reran the benchmarks after a local build-cache cleanup removed the first run's detailed logs.
+
+The 60 processes handled 48 CLI invocations and 36 WebSocket connections. Each entry is a median of three trials in seconds. CLI times include startup and final audio drain. The greedy CLI and WebSocket tests use eight threads. For each server the first connection is cold and the next two are warm. Unpaced times give the cost of processing ten seconds of input as quickly as possible.
+
+| Language | Policy | CLI 8 threads | CLI 12 | CLI 16 | Greedy CLI | Cold unpaced | Warm unpaced | Warm paced |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Q4_K_M | CPU | 12.784 | 11.483 | 12.175 | 10.194 | 10.231 | 9.406 | 12.333 |
+| Q4_K_M | Vulkan | 5.560 | 6.923 | 6.177 | 4.797 | 4.322 | 4.202 | 10.238 |
+| Q8_0 | CPU | 8.999 | 8.929 | 10.335 | 7.663 | 7.175 | 7.361 | 10.735 |
+| Q8_0 | Vulkan | 4.729 | 9.259 | 5.712 | 4.592 | 4.317 | 4.169 | 10.221 |
+
+At eight threads, CPU time divided by Vulkan time was 2.30 and 1.90 for CLI, and 2.24 and 1.77 for warm unpaced WebSockets, in Q4_K_M and Q8_0 order. Output lengths were unchanged from `ea99af22`. Q4_K_M Vulkan generated 0.20 s less audio than CPU at speech temperature 0.8. Q8_0 generated exactly 78,720 samples on both devices. Q8_0 at twelve threads was the exception in the CLI sweep. Its three Vulkan times were 4.643, 9.259 and 10.055 s versus 7.781, 12.513 and 8.929 s on CPU.
+
+#### Same amount of audio
+
+The first three packets each contain 24,000 samples. The third arrival therefore measures the same amount of audio on both devices. These trials use 20 ms pacing. All values are in seconds. Buffer estimates assume immediate local playback as described in the [replay instructions](README.md#compare-cpu-and-vulkan).
+
+| Language | Policy | First packet from connection | 72,000 samples from connection | Decision to first packet | Median buffer | Largest buffer |
+|---|---|---:|---:|---:|---:|---:|
+| Q4_K_M | CPU | 6.854 | 11.060 | 1.007 | 2.233 | 2.471 |
+| Q4_K_M | Vulkan | 5.845 | 7.894 | 0.428 | 0.030 | 0.049 |
+| Q8_0 | CPU | 6.521 | 10.102 | 0.651 | 1.691 | 1.704 |
+| Q8_0 | Vulkan | 5.879 | 7.812 | 0.450 | 0.110 | 0.111 |
+
+#### Shared workstation
+
+A separate rotation through 8, 12 and 16 threads used three fresh CLI processes per cell. Other Rust inference or compiler processes were visible at the start of 18 of the 36 runs. Median times include loading the model and draining the audio.
+
+| Threads | Q4_K_M CPU | Q4_K_M Vulkan | Q8_0 CPU | Q8_0 Vulkan |
+|---:|---:|---:|---:|---:|
+| 8 | 11.384 | 6.046 | 7.185 | 4.171 |
+| 12 | 10.423 | 4.522 | 7.876 | 4.718 |
+| 16 | 13.169 | 4.840 | 9.555 | 5.910 |
+
+Contention can reverse the result. In one sweep, 28 of 42 completed WebSocket replays began with another process visible. The warm unpaced medians for Vulkan were 23.506 s and 27.386 s on Q4_K_M and Q8_0, versus 9.996 s and 8.668 s for CPU. The last paced Q8_0 Auto trial also overlapped a local diagnostic run. Reversing the order of the six servers in another sweep gave Vulkan medians of 3.625 s and 4.499 s. The paced Vulkan client received 72,000 samples in 7.772 s and 7.752 s. The second Q8_0 Auto paced test took 10.187 s to close with the first packet at 5.777 s.
+
+#### First audio from the Live servers
+
+In the [matched test](README.md#live-server-comparison), all four backends received the same 4.8187-second English question, padded to ten seconds, and the same 6.016-second reference voice. We used the same language GGUF, F16 language KV, a 4,096-token context, eight threads, text temperature 0.01 and speech temperature 0.8. Each server process handled one connection. We alternated the two runtimes and both weight files. The reference was [OpenBMB/llama.cpp-omni at a64932ec](https://github.com/OpenBMB/llama.cpp-omni/tree/a64932ec615e1463158129feaf2f0752d0c07a2e) with Metal or CPU and a CPU vocoder.
+
+Connection timing includes the handshake and session initialization, excluding server startup. The upstream server does more work before accepting input. At that point the client started the microphone clock and sent one-second units at one-second intervals. The end of the question is 4.8186875 s after microphone start. The upstream protocol has no equivalent of the final Rust drain event. The prompts, sampling rules, wording of the replies and packet sizes differ.
+
+Each cell is the median of three sessions in seconds. Eleven of the 24 sessions overlapped another Rust job. The playback estimate uses the first three consecutive 20 ms windows reaching 10% of peak window RMS. Playback can only start after the corresponding packet arrives. The calculation includes preceding silence and gaps between packets. It excludes hardware delay.
+
+| Language | Runtime | Connection to first packet | Question end to first packet | Offset in waveform | Question end to estimated speech | Connection to estimated speech |
+|---|---|---:|---:|---:|---:|---:|
+| Q4_K_M | llama.cpp-omni CPU | 15.143 | 5.388 | 0.280 | 5.668 | 15.423 |
+| Q4_K_M | llama.cpp-omni Metal | 9.268 | 1.964 | 0.340 | 2.304 | 9.608 |
+| Q4_K_M | Rust CPU | 13.795 | 8.974 | 0.760 | 9.734 | 14.555 |
+| Q4_K_M | Rust Vulkan | 6.848 | 2.027 | 1.080 | 3.258 | 8.079 |
+| Q8_0 | llama.cpp-omni CPU | 20.165 | 6.513 | 0.240 | 6.753 | 20.405 |
+| Q8_0 | llama.cpp-omni Metal | 12.048 | 2.944 | 0.260 | 3.204 | 12.308 |
+| Q8_0 | Rust CPU | 14.496 | 9.675 | 0.700 | 10.375 | 15.196 |
+| Q8_0 | Rust Vulkan | 6.940 | 2.117 | 0.740 | 2.857 | 7.680 |
+
+The first Rust packet was 24,000 samples. The first upstream packet was 20,160. Q4_K_M Vulkan reached the speech threshold in the second packet. Measured from question end, it took 0.95 s longer than Metal to reach that point. Q8_0 Vulkan reached it 0.35 s sooner than Metal. Changing the threshold to 5% or 20% shifted this estimate by at most 20 ms.
+
+All 24 sessions returned the right price in text. We listened to all eight distinct recordings. Both Q4_K_M and Q8_0 transcribed “seven dollars” from every recording, with and without a half-second of trailing silence. Some final consonants sounded short. A repeat with the last speech budget raised from 25 to 50 codes added one code for Q4_K_M CPU and none on the other three Rust configurations. The 25-code diagnostic runs reproduced the corresponding WebSocket PCM.
+
+#### Repeat after rebuilding
+
+The build directory changed and the new executable hashes differ from the earlier build. The Rust sources and compiler options were unchanged. A second build in the new directory produced identical binaries. The six embedded compute shaders, six device traces and eight distinct question waveform digests were checked again. Both GPU policies still ran the language decoder, microphone, Conformer, DiT and HiFT residuals on Vulkan.
+
+The [repeat records](performance.json) retain every run, including contention. The first 16 runs revisited the slower Q8_0 result at twelve threads. We alternated which backend started each pair. Vulkan finished first in all eight pairs with 78,720 samples on both devices. Median time was 9.978 s for CPU and 5.248 s for Vulkan. The median of the eight paired speed ratios was 1.98. Other Rust jobs ran during every pair.
+
+In a separate 84-request replay, 54 of 60 processes had contention or started with GPU utilization at least 90%. The table gives medians of three trials in seconds at eight threads.
+
+| Language | Policy | CLI | Warm unpaced | Warm paced | Paced first packet | Paced 72,000 samples |
+|---|---|---:|---:|---:|---:|---:|
+| Q4_K_M | CPU | 9.650 | 11.509 | 12.529 | 7.038 | 11.471 |
+| Q4_K_M | Vulkan | 5.616 | 4.802 | 10.250 | 6.000 | 8.542 |
+| Q8_0 | CPU | 7.270 | 6.963 | 10.595 | 6.333 | 9.930 |
+| Q8_0 | Vulkan | 7.057 | 4.802 | 10.232 | 5.997 | 8.401 |
+
+The matched 24-session comparison also ran under load. From the end of the question, estimated playback started after 6.23 s on upstream CPU, 2.31 s on Metal, 11.91 s on Rust CPU and 3.23 s on Rust Vulkan with Q4_K_M. With Q8_0 the corresponding times were 6.93, 3.70, 8.42 and 3.61 s. A separate zero-temperature control reproduced the four upstream failures, each with 51 repeated codes. Use the positive-temperature runs for speech latency.
+
+### Shared code and regression checks
+
+The decoder recognizes MiniCPM-o by its model metadata, image token and embedding shape. Startup validation, CLI scoring and HTTP generation all use the same selection rule. The session can read normalized and residual rows for its caller without running a second forward pass. File mappings keep their owners until pending work finishes. Dispatch checks the precision tier, layout, active expert count and supported subgroup operations before selecting a short kernel. The F16 and F64 capability labels in the startup log now match the queried device fields.
+
+On the same host, compare `74ee37e6` and this change with `cargo test --locked --profile release-fast --lib` and again with `--features vulkan`. The default run had 2,525 passes, two failures and 212 ignored on both revisions. The Vulkan run had 2,732 passes and seven failures on both. The ignored count rose from 498 to 501. All three added hardware tests ran separately and passed, including F16 and F32 KV rewinds, imported partial pages, and Q4_K and Q8_0 batches of 1, 2, 3, 11, 13, 15, 16, 17, 28, 31, 32, 33, 63 and 64 rows. All 187 shader modules passed the repository check with the CI compiler (glslang 16.2). Local glslang 16.7 reports a module difference for the unchanged `f32_dot_scale` shader.
+
+The failing test names match by build. Both builds fail the Qwen3 ASR `full_attention_reduces_values_like_ggml_f32_dot` and `ops::attention_value` bitwise comparisons. The Vulkan build additionally fails the two Z-Image NEON tests for attention and SiLU and the three Nemotron-H SSM comparisons for dt, norm and scan. Their thresholds and implementations are unchanged.
+
 ## Speech, voice cloning and duplex
+
+The following initial measurements use `74ee37e6`, before resident speech decoding. The component contracts and tolerances also apply to the optimized path.
 
 Measured on 2026-12-26 with the official Q4_K_M and Q8_0 language GGUFs, F32 language KV, and the same auxiliary files on CPU, Auto and Vulkan. The checks below separate the numerical agreement of each stage from the behavior of a complete, freely generated answer. The references import the original Torch layers, execute ONNX on CPU or run CPU llama.cpp at `7d7f0287530bc8981690f361d8c1627dbae1c99a`. None of those runtimes ships in the inference path.
 
@@ -263,7 +469,7 @@ The duplex interface accepts input and cancellation during synthesis. It uses on
 | Reference voice in F32, F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K | Implemented | [Matching-weight and transport checks](entrypoints.md). Full precision is the default. |
 | Q4_0, Q4_1, Q4_K_S, Q5_0, Q5_1, Q5_K_S, Q5_K_M, Q6_K and F16 language releases | Shared GGUF loader, compatibility unconfirmed | No real-file tests on these releases. Only Q4_K_M and Q8_0 were available in this checkout. |
 | Native full safetensors model | No runtime loader or complete conversion | The fourth shard is used only by the independent TTS reference. Full BF16 language quality loss is unmeasured. |
-| Device-resident speech | Partial | The shared resident language path does not export the required rows. The TTS decoder and waveform synthesis still use the host. No other GPU hardware tested. |
+| Device-resident speech | Partial | The resident language path exposes hidden rows. Streaming Whisper, Conformer, DiT and HiFT residual blocks have device paths. The TTS decoder and parts of waveform synthesis still use the host. Only Apple M3 Max tested. |
 | Video audio and interruption | Sampled frames or microphone units with optional image, explicit cancellation | Offline video uses up to eight frames and a separately supplied audio track. No automatic barge-in, echo cancellation or continuous camera capture was tested. |
 
 Voice-identity scoring uses two local synthetic voices and a few short utterances. No broad language, human listening or latency study was run. JEV applies to the text answer under its media context. Direct waveform generation has no answer-choice probabilities.

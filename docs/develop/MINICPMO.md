@@ -4,7 +4,7 @@
 
 [原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5) · [GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5-GGUF) · [实测矩阵](../../tools/oracle/minicpmo/validation.md)
 
-本适配使用官方 GGUF。实测语言权重为 Q4_K_M 和 Q8_0，未实现直接加载整套原始 safetensors。语音和双工功能处于实验阶段，首次使用建议先在 CPU 上运行下文的示例。
+本适配使用官方 GGUF。实测语言权重为 Q4_K_M 和 Q8_0，未实现直接加载整套原始 safetensors。语音和双工功能处于实验阶段。下文的默认构建适用于 CPU。在 Apple Silicon 上跑 Live 可在构建时加上 `--features vulkan`，运行时使用 `--compute auto` 或 `--compute vulkan`，详见[实测延迟](#live-实测延迟)。
 
 ## CLI
 
@@ -132,7 +132,7 @@ with urlopen(req) as reply:
 
 ```sh
 "$CLI" --model "$L" --audio-mmproj "$A" --tts-model "$T" --tts-mmproj "$W" \
-  --compute cpu --threads 8 --duplex < microphone.jsonl > events.jsonl
+  --compute auto --threads 8 --max-context 512 --duplex < microphone.jsonl > events.jsonl
 ```
 
 **长连接要边发边收。** 以每包 20 毫秒为例，每包包含 320 个样本，即编码前的 640 字节。累计送入 50 包对应一次决策。客户端可用已送出的完整秒数减去收到的决策数估计积压。实测积压达到 12 秒时暂停送音，等下一条决策再继续，可以给尾包和网络延迟留出余量。若收到 `Microphone queue full`，该包未入队，请保留并按顺序重发。暂停送音时仍需接收事件，打断命令可立即发送。
@@ -142,40 +142,69 @@ with urlopen(req) as reply:
 | `session.update` | 在第一个完整输入单元前发送。可设 `seed`、`temperature`（默认 0.7）、`tts_temperature`（默认 0.8）、`reference_audio`。 |
 | `input_audio_buffer.append` | `audio` 是 1–16000 个 16 kHz 单声道、无 WAV 头的小端 PCM16 样本的 Base64。小包累计至 1 秒自动处理。配置 `--mmproj` 后可随一个单元发送一张 Base64 `image`。 |
 | `input_audio_buffer.clear` / `input_audio_buffer.commit` | 丢弃未满一秒的输入，或将它补零提交。 |
-| `response.cancel` | 指定正在播放的 `response_id`。收到 `response.cancelled` 后丢弃本地尚未播放的该轮音频，可继续送入下一轮语音。 |
+| `response.cancel` | 指定最早一条尚未结束的 `response_id`。收到 `response.cancelled` 后丢弃本地尚未播放的该轮音频，可继续送入下一轮语音。 |
 | `session.finish` | 结束输入，补齐尾包并排空已生成语音。CLI 的 EOF 也结束输入。 |
 
 服务端先发 `session.created`，随后逐秒发送 `input_audio_buffer.decision`，其中 `action` 是 `listen` 或 `speak`。回复按 `response_id` 分组，由 `response.created`、`response.text.delta`、`response.audio.delta`、`response.done` 组成。音频 `delta` 是按 `seq` 排序的 Base64 PCM16（24 kHz 单声道）。半途停止送音时 `incomplete:true` 表示这轮尚未遇到模型的轮次结束标记。`session.closed` 表示已排空。模型正在说话时沿用官方显式模式的轮次约束，用户打断请主动发 `response.cancel`。客户端还需处理 `error` 和网络断线。可运行的分包、打断和回放示例见 [duplex.py](../../tools/oracle/minicpmo/duplex.py)。
 
+语音合成积压时，下一轮的 `response.created` 和文字可能早于上一轮的 `response.done` 到达。客户端应按创建顺序维护回复队列，收到对应的 `response.done` 或 `response.cancelled` 再移除这一轮。服务端只接受队首的取消请求。若播放设备还在播放已经收到 `response.done` 的语音，需要在本地停止播放。
+
 ## 对齐与性能
 
-同机、同一份 Q4_K_M、八线程、26 个输入 token、14 个贪心输出 token 的参考数据及视觉与音频误差见[验证记录](../../tools/oracle/minicpmo/validation.md)。设备路径由共享 Qwen3 解码器和线性算子提供，媒体注意力、归一化、预处理及池化在 CPU 上执行。Vulkan 构建加入 `--features vulkan`，运行时使用 `--compute vulkan`。Auto 的实际执行位置以日志为准。
+### 在 GPU 上跑 Live
 
-Apple M3 Max 上单次命令总耗时（含模型加载和设备初始化），依次为 Rust CPU、强制 Vulkan、llama.cpp CPU。Q4_K_M 分别为 1.648 / 11.928 / 3.666 秒，Q8_0 分别为 1.989 / 4.507 / 5.1 秒。短请求包含权重上传开销。[原始记录](../../tools/oracle/minicpmo/performance.json)
+下面是实测使用的 Apple Silicon 和 Homebrew 环境。已安装 Vulkan Loader 和 MoltenVK，模型路径沿用上文的 `L`、`A`、`T`、`W`。如果系统已经能找到 Vulkan 驱动，可省略两个环境变量。
 
-### 语音链路
+```sh
+cargo build --locked --release --features vulkan --bin rust-model-inference --bin rust-model-server
+DYLD_FALLBACK_LIBRARY_PATH="/opt/homebrew/lib:${DYLD_FALLBACK_LIBRARY_PATH:-/usr/lib}" \
+VK_ICD_FILENAMES=/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json \
+target/release/rust-model-server --host 127.0.0.1 --port 8080 \
+  --model "$L" --audio-mmproj "$A" --tts-model "$T" --tts-mmproj "$W" \
+  --compute vulkan --threads 8 --max-context 512 --kv-cache f32
+```
 
-下表为同机八线程、批量 1、各运行三次的中位秒数，计时不含模型加载。语言参考使用 llama.cpp，语音参考使用原始 Torch 模块和 Step-Audio2。各阶段独立测量，不能相加推算整段对话的延迟。
+连接 `ws://127.0.0.1:8080/v1/realtime`，按[双工协议](#实时双工协议)发送音频。带图像时启动服务还要加 `--mmproj "$V"`。CLI 和服务端都接受 `--compute cpu`、`--compute auto` 和 `--compute vulkan`。在支持的 Apple 集成 GPU 上，Auto 为 MiniCPM-o 会话启用常驻语言解码。需要确认实际执行位置时，在启动命令前加 `RMI_COMPUTE_TRACE=1`，查看 `resident_decoder`、`minicpmo_microphone`、`minicpmo_conformer`、`minicpmo_dit` 和 `minicpmo_hift` 的后端。正式计时关闭跟踪。
 
-| 阶段 | CPU 参考 | Rust CPU | Rust Auto | Rust Vulkan |
-|---|---:|---:|---:|---:|
-| Q4_K_M，28 个语言词元 | 1.412 | 1.412 | 21.298 | 31.535 |
-| Q8_0，28 个语言词元 | 3.250 | 1.447 | 5.812 | 12.142 |
-| Q4_K_M，16 个语音码 | 0.411 | 0.114 | 0.116 | 0.108 |
-| Q8_0，16 个语音码 | 0.366 | 0.103 | 0.100 | 0.104 |
-| Flow，5 步 | 0.502 | 1.309 | 2.748 | 2.750 |
-| HiFT，24,000 个样本 | 0.102 | 0.405 | 0.326 | 0.321 |
+语言塔在 GPU 上保留 KV，并返回合成所需的隐藏状态。每秒麦克风输入的卷积、24 层 Whisper 和投影合并提交一次。语音合成按块提交 Conformer、五步 Flow 和 HiFT 残差卷积。TTS 语言解码、说话人编码、音频预处理、激励和波形重建仍有 CPU 工作。复刻时一次处理最长 10 秒的参考音声学前缀。S3 的 36 个投影矩阵都使用 F16 或 F32 时，卷积、6 层编码和输出投影一次提交，可在跟踪中查找 `minicpmo_s3`。混有 BF16 或量化矩阵时沿用逐投影路径。Auto 在设备路径不可用时可以回退。
 
-语音解码需要语言塔的隐藏状态。当前常驻 Vulkan 路径只返回 logits，因此语音路径在主机上保留 KV，将可用的线性投影交给设备。设备提交和数据传输开销较大。TTS 解码器、说话人编码器和声码器仍在 CPU 上执行。实测差异和每次运行的数据见[逐阶段记录](../../tools/oracle/minicpmo/validation.md#performance-and-device-use)。
+### Live 实测延迟
+
+在 Apple M3 Max（40 核 GPU、64 GiB）上用 `9f6b8284` 的正式构建回放同一段 10 秒录音。八线程、F32 KV、512 上下文、种子 17。不限速回放时，预热后，Vulkan 的处理速度在 Q4_K_M 上是 CPU 的 **2.24 倍**，在 Q8_0 上是 **1.77 倍**。这组测试期间没有检测到其他 Rust 推理和编译进程，启动前 GPU 使用率为 0%–87%。
+
+下表为三次中位数，单位为秒。CLI 包含启动和排空语音。WebSocket 服务先预热，每次新建连接。不限速时尽快发完录音，实时送包时每 20 毫秒发 320 个采样点。
+
+| 语言权重 | 计算策略 | CLI 整段 | WebSocket 不限速整段 | 实时送包整段 | 连接到首包 | 决定开口到首包 |
+|---|---|---:|---:|---:|---:|---:|
+| Q4_K_M | CPU | 12.78 | 9.41 | 12.33 | 6.85 | 1.01 |
+| Q4_K_M | Vulkan | 5.56 | 4.20 | 10.24 | 5.85 | 0.43 |
+| Q8_0 | CPU | 9.00 | 7.36 | 10.74 | 6.52 | 0.65 |
+| Q8_0 | Vulkan | 4.73 | 4.17 | 10.22 | 5.88 | 0.45 |
+
+最后两列使用实时送包，分别从打开连接和收到 `response.created` 起算。首包指第一个 `response.audio.delta`，包含可能的静音填充。整段结束时间以 `session.closed` 为准。Q4 的 CPU 和 GPU 分别生成 4.08 和 3.88 秒语音，Q8 均生成 3.28 秒。设备繁忙时会积压。实测为本机回放，未包含实体麦克风、扬声器和回声消除的延迟。[复测方法](../../tools/oracle/minicpmo/README.md#duplex-replay) · [逐次计时](../../tools/oracle/minicpmo/performance.json)
+
+在同一批实时送包测试中，收到前 72,000 个输出采样点（3 秒）的中位时间，Q4_K_M 从 CPU 的 11.06 秒降至 Vulkan 的 7.89 秒，Q8_0 从 10.10 秒降至 7.81 秒。此时 Vulkan 还需要约 30 毫秒和 110 毫秒的播放缓冲，个别回放需要更多。
+
+建议先用八线程测本机负载。GPU 被其他任务占用时，曾测得 Q4_K_M 和 Q8_0 的 Vulkan 不限速回放分别要 23.51 秒和 27.39 秒，比同一轮 CPU 慢。[不同线程数和并发负载](../../tools/oracle/minicpmo/validation.md#final-release-timing) · [分包和缓冲估算](../../tools/oracle/minicpmo/validation.md#same-amount-of-audio) · [重新构建后的复测](../../tools/oracle/minicpmo/validation.md#repeat-after-rebuilding)
+
+另用同一条英文问句和 6.016 秒参考音，对比 [OpenBMB 的 Live 服务](../../tools/oracle/minicpmo/validation.md#first-audio-from-the-live-servers)。两边都用 F16 KV、4,096 上下文、文本温度 0.01 和语音温度 0.8。计入开头静音及等包时间后，从问句结束到估计开口，Q4_K_M 的 Rust Vulkan 为 3.26 秒，上游 Metal 为 2.30 秒。Q8_0 分别为 2.86 秒和 3.20 秒。两边回答长短及分包方式不同，24 次测试中 11 次有其他推理或编译任务并发。
+
+### 离线理解
+
+普通文本、离线理解、语音和 JEV 按同一套模型特征选择语言解码路径。Apple 集成 GPU 可把每张图像切片的 27 层 SigLIP 和 64 个查询的重采样合并提交一次，也可一次提交整段音频的 Whisper 编码和投影。图像预处理、音频特征提取和池化仍在 CPU 上执行。可用跟踪中的 `minicpmo_vision` 和 `minicpmo_clip` 核对实际执行位置。
+
+[离线理解对齐记录](../../tools/oracle/minicpmo/validation.md#initial-offline-verification)和[旧版语音分阶段计时](../../tools/oracle/minicpmo/validation.md#performance-and-device-use)保留了常驻解码优化前的数据。各阶段使用独立输入，不能直接相加得到 Live 延迟。
 
 ### 如何理解对齐结果
 
-- 42 组配置覆盖两档语言权重、三种计算策略和七档参考音组件。逐个比较同配置下 CLI、HTTP、SSE 和 WebSocket 的对应输出，163 对音频的相对 L2 均为 0。使用相同随机输入，对照独立参考实现的连续 83,520 个音频样本，最大相对 L2 为 0.001206。详见[入口矩阵](../../tools/oracle/minicpmo/entrypoints.md)。
-- 对相同的语言隐藏状态，两档 TTS 都选对 16/16 个贪心语音码。完整链路仍有差异。Q4_K_M 的原始隐藏状态相对 L2 为 0.09219，超出 0.05 目标，语义投影后为 0.0465。Q8_0 的首个语音码在 770 和 1490 间换位。
-- 纯麦克风回放的两档语言权重分别对齐 24/24、21/21 个词元。加图片或参考音后，八组样例的听说决策各对上 8–9/10 次，完整词元序列都有差异。[分歧定位](../../tools/oracle/minicpmo/validation.md#first-different-decisions)
+- 42 组配置覆盖两档语言权重、三种计算策略和七档参考音组件。相同配置下比较各入口的词元、片段顺序、音频长度和相对 L2。使用相同随机输入，对照独立参考实现的连续 83,520 个音频样本，CPU、Auto 和 Vulkan 的波形相对 L2 分别为 0.001206、0.000813 和 0.001862，限值为 0.10。详见[入口矩阵](../../tools/oracle/minicpmo/entrypoints.md)。
+- 对相同的语言隐藏状态，两档 TTS 都选对 16/16 个贪心语音码。从文本开始的完整链路上，Q4_K_M 的原始隐藏状态相对 L2 为 0.09219（CPU）和 0.08736（Auto、Vulkan），均超出 0.05 目标。语义投影后分别为 0.04650 和 0.04125。Q8_0 在 CPU 上的首个语音码为 770，参考为 1490。两种设备策略在本机都匹配 16/16。详见[原始指标](../../tools/oracle/minicpmo/validation.md#alignment-after-the-change)。
+- 十秒录音的 Q4_K_M 和 Q8_0 回放分别对齐 24/24、21/21 个词元。另测英文和中文提问，两档权重在三种策略下都逐帧对齐 21/21、24/24 个词元。这里使用正式构建，[快速构建曾出现中文分帧差异](../../tools/oracle/minicpmo/validation.md#mandarin-frame-boundary)。
+- 在十秒录音中同时加入图片和参考音，Q8_0 的 Auto 和 Vulkan 对齐了 10/10 次听说决策和全部 27 个词元，CPU 对齐 9/10 次。Q4_K_M 单独或同时加入图片和参考音时对齐 8–9/10 次，三种策略的首次分歧位置相同。详见[逐项测量](../../tools/oracle/minicpmo/entrypoints.md#duplex-replay-and-kv-format)。
+- 两种参考音的 57 段合成语音在 CAM++ 比较中都更接近指定音色。54 段固定朗读都能转写出目标句子。短词可能有同音拼写差异，中文个别回答的末字偏短。[回听与转写](../../tools/oracle/minicpmo/entrypoints.md#checking-the-words-in-the-generated-wavs) · [末包波形对照](../../tools/oracle/minicpmo/validation.md#last-speech-packet)
 
-### 双工延迟
+### 三轮对话和打断
 
-在这台共享的 M3 Max 上用 CPU 预热后，按每包 20 毫秒发送十秒录音。20 次回放中，从 `response.created` 到首个音频包的中位数为 1.25 秒，范围为 0.628–3.355 秒。从打开连接计时，首个音频包的中位数为 7.56 秒，其中包含模型等待用户说完的时间。
+用 32.02 秒录音模拟三轮对话，收到第二轮首个音频包时打断。两档权重、三种策略、128 和 512 两档上下文共 12 组，都收到 33 个决策，第一和第三轮收到结束事件，第二轮收到取消确认。版本 `ea99af22` 的四组 Vulkan 回放从会话配置完成到排空耗时 32.37–32.41 秒，本机确认取消的中位数为 0.16 毫秒。这里测到的是协议往返时间，客户端仍要清空本地播放队列。
 
-另用 32.02 秒录音回放三轮对话，第二轮收到首个音频包时打断。预热后的 10 次测试均收齐 33 个决策并完成第三轮，本机取消确认的中位数为 0.36 毫秒。整段处理耗时 35.52–68.93 秒。输入与合成可以并行，但高负载下会积压，不能保证一倍实时速度或无间断播放。详见[逐次计时与流量控制](../../tools/oracle/minicpmo/validation.md#paced-microphone-and-interruptions)。
+设备繁忙时会积压，不能保证始终跟上实时输入或无间断播放。详见[三轮回放记录](../../tools/oracle/minicpmo/entrypoints.md#three-turns-with-an-interruption)和[长连接流量控制](../../tools/oracle/minicpmo/validation.md#paced-microphone-and-interruptions)。
