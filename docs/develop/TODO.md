@@ -23,18 +23,13 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 
 ## High Priority
 
-- [ ] **K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同** ——
-      #404 新增的 `k_pairs.glsl` 用 **native FMA** ⇒ 浮点累加顺序与逐位参考不同 ⇒
-      设备投影只能按**数值容差**验收（作者在 `src/vulkan/kquant_parity.rs` 的模块
-      文档里写明：「their integer packing is tested below and device projections use
-      numeric tolerances」）。而该模块的既有设计是「同一格式的三条路径共享同一套 F32
-      操作顺序」⇒ **新路径打破了这个口径**，而仓库对 K-quant 设备路径的承诺是逐位。
-      **为什么要紧**：不记的话，后来者会把容差当 bug 去「修」，或者把容差结果当逐位
-      结果去用。整数打包的借位语义本身有纯 CPU 穷举对拍
-      （`k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row`）✓
-      **要做什么**：① 给 pairs 一条逐位路径（不用 native FMA，按标量顺序累加）——
-      慢一点但守住口径；② 或者在设备路径的精度声明里把 pairs 单列成「容差验收」，
-      并写清哪些模型走 pairs。详见 TODO-114。
+- [x] **K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同** ——
+      **已修**（2026-12-28）：FMA 把两次舍入并成了一次；拆回两次舍入之后，三个格式
+      的 pairs 内核都**逐位**等于每 slot 那个 kernel（也就是逐位等于 CPU）。设备上的
+      对拍：修之前 Q4_K 有 **707 / 1872** 个值不同、Q5_K 有 **27 / 1872** 个值不同
+      （最大的差 7.8e-3），修之后**全是 0**。pairs 的 F32 顺序也进了 parity 模块的
+      表（`PAIRS_STATEMENTS` / `PAIRS_MUTATIONS`），跟别的 kernel 一样被 tie 住。
+      详见 TODO-114。
 - [ ] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
       CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）**先**把
       logits 除以温度，第 4 步的 top_p nucleus 因此是对**已加温**的分布做 softmax；
@@ -6044,39 +6039,68 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 
 ### TODO-114: K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同
 
-**现状**（2026-12-16 审阅 #404 时查证）：#404 新增了 `shaders/glsl/k_pairs.glsl` 与
-`q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs` 三个设备内核。它的做法是把两个激活字节
+**状态**：✅ 已修（2026-12-28）。pairs 现在**逐位**等于每 slot 那个 kernel，也就是
+逐位等于 CPU；口径里不再有例外。
+
+**当初的现象**（2026-12-16 审阅 #404 时查证）：#404 新增了 `shaders/glsl/k_pairs.glsl`
+与 `q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs` 三个设备内核。它的做法是把两个激活字节
 打包成 `x + 65536·y`（mod 2³²），用一次 multiply-add 取两个整数点积，**在应用 group
 scale 之前解包**。
 
 **缺口**：这些内核的浮点累加用 **native FMA**，累加顺序与逐位参考不同 ⇒ 设备投影
-**不能逐位相等**，只能按数值容差验收。作者在 `src/vulkan/kquant_parity.rs` 的模块
-文档里写明了这一点：
+**不能逐位相等**，只能按数值容差验收。而这个模块的既有设计是「同一格式的三条路径
+（row / tiled DP4A / cooperative）共享同一套 F32 操作顺序，只有整数和的展开方式不同」
+⇒ **pairs 是第一条不共享这个顺序的路径**。
 
-> The paired kernels in `k_pairs.glsl` use native FMA. Their integer packing is
-> tested below and **device projections use numeric tolerances**.
+**根因（量出来的）**：FMA 把**两次舍入并成了一次**。每 slot 那个 kernel 的顺序是
 
-而这个模块的既有设计是「同一格式的三条路径（row / tiled DP4A / cooperative）共享
-同一套 F32 操作顺序，只有整数和的展开方式不同」⇒ **pairs 是第一条不共享这个顺序的
-路径**。
+```text
+factor         = q8_scale * q4_scale          （舍入）
+main_term      = factor * float(main_dot)      （舍入）
+minimum_term   = (-q4_min * q8_scale) * float(minimum_dot)   （两次舍入）
+block_total    = block_total + minimum_term    （舍入）
+block_total    = block_total + main_term       （舍入）
+```
 
-**为什么必须记**：仓库对 K-quant 设备路径的承诺是**逐位**（见 `SUPPORTED_MODELS.md`
-各 K-quant 档的验收口径）。pairs 是唯一的例外。不写下来的话，两个后果：① 有人看到
-容差会当成 bug 去「修」；② 有人把容差下的结果当成逐位结果去用（比如写进 oracle
-记录）。
+而 pairs 那条是 `fma(factors.x * scale, vec2(main_sum), total)` —— 因子与整数和的
+乘积**和加上总额**合成了一次舍入 ⇒ 少一次舍入 ⇒ 末位不同。
 
-**已经有的保障**：整数打包的**借位语义**有纯 CPU 的穷举对拍
-（`k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row`：覆盖
-完整 i8 范围、正负号相反、块内抵消、负的低半部分借位到第二行）✓。缺的只是浮点
-累加顺序这一层。
+**修法**：把 FMA 拆回两次舍入（`shaders/glsl/k_pairs.glsl`）：
 
-**要做什么**（二选一）：
-1. **给 pairs 一条逐位路径**：不用 native FMA，按标量参考的顺序累加 ⇒ 慢一些，但守
-   住「同一格式的所有设备路径逐位」这条口径；
-2. **正式承认容差**：在设备路径的精度声明（`SUPPORTED_MODELS.md` 与各模型的验收段）
-   里把 pairs 单列成「容差验收」，写清哪些模型、哪些档位走 pairs、容差是多少。
+```glsl
+precise vec2 minimum_factor = -factors.y * scale;
+precise vec2 minimum_term = minimum_factor * vec2(minimum);
+total = total + minimum_term;
+precise vec2 factor = factors.x * scale;
+precise vec2 main_term = factor * vec2(main_sum);
+total = total + main_term;
+```
 
-**触发时机**：part 8 把 pairs 接进模型会话之前。
+`precise` 是关键：不加它，glslang 会把 `a + b * c` 又收成一次 FMA（仓库里
+`attention_values_f32.comp` 的注释记着这一条）。
+
+**实测**（RTX 3060 Ti，设备上的对拍
+`paired_k_quant_experts_match_the_per_slot_kernel_bit_for_bit`，三个格式 ×
+17 专家 × 16 slot × 39 列）：
+
+| 格式 | 修之前 | 修之后 |
+| --- | --- | --- |
+| Q4_K | **707 / 1872 个值不同**（最大的差 7.8e-3） | **0**（逐位相同） |
+| Q5_K | **27 / 1872 个值不同**（最大的差 7.8e-3） | **0**（逐位相同） |
+| Q6_K | 0（本来就逐位） | **0** |
+
+⇒ 三个格式的 pairs 内核现在都**逐位**等于每 slot 那个 kernel，而每 slot 那个
+kernel 由 `src/vulkan/kquant_parity.rs` 逐条对着 CPU 钉死 ⇒ pairs 也是 CPU 的。
+
+**也钉住了**：pairs 的 F32 顺序进了 parity 模块的表（`PAIRS_STATEMENTS` 与
+`PAIRS_MUTATIONS`），跟别的 kernel 一样：改动顺序会让那条 tie 变红。为此
+`float_names` 认了向量类型（pairs 把两条 lane 放在一个 `vec2` 里，只认 `float`
+的话根本看不见它的累加器）。
+
+**关联**：`shaders/glsl/k_pairs.glsl`（F32 顺序）、
+`src/vulkan/kquant_parity.rs`（`PAIRS_STATEMENTS`、`PAIRS_MUTATIONS`、
+`float_names`）、`src/vulkan/ops.rs`（设备上的对拍）、
+`src/models/minicpm5_moe/expert.rs`（pairs 的生产调用方）。
 
 ### TODO-115: native activations 一旦启用，SiLU 的数值就会变
 

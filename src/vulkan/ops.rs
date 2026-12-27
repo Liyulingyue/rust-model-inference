@@ -22038,6 +22038,173 @@ mod tests {
         }
     }
 
+    /// The paired K-quant kernel against the per-slot kernel, bit for bit.
+    ///
+    /// The paired kernel (`shaders/glsl/k_pairs.glsl`) is the one the MoE
+    /// experts go through. Its F32 accumulation uses native FMA, which is
+    /// one rounding where the per-slot kernel has two -- so the question is
+    /// whether the two agree to the last bit (TODO-114).
+    ///
+    /// The per-slot kernel is the reference: the parity module
+    /// (`src/vulkan/kquant_parity.rs`) proves that one against the CPU,
+    /// statement by statement. So if the two agree here, the paired kernel
+    /// is the CPU's too.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn paired_k_quant_experts_match_the_per_slot_kernel_bit_for_bit() {
+        check_paired_k_quant_bitwise::<1>();
+        check_paired_k_quant_bitwise::<3>();
+    }
+
+    fn check_paired_k_quant_bitwise<const ROWS: usize>() {
+        use super::*;
+        use crate::vulkan::dense::UploadedBuffers;
+
+        const INPUT: usize = 512;
+        const OUTPUT: usize = 39;
+        const EXPERTS: usize = 17;
+        const USED: usize = 16;
+        let ids_per_token = (0..ROWS * USED).map(|i| (i % EXPERTS) as u32);
+        let context = crate::vulkan::leaked_test_context();
+
+        let mut report: Vec<(GpuWeightFormat, usize, usize, f32)> = Vec::new();
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let storage = synthetic_weight(format, INPUT, OUTPUT * EXPERTS);
+            let mut buffers = UploadedBuffers::new(context);
+            let weight0 = buffers.upload(&storage).unwrap();
+            let weight1 = buffers.upload(&storage).unwrap();
+            let mut cursor = 0;
+            let input = f32_region(&mut cursor, ROWS * INPUT).unwrap();
+            let q8 = region(&mut cursor, ROWS * INPUT).unwrap();
+            let scales = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
+            let sums = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
+            let q8k = region(&mut cursor, ROWS * INPUT).unwrap();
+            let q8k_scales = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
+            let ids = f32_region(&mut cursor, ROWS * USED).unwrap();
+            let pair_scratch = f32_region(&mut cursor, ROWS * USED).unwrap();
+            let output = f32_region(&mut cursor, ROWS * USED * OUTPUT).unwrap();
+            let second_output = f32_region(&mut cursor, ROWS * USED * OUTPUT).unwrap();
+            let mut ops = Qwen3Ops::new_with_size(context, cursor, 8).unwrap();
+            ops.enable_paired_k_quants();
+            ops.enable_native_activations();
+            if !ops.paired_k {
+                eprintln!("[skip] the paired K-quant kernel is off on this device");
+                return;
+            }
+            let bindings = ops
+                .bind_weight_buffers(&[weight0, weight1], &[format, format])
+                .unwrap();
+            let values: Vec<_> = (0..ROWS * INPUT)
+                .map(|index| ((index * 37 % 257) as f32 - 128.0) / 89.0)
+                .collect();
+            let id_values: Vec<_> = ids_per_token.clone().map(f32::from_bits).collect();
+            ops.write_f32(input, &values).unwrap();
+            ops.write_f32(ids, &id_values).unwrap();
+            let selection = ExpertSelection {
+                ids,
+                count: EXPERTS,
+                used: USED,
+                slot: 0,
+            };
+            let output_stride = USED * OUTPUT * 4;
+            let combined_outputs = [
+                (output, OUTPUT, output_stride),
+                (second_output, OUTPUT, output_stride),
+            ];
+
+            // The paired kernel: one dispatch for every slot.
+            let commands = TokenCommands::begin(context).unwrap();
+            let prepared = ExpertQ8 {
+                codes: q8k,
+                scales: q8k_scales,
+                sums: format.uses_block_q8_activation().then_some(sums),
+            };
+            ops.record_quantize_experts(&commands, input, prepared, INPUT, ROWS)
+                .unwrap();
+            let pairs = ops
+                .record_expert_pairs(&commands, selection, ROWS, pair_scratch, [format; 3])
+                .unwrap();
+            let Some(pairs) = pairs else {
+                eprintln!("[skip] {format:?}: the device has no paired kernel");
+                continue;
+            };
+            ops.record_selected_all_slots_prequantized_matmul_rows(
+                &commands,
+                bindings,
+                prepared,
+                &combined_outputs,
+                INPUT,
+                ROWS,
+                selection,
+                ExpertActivationLayout::Shared,
+                Some(pairs),
+            )
+            .unwrap();
+            commands.submit_and_wait().unwrap();
+            let paired = ops.read_f32(output, ROWS * USED * OUTPUT).unwrap().to_vec();
+
+            // The per-slot kernel: one dispatch per slot, the order the
+            // parity module pins against the CPU.
+            ops.write_f32(output, &vec![f32::NAN; ROWS * USED * OUTPUT])
+                .unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            for slot in 0..USED {
+                ops.record_selected_weight_matmul_rows(
+                    &commands,
+                    bindings,
+                    input,
+                    q8,
+                    scales,
+                    sums,
+                    q8k,
+                    q8k_scales,
+                    &[(output.shifted(slot * OUTPUT * 4), OUTPUT, output_stride)],
+                    INPUT,
+                    ROWS,
+                    INPUT,
+                    Some(ExpertSelection { slot, ..selection }),
+                )
+                .unwrap();
+            }
+            commands.submit_and_wait().unwrap();
+            let per_slot = ops.read_f32(output, ROWS * USED * OUTPUT).unwrap();
+
+            let mut differing = 0usize;
+            let mut largest = 0.0f32;
+            for (index, (paired, per_slot)) in paired.iter().zip(per_slot.iter()).enumerate() {
+                if paired.to_bits() != per_slot.to_bits() {
+                    differing += 1;
+                    largest = largest.max((paired - per_slot).abs());
+                    if differing <= 4 {
+                        eprintln!(
+                            "{format:?} rows{ROWS} value{index}: paired={paired:e} \
+                             ({:08x}) per-slot={per_slot:e} ({:08x})",
+                            paired.to_bits(),
+                            per_slot.to_bits()
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "[paired-k] {format:?} rows{ROWS}: {differing}/{} values differ from the \
+                 per-slot kernel, the largest gap {largest:e}",
+                ROWS * USED * OUTPUT
+            );
+            report.push((format, differing, ROWS * USED * OUTPUT, largest));
+        }
+        for (format, differing, total, largest) in &report {
+            assert_eq!(
+                *differing, 0,
+                "{format:?} rows{ROWS}: the paired kernel and the per-slot kernel differ in \
+                 {differing}/{total} values (the largest gap {largest:e})"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn selected_q8k_experts_share_one_activation_quantization() {
