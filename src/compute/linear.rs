@@ -373,6 +373,134 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             .map(|backends| backends[0])
     }
 
+    /// The binding a handle names.
+    fn binding(&self, id: LinearId) -> Result<LinearBinding<'model, 'weights>, ComputeError> {
+        if id.owner != self.owner || id.slot >= self.bindings.len() {
+            return Err(invalid("linear ID belongs to another executor"));
+        }
+        Ok(self.bindings[id.slot])
+    }
+
+    /// Run a feed-forward layer, with the intermediate staying on the device.
+    ///
+    /// The device holds the intermediate tensor: the projection up writes it,
+    /// the activation rewrites it, and the projection down reads it. The host
+    /// sees the input and the result, and nothing in between.
+    ///
+    /// The answer says whether the device ran the layer: a caller that gets
+    /// `false` runs it itself.
+    pub(crate) fn feed_forward(
+        &mut self,
+        up: LinearId,
+        down: LinearId,
+        up_bias: Option<&[f32]>,
+        down_bias: Option<&[f32]>,
+        input: &[f32],
+        rows: usize,
+        output: &mut [f32],
+    ) -> Result<bool, ComputeError> {
+        let up_binding = self.binding(up)?;
+        let down_binding = self.binding(down)?;
+        if rows == 0 || rows > self.max_rows {
+            return Err(invalid("feed-forward rows exceed capacity"));
+        }
+        let up_width = up_binding.weight.n_in;
+        let up_rows = rows
+            .checked_mul(up_width)
+            .ok_or_else(|| invalid("linear shape overflow"))?;
+        if input.len() != up_rows {
+            return Err(invalid("feed-forward input length mismatch"));
+        }
+        if up_binding.weight.n_out != down_binding.weight.n_in {
+            return Err(invalid("feed-forward projections do not meet"));
+        }
+        let result = rows
+            .checked_mul(down_binding.weight.n_out)
+            .ok_or_else(|| invalid("linear shape overflow"))?;
+        if output.len() != result {
+            return Err(invalid("feed-forward output length mismatch"));
+        }
+        for (binding, bias) in [
+            (up_binding, up_bias),
+            (down_binding, down_bias),
+        ] {
+            if bias.is_some_and(|bias| bias.len() != binding.weight.n_out) {
+                return Err(invalid("feed-forward bias length mismatch"));
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (up_bias, down_bias, output);
+            Ok(false)
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            if self.runtime.is_none()
+                || crate::core::thread_pool::gpu_matmul_disabled()
+                || !use_vulkan_for_outputs(self.policy, output.len())
+            {
+                return Ok(false);
+            }
+            if !crate::ops::float::all_finite(input) {
+                return Err(invalid("feed-forward input contains non-finite values"));
+            }
+            // The intermediate stays F32 on the device, so both projections
+            // have to read F32 activations.
+            if up_binding.mode != LinearMode::WeightOnly || down_binding.mode != LinearMode::WeightOnly {
+                return Ok(false);
+            }
+            let up_spec = gpu_spec(up_binding, self.bf16_mode)?;
+            let down_spec = gpu_spec(down_binding, self.bf16_mode)?;
+            let up = crate::vulkan::ops::FeedForwardProjection {
+                weight: up_binding.weight.kernel.weight_bytes().ok_or_else(|| {
+                    ComputeError::Unsupported("kernel has no immutable storage view".into())
+                })?,
+                spec: up_spec,
+                n_in: up_binding.weight.n_in,
+                n_out: up_binding.weight.n_out,
+                bias: up_bias,
+            };
+            let down = crate::vulkan::ops::FeedForwardProjection {
+                weight: down_binding.weight.kernel.weight_bytes().ok_or_else(|| {
+                    ComputeError::Unsupported("kernel has no immutable storage view".into())
+                })?,
+                spec: down_spec,
+                n_in: down_binding.weight.n_in,
+                n_out: down_binding.weight.n_out,
+                bias: down_bias,
+            };
+            let runtime = self.runtime.as_mut().unwrap();
+            let attempt = runtime.feed_forward(
+                up,
+                down,
+                input,
+                rows,
+                output,
+                Some(self.pool.as_ref()),
+            );
+            match attempt {
+                Ok(()) => {
+                    if !crate::ops::float::all_finite(output) {
+                        return Err(ComputeError::Device(
+                            "feed-forward produced non-finite output".into(),
+                        ));
+                    }
+                    Ok(true)
+                }
+                Err(error) => {
+                    if self.policy == ComputePolicy::Vulkan {
+                        return Err(error.into());
+                    }
+                    log::info!("compute feed-forward: CPU fallback: {error}");
+                    if !matches!(error, crate::vulkan::VulkanError::UnsupportedShape(_)) {
+                        self.runtime = None;
+                    }
+                    Ok(false)
+                }
+            }
+        }
+    }
+
     /// Run a group of projections into buffers the caller owns.
     ///
     /// The outputs are written in full: every element of every buffer comes

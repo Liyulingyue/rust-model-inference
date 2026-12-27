@@ -244,6 +244,35 @@ impl<'a> Linear<'a> {
         Ok(())
     }
 
+    /// Run a feed-forward layer, with the intermediate staying on the device.
+    ///
+    /// The device holds the intermediate tensor: the projection up writes it,
+    /// the activation rewrites it, and the projection down reads it. The
+    /// answer says whether the device ran the layer: a caller that gets
+    /// `false` runs it itself.
+    pub(crate) fn feed_forward(
+        executor: &mut LinearExecutor<'_, 'a>,
+        up: &Self,
+        down: &Self,
+        input: &[f32],
+        rows: usize,
+        output: &mut [f32],
+    ) -> Result<bool, String> {
+        let up_id = executor.id_for(&up.weight).map_err(|e| e.to_string())?;
+        let down_id = executor.id_for(&down.weight).map_err(|e| e.to_string())?;
+        executor
+            .feed_forward(
+                up_id,
+                down_id,
+                up.bias.as_deref(),
+                down.bias.as_deref(),
+                input,
+                rows,
+                output,
+            )
+            .map_err(|e| e.to_string())
+    }
+
     pub fn embedding_lookup(&self, token_id: u32, output: &mut [f32]) -> Result<(), String> {
         if token_id as usize >= self.n_out() || output.len() != self.n_in() {
             return Err("Invalid embedding lookup".into());

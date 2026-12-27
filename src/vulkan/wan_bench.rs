@@ -212,6 +212,73 @@ fn wan_gelu_exact_speed() {
     let _ = pool;
 }
 
+/// The feed-forward layer's activation against the host's, bit for bit.
+///
+/// The device adds the bias and applies the GELU in the arena, where the
+/// host adds the bias to its own copy and applies its GELU there. The
+/// layer's numbers are the host's numbers only when the two agree on every
+/// value.
+#[test]
+#[ignore = "requires a Vulkan device"]
+#[cfg(target_arch = "aarch64")]
+fn wan_ffn_act_matches_the_host_bit_for_bit() {
+    use crate::vulkan::ops::{ArenaRegion, Qwen3Ops, TokenCommands};
+    let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
+    let (rows, width) = (257usize, 320usize);
+    let mut values: Vec<f32> = Vec::with_capacity(rows * width);
+    let mut state = 0x1234_5678u32;
+    while values.len() < rows * width {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        values.push(((state >> 8) as f32 / 16_777_216.0) * 40.0 - 20.0);
+    }
+    let mut bias: Vec<f32> = Vec::with_capacity(width);
+    while bias.len() < width {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        bias.push(((state >> 8) as f32 / 16_777_216.0) * 4.0 - 2.0);
+    }
+    let ops = Qwen3Ops::new_device_local_with_size(
+        context,
+        rows * width * 4 + width * 4 + (1 << 20),
+        1,
+    )
+    .unwrap();
+    let activation = ArenaRegion {
+        offset: 0,
+        size: rows * width * 4,
+    };
+    let bias_region = ArenaRegion {
+        offset: rows * width * 4,
+        size: width * 4,
+    };
+    ops.write_f32(activation, &values).unwrap();
+    ops.write_f32(bias_region, &bias).unwrap();
+    let commands = TokenCommands::begin(context).unwrap();
+    ops.record_ffn_act(&commands, activation, bias_region, width, rows, true, true)
+        .unwrap();
+    commands.submit_and_wait().unwrap();
+    let got = ops.read_f32(activation, rows * width).unwrap();
+    // The host's own path: the bias, then the GELU.
+    let mut expected = values.clone();
+    for row in expected.chunks_exact_mut(width) {
+        crate::ops::vec_add_into(&bias, row);
+        crate::ops::gelu_inplace(row);
+    }
+    let mut mismatches = 0usize;
+    for (index, (got, expected)) in got.iter().zip(expected.iter()).enumerate() {
+        if got.to_bits() != expected.to_bits() {
+            mismatches += 1;
+            if mismatches < 10 {
+                eprintln!(
+                    "activation mismatch at {index}: got {got:e} ({:08x}), expected {expected:e} ({:08x})",
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "the device's activation differs from the host's");
+}
+
 /// The device's GELU against the host's, bit for bit.
 ///
 /// The device's kernel is the host's arithmetic with the platform's

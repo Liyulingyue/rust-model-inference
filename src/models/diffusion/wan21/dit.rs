@@ -738,14 +738,42 @@ impl<'a> Block<'a> {
         for tile in x.chunks_mut(ex.max_rows() * DIM) {
             let norm = modulated(tile, part(3), part(4))?;
             let started = step_time::enabled().then(std::time::Instant::now);
-            project(ex, [&self.up], &norm, &mut buffers.hidden)?;
-            let gelu_started = step_time::enabled().then(std::time::Instant::now);
-            gelu_inplace_parallel(pool, &mut buffers.hidden[0]);
-            if let Some(started) = gelu_started {
-                step_time::add(&step_time::GELU, started.elapsed().as_nanos() as u64);
+            // The layer's intermediate stays on the device when the device
+            // can hold it: the wide tensor never comes back to the host.
+            let rows = tile.len() / DIM;
+            let want = rows * DIM;
+            if buffers.hidden_update[0].len() < want {
+                buffers.hidden_update[0].resize(want, 0.0);
+            } else {
+                buffers.hidden_update[0].truncate(want);
             }
-            project(ex, [&self.down], &buffers.hidden[0], &mut buffers.hidden_update)?;
-            if let Some(started) = started {
+            let device = Linear::feed_forward(
+                ex,
+                &self.up,
+                &self.down,
+                &norm,
+                rows,
+                &mut buffers.hidden_update[0],
+            )?;
+            if !device {
+                // Each part is timed on its own, so the split adds up to the
+                // layer's time.
+                let up_started = step_time::enabled().then(std::time::Instant::now);
+                project(ex, [&self.up], &norm, &mut buffers.hidden)?;
+                if let Some(started) = up_started {
+                    step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+                }
+                let gelu_started = step_time::enabled().then(std::time::Instant::now);
+                gelu_inplace_parallel(pool, &mut buffers.hidden[0]);
+                if let Some(started) = gelu_started {
+                    step_time::add(&step_time::GELU, started.elapsed().as_nanos() as u64);
+                }
+                let down_started = step_time::enabled().then(std::time::Instant::now);
+                project(ex, [&self.down], &buffers.hidden[0], &mut buffers.hidden_update)?;
+                if let Some(started) = down_started {
+                    step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
+                }
+            } else if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);

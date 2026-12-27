@@ -112,6 +112,11 @@ const Q4_K_WEIGHT_ONLY_TILED_SHADER: &[u8] =
 /// The host's GELU calls the platform's `tanhf`; the kernel is the same
 /// arithmetic in the same order, so the two agree bit for bit.
 const WAN_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_gelu_exact.spv");
+/// The feed-forward layer's activation: the bias, and the GELU after it.
+///
+/// The host adds the bias and then applies its GELU; the kernel does the
+/// same, so the values are the host's values.
+const WAN_FFN_ACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_ffn_act.spv");
 const Q4_K_TILE_TOKENS: usize = 16;
 const Q4_K_TILE_COLS: usize = 64;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
@@ -494,6 +499,8 @@ const Q6_K_PAIRS: usize = Q5_K_PAIRS + 1;
 const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
 /// The Wan's exact GELU, appended after the tiled Q4_K kernel.
 const WAN_GELU_EXACT: usize = Q4_K_WEIGHT_ONLY_TILED + 1;
+/// The feed-forward layer's activation, appended after the GELU.
+const WAN_FFN_ACT: usize = WAN_GELU_EXACT + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -879,6 +886,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q6_k_pairs",
     "q4_k_weight_only_tiled",
     "wan_gelu_exact",
+    "wan_ffn_act",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1118,6 +1126,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q6_K_PAIRS_SHADER,
     Q4_K_WEIGHT_ONLY_TILED_SHADER,
     WAN_GELU_EXACT_SHADER,
+    WAN_FFN_ACT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -2582,6 +2591,12 @@ struct BatchedLinearLayout {
     scales: ArenaRegion,
     sums: ArenaRegion,
     output: ArenaRegion,
+    /// The biases of the feed-forward layer's two projections.
+    ///
+    /// The layer's intermediate stays on the device, so the bias that goes
+    /// with it has to be there as well.
+    bias: ArenaRegion,
+    bias_stride: usize,
     size: usize,
 }
 
@@ -2621,6 +2636,10 @@ impl BatchedLinearLayout {
         let scales = f32_region(&mut size, blocks)?;
         let sums = f32_region(&mut size, blocks)?;
         let output = region(&mut size, output_storage)?;
+        // The feed-forward layer's two biases: the one of the projection up
+        // and the one of the projection down.
+        let bias_stride = f32_bytes(max_n_out)?;
+        let bias = region(&mut size, bias_stride.checked_mul(2).ok_or(VulkanError::OutOfMemory)?)?;
         as_u32((size - 1) / 4, "batched linear arena word span")?;
         Ok(Self {
             max_rows,
@@ -2633,7 +2652,30 @@ impl BatchedLinearLayout {
             scales,
             sums,
             output,
+            bias,
+            bias_stride,
             size,
+        })
+    }
+
+    /// The bias region of one of the feed-forward layer's projections.
+    fn bias_slot(&self, slot: usize) -> Result<ArenaRegion, VulkanError> {
+        if slot >= 2 {
+            return Err(VulkanError::UnsupportedShape(
+                "batched linear bias slot exceeds capacity".into(),
+            ));
+        }
+        let offset = self
+            .bias
+            .offset
+            .checked_add(
+                slot.checked_mul(self.bias_stride)
+                    .ok_or(VulkanError::OutOfMemory)?,
+            )
+            .ok_or(VulkanError::OutOfMemory)?;
+        Ok(ArenaRegion {
+            offset,
+            size: self.bias_stride,
         })
     }
 
@@ -2755,6 +2797,23 @@ impl BatchedLinearLayout {
 /// the storage the projection asked for. Two projections that share the
 /// weight bytes but not the layout cannot share a buffer.
 type WeightCacheKey = (usize, usize, usize, usize, bool);
+
+/// One projection of a feed-forward layer.
+///
+/// The layer's two projections meet: the one that goes up writes the width
+/// the one that comes down reads.
+pub(crate) struct FeedForwardProjection<'a> {
+    /// The weight's bytes, in the layout the device reads them.
+    pub weight: &'a [u8],
+    /// The device's contract for the weight.
+    pub spec: GpuMatmulSpec,
+    /// The width the projection reads.
+    pub n_in: usize,
+    /// The width the projection writes.
+    pub n_out: usize,
+    /// The bias the projection adds to its output.
+    pub bias: Option<&'a [f32]>,
+}
 
 /// A projection runtime for immutable weight slices kept at stable addresses
 /// throughout its lifetime. Changing or reusing a source allocation requires a
@@ -3259,6 +3318,146 @@ impl BatchedLinearRuntime {
         commands.host_reads_arena();
         commands.submit_and_wait()?;
         output[..count].copy_from_slice(self.ops.read_f32(self.layout.output, count)?);
+        Ok(())
+    }
+
+    /// Run a feed-forward layer on the device.
+    ///
+    /// The intermediate tensor stays in the arena: the projection up writes
+    /// it, the activation rewrites it in place, and the projection down
+    /// reads it. Only the result comes back to the host, so the host never
+    /// holds the wide tensor the layer produces.
+    ///
+    /// The projections have to read F32 activations, because the
+    /// intermediate is F32: the layer's numbers are the host's numbers
+    /// only when the intermediate never changes its shape.
+    pub(crate) fn feed_forward(
+        &mut self,
+        up: FeedForwardProjection<'_>,
+        down: FeedForwardProjection<'_>,
+        input: &[f32],
+        rows: usize,
+        output: &mut [f32],
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+    ) -> Result<(), VulkanError> {
+        if up.n_in != down.n_out || up.n_out != down.n_in {
+            return Err(VulkanError::UnsupportedShape(
+                "feed-forward layer's projections do not meet".into(),
+            ));
+        }
+        if up.spec.mode != GpuMatmulMode::WeightOnly || down.spec.mode != GpuMatmulMode::WeightOnly {
+            return Err(VulkanError::UnsupportedShape(
+                "feed-forward layer needs F32 activations on the device".into(),
+            ));
+        }
+        let context = self.ops.context;
+        let intermediate = rows
+            .checked_mul(up.n_out)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let result = rows
+            .checked_mul(down.n_out)
+            .ok_or(VulkanError::OutOfMemory)?;
+        // The shapes have to fit the arena before anything is uploaded.
+        self.layout.validate(
+            &context.limits,
+            up.weight.len(),
+            up.spec,
+            input.len(),
+            rows,
+            up.n_in,
+            up.n_out,
+            intermediate,
+        )?;
+        self.layout.validate(
+            &context.limits,
+            down.weight.len(),
+            down.spec,
+            intermediate,
+            rows,
+            down.n_in,
+            down.n_out,
+            result,
+        )?;
+        let (up_key, _) = self.ensure_weight(up.weight, up.spec, up.n_in, up.n_out, pool)?;
+        let up_bindings = self.weights.get(&up_key).unwrap().1;
+        let (down_key, _) = self.ensure_weight(down.weight, down.spec, down.n_in, down.n_out, pool)?;
+        let down_bindings = self.weights.get(&down_key).unwrap().1;
+
+        // The activation and the biases go into the arena before the
+        // command buffer starts: the barrier that begins it orders the host
+        // writes against the dispatches that read them.
+        self.ops.write_f32(self.layout.input, input)?;
+        if let Some(bias) = up.bias {
+            self.ops.write_f32(self.layout.bias_slot(0)?, bias)?;
+        }
+        if let Some(bias) = down.bias {
+            self.ops.write_f32(self.layout.bias_slot(1)?, bias)?;
+        }
+
+        let up_output = self.layout.output_slot(0)?;
+        let down_output = self.layout.output_slot(1)?;
+        let up_bias = self.layout.bias_slot(0)?;
+        let down_bias = self.layout.bias_slot(1)?;
+        #[cfg(test)]
+        let mut commands = (self.begin_commands)(context)?;
+        #[cfg(not(test))]
+        let mut commands = TokenCommands::begin(context)?;
+        // The projection up.
+        self.ops.record_weight_matmul_rows(
+            &commands,
+            up_bindings,
+            self.layout.input,
+            self.layout.q8,
+            self.layout.scales,
+            self.layout.sums,
+            self.layout.q8,
+            self.layout.scales,
+            &[(up_output, up.n_out, f32_bytes(up.n_out)?)],
+            up.n_in,
+            rows,
+            up.n_in,
+        )?;
+        // The bias of the projection up and the activation, on the
+        // intermediate.
+        self.ops.record_ffn_act(
+            &commands,
+            up_output,
+            up_bias,
+            up.n_out,
+            rows,
+            up.bias.is_some(),
+            true,
+        )?;
+        // The projection down, reading the intermediate.
+        self.ops.record_weight_matmul_rows(
+            &commands,
+            down_bindings,
+            up_output,
+            self.layout.q8,
+            self.layout.scales,
+            self.layout.sums,
+            self.layout.q8,
+            self.layout.scales,
+            &[(down_output, down.n_out, f32_bytes(down.n_out)?)],
+            down.n_in,
+            rows,
+            down.n_in,
+        )?;
+        // The bias of the projection down.
+        self.ops.record_ffn_act(
+            &commands,
+            down_output,
+            down_bias,
+            down.n_out,
+            rows,
+            down.bias.is_some(),
+            false,
+        )?;
+        // The host reads the result out of the mapping right after the wait.
+        commands.host_reads_arena();
+        commands.submit_and_wait()?;
+        let data = self.ops.read_f32(down_output, result)?;
+        copy_f32_into(output, data);
         Ok(())
     }
 
@@ -11822,6 +12021,53 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// The feed-forward layer's activation: the bias, and the GELU after it.
+    ///
+    /// The kernel adds the bias to the projection's output and, when the
+    /// caller asks for it, applies the host's GELU to the sum. The host
+    /// does the same, in the same order, so the values are the host's.
+    pub(crate) fn record_ffn_act(
+        &self,
+        commands: &TokenCommands<'_>,
+        activation: ArenaRegion,
+        bias: ArenaRegion,
+        width: usize,
+        rows: usize,
+        add_bias: bool,
+        gelu: bool,
+    ) -> Result<(), VulkanError> {
+        let count = rows.checked_mul(width).ok_or(VulkanError::OutOfMemory)?;
+        let push = [
+            self.f32_word(activation, count, "feed-forward activation")?,
+            self.f32_word(bias, width, "feed-forward bias")?,
+            as_u32(width, "feed-forward width")?,
+            as_u32(rows, "feed-forward rows")?,
+            as_u32(
+                usize::from(add_bias) | (usize::from(gelu) << 1),
+                "feed-forward flags",
+            )?,
+        ];
+        let [x, y, z] = row_dispatch(width.div_ceil(64), rows, &self.context.limits)?;
+        unsafe {
+            commands.bind(
+                self.pipelines[WAN_FFN_ACT],
+                self.context.pipeline_layout,
+                &[self.arena_bindings.descriptor_set],
+                bytemuck::cast_slice(&push),
+            );
+            commands.dispatch(x, y, z);
+            commands.barrier();
+        }
+        if dispatch_log_enabled() {
+            dispatch_log_push(
+                WAN_FFN_ACT,
+                self.arena_bindings.descriptor_set_handle(),
+                [x, y, z],
+            );
+        }
+        Ok(())
+    }
+
     /// `target[channel] = target[channel] * scale[channel] + shift[channel]`,
     /// in place, over `rows` rows of `count` values each.
     ///
@@ -17221,6 +17467,7 @@ mod tests {
                 Q4_K_WEIGHT_ONLY_TILED_SHADER,
             ),
             (WAN_GELU_EXACT, "wan_gelu_exact", WAN_GELU_EXACT_SHADER),
+            (WAN_FFN_ACT, "wan_ffn_act", WAN_FFN_ACT_SHADER),
         ];
 
         for (index, name, shader) in operators {
@@ -20935,7 +21182,10 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q4_K_WEIGHT_ONLY_TILED],
             "q4_k_weight_only_tiled"
         );
-        assert_eq!(Q4_K_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 1);
+        // The operators that came after the tiled kernel are appended, so
+        // the trace tells it apart from the ordinary weight-only kernel by
+        // its own slot and not by being the last one.
+        assert_ne!(Q4_K_WEIGHT_ONLY_TILED, WEIGHT_ONLY_MATMUL);
     }
 
     #[test]
