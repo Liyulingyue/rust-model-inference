@@ -1084,10 +1084,10 @@ fn main() {
 
     let (max_tokens, temperature) = app::resolve_cli_generation_options(&options);
     let prompt = options.prompt.as_deref().unwrap_or_default();
-    // `--jinja` / `--chat-template-file`. Off unless asked for, so the
-    // hand-written builders keep producing today's exact token ids.
+    // UniMerge's default thinking policy differs between the 2B and larger releases.
+    let unimerge = rust_model_inference::models::unimerge::is_model(source.as_ref());
     let jinja_options = rust_model_inference::prompt::jinja::Options {
-        jinja: options.jinja || sophon,
+        jinja: options.jinja || sophon || unimerge,
         file: options.chat_template_file.clone(),
     };
 
@@ -1095,6 +1095,21 @@ fn main() {
         .mmproj
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
+    if unimerge {
+        app::run_or_exit(app::cli::validate_unimerge_options(
+            &options,
+            source.as_ref(),
+        ));
+        if let Some(path) =
+            explicit_mmproj.filter(|_| options.image.is_none() && options.video.is_none())
+        {
+            let vision = open_or_exit(path, ComponentRole::Mmproj);
+            app::run_or_exit(rust_model_inference::models::unimerge::validate_components(
+                source.as_ref(),
+                vision.as_ref(),
+            ));
+        }
+    }
     if sophon && options.audio.is_none() {
         if let Some(path) = explicit_mmproj {
             let vision = open_or_exit(path, ComponentRole::Mmproj);
@@ -1165,6 +1180,15 @@ fn main() {
                 n_threads,
             ));
         }
+        return;
+    }
+
+    if unimerge && video.is_some() && options.jev {
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
         return;
     }
 

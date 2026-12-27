@@ -899,6 +899,11 @@ fn generate(
     let started_thinking = state.model.text_backend().is_some_and(|text| {
         crate::models::template_text::for_arch(&text.arch)
             .is_some_and(|model| model.prompt_starts_thinking(&text.tokenizer, &prompt.ids))
+            || crate::models::unimerge::prompt_starts_thinking(
+                text.source.as_ref(),
+                &text.tokenizer,
+                &prompt.ids,
+            )
     });
     let mut think = think::ThinkFilter::new().with_answer_prefix(parser.answer_prefix());
     if started_thinking {

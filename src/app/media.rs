@@ -52,6 +52,20 @@ pub enum ProjectorFamily {
     MiniCpmV47,
 }
 
+pub(crate) fn validate_vision_pair(
+    decoder: &dyn TensorSource,
+    projector: &dyn TensorSource,
+) -> Result<(), String> {
+    if decoder
+        .metadata("general.architecture")
+        .and_then(|v| v.to_string_val())
+        == Some(crate::models::sensenova_loop::ARCH)
+    {
+        return crate::models::sensenova_loop::validate_components(decoder, projector);
+    }
+    crate::models::unimerge::validate_components(decoder, projector)
+}
+
 pub fn validate_mmproj_capabilities(
     llm_arch: &str,
     mmproj: &dyn TensorSource,
@@ -504,7 +518,7 @@ pub fn normalize_resized_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
+    use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
     use std::sync::Arc;
 
     /// A 16 kHz PCM16 WAV with the given samples.
@@ -602,15 +616,22 @@ mod tests {
     /// A mmproj stub exposing only the metadata and tensors a test names.
     struct Stub {
         meta: Vec<(String, MetaValue)>,
-        #[allow(dead_code)]
-        tensors: Vec<String>,
+        tensors: Vec<TensorInfo>,
     }
 
     impl Stub {
         fn with(meta: Vec<(&str, MetaValue)>, tensors: &[&str]) -> Arc<dyn TensorSource> {
             Arc::new(Stub {
                 meta: meta.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
-                tensors: tensors.iter().map(|s| s.to_string()).collect(),
+                tensors: tensors
+                    .iter()
+                    .map(|s| TensorInfo {
+                        name: s.to_string(),
+                        dims: Vec::new(),
+                        ggml_type: GGMLType::F32,
+                        offset: 0,
+                    })
+                    .collect(),
             })
         }
 
@@ -659,11 +680,79 @@ mod tests {
             self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v)
         }
         fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-            None
+            self.tensors.iter().find(|t| t.name == name)
         }
         fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
             None
         }
+    }
+
+    #[test]
+    fn unimerge_requires_the_matching_vision_checkpoint() {
+        let text = |name: &str| {
+            Stub::with(
+                vec![
+                    ("general.name", MetaValue::String(name.into())),
+                    ("general.architecture", MetaValue::String("qwen35".into())),
+                    ("qwen35.embedding_length", MetaValue::Uint32(2048)),
+                ],
+                &[],
+            )
+        };
+        let vision = |name: &str, width| Stub {
+            meta: vec![
+                ("general.name".into(), MetaValue::String(name.into())),
+                (
+                    "general.architecture".into(),
+                    MetaValue::String("clip".into()),
+                ),
+                (
+                    "clip.projector_type".into(),
+                    MetaValue::String("qwen3vl_merger".into()),
+                ),
+                (
+                    "clip.vision.projection_dim".into(),
+                    MetaValue::Uint32(width),
+                ),
+                (
+                    "clip.vision.embedding_length".into(),
+                    MetaValue::Uint32(1024),
+                ),
+                ("clip.vision.block_count".into(), MetaValue::Uint32(24)),
+                ("clip.vision.patch_size".into(), MetaValue::Uint32(16)),
+                (
+                    "clip.vision.spatial_merge_size".into(),
+                    MetaValue::Uint32(2),
+                ),
+            ],
+            tensors: vec![TensorInfo {
+                name: "mm.2.weight".into(),
+                dims: vec![4096, 2048],
+                ggml_type: GGMLType::Q8_0,
+                offset: 0,
+            }],
+        };
+        let name = "UniMerge-Qwen3.5-2B-DomainMix-16in1";
+        let decoder = text(name);
+        let mut projector = vision(name, 2048);
+        validate_vision_pair(decoder.as_ref(), &projector).unwrap();
+        for other in ["UniMerge-Qwen3.5-2B-General-10in1", "Qwen3.5"] {
+            assert!(validate_vision_pair(decoder.as_ref(), &vision(other, 2048)).is_err());
+            assert!(validate_vision_pair(text(other).as_ref(), &projector).is_err());
+        }
+        assert!(validate_vision_pair(decoder.as_ref(), &vision(name, 2560)).is_err());
+        projector.tensors[0].dims[1] = 2560;
+        assert!(validate_vision_pair(decoder.as_ref(), &projector)
+            .unwrap_err()
+            .contains("mm.2.weight"));
+        projector = vision(name, 2048);
+        projector
+            .meta
+            .retain(|(key, _)| key != "clip.vision.patch_size");
+        assert!(validate_vision_pair(decoder.as_ref(), &projector)
+            .unwrap_err()
+            .contains("patch_size"));
+        validate_vision_pair(text("Qwen3.5").as_ref(), Stub::merger().as_ref()).unwrap();
     }
 
     /// LensVLM-9B pairs a `qwen35` language tower with a `qwen3vl_merger`

@@ -25,6 +25,7 @@ use crate::models::qwen35::vision::{
     qwen_smart_resize as qwen35_smart_resize, VisionEncoder as VisionEncoder35, VisionGrid,
     VisionScratchpad as VisionScratchpad35,
 };
+use crate::ops::generation_runtime::VideoInput;
 use crate::prompt::{append_qwen_assistant_prefix, append_qwen_message_tokens};
 use std::io::{self, Write};
 use std::path::Path;
@@ -1045,12 +1046,25 @@ pub fn run_qwen3_family_multimodal_logits(
     Ok((logits, t0.elapsed()))
 }
 
+fn sampled_clip(
+    source: &dyn TensorSource,
+    path: Option<&Path>,
+) -> Result<Option<VideoInput>, String> {
+    let Some(path) = path.filter(|_| crate::models::unimerge::is_model(source)) else {
+        return Ok(None);
+    };
+    let clip = crate::app::media::video::decode(path, "qwen35")?;
+    crate::models::unimerge::validate_video(&clip, super::runtime::MAX_VISION_TOKENS)?;
+    Ok(Some(clip))
+}
+
 /// Replace the template's one video attachment with the timestamped frame-pair spans.
 fn expand_qwen35_video(
     prompt: &mut Vec<u32>,
     tokenizer: &BPETokenizer,
     pad: u32,
     grids: &[VisionGrid],
+    clip: Option<&VideoInput>,
 ) -> Result<(), String> {
     let start = tokenizer
         .special_token_id("vision_start")
@@ -1067,6 +1081,19 @@ fn expand_qwen35_video(
         .ok_or("video template must contain a vision-wrapped video pad")?;
     if spans.next().is_some() {
         return Err("multiple video placeholders for one clip".into());
+    }
+    if let Some(clip) = clip {
+        let text = crate::models::sophon_realtime::video::prompt_text("", 0, clip)?;
+        let ids = tokenizer.encode(
+            &text,
+            EncodeOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        );
+        let tokens = crate::models::sophon_realtime::video::expand_ids(tokenizer, &ids, clip)?;
+        prompt.splice(at..at + 3, tokens);
+        return Ok(());
     }
     let rows: Vec<_> = grids.iter().map(|grid| grid.token_count()).collect();
     let mut tokens = Vec::new();
@@ -1130,8 +1157,8 @@ pub fn run_qwen35_family_multimodal_logits(
         .metadata("general.architecture")
         .and_then(|v| v.to_string_val())
         .unwrap_or_default();
+    crate::app::media::validate_vision_pair(llm_source, mmproj.as_ref())?;
     if arch == crate::models::sensenova_loop::ARCH {
-        crate::models::sensenova_loop::validate_components(llm_source, mmproj.as_ref())?;
         crate::app::media::validate_mmproj_capabilities(
             arch,
             mmproj.as_ref(),
@@ -1162,17 +1189,19 @@ pub fn run_qwen35_family_multimodal_logits(
     let path = image_path
         .or(video_path)
         .ok_or("qwen35 multimodal requires --image or --video")?;
-    let (image_grids, vis_embeddings) =
-        if family == crate::app::media::ProjectorFamily::NemotronV2Vl {
-            let (grid, embeddings) = crate::app::text::vision::encode_nemotron_v2_vl_image(
-                mmproj.as_ref(),
-                &decode_image(path)?,
-                n_threads_arg,
-            )?;
-            (vec![grid], embeddings)
-        } else {
-            encode_qwen35_frame_pairs(mmproj.as_ref(), family, path, is_video, &pool)?
-        };
+    let clip = sampled_clip(llm_source, video_path)?;
+    let (image_grids, vis_embeddings) = if let Some(clip) = &clip {
+        crate::models::unimerge::encode_video(mmproj.as_ref(), clip, &pool)?
+    } else if family == crate::app::media::ProjectorFamily::NemotronV2Vl {
+        let (grid, embeddings) = crate::app::text::vision::encode_nemotron_v2_vl_image(
+            mmproj.as_ref(),
+            &decode_image(path)?,
+            n_threads_arg,
+        )?;
+        (vec![grid], embeddings)
+    } else {
+        encode_qwen35_frame_pairs(mmproj.as_ref(), family, path, is_video, &pool)?
+    };
     drop(vision_cpu);
     let n_vis_tokens = image_grids.iter().map(|grid| grid.token_count()).sum();
     let marker_rows = if is_video { 1 } else { n_vis_tokens };
@@ -1239,7 +1268,13 @@ pub fn run_qwen35_family_multimodal_logits(
         }
     };
     if is_video {
-        expand_qwen35_video(&mut prompt_ids, &tokenizer, image_token_id, &image_grids)?;
+        expand_qwen35_video(
+            &mut prompt_ids,
+            &tokenizer,
+            image_token_id,
+            &image_grids,
+            clip.as_ref(),
+        )?;
     }
     let image_token_id_u32 = image_token_id;
     let image_token_id_i32 = i32::try_from(image_token_id_u32)
@@ -1589,6 +1624,7 @@ pub(super) fn run_multimodal_with_video_ref(
     let mut canvas_positions: Option<Vec<[usize; 4]>> = None;
     let vision_cpu = (arch == crate::models::sensenova_loop::ARCH)
         .then(|| crate::compute::ComputePolicy::Cpu.enter_legacy_scope());
+    let mut clip = None;
     let (image_grids, vis_embeddings_vec) = if let Some(path) = image_path.or(video_path) {
         let projector_path = mmproj_path.unwrap_or(model_path);
         println!("Loading mmproj {} ...", projector_path.display());
@@ -1610,9 +1646,7 @@ pub(super) fn run_multimodal_with_video_ref(
         if crate::models::edgeinstant::is_component(mmproj_source.as_ref()) {
             return Err(crate::models::edgeinstant::NATIVE_PROJECTOR_REQUIRED.into());
         }
-        if arch == crate::models::sensenova_loop::ARCH {
-            crate::models::sensenova_loop::validate_components(llm_source, mmproj_source.as_ref())?;
-        }
+        crate::app::media::validate_vision_pair(llm_source, mmproj_source.as_ref())?;
         if is_video {
             let family = crate::app::media::validate_mmproj_capabilities(
                 arch,
@@ -1624,7 +1658,12 @@ pub(super) fn run_multimodal_with_video_ref(
                 std::thread::available_parallelism().map_or(1, |n| n.get()),
             );
             let pool = Arc::new(ComputePool::new(threads));
-            encode_qwen35_frame_pairs(mmproj_source.as_ref(), family, path, true, &pool)?
+            clip = sampled_clip(llm_source, video_path)?;
+            if let Some(clip) = &clip {
+                crate::models::unimerge::encode_video(mmproj_source.as_ref(), clip, &pool)?
+            } else {
+                encode_qwen35_frame_pairs(mmproj_source.as_ref(), family, path, true, &pool)?
+            }
         } else if arch == "qwen3vl" {
             let mut encoder = VisionEncoder3vl::from_source(
                 mmproj_source.as_ref(),
@@ -1952,6 +1991,7 @@ pub(super) fn run_multimodal_with_video_ref(
             &tokenizer,
             image_token_id.ok_or("missing video pad")?,
             &image_grids,
+            clip.as_ref(),
         )?;
     }
     let prompt_tokens: Vec<i32> = prompt_ids

@@ -308,7 +308,7 @@ fn decode_video(
     let Some(video) = video else {
         return Ok(None);
     };
-    if !text.media.is_some_and(|media| media.video) {
+    if !text.supports_video() {
         return Err("video input requires --mmproj with the vision component".into());
     }
     let bytes = upload_bytes(video, "video")?;
@@ -626,7 +626,7 @@ pub(super) async fn handle(
             runtime
                 .lock()
                 .map_err(|e| e.to_string())?
-                .validate_video_request(&generation)?;
+                .validate_video_generation(&generation)?;
             return Ok((generation, Vec::new(), permit));
         }
         let prompt_len = if let Some(video) = generation

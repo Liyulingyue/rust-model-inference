@@ -97,6 +97,7 @@ tools/converter/sophon_realtime/test_convert.py
 tools/converter/sophon_realtime/test_talker.py
 tools/converter/thx02/test_convert_thx02.py
 tools/converter/timestral/test_convert_timestral.py
+tools/converter/unimerge/test_convert.py
 tools/converter/unlimited_ocr/test_convert.py
 tools/converter/utils/test_bf16_q8_0.py
 tools/converter/utils/test_kquants.py
