@@ -15,7 +15,7 @@ mod embedding;
 mod sampling;
 pub(crate) use cached_attention::{CachedAttention, CachedAttentionRegions, CachedAttentionShape};
 pub(crate) use expert_window::ExpertWindow;
-pub(crate) use external_kv::ExternalKv;
+pub(crate) use external_kv::{ExternalKv, ExternalKvCache};
 pub(crate) use sampling::{DeviceSampling, RepetitionUpdate, SamplingRegions};
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -1724,6 +1724,25 @@ impl ArenaRegion {
     }
 }
 
+/// Where a dense session's KV cache lives.
+///
+/// The arena is one storage buffer, and Vulkan caps how large a single
+/// storage buffer may be (`maxStorageBufferRange`). The KV cache grows with
+/// the session's capacity, so a long context does not fit in the arena: the
+/// cache moves out of it, one buffer per layer, and each of those stays
+/// below the cap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KvPlacement {
+    /// The cache and the rows just written (the delta) live in the arena.
+    Arena,
+    /// The cache lives in one buffer per layer, outside the arena.
+    ///
+    /// `keep_delta` says whether the delta stays in the arena: the dense
+    /// sessions read it back to keep the host's shadow cache in step, the
+    /// resident one keeps no shadow cache at all.
+    External { keep_delta: bool },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ArenaLayout {
     pub(crate) x: ArenaRegion,
@@ -1855,7 +1874,7 @@ impl ArenaLayout {
             rows,
             n_deepstack_layers,
             false,
-            false,
+            KvPlacement::Arena,
             false,
         )
     }
@@ -1873,7 +1892,7 @@ impl ArenaLayout {
         rows: usize,
         n_deepstack_layers: usize,
         online_attention: bool,
-        external_kv: bool,
+        placement: KvPlacement,
         kv_is_f16: bool,
     ) -> Result<Self, VulkanError> {
         if [
@@ -1894,13 +1913,15 @@ impl ArenaLayout {
         } else {
             product("attention scores", &[rows, n_head, capacity])?
         };
-        let (kv_cache_len, kv_delta_len) = if external_kv {
-            (0, 0)
-        } else {
-            (
+        let (kv_cache_len, kv_delta_len) = match placement {
+            KvPlacement::Arena => (
                 product("KV cache", &[n_layer, capacity, kv_len])?,
                 product("KV delta", &[n_layer, rows, kv_len])?,
-            )
+            ),
+            KvPlacement::External { keep_delta: true } => {
+                (0, product("KV delta", &[n_layer, rows, kv_len])?)
+            }
+            KvPlacement::External { keep_delta: false } => (0, 0),
         };
         // The KV cache's own format decides how many bytes it takes.  An
         // F16 cache holds two values per word, so it needs half the bytes

@@ -1,6 +1,6 @@
 use super::{
-    as_u32, f32_bytes, row_dispatch, ArenaRegion, GpuBuffer, OperatorBindings, Qwen3Ops,
-    TokenCommands, VulkanContext, VulkanError,
+    as_u32, f32_bytes, row_dispatch, ArenaRegion, AttentionMode, GpuBuffer, OperatorBindings,
+    Qwen3Ops, TokenCommands, VulkanContext, VulkanError,
 };
 use crate::ops::nn::AttentionSpec;
 
@@ -157,6 +157,301 @@ impl Drop for ExternalKv {
     }
 }
 
+/// The dense sessions' KV cache, kept out of the activation arena.
+///
+/// The arena is one storage buffer, and Vulkan caps how large a single
+/// storage buffer may be (`maxStorageBufferRange`). The cache grows with the
+/// session's capacity, so a long context does not fit in the arena: the
+/// cache moves out of it, one buffer per layer, and each of those stays
+/// below the cap.
+///
+/// A layer's buffer holds that layer's keys and then its values, in the
+/// layout the arena holds them in -- the values packed two F16 per word when
+/// the session's cache is F16 -- so the attention reads the same values it
+/// would have read from the arena, and the two paths agree bit for bit.
+pub(crate) struct ExternalKvCache {
+    context: &'static VulkanContext,
+    buffers: Vec<GpuBuffer>,
+    layers: Vec<OperatorBindings>,
+    append: usize,
+    scores: usize,
+    values: usize,
+    values_f32: usize,
+    capacity: usize,
+    /// The values of one token: the KV heads' widths.
+    width: usize,
+    /// The values' word offset inside a layer's buffer.
+    values_offset: usize,
+    /// The bytes one layer's buffer holds.
+    bytes: usize,
+    kv_is_f16: bool,
+}
+
+impl ExternalKvCache {
+    pub(crate) fn new(
+        ops: &mut Qwen3Ops<'static>,
+        layers: usize,
+        capacity: usize,
+        width: usize,
+        kv_is_f16: bool,
+    ) -> Result<Self, VulkanError> {
+        let context = ops.context();
+        let value_bytes = if kv_is_f16 { 2 } else { 4 };
+        // Both planes: the keys first, the values after them.
+        let values = capacity
+            .checked_mul(width)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let bytes = values
+            .checked_mul(2 * value_bytes)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let limit = context.max_storage_buffer_range();
+        if bytes == 0 || bytes > limit {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "one KV layer requires {bytes} bytes, exceeding the usable storage buffer range ({limit} bytes)"
+            )));
+        }
+        // The values start after the keys. The keys are a whole number of
+        // words, so the values start on a word boundary too.
+        let values_offset = values * value_bytes / 4;
+        let mut cache = Self {
+            context,
+            buffers: Vec::new(),
+            layers: Vec::with_capacity(layers),
+            append: ops
+                .shared_shader(include_bytes!("../../../shaders/bin/kv_write_external.spv"))?,
+            scores: ops.shared_shader(include_bytes!(
+                "../../../shaders/bin/attention_scores_external.spv"
+            ))?,
+            values: ops.shared_shader(include_bytes!(
+                "../../../shaders/bin/attention_values_external.spv"
+            ))?,
+            values_f32: ops.shared_shader(include_bytes!(
+                "../../../shaders/bin/attention_values_f32_external.spv"
+            ))?,
+            capacity,
+            width,
+            values_offset,
+            bytes,
+            kv_is_f16,
+        };
+        let discrete = context.is_discrete();
+        let allocate = || unsafe {
+            if discrete {
+                context.alloc_device_buffer(bytes)
+            } else {
+                // Integrated devices can expose a small dedicated heap and a
+                // larger host-visible heap that shaders can address directly.
+                context.allocate_session_buffer(bytes)
+            }
+        };
+        for _ in 0..layers {
+            // No zero fill is needed. The write fills a row before the
+            // attention can see it.
+            let buffer = allocate()?;
+            cache.buffers.push(buffer);
+            // The arena at binding zero, the layer's cache at binding one.
+            cache.layers.push(ops.bind_buffers(&[buffer])?);
+        }
+        Ok(cache)
+    }
+
+    /// The bytes one layer's cache holds.
+    pub(crate) fn layer_bytes(capacity: usize, width: usize, kv_is_f16: bool) -> usize {
+        let value_bytes = if kv_is_f16 { 2 } else { 4 };
+        capacity
+            .saturating_mul(width)
+            .saturating_mul(2 * value_bytes)
+    }
+
+    /// Write the chunk's keys and values into the layer's cache.
+    ///
+    /// The rows just written also go to the arena's delta, which the host
+    /// reads back to keep its shadow cache in step with the device's.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_append(
+        &self,
+        ops: &Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        layer: usize,
+        position: usize,
+        rows: usize,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        delta_k: ArenaRegion,
+        delta_v: ArenaRegion,
+        source_stride: usize,
+    ) -> Result<(), VulkanError> {
+        let layer_count = self.layers.len();
+        if layer >= layer_count
+            || rows == 0
+            || position
+                .checked_add(rows)
+                .is_none_or(|end| end > self.capacity)
+            || self.width == 0
+        {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "invalid external KV write layer={layer}/{layer_count} position={position}/{} width={}",
+                self.capacity, self.width
+            )));
+        }
+        let kv_count = self.width;
+        let delta_count = layer_count
+            .checked_mul(rows)
+            .and_then(|count| count.checked_mul(kv_count))
+            .ok_or(VulkanError::OutOfMemory)?;
+        let bindings = self.layers[layer];
+        bindings.require(0, self.bytes, "external KV cache")?;
+        let push = [
+            ops.f32_rows_word(k, rows, kv_count, kv_count, "new K")?,
+            ops.f32_rows_word(v, rows, kv_count, kv_count, "new V")?,
+            // The keys are the buffer's first plane.
+            0,
+            as_u32(self.values_offset, "external KV values")?,
+            if self.kv_is_f16 {
+                ops.f16_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?
+            } else {
+                ops.f32_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?
+            },
+            if self.kv_is_f16 {
+                ops.f16_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?
+            } else {
+                ops.f32_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?
+            },
+            as_u32(layer, "KV layer")?,
+            as_u32(position, "KV position")?,
+            as_u32(self.capacity, "KV capacity")?,
+            as_u32(kv_count, "KV width")?,
+            as_u32(rows, "KV rows")?,
+            as_u32(source_stride, "KV source stride")?,
+            u32::from(self.kv_is_f16),
+        ];
+        // A packed cache holds two values per word, so half as many threads
+        // are needed and each of them writes a whole word.
+        let per_group = if self.kv_is_f16 { 128 } else { 64 };
+        let dispatch = row_dispatch(kv_count.div_ceil(per_group), rows, &self.context.limits)?;
+        ops.record_custom(commands, self.append, Some(bindings), &push, dispatch)
+    }
+
+    /// The decoder's attention over the layer's cache.
+    ///
+    /// The scores, the softmax and the values are the three kernels the
+    /// arena path runs, with the cache read from the layer's buffer instead
+    /// of the arena. The reductions are the ones the arena path uses, so the
+    /// two paths compute the same numbers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_attention(
+        &self,
+        ops: &Qwen3Ops<'_>,
+        commands: &TokenCommands<'_>,
+        layer: usize,
+        q: ArenaRegion,
+        scores: ArenaRegion,
+        output: ArenaRegion,
+        base_position: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        mode: AttentionMode,
+    ) -> Result<(), VulkanError> {
+        let layer_count = self.layers.len();
+        let sequence_length = base_position
+            .checked_add(rows)
+            .ok_or(VulkanError::OutOfMemory)?;
+        if rows == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "empty attention chunk".into(),
+            ));
+        }
+        super::validate_attention_shape(
+            layer,
+            layer_count,
+            sequence_length,
+            self.capacity,
+            q_heads,
+            kv_heads,
+            head_dim,
+        )?;
+        let q_count = q_heads
+            .checked_mul(head_dim)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let score_count = q_heads
+            .checked_mul(sequence_length)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let output_count = q_heads
+            .checked_mul(head_dim)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let bindings = self.layers[layer];
+        bindings.require(0, self.bytes, "external KV cache")?;
+        let scores_push = [
+            ops.f32_rows_word(q, rows, q_count, q_count, "attention query")?,
+            // The keys are the buffer's first plane.
+            0,
+            ops.f32_rows_word(scores, rows, score_count, score_count, "attention scores")?,
+            as_u32(layer, "attention layer")?,
+            as_u32(sequence_length, "attention sequence length")?,
+            as_u32(self.capacity, "attention capacity")?,
+            as_u32(q_heads, "attention Q heads")?,
+            as_u32(kv_heads, "attention KV heads")?,
+            as_u32(head_dim, "attention head dimension")?,
+            (1.0 / (head_dim as f32).sqrt()).to_bits(),
+            as_u32(base_position, "attention base position")?,
+            as_u32(rows, "attention rows")?,
+            // 0 keeps the decoder's causal limit.
+            0,
+            mode.reduction(head_dim),
+            u32::from(self.kv_is_f16),
+        ];
+        let dispatch = row_dispatch(score_count.div_ceil(64), rows, &self.context.limits)?;
+        ops.record_custom(
+            commands,
+            self.scores,
+            Some(bindings),
+            &scores_push,
+            dispatch,
+        )?;
+        ops.record_softmax_rows(commands, scores, q_heads, base_position, rows, false)?;
+        // The decoder's values reduce over zero-padded 256-lane CPU buffers.
+        let reduction = mode.reduction(256);
+        let values_push = [
+            ops.f32_rows_word(
+                scores,
+                rows,
+                score_count,
+                score_count,
+                "attention probabilities",
+            )?,
+            as_u32(self.values_offset, "external KV values")?,
+            ops.f32_rows_word(output, rows, output_count, output_count, "attention output")?,
+            as_u32(layer, "attention layer")?,
+            as_u32(sequence_length, "attention sequence length")?,
+            as_u32(self.capacity, "attention capacity")?,
+            as_u32(q_heads, "attention Q heads")?,
+            as_u32(kv_heads, "attention KV heads")?,
+            as_u32(head_dim, "attention head dimension")?,
+            as_u32(base_position, "attention base position")?,
+            as_u32(rows, "attention rows")?,
+            0,
+            reduction,
+            u32::from(self.kv_is_f16),
+        ];
+        // Mode 0 is a plain compensated F32 sum, which has its own kernel.
+        let pipeline = if reduction == 0 {
+            self.values_f32
+        } else {
+            self.values
+        };
+        let dispatch = row_dispatch(output_count.div_ceil(64), rows, &self.context.limits)?;
+        ops.record_custom(commands, pipeline, Some(bindings), &values_push, dispatch)
+    }
+}
+
+impl Drop for ExternalKvCache {
+    fn drop(&mut self) {
+        let _ = unsafe { self.context.destroy_completed_buffers(&self.buffers) };
+    }
+}
+
 #[test]
 fn full_paddleocr_context_fits_per_plane_and_rejects_a_smaller_limit() {
     let bytes = buffer_bytes(131_072, 2 * 128, u32::MAX as usize).unwrap();
@@ -256,4 +551,169 @@ fn external_kv_matches_in_arena_attention_at_last_slot_and_after_reset() {
     check(1, CAPACITY, CAPACITY - 1, 2);
     // A new request overwrites a different, shorter prefix at slot zero.
     check(0, 2, 0, 3);
+}
+
+#[test]
+fn the_external_cache_holds_both_planes_in_one_layer_buffer() {
+    // A layer's buffer holds its keys and then its values, so the values
+    // start after the keys, on a word boundary.
+    assert_eq!(ExternalKvCache::layer_bytes(8, 16, true), 8 * 16 * 4);
+    assert_eq!(ExternalKvCache::layer_bytes(8, 16, false), 8 * 16 * 8);
+    // The F16 cache is half the size of the F32 one.
+    assert_eq!(
+        ExternalKvCache::layer_bytes(8, 16, true) * 2,
+        ExternalKvCache::layer_bytes(8, 16, false)
+    );
+}
+
+/// The external cache and the arena hold the same values, and the attention
+/// over them computes the same numbers.
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn external_kv_cache_matches_the_arena_attention() {
+    use super::{ArenaLayout, KvPlacement};
+
+    const CAPACITY: usize = 5;
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 32;
+    const KV_WIDTH: usize = KV_HEADS * DIM;
+    const Q_WIDTH: usize = HEADS * DIM;
+    const LAYERS: usize = 2;
+    const ROWS: usize = 1;
+    const LAYER: usize = 1;
+
+    let context = crate::vulkan::leaked_test_context();
+    let layout = ArenaLayout::build_rows_with_attention(
+        Q_WIDTH,
+        Q_WIDTH,
+        HEADS,
+        KV_HEADS,
+        DIM,
+        64,
+        LAYERS,
+        CAPACITY,
+        ROWS,
+        0,
+        false,
+        KvPlacement::Arena,
+        true,
+    )
+    .unwrap();
+    let mut ops = Qwen3Ops::new_with_size(context, layout.total_size(), 8).unwrap();
+    let cache = ExternalKvCache::new(&mut ops, LAYERS, CAPACITY, KV_WIDTH, true).unwrap();
+
+    let key: Vec<f32> = (0..KV_WIDTH)
+        .map(|i| (i % 31) as f32 / 31.0 - 0.5)
+        .collect();
+    let value: Vec<f32> = (0..KV_WIDTH)
+        .map(|i| (i % 17) as f32 / 17.0 - 0.5)
+        .collect();
+    let query: Vec<f32> = (0..Q_WIDTH).map(|i| (i % 19) as f32 / 19.0 - 0.5).collect();
+
+    // The arena's cache: the keys and the values go to the arena.
+    let commands = TokenCommands::begin(context).unwrap();
+    ops.record_host_write_f32(&commands, layout.q, 0, &query)
+        .unwrap();
+    ops.record_host_write_f32(&commands, layout.k, 0, &key)
+        .unwrap();
+    ops.record_host_write_f32(&commands, layout.v, 0, &value)
+        .unwrap();
+    ops.record_kv_write_rows(
+        &commands,
+        layout.k,
+        layout.v,
+        layout.kv_k,
+        layout.kv_v,
+        layout.kv_delta_k,
+        layout.kv_delta_v,
+        LAYER,
+        0,
+        LAYERS,
+        CAPACITY,
+        KV_WIDTH,
+        ROWS,
+        KV_WIDTH,
+        true,
+    )
+    .unwrap();
+    ops.record_attention_rows(
+        &commands,
+        layout.q,
+        layout.kv_k,
+        layout.kv_v,
+        layout.scores,
+        layout.attn,
+        true,
+        LAYER,
+        LAYERS,
+        0,
+        CAPACITY,
+        HEADS,
+        KV_HEADS,
+        DIM,
+        ROWS,
+        AttentionMode::PreparedF16,
+    )
+    .unwrap();
+    let mut arena_output = [0.0; Q_WIDTH];
+    ops.submit_read_f32(commands, layout.attn, &mut arena_output)
+        .unwrap();
+    let arena_delta = ops
+        .read_f16(layout.kv_delta_k, LAYERS * ROWS * KV_WIDTH)
+        .unwrap();
+
+    // The external cache: the same keys and the same values, in the layer's
+    // own buffer.
+    let commands = TokenCommands::begin(context).unwrap();
+    ops.record_host_write_f32(&commands, layout.q, 0, &query)
+        .unwrap();
+    ops.record_host_write_f32(&commands, layout.k, 0, &key)
+        .unwrap();
+    ops.record_host_write_f32(&commands, layout.v, 0, &value)
+        .unwrap();
+    cache
+        .record_append(
+            &ops,
+            &commands,
+            LAYER,
+            0,
+            ROWS,
+            layout.k,
+            layout.v,
+            layout.kv_delta_k,
+            layout.kv_delta_v,
+            KV_WIDTH,
+        )
+        .unwrap();
+    cache
+        .record_attention(
+            &ops,
+            &commands,
+            LAYER,
+            layout.q,
+            layout.scores,
+            layout.attn,
+            0,
+            HEADS,
+            KV_HEADS,
+            DIM,
+            ROWS,
+            AttentionMode::PreparedF16,
+        )
+        .unwrap();
+    let mut cache_output = [0.0; Q_WIDTH];
+    ops.submit_read_f32(commands, layout.attn, &mut cache_output)
+        .unwrap();
+    let cache_delta = ops
+        .read_f16(layout.kv_delta_k, LAYERS * ROWS * KV_WIDTH)
+        .unwrap();
+
+    for (arena, cache) in arena_output.into_iter().zip(cache_output) {
+        assert_eq!(arena.to_bits(), cache.to_bits(), "{arena} vs {cache}");
+    }
+    // The delta the host reads back is the same on both paths.
+    for (arena, cache) in arena_delta.into_iter().zip(cache_delta) {
+        assert_eq!(arena.to_bits(), cache.to_bits(), "{arena} vs {cache}");
+    }
 }

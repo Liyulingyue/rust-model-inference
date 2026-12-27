@@ -165,17 +165,23 @@ XGrammar 那一条**两侧都关着**跑对拍（参考脚本里也是），所�
 引擎那一侧的时间戳是**准的**（0.00-3.12 与 3.52-7.14，正好是那两个 TTS
 片段）。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
-### 4.2 设备路径的一个限制：arena 装不下很长的输出预算
+### 4.2 设备路径的一个限制（已还）：arena 装不下很长的输出预算
 
-设备的常驻解码器把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
+设备的常驻解码器曾把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
 输出预算）增长，而 arena 必须 ≤ 卡的 `maxStorageBufferRange` ⇒ **输出预算
 在设备上是硬上限**。
 
 2026-12-26 之前这个上限是 ≈ 17 600 token（RTX 3060 Ti），**默认预算 22 000
 装不下**——根因是 arena 里的 KV 缓存不管会话的格式一律按 F32 分配，而 CLI 的
 默认格式本来就是 F16（那 2 倍的字节什么都没买到）。按 KV 自己的格式分配
-之后，上限是 **≈ 35 000 token**，默认预算装得下（见 §5.1）。`--kv-cache f32`
-那一档的上限没变（≈ 17 600）。这一条记在 `docs/develop/TODO.md`（TODO-145）。
+之后，上限是 **≈ 35 000 token**，默认预算装得下（见 §5.1）。
+
+2026-12-27 又还了第二半：**F16 那一档的 KV 缓存按层挪出 arena**（每层一个
+buffer，布局与 arena 里那份一模一样），arena 于是只剩注意力的分数与激活，
+**不再随容量增长** ⇒ **输出预算在设备上不再是硬上限**，剩下的上限是**显存**
+（`--max-tokens` 60 000 通，70 000 报 `Out of GPU memory`）。`--kv-cache f32`
+那一档仍在 arena 里，上限没变（≈ 17 600）。这一条记在
+`docs/develop/TODO.md`（TODO-145）。
 
 ### 4.3 防复读：上游的 `TextGuard`，已移植（默认开着）
 
@@ -322,7 +328,7 @@ kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转
 
 实测的边界（默认那一档，`--compute vulkan`）：`--max-tokens` 22 000（默认）/
 30 000 / 33 000 / 35 000 **通**，35 500 **不通**（`Vulkan arena exceeds
-max_storage_buffer_range`）。⇒ 默认预算在这张卡上**装得下**，不用再调
+max_storageBufferRange`）。⇒ 默认预算在这张卡上**装得下**，不用再调
 `--max-tokens`；超过上限时 `--compute vulkan` 直接报错（错误里写明 token 数与
 该动的旋钮），`--compute auto` 则退回 CPU——**三种情况的答案逐字相同**。
 
@@ -330,6 +336,29 @@ F16 那一档设备与主机算的是同一串数：缓存里存的就是主机�
 attention 的 kernel 以前对 F32 的缓存做 `round_f16_rte`，现在直接从打包的
 F16 里取——**F16 再舍到 F16 是恒等**。`--kv-cache f32` 那一档要的是「设备与
 CPU 的 F32 缓存逐位一致」，所以它的 arena 没动。
+
+**KV 缓存挪出 arena**（2026-12-27 起，TODO-145 的第二半）。F16 那一档的 KV 缓
+存按**层**分到 arena 之外的 buffer 里（每层一个：先该层的 key，再该层的 value，
+布局与 arena 里那份一模一样），arena 于是只剩**注意力的分数**与激活——**不再随
+容量增长**。三个 kernel 各有一个外部版（`kv_write_external.comp`、
+`attention_scores_external.comp`、`attention_values_external.comp`），原来的三个
+改成共用一份 body，arena 那条路的 **SPIR-V 一个字节都没变**。
+
+于是输出预算在设备上**不再是硬上限**（同一张卡，dots.scribe-mini 的 BF16，
+`--compute vulkan`）：
+
+| `--max-tokens` | 挪之前 | 挪之后 |
+| --- | --- | --- |
+| 35 000 | ✓ | ✓ |
+| **35 500** | ✗（arena 超了） | **✓** |
+| 40 000 / 50 000 / 60 000 | ✗ | ✓ |
+| 70 000 / 81 245（模型的上下文上限） | ✗ | ✗（**Out of GPU memory**） |
+
+⇒ 剩下的上限是**显存**（外加模型自己的上下文 81 920），不再是 arena。每一档的
+答案都与 CPU **逐字相同**。逐位相同的证据是一个设备上的对拍：同一串 key/value 分
+别写进 arena 的缓存与外部的缓存，两条路的注意力输出与主机读回的 delta **逐位相
+同**。`--kv-cache f32` 那一档**仍在 arena 里**（它有自己的一套 kernel），所以那一
+档的上限还是 ≈ 17 600 token。
 
 ---
 
