@@ -56,7 +56,7 @@ python -m pytest -q tools/converter/wall_brain tools/oracle/wall_brain
 
 ## 视频分段
 
-选用 `--kinds segment`，用同一段移动方块视频和模型卡的分段提示词验证连续解码。参考和 Rust 都把输出预算设为 64。下面的命令用 Q8_0 语言权重配 F16 视觉塔。比较器在误差超限时先写报告，再以非零状态退出。此例三种后端均有超限步，详见[分段实测](validation.md#视频分段)。
+选用 `--kinds segment`，用同一段移动方块视频和模型卡的分段提示词验证连续解码。参考和 Rust 都把输出预算设为 64。给每组权重分配独立的输出目录，并指定对应的 `LLM` 与 `VISION`。比较器在误差超限时先写报告，再以非零状态退出。Q8_0 配 F16 的三种后端均有超限步。BF16 配 BF16 通过数值验收。详见[分段实测](validation.md#视频分段)。
 
 ```sh
 S="$W/segment"
