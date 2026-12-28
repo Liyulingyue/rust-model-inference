@@ -504,6 +504,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
     /// path takes over. A device that answers with numbers that are not
     /// usable is a different matter, so the device is dropped and the rest
     /// of the run goes to the host.
+    #[cfg(feature = "vulkan")]
     fn fallback(&mut self, error: ComputeError) -> Result<(), ComputeError> {
         if self.policy == ComputePolicy::Vulkan {
             return Err(error);
@@ -545,8 +546,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         if !crate::ops::float::all_finite(input) {
             return Err(invalid("linear input contains non-finite values"));
         }
-        crate::vulkan::ops::profile_add(
-            crate::vulkan::ops::CHECK_INPUT,
+        super::profile::add_check(
+            super::profile::CHECK_INPUT,
             check_started.elapsed().as_nanos() as u64,
         );
         let bindings = ids.map(|id| self.bindings[id.slot]);
