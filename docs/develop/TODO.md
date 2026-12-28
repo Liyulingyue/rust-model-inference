@@ -362,6 +362,13 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       prefill（rows=24）正常 → 共享路径的 `PreQuantized` 分支在多行下**可疑**
       （行偏移或量化区的步长），定位并修掉。
       **验收**：decode 每 token 进 70 ms 档。
+      **更正（2026-12-28 的重新剖面 ✓）**：这两段**已经跟着 lane-row 的 kernel 变快了**
+      ✓ —— 它们的输出行数（Q8_0 的 `[2048, 64]` ✓ → 64 行 ✓）< 2048 ✓ → 走的正是
+      那个 kernel ✓：**12.6 → 8.7 µs/次 ✓（beta ✓）与 12.6 → 8.4 µs/次 ✓（alpha ✓）**
+      （**−31.5% / −33.3%** ✓，各 30 次/token ✓ ≈ **245 µs/token** ✓）—— 同一台机器、
+      同一个二进制、两次重复 ✓（两次的差 < 1% ✓）。所以这条的「值得写拆 workgroup 的
+      kernel」**不用做** ✓（那正是 lane-row 干的事 ✓）；剩下的 (2)（`PreQuantized` 在
+      多行下出 NaN ✓）仍然有效 ✓。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 
 - [x] **阶段计时的「other」不是浪费：是稠密层的链 head 没被计时** —
@@ -540,6 +547,19 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       56%** ✓（1.65 s → 2.57 s ✓，4 轮顺序平衡 ✓）：阻塞等待把核心让出去 ✓，自旋把
       16 线程要用的 CPU 抢了 ✓。
       **验收**：decode 每 token 进 45 ms 档 ✓；设备忙时占墙钟 > 80% ✓（GPU 时间戳量 ✓）。
+      **更正（2026-12-28 的重新剖面 ✓）**：空转的量**已经小了很多** ✓ —— 墙钟从 ~55 ms
+      降到 **43.3 ms/token** ✓，而**设备自己**忙 **34.0 ms/token** ✓（GPU 时间戳 ✓，
+      decode 的单行口径 ✓，两次重复 ✓）→ **空转 ~9.3 ms（21%）✓**，不再是 ~22 ms
+      （40%）✓。**这条仍然是最大的杠杆** ✓（9.3 ms 比任何单个 kernel 都大 ✓：
+      `moe.gate_up` 4.6 ms ✓、`gdn.qkv` 2.9 ms ✓、`hc.gate` 2.3 ms ✓、
+      `hc.norms` 2.1 ms ✓ 都是它的零头 ✓）。剩下的空转是 **host 侧**（稀疏注意力 ✓、
+      KV ✓、选块 ✓）与**提交之间的空档** ✓ —— 要动它就得走上面那几条（shared expert
+      上设备 ✓、稀疏注意力上设备 ✓、一次提交覆盖多层 ✓）。
+      **另外**：设备侧现在有两处**明确的「闲着」** ✓（重新剖面 ✓，decode 的单行口径 ✓）：
+      `hc.gate`（29.1 µs/次 ✓、80 次/token ✓、**~77 GB/s** ✓ ≈ DRAM 上限的 1/3 ✓）
+      与 `hc.norms`（26.4 µs/次 ✓、80 次/token ✓、**纯 dispatch 延迟** ✓）→ 合计
+      **4.4 ms/token（设备时间的 13%）✓** —— 这是「空转」之外的另一类（设备在跑，
+      但跑得不饱 ✓）。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
 - [x] **mixer 的低秩投影（8192→256）占设备时间的 32.5%，而它只跑 4 个 workgroup** —
@@ -548,6 +568,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `hc.lowrank` 占设备时间 **32.5%** ✓（38.9 µs/次 ✓，80 次/token ✓），而
       `moe.gate_up`（15.3% ✓）与 `moe.down`（7.0% ✓）都**在 DRAM 上限附近 ✓**
       （208/212 GB/s ✓）→ **设备上唯一一块「设备闲着」的地方就是它 ✓**。
+      **更正（2026-12-28 的重新剖面 ✓）**：上面那句「唯一一块」**不再成立** ✓ ——
+      这个 kernel 落地后 `hc.lowrank` 从 decode 的 **8.3%** ✓ 掉到 **5.6%** ✓
+      （37.4 → 23.9 µs/次 ✓，~121 GB/s ✓）；现在设备上「闲着」的是 **`hc.gate`** ✓
+      （29.1 µs/次 ✓、~77 GB/s ✓ ≈ 上限的 1/3 ✓）与 **`hc.norms`** ✓（26.4 µs/次 ✓、
+      纯 dispatch 延迟 ✓）。重新剖面的表见[设备链](../../tools/oracle/qwen4/vulkan-chain.md) ✓。
       **为什么它慢**：k-quant 的 matmul kernel 是「一个 lane 一个输出行」✓
       （`shaders/glsl/q5_0_matmul.comp` ✓），64 行一个 workgroup ✓ → 256 行只有
       **4 个 workgroup** ✓，带宽 ~40 GB/s ✓（上限 ~250 ✓）。
@@ -607,6 +632,10 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **试过但放弃**：把权重块先 staging 到 shared 再算（想合并读取）反而更慢
       （`hc.lowrank` 2820 µs 窗口，比原路径还慢），因为 shared bank conflict +
       额外 barrier 抵消了合并收益；最终保留直接读 + 9-word 展开。
+      **附带发现（2026-12-28 重新剖面时才发现 ✓）**：`gdn.beta` / `gdn.alpha` ✓
+      （Q8_0 的 `[2048, 64]` ✓ → 输出行数 64 < 2048 ✓）**也走了这个 kernel** ✓ →
+      12.6 → 8.7 / 8.4 µs/次 ✓（**−31.5% / −33.3%** ✓，各 30 次/token ✓ ≈
+      **245 µs/token** ✓）—— 这两段以前没人记过 ✓。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
 - [x] **router 的 F32 投影（2048→256）每 32 个元素一次内存往返，57.8 µs/次** —
@@ -652,6 +681,10 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       - **只在顺序归约上启用** ✓（`push[1] == 0` ✓）：小 kernel 的另两条路（宽 sum
         把归约拆成 8/16 条 lane ✓、scalar 模式的补偿项 ✓）的算术与本 kernel 不同 ✓ →
         那些主机上仍走小 kernel ✓。
+      - **重新剖面复核（2026-12-28 ✓）**：现在的 main（2e7f2178 ✓）上、**同一个二进制**
+        用 `RUST_GPU_F32_SMALL_WIDE=0` 关掉这一条 ✓ → `moe.router` 是 **59.0 µs/次** ✓
+        （与这里的 57.8 ✓ 一致 ✓），开起来是 **38.1 µs/次** ✓（与这里的 37.1 ✓ 一致 ✓）
+        → **测法与旧表同源 ✓**；两次重复的差 < 1% ✓。
       **验收**：夹具 `vulkan_f32_small_wide_matches_small_bits`（5 组形状 × rows 1/3 ✓，
       逐位相同 ✓）；qwen4 夹具 19/19 ✓；lib 套件 **2774 passed / 7 failed** ✓
       （对照 main 0f73eb1b 的 8 个失败 ✓ —— 其中
