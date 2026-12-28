@@ -6216,6 +6216,21 @@ device lost 再各自重试。闸门是那个地方。
 fence wait 与 submit 两条路都给出 `DeviceLost`，且**闸门被拉下**；对照：timeout、
 显存不足、初始化失败**不是** device loss，也**不拉闸门**（它们可以重试）。
 
+**测试隔离（2026-12-28 补）**：这条钉住一开始**在这个进程里**跑 ⇒ 它把
+**进程级**的闸门拉下了，而别的测试会并发地读那个闸门 ⇒ 排在它后面的设备测试
+（`models::sensenova_loop` 的 GPU 用例）看到闸门是拉下的 ⇒ 退回 CPU ⇒ 断言失败。
+本机跑三个来回，两次中招。
+
+⇒ 修法用仓库**既有的**办法：**子进程**（`prebroken_legacy_q8_uses_every_cpu_worker_partition`
+就是这么写的——它的注释写着「The breaker is process-wide and other tests read it
+concurrently」）：拉闸门的那部分在**子进程**里跑，父进程检查子进程的结果，并断言
+**自己这个进程的闸门没被动过**。`fence_wait_distinguishes_device_loss_from_timeout`
+里的 device lost 那一格也一并挪进子进程。
+
+⇒ 教训（凡是碰进程级全局量的测试都要这样）：**拉全局闸门的测试不能在共享进程里
+直接拉**，否则它影响的是同进程里**并发**跑的别的测试；这不是「测试不稳定」，是
+测试之间互相污染。
+
 **顺带**（这条原本就记着，仍然成立）：这次改动把 host 侧的
 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`（原来只有 device 侧），两侧现在
 对称。
