@@ -64,6 +64,15 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_add.spv");
 const F16_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/f16_matmul_tiled.spv");
 const FLOAT_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/float_matmul_tiled.spv");
+/// The wide-chunk twin of `FLOAT_MATMUL_SMALL_SHADER`.
+///
+/// Same arithmetic, same order, same result -- but a workgroup takes eight
+/// output columns instead of two, the chunk is 256 elements instead of 32,
+/// and the next chunk is fetched while the current one is summed. The
+/// router's projection was latency-bound on those chunk round trips and
+/// was reading a quarter of every sector.
+const FLOAT_MATMUL_SMALL_WIDE_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/float_matmul_small_wide.spv");
 const ATTENTION_ONLINE_SHADER: &[u8] = include_bytes!("../../shaders/bin/attention_online.spv");
 /// The variant whose warps share one staged copy of the keys and values.
 const ATTENTION_ONLINE_MULTI_SHADER: &[u8] =
@@ -502,6 +511,9 @@ const Q4_K_WEIGHT_ONLY_TILED: usize = Q6_K_PAIRS + 1;
 /// The one-row-per-workgroup Q8_0 matmul. Appended to `OPERATOR_SHADERS`, so
 /// its index follows every shared pipeline.
 const Q8_MATMUL_LANE_ROW: usize = Q4_K_WEIGHT_ONLY_TILED + 1;
+/// The wide-chunk F32 projection. Appended to `OPERATOR_SHADERS`, so its
+/// index follows every shared pipeline.
+const FLOAT_MATMUL_SMALL_WIDE: usize = Q8_MATMUL_LANE_ROW + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -550,6 +562,16 @@ pub(crate) fn q8_lane_row_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RUST_GPU_Q8_LANE_ROW")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// True when the wide-chunk F32 projection may replace the small kernel.
+pub(crate) fn f32_small_wide_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RUST_GPU_F32_SMALL_WIDE")
             .map(|value| value != "0")
             .unwrap_or(true)
     })
@@ -853,6 +875,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q6_k_pairs",
     "q4_k_weight_only_tiled",
     "q8_matmul_lane_row",
+    "float_matmul_small_wide",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1092,6 +1115,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q6_K_PAIRS_SHADER,
     Q4_K_WEIGHT_ONLY_TILED_SHADER,
     Q8_MATMUL_LANE_ROW_SHADER,
+    FLOAT_MATMUL_SMALL_WIDE_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -5836,6 +5860,11 @@ pub(crate) struct Qwen3Ops<'a> {
     tiled_q4_k_available: bool,
     /// Whether a model asked for the tiled weight-only Q4_K kernel.
     tiled_q4_k_enabled: bool,
+    /// Whether the device built the wide-chunk F32 projection.
+    ///
+    /// The kernel needs a 256-invocation workgroup; a device without one
+    /// runs the small F32 kernel, which is slower but the same number.
+    f32_small_wide_available: bool,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     paired_k: bool,
@@ -5930,6 +5959,7 @@ pub(crate) fn build_operator_pipelines(
                 || (index == ATTENTION_ONLINE_MULTI
                     && context.limits.max_compute_shared_memory_size
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
+                || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -5968,6 +5998,11 @@ pub(crate) fn build_operator_pipelines(
     // optional operators use, and the arena knows the kernel is not there.
     let tiled_q4_k_slot = operators[Q4_K_WEIGHT_ONLY_TILED];
     let tiled_q4_k_fits = tiled_q4_k_slot.as_ptr() == Q4_K_WEIGHT_ONLY_TILED_SHADER.as_ptr();
+    // The wide-chunk F32 kernel needs a 256-invocation workgroup. A device
+    // without one gets the placeholder, and the recorder runs the small
+    // kernel instead.
+    let f32_small_wide_fits =
+        operators[FLOAT_MATMUL_SMALL_WIDE].as_ptr() == FLOAT_MATMUL_SMALL_WIDE_SHADER.as_ptr();
     let mut tiled_q4_k = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
@@ -6025,7 +6060,17 @@ pub(crate) fn build_operator_pipelines(
         }
     }
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
+    context.set_f32_small_wide_compiled(f32_small_wide_fits);
     Ok(pipelines)
+}
+
+/// Whether the device can run the wide-chunk F32 projection.
+///
+/// The kernel gives eight columns a 256-invocation workgroup, so it needs
+/// the limits the tiled attention kernels already ask for.
+fn f32_small_wide_supported(context: &VulkanContext) -> bool {
+    context.limits.max_compute_work_group_invocations >= 256
+        && context.limits.max_compute_work_group_size[0] >= 256
 }
 
 impl<'a> Qwen3Ops<'a> {
@@ -6242,6 +6287,7 @@ impl<'a> Qwen3Ops<'a> {
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             tiled_q4_k_available: context.tiled_q4_k_compiled(),
             tiled_q4_k_enabled: false,
+            f32_small_wide_available: context.f32_small_wide_compiled(),
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
@@ -8505,6 +8551,15 @@ impl<'a> Qwen3Ops<'a> {
             }
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
+            } else if small && f32_small_wide_enabled() && self.f32_small_wide_available {
+                // The wide-chunk twin of the small kernel: the same
+                // arithmetic and the same result, but the chunk is 256
+                // elements instead of 32 and a workgroup takes eight
+                // columns instead of two. A narrow F32 projection -- the
+                // Qwen4 router is 2048 wide into 256 columns -- was waiting
+                // on a memory round trip per 32 elements and reading a
+                // quarter of every sector.
+                (FLOAT_MATMUL_SMALL_WIDE, 8, 1)
             } else if small {
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
@@ -17188,6 +17243,11 @@ mod tests {
                 "q8_matmul_lane_row",
                 Q8_MATMUL_LANE_ROW_SHADER,
             ),
+            (
+                FLOAT_MATMUL_SMALL_WIDE,
+                "float_matmul_small_wide",
+                FLOAT_MATMUL_SMALL_WIDE_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -19089,6 +19149,142 @@ mod tests {
                             left.to_bits(),
                             right.to_bits(),
                             "lane-row Q8 n_in={n_in} n_out={n_out} rows={rows} mode={mode} index={index}"
+                        );
+                    }
+                }
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
+        }
+    }
+
+    /// The wide-chunk F32 projection must agree with the small kernel bit
+    /// for bit.
+    ///
+    /// The router's last bits decide which experts a token uses, so a
+    /// projection that changes them changes the model's answers. The two
+    /// kernels walk the reduction in the same order -- the lanes of a column
+    /// own the elements 32 apart, and the 32 partials are added in the same
+    /// tree -- so only the chunk size differs.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_f32_small_wide_matches_small_bits() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        for (n_in, n_out) in [
+            (512usize, 64usize),
+            (1024, 128),
+            (2048, 8),
+            (2048, 256),
+            (2048, 33),
+            (4096, 65),
+        ] {
+            // The float kernels read the weight in [input, output] order.
+            let weight: Vec<f32> = (0..n_in * n_out)
+                .map(|index| ((index * 37 % 251) as f32 - 125.0) / 97.0)
+                .collect();
+            let bytes: Vec<u8> = bytemuck::cast_slice(&weight).to_vec();
+            for rows in [1usize, 3] {
+                let mut cursor = 0;
+                let input = f32_region(&mut cursor, rows * n_in).unwrap();
+                let small_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                let wide_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+                let buffer = unsafe { context.upload_static(&bytes) }.unwrap();
+                let bindings = ops
+                    .bind_weight_buffers(&[buffer], &[GpuWeightFormat::F32])
+                    .unwrap();
+                let values: Vec<f32> = (0..rows * n_in)
+                    .map(|index| ((index * 29 % 251) as f32 - 125.0) / 97.0)
+                    .collect();
+                ops.write_f32(input, &values).unwrap();
+                let (mut small_push, _) = matmul_rows_push(
+                    cursor,
+                    &context.limits,
+                    bindings,
+                    input,
+                    input,
+                    None,
+                    &[(small_output, n_out, n_out * 4)],
+                    n_in,
+                    rows,
+                    n_in,
+                )
+                .unwrap();
+                let (mut wide_push, _) = matmul_rows_push(
+                    cursor,
+                    &context.limits,
+                    bindings,
+                    input,
+                    input,
+                    None,
+                    &[(wide_output, n_out, n_out * 4)],
+                    n_in,
+                    rows,
+                    n_in,
+                )
+                .unwrap();
+                // Four bytes per weight element: the float kernels read the
+                // element size from this word.
+                small_push[16] = 4;
+                wide_push[16] = 4;
+                let small_grid =
+                    row_dispatch(n_out.div_ceil(2), rows.div_ceil(4), &context.limits).unwrap();
+                let wide_grid = row_dispatch(n_out.div_ceil(8), rows, &context.limits).unwrap();
+                ops.write_f32(small_output, &vec![f32::NAN; rows * n_out])
+                    .unwrap();
+                ops.write_f32(wide_output, &vec![f32::NAN; rows * n_out])
+                    .unwrap();
+                let commands = TokenCommands::begin(&context).unwrap();
+                ops.record_linear_dispatch(
+                    &commands,
+                    FLOAT_MATMUL_SMALL,
+                    bindings,
+                    &small_push,
+                    small_grid,
+                );
+                ops.record_linear_dispatch(
+                    &commands,
+                    FLOAT_MATMUL_SMALL_WIDE,
+                    bindings,
+                    &wide_push,
+                    wide_grid,
+                );
+                commands.submit_and_wait().unwrap();
+                let small = ops.read_f32(small_output, rows * n_out).unwrap();
+                let wide = ops.read_f32(wide_output, rows * n_out).unwrap();
+                for (index, (left, right)) in small.iter().zip(wide.iter()).enumerate() {
+                    assert_eq!(
+                        left.to_bits(),
+                        right.to_bits(),
+                        "F32 wide n_in={n_in} n_out={n_out} rows={rows} index={index}"
+                    );
+                }
+                // The timing is the point of the kernel: the router's shape
+                // is 2048 wide into 256 columns, and the narrow shape says
+                // how much of the time is the dispatch itself.
+                if n_in == 2048 && rows == 1 {
+                    use std::time::Instant;
+                    let repeats = 20;
+                    for (label, pipeline, grid, push) in [
+                        ("small", FLOAT_MATMUL_SMALL, small_grid, &small_push),
+                        ("wide", FLOAT_MATMUL_SMALL_WIDE, wide_grid, &wide_push),
+                    ] {
+                        let mut best = f64::MAX;
+                        for _ in 0..10 {
+                            let start = Instant::now();
+                            let commands = TokenCommands::begin(&context).unwrap();
+                            for _ in 0..repeats {
+                                ops.record_linear_dispatch(
+                                    &commands, pipeline, bindings, push, grid,
+                                );
+                            }
+                            commands.submit_and_wait().unwrap();
+                            best = best.min(start.elapsed().as_secs_f64() / repeats as f64);
+                        }
+                        eprintln!(
+                            "[f32 router] {label}: n_out={n_out} {:.1} us = {:.1} GB/s",
+                            best * 1e6,
+                            (n_in * n_out * 4) as f64 / best / 1e9
                         );
                     }
                 }
@@ -21031,7 +21227,11 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q8_MATMUL_LANE_ROW],
             "q8_matmul_lane_row"
         );
-        assert_eq!(Q8_MATMUL_LANE_ROW, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[FLOAT_MATMUL_SMALL_WIDE],
+            "float_matmul_small_wide"
+        );
+        assert_eq!(FLOAT_MATMUL_SMALL_WIDE, OPERATOR_SHADERS.len() - 1);
     }
 
     #[test]

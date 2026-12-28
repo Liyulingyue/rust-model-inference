@@ -613,6 +613,51 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       额外 barrier 抵消了合并收益；最终保留直接读 + 9-word 展开。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
 
+- [x] **router 的 F32 投影（2048→256）每 32 个元素一次内存往返，57.8 µs/次** —
+      2026-12-28（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
+      **背景**：GPU 时间戳按 mark 汇总（8 个 token ✓，`RMI_GPU_TIMESTAMPS=1` ✓）：
+      `moe.router` 是 **57.8 µs/次** ✓（窗口 2483.6 µs ✓，43 次 ✓），只读 **2.1 MB**
+      ✓ → **~36 GB/s** ✓（上限 ~250 ✓）。
+      **更正（2026-12-28）**：2026-12-21 那条对 router 的判断有两处不对 ✓：
+      (1) 「只读 0.5 MB ✓」「三种布局都是 ~62 GB/s ✓」「贵的是 dispatch 的延迟 ✓」
+      —— router 的权重在 GGUF 里是 **F32** ✓（`ffn_gate_inp.weight` = `[2048,256]`
+      F32 ✓，**2.1 MB** ✓，不是 Q8_0 的 0.56 MB ✓），设备上走的是 **F32 的 float
+      kernel** ✓（`float_matmul_small_wide` 的前身 `float_matmul_small.comp` ✓），
+      不是专家 kernel ✓；而且它的慢**不是 dispatch 延迟** ✓（夹具里 20 次背靠背
+      dispatch ✓，每次仍要 41–48 µs ✓）；
+      (2) 「8 扇区放大 ✓，**在不改变归约顺序的前提下修不掉** ✓」—— **前半句是真的**
+      ✓（权重上传时转置成 `[n_in][n_out]` ✓，两个列的 8 字节只占 32 字节扇区的
+      四分之一 ✓），**后半句是错的** ✓：见下。
+      **做了什么**：新增变体 kernel `shaders/glsl/float_matmul_small_wide.comp` ✓：
+      - 一个 workgroup 吃 **8 个输出列** ✓（= 一个 32 字节扇区 ✓，扇区吃满 ✓），
+        **256 个 invocation** ✓（8 列 × 32 个 k-lane ✓，设备上的并行度和小 kernel
+        一样 ✓）；
+      - 每个 chunk **256 个元素** ✓（原来 32 ✓），且**下一个 chunk 预取进寄存器** ✓
+        → 一行只等一次内存往返 ✓（原来 64 次 ✓）；
+      - **归约顺序一字未改** ✓：一列的 32 个 lane 仍各持一组 k ✓、仍是同一棵归约树
+        ✓、仍是同样的 fma 链 ✓ → **与旧 kernel 逐位相同** ✓（router 的末位决定选
+        哪些专家 ✓，动不得 ✓）；
+      - 设备不支持 256 invocation 时 ✓（`max_compute_work_group_invocations < 256`
+        ✓）该 pipeline 走占位 shader ✓、录制器改用小 kernel ✓
+        （`f32_small_wide_compiled` ✓）；开关 `RUST_GPU_F32_SMALL_WIDE=0` ✓ 可关
+        ✓（默认开 ✓）。
+      **实测（Nvidia 机器，16 线程，设备链 + SHARED=1 + SCALE=device）**：
+      - 夹具（2048→256 ✓，20 次背靠背 ✓）：旧 kernel **41–48 µs** ✓ → 新 kernel
+        **18.9 µs** ✓（2.1 MB ✓ → **110.9 GB/s** ✓）；
+      - GPU 时间戳（8 token ✓，同窗口 x43 ✓）：`moe.router` 2483.6 → **1595.5 µs** ✓
+        （**57.8 → 37.1 µs/次 ✓，-36% ✓**）；
+      - 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换 ✓）：只带 Q8 lane-row 的二进制
+        **44.053 ms/token** → 加上本条 **43.129 ms/token** ✓（**-2.10%** ✓）；
+        相对 main（849a9b91 ✓）：**45.129 → 43.078 ms/token** ✓（**-4.54%** ✓）。
+      **验收**：夹具 `vulkan_f32_small_wide_matches_small_bits`（5 组形状 × rows 1/3 ✓，
+      逐位相同 ✓）；qwen4 夹具 19/19 ✓；lib 套件基线 6 失败不变 ✓（2699 passed ✓）；
+      行为门禁 8/8 三个变体 ✓（SHARED=0 ✓ / SHARED=1 SCALE=host ✓ /
+      SHARED=1 SCALE=device ✓）。
+      **试过但放弃**：先做「2 列 + 512 元素 chunk」✓（58 → 44 µs ✓），再做「8 列 +
+      64 invocation」✗（**135 µs ✗** —— 网格只剩 32 个 workgroup ✓，并发不够 ✓），
+      最后才是 256 invocation + 预取 ✓。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上一条。
+
 - [x] **把稠密层的 head/tail 也提前录制：递归层之外还有 11 个稠密层** —
       2026-12-22（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
       **背景**：两个 command buffer 交替先落地在递归层上 ✓（每 token 省 1.65 ms ✓），
