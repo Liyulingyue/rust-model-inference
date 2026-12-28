@@ -28,7 +28,7 @@ pub trait Kernel: Send + Sync {
     /// keeps its own reduction.
     fn prefer_ordered_batches(&mut self) {}
 
-    /// Whether prepared F16 projections keep their input in F32.
+    /// Whether an F16 or packed projection opts into F32 inputs.
     fn keeps_f32_activation(&self) -> bool {
         false
     }

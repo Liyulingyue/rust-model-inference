@@ -110,7 +110,7 @@ const MATRICES: &[GGMLType] = {
     &[F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4K, Q5K, Q6K]
 };
 
-// Keep F32 activations and the native SIMD kernels instead of Qwen3.5's scalar BF16 oracle.
+// Rounding the activations again amplifies small errors across the recurrent layers.
 fn load_projection<'a>(source: &'a dyn TensorSource, name: &str) -> Option<Weight<'a>> {
     let &[width, rows] = source.tensor_info(name)?.dims.as_slice() else {
         return None;
@@ -123,6 +123,7 @@ fn load_projection<'a>(source: &'a dyn TensorSource, name: &str) -> Option<Weigh
         Some(MATRICES),
     )
     .ok()
+    .and_then(Weight::with_weight_only_q8_and_k)
 }
 
 fn validate_decoder(source: &dyn TensorSource) -> Result<(), String> {
@@ -264,7 +265,72 @@ mod tests {
             self.output.as_ref().filter(|t| t.name == name)
         }
         fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
-            (name == "probe").then_some(&[0x80, 0x3f])
+            // In each layout the only nonzero weight is a one at column 1.
+            const Q8: [u8; 34] = {
+                let mut block = [0; 34];
+                block[1] = 0x3c;
+                block[3] = 1;
+                block
+            };
+            const Q4K: [u8; 144] = {
+                let mut block = [0; 144];
+                block[1] = 0x3c;
+                block[4] = 1;
+                block[17] = 1;
+                block
+            };
+            match name {
+                "probe" => Some(&[0x80, 0x3f]),
+                "q8" => Some(&Q8),
+                "q4k" => Some(&Q4K),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn wall_brain_retains_sub_quantum_inputs_on_prefill_and_decode() {
+        use crate::core::thread_pool::ComputePool;
+        use crate::ops::kernel::PreparedRows;
+        let pool = ComputePool::new(2);
+        for (name, kind) in [("q8", GGMLType::Q8_0), ("q4k", GGMLType::Q4K)] {
+            let width = kind.type_traits().0;
+            let stub = Stub {
+                arch: MetaValue::String("qwen35".into()),
+                revision: Some(MetaValue::String(REVISION.into())),
+                output: Some(TensorInfo {
+                    name: name.into(),
+                    dims: vec![width as u64, 1],
+                    ggml_type: kind,
+                    offset: 0,
+                }),
+            };
+            let w = load_projection(&stub, name).unwrap();
+            let mut x = vec![0.0; 2 * width];
+            x[0] = 1.;
+            x[1] = 0.001;
+            x[width] = 1.;
+            x[width + 1] = -0.002;
+            let mut rows = PreparedRows::new(2, width);
+            rows.prepare(&x, 2, width, w.needs_q8_0_activation(), w.uses_q8_k())
+                .unwrap();
+            let mut out = [0.; 2];
+            rows.matmul(&w, &x, &mut out, &pool).unwrap();
+            assert!(
+                (out[0] - x[1]).abs() < 1e-7 && (out[1] - x[width + 1]).abs() < 1e-7,
+                "{kind:?}: {out:?}"
+            );
+            assert!((w.matmul(&x[..width])[0] - x[1]).abs() < 1e-7);
+            let mut last = [0.];
+            w.quantize_and_matmul_with_scratch(
+                &x[width..],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut last,
+                &pool,
+            );
+            assert!((last[0] - x[width + 1]).abs() < 1e-7);
         }
     }
 

@@ -1460,8 +1460,11 @@ impl GpuMatmulSpec {
     }
     pub(crate) fn prepared(weight: &crate::ops::kernel::Weight<'_>) -> Result<Self, VulkanError> {
         let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
-        Ok(format.with_mode(if weight.kernel.keeps_f32_activation() {
-            GpuMatmulMode::F32Activation
+        let mode = if weight.kernel.keeps_f32_activation() {
+            match format {
+                GpuWeightFormat::F16 => GpuMatmulMode::F32Activation,
+                _ => GpuMatmulMode::WeightOnly,
+            }
         } else if weight.kernel.rounds_bf16_input() {
             GpuMatmulMode::RoundedBf16
         } else if weight.kernel.q4_0_uses_q8_k_input() {
@@ -1470,7 +1473,8 @@ impl GpuMatmulSpec {
             GpuMatmulMode::FoldedQ8_0
         } else {
             GpuMatmulMode::Prepared
-        }))
+        };
+        Ok(format.with_mode(mode))
     }
     /// A narrow router has too few rows to occupy the device when each
     /// invocation serially reads the entire hidden vector.
@@ -3153,13 +3157,7 @@ impl BatchedLinearRuntime {
     }
 
     pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
-        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && !self.ops.tiled_q4_k_enabled {
-            // The kernel is one of the device's operator pipelines, so it is
-            // compiled once per device and shared by every arena. A device
-            // that could not build it runs the ordinary compensated
-            // projection on the same device.
-            self.ops.tiled_q4_k_enabled = self.ops.tiled_q4_k_available;
-        }
+        self.ops.enable_tiled_weight_only(rows);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7889,6 +7887,16 @@ impl<'a> Qwen3Ops<'a> {
         }
         if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
             DISPATCH_TRACE_COUNTS[pipeline].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
+        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && !self.tiled_q4_k_enabled {
+            // The kernel is one of the device's operator pipelines, so it is
+            // compiled once per device and shared by every arena. A device
+            // that could not build it runs the ordinary compensated
+            // projection on the same device.
+            self.tiled_q4_k_enabled = self.tiled_q4_k_available;
         }
     }
 
