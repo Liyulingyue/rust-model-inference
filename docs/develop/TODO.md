@@ -1607,6 +1607,33 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       没有能验证它的机器（需要一个「专家装不进 VRAM」的 MoE）⇒ 这是一个新特性，
       不是布局问题。详见 TODO-149。
 
+- [ ] **统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口** ——
+      专家窗口的策略闸门写死了 Apple 的 vendor id（`is_apple_integrated()` 要
+      vendor `0x106b` **且** device type 是 INTEGRATED）⇒ 别的设备上
+      `cache_limit = u64::MAX` ⇒ `windowed` 恒为 false ⇒ **窗口只在 M4 上存在**。
+      两类候选都在「统一内存」这一侧，但机制不同：
+      * **核显**（Intel Ultra 5 125H / Xe）：物理上共享 DRAM，Vulkan 报 INTEGRATED
+        ⇒ arena 是 host 映射的、没有 staging ⇒ **机制那一关本来就通**，只差策略
+        那一行。但带宽与 M4 差一个量级，而窗口每层多一次 fence + 一次 id readback
+        + 一次 host 拷贝 ⇒ 适合当「**能跑通**」的验证机器，不适合当性能机器；
+        而且 Windows 上 `device_heap_bytes()` 报的是**共享系统内存**（不是 GPU
+        配额），60% 这个阈值要重新定。
+      * **一致性内存的独显**（DGX Spark / GB10：aarch64 20 核、121 GiB 统一内存——
+        仓库里已有这台机器的实测记录）：动机比 M4 更强（几十 GB 的专家 vs 121 GiB
+        共享，OS 也要占），但机制上大概率**过不去**：NVIDIA 给独显类芯片报
+        DISCRETE_GPU ⇒ arena 是 device-local ⇒ 要走 TODO-149 的传输路径
+        （staging 镜像 + `vkCmdCopyBuffer`）；另外 NVIDIA/Linux 上
+        `VK_EXT_external_memory_host` 通常不可用 ⇒ 权重不能像 Apple 那样 import
+        GGUF 的页 ⇒ 「省内存」这条路要多一层。
+      **M4 的「统一内存」与 Spark 的「一致性内存」不是一回事**：前者是**一个 heap、
+      处处 HOST_VISIBLE**（host 写进去 device 直接看得见）；后者是「**独显类设备 +
+      共享物理内存**」，arena 那次分配是不是 HOST_VISIBLE 取决于驱动。
+      **要做什么**：① 先量（两台各一次）：device type、heap 表、arena 那次分配是不是
+      HOST_VISIBLE、`VK_EXT_external_memory_host` 有没有 —— `memory_type_report()`
+      已经在 `src/vulkan.rs`，但**没有 CLI 出口** ⇒ 先加一个诊断开关；② 把策略闸门
+      从「Apple 专属」改成「按内存模型判」而不是按 vendor id；③ 阈值按平台重定。
+      详见 TODO-150。
+
 ## Low Priority
 
 -
@@ -7489,3 +7516,83 @@ if bytes > available { return Err(UnsupportedShape("MiniCPM5 resident graph need
 `src/vulkan/ops.rs`（`write_mapped_bytes` / staging 镜像）、
 `src/vulkan.rs`（`allocate_operator_arena`）、
 `tools/oracle/minicpm5_moe/validation.md`（M4 上窗口那条记录）。
+
+### TODO-150: 统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-28 做 TODO-111（专家窗口的紧凑 slot）时
+查证）
+
+**现象**：专家暂存窗口的**策略**只认 Apple：
+
+```rust
+// src/vulkan.rs
+pub(crate) fn is_apple_integrated(&self) -> bool {
+    properties.vendor_id == 0x106b
+        && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+}
+
+// src/models/minicpm5_moe/device.rs
+let cache_limit = if context.is_apple_integrated() { heap / 5 * 3 } else { u64::MAX };
+```
+
+⇒ 别的设备上 `cache_limit = u64::MAX` ⇒ `windowed` 恒为 false ⇒ **窗口只在 M4 上
+存在**。
+
+**两道闸门要分开看**：
+
+| 闸门 | 在哪 | 决定什么 | 核显（Intel Xe） | 一致性内存的独显（DGX Spark） |
+| --- | --- | --- | --- | --- |
+| **A 策略**：`is_apple_integrated()` 按 vendor id 认 Apple | `src/vulkan.rs:828` | 窗口**会不会被创建** | 不过 | 不过 |
+| **B 机制**：arena 是不是 host 可映射（`is_discrete()` 决定） | `src/vulkan.rs:2341` | 窗口的写路径通不通 | **过** | 大概率**不过**（要实测） |
+
+**核显**（Intel Ultra 5 125H / Xe）：物理上共享 DRAM，Vulkan 报 INTEGRATED_GPU ⇒
+`allocate_operator_arena` 走 `!is_discrete()` 那一支 ⇒ **arena 是 host 映射的、没有
+staging** ⇒ 机制那一关本来就通，**只差策略那一行**。但：
+
+* 带宽与 M4 差一个量级，而窗口每层多一次 fence + 一次 id readback + 一次 host 拷贝
+  ⇒ 适合当「**能跑通**」的验证机器，不适合当性能机器；
+* Windows 上 `device_heap_bytes()` 报的是**共享系统内存**（不是 GPU 配额）⇒ 60% 这个
+  阈值要重新定（32 GB 的机器上 60% ≈ 19 GB，而 OS 自己就吃掉一大块）。
+
+**一致性内存的独显**（DGX Spark / GB10：aarch64 20 核、121 GiB 统一内存、驱动
+580.173.02——**仓库里已有这台机器的实测记录**，Qwen4 的设备链与 Qwen-Drive 的复核都在
+那台上）：动机比 M4 更强——几十 GB 的专家权重 vs 121 GiB 共享，OS 也要占——但机制上
+大概率过不去：
+
+* NVIDIA 给这块**独显类**芯片报的 device type 大概率是 DISCRETE_GPU ⇒ arena 是
+  device-local ⇒ 窗口不能从 host 直接写进去 ⇒ 要走 **TODO-149** 的传输路径
+  （staging 镜像 + `vkCmdCopyBuffer`）；
+* NVIDIA/Linux 上 `VK_EXT_external_memory_host` 通常**不可用** ⇒ 权重不能像 Apple
+  那样 import GGUF 的页（oracle 里那张 "Mapped weights" 一行是 Apple 独有的）⇒
+  「省内存」这条路要多一层。
+
+**关键的差别**：M4 的「统一内存」与 Spark 的「一致性内存」**不是一回事**——
+
+* M4：CPU 与 GPU 共用一块 DRAM，Vulkan 上**一个 heap、处处 HOST_VISIBLE** ⇒ host
+  写进去 device 直接看得见；
+* Spark：一致性内存是 NVLink-C2C 那一套，Vulkan 上看到的是「**独显类设备 + 共享物理
+  内存**」⇒ 能不能 host 映射**取决于驱动**。
+
+⇒ Spark 上要实测三件事：**device type**、**heap 表**、**arena 那次分配是不是
+HOST_VISIBLE**。
+
+**要做什么**（按顺序）：
+
+1. **先量**（两台各一次）：device type、heap 表、arena 那次分配的 flags、
+   `VK_EXT_external_memory_host` 有没有。`memory_type_report()`（`src/vulkan.rs:799`）
+   已经会打印「每个 memory type 的 heap 与 flags」，但**没有 CLI 出口**（只有那个打印
+   subgroup 的 ignored 测试）⇒ **先加一个诊断开关**（`--vulkan-device-info` 之类），
+   否则每次都要改代码。
+2. **把策略闸门从「Apple 专属」改成「按内存模型判」**：判据应当是「这块设备上 host
+   与 device 是不是同一块内存」，而不是 vendor id。
+3. **阈值按平台重定**：`cache_limit = heap / 5 * 3` 是按「统一内存里要塞下专家 +
+   主干 + KV」定的；Windows 核显上那个 heap 是**共享系统内存**⇒ 60% 不成立。
+4. **Spark 还要 TODO-149 的传输路径**（本条是它的策略那一半）。
+
+**门**：两个平台各跑一次专家窗口的对拍（设备 vs CPU **逐字**），并记峰值分配与墙钟；
+核显上尤其要记「窗口的代价占比」（每层的 fence + readback + host 拷贝）。
+
+**关联**：TODO-111（窗口的紧凑 slot）、TODO-149（独显的专家 offload 与传输路径）、
+`src/vulkan.rs`（`is_apple_integrated` / `is_discrete` / `device_heap_bytes` /
+`memory_type_report`）、`src/models/minicpm5_moe/device.rs`（`cache_limit` /
+`windowed`）。
