@@ -1589,6 +1589,24 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       一直给通用文本模型传 `--seed` 的脚本会从「静默无效」变成「报错」⇒ 要不要这么严，
       取决于是否接受这个破坏性变更。详见 TODO-137。
 
+- [ ] **独显上的专家 offload 与 VRAM 装不下时的最后手段** ——
+      专家暂存窗口（`ExpertWindow`）今天**只为统一内存存在**：它在 Apple 集成显卡上
+      挡住「专家权重 + 主干 + KV 超出同一个 heap」，在独显上**根本不创建**
+      （`cache_limit` 在非 Apple 设备上是 `u64::MAX` ⇒ `windowed` 恒为 false）。
+      独显的约束是 **VRAM**：30B 级 MoE 的路由专家在 F16 下是几十 GB，24 GB 的卡装
+      不下 ⇒ 现在走的是 `MiniCPM5 resident graph needs N bytes` 那条错误
+      ⇒ `--compute auto` 退回 host scheduler，`--compute vulkan` 直接报错。
+      **而窗口这个原语正是干这个的**（每层只把选中的那几个从 host RAM 流进一个小
+      窗口）——它本来就是**专家 offload** 机制，不只是「省统一内存」。
+      TODO-111 把窗口改成紧凑 slot 之后，footprint 从「整层的专家存储」（30B 级那档
+      3.6 GB）降到 `slots × 一个专家`（225 MB）⇒ 这条路的前置已经就绪。
+      **要做什么**：① 传输路径（独显的 arena 是 device-local，窗口不能像 UMA 那样从
+      host 直接写进去，要走 staging 镜像 + `vkCmdCopyBuffer`）；② 判据（按 **VRAM**
+      算，不是统一内存的 60%）；③ 代价要写清楚：每层每 token 从 mmap 的 GGUF 里读
+      专家（冷页）再拷进窗口 ⇒ 比常驻 VRAM 慢一个数量级以上 ⇒ 它是**最后手段**。
+      没有能验证它的机器（需要一个「专家装不进 VRAM」的 MoE）⇒ 这是一个新特性，
+      不是布局问题。详见 TODO-149。
+
 ## Low Priority
 
 -
@@ -7405,3 +7423,69 @@ SIMD 分块核；单 token 解码仍走 SIMD 点积。
       三条路径的耗时，说明多 token 投影在预填里的占比，再决定是否保留
       有序路径。当前 `performance.json` 只有端到端时间，没有拆分归约方式的
       代价。
+
+### TODO-149: 独显上的专家 offload 与 VRAM 装不下时的最后手段
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-28 做 TODO-111（专家窗口的紧凑 slot）时
+查证）
+
+**现象**：专家暂存窗口今天**只为统一内存存在**。
+
+* 它要解决的是「专家权重 + 主干 + KV 超出**同一个** heap」——那是 Apple 集成显卡
+  的约束（M4 的 16 GB 里三者共用一个 heap）。
+* 独显上，专家权重走 `DeviceWeights::upload` → `buffers.upload_parallel(bytes)`
+  ⇒ 进的是 **VRAM 的 device-local buffer**，与 host RAM 是两个池子 ⇒ 统一内存的
+  压力不存在。
+* 策略上也明说了（`src/models/minicpm5_moe/device.rs`）：`cache_limit` 在非 Apple
+  设备上是 `u64::MAX` ⇒ `windowed` 恒为 false ⇒ **窗口在独显上根本不会被创建**，
+  不是「建了但用不了」。
+
+**缺口**：独显的约束是 **VRAM**，不是统一内存。30B 级 MoE 的路由专家在 F16 下是
+几十 GB，24 GB 的卡装不下 ⇒ 现在走的是预算检查那条错误：
+
+```rust
+if bytes > available { return Err(UnsupportedShape("MiniCPM5 resident graph needs N bytes, device budget is M bytes")) }
+```
+
+⇒ `--compute auto` 退回 host scheduler，`--compute vulkan` 直接报错。
+**没有任何「专家太大就流式送选中的专家」这条路。**
+
+**而窗口这个原语正是干这个的**：它每层只把**选中的**那几个专家的字节从 host 端
+拷进一块小窗口 ⇒ 它本来就是**专家 offload** 机制，不只是「省统一内存」。
+⇒ 这不是「独显不需要」，而是**独显需要它的另一个理由，而那条理由今天没有接线**。
+
+**前置已经就绪**（TODO-111，2026-12-28）：窗口改成**紧凑 slot** 之后，footprint 从
+「整层的专家存储」（30B 级那档：gate/up/down 三个矩阵 × 1.2 GB = **3.6 GB**）降到
+`slots × 一个专家`（batch = 1、selected = 8 ⇒ **225 MB**）⇒ 既塞得进
+`maxStorageBufferRange`，也塞得进任何卡的 VRAM 余量。
+
+**要做什么**（三件，缺一不可）：
+
+1. **传输路径**：独显的 arena 是 device-local，窗口不能像 UMA 那样从 host 直接写
+   进去（`write_mapped_bytes` 要求「arena 已映射 + 没有 staging 镜像」）。
+   但独显的 arena **已经有一份同样大的 host 镜像**
+   （`allocate_operator_arena` 里的 `host` 就是 staging，`arena_copies = 2` 就是
+   这个意思）⇒ 窗口可以写进镜像，再录一段 `vkCmdCopyBuffer` 把 slot 那几段搬进
+   arena。代价是每层多一次中转拷贝——但那些字节**本来就得传到 VRAM**，所以本质是
+   同一条路。
+2. **判据**：现在的 `windowed` 只看「上传量 vs `cache_limit`」，而 `cache_limit` 是
+   统一内存的 60%。独显要一个**按 VRAM 算**的判据（专家权重总量 > VRAM 余量 ⇒ 开
+   窗口）。另外要一起定：开了窗口之后主干权重还留不留在 VRAM。
+3. **代价要写清楚**：这条路每层每 token 要从 mmap 的 GGUF 里读专家（冷页）再拷进
+   窗口 ⇒ 比常驻 VRAM 慢一个数量级以上 ⇒ 它是**最后手段**，不是常规路。
+   文档与 CLI 的提示都要说清楚「这是专家 offload 档」。
+
+**为什么现在不做**：① 没有能验证它的机器——要一个「专家装不进 VRAM」的 MoE（本机
+是 8 GB 的 RTX 3060 Ti，跑不了）；② 这是「策略 + 传输路径」的组合，不是布局问题，
+布局那一半已经在 TODO-111 里做完了；③ 现在退回 host scheduler 的行为至少是**可用**
+的，不是坏掉。
+
+**门**：独显上开了窗口之后，答案要与 CPU **逐字相同**（同一段录音/同一段提示）；
+记录峰值分配（VRAM）与墙钟，并写明它是「能跑但慢」的档。
+
+**关联**：TODO-111（窗口的紧凑 slot，本条的前置）、
+`src/vulkan/ops/expert_window.rs`（窗口本体）、
+`src/models/minicpm5_moe/device.rs`（`cache_limit` / `windowed` / 预算检查）、
+`src/vulkan/ops.rs`（`write_mapped_bytes` / staging 镜像）、
+`src/vulkan.rs`（`allocate_operator_arena`）、
+`tools/oracle/minicpm5_moe/validation.md`（M4 上窗口那条记录）。
