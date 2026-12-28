@@ -1,5 +1,9 @@
 mod breeze;
 pub(crate) mod dots;
+mod voxcpm2;
+
+pub use voxcpm2::try_run_voxcpm2_cli;
+pub(crate) use voxcpm2::validate_voxcpm2_options;
 
 use crate::app::cli::{normalize_tts_language, resolve_thread_count};
 use crate::app::open_or_exit;
@@ -406,7 +410,11 @@ pub fn run_tts_cli(options: &crate::app::cli::CliOptions) -> Result<(), String> 
         );
         return Ok(());
     }
-    let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let mut source = Some(open_or_exit(&options.model, ComponentRole::Llm));
+    if let Some(result) = try_run_voxcpm2_cli(options, &mut source) {
+        return result;
+    }
+    let source: Arc<dyn TensorSource> = Arc::from(source.expect("TTS source was not claimed"));
     let arch = source
         .metadata("general.architecture")
         .and_then(|v| v.to_string_val())

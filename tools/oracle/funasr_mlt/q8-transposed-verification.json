@@ -1,0 +1,37 @@
+{
+  "work": "models/Fun-ASR-MLT-Nano-2512/matrix-1798077425787272000",
+  "references": {
+    "Q8_0": {
+      "ko": {
+        "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+        "ids": {
+          "asr.prompt_ids": [151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,105761,46670,61443,12857,101129,16744,5122,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,151645,198,151644,77091,198],
+          "asr.generated_ids": [92817,125052,72553,128646,17877,53900,131611,127166,32290,10764,249,101,144915,10764,236,116,47836,126352,89659,13]
+        },
+        "seconds": 0.7739865409967024,
+        "backend": "cpu"
+      },
+      "en": {
+        "text": "The tribal chieftain called for the boy, and presented him with fifty pieces of gold.",
+        "ids": {
+          "asr.prompt_ids": [151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,105761,46670,61443,5122,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,151645,198,151644,77091,198],
+          "asr.generated_ids": [785,39389,521,645,723,466,2598,369,279,8171,11,323,10449,1435,448,32417,9666,315,6623,13]
+        },
+        "seconds": 0.8554811670037452,
+        "backend": "cpu"
+      }
+    }
+  },
+  "runs": [
+    {"format":"Q8_0","policy":"vulkan","entry":"cli","sample":"ko","work":"models/Fun-ASR-MLT-Nano-2512/matrix-1798077425787272000","passed":true,"prompt_equal":true,"generated_equal":true,"text_equal":true,"device_passed":true,"device_dispatches":{"host_linear":0,"funasr_attention":0,"resident_decoder":22,"funasr_resident_encoder":1,"resident_linear":294,"resident_attention":72},"cpu_decoder_dispatches":0,"cpu_linear_dispatches":0,"cpu_attention_dispatches":0,"final_device_counters":{"submissions":45,"static_uploads":607,"static_upload_bytes":881715264,"host_write_bytes":4418276,"host_read_bytes":41892928,"transfer_submissions":0,"live_allocation_bytes":1178112336,"peak_allocation_bytes":1178112336},"seconds":1.376,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","ids":{"asr.prompt_ids":[151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,105761,46670,61443,12857,101129,16744,5122,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,151645,198,151644,77091,198],"asr.generated_ids":[92817,125052,72553,128646,17877,53900,131611,127166,32290,10764,249,101,144915,10764,236,116,47836,126352,89659,13]}},
+    {"format":"Q8_0","policy":"vulkan","entry":"cli","sample":"en","work":"models/Fun-ASR-MLT-Nano-2512/matrix-1798077425787272000","passed":true,"prompt_equal":true,"generated_equal":true,"text_equal":true,"device_passed":true,"device_dispatches":{"host_linear":0,"funasr_attention":0,"resident_decoder":23,"funasr_resident_encoder":1,"resident_linear":294,"resident_attention":72},"cpu_decoder_dispatches":0,"cpu_linear_dispatches":0,"cpu_attention_dispatches":0,"final_device_counters":{"submissions":46,"static_uploads":607,"static_upload_bytes":881715264,"host_write_bytes":4698916,"host_read_bytes":51412032,"transfer_submissions":0,"live_allocation_bytes":1178112336,"peak_allocation_bytes":1178112336},"seconds":1.524,"text":"The tribal chieftain called for the boy, and presented him with fifty pieces of gold.","ids":{"asr.prompt_ids":[151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,105761,46670,61443,5122,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,151645,198,151644,77091,198],"asr.generated_ids":[785,39389,521,645,723,466,2598,369,279,8171,11,323,10449,1435,448,32417,9666,315,6623,13]}},
+    {"format":"Q8_0","policy":"vulkan","entry":"http-multipart","sample":"ko","work":"models/Fun-ASR-MLT-Nano-2512/matrix-1798077425787272000","passed":true,"prompt_equal":true,"generated_equal":true,"text_equal":true,"device_passed":true,"device_dispatches":{"host_linear":0,"funasr_attention":0,"resident_decoder":22,"funasr_resident_encoder":1,"resident_linear":294,"resident_attention":72},"cpu_decoder_dispatches":0,"cpu_linear_dispatches":0,"cpu_attention_dispatches":0,"final_device_counters":{"submissions":45,"static_uploads":607,"static_upload_bytes":881715264,"host_write_bytes":4418276,"host_read_bytes":41892928,"transfer_submissions":0,"live_allocation_bytes":1178112336,"peak_allocation_bytes":1178112336},"seconds":1.11,"text":"조금만 생각을 하면서 살면 훨씬 편할 거야.","ids":{"asr.prompt_ids":[151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,105761,46670,61443,12857,101129,16744,5122,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,151645,198,151644,77091,198],"asr.generated_ids":[92817,125052,72553,128646,17877,53900,131611,127166,32290,10764,249,101,144915,10764,236,116,47836,126352,89659,13]},"max_tokens":128},
+    {"format":"Q8_0","policy":"vulkan","entry":"http-json","sample":"en","work":"models/Fun-ASR-MLT-Nano-2512/matrix-1798077425787272000","passed":true,"prompt_equal":true,"generated_equal":true,"text_equal":true,"device_passed":true,"device_dispatches":{"host_linear":0,"funasr_attention":0,"resident_decoder":23,"funasr_resident_encoder":1,"resident_linear":294,"resident_attention":72},"cpu_decoder_dispatches":0,"cpu_linear_dispatches":0,"cpu_attention_dispatches":0,"final_device_counters":{"submissions":77,"static_uploads":607,"static_upload_bytes":881715264,"host_write_bytes":5438184,"host_read_bytes":93297220,"transfer_submissions":0,"live_allocation_bytes":1178112336,"peak_allocation_bytes":1178112336},"seconds":0.967,"text":"The tribal chieftain called for the boy, and presented him with fifty pieces of gold.","ids":{"asr.prompt_ids":[151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,105761,46670,61443,5122,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,151645,198,151644,77091,198],"asr.generated_ids":[785,39389,521,645,723,466,2598,369,279,8171,11,323,10449,1435,448,32417,9666,315,6623,13]},"max_tokens":128,"resident_weight_reuse":true}
+  ],
+  "summary": {
+    "passed": 4,
+    "prompt_ids": 492,
+    "generated_ids": 80,
+    "formats": 1
+  }
+}

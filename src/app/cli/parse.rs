@@ -42,6 +42,8 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--song" => options.song = true,
             "--no-streaming" => options.no_streaming = true,
             "--song-drafter" => options.song_drafter = true,
+            "--no-text-guard" => options.no_text_guard = true,
+            "--no-json-grammar" => options.no_json_grammar = true,
             "--caption" => {
                 options.caption = Some(required_string_value(args, &mut i, "--caption")?);
             }

@@ -21,7 +21,7 @@ use crate::models::qwen3::asr::mel_encoder::{AudioLinear, AudioTransformerLayer}
 use crate::ops::audio::transformer::LayerNormWeights;
 use crate::vulkan::dense::UploadedBuffers;
 use crate::vulkan::ops::{
-    ArenaLayout, ArenaRegion, GpuMatmulSpec, OperatorBindings, Qwen3Ops, TokenCommands,
+    ArenaLayout, ArenaRegion, GpuMatmulSpec, KvPlacement, OperatorBindings, Qwen3Ops, TokenCommands,
 };
 use crate::vulkan::{VulkanContext, VulkanError};
 
@@ -273,7 +273,8 @@ impl AudioDevice {
             max_tokens,
             0,
             true,
-            true,
+            KvPlacement::External { keep_delta: false },
+            false,
         )?;
         let mut cursor = layout.total_size();
         // The projector's intermediate is as wide as the **first** projection

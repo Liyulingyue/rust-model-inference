@@ -11,10 +11,12 @@ use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
 use crate::models::qwen3::asr::mel_encoder::Qwen3AudioModel;
-use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input, Qwen3Model};
+use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Generation, Qwen3Input, Qwen3Model};
 use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows};
 use crate::ops::audio::transformer::checked_product;
 
+use super::grammar::JsonGrammar;
+use super::guard::{GuardTokens, TextGuard};
 use super::prompt;
 use super::schema::{self, ScribeTranscript};
 
@@ -28,12 +30,20 @@ pub const DEFAULT_MAX_NEW_TOKENS: usize = 22_000;
 #[derive(Debug, Clone)]
 pub struct ScribeOptions {
     pub max_new_tokens: usize,
+    /// Whether the upstream's anti-repetition guard (`guard::TextGuard`)
+    /// runs over the greedy decode.  On by default, as in the upstream.
+    pub text_guard: bool,
+    /// Whether the answer is held to the upstream's JSON grammar
+    /// (`grammar::JsonGrammar`).  On by default, as in the upstream.
+    pub json_grammar: bool,
 }
 
 impl Default for ScribeOptions {
     fn default() -> Self {
         Self {
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
+            text_guard: true,
+            json_grammar: true,
         }
     }
 }
@@ -144,23 +154,24 @@ impl ScribeRuntime {
             ));
         }
 
-        let generation = self
-            .decoder
-            .generate_asr(
-                Qwen3Input {
-                    token_ids: &token_ids,
-                    positions: &positions,
-                    embeddings: Some(&embeddings),
-                    deepstack_embeddings: None,
-                },
-                Qwen3GenerateOptions {
-                    max_new_tokens: options.max_new_tokens,
-                    temperature: 0.0,
-                    prefill_batch_size: self.prefill_batch_size,
-                },
-                1.0,
-            )
-            .map_err(|error| explain_decode_error(&error, required))?;
+        let input = Qwen3Input {
+            token_ids: &token_ids,
+            positions: &positions,
+            embeddings: Some(&embeddings),
+            deepstack_embeddings: None,
+        };
+        let generate = Qwen3GenerateOptions {
+            max_new_tokens: options.max_new_tokens,
+            temperature: 0.0,
+            prefill_batch_size: self.prefill_batch_size,
+        };
+        let generation = if options.text_guard || options.json_grammar {
+            self.generate_constrained(input, generate, required, options)?
+        } else {
+            self.decoder
+                .generate_asr(input, generate, 1.0)
+                .map_err(|error| explain_decode_error(&error, required))?
+        };
 
         let text = truncate_at_stop(
             self.decoder.tokenizer(),
@@ -168,6 +179,80 @@ impl ScribeRuntime {
             &generation.text,
         );
         Ok(schema::parse(&text))
+    }
+
+    /// The greedy decode under the upstream's two decoding constraints, in
+    /// the upstream's order: the anti-repetition guard adjusts the logits
+    /// (`guard`), then the JSON grammar hides the tokens that would take
+    /// the answer out of its schema (`grammar`).  Either can be off.
+    ///
+    /// `RMI_DOTS_SCRIBE_GUARD_LOG` and `RMI_DOTS_SCRIBE_GRAMMAR_LOG` name
+    /// files that receive one line per firing: the guard's penalty, and
+    /// the token the grammar took away from the greedy pick.
+    fn generate_constrained(
+        &self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        required: usize,
+        settings: &ScribeOptions,
+    ) -> Result<Qwen3Generation, String> {
+        let tokenizer = self.decoder.tokenizer();
+        let mut guard = match settings.text_guard {
+            true => Some(TextGuard::new(GuardTokens::from_tokenizer(tokenizer)?)),
+            false => None,
+        };
+        let mut grammar = settings
+            .json_grammar
+            .then(|| JsonGrammar::new(tokenizer, STOP_IDS));
+        let guard_log = std::env::var_os("RMI_DOTS_SCRIBE_GUARD_LOG");
+        let grammar_log = std::env::var_os("RMI_DOTS_SCRIBE_GRAMMAR_LOG");
+        let mut guard_lines = Vec::new();
+        let mut grammar_lines = Vec::new();
+        let generation = self
+            .decoder
+            .generate_asr_with_processor(input, options, 1.0, &mut |logits, generated| {
+                if let Some(guard) = guard.as_mut() {
+                    let without = greedy_pick(logits);
+                    let penalties =
+                        guard.apply(logits, generated, &|token| tokenizer.decode(&[token], true));
+                    if guard_log.is_some() {
+                        let with = greedy_pick(logits);
+                        for (token, penalty) in &penalties {
+                            let piece = tokenizer.decode(&[*token], false);
+                            guard_lines.push(format!(
+                                "{}\t{}\t{}\t{token}\t{penalty}\t{piece}\n",
+                                generated.len(),
+                                without.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                                with.map_or_else(|| "-".to_string(), |token| token.to_string()),
+                            ));
+                        }
+                    }
+                }
+                if let Some(grammar) = grammar.as_mut() {
+                    if let Some(&token) = generated.last() {
+                        grammar.advance(token);
+                    }
+                    let moved = grammar.apply(logits);
+                    if let (true, Some((blocked, chosen))) = (grammar_log.is_some(), moved) {
+                        grammar_lines.push(format!(
+                            "{}\t{blocked}\t{chosen}\t{}\t{}\n",
+                            generated.len(),
+                            tokenizer.decode(&[blocked], false),
+                            tokenizer.decode(&[chosen], false),
+                        ));
+                    }
+                }
+            })
+            .map_err(|error| explain_decode_error(&error, required))?;
+        if let Some(path) = guard_log {
+            std::fs::write(&path, guard_lines.concat())
+                .map_err(|error| format!("dots.scribe guard log: {error}"))?;
+        }
+        if let Some(path) = grammar_log {
+            std::fs::write(&path, grammar_lines.concat())
+                .map_err(|error| format!("dots.scribe grammar log: {error}"))?;
+        }
+        Ok(generation)
     }
 
     /// The prompt's positions, and the rows the audio embeddings go into.
@@ -241,6 +326,13 @@ impl ScribeRuntime {
     }
 }
 
+/// The token the greedy pick takes from these logits -- the sampler's own
+/// argmax, so the guard log's two columns are the picks the decode loop
+/// would have made with and without the guard.
+fn greedy_pick(logits: &[f32]) -> Option<u32> {
+    (!logits.is_empty()).then(|| crate::ops::sampling::argmax(logits) as u32)
+}
+
 /// Cut the answer at the upstream's second stop token.
 ///
 /// The engine stops at the tokenizer's end-of-turn token; the upstream also
@@ -260,17 +352,19 @@ fn truncate_at_stop(tokenizer: &BPETokenizer, token_ids: &[u32], text: &str) -> 
 /// The decode error, with the knob that moves it when the device is what
 /// refused.
 ///
-/// The device's resident decoder holds the whole KV cache in one arena, so
-/// the arena grows with the *capacity* -- the prompt plus the output
-/// budget.  A long budget can outgrow the card's
-/// `maxStorageBufferRange`, and the shared layer then says so in terms of
-/// bytes.  The one number that actually moves the failure is the token
-/// count, so the route says which one it is.
+/// The device's decoder keeps what it can in one arena, and the arena grows
+/// with the *capacity* -- the prompt plus the output budget.  The F16 KV
+/// cache now lives outside that arena (one buffer per layer, TODO-145), so
+/// what is left in it grows with the capacity is the attention's scores;
+/// the F32 KV cache is still in the arena.  Either way a long budget can
+/// outgrow the card's `maxStorageBufferRange`, and the shared layer then
+/// says so in terms of bytes.  The one number that actually moves the
+/// failure is the token count, so the route says which one it is.
 pub(crate) fn explain_decode_error(error: &str, required: usize) -> String {
     if error.contains("max_storage_buffer_range") {
         format!(
-            "dots.scribe decode: {error} -- the device's Vulkan arena holds this model's \
-             KV cache for {required} tokens (the prompt plus the output budget); \
+            "dots.scribe decode: {error} -- the device's Vulkan arena must hold room for \
+             {required} tokens (the prompt plus the output budget); \
              lower the output budget (--max-tokens)"
         )
     } else {
