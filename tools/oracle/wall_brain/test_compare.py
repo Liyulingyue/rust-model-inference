@@ -9,6 +9,13 @@ from tools.oracle.wall_brain.run import chat
 
 
 class Comparison(unittest.TestCase):
+    def test_long_decode_without_vision_is_opt_in(self):
+        self.assertNotIn("count", DEFAULT_KINDS)
+        request = chat("count", [])
+        self.assertEqual(request["max_tokens"], 128)
+        (prompt,) = request["messages"][0]["content"]
+        self.assertEqual(prompt["type"], "text")
+
     def test_video_segmentation_is_a_separate_longer_sample(self):
         clip = Mock()
         clip.read_bytes.return_value = b"clip"

@@ -13,6 +13,10 @@ PROMPTS = {
 }
 DEFAULT_KINDS = list(PROMPTS)
 VIDEO_KINDS = ("video", "segment")
+PROMPTS["count"] = (
+    "List the integers from 1 through 64 in order. "
+    "Separate them with a comma and a space. Output only the list."
+)
 PROMPTS["segment"] = (
     "Divide the video into consecutive subtasks. For each one, "
     "return start_s, end_s, and a brief action description. "
@@ -26,7 +30,7 @@ for kind in ("placed", "removed"):
 
 
 def token_limit(kind):
-    return 64 if kind == "segment" else 4
+    return {"segment": 64, "count": 128}.get(kind, 4)
 
 
 def fixtures(directory: Path):
@@ -79,6 +83,7 @@ def fixtures(directory: Path):
     )
     return {
         "text": [],
+        "count": [],
         "image": [red],
         "pair": [red, blue],
         **{kind: [clip] for kind in VIDEO_KINDS},

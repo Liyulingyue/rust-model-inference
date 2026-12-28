@@ -86,13 +86,14 @@ def diagnose(args):
         control["top1"] = [int(x.argmax()) for x in (baseline, changed)]
         return control
 
-    model = from_gguf(args.model, args.gguf, activation_qdq=True, stream_weights=True)
+    # Q8_0 and K projections now keep F32 inputs. QDQ is the counterfactual.
+    model = from_gguf(args.model, args.gguf, activation_qdq=False, stream_weights=True)
     report["accumulated"] = probe_layers(model, False)
     report["same_input"] = probe_layers(model, True)
-    report["one_ulp_qdq"] = control_run(model, source)
+    report["one_ulp_float"] = control_run(model, source)
     del model
-    model = from_gguf(args.model, args.gguf, activation_qdq=False, stream_weights=True)
-    report["one_ulp_float"] = control_run(model, first_step(model))
+    model = from_gguf(args.model, args.gguf, activation_qdq=True, stream_weights=True)
+    report["one_ulp_qdq"] = control_run(model, first_step(model))
     return report
 
 
