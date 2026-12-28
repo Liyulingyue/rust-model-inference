@@ -20465,8 +20465,23 @@ mod tests {
                 }
                 times.push((name, best / DISPATCHES as f64));
             }
+            // What the dispatcher picks for a single token row (see the
+            // selection logic in `record_weight_matmul_ordinary_rows`): the
+            // pairs kernel for a wide Q4_K/Q5_K projection, the cooperative
+            // kernel for a narrow one, the row kernel for the formats that
+            // have neither.
+            let production = match format {
+                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K if outputs >= 1024 => "pairs",
+                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => "cooperative",
+                _ => "row",
+            };
+            let fastest = times
+                .iter()
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .map(|(name, _)| *name)
+                .unwrap_or("row");
             eprintln!(
-                "[kquant-kernel] {format:?} {width}x{outputs} rows={rows}: {}",
+                "[kquant-kernel] {format:?} {width}x{outputs} rows={rows}: {} (production picks {production}, fastest is {fastest})",
                 times
                     .iter()
                     .map(|(name, micros)| format!(
@@ -20485,7 +20500,9 @@ mod tests {
     fn vulkan_kquant_projection_kernels_on_the_decode_shapes() {
         use super::*;
         // The same shapes the Q8_0 probe uses: one token row (the decode
-        // shape) over the projection widths the models have.
+        // shape) over the projection widths the models have. The narrow
+        // output counts are the ones the dispatcher sends to the
+        // cooperative kernel (a single row with fewer than 1024 columns).
         for (width, outputs) in [
             (1024usize, 1024usize),
             (1024, 2048),
@@ -20495,6 +20512,9 @@ mod tests {
             (256, 4096),
             (512, 4096),
             (2048, 2048),
+            (1024, 512),
+            (1024, 256),
+            (3072, 512),
         ] {
             kquant_projection_kernels(width, outputs, 1);
         }
