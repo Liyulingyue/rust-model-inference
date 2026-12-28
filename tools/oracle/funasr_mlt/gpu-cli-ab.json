@@ -1,0 +1,105 @@
+{
+  "runs": [
+    {
+      "variant": "row",
+      "rep": 0,
+      "wall": 4.452647250000155,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 1.171,
+      "generate": 2.988,
+      "total": 4.27
+    },
+    {
+      "variant": "auto",
+      "rep": 0,
+      "wall": 1.2117156670137774,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.274,
+      "generate": 0.707,
+      "total": 1.042
+    },
+    {
+      "variant": "tiled",
+      "rep": 0,
+      "wall": 1.3482065419957507,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.273,
+      "generate": 0.842,
+      "total": 1.175
+    },
+    {
+      "variant": "auto",
+      "rep": 1,
+      "wall": 1.2123700000083772,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.274,
+      "generate": 0.709,
+      "total": 1.043
+    },
+    {
+      "variant": "tiled",
+      "rep": 1,
+      "wall": 1.3508662919921335,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.283,
+      "generate": 0.835,
+      "total": 1.181
+    },
+    {
+      "variant": "row",
+      "rep": 1,
+      "wall": 3.7251664159994107,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.99,
+      "generate": 2.506,
+      "total": 3.554
+    },
+    {
+      "variant": "tiled",
+      "rep": 2,
+      "wall": 1.3251394999970216,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.272,
+      "generate": 0.827,
+      "total": 1.159
+    },
+    {
+      "variant": "row",
+      "rep": 2,
+      "wall": 3.6411547500028973,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.983,
+      "generate": 2.43,
+      "total": 3.472
+    },
+    {
+      "variant": "auto",
+      "rep": 2,
+      "wall": 1.2329343750025146,
+      "text": "조금만 생각을 하면서 살면 훨씬 편할 거야.",
+      "encoder": 0.282,
+      "generate": 0.712,
+      "total": 1.054
+    }
+  ],
+  "summary": {
+    "row": {
+      "wall": 3.7251664159994107,
+      "encoder": 0.99,
+      "generate": 2.506,
+      "total": 3.554
+    },
+    "auto": {
+      "wall": 1.2123700000083772,
+      "encoder": 0.274,
+      "generate": 0.709,
+      "total": 1.043
+    },
+    "tiled": {
+      "wall": 1.3482065419957507,
+      "encoder": 0.273,
+      "generate": 0.835,
+      "total": 1.175
+    }
+  }
+}

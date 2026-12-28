@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word; uint output_word; uint weight_word;
+    uint width; uint rows; uint kernel;
+} pc;
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint channel = group * 64u + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.z;
+    if (channel >= pc.width || row >= pc.rows) return;
+    float value = arena.data[pc.input_word + row * pc.width + channel];
+    int pad = int(pc.kernel / 2u);
+    for (uint j = 0u; j < pc.kernel; ++j) {
+        int source = int(row) + int(j) - pad;
+        if (source >= 0 && source < int(pc.rows)) {
+            value = fma(arena.data[pc.input_word + uint(source) * pc.width + channel],
+                        arena.data[pc.weight_word + j * pc.width + channel], value);
+        }
+    }
+    arena.data[pc.output_word + row * pc.width + channel] = value;
+}

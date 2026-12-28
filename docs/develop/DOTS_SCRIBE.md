@@ -136,19 +136,18 @@ slots = 13 * seconds + (tail + 7) // 8
 
 ## 4. 已知缺口
 
-上游在**解码**上有两件引擎原先做不到的事，现在补上了一件：
+上游在**解码**上有两件约束，现在**两件都补上了**：
 
 1. **XGrammar 的 JSON 约束**（`mini_decoding.py`）：上游把 schema 编译成
-   XGrammar 语法并用它遮蔽 logits。仓库里没有 XGrammar，也没有
-   「语法约束采样」这个东西——**仍缺**（`docs/develop/TODO.md` 的
-   TODO-142 第 1 条）。
+   XGrammar 语法并用它遮蔽 logits。引擎这一侧把它做成**字节级 DFA**
+   （`grammar.rs`）——**已移植**，这一路默认开着（§4.4）。
 2. **防复读**（同一文件里的 `TextGuard`）：一个 logits processor，压低
    `text` 值里重复后缀的下一次出现概率，以及「第三个一模一样的片段」
    的下一个 token——**已移植**，这一路默认开着（§4.3）。
 
-XGrammar 那一条**两侧都关着**跑对拍（参考脚本里也是），所以对拍比的是模型的
-行为，而不是两个解码器的差别。引擎这一条缺口的实际影响：答案**可能**不是
-合法 JSON（`strict_json_ok` 会是 `false`）。
+对拍（`tools/oracle/dots_scribe/`）是**两侧都关着**这两条跑的（参考脚本里也是），
+所以对拍比的是模型的行为，而不是两个解码器的差别。引擎这一侧现在两条都开着，
+答案**一定**是合法 JSON（`strict_json_ok` 只会是 `true`）。
 
 ### 4.1 对拍时上游那条路径本身是**坏的**——原因查到了
 
@@ -165,17 +164,23 @@ XGrammar 那一条**两侧都关着**跑对拍（参考脚本里也是），所�
 引擎那一侧的时间戳是**准的**（0.00-3.12 与 3.52-7.14，正好是那两个 TTS
 片段）。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
-### 4.2 设备路径的一个限制：arena 装不下很长的输出预算
+### 4.2 设备路径的一个限制（已还）：arena 装不下很长的输出预算
 
-设备的常驻解码器把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
+设备的常驻解码器曾把**整个 KV 缓存放进一个 arena**，arena 随容量（提示词 +
 输出预算）增长，而 arena 必须 ≤ 卡的 `maxStorageBufferRange` ⇒ **输出预算
 在设备上是硬上限**。
 
 2026-12-26 之前这个上限是 ≈ 17 600 token（RTX 3060 Ti），**默认预算 22 000
 装不下**——根因是 arena 里的 KV 缓存不管会话的格式一律按 F32 分配，而 CLI 的
 默认格式本来就是 F16（那 2 倍的字节什么都没买到）。按 KV 自己的格式分配
-之后，上限是 **≈ 35 000 token**，默认预算装得下（见 §5.1）。`--kv-cache f32`
-那一档的上限没变（≈ 17 600）。这一条记在 `docs/develop/TODO.md`（TODO-145）。
+之后，上限是 **≈ 35 000 token**，默认预算装得下（见 §5.1）。
+
+2026-12-27 又还了第二半：**F16 那一档的 KV 缓存按层挪出 arena**（每层一个
+buffer，布局与 arena 里那份一模一样），arena 于是只剩注意力的分数与激活，
+**不再随容量增长** ⇒ **输出预算在设备上不再是硬上限**，剩下的上限是**显存**
+（`--max-tokens` 60 000 通，70 000 报 `Out of GPU memory`）。`--kv-cache f32`
+那一档仍在 arena 里，上限没变（≈ 17 600）。这一条记在
+`docs/develop/TODO.md`（TODO-145）。
 
 ### 4.3 防复读：上游的 `TextGuard`，已移植（默认开着）
 
@@ -221,6 +226,43 @@ JSON 里每个片段都会出现的东西（引号、逗号、时间戳）不受
 buffalo 的转写只留了 25 遍（每隔几个换成一个句号）。这是上游的设计取舍，
 引擎与它一致。
 
+### 4.4 JSON 语法约束：上游的 XGrammar 语法，做成字节级 DFA
+
+上游把答案的 schema 编译成 XGrammar 语法（`compile_json_schema(schema,
+any_whitespace=False, separators=(",", ":"))`），每一步用它遮蔽 logits。引擎
+这一侧不做通用语法引擎，只做**这一份 schema**——但做的是同一件事：
+
+`src/models/dots_scribe/grammar.rs` 把那份 schema 写成一个**字节级**的自动机
+（Thompson 构造 ⇒ NFA ⇒ 子集构造 ⇒ DFA），然后：
+
+* 每一步查一张转移表（状态 × 字节 ⇒ 状态），得到当前状态**允许的 token 掩码**；
+* 掩码**按状态缓存**——一份答案走过的状态只有二十几个，每个状态扫一遍词表
+  （15 万个 token）只做一次：**1.6 ms**；缓存命中 **0.015 ms**；
+* 建自动机与读每个 token 的字节：**39 ms**（每次转写一次）。
+
+实测的代价：**0**（同一段录音，开着语法与关掉语法都是 41 秒）。
+
+**语义**（上游 `xgrammar==0.1.33` 的实测，`tools/oracle/dots_scribe/validation.md`
+逐条记着）：一个紧凑的对象，键的顺序就是 schema 的顺序，没有别的键，没有空白；
+`speaker_count` 是 `0` 或 `-?[1-9][0-9]*`（`-0`、前导零都拒）；`start_s` /
+`end_s` 是标准 JSON 数字；`speaker` 是 `speaker_` 加一两位数字（无前导零）；
+`text` 是 JSON 字符串，**按字节**看——ASCII 从空格到 DEL（不含 `"` 与 `\`）、
+一个 UTF-8 形状的字符（首字节 `C0`..`F7`，后续字节 `80`..`BF`；不过长编码、
+不排代理区）、或者一个转义（`" \ / b f n r t`，`u` 加四个十六进制位）。token
+的文本里如果有 NUL，**在 NUL 处截断**（上游也这么截）。
+
+**上游的工具当对照**：上游钉的是 `xgrammar==0.1.33`，它在 Windows 上有轮子，
+装进 `models/.venv` 就能用（`tools/oracle/dots_scribe/requirements.txt`）。于是
+期望值不用另写第二份实现——直接问上游：
+
+* 521 条整串，逐字节对（上游接受前几个字节、整串是不是完整答案）；
+* 193 条**合成**用例：真实词表里没有的 token（半个多字节字符、过长编码、含
+  NUL 的 token、转义后的各种字节），问上游允不允许；
+* 125 次随机游走、7 859 步，每一步上游的掩码与引擎的**逐位相同**（掩码的
+  SHA-256）。
+
+引擎的掩码与上游的逐位相同 ⇒ 两条约束的语义是同一套，不只是「差不多」。
+
 其余的缺口见 `docs/develop/TODO.md`。
 
 ---
@@ -230,6 +272,7 @@ buffalo 的转写只留了 25 遍（每隔几个换成一个句号）。这是�
 ```sh
 # 转换（BF16 保真；q8_0 省一半）
 python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant bf16
+python -m tools.converter.dots_scribe.convert_dots_scribe models/dots.scribe-mini --quant q8_0
 
 # CLI
 rust-model-inference \
@@ -241,13 +284,21 @@ rust-model-inference \
 rust-model-inference --serve --model ...gguf --mmproj ...mmproj.gguf
 curl -F file=@meeting.wav http://127.0.0.1:8080/v1/audio/transcriptions
 
-# 防复读 guard 默认开着（§4.3）；--no-text-guard 让贪心解码裸跑，--serve 也认；
+# 防复读 guard 默认开着（§4.3），JSON 语法约束也默认开着（§4.4）；
+# --no-text-guard / --no-json-grammar 让贪心解码裸跑，--serve 也认；
 # --max-tokens N 是输出预算
 ```
 
 CLI 在 stdout 打印那个 JSON 对象；HTTP 的 `text` 字段里装的是**同一个
 JSON 对象的字符串**（OpenAI 的转写接口只有一个 `text` 字段，而这一路
 的答案不是纯文本）。
+
+**Q8_0 那一档量过了**（2026-12-26，三段录音，空载，RTX 3060 Ti）：文本塔
+4.07 GB → **2.17 GB**，音频塔 642 MB → **356 MB**；主机的答案与 BF16 档
+**逐字节相同**，设备上的答案与主机**逐字节相同**（音频塔也走设备）；CPU 上
+反而**更快**（7.17 s 的录音 15.8 s，BF16 是 25.2 s）。音频嵌入与 BF16 档差
+**1.5%**（相对 L2）——那是量化本身（权重就是另一串数），文字、说话人与
+时间戳在这三段上没变。逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
 
 ### 5.1 设备路径
 
@@ -322,7 +373,7 @@ kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转
 
 实测的边界（默认那一档，`--compute vulkan`）：`--max-tokens` 22 000（默认）/
 30 000 / 33 000 / 35 000 **通**，35 500 **不通**（`Vulkan arena exceeds
-max_storage_buffer_range`）。⇒ 默认预算在这张卡上**装得下**，不用再调
+max_storageBufferRange`）。⇒ 默认预算在这张卡上**装得下**，不用再调
 `--max-tokens`；超过上限时 `--compute vulkan` 直接报错（错误里写明 token 数与
 该动的旋钮），`--compute auto` 则退回 CPU——**三种情况的答案逐字相同**。
 
@@ -330,6 +381,29 @@ F16 那一档设备与主机算的是同一串数：缓存里存的就是主机�
 attention 的 kernel 以前对 F32 的缓存做 `round_f16_rte`，现在直接从打包的
 F16 里取——**F16 再舍到 F16 是恒等**。`--kv-cache f32` 那一档要的是「设备与
 CPU 的 F32 缓存逐位一致」，所以它的 arena 没动。
+
+**KV 缓存挪出 arena**（2026-12-27 起，TODO-145 的第二半）。F16 那一档的 KV 缓
+存按**层**分到 arena 之外的 buffer 里（每层一个：先该层的 key，再该层的 value，
+布局与 arena 里那份一模一样），arena 于是只剩**注意力的分数**与激活——**不再随
+容量增长**。三个 kernel 各有一个外部版（`kv_write_external.comp`、
+`attention_scores_external.comp`、`attention_values_external.comp`），原来的三个
+改成共用一份 body，arena 那条路的 **SPIR-V 一个字节都没变**。
+
+于是输出预算在设备上**不再是硬上限**（同一张卡，dots.scribe-mini 的 BF16，
+`--compute vulkan`）：
+
+| `--max-tokens` | 挪之前 | 挪之后 |
+| --- | --- | --- |
+| 35 000 | ✓ | ✓ |
+| **35 500** | ✗（arena 超了） | **✓** |
+| 40 000 / 50 000 / 60 000 | ✗ | ✓ |
+| 70 000 / 81 245（模型的上下文上限） | ✗ | ✗（**Out of GPU memory**） |
+
+⇒ 剩下的上限是**显存**（外加模型自己的上下文 81 920），不再是 arena。每一档的
+答案都与 CPU **逐字相同**。逐位相同的证据是一个设备上的对拍：同一串 key/value 分
+别写进 arena 的缓存与外部的缓存，两条路的注意力输出与主机读回的 delta **逐位相
+同**。`--kv-cache f32` 那一档**仍在 arena 里**（它有自己的一套 kernel），所以那一
+档的上限还是 ≈ 17 600 token。
 
 ---
 
