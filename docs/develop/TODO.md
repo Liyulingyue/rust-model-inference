@@ -1584,7 +1584,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       同一个投影核，**输出越宽字节率越差**：1024×1024 是 214 GB/s，1024×4096
       （QKV）只有 12 GB/s —— 差 18 倍；QKV 那一次就是 15.1 ms 里的 68%。
       屏障不是原因（宽投影开不开屏障一样慢）。详见
-      [TODO-117](#todo-117-qwen3-的设备-decode-只跑到显存的-10--q8_0-投影核在宽输出上塌了)。
+      [TODO-149](#todo-149-qwen3-的设备-decode-只跑到显存的-10--q8_0-投影核在宽输出上塌了)。
 - [ ] **BitNet I2_S 的 GPU 路径（W1.58A8 契约）** — I2_S 是量化格式，但走 BitNet
       自己的 per-token absmax BitLinear 前向，不是共享的 Q8_0/Q8_K prepared 契约；
       通用 I2_S kernel 是 noop，BitNet trunk 目前 CPU-only、没有 `ComputePolicy`/

@@ -244,7 +244,7 @@ reads 468 MB of Q8_0 weights per token in 15.1 ms of GPU time -- **31 GB/s**,
 about a tenth of what this card sustains on a plain read. The Q8_0 projection
 kernel's bandwidth collapses as the output gets wider (1024x1024: 92 GB/s;
 1024x4096: 12 GB/s), and the QKV projection alone is 68% of the GPU time. That
-is `docs/develop/TODO.md` TODO-117.
+is `docs/develop/TODO.md` TODO-149.
 
 What the collapse *is* was measured on 2026-12-16, and it is not the kernel
 alone and not the barrier alone -- it is the two halves of one thing:
