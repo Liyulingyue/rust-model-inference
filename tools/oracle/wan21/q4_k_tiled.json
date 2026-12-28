@@ -836,9 +836,10 @@
       "sampled_frame_mean_abs_difference": [null, 11.004, 12.556, 14.241, 12.466, 12.773, 11.529, 9.958, 12.275]
     },
     "extrapolation": {
-      "default_50_steps_wall_s": 8054.10,
-      "default_50_steps_wall_h": 2.24,
-      "how": "fifty DiT steps at the measured 158.75 s plus the measured 118.57 s VAE decode and the seventeen seconds of loading and encoding; the DiT number already covers both the conditional and the unconditional forward",
+      "default_50_steps_wall_s": 38255.84,
+      "default_50_steps_wall_h": 10.63,
+      "state": "the branch's starting point; the run it predicts is the run that was measured, and the branch's own projection is in step_split.after",
+      "how": "fifty DiT steps at the measured 755.83 s plus the measured 464.34 s VAE decode; the DiT number already covers both the conditional and the unconditional forward",
       "measured_default_50_steps_wall_s": 38141,
       "extrapolation_error": 0.0022,
       "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
@@ -870,6 +871,8 @@
         "wall_s": 298.99,
         "before_wall_s": 1218.13,
         "vae_decode_s": 118.57,
+        "extrapolated_50_steps_wall_s": 8059.07,
+        "extrapolated_50_steps_wall_h": 2.24,
         "mp4_sha256_prefix": "35a27e528802f9a6",
         "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward layer's intermediate stays on the device and its activation is the host's own GELU, the packed projections carry 4096 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and sixteen tokens and writes its results from its own registers, the decoder's tensors come from a pool of buffers and its normalization takes the exponential four values at a time, the device's output is scanned with the hardware comparison, and the copies between the arena and the host use the host's threads. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
       },
