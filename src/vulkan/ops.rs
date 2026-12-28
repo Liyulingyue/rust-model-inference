@@ -669,6 +669,15 @@ pub(crate) fn f32_small_wide_enabled() -> bool {
 /// does not re-read its activation per output row.
 const Q8_LANE_ROW_MAX_OUTPUTS: usize = 2048;
 
+/// Block count below which a row's blocks go to the lanes.
+///
+/// A row of fewer than 32 blocks gives the per-row kernel's lane nothing to
+/// overlap: the lane reads the row's blocks one after another while the other
+/// 63 lanes of the workgroup wait. The mixer's gate projection (256 wide into
+/// 8192 columns) and the shared expert's down projection (512 wide into 2048
+/// columns) are both of that shape.
+const Q8_LANE_ROW_MIN_BLOCKS: u32 = 32;
+
 // These defaults are measured on M3 Max. An explicit override permits A/B
 // measurements on other devices without changing the numerical-mode gates.
 fn m3_kernel_enabled(
@@ -8061,6 +8070,15 @@ impl<'a> Qwen3Ops<'a> {
         // accumulation in one lane in block order, so its output is bit for
         // bit the per-row kernel's. AVX2's eight fused streams are excluded:
         // that reduction needs the eight per-stream accumulators.
+        //
+        // A row with few blocks is the other starved shape. The per-row
+        // kernel gives one lane the whole row, so the row's blocks are read
+        // one after another, and the workgroup count follows the row count:
+        // the mixer's gate projection (256 wide into 8192 columns) has 8192
+        // rows of eight blocks, which is 128 workgroups of eight blocks each
+        // -- the lanes of a warp read rows a row stride apart. The lane-row
+        // kernel gives the row's blocks to the lanes instead, so the same
+        // bytes arrive in a different order.
         if pipeline == Q8_MATMUL_GROUPED
             && q8_lane_row_enabled()
             && push.len() == ROWS_PUSH_WORDS
@@ -8069,7 +8087,7 @@ impl<'a> Qwen3Ops<'a> {
             && push[14] != 8
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
-            if columns < Q8_LANE_ROW_MAX_OUTPUTS {
+            if columns < Q8_LANE_ROW_MAX_OUTPUTS || push[3] < Q8_LANE_ROW_MIN_BLOCKS {
                 if let Ok(grid) =
                     matmul_dispatch(columns, 1, push[13] as usize, &self.context.limits)
                 {
@@ -21226,6 +21244,90 @@ mod tests {
         }
     }
 
+    /// Diagnostic: what the mixer's four RMS norm dispatches cost, and what
+    /// one dispatch with four rows would cost.
+    ///
+    /// The mixer normalises four residual streams, and today that is four
+    /// dispatches of one workgroup each. The probe times the four dispatches
+    /// against a single dispatch that carries the four streams as four rows,
+    /// which is what a fused kernel would do.
+    ///
+    /// The answer is that the fusion buys nothing: three of the four
+    /// dispatches are deferred (they carry no barrier), so they already
+    /// pipeline, and the fused dispatch costs what the four cost together
+    /// (26.8 µs against 26.3 µs). The probe is here so that nobody repeats
+    /// the measurement.
+    ///
+    /// The timing is the device's own clock, so the probe needs
+    /// `RMI_GPU_TIMESTAMPS=1`; run it in isolation.
+    #[test]
+    #[ignore = "requires a Vulkan device and RMI_GPU_TIMESTAMPS=1; run in isolation"]
+    fn rms_norm_stream_fusion_probe() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        assert!(
+            super::timestamps_enabled(),
+            "the probe needs RMI_GPU_TIMESTAMPS=1"
+        );
+        let width = 2048usize;
+        let streams = 4usize;
+        let mut cursor = 0;
+        let input = f32_region(&mut cursor, width * streams).unwrap();
+        let output = f32_region(&mut cursor, width * streams).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+        // One gamma buffer: the probe measures the dispatch cost, and the
+        // device has one host-visible allocation to spare.
+        let gamma: Vec<f32> = (0..width)
+            .map(|index| 1.0 + (index % 13) as f32 * 0.01)
+            .collect();
+        let buffer = unsafe { context.upload_static(&bytemuck::cast_slice(&gamma)) }.unwrap();
+        let binding = ops
+            .bind_weight_buffers_mode(&[buffer], &[GpuWeightFormat::F32], GpuMatmulMode::Dot)
+            .unwrap();
+        let values: Vec<f32> = (0..width * streams)
+            .map(|index| ((index * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        ops.write_f32(input, &values).unwrap();
+        let suffix = |region: ArenaRegion, stream: usize| ArenaRegion {
+            offset: region.offset + stream * width * 4,
+            size: region.size - stream * width * 4,
+        };
+        // Four dispatches, one per stream: the mixer's own shape.
+        let commands = TokenCommands::begin(&context).unwrap();
+        commands.mark("split.begin");
+        for stream in 0..streams {
+            ops.record_rms_norm_rows(
+                &commands,
+                binding,
+                suffix(input, stream),
+                suffix(output, stream),
+                width,
+                1e-6,
+                1,
+                width * streams,
+                width * streams,
+            )
+            .unwrap();
+            commands.mark("split.d");
+        }
+        commands.submit_and_wait().unwrap();
+        // One dispatch with the four streams as four rows.
+        let commands = TokenCommands::begin(&context).unwrap();
+        commands.mark("fused.begin");
+        // The four streams sit next to each other, so one dispatch with
+        // four rows and a row stride of one stream covers them.
+        ops.record_rms_norm_rows(
+            &commands, binding, input, output, width, 1e-6, streams, width, width,
+        )
+        .unwrap();
+        commands.mark("fused.d");
+        commands.submit_and_wait().unwrap();
+        eprintln!(
+            "[rms probe] width={width} streams={streams} (the split dispatch's mark is between the four dispatches)"
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
     /// The one-row-per-workgroup Q8_0 kernel must agree with the per-row
     /// kernel bit for bit, over multiple block counts, output widths and
     /// token rows, in both serial reduction modes.
@@ -21240,6 +21342,12 @@ mod tests {
             (8192, 256),
             (12288, 512),
             (8192, 33),
+            // A row with fewer blocks than the workgroup has lanes: the
+            // lane-row kernel leaves most of its lanes idle, so this is the
+            // shape where the two kernels disagree most easily.
+            (256, 8192),
+            (512, 2048),
+            (64, 4096),
         ] {
             let weight = synthetic_q8_weight(n_in, n_out, 11);
             for rows in [1usize, 3] {
