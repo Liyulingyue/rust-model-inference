@@ -325,7 +325,11 @@ pub(crate) unsafe fn tanh_four(
     vld1q_f32(lanes.as_ptr())
 }
 
+// The kernel is the aarch64 one: the tangent's vector form exists only
+// there, and on x86 the tangent still comes from the library, so there is
+// no kernel to compare against.
 #[cfg(test)]
+#[cfg(target_arch = "aarch64")]
 mod tests {
     use super::*;
 

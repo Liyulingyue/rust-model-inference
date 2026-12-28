@@ -150,7 +150,11 @@ pub(crate) unsafe fn exp_four(
     vcombine_f32(vcvt_f32_f64(plo), vcvt_f32_f64(phi))
 }
 
+// The kernel is the aarch64 one: the exponential's vector form exists only
+// there, and on x86 the exponential still comes from the library, so there
+// is no kernel to compare against.
 #[cfg(test)]
+#[cfg(target_arch = "aarch64")]
 mod tests {
     use super::*;
 

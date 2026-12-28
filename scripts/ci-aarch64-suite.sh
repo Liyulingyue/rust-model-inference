@@ -67,6 +67,8 @@ ops::matmul::neon_tests::neon_f16_attention_dot
 ops::matmul::neon_tests::prepared_rows_match_sequential_matmul_bits_and_reuse_storage
 ops::matmul::neon_tests::prepared_group_matches_mixed_format_sequential_bits
 ops::activation::gelu::tests::gelu_ggml_f16_approx
+ops::math::exp_exact
+ops::math::tanh_exact
 ops::quant::neon_k
 ops::quant::neon_parity
 ops::quant::iq_tables
