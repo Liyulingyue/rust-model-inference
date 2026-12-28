@@ -5841,38 +5841,65 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
 
 ### TODO-140: #420 的 `default_top_k()` 会把采样能力重新分成两个答案
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-22 第二轮审阅 #420 时带出；该 PR 仍 open）
+**状态**：✅ 已消解（2026-12-29）。**那件事没有发生**：#420 已 closed，它的
+`default_top_k()` 从未进过树；而且 TODO 要的形状**早就在树里**。剩下的是给它钉一道
+门，让它不能悄悄回来。
 
-**现象**：#438 已把 `TextRuntime` 的采样能力收成**一个**入口
-`ranked_sampling() -> RankedSampling { top_k: bool, top_p: Option<f64>, seed: bool }`
-（`src/ops/generation_runtime.rs`）——「这个 runtime 支不支持 per-request top_k」与
-「它的 top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait 上**另加**了
+**当初的现象**（2026-12-22 第二轮审阅 #420 时带出）：#438 已把 `TextRuntime` 的采样
+能力收成**一个**入口 `ranked_sampling() -> RankedSampling`（`src/ops/
+generation_runtime.rs`）——「这个 runtime 支不支持 per-request top_k」与「它的
+top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait 上**另加**了
 `fn default_top_k(&self) -> usize`（EdgeInstant 覆写为 0 = 不截断分布）。
 
 **为什么危险**：`git merge-tree --write-tree origin/main pr-420` 显示
 `src/ops/generation_runtime.rs` **能自动合并、无文本冲突** ⇒ 合进去之后，trait 上会同时
-存在「top_k 能力（bool）」与「top_k 默认值（usize）」两个答案，HTTP 一处用前者定档位、
-另一处用后者定值 ⇒ 这正是 TODO-126 刚清掉的漂移，会**静默**回来（没有编译错误，也没有
-测试变红）。
+存在「top_k 能力」与「top_k 默认值」两个答案，HTTP 一处用前者定档位、另一处用后者
+定值 ⇒ 这正是 TODO-126 刚清掉的漂移，会**静默**回来（没有编译错误，也没有测试变红）。
 
-**要做什么**（在 #420 的分支上做，不要另开分支绕开它）：
+**现在的状态**（逐条核实，2026-12-29）：
 
-1. **F8（合并前必须做）**：把默认值并回同一个结构，不要另开 trait 方法 ——
-   `RankedSampling { top_k: Option<usize>, top_p: Option<f64>, seed: bool }`
-   （`None` = 不接 per-request top_k）；HTTP 的默认值取
-   `request.top_k.unwrap_or_else(|| capability.top_k.unwrap_or(SamplingParams::default().top_k))`；
-   EdgeInstant 填 `Some(0)`；通用 runtime 填 `None` ⇒ 行为不变；`default_top_k()` 删掉。
-2. **F9**：分支基点落后 main ⇒ `git rebase origin/main`（别手解 `TODO.md` 那处冲突）。
-3. **F10（建议）**：F5 残留的 3 处 dead-code（`new_with_prepared_lowbit_device`、
-   `processed_tokens`、字段 `role` / `text` / `calls` / `call_id`）⇒ 收进 test 模块或
-   标 `#[cfg(test)]`，或在 PR 里写明这是待接线的 API 与接线计划。
-4. **F11（建议）**：`/v1/jev/image` 在 EdgeInstant **不带 mmproj** 时的报错文案会让人
-   以为是 arch 没登记 ⇒ 文案里补一句「需要 mmproj」。
+* **#420 已 closed**（`pr_state.py 420` ⇒ `"state": "closed"`），它的那套代码从未合入；
+* `grep -rn "default_top_k" src/` ⇒ **空** ⇒ trait 上从没有过第二个答案；
+* **TODO 要的形状已经在树里**：`RankedSampling { top_k: Option<usize>, top_p:
+  Option<f64>, seed: bool }`（`src/ops/generation_runtime.rs:55`）——「支不支持
+  per-request top_k」与「它自己的 top_k 默认值」是**同一个字段**的两种读法
+  （`Some(0)` = 接受覆盖且默认不截断；`None` = 不接受覆盖）；
+* **一个能力值决定三处**：CLI 的 `apply_ranked_sampling`
+  （`src/app/text/template_cli.rs`）、HTTP 的 `sampling_support`
+  （`src/app/server/api.rs:441`）、音频聊天路径（`src/app/server/audio_chat.rs:620`）
+  —— 三处都只读 `ranked_sampling()`（或它的 `ranked`）。
 
-**关联**：#420 的第二轮审阅评论（issuecomment-7933526338）、#438（TODO-126 的
-`ranked_sampling()` 契约）、`src/ops/generation_runtime.rs`、
-`src/app/server/api.rs`（`sampling_support`）、TODO-126。
+**F8 / F9 / F10 / F11 的现状**：
 
+* **F8**（把默认值并回同一个结构、删掉 `default_top_k()`）⇒ **已经是这个形状**，无需
+  再做；
+* **F9**（分支基点落后 main ⇒ rebase）⇒ #420 已 closed，moot；
+* **F10**（三处 dead-code 收进 test 模块或写明接线计划）⇒ **三处都已是生产代码**：
+  `new_with_prepared_lowbit_device` 在 `minicpm5_moe/session.rs:516` 与
+  `vulkan/ops.rs:23571` 都是**生产调用**；`processed_tokens` 被
+  `ace_music/speculative.rs:287` 调用；`TextTurn` 的 `role` / `text` / `calls` /
+  `call_id` 四个字段被 `minicpm5_moe/tool_xml.rs` 的工具调用渲染**全部读到**；
+* **F11**（`/v1/jev/image` 在 EdgeInstant 不带 mmproj 时的文案要提「需要 mmproj」）⇒
+  **已在**：`src/app/server/api.rs:1842` 报「EdgeInstant media requires --mmproj」。
+
+**钉住**（新增 `the_sampling_capability_has_one_answer`，
+`src/ops/generation_runtime.rs`）：读**源码**——
+
+* trait `TextRuntime` 的声明里**不得**有第二个带 `top_k` 的成员（`fn ... top_k ...`）；
+* 整棵 `src/` 里**不得**出现 `default_top_k` 这个名字（针脚在运行时拼出来，免得这条
+  测试匹配自己；注释行不算）。
+
+两半都**验过会红**：往 trait 里加 `fn default_top_k(&self) -> usize` ⇒ 红；在别的
+文件里加同名自由函数 ⇒ 红（同名 trait 方法在别的 impl 上根本编译不过 ⇒ 已经是更强的
+保证，但自由函数能编译，所以要查）。
+
+⇒ 「这条会不会悄悄回来」从此不是靠人记得，而是有门。
+
+**关联**：#438（TODO-126 的 `ranked_sampling()` 契约）、#420（已 closed）、
+`src/ops/generation_runtime.rs`（trait 与 `RankedSampling`）、
+`src/app/text/template_cli.rs`（CLI 那一侧）、
+`src/app/server/api.rs`（HTTP 的档位）、
+`src/app/cli/validate.rs`（`validate_cli_options_with_sampling`）。
 ### TODO-141: Wan2.1 默认档（832×480 / 81 帧 / 50 步）的 CFG 两次前向是串行的
 
 **状态**：⚠️ 已知缺口，未排期。（2026-12-23 在 NVIDIA 机器上探测默认档时带出）
