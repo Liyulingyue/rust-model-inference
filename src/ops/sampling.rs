@@ -123,7 +123,7 @@ pub fn sample_top_k_draw<R: rand::Rng>(logits: &[f32], k: usize, rng: &mut R) ->
 /// nucleus is the softmax of the **raw** logits -- not of the tempered ones.
 /// Tempering first would make the nucleus narrower, and a top_p below one
 /// with a temperature away from one would then keep a different set of
-/// tokens than the reference keeps (TODO-117).
+/// tokens than the reference keeps (COMPLETED_NOTES §3.24).
 ///
 /// `rng_u64` is the random number used for the final draw; pass
 /// `rand::random()` or any other source of entropy.

@@ -2205,7 +2205,7 @@ impl ArenaLayout {
         // The KV cache's own format decides how many bytes it takes.  An
         // F16 cache holds two values per word, so it needs half the bytes
         // an F32 one does -- and the arena is what limits how many tokens
-        // the device can hold (TODO-145).  The recorders address the cache
+        // the device can hold (COMPLETED_NOTES §3.27).  The recorders address the cache
         // by element count and pick the f16 or the f32 word helper from the
         // same flag, so their bounds checks agree with this layout.
         let kv_bytes = if kv_is_f16 { 2 } else { 4 };
@@ -2327,7 +2327,7 @@ pub(crate) fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaReg
 ///
 /// The KV cache is the one region whose element width is not four bytes:
 /// an F16 cache holds two values per word, and the arena is what limits
-/// how many tokens the device can hold (TODO-145).
+/// how many tokens the device can hold (COMPLETED_NOTES §3.27).
 pub(crate) fn region_bytes(
     cursor: &mut usize,
     elements: usize,
@@ -7653,7 +7653,7 @@ impl<'a> Qwen3Ops<'a> {
     /// Read `count` F16 values out of the arena, widened to f32.
     ///
     /// The F16 KV cache is packed two values per word, so it is read as
-    /// bytes and widened here (TODO-145).
+    /// bytes and widened here (COMPLETED_NOTES §3.27).
     pub(crate) fn read_f16(
         &self,
         region: ArenaRegion,
@@ -24865,7 +24865,7 @@ mod tests {
     /// The paired kernel (`shaders/glsl/k_pairs.glsl`) is the one the MoE
     /// experts go through. Its F32 accumulation uses native FMA, which is
     /// one rounding where the per-slot kernel has two -- so the question is
-    /// whether the two agree to the last bit (TODO-114).
+    /// whether the two agree to the last bit (COMPLETED_NOTES §1.14).
     ///
     /// The per-slot kernel is the reference: the parity module
     /// (`src/vulkan/kquant_parity.rs`) proves that one against the CPU,

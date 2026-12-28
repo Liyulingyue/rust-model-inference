@@ -96,7 +96,7 @@ impl AudioHidden {
     /// The tower used to keep them: every position of every chunk went into
     /// the attention, so a valid row was pulled around by the padded
     /// positions after it.  The deviation grew with the row index, which is
-    /// exactly what that predicts (TODO-144).
+    /// exactly what that predicts (COMPLETED_NOTES §2.8).
     ///
     /// `counts` says how many of each chunk's thirteen positions are real.
     fn select_valid_positions(&mut self, counts: &[usize]) -> Result<(), String> {
@@ -495,7 +495,7 @@ impl Qwen3AudioModel {
         // The upstream drops the padded positions of every chunk from the
         // sequence before the Transformer runs, so the attention never sees
         // them.  The tower used to keep them, which made the valid rows
-        // depend on the padded ones (TODO-144).
+        // depend on the padded ones (COMPLETED_NOTES §2.8).
         hidden.select_valid_positions(&valid_chunk_positions(window)?)?;
         #[cfg(feature = "vulkan")]
         if let Some(values) = self.encode_window_on_device(&hidden)? {
@@ -1825,7 +1825,7 @@ mod tests {
     /// `13 * (frames / 100) + post_cnn_length(frames % 100)` positions.
     /// That is the same count the dots.scribe prompt uses for its audio
     /// slots -- and that count was checked against the upstream one value
-    /// at a time (TODO-144).
+    /// at a time (COMPLETED_NOTES §2.8).
     ///
     /// The tower's own count is computed the long way: the window is split
     /// into chunks of a hundred frames, each chunk's valid frames go
@@ -2065,8 +2065,8 @@ mod tests {
     /// The attention is the *exact* one -- the one the device's shader
     /// transcribes -- so it reduces with the reference order on purpose:
     /// the host and the device have to agree bit for bit on the tower
-    /// (TODO-146), and that has to hold on every architecture, not only on
-    /// the one whose `dot_f32` happens to be the reference order.
+    /// (COMPLETED_NOTES §1.15), and that has to hold on every architecture,
+    /// not only on the one whose `dot_f32` happens to be the reference order.
     #[test]
     fn full_attention_reduces_values_like_ggml_f32_dot() {
         let tokens = 104;
