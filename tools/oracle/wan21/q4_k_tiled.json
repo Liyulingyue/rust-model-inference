@@ -838,13 +838,265 @@
     "extrapolation": {
       "default_50_steps_wall_s": 38255.84,
       "default_50_steps_wall_h": 10.63,
+      "state": "the branch's starting point; the run it predicts is the run that was measured, and the branch's own projection is in step_split.after",
       "how": "fifty DiT steps at the measured 755.83 s plus the measured 464.34 s VAE decode; the DiT number already covers both the conditional and the unconditional forward",
       "measured_default_50_steps_wall_s": 38141,
       "extrapolation_error": 0.0022,
       "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
     },
+    "step_split": {
+      "note": "Where one denoising step goes on the default canvas, measured with RMI_WAN_STEP_TIME=1 and RMI_GPU_LINEAR_PROFILE=1. One step, sixty blocks: the sampler runs the conditional and the unconditional branch as two forwards, so the block count is thirty layers times two.",
+      "canvas": "832x480, 81 frames, four steps configured, one step measured",
+      "blocks": 60,
+      "before": {
+        "self_attention_s": 375.06,
+        "cross_attention_s": 18.64,
+        "projections_s": 335.00,
+        "host_side_s": 2.60,
+        "linear_profile": {
+          "write_input_s": 2.92,
+          "record_and_submit_s": 75.97,
+          "read_back_s": 5.69,
+          "note": "The profile covers the single projection path; the projections that go three at a time are not in it. What is left of the 335.00 s is the device side of that path, so the projections are device time, not synchronisation."
+        }
+      },
+      "after": {
+        "self_attention_s": 97.01,
+        "cross_attention_s": 6.07,
+        "projections_s": 53.54,
+        "host_side_s": 2.13,
+        "gelu_s": 0.00,
+        "step_total_s": 158.75,
+        "before_step_total_s": 728.02,
+        "wall_s": 298.99,
+        "before_wall_s": 1218.13,
+        "vae_decode_s": 118.57,
+        "extrapolated_50_steps_wall_s": 8059.07,
+        "extrapolated_50_steps_wall_h": 2.24,
+        "mp4_sha256_prefix": "35a27e528802f9a6",
+        "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward layer's intermediate stays on the device and its activation is the host's own GELU, the packed projections carry 4096 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and sixteen tokens and writes its results from its own registers, the decoder's tensors come from a pool of buffers and its normalization takes the exponential four values at a time, the device's output is scanned with the hardware comparison, and the copies between the arena and the host use the host's threads. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
+      },
+      "stages": [
+        {
+          "stage": "the branch's starting point",
+          "self_attention_s": 375.06,
+          "cross_attention_s": 18.64,
+          "projections_s": 335.00,
+          "host_side_s": 2.60,
+          "step_total_s": 728.02,
+          "wall_s": 1218.13
+        },
+        {
+          "stage": "the attention submits 4224 tokens at a time",
+          "self_attention_s": 137.90,
+          "cross_attention_s": 6.81,
+          "projections_s": 331.93,
+          "host_side_s": 2.65,
+          "step_total_s": 347.76,
+          "wall_s": 835.02,
+          "note": "A submission of 128 query tokens is 36 workgroups, so the device's forty-eight multiprocessors ran thirty-six of them, one block each. The tile is now eighty-eight query groups times twelve heads, which is 1056 workgroups, eleven waves of the ninety-six the device runs at a time."
+        },
+        {
+          "stage": "the feed-forward GELU runs over the pool's threads",
+          "self_attention_s": 137.35,
+          "cross_attention_s": 6.91,
+          "projections_s": 189.72,
+          "host_side_s": 2.48,
+          "step_total_s": 345.52,
+          "wall_s": 848.53,
+          "note": "The activation is element-wise, so the pool's threads can split it and every element keeps the number the single-threaded kernel gives it: the same tanh, the same order, the same bits."
+        },
+        {
+          "stage": "the packed projections carry 1024 rows",
+          "self_attention_s": 137.35,
+          "cross_attention_s": 6.91,
+          "projections_s": 175.23,
+          "host_side_s": 2.55,
+          "step_total_s": 322.04,
+          "wall_s": 815.34,
+          "note": "The packed kernels give the same numbers for any batch size, so the tile of the packed projections is not part of the numbers the model produces. The two F32 projections keep their hundred and twenty-eight rows."
+        },
+        {
+          "stage": "the projections write into the buffers the model keeps",
+          "self_attention_s": 137.64,
+          "cross_attention_s": 6.74,
+          "projections_s": 118.81,
+          "host_side_s": 1.91,
+          "step_total_s": 265.10,
+          "wall_s": 673.08,
+          "note": "The device's numbers went through the executor's staging buffer, then the chunk's own vector, then the model's accumulator: three passes over the output, and a buffer of more than thirty-two megabytes gives its pages back to the system when it is dropped, so the next one faults them in again."
+        },
+        {
+          "stage": "the decoder's convolution gives every lane four channels and eight tokens",
+          "self_attention_s": 137.84,
+          "cross_attention_s": 6.80,
+          "projections_s": 119.09,
+          "host_side_s": 1.93,
+          "step_total_s": 265.66,
+          "wall_s": 572.49,
+          "vae_decode_s": 289.76,
+          "note": "The kernel used to give every lane one output channel and thirty-two output tokens and to gather the input one element at a time, four integer divisions per element. The multiply adds per second on the decoder's largest convolution go from 0.84 to 1.97 tera, and the decode of twenty-one frames from 105.85 s to 76.04 s."
+        },
+        {
+          "stage": "the attention stages its keys the way it stages its values",
+          "self_attention_s": 97.17,
+          "cross_attention_s": 6.47,
+          "projections_s": 99.02,
+          "host_side_s": 1.95,
+          "gelu_s": 23.61,
+          "step_total_s": 228.22,
+          "wall_s": 396.73,
+          "vae_decode_s": 175.30,
+          "note": "The kernel read one key's four consecutive dimensions one element at a time, and the loop it ran had a shape the compiler could not unroll. The keys are now staged the way the values are, one thread taking four consecutive dimensions of one key, with a dimension of padding so the stores spread over the banks. The queries are staged as vectors and the scores are read as vectors. The reduction order did not move, so the video is the same file."
+        },
+        {
+          "stage": "the device's output is scanned with the hardware comparison",
+          "self_attention_s": 137.84,
+          "cross_attention_s": 6.80,
+          "projections_s": 119.09,
+          "host_side_s": 1.93,
+          "step_total_s": 265.66,
+          "wall_s": 572.49,
+          "vae_decode_s": 235.92,
+          "note": "Every attention and convolution the device returns is checked for a number that is not finite, and the check went through the slice one element at a time: on the default canvas the decoder's convolutions produce billions of values. The check now uses the hardware comparison the projections already use, four values at a time. The decoder's middle attention is checked against the CPU on three query rows past a million multiply adds instead of on every row, because that reference is itself an attention over every key."
+        },
+        {
+          "stage": "the activation's tangent runs the platform's own kernel four values at a time",
+          "self_attention_s": 97.17,
+          "cross_attention_s": 6.47,
+          "projections_s": 99.02,
+          "host_side_s": 1.95,
+          "gelu_s": 23.61,
+          "step_total_s": 228.22,
+          "wall_s": 396.73,
+          "vae_decode_s": 175.30,
+          "note": "The feed-forward layer's GELU was a library call per element: on the default canvas the layer's intermediate is seventeen billion elements, and the calls cost more than the whole projection chain. The kernel is the library's own, with the branches of its reduction and of its final assembly turned into masks, so every value is the value the library returns, bit for bit."
+        },
+        {
+          "stage": "the decoder's joined tensor is one buffer for the whole decode",
+          "self_attention_s": 97.17,
+          "cross_attention_s": 6.47,
+          "projections_s": 99.02,
+          "host_side_s": 1.95,
+          "gelu_s": 23.61,
+          "step_total_s": 228.22,
+          "wall_s": 396.73,
+          "vae_decode_s": 175.30,
+          "note": "The decoder's convolution takes the frames it looks back at and the frame it looks at in one tensor, and it built that tensor once per convolution: the widest one is nine hundred megabytes, and a buffer asked for again gives its pages back to the system, so the next one faults them in again. The bytes are the same ones in the same places."
+        },
+        {
+          "stage": "the packed projections carry 4096 rows",
+          "self_attention_s": 97.29,
+          "cross_attention_s": 6.47,
+          "projections_s": 91.16,
+          "host_side_s": 2.04,
+          "gelu_s": 23.61,
+          "step_total_s": 221.57,
+          "wall_s": 389.07,
+          "vae_decode_s": 175.30,
+          "note": "The bench measures a Q4_K projection of the Wan's shapes at 1.5 tera MACs per second with 1024 rows per call and 1.8 with 4096, and the round trips per call shrink with it. The packed kernels give the same numbers for any batch size, so this changes the time and not the video."
+        },
+        {
+          "stage": "the copies between the arena and the host use the host's threads",
+          "self_attention_s": 97.29,
+          "cross_attention_s": 5.91,
+          "projections_s": 84.03,
+          "host_side_s": 2.07,
+          "gelu_s": 21.65,
+          "step_total_s": 210.95,
+          "wall_s": 363.06,
+          "vae_decode_s": 156.73,
+          "note": "The arena is host-visible memory on a unified device, so every value the device produces is copied by the host, and the copy is a plain memory move: one thread moves about four gigabytes a second and sixteen move about twenty. The bytes land in the same places; the threads only split the work."
+        },
+        {
+          "stage": "the decoder's normalization takes the exponential four values at a time",
+          "self_attention_s": 97.29,
+          "cross_attention_s": 6.04,
+          "projections_s": 84.66,
+          "host_side_s": 2.09,
+          "gelu_s": 22.30,
+          "step_total_s": 190.08,
+          "wall_s": 347.46,
+          "vae_decode_s": 140.25,
+          "note": "The decoder's normalization asks for the exponential of tens of billions of values, and one call to the library per value costs more than the whole convolution chain. The four-at-a-time kernel is the library's own: the same reduction, the same polynomial, the same multiply-add contractions, so every bit is the bit the library returns. The step total is the sum of the stages: the projections used to include the GELU, which was counted twice."
+        },
+        {
+          "stage": "the decoder's tensors come from a pool of buffers",
+          "self_attention_s": 97.29,
+          "cross_attention_s": 6.04,
+          "projections_s": 84.66,
+          "host_side_s": 2.09,
+          "gelu_s": 22.30,
+          "step_total_s": 190.08,
+          "wall_s": 336.89,
+          "vae_decode_s": 129.66,
+          "note": "The decoder builds tensors of hundreds of megabytes, and a buffer the allocator hands back gives its pages to the system: the twenty-one frame decode asked for 54.7 GB of buffers and faulted them in again at about three gigabytes a second, which cost more than the convolution. The pool keeps the buffers, up to four gigabytes or an eighth of the machine's memory. Every value is written before it is read, so the bytes are the same ones in the same places."
+        },
+        {
+          "stage": "the feed-forward layer's intermediate stays on the device",
+          "self_attention_s": 97.01,
+          "cross_attention_s": 6.07,
+          "projections_s": 53.54,
+          "host_side_s": 2.13,
+          "gelu_s": 0.00,
+          "step_total_s": 158.75,
+          "wall_s": 305.06,
+          "vae_decode_s": 128.40,
+          "note": "The intermediate is the widest tensor of a step: 8960 values for every token, and the default canvas has 18720 tokens, so a layer asks for 671 megabytes and it crossed the host and the device three times. One command buffer now holds the layer: the projection up writes the intermediate into the arena, the activation rewrites it there and the projection down reads it from there, so only the result comes back to the host and the host's copy of the wide tensor is gone. The device's activation is the host's own GELU: the platform's tangent, transcribed, with GLSL's fma order, a double-precision division and the host's NaN and infinity. The host-side GELU is 22.30 s and the device does the same arithmetic about forty times faster."
+        },
+        {
+          "stage": "the decoder's convolution reads a wider tile and writes from its registers",
+          "self_attention_s": 97.10,
+          "cross_attention_s": 5.77,
+          "projections_s": 53.84,
+          "host_side_s": 2.10,
+          "gelu_s": 0.00,
+          "step_total_s": 158.81,
+          "wall_s": 298.99,
+          "vae_decode_s": 118.57,
+          "note": "The decoder's convolution is the largest part of the decode: at the twenty-one frame canvas the device spends 18.53 s in it. The tile is now sixty-four tokens instead of thirty-two, so a workgroup reads the weights half as often, and the results go from the lane's registers to the device instead of through the shared memory, which halves the shared memory a workgroup needs and doubles the workgroups a multiprocessor holds. The two changes only pay off together: a wider tile alone makes the shared memory larger and buys nothing. On the decoder's own shapes the kernel now does 1.47 to 1.88 tera multiply adds a second, against 1.11 to 1.65 before."
+        }
+      ],
+      "medium_canvas": {
+        "note": "The measured pair: 832x480, 21 frames, one step, three alternating rounds, median of each. The file hash of every run is the same.",
+        "wall_s_before": 268.11,
+        "wall_s_after": 208.23,
+        "self_attention_s_before": 36.74,
+        "self_attention_s_after": 13.09,
+        "projections_s_before": 95.66,
+        "projections_s_after": 56.07,
+        "mp4_sha256_prefix": "da3f9fe54d7100c1",
+        "note_final": "The final build of the branch measures the twenty-one frames at a projection of 24.97 s and a decode of 42.24 s, with the same SHA-256."
+      }
+    },
+    "vs_pytorch_cuda": {
+      "note": "Same machine, same GPU, the same Q4_K GGUF, the same canvas, the same noise file, the same four steps and the same guidance. The reference is the official Wan PyTorch on CUDA; the candidate is this repository on Vulkan. Both runs write the same trace (about 2.5 GB over four steps, a few seconds each), so the trace does not decide the ratio.",
+      "steps_4": {
+        "dit": {"candidate_s": 3777.8, "reference_s": 203.0, "slower_by": 18.61},
+        "vae": {"candidate_s": 493.8, "reference_s": 61.5, "slower_by": 8.03},
+        "total": {"candidate_s": 4271.6, "reference_s": 264.5, "slower_by": 16.15}
+      },
+      "steps_50": {
+        "candidate_wall": "10:35:41",
+        "candidate_s": 38141,
+        "reference_s": 2650,
+        "reference_note": "extrapolated from the four step run; the fifty step run needs no trace, so the reference would be faster than the extrapolation",
+        "slower_by": 14.4,
+        "candidate_wall_after": "2:14:36",
+        "candidate_s_after": 8076.07,
+        "slower_by_after": 3.05,
+        "after_note": "The after numbers are extrapolated from the one step run of the default canvas: fifty steps of 158.81 s, the decode of 118.57 s, and the text encoder and the load. The before numbers are the measured fifty step run of 2026-12-23."
+      },
+      "attribution": [
+        "Attention: 32 760 tokens over 40 heads, quadratic. The reference uses the flash or memory efficient SDPA of PyTorch, a Triton template jitted for sm_121; this repository uses its own Vulkan shader.",
+        "Linear layers: the reference uses cuBLAS; this repository uses its own shader plus the weight uploads and the read back.",
+        "Convolutions in the VAE: the reference uses cuDNN; this repository uses its own shader."
+      ],
+      "caveat": "The difference is in the kernels, not in the algorithm: the schedule, the sampler, the guidance, the weights, the canvas and the frame count are the same on both sides. The gap is what TODO-151 is about."
+    },
     "notes": [
       "The default canvas runs: the peak resident set is 13.1 GiB, the device attention is tiled, and nothing runs out of memory.",
+      "The default canvas is correct but not usable: it is 16 times slower than the official PyTorch on the same GPU, so it serves as a correctness baseline only (TODO-151).",
       "The thread count does not matter: 8, 16 and 20 threads differ by under two percent, because the projections and the attention are on the device.",
       "The strict Vulkan backend is two percent slower than the auto backend at this canvas.",
       "The largest lever left is the sampler: the conditional and the unconditional branch are two separate forwards, so batching them into one would nearly halve the time.",

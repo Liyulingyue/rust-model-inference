@@ -106,6 +106,7 @@ BASELINE = [
     "src/models/diffusion/sensenova_u1/trunk.rs::LayerMeta",
     "src/models/diffusion/video_generation.rs::Sampling",
     "src/models/diffusion/video_generation.rs::Solver",
+    "src/models/diffusion/wan21/dit.rs::Buffers",
     "src/models/diffusion/wan21/mod.rs::Options",
     "src/models/diffusion/wan21/vae.rs::History",
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",

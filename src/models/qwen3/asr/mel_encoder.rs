@@ -3,7 +3,11 @@ use crate::ops::audio::transformer::{
     layer_norm_rows, reserved_f32, resize_f32, LayerNormWeights,
 };
 #[cfg(test)]
-use crate::ops::audio::transformer::{attention_softmax, transpose_value_head};
+use crate::ops::audio::transformer::{
+    attention_softmax, attention_softmax_exact, transpose_value_head,
+};
+#[cfg(test)]
+use crate::ops::dot_f32_reference_order;
 #[cfg(test)]
 use crate::ops::gelu_erf;
 
@@ -15,9 +19,7 @@ use crate::ops::gelu_erf;
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
-use crate::ops::{
-    bf16_to_f32, dot_f16_f16_bytes, dot_f32, f16_to_f32, quantize_q8_0_into, vec_add_into,
-};
+use crate::ops::{bf16_to_f32, dot_f16_f16_bytes, f16_to_f32, quantize_q8_0_into, vec_add_into};
 use std::sync::Arc;
 
 use crate::ops::audio::frontend::{
@@ -2049,6 +2051,22 @@ mod tests {
         assert!((output[3] - 3.339_523).abs() < 1e-5);
     }
 
+    /// The attention reduces the values like ggml's f32 dot.
+    ///
+    /// The order ggml uses is the four-accumulator one, and
+    /// `dot_f32_reference_order` is that order written down so that every
+    /// architecture computes it the same way. The machine's own `dot_f32`
+    /// is **not** that order on every architecture: on x86 with AVX2 and
+    /// FMA it is (its eight lanes and its horizontal sum are the ones the
+    /// reference order spells out), and on aarch64 the NEON kernel groups
+    /// the elements into sixteen lanes instead of eight, so the rounding
+    /// differs by a few ULP.
+    ///
+    /// The attention is the *exact* one -- the one the device's shader
+    /// transcribes -- so it reduces with the reference order on purpose:
+    /// the host and the device have to agree bit for bit on the tower
+    /// (COMPLETED_NOTES §1.15), and that has to hold on every architecture,
+    /// not only on the one whose `dot_f32` happens to be the reference order.
     #[test]
     fn full_attention_reduces_values_like_ggml_f32_dot() {
         let tokens = 104;
@@ -2058,8 +2076,8 @@ mod tests {
             .map(|index| ((index * 37 % 101) as f32 - 50.0) * 0.03125)
             .collect::<Vec<_>>();
         let mut probabilities = vec![0.0; tokens];
-        attention_softmax(&mut probabilities).unwrap();
-        let expected = dot_f32(&probabilities, &value, tokens);
+        attention_softmax_exact(&mut probabilities).unwrap();
+        let expected = dot_f32_reference_order(&probabilities, &value, tokens);
 
         let output = full_attention(&query, &key, &value, tokens, 1, 1).unwrap();
 
