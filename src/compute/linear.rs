@@ -1913,6 +1913,10 @@ mod tests {
         .unwrap();
         let id = gpu.id(0).unwrap();
         let mut output = [f32::NAN; 4];
+        assert!(matches!(
+            gpu.run(id, &[1.0, f32::NAN, 1.0, 1.0], 1, &mut output),
+            Err(ComputeError::InvalidInput(_))
+        ));
         let fused = gpu
             .feed_forward(id, id, None, None, &[1.0; 4], 1, &mut output)
             .unwrap();
