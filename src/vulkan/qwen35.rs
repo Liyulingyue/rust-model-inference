@@ -1221,7 +1221,7 @@ impl Qwen35VulkanSession {
         } else {
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?
         };
-        ops.enable_tiled_weight_only(max_rows);
+        ops.enable_tiled_q8_and_k(max_rows);
         let hadamard = rotation
             .map(|region| {
                 ops.add_shader(include_bytes!("../../shaders/bin/bonsai_hadamard.spv"))

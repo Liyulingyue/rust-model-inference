@@ -6283,6 +6283,8 @@ pub(crate) struct Qwen3Ops<'a> {
     tiled_q4_k_available: bool,
     /// Whether a model asked for the tiled weight-only Q4_K kernel.
     tiled_q4_k_enabled: bool,
+    /// Other users of this pipeline opt in to Q4_K only.
+    tiled_q8_and_k: bool,
     /// Whether the device built the wide-chunk F32 projection.
     ///
     /// The kernel needs a 256-invocation workgroup; a device without one
@@ -6744,6 +6746,7 @@ impl<'a> Qwen3Ops<'a> {
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             tiled_q4_k_available: context.tiled_q4_k_compiled(),
             tiled_q4_k_enabled: false,
+            tiled_q8_and_k: false,
             f32_small_wide_available: context.f32_small_wide_compiled(),
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
@@ -7857,7 +7860,11 @@ impl<'a> Qwen3Ops<'a> {
             if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
                 dispatch = grid;
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
-                    eprintln!("compute shader=q4_k_weight_only_tiled grid={grid:?}");
+                    // Retain the pipeline name for existing dispatch traces.
+                    let format = bindings.weight_formats[0].unwrap();
+                    eprintln!(
+                        "compute shader=q4_k_weight_only_tiled grid={grid:?} format={format:?}"
+                    );
                 }
                 // The tiled kernel is one of the table's pipelines, so the
                 // trace names it by its table index.
@@ -7900,6 +7907,11 @@ impl<'a> Qwen3Ops<'a> {
         }
     }
 
+    pub(crate) fn enable_tiled_q8_and_k(&mut self, rows: usize) {
+        self.enable_tiled_weight_only(rows);
+        self.tiled_q8_and_k = self.tiled_q4_k_enabled;
+    }
+
     fn tiled_weight_only_dispatch(
         &self,
         bindings: OperatorBindings,
@@ -7911,25 +7923,21 @@ impl<'a> Qwen3Ops<'a> {
         if !self.tiled_q4_k_enabled {
             return None;
         }
-        // Group validation ensures every weight has the same format.
-        // Selected experts can change per token and cannot share a tile.
+        // Verify both parts of the layout and the format. Some unrelated
+        // GGUF formats share the same block size.
+        use GpuWeightFormat::{Q4_K, Q5_K, Q6_K, Q8_0};
+        let format = bindings.weight_formats[0]?;
+        match format {
+            Q4_K => {}
+            Q8_0 | Q5_K | Q6_K if self.tiled_q8_and_k => {}
+            _ => return None,
+        }
+        let (elements, bytes, _) = format.layout();
         if self.weight_only_pipeline != WEIGHT_ONLY_MATMUL
-            || bindings.weight_formats[0] != Some(GpuWeightFormat::Q4_K)
-            || push.len() != 26
-            // The tiled decoder assumes the GGUF Q4_K block layout: 256
-            // values in a 144-byte block. `push[1]` is the block's byte
-            // size and `push[17]` its element count -- the count is what
-            // tells the layouts apart, because IQ3_S shares Q3_K's 110
-            // bytes and Q1_0 shares Q4_0's 18. The shader reads the
-            // weight as Q4_K, so a weight of another layout has to be
-            // kept off it.
-            //
-            // `push[22]` is the routed-expert count. It is zero for the
-            // ordinary path; a routed submission keeps every expert of a
-            // matrix in one buffer and shifts the row by the selected
-            // expert, which the tiled decoder does not read.
-            || push[1] != 144
-            || push[17] != 256
+            || push.len() != ROWS_PUSH_WORDS
+            || push[1] != bytes as u32
+            || push[17] != elements as u32
+            // Routed experts cannot share a tile across tokens.
             || push[22] != 0
             || (push[21] as usize) < Q4_K_TILE_TOKENS
         {
@@ -22866,10 +22874,23 @@ mod tests {
         let sizes = shader_constants(source);
         assert_eq!(sizes["TOKENS"], super::Q4_K_TILE_TOKENS);
         assert_eq!(sizes["COLS"], super::Q4_K_TILE_COLS);
-        let (elements, bytes, _) = super::GpuWeightFormat::Q4_K.layout();
-        assert_eq!(sizes["BLOCK_ELEMENTS"], elements);
-        assert_eq!(sizes["BLOCK_WORDS"] * 4, bytes);
-        assert_eq!(sizes["CHUNK"] * 8, elements);
+        use super::GpuWeightFormat::{Q4_K, Q5_K, Q6_K, Q8_0};
+        for (name, format) in [
+            ("Q4_K_BYTES", Q4_K),
+            ("Q5_K_BYTES", Q5_K),
+            ("Q6_K_BYTES", Q6_K),
+            ("Q8_0_BYTES", Q8_0),
+        ] {
+            let (elements, bytes, _) = format.layout();
+            let block = if format == Q8_0 {
+                "CHUNK"
+            } else {
+                "BLOCK_ELEMENTS"
+            };
+            assert_eq!(sizes[block], elements);
+            assert_eq!(sizes[name], bytes);
+        }
+        assert_eq!(sizes["CHUNK"] * 8, sizes["BLOCK_ELEMENTS"]);
         assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
     }
 
@@ -23203,19 +23224,27 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_review_tiled_weight_only_q4_k() {
+        use crate::GGMLType::{Q4K, Q5K, Q6K, Q8_0};
+        for kind in [Q4K, Q5K, Q6K, Q8_0] {
+            check_packed_tiles(kind);
+        }
+    }
+
+    fn check_packed_tiles(kind: crate::GGMLType) {
         use super::*;
         let context = crate::vulkan::leaked_test_context();
         let (tokens, width) = (33, 768);
         // Unequal output tails, including one matrix smaller than a tile.
         let cols = [65, 13, 129];
-        let format = GpuWeightFormat::Q4_K;
+        let format = GpuWeightFormat::from_ggml_type(kind).unwrap();
+        let (elements, bytes, _) = format.layout();
         let spec = format.with_mode(GpuMatmulMode::WeightOnly);
         let mut gpu =
             BatchedLinearRuntime::with_output_slots(context, tokens, width, 129, 6, 3).unwrap();
         assert!(!gpu.ops.tiled_q4_k_enabled);
         gpu.enable_tiled_weight_only(15);
         assert!(!gpu.ops.tiled_q4_k_enabled);
-        gpu.enable_tiled_weight_only(tokens);
+        gpu.ops.enable_tiled_q8_and_k(tokens);
         if !gpu.ops.tiled_q4_k_available {
             // The device did not build the tiled kernel, so the ordinary
             // projection runs and there is nothing to compare here.
@@ -23231,8 +23260,8 @@ mod tests {
         let weights = [0, 1, 2].map(|slot| {
             let mut data = synthetic_weight(format, width, cols[slot]);
             // Give overlapping columns distinct values in each binding.
-            for block in data.chunks_exact_mut(144) {
-                block[16..].rotate_left(slot * 3);
+            for block in data.chunks_exact_mut(bytes) {
+                block[16..32].rotate_left(slot * 3);
             }
             data
         });
@@ -23257,8 +23286,11 @@ mod tests {
         }
         let mut decoded = vec![0.0; width];
         for (slot, n) in cols.into_iter().enumerate() {
-            for (col, row) in weights[slot].chunks_exact(width / 256 * 144).enumerate() {
-                crate::ops::quant::dequantize_row_q4_k(row, &mut decoded);
+            let weight = crate::ops::kernel::Weight::from_quantized(
+                crate::ops::kernel::QuantizedTensor::from_bytes(&weights[slot], kind, width, n),
+            );
+            for col in 0..n {
+                weight.embedding_lookup(col as u32, &mut decoded);
                 for (t, x) in input.chunks_exact(width).enumerate() {
                     let mut expected = 0.0;
                     let mut scale = 0.0;
@@ -23270,15 +23302,15 @@ mod tests {
                     let actual = f64::from(outputs[slot][t * n + col]);
                     assert!(
                         (actual - expected).abs() <= 1e-6 * scale.max(1.0),
-                        "slot={slot} token={t} col={col}: {actual} vs {expected}"
+                        "{kind:?} slot={slot} token={t} col={col}: {actual} vs {expected}"
                     );
                 }
             }
         }
         let bindings = *gpu.grouped_weights.values().next().unwrap();
         let mut push = [0; 26];
-        push[1] = 144;
-        push[17] = 256;
+        push[1] = bytes as u32;
+        push[17] = elements as u32;
         push[11] = 129;
         push[13] = 3;
         push[21] = 33;
@@ -23295,6 +23327,14 @@ mod tests {
         push[22] = 4;
         assert_eq!(selected(&push), None);
         push[22] = 0;
+        gpu.ops.tiled_q8_and_k = false;
+        assert_eq!(
+            gpu.ops
+                .tiled_weight_only_dispatch(bindings, &push)
+                .is_some(),
+            format == GpuWeightFormat::Q4_K
+        );
+        gpu.ops.enable_tiled_q8_and_k(tokens);
         gpu.extend_weight_only_accumulation().unwrap();
         assert_eq!(gpu.ops.tiled_weight_only_dispatch(bindings, &push), None);
     }
