@@ -429,6 +429,99 @@ fn wan_projection_shapes() {
 /// them is a 3x3x3 convolution of a few hundred channels over a hundred
 /// thousand pixels. The bench measures one call of each shape, so the
 /// kernel can be worked on without a whole decode.
+/// The decoder's own convolutions, at the shapes the decoder gives them.
+///
+/// The decoder joins the shortcut and the residual along the depth, so the
+/// input is deeper than the output, and the canvas grows by two in each
+/// direction at every stage. These are the shapes the decoder spends its
+/// time in, so they are the ones worth a number.
+/// The decoder's own convolutions, at the shapes the decoder gives them.
+///
+/// The decoder joins the shortcut and the residual along the depth, so the
+/// input is deeper than the output, and the canvas grows by two in each
+/// direction at every stage. These are the shapes the decoder spends its
+/// time in, so they are the ones worth a number.
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn wan_vae_decoder_convolutions() {
+    use crate::ops::nn::Conv3dSpec;
+    let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
+    println!("device: {}", context.device_name());
+
+    // (label, in_channels, out_channels, kernel, input depth, height, width)
+    for (label, in_c, out_c, kernel, depth, height, width) in [
+        ("stage0", 384usize, 384usize, [3usize, 3, 3], 3usize, 60usize, 104usize),
+        ("stage1", 384, 384, [3, 3, 3], 4, 120, 208),
+        ("stage2", 192, 192, [3, 3, 3], 6, 240, 416),
+        ("stage3", 96, 96, [3, 3, 3], 6, 480, 832),
+        ("head", 96, 3, [3, 3, 3], 6, 480, 832),
+        ("point", 384, 384, [1, 1, 1], 1, 60, 104),
+    ] {
+        let wshape = [out_c, in_c, kernel[0], kernel[1], kernel[2]];
+        let weight: Vec<f32> = (0..wshape.iter().product())
+            .map(|i| (i as f32 * 0.31).cos())
+            .collect();
+        let bias: Vec<f32> = (0..out_c).map(|i| i as f32 * 0.01).collect();
+        let input: Vec<f32> = (0..in_c * depth * height * width)
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let spec = Conv3dSpec {
+            padding: [0, kernel[1] / 2, kernel[2] / 2],
+            ..Default::default()
+        };
+        let out_shape = [
+            out_c,
+            depth - kernel[0] + 1,
+            height,
+            width,
+        ];
+        let out_len: usize = out_shape.iter().product();
+        let mut runtime = crate::vulkan::ops::Conv3dRuntime::new(
+            context,
+            [input.len(), weight.len(), out_len, out_c],
+        )
+        .unwrap();
+        let mut output = vec![0.0; out_len];
+        runtime
+            .forward(
+                &input,
+                &weight,
+                Some(&bias),
+                &mut output,
+                [in_c, depth, height, width],
+                wshape,
+                out_shape,
+                spec,
+            )
+            .unwrap();
+        let started = Instant::now();
+        let repeats = 3;
+        for _ in 0..repeats {
+            runtime
+                .forward(
+                    &input,
+                    &weight,
+                    Some(&bias),
+                    &mut output,
+                    [in_c, depth, height, width],
+                    wshape,
+                    out_shape,
+                    spec,
+                )
+                .unwrap();
+        }
+        let seconds = started.elapsed().as_secs_f64() / repeats as f64;
+        let macs = (out_c * in_c * kernel[0] * kernel[1] * kernel[2]) as f64
+            * (out_shape[1] * out_shape[2] * out_shape[3]) as f64;
+        let bytes = (input.len() + out_len) as f64 * 4.0;
+        println!(
+            "{label:6} {out_c}x{in_c}x{kernel:?}: {seconds:7.3} s  ({:.3} T MAC/s, {:.1} GB/s)",
+            macs / seconds / 1e12,
+            bytes / seconds / 1e9,
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn wan_vae_convolutions() {

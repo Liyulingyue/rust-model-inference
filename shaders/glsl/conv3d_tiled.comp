@@ -16,22 +16,28 @@ layout(push_constant) uniform PC {
 // tokens. Every lane owns TM of the channels and TN of the tokens, so the
 // activation a lane reads is used TM times and the weight TN times: the
 // shared memory traffic per multiply add is one over TM.
+//
+// The tile of tokens is as wide as it can be: the weights of the tile are
+// read once per workgroup, so a wider tile reads them half as often, and
+// the weights are the largest flow the kernel has.
 const uint CHANNELS = 64u;
-const uint TOKENS = 32u;
+const uint TOKENS = 64u;
 const uint CHUNK = 16u;
 const uint TM = 4u;
-const uint TN = 8u;
+const uint TN = 16u;
 // The activations of the chunk, with the tokens together so a lane reads
-// them with two vector loads, and the weights of the chunk, one row per
-// channel with a pad so the rows do not share a bank. The results go into
-// the same memory once the chunk is spent, so one array holds all three.
+// them with four vector loads, and the weights of the chunk, one row per
+// channel with a pad so the rows do not share a bank.
 //
-// The array is a vector array, so the lane's eight tokens come out of the
-// shared memory in two reads of four instead of eight reads of one.
+// The results do not go through the shared memory: a lane writes its own
+// tokens from its own registers, so the shared memory holds the tile of the
+// chunk and nothing else, and the device fits twice as many workgroups.
+//
+// The array is a vector array, so the lane's sixteen tokens come out of the
+// shared memory in four reads of four instead of sixteen reads of one.
 const uint X_WORDS = CHUNK * TOKENS;
 const uint W_WORDS = CHANNELS * (CHUNK + 1u);
-const uint OUT_WORDS = CHANNELS * (TOKENS + 1u);
-const uint SCRATCH_WORDS = max(X_WORDS + W_WORDS, OUT_WORDS);
+const uint SCRATCH_WORDS = X_WORDS + W_WORDS;
 shared vec4 scratch[SCRATCH_WORDS / 4u];
 
 // One value of the shared memory.
@@ -105,7 +111,7 @@ float fetch(Place p, Offset o) {
 }
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    // The lane's four channels and its eight tokens.
+    // The lane's four channels and its sixteen tokens.
     uint cg = lane >> 2u;
     uint tg = lane & 3u;
     uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * CHANNELS;
@@ -126,7 +132,7 @@ void main() {
         // quotients are paid once per chunk.
         Place place = place_of(token_base + lane % TOKENS);
         Offset offset = offset_of(chunk + lane / TOKENS);
-        for (uint idx = lane; idx < count * TOKENS; idx += 32u) {
+        for (uint idx = lane; idx < count * TOKENS; idx += TOKENS) {
             uint t = idx % TOKENS;
             uint i = idx / TOKENS;
             store_word(i * TOKENS + t, t < live ? fetch(place, offset) : 0.0);
@@ -154,9 +160,14 @@ void main() {
             // The lane's tokens of this element, four at a time: the four
             // values are four tokens of the same element, so the multiply
             // add is the same one the scalar form does.
-            uint base = i * TOKENS + tg * TN;
+            //
+            // The four token groups take the blocks of four tokens apart, so
+            // the four groups of a warp read four blocks that share no
+            // bank: the sixteen tokens come out in four reads of four, and
+            // none of them waits for another.
+            uint base = i * TOKENS + 4u * tg;
             [[unroll]] for (uint q = 0u; q < TN / 4u; q++) {
-                vec4 x = scratch[(base + 4u * q) >> 2u];
+                vec4 x = scratch[(base + 16u * q) >> 2u];
                 [[unroll]] for (uint m = 0u; m < TM; m++) {
                     acc[m][q] = fma(vec4(wreg[m]), x, acc[m][q]);
                 }
@@ -164,25 +175,28 @@ void main() {
         }
         barrier();
     }
-    // The results go through the shared memory so that the lanes write the
-    // output in order. The weight tile is spent now, so its room is used.
-    for (uint m = 0u; m < TM; m++) {
-        uint column = min(column_base + cg + CHANNELS / TM * m, pc.output_channels - 1u);
-        float bias = uintBitsToFloat(arena.data[pc.bias_word + column]);
-        uint base = (cg + CHANNELS / TM * m) * (TOKENS + 1u) + tg * TN;
-        for (uint q = 0u; q < TN / 4u; q++) {
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                store_word(base + 4u * q + j, acc[m][q][j] + bias);
-            }
+    // The lane writes its own tokens: the results never leave its registers.
+    [[unroll]] for (uint m = 0u; m < TM; m++) {
+        uint column = column_base + cg + CHANNELS / TM * m;
+        if (column >= pc.output_channels) {
+            continue;
         }
-    }
-    barrier();
-    for (uint idx = lane; idx < CHANNELS * TOKENS; idx += 64u) {
-        uint c = idx >> 5u;
-        uint t = idx & 31u;
-        if (t < live && column_base + c < pc.output_channels) {
-            arena.data[pc.output_word + (column_base + c) * spatial + token_base + t] =
-                floatBitsToUint(load_word(c * (TOKENS + 1u) + t));
+        float bias = uintBitsToFloat(arena.data[pc.bias_word + column]);
+        uint row = pc.output_word + column * spatial + token_base;
+        [[unroll]] for (uint q = 0u; q < TN / 4u; q++) {
+            uint token = 4u * (tg + 4u * q);
+            if (token + 4u <= live) {
+                arena.data[row + token] = floatBitsToUint(acc[m][q][0] + bias);
+                arena.data[row + token + 1u] = floatBitsToUint(acc[m][q][1] + bias);
+                arena.data[row + token + 2u] = floatBitsToUint(acc[m][q][2] + bias);
+                arena.data[row + token + 3u] = floatBitsToUint(acc[m][q][3] + bias);
+            } else {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (token + j < live) {
+                        arena.data[row + token + j] = floatBitsToUint(acc[m][q][j] + bias);
+                    }
+                }
+            }
         }
     }
 }

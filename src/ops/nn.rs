@@ -200,6 +200,7 @@ impl<'a> Linear<'a> {
                 &mut outputs.each_mut().map(|output| output.as_mut_slice()),
             )
             .map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
         for (linear, output) in linears.iter().zip(&mut outputs) {
             if let Some(bias) = &linear.bias {
                 for row in output.chunks_exact_mut(linear.n_out()) {
@@ -207,6 +208,10 @@ impl<'a> Linear<'a> {
                 }
             }
         }
+        crate::vulkan::ops::profile_add(
+            crate::vulkan::ops::CHECK_BIAS,
+            started.elapsed().as_nanos() as u64,
+        );
         Ok(outputs)
     }
 
@@ -231,9 +236,15 @@ impl<'a> Linear<'a> {
             }
             ids.push(executor.id_for(&linear.weight).map_err(|e| e.to_string())?);
         }
+        let group_started = std::time::Instant::now();
         executor
             .run_group(ids.try_into().unwrap(), input, rows, &mut outputs)
             .map_err(|e| e.to_string())?;
+        crate::vulkan::ops::profile_add(
+            crate::vulkan::ops::CHECK_GROUP,
+            group_started.elapsed().as_nanos() as u64,
+        );
+        let started = std::time::Instant::now();
         for (linear, output) in linears.iter().zip(&mut outputs) {
             if let Some(bias) = &linear.bias {
                 for row in output.chunks_exact_mut(linear.n_out()) {
@@ -241,6 +252,10 @@ impl<'a> Linear<'a> {
                 }
             }
         }
+        crate::vulkan::ops::profile_add(
+            crate::vulkan::ops::CHECK_BIAS,
+            started.elapsed().as_nanos() as u64,
+        );
         Ok(())
     }
 

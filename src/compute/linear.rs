@@ -541,9 +541,14 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 return Err(invalid("linear input/output length mismatch"));
             }
         }
+        let check_started = std::time::Instant::now();
         if !crate::ops::float::all_finite(input) {
             return Err(invalid("linear input contains non-finite values"));
         }
+        crate::vulkan::ops::profile_add(
+            crate::vulkan::ops::CHECK_INPUT,
+            check_started.elapsed().as_nanos() as u64,
+        );
         let bindings = ids.map(|id| self.bindings[id.slot]);
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             for binding in &bindings {

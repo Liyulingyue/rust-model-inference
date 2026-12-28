@@ -322,6 +322,59 @@ pub(super) fn project<'a, const N: usize>(
     input: &[f32],
     outputs: &mut [Vec<f32>; N],
 ) -> Result<(), String> {
+    if std::env::var_os("RMI_WAN_PROJECT_PROFILE").is_none() {
+        return project_inner(executor, weights, input, outputs);
+    }
+    let started = std::time::Instant::now();
+    let result = project_inner(executor, weights, input, outputs);
+    profile_add(
+        weights[0].n_in(),
+        weights[0].n_out(),
+        input.len() / weights[0].n_in(),
+        started.elapsed().as_nanos() as u64,
+    );
+    result
+}
+
+/// The time every projection takes, by its shape.
+///
+/// The projections are the second largest cost of a denoising step, and their
+/// shapes differ a lot: the query, key and value projection is wide and
+/// narrow, the feed-forward one is wide and wide. The split is worth a
+/// number of its own.
+pub(crate) static PROJECT_PROFILE: std::sync::Mutex<
+    std::collections::BTreeMap<(usize, usize), (u64, u64, u64)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The time of one projection, by its shape.
+pub(crate) fn profile_add(n_in: usize, n_out: usize, rows: usize, nanos: u64) {
+    let mut guard = PROJECT_PROFILE.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = guard.entry((n_in, n_out)).or_insert((0, 0, 0));
+    entry.0 += nanos;
+    entry.1 += rows as u64;
+    entry.2 += 1;
+}
+
+/// Print the projections' time, the slowest shape first.
+pub(crate) fn profile_dump() {
+    let mut guard = PROJECT_PROFILE.lock().unwrap_or_else(|error| error.into_inner());
+    let map = std::mem::take(&mut *guard);
+    let mut rows: Vec<_> = map.into_iter().collect();
+    rows.sort_by_key(|(_, (nanos, _, _))| std::cmp::Reverse(*nanos));
+    for ((n_in, n_out), (nanos, total_rows, calls)) in rows {
+        eprintln!(
+            "[PROJECT] {n_in}x{n_out}: {:.2}s  rows={total_rows} calls={calls}",
+            nanos as f64 / 1e9
+        );
+    }
+}
+
+fn project_inner<'a, const N: usize>(
+    executor: &mut LinearExecutor<'_, 'a>,
+    weights: [&Linear<'a>; N],
+    input: &[f32],
+    outputs: &mut [Vec<f32>; N],
+) -> Result<(), String> {
     let width = weights[0].n_in();
     let rows = input.len() / width;
     for (index, linear) in weights.iter().enumerate() {

@@ -961,6 +961,41 @@ pub(crate) fn dump_linear_profile() {
     }
 }
 
+/// The time the host spends around the device projections.
+///
+/// The projections are a small part of the device's work and a large part of
+/// the host's, so the split is worth a number of its own: the input's
+/// finiteness check, the bias the host adds, and the grouped dispatch.
+pub(crate) static CHECK_PROFILE: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// The slot of the check profile: the input's finiteness check.
+pub(crate) const CHECK_INPUT: usize = 0;
+/// The slot of the check profile: the bias the host adds.
+pub(crate) const CHECK_BIAS: usize = 1;
+/// The slot of the check profile: the grouped dispatch.
+pub(crate) const CHECK_GROUP: usize = 2;
+
+pub(crate) fn profile_add(slot: usize, nanos: u64) {
+    CHECK_PROFILE[slot].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn profile_dump_checks() {
+    let ms = |slot: usize| {
+        CHECK_PROFILE[slot].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    };
+    eprintln!(
+        "[CHECK-PROFILE] input {:.1}ms  bias {:.1}ms  group {:.1}ms",
+        ms(CHECK_INPUT),
+        ms(CHECK_BIAS),
+        ms(CHECK_GROUP),
+    );
+}
+
 /// Forget everything recorded so far.
 #[cfg(feature = "vulkan")]
 pub fn dispatch_log_reset() {
@@ -3854,6 +3889,28 @@ impl Drop for BatchedLinearRuntime {
     }
 }
 
+/// The time the convolution spends writing, waiting and reading.
+///
+/// The decoder's convolutions are the largest part of the VAE's device time,
+/// and the copies around them are the largest part of the host's.
+pub(crate) static CONV_PROFILE: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub(crate) fn conv_profile_dump() {
+    let ms = |slot: usize| {
+        CONV_PROFILE[slot].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    };
+    eprintln!(
+        "[CONV-PROFILE] write {:.1}ms  submit+wait {:.1}ms  read {:.1}ms",
+        ms(0),
+        ms(1),
+        ms(2)
+    );
+}
+
 /// A shared convolution workspace; weights are refreshed on each call so no
 /// source address outlives its mmap. Direct gather avoids host im2col buffers.
 pub(crate) struct Conv3dRuntime {
@@ -3861,6 +3918,15 @@ pub(crate) struct Conv3dRuntime {
     regions: [ArenaRegion; 4],
     pub(crate) capacity: [usize; 4],
 }
+
+/// The tile of the convolution shader: the output channels and the output
+/// tokens of one workgroup.
+///
+/// The weights of a workgroup are read once, so a wider tile of tokens
+/// reads them fewer times; the shader and the dispatch have to agree on the
+/// numbers, so they live here.
+const CONV3D_CHANNELS: usize = 64;
+const CONV3D_TOKENS: usize = 64;
 
 impl Conv3dRuntime {
     pub(crate) fn new(
@@ -3913,11 +3979,12 @@ impl Conv3dRuntime {
         }
         let spatial = product("Conv3D spatial", &output_shape[1..])?;
         let dispatch = row_dispatch(
-            output_shape[0].div_ceil(64),
-            spatial.div_ceil(32),
+            output_shape[0].div_ceil(CONV3D_CHANNELS),
+            spatial.div_ceil(CONV3D_TOKENS),
             &self.ops.context.limits,
         )?;
         let mut commands = TokenCommands::begin(self.ops.context)?;
+        let write_started = std::time::Instant::now();
         self.ops.write_f32(ir, input)?;
         self.ops.write_f32(wr, weight)?;
         if let Some(bias) = bias {
@@ -3925,6 +3992,7 @@ impl Conv3dRuntime {
         } else {
             self.ops.zero_region(br)?;
         }
+        CONV_PROFILE[0].fetch_add(write_started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         self.ops.record_linear_dispatch(
             &commands,
             CONV3D_TILED,
@@ -3934,8 +4002,12 @@ impl Conv3dRuntime {
         );
         // The host reads the output out of the mapping right after the wait.
         commands.host_reads_arena();
+        let submit_started = std::time::Instant::now();
         commands.submit_and_wait()?;
+        CONV_PROFILE[1].fetch_add(submit_started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let read_started = std::time::Instant::now();
         copy_f32_into(output, self.ops.read_f32(or, output.len())?);
+        CONV_PROFILE[2].fetch_add(read_started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
