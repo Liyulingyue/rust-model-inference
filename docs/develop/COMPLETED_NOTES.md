@@ -4958,7 +4958,7 @@ FFN 的 GELU 在主机侧单线程跑）。这一轮接着那条线往下走：�
 `da3f9fe54d7100c1`、96×64 / 9 帧 / 4 步严格 Vulkan `cb8134e4f8ec7170`）；
 `src/vulkan/wan_bench.rs` 新增的 `wan_vae_convolutions` bench 量的是每个卷积的
 形状与每秒乘加；共享层改了 `LinearExecutor::run_group` 的签名（按引用收缓冲区），
-调用它的模型有十来个，一起改过（**行为不变**：缓冲区的内容与之前一样）。
+调用它的模型是 15 个文件，一起改过（**行为不变**：缓冲区的内容与之前一样）。
 
 **记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
 `RMI_WAN_STEP_TIME=1` 的分段（现在还多一行 GELU）；报告
