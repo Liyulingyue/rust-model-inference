@@ -7,10 +7,12 @@ Fixed inputs:
   (`arch = gemma-embedding2`, 173,860,064 bytes)
 - Vision mmproj: `WorldSeek-Embedding-Mini-GGUF/mmproj-WorldSeek-Embedding-Mini-mixed34.gguf`
   (`arch = clip`, `projector_type = gemma4v`, 109,176,448 bytes)
-- Oracle: llama.cpp server (deterministic mean pooling, L2) at the commit under
-  `build_oracle.sh` (default `4fbc76dec`, the embeddinggemma2 support commit
-  #30054). The full validation was run against trunk `3d945ca`; see
-  `validation.md` for the exact numbers.
+- Oracle text: llama.cpp server (deterministic mean pooling, L2) at the commit
+  under `build_oracle.sh` (default `4fbc76dec`, the embeddinggemma2 support
+  commit #30054). Oracle image / image+text: llama.cpp master `a1798caa4` /
+  trunk `3d945ca` — the pinned `4fbc76dec` gemma4v image path differs from
+  master by cosine 0.9888, so it is not used for images. See `validation.md`
+  for the exact numbers.
 
 The model is the EmbeddingGemma-2 text+vision backbone with audio removed,
 distilled into a mixed 3/4-bit format. The GGUF re-quantizes to Q3_K/Q4_K

@@ -1,7 +1,7 @@
 # WorldSeek-Embedding-Mini 适配记录
 
 模型：https://modelscope.cn/models/WorldSeek-AI/WorldSeek-Embedding-Mini
-仓库：`rust-model-inference`，分支 `codex/worldseek-embedding-mini`（2026-12-22，基于 `origin/main` `e7d98052`）。
+仓库：`rust-model-inference`，分支 `codex/worldseek-embedding-mini`（2026-12-22 基于 `origin/main` `e7d98052`；2026-12-28 合并 `origin/main` `b8f0d40f`）。
 
 ## 是什么
 
