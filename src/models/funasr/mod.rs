@@ -7,6 +7,7 @@
 //!
 //! Reference: FunASR llama.cpp runtime (runtime-llamacpp-v0.2.6).
 
+mod bundled;
 pub mod config;
 pub mod encoder;
 pub mod fbank;
@@ -15,6 +16,7 @@ pub mod paraformer;
 pub mod sensevoice;
 pub mod vad;
 
+pub use bundled::{bundled_sources, is_bundled_funasr, BUNDLED_ARCH};
 pub use config::FunAsrConfig;
 pub use encoder::FunAsrEncoder;
 pub use model::{format_srt_entry, is_funasr_encoder, linear_resample, transcribe_segment};
