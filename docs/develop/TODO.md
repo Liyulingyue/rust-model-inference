@@ -6986,10 +6986,11 @@ XGrammar 语法再遮蔽 logits；引擎这一侧把它做成**字节级 DFA**�
    那个数，长会议需要显式给。
 5. **设备路径**——文本塔在设备上（仓库既有的 `qwen3vl` 设备会话），音频塔的
    Transformer 与 projector 也走设备（卷积栈留在 CPU 上，答案逐字相同，详见
-   TODO-146）。设备的常驻解码器把整个 KV 缓存放在一个 arena 里，arena 随
-   **容量**增长 ⇒ 输出预算在设备上仍是硬上限，但 arena 里的 KV 按 KV 自己的
-   格式分配之后（默认是 F16），RTX 3060 Ti 上是 **≈ 35 000 token**，上游的默认
-   预算 22 000 装得下（TODO-145）；`--kv-cache f32` 那一档仍是 ≈ 17 600。
+   TODO-146）。输出预算在设备上**不再是硬上限**了：F16 那一档的 KV 缓存按**层**
+   分到 arena 之外的 buffer 里（arena 只剩注意力的分数与激活，**不再随容量增
+   长**），剩下的上限是**显存**（RTX 3060 Ti 上 `--max-tokens` 60 000 **通**，
+   70 000 报 `Out of GPU memory`；上游的默认预算 22 000 当然装得下）。`--kv-cache
+   f32` 那一档仍在 arena 里，上限还是 ≈ 17 600（TODO-145）。
 
 上面第 1、2 条**已经还了**（2026-12-26/27，见上面的「已还的」两段）：防复读是
 `guard.rs`，JSON 语法约束是 `grammar.rs`（上游那份 schema 的字节级 DFA，接在
@@ -7086,10 +7087,17 @@ TODO-145（设备 arena 的容量上限）。
 
 ### TODO-145: 设备的常驻解码器把 **KV 缓存整个放进一个 arena**，于是输出预算成了设备上的硬上限
 
-**状态**：✅ 已修一半（2026-12-26）：arena 里的 KV 缓存按 **KV 自己的格式**分配
-之后，默认（F16）那一档的输出预算上限从 ≈ 17 600 token 翻到 **≈ 35 000**，
-上游的默认预算 22 000 装得下了。`--kv-cache f32` 那一档的上限没变（它本来就是
-F32 的缓存），彻底不设限还得把 KV 挪出 arena（见最后）。
+**状态**：✅ 已修（2026-12-26/27），两半都还了：
+
+1. **arena 里的 KV 缓存按 KV 自己的格式分配**（2026-12-26）——默认（F16）那一档
+   的每 token 开销从 ≈ 233 KB 降到 ≈ 118 KB，输出预算的上限从 ≈ 17 600 token
+   翻到 ≈ 35 000，上游的默认预算 22 000 装得下了；
+2. **KV 缓存挪出 arena**（2026-12-27）——F16 那一档按**层**分到 arena 之外的
+   buffer 里，arena 只剩注意力的分数与激活 ⇒ **arena 不再随容量增长**，输出预算
+   在设备上**不再是硬上限**，剩下的上限是**显存**（外加模型自己的上下文）。
+
+`--kv-cache f32` 那一档**仍**是 arena 里的（它的缓存本来就是 F32，而且它有自己
+的一套 kernel），所以那一档的上限没变。
 
 **现象**（修之前）：设备的常驻解码器（`src/vulkan/dense.rs`）给 KV 缓存开**一段
 arena**，而 arena 必须 ≤ 卡的 `maxStorageBufferRange`。arena 随**容量**
@@ -7142,9 +7150,44 @@ BF16）在设备上的答案与主机**逐字相同**；dots.scribe 在设备上
 **`--kv-cache f32` 那一档**：它的缓存本来就是 F32，arena 没变，上限仍是
 ≈ 17 600 token——那一档要的是「设备与 CPU 的 F32 缓存逐位一致」，不能改成 F16。
 
-**还欠的**（要彻底不设限）：把 KV 缓存挪出常驻 arena。仓库已有 `external_kv`
-那条路（`ExternalKv`：每层一对自己的 buffer，各自 ≤ 上限），但它只接在
-**F32 常驻**那套上（`new_f32_resident`），非驻驻的 `qwen3vl` 会话没接。
+**第二半：把 KV 挪出 arena**（2026-12-27）。
+
+**做法**：F16 的 KV 缓存按**层**分到 arena 之外的 buffer 里（`ExternalKvCache`，
+`src/vulkan/ops/external_kv.rs`）：每层一个 buffer，先放该层的 key、再放该层的
+value，**布局与 arena 里那份一模一样**（F16 还是两个装一个 word），所以注意力读到
+的是同一串数。arena 里于是只剩**注意力的分数**与激活，**不再随容量增长**。
+
+* 三个 kernel 各有一个「外部版」：`kv_write_external.comp`（写缓存；刚写的那
+  几行照旧留在 arena 的 delta 里给主机读回）、`attention_scores_external.comp`
+  与 `attention_values_external.comp`（`attention_values` 的 F32 归约那一支也有
+  自己的外部版）。原来的三个 kernel 改成**共用一份 body**
+  （`attention_scores_narrow.glsl` 等），`RMI_EXTERNAL_KV` 这个宏决定缓存是从
+  arena 读还是从层自己的 buffer 读 ⇒ **arena 那条路的 SPIR-V 一个字节都没变**
+  （本地用钉住的 glslang 15.1.0 把全部 shader 重编一遍，逐字节相同）。
+* 什么时候挪：arena 装不下的时候（F16 那一档），或者
+  `RMI_VULKAN_FORCE_EXTERNAL_KV=1` 的时候（测试用：真卡上没法把 arena 撑爆）。
+  `--kv-cache f32` 那一档**不挪**——它有自己的一套 kernel
+  （`attention_scores_f32` / `attention_values_f32_kv`）。
+* 每层一个 buffer ⇒ 每层要一个 descriptor set（arena 在 binding 0，层自己的
+  buffer 在 binding 1），所以 descriptor 的配额每层 +1。
+
+**实测**（RTX 3060 Ti，dots.scribe-mini 的 BF16，`--compute vulkan`）：
+
+| `--max-tokens` | 第二半之前 | 第二半之后 |
+| --- | --- | --- |
+| 35 000 | ✓ | ✓ |
+| **35 500** | ✗（arena 超了） | **✓** |
+| 40 000 / 50 000 / 60 000 | ✗ | ✓ |
+| 70 000 / 81 245（模型的上下文上限） | ✗ | ✗（**Out of GPU memory**——显存的限制，不是 arena 的） |
+
+每一档的答案都与 CPU **逐字相同**（同一段录音）。
+
+**逐位相同的证据**：一个设备上的对拍（`external_kv_cache_matches_the_arena_attention`）：
+同一串 key/value 分别写进 arena 的缓存与外部的缓存，两条路的注意力输出、主机读回
+的 delta **逐位相同**（`to_bits()` 相等）。
+
+**剩下的上限**：不再是 arena 了，是**显存**（外加模型自己的上下文 81 920）。KV
+缓存本身还是那么多字节，只是分成了每层一个 buffer。
 
 **既有的一条**：`qwen3_vulkan_prefill_batches_match_bits_kv_and_submissions`
 在 batch = 128 时数出 2 次提交而不是 1 次（65 行 > `max_rows` 64 ⇒
@@ -7152,9 +7195,13 @@ BF16）在设备上的答案与主机**逐字相同**；dots.scribe 在设备上
 不是这次带出来的，记在这儿免得下次再查。
 
 **关联**：`src/vulkan/ops.rs`（`build_rows_with_attention`、`record_attention_rows`、
-`read_f16`）、`src/vulkan/dense.rs`（常驻解码器的 KV 写入与增量读回）、
+`read_f16`、`KvPlacement`）、`src/vulkan/ops/external_kv.rs`（`ExternalKvCache`：
+层自己的缓存 buffer）、`src/vulkan/dense.rs`（常驻解码器的 KV 写入与增量读回、
+什么时候把缓存挪出 arena）、
 `shaders/glsl/attention_scores.comp`（key 从打包的 F16 里取）、
 `shaders/glsl/kv_write.comp`（本来就有的 F16 写入）、
+`shaders/glsl/*_narrow.glsl` 与 `shaders/glsl/*_external.comp`（共用 body，
+`RMI_EXTERNAL_KV` 决定缓存从哪读）、
 `src/models/qwen3/trunk/session.rs`（容量与 KV 格式）、
 `src/models/dots_scribe/runtime.rs`（错误说明）、
 `docs/develop/DOTS_SCRIBE.md`（§4.2 与 §5.1）、TODO-142（dots.scribe 的解码约束）。

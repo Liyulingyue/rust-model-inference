@@ -352,17 +352,19 @@ fn truncate_at_stop(tokenizer: &BPETokenizer, token_ids: &[u32], text: &str) -> 
 /// The decode error, with the knob that moves it when the device is what
 /// refused.
 ///
-/// The device's resident decoder holds the whole KV cache in one arena, so
-/// the arena grows with the *capacity* -- the prompt plus the output
-/// budget.  A long budget can outgrow the card's
-/// `maxStorageBufferRange`, and the shared layer then says so in terms of
-/// bytes.  The one number that actually moves the failure is the token
-/// count, so the route says which one it is.
+/// The device's decoder keeps what it can in one arena, and the arena grows
+/// with the *capacity* -- the prompt plus the output budget.  The F16 KV
+/// cache now lives outside that arena (one buffer per layer, TODO-145), so
+/// what is left in it grows with the capacity is the attention's scores;
+/// the F32 KV cache is still in the arena.  Either way a long budget can
+/// outgrow the card's `maxStorageBufferRange`, and the shared layer then
+/// says so in terms of bytes.  The one number that actually moves the
+/// failure is the token count, so the route says which one it is.
 pub(crate) fn explain_decode_error(error: &str, required: usize) -> String {
     if error.contains("max_storage_buffer_range") {
         format!(
-            "dots.scribe decode: {error} -- the device's Vulkan arena holds this model's \
-             KV cache for {required} tokens (the prompt plus the output budget); \
+            "dots.scribe decode: {error} -- the device's Vulkan arena must hold room for \
+             {required} tokens (the prompt plus the output budget); \
              lower the output budget (--max-tokens)"
         )
     } else {
