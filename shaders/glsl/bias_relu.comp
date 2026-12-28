@@ -1,0 +1,25 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint activation_word;
+    uint bias_word;
+    uint status_word;
+    uint width;
+    uint relu;
+} pc;
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint column = group * 64u + gl_LocalInvocationID.x;
+    if (column >= pc.width) return;
+    uint index = pc.activation_word + gl_WorkGroupID.z * pc.width + column;
+    float value = uintBitsToFloat(arena.data[index]);
+    float activated = value + uintBitsToFloat(arena.data[pc.bias_word + column]);
+    if (pc.relu != 0u) activated = max(activated, 0.0);
+    if (isnan(value) || isinf(value) || isnan(activated) || isinf(activated)) {
+        atomicOr(arena.data[pc.status_word], 1u);
+    }
+    arena.data[index] = floatBitsToUint(activated);
+}

@@ -569,11 +569,6 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::a_stale_device_attention_is_not_used -- --ignored --test-threads=1
-      # The F32 KV path is the CLI's default KV format, so its device shaders
-      # need the same coverage the F16 ones have. The F32 probes compare
-      # against the CPU with a declared tolerance rather than demanding the
-      # same bits, so they hold on a software ICD; the F16 probes demand bit
-      # equality with the CPU's F16 dot, which is why they are not in here.
       - name: Gated attention, embedding and sampling on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -582,6 +577,31 @@ jobs:
             gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv \
             packed_embedding_rope_matches_lookup_and_long_position_recurrence \
             device_sampling_handles_tail_tokens_and_repetition
+      # Aion drives the persistent, ungated cache through CachedAttention::forward.
+      # Its F16 and F32 checks use an independent reference with KV storage rounding.
+      - name: Aion and KV cache regressions on Lavapipe
+        shell: bash
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          tests=(
+            models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps
+            models::qwen3::trunk::session::vulkan_tests::vulkan_f32_kv_preserves_cache_precision_across_prefill_and_decode
+            vulkan::ops::external_kv::external_kv_matches_in_arena_attention_at_last_slot_and_after_reset
+            vulkan::ops::tests::qwen3_chunk_attention_validates_all_spans_before_recording
+          )
+          cargo test --locked --features vulkan --lib -- --ignored --exact --test-threads=1 --show-output \
+            "${tests[@]}" | tee target/kv-cache.log
+          # libtest succeeds even when a renamed test no longer matches.
+          if ! grep -Fq "test result: ok. ${#tests[@]} passed;" target/kv-cache.log; then
+            echo "::error::Expected ${#tests[@]} KV cache tests to pass. Check the exact test names above."
+            exit 1
+          fi
+      # The F32 KV path is the CLI's default KV format, so its device shaders
+      # need the same coverage the F16 ones have. The F32 probes compare
+      # against the CPU with a declared tolerance rather than demanding the
+      # same bits, so they hold on a software ICD; the F16 probes demand bit
+      # equality with the CPU's F16 dot, which is why they are not in here.
       - name: Qwen3 F32 KV device contract on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

@@ -49,6 +49,9 @@ pub struct CliOptions {
     /// dots.scribe only: turns the upstream's anti-repetition guard off,
     /// so the greedy decode runs bare (`--no-text-guard`).
     pub no_text_guard: bool,
+    /// dots.scribe only: turns the upstream's JSON grammar off, so the
+    /// answer is not held to its schema (`--no-json-grammar`).
+    pub no_json_grammar: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -164,6 +167,9 @@ pub struct CliOptions {
     pub overwrite: bool,
     pub allow_memory_overcommit: bool,
     pub temperature: Option<f32>,
+    /// Records malformed or missing explicit `--temp` values for modes that
+    /// validate temperature flags.
+    pub invalid_temperature: bool,
     pub cfg_scale: Option<f32>,
     /// Sway sampling coefficient for the AuK flow-matching time grid.
     /// `None` (the default) uses the official `-1.0` warp.

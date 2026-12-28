@@ -111,6 +111,8 @@ BASELINE = [
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    "src/models/drama3/attention.rs::Attention",
+    "src/models/drama3/mod.rs::Options",
     # With no pending GPU work, ticket zero is the first turn to be served.
     "src/models/edgeinstant/device/mod.rs::Schedule",
     # A new microphone has no prior observation, onset or pending turn.
@@ -192,6 +194,15 @@ BASELINE = [
     "src/models/unlimited_svg/decoder.rs::Cache",
     "src/models/vela3/decoder.rs::DecisionUsage",
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
+    # VoxCPM2 starts each utterance without convolution history or KV.
+    "src/models/voxcpm2/codec.rs::DecodeStageState",
+    "src/models/voxcpm2/codec.rs::DecodeState",
+    "src/models/voxcpm2/codec.rs::EncodeStageState",
+    "src/models/voxcpm2/codec.rs::EncoderState",
+    "src/models/voxcpm2/codec/convolution.rs::ConvContext",
+    # Public OpenBMB defaults, with a fresh seed unless explicitly set.
+    "src/models/voxcpm2/mod.rs::Sampling",
+    "src/models/voxcpm2/network/transformer.rs::Kv",
     # Empty scratch vectors are a legal starting state; the first step resizes them.
     "src/models/voxlock/weights.rs::LstmScratch",
     "src/models/yue2/protocol.rs::SamplingConfig",
@@ -294,7 +305,7 @@ def audit() -> dict[str, dict]:
     """`<path>::<Type>` -> {"kind": ..., "options": [(field, type), ...]}."""
     found: dict[str, dict] = {}
     for path in source_files():
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
         text = read(path)
         names: list[tuple[str, str]] = []
         for match in DERIVE_RE.finditer(text):

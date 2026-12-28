@@ -21,6 +21,8 @@ pub struct FunAsrConfig {
     pub frontend_n_mels: usize,
     pub frontend_lfr_m: usize,
     pub frontend_lfr_n: usize,
+    pub layer_norm_eps: f32,
+    pub use_low_frame_rate: bool,
 }
 
 impl Default for FunAsrConfig {
@@ -43,6 +45,8 @@ impl Default for FunAsrConfig {
             frontend_n_mels: 80,
             frontend_lfr_m: 7,
             frontend_lfr_n: 6,
+            layer_norm_eps: 1e-5,
+            use_low_frame_rate: true,
         }
     }
 }
@@ -85,6 +89,15 @@ impl FunAsrConfig {
             frontend_n_mels: read("funasr.frontend.n_mels", cfg.frontend_n_mels),
             frontend_lfr_m: read("funasr.frontend.lfr_m", cfg.frontend_lfr_m),
             frontend_lfr_n: read("funasr.frontend.lfr_n", cfg.frontend_lfr_n),
+            layer_norm_eps: source
+                .metadata("funasr.layer_norm_eps")
+                .and_then(MetaValue::to_f64)
+                .map(|value| value as f32)
+                .unwrap_or(cfg.layer_norm_eps),
+            use_low_frame_rate: !matches!(
+                source.metadata("funasr.adp.use_low_frame_rate"),
+                Some(MetaValue::Bool(false))
+            ),
         })
     }
 }
