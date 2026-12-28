@@ -6720,6 +6720,8 @@ pub(crate) fn build_operator_pipelines(
                     | RMS_NORM_EXACT
                     | SOFTMAX_EXACT
                     | SOFTMAX_F32_EXACT
+                    | WAN_GELU_EXACT
+                    | WAN_FFN_ACT
             ) && !context.shader_float64
             {
                 // Optional FP64 kernels must not prevent ordinary projections from loading.
@@ -12807,6 +12809,16 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    fn require_wan_gelu(&self) -> Result<(), VulkanError> {
+        // Both modules include the double-precision division in tanh_exact.glsl.
+        if !self.context.shader_float64 {
+            return Err(VulkanError::UnsupportedShape(
+                "Wan GELU requires shaderFloat64".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The Wan's GELU, in place, over `count` values.
     ///
     /// The kernel is the host's GELU with the platform's tangent, so the
@@ -12817,6 +12829,7 @@ impl<'a> Qwen3Ops<'a> {
         region: ArenaRegion,
         count: usize,
     ) -> Result<(), VulkanError> {
+        self.require_wan_gelu()?;
         let push = [
             self.f32_word(region, count, "GELU input")?,
             self.f32_word(region, count, "GELU output")?,
@@ -12858,6 +12871,7 @@ impl<'a> Qwen3Ops<'a> {
         add_bias: bool,
         gelu: bool,
     ) -> Result<(), VulkanError> {
+        self.require_wan_gelu()?;
         let count = rows.checked_mul(width).ok_or(VulkanError::OutOfMemory)?;
         let push = [
             self.f32_word(activation, count, "feed-forward activation")?,

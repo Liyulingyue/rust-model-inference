@@ -449,7 +449,11 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         }
         #[cfg(feature = "vulkan")]
         {
-            if self.runtime.is_none()
+            // Without FP64 the caller can still run both projections on the GPU
+            // and apply the exact GELU between them on the host.
+            if self
+                .vulkan_context()
+                .is_none_or(|context| !context.supports_shader_float64())
                 || crate::core::thread_pool::gpu_matmul_disabled()
                 || !use_vulkan_for_outputs(self.policy, output.len())
             {
@@ -1888,6 +1892,43 @@ mod tests {
             .run(executor.id(0).unwrap(), &[131_072.0, 4.0], 1, &mut output)
             .unwrap();
         assert!((output[0] - 65_535.0).abs() <= 1e-3, "{output:?}");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn weight_only_projections_remain_available_without_fused_gelu() {
+        let bytes = crate::ops::f32_to_f16(0.25).to_le_bytes().repeat(16);
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: 4,
+            n_out: 4,
+        }));
+        let mut gpu = LinearExecutor::new(
+            ComputePolicy::Vulkan,
+            vec![LinearBinding::weight_only(&weight)],
+            1,
+            pool(),
+        )
+        .unwrap();
+        let id = gpu.id(0).unwrap();
+        let mut output = [f32::NAN; 4];
+        let fused = gpu
+            .feed_forward(id, id, None, None, &[1.0; 4], 1, &mut output)
+            .unwrap();
+        assert_eq!(
+            fused,
+            gpu.vulkan_context().unwrap().supports_shader_float64()
+        );
+        if fused {
+            let expected = crate::ops::gelu(1.0);
+            assert!(output.iter().all(|v| (v - expected).abs() < 1e-5));
+        } else {
+            assert!(output.iter().all(|v| v.is_nan()));
+        }
+        let backend = gpu.run(id, &[1.0; 4], 1, &mut output).unwrap();
+        assert_eq!(backend, UsedBackend::Vulkan);
+        assert!(output.iter().all(|v| (v - 1.0).abs() < 1e-6));
     }
 
     #[test]

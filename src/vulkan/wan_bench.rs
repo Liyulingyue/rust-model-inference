@@ -19,6 +19,8 @@ use crate::ops::nn::AttentionSpec;
 use crate::vulkan::ops::GpuWeightFormat;
 use crate::vulkan::ops::{AttentionRuntime, BatchedLinearRuntime, GpuMatmulMode, GpuMatmulSpec};
 use crate::vulkan::VulkanContext;
+#[cfg(target_arch = "aarch64")]
+use crate::vulkan::VulkanError;
 
 /// The Wan's self attention on the default canvas.
 const TOKENS: usize = 32_760;
@@ -179,6 +181,10 @@ fn wan_projection_row_chunks() {
 fn wan_gelu_exact_speed() {
     use crate::vulkan::ops::{ArenaRegion, Qwen3Ops, TokenCommands};
     let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
+    if !context.supports_shader_float64() {
+        eprintln!("Wan GELU timing requires shaderFloat64");
+        return;
+    }
     let count = 1 << 26;
     let ops = Qwen3Ops::new_device_local_with_size(context, count * 4 + (1 << 20), 1).unwrap();
     let region = ArenaRegion {
@@ -250,8 +256,14 @@ fn wan_ffn_act_matches_the_host_bit_for_bit() {
     ops.write_f32(activation, &values).unwrap();
     ops.write_f32(bias_region, &bias).unwrap();
     let commands = TokenCommands::begin(context).unwrap();
-    ops.record_ffn_act(&commands, activation, bias_region, width, rows, true, true)
-        .unwrap();
+    let result = ops.record_ffn_act(&commands, activation, bias_region, width, rows, true, true);
+    if !context.supports_shader_float64() {
+        assert!(
+            matches!(result, Err(VulkanError::UnsupportedShape(s)) if s.contains("shaderFloat64"))
+        );
+        return;
+    }
+    result.unwrap();
     commands.submit_and_wait().unwrap();
     let got = ops.read_f32(activation, rows * width).unwrap();
     // The host's own path: the bias, then the GELU.
@@ -336,7 +348,14 @@ fn wan_gelu_exact_matches_the_host_bit_for_bit() {
     };
     ops.write_f32(region, &values).unwrap();
     let commands = TokenCommands::begin(context).unwrap();
-    ops.record_gelu_exact(&commands, region, count).unwrap();
+    let result = ops.record_gelu_exact(&commands, region, count);
+    if !context.supports_shader_float64() {
+        assert!(
+            matches!(result, Err(VulkanError::UnsupportedShape(s)) if s.contains("shaderFloat64"))
+        );
+        return;
+    }
+    result.unwrap();
     commands.submit_and_wait().unwrap();
     let got = ops.read_f32(region, count).unwrap();
     let mut expected = values.clone();
