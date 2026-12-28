@@ -358,12 +358,8 @@ struct TextBackend {
     /// `--jinja` / `--chat-template-file` for chat and template-aware JEV scorers.
     /// `Options` is `Send + Sync` (bool + PathBuf), so it can live here.
     chat_template: std::sync::Arc<crate::prompt::jinja::Options>,
-    /// The template `chat_template` resolves to, compiled once at load time.
-    ///
-    /// Resolving per request re-read the GGUF metadata and recompiled the
-    /// Jinja source on every `/v1/chat/completions` call. `None` means Jinja
-    /// is off or the model ships no template, which is also `None` in
-    /// `chat_template`, so this cannot disagree with it.
+    /// Chat template compiled once at load time. Dory chat always loads one,
+    /// while its JEV scorers only use Jinja when requested explicitly.
     compiled_chat_template: std::sync::Arc<Option<crate::prompt::jinja::JinjaChatTemplate>>,
     prefill_batch_size: usize,
     context_length: usize,
@@ -2767,14 +2763,12 @@ fn build_text_from_source(
             )
         }
     };
-    // Built once: the `Options` and the compiled template below must always
-    // agree, and constructing both from separate literals is how a new flag
-    // would end up on one and not the other.
+    // Resolve chat from the same options passed to the JEV scorers. Apply
+    // Dory's implicit template only to chat, preserving JEV's scoring prefix.
     //
     // Resolving here is why a broken `--chat-template-file` fails startup
-    // instead of every request. That is deliberate: it only happens when the
-    // user explicitly asked for a template, and a config error should surface
-    // at startup rather than on the first request.
+    // instead of every request. Architectures that require the model's
+    // template also report missing or invalid metadata here.
     // `hy_v3` (Hy-MT3-30B-A3B) always renders its own template: the GGUF ships
     // an 11 KB one whose first token is `<｜hy_begin▁of▁sentence｜>`, and the
     // hand-written Hy-MT renderer emits a control token at position 0 with no
@@ -2791,6 +2785,11 @@ fn build_text_from_source(
     });
     let compiled_chat_template = std::sync::Arc::new(if arch == "aion_instruct" {
         Some(crate::models::aion::prompt::load_template(
+            source.as_ref(),
+            &chat_template,
+        )?)
+    } else if arch == "dory" {
+        Some(crate::models::dory::prompt::load_template(
             source.as_ref(),
             &chat_template,
         )?)
@@ -3663,28 +3662,16 @@ pub fn run_server() {
             }
         }
     }
-    if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
-        && matches!(
-            state.model.as_ref(),
-            Backend::Text(_)
-                | Backend::EdgeInstant(_)
-                | Backend::WeVisOne(_)
-                | Backend::AudioChat(_)
-                | Backend::Clm(_)
-                | Backend::Gliner2(_)
-        )
-    {
-        // The JEV routes score with the same text forward pass, so they
-        // take the same device path as the chat routes: the projections
-        // move to the device, the rest stays on the host. The model's own
-        // contract gate decides whether its numbers still agree with the
-        // CPU, so there is nothing to refuse here -- but the caller asked
-        // for a device and gets a partial one, so say so once.
-        eprintln!(
-            "compute requested=Vulkan backend=partial mode=jev \
-             note=no complete device path for this mode; any \
-             offloadable parts run on the device"
-        );
+    if matches!(
+        state.model.as_ref(),
+        Backend::Text(_)
+            | Backend::EdgeInstant(_)
+            | Backend::WeVisOne(_)
+            | Backend::AudioChat(_)
+            | Backend::Clm(_)
+            | Backend::Gliner2(_)
+    ) {
+        options.report_jev_device_path(state.model.text_backend().map(|text| text.arch.as_str()));
     }
     let app = router.layer(CorsLayer::permissive()).with_state(state);
 
