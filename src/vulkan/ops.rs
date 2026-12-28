@@ -5803,6 +5803,7 @@ pub(crate) struct Qwen3Ops<'a> {
     tiled_q4_k_enabled: bool,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
+    apple_q8_prefill: Option<usize>,
     paired_k: bool,
     native_activations: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
@@ -6210,6 +6211,7 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_score_reduction: 0,
             paired_k: false,
             native_activations: false,
+            apple_q8_prefill: None,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -6303,12 +6305,27 @@ impl<'a> Qwen3Ops<'a> {
         self.stream_scan.is_some()
     }
 
+    /// Opt into the 32x32 Q8 projection without changing the recurrent scan.
+    /// Each lane computes four rows by four columns. The fused accumulation
+    /// follows the NEON block order and avoids the wide kernel's 32 accumulators.
+    pub(crate) fn enable_apple_q8_prefill(&mut self) -> Result<(), VulkanError> {
+        if self.q8_tiled
+            && cfg!(target_os = "macos")
+            && q8_dot_mode() == 1
+            && self.context.device_name().starts_with("Apple M")
+        {
+            self.apple_q8_prefill =
+                Some(self.shared_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn enable_stream_scan(&mut self) -> Result<(), VulkanError> {
         if self.stream_scan.is_none() {
             self.stream_scan = Some([
                 self.add_shader(include_bytes!("../../shaders/bin/stream_scan.spv"))?,
                 self.add_shader(include_bytes!("../../shaders/bin/stream_gate.spv"))?,
-                self.add_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?,
+                self.shared_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?,
                 self.add_shader(include_bytes!("../../shaders/bin/stream_bf16.spv"))?,
                 self.add_shader(include_bytes!("../../shaders/bin/stream_bf16_vector.spv"))?,
             ]);
@@ -8686,10 +8703,16 @@ impl<'a> Qwen3Ops<'a> {
         // so neither one tests `reduction_mode` inside the token loop.
         // The transposed layout has its own twin of every tiled kernel:
         // the arithmetic is the same, only the weight bytes sit elsewhere.
-        if let Some([_, _, kernel, _, _]) = self.stream_scan.filter(|_| {
+        let projection = self
+            .apple_q8_prefill
+            .or_else(|| self.stream_scan.map(|[_, _, q8, _, _]| q8));
+        if let Some(kernel) = projection.filter(|_| {
             format == GpuWeightFormat::Q8_0
                 && bindings.weight_layout == GpuWeightLayout::Native
                 && token_rows >= 8
+                // stream_q8 indexes columns with X alone. The ordinary kernel
+                // can split a wide projection across X and Y.
+                && columns.div_ceil(32) <= self.context.limits.max_compute_work_group_count[0] as usize
         }) {
             return self.record_custom(
                 commands,
@@ -18712,7 +18735,12 @@ mod tests {
         }
         let mut runtime = BatchedLinearRuntime::new(context, ROWS, WIDTH, OUTPUTS, 2).unwrap();
         // Include decode, small prefill and a partial second 32-token tile.
-        for rows in [1, 3, ROWS] {
+        for rows in [1, 3, ROWS, 7, 8, 32, ROWS] {
+            if rows == 7 {
+                // Re-run the partial tile after opting into just the projection.
+                runtime.ops.enable_apple_q8_prefill().unwrap();
+                assert!(!runtime.ops.streaming_enabled());
+            }
             let mut actual = vec![f32::NAN; rows * OUTPUTS];
             let before = context.submission_count();
             runtime
