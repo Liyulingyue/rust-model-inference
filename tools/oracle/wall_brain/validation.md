@@ -169,7 +169,7 @@ Q4_K_M 旧版 CPU 生成 39 步，Auto 和 Vulkan 生成 48 步，修复后都�
 
 首次清理临时 GGUF 后，保留原始权重和 Q8_0 + F16 时剩余约 13.53 GB。暂时移除已核验的 Q8_0 语言文件后约有 23.06 GB，按格式轮换导出和测试。BF16 语言与视觉文件的哈希与首次转换一致。F32 和 F32 投影合计需要 37.65 GB，超出轮换后的可用空间，故这 21 项为 `not run`。轮换结束后从原始模型重建 Q8_0。文件大小为 9,527,502,304 字节，SHA-256 和张量布局摘要与轮换前相同。
 
-本轮外盘两次临时断开。系统报告映射文件读页失败及所在卷被卸载。恢复后重新核对源模型和所有在盘 GGUF 的 SHA-256，均与原记录一致。图片顺序、全 Q8_0 和 Q5_K 分段的 CPU 请求均从头重跑，未计入中断前的 23 条完整响应。
+本轮数值验证期间外盘两次临时断开。系统报告映射文件读页失败及所在卷被卸载。恢复后重新核对源模型和所有在盘 GGUF 的 SHA-256，均与原记录一致。图片顺序、全 Q8_0 和 Q5_K 分段的 CPU 请求均从头重跑，未计入中断前的 23 条完整响应。
 
 ### F32 权重转换
 
@@ -197,14 +197,16 @@ Q4_K_M 旧版 CPU 生成 39 步，Auto 和 Vulkan 生成 48 步，修复后都�
 
 ## 测试与基线
 
-将上游 `61d7b760` 合入 PR 时，`src/app/cli/tests.rs` 的两边都在末尾添加测试。保留上游 JSON grammar 开关和本分支的多图顺序、重复视频检测。用独立的源码快照和构建目录对比上游和修复后的 `d9af6e44`。构建使用 `CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0`。
+将上游 `61d7b760` 合入 PR 时，`src/app/cli/tests.rs` 的两边都在末尾添加测试。保留上游 JSON grammar 开关和本分支的多图顺序、重复视频检测。随后将 `70fbe6ce` 合入分支得到 `dfe9e7e3`，保留上游的 Dory 提示词、JEV 提示判断和 K 量化探测。用独立源码快照和构建目录对比 `70fbe6ce` 和 `dfe9e7e3`。构建使用 `CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0`。
+
+本轮真权重矩阵和长回答对齐使用 `d9af6e44`。合入 `70fbe6ce` 后，Wall-Brain 与 Qwen3.5 主干、量化算子、着色器、Vulkan 的 Qwen3.5 会话和 Python 参考代码未变。对比合并前后的源代码与测试补丁，确认两边的改动都保留。外盘在数值验收结束后的额外计时中离线，最后一次合入后未重跑整模。两个 `release-fast` 二进制都重新构建并执行了 `--help`。
 
 | 运行 `cargo test --offline --locked --lib` | 上游通过 | 修复后通过 | 两边相同的失败 | 两边相同的忽略 |
 |---|---:|---:|---:|---:|
-| 默认，6 个测试线程 | 2,589 | 2,608 | 3 | 217 |
-| `--features vulkan,parity-trace`，3 个测试线程 | 2,813 | 2,832 | 11 | 529 |
+| 默认，6 个测试线程 | 2,592 | 2,611 | 3 | 217 |
+| `--features vulkan,parity-trace`，3 个测试线程 | 2,817 | 2,836 | 11 | 530 |
 
-按测试名、重名次数和结果逐项比较，排除两条子进程重复输出。两组原有的 2,809 项和 3,353 项结果均保持不变，各新增 19 项通过。默认配置的失败如下。
+按测试名、重名次数和结果逐项比较，排除两条子进程重复输出。两组原有的 2,812 项和 3,358 项结果均保持不变，各新增 19 项通过。默认配置的失败如下。
 
 * `models::qwen3::asr::mel_encoder::tests::full_attention_reduces_values_like_ggml_f32_dot`
 * `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise`
@@ -230,6 +232,6 @@ Q4_K_M 旧版 CPU 生成 39 步，Auto 和 Vulkan 生成 48 步，修复后都�
 * `q4_0_dot_scales_in_llama_scalar_order`
 
 * CPU 和 Vulkan 两种配置的 `cargo check --locked --all-targets`、`parity-trace` 下的 `inference_parity` 编译检查、14 项二进制单元测试和 2 项文档测试均通过。两边 `system_one_cli` 的 7 项集成测试均通过。9 个二进制目标的名称与路径没有变化。
-* 定向运行 38 项模型、投影和解码测试，另有 11 项默认忽略，单独执行这 8 项 Vulkan 设备测试和 3 项 CPU 性能探测均通过。另有 3 项 GLiNER 行解码测试通过。三矩阵分组覆盖 33 行输入及 65、13、129 列输出，逐项对照解码权重与 F32 输入的点积，覆盖每组中不足一块的尾行。检查了全部 436 个着色器产物及摘要。
+* 定向运行 40 项模型、投影、解码和诊断测试，另有 11 项默认忽略。合入后单独运行 8 项相关 Vulkan 测试和上游新增的 K 量化解码探测，9 项均通过。上游探测包括 Q2_K 至 Q6_K 各 11 种解码形状。合入前另测过 3 项 CPU 性能探测。另有 3 项 GLiNER 行解码测试通过。三矩阵分组覆盖 33 行输入及 65、13、129 列输出，逐项对照解码权重与 F32 输入的点积，覆盖每组中不足一块的尾行。检查了全部 436 个着色器产物及摘要。
 * `cargo fmt --check`、两个仓库审计和 Wall-Brain 的 Ruff 检查通过。运行 `python -m pytest -q --import-mode=importlib tools/{converter,oracle}/{wall_brain,thx02}`，69 项及 805 个子测试通过。
 * 独立环境用 Python 3.12、NumPy 2.3.4、ONNX 1.23.2、Transformers 5.2.0 和 torch 2.9.1 执行 `scripts/ci-python-suite.sh`。pytest 561 项通过、56 项跳过、1,046 个子测试通过，另有 3 条告警。unittest 共 29 组 139 项，包含 3 项跳过。真实模型参考使用 Transformers 5.6.2。
