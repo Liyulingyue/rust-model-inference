@@ -233,16 +233,6 @@ fn multiply(a: usize, b: usize) -> Result<usize, VulkanError> {
     a.checked_mul(b).ok_or(VulkanError::OutOfMemory)
 }
 
-/// Divide, refusing a zero divisor and a remainder.
-fn divide(a: usize, b: usize) -> Result<usize, VulkanError> {
-    if b == 0 || !a.is_multiple_of(b) {
-        return Err(VulkanError::UnsupportedShape(
-            "MiniCPM5 expert storage does not split into experts".into(),
-        ));
-    }
-    Ok(a / b)
-}
-
 impl Layout {
     fn new(
         cfg: &Config,
@@ -549,19 +539,10 @@ impl DeviceSession {
                     *size = (*size).max(matrix.bytes.len());
                 }
             }
-            // The window holds one slot per **selected** expert, and the
-            // router writes one expert id per token per selected expert ⇒ it
-            // cannot select more distinct experts than that. The space is
-            // therefore paid per slot, not per expert in the layer.
-            let expert_bytes = [
-                divide(capacities[0], cfg.experts)?,
-                divide(capacities[1], cfg.experts)?,
-                divide(capacities[2], cfg.experts)?,
-            ];
             Some(ExpertWindow::new(
                 context,
                 &mut layout.size,
-                expert_bytes,
+                capacities,
                 cfg.experts,
                 multiply(max_rows, cfg.selected)?,
             )?)

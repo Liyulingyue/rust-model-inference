@@ -1,50 +1,21 @@
-//! A bounded working set for integrated GPUs.
-//!
-//! The window holds the **selected** experts only, packed into compact
-//! slots: the router's expert ids are mapped to slots `0..used` and the
-//! selection region is rewritten with the slots, so the expert kernels keep
-//! addressing the window the way they address the full storage
-//! (`chosen * rows`) — the sparse `expert id × stride` offsets are gone.
-//!
-//! The space the window takes is therefore **one slot per selected expert**,
-//! not one slot per expert in the layer: a decode step selects a handful of
-//! experts, so the window is a handful of slots wide instead of the whole
-//! layer's expert storage.
+//! A bounded working set for integrated GPUs. Keep the router's original IDs
+//! as sparse offsets so all existing expert kernels, including the grouped
+//! kernels, can consume a layer without remapping token ranks.
 
 use super::{region, ArenaRegion, Qwen3Ops, TokenCommands, VulkanContext, VulkanError};
 use crate::vulkan::file_weights::WeightRange;
-use std::ops::Range;
-
-/// The slot of an expert that the router did not select.
-const NO_SLOT: u32 = u32::MAX;
 
 pub(crate) struct ExpertWindow {
     matrices: [ArenaRegion; 3],
-    /// The bytes one slot holds, per matrix. A slot is one expert.
-    slot_bytes: [usize; 3],
     ids: Vec<f32>,
-    /// Expert id -> slot, `NO_SLOT` when the expert is not selected.
-    slots: Vec<u32>,
-    /// The selected expert ids, ascending. One entry per slot.
-    selected: Vec<usize>,
-    /// How many slots the window can hold.
-    capacity: usize,
-    /// How many experts the layer has.
-    experts: usize,
+    selected: Vec<bool>,
 }
 
 impl ExpertWindow {
-    /// Reserve the window's slots in the arena.
-    ///
-    /// `expert_bytes` is the size of **one** expert, per matrix; the window
-    /// holds `min(experts, assignments)` of them, because the router can
-    /// select at most `assignments` distinct experts per layer (`assignments`
-    /// is the number of expert ids the router writes: one per token per
-    /// selected expert).
     pub(crate) fn new(
         context: &VulkanContext,
         cursor: &mut usize,
-        expert_bytes: [usize; 3],
+        capacities: [usize; 3],
         experts: usize,
         assignments: usize,
     ) -> Result<Self, VulkanError> {
@@ -59,22 +30,11 @@ impl ExpertWindow {
                 size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3,
             )
         };
-        let capacity = experts.min(assignments);
-        let [gate, up, down] = expert_bytes;
-        let slot_bytes = [gate, up, down];
-        let matrices = [
-            reserve(capacity.checked_mul(gate).ok_or(VulkanError::OutOfMemory)?)?,
-            reserve(capacity.checked_mul(up).ok_or(VulkanError::OutOfMemory)?)?,
-            reserve(capacity.checked_mul(down).ok_or(VulkanError::OutOfMemory)?)?,
-        ];
+        let [gate, up, down] = capacities;
         Ok(Self {
-            matrices,
-            slot_bytes,
+            matrices: [reserve(gate)?, reserve(up)?, reserve(down)?],
             ids: vec![0.0; assignments],
-            slots: vec![NO_SLOT; experts],
-            selected: Vec::new(),
-            capacity,
-            experts,
+            selected: vec![false; experts],
         })
     }
 
@@ -103,10 +63,8 @@ impl ExpertWindow {
     ///
     /// `storage` holds the layer's experts back to back, expert 0 first, and
     /// every expert the same number of bytes. Expert `i` lands at
-    /// `i * stride` in the layer's storage; this window copies the selected
-    /// ones into the slots `0..used`, and rewrites the selection region with
-    /// the slots — so the expert shaders, which compute `chosen * rows` from
-    /// the selection, read the window and not the layer's storage.
+    /// `i * stride` in the window, which is the address the expert shaders
+    /// compute from the same id (`chosen * rows`).
     pub(crate) fn stage(
         &mut self,
         mut commands: &mut TokenCommands<'_>,
@@ -122,171 +80,64 @@ impl ExpertWindow {
         commands.host_reads_arena();
         commands.submit_and_reopen()?;
         commands.read_f32_region(ops, ids, selected)?;
-        assign_slots(selected, &mut self.slots, &mut self.selected)?;
-
-        // The selection the device reads is the slot, not the expert id: the
-        // window only holds the selected experts, packed.
-        let patched: Vec<f32> = selected
-            .iter()
-            .map(|id| {
-                let expert = id.to_bits() as usize;
-                f32::from_bits(self.slots[expert])
-            })
-            .collect();
-        ops.write_mapped_bytes(ids.shifted(0), bytemuck::cast_slice(&patched))?;
-
-        for (index, (matrix, bytes)) in self.matrices.into_iter().zip(storage).enumerate() {
-            if bytes.is_empty() || !bytes.len().is_multiple_of(self.experts) {
+        mark_selected(&mut self.selected, selected)?;
+        for (matrix, bytes) in self.matrices.into_iter().zip(storage) {
+            if bytes.is_empty()
+                || bytes.len() > matrix.size
+                || !bytes.len().is_multiple_of(self.selected.len())
+            {
                 return Err(VulkanError::UnsupportedShape(
                     "invalid expert window matrix".into(),
                 ));
             }
-            let stride = bytes.len() / self.experts;
-            if stride > self.slot_bytes[index] {
-                return Err(VulkanError::UnsupportedShape(
-                    "expert window slot is too small for the layer's expert".into(),
-                ));
-            }
-            for (slot, range) in copy_plan(self.experts, bytes.len(), &self.selected)? {
-                ops.write_mapped_bytes(matrix.shifted(slot * stride), &bytes[range])?;
+            let stride = bytes.len() / self.selected.len();
+            let mut i = 0;
+            while i < self.selected.len() {
+                if !self.selected[i] {
+                    i += 1;
+                    continue;
+                }
+                // Copy contiguous runs together and never copy a shared expert twice.
+                let first = i * stride;
+                while i < self.selected.len() && self.selected[i] {
+                    i += 1;
+                }
+                ops.write_mapped_bytes(matrix.shifted(first), &bytes[first..i * stride])?;
             }
         }
         Ok(())
     }
 }
 
-/// Map the router's expert ids to compact slots.
+/// Mark the experts the router picked.
 ///
-/// The slots are handed out in **ascending expert id**, so the mapping does
-/// not depend on the order the router happened to pick the experts in. The
-/// ids are the router's **bit patterns**: `f32::from_bits(id)`, which is
-/// what the routers write with `floatBitsToUint(id)` and what the host reads
-/// back from the arena. A plain `f32` value would decode to a huge index
-/// and be refused.
-///
-/// `slots` is the id -> slot map (one entry per expert in the layer) and
-/// `selected` receives the selected ids, ascending.
-fn assign_slots(
-    ids: &[f32],
-    slots: &mut [u32],
-    selected: &mut Vec<usize>,
-) -> Result<(), VulkanError> {
+/// `ids` holds one expert id per assignment, each as a **bit pattern**:
+/// `f32::from_bits(id)`, which is what the routers write with
+/// `floatBitsToUint(id)` and what the host reads back from the arena. A
+/// plain `f32` value would decode to a huge index and be refused.
+fn mark_selected(mask: &mut [bool], ids: &[f32]) -> Result<(), VulkanError> {
     if ids.is_empty() {
         return Err(VulkanError::UnsupportedShape(
             "empty expert selection".into(),
         ));
     }
-    slots.fill(NO_SLOT);
-    selected.clear();
+    mask.fill(false);
     for id in ids {
-        let expert = id.to_bits() as usize;
-        if expert >= slots.len() {
-            return Err(VulkanError::InitFailed(
-                "out-of-range ID in device expert selection".into(),
-            ));
-        }
-        if slots[expert] == NO_SLOT {
-            // Mark the expert as seen; the real slot is assigned below.
-            slots[expert] = 0;
-            selected.push(expert);
-        }
-    }
-    selected.sort_unstable();
-    for (slot, expert) in selected.iter().enumerate() {
-        slots[*expert] = slot as u32;
+        let entry = mask.get_mut(id.to_bits() as usize).ok_or_else(|| {
+            VulkanError::InitFailed("out-of-range ID in device expert selection".into())
+        })?;
+        *entry = true;
     }
     Ok(())
 }
 
-/// Where each selected expert goes: the slot it lands in and the range of
-/// the layer's storage it comes from.
-///
-/// `storage_len` is the size of the layer's storage for one matrix (all the
-/// experts back to back) and `experts` how many of them there are.
-fn copy_plan(
-    experts: usize,
-    storage_len: usize,
-    selected: &[usize],
-) -> Result<Vec<(usize, Range<usize>)>, VulkanError> {
-    if experts == 0 || !storage_len.is_multiple_of(experts) {
-        return Err(VulkanError::UnsupportedShape(
-            "invalid expert window matrix".into(),
-        ));
-    }
-    let stride = storage_len / experts;
-    Ok(selected
-        .iter()
-        .enumerate()
-        .map(|(slot, expert)| {
-            let from = expert * stride;
-            (slot, from..from + stride)
-        })
-        .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{assign_slots, copy_plan, ExpertWindow, NO_SLOT};
-
-    /// The slots are handed out in ascending expert id, and every id of the
-    /// selection maps to the slot its expert was copied to.
-    #[test]
-    fn slots_are_ascending_and_the_duplicates_share_one() {
-        let mut slots = [NO_SLOT; 5];
-        let mut selected = Vec::new();
-        assign_slots(
-            &[4, 0, 1, 4, 1].map(f32::from_bits),
-            &mut slots,
-            &mut selected,
-        )
-        .unwrap();
-        assert_eq!(selected, [0, 1, 4]);
-        assert_eq!(slots, [0, 1, NO_SLOT, NO_SLOT, 2]);
-    }
-
-    /// A new layer's selection replaces the previous one: the experts that
-    /// were not picked this time lose their slot.
-    #[test]
-    fn a_new_selection_forgets_the_previous_layer() {
-        let mut slots = [NO_SLOT; 5];
-        let mut selected = Vec::new();
-        assign_slots(
-            &[4, 0, 1, 4, 1].map(f32::from_bits),
-            &mut slots,
-            &mut selected,
-        )
-        .unwrap();
-        assign_slots(&[2, 3].map(f32::from_bits), &mut slots, &mut selected).unwrap();
-        assert_eq!(selected, [2, 3]);
-        assert_eq!(slots, [NO_SLOT, NO_SLOT, 0, 1, NO_SLOT]);
-    }
-
-    /// An id outside the layer is refused, and so is an empty selection.
-    #[test]
-    fn out_of_range_ids_are_refused() {
-        let mut slots = [NO_SLOT; 5];
-        let mut selected = Vec::new();
-        assert!(assign_slots(&[f32::from_bits(5)], &mut slots, &mut selected).is_err());
-        assert!(assign_slots(&[], &mut slots, &mut selected).is_err());
-    }
-
-    /// The copy plan puts the selected experts into the slots in order and
-    /// leaves the others out.
-    #[test]
-    fn the_copy_plan_packs_the_selected_experts() {
-        let plan = copy_plan(4, 4 * 10, &[1, 3]).unwrap();
-        assert_eq!(plan, [(0, 10..20), (1, 30..40)]);
-        assert!(copy_plan(4, 10, &[0]).is_err());
-    }
-
-    /// The window is as wide as the number of experts the router can pick,
-    /// not as wide as the layer: the slots are what the space is paid for.
-    #[test]
-    fn the_window_is_sized_by_the_slots_not_by_the_experts() {
-        // The arena bookkeeping needs a Vulkan context, so the sizing rule
-        // is checked here instead: `min(experts, assignments)`.
-        assert_eq!(128usize.min(8), 8);
-        assert_eq!(128usize.min(4096), 128);
-        let _ = std::mem::size_of::<ExpertWindow>();
-    }
+#[test]
+fn expert_window_marks_unique_ids_and_forgets_previous_layer() {
+    let mut mask = [false; 5];
+    mark_selected(&mut mask, &[4, 0, 1, 4, 1].map(f32::from_bits)).unwrap();
+    assert_eq!(mask, [true, true, false, false, true]);
+    mark_selected(&mut mask, &[2, 3].map(f32::from_bits)).unwrap();
+    assert_eq!(mask, [false, false, true, true, false]);
+    assert!(mark_selected(&mut mask, &[f32::from_bits(5)]).is_err());
+    assert!(mark_selected(&mut mask, &[]).is_err());
 }
