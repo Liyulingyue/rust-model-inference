@@ -1269,19 +1269,24 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 - [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
       再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
-- [ ] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
-      #405 给这个共享算子加过一条校验（「有 gate 就必须有 partials，且头宽 128、
-      成对」），#359 在 `cbd75d49` 里**把它去掉了**，理由是普通
-      `CACHED_ATTENTION` kernel 自己就会乘 `sigmoid(gate)`
-      （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）⇒ 「有 gate、
-      没有 partials」是合法且正确的用法。
-      ⇒ 契约现在**只由测试守**（`gated_cached_attention_handles_causal_tails_...`
-      跑 `partials = None` 和 `Some` 两档），**函数签名与文档注释里一个字都没说**。
-      **要做什么**：把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释
-      ——「`gate` 与 `partials` 相互独立：`gate` 由普通 kernel 施加；
-      `partials` 只决定是否走成对头的分区 kernel（需要 `paired_heads()`）」；
-      并补一条断言「`gate = Some` 且 `partials = None` 时走普通 kernel 且 gate
-      被应用」。详见 TODO-128。
+- [x] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
+      **已修**（2026-12-28）：契约写进了代码与文档。
+      * `CachedAttentionRegions` 的两个字段各有自己的说明：`gate` 是逐
+        (row, head, dim) 的 sigmoid 门，**由跑着的那个 kernel 施加**，因此与
+        `partials` **相互独立**；`partials` 只是成对头分区 kernel 的暂存区，
+        它**决定跑哪个 kernel**，不是门的必要条件。
+      * 新增 `CachedAttentionShape::kernel(regions) -> AttentionKernel`（`Ordinary`
+        / `Paired`），dispatch 的分支改成问它 ⇒ 「有没有门」与「跑哪个 kernel」
+        分成两件看得见的事。
+      * 新增 `CachedAttentionShape::paired_heads()` 的文档：分区 kernel 要**成对**的
+        查询头（头宽 128、每个 KV 头的查询头数是偶数）。
+      * `record_cached_attention` 的文档注释把两者的关系写清楚，并点明
+        「有 gate、没有 partials」走普通 kernel 且门照样被施加
+        （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）。
+      * **钉住**：新增 `the_gate_and_the_partials_are_independent`（不需要设备）——四种
+        组合各自的 kernel 都断言了；设备那条测试
+        （`gated_cached_attention_handles_causal_tails_...`）里也加了「有 gate、
+        没有 partials ⇒ 走普通 kernel」的断言。详见 TODO-128。
 -
 - [ ] **IQ1_M 和 IQ1_S 的贪心序列与参考不同** —— 这两个是**最低两档 i-quant**
       （1 bit），量化误差大到足以翻掉 token，不是「近似并列」。
@@ -6423,7 +6428,10 @@ falcon_h1、nemotron_h、lfm2moe/lfm3 等）。llama 一族的默认 `top_k = 40
 
 ### TODO-128: `record_cached_attention` 的 gate / partials 契约只存在于测试里
 
-**现状**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs` 时查证）：
+**状态**：✅ 已修（2026-12-28）：契约写进了**代码**（不是只写在文档里）。
+
+**当初的现象**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs`
+时查证）：
 
 `Qwen3Ops::record_cached_attention` 是**共享算子**（main 上唯一的生产消费者是 Aion，
 `src/models/aion/model.rs` 的两处 `CachedAttention::new`；MiniCPM5 是第二个消费者）。
@@ -6442,9 +6450,9 @@ if regions.gate.is_some() && (!shape.paired_heads() || regions.partials.is_none(
 }
 ```
 
-**#359** 在 `cbd75d49`（"Register MiniCPM5-15B-A2.5B and run CPU and Vulkan text
-inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成「两者解耦」：
-参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some, partials ∈ {None, Some}`。
+**#359** 在 `cbd75d49` 里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成
+「两者解耦」：参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some,
+partials ∈ {None, Some}`。
 
 **为什么去掉是对的**：`shaders/glsl/cached_attention.comp` 的普通 kernel 自己就会
 施加门（`if (pc.gate_word != 0xffffffffu) { … value *= 1.0 / (1.0 + exp(-gate)); }`）
@@ -6456,14 +6464,29 @@ inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定
 「gate 与 partials 相互独立」；下一个调用者很可能照着 main 那条校验的印象，
 以为「有 gate 就必须给 partials」。
 
-**要做什么**：
-① 把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释 ——
-「`gate` 由普通 kernel 施加；`partials` 只决定是否走成对头的分区 kernel
-（需要 `paired_heads()`，即 dim == 128 且 head 数是 kv head 数的偶数倍）」；
-② 补一条断言：「`gate = Some` 且 `partials = None` 时，**走的是普通 kernel**
-且门被应用」（现在的单测只断言了数值一致，没有断言走的是哪条 kernel）。
+**修法**（`src/vulkan/ops/cached_attention.rs`）：
 
-**触发时机**：下一个给这个算子加调用者的时候（现在只有 Aion 和 MiniCPM5）。
+1. **字段各自写明自己的角色**（`CachedAttentionRegions`）：`gate` 是「由跑着的那个
+   kernel 施加的门，因此与 `partials` 相互独立」；`partials` 是「成对头分区 kernel
+   的暂存区，它决定跑哪个 kernel，不是门的必要条件」。
+2. **把「跑哪个 kernel」变成一个能问的问题**：`CachedAttentionShape::kernel(
+   &regions) -> AttentionKernel`（`Ordinary` / `Paired`）——
+   `Paired` 的条件是「有 gate **且**有 partials **且** `paired_heads()`」。
+   dispatch 里那个分支改成问它 ⇒ 「有没有门」与「跑哪个 kernel」分成两件看得见的
+   事，而不是挤在一个 `if` 的条件里。
+3. **`paired_heads()` 写清楚它要什么**：分区 kernel 处理**成对**的查询头 ⇒ 头宽 128
+   且每个 KV 头的查询头数是偶数。
+4. **`record_cached_attention` 的文档注释**把三者的关系写清楚，并点明「有 gate、
+   没有 partials」走普通 kernel 且门照样被施加。
+
+**钉住**：
+
+* 新增 `the_gate_and_the_partials_are_independent`（**不需要设备**）——四种组合各自
+  的 kernel 都断言了：有门无暂存 ⇒ `Ordinary`；有门有暂存且成对 ⇒ `Paired`；无门
+  ⇒ `Ordinary`；头宽 64（不能成对）⇒ `Ordinary`。
+* 设备那条测试（`gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv`，
+  CI 在 Lavapipe 上点名跑）里也加了「有 gate、没有 partials ⇒ 走普通 kernel」的断言，
+  原来的数值断言（与「手工加门」的参考值差 < 5e-6）继续证明**门被施加了**。
 
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 
