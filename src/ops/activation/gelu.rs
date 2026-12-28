@@ -71,7 +71,7 @@ const ERF_CHEBYSHEV: [f64; 23] = [
 /// of the inputs differ from glibc's by 1 to 4 ULP -- and the audio tower's
 /// Q8_0 activation quantization turns a one-ULP difference into a flipped
 /// int8 byte (one flip moves a row by 2e-4, and the next layer amplifies it;
-/// see TODO-146).  The polynomial's arithmetic is the same on the host and
+/// see COMPLETED_NOTES §1.15).  The polynomial's arithmetic is the same on the host and
 /// on the device (`bias_gelu_exact.comp` transcribes it: Clenshaw's
 /// recurrence in f64, no fused multiply-add), so the two sides agree bit
 /// for bit on every platform.

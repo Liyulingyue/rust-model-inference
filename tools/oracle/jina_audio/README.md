@@ -205,4 +205,4 @@ encoder 的逐块输出。
 自己的算术，逐位一致不是它的判据。
 
 细节与推导见 [`docs/develop/COMPLETED_NOTES.md`](../../docs/develop/COMPLETED_NOTES.md)
-§1.10 与 §2.6。
+§1.11 与 §2.6。

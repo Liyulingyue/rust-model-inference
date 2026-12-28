@@ -655,7 +655,7 @@ impl<'a> Weight<'a> {
             // does, so they belong to this arm. Leaving them out made
             // `check_scratch_holds_the_activation` skip them (`None` means
             // "this type has no prepared path"), and the scratch contract
-            // is a hand-written one -- see COMPLETED_NOTES §3.16.
+            // is a hand-written one -- see COMPLETED_NOTES §3.17.
             GGMLType::Q4_0
             | GGMLType::Q4_1
             | GGMLType::Q5_0
