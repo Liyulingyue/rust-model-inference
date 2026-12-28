@@ -101,7 +101,10 @@ pub(super) fn encode(
                 |linear, values| {
                     let mut output = [Vec::new()];
                     project(&mut executor, [linear], values, &mut output)?;
-                    Ok(output[0].clone())
+                    // The vector is moved out, not cloned: the projection
+                    // filled it and nobody else looks at it.
+                    let [output] = output;
+                    Ok(output)
                 },
             )?;
         }
