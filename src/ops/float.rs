@@ -539,6 +539,77 @@ pub fn has_neon() -> bool {
     !scalar_mode()
 }
 
+/// Whether every f32 in `values` is finite.
+///
+/// A value is finite when its magnitude is below infinity, and that is the
+/// test the hardware's comparison makes, so the answer is the one the
+/// scalar loop gives: a NaN fails the comparison and an infinity is not
+/// below itself.
+#[inline]
+pub fn all_finite(values: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        return unsafe { all_finite_avx2(values) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return unsafe { all_finite_neon(values) };
+    }
+    values.iter().all(|value| value.is_finite())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn all_finite_avx2(values: &[f32]) -> bool {
+    use std::arch::x86_64::*;
+
+    let infinity = _mm256_set1_ps(f32::INFINITY);
+    let sign = _mm256_set1_ps(-0.0);
+    let n8 = values.len() / 8 * 8;
+    let mut i = 0;
+    while i < n8 {
+        let x = _mm256_loadu_ps(values.as_ptr().add(i));
+        let magnitude = _mm256_andnot_ps(sign, x);
+        let finite = _mm256_cmp_ps(magnitude, infinity, _CMP_LT_OQ);
+        if _mm256_movemask_ps(finite) != 0xff {
+            return false;
+        }
+        i += 8;
+    }
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn all_finite_neon(values: &[f32]) -> bool {
+    use std::arch::aarch64::*;
+
+    let infinity = vdupq_n_f32(f32::INFINITY);
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        let x = vld1q_f32(values.as_ptr().add(i));
+        let magnitude = vabsq_f32(x);
+        let finite = vcltq_f32(magnitude, infinity);
+        if vmaxvq_u32(finite) != u32::MAX {
+            return false;
+        }
+        i += 4;
+    }
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Opt-in scalar dispatch for reproducible inference and bitwise Oracle comparisons.
 /// Set `RMI_SCALAR=1` before starting the process. This also works in ordinary
 /// builds; the `parity-trace` feature is only needed to capture checkpoints.

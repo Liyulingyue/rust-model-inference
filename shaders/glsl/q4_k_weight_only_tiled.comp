@@ -128,10 +128,16 @@ void main() {
         barrier();
         [[unroll]] for (uint k = 0u; k < 8u; ++k) {
             uint offset = k * COLS + column;
+            // The weights of this step of the reduction are the same for
+            // every token the lane holds, so they are read once and kept
+            // in registers instead of being read again for every token.
+            vec4 w0 = weights[offset];
+            vec4 w1 = weights[offset + 16u];
+            vec4 w2 = weights[offset + 32u];
+            vec4 w3 = weights[offset + 48u];
             [[unroll]] for (uint t = 0u; t < 4u; ++t) {
                 vec4 act = activations[(token + t) * 8u + k];
-                acc[t] += vec4(dot(weights[offset], act), dot(weights[offset + 16u], act),
-                               dot(weights[offset + 32u], act), dot(weights[offset + 48u], act));
+                acc[t] += vec4(dot(w0, act), dot(w1, act), dot(w2, act), dot(w3, act));
             }
         }
         barrier();
