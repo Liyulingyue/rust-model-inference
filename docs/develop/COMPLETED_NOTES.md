@@ -2412,6 +2412,13 @@ main」的合并结果，那时 main 还没有 paddleocr 的类型 ⇒ 检查看
 | `wan21::Options` | 832×480、81 帧、16 fps、seed 0、50 步 UniPC、CFG 5、shift 5、负提示词 `None` | 合法。几何和采样参数都在允许范围内。`None` 采用官方默认负提示词。 |
 | `wan21::vae::History` | `frames` 为空 | 合法。第一次因果卷积根据输入形状分配历史帧，并以零填充。 |
 
+#### Drama 3 TTS 的默认值（2026-12-25）
+
+| 类型 | 默认值 | 判定 |
+| --- | --- | --- |
+| `drama3::Options` | 手写 `Default`：`max_frames=256`、`temperature=0.7`、`top_k=30`、`top_p=0.7`、`seed=42` | **合法 recipe**。这些值通过 `Options::validate()`，CLI 和 HTTP 边界用它们补齐省略字段。若改成 derive 的全零值，`max_frames`、`top_k` 和 `top_p` 会被校验拒绝，`temperature=0` 还会把采样变成贪心；因此必须保留手写实现。 |
+| `drama3::attention::Attention` | derive `Default`：`keys=[]`、`values=[]` | **合法**。每次请求在第一帧前都还没有 KV 历史，首个位置先向空缓存追加；这不是未设置的另一条采样配方。 |
+
 **需要复核**：
 
 - ~~**需要在 CI 上复核这个漂移检查真的在跑**~~ —— **已复核（2026-12-13）**：它不只跑通了，

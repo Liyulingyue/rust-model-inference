@@ -1718,10 +1718,10 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
             o.max_tokens == Some(128)
         }),
         (&["rmi", "--temp", "bad"], "malformed temp", |o| {
-            o.temperature == Some(0.6)
+            o.temperature == Some(0.6) && o.invalid_temperature
         }),
         (&["rmi", "--threads", "bad"], "malformed threads", |o| {
-            o.threads == 0
+            o.threads == 0 && o.invalid_threads
         }),
         (&["rmi", "--kv-cache", "f32"], "F32 KV", |o| {
             o.kv_format == KvFormat::F32
@@ -1755,7 +1755,9 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
                     && o.prompt.as_deref() == Some("")
                     && o.max_tokens == Some(128)
                     && o.temperature == Some(0.6)
+                    && o.invalid_temperature
                     && o.threads == 0
+                    && o.invalid_threads
                     && o.kv_format == KvFormat::F16
                     && o.mmproj.as_deref() == Some(Path::new(""))
                     && o.image.as_deref() == Some(Path::new(""))
@@ -1771,8 +1773,10 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
         ("--prompt", |o| o.prompt.is_none()),
         ("--max-tokens", |o| o.max_tokens.is_none()),
         ("--n-gen", |o| o.max_tokens.is_none()),
-        ("--temp", |o| o.temperature.is_none()),
-        ("--threads", |o| o.threads == 0),
+        ("--temp", |o| {
+            o.temperature.is_none() && o.invalid_temperature
+        }),
+        ("--threads", |o| o.threads == 0 && o.invalid_threads),
         ("--kv-cache", |o| o.kv_format == KvFormat::F32),
         ("--mmproj", |o| o.mmproj.is_none()),
         ("--image", |o| o.image.is_none()),
@@ -1796,8 +1800,15 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
         } else {
             assert_eq!(actual, expected);
         }
+        assert!(!options.invalid_temperature);
         assert!(validate_cli_options(&options).is_ok());
     }
+    let options = parse(&["rmi", "--temp", "bad", "--temp", "0.7"]);
+    assert_eq!(options.temperature, Some(0.7));
+    assert!(options.invalid_temperature);
+    let options = parse(&["rmi", "--threads", "bad", "--threads", "4"]);
+    assert_eq!(options.threads, 4);
+    assert!(options.invalid_threads);
 }
 
 #[test]

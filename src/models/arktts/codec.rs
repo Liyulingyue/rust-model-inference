@@ -456,6 +456,19 @@ impl<'a> Codec<'a> {
             return Err("ArkTTS threads must be positive".into());
         }
         config(s, "arktts_codec")?;
+        Self::from_dac_weights(s, threads, compute, super::bundle(s)?, 8, 1216)
+    }
+
+    /// Common 44.1 kHz, 10-codebook DAC graph. The caller validates its
+    /// component identity and supplies the matching post-RVQ transformer.
+    pub(crate) fn from_dac_weights(
+        s: &'a dyn TensorSource,
+        threads: usize,
+        compute: ComputePolicy,
+        bundle: String,
+        post_kv: usize,
+        post_intermediate: usize,
+    ) -> Result<Self, String> {
         let mut down = Vec::new();
         let mut up = Vec::new();
         for index in 0..2 {
@@ -485,12 +498,20 @@ impl<'a> Codec<'a> {
         Ok(Self {
             compute,
             threads,
-            bundle: super::bundle(s)?,
+            bundle,
             encoder: Encoder::load(s)?,
             down,
             up,
             pre: codec_transformer(s, "quantizer.pre_module", 8, 16, 16, 3072, 128)?,
-            post: codec_transformer(s, "quantizer.post_module", 8, 16, 8, 1216, 128)?,
+            post: codec_transformer(
+                s,
+                "quantizer.post_module",
+                8,
+                16,
+                post_kv,
+                post_intermediate,
+                128,
+            )?,
             codebooks,
             decoder: Decoder::load(s)?,
         })
