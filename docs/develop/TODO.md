@@ -42,16 +42,17 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `temperature ≠ 1` 的用例把口径钉住。
       ⇒ 现在设备、CPU 对照与上游**三处一致**。详见 TODO-117。
 -
-- [ ] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
-      `ExpertWindow` 把专家按 **expert id × stride** 摆放（与现有 MoE 权重 buffer 的
-      布局一致 ⇒ 现有 shader 的 `chosen * rows` 寻址不用改，这正是它这么设计的原因），
-      但**空间按全量专家算**：30B 级 MoE（128 专家 × 每专家约 9.4 MB F16）⇒ 约
-      1.2 GB/层，52 层不可接受。而它只拷贝被选中的专家 ⇒ **绝大部分 arena 空间是
-      没写过的**。⇒ `capacities` 给不下 ⇒ 这个原语在现有布局下对 30B 级 MoE 不可用。
-      **要做什么**：① 改路由/寻址支持**紧凑 slot**（路由器输出 slot 而不是 id，设备端
-      用 slot 索引）—— 较大改动；② 或者把窗口限制在小模型/少专家，并在 API 上明确
-      「稀疏布局 ⇒ 空间按全量专家算」（现在的 `bounded` 指的是调用方给的 `capacities`
-      上限，不是「只放选中的」）。详见 TODO-111。
+- [x] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
+      **已修**（2026-12-28）：窗口改成**紧凑 slot**——只放**选中的**专家，slot 数 =
+      `min(experts, max_rows × selected)`（路由每个 token 写 `selected` 个 id ⇒ 最多
+      选中这么多个**不同**的专家），每个 slot 装一个专家。stage 把被选中的专家按
+      **id 升序**发给 slot `0..used`，并把选择区**原地改写成 slot** ⇒ 设备上的专家
+      kernel 照旧用 `chosen * rows` 寻址，**一个 shader 都不用改**；成对打包那个
+      kernel 只拿 id 做相等比较，换成 slot 之后配对一样。解码（batch = 1）时窗口是
+      `selected` 个 slot，而不是整层的专家存储 ⇒ 128 专家的层不再要 1.2 GB。
+      数值不变（同一份字节，只是换了地址）。**限制**：这条路径只在**统一内存**的设备
+      上跑（独显的 arena 是 device-local）⇒ 主机侧有单测，设备侧那条测试在独显上跳过。
+      详见 TODO-111。
 - [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
       2026-12-11 实测（aarch64 20 核，Nvidia 机器的统一内存，91.3 GB 单一 heap）：
       设备路由专家让 MoE 段 30.1 → **22.9 ms/token**（−24%），但设备每 token 读
@@ -5968,7 +5969,10 @@ TODO-107（第 1/5/6/7 条）、[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.3
 
 ### TODO-111: 专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间
 
-**现状**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
+**状态**：✅ 已修（2026-12-28）：窗口改成**紧凑 slot**——只放**选中的**专家，
+空间按 **slot** 算，不再按全量专家算。
+
+**当初的现象**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
 arena 的 **expert id × stride** 处（`matrix.shifted(i * stride)`），也就是**按专家 id
 稀疏摆放**。
 
@@ -5979,21 +5983,40 @@ arena 的 **expert id × stride** 处（`matrix.shifted(i * stride)`），也就
 sparse offsets … without remapping token ranks」说的就是这件事。
 
 **代价**：空间按**全量专家**算，不是按选中的算。30B 级 MoE（128 专家 × 每专家约
-9.4 MB F16）⇒ 约 **1.2 GB/层**，52 层不可接受。而 `stage` 只拷贝被选中的专家 ⇒
+9.4 MB F16）⇒ 约 **1.2 GB**，装不下。而 `stage` 只拷贝被选中的专家 ⇒
 **绝大部分 arena 空间是没写过的**。
 
-⇒ 结论：这个原语在现有布局下对 30B 级 MoE **不可用**，`capacities` 给不下。
-另外 `bounded` 这个词现在指的是**调用方给的 `capacities` 上限**，不是「只放选中的
-专家」—— 读文档的人容易理解反。
+**修法**（`src/vulkan/ops/expert_window.rs`）：窗口改成**紧凑 slot**。
 
-**要做什么**（二选一）：
-1. **紧凑 slot**：路由器输出 slot（0..used）而不是 id，设备端用 slot 索引，
-   窗口只放选中的 ⇒ 空间 = used × stride。代价是要改路由 shader 与专家 shader 的
-   寻址（host 侧还要维护 id→slot 的映射），改动面比 2 大；
-2. **明确限制**：把窗口限定在小模型/少专家，并在 `ExpertWindow` 的 API 文档里写明
-   「稀疏布局 ⇒ 空间按全量专家算」，让 part 8 的策略知道这个约束。
+* **slot 分配**（`assign_slots`）：把这一层被选中的专家 id 去重、**按 id 升序**发给
+  slot `0..used`；没选中的专家拿 `NO_SLOT`。升序 ⇒ 映射与路由碰巧先挑了谁无关。
+* **拷贝**（`copy_plan`）：第 `slot` 个 slot 放第 `slot` 个被选中的专家，源是层存储里
+  那段字节（`expert * stride`）。窗口每个 slot 的大小 = **一个专家**的大小。
+* **选择区改写**：stage 把这一层的选择区（路由写的专家 id）**原地改成 slot**，
+  设备上的专家 kernel 读到的就是 slot。
 
-**触发时机**：part 8 决定「哪些层用专家暂存」之前。
+**为什么一个 shader 都不用改**：专家 kernel 读的是选择区里的那个 uint，然后算
+`chosen * rows`。slot 与专家 id 是一一对应的，**同一个寻址**（`chosen * rows`）落在
+窗口的 slot 上。成对打包那个 kernel（`pack_expert_pairs.comp`）只拿 id 做**相等**比较
+（配对同一专家的两个 token），换成 slot 之后配对结果一样。
+
+**空间**（`ExpertWindow::new`）：slot 数 = `min(experts, max_rows × selected)`——路由
+每个 token 写 `selected` 个专家 id ⇒ 最多选中这么多个**不同**的专家。解码（batch = 1）
+时是 `selected` 个 slot，而不是 `experts` 个 ⇒ 128 专家的层，窗口从「整层的专家存储」
+变成「几个专家」。
+
+**数值不变**：权重是同一份字节，只是换了地址；一个 token 的贡献顺序由路由的 top-k
+顺序决定，与 slot 的顺序无关 ⇒ 输出不变。
+
+**限制（要说清楚）**：这条路径只在**统一内存**的设备上跑——窗口要往 arena 里写字节，
+而独显的 arena 是 device-local（`ExpertWindow::ranges` 会拒绝）⇒ **本机（RTX 3060 Ti）
+与 CI 的独显都跑不到这条路径**；设备侧那条测试
+（`expert_window_reuses_one_layer_without_leaking_ranks_or_kv`）在独显上直接 return。
+⇒ 主机侧的映射（slot 分配、拷贝计划、越界拒绝、换层时清空）有单测钉住；设备侧只改了
+「拷到哪里」与「选择区改写」两件事，**数值不变**（见上）。
+
+**顺带**：`bounded` 那个词容易读反——它指的是**调用方给的 `capacities` 上限**，不是
+「只放选中的专家」。现在窗口的空间就是「选中的那些」，这个歧义没有了。
 
 ### TODO-112: 导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好
 
