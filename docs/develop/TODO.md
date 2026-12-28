@@ -7842,6 +7842,51 @@ Nemotron-H / HY / Flung（本地没有权重）✔。
 两个都到位了才 barrier ⇒ 代价是寄存器与一个特判（宽输入时一个 lane 要管
 好几块 ⇒ 只能预取第一块）。**这是目前最值得做的一步。**
 
+#### 事实十一：**同一个「先暂存激活、再读权重」的写法，在别的量化路径上也有**（2026-12-28）
+
+把仓库里所有 **decode（单行）路径**的核过了一遍，找那两行：
+
+```glsl
+input_words[index] = arena.data[...];   // 暂存激活
+barrier();                              // 等它从内存回来
+```
+
+| 核 | 量化 | 暂存激活？ |
+|---|---|---|
+| `q8_matmul_cooperative_dp4a.comp` | Q8_0 | **是**（`input_words[CHUNK_BLOCKS * 8]`）—— 事实九说的那个 |
+| `q8_matmul_cooperative_direct.comp` | Q8_0 | 否（本 PR 新加的那个） |
+| `q8_matmul_grouped.comp` | Q8_0 | **是**（row 核，96 GB/s 的那个） |
+| `q8_matmul_transposed.comp` | Q8_0 | **是** |
+| `q8_matmul_lane_row.comp` | Q8_0 | 否（上游 #458 新加的，本来就不暂存） |
+| `q4_k_matmul.comp`、`q4_k_matmul_cooperative.comp` | Q4_K | **是**（`input_q8[256]`） |
+| `q5_k_matmul.comp`、`q5_k_matmul_cooperative.comp` | Q5_K | **是** |
+| `q6_k_matmul.comp` | Q6_K | **是** |
+| `q2_k_matmul.comp`、`q3_k_matmul.comp` | Q2_K / Q3_K | **是** |
+| `f16_matmul.comp` | F16 | 否（F16 那条路慢是**另一个**原因，见「顺带记下」） |
+| `f32_matmul.comp` | F32 | 否 |
+
+⇒ **凡是 K-quant 的 decode 核都在暂存激活** ⇒ 事实九那把刀（激活在用到的地方直接读）
+**对它们同样成立**，而且**一份都还没做** ⇒ 见 **TODO-150**。
+
+**哪些核不算这个问题**：多行 tile 的核（`q8_matmul_tiled_dp4a_compact`、
+`q4_k_matmul_tiled_dp4a`、`q4_0_matmul_tiled_dp4a`）也暂存激活，但那是**有意的**：
+一批 token 共用一次权重读，暂存换来的正是「权重读被复用 N 次」⇒ 那里暂存是赚的。
+
+**这个问题有多大**：同一个 Qwen3-0.6B，换量化档，量设备 decode 的字节率
+（NVIDIA 独显机器；每 token 读的层权重 ÷ 每 token 的时间；CPU 侧同样量一遍）：
+
+| 档位 | 每 token 读的层权重 | 设备 ms/token | 设备 GB/s | CPU ms/token | CPU GB/s |
+|---|---|---|---|---|---|
+| Q8_0 | 468 MB | **9.0** | **52.0** | 16.3 | 28.7 |
+| Q5_K_M | 311 MB | 10.1 | 30.7 | 16.8 | 18.5 |
+| Q4_K_M | 263 MB | 9.8 | 26.7 | 15.7 | 16.8 |
+| Q3_K_XL | 223 MB | 14.6 | 15.2 | 22.8 | 9.8 |
+| Q2_K_XL | 168 MB | 21.2 | 7.9 | 27.1 | 6.2 |
+
+⇒ **权重少读 44%，时间一点没少**（Q4_K_M 每 token 9.8 ms，比 Q8_0 的 9.0 ms 还慢）⇒
+**decode 的瓶颈不是权重有多大，而是那条往返** ⇒ 而且 **K-quant 的核按字节算比 Q8_0 的
+慢一半**（26.7 vs 52.0 GB/s）⇒ 事实九那句「暂存换来的只有往返」在它们身上更成立。
+
 #### 核里的机制（读 `shaders/glsl/q8_matmul_cooperative_dp4a.comp`）
 
 Q8_0 的块是 **34 字节**：2 字节 F16 scale + 32 字节 int8。核的内层循环是：
@@ -7914,3 +7959,39 @@ uint packed = shift == 0u ? a : (a >> shift) | (b << (32u - shift));
 （`split_q8_0_blocks`、`vulkan_q8_projection_kernels_on_the_decode_shapes`、
 `vulkan_f16_projection_kernels_on_the_decode_shapes`、
 `q8_decode_shapes_layouts_and_kernels`、`q8_decode_shapes_chunked_dispatch`）。
+
+### TODO-150: K-quant 的 decode 核也在暂存激活 —— 把 Q8_0 那把刀复制过去
+
+TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的核都是「先把激活拷进
+共享内存、等屏障回来、再读权重」。Q8_0 的那个已经被本 PR 的 unstaged 核覆盖，
+**K-quant 的一个都还没有**：
+
+* `q2_k_matmul.comp`、`q3_k_matmul.comp`、`q4_k_matmul.comp`、
+  `q5_k_matmul.comp`、`q6_k_matmul.comp`（row 核）
+* `q4_k_matmul_cooperative.comp`、`q5_k_matmul_cooperative.comp`（cooperative 核）
+
+同一批模型量出来的字节率说明这件事不小：Qwen3-0.6B 的 **Q4_K_M 每 token 读的字节
+比 Q8_0 少 44%，时间却一样**（9.8 vs 9.0 ms/token）⇒ **decode 的瓶颈不是权重有多大，
+是那趟往返**；而且 K-quant 的核按字节算只有 Q8_0 的一半（26.7 vs 52.0 GB/s）。
+
+- [ ] **先量 K-quant 的 decode 核在 decode 形状上的字节率。** 仓库里只有 Q8_0 与
+      F16 两个投影核的探针（`vulkan_q8_projection_kernels_on_the_decode_shapes`、
+      `vulkan_f16_projection_kernels_on_the_decode_shapes`）⇒ 加一个 K-quant 的
+      （Q4_K / Q5_K / Q6_K / Q2_K / Q3_K 各一遍），先确认它们落在哪一档。
+- [ ] **写 K-quant 的 unstaged 变体。** 照 `q8_matmul_cooperative_direct.comp` 的
+      形状改：激活在用到的地方直接读，不进共享内存 ⇒ **算术不能动**（K-quant 的
+      归约次序有约束，见 `src/ops/quant/kquant_i32_first.rs`）⇒ 与现核**逐位**
+      比对通过才能用。
+- [ ] **量收益，再决定要不要默认开。** 口径与 Q8_0 那把刀一样（隔离 + 端到端，
+      各架构交替跑取中位数，输出逐字节相同才算过）。K-quant 的 decode 路径现在
+      **默认走 row 核还是 cooperative 核**、有没有开关，都要在动手前查清楚
+      （`src/vulkan/ops.rs` 的选择逻辑）。
+- [ ] **Q8_0 的 row 核与 transposed 核也在暂存激活**（事实十一的表）⇒ 若 unstaged
+      的收益确实来自「少一趟往返」，这两个核也该各有一个 unstaged 变体；但 row 核
+      是 96 GB/s 那个（事实四）⇒ 它的瓶颈不在这条往返上，**别顺手改**。
+
+**关联**：`shaders/glsl/q4_k_matmul{,_cooperative}.comp`、
+`shaders/glsl/q5_k_matmul{,_cooperative}.comp`、`shaders/glsl/q6_k_matmul.comp`、
+`shaders/glsl/q2_k_matmul.comp`、`shaders/glsl/q3_k_matmul.comp`、
+`shaders/glsl/q8_matmul_cooperative_direct.comp`、`src/vulkan/ops.rs`、
+TODO-149 的事实九与事实十一。
