@@ -348,7 +348,9 @@ pub(crate) static PROJECT_PROFILE: std::sync::Mutex<
 
 /// The time of one projection, by its shape.
 pub(crate) fn profile_add(n_in: usize, n_out: usize, rows: usize, nanos: u64) {
-    let mut guard = PROJECT_PROFILE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut guard = PROJECT_PROFILE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let entry = guard.entry((n_in, n_out)).or_insert((0, 0, 0));
     entry.0 += nanos;
     entry.1 += rows as u64;
@@ -357,7 +359,9 @@ pub(crate) fn profile_add(n_in: usize, n_out: usize, rows: usize, nanos: u64) {
 
 /// Print the projections' time, the slowest shape first.
 pub(crate) fn profile_dump() {
-    let mut guard = PROJECT_PROFILE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut guard = PROJECT_PROFILE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let map = std::mem::take(&mut *guard);
     let mut rows: Vec<_> = map.into_iter().collect();
     rows.sort_by_key(|(_, (nanos, _, _))| std::cmp::Reverse(*nanos));
@@ -822,7 +826,12 @@ impl<'a> Block<'a> {
                     step_time::add(&step_time::GELU, started.elapsed().as_nanos() as u64);
                 }
                 let down_started = step_time::enabled().then(std::time::Instant::now);
-                project(ex, [&self.down], &buffers.hidden[0], &mut buffers.hidden_update)?;
+                project(
+                    ex,
+                    [&self.down],
+                    &buffers.hidden[0],
+                    &mut buffers.hidden_update,
+                )?;
                 if let Some(started) = down_started {
                     step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
                 }
@@ -925,7 +934,12 @@ impl Run<'_, '_> {
         let prefix = format!("dit_s{step}_t{timestep}");
         super::trace(&format!("{prefix}_patch"), &[self.tokens, DIM], patches)?;
         let mut time_emb = [Vec::new()];
-        project(ex, [&self.dit.time[0]], &timestep_embedding(timestep), &mut time_emb)?;
+        project(
+            ex,
+            [&self.dit.time[0]],
+            &timestep_embedding(timestep),
+            &mut time_emb,
+        )?;
         silu_inplace(&mut time_emb[0]);
         let mut time_hidden = [Vec::new()];
         project(ex, [&self.dit.time[1]], &time_emb[0], &mut time_hidden)?;

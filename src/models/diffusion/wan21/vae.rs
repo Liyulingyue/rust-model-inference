@@ -98,7 +98,6 @@ fn pool_budget() -> usize {
 /// big ones.
 const POOL_MINIMUM: usize = 1 << 18;
 
-
 /// A buffer of `len` values, from the pool when it has one.
 ///
 /// The values in it are the ones the last tensor had: every caller writes
@@ -253,15 +252,7 @@ impl Conv {
         if std::env::var_os("RMI_WAN_STEP_TIME").is_some() {
             eprintln!(
                 "[CONV-SHAPE] in_c={} out_c={} kt={} kh={} kw={} depth={} h={} w={} join={:.3}s",
-                c,
-                self.shape[0],
-                kt,
-                kh,
-                kw,
-                depth,
-                h,
-                w,
-                join_time,
+                c, self.shape[0], kt, kh, kw, depth, h, w, join_time,
             );
         }
         let spec = Conv3dSpec {
@@ -335,14 +326,7 @@ fn channel_square_sums(pool: &ComputePool, data: &[f32], scales: &mut [f32], c: 
 /// kernel gives them: the vector form does the same multiplications, the
 /// same exponential, the same sum and the same division, in the same order.
 #[inline]
-fn scale_channel(
-    src: *const f32,
-    dst: *mut f32,
-    scales: *const f32,
-    g: f32,
-    n: usize,
-    silu: bool,
-) {
+fn scale_channel(src: *const f32, dst: *mut f32, scales: *const f32, g: f32, n: usize, silu: bool) {
     #[cfg(target_arch = "aarch64")]
     if crate::ops::has_neon() {
         // SAFETY: the caller gives a valid channel of each buffer, and the
@@ -650,7 +634,9 @@ impl Residual {
             profile_add(0, now.elapsed().as_secs_f64());
             now = std::time::Instant::now();
         }
-        let mut x = self.conv1.run(&normalized, Some(&mut cache[0]), pool, scratch)?;
+        let mut x = self
+            .conv1
+            .run(&normalized, Some(&mut cache[0]), pool, scratch)?;
         if profile {
             profile_add(2, now.elapsed().as_secs_f64());
             now = std::time::Instant::now();
@@ -1033,7 +1019,9 @@ impl Decoder {
                 &mut scratch,
             )?;
             mark(0, &mut buckets);
-            let x = self.input.run(&x, Some(&mut input_cache), pool, &mut scratch)?;
+            let x = self
+                .input
+                .run(&x, Some(&mut input_cache), pool, &mut scratch)?;
             mark(1, &mut buckets);
             let x = self.middle[0].run(x, &mut mid_cache[0], pool, &mut scratch)?;
             mark(2, &mut buckets);
@@ -1063,7 +1051,9 @@ impl Decoder {
                 mark(7, &mut buckets);
             }
             normalize(pool, &mut x, &self.norm, true);
-            let rgb = self.head.run(&x, Some(&mut head_cache), pool, &mut scratch)?;
+            let rgb = self
+                .head
+                .run(&x, Some(&mut head_cache), pool, &mut scratch)?;
             mark(8, &mut buckets);
             let pos = if f == 0 { 0 } else { 1 + 4 * (f - 1) };
             let pixels = plane * 64;
@@ -1159,7 +1149,9 @@ mod tests {
                 data: vec![a, b],
                 shape: [2, 1, 1, 1],
             };
-            let out = conv.run(&x, Some(&mut history), &pool, &mut scratch).unwrap();
+            let out = conv
+                .run(&x, Some(&mut history), &pool, &mut scratch)
+                .unwrap();
             got.extend(out.data.iter().copied());
         }
         assert_eq!(got, [63., 178., 334.]);
@@ -1179,15 +1171,28 @@ mod tests {
             data: frames.to_vec(),
             shape: [1, frames.len(), 1, 1],
         };
-        let first =
-            temporal_upsample(input(&[7.]), &conv, true, &mut history, &pool, &mut scratch).unwrap();
+        let first = temporal_upsample(input(&[7.]), &conv, true, &mut history, &pool, &mut scratch)
+            .unwrap();
         assert_eq!(first.data, [7.]);
-        let next =
-            temporal_upsample(input(&[3., 5.]), &conv, false, &mut history, &pool, &mut scratch)
-                .unwrap();
+        let next = temporal_upsample(
+            input(&[3., 5.]),
+            &conv,
+            false,
+            &mut history,
+            &pool,
+            &mut scratch,
+        )
+        .unwrap();
         assert_eq!(next.data, [3., 6., 8., 10.]);
-        let last =
-            temporal_upsample(input(&[4.]), &conv, false, &mut history, &pool, &mut scratch).unwrap();
+        let last = temporal_upsample(
+            input(&[4.]),
+            &conv,
+            false,
+            &mut history,
+            &pool,
+            &mut scratch,
+        )
+        .unwrap();
         assert_eq!(last.data, [12., 8.]);
     }
 }

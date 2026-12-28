@@ -236,12 +236,9 @@ fn wan_ffn_act_matches_the_host_bit_for_bit() {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         bias.push(((state >> 8) as f32 / 16_777_216.0) * 4.0 - 2.0);
     }
-    let ops = Qwen3Ops::new_device_local_with_size(
-        context,
-        rows * width * 4 + width * 4 + (1 << 20),
-        1,
-    )
-    .unwrap();
+    let ops =
+        Qwen3Ops::new_device_local_with_size(context, rows * width * 4 + width * 4 + (1 << 20), 1)
+            .unwrap();
     let activation = ArenaRegion {
         offset: 0,
         size: rows * width * 4,
@@ -276,7 +273,10 @@ fn wan_ffn_act_matches_the_host_bit_for_bit() {
             }
         }
     }
-    assert_eq!(mismatches, 0, "the device's activation differs from the host's");
+    assert_eq!(
+        mismatches, 0,
+        "the device's activation differs from the host's"
+    );
 }
 
 /// The device's GELU against the host's, bit for bit.
@@ -450,7 +450,15 @@ fn wan_vae_decoder_convolutions() {
 
     // (label, in_channels, out_channels, kernel, input depth, height, width)
     for (label, in_c, out_c, kernel, depth, height, width) in [
-        ("stage0", 384usize, 384usize, [3usize, 3, 3], 3usize, 60usize, 104usize),
+        (
+            "stage0",
+            384usize,
+            384usize,
+            [3usize, 3, 3],
+            3usize,
+            60usize,
+            104usize,
+        ),
         ("stage1", 384, 384, [3, 3, 3], 4, 120, 208),
         ("stage2", 192, 192, [3, 3, 3], 6, 240, 416),
         ("stage3", 96, 96, [3, 3, 3], 6, 480, 832),
@@ -469,12 +477,7 @@ fn wan_vae_decoder_convolutions() {
             padding: [0, kernel[1] / 2, kernel[2] / 2],
             ..Default::default()
         };
-        let out_shape = [
-            out_c,
-            depth - kernel[0] + 1,
-            height,
-            width,
-        ];
+        let out_shape = [out_c, depth - kernel[0] + 1, height, width];
         let out_len: usize = out_shape.iter().product();
         let mut runtime = crate::vulkan::ops::Conv3dRuntime::new(
             context,

@@ -19,9 +19,7 @@ use crate::ops::gelu_erf;
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
-use crate::ops::{
-    bf16_to_f32, dot_f16_f16_bytes, f16_to_f32, quantize_q8_0_into, vec_add_into,
-};
+use crate::ops::{bf16_to_f32, dot_f16_f16_bytes, f16_to_f32, quantize_q8_0_into, vec_add_into};
 use std::sync::Arc;
 
 use crate::ops::audio::frontend::{

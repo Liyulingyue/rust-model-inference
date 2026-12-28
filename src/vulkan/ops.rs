@@ -2923,7 +2923,10 @@ impl BatchedLinearLayout {
         // The feed-forward layer's two biases: the one of the projection up
         // and the one of the projection down.
         let bias_stride = f32_bytes(max_n_out)?;
-        let bias = region(&mut size, bias_stride.checked_mul(2).ok_or(VulkanError::OutOfMemory)?)?;
+        let bias = region(
+            &mut size,
+            bias_stride.checked_mul(2).ok_or(VulkanError::OutOfMemory)?,
+        )?;
         as_u32((size - 1) / 4, "batched linear arena word span")?;
         Ok(Self {
             max_rows,
@@ -3722,15 +3725,14 @@ impl BatchedLinearRuntime {
                 "feed-forward layer's projections do not meet".into(),
             ));
         }
-        if up.spec.mode != GpuMatmulMode::WeightOnly || down.spec.mode != GpuMatmulMode::WeightOnly {
+        if up.spec.mode != GpuMatmulMode::WeightOnly || down.spec.mode != GpuMatmulMode::WeightOnly
+        {
             return Err(VulkanError::UnsupportedShape(
                 "feed-forward layer needs F32 activations on the device".into(),
             ));
         }
         let context = self.ops.context;
-        let intermediate = rows
-            .checked_mul(up.n_out)
-            .ok_or(VulkanError::OutOfMemory)?;
+        let intermediate = rows.checked_mul(up.n_out).ok_or(VulkanError::OutOfMemory)?;
         let result = rows
             .checked_mul(down.n_out)
             .ok_or(VulkanError::OutOfMemory)?;
@@ -3757,7 +3759,8 @@ impl BatchedLinearRuntime {
         )?;
         let (up_key, _) = self.ensure_weight(up.weight, up.spec, up.n_in, up.n_out, pool)?;
         let up_bindings = self.weights.get(&up_key).unwrap().1;
-        let (down_key, _) = self.ensure_weight(down.weight, down.spec, down.n_in, down.n_out, pool)?;
+        let (down_key, _) =
+            self.ensure_weight(down.weight, down.spec, down.n_in, down.n_out, pool)?;
         let down_bindings = self.weights.get(&down_key).unwrap().1;
 
         // The activation and the biases go into the arena before the

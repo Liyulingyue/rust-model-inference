@@ -121,7 +121,11 @@ pub(crate) fn tanhf_library(x: f32) -> f32 {
     if magnitude >= 0x7f80_0000 {
         // An infinity or a NaN.
         let value = 1.0 / x;
-        return if signed >= 0 { value + 1.0 } else { value - 1.0 };
+        return if signed >= 0 {
+            value + 1.0
+        } else {
+            value - 1.0
+        };
     }
     if magnitude > 0x41af_ffff {
         // |x| >= 22: the tangent is one.
@@ -160,9 +164,14 @@ pub(crate) fn tanhf_library(x: f32) -> f32 {
 /// or more is left to the scalar path: the caller checks for it.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn expm1f_four(a: std::arch::aarch64::float32x4_t) -> (std::arch::aarch64::float32x4_t, std::arch::aarch64::int32x4_t) {
-    use std::arch::aarch64::*;
+unsafe fn expm1f_four(
+    a: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::int32x4_t,
+) {
     use self::constants::*;
+    use std::arch::aarch64::*;
 
     let zero = vdupq_n_f32(0.0);
     let one = vdupq_n_f32(1.0);
@@ -247,10 +256,7 @@ unsafe fn expm1f_four(a: std::arch::aarch64::float32x4_t) -> (std::arch::aarch64
     let is_zero = vceqq_s32(k, vdupq_n_s32(0));
     let is_minus_one = vceqq_s32(k, vdupq_n_s32(-1));
     let is_small = vcleq_s32(k, vdupq_n_s32(-2));
-    let is_middle = vandq_u32(
-        vcgeq_s32(k, vdupq_n_s32(3)),
-        vcleq_s32(k, vdupq_n_s32(22)),
-    );
+    let is_middle = vandq_u32(vcgeq_s32(k, vdupq_n_s32(3)), vcleq_s32(k, vdupq_n_s32(22)));
     let result = vbslq_f32(
         is_zero,
         zero_result,
@@ -270,7 +276,9 @@ unsafe fn expm1f_four(a: std::arch::aarch64::float32x4_t) -> (std::arch::aarch64
 /// through the scalar path, which gives the same numbers.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-pub(crate) unsafe fn tanh_four(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+pub(crate) unsafe fn tanh_four(
+    x: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
     use std::arch::aarch64::*;
 
     let one = vdupq_n_f32(1.0);

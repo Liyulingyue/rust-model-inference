@@ -21,16 +21,8 @@ pub(crate) const CONV_SUBMIT: usize = 1;
 /// The slot of the convolution profile: reading the output back.
 pub(crate) const CONV_READ: usize = 2;
 
-static CHECKS: [AtomicU64; 3] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static CONVOLUTIONS: [AtomicU64; 3] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static CHECKS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static CONVOLUTIONS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The time one host-side step of a projection took.
 pub(crate) fn add_check(slot: usize, nanos: u64) {

@@ -1721,10 +1721,21 @@ pub fn conv3d_with_options(
     bias: Option<&[f32]>,
     spec: Conv3dSpec,
 ) -> Result<(Vec<f32>, [usize; 4]), String> {
-    let output_len = checked_len("Conv3D output", &conv3d_output_shape(input_shape, weight_shape, spec)?)?;
+    let output_len = checked_len(
+        "Conv3D output",
+        &conv3d_output_shape(input_shape, weight_shape, spec)?,
+    )?;
     let mut output = vec![0.0; output_len];
-    let shape =
-        conv3d_with_options_into(pool, input, input_shape, weight, weight_shape, bias, spec, &mut output)?;
+    let shape = conv3d_with_options_into(
+        pool,
+        input,
+        input_shape,
+        weight,
+        weight_shape,
+        bias,
+        spec,
+        &mut output,
+    )?;
     Ok((output, shape))
 }
 

@@ -437,10 +437,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         if output.len() != result {
             return Err(invalid("feed-forward output length mismatch"));
         }
-        for (binding, bias) in [
-            (up_binding, up_bias),
-            (down_binding, down_bias),
-        ] {
+        for (binding, bias) in [(up_binding, up_bias), (down_binding, down_bias)] {
             if bias.is_some_and(|bias| bias.len() != binding.weight.n_out) {
                 return Err(invalid("feed-forward bias length mismatch"));
             }
@@ -463,7 +460,9 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             // The intermediate stays F32 on the device, so both projections
             // have to read F32 activations.
-            if up_binding.mode != LinearMode::WeightOnly || down_binding.mode != LinearMode::WeightOnly {
+            if up_binding.mode != LinearMode::WeightOnly
+                || down_binding.mode != LinearMode::WeightOnly
+            {
                 return Ok(false);
             }
             let up_spec = gpu_spec(up_binding, self.bf16_mode)?;
@@ -487,14 +486,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 bias: down_bias,
             };
             let runtime = self.runtime.as_mut().unwrap();
-            let attempt = runtime.feed_forward(
-                up,
-                down,
-                input,
-                rows,
-                output,
-                Some(self.pool.as_ref()),
-            );
+            let attempt =
+                runtime.feed_forward(up, down, input, rows, output, Some(self.pool.as_ref()));
             match attempt {
                 Ok(()) => {
                     if crate::ops::float::all_finite(output) {
@@ -672,8 +665,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             let attempt = self.run_gpu(&bindings, input, rows, outputs);
             match attempt {
                 Ok(()) => {
-                    if self.device_check
-                        && !self.group_matches_cpu(&bindings, input, rows, outputs)
+                    if self.device_check && !self.group_matches_cpu(&bindings, input, rows, outputs)
                     {
                         let retry = self.run_gpu(&bindings, input, rows, outputs);
                         if retry.is_err()
@@ -863,7 +855,10 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                     &mut outputs[..],
                     Some(self.pool.as_ref()),
                 )?;
-                if outputs.iter().any(|output| !crate::ops::float::all_finite(output)) {
+                if outputs
+                    .iter()
+                    .any(|output| !crate::ops::float::all_finite(output))
+                {
                     return Err(ComputeError::Device(
                         "linear produced non-finite output".into(),
                     ));
@@ -925,7 +920,10 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             crate::vulkan::ops::record_linear_profile(write_ns, record_ns, read_ns);
         }
 
-        if outputs.iter().any(|output| !crate::ops::float::all_finite(output)) {
+        if outputs
+            .iter()
+            .any(|output| !crate::ops::float::all_finite(output))
+        {
             return Err(ComputeError::Device(
                 "linear produced non-finite output".into(),
             ));
@@ -1743,8 +1741,13 @@ mod tests {
             let input: Vec<_> = (0..rows * k).map(|i| (i as f32 * 0.137).sin()).collect();
             let mut group = widths.map(|n| vec![f32::NAN; n * rows]);
             assert_eq!(
-                gpu.run_group(ids, &input, rows, &mut group.each_mut().map(Vec::as_mut_slice))
-                    .unwrap(),
+                gpu.run_group(
+                    ids,
+                    &input,
+                    rows,
+                    &mut group.each_mut().map(Vec::as_mut_slice)
+                )
+                .unwrap(),
                 [UsedBackend::Vulkan; 3]
             );
             for (i, n) in widths.into_iter().enumerate() {
@@ -1812,7 +1815,12 @@ mod tests {
                 .collect();
             let mut grouped = columns.map(|cols| vec![f32::NAN; rows * cols]);
             let used = gpu
-                .run_group(ids, &input, rows, &mut grouped.each_mut().map(Vec::as_mut_slice))
+                .run_group(
+                    ids,
+                    &input,
+                    rows,
+                    &mut grouped.each_mut().map(Vec::as_mut_slice),
+                )
                 .unwrap();
             assert_eq!(used, [UsedBackend::Vulkan; 2]);
             for (i, group) in grouped.iter().enumerate() {
