@@ -208,8 +208,8 @@ impl<'a> Linear<'a> {
                 }
             }
         }
-        crate::vulkan::ops::profile_add(
-            crate::vulkan::ops::CHECK_BIAS,
+        crate::compute::profile::add_check(
+            crate::compute::profile::CHECK_BIAS,
             started.elapsed().as_nanos() as u64,
         );
         Ok(outputs)
@@ -240,8 +240,8 @@ impl<'a> Linear<'a> {
         executor
             .run_group(ids.try_into().unwrap(), input, rows, &mut outputs)
             .map_err(|e| e.to_string())?;
-        crate::vulkan::ops::profile_add(
-            crate::vulkan::ops::CHECK_GROUP,
+        crate::compute::profile::add_check(
+            crate::compute::profile::CHECK_GROUP,
             group_started.elapsed().as_nanos() as u64,
         );
         let started = std::time::Instant::now();
@@ -252,8 +252,8 @@ impl<'a> Linear<'a> {
                 }
             }
         }
-        crate::vulkan::ops::profile_add(
-            crate::vulkan::ops::CHECK_BIAS,
+        crate::compute::profile::add_check(
+            crate::compute::profile::CHECK_BIAS,
             started.elapsed().as_nanos() as u64,
         );
         Ok(())

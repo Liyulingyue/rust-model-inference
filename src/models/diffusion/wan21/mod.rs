@@ -192,8 +192,7 @@ impl Engine {
             dit::profile_dump();
             #[cfg(feature = "vulkan")]
             crate::vulkan::ops::dump_linear_profile();
-            crate::vulkan::ops::profile_dump_checks();
-            crate::vulkan::ops::conv_profile_dump();
+            crate::compute::profile::dump();
             eprintln!(
                 "[WAN-STEP-TIME] vae_decode={:.2}s",
                 decode_started.elapsed().as_secs_f64()
