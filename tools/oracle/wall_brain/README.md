@@ -124,3 +124,18 @@ python -m tools.oracle.wall_brain.activation_drift "$M" "$W/restored" "$W/cpu" \
 ```
 
 先检查跟踪时的首步 logits 能否复现常规批量测量，再用未做激活量化的参考比较连续运行与每层重置输入两种情况。重置时，先记录当前层的误差，然后把该层的 Rust 输出送入下一层 Transformers。最后仅在 Transformers 里把每个输入嵌入分量改为向正无穷方向相邻的 F32 值，分别开启和关闭激活量化。两组对照都保留同一套反量化权重。
+
+## 合并后的 Vulkan 检查
+
+下列测试用合成权重，不需要下载模型。开启编译跟踪可区分设备初始化失败和分块内核未调度。
+
+```sh
+RMI_VK_TRACE_COMPILE=1 RMI_COMPUTE_TRACE=1 RUST_GPU_DISPATCH_TRACE=2 \
+cargo test --locked --lib --features vulkan,parity-trace -- \
+  batched_linear_device_review_tiled_weight_only_q4_k \
+  weight_only_projections_remain_available_without_fused_gelu \
+  wan_ffn_act_matches_the_host wan_gelu_exact_matches_the_host \
+  --ignored --test-threads=1 --nocapture
+```
+
+确认 `q4_k_weight_only_tiled` 的调度日志同时出现 `format=Q4_K`、`Q5_K`、`Q6_K` 和 `Q8_0`。如果驱动未构建该内核，测试会报告跳过，不能把这种情况计为分块计算通过。后两个测试只在 AArch64 构建。在不支持 `shaderFloat64` 的设备上，它们检查记录命令时返回的能力错误。另一个测试验证普通投影仍能在 Vulkan 上执行。
