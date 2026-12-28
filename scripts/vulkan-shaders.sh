@@ -28,6 +28,7 @@ shader_names=(
     q8_matmul_dp4a
     q8_matmul_grouped_dp4a
     q8_matmul_cooperative_dp4a
+    q8_matmul_cooperative_direct
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
@@ -196,6 +197,9 @@ shader_names=(
     voxlock_comm_norm
     voxlock_residual_add
     voxlock_cross_fuse
+    q8_matmul_lane_row
+    q8_matmul_lane_row_dp4a
+    float_matmul_small_wide
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
@@ -317,7 +321,7 @@ check_workgroup_limit() {
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
         attention_prepared_f16_fused.spv) limit=128 ;;
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
         voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
         voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac
