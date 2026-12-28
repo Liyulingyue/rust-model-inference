@@ -7272,7 +7272,7 @@ block）：
     默认档 **175.30 s → 156.73 s** ⇒ **字节还是那些字节、还在那些位置** ⇒ 逐位相同。
 
 **关联**：TODO-141（CFG 批处理）、`docs/develop/COMPLETED_NOTES.md` §4.69 / §4.70 / §4.71 /
-§4.72 / §4.73 / §4.74 / §4.75 / §4.76 / §4.77、`docs/develop/WAN21.md`、报告
+§4.74 / §4.75 / §4.76 / §4.77 / §4.78 / §4.79、`docs/develop/WAN21.md`、报告
 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段。
 
 ### TODO-152: F32 投影的答案取决于「这一批有多少行」—— 同一份权重换个批次就换数字
@@ -7310,7 +7310,7 @@ block）：
 4. **收益**：把批次放大（1 024 行）本身能让 Wan 的投影快 23%（21 帧 / 1 步：33.61 s →
    25.87 s），但要先解决这条。
 
-**关联**：TODO-151（Wan 的速度差）、`docs/develop/COMPLETED_NOTES.md` §4.72、
+**关联**：TODO-151（Wan 的速度差）、`docs/develop/COMPLETED_NOTES.md` §4.74、
 `shaders/glsl/float_matmul_small.comp`、`shaders/glsl/float_matmul_tiled.comp`、
 `src/vulkan/ops.rs` 的 `record_transposed_float_matmul_rows`。
 
@@ -7356,7 +7356,7 @@ minicpm5_moe、motubrain2、qwen3、yue2）。
 3. **注意**：这是**逐个模型**的改动，不是一个共享层的改动 ⇒ 每个模型都要自己验一遍
    （那 13 个模型的输出哈希本机没有基线 ⇒ 先记基线再改）。
 
-**关联**：TODO-151（那三份收益的账）、`docs/develop/COMPLETED_NOTES.md` §4.73。
+**关联**：TODO-151（那三份收益的账）、`docs/develop/COMPLETED_NOTES.md` §4.75。
 
 ### TODO-142: dots.scribe-mini 的解码约束与量化都还缺
 
