@@ -20348,6 +20348,178 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// Time the K-quant projection kernels on one shape.
+    ///
+    /// TODO-150: every K-quant kernel stages the activation in shared memory
+    /// before it reads the weight, so a workgroup pays a round trip before it
+    /// touches the weight. The Q8_0 kernel has an unstaged variant that wins
+    /// because of exactly that round trip; this measures where the K-quant
+    /// kernels land in bytes per second, so the question has a number before
+    /// anybody writes an unstaged variant for them.
+    ///
+    /// The decode path picks the cooperative kernel for Q4_K and Q5_K (the
+    /// split pays off for a single token row) and the row kernel for the rest,
+    /// so both are timed here.
+    fn kquant_projection_kernels(width: usize, outputs: usize, rows: usize) {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [
+            GpuWeightFormat::Q2_K,
+            GpuWeightFormat::Q3_K,
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let (_, block_bytes, row_pipeline) = format.layout();
+            let weight = super::synthetic_weight(format, width, outputs);
+            let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
+            let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+            let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+            let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+            // The activation is one byte per element with one F32 scale per
+            // 256 elements. The kernel only reads them, and the timing does
+            // not depend on the values.
+            ops.write_f32(layout.q8, &vec![0.0; rows * width / 4])
+                .unwrap();
+            ops.write_f32(layout.scales, &vec![0.0; rows * width / 256])
+                .unwrap();
+            let (push, _) = matmul_rows_push(
+                layout.size,
+                &context.limits,
+                bindings,
+                layout.q8,
+                layout.scales,
+                None,
+                &[(layout.output, outputs, outputs * 4)],
+                width,
+                rows,
+                width,
+            )
+            .unwrap();
+            // The row kernel gives one lane per output column; the
+            // cooperative kernel splits the block's reduction across eight
+            // lanes.
+            let mut kernels = vec![(
+                "row",
+                row_pipeline,
+                row_dispatch(outputs.div_ceil(64), rows, &context.limits).unwrap(),
+            )];
+            if matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) {
+                let cooperative = if format == GpuWeightFormat::Q4_K {
+                    Q4_K_MATMUL_COOPERATIVE
+                } else {
+                    Q5_K_MATMUL_COOPERATIVE
+                };
+                kernels.push((
+                    "cooperative",
+                    cooperative,
+                    matmul_dispatch(outputs.div_ceil(8), 1, push[13] as usize, &context.limits)
+                        .unwrap(),
+                ));
+            }
+            // The pairs kernel is the production path for a wide single-row
+            // projection: it packs two activation bytes into one multiply-add.
+            if let Some(pairs) = match format {
+                GpuWeightFormat::Q4_K => Some(Q4_K_PAIRS),
+                GpuWeightFormat::Q5_K => Some(Q5_K_PAIRS),
+                GpuWeightFormat::Q6_K => Some(Q6_K_PAIRS),
+                _ => None,
+            } {
+                kernels.push((
+                    "pairs",
+                    pairs,
+                    matmul_dispatch(
+                        outputs.div_ceil(16),
+                        rows.div_ceil(2),
+                        push[13] as usize,
+                        &context.limits,
+                    )
+                    .unwrap(),
+                ));
+            }
+            // The weight bytes the kernel reads: one block of `block_bytes`
+            // per 256 elements of every output row.
+            let bytes = width * outputs * block_bytes / 256;
+            let mut times = Vec::new();
+            for (name, pipeline, grid) in kernels {
+                let mut best = f64::MAX;
+                for _ in 0..REPEATS {
+                    let started = std::time::Instant::now();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    for _ in 0..DISPATCHES {
+                        unsafe {
+                            commands.bind(
+                                ops.pipelines[pipeline],
+                                context.pipeline_layout,
+                                &[bindings.descriptor_set],
+                                bytemuck::cast_slice(&push),
+                            );
+                            commands.dispatch(grid[0], grid[1], grid[2]);
+                            ops.barrier(&commands);
+                        }
+                    }
+                    commands.submit_and_wait().unwrap();
+                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                }
+                times.push((name, best / DISPATCHES as f64));
+            }
+            // What the dispatcher picks for a single token row (see the
+            // selection logic in `record_weight_matmul_ordinary_rows`): the
+            // pairs kernel for a wide Q4_K/Q5_K projection, the cooperative
+            // kernel for a narrow one, the row kernel for the formats that
+            // have neither.
+            let production = match format {
+                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K if outputs >= 1024 => "pairs",
+                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => "cooperative",
+                _ => "row",
+            };
+            let fastest = times
+                .iter()
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .map(|(name, _)| *name)
+                .unwrap_or("row");
+            eprintln!(
+                "[kquant-kernel] {format:?} {width}x{outputs} rows={rows}: {} (production picks {production}, fastest is {fastest})",
+                times
+                    .iter()
+                    .map(|(name, micros)| format!(
+                        "{name} {micros:.1}us ({:.0} GB/s)",
+                        bytes as f64 / micros / 1.0e3
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_kquant_projection_kernels_on_the_decode_shapes() {
+        use super::*;
+        // The same shapes the Q8_0 probe uses: one token row (the decode
+        // shape) over the projection widths the models have. The narrow
+        // output counts are the ones the dispatcher sends to the
+        // cooperative kernel (a single row with fewer than 1024 columns).
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 2048),
+            (1024, 3072),
+            (1024, 4096),
+            (3072, 1024),
+            (256, 4096),
+            (512, 4096),
+            (2048, 2048),
+            (1024, 512),
+            (1024, 256),
+            (3072, 512),
+        ] {
+            kquant_projection_kernels(width, outputs, 1);
+        }
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn vulkan_barrier_forms_cost_per_dispatch() {
