@@ -7195,12 +7195,17 @@ block）：
    看能不能像 PyTorch 那样把权重常驻设备、少上传少回读。
    ✅ **投影的输出过三遍内存已经改掉**（本分支）：executor 直接写进调用方的缓冲区，
    模型那侧一直用同一批缓冲区 ⇒ 默认档一步省掉 310 GB 的拷贝，投影 **175.23 → 118.81 s**。
-   ⚠️ **共享层多了一个入口**（`Linear::forward_group_into`），`LinearExecutor::run_group` 改成
-   按引用收缓冲区（`mut outputs: [&mut [f32]; N]` → `outputs: &mut [&mut [f32]; N]`）
-   ⇒ **调用它的模型有 15 个文件要一起看**（aion、audio8、cohere_asr_v2、ming_image、wan21 ×2、
-   flung、gemma4、hy_simulmt ×2、lfm3、minicpm5_moe、motubrain2、qwen3、yue2）：
-   **行为不变，但签名变了** —— 调用方要先把缓冲区收成 `let mut`，再按引用传
-   （`run_group(ids, input, count, &mut chunk)`）。逐位不变（三个成片哈希都不变）。
+   ✅ **共享层多了两个入口，旧的入口一个字没改**：`Linear::forward_group_into` 与
+   `LinearExecutor::run_group_into`（**按引用**收缓冲区）—— 只有 Wan 用得上（它要留住
+   缓冲区好复用），别的模型要的是「把缓冲区交给你，写完我不用了」，那正是旧入口
+   `LinearExecutor::run_group` 的语义 ⇒ **直接调用它的 13 个模型文件（aion、audio8、
+   cohere_asr_v2、ming_image、flung、gemma4、hy_simulmt ×2、lfm3、minicpm5_moe、
+   motubrain2、qwen3、yue2）一行没动**，共享层的改动是**纯增量**。
+   ⇒ **三份收益不是人人都拿到**：去掉 staging 中转那一遍（设备路径上的整块输出 memcpy）
+   **人人有份**；「缓冲区跨调用复用 ⇒ 不再每次新建/丢弃/重新缺页」**只有 Wan 有**
+   （别的模型仍然每次 `vec![0.0; rows * n_out]` 新建 ⇒ 超过 32 MiB 的照样还给系统）。
+   ⚠️ **剩下的**：别的模型要拿到第二份，就得改成用按引用的入口并自己持有缓冲区 ——
+   那是逐个模型的改动，不在这个分支里（TODO-153）。
 4. **VAE 卷积**：cuDNN 级的卷积 ⇒ 可试把 VAE 的 1×1 与 3×3 卷积改写成 GEMM 形式走我们的分块 kernel。
    ✅ **卷积 kernel 本分支已经重写两次**（`shaders/glsl/conv3d_tiled.comp`）：第一次是
    每个 lane 拿 4 个通道与 8 个 token、tile 的 token 挨在一起、输入按顺序读、除法每个
@@ -7308,6 +7313,51 @@ block）：
 **关联**：TODO-151（Wan 的速度差）、`docs/develop/COMPLETED_NOTES.md` §4.72、
 `shaders/glsl/float_matmul_small.comp`、`shaders/glsl/float_matmul_tiled.comp`、
 `src/vulkan/ops.rs` 的 `record_transposed_float_matmul_rows`。
+
+### TODO-153: 别的模型还没拿到「缓冲区跨调用复用」那一份收益 —— 先量，再改
+
+**状态**：⚠️ 待量。（2026-12-28 在 Wan2.1 设备路径那一轮收尾时带出）
+
+**背景**：这一轮把投影的输出**直接写进调用方的缓冲区**，共享层为此多了两个入口
+（`Linear::forward_group_into` 与 `LinearExecutor::run_group_into`，**按引用**收缓冲区），
+而**旧的那两个入口一个字没改** ⇒ 直接调用 `run_group` 的 13 个模型文件一行没动
+（aion、audio8、cohere_asr_v2、ming_image、flung、gemma4、hy_simulmt ×2、lfm3、
+minicpm5_moe、motubrain2、qwen3、yue2）。
+
+⇒ **但三份收益不是人人都拿到**：
+
+| 收益 | 谁拿到了 |
+|---|---|
+| ① 去掉 executor 内部 staging 中转那一遍（设备路径上整块输出的 memcpy） | **人人有份** |
+| ② 模型侧累加器那一遍（Wan 分块拼接才有） | 只有 Wan |
+| ③ **缓冲区跨调用复用 ⇒ 不再每次新建/丢弃/重新缺页** | **只有 Wan** |
+
+③ 的门槛是**单次投影输出 > 32 MiB**（glibc 的 mmap 阈值上限）：小于它，分配器把那块
+留在堆里，下一次直接复用 ⇒ 没有「还给系统、再一页一页重新缺页」的问题。
+
+**已经能确定的两头**：
+
+- **LLM 形状的那些不是问题**：它们的投影按块走（`qwen3` 的 executor `max_rows` 就是
+  `PROJECTION_ROWS = 128` 行 ⇒ 宽度 4096 时单次输出 **2 MiB**，离阈值差一个数量级；
+  `hy_simulmt`、`audio8` 是逐 token 的，`cohere_asr_v2` 按 executor 的 `max_rows` 分块）
+  ⇒ **不必改**。
+- **扩散形状的那些是候选**：`ming_image` 一次投影的 rows 是**全部 token**、宽度是模型
+  宽度 ⇒ 很容易越过阈值（本机没有它的权重 ⇒ 量不了 ⇒ 就是下面第 1 条要量的）。
+
+**要做什么**：
+
+1. **量**：对每个直接调用 `run_group` 的模型，算出它**单次调用**的投影输出字节
+   （分块后的行数 × `n_out` × 4），列出越过 32 MiB 的那些。本机有权重的是 audio8、
+   cohere_asr_v2（Search-ASR）、hy_simulmt（Hy-MT3）、minicpm5_moe、qwen3（Qwen3.8/4）、
+   yue2；**aion、flung、gemma4、lfm3、ming_image、motubrain2 的权重本机没有** ⇒
+   要么在有它们的机器上量，要么按它们的配置上限算。
+2. **改**：越过阈值的那些，改用按引用的入口（`run_group_into` / `forward_group_into`），
+   并**让模型自己持有那批缓冲区**（像 Wan 的 `Buffers` 那样跨调用复用）⇒ 少一遍缺页。
+3. **注意**：这是**逐个模型**的改动，不是一个共享层的改动 ⇒ 每个模型都要自己验一遍
+   （那 13 个模型的输出哈希本机没有基线 ⇒ 先记基线再改）。
+
+**关联**：TODO-151（那三份收益的账）、`docs/develop/COMPLETED_NOTES.md` §4.73。
+
 ### TODO-142: dots.scribe-mini 的解码约束与量化都还缺
 
 **状态**：⚠️ 部分已还，其余未排期。（2026-12-24 的 dots.scribe-mini 适配收尾时
