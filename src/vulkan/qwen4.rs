@@ -73,6 +73,12 @@ pub(crate) fn moe_inputs<'a>(trunk: &'a HybridTrunk<'a>) -> Result<Vec<MoeLayerI
             input.shared_up = None;
             input.shared_down = None;
             input.shared_gate_inp = None;
+        } else if !(crate::vulkan::qwen4_chain::shared_expert_on_device()
+            && crate::vulkan::qwen4_chain::shared_scale_on_device())
+        {
+            // The F32 gate is only on the device when the device scales
+            // the shared term: otherwise the host computes the gate.
+            input.shared_gate_inp = None;
         }
         layers.push(input);
     }
@@ -402,11 +408,13 @@ impl VulkanAttention {
             .as_mut()
             .ok_or("the device attention runtime is not built")?;
         runtime.write_input(input).map_err(|e| e.to_string())?;
-        let commands =
+        let mut commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         runtime.read(rows, q, k, v).map_err(|e| e.to_string())?;
         if keepalive > 0 {
@@ -556,13 +564,15 @@ impl VulkanMoe {
         runtime.write_input(input).map_err(|e| e.to_string())?;
         let write_us = write_started.elapsed().as_micros();
         let record_started = std::time::Instant::now();
-        let commands =
+        let mut commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
         let record_us = record_started.elapsed().as_micros();
         let submit_started = std::time::Instant::now();
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         let submit_us = submit_started.elapsed().as_micros();
         let read_started = std::time::Instant::now();

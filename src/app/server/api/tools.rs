@@ -70,7 +70,13 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // *after* a successful generation, which looked like a prompt problem
         // and was not.
         "hy_v3" => Ok(false),
-        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
+        // ACE-Music's language model is a Qwen3.5-2B text stack, and the
+        // upstream's own prompt builder (`lm/contract.build_chat_prompt`)
+        // emits plain ChatML: `<|im_start|>role\n…<|im_end|>\n` and an
+        // assistant opener. It rides the Qwen3.5 renderer; `build_prompt`
+        // refuses tools for it, because the model has no tool-call grammar.
+        crate::models::ace_music::ARCH => Ok(true),
         // Llama-family archs go through the CLI prompt builder
         // (`llama::trunk::build_prompt_tokens`) and don't support tool
         // prompting. They are accepted here so `build_prompt` returns Ok
@@ -423,22 +429,26 @@ pub fn build_prompt(
         jinja
     };
     let last_user = messages.iter().rposition(|m| m.role == "user");
-    if matches!(arch, "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop")
-        && messages
-            .iter()
-            .enumerate()
-            .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
+    if matches!(
+        arch,
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop"
+    ) && messages
+        .iter()
+        .enumerate()
+        .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
     {
         return Err("Image input is supported only in the final user message".into());
     }
     // The vision runtime expands one image marker per attachment after resize.
     // Sophon conversations with tool history still need the tool-aware renderer.
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    let template_handles_images = arch == crate::models::sensenova_loop::ARCH
-        || (crate::models::sophon_realtime::is_thinker(source)
-            && messages
-                .iter()
-                .all(|m| m.calls.is_empty() && m.role != "tool"));
+    let template_handles_images = matches!(
+        arch,
+        crate::models::edgeinstant::ARCH | crate::models::sensenova_loop::ARCH
+    ) || (crate::models::sophon_realtime::is_thinker(source)
+        && messages
+            .iter()
+            .all(|m| m.calls.is_empty() && m.role != "tool"));
     if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()
@@ -565,6 +575,11 @@ pub fn build_prompt(
         return Ok((ids, Vec::new()));
     }
     let qwen35 = is_qwen35(arch)?;
+    // ACE-Music rides the Qwen3.5 renderer, but its turns are the upstream's
+    // own: `contract.build_chat_prompt` inserts the system prompt rstripped
+    // and the user prompt verbatim, so the whitespace of the user turn has
+    // to survive.
+    let ace_music = arch == crate::models::ace_music::ARCH;
     // LFM2 / LFM2.5 have their own `role\n{content}\n` template. Rendering
     // them with qwen ChatML happens to work (the model copes) but diverges
     // from the CLI and from the official Jinja template — and it is the
@@ -624,6 +639,17 @@ pub fn build_prompt(
         }
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err("Image input is unsupported for Dory text generation".into());
+        }
+    }
+    // ACE-Music writes a song's plan, score and music tokens; it has no
+    // tool-call grammar, and a tools preamble would be a prompt it was never
+    // trained on. Refuse it rather than render a prompt the model ignores.
+    if arch == crate::models::ace_music::ARCH {
+        if !tools.is_empty() {
+            return Err("Function tools are unsupported for ACE-Music text generation".into());
+        }
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err("Image input is unsupported for ACE-Music text generation".into());
         }
     }
     let llama_family = matches!(
@@ -800,7 +826,12 @@ pub fn build_prompt(
                 }
                 turns.push((
                     "system".into(),
-                    if qwen35 {
+                    if ace_music {
+                        // The upstream's `build_chat_prompt` rstrips its
+                        // system prompt (`SYSTEM_PROMPT.rstrip()`) and keeps
+                        // the leading whitespace it has.
+                        message.text.trim_end().into()
+                    } else if qwen35 {
                         message.text.trim().into()
                     } else {
                         message.text.clone()
@@ -809,7 +840,14 @@ pub fn build_prompt(
             }
             "user" => turns.push((
                 "user".into(),
-                if qwen35 {
+                if ace_music {
+                    // Verbatim: the upstream inserts the user prompt into
+                    // `user\n{user_prompt}\n` without touching it, and its
+                    // prepared prompt ends with a newline. Trimming it here
+                    // dropped that newline and made the HTTP entry's prompt
+                    // one token shorter than the reference's (42 against 43).
+                    message.text.clone()
+                } else if qwen35 {
                     message.text.trim().into()
                 } else {
                     message.text.clone()
@@ -938,7 +976,13 @@ pub fn build_prompt(
             "enable_thinking=false is ignored for WeVisOne: its chat template has no thinking mode"
         );
     }
-    let thinking = enable_thinking.unwrap_or(false) || wevisone;
+    // ACE-Music's upstream prompt is built by `contract.build_chat_prompt`,
+    // which serializes **without** the tokenizer's default completed empty
+    // think block -- its docstring says so: the stage protocol starts the
+    // assistant turn on `<think>`, so an injected empty block would be a
+    // prompt the model was never trained on. `thinking = true` is what omits
+    // the block in the Qwen renderer.
+    let thinking = enable_thinking.unwrap_or(false) || wevisone || ace_music;
     let ids = build_qwen_chat_prompt(tokenizer, &messages, thinking)?;
     Ok((ids, attached_images))
 }
@@ -2294,6 +2338,9 @@ mod tests {
         };
         let (ids, images) = render_sensenova(&messages, &template).unwrap();
         assert_eq!(images, vec![vec![1, 2]]);
+        let edge = render(&sense_nova, "edgeinstant", &messages, &template).unwrap();
+        assert_eq!(edge.0, ids);
+        assert_eq!(edge.1, images);
         let marker = tokenizer.special_token_id("image_pad").unwrap();
         let cli = crate::prompt::jinja::media_conversation_tokens(
             &tokenizer,

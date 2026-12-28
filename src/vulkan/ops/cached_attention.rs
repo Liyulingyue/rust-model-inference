@@ -311,9 +311,11 @@ impl CachedAttention {
         self.ops.write_f32(self.regions.q, q)?;
         self.ops.write_f32(self.regions.new_k, k)?;
         self.ops.write_f32(self.regions.new_v, v)?;
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         self.ops
             .record_cached_attention(&commands, self.shape, self.regions, position, rows)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.regions.output, output.len())?);
         // A later layer can fail after this layer succeeded. Replaying that batch

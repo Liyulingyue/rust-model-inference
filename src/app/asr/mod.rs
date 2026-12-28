@@ -8,6 +8,7 @@
 
 mod audio8;
 pub(crate) mod cohere_asr_v2;
+pub(crate) mod dots_scribe;
 mod funasr;
 mod vibevoice;
 
@@ -45,9 +46,13 @@ pub fn run_asr_cli(
             .metadata("general.architecture")
             .and_then(|v| v.to_string_val())
             == Some("hy_v3");
+        let is_scribe = dots_scribe::is_dots_scribe(probe.as_ref());
         drop(probe);
         if is_cohere {
             return cohere_asr_v2::run_cohere_asr_cli(options);
+        }
+        if is_scribe {
+            return dots_scribe::run_dots_scribe_cli(options, prefill_batch_size);
         }
         if options.transcript_mode.is_some() {
             return Err("--transcript-mode is only supported by Cohere Transcribe 2".into());

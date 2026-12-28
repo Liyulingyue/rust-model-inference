@@ -1,0 +1,370 @@
+{
+  "measurement_dates": ["2026-12-10", "2026-12-11", "2026-12-13", "2026-12-14"],
+  "host": "Apple M4, arm64, 16 GiB, macOS, MoltenVK 1.4.2",
+  "profile": "release-fast",
+  "oracle": "PyTorch 2.9.1 CPU, Motubrain-2.0@4480684c46293bd875de448d42e8efa349e16699",
+  "input": {
+    "request_sha256": "539b0ae54e2752990b81853e5b3804f135d2f87f229a62c8d81e5d3905b1278f",
+    "batch": 1,
+    "threads": 4,
+    "steps": 2,
+    "video_tokens": 6,
+    "action_tokens": 4,
+    "text_tokens": 3,
+    "geometry_tokens_per_layer": 3
+  },
+  "runs": [
+    {
+      "storage": "BF16 safetensors",
+      "official_cpu_sample_seconds": 184.622,
+      "rust_cpu_cli_seconds": 205.5,
+      "rust_cpu_http_seconds": 206.045,
+      "rust_auto_cli_seconds": 264.290,
+      "rust_auto_http_seconds": 288.825,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 172.772,
+      "rust_vulkan_http_seconds": 195.089,
+      "rust_vulkan_submissions_per_transport": 861,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "rust_vulkan_static_upload_bytes_per_transport": 78033011776,
+      "previous_strict_vulkan": {
+        "cli_seconds": 277.892,
+        "http_seconds": 275.453,
+        "video_relative_rmse": 0.031787671,
+        "passed": false
+      },
+      "strict_vulkan_recheck": {
+        "revision": "1e42b1d",
+        "date": "2026-12-14",
+        "policy": "vulkan",
+        "backend": "Vulkan",
+        "lto": "off",
+        "reference_sha256": "ae3df6251005e6127d4003eb2bfbb725ebf94ed953e83f17180b327c7e369fa1",
+        "cli_and_http": {
+          "video": {
+            "max_abs": 0.0914459261,
+            "relative_rmse": 0.0214796648,
+            "cosine": 0.9997713859,
+            "compared": 144
+          },
+          "action": {
+            "max_abs": 0.0585937497,
+            "relative_rmse": 0.0149355118,
+            "cosine": 0.9998885094,
+            "compared": 204
+          }
+        },
+        "transport_passed": true,
+        "passed": true
+      },
+      "previous_external_drive_vulkan_cli_seconds": 573.8,
+      "discarded_cpu_dot_contract": {
+        "video_relative_rmse": 0.048324,
+        "video_max_abs": 0.167175,
+        "vulkan_gate": "failed both transports"
+      }
+    },
+    {
+      "storage": "BF16 GGUF",
+      "official_cpu_sample_seconds": 119.185,
+      "rust_cpu_cli_seconds": 119.762,
+      "rust_cpu_http_seconds": 113.151,
+      "rust_auto_cli_seconds": 290.222,
+      "rust_auto_http_seconds": 280.811,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 243.645,
+      "rust_vulkan_http_seconds": 220.49,
+      "rust_vulkan_submissions_per_transport": 861,
+      "rust_vulkan_static_upload_bytes_per_transport": 78033011776,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "previous_strict_vulkan": {
+        "cli_seconds": 284.034,
+        "http_seconds": 284.985,
+        "video_relative_rmse": 0.031787671,
+        "passed": false
+      },
+      "strict_vulkan_recheck": {
+        "revision": "1e42b1d",
+        "date": "2026-12-13",
+        "policy": "vulkan",
+        "backend": "Vulkan",
+        "lto": "off",
+        "reference_sha256": "ae3df6251005e6127d4003eb2bfbb725ebf94ed953e83f17180b327c7e369fa1",
+        "cli_and_http": {
+          "video": {
+            "max_abs": 0.0914459261,
+            "relative_rmse": 0.0214796648,
+            "cosine": 0.9997713859,
+            "compared": 144
+          },
+          "action": {
+            "max_abs": 0.0585937497,
+            "relative_rmse": 0.0149355118,
+            "cosine": 0.9998885094,
+            "compared": 204
+          }
+        },
+        "transport_passed": true,
+        "passed": true
+      }
+    },
+    {
+      "storage": "F16 GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 368.288,
+      "rust_cpu_cli_seconds": 245.667,
+      "rust_cpu_http_seconds": 210.309,
+      "rust_auto_cli_seconds": 373.899,
+      "rust_auto_http_seconds": 277.601,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 240.611,
+      "rust_vulkan_http_seconds": 226.043,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "gates": "all six combinations passed",
+      "previous_prepared_run": {
+        "cpu": {
+          "video_max_abs": 0.00418624,
+          "gate": "failed video relative RMSE and max abs"
+        },
+        "auto": {
+          "video_max_abs": 0.00531267,
+          "gate": "failed video relative RMSE and max abs"
+        },
+        "vulkan": {
+          "cli_seconds": 175.549,
+          "http_seconds": 146.461,
+          "video_max_abs": 0.00004697,
+          "gate": "passed with F32 activations and weight-only tails"
+        }
+      }
+    },
+    {
+      "storage": "F32 GGUF",
+      "official_cpu_sample_seconds": 1413.634,
+      "rust_cpu_cli_seconds": 223.612,
+      "rust_cpu_http_seconds": 218.683,
+      "rust_auto_cli_seconds": 498.165,
+      "rust_auto_http_seconds": 471.823,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 495.127,
+      "rust_vulkan_http_seconds": 494.985,
+      "rust_vulkan_submissions_per_transport": 861,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "rust_vulkan_static_upload_bytes_per_transport": 156066022464,
+      "gates": "all six combinations passed with the GGUF staged on the internal SSD",
+      "previous_external_drive_run": {
+        "official_cpu_sample_seconds": 768.698,
+        "rust_cpu_cli_seconds": 400.419,
+        "rust_cpu_http_seconds": 412.062,
+        "rust_auto_cli_seconds": 798.237,
+        "rust_auto_http_status": "client request timed out at 1800 s",
+        "rust_vulkan_status": "CLI and HTTP projection fence timeout"
+      }
+    },
+    {
+      "storage": "Q4_0 GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 245.808,
+      "rust_cpu_cli_seconds": 77.413,
+      "rust_cpu_http_seconds": 75.889,
+      "rust_auto_cli_seconds": 148.645,
+      "rust_auto_http_seconds": 129.691,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 256.251,
+      "rust_vulkan_http_seconds": 163.284,
+      "rust_vulkan_submissions_per_transport": 861,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "rust_vulkan_static_upload_bytes_per_transport": 21948645952,
+      "gates": "all six combinations passed",
+      "previous_q8_0_activation_run": {
+        "rust_cpu_cli_seconds": 82.324,
+        "rust_cpu_http_seconds": 82.719,
+        "video_max_abs": 0.153311,
+        "cpu_gate": "failed video max abs"
+      }
+    },
+    {
+      "storage": "Q8_0 GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 160.457,
+      "rust_cpu_cli_seconds": 68.449,
+      "rust_cpu_http_seconds": 73.768,
+      "rust_auto_cli_seconds": 95.451,
+      "rust_auto_http_seconds": 83.344,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 84.035,
+      "rust_vulkan_http_seconds": 93.032,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "gates": "all six combinations passed"
+    },
+    {
+      "storage": "Q4_1 GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 107.814,
+      "rust_cpu_cli_seconds": 37.087,
+      "rust_cpu_http_seconds": 37.425,
+      "rust_auto_cli_seconds": 58.011,
+      "rust_auto_http_seconds": 57.513,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 62.351,
+      "rust_vulkan_http_seconds": 59.221,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "gates": "all six combinations passed"
+    },
+    {
+      "storage": "Q4_K GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 141.176,
+      "rust_cpu_cli_seconds": 47.274,
+      "rust_cpu_http_seconds": 50.819,
+      "rust_auto_cli_seconds": 101.688,
+      "rust_auto_http_seconds": 90.508,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 107.468,
+      "rust_vulkan_http_seconds": 107.742,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "gates": "all six combinations passed"
+    },
+    {
+      "storage": "Q5_K GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 178.035,
+      "rust_cpu_cli_seconds": 64.828,
+      "rust_cpu_http_seconds": 65.158,
+      "rust_auto_cli_seconds": 136.952,
+      "rust_auto_http_seconds": 136.332,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 151.507,
+      "rust_vulkan_http_seconds": 146.047,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "gates": "all six combinations passed"
+    },
+    {
+      "storage": "Q6_K GGUF",
+      "activations": "F32, weight-only projections",
+      "official_cpu_sample_seconds": 150.691,
+      "rust_cpu_cli_seconds": 65.322,
+      "rust_cpu_http_seconds": 71.402,
+      "rust_auto_cli_seconds": 142.792,
+      "rust_auto_http_seconds": 133.404,
+      "rust_auto_device_linears_per_transport": 642,
+      "rust_auto_device_attention_per_transport": 96,
+      "rust_vulkan_cli_seconds": 154.803,
+      "rust_vulkan_http_seconds": 153.185,
+      "rust_vulkan_device_linears_per_transport": 764,
+      "rust_vulkan_device_attention_per_transport": 96,
+      "gates": "all six combinations passed"
+    }
+  ],
+  "timing_note": "Non-exclusive wall times. CLI includes startup and load. HTTP includes request parsing and sampling. The official sampler timing excludes load. Rust used external weights for Q4_0, the revised F16 runs and the native BF16 CPU runs. It used internal SSD staging for native BF16 Auto and Vulkan, F32, BF16 GGUF and the other packed formats. Vulkan reloads each block for each sampling step. Weight transfers and small GPU dispatches limit throughput.",
+  "observation_replay": {
+    "storage": "Q4_0 GGUF",
+    "request_sha256": "7fa1b80fe0d8d228b4e700dc89a6020fe3789076826ddd3803242d7b1ac11fab",
+    "request_bytes": 228723138,
+    "steps": 1,
+    "video_tokens": 2664,
+    "observed_video_tokens": 666,
+    "action_tokens": 24,
+    "text_tokens": 154,
+    "geometry_tokens_per_layer": 2160,
+    "geometry_layers": 8,
+    "official_threads": 2,
+    "rust_threads": 4,
+    "official_cpu_sample_seconds": 130.655,
+    "rust_cpu_cli_seconds": 1168.3,
+    "rust_cpu_http_seconds": 1360.684,
+    "vulkan": {
+      "revision": "1e42b1d",
+      "policy": "vulkan",
+      "backend": "Vulkan",
+      "reference_sha256": "889a7c8320ed159e0c80827eb60f9ce6ff002891b460835aa72438fc40266e1a",
+      "device_linears_per_transport": 5116,
+      "device_attention_per_transport": 48,
+      "submissions_per_transport": 5428,
+      "cli_seconds": 329.045,
+      "http_seconds": 289.403,
+      "video_relative_rmse": 2.7746838e-6,
+      "video_max_abs": 3.4114392e-5,
+      "action_relative_rmse": 3.3911979e-6,
+      "action_max_abs": 6.9460052e-6,
+      "both_transports_passed": true
+    },
+    "note": "Includes concurrent host workloads. These timings use different thread counts."
+  },
+  "default_steps_replay": {
+    "revision": "1e42b1d",
+    "storage": "Q4_0 GGUF",
+    "model_sha256": "58f65d9be8fc5194ea50ad975623f1be7b091bded94a9cadf96ee90fe1ce44e5",
+    "input": "same encoded three-camera fixture and noise as observation_replay, steps omitted",
+    "request_sha256": "19b262e2d8fb4dfffb70329a6ac885914f5501d0f4e48744e99acbab397b58ca",
+    "request_bytes": 228723128,
+    "official_request_sha256": "55acd481af4c49014a46921cbe20e5a76ac92ccd2742c84b877e04937f2b07e4",
+    "reference_sha256": "6bd2fa31190190babeb82f82e9ea07e25a2c721e6da674fc44159307e6c4b8ca",
+    "official_steps": 30,
+    "official_threads": 4,
+    "rust_threads": 4,
+    "official_cpu_wall_seconds_including_trace": 2873.320,
+    "policy": "vulkan",
+    "backend": "Vulkan projections and attention, CPU updates",
+    "cli_seconds": 3265.658,
+    "http_seconds": 3327.856,
+    "http_status": 200,
+    "device_linears_per_transport": 153480,
+    "device_attention_per_transport": 1440,
+    "submissions_per_transport": 162811,
+    "static_upload_bytes_per_transport": 329229674048,
+    "cli_and_http": {
+      "generated_video": {"compared": 95904, "relative_rmse": 6.0341146e-6, "max_abs": 2.5458701e-4},
+      "valid_action": {"compared": 1248, "relative_rmse": 1.5709867e-6, "max_abs": 5.9877805e-6},
+      "transport_max_abs": 0,
+      "passed": true
+    }
+  },
+  "native_observation_replay": {
+    "revision": "1e42b1d",
+    "storage": "Q4_0 GGUF",
+    "input": "synthetic Astribot S1, three inline PNGs, released encoders, explicit PyTorch noise seed 42",
+    "request_sha256": "4f4efd26275a91a1eda9ebdc64251f68966d860403a3f9549c534e6e8048ad86",
+    "request_bytes": 1583179,
+    "steps": 1,
+    "threads": 4,
+    "policy": "auto",
+    "backend": "Vulkan and CPU",
+    "cli_and_http": {
+      "device_linears": {"text": 882, "da3": 873, "wam": 5069},
+      "device_attention": {"text": 42, "da3": 56, "wam": 48},
+      "observed_relative_rmse": 9.5362251e-7,
+      "generated_relative_rmse": 1.1317657e-5,
+      "generated_max_abs": 7.0571899e-5,
+      "action_relative_rmse": 5.9249824e-6,
+      "action_max_abs": 1.6331673e-5,
+      "decoded_action_values": 600,
+      "decoded_action_max_abs": 0,
+      "decoded_rgb_values": 6649344,
+      "decoded_rgb_max_abs": 1,
+      "decoded_rgb_rmse": 0.0079381191,
+      "passed": true
+    },
+    "cli_approx_seconds": 698,
+    "server_start_to_response_approx_seconds": 618,
+    "timing_source": "Log creation to output modification time. Server time includes startup and admission checks. Original outputs regraded after the CPU VAE oracle process exited with SIGBUS."
+  }
+}

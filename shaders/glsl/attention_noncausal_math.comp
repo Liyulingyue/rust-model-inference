@@ -1,0 +1,86 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint q_word; uint k_word; uint v_word; uint output_word;
+    uint queries; uint keys; uint q_heads; uint kv_heads; uint dim;
+    float scale; float softcap;
+} pc;
+
+const uint LANES = 64u;
+const uint KEY_BLOCK = 512u;
+shared float query_values[1024];
+shared float probabilities[KEY_BLOCK];
+shared float reductions[LANES];
+shared float running_max;
+shared float denominator;
+shared float rescale;
+
+void main() {
+    uint query = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (query >= pc.queries) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.z;
+    uint kv_head = head / (pc.q_heads / pc.kv_heads);
+    uint query_offset = (query * pc.q_heads + head) * pc.dim;
+    for (uint d = lane; d < pc.dim; d += LANES) {
+        query_values[d] = uintBitsToFloat(arena.data[pc.q_word + query_offset + d]);
+    }
+    float output_value[16];
+    for (uint i = 0u; i < 16u; i++) output_value[i] = 0.0;
+    if (lane == 0u) {
+        running_max = -3.402823466e38;
+        denominator = 0.0;
+    }
+    barrier();
+    for (uint start = 0u; start < pc.keys; start += KEY_BLOCK) {
+        uint live = min(KEY_BLOCK, pc.keys - start);
+        float best = running_max;
+        for (uint offset = lane; offset < live; offset += LANES) {
+            uint key_offset = ((start + offset) * pc.kv_heads + kv_head) * pc.dim;
+            float score = 0.0;
+            for (uint d = 0u; d < pc.dim; d++) {
+                float k = uintBitsToFloat(arena.data[pc.k_word + key_offset + d]);
+                score = fma(query_values[d], k, score);
+            }
+            score = pc.softcap * tanh((score * pc.scale) / pc.softcap);
+            probabilities[offset] = score;
+            best = max(best, score);
+        }
+        reductions[lane] = best;
+        barrier();
+        if (lane == 0u) {
+            float next_max = reductions[0];
+            for (uint i = 1u; i < LANES; i++) next_max = max(next_max, reductions[i]);
+            rescale = exp(running_max - next_max);
+            running_max = next_max;
+        }
+        barrier();
+        float sum = 0.0;
+        for (uint offset = lane; offset < live; offset += LANES) {
+            float p = exp(probabilities[offset] - running_max);
+            sum += p;
+            probabilities[offset] = p;
+        }
+        reductions[lane] = sum;
+        barrier();
+        if (lane == 0u) {
+            denominator *= rescale;
+            for (uint i = 0u; i < LANES; i++) denominator += reductions[i];
+        }
+        for (uint d = lane; d < pc.dim; d += LANES) {
+            uint i = d / LANES;
+            float acc = output_value[i] * rescale;
+            for (uint offset = 0u; offset < live; offset++) {
+                uint index = ((start + offset) * pc.kv_heads + kv_head) * pc.dim + d;
+                acc = fma(probabilities[offset], uintBitsToFloat(arena.data[pc.v_word + index]), acc);
+            }
+            output_value[i] = acc;
+        }
+        barrier();
+    }
+    for (uint d = lane; d < pc.dim; d += LANES) {
+        arena.data[pc.output_word + query_offset + d] = floatBitsToUint(output_value[d / LANES] / denominator);
+    }
+}

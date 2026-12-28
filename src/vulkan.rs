@@ -33,6 +33,8 @@ pub(crate) mod matmul_q4k;
 #[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
+mod memory_budget;
+#[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
 pub(crate) mod ops;
@@ -214,6 +216,17 @@ pub struct VulkanContext {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// A second command buffer, fence and lock.
+    ///
+    /// The first command buffer belongs to every other path, and its lock
+    /// is held from the beginning of a recording to the end of the wait:
+    /// the buffer must not be recorded again while the device is still
+    /// running it. A second buffer with a second lock lets the Qwen4
+    /// chain record the next layer into it while the device runs the
+    /// current one, which is what hides the host's recording time.
+    secondary_command_buffer: vk::CommandBuffer,
+    secondary_fence: vk::Fence,
+    secondary_mutex: Mutex<CommandSubmission>,
     /// Weights keyed by (data_ptr, byte_len); mmap slices are stable, so the
     /// first matmul over a tensor uploads it and every later call is a hit.
     weight_cache: Mutex<HashMap<(usize, usize), GpuBuffer>>,
@@ -221,6 +234,13 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead, and this flag keeps that fact out
+    /// of the arenas.
+    tiled_q4_k_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -578,9 +598,14 @@ impl VulkanContext {
                 match Self::create_candidate_resources(&instance, &candidate) {
                     Ok(resources) => {
                         eprintln!(
-                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {})",
+                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {}, shader f64: {})",
                             candidate.name,
                             if candidate.integer_dot_product {
+                                "supported"
+                            } else {
+                                "unavailable"
+                            },
+                            if candidate.shader_float64 {
                                 "supported"
                             } else {
                                 "unavailable"
@@ -595,15 +620,38 @@ impl VulkanContext {
                         // because a query pool cannot be resized and the
                         // marks of a submission are written into it.
                         let timestamp_capacity = 512u32;
+                        // Two command buffers, two halves of the pool: the
+                        // marks of a submission must not be reset by the
+                        // other buffer's recording.
                         let timestamp_pool = if candidate.limits.timestamp_period > 0.0 {
                             let info = vk::QueryPoolCreateInfo::default();
                             let mut info = info;
                             info.query_type = vk::QueryType::TIMESTAMP;
-                            info.query_count = timestamp_capacity;
+                            info.query_count = timestamp_capacity * 2;
                             info.flags = vk::QueryPoolCreateFlags::empty();
                             resources.device.create_query_pool(&info, None).ok()
                         } else {
                             None
+                        };
+                        // The second command buffer and fence, for the
+                        // chain that records the next layer while the
+                        // device runs the current one.
+                        let (secondary_command_buffer, secondary_fence) = unsafe {
+                            let buffers = resources
+                                .device
+                                .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
+                                    s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
+                                    p_next: std::ptr::null(),
+                                    command_pool: resources.command_pool,
+                                    level: vk::CommandBufferLevel::PRIMARY,
+                                    command_buffer_count: 1,
+                                })
+                                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            let fence = resources
+                                .device
+                                .create_fence(&vk::FenceCreateInfo::default(), None)
+                                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            (buffers[0], fence)
                         };
                         return Ok(Self {
                             entry: std::mem::ManuallyDrop::new(entry),
@@ -622,8 +670,12 @@ impl VulkanContext {
                             command_pool: resources.command_pool,
                             command_buffer: resources.command_buffer,
                             fence: resources.fence,
+                            secondary_command_buffer,
+                            secondary_fence,
+                            secondary_mutex: Mutex::new(CommandSubmission::default()),
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            tiled_q4_k_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -808,7 +860,7 @@ impl VulkanContext {
         submission: &mut CommandSubmission,
     ) -> Result<(), VulkanError> {
         let before = self.submission_count();
-        let result = self.submit_commands(submission);
+        let result = self.submit_commands(submission, self.command_buffer, self.fence);
         self.counters
             .transfer_submissions
             .fetch_add(self.submission_count() - before, Ordering::Relaxed);
@@ -846,21 +898,23 @@ impl VulkanContext {
     }
 
     /// Caller holds mutex, from recovery through submission.
-    fn begin_commands(&self, submission: &mut CommandSubmission) -> Result<(), VulkanError> {
+    fn begin_commands(
+        &self,
+        submission: &mut CommandSubmission,
+        command: vk::CommandBuffer,
+        mark_base: u32,
+    ) -> Result<(), VulkanError> {
         self.recover_commands(submission)?;
         let t = std::time::Instant::now();
         unsafe {
             self.device
-                .reset_command_buffer(
-                    self.command_buffer,
-                    vk::CommandBufferResetFlags::RELEASE_RESOURCES,
-                )
+                .reset_command_buffer(command, vk::CommandBufferResetFlags::RELEASE_RESOURCES)
                 .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
             #[cfg(test)]
             self.command_resets.fetch_add(1, Ordering::Relaxed);
             self.device
                 .begin_command_buffer(
-                    self.command_buffer,
+                    command,
                     &vk::CommandBufferBeginInfo::builder()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
@@ -868,16 +922,16 @@ impl VulkanContext {
         }?;
         // Host writes must become visible before the dispatches that consume
         // them, including writes made while this command buffer is recording.
-        unsafe { self.host_write_barrier(self.command_buffer) };
+        unsafe { self.host_write_barrier(command) };
         // The marks of this command buffer write into the query pool, so
         // the pool starts without results.
         if let Some(pool) = self.timestamp_pool {
             if crate::vulkan::ops::timestamps_enabled() {
                 unsafe {
                     self.device.cmd_reset_query_pool(
-                        self.command_buffer,
+                        command,
                         pool,
-                        0,
+                        mark_base,
                         self.timestamp_capacity,
                     );
                 }
@@ -891,7 +945,12 @@ impl VulkanContext {
         Ok(())
     }
 
-    fn submit_commands(&self, submission: &mut CommandSubmission) -> Result<(), VulkanError> {
+    fn submit_commands(
+        &self,
+        submission: &mut CommandSubmission,
+        command: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), VulkanError> {
         #[cfg(feature = "vulkan")]
         if ops::dispatch_log_enabled() {
             ops::dispatch_log_new_epoch();
@@ -900,20 +959,20 @@ impl VulkanContext {
         let result = (|| -> Result<(), VulkanError> {
             unsafe {
                 self.device
-                    .end_command_buffer(self.command_buffer)
+                    .end_command_buffer(command)
                     .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
                 self.device
-                    .reset_fences(std::slice::from_ref(&self.fence))
+                    .reset_fences(std::slice::from_ref(&fence))
                     .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
                 let submit = vk::SubmitInfo::builder()
-                    .command_buffers(std::slice::from_ref(&self.command_buffer))
+                    .command_buffers(std::slice::from_ref(&command))
                     .build();
                 // queue_submit can fail without proving no work was accepted.
                 submission.submit(|| {
                     let t1 = std::time::Instant::now();
                     unsafe {
                         self.device
-                            .queue_submit(self.queue, &[submit], self.fence)
+                            .queue_submit(self.queue, &[submit], fence)
                             .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
                     }
                     self.submission_count.fetch_add(1, Ordering::Relaxed);
@@ -926,11 +985,7 @@ impl VulkanContext {
                     // Allow driver JIT, preserving the existing 60-second timeout.
                     unsafe {
                         self.device
-                            .wait_for_fences(
-                                std::slice::from_ref(&self.fence),
-                                true,
-                                60_000_000_000,
-                            )
+                            .wait_for_fences(std::slice::from_ref(&fence), true, 60_000_000_000)
                             .map_err(fence_wait_error)?;
                     }
                     let t3 = std::time::Instant::now();
@@ -958,11 +1013,97 @@ impl VulkanContext {
         result
     }
 
+    /// Submit without waiting, for the chain that records the next layer
+    /// while the device runs the current one.
+    ///
+    /// The wait is a separate call there: the host has work to do before
+    /// it waits, and the work is what the device overlaps with.
+    fn submit_commands_nowait(
+        &self,
+        submission: &mut CommandSubmission,
+        command: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), VulkanError> {
+        #[cfg(feature = "vulkan")]
+        if ops::dispatch_log_enabled() {
+            ops::dispatch_log_new_epoch();
+        }
+        let t0 = std::time::Instant::now();
+        let result = (|| -> Result<(), VulkanError> {
+            unsafe {
+                self.device
+                    .end_command_buffer(command)
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                self.device
+                    .reset_fences(std::slice::from_ref(&fence))
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                let submit = vk::SubmitInfo::builder()
+                    .command_buffers(std::slice::from_ref(&command))
+                    .build();
+                // queue_submit can fail without proving no work was accepted.
+                submission.submit(|| {
+                    let t1 = std::time::Instant::now();
+                    unsafe {
+                        self.device
+                            .queue_submit(self.queue, &[submit], fence)
+                            .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                    }
+                    self.submission_count.fetch_add(1, Ordering::Relaxed);
+                    let t2 = std::time::Instant::now();
+                    if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+                        SUBMIT_TRACE
+                            .submit
+                            .fetch_add(t2.duration_since(t1).as_micros() as u64, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+            }
+        })();
+        if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+            SUBMIT_TRACE.count.fetch_add(1, Ordering::Relaxed);
+            SUBMIT_TRACE
+                .record
+                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Wait for a submission that was made without waiting.
+    fn wait_fence(&self, fence: vk::Fence) -> Result<(), VulkanError> {
+        let t = std::time::Instant::now();
+        unsafe {
+            self.device
+                .wait_for_fences(std::slice::from_ref(&fence), true, 60_000_000_000)
+                .map_err(fence_wait_error)?;
+        }
+        if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+            SUBMIT_TRACE
+                .wait
+                .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// The device's memory heaps, for the record.
     ///
     /// The expert tables are 34.2 GB, and the whole-layer path wants the
     /// attention weights and the states on top of them. Whether that fits
     /// is a question about the heaps, not about the arithmetic.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn max_compute_work_group_invocations(&self) -> u32 {
+        self.limits.max_compute_work_group_invocations
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn max_compute_shared_memory_size(&self) -> u32 {
+        self.limits.max_compute_shared_memory_size
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn min_storage_buffer_offset_alignment(&self) -> u64 {
+        self.limits.min_storage_buffer_offset_alignment
+    }
+
     #[cfg(feature = "vulkan")]
     pub(crate) fn memory_report(&self) -> String {
         unsafe {
@@ -1384,7 +1525,7 @@ impl VulkanContext {
         debug_assert_eq!(input_q8.len(), n_in);
         debug_assert_eq!(input_scales.len(), blocks_per_row);
         debug_assert_eq!(output.len(), n_out);
-        self.begin_commands(&mut submission)?;
+        self.begin_commands(&mut submission, self.command_buffer, 0)?;
 
         // 1. Weight buffer: cache by (ptr, len); upload on first sight.
         let weight_buffer = self.weight_for(weight)?;
@@ -1446,7 +1587,7 @@ impl VulkanContext {
         self.device
             .cmd_dispatch(self.command_buffer, groups_x, groups_y, 1);
 
-        self.submit_commands(&mut submission)?;
+        self.submit_commands(&mut submission, self.command_buffer, self.fence)?;
         self.completed_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
 
@@ -1693,6 +1834,18 @@ impl VulkanContext {
         let pipelines = crate::vulkan::ops::build_operator_pipelines(self)?;
         *cached = Some(pipelines.clone());
         Ok(pipelines)
+    }
+
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn tiled_q4_k_compiled(&self) -> bool {
+        self.tiled_q4_k_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn set_tiled_q4_k_compiled(&self, compiled: bool) {
+        self.tiled_q4_k_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Force the host side cache of a mapped range out to the device.
@@ -2094,7 +2247,7 @@ impl VulkanContext {
                 .mutex
                 .lock()
                 .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
-            self.begin_commands(&mut submission)?;
+            self.begin_commands(&mut submission, self.command_buffer, 0)?;
             self.record_buffer_copy(
                 self.command_buffer,
                 staging_buffer,
@@ -2204,7 +2357,7 @@ impl VulkanContext {
                 .mutex
                 .lock()
                 .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
-            self.begin_commands(&mut submission)?;
+            self.begin_commands(&mut submission, self.command_buffer, 0)?;
             self.record_buffer_copy(self.command_buffer, host, arena, 0, 0, size as u64);
             self.submit_transfer_commands(&mut submission)
         })();
@@ -2395,6 +2548,29 @@ impl VulkanContext {
             command,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&barrier),
+            &[],
+            &[],
+        );
+    }
+
+    /// Make the device's writes visible to the host.
+    ///
+    /// The host reads a mapped arena straight out of its mapping, and the
+    /// device wrote it. A fence wait alone leaves the write in the device's
+    /// cache on a device whose host memory is cached on the device side too,
+    /// and the host then reads the previous contents of the range it asked
+    /// for. The barrier says the writes reach the host.
+    pub(crate) unsafe fn host_read_barrier(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
             vk::DependencyFlags::empty(),
             std::slice::from_ref(&barrier),
             &[],

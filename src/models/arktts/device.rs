@@ -542,7 +542,9 @@ impl Graph {
                 pending = 0;
             }
         }
-        if let Some(c) = commands {
+        if let Some(mut c) = commands {
+            // The host reads what this submission writes.
+            c.host_reads_arena();
             c.submit_and_wait().map_err(err)?;
         }
         Ok(())

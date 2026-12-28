@@ -36,6 +36,8 @@ const MOE_REDUCE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_reduce.
 /// The shared expert's term, scaled by its gate and added to the routed
 /// output.
 const SIGMOID_SCALE_ADD: &[u8] = include_bytes!("../../../shaders/bin/sigmoid_scale_add.spv");
+/// One F32 dot in the host's left-to-right order, and the sigmoid of it.
+const F32_DOT_SCALE: &[u8] = include_bytes!("../../../shaders/bin/f32_dot_scale.spv");
 
 /// One stage of the routed experts, for the benchmarks that time the parts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,7 +254,9 @@ struct SharedLayer {
     /// The down projection.
     down: OperatorBindings,
     /// The gate: `gate_inp_shexp`, an F32 vector of the input width.
-    gate_inp: OperatorBindings,
+    ///
+    /// It is on the device only when the device scales the shared term.
+    gate_inp: Option<OperatorBindings>,
     /// The width of the shared expert's intermediate.
     n_ff: usize,
 }
@@ -272,6 +276,8 @@ struct MoeLayer {
     down_flat: bool,
     /// The shared expert, when the model has one.
     shared: Option<SharedLayer>,
+    /// The shared expert's gate, an F32 vector of the input width.
+    shared_gate_inp: Option<Vec<f32>>,
 }
 
 /// The routed experts of a model, resident on the device.
@@ -336,8 +342,19 @@ pub(crate) struct MoeRuntime {
     shared_term: ArenaRegion,
     /// The shared expert's gate: one value per token.
     shared_gate_value: ArenaRegion,
+    /// The shared expert's scale: one value per token.
+    shared_scale_value: ArenaRegion,
     /// The kernel that scales the shared term and adds it to the output.
     scale_add: usize,
+    /// The kernel that dots a row in the host's left-to-right order.
+    dot_sequential: usize,
+    /// The device scales the shared term itself.
+    ///
+    /// The host's scale is the host's `expf` and the host's left-to-right
+    /// gate dot; the device can reproduce both, but it needs the F32 gate
+    /// and a sequential dot kernel. With the scale on the host the device
+    /// only does the two projections.
+    shared_scale_on_device: bool,
 }
 
 impl MoeRuntime {
@@ -422,6 +439,7 @@ impl MoeRuntime {
         let shared_up = f32_region(&mut layout.size, rows * n_ff_shexp.max(1))?;
         let shared_term = f32_region(&mut layout.size, rows * width)?;
         let shared_gate_value = f32_region(&mut layout.size, rows)?;
+        let shared_scale_value = f32_region(&mut layout.size, rows)?;
         // One descriptor set per weight group of every layer, and a few
         // spare for the callers that bind their own. A layer has six
         // groups: the router, the routed gate and up, the routed down,
@@ -532,7 +550,7 @@ impl MoeRuntime {
                     layer.shared_down,
                     layer.shared_gate_inp.as_ref(),
                 ) {
-                    (Some(gate_bytes), Some(up_bytes), Some(down_bytes), Some(gate_inp)) => {
+                    (Some(gate_bytes), Some(up_bytes), Some(down_bytes), gate_inp) => {
                         let gate_buffer = buffers.upload_parallel(gate_bytes)?;
                         let up_buffer = buffers.upload_parallel(up_bytes)?;
                         let gate_up = runtime.ops.bind_weight_buffers(
@@ -544,14 +562,20 @@ impl MoeRuntime {
                             .ops
                             .bind_weight_buffers(&[down_buffer], &[layer.shared_format])?;
                         // The gate is F32: the host's dot is over the f32
-                        // activation, and the device reads the same row. It is
-                        // one output row, so the sequential F32 kernel would
-                        // spend the whole dot in a single lane; the tiled
-                        // float kernel spreads it over 32.
-                        let gate_buffer = buffers.upload_f32_transposed(gate_inp, width)?;
-                        let gate_inp = runtime
-                            .ops
-                            .bind_weight_buffers(&[gate_buffer], &[GpuWeightFormat::F32])?;
+                        // activation, and the device reads the same row.
+                        // The gate is on the device only when the device
+                        // scales the shared term.
+                        let gate_inp =
+                            match gate_inp {
+                                Some(gate_inp) => {
+                                    let gate_buffer = buffers.upload_f32(gate_inp)?;
+                                    Some(runtime.ops.bind_weight_buffers(
+                                        &[gate_buffer],
+                                        &[GpuWeightFormat::F32],
+                                    )?)
+                                }
+                                None => None,
+                            };
                         Some(SharedLayer {
                             gate_up,
                             down,
@@ -559,7 +583,7 @@ impl MoeRuntime {
                             n_ff: layer.n_ff_shexp,
                         })
                     }
-                    (None, None, None, None) => None,
+                    (None, None, None, _) => None,
                     _ => return Err(shape("the shared expert's weights do not agree")),
                 };
                 built.push(MoeLayer {
@@ -571,6 +595,7 @@ impl MoeRuntime {
                     gate_up,
                     down,
                     shared,
+                    shared_gate_inp: layer.shared_gate_inp.clone(),
                 });
             }
             Ok::<(), VulkanError>(())
@@ -580,6 +605,7 @@ impl MoeRuntime {
         let route = runtime.ops.add_shader(MOE_ROUTE)?;
         let reduce = runtime.ops.add_shader(MOE_REDUCE)?;
         let scale_add = runtime.ops.add_shader(SIGMOID_SCALE_ADD)?;
+        let dot_sequential = runtime.ops.add_shader(F32_DOT_SCALE)?;
         // The flag the reduction raises when a routed output is not finite.
         // It starts at zero, and it is sticky: the first failure is the one
         // that matters, so the flag is never cleared.
@@ -623,8 +649,28 @@ impl MoeRuntime {
             shared_up,
             shared_term,
             shared_gate_value,
+            shared_scale_value,
             scale_add,
+            dot_sequential,
+            shared_scale_on_device: false,
         })
+    }
+
+    /// Whether the device scales the shared term itself.
+    ///
+    /// The device can reproduce the host's scale -- glibc's `expf` is
+    /// transcribed in `glibc_expf.glsl`, and the gate's dot follows the
+    /// host's left-to-right order -- but it needs the F32 gate and a
+    /// sequential dot kernel. With the scale on the host the device only
+    /// does the two projections, and the host scales the term it reads
+    /// back.
+    pub(crate) fn set_shared_scale_on_device(&mut self, on: bool) {
+        self.shared_scale_on_device = on;
+    }
+
+    /// Whether the device scales the shared term itself.
+    pub(crate) fn shared_scale_on_device(&self) -> bool {
+        self.shared_scale_on_device
     }
 
     /// The width of the widest activation the scratch holds.
@@ -1006,14 +1052,21 @@ impl MoeRuntime {
         Ok(())
     }
 
-    /// Record the shared expert of one layer.
+    /// Record the shared expert's two projections of one layer.
     ///
     /// The shared expert is a dense gated FFN that every token goes
-    /// through: the gate projection reads the block input, the gate and
-    /// the up projections read it as well, and the down projection reads
-    /// their product. The term is scaled by the sigmoid of the gate and
-    /// added to the routed output, so the layer's output is complete on
-    /// the device and the host never carries it.
+    /// through: the gate and the up projections read the block input, and
+    /// the down projection reads their product. That product is the
+    /// shared expert's *term*; the host scales it by the sigmoid of the
+    /// shared expert's gate and adds it to the routed output.
+    ///
+    /// The scale stays on the host because the host's `expf` and the
+    /// device's exponential differ by an ulp on some arguments, and the
+    /// scale multiplies the whole row: an ulp there reaches the residual,
+    /// where the sparse attention's block selection can turn it into a
+    /// different answer. The projections are the expensive part, and the
+    /// device computes them with the same kernels and the same reduction
+    /// order the host uses, so the term is the host's term.
     pub(crate) fn record_shared_expert(
         &self,
         commands: &super::TokenCommands<'_>,
@@ -1033,18 +1086,12 @@ impl MoeRuntime {
         }
         let op = &self.runtime.ops;
         let n_ff = shared.n_ff;
-        // The gate: an F32 dot of the block input with the gate weight.
-        // The host computes the same dot over the same row, so the two
-        // scale alike.
-        op.record_transposed_float_matmul_rows(
-            commands,
-            shared.gate_inp,
-            self.input,
-            &[(self.shared_gate_value, 1, 4)],
-            self.width,
-            rows,
-            self.width,
-        )?;
+        // With the scale on the device, the gate is the device's too: the
+        // host's dot is a scalar left-to-right accumulation, and the
+        // device's sequential kernel keeps that order.
+        if self.shared_scale_on_device {
+            self.record_shared_gate(commands, layer, rows)?;
+        }
         // The gate and the up projection of the shared expert.
         {
             let outputs = [
@@ -1094,7 +1141,79 @@ impl MoeRuntime {
                 n_ff,
             )?;
         }
-        // The routed output plus the scaled shared term.
+        // The scale and the addition, when the device owns them: the
+        // routed output leaves the device with the shared term in it.
+        if self.shared_scale_on_device {
+            self.record_shared_scale_add(commands, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Record the shared expert's gate: one F32 dot per row.
+    ///
+    /// The order is the host's: the products are rounded one at a time and
+    /// added to the running total from the left. A tree gives a different
+    /// last bit, and the gate is scaled by a sigmoid and multiplied into a
+    /// whole row.
+    fn record_shared_gate(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        layer: &MoeLayer,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let Some(shared) = layer.shared.as_ref() else {
+            return Ok(());
+        };
+        let Some(gate_inp) = shared.gate_inp.as_ref() else {
+            return Err(shape("the shared expert's gate is not on the device"));
+        };
+        let op = &self.runtime.ops;
+        let push = [
+            op.f32_rows_word(
+                self.input,
+                rows,
+                self.width,
+                self.width,
+                "Qwen4 shared expert input",
+            )?,
+            0,
+            op.f32_rows_word(
+                self.shared_gate_value,
+                rows,
+                1,
+                1,
+                "Qwen4 shared expert gate",
+            )?,
+            op.f32_rows_word(
+                self.shared_scale_value,
+                rows,
+                1,
+                1,
+                "Qwen4 shared expert scale",
+            )?,
+            super::as_u32(self.width, "Qwen4 shared expert width")?,
+            super::as_u32(rows, "Qwen4 shared expert rows")?,
+            super::as_u32(self.width, "Qwen4 shared expert stride")?,
+        ];
+        // One workgroup per row, the row in z: the dot is one lane's work
+        // and the sigmoid is f64, so a row's scale is computed once.
+        let grid = super::row_dispatch(1, rows, &op.context.limits)?;
+        op.record_custom(commands, self.dot_sequential, Some(*gate_inp), &push, grid)?;
+        Ok(())
+    }
+
+    /// Scale the shared term with its gate and add it to the routed output.
+    ///
+    /// The scale is the host's sigmoid of the host's gate, and the
+    /// shader's exponential is glibc's `expf`, transcribed: the host's
+    /// `f32::exp` is glibc's `expf`, and the two must agree to the last
+    /// bit, because the scale multiplies a whole row.
+    fn record_shared_scale_add(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let op = &self.runtime.ops;
         let push = [
             op.f32_rows_word(
                 self.output,
@@ -1111,19 +1230,49 @@ impl MoeRuntime {
                 "Qwen4 shared expert term",
             )?,
             op.f32_rows_word(
-                self.shared_gate_value,
+                self.shared_scale_value,
                 rows,
                 1,
                 1,
-                "Qwen4 shared expert gate",
+                "Qwen4 shared expert scale",
             )?,
             super::as_u32(self.width, "Qwen4 MoE width")?,
-            super::as_u32(rows, "Qwen4 shared expert rows")?,
-            super::as_u32(self.width, "Qwen4 shared expert stride")?,
+            super::as_u32(rows, "Qwen4 MoE rows")?,
+            super::as_u32(self.width, "Qwen4 MoE stride")?,
         ];
         let grid = super::row_dispatch(self.width.div_ceil(64), rows, &op.context.limits)?;
         op.record_linear_dispatch(commands, self.scale_add, op.arena_bindings, &push, grid);
         Ok(())
+    }
+
+    /// The shared expert's gate, one value per row.
+    pub(crate) fn shared_gate_read(&self, rows: usize) -> Result<Vec<f32>, VulkanError> {
+        Ok(self
+            .runtime
+            .ops
+            .read_f32(self.shared_gate_value, rows)?
+            .to_vec())
+    }
+
+    /// The shared expert's scale, one value per row.
+    pub(crate) fn shared_scale_read(&self, rows: usize) -> Result<Vec<f32>, VulkanError> {
+        Ok(self
+            .runtime
+            .ops
+            .read_f32(self.shared_scale_value, rows)?
+            .to_vec())
+    }
+
+    /// The shared expert's term, before the gate scales it.
+    ///
+    /// The host reads it back and applies the scale: the scale is a
+    /// sigmoid, and the host's `expf` is not the device's exponential.
+    pub(crate) fn shared_term_read(&self, rows: usize) -> Result<Vec<f32>, VulkanError> {
+        Ok(self
+            .runtime
+            .ops
+            .read_f32(self.shared_term, rows * self.width)?
+            .to_vec())
     }
 
     /// Record the reduction of the selected experts.
@@ -1762,16 +1911,32 @@ mod tests {
         assert!(worst <= 1e-3, "device and host disagree: {worst}");
     }
 
-    /// The shared expert on the device, against the host's formula.
+    /// The shared expert's term on the device, against the host's formula.
     ///
     /// The device reads the same block input as the routed experts, runs
     /// the gate and the up projection, multiplies them by the sigmoid of
-    /// the gate and adds the result to the routed output. The host does
-    /// the same with its own kernels, and the two agree to the last bits
-    /// the quantization allows.
+    /// the gate and projects the product down: that is the shared
+    /// expert's *term*. The host scales the term with the sigmoid of the
+    /// shared expert's gate and adds it to the routed output, because the
+    /// host's `expf` and the device's exponential differ by an ulp on some
+    /// arguments.
+    ///
+    /// The device's term and the host's term are the same number: both
+    /// sides run the same Q8_0 kernels over the same quantized activation
+    /// in the same order.
     #[test]
     #[ignore = "requires a physical Vulkan device"]
     fn qwen4_shared_expert_matches_the_host() {
+        // The scale is on the host or on the device. Both have to give the
+        // host's number: the device's scale is glibc's `expf` transcribed
+        // and the gate's dot follows the host's order.
+        check_shared_expert(false);
+        check_shared_expert(true);
+    }
+
+    /// The shared expert's term, with the scale on the host or the device.
+    #[ignore = "requires a physical Vulkan device"]
+    fn check_shared_expert(scale_on_device: bool) {
         let context = context();
         let (width, expert_ff, experts, used, n_ff) =
             (2048usize, 512usize, 4usize, 2usize, 512usize);
@@ -1807,8 +1972,9 @@ mod tests {
             shared_format: GpuWeightFormat::Q8_0,
             n_ff_shexp: n_ff,
         }];
-        let runtime =
+        let mut runtime =
             MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        runtime.set_shared_scale_on_device(scale_on_device);
         let input: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
         runtime.write_input(&input).unwrap();
 
@@ -1819,12 +1985,21 @@ mod tests {
         let mut routed = vec![0.0f32; rows * width];
         runtime.read_output(&mut routed).unwrap();
 
-        // Then the shared expert, in the same arena.
+        // Then the shared expert's term, in the same arena.
         let commands = super::super::TokenCommands::begin(context).unwrap();
         runtime.record_shared_expert(&commands, 0, rows).unwrap();
         commands.submit_and_wait().unwrap();
-        let mut combined = vec![0.0f32; rows * width];
-        runtime.read_output(&mut combined).unwrap();
+        let device_term = runtime.shared_term_read(rows).unwrap();
+        // The gate the device computed, and the routed output after the
+        // device scaled the term into it.
+        let device_gate = runtime
+            .runtime
+            .ops
+            .read_f32(runtime.shared_gate_value, rows)
+            .unwrap()
+            .to_vec();
+        let mut after = vec![0.0f32; rows * width];
+        runtime.read_output(&mut after).unwrap();
 
         // The host's formula: the gate is an F32 dot, the two projections
         // are Q8_0 dots over the quantized block input, and the term is
@@ -1875,15 +2050,173 @@ mod tests {
             .sum();
         let scale = 1.0 / (1.0 + (-gate_value).exp());
 
-        let mut worst = 0.0f32;
-        for (index, (actual, routed)) in combined.iter().zip(routed.iter()).enumerate() {
-            let expected = routed + scale * term[index];
-            worst = worst.max((actual - expected).abs());
+        // The device's term is the host's term, bit for bit: both sides
+        // run the same Q8_0 kernels over the same quantized activation in
+        // the same order. The comparison is on the bits and not on a
+        // tolerance: the shared term scales a whole row, and the sparse
+        // attention turns an ulp into a different block, so "close enough"
+        // is not a criterion here. The fixture's input is fixed, so the
+        // count is a number and not a coin toss.
+        let differing = device_term
+            .iter()
+            .zip(term.iter())
+            .filter(|(actual, expected)| actual.to_bits() != expected.to_bits())
+            .count();
+        // The host's scale turns the term into the shared expert's
+        // contribution to the routed output. That is the number the layer
+        // carries on, so it has to be the host's number as well.
+        let differing_scaled = routed
+            .iter()
+            .enumerate()
+            .filter(|(index, routed)| {
+                let host = *routed + scale * term[*index];
+                let device = *routed + scale * device_term[*index];
+                host.to_bits() != device.to_bits()
+            })
+            .count();
+        // The gate: the device's dot against the host's.
+        let differing_gate = device_gate
+            .iter()
+            .zip(std::iter::once(&gate_value))
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        // The routed output: the device's scaled term against the host's.
+        let differing_output = after
+            .iter()
+            .zip(routed.iter())
+            .enumerate()
+            .filter(|(index, (actual, before))| {
+                let expected = *before + scale * term[*index];
+                actual.to_bits() != expected.to_bits()
+            })
+            .count();
+        eprintln!(
+            "qwen4 shared expert: scale_on_device={scale_on_device} gate={gate_value:.6} \
+             scale={scale:.6} differing_term_bits={differing} \
+             differing_scaled_bits={differing_scaled} differing_gate_bits={differing_gate} \
+             differing_output_bits={differing_output}"
+        );
+        if scale_on_device {
+            // The device scaled the term itself, so its gate is the
+            // host's gate and the routed output carries the scaled term.
+            assert_eq!(
+                differing_gate, 0,
+                "the device's gate is not the host's gate: {differing_gate} differ"
+            );
+            assert_eq!(
+                differing_output, 0,
+                "the device's shared contribution is not the host's: {differing_output} of {} elements differ",
+                after.len()
+            );
+        }
+        assert_eq!(
+            differing,
+            0,
+            "the device's shared term is not the host's term: {differing} of {} elements differ",
+            term.len()
+        );
+        assert_eq!(
+            differing_scaled, 0,
+            "the device's shared term does not scale like the host's: {differing_scaled} of {} elements differ",
+            routed.len()
+        );
+    }
+
+    /// The device's gate and scale against the host's, over many rows.
+    ///
+    /// The gate is an F32 dot, and the host keeps a scalar left-to-right
+    /// accumulation: every product is rounded on its own and added to the
+    /// running total in order. The device's kernel keeps that order, so
+    /// the two agree on the last bit. The gate is scaled by a sigmoid and
+    /// multiplied into a whole row, so a different last bit is a
+    /// different answer.
+    ///
+    /// The scale is the host's sigmoid of that gate: the host's `expf`,
+    /// and a quotient that is rounded the way the host rounds it. The
+    /// device's f32 division is not correctly rounded, so the kernel
+    /// takes the quotient in f64 and rounds it once.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_shared_gate_and_scale_match_the_host() {
+        let context = context();
+        let (width, expert_ff, experts, used, n_ff) =
+            (256usize, 128usize, 4usize, 2usize, 128usize);
+        let rows = 4096usize;
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let router_bytes = q8_experts(1, width, experts, 3);
+        let shared_gate = q8_experts(1, width, n_ff, 7);
+        let shared_up = q8_experts(1, width, n_ff, 9);
+        let shared_down = q8_experts(1, n_ff, width, 13);
+        let shared_gate_inp: Vec<f32> = (0..width).map(|i| 0.5 * (0.17 * i as f32).sin()).collect();
+        let layers = vec![MoeLayerInput {
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+            shared_gate: Some(&shared_gate),
+            shared_up: Some(&shared_up),
+            shared_down: Some(&shared_down),
+            shared_gate_inp: Some(shared_gate_inp.clone()),
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: n_ff,
+        }];
+        let runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        let input: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+        let commands = super::super::TokenCommands::begin(context).unwrap();
+        runtime
+            .record_shared_gate(&commands, &runtime.layers[0], rows)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        let device_gate = runtime.shared_gate_read(rows).unwrap();
+        let device_scale = runtime.shared_scale_read(rows).unwrap();
+        let mut differing_gate = 0usize;
+        let mut differing_scale = 0usize;
+        let mut first = None;
+        for row in 0..rows {
+            let expected: f32 = input[row * width..(row + 1) * width]
+                .iter()
+                .zip(shared_gate_inp.iter())
+                .map(|(x, w)| x * w)
+                .sum();
+            if device_gate[row].to_bits() != expected.to_bits() {
+                differing_gate += 1;
+                if first.is_none() {
+                    first = Some((row, expected, device_gate[row]));
+                }
+            }
+            let scale = 1.0f32 / (1.0f32 + (-expected).exp());
+            if device_scale[row].to_bits() != scale.to_bits() {
+                differing_scale += 1;
+                if first.is_none() {
+                    first = Some((row, scale, device_scale[row]));
+                }
+            }
         }
         eprintln!(
-            "qwen4 shared expert: gate={gate_value:.6} scale={scale:.6} worst_max_abs={worst:.3e}"
+            "qwen4 shared gate: {differing_gate} of {rows} rows differ, \
+             {differing_scale} scales differ, first={first:?}"
         );
-        assert!(worst <= 1e-3, "the device and the host disagree: {worst}");
+        assert_eq!(
+            differing_gate, 0,
+            "the device's gate is not the host's gate: {differing_gate} of {rows} rows differ"
+        );
+        assert_eq!(
+            differing_scale, 0,
+            "the device's scale is not the host's scale: {differing_scale} of {rows} rows differ"
+        );
     }
 
     /// The parts of the MoE, one at a time, against the host.

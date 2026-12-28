@@ -4,7 +4,7 @@ use super::{compute_task, AppState, Backend};
 use crate::{
     app::CliOptions,
     core::tensor::TensorSource,
-    models::diffusion::fastframes_l::{Engine, Options},
+    models::diffusion::video_generation::{Engine, Kind, Options, Solver, MAX_PROMPT_BYTES},
 };
 use axum::{
     extract::State,
@@ -14,15 +14,20 @@ use axum::{
 use serde::Deserialize;
 use std::sync::Arc;
 
+// Two UTF-8 prompts may expand to six bytes per input byte in JSON, plus
+// the field names, model name and generation options.
+pub(super) const MAX_JSON_BYTES: usize = 2 * MAX_PROMPT_BYTES * 6 + 4096;
+
 pub(super) struct VideoBackend {
     engine: Engine,
     defaults: Options,
 }
 pub(super) fn build(
+    kind: Kind,
     cli: &CliOptions,
     source: Arc<dyn TensorSource>,
 ) -> Result<VideoBackend, String> {
-    let defaults = crate::app::video_generation::options(cli, true)?;
+    let defaults = crate::app::video_generation::options(kind, cli, true)?;
     // The only route this backend mounts writes an MP4 through ffmpeg.
     // Check it before the weight load so a machine without it fails at
     // startup with the real reason instead of on every request after the
@@ -32,7 +37,9 @@ pub(super) fn build(
         .map(usize::from)
         .unwrap_or(1);
     Ok(VideoBackend {
-        engine: Engine::load(
+        engine: crate::app::video_generation::load_engine(
+            kind,
+            cli,
             source,
             crate::app::resolve_thread_count(cli.threads, available),
         )?,
@@ -50,19 +57,30 @@ pub(super) struct Request {
     frames: Option<usize>,
     fps: Option<usize>,
     seed: Option<u64>,
+    steps: Option<usize>,
+    guidance: Option<f32>,
+    shift: Option<f64>,
+    solver: Option<Solver>,
+    negative_prompt: Option<String>,
 }
 impl Request {
     fn options(&self, defaults: &Options) -> Result<Options, String> {
-        if self.prompt.trim().is_empty() || self.prompt.len() > 65536 {
+        if self.prompt.trim().is_empty() || self.prompt.len() > MAX_PROMPT_BYTES {
             return Err("prompt must contain 1..=65536 bytes".into());
         }
-        let options = Options {
-            width: self.width.unwrap_or(defaults.width),
-            height: self.height.unwrap_or(defaults.height),
-            frames: self.frames.unwrap_or(defaults.frames),
-            fps: self.fps.unwrap_or(defaults.fps),
-            seed: self.seed.unwrap_or(defaults.seed),
-        };
+        let mut options = defaults.clone();
+        options.width = self.width.unwrap_or(defaults.width);
+        options.height = self.height.unwrap_or(defaults.height);
+        options.frames = self.frames.unwrap_or(defaults.frames);
+        options.fps = self.fps.unwrap_or(defaults.fps);
+        options.seed = self.seed.unwrap_or(defaults.seed);
+        options.sampling.steps = self.steps.or(defaults.sampling.steps);
+        options.sampling.guidance = self.guidance.or(defaults.sampling.guidance);
+        options.sampling.shift = self.shift.or(defaults.sampling.shift);
+        options.sampling.solver = self.solver.or(defaults.sampling.solver);
+        if let Some(negative) = &self.negative_prompt {
+            options.sampling.negative_prompt = Some(negative.clone());
+        }
         options.validate()?;
         Ok(options)
     }
@@ -132,11 +150,35 @@ mod tests {
             r#"{"prompt":"a","frames":82}"#,
         ] {
             let request: Request = serde_json::from_str(body).unwrap();
-            assert!(request.options(&Options::default()).is_err());
+            assert!(request.options(&Kind::FastFrames.defaults()).is_err());
         }
-        assert!(serde_json::from_str::<Request>(r#"{"prompt":"a","steps":1}"#).is_err());
+        let request = serde_json::from_str::<Request>(r#"{"prompt":"a","steps":1}"#).unwrap();
+        assert!(request.options(&Kind::FastFrames.defaults()).is_err());
+        assert!(request.options(&Kind::Wan21.defaults()).is_ok());
         let request: Request =
             serde_json::from_str(r#"{"prompt":"a","width":16,"height":16,"frames":5}"#).unwrap();
-        assert_eq!(request.options(&Options::default()).unwrap().frames, 5);
+        assert_eq!(
+            request
+                .options(&Kind::FastFrames.defaults())
+                .unwrap()
+                .frames,
+            5
+        );
+    }
+
+    #[test]
+    fn body_limit_covers_two_maximal_json_escaped_prompts() {
+        let escaped = r"\u0001".repeat(MAX_PROMPT_BYTES);
+        let body = format!(r#"{{"prompt":"{escaped}","negative_prompt":"{escaped}"}}"#);
+        assert!(body.len() <= MAX_JSON_BYTES);
+        let request: Request = serde_json::from_str(&body).unwrap();
+        let defaults = Kind::Wan21.defaults();
+        assert!(request.options(&defaults).is_ok());
+        assert!(Request {
+            negative_prompt: Some("x".repeat(MAX_PROMPT_BYTES + 1)),
+            ..request
+        }
+        .options(&defaults)
+        .is_err());
     }
 }

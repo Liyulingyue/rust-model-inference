@@ -322,6 +322,67 @@ fn matmul_weight_batch_pooled(
     let _ = n_threads;
 }
 
+/// The tower's FFN activation, in the three contracts the shared encoder
+/// has to serve.
+#[derive(Clone, Copy)]
+enum VisionActivation {
+    /// llama.cpp's F16 GELU: the gate is rounded to F16, the tanh is
+    /// libm's, and the result is rounded to F16 again.
+    GeluF16(fn(&mut [f32])),
+    /// The F32 GELU, for the graphs that keep their activations in F32.
+    GeluF32,
+    /// GeGLU: the gate is activated and multiplied into the up projection.
+    SiluMul,
+}
+
+/// Apply the FFN activation across the pool.
+///
+/// The activation was the last CPU step of a ViT layer that still ran on
+/// one thread: the per-layer profile put it at half of a layer, and the
+/// tower's whole cost is its layers. The rows are independent -- each row
+/// reads its own gate and writes its own output -- so the rows can be
+/// split across the pool the way every other CPU step here already is.
+///
+/// The split changes the wall clock and not one bit: every element is
+/// computed by the same function on the same input, so the result is the
+/// serial result.
+fn apply_activation_pooled(
+    pool: &Arc<ComputePool>,
+    activation: VisionActivation,
+    gate: Option<&[f32]>,
+    buffer: &mut [f32],
+    rows: usize,
+    row_len: usize,
+) {
+    debug_assert_eq!(buffer.len(), rows * row_len);
+    let buffer_ptr = buffer.as_mut_ptr();
+    let gate_ptr = gate.map(|values| values.as_ptr());
+    pool.compute(move |ith, nth| {
+        let (start, end) = crate::ops::kernel::f32::scalar::row_range(rows, ith, nth);
+        for row in start..end {
+            // SAFETY: the caller owns `rows * row_len` elements, and the
+            // pool gives each worker a disjoint slice of the rows.
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(buffer_ptr.add(row * row_len), row_len) };
+            match activation {
+                VisionActivation::SiluMul => {
+                    let gate_ptr = gate_ptr.expect("the GeGLU activation needs its gate");
+                    // SAFETY: the gate has the same shape as the output.
+                    let gate =
+                        unsafe { std::slice::from_raw_parts(gate_ptr.add(row * row_len), row_len) };
+                    crate::ops::silu_mul_inplace(gate, out);
+                }
+                VisionActivation::GeluF32 => {
+                    for value in out {
+                        *value = crate::ops::gelu(*value);
+                    }
+                }
+                VisionActivation::GeluF16(gelu) => gelu(out),
+            }
+        }
+    });
+}
+
 fn f32_weight_as_f16(weight: &Weight<'_>) -> Option<Vec<u16>> {
     (weight.ggml_type == GGMLType::F32).then(|| {
         weight
@@ -2442,18 +2503,29 @@ impl<'a> VisionEncoder<'a> {
         }
         t_ln2_ffn = t_ln2_start.elapsed().as_secs_f64();
         let t_act_start = std::time::Instant::now();
-        if self.layers[il].ffn_gate_weight.is_some() {
-            crate::ops::silu_mul_inplace(
-                &scratch.ffn_gate_buf[..n_tokens * cfg.n_ff],
-                &mut scratch.ffn_buf[..n_tokens * cfg.n_ff],
-            );
+        // The activation is the largest CPU-side cost the tower still has
+        // (the per-layer profile puts it at half of a layer), and it was
+        // the only step that still ran on one thread: every other CPU
+        // step here splits its rows across the pool. The rows are
+        // independent -- the activation reads its own row and writes its
+        // own row -- so splitting them changes the wall clock and not a
+        // single bit.
+        let gated = self.layers[il].ffn_gate_weight.is_some();
+        let activation = if gated {
+            VisionActivation::SiluMul
         } else if self.precomputed.as_ref().is_some_and(|pc| pc.preserve_f32) {
-            for value in &mut scratch.ffn_buf[..n_tokens * cfg.n_ff] {
-                *value = crate::ops::gelu(*value);
-            }
+            VisionActivation::GeluF32
         } else {
-            gelu(&mut scratch.ffn_buf[..n_tokens * cfg.n_ff]);
-        }
+            VisionActivation::GeluF16(gelu)
+        };
+        apply_activation_pooled(
+            pool,
+            activation,
+            gated.then(|| &scratch.ffn_gate_buf[..n_tokens * cfg.n_ff]),
+            &mut scratch.ffn_buf[..n_tokens * cfg.n_ff],
+            n_tokens,
+            cfg.n_ff,
+        );
         t_act = t_act_start.elapsed().as_secs_f64();
 
         let t_ffn_down_start = std::time::Instant::now();
@@ -3681,6 +3753,159 @@ mod tests {
         assert!(relative_l2.is_finite() && scaled_max_abs.is_finite());
     }
 
+    /// The tower's device path has to give the same answer for the same
+    /// image, whatever image came before it.
+    ///
+    /// The device path keeps its attention runtime between the frames and
+    /// rebuilds it when the token count changes, so a run that alternates
+    /// between two frame sizes exercises the rebuild. The Qwen-Drive demo
+    /// scene alternates between a small and a large frame, and two runs of
+    /// it on the same binary did not agree: the planning trajectories
+    /// differed by 0.043 m over a 6.4 m range while the host path was
+    /// bit for bit identical.
+    ///
+    /// This test pins the property the rebuild has to keep: a sequence of
+    /// frames, encoded twice, has to come out bit for bit the same both
+    /// times.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires RMI_QWEN35_MMPROJ and a hardware Vulkan device"]
+    fn qwen35_vision_device_frame_sequence_repeats() {
+        use crate::compute::ComputePolicy;
+
+        crate::ops::enable_gpu();
+
+        let path = std::env::var("RMI_QWEN35_MMPROJ").expect("set RMI_QWEN35_MMPROJ");
+        let source: Arc<dyn crate::core::tensor::TensorSource> =
+            Arc::new(crate::GGUFLoader::from_file(&path).expect("open the mmproj"));
+        let pool = Arc::new(ComputePool::new(4));
+        let mut encoder = VisionEncoder::from_source(source.as_ref(), Arc::clone(&pool)).unwrap();
+        encoder.precompute();
+
+        // The demo scene's shape pattern: a few small frames, then a large
+        // one, over and over. The tower's device path keeps its runtime
+        // between the frames and rebuilds it when the token count changes.
+        let sizes = [encoder.config.image_size, encoder.config.image_size / 2];
+        let mut frames = Vec::new();
+        let frame_count = std::env::var("RMI_QWEN35_FRAMES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(12usize);
+        for index in 0..frame_count {
+            let size = sizes[index % sizes.len()];
+            let mut pixels = image::RgbImage::new(size as u32, size as u32);
+            for y in 0..size {
+                for x in 0..size {
+                    let value = ((x * 7 + y * 13 + index * 29) % 256) as u8;
+                    pixels.put_pixel(
+                        x as u32,
+                        y as u32,
+                        image::Rgb([value, value / 2, 255 - value]),
+                    );
+                }
+            }
+            let image = image::DynamicImage::ImageRgb8(pixels);
+            let grid = qwen_smart_resize(size, size, &encoder.config).unwrap();
+            let normalized = crate::app::media::normalize_resized_image(
+                &image,
+                grid.image_width(),
+                grid.image_height(),
+                &encoder.config.image_mean,
+                &encoder.config.image_std,
+            )
+            .unwrap();
+            frames.push((normalized, grid));
+        }
+
+        let encode = |mode: &str, index: usize| -> Vec<f32> {
+            let device = mode != "cpu";
+            let scope = if device {
+                ComputePolicy::Vulkan.enter_legacy_scope()
+            } else {
+                ComputePolicy::Cpu.enter_legacy_scope()
+            };
+            let _scope = scope;
+            for flag in ["RMI_VISION_DEVICE_MATMUL", "RMI_VISION_DEVICE_ATTENTION"] {
+                match mode {
+                    "device" => std::env::set_var(flag, "1"),
+                    "attention" if flag.ends_with("ATTENTION") => std::env::set_var(flag, "1"),
+                    "matmul" if flag.ends_with("MATMUL") => std::env::set_var(flag, "1"),
+                    _ => std::env::remove_var(flag),
+                }
+            }
+            let (normalized, grid) = &frames[index];
+            let mut scratch = VisionScratchpad::new(&encoder.config);
+            encoder
+                .encode_image(
+                    normalized,
+                    grid.image_width(),
+                    grid.image_height(),
+                    &mut scratch,
+                    &pool,
+                )
+                .unwrap();
+            if let Some(context) = crate::ops::get_vulkan_context() {
+                let stats = context.compute_stats();
+                eprintln!(
+                    "[sequence] frame {index}: submissions={} uploads={} upload_bytes={} peak_bytes={}",
+                    stats.submissions, stats.static_uploads, stats.static_upload_bytes,
+                    stats.peak_allocation_bytes
+                );
+            }
+            scratch.projected.clone()
+        };
+
+        let mode = std::env::var("RMI_QWEN35_MODE").unwrap_or_default();
+        let first: Vec<Vec<f32>> = (0..frames.len())
+            .map(|index| encode(&mode, index))
+            .collect();
+        let second: Vec<Vec<f32>> = (0..frames.len())
+            .map(|index| encode(&mode, index))
+            .collect();
+        let reference = if std::env::var_os("RMI_QWEN35_REFERENCE").is_some() {
+            Some(encode("cpu", 0))
+        } else {
+            None
+        };
+        for (index, (a, b)) in first.iter().zip(&second).enumerate() {
+            let differing = a
+                .iter()
+                .zip(b)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let worst = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[sequence] frame {index}: {differing} of {} values differ, max|d|={worst:.6e}",
+                a.len()
+            );
+            if let Some(reference) = reference.as_ref() {
+                for (label, values) in [("pass1", a), ("pass2", b)] {
+                    let drift = values
+                        .iter()
+                        .zip(reference)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!("[sequence] frame {index} {label} vs cpu: max|d|={drift:.6e}");
+                }
+            }
+        }
+        let differing = first
+            .iter()
+            .zip(&second)
+            .map(|(a, b)| {
+                a.iter()
+                    .zip(b)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(differing, 0, "a frame came out differently the second time");
+    }
+
     fn test_pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(1))
     }
@@ -3716,6 +3941,101 @@ mod tests {
         );
 
         assert_eq!(actual.to_bits(), 0xc032_d8db);
+    }
+
+    /// The pooled activation must be the serial activation, bit for bit.
+    ///
+    /// The activation is the tower's last single-threaded CPU step, and it
+    /// was split across the pool to make the device path pay off. The
+    /// split is only allowed to change the wall clock: every element is
+    /// computed by the same function on the same input, so any difference
+    /// here would mean the tower's reference path moved.
+    #[test]
+    fn pooled_activation_matches_the_serial_activation_bit_for_bit() {
+        const ROWS: usize = 7;
+        const ROW_LEN: usize = 13;
+        let values: Vec<f32> = (0..ROWS * ROW_LEN)
+            .map(|index| (index as f32) * 0.37 - 3.0)
+            .collect();
+        let gate: Vec<f32> = (0..ROWS * ROW_LEN)
+            .map(|index| (index as f32) * -0.11 + 1.5)
+            .collect();
+
+        let mut serial = values.clone();
+        crate::ops::gelu_ggml_f16_inplace(&mut serial);
+        let mut serial_f32 = values.clone();
+        for value in &mut serial_f32 {
+            *value = crate::ops::gelu(*value);
+        }
+        let mut serial_geglu = values.clone();
+        crate::ops::silu_mul_inplace(&gate, &mut serial_geglu);
+
+        for threads in [1usize, 2, 3, 8, 16] {
+            let pool = std::sync::Arc::new(crate::core::thread_pool::ComputePool::new(threads));
+
+            let mut pooled = values.clone();
+            super::apply_activation_pooled(
+                &pool,
+                super::VisionActivation::GeluF16(crate::ops::gelu_ggml_f16_inplace),
+                None,
+                &mut pooled,
+                ROWS,
+                ROW_LEN,
+            );
+            assert_eq!(
+                pooled
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                serial
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "the F16 GELU moved with {threads} threads"
+            );
+
+            let mut pooled = values.clone();
+            super::apply_activation_pooled(
+                &pool,
+                super::VisionActivation::GeluF32,
+                None,
+                &mut pooled,
+                ROWS,
+                ROW_LEN,
+            );
+            assert_eq!(
+                pooled
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                serial_f32
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "the F32 GELU moved with {threads} threads"
+            );
+
+            let mut pooled = values.clone();
+            super::apply_activation_pooled(
+                &pool,
+                super::VisionActivation::SiluMul,
+                Some(&gate),
+                &mut pooled,
+                ROWS,
+                ROW_LEN,
+            );
+            assert_eq!(
+                pooled
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                serial_geglu
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "the GeGLU moved with {threads} threads"
+            );
+        }
     }
 
     #[test]

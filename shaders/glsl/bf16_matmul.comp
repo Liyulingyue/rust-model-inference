@@ -102,12 +102,13 @@ void main() {
     precise vec4 sum_low = vec4(0.0);
     uint index = 0u;
     if (pc.reduction_lanes != 0u) {
-        // Match dot_bf16_f32's FMA streams and horizontal sum, before the tail.
-        // Pack independent output rows without changing any row's reduction.
+        // Each lane walks a slice of the reduction dimension. The parallel
+        // variant masks the tail in the loop and shares the final tree.
         uint invocation = gl_LocalInvocationID.x;
         uint lane = invocation % pc.reduction_lanes;
         row = row * (64u / pc.reduction_lanes) + invocation / pc.reduction_lanes;
-        uint vector_end = pc.n_in / pc.reduction_lanes * pc.reduction_lanes;
+        uint vector_end = pc.reduction_lanes == 32u
+            ? pc.n_in : pc.n_in / pc.reduction_lanes * pc.reduction_lanes;
         precise vec4 acc = vec4(0.0);
         precise vec4 acc_low = vec4(0.0);
         if (row < rows) {
@@ -163,12 +164,12 @@ void main() {
         partial[invocation] = acc;
         partial_low[invocation] = acc_low;
         barrier();
-        if (lane != 0u || row >= rows) return;
         if (pc.round_input != 0u) {
             // Combine the lanes' compensated sums. Each lane carried its own
             // columns, so the pair sums the same products the host summed,
             // in a different order; the compensation is what keeps the
             // rounding the host's.
+            if (lane != 0u || row >= rows) return;
             for (uint batch = 0u; batch < batch_rows; batch++) {
                 precise float high = 0.0;
                 precise float low = 0.0;
@@ -179,7 +180,19 @@ void main() {
                 sum[batch] = high;
                 sum_low[batch] = low;
             }
+        } else if (pc.reduction_lanes == 32u) {
+            // Two independent outputs per workgroup, each reduced by a tree
+            // over its 32 lanes. The tree keeps every lane busy, and the
+            // plain FMA order is the one the host's vector kernel uses.
+            for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+                if (lane < stride) partial[invocation] += partial[invocation + stride];
+                barrier();
+            }
+            if (lane != 0u || row >= rows) return;
+            sum = partial[invocation];
         } else {
+            // The existing 4/8-lane dot modes preserve their own ordering.
+            if (lane != 0u || row >= rows) return;
             sum = pc.reduction_lanes == 8u
                 ? ((partial[invocation] + partial[invocation + 4u]) + (partial[invocation + 1u] + partial[invocation + 5u]))
                     + ((partial[invocation + 2u] + partial[invocation + 6u]) + (partial[invocation + 3u] + partial[invocation + 7u]))

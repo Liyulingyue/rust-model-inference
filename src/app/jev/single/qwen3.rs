@@ -10,7 +10,6 @@ use super::verify_label_tokens_single;
 use super::JevScorer;
 use super::PreparedQuestion;
 use crate::app::cli::{resolve_thread_count, KvFormat};
-use crate::core::scratchpad::KvState;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
@@ -53,13 +52,8 @@ pub(crate) fn run_jev_decision_qwen3(
             max_context,
         );
     }
-    let mut scorer = Qwen3JevScorer::new(
-        source.clone(),
-        n_threads,
-        prefill_batch_size,
-        &jinja,
-        max_context,
-    )?;
+    let JevModel { model, jinja } = jev_model(source.clone(), n_threads, &jinja)?;
+    let mut scorer = Qwen3JevScorer::new(&model, jinja, prefill_batch_size, max_context);
     if !output_json {
         eprintln!("compute pool: {} threads", scorer.pool().n_threads());
     }
@@ -169,44 +163,79 @@ impl JevScorer for Qwen3VisualJevScorer {
     }
 }
 
-/// Qwen3 JEV scorer — owns the `Qwen3Model` (which embeds the
+/// Qwen3 JEV scorer — borrows the `Qwen3Model` (which embeds the
 /// tokenizer + compute pool) and forwards its passes through [`PassForwards`].
-pub(crate) struct Qwen3JevScorer {
-    pub(crate) model: crate::models::qwen3::Qwen3Model,
+pub(crate) struct Qwen3JevScorer<'model> {
+    pub(crate) model: &'model crate::models::qwen3::Qwen3Model,
     pub(crate) prefill_batch_size: usize,
     max_context: usize,
-    /// `--jinja` template, resolved once in `new()`.
+    /// `--jinja` template, resolved once in [`jev_model`].
     pub(crate) jinja: Option<crate::prompt::jinja::JinjaChatTemplate>,
-    forwards: PassForwards,
+    forwards: PassForwards<'model>,
 }
 
-/// Forwards JEV passes over a Qwen3 trunk. Every pass builds a fresh
-/// `Qwen3Session`, but a pass whose prompt starts with tokens the previous
-/// pass already forwarded continues from that pass's KV instead of prefilling
-/// them again. Questions over one context, and the groups of one long
-/// candidate set, all start that way.
-pub(crate) struct PassForwards {
-    /// Whether a pass may continue from the previous pass's KV.
+/// The model the JEV scorer forwards over, and the chat template its
+/// prompts are rendered with.
+pub(crate) struct JevModel {
+    pub(crate) model: crate::models::qwen3::Qwen3Model,
+    pub(crate) jinja: Option<crate::prompt::jinja::JinjaChatTemplate>,
+}
+
+/// Load the model the JEV scorer forwards over, and resolve the chat
+/// template its prompts are rendered with.
+///
+/// The scorer borrows the model, because the passes share one session and
+/// the session borrows the model in turn.
+pub(crate) fn jev_model(
+    source: Arc<dyn TensorSource>,
+    n_threads: usize,
+    jinja: &crate::prompt::jinja::Options,
+) -> Result<JevModel, String> {
+    let mut jinja = jinja.clone();
+    jinja.jinja |= crate::models::qwen3::is_wevisone(source.as_ref());
+    jinja.jinja |= crate::app::arch_of(source.as_ref()) == "mage_vl";
+    let jinja = jinja.resolve(&|k| source.metadata(k).cloned())?;
+    let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
+        .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
+    verify_label_tokens_single(&tokenizer)?;
+    let pool = Arc::new(ComputePool::new(n_threads));
+    let model =
+        crate::models::qwen3::Qwen3Model::from_source(source.clone(), Arc::new(tokenizer), pool)?;
+    Ok(JevModel { model, jinja })
+}
+
+/// Forwards JEV passes over a Qwen3 trunk. The passes share one session: a
+/// pass whose prompt starts with tokens the previous pass already forwarded
+/// rewinds that session to the shared prefix and forwards the rest, instead
+/// of prefilling the prefix again. Questions over one context, and the
+/// groups of one long candidate set, all start that way.
+pub(crate) struct PassForwards<'model> {
+    /// Whether a pass may continue from the KV of the previous one.
     shared_kv: bool,
-    /// The previous pass's prompt and the KV its forward left, when the
-    /// forward succeeded.
-    previous: Option<PreviousPrompt>,
+    /// The prompt the session's rows were computed for, and how many of
+    /// those rows the session still holds.
+    previous: Option<HeldPrompt>,
+    /// The session the passes share. It holds the rows the previous pass
+    /// forwarded, so a pass continues from them.
+    session: Option<crate::models::qwen3::Qwen3Session<'model>>,
     /// Whether the caller was told why passes are not continuing from each
     /// other.
     noted_unshared: bool,
 }
 
-/// The prompt of one JEV pass and the KV a forward of it left.
-struct PreviousPrompt {
+/// The prompt a session's rows were computed for, and how many of its rows
+/// the session still holds.
+struct HeldPrompt {
     tokens: Vec<u32>,
-    kv: KvState,
+    held: usize,
 }
 
-impl PassForwards {
+impl<'model> PassForwards<'model> {
     pub(crate) fn new() -> Self {
         Self {
             shared_kv: shared_kv_enabled(),
             previous: None,
+            session: None,
             noted_unshared: false,
         }
     }
@@ -216,52 +245,93 @@ impl PassForwards {
     /// many tokens needs when it starts from an empty cache.
     pub(crate) fn forward_logits(
         &mut self,
-        model: &crate::models::qwen3::Qwen3Model,
+        model: &'model crate::models::qwen3::Qwen3Model,
         token_ids: Vec<u32>,
         batch_size: usize,
         whole_capacity: impl FnOnce(usize) -> usize,
     ) -> Result<(Vec<f32>, std::time::Duration), String> {
-        let previous = if self.shared_kv {
-            self.previous.take()
-        } else {
-            None
-        };
+        let chunk = batch_size.max(1);
         // Only whole chunks are continued. A chunk that starts where the
         // chunks of a whole-prompt forward start holds the same rows, so the
         // forward is the same computation, not merely an equal one.
-        let chunk = batch_size.max(1);
-        let shared = previous.as_ref().map_or(0, |previous| {
-            shared_prefix(&previous.tokens, &token_ids) / chunk * chunk
-        });
+        let shared = if self.shared_kv {
+            self.previous.as_ref().map_or(0, |previous| {
+                shared_prefix(&previous.tokens[..previous.held], &token_ids) / chunk * chunk
+            })
+        } else {
+            0
+        };
         // Size the KV cache to the longest prompt so far, not to the model's
         // whole context. `new_with_compute` preallocates
         // `n_layer * capacity * kv_stride` bytes up front, so a model
         // advertising a 262144-token context asked for a 15 GB
         // allocation to score one short prompt and the HTTP server died
         // with "memory allocation of 15032385536 bytes failed".
-        let kept = previous.as_ref().map_or(0, |previous| previous.kv.capacity);
-        let capacity = kept.max(whole_capacity(token_ids.len()));
-        let mut session = crate::models::qwen3::Qwen3Session::new_with_kv_state(
-            model,
-            capacity,
-            KvFormat::F16,
-            crate::core::scratchpad::KvLifecycle::Ephemeral,
-        )?;
-        let shared = match &previous {
-            Some(previous) if shared > 0 => match session.restore_kv_prefix(&previous.kv, shared) {
-                Ok(()) => shared,
-                Err(error) => {
-                    // A resident device session keeps its own token count and
-                    // cannot roll back: this pass forwards its whole prompt.
-                    if !self.noted_unshared {
-                        self.noted_unshared = true;
-                        eprintln!("[JEV] scoring every pass from an empty cache: {error}");
+        let capacity = whole_capacity(token_ids.len());
+        let mut shared = shared;
+        // A session that cannot hold this prompt is replaced by a bigger one.
+        // The old rows are carried over when the host can copy them; a device
+        // session cannot, and that pass starts from an empty cache instead.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.capacity < capacity)
+        {
+            let old = self.session.take();
+            let previous = self.previous.take();
+            let mut fresh = crate::models::qwen3::Qwen3Session::new_with_kv_state(
+                model,
+                capacity,
+                KvFormat::F16,
+                crate::core::scratchpad::KvLifecycle::Ephemeral,
+            )?;
+            if let Some(old) = old {
+                if shared > 0 {
+                    match fresh.restore_kv_prefix(old.kv_state(), shared) {
+                        Ok(()) => {
+                            // The fresh session holds the shared rows now, so
+                            // the next pass continues from them.
+                            self.previous = previous.map(|mut previous| {
+                                previous.held = shared;
+                                previous
+                            });
+                        }
+                        Err(error) => {
+                            shared = 0;
+                            self.note_unshared(&error);
+                        }
                     }
-                    0
                 }
-            },
-            _ => 0,
-        };
+            }
+            self.session = Some(fresh);
+        }
+        if self.session.is_none() {
+            self.session = Some(crate::models::qwen3::Qwen3Session::new_with_kv_state(
+                model,
+                capacity,
+                KvFormat::F16,
+                crate::core::scratchpad::KvLifecycle::Ephemeral,
+            )?);
+            self.previous = None;
+            shared = 0;
+        }
+        // Rewind to the shared prefix. The rows past it belong to the
+        // previous pass's suffix, and the forward overwrites them.
+        let rewound = self
+            .session
+            .as_mut()
+            .expect("the session was just created")
+            .truncate_kv(shared);
+        if let Err(error) = rewound {
+            self.note_unshared(&error);
+            shared = 0;
+            let _ = self
+                .session
+                .as_mut()
+                .expect("the session was just created")
+                .truncate_kv(0);
+        }
+        let session = self.session.as_mut().expect("the session was just created");
         let positions =
             crate::models::qwen3::qwen_text_positions(token_ids.len())[shared..].to_vec();
         let input = crate::models::qwen3::Qwen3Input {
@@ -275,12 +345,23 @@ impl PassForwards {
             .map_err(|e| format!("Qwen3 forward_logits failed: {e}"));
         // A failed forward leaves rows in the cache that no prompt holds.
         if result.is_ok() && self.shared_kv {
-            self.previous = Some(PreviousPrompt {
+            let held = token_ids.len();
+            self.previous = Some(HeldPrompt {
                 tokens: token_ids,
-                kv: session.kv_state,
+                held,
             });
         }
         result
+    }
+
+    /// Tell the caller, once, that a pass could not continue from the rows the
+    /// previous pass left.
+    fn note_unshared(&mut self, error: &str) {
+        if self.noted_unshared {
+            return;
+        }
+        self.noted_unshared = true;
+        eprintln!("[JEV] this pass scores from an empty cache: {error}");
     }
 }
 
@@ -302,34 +383,20 @@ fn shared_prefix(previous: &[u32], next: &[u32]) -> usize {
         .min(next.len().saturating_sub(1))
 }
 
-impl Qwen3JevScorer {
+impl<'model> Qwen3JevScorer<'model> {
     pub(crate) fn new(
-        source: Arc<dyn TensorSource>,
-        n_threads: usize,
+        model: &'model crate::models::qwen3::Qwen3Model,
+        jinja: Option<crate::prompt::jinja::JinjaChatTemplate>,
         prefill_batch_size: usize,
-        jinja: &crate::prompt::jinja::Options,
         max_context: usize,
-    ) -> Result<Self, String> {
-        let mut jinja = jinja.clone();
-        jinja.jinja |= crate::models::qwen3::is_wevisone(source.as_ref());
-        jinja.jinja |= crate::app::arch_of(source.as_ref()) == "mage_vl";
-        let jinja = jinja.resolve(&|k| source.metadata(k).cloned())?;
-        let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
-            .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
-        verify_label_tokens_single(&tokenizer)?;
-        let pool = Arc::new(ComputePool::new(n_threads));
-        let model = crate::models::qwen3::Qwen3Model::from_source(
-            source.clone(),
-            Arc::new(tokenizer),
-            pool,
-        )?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             model,
             prefill_batch_size,
             max_context,
             jinja,
             forwards: PassForwards::new(),
-        })
+        }
     }
 
     pub(crate) fn pool(&self) -> Arc<ComputePool> {
@@ -337,7 +404,7 @@ impl Qwen3JevScorer {
     }
 }
 
-impl JevScorer for Qwen3JevScorer {
+impl JevScorer for Qwen3JevScorer<'_> {
     fn scorer_label(&self) -> &'static str {
         "Qwen3"
     }
