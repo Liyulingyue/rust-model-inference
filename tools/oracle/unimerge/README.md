@@ -147,6 +147,14 @@ RMI_AGREEMENT_MODEL="$MODEL" RMI_AGREEMENT_MMPROJ="$MM" \
 
 参考端用 `INKLING_LLAMA_BATCH=1 target/uni-text "$MODEL" "$WORK/prompt" "$WORK/repeat" 4 8 f32`。Rust 端用 `RMI_COMPUTE_TRACE=1 target/uni-probe-full "$MODEL" "$MM" "$WORK" "$POLICY"`，策略依次取 `cpu` 和 `vulkan`。请在单独的工作副本运行，避免覆盖原始对照文件。固定原始文本和后续三个参考 token，核对每步首选 ID、全词表相对 L2 和 KL，并检查后端及提交计数。三个实现各预热一次，随后每轮各执行一次，六轮覆盖三者的所有排列。统计预填充时间和三步解码合计时间的中位数。
 
+### Vulkan 投影复测
+
+沿用独立计时的模型、提示、线程数和 KV 类型。Rust 在每轮开始时重置会话，llama.cpp 用 `llama_memory_clear(llama_get_memory(ctx), true)` 清除上轮状态。每组各跑七轮，丢弃预热轮。做三组，合并后分别取 18 轮的预填充耗时中位数和 31 步解码耗时中位数。解码速度为 31 除以解码耗时（秒）。每步从输入当前 token 开始计时，取得 logits 后停表。模型加载、写文件和选词在计时区间外。
+
+使用 `divergence.json` 中的 `reference` 加一个空格，以原始 tokenizer 关闭特殊 token 添加后编码。循环重复这组 ID，截取前 32 个。Rust 探针把它们写入原来 `text.txt` 的 step 行，llama.cpp 的探针通过 `INKLING_LLAMA_REPLAY_IDS` 指向对应的空格分隔 ID 文件。预填充产生第一份 logits，再逐个输入前 31 个 ID，核对共 32 份全词表输出。
+
+对照使用相同 llama.cpp 提交。Metal 单独构建，改用 `-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`，探针设置 `mp.n_gpu_layers = 99` 并检查全部层卸载到设备的日志。Rust 的前后对照取 `82ee63b3` 和 `61a8d40a`，检查严格 Vulkan 实际提交次数。详见[实测记录](validation.md#vulkan-预填充和解码复测)。
+
 ## 汇总
 
 全部检查点和格式完成后，用任一已校验的模型目录提供共用的 `tokenizer.json`。汇总使用每种权重的独立目录。缺失报告、后端未命中或张量不匹配时应先检查对应日志。
