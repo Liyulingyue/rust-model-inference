@@ -153,7 +153,7 @@ fn the_json_writer_keeps_the_upstreams_key_order() {
 fn the_device_arena_error_names_the_token_count() {
     // The device's decoder keeps what it can in one arena, and the arena
     // grows with the capacity -- the prompt plus the output budget.  The F16
-    // KV cache now lives outside that arena (TODO-145), but the attention's
+    // KV cache now lives outside that arena (COMPLETED_NOTES §3.27), but the attention's
     // scores are still in it, and the F32 KV cache is too.  Either way a
     // long output budget can outgrow the card's `maxStorageBufferRange`,
     // and the route has to say which knob moves the failure.

@@ -81,7 +81,7 @@ slots = 13 * seconds + (tail + 7) // 8
 向上取整）。仓库的音频塔**原来**是每一块都算满 13 个位置——最后那块多出来的
 位置上游用 mask 掉了（上游是把它们从序列里**整个丢掉**，不是加 mask）。
 
-**2026-12-26 起，塔与上游一样了**（TODO-144）：塔在进 Transformer 之前按
+**2026-12-26 起，塔与上游一样了**（见 [`QWEN3_ASR.md`](QWEN3_ASR.md) §4.7）：塔在进 Transformer 之前按
 上游的 `_post_cnn_length` 把每块的有效位置**挑出来**，所以位置数就是上游的
 那个数（7.17 s 的录音：94 个，不是 104 个）。dots.scribe 这一层的
 `AudioEmbeddings::truncated` 于是变成了一次**空操作**（它保留着，因为它是
@@ -179,8 +179,8 @@ slots = 13 * seconds + (tail + 7) // 8
 buffer，布局与 arena 里那份一模一样），arena 于是只剩注意力的分数与激活，
 **不再随容量增长** ⇒ **输出预算在设备上不再是硬上限**，剩下的上限是**显存**
 （`--max-tokens` 60 000 通，70 000 报 `Out of GPU memory`）。`--kv-cache f32`
-那一档仍在 arena 里，上限没变（≈ 17 600）。这一条记在
-`docs/develop/TODO.md`（TODO-145）。
+那一档仍在 arena 里，上限没变（≈ 17 600）。这一条的教训记在
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §3.27。
 
 ### 4.3 防复读：上游的 `TextGuard`，已移植（默认开着）
 
@@ -363,7 +363,8 @@ kernel 读的就是这个布局 ⇒ 主机上不用重排（省掉 600 MB 的转
 里，arena 随**容量**（提示词 + 输出预算）增长，而 arena 必须 ≤ 卡的
 `maxStorageBufferRange`（RTX 3060 Ti 上是 4 294 967 295 B）。
 
-**arena 里的 KV 缓存按 KV 自己的格式分配**（2026-12-26 起，TODO-145）。CLI 的
+**arena 里的 KV 缓存按 KV 自己的格式分配**（2026-12-26 起；教训见
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §3.27）。CLI 的
 默认 KV 格式是 F16，所以默认那一档每个 token 只花 F16 的钱：
 
 | `--kv-cache` | arena 每 token 的开销 | 装得下的输出预算 |
@@ -382,7 +383,7 @@ attention 的 kernel 以前对 F32 的缓存做 `round_f16_rte`，现在直接�
 F16 里取——**F16 再舍到 F16 是恒等**。`--kv-cache f32` 那一档要的是「设备与
 CPU 的 F32 缓存逐位一致」，所以它的 arena 没动。
 
-**KV 缓存挪出 arena**（2026-12-27 起，TODO-145 的第二半）。F16 那一档的 KV 缓
+**KV 缓存挪出 arena**（2026-12-27 起，§3.27 的第二半）。F16 那一档的 KV 缓
 存按**层**分到 arena 之外的 buffer 里（每层一个：先该层的 key，再该层的 value，
 布局与 arena 里那份一模一样），arena 于是只剩**注意力的分数**与激活——**不再随
 容量增长**。三个 kernel 各有一个外部版（`kv_write_external.comp`、
