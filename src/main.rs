@@ -5,6 +5,7 @@ use rust_model_inference::app;
 use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
+use rust_model_inference::models::embeddinggemma2::{self, TextGgufFlavor};
 use rust_model_inference::models::qwen3::embedding::print_embedding;
 use rust_model_inference::models::{motubrain2, unlimited_svg};
 use rust_model_inference::open_model_source;
@@ -1242,24 +1243,31 @@ fn main() {
             ));
         }
         let started = std::time::Instant::now();
-        let result = if app::arch_of(source.as_ref()) == "gemma4-embedding" {
-            if video.is_some() {
-                Err("EmbeddingGemma video embedding is not implemented".into())
-            } else {
-                rust_model_inference::models::embeddinggemma2::compute_media_embedding(
+        let result = match app::embeddinggemma_flavor(&app::arch_of(source.as_ref())) {
+            Some(TextGgufFlavor::Google) => embeddinggemma2::validate_media_kinds(
+                TextGgufFlavor::Google,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            )
+            .and_then(|()| {
+                embeddinggemma2::compute_media_embedding(
                     source.clone(),
                     image,
                     audio,
                     prompt,
                     options.threads,
                 )
-            }
-        } else if app::arch_of(source.as_ref()) == "gemma-embedding2" {
-            if video.is_some() || audio.is_some() {
-                Err("WorldSeek-Embedding-Mini accepts an image, not video or audio".into())
-            } else {
+            }),
+            Some(TextGgufFlavor::LlamaCpp) => embeddinggemma2::validate_media_kinds(
+                TextGgufFlavor::LlamaCpp,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            )
+            .and_then(|()| {
                 let mmproj_path = explicit_mmproj.unwrap_or_else(|| {
-                    eprintln!("WorldSeek image embedding requires --mmproj");
+                    eprintln!("Image embedding requires --mmproj");
                     std::process::exit(1);
                 });
                 rust_model_inference::format::ggufrs::open_model_source(
@@ -1270,7 +1278,7 @@ fn main() {
                     format!("Failed to load mmproj {}: {error}", mmproj_path.display())
                 })
                 .and_then(|mmproj| {
-                    rust_model_inference::models::embeddinggemma2::compute_media_embedding_mmproj(
+                    embeddinggemma2::compute_media_embedding_mmproj(
                         source.clone(),
                         Arc::from(mmproj),
                         image,
@@ -1278,9 +1286,8 @@ fn main() {
                         options.threads,
                     )
                 })
-            }
-        } else {
-            app::run_omni_embedding(
+            }),
+            None => app::run_omni_embedding(
                 source.as_ref(),
                 explicit_mmproj.unwrap_or_else(|| {
                     eprintln!("media embedding requires --mmproj");
@@ -1291,7 +1298,7 @@ fn main() {
                 audio,
                 prompt,
                 options.threads,
-            )
+            ),
         };
         let embedding = match result {
             Ok(value) => value,

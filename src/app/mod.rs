@@ -104,6 +104,10 @@ fn is_last_token_embedding(source: &dyn TensorSource, arch: &str) -> bool {
 /// is documented per model in `docs/develop/SUPPORTED_MODELS.md`.
 /// An unknown arch is an error rather than a silent fallback (per
 /// `.agents/skills/adapting-new-models`).
+pub fn embeddinggemma_flavor(arch: &str) -> Option<crate::models::embeddinggemma2::TextGgufFlavor> {
+    crate::models::embeddinggemma2::TextGgufFlavor::from_arch_name(arch)
+}
+
 pub fn compute_embedding(
     source: &dyn TensorSource,
     prompt: &str,
@@ -119,13 +123,10 @@ pub fn compute_embedding(
         "gemma-embedding" => {
             crate::models::gemma_embedding::compute_embedding(source, prompt, n_threads_arg)
         }
-        "gemma4-embedding" => {
-            crate::models::embeddinggemma2::compute_embedding(source, prompt, n_threads_arg)
-        }
-        // llama.cpp-native EmbeddingGemma2 split GGUF (WorldSeek):
-        // same text backbone as `gemma4-embedding`, different metadata/tensor
-        // contract and L2-normalized output.
-        "gemma-embedding2" => {
+        // Google single-GGUF `gemma4-embedding` and the llama.cpp-native
+        // `gemma-embedding2` split GGUF (WorldSeek) share one embedding tower;
+        // the flavor inside `embeddinggemma2` selects the metadata contract.
+        arch if embeddinggemma_flavor(arch).is_some() => {
             crate::models::embeddinggemma2::compute_embedding(source, prompt, n_threads_arg)
         }
         // gemma3 arch: BitNet b1.58 270M (file_type=40) hits the
@@ -175,28 +176,16 @@ pub fn run_embedding(
     }
     let arch = arch_of(source);
     match arch.as_str() {
-        "gemma-embedding2" => crate::models::embeddinggemma2::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
-        "gemma4-embedding" => crate::models::embeddinggemma2::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
+        arch if embeddinggemma_flavor(arch).is_some() => {
+            crate::models::embeddinggemma2::run_embedding(
+                source,
+                prompt,
+                n_threads_arg,
+                kv_format,
+                output,
+            )
+        }
         "gemma-embedding" => crate::models::gemma_embedding::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
-        "gemma4-embedding" => crate::models::embeddinggemma2::run_embedding(
             source,
             prompt,
             n_threads_arg,

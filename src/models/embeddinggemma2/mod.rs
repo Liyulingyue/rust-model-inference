@@ -25,7 +25,7 @@ use std::time::Instant;
 use std::{path::Path, sync::Arc};
 
 pub use audio::{EmbeddingGemmaAudioConfig, EmbeddingGemmaAudioModel};
-pub use text::{EmbeddingGemmaTextConfig, EmbeddingGemmaTextModel};
+pub use text::{EmbeddingGemmaTextConfig, EmbeddingGemmaTextModel, TextGgufFlavor};
 pub use vision::{EmbeddingGemmaVisionConfig, EmbeddingGemmaVisionModel};
 
 fn l2_normalize(values: &mut [f32]) {
@@ -78,6 +78,46 @@ pub fn compute_embedding_with_tokenizer(
     Ok(embedding)
 }
 
+/// Validate the media kinds an EmbeddingGemma-2 flavor supports.
+///
+/// - `gemma4-embedding` (Google single GGUF): exactly one image or audio,
+///   no video.
+/// - `gemma-embedding2` (llama.cpp split, WorldSeek): exactly one image,
+///   no audio or video.
+pub fn validate_media_kinds(
+    flavor: TextGgufFlavor,
+    has_image: bool,
+    has_audio: bool,
+    has_video: bool,
+) -> Result<(), String> {
+    if has_video {
+        return Err(match flavor {
+            TextGgufFlavor::Google => "EmbeddingGemma video embedding is not implemented".into(),
+            TextGgufFlavor::LlamaCpp => {
+                "This embedding model accepts an image, not audio or video".into()
+            }
+        });
+    }
+    match flavor {
+        TextGgufFlavor::Google => {
+            if usize::from(has_image) + usize::from(has_audio) != 1 {
+                Err("EmbeddingGemma requires exactly one image or audio input".into())
+            } else {
+                Ok(())
+            }
+        }
+        TextGgufFlavor::LlamaCpp => {
+            if has_audio {
+                Err("This embedding model accepts an image, not audio or video".into())
+            } else if !has_image {
+                Err("Image embedding requires an image input".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Encode a single image or audio file, optionally followed by text. All
 /// components live in the same GGUF; an external mmproj is unnecessary.
 pub fn compute_media_embedding(
@@ -100,9 +140,12 @@ pub fn compute_media_embedding_with_tokenizer(
     n_threads: usize,
     tokenizer: &BPETokenizer,
 ) -> Result<Vec<f32>, String> {
-    if usize::from(image.is_some()) + usize::from(audio.is_some()) != 1 {
-        return Err("EmbeddingGemma requires exactly one image or audio input".into());
-    }
+    validate_media_kinds(
+        TextGgufFlavor::Google,
+        image.is_some(),
+        audio.is_some(),
+        false,
+    )?;
     let (kind, soft_tokens) = if let Some(path) = image {
         let model = EmbeddingGemmaVisionModel::from_source(&source, n_threads)?;
         let rgb = crate::app::media::decode_image(path)?.to_rgb8();
@@ -278,7 +321,8 @@ pub fn compute_media_embedding_mmproj_with_tokenizer(
     n_threads: usize,
     tokenizer: &BPETokenizer,
 ) -> Result<Vec<f32>, String> {
-    let path = image.ok_or("WorldSeek embedding requires an --image")?;
+    validate_media_kinds(TextGgufFlavor::LlamaCpp, image.is_some(), false, false)?;
+    let path = image.ok_or("Image embedding requires an image input")?;
     let vision =
         EmbeddingGemmaVisionModel::from_clip_source(&mmproj, n_threads, CLIP_MAX_SOFT_TOKENS)?;
     let rgb = crate::app::media::decode_image(path)?.to_rgb8();

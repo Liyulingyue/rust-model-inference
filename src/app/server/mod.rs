@@ -50,6 +50,7 @@ use crate::format::ggufrs::ComponentRole;
 use crate::format::wav::encode_wav_pcm16_channels;
 use crate::models::audio8::streaming as audio8_streaming;
 use crate::models::diffusion::ming_image;
+use crate::models::embeddinggemma2::{self, TextGgufFlavor};
 use crate::models::qwen3::asr::model::{
     open_bundled_audio_source, AsrRuntime, TranscriptionOptions,
 };
@@ -118,6 +119,7 @@ enum Backend {
     UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
+    EmbeddingGemma(EmbeddingGemmaBackend),
     Asr(AsrBackend),
     /// The dots.scribe-mini checkpoints: a `qwen3vl` decoder plus a `clip`
     /// mmproj, with the TM2S protocol on top.  The answer is a JSON
@@ -176,7 +178,7 @@ impl Backend {
             Self::UnlimitedOcr(_) => "unlimited-ocr",
             Self::PaddleOcrVl(_) => "paddleocr_vl",
             Self::UnlimitedSvg(_) => "unlimited-svg",
-            Self::Embedding(_) => "embedding",
+            Self::Embedding(_) | Self::EmbeddingGemma(_) => "embedding",
             Self::Asr(_) => "asr",
             Self::DotsScribe(_) => "dots-scribe",
             Self::HySimulMt(_) => "hy-simulmt",
@@ -409,16 +411,21 @@ struct EmbeddingBackend {
     /// The thread count the embedding models run with. The server resolves
     /// `--threads` once at startup and hands it to every request: a model
     /// that clamps the count it is given (`ComputePool::new(n.max(1))`) would
-    /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
-    /// ones that clamp.
+    /// otherwise run single-threaded on a `0`.
     n_threads: usize,
-    /// WorldSeek `gemma-embedding2` mmproj opened once at startup, so a media
-    /// request does not re-open the file.
+}
+
+/// EmbeddingGemma-2 keeps a tokenizer and, for the llama.cpp split flavor, a
+/// separate mmproj. Both are immutable after startup and are expensive enough
+/// that rebuilding them per request showed up directly in short-request
+/// latency, so this capability owns a dedicated backend instead of growing
+/// the generic embedding struct with model-specific fields.
+struct EmbeddingGemmaBackend {
+    source: Arc<dyn TensorSource>,
+    n_threads: usize,
     mmproj_source: Option<Arc<dyn TensorSource>>,
-    /// EmbeddingGemma-2 BPE tokenizer built once at startup (immutable, read
-    /// from the GGUF metadata): rebuilding the vocabulary per request was a
-    /// large share of a short text request.
-    gemma_tokenizer: Option<Arc<BPETokenizer>>,
+    tokenizer: Arc<BPETokenizer>,
+    flavor: TextGgufFlavor,
 }
 
 struct AsrBackend {
@@ -806,27 +813,42 @@ async fn embeddings(
     State(state): State<AppState>,
     Json(req): Json<EmbeddingRequest>,
 ) -> impl IntoResponse {
-    let Backend::Embedding(backend) = state.model.as_ref() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Server is not running an embedding model".into(),
-            }),
-        )
-            .into_response();
-    };
+    let (source, mmproj_path, n_threads, gemma_flavor, gemma_tokenizer, gemma_mmproj) =
+        match state.model.as_ref() {
+            Backend::Embedding(backend) => (
+                backend.source.clone(),
+                backend.mmproj_path.clone(),
+                backend.n_threads,
+                None,
+                None,
+                None,
+            ),
+            Backend::EmbeddingGemma(backend) => (
+                backend.source.clone(),
+                None,
+                backend.n_threads,
+                Some(backend.flavor),
+                Some(backend.tokenizer.clone()),
+                backend.mmproj_source.clone(),
+            ),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "Server is not running an embedding model".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
     let items = match parse_embedding_items(&req) {
         Ok(value) => value,
         Err(error) => {
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     };
-    let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
-    // EmbeddingGemma-2 keeps its text, vision and audio towers in one
-    // GGUF, so a media request needs no mmproj: it goes straight to the
-    // model's own vision or audio tower.
-    let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
-    let worldseek = crate::app::arch_of(backend.source.as_ref()) == "gemma-embedding2";
+    let bge_visual = gemma_flavor.is_none() && crate::models::bge_vl::is_visual(source.as_ref());
+    let mut has_media = false;
     for item in &items {
         let EmbeddingItem::Media {
             image,
@@ -837,20 +859,23 @@ async fn embeddings(
         else {
             continue;
         };
+        has_media = true;
+        if let Some(flavor) = gemma_flavor {
+            if let Err(error) = embeddinggemma2::validate_media_kinds(
+                flavor,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            ) {
+                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+            }
+            continue;
+        }
         if bge_visual && (audio.is_some() || video.is_some()) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
                     error: "BGE visual embedding accepts an image".into(),
-                }),
-            )
-                .into_response();
-        }
-        if eg2 && video.is_some() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "EmbeddingGemma video embedding is not implemented".into(),
                 }),
             )
                 .into_response();
@@ -868,14 +893,12 @@ async fn embeddings(
                 .into_response();
         }
     }
-    let mmproj_path = backend.mmproj_path.clone();
-    if !bge_visual
-        && !eg2
-        && mmproj_path.is_none()
-        && items
-            .iter()
-            .any(|item| matches!(item, EmbeddingItem::Media { .. }))
-    {
+    let missing_mmproj = match gemma_flavor {
+        Some(TextGgufFlavor::Google) => false,
+        Some(TextGgufFlavor::LlamaCpp) => gemma_mmproj.is_none(),
+        None => !bge_visual && mmproj_path.is_none(),
+    };
+    if has_media && missing_mmproj {
         return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -884,10 +907,6 @@ async fn embeddings(
         )
             .into_response();
     }
-    let source = backend.source.clone();
-    let n_threads = backend.n_threads;
-    let gemma_tokenizer = backend.gemma_tokenizer.clone();
-    let mmproj_source = backend.mmproj_source.clone();
     let result = match compute_task(state.compute, move || {
         let mut data = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
@@ -934,13 +953,16 @@ async fn embeddings(
                         .map_err(|error| format!("Invalid base64 media payload: {error}"))?;
                     std::fs::write(&temp_path, &bytes)
                         .map_err(|error| format!("Failed to write media temp file: {error}"))?;
-                    let image_path = image.as_ref().map(|_| temp_path.as_path());
-                    let video_path = video.as_ref().map(|_| temp_path.as_path());
-                    let audio_path = audio.as_ref().map(|_| temp_path.as_path());
-                    let result = if eg2 {
-                        match gemma_tokenizer.as_deref() {
-                            Some(tokenizer) => {
-                                crate::models::embeddinggemma2::compute_media_embedding_with_tokenizer(
+                    let result = (|| -> Result<Vec<f32>, String> {
+                        let image_path = image.as_ref().map(|_| temp_path.as_path());
+                        let video_path = video.as_ref().map(|_| temp_path.as_path());
+                        let audio_path = audio.as_ref().map(|_| temp_path.as_path());
+                        match gemma_flavor {
+                            Some(TextGgufFlavor::Google) => {
+                                let tokenizer = gemma_tokenizer
+                                    .as_deref()
+                                    .ok_or("EmbeddingGemma tokenizer was not initialized")?;
+                                embeddinggemma2::compute_media_embedding_with_tokenizer(
                                     source.clone(),
                                     image_path,
                                     audio_path,
@@ -949,66 +971,41 @@ async fn embeddings(
                                     tokenizer,
                                 )
                             }
-                            None => crate::models::embeddinggemma2::compute_media_embedding(
-                                source.clone(),
+                            Some(TextGgufFlavor::LlamaCpp) => {
+                                let tokenizer = gemma_tokenizer
+                                    .as_deref()
+                                    .ok_or("EmbeddingGemma tokenizer was not initialized")?;
+                                let mmproj = gemma_mmproj
+                                    .clone()
+                                    .ok_or("Multimodal embedding requires --mmproj")?;
+                                embeddinggemma2::compute_media_embedding_mmproj_with_tokenizer(
+                                    source.clone(),
+                                    mmproj,
+                                    image_path,
+                                    prompt,
+                                    n_threads,
+                                    tokenizer,
+                                )
+                            }
+                            None if bge_visual => crate::models::bge_vl::compute_embedding(
+                                source.as_ref(),
+                                prompt,
                                 image_path,
+                                0,
+                            ),
+                            None => crate::app::run_omni_embedding(
+                                source.as_ref(),
+                                mmproj_path
+                                    .as_deref()
+                                    .ok_or("Multimodal embedding requires --mmproj")?,
+                                image_path,
+                                video_path,
                                 audio_path,
                                 prompt,
-                                n_threads,
+                                0,
                             ),
                         }
-                    } else if worldseek {
-                        if audio.is_some() || video.is_some() {
-                            Err(
-                                "WorldSeek-Embedding-Mini accepts an image, not video or audio"
-                                    .into(),
-                            )
-                        } else {
-                            let tokenizer = gemma_tokenizer.as_deref().ok_or(
-                                "WorldSeek image embedding requires a loaded tokenizer",
-                            )?;
-                            let mmproj = match mmproj_source.clone() {
-                                Some(mmproj) => mmproj,
-                                None => {
-                                    let mmproj = crate::format::ggufrs::open_model_source(
-                                        mmproj_path
-                                            .as_deref()
-                                            .ok_or("WorldSeek image embedding requires --mmproj")?,
-                                        crate::format::ggufrs::ComponentRole::Mmproj,
-                                    )
-                                    .map_err(|error| format!("Failed to load mmproj: {error}"))?;
-                                    std::sync::Arc::from(mmproj)
-                                }
-                            };
-                            crate::models::embeddinggemma2::compute_media_embedding_mmproj_with_tokenizer(
-                                source.clone(),
-                                mmproj,
-                                image_path,
-                                prompt,
-                                n_threads,
-                                tokenizer,
-                            )
-                        }
-                    } else if bge_visual {
-                        crate::models::bge_vl::compute_embedding(
-                            source.as_ref(),
-                            prompt,
-                            image_path,
-                            0,
-                        )
-                    } else {
-                        crate::app::run_omni_embedding(
-                            source.as_ref(),
-                            mmproj_path
-                                .as_deref()
-                                .ok_or("Multimodal embedding requires --mmproj")?,
-                            image_path,
-                            video_path,
-                            audio_path,
-                            prompt,
-                            0,
-                        )
-                    };
+                    })();
                     let _ = std::fs::remove_file(&temp_path);
                     result?
                 }
@@ -2073,40 +2070,41 @@ fn build_backend(
         if arch == Some("qwen4exp") {
             return Err("Qwen4 does not support --embedding".into());
         }
-        // EmbeddingGemma-2 (Google single-GGUF `gemma4-embedding` and the
-        // WorldSeek `gemma-embedding2` text + mmproj flavor) rebuild their BPE
-        // tokenizer from the GGUF metadata per request through
-        // `app::compute_embedding`. Build it once here instead, and open the
-        // WorldSeek mmproj once as well.
-        let gemma_tokenizer = match arch {
-            Some("gemma-embedding2") | Some("gemma4-embedding") => Some(Arc::new(
+        let n_threads = crate::app::resolve_thread_count(
+            options.threads,
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(4),
+        );
+        if let Some(flavor) = arch.as_deref().and_then(TextGgufFlavor::from_arch_name) {
+            let tokenizer = Arc::new(
                 BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
                     .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?,
-            )),
-            _ => None,
-        };
-        let mmproj_source: Option<Arc<dyn TensorSource>> = if arch == Some("gemma-embedding2") {
-            match &options.mmproj {
-                Some(path) => Some(Arc::from(
-                    crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
-                        .map_err(|error| format!("Failed to load mmproj: {error}"))?,
-                )),
-                None => None,
-            }
-        } else {
-            None
-        };
+            );
+            let mmproj_source: Option<Arc<dyn TensorSource>> = if flavor == TextGgufFlavor::LlamaCpp
+            {
+                match &options.mmproj {
+                    Some(path) => Some(Arc::from(
+                        crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
+                            .map_err(|error| format!("Failed to load mmproj: {error}"))?,
+                    )),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            return Ok(Arc::new(Backend::EmbeddingGemma(EmbeddingGemmaBackend {
+                source: Arc::from(source),
+                n_threads,
+                mmproj_source,
+                tokenizer,
+                flavor,
+            })));
+        }
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
-            n_threads: crate::app::resolve_thread_count(
-                options.threads,
-                std::thread::available_parallelism()
-                    .map(|value| value.get())
-                    .unwrap_or(4),
-            ),
-            mmproj_source,
-            gemma_tokenizer,
+            n_threads,
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries
@@ -3572,7 +3570,7 @@ pub fn run_server() {
             "/v1/images/vectorizations",
             post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
-        Backend::Embedding(_) => router.route(
+        Backend::Embedding(_) | Backend::EmbeddingGemma(_) => router.route(
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),

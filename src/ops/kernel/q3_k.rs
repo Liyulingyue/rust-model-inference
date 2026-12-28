@@ -57,7 +57,9 @@ impl<'a> Kernel for Q3_KKernel<'a> {
             return;
         }
 
-        let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q3K_SIZE;
+        debug_assert_eq!(n_in % crate::ops::quant::QK_K, 0);
+        let blocks = n_in / crate::ops::quant::QK_K;
+        let row_bytes = blocks * crate::ops::quant::BLOCK_Q3K_SIZE;
         let mut row = vec![0.0f32; n_in];
         for out_idx in start..end {
             let offset = out_idx * row_bytes;
@@ -132,7 +134,9 @@ impl<'a> Kernel for Q3_KKernel<'a> {
             return;
         }
 
-        let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q3K_SIZE;
+        debug_assert_eq!(n_in % crate::ops::quant::QK_K, 0);
+        let blocks = n_in / crate::ops::quant::QK_K;
+        let row_bytes = blocks * crate::ops::quant::BLOCK_Q3K_SIZE;
         // Quantize the activation once per call (the scalar kernel used to
         // redo this inside the output-row loop, which made every row pay a
         // full `quantize_row_q8_k` over `n_in`).
@@ -158,11 +162,18 @@ impl<'a> Kernel for Q3_KKernel<'a> {
     /// batch. The trait default would quantize the token to Q8_0 (unused by
     /// Q3_K), re-quantize it to Q8_K, and re-read every weight row per token.
     fn forward_batched(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
+        if input.is_empty() || n_out == 0 {
+            return;
+        }
+        debug_assert!(n_in > 0);
         let n_tokens = input.len() / n_in;
         debug_assert_eq!(input.len(), n_tokens * n_in);
         debug_assert_eq!(output.len(), n_tokens * n_out);
         #[cfg(feature = "vulkan")]
         if crate::ops::gpu_matmul_active() {
+            // This path stays per-token: `forward_prepared` submits one device
+            // matmul per token, so the 64x64 cache tiling in `dot_batched_rows`
+            // below applies only to the host path.
             for token in 0..n_tokens {
                 self.forward_prepared(
                     &input[token * n_in..(token + 1) * n_in],
@@ -178,7 +189,8 @@ impl<'a> Kernel for Q3_KKernel<'a> {
             }
             return;
         }
-        let blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+        debug_assert_eq!(n_in % crate::ops::quant::QK_K, 0);
+        let blocks = n_in / crate::ops::quant::QK_K;
         let mut q8k = vec![
             crate::ops::quant::BlockQ8K {
                 d: 0.0,
@@ -194,7 +206,7 @@ impl<'a> Kernel for Q3_KKernel<'a> {
                 &mut q8k[token * blocks..(token + 1) * blocks],
             );
         }
-        let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q3K_SIZE;
+        let row_bytes = blocks * crate::ops::quant::BLOCK_Q3K_SIZE;
         #[cfg(target_arch = "x86_64")]
         if crate::ops::has_avx2_fma() {
             super::dot_batched_rows(

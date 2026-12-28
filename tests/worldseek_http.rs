@@ -182,7 +182,12 @@ fn worldseek_video_and_audio_are_refused() {
     ] {
         let body = format!(r#"{{"input":[{{"content":[{block}]}}]}}"#);
         let (code, payload) = post(server.addr, &body);
-        assert_ne!(code, 200, "video/audio should be refused: {payload}");
+        assert_eq!(code, 400, "video/audio should be refused: {payload}");
+        let error = payload["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("accepts an image") && !error.contains("WorldSeek"),
+            "the server should report a generic capability error: {payload}"
+        );
     }
 }
 

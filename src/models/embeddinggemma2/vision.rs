@@ -728,71 +728,6 @@ struct VisionLayer<'a> {
     post_ffn_norm: Vec<f32>,
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn dot_f32_4_queries_neon(
-    q0: *const f32,
-    q1: *const f32,
-    q2: *const f32,
-    q3: *const f32,
-    k: *const f32,
-    n: usize,
-) -> [f32; 4] {
-    use std::arch::aarch64::*;
-
-    debug_assert_eq!(n % 16, 0);
-    let zero = vdupq_n_f32(0.0);
-    let mut a00 = zero;
-    let mut a01 = zero;
-    let mut a02 = zero;
-    let mut a03 = zero;
-    let mut a10 = zero;
-    let mut a11 = zero;
-    let mut a12 = zero;
-    let mut a13 = zero;
-    let mut a20 = zero;
-    let mut a21 = zero;
-    let mut a22 = zero;
-    let mut a23 = zero;
-    let mut a30 = zero;
-    let mut a31 = zero;
-    let mut a32 = zero;
-    let mut a33 = zero;
-
-    let mut d = 0;
-    while d < n {
-        let k0 = vld1q_f32(k.add(d));
-        let k1 = vld1q_f32(k.add(d + 4));
-        let k2 = vld1q_f32(k.add(d + 8));
-        let k3 = vld1q_f32(k.add(d + 12));
-
-        a00 = vfmaq_f32(a00, vld1q_f32(q0.add(d)), k0);
-        a01 = vfmaq_f32(a01, vld1q_f32(q0.add(d + 4)), k1);
-        a02 = vfmaq_f32(a02, vld1q_f32(q0.add(d + 8)), k2);
-        a03 = vfmaq_f32(a03, vld1q_f32(q0.add(d + 12)), k3);
-        a10 = vfmaq_f32(a10, vld1q_f32(q1.add(d)), k0);
-        a11 = vfmaq_f32(a11, vld1q_f32(q1.add(d + 4)), k1);
-        a12 = vfmaq_f32(a12, vld1q_f32(q1.add(d + 8)), k2);
-        a13 = vfmaq_f32(a13, vld1q_f32(q1.add(d + 12)), k3);
-        a20 = vfmaq_f32(a20, vld1q_f32(q2.add(d)), k0);
-        a21 = vfmaq_f32(a21, vld1q_f32(q2.add(d + 4)), k1);
-        a22 = vfmaq_f32(a22, vld1q_f32(q2.add(d + 8)), k2);
-        a23 = vfmaq_f32(a23, vld1q_f32(q2.add(d + 12)), k3);
-        a30 = vfmaq_f32(a30, vld1q_f32(q3.add(d)), k0);
-        a31 = vfmaq_f32(a31, vld1q_f32(q3.add(d + 4)), k1);
-        a32 = vfmaq_f32(a32, vld1q_f32(q3.add(d + 8)), k2);
-        a33 = vfmaq_f32(a33, vld1q_f32(q3.add(d + 12)), k3);
-        d += 16;
-    }
-
-    [
-        vaddvq_f32(vaddq_f32(vaddq_f32(a00, a02), vaddq_f32(a01, a03))),
-        vaddvq_f32(vaddq_f32(vaddq_f32(a10, a12), vaddq_f32(a11, a13))),
-        vaddvq_f32(vaddq_f32(vaddq_f32(a20, a22), vaddq_f32(a21, a23))),
-        vaddvq_f32(vaddq_f32(vaddq_f32(a30, a32), vaddq_f32(a31, a33))),
-    ]
-}
-
 fn qk_scores_block(
     q: &[f32],
     k: &[f32],
@@ -802,56 +737,26 @@ fn qk_scores_block(
     query_count: usize,
     rows: &mut [f32],
 ) {
-    #[cfg(target_arch = "aarch64")]
-    if crate::ops::has_neon() && head_dim % 16 == 0 {
-        unsafe {
-            let q_ptr = q.as_ptr();
-            let k_ptr = k.as_ptr();
-            let rows_ptr = rows.as_mut_ptr();
-            let mut local = 0;
-            while local + 4 <= query_count {
-                let q0 = q_ptr.add((query_base + local) * head_dim);
-                let q1 = q0.add(head_dim);
-                let q2 = q1.add(head_dim);
-                let q3 = q2.add(head_dim);
-                for patch in 0..n_patches {
-                    let scores = dot_f32_4_queries_neon(
-                        q0,
-                        q1,
-                        q2,
-                        q3,
-                        k_ptr.add(patch * head_dim),
-                        head_dim,
-                    );
-                    *rows_ptr.add(local * n_patches + patch) = scores[0];
-                    *rows_ptr.add((local + 1) * n_patches + patch) = scores[1];
-                    *rows_ptr.add((local + 2) * n_patches + patch) = scores[2];
-                    *rows_ptr.add((local + 3) * n_patches + patch) = scores[3];
-                }
-                local += 4;
-            }
-            while local < query_count {
-                let query = std::slice::from_raw_parts(
-                    q_ptr.add((query_base + local) * head_dim),
-                    head_dim,
-                );
-                for patch in 0..n_patches {
-                    let key = std::slice::from_raw_parts(k_ptr.add(patch * head_dim), head_dim);
-                    *rows_ptr.add(local * n_patches + patch) =
-                        crate::ops::dot_f32(query, key, head_dim);
-                }
-                local += 1;
+    let mut local = 0;
+    while local + 4 <= query_count {
+        let q_start = (query_base + local) * head_dim;
+        let queries = &q[q_start..q_start + 4 * head_dim];
+        for patch in 0..n_patches {
+            let key = &k[patch * head_dim..(patch + 1) * head_dim];
+            let scores = crate::ops::dot_f32_4_queries(queries, key, head_dim);
+            for (offset, score) in scores.into_iter().enumerate() {
+                rows[(local + offset) * n_patches + patch] = score;
             }
         }
-        return;
+        local += 4;
     }
-
-    for local in 0..query_count {
+    while local < query_count {
         let query = &q[(query_base + local) * head_dim..][..head_dim];
         for patch in 0..n_patches {
             let key = &k[patch * head_dim..][..head_dim];
             rows[local * n_patches + patch] = crate::ops::dot_f32(query, key, head_dim);
         }
+        local += 1;
     }
 }
 

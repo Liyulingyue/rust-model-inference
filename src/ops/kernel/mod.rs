@@ -79,6 +79,9 @@ pub(crate) fn dot_batched_rows<F>(
 {
     const OUT_TILE: usize = 64;
     const TOKEN_TILE: usize = 64;
+    debug_assert_eq!(q8k.len(), n_tokens * blocks);
+    debug_assert!(weight.len() >= n_out * row_bytes);
+    debug_assert!(output.len() >= n_tokens * n_out);
     for out_base in (0..n_out).step_by(OUT_TILE) {
         let out_end = (out_base + OUT_TILE).min(n_out);
         for token_base in (0..n_tokens).step_by(TOKEN_TILE) {

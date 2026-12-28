@@ -41,10 +41,14 @@
 //!
 //! # The remaining K-quants
 //!
-//! TODO-081 extends the same contract to Q2_K, Q3_K and Q6_K, with one
-//! twist: **the canonical order of a format is whatever its production
-//! aarch64 CPU kernel does**, because that is the order the GPU shaders have
-//! to reproduce for `gpu == cpu` to hold bit for bit on every machine.
+//! TODO-081 extends the same contract to Q2_K, Q3_K and Q6_K. For Q4_K,
+//! Q5_K and Q6_K the canonical order is the production aarch64 kernel's,
+//! because that is the order the GPU shaders reproduce for `gpu == cpu` to
+//! hold bit for bit. Q2_K has no NEON kernel, so its scalar kernel is the
+//! reference. Q3_K is the deliberate exception: the scalar, AVX2 and Vulkan
+//! implementations share the scalar order, while the aarch64 dotprod fast
+//! path follows llama.cpp's ARM grouping and differs by at most one ULP in
+//! the float epilogue (inside the lossy contract, not a bitwise match).
 //!
 //! * **Q2_K** has no NEON kernel: aarch64 runs the scalar kernel, so that
 //!   kernel's float order is the canonical order. Its integer part is not a

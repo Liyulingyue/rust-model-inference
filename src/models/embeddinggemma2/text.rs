@@ -49,12 +49,21 @@ pub enum TextGgufFlavor {
 }
 
 impl TextGgufFlavor {
-    fn from_arch(arch: Option<&str>) -> Self {
-        if arch == Some("gemma-embedding2") {
-            TextGgufFlavor::LlamaCpp
-        } else {
-            TextGgufFlavor::Google
+    /// The EmbeddingGemma-2 GGUF flavor for a `general.architecture` value.
+    ///
+    /// This is the single arch -> flavor mapping; callers that only need to
+    /// know whether a model is in the family use `from_arch_name(arch).is_some()`.
+    pub fn from_arch_name(arch: &str) -> Option<Self> {
+        match arch {
+            "gemma4-embedding" => Some(TextGgufFlavor::Google),
+            "gemma-embedding2" => Some(TextGgufFlavor::LlamaCpp),
+            _ => None,
         }
+    }
+
+    fn from_arch(arch: Option<&str>) -> Self {
+        arch.and_then(TextGgufFlavor::from_arch_name)
+            .unwrap_or(TextGgufFlavor::Google)
     }
 
     fn prefix(self) -> &'static str {
