@@ -1207,13 +1207,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       与 [NEMOTRON3_NANO_30B_MOE.md](NEMOTRON3_NANO_30B_MOE.md)。
       剩余（低优先）：按类型家族抽样 3 档真实权重复验（`Q6_K` / `Q4_0` / `IQ4_XS`）；
       10 个 i-quant / Q2_K / Q3_K 档没有设备 kernel，设备 session 建不起来。
-- [ ] **Dory 的默认提示在 CLI / HTTP / 模型自带模板之间三分** —
-      CLI 15 token（无 think 标记）、HTTP 19 token（空 think 块）、模型自带模板 22 token
-      （多一个空 system 轮），三者贪心输出不同，CLI↔HTTP 分叉且 `cli_http_agreement`
-      未覆盖 dory。
-      另外 `--compute vulkan --jev` 明明整条前向都在设备上（4.2× 于 CPU、概率一致）却打出
-      「no complete device path for this mode」。详见
-      [TODO-054](#todo-054-dory-的默认提示在-cli--http--模型自带模板之间三分jev-的backendpartial提示对-dory-是假的)。
 - [ ] **Audio8 fused layer（单 submit/层）未完成** — 当前 GPU 模式每层 8 次 submit
        （2 norm + QKV + attention + O + gate_up + SiLU + down），每次 ~0.25ms 固定开销，
        36 层 × 116 步 ≈ 32K 次提交，submit 开销主导了 GPU 模式 13.5s 的总耗时
@@ -4119,114 +4112,6 @@ ReLU、oracle 对拍全 52 层 × 6 步逐位一致、CLI / HTTP / JEV 入口、
 `Q8_0` 已下载验证），但未下载权重；10 个 i-quant / Q2_K / Q3_K 档没有设备 kernel，
 设备 session 建不起来（`auto` 回退 CPU，`--compute vulkan` 严格报错），给它们做
 「设备 vs CPU」评估没有意义。
-
-### TODO-054: Dory 的默认提示在 CLI / HTTP / 模型自带模板之间三分；JEV 的「backend=partial」提示对 Dory 是假的
-
-两条都是**文档/提示与实测不符**，实现在数值上没错。
-（原标题里的「pixtral 缺强制 BOS」已改为 **F2 强制 BOS 的优先级写反**，
-且那条已修；见下面的 F2。）
-
-#### F1：CLI 与 HTTP 给 Dory 的默认提示不一致，三条路径三个形态
-
-`src/models/dory/forward.rs:773` 走 `prompt::legacy::format_chat("dory", …)`，
-`src/app/server/api/tools.rs:554` 走 `prompt::build_qwen_chat_prompt(…)`，
-两者都把 `dory` 映射到 `ChatTemplate::ChatML`，但渲染结果不同。
-用仓库自己的 tokenizer 把 token id 打出来（`What color is the sky?`）：
-
-| 路径 | 结尾形态 | token 数 |
-|---|---|---|
-| CLI 内置 | `<\|im_start\|>user\n{q}<\|im_end\|>\n<\|im_start\|>assistant\n` | **15** |
-| HTTP 内置 | 同上，再补 `<think>\n</think>\n` | **19** |
-| 模型自带模板（thinking=false） | 多一个空 system 轮，结尾 `<think></think>` | 22 |
-| 模型自带模板（thinking=true） | 同上，结尾 `<think>\n` | 22 |
-
-- CLI 一个 think 标记都没有（模型直接开答）；
-- HTTP 补一个**空** think 块（`append_qwen_assistant_prefix(…, enable_thinking=false)`）；
-- 模型自带模板多一个**空 system 轮**（`{%- set system_message = "" %}` 让
-  `{%- if system_message is defined %}` 成立）并且 think 块**开着**。
-
-贪心解码下三条路径给出不同文本（CLI `The sky appears blue during the day due to
-Rayleigh scattering` / HTTP `The sky is most commonly perceived as blue during the
-day because the Earth's atmosphere scatteres sunlight (`）。
-
-`tests/cli_http_agreement.rs` 只覆盖 llama / qwen3 / qwen35，**没有 dory**，
-所以这条分叉落在覆盖矩阵的盲区里。
-
-修法：让 dory 的两条入口都走模型自带模板，并把 dory 加进
-`tests/cli_http_agreement.rs` 锁住两条入口逐 token 一致。
-
-#### F2：强制 BOS 的**优先级**与 llama.cpp 相反 ✅ 已修
-
-> **更正（2026-11-05，做 30B 适配时重新核对）**：本条原先写「pixtral 的强制 BOS
-> 没有实现 → Dory 的提示少了 `<s>`」，**结论是错的**。Dory 的 GGUF 明写
-> `add_bos_token = false`，参考实现因此**不加** BOS，仓库也没加 —— 两边一致。
-> 真正错的是**优先级**。
-
-`src/core/tokenizer/mod.rs` 的注释写着 llama.cpp 对 llama3 预分词家族
-（含 **pixtral**）强制 `add_bos = true`，但实现里 `force_add_bos = true` **只给了
-falcon-h1**，而且取值写成 `bool_meta(add_bos_token)? || forced_add_bos` ——
-**强制值赢过 GGUF**。
-
-llama.cpp 的真实语义（上游 master 与 NVIDIA 的 Dory fork `98a74c97`
-**完全一致**，`src/llama-vocab.cpp`）是两步：
-
-1. pre 分词器分支给**默认值**（pixtral / tekken → `add_bos = true`）；
-2. GGUF 的 key **覆盖**默认值，连 `false` 都赢：
-   ```c
-   bool temp = true;
-   if (ml.get_key(LLM_KV_TOKENIZER_ADD_BOS, temp, false)) { add_bos = temp; }
-   ```
-
-所以应该是「**key 存在则用 key，key 缺失则用 pre 默认值**」。
-
-| GGUF | `pre` | `add_bos_token` | llama.cpp | 修正前仓库 |
-|---|---|---|---|---|
-| Dory 1.0 4B | `pixtral` | 有，`false` | `false` | `false` ✅ |
-| Nemotron-3-Nano 30B | `pixtral` | **无** | `true` | `false` ❌ |
-| Nemotron-3-Nano 4B | — | `true` | `true` | `true` ✅ |
-
-**缺 BOS 的是 key 缺失的情况**，30B 正是这一类。顺带修正前对 **falcon-h1**
-也是错的（仓库无条件强制 BOS，参考实现里 GGUF 的 `false` 会盖掉它）。
-
-修法（已实施）：`add_bos` 改成「key 存在则用 key，否则用 `forced_add_bos`」；
-`forced_add_bos` 补齐 llama.cpp 的表（本仓库支持的 pre 里是 `llama-bpe` /
-`pixtral` / `tekken` / `lfm2` / `falcon-h1`；`exaone` / `exaone4` /
-`exaone-moe` **不在**表里）。回归测试 `core::tokenizer::tests` 三条：
-`pixtral_defaults_to_adding_bos` / `gguf_add_bos_token_overrides_the_pretokenizer_default` /
-`gguf_add_bos_token_true_adds_bos_without_a_default`。
-
-Dory 的 oracle 对拍是**喂 token id** 的，验的是前向不是提示构造，所以这条一直
-没被抓到；30B 这边同样的道理，提示构造要单独对 token id。
-
-#### F3：`--compute vulkan --jev` 对 Dory 打出的「没有完整设备路径」提示是错的
-
-`src/app/cli/types.rs:240` 的 `vulkan_partial_mode()` 只看**模式**不看 **arch**，
-而 `ComputePolicy::has_complete_device_path()` 里 `dory` 是在列的。实测 Dory 的 JEV
-前向**整条在设备上**：
-
-| 路径 | prefill | 概率 |
-|---|---|---|
-| Vulkan（aarch64） | 5886 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-| CPU | 24646 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-
-4.2× 的差距 + 完全一致的概率说明整条前向走了设备。服务端
-`src/app/server/mod.rs:1911` 打的是同一句，而且注释描述的是 qwen3 那种部分 offload
-的模型（「the projections move to the device, the rest stays on the host」），
-对 Dory 也不成立。
-
-修法：打印前先问 `has_complete_device_path(arch)`。
-
-**2026-12-09 清理**：核对了三条子项的状态，**F1 与 F3 都还没做**（F2 已修）——
-- **F1 仍未做**：`src/models/dory/forward.rs:773` 仍走
-  `crate::prompt::legacy::format_chat("dory", …)`，服务端仍走
-  `prompt::build_qwen_chat_prompt(…)`；`tests/cli_http_agreement.rs` 里**没有 dory**
-  （`grep dory` 无命中）⇒ 三条路径三个形态那条分叉仍在盲区里。
-- **F3 仍未做**：`src/app/cli/types.rs:297` 的 `vulkan_partial_mode()` 仍然**只看模式
-  不看 arch**（`self.jev => Some("jev")`），arch 直到 `report_*_device_path` 那一层
-  才被用上；服务端 `src/app/server/mod.rs:2587` 打的是同一句 `backend=partial
-  mode=jev`，注释描述的也是 qwen3 那种部分 offload 的模型。
-⇒ 本条**保持开放**，标题里的两条都还没落地。
----
 
 ### TODO-055: Occamy-1.0 的 logits 包络不跨主机（step 6 越界），且 CPU 与设备的 greedy 不同
 

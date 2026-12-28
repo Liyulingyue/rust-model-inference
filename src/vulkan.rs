@@ -536,6 +536,16 @@ enum PipelineVariant {
 
 #[cfg(feature = "vulkan")]
 impl DeviceCandidate {
+    fn feature_summary(&self) -> String {
+        let status = |enabled| if enabled { "supported" } else { "unavailable" };
+        format!(
+            "int8 dot product: {dot}, shader f16: {f16}, shader f64: {f64}",
+            dot = status(self.integer_dot_product),
+            f16 = status(self.shader_float16),
+            f64 = status(self.shader_float64),
+        )
+    }
+
     fn pipeline_variant(&self) -> PipelineVariant {
         if self.integer_dot_product {
             PipelineVariant::IntegerDotProduct
@@ -604,23 +614,9 @@ impl VulkanContext {
                 match Self::create_candidate_resources(&instance, &candidate) {
                     Ok(resources) => {
                         eprintln!(
-                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {}, shader f64: {})",
+                            "[GPU] Vulkan device: {} ({})",
                             candidate.name,
-                            if candidate.integer_dot_product {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float64 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float16 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
+                            candidate.feature_summary(),
                         );
                         // The timestamp pool: one for the whole session,
                         // because a query pool cannot be resized and the
@@ -4076,6 +4072,17 @@ mod tests {
             external_memory_fd: false,
             external_memory_host: false,
         }
+    }
+
+    #[test]
+    fn device_summary_distinguishes_shader_float16_and_float64() {
+        let mut device =
+            candidate_for_test(vk::PhysicalDeviceType::INTEGRATED_GPU, true, 32 * 1024);
+        device.shader_float16 = true;
+        assert_eq!(
+            device.feature_summary(),
+            "int8 dot product: supported, shader f16: supported, shader f64: unavailable"
+        );
     }
 
     #[test]

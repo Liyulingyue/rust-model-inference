@@ -331,6 +331,19 @@ impl CliOptions {
         }
     }
 
+    /// Text JEV shares the decoder's forward path. Dedicated scorers
+    /// (CLM and GLiNER2) have no such decoder, even with a Qwen encoder.
+    pub(super) fn jev_device_path_is_partial(&self, text_arch: Option<&str>) -> bool {
+        self.compute_policy() == crate::compute::ComputePolicy::Vulkan
+            && !text_arch.is_some_and(crate::compute::ComputePolicy::has_complete_device_path)
+    }
+
+    pub(crate) fn report_jev_device_path(&self, text_arch: Option<&str>) {
+        if self.jev_device_path_is_partial(text_arch) {
+            warn_partial_device_mode("jev");
+        }
+    }
+
     /// The mode whose device path is partial, if the request names one.
     ///
     /// `--compute vulkan` asks for a real device. A mode that cannot put
@@ -343,7 +356,8 @@ impl CliOptions {
         if self.embedding {
             Some("embedding")
         } else if self.jev {
-            Some("jev")
+            // Wait for the scorer and architecture in validate_compute_model.
+            None
         } else if self.rerank {
             Some("rerank")
         } else if self.tts {
@@ -385,6 +399,10 @@ impl CliOptions {
 
     pub fn validate_compute_model(&self, arch: &str) -> Result<(), String> {
         self.validate_compute_mode()?;
+        if self.jev {
+            let text = self.clm_head.is_none() && !self.gliner2_decide && !self.gliner2_boundary;
+            self.report_jev_device_path(text.then_some(arch));
+        }
         self.compute_policy().validate_text_arch(arch)
     }
     pub fn effective_prefill_batch_size(&self) -> Result<usize, String> {

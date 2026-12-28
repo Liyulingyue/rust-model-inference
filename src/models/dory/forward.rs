@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::app::cli::KvFormat;
 use crate::core::tensor::{load_f32_tensor, BlockQ8K, TensorSource};
 use crate::core::thread_pool::ComputePool;
-use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+use crate::core::tokenizer::BPETokenizer;
 use crate::ops::kernel::Weight;
 use crate::ops::{rope_neox_inplace_precise, sample_llama_cpp, softmax_inplace};
 
@@ -754,32 +754,20 @@ pub fn run_inference(
     kv_format: KvFormat,
     repetition_penalty: f32,
     chat_template: Option<&str>,
-    thinking: bool,
+    thinking: impl Into<Option<bool>>,
     jinja: &crate::prompt::jinja::Options,
 ) -> Result<(), String> {
     let model = DoryModel::from_source(source.clone(), n_threads_arg)?;
     let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
         .map_err(|e| format!("Failed to initialize Dory tokenizer: {e}"))?;
-    let template = jinja.resolve(&|key| source.metadata(key).cloned())?;
-    let prompt_ids = if let Some(template) = template {
-        crate::prompt::jinja::render_tokens(
-            &tokenizer,
-            &template,
-            &[crate::prompt::jinja::ChatMessage::text("user", prompt)],
-            true,
-            Some(thinking),
-        )?
-    } else {
-        let formatted_prompt = crate::prompt::legacy::format_chat("dory", chat_template, prompt)
-            .unwrap_or_else(|| prompt.to_string());
-        tokenizer.encode(
-            &formatted_prompt,
-            EncodeOptions {
-                add_special: true,
-                parse_special: true,
-            },
-        )
-    };
+    let prompt_ids = super::prompt::single_turn_tokens(
+        source.as_ref(),
+        &tokenizer,
+        prompt,
+        chat_template,
+        thinking.into(),
+        jinja,
+    )?;
     if prompt_ids.is_empty() {
         return Err("Dory prompt produced no tokens".into());
     }

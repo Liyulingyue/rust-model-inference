@@ -4873,3 +4873,16 @@ Aion 用例覆盖 2:1 和模型实际的 3:1 分组。前 28 行分块写入，�
 cargo test --locked --features vulkan --lib -- --ignored --exact --test-threads=1 \
   models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps
 ```
+
+### 4.73 Dory 的提示要按完整 token 序列核对（TODO-054）
+
+`What color is the sky?` 的旧 CLI 提示有 15 个 token，旧 HTTP 提示有 19 个。
+官方 Q5_K_M 模板保留空 system 轮，默认开启 thinking。开启和关闭均为 22 个 token，
+最后两个 ID 分别为 `[12, 1010]` 和 `[12, 13]`。旧 HTTP 关闭思考时，前 8 个贪心
+token 恰好与参考相同，但首步 logits 的相对 L2 误差为 0.5051。仅检查长度或输出文本
+都会漏掉偏差。
+
+CLI 和 HTTP 现在共用模型模板，省略的开关交给模板决定。Dory 本身不提供 JEV，这里的
+JEV 判定是本仓库的兼容改造；JEV 保留其标签评分前缀，
+设备路径提示等到确定评分器和架构后再发。判断实际执行后端用 `RMI_COMPUTE_TRACE=1`。
+详见[逐层对拍和复现步骤](../../tools/oracle/dory/chat-validation.md)与[用法](../usage/dory.md)。
