@@ -1689,14 +1689,15 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 ## Low Priority
 
 -
-- [ ] **device loss 没有独立的错误变体** ——
-      `fence_wait_error` 把 timeout、分配失败（host 与 device 两侧）、其它分开，
-      但 **device loss 与普通 fence 失败一起落在 `FenceWaitFailed(vk::Result)`**。
-      device lost 之后整条设备路径不可用，与「这次 fence 没等到」的处置完全不同，
-      而调用方要判别得再 match 一次 `vk::Result`。
-      **要做什么**：给 `VulkanError` 加一个 `DeviceLost` 变体（或在 `FenceWaitFailed`
-      上加 `is_device_lost()`），并让「设备没了」这条路径有明确处置（停用整条设备
-      路径，而不是当作单次投影失败重试）。详见 TODO-113。
+- [x] **device loss 没有独立的错误变体** ——
+      **已修**（2026-12-28）：`VulkanError` 多了 **`DeviceLost`** 变体，
+      `is_device_lost()` 是判断它的入口（`DeviceLost` 与旧的
+      `FenceWaitFailed(ERROR_DEVICE_LOST)` 都认）。`fence_wait_error` 把
+      `ERROR_DEVICE_LOST` 映射过去；**提交**那条路也走同一套分类（新 `submit_error`，
+      以前 `queue_submit` 的失败一律是 `InitFailed`）。取到 device loss 会**顺手拉下
+      进程级的闸门**（`mark_gpu_broken`）⇒ `auto` 策略下一次拿设备时直接退回 CPU，
+      而不是让每一次投影各自失败。timeout / 显存不足**不是** device loss，也不拉闸门
+      （可以重试）。详见 TODO-113。
 - [ ] **Ternary Bonsai 2.5 的视频输入未纳入支持范围** — `MODEL_LIST` /
       `SUPPORTED_MODELS` 只声明文本、图像、JEV 和贪心文本 MTP；`qwen35` 的
       `--video` 路径（`encode_qwen35_frame_pairs` + `expand_qwen35_video`）没有用
@@ -6123,7 +6124,11 @@ sparse offsets … without remapping token ranks」说的就是这件事。
 
 ### TODO-113: device loss 没有独立的错误变体
 
-**现状**（2026-12-16 审阅 #403 时查证）：#403 把 fence 等待的错误分了类：
+**状态**：✅ 已修（2026-12-28）：`VulkanError` 多了一个 **`DeviceLost`** 变体，
+`is_device_lost()` 是判断它的入口；**取到这个错误会顺手拉下进程级的闸门**，于是
+「设备没了」有明确的处置（退回 CPU），而不是当作单次投影失败继续重试。
+
+**当初的现象**（2026-12-16 审阅 #403 时查证）：#403 把 fence 等待的错误分了类：
 timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，其余 ⇒
 `FenceWaitFailed(vk::Result)`。
 
@@ -6132,13 +6137,31 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 都会失败），而「这次 fence 没等到」可能只是慢。调用方要判别得再 match 一次
 `vk::Result`。
 
-**要做什么**：给 `VulkanError` 加一个 `DeviceLost` 变体，或在 `FenceWaitFailed` 上加
-一个 `is_device_lost()`；并让「设备没了」这条路径有明确处置（停用整条设备路径，
-而不是当作单次投影失败重试）。
+**修法**（`src/vulkan.rs`）：
 
-**顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
-（原来只有 device 侧），两侧现在对称。
----
+* `VulkanError::DeviceLost` —— 新变体，`Display` 是「The Vulkan device was lost」；
+* `VulkanError::is_device_lost()` —— 一处判断：`DeviceLost` 变体，或者
+  `FenceWaitFailed(ERROR_DEVICE_LOST)`（旧代码可能已经把 device loss 塞进了
+  `FenceWaitFailed`，那个形状也要认）；
+* `fence_wait_error` 把 `ERROR_DEVICE_LOST` 映射到新变体；
+* `submit_error`（新）—— **提交**那条路也用同一套分类：以前
+  `queue_submit` 的失败一律是 `InitFailed(error.to_string())`，现在 device loss
+  走同一条路 ⇒ 「设备没了」在哪儿被发现都是同一类；
+* `device_lost()` —— 取到 device loss 时**顺手拉下进程级的闸门**
+  （`mark_gpu_broken`）⇒ `auto` 策略下一次拿设备时直接退回 CPU
+  （`ComputePolicy::context` 读的就是这个闸门），而**不是**让每一次投影各自失败。
+
+**为什么拉闸门是对处置**：设备丢了之后，这个 context 的每一次提交都会失败 ⇒
+「退回 CPU」这件事必须在**一个地方**发生一次，而不是每个调用点各自判断一次
+device lost 再各自重试。闸门是那个地方。
+
+**钉住**：新增 `a_device_loss_has_its_own_variant_and_trips_the_breaker` ——
+fence wait 与 submit 两条路都给出 `DeviceLost`，且**闸门被拉下**；对照：timeout、
+显存不足、初始化失败**不是** device loss，也**不拉闸门**（它们可以重试）。
+
+**顺带**（这条原本就记着，仍然成立）：这次改动把 host 侧的
+`ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`（原来只有 device 侧），两侧现在
+对称。
 
 ### TODO-114: K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同
 

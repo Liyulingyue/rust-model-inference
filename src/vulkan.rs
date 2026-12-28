@@ -980,7 +980,7 @@ impl VulkanContext {
                     unsafe {
                         self.device
                             .queue_submit(self.queue, &[submit], fence)
-                            .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            .map_err(submit_error)?;
                     }
                     self.submission_count.fetch_add(1, Ordering::Relaxed);
                     let t2 = std::time::Instant::now();
@@ -1053,7 +1053,7 @@ impl VulkanContext {
                     unsafe {
                         self.device
                             .queue_submit(self.queue, &[submit], fence)
-                            .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            .map_err(submit_error)?;
                     }
                     self.submission_count.fetch_add(1, Ordering::Relaxed);
                     let t2 = std::time::Instant::now();
@@ -1267,7 +1267,7 @@ impl VulkanContext {
                 .build();
             self.device
                 .queue_submit(self.keepalive_queue, &[submit], keepalive.fence)
-                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                .map_err(submit_error)?;
             keepalive.submitted = true;
         }
         Ok(())
@@ -3637,6 +3637,11 @@ fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> b
         .any(|property| unsafe { CStr::from_ptr(property.extension_name.as_ptr()) == name })
 }
 
+/// Classify a fence wait that did not succeed.
+///
+/// A **device loss** has a variant of its own: the device is gone, so every
+/// later submission fails too — the caller must not treat it as a single
+/// failed projection and carry on.
 fn fence_wait_error(error: vk::Result) -> VulkanError {
     match error {
         vk::Result::TIMEOUT => VulkanError::Timeout,
@@ -3646,11 +3651,41 @@ fn fence_wait_error(error: vk::Result) -> VulkanError {
         vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
             VulkanError::OutOfMemory
         }
-        // Device loss lands here too. It has no variant of its own: a caller
-        // that has to tell "the device is gone" from "the fence failed" reads
-        // the `vk::Result` inside.
+        vk::Result::ERROR_DEVICE_LOST => device_lost(),
         other => VulkanError::FenceWaitFailed(other),
     }
+}
+
+/// Classify a submission that the driver refused.
+///
+/// The submit can fail for the same reason the wait can: the device is gone.
+/// That case gets the same variant, so the caller's handling of "the device
+/// is gone" is the same wherever it is noticed.
+fn submit_error(error: vk::Result) -> VulkanError {
+    if error == vk::Result::ERROR_DEVICE_LOST {
+        device_lost()
+    } else {
+        VulkanError::InitFailed(error.to_string())
+    }
+}
+
+/// The device is gone.
+///
+/// A lost device is gone for the rest of the process: every later
+/// submission fails the same way. So the error carries its own variant
+/// **and** trips the process-wide breaker, which is what the `auto` policy
+/// reads before it takes the device again — the fallback to the CPU happens
+/// once, at the next session, instead of every projection failing on its
+/// own.
+#[cfg(feature = "vulkan")]
+fn device_lost() -> VulkanError {
+    mark_gpu_broken("the Vulkan device was lost");
+    VulkanError::DeviceLost
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn device_lost() -> VulkanError {
+    VulkanError::DeviceLost
 }
 
 #[derive(Debug)]
@@ -3665,6 +3700,25 @@ pub enum VulkanError {
     FenceWaitFailed(vk::Result),
     /// The GPU did not complete the dispatch within the timeout.
     Timeout,
+    /// The device is gone (a driver reset, a TDR, a lost device).
+    ///
+    /// It has its own variant because the disposition differs from a plain
+    /// fence failure: the device stays gone, so the caller must not retry
+    /// the projection and carry on. Taking the error trips the
+    /// process-wide breaker, which is where the fallback to the CPU
+    /// happens.
+    DeviceLost,
+}
+
+impl VulkanError {
+    /// Whether the device is gone: every later submission fails too.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, VulkanError::DeviceLost)
+            || matches!(
+                self,
+                VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
+            )
+    }
 }
 
 impl std::fmt::Display for VulkanError {
@@ -3677,6 +3731,7 @@ impl std::fmt::Display for VulkanError {
             VulkanError::UnsupportedShape(s) => write!(f, "Unsupported shape: {}", s),
             VulkanError::Timeout => write!(f, "GPU dispatch timed out"),
             VulkanError::FenceWaitFailed(error) => write!(f, "GPU fence wait failed ({error:?})"),
+            VulkanError::DeviceLost => write!(f, "The Vulkan device was lost"),
         }
     }
 }
@@ -3716,8 +3771,38 @@ mod tests {
         ));
         assert!(matches!(
             fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
-            VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
+            VulkanError::DeviceLost
         ));
+    }
+
+    /// A lost device has its own variant, and taking it trips the
+    /// process-wide breaker: the device stays gone, so the fallback to the
+    /// CPU happens once (at the next session) instead of every projection
+    /// failing on its own.
+    #[test]
+    fn a_device_loss_has_its_own_variant_and_trips_the_breaker() {
+        use super::{fence_wait_error, submit_error, VulkanError};
+        crate::vulkan::reset_gpu_broken_for_test();
+        assert!(!super::gpu_broken());
+
+        let error = fence_wait_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(error, VulkanError::DeviceLost));
+        assert!(error.is_device_lost());
+        assert!(super::gpu_broken(), "the device path must be disabled");
+
+        // The same classification on the submit path.
+        crate::vulkan::reset_gpu_broken_for_test();
+        let error = submit_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(error, VulkanError::DeviceLost));
+        assert!(super::gpu_broken());
+
+        // The other failures are not device losses and leave the breaker
+        // alone: a timeout or an allocation failure can be retried.
+        crate::vulkan::reset_gpu_broken_for_test();
+        assert!(!fence_wait_error(vk::Result::TIMEOUT).is_device_lost());
+        assert!(!fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).is_device_lost());
+        assert!(!submit_error(vk::Result::ERROR_INITIALIZATION_FAILED).is_device_lost());
+        assert!(!super::gpu_broken());
     }
 
     #[test]
