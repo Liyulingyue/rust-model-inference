@@ -719,8 +719,14 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn device_cache_preserves_causality_and_grouped_heads_across_wraps() {
         let context = ComputePolicy::Vulkan.context().unwrap().unwrap();
-        let (capacity, batch, heads, kv_heads, dim) = (28, 5, 4, 2, 128);
-        for window in [Some(3), None] {
+        let (batch, kv_heads, dim) = (5, 2, 128);
+        // After 28 rows, consecutive decode steps wrap the seven-slot ring
+        // at positions 28 and 35 and cross a 32-key tile in full attention.
+        let chunks = [5, 1, 4, 5, 3, 5, 5];
+        let decode = [1; 8];
+        let capacity = chunks.iter().chain(&decode).sum();
+        // Keep the paired case and exercise Aion's three queries per KV head.
+        for (heads, window) in [(4, Some(3)), (4, None), (6, Some(3)), (6, None)] {
             for format in [KvFormat::F32, KvFormat::F16] {
                 let mut cache = crate::vulkan::ops::CachedAttention::new(
                     context, capacity, batch, window, heads, kv_heads, dim, format,
@@ -733,7 +739,7 @@ mod tests {
                 let key = |p: usize, h: usize| ((p * 5 + h * 3) % 17) as f32 / 7.0;
                 let value = |p: usize, h: usize, d: usize| ((p + h * 13 + d) % 19) as f32 / 11.0;
                 let mut pos = 0;
-                for rows in [5, 1, 4, 5, 3, 5, 5] {
+                for rows in chunks.into_iter().chain(decode) {
                     let mut q = vec![0.0; rows * heads * dim];
                     let mut k = vec![0.0; rows * kv_heads * dim];
                     let mut v = vec![0.0; k.len()];
@@ -757,7 +763,12 @@ mod tests {
                             .forward(pos, &q, &k, &vec![0.0; v.len()], &mut output)
                             .unwrap();
                     }
+                    let before = context.submission_count();
                     cache.forward(pos, &q, &k, &v, &mut output).unwrap();
+                    assert!(
+                        context.submission_count() > before,
+                        "no Vulkan submission at {pos}"
+                    );
                     for r in 0..rows {
                         let end = pos + r + 1;
                         let start = window.map_or(0, |w| end.saturating_sub(w));
@@ -771,7 +782,7 @@ mod tests {
                                 })
                                 .collect();
                             let sum: f64 = weights.iter().sum();
-                            for d in [0, 63, 127] {
+                            for d in 0..dim {
                                 let expected = (start..end)
                                     .zip(&weights)
                                     .map(|(p, w)| w * f64::from(stored(value(p, kv_head, d))))
@@ -779,7 +790,7 @@ mod tests {
                                     / sum;
                                 let actual = output[(r * heads + h) * dim + d];
                                 assert!((f64::from(actual) - expected).abs() < 2e-5,
-                                    "{format:?} window={window:?} pos={pos} row={r} head={h} dim={d}: {actual} vs {expected}");
+                                    "{format:?} window={window:?} pos={pos} row={r} head={h}/{heads} dim={d}: {actual} vs {expected}");
                             }
                         }
                     }
