@@ -149,7 +149,19 @@ pub fn gpu_broken() -> bool {
 
 #[cfg(feature = "vulkan")]
 pub fn mark_gpu_broken(reason: &str) {
-    if !GPU_BROKEN.swap(true, Ordering::Relaxed) {
+    mark_gpu_broken_on(&GPU_BROKEN, reason);
+}
+
+/// Trip a breaker flag.
+///
+/// The process-wide flag is what the `auto` policy reads, but a test cannot
+/// use it: the flag is shared by every test in the process, so a test that
+/// trips it makes the tests that assert `!gpu_broken()` fail, and one that
+/// resets it makes a test that asserts `gpu_broken()` fail. A caller that
+/// owns its flag (a test) passes it in instead.
+#[cfg(feature = "vulkan")]
+pub(crate) fn mark_gpu_broken_on(breaker: &std::sync::atomic::AtomicBool, reason: &str) {
+    if !breaker.swap(true, Ordering::Relaxed) {
         eprintln!("[GPU] Vulkan disabled after error: {reason}. Falling back to CPU.");
     }
 }
@@ -3674,6 +3686,12 @@ fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> b
 /// later submission fails too — the caller must not treat it as a single
 /// failed projection and carry on.
 fn fence_wait_error(error: vk::Result) -> VulkanError {
+    fence_wait_error_on(error, &GPU_BROKEN)
+}
+
+/// [`fence_wait_error`] against a given breaker flag.
+#[cfg(feature = "vulkan")]
+fn fence_wait_error_on(error: vk::Result, breaker: &std::sync::atomic::AtomicBool) -> VulkanError {
     match error {
         vk::Result::TIMEOUT => VulkanError::Timeout,
         // Either side running out of memory is an allocation failure: it is
@@ -3682,7 +3700,7 @@ fn fence_wait_error(error: vk::Result) -> VulkanError {
         vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
             VulkanError::OutOfMemory
         }
-        vk::Result::ERROR_DEVICE_LOST => device_lost(),
+        vk::Result::ERROR_DEVICE_LOST => device_lost_on(breaker),
         other => VulkanError::FenceWaitFailed(other),
     }
 }
@@ -3693,8 +3711,14 @@ fn fence_wait_error(error: vk::Result) -> VulkanError {
 /// That case gets the same variant, so the caller's handling of "the device
 /// is gone" is the same wherever it is noticed.
 fn submit_error(error: vk::Result) -> VulkanError {
+    submit_error_on(error, &GPU_BROKEN)
+}
+
+/// [`submit_error`] against a given breaker flag.
+#[cfg(feature = "vulkan")]
+fn submit_error_on(error: vk::Result, breaker: &std::sync::atomic::AtomicBool) -> VulkanError {
     if error == vk::Result::ERROR_DEVICE_LOST {
-        device_lost()
+        device_lost_on(breaker)
     } else {
         VulkanError::InitFailed(error.to_string())
     }
@@ -3710,7 +3734,13 @@ fn submit_error(error: vk::Result) -> VulkanError {
 /// own.
 #[cfg(feature = "vulkan")]
 fn device_lost() -> VulkanError {
-    mark_gpu_broken("the Vulkan device was lost");
+    device_lost_on(&GPU_BROKEN)
+}
+
+/// [`device_lost`] against a given breaker flag.
+#[cfg(feature = "vulkan")]
+fn device_lost_on(breaker: &std::sync::atomic::AtomicBool) -> VulkanError {
+    mark_gpu_broken_on(breaker, "the Vulkan device was lost");
     VulkanError::DeviceLost
 }
 
@@ -3786,22 +3816,26 @@ mod tests {
 
     #[test]
     fn fence_wait_distinguishes_device_loss_from_timeout() {
-        use super::{fence_wait_error, VulkanError};
+        use super::{fence_wait_error_on, VulkanError};
+        // The breaker is process-wide, so the test drives its own flag: a
+        // shared one would make the tests that read it fail or pass
+        // depending on how the threads interleave.
+        let breaker = std::sync::atomic::AtomicBool::new(false);
         assert!(matches!(
-            fence_wait_error(vk::Result::TIMEOUT),
+            fence_wait_error_on(vk::Result::TIMEOUT, &breaker),
             VulkanError::Timeout
         ));
         assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            fence_wait_error_on(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, &breaker),
             VulkanError::OutOfMemory
         ));
         // The host side running out of memory is an allocation failure too.
         assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            fence_wait_error_on(vk::Result::ERROR_OUT_OF_HOST_MEMORY, &breaker),
             VulkanError::OutOfMemory
         ));
         assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
+            fence_wait_error_on(vk::Result::ERROR_DEVICE_LOST, &breaker),
             VulkanError::DeviceLost
         ));
     }
@@ -3812,28 +3846,38 @@ mod tests {
     /// failing on its own.
     #[test]
     fn a_device_loss_has_its_own_variant_and_trips_the_breaker() {
-        use super::{fence_wait_error, submit_error, VulkanError};
-        crate::vulkan::reset_gpu_broken_for_test();
-        assert!(!super::gpu_broken());
+        use super::{fence_wait_error_on, submit_error_on, VulkanError};
+        // The breaker is process-wide, so the test drives its own flag: a
+        // shared one would make this test's assertions depend on how the
+        // other tests interleave with it.
+        let breaker = std::sync::atomic::AtomicBool::new(false);
+        assert!(!breaker.load(std::sync::atomic::Ordering::Relaxed));
 
-        let error = fence_wait_error(vk::Result::ERROR_DEVICE_LOST);
+        let error = fence_wait_error_on(vk::Result::ERROR_DEVICE_LOST, &breaker);
         assert!(matches!(error, VulkanError::DeviceLost));
         assert!(error.is_device_lost());
-        assert!(super::gpu_broken(), "the device path must be disabled");
+        assert!(
+            breaker.load(std::sync::atomic::Ordering::Relaxed),
+            "the device path must be disabled"
+        );
 
         // The same classification on the submit path.
-        crate::vulkan::reset_gpu_broken_for_test();
-        let error = submit_error(vk::Result::ERROR_DEVICE_LOST);
+        breaker.store(false, std::sync::atomic::Ordering::Relaxed);
+        let error = submit_error_on(vk::Result::ERROR_DEVICE_LOST, &breaker);
         assert!(matches!(error, VulkanError::DeviceLost));
-        assert!(super::gpu_broken());
+        assert!(breaker.load(std::sync::atomic::Ordering::Relaxed));
 
         // The other failures are not device losses and leave the breaker
         // alone: a timeout or an allocation failure can be retried.
-        crate::vulkan::reset_gpu_broken_for_test();
-        assert!(!fence_wait_error(vk::Result::TIMEOUT).is_device_lost());
-        assert!(!fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).is_device_lost());
-        assert!(!submit_error(vk::Result::ERROR_INITIALIZATION_FAILED).is_device_lost());
-        assert!(!super::gpu_broken());
+        breaker.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!fence_wait_error_on(vk::Result::TIMEOUT, &breaker).is_device_lost());
+        assert!(
+            !fence_wait_error_on(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, &breaker).is_device_lost()
+        );
+        assert!(
+            !submit_error_on(vk::Result::ERROR_INITIALIZATION_FAILED, &breaker).is_device_lost()
+        );
+        assert!(!breaker.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
