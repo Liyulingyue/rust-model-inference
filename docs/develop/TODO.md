@@ -30,23 +30,17 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （最大的差 7.8e-3），修之后**全是 0**。pairs 的 F32 顺序也进了 parity 模块的
       表（`PAIRS_STATEMENTS` / `PAIRS_MUTATIONS`），跟别的 kernel 一样被 tie 住。
       详见 TODO-114。
-- [ ] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
-      CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）**先**把
-      logits 除以温度，第 4 步的 top_p nucleus 因此是对**已加温**的分布做 softmax；
-      设备侧 `shaders/glsl/sample_pick.comp` 是 `locate(pc.top_p, 1.0, true)` ⇒
-      **用未加温的分布**算 nucleus。
-      ⇒ **top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同** ⇒ 同一模型
-      在 `--compute vulkan` 与 `--compute cpu` 下**可能输出不同文本**。例：
-      logits = [10, 9.5, 9.4]、temperature = 0.1、top_p = 0.8 ⇒ CPU 的 nucleus 是
-      **2** 个，设备的是 **3** 个。
-      **为什么没被发现**：设备采样的测试**全部用 `temperature = 1.0`** ⇒ 两个口径在
-      temperature = 1 时**恰好等价** ⇒ 测试绕开了差异（与「夹具的零值把 bug 藏住」
-      同族）。
-      **好消息**：随机数由 host 提供（push constant 的 `pc.draw`）⇒ RNG 仍在 host ⇒
-      两侧可以共用同一个 draw ⇒ 这条差异**可修**。
-      **要做什么**：① 把设备侧的 top_p 改成与 CPU 同口径（用加温后的权重）；② 或者
-      在测试里加一个 `temperature ≠ 1` 的 top_p 用例，把口径钉住。
-      **触发时机**：part 8 把设备采样接进模型会话之前。详见 TODO-117。
+- [x] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
+      **已修**（2026-12-28），但**方向和当初记的相反**：不是设备要改，是 **CPU 侧
+      那个 sampler 写错了**。拿仓库钉住的那份 llama.cpp 对过——它的默认链是
+      `… TOP_K → TOP_P → MIN_P → XTC → TEMPERATURE` ⇒ **top_p 在 temperature 之前**
+      ⇒ nucleus 是**未加温**的 softmax ⇒ 设备那一侧（`locate(pc.top_p, 1.0, true)`）
+      本来就是对的，`minicpm5_moe::sample()` 也是对的。
+      `sample_llama_cpp` 错了两处：① 温度加在 nucleus **之前**；② nucleus 之后候选里
+      存的是**概率**而不是 logits，最后又对概率做了一次 softmax ⇒ 抽样的分布成了
+      `softmax(softmax(logits))`。两处都按上游的顺序改了，并加了一条
+      `temperature ≠ 1` 的用例把口径钉住。
+      ⇒ 现在设备、CPU 对照与上游**三处一致**。详见 TODO-117。
 -
 - [ ] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
       `ExpertWindow` 把专家按 **expert id × stride** 摆放（与现有 MoE 权重 buffer 的
@@ -6147,7 +6141,10 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 
 ### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
 
-**现状**（2026-12-16 审阅 #405 时查证）：
+**状态**：✅ 已修（2026-12-28），但**方向和当初记的相反**：不是设备要改，是 **CPU 侧
+那个 sampler 写错了**。设备那一侧一直是对的。
+
+**当初的现象**（2026-12-16 审阅 #405 时查证）：
 
 - CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）：
   第 2 步**先**做 `logits *= 1.0 / temperature`，第 4 步的 top_p nucleus 因此是对
@@ -6163,25 +6160,73 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 |---|---|---|---|---|
 | [10, 9.5, 9.4] | 0.1 | 0.8 | **2** 个 | **3** 个 |
 
-⇒ 后果：**同一个模型在 `--compute vulkan` 与 `--compute cpu` 下可能输出不同文本**。
-仓库对设备路径的验收惯例是「与 CPU 一致」，这条属于该口径的偏离。
-
 **为什么没被发现**：设备采样的测试（`device_sampling_handles_tail_tokens_and_repetition`）
 **所有 top_p 用例的 `temperature` 都是 1.0** ⇒ 两个口径在 temperature = 1 时
 **恰好等价** ⇒ 测试恰好绕开了差异。（与 #401 的「夹具的零值把 bug 藏住」同族：
 夹具把差异所在的那一维固定住了。）
 
-**可修**：随机数由 host 提供 —— push constant 的 `pc.draw` 就是那个随机数 ⇒ RNG 仍在
-host ⇒ 设备与 CPU 可以共用同一个 draw ⇒ 只要把设备侧的 top_p 权重改成加温后的，
-两侧就能对齐。
+**查下来方向是反的**（2026-12-28）。拿仓库钉住的那份 llama.cpp
+（`target/llamacpp-b96806d`）对：
 
-**要做什么**（二选一）：
-1. 把设备侧的 top_p 改成与 CPU 同口径（用 temperature 加权后的累积分布），并加一个
-   `temperature ≠ 1` 的 top_p 用例把口径钉住；
-2. 或者明确声明「设备采样的 top_p 口径与 CPU 不同」并写清后果 —— 但那会破坏
-   「设备与 CPU 同结果」这条验收惯例，不推荐。
+* `common/common.h` 的默认 sampler 列表是
+  `PENALTIES → DRY → TOP_N_SIGMA → TOP_K → TYPICAL_P → TOP_P → MIN_P → XTC →
+  TEMPERATURE` ⇒ **top_p 在 temperature 之前** ⇒ nucleus 是**未加温**的 softmax。
+* `src/llama-sampler.cpp` 的 `llama_sampler_top_p_apply` 对**当前**的 logits 做
+  `llama_sampler_softmax_impl`，按 logit 降序累加概率，`cum_sum >= p` 时截断。
+* `llama_sampler_temp_impl` 是 `cur_p->data[i].logit /= temp` —— 只作用在**保留下来的
+  候选**上，而且在链上排在 top_p **之后**。
 
-**触发时机**：part 8 把设备采样接进模型会话之前。
+⇒ **设备那一侧本来就是对的**；`minicpm5_moe::sample()`（设备采样在 CPU 上的那份
+对照）也是对的（它的 nucleus 用的是未加温的 `mass`）。**错的是 `sample_llama_cpp`**。
+
+而且错了两处：
+
+1. **温度加得太早**：它在 nucleus **之前**就把 logits 除了温度，于是 nucleus 是
+   已加温的分布 ⇒ top_p < 1 且 temperature ≠ 1 时保留的 token 集合与上游不同。
+   上游加得越早分布越尖，nucleus 越小。
+2. **nucleus 之后候选里存的是概率而不是 logits**：那段代码把 `candidates` 的第二项
+   原地改写成 softmax 概率，紧接着又对**概率**做了一次 softmax ⇒ 最后抽样的分布是
+   `softmax(softmax(logits))`，不是上游的 `softmax(logits)`。
+
+**修法**（`src/ops/sampling.rs`）：按上游的顺序重排——
+
+* top-k（按 logit 降序）；
+* top-p：对**未加温**的 logits 做 softmax，按 logit 降序累加概率，`cum >= p` 时截断；
+  **候选保留 logits**（概率另算一份，只用来判 nucleus）；
+* 温度：只对**留下来的候选**除温度；
+* 最后对（已加温的）logits 做 softmax，按累积概率抽。
+
+**钉住**：新增 `the_nucleus_is_computed_before_the_temperature`（用
+`logits = [10, 9.5, 9.4]`、`temperature = 0.1`、`top_p = 0.8`：未加温的 nucleus 是
+**三个** token，已加温的是**一个** ⇒ 只有未加温那一种口径才可能抽到第二个 token），
+外加一条「没有 nucleus 时温度照样到达每个候选」的对照。
+
+**现在三处一致**：设备的 `sample_pick.comp`、`minicpm5_moe::sample()`、
+`sample_llama_cpp` 的 nucleus 都是**未加温**的那个，也就是上游 llama.cpp 的那个。
+
+**影响面**：`sample_llama_cpp` 是共享的 CPU sampler（llama 一族、edgeinstant、dory、
+falcon_h1、nemotron_h、lfm2moe/lfm3 等）。llama 一族的默认 `top_k = 40` /
+`top_p = 0.95`（`llama::trunk::sample_defaults`，来自 GGUF 的 `general.sampling.*`）
+⇒ **默认档就带 nucleus** ⇒ 只要 temperature ≠ 1，抽到的 token 就可能变。
+
+**实测**（MiniCPM5-1B，Q8_0，`llama` 一族；改前改后**各构建一次**，同一个提示、
+同一个种子——`LlamaSampler` 的种子是按「提示 + 已生成的 token」算出来的，所以
+两侧的随机数序列**相同**，变的只有分布）：
+
+| 模型 | prompt | temperature | 组数 | 改前 vs 改后 |
+| --- | --- | --- | --- | --- |
+| MiniCPM5-1B（Q8_0，`llama` 一族） | 5 段 | 0.6 / 1.0 / 1.4 / 1.8 / 2.2 | 25 | **25 组全部不同** |
+
+三例（截断）：
+
+| prompt | temperature | 改前 | 改后 |
+| --- | --- | --- | --- |
+| `Write one sentence about the ocean.` | 0.6 | `The ocean is vast and deep.` | `The ocean is a vast, blue expanse of water that covers most of our planet.` |
+| `Tell me a story about a robot.` | 1.0 | `Okay, imagine there was a robot who couldn't really get into your kitchen. …` | （空） |
+| `List three colors you like.` | 1.0 | `Blue` | `1. **Red** - The most popular and beloved color.` |
+
+⇒ 温度一离开 1，**每一组都变了**。这跟上游对得上：上游的 nucleus 是**未加温**
+的那个，所以改后的分布就是上游的分布（改前不是）。
 
 ### TODO-124: #405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里
 
