@@ -1605,7 +1605,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       算，不是统一内存的 60%）；③ 代价要写清楚：每层每 token 从 mmap 的 GGUF 里读
       专家（冷页）再拷进窗口 ⇒ 比常驻 VRAM 慢一个数量级以上 ⇒ 它是**最后手段**。
       没有能验证它的机器（需要一个「专家装不进 VRAM」的 MoE）⇒ 这是一个新特性，
-      不是布局问题。详见 TODO-149。
+      不是布局问题。详见 TODO-151。
 
 - [ ] **统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口** ——
       专家窗口的策略闸门写死了 Apple 的 vendor id（`is_apple_integrated()` 要
@@ -1621,7 +1621,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       * **一致性内存的独显**（DGX Spark / GB10：aarch64 20 核、121 GiB 统一内存——
         仓库里已有这台机器的实测记录）：动机比 M4 更强（几十 GB 的专家 vs 121 GiB
         共享，OS 也要占），但机制上大概率**过不去**：NVIDIA 给独显类芯片报
-        DISCRETE_GPU ⇒ arena 是 device-local ⇒ 要走 TODO-149 的传输路径
+        DISCRETE_GPU ⇒ arena 是 device-local ⇒ 要走 TODO-151 的传输路径
         （staging 镜像 + `vkCmdCopyBuffer`）；另外 NVIDIA/Linux 上
         `VK_EXT_external_memory_host` 通常不可用 ⇒ 权重不能像 Apple 那样 import
         GGUF 的页 ⇒ 「省内存」这条路要多一层。
@@ -1632,7 +1632,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       HOST_VISIBLE、`VK_EXT_external_memory_host` 有没有 —— `memory_type_report()`
       已经在 `src/vulkan.rs`，但**没有 CLI 出口** ⇒ 先加一个诊断开关；② 把策略闸门
       从「Apple 专属」改成「按内存模型判」而不是按 vendor id；③ 阈值按平台重定。
-      详见 TODO-150。
+      详见 TODO-152。
 
 ## Low Priority
 
@@ -7451,7 +7451,7 @@ SIMD 分块核；单 token 解码仍走 SIMD 点积。
       有序路径。当前 `performance.json` 只有端到端时间，没有拆分归约方式的
       代价。
 
-### TODO-149: 独显上的专家 offload 与 VRAM 装不下时的最后手段
+### TODO-151: 独显上的专家 offload 与 VRAM 装不下时的最后手段
 
 **状态**：⚠️ 已知缺口，未排期。（2026-12-28 做 TODO-111（专家窗口的紧凑 slot）时
 查证）
@@ -7517,7 +7517,7 @@ if bytes > available { return Err(UnsupportedShape("MiniCPM5 resident graph need
 `src/vulkan.rs`（`allocate_operator_arena`）、
 `tools/oracle/minicpm5_moe/validation.md`（M4 上窗口那条记录）。
 
-### TODO-150: 统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口
+### TODO-152: 统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口
 
 **状态**：⚠️ 已知缺口，未排期。（2026-12-28 做 TODO-111（专家窗口的紧凑 slot）时
 查证）
@@ -7560,7 +7560,7 @@ staging** ⇒ 机制那一关本来就通，**只差策略那一行**。但：
 大概率过不去：
 
 * NVIDIA 给这块**独显类**芯片报的 device type 大概率是 DISCRETE_GPU ⇒ arena 是
-  device-local ⇒ 窗口不能从 host 直接写进去 ⇒ 要走 **TODO-149** 的传输路径
+  device-local ⇒ 窗口不能从 host 直接写进去 ⇒ 要走 **TODO-151** 的传输路径
   （staging 镜像 + `vkCmdCopyBuffer`）；
 * NVIDIA/Linux 上 `VK_EXT_external_memory_host` 通常**不可用** ⇒ 权重不能像 Apple
   那样 import GGUF 的页（oracle 里那张 "Mapped weights" 一行是 Apple 独有的）⇒
@@ -7587,12 +7587,12 @@ HOST_VISIBLE**。
    与 device 是不是同一块内存」，而不是 vendor id。
 3. **阈值按平台重定**：`cache_limit = heap / 5 * 3` 是按「统一内存里要塞下专家 +
    主干 + KV」定的；Windows 核显上那个 heap 是**共享系统内存**⇒ 60% 不成立。
-4. **Spark 还要 TODO-149 的传输路径**（本条是它的策略那一半）。
+4. **Spark 还要 TODO-151 的传输路径**（本条是它的策略那一半）。
 
 **门**：两个平台各跑一次专家窗口的对拍（设备 vs CPU **逐字**），并记峰值分配与墙钟；
 核显上尤其要记「窗口的代价占比」（每层的 fence + readback + host 拷贝）。
 
-**关联**：TODO-111（窗口的紧凑 slot）、TODO-149（独显的专家 offload 与传输路径）、
+**关联**：TODO-111（窗口的紧凑 slot）、TODO-151（独显的专家 offload 与传输路径）、
 `src/vulkan.rs`（`is_apple_integrated` / `is_discrete` / `device_heap_bytes` /
 `memory_type_report`）、`src/models/minicpm5_moe/device.rs`（`cache_limit` /
 `windowed`）。
