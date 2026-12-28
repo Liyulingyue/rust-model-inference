@@ -7,14 +7,13 @@
 > KV cache 默认 F32；与 llama.cpp 做位级对比时显式传 `--kv-cache f16`（llama.cpp
 > 的默认 KV 就是 F16）。
 > 
-> 常用生成参数（适用于所有 Qwen3 路径）：
+> 常用生成参数
 > 
 > - `--max-context N`：KV cache 容量上限，默认 8192。超过此值的输入会触发预
 >   警告或分配错误；显式调小可避免大上下文模型（如 Qwen3.5-27B 128k、
 >   K2-Horizon-4B/7B 524k）一次性占用 GB~TB 级 KV 内存。
-> - `--repetition-penalty α`：logit 级重复抑制，默认 1.0（禁用）；α > 1 抑制
->   重复（与 llama.cpp / Hugging Face `repetition_penalty` 等价）。对低质量量化
->   （如 Q4_K_M）下陷入复读循环的模型尤其有用。
+> - Qwen3 普通文本生成支持 `--repetition-penalty α`，默认 1.0（禁用），α > 1 抑制重复。
+>   Qwen3.5 混合解码和 Qwen3-VL 的共享文本入口目前没有应用此参数。
 
 ## 1. 文本（Qwen3 / Qwen3.5 / Qwen3.8）
 
@@ -26,6 +25,9 @@ cargo run --release --bin rust-model-inference -- \
 
 `--threads N` 默认 `min(available_parallelism, 8)`。`--bench` 分别报告
 `BENCH: pp`（prompt 处理）和 `BENCH: tg`（token 生成）。
+
+Qwen3 和 Qwen3.5 的通用文本 CLI 不支持 `--seed`、`--top-k` 和 `--top-p`，显式传入会报错。
+需要贪心解码时使用 `--temp 0`。HTTP 聊天请求传入 `seed` 时，服务端记录警告并忽略该字段。
 
 ### Chunked prefill
 

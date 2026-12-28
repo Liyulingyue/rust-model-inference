@@ -214,8 +214,8 @@ src/
 | `--max-tokens N` | 生成长度 | 128 |
 | `--max-context N` | 最大上下文 cap | 8192（防 K2-Horizon 524288 撑爆 KV） |
 | `--temp F` | 采样温度 | 0.6 |
-| `--top-k N` / `--top-p F` | 采样参数 | — |
-| `--seed N` | 随机种子 | — |
+| `--top-k N` / `--top-p F` | 文本采样的候选数和累计概率，按 `TextRuntime::ranked_sampling()` 校验 | 模型默认值 |
+| `--seed N` | 文本生成使用非负整数，含 0。未支持的解码器拒绝显式传入 | 省略时保留原采样行为 |
 | `--thinking` | 启用 thinking 模式（Qwen3 / Spark） | false |
 | `--bench` | 跳 chat template，原始 token 生成 | false |
 | `--profile` | 打印 timing breakdown | false |
