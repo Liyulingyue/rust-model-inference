@@ -283,7 +283,7 @@ fn record_dense_layer(
                         );
                     }
                     if let Some(cache) = external_kv {
-                        return cache.record_append(
+                        cache.record_append(
                             ops,
                             commands,
                             layer_index,
@@ -291,7 +291,9 @@ fn record_dense_layer(
                             rows,
                             layout.k,
                             layout.v,
-                        );
+                        )?;
+                        commands.mark("decoder.kv_write");
+                        return Ok(());
                     }
                     let write = match config.attention_mode {
                         AttentionMode::F32Kv => Qwen3Ops::record_kv_write_rows_f32,
@@ -336,14 +338,16 @@ fn record_dense_layer(
                         scale: (config.n_embd_head_k as f32).sqrt().recip(),
                     };
                     if let Some(cache) = external_kv {
-                        return cache.record_attention(
+                        cache.record_attention(
                             ops,
                             commands,
                             layer_index,
                             layout.q,
                             layout.attn,
                             spec,
-                        );
+                        )?;
+                        commands.mark("decoder.attention");
+                        return Ok(());
                     }
                     // Each layer's cache is contiguous. The online kernel uses
                     // the tail of the visible prefix as the causal query range.
@@ -459,6 +463,22 @@ fn record_dense_layer(
                     ))
                 }
             }
+            commands.mark(match op {
+                DenseOp::RmsNorm { .. } => "decoder.rms_norm",
+                DenseOp::Linear { projections, .. } => match projections[0].0 {
+                    DenseMatrix::Q => "decoder.qkv",
+                    DenseMatrix::AttnOut => "decoder.attn_out",
+                    DenseMatrix::Gate => "decoder.gate_up",
+                    DenseMatrix::Down => "decoder.ffn_down",
+                    _ => "decoder.linear",
+                },
+                DenseOp::QkNormRope => "decoder.qk_rope",
+                DenseOp::AppendKv => "decoder.kv_write",
+                DenseOp::Attention => "decoder.attention",
+                DenseOp::Add { .. } => "decoder.residual",
+                DenseOp::SiluMul { .. } => "decoder.silu",
+                DenseOp::Moe { .. } => "decoder.moe",
+            });
             Ok(())
         },
         layer_index,
@@ -524,6 +544,27 @@ impl UploadedBuffers {
     pub(crate) fn upload(&mut self, bytes: &[u8]) -> Result<GpuBuffer, VulkanError> {
         let buffer = unsafe { self.context.upload_device_static(bytes)? };
         self.values.push(buffer);
+        Ok(buffer)
+    }
+
+    /// Replay an identical immutable model's upload order when rebinding a new arena.
+    fn upload_or_reuse(
+        &mut self,
+        bytes: &[u8],
+        replay: &mut Option<usize>,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let Some(index) = replay.as_mut() else {
+            return self.upload(bytes);
+        };
+        let buffer = self.values.get(*index).copied().ok_or_else(|| {
+            VulkanError::UnsupportedShape("missing resident weight during arena resize".into())
+        })?;
+        if buffer.size != VulkanContext::padded_size(bytes.len()) as u64 {
+            return Err(VulkanError::UnsupportedShape(
+                "resident weight size changed during arena resize".into(),
+            ));
+        }
+        *index += 1;
         Ok(buffer)
     }
 
@@ -1317,7 +1358,7 @@ impl DenseVulkanSession {
         precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
         Self::build(
-            config, weights, capacity, max_rows, context, precision, false, false,
+            config, weights, capacity, max_rows, context, precision, false, false, None,
         )
     }
 
@@ -1341,6 +1382,7 @@ impl DenseVulkanSession {
             GpuPrecision::Fast,
             true,
             compact_top1,
+            None,
         )
     }
 
@@ -1388,6 +1430,7 @@ impl DenseVulkanSession {
         precision: GpuPrecision,
         f32_resident: bool,
         compact_top1: bool,
+        reused_buffers: Option<UploadedBuffers>,
     ) -> Result<Self, VulkanError> {
         if !f32_resident {
             weights.validate(&config, false)?;
@@ -1518,14 +1561,21 @@ impl DenseVulkanSession {
         let external_kv = external
             .then(|| ExternalKv::new(&mut ops, config.n_layer, capacity, kv_count))
             .transpose()?;
+        if f32_resident && reused_buffers.is_some() {
+            return Err(VulkanError::UnsupportedShape(
+                "F32 resident arena resizing is unsupported".into(),
+            ));
+        }
+        let mut replay = reused_buffers.as_ref().map(|_| 0usize);
+        let mut buffers = reused_buffers.unwrap_or_else(|| UploadedBuffers::new(context));
         let external_cache = external_cache_planned
             .then(|| ExternalKvCache::new(&mut ops, config.n_layer, capacity, kv_count, kv_is_f16))
             .transpose()?;
-        let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
         let mut packed_projections = false;
         let mut upload = |ops: &mut Qwen3Ops<'_>,
                           buffers: &mut UploadedBuffers,
+                          replay: &mut Option<usize>,
                           matrices: &[DenseWeight<'_>]| {
             let kind = matrices[0].ggml_type;
             let packed = kind.type_traits().0 > 1;
@@ -1546,7 +1596,7 @@ impl DenseVulkanSession {
                 .map(|matrix| match (transposed, kind) {
                     (true, GGMLType::F32) => buffers.upload_resident_transposed::<4>(*matrix),
                     (true, _) => buffers.upload_resident_transposed::<2>(*matrix),
-                    (false, _) => buffers.upload(matrix.bytes),
+                    (false, _) => buffers.upload_or_reuse(matrix.bytes, replay),
                 })
                 .collect::<Result<Vec<_>, VulkanError>>()?;
             let formats = [format; 3];
@@ -1559,7 +1609,8 @@ impl DenseVulkanSession {
         };
 
         for (layer_index, layer) in weights.layers.iter().enumerate() {
-            let attn_norm_buffer = buffers.upload_f32(&layer.attn_norm)?;
+            let attn_norm_buffer =
+                buffers.upload_or_reuse(bytemuck::cast_slice(layer.attn_norm), &mut replay)?;
             let attn_norm = ops.bind_buffers(&[attn_norm_buffer])?;
 
             let qkv_weights = [layer.wq, layer.wk, layer.wv];
@@ -1567,19 +1618,21 @@ impl DenseVulkanSession {
                 .iter()
                 .all(|weight| weight.ggml_type == layer.wq.ggml_type)
             {
-                ProjectionGroup::Grouped(upload(&mut ops, &mut buffers, &qkv_weights)?)
+                ProjectionGroup::Grouped(upload(&mut ops, &mut buffers, &mut replay, &qkv_weights)?)
             } else {
                 ProjectionGroup::Split([
-                    upload(&mut ops, &mut buffers, &[layer.wq])?,
-                    upload(&mut ops, &mut buffers, &[layer.wk])?,
-                    upload(&mut ops, &mut buffers, &[layer.wv])?,
+                    upload(&mut ops, &mut buffers, &mut replay, &[layer.wq])?,
+                    upload(&mut ops, &mut buffers, &mut replay, &[layer.wk])?,
+                    upload(&mut ops, &mut buffers, &mut replay, &[layer.wv])?,
                 ])
             };
 
             let qk_norm = match (layer.q_norm, layer.k_norm) {
                 (Some(q_norm), Some(k_norm)) => {
-                    let q_norm = buffers.upload_f32(q_norm)?;
-                    let k_norm = buffers.upload_f32(k_norm)?;
+                    let q_norm =
+                        buffers.upload_or_reuse(bytemuck::cast_slice(q_norm), &mut replay)?;
+                    let k_norm =
+                        buffers.upload_or_reuse(bytemuck::cast_slice(k_norm), &mut replay)?;
                     ops.bind_buffers(&[q_norm, k_norm])?
                 }
                 (None, None) => ops.bind_buffers(&[])?,
@@ -1590,25 +1643,27 @@ impl DenseVulkanSession {
                 }
             };
 
-            let wo = upload(&mut ops, &mut buffers, &[layer.wo])?;
+            let wo = upload(&mut ops, &mut buffers, &mut replay, &[layer.wo])?;
 
-            let ffn_norm_buffer = buffers.upload_f32(&layer.ffn_norm)?;
+            let ffn_norm_buffer =
+                buffers.upload_or_reuse(bytemuck::cast_slice(layer.ffn_norm), &mut replay)?;
             let ffn_norm = ops.bind_buffers(&[ffn_norm_buffer])?;
 
             let gate_up = if layer.w_gate.ggml_type == layer.w_up.ggml_type {
                 ProjectionGroup::Grouped(upload(
                     &mut ops,
                     &mut buffers,
+                    &mut replay,
                     &[layer.w_gate, layer.w_up],
                 )?)
             } else {
                 ProjectionGroup::Split([
-                    upload(&mut ops, &mut buffers, &[layer.w_gate])?,
-                    upload(&mut ops, &mut buffers, &[layer.w_up])?,
+                    upload(&mut ops, &mut buffers, &mut replay, &[layer.w_gate])?,
+                    upload(&mut ops, &mut buffers, &mut replay, &[layer.w_up])?,
                 ])
             };
 
-            let down = upload(&mut ops, &mut buffers, &[layer.w_down])?;
+            let down = upload(&mut ops, &mut buffers, &mut replay, &[layer.w_down])?;
             layers.push(LayerBindings {
                 attn_norm,
                 qkv,
@@ -1620,9 +1675,15 @@ impl DenseVulkanSession {
             });
         }
 
-        let output_norm_buffer = buffers.upload_f32(weights.output_norm)?;
+        let output_norm_buffer =
+            buffers.upload_or_reuse(bytemuck::cast_slice(weights.output_norm), &mut replay)?;
         let output_norm = ops.bind_buffers(&[output_norm_buffer])?;
-        let output = upload(&mut ops, &mut buffers, &[weights.output])?;
+        let output = upload(&mut ops, &mut buffers, &mut replay, &[weights.output])?;
+        if replay.is_some_and(|index| index != buffers.values.len()) {
+            return Err(VulkanError::UnsupportedShape(
+                "resident weight count changed during arena resize".into(),
+            ));
+        }
         let delta_count = if f32_resident {
             0
         } else {
@@ -1707,6 +1768,32 @@ impl DenseVulkanSession {
         }
         *self = replacement;
         Ok(())
+    }
+
+    /// Replace the empty request arena while retaining its immutable weights.
+    pub(crate) fn resize_empty(
+        self,
+        weights: &DenseWeights<'_>,
+        capacity: usize,
+        max_rows: usize,
+        precision: GpuPrecision,
+    ) -> Result<Self, VulkanError> {
+        if self.f32_resident {
+            return Err(VulkanError::UnsupportedShape(
+                "F32 resident arena resizing is unsupported".into(),
+            ));
+        }
+        Self::build(
+            self.config,
+            weights,
+            capacity,
+            max_rows,
+            self.context,
+            precision,
+            false,
+            false,
+            Some(self._buffers),
+        )
     }
 
     pub(crate) fn forward_token<'a>(
@@ -1893,6 +1980,12 @@ impl DenseVulkanSession {
         };
         // Acquire the shared submission guard before touching mapped arena bytes.
         let mut commands = TokenCommands::begin(self.context)?;
+        let phase = if rows == 1 {
+            "decoder.token"
+        } else {
+            "decoder.prefill"
+        };
+        commands.mark(phase);
         self.ops
             .record_host_write_f32(&commands, self.layout.x, 0, input)?;
         #[cfg(test)]
@@ -1984,6 +2077,9 @@ impl DenseVulkanSession {
         // weights are read once per loop and every logical layer keeps its
         // own KV.
         for logical_layer in 0..config.n_layer {
+            if logical_layer == 0 {
+                commands.mark("decoder.input");
+            }
             let bindings = &self.layers[logical_layer % config.n_physical_layer];
             record_dense_layer(
                 &self.ops,
@@ -2017,6 +2113,7 @@ impl DenseVulkanSession {
                     config.n_embd,
                     config.n_embd,
                 )?;
+                commands.mark("decoder.rms_norm");
             }
             #[cfg(test)]
             if let Some(row) = failure {
@@ -2035,6 +2132,7 @@ impl DenseVulkanSession {
                     commands.submit_and_wait()?;
                     commands = TokenCommands::begin(self.context)?;
                 }
+                commands.mark(phase);
                 submissions += 1;
             }
         }
@@ -2051,6 +2149,7 @@ impl DenseVulkanSession {
                 config.n_embd,
                 config.eps,
             )?;
+            commands.mark("decoder.rms_norm");
         }
         if output != DenseOutput::None {
             if self.f32_resident {
@@ -2070,6 +2169,7 @@ impl DenseVulkanSession {
                 config.n_embd,
                 1,
             )?;
+            commands.mark("decoder.lm_head");
         }
         let mut token = None;
         match output {
@@ -2095,6 +2195,7 @@ impl DenseVulkanSession {
                 let top1 = top1.expect("compact top-1 was validated before recording");
                 self.ops
                     .record_custom(&commands, top1.pipeline, None, &top1.push, [1, 1, 1])?;
+                commands.mark("decoder.top1");
                 let mut selected = [f32::NAN];
                 self.ops
                     .submit_read_f32(commands, top1.word, &mut selected)?;

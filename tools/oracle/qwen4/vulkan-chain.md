@@ -1086,13 +1086,17 @@ integer dot product 时原位替换）：1 个输出行 1 个 workgroup，64 lan
 - 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：只带 Q8 lane-row 的二进制 **44.053** →
   加上本条 **43.129 ms/token**（**-2.10%**）；相对 main：合并前（基线 849a9b91）
   **45.129 → 43.078 ms/token**（**-4.54%**），合并 main（0c955658）后两次 6 轮 A/B
-  重测 **45.560 → 43.197**（-5.19%）与 **45.548 → 43.334**（-4.86%）。
+  重测 **45.560 → 43.197**（-5.19%）与 **45.548 → 43.334**（-4.86%），合并 main
+  （0f73eb1b）后两次 6 轮 A/B 重测 **45.149 → 42.835**（-5.13%）与
+  **45.392 → 42.929**（-5.43%）。
 
 **只在顺序归约上启用**（`push[1] == 0`）：小 kernel 的另两条路（宽 sum 把归约拆成
 8/16 条 lane、scalar 模式的补偿项）的算术与本 kernel 不同 → 那些主机上仍走小 kernel。
 
 **验证**：夹具 `vulkan_f32_small_wide_matches_small_bits` 逐位相同；qwen4 夹具 19/19；
-lib 套件基线 6 失败不变；行为门禁 8/8 三个变体（SHARED=0 / SHARED=1 SCALE=host /
+lib 套件 **2774 passed / 7 failed**（与 main 0f73eb1b 的稳定失败完全相同 —— main 多出的
+`recurrent_ssm_gpu_repeat_interleave_preserves_default_head_layout` 单跑通过，是整套
+跑时的抖动）；行为门禁 8/8 三个变体（SHARED=0 / SHARED=1 SCALE=host /
 SHARED=1 SCALE=device）。
 
 **试过但放弃**：「2 列 + 512 元素 chunk」（58 → 44 µs）、「8 列 + 64 invocation」
