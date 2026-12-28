@@ -2412,6 +2412,13 @@ main」的合并结果，那时 main 还没有 paddleocr 的类型 ⇒ 检查看
 | `wan21::Options` | 832×480、81 帧、16 fps、seed 0、50 步 UniPC、CFG 5、shift 5、负提示词 `None` | 合法。几何和采样参数都在允许范围内。`None` 采用官方默认负提示词。 |
 | `wan21::vae::History` | `frames` 为空 | 合法。第一次因果卷积根据输入形状分配历史帧，并以零填充。 |
 
+#### Drama 3 TTS 的默认值（2026-12-25）
+
+| 类型 | 默认值 | 判定 |
+| --- | --- | --- |
+| `drama3::Options` | 手写 `Default`：`max_frames=256`、`temperature=0.7`、`top_k=30`、`top_p=0.7`、`seed=42` | **合法 recipe**。这些值通过 `Options::validate()`，CLI 和 HTTP 边界用它们补齐省略字段。若改成 derive 的全零值，`max_frames`、`top_k` 和 `top_p` 会被校验拒绝，`temperature=0` 还会把采样变成贪心；因此必须保留手写实现。 |
+| `drama3::attention::Attention` | derive `Default`：`keys=[]`、`values=[]` | **合法**。每次请求在第一帧前都还没有 KV 历史，首个位置先向空缓存追加；这不是未设置的另一条采样配方。 |
+
 **需要复核**：
 
 - ~~**需要在 CI 上复核这个漂移检查真的在跑**~~ —— **已复核（2026-12-13）**：它不只跑通了，
@@ -4339,9 +4346,8 @@ top-k 默认值一并放入能力描述。`Some(0)` 表示支持覆盖且默认�
   （`apply_ranked_sampling`）⇒ runtime 不接的旋钮**明确报错**（house style：无效组合
   明确报错，不是静默忽略）；arch 代理 `supports_ranked_sampling`（函数 + trait 方法 +
   MiniCPM5 的实现）整体退役 ⇒ **不再有第二份 allow-list**。
-- **通用 CLI**：`--top-k/--top-p` 仍然拒绝（通用 runtime 不接 ⇒ 拒绝是对的），但文案从
-  「require Breeze --tts without --edit」（对文本模型是误导）改成
-  「only honored by the Breeze TTS path (--tts without --edit)」。
+- **通用 CLI** 在 TODO-126 时仍会提前拒绝 `--top-k` 和 `--top-p`，并提示 Breeze TTS。
+  后续 TODO-137 把文本生成的校验移到了选定解码器之后，见下文。
 - **`None` 的含义钉死**：`SamplingParams.top_p` 的注释写明「`None` = runtime 自己的默认
   生效」，**两侧同义** ⇒ TODO 里担心的「将来某个 runtime 把 `None` 解释成别的 ⇒ HTTP 变、
   CLI 不变」不再可能：两侧都只看 runtime 的能力。
@@ -4352,9 +4358,15 @@ top-k 默认值一并放入能力描述。`Some(0)` 表示支持覆盖且默认�
 MiniCPM5 的默认阈值是 **0.25**（GGUF metadata），它的 `None` 分支就是「取自己的默认」
 ⇒ 把 `None` 定义成 1.0 会让它**失去** nucleus 过滤 ⇒ 选「收在一个来源」这条路。
 
-**留下的缺口**：通用文本 CLI 的 `--seed` 仍被静默忽略（通用 runtime 的 sampler 在构造期
-就定下，per-request seed 进不去；模板档的 MiniCPM5 是接 seed 的 ⇒ 同一条命令换个模型
-行为就不同）⇒ 记为 TODO-137。
+**TODO-137 补充**（2026-12-28）：普通文本命令的 `--seed` 曾被 Z-Image 的预校验
+提前拒绝，而 `run_chat_runtime` 等入口在构造请求时也没有传递种子。现在通用文本 CLI
+把 `--seed`、`--top-k`、`--top-p` 留到选定解码器后校验。构造 `GenerationRequest`
+时用 `apply_ranked_sampling` 读取运行时声明的能力与默认值。直接调用模型的旧入口和
+交互模式使用 `RankedSampling::NONE`，在生成或读取 stdin 前报出不支持的参数和架构。
+
+MiniCPM5-MoE 和 EdgeInstant 将非负种子交给每次请求的随机数生成器，0 也是有效种子。
+省略时保留 `None`，由原采样器选择初始状态。HTTP 继续对不支持的种子记录警告并忽略。
+验证种子要用正温度、多个候选及相同提示词模板，贪心解码只能用来检查默认行为。
 
 **教训**：**「这个旋钮我接不接」与「我的默认值是多少」应该是同一个答案**，而不是两个各自
 维护的 allow-list —— 前者是能力、后者是参数，分开放就必然漂移；而 HTTP 与 CLI 各问一次
@@ -4833,3 +4845,31 @@ DiT 与 VAE 在 GPU 上跑）⇒ 候选侧是本仓库的 CLI（`--features pari
 **记录**：`q4_k_tiled.json` 新段 `default_canvas_validation`（45/45 的逐项数字、异权重那一遍
 的数字与归因、口径说明）＋ 报告自检里一条新测试（阈值按 `compare.py` 的实际口径：解码像素
 用 normalized、逐检查点用相对 RMSE、成片用 0.03）。**TODO-142 结案**（这条从路线图移出）。
+
+### 4.72 TODO-124 在 Lavapipe 上验证 Aion 的设备 KV 缓存
+
+#405 把注意力调度提取到 `Qwen3Ops::record_cached_attention`。已有的 gated 测试直接录制
+命令，用普通 kernel 的输出作对照。Aion 通过 `CachedAttention::forward` 管理持久缓存和
+同位置重试，`gate` 和 `partials` 都为 `None`，需要独立的数值参考。
+
+[基线 b8f0d40f 的 Vulkan 作业](https://github.com/Liyulingyue/rust-model-inference/actions/runs/52111221982/job/161134452754)
+中，忽略原因含 `requires a Vulkan device` 的测试有 183 条（另有 1 条仅在 aarch64 编译）。
+按完整测试名对照全量套件的 ignored 清单和各步实际运行记录，31 条已执行，152 条未执行。
+其中忽略原因恰好等于这句话的 130 条里，25 条已执行，105 条未执行。
+
+`Aion and KV cache regressions on Lavapipe` 串行点名四条无需外部权重的测试，并核对通过数，防止
+改名后筛选落空。除 Aion 外还检查 Qwen3 在 prefill 和 decode 之间保持 F32 KV 精度、
+外置 KV 的分层末槽写入和重置、分块注意力在录制前拒绝越界。需要真实权重、硬件特性、
+Auto 选中 GPU 或测量性能的用例保留手动运行。
+
+Aion 用例覆盖 2:1 和模型实际的 3:1 分组。前 28 行分块写入，在位置 10 重放同一批次，
+再连续解码 8 次。窗口为 3 时，7 个槽在位置 28 和 35 回绕。全注意力在第 33 行跨过
+着色器的 32 键分块边界。每次正式写入都检查 Vulkan 提交数增加。参考值按 F16 或 F32
+存储精度取 K/V，用 F64 计算注意力，逐行、逐头检查全部 128 维，绝对误差须小于 `2e-5`。
+
+在有 Vulkan 设备的机器上可单独运行 Aion 用例。
+
+```sh
+cargo test --locked --features vulkan --lib -- --ignored --exact --test-threads=1 \
+  models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps
+```

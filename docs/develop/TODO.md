@@ -1270,39 +1270,24 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 - [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
       再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
-- [ ] **#405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里** ——
-      #405 把 `src/vulkan/ops/cached_attention.rs` 重构了（`CachedAttention` 拆成
-      `CachedAttentionShape` + `CachedAttentionRegions`，dispatch 抽到
-      `Qwen3Ops::record_cached_attention`），而 **Aion 是这个文件唯一的生产消费者**
-      （`src/models/aion/model.rs` 两处 `CachedAttention::new`）⇒ **改的就是 Aion 的
-      设备注意力路径**。
-      等价性本次已逐条核对：shader 逐字未动、前 16 个 push 值逐字未变、8 条入参校验逐字
-      未变、arena 布局逐字等价；唯一差异是 append dispatch 的 y 维从 `max_rows` 改成
-      `rows`（shader 里 `if (group >= pc.rows) return;` ⇒ 多出来的组本来就不做事 ⇒
-      数值不变，decode 时少调度一批空组）⇒ **Aion 的输出应逐位不变**。
-      **缺口**：覆盖它的测试
-      `models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps`
-      是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**（CI 那档 Vulkan job 是
-      **点名式**地跑 ignored 测试，点了 37 条，**没有它**；"Full unit suite" 不带
-      `--ignored`；aarch64 档只跑 aarch64-only 模块）⇒ **改过的路径在 CI 里没有回归网**。
-      **实测**：该测试在**真 GPU**（Nvidia 机器）上通过 ✓；**Lavapipe 上未验**。
-      **要做什么**：① 把它加进那档 Lavapipe job；② 或改成「没设备就 skip」而不是
-      `ignore`；③ 顺带清一遍那 37 条之外还有哪些 `requires a Vulkan device` 没被点到。
-      详见 TODO-124。
--
-- [ ] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
-      #405 给这个共享算子加过一条校验（「有 gate 就必须有 partials，且头宽 128、
-      成对」），#359 在 `cbd75d49` 里**把它去掉了**，理由是普通
-      `CACHED_ATTENTION` kernel 自己就会乘 `sigmoid(gate)`
-      （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）⇒ 「有 gate、
-      没有 partials」是合法且正确的用法。
-      ⇒ 契约现在**只由测试守**（`gated_cached_attention_handles_causal_tails_...`
-      跑 `partials = None` 和 `Some` 两档），**函数签名与文档注释里一个字都没说**。
-      **要做什么**：把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释
-      ——「`gate` 与 `partials` 相互独立：`gate` 由普通 kernel 施加；
-      `partials` 只决定是否走成对头的分区 kernel（需要 `paired_heads()`）」；
-      并补一条断言「`gate = Some` 且 `partials = None` 时走普通 kernel 且 gate
-      被应用」。详见 TODO-128。
+- [x] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
+      **已修**（2026-12-28）：契约写进了代码与文档。
+      * `CachedAttentionRegions` 的两个字段各有自己的说明：`gate` 是逐
+        (row, head, dim) 的 sigmoid 门，**由跑着的那个 kernel 施加**，因此与
+        `partials` **相互独立**；`partials` 只是成对头分区 kernel 的暂存区，
+        它**决定跑哪个 kernel**，不是门的必要条件。
+      * 新增 `CachedAttentionShape::kernel(regions) -> AttentionKernel`（`Ordinary`
+        / `Paired`），dispatch 的分支改成问它 ⇒ 「有没有门」与「跑哪个 kernel」
+        分成两件看得见的事。
+      * 新增 `CachedAttentionShape::paired_heads()` 的文档：分区 kernel 要**成对**的
+        查询头（头宽 128、每个 KV 头的查询头数是偶数）。
+      * `record_cached_attention` 的文档注释把两者的关系写清楚，并点明
+        「有 gate、没有 partials」走普通 kernel 且门照样被施加
+        （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）。
+      * **钉住**：新增 `the_gate_and_the_partials_are_independent`（不需要设备）——四种
+        组合各自的 kernel 都断言了；设备那条测试
+        （`gated_cached_attention_handles_causal_tails_...`）里也加了「有 gate、
+        没有 partials ⇒ 走普通 kernel」的断言。详见 TODO-128。
 -
 - [ ] **IQ1_M 和 IQ1_S 的贪心序列与参考不同** —— 这两个是**最低两档 i-quant**
       （1 bit），量化误差大到足以翻掉 token，不是「近似并列」。
@@ -1756,19 +1741,13 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
 
-- [ ] **通用文本 CLI 的 `--seed` 被静默忽略** ——
-      通用 runtime 的 sampler 在**构造期**就按 GGUF metadata 定下
-      （`LlamaSampler::new(top_k, top_p)`）⇒ per-request 的 seed 进不去 ⇒ CLI 传了
-      `--seed` 也影响不了输出；而模板档的 MiniCPM5 **是**接 seed 的（`sampling.seed`
-      ⇒ `StdRng::seed_from_u64`）⇒ 同一条命令，换个模型行为就不同。
-      **为什么现在才记**：TODO-126 把「这个旋钮我接不接」收成了 runtime 的一个能力
-      （`TextRuntime::ranked_sampling()`），通用 runtime 的答案是「不接」⇒ 但通用 CLI
-      **根本没把 seed 传下去**（`run_chat_runtime` 的签名里没有 seed）⇒ 于是它连
-      「被拒绝」都不是，是**静默无效**。
-      **要做什么**：① 把 seed 打通到 `run_chat_runtime`，按 runtime 的能力决定透传还是
-      明确报错（house style：无效组合明确报错，不是静默忽略）；② 注意这是**行为变更** ——
-      一直给通用文本模型传 `--seed` 的脚本会从「静默无效」变成「报错」⇒ 要不要这么严，
-      取决于是否接受这个破坏性变更。详见 TODO-137。
+- [ ] **部分文本解码器仍会忽略重复惩罚或温度大小** ——
+      `src/app/text/multimodal.rs` 的混合解码和 `src/models/lfm2/trunk/forward.rs` 的
+      `run_inference_stream` 收到 `_repetition_penalty` 后没有使用。Qwen3-VL 的
+      `run_shared_inference` 和 Spark 的 CLI 入口也没有传递重复惩罚。
+      另见 `src/models/spark/trunk/forward.rs` 的 `sample_token`，正温度只切换到采样，
+      未按温度缩放 logits。后续应按解码器明确支持范围，配合固定 logits 验证
+      `--repetition-penalty` 和不同正温度的效果，保留默认输出。
 
 - [ ] **独显上的专家 offload 与 VRAM 装不下时的最后手段** ——
       专家暂存窗口（`ExpertWindow`）今天**只为统一内存存在**：它在 Apple 集成显卡上
@@ -6328,6 +6307,21 @@ device lost 再各自重试。闸门是那个地方。
 fence wait 与 submit 两条路都给出 `DeviceLost`，且**闸门被拉下**；对照：timeout、
 显存不足、初始化失败**不是** device loss，也**不拉闸门**（它们可以重试）。
 
+**测试隔离（2026-12-28 补）**：这条钉住一开始**在这个进程里**跑 ⇒ 它把
+**进程级**的闸门拉下了，而别的测试会并发地读那个闸门 ⇒ 排在它后面的设备测试
+（`models::sensenova_loop` 的 GPU 用例）看到闸门是拉下的 ⇒ 退回 CPU ⇒ 断言失败。
+本机跑三个来回，两次中招。
+
+⇒ 修法用仓库**既有的**办法：**子进程**（`prebroken_legacy_q8_uses_every_cpu_worker_partition`
+就是这么写的——它的注释写着「The breaker is process-wide and other tests read it
+concurrently」）：拉闸门的那部分在**子进程**里跑，父进程检查子进程的结果，并断言
+**自己这个进程的闸门没被动过**。`fence_wait_distinguishes_device_loss_from_timeout`
+里的 device lost 那一格也一并挪进子进程。
+
+⇒ 教训（凡是碰进程级全局量的测试都要这样）：**拉全局闸门的测试不能在共享进程里
+直接拉**，否则它影响的是同进程里**并发**跑的别的测试；这不是「测试不稳定」，是
+测试之间互相污染。
+
 **顺带**（这条原本就记着，仍然成立）：这次改动把 host 侧的
 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`（原来只有 device 侧），两侧现在
 对称。
@@ -6518,84 +6512,12 @@ falcon_h1、nemotron_h、lfm2moe/lfm3 等）。llama 一族的默认 `top_k = 40
 ⇒ 温度一离开 1，**每一组都变了**。这跟上游对得上：上游的 nucleus 是**未加温**
 的那个，所以改后的分布就是上游的分布（改前不是）。
 
-### TODO-124: #405 重构了 Aion 的设备缓存路径，但覆盖它的测试不在 CI 里
-
-**现状**（2026-12-16 审阅 #405 时查证）：#405 把 `src/vulkan/ops/cached_attention.rs`
-重构了 —— `CachedAttention` 拆成 `CachedAttentionShape` + `CachedAttentionRegions`，
-dispatch 抽到 `Qwen3Ops::record_cached_attention`。
-**Aion 是这个文件唯一的生产消费者**（`src/models/aion/model.rs` 两处
-`CachedAttention::new`）⇒ **#405 改的就是 Aion 的设备注意力路径**（gated 那套 Aion 用不到：
-它的 cache 是 `gate=None`，不进 gated 分支）。
-
-**等价性已逐条核对**（本次审阅）：
-
-- `shaders/glsl/cached_attention.comp` 的 diff **为空**，`.spv` 也没换；
-- 前 **16 个 push 值逐字未变**（`scale` / `append` 的语义相同）；
-- **8 条入参校验逐字未变**（`rows > max_rows`、`position > capacity - rows`、
-  `q.len() % width`、`output.len() != q.len()`、`k/v.len()` 那组全在）；
-- **arena 布局（cursor 分配）逐字等价**；
-- 唯一差异：append dispatch 的 y 维从 `max_rows` 改成 `rows`
-  ⇒ shader 里 `if (group >= pc.rows) return;` ⇒ 多出来的组本来就不做事
-  ⇒ **数值不变**，decode 时反而少调度一批空组（方向是正的，但量级很小：那几个组只做
-  「读 push + 一次判断 + 退出」）。
-
-⇒ **Aion 的输出应逐位不变。**
-
-**缺口**：覆盖这条路径的测试
-`models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps`
-是 `#[ignore = "requires a Vulkan device"]` ⇒ **CI 不跑**：
-
-- CI 的 Vulkan 那档 job 是**点名式**地跑 ignored 测试（点名了 37 条），
-  **没有这一条**；
-- "Full unit suite" 不带 `--ignored` ⇒ ignored 的都不跑；
-- aarch64 档只跑 aarch64-only 的模块。
-
-⇒ **#405 改过的 Aion 设备路径，在 CI 里是裸奔的。**（这是既有缺口 —— 这条测试以前也
-不跑 —— 但 #405 恰好重写了它覆盖的代码，缺口现在更值钱。）
-
-**实测**：该测试在**真 GPU**（Nvidia 机器）上**通过** ✓（rows ∈ {5,1,4,5,3,5,5}、
-F32/F16 KV、带/不带滑窗、capacity 28 / batch 5 / heads 4 / kv_heads 2 / dim 128）；
-**Lavapipe 上未验**。
-
-**要做什么**：
-① 把这条测试加进 CI 的 Lavapipe job（形状很小，软件 ICD 大概率能跑）；
-② 或者改成「没有 Vulkan 设备就 skip」而不是 `ignore`（仓库里的写法是
-`eprintln!("no vulkan context; skip"); return;`，见 `operator_pipelines_are_shared`）；
-③ 顺带清一遍：那档 job 点了 37 条 ignored 测试，还有哪些
-`requires a Vulkan device` 的没被点到 —— 同一类缺口。
-
-**触发时机**：#405 合并之后 —— 重构已经进去了，网要补上。
-
-
-### TODO-137: 通用文本 CLI 的 `--seed` 被静默忽略
-
-**现状**（2026-12-22 落实 TODO-126 时查证）：`--seed` 在 CLI 里有值
-（`CliOptions.seed`），但**通用文本路径根本没有把它传下去** ——
-`src/app/text/qwen3.rs` 的 `run_chat_runtime` 签名里没有 seed，
-`src/app/text/runtime.rs` 构造 sampler 时用的是 **GGUF metadata** 的
-`top_k` / `top_p`（`src/models/llama/trunk/forward.rs` 的 `sample_defaults`）⇒
-per-request 的 seed 无处可去 ⇒ **输出不受 `--seed` 影响**。
-
-⇒ 与之相对：模板档的 MiniCPM5 **接** seed（`src/models/minicpm5_moe/runtime.rs` 的
-`sampling.seed` ⇒ `StdRng::seed_from_u64`）⇒ 同一条命令换个模型行为就不同 ⇒ 这是
-「同一旋钮在两条路径上语义不同」的又一个实例，与 TODO-126 同源。
-
-**为什么不能靠预加载校验解决**：`src/app/cli/validate.rs` 的预加载校验在**模型加载
-之前**跑 ⇒ 不知道这个模型接不接 seed ⇒ 而 `--seed` 在别的路径（diffusion / TTS /
-图像）上是**合法**的 ⇒ 不能全局拒绝 ⇒ 只能像 TODO-126 那样**加载后问 runtime**
-（`TextRuntime::ranked_sampling().seed`）。
-
-**要做什么**：① `run_chat_runtime` 收下 seed，按 runtime 的能力透传或**明确报错**；
-② 决定要不要**报错**：house style 是「无效组合明确报错」，但一直给通用文本模型传
-`--seed` 的脚本会从「静默无效」变成「报错」⇒ 这是**破坏性变更**，需要先确认口径；
-③ 顺带清一遍别的 CLI 旋钮有没有同款静默无效（`--temperature` / `--repetition-penalty`
-在通用路径是**接**的 ⇒ 没问题）。
-
-**触发时机**：下一个要接 per-request seed 的通用 runtime 之前。
-
 ### TODO-128: `record_cached_attention` 的 gate / partials 契约只存在于测试里
 
-**现状**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs` 时查证）：
+**状态**：✅ 已修（2026-12-28）：契约写进了**代码**（不是只写在文档里）。
+
+**当初的现象**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs`
+时查证）：
 
 `Qwen3Ops::record_cached_attention` 是**共享算子**（main 上唯一的生产消费者是 Aion，
 `src/models/aion/model.rs` 的两处 `CachedAttention::new`；MiniCPM5 是第二个消费者）。
@@ -6614,9 +6536,9 @@ if regions.gate.is_some() && (!shape.paired_heads() || regions.partials.is_none(
 }
 ```
 
-**#359** 在 `cbd75d49`（"Register MiniCPM5-15B-A2.5B and run CPU and Vulkan text
-inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成「两者解耦」：
-参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some, partials ∈ {None, Some}`。
+**#359** 在 `cbd75d49` 里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成
+「两者解耦」：参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some,
+partials ∈ {None, Some}`。
 
 **为什么去掉是对的**：`shaders/glsl/cached_attention.comp` 的普通 kernel 自己就会
 施加门（`if (pc.gate_word != 0xffffffffu) { … value *= 1.0 / (1.0 + exp(-gate)); }`）
@@ -6628,14 +6550,29 @@ inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定
 「gate 与 partials 相互独立」；下一个调用者很可能照着 main 那条校验的印象，
 以为「有 gate 就必须给 partials」。
 
-**要做什么**：
-① 把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释 ——
-「`gate` 由普通 kernel 施加；`partials` 只决定是否走成对头的分区 kernel
-（需要 `paired_heads()`，即 dim == 128 且 head 数是 kv head 数的偶数倍）」；
-② 补一条断言：「`gate = Some` 且 `partials = None` 时，**走的是普通 kernel**
-且门被应用」（现在的单测只断言了数值一致，没有断言走的是哪条 kernel）。
+**修法**（`src/vulkan/ops/cached_attention.rs`）：
 
-**触发时机**：下一个给这个算子加调用者的时候（现在只有 Aion 和 MiniCPM5）。
+1. **字段各自写明自己的角色**（`CachedAttentionRegions`）：`gate` 是「由跑着的那个
+   kernel 施加的门，因此与 `partials` 相互独立」；`partials` 是「成对头分区 kernel
+   的暂存区，它决定跑哪个 kernel，不是门的必要条件」。
+2. **把「跑哪个 kernel」变成一个能问的问题**：`CachedAttentionShape::kernel(
+   &regions) -> AttentionKernel`（`Ordinary` / `Paired`）——
+   `Paired` 的条件是「有 gate **且**有 partials **且** `paired_heads()`」。
+   dispatch 里那个分支改成问它 ⇒ 「有没有门」与「跑哪个 kernel」分成两件看得见的
+   事，而不是挤在一个 `if` 的条件里。
+3. **`paired_heads()` 写清楚它要什么**：分区 kernel 处理**成对**的查询头 ⇒ 头宽 128
+   且每个 KV 头的查询头数是偶数。
+4. **`record_cached_attention` 的文档注释**把三者的关系写清楚，并点明「有 gate、
+   没有 partials」走普通 kernel 且门照样被施加。
+
+**钉住**：
+
+* 新增 `the_gate_and_the_partials_are_independent`（**不需要设备**）——四种组合各自
+  的 kernel 都断言了：有门无暂存 ⇒ `Ordinary`；有门有暂存且成对 ⇒ `Paired`；无门
+  ⇒ `Ordinary`；头宽 64（不能成对）⇒ `Ordinary`。
+* 设备那条测试（`gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv`，
+  CI 在 Lavapipe 上点名跑）里也加了「有 gate、没有 partials ⇒ 走普通 kernel」的断言，
+  原来的数值断言（与「手工加门」的参考值差 < 5e-6）继续证明**门被施加了**。
 
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 

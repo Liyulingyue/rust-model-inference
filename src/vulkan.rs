@@ -3800,18 +3800,47 @@ mod tests {
             fence_wait_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             VulkanError::OutOfMemory
         ));
-        assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
-            VulkanError::DeviceLost
-        ));
+        // The device-lost case trips the process-wide breaker, so it runs in
+        // a child process: the breaker is process-wide and other tests read
+        // it concurrently.
     }
 
     /// A lost device has its own variant, and taking it trips the
     /// process-wide breaker: the device stays gone, so the fallback to the
     /// CPU happens once (at the next session) instead of every projection
     /// failing on its own.
+    ///
+    /// The breaker is process-wide and other tests read it concurrently, so
+    /// the part that trips it runs in a **child process** — the same
+    /// pattern `prebroken_legacy_q8_uses_every_cpu_worker_partition` uses.
+    /// The parent checks that the child agrees and that its own breaker is
+    /// untouched.
     #[test]
     fn a_device_loss_has_its_own_variant_and_trips_the_breaker() {
+        const CHILD: &str = "RMI_VULKAN_DEVICE_LOST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vulkan::tests::a_device_loss_has_its_own_variant_and_trips_the_breaker",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The child tripped its own breaker; this process must not have.
+            assert!(
+                !gpu_broken(),
+                "the device-loss path must not disable the device in this process"
+            );
+            return;
+        }
+
         use super::{fence_wait_error, submit_error, VulkanError};
         crate::vulkan::reset_gpu_broken_for_test();
         assert!(!super::gpu_broken());
