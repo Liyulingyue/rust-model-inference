@@ -1084,8 +1084,9 @@ integer dot product 时原位替换）：1 个输出行 1 个 workgroup，64 lan
 - GPU 时间戳（8 token，同窗口 x43）：`moe.router` 2483.6 → **1595.5 µs**
   （**57.8 → 37.1 µs/次，-36%**）；
 - 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：只带 Q8 lane-row 的二进制 **44.053** →
-  加上本条 **43.129 ms/token**（**-2.10%**）；相对 main（849a9b91）
-  **45.129 → 43.078 ms/token**（**-4.54%**）。
+  加上本条 **43.129 ms/token**（**-2.10%**）；相对 main：合并前（基线 849a9b91）
+  **45.129 → 43.078 ms/token**（**-4.54%**），合并 main（0c955658）后重测
+  **45.560 → 43.197 ms/token**（**-5.19%**）。
 
 **验证**：夹具 `vulkan_f32_small_wide_matches_small_bits` 逐位相同；qwen4 夹具 19/19；
 lib 套件基线 6 失败不变；行为门禁 8/8 三个变体（SHARED=0 / SHARED=1 SCALE=host /

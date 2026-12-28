@@ -16,6 +16,8 @@ shader_names=(
     stream_scan
     stream_vector
     bias_gelu
+    bias_gelu_exact
+    attention_exact
     dory
     dory_matmul
     q8_matmul
@@ -85,11 +87,15 @@ shader_names=(
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
+    kv_write_external
     attention_scores
+    attention_scores_external
     softmax
     softmax_exact
     attention_values
+    attention_values_external
     attention_values_f32
+    attention_values_f32_external
     timestral
     bonsai_hadamard
     qwen35_dense_prepare
@@ -109,6 +115,7 @@ shader_names=(
     add
     add_bias
     layer_norm
+    layer_norm_exact
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a

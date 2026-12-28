@@ -15,7 +15,7 @@ mod embedding;
 mod sampling;
 pub(crate) use cached_attention::{CachedAttention, CachedAttentionRegions, CachedAttentionShape};
 pub(crate) use expert_window::ExpertWindow;
-pub(crate) use external_kv::ExternalKv;
+pub(crate) use external_kv::{ExternalKv, ExternalKvCache};
 pub(crate) use sampling::{DeviceSampling, RepetitionUpdate, SamplingRegions};
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -1592,6 +1592,8 @@ pub(crate) fn required_activation_contracts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RopeLayout {
     Neox,
+    /// Split halves with separately rounded products, as in Torch's eager rotation.
+    NeoxUnfused,
     Interleaved,
     /// Qwen3-VL's M-RoPE.
     ///
@@ -1783,6 +1785,25 @@ impl ArenaRegion {
     }
 }
 
+/// Where a dense session's KV cache lives.
+///
+/// The arena is one storage buffer, and Vulkan caps how large a single
+/// storage buffer may be (`maxStorageBufferRange`). The KV cache grows with
+/// the session's capacity, so a long context does not fit in the arena: the
+/// cache moves out of it, one buffer per layer, and each of those stays
+/// below the cap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KvPlacement {
+    /// The cache and the rows just written (the delta) live in the arena.
+    Arena,
+    /// The cache lives in one buffer per layer, outside the arena.
+    ///
+    /// `keep_delta` says whether the delta stays in the arena: the dense
+    /// sessions read it back to keep the host's shadow cache in step, the
+    /// resident one keeps no shadow cache at all.
+    External { keep_delta: bool },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ArenaLayout {
     pub(crate) x: ArenaRegion,
@@ -1914,6 +1935,7 @@ impl ArenaLayout {
             rows,
             n_deepstack_layers,
             false,
+            KvPlacement::Arena,
             false,
         )
     }
@@ -1931,7 +1953,8 @@ impl ArenaLayout {
         rows: usize,
         n_deepstack_layers: usize,
         online_attention: bool,
-        external_kv: bool,
+        placement: KvPlacement,
+        kv_is_f16: bool,
     ) -> Result<Self, VulkanError> {
         if [
             n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, n_layer, capacity, rows,
@@ -1951,14 +1974,23 @@ impl ArenaLayout {
         } else {
             product("attention scores", &[rows, n_head, capacity])?
         };
-        let (kv_cache_len, kv_delta_len) = if external_kv {
-            (0, 0)
-        } else {
-            (
+        let (kv_cache_len, kv_delta_len) = match placement {
+            KvPlacement::Arena => (
                 product("KV cache", &[n_layer, capacity, kv_len])?,
                 product("KV delta", &[n_layer, rows, kv_len])?,
-            )
+            ),
+            KvPlacement::External { keep_delta: true } => {
+                (0, product("KV delta", &[n_layer, rows, kv_len])?)
+            }
+            KvPlacement::External { keep_delta: false } => (0, 0),
         };
+        // The KV cache's own format decides how many bytes it takes.  An
+        // F16 cache holds two values per word, so it needs half the bytes
+        // an F32 one does -- and the arena is what limits how many tokens
+        // the device can hold (TODO-145).  The recorders address the cache
+        // by element count and pick the f16 or the f32 word helper from the
+        // same flag, so their bounds checks agree with this layout.
+        let kv_bytes = if kv_is_f16 { 2 } else { 4 };
         let mut cursor = 0usize;
 
         let x = f32_region(&mut cursor, product("x rows", &[rows, n_embd])?)?;
@@ -1987,10 +2019,10 @@ impl ArenaLayout {
             product("q8k_scales rows", &[rows, q8_len.div_ceil(256)])?,
         )?;
         let scores = f32_region(&mut cursor, score_len)?;
-        let kv_k = f32_region(&mut cursor, kv_cache_len)?;
-        let kv_v = f32_region(&mut cursor, kv_cache_len)?;
-        let kv_delta_k = f32_region(&mut cursor, kv_delta_len)?;
-        let kv_delta_v = f32_region(&mut cursor, kv_delta_len)?;
+        let kv_k = region_bytes(&mut cursor, kv_cache_len, kv_bytes)?;
+        let kv_v = region_bytes(&mut cursor, kv_cache_len, kv_bytes)?;
+        let kv_delta_k = region_bytes(&mut cursor, kv_delta_len, kv_bytes)?;
+        let kv_delta_v = region_bytes(&mut cursor, kv_delta_len, kv_bytes)?;
         let rope = f32_region(&mut cursor, product("RoPE rows", &[rows, head_dim])?)?;
         let deepstack = f32_region(
             &mut cursor,
@@ -2068,6 +2100,22 @@ fn product(label: &str, values: &[usize]) -> Result<usize, VulkanError> {
 
 pub(crate) fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaRegion, VulkanError> {
     let size = elements.checked_mul(4).ok_or_else(|| {
+        VulkanError::UnsupportedShape("Vulkan arena byte size overflows usize".into())
+    })?;
+    region(cursor, size)
+}
+
+/// A region of `elements` values of `bytes` each.
+///
+/// The KV cache is the one region whose element width is not four bytes:
+/// an F16 cache holds two values per word, and the arena is what limits
+/// how many tokens the device can hold (TODO-145).
+pub(crate) fn region_bytes(
+    cursor: &mut usize,
+    elements: usize,
+    bytes: usize,
+) -> Result<ArenaRegion, VulkanError> {
+    let size = elements.checked_mul(bytes).ok_or_else(|| {
         VulkanError::UnsupportedShape("Vulkan arena byte size overflows usize".into())
     })?;
     region(cursor, size)
@@ -5866,6 +5914,7 @@ pub(crate) struct Qwen3Ops<'a> {
     /// runs the small F32 kernel, which is slower but the same number.
     f32_small_wide_available: bool,
     rms_norm_fast_pipeline: usize,
+    ordered_bf16_vector: bool,
     q8_tiled: bool,
     paired_k: bool,
     native_activations: bool,
@@ -6071,6 +6120,15 @@ pub(crate) fn build_operator_pipelines(
 fn f32_small_wide_supported(context: &VulkanContext) -> bool {
     context.limits.max_compute_work_group_invocations >= 256
         && context.limits.max_compute_work_group_size[0] >= 256
+}
+
+/// The small float matmul shader reads one F32 word per weight in its
+/// regular path and decodes two-byte weights as BF16 in its ordered path.
+/// Any other format would be read as garbage, so the dispatcher refuses it
+/// instead of handing the shader weights it cannot decode. F16 has its own
+/// tiled kernel.
+fn small_shader_decodes(format: GpuWeightFormat) -> bool {
+    matches!(format, GpuWeightFormat::F32)
 }
 
 impl<'a> Qwen3Ops<'a> {
@@ -6291,6 +6349,7 @@ impl<'a> Qwen3Ops<'a> {
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
+            ordered_bf16_vector: false,
             paired_k: false,
             native_activations: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
@@ -6378,6 +6437,12 @@ impl<'a> Qwen3Ops<'a> {
     /// eight-lane tree the CPU's `dot_f32` uses.
     pub(crate) fn f32_kv_cpu_reductions_active(&self) -> bool {
         self.f32_kv_score_reduction == 8 && self.f32_kv_value_reduction == 1
+    }
+
+    /// Use 64 FMA streams for a single token instead of padding it to
+    /// a 32-token tile. Only transposed BF16 projections opt in.
+    pub(crate) fn enable_ordered_bf16_vector(&mut self) {
+        self.ordered_bf16_vector = true;
     }
 
     /// Opt-in to parallel row reductions and native transcendental functions.
@@ -6893,6 +6958,43 @@ impl<'a> Qwen3Ops<'a> {
         Ok(unsafe {
             std::slice::from_raw_parts(self.arena.mapped.add(region.offset).cast::<f32>(), count)
         })
+    }
+
+    /// Read `count` F16 values out of the arena, widened to f32.
+    ///
+    /// The F16 KV cache is packed two values per word, so it is read as
+    /// bytes and widened here (TODO-145).
+    pub(crate) fn read_f16(
+        &self,
+        region: ArenaRegion,
+        count: usize,
+    ) -> Result<Vec<f32>, VulkanError> {
+        let bytes = count
+            .checked_mul(2)
+            .ok_or_else(|| VulkanError::UnsupportedShape("host read size overflow".into()))?;
+        self.byte_word(region, bytes, "host read")?;
+        if self.staging.is_some() {
+            return Err(VulkanError::UnsupportedShape(
+                "device arena cannot expose mapped bytes".into(),
+            ));
+        }
+        // The dispatch that produced these values may have finished only
+        // microseconds ago, so make the device writes visible to the host
+        // before reading them out of the mapping.
+        unsafe {
+            self.context
+                .invalidate_mapped(self.arena, region.offset as u64, bytes as u64)?;
+        }
+        self.context
+            .counters
+            .host_read_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        let raw =
+            unsafe { std::slice::from_raw_parts(self.arena.mapped.add(region.offset), bytes) };
+        Ok(raw
+            .chunks_exact(2)
+            .map(|pair| crate::ops::f16_to_f32(u16::from_le_bytes([pair[0], pair[1]])))
+            .collect())
     }
 
     /// Read a region of the arena back into `output`.
@@ -8511,6 +8613,9 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        // The small shader has a separate BF16 mode. Width alone cannot
+        // distinguish BF16 from F16.
+        const SMALL_BF16_FLAG_WORD: usize = 1;
         let format = bindings.weight_format(outputs.len())?;
         if n_in % 2 != 0
             || !matches!(
@@ -8535,6 +8640,22 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         push[16] = if format == GpuWeightFormat::F32 { 4 } else { 2 };
+        if self.ordered_bf16_vector
+            && format == GpuWeightFormat::BF16
+            && token_rows == 1
+            && outputs.len() == 1
+            && outputs[0].1 >= 4
+            && outputs[0].1.is_multiple_of(2)
+            && n_in.is_multiple_of(64)
+        {
+            // The only two-byte path of the small shader. The shader decodes
+            // these weights as BF16, so the format check above is what keeps
+            // F16 away from it.
+            push[SMALL_BF16_FLAG_WORD] = 1;
+            let dispatch = row_dispatch(outputs[0].1.div_ceil(16), 1, &self.context.limits)?;
+            self.record_linear_dispatch(commands, FLOAT_MATMUL_SMALL, bindings, &push, dispatch);
+            return Ok(());
+        }
         // Each projection keeps the kernel it would use alone, including mixed widths.
         for small in [false, true] {
             let mut pass = push;
@@ -8561,6 +8682,16 @@ impl<'a> Qwen3Ops<'a> {
                 // quarter of every sector.
                 (FLOAT_MATMUL_SMALL_WIDE, 8, 1)
             } else if small {
+                // The regular path of the small shader reads one F32 word
+                // per weight; its ordered path is the only place where
+                // two-byte weights are decoded, and that path is BF16.
+                if !small_shader_decodes(format) {
+                    return Err(VulkanError::UnsupportedShape(
+                        "the small float matmul shader decodes F32 words and BF16 weights only"
+                            .into(),
+                    ));
+                }
+                pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
                 (FLOAT_MATMUL_TILED, 64, 32)
@@ -9014,6 +9145,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             1,
+            false,
             AttentionMode::PreparedF16,
         )
     }
@@ -9095,6 +9227,7 @@ impl<'a> Qwen3Ops<'a> {
             cache_v,
             scores,
             output,
+            false,
             layer,
             layer_count,
             base,
@@ -9312,6 +9445,7 @@ impl<'a> Qwen3Ops<'a> {
                     // The CPU's M-RoPE rotation fuses on every architecture;
                     // the NeoX path only fuses where the CPU does.
                     RopeLayout::MropeInterleaved => true,
+                    RopeLayout::NeoxUnfused => false,
                     _ => crate::ops::has_neon(),
                 }) << 3),
             eps.to_bits(),
@@ -9527,6 +9661,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_heads: usize,
         head_dim: usize,
         rows: usize,
+        kv_is_f16: bool,
         mode: AttentionMode,
     ) -> Result<(), VulkanError> {
         if matches!(mode, AttentionMode::F32Kv) {
@@ -9577,7 +9712,11 @@ impl<'a> Qwen3Ops<'a> {
             .ok_or(VulkanError::OutOfMemory)?;
         let push = [
             self.f32_rows_word(q, rows, q_count, q_count, "attention query")?,
-            self.f32_rows_word(cache_k, 1, cache_count, cache_count, "attention K cache")?,
+            if kv_is_f16 {
+                self.f16_rows_word(cache_k, 1, cache_count, cache_count, "attention K cache")?
+            } else {
+                self.f32_rows_word(cache_k, 1, cache_count, cache_count, "attention K cache")?
+            },
             self.f32_rows_word(scores, rows, score_count, score_count, "attention scores")?,
             as_u32(layer, "attention layer")?,
             as_u32(sequence_length, "attention sequence length")?,
@@ -9591,6 +9730,7 @@ impl<'a> Qwen3Ops<'a> {
             // 0 keeps the decoder's causal limit; the DiT path passes 1.
             0,
             mode.reduction(head_dim),
+            u32::from(kv_is_f16),
         ];
         let [x, y, z] = row_dispatch(score_count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
@@ -10664,6 +10804,7 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_attention_rows(
         &self,
         commands: &TokenCommands<'_>,
@@ -10672,6 +10813,7 @@ impl<'a> Qwen3Ops<'a> {
         cache_v: ArenaRegion,
         scores: ArenaRegion,
         output: ArenaRegion,
+        kv_is_f16: bool,
         layer: usize,
         layer_count: usize,
         base_position: usize,
@@ -10689,7 +10831,11 @@ impl<'a> Qwen3Ops<'a> {
             &[layer_count, capacity, kv_heads, head_dim],
         )?;
         self.f32_rows_word(output, rows, output_count, output_count, "attention output")?;
-        self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?;
+        if kv_is_f16 {
+            self.f16_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?;
+        } else {
+            self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?;
+        }
         row_dispatch(q_heads, rows, &self.context.limits)?;
         row_dispatch(output_count.div_ceil(64), rows, &self.context.limits)?;
         self.record_attention_scores_rows(
@@ -10705,6 +10851,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            kv_is_f16,
             mode,
         )?;
         match mode {
@@ -10736,7 +10883,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
-            false,
+            kv_is_f16,
             mode,
             false,
         )
@@ -12975,6 +13122,19 @@ pub(crate) fn matmul_dispatch_for_test(
         ..Default::default()
     };
     matmul_dispatch(output_rows, token_rows, grouped_weights, &limits)
+}
+
+#[cfg(test)]
+#[test]
+fn the_small_shader_only_accepts_the_formats_it_can_decode() {
+    // The regular path of the shader reads one F32 word per weight.
+    assert!(small_shader_decodes(GpuWeightFormat::F32));
+    // Its ordered path is the only place that decodes two-byte weights and
+    // that path is BF16, so neither two-byte format may reach the regular
+    // path.
+    assert!(!small_shader_decodes(GpuWeightFormat::BF16));
+    assert!(!small_shader_decodes(GpuWeightFormat::F16));
+    assert!(!small_shader_decodes(GpuWeightFormat::Q8_0));
 }
 
 fn validate_attention_shape(
@@ -16142,6 +16302,7 @@ fn check_attention_scores_f32_one_order(
         1,
         HEAD_DIM,
         1,
+        false,
         AttentionMode::F32Kv,
     )
     .map_err(|error| error.to_string())?;
@@ -19896,6 +20057,7 @@ mod tests {
                 layout.kv_v,
                 layout.scores,
                 output,
+                false,
                 1,
                 2,
                 2,
@@ -19923,6 +20085,7 @@ mod tests {
                     layout.kv_v,
                     layout.scores,
                     layout.attn,
+                    false,
                     1,
                     2,
                     2,
@@ -22350,6 +22513,173 @@ mod tests {
                     .unwrap();
                 }
             }
+        }
+    }
+
+    /// The paired K-quant kernel against the per-slot kernel, bit for bit.
+    ///
+    /// The paired kernel (`shaders/glsl/k_pairs.glsl`) is the one the MoE
+    /// experts go through. Its F32 accumulation uses native FMA, which is
+    /// one rounding where the per-slot kernel has two -- so the question is
+    /// whether the two agree to the last bit (TODO-114).
+    ///
+    /// The per-slot kernel is the reference: the parity module
+    /// (`src/vulkan/kquant_parity.rs`) proves that one against the CPU,
+    /// statement by statement. So if the two agree here, the paired kernel
+    /// is the CPU's too.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn paired_k_quant_experts_match_the_per_slot_kernel_bit_for_bit() {
+        check_paired_k_quant_bitwise::<1>();
+        check_paired_k_quant_bitwise::<3>();
+    }
+
+    fn check_paired_k_quant_bitwise<const ROWS: usize>() {
+        use super::*;
+        use crate::vulkan::dense::UploadedBuffers;
+
+        const INPUT: usize = 512;
+        const OUTPUT: usize = 39;
+        const EXPERTS: usize = 17;
+        const USED: usize = 16;
+        let ids_per_token = (0..ROWS * USED).map(|i| (i % EXPERTS) as u32);
+        let context = crate::vulkan::leaked_test_context();
+
+        let mut report: Vec<(GpuWeightFormat, usize, usize, f32)> = Vec::new();
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let storage = synthetic_weight(format, INPUT, OUTPUT * EXPERTS);
+            let mut buffers = UploadedBuffers::new(context);
+            let weight0 = buffers.upload(&storage).unwrap();
+            let weight1 = buffers.upload(&storage).unwrap();
+            let mut cursor = 0;
+            let input = f32_region(&mut cursor, ROWS * INPUT).unwrap();
+            let q8 = region(&mut cursor, ROWS * INPUT).unwrap();
+            let scales = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
+            let sums = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
+            let q8k = region(&mut cursor, ROWS * INPUT).unwrap();
+            let q8k_scales = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
+            let ids = f32_region(&mut cursor, ROWS * USED).unwrap();
+            let pair_scratch = f32_region(&mut cursor, ROWS * USED).unwrap();
+            let output = f32_region(&mut cursor, ROWS * USED * OUTPUT).unwrap();
+            let second_output = f32_region(&mut cursor, ROWS * USED * OUTPUT).unwrap();
+            let mut ops = Qwen3Ops::new_with_size(context, cursor, 8).unwrap();
+            ops.enable_paired_k_quants();
+            ops.enable_native_activations();
+            if !ops.paired_k {
+                eprintln!("[skip] the paired K-quant kernel is off on this device");
+                return;
+            }
+            let bindings = ops
+                .bind_weight_buffers(&[weight0, weight1], &[format, format])
+                .unwrap();
+            let values: Vec<_> = (0..ROWS * INPUT)
+                .map(|index| ((index * 37 % 257) as f32 - 128.0) / 89.0)
+                .collect();
+            let id_values: Vec<_> = ids_per_token.clone().map(f32::from_bits).collect();
+            ops.write_f32(input, &values).unwrap();
+            ops.write_f32(ids, &id_values).unwrap();
+            let selection = ExpertSelection {
+                ids,
+                count: EXPERTS,
+                used: USED,
+                slot: 0,
+            };
+            let output_stride = USED * OUTPUT * 4;
+            let combined_outputs = [
+                (output, OUTPUT, output_stride),
+                (second_output, OUTPUT, output_stride),
+            ];
+
+            // The paired kernel: one dispatch for every slot.
+            let commands = TokenCommands::begin(context).unwrap();
+            let prepared = ExpertQ8 {
+                codes: q8k,
+                scales: q8k_scales,
+                sums: format.uses_block_q8_activation().then_some(sums),
+            };
+            ops.record_quantize_experts(&commands, input, prepared, INPUT, ROWS)
+                .unwrap();
+            let pairs = ops
+                .record_expert_pairs(&commands, selection, ROWS, pair_scratch, [format; 3])
+                .unwrap();
+            let Some(pairs) = pairs else {
+                eprintln!("[skip] {format:?}: the device has no paired kernel");
+                continue;
+            };
+            ops.record_selected_all_slots_prequantized_matmul_rows(
+                &commands,
+                bindings,
+                prepared,
+                &combined_outputs,
+                INPUT,
+                ROWS,
+                selection,
+                ExpertActivationLayout::Shared,
+                Some(pairs),
+            )
+            .unwrap();
+            commands.submit_and_wait().unwrap();
+            let paired = ops.read_f32(output, ROWS * USED * OUTPUT).unwrap().to_vec();
+
+            // The per-slot kernel: one dispatch per slot, the order the
+            // parity module pins against the CPU.
+            ops.write_f32(output, &vec![f32::NAN; ROWS * USED * OUTPUT])
+                .unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            for slot in 0..USED {
+                ops.record_selected_weight_matmul_rows(
+                    &commands,
+                    bindings,
+                    input,
+                    q8,
+                    scales,
+                    sums,
+                    q8k,
+                    q8k_scales,
+                    &[(output.shifted(slot * OUTPUT * 4), OUTPUT, output_stride)],
+                    INPUT,
+                    ROWS,
+                    INPUT,
+                    Some(ExpertSelection { slot, ..selection }),
+                )
+                .unwrap();
+            }
+            commands.submit_and_wait().unwrap();
+            let per_slot = ops.read_f32(output, ROWS * USED * OUTPUT).unwrap();
+
+            let mut differing = 0usize;
+            let mut largest = 0.0f32;
+            for (index, (paired, per_slot)) in paired.iter().zip(per_slot.iter()).enumerate() {
+                if paired.to_bits() != per_slot.to_bits() {
+                    differing += 1;
+                    largest = largest.max((paired - per_slot).abs());
+                    if differing <= 4 {
+                        eprintln!(
+                            "{format:?} rows{ROWS} value{index}: paired={paired:e} \
+                             ({:08x}) per-slot={per_slot:e} ({:08x})",
+                            paired.to_bits(),
+                            per_slot.to_bits()
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "[paired-k] {format:?} rows{ROWS}: {differing}/{} values differ from the \
+                 per-slot kernel, the largest gap {largest:e}",
+                ROWS * USED * OUTPUT
+            );
+            report.push((format, differing, ROWS * USED * OUTPUT, largest));
+        }
+        for (format, differing, total, largest) in &report {
+            assert_eq!(
+                *differing, 0,
+                "{format:?} rows{ROWS}: the paired kernel and the per-slot kernel differ in \
+                 {differing}/{total} values (the largest gap {largest:e})"
+            );
         }
     }
 
