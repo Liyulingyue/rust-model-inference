@@ -405,6 +405,8 @@ impl Transformer {
                 self.checkpoint(&mut commands, &name, &shape, self.region(slot, count))?;
             }
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let mut output = vec![0.0; count * self.config.d_model];
         self.ops

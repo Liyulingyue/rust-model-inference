@@ -1,5 +1,6 @@
 //! Binary PCM16 WAV input/output for audio enhancement.
 use super::{AppState, Backend, ErrorResponse};
+use crate::models::EnhanceError;
 use axum::{
     body::Bytes,
     extract::State,
@@ -7,6 +8,18 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+
+/// Map an enhancement failure to its HTTP status.
+///
+/// A model that fails on valid audio is a server-side defect, not a bad
+/// request: reporting it as 500 keeps the cause from being blamed on the
+/// uploaded file.
+fn enhancement_status(error: &EnhanceError) -> StatusCode {
+    match error {
+        EnhanceError::Input(_) => StatusCode::BAD_REQUEST,
+        EnhanceError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
 
 pub(super) async fn enhance(
     State(state): State<AppState>,
@@ -54,7 +67,13 @@ pub(super) async fn enhance(
     .await
     {
         Ok(Ok(wav)) => ([(header::CONTENT_TYPE, "audio/wav")], wav).into_response(),
-        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response(),
+        Ok(Err(error)) => (
+            enhancement_status(&error),
+            Json(ErrorResponse {
+                error: error.message().into(),
+            }),
+        )
+            .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
@@ -62,5 +81,22 @@ pub(super) async fn enhance(
             }),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enhancement_failures_map_to_the_right_status() {
+        assert_eq!(
+            enhancement_status(&EnhanceError::Input("bad wav".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            enhancement_status(&EnhanceError::Internal("model broke".into())),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

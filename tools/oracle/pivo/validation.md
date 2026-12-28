@@ -8,7 +8,7 @@ This is an implementation check, not a listening study or benchmark.
 Re-measured 2026-11-10 on Linux x86_64 (Intel Core Ultra 5 125H), Rust 1.95.0,
 ONNX Runtime 1.31.1 CPU (one thread), NumPy 2.5.4, PyTorch 2.14.1 — see
 [Coverage matrix](#coverage-matrix), [Performance](#performance) and
-[Q8_0 export](#q80-export-the-audio-is-not-usable). The arm64 numbers below are
+[Q8_0 export](#q8_0-export-the-audio-is-not-usable). The arm64 numbers below are
 the original ones; the x86 column is the same eight oracle cases.
 
 The device encoder was measured again on 2026-12-10 on Windows x86_64 (Intel
@@ -31,7 +31,7 @@ says so; it never says "not applicable" to hide a gap.
 | Frontend normalization | `pivo-f32-v1` | F32 | CPU | numbers, currency, ISO dates, initialisms, NFKC — oracle cases | same code path | normalized text and token IDs match exactly | implemented / **passed** |
 | JEV, chat, embeddings | — | — | — | — | 404, the routes are absent | — | **not applicable**: PiVo is a speech synthesis model with no scoring or text semantics (contract has no probability head) |
 | Device path (Vulkan) | `pivo-f32-v1` | F32 weights, F32 compute | Vulkan | `--compute vulkan` — the acoustic encoder runs on the device, the trace prints `scope=pivo_encoder backend=Vulkan` | the server takes the same flag and the same path | encoder 4.61e-7 relative against the host, frame durations identical, waveform RMSE 7.41e-5 of full scale (gate 7.5e-4); the encoder itself is 1.03x (short) to 1.12x (long) slower than the host's SIMD path | implemented / **passed** — the encoder only, see [Vulkan device path](#vulkan-device-path) |
-| Quantized weights | `pivo-q8_0-v1` | Q8_0 storage, F32 compute | CPU | `--quant q8_0` export — 6,988,192 bytes instead of 9,252,704 | loads, and the server prints the same warning as the CLI | waveform error 0.82 of full scale, pitch period mismatch up to 23.23% | implemented / **failed** — the audio is not usable, see [Q8_0 export](#q80-export-the-audio-is-not-usable) |
+| Quantized weights | `pivo-q8_0-v1` | Q8_0 storage, F32 compute | CPU | `--quant q8_0` export — 6,988,192 bytes instead of 9,252,704 | loads, and the server prints the same warning as the CLI | waveform error 0.82 of full scale, pitch period mismatch up to 23.23% | implemented / **failed** — the audio is not usable, see [Q8_0 export](#q8_0-export-the-audio-is-not-usable) |
 
 Auto is the same code path as CPU: `--compute auto` runs on the CPU, reports
 `scope=pivo_encoder backend=Cpu` and produces byte-identical WAVs. The strict
@@ -98,7 +98,7 @@ The x86 column is the F32 export, worst over the same eight cases. It lands in
 the same band as the arm64 column: both sit just under the waveform gate,
 because the FARGAN feedback amplifies the transcendental rounding of both
 architectures. The Q8_0 export is a different story, see
-[Q8_0 export](#q80-export-the-audio-is-not-usable).
+[Q8_0 export](#q8_0-export-the-audio-is-not-usable).
 
 Auto reports `scope=pivo backend=Cpu`, and its metrics match CPU SIMD. All eight
 CLI WAVs are byte-identical between CPU and Auto. Rust uses existing

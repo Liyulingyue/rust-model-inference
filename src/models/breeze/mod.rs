@@ -35,6 +35,7 @@ const AUDIO: u32 = 262144;
 const AUDIO_EOS: u32 = 262145;
 
 pub struct BreezeModel<'a> {
+    compute: crate::compute::ComputePolicy,
     tokenizer: tokenizers::Tokenizer,
     text_embeddings: Weight<'a>,
     eoi: Vec<f32>,
@@ -46,7 +47,6 @@ pub struct BreezeModel<'a> {
     depth: Transformer<'a>,
     depth_projection: Weight<'a>,
     depth_heads: Vec<u8>,
-    pool: rayon::ThreadPool,
 }
 
 fn require_f32_compatible(source: &dyn TensorSource, name: &str) -> Result<(), String> {
@@ -61,7 +61,28 @@ fn require_f32_compatible(source: &dyn TensorSource, name: &str) -> Result<(), S
 }
 
 impl<'a> BreezeModel<'a> {
+    /// Legacy entry point: CPU-only callers keep the original signature.
     pub fn from_source(source: &'a dyn TensorSource, threads: usize) -> Result<Self, String> {
+        Self::from_source_with_compute(source, threads, crate::compute::ComputePolicy::Cpu)
+    }
+
+    /// Compute-policy aware construction. The policy only decides whether the
+    /// device may be taken (`linear()` consults the shared gate per shape);
+    /// nothing here forces a backend, so `Auto` stays shape-driven.
+    pub fn from_source_with_compute(
+        source: &'a dyn TensorSource,
+        threads: usize,
+        compute: crate::compute::ComputePolicy,
+    ) -> Result<Self, String> {
+        compute.check_build()?;
+        Self::from_source_inner(source, threads, compute)
+    }
+
+    fn from_source_inner(
+        source: &'a dyn TensorSource,
+        threads: usize,
+        compute: crate::compute::ComputePolicy,
+    ) -> Result<Self, String> {
         // These tensors use the shared F32/BF16 loader (`load_f32_tensor`).
         // The preflight mirrors that constraint so failure surfaces up front;
         // keep this list in lockstep with `load_f32_tensor`'s accepted types
@@ -143,7 +164,16 @@ impl<'a> BreezeModel<'a> {
                 }
             }
         }
+        // The transformers own clones of this pool: `forward` installs it
+        // narrowly around the attention fan-out while the GPU gate in
+        // `linear` stays on the calling thread.
+        let pool: std::sync::Arc<rayon::ThreadPool> = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map(std::sync::Arc::new)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
+            compute,
             tokenizer,
             text_embeddings: matrix(
                 source,
@@ -156,9 +186,9 @@ impl<'a> BreezeModel<'a> {
                 "text_encoder.embed_tokens.eoi_embedding",
                 &[TEXT_HIDDEN as u64],
             )?,
-            text: Transformer::load(source, Kind::Text)?,
+            text: Transformer::load(source, Kind::Text, pool.clone())?,
             projection: matrix(source, "text_encoder_proj.weight", TEXT_HIDDEN, HIDDEN)?,
-            backbone: Transformer::load(source, Kind::Backbone)?,
+            backbone: Transformer::load(source, Kind::Backbone, pool.clone())?,
             lm_head: matrix(source, "lm_head.weight", HIDDEN, VOCAB + 1)?,
             audio_embeddings: matrix(
                 source,
@@ -166,7 +196,7 @@ impl<'a> BreezeModel<'a> {
                 HIDDEN,
                 CODEBOOKS * VOCAB,
             )?,
-            depth: Transformer::load(source, Kind::Depth)?,
+            depth: Transformer::load(source, Kind::Depth, pool)?,
             depth_projection: matrix(
                 source,
                 "depth_decoder.model.inputs_embeds_projector.weight",
@@ -174,11 +204,13 @@ impl<'a> BreezeModel<'a> {
                 1024,
             )?,
             depth_heads,
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .map_err(|e| e.to_string())?,
         })
+    }
+
+    /// Report the model-level policy once per construction so operators can
+    /// confirm which policy the linear layers will consult.
+    pub fn compute_policy(&self) -> crate::compute::ComputePolicy {
+        self.compute
     }
 
     pub fn generate(
@@ -215,16 +247,18 @@ impl<'a> BreezeModel<'a> {
         seed: u64,
     ) -> Result<Vec<[u32; 16]>, String> {
         let mut sampler = Sampling::new(temperature, top_k, top_p, seed)?;
-        self.pool.install(|| {
-            self.generate_inner(
-                prompt,
-                instruction,
-                reference,
-                max_frames,
-                cfg_scale,
-                &mut sampler,
-            )
-        })
+        // Run on the calling thread so the GPU dispatch decisions in
+        // `linear` honour the compute contract (`core/thread_pool.rs`);
+        // the transformers install their own pool around the attention
+        // fan-out, so the CPU row work keeps its dedicated threads.
+        self.generate_inner(
+            prompt,
+            instruction,
+            reference,
+            max_frames,
+            cfg_scale,
+            &mut sampler,
+        )
     }
 
     fn generate_inner(

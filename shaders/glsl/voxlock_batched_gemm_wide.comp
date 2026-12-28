@@ -1,0 +1,149 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(std430, binding = 1) readonly buffer Weights { float data[]; } weights;
+layout(std430, binding = 2) readonly buffer Bias { float data[]; } bias;
+
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint weight_word;
+    uint bias_word;
+    uint bands;
+    uint frames;
+    uint n_in;
+    uint n_out;
+    uint activation;
+    uint input_band_start;
+    uint input_band_stride;
+    uint output_band_start;
+    uint output_band_stride;
+    uint weight_band_stride;
+    uint bias_band_stride;
+} pc;
+
+const uint FRAME_TILE = 32u;
+const uint CHUNK = 32u;
+const uint COLUMN_TILE = 128u;
+
+shared float input_stage[FRAME_TILE * CHUNK];
+shared vec4 weight_stage[CHUNK * 32u];
+
+float exp_approx(float x) {
+    float magic = uintBitsToFloat(0x4b400000u);
+    float z = fma(x, uintBitsToFloat(0x3fb8aa3bu), magic);
+    float n = z - magic;
+    float b = fma(-n, uintBitsToFloat(0x35bfbe8eu),
+        fma(-n, uintBitsToFloat(0x3f317200u), x));
+    float k = uintBitsToFloat(
+        (floatBitsToUint(z) << 23u) + 0x3f800000u
+    );
+    float b2 = b * b;
+    float low = fma(uintBitsToFloat(0x3e2aaf33u), b,
+        uintBitsToFloat(0x3efffedbu));
+    float high = fma(uintBitsToFloat(0x3c072010u), b,
+        uintBitsToFloat(0x3d2b9f17u));
+    float j = fma(b2, fma(b2, high, low),
+        uintBitsToFloat(0x3f7ffff6u) * b);
+    return fma(k, j, k);
+}
+
+float tanh_approx(float x) {
+    float value = clamp(x, -10.0, 10.0);
+    float e = exp_approx(2.0 * value);
+    return (e - 1.0) / (e + 1.0);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint band = gl_WorkGroupID.y;
+    if (band >= pc.bands) {
+        return;
+    }
+    uint input_band = pc.input_band_start + band;
+    uint output_band = pc.output_band_start + band;
+    uint frame_base = gl_WorkGroupID.z * FRAME_TILE;
+    uint column_base = gl_WorkGroupID.x * COLUMN_TILE;
+    uint column_group = lane % 32u;
+    uint frame_group = lane / 32u;
+    vec4 accumulators[8];
+    [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+        accumulators[t] = vec4(0.0);
+    }
+    for (uint chunk = 0u; chunk < pc.n_in; chunk += CHUNK) {
+        uint count = min(CHUNK, pc.n_in - chunk);
+        [[unroll]] for (uint load = 0u; load < 8u; ++load) {
+            uint index = lane + load * 128u;
+            uint token = index / CHUNK;
+            uint k = index % CHUNK;
+            uint frame = frame_base + token;
+            input_stage[index] = frame < pc.frames && k < count
+                ? arena.data[
+                    pc.input_word + input_band * pc.input_band_stride
+                    + frame * pc.n_in + chunk + k
+                ]
+                : 0.0;
+        }
+        [[unroll]] for (uint load = 0u; load < 8u; ++load) {
+            uint index = lane + load * 128u;
+            uint k = index / 32u;
+            uint column = column_base + (index % 32u) * 4u;
+            vec4 weight = vec4(0.0);
+            if (k < count) {
+                uint offset = pc.weight_word + band * pc.weight_band_stride
+                    + (chunk + k) * pc.n_out + column;
+                if (column + 3u < pc.n_out) {
+                    weight = vec4(
+                        weights.data[offset],
+                        weights.data[offset + 1u],
+                        weights.data[offset + 2u],
+                        weights.data[offset + 3u]
+                    );
+                } else {
+                    for (uint d = 0u; d < 4u; ++d) {
+                        if (column + d < pc.n_out) {
+                            weight[d] = weights.data[offset + d];
+                        }
+                    }
+                }
+            }
+            weight_stage[index] = weight;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < CHUNK; ++k) {
+            vec4 weight = weight_stage[k * 32u + column_group];
+            [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                accumulators[t] = fma(
+                    weight,
+                    vec4(input_stage[(frame_group * 8u + t) * CHUNK + k]),
+                    accumulators[t]
+                );
+            }
+        }
+        barrier();
+    }
+    for (uint t = 0u; t < 8u; ++t) {
+        uint frame = frame_base + frame_group * 8u + t;
+        if (frame < pc.frames) {
+            for (uint d = 0u; d < 4u; ++d) {
+                uint column = column_base + column_group * 4u + d;
+                if (column < pc.n_out) {
+                    float value = accumulators[t][d]
+                        + bias.data[
+                            pc.bias_word + band * pc.bias_band_stride + column
+                        ];
+                    if (pc.activation != 0u) {
+                        value = tanh_approx(value);
+                    }
+                    arena.data[
+                        pc.output_word + output_band * pc.output_band_stride
+                        + frame * pc.n_out + column
+                    ] = value;
+                }
+            }
+        }
+    }
+}

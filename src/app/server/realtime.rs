@@ -1924,6 +1924,7 @@ mod tests {
                 prefill_batch_size: 1,
                 context_length: 256,
                 runtime: None,
+                ranked_sampling: crate::ops::generation_runtime::RankedSampling::NONE,
                 media: Some(crate::models::sophon_realtime::MediaCapabilities {
                     audio: false,
                     video: true,

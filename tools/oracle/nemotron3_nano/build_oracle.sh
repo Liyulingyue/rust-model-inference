@@ -20,6 +20,14 @@
 # repository's polynomial bit for bit -- see the "口径" section in
 # docs/develop/GGML_PARITY_BOUNDARY.md.
 #
+# For the record, the SSE2 layer *can* be switched off, but only in the
+# source: `-U__SSE2__` on the command line is undone by ggml's own
+# `<emmintrin.h>`, which defines `__SSE2__` again, so the `#elif
+# defined(__SSE2__)` branches still compile in. The source-level switch is
+# `GGML_RMI_NO_SSE2` (see tools/oracle/nanbeige/build_oracle.sh). This
+# script does not use it: the comparison it serves is the aarch64 one, and
+# its x86 build exists to run the comparison at all, not to be bit-exact.
+#
 # On aarch64 that is not enough: NEON is part of the base ISA and cannot
 # be switched off, so ggml always takes its ARM kernels. The repository
 # picks its kernels at *runtime* (it detects `dotprod` and uses the native

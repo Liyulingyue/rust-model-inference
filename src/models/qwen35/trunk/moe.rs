@@ -169,6 +169,42 @@ pub(crate) fn shared_expert_gate(
     Ok(value[0])
 }
 
+/// Add the device's shared expert term to the routed output.
+///
+/// The device computed the shared expert's two projections and their
+/// product; this scales that term by the sigmoid of the gate and adds it
+/// to the routed output.
+///
+/// The scale stays on the host because the host's `expf` and the
+/// device's exponential differ by an ulp on some arguments, and the
+/// scale multiplies the whole row: an ulp there reaches the residual,
+/// where the sparse attention's block selection can turn it into a
+/// different answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_shared_expert_term(
+    moe: &Qwen35MoeWeights<'_>,
+    cfg: &Qwen35Moe,
+    out: &mut [f32],
+    term: &[f32],
+    shared_gate: f32,
+    layer: usize,
+    step: usize,
+) -> Result<(), String> {
+    let _ = (moe, cfg);
+    // `ffn_shexp` is the shared FFN *before* the gate multiplies it.
+    trace::layer_1d("ffn_shexp", layer, step, term);
+    trace::layer_1d("shared_expert_gate", layer, step, &[shared_gate]);
+    let scale = 1.0 / (1.0 + (-shared_gate).exp());
+    trace::layer_1d("shared_expert_gate_sigmoid", layer, step, &[scale]);
+    let gated: Vec<f32> = term.iter().map(|s| scale * s).collect();
+    trace::layer_1d("ffn_shexp_gated", layer, step, &gated);
+    for (o, shared) in out.iter_mut().zip(term) {
+        *o += scale * shared;
+    }
+    trace::layer_1d("ffn_out", layer, step, out);
+    Ok(())
+}
+
 /// The shared expert, added to the routed output.
 ///
 /// The gate and the up read the block input, the down reads their product,

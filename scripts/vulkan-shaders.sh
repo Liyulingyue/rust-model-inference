@@ -4,7 +4,24 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_attention
+    stream_bf16
+    stream_bf16_vector
+    stream_filter
+    stream_gate
+    stream_linear
+    stream_map
+    stream_norm
+    stream_q8
+    stream_scan
+    stream_vector
     bias_gelu
+    bias_relu
+    bias_gelu_exact
+    attention_exact
+    fsmn_shift
+    layer_norm_rows
+    split_qkv_rows
     dory
     dory_matmul
     q8_matmul
@@ -15,6 +32,8 @@ shader_names=(
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
+    f32_dot_scale
+    sigmoid_scale_add
     q8_expert_flat
     q8_expert_gemv
     q2_k_matmul
@@ -22,10 +41,13 @@ shader_names=(
     trellis
     weight_only_matmul
     weight_only_matmul_extended
+    q4_k_weight_only_tiled
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
     q4_0_matmul_tiled_dp4a_add
+    q4_0_weight_only_tiled
+    q4_0_weight_only_small
     q4_0_matvec_dp4a
     q4_0_folded_matmul
     q4_0_folded_matmul_dp4a
@@ -64,14 +86,21 @@ shader_names=(
     rms_norm
     rms_norm_compensated
     rms_norm_exact
+    motubrain_rms
+    motubrain_pointwise
+    motubrain_euler
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
+    kv_write_external
     attention_scores
+    attention_scores_external
     softmax
     softmax_exact
     attention_values
+    attention_values_external
     attention_values_f32
+    attention_values_f32_external
     timestral
     bonsai_hadamard
     qwen35_dense_prepare
@@ -89,7 +118,9 @@ shader_names=(
     keepalive
     silu_mul
     add
-    sigmoid_scale_add
+    add_bias
+    layer_norm
+    layer_norm_exact
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
@@ -98,14 +129,25 @@ shader_names=(
     q8_matmul_tiled_dp4a_transposed
     q8_matmul_tiled_dp4a_wide_transposed
     q8_matmul_tiled_dp4a_wide_add_transposed
+    q8_matmul_tiled_dp4a_compact
     f16_matmul_tiled
+    f16_weight_only_tiled
+    f16_prepared_tiled
     attention_scores_tiled
+    attention_prepared_f16_fused
     float_matmul_tiled
     float_matmul_small
+    embedding_rope
+    gated_cached_attention
+    sample_candidates
+    sample_merge
+    sample_pick
+    gated_short_attention
     attention_online
     attention_online_external
     attention_online_multi
     attention_online_wide
+    attention_noncausal_math
     kv_append_external
     paddleocr_vl_vision
     usvg_vision_attention
@@ -145,6 +187,16 @@ shader_names=(
     tessera_clip
     tessera_sample
     tessera_commit
+    voxlock_lstm_gate4_f16
+    voxlock_lstm_gate4_b8_f16
+    voxlock_batched_gemm
+    voxlock_batched_gemm_wide
+    voxlock_batched_gemm_arena
+    voxlock_projection
+    voxlock_band_norm
+    voxlock_comm_norm
+    voxlock_residual_add
+    voxlock_cross_fuse
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
@@ -240,14 +292,14 @@ check_hashes() {
 # a shader over that needs a gate.
 check_workgroup_memory() {
     local shader="$1"
-    # The operators whose shader needs more than 16 KiB. Each one has a gate
-    # in `operator_workgroup_bytes` (src/vulkan/ops.rs), and the numbers
-    # there are pinned to the shader source by
-    # `the_gated_operators_shared_memory_matches_their_shaders`. The external
-    # KV kernel is not in the operator table -- it is added on demand -- so
-    # its gate is `online_external_shared_bytes` in the external KV path.
+    # The operators whose shader needs more than 16 KiB. The shared operators
+    # have a gate in `operator_workgroup_bytes` (src/vulkan/ops.rs), pinned to
+    # the shader source by `the_gated_operators_shared_memory_matches_their_shaders`.
+    # The external KV kernel is added on demand and gated by
+    # `online_external_shared_bytes`; the two VoxLock tiles are gated by
+    # `WIDE_TILE_SHARED_BYTES` in src/models/voxlock/gpu.rs.
     case "${shader##*/}" in
-        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv)
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
             return 0
             ;;
     esac
@@ -265,7 +317,10 @@ check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv) limit=256 ;;
+        attention_prepared_f16_fused.spv) limit=128 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
+        voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
+        voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {

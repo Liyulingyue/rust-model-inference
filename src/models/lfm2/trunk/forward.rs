@@ -70,33 +70,68 @@ pub fn run_inference(
     thinking: bool,
     jinja: &crate::prompt::jinja::Options,
 ) -> Result<(), String> {
+    run_inference_turns(
+        source,
+        &[Lfm2Message {
+            role: "user",
+            content: prompt,
+        }],
+        max_tokens,
+        temperature,
+        n_threads_arg,
+        profile,
+        kv_format,
+        max_context,
+        repetition_penalty,
+        thinking,
+        jinja,
+    )
+    .map(drop)
+}
+
+/// Multi-turn entry: renders the whole conversation (system / user /
+/// assistant turns) through the same precedence as the one-shot path —
+/// `--jinja` template first, hand-written builder as the fallback — and
+/// returns the generated text so the interactive REPL can append it to its
+/// history. One-shot callers use [`run_inference`], which drops the reply.
+pub fn run_inference_turns(
+    source: &dyn TensorSource,
+    messages: &[Lfm2Message],
+    max_tokens: usize,
+    temperature: f32,
+    n_threads_arg: usize,
+    profile: bool,
+    kv_format: KvFormat,
+    max_context: usize,
+    repetition_penalty: f32,
+    thinking: bool,
+    jinja: &crate::prompt::jinja::Options,
+) -> Result<String, String> {
     let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
         .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
     // `--jinja` renders the model's own template. For LFM2.5 that is not
     // cosmetic: the hand-written builder omits `<|im_end|>` entirely, so the
     // two paths genuinely differ. See docs/usage/chat-template.md.
-    let input_tokens = match crate::prompt::jinja::single_turn_tokens(
+    let chat: Vec<crate::prompt::jinja::ChatMessage> = messages
+        .iter()
+        .map(|m| crate::prompt::jinja::ChatMessage::text(m.role, m.content))
+        .collect();
+    let input_tokens = match crate::prompt::jinja::conversation_tokens(
         &tokenizer,
         jinja,
         &|k| source.metadata(k).cloned(),
-        prompt,
+        &chat,
+        true,
         Some(thinking),
     )? {
         Some(ids) => ids,
-        None => build_lfm2_chat_prompt_with_thinking(
-            &tokenizer,
-            &[Lfm2Message {
-                role: "user",
-                content: prompt,
-            }],
-            thinking,
-        )?,
+        None => build_lfm2_chat_prompt_with_thinking(&tokenizer, messages, thinking)?,
     };
     let stream: Vec<Lfm2StreamItem> = input_tokens
         .iter()
         .map(|&t| Lfm2StreamItem::Token(t))
         .collect();
-    run_inference_stream(
+    let generated = run_inference_stream(
         source,
         stream,
         max_tokens,
@@ -106,7 +141,8 @@ pub fn run_inference(
         kv_format,
         max_context,
         repetition_penalty,
-    )
+    )?;
+    Ok(tokenizer.decode(&generated, false))
 }
 
 /// Multimodal entry: `stream` mixes text tokens and image embedding rows
@@ -122,7 +158,7 @@ pub fn run_inference_stream(
     kv_format: KvFormat,
     max_context: usize,
     _repetition_penalty: f32,
-) -> Result<(), String> {
+) -> Result<Vec<u32>, String> {
     let t0 = Instant::now();
     let cfg = Lfm2Config::from_source(source)?;
     let n_embd = cfg.n_embd;
@@ -474,7 +510,9 @@ pub fn run_inference_stream(
     // the oracle's prompt-only record.
     trace::tokens("prompt_ids", &all_tokens[..n_prompt]);
     trace::tokens("generated_ids", &generated_tokens);
-    Ok(())
+    // The generated ids flow back to the caller so the interactive REPL can
+    // append the assistant turn to its history; one-shot callers drop them.
+    Ok(generated_tokens)
 }
 
 fn forward_layer(

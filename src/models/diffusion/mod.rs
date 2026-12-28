@@ -27,6 +27,7 @@ pub(crate) mod common;
 pub mod dreamx;
 pub mod ernie_image;
 pub mod fastframes_l;
+mod flow_unipc;
 pub mod flux3;
 pub mod kandinsky_imagesr;
 pub mod longcat;
@@ -36,6 +37,8 @@ pub mod pig;
 pub mod pjit;
 pub mod qwen_image_2_1;
 pub mod sensenova_u1;
+pub mod video_generation;
+pub mod wan21;
 pub(crate) mod z_image;
 
 use std::sync::Arc;

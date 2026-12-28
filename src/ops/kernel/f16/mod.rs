@@ -5,9 +5,12 @@
 //! direct prequantized callers dequantize their Q8 input to F32.
 //!
 //! Module structure mirrors the BF16 / F32 kernels so x86_64 AVX2+FMA+F16C
-//! and aarch64 NEON paths can dispatch transparently.  See
-//! `docs/TODO.md` TODO-005 for the SIMD coverage plan and the future
-//! `matmul_f32_vs_f32_simd` core that should subsume these kernels.
+//! and aarch64 NEON paths can dispatch transparently.  The three dtypes
+//! share one `avx2_matmul_packed!` macro; what stays per dtype is the unpack
+//! (F16 is `cvtph`, and it needs the F16C gate), because load/convert is the
+//! dtype's own difference.  See `docs/develop/COMPLETED_NOTES.md` §4.41 for
+//! why there is deliberately no single "matmul_f32_vs_f32_simd" core on top
+//! of it.
 //!
 //! Forward-path SIMD dispatch: `matmul_f16_vs_f32_avx2` / `..._neon`
 //! operate on the F32 input directly (skipping the F32→F16 input
@@ -35,14 +38,34 @@ pub mod scalar;
 #[derive(Debug, Clone, Copy)]
 pub struct F16Kernel<'a> {
     pub weight: &'a [u8],
-    f32_input: bool,
+    activation: ActivationMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationMode {
+    PreparedF16,
+    // Keep the existing use_f32_activation() behavior in the tiled path.
+    F32WhenUnbatched,
+    F32,
+    // Keep the activation in F32 and accumulate a batched projection in the
+    // input order. The model asked for it explicitly; the default modes keep
+    // their own reduction.
+    OrderedF32,
 }
 
 impl<'a> F16Kernel<'a> {
     pub fn new(weight: &'a [u8]) -> Self {
         Self {
             weight,
-            f32_input: false,
+            activation: ActivationMode::PreparedF16,
+        }
+    }
+
+    /// Keep activations in F32 for both prefill and decode.
+    pub(crate) fn with_f32_input(weight: &'a [u8]) -> Self {
+        Self {
+            weight,
+            activation: ActivationMode::F32,
         }
     }
 
@@ -162,11 +185,20 @@ fn dequant_q8(input_q8: &[u8], input_scales: &[f32], k: usize) -> f32 {
 
 impl<'a> Kernel for F16Kernel<'a> {
     fn use_f32_activation(&mut self) {
-        self.f32_input = true;
+        if self.activation == ActivationMode::PreparedF16 {
+            self.activation = ActivationMode::F32WhenUnbatched;
+        }
     }
 
     fn keeps_f32_activation(&self) -> bool {
-        self.f32_input
+        self.activation != ActivationMode::PreparedF16
+    }
+
+    /// The model asked for an input-order reduction. F16 weights widen to F32
+    /// for the dot, so the ordered mode also keeps the activation in F32
+    /// instead of rounding it to F16 once per token.
+    fn prefer_ordered_batches(&mut self) {
+        self.activation = ActivationMode::OrderedF32;
     }
 
     fn supports_f16_strict(&self) -> bool {
@@ -299,7 +331,7 @@ impl<'a> Kernel for F16Kernel<'a> {
         ith: usize,
         nth: usize,
     ) {
-        if self.f32_input && input_f32.len() >= n_in {
+        if self.keeps_f32_activation() && input_f32.len() >= n_in {
             self.forward_f32_rows(input_f32, output, n_in, n_out, ith, nth);
         } else if input_f32.len() >= n_in {
             self.forward_scaled_rows(
@@ -320,6 +352,13 @@ impl<'a> Kernel for F16Kernel<'a> {
     /// The shared path keeps F32 activations on supported SIMD hosts. Callers
     /// that require ggml's F16 activation rounding must opt in locally.
     fn forward(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
+        if matches!(
+            self.activation,
+            ActivationMode::F32 | ActivationMode::OrderedF32
+        ) {
+            self.forward_f32_rows(input, output, n_in, n_out, 0, 1);
+            return;
+        }
         if forward_f16_dispatch(self.weight, input, output, n_in, n_out, 0, 1) {
             return;
         }
@@ -381,7 +420,7 @@ impl<'a> Kernel for F16Kernel<'a> {
     }
 
     fn supports_token_tiled_batching(&self, _n_in: usize) -> bool {
-        true
+        self.activation != ActivationMode::F32
     }
 
     /// Token-tiled batching that reproduces `forward_scaled_rows(…, 1.0, …)`
@@ -401,6 +440,26 @@ impl<'a> Kernel for F16Kernel<'a> {
         row_start: usize,
         row_end: usize,
     ) -> bool {
+        if !self.supports_token_tiled_batching(n_in) {
+            return false;
+        }
+        if self.activation == ActivationMode::OrderedF32 {
+            // The model asked for the input order. The activation stays in F32
+            // and the stored F16 weight widens to F32, so the dot matches the
+            // reference instead of the F16×F16 contract.
+            super::ordered::ordered_batch(
+                self.weight,
+                input,
+                output,
+                n_in,
+                n_out,
+                n_tokens,
+                row_start,
+                row_end,
+                crate::ops::f16_to_f32,
+            );
+            return true;
+        }
         let mut input_f16 = vec![0u16; n_tokens * n_in];
         for (token, chunk) in input.chunks_exact(n_in).take(n_tokens).enumerate() {
             crate::ops::f32_slice_to_f16(chunk, &mut input_f16[token * n_in..(token + 1) * n_in]);
@@ -542,7 +601,8 @@ unsafe fn dot_f16_f16_strict_avx2(weight: &[u8], input: &[u16]) -> f32 {
     for lane in sums {
         let hi = _mm256_extractf128_pd::<1>(lane);
         let lo = _mm256_castpd256_pd128(lane);
-        sum += _mm_cvtsd_f64(_mm_add_sd(lo, hi));
+        let both = _mm_add_pd(lo, hi);
+        sum += _mm_cvtsd_f64(both) + _mm_cvtsd_f64(_mm_unpackhi_pd(both, both));
     }
     while i < input.len() {
         let bits = u16::from_le_bytes([weight[i * 2], weight[i * 2 + 1]]);
@@ -596,6 +656,60 @@ mod tests {
             bytes.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         bytes
+    }
+
+    /// The ordered mode keeps the activation in F32 and accumulates in the
+    /// input order, so a batched F16 projection matches the reference instead
+    /// of the F16×F16 contract.
+    #[test]
+    fn the_ordered_f16_mode_keeps_f32_activations_and_the_input_order() {
+        const WIDTH: usize = 16;
+        let bytes = f16_bytes(&[f16::ONE; WIDTH]);
+        let mut kernel = F16Kernel::new(&bytes);
+        assert_eq!(kernel.activation, ActivationMode::PreparedF16);
+        kernel.prefer_ordered_batches();
+        assert_eq!(kernel.activation, ActivationMode::OrderedF32);
+        assert!(kernel.keeps_f32_activation());
+
+        // 1.003 does not survive a round trip to F16, so the ordered mode has
+        // to keep the activation in F32 to reach 16.048.
+        let input = [[1.003; WIDTH], [1.006; WIDTH]];
+        let mut batch = [0.0f32; 2];
+        kernel.forward_batched(input.as_flattened(), &mut batch, WIDTH, 1);
+        assert!((batch[0] - 16.048).abs() < 1e-4, "batch[0] = {}", batch[0]);
+        assert!((batch[1] - 16.096).abs() < 1e-4, "batch[1] = {}", batch[1]);
+    }
+
+    #[test]
+    fn strict_f16_forward_matches_scalar_reference() {
+        for n_in in [16usize, 24, 560] {
+            let n_out = 3usize;
+            let mut weights = Vec::with_capacity(n_out * n_in);
+            for index in 0..n_out * n_in {
+                weights.push(f16::from_f32(((index * 37) % 89) as f32 / 16.0 - 2.0));
+            }
+            let bytes = f16_bytes(&weights);
+            let input: Vec<f32> = (0..n_in)
+                .map(|index| ((index * 53) % 71) as f32 / 23.0 - 1.5)
+                .collect();
+            let kernel = F16Kernel::new(&bytes);
+            let mut output = vec![0.0f32; n_out];
+            assert!(kernel.forward_f16_strict(&input, &mut output, n_in, n_out));
+            for row in 0..n_out {
+                let mut sum = 0.0f64;
+                for col in 0..n_in {
+                    let weight = weights[row * n_in + col].to_f32();
+                    let activation = f16::from_f32(input[col]).to_f32();
+                    sum += f64::from(weight * activation);
+                }
+                let expected = sum as f32;
+                assert!(
+                    (output[row] - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "n_in={n_in} row={row}: {} != {expected}",
+                    output[row]
+                );
+            }
+        }
     }
 
     #[test]
@@ -666,6 +780,32 @@ mod tests {
         let mut wide = [0.0];
         kernel.forward_prepared(&input, &[], &[], None, &mut wide, 8, 1, 0, 1);
         assert!(wide[0] > 8.002, "F32 activation was rounded to F16");
+    }
+
+    #[test]
+    fn prepared_f16_can_keep_f32_activations_across_a_batch() {
+        use crate::core::thread_pool::ComputePool;
+        use crate::ops::kernel::{PreparedRows, Weight};
+        use crate::GGMLType;
+
+        let bytes = f16_bytes(&[f16::ONE; 64]);
+        let weight = Weight {
+            kernel: Box::new(F16Kernel::with_f32_input(&bytes)),
+            ggml_type: GGMLType::F16,
+            n_in: 32,
+            n_out: 2,
+        };
+        let mut input = [1.0003; 64];
+        input[32..].fill(-1.0003);
+        let mut prepared = PreparedRows::new(2, 32);
+        let mut output = [f32::NAN; 4];
+        prepared.prepare(&input, 2, 32, false, false).unwrap();
+        prepared
+            .matmul(&weight, &input, &mut output, &ComputePool::new(2))
+            .unwrap();
+        for (actual, expected) in output.iter().zip([32.0096, 32.0096, -32.0096, -32.0096]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
     }
 
     #[test]

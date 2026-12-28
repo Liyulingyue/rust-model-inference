@@ -34,7 +34,7 @@ pub struct TextConditioning {
 }
 
 #[derive(Clone, Copy)]
-struct TextDimensions {
+pub(in crate::models::diffusion) struct TextDimensions {
     context: usize,
     dim: usize,
     ffn: usize,
@@ -72,7 +72,7 @@ impl TensorSource for TextPrefixSource {
 }
 
 impl TextDimensions {
-    const RELEASED: Self = Self {
+    pub(in crate::models::diffusion) const RELEASED: Self = Self {
         context: TEXT_CONTEXT,
         dim: TEXT_DIM,
         ffn: TEXT_FFN,
@@ -99,16 +99,16 @@ impl TextDimensions {
     }
 }
 
-struct TextBlock {
+pub(in crate::models::diffusion) struct TextBlock<'a> {
     norm1: Vec<f32>,
-    query: Linear<'static>,
-    key: Linear<'static>,
-    value: Linear<'static>,
-    output: Linear<'static>,
+    query: Linear<'a>,
+    key: Linear<'a>,
+    value: Linear<'a>,
+    output: Linear<'a>,
     norm2: Vec<f32>,
-    gate: Linear<'static>,
-    up: Linear<'static>,
-    down: Linear<'static>,
+    gate: Linear<'a>,
+    up: Linear<'a>,
+    down: Linear<'a>,
     position: Vec<f32>,
 }
 
@@ -128,13 +128,14 @@ fn project(
     }
 }
 
-impl TextBlock {
-    fn load(
-        source: &'static dyn TensorSource,
+impl<'a> TextBlock<'a> {
+    pub(in crate::models::diffusion) fn load(
+        source: &'a dyn TensorSource,
+        prefix: &str,
         layer: usize,
         dimensions: TextDimensions,
     ) -> Result<Self, String> {
-        let name = |suffix: &str| format!("dreamx.text.blocks.{layer}.{suffix}");
+        let name = |suffix: &str| format!("{prefix}.blocks.{layer}.{suffix}");
         Ok(Self {
             norm1: load_float_values(source, &name("norm1.weight"), &[dimensions.dim as u64])?,
             query: Linear::from_source(
@@ -203,10 +204,34 @@ impl TextBlock {
         dimensions: TextDimensions,
         verified: bool,
     ) -> Result<(), String> {
+        self.forward_with(hidden, tokens, dimensions, |linear, rows| {
+            project(pool, linear, rows, tokens, verified)
+        })
+    }
+
+    pub(in crate::models::diffusion) fn projections(&self) -> [&Linear<'a>; 7] {
+        [
+            &self.query,
+            &self.key,
+            &self.value,
+            &self.output,
+            &self.gate,
+            &self.up,
+            &self.down,
+        ]
+    }
+
+    pub(in crate::models::diffusion) fn forward_with(
+        &self,
+        hidden: &mut [f32],
+        tokens: usize,
+        dimensions: TextDimensions,
+        mut project: impl FnMut(&Linear<'a>, &[f32]) -> Result<Vec<f32>, String>,
+    ) -> Result<(), String> {
         let normed = rms_norm_rows(hidden, tokens, &self.norm1, TEXT_EPSILON)?;
-        let query = project(pool, &self.query, &normed, tokens, verified)?;
-        let key = project(pool, &self.key, &normed, tokens, verified)?;
-        let value = project(pool, &self.value, &normed, tokens, verified)?;
+        let query = project(&self.query, &normed)?;
+        let key = project(&self.key, &normed)?;
+        let value = project(&self.value, &normed)?;
         let bias = relative_attention_bias(&self.position, tokens, dimensions)?;
         let attention = attention_online_with_bias(
             &query,
@@ -223,13 +248,13 @@ impl TextBlock {
                 scale: 1.0,
             },
         )?;
-        let projected = project(pool, &self.output, &attention, tokens, verified)?;
+        let projected = project(&self.output, &attention)?;
         for (hidden, residual) in hidden.iter_mut().zip(projected) {
             *hidden += residual;
         }
 
         let normed = rms_norm_rows(hidden, tokens, &self.norm2, TEXT_EPSILON)?;
-        let mut gate = project(pool, &self.gate, &normed, tokens, verified)?;
+        let mut gate = project(&self.gate, &normed)?;
         // UMT5's frozen config selects `gelu_new` (the tanh approximation).
         // Keep the strict parity path on the same scalar operation ordering as
         // the independent Oracle; the generic activation helper may dispatch to
@@ -239,11 +264,11 @@ impl TextBlock {
         } else {
             gelu_inplace(&mut gate);
         }
-        let up = project(pool, &self.up, &normed, tokens, verified)?;
+        let up = project(&self.up, &normed)?;
         for (gate, up) in gate.iter_mut().zip(up) {
             *gate *= up;
         }
-        let projected = project(pool, &self.down, &gate, tokens, verified)?;
+        let projected = project(&self.down, &gate)?;
         for (hidden, residual) in hidden.iter_mut().zip(projected) {
             *hidden += residual;
         }
@@ -271,7 +296,7 @@ pub struct DreamXTextEncoder {
     tokenizer: Tokenizer,
     dimensions: TextDimensions,
     embedding: Linear<'static>,
-    blocks: Vec<TextBlock>,
+    blocks: Vec<TextBlock<'static>>,
     norm: Vec<f32>,
     pool: Arc<ComputePool>,
     /// Cross-check every device projection against the CPU kernel. A device
@@ -399,7 +424,7 @@ impl DreamXTextEncoder {
         )?;
         let mut blocks = Vec::with_capacity(dimensions.layers);
         for layer in 0..dimensions.layers {
-            blocks.push(TextBlock::load(source, layer, dimensions)?);
+            blocks.push(TextBlock::load(source, "dreamx.text", layer, dimensions)?);
         }
         let norm = load_float_values(source, "dreamx.text.norm.weight", &[dimensions.dim as u64])?;
         Ok(Self {

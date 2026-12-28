@@ -430,10 +430,30 @@ fn device_chain_seed(
 /// variable to 0 to keep the two submissions apart.
 #[cfg(feature = "vulkan")]
 fn device_chain_merge(scratch: &Qwen35Scratchpad) -> bool {
-    if std::env::var("RMI_QWEN4_VULKAN_CHAIN_MERGE").as_deref() == Ok("0") {
+    // The chain reads the same switch: it has to know whether a recurrent
+    // layer is one submission or two before it records the next one.
+    if !crate::vulkan::qwen4_chain::chain_merge_enabled() {
         return false;
     }
     device_chain(scratch)
+}
+
+/// Keeps the pool's workers awake for as long as it lives.
+///
+/// The device chain leaves the host with nothing to do between the layers,
+/// so the pool's workers would park and the sparse attention would pay for
+/// waking them. The guard puts them back to parking when the run is over,
+/// whichever way it ends.
+#[cfg(feature = "vulkan")]
+struct KeepWarm<'a> {
+    pool: &'a ComputePool,
+}
+
+#[cfg(feature = "vulkan")]
+impl Drop for KeepWarm<'_> {
+    fn drop(&mut self) {
+        self.pool.set_keep_warm(false);
+    }
 }
 
 /// One recurrent layer of the device chain, in one submission.
@@ -472,6 +492,24 @@ fn device_chain_shared_expert(
     pool: &ComputePool,
 ) -> Result<(), String> {
     let n_embd = expert_input.len() / rows.max(1);
+    // The device's shared expert computed the term. With the scale on the
+    // device the routed output it wrote already carries the scaled shared
+    // term, and the host has nothing to add. With the scale on the host
+    // the term comes back, and the host scales it with the same sigmoid
+    // the CPU path uses, so the two paths agree bit for bit.
+    let device_term = if crate::vulkan::qwen4_chain::shared_expert_on_device() {
+        if device_chain_shared_scale_on_device(scratch) {
+            None
+        } else {
+            Some(device_chain_read_shared_term(scratch, rows)?)
+        }
+    } else {
+        None
+    };
+    if device_term.is_none() && crate::vulkan::qwen4_chain::shared_expert_on_device() {
+        // The device scaled the term itself.
+        return Ok(());
+    }
     for token in 0..rows {
         let row = &expert_input[token * n_embd..(token + 1) * n_embd];
         let target = &mut scratch.buf[token * n_embd..(token + 1) * n_embd];
@@ -481,19 +519,60 @@ fn device_chain_shared_expert(
             &mut scratch.prepared,
             pool,
         )?;
-        crate::models::qwen35::trunk::moe::add_shared_expert(
-            moe,
-            moe_cfg,
-            row,
-            target,
-            &mut scratch.prepared,
-            pool,
-            gate,
-            layer,
-            base + token,
-        )?;
+        match &device_term {
+            Some(term) => {
+                let term = &term[token * n_embd..(token + 1) * n_embd];
+                crate::models::qwen35::trunk::moe::add_shared_expert_term(
+                    moe,
+                    moe_cfg,
+                    target,
+                    term,
+                    gate,
+                    layer,
+                    base + token,
+                )?;
+            }
+            None => {
+                crate::models::qwen35::trunk::moe::add_shared_expert(
+                    moe,
+                    moe_cfg,
+                    row,
+                    target,
+                    &mut scratch.prepared,
+                    pool,
+                    gate,
+                    layer,
+                    base + token,
+                )?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether the device scales the shared expert's term itself.
+#[cfg(feature = "vulkan")]
+fn device_chain_shared_scale_on_device(scratch: &Qwen35Scratchpad) -> bool {
+    scratch
+        .qwen4
+        .as_ref()
+        .and_then(|q| q.vulkan_chain.as_ref())
+        .map(|chain| chain.shared_scale_on_device())
+        .unwrap_or(false)
+}
+
+/// Read the device's shared expert term back, for the host to scale.
+#[cfg(feature = "vulkan")]
+fn device_chain_read_shared_term(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+) -> Result<Vec<f32>, String> {
+    let chain = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_chain.as_mut())
+        .ok_or("the device chain disappeared")?;
+    chain.read_shared_term(rows)
 }
 
 /// The head of a layer on the device chain.
@@ -704,6 +783,17 @@ impl<'a> HybridTrunk<'a> {
         // The device chain owns the residual for the whole layer stack too.
         #[cfg(feature = "vulkan")]
         let device_chain = device_chain(scratch);
+        // The host has nothing to do between the layers on this path, and
+        // the sparse attention wants the pool's workers when it gets there.
+        // A parked worker costs tens of microseconds to wake, so the
+        // workers keep their cores instead.
+        #[cfg(feature = "vulkan")]
+        let _keep_warm = if device_chain {
+            pool.set_keep_warm(true);
+            Some(KeepWarm { pool })
+        } else {
+            None
+        };
         #[cfg(feature = "vulkan")]
         if device_chain {
             let embedding = scratch.x[..n_tokens * n_embd].to_vec();
@@ -742,7 +832,9 @@ impl<'a> HybridTrunk<'a> {
                 }
                 #[cfg(feature = "parity-trace")]
                 trace_residual("qwen4.hc_res_ple_in", il, n_tokens, hc, n_embd, scratch);
+                let t_ple = std::time::Instant::now();
                 self.forward_qwen4_ple(il, n_tokens, base, scratch, pool)?;
+                let ple_us = t_ple.elapsed().as_micros();
                 #[cfg(feature = "parity-trace")]
                 trace_residual("qwen4.hc_res_ple_out", il, n_tokens, hc, n_embd, scratch);
                 #[cfg(feature = "vulkan")]
@@ -754,6 +846,9 @@ impl<'a> HybridTrunk<'a> {
                 if device_layers {
                     let residual = scratch.qwen4.as_ref().unwrap().hc_res.clone();
                     device_write_res(scratch, n_tokens, &residual)?;
+                }
+                if std::env::var_os("RMI_QWEN4_STAGE_TRACE").is_some() {
+                    eprintln!("[qwen4 ple] layer {il}: {ple_us} us");
                 }
             }
             self.forward_qwen4_block(
@@ -773,6 +868,8 @@ impl<'a> HybridTrunk<'a> {
 
         // The final mixer runs on the host, so the residual comes back.
         #[cfg(feature = "vulkan")]
+        let t_read_res = std::time::Instant::now();
+        #[cfg(feature = "vulkan")]
         if device_chain {
             let residual = device_chain_read_res(scratch, n_tokens)?.unwrap();
             copy_residual(scratch, &residual);
@@ -782,8 +879,19 @@ impl<'a> HybridTrunk<'a> {
             let residual = device_read_res(scratch, n_tokens)?.unwrap();
             copy_residual(scratch, &residual);
         }
+        let read_res_us = {
+            #[cfg(feature = "vulkan")]
+            {
+                t_read_res.elapsed().as_micros()
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                0
+            }
+        };
 
         // Final hyper-connection mixer acts as the output norm.
+        let t_hc_mix = std::time::Instant::now();
         let (hidden, _) = {
             let head = self.qwen4.as_ref().ok_or("Qwen4 head mixer missing")?;
             hc_mix(
@@ -799,6 +907,7 @@ impl<'a> HybridTrunk<'a> {
                 pool,
             )?
         };
+        let hc_mix_us = t_hc_mix.elapsed().as_micros();
         scratch.normed_buf[..n_tokens * n_embd].copy_from_slice(&hidden);
 
         let last = &scratch.normed_buf[(n_tokens - 1) * n_embd..n_tokens * n_embd];
@@ -808,6 +917,7 @@ impl<'a> HybridTrunk<'a> {
         let mut result = vec![0.0f32; cfg.vocab_size];
         #[cfg(feature = "vulkan")]
         {
+            let t_vocab = std::time::Instant::now();
             let qs = scratch.qwen4.as_mut().unwrap();
             let stream_width = hc * n_embd;
             let raw_last = &qs.hc_res[(n_tokens - 1) * stream_width..n_tokens * stream_width];
@@ -820,6 +930,13 @@ impl<'a> HybridTrunk<'a> {
             ) {
                 #[cfg(feature = "parity-trace")]
                 trace_head_logits(end - 1, &result);
+                if std::env::var_os("RMI_QWEN4_STAGE_TRACE").is_some() {
+                    eprintln!(
+                        "[qwen4 tail] read_res {read_res_us} us, hc_mix {hc_mix_us} us, \
+                         vocab {} us",
+                        t_vocab.elapsed().as_micros()
+                    );
+                }
                 report_stage_timings(forward_started);
                 return Ok(result);
             }
@@ -1164,6 +1281,10 @@ impl<'a> HybridTrunk<'a> {
         } else {
             scratch.buf[..n_tokens * n_embd].to_vec()
         };
+        // The head is the device's work like the rest of the layer, so it
+        // belongs to the same stage: leaving it out made the "other"
+        // bucket look like waste when it was the dense layers' head.
+        let head_started = std::time::Instant::now();
         // A recurrent layer has no host work between its head and its tail,
         // so the whole layer fits in one submission.
         if recurrent && device_chain_merge(scratch) {
@@ -1180,23 +1301,25 @@ impl<'a> HybridTrunk<'a> {
             let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
                 .ok_or("the device chain disappeared")?;
 
-            if !crate::vulkan::qwen4_chain::shared_expert_on_device() {
-                device_chain_shared_expert(
-                    scratch,
-                    n_tokens,
-                    il,
-                    base,
-                    &expert_input,
-                    moe,
-                    moe_cfg,
-                    pool,
-                )?;
-            }
+            // The host always scales the shared expert: with the device's
+            // shared expert the term comes back from the device, and
+            // without it the host computes the term itself.
+            device_chain_shared_expert(
+                scratch,
+                n_tokens,
+                il,
+                base,
+                &expert_input,
+                moe,
+                moe_cfg,
+                pool,
+            )?;
             add_stage_time(|t| &mut t.moe_us, moe_started);
             return Ok(());
         }
         let mixed = device_chain_head(scratch, n_tokens, il, &block)?
             .ok_or("the device chain disappeared")?;
+        add_stage_time(|t| &mut t.moe_us, head_started);
         #[cfg(feature = "parity-trace")]
         if crate::parity_trace::enabled("qwen4.hc_mixed") {
             crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
@@ -1290,13 +1413,19 @@ impl<'a> HybridTrunk<'a> {
             .moe
             .as_ref()
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
-        let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
-            .ok_or("the device chain disappeared")?;
-        // The shared expert is the host's unless the device ran it: the
-        // device's routed output is the routed term, and the shared term is
-        // added to it here with the same code the host path uses, so both
-        // paths see the same number.
-        if !crate::vulkan::qwen4_chain::shared_expert_on_device() {
+        // With the scale on the device the host has nothing to read: the
+        // device copied the block itself and the shared term is already in
+        // it.
+        if !device_chain_shared_scale_on_device(scratch) {
+            let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
+                .ok_or("the device chain disappeared")?;
+            // The shared expert is the host's unless the device ran it: the
+            // device's routed output is the routed term, and the shared term
+            // is added to it here with the same code the host path uses, so
+            // both paths see the same number.
+            // The host always scales the shared expert: with the device's
+            // shared expert the term comes back from the device, and
+            // without it the host computes the term itself.
             device_chain_shared_expert(
                 scratch,
                 n_tokens,

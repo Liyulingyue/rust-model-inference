@@ -163,6 +163,8 @@ impl AsrRuntime {
         let prefill_batch_size =
             checked_prefill_batch_size(Some(prefill_batch_size)).map_err(internal)?;
         let audio = Qwen3AudioModel::from_source(audio_source, decoder.pool()).map_err(internal)?;
+        #[cfg(feature = "vulkan")]
+        audio.enable_device();
         if audio.config().projection != decoder.config().n_embd {
             return Err(internal(format!(
                 "Audio projection width {} does not match decoder embedding width {}",

@@ -16,6 +16,45 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/nanbeige-oracle.XXXXXX")
 git -C "$llama_dir" archive "$pin" | tar -x -C "$work"
 printf '%s\n' "$pin" > "$work/ORACLE_COMMIT"
 
+# Turn the SSE2 layer off in the *source*.
+#
+# `-U__SSE2__` on the command line does NOT take that layer off: ggml's own
+# headers include <emmintrin.h>, and the Intel intrinsics headers define
+# `__SSE2__` themselves, so the `#elif defined(__SSE2__)` branches in
+# vec.h / vec.cpp still compile in.  What they carry is the polynomial `exp`
+# behind `ggml_v_silu` (so the SwiGLU product is not libm's `expf`), plus the
+# vector-order reductions in `ggml_vec_cvar_f32` and `ggml_vec_soft_max_f32`.
+# An x86-64 oracle that keeps them is an SSE2 oracle, and it cannot be
+# compared bit-for-bit with this repository's scalar path: the first SwiGLU
+# tensor differs in 26.5% of its elements (measured 2026-12-18, 1-4 ULP,
+# 3.07e-7 relative) because the oracle's SiLU is the SSE2 polynomial and the
+# repository's scalar SiLU is libm `expf`.
+#
+# `GGML_RMI_NO_SSE2` is the source-level switch: it turns the SSE2 branches
+# off wherever they are guarded by `defined(__SSE2__)`, so the whole vector
+# path falls back to the scalar functions (libm `expf`, f64 reductions) --
+# which is exactly what this repository's `RMI_SCALAR=1` build does.
+# ARM is untouched: the NEON branch is guarded separately.
+python3 - "$work" <<'PY'
+import sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+for rel in ("ggml/src/ggml-cpu/vec.h", "ggml/src/ggml-cpu/vec.cpp"):
+    path = work / rel
+    text = path.read_text()
+    if "GGML_RMI_NO_SSE2" in text:
+        continue
+    if "defined(__SSE2__)" not in text:
+        raise SystemExit(f"{rel}: no __SSE2__ guard to switch off")
+    path.write_text(
+        text.replace(
+            "defined(__SSE2__)",
+            "(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))",
+        )
+    )
+PY
+
 # Reuse the shared trace writer; specialize only Nanbeige's checkpoint names.
 python3 - "$script_dir/../shared/llama-scalar-trace.patch" "$work" <<'PY'
 import sys
@@ -67,7 +106,11 @@ PY
 # denominator in f32 with a vector order while its scalar fallbacks reduce in
 # f64. Safe here because this script only builds `llama-eval-callback`; the
 # vendored miniaudio (mtmd tools) needs SSE2 to compile.
-cpu_flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off"
+#
+# The flag alone is NOT enough on x86-64: <emmintrin.h> defines `__SSE2__`
+# again, so the SSE2 branches survive it. The source-level switch above
+# (`GGML_RMI_NO_SSE2`) is what actually removes them.
+cpu_flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
 if [ "${RMI_ORACLE_SIMD:-0}" = 1 ]; then
     cpu_flags=""
 fi

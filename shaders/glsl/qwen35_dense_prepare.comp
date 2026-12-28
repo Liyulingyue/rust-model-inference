@@ -26,6 +26,7 @@ layout(push_constant) uniform PC {
     uint packed_dims;
     float eps;
     uint reference_mode;
+    uint half_kv;
 } pc;
 
 shared float inverse_rms;
@@ -109,8 +110,24 @@ void main() {
             uint delta_index = (pc.layer * gl_NumWorkGroups.z + row) * kv_count + within_kv;
             uint key = arena.data[output_base + index];
             uint value = arena.data[pc.v_word + row * kv_count + within_kv];
-            arena.data[pc.cache_k_word + cache_index] = key;
-            arena.data[pc.cache_v_word + cache_index] = value;
+            if (pc.half_kv != 0u) {
+                // A single lane owns both halves of a word, even if the
+                // rotated components were computed by different lanes.
+                if ((index & 1u) != 0u) continue;
+                uint k2 = packHalf2x16(uintBitsToFloat(uvec2(key, arena.data[output_base + index + 1u])));
+                uint v2 = packHalf2x16(uintBitsToFloat(uvec2(value, arena.data[pc.v_word + row * kv_count + within_kv + 1u])));
+                arena.data[pc.cache_k_word + cache_index / 2u] = k2;
+                arena.data[pc.cache_v_word + cache_index / 2u] = v2;
+                uvec2 kd = floatBitsToUint(unpackHalf2x16(k2));
+                uvec2 vd = floatBitsToUint(unpackHalf2x16(v2));
+                key = kd.x;
+                value = vd.x;
+                arena.data[pc.delta_k_word + delta_index + 1u] = kd.y;
+                arena.data[pc.delta_v_word + delta_index + 1u] = vd.y;
+            } else {
+                arena.data[pc.cache_k_word + cache_index] = key;
+                arena.data[pc.cache_v_word + cache_index] = value;
+            }
             arena.data[pc.delta_k_word + delta_index] = key;
             arena.data[pc.delta_v_word + delta_index] = value;
         }

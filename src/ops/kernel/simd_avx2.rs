@@ -8,9 +8,13 @@
 //! * F16 : `_mm256_cvtph_ps(...)` (F16C)
 //! * F32 : `_mm256_loadu_ps(...)` (no-op)
 //!
-//! TODO-005: the same macro will eventually subsume
-//! `bf16/avx2.rs`, `f16/avx2.rs`, and `f32/avx2.rs`.  Until then the three
-//! callers ship a thin macro instantiation per dtype.
+//! This macro already subsumes `bf16/avx2.rs`, `f16/avx2.rs`, and
+//! `f32/avx2.rs`: the three callers ship a thin instantiation per dtype, and
+//! the unpack is the only per-dtype difference.  There is deliberately no
+//! higher-level "one core for all three" layer on top -- a generic function
+//! plus an unpack trait compiles to the same machine code, so it would buy
+//! nothing measurable while risking the md5 baselines
+//! (`docs/develop/COMPLETED_NOTES.md` §4.41).
 
 #![cfg(target_arch = "x86_64")]
 

@@ -44,7 +44,7 @@ back into the next step, so the 1/127 weight grid compounds into a carrier phase
 drift: the complete waveform ends up 0.82 of full scale away from the official
 graph, and up to 23.23% of the pitch periods stop matching. The loader reads
 the format, the CLI prints `format=pivo-q8_0-v1` and warns, and the measurement
-is in [validation.md](validation.md#q80-export-the-audio-is-not-usable). The F32
+is in [validation.md](validation.md#q8_0-export-the-audio-is-not-usable). The F32
 export is the one to use.
 
 `Pi` and `Vo` are the two built-in voices. Speed must be finite and in `[0.5,2]`.
