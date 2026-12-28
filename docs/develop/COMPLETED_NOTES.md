@@ -5203,3 +5203,69 @@ VAE 解码 **156.73 s → 140.25 s → 129.66 s**。成片的 SHA-256 **一直�
 **记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 与
 `docs/usage/wan21.md` 记分段；报告 `tools/oracle/wan21/q4_k_tiled.json` 的
 `default_canvas` 段更新 `step_split`。
+
+### 4.78 默认档的墙钟从 305 s 到 299 s：解码器的卷积 kernel 换 tile、输出不过共享内存
+
+**背景**：§4.77 之后默认档（832×480 / 81 帧 / 1 步）的墙钟是 **305.06 s**，其中
+**VAE 解码 128.40 s**。解码器里最大的一块是**设备上的卷积**：21 帧口径下
+`[CONV-PROFILE]` 量到 **submit+wait 21.61 s**，占整个解码的 61%。
+
+**结论先说**：21 帧口径的解码 **34.91 s → 31.77 s**，设备上的卷积
+**21.61 s → 18.53 s**（**-14%**）；默认档的墙钟 **305.06 s → 298.99 s**、VAE 解码
+**128.40 s → 118.57 s**。三个成片的
+SHA-256 **全程不变** ⇒ **同一个文件**。
+
+**先量清楚这个 kernel 在解码器真正的形状上有多快。** 之前那个 bench 用的是自己编的
+形状（输出比输入大四倍，多出来的四分之三的 token 取到的是零），量出来的数
+（2.1-2.6 T MAC/s）**不代表解码器**。新增 `wan_vae_decoder_convolutions`，用解码器
+自己的形状（输入比输出深、画布每级翻倍）：
+
+| 解码器的卷积（形状 = 输入通道→输出通道，kernel，canvas） | 改前 | 改后 |
+| --- | ---: | ---: |
+| stage0 384→384 3×3×3（60×104，深 3） | 1.11 T MAC/s | **1.47 T MAC/s** |
+| stage1 384→384 3×3×3（120×208，深 4） | 1.49 | **1.76** |
+| stage2 192→192 3×3×3（240×416，深 6） | 1.61 | **1.82** |
+| stage3 96→96 3×3×3（480×832，深 6） | 1.65 | **1.88** |
+
+⇒ **天花板离得远**：设备实测 DRAM 约 200-250 GB/s、L2 只有约 26 MB，而这几个卷积
+的**有效带宽只有 2-9 GB/s** ⇒ 它们既不是带宽受限，也不是访存受限 ⇒ **是 kernel
+本身的问题**（每次乘加的指令太多、共享内存的占用太多）。
+
+**kernel 的结构**（`shaders/glsl/conv3d_tiled.comp`）：一个 workgroup 拿
+**CHANNELS = 64** 个输出通道与 **TOKENS** 个输出 token；每个 lane 拿 **TM = 4** 个
+通道与 **TN** 个 token；输入按 **CHUNK = 16** 个输入通道一块暂存到共享内存。
+
+**三处改动**：
+
+1. **tile 从 32 个 token 改成 64 个**（每个 lane 从 8 个 token 改成 16 个）⇒
+   **一个 workgroup 的权重读次数减半**（权重的 L2 流量 ∝ 1/TOKENS，而权重是这块
+   kernel 最大的一笔流量：它每个 workgroup 都要整份读一遍）⇒ 同时每个 lane 的
+   16 个 token 一次读 4 个向量，**每次乘加的共享内存流量不变**。
+2. **输出不过共享内存**：原来结果先写进共享内存、再由 lane 按顺序写出去（这样写出去
+   的访存是合并的）⇒ 现在 **lane 直接从自己的寄存器写自己的 token** ⇒ 共享内存从
+   64 token 的 tile 本来要用的 **16 640 B** 降到 **8 448 B** ⇒ 每个多处理器上多放
+   一倍的 workgroup（这才是那 14% 的来源：单独把 tile 改成 64 个 token、而输出仍走
+   共享内存时，**一点收益都没有**）。
+3. **四个 token 组交错取块**：一个 warp 里的四组读四块**互不撞 bank** 的共享内存
+   （16 个 token 一组的起点相隔 16 个字 ⇒ 模 32 之后只有两个不同的 bank 组）。
+
+**两个坑**（都真的把数改错了，值得写下来）：
+
+- **`floatBitsToFloat` 的向量版本返回的是向量**：`floatBitsToUint(vec4)` 返回
+  **uvec4**，把它写进一个 uint 元素**只写进去四个值里的第一个** ⇒ 输出里四分之三的
+  值是零 ⇒ 现在是**四个标量写**。
+- **主机与 shader 的 tile 必须一致**：主机按 `CONV3D_TOKENS` 算 z 维的 workgroup 数、
+  shader 按 `TOKENS` 算 token 的起点 ⇒ 两者不一致时设备**只算前一半**，后半是零，
+  看起来像「最后几个 tile 丢了」（这一条花的时间最多：现象是「token 96 之后全是零」，
+  而 96 恰好是 `spatial / 2`）。
+
+**验收**：三个成片的 SHA-256 全程不变（默认档 `35a27e528802f9a6`、21 帧
+`da3f9fe54d7100c1`、96×64 / 9 帧 / 4 步严格 Vulkan `cb8134e4f8ec7170`）；
+`cargo test --profile release-fast --features vulkan --lib` **2 661 过 / 6 失败**，
+失败集合与改动前**逐项一致**（z_image ×2、gemma4 asr、yue2 nar noise、attention_value、
+nemotron_h ssm_scan）；`video_gpu_conv3d_matches_cpu_padding_stride_and_partial_tiles`
+（设备卷积对拍 CPU，含 padding、stride、dilation 与不满的 tile）**过**。
+
+**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 记分支上改掉的
+第十五处；`tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段更新
+`step_split`。

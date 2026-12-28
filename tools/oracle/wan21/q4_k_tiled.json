@@ -836,9 +836,9 @@
       "sampled_frame_mean_abs_difference": [null, 11.004, 12.556, 14.241, 12.466, 12.773, 11.529, 9.958, 12.275]
     },
     "extrapolation": {
-      "default_50_steps_wall_s": 8063.90,
+      "default_50_steps_wall_s": 8054.10,
       "default_50_steps_wall_h": 2.24,
-      "how": "fifty DiT steps at the measured 158.75 s plus the measured 128.40 s VAE decode and the seventeen seconds of loading and encoding; the DiT number already covers both the conditional and the unconditional forward",
+      "how": "fifty DiT steps at the measured 158.75 s plus the measured 118.57 s VAE decode and the seventeen seconds of loading and encoding; the DiT number already covers both the conditional and the unconditional forward",
       "measured_default_50_steps_wall_s": 38141,
       "extrapolation_error": 0.0022,
       "caveat": "The DiT cost grows a little faster than the token count, so the extrapolation is an estimate; the run it predicted came out 0.22 percent off"
@@ -867,11 +867,11 @@
         "gelu_s": 0.00,
         "step_total_s": 158.75,
         "before_step_total_s": 728.02,
-        "wall_s": 305.06,
+        "wall_s": 298.99,
         "before_wall_s": 1218.13,
-        "vae_decode_s": 128.40,
+        "vae_decode_s": 118.57,
         "mp4_sha256_prefix": "35a27e528802f9a6",
-        "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward layer's intermediate stays on the device and its activation is the host's own GELU, the packed projections carry 4096 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and eight tokens, the decoder's tensors come from a pool of buffers and its normalization takes the exponential four values at a time, the device's output is scanned with the hardware comparison, and the copies between the arena and the host use the host's threads. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
+        "note": "The final state of the branch: the attention submits 4224 query tokens at a time and stages its keys the way it stages its values, the feed-forward layer's intermediate stays on the device and its activation is the host's own GELU, the packed projections carry 4096 rows, the projections write straight into the buffers the model keeps, the decoder's convolution gives every lane four channels and sixteen tokens and writes its results from its own registers, the decoder's tensors come from a pool of buffers and its normalization takes the exponential four values at a time, the device's output is scanned with the hardware comparison, and the copies between the arena and the host use the host's threads. Measured on the default canvas, one step, 81 frames, with RMI_WAN_STEP_TIME=1. The before numbers are the same run with the build the branch started from; the two files have the same SHA-256, so the video is the same file."
       },
       "stages": [
         {
@@ -1040,6 +1040,18 @@
           "wall_s": 305.06,
           "vae_decode_s": 128.40,
           "note": "The intermediate is the widest tensor of a step: 8960 values for every token, and the default canvas has 18720 tokens, so a layer asks for 671 megabytes and it crossed the host and the device three times. One command buffer now holds the layer: the projection up writes the intermediate into the arena, the activation rewrites it there and the projection down reads it from there, so only the result comes back to the host and the host's copy of the wide tensor is gone. The device's activation is the host's own GELU: the platform's tangent, transcribed, with GLSL's fma order, a double-precision division and the host's NaN and infinity. The host-side GELU is 22.30 s and the device does the same arithmetic about forty times faster."
+        },
+        {
+          "stage": "the decoder's convolution reads a wider tile and writes from its registers",
+          "self_attention_s": 97.10,
+          "cross_attention_s": 5.77,
+          "projections_s": 53.84,
+          "host_side_s": 2.10,
+          "gelu_s": 0.00,
+          "step_total_s": 158.81,
+          "wall_s": 298.99,
+          "vae_decode_s": 118.57,
+          "note": "The decoder's convolution is the largest part of the decode: at the twenty-one frame canvas the device spends 18.53 s in it. The tile is now sixty-four tokens instead of thirty-two, so a workgroup reads the weights half as often, and the results go from the lane's registers to the device instead of through the shared memory, which halves the shared memory a workgroup needs and doubles the workgroups a multiprocessor holds. The two changes only pay off together: a wider tile alone makes the shared memory larger and buys nothing. On the decoder's own shapes the kernel now does 1.47 to 1.88 tera multiply adds a second, against 1.11 to 1.65 before."
         }
       ],
       "medium_canvas": {
