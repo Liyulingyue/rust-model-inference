@@ -185,6 +185,22 @@ impl Qwen3Model {
         self.generate_with_asr_trace(input, options, false, 1.0)
     }
 
+    /// `generate`, with the repetition penalty the caller asked for.
+    ///
+    /// `generate` is the penalty-free entry (`1.0` = no penalty). The
+    /// front-ends that take a repetition penalty call this one instead, so
+    /// that a penalty the caller asked for is not silently dropped on the
+    /// way in -- the penalty is applied to the tokens generated so far,
+    /// exactly as `ops::sampling::apply_repetition_penalty` defines it.
+    pub fn generate_with_repetition_penalty(
+        &self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        repetition_penalty: f32,
+    ) -> Result<Qwen3Generation, String> {
+        self.generate_with_asr_trace(input, options, false, repetition_penalty)
+    }
+
     pub(crate) fn generate_asr(
         &self,
         input: Qwen3Input<'_>,
@@ -889,6 +905,7 @@ pub fn run_shared_inference(
     n_threads_arg: usize,
     thinking: bool,
     prefill_batch_size: usize,
+    repetition_penalty: f32,
 ) -> Result<(), String> {
     let started = Instant::now();
     let tokenizer = Arc::new(
@@ -928,7 +945,7 @@ pub fn run_shared_inference(
     print!("Output: ");
     io::stdout().flush().map_err(|error| error.to_string())?;
     let inference_started = Instant::now();
-    let generation = model.generate(
+    let generation = model.generate_with_repetition_penalty(
         Qwen3Input {
             token_ids: &input_tokens,
             positions: &positions,
@@ -940,6 +957,7 @@ pub fn run_shared_inference(
             temperature,
             prefill_batch_size,
         },
+        repetition_penalty,
     )?;
     print!("{}", generation.text);
     io::stdout().flush().map_err(|error| error.to_string())?;

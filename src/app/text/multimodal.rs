@@ -51,6 +51,7 @@ pub fn run_qwen3_family_multimodal(
     temperature: f32,
     n_threads_arg: usize,
     prefill_batch_size: usize,
+    repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
     thinking: Option<bool>,
 ) -> Result<String, String> {
@@ -398,7 +399,7 @@ pub fn run_qwen3_family_multimodal(
             width,
         )?;
         let positions = build_qwen3_media_positions(&jinja_ids, pad, &media_grid_shapes)?;
-        let generation = model.generate(
+        let generation = model.generate_with_repetition_penalty(
             Qwen3Input {
                 token_ids: &jinja_ids,
                 positions: &positions,
@@ -411,6 +412,7 @@ pub fn run_qwen3_family_multimodal(
                 temperature,
                 prefill_batch_size,
             },
+            repetition_penalty,
         )?;
         print!("{}", generation.text);
         io::stdout().flush().map_err(|error| error.to_string())?;
@@ -479,7 +481,7 @@ pub fn run_qwen3_family_multimodal(
         width,
     )?;
     let positions = build_qwen3_media_positions(&token_ids, pad, &media_grid_shapes)?;
-    let generation = model.generate(
+    let generation = model.generate_with_repetition_penalty(
         Qwen3Input {
             token_ids: &token_ids,
             positions: &positions,
@@ -492,6 +494,7 @@ pub fn run_qwen3_family_multimodal(
             temperature,
             prefill_batch_size,
         },
+        repetition_penalty,
     )?;
     print!("{}", generation.text);
     io::stdout().flush().map_err(|error| error.to_string())?;
@@ -1455,7 +1458,7 @@ pub(super) fn run_multimodal_with_video_ref(
     n_threads_arg: usize,
     prefill_batch_size: usize,
     max_context: usize,
-    _repetition_penalty: f32,
+    repetition_penalty: f32,
     thinking: Option<bool>,
     model_source: Option<Arc<dyn TensorSource>>,
     mtp_draft: usize,
@@ -1503,6 +1506,7 @@ pub(super) fn run_multimodal_with_video_ref(
             temperature,
             n_threads_arg,
             prefill_batch_size,
+            repetition_penalty,
             jinja,
             thinking,
         )

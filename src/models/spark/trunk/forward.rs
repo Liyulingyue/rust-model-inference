@@ -183,14 +183,28 @@ impl SparkSession {
     }
 
     /// Decode one token at position `pos`. Returns the next sampled token id.
+    ///
+    /// `counts` holds the tokens generated so far and is what the
+    /// repetition penalty is applied to. The caller owns it, because the
+    /// prefill steps sample tokens that are thrown away again and must
+    /// not be counted -- the same convention as the other decoders in the
+    /// repository (`ops::sampling::apply_repetition_penalty`).
     pub fn decode_step(
         &mut self,
         token_id: u32,
         pos: usize,
         temperature: f32,
+        repetition_penalty: f32,
+        counts: &std::collections::HashMap<u32, u32>,
     ) -> Result<u32, String> {
-        let logits = self.forward_step_logits(token_id, pos)?;
-        sample_token(&logits, temperature)
+        let mut logits = self.forward_step_logits(token_id, pos)?;
+        sample_token_with(
+            &mut logits,
+            temperature,
+            repetition_penalty,
+            counts,
+            rand::random::<f32>(),
+        )
     }
 
     /// Run the full forward pass for one token at `pos`, returning the
@@ -383,23 +397,38 @@ impl SparkSession {
     }
 }
 
-fn sample_token(logits: &[f32], temperature: f32) -> Result<u32, String> {
+/// Sample the next token, with the random draw supplied.
+///
+/// `draw` is the number in `[0, 1)` the sample is taken against: the
+/// caller passes `rand::random()`, and the tests pass a fixed one.
+///
+/// The order is the one the other decoders use: the repetition penalty
+/// first (it divides the logit of every token that has already been
+/// generated), then the temperature (`<= 0` is greedy, above that the
+/// logits are scaled and a draw is taken against the resulting
+/// distribution).
+fn sample_token_with(
+    logits: &mut [f32],
+    temperature: f32,
+    repetition_penalty: f32,
+    counts: &std::collections::HashMap<u32, u32>,
+    draw: f32,
+) -> Result<u32, String> {
     use crate::ops::argmax;
-    if temperature == 0.0 {
-        Ok(argmax(logits) as u32)
-    } else {
-        let mut probs = logits.to_vec();
-        softmax_approx_inplace(&mut probs);
-        let target = rand::random::<f32>();
-        let mut cum = 0.0f32;
-        for (i, &p) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= target {
-                return Ok(i as u32);
-            }
-        }
-        Ok((logits.len() - 1) as u32)
+    crate::ops::sampling::apply_repetition_penalty(logits, counts, repetition_penalty);
+    if temperature <= 0.0 {
+        return Ok(argmax(logits) as u32);
     }
+    let mut probs = logits.to_vec();
+    softmax_approx_inplace(&mut probs);
+    let mut cum = 0.0f32;
+    for (i, &p) in probs.iter().enumerate() {
+        cum += p;
+        if cum >= draw {
+            return Ok(i as u32);
+        }
+    }
+    Ok((logits.len() - 1) as u32)
 }
 
 pub fn run_inference(
@@ -412,6 +441,7 @@ pub fn run_inference(
     _bench: bool,
     _profile: bool,
     _kv_format: KvFormat,
+    repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -510,8 +540,12 @@ pub fn run_inference(
     // marked so a future `SparkSession` + `ChunkedPrefill`
     // impl is a drop-in replacement.
     let _prefill_chunks = crate::core::prefill::prefill_chunks(prompt_tokens.len(), 1);
+    // The repetition penalty counts the tokens generated so far. The
+    // prefill steps sample tokens that are thrown away again, so the count
+    // starts empty and grows with the generated tokens only.
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for (pos, &tok) in prompt_tokens.iter().enumerate() {
-        let next = session.decode_step(tok, pos, temperature)?;
+        let next = session.decode_step(tok, pos, temperature, repetition_penalty, &counts)?;
         last_token = next;
         let _ = tokenizer.decode(&[tok], true);
     }
@@ -525,6 +559,7 @@ pub fn run_inference(
         print!("{}", piece);
         io::stdout().flush().map_err(|error| error.to_string())?;
         generated.push(current);
+        *counts.entry(current).or_insert(0) += 1;
         // Stop on EOS token (matches `tokenizer.ggml.eos_token_id`) or
         // on the trailing `<｜end▁of▁sentence｜>` (the assistant turn
         // delimiter that the model emits at the end of its reply).
@@ -536,7 +571,7 @@ pub fn run_inference(
         if piece.contains("<｜end▁of▁sentence｜>") {
             break;
         }
-        current = session.decode_step(current, pos, temperature)?;
+        current = session.decode_step(current, pos, temperature, repetition_penalty, &counts)?;
     }
 
     let elapsed_ms = inference_started.elapsed().as_millis();
@@ -641,6 +676,7 @@ impl crate::core::prefill::ChunkedPrefill for SparkSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn chunked_prefill_input_len_matches_token_count() {
@@ -648,6 +684,45 @@ mod tests {
         assert_eq!(
             <SparkSession as crate::core::prefill::ChunkedPrefill>::input_len(&tokens),
             7
+        );
+    }
+
+    /// A temperature of zero (or below) is greedy: the highest logit wins,
+    /// whatever the draw would have been.
+    #[test]
+    fn a_greedy_temperature_ignores_the_draw() {
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_token_with(&mut logits, 0.0, 1.0, &HashMap::new(), 0.99).unwrap(),
+            1
+        );
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_token_with(&mut logits, -1.0, 1.0, &HashMap::new(), 0.99).unwrap(),
+            1
+        );
+    }
+
+    /// The repetition penalty reaches the Spark sampler: the token that was
+    /// generated wins without the penalty and loses with it.
+    ///
+    /// The penalty counts the tokens generated so far -- the prompt is not
+    /// counted, the same convention as the other decoders in the
+    /// repository.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        let mut counts = HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_token_with(&mut logits, 0.0, 1.0, &counts, 0.5).unwrap(),
+            1
+        );
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_token_with(&mut logits, 0.0, 4.0, &counts, 0.5).unwrap(),
+            2
         );
     }
 }
