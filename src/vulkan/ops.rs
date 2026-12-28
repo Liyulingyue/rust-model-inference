@@ -846,15 +846,31 @@ pub(super) fn require_qwen35_attention(
 }
 
 /// Per-pipeline dispatch counters, populated only while `RUST_GPU_DISPATCH_TRACE`
-/// is set. Indexed by the `OPERATOR_SHADERS` position, so a new pipeline needs
-/// no extra bookkeeping here.
+/// is set.
+///
+/// The pipeline index is the position in the pipeline array, which carries
+/// the `OPERATOR_SHADERS` table plus the shaders a model appends for itself
+/// (`add_shader`), so the table grows to the index that is used. The lock is
+/// only taken while the trace is on.
 #[cfg(feature = "vulkan")]
 static DISPATCH_TRACE_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "vulkan")]
-static DISPATCH_TRACE_COUNTS: [std::sync::atomic::AtomicU64; OPERATOR_SHADERS.len()] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; OPERATOR_SHADERS.len()];
+static DISPATCH_TRACE_COUNTS: std::sync::Mutex<Vec<std::sync::atomic::AtomicU64>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Count one dispatch for the pipeline at `pipeline`.
+#[cfg(feature = "vulkan")]
+fn count_dispatch(pipeline: usize) {
+    let mut counters = DISPATCH_TRACE_COUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if counters.len() <= pipeline {
+        counters.resize_with(pipeline + 1, || std::sync::atomic::AtomicU64::new(0));
+    }
+    counters[pipeline].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// How much host time the barriers cost, and how many there were.
 ///
@@ -1173,7 +1189,10 @@ pub fn dump_dispatch_trace() {
     if !DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    for (index, counter) in DISPATCH_TRACE_COUNTS.iter().enumerate() {
+    let counters = DISPATCH_TRACE_COUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (index, counter) in counters.iter().enumerate() {
         let count = counter.load(std::sync::atomic::Ordering::Relaxed);
         if count > 0 {
             eprintln!("[GPU-DISPATCH] shader[{index}] = {count}");
@@ -8194,7 +8213,7 @@ impl<'a> Qwen3Ops<'a> {
             }
         }
         if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            DISPATCH_TRACE_COUNTS[pipeline].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count_dispatch(pipeline);
         }
     }
 
