@@ -189,7 +189,7 @@ impl DenseCpu<'_, '_> {
         self.with_outputs(
             input,
             projections.map(|(_, out)| out),
-            |this, x, mut outputs| {
+            |this, x, outputs| {
                 let mut ids = Vec::with_capacity(N);
                 for (matrix, _) in projections {
                     ids.push(
@@ -200,7 +200,7 @@ impl DenseCpu<'_, '_> {
                 }
                 let ids = std::array::from_fn(|i| ids[i]);
                 executor
-                    .run_group(ids, x, this.rows, &mut outputs)
+                    .run_group(ids, x, this.rows, outputs)
                     .map_err(|e| e.to_string())?;
                 Ok(())
             },

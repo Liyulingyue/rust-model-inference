@@ -188,11 +188,11 @@ impl LinearSet {
                 let n_out = self.n_out[indices[slot]];
                 chunk.push(&mut output[start * n_out..(start + count) * n_out]);
             }
-            let mut chunk: [&mut [f32]; N] = chunk
+            let chunk: [&mut [f32]; N] = chunk
                 .try_into()
                 .map_err(|_| "Cohere ASR v2 projection group size mismatch".to_string())?;
             executor
-                .run_group(ids, input, count, &mut chunk)
+                .run_group(ids, input, count, chunk)
                 .map_err(|e| e.to_string())?;
             start += count;
         }

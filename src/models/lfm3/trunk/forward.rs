@@ -64,7 +64,7 @@ pub(crate) fn forward_layer<'model, 'weights>(
             ],
             normed,
             1,
-            &mut [q, k, v, gate],
+            [q, k, v, gate],
         )?;
         trace::layer_2d("q_proj", layer, pos, dim, cfg.n_head, q);
         trace::layer_2d("k_proj", layer, pos, dim, cfg.n_head_kv_per_layer[layer], k);
@@ -190,7 +190,7 @@ pub(crate) fn forward_layer<'model, 'weights>(
         [linear.id_for(&lw.w_gate)?, linear.id_for(&lw.w_up)?],
         normed,
         1,
-        &mut [gate, up],
+        [gate, up],
     )?;
     trace::layer_1d("ffn_gate", layer, pos, gate);
     trace::layer_1d("ffn_up", layer, pos, up);

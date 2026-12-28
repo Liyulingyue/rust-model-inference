@@ -83,7 +83,7 @@ impl HyMoe {
                 executor.id_for(&expert.up).map_err(|e| e.to_string())?,
             ];
             executor
-                .run_group(ids, input, 1, &mut [&mut gate, &mut up])
+                .run_group(ids, input, 1, [&mut gate, &mut up])
                 .map_err(|e| e.to_string())?;
             crate::ops::silu_mul_approx_inplace(&gate, &mut up);
             let mut value = vec![0.0; output.len()];

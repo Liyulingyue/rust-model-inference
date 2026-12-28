@@ -533,7 +533,7 @@ fn run_group<const N: usize>(
     }
     let ids = std::array::from_fn(|i| ids[i]);
     linear
-        .run_group(ids, input, rows, &mut projections.map(|(_, out)| out))
+        .run_group(ids, input, rows, projections.map(|(_, out)| out))
         .map_err(|e| e.to_string())?;
     Ok(())
 }

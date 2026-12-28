@@ -532,7 +532,7 @@ impl<'a> FlungModel<'a> {
             executor.id(second).map_err(|error| error.to_string())?,
         ];
         executor
-            .run_group(ids, input, rows, &mut [first_output, second_output])
+            .run_group(ids, input, rows, [first_output, second_output])
             .map(|_| ())
             .map_err(|error| error.to_string())
     }

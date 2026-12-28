@@ -386,7 +386,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         rows: usize,
         output: &mut [f32],
     ) -> Result<UsedBackend, ComputeError> {
-        self.run_group([id], input, rows, &mut [output])
+        self.run_group([id], input, rows, [output])
             .map(|backends| backends[0])
     }
 
@@ -526,11 +526,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         Ok(())
     }
 
-    /// Run a group of projections into buffers the caller owns.
-    ///
-    /// The outputs are written in full: every element of every buffer comes
-    /// back from the projection, so a caller may hand over room it has not
-    /// filled yet.
     /// Two projections with a bias and ReLU between them. The device can
     /// consume the intermediate directly when both projections qualify.
     pub(crate) fn run_relu_pair(
@@ -613,7 +608,36 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         Ok(())
     }
 
+    /// Run a group of projections into buffers the caller hands over.
+    ///
+    /// The buffers are written in full: every element of every buffer comes
+    /// back from the projection, so a caller may hand over room it has not
+    /// filled yet.
+    ///
+    /// A caller that is done with the buffers hands them over like this. A
+    /// caller that wants to keep them -- to add a bias to them afterwards,
+    /// or to write the next call into them -- uses `run_group_into`, which
+    /// borrows them instead of taking them.
     pub(crate) fn run_group<const N: usize>(
+        &mut self,
+        ids: [LinearId; N],
+        input: &[f32],
+        rows: usize,
+        mut outputs: [&mut [f32]; N],
+    ) -> Result<[UsedBackend; N], ComputeError> {
+        self.run_group_into(ids, input, rows, &mut outputs)
+    }
+
+    /// Run a group of projections into buffers the caller keeps.
+    ///
+    /// The buffers are written in full: every element of every buffer comes
+    /// back from the projection, so a caller may hand over room it has not
+    /// filled yet.
+    ///
+    /// The buffers are borrowed rather than taken, so the caller still owns
+    /// them afterwards and can use them again -- to add a bias, or to let
+    /// the next call write into the same memory.
+    pub(crate) fn run_group_into<const N: usize>(
         &mut self,
         ids: [LinearId; N],
         input: &[f32],
@@ -1236,7 +1260,7 @@ mod tests {
         let input = [1.0f32, 2.0];
         let mut good = vec![0.0f32; 2];
         executor
-            .run_group([executor.id(0).unwrap()], &input, 1, &mut [&mut good])
+            .run_group([executor.id(0).unwrap()], &input, 1, [&mut good])
             .unwrap();
         assert_eq!(good, vec![1.0, 2.0]);
 
@@ -1286,7 +1310,7 @@ mod tests {
             let mut out_b = vec![f32::NAN; rows * 2];
             assert_eq!(
                 executor
-                    .run_group(ids, &input[..rows * 2], rows, &mut [&mut out_a, &mut out_b])
+                    .run_group(ids, &input[..rows * 2], rows, [&mut out_a, &mut out_b])
                     .unwrap(),
                 [UsedBackend::Cpu; 2],
             );
@@ -1356,7 +1380,7 @@ mod tests {
                         ids,
                         &vec![1.0; actual_rows * 4],
                         actual_rows,
-                        &mut [&mut out_big, &mut out_small],
+                        [&mut out_big, &mut out_small],
                     )
                     .unwrap(),
                 [expected; 2]
@@ -1398,7 +1422,7 @@ mod tests {
                     std::array::from_fn(|i| ids[i % 2]),
                     input,
                     rows,
-                    &mut outputs.each_mut().map(|output| output.as_mut_slice()),
+                    outputs.each_mut().map(|output| output.as_mut_slice()),
                 )
                 .unwrap();
             assert_eq!(backends, [UsedBackend::Vulkan; N]);
@@ -1510,7 +1534,7 @@ mod tests {
                                 ids,
                                 &vec![1.0; count * 4],
                                 count,
-                                &mut outputs.each_mut().map(|output| output.as_mut_slice()),
+                                outputs.each_mut().map(|output| output.as_mut_slice()),
                             )
                             .unwrap(),
                         [expected; 3]
@@ -1591,7 +1615,7 @@ mod tests {
                     ids,
                     &input,
                     rows,
-                    &mut outputs.each_mut().map(|output| output.as_mut_slice()),
+                    outputs.each_mut().map(|output| output.as_mut_slice()),
                 )
                 .unwrap(),
             [UsedBackend::Vulkan; 3]
@@ -1741,13 +1765,8 @@ mod tests {
             let input: Vec<_> = (0..rows * k).map(|i| (i as f32 * 0.137).sin()).collect();
             let mut group = widths.map(|n| vec![f32::NAN; n * rows]);
             assert_eq!(
-                gpu.run_group(
-                    ids,
-                    &input,
-                    rows,
-                    &mut group.each_mut().map(Vec::as_mut_slice)
-                )
-                .unwrap(),
+                gpu.run_group(ids, &input, rows, group.each_mut().map(Vec::as_mut_slice))
+                    .unwrap(),
                 [UsedBackend::Vulkan; 3]
             );
             for (i, n) in widths.into_iter().enumerate() {
@@ -1815,12 +1834,7 @@ mod tests {
                 .collect();
             let mut grouped = columns.map(|cols| vec![f32::NAN; rows * cols]);
             let used = gpu
-                .run_group(
-                    ids,
-                    &input,
-                    rows,
-                    &mut grouped.each_mut().map(Vec::as_mut_slice),
-                )
+                .run_group(ids, &input, rows, grouped.each_mut().map(Vec::as_mut_slice))
                 .unwrap();
             assert_eq!(used, [UsedBackend::Vulkan; 2]);
             for (i, group) in grouped.iter().enumerate() {
@@ -1991,7 +2005,7 @@ mod tests {
         }
         let mut short = [456.0];
         assert!(executor
-            .run_group([id, id], &[1.0; 3], 1, &mut [&mut output, &mut short])
+            .run_group([id, id], &[1.0; 3], 1, [&mut output, &mut short])
             .is_err());
         assert_eq!(output, [123.0; 2]);
         assert_eq!(short, [456.0]);
@@ -2043,7 +2057,7 @@ mod tests {
         let id = executor.id(0).unwrap();
         let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
         executor
-            .run_group([id, id], &[1.0; 96], 3, &mut [&mut a, &mut b])
+            .run_group([id, id], &[1.0; 96], 3, [&mut a, &mut b])
             .unwrap();
         assert_eq!(a, [127.0; 3]);
         assert_eq!(a, b);

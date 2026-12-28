@@ -648,7 +648,7 @@ impl<'m, 'a> Projections<'m, 'a> {
                     device_ids,
                     input,
                     rows,
-                    &mut output.each_mut().map(|row| &mut **row),
+                    output.each_mut().map(|row| &mut **row),
                 )
                 .map(|backends| backends.contains(&UsedBackend::Vulkan))
                 .map_err(|error| error.to_string())
@@ -678,7 +678,7 @@ impl<'m, 'a> Projections<'m, 'a> {
                 cpu_ids,
                 &sample_input,
                 sample_count,
-                &mut expected.each_mut().map(Vec::as_mut_slice),
+                expected.each_mut().map(Vec::as_mut_slice),
             )
             .map_err(|error| error.to_string())?;
         for attempt in 0..=DEVICE_RETRIES {
@@ -712,7 +712,7 @@ impl<'m, 'a> Projections<'m, 'a> {
                 cpu_ids,
                 input,
                 rows,
-                &mut output.each_mut().map(|row| &mut **row),
+                output.each_mut().map(|row| &mut **row),
             )
             .map(|_| ())
             .map_err(|error| error.to_string())

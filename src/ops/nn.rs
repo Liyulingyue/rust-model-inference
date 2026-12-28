@@ -202,7 +202,7 @@ impl<'a> Linear<'a> {
                 ids.try_into().unwrap(),
                 input,
                 rows,
-                &mut outputs.each_mut().map(|output| output.as_mut_slice()),
+                outputs.each_mut().map(|output| output.as_mut_slice()),
             )
             .map_err(|e| e.to_string())?;
         let started = std::time::Instant::now();
@@ -243,7 +243,7 @@ impl<'a> Linear<'a> {
         }
         let group_started = std::time::Instant::now();
         executor
-            .run_group(ids.try_into().unwrap(), input, rows, &mut outputs)
+            .run_group_into(ids.try_into().unwrap(), input, rows, &mut outputs)
             .map_err(|e| e.to_string())?;
         crate::compute::profile::add_check(
             crate::compute::profile::CHECK_GROUP,

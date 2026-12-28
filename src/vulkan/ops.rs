@@ -23968,7 +23968,7 @@ mod tests {
                         cpu_ids,
                         input,
                         rows,
-                        &mut expected.each_mut().map(Vec::as_mut_slice)
+                        expected.each_mut().map(Vec::as_mut_slice)
                     )
                     .unwrap(),
                     [UsedBackend::Cpu; N]
@@ -23979,7 +23979,7 @@ mod tests {
                         gpu_ids,
                         input,
                         rows,
-                        &mut actual.each_mut().map(Vec::as_mut_slice)
+                        actual.each_mut().map(Vec::as_mut_slice)
                     )
                     .unwrap(),
                     [UsedBackend::Vulkan; N]

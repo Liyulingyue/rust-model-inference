@@ -1071,7 +1071,7 @@ fn project_qkv_rows(
                         executor.id_for(weights.v.weight()).expect("v binding"),
                     ];
                     let mut outputs: [&mut [f32]; 3] = [&mut *q, &mut *k, &mut *v];
-                    if executor.run_group(ids, input, rows, &mut outputs).is_ok() {
+                    if executor.run_group(ids, input, rows, outputs).is_ok() {
                         for (weight, output) in [
                             (&weights.q, &mut *q),
                             (&weights.k, &mut *k),
