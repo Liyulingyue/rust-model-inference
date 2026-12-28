@@ -6913,8 +6913,12 @@ block）：
    看能不能像 PyTorch 那样把权重常驻设备、少上传少回读。
    ✅ **投影的输出过三遍内存已经改掉**（本分支）：executor 直接写进调用方的缓冲区，
    模型那侧一直用同一批缓冲区 ⇒ 默认档一步省掉 310 GB 的拷贝，投影 **175.23 → 118.81 s**。
-   共享层多了一个入口（`Linear::forward_group_into`），`LinearExecutor::run_group` 改成
-   按引用收缓冲区 ⇒ **调用它的模型有十来个，要一起看**（行为不变，但签名变了）。
+   ⚠️ **共享层多了一个入口**（`Linear::forward_group_into`），`LinearExecutor::run_group` 改成
+   按引用收缓冲区（`mut outputs: [&mut [f32]; N]` → `outputs: &mut [&mut [f32]; N]`）
+   ⇒ **调用它的模型有 15 个文件要一起看**（aion、audio8、cohere_asr_v2、ming_image、wan21 ×2、
+   flung、gemma4、hy_simulmt ×2、lfm3、minicpm5_moe、motubrain2、qwen3、yue2）：
+   **行为不变，但签名变了** —— 调用方要先把缓冲区收成 `let mut`，再按引用传
+   （`run_group(ids, input, count, &mut chunk)`）。逐位不变（三个成片哈希都不变）。
 4. **VAE 卷积**：cuDNN 级的卷积 ⇒ 可试把 VAE 的 1×1 与 3×3 卷积改写成 GEMM 形式走我们的分块 kernel。
    ✅ **卷积 kernel 本分支已经重写两次**（`shaders/glsl/conv3d_tiled.comp`）：第一次是
    每个 lane 拿 4 个通道与 8 个 token、tile 的 token 挨在一起、输入按顺序读、除法每个
