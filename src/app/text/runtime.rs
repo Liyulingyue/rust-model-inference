@@ -2428,6 +2428,19 @@ mod tests {
         );
     }
 
+    struct Source(std::collections::HashMap<String, crate::core::tensor::MetaValue>);
+    impl super::TensorSource for Source {
+        fn metadata(&self, key: &str) -> Option<&crate::core::tensor::MetaValue> {
+            self.0.get(key)
+        }
+        fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
+            None
+        }
+        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+            panic!("preflight must not run inference")
+        }
+    }
+
     fn tiny_hybrid_runtime(arch: &str, max_context: usize) -> super::HybridTextRuntime {
         use super::*;
         let mut model = crate::models::qwen35::trunk::tests::tiny_dense_session_model();
@@ -2447,34 +2460,6 @@ mod tests {
             dspark: None,
             ngram_draft: 0,
             ngram_lookup: crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
-        }
-    }
-
-    #[test]
-    fn hybrid_without_video_keeps_its_scoring_and_video_errors() {
-        use super::*;
-        let mut runtime = tiny_hybrid_runtime("qwen35", 64);
-        let request = GenerationRequest::new(vec![0], 1);
-        assert_eq!(
-            runtime.logits(&request).unwrap_err(),
-            "this text runtime does not support candidate scoring"
-        );
-        assert_eq!(
-            runtime.validate_video_request(&request).unwrap_err(),
-            "this text runtime does not support video input"
-        );
-    }
-
-    struct Source(std::collections::HashMap<String, crate::core::tensor::MetaValue>);
-    impl super::TensorSource for Source {
-        fn metadata(&self, key: &str) -> Option<&crate::core::tensor::MetaValue> {
-            self.0.get(key)
-        }
-        fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
-            None
-        }
-        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
-            panic!("preflight must not run inference")
         }
     }
 
@@ -2605,6 +2590,21 @@ mod tests {
             )
             .unwrap_err()
             .contains("exceeds context limit 64"));
+    }
+
+    #[test]
+    fn hybrid_without_video_keeps_its_scoring_and_video_errors() {
+        use super::*;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 64);
+        let request = GenerationRequest::new(vec![0], 1);
+        assert_eq!(
+            runtime.logits(&request).unwrap_err(),
+            "this text runtime does not support candidate scoring"
+        );
+        assert_eq!(
+            runtime.validate_video_request(&request).unwrap_err(),
+            "this text runtime does not support video input"
+        );
     }
 
     #[test]
