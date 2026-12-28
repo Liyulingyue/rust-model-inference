@@ -120,6 +120,10 @@ enum Backend {
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
     FunAsr(FunAsrBackend),
+    /// The dots.scribe-mini checkpoints: a `qwen3vl` decoder plus a `clip`
+    /// mmproj, with the TM2S protocol on top.  The answer is a JSON
+    /// object, not a plain transcript.
+    DotsScribe(DotsScribeBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
     /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
@@ -139,6 +143,7 @@ enum Backend {
     /// text frontend, the acoustic decoder and the bundled vocoder.
     Pivo(speech::PivoBackend),
     UnderdogWoof(speech::UnderdogWoofBackend),
+    VoxCpm2(speech::VoxCpm2Backend),
     /// The AuK flow-matching audio DiT: a DiT GGUF, a BigVGANFlow VAE GGUF
     /// and an optional Qwen2.5-Omni text encoder. It serves the audio
     /// speech routes.
@@ -175,12 +180,17 @@ impl Backend {
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
             Self::FunAsr(_) => "funasr",
+            Self::DotsScribe(_) => "dots-scribe",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
             Self::VibeVoice(_) => "vibevoice",
             Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
-            Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
+            Self::Tts(_)
+            | Self::TagSpeech(_)
+            | Self::Pivo(_)
+            | Self::UnderdogWoof(_)
+            | Self::VoxCpm2(_) => "tts",
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
@@ -416,6 +426,15 @@ struct FunAsrBackend {
     max_tokens: usize,
     prefill_batch_size: usize,
     repetition_penalty: f32,
+}
+
+/// The dots.scribe-mini backend: the speaker-attributed transcription
+/// runtime, plus the options the requests use.
+struct DotsScribeBackend {
+    runtime: Arc<crate::models::dots_scribe::runtime::ScribeRuntime>,
+    max_new_tokens: usize,
+    text_guard: bool,
+    json_grammar: bool,
 }
 
 /// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
@@ -1307,6 +1326,40 @@ async fn do_transcribe(
                     .into_response(),
             }
         }
+        Backend::DotsScribe(backend) => {
+            let runtime = backend.runtime.clone();
+            let options = crate::models::dots_scribe::runtime::ScribeOptions {
+                max_new_tokens: backend.max_new_tokens,
+                text_guard: backend.text_guard,
+                json_grammar: backend.json_grammar,
+            };
+            let wav = wav;
+            let result = compute_task(state.compute, move || {
+                runtime.transcribe_wav(&wav, &options)
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => (
+                    StatusCode::OK,
+                    Json(TranscriptionResponse {
+                        text: value.to_json(),
+                    }),
+                )
+                    .into_response(),
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("dots.scribe worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         Backend::HySimulMt(backend) => {
             let runtime = backend.runtime.clone();
             let language = language.unwrap_or_else(|| backend.language.clone());
@@ -1934,6 +1987,9 @@ fn build_backend(
         if is_cohere_asr_v2_gguf(&options.model) {
             return Ok(Arc::new(Backend::CohereAsr(build_cohere_asr(options)?)));
         }
+        if is_dots_scribe_gguf(&options.model) {
+            return Ok(Arc::new(Backend::DotsScribe(build_dots_scribe(options)?)));
+        }
         if is_hy_simulmt_gguf(&options.model) {
             return Ok(Arc::new(Backend::HySimulMt(build_hy_simulmt(options)?)));
         }
@@ -2211,6 +2267,51 @@ fn is_audio8_gguf(path: &std::path::Path) -> bool {
 /// Returns `true` when the GGUF at `name` is a Cohere Transcribe 2
 /// checkpoint. The probe is also used before the `--audio` branch to
 /// reject `--transcript-mode` on other architectures.
+/// True when the file holds a dots.scribe-mini checkpoint.
+///
+/// The 0.6B member of the family shares the `qwen3vl` architecture and the
+/// `qwen3a` projector, so the shapes alone cannot tell the two apart: the
+/// converter's own `dots_scribe.protocol` marker decides.
+fn is_dots_scribe_gguf(path: &std::path::Path) -> bool {
+    crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+        .ok()
+        .is_some_and(|source| crate::app::asr::dots_scribe::is_dots_scribe(source.as_ref()))
+}
+
+fn build_dots_scribe(options: &CliOptions) -> Result<DotsScribeBackend, String> {
+    use crate::models::dots_scribe::runtime::{ScribeOptions, ScribeRuntime};
+    let prefill_batch_size = options.effective_prefill_batch_size()?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
+        llm_source.metadata(k).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(options.threads));
+    let decoder = Arc::new(Qwen3Model::from_source(
+        llm_source.clone(),
+        tokenizer,
+        pool,
+    )?);
+    if decoder.config().architecture != "qwen3vl" {
+        return Err("--audio requires a qwen3vl decoder".into());
+    }
+    let audio_source = match options.mmproj.as_deref() {
+        Some(path) => Arc::from(open_or_exit(path, ComponentRole::Mmproj)),
+        None => {
+            open_bundled_audio_source(&options.model)?.ok_or("raw GGUF ASR requires --mmproj")?
+        }
+    };
+    let runtime = ScribeRuntime::new(decoder, audio_source, prefill_batch_size)?;
+    Ok(DotsScribeBackend {
+        runtime: Arc::new(runtime),
+        max_new_tokens: options
+            .max_tokens
+            .unwrap_or(crate::models::dots_scribe::runtime::DEFAULT_MAX_NEW_TOKENS),
+        text_guard: !options.no_text_guard,
+        json_grammar: !options.no_json_grammar,
+    })
+}
+
 fn is_cohere_asr_v2_gguf(path: &std::path::Path) -> bool {
     crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
         .ok()
@@ -3074,6 +3175,7 @@ pub fn run_server() {
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("VoxCPM2: --model VoxCPM2-BF16.gguf --tts [--steps N] [--cfg-scale F] [--max-tokens N] [--seed U32] [--instruction STYLE] serves POST /v1/audio/speech with input, optional reference_audio_base64 and paired prompt_audio_base64/prompt_text, WAV or streaming PCM at 48 kHz");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
@@ -3158,17 +3260,21 @@ pub fn run_server() {
         || source
             .as_deref()
             .is_some_and(crate::models::paddleocr_vl::matches_source);
+    let voxcpm2 = source
+        .as_deref()
+        .is_some_and(crate::models::voxcpm2::matches_source);
     // Keep the source for architecture-specific flag validation even when
-    // --image-upscale was supplied for a text or element-recognition model.
+    // --image-upscale was supplied for a text, speech or element-recognition model.
     let source = source.filter(|source| {
         element_invocation
+            || voxcpm2
             || !options.image_upscale
             || crate::app::text::is_template_text_arch(&crate::app::arch_of(source.as_ref()))
     });
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts && !element_invocation {
+    if options.tts && !element_invocation && !voxcpm2 {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -3226,6 +3332,8 @@ pub fn run_server() {
             crate::app::video_generation::options(kind, &options, true).map(|_| ())
         } else if element_invocation {
             crate::app::element_recognition::validate_options(&options)
+        } else if voxcpm2 {
+            crate::app::tts::validate_voxcpm2_options(&options).map(|_| ())
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if image_arch.as_deref() == Some("pjit") {
@@ -3276,6 +3384,10 @@ pub fn run_server() {
     } else if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if voxcpm2 {
+        let source = source.expect("VoxCPM2 source was just checked");
+        speech::build_voxcpm2(&options, Arc::from(source))
+            .map(|backend| Arc::new(Backend::VoxCpm2(backend)))
     } else if let Some(kind) = video_invocation {
         video_generation::build(
             kind,
@@ -3432,6 +3544,7 @@ pub fn run_server() {
         | Backend::FunAsr(_)
         | Backend::Audio8(_)
         | Backend::CohereAsr(_)
+        | Backend::DotsScribe(_)
         | Backend::HySimulMt(_)
         | Backend::VibeVoice(_) => router
             .route(
@@ -3456,6 +3569,10 @@ pub fn run_server() {
         Backend::UnderdogWoof(_) => {
             router.route("/v1/audio/speech", post(speech::synthesize_underdog_woof))
         }
+        Backend::VoxCpm2(_) => router.route(
+            "/v1/audio/speech",
+            post(speech::synthesize_voxcpm2).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        ),
         Backend::Auk(_) => router
             .route("/v1/audio/speech", post(auk::speech))
             .route("/v1/audio/generations", post(auk::generations)),

@@ -934,6 +934,26 @@ const KNOWN_QWEN3VL_2B_DIMENSIONS: Qwen3AllowedDimensions = Qwen3AllowedDimensio
     freq_base_bits: 5_000_000_f32.to_bits(),
 };
 
+/// `qwen3vl`-arch GGUF for the Qwen3-ASR-1.7B text tower -- the backbone of
+/// `dots-studio/dots.scribe-mini` (`n_embd=2048, n_layer=28, n_head=16,
+/// n_head_kv=8, head_dim=128, n_ff=6144`). It differs from the 2 B entry
+/// above in two places: the context is 81 920 tokens (the upstream's
+/// `max_position_embeddings`, which the checkpoint's own card quotes) and
+/// the RoPE base is 1e6, not 5e6 -- so it needs its own entry rather than
+/// a widening of the 2 B one.
+const KNOWN_QWEN3VL_1_7B_DIMENSIONS: Qwen3AllowedDimensions = Qwen3AllowedDimensions {
+    n_embd: 2048,
+    n_layer: 28,
+    n_head: 16,
+    n_head_kv: 8,
+    n_embd_head_k: 128,
+    n_embd_head_v: 128,
+    n_ff: 6144,
+    n_ctx: 81_920,
+    norm_eps_bits: 1e-6_f32.to_bits(),
+    freq_base_bits: 1_000_000_f32.to_bits(),
+};
+
 /// `qwen3vl`-arch GGUF for `Qwen3-VL-4B-Instruct` (Qwen/Qwen3-VL-4B-Instruct-GGUF
 /// Q4_K_M, SHA-256 not yet pinned). LLM backbone is the Qwen3-4B dense trunk
 /// (`n_embd=2560, n_layer=36, n_head=32, n_head_kv=8, head_dim=128, n_ff=9728`),
@@ -1205,6 +1225,8 @@ pub(crate) fn check_qwen3_allowed_dimensions(
         || (allowed == KNOWN_QWEN3VL_2B_DIMENSIONS && matches(KNOWN_QWEN3VL_4B_DIMENSIONS))
         || (allowed == KNOWN_QWEN3VL_DIMENSIONS && matches(KNOWN_QWEN3VL_8B_DIMENSIONS))
         || (allowed == KNOWN_QWEN3VL_DIMENSIONS && matches(KNOWN_QWEN3VL_32B_DIMENSIONS))
+        || (allowed == KNOWN_QWEN3VL_DIMENSIONS && matches(KNOWN_QWEN3VL_1_7B_DIMENSIONS))
+        || (allowed == KNOWN_QWEN3VL_2B_DIMENSIONS && matches(KNOWN_QWEN3VL_1_7B_DIMENSIONS))
     {
         Ok(())
     } else {

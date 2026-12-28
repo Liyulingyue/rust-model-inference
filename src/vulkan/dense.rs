@@ -1,8 +1,8 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
 use super::ops::{
     fill_rope_coefficients, ArenaLayout, ArenaRegion, AttentionMode, ExpertSelection, ExternalKv,
-    GpuMatmulMode, GpuMatmulSpec, GpuPrecision, GpuWeightFormat, OperatorBindings, Qwen3Ops,
-    RopeLayout, TokenCommands,
+    ExternalKvCache, GpuMatmulMode, GpuMatmulSpec, GpuPrecision, GpuWeightFormat, KvPlacement,
+    OperatorBindings, Qwen3Ops, RopeLayout, TokenCommands,
 };
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::compute::dense::{run_dense_layer, DenseMatrix, DenseNorm, DenseOp, DenseTensor};
@@ -137,6 +137,7 @@ fn record_dense_layer(
     deepstack_enabled: bool,
     online_f32_attention: bool,
     external_kv: Option<&ExternalKv>,
+    external_cache: Option<&ExternalKvCache>,
 ) -> Result<(), VulkanError> {
     let q_count = config
         .n_head
@@ -263,6 +264,24 @@ fn record_dense_layer(
                     )?;
                 }
                 DenseOp::AppendKv => {
+                    if let Some(cache) = external_cache {
+                        // The cache lives in the layer's own buffer, and the
+                        // rows just written still go to the arena's delta:
+                        // the host reads them back to keep its shadow cache
+                        // in step with the device's.
+                        return cache.record_append(
+                            ops,
+                            commands,
+                            layer_index,
+                            base_position,
+                            rows,
+                            layout.k,
+                            layout.v,
+                            layout.kv_delta_k,
+                            layout.kv_delta_v,
+                            kv_count,
+                        );
+                    }
                     if let Some(cache) = external_kv {
                         cache.record_append(
                             ops,
@@ -282,6 +301,13 @@ fn record_dense_layer(
                             Qwen3Ops::record_kv_write_rows
                         }
                     };
+                    // The F16 KV path stores the cache packed two values per
+                    // word, so the arena holds half as many bytes for it
+                    // (TODO-145).  The values are the same ones the F32
+                    // path would hold, rounded to F16 -- and the attention
+                    // rounds its F32 reads to F16 as well, so the two paths
+                    // compute the same numbers.
+                    let kv_is_f16 = matches!(config.attention_mode, AttentionMode::PreparedF16);
                     write(
                         ops,
                         commands,
@@ -298,7 +324,7 @@ fn record_dense_layer(
                         kv_count,
                         rows,
                         kv_count,
-                        false,
+                        kv_is_f16,
                     )?;
                 }
                 DenseOp::Attention if online_f32_attention => {
@@ -341,6 +367,30 @@ fn record_dense_layer(
                     )?;
                 }
                 DenseOp::Attention => {
+                    if let Some(cache) = external_cache {
+                        // The cache is in the layer's own buffer, so the
+                        // scores, the softmax and the values read it from
+                        // there. The reductions are the ones the arena path
+                        // uses, so the two agree bit for bit.
+                        return cache.record_attention(
+                            ops,
+                            commands,
+                            layer_index,
+                            layout.q,
+                            layout.scores,
+                            layout.attn,
+                            base_position,
+                            config.n_head,
+                            config.n_head_kv,
+                            config.n_embd_head_k,
+                            rows,
+                            config.attention_mode,
+                        );
+                    }
+                    // The F16 KV path stores the cache packed two values per
+                    // word, so the arena holds half as many bytes for it
+                    // (TODO-145).
+                    let kv_is_f16 = matches!(config.attention_mode, AttentionMode::PreparedF16);
                     ops.record_attention_rows(
                         &commands,
                         layout.q,
@@ -348,6 +398,7 @@ fn record_dense_layer(
                         layout.kv_v,
                         layout.scores,
                         layout.attn,
+                        kv_is_f16,
                         layer_index,
                         config.n_layer,
                         base_position,
@@ -657,14 +708,11 @@ impl ResidentLinear {
                 spec.format,
                 GpuWeightFormat::F32 | GpuWeightFormat::BF16 | GpuWeightFormat::F16
             );
+        // Fill the mapped destination in cache-sized tiles. The validated
+        // matrix already owns the exact storage bytes, including F32 bits.
         let buffer = match (transposed, spec.format) {
-            (true, GpuWeightFormat::F32) => {
-                let values = weight.kernel.f32_slice().ok_or_else(|| {
-                    VulkanError::UnsupportedShape("missing F32 projection weights".into())
-                })?;
-                buffers.upload_f32_transposed(values, dense.n_in)?
-            }
-            (true, _) => buffers.upload_half_transposed(dense.bytes, dense.n_in)?,
+            (true, GpuWeightFormat::F32) => buffers.upload_resident_transposed::<4>(dense)?,
+            (true, _) => buffers.upload_resident_transposed::<2>(dense)?,
             (false, _) => buffers.upload(dense.bytes)?,
         };
         Ok(Self {
@@ -1007,7 +1055,59 @@ fn transpose_projection_bytes<const BYTES: usize>(matrix: DenseWeight<'_>, out: 
 
 #[cfg(test)]
 mod transpose_tests {
-    use super::{transpose_f32_weights, transpose_projection_bytes, DenseWeight, GGMLType};
+    use super::{
+        transpose_f32_weights, transpose_half_bytes, transpose_projection_bytes, DenseWeight,
+        GGMLType,
+    };
+
+    /// The resident upload replaced the staged uploads for the vision paths
+    /// of PaddleOCR-VL and Unlimited-OCR. Both must produce the same bytes,
+    /// or those callers would silently read a different weight layout.
+    #[test]
+    fn the_resident_upload_matches_the_staged_uploads_byte_for_byte() {
+        const N_IN: usize = 66;
+        const N_OUT: usize = 67;
+        let bytes: Vec<_> = (0..N_IN * N_OUT * 4)
+            .map(|i| (i.wrapping_mul(16777619) >> 6) as u8)
+            .collect();
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        let staged_f32 = transpose_f32_weights(&values, N_IN).expect("valid F32 matrix");
+        let mut resident_f32 = vec![0u8; N_IN * N_OUT * 4];
+        transpose_projection_bytes::<4>(
+            DenseWeight {
+                bytes: &bytes,
+                ggml_type: GGMLType::F32,
+                n_in: N_IN,
+                n_out: N_OUT,
+            },
+            &mut resident_f32,
+        );
+        assert_eq!(
+            resident_f32,
+            bytemuck::cast_slice::<f32, u8>(&staged_f32).to_vec()
+        );
+
+        let half_bytes: Vec<_> = bytes
+            .chunks_exact(2)
+            .flat_map(|chunk| [chunk[0], chunk[1]])
+            .take(N_IN * N_OUT * 2)
+            .collect();
+        let staged_half = transpose_half_bytes(&half_bytes, N_IN).expect("valid half matrix");
+        let mut resident_half = vec![0u8; N_IN * N_OUT * 2];
+        transpose_projection_bytes::<2>(
+            DenseWeight {
+                bytes: &half_bytes,
+                ggml_type: GGMLType::BF16,
+                n_in: N_IN,
+                n_out: N_OUT,
+            },
+            &mut resident_half,
+        );
+        assert_eq!(resident_half, staged_half);
+    }
 
     #[test]
     fn resident_packing_preserves_unaligned_weight_bytes() {
@@ -1034,6 +1134,69 @@ mod transpose_tests {
         }
         check::<2>(GGMLType::BF16);
         check::<4>(GGMLType::F32);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn ordered_bf16_vector_handles_partial_columns_and_multiple_input_panels() {
+        use super::*;
+        let context = crate::vulkan::leaked_test_context();
+        for (n_in, n_out) in [(64, 18), (2048, 32), (6144, 34)] {
+            let weights: Vec<u16> = (0..n_in * n_out)
+                .map(|i| crate::ops::f32_to_bf16((i as f32 * 0.17).cos() * 0.25))
+                .collect();
+            let values: Vec<_> = (0..n_in).map(|i| (i as f32 * 0.37).sin()).collect();
+            let mut buffers = UploadedBuffers::new(context);
+            let buffer = buffers
+                .upload_resident_transposed::<2>(DenseWeight {
+                    bytes: bytemuck::cast_slice(&weights),
+                    ggml_type: GGMLType::BF16,
+                    n_in,
+                    n_out,
+                })
+                .unwrap();
+            let input = ArenaRegion {
+                offset: 0,
+                size: n_in * 4,
+            };
+            let output = ArenaRegion {
+                offset: input.end(),
+                size: (n_out + 2) * 4,
+            };
+            let mut ops = Qwen3Ops::new_device_local_with_size(context, output.end(), 2).unwrap();
+            ops.enable_ordered_bf16_vector();
+            let binding = ops
+                .bind_weight_buffers(&[buffer], &[GpuWeightFormat::BF16])
+                .unwrap();
+            ops.write_f32(input, &values).unwrap();
+            ops.write_f32(output, &vec![123.0; n_out + 2]).unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            ops.record_transposed_float_matmul_rows(
+                &commands,
+                binding,
+                input,
+                &[(output, n_out, output.size)],
+                n_in,
+                1,
+                n_in,
+            )
+            .unwrap();
+            commands.submit_and_wait().unwrap();
+            let mut actual = vec![0.; n_out + 2];
+            ops.read_f32_into(output, &mut actual).unwrap();
+            assert_eq!(&actual[n_out..], &[123., 123.]);
+            for (row, got) in weights.chunks_exact(n_in).zip(actual) {
+                let expected: f64 = row
+                    .iter()
+                    .zip(&values)
+                    .map(|(&w, &x)| f64::from(crate::ops::bf16_to_f32(w)) * f64::from(x))
+                    .sum();
+                assert!(
+                    (f64::from(got) - expected).abs() < 5e-5 * (1. + expected.abs()),
+                    "got {got}, expected {expected}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1142,6 +1305,7 @@ pub(crate) struct DenseVulkanSession {
     context: &'static VulkanContext,
     ops: Qwen3Ops<'static>,
     external_kv: Option<ExternalKv>,
+    external_cache: Option<ExternalKvCache>,
     _buffers: UploadedBuffers,
     layers: Vec<LayerBindings>,
     output_norm: OperatorBindings,
@@ -1276,7 +1440,8 @@ impl DenseVulkanSession {
                 "dense Vulkan requires shaderFloat16".into(),
             ));
         }
-        let build_layout = |external_kv| {
+        let kv_is_f16 = matches!(config.attention_mode, AttentionMode::PreparedF16);
+        let build_layout = |placement| {
             ArenaLayout::build_rows_with_attention(
                 config.n_embd,
                 config.n_ff,
@@ -1289,27 +1454,53 @@ impl DenseVulkanSession {
                 max_rows,
                 config.n_deepstack_layers,
                 f32_resident,
-                external_kv,
+                placement,
+                kv_is_f16,
             )
         };
-        let mut layout = build_layout(false)?;
+        let mut layout = build_layout(KvPlacement::Arena)?;
         let extra_bytes = if compact_top1 { size_of::<f32>() } else { 0 };
-        let external = f32_resident
-            && layout.total_size().saturating_add(extra_bytes) > context.max_storage_buffer_range();
+        let over_limit =
+            layout.total_size().saturating_add(extra_bytes) > context.max_storage_buffer_range();
+        let external = f32_resident && over_limit;
+        // The KV cache grows with the capacity, so a long context does not fit
+        // in the arena: the cache moves out of it, one buffer per layer, and
+        // each of those stays below the cap (TODO-145).
+        //
+        // The external cache is only taken when the arena does not fit, which
+        // no test can arrange on a real device, so the gate asks for it. The
+        // resident decoder has its own external KV and keeps its own rule.
+        let forced = !f32_resident && std::env::var("RMI_VULKAN_FORCE_EXTERNAL_KV").is_ok();
+        let placement = if !over_limit && !forced {
+            KvPlacement::Arena
+        } else if f32_resident {
+            KvPlacement::External { keep_delta: false }
+        } else if kv_is_f16 {
+            // The decoder's two-pass attention reads the cache from per-layer
+            // buffers, so the F16 cache moves out. The F32 KV mode has its
+            // own kernels and stays in the arena.
+            KvPlacement::External { keep_delta: true }
+        } else {
+            KvPlacement::Arena
+        };
         if external {
             if config.n_embd_head_k > 128 {
                 return Err(VulkanError::UnsupportedShape(
                     "external F32 KV attention requires head_dim <= 128".into(),
                 ));
             }
-            layout = build_layout(true)?;
+        }
+        let external_cache_planned =
+            matches!(placement, KvPlacement::External { keep_delta: true });
+        if placement != KvPlacement::Arena {
+            layout = build_layout(placement)?;
         }
         let descriptor_capacity = config
             .n_physical_layer
             .checked_mul(if f32_resident {
                 10 + usize::from(external)
             } else {
-                9
+                9 + usize::from(external_cache_planned)
             })
             .and_then(|count| count.checked_add(3))
             .ok_or(VulkanError::OutOfMemory)?;
@@ -1377,6 +1568,9 @@ impl DenseVulkanSession {
         }
         let mut replay = reused_buffers.as_ref().map(|_| 0usize);
         let mut buffers = reused_buffers.unwrap_or_else(|| UploadedBuffers::new(context));
+        let external_cache = external_cache_planned
+            .then(|| ExternalKvCache::new(&mut ops, config.n_layer, capacity, kv_count, kv_is_f16))
+            .transpose()?;
         let mut layers = Vec::with_capacity(config.n_layer);
         let mut packed_projections = false;
         let mut upload = |ops: &mut Qwen3Ops<'_>,
@@ -1502,6 +1696,7 @@ impl DenseVulkanSession {
             context,
             ops,
             external_kv,
+            external_cache,
             _buffers: buffers,
             layers,
             output_norm,
@@ -1554,6 +1749,9 @@ impl DenseVulkanSession {
         // shortcut: growing beyond the initial chunk capacity reuploads weights;
         // retain uploads separately if resizing becomes frequent.
         let mut replacement = Self::new(self.config, weights, self.capacity, rows, self.context)?;
+        // The cache is copied word for word, so it is the same copy whether
+        // the cache holds F32 values or packed F16 ones: `count` is a number
+        // of words here, and the replacement stores the same format.
         let count = self.layout.kv_k.size / 4;
         replacement.ops.write_f32(
             replacement.layout.kv_k,
@@ -1896,6 +2094,7 @@ impl DenseVulkanSession {
                 extra.deepstack.is_some(),
                 self.f32_resident,
                 self.external_kv.as_ref(),
+                self.external_cache.as_ref(),
             )?;
             // The end of a loop but not the end of the model: the residual
             // stream is RMS-normalised before the next loop reads it.
@@ -2011,10 +2210,19 @@ impl DenseVulkanSession {
         }
         let invalid_kv = if !self.f32_resident {
             let delta_count = config.n_layer * rows * kv_count;
-            self.k_delta[..delta_count]
-                .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_k, delta_count)?);
-            self.v_delta[..delta_count]
-                .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_v, delta_count)?);
+            // The F16 KV path packs the deltas two values per word, so they
+            // come back as F16 and are widened here (TODO-145).
+            if matches!(config.attention_mode, AttentionMode::PreparedF16) {
+                self.k_delta[..delta_count]
+                    .copy_from_slice(&self.ops.read_f16(self.layout.kv_delta_k, delta_count)?);
+                self.v_delta[..delta_count]
+                    .copy_from_slice(&self.ops.read_f16(self.layout.kv_delta_v, delta_count)?);
+            } else {
+                self.k_delta[..delta_count]
+                    .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_k, delta_count)?);
+                self.v_delta[..delta_count]
+                    .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_v, delta_count)?);
+            }
             self.k_delta[..delta_count]
                 .iter()
                 .chain(&self.v_delta[..delta_count])
