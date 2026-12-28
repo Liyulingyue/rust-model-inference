@@ -538,6 +538,16 @@ enum PipelineVariant {
 
 #[cfg(feature = "vulkan")]
 impl DeviceCandidate {
+    fn feature_summary(&self) -> String {
+        let status = |enabled| if enabled { "supported" } else { "unavailable" };
+        format!(
+            "int8 dot product: {dot}, shader f16: {f16}, shader f64: {f64}",
+            dot = status(self.integer_dot_product),
+            f16 = status(self.shader_float16),
+            f64 = status(self.shader_float64),
+        )
+    }
+
     fn pipeline_variant(&self) -> PipelineVariant {
         if self.integer_dot_product {
             PipelineVariant::IntegerDotProduct
@@ -606,23 +616,9 @@ impl VulkanContext {
                 match Self::create_candidate_resources(&instance, &candidate) {
                     Ok(resources) => {
                         eprintln!(
-                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {}, shader f64: {})",
+                            "[GPU] Vulkan device: {} ({})",
                             candidate.name,
-                            if candidate.integer_dot_product {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float64 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float16 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
+                            candidate.feature_summary(),
                         );
                         // The timestamp pool: one for the whole session,
                         // because a query pool cannot be resized and the
@@ -3802,18 +3798,47 @@ mod tests {
             fence_wait_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             VulkanError::OutOfMemory
         ));
-        assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
-            VulkanError::DeviceLost
-        ));
+        // The device-lost case trips the process-wide breaker, so it runs in
+        // a child process: the breaker is process-wide and other tests read
+        // it concurrently.
     }
 
     /// A lost device has its own variant, and taking it trips the
     /// process-wide breaker: the device stays gone, so the fallback to the
     /// CPU happens once (at the next session) instead of every projection
     /// failing on its own.
+    ///
+    /// The breaker is process-wide and other tests read it concurrently, so
+    /// the part that trips it runs in a **child process** — the same
+    /// pattern `prebroken_legacy_q8_uses_every_cpu_worker_partition` uses.
+    /// The parent checks that the child agrees and that its own breaker is
+    /// untouched.
     #[test]
     fn a_device_loss_has_its_own_variant_and_trips_the_breaker() {
+        const CHILD: &str = "RMI_VULKAN_DEVICE_LOST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vulkan::tests::a_device_loss_has_its_own_variant_and_trips_the_breaker",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The child tripped its own breaker; this process must not have.
+            assert!(
+                !gpu_broken(),
+                "the device-loss path must not disable the device in this process"
+            );
+            return;
+        }
+
         use super::{fence_wait_error, submit_error, VulkanError};
         crate::vulkan::reset_gpu_broken_for_test();
         assert!(!super::gpu_broken());
@@ -4049,6 +4074,17 @@ mod tests {
             external_memory_fd: false,
             external_memory_host: false,
         }
+    }
+
+    #[test]
+    fn device_summary_distinguishes_shader_float16_and_float64() {
+        let mut device =
+            candidate_for_test(vk::PhysicalDeviceType::INTEGRATED_GPU, true, 32 * 1024);
+        device.shader_float16 = true;
+        assert_eq!(
+            device.feature_summary(),
+            "int8 dot product: supported, shader f16: supported, shader f64: unavailable"
+        );
     }
 
     #[test]

@@ -1207,13 +1207,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       与 [NEMOTRON3_NANO_30B_MOE.md](NEMOTRON3_NANO_30B_MOE.md)。
       剩余（低优先）：按类型家族抽样 3 档真实权重复验（`Q6_K` / `Q4_0` / `IQ4_XS`）；
       10 个 i-quant / Q2_K / Q3_K 档没有设备 kernel，设备 session 建不起来。
-- [ ] **Dory 的默认提示在 CLI / HTTP / 模型自带模板之间三分** —
-      CLI 15 token（无 think 标记）、HTTP 19 token（空 think 块）、模型自带模板 22 token
-      （多一个空 system 轮），三者贪心输出不同，CLI↔HTTP 分叉且 `cli_http_agreement`
-      未覆盖 dory。
-      另外 `--compute vulkan --jev` 明明整条前向都在设备上（4.2× 于 CPU、概率一致）却打出
-      「no complete device path for this mode」。详见
-      [TODO-054](#todo-054-dory-的默认提示在-cli--http--模型自带模板之间三分jev-的backendpartial提示对-dory-是假的)。
 - [ ] **Audio8 fused layer（单 submit/层）未完成** — 当前 GPU 模式每层 8 次 submit
        （2 norm + QKV + attention + O + gate_up + SiLU + down），每次 ~0.25ms 固定开销，
        36 层 × 116 步 ≈ 32K 次提交，submit 开销主导了 GPU 模式 13.5s 的总耗时
@@ -1269,19 +1262,24 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 - [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
       再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
-- [ ] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
-      #405 给这个共享算子加过一条校验（「有 gate 就必须有 partials，且头宽 128、
-      成对」），#359 在 `cbd75d49` 里**把它去掉了**，理由是普通
-      `CACHED_ATTENTION` kernel 自己就会乘 `sigmoid(gate)`
-      （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）⇒ 「有 gate、
-      没有 partials」是合法且正确的用法。
-      ⇒ 契约现在**只由测试守**（`gated_cached_attention_handles_causal_tails_...`
-      跑 `partials = None` 和 `Some` 两档），**函数签名与文档注释里一个字都没说**。
-      **要做什么**：把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释
-      ——「`gate` 与 `partials` 相互独立：`gate` 由普通 kernel 施加；
-      `partials` 只决定是否走成对头的分区 kernel（需要 `paired_heads()`）」；
-      并补一条断言「`gate = Some` 且 `partials = None` 时走普通 kernel 且 gate
-      被应用」。详见 TODO-128。
+- [x] **`record_cached_attention` 的 gate / partials 契约只存在于测试里** ——
+      **已修**（2026-12-28）：契约写进了代码与文档。
+      * `CachedAttentionRegions` 的两个字段各有自己的说明：`gate` 是逐
+        (row, head, dim) 的 sigmoid 门，**由跑着的那个 kernel 施加**，因此与
+        `partials` **相互独立**；`partials` 只是成对头分区 kernel 的暂存区，
+        它**决定跑哪个 kernel**，不是门的必要条件。
+      * 新增 `CachedAttentionShape::kernel(regions) -> AttentionKernel`（`Ordinary`
+        / `Paired`），dispatch 的分支改成问它 ⇒ 「有没有门」与「跑哪个 kernel」
+        分成两件看得见的事。
+      * 新增 `CachedAttentionShape::paired_heads()` 的文档：分区 kernel 要**成对**的
+        查询头（头宽 128、每个 KV 头的查询头数是偶数）。
+      * `record_cached_attention` 的文档注释把两者的关系写清楚，并点明
+        「有 gate、没有 partials」走普通 kernel 且门照样被施加
+        （`shaders/glsl/cached_attention.comp` 的 `gate_word` 分支）。
+      * **钉住**：新增 `the_gate_and_the_partials_are_independent`（不需要设备）——四种
+        组合各自的 kernel 都断言了；设备那条测试
+        （`gated_cached_attention_handles_causal_tails_...`）里也加了「有 gate、
+        没有 partials ⇒ 走普通 kernel」的断言。详见 TODO-128。
 -
 - [ ] **IQ1_M 和 IQ1_S 的贪心序列与参考不同** —— 这两个是**最低两档 i-quant**
       （1 bit），量化误差大到足以翻掉 token，不是「近似并列」。
@@ -1735,19 +1733,13 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
 
-- [ ] **通用文本 CLI 的 `--seed` 被静默忽略** ——
-      通用 runtime 的 sampler 在**构造期**就按 GGUF metadata 定下
-      （`LlamaSampler::new(top_k, top_p)`）⇒ per-request 的 seed 进不去 ⇒ CLI 传了
-      `--seed` 也影响不了输出；而模板档的 MiniCPM5 **是**接 seed 的（`sampling.seed`
-      ⇒ `StdRng::seed_from_u64`）⇒ 同一条命令，换个模型行为就不同。
-      **为什么现在才记**：TODO-126 把「这个旋钮我接不接」收成了 runtime 的一个能力
-      （`TextRuntime::ranked_sampling()`），通用 runtime 的答案是「不接」⇒ 但通用 CLI
-      **根本没把 seed 传下去**（`run_chat_runtime` 的签名里没有 seed）⇒ 于是它连
-      「被拒绝」都不是，是**静默无效**。
-      **要做什么**：① 把 seed 打通到 `run_chat_runtime`，按 runtime 的能力决定透传还是
-      明确报错（house style：无效组合明确报错，不是静默忽略）；② 注意这是**行为变更** ——
-      一直给通用文本模型传 `--seed` 的脚本会从「静默无效」变成「报错」⇒ 要不要这么严，
-      取决于是否接受这个破坏性变更。详见 TODO-137。
+- [ ] **部分文本解码器仍会忽略重复惩罚或温度大小** ——
+      `src/app/text/multimodal.rs` 的混合解码和 `src/models/lfm2/trunk/forward.rs` 的
+      `run_inference_stream` 收到 `_repetition_penalty` 后没有使用。Qwen3-VL 的
+      `run_shared_inference` 和 Spark 的 CLI 入口也没有传递重复惩罚。
+      另见 `src/models/spark/trunk/forward.rs` 的 `sample_token`，正温度只切换到采样，
+      未按温度缩放 logits。后续应按解码器明确支持范围，配合固定 logits 验证
+      `--repetition-penalty` 和不同正温度的效果，保留默认输出。
 
 ## Low Priority
 
@@ -4121,114 +4113,6 @@ ReLU、oracle 对拍全 52 层 × 6 步逐位一致、CLI / HTTP / JEV 入口、
 设备 session 建不起来（`auto` 回退 CPU，`--compute vulkan` 严格报错），给它们做
 「设备 vs CPU」评估没有意义。
 
-### TODO-054: Dory 的默认提示在 CLI / HTTP / 模型自带模板之间三分；JEV 的「backend=partial」提示对 Dory 是假的
-
-两条都是**文档/提示与实测不符**，实现在数值上没错。
-（原标题里的「pixtral 缺强制 BOS」已改为 **F2 强制 BOS 的优先级写反**，
-且那条已修；见下面的 F2。）
-
-#### F1：CLI 与 HTTP 给 Dory 的默认提示不一致，三条路径三个形态
-
-`src/models/dory/forward.rs:773` 走 `prompt::legacy::format_chat("dory", …)`，
-`src/app/server/api/tools.rs:554` 走 `prompt::build_qwen_chat_prompt(…)`，
-两者都把 `dory` 映射到 `ChatTemplate::ChatML`，但渲染结果不同。
-用仓库自己的 tokenizer 把 token id 打出来（`What color is the sky?`）：
-
-| 路径 | 结尾形态 | token 数 |
-|---|---|---|
-| CLI 内置 | `<\|im_start\|>user\n{q}<\|im_end\|>\n<\|im_start\|>assistant\n` | **15** |
-| HTTP 内置 | 同上，再补 `<think>\n</think>\n` | **19** |
-| 模型自带模板（thinking=false） | 多一个空 system 轮，结尾 `<think></think>` | 22 |
-| 模型自带模板（thinking=true） | 同上，结尾 `<think>\n` | 22 |
-
-- CLI 一个 think 标记都没有（模型直接开答）；
-- HTTP 补一个**空** think 块（`append_qwen_assistant_prefix(…, enable_thinking=false)`）；
-- 模型自带模板多一个**空 system 轮**（`{%- set system_message = "" %}` 让
-  `{%- if system_message is defined %}` 成立）并且 think 块**开着**。
-
-贪心解码下三条路径给出不同文本（CLI `The sky appears blue during the day due to
-Rayleigh scattering` / HTTP `The sky is most commonly perceived as blue during the
-day because the Earth's atmosphere scatteres sunlight (`）。
-
-`tests/cli_http_agreement.rs` 只覆盖 llama / qwen3 / qwen35，**没有 dory**，
-所以这条分叉落在覆盖矩阵的盲区里。
-
-修法：让 dory 的两条入口都走模型自带模板，并把 dory 加进
-`tests/cli_http_agreement.rs` 锁住两条入口逐 token 一致。
-
-#### F2：强制 BOS 的**优先级**与 llama.cpp 相反 ✅ 已修
-
-> **更正（2026-11-05，做 30B 适配时重新核对）**：本条原先写「pixtral 的强制 BOS
-> 没有实现 → Dory 的提示少了 `<s>`」，**结论是错的**。Dory 的 GGUF 明写
-> `add_bos_token = false`，参考实现因此**不加** BOS，仓库也没加 —— 两边一致。
-> 真正错的是**优先级**。
-
-`src/core/tokenizer/mod.rs` 的注释写着 llama.cpp 对 llama3 预分词家族
-（含 **pixtral**）强制 `add_bos = true`，但实现里 `force_add_bos = true` **只给了
-falcon-h1**，而且取值写成 `bool_meta(add_bos_token)? || forced_add_bos` ——
-**强制值赢过 GGUF**。
-
-llama.cpp 的真实语义（上游 master 与 NVIDIA 的 Dory fork `98a74c97`
-**完全一致**，`src/llama-vocab.cpp`）是两步：
-
-1. pre 分词器分支给**默认值**（pixtral / tekken → `add_bos = true`）；
-2. GGUF 的 key **覆盖**默认值，连 `false` 都赢：
-   ```c
-   bool temp = true;
-   if (ml.get_key(LLM_KV_TOKENIZER_ADD_BOS, temp, false)) { add_bos = temp; }
-   ```
-
-所以应该是「**key 存在则用 key，key 缺失则用 pre 默认值**」。
-
-| GGUF | `pre` | `add_bos_token` | llama.cpp | 修正前仓库 |
-|---|---|---|---|---|
-| Dory 1.0 4B | `pixtral` | 有，`false` | `false` | `false` ✅ |
-| Nemotron-3-Nano 30B | `pixtral` | **无** | `true` | `false` ❌ |
-| Nemotron-3-Nano 4B | — | `true` | `true` | `true` ✅ |
-
-**缺 BOS 的是 key 缺失的情况**，30B 正是这一类。顺带修正前对 **falcon-h1**
-也是错的（仓库无条件强制 BOS，参考实现里 GGUF 的 `false` 会盖掉它）。
-
-修法（已实施）：`add_bos` 改成「key 存在则用 key，否则用 `forced_add_bos`」；
-`forced_add_bos` 补齐 llama.cpp 的表（本仓库支持的 pre 里是 `llama-bpe` /
-`pixtral` / `tekken` / `lfm2` / `falcon-h1`；`exaone` / `exaone4` /
-`exaone-moe` **不在**表里）。回归测试 `core::tokenizer::tests` 三条：
-`pixtral_defaults_to_adding_bos` / `gguf_add_bos_token_overrides_the_pretokenizer_default` /
-`gguf_add_bos_token_true_adds_bos_without_a_default`。
-
-Dory 的 oracle 对拍是**喂 token id** 的，验的是前向不是提示构造，所以这条一直
-没被抓到；30B 这边同样的道理，提示构造要单独对 token id。
-
-#### F3：`--compute vulkan --jev` 对 Dory 打出的「没有完整设备路径」提示是错的
-
-`src/app/cli/types.rs:240` 的 `vulkan_partial_mode()` 只看**模式**不看 **arch**，
-而 `ComputePolicy::has_complete_device_path()` 里 `dory` 是在列的。实测 Dory 的 JEV
-前向**整条在设备上**：
-
-| 路径 | prefill | 概率 |
-|---|---|---|
-| Vulkan（aarch64） | 5886 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-| CPU | 24646 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-
-4.2× 的差距 + 完全一致的概率说明整条前向走了设备。服务端
-`src/app/server/mod.rs:1911` 打的是同一句，而且注释描述的是 qwen3 那种部分 offload
-的模型（「the projections move to the device, the rest stays on the host」），
-对 Dory 也不成立。
-
-修法：打印前先问 `has_complete_device_path(arch)`。
-
-**2026-12-09 清理**：核对了三条子项的状态，**F1 与 F3 都还没做**（F2 已修）——
-- **F1 仍未做**：`src/models/dory/forward.rs:773` 仍走
-  `crate::prompt::legacy::format_chat("dory", …)`，服务端仍走
-  `prompt::build_qwen_chat_prompt(…)`；`tests/cli_http_agreement.rs` 里**没有 dory**
-  （`grep dory` 无命中）⇒ 三条路径三个形态那条分叉仍在盲区里。
-- **F3 仍未做**：`src/app/cli/types.rs:297` 的 `vulkan_partial_mode()` 仍然**只看模式
-  不看 arch**（`self.jev => Some("jev")`），arch 直到 `report_*_device_path` 那一层
-  才被用上；服务端 `src/app/server/mod.rs:2587` 打的是同一句 `backend=partial
-  mode=jev`，注释描述的也是 qwen3 那种部分 offload 的模型。
-⇒ 本条**保持开放**，标题里的两条都还没落地。
----
-
 ### TODO-055: Occamy-1.0 的 logits 包络不跨主机（step 6 越界），且 CPU 与设备的 greedy 不同
 
 **现象一：包络越界。** `tools/oracle/pr169` 的 Occamy 默认路径界限是 relative L2 ≤ 0.1，
@@ -6222,6 +6106,21 @@ device lost 再各自重试。闸门是那个地方。
 fence wait 与 submit 两条路都给出 `DeviceLost`，且**闸门被拉下**；对照：timeout、
 显存不足、初始化失败**不是** device loss，也**不拉闸门**（它们可以重试）。
 
+**测试隔离（2026-12-28 补）**：这条钉住一开始**在这个进程里**跑 ⇒ 它把
+**进程级**的闸门拉下了，而别的测试会并发地读那个闸门 ⇒ 排在它后面的设备测试
+（`models::sensenova_loop` 的 GPU 用例）看到闸门是拉下的 ⇒ 退回 CPU ⇒ 断言失败。
+本机跑三个来回，两次中招。
+
+⇒ 修法用仓库**既有的**办法：**子进程**（`prebroken_legacy_q8_uses_every_cpu_worker_partition`
+就是这么写的——它的注释写着「The breaker is process-wide and other tests read it
+concurrently」）：拉闸门的那部分在**子进程**里跑，父进程检查子进程的结果，并断言
+**自己这个进程的闸门没被动过**。`fence_wait_distinguishes_device_loss_from_timeout`
+里的 device lost 那一格也一并挪进子进程。
+
+⇒ 教训（凡是碰进程级全局量的测试都要这样）：**拉全局闸门的测试不能在共享进程里
+直接拉**，否则它影响的是同进程里**并发**跑的别的测试；这不是「测试不稳定」，是
+测试之间互相污染。
+
 **顺带**（这条原本就记着，仍然成立）：这次改动把 host 侧的
 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`（原来只有 device 侧），两侧现在
 对称。
@@ -6412,35 +6311,12 @@ falcon_h1、nemotron_h、lfm2moe/lfm3 等）。llama 一族的默认 `top_k = 40
 ⇒ 温度一离开 1，**每一组都变了**。这跟上游对得上：上游的 nucleus 是**未加温**
 的那个，所以改后的分布就是上游的分布（改前不是）。
 
-### TODO-137: 通用文本 CLI 的 `--seed` 被静默忽略
-
-**现状**（2026-12-22 落实 TODO-126 时查证）：`--seed` 在 CLI 里有值
-（`CliOptions.seed`），但**通用文本路径根本没有把它传下去** ——
-`src/app/text/qwen3.rs` 的 `run_chat_runtime` 签名里没有 seed，
-`src/app/text/runtime.rs` 构造 sampler 时用的是 **GGUF metadata** 的
-`top_k` / `top_p`（`src/models/llama/trunk/forward.rs` 的 `sample_defaults`）⇒
-per-request 的 seed 无处可去 ⇒ **输出不受 `--seed` 影响**。
-
-⇒ 与之相对：模板档的 MiniCPM5 **接** seed（`src/models/minicpm5_moe/runtime.rs` 的
-`sampling.seed` ⇒ `StdRng::seed_from_u64`）⇒ 同一条命令换个模型行为就不同 ⇒ 这是
-「同一旋钮在两条路径上语义不同」的又一个实例，与 TODO-126 同源。
-
-**为什么不能靠预加载校验解决**：`src/app/cli/validate.rs` 的预加载校验在**模型加载
-之前**跑 ⇒ 不知道这个模型接不接 seed ⇒ 而 `--seed` 在别的路径（diffusion / TTS /
-图像）上是**合法**的 ⇒ 不能全局拒绝 ⇒ 只能像 TODO-126 那样**加载后问 runtime**
-（`TextRuntime::ranked_sampling().seed`）。
-
-**要做什么**：① `run_chat_runtime` 收下 seed，按 runtime 的能力透传或**明确报错**；
-② 决定要不要**报错**：house style 是「无效组合明确报错」，但一直给通用文本模型传
-`--seed` 的脚本会从「静默无效」变成「报错」⇒ 这是**破坏性变更**，需要先确认口径；
-③ 顺带清一遍别的 CLI 旋钮有没有同款静默无效（`--temperature` / `--repetition-penalty`
-在通用路径是**接**的 ⇒ 没问题）。
-
-**触发时机**：下一个要接 per-request seed 的通用 runtime 之前。
-
 ### TODO-128: `record_cached_attention` 的 gate / partials 契约只存在于测试里
 
-**现状**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs` 时查证）：
+**状态**：✅ 已修（2026-12-28）：契约写进了**代码**（不是只写在文档里）。
+
+**当初的现象**（2026-12-17 审阅 #359、与 main 合并 `src/vulkan/ops/cached_attention.rs`
+时查证）：
 
 `Qwen3Ops::record_cached_attention` 是**共享算子**（main 上唯一的生产消费者是 Aion，
 `src/models/aion/model.rs` 的两处 `CachedAttention::new`；MiniCPM5 是第二个消费者）。
@@ -6459,9 +6335,9 @@ if regions.gate.is_some() && (!shape.paired_heads() || regions.partials.is_none(
 }
 ```
 
-**#359** 在 `cbd75d49`（"Register MiniCPM5-15B-A2.5B and run CPU and Vulkan text
-inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成「两者解耦」：
-参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some, partials ∈ {None, Some}`。
+**#359** 在 `cbd75d49` 里**把它去掉了**，并把单测从「gate 与 partials 绑定」改成
+「两者解耦」：参考值跑 `gate = None, partials = None`，实际值跑 `gate = Some,
+partials ∈ {None, Some}`。
 
 **为什么去掉是对的**：`shaders/glsl/cached_attention.comp` 的普通 kernel 自己就会
 施加门（`if (pc.gate_word != 0xffffffffu) { … value *= 1.0 / (1.0 + exp(-gate)); }`）
@@ -6473,14 +6349,29 @@ inference"）里**把它去掉了**，并把单测从「gate 与 partials 绑定
 「gate 与 partials 相互独立」；下一个调用者很可能照着 main 那条校验的印象，
 以为「有 gate 就必须给 partials」。
 
-**要做什么**：
-① 把契约写进 `src/vulkan/ops/cached_attention.rs` 的文档注释 ——
-「`gate` 由普通 kernel 施加；`partials` 只决定是否走成对头的分区 kernel
-（需要 `paired_heads()`，即 dim == 128 且 head 数是 kv head 数的偶数倍）」；
-② 补一条断言：「`gate = Some` 且 `partials = None` 时，**走的是普通 kernel**
-且门被应用」（现在的单测只断言了数值一致，没有断言走的是哪条 kernel）。
+**修法**（`src/vulkan/ops/cached_attention.rs`）：
 
-**触发时机**：下一个给这个算子加调用者的时候（现在只有 Aion 和 MiniCPM5）。
+1. **字段各自写明自己的角色**（`CachedAttentionRegions`）：`gate` 是「由跑着的那个
+   kernel 施加的门，因此与 `partials` 相互独立」；`partials` 是「成对头分区 kernel
+   的暂存区，它决定跑哪个 kernel，不是门的必要条件」。
+2. **把「跑哪个 kernel」变成一个能问的问题**：`CachedAttentionShape::kernel(
+   &regions) -> AttentionKernel`（`Ordinary` / `Paired`）——
+   `Paired` 的条件是「有 gate **且**有 partials **且** `paired_heads()`」。
+   dispatch 里那个分支改成问它 ⇒ 「有没有门」与「跑哪个 kernel」分成两件看得见的
+   事，而不是挤在一个 `if` 的条件里。
+3. **`paired_heads()` 写清楚它要什么**：分区 kernel 处理**成对**的查询头 ⇒ 头宽 128
+   且每个 KV 头的查询头数是偶数。
+4. **`record_cached_attention` 的文档注释**把三者的关系写清楚，并点明「有 gate、
+   没有 partials」走普通 kernel 且门照样被施加。
+
+**钉住**：
+
+* 新增 `the_gate_and_the_partials_are_independent`（**不需要设备**）——四种组合各自
+  的 kernel 都断言了：有门无暂存 ⇒ `Ordinary`；有门有暂存且成对 ⇒ `Paired`；无门
+  ⇒ `Ordinary`；头宽 64（不能成对）⇒ `Ordinary`。
+* 设备那条测试（`gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv`，
+  CI 在 Lavapipe 上点名跑）里也加了「有 gate、没有 partials ⇒ 走普通 kernel」的断言，
+  原来的数值断言（与「手工加门」的参考值差 < 5e-6）继续证明**门被施加了**。
 
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 
@@ -8223,23 +8114,86 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
 * `q2_k_matmul.comp`、`q3_k_matmul.comp`、`q4_k_matmul.comp`、
   `q5_k_matmul.comp`、`q6_k_matmul.comp`（row 核）
 * `q4_k_matmul_cooperative.comp`、`q5_k_matmul_cooperative.comp`（cooperative 核）
+* `k_pairs.glsl` 的 `q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs`（pairs 核，**宽投影的
+  生产 decode 路径**，同样把激活暂存在 `shared uint input_pair[256]`）
 
 同一批模型量出来的字节率说明这件事不小：Qwen3-0.6B 的 **Q4_K_M 每 token 读的字节
 比 Q8_0 少 44%，时间却一样**（9.8 vs 9.0 ms/token）⇒ **decode 的瓶颈不是权重有多大，
 是那趟往返**；而且 K-quant 的核按字节算只有 Q8_0 的一半（26.7 vs 52.0 GB/s）。
 
-- [ ] **先量 K-quant 的 decode 核在 decode 形状上的字节率。** 仓库里只有 Q8_0 与
-      F16 两个投影核的探针（`vulkan_q8_projection_kernels_on_the_decode_shapes`、
-      `vulkan_f16_projection_kernels_on_the_decode_shapes`）⇒ 加一个 K-quant 的
-      （Q4_K / Q5_K / Q6_K / Q2_K / Q3_K 各一遍），先确认它们落在哪一档。
+- [x] **先量 K-quant 的 decode 核在 decode 形状上的字节率。** 探针已加：
+      `vulkan_kquant_projection_kernels_on_the_decode_shapes`（`src/vulkan/ops.rs`，
+      合成权重 + 单 token 行，覆盖 Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 的 row 核、
+      Q4_K / Q5_K 的 cooperative 核、Q4_K / Q5_K / Q6_K 的 pairs 核）。
+      **2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测**
+      （µs / GB/s，取三次中位；同机 Q8_0 的三个核作对照）：
+
+      | 形状 | Q8_0 coop / row | Q2_K row | Q3_K row | Q4_K row / coop / pairs | Q5_K row / coop / pairs | Q6_K row / pairs |
+      |---|---|---|---|---|---|---|
+      | 1024×1024 | 54.8 / 99.7 | 104.6 (3) | 426.4 (1) | 41.0 (14) / 52.7 (11) / **23.7 (25)** | 42.3 (17) / 49.2 (15) / **25.9 (28)** | **31.6 (27)** / 32.2 (27) |
+      | 1024×3072 | 133.4 / 207.0 | 104.2 (10) | 493.4 (3) | 65.6 (27) / 83.1 (21) / **54.3 (33)** | 73.6 (29) / 80.4 (27) / **59.4 (36)** | **39.5 (65)** / 67.1 (38) |
+      | 1024×4096 | 151.0 / 304.8 | 120.2 (11) | 545.0 (3) | 82.8 (28) / 103.9 (23) / **62.6 (38)** | 101.5 (28) / 103.5 (28) / **67.2 (43)** | **39.4 (87)** / 70.9 (49) |
+      | 3072×1024 | 125.5 / 245.5 | 196.7 (5) | 1153.8 (1) | 92.0 (19) / 125.2 (14) / **57.4 (31)** | 113.1 (19) / 139.2 (16) / **63.0 (34)** | **78.2 (33)** / 80.9 (32) |
+      | 2048×2048 | 158.9 / 323.3 | 166.1 (8) | 850.8 (2) | 89.2 (26) / 128.8 (18) / **72.5 (33)** | 99.6 (29) / 132.9 (22) / **79.8 (36)** | **57.5 (60)** / 86.9 (40) |
+      | 1024×512 | — | 73.3 (2) | 419.7 (1) | 42.5 (7) / 32.8 (9) / **23.4 (13)** | 39.4 (9) / 33.8 (11) / **23.5 (15)** | 30.7 (14) / **25.7 (17)** |
+      | 1024×256 | — | 73.5 (1) | 423.0 (0) | 44.6 (3) / 28.2 (5) / **24.8 (6)** | 38.6 (5) / 26.1 (7) / **22.5 (8)** | 31.4 (7) / **25.4 (8)** |
+      | 3072×512 | — | 193.5 (3) | 1161.4 (1) | 111.7 (8) / 77.6 (11) / **48.6 (18)** | 104.8 (10) / 82.2 (13) / **58.3 (19)** | 74.2 (17) / **60.8 (21)** |
+
+      四个结论：
+      ① **pairs 核是 Q4_K / Q5_K 的生产 decode 路径，也是本机最快的**（比同形状的
+      Q8_0 cooperative 核快 1.7–2.4×，而权重字节只有它的一半）⇒ 「K-quant 的核按字节
+      算只有 Q8_0 的一半」在这台设备上不成立；
+      ② **Q2_K 与 Q3_K 没有 pairs 核也没有 cooperative 核**，只能走 row 核，而 row 核
+      对它们只有 0–11 GB/s（Q3_K 比 Q4_K 慢 5–9×）⇒ 这两个格式在设备上基本没有
+      可用的核；
+      ③ **Q6_K 的 row 核比 pairs 快**（14–87 vs 8–47 GB/s），与路由里「Q6_K 不进 pairs」
+      的既有判断一致；
+      ④ **pairs 核在本机每个形状都最快，包括生产选 cooperative 的窄投影**
+      （1024×512：23.4 vs 32.8 µs；3072×512：48.6 vs 77.6 µs ⇒ 快 1.4–1.6×）
+      ⇒ 「columns >= 1024 才走 pairs」这条阈值是按设备定的，不是按形状定的。
+- [ ] **查清 decode 走哪个核（动手前的前置，已查）。** `src/vulkan/ops.rs` 的选择逻辑
+      **没有开关**：单 token 行（`push[21] == 1`）且不是专家路径时，Q4_K / Q5_K 先看
+      `columns >= 1024` ⇒ **pairs 核**，否则 **cooperative 核**（Q4_K 还要求
+      `columns <= 4096`）；Q2_K / Q3_K / Q6_K 一律 **row 核**。多 token 行（预填）另走
+      pairs 或 tiled 核，与本条无关。
 - [ ] **写 K-quant 的 unstaged 变体。** 照 `q8_matmul_cooperative_direct.comp` 的
       形状改：激活在用到的地方直接读，不进共享内存 ⇒ **算术不能动**（K-quant 的
       归约次序有约束，见 `src/ops/quant/kquant_i32_first.rs`）⇒ 与现核**逐位**
-      比对通过才能用。
+      比对通过才能用。**先量收益再动手**：同一台设备上 Q8_0 的「暂存 vs 直读」只差
+      **0.97×–1.32×**（`q8_cooperative_activation_staging_variants`：1024×3072 是
+      1.32×，1024×4096 反而是 0.97×）⇒ 那趟往返在核算术面前不是大头，收益**随设备
+      与形状变化**，本机看不到 Q8_0 那边的大头（TODO-149 记的那台机器上 K-quant 与
+      Q8_0 同耗时）。核的清单也要按上面的路由写：row 核 5 个 + cooperative 核 2 个
+      + **pairs 核 3 个**（`k_pairs.glsl` 同样把激活暂存在 `shared uint input_pair[256]`），
+      共 10 个。
+- [ ] **给 Q2_K / Q3_K 补 pairs 核 —— 做不到，别做。**（2026-12-28 更正：先前写的
+      「补 pairs 核」是错的。）pairs 那把刀的机制是「权重**一个字节一个码**，激活两个
+      字节打包成 `x + 65536·y`，一次乘法取出两行的整数点积」：Q4_K 靠拆半字节
+      （`lo = packed & 0x0f0f0f0f` / `hi = packed >> 4`）、Q5_K 再补一个高位来做到，
+      Q6_K 另有一套。**Q2_K 与 Q3_K 是一个字节四个码**（2 位 / 3 位一组），要变成
+      「一字节一码」得把权重摊开 ⇒ 权重字节涨 2–4 倍，正好抵消 K-quant 的意义
+      ⇒ **这两个格式不可能有 pairs 核**。真正该做的是把这件事记清楚：
+- [ ] **记下设备路径的格式覆盖不均。** Q3_K 的投影比 Q4_K 慢 5–9×（上表的 row 核），
+      而设备门禁只按 arch（`ComputePolicy::has_complete_device_path` 是 arch 的清单，
+      不看权重格式）⇒ 拿 Q3_K_M / Q2_K 权重的模型会走上设备路径，但每条投影都按最慢
+      的核跑，**没有任何提示**。至少写进 `docs/develop/SUPPORTED_MODELS.md` 相关行
+      的限制列（"Q3_K/Q2_K 的设备投影没有快核"），更好的做法是让门禁看格式。
+- [ ] **K-quant 的核该按设备选，不该按阈值选。** 上表结论 ④：本机每个形状都是 pairs
+      最快，包括生产选 cooperative 的窄投影（快 1.4–1.6×），而路由里那条
+      「columns >= 1024 才走 pairs，否则走 cooperative」是按一台机器定的。
+      **但探查结论不能直接变成默认值机制**，也别在启动时校准一次两个核来定路由
+      （TODO-039：设备被别的任务占着时，单次计时会骗人，而启动正是最容易骗人的
+      时刻；那样选出来的核每次运行可能不同，设备路径的规划也不再可复现）。仓库里
+      正确的形状是 `kquant_tiled_enabled`（`src/vulkan/ops.rs`）那三件套：
+      **静态默认值**（`default_kquant_tiled`：设备名 + 格式 + 形状写死，依据是实测表）
+      + **env 开关可覆盖**（`RMI_GPU_KQUANT_TILED=0|1`）+ **一条钉住默认值的测试**。
+      所以这一步是：① 先补第二台机器的实测（两台一致才动默认值；不一致就只把两张表
+      记进本文，默认值不动）；② 若一致，按上面那个形状写成静态规则 + 开关 + 测试；
+      ③ 若不一致，阈值就按设备列一张表，别用一条通用阈值。
+      前提是先确认 pairs 核在窄投影上的正确性（它现在的调用方都是宽投影，要过
+      `src/vulkan/kquant_parity.rs` 那套逐位对拍）。
 - [ ] **量收益，再决定要不要默认开。** 口径与 Q8_0 那把刀一样（隔离 + 端到端，
-      各架构交替跑取中位数，输出逐字节相同才算过）。K-quant 的 decode 路径现在
-      **默认走 row 核还是 cooperative 核**、有没有开关，都要在动手前查清楚
-      （`src/vulkan/ops.rs` 的选择逻辑）。
+      各架构交替跑取中位数，输出逐字节相同才算过）。
 - [ ] **Q8_0 的 row 核与 transposed 核也在暂存激活**（事实十一的表）⇒ 若 unstaged
       的收益确实来自「少一趟往返」，这两个核也该各有一个 unstaged 变体；但 row 核
       是 96 GB/s 那个（事实四）⇒ 它的瓶颈不在这条往返上，**别顺手改**。

@@ -43,7 +43,7 @@ pub fn run_inference(
     max_tokens: usize,
     temperature: f32,
     n_threads_arg: usize,
-    thinking: bool,
+    thinking: impl Into<Option<bool>>,
     bench: bool,
     profile: bool,
     kv_format: KvFormat,
@@ -54,13 +54,48 @@ pub fn run_inference(
     jinja: &crate::prompt::jinja::Options,
     dspark_model: Option<&Path>,
 ) -> Result<(), String> {
-    // Read arch into an owned String so the borrow of `source.metadata`
-    // is released before the phi3 wrap below moves `source`.
-    let arch: String = source
-        .metadata("general.architecture")
-        .and_then(|v| v.to_string_val())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+    let cli = CliOptions {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        repetition_penalty: Some(repetition_penalty),
+        threads: n_threads_arg,
+        thinking: thinking.into(),
+        bench,
+        profile,
+        kv_format,
+        max_context: Some(max_context),
+        chat_template: chat_template.map(str::to_owned),
+        ..CliOptions::default()
+    };
+    run_cli_inference(
+        source,
+        prompt,
+        &cli,
+        prefill_batch_size,
+        jinja,
+        dspark_model,
+    )
+}
+
+/// Keep the CLI options intact until the selected decoder can resolve them.
+pub fn run_cli_inference(
+    source: Arc<dyn TensorSource>,
+    prompt: &str,
+    cli: &CliOptions,
+    prefill_batch_size: usize,
+    jinja: &crate::prompt::jinja::Options,
+    dspark_model: Option<&Path>,
+) -> Result<(), String> {
+    let (max_tokens, temperature) = crate::app::resolve_cli_generation_options(cli);
+    let n_threads_arg = cli.threads;
+    let (bench, profile, kv_format) = (cli.bench, cli.profile, cli.kv_format);
+    let max_context = cli.effective_max_context();
+    let repetition_penalty = cli.effective_repetition_penalty();
+    let chat_template = cli.chat_template.as_deref();
+    let arch = crate::app::arch_of(source.as_ref());
+    // Leave the toggle unset for templates that choose their own default.
+    let enable_thinking = cli.thinking;
+    let thinking = enable_thinking.unwrap_or_else(|| crate::models::inkling2::is_arch(&arch));
 
     // Phi-3 / Phi-4 stores attention and FFN as fused QKV / fused
     // gate-up tensors. Wrap the source so the llama trunk sees the
@@ -111,58 +146,12 @@ pub fn run_inference(
         if crate::models::hy_simulmt::has_speech_tower(source.as_ref()) {
             return Err("Hy-SimulMT requires --audio with a mono 16 kHz PCM16 WAV; use --language for the target language".into());
         }
-        return run_hy_v3_text_inference(
-            source,
-            prompt,
-            max_tokens,
-            temperature,
-            n_threads_arg,
-            bench,
-            kv_format,
-            prefill_batch_size,
-            max_context,
-            repetition_penalty,
-            jinja,
-        );
+        return run_hy_v3_text_inference(source, prompt, cli, prefill_batch_size, jinja);
     }
-    if arch == "hunyuan-dense" {
-        crate::app::text::run_hunyuan_inference(
-            source.clone(),
-            prompt,
-            max_tokens,
-            temperature,
-            n_threads_arg,
-            profile,
-            kv_format,
-            prefill_batch_size,
-            max_context,
-            repetition_penalty,
-            jinja,
-        )
-    } else if arch == "lfm2" {
-        // LFM2.5 dense shares this path unconditionally. It used to branch on
-        // whether `general.basename` contained "2.5", but that key is written
-        // only by Liquid's QAD quantisation pipeline, so the same checkpoint
-        // took a different code path depending on which quantizer produced the
-        // file. llama.cpp has no equivalent split: every dense generation goes
-        // through one `src/models/lfm2.cpp`. See `crate::models::lfm25`.
-        crate::models::lfm2::run_inference(
-            source.as_ref(),
-            prompt,
-            max_tokens,
-            temperature,
-            n_threads_arg,
-            profile,
-            kv_format,
-            max_context,
-            repetition_penalty,
-            thinking,
-            jinja,
-        )
-    } else if arch == "aion_instruct" {
+    if arch == "aion_instruct" {
         use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
         use crate::models::aion::{prompt::load_template, runtime::AionTextRuntime};
-        use crate::ops::generation_runtime::{GenerationRequest, StdoutSink};
+        use crate::ops::generation_runtime::StdoutSink;
         if chat_template.is_some() {
             return Err(
                 "Aion uses its GGUF chat template; use --chat-template-file to override it".into(),
@@ -196,16 +185,15 @@ pub fn run_inference(
         .with_kv_format(kv_format)
         .with_prefill_batch_size(prefill_batch_size)
         .with_max_context(max_context);
-        let mut request = GenerationRequest::new(tokens, max_tokens);
-        request.sampling.temperature = temperature;
-        request.sampling.repetition_penalty = repetition_penalty;
-        AionTextRuntime::new(options)?.generate_text(&request, &mut StdoutSink, bench, profile)?;
+        let runtime = AionTextRuntime::new(options)?;
+        let request = super::cli_generation_request(tokens, cli, &runtime)?;
+        runtime.generate_text(&request, &mut StdoutSink, bench, profile)?;
         println!();
-        Ok(())
+        return Ok(());
     } else if crate::models::inkling2::is_arch(&arch) {
         use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
         use crate::models::inkling2::runtime::{load_template, render_prompt, InklingTextRuntime};
-        use crate::ops::generation_runtime::{GenerationRequest, StdoutSink, TextRuntime};
+        use crate::ops::generation_runtime::{StdoutSink, TextRuntime};
 
         if chat_template.is_some() {
             return Err("Inkling 2 uses its GGUF template or --chat-template-file".into());
@@ -248,11 +236,10 @@ pub fn run_inference(
         .with_prefill_batch_size(prefill_batch_size)
         .with_max_context(max_context)
         .with_dspark_model(dspark);
-        let mut request = GenerationRequest::new(tokens, max_tokens);
-        request.sampling.temperature = temperature;
-        request.sampling.repetition_penalty = repetition_penalty;
         let started = std::time::Instant::now();
-        let generated = InklingTextRuntime::new(options)?.generate(&request, &mut StdoutSink)?;
+        let mut runtime = InklingTextRuntime::new(options)?;
+        let request = super::cli_generation_request(tokens, cli, &runtime)?;
+        let generated = runtime.generate(&request, &mut StdoutSink)?;
         println!();
         if bench || profile {
             eprintln!(
@@ -262,7 +249,44 @@ pub fn run_inference(
                 started.elapsed().as_secs_f64()
             );
         }
-        Ok(())
+        return Ok(());
+    }
+
+    super::validate_direct_sampling(cli, &arch)?;
+    if arch == "hunyuan-dense" {
+        crate::app::text::run_hunyuan_inference(
+            source.clone(),
+            prompt,
+            max_tokens,
+            temperature,
+            n_threads_arg,
+            profile,
+            kv_format,
+            prefill_batch_size,
+            max_context,
+            repetition_penalty,
+            jinja,
+        )
+    } else if arch == "lfm2" {
+        // LFM2.5 dense shares this path unconditionally. It used to branch on
+        // whether `general.basename` contained "2.5", but that key is written
+        // only by Liquid's QAD quantisation pipeline, so the same checkpoint
+        // took a different code path depending on which quantizer produced the
+        // file. llama.cpp has no equivalent split: every dense generation goes
+        // through one `src/models/lfm2.cpp`. See `crate::models::lfm25`.
+        crate::models::lfm2::run_inference(
+            source.as_ref(),
+            prompt,
+            max_tokens,
+            temperature,
+            n_threads_arg,
+            profile,
+            kv_format,
+            max_context,
+            repetition_penalty,
+            thinking,
+            jinja,
+        )
     } else if arch == "lfm3" {
         crate::models::lfm3::run_inference(
             source.as_ref(),
@@ -398,7 +422,7 @@ pub fn run_inference(
             kv_format,
             repetition_penalty,
             chat_template,
-            thinking,
+            enable_thinking,
             jinja,
         )
     } else {
@@ -596,7 +620,7 @@ pub fn run_interactive(
                         max_tokens,
                         temperature,
                         n_threads_arg,
-                        thinking.unwrap_or_else(|| crate::models::inkling2::is_arch(&arch)),
+                        thinking,
                         false,
                         false,
                         KvFormat::F16,
@@ -682,21 +706,14 @@ pub fn run_interactive_qwen35(
 /// Hy-SimulMT lives on the same GGUF architecture; callers must reject that
 /// checkpoint before reaching here (see the `has_speech_tower` gate in
 /// [`run_inference`]).
-#[allow(clippy::too_many_arguments)]
 fn run_hy_v3_text_inference(
     source: Arc<dyn TensorSource>,
     prompt: &str,
-    max_tokens: usize,
-    temperature: f32,
-    n_threads_arg: usize,
-    bench: bool,
-    kv_format: KvFormat,
+    cli: &CliOptions,
     prefill_batch_size: usize,
-    max_context: usize,
-    repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
 ) -> Result<(), String> {
-    use crate::ops::generation_runtime::{GenerationRequest, StdoutSink, TextRuntime};
+    use crate::ops::generation_runtime::StdoutSink;
     let tokenizer = std::sync::Arc::new(
         crate::core::tokenizer::BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
             .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?,
@@ -704,7 +721,7 @@ fn run_hy_v3_text_inference(
     // Same prompt policy as the `hunyuan-dense` siblings: the GGUF template
     // wins when `--jinja` is given, otherwise the Hy-MT family builder picks
     // the control-token (v1) or raw-passthrough (v2) form from the vocab.
-    let input_tokens = if bench {
+    let input_tokens = if cli.bench {
         tokenizer.encode(
             prompt,
             crate::core::tokenizer::EncodeOptions {
@@ -747,7 +764,7 @@ fn run_hy_v3_text_inference(
         .map(usize::from)
         .unwrap_or(4);
     let pool = std::sync::Arc::new(crate::core::thread_pool::ComputePool::new(
-        crate::app::cli::resolve_thread_count(n_threads_arg, available),
+        crate::app::cli::resolve_thread_count(cli.threads, available),
     ));
     // Build through the same registry the server uses instead of constructing
     // the adapter here: one construction path means the CLI cannot drift from
@@ -758,8 +775,8 @@ fn run_hy_v3_text_inference(
         super::RuntimeOptions {
             compute: crate::compute::ComputePolicy::legacy(),
             threads: 0,
-            kv_format,
-            max_context,
+            kv_format: cli.kv_format,
+            max_context: cli.effective_max_context(),
             prefill_batch_size,
             source,
             pool,
@@ -774,9 +791,7 @@ fn run_hy_v3_text_inference(
             ngram_lookup: crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
         },
     )?;
-    let mut request = GenerationRequest::new(input_tokens, max_tokens);
-    request.sampling.temperature = temperature;
-    request.sampling.repetition_penalty = repetition_penalty;
+    let request = super::cli_generation_request(input_tokens, cli, runtime.as_ref())?;
     runtime.generate(&request, &mut StdoutSink)?;
     println!();
     Ok(())
