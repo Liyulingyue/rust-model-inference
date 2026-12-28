@@ -1,0 +1,98 @@
+{
+  "BF16": {
+    "bytes": 4958912256,
+    "sha256": "fdeec34a74a4c1d64e08d2b452bcd85e322806de2045bd762f69cf3dc68ea496",
+    "tensors": {
+      "BF16": 577,
+      "F32": 233
+    },
+    "layout_sha256": "1a641b40ed327247672a151aa66d3abd8638fbe7535e7b613ed89176d5037c83",
+    "changed_values_vs_source": 0
+  },
+  "F32": {
+    "bytes": 9538921344,
+    "sha256": "cac54acd4bc963732a9e5874a5e3de799d17fb5c43fc437622acdd662dba8689",
+    "tensors": {
+      "F32": 810
+    },
+    "layout_sha256": "82f349dc579865d8e9c950828670a26e6fd56d9f7d4b095437c349c5209beafb",
+    "changed_values_vs_source": 0
+  },
+  "F16": {
+    "bytes": 4958912256,
+    "sha256": "de5642c83feff7c92fffe4082e47426f09d0c8d346d2f8ff66bda620d32245a0",
+    "tensors": {
+      "BF16": 157,
+      "F16": 420,
+      "F32": 233
+    },
+    "layout_sha256": "d3978b232c232fe065a38161b3411952bc1fd80dd36f67bdb22a2ef6c94d41bd",
+    "changed_values_vs_source": 204251
+  },
+  "Q8_0": {
+    "bytes": 2977103616,
+    "sha256": "b1721bc2a10def110e36f13e5ee838c8b833e4d0dd4ada701c54d6eb017a2f46",
+    "tensors": {
+      "BF16": 157,
+      "Q8_0": 420,
+      "F32": 233
+    },
+    "layout_sha256": "0eee8a6f0ae48d25840299f179015b68d940a6e57ae6e7b3b506b030cc79abb6",
+    "changed_values_vs_source": null
+  },
+  "Q4_0": {
+    "bytes": 1920139008,
+    "sha256": "26c3af46d9327fd733331438c30c2d3421238d627495b7fa7891d16460239669",
+    "tensors": {
+      "BF16": 157,
+      "Q4_0": 420,
+      "F32": 233
+    },
+    "layout_sha256": "871d0d8a33221cada3840c5bb4162b93c0b080faf89d728c4b1a2ff9975a0cb3",
+    "changed_values_vs_source": null
+  },
+  "Q4_1": {
+    "bytes": 2052259584,
+    "sha256": "da5966202eae5d7abad94a6076e2130cf824ca4af88bf4afe4319b7c161d4f69",
+    "tensors": {
+      "BF16": 157,
+      "Q4_1": 420,
+      "F32": 233
+    },
+    "layout_sha256": "0cafa17b2aaac408280afe4a09a52b75ce5823ff2d56380093b1fb89b2696f7d",
+    "changed_values_vs_source": null
+  },
+  "Q4_K": {
+    "bytes": 1920139008,
+    "sha256": "25d67a3a0f46b1ddda7130e059f61f0cb9f79757ceec10c40c340d331e79dd80",
+    "tensors": {
+      "BF16": 157,
+      "Q4_K": 420,
+      "F32": 233
+    },
+    "layout_sha256": "461de15d5f550082df450cc03aa0651ff7ad81522adb40fa2d17d4656397cdfe",
+    "changed_values_vs_source": null
+  },
+  "Q5_K": {
+    "bytes": 2184380160,
+    "sha256": "750162c0d17681e499d40784252df84c3cf51a654c3c13ba47489edaf0cfb4a0",
+    "tensors": {
+      "BF16": 157,
+      "Q5_K": 420,
+      "F32": 233
+    },
+    "layout_sha256": "da4f248d67dbab1ede5fd565d29e287c2d7ee60842c7083333d4f0574731bff1",
+    "changed_values_vs_source": null
+  },
+  "Q6_K": {
+    "bytes": 2465136384,
+    "sha256": "497c4ddd54b8c1dfca7edf6a91f82cc079269ceb0eceecaf03f7a69305a97175",
+    "tensors": {
+      "BF16": 157,
+      "Q6_K": 420,
+      "F32": 233
+    },
+    "layout_sha256": "926ac82e14924dd0a2e7028ba91f84b7661afc9fcc1adcbd737e6f55e448696d",
+    "changed_values_vs_source": null
+  }
+}

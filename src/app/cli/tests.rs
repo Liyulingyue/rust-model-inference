@@ -2120,3 +2120,37 @@ fn edgeinstant_voice_cli_routes_and_conflicts() {
     }
     assert!(parse_cli_options(&args(&["rmi", "--edgeinstant-voice"])).is_err());
 }
+
+#[test]
+fn the_text_guard_flag_parses_and_is_off_unless_given() {
+    let without =
+        parse_cli_options(&args(&["rmi", "--model", "m.gguf", "--audio", "a.wav"])).unwrap();
+    assert!(!without.no_text_guard);
+    let with = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "m.gguf",
+        "--audio",
+        "a.wav",
+        "--no-text-guard",
+    ]))
+    .unwrap();
+    assert!(with.no_text_guard);
+}
+
+#[test]
+fn the_json_grammar_flag_parses_and_is_off_unless_given() {
+    let without =
+        parse_cli_options(&args(&["rmi", "--model", "m.gguf", "--audio", "a.wav"])).unwrap();
+    assert!(!without.no_json_grammar);
+    let with = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "m.gguf",
+        "--audio",
+        "a.wav",
+        "--no-json-grammar",
+    ]))
+    .unwrap();
+    assert!(with.no_json_grammar);
+}

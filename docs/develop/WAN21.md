@@ -174,7 +174,7 @@ warp）⇒ 默认档的自注意力 **375.06 s → 137.90 s**；**FFN 的 GELU �
 DiT **慢 18.6×**（3 777.8 s vs 203.0 s）、VAE **慢 8.0×**（493.8 s vs 61.5 s）、合计
 **慢 16.2×** ⇒ **默认档 50 步要 10 h 36 min，官方 PyTorch 约 43 min**。差距在 **kernel 质量**
 上（注意力是 PyTorch 的 flash SDPA，我们是自写 shader；线性层是 cuBLAS 对自写 shader；
-VAE 卷积是 cuDNN 对自写 shader），不在算法上 ⇒ **TODO-144** 记着这件事与该怎么做。
+VAE 卷积是 cuDNN 对自写 shader），不在算法上 ⇒ **TODO-151** 记着这件事与该怎么做。
 
 ## F32 最小样例
 

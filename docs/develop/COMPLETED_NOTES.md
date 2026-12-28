@@ -2420,6 +2420,18 @@ main」的合并结果，那时 main 还没有 paddleocr 的类型 ⇒ 检查看
   **跳过了 `references/`**（它是 gitignore 的参考 checkout，不是我们的代码）
   ⇒ 若将来把它并入主线，这个基线要跟着重算。
 
+#### VoxCPM2 的初始状态（2026-12-16）
+
+| 类型 | 初始值与判定 |
+|---|---|
+| `voxcpm2::codec::convolution::ConvContext` | 空历史表示第一段输入，因果卷积在左侧补零。 |
+| `voxcpm2::codec::{EncodeStageState, EncoderState}` | 新的参考或续写片段没有旧卷积上下文，各阶段从空历史开始。 |
+| `voxcpm2::codec::{DecodeStageState, DecodeState}` | 新音频流的卷积历史和转置卷积尾部均为空，后续分块沿用同一个状态。 |
+| `voxcpm2::network::transformer::Kv` | 空的 K 和 V 表示该层尚未处理任何前缀。 |
+| `voxcpm2::Sampling` | 手写默认值与 OpenBMB 的公开生成接口一致，10 步、CFG 2、最多 4,096 块，未传种子时随机选取。 |
+
+`SpeechRequest` 必须包含非空目标文本，构造时要求调用方提供文本，不实现 `Default`。
+
 ### 4.28 「GPU 策略在 rayon worker 上被查询」这道门，在 release 构建里原本**不存在**
 
 **症状**：测试构建里 GPU 请求是**线程级**的（`GPU_ENABLED_TLS`，`src/ops/float.rs:98`
@@ -4824,7 +4836,7 @@ DiT 与 VAE 在 GPU 上跑）⇒ 候选侧是本仓库的 CLI（`--features pari
 
 ### 4.72 去噪一步的时间分布：注意力慢 2.5 倍是因为每批只提交了 36 个 workgroup
 
-**背景**：TODO-144 记着默认档比官方 PyTorch CUDA 慢一个量级（16.2×），但**没有拆解** ⇒
+**背景**：TODO-151 记着默认档比官方 PyTorch CUDA 慢一个量级（16.2×），但**没有拆解** ⇒
 这一节先把一步拆开，再把拆出来的两处（都能**逐位不变**地改）改掉。
 
 **拆解**（`RMI_WAN_STEP_TIME=1`，新增的开关；默认档 832×480 / 81 帧 / 60 个 block 的一步）：
@@ -4897,7 +4909,7 @@ FFN 的中间量是 **50 亿个元素**（32 760 token × 8 960）⇒ 单线程 
 **记录**：新增 `src/vulkan/wan_bench.rs`（三个 bench：注意力按批次的耗时、投影按形状与
 批次的耗时、以及「投影的批次大小不改数字」的对拍）；`docs/usage/wan21.md` 记
 `RMI_WAN_STEP_TIME=1`；报告 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas`
-段更新 `step_split`；TODO-144 记这一轮的结论与剩下的路线。
+段更新 `step_split`；TODO-151 记这一轮的结论与剩下的路线。
 ### 4.73 默认档的墙钟从 1 218 s 到 572 s：三处主机侧拷贝与一处卷积 kernel
 
 **背景**：§4.72 把去噪一步拆开，发现两处能**逐位不变**地改的地方（注意力的提交粒度、
@@ -4960,7 +4972,7 @@ FFN 的 GELU 在主机侧单线程跑）。这一轮接着那条线往下走：�
 形状与每秒乘加；共享层改了 `LinearExecutor::run_group` 的签名（按引用收缓冲区），
 调用它的模型是 15 个文件，一起改过（**行为不变**：缓冲区的内容与之前一样）。
 
-**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
+**记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
 `RMI_WAN_STEP_TIME=1` 的分段（现在还多一行 GELU）；报告
 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段更新 `step_split`
 （每一段改动的数都在 `stages` 里）。
@@ -5035,7 +5047,7 @@ bench 上 4 224 token 的那一档 **2.133 s → 1.454 s**。
 `src/ops/math/tanh_exact.rs` 新增两个测试（kernel 与库逐位相同、向量与标量逐位相同，
 样本二十六万个值，含库 kernel 分段的每一个边界）。
 
-**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
+**记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
 `RMI_WAN_STEP_TIME=1` 的分段；报告 `tools/oracle/wan21/q4_k_tiled.json` 的
 `default_canvas` 段更新 `step_split`。
 
@@ -5092,7 +5104,7 @@ CLI 的 `--threads` 默认值是 8（`DEFAULT_THREAD_CAP`，那是按语言模�
 一条单独的规矩（`docs/develop/TODO.md` 记着它该怎么定），视频路径要不要另定一个
 线程数，是**另一个决定**。
 
-**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
+**记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/usage/wan21.md` 记
 `RMI_WAN_STEP_TIME=1` 的分段与线程数；报告 `tools/oracle/wan21/q4_k_tiled.json` 的
 `default_canvas` 段更新 `step_split`。
 
@@ -5136,7 +5148,7 @@ VAE 解码 **156.73 s → 140.25 s → 129.66 s**。成片的 SHA-256 **一直�
 `cargo test --features vulkan --lib` **2 661 过 / 6 失败**，失败集合与改动前**逐项一致**
 （z_image ×2、gemma4 asr、yue2 nar noise、attention_value、nemotron_h ssm_scan）。
 
-**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 记解码器这一段；
+**记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 记解码器这一段；
 报告 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段更新 `step_split`。
 
 ### 4.77 默认档的墙钟从 337 s 到 305 s：FFN 的中间量留在设备上
@@ -5200,7 +5212,7 @@ VAE 解码 **156.73 s → 140.25 s → 129.66 s**。成片的 SHA-256 **一直�
 `cargo test --features vulkan --lib` **2 661 过 / 6 失败**，失败集合与改动前**逐项一致**
 （z_image ×2、gemma4 asr、yue2 nar noise、attention_value、nemotron_h ssm_scan）。
 
-**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 与
+**记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 与
 `docs/usage/wan21.md` 记分段；报告 `tools/oracle/wan21/q4_k_tiled.json` 的
 `default_canvas` 段更新 `step_split`。
 
@@ -5266,6 +5278,6 @@ SHA-256 **全程不变** ⇒ **同一个文件**。
 nemotron_h ssm_scan）；`video_gpu_conv3d_matches_cpu_padding_stride_and_partial_tiles`
 （设备卷积对拍 CPU，含 padding、stride、dilation 与不满的 tile）**过**。
 
-**记录**：TODO-144 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 记分支上改掉的
+**记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 记分支上改掉的
 第十五处；`tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段更新
 `step_split`。

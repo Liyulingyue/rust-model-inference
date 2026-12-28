@@ -25,6 +25,8 @@ PiVo-1.4M: --tts --model pivo-F32.gguf --prompt TEXT --out speech.wav [--voice P
 
 Underdog-Woof: --tts --model woof-f32.gguf --prompt TEXT --out speech.wav [--voice juno|mira] [--seed U32] [--temperature 0.5] | English, 24 kHz mono; bundled decoder, no --mmproj; HTTP /v1/audio/speech accepts voice, seed, temperature, normalize and response_format wav|pcm
 
+VoxCPM2 --tts --model VoxCPM2-BF16.gguf (--prompt TEXT | --input FILE|-) --out speech.wav [--instruction STYLE] [--reference WAV] [--ref-audio WAV --ref-text TEXT] [--seed U32] [--steps N] [--cfg-scale F] [--max-tokens PATCHES] | 48 kHz mono, HTTP /v1/audio/speech supports streaming PCM
+
 AuK TTS mode: --model auk-base-f16.gguf --vae auk-vae-f32.gguf [--text-encoder qwen2.5-omni-3b-q8_0.gguf] --prompt \"<TEXT>\" --out speech.wav [--steps N (default 32)] [--resolution SR (default 24000)] [--duration-seconds N (default 1)] [--cfg-scale α (default 2.0)] [--auk-sway α (default -1.0, sway-warped time grid)] [--auk-flash (pin the AuK-Flash recipe: 4 steps, cfg 0, official time grid)] [--instruction \"<voice/style>\" (instruct TTS)] [--ref-audio ref.wav (CFMEdit reference voice with audio tower)] | 24 kHz mono speech generation";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchMode {
@@ -134,6 +136,7 @@ fn dispatch_audio_arch(arch: &str) -> Result<AudioRoute, String> {
         | "paraformer"
         | "audio8_asr_infinite"
         | "cohere_asr_v2"
+        | "funasr_nano"
         | "hy_v3" => Ok(AudioRoute::Asr),
         "qwen2vl" | "qwen3vlmoe" => Ok(AudioRoute::Multimodal),
         "gemma4" => Ok(AudioRoute::Gemma4),
@@ -179,7 +182,7 @@ fn validate_speculative_arch(arch: &str, options: &app::CliOptions) -> Result<()
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{USAGE}\n\nMing Image Design: --model <checkpoint directory or GGUF> --prompt TEXT --out image.png [--width N --height N | --resolution N] [--image reference.png] [--steps N --cfg V --seed N] [--compute cpu|auto|vulkan]\n\nIdol image-to-3D: --image-to-3d --model <Idol directory|self-contained GGUF> [--components <models root, directory only>] --image object.png --out object.ply [--geometry-mode synthetic|real --num-gaussians 262144 --steps 50 --cfg 3 --seed 42]; --compute cpu|auto|vulkan; --serve exposes /v1/3d/generations\n\nAudio enhancement: --enhance --model <RE-USE directory or model.safetensors> --audio input.wav --out output.wav [--compute cpu|auto] [--overwrite] | PCM16 WAV, 8-48 kHz\n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nTessera pixel art: --model <tessera.gguf> --prompt TEXT --out sprite.png [--steps 16] [--cfg 3] [--temperature 1] [--input pixel-options.json] [--seed 0] [--num-samples N] [--preview-dir DIR] [--overwrite] | 16x16 RGBA sprite; a preview is the per-pixel argmax of that step, while the final PNG keeps the confidence-committed sampled colors; outputs and previews are not overwritten unless --overwrite is given; F32/F16/BF16 weights match the official reference exactly, quantized weights change some pixels and how much also depends on the host ISA");
+        println!("{USAGE}\n\nMing Image Design: --model <checkpoint directory or GGUF> --prompt TEXT --out image.png [--width N --height N | --resolution N] [--image reference.png] [--steps N --cfg V --seed N] [--compute cpu|auto|vulkan]\n\nIdol image-to-3D: --image-to-3d --model <Idol directory|self-contained GGUF> [--components <models root, directory only>] --image object.png --out object.ply [--geometry-mode synthetic|real --num-gaussians 262144 --steps 50 --cfg 3 --seed 42]; --compute cpu|auto|vulkan; --serve exposes /v1/3d/generations\n\nAudio enhancement: --enhance --model <RE-USE or VoxLock directory/model.safetensors> --audio input.wav --out output.wav [--compute cpu|auto|vulkan] [--overwrite] | PCM16 WAV; VoxLock requires 16 kHz mono, supports safetensors F32 and ONNX v2 fp32/fp16/int8/int8-full\n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nTessera pixel art: --model <tessera.gguf> --prompt TEXT --out sprite.png [--steps 16] [--cfg 3] [--temperature 1] [--input pixel-options.json] [--seed 0] [--num-samples N] [--preview-dir DIR] [--overwrite] | 16x16 RGBA sprite; a preview is the per-pixel argmax of that step, while the final PNG keeps the confidence-committed sampled colors; outputs and previews are not overwritten unless --overwrite is given; F32/F16/BF16 weights match the official reference exactly, quantized weights change some pixels and how much also depends on the host ISA");
         println!("\nPaddleOCR-VL: --model <safetensors directory or GGUF> --image <path|-> [--prompt OCR:] [--max-tokens N] [--out result.txt --overwrite] [--compute cpu|auto|vulkan]. Use the official task prompt for tables, formulas, charts, seals or spotting.");
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
@@ -207,6 +210,18 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
+    if options.enhance
+        && rust_model_inference::models::audio_enhancement::requires_early_dispatch(&options.model)
+    {
+        app::run_or_exit(app::validate_cli_options(&options));
+        app::run_or_exit(options.validate_compute_mode());
+        let available = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        app::init_rayon_global_pool(app::resolve_thread_count(options.threads, available));
+        app::run_or_exit(app::audio::run_enhancement(&options));
+        return;
+    }
     if options.transcript_mode.is_some() && options.audio.is_none() {
         eprintln!("--transcript-mode requires --audio");
         std::process::exit(2);
@@ -221,7 +236,7 @@ fn main() {
         ));
         return;
     }
-    let source = if options.model.is_file() {
+    let mut source = if options.model.is_file() {
         open_model_source(&options.model, ComponentRole::Llm).ok()
     } else {
         None
@@ -286,6 +301,10 @@ fn main() {
             .is_some_and(rust_model_inference::models::paddleocr_vl::matches_source)
     {
         app::run_or_exit(app::element_recognition::run_cli(&options, source));
+        return;
+    }
+    if let Some(result) = app::try_run_voxcpm2_cli(&options, &mut source) {
+        app::run_or_exit(result);
         return;
     }
     if options.image_upscale {
@@ -1976,6 +1995,7 @@ mod tests {
 
     #[test]
     fn architecture_aware_audio_dispatch_preserves_asr() {
+        assert_eq!(dispatch_audio_arch("funasr_nano").unwrap(), AudioRoute::Asr);
         assert_eq!(dispatch_audio_arch("qwen3vl").unwrap(), AudioRoute::Asr);
         assert_eq!(dispatch_audio_arch("hy_v3").unwrap(), AudioRoute::Asr);
         assert_eq!(

@@ -385,6 +385,7 @@ impl GdnRuntime {
             rows,
             self.scratch,
             false,
+            true,
         )?;
         commands.mark("gdn.qkv");
         self.record_projection(
@@ -396,6 +397,7 @@ impl GdnRuntime {
             rows,
             self.scratch,
             false,
+            true,
         )?;
         commands.mark("gdn.gate");
         // The two small projections read the same bytes too, but the block
@@ -409,6 +411,7 @@ impl GdnRuntime {
             rows,
             self.beta_scratch,
             true,
+            false,
         )?;
         commands.mark("gdn.beta");
         self.record_projection(
@@ -420,6 +423,7 @@ impl GdnRuntime {
             rows,
             self.alpha_scratch,
             true,
+            false,
         )?;
         commands.mark("gdn.alpha");
         // The convolution reads the query, key and value and the scan reads
@@ -516,6 +520,7 @@ impl GdnRuntime {
             rows,
             self.scratch,
             true,
+            false,
         )?;
         commands.mark("gdn.out");
         Ok(())
@@ -538,6 +543,7 @@ impl GdnRuntime {
         rows: usize,
         scratch: ProjectionScratch,
         quantize: bool,
+        deferred: bool,
     ) -> Result<(), VulkanError> {
         let layout = &self.runtime.layout;
         let outputs = [(output, width, width * 4)];
@@ -548,9 +554,11 @@ impl GdnRuntime {
         };
         match projection {
             GdnProjection::Block(bindings) => {
-                if quantize {
+                if quantize || deferred {
                     // The block path quantizes for itself, so it needs the
-                    // scratch of its own.
+                    // scratch of its own. A deferred projection leaves the
+                    // barrier to the caller: the projections write disjoint
+                    // regions and one barrier covers them all.
                     self.runtime.ops.record_weight_matmul_rows_deferred(
                         commands,
                         *bindings,
@@ -816,6 +824,7 @@ mod tests {
                     rows,
                     runtime.scratch,
                     true,
+                    false,
                 )
                 .unwrap();
         });
@@ -830,6 +839,7 @@ mod tests {
                     rows,
                     runtime.beta_scratch,
                     true,
+                    false,
                 )
                 .unwrap();
         });
@@ -866,6 +876,7 @@ mod tests {
                     rows,
                     runtime.scratch,
                     true,
+                    false,
                 )
                 .unwrap();
         });
@@ -880,6 +891,7 @@ mod tests {
                     rows,
                     runtime.beta_scratch,
                     true,
+                    false,
                 )
                 .unwrap();
         });
