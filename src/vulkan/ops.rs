@@ -8672,7 +8672,15 @@ impl<'a> Qwen3Ops<'a> {
             }
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
-            } else if small && f32_small_wide_enabled() && self.f32_small_wide_available {
+            } else if small
+                && f32_small_wide_enabled()
+                && self.f32_small_wide_available
+                // The small kernel's other paths are not the serial one:
+                // a wide sum splits the reduction over eight or sixteen
+                // lanes, and the scalar mode adds a compensation term.
+                // The wide twin implements the serial path only.
+                && push[1] == 0
+            {
                 // The wide-chunk twin of the small kernel: the same
                 // arithmetic and the same result, but the chunk is 256
                 // elements instead of 32 and a workgroup takes eight
@@ -19385,9 +19393,13 @@ mod tests {
                 )
                 .unwrap();
                 // Four bytes per weight element: the float kernels read the
-                // element size from this word.
+                // element size from this word. The reduction word stays zero
+                // so both kernels run their serial path, whatever the host
+                // would pick on its own.
                 small_push[16] = 4;
                 wide_push[16] = 4;
+                small_push[1] = 0;
+                wide_push[1] = 0;
                 let small_grid =
                     row_dispatch(n_out.div_ceil(2), rows.div_ceil(4), &context.limits).unwrap();
                 let wide_grid = row_dispatch(n_out.div_ceil(8), rows, &context.limits).unwrap();
