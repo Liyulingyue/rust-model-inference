@@ -552,6 +552,8 @@ as passing and neither 1% gate has been relaxed.
 ## Server and JEV surfaces
 
 Dory is reachable through the same entry points as the other text models.
+The JEV entries below are this repository's compatibility adaptation over
+Dory's forward pass; Dory itself does not provide JEV.
 
 `src/models/dory/runtime.rs` implements the `TextRuntime` trait that the HTTP
 server holds behind its mutex. Dory's forward API is stateless per call

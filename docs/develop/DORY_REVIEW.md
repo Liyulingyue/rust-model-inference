@@ -20,7 +20,7 @@
 | 前向语义 | ✓ 与参考实现（200 行的 `dory.cpp`）逐项对拍一致，未发现正确性缺陷 |
 | Vulkan 设备路径 | ✓ aarch64 上 5 个硬件测试全过，GPU↔CPU **逐位一致** |
 | 性能 | ✓ 拿到首个基线：设备路径比 CPU 快 **2.7×** |
-| CLI / HTTP / JEV | ✓ 三条入口都实测通（见下表） |
+| CLI / HTTP / JEV（仓库侧兼容改造） | ✓ 三条入口都实测通（见下表） |
 | 提示与后端报告 | F1、F3 已修，F2 的既有 GGUF 覆盖规则保持不变 |
 | 未验收 | 完整 262 144 上下文、模板的工具和 `medium_effort` 分支 |
 
@@ -210,7 +210,8 @@ Dory 的 GGUF 明写 `add_bos_token = false`，参考实现因此**不加** BOS�
 
 旧 CLI 在读到架构前就打印 `backend=partial mode=jev`，服务端也会在启动时打印。
 现在两端对文本评分器共用 `ComputePolicy::has_complete_device_path`。Dory 的单次和分组
-JEV 都用 `run_forward_logits_dory`，能走完整的 Vulkan 前向。缺少完整设备路径的评分器仍有提示。
+JEV（本仓库的兼容改造，Dory 本身不提供 JEV）都用 `run_forward_logits_dory`，能走完整的
+Vulkan 前向。缺少完整设备路径的评分器仍有提示。
 
 架构支持与设备可用性需分开验证。用 `RMI_COMPUTE_TRACE=1` 查看实际前向，
 严格 Vulkan 在缺少 `shaderFloat64` 时返回错误，Auto 可回退 CPU。

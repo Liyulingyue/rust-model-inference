@@ -8,7 +8,8 @@ I used its chat renderer, tokenizer and CPU graph at that commit with the offici
 Q5_K_M file identified in [README.md](README.md). Both graphs used this GGUF's
 four recurrent loops, `per_loop`, F32 KV, batch 32 and four threads. Generation
 used temperature 0 and eight steps. The baseline was `b8f0d40f`. The model and
-its tokenizer stayed fixed throughout.
+its tokenizer stayed fixed throughout. Dory itself does not provide JEV; the JEV
+entries below exercise this repository's compatibility adaptation.
 
 The [HF tokenizer](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16/blob/ee517dd388a9b348890ae1e00dacc5eb4d0c750d/tokenizer.json)
 and [HF template](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16/blob/ee517dd388a9b348890ae1e00dacc5eb4d0c750d/chat_template.jinja)

@@ -1,7 +1,8 @@
 # Dory 1.0 用法
 
 Dory 1.0（`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B`，架构 `dory`）是 4B 文本推理
-模型，带 JEV 单次/分组判定与独立 Vulkan 常驻图。
+模型，带独立 Vulkan 常驻图。Dory 本身不提供 JEV；本仓库为它提供了 JEV 兼容改造
+（复用 Dory 前向做单次/分组标签打分）。
 
 > [模板与数值对拍](../../tools/oracle/dory/chat-validation.md) 记录了参考提交、完整提示和测试方法。
 > 历史硬件结果见 [DORY_REVIEW](../develop/DORY_REVIEW.md)。
@@ -52,7 +53,9 @@ CLI 和 HTTP 默认使用 GGUF 的 `tokenizer.chat_template`。未传 thinking �
 CLI 单轮仍可用 `--chat-template chatml` 选择原来的内置格式，或用 `--chat-template none`
 传入原始文本。缺少有效的内嵌模板时，请指定模板文件或显式选择 CLI 格式。
 
-## 3. JEV 判定
+## 3. JEV 判定（本仓库的兼容改造）
+
+Dory 本身不提供 JEV，下面的判定是本仓库在 Dory 前向上做的兼容改造，不是模型自带能力。
 
 ```sh
 target/release-fast/rust-model-inference --model "$RMI_DORY_Q5_MODEL" \
