@@ -42,4 +42,5 @@ ramp cancels out.
 ## Results
 
 `docs/develop/TODO.md` TODO-149 carries the measured tables (RTX 3060 Ti and
-NVIDIA L20) and the reasoning behind keeping the switch off by default.
+the NVIDIA discrete GPU machine) and the reasoning behind keeping the switch
+off by default.

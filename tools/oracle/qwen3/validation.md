@@ -325,14 +325,14 @@ cargo test --profile release-fast --features vulkan --lib qwen3_f32_kv_contract 
   -- --ignored --nocapture
 ```
 
-## The unstaged Q8_0 kernel on an NVIDIA L20 (2026-12-28)
+## The unstaged Q8_0 kernel on the NVIDIA discrete GPU machine (2026-12-28)
 
 `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` swaps the Q8_0 decode projection for the
 unstaged variant (the activation is read where it is used instead of being
 copied into shared memory first). The arithmetic is unchanged, so the output
 has to stay bitwise identical.
 
-Measured on an NVIDIA L20 (Ada, 48 GB, driver 575.64.03) with the branch
+Measured on the NVIDIA discrete GPU machine (48 GB of VRAM, driver 575.64.03) with the branch
 merged against `main` (`d830c174`). Isolated numbers
 (`q8_cooperative_activation_staging_variants`, staged vs unstaged within one
 run):
