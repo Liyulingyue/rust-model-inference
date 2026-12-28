@@ -87,11 +87,15 @@ shader_names=(
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
+    kv_write_external
     attention_scores
+    attention_scores_external
     softmax
     softmax_exact
     attention_values
+    attention_values_external
     attention_values_f32
+    attention_values_f32_external
     timestral
     bonsai_hadamard
     qwen35_dense_prepare

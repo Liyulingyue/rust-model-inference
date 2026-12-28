@@ -1,8 +1,8 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
 use super::ops::{
     fill_rope_coefficients, ArenaLayout, ArenaRegion, AttentionMode, ExpertSelection, ExternalKv,
-    GpuMatmulMode, GpuMatmulSpec, GpuPrecision, GpuWeightFormat, OperatorBindings, Qwen3Ops,
-    RopeLayout, TokenCommands,
+    ExternalKvCache, GpuMatmulMode, GpuMatmulSpec, GpuPrecision, GpuWeightFormat, KvPlacement,
+    OperatorBindings, Qwen3Ops, RopeLayout, TokenCommands,
 };
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::compute::dense::{run_dense_layer, DenseMatrix, DenseNorm, DenseOp, DenseTensor};
@@ -137,6 +137,7 @@ fn record_dense_layer(
     deepstack_enabled: bool,
     online_f32_attention: bool,
     external_kv: Option<&ExternalKv>,
+    external_cache: Option<&ExternalKvCache>,
 ) -> Result<(), VulkanError> {
     let q_count = config
         .n_head
@@ -263,6 +264,24 @@ fn record_dense_layer(
                     )?;
                 }
                 DenseOp::AppendKv => {
+                    if let Some(cache) = external_cache {
+                        // The cache lives in the layer's own buffer, and the
+                        // rows just written still go to the arena's delta:
+                        // the host reads them back to keep its shadow cache
+                        // in step with the device's.
+                        return cache.record_append(
+                            ops,
+                            commands,
+                            layer_index,
+                            base_position,
+                            rows,
+                            layout.k,
+                            layout.v,
+                            layout.kv_delta_k,
+                            layout.kv_delta_v,
+                            kv_count,
+                        );
+                    }
                     if let Some(cache) = external_kv {
                         return cache.record_append(
                             ops,
@@ -344,6 +363,26 @@ fn record_dense_layer(
                     )?;
                 }
                 DenseOp::Attention => {
+                    if let Some(cache) = external_cache {
+                        // The cache is in the layer's own buffer, so the
+                        // scores, the softmax and the values read it from
+                        // there. The reductions are the ones the arena path
+                        // uses, so the two agree bit for bit.
+                        return cache.record_attention(
+                            ops,
+                            commands,
+                            layer_index,
+                            layout.q,
+                            layout.scores,
+                            layout.attn,
+                            base_position,
+                            config.n_head,
+                            config.n_head_kv,
+                            config.n_embd_head_k,
+                            rows,
+                            config.attention_mode,
+                        );
+                    }
                     // The F16 KV path stores the cache packed two values per
                     // word, so the arena holds half as many bytes for it
                     // (TODO-145).
@@ -1225,6 +1264,7 @@ pub(crate) struct DenseVulkanSession {
     context: &'static VulkanContext,
     ops: Qwen3Ops<'static>,
     external_kv: Option<ExternalKv>,
+    external_cache: Option<ExternalKvCache>,
     _buffers: UploadedBuffers,
     layers: Vec<LayerBindings>,
     output_norm: OperatorBindings,
@@ -1357,7 +1397,8 @@ impl DenseVulkanSession {
                 "dense Vulkan requires shaderFloat16".into(),
             ));
         }
-        let build_layout = |external_kv| {
+        let kv_is_f16 = matches!(config.attention_mode, AttentionMode::PreparedF16);
+        let build_layout = |placement| {
             ArenaLayout::build_rows_with_attention(
                 config.n_embd,
                 config.n_ff,
@@ -1370,28 +1411,53 @@ impl DenseVulkanSession {
                 max_rows,
                 config.n_deepstack_layers,
                 f32_resident,
-                external_kv,
-                matches!(config.attention_mode, AttentionMode::PreparedF16),
+                placement,
+                kv_is_f16,
             )
         };
-        let mut layout = build_layout(false)?;
+        let mut layout = build_layout(KvPlacement::Arena)?;
         let extra_bytes = if compact_top1 { size_of::<f32>() } else { 0 };
-        let external = f32_resident
-            && layout.total_size().saturating_add(extra_bytes) > context.max_storage_buffer_range();
+        let over_limit =
+            layout.total_size().saturating_add(extra_bytes) > context.max_storage_buffer_range();
+        let external = f32_resident && over_limit;
+        // The KV cache grows with the capacity, so a long context does not fit
+        // in the arena: the cache moves out of it, one buffer per layer, and
+        // each of those stays below the cap (TODO-145).
+        //
+        // The external cache is only taken when the arena does not fit, which
+        // no test can arrange on a real device, so the gate asks for it. The
+        // resident decoder has its own external KV and keeps its own rule.
+        let forced = !f32_resident && std::env::var("RMI_VULKAN_FORCE_EXTERNAL_KV").is_ok();
+        let placement = if !over_limit && !forced {
+            KvPlacement::Arena
+        } else if f32_resident {
+            KvPlacement::External { keep_delta: false }
+        } else if kv_is_f16 {
+            // The decoder's two-pass attention reads the cache from per-layer
+            // buffers, so the F16 cache moves out. The F32 KV mode has its
+            // own kernels and stays in the arena.
+            KvPlacement::External { keep_delta: true }
+        } else {
+            KvPlacement::Arena
+        };
         if external {
             if config.n_embd_head_k > 128 {
                 return Err(VulkanError::UnsupportedShape(
                     "external F32 KV attention requires head_dim <= 128".into(),
                 ));
             }
-            layout = build_layout(true)?;
+        }
+        let external_cache_planned =
+            matches!(placement, KvPlacement::External { keep_delta: true });
+        if placement != KvPlacement::Arena {
+            layout = build_layout(placement)?;
         }
         let descriptor_capacity = config
             .n_physical_layer
             .checked_mul(if f32_resident {
                 10 + usize::from(external)
             } else {
-                9
+                9 + usize::from(external_cache_planned)
             })
             .and_then(|count| count.checked_add(3))
             .ok_or(VulkanError::OutOfMemory)?;
@@ -1451,6 +1517,9 @@ impl DenseVulkanSession {
             .ok_or(VulkanError::OutOfMemory)?;
         let external_kv = external
             .then(|| ExternalKv::new(&mut ops, config.n_layer, capacity, kv_count))
+            .transpose()?;
+        let external_cache = external_cache_planned
+            .then(|| ExternalKvCache::new(&mut ops, config.n_layer, capacity, kv_count, kv_is_f16))
             .transpose()?;
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
@@ -1566,6 +1635,7 @@ impl DenseVulkanSession {
             context,
             ops,
             external_kv,
+            external_cache,
             _buffers: buffers,
             layers,
             output_norm,
@@ -1928,6 +1998,7 @@ impl DenseVulkanSession {
                 extra.deepstack.is_some(),
                 self.f32_resident,
                 self.external_kv.as_ref(),
+                self.external_cache.as_ref(),
             )?;
             // The end of a loop but not the end of the model: the residual
             // stream is RMS-normalised before the next loop reads it.
