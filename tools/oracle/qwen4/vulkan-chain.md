@@ -1021,6 +1021,87 @@ workgroup ✓，96% 的设备闲着 ✓，带宽只有 ~40 GB/s ✓（上限 ~25
 （TODO 里那条「dense GEMM kernel 本身（M 小的时候的 tiling / split-K）」✓ 就是
 这件事 ✓）。
 
+#### 2026-12-25：lane-row Q8_0 kernel（已落地）
+
+**更正上一条的分析（Q8_0 的实际路径）**：在实测的 main 上，这个形状（单 token、
+256 输出行、无专家选择）的 Q8_0 投影并不走 `q8_matmul_grouped` 的 4 workgroup
+路径，而是被 `record_linear_dispatch_inner` 切到 `q8_matmul_cooperative_dp4a`
+（2 行/workgroup、DP4A）；`hc.lowrank` mark 实测 36.5 µs/次（含 quantize+inject+
+down，约 61 GB/s）—— 仍然远低于 ~250 GB/s 上限，但「4 个 workgroup」这个数字
+不适用于这个形状。原来引的 `q5_0_matmul.comp` 是 k-quant 的例子，不是 Q8_0
+这里的 kernel。
+
+**做法**：新增 `shaders/glsl/q8_matmul_lane_row.comp`（+ `_dp4a` 变体，设备支持
+integer dot product 时原位替换）：1 个输出行 1 个 workgroup，64 lane 并行算每块
+的 int 点积，lane 0 按块号顺序做 float 累加（NEON 用 `fma`、scalar 用 `+`，
+与 CPU 契约逐位同序）；每块按 9 个连续 word 读（f16 scale + 32 B 体），每 256 块
+一个 chunk（共享内存 2 KiB）。选择门槛：单 token、无专家选择、`q8_dot_mode()!=8`、
+输出行数 `< 2048`；开关 `RUST_GPU_Q8_LANE_ROW=0`（默认开）。
+旧路径保留为回退，语义不变。
+
+**实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）**：
+- GPU 时间戳（8 token，同窗口）：`hc.lowrank` mark 2776 → 1816 µs（36.5 → 23.9
+  µs/次，-34.6%）；临时拆 mark 得纯 down 18.4 µs/次 ≈ **121 GB/s**；`gdn.beta/alpha`
+  418/410 → 347/335 µs。
+- 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：旧 **45.475** → 新 **43.867 ms/token**
+  （**-3.54%**）。
+- 验证：新增夹具 `vulkan_q8_lane_row_matches_grouped_bits` 与旧 kernel 逐位相同
+  （5 组形状 × rows 1/3 × mode 0/1；scalar 用 `RUST_GPU_DP4A=0` 也过）；qwen4 夹具
+  19/19；行为门禁 8/8（SHARED=0 / SHARED=1 SCALE=host / SHARED=1 SCALE=device）；
+  lib 套件仍是基线 6 失败。
+- 放弃的尝试：权重先 staging 到 shared 再算，结果 `hc.lowrank` 反而回到 2820 µs
+  窗口（bank conflict + 额外 barrier），没有采用。
+
+#### 2026-12-28：router 的 F32 投影（已落地）
+
+**更正 2026-12-21 那条对 router 的判断**（两处不对）：
+1. router 的权重在 GGUF 里是 **F32**（`ffn_gate_inp.weight` = `[2048, 256]` F32，
+   **2.1 MB**，不是 Q8_0 的 0.56 MB），设备上走的是 **F32 的 float kernel**
+   （`float_matmul_small.comp`），不是专家 kernel；而它的慢**不是 dispatch 的延迟**
+   ——夹具里 20 次背靠背 dispatch，每次仍要 41–48 µs。
+2. 「8 扇区放大**在不改变归约顺序的前提下修不掉**」：**前半句是真的**（权重上传时
+   转置成 `[n_in][n_out]`，两个列的 8 字节只占 32 字节扇区的四分之一），**后半句
+   是错的**。
+
+那一版 kernel 每个 workgroup 只吃 **2 个输出列**、每个 chunk 只有 **32 个元素**，
+一行 2048 宽要走 **64 个 chunk**，每个 chunk 两次 barrier 加一次内存往返 →
+**57.8 µs/次**（≈ 36 GB/s）。
+
+**做法**：新增 `shaders/glsl/float_matmul_small_wide.comp`：
+- 一个 workgroup 吃 **8 个输出列**（= 一个 32 字节扇区，扇区吃满），
+  **256 个 invocation**（8 列 × 32 个 k-lane，设备上的并行度和小 kernel 一样）；
+- 每个 chunk **256 个元素**，且**下一个 chunk 预取进寄存器** → 一行只等一次内存
+  往返；
+- **归约顺序一字未改**：一列的 32 个 lane 仍各持一组 k、仍是同一棵归约树、仍是同样
+  的 fma 链 → 与旧 kernel **逐位相同**（router 的末位决定选哪些专家，动不得）。
+
+设备不支持 256 invocation 时该 pipeline 走占位 shader、录制器改用小 kernel；开关
+`RUST_GPU_F32_SMALL_WIDE=0` 可关（默认开）。
+
+**实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）**：
+- 夹具（2048→256，20 次背靠背 dispatch）：**41–48 µs → 18.9 µs**（2.1 MB →
+  **110.9 GB/s**）；
+- GPU 时间戳（8 token，同窗口 x43）：`moe.router` 2483.6 → **1595.5 µs**
+  （**57.8 → 37.1 µs/次，-36%**）；
+- 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：只带 Q8 lane-row 的二进制 **44.053** →
+  加上本条 **43.129 ms/token**（**-2.10%**）；相对 main：合并前（基线 849a9b91）
+  **45.129 → 43.078 ms/token**（**-4.54%**），合并 main（0c955658）后两次 6 轮 A/B
+  重测 **45.560 → 43.197**（-5.19%）与 **45.548 → 43.334**（-4.86%），合并 main
+  （0f73eb1b）后两次 6 轮 A/B 重测 **45.149 → 42.835**（-5.13%）与
+  **45.392 → 42.929**（-5.43%）。
+
+**只在顺序归约上启用**（`push[1] == 0`）：小 kernel 的另两条路（宽 sum 把归约拆成
+8/16 条 lane、scalar 模式的补偿项）的算术与本 kernel 不同 → 那些主机上仍走小 kernel。
+
+**验证**：夹具 `vulkan_f32_small_wide_matches_small_bits` 逐位相同；qwen4 夹具 19/19；
+lib 套件 **2774 passed / 7 failed**（与 main 0f73eb1b 的稳定失败完全相同 —— main 多出的
+`recurrent_ssm_gpu_repeat_interleave_preserves_default_head_layout` 单跑通过，是整套
+跑时的抖动）；行为门禁 8/8 三个变体（SHARED=0 / SHARED=1 SCALE=host /
+SHARED=1 SCALE=device）。
+
+**试过但放弃**：「2 列 + 512 元素 chunk」（58 → 44 µs）、「8 列 + 64 invocation」
+（**135 µs** —— 网格只剩 32 个 workgroup，并发不够）。
+
 ## 还没做到的
 
 1. **一次提交覆盖多层**。现在的两次提交是 host 的稀疏注意力切出来的：Q/K/V 要回 host 做
@@ -1064,6 +1145,12 @@ RUST_GPU_SUBMIT_TRACE=1 <cli> --model <gguf> --max-tokens 2 --compute auto
 
 # host 侧的分账（注意力 / MoE / HC / 词表投影）
 RMI_QWEN4_STAGE_TRACE=1 <cli> --model <gguf> --prompt '你好' --max-tokens 32 --compute cpu
+
+# 关闭 lane-row Q8_0 kernel（默认开；用于 A/B 回退）
+RUST_GPU_Q8_LANE_ROW=0 <cli> --model <gguf> --compute auto ...
+
+# 关闭宽 chunk 的 F32 投影（默认开；用于 A/B 回退）
+RUST_GPU_F32_SMALL_WIDE=0 <cli> --model <gguf> --compute auto ...
 
 # 逐层 mixed 行对拍（CPU vs 设备链）
 RMI_PARITY_TRACE=$OUT/cpu.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \
