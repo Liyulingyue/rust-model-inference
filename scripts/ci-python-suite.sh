@@ -16,7 +16,7 @@
 #   unittest found 371. `--import-mode=importlib` is required: several
 #   directories hold a `test_convert.py`, and the default import mode
 #   cannot import two modules with the same basename.
-# * the two **oracle** directories whose helpers use relative imports
+# * the **oracle** directories that use package imports
 #   (`from .oracle import ...`) also go to pytest: a relative import needs
 #   a package, and pytest imports them as `tools.oracle.<dir>.<module>`.
 # * the other **oracle** directories import their siblings by bare name
@@ -110,8 +110,8 @@ tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
 
-# The oracle directories whose helpers use **relative** imports (`from
-# .oracle import ...`). Those only resolve when the directory is imported as
+# Oracle tests using package imports. Relative imports (`from .oracle
+# import ...`) only resolve when the directory is imported as
 # a package, and `unittest discover -s <dir>` imports it as a *top level*
 # module -- so it fails with "attempted relative import with no known
 # parent package". pytest imports it as `tools.oracle.<dir>.<module>`, which
@@ -123,6 +123,7 @@ done <<'PYTEST_DIRS'
 tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02
+tools/oracle/unimerge
 PYTEST_DIRS
 
 # The oracle directories whose tests import their siblings by **bare** name

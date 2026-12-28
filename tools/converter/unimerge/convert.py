@@ -15,20 +15,23 @@ QUANTIZED = ("q4_0", "q4_1", "q2_k", "q3_k_m", "q4_k_m", "q5_k_m", "q6_k", "iq4_
 
 
 def quantize_args(fmt, size):
-    # Q2_K needs higher precision on attention, SSM and FFN up projections.
+    # Q2_K needs higher precision on attention, SSM and FFN projections.
     args = []
     if fmt == "q2_k":
-        args = ["--tensor-type", "(attn_|ssm_)=q4_k", "--tensor-type", "ffn_up=q3_k"]
+        ffn = "(ffn_up|ffn_down)=q4_k" if size == "9B" else "ffn_up=q3_k"
+        args = ["--tensor-type", "(attn_|ssm_)=q4_k", "--tensor-type", ffn]
     if size == "2B" and fmt == "q4_0":
         args = ["--tensor-type", "attn_qkv=q5_k"]
     if size == "2B" and fmt == "q4_1":
         args = ["--tensor-type", "(ssm_out|ffn_up|ffn_down)=q5_k", "--tensor-type", "attn_qkv=q6_k"]
     # Only 9B has an untied input embedding. See the calibration in validation.md.
     if size == "9B" and fmt in ("q2_k", "q3_k_m", "q4_k_m", "q5_k_m", "q6_k", "iq4_xs"):
-        embedding = {"q2_k": "q5_k", "iq4_xs": "q6_k"}.get(fmt, "q8_0")
+        embedding = "q6_k" if fmt in ("q2_k", "iq4_xs") else "q8_0"
         args.extend(["--token-embedding-type", embedding])
         if fmt == "q3_k_m":
             args.extend(["--tensor-type", "(attn_|ssm_)=q5_k"])
+        if fmt == "q4_k_m":
+            args.extend(["--tensor-type", "(attn_qkv|ssm_)=q5_k"])
         if fmt == "q6_k":
             args.extend(["--tensor-type", "(attn_qkv|ssm_)=q8_0"])
     return args

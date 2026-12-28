@@ -61,7 +61,9 @@ WORK="target/uni-runs/$NAME/$FMT"
 - 每种策略分别调用 CLI、普通 HTTP、SSE 和两端的 A/B JEV。验证实际 decoder 后端和设备提交。每个目录的 `report.json` 包含哈希、token、输出、分数、计时和后端。参考 logits 保存在 `text.*.f32`、`image.f32`、`video.f32`。CPU 和 Auto 副本分别保存在 `cpu.*.f32`、`auto.*.f32`，`actual.*.f32` 最后由严格 Vulkan 写入。
 - 文本探针使用 8 线程、batch 128、上下文 1024。视觉参考和 logits 探针使用 batch 64、上下文 128。CLI 和 HTTP 使用 8 线程、batch 64、上下文 512，均为 F32 KV、温度 0、关闭思考。图片、视频输入与 JEV 的实际参数和请求体可在 [entries](verify.py) 查到。
 
-`verify.py` 还会用同一份 GGUF 和 llama.cpp 复算 JEV，记录在 `weights.tsv` 的 `video_jev_A`。`video-jev.json` 保存经官方 tokenizer 逐项核对的 106 个 token，包括系统提示、时间戳、帧对和选项 JSON。A 为红色，B 为蓝色。对 A、B 的两个 logit 单独做 softmax。
+`verify.py` 还会用同一份 GGUF 和 llama.cpp 复算视频 JEV，记录在 `weights.tsv` 的 `video_jev_A`。`video-jev.json` 保存经官方 tokenizer 逐项核对的 106 个 token，包括系统提示、时间戳、帧对和选项 JSON。A 为红色，B 为蓝色。
+
+探针的 `video-jev` 模式通过生产代码构造评分提示，核对所有 token，再保存 `{cpu,auto,vulkan}.video-jev.f32`。先从 A、B 的两个 logit 计算 softmax，核对 CLI 与 HTTP 的概率。再将 248320 个 logit 分别与 `video-jev.f32` 和 CPU 输出比较。逐项结果在 `video-scores.json`，汇总见 [video_scores.tsv](video_scores.tsv)。`numeric` 检查相对 L2、KL 和入口概率误差。实际选项是否正确、两种实现是否选到同一项另外统计。
 
 ## 官方处理器
 
@@ -99,7 +101,7 @@ score_model --model "$Q" --kl-divergence
 
 对照组由 `llama-quantize --tensor-type '(attn_|ssm_)=q4_k' "$BF" "$CANDIDATE" Q2_K 8` 生成。其他候选分别增加一个 `--tensor-type`，取值为 `ffn_down=q4_k`、`ffn_gate=q3_k` 或 `ffn_up=q3_k`。
 
-9B 也使用同一段校准文本。对照组使用相同的 Q2_K 混合设置和其他档位的 llama.cpp 默认值。对比组按[转换器](../../converter/unimerge/convert.py)的 `quantize_args` 增加 `--token-embedding-type` 或 `--tensor-type`。所有对比均使用同一检查点的 BF16 权重作为基准。问答与校准用的段落互不重复，按上面的无思考模板传给 `target/uni-text`，贪心生成最多八步并比较首步全词表 KL。四个问答如下。
+9B 也使用同一段校准文本。Q2_K 对照组设置 `(attn_|ssm_)=q4_k` 和 `ffn_up=q3_k`，其他档位的对照组使用 llama.cpp 默认值。对比组按[转换器](../../converter/unimerge/convert.py)的 `quantize_args` 增加 `--token-embedding-type` 或 `--tensor-type`。所有对比均使用同一检查点的 BF16 权重作为基准。问答与校准用的段落互不重复，按上面的无思考模板传给 `target/uni-text`，贪心生成最多八步并比较首步全词表 KL。四个问答如下。
 
 | 提示 | 预期答案 |
 | --- | --- |
@@ -107,6 +109,8 @@ score_model --model "$Q" --kl-divergence
 | 中国的首都是哪个城市？只回答城市名。 | 北京 |
 | Which day follows Tuesday? Answer with one word. | Wednesday |
 | Return only the lowercase form of the word HELLO. | hello |
+
+复查 9B Q2_K 和 Q4_K_M 时，先在 General 上筛选。Q2_K 首版在对照组上增加 `--token-embedding-type q5_k`，最终改为 `q6_k`，并将 FFN 规则替换为 `(ffn_up|ffn_down)=q4_k`。Q4_K_M 首版只设 `--token-embedding-type q8_0`，新配置再加 `--tensor-type '(attn_qkv|ssm_)=q5_k'`。先检查视频 JEV 的全词表分布，通过后对照文本四步、图像及视频首步。选定的设置还需在 DomainMix 上重复验证。四道问答使用 3 个 CPU 线程，生成与视频 JEV 对齐使用 8 个。
 
 对比 2B 的 Q4_0 和 Q4_1 时，复用同一个 BF16 基准文件、校准段落和四道问答。候选用 `llama-quantize --tensor-type "$RULE" "$BF" "$CANDIDATE" Q4_1 8` 导出。Q4_0 改用对应格式。若有两条规则，分别传入两个 `--tensor-type`。默认组省略此参数。每个候选还按计数提示自由生成最多 32 个 token，检查顺序和遗漏。
 
@@ -137,6 +141,12 @@ RMI_AGREEMENT_MODEL="$MODEL" RMI_AGREEMENT_MMPROJ="$MM" \
 
 检查 MTP 时在常规 CLI 计数命令和服务端启动命令中增加 `--mtp-draft 2`。固定同一条计数提示，关闭思考，温度 0，生成上限 4。比较 CLI、HTTP 和 SSE 与普通贪心解码。检查标准错误日志的 `[mtp]` 和 `MTP speculative decode` 中的轮数、接受数与总草稿数。非零温度、带图或视频的生成请求应在流开始前失败。视频 JEV 只用预填充，仍应返回与普通服务端相同的概率。
 
+## 独立计时
+
+[开发说明中的计时表](../../../docs/develop/UNIMERGE.md#验证与性能)只使用三套 DomainMix Q8_0。为排除写文件和视觉计算的影响，使用两份临时探针源码。把 `llama_logits.cpp` 中计算 `seconds` 的语句移到取出 logits 并检查指针之后、创建输出文件之前。Rust 探针在打印 `text` 计时并退出文本会话后结束，省略图像和视频循环。编译选项沿用上文。
+
+参考端用 `INKLING_LLAMA_BATCH=1 target/uni-text "$MODEL" "$WORK/prompt" "$WORK/repeat" 4 8 f32`。Rust 端用 `RMI_COMPUTE_TRACE=1 target/uni-probe-full "$MODEL" "$MM" "$WORK" "$POLICY"`，策略依次取 `cpu` 和 `vulkan`。请在单独的工作副本运行，避免覆盖原始对照文件。固定原始文本和后续三个参考 token，核对每步首选 ID、全词表相对 L2 和 KL，并检查后端及提交计数。三个实现各预热一次，随后每轮各执行一次，六轮覆盖三者的所有排列。统计预填充时间和三步解码合计时间的中位数。
+
 ## 汇总
 
 全部检查点和格式完成后，用任一已校验的模型目录提供共用的 `tokenizer.json`。汇总使用每种权重的独立目录。缺失报告、后端未命中或张量不匹配时应先检查对应日志。
@@ -145,6 +155,6 @@ RMI_AGREEMENT_MODEL="$MODEL" RMI_AGREEMENT_MMPROJ="$MM" \
 .venv/bin/python tools/oracle/unimerge/summarize.py target/uni-runs "$SRC" target/uni-summary
 ```
 
-汇总时再次核对分词器哈希、两种合并版本的同档张量布局、实际存储类型，以及各低比特版本复用的 BF16 投影器哈希。每个组合都要有完整的后端与服务端记录。`verify.py` 遇到贪心分叉时会在写完报告后以非零状态退出。汇总保留这些差异，不会把运行中断或缺少数据算作完成。
+汇总时再次核对分词器哈希、两种合并版本的同档张量布局、实际存储类型，以及各低比特版本复用的 BF16 投影器哈希。每个组合都要有完整的后端、服务端和视频评分记录。请保留原始 logits，汇总时会重算视频评分的全词表误差和入口概率差，再与原报告的判定核对。`verify.py` 遇到贪心分叉时会在写完报告后以非零状态退出。汇总保留这些差异，不会把运行中断或缺少数据算作完成。
 
 `matrix.tsv` 逐项区分推理实现与验证结果。`weights.tsv` 包含哈希、类型分布和相对 BF16 的损失。`tokens.json` 保存共用的提示 ID。`differences.json` 列出未通过的检查项、首次分叉及可用的延长续写。`continuations.tsv` 保存延长到 32 个 token 的参考与三种 Rust 输出，换行记成 `\n`。`performance.json` 保存各档同机计时。

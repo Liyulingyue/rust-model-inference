@@ -59,7 +59,7 @@ checkpoint	main	reference	cpu	auto	vulkan
 9B-DomainMix-16in1	q4_1	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.
 9B-DomainMix-16in1	q2_k	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.
 9B-DomainMix-16in1	q3_k_m	One, two, three, four, five.	1. One\n2. Two\n3. Three\n4. Four\n5. Five	One, two, three, four, five.	One, two, three, four, five.
-9B-DomainMix-16in1	q4_k_m	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.
+9B-DomainMix-16in1	q4_k_m	1. One\n2. Two\n3. Three\n4. Four\n5. Five	1. One\n2. Two\n3. Three\n4. Four\n5. Five	1. One\n2. Two\n3. Three\n4. Four\n5. Five	1. One\n2. Two\n3. Three\n4. Four\n5. Five
 9B-DomainMix-16in1	q5_k_m	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.
 9B-DomainMix-16in1	q6_k	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.
 9B-DomainMix-16in1	iq4_nl	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.	One, two, three, four, five.

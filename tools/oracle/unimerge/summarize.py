@@ -6,10 +6,9 @@ import json
 from pathlib import Path
 import re
 
-import numpy as np
 from tokenizers import Tokenizer
 
-from verify import KINDS, POLICIES, assess, compare, complete_count
+from verify import KINDS, POLICIES, assess, assess_video_score, compare, complete_count, probability_a
 from tools.converter.unimerge.convert import DIRECT, QUANTIZED, digest, load_manifest
 
 
@@ -42,6 +41,7 @@ def summarize(root, source, out):
     assert [tokenizer.encode(c, add_special_tokens=False).ids for c in "AB"] == [[32], [33]]
     matrix, weights, timing, differences = [], [], {}, {}
     continuations = []
+    video_scores = []
     layouts = {}
     prompts = {}
     for name in manifest["models"]:
@@ -95,11 +95,20 @@ def summarize(root, source, out):
                 artifact.extend([f"{diff['rel_l2']:.8g}", f"{diff['kl']:.8g}"])
             jev = read(work / "video-jev.json")
             assert len(jev) == 106 and jev == prompts.setdefault("video_jev_prompt", jev)
-            score = np.fromfile(work / "video-jev.f32", dtype="<f4")
-            assert score.shape == (248320,) and np.isfinite(score).all()
-            a, b = score[32:34].astype(np.float64)
-            artifact.append(f"{np.exp(a - np.logaddexp(a, b)):.8g}")
+            reference_a = probability_a(work / "video-jev.f32")
+            artifact.append(f"{reference_a:.8g}")
             weights.append(artifact)
+            scores = read(work / "video-scores.json")
+            assert set(scores) == set(POLICIES)
+            for policy in POLICIES:
+                submits = scores[policy]["submissions"]
+                score = assess_video_score(work, policy, runs[policy]["entries"]["video"], submits)
+                assert score["within_limits"] == scores[policy]["within_limits"], (work, policy)
+                metrics = [score[side][key] for side in ("reference", "cpu") for key in ("rel_l2", "kl")]
+                video_scores.append([
+                    short, fmt, policy, submits, "pass" if score["within_limits"] else "fail",
+                    *(f"{v:.8g}" for v in [reference_a, score["A"], score["delta"], *metrics]),
+                ])
             extended = read(work / "divergence.json")
             for policy in ("reference", *POLICIES):
                 assert complete_count(extended[policy]), (short, fmt, policy, extended[policy])
@@ -118,6 +127,7 @@ def summarize(root, source, out):
                         differences[f"{key}/{kind}/{policy}"] = detail
 
     assert len(weights) == len(timing) == len(manifest["models"]) * len(DIRECT + QUANTIZED)
+    assert len(video_scores) == len(weights) * len(POLICIES)
     assert len(matrix) == len(weights) * len(POLICIES) * len(KINDS)
     out.mkdir(parents=True, exist_ok=True)
     for file, header, rows in [
@@ -125,6 +135,8 @@ def summarize(root, source, out):
          "cli_submits jev_submits server_submits probe_submits reference_ids forced_ids cli http sse "
          "cli_A http_A jev_delta max_abs rel_l2 kl vs_cpu_rel_l2 vs_cpu_kl", matrix),
         ("continuations", "checkpoint main reference cpu auto vulkan", continuations),
+        ("video_scores", "checkpoint main requested probe_submits numeric reference_A rust_A "
+         "entry_delta rel_l2 kl vs_cpu_rel_l2 vs_cpu_kl", video_scores),
         ("weights", "checkpoint main vision main_bytes main_sha256 main_layout main_types "
          "vision_bytes vision_sha256 vision_layout vision_types "
          "text_rel_l2 text_kl image_rel_l2 image_kl video_rel_l2 video_kl video_jev_A", weights),

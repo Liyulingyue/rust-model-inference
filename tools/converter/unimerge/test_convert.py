@@ -31,12 +31,16 @@ class SourceTests(unittest.TestCase):
     def test_9b_mixed_precision(self):
         base = quantize_args("q2_k", "2B")
         self.assertEqual(quantize_args("q2_k", "4B"), base)
-        self.assertEqual(quantize_args("q2_k", "9B"), base + ["--token-embedding-type", "q5_k"])
+        self.assertEqual(quantize_args("q2_k", "9B"), [
+            "--tensor-type", "(attn_|ssm_)=q4_k",
+            "--tensor-type", "(ffn_up|ffn_down)=q4_k",
+            "--token-embedding-type", "q6_k",
+        ])
         self.assertEqual(quantize_args("iq4_xs", "9B"), ["--token-embedding-type", "q6_k"])
         q8 = ["--token-embedding-type", "q8_0"]
-        for fmt in ("q4_k_m", "q5_k_m"):
-            self.assertEqual(quantize_args(fmt, "9B"), q8)
         self.assertEqual(quantize_args("q3_k_m", "9B"), q8 + ["--tensor-type", "(attn_|ssm_)=q5_k"])
+        self.assertEqual(quantize_args("q4_k_m", "9B"), q8 + ["--tensor-type", "(attn_qkv|ssm_)=q5_k"])
+        self.assertEqual(quantize_args("q5_k_m", "9B"), q8)
         self.assertEqual(quantize_args("q6_k", "9B"), q8 + ["--tensor-type", "(attn_qkv|ssm_)=q8_0"])
         for fmt in ("q4_0", "q4_1", "iq4_nl"):
             self.assertEqual(quantize_args(fmt, "9B"), [])

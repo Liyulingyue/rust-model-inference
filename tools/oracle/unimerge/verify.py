@@ -26,6 +26,7 @@ from tools.oracle.nariq.fixtures import video as make_video
 
 
 POLICIES = ("cpu", "auto", "vulkan")
+LIMITS = {"rel_l2": .20, "kl": .05}
 KINDS = ("text", "image", "video")
 TEXT = "Count from one to five in English."
 IMAGE = "What color is the image? Answer with one word."
@@ -135,6 +136,7 @@ def compare(ref, actual):
 
     a, b = [np.fromfile(p, dtype="<f4").astype(np.float64) for p in (ref, actual)]
     assert a.shape == b.shape == (248320,) and np.isfinite([a, b]).all()
+    assert np.any(a), f"zero reference norm in {ref}"
     x, y = log_probs(a), log_probs(b)
 
     def leading(values):
@@ -328,7 +330,7 @@ def assess(data, tokenizer, policy, kind):
     assert all(0 <= v <= 1 for pair in jev for v in pair)
     assert all(abs(sum(pair) - 1) < 1e-5 for pair in jev)
     delta = max(abs(a - b) for a, b in zip(*jev))
-    limits = {"rel_l2": .20, "kl": .05}
+    limits = LIMITS.copy()
     if policy != "cpu":
         limits.update({"cpu_" + k: value for k, value in limits.items()})
     keys = ["max_abs", *limits]
@@ -407,6 +409,7 @@ def diagnose_text(data, model, tokenizer, work):
 
 
 def video_choice(model, mmproj, tokenizer, work):
+    assert [tokenizer.encode(c, add_special_tokens=False).ids for c in "AB"] == [[32], [33]]
     choice = json.loads(run(
         ["target/uni-media", model, mmproj, work / "video-jev.f32", work / "video.rgb", "--jev"],
         work / "video-jev.log",
@@ -420,6 +423,41 @@ def video_choice(model, mmproj, tokenizer, work):
     )
     assert len(ids) == 106 and ids == tokenizer.encode(prompt, add_special_tokens=False).ids
     (work / "video-jev.json").write_text(json.dumps(ids))
+
+
+def probability_a(path):
+    scores = np.fromfile(path, dtype="<f4")
+    assert scores.shape == (248320,) and np.isfinite(scores).all()
+    a, b = scores[32:34].astype(np.float64)
+    return float(np.exp(a - np.logaddexp(a, b)))
+
+
+def assess_video_score(work, policy, entry, submits):
+    log = work / f"probe-{policy}-video-jev.log"
+    assert decoder_devices(log.read_text()) == ["Cpu" if policy == "cpu" else "Vulkan"]
+    assert (submits == 0 if policy == "cpu" else submits > 0)
+    out = work / f"{policy}.video-jev.f32"
+    prob = probability_a(out)
+    delta = max(abs(prob - entry[key]["A"]) for key in ("cli_probs", "http_probs"))
+    vs_ref = compare(work / "video-jev.f32", out)
+    vs_cpu = compare(work / "cpu.video-jev.f32", out)
+    return {
+        "submissions": submits, "A": prob, "delta": delta,
+        "reference": vs_ref, "cpu": vs_cpu,
+        "within_limits": delta <= 1e-4 and all(
+            max(vs_ref[k], vs_cpu[k]) <= limit for k, limit in LIMITS.items()
+        ),
+    }
+
+
+def video_scores(model, mmproj, work, data):
+    scores = {}
+    for policy in POLICIES:
+        log = work / f"probe-{policy}-video-jev.log"
+        submits = int(run(["target/uni-probe-full", model, mmproj, work, policy, "video-jev"], log))
+        scores[policy] = assess_video_score(work, policy, data["runs"][policy]["entries"]["video"], submits)
+    (work / "video-scores.json").write_text(json.dumps(scores, indent=2) + "\n")
+    return scores
 
 
 def verify(source, model, mmproj, work):
@@ -441,6 +479,8 @@ def verify(source, model, mmproj, work):
         finally:
             (work / "report.json").write_text(json.dumps(data, indent=2) + "\n")
     diagnose_text(data, model, tokenizer, work)
+    scores = video_scores(model, mmproj, work, data)
+    assert all(row["within_limits"] for row in scores.values()), scores
     check(data, tokenizer)
 
 

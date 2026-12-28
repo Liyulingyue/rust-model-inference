@@ -1,9 +1,11 @@
 //! Capture production Qwen3.5 session logits without enabling token-major tracing.
+use rust_model_inference::app;
 use rust_model_inference::app::server::api::{protocol::Protocol, tools::build_prompt};
 use rust_model_inference::compute::ComputePolicy;
 use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::hybrid::HybridTextModel;
 use rust_model_inference::models::qwen35::Qwen35Session;
+use rust_model_inference::prompt::jinja;
 use rust_model_inference::{
     open_model_source, qwen_text_positions, BPETokenizer, ComputePool, EncodeOptions, GGMLType,
 };
@@ -70,6 +72,51 @@ fn main() {
         .then(rust_model_inference::ops::get_vulkan_context)
         .flatten();
     let submissions = || gpu.map_or(0, |ctx| ctx.submission_count());
+    if args.get(5).is_some_and(|mode| mode == "video-jev") {
+        let template = jinja::template_from_source(&|k| source.metadata(k).cloned())
+            .unwrap()
+            .unwrap();
+        let question = app::JevQuestionInput {
+            text: "What color appears last?".into(),
+            options: vec!["Red".into(), "Blue".into()],
+        };
+        let questions = app::prepare_jev_questions(&[question], Some("A")).unwrap();
+        let payload = app::jev_payload_json("Watch the clip.", &questions[0]).unwrap();
+        let system = app::jev_system_prompt(app::JevMode::Binary);
+        let user = format!("<0.2 seconds><|vision_start|><|video_pad|><|vision_end|><1.2 seconds><|vision_start|><|video_pad|><|vision_end|>{payload}");
+        let ids = jinja::render_text_conversation(
+            &tokenizer,
+            &template,
+            Some(system),
+            &user,
+            Some(false),
+        )
+        .unwrap();
+        let expected: Vec<u32> =
+            serde_json::from_slice(&fs::read(dir.join("video-jev.json")).unwrap()).unwrap();
+        assert_eq!(
+            jinja::expand_vision_placeholders(&ids, 248057, &[9, 9]).unwrap(),
+            expected
+        );
+        let before = submissions();
+        let (logits, _) = app::run_qwen35_family_multimodal_logits(
+            source,
+            Path::new(&args[2]),
+            None,
+            Some(&dir.join("video.mp4")),
+            None,
+            &payload,
+            8,
+            64,
+            128,
+            Some(system),
+            Some(&template),
+        )
+        .unwrap();
+        save(&dir.join(format!("{}.video-jev.f32", args[4])), &logits);
+        println!("{}", submissions() - before);
+        return;
+    }
     let fixtures: Vec<(String, Vec<u32>)> =
         serde_json::from_slice(&fs::read(dir.join("tokens.json")).unwrap()).unwrap();
     for (text, expected) in fixtures {
@@ -154,7 +201,7 @@ fn main() {
         ),
     ] {
         let before = submissions();
-        let (logits, _) = rust_model_inference::app::run_qwen35_family_multimodal_logits(
+        let (logits, _) = app::run_qwen35_family_multimodal_logits(
             source,
             Path::new(&args[2]),
             picture,
