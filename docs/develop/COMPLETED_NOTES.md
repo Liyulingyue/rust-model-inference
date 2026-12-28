@@ -5281,3 +5281,30 @@ nemotron_h ssm_scan）；`video_gpu_conv3d_matches_cpu_padding_stride_and_partia
 **记录**：TODO-151 记这一轮的结论与剩下的路线；`docs/develop/WAN21.md` 记分支上改掉的
 第十五处；`tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段更新
 `step_split`。
+### 4.79 TODO-124 在 Lavapipe 上验证 Aion 的设备 KV 缓存
+
+#405 把注意力调度提取到 `Qwen3Ops::record_cached_attention`。已有的 gated 测试直接录制
+命令，用普通 kernel 的输出作对照。Aion 通过 `CachedAttention::forward` 管理持久缓存和
+同位置重试，`gate` 和 `partials` 都为 `None`，需要独立的数值参考。
+
+[基线 b8f0d40f 的 Vulkan 作业](https://github.com/Liyulingyue/rust-model-inference/actions/runs/52111221982/job/161134452754)
+中，忽略原因含 `requires a Vulkan device` 的测试有 183 条（另有 1 条仅在 aarch64 编译）。
+按完整测试名对照全量套件的 ignored 清单和各步实际运行记录，31 条已执行，152 条未执行。
+其中忽略原因恰好等于这句话的 130 条里，25 条已执行，105 条未执行。
+
+`Aion and KV cache regressions on Lavapipe` 串行点名四条无需外部权重的测试，并核对通过数，防止
+改名后筛选落空。除 Aion 外还检查 Qwen3 在 prefill 和 decode 之间保持 F32 KV 精度、
+外置 KV 的分层末槽写入和重置、分块注意力在录制前拒绝越界。需要真实权重、硬件特性、
+Auto 选中 GPU 或测量性能的用例保留手动运行。
+
+Aion 用例覆盖 2:1 和模型实际的 3:1 分组。前 28 行分块写入，在位置 10 重放同一批次，
+再连续解码 8 次。窗口为 3 时，7 个槽在位置 28 和 35 回绕。全注意力在第 33 行跨过
+着色器的 32 键分块边界。每次正式写入都检查 Vulkan 提交数增加。参考值按 F16 或 F32
+存储精度取 K/V，用 F64 计算注意力，逐行、逐头检查全部 128 维，绝对误差须小于 `2e-5`。
+
+在有 Vulkan 设备的机器上可单独运行 Aion 用例。
+
+```sh
+cargo test --locked --features vulkan --lib -- --ignored --exact --test-threads=1 \
+  models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps
+```
