@@ -54,7 +54,7 @@ python -m pytest -q tools/converter/wall_brain tools/oracle/wall_brain
 
 样例及完整请求分别见 [fixtures.py](fixtures.py) 和 [run.py](run.py)。补充的正反顺序任务使用 `--kinds placed removed`，参考和 Rust 都传相同参数，Rust 另传 `--modes chat`。仅测文本时可省略视觉 GGUF，给 Rust 传 `--kinds text`。
 
-比较器分别报告 Rust 对同权重参考的 `implementation`、同权重参考对原始 BF16 的 `conversion`、Rust 对原始 BF16 的 `quality` 和设备对 CPU 的 `cpu`。遇到首个贪心分歧，比较包括分歧步在内的共同输入前缀，记录从零开始的步号、两个候选 ID 和参考分差。详细结果见[验证记录](validation.md)、[覆盖矩阵](coverage.csv)和[性能记录](performance.json)。
+比较器分别报告 Rust 对同权重参考的 `implementation`、同权重参考对原始 BF16 的 `conversion`、Rust 对原始 BF16 的 `quality` 和设备对 CPU 的 `cpu`。遇到首个贪心分歧，比较包括分歧步在内的共同输入前缀，记录从零开始的步号、两个候选 ID 和参考分差。详细结果见[验证记录](validation.md)、[常规矩阵](coverage.csv)、[长回答](long_decode.csv)和[性能记录](performance.json)。
 
 ## 视频分段
 
@@ -80,6 +80,12 @@ done
 用 Q8_0 语言权重和 F16 视觉塔复现。将上面分段命令中的输出目录改为 `S="$W/count"`，两处参考和 Rust 都传 `--kinds count`。Rust 只传 `--modes chat`，改用 `--prefill-batch-size 64`。比较命令不变。
 
 该样例要求模型用逗号和空格分隔 1 到 64，输入不含媒体，以便单独检查连续解码。达到 128 个 token 就停止，逐步比较生成前缀和 logits，不要求在预算内列完所有数字。
+
+## 复现量化修复前后的差异
+
+用相同的构建命令分别在 `c5e67c92` 和 `d9af6e44` 编译两个二进制。保留当前版本的 Python 工具，给 `run` 传 `--bin <对应版本的二进制目录>`，两版分开存放结果。每版的 `compare --cpu` 都指向本版的 CPU 输出。旧版超限时比较器会返回非零退出码，报告仍会写入重定向的 JSON 文件。
+
+固定同一对 GGUF 和同一份 `--stream-weights` 参考，两版都省略 `--activation-qdq`。K 量化的常规和分段样例均配 F16 视觉塔，预填充块为 256。Q8_0 配 F16 的分段用 256，计数用 64。比较每个生成样例的 `implementation.max_rl2` 和首次 token 分歧，结果见[同一参考下的对照](validation.md#同一参考下的修复前后对照)。
 
 ## 模板默认值与长输入
 

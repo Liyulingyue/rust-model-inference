@@ -192,5 +192,236 @@
         ]
       }
     }
+  },
+  "packed_projections": {
+    "date_utc": "2026-12-28",
+    "before": "c5e67c92",
+    "after": "5b37bf0d",
+    "workload": "F16 vision, F32 KV, batch 1, 8 threads, 1024 context, 256 prefill, greedy, thinking off. Q4_K text and Q8_0 segment use the same inputs as validation.",
+    "protocol": "Wall seconds per fresh CLI process, including startup, processing and tracing. Read files once before each timer. Three rounds, order before/after, after/before, before/after. The previous build quantizes activations. Both are compared with the same Transformers restoration without activation rounding.",
+    "reference_timer": "Transformers 5.6.2 CPU generate only, one run per input. Includes streaming the restored weight rows on every generation step. Timings are from the numerical references, not the paired rounds.",
+    "measurements": {
+      "q4_k-text": {
+        "prompt_tokens": 162,
+        "decode_steps": 4,
+        "transformers_stream_seconds": 99.232,
+        "cpu_old": {
+          "seconds": [
+            5.623,
+            5.547,
+            5.568
+          ],
+          "median_seconds": 5.568,
+          "max_rl2": 0.063383042,
+          "tiled_dispatches": 0,
+          "decoder_submissions": 0
+        },
+        "cpu_fixed": {
+          "seconds": [
+            12.607,
+            12.656,
+            12.063
+          ],
+          "median_seconds": 12.607,
+          "max_rl2": 1.2623254e-05,
+          "tiled_dispatches": 0,
+          "decoder_submissions": 0
+        },
+        "vulkan_old": {
+          "seconds": [
+            7.941,
+            7.877,
+            8.034
+          ],
+          "median_seconds": 7.941,
+          "max_rl2": 0.045570291,
+          "tiled_dispatches": 0,
+          "decoder_submissions": 68
+        },
+        "vulkan_fixed": {
+          "seconds": [
+            5.1,
+            4.949,
+            4.952
+          ],
+          "median_seconds": 4.952,
+          "max_rl2": 1.2505433e-05,
+          "tiled_dispatches": 152,
+          "decoder_submissions": 36
+        }
+      },
+      "q8_0-segment": {
+        "prompt_tokens": 208,
+        "decode_steps": 42,
+        "transformers_stream_seconds": 749.883,
+        "cpu_old": {
+          "seconds": [
+            9.31,
+            8.894,
+            9.103
+          ],
+          "median_seconds": 9.103,
+          "max_rl2": 0.036387568,
+          "tiled_dispatches": 0,
+          "decoder_submissions": 0
+        },
+        "cpu_fixed": {
+          "seconds": [
+            32.478,
+            30.481,
+            30.355
+          ],
+          "median_seconds": 30.481,
+          "max_rl2": 0.00039659472,
+          "tiled_dispatches": 0,
+          "decoder_submissions": 0
+        },
+        "vulkan_old": {
+          "seconds": [
+            13.897,
+            13.702,
+            13.733
+          ],
+          "median_seconds": 13.733,
+          "max_rl2": 0.052470944,
+          "tiled_dispatches": 0,
+          "decoder_submissions": 714
+        },
+        "vulkan_fixed": {
+          "seconds": [
+            17.173,
+            16.597,
+            16.697
+          ],
+          "median_seconds": 16.697,
+          "max_rl2": 0.00039655394,
+          "tiled_dispatches": 152,
+          "decoder_submissions": 378
+        }
+      }
+    },
+    "vulkan_prefill_experiment": {
+      "protocol": "Separate three-pair CLI experiment with the same inputs and settings, before the final release build. Both versions use F32 activations. First tiles Q4_K only. Tiled also handles Q5_K, Q6_K and Q8_0. Q4_K_M combines Q4_K and Q6_K.",
+      "measurements": {
+        "q4_k_m-text": {
+          "prompt_tokens": 162,
+          "decode_steps": 4,
+          "first_seconds": [
+            13.929,
+            10.614,
+            10.243
+          ],
+          "tiled_seconds": [
+            6.404,
+            6.375,
+            5.653
+          ],
+          "first_median": 10.614,
+          "tiled_median": 6.375,
+          "first_tiled_dispatches": 128,
+          "tiled_dispatches": 168
+        },
+        "q4_k_m-segment": {
+          "prompt_tokens": 208,
+          "decode_steps": 64,
+          "first_seconds": [
+            47.421,
+            43.529,
+            41.047
+          ],
+          "tiled_seconds": [
+            47.506,
+            45.473,
+            42.169
+          ],
+          "first_median": 43.529,
+          "tiled_median": 45.473,
+          "first_tiled_dispatches": 128,
+          "tiled_dispatches": 168
+        },
+        "q8_0-text": {
+          "prompt_tokens": 162,
+          "decode_steps": 4,
+          "first_seconds": [
+            37.501,
+            25.477,
+            23.058
+          ],
+          "tiled_seconds": [
+            6.31,
+            6.37,
+            5.598
+          ],
+          "first_median": 25.477,
+          "tiled_median": 6.31,
+          "first_tiled_dispatches": 0,
+          "tiled_dispatches": 152
+        },
+        "q8_0-segment": {
+          "prompt_tokens": 208,
+          "decode_steps": 42,
+          "first_seconds": [
+            43.993,
+            54.084,
+            44.505
+          ],
+          "tiled_seconds": [
+            26.607,
+            22.481,
+            20.921
+          ],
+          "first_median": 44.505,
+          "tiled_median": 22.481,
+          "first_tiled_dispatches": 0,
+          "tiled_dispatches": 152
+        }
+      }
+    },
+    "cpu_q8_unpack_experiment": {
+      "protocol": "Separate three-pair CPU experiment on the Q8_0 language model and F16 vision tower. Both variants use F32 activations. Stock uses the original Q8_0 row unpack loop. Unpack processes complete blocks. Values are wall seconds per CLI process with 8 threads, F32 KV and 256 prefill. Both variants matched reference IDs.",
+      "seconds": {
+        "text": {
+          "stock": [
+            12.3416,
+            12.1793,
+            12.1155
+          ],
+          "unpack": [
+            13.7696,
+            11.1751,
+            11.1883
+          ]
+        },
+        "segment": {
+          "stock": [
+            32.9321,
+            32.248,
+            30.2302
+          ],
+          "unpack": [
+            20.2229,
+            19.6856,
+            19.662
+          ]
+        }
+      }
+    },
+    "final_build_samples": {
+      "protocol": "One additional pair per completed case, measured as above. The external drive disconnected during the new Vulkan segment timing. This does not affect the prior full alignment runs.",
+      "seconds": {
+        "q4_k-text-cpu": {
+          "c5e67c92": 6.7217,
+          "d9af6e44": 14.0819
+        },
+        "q4_k-text-vulkan": {
+          "c5e67c92": 7.8554,
+          "d9af6e44": 4.8388
+        },
+        "q8_0-segment-cpu": {
+          "c5e67c92": 8.9965,
+          "d9af6e44": 20.0529
+        }
+      }
+    }
   }
 }
