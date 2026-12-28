@@ -7911,18 +7911,51 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
 比 Q8_0 少 44%，时间却一样**（9.8 vs 9.0 ms/token）⇒ **decode 的瓶颈不是权重有多大，
 是那趟往返**；而且 K-quant 的核按字节算只有 Q8_0 的一半（26.7 vs 52.0 GB/s）。
 
-- [ ] **先量 K-quant 的 decode 核在 decode 形状上的字节率。** 仓库里只有 Q8_0 与
-      F16 两个投影核的探针（`vulkan_q8_projection_kernels_on_the_decode_shapes`、
-      `vulkan_f16_projection_kernels_on_the_decode_shapes`）⇒ 加一个 K-quant 的
-      （Q4_K / Q5_K / Q6_K / Q2_K / Q3_K 各一遍），先确认它们落在哪一档。
+- [x] **先量 K-quant 的 decode 核在 decode 形状上的字节率。** 探针已加：
+      `vulkan_kquant_projection_kernels_on_the_decode_shapes`（`src/vulkan/ops.rs`，
+      合成权重 + 单 token 行，覆盖 Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 的 row 核、
+      Q4_K / Q5_K 的 cooperative 核、Q4_K / Q5_K / Q6_K 的 pairs 核）。
+      **2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测**
+      （µs / GB/s，取三次中位；同机 Q8_0 的三个核作对照）：
+
+      | 形状 | Q8_0 coop / row | Q2_K row | Q3_K row | Q4_K row / coop / pairs | Q5_K row / coop / pairs | Q6_K row / pairs |
+      |---|---|---|---|---|---|---|
+      | 1024×1024 | 54.8 / 99.7 | 104.6 (3) | 426.4 (1) | 41.0 (14) / 52.7 (11) / **23.7 (25)** | 42.3 (17) / 49.2 (15) / **25.9 (28)** | **31.6 (27)** / 32.2 (27) |
+      | 1024×3072 | 133.4 / 207.0 | 104.2 (10) | 493.4 (3) | 65.6 (27) / 83.1 (21) / **54.3 (33)** | 73.6 (29) / 80.4 (27) / **59.4 (36)** | **39.5 (65)** / 67.1 (38) |
+      | 1024×4096 | 151.0 / 304.8 | 120.2 (11) | 545.0 (3) | 82.8 (28) / 103.9 (23) / **62.6 (38)** | 101.5 (28) / 103.5 (28) / **67.2 (43)** | **39.4 (87)** / 70.9 (49) |
+      | 3072×1024 | 125.5 / 245.5 | 196.7 (5) | 1153.8 (1) | 92.0 (19) / 125.2 (14) / **57.4 (31)** | 113.1 (19) / 139.2 (16) / **63.0 (34)** | **78.2 (33)** / 80.9 (32) |
+      | 2048×2048 | 158.9 / 323.3 | 166.1 (8) | 850.8 (2) | 89.2 (26) / 128.8 (18) / **72.5 (33)** | 99.6 (29) / 132.9 (22) / **79.8 (36)** | **57.5 (60)** / 86.9 (40) |
+
+      三个结论：
+      ① **pairs 核是 Q4_K / Q5_K 的生产 decode 路径，也是本机最快的**（比同形状的
+      Q8_0 cooperative 核快 1.7–2.4×，而权重字节只有它的一半）⇒ 「K-quant 的核按字节
+      算只有 Q8_0 的一半」在这台设备上不成立；
+      ② **Q2_K 与 Q3_K 没有 pairs 核也没有 cooperative 核**，只能走 row 核，而 row 核
+      对它们只有 1–11 GB/s（Q3_K 比 Q4_K 慢一个数量级）⇒ 这两个格式才是真正缺核的；
+      ③ **Q6_K 的 row 核比 pairs 快**（27–87 vs 25–49 GB/s），与路由里「Q6_K 不进 pairs」
+      的既有判断一致。
+- [ ] **查清 decode 走哪个核（动手前的前置，已查）。** `src/vulkan/ops.rs` 的选择逻辑
+      **没有开关**：单 token 行（`push[21] == 1`）且不是专家路径时，Q4_K / Q5_K 先看
+      `columns >= 1024` ⇒ **pairs 核**，否则 **cooperative 核**（Q4_K 还要求
+      `columns <= 4096`）；Q2_K / Q3_K / Q6_K 一律 **row 核**。多 token 行（预填）另走
+      pairs 或 tiled 核，与本条无关。
 - [ ] **写 K-quant 的 unstaged 变体。** 照 `q8_matmul_cooperative_direct.comp` 的
       形状改：激活在用到的地方直接读，不进共享内存 ⇒ **算术不能动**（K-quant 的
       归约次序有约束，见 `src/ops/quant/kquant_i32_first.rs`）⇒ 与现核**逐位**
-      比对通过才能用。
+      比对通过才能用。**先量收益再动手**：同一台设备上 Q8_0 的「暂存 vs 直读」只差
+      **0.97×–1.32×**（`q8_cooperative_activation_staging_variants`：1024×3072 是
+      1.32×，1024×4096 反而是 0.97×）⇒ 那趟往返在核算术面前不是大头，收益**随设备
+      与形状变化**，本机看不到 Q8_0 那边的大头（TODO-149 记的那台机器上 K-quant 与
+      Q8_0 同耗时）。核的清单也要按上面的路由写：row 核 5 个 + cooperative 核 2 个
+      + **pairs 核 3 个**（`k_pairs.glsl` 同样把激活暂存在 `shared uint input_pair[256]`），
+      共 10 个。
+- [ ] **给 Q2_K / Q3_K 补 pairs 核（比 unstaged 更值得做）。** 这两个格式的 row 核
+      在本机只有 1–11 GB/s，而 Q4_K 的 pairs 核是 24–39 GB/s ⇒ 同一个 decode 形状上
+      Q3_K 比 Q4_K 慢 5–9×。pairs 核要逐位等于每 slot 那个 kernel（TODO-114 的口径：
+      `shaders/glsl/k_pairs.glsl` 的 F32 顺序进了 `src/vulkan/kquant_parity.rs` 的
+      `PAIRS_STATEMENTS` / `PAIRS_MUTATIONS` 表），算术不能动。
 - [ ] **量收益，再决定要不要默认开。** 口径与 Q8_0 那把刀一样（隔离 + 端到端，
-      各架构交替跑取中位数，输出逐字节相同才算过）。K-quant 的 decode 路径现在
-      **默认走 row 核还是 cooperative 核**、有没有开关，都要在动手前查清楚
-      （`src/vulkan/ops.rs` 的选择逻辑）。
+      各架构交替跑取中位数，输出逐字节相同才算过）。
 - [ ] **Q8_0 的 row 核与 transposed 核也在暂存激活**（事实十一的表）⇒ 若 unstaged
       的收益确实来自「少一趟往返」，这两个核也该各有一个 unstaged 变体；但 row 核
       是 96 GB/s 那个（事实四）⇒ 它的瓶颈不在这条往返上，**别顺手改**。
