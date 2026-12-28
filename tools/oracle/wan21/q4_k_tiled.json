@@ -1082,10 +1082,10 @@
         "reference_s": 2650,
         "reference_note": "extrapolated from the four step run; the fifty step run needs no trace, so the reference would be faster than the extrapolation",
         "slower_by": 14.4,
-        "candidate_wall_after": "3:47:00",
-        "candidate_s_after": 13620,
-        "slower_by_after": 5.14,
-        "after_note": "The after numbers are extrapolated from the one step run of the default canvas: fifty steps of 265.66 s, the decode of 289.76 s, and the text encoder and the load. The before numbers are the measured fifty step run of 2026-12-23."
+        "candidate_wall_after": "2:14:36",
+        "candidate_s_after": 8076.07,
+        "slower_by_after": 3.05,
+        "after_note": "The after numbers are extrapolated from the one step run of the default canvas: fifty steps of 158.81 s, the decode of 118.57 s, and the text encoder and the load. The before numbers are the measured fifty step run of 2026-12-23."
       },
       "attribution": [
         "Attention: 32 760 tokens over 40 heads, quadratic. The reference uses the flash or memory efficient SDPA of PyTorch, a Triton template jitted for sm_121; this repository uses its own Vulkan shader.",
