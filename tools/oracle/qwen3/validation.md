@@ -325,6 +325,55 @@ cargo test --profile release-fast --features vulkan --lib qwen3_f32_kv_contract 
   -- --ignored --nocapture
 ```
 
+## The unstaged Q8_0 kernel on an NVIDIA L20 (2026-12-28)
+
+`RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` swaps the Q8_0 decode projection for the
+unstaged variant (the activation is read where it is used instead of being
+copied into shared memory first). The arithmetic is unchanged, so the output
+has to stay bitwise identical.
+
+Measured on an NVIDIA L20 (Ada, 48 GB, driver 575.64.03) with the branch
+merged against `main` (`d830c174`). Isolated numbers
+(`q8_cooperative_activation_staging_variants`, staged vs unstaged within one
+run):
+
+| shape | staged | unstaged | delta |
+|---|---|---|---|
+| 1024 x 1024 | 7.3 us (153 GB/s) | 6.5 us (171 GB/s) | 11% faster |
+| 1024 x 3072 | 16.0 us (209 GB/s) | 11.0 us (305 GB/s) | 31% faster |
+| 3072 x 1024 | 13.7 us (243 GB/s) | 11.4 us (294 GB/s) | 17% faster |
+| 1024 x 4096 | 19.3 us (231 GB/s) | 12.7 us (351 GB/s) | 34% faster |
+
+The working-set cliff that the RTX 3060 Ti shows (2.2 MB fast, 3.3 MB slow)
+does not reproduce here: the staged kernel already reaches 153-243 GB/s on the
+same shapes, so the cliff is a property of that card's L2 size, not of the
+kernel.
+
+End to end, 5 alternating rounds, median, only the environment variable
+changes:
+
+| model | arch | wall clock | decode segment | output |
+|---|---|---|---|---|
+| Qwen3-0.6B | qwen3 | 2.8% faster | 664 -> 618 ms (-6.9%) | bitwise identical |
+| Qwen3-4B | qwen3 | 0.3% faster | 2435 -> 2316 ms (-4.9%) | bitwise identical |
+| gemma-4-E2B-It | gemma4 | 3.2% faster | - | bitwise identical |
+| Aion-2.3B | aion_instruct | 2.6% slower | - | bitwise identical |
+| Fun-ASR-MLT-Nano-2512 | qwen3vl | 2.6% faster | 1106 -> 1037 ms (-6.2%) | bitwise identical |
+| Breeze-TTS-2 | breeze | 2.3% faster | - | waveform sha256 identical |
+
+Reproduce with:
+
+```sh
+cargo build --profile release-fast --features vulkan --bin rust-model-inference
+python3 tools/oracle/vulkan_q8_direct/bench_direct_kernel.py --rounds 5
+cargo test --profile release-fast --features vulkan --lib \
+  q8_cooperative_activation_staging_variants -- --ignored --nocapture
+```
+
+The switch stays off by default: the end-to-end gain is 2-3%, one of the six
+architectures lost 2.6%, and the models that are not on this machine
+(Qwen4, Nemotron-H, HY, Flung) are still unmeasured.
+
 ## Limits
 
 * Only `Qwen3-0.6B` is covered; the other Qwen3 sizes do not inherit this
