@@ -1532,7 +1532,7 @@ delta **逐位相同**（`to_bits()` 相等）。
 3. **按「共享实现有没有这个入口」对一遍** —— `ops::sampling::apply_repetition_penalty`
    是仓库里那一份实现；谁没调它，谁就是丢的那条路。
 
-**这次收下的六处**：
+**这次收下的七处**：
 
 | 入口 | 之前 | 现在 |
 | --- | --- | --- |
@@ -1542,6 +1542,7 @@ delta **逐位相同**（`to_bits()` 相等）。
 | `run_shared_inference`（Qwen3-VL） | 签名里没有 | 收下并施加 |
 | `spark::run_inference`（Spark 2.5 的 CLI 与 HTTP） | 签名里没有 | 收下并施加 |
 | `run_multimodal_with_video_ref` 里的 **Qwen3.5 混合解码循环** | 参数转到了，**循环自己不用** | 计数 + 施加 |
+| `app::text::runtime::HybridTextRuntime`（Qwen3.5 的 HTTP） | `sample_step` 不知道有惩罚 | 收下并施加 |
 
 多模态与 TTS bridge 的共同下游 `run_qwen3_family_multimodal` 也没有这个参数 ——
 它调 `Qwen3Model::generate`，而 `generate` 把惩罚**写死成 1.0**（= 不惩罚）⇒ 给
@@ -1560,6 +1561,13 @@ delta **逐位相同**（`to_bits()` 相等）。
 带惩罚的请求现在**显式报错**（"--repetition-penalty is not supported with speculative
 decoding"），而不是继续假装支持。仓库里已有同款门控（"--mtp-draft needs greedy decoding
 (--temp 0)"、"speculative decoding requires a text-only prompt"），这是同一个约定。
+
+⇒ **CLI 与 HTTP 是两条链，要各查一遍**：Qwen3.5 的 HTTP 适配器
+（`app::text::runtime::HybridTextRuntime`）自己抽样（`sample_step`），**没有**走 CLI
+那条循环 ⇒ CLI 修好了不代表 HTTP 也修好了。这条适配器的 `sample_step` 现在也收下惩罚
+（签名多了 `repetition_penalty` + 计数），与 CLI 同一口径；仓库里其它 HTTP 适配器
+（llama / qwen3 / lfm2moe / lfm3 / inkling2 / mellum / dory / nemotron_h / falcon_h1 /
+edgeinstant / minicpm5 / spark）本来就都应用惩罚 —— 这一条是那批里**唯一**漏的。
 
 **口径三条**（与仓库里已有的解码器一致）：
 
@@ -1597,7 +1605,8 @@ decoding"），而不是继续假装支持。仓库里已有同款门控（"--mt
   2.**Blue***`）。
 
 **关联**：`src/app/text/generation.rs`（CLI 派发表）、`src/app/text/multimodal.rs`、
-`src/app/text/tts_bridge.rs`、`src/models/lfm2/trunk/forward.rs`、
+`src/app/text/tts_bridge.rs`、`src/app/text/runtime.rs`（HTTP 适配器）、
+`src/models/lfm2/trunk/forward.rs`、
 `src/models/spark/trunk/forward.rs`、`src/models/spark/trunk/runtime.rs`、
 `src/models/qwen3/trunk/forward.rs`、`src/ops/sampling.rs`、
 `docs/usage/spark.md` §4、`docs/usage/qwen35.md`、`docs/usage/qwen3.md`。
