@@ -19,6 +19,7 @@ use super::{
 };
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
+use crate::vulkan::GpuBuffer;
 use crate::vulkan::VulkanContext;
 
 /// The projections of one layer, borrowed from the model.
@@ -54,6 +55,28 @@ pub(crate) struct AttentionRuntime {
     q4_1_input_sums: ArenaRegion,
 }
 
+/// The plan of an attention runtime: its layout and its regions.
+///
+/// The plan is pure: it needs the shapes but no device, so the chain can
+/// lay four runtimes out in one shared arena before any of them is built.
+pub(crate) struct AttentionPlan {
+    layout: BatchedLinearLayout,
+    q_dim: usize,
+    k_dim: usize,
+    v_dim: usize,
+    q8k: ArenaRegion,
+    q8k_scales: ArenaRegion,
+    q4_1_input_sums: ArenaRegion,
+    capacity: usize,
+}
+
+impl AttentionPlan {
+    /// The bytes this runtime takes in the arena.
+    pub(crate) fn size(&self) -> usize {
+        self.layout.size
+    }
+}
+
 impl AttentionRuntime {
     /// Build the runtime for `layers` layers of dense attention.
     /// The layers are indexed like the trunk's layers: a layer without
@@ -65,6 +88,19 @@ impl AttentionRuntime {
         width: usize,
         layers: &[Option<AttentionLayerInput<'_>>],
     ) -> Result<Self, VulkanError> {
+        let plan = Self::plan(context, 0, rows, width, layers)?;
+        Self::build(context, plan, rows, width, layers, None)
+    }
+
+    /// The layout and the regions of an attention runtime, starting at
+    /// `base` bytes into the arena.
+    pub(crate) fn plan(
+        context: &'static VulkanContext,
+        base: usize,
+        rows: usize,
+        width: usize,
+        layers: &[Option<AttentionLayerInput<'_>>],
+    ) -> Result<AttentionPlan, VulkanError> {
         let first = layers.iter().flatten().next().ok_or_else(|| {
             VulkanError::UnsupportedShape("the model has no dense attention".into())
         })?;
@@ -79,14 +115,53 @@ impl AttentionRuntime {
         // The three outputs share one slot each: the widest of them sets
         // the stride.
         let widest = q_dim.max(k_dim).max(v_dim);
-        let mut layout = BatchedLinearLayout::with_output_slots(rows, width, widest, 3)?;
+        let mut layout = BatchedLinearLayout::with_output_slots_at(base, rows, width, widest, 3)?;
         // The Q8_K scratch and the Q4_1 sums are the two the projections
         // fall back to; the layout holds the Q8_0 one.
         let quant_rows = rows * width.div_ceil(4) * 4;
         let q8k = region(&mut layout.size, quant_rows)?;
         let q8k_scales = f32_region(&mut layout.size, rows * width.div_ceil(256))?;
         let q4_1_input_sums = f32_region(&mut layout.size, rows * width.div_ceil(32))?;
-        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, layers.len() * 3 + 8)?;
+        let capacity = layers.len() * 3 + 8;
+        Ok(AttentionPlan {
+            layout,
+            q_dim,
+            k_dim,
+            v_dim,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            capacity,
+        })
+    }
+
+    /// Build the runtime of the attention projections.
+    ///
+    /// `arena` is the shared buffer when the chain gives one: the four
+    /// runtimes of the chain then hand regions to each other instead of
+    /// copying them.
+    pub(crate) fn build(
+        context: &'static VulkanContext,
+        plan: AttentionPlan,
+        rows: usize,
+        width: usize,
+        layers: &[Option<AttentionLayerInput<'_>>],
+        arena: Option<GpuBuffer>,
+    ) -> Result<Self, VulkanError> {
+        let AttentionPlan {
+            layout,
+            q_dim,
+            k_dim,
+            v_dim,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            capacity,
+        } = plan;
+        let mut runtime = match arena {
+            Some(arena) => BatchedLinearRuntime::with_layout_in(context, layout, capacity, arena)?,
+            None => BatchedLinearRuntime::with_layout(context, layout, capacity)?,
+        };
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
@@ -126,6 +201,14 @@ impl AttentionRuntime {
             q8k_scales,
             q4_1_input_sums,
         })
+    }
+
+    /// Point the block input at another region of the shared arena.
+    ///
+    /// The chain gives the mixer and the attention one arena, so the mixed
+    /// row the mixer writes is the row the projections read.
+    pub(crate) fn set_input(&mut self, region: ArenaRegion) {
+        self.runtime.layout.input = region;
     }
 
     /// The block input, as the device sees it.

@@ -2923,6 +2923,22 @@ impl BatchedLinearLayout {
         max_n_out: usize,
         output_slots: usize,
     ) -> Result<Self, VulkanError> {
+        Self::with_output_slots_at(0, max_rows, max_n_in, max_n_out, output_slots)
+    }
+
+    /// The same layout, starting at `base` bytes into the arena.
+    ///
+    /// The device chain's four runtimes share one arena, so each of them
+    /// takes a slice of it. The regions are then absolute: the offset of a
+    /// region is where it sits in the shared buffer, and two runtimes can
+    /// name the same bytes.
+    pub(crate) fn with_output_slots_at(
+        base: usize,
+        max_rows: usize,
+        max_n_in: usize,
+        max_n_out: usize,
+        output_slots: usize,
+    ) -> Result<Self, VulkanError> {
         if max_rows == 0 || max_n_in == 0 || max_n_out == 0 || output_slots == 0 {
             return Err(VulkanError::UnsupportedShape(
                 "batched linear maxima must be nonzero".into(),
@@ -2941,7 +2957,7 @@ impl BatchedLinearLayout {
         let blocks = max_rows
             .checked_mul(max_n_in.div_ceil(32))
             .ok_or(VulkanError::OutOfMemory)?;
-        let mut size = 0;
+        let mut size = base;
         let input = f32_region(&mut size, inputs)?;
         // Q8_0 and Q8_K projections run separately and share packed scratch.
         let q8 = region(&mut size, inputs)?;
@@ -3392,18 +3408,23 @@ impl BatchedLinearRuntime {
     ) -> Result<Self, VulkanError> {
         matmul_dispatch(layout.max_n_out, layout.max_rows, 1, &context.limits)?;
         let ops = Qwen3Ops::new_with_size(context, layout.size, descriptor_capacity)?;
-        Ok(Self {
-            ops: std::mem::ManuallyDrop::new(ops),
-            layout,
-            weights: HashMap::new(),
-            grouped_weights: HashMap::new(),
-            weight_capacity: descriptor_capacity.saturating_sub(1),
-            transpose_scratch: Vec::new(),
-            staging: None,
-            bias_relu_pipeline: None,
-            #[cfg(test)]
-            begin_commands: TokenCommands::begin,
-        })
+        Ok(Self::from_ops(ops, layout, descriptor_capacity))
+    }
+
+    /// A runtime whose activations live in an arena the caller owns.
+    ///
+    /// The device chain's four runtimes share one arena: the hand-off
+    /// between them is a region and not a copy. The buffer belongs to the
+    /// caller, so this runtime does not destroy it.
+    pub(crate) fn with_layout_in(
+        context: &'static VulkanContext,
+        layout: BatchedLinearLayout,
+        descriptor_capacity: usize,
+        arena: GpuBuffer,
+    ) -> Result<Self, VulkanError> {
+        matmul_dispatch(layout.max_n_out, layout.max_rows, 1, &context.limits)?;
+        let ops = Qwen3Ops::new_with_shared_arena(context, arena, descriptor_capacity)?;
+        Ok(Self::from_ops(ops, layout, descriptor_capacity))
     }
 
     /// Rebind the same immutable weight buffers to a resized activation arena.
@@ -6585,6 +6606,12 @@ pub(crate) struct Qwen3Ops<'a> {
     trellis: trellis::TrellisBindings,
     context: &'a VulkanContext,
     arena: GpuBuffer,
+    /// Whether this arena belongs to this runtime.
+    ///
+    /// The device chain's four runtimes share one buffer, so the hand-off
+    /// between them is a region and not a copy. The buffer belongs to the
+    /// chain, and an arena over it must not destroy it.
+    owns_arena: bool,
     staging: Option<GpuBuffer>,
     descriptor_pool: vk::DescriptorPool,
     arena_bindings: OperatorBindings,
@@ -6985,6 +7012,67 @@ impl<'a> Qwen3Ops<'a> {
                 "Vulkan arena exceeds max_storage_buffer_range".into(),
             ));
         }
+        let (arena, staging) = unsafe {
+            match staging_size {
+                Some(size) => context.allocate_resident_arena(arena_size, size),
+                None => context.allocate_operator_arena(arena_size, device_local),
+            }
+        }?;
+        Self::with_arena(
+            context,
+            arena,
+            staging,
+            descriptor_capacity,
+            precision,
+            true,
+        )
+    }
+
+    /// An arena over a buffer the caller owns.
+    ///
+    /// The device chain's four runtimes share one buffer: the hand-off
+    /// between them is a region and not a copy, so the bytes of one runtime
+    /// are the bytes of the next. The buffer belongs to the caller, so this
+    /// arena never destroys it.
+    pub(crate) fn new_with_shared_arena(
+        context: &'a VulkanContext,
+        arena: GpuBuffer,
+        descriptor_capacity: usize,
+    ) -> Result<Self, VulkanError> {
+        DISPATCH_TRACE_ENABLED.store(
+            std::env::var("RUST_GPU_DISPATCH_TRACE").is_ok(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let arena_size = arena.size as usize;
+        if arena_size == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "Vulkan arena must not be empty".into(),
+            ));
+        }
+        if arena_size > context.limits.max_storage_buffer_range as usize {
+            return Err(VulkanError::UnsupportedShape(
+                "Vulkan arena exceeds max_storage_buffer_range".into(),
+            ));
+        }
+        Self::with_arena(
+            context,
+            arena,
+            None,
+            descriptor_capacity,
+            GpuPrecision::Fast,
+            false,
+        )
+    }
+
+    fn with_arena(
+        context: &'a VulkanContext,
+        arena: GpuBuffer,
+        staging: Option<GpuBuffer>,
+        descriptor_capacity: usize,
+        precision: GpuPrecision,
+        owns_arena: bool,
+    ) -> Result<Self, VulkanError> {
+        let arena_size = arena.size as usize;
         let descriptor_capacity = descriptor_capacity.max(1);
         let descriptor_count = descriptor_capacity
             .checked_mul(4)
@@ -7000,13 +7088,6 @@ impl<'a> Qwen3Ops<'a> {
         // compiles each shader once and lets the first dispatch use a
         // pipeline the driver has already run.
         let pipelines = context.operator_pipelines()?;
-
-        let (arena, staging) = unsafe {
-            match staging_size {
-                Some(size) => context.allocate_resident_arena(arena_size, size),
-                None => context.allocate_operator_arena(arena_size, device_local),
-            }?
-        };
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -7024,7 +7105,9 @@ impl<'a> Qwen3Ops<'a> {
             Ok(pool) => pool,
             Err(error) => {
                 unsafe {
-                    context.destroy_buffer(&arena);
+                    if owns_arena {
+                        context.destroy_buffer(&arena);
+                    }
                     if let Some(staging) = &staging {
                         context.destroy_buffer(staging);
                     }
@@ -7039,7 +7122,9 @@ impl<'a> Qwen3Ops<'a> {
                     context
                         .device
                         .destroy_descriptor_pool(descriptor_pool, None);
-                    context.destroy_buffer(&arena);
+                    if owns_arena {
+                        context.destroy_buffer(&arena);
+                    }
                     if let Some(staging) = &staging {
                         context.destroy_buffer(staging);
                     }
@@ -7053,6 +7138,7 @@ impl<'a> Qwen3Ops<'a> {
         Ok(Self {
             context,
             arena,
+            owns_arena,
             staging,
             descriptor_pool,
             arena_bindings,
@@ -13204,7 +13290,10 @@ impl Drop for Qwen3Ops<'_> {
             for &pipeline in &self.pipelines[OPERATOR_SHADERS.len()..] {
                 self.context.device.destroy_pipeline(pipeline, None);
             }
-            self.context.destroy_buffer(&self.arena);
+            // A shared arena belongs to the chain that owns the buffer.
+            if self.owns_arena {
+                self.context.destroy_buffer(&self.arena);
+            }
             if let Some(staging) = &self.staging {
                 self.context.destroy_buffer(staging);
             }

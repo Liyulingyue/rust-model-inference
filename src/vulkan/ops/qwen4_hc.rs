@@ -7,6 +7,7 @@ use super::{
     VulkanContext, VulkanError,
 };
 use crate::ops::kernel::Weight;
+use crate::vulkan::GpuBuffer;
 
 const ELEMENTWISE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_hc_elementwise.spv");
 /// The mixer projection kernel that splits the reduction axis across the
@@ -384,6 +385,28 @@ pub(crate) struct HcLayerRuntime {
     usable: bool,
 }
 
+/// The plan of a mixer runtime: its layout and its regions.
+///
+/// The plan is pure: it needs the shapes but no device, so the chain can
+/// lay four runtimes out in one shared arena before any of them is built.
+pub(crate) struct HcPlan {
+    layout: BatchedLinearLayout,
+    normalized: ArenaRegion,
+    low: ArenaRegion,
+    gate: ArenaRegion,
+    mixed: ArenaRegion,
+    inject_out: ArenaRegion,
+    block: ArenaRegion,
+    capacity: usize,
+}
+
+impl HcPlan {
+    /// The bytes this runtime takes in the arena.
+    pub(crate) fn size(&self) -> usize {
+        self.layout.size
+    }
+}
+
 impl HcLayerRuntime {
     /// Build the runtime for `mixers` mixers over a residual of
     /// `[rows, streams, width]`.
@@ -395,6 +418,21 @@ impl HcLayerRuntime {
         eps: f32,
         mixers: &[MixerInput<'_>],
     ) -> Result<Self, VulkanError> {
+        let plan = Self::plan(context, 0, rows, streams, width, eps, mixers)?;
+        Self::build(context, plan, rows, streams, width, eps, mixers, None)
+    }
+
+    /// The layout and the regions of a mixer runtime, starting at `base`
+    /// bytes into the arena.
+    pub(crate) fn plan(
+        context: &'static VulkanContext,
+        base: usize,
+        rows: usize,
+        streams: usize,
+        width: usize,
+        eps: f32,
+        mixers: &[MixerInput<'_>],
+    ) -> Result<HcPlan, VulkanError> {
         let hc_width = streams.checked_mul(width).ok_or(VulkanError::OutOfMemory)?;
         let first = mixers
             .first()
@@ -437,8 +475,13 @@ impl HcLayerRuntime {
             }
         }
         let checked_rows = |cols| rows.checked_mul(cols).ok_or(VulkanError::OutOfMemory);
-        let mut layout =
-            BatchedLinearLayout::new(rows, hc_width.max(rank), hc_width.max(rank).max(streams))?;
+        let mut layout = BatchedLinearLayout::with_output_slots_at(
+            base,
+            rows,
+            hc_width.max(rank),
+            hc_width.max(rank).max(streams),
+            1,
+        )?;
         let normalized = f32_region(&mut layout.size, checked_rows(hc_width)?)?;
         let low = f32_region(&mut layout.size, checked_rows(rank)?)?;
         let gate = f32_region(&mut layout.size, checked_rows(hc_width)?)?;
@@ -457,7 +500,47 @@ impl HcLayerRuntime {
             .checked_mul(streams + 3)
             .and_then(|slots| slots.checked_add(1))
             .ok_or(VulkanError::OutOfMemory)?;
-        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
+        Ok(HcPlan {
+            layout,
+            normalized,
+            low,
+            gate,
+            mixed,
+            inject_out,
+            block,
+            capacity,
+        })
+    }
+
+    /// Build the runtime of a mixer layer stack.
+    ///
+    /// `arena` is the shared buffer when the chain gives one: the four
+    /// runtimes of the chain then hand regions to each other instead of
+    /// copying them.
+    pub(crate) fn build(
+        context: &'static VulkanContext,
+        plan: HcPlan,
+        rows: usize,
+        streams: usize,
+        width: usize,
+        eps: f32,
+        mixers: &[MixerInput<'_>],
+        arena: Option<GpuBuffer>,
+    ) -> Result<Self, VulkanError> {
+        let HcPlan {
+            layout,
+            normalized,
+            low,
+            gate,
+            mixed,
+            inject_out,
+            block,
+            capacity,
+        } = plan;
+        let mut runtime = match arena {
+            Some(arena) => BatchedLinearRuntime::with_layout_in(context, layout, capacity, arena)?,
+            None => BatchedLinearRuntime::with_layout(context, layout, capacity)?,
+        };
         if runtime.ops.staging.is_some() {
             return Err(shape(
                 "single-submit mixer requires a directly mapped arena",
@@ -1420,6 +1503,63 @@ mod tests {
         for rows in [1usize, 3] {
             layer_mix_matches_the_host(rows);
         }
+    }
+
+    /// The shared arena must not change the numbers.
+    ///
+    /// The chain gives its four runtimes one arena, and each of them takes
+    /// a slice of it: the regions are then absolute, and a runtime that
+    /// starts at an offset has to read and write the same bytes as one
+    /// that starts at zero.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn layer_mix_in_a_shared_arena_matches_the_own_arena() {
+        let context = context();
+        let rows = 2usize;
+        let (streams, width, rank) = (4usize, 64usize, 32usize);
+        let hw = streams * width;
+        let gamma: Vec<_> = (0..hw).map(|i| 0.7 + (i % 17) as f32 * 0.033).collect();
+        let d = q8_fixture(hw, rank, 0);
+        let u = q8_fixture(rank, hw, 1);
+        let inj = q8_fixture(hw, streams, 2);
+        let weight = |bytes, n_in, n_out| {
+            Weight::from_quantized(QuantizedTensor::from_bytes(
+                bytes,
+                GGMLType::Q8_0,
+                n_in,
+                n_out,
+            ))
+        };
+        let down = weight(&d, hw, rank);
+        let up = weight(&u, rank, hw);
+        let inject = weight(&inj, hw, streams);
+        let mixers = vec![MixerInput {
+            gamma: &gamma,
+            down: &down,
+            up: &up,
+            inject: Some(&inject),
+        }];
+        let mut own = HcLayerRuntime::new(context, rows, streams, width, EPS, &mixers).unwrap();
+        // The same runtime, in a shared arena, at an offset.
+        let plan = HcLayerRuntime::plan(context, 4096, rows, streams, width, EPS, &mixers).unwrap();
+        let (arena, _staging) =
+            unsafe { context.allocate_operator_arena(plan.size(), false).unwrap() };
+        let mut shared = HcLayerRuntime::build(
+            context,
+            plan,
+            rows,
+            streams,
+            width,
+            EPS,
+            &mixers,
+            Some(arena),
+        )
+        .unwrap();
+        let embedding: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        own.init_res(rows, &embedding).unwrap();
+        shared.init_res(rows, &embedding).unwrap();
+        assert_eq!(own.read_res(rows).unwrap(), shared.read_res(rows).unwrap());
+        assert_eq!(own.mix(rows, 0).unwrap(), shared.mix(rows, 0).unwrap());
     }
 
     fn layer_mix_matches_the_host(rows: usize) {

@@ -31,11 +31,15 @@
 
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::models::qwen35::trunk::HybridTrunk;
+use crate::vulkan::ops::ArenaRegion;
+use crate::vulkan::ops::Qwen3Ops;
 use crate::vulkan::ops::{
     qwen4_attn::AttentionRuntime, qwen4_gdn::GdnRuntime, qwen4_hc::HcLayerRuntime,
     qwen4_moe::MoeRuntime, TokenCommands,
 };
+use crate::vulkan::GpuBuffer;
 use crate::vulkan::VulkanContext;
+use crate::vulkan::VulkanError;
 
 /// Whether the shared expert runs on the device.
 ///
@@ -56,6 +60,47 @@ use crate::vulkan::VulkanContext;
 /// stays in the tree while the routing sensitivity is understood.
 pub(crate) fn shared_expert_on_device() -> bool {
     matches!(std::env::var("RMI_QWEN4_VULKAN_SHARED").as_deref(), Ok("1"))
+}
+
+/// Hand a region from one runtime to another.
+///
+/// The four runtimes share one arena when the opt-in asks for it, and then
+/// the two regions are the same bytes: the copy is not needed, and it is
+/// not cheap either -- it is two barriers and a transfer, and the barrier
+/// before it flushes the cache the next kernel reads.
+fn hand_off(
+    commands: &TokenCommands<'_>,
+    source: &Qwen3Ops<'_>,
+    source_region: ArenaRegion,
+    target: &Qwen3Ops<'_>,
+    target_region: ArenaRegion,
+) -> Result<(), String> {
+    if source.arena().buffer == target.arena().buffer
+        && source_region.offset == target_region.offset
+    {
+        return Ok(());
+    }
+    commands
+        .copy_region(source, source_region, target, target_region)
+        .map_err(|e| e.to_string())
+}
+
+/// Whether the chain's four runtimes share one arena.
+///
+/// With one arena the hand-off between the mixer, the recurrent layer and
+/// the experts is a region and not a copy: the mixer writes the mixed row
+/// where the recurrent layer reads it, and the block region is where the
+/// recurrent layer and the experts write their output. A copy is two
+/// barriers and a transfer each, and the barrier before a copy flushes the
+/// cache the next kernel reads, so a layer paid for four of them.
+///
+/// `RMI_QWEN4_VULKAN_SHARED_ARENA=0` turns the shared arena off, and the
+/// four runtimes go back to one arena each.
+pub(crate) fn shared_arena_enabled() -> bool {
+    !matches!(
+        std::env::var("RMI_QWEN4_VULKAN_SHARED_ARENA").as_deref(),
+        Ok("0")
+    )
 }
 
 /// Whether the device scales the shared expert's term itself.
@@ -180,6 +225,24 @@ pub(crate) struct Qwen4DeviceChain {
     ple_layer: Option<usize>,
     /// Set once the device path gave up; the host then owns everything.
     disabled: bool,
+    /// The arena the four runtimes share, when they share one.
+    ///
+    /// The field comes last on purpose: the runtimes are dropped before it,
+    /// and the buffer they recorded into must outlive them.
+    shared_arena: Option<GpuBuffer>,
+}
+
+impl Drop for Qwen4DeviceChain {
+    fn drop(&mut self) {
+        // The runtimes borrow the shared arena, so they go first.
+        self.layers = None;
+        self.attention = None;
+        self.moe = None;
+        self.gdn = None;
+        if let Some(arena) = self.shared_arena.take() {
+            unsafe { self.context.destroy_buffer(&arena) };
+        }
+    }
 }
 
 impl Qwen4DeviceChain {
@@ -215,6 +278,7 @@ impl Qwen4DeviceChain {
             next_secondary: false,
             ple_layer: None,
             disabled: false,
+            shared_arena: None,
         })
     }
 
@@ -239,40 +303,8 @@ impl Qwen4DeviceChain {
 
         let mixers = crate::vulkan::qwen4::hc_mixer_inputs(trunk)?;
         let started = std::time::Instant::now();
-        let layers = HcLayerRuntime::new(
-            self.context,
-            rows,
-            q4.hc,
-            config.n_embd,
-            config.norm_eps,
-            &mixers,
-        )
-        .map_err(|e| e.to_string())?;
-
         let attention_inputs = crate::vulkan::qwen4::attention_inputs(trunk);
-        let attention = AttentionRuntime::new(self.context, rows, config.n_embd, &attention_inputs)
-            .map_err(|e| e.to_string())?;
-
         let moe_inputs = crate::vulkan::qwen4::moe_inputs(trunk)?;
-        let mut moe = MoeRuntime::new(
-            self.context,
-            rows,
-            config.n_embd,
-            moe_cfg.n_expert,
-            moe_cfg.n_expert_used,
-            moe_cfg.n_ff_exp,
-            moe_cfg.weights_scale,
-            &moe_inputs,
-        )
-        .map_err(|e| e.to_string())?;
-        // The device's scale needs a device with `shaderFloat64`: the
-        // exponential is glibc's `expf`, transcribed in double precision.
-        moe.set_shared_scale_on_device(
-            shared_expert_on_device()
-                && shared_scale_on_device()
-                && self.context.supports_shader_float64(),
-        );
-
         // The recurrent layers keep their state on the device: the state is
         // 85 MB a token, so moving it back and forth would cost more than
         // the layer itself.
@@ -285,8 +317,161 @@ impl Qwen4DeviceChain {
             }
         }
         let (gdn_shape, gdn_inputs) = crate::vulkan::qwen4::gdn_inputs(trunk)?;
-        let gdn = GdnRuntime::new(self.context, rows, gdn_shape, &gdn_inputs)
+
+        // The four runtimes share one arena when the opt-in asks for it.
+        // The hand-off between them is then a region and not a copy: the
+        // mixer's mixed row is the recurrent layer's input and the experts'
+        // input, and the block region is the output of both. A copy is not
+        // only the bytes: it is two barriers, and the barrier before the
+        // copy flushes the cache the next kernel reads.
+        let (layers, attention, mut moe, gdn, shared_arena) = if shared_arena_enabled() {
+            // The plans are pure, so the chain lays the four runtimes out
+            // in one arena before any of them is built.
+            let hc_plan = HcLayerRuntime::plan(
+                self.context,
+                0,
+                rows,
+                q4.hc,
+                config.n_embd,
+                config.norm_eps,
+                &mixers,
+            )
             .map_err(|e| e.to_string())?;
+            let gdn_plan =
+                GdnRuntime::plan(self.context, hc_plan.size(), rows, gdn_shape, &gdn_inputs)
+                    .map_err(|e| e.to_string())?;
+            let moe_plan = MoeRuntime::plan(
+                self.context,
+                gdn_plan.size(),
+                rows,
+                config.n_embd,
+                moe_cfg.n_expert,
+                moe_cfg.n_expert_used,
+                moe_cfg.n_ff_exp,
+                moe_cfg.weights_scale,
+                &moe_inputs,
+            )
+            .map_err(|e| e.to_string())?;
+            let attn_plan = AttentionRuntime::plan(
+                self.context,
+                moe_plan.size(),
+                rows,
+                config.n_embd,
+                &attention_inputs,
+            )
+            .map_err(|e| e.to_string())?;
+            let total = attn_plan.size();
+            let (arena, _staging) = unsafe {
+                self.context
+                    .allocate_operator_arena(total, false)
+                    .map_err(|e| e.to_string())?
+            };
+            // A runtime that fails to build leaves the buffer behind: the
+            // chain owns it now, and the chain is the only thing that may
+            // destroy it.
+            let built: Result<_, VulkanError> = (|| {
+                let layers = HcLayerRuntime::build(
+                    self.context,
+                    hc_plan,
+                    rows,
+                    q4.hc,
+                    config.n_embd,
+                    config.norm_eps,
+                    &mixers,
+                    Some(arena),
+                )?;
+                let gdn = GdnRuntime::build(
+                    self.context,
+                    gdn_plan,
+                    rows,
+                    gdn_shape,
+                    &gdn_inputs,
+                    Some(arena),
+                )?;
+                let moe = MoeRuntime::build(
+                    self.context,
+                    moe_plan,
+                    rows,
+                    config.n_embd,
+                    moe_cfg.n_expert,
+                    moe_cfg.n_expert_used,
+                    moe_cfg.n_ff_exp,
+                    moe_cfg.weights_scale,
+                    &moe_inputs,
+                    Some(arena),
+                )?;
+                let attention = AttentionRuntime::build(
+                    self.context,
+                    attn_plan,
+                    rows,
+                    config.n_embd,
+                    &attention_inputs,
+                    Some(arena),
+                )?;
+                Ok((layers, attention, moe, gdn))
+            })();
+            let (layers, mut attention, mut moe, mut gdn) = match built {
+                Ok(built) => built,
+                Err(error) => {
+                    unsafe { self.context.destroy_buffer(&arena) };
+                    return Err(error.to_string());
+                }
+            };
+            // The hand-off regions are the same bytes now. The mixed row
+            // and the block are one row of the residual each, so the
+            // regions they name have to be the same size.
+            let mixed = layers.mixed_region();
+            let block = layers.block_region();
+            if mixed.size != gdn.input().size
+                || mixed.size != moe.input().size
+                || mixed.size != attention.input().size
+                || block.size != gdn.output().size
+                || block.size != moe.output().size
+            {
+                unsafe { self.context.destroy_buffer(&arena) };
+                return Err("the shared arena's hand-off regions disagree".into());
+            }
+            gdn.set_input(mixed);
+            gdn.set_output(block);
+            moe.set_input(mixed);
+            moe.set_output(block);
+            attention.set_input(mixed);
+            (layers, attention, moe, gdn, Some(arena))
+        } else {
+            let layers = HcLayerRuntime::new(
+                self.context,
+                rows,
+                q4.hc,
+                config.n_embd,
+                config.norm_eps,
+                &mixers,
+            )
+            .map_err(|e| e.to_string())?;
+            let attention =
+                AttentionRuntime::new(self.context, rows, config.n_embd, &attention_inputs)
+                    .map_err(|e| e.to_string())?;
+            let moe = MoeRuntime::new(
+                self.context,
+                rows,
+                config.n_embd,
+                moe_cfg.n_expert,
+                moe_cfg.n_expert_used,
+                moe_cfg.n_ff_exp,
+                moe_cfg.weights_scale,
+                &moe_inputs,
+            )
+            .map_err(|e| e.to_string())?;
+            let gdn = GdnRuntime::new(self.context, rows, gdn_shape, &gdn_inputs)
+                .map_err(|e| e.to_string())?;
+            (layers, attention, moe, gdn, None)
+        };
+        // The device's scale needs a device with `shaderFloat64`: the
+        // exponential is glibc's `expf`, transcribed in double precision.
+        moe.set_shared_scale_on_device(
+            shared_expert_on_device()
+                && shared_scale_on_device()
+                && self.context.supports_shader_float64(),
+        );
         gdn.zero_state().map_err(|e| e.to_string())?;
 
         eprintln!(
@@ -304,6 +489,7 @@ impl Qwen4DeviceChain {
         self.moe = Some(Box::new(moe));
         self.gdn = Some(Box::new(gdn));
         self.recurrent = recurrent;
+        self.shared_arena = shared_arena;
         Ok(())
     }
 
@@ -695,16 +881,16 @@ impl Qwen4DeviceChain {
         match recurrent_index {
             Some(index) => {
                 let gdn = gdn.as_ref().ok_or("the recurrent runtime is not built")?;
-                // The projections read their input from their own arena: hand
-                // the mixed row over on the device.
-                commands
-                    .copy_region(
-                        layers.arena(),
-                        layers.mixed_region(),
-                        gdn.arena(),
-                        gdn.input(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                // The projections read their input from their own region:
+                // hand the mixed row over on the device.
+                hand_off(
+                    &commands,
+                    layers.arena(),
+                    layers.mixed_region(),
+                    gdn.arena(),
+                    gdn.input(),
+                )
+                .map_err(|e| e.to_string())?;
                 gdn.record(&commands, index, rows, true)
                     .map_err(|e| e.to_string())?;
             }
@@ -712,14 +898,14 @@ impl Qwen4DeviceChain {
                 let attention = attention
                     .as_ref()
                     .ok_or("the attention runtime is not built")?;
-                commands
-                    .copy_region(
-                        layers.arena(),
-                        layers.mixed_region(),
-                        attention.arena(),
-                        attention.input(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                hand_off(
+                    &commands,
+                    layers.arena(),
+                    layers.mixed_region(),
+                    attention.arena(),
+                    attention.input(),
+                )
+                .map_err(|e| e.to_string())?;
                 attention
                     .record(&commands, layer, rows)
                     .map_err(|e| e.to_string())?;
@@ -853,14 +1039,14 @@ impl Qwen4DeviceChain {
         if recurrent_copy {
             // The recurrent layer's output is on the device already.
             let gdn = gdn.as_ref().ok_or("the recurrent runtime is not built")?;
-            commands
-                .copy_region(
-                    gdn.arena(),
-                    gdn.output(),
-                    layers.arena(),
-                    layers.block_region(),
-                )
-                .map_err(|e| e.to_string())?;
+            hand_off(
+                &commands,
+                gdn.arena(),
+                gdn.output(),
+                layers.arena(),
+                layers.block_region(),
+            )
+            .map_err(|e| e.to_string())?;
         }
         layers
             .record_combine(&commands, rows)
@@ -868,17 +1054,17 @@ impl Qwen4DeviceChain {
         layers
             .record_mix(&commands, rows, layer * 2 + 1)
             .map_err(|e| e.to_string())?;
-        // The experts read their input from their own arena: hand the mixed
+        // The experts read their input from their own region: hand the mixed
         // row over on the device.
         let moe = moe.as_ref().ok_or("the expert runtime is not built")?;
-        commands
-            .copy_region(
-                layers.arena(),
-                layers.mixed_region(),
-                moe.arena(),
-                moe.input(),
-            )
-            .map_err(|e| e.to_string())?;
+        hand_off(
+            &commands,
+            layers.arena(),
+            layers.mixed_region(),
+            moe.arena(),
+            moe.input(),
+        )
+        .map_err(|e| e.to_string())?;
         moe.record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
         if shared_expert_on_device() {
@@ -887,14 +1073,14 @@ impl Qwen4DeviceChain {
         }
         // The device carries the block on its own: see `record_merged`.
         if chained {
-            commands
-                .copy_region(
-                    moe.arena(),
-                    moe.output(),
-                    layers.arena(),
-                    layers.block_region(),
-                )
-                .map_err(|e| e.to_string())?;
+            hand_off(
+                &commands,
+                moe.arena(),
+                moe.output(),
+                layers.arena(),
+                layers.block_region(),
+            )
+            .map_err(|e| e.to_string())?;
         }
         *pending_combine = Some(layer);
         if let Some((first, count)) = next_run {
@@ -1055,27 +1241,27 @@ fn record_recurrent_run(
             .record_mix(commands, rows, layer * 2)
             .map_err(|e| e.to_string())?;
         commands.mark("chain.mix1");
-        commands
-            .copy_region(
-                layers.arena(),
-                layers.mixed_region(),
-                gdn.arena(),
-                gdn.input(),
-            )
-            .map_err(|e| e.to_string())?;
+        hand_off(
+            &commands,
+            layers.arena(),
+            layers.mixed_region(),
+            gdn.arena(),
+            gdn.input(),
+        )
+        .map_err(|e| e.to_string())?;
         commands.mark("chain.copy1");
         gdn.record(commands, index, rows, true)
             .map_err(|e| e.to_string())?;
         // The recurrent layer's output is already on the device: hand it to
         // the mixer that folds it back into the residual.
-        commands
-            .copy_region(
-                gdn.arena(),
-                gdn.output(),
-                layers.arena(),
-                layers.block_region(),
-            )
-            .map_err(|e| e.to_string())?;
+        hand_off(
+            &commands,
+            gdn.arena(),
+            gdn.output(),
+            layers.arena(),
+            layers.block_region(),
+        )
+        .map_err(|e| e.to_string())?;
         commands.mark("chain.copy2");
         layers
             .record_combine(commands, rows)
@@ -1085,14 +1271,14 @@ fn record_recurrent_run(
             .record_mix(commands, rows, layer * 2 + 1)
             .map_err(|e| e.to_string())?;
         commands.mark("chain.mix2");
-        commands
-            .copy_region(
-                layers.arena(),
-                layers.mixed_region(),
-                moe.arena(),
-                moe.input(),
-            )
-            .map_err(|e| e.to_string())?;
+        hand_off(
+            &commands,
+            layers.arena(),
+            layers.mixed_region(),
+            moe.arena(),
+            moe.input(),
+        )
+        .map_err(|e| e.to_string())?;
         commands.mark("chain.copy3");
         moe.record_moe(commands, layer, rows)
             .map_err(|e| e.to_string())?;
@@ -1109,14 +1295,14 @@ fn record_recurrent_run(
         // to read anything at all, which is what lets several layers share
         // one submission.
         if chained {
-            commands
-                .copy_region(
-                    moe.arena(),
-                    moe.output(),
-                    layers.arena(),
-                    layers.block_region(),
-                )
-                .map_err(|e| e.to_string())?;
+            hand_off(
+                &commands,
+                moe.arena(),
+                moe.output(),
+                layers.arena(),
+                layers.block_region(),
+            )
+            .map_err(|e| e.to_string())?;
         }
         *pending_combine = Some(layer);
     }

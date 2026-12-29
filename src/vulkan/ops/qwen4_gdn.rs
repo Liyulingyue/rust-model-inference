@@ -29,6 +29,7 @@ use super::{
 };
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
+use crate::vulkan::GpuBuffer;
 
 /// The shapes of the recurrent layer.
 #[derive(Clone, Copy)]
@@ -144,6 +145,40 @@ pub(crate) struct ProjectionScratch {
     sums: ArenaRegion,
 }
 
+/// The plan of a recurrent runtime: its layout and its regions.
+///
+/// The plan is pure: it needs the shapes but no device, so the chain can
+/// lay four runtimes out in one shared arena before any of them is built.
+pub(crate) struct GdnPlan {
+    layout: BatchedLinearLayout,
+    input: ArenaRegion,
+    qkv: ArenaRegion,
+    z: ArenaRegion,
+    beta: ArenaRegion,
+    alpha: ArenaRegion,
+    q: ArenaRegion,
+    k: ArenaRegion,
+    v: ArenaRegion,
+    attn: ArenaRegion,
+    output: ArenaRegion,
+    conv_state: ArenaRegion,
+    ssm_state: ArenaRegion,
+    q8k: ArenaRegion,
+    q8k_scales: ArenaRegion,
+    q4_1_input_sums: ArenaRegion,
+    scratch: ProjectionScratch,
+    beta_scratch: ProjectionScratch,
+    alpha_scratch: ProjectionScratch,
+    capacity: usize,
+}
+
+impl GdnPlan {
+    /// The bytes this runtime takes in the arena.
+    pub(crate) fn size(&self) -> usize {
+        self.layout.size
+    }
+}
+
 impl GdnRuntime {
     /// Build the runtime for the recurrent layers of a model.
     pub(crate) fn new(
@@ -152,6 +187,19 @@ impl GdnRuntime {
         shape: GdnShape,
         layers: &[GdnLayerInput<'_>],
     ) -> Result<Self, VulkanError> {
+        let plan = Self::plan(context, 0, rows, shape, layers)?;
+        Self::build(context, plan, rows, shape, layers, None)
+    }
+
+    /// The layout and the regions of a recurrent runtime, starting at `base`
+    /// bytes into the arena.
+    pub(crate) fn plan(
+        context: &'static super::super::VulkanContext,
+        base: usize,
+        rows: usize,
+        shape: GdnShape,
+        layers: &[GdnLayerInput<'_>],
+    ) -> Result<GdnPlan, VulkanError> {
         if rows == 0 || shape.n_embd == 0 || layers.is_empty() {
             return Err(VulkanError::UnsupportedShape(
                 "invalid recurrent layer dimensions".into(),
@@ -164,7 +212,8 @@ impl GdnRuntime {
             .max(shape.value_dim)
             .max(shape.dt_rank)
             .max(shape.n_embd);
-        let mut layout = BatchedLinearLayout::new(rows, shape.n_embd, widest)?;
+        let mut layout =
+            BatchedLinearLayout::with_output_slots_at(base, rows, shape.n_embd, widest, 1)?;
         // The scratch the projections fall back to.
         let quant_rows = rows * shape.n_embd.div_ceil(4) * 4;
         let q8k = region(&mut layout.size, quant_rows)?;
@@ -249,8 +298,70 @@ impl GdnRuntime {
         // Each layer takes a descriptor set for every weight it binds: the
         // query, key and value, the gate, the two state coefficients, the
         // output projection, the convolution and the three scan buffers.
-        let mut runtime =
-            BatchedLinearRuntime::with_layout(context, layout, layers.len() * 10 + 16)?;
+        let capacity = layers.len() * 10 + 16;
+        Ok(GdnPlan {
+            layout,
+            input,
+            qkv,
+            z,
+            beta,
+            alpha,
+            q,
+            k,
+            v,
+            attn,
+            output,
+            conv_state,
+            ssm_state,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            scratch,
+            beta_scratch,
+            alpha_scratch,
+            capacity,
+        })
+    }
+
+    /// Build the runtime of the recurrent layers.
+    ///
+    /// `arena` is the shared buffer when the chain gives one: the four
+    /// runtimes of the chain then hand regions to each other instead of
+    /// copying them.
+    pub(crate) fn build(
+        context: &'static super::super::VulkanContext,
+        plan: GdnPlan,
+        rows: usize,
+        shape: GdnShape,
+        layers: &[GdnLayerInput<'_>],
+        arena: Option<GpuBuffer>,
+    ) -> Result<Self, VulkanError> {
+        let GdnPlan {
+            layout,
+            input,
+            qkv,
+            z,
+            beta,
+            alpha,
+            q,
+            k,
+            v,
+            attn,
+            output,
+            conv_state,
+            ssm_state,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            scratch,
+            beta_scratch,
+            alpha_scratch,
+            capacity,
+        } = plan;
+        let mut runtime = match arena {
+            Some(arena) => BatchedLinearRuntime::with_layout_in(context, layout, capacity, arena)?,
+            None => BatchedLinearRuntime::with_layout(context, layout, capacity)?,
+        };
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
@@ -308,6 +419,23 @@ impl GdnRuntime {
     /// The layer's output, as the device sees it.
     pub(crate) fn output(&self) -> ArenaRegion {
         self.output
+    }
+
+    /// Point the block input at another region of the shared arena.
+    ///
+    /// The chain gives the mixer and the recurrent layer one arena, so the
+    /// mixed row the mixer writes is the row the recurrent layer reads.
+    pub(crate) fn set_input(&mut self, region: ArenaRegion) {
+        self.input = region;
+    }
+
+    /// Point the output at another region of the shared arena.
+    ///
+    /// The chain gives the mixer and the recurrent layer one arena, so the
+    /// output the recurrent layer writes is the block region the mixer's
+    /// fold reads.
+    pub(crate) fn set_output(&mut self, region: ArenaRegion) {
+        self.output = region;
     }
 
     /// The arena this runtime records into.

@@ -23,6 +23,7 @@ use super::{
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
 use crate::vulkan::upload_copier::UploadCopier;
+use crate::vulkan::GpuBuffer;
 
 /// The routed expert projection: one warp per output row.
 const EXPERT_GEMV: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_gemv.spv");
@@ -357,6 +358,46 @@ pub(crate) struct MoeRuntime {
     shared_scale_on_device: bool,
 }
 
+/// The plan of an expert runtime: its layout and its regions.
+///
+/// The plan is pure: it needs the shapes but no device, so the chain can
+/// lay four runtimes out in one shared arena before any of them is built.
+pub(crate) struct MoePlan {
+    layout: BatchedLinearLayout,
+    input: ArenaRegion,
+    logits: ArenaRegion,
+    probs: ArenaRegion,
+    ids: ArenaRegion,
+    weights: ArenaRegion,
+    normalized: ArenaRegion,
+    gate: ArenaRegion,
+    up: ArenaRegion,
+    down_out: ArenaRegion,
+    output: ArenaRegion,
+    status: ArenaRegion,
+    q8k: ArenaRegion,
+    q8k_scales: ArenaRegion,
+    q4_1_input_sums: ArenaRegion,
+    q8: ArenaRegion,
+    scales: ArenaRegion,
+    sums: ArenaRegion,
+    shared_gate: ArenaRegion,
+    shared_up: ArenaRegion,
+    shared_term: ArenaRegion,
+    shared_gate_value: ArenaRegion,
+    shared_scale_value: ArenaRegion,
+    capacity: usize,
+    #[cfg(test)]
+    test_output: ArenaRegion,
+}
+
+impl MoePlan {
+    /// The bytes this runtime takes in the arena.
+    pub(crate) fn size(&self) -> usize {
+        self.layout.size
+    }
+}
+
 impl MoeRuntime {
     /// Build the runtime for `layers` layers of routed experts.
     #[allow(clippy::too_many_arguments)]
@@ -370,6 +411,28 @@ impl MoeRuntime {
         scale: f32,
         layers: &[MoeLayerInput<'_>],
     ) -> Result<Self, VulkanError> {
+        let plan = Self::plan(
+            context, 0, rows, width, experts, used, expert_ff, scale, layers,
+        )?;
+        Self::build(
+            context, plan, rows, width, experts, used, expert_ff, scale, layers, None,
+        )
+    }
+
+    /// The layout and the regions of an expert runtime, starting at `base`
+    /// bytes into the arena.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan(
+        context: &'static VulkanContext,
+        base: usize,
+        rows: usize,
+        width: usize,
+        experts: usize,
+        used: usize,
+        expert_ff: usize,
+        scale: f32,
+        layers: &[MoeLayerInput<'_>],
+    ) -> Result<MoePlan, VulkanError> {
         if rows == 0
             || width == 0
             || experts == 0
@@ -402,7 +465,13 @@ impl MoeRuntime {
         // The down projection of every selected expert writes
         // `[rows, used, n_embd]`, which is the widest thing the runtime
         // holds.
-        let mut layout = BatchedLinearLayout::new(rows, width.max(expert_ff), used * width)?;
+        let mut layout = BatchedLinearLayout::with_output_slots_at(
+            base,
+            rows,
+            width.max(expert_ff),
+            used * width,
+            1,
+        )?;
         // The activation scratch of the experts. The down projection
         // quantizes one activation per expert, so the scratch has to hold
         // `used` rows of the expert width next to the token rows of the
@@ -451,7 +520,89 @@ impl MoeRuntime {
             .ok_or(VulkanError::OutOfMemory)?;
         #[cfg(test)]
         let test_output = f32_region(&mut layout.size, 65536)?;
-        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
+        let input = layout.input;
+        Ok(MoePlan {
+            layout,
+            input,
+            logits,
+            probs,
+            ids,
+            weights,
+            normalized,
+            gate,
+            up,
+            down_out,
+            output,
+            status,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            q8,
+            scales,
+            sums,
+            shared_gate,
+            shared_up,
+            shared_term,
+            shared_gate_value,
+            shared_scale_value,
+            capacity,
+            #[cfg(test)]
+            test_output,
+        })
+    }
+
+    /// Build the runtime of the routed experts.
+    ///
+    /// `arena` is the shared buffer when the chain gives one: the four
+    /// runtimes of the chain then hand regions to each other instead of
+    /// copying them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        context: &'static VulkanContext,
+        plan: MoePlan,
+        rows: usize,
+        width: usize,
+        experts: usize,
+        used: usize,
+        expert_ff: usize,
+        scale: f32,
+        layers: &[MoeLayerInput<'_>],
+        arena: Option<GpuBuffer>,
+    ) -> Result<Self, VulkanError> {
+        let MoePlan {
+            layout,
+            input,
+            logits,
+            probs,
+            ids,
+            weights,
+            normalized,
+            gate,
+            up,
+            down_out,
+            output,
+            status,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            q8,
+            scales,
+            sums,
+            shared_gate,
+            shared_up,
+            shared_term,
+            shared_gate_value,
+            shared_scale_value,
+            capacity,
+            #[cfg(test)]
+            test_output,
+        } = plan;
+        let mut runtime = match arena {
+            Some(arena) => BatchedLinearRuntime::with_layout_in(context, layout, capacity, arena)?,
+            None => BatchedLinearRuntime::with_layout(context, layout, capacity)?,
+        };
+        // The width of one row of the activation scratch.
+        let scratch_bytes = width.max(used * expert_ff).max(4096);
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
         // The allocation of a weight and the copy into it do not touch the
@@ -610,7 +761,6 @@ impl MoeRuntime {
         // It starts at zero, and it is sticky: the first failure is the one
         // that matters, so the flag is never cleared.
         runtime.ops.write_f32(status, &[0.0f32])?;
-        let input = runtime.layout.input;
         Ok(Self {
             runtime,
             buffers,
@@ -693,6 +843,22 @@ impl MoeRuntime {
     /// The routed output of the layer: `[rows, n_embd]`.
     pub(crate) fn output(&self) -> ArenaRegion {
         self.output
+    }
+
+    /// Point the block input at another region of the shared arena.
+    ///
+    /// The chain gives the mixer and the experts one arena, so the mixed
+    /// row the mixer writes is the row the experts read.
+    pub(crate) fn set_input(&mut self, region: ArenaRegion) {
+        self.input = region;
+    }
+
+    /// Point the routed output at another region of the shared arena.
+    ///
+    /// The chain gives the mixer and the experts one arena, so the output
+    /// the experts write is the block region the mixer's fold reads.
+    pub(crate) fn set_output(&mut self, region: ArenaRegion) {
+        self.output = region;
     }
 
     /// The arena this runtime records into.
