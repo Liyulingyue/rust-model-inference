@@ -109,12 +109,21 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
 - **每个脚本里现在都写了为什么**，别再删。原先只有 `qwen35` 合规，其余只带
   `GGML_NATIVE=OFF`——在 x86 上那意味着 `INS_ENB=ON`，`GGML_SSE42/AVX/AVX2/FMA/
   F16C` 默认 ON，编出来的是 SIMD oracle。
-- **x86 上还要 `-U__SSE2__`**：SSE2 是 x86-64 的基线，关不掉，于是
-  `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），而标量
-  回退（ARM 上 `-U__ARM_NEON` 走的就是它）在 f64 里顺序归约 —— 两边差 1 ULP。
-  `jina_bert_v2`、`longcat`、上面第 3 类的 5 个，以及
-  `shared/build_llama_oracle.sh` 与 `nanbeige/build_oracle.sh` 已加（这两个只编
-  `llama-eval-callback`，不碰 vendored miniaudio，所以 `-U__SSE2__` 安全）。
+- **x86 上还要关掉 SSE2，而且命令行的 `-U__SSE2__` 做不到**：SSE2 是 x86-64 的基线，
+  `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），
+  `ggml_vec_soft_max_f32` 的分母同理，而标量回退（ARM 上 `-U__ARM_NEON` 走的就是它）
+  在 f64 里顺序归约 —— 两边差 1 ULP。但 `-U__SSE2__` **只对没有包含 intrinsics 头文件的
+  翻译单元有效**：ggml 自己的 `ggml-cpu-impl.h` 包含了 `<immintrin.h>`，那个头文件会自己
+  定义 `__SSE2__`，于是命令行上的 `-U` 被抵消（预处理后的 TU 里 `ggml_vec_cvar_f32`
+  仍然是 `_mm_shuffle_ps` 那条分支）。**要在源码里关**：
+  `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))` + `-DGGML_RMI_NO_SSE2`。
+  已经是这个做法（源码级开关）的：`shared/build_llama_oracle.sh`
+  （`RMI_ORACLE_SCALAR=1`）、`nanbeige/build_oracle.sh`、`nemotron3_nano/build_oracle.sh`
+  与 `jina_bert_v2/build.sh`（本轮补上）。**仍然只带命令行 `-U__SSE2__`、也就是在 x86 上
+  还是 SSE2 oracle 的**：`dory` / `holo4` / `intern_decision` / `physbrain` / `pr169` /
+  `qwen_image_2_1` / `sage_a15` / `zdt`。这八个要不要逐个换，取决于各自的结论口径：
+  位级结论的脚本换完可能不再逐位相同（仓库侧跟的是 SSE2 归约），阈值结论的脚本换完
+  只会让数字更靠近参考（包络仍然成立）。逐个 arch 决定，仍待做。
   **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,
   but SSE/NEON not enabled` —— miniaudio 按架构而不是按宏决定 MP3 的 SIMD 路径），
   所以要编 mtmd 工具的脚本只能编 text path 的目标。
@@ -122,8 +131,10 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   longcat / jina_bert_v2 / qwen_image_2_1）里，mellum / qwen_drive / longcat /
   jina_bert_v2 / ernie_image 是在 ARM 上取得的（那里 `-U__ARM_NEON` 让 oracle 真的是
   标量），而 gemma4 / nanbeige / qwen_image_2_1 **连记录主机都没写** —— 逐个 arch
-  确认结论是否依赖浮点位级一致性，仍待做。`jina_bert_v2` 已在 x86 上复跑并全绿
-  （456 checkpoint / 7 056 384 个 F32 值逐位相同）。
+  确认结论是否依赖浮点位级一致性，仍待做。`jina_bert_v2` 的 x86 记录在 2026-12-29 重做
+  （见下），旧记录（`Linux-7.0.0-44-generic-x86_64`、oracle sha `feb7cba0…`）**复现不了**：
+  当时的脚本编出来的是 SSE2 oracle，位级对照在第一个 LayerNorm 处就会差 1 ULP，
+  「逐位相同」这结论本身当时就没有成立过。
 - 复现方法：用只带 `GGML_NATIVE=OFF` 的标志构建一份 oracle，与全标量那份对同一模型跑
   同一 prompt，再用 [`tools/oracle/lfm2moe/check_scalar.py`](../../tools/oracle/lfm2moe/check_scalar.py)
   对比两份 manifest。

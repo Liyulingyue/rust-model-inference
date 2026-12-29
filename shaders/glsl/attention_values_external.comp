@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The values of this layer live in their own buffer, so the whole KV cache
+// does not have to fit in one storage buffer.
+#define RMI_EXTERNAL_KV
+#include "attention_values_narrow.glsl"

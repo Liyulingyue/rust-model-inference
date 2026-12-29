@@ -8,6 +8,8 @@ pub mod neon_k;
 pub mod q8_0;
 
 mod avx2_k;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx512_k;
 
 use self::iq_tables::KVALUES_IQ4NL;
 
@@ -1877,18 +1879,14 @@ pub fn vec_dot_iq1_s_q8k(iq1s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 }
 
 pub fn dequantize_row_q4_k(block_bytes: &[u8], output: &mut [f32]) {
-    let num_blocks = output.len() / QK_K;
-    for block_idx in 0..num_blocks {
-        let byte_offset = block_idx * BLOCK_Q4K_SIZE;
-        if byte_offset + BLOCK_Q4K_SIZE > block_bytes.len() {
-            break;
-        }
-
-        let d = f16_from_bytes(block_bytes, byte_offset);
-        let dmin = f16_from_bytes(block_bytes, byte_offset + 2);
-        let scales_off = byte_offset + 4;
-        let qs_off = byte_offset + 4 + K_SCALE_SIZE;
-        let out_base = block_idx * QK_K;
+    for (block_bytes, output) in block_bytes
+        .chunks_exact(BLOCK_Q4K_SIZE)
+        .zip(output.chunks_exact_mut(QK_K))
+    {
+        let d = f16_from_bytes(block_bytes, 0);
+        let dmin = f16_from_bytes(block_bytes, 2);
+        let scales_off = 4;
+        let qs_off = 4 + K_SCALE_SIZE;
 
         let mut q_off = 0usize;
         let mut is = 0usize;
@@ -1903,7 +1901,7 @@ pub fn dequantize_row_q4_k(block_bytes: &[u8], output: &mut [f32]) {
             let d2 = d * sc2 as f32;
             let m2_eff = dmin * m2 as f32;
 
-            let out_off = out_base + q_off * 2;
+            let out_off = q_off * 2;
             for l in 0..32 {
                 let ql = block_bytes[qs_off + q_off + l];
                 output[out_off + l] = d1 * (ql & 0xF) as f32 - m1_eff;
@@ -2040,47 +2038,42 @@ pub fn dequantize_row_q5_0(block_bytes: &[u8], output: &mut [f32]) {
 }
 
 pub fn dequantize_row_q6_k(block_bytes: &[u8], output: &mut [f32]) {
-    let num_blocks = output.len() / QK_K;
-    for block_idx in 0..num_blocks {
-        let boff = block_idx * BLOCK_Q6K_SIZE;
-        if boff + BLOCK_Q6K_SIZE > block_bytes.len() {
-            break;
-        }
-
-        let d = f16_from_bytes(block_bytes, boff + 208);
-        let ql_off = boff;
-        let qh_off = boff + 128;
-        let sc_off = boff + 192;
-        let out_base = block_idx * QK_K;
+    for (block_bytes, output) in block_bytes
+        .chunks_exact(BLOCK_Q6K_SIZE)
+        .zip(output.chunks_exact_mut(QK_K))
+    {
+        let d = f16_from_bytes(block_bytes, 208);
+        let qh_off = 128;
+        let sc_off = 192;
 
         for j in (0..QK_K).step_by(128) {
             let j128 = j / 128;
             for l in 0..32usize {
                 let ql_idx = j128 * 64 + l;
                 let qh_idx = j128 * 32 + l;
-                let q1 = ((block_bytes[ql_off + ql_idx] & 0xF) as i32
+                let q1 = ((block_bytes[ql_idx] & 0xF) as i32
                     | (((block_bytes[qh_off + qh_idx] as i32) & 3) << 4))
                     - 32;
-                let q2 = ((block_bytes[ql_off + ql_idx + 32] & 0xF) as i32
+                let q2 = ((block_bytes[ql_idx + 32] & 0xF) as i32
                     | (((block_bytes[qh_off + qh_idx] as i32 >> 2) & 3) << 4))
                     - 32;
-                let q3 = ((block_bytes[ql_off + ql_idx] as i32 >> 4)
+                let q3 = ((block_bytes[ql_idx] as i32 >> 4)
                     | (((block_bytes[qh_off + qh_idx] as i32 >> 4) & 3) << 4))
                     - 32;
-                let q4 = ((block_bytes[ql_off + ql_idx + 32] as i32 >> 4)
+                let q4 = ((block_bytes[ql_idx + 32] as i32 >> 4)
                     | (((block_bytes[qh_off + qh_idx] as i32 >> 6) & 3) << 4))
                     - 32;
 
                 let is = l / 16;
-                let sc0 = block_bytes[sc_off + j128 * 8 + is + 0] as i8 as f32;
+                let sc0 = block_bytes[sc_off + j128 * 8 + is] as i8 as f32;
                 let sc2 = block_bytes[sc_off + j128 * 8 + is + 2] as i8 as f32;
                 let sc4 = block_bytes[sc_off + j128 * 8 + is + 4] as i8 as f32;
                 let sc6 = block_bytes[sc_off + j128 * 8 + is + 6] as i8 as f32;
 
-                output[out_base + j + l + 0] = d * sc0 * q1 as f32;
-                output[out_base + j + l + 32] = d * sc2 * q2 as f32;
-                output[out_base + j + l + 64] = d * sc4 * q3 as f32;
-                output[out_base + j + l + 96] = d * sc6 * q4 as f32;
+                output[j + l] = d * sc0 * q1 as f32;
+                output[j + l + 32] = d * sc2 * q2 as f32;
+                output[j + l + 64] = d * sc4 * q3 as f32;
+                output[j + l + 96] = d * sc6 * q4 as f32;
             }
         }
     }
@@ -2158,19 +2151,15 @@ pub fn dequant_q5k_weight(data: &[u8], n_cols: usize, n_rows: usize) -> Vec<f32>
 }
 
 pub fn dequantize_row_q5_k(block_bytes: &[u8], output: &mut [f32]) {
-    let num_blocks = output.len() / QK_K;
-    for block_idx in 0..num_blocks {
-        let boff = block_idx * BLOCK_Q5K_SIZE;
-        if boff + BLOCK_Q5K_SIZE > block_bytes.len() {
-            break;
-        }
-
-        let d = f16_from_bytes(block_bytes, boff);
-        let dmin = f16_from_bytes(block_bytes, boff + 2);
-        let scales_off = boff + 4;
-        let qh_off = boff + 16;
-        let qs_off = boff + 48;
-        let out_base = block_idx * QK_K;
+    for (block_bytes, output) in block_bytes
+        .chunks_exact(BLOCK_Q5K_SIZE)
+        .zip(output.chunks_exact_mut(QK_K))
+    {
+        let d = f16_from_bytes(block_bytes, 0);
+        let dmin = f16_from_bytes(block_bytes, 2);
+        let scales_off = 4;
+        let qh_off = 16;
+        let qs_off = 48;
 
         let mut j = 0usize;
         let mut q4_off = 0usize;
@@ -2195,7 +2184,7 @@ pub fn dequantize_row_q5_k(block_bytes: &[u8], output: &mut [f32]) {
                     } else {
                         0.0
                     };
-                output[out_base + j + l] = d1 * l_val - m1_eff;
+                output[j + l] = d1 * l_val - m1_eff;
             }
             j += 32;
             m <<= 1;
@@ -2207,7 +2196,7 @@ pub fn dequantize_row_q5_k(block_bytes: &[u8], output: &mut [f32]) {
                     } else {
                         0.0
                     };
-                output[out_base + j + l] = d2 * l_val - m2_eff;
+                output[j + l] = d2 * l_val - m2_eff;
             }
             j += 32;
             m <<= 1;
@@ -4413,6 +4402,30 @@ mod avx2_kq_parity {
 #[cfg(test)]
 mod k_quant_layout_tests {
     use super::*;
+
+    #[test]
+    fn k_rows_decode_only_complete_input_and_output_blocks() {
+        for (size, decode) in [
+            (BLOCK_Q4K_SIZE, dequantize_row_q4_k as fn(&[u8], &mut [f32])),
+            (BLOCK_Q5K_SIZE, dequantize_row_q5_k),
+            (BLOCK_Q6K_SIZE, dequantize_row_q6_k),
+        ] {
+            let mut row = vec![0; 3 * size];
+            row[size..2 * size].fill(0x22);
+            let mut single = [0.0; QK_K];
+            decode(&row[size..], &mut single);
+            assert!(single[0].abs() > 1e-6);
+            for (bytes, values) in [(row.len() - 1, 3 * QK_K), (row.len(), 3 * QK_K - 1)] {
+                let mut out = [99.0; 3 * QK_K];
+                decode(&row[..bytes], &mut out[..values]);
+                assert!(out[..QK_K].iter().all(|x| x.abs() < 1e-6));
+                for (&got, expected) in out[QK_K..].iter().zip(single) {
+                    assert!((got - expected).abs() < 1e-6);
+                }
+                assert_eq!(&out[2 * QK_K..], &[99.0; QK_K]);
+            }
+        }
+    }
 
     #[test]
     fn q3_k_embedding_decodes_each_packed_bit_plane() {

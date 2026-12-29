@@ -71,7 +71,7 @@ const ERF_CHEBYSHEV: [f64; 23] = [
 /// of the inputs differ from glibc's by 1 to 4 ULP -- and the audio tower's
 /// Q8_0 activation quantization turns a one-ULP difference into a flipped
 /// int8 byte (one flip moves a row by 2e-4, and the next layer amplifies it;
-/// see TODO-146).  The polynomial's arithmetic is the same on the host and
+/// see COMPLETED_NOTES §1.15).  The polynomial's arithmetic is the same on the host and
 /// on the device (`bias_gelu_exact.comp` transcribes it: Clenshaw's
 /// recurrence in f64, no fused multiply-add), so the two sides agree bit
 /// for bit on every platform.
@@ -480,12 +480,8 @@ unsafe fn gelu_inplace_neon(values: &mut [f32]) {
         let one = vdupq_n_f32(1.0);
         let lin = vaddq_f32(x, vmulq_f32(c, x3));
         let inner = vmulq_f32(sq2opi, lin);
-        let mut buf = [0.0f32; 4];
-        vst1q_f32(buf.as_mut_ptr(), inner);
-        for value in &mut buf {
-            *value = value.tanh();
-        }
-        let y = vld1q_f32(buf.as_ptr());
+        // The tangent is the platform's own kernel, four values at a time.
+        let y = crate::ops::math::tanh_exact::tanh_four(inner);
         let one_plus_y = vaddq_f32(one, y);
         let result = vmulq_f32(half, vmulq_f32(x, one_plus_y));
         vst1q_f32(values.as_mut_ptr().add(i), result);

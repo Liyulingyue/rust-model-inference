@@ -2,6 +2,7 @@
 
 mod config;
 mod forward;
+pub mod prompt;
 pub mod runtime;
 pub(crate) mod weights;
 #[cfg(feature = "vulkan")]

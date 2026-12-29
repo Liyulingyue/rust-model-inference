@@ -151,10 +151,12 @@ fn the_json_writer_keeps_the_upstreams_key_order() {
 
 #[test]
 fn the_device_arena_error_names_the_token_count() {
-    // The device's resident decoder holds the KV cache for the whole
-    // capacity in one arena, so a long output budget can outgrow the
-    // card's `maxStorageBufferRange`.  The route has to say which knob
-    // moves the failure.
+    // The device's decoder keeps what it can in one arena, and the arena
+    // grows with the capacity -- the prompt plus the output budget.  The F16
+    // KV cache now lives outside that arena (COMPLETED_NOTES §3.27), but the attention's
+    // scores are still in it, and the F32 KV cache is too.  Either way a
+    // long output budget can outgrow the card's `maxStorageBufferRange`,
+    // and the route has to say which knob moves the failure.
     let error = explain_decode_error(
         "Unsupported shape: Vulkan arena exceeds max_storage_buffer_range",
         22_675,

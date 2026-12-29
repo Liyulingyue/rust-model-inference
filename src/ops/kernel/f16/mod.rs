@@ -47,6 +47,10 @@ enum ActivationMode {
     // Keep the existing use_f32_activation() behavior in the tiled path.
     F32WhenUnbatched,
     F32,
+    // Keep the activation in F32 and accumulate a batched projection in the
+    // input order. The model asked for it explicitly; the default modes keep
+    // their own reduction.
+    OrderedF32,
 }
 
 impl<'a> F16Kernel<'a> {
@@ -98,8 +102,15 @@ impl<'a> F16Kernel<'a> {
     /// — the aligned projection differs from llama.cpp's by a relative L2 of
     /// 1.6e-3 with a cosine of 0.9999987, which is behaviourally
     /// indistinguishable, so the tower keeps the repository's own arithmetic
-    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill). This stays as
-    /// the opt-in entry point for a parity harness or a diagnostic.
+    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill).
+    ///
+    /// That measurement is a property of **that tower**, not of this
+    /// capability: a model whose pinned oracle is bit-exact (gemma4's is —
+    /// its own comment says a ~1e-7 drift would show up in the pre-softmax
+    /// logits) needs the upstream rounding. So the entry stays, and its
+    /// contract is pinned by a test
+    /// (`the_f16_ggml_projection_rounds_the_activation_to_f16`), the same
+    /// way `sum_sq_centered_f32_ggml` is kept for the same reason.
     fn forward_f32_rows_ggml(
         &self,
         input: &[f32],
@@ -188,6 +199,13 @@ impl<'a> Kernel for F16Kernel<'a> {
 
     fn keeps_f32_activation(&self) -> bool {
         self.activation != ActivationMode::PreparedF16
+    }
+
+    /// The model asked for an input-order reduction. F16 weights widen to F32
+    /// for the dot, so the ordered mode also keeps the activation in F32
+    /// instead of rounding it to F16 once per token.
+    fn prefer_ordered_batches(&mut self) {
+        self.activation = ActivationMode::OrderedF32;
     }
 
     fn supports_f16_strict(&self) -> bool {
@@ -279,6 +297,10 @@ impl<'a> Kernel for F16Kernel<'a> {
         }
     }
 
+    /// ggml-parity variant of `forward_prepared`.
+    ///
+    /// **Not the default, and no production caller uses it** — see
+    /// [`F16Kernel::forward_f32_rows_ggml`] for why the entry stays anyway.
     fn forward_prepared_ggml(
         &self,
         input_f32: &[f32],
@@ -341,7 +363,10 @@ impl<'a> Kernel for F16Kernel<'a> {
     /// The shared path keeps F32 activations on supported SIMD hosts. Callers
     /// that require ggml's F16 activation rounding must opt in locally.
     fn forward(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
-        if self.activation == ActivationMode::F32 {
+        if matches!(
+            self.activation,
+            ActivationMode::F32 | ActivationMode::OrderedF32
+        ) {
             self.forward_f32_rows(input, output, n_in, n_out, 0, 1);
             return;
         }
@@ -428,6 +453,22 @@ impl<'a> Kernel for F16Kernel<'a> {
     ) -> bool {
         if !self.supports_token_tiled_batching(n_in) {
             return false;
+        }
+        if self.activation == ActivationMode::OrderedF32 {
+            // The model asked for the input order. The activation stays in F32
+            // and the stored F16 weight widens to F32, so the dot matches the
+            // reference instead of the F16×F16 contract.
+            super::ordered::ordered_batch_f16(
+                self.weight,
+                input,
+                output,
+                n_in,
+                n_out,
+                n_tokens,
+                row_start,
+                row_end,
+            );
+            return true;
         }
         let mut input_f16 = vec![0u16; n_tokens * n_in];
         for (token, chunk) in input.chunks_exact(n_in).take(n_tokens).enumerate() {
@@ -570,7 +611,8 @@ unsafe fn dot_f16_f16_strict_avx2(weight: &[u8], input: &[u16]) -> f32 {
     for lane in sums {
         let hi = _mm256_extractf128_pd::<1>(lane);
         let lo = _mm256_castpd256_pd128(lane);
-        sum += _mm_cvtsd_f64(_mm_add_sd(lo, hi));
+        let both = _mm_add_pd(lo, hi);
+        sum += _mm_cvtsd_f64(both) + _mm_cvtsd_f64(_mm_unpackhi_pd(both, both));
     }
     while i < input.len() {
         let bits = u16::from_le_bytes([weight[i * 2], weight[i * 2 + 1]]);
@@ -624,6 +666,60 @@ mod tests {
             bytes.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         bytes
+    }
+
+    /// The ordered mode keeps the activation in F32 and accumulates in the
+    /// input order, so a batched F16 projection matches the reference instead
+    /// of the F16×F16 contract.
+    #[test]
+    fn the_ordered_f16_mode_keeps_f32_activations_and_the_input_order() {
+        const WIDTH: usize = 16;
+        let bytes = f16_bytes(&[f16::ONE; WIDTH]);
+        let mut kernel = F16Kernel::new(&bytes);
+        assert_eq!(kernel.activation, ActivationMode::PreparedF16);
+        kernel.prefer_ordered_batches();
+        assert_eq!(kernel.activation, ActivationMode::OrderedF32);
+        assert!(kernel.keeps_f32_activation());
+
+        // 1.003 does not survive a round trip to F16, so the ordered mode has
+        // to keep the activation in F32 to reach 16.048.
+        let input = [[1.003; WIDTH], [1.006; WIDTH]];
+        let mut batch = [0.0f32; 2];
+        kernel.forward_batched(input.as_flattened(), &mut batch, WIDTH, 1);
+        assert!((batch[0] - 16.048).abs() < 1e-4, "batch[0] = {}", batch[0]);
+        assert!((batch[1] - 16.096).abs() < 1e-4, "batch[1] = {}", batch[1]);
+    }
+
+    #[test]
+    fn strict_f16_forward_matches_scalar_reference() {
+        for n_in in [16usize, 24, 560] {
+            let n_out = 3usize;
+            let mut weights = Vec::with_capacity(n_out * n_in);
+            for index in 0..n_out * n_in {
+                weights.push(f16::from_f32(((index * 37) % 89) as f32 / 16.0 - 2.0));
+            }
+            let bytes = f16_bytes(&weights);
+            let input: Vec<f32> = (0..n_in)
+                .map(|index| ((index * 53) % 71) as f32 / 23.0 - 1.5)
+                .collect();
+            let kernel = F16Kernel::new(&bytes);
+            let mut output = vec![0.0f32; n_out];
+            assert!(kernel.forward_f16_strict(&input, &mut output, n_in, n_out));
+            for row in 0..n_out {
+                let mut sum = 0.0f64;
+                for col in 0..n_in {
+                    let weight = weights[row * n_in + col].to_f32();
+                    let activation = f16::from_f32(input[col]).to_f32();
+                    sum += f64::from(weight * activation);
+                }
+                let expected = sum as f32;
+                assert!(
+                    (output[row] - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "n_in={n_in} row={row}: {} != {expected}",
+                    output[row]
+                );
+            }
+        }
     }
 
     #[test]
@@ -844,6 +940,38 @@ mod tests {
         F16Kernel::new(&weight).forward(&input, &mut output, 8, 1);
 
         assert!(output[0] > 8.002, "F32 activation was rounded to F16");
+    }
+
+    /// The ggml-parity projection **rounds the activation to F16 first**,
+    /// the way llama.cpp's `ggml_vec_dot_f16` does when the weight is F16 --
+    /// and that is the whole difference from the default path.
+    ///
+    /// The entry has no production caller (the Jina v5 Omni audio tower
+    /// measured the alignment to be worth nothing *for that tower*), but a
+    /// model whose pinned oracle is bit-exact needs the upstream rounding, so
+    /// the capability stays and this test is what pins its contract: the
+    /// ggml path's value is the F16-rounded one, the default path's is not.
+    #[test]
+    fn the_f16_ggml_projection_rounds_the_activation_to_f16() {
+        let weight = f16_bytes(&[f16::ONE; 8]);
+        // 1.0003 is not representable in F16: it rounds to 1.0 there.
+        let input = [1.0003f32; 8];
+        let mut ggml_output = [0.0f32];
+        let mut default_output = [0.0f32];
+
+        let kernel = F16Kernel::new(&weight);
+        kernel.forward_prepared_ggml(&input, &[], &[], None, &mut ggml_output, 8, 1, 0, 1);
+        kernel.forward(&input, &mut default_output, 8, 1);
+
+        assert_eq!(
+            ggml_output[0].to_bits(),
+            8.0f32.to_bits(),
+            "the ggml path must round the activation to F16 (8 * 1.0)"
+        );
+        assert!(
+            default_output[0] > 8.002,
+            "the default path must keep the F32 activation"
+        );
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

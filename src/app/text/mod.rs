@@ -9,10 +9,14 @@ mod vision;
 pub use crate::models::template_text::text_arch;
 pub use generation::*;
 pub use multimodal::*;
-pub use qwen3::{run_chat_runtime, run_hunyuan_inference, run_qwen3_inference};
+pub use qwen3::{
+    run_chat_runtime, run_chat_runtime_with_options, run_hunyuan_inference, run_qwen3_inference,
+};
 pub use runtime::{build_text_runtime, is_template_text_arch, RuntimeOptions};
-pub(crate) use template_cli::apply_ranked_sampling;
-pub use template_cli::{run_template_text_cli, validate_template_text_options};
+pub(crate) use template_cli::{apply_ranked_sampling, cli_generation_request};
+pub use template_cli::{
+    run_template_text_cli, validate_direct_sampling, validate_template_text_options,
+};
 pub use tts_bridge::*;
 pub use vision::*;
 

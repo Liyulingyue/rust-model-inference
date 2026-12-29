@@ -10,7 +10,9 @@ use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{EncodeOptions, SPMTokenizer};
 use crate::ops::kernel::Weight;
 use crate::ops::quant::BlockQ8K;
-use crate::ops::{embedding_lookup, gelu_ggml_f16_inplace, rope_neox_inplace, softmax_inplace};
+use crate::ops::{
+    dot_f32, embedding_lookup, gelu_ggml_f16_inplace, rope_neox_inplace, softmax_inplace,
+};
 use std::sync::Arc;
 
 use super::weights::{load_weights, GemmaEmbeddingWeights};
@@ -127,20 +129,37 @@ fn is_masked_symmetric(n_swa: usize, p0: usize, p1: usize) -> bool {
 
 fn rms_norm_row(src: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     debug_assert_eq!(src.len(), weight.len());
-    let sum: f64 = src.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-    let inv = 1.0f32 / (sum as f32 / src.len() as f32 + eps).sqrt();
+    // `ggml_compute_forward_rms_norm_f32` computes the square **in f32** and
+    // promotes the product: `sum2 += (ggml_float)(x[i00] * x[i00])`. An f64
+    // square is a different sum, and the mean of it rounds differently too:
+    // the reference divides in f64 and narrows afterwards, while
+    // `sum as f32 / n` narrows first.
+    let mut sum = 0.0f64;
+    for value in src {
+        sum += f64::from(value * value);
+    }
+    let mean_sq = (sum / src.len() as f64) as f32;
+    let inv = 1.0f32 / (mean_sq + eps).sqrt();
     src.iter()
         .zip(weight)
         .map(|(value, scale)| *value * inv * *scale)
         .collect()
 }
 
-/// Mean-pool → `dense_2` → GELU → `dense_3`.
+/// Mean-pool → `dense_2` → `dense_3`.
 ///
 /// The oracle stops at `res->t_embd = build_norm(cur, output_norm, ...)`
 /// (`gemma-embedding.cpp:170-175`) — pooling and the dense modules are added by
 /// the sentence-transformers packing, which is what this GGUF's
 /// `dense_2_feat_out` / `dense_3_feat_in` metadata advertises.
+///
+/// **There is no activation between the two dense layers.** The
+/// sentence-transformers config of `google/embeddinggemma-300m` says
+/// `activation_function: "torch.nn.modules.linear.Identity"` for both
+/// `2_Dense` (768→3072) and `3_Dense` (3072→768), and llama.cpp's
+/// `build_dense_out` applies none either — it is `dense_2` then `dense_3`,
+/// with nothing in between. A GELU here is not a rounding difference: it
+/// changes every element of the embedding.
 fn project_pooled(
     pooled: &[f32],
     dense_2: &Weight<'_>,
@@ -162,8 +181,6 @@ fn project_pooled(
     }
     let mut mid = vec![0.0f32; dense_2.n_out];
     dense_2.quantize_and_matmul_with_scratch(pooled, q8k_buf, q8_buf, scale_buf, &mut mid, pool);
-    // Same op as the FFN gelu path (`ggml_vec_geglu_f32`), single-tensor form.
-    gelu_ggml_f16_inplace(&mut mid);
     let mut out = vec![0.0f32; dense_3.n_out];
     dense_3.quantize_and_matmul_with_scratch(&mid, q8k_buf, q8_buf, scale_buf, &mut out, pool);
     Ok(out)
@@ -188,13 +205,19 @@ pub fn compute_embedding(
 ) -> Result<Vec<f32>, String> {
     // `tokenizer.ggml.model = "llama"` → SentencePiece vocab, which is the
     // only tokenizer family llama.cpp maps `LLM_ARCH_GEMMA_EMBEDDING` onto.
-    // EmbeddingGemma ships `add_bos_token = false`, so no BOS is injected.
+    //
+    // The special tokens are part of the input: the GGUF carries
+    // `tokenizer.ggml.add_bos_token = 1` and `add_eos_token = 1`, and the
+    // sentence-transformers config of `google/embeddinggemma-300m` says the
+    // same (`add_bos_token` / `add_eos_token` are both true). The embedding
+    // pipeline feeds `<bos> … <eos>` to the encoder, so leaving them out
+    // changes every element of the embedding.
     let tokenizer = SPMTokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
         .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
     let prompt_tokens = tokenizer.encode(
         prompt,
         EncodeOptions {
-            add_special: false,
+            add_special: true,
             parse_special: true,
         },
     );
@@ -253,6 +276,10 @@ pub fn run_embedding_tokens(
     let mut gate_buf = vec![0.0f32; n_ff];
     let mut up_buf = vec![0.0f32; n_ff];
     let mut down_buf = vec![0.0f32; n_embd];
+    let mut scores = vec![0.0f32; n_tokens];
+    let mut value_column = vec![0.0f32; n_tokens];
+    let mut ffn_out = vec![0.0f32; n_tokens * n_embd];
+    let mut ffn_post = vec![0.0f32; n_tokens * n_embd];
 
     let max_width = n_embd
         .max(n_ff)
@@ -269,6 +296,10 @@ pub fn run_embedding_tokens(
     let mut q8_buf = vec![0u8; max_width];
     let mut scale_buf = vec![0.0f32; max_width.div_ceil(32)];
 
+    #[cfg(feature = "parity-trace")]
+    if crate::parity_trace::enabled("embedding.tokens") {
+        crate::parity_trace::token_ids("embedding.tokens", token_ids).map_err(|e| e.to_string())?;
+    }
     for (token, row) in token_ids.iter().zip(hidden.chunks_exact_mut(n_embd)) {
         embedding_lookup(
             weights.token_embd,
@@ -281,6 +312,7 @@ pub fn run_embedding_tokens(
             *value *= embd_scale;
         }
     }
+    trace("gemma.embedding", None, &[n_tokens, n_embd], &hidden)?;
 
     for layer in 0..n_layer {
         let lw = &weights.layers[layer];
@@ -300,6 +332,7 @@ pub fn run_embedding_tokens(
                 cfg.eps,
             ));
         }
+        trace("gemma.attn_norm", Some(layer), &[n_tokens, n_embd], &normed)?;
 
         // 2. Q / K / V projections — each re-quantises the same normed row, so
         //    the three calls share one Q8_0/Q8_K encoding of the input.
@@ -350,6 +383,18 @@ pub fn run_embedding_tokens(
                 lane.copy_from_slice(&rms_norm_row(lane, &lw.k_norm, cfg.eps));
             }
         }
+        trace(
+            "gemma.q_norm",
+            Some(layer),
+            &[n_tokens, n_head, n_embd_head_k],
+            &q_buf,
+        )?;
+        trace(
+            "gemma.k_norm",
+            Some(layer),
+            &[n_tokens, n_head_kv, n_embd_head_k],
+            &k_buf,
+        )?;
 
         // 4. RoPE — NEOX layout (matches `LLM_ARCH_GEMMA_EMBEDDING` in
         //    llama.cpp's rope_type table), per-layer freq_base.
@@ -376,44 +421,73 @@ pub fn run_embedding_tokens(
             }
         }
 
-        // 5. bidirectional attention. `kq_scale` is the oracle's
-        //    `f_attention_scale = 1/sqrt(n_embd_head_k)` applied to Q after
-        //    RoPE (`gemma-embedding.cpp:27,122`); folding it into the score is
-        //    algebraically identical and saves a buffer.
+        trace(
+            "gemma.q",
+            Some(layer),
+            &[n_tokens, n_head, n_embd_head_k],
+            &q_buf,
+        )?;
+        trace(
+            "gemma.k",
+            Some(layer),
+            &[n_tokens, n_head_kv, n_embd_head_k],
+            &k_buf,
+        )?;
+        trace(
+            "gemma.v",
+            Some(layer),
+            &[n_tokens, n_head_kv, n_embd_head_v],
+            &v_buf,
+        )?;
+
+        // 5. The attention scale. The reference applies `f_attention_scale` to
+        //    Q **after** RoPE with a separate `ggml_scale`
+        //    (`gemma-embedding.cpp:122`), so the scale is a rounding point of
+        //    its own: folding it into the score is algebraically identical and
+        //    numerically different.
+        for t in 0..n_tokens {
+            let q_row = &mut q_buf[t * n_embd_q..(t + 1) * n_embd_q];
+            for value in q_row.iter_mut() {
+                *value *= kq_scale;
+            }
+        }
+
+        // 6. bidirectional attention. The score is a `ggml_mul_mat` over the
+        //    keys and the value side is a `ggml_mul_mat` over the weights, so
+        //    both are ggml dots: the products are f32 and the accumulation is
+        //    f64.
         for t in 0..n_tokens {
             let attn_row = &mut attn_out[t * n_embd_q..(t + 1) * n_embd_q];
             for h in 0..n_head {
                 let kv_h = h / group_size;
                 let q_off = h * n_embd_head_k;
                 let out_base = h * n_embd_head_v;
-                let mut scores = vec![0.0f32; n_tokens];
                 for s in 0..n_tokens {
                     let q_row = &q_buf[t * n_embd_q..(t + 1) * n_embd_q];
                     let k_row = &k_buf[s * n_embd_gqa..(s + 1) * n_embd_gqa];
-                    let dot: f32 = q_row[q_off..q_off + n_embd_head_k]
-                        .iter()
-                        .zip(&k_row[kv_h * n_embd_head_v..kv_h * n_embd_head_v + n_embd_head_k])
-                        .map(|(a, b)| a * b)
-                        .sum();
+                    let dot = dot_f32(
+                        &q_row[q_off..q_off + n_embd_head_k],
+                        &k_row[kv_h * n_embd_head_v..kv_h * n_embd_head_v + n_embd_head_k],
+                        n_embd_head_k,
+                    );
                     scores[s] = if layer_is_swa && is_masked_symmetric(cfg.n_swa, t, s) {
                         f32::NEG_INFINITY
                     } else {
-                        dot * kq_scale
+                        dot
                     };
                 }
                 softmax_inplace(&mut scores);
                 for d in 0..n_embd_head_v {
-                    let mut acc = 0.0f32;
                     for s in 0..n_tokens {
                         let v_row = &v_buf[s * n_embd_gqa..(s + 1) * n_embd_gqa];
-                        acc += v_row[kv_h * n_embd_head_v + d] * scores[s];
+                        value_column[s] = v_row[kv_h * n_embd_head_v + d];
                     }
-                    attn_row[out_base + d] = acc;
+                    attn_row[out_base + d] = dot_f32(&value_column, &scores, n_tokens);
                 }
             }
         }
 
-        // 6. attention output projection
+        // 7. attention output projection
         for t in 0..n_tokens {
             let attn = &attn_out[t * n_embd_q..(t + 1) * n_embd_q];
             let proj = &mut attn_proj[t * n_embd..(t + 1) * n_embd];
@@ -426,18 +500,32 @@ pub fn run_embedding_tokens(
                 &pool,
             );
         }
+        trace(
+            "gemma.attention",
+            Some(layer),
+            &[n_tokens, n_embd],
+            &attn_proj,
+        )?;
 
-        // 7. post-attention norm + residual (`cur + inpL`)
+        // 8. post-attention norm + residual (`cur + inpL`)
         for t in 0..n_tokens {
             let proj = &attn_proj[t * n_embd..(t + 1) * n_embd];
             let normed_attn = rms_norm_row(proj, &lw.attn_post_norm, cfg.eps);
+            normed[t * n_embd..(t + 1) * n_embd].copy_from_slice(&normed_attn);
             let x = &mut hidden[t * n_embd..(t + 1) * n_embd];
             for i in 0..n_embd {
                 x[i] += normed_attn[i];
             }
         }
+        trace(
+            "gemma.attn_post_norm",
+            Some(layer),
+            &[n_tokens, n_embd],
+            &normed,
+        )?;
+        trace("gemma.sa_out", Some(layer), &[n_tokens, n_embd], &hidden)?;
 
-        // 8. pre-FFN norm
+        // 9. pre-FFN norm
         for t in 0..n_tokens {
             let row = &hidden[t * n_embd..(t + 1) * n_embd];
             normed[t * n_embd..(t + 1) * n_embd].copy_from_slice(&rms_norm_row(
@@ -446,8 +534,9 @@ pub fn run_embedding_tokens(
                 cfg.eps,
             ));
         }
+        trace("gemma.ffn_norm", Some(layer), &[n_tokens, n_embd], &normed)?;
 
-        // 9. geglu FFN: gelu(gate) * up, then 10. post-FFN norm + residual.
+        // 10. geglu FFN: gelu(gate) * up, then 11. post-FFN norm + residual.
         for t in 0..n_tokens {
             let x = &normed[t * n_embd..(t + 1) * n_embd];
             lw.w_gate.quantize_and_matmul_with_scratch(
@@ -478,27 +567,68 @@ pub fn run_embedding_tokens(
                 &mut down_buf,
                 &pool,
             );
+            ffn_out[t * n_embd..(t + 1) * n_embd].copy_from_slice(&down_buf);
             let normed_ffn = rms_norm_row(&down_buf, &lw.ffn_post_norm, cfg.eps);
+            ffn_post[t * n_embd..(t + 1) * n_embd].copy_from_slice(&normed_ffn);
             let x = &mut hidden[t * n_embd..(t + 1) * n_embd];
             for i in 0..n_embd {
                 x[i] += normed_ffn[i];
             }
         }
+        trace(
+            "gemma.ffn_output",
+            Some(layer),
+            &[n_tokens, n_embd],
+            &ffn_out,
+        )?;
+        trace(
+            "gemma.ffn_post_norm",
+            Some(layer),
+            &[n_tokens, n_embd],
+            &ffn_post,
+        )?;
+        trace(
+            "gemma.layer_output",
+            Some(layer),
+            &[n_tokens, n_embd],
+            &hidden,
+        )?;
     }
 
-    // 11. final norm → mean pool → dense_2/dense_3 → L2 normalise
-    let mut pooled = vec![0.0f32; n_embd];
+    // 12. final norm → mean pool → dense_2/dense_3 → L2 normalise
+    let mut result_norm = vec![0.0f32; n_tokens * n_embd];
     for t in 0..n_tokens {
         let row = &hidden[t * n_embd..(t + 1) * n_embd];
         let normed_final = rms_norm_row(row, &weights.output_norm, cfg.eps);
-        for i in 0..n_embd {
-            pooled[i] += normed_final[i];
+        result_norm[t * n_embd..(t + 1) * n_embd].copy_from_slice(&normed_final);
+    }
+    trace("gemma.result_norm", None, &[n_tokens, n_embd], &result_norm)?;
+
+    // The reference pools with a `ggml_mul_mat` over the mean weights: every
+    // token is scaled by 1/n_tokens first, and the products are accumulated
+    // in f64 (`llm_graph_input_mean` + `ggml_vec_dot_f32`). Summing in f32
+    // and scaling afterwards is a different number, so the parity path scales
+    // first — the same split the BERT family has.
+    let mut pooled = vec![0.0f32; n_embd];
+    let inv_tokens = 1.0f32 / n_tokens as f32;
+    if crate::ops::scalar_mode() {
+        for (dim, value) in pooled.iter_mut().enumerate() {
+            *value = result_norm
+                .chunks_exact(n_embd)
+                .map(|row| f64::from(row[dim] * inv_tokens))
+                .sum::<f64>() as f32;
+        }
+    } else {
+        for row in result_norm.chunks_exact(n_embd) {
+            for (slot, value) in pooled.iter_mut().zip(row) {
+                *slot += *value;
+            }
+        }
+        for value in pooled.iter_mut() {
+            *value *= inv_tokens;
         }
     }
-    let inv_tokens = 1.0f32 / n_tokens as f32;
-    for value in pooled.iter_mut() {
-        *value *= inv_tokens;
-    }
+    trace("embedding.pooled", None, &[n_embd], &pooled)?;
 
     let mut embedding = project_pooled(
         &pooled,
@@ -509,8 +639,25 @@ pub fn run_embedding_tokens(
         &mut scale_buf,
         &pool,
     )?;
+    trace("embedding.dense", None, &[n_embd], &embedding)?;
     l2_normalize(&mut embedding)?;
+    trace("embedding.final", None, &[n_embd], &embedding)?;
     Ok(embedding)
+}
+
+/// Write one checkpoint for the bit-level oracle comparison.
+///
+/// The names and the order have to match the oracle's manifest
+/// (`tools/oracle/jina_bert_v2/oracle.cpp`): the harness compares the two
+/// manifests entry by entry, so a checkpoint that is missing on one side or
+/// written in a different order stops the comparison.
+fn trace(name: &str, layer: Option<usize>, shape: &[usize], values: &[f32]) -> Result<(), String> {
+    #[cfg(feature = "parity-trace")]
+    if crate::parity_trace::enabled(name) {
+        crate::parity_trace::checkpoint(name, layer, shape, values).map_err(|e| e.to_string())?;
+    }
+    let _ = (name, layer, shape, values);
+    Ok(())
 }
 
 pub fn print_embedding(pooled: &[f32], output: EmbeddingOutput) {

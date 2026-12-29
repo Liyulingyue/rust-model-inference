@@ -690,6 +690,37 @@ inject 那个 dispatch 的网格只有 2 个 workgroup，它短。省下的是�
 - 真正贵的是**读得多而 workgroup 少**的 dispatch：inject（2 个 workgroup / 264 KB）、
   GDN 的 beta/alpha（各 1 个 workgroup / 72 KB）、router。
 
+#### 判决实验：GDN 的四个投影共享一次量化、去掉三条 barrier
+
+（2026-12-17，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）
+
+**背景**：递归层的四个投影读**同一份块输入** ✓，却各自量化一次 ✓ —— 四次 dispatch、
+四条 barrier，换来同一份字节 ✓。
+
+**做了什么**：qkv 与 gate **共享一次量化** ✓，两个投影之间**不写 barrier** ✓；
+四个投影之后**一条 barrier** 覆盖（卷积读 qkv ✓、扫描读 gate/beta/alpha ✓）✓。
+beta/alpha **各自一份 scratch** ✓（block 路径自己量化 ✓ → 共用一块会打架 ✓）。
+共享路径只**新增变体** ✓：`record_custom_deferred` ✓、flat 投影的
+`record_deferred` / `record_prepared_deferred` ✓（既有的
+`record_weight_matmul_rows_deferred` ✓、`record_linear_dispatch_deferred` ✓ 直接用 ✓）。
+
+**数字不变** ✓（量化同一份输入就是同一份字节 ✓）→ 夹具 17/17 ✓、门禁 8/8 ✓。
+
+**测到的**：decode 54.7 → **54.1 ms/token**（6 轮顺序平衡 ✓，+1.15% ✓）；**设备
+自己的信号更大更干净**：30 个递归层 37.5 → **35.5 ms/token（-2.0 ms）** ✓ ——
+省下的 dispatch 与 barrier 就在那里 ✓；端到端带着路由的混沌 ✓，落在 0.6–1.0 ms ✓。
+
+**顺带一起看的三件事**：
+
+1. **beta/alpha 也共享那次量化** —— **仍然待做** ✓（共享路径的 `PreQuantized` 分支在
+   多行下出 NaN ⇒ 定位并修掉，见 [TODO](../../docs/develop/TODO.md) 里「GDN 的两个小
+   投影（beta/alpha）」那条的待做 (2) ✓）；
+2. **mixer 的四个 norm 合成一次 dispatch** —— ~~层里 ~32 个 dispatch ✓，其中 mixer 占
+   **18 个** ✓ → 合成能省 6 个/层 ✓（~9 ms/token 的量级 ✓）~~ —— **取消** ✓（见上面
+   「设备自己的钟：GPU 时间戳」那条的实测 ✓）：那四个 norm 是**并行**的 ✓，多发一遍
+   几乎免费 ✓（层时间不变 ✓）✓，所以合成它们省不到时间 ✓；
+3. **GPU 时间戳** —— **已做 ✓**（见上面「设备自己的钟：GPU 时间戳」那条 ✓）。
+
 **MoE 的读速率**：夹具在同样的表上能跑 **367 GB/s**（256 个专家、855 MB、32 轮一次提交）
 和 **362 GB/s**（1024 个专家、3.4 GB）—— **表变大 4 倍，速率不掉** ✗，所以
 「35 GB 的工作集 → TLB 撑不住」这个假设**不成立** ✗（至少到 3.4 GB 不成立 ✗）。真模型
@@ -716,6 +747,42 @@ mixer ~0.37 GB ≈ 2.6 GB。按设备能跑的 150 GB/s 算，地板在 ~17 ms/t
 > attention 3.6 ms (8%)**（other 里现在含设备上的词表投影 2.7–3.4 ms ✓，head 段归零 ✓
 > —— 投影走 `try_forward` 提前返回，不再计入 head 段），forward wall 57.5 ms，
 > **decode 每 token 54.6 ms** ✓。
+
+#### 判决实验：「other」桶不是浪费，是稠密层的链 head 没被计时
+
+（2026-12-17，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）
+
+**现象**：分账里有个「other」桶（wall 减去 attention / moe / head ✓）。拆开之后**一开始
+看着像有大头没归账**：other 8.9 ms ✓ 而尾部只找到 3.2 ms（词表投影 3.0 ✓ + 最后的
+mixer 0.2 ✓）→ **差 5.5 ms** ✓。
+
+**根因**：**稠密层的链 head 提交**（`device_chain_head` ✓）**不在任何阶段里** ✓ ——
+递归层的整层在**一次**提交里 ✓（进 moe 段 ✓），而稠密层的 head 是**一次单独的
+提交** ✓（10 个稠密层 × ~490 µs ✓ = 4.9 ms ✓）→ 全落进了「other」✓。
+
+**做法**：把 head 提交计入 **moe 段** ✓（它就是设备的活 ✓ —— 原来只是**没被计时** ✓，
+账是实的 ✓，不是浪费 ✓）。顺带在阶段计时里多打一行尾部的分账 ✓（`[qwen4 tail]` ✓：
+read_res / hc_mix / vocab ✓）与 PLE 层的时间 ✓。
+
+**更正后的 decode 分账**（每 token，`RMI_QWEN4_STAGE_TRACE=1` ✓）：
+
+| 段 | 每 token | 性质 |
+| --- | ---: | --- |
+| 设备链的 41 层（含稠密层的 head ✓） | **48–50 ms** (94%) | **dispatch 延迟链** ✓ |
+| host 的稀疏注意力 | 3.4 ms (6%) | ✓ |
+| 词表投影（设备 ✓） | 2.9 ms | 1.4 ms 是读 311 MB ✓，其余是往返 ✓ |
+| PLE 层（host ✓） | 0.55 ms | ✓ |
+| 最后的 mixer（host ✓） | 0.19 ms | ✓ |
+
+⇒ **所以**：decode 的 94% 在**设备链的层里** ✓，而层里是 **~25 个 dispatch × ~48 µs
+的延迟** ✓（不是带宽 ✓）。**「减少 dispatch」这条路量过了** ✓：mixer 的两处融合只值
+0.3% ✗、beta/alpha 只值 1.1 ms ✗ → **真正的大头是把 host 的活搬上设备，好让两边
+重叠** ✓（稀疏注意力 3.4 ms + 共享专家 2.9 ms ✓）→ 见 [TODO](../../docs/develop/TODO.md)
+里「设备每 token 有 ~22 ms 在空转」那条 ✓。
+
+⇒ **教训**：**「分账表里对不上的那一桶」先怀疑计时口径，再怀疑浪费**。这一桶一开始
+看着像 5.5 ms 的不明开销，实际是**已经花掉的设备时间没被归到任何段** ⇒ 修法是
+改**计时**，不是改**代码**。
 
 ### 判决实验：设备每层空转的 ~11 ms 去哪了
 
@@ -865,8 +932,33 @@ flat 更快 7%，但它**变序** → logits 差 ulp → 末位变 → 路由换
 
 **剩下的 2.1 s 压不动**：只有「少传」才行，而路由虽然集中（prefill 的 24 行只用每层
 256 个专家里的 63.8 个 ✓），但 decode 每步每层要新增 ~1.2 个专家 ✓ → 每 token 要补传
-~492 MB ✓ → decode 每 token 多 40 ms ✗✗ —— 亏本买卖 ✓。评估的细节见
-[TODO](../../docs/develop/TODO.md)。
+~492 MB ✓ → decode 每 token 多 40 ms ✗✗ —— 亏本买卖 ✓。
+
+**「只上传用到的专家」的评估细节**（2026-12-17，Nvidia 机器，16 线程，Qwen4-35B-A3B
+Q8_0）：
+
+* **为什么评估**：上传的 3.1 s 里，2.1 s 是驱动的提交 ✓（按字节 ✓）→ 只有**少传**才
+  能压它 ✓。而路由**极度集中** ✓（每层 256 个专家 ✓，每 token 用 8 个 ✓）：实测
+  （host 路径的路由 ✓）prefill 的 24 行结束时每层平均只用 **63.8 / 256** 个 ✓（25% ✓），
+  再跑 8 个 decode 步涨到 73.5 ✓（29% ✓），跑完 55 步是 86.5 ✓（34% ✓）→ 只上传用到的，
+  理论上能把 34.2 GB 降到 ~8.6 GB ✓ → 上传 3.1 s → ~0.9 s ✓。
+* **仓库里已经有零件**：`src/vulkan/ops/expert_window.rs` 的 `ExpertWindow` ✓（PR #403
+  留下的 ✓）—— 它就是把被选中的专家暂存进一个窗口 ✓。
+* **为什么最后不做**：
+  1. **每次的 churn 太大** ✓ —— decode 每步每层新增约 **1.2 个**专家 ✓（63.8 → 73.5
+     除以 8 步 ✓）→ 一个专家的三份投影 10 MB ✓ → 每 token 要补传 **~492 MB** ✓（41 层 ✓）
+     → 拷贝 10 ms ✓ + 分配 30 ms（16 GB/s ✓）→ **decode 每 token 多 40 ms** ✗✗
+     （55 → 95 ms ✓）✗；
+  2. **要动的地方不小** ✗ —— 专家的 id 是**位模式** ✓（`floatBitsToUint` ✓），设备端按
+     `chosen * rows` 寻址 ✓ → 窗口若不按原下标放（省内存 ✓）就得**重映射 id** ✓ → 要改
+     专家 shader ✓、绑定 ✓、链的分层提交 ✓（router 与专家投影要分开 ✓）；
+  3. **窗口按原下标放就不省内存** ✓（每层要 845 MB ✓）→ 分配还是 2.1 s ✓ ✗。
+* **结论**：**省 1.9 s 的启动，换每 token 多 40 ms** —— 长会话上是笔亏本买卖 ✗✗，而启动
+  那 2.1 s 在这台机器上**基本不可压缩** ✓（提交按字节 ✓，而每个字节都得常驻 ✓）。
+* **所以**：别再花时间在这条路上 ✓；端到端剩下的杠杆在 decode 的 55 ms/token ✓ 里 ✓，
+  不在启动 ✓。
+
+**关联**：上一条。
 
 ### 判决实验：设备链的输出不是逐位可复现的 —— 门禁必须单线程
 
@@ -998,6 +1090,85 @@ attention 输出写进块区」这一步留在原地 ✓ —— 录制只录命�
 **=> 除了 mixer's 低秩投影，设备的活基本都在 DRAM 的上限附近 ✓；低秩投影是唯一
 一块「设备闲着」的地方。**
 
+**（2026-12-28 更正：这条结论已经不成立 ✓ —— 见下面「2026-12-28 的重新剖面」✓）**
+
+#### 那张表的两个口径（2026-12-28 补记）
+
+- 「占设备时间」那一列是**把 prefill 的多行也算进去**的汇总 ✓（prefill 把整个 prompt
+  的 18 行一次算完 ✓ → 那一遍的每个 mark 都是 decode 的 ~18 倍长 ✓）。
+- 「每次」那一列来自**一份 decode 提交**（那天的原始时间戳行 ✓），是单行的时间 ✓。
+
+两个口径**不能混着比** ✓ —— 下面的重新剖面统一用「decode 的单行」口径 ✓。
+
+### 设备侧的时间都在哪（2026-12-28 的重新剖面）
+
+**为什么要重剖** ✓：2026-12-22 那张表里的「低秩投影是唯一一块设备闲着的地方」✓
+是**在两个新 kernel 落地之前**测的 ✓；而它们改的正是那一段 ✓ → 排名已经变了 ✓，
+下一块该动谁**必须重新测** ✓，不能照着旧表选 ✓。
+
+**测法** ✓：现在的 main（2e7f2178 ✓，含 lane-row 与宽 chunk 两个 kernel ✓），
+设备链 + SHARED=1 + SCALE=device ✓，8 个 token ✓（7 个 decode ✓），
+`RMI_GPU_TIMESTAMPS=1` ✓。**同一个二进制跑两遍** ✓：一遍两个 kernel 都开 ✓，
+一遍用 `RUST_GPU_Q8_LANE_ROW=0 RUST_GPU_F32_SMALL_WIDE=0` 都关 ✓ —— 关掉的那一遍
+**就是改动前的路径** ✓（同机 ✓、同一二进制 ✓、同一段 prompt ✓），**各跑两遍取均值**
+✓（两次的差 < 1% ✓）。
+
+**口径** ✓：时间戳是**每个提交一行** ✓；**只把 decode 的行算进去** ✓（按「一个 token
+的第一份提交」切块 ✓，去掉 prefill 那块 ✓ —— prefill 的 18 行会让每个 mark 长 ~18
+倍 ✓）。
+
+**这次的数（decode 的单行，µs/次）** ✓：
+
+| 段 | 关（= 改动前） | 开（现在） | 差 | 次数/token | µs/token（开） | 占比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `moe.gate_up` | 113.8 | 114.4 | +0.5% | 40 | 4574 | 13.4% |
+| `gdn.qkv` | 97.7 | 98.0 | +0.3% | 30 | 2941 | 8.6% |
+| `gdn.scan` | 97.7 | 96.7 | −1.1% | 30 | 2900 | 8.5% |
+| `hc.gate` | 29.3 | 29.1 | −0.7% | 80 | 2328 | 6.8% |
+| `moe.down` | 56.8 | 56.9 | +0.1% | 40 | 2275 | 6.7% |
+| `hc.norms` | 26.4 | 26.4 | −0.2% | 80 | 2108 | 6.2% |
+| `chain.shared` | 69.2 | 67.4 | −2.5% | 30 | 2023 | 6.0% |
+| `hc.lowrank` | **37.4** | **23.9** | **−36.2%** | 80 | 1909 | 5.6% |
+| `gdn.gate` | 55.8 | 55.7 | −0.1% | 30 | 1672 | 4.9% |
+| `gdn.out` | 52.9 | 54.0 | +2.1% | 30 | 1619 | 4.8% |
+| `moe.router` | **59.0** | **38.1** | **−35.5%** | 40 | 1523 | 4.5% |
+| `gdn.beta` | **12.6** | **8.7** | **−31.5%** | 30 | 260 | 0.8% |
+| `gdn.alpha` | **12.6** | **8.4** | **−33.3%** | 30 | 252 | 0.7% |
+| 提交尾部（`end` mark） | 1174.9 | 1168.4 | −0.6% | 2 | 2337 | 6.8% |
+| **设备时间合计** | **36.32 ms/token** | **34.03 ms/token** | **−2.29 ms** | | | |
+
+**这次复现了两条已写进文档的数字** ✓：关掉两个 kernel 时 `hc.lowrank` 是
+**37.4 µs/次** ✓（文档写 36.5–38.9 ✓）、`moe.router` 是 **59.0 µs/次** ✓（文档写
+57.3–57.8 ✓）→ **测法与旧表同源 ✓**；开起来是 **23.9** ✓（文档写 23.9 ✓）与
+**38.1** ✓（文档写 37.1 ✓）。别的段也逐项对得上 ✓（`moe.gate_up` 120.8 → 114 ✓、
+`gdn.scan` 98.3 → 97 ✓、`hc.gate` 29.7 → 29 ✓、`hc.norms` 24.6 → 26 ✓、
+`moe.down` 55.3 → 57 ✓）。
+
+**交叉验证** ✓：两个 kernel 省下的**设备时间** = 13.5×80 + 21.0×40 + 4.0×30 +
+4.2×30 = **2.29 ms/token** ✓，而端到端省下的是 **2.2 ms/token** ✓（45.4 → 43.2 ✓）
+→ **对得上** ✓（设备上省的基本就是墙钟上省的 ✓）。
+
+**附带发现** ✓：`gdn.beta` / `gdn.alpha` 也快了 **31–33%** ✓ —— 它们是 Q8_0 的
+`[2048, 64]` ✓，输出行数 64 < 2048 ✓ → **也走了 lane-row 的 kernel** ✓（这条以前
+没人记过 ✓）。
+
+**现在的结论（更正 2026-12-22 那条）** ✓：
+- ~~「低秩投影是**唯一**一块『设备闲着』的地方」~~ —— **不成立** ✓：`hc.lowrank`
+  从 decode 的 8.3% ✓ 掉到 **5.6%** ✓（37.4 → 23.9 µs/次 ✓，~121 GB/s ✓）；
+- **新的两处「设备闲着」** ✓：`hc.gate`（29.1 µs/次 ✓、80 次/token ✓、**~77 GB/s** ✓
+  ≈ DRAM 上限的 1/3 ✓）与 `hc.norms`（26.4 µs/次 ✓、80 次/token ✓、**纯 dispatch
+  延迟** ✓ —— 4 个 RMS norm 并行 ✓，每次只 6.6 µs ✓）；
+- 两者合计 **4436 µs/token ≈ 设备 decode 时间的 13%** ✓，而端到端是 43 ms/token ✓
+  → **把它们都修好，端到端的上限是 ~4.4 ms（10%）** ✓；
+- 另一处值得看的是 `chain.shared`（67.4 µs/次 ✓、30 次/token ✓ = 2023 µs/token ✓）：
+  它只是把共享专家的输出加回去 ✓（8 KB ✓）→ **68 µs 加 8 KB 是荒谬的** ✓，这是
+  「一次提交覆盖多层」那条的结构性问题 ✓（共享专家的加法现在在 host 侧 ✓）。
+
+**设备忙的占比** ✓：设备时间 34.03 ms/token ✓ vs 打点时端到端 46.5 ms/token ✓ →
+**73%** ✓（打点本身有开销 ✓）；不打点时端到端 43.3 ms/token ✓ → **~79%** ✓。
+剩下的 **~9 ms/token** ✓ 是 host 侧（稀疏注意力 ✓、KV ✓、选块 ✓）与提交之间的空档 ✓。
+
+
 #### 低秩投影为什么慢：4 个 workgroup
 
 k-quant 的 matmul kernel（`shaders/glsl/q5_0_matmul.comp` ✓）是「**一个 lane 负责
@@ -1020,6 +1191,87 @@ workgroup ✓，96% 的设备闲着 ✓，带宽只有 ~40 GB/s ✓（上限 ~25
 **=> 结论：低秩投影要提速，必须写一个「归约顺序不变、但并行度更高」的 kernel ✓**
 （TODO 里那条「dense GEMM kernel 本身（M 小的时候的 tiling / split-K）」✓ 就是
 这件事 ✓）。
+
+#### 2026-12-25：lane-row Q8_0 kernel（已落地）
+
+**更正上一条的分析（Q8_0 的实际路径）**：在实测的 main 上，这个形状（单 token、
+256 输出行、无专家选择）的 Q8_0 投影并不走 `q8_matmul_grouped` 的 4 workgroup
+路径，而是被 `record_linear_dispatch_inner` 切到 `q8_matmul_cooperative_dp4a`
+（2 行/workgroup、DP4A）；`hc.lowrank` mark 实测 36.5 µs/次（含 quantize+inject+
+down，约 61 GB/s）—— 仍然远低于 ~250 GB/s 上限，但「4 个 workgroup」这个数字
+不适用于这个形状。原来引的 `q5_0_matmul.comp` 是 k-quant 的例子，不是 Q8_0
+这里的 kernel。
+
+**做法**：新增 `shaders/glsl/q8_matmul_lane_row.comp`（+ `_dp4a` 变体，设备支持
+integer dot product 时原位替换）：1 个输出行 1 个 workgroup，64 lane 并行算每块
+的 int 点积，lane 0 按块号顺序做 float 累加（NEON 用 `fma`、scalar 用 `+`，
+与 CPU 契约逐位同序）；每块按 9 个连续 word 读（f16 scale + 32 B 体），每 256 块
+一个 chunk（共享内存 2 KiB）。选择门槛：单 token、无专家选择、`q8_dot_mode()!=8`、
+输出行数 `< 2048`；开关 `RUST_GPU_Q8_LANE_ROW=0`（默认开）。
+旧路径保留为回退，语义不变。
+
+**实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）**：
+- GPU 时间戳（8 token，同窗口）：`hc.lowrank` mark 2776 → 1816 µs（36.5 → 23.9
+  µs/次，-34.6%）；临时拆 mark 得纯 down 18.4 µs/次 ≈ **121 GB/s**；`gdn.beta/alpha`
+  418/410 → 347/335 µs。
+- 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：旧 **45.475** → 新 **43.867 ms/token**
+  （**-3.54%**）。
+- 验证：新增夹具 `vulkan_q8_lane_row_matches_grouped_bits` 与旧 kernel 逐位相同
+  （5 组形状 × rows 1/3 × mode 0/1；scalar 用 `RUST_GPU_DP4A=0` 也过）；qwen4 夹具
+  19/19；行为门禁 8/8（SHARED=0 / SHARED=1 SCALE=host / SHARED=1 SCALE=device）；
+  lib 套件仍是基线 6 失败。
+- 放弃的尝试：权重先 staging 到 shared 再算，结果 `hc.lowrank` 反而回到 2820 µs
+  窗口（bank conflict + 额外 barrier），没有采用。
+
+#### 2026-12-28：router 的 F32 投影（已落地）
+
+**更正 2026-12-21 那条对 router 的判断**（两处不对）：
+1. router 的权重在 GGUF 里是 **F32**（`ffn_gate_inp.weight` = `[2048, 256]` F32，
+   **2.1 MB**，不是 Q8_0 的 0.56 MB），设备上走的是 **F32 的 float kernel**
+   （`float_matmul_small.comp`），不是专家 kernel；而它的慢**不是 dispatch 的延迟**
+   ——夹具里 20 次背靠背 dispatch，每次仍要 41–48 µs。
+2. 「8 扇区放大**在不改变归约顺序的前提下修不掉**」：**前半句是真的**（权重上传时
+   转置成 `[n_in][n_out]`，两个列的 8 字节只占 32 字节扇区的四分之一），**后半句
+   是错的**。
+
+那一版 kernel 每个 workgroup 只吃 **2 个输出列**、每个 chunk 只有 **32 个元素**，
+一行 2048 宽要走 **64 个 chunk**，每个 chunk 两次 barrier 加一次内存往返 →
+**57.8 µs/次**（≈ 36 GB/s）。
+
+**做法**：新增 `shaders/glsl/float_matmul_small_wide.comp`：
+- 一个 workgroup 吃 **8 个输出列**（= 一个 32 字节扇区，扇区吃满），
+  **256 个 invocation**（8 列 × 32 个 k-lane，设备上的并行度和小 kernel 一样）；
+- 每个 chunk **256 个元素**，且**下一个 chunk 预取进寄存器** → 一行只等一次内存
+  往返；
+- **归约顺序一字未改**：一列的 32 个 lane 仍各持一组 k、仍是同一棵归约树、仍是同样
+  的 fma 链 → 与旧 kernel **逐位相同**（router 的末位决定选哪些专家，动不得）。
+
+设备不支持 256 invocation 时该 pipeline 走占位 shader、录制器改用小 kernel；开关
+`RUST_GPU_F32_SMALL_WIDE=0` 可关（默认开）。
+
+**实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）**：
+- 夹具（2048→256，20 次背靠背 dispatch）：**41–48 µs → 18.9 µs**（2.1 MB →
+  **110.9 GB/s**）；
+- GPU 时间戳（8 token，同窗口 x43）：`moe.router` 2483.6 → **1595.5 µs**
+  （**57.8 → 37.1 µs/次，-36%**）；
+- 端到端 6 轮顺序平衡 A/B（两侧逐轮轮换）：只带 Q8 lane-row 的二进制 **44.053** →
+  加上本条 **43.129 ms/token**（**-2.10%**）；相对 main：合并前（基线 849a9b91）
+  **45.129 → 43.078 ms/token**（**-4.54%**），合并 main（0c955658）后两次 6 轮 A/B
+  重测 **45.560 → 43.197**（-5.19%）与 **45.548 → 43.334**（-4.86%），合并 main
+  （0f73eb1b）后两次 6 轮 A/B 重测 **45.149 → 42.835**（-5.13%）与
+  **45.392 → 42.929**（-5.43%）。
+
+**只在顺序归约上启用**（`push[1] == 0`）：小 kernel 的另两条路（宽 sum 把归约拆成
+8/16 条 lane、scalar 模式的补偿项）的算术与本 kernel 不同 → 那些主机上仍走小 kernel。
+
+**验证**：夹具 `vulkan_f32_small_wide_matches_small_bits` 逐位相同；qwen4 夹具 19/19；
+lib 套件 **2774 passed / 7 failed**（与 main 0f73eb1b 的稳定失败完全相同 —— main 多出的
+`recurrent_ssm_gpu_repeat_interleave_preserves_default_head_layout` 单跑通过，是整套
+跑时的抖动）；行为门禁 8/8 三个变体（SHARED=0 / SHARED=1 SCALE=host /
+SHARED=1 SCALE=device）。
+
+**试过但放弃**：「2 列 + 512 元素 chunk」（58 → 44 µs）、「8 列 + 64 invocation」
+（**135 µs** —— 网格只剩 32 个 workgroup，并发不够）。
 
 ## 还没做到的
 
@@ -1045,6 +1297,11 @@ workgroup ✓，96% 的设备闲着 ✓，带宽只有 ~40 GB/s ✓（上限 ~25
    而这要求状态、投影捕获与回放缓冲在同一块 arena 里 —— 也就是共享 arena。
    解锁顺序与验收见 [TODO-069](../../docs/develop/TODO.md)。
 4. **稀疏注意力的块选择**仍在 host，块数每个 token 不同，host 与设备要按同样的规则算。
+5. **设备侧两处「跑着但不饱」的地方**（2026-12-28 的重新剖面 ✓）：`hc.gate`
+   （mixer 的 256→8192 ✓，29.1 µs/次 ✓、~77 GB/s ✓ ≈ DRAM 上限的 1/3 ✓）与
+   `hc.norms`（4 个 RMS norm ✓，26.4 µs/次 ✓、**纯 dispatch 延迟** ✓）—— 合计
+   **4.4 ms/token** ✓（设备 decode 时间的 13% ✓）。比「一次提交覆盖多层」小得多 ✓，
+   但**不需要动数值契约** ✓，是下一步能独立做完的那一件 ✓。
 
 ## 复现入口
 
@@ -1064,6 +1321,19 @@ RUST_GPU_SUBMIT_TRACE=1 <cli> --model <gguf> --max-tokens 2 --compute auto
 
 # host 侧的分账（注意力 / MoE / HC / 词表投影）
 RMI_QWEN4_STAGE_TRACE=1 <cli> --model <gguf> --prompt '你好' --max-tokens 32 --compute cpu
+
+# 关闭 lane-row Q8_0 kernel（默认开；用于 A/B 回退）
+RUST_GPU_Q8_LANE_ROW=0 <cli> --model <gguf> --compute auto ...
+
+# 关闭宽 chunk 的 F32 投影（默认开；用于 A/B 回退）
+RUST_GPU_F32_SMALL_WIDE=0 <cli> --model <gguf> --compute auto ...
+
+# 设备自己的钟：每个 mark 的间隔（stderr 上每份提交一行）
+# ⚠️ prefill 把整个 prompt 的行一次算完 → 那几行的 mark 是 decode 的 ~18 倍长，
+#    比的时候只取 decode 的行（按「一个 token 的第一份提交」切块，去掉第一块）。
+RMI_QWEN4_VULKAN_CHAIN=1 RMI_QWEN4_VULKAN_SHARED=1 RMI_QWEN4_VULKAN_SHARED_SCALE=device \
+  RMI_GPU_TIMESTAMPS=1 <cli> --model <gguf> --prompt '你好，请介绍一下你自己。' \
+  --max-tokens 8 --temp 0 --compute auto --max-context 128 --threads 16 2> marks.txt
 
 # 逐层 mixed 行对拍（CPU vs 设备链）
 RMI_PARITY_TRACE=$OUT/cpu.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \

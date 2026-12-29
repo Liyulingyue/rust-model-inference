@@ -148,7 +148,7 @@ fn run_custom(
 /// The exact LayerNorm reproduces the host's bits, not just its rounding.
 ///
 /// The Q8_0 activation quantization turns a one-ULP difference into a
-/// flipped int8 byte (TODO-146), so "close" is not a contract here.
+/// flipped int8 byte (COMPLETED_NOTES §1.15), so "close" is not a contract here.
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn the_device_exact_layer_norm_matches_the_host_bits() {
@@ -273,7 +273,7 @@ fn the_device_exact_gelu_matches_the_host_bits() {
 /// The attention is the last place where the two sides used to diverge: the
 /// device's is an online softmax, the host's is materialized, and the two
 /// differ by 2e-7 to 5e-7 relative -- enough to flip an int8 byte in the
-/// Q8_0 path (TODO-146).  "Close" is not a contract here: the Q8_0
+/// Q8_0 path (COMPLETED_NOTES §1.15).  "Close" is not a contract here: the Q8_0
 /// activation quantization turns a one-ULP difference into a flipped byte.
 ///
 /// The shapes cover the tail of the value dot (13 tokens is one group of

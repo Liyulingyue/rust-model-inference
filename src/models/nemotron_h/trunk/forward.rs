@@ -730,7 +730,8 @@ impl NemotronModel {
                         // ggml's four-accumulator `ggml_vec_dot_f32`, then
                         // `ggml_soft_max_ext` scales by `kq_scale`.
                         scores[j] =
-                            crate::ops::kernel::f32::ggml::dot_f32_ggml(q_row, k_row) * kq_scale;
+                            crate::ops::kernel::f32::ggml::dot_f32_ggml_neon_order(q_row, k_row)
+                                * kq_scale;
                     }
                     // ggml's NEON softmax uses its polynomial `exp`
                     // (`ggml_v_expf`), not libm's `expf`.
