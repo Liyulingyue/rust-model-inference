@@ -6237,3 +6237,67 @@ Windows `STATUS_HEAP_CORRUPTION`）、**oracle 构建脚本的分类**（文档�
 **关联**：`scripts/arch_audit.py`、`docs/develop/ARCHITECTURE.md` §4、
 `docs/develop/SUPPORTED_MODELS.md`、`docs/develop/VULKAN.md`、
 `.github/workflows/ci.yml` 的 `arch-audit`。
+
+### 4.85 「逐位相同」这句话，先要问 oracle 是不是**真的**标量：命令行的 `-U__SSE2__` 是空的
+
+**现象**：`tools/oracle/jina_bert_v2/` 的旧记录写着「在 x86 上复跑并全绿
+（456 checkpoint / 7 056 384 个 F32 值逐位相同）」，记录主机
+`Linux-7.0.0-44-generic-x86_64`、oracle 二进制 sha `feb7cba0…`。2026-12-29 在同一台
+机器上按同一个 `build.sh` 重跑，**对照在第一个 LayerNorm 就分叉**：9 行里 4 行差
+1–8 ULP（`bert.embedding_norm` 的第 3072 个值，oracle `0x3e0ff735` / rust `0x3e0ff736`）。
+⇒ 那条「全绿」的记录**当时就没有成立过**，而且它的二进制 sha 也复现不出来。
+
+**根因不在仓库侧，在 oracle 侧**：x86-64 的 SSE2 是基线，`-U__SSE2__` 这个命令行开关
+**只对没有包含 intrinsics 头文件的翻译单元有效** —— ggml 自己的
+`ggml/src/ggml-cpu/ggml-cpu-impl.h` 包含了 `<immintrin.h>`，那个头文件会自己定义
+`__SSE2__`，于是命令行上的 `-U` 被抵消。**预处理后的 TU 里 `ggml_vec_cvar_f32` 仍然是
+`_mm_shuffle_ps` 那条分支**（`ggml_vec_soft_max_f32` 同理）：SSE2 路径在 f32 里做向量
+归约（LayerNorm 的方差、softmax 的分母），而标量回退在 f64 里顺序归约。仓库侧走的是
+f64 顺序归约（`src/ops/norm.rs` 的 parity 臂：sum 在 f64、方差在 f64），所以两边**必然**
+差一个 ULP —— 位级对照在 x86 上**根本不可能过**。
+
+**怎么修**（源码里关，不在命令行里关）：
+
+1. `build.sh` 把 `ggml/src/ggml-cpu/vec.{h,cpp}` 里的 `defined(__SSE2__)` 改写成
+   `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))`，并加 `-DGGML_RMI_NO_SSE2`
+   —— 这正是 `tools/oracle/shared/build_llama_oracle.sh` 的 `RMI_ORACLE_SCALAR=1` 那一层
+   （`nanbeige` / `nemotron3_nano` 已经是这么做的）。
+2. **诊断手段比结论更值钱**：把参考实现的算术在 Python 里按位复刻一遍，再拿它同时去比
+   oracle 的字节和仓库侧的字节 —— 一比就分清「谁偏了」。本例里复刻结果与仓库侧
+   **9 行全对（768/768）**、与 SSE2 oracle 只对 5 行 ⇒ 是 oracle 偏了，而不是仓库偏了。
+   反推也能定位到具体量：从 oracle 的输出反解出它的 `mean` 与 `scale`，得到它的方差与
+   f64 顺序归约差 1–2 ULP、却与 f32 顺序归约也差 1–7 ULP ⇒ 既不是仓库的口径，也不是
+   顺序 f32 累加，只能是**第三种归约顺序**（SSE2 的组内 f32 树形归约）。
+3. 顺带查清一个假线索：旧 TODO 里写着「`bert` 的最后一层在图里只有 CLS 行，所以
+   `result_embd` 抓不到」。**这是误判** —— `bert.cpp` 里那段 `inp_out_ids` 截断在这里
+   是**空操作**（`llama_encode` 把每个 token 都标成 output，`split_simple` 于是给出恒等
+   行选择，最后一层仍是整段 token 的 hidden；`RMI_PARITY_TRACE_NODES=1` 打出的形状是
+   `[768,4]`）。图里看不到 `result_embd` 的真因是 **pooling 类型为 `none`**：
+   `build_pooling` 直接复用 encoder 的输出张量，池化节点与 `result_embd` 是同一个张量，
+   只有最后那个名字活下来 ⇒ 报的是 `missing checkpoint: result_embd`。
+   ⇒ **两侧的 pooling 必须钉死**：仓库侧从 GGUF 读 `<arch>.pooling_type`（缺键退回 mean），
+   llama.cpp 自己对缺键的 `bert` 检查点默认 `none`，而 `none` 还会把池化节点变成整段
+   hidden。oracle 侧用 `RMI_PARITY_POOLING` 传（`--pooling` 在 eval-callback 这个
+   example 里没注册，传了会报 `invalid argument`）。
+
+**结果**：`tools/oracle/jina_bert_v2/` 现在覆盖三个检查点、两个 arch ——
+`jina-embeddings-v2-base-en-q8_0`（`jina-bert-v2`，mean）、`bert-base-uncased-q8_0`
+与 `bge-small-en-v1.5-q8_0`（`bert`，mean / cls），每个 6 组 fixture × 76 个 checkpoint，
+合计 **1,368 checkpoint / 17,640,960 个 F32 值逐位相同**，token IDs 也逐个相同
+（记录在 `tools/oracle/jina_bert_v2/verification.json`）。**仓库侧一个数字都没改** ——
+`bert` 变体的位置表取行、两种池化、QKV 拆分、LayerNorm 舍入本来就同口径，
+缺的只是工具侧（oracle 的 checkpoint 名字、pooling 的传递、`verify.py` 支持多模型）。
+
+⇒ **教训**：**位级结论的第一问不是「仓库算得对不对」，而是「oracle 真的是标量构建吗」。**
+命令行上的 ISA 开关**不算数**：x86-64 的 SSE2 关不掉（头文件自己定义宏），必须回源码里
+改守卫；判断依据是**预处理后的 TU 里还有没有那些 intrinsics**，不是脚本里写了什么标志。
+⇒ 推论：**「复现不了」的记录比「全绿」的记录更可信** —— 一条记录如果换台机器就复现不出
+来，那它在当初也可能是没成立的；反过来，一份能当场复跑出来的记录（本例：三个检查点
+逐位过）才值得引用。
+⇒ 归因的顺序也重要：**先按位复刻参考实现的算术，再去比两边**，比「看节点名猜」快得多，
+也不会被「`result_embd` 不在图里」这种假线索带跑。
+
+**关联**：`tools/oracle/jina_bert_v2/{build.sh,oracle.cpp,verify.py,verification.json,README.md}`、
+`src/ops/norm.rs`、`src/models/bert_family/compute.rs`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`、
+`docs/develop/TODO.md`（TODO-017）。

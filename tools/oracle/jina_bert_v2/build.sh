@@ -25,18 +25,41 @@ for old, new in [("inp_embd", "rmi_embedding"), ("inp_norm", "rmi_embedding_norm
     source = source.replace('"' + old + '"', '"' + new + '"')
 path.write_text(source)
 PY
+# SSE2 is x86-64 baseline and the command line cannot switch it off:
+# ggml's own headers include <immintrin.h>, and that header defines
+# `__SSE2__` itself, so the `#elif defined(__SSE2__)` branches in
+# vec.h / vec.cpp still compile in even with `-U__SSE2__` on the command
+# line (the preprocessed TU proves it). Under SSE2,
+# `ggml_vec_cvar_f32` reduces the LayerNorm variance in f32 with a
+# vector order and `ggml_vec_soft_max_f32` reduces the softmax
+# denominator the same way, while their scalar fallbacks reduce in f64
+# sequentially -- so an SSE2 oracle and a scalar oracle disagree by
+# about one ULP on every normalized activation, and the bit-exact
+# comparison against the Rust side (which reduces in f64) cannot pass.
+# The switch therefore has to happen in the source. This is the same
+# layer `tools/oracle/shared/build_llama_oracle.sh` turns off with
+# `RMI_ORACLE_SCALAR=1`.
+python3 - "$clone_dir" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for rel in ("ggml/src/ggml-cpu/vec.h", "ggml/src/ggml-cpu/vec.cpp"):
+    path = root / rel
+    text = path.read_text()
+    marked = "(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))"
+    if marked in text:
+        continue
+    if "defined(__SSE2__)" not in text:
+        raise SystemExit(f"{rel}: no __SSE2__ guard to switch off")
+    path.write_text(text.replace("defined(__SSE2__)", marked))
+PY
 # The scalar build has to defeat the compiler's auto-vectorizer as well, and
 # that flag is compiler-specific: clang and gcc spell it differently. The
 # spelling follows the one in `tools/oracle/qwen_image_2_1/build_oracle.sh`.
-# `-U__SSE2__` matters on x86-64: SSE2 is baseline there, so ggml's
-# helpers keep their SIMD paths -- `ggml_vec_cvar_f32` reduces the
-# variance in f32 with a vector order, while the scalar fallback
-# accumulates in f64 sequentially. The Rust side accumulates in f64, so
-# without this the oracle differs by 1 ULP at the first LayerNorm
-# checkpoint on x86, while on ARM (`-U__ARM_NEON`) it falls back to the
-# scalar path and matches. Same reason as the `-U__SSE2__` in
-# `tools/oracle/qwen_image_2_1/build_oracle.sh`.
-flags='-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off'
+# `-U__ARM_NEON` is what takes NEON off on ARM: the scalar fallback of
+# `ggml_vec_cvar_f32` reduces in f64 sequentially, which is what the Rust
+# side does, so a conclusion recorded on ARM still stands.
+flags='-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -DGGML_RMI_NO_SSE2 -ffp-contract=off'
 if "${CC:-cc}" --version | grep -qi clang; then
     flags="$flags -fno-vectorize -fno-slp-vectorize"
 else

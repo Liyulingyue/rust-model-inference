@@ -52,7 +52,9 @@ static bool capture(ggml_tensor * t, bool ask, void *) {
         // missing checkpoint is otherwise unexplained, so the whole list goes
         // to the log when the caller asks for it.
         if (std::getenv("RMI_PARITY_TRACE_NODES")) {
-            std::cerr << "[node] " << t->name << "\n";
+            std::cerr << "[node] " << t->name << " [" << t->ne[0];
+            for (int i = 1; i < GGML_MAX_DIMS && t->ne[i] > 1; ++i) std::cerr << "," << t->ne[i];
+            std::cerr << "]\n";
         }
         return selected(t->name);
     }
@@ -86,6 +88,28 @@ int main(int argc, char ** argv) {
     params.embedding = true;
     params.warmup = false;
     params.cb_eval = capture;
+    // The pooling type has to be the one the repository uses. It reads
+    // `<arch>.pooling_type` from the GGUF (mean when the key is missing),
+    // while llama.cpp's own default for a `bert` checkpoint without the key
+    // is "none" -- and "none" makes `build_pooling` reuse the encoder's
+    // output tensor, so the pooled node and `result_embd` are the same
+    // tensor and only the last name survives. `--pooling` is not
+    // registered for this example, so the harness passes the value through
+    // the environment.
+    if (const char * pooling = std::getenv("RMI_PARITY_POOLING")) {
+        const std::string value = pooling;
+        if (value == "none") {
+            params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        } else if (value == "mean") {
+            params.pooling_type = LLAMA_POOLING_TYPE_MEAN;
+        } else if (value == "cls") {
+            params.pooling_type = LLAMA_POOLING_TYPE_CLS;
+        } else if (value == "last") {
+            params.pooling_type = LLAMA_POOLING_TYPE_LAST;
+        } else {
+            throw std::runtime_error("unknown RMI_PARITY_POOLING: " + value);
+        }
+    }
     llama_backend_init();
     auto init = common_init_from_params(params);
     auto * model = init->model();
