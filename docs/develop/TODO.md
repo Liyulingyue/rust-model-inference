@@ -1403,6 +1403,25 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       只跑一遍。但收益不确定：host↔device 往返很可能把 GPU 的优势吃掉（见上面
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
+
+- [ ] **17 个 oracle builder 在 x86-64 上编的还是 SSE2 oracle** — 名单在
+      `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 里（每条带理由）：
+      `dory` / `ernie_image` / `gemma4`（文本 + 音频）/ `holo4/27b` / `iq_types` /
+      `lfm2moe` / `longcat` / `mellum` / `minicpm5_moe` / `minicpmv` /
+      `nemotron3_nano` / `ovisocr3` / `qwen3_tts` / `qwen_drive` /
+      `qwen_image_2_1` / `z_image`。x86-64 的 SSE2 是基线且 ggml 自己的
+      `<immintrin.h>` 会把 `__SSE2__` 定义回来 ⇒ 命令行的 `-U__SSE2__` 是空的，
+      这些构建里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 走的仍是 SSE2 的
+      f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
+      **它们的记录多半是在 aarch64 上取的**（那里没有 SSE2 层）⇒ 记录本身不因此
+      失效，但**在 x86 上复跑它们拿不到同样的位级结论**。
+      做法：照 `physbrain` / `intern_decision` / `zdt` / `pr169` / `holo4` 这五个
+      现在的样子接到 `tools/oracle/shared/scalar_oracle.sh` 上，**默认档不动**
+      （默认档是那些记录取数时的构建，换默认等于换掉基准）⇒ 记录仍可复现，
+      而「标量模式」这个调试参照变成真的标量。
+      `ernie_image` / `z_image` / `qwen_image_2_1` 编的是 stable-diffusion.cpp 的
+      **ggml 子模块** ⇒ 源码级开关要打在子模块那棵树上，不能直接套用。
+      详见 [COMPLETED_NOTES §4.87](COMPLETED_NOTES.md)。
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)

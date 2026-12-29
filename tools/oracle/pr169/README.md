@@ -31,9 +31,15 @@ RMI_ORACLE_SCALAR=1 tools/oracle/pr169/build.sh target/pr169/llama.cpp target/pr
 
 The build disables Accelerate, BLAS, GPU backends and KleidiAI. The optional scalar
 build also disables NEON and llamafile and turns off FP contraction, and it now
-disables ggml's own x86 ISA defaults (`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) plus `-U__SSE2__`, so the "scalar" build is scalar on x86 too and
+disables ggml's own x86 ISA defaults (`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) plus the SSE2 layer itself, so the "scalar" build is scalar on x86 too and
 not only on ARM. `GGML_NATIVE=OFF` alone does not do that: it only drops
-`-march=native`, while ggml's own defaults stay on. The scalar build skips the
+`-march=native`, while ggml's own defaults stay on. The SSE2 layer cannot be
+switched off from the command line at all -- ggml's own `<immintrin.h>` defines
+`__SSE2__` again, so `-U__SSE2__` is empty and the SSE2 branches (the
+vector-order LayerNorm and softmax reductions) still compile in. The switch
+therefore happens in the source (`GGML_RMI_NO_SSE2`); the switch and the flag
+set come from `tools/oracle/shared/scalar_oracle.sh`, the one place that knows
+how to build a scalar oracle. The scalar build skips the
 mtmd tools, because the vendored miniaudio refuses to compile without SSE2;
 the scalar mode is for the text path. The patch only
 adds checkpoint dumps and greedy token reporting, without changing model math.

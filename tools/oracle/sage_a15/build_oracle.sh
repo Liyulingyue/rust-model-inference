@@ -13,8 +13,23 @@ sleep 1
 git -C "$work/llama.cpp" apply "$scripts/qwen35/qwen35moe-ffn-dump.patch"
 git -C "$work/llama.cpp" apply "$scripts/sage_a15/sequential-trace.patch"
 # GGML_NATIVE=OFF leaves baseline NEON/SSE2 activation kernels enabled.
+#
+# The qwen35 builder this script delegates to may have switched ggml's SSE2
+# layer off in the *source* (`RMI_ORACLE_SCALAR=1`); this cmake call replaces
+# the flags it set, so it has to carry the compile definition as well --
+# otherwise the source switch has no effect. The switch and the flag set live
+# in `tools/oracle/shared/scalar_oracle.sh`.
+cflags="-ffp-contract=off -U__ARM_NEON -U__SSE2__"
+cxx_flags="-DRMI_QWEN35_SCALAR_SOFTMAX -ffp-contract=off -U__ARM_NEON -U__SSE2__"
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$scripts/shared/scalar_oracle.sh" "$work/llama.cpp" scalar)
+    cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    cxx_flags="$cxx_flags $cflags"
+else
+    sh "$scripts/shared/scalar_oracle.sh" "$work/llama.cpp" default
+fi
 cmake -S "$work/llama.cpp" -B "$work/build" \
-    -DCMAKE_C_FLAGS="-ffp-contract=off -U__ARM_NEON -U__SSE2__" \
-    -DCMAKE_CXX_FLAGS="-DRMI_QWEN35_SCALAR_SOFTMAX -ffp-contract=off -U__ARM_NEON -U__SSE2__"
+    -DCMAKE_C_FLAGS="$cflags" \
+    -DCMAKE_CXX_FLAGS="$cxx_flags"
 cmake --build "$work/build" --target llama-eval-callback llama-tokenize --parallel "${RMI_BUILD_JOBS:-4}"
 printf '%s\n' "$work/build/bin/llama-eval-callback"
