@@ -2,8 +2,8 @@
 use crate::compute::{linear::LinearExecutor, ComputePolicy, UsedBackend};
 use crate::core::{tensor::TensorSource, thread_pool::ComputePool};
 use crate::ops::nn::{
-    attention_on_cpu, checked_len, gelu_inplace, layer_norm_rows, load_float_values, rms_norm_rows,
-    silu_inplace, AttentionSpec, Linear,
+    attention_on_cpu, checked_len, gelu_inplace, load_float_values, rms_norm_rows, silu_inplace,
+    AttentionSpec, Linear,
 };
 use std::sync::Arc;
 
@@ -314,6 +314,12 @@ struct Buffers {
     hidden_update: [Vec<f32>; 1],
     /// The prediction head.
     head: [Vec<f32>; 1],
+    /// The modulated norm of the self attention's input.
+    mod_norm: [Vec<f32>; 1],
+    /// The modulated norm of the feed-forward layer's input.
+    ffn_norm: [Vec<f32>; 1],
+    /// The modulated norm of the prediction head's input.
+    head_norm: [Vec<f32>; 1],
 }
 
 pub(super) fn project<'a, const N: usize>(
@@ -464,24 +470,70 @@ impl Rotation {
         });
         Self { grid, axes }
     }
-    fn apply(&self, data: &mut [f32]) {
+    /// The rotation, over the pool's threads.
+    ///
+    /// The rows do not see each other, so the pool's threads take a row
+    /// each, and every row gets the numbers the single-threaded walk gives
+    /// it.
+    /// The rotation of one row.
+    fn apply_row(&self, token: usize, row: &mut [f32]) {
         let [_, h, w] = self.grid;
-        for (token, row) in data.chunks_exact_mut(DIM).enumerate() {
-            let positions = [token / (h * w), token / w % h, token % w];
-            for head in row.chunks_exact_mut(HEAD_DIM) {
-                let mut pairs = head.chunks_exact_mut(2);
-                for (axis, pos) in positions.iter().enumerate() {
-                    let n = Self::PAIRS[axis];
-                    for &(sin, cos) in &self.axes[axis][pos * n..(pos + 1) * n] {
-                        let pair = pairs.next().unwrap();
-                        let (a, b) = (pair[0] as f64, pair[1] as f64);
-                        pair[0] = (a * cos - b * sin) as f32;
-                        pair[1] = (a * sin + b * cos) as f32;
-                    }
+        let positions = [token / (h * w), token / w % h, token % w];
+        for head in row.chunks_exact_mut(HEAD_DIM) {
+            let mut pairs = head.chunks_exact_mut(2);
+            for (axis, pos) in positions.iter().enumerate() {
+                let n = Self::PAIRS[axis];
+                for &(sin, cos) in &self.axes[axis][pos * n..(pos + 1) * n] {
+                    let pair = pairs.next().unwrap();
+                    let (a, b) = (pair[0] as f64, pair[1] as f64);
+                    pair[0] = (a * cos - b * sin) as f32;
+                    pair[1] = (a * sin + b * cos) as f32;
                 }
             }
         }
     }
+
+    fn apply(&self, data: &mut [f32]) {
+        for (token, row) in data.chunks_exact_mut(DIM).enumerate() {
+            self.apply_row(token, row);
+        }
+    }
+
+    /// The rotation, over the pool's threads.
+    ///
+    /// The rows do not see each other, so the pool's threads take a row
+    /// each, and every row gets the numbers the single-threaded walk gives
+    /// it.
+    fn apply_parallel(&self, pool: &ComputePool, data: &mut [f32]) {
+        let rows = data.len() / DIM;
+        if pool.is_dispatching_here() || pool.n_threads() <= 1 || rows < 2 {
+            self.apply(data);
+            return;
+        }
+        let data_ptr = data.as_mut_ptr();
+        pool.compute(|worker, threads| {
+            let per = rows.div_ceil(threads);
+            for token in worker * per..((worker + 1) * per).min(rows) {
+                // Each worker owns the rows it walks for the duration of
+                // the dispatch.
+                let row = unsafe { std::slice::from_raw_parts_mut(data_ptr.add(token * DIM), DIM) };
+                self.apply_row(token, row);
+            }
+        });
+    }
+}
+
+pub(crate) static PROF_MOD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PROF_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PROF_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PROF_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PROF_LN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn prof_add(slot: &std::sync::atomic::AtomicU64, nanos: u64) {
+    if !step_time::enabled() {
+        return;
+    }
+    slot.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
 }
 
 struct Attention {
@@ -536,8 +588,13 @@ impl Attention {
                 .forward_noncausal_tiled_f16_query(q, k, v, &mut output, spec)
                 .map_err(|e| e.to_string())
                 .and_then(|_| {
-                    if output.iter().all(|x| x.is_finite())
-                        && crate::ops::nn::attention_matches_cpu_sampled_with_limit(
+                    // The output holds millions of values and the check
+                    // walks the key history of three rows: both are the
+                    // host's work while the device waits, so both go over
+                    // the pool's threads.
+                    let ok = crate::ops::float::all_finite_parallel(&self.pool, &output)
+                        && crate::ops::nn::attention_matches_cpu_sampled_with_limit_and_pool(
+                            &self.pool,
                             q,
                             k,
                             v,
@@ -549,8 +606,8 @@ impl Attention {
                             // the scale, where the ordinary limit is about
                             // 1e-5 of it.
                             8.0,
-                        )
-                    {
+                        );
+                    if ok {
                         Ok(())
                     } else {
                         Err("Wan Vulkan attention differs from CPU sample".into())
@@ -615,15 +672,67 @@ fn timestep_embedding(t: u32) -> [f32; 256] {
     e
 }
 
-fn modulated(x: &[f32], shift: &[f32], scale: &[f32]) -> Result<Vec<f32>, String> {
+/// The modulated norm of the input, into a buffer the caller owns.
+///
+/// The layer norm and the modulation are both row-wise, so the pool's
+/// threads take a row each, and every row gets the numbers the
+/// single-threaded walk gives it. The buffer is kept between the calls, so
+/// the norm does not allocate and zero a tensor of its own every time.
+fn modulated_into(
+    pool: &ComputePool,
+    x: &[f32],
+    shift: &[f32],
+    scale: &[f32],
+    norm: &mut Vec<f32>,
+) -> Result<(), String> {
     const UNIT: [f32; DIM] = [1.; DIM];
-    let mut norm = layer_norm_rows(x, x.len() / DIM, Some(&UNIT), None, EPS)?;
-    for row in norm.chunks_exact_mut(DIM) {
-        for c in 0..DIM {
-            row[c] = row[c] * (1. + scale[c]) + shift[c];
-        }
+    let rows = x.len() / DIM;
+    if norm.len() < x.len() {
+        norm.resize(x.len(), 0.0);
+    } else {
+        norm.truncate(x.len());
     }
-    Ok(norm)
+    crate::ops::nn::layer_norm_rows_into_parallel(pool, x, rows, Some(&UNIT), None, EPS, norm)?;
+    let norm_ptr = norm.as_mut_ptr();
+    pool.compute(|worker, threads| {
+        let per = rows.div_ceil(threads);
+        for row_index in worker * per..((worker + 1) * per).min(rows) {
+            // Each worker owns the rows it walks for the duration of the
+            // dispatch.
+            let row = unsafe { std::slice::from_raw_parts_mut(norm_ptr.add(row_index * DIM), DIM) };
+            for c in 0..DIM {
+                row[c] = row[c] * (1. + scale[c]) + shift[c];
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The residual add of the cross attention, over the pool's threads.
+///
+/// The rows do not see each other, so the pool's threads take a row each,
+/// and every row gets the numbers the single-threaded walk gives it.
+fn add_rows_parallel(pool: &ComputePool, x: &mut [f32], delta: &[f32]) {
+    let rows = x.len() / DIM;
+    if pool.is_dispatching_here() || pool.n_threads() <= 1 || rows < 2 {
+        for (xi, d) in x.iter_mut().zip(delta) {
+            *xi += d;
+        }
+        return;
+    }
+    let x_ptr = x.as_mut_ptr();
+    pool.compute(|worker, threads| {
+        let per = rows.div_ceil(threads);
+        for row_index in worker * per..((worker + 1) * per).min(rows) {
+            // Each worker owns the rows it walks for the duration of the
+            // dispatch.
+            let row = unsafe { std::slice::from_raw_parts_mut(x_ptr.add(row_index * DIM), DIM) };
+            let d = &delta[row_index * DIM..(row_index + 1) * DIM];
+            for c in 0..DIM {
+                row[c] += d[c];
+            }
+        }
+    });
 }
 
 /// The GELU of the feed-forward layer, over the pool's threads.
@@ -658,12 +767,33 @@ fn gelu_inplace_parallel(pool: &ComputePool, values: &mut [f32]) {
     });
 }
 
-fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
-    for (row, y) in x.chunks_exact_mut(DIM).zip(update.chunks_exact(DIM)) {
-        for c in 0..DIM {
-            row[c] += y[c] * gate[c];
+/// The gated add, over the pool's threads.
+///
+/// The rows do not see each other, so the pool's threads take a row each,
+/// and every row gets the numbers the single-threaded walk gives it.
+fn gated_add(pool: &ComputePool, x: &mut [f32], update: &[f32], gate: &[f32]) {
+    let rows = x.len() / DIM;
+    if pool.is_dispatching_here() || pool.n_threads() <= 1 || rows < 2 {
+        for (row, y) in x.chunks_exact_mut(DIM).zip(update.chunks_exact(DIM)) {
+            for c in 0..DIM {
+                row[c] += y[c] * gate[c];
+            }
         }
+        return;
     }
+    let x_ptr = x.as_mut_ptr();
+    pool.compute(|worker, threads| {
+        let per = rows.div_ceil(threads);
+        for row_index in worker * per..((worker + 1) * per).min(rows) {
+            // Each worker owns the rows it walks for the duration of the
+            // dispatch.
+            let row = unsafe { std::slice::from_raw_parts_mut(x_ptr.add(row_index * DIM), DIM) };
+            let y = &update[row_index * DIM..(row_index + 1) * DIM];
+            for c in 0..DIM {
+                row[c] += y[c] * gate[c];
+            }
+        }
+    });
 }
 
 /// The row-wise root mean square normalization, into a buffer the caller owns.
@@ -671,6 +801,7 @@ fn gated_add(x: &mut [f32], update: &[f32], gate: &[f32]) {
 /// The buffer is kept between the calls, so it is only given the room it
 /// needs when it grows.
 fn rms_norm_rows_into(
+    pool: &ComputePool,
     input: &[f32],
     rows: usize,
     weight: &[f32],
@@ -681,7 +812,7 @@ fn rms_norm_rows_into(
     } else {
         output.truncate(input.len());
     }
-    crate::ops::nn::rms_norm_rows_into(input, rows, weight, EPS, output)
+    crate::ops::nn::rms_norm_rows_into_parallel(pool, input, rows, weight, EPS, output)
 }
 
 /// The row-wise layer normalization, into a buffer the caller owns.
@@ -689,6 +820,7 @@ fn rms_norm_rows_into(
 /// The buffer is kept between the calls, so it is only given the room it
 /// needs when it grows.
 fn layer_norm_rows_into(
+    pool: &ComputePool,
     input: &[f32],
     rows: usize,
     weight: Option<&[f32]>,
@@ -701,7 +833,7 @@ fn layer_norm_rows_into(
     } else {
         output.truncate(input.len());
     }
-    crate::ops::nn::layer_norm_rows_into(input, rows, weight, bias, epsilon, output)
+    crate::ops::nn::layer_norm_rows_into_parallel(pool, input, rows, weight, bias, epsilon, output)
 }
 
 impl<'a> Block<'a> {
@@ -726,14 +858,33 @@ impl<'a> Block<'a> {
         let part = |i: usize| &e[i * DIM..(i + 1) * DIM];
         let rows = x.len() / DIM;
         {
-            let norm = modulated(x, part(0), part(1))?;
+            let t = std::time::Instant::now();
+            modulated_into(pool, x, part(0), part(1), &mut buffers.mod_norm[0])?;
+            let norm = &buffers.mod_norm[0];
+            prof_add(&PROF_MOD, t.elapsed().as_nanos() as u64);
             let a = &self.attn;
             let started = step_time::enabled().then(std::time::Instant::now);
             project(ex, [&a.q, &a.k, &a.v], &norm, &mut buffers.qkv)?;
-            rms_norm_rows_into(&buffers.qkv[0], rows, &a.norm_q, &mut buffers.normed[0])?;
-            rms_norm_rows_into(&buffers.qkv[1], rows, &a.norm_k, &mut buffers.normed[1])?;
-            rot.apply(&mut buffers.normed[0]);
-            rot.apply(&mut buffers.normed[1]);
+            let t = std::time::Instant::now();
+            rms_norm_rows_into(
+                pool,
+                &buffers.qkv[0],
+                rows,
+                &a.norm_q,
+                &mut buffers.normed[0],
+            )?;
+            rms_norm_rows_into(
+                pool,
+                &buffers.qkv[1],
+                rows,
+                &a.norm_k,
+                &mut buffers.normed[1],
+            )?;
+            prof_add(&PROF_NORM, t.elapsed().as_nanos() as u64);
+            let t = std::time::Instant::now();
+            rot.apply_parallel(pool, &mut buffers.normed[0]);
+            rot.apply_parallel(pool, &mut buffers.normed[1]);
+            prof_add(&PROF_ROPE, t.elapsed().as_nanos() as u64);
             if let Some(started) = started {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
@@ -748,13 +899,19 @@ impl<'a> Block<'a> {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            gated_add(x, &buffers.update[0], part(2));
+            gated_add(pool, x, &buffers.update[0], part(2));
+            prof_add(
+                &PROF_GATE,
+                started.map(|s| s.elapsed().as_nanos() as u64).unwrap_or(0),
+            );
             if let Some(started) = started {
                 step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
         }
         {
+            let t = std::time::Instant::now();
             layer_norm_rows_into(
+                pool,
                 x,
                 rows,
                 Some(&self.norm_weight),
@@ -762,11 +919,13 @@ impl<'a> Block<'a> {
                 EPS,
                 &mut buffers.cross_norm[0],
             )?;
+            prof_add(&PROF_LN, t.elapsed().as_nanos() as u64);
             let norm = &buffers.cross_norm[0];
             let a = &self.cross;
             let started = step_time::enabled().then(std::time::Instant::now);
             project(ex, [&a.q], norm, &mut buffers.cross_q)?;
             rms_norm_rows_into(
+                pool,
                 &buffers.cross_q[0],
                 rows,
                 &a.norm_q,
@@ -789,16 +948,17 @@ impl<'a> Block<'a> {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            for (xi, delta) in x.iter_mut().zip(&buffers.cross_update[0]) {
-                *xi += delta;
-            }
+            add_rows_parallel(pool, x, &buffers.cross_update[0]);
             if let Some(started) = started {
                 step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
         }
         // The feed-forward layer is token-local; bound its 8960-wide intermediate.
         for tile in x.chunks_mut(ex.max_rows() * DIM) {
-            let norm = modulated(tile, part(3), part(4))?;
+            let t = std::time::Instant::now();
+            modulated_into(pool, tile, part(3), part(4), &mut buffers.ffn_norm[0])?;
+            let norm = &buffers.ffn_norm[0];
+            prof_add(&PROF_MOD, t.elapsed().as_nanos() as u64);
             let started = step_time::enabled().then(std::time::Instant::now);
             // The layer's intermediate stays on the device when the device
             // can hold it: the wide tensor never comes back to the host.
@@ -844,7 +1004,7 @@ impl<'a> Block<'a> {
                 step_time::add(&step_time::PROJECT, started.elapsed().as_nanos() as u64);
             }
             let started = step_time::enabled().then(std::time::Instant::now);
-            gated_add(tile, &buffers.hidden_update[0], part(5));
+            gated_add(pool, tile, &buffers.hidden_update[0], part(5));
             if let Some(started) = started {
                 step_time::add(&step_time::HOST_SIDE, started.elapsed().as_nanos() as u64);
             }
@@ -983,11 +1143,17 @@ impl Run<'_, '_> {
                     )?;
                 }
             }
-            let norm = modulated(&x, &shift_scale[..DIM], &shift_scale[DIM..])?;
+            modulated_into(
+                &self.pool,
+                &x,
+                &shift_scale[..DIM],
+                &shift_scale[DIM..],
+                &mut self.buffers.head_norm[0],
+            )?;
             project(
                 &mut self.small_executor,
                 [&self.dit.head],
-                &norm,
+                &self.buffers.head_norm[0],
                 &mut self.buffers.head,
             )?;
             flow.resize(latent.len(), 0.);
@@ -1060,6 +1226,21 @@ mod tests {
         assert!((e[64] - 0.01f64.cos() as f32).abs() < 1e-7);
         assert!((e[192] - 0.01f64.sin() as f32).abs() < 1e-7);
     }
+    #[test]
+    fn the_parallel_rotation_matches_the_single_threaded_one_bit_for_bit() {
+        let pool = ComputePool::new(4);
+        let rot = Rotation::new([2, 2, 2]);
+        let mut serial = vec![0.; 8 * DIM];
+        for (index, pair) in serial.chunks_exact_mut(2).enumerate() {
+            pair[0] = index as f32 * 0.25;
+            pair[1] = 1. + (index as f32 * 0.5).sin();
+        }
+        let mut parallel = serial.clone();
+        rot.apply(&mut serial);
+        rot.apply_parallel(&pool, &mut parallel);
+        assert_eq!(serial, parallel);
+    }
+
     #[test]
     fn rotary_splits_use_independent_bases_and_grid_coordinates() {
         let rot = Rotation::new([2, 2, 2]);

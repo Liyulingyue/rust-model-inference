@@ -110,6 +110,11 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         self.max_rows
     }
 
+    /// The pool the executor's threads come from.
+    pub(crate) fn pool(&self) -> &ComputePool {
+        &self.pool
+    }
+
     pub(crate) fn uses_vulkan(&self) -> bool {
         #[cfg(feature = "vulkan")]
         {
