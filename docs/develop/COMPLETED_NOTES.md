@@ -3610,7 +3610,7 @@ pinned Oracle 是逐位对拍，近似档的 ~1e-7 漂移在 pre-softmax logits 
 是模型自己的事 —— 先把算子和数字做出来，接线时再按模型决定，比先立一个全局
 env var 更干净 ✓。
 
-**实测**（E2B Q8_0，Xeon Silver 4410Y 48 线程，`--temp 0 --max-tokens 128`，
+**实测**（E2B Q8_0，x86-64 AVX-512 主机 48 线程，`--temp 0 --max-tokens 128`，
 精确/近似交替跑以抵消机器负载波动，load average ~8.8）：
 
 | 指标 | 精确档 | 近似档 | 变化 |
@@ -3743,7 +3743,7 @@ NEON kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精
 （**4.3×**），`--quant f16` 47s → 31s（**1.5×**）；F32 与 BF16 md5 bit-exact
 （`a7c5e3f5...`），三档精度 md5 都已记录 baseline。
 
-**AVX-512（zmm）接线（2026-11-23，Sapphire Rapids 实测）**：新增
+**AVX-512（zmm）接线（2026-11-23，x86-64 AVX-512 主机实测）**：新增
 `src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` /
 `avx512_matmul_packed_tiled!` 宏，与 AVX2 宏同构的 16-lane 骨架）+
 `f32/avx512.rs`、`bf16/avx512.rs`（+tiled）、`f16/avx512.rs`（仅 per-token；
@@ -3759,7 +3759,7 @@ F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
   hsum 按 lane 数重复计数；4-wide 尾 `_mm256_loadu_ps` 超 4 元素越界读。两者都在
   `n_in % 8 != 0` 的直连调用才可达，而 dispatch 的 `n_in % 8 == 0` 门使**生产
   路径从未走过**——已加 n_in=42/44 回归测试锁住。
-- **实测**（Xeon Silver 4410Y，单线程，`--release` fat LTO，
+- **实测**（x86-64 AVX-512 主机，单线程，`--release` fat LTO，
   `avx512_vs_avx2_perf_probe`）：GEMV per-token **1.01×**（8MB 权重带宽 bound，
   符合预期）、tiled x64 1.11×、**L2 常驻 tiled x64 1.33×**（25.1 → 33.6 GFLOPS）；
   release-fast 下三者 0.99×/1.05×/1.01×（见 fast-profile-iteration 的 profile
@@ -5735,3 +5735,158 @@ CPU ⇒ 断言失败。本机跑三个来回，**两次中招**。
 ⇒ 与 §4.25 那条（进程级 GPU 请求 ⇒ 邻居开了 GPU，CPU 逐位平价测试就失败）是**同一族**
 问题，方向相反：那条是**外部进程**改了全局状态，这条是**测试自己**改了全局状态。
 ⇒ 两条合起来说明：**进程级全局量是共享资源**，谁碰它谁负责隔离。
+
+### 4.82 AVX-512 上的两条 TODO：Q8_0 zmm VNNI 接线，以及 VoxCPM2 有序归约重做 SIMD（TODO-148 结案）
+
+主机：x86-64 AVX-512 主机，CPUID 有 `avx512f` / `avx512bw` /
+`avx512vl` / `avx512dq` / `avx512_vnni` / `avx512_bf16` / `avx512_fp16` 与 `avx_vnni`，
+**没有 `avxvnniint8`**；rustc 1.99.1，`release-fast`，单线程。此前文档写「dev box 无
+AVX-512」指的是 Core Ultra 5 125H，这台服务器 CPU 有，所以两条 AVX-512 待办现在可以落地。
+
+#### Q8_0 AVX-512 VNNI（zmm `vpdpbusd`）
+
+新增 [`src/ops/kernel/q8_0/avx512vnni.rs`](../../src/ops/kernel/q8_0/avx512vnni.rs)，由
+[`dispatch.rs`](../../src/ops/kernel/q8_0/dispatch.rs) 在
+`has_avx512_vnni && has_avx512_fma && has_avx512bw && has_avx2_fma && has_f16c` 时优先于
+AVX2 调用。
+
+- **结构**：8 行一组（四个 zmm 累加器，每个 zmm 装两行：低 256 位 = 一行 8 个 int32 lane，
+  高 256 位 = 下一行），一次 `_mm512_dpbusd_epi32` 同时算两行的每 block int32 点积；
+  四个独立累加链掩盖 `dpbusd → cvtepi32_ps → fmadd` 延迟。`qy` 用
+  `_mm512_inserti64x4` 复制到两个 256 位半区；8 个 f16 权重 scale 一次
+  `_mm256_cvtph_ps` 转换后拆成四对 256 位广播。尾行（最多 7 行）交给 AVX2 处理同一行区间。
+- **符号修正**：`vpdpbusd` 是 unsigned×signed，原来的 `sign_epi8` 修正必须保留。
+  Rust stdarch 没有 `_mm512_sign_epi8`（只有 ymm `_mm256_sign_epi8`），改成
+  `_mm512_abs_epi8` + `_mm512_cmpgt_epi8_mask(0, a)` + `_mm512_mask_mov_epi8(q, mask, -q)`；
+  Q8_0 契约是 ±127，`abs` 不会碰到 -128 饱和边角。
+- **逐位一致**：每 block 的 int32 点积精确，每条 lane 的 f32 FMA 链与 AVX2 相同（按 block
+  顺序、8 lane 分别累加后 `hsum_ps`），测试断言 AVX2 与 AVX-512 VNNI **bit-for-bit 相等**：
+  uniform、±127 极端值、非对齐行区间/尾行，以及 `Qwen3-0.6B-GGUF` 的
+  `blk.0.attn_q.weight` 真实权重；另与标量参考相对误差 < 1e-3。
+- **性能**（`avx512vnni_vs_avx2_perf_probe`，`release-fast`，单线程 50 次均值，ms；ymm 列
+  是既有的 `avxvnni.rs` 参考核）：
+
+  | Q8_0 形状 | AVX2 | ymm AVX-VNNI | zmm AVX-512 VNNI | zmm / AVX2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | 512×512 | 0.014 | 0.013 | 0.014 | 1.02× |
+  | 1024×512 | 0.027 | 0.023 | 0.026 | 1.05× |
+  | 1024×2048 | 0.130 | 0.105 | 0.114 | 1.13× |
+  | 2048×1024 | 0.116 | 0.102 | 0.110 | 1.05× |
+  | 3072×1024 | 0.180 | 0.163 | 0.183 | 0.98× |
+
+  ⇒ **zmm VNNI 与 AVX2 基本持平（0.98-1.13×，平均约 1.05×）**，不是 TODO 原来预期的
+  1.3-1.5×：每 block 的 8 个权重 scale 仍是跨行 strided 的 8 次 u16 标量读 + 拼 xmm，
+  zmm 运算端口/频率也不占便宜；真正剩下的结构化收益要等 `avxvnniint8`（去掉符号修正）
+  或去重排 scale。**ymm AVX-VNNI 在这台 x86-64 AVX-512 主机上反而比 AVX2 快 1.08-1.24×**，
+  与 Meteor Lake 的 0.42-0.47× 方向相反 ⇒ plain AVX-VNNI 的 A/B 依机型而变，仍不全局接线。
+  本次只把已实测无回退且逐位一致的 zmm AVX-512 VNNI 接入 dispatch。`avxvnniint8` 仍未做
+  （本机无该 CPUID，不能盲接）。
+
+#### TODO-148：有序归约的 AVX-512 版本（结案）
+
+[`src/ops/kernel/ordered.rs`](../../src/ops/kernel/ordered.rs) 新增
+`ordered_batch_bf16` / `ordered_batch_f16` 包装：x86-64 上分别要求
+`has_avx512_fma && has_avx512bw`、`has_avx512_fma` 时走 zmm 核，否则回退原来的标量
+`ordered_batch`；`bf16/mod.rs` 与 `f16/mod.rs` 的 `OrderedF32` 调用点改调包装。
+
+- **结构**：16 个 token 占一个 zmm 的 16 个 f32 lane，每次展开 6 个输出列（6 个 zmm
+  累加器）。输入先在入口转置一次成 `packed[k][token]`（按 16 对齐并用 0 补齐尾 lane，
+  尾部 lane 照算但不写回）；按输出列块把 6 行权重**一次性**解码到复用的 f32 缓冲
+  （列尾重复最后一行占位，只写回有效列）；内层对每个 `k`：载入 16 个 token 的 zmm，
+  对 6 列 `_mm512_set1_ps(weight)` + `_mm512_fmadd_ps`，保持每 token 一条按输入顺序
+  的 FMA 链。解码用 16 lane 向量：BF16 是 `_mm256_loadu_si256` +
+  `_mm512_cvtepu16_epi32` + `_mm512_slli_epi32(…, 16)`，F16 是 `_mm512_cvtph_ps`；
+  `n_in % 16` 的尾巴用标量解码。
+- **逐位一致**：与标量有序核比较 `to_bits()` 完全相等（`mul_add` 在两条路径都是单次舍入，
+  链内顺序相同）；测试覆盖 `tokens = 1/2/16/17/31`、`n_in % 16 != 0`、部分列区间、
+  BF16 与 F16 两种解码。同时修正了 TODO 里指向不存在的
+  `src/ops/kernel/bf16/ordered.rs` 的链接（实际一直在 `src/ops/kernel/ordered.rs`）。
+- **性能**（`ordered_avx512_perf_probe`，`release-fast`，单线程，VoxCPM2 配置的合成形状；
+  「默认分块」是 `bf16::avx512::matmul_bf16_vs_f32_avx512_tiled`，ms）：
+
+  | 形状（n_in×n_out × tokens） | 有序标量 | 有序 AVX-512 | 默认 AVX-512 分块 | 有序 SIMD / 分块 |
+  | --- | ---: | ---: | ---: | ---: |
+  | 2048×6144 × 64（LM） | 79.23 | 29.57 | 73.26 | 0.40× |
+  | 1024×4096 × 64（local stack） | 26.93 | 9.54 | 24.38 | 0.39× |
+  | 1024×4096 × 16 | 9.00 | 2.42 | 6.12 | 0.39× |
+
+  有序 AVX-512 比有序标量快 **2.7-3.7×**，也比默认 AVX-512 分块快 **约 2.5×**；
+  有序 SIMD 与分块核的最大绝对差约 1.2e-4 ~ 1.9e-4（归约顺序不同，预期内）。
+  ⇒ **保留有序路径没有性能代价**（反而更快），决定保留。
+
+- **未测项（诚实记录）**：本机 `models/` 没有 VoxCPM2 权重，无法跑端到端 trace，因此
+  「多 token 投影在预填里的占比」没有墙钟拆分数字。按架构算术核对：LM 每层每 token 的
+  投影是 QKV/O 9.44M + gate/up/down 37.75M = **47.2M MAC/层** × 28 层 ≈
+  **1.32B MAC/token**，短句预填里注意力分数远小于它，
+  投影是预填算术的绝对主体（DiT/local stack 的 1024×4096 投影同理）。`performance.json`
+  没有改动，也没有伪造端到端数字。
+
+**验证命令**：`cargo fmt --all -- --check`、`cargo test --profile release-fast --lib`
+的 `q8_0` / `ordered` / `bf16` / `f16` 相关用例（含新增测试），
+`python3 scripts/todo_audit.py --check`、`python3 scripts/default_audit.py --check`。
+
+### 4.83 Q4_K/Q5_K × Q8_K 的 AVX-512 zmm VNNI 探针：逐位一致，但比 AVX2 慢 0.81×（不接线）
+
+主机仍是 §4.82 的 x86-64 AVX-512 主机（有 `avx512_vnni` / `avx512bw`
+/ `avx_vnni`），rustc 1.99.1，`release-fast`，单线程，带 `target-cpu=native`。
+
+按 §4.82 之后的计划，先只给 Q4_K/Q5_K 写 zmm VNNI 点积探针，量 1 token 与 8 token
+（prefill 模拟）的收益，再决定是否铺开到 Q6_K/Q2_K/Q3_K。结论是**不铺开，也不接线**。
+
+#### 内核与逐位一致
+
+新增实验模块 [`src/ops/quant/avx512_k.rs`](../../src/ops/quant/avx512_k.rs)（现在只在
+`cfg(all(test, target_arch = "x86_64"))` 下编译）：
+
+- Q4_K / Q5_K 权重是无符号 4/5-bit，Q8_K 激活是有符号 8-bit，直接用
+  `_mm512_dpbusd_epi32`；每个 32 字节权重 chunk 的低/高 nibble（Q5_K 再加 `qh` 高位）
+  分别放进一个 zmm 的低/高 256 位半区，正好对应 `q8[64j..64j+64]`。
+- 每 32 值组的 scale 用 `scale_pair` 建成低 8 个 i32 lane 为 `s0`、高 8 个为 `s1` 的
+  zmm，`_mm512_mullo_epi32` 后累加到整数 zmm；水平求和后的浮点尾段（Q4_K 的
+  `dmin`/`d` 两项，Q5_K 的四个 class FMA 和 `correction` 与两两配对）照抄 AVX2 共享
+  顺序，因此与 `vec_dot_q4k/q5k_q8k_avx2_direct` **逐位一致**。
+- 逐位测试覆盖 4 个 block 的随机合成权重（5 个 seed）和末尾截断 block；全部
+  `to_bits()` 相等。探针还在计时前对全部行断言 AVX2 与 AVX-512 输出逐位相同。
+- 一开始 `unpack_scales_mins` 是跨模块普通函数，没内联，每 block 一次 `call` +
+  `vzeroupper` 把探针拖到 0.64×；给它加 `#[inline(always)]` 后回到 0.81×，但仍慢。
+  这条不改变生产路径语义（`kquant_i32_first` 也用它），保留该内联。
+
+#### 性能（`kquant_avx512_perf_probe`，合成随机权重，单线程，ms）
+
+形状按 `qwen3-0.6b` 1024×3072、`qwen3-4b` 2560×9728、`lm-up` 2048×6144；
+`tok=1` / `tok=8` 是逐 token 调用的行数（与现有 `PreparedRows` 的 K-quant 路径一致）。
+大形状重复 2 次、小形状 5 次；每次都是先跑 AVX2 再跑 AVX-512。
+
+| 格式 / 形状 / tokens | AVX2 (ms) | AVX-512 VNNI (ms) | AVX-512 / AVX2 |
+| --- | ---: | ---: | ---: |
+| Q4_K 1024×3072 tok=1 | 0.24 | 0.29 | 0.82× |
+| Q4_K 1024×3072 tok=8 | 1.93 | 2.35 | 0.82× |
+| Q5_K 1024×3072 tok=1 | 0.26 | 0.32 | 0.81× |
+| Q5_K 1024×3072 tok=8 | 2.10 | 2.59 | 0.81× |
+| Q4_K 2560×9728 tok=1 | 1.87 | 2.32 | 0.81× |
+| Q4_K 2560×9728 tok=8 | 14.99 | 18.57 | 0.81× |
+| Q5_K 2560×9728 tok=1 | 2.07 | 2.53 | 0.82× |
+| Q5_K 2560×9728 tok=8 | 16.51 | 20.28 | 0.81× |
+| Q4_K 2048×6144 tok=1 | 0.95 | 1.17 | 0.81× |
+| Q4_K 2048×6144 tok=8 | 7.57 | 9.38 | 0.81× |
+| Q5_K 2048×6144 tok=1 | 1.05 | 1.28 | 0.82× |
+| Q5_K 2048×6144 tok=8 | 8.35 | 10.25 | 0.82× |
+
+⇒ **所有形状、两种格式、单 token 与 8 token 都是 0.81-0.82×（没有收益）**。
+8 token 相对 1 token 是线性放大（约 8×），因为现有 `PreparedRows` 对 K-quant 是逐
+token 重读权重，没有多 token 批量；AVX-512 宽度的收益在这里并没有抵消频率/端口和
+per-block scale 构造的开销。AVX2 基线在 `target-cpu=native` 下已被 LLVM 用 AVX-VNNI /
+VBMI 优化，进一步压缩了 zmm 的空间；继续给 Q6_K/Q2_K/Q3_K 铺同样内核没有依据。
+
+**决定**：
+- 不把 Q4_K/Q5_K 的 AVX-512 VNNI 接进 `vec_dot_q4k_q8k` / `vec_dot_q5k_q8k` 的
+  dispatch；`avx512_k` 模块降为 test-only，保留逐位测试与 ignored 探针供以后换硬件
+  复测（例如没有 AVX-VNNI、只有 AVX-512 的机器）。
+- 不继续给 Q6_K/Q2_K/Q3_K 写 zmm VNNI 内核。
+- 真正剩下的 K-quant CPU 优化方向是 **multi-row tile**（多行共享 q8 激活载入、隐藏
+  延迟，对 AVX2 同样有效），以及 `Q4_KKernel::forward_prequantized` / Q6_K 标量
+  prequantized 路径的 SIMD 化；这些与 zmm 宽度无关。
+
+**验证命令**：`cargo test --profile release-fast --lib ops::quant::avx512_k`（3 个逐位
+测试通过；ignored 探针用 `-- --ignored --nocapture` 跑）、`cargo fmt --all -- --check`、
+`python3 scripts/todo_audit.py --check`、`python3 scripts/default_audit.py --check`。
