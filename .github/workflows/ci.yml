@@ -148,10 +148,14 @@ jobs:
 
   python:
     name: Python tool tests
-    # `tools/` holds 106 test files and the CI named 25 of them. The other
-    # 81 were never run, and some of them were red -- nobody knew, because
-    # nothing had run them since they were written. The list is frozen in
-    # `scripts/ci-python-suite.sh`, which now covers all 81.
+    # `tools/` held 106 test files on 2026-12-12 and the CI named 25 of
+    # them. The other 81 were never run, and some of them were red -- nobody
+    # knew, because nothing had run them since they were written. The list
+    # is frozen in `scripts/ci-python-suite.sh`.
+    #
+    # Re-measured 2026-12-29: `tools/` holds 124 test files and the script
+    # covers 111 of them. The 13 it does not cover are named in
+    # `docs/develop/TODO.md` (they are not in this job's scope yet).
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under

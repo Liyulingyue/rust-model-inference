@@ -230,7 +230,7 @@ cargo build --profile release-fast --features parity-trace --bin rust-model-infe
 RMI_PARITY_TRACE=target/zdt/text-rust.jsonl RMI_PARITY_FILTER='qwen35.prompt_ids,prompt_ids,result_output' \
   target/release-fast/rust-model-inference --model "$RMI_ZDT_TEXT" \
   --prompt 'What is 2+2?' --max-tokens 8 --max-context 512 --threads 8 --temperature 0 > target/zdt/text-rust.log 2>&1
-./.venv/bin/python tools/oracle/zdt/compare_text.py target/zdt/text-rust.jsonl target/zdt/text-reference target/zdt/text-reference.log --relative-l2 0.02
+./.venv/bin/python -m tools.oracle.shared.compare_text target/zdt/text-rust.jsonl target/zdt/text-reference target/zdt/text-reference.log --relative-l2 0.02
 ```
 
 Measured: the greedy IDs `[19, 248046]` match llama.cpp token for token, and
