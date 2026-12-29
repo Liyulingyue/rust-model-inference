@@ -240,6 +240,7 @@ fn score_documents(
     backend: &super::RerankBackend,
     query: &str,
     documents: &[String],
+    instruction: Option<&str>,
     max_tokens_per_doc: Option<usize>,
 ) -> Result<Vec<f32>, String> {
     if let super::RerankRuntime::Qwen35Reward(runtime) = &backend.runtime {
@@ -268,7 +269,7 @@ fn score_documents(
         .iter()
         .map(|document| truncate_words(document, max_words))
         .collect();
-    let instruction = DEFAULT_INSTRUCTION;
+    let instruction = instruction.unwrap_or(DEFAULT_INSTRUCTION);
     let mut scores = Vec::with_capacity(truncated.len());
     for (index, document) in truncated.iter().enumerate() {
         scores.push(
@@ -332,17 +333,22 @@ pub async fn rerank(
         }
     }
 
-    let mut scored: Vec<(usize, f32)> =
-        match score_documents(backend, &req.query, &req.documents, req.max_tokens_per_doc) {
-            Ok(scores) => scores.into_iter().enumerate().collect(),
-            Err(error) => {
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(RerankError { error }),
-                )
-                    .into_response();
-            }
-        };
+    let mut scored: Vec<(usize, f32)> = match score_documents(
+        backend,
+        &req.query,
+        &req.documents,
+        req.instruction.as_deref(),
+        req.max_tokens_per_doc,
+    ) {
+        Ok(scores) => scores.into_iter().enumerate().collect(),
+        Err(error) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RerankError { error }),
+            )
+                .into_response();
+        }
+    };
 
     scored.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
