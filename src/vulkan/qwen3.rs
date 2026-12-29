@@ -221,10 +221,7 @@ fn dense_shape(model: &Qwen3Model, kv_format: KvFormat) -> DenseShape {
             KvFormat::F16 => AttentionMode::PreparedF16,
             KvFormat::F32 => AttentionMode::F32Kv,
         },
-        compensated_rms_norm: matches!(
-            model.source.metadata("qwen3vl.compensated_rms_norm"),
-            Some(crate::MetaValue::Bool(true))
-        ),
+        compensated_rms_norm: model.switches.compensated_rms_norm,
         // The F32 KV path sums the attention scores and values in the
         // CPU's order, so the whole forward agrees with the CPU bit for
         // bit. The F16 path does not need it: its reductions are already the
