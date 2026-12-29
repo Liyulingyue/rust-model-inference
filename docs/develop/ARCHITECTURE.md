@@ -158,32 +158,99 @@ src/
 
 ---
 
-## 4. 架构注册表（`src/main.rs` + `src/core/loader.rs`）
+## 4. 架构注册表
 
-主模型代码当前认识这些 `general.architecture`：
+引擎认识的 `general.architecture` 分**三桶**。这三张表是**唯一**的名单 ——
+`docs/develop/SUPPORTED_MODELS.md` 不再另抄一份（重复的名单只会腐烂）。
 
-| architecture | 主模型 | trunk 入口 | 备注 |
-|---|---|---|---|
-| `qwen2` | Qwen2 / Qwen2.5 / dots 内部 LLM / VibeVoice-ASR | `models::qwen3::trunk` 或专用 | 通用文本 |
-| `qwen2vl` | Qwen2.5-Omni | 同上 + mmproj | 多模态 |
-| `qwen3` | Qwen3 / Qwen3-Embedding | `models::qwen3::trunk` | 纯文本 + embedding |
-| `qwen3vl` | Qwen3-VL / Qwen3-ASR | `models::qwen3::trunk` + vision/asr | 图像 / 音频 |
-| `qwen3vlmoe` | Qwen3-Omni MoE | 同上 + mmproj | shared expert 显式拒绝 |
-| `qwen35` | Qwen3.5 / Qwen3.8 / Qwen-Drive-VLM | `models::qwen35::trunk` + vision | dense + recurrent + SSM |
-| `qwen3tts` | Qwen3-TTS | `models::qwen3::trunk` + tts | codec 后拼 |
-| `llama` | Llama / MiniCPM5 / Nanbeige | `models::llama::trunk` | 通用文本 |
-| `granite` | Granite | `models::llama::trunk` | 文本 |
-| `hunyuan-dense` | Hunyuan-MT2 | `models::qwen3::trunk` 复用 | 多语言翻译 |
-| `pig` | Z-Image Turbo | `models::diffusion::pig` | 文生图（diffusion） |
-| `lfm2` | LFM2.5 / LFM2.5-VL | `models::lfm2::trunk` | shortconv + GQA |
-| `lfm2moe` | LFM2-8B-A1B | `models::lfm2moe::trunk` | MoE hybrid |
-| `lfm3` | LFM3-1.7B | `models::lfm3::trunk` | shortconv + full/SWA GQA + sandwich norms |
-| `nanbeige` | Nanbeige | `models::llama::trunk` 复用 | SPM tokenizer |
-| `gemma4` | Gemma-4 E2B/E4B | `models::gemma4::trunk` | 文本 + 图像 + 音频 |
-| `spark2_5` | Spark-X2.5 | `models::spark::trunk` | 文本 + thinking |
-| `dreamx` | DreamX-Creator | `models::diffusion::dreamx` | 首帧驱动音视频 |
+**这三张表与代码逐个对账**：
+[`scripts/arch_audit.py`](../../scripts/arch_audit.py) 把它们与
+`src/core/loader.rs` 的 allowlist、`src/compute/mod.rs` 的
+`ComputePolicy::supports_vision` 双向比对，
+CI 的 `arch-audit` 一道门跑它（`python3 scripts/arch_audit.py --check`）。
 
-`clip` 是 mmproj 组件 architecture，不是可独立生成的主模型。
+> **为什么有这道门**：2026-12-29 复核时，这里只有 **17** 个名字（且 3 个
+> (`gemma4` / `spark2_5` / `dreamx`) 根本不在 loader 的 allowlist 里），
+> 而代码的 allowlist 已经是 **46** 个；`SUPPORTED_MODELS.md` 另有一份 **34** 个的
+> 名单，与这份**互差 17 个**。三份手抄的数字，没有一个跟代码对得上，
+> 而且**没有任何东西会发现**。
+
+### 4.1 loader 桶：通用加载器接受的主模型 arch
+
+事实来源是 `src/core/loader.rs` 的 allowlist —— **这一张表必须与它完全一致**
+（多一个、少一个都报错）。
+
+| architecture | 入口 | 主模型 / 家族 |
+|---|---|---|
+| `ace_music` | `src/models/ace_music/` | ACE Music |
+| `aion_instruct` | `src/models/aion/` | Aion（通用文本 + JEV） |
+| `audiocpp` | `src/models/diffusion/auk/` | AUK（GGUF 把 arch 标成 `audiocpp`） |
+| `bert` | `src/models/bert_family/` | BERT / XLM-R 文本 embedding |
+| `dory` | `src/models/dory/` | Dory 1.0 |
+| `edge0` | `src/models/edge0/` | Edge0 |
+| `edgeinstant` | `src/models/edgeinstant/` | EdgeInstant |
+| `ernie_image` | `src/models/diffusion/ernie_image/` | ERNIE-Image（扩散） |
+| `exaone` | `src/models/llama/` | EXAONE 3.5（复用 llama trunk） |
+| `falcon-h1` | `src/models/falcon_h1/` | Falcon-H1（Mamba-2） |
+| `gemma-embedding` | `src/models/gemma_embedding/` | EmbeddingGemma-2 |
+| `gemma2` | `src/models/llama/` | Gemma 2（GeGLU + SWA + logit softcapping） |
+| `glm4` | `src/models/llama/` | GLM-4（`ffn_up` 融合权重） |
+| `granite` | `src/models/llama/` | Granite |
+| `hunyuan-dense` | `src/models/hy_simulmt/` | Hunyuan-MT2 |
+| `hy_v3` | `src/models/hy_simulmt/` | Hy-MT v3 |
+| `jina-bert-v2` | `src/models/bert_family/` | Jina BERT v2 |
+| `k2-horizon` | `src/models/llama/` | K2 Horizon |
+| `lfm2` | `src/models/lfm2/` | LFM2.5 / LFM2.5-VL（shortconv + GQA） |
+| `lfm2moe` | `src/models/lfm2moe/` | LFM2-8B-A1B |
+| `lfm3` | `src/models/lfm3/` | LFM3-1.7B（shortconv + full/SWA GQA + sandwich norms） |
+| `llama` | `src/models/llama/` | Llama / Nanbeige / MiniCPM5 的 dense 变体 |
+| `mage_vl` | `src/models/mage_vl/` | Mage-Flow 视觉塔 |
+| `mellum` | `src/models/mellum/` | Mellum（独立 trunk，不复用 qwen3） |
+| `minimind2moe` | `src/models/qwen3/` | 复用 qwen3 文本 trunk；无 Q/K norm、tied embedding、4 experts top-2 |
+| `mistral3` | `src/models/llama/` | Mistral 3 / Ministral 3 / Shieldstral |
+| `nanbeige` | `src/models/llama/` | Nanbeige（SPM tokenizer） |
+| `nemotron_h` | `src/models/nemotron_h/` | Nemotron-3 Nano 4B（Mamba-2 SSM） |
+| `nemotron_h_moe` | `src/models/nemotron_h/` | Nemotron-3 Nano 30B-A3B |
+| `nomic-bert` | `src/models/bert_family/` | Nomic BERT |
+| `nomic-bert-moe` | `src/models/bert_family/` | Nomic BERT MoE |
+| `phi3` | `src/models/llama/` | Phi-3 / Phi-4 |
+| `pig` | `src/models/diffusion/z_image/` | Z-Image DiT（导出时把 arch 标成 `pig`） |
+| `qwen2` | `src/models/qwen3/` | Qwen2 / Qwen2.5 / dots 内部 LLM / VibeVoice-ASR |
+| `qwen2vl` | `src/models/qwen3/` | Qwen2.5-Omni |
+| `qwen3` | `src/models/qwen3/` | Qwen3 / Qwen3-Embedding |
+| `qwen3moe` | `src/models/qwen3/` | 路由专家 + 可选 always-on shared expert |
+| `qwen3tts` | `src/models/qwen3/` | Qwen3-TTS（codec 后拼） |
+| `qwen3vl` | `src/models/qwen3/` | Qwen3-VL / Qwen3-ASR |
+| `qwen3vlmoe` | `src/models/qwen3/` | Qwen3-Omni MoE（shared expert 显式拒绝） |
+| `qwen35` | `src/models/qwen35/` | Qwen3.5 / Qwen3.8 / Qwen-Drive-VLM（dense + recurrent + SSM） |
+| `qwen35moe` | `src/models/qwen35/` | Qwen3.5-MoE（Occamy-1.0 等） |
+| `qwen4exp` | `src/models/qwen4/` | Qwen4 实验版（稀疏注意力） |
+| `sensenova_loop` | `src/models/sensenova_loop/` | SenseNova |
+| `thx02` | `src/models/thx02/` | THX02 |
+| `xing4_0` | `src/models/xing4_0/` | Xing4.0-29B-A4B（MLA + mHC + 稀疏 MoE） |
+
+### 4.2 专用桶：走专用加载路径的主模型 arch
+
+这些 arch **不在**通用加载器的 allowlist 里 —— 它们各有自己的配置与张量契约
+（自己的加载路径），所以引擎认得，但走的是另一条路。
+
+| architecture | 入口 | 主模型 / 家族 |
+|---|---|---|
+| `arktts` | `src/models/arktts/` | ARK-TTS（还有组件 arch `arktts_codec`） |
+| `astronex_world` | `src/models/diffusion/astronex_world/` | Astronex World（视频） |
+| `audio8_asr_infinite` | `src/models/audio8/` | Audio8 ASR |
+| `cohere_asr_v2` | `src/models/cohere_asr_v2/` | Cohere ASR v2 |
+| `dreamx` | `src/models/diffusion/dreamx/` | DreamX-Creator（首帧驱动音视频） |
+| `gemma4` | `src/models/gemma4/` | Gemma-4 E2B/E4B（文本 + 图像 + 音频） |
+| `laya` | `src/models/laya/` | Laya |
+| `minicpm5_moe` | `src/models/minicpm5_moe/` | MiniCPM5-15B-A2.5B（MoE） |
+| `spark2_5` | `src/models/spark/` | Spark-X2.5（文本 + thinking） |
+
+### 4.3 组件桶：不是可独立生成的主模型
+
+`clip`（视觉投影器）、`funasr-sensevoice-encoder`、`sensevoice-small`、
+`paraformer` 这类是 **mmproj / 编码器组件**的 architecture：它们出现在
+组件文件的 GGUF 里，不是主模型的 arch。
 
 详细"具体型号 → 已验证格式 → 证据"见 [`docs/develop/SUPPORTED_MODELS.md`](SUPPORTED_MODELS.md) 与 [`docs/MODEL_LIST.md`](../MODEL_LIST.md)。
 

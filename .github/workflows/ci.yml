@@ -271,6 +271,34 @@ jobs:
       - name: The `_ggml` ledger matches the code
         run: python3 scripts/ggml_audit.py --check
 
+  arch-audit:
+    name: architecture registry audit
+    # The engine recognises `general.architecture` strings, and three
+    # hand-written lists used to describe that set. None of them matched the
+    # code: `ARCHITECTURE.md` §4 listed 17 names (three of which the loader
+    # rejects) while `src/core/loader.rs` accepted 46, `SUPPORTED_MODELS.md`
+    # carried a second list of 34 that disagreed with the first one on 17
+    # architectures, and `VULKAN.md` claimed 9 architectures with a vision
+    # path while `ComputePolicy::supports_vision` allows 11 -- it was
+    # missing `edgeinstant` and `qwen4exp`, i.e. it said two architectures
+    # that *do* take images would be rejected.
+    #
+    # The check compares the registry against the code in both directions,
+    # refuses a second copy of the list in another document, and checks the
+    # vision row against `supports_vision`.
+    #
+    # Like the two audits above, this job reads documents; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request does
+    # not run it. Any change under `src/` does -- which is the case that
+    # matters, because the code is what drifts.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The architecture registry matches the code
+        run: python3 scripts/arch_audit.py --check
+
   x86:
     name: x86 dispatch regressions
     # Ubuntu 26.04's loader requires F16C; this job also runs with it masked.
