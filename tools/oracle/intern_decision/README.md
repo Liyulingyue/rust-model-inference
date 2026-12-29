@@ -77,7 +77,7 @@ cargo build --profile release-fast --features parity-trace --bin rust-model-infe
 RMI_PARITY_TRACE=target/intern_decision/text-rust.jsonl RMI_PARITY_FILTER='qwen35.prompt_ids,prompt_ids,result_output' \
   target/release-fast/rust-model-inference --model "$RMI_INTERN_DECISION_0_8B_TEXT" \
   --prompt 'What is 2+2?' --max-tokens 8 --max-context 512 --threads 8 --temperature 0 > target/intern_decision/text-rust.log 2>&1
-./.venv/bin/python tools/oracle/intern_decision/compare_text.py target/intern_decision/text-rust.jsonl target/intern_decision/text-reference target/intern_decision/text-reference.log --relative-l2 0.03
+./.venv/bin/python -m tools.oracle.shared.compare_text target/intern_decision/text-rust.jsonl target/intern_decision/text-reference target/intern_decision/text-reference.log --relative-l2 0.03
 ```
 
 `--temperature 0` is required: the CLI samples by default, so a sampled token
@@ -134,7 +134,7 @@ projection tests above.
 ## Regression checks
 
 ```sh
-./.venv/bin/python -m unittest tools.converter.utils.test_model_metadata tools.oracle.intern_decision.test_compare_text
+./.venv/bin/python -m unittest tools.converter.utils.test_model_metadata tools.oracle.shared.test_compare_text
 cargo fmt --all -- --check
 cargo check --profile release-fast --features vulkan,parity-trace --lib --bin rust-model-inference
 ```

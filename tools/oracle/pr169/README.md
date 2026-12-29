@@ -85,7 +85,7 @@ cargo build --profile release-fast --features parity-trace --bin rust-model-infe
 RMI_PARITY_TRACE=target/pr169/text-rust.jsonl RMI_PARITY_FILTER='qwen35.prompt_ids,prompt_ids,result_output' \
   target/release-fast/rust-model-inference --model "$RMI_PHYSBRAIN_1_5_2B_TEXT" \
   --prompt 'What is 2+2?' --max-tokens 8 --max-context 512 --threads 8 --kv-cache f16 > target/pr169/text-rust.log 2>&1
-./.venv/bin/python tools/oracle/pr169/compare_text.py target/pr169/text-rust.jsonl target/pr169/text-reference target/pr169/text-reference.log --relative-l2 0.05
+./.venv/bin/python -m tools.oracle.shared.compare_text target/pr169/text-rust.jsonl target/pr169/text-reference target/pr169/text-reference.log --relative-l2 0.05
 ```
 
 Use the other model's text path for the other rows in `verification.json`.
@@ -106,7 +106,7 @@ replay that reference's tokens rather than comparing logits on different histori
 RMI_TEXT_MODEL="$RMI_OCCAMY_TEXT" RMI_LLAMA_REFERENCE_LOG=target/pr169/text-reference.log \
   RMI_PARITY_TRACE=target/pr169/teacher.jsonl RMI_PARITY_FILTER='prompt_ids,teacher_forced_ids,result_output' \
   cargo test --profile release-fast --features parity-trace --test pr169_teacher_forcing -- --ignored
-./.venv/bin/python tools/oracle/pr169/compare_text.py target/pr169/teacher.jsonl target/pr169/text-reference target/pr169/text-reference.log --relative-l2 0.10 --teacher-forced
+./.venv/bin/python -m tools.oracle.shared.compare_text target/pr169/teacher.jsonl target/pr169/text-reference target/pr169/text-reference.log --relative-l2 0.10 --teacher-forced
 ```
 
 For that command first regenerate `text-reference` with the Occamy model. Replay
@@ -170,7 +170,7 @@ separate tokenizer, text-logit and full projection tests above.
 ```sh
 cargo test --profile release-fast --test embeddinggemma_2_text_oracle --test embeddinggemma_2_multimodal_oracle --test embeddinggemma_2_smoke --test embeddinggemma_2_vision_smoke --test embeddinggemma_2_audio_smoke -- --nocapture
 cargo test --profile release-fast --features vulkan --test embeddinggemma_2_device_parity -- --nocapture
-./.venv/bin/python -m unittest tools.converter.utils.test_model_metadata tools.oracle.pr169.test_compare_text
+./.venv/bin/python -m unittest tools.converter.utils.test_model_metadata tools.oracle.shared.test_compare_text
 cargo fmt --all -- --check
 cargo check --profile release-fast --features vulkan,parity-trace --lib --bin rust-model-inference
 ```

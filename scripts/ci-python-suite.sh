@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # The Python tests under `tools/` that no CI job ran.
 #
-# Why an explicit list: `tools/` holds 106 test files and the CI named
+# Why an explicit list: `tools/` held 106 test files and the CI named
 # **25** of them (measured 2026-12-12 by reading `ci.yml`: six modules
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
+#
+# Re-measured 2026-12-29: `tools/` holds **124** test files and this script
+# covers **111** of them. The 13 it does not cover are listed in
+# `docs/develop/TODO.md`; adding them is its own job (some of them are
+# red, and this script is the place that would have to stay green).
 #
 # Two runners, because the three groups import each other differently:
 #
@@ -122,6 +127,7 @@ while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
 tools/oracle/motubrain2
+tools/oracle/shared
 tools/oracle/sophon_realtime
 tools/oracle/thx02
 PYTEST_DIRS
@@ -144,7 +150,6 @@ tools/oracle/fastframes_l
 tools/oracle/flux3
 tools/oracle/holo4
 tools/oracle/hy_simulmt
-tools/oracle/intern_decision
 tools/oracle/kandinsky-imagesr
 tools/oracle/laya
 tools/oracle/lfm3
@@ -153,9 +158,7 @@ tools/oracle/ming_image
 tools/oracle/minicpm5_moe
 tools/oracle/nemotron_reuse
 tools/oracle/neutrino2
-tools/oracle/physbrain
 tools/oracle/pjit
-tools/oracle/pr169
 tools/oracle/qwen35
 tools/oracle/qwen_image_2_1
 tools/oracle/sage_a15

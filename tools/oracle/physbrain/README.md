@@ -75,7 +75,7 @@ cargo build --profile release-fast --features parity-trace --bin rust-model-infe
 RMI_PARITY_TRACE=target/physbrain/text-rust.jsonl RMI_PARITY_FILTER='qwen35.prompt_ids,prompt_ids,result_output' \
   target/release-fast/rust-model-inference --model "$RMI_PHYSBRAIN_1_5_2B_TEXT" \
   --prompt 'What is 2+2?' --max-tokens 8 --max-context 512 --threads 8 --kv-cache f16 > target/physbrain/text-rust.log 2>&1
-./.venv/bin/python tools/oracle/physbrain/compare_text.py target/physbrain/text-rust.jsonl target/physbrain/text-reference target/physbrain/text-reference.log --relative-l2 0.05
+./.venv/bin/python -m tools.oracle.shared.compare_text target/physbrain/text-rust.jsonl target/physbrain/text-reference target/physbrain/text-reference.log --relative-l2 0.05
 ```
 
 The 0.05 bound is a regression envelope for this fixture, not an accuracy
@@ -141,7 +141,7 @@ projection tests above.
 ## Regression checks
 
 ```sh
-./.venv/bin/python -m unittest tools.oracle.physbrain.test_compare_text
+./.venv/bin/python -m unittest tools.oracle.shared.test_compare_text
 cargo fmt --all -- --check
 cargo check --profile release-fast --features vulkan,parity-trace --lib --bin rust-model-inference
 ```
