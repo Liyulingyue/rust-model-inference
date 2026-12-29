@@ -1264,11 +1264,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       真实权重 oracle 仍待 Kandinsky 权重。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
 
-- [ ] **补齐 Sophon Talker 的 F16 投影回归测试**。构造覆盖注意力、FFN、可选 MoE
-      专家、输出投影和 `cls_score` 的 F16 测试数据，调用
-      `Qwen3Model::use_f32_f16_activations()` 后逐项断言 `keeps_f32_activation()`。
-      穷尽解构 `Qwen3LayerWeights`，让新增字段触发编译期检查。
-
 - [ ] **共享 weight-only CPU 投影的 F64 累加代价（Aion 端到端计时缺失）** —
       #233 为修 Sophon 的抵消问题，把共享 weight-only 投影的 CPU 点积从 SIMD
       `dot_f32` 换成八路 F64 累加 `dot_wide`（`src/ops/kernel/weight_only.rs`）。

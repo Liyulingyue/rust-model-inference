@@ -6435,48 +6435,46 @@ oracle」）；`tools/oracle/shared/` 之外不许再出现第二份内联开关
 `tools/oracle/{nanbeige,jina_bert_v2,holo4,intern_decision,physbrain,pr169,zdt,qwen35,sage_a15}/`、
 `scripts/oracle_scalar_audit.py`、`.github/workflows/ci.yml`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`。
-### 4.89 三个 Qwen3-VL 开关在四个地方各读一遍：「什么算开」这条规则也要只有一份
+### 4.88 F16 投影的「激活保持 F32」这条策略，原来没人盯：加一条**穷尽**的回归测试
 
-**问题**：`qwen3vl.weight_only_projections` / `qwen3vl.vulkan_f32_kv` /
-`qwen3vl.compensated_rms_norm` 这三个开关是 GGUF metadata，它们在**四个**地方被读到
-—— 权重路径（`uses_weight_only_projections`）、session 的设备分发、Vulkan 的
-`dense_shape`，以及 Sophon Talker 的 metadata 包装器。每个地方都自己写了一遍
-「只有布尔 `true` 才算开」：
+**这件事为什么重要**：Sophon Talker 的贪心语音 ID 依赖激活的舍入方式 ⇒ 它是仓库里
+唯一一个调用 `Qwen3Model::use_f32_f16_activations()` 的地方 ⇒ 那条策略一旦漏掉某个
+投影，Talker 的输出就会变，而**没有任何测试会红**。
 
-```rust
-matches!(source.metadata("qwen3vl.weight_only_projections"), Some(MetaValue::Bool(true)))
-```
+**策略本身是全的**（`src/models/qwen3/trunk/weights.rs`）：注意力
+（`wq/wk/wv/wo`）、FFN（`w_gate/w_up/w_down`）、MoE 专家
+（`moe_gate/moe_up/moe_down`）、输出投影（`output`）与分类头（`cls_score`）
+都调了 `kernel.use_f32_activation()` ⇒ F16 kernel 从 `PreparedF16` 变成
+`F32WhenUnbatched` ⇒ `keeps_f32_activation()` 为真。
 
-⇒ **规则有四份**。改一次规则要改四个地方；漏一个地方，那个地方的语义就与其他三个
-不同 —— 而这类差异**不会报错**，只会在某个模型上表现为「开关像是没生效」。
+**缺的是测试**：那条策略是一个**手写的字段清单**，而 `Qwen3LayerWeights` 是会长的
+（新增一个投影字段 ⇒ 清单不会自动跟着长 ⇒ 新字段默默落在策略之外 ⇒ 它的激活被舍入到
+F16 ⇒ Talker 的语音 ID 变 ⇒ 没人知道）。
 
-**做法**：`Qwen3VlSwitches`（`src/models/qwen3/trunk/config.rs`）—— 一个类型化的
-配置，在**模型加载时解析一次**（`Qwen3Model::from_source` ✓），之后各处读的是
-`model.switches.*` ✓。规则（只有布尔 `true`）住在 `enabled()` 这一个函数里 ✓。
+**做法**（`src/models/qwen3/trunk/tests.rs`）：
 
-⇒ 顺带得到一个**编译期**的性质：`Qwen3Model` 多了一个字段 ⇒ 任何手工构造
-`Qwen3Model` 的地方（测试 fixture ✓、Sophon Talker ✓）都必须显式给出这组开关 ⇒
-「忘了」从运行期的一条错误路径变成编译期的一条错误 ✓。
+1. `f16_weight(n_in, n_out, seed)` —— 与既有的 `f32_weight` 并列的 F16 fixture
+   （`crate::ops::f32_to_f16` 转出来的小端字节 ⇒ `QuantizedTensor::from_bytes`
+   的 F16 分支 ⇒ `F16Kernel` ✓）。
+2. `f16_model()` —— 一份**穷尽**的 `Qwen3LayerWeights` 字面量：注意力、FFN、
+   一个 MoE 专家（`moe_gate/moe_up/moe_down` 都有）、输出投影与 `cls_score`
+   全是 F16。**穷尽在这里是编译期检查**：`Qwen3LayerWeights` 新增字段 ⇒ 这个字面量
+   编译不过 ⇒ 新字段不可能悄悄绕过策略（要绕过就得改这个 fixture，而改动的
+   地方写着「新增字段会在这里断」）。
+3. `f16_projections_keep_f32_activations` —— 先断言策略**之前**每个 F16 投影的
+   `keeps_f32_activation()` 为假（否则这条测试会在「策略本来就是空的」时也绿），
+   调 `use_f32_f16_activations()` 之后**逐项**断言为真。
 
-**注意**：Sophon Talker 的包装器（`src/models/sophon_realtime/mod.rs`）是**提供**这些
-metadata 的一方（它按架构决定要不要回 `ENABLED` ✓），不是读的一方 ⇒ 它保持原样 ✓；
-Talker 那一侧从包装器解析 ✓（`talker.rs` ✓）。
+**验证过它抓得住**：把策略里的 `cls_score` 与 `moe_up` 两段删掉 ⇒ 测试立刻红在
+`moe_up[0] must keep the F32 activation` ⇒ 还原后绿 ✓。
 
-**测试**：`qwen3vl_switches_only_accept_the_boolean_true` —— 布尔 `true` 开 ✓；
-`Bool(false)` / `Uint32(1)` / `String("true")` / 缺键 全是关 ✓。
+**放哪儿**：qwen3 trunk 的 `tests.rs`（策略的家 ✓，`f32_weight` 等 fixture 也在那儿 ✓），
+而不是 Sophon 那个模块 —— 那边的 fixture 要重建一遍才有同等覆盖 ✗。
+Talker 那一行调用点加了注释，指回这条测试 ✓。
 
-**默认值判断**（`scripts/default_audit.py` 的 baseline ✓，`Qwen3VlSwitches` 记在
-那里 ✓）：零值 = 三个开关全关 ✓ —— 这正是「metadata 里没有这些键」时的含义 ✓
-⇒ 零值是**合法**的 ⇒ 派生的 `Default` 可以留 ✓（对比 `AukOptions` 那个
-`sway_sampling_coef` 派生成 `None` 而入口要 `Some(-1.0)` 的反例 ✓）。
+⇒ **教训**：**「一份手写的字段清单」就是一条没有护栏的策略**。它的正确性不该靠
+「写的时候记得全」，而该靠**新增字段编译不过**——枚举本身要是穷尽的，
+这样「漏了一个」与「多了一个」都会在编译期说话。
 
-⇒ **教训**：**「什么算开」也是一份口径**，和「开关有哪些」一样。四处各写一遍
-`matches!(..., Some(Bool(true)))` 看着无害，等价于把规则抄了四遍 —— 与 §4.84
-（同一份名单抄三遍，三遍都不对）、§4.87（标量开关抄三份）是同一条规律：
-**N 份副本就是 N 个会漂的地方**。
-⇒ 差别只在于**漂了会不会被发现**：名单漂了会被对账门禁抓到 ✓，而「什么算开」漂了
-只会在某个模型上表现为「开关像是没生效」⇒ 这一类更要收到一处 ✓。
-
-**关联**：`src/models/qwen3/trunk/{config.rs,weights.rs,session.rs,tests.rs}`、
-`src/vulkan/qwen3.rs`、`src/models/sophon_realtime/talker.rs`、
-`docs/develop/TODO.md`（该条已结案并移出）。
+**关联**：`src/models/qwen3/trunk/tests.rs`、`src/models/qwen3/trunk/weights.rs`、
+`src/models/sophon_realtime/talker.rs`、`src/ops/kernel/f16/mod.rs`、
