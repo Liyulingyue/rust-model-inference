@@ -83,6 +83,7 @@ tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
 tools/converter/neohorse/test_convert_neohorse.py
+tools/converter/neutrino2/test_convert.py
 tools/converter/ocria/test_convert_ocria_layout.py
 tools/converter/ovisocr3/test_convert_ovisocr3.py
 tools/converter/physbrain/test_convert_physbrain.py
@@ -151,6 +152,7 @@ tools/oracle/mage_vl
 tools/oracle/ming_image
 tools/oracle/minicpm5_moe
 tools/oracle/nemotron_reuse
+tools/oracle/neutrino2
 tools/oracle/physbrain
 tools/oracle/pjit
 tools/oracle/pr169
