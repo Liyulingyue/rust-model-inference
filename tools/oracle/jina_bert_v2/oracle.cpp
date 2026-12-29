@@ -21,7 +21,12 @@ static std::map<std::string, snapshot> tensors;
 
 static bool selected(const std::string & name) {
     for (const char * prefix : {"rmi_embedding", "rmi_embedding_norm-", "rmi_q-", "rmi_k-", "rmi_v-",
-                               "rmi_attention-", "rmi_ffn_input-", "rmi_layer_output-", "result_embd"}) {
+                               "rmi_attention-", "rmi_ffn_input-", "rmi_layer_output-", "result_embd",
+                               // `gemma-embedding`: four norms per layer, a QK norm on
+                               // each of Q and K, and no FFN bias.
+                               "rmi_inp_scaled", "rmi_attn_norm-", "rmi_q_normed-", "rmi_k_normed-",
+                               "rmi_attn_post_norm-", "rmi_sa_out-", "rmi_ffn_norm-", "rmi_ffn_output-",
+                               "rmi_ffn_post_norm-", "rmi_l_out-", "rmi_result_norm", "rmi_dense_out"}) {
         if (name.rfind(prefix, 0) == 0) return true;
     }
     return false;
@@ -64,9 +69,10 @@ static bool capture(ggml_tensor * t, bool ask, void *) {
     ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
     snapshot result;
     const std::string name = t->name;
-    const int rank = name == "result_embd_pooled" ? 1 :
+    const int rank = (name == "result_embd_pooled" || name == "rmi_dense_out") ? 1 :
         (name.rfind("rmi_q-", 0) == 0 || name.rfind("rmi_k-", 0) == 0 ||
-         name.rfind("rmi_v-", 0) == 0) ? 3 : 2;
+         name.rfind("rmi_v-", 0) == 0 || name.rfind("rmi_q_normed-", 0) == 0 ||
+         name.rfind("rmi_k_normed-", 0) == 0) ? 3 : 2;
     for (int axis = rank - 1; axis >= 0; --axis) result.shape.push_back(t->ne[axis]);
     for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
         for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
@@ -144,19 +150,40 @@ int main(int argc, char ** argv) {
         if (!binary || !manifest) throw std::runtime_error("trace write failed");
     };
     // Canonical graph order, independent of the backend scheduler's node order.
-    write("bert.embedding", -1, checkpoint("rmi_embedding"));
-    write("bert.embedding_norm", -1, checkpoint("rmi_embedding_norm-0"));
+    char arch_buf[64] = {0};
+    llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf));
+    const std::string arch = arch_buf;
     const int layers = llama_model_n_layer(model);
-    for (int layer = 0; layer < layers; ++layer) {
-        const std::string suffix = "-" + std::to_string(layer);
-        for (const auto & pair : std::vector<std::pair<std::string, std::string>>{
-                 {"q", "rmi_q"}, {"k", "rmi_k"}, {"v", "rmi_v"},
-                 {"attention", "rmi_attention"}, {"ffn_input", "rmi_ffn_input"}})
-            write("bert." + pair.first, layer, checkpoint(pair.second + suffix));
-        write("bert.layer_output", layer,
-              checkpoint(layer == layers - 1 ? "result_embd" : "rmi_layer_output" + suffix));
+    if (arch == "gemma-embedding") {
+        write("gemma.embedding", -1, checkpoint("rmi_inp_scaled"));
+        for (int layer = 0; layer < layers; ++layer) {
+            const std::string suffix = "-" + std::to_string(layer);
+            for (const auto & pair : std::vector<std::pair<std::string, std::string>>{
+                     {"attn_norm", "rmi_attn_norm"}, {"q_norm", "rmi_q_normed"},
+                     {"k_norm", "rmi_k_normed"}, {"q", "rmi_q"}, {"k", "rmi_k"}, {"v", "rmi_v"},
+                     {"attention", "rmi_attention"}, {"attn_post_norm", "rmi_attn_post_norm"},
+                     {"sa_out", "rmi_sa_out"}, {"ffn_norm", "rmi_ffn_norm"},
+                     {"ffn_output", "rmi_ffn_output"}, {"ffn_post_norm", "rmi_ffn_post_norm"},
+                     {"layer_output", "rmi_l_out"}})
+                write("gemma." + pair.first, layer, checkpoint(pair.second + suffix));
+        }
+        write("gemma.result_norm", -1, checkpoint("rmi_result_norm"));
+        write("embedding.pooled", -1, checkpoint("result_embd_pooled"));
+        write("embedding.dense", -1, checkpoint("rmi_dense_out"));
+    } else {
+        write("bert.embedding", -1, checkpoint("rmi_embedding"));
+        write("bert.embedding_norm", -1, checkpoint("rmi_embedding_norm-0"));
+        for (int layer = 0; layer < layers; ++layer) {
+            const std::string suffix = "-" + std::to_string(layer);
+            for (const auto & pair : std::vector<std::pair<std::string, std::string>>{
+                     {"q", "rmi_q"}, {"k", "rmi_k"}, {"v", "rmi_v"},
+                     {"attention", "rmi_attention"}, {"ffn_input", "rmi_ffn_input"}})
+                write("bert." + pair.first, layer, checkpoint(pair.second + suffix));
+            write("bert.layer_output", layer,
+                  checkpoint(layer == layers - 1 ? "result_embd" : "rmi_layer_output" + suffix));
+        }
+        write("embedding.pooled", -1, checkpoint("result_embd_pooled"));
     }
-    write("embedding.pooled", -1, checkpoint("result_embd_pooled"));
     const int width = llama_model_n_embd(model);
     snapshot normalized{{width}, std::vector<float>(width)};
     common_embd_normalize(llama_get_embeddings_seq(ctx, 0), normalized.values.data(), width, 2);

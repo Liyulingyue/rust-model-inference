@@ -79,7 +79,7 @@ fn contract_loads_and_pins_gemma_embedding_metadata() {
 }
 
 #[test]
-fn tokenizer_is_sentencepiece_without_bos() {
+fn tokenizer_is_sentencepiece_with_bos_and_eos() {
     let Some(loader) = loader() else { return };
     use rust_model_inference::core::tokenizer::SPMTokenizer;
     let tok = SPMTokenizer::from_gguf_metadata(|k| loader.metadata(k).cloned())
@@ -87,16 +87,32 @@ fn tokenizer_is_sentencepiece_without_bos() {
     assert_eq!(tok.bos_id(), Some(2), "EmbeddingGemma BOS is 2 (<s>)");
     assert_eq!(tok.eos_id(), Some(1), "EmbeddingGemma EOS is 1 (</s>)");
 
-    // `add_bos_token = false` — an encoded prompt must not start with BOS.
+    // The GGUF carries `tokenizer.ggml.add_bos_token = 1` and
+    // `add_eos_token = 1`, and the sentence-transformers config of
+    // `google/embeddinggemma-300m` agrees (`add_bos_token` / `add_eos_token`
+    // are both true). The embedding pipeline feeds `<bos> … <eos>` to the
+    // encoder, so the special tokens are part of the input.
     let ids = tok.encode(
+        "What is the capital of France?",
+        rust_model_inference::core::tokenizer::EncodeOptions {
+            add_special: true,
+            parse_special: true,
+        },
+    );
+    assert!(!ids.is_empty());
+    assert_eq!(ids.first(), Some(&2), "the prompt must start with BOS");
+    assert_eq!(ids.last(), Some(&1), "the prompt must end with EOS");
+
+    // Without `add_special` the same text is the bare content.
+    let bare = tok.encode(
         "What is the capital of France?",
         rust_model_inference::core::tokenizer::EncodeOptions {
             add_special: false,
             parse_special: true,
         },
     );
-    assert!(!ids.is_empty());
-    assert_ne!(ids[0], 2, "must not prepend BOS when add_bos_token=false");
+    assert_eq!(bare.len() + 2, ids.len());
+    assert_eq!(&ids[1..ids.len() - 1], bare.as_slice());
 }
 
 #[test]

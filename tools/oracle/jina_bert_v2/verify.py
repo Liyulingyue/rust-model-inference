@@ -26,28 +26,41 @@ FIXTURES = [
 # for a `bert` checkpoint without the key is "none", which would leave the
 # pooled checkpoint as the full hidden state instead of one row.
 #
-# `layers` is the layer count of the checkpoint; the manifest carries
-# 5 + 6 * layers entries (token IDs, the input embedding and its
-# normalization, six checkpoints per layer, the pooled row and the final
-# normalized vector).
+# `fixed` and `per_layer` count the manifest entries: the token IDs, the
+# arch-specific checkpoints that do not belong to a layer, and the ones that
+# belong to each layer.
 MODELS = {
     "c4743c5cfcf2b1c6fe0bb548b13d8ecf828cfc9a8d2efd48df926f746e2dcd22": {
         "name": "jina-embeddings-v2-base-en-q8_0",
         "arch": "jina-bert-v2",
         "pooling": "mean",
         "layers": 12,
+        "fixed": 5,
+        "per_layer": 6,
     },
     "d03fa752e9930130ce03358a8e22ecd4f3f1dba4ec37149218ef1e310ce72460": {
         "name": "bert-base-uncased-q8_0",
         "arch": "bert",
         "pooling": "mean",
         "layers": 12,
+        "fixed": 5,
+        "per_layer": 6,
     },
     "f046db1dc724cf4f6f0a0c5917e922823b73eb1d27b8f9a9c2797f7866974804": {
         "name": "bge-small-en-v1.5-q8_0",
         "arch": "bert",
         "pooling": "cls",
         "layers": 12,
+        "fixed": 5,
+        "per_layer": 6,
+    },
+    "b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63": {
+        "name": "embeddinggemma-300m-q8_0",
+        "arch": "gemma-embedding",
+        "pooling": "mean",
+        "layers": 24,
+        "fixed": 6,
+        "per_layer": 13,
     },
 }
 
@@ -110,7 +123,7 @@ def main():
         spec = MODELS[digest]
         out = args.output / spec["name"]
         out.mkdir()
-        expected_checkpoints = 5 + 6 * spec["layers"]
+        expected_checkpoints = spec["fixed"] + spec["per_layer"] * spec["layers"]
         fixtures = []
         for index, prompt in enumerate(FIXTURES):
             reference = run([oracle, "-m", model, "-p", prompt, "-t", "1", "-tb", "1",
