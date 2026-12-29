@@ -16,6 +16,11 @@ Status: PASS (2026-12-23, Apple M4 macOS, CPU + Vulkan/MoltenVK, optimized build
 - Image: `/tmp/ws_test.png` (768×512 synthetic), resized by mtmd
   `calc_size_preserved_ratio` to 48-aligned 768×528 → 176 soft tokens.
 
+Reproduce with `tools/oracle/worldseek/README.md`: build the text server at
+`4fbc76dec` and the image server at `a1798caa4`, then run
+`compare_embedding.py --image ...`. The script now checks both image-only and
+image+text (using `--image-prompt`, defaulting to the first text prompt).
+
 ## Measured
 
 | Case | oracle vs rust cosine | max-abs | note |
@@ -33,12 +38,21 @@ normalized vectors — not bitwise equality. Tokenization (incl. the
 `[BOS] task:… : query: …[EOS]` layout and the `255999/258880/258882`
 image placeholder literals) is exact and covered by `tests/worldseek.rs`.
 
-The aarch64 Q3_K dotprod fast path applies the signed scale per 16-element
-span and rounds once per block, like llama.cpp's ARM kernel. That differs
-from the scalar-order AVX2 kernel and Vulkan shader by at most one ULP in
-the float epilogue, so Q3_K is validated by the lossy cosine/max-abs
-contract rather than a bitwise claim. Q2_K/Q4_K/Q5_K/Q6_K GPU↔CPU parity
-remains bitwise on the synthetic parity test.
+The default aarch64 Q3_K NEON kernel keeps the scalar order bit for bit.
+Setting `RMI_Q3K_NEON_DOTPROD=1` selects the llama.cpp-style dotprod path,
+which applies the signed scale per 16-element span and rounds once per block;
+that differs from the scalar-order AVX2 kernel and Vulkan shader by at most
+one ULP in the float epilogue, so an opt-in dotprod run is validated by the
+lossy cosine/max-abs contract rather than a bitwise claim. Q2_K/Q4_K/Q5_K/Q6_K
+GPU↔CPU parity remains bitwise on the synthetic parity test.
+
+The existing Google `gemma4-embedding` single-GGUF vision path shares
+`cpu_attention` with this model. The pre-optimization strided layout and the
+new head-major layout are compared bit for bit by
+`head_major_attention_matches_pre_optimization_bits` (35 patches, 12 heads,
+head_dim 64, 1/2/8 threads): 0 differing bits on the test host. No Google
+checkpoint was available locally, so this synthetic bitwise comparison is the
+regression evidence for that shared path.
 
 Vulkan (MoltenVK on the same M4) against the master oracle:
 text 0.999501 / max-abs 0.005442, image 0.999730 / 0.002990,
@@ -51,3 +65,9 @@ See `performance.json` for the steady-state `/v1/embeddings` table (our CPU /
 Vulkan / auto, native llama.cpp CPU / Metal). Headline on Apple M4:
 CPU 33 ms text, 2.65 s image (768x512), 2.73 s image+text — about 4.5x faster
 for images and 15x faster for text than the pre-optimization build.
+
+The table was measured while the aarch64 Q3_K dotprod fast path was the
+default. On the current tree the default is the bit-exact NEON kernel; set
+`RMI_Q3K_NEON_DOTPROD=1` to reproduce those numbers (the opt-in dotprod path
+uses llama.cpp's ARM grouping and is validated by the lossy cosine/max-abs
+contract). No clean benchmark of the default bit-exact path was recorded yet.

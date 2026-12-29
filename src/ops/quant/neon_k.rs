@@ -1279,9 +1279,11 @@ pub(crate) unsafe fn vec_dot_q3k_q8k_neon(q3k_data: &[u8], q8k: &[BlockQ8K]) -> 
 /// Each 16-element group is reduced with `vdotq_s32` and its signed scale is
 /// applied as an integer before the block's single float scale. This is the
 /// grouping used by llama.cpp's ARM kernel and is materially faster than the
-/// bit-exact form above on Apple Silicon. The integer sum is exact; only the
-/// final float grouping differs from the scalar kernel, which is within the
-/// lossy-quantization contract.
+/// bit-exact form above on Apple Silicon. It is opt-in through
+/// `RMI_Q3K_NEON_DOTPROD=1`; the default stays on the bit-exact form so
+/// existing Q3_K models do not silently change output. The integer sum is
+/// exact; only the final float grouping differs from the scalar kernel, which
+/// is within the lossy-quantization contract.
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn q3k_lane_low0<const HIGH_SHIFT: i32>(
@@ -1866,9 +1868,9 @@ mod tests {
 
     use super::*;
     use crate::ops::quant::{
-        vec_dot_q3k_q8k_scalar, vec_dot_q4k_q8k_scalar, vec_dot_q5k_q8k_scalar, vec_dot_q6k_q8k,
-        vec_dot_q6k_q8k_scalar, BlockQ8K, BLOCK_Q3K_SIZE, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE,
-        BLOCK_Q6K_SIZE,
+        vec_dot_q3k_q8k, vec_dot_q3k_q8k_scalar, vec_dot_q4k_q8k_scalar, vec_dot_q5k_q8k_scalar,
+        vec_dot_q6k_q8k, vec_dot_q6k_q8k_scalar, BlockQ8K, BLOCK_Q3K_SIZE, BLOCK_Q4K_SIZE,
+        BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE,
     };
 
     #[test]
@@ -1912,6 +1914,37 @@ mod tests {
         let expected = vec_dot_q3k_q8k_scalar(partial, &activations);
         let actual = unsafe { vec_dot_q3k_q8k_neon(partial, &activations) };
         assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn q3k_dispatch_defaults_to_bitwise_neon() {
+        if !crate::ops::has_neon() || crate::ops::quant::q3k_neon_dotprod_enabled() {
+            return;
+        }
+        let mut block = vec![0u8; BLOCK_Q3K_SIZE];
+        for (index, value) in block[..108].iter_mut().enumerate() {
+            *value = (index * 131 + 53) as u8;
+        }
+        block[108..110].copy_from_slice(&crate::ops::f32_to_f16(0.125).to_le_bytes());
+        let qs = std::array::from_fn(|index| (index * 193 + 29) as u8 as i8);
+        let bsums = std::array::from_fn(|group| {
+            qs[group * 16..group * 16 + 16]
+                .iter()
+                .map(|&v| v as i16)
+                .sum()
+        });
+        let input = [BlockQ8K {
+            d: 0.03125,
+            qs,
+            bsums,
+        }];
+        let expected = vec_dot_q3k_q8k_scalar(&block, &input);
+        let actual = vec_dot_q3k_q8k(&block, &input);
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "default Q3_K dispatch must keep the bit-exact NEON order"
+        );
     }
 
     #[test]

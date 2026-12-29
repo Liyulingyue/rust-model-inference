@@ -45,6 +45,11 @@ def main():
     ap.add_argument("--model", required=True, help="text GGUF")
     ap.add_argument("--mmproj", required=True, help="vision mmproj GGUF")
     ap.add_argument("--image", help="image to embed")
+    ap.add_argument(
+        "--image-prompt",
+        default=PROMPTS[0],
+        help="text prompt paired with --image (default: the first text prompt)",
+    )
     ap.add_argument("--cli", default="target/release-fast/rust-model-inference")
     ap.add_argument("--port", type=int, default=18080)
     ap.add_argument("--threads", type=int, default=8)
@@ -84,20 +89,36 @@ def main():
     if args.image:
         print("== image ==")
         data = base64.b64encode(open(args.image, "rb").read()).decode()
-        o = oracle([{"content": [{"type": "image_url",
-                                   "image_url": {"url": "data:image/png;base64," + data}}]}])
-        r = rust_text_img(args)
+        image_block = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + data},
+        }
+        o = oracle([{"content": [image_block]}])
+        r = rust_text_img(args, "")
         print(f"cos={cos(o, r):.6f} l2={l2(o, r):.6f} maxabs={max(abs(x - y) for x, y in zip(o, r)):.6f}")
+        ok &= cos(o, r) > 0.999
+
+        print("== image + text ==")
+        prompt = args.image_prompt
+        o = oracle([
+            {"content": [image_block, {"type": "text", "text": prompt}]}
+        ])
+        r = rust_text_img(args, prompt)
+        print(
+            f"cos={cos(o, r):.6f} l2={l2(o, r):.6f} "
+            f"maxabs={max(abs(x - y) for x, y in zip(o, r)):.6f}  "
+            f"{prompt[:48]!r}"
+        )
         ok &= cos(o, r) > 0.999
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
 
-def rust_text_img(args):
+def rust_text_img(args, prompt):
     r = subprocess.run(
         [args.cli, "--model", args.model, "--mmproj", args.mmproj,
          "--embedding", "--embedding-output", "raw",
-         "--image", args.image, "--prompt", "",
+         "--image", args.image, "--prompt", prompt,
          "--threads", str(args.threads)],
         capture_output=True, text=True,
     )

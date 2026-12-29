@@ -247,6 +247,13 @@ fn image_size(
 const CLIP_MIN_SOFT_TOKENS: usize = 70;
 const CLIP_MAX_SOFT_TOKENS: usize = 280;
 
+/// Validate a llama.cpp `clip` mmproj before a server accepts image requests.
+/// This checks the component identity and the metadata the gemma4v tower
+/// needs; tensor loading remains request-scoped.
+pub fn validate_clip_mmproj(source: &dyn TensorSource) -> Result<(), String> {
+    EmbeddingGemmaVisionConfig::from_clip_metadata(source, CLIP_MAX_SOFT_TOKENS).map(|_| ())
+}
+
 /// Aspect-ratio preserving resize grid for a llama.cpp `clip` mmproj
 /// (`gemma4v` projector). This mirrors mtmd's `calc_size_preserved_ratio`:
 /// round each side to the `patch * merge` alignment first, then scale down

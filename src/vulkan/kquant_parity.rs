@@ -41,12 +41,14 @@
 //! the float epilogue is the scalar's -- eight unfused
 //! `total += d * float(aux)` terms, plus the minimum correction for Q2_K.
 //! Q2_K has no NEON variant, so every host runs either the scalar itself or
-//! an AVX2 kernel that reproduces it bit for bit. Q3_K has an aarch64
-//! dotprod fast path (`vec_dot_q3k_q8k_neon_dotprod`) that follows
-//! llama.cpp's 16-element span grouping and differs from this scalar order
-//! by at most one ULP in the float epilogue; the shader stays on the scalar
-//! order, so the parity test compares it against `vec_dot_q3k_q8k_scalar`
-//! rather than the aarch64 dispatcher. Q6_K transcribes the i32-first reference
+//! an AVX2 kernel that reproduces it bit for bit. Q3_K's default aarch64 NEON
+//! kernel also reproduces the scalar order bit for bit; setting
+//! `RMI_Q3K_NEON_DOTPROD=1` opts into a dotprod path
+//! (`vec_dot_q3k_q8k_neon_dotprod`) that follows llama.cpp's 16-element span
+//! grouping and differs from this scalar order by at most one ULP in the
+//! float epilogue. The shader stays on the scalar order, so the parity test
+//! compares it against `vec_dot_q3k_q8k_scalar` rather than the aarch64
+//! dispatcher. Q6_K transcribes the i32-first reference
 //! (`vec_dot_q6k_q8k_i32_first`, the dotprod NEON kernel's order): four F32
 //! lanes per row, one fused multiply-add each per super-block, reduced with
 //! the `vaddvq_f32` pairwise tree.

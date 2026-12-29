@@ -45,10 +45,11 @@
 //! Q5_K and Q6_K the canonical order is the production aarch64 kernel's,
 //! because that is the order the GPU shaders reproduce for `gpu == cpu` to
 //! hold bit for bit. Q2_K has no NEON kernel, so its scalar kernel is the
-//! reference. Q3_K is the deliberate exception: the scalar, AVX2 and Vulkan
-//! implementations share the scalar order, while the aarch64 dotprod fast
-//! path follows llama.cpp's ARM grouping and differs by at most one ULP in
-//! the float epilogue (inside the lossy contract, not a bitwise match).
+//! reference. Q3_K's scalar, AVX2, Vulkan and default aarch64 NEON kernels
+//! share the scalar order. An opt-in aarch64 dotprod fast path
+//! (`RMI_Q3K_NEON_DOTPROD=1`) follows llama.cpp's ARM grouping and differs by
+//! at most one ULP in the float epilogue (inside the lossy contract, not a
+//! bitwise match).
 //!
 //! * **Q2_K** has no NEON kernel: aarch64 runs the scalar kernel, so that
 //!   kernel's float order is the canonical order. Its integer part is not a
@@ -56,14 +57,15 @@
 //!   sums that the scalar kernel rounds one by one -- so there is nothing to
 //!   factor into this module: the scalar kernel *is* the reference, and the
 //!   AVX2 kernel and the Vulkan shader transcribe it.
-//! * **Q3_K** keeps the scalar order in the scalar, AVX2 and Vulkan
-//!   implementations. Its aarch64 dotprod fast path
-//!   (`neon_k::vec_dot_q3k_q8k_neon_dotprod`) follows llama.cpp's ARM
-//!   grouping: it applies the signed scale per 16-element span, sums the
-//!   scaled products exactly in integers, and rounds once per block. That
-//!   differs from the scalar order by at most one ULP in the float epilogue
-//!   (pinned by `q3k_neon_dotprod_matches_scalar_within_rounding`), which is
-//!   inside the lossy K-quant contract rather than a bitwise match.
+//! * **Q3_K** keeps the scalar order in the scalar, AVX2, Vulkan and default
+//!   aarch64 NEON implementations. Setting `RMI_Q3K_NEON_DOTPROD=1` selects
+//!   the opt-in dotprod fast path (`neon_k::vec_dot_q3k_q8k_neon_dotprod`),
+//!   which follows llama.cpp's ARM grouping: it applies the signed scale per
+//!   16-element span, sums the scaled products exactly in integers, and
+//!   rounds once per block. That differs from the scalar order by at most one
+//!   ULP in the float epilogue (pinned by
+//!   `q3k_neon_dotprod_matches_scalar_within_rounding`), which is inside the
+//!   lossy K-quant contract rather than a bitwise match.
 //! * **Q6_K** is like Q4_K and Q5_K: its production aarch64 kernel
 //!   (`neon_k::vec_dot_q6k_q8k_neon`) sums each group's products in
 //!   integers and rounds once per super-block with one fused multiply-add

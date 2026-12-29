@@ -54,6 +54,28 @@ pub struct EmbeddingGemmaVisionConfig {
     pub image_std: [f32; 3],
 }
 
+fn validate_clip_identity<S: TensorSource + ?Sized>(source: &S) -> Result<(), String> {
+    let arch = source
+        .metadata("general.architecture")
+        .and_then(|value| value.to_string_val())
+        .ok_or("mmproj is missing general.architecture")?;
+    if arch != "clip" {
+        return Err(format!(
+            "mmproj architecture {arch:?} is not supported; expected \"clip\""
+        ));
+    }
+    let projector = source
+        .metadata("clip.vision.projector_type")
+        .and_then(|value| value.to_string_val())
+        .ok_or("mmproj is missing clip.vision.projector_type")?;
+    if projector != "gemma4v" {
+        return Err(format!(
+            "mmproj projector {projector:?} is not supported; expected \"gemma4v\""
+        ));
+    }
+    Ok(())
+}
+
 impl EmbeddingGemmaVisionConfig {
     pub fn from_metadata<S: TensorSource + ?Sized>(source: &S) -> Result<Self, String> {
         let get = |key: &str| -> Result<usize, String> {
@@ -102,6 +124,7 @@ impl EmbeddingGemmaVisionConfig {
         source: &S,
         max_soft_tokens: usize,
     ) -> Result<Self, String> {
+        validate_clip_identity(source)?;
         let get = |key: &str| -> Result<usize, String> {
             source
                 .metadata(key)
@@ -255,6 +278,56 @@ mod tests {
         }
     }
 
+    struct ClipIdentitySource {
+        arch: Option<MetaValue>,
+        projector: Option<MetaValue>,
+    }
+
+    impl TensorSource for ClipIdentitySource {
+        fn metadata(&self, key: &str) -> Option<&MetaValue> {
+            match key {
+                "general.architecture" => self.arch.as_ref(),
+                "clip.vision.projector_type" => self.projector.as_ref(),
+                _ => None,
+            }
+        }
+
+        fn tensor_info(&self, _: &str) -> Option<&TensorInfo> {
+            None
+        }
+
+        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn clip_identity_rejects_wrong_architecture_and_projector() {
+        let wrong_arch = ClipIdentitySource {
+            arch: Some(MetaValue::String("gemma4-embedding".into())),
+            projector: Some(MetaValue::String("gemma4v".into())),
+        };
+        let error = EmbeddingGemmaVisionConfig::from_clip_metadata(&wrong_arch, 280)
+            .expect_err("a single-GGUF model must not load as a clip mmproj");
+        assert!(error.contains("architecture") && error.contains("clip"));
+
+        let wrong_projector = ClipIdentitySource {
+            arch: Some(MetaValue::String("clip".into())),
+            projector: Some(MetaValue::String("qwen3vl_merger".into())),
+        };
+        let error = EmbeddingGemmaVisionConfig::from_clip_metadata(&wrong_projector, 280)
+            .expect_err("another clip projector must be rejected");
+        assert!(error.contains("projector") && error.contains("gemma4v"));
+
+        let missing_projector = ClipIdentitySource {
+            arch: Some(MetaValue::String("clip".into())),
+            projector: None,
+        };
+        let error = EmbeddingGemmaVisionConfig::from_clip_metadata(&missing_projector, 280)
+            .expect_err("a clip mmproj without a projector identity must be rejected");
+        assert!(error.contains("clip.vision.projector_type"));
+    }
+
     #[test]
     fn mmproj_loader_keeps_quantized_weights_borrowed() {
         use crate::ops::kernel::Kernel;
@@ -396,6 +469,102 @@ mod tests {
         }
     }
 
+    fn attention_model(
+        embd: usize,
+        n_head: usize,
+        head_dim: usize,
+        pool: Arc<ComputePool>,
+    ) -> EmbeddingGemmaVisionModel<'static> {
+        let dummy = || Linear {
+            weight: Weight::from_quantized(QuantizedTensor::F32 {
+                data: vec![0.0],
+                n_in: 1,
+                n_out: 1,
+            }),
+        };
+        EmbeddingGemmaVisionModel {
+            config: EmbeddingGemmaVisionConfig {
+                depth: 1,
+                embd,
+                intermediate_size: embd,
+                head_count: n_head,
+                head_dim,
+                patch_size: 16,
+                spatial_merge_size: 3,
+                projection_dim: embd,
+                position_embedding_size: 8,
+                default_output_length: 1,
+                rope_theta: 100.0,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+            },
+            source: empty_source(),
+            pool,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
+            patch_input_proj: dummy(),
+            position_embedding_table: Vec::new(),
+            layers: vec![VisionLayer {
+                input_layernorm: vec![1.0; embd],
+                attn_q_w: dummy(),
+                attn_k_w: dummy(),
+                attn_v_w: dummy(),
+                attn_out: dummy(),
+                attn_q_norm: vec![1.0; head_dim],
+                attn_k_norm: vec![1.0; head_dim],
+                post_attention_layernorm: vec![1.0; embd],
+                pre_ffn_norm: vec![1.0; embd],
+                ffn_gate: dummy(),
+                ffn_up: dummy(),
+                ffn_down: dummy(),
+                post_ffn_norm: vec![1.0; embd],
+            }],
+            vision_embed: dummy(),
+        }
+    }
+
+    /// The pre-head-major blocked attention, kept as the A/B reference for the
+    /// Google single-GGUF vision path that shares `cpu_attention`.
+    fn strided_blocked_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        n_patches: usize,
+        embd: usize,
+        n_head: usize,
+        head_dim: usize,
+        output: &mut [f32],
+    ) {
+        let query_blocks = n_patches.div_ceil(super::ATTENTION_QUERY_BLOCK);
+        let tasks = query_blocks * n_head;
+        let mut rows = vec![0.0f32; super::ATTENTION_QUERY_BLOCK * n_patches];
+        for task in 0..tasks {
+            let head = task / query_blocks;
+            let block = task % query_blocks;
+            let query_base = block * super::ATTENTION_QUERY_BLOCK;
+            let query_count = (n_patches - query_base).min(super::ATTENTION_QUERY_BLOCK);
+            let head_off = head * head_dim;
+            for patch in 0..n_patches {
+                let key = &k[patch * embd + head_off..][..head_dim];
+                for local in 0..query_count {
+                    let query = query_base + local;
+                    let query_row = &q[query * embd + head_off..][..head_dim];
+                    rows[local * n_patches + patch] = crate::ops::dot_f32(query_row, key, head_dim);
+                }
+            }
+            for local in 0..query_count {
+                let query = query_base + local;
+                let row = &mut rows[local * n_patches..(local + 1) * n_patches];
+                crate::ops::softmax::softmax_inplace(row);
+                let out = &mut output[query * embd + head_off..][..head_dim];
+                out.fill(0.0);
+                crate::ops::attention_value_reduce(
+                    v, row, out, 0, embd, head_off, n_patches, head_dim,
+                );
+            }
+        }
+    }
+
     fn f32_bytes(rows: [f32; 4]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for value in rows {
@@ -529,6 +698,44 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn head_major_attention_matches_pre_optimization_bits() {
+        let n_patches = 35usize;
+        let embd = 768usize;
+        let n_head = 12usize;
+        let head_dim = 64usize;
+        let mut state = 0x5EED_1234u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let values: Vec<f32> = (0..n_patches * embd)
+            .map(|_| (next() as f32 / u64::MAX as f32) * 2.0 - 1.0)
+            .collect();
+        let q = values.clone();
+        let k = values.iter().map(|value| value * 0.5).collect::<Vec<_>>();
+        let v = values.iter().map(|value| value - 0.25).collect::<Vec<_>>();
+
+        let mut expected = vec![0.0f32; n_patches * embd];
+        strided_blocked_attention(&q, &k, &v, n_patches, embd, n_head, head_dim, &mut expected);
+
+        for threads in [1usize, 2, 8] {
+            let model =
+                attention_model(embd, n_head, head_dim, Arc::new(ComputePool::new(threads)));
+            let mut actual = vec![0.0f32; n_patches * embd];
+            model.cpu_attention(&q, &k, &v, n_patches, &mut actual);
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "threads={threads}, element={index}"
+                );
             }
         }
     }

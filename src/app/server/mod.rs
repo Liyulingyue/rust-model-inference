@@ -2084,10 +2084,14 @@ fn build_backend(
             let mmproj_source: Option<Arc<dyn TensorSource>> = if flavor == TextGgufFlavor::LlamaCpp
             {
                 match &options.mmproj {
-                    Some(path) => Some(Arc::from(
-                        crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
-                            .map_err(|error| format!("Failed to load mmproj: {error}"))?,
-                    )),
+                    Some(path) => {
+                        let mmproj =
+                            crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
+                                .map_err(|error| format!("Failed to load mmproj: {error}"))?;
+                        embeddinggemma2::validate_clip_mmproj(mmproj.as_ref())
+                            .map_err(|error| format!("Failed to load mmproj: {error}"))?;
+                        Some(Arc::from(mmproj))
+                    }
                     None => None,
                 }
             } else {

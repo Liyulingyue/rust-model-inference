@@ -223,7 +223,9 @@ impl<'a> Kernel for Q3_KKernel<'a> {
         }
         #[cfg(target_arch = "aarch64")]
         if crate::ops::has_neon() {
-            if std::arch::is_aarch64_feature_detected!("dotprod") {
+            if crate::ops::quant::q3k_neon_dotprod_enabled()
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+            {
                 super::dot_batched_rows(
                     self.weight,
                     &q8k,

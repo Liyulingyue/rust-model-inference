@@ -22,12 +22,16 @@ bitwise; tokenization and the L2-normalized output contract are exact.
 ## Build / run the oracle
 
 ```sh
-tools/oracle/worldseek/build_oracle.sh                 # llama-server + llama-embedding at pinned commit
-./build-oracle/bin/llama-server \
+tools/oracle/worldseek/build_oracle.sh                 # text oracle: llama-server at 4fbc76dec
+target/oracle/worldseek/build-4fbc76dec/bin/llama-server \
   -m /Volumes/ROG银-2T/llm_models/WorldSeek-Embedding-Mini/WorldSeek-Embedding-Mini-GGUF/WorldSeek-Embedding-Mini-mixed34.gguf \
   --mmproj /Volumes/ROG银-2T/llm_models/WorldSeek-Embedding-Mini/WorldSeek-Embedding-Mini-GGUF/mmproj-WorldSeek-Embedding-Mini-mixed34.gguf \
   --embedding --pooling mean --image-max-tokens 280 -ngl 0 -c 2048 -np 1 \
   --flash-attn off --host 127.0.0.1 --port 18080
+
+# image / image+text oracle: the validation numbers use master a1798caa4
+tools/oracle/worldseek/build_oracle.sh a1798caa4 target/oracle/worldseek/build-image
+target/oracle/worldseek/build-image/bin/llama-server ...
 ```
 
 ## Compare
@@ -39,9 +43,10 @@ python3 tools/oracle/worldseek/compare_embedding.py \
   --cli target/release-fast/rust-model-inference
 ```
 
-Text prompts cover `task:`/`title:` prefix conventions and non-ASCII text; the
-image is embedded image-only. The CLI side must run the same L2-normalized
-path (`gemma-embedding2` arch).
+Text prompts cover `task:`/`title:` prefix conventions and non-ASCII text; with
+`--image`, the script checks both image-only and image+text (using
+`--image-prompt`, defaulting to the first text prompt). The CLI side must run
+the same L2-normalized path (`gemma-embedding2` arch).
 
 ## Coverage notes
 

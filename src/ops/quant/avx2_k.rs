@@ -198,9 +198,10 @@ unsafe fn hsum_i32(v: std::arch::x86_64::__m256i) -> i32 {
 ///
 /// Transcribes `vec_dot_q3k_q8k_scalar`'s order bit for bit: like Q2_K, the
 /// scalar kernel is the order the Vulkan shader implements, so this kernel
-/// matches it on x86. (On aarch64 the production dotprod kernel follows
-/// llama.cpp's per-span integer grouping instead, differing by at most one
-/// ULP in the float epilogue; see `vec_dot_q3k_q8k_neon_dotprod`.)
+/// matches it on x86. (On aarch64 the default NEON kernel also matches it bit
+/// for bit; the opt-in dotprod path selected by `RMI_Q3K_NEON_DOTPROD=1`
+/// follows llama.cpp's per-span integer grouping instead, differing by at
+/// most one ULP in the float epilogue; see `vec_dot_q3k_q8k_neon_dotprod`.)
 ///
 /// The scalar kernel's integer part is `aux32[l] = Σ_{e ≡ l (mod 8)}
 /// scale(e/16)·q3(e)·act(e)`: the element at position `l` of a sixteen-element
