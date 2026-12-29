@@ -75,4 +75,4 @@ impl TemplateText for MiniCpm5Template {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

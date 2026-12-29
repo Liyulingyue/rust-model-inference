@@ -21,7 +21,7 @@ use crate::models::qwen3::asr::mel_encoder::{AudioLinear, AudioTransformerLayer}
 use crate::ops::audio::transformer::LayerNormWeights;
 use crate::vulkan::dense::UploadedBuffers;
 use crate::vulkan::ops::{
-    ArenaLayout, ArenaRegion, GpuMatmulSpec, OperatorBindings, Qwen3Ops, TokenCommands,
+    ArenaLayout, ArenaRegion, GpuMatmulSpec, KvPlacement, OperatorBindings, Qwen3Ops, TokenCommands,
 };
 use crate::vulkan::{VulkanContext, VulkanError};
 
@@ -255,7 +255,7 @@ impl AudioDevice {
             return Err(VulkanError::UnsupportedShape(
                 "the audio tower's weights have no device contract: the \
                  Q8_0 activations need the exact attention, and it needs \
-                 shaderFloat64 (TODO-146)"
+                 shaderFloat64"
                     .into(),
             ));
         }
@@ -273,7 +273,8 @@ impl AudioDevice {
             max_tokens,
             0,
             true,
-            true,
+            KvPlacement::External { keep_delta: false },
+            false,
         )?;
         let mut cursor = layout.total_size();
         // The projector's intermediate is as wide as the **first** projection
@@ -726,7 +727,7 @@ fn word(region: ArenaRegion) -> u32 {
 /// order.  They also pass without the exact path, since the fast shaders
 /// agree with the host to about 1e-6, which is inside the gate.
 ///
-/// The Q8_0 format does too, and **bit for bit** (TODO-146).  It was the
+/// The Q8_0 format does too, and **bit for bit** (COMPLETED_NOTES §1.15).  It was the
 /// hard one: the activation's int8 bytes carry 8 bits, so a value that
 /// moves by one ULP can cross a rounding boundary and change its byte, and
 /// one flipped byte changes its row by about 2e-4.  It took the host's

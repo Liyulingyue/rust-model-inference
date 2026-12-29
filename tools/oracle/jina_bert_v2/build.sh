@@ -25,18 +25,91 @@ for old, new in [("inp_embd", "rmi_embedding"), ("inp_norm", "rmi_embedding_norm
     source = source.replace('"' + old + '"', '"' + new + '"')
 path.write_text(source)
 PY
+# The `gemma-embedding` arch needs its own checkpoint names: the BERT family
+# set does not exist in that graph (no embedding LayerNorm, four norms per
+# layer, QK norms, a post-attention norm, no FFN bias).
+python3 - "$clone_dir/src/models/gemma-embedding.cpp" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+source = path.read_text()
+# The post-FFN norm's callback carries no layer index upstream, so all 24
+# layers would land under one name. Give it the layer like its siblings.
+old = 'cb(cur, "ffn_post_norm", -1);'
+assert source.count(old) == 1
+source = source.replace(old, 'cb(cur, "ffn_post_norm", il);')
+# The attention output has no callback upstream. Add one so the checkpoint set
+# covers the projection the way the BERT family set does.
+marker = "                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);\n"
+assert source.count(marker) == 1
+source = source.replace(marker, marker + '            cb(cur, "rmi_attention", il);\n')
+for old, new in [("inp_scaled", "rmi_inp_scaled"), ("attn_norm", "rmi_attn_norm"),
+                 ("Qcur_normed", "rmi_q_normed"), ("Kcur_normed", "rmi_k_normed"),
+                 ("Qcur", "rmi_q"), ("Kcur", "rmi_k"), ("Vcur", "rmi_v"),
+                 ("attn_post_norm", "rmi_attn_post_norm"), ("sa_out", "rmi_sa_out"),
+                 ("ffn_norm", "rmi_ffn_norm"), ("ffn_out", "rmi_ffn_output"),
+                 ("ffn_post_norm", "rmi_ffn_post_norm"), ("l_out", "rmi_l_out"),
+                 ("result_norm", "rmi_result_norm")]:
+    source = source.replace('"' + old + '"', '"' + new + '"')
+path.write_text(source)
+PY
+# `build_pooling` and `build_dense_out` both call back under the name
+# `result_embd_pooled`, and a checkpoint with two tensors under one name is
+# unreadable. The dense head is the second of the two, so it gets its own
+# name; the BERT family checkpoints do not use the dense head at all, so
+# their manifest is unchanged.
+python3 - "$clone_dir/src/llama-graph.cpp" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+source = path.read_text()
+old = """    if (dense_3) {
+        cur = ggml_mul_mat(ctx0, dense_3, cur);
+    }
+    cb(cur, "result_embd_pooled", -1);"""
+new = """    if (dense_3) {
+        cur = ggml_mul_mat(ctx0, dense_3, cur);
+    }
+    cb(cur, "rmi_dense_out", -1);"""
+assert source.count(old) == 1
+source = source.replace(old, new)
+path.write_text(source)
+PY
+# SSE2 is x86-64 baseline and the command line cannot switch it off:
+# ggml's own headers include <immintrin.h>, and that header defines
+# `__SSE2__` itself, so the `#elif defined(__SSE2__)` branches in
+# vec.h / vec.cpp still compile in even with `-U__SSE2__` on the command
+# line (the preprocessed TU proves it). Under SSE2,
+# `ggml_vec_cvar_f32` reduces the LayerNorm variance in f32 with a
+# vector order and `ggml_vec_soft_max_f32` reduces the softmax
+# denominator the same way, while their scalar fallbacks reduce in f64
+# sequentially -- so an SSE2 oracle and a scalar oracle disagree by
+# about one ULP on every normalized activation, and the bit-exact
+# comparison against the Rust side (which reduces in f64) cannot pass.
+# The switch therefore has to happen in the source. This is the same
+# layer `tools/oracle/shared/build_llama_oracle.sh` turns off with
+# `RMI_ORACLE_SCALAR=1`.
+python3 - "$clone_dir" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for rel in ("ggml/src/ggml-cpu/vec.h", "ggml/src/ggml-cpu/vec.cpp"):
+    path = root / rel
+    text = path.read_text()
+    marked = "(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))"
+    if marked in text:
+        continue
+    if "defined(__SSE2__)" not in text:
+        raise SystemExit(f"{rel}: no __SSE2__ guard to switch off")
+    path.write_text(text.replace("defined(__SSE2__)", marked))
+PY
 # The scalar build has to defeat the compiler's auto-vectorizer as well, and
 # that flag is compiler-specific: clang and gcc spell it differently. The
 # spelling follows the one in `tools/oracle/qwen_image_2_1/build_oracle.sh`.
-# `-U__SSE2__` matters on x86-64: SSE2 is baseline there, so ggml's
-# helpers keep their SIMD paths -- `ggml_vec_cvar_f32` reduces the
-# variance in f32 with a vector order, while the scalar fallback
-# accumulates in f64 sequentially. The Rust side accumulates in f64, so
-# without this the oracle differs by 1 ULP at the first LayerNorm
-# checkpoint on x86, while on ARM (`-U__ARM_NEON`) it falls back to the
-# scalar path and matches. Same reason as the `-U__SSE2__` in
-# `tools/oracle/qwen_image_2_1/build_oracle.sh`.
-flags='-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off'
+# `-U__ARM_NEON` is what takes NEON off on ARM: the scalar fallback of
+# `ggml_vec_cvar_f32` reduces in f64 sequentially, which is what the Rust
+# side does, so a conclusion recorded on ARM still stands.
+flags='-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -DGGML_RMI_NO_SSE2 -ffp-contract=off'
 if "${CC:-cc}" --version | grep -qi clang; then
     flags="$flags -fno-vectorize -fno-slp-vectorize"
 else

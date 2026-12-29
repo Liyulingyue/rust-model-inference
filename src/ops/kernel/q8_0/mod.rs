@@ -7,6 +7,7 @@
 
 use super::Kernel;
 pub mod avx2;
+pub mod avx512vnni;
 pub mod avxvnni;
 pub mod dispatch;
 pub mod ggml;

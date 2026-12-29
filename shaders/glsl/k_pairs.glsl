@@ -229,10 +229,21 @@ void main() {
 #endif
             }
 #if K_BITS == 4
-            total = fma(-factors.y * scale, FLOATS(minimum), total);
-            total = fma(factors.x * scale, FLOATS(main_sum), total);
+            // The per-slot kernel's order, to the last rounding: the factor is
+            // rounded, the product with the integer sum is rounded, and only
+            // then is it added to the total.  A fused multiply-add would fold
+            // the last two steps into one rounding, and the device's numbers
+            // would stop being the CPU's (TODO-114).
+            precise FLOATS minimum_factor = -factors.y * scale;
+            precise FLOATS minimum_term = minimum_factor * FLOATS(minimum);
+            total = total + minimum_term;
+            precise FLOATS factor = factors.x * scale;
+            precise FLOATS main_term = factor * FLOATS(main_sum);
+            total = total + main_term;
 #else
-            correction = fma(-factors.y * scale, vec2(minimum), correction);
+        precise vec2 minimum_factor = -factors.y * scale;
+        precise vec2 minimum_term = minimum_factor * vec2(minimum);
+        correction = correction + minimum_term;
 #endif
         }
 #endif

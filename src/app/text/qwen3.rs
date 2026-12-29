@@ -3,7 +3,7 @@
 //! These are model-specific CLI wrappers that build the chat prompt
 //! (Qwen3 ChatML or Hunyuan format) and delegate to `Qwen3Session`.
 
-use crate::app::cli::{per_second, resolve_thread_count, KvFormat};
+use crate::app::cli::{per_second, resolve_thread_count, CliOptions, KvFormat};
 use crate::core::loader::model_config_from_source;
 use crate::core::scratchpad::KvLifecycle;
 use crate::core::tensor::TensorSource;
@@ -28,6 +28,24 @@ pub fn run_chat_runtime(
     jinja: &crate::prompt::jinja::Options,
     thinking: Option<bool>,
 ) -> Result<(), String> {
+    let cli = CliOptions {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        repetition_penalty: Some(repetition_penalty),
+        thinking,
+        ..CliOptions::default()
+    };
+    run_chat_runtime_with_options(options, prompt, image, &cli, jinja)
+}
+
+/// Pass the complete CLI sampling request to the loaded chat runtime.
+pub fn run_chat_runtime_with_options(
+    options: super::RuntimeOptions,
+    prompt: &str,
+    image: Option<&std::path::Path>,
+    cli: &CliOptions,
+    jinja: &crate::prompt::jinja::Options,
+) -> Result<(), String> {
     let mut jinja = jinja.clone();
     jinja.jinja = true;
     let template = jinja
@@ -47,7 +65,7 @@ pub fn run_chat_runtime(
             },
         }],
         true,
-        Some(thinking.unwrap_or(!sophon && !minicpmo)),
+        Some(cli.thinking.unwrap_or(!sophon && !minicpmo)),
     )?;
     if sophon && image.is_some() {
         let marker = options
@@ -59,15 +77,13 @@ pub fn run_chat_runtime(
         }
     }
     let arch = crate::app::arch_of(options.source.as_ref());
-    let mut request = crate::ops::generation_runtime::GenerationRequest::new(ids, max_tokens);
-    if let Some(image) = image {
-        request
-            .images
-            .push(std::fs::read(image).map_err(|e| e.to_string())?);
-    }
-    request.sampling.temperature = temperature;
-    request.sampling.repetition_penalty = repetition_penalty;
+    let image = image
+        .map(std::fs::read)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut runtime = super::build_text_runtime(&arch, options)?;
+    let mut request = super::cli_generation_request(ids, cli, runtime.as_ref())?;
+    request.images.extend(image);
     runtime.generate(&request, &mut crate::ops::generation_runtime::StdoutSink)?;
     println!();
     Ok(())

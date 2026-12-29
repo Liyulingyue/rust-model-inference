@@ -8,12 +8,14 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     validate_cli_options_with_sampling(options, RankedSampling::NONE)
 }
 
-/// Validate the common flags after a native text runtime has identified the
-/// sampling overrides that belong to it.
+/// A known capability (including `RankedSampling::NONE`) is checked here.
+/// Pass `None` only for text generation that checks the selected decoder
+/// after loading. Range and task checks still run before loading.
 pub fn validate_cli_options_with_sampling(
     options: &CliOptions,
-    sampling: RankedSampling,
+    sampling: impl Into<Option<RankedSampling>>,
 ) -> Result<(), String> {
+    let sampling = sampling.into();
     // The world-action mode owns its own flags, so it is checked before the
     // other task modes: a world-action request must be refused by the
     // world-action validator, not answered by another mode's rules.
@@ -85,6 +87,9 @@ pub fn validate_cli_options_with_sampling(
             || !options.serve && !options.duplex && options.out.is_none())
     {
         return Err("EdgeInstant voice requires --out <wav> in CLI mode and cannot be combined with other speech components, thinking or scoring".into());
+    }
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        return crate::app::tts::drama3_options(options).map(|_| ());
     }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
@@ -457,13 +462,13 @@ pub fn validate_cli_options_with_sampling(
     if yue2_cli_options(options)?.is_some() {
         return Ok(());
     }
-    if (options.top_k.is_some() && sampling.top_k.is_none()
-        || options.top_p.is_some() && sampling.top_p.is_none())
-        && (!options.tts || options.edit)
+    if sampling.is_some_and(|sampling| {
+        options.top_k.is_some() && sampling.top_k.is_none()
+            || options.top_p.is_some() && sampling.top_p.is_none()
+    }) && (!options.tts || options.edit)
     {
-        // The Breeze TTS path is the only one here that takes them; a
-        // template-text model validates its own flags against its runtime's
-        // capability instead.
+        // Breeze TTS handles these itself. Text generation with a deferred
+        // capability checks all three overrides together at dispatch.
         return Err(
             "--top-k/--top-p are only honored by the Breeze TTS path (--tts without --edit)".into(),
         );

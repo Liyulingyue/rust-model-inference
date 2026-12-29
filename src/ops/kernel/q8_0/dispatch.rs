@@ -1,4 +1,4 @@
-//! Q8_0 per-row dispatch: AVX2 → NEON → scalar fallback.
+//! Q8_0 per-row dispatch: AVX-512 VNNI → AVX2 → NEON → scalar fallback.
 //!
 //! GPU (vulkan/wgpu) dispatch lives in `parallel.rs`, which routes the
 //! whole-matmul call to a single full-range dispatch instead of per-row-range
@@ -12,10 +12,12 @@
 #[cfg(target_arch = "aarch64")]
 use crate::ops::has_neon;
 #[cfg(target_arch = "x86_64")]
-use crate::ops::{has_avx2_fma, has_f16c};
+use crate::ops::{has_avx2_fma, has_avx512_fma, has_avx512_vnni, has_avx512bw, has_f16c};
 
 #[cfg(target_arch = "x86_64")]
 use super::avx2::matmul_q8_0_vs_q8_0_avx2;
+#[cfg(target_arch = "x86_64")]
+use super::avx512vnni::matmul_q8_0_vs_q8_0_avx512vnni;
 #[cfg(target_arch = "aarch64")]
 use super::neon;
 #[cfg(target_arch = "aarch64")]
@@ -24,16 +26,18 @@ use super::neon::{
 };
 use super::scalar::matmul_q8_0_quantized_scalar_range;
 
-/// Per-row dispatch: GPU → AVX2 → NEON → scalar.
+/// Per-row dispatch: GPU → AVX-512 VNNI → AVX2 → NEON → scalar.
 ///
 /// The production hot path for Q8_0 matmul. Tries GPU first (if feature
 /// enabled and context initialized), then architecture-specific SIMD,
 /// finally scalar fallback.
 ///
-/// The AVX-VNNI kernel (`avxvnni::matmul_q8_0_vs_q8_0_avxvnni`) is
+/// The ymm AVX-VNNI kernel (`avxvnni::matmul_q8_0_vs_q8_0_avxvnni`) is
 /// deliberately NOT in this chain: it measured 2.2-2.4× slower than the AVX2
 /// kernel on the Meteor Lake dev box (see TODO-AVX-VNNI in
-/// docs/develop/TODO.md). Re-evaluate per part before ever wiring it in.
+/// docs/develop/TODO.md). The zmm AVX-512 VNNI kernel is the server-class
+/// wide version of the same instruction and is wired here on hosts that
+/// advertise `avx512vnni`.
 pub fn matmul_q8_0_quantized_range(
     weight: &[u8],
     input_q8: &[u8],
@@ -44,6 +48,21 @@ pub fn matmul_q8_0_quantized_range(
     row_end: usize,
 ) {
     debug_assert_eq!(output.len(), row_end - row_start);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() && has_avx512_fma() && has_avx512bw() && has_avx2_fma() && has_f16c() {
+        unsafe {
+            matmul_q8_0_vs_q8_0_avx512vnni(
+                weight,
+                input_q8,
+                input_scales,
+                output,
+                n_in,
+                row_start,
+                row_end,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && has_f16c() {
         unsafe {

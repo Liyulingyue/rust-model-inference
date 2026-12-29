@@ -81,7 +81,7 @@ fn compute_policy_options_are_shared_and_unambiguous() {
 
 #[test]
 fn compute_vulkan_reports_modes_without_a_complete_device_path() {
-    for mode in ["--embedding", "--jev", "--tts", "--yue2", "--dreamx"] {
+    for mode in ["--embedding", "--tts", "--yue2", "--dreamx"] {
         let options = parse_cli_options(&args(&["rmi", "--compute", "vulkan", mode])).unwrap();
         // The mode no longer blocks the request: `--compute vulkan` asks
         // for a device, and the mode is reported instead.
@@ -100,6 +100,26 @@ fn compute_vulkan_reports_modes_without_a_complete_device_path() {
     assert!(options.vulkan_partial_mode().is_none());
     assert!(options.validate_compute_model("gemma4").is_ok());
     assert!(options.validate_compute_model("qwen3").is_ok());
+}
+
+#[test]
+fn jev_waits_for_the_scorer_before_reporting_a_partial_device_path() {
+    for compute in ["cpu", "auto", "vulkan"] {
+        // Server startup has no --jev flag but offers the same scorer.
+        for mode in ["--jev", "--serve"] {
+            let options = parse_cli_options(&args(&["rmi", "--compute", compute, mode])).unwrap();
+            assert_eq!(options.vulkan_partial_mode(), None);
+            for arch in ["dory", "qwen3"] {
+                assert!(!options.jev_device_path_is_partial(Some(arch)));
+            }
+            for arch in [Some("qwen2"), None] {
+                assert_eq!(
+                    options.jev_device_path_is_partial(arch),
+                    compute == "vulkan"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1718,10 +1738,10 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
             o.max_tokens == Some(128)
         }),
         (&["rmi", "--temp", "bad"], "malformed temp", |o| {
-            o.temperature == Some(0.6)
+            o.temperature == Some(0.6) && o.invalid_temperature
         }),
         (&["rmi", "--threads", "bad"], "malformed threads", |o| {
-            o.threads == 0
+            o.threads == 0 && o.invalid_threads
         }),
         (&["rmi", "--kv-cache", "f32"], "F32 KV", |o| {
             o.kv_format == KvFormat::F32
@@ -1755,7 +1775,9 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
                     && o.prompt.as_deref() == Some("")
                     && o.max_tokens == Some(128)
                     && o.temperature == Some(0.6)
+                    && o.invalid_temperature
                     && o.threads == 0
+                    && o.invalid_threads
                     && o.kv_format == KvFormat::F16
                     && o.mmproj.as_deref() == Some(Path::new(""))
                     && o.image.as_deref() == Some(Path::new(""))
@@ -1771,8 +1793,10 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
         ("--prompt", |o| o.prompt.is_none()),
         ("--max-tokens", |o| o.max_tokens.is_none()),
         ("--n-gen", |o| o.max_tokens.is_none()),
-        ("--temp", |o| o.temperature.is_none()),
-        ("--threads", |o| o.threads == 0),
+        ("--temp", |o| {
+            o.temperature.is_none() && o.invalid_temperature
+        }),
+        ("--threads", |o| o.threads == 0 && o.invalid_threads),
         ("--kv-cache", |o| o.kv_format == KvFormat::F32),
         ("--mmproj", |o| o.mmproj.is_none()),
         ("--image", |o| o.image.is_none()),
@@ -1796,8 +1820,15 @@ fn legacy_cli_parser_and_dispatch_semantics_are_preserved() {
         } else {
             assert_eq!(actual, expected);
         }
+        assert!(!options.invalid_temperature);
         assert!(validate_cli_options(&options).is_ok());
     }
+    let options = parse(&["rmi", "--temp", "bad", "--temp", "0.7"]);
+    assert_eq!(options.temperature, Some(0.7));
+    assert!(options.invalid_temperature);
+    let options = parse(&["rmi", "--threads", "bad", "--threads", "4"]);
+    assert_eq!(options.threads, 4);
+    assert!(options.invalid_threads);
 }
 
 #[test]
@@ -2184,4 +2215,58 @@ fn edgeinstant_voice_cli_routes_and_conflicts() {
         assert!(parse(&flags).is_err(), "{flags:?}");
     }
     assert!(parse_cli_options(&args(&["rmi", "--edgeinstant-voice"])).is_err());
+}
+
+#[test]
+fn the_text_guard_flag_parses_and_is_off_unless_given() {
+    let without =
+        parse_cli_options(&args(&["rmi", "--model", "m.gguf", "--audio", "a.wav"])).unwrap();
+    assert!(!without.no_text_guard);
+    let with = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "m.gguf",
+        "--audio",
+        "a.wav",
+        "--no-text-guard",
+    ]))
+    .unwrap();
+    assert!(with.no_text_guard);
+}
+
+#[test]
+fn the_json_grammar_flag_parses_and_is_off_unless_given() {
+    let without =
+        parse_cli_options(&args(&["rmi", "--model", "m.gguf", "--audio", "a.wav"])).unwrap();
+    assert!(!without.no_json_grammar);
+    let with = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "m.gguf",
+        "--audio",
+        "a.wav",
+        "--no-json-grammar",
+    ]))
+    .unwrap();
+    assert!(with.no_json_grammar);
+}
+
+#[test]
+fn wall_brain_keeps_repeated_camera_views_in_order() {
+    let args = ["rmi", "--image", "start.png", "--image", "current.png"].map(String::from);
+    let opts = parse_cli_options(&args).unwrap();
+    assert_eq!(
+        opts.previous_images,
+        [std::path::PathBuf::from("start.png")]
+    );
+    assert_eq!(opts.image.unwrap(), std::path::PathBuf::from("current.png"));
+}
+
+#[test]
+fn wall_brain_can_detect_extra_videos_without_changing_the_legacy_path() {
+    let args = ["rmi", "--video", "first.mp4", "--video", "last.mp4"].map(String::from);
+    assert!(!parse_cli_options(&args[..3]).unwrap().multiple_videos);
+    let opts = parse_cli_options(&args).unwrap();
+    assert!(opts.multiple_videos);
+    assert_eq!(opts.video.unwrap(), std::path::PathBuf::from("last.mp4"));
 }

@@ -3,7 +3,11 @@ use crate::ops::audio::transformer::{
     layer_norm_rows, reserved_f32, resize_f32, LayerNormWeights,
 };
 #[cfg(test)]
-use crate::ops::audio::transformer::{attention_softmax, transpose_value_head};
+use crate::ops::audio::transformer::{
+    attention_softmax, attention_softmax_exact, transpose_value_head,
+};
+#[cfg(test)]
+use crate::ops::dot_f32_reference_order;
 #[cfg(test)]
 use crate::ops::gelu_erf;
 
@@ -15,9 +19,7 @@ use crate::ops::gelu_erf;
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
-use crate::ops::{
-    bf16_to_f32, dot_f16_f16_bytes, dot_f32, f16_to_f32, quantize_q8_0_into, vec_add_into,
-};
+use crate::ops::{bf16_to_f32, dot_f16_f16_bytes, f16_to_f32, quantize_q8_0_into, vec_add_into};
 use std::sync::Arc;
 
 use crate::ops::audio::frontend::{
@@ -80,6 +82,74 @@ struct Conv2dWeights {
 struct AudioHidden {
     values: Vec<f32>,
     tokens: usize,
+}
+
+impl AudioHidden {
+    /// Drop the padded positions, the way the upstream does.
+    ///
+    /// The upstream keeps only the **valid** post-convolution positions of
+    /// every chunk: the ones whose input frames were real (`valid_mask` in
+    /// `Qwen3ASREncoder.forward`).  The padded ones are *removed from the
+    /// sequence* before the Transformer runs, so the attention never sees
+    /// them and the valid rows do not depend on them.
+    ///
+    /// The tower used to keep them: every position of every chunk went into
+    /// the attention, so a valid row was pulled around by the padded
+    /// positions after it.  The deviation grew with the row index, which is
+    /// exactly what that predicts (COMPLETED_NOTES §2.8).
+    ///
+    /// `counts` says how many of each chunk's thirteen positions are real.
+    fn select_valid_positions(&mut self, counts: &[usize]) -> Result<(), String> {
+        if self.tokens == 0 || counts.is_empty() || self.tokens != counts.len() * 13 {
+            return Err("Invalid audio position selection".into());
+        }
+        let width = self.values.len() / self.tokens;
+        let kept: usize = counts.iter().sum();
+        if kept > self.tokens {
+            return Err("Invalid audio position selection".into());
+        }
+        let mut values = Vec::with_capacity(kept * width);
+        for (chunk, count) in counts.iter().enumerate() {
+            let start = chunk * 13 * width;
+            let end = start + count * width;
+            values.extend_from_slice(&self.values[start..end]);
+        }
+        self.values = values;
+        self.tokens = kept;
+        Ok(())
+    }
+}
+
+/// The upstream's `_post_cnn_length`: the length after three convolutions
+/// of kernel 3, stride 2 and padding 1.
+///
+/// A chunk of `n` Mel frames becomes `ceil(n / 2)` positions per
+/// convolution, which is `(n - 1) / 2 + 1` for `n > 0`; an empty chunk
+/// stays empty.
+fn post_cnn_length(length: usize) -> usize {
+    let mut length = length;
+    for _ in 0..3 {
+        length = if length > 0 { (length - 1) / 2 + 1 } else { 0 };
+    }
+    length
+}
+
+/// How many of each chunk's post-convolution positions are real.
+///
+/// One entry per chunk of a hundred Mel frames.  A chunk's real frames are
+/// the window's valid frames that fall inside it.
+fn valid_chunk_positions(window: &MelWindow) -> Result<Vec<usize>, String> {
+    if window.frames == 0 || window.frames % CHUNK_FRAMES != 0 {
+        return Err("Invalid Mel window frame count".into());
+    }
+    let chunks = window.frames / CHUNK_FRAMES;
+    let mut counts = Vec::with_capacity(chunks);
+    for chunk in 0..chunks {
+        let start = chunk * CHUNK_FRAMES;
+        let valid = window.valid_frames.saturating_sub(start).min(CHUNK_FRAMES);
+        counts.push(post_cnn_length(valid));
+    }
+    Ok(counts)
 }
 
 pub(crate) struct AudioEmbeddings {
@@ -422,6 +492,11 @@ impl Qwen3AudioModel {
             .map_err(|_| "Audio test counter poisoned".to_string())?
             .push(hidden.tokens);
         add_position_embeddings(&mut hidden, &self.positions, self.config.hidden)?;
+        // The upstream drops the padded positions of every chunk from the
+        // sequence before the Transformer runs, so the attention never sees
+        // them.  The tower used to keep them, which made the valid rows
+        // depend on the padded ones (COMPLETED_NOTES §2.8).
+        hidden.select_valid_positions(&valid_chunk_positions(window)?)?;
         #[cfg(feature = "vulkan")]
         if let Some(values) = self.encode_window_on_device(&hidden)? {
             eprintln!(
@@ -1293,7 +1368,14 @@ fn window_token_count(window: &MelWindow) -> Result<usize, String> {
     if window.values.len() != expected || window.values.iter().any(|value| !value.is_finite()) {
         return Err("Invalid Mel window values".into());
     }
-    checked_product("convolution tokens", window.frames / CHUNK_FRAMES, 13)
+    // The upstream keeps only the valid post-convolution positions of every
+    // chunk, so a window's token count is the sum of its chunks' valid
+    // positions -- not the chunks' full thirteen each.
+    let kept: usize = valid_chunk_positions(window)?.iter().sum();
+    if kept == 0 {
+        return Err("Mel window has no valid positions".into());
+    }
+    Ok(kept)
 }
 
 fn full_attention(
@@ -1736,6 +1818,59 @@ mod tests {
     use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
     use std::collections::HashMap;
 
+    /// The tower's token count is the upstream's, position for position.
+    ///
+    /// The upstream keeps only the valid post-convolution positions of every
+    /// chunk, so a recording of `frames` Mel frames becomes
+    /// `13 * (frames / 100) + post_cnn_length(frames % 100)` positions.
+    /// That is the same count the dots.scribe prompt uses for its audio
+    /// slots -- and that count was checked against the upstream one value
+    /// at a time (COMPLETED_NOTES §2.8).
+    ///
+    /// The tower's own count is computed the long way: the window is split
+    /// into chunks of a hundred frames, each chunk's valid frames go
+    /// through the three convolutions, and the padded positions are
+    /// dropped.  The two have to agree for every recording length, or the
+    /// audio slots would not line up with the embeddings.
+    #[test]
+    fn the_tower_keeps_the_upstreams_number_of_positions() {
+        for frames in [
+            1usize, 7, 8, 9, 16, 17, 50, 99, 100, 101, 200, 717, 799, 800, 801, 850, 1000, 1600,
+            2000,
+        ] {
+            let mel = vec![0.0f32; MEL_BINS * frames];
+            let windows = split_mel_windows(&mel, frames).expect("the windows");
+            let tower: usize = windows
+                .iter()
+                .map(|window| {
+                    valid_chunk_positions(window)
+                        .expect("the positions")
+                        .iter()
+                        .sum::<usize>()
+                })
+                .sum();
+            let (_, slots) = crate::models::dots_scribe::prompt::audio_span(frames)
+                .expect("the upstream's slot count");
+            assert_eq!(
+                tower, slots,
+                "the tower keeps {tower} positions for {frames} frames, the upstream {slots}"
+            );
+        }
+    }
+
+    /// The upstream's `_post_cnn_length`: three convolutions of kernel 3,
+    /// stride 2 and padding 1.
+    #[test]
+    fn the_post_cnn_length_is_three_halvings() {
+        assert_eq!(post_cnn_length(0), 0);
+        assert_eq!(post_cnn_length(1), 1);
+        assert_eq!(post_cnn_length(8), 1);
+        assert_eq!(post_cnn_length(9), 2);
+        assert_eq!(post_cnn_length(17), 3);
+        assert_eq!(post_cnn_length(50), 7);
+        assert_eq!(post_cnn_length(100), 13);
+    }
+
     #[test]
     fn layer_norm_uses_weight_bias_and_population_variance() {
         let mut output = [0.0; 2];
@@ -1916,6 +2051,22 @@ mod tests {
         assert!((output[3] - 3.339_523).abs() < 1e-5);
     }
 
+    /// The attention reduces the values like ggml's f32 dot.
+    ///
+    /// The order ggml uses is the four-accumulator one, and
+    /// `dot_f32_reference_order` is that order written down so that every
+    /// architecture computes it the same way. The machine's own `dot_f32`
+    /// is **not** that order on every architecture: on x86 with AVX2 and
+    /// FMA it is (its eight lanes and its horizontal sum are the ones the
+    /// reference order spells out), and on aarch64 the NEON kernel groups
+    /// the elements into sixteen lanes instead of eight, so the rounding
+    /// differs by a few ULP.
+    ///
+    /// The attention is the *exact* one -- the one the device's shader
+    /// transcribes -- so it reduces with the reference order on purpose:
+    /// the host and the device have to agree bit for bit on the tower
+    /// (COMPLETED_NOTES §1.15), and that has to hold on every architecture,
+    /// not only on the one whose `dot_f32` happens to be the reference order.
     #[test]
     fn full_attention_reduces_values_like_ggml_f32_dot() {
         let tokens = 104;
@@ -1925,8 +2076,8 @@ mod tests {
             .map(|index| ((index * 37 % 101) as f32 - 50.0) * 0.03125)
             .collect::<Vec<_>>();
         let mut probabilities = vec![0.0; tokens];
-        attention_softmax(&mut probabilities).unwrap();
-        let expected = dot_f32(&probabilities, &value, tokens);
+        attention_softmax_exact(&mut probabilities).unwrap();
+        let expected = dot_f32_reference_order(&probabilities, &value, tokens);
 
         let output = full_attention(&query, &key, &value, tokens, 1, 1).unwrap();
 

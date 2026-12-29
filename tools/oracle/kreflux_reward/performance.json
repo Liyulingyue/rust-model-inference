@@ -1,0 +1,165 @@
+{
+  "host": {
+    "cpu": "Apple M4",
+    "memory_gib": 16,
+    "os": "macOS 27.2.1 (26B131)",
+    "threads": 8
+  },
+  "case": {
+    "tokens": 46,
+    "documents": 1
+  },
+  "results": [
+    {
+      "implementation": "transformers",
+      "version": "5.3.0",
+      "weight_storage": "BF16",
+      "compute": "cpu",
+      "backend": "cpu",
+      "warmups": 1,
+      "repeats": 2,
+      "median_ms": 29641.555020934902
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "BF16",
+      "compute": "cpu",
+      "backend": "cpu",
+      "warmups": 1,
+      "repeats": 2,
+      "median_ms": 64479.805708513595,
+      "startup_ms": 790.8997499616817
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q8_0",
+      "compute": "cpu",
+      "backend": "cpu",
+      "warmups": 1,
+      "repeats": 2,
+      "median_ms": 1482.7558340039104,
+      "startup_ms": 784.9320420064032
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q4_K",
+      "compute": "cpu",
+      "backend": "cpu",
+      "warmups": 1,
+      "repeats": 2,
+      "median_ms": 2164.2653535236605,
+      "startup_ms": 771.6306670336053
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q5_K",
+      "compute": "cpu",
+      "backend": "cpu",
+      "warmups": 1,
+      "repeats": 2,
+      "median_ms": 2927.952395984903,
+      "startup_ms": 790.8312920480967
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q6_K",
+      "compute": "cpu",
+      "backend": "cpu",
+      "warmups": 1,
+      "repeats": 2,
+      "median_ms": 3230.286124977283,
+      "startup_ms": 773.994917050004
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q8_0",
+      "compute": "vulkan",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 4905.975166941062,
+      "startup_ms": 27190.19454100635,
+      "device_static_upload_bytes": 7355158592
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q4_K",
+      "compute": "vulkan",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 63520.719082909636,
+      "startup_ms": 13289.227665984072,
+      "device_static_upload_bytes": 3895906368
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q5_K",
+      "compute": "vulkan",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 2126.6565000405535,
+      "startup_ms": 3840.863374993205,
+      "device_static_upload_bytes": 4760719424
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q6_K",
+      "compute": "vulkan",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 2937.2496659634635,
+      "startup_ms": 12277.032791054808,
+      "device_static_upload_bytes": 5679583296
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q8_0",
+      "compute": "auto",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 4723.345292033628,
+      "startup_ms": 26888.475749990903,
+      "device_static_upload_bytes": 7355158592
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q4_K",
+      "compute": "auto",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 45490.33549998421,
+      "startup_ms": 11774.891332956031,
+      "device_static_upload_bytes": 3895906368
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q5_K",
+      "compute": "auto",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 2046.8195830471814,
+      "startup_ms": 14384.122000075877,
+      "device_static_upload_bytes": 4760719424
+    },
+    {
+      "implementation": "rust-model-inference",
+      "weight_storage": "Q6_K",
+      "compute": "auto",
+      "backend": "vulkan",
+      "warmups": 1,
+      "repeats": 1,
+      "median_ms": 2893.9475000370294,
+      "startup_ms": 16605.789458029903,
+      "device_static_upload_bytes": 5679583296
+    }
+  ],
+  "unverified_on_16_gib_host": [
+    "BF16 strict Vulkan ran for several minutes without returning on this 16 GiB host; F16/F32 strict Vulkan and BF16 Auto hit the 45-second upload timeout; F16/F32 Auto were not run."
+  ]
+}

@@ -47,9 +47,7 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // renderer; it has no tool grammar and no vision path, so
         // build_prompt rejects tools/images before we get here.
         "falcon-h1" => Ok(false),
-        // Dory 1.0 ships the same ChatML role markers (`<|im_start|>role\n …
-        // <|im_end|>\n`) as the Qwen family, so it rides the same renderer.
-        // LFM3 has its own Jinja input template and the same plain-text
+        // Dory and LFM3 have their own input templates and the same plain-text
         // output parser. Inkling 2 has its own template too: it declares the
         // tools itself and reports a call with its own markers, so it does
         // not ride the Qwen renderer either.
@@ -461,6 +459,42 @@ pub fn build_prompt(
         ));
     }
 
+    if arch == "dory" {
+        if messages.is_empty() {
+            return Err("No messages provided".into());
+        }
+        if !tools.is_empty()
+            || matches!(choice, ToolChoice::Required | ToolChoice::Named(_))
+            || messages
+                .iter()
+                .any(|m| m.role == "tool" || !m.calls.is_empty() || m.call_id.is_some())
+        {
+            return Err("Function tools are unsupported for Dory text generation".into());
+        }
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err("Image input is unsupported for Dory text generation".into());
+        }
+        let turns = messages
+            .iter()
+            .map(|m| {
+                let role = match m.role.as_str() {
+                    "developer" => "system",
+                    role @ ("system" | "user" | "assistant") => role,
+                    role => return Err(format!("Unsupported Dory chat role: {role}")),
+                };
+                Ok(crate::prompt::jinja::ChatMessage::text(role, &m.text))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let ids = crate::models::dory::prompt::chat_tokens(
+            source,
+            tokenizer,
+            &turns,
+            enable_thinking,
+            jinja,
+            compiled_jinja,
+        )?;
+        return Ok((ids, Vec::new()));
+    }
     let lfm3_jinja;
     let jinja = if arch == "lfm3" {
         if !tools.is_empty()
@@ -478,6 +512,15 @@ pub fn build_prompt(
     } else {
         jinja
     };
+    let wall_brain = crate::models::wall_brain::is_model(source);
+    if wall_brain
+        && (!tools.is_empty()
+            || messages
+                .iter()
+                .any(|m| !m.calls.is_empty() || m.role == "tool"))
+    {
+        return Err("Wall-Brain tool calls are unsupported".into());
+    }
     let last_user = messages.iter().rposition(|m| m.role == "user");
     if matches!(
         arch,
@@ -495,10 +538,11 @@ pub fn build_prompt(
     let template_handles_images = matches!(
         arch,
         crate::models::edgeinstant::ARCH | crate::models::sensenova_loop::ARCH
-    ) || (crate::models::sophon_realtime::is_thinker(source)
-        && messages
-            .iter()
-            .all(|m| m.calls.is_empty() && m.role != "tool"));
+    ) || wall_brain
+        || (crate::models::sophon_realtime::is_thinker(source)
+            && messages
+                .iter()
+                .all(|m| m.calls.is_empty() && m.role != "tool"));
     if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()
@@ -679,16 +723,6 @@ pub fn build_prompt(
         }
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err("Image input is unsupported for Falcon-H1 text generation".into());
-        }
-    }
-    // Dory speaks the same ChatML dialect as Falcon-H1 and has neither a
-    // tool-call grammar nor a vision path.
-    if arch == "dory" {
-        if !tools.is_empty() {
-            return Err("Function tools are unsupported for Dory text generation".into());
-        }
-        if messages.iter().any(|m| !m.images.is_empty()) {
-            return Err("Image input is unsupported for Dory text generation".into());
         }
     }
     // ACE-Music writes a song's plan, score and music tokens; it has no
@@ -2351,6 +2385,126 @@ mod tests {
             call_id: None,
             images: vec![],
         }]
+    }
+
+    #[test]
+    fn dory_uses_the_checkpoint_default_and_preserves_explicit_overrides() {
+        use crate::models::dory::prompt::{load_template, single_turn_tokens};
+        use crate::prompt::jinja::Options;
+
+        let source = TestSource(Some((
+            "tokenizer.chat_template",
+            MetaValue::String(
+                "{% for m in messages %}{{ m.role }}={{ m.content }}|{% endfor %}\
+                 {% if add_generation_prompt %}{{ enable_thinking|default('unset')|lower }}{% endif %}"
+                    .into(),
+            ),
+        )));
+        let tokenizer = tokenizer();
+        let opts = Options::default();
+        let template = load_template(&source, &opts).unwrap();
+        let no_metadata = TestSource(None);
+        let messages = user_message();
+        for (thinking, suffix) in [
+            (None, "unset"),
+            (Some(true), "true"),
+            (Some(false), "false"),
+        ] {
+            let cli =
+                single_turn_tokens(&source, &tokenizer, "question", None, thinking, &opts).unwrap();
+            assert_eq!(
+                tokenizer.decode(&cli, true),
+                format!("user=question|{suffix}")
+            );
+            // Cached requests must not resolve the file or GGUF again.
+            for (metadata, cached) in [(&source, None), (&no_metadata, Some(&template))] {
+                let (http, _) = build_prompt(
+                    metadata,
+                    &tokenizer,
+                    "dory",
+                    &messages,
+                    &[],
+                    &ToolChoice::Auto,
+                    thinking,
+                    &opts,
+                    cached,
+                )
+                .unwrap();
+                assert_eq!(http, cli);
+            }
+        }
+        let mut developer = messages[0].clone();
+        developer.role = "developer".into();
+        developer.text = "  Be brief.\n".into();
+        let (ids, _) = build_prompt(
+            &source,
+            &tokenizer,
+            "dory",
+            &[developer, messages[0].clone()],
+            &[],
+            &ToolChoice::Auto,
+            None,
+            &opts,
+            Some(&template),
+        )
+        .unwrap();
+        assert_eq!(
+            tokenizer.decode(&ids, true),
+            "system=  Be brief.\n|user=question|unset"
+        );
+        let cli = |name| {
+            let ids = single_turn_tokens(&source, &tokenizer, "question", Some(name), None, &opts)
+                .unwrap();
+            tokenizer.decode(&ids, true)
+        };
+        assert_eq!(cli("auto"), "user=question|unset");
+        assert_eq!(cli("none"), "question");
+        assert_eq!(
+            cli("chatml"),
+            "<|im_start|>user\nquestion<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn dory_rejects_missing_templates_and_unsupported_inputs_before_rendering() {
+        let tokenizer = tokenizer();
+        let render = |source: &dyn TensorSource, messages: &[Message], choice: &ToolChoice| {
+            build_prompt(
+                source,
+                &tokenizer,
+                "dory",
+                messages,
+                &[],
+                choice,
+                None,
+                &Default::default(),
+                None,
+            )
+        };
+        for source in [
+            TestSource(None),
+            TestSource(Some((
+                "tokenizer.chat_template",
+                MetaValue::String("{{".into()),
+            ))),
+        ] {
+            assert!(render(&source, &user_message(), &ToolChoice::Auto).is_err());
+        }
+        let source = TestSource(Some((
+            "tokenizer.chat_template",
+            MetaValue::String("ok".into()),
+        )));
+        let mut messages = user_message();
+        assert!(render(&source, &[], &ToolChoice::Auto).is_err());
+        assert!(render(&source, &messages, &ToolChoice::Required).is_err());
+        messages[0]
+            .images
+            .push(super::super::image_input::ImageRef::new(vec![0], "image"));
+        assert!(render(&source, &messages, &ToolChoice::Auto).is_err());
+        messages[0].images.clear();
+        messages[0].role = "tool".into();
+        messages[0].call_id = Some("call-1".into());
+        assert!(render(&source, &messages, &ToolChoice::Auto).is_err());
     }
 
     #[test]
