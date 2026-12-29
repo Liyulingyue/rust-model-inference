@@ -22942,8 +22942,17 @@ mod tests {
                     .zip(&actual)
                     .map(|(x, y)| (x - y).powi(2))
                     .sum::<f32>();
+                let relative_l2 = (error / norm).sqrt();
+                let max_abs = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                eprintln!(
+                    "{format:?} {rows} rows: relative_l2={relative_l2:e}, max_abs={max_abs:e}"
+                );
                 assert!(
-                    (error / norm).sqrt() < 1e-5,
+                    relative_l2 < 1e-5,
                     "{format:?} {rows} rows: {error} / {norm}"
                 );
             }

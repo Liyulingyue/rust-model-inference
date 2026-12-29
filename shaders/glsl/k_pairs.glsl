@@ -3,7 +3,7 @@
 // modulo 2^32. We can take both integer dot products with one multiply-add
 // until the low sum no longer fits in signed 16 bits. Eight Q4/Q5 products
 // (8*31*128) or four Q6 products (4*32*128) fit. Unpack *before* applying the
-// group scale. Floating-point accumulation can use native FMA.
+// group scale. Only the dense four-row variant uses fused Q4 accumulation.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
@@ -229,17 +229,23 @@ void main() {
 #endif
             }
 #if K_BITS == 4
-            // The per-slot kernel's order, to the last rounding: the factor is
-            // rounded, the product with the integer sum is rounded, and only
-            // then is it added to the total.  A fused multiply-add would fold
-            // the last two steps into one rounding, and the device's numbers
-            // would stop being the CPU's (TODO-114).
-            precise FLOATS minimum_factor = -factors.y * scale;
-            precise FLOATS minimum_term = minimum_factor * FLOATS(minimum);
-            total = total + minimum_term;
-            precise FLOATS factor = factors.x * scale;
-            precise FLOATS main_term = factor * FLOATS(main_sum);
-            total = total + main_term;
+#ifdef K_QUADS
+            // Keep the fast four-row projection's fused accumulation across prefill chunks.
+            total = fma(-factors.y * scale, FLOATS(minimum), total);
+            total = fma(factors.x * scale, FLOATS(main_sum), total);
+#else
+        // The per-slot kernel's order, to the last rounding: the factor is
+        // rounded, the product with the integer sum is rounded, and only
+        // then is it added to the total.  A fused multiply-add would fold
+        // the last two steps into one rounding, and the device's numbers
+        // would stop being the CPU's (TODO-114).
+        precise vec2 minimum_factor = -factors.y * scale;
+        precise vec2 minimum_term = minimum_factor * vec2(minimum);
+        total = total + minimum_term;
+        precise vec2 factor = factors.x * scale;
+        precise vec2 main_term = factor * vec2(main_sum);
+        total = total + main_term;
+#endif
 #else
         precise vec2 minimum_factor = -factors.y * scale;
         precise vec2 minimum_term = minimum_factor * vec2(minimum);
