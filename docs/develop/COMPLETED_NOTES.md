@@ -6361,6 +6361,50 @@ token IDs 也逐个相同（记录在 `tools/oracle/jina_bert_v2/verification.js
 `src/models/gemma_embedding/compute.rs`、`tests/embeddinggemma_300m.rs`、
 `docs/develop/SUPPORTED_MODELS.md`、`docs/develop/TODO.md`（TODO-017，已结案）。
 
+### 4.88 F16 投影的「激活保持 F32」这条策略，原来没人盯：加一条**穷尽**的回归测试
+
+**这件事为什么重要**：Sophon Talker 的贪心语音 ID 依赖激活的舍入方式 ⇒ 它是仓库里
+唯一一个调用 `Qwen3Model::use_f32_f16_activations()` 的地方 ⇒ 那条策略一旦漏掉某个
+投影，Talker 的输出就会变，而**没有任何测试会红**。
+
+**策略本身是全的**（`src/models/qwen3/trunk/weights.rs`）：注意力
+（`wq/wk/wv/wo`）、FFN（`w_gate/w_up/w_down`）、MoE 专家
+（`moe_gate/moe_up/moe_down`）、输出投影（`output`）与分类头（`cls_score`）
+都调了 `kernel.use_f32_activation()` ⇒ F16 kernel 从 `PreparedF16` 变成
+`F32WhenUnbatched` ⇒ `keeps_f32_activation()` 为真。
+
+**缺的是测试**：那条策略是一个**手写的字段清单**，而 `Qwen3LayerWeights` 是会长的
+（新增一个投影字段 ⇒ 清单不会自动跟着长 ⇒ 新字段默默落在策略之外 ⇒ 它的激活被舍入到
+F16 ⇒ Talker 的语音 ID 变 ⇒ 没人知道）。
+
+**做法**（`src/models/qwen3/trunk/tests.rs`）：
+
+1. `f16_weight(n_in, n_out, seed)` —— 与既有的 `f32_weight` 并列的 F16 fixture
+   （`crate::ops::f32_to_f16` 转出来的小端字节 ⇒ `QuantizedTensor::from_bytes`
+   的 F16 分支 ⇒ `F16Kernel` ✓）。
+2. `f16_model()` —— 一份**穷尽**的 `Qwen3LayerWeights` 字面量：注意力、FFN、
+   一个 MoE 专家（`moe_gate/moe_up/moe_down` 都有）、输出投影与 `cls_score`
+   全是 F16。**穷尽在这里是编译期检查**：`Qwen3LayerWeights` 新增字段 ⇒ 这个字面量
+   编译不过 ⇒ 新字段不可能悄悄绕过策略（要绕过就得改这个 fixture，而改动的
+   地方写着「新增字段会在这里断」）。
+3. `f16_projections_keep_f32_activations` —— 先断言策略**之前**每个 F16 投影的
+   `keeps_f32_activation()` 为假（否则这条测试会在「策略本来就是空的」时也绿），
+   调 `use_f32_f16_activations()` 之后**逐项**断言为真。
+
+**验证过它抓得住**：把策略里的 `cls_score` 与 `moe_up` 两段删掉 ⇒ 测试立刻红在
+`moe_up[0] must keep the F32 activation` ⇒ 还原后绿 ✓。
+
+**放哪儿**：qwen3 trunk 的 `tests.rs`（策略的家 ✓，`f32_weight` 等 fixture 也在那儿 ✓），
+而不是 Sophon 那个模块 —— 那边的 fixture 要重建一遍才有同等覆盖 ✗。
+Talker 那一行调用点加了注释，指回这条测试 ✓。
+
+⇒ **教训**：**「一份手写的字段清单」就是一条没有护栏的策略**。它的正确性不该靠
+「写的时候记得全」，而该靠**新增字段编译不过**——枚举本身要是穷尽的，
+这样「漏了一个」与「多了一个」都会在编译期说话。
+
+**关联**：`src/models/qwen3/trunk/tests.rs`、`src/models/qwen3/trunk/weights.rs`、
+`src/models/sophon_realtime/talker.rs`、`src/ops/kernel/f16/mod.rs`、
+
 ### 4.89 三个 Qwen3-VL 开关在四个地方各读一遍：「什么算开」这条规则也要只有一份
 
 **问题**：`qwen3vl.weight_only_projections` / `qwen3vl.vulkan_f32_kv` /
