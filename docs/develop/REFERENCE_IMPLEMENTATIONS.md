@@ -119,7 +119,8 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   `tools/oracle/shared/scalar_oracle.sh`（配 `tools/oracle/shared/scalar_sse2.py`）——
   开关、标志集、口径都在那里，`shared/build_llama_oracle.sh`、`nanbeige`、
   `nemotron3_nano`、`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、
-  `pr169`、`zdt`、`qwen35`、`sage_a15` 都从它取标志 ⇒ 再抄一份就会漂。
+  `pr169`、`zdt`、`qwen35`、`sage_a15`、`gemma4`（文本 + 音频）、`mellum`、
+  `qwen_drive` 都从它取标志 ⇒ 再抄一份就会漂。
   **实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：预处理后的 TU 里
   `ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的 SIMD 调用数
   **标量模式 0 / 0，SSE2 模式 10 / 9** ⇒ 标量模式真的是标量。
