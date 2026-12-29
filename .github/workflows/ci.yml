@@ -628,6 +628,18 @@ jobs:
             resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode \
             expert_window_reuses_one_layer_without_leaking_ranks_or_kv \
             device_sampling_matches_model_sampler_and_preserves_replay_logits
+      # The SenseNova Loop backend gate: the same synthetic fixture on the
+      # CPU and on the device. The two backends do not agree bit for bit --
+      # the device reduces the same sum in a different order -- so the gate
+      # is the answer (the same greedy token), the margin that decides it,
+      # and the model contract's tolerance. The fixture is synthetic, so it
+      # runs without the 9B weights.
+      - name: The SenseNova Loop device path agrees with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            the_device_path_agrees_with_the_cpu_on_every_loop_visit
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
