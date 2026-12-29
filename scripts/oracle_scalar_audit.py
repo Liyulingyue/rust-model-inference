@@ -75,11 +75,6 @@ HELPER = "shared/scalar_oracle.sh"
 # reason has to say what that means for them. The right fix is to move the
 # builder onto the shared helper, not to extend this list.
 EXCEPTIONS: dict[str, str] = {
-    "tools/oracle/ernie_image/build_oracle.sh": (
-        "builds stable-diffusion.cpp's ggml *submodule*; the source switch has "
-        "to be applied to the submodule's tree, which is not wired up yet -- "
-        "recorded on aarch64, an SSE2 oracle on x86-64"
-    ),
     "tools/oracle/iq_types/build.sh": (
         "deliberately built for the host's own ISA (the comparison is against "
         "the same-ISA kernel); recorded on aarch64, an SSE2 oracle on x86-64"
@@ -88,21 +83,6 @@ EXCEPTIONS: dict[str, str] = {
         "its flags are the MSVC spelling (`/fp:precise`), so the shared "
         "helper's GCC-style flags do not fit it; recorded on aarch64, an SSE2 "
         "oracle on x86-64"
-    ),
-    "tools/oracle/longcat/build.sh": (
-        "builds stable-diffusion.cpp's ggml *submodule*; the source switch has "
-        "to be applied to the submodule's tree, which is not wired up yet -- "
-        "recorded on aarch64, an SSE2 oracle on x86-64"
-    ),
-    "tools/oracle/qwen_image_2_1/build_oracle.sh": (
-        "builds stable-diffusion.cpp's ggml; the recorded comparison claims "
-        "scalar bitwise parity, but on x86-64 the build keeps the SSE2 layer, "
-        "so that claim only holds for the aarch64 recording"
-    ),
-    "tools/oracle/z_image/build_stable_diffusion_oracle.sh": (
-        "builds stable-diffusion.cpp's ggml *submodule*; the source switch has "
-        "to be applied to the submodule's tree, which is not wired up yet -- "
-        "recorded on aarch64, an SSE2 oracle on x86-64"
     ),
 }
 

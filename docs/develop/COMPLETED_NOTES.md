@@ -6723,3 +6723,46 @@ line 3」✓，**没说 caller 必须取** ✓ ⇒ 抄的人自然只抄了「�
 `tools/oracle/{dory,gemma4,mellum,nemotron3_nano,ovisocr3,qwen35,qwen_drive}/`、
 `tools/oracle/{holo4/27b,minicpm5_moe,minicpmv,qwen3_tts,sage_a15}/`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`。
+
+### 4.93 「ggml 是子模块」这个障碍，是一句**没有验证过的话**——查一下，路径根本不变
+
+`EXCEPTIONS` 里那三条理由一直这么写着：**「编的是 stable-diffusion.cpp 的 ggml
+*子模块* ⇒ 源码级开关要打在子模块那棵树上，尚未接线」** ⇒ 读起来像是个**结构性的
+困难** ⇒ 于是谁也没去接 ⇒ 它在名单上待了三个批次。
+
+⇒ **查一下，五分钟**：
+
+- 开关脚本找的是 `<root>/ggml/src/ggml-cpu/vec.h` ⇒（`scalar_sse2.py` 的 `GUARDS`）；
+- stable-diffusion.cpp 的 ggml 子模块**正好在** `<sd.cpp>/ggml` ⇒ ⇒
+  **同一个相对路径** ⇒ ⇒ ⇒ **helper 一行都不用改** ✓；
+- 守卫的形状也一样 ⇒：`git ls-tree <sd.cpp pin> ggml` 拿到子模块的 commit ⇒
+  `git show <commit>:src/ggml-cpu/vec.h | grep -c 'defined(__SSE2__)'`
+  ⇒ 三个 pin（`89c4413f` / `8e800cef` / `4bf5f600`）**全是 vec.h 里 1 处、
+  vec.cpp 里 4 处** ⇒ ⇒ ⇒ 补丁脚本那句 `replace("defined(__SSE2__)", MARKED)`
+  直接适用 ✓。
+
+⇒ ⇒ **`ernie_image` / `longcat` / `qwen_image_2_1` / `z_image` 四个都接上了** ✓
+⇒ `EXCEPTIONS` 从 6 条降到 **2** 条 ⇒ **27 个 builder 里 25 个在用同一份口径** ✓
+（只剩 `iq_types` —— **故意**按主机 ISA 构建 —— 和 `lfm2moe` —— 标志是 MSVC 那一套）。
+
+⇒ **这四个里 `z_image` 最糟** ⇒ 它的 cmake 里**一份 ISA 列表都没有** ⇒ ⇒
+它的「标量构建」**带着 AVX2** ⇒ ⇒ ⇒ 它那条记录里的位级结论**只对 aarch64 那次
+取数成立** ✓（这一条原来写对了，但理由写错了 ⇒ 真正的理由是「它连 ISA 都没关」，
+不是「子模块没法接」✓ ⇒ 理由写错 ⇒ 修法也会错 ⇒ ⇒ ⇒ **理由得是查过的**）。
+
+⇒ **实测**（2026-12-30，x86-64 / gcc，sd.cpp `97d29908` + ggml `8e800cef`）：
+`z_image` 的标量构建 ⇒ 缓存里 `CMAKE_C_FLAGS` 有 `-DGGML_RMI_NO_SSE2` ✓、
+`GGML_NATIVE` / `GGML_AVX2` / `GGML_FMA` / `GGML_AMX` / `GGML_SSE42` /
+`GGML_CPU_ALL_VARIANTS` 全是 `OFF` ✓ ⇒ 预处理后的 TU 里
+`ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 的 SIMD 调用数 **0 / 0** ✓
+⇒ **真的是标量** ✓。默认档（记录取数用的那一档）一个字节没动 ✓。
+
+⇒ ⇒ **教训**：**「尚未接线」这种话，如果不标成「待验证的假设」，它就会变成
+「谁都不用去看」的理由** ✓ —— §4.87 说的是「N 份副本就是 N 个会漂的地方」✓，
+这里得补一句：**「N 个说不清的地方，就是 N 个没人去的地方」** ✓ ⇒ ⇒ ⇒
+所以 `EXCEPTIONS` 里的每一条理由都该是**查过之后**写下来的 ✓，
+而不是「大概是这么回事」✓ —— 否则它会挡住真正该做的事 ✓。
+
+**关联**：`tools/oracle/{ernie_image,longcat,qwen_image_2_1,z_image}/`、
+`scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
+`docs/develop/TODO.md`（名单由 6 改成 2 ✓）。
