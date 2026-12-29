@@ -4,6 +4,8 @@
 
 从仓库根目录执行。`HF` 指向[原始仓库](https://huggingface.co/netease-youdao/Confucius4-T3PO/tree/070c30dfbca9944f9bef52e0968334090e55e2b5)的本地副本，`MODEL` 指向[官方 GGUF](https://huggingface.co/netease-youdao/Confucius4-T3PO-GGUF/tree/86d1098305f8acf2f025d6c4359640fb657ec491)或从原始分片转换的单文件。每份权重使用独立的 `OUT` 目录，避免混用参考数据。脚本只在本机读取权重，HTTP 只访问回环地址。
 
+当前记录覆盖官方 Q5_K_M、转换的 Q4_K，以及验证后清理的 Q4_0、Q6_K。Q6_K 在临时内存盘中完成整模与入口验证，随后销毁；逐位置指标已保留在[明细](metrics.csv)，[实测记录](validation.md)说明范围。
+
 ## 准备
 
 使用 Python 3.12、Transformers 4.51.3、PyTorch 2.9.1、safetensors、numpy、httpx、jinja2。有道仓库和 llama.cpp 分别固定到[上游同传实现](https://github.com/netease-youdao/Confucius4-T3PO/tree/0ac9d0c806f8f139ebaa83d394ffbd5057ff3ae3)和官方 GGUF 的[转换版本](https://github.com/ggml-org/llama.cpp/tree/5202104b59ada9005db079eea43882a2b7bf5802)。以下命令在临时目录编译只读参考副本，沿用仓库中已有的 llama.cpp 通用 logits 探针。
@@ -80,6 +82,7 @@ done
 - `fixtures.py` 调用官方提示词和 Hugging Face tokenizer。Rust 回放测试对五种输入逐个核对完整 ID 序列，含空白、非 ASCII、历史分隔符和中英混排。三个生成用例还由 llama.cpp 再次独立分词。
 - `hf_reference.py` 逐层调用 Transformers 的 Qwen2DecoderLayer。BF16 原权重扩展为 FP32，用因果掩码一次算出指定位置的 logits，不使用量化或 KV 缓存。成功后写入 `hf-cases.json`，用于核对输入。以此为参考的 `quality.json` 在 KV 目录下表示 llama.cpp 的漂移，在策略目录下表示 Rust 的漂移。数值同时反映存储精度、激活、KV 和实现的差别。
 - `verify.py` 在固定前缀上比较同权重、同 KV 的 152064 维原始 logits。另算一次提示词和已生成 ID 的重复惩罚，单字等待用例再核对强制重试。每步以相对 L2、余弦、KL 和选择的 ID 验收。输出 `metrics.json`、`dispatch.json`，超阈值返回非零。`llama/inputs.json` 绑定 GGUF 和用例的 SHA-256 与 KV 类型。更换输入后要重新生成参考。
+- 外接 exFAT 上曾出现 mmap 的 `SIGBUS`。临时参考副本可将 `llama_model_params.load_mode` 设为 `LLAMA_LOAD_MODE_NONE` 顺序读取；这只改变参考程序的加载方式，不改动模型、算法或误差门槛。Rust 仍通过正式加载路径读取同一文件。
 - `entries.py` 在本机启动真实 CLI 和 HTTP 服务，核对中译英、英译中、等待和续译、三档延迟、多轮历史、固定种子采样、普通 chat、JSON、SSE、官方 Python 客户端、错误请求以及单项和分组 JEV。对照固定短句和分段状态，输出 `entries/entries.json`。协议一致性与指定短句的译文匹配分别记录。官方客户端调用同一 Rust 后端，只独立验证协议。数值参考来自前两项。
 - 先运行 CPU 回放，再运行 Auto 和严格 Vulkan。探针发现当前目录下有 CPU 结果时，另按上述阈值直接比较设备与 CPU 的 logits 和 token，写入 `vs_cpu.json`。
 - `replay.log` 和入口的各个 `*.log` 保存运算分发。`scope=decoder backend=Cpu` 描述主机解码循环，投影实际位置查 `scope=host_linear` 及 `device_cumulative`。无驱动测试可仅对测试子进程设置 `VK_DRIVER_FILES` 和 `VK_ICD_FILENAMES` 指向不存在的 ICD 清单。
