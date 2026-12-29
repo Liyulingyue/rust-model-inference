@@ -389,6 +389,113 @@ f32 里不精确，累加顺序看得出来。**Q8_0 反而是精确的那一个
 `shaders/glsl/bias_gelu_exact.comp`、`shaders/glsl/attention_exact.comp`、
 `shaders/glsl/exp_exact.glsl`、`docs/develop/QWEN3_ASR.md` §4.8。
 
+### 1.16 `_ggml` 的账本要机器对账：文档里的数字自己会过期，而「同名不同义」是它的默认形态
+
+（roadmap 里那条「`_ggml` 后缀函数的收口」结案）
+
+**现象**：`docs/develop/GGML_PARITY_BOUNDARY.md` 有一张表，登记仓库里所有 `_ggml`
+后缀的函数（复刻上游 ggml / llama.cpp **累加结构**的那些），表头写着它自己的规矩：
+
+> **表里没有的 `_ggml` 函数一律视为未登记。**
+
+这条规矩**是用手执行的** ⇒ 表和代码各走各的。2026-12-29 对账时量到四类漂移：
+
+| 漂移 | 量到的 |
+| --- | --- |
+| 表里的数字过期 | 表写「**55 个** `_ggml` 函数、分布在 18 个文件」，代码里实际是 **41 个 / 17 个文件**（2026-12-11 复核过一次，之后代码又动过：falcon 那三份没有调用点的副本删了、两个函数改了名，**表没跟**） |
+| 生产函数没登记 | `gelu_ggml_f16_approx_mul_inplace` 一族三份**从来没进过表**（它是 **opt-in**：gemma4 明确不用它 —— 它的 pinned oracle 是逐位的，那点 ~1e-7 的漂移会出现在 softmax 之前的 logits 里） |
+| 表里的函数不存在 | `record_quantize_q8_k_ggml` 是 `src/vulkan/ops.rs` 里的**测试辅助函数**（`#[cfg(test)]`），按口径不进普查 |
+| 同名不同义 | `dot_f32_ggml` 有两份（ops 层与 kernel/f32 层），`dot_f16_ggml` 有两份（ops 层与 falcon 层），**签名与算术都不同**；`forward_f32_rows_ggml` 也有两份（F16 kernel 的方法与 f32 模块的自由函数） |
+
+⇒ 这四类漂移**编译器看不见、测试套件也看不见**：表是文档，代码是代码。
+
+⇒ **顺带量到一件把「同名不同义」讲透的事**：清单里数的是「**不同的名字**」，不是
+「实现」。`main` 上是 **41 个名字 / 48 处定义** —— 两对同名函数各占一行，被折叠成
+了一个名字 ⇒ **清单里的数字从来就没能区分「41 个名字」和「41 个实现」**。
+改完名之后同一份普查是 **43 个名字 / 48 处定义**（差的 2 个正是那两对）。
+⇒ **一个按名字计数的清单，天然看不见「同名不同义」** —— 这就是那道「一个名字住在
+几个文件时，表必须用一行把它们列在一起」的检查要单独立一条的原因。
+
+**怎么修**：把表变成**机器对账**的。`scripts/ggml_audit.py --check` 做四件事 ——
+① 生产代码里的 `_ggml` 函数（口径：排除 `#[cfg(test)]` 块与 `tests.rs` /
+`*_tests.rs`，GLSL 那边的 `exp_ggml4` / `silu_ggml4` 也算进来，格式辅助名按名字排除）
+必须**都在表里**；② 表里的名字必须**在代码里**；③ 一个名字住在几个文件时，表必须
+**用一行**把它们列在一起（两行 = 读者只会读到其中一行）；④ 引言里那个「N 个 / M 个
+文件」的数字必须与普查一致。CI 里多了一道 `ggml-audit`（与 `todo-audit` /
+`default-audit` 同款）。
+
+⇒ **顺带得到一条更值钱的规矩**：这张表原本还有一句「复核口径」和一条 `grep` 命令，
+但**命令与口径都是手写的** ⇒ 口径一变，命令就过期。**把口径写进脚本**（而不是留在
+文档里）才有一致性。
+
+**roadmap 真正要的那件事：逐条评估能不能迁回默认入口**。结论分三类：
+
+1. **nemotron 专属的那一组 ⇒ 保留**，理由是**具体的**（不是「为了对齐 ggml」）：
+   - `silu_ggml` / `silu_ggml_inplace`：aarch64 上 nemotron 的 SSM 分支与 oracle
+     **逐位**（52 层 × 6 步，`NEMOTRON3_NANO_30B_MOE.md` §B5）⇒ 不用它，那份记录
+     就不再是同一个东西。
+   - `softmax_ggml_inplace`：这是**行为**对齐 —— 被掩掉的列必须**恰好**贡献 0。
+   - `src/ops/kernel/f32/ggml.rs` 那一组（stride / padded 的 `kqv`）：同一份 52×6
+     的记录依赖它。
+2. **「两份实现」⇒ 不是重复实现，是上游的**两条**路径**：
+   - `matmul_q8_0_vs_q8_0_ggml` 复刻 ggml 的 **NEON** 分支（4 个 lane 累加器、两个
+     block 交错），falcon 本地那份复刻 **AVX2** 分支（每个 block 一个 f32 累加器）
+     ⇒ 上游本来就有两个实现，两份都要留。
+   - falcon 的 `rms_norm_ggml`（标量 f64 平方和）与共享的 `rms_norm`（每 8 个一组
+     树形归约）**不同** ⇒ 不能合并。
+3. **没有调用点的那一支 ⇒ 保留 + 把契约钉住**：F16 kernel 的
+   `forward_prepared_ggml` 与 `forward_f32_rows_ggml` 唯一的用户是 Jina v5 Omni
+   音频塔，而那座塔实测对齐的行为收益是 **0**（余弦 0.9999987，代价是 mel 少一次
+   FMA 融合与一个更不准的方差）⇒ 塔退回仓库自己的算术。
+
+   ⇒ **但那条测量是「那座塔」的性质，不是「这份能力」的性质**：一个 pinned oracle
+   是逐位的模型（gemma4 的就是 —— 它的注释写着那点 ~1e-7 的漂移会出现在 softmax
+   之前的 logits 里）需要上游那个 F16 舍入 ⇒ **能力留着**，契约由一条新测试钉住
+   （`the_f16_ggml_projection_rounds_the_activation_to_f16`：ggml 那条路把激活舍入到
+   F16，默认那条路不）。
+
+   ⇒ 这一条是**这一轮改出来的**（第一版把那支删了，理由写的是「没有调用点」），
+   而同一族里 `sum_sq_centered_f32_ggml`（同样没有调用点）与
+   `gelu_ggml_f16_approx_mul_inplace`（同样没有调用点）都被留着、也都**有测试钉住
+   契约** ⇒ **「没有调用点」不是删除的理由，「没有测试钉住契约」才是。**
+   仓库自己的「允许引入的四种情况」里就写着**精确数值测试**这一条：一个 `_ggml`
+   函数只要有一条测试钉住它的位级契约，它就站得住（哪怕今天没有模型用它）。
+
+**两个同名函数的差，必须**测**，不能靠记忆写**。表里原来那句「falcon 的
+`dot_f16_ggml` 是 4 个 f32 累加器 + f64 尾巴；ops/ 层那支是单累加器 + f32 尾巴」
+**是错的** —— 「单累加器 + f32 尾巴」说的是 `dot_f16_f16_bytes_avx2`（**非** ggml 的
+那一支）；ggml 那支同样是 4 个累加器 + f64 尾巴。实测（本机 x86-64）：
+
+| 对 | `n ≥ 32` | `n < 32` |
+| --- | --- | --- |
+| `ops::dot::dot_f16_ggml` vs falcon `dot_f16_ggml_scalar_tail` | **逐位相同** | 回落不同（ops 落回仓库自己的 8-wide AVX2 dot，falcon 落回标量 f64）⇒ 实测 `n = 31` 差 1 ULP |
+| `ops::dot::dot_f32_ggml` vs kernel/f32 `dot_f32_ggml_neon_order` | 不同（x86 AVX2 的 4 个 256-bit 累加器 vs aarch64 的 4 个 4-lane 累加器）⇒ 实测 `n = 16 / 32 / 33` 差 1 ULP；aarch64 上两者等价 | |
+
+⇒ 三条测试把这张表钉住（`the_two_f16_ggml_dots_agree_from_32_elements_on`、
+`the_two_f16_ggml_dots_diverge_below_32_elements`、
+`the_two_f32_ggml_dots_are_different_orders`）。
+
+**⇒ 教训**：**「没有调用点」与「该删」不是同一件事** —— 该删的是**没有测试钉住
+契约**的那种。能力（capability）与用户（user）是两回事：今天没有模型用它，不等于
+明天没有模型需要它；而**一条钉住位级契约的测试**就是它站得住的理由（仓库的四种
+允许情况里就有「精确数值测试」）。⇒ **删之前先问「它的契约有没有测试」**，而不是
+问「它有没有调用点」。
+
+**⇒ 教训**：**两个同名函数各自是什么算术，是可以测的，不该靠文档记住** —— 这一节
+原来有两句错的描述（一句把 ggml 那支说成非 ggml 那支，一句把 4 个累加器说成单
+累加器），而十个行的测试就能把它们抓住。⇒ **文档里凡是「A 与 B 不同」这种断言，
+都要配一条钉住它的测试**；不然它就是一条会腐烂的散文。
+
+⇒ **名字要自己说清是哪条路径**：两处同名函数都改了名 ——
+`src/ops/kernel/f32/ggml.rs::dot_f32_ggml` ⇒ **`dot_f32_ggml_neon_order`**（复刻的是
+上游 aarch64 那条），falcon 的 `dot_f16_ggml` ⇒ **`dot_f16_ggml_scalar_tail`**（复刻的是
+AVX2 那条、回落是标量）。⇒ **同名不同义的代价由改名消掉，而不是由注释消掉**。
+
+**关联**：`docs/develop/GGML_PARITY_BOUNDARY.md`（账本与口径）、
+`scripts/ggml_audit.py`（机器对账）、`.github/workflows/ci.yml` 的 `ggml-audit`、
+`src/ops/kernel/f32/ggml.rs`、`src/ops/kernel/f16/mod.rs`、`src/ops/kernel/trait_.rs`、
+`src/models/falcon_h1/trunk/forward.rs`、`src/ops/matmul_tests.rs`。
+
 ---
 
 ## 2. 对拍方法论

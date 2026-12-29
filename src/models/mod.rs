@@ -80,6 +80,7 @@ pub mod vela3;
 pub mod vibevoice_asr;
 pub mod voxcpm2;
 pub mod voxlock;
+pub mod wall_brain;
 pub mod wevisone_vl;
 pub mod xing4_0;
 pub mod yue2;

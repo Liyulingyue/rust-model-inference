@@ -23,6 +23,9 @@ impl<'a> HybridTextModel<'a> {
             .metadata("general.architecture")
             .and_then(|value| value.to_string_val())
         {
+            Some("qwen35") if crate::models::wall_brain::is_model(source) => {
+                Ok(Self::Qwen35(crate::models::wall_brain::load(source)?))
+            }
             // `qwen35moe` rides the shared trunk: the attention and SSM tensors
             // match `qwen35` and only the FFN differs, which the trunk's MoE
             // hook carries.

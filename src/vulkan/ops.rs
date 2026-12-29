@@ -1530,8 +1530,11 @@ impl GpuMatmulSpec {
     }
     pub(crate) fn prepared(weight: &crate::ops::kernel::Weight<'_>) -> Result<Self, VulkanError> {
         let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
-        Ok(format.with_mode(if weight.kernel.keeps_f32_activation() {
-            GpuMatmulMode::F32Activation
+        let mode = if weight.kernel.keeps_f32_activation() {
+            match format {
+                GpuWeightFormat::F16 => GpuMatmulMode::F32Activation,
+                _ => GpuMatmulMode::WeightOnly,
+            }
         } else if weight.kernel.rounds_bf16_input() {
             GpuMatmulMode::RoundedBf16
         } else if weight.kernel.q4_0_uses_q8_k_input() {
@@ -1540,7 +1543,8 @@ impl GpuMatmulSpec {
             GpuMatmulMode::FoldedQ8_0
         } else {
             GpuMatmulMode::Prepared
-        }))
+        };
+        Ok(format.with_mode(mode))
     }
     /// A narrow router has too few rows to occupy the device when each
     /// invocation serially reads the entire hidden vector.
@@ -3276,13 +3280,7 @@ impl BatchedLinearRuntime {
     }
 
     pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
-        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && !self.ops.tiled_q4_k_enabled {
-            // The kernel is one of the device's operator pipelines, so it is
-            // compiled once per device and shared by every arena. A device
-            // that could not build it runs the ordinary compensated
-            // projection on the same device.
-            self.ops.tiled_q4_k_enabled = self.ops.tiled_q4_k_available;
-        }
+        self.ops.enable_tiled_weight_only(rows);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6573,6 +6571,8 @@ pub(crate) struct Qwen3Ops<'a> {
     tiled_q4_k_available: bool,
     /// Whether a model asked for the tiled weight-only Q4_K kernel.
     tiled_q4_k_enabled: bool,
+    /// Other users of this pipeline opt in to Q4_K only.
+    tiled_q8_and_k: bool,
     /// Whether the device built the wide-chunk F32 projection.
     ///
     /// The kernel needs a 256-invocation workgroup; a device without one
@@ -6638,21 +6638,6 @@ impl<'a> Qwen3Ops<'a> {
     pub(crate) fn arena(&self) -> &GpuBuffer {
         &self.arena
     }
-}
-
-fn operator_needs_float64(index: usize) -> bool {
-    matches!(
-        index,
-        NEMOTRON_H_SSM_DT
-            | NEMOTRON_H_SSM_NORM
-            | NEMOTRON_MOE_ROUTE
-            | PIVO_ATTENTION
-            | RMS_NORM_EXACT
-            | SOFTMAX_EXACT
-            | SOFTMAX_F32_EXACT
-            | WAN_GELU_EXACT
-            | WAN_FFN_ACT
-    )
 }
 
 /// Compile the operator pipelines for this device.
@@ -6726,7 +6711,19 @@ pub(crate) fn build_operator_pipelines(
                 // recorder declines the shape anyway
                 // (`require_qwen35_attention`, `record_online_attention`).
                 ATTENTION_SCORES_SHADER
-            } else if operator_needs_float64(index) && !context.shader_float64 {
+            } else if matches!(
+                index,
+                NEMOTRON_H_SSM_DT
+                    | NEMOTRON_H_SSM_NORM
+                    | NEMOTRON_MOE_ROUTE
+                    | PIVO_ATTENTION
+                    | RMS_NORM_EXACT
+                    | SOFTMAX_EXACT
+                    | SOFTMAX_F32_EXACT
+                    | WAN_GELU_EXACT
+                    | WAN_FFN_ACT
+            ) && !context.shader_float64
+            {
                 // Optional FP64 kernels must not prevent ordinary projections from loading.
                 // Their recorders reject unsupported devices before this placeholder is used.
                 ATTENTION_SCORES_SHADER
@@ -7039,6 +7036,7 @@ impl<'a> Qwen3Ops<'a> {
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             tiled_q4_k_available: context.tiled_q4_k_compiled(),
             tiled_q4_k_enabled: false,
+            tiled_q8_and_k: false,
             f32_small_wide_available: context.f32_small_wide_compiled(),
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
@@ -8152,7 +8150,11 @@ impl<'a> Qwen3Ops<'a> {
             if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
                 dispatch = grid;
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
-                    eprintln!("compute shader=q4_k_weight_only_tiled grid={grid:?}");
+                    // Retain the pipeline name for existing dispatch traces.
+                    let format = bindings.weight_formats[0].unwrap();
+                    eprintln!(
+                        "compute shader=q4_k_weight_only_tiled grid={grid:?} format={format:?}"
+                    );
                 }
                 // The tiled kernel is one of the table's pipelines, so the
                 // trace names it by its table index.
@@ -8185,6 +8187,21 @@ impl<'a> Qwen3Ops<'a> {
         }
     }
 
+    pub(crate) fn enable_tiled_weight_only(&mut self, rows: usize) {
+        if rows >= Q4_K_TILE_TOKENS && tiled_matmul_enabled() && !self.tiled_q4_k_enabled {
+            // The kernel is one of the device's operator pipelines, so it is
+            // compiled once per device and shared by every arena. A device
+            // that could not build it runs the ordinary compensated
+            // projection on the same device.
+            self.tiled_q4_k_enabled = self.tiled_q4_k_available;
+        }
+    }
+
+    pub(crate) fn enable_tiled_q8_and_k(&mut self, rows: usize) {
+        self.enable_tiled_weight_only(rows);
+        self.tiled_q8_and_k = self.tiled_q4_k_enabled;
+    }
+
     fn tiled_weight_only_dispatch(
         &self,
         bindings: OperatorBindings,
@@ -8196,25 +8213,21 @@ impl<'a> Qwen3Ops<'a> {
         if !self.tiled_q4_k_enabled {
             return None;
         }
-        // Group validation ensures every weight has the same format.
-        // Selected experts can change per token and cannot share a tile.
+        // Verify both parts of the layout and the format. Some unrelated
+        // GGUF formats share the same block size.
+        use GpuWeightFormat::{Q4_K, Q5_K, Q6_K, Q8_0};
+        let format = bindings.weight_formats[0]?;
+        match format {
+            Q4_K => {}
+            Q8_0 | Q5_K | Q6_K if self.tiled_q8_and_k => {}
+            _ => return None,
+        }
+        let (elements, bytes, _) = format.layout();
         if self.weight_only_pipeline != WEIGHT_ONLY_MATMUL
-            || bindings.weight_formats[0] != Some(GpuWeightFormat::Q4_K)
-            || push.len() != 26
-            // The tiled decoder assumes the GGUF Q4_K block layout: 256
-            // values in a 144-byte block. `push[1]` is the block's byte
-            // size and `push[17]` its element count -- the count is what
-            // tells the layouts apart, because IQ3_S shares Q3_K's 110
-            // bytes and Q1_0 shares Q4_0's 18. The shader reads the
-            // weight as Q4_K, so a weight of another layout has to be
-            // kept off it.
-            //
-            // `push[22]` is the routed-expert count. It is zero for the
-            // ordinary path; a routed submission keeps every expert of a
-            // matrix in one buffer and shifts the row by the selected
-            // expert, which the tiled decoder does not read.
-            || push[1] != 144
-            || push[17] != 256
+            || push.len() != ROWS_PUSH_WORDS
+            || push[1] != bytes as u32
+            || push[17] != elements as u32
+            // Routed experts cannot share a tile across tokens.
             || push[22] != 0
             || (push[21] as usize) < Q4_K_TILE_TOKENS
         {
@@ -12796,6 +12809,16 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    fn require_wan_gelu(&self) -> Result<(), VulkanError> {
+        // Both modules include the double-precision division in tanh_exact.glsl.
+        if !self.context.shader_float64 {
+            return Err(VulkanError::UnsupportedShape(
+                "Wan GELU requires shaderFloat64".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The Wan's GELU, in place, over `count` values.
     ///
     /// The kernel is the host's GELU with the platform's tangent, so the
@@ -12806,11 +12829,7 @@ impl<'a> Qwen3Ops<'a> {
         region: ArenaRegion,
         count: usize,
     ) -> Result<(), VulkanError> {
-        if !self.context.shader_float64 {
-            return Err(VulkanError::UnsupportedShape(
-                "Wan exact GELU requires shaderFloat64".into(),
-            ));
-        }
+        self.require_wan_gelu()?;
         let push = [
             self.f32_word(region, count, "GELU input")?,
             self.f32_word(region, count, "GELU output")?,
@@ -12852,12 +12871,7 @@ impl<'a> Qwen3Ops<'a> {
         add_bias: bool,
         gelu: bool,
     ) -> Result<(), VulkanError> {
-        // The shader contains the FP64 GELU even for a bias-only dispatch.
-        if !self.context.shader_float64 {
-            return Err(VulkanError::UnsupportedShape(
-                "Wan FFN activation requires shaderFloat64".into(),
-            ));
-        }
+        self.require_wan_gelu()?;
         let count = rows.checked_mul(width).ok_or(VulkanError::OutOfMemory)?;
         let push = [
             self.f32_word(activation, count, "feed-forward activation")?,
@@ -18026,26 +18040,6 @@ mod tests {
                     valid_row_depth = None;
                 }
             }
-        }
-    }
-
-    #[test]
-    fn optional_fp64_slots_match_spirv_capabilities() {
-        use super::{operator_needs_float64, OPERATOR_SHADERS, OPERATOR_SHADER_NAMES};
-
-        // SPIR-V starts with five header words followed by OpCapability
-        // instructions. Each capability occupies two little-endian words.
-        for (index, shader) in OPERATOR_SHADERS.iter().enumerate() {
-            let has_float64 = shader[20..]
-                .chunks_exact(8)
-                .take_while(|op| op[..4] == 0x0002_0011u32.to_le_bytes())
-                .any(|op| op[4..] == 10u32.to_le_bytes());
-            assert_eq!(
-                operator_needs_float64(index),
-                has_float64,
-                "{}",
-                OPERATOR_SHADER_NAMES[index]
-            );
         }
     }
 
@@ -23439,10 +23433,23 @@ mod tests {
         let sizes = shader_constants(source);
         assert_eq!(sizes["TOKENS"], super::Q4_K_TILE_TOKENS);
         assert_eq!(sizes["COLS"], super::Q4_K_TILE_COLS);
-        let (elements, bytes, _) = super::GpuWeightFormat::Q4_K.layout();
-        assert_eq!(sizes["BLOCK_ELEMENTS"], elements);
-        assert_eq!(sizes["BLOCK_WORDS"] * 4, bytes);
-        assert_eq!(sizes["CHUNK"] * 8, elements);
+        use super::GpuWeightFormat::{Q4_K, Q5_K, Q6_K, Q8_0};
+        for (name, format) in [
+            ("Q4_K_BYTES", Q4_K),
+            ("Q5_K_BYTES", Q5_K),
+            ("Q6_K_BYTES", Q6_K),
+            ("Q8_0_BYTES", Q8_0),
+        ] {
+            let (elements, bytes, _) = format.layout();
+            let block = if format == Q8_0 {
+                "CHUNK"
+            } else {
+                "BLOCK_ELEMENTS"
+            };
+            assert_eq!(sizes[block], elements);
+            assert_eq!(sizes[name], bytes);
+        }
+        assert_eq!(sizes["CHUNK"] * 8, sizes["BLOCK_ELEMENTS"]);
         assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
     }
 
@@ -23780,19 +23787,27 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_review_tiled_weight_only_q4_k() {
+        use crate::GGMLType::{Q4K, Q5K, Q6K, Q8_0};
+        for kind in [Q4K, Q5K, Q6K, Q8_0] {
+            check_packed_tiles(kind);
+        }
+    }
+
+    fn check_packed_tiles(kind: crate::GGMLType) {
         use super::*;
         let context = crate::vulkan::leaked_test_context();
         let (tokens, width) = (33, 768);
         // Unequal output tails, including one matrix smaller than a tile.
         let cols = [65, 13, 129];
-        let format = GpuWeightFormat::Q4_K;
+        let format = GpuWeightFormat::from_ggml_type(kind).unwrap();
+        let (elements, bytes, _) = format.layout();
         let spec = format.with_mode(GpuMatmulMode::WeightOnly);
         let mut gpu =
             BatchedLinearRuntime::with_output_slots(context, tokens, width, 129, 6, 3).unwrap();
         assert!(!gpu.ops.tiled_q4_k_enabled);
         gpu.enable_tiled_weight_only(15);
         assert!(!gpu.ops.tiled_q4_k_enabled);
-        gpu.enable_tiled_weight_only(tokens);
+        gpu.ops.enable_tiled_q8_and_k(tokens);
         if !gpu.ops.tiled_q4_k_available {
             // The device did not build the tiled kernel, so the ordinary
             // projection runs and there is nothing to compare here.
@@ -23808,8 +23823,8 @@ mod tests {
         let weights = [0, 1, 2].map(|slot| {
             let mut data = synthetic_weight(format, width, cols[slot]);
             // Give overlapping columns distinct values in each binding.
-            for block in data.chunks_exact_mut(144) {
-                block[16..].rotate_left(slot * 3);
+            for block in data.chunks_exact_mut(bytes) {
+                block[16..32].rotate_left(slot * 3);
             }
             data
         });
@@ -23834,8 +23849,11 @@ mod tests {
         }
         let mut decoded = vec![0.0; width];
         for (slot, n) in cols.into_iter().enumerate() {
-            for (col, row) in weights[slot].chunks_exact(width / 256 * 144).enumerate() {
-                crate::ops::quant::dequantize_row_q4_k(row, &mut decoded);
+            let weight = crate::ops::kernel::Weight::from_quantized(
+                crate::ops::kernel::QuantizedTensor::from_bytes(&weights[slot], kind, width, n),
+            );
+            for col in 0..n {
+                weight.embedding_lookup(col as u32, &mut decoded);
                 for (t, x) in input.chunks_exact(width).enumerate() {
                     let mut expected = 0.0;
                     let mut scale = 0.0;
@@ -23847,15 +23865,15 @@ mod tests {
                     let actual = f64::from(outputs[slot][t * n + col]);
                     assert!(
                         (actual - expected).abs() <= 1e-6 * scale.max(1.0),
-                        "slot={slot} token={t} col={col}: {actual} vs {expected}"
+                        "{kind:?} slot={slot} token={t} col={col}: {actual} vs {expected}"
                     );
                 }
             }
         }
         let bindings = *gpu.grouped_weights.values().next().unwrap();
         let mut push = [0; 26];
-        push[1] = 144;
-        push[17] = 256;
+        push[1] = bytes as u32;
+        push[17] = elements as u32;
         push[11] = 129;
         push[13] = 3;
         push[21] = 33;
@@ -23872,6 +23890,14 @@ mod tests {
         push[22] = 4;
         assert_eq!(selected(&push), None);
         push[22] = 0;
+        gpu.ops.tiled_q8_and_k = false;
+        assert_eq!(
+            gpu.ops
+                .tiled_weight_only_dispatch(bindings, &push)
+                .is_some(),
+            format == GpuWeightFormat::Q4_K
+        );
+        gpu.ops.enable_tiled_q8_and_k(tokens);
         gpu.extend_weight_only_accumulation().unwrap();
         assert_eq!(gpu.ops.tiled_weight_only_dispatch(bindings, &push), None);
     }

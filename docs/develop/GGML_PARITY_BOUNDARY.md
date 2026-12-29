@@ -189,50 +189,66 @@ soft token 的 1.6e-3 放大了约 7 倍到最终 embedding 的 1.07e-2 ⇒ **�
 
 以下是**历史既有**，不是本次新增。它们的存在理由各不相同，收口方向也不同。
 
-**清单于 2026-12-08 与代码逐个对账，2026-12-11 复核数字**
-（`grep -rnE "fn [a-z0-9_]*_ggml" --include=*.rs src/`）。
-此前这张表只登记了 10 个函数名，生产代码里实际有 **55 个** `_ggml` 函数分布在 18 个文件；
-漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**量化器（CPU + 设备各一份）、
-falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的 linear 等。**表里没有的 `_ggml` 函数
-一律视为未登记**；新增 `_ggml` 函数时按本文档的规矩同步补这张表。
+**清单于 2026-12-08 与代码逐个对账，2026-12-11 复核数字，2026-12-29 改成机器对账**
+（`scripts/ggml_audit.py`，见下面的「对账命令」）。
+此前这张表只登记了 10 个函数名；2026-12-08 那轮把数字补到了 **55 个**（当时分布在
+18 个文件），漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**量化器
+（CPU + 设备各一份）、falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的 linear 等。
+**表里没有的 `_ggml` 函数一律视为未登记**；新增 `_ggml` 函数时按本文档的规矩同步补
+这张表。
+
+当前：生产代码里有 **43 个** `_ggml` 函数，分布在 17 个文件（2026-12-29 的普查）。
+**43 个是「不同的名字」，48 是「定义处」** —— 两者不等，差的那几处就是**同名**的
+函数（同一个名字住在两个文件里 ⇒ 算术不同）。这一点本身就是「同名不同义」会藏住
+的证据：`main` 上按名字数只有 **41 个**（48 处定义），两对同名函数各占一行，被折叠
+成了一个名字 ⇒ 清单里的数字从来就没能区分「41 个名字」和「41 个实现」。
+
+**2026-12-29 的那轮把「55 个 / 18 个文件」这个数字本身改掉了**：代码在 2026-12-11
+之后又动过（falcon 那份没有调用点的 `silu_ggml` / `softmax_ggml_inplace` / `v_expf_scalar`
+删掉了、两个同名函数改了名），而那张表没有跟着改 ⇒
+**文档自己写的数字与代码对不上，而且没有任何东西会发现**。
 
 复核口径：**排除 `#[cfg(test)]` 块与 `tests.rs` / `matmul_tests.rs` / `*_tests.rs`**，
 只数生产代码里的定义；`fn <name>_ggml…` 一律计入（包括 `pub(crate) fn`、
 `unsafe fn` 这类前缀），格式辅助名（`from_ggml` / `from_ggml_type` /
-`quantized_tensor_ggml_type_discriminator`）因为不以 `_ggml` 结尾，不计入。
+`quantized_tensor_ggml_type_discriminator`）是**格式转换**而不是算子，按名字排除。
+GLSL 那边的 `exp_ggml4` / `silu_ggml4` 也算进来（它们在 `shaders/glsl/exp_ggml.glsl`）。
 
-对账命令（改了 `_ggml` 函数后重跑；输出里**不在表中的名字**应当只剩测试函数与
-`from_ggml` / `from_ggml_type` / `quantized_tensor_ggml_type_discriminator` 这类
-**格式辅助**——测试函数的名字没有统一前缀，所以这一步要逐个看一眼）：
+对账命令（改了 `_ggml` 函数后重跑；**这条命令现在是 CI 的一道门**）：
 
 ```sh
-grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
-  | sed "s/fn //" | sort -u
+scripts/ggml_audit.py --check
 ```
+
+它做四件事：① 表里没有的生产 `_ggml` 函数（**未登记**）；② 表里有、代码里没有的
+（**表过期**）；③ 一个名字住在几个文件、而表没有**一行**把它们列在一起
+（**同名不同义**的坑）；④ 引言里那个「N 个 / M 个文件」的数字与普查对不上。
+另有一条「每行都要写清存在理由与收口方向」的检查——理由与方向都写在表里，
+脚本只检查它们**不是空的**。
 
 | 函数 | 位置 | 存在理由 | 收口方向 |
 | --- | --- | --- | --- |
-| `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
+| `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 个 256-bit 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价，也与 ggml 的 NEON 顺序等价） | **生产**：hy_simulmt 的 MoE 与注意力在用 ⇒ 保留。**评测结论（2026-12-29）：不迁回默认入口** —— 迁回去等于换一份归约顺序，会改 hy_simulmt 的数值，而它的 oracle 只能在别的机器上重跑（口径见 `COMPLETED_NOTES.md` §4.45）。另一个同名函数已改名，见「同名不同义」一节 |
 | `sum_sq_centered_f32_ggml` / `sum_sq_centered_f32_ggml_avx2` / `sum_sq_centered_f32_ggml_neon` | `src/ops/dot.rs` | 复刻 `ggml_vec_cvar_f32`：每 8（AVX2）/ 4（NEON）个平方先在 f32 lane 内归约，**只有每组的结果**才进入 f64 累加器；默认的 `sum_sq_centered_f32` 则把每个平方直接提升到 f64，更准但差一次舍入 | **不作默认**：Jina v5 Omni 音频塔曾用它与声明参考逐位对齐，实测那份对齐的行为收益是 0（余弦 0.9999987），代价是 mel 少一次 FMA 融合与一个更不准的方差 ⇒ 音频塔退回仓库自己的算术。**保留**为对拍/诊断用的 opt-in 入口（见上文「一条对齐的代价账」） |
-| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：`dot_f16_f16_bytes_ggml` 那支被 qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE 与 F16 kernel 用；`dot_f16_ggml` 那支只有 hy_simulmt 在用。falcon_h1 用的是**它自己那份**（下一行）⇒ 保留 |
+| `dot_f16_ggml` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约（**尾巴用 f64 累加**） | **生产**：`dot_f16_f16_bytes_ggml` 那支被 qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE 在用；`dot_f16_ggml` 那支只有 hy_simulmt 在用。falcon_h1 用的是**它自己那份**（`dot_f16_ggml_scalar_tail`，见下面 falcon 那一组）⇒ 保留。**评测结论（2026-12-29）**：两者在 `n ≥ 32` 上**逐位相同**（新测试 `the_two_f16_ggml_dots_agree_from_32_elements_on` 钉住），`n < 32` 的回落不同（实测 `n = 31` 差 1 ULP）⇒ **不是同一份实现，也不能互相替换** |
 | `gelu_ggml_f32` / `gelu_ggml_f16` / `gelu_ggml_f16_inplace` | `src/ops/activation/gelu.rs` | ggml 的 tanh GELU，保持乘法顺序且不用 FMA | **生产**：minicpmv / qwen35 / zdt 视觉塔、longcat / ernie_image / qwen_image_2_1 DiT、gemma4 trunk 在用 ⇒ 保留 |
-| `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
+| `gelu_ggml_f16_approx_mul_inplace` / `gelu_ggml_f16_approx_mul_inplace_avx2` / `gelu_ggml_f16_approx_mul_inplace_neon` | `src/ops/activation/gelu.rs` | 上一行那份的**向量化**变体：F16 gate 的舍入与 F16 结果的舍入都保留，只把 libm 的 `tanhf` 换成 Cephes 的 `tanh_approx`（对 libm 的最大绝对误差 1.8e-7）⇒ 与位级参照差在最后那一步 F16 存储的舍入 | **opt-in，当前没有生产调用点**（2026-12-29 核过调用点）：gemma4 明确**不用**它 —— 它的 pinned oracle 是逐位的，那点漂移（约 1e-7）会出现在 softmax 之前的 logits 里（`src/models/gemma4/trunk/forward.rs` 的注释写明「用不用是那个模型自己的决定」）。**保留**为可选入口。**2026-12-29 补登记**：这一族三份函数此前**没有登记**，而机器对账把它们抓了出来 |
+| `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | **保留**（nemotron 专属）：aarch64 上 nemotron 的 SSM 分支与 oracle **逐位**（52 层 × 6 步，`NEMOTRON3_NANO_30B_MOE.md` §B5），那份记录就是这条路径测出来的 ⇒ 不用它，那份记录就不再是同一个东西。**评测结论（2026-12-29）：不迁回默认入口** |
 | `exp_ggml_scalar` / `silu_ggml_inplace_neon` | `src/ops/activation/silu.rs` | 上面两个的内部实现（标量 exp / NEON 变体） | 随 `silu_ggml` |
-| `softmax_ggml_inplace` | `src/ops/softmax.rs` | 同上 | nemotron 专属 |
+| `softmax_ggml_inplace` | `src/ops/softmax.rs` | 同上 | **保留**（nemotron 专属）：这是**行为**对齐而不是数值对齐 —— 被掩掉的列必须恰好贡献 0（上游那里是 `exp(-inf)`），换成仓库自己的 softmax 就未必是 0 ⇒ 不用它会改 nemotron 的注意力输出 |
 | `softmax_ggml_neon` | `src/ops/softmax.rs` | `softmax_ggml_inplace` 的 NEON 实现 | 随 `softmax_ggml_inplace` |
-| `quantize_row_q8_k_ggml_into` | `src/ops/quant/mod.rs` | ggml 的**有符号** Q8_K 激活 scale 与 ties-to-even 舍入；2026-12-08 起它与标量路径**共用** `quantize_q8_k_block_signed`，是这份契约的唯一实现 | **生产**：ernie_image 在用 ⇒ 保留；两份实现已收敛 |
-| `record_quantize_q8_k_ggml` | `src/vulkan/ops.rs` | 设备端同一份 Q8_K 有符号量化契约（必须与 CPU 上一行逐位相同） | 随 CPU 那一行 |
-| `dot_f32_ggml` / `dot_f32_ggml_stride` / `dot_f32_ggml_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
-| `forward_f32_rows_ggml` / `matmul_f32_vs_f32_ggml` / `dot_f32_ggml_bytes` | `src/ops/kernel/f32/ggml.rs` | `forward_prepared_ggml` 的默认实现：按 ggml 的 NEON 归约顺序出行 | 随 nemotron 评估 |
-| `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | 见下方「注意」 |
-| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `kernel/{f32,f16,q8_0,vulkan}`） | nemotron trunk 的 matmul 入口；F16 那一支是 Jina v5 Omni 音频塔**曾经**用的投影入口（激活先舍入到 F16，再按 ggml 的 4 累加器归约） | nemotron 专属（**生产**）；F16 那一支**不作默认**（音频塔退回仓库自己的算术，见上文「一条对齐的代价账」），保留为对拍/诊断用的 opt-in 入口 |
+| `quantize_row_q8_k_ggml_into` | `src/ops/quant/mod.rs` | ggml 的**有符号** Q8_K 激活 scale 与 ties-to-even 舍入；2026-12-08 起它与标量路径**共用** `quantize_q8_k_block_signed`，是这份契约的唯一实现 | **生产**：ernie_image 在用 ⇒ 保留；两份实现已收敛。设备端同一份契约由 `src/vulkan/ops.rs` 里的 `record_quantize_q8_k_ggml` 记录 —— 那是**测试里的**辅助函数（`#[cfg(test)]`），按口径不进普查，所以它不再单独占一行 |
+| `dot_f32_ggml_neon_order` / `dot_f32_ggml_stride` / `dot_f32_ggml_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义；这一组是 ggml 的 **aarch64** 归约顺序（4 个 4-lane 累加器 + 树形归约），x86 上是它的标量转写 | **保留**（nemotron 专属）：aarch64 上 nemotron 与 oracle 逐位的那 52 层 × 6 步记录依赖它。**2026-12-29 改名**：它原来也叫 `dot_f32_ggml`，与 ops/ 层那支同名不同义（见「同名不同义」一节）⇒ 名字里现在带 `_neon_order`，说清它复刻的是哪条上游路径 |
+| `forward_f32_rows_ggml` / `matmul_f32_vs_f32_ggml` / `dot_f32_ggml_bytes` | `src/ops/kernel/f32/ggml.rs`（同名的那份在 `src/ops/kernel/f16/mod.rs`：F16 kernel 的**方法**，走 ggml 的 F16 dot，不是 NEON 顺序） | `forward_prepared_ggml` 的默认实现：按 ggml 的 NEON 归约顺序出行 | 随 nemotron 评估 ⇒ **保留**（同上，那 52 层 × 6 步的记录依赖它）。F16 kernel 那份是 **opt-in 能力**（见下一行的 F16 那一支） |
+| `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | **保留**（nemotron 专属）：它复刻的是 ggml 的 **NEON** 分支（4 个 lane 累加器、两个 block 交错）⇒ 与 falcon 本地那份（**AVX2** 分支）是**上游的两条不同路径**，不是两份重复实现 ⇒ 两份都要留 |
+| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `src/ops/kernel/f32/mod.rs`、`src/ops/kernel/f16/mod.rs`、`src/ops/kernel/q8_0/mod.rs`、`src/ops/kernel/vulkan.rs`） | nemotron trunk 的 matmul 入口 | **生产**（nemotron 专属）⇒ 保留。**F16 那一支是 opt-in 能力**：它唯一的用户是 Jina v5 Omni 音频塔，而那座塔实测对齐的行为收益是 0（余弦 0.9999987）⇒ 塔退回仓库自己的算术。**但那是那座塔的性质，不是这份能力的性质** —— 一个 pinned oracle 是逐位的模型（gemma4 的就是）需要上游那个 F16 舍入 ⇒ 能力留着，契约由 `the_f16_ggml_projection_rounds_the_activation_to_f16` 钉住（与 `sum_sq_centered_f32_ggml` 同一类） |
 | `apply_rope_ggml` | `src/models/gemma4/trunk/forward.rs` | Gemma 4 的 RoPE 要与 ggml 的 `ggml_rope_cache_init` + 融合旋转一致 | **生产**：gemma4 trunk ⇒ 保留 |
 | `precompute_ggml_f16` | `src/models/qwen3/vision/mod.rs` | 保留 GGML 的 F16 权重，并在每个 linear 边界对激活舍入 | **生产**：diffusion 入口 ⇒ 保留 |
 | `linear_into_ggml` / `matmul_q8_0_ggml` | `src/models/diffusion/z_image/mod.rs` | Z-Image 的 linear 路径要与 ggml 的乘法顺序和量化一致 | **生产**：Z-Image DiT ⇒ 保留 |
-| `run_matmul_ggml` / `q8_matmul_ggml` / `vec_dot_q8_0_q8_0_row_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地的 Q8_0 × Q8_0 matmul，用 ggml 的精确归约顺序 | **生产**：falcon_h1 ⇒ 保留；与 ops/ 层的 `matmul_q8_0_vs_q8_0_ggml` 是**两份实现** ⇒ 值得评估合并 |
-| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `ssm_scan_row_ggml` / `ssm_scan_row_ggml_avx2` / `rms_norm_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地副本：Mamba-2 的 scan 要与 `ggml_compute_forward_ssm_scan_f32` 逐步一致 | **生产**：falcon_h1 ⇒ 保留。与 ops/ 层同名函数的**语义不同**（falcon 的 `dot_f16_ggml` 是 4 个 f32 累加器 + f64 尾巴，更接近 ggml 的 `ggml_vec_dot_f16`；ops/ 层那支是单累加器 + f32 尾巴）⇒ **上提会改 hy_simulmt 的数值**，要换契约得在别的机器上重跑它的 oracle。本地副本原来的 `silu_ggml` / `softmax_ggml_inplace` / `v_expf_scalar` **没有任何调用点**（falcon 的激活与注意力走共享算子）⇒ 已删；其中 `v_expf_scalar` 与 ops/ 层的 `exp_ggml_scalar` 逐位相同（常量与 mul_add 顺序逐个核对过），删掉不丢东西 |
+| `run_matmul_ggml` / `q8_matmul_ggml` / `vec_dot_q8_0_q8_0_row_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地的 Q8_0 × Q8_0 matmul，用 ggml 的 **AVX2** 归约顺序（每个 block 一个 f32 累加器） | **opt-in 诊断路径，不是生产路径**（2026-12-29 更正）：默认走仓库自己的 `run_matmul`，这一支要 `RMI_FALCON_GGML=1` 或 `with_ggml_kernel` 才开 —— 表里原来写「生产」是错的。**保留**：它复刻的是 ggml 的 **AVX2** 分支，ops/ 层那支复刻的是 **NEON** 分支 ⇒ 上游的两条路径，两份都要留（**评测结论：不是重复实现**） |
+| `dot_f16_ggml_scalar_tail` / `dot_f16_ggml_scalar_tail_avx2` / `ssm_scan_row_ggml` / `ssm_scan_row_ggml_avx2` / `rms_norm_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地副本：`ssm_scan_row_ggml` 是 Mamba-2 的 scan，要与 `ggml_compute_forward_ssm_scan_f32` 逐步一致（递归会放大 1 ULP）；`dot_f16_ggml_scalar_tail` 是 ggml 的 F16 AVX2 顺序 + **标量 f64 尾巴**；`rms_norm_ggml` 是 ggml 的 rms_norm（标量 f64 平方和） | **生产**（falcon 的注意力与 norm 走它们）⇒ 保留。**2026-12-29 改名 + 更正**：① 原来也叫 `dot_f16_ggml`，与 ops/ 层那支同名 —— 实测两支在 `n ≥ 32` 上**逐位相同**、`n < 32` 的回落不同（差 1 ULP），**不是**文档原来写的「ops 那支是单累加器 + f32 尾巴」（那是 `dot_f16_f16_bytes_avx2`，不是 ggml 那支）⇒ 名字改成 `_scalar_tail`，说清它的回落是什么；② `rms_norm_ggml` 与共享的 `rms_norm` **不同**（共享那份额 8 个一组树形归约，这份额是标量 f64 累加）⇒ 不能合并。本地副本原来的 `silu_ggml` / `softmax_ggml_inplace` / `v_expf_scalar` **没有任何调用点** ⇒ 已删 |
 | `q5_0::neon::*` / `q5_1::neon::*` | `src/ops/kernel/q5_{0,1}/neon.rs` | **生产 kernel 本身**，被重写成 ggml 结构 | 见下方「注意」 |
-| `exp_ggml4` / `silu_ggml4` | `shaders/glsl/exp_ggml.glsl` | ggml 的 `ggml_v_expf`，Mamba-2 的 conv/gate 的 SiLU 必须与 CPU 的 `silu_ggml_inplace` 同一位，否则 1 ULP 会被 Mamba-2 递归放大。仓库自带的 `exp_approx_neon.glsl`（求值顺序不同）与 `exp_accurate.glsl`（更高阶多项式）都不是 ggml 的那一个 | nemotron 专属 |
+| `exp_ggml4` / `silu_ggml4` | `shaders/glsl/exp_ggml.glsl` | ggml 的 `ggml_v_expf`，Mamba-2 的 conv/gate 的 SiLU 必须与 CPU 的 `silu_ggml_inplace` 同一位，否则 1 ULP 会被 Mamba-2 递归放大。仓库自带的 `exp_approx_neon.glsl`（求值顺序不同）与 `exp_accurate.glsl`（更高阶多项式）都不是 ggml 的那一个 | **保留**（nemotron 专属）：与 CPU 那份 `silu_ggml_inplace` 是同一个契约的两端 |
 
 ### 注意：Q5_0/Q5_1 的 NEON kernel 是生产代码
 
@@ -247,24 +263,41 @@ NEON 实现（默认 dispatch 就走它）。它们之所以长成 ggml 的样�
 - 确认其他模型的既有 oracle 是否仍成立（跑一遍它们的 reference 测试）；
 - 若某个模型因此分叉，评估是它该跟着变，还是该给它保留旧结构。
 
-## 同名不同义：两处 `dot_f32_ggml`
+## 同名不同义：两对 ggml 的 dot，以及它们现在的名字
 
-仓库里有两个 `dot_f32_ggml`，**同名但签名与语义都不同**，读代码时注意区分：
+仓库里其实有**两组**同名不同义的函数。2026-12-29 两处都改了名 —— 名字自己说清
+复刻的是上游哪条路径，读代码的人不必再靠记忆区分：
 
-| 位置 | 签名 | 语义 |
-| --- | --- | --- |
-| `src/ops/dot.rs` | `dot_f32_ggml(a: &[f32], b: &[f32], n: usize) -> f32` | 通用算子层的 ggml 归约顺序；aarch64 上转发到 `dot_f32_neon` |
-| `src/ops/kernel/f32/ggml.rs` | `dot_f32_ggml(x: &[f32], y: &[f32]) -> f32` | 长度由 slice 决定；另有 `_stride` / `_stride_padded` 变体 |
+| 位置 | 现在的名字 | 签名 | 复刻的是上游哪条路径 |
+| --- | --- | --- | --- |
+| `src/ops/dot.rs` | `dot_f32_ggml` | `(a: &[f32], b: &[f32], n: usize) -> f32` | **x86 AVX2**：4 个 256-bit 累加器 + pairwise reduce；aarch64 上转发到 `dot_f32_neon`（默认那一份，与 ggml 的 NEON 顺序等价） |
+| `src/ops/kernel/f32/ggml.rs` | `dot_f32_ggml_neon_order` | `(x: &[f32], y: &[f32]) -> f32` | **aarch64 NEON**：4 个 4-lane 累加器 + 树形归约；x86 上是它的标量转写；另有 `_stride` / `_stride_padded` 变体 |
+| `src/ops/dot.rs` | `dot_f16_ggml` | `(a: &[u16], b: &[u16], n: usize) -> f32` | ggml 的 **F16 4 累加器 AVX2** 归约，尾巴用 f64 累加；`n < 32` 时回落到仓库自己的 8-wide AVX2 dot，aarch64 上回落到 NEON |
+| `src/models/falcon_h1/trunk/forward.rs` | `dot_f16_ggml_scalar_tail` | `(a: &[u16], b: &[u16], n: usize) -> f32` | **同一份 AVX2 归约**，但回落是标量 f64 累加（`n < 32` 与所有非 x86 目标） |
 
-**aarch64 上两者等价**（都走 `dot_f32_neon` 的 4 累加器结构）；**x86 上不等价**
-（前者 4 个 256-bit 累加器 + pairwise reduce，后者单累加器）。
+**F32 那组**：**aarch64 上两者等价**（都走 4 个 4-lane 累加器 + 树形归约的结构）；
+**x86 上不等价**（前者 4 个 256-bit 累加器，后者是 4 个 4-lane 累加器的标量转写）
+—— 实测在 `n = 16 / 32 / 33` 上差 1 ULP
+（`the_two_f32_ggml_dots_are_different_orders`）。
+⚠️ 这一节原来写后者是「单累加器」，**那是错的**：它的标量转写同样是 4 个 4-lane
+累加器 + 树形归约。
 
-**falcon_h1 又带了一套本地副本**（`src/models/falcon_h1/trunk/forward.rs`）：
-`dot_f16_ggml` / `rms_norm_ggml` / `ssm_scan_row_ggml` 与 ops/ 层的同名函数
-**语义不同** —— falcon 的 `dot_f16_ggml` 是 4 个 f32 累加器（32 宽一组）加
-`(acc0+acc2)+(acc1+acc3)` 归约、尾巴用 f64 累加；ops/ 层那支是单累加器加 f32 尾巴。
-falcon 之所以带本地副本，是因为它要与
-`ggml_compute_forward_ssm_scan_f32` 逐步一致（Mamba-2 的递归会放大 1 ULP）。
+**F16 那组**（这一节原来没有，因为它被当成了 falcon 的一段）：两支在 `n ≥ 32` 上
+**逐位相同**（`the_two_f16_ggml_dots_agree_from_32_elements_on`），`n < 32` 的回落
+不同 ⇒ 实测 `n = 31` 差 1 ULP
+（`the_two_f16_ggml_dots_diverge_below_32_elements`）。
+⚠️ 文档原来写「ops/ 层那支是单累加器 + f32 尾巴」，**那是错的**：那是
+`dot_f16_f16_bytes_avx2`（**非** ggml 的那一支）；ggml 那支同样是 4 个累加器 +
+f64 尾巴。
+⇒ 两支**不是**同一份实现，**也不能互相替换**：换过去会改 hy_simulmt 或 falcon 的
+数值，而它们的 oracle 只能在别的机器上重跑 ⇒ 保留两份，名字改成能看出回落的那一个。
+
+**falcon_h1 还带着 `rms_norm_ggml` / `ssm_scan_row_ggml`**（`src/models/falcon_h1/trunk/forward.rs`）：
+`rms_norm_ggml` 是 ggml 的 rms_norm（**标量 f64 平方和** + f32 的 mean/scale），
+与共享的 `rms_norm`（每 8 个一组树形归约）**不同** ⇒ 不能合并；
+`ssm_scan_row_ggml` 是 Mamba-2 的 scan，要与
+`ggml_compute_forward_ssm_scan_f32` 逐步一致（Mamba-2 的递归会放大 1 ULP），
+共享层没有对应的一份 ⇒ 留在 falcon。
 
 它原来还带着 `silu_ggml` / `softmax_ggml_inplace` 两个同名函数 —— **这两个从来没有
 调用点**（falcon 的激活走 `crate::ops::silu`，注意力走自己的路径），而文档上一度把
@@ -548,9 +581,17 @@ Vulkan 侧的 `shaders/glsl/qwen35_recurrent_conv.comp` 始终用上游的新公
 - **新增代码不得再引入 `_ggml` 函数**，除非命中上表四种情况之一。
 - **对既有 `_ggml` 函数**，若其存在理由已消失（例如对拍已完成、模型已验证），
   评估把调用点迁回默认入口，让 `_ggml` 路径自然消亡。
+  ⚠️ **「存在理由已消失」不是「今天没有调用点」** —— 2026-12-29 那轮量到：
+  F16 kernel 的 ggml 分支、`sum_sq_centered_f32_ggml`、
+  `gelu_ggml_f16_approx_mul_inplace` **都没有生产调用点**，但它们的**契约都有
+  精确数值测试钉住** ⇒ 一律**保留**（一个 pinned oracle 是逐位的模型随时需要它们）。
+  **该删的是「既没有调用点、又没有任何测试钉住契约」的那种**（那种才是死代码）。
+  ⇒ 删之前先问「它的契约有没有测试」，而不是问「它有没有调用点」。
 - **无法迁移的**（例如上游行为确实依赖该结构），在上表补一行「为什么绕不开」，
   避免下一个人重新纠结。
-- **新增 `_ggml` 函数时**，同步更新上表。
+- **新增 `_ggml` 函数时**，同步更新上表 —— 现在这一步**由机器拦**：
+  `scripts/ggml_audit.py --check` 会报出「未登记」「表过期」「同名不同义」
+  「数字过期」，CI 的 `ggml-audit` 一道门跑它。
 
 ## 相关文档
 
