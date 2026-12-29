@@ -12,7 +12,7 @@
 //! and pairwise reduction) is transcribed from `vec_dot_*_avx2` and the
 //! parity tests in `kquant_i32_first` pin it against the canonical order.
 //!
-//! Kept as a test-only probe: on Xeon Silver 4410Y these kernels measured
+//! Kept as a test-only probe: on this AVX-512 host these kernels measured
 //! 0.81-0.82x the AVX2 path across all probe shapes (see COMPLETED_NOTES
 //! §4.83), so they are deliberately not wired into the dispatch.
 

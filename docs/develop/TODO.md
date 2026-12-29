@@ -18,7 +18,7 @@ priority checklist; the bottom carries the detailed investigation notes
 > 的小节标题常常就写着那个编号，例如「TODO-004 结案」）。
 
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
-at the bottom of this file (current x86-64 host: Xeon Silver 4410Y / Sapphire Rapids with
+at the bottom of this file (current x86-64 host: AVX-512 with
 AVX2 + FMA + F16C + AVX-VNNI + AVX-512F/BW/VNNI; Core Ultra 5 125H / Meteor Lake has
 AVX2 + FMA + F16C + AVX-VNNI without AVX-512; NEON on aarch64). F32/BF16/F16 zmm matmul
 and the Q8_0 zmm VNNI kernel are runtime-gated and measured on the AVX-512 host — see
@@ -530,7 +530,7 @@ COMPLETED_NOTES §4.41 and §4.82.
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
 - [ ] **AVX-VNNI-INT8 int8 dot 加速**（范围已缩小：AVX-512 VNNI zmm `vpdpbusd` 已在
-      Sapphire Rapids 上实现、逐位对拍并接入 dispatch，见 COMPLETED_NOTES §4.82；
+      x86-64 AVX-512 主机上实现、逐位对拍并接入 dispatch，见 COMPLETED_NOTES §4.82；
       剩下真正的目标是 **AVX-VNNI-INT8 的 `_mm256_dpbssd_epi32` / `_mm512_dpbssd_epi32`**，
       待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
@@ -538,8 +538,8 @@ COMPLETED_NOTES §4.41 and §4.82.
       本机只有 plain AVX-VNNI，按原计划实现直接 SIGILL（gdb 定位到 `vpdpbssd`）；
       ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，在
       Meteor Lake 上实测比 AVX2 kernel 慢 2.2-2.4×（参考实现保留在
-      `src/ops/kernel/q8_0/avxvnni.rs`，dispatch 未接线；2026-12-29 在 Xeon Silver 4410Y /
-      Sapphire Rapids 上复测则比 AVX2 快 1.1-1.24×，两代机器结论相反，不据此全局接线）。
+      `src/ops/kernel/q8_0/avxvnni.rs`，dispatch 未接线；2026-12-29 在 x86-64 AVX-512 主机上
+      复测则比 AVX2 快 1.1-1.24×，两代机器结论相反，不据此全局接线）。
       **待做**：`avxvnniint8` 路径（`vpdpbssd`，signed×signed 直接点积，去 2 条 sign fixup、
       horizontal add 缩 1 条、无 -128 边角）。目标机型：Arrow Lake / Lunar Lake（消费端、
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
@@ -7077,8 +7077,8 @@ This project targets the following SIMD instruction sets:
 | Architecture | Extensions used | Detection | Files |
 |---|---|---|---|
 | **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41）与 `src/ops/kernel/q8_0/avx512vnni.rs`（Q8_0 zmm VNNI 已接线，见 §4.82） |
-| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现：Meteor Lake 慢 2.2-2.4×、Sapphire Rapids 快 1.1-1.24×，dispatch 未接线——见 TODO-AVX-VNNI） |
+| x86_64 (带 AVX-512 的 Intel/AMD 处理器) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41）与 `src/ops/kernel/q8_0/avx512vnni.rs`（Q8_0 zmm VNNI 已接线，见 §4.82） |
+| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现：Meteor Lake 慢 2.2-2.4×、x86-64 AVX-512 主机快 1.1-1.24×，dispatch 未接线——见 TODO-AVX-VNNI） |
 | x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
 | **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
 | aarch64 (Apple M1+) | + NEON-DOT / SME | runtime | (not yet wired) |
@@ -7093,9 +7093,9 @@ Core Ultra 5 125H, Meteor Lake 有此位）提供 **`vpdpbusd`（unsigned×signe
 Zen 5），是另一个更少见的 CPUID 位——在只有 AVX-VNNI 的机器上执行直接 SIGILL。
 
 **AVX-512 VNNI** (`vpdpbusd` with 64-lane / 16-int32 ops on zmm registers) is the server-class
-extension of the same idea: 2× the throughput per instruction (Sapphire Rapids, Zen 5, and
-Zen 6 / Medusa Ridge support it). The current x86-64 dev host is an Intel Xeon Silver 4410Y
-(Sapphire Rapids) with `avx512_vnni`, so the Q8_0 zmm kernel was implemented, verified
+extension of the same idea: 2× the throughput per instruction (server-class and newest
+x86 CPUs support it). The current x86-64 dev host has `avx512_vnni`, so the Q8_0 zmm
+kernel was implemented, verified
 bit-exact against AVX2, and wired on 2026-12-29 (COMPLETED_NOTES §4.82); its measured
 advantage over AVX2 is only 0.98-1.13× on that host.
 
@@ -7103,7 +7103,7 @@ advantage over AVX2 is only 0.98-1.13× on that host.
 
 > 状态：**开放项（范围缩小）**。原条目前提已修正——`_mm256_dpbssd_epi32` 属
 > AVX-VNNI-INT8（非 AVX-VNNI）；plain AVX-VNNI 的 `vpdpbusd` 在 Meteor Lake 上已否证，
-> 但 AVX-512 VNNI 的 zmm `vpdpbusd` 已在 Sapphire Rapids 上实现并接线（COMPLETED_NOTES
+> 但 AVX-512 VNNI 的 zmm `vpdpbusd` 已在 x86-64 AVX-512 主机上实现并接线（COMPLETED_NOTES
 > §4.82，与 AVX2 逐位一致，微基准 0.98-1.13×）。剩下的目标是 `avxvnniint8` 的
 > `vpdpbssd`（见下方"待做"）。
 
@@ -7135,7 +7135,7 @@ int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**
 触发；`avx2.rs` / `avxvnni.rs` real-model 测试的输入生成已改到契约内（原来 `(i as i8)`
 会造出 -128，且此前因模型路径 `../models/...` 在本机从未真正跑过）。
 
-**2026-12-29 更新（Xeon Silver 4410Y / Sapphire Rapids）**：AVX-512 VNNI（zmm
+**2026-12-29 更新（本机 x86-64 AVX-512 主机）**：AVX-512 VNNI（zmm
 `_mm512_dpbusd_epi32`）已实现并接入 Q8_0 dispatch（`src/ops/kernel/q8_0/avx512vnni.rs`，
 见 COMPLETED_NOTES §4.82）。与 AVX2 逐位一致；release-fast 单线程 50 次均值的
 `zmm/avx2` 为 0.98-1.13×（五个 Qwen3 形状），收益很小。同机复测 ymm 版

@@ -3610,7 +3610,7 @@ pinned Oracle 是逐位对拍，近似档的 ~1e-7 漂移在 pre-softmax logits 
 是模型自己的事 —— 先把算子和数字做出来，接线时再按模型决定，比先立一个全局
 env var 更干净 ✓。
 
-**实测**（E2B Q8_0，Xeon Silver 4410Y 48 线程，`--temp 0 --max-tokens 128`，
+**实测**（E2B Q8_0，x86-64 AVX-512 主机 48 线程，`--temp 0 --max-tokens 128`，
 精确/近似交替跑以抵消机器负载波动，load average ~8.8）：
 
 | 指标 | 精确档 | 近似档 | 变化 |
@@ -3743,7 +3743,7 @@ NEON kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精
 （**4.3×**），`--quant f16` 47s → 31s（**1.5×**）；F32 与 BF16 md5 bit-exact
 （`a7c5e3f5...`），三档精度 md5 都已记录 baseline。
 
-**AVX-512（zmm）接线（2026-11-23，Sapphire Rapids 实测）**：新增
+**AVX-512（zmm）接线（2026-11-23，x86-64 AVX-512 主机实测）**：新增
 `src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` /
 `avx512_matmul_packed_tiled!` 宏，与 AVX2 宏同构的 16-lane 骨架）+
 `f32/avx512.rs`、`bf16/avx512.rs`（+tiled）、`f16/avx512.rs`（仅 per-token；
@@ -3759,7 +3759,7 @@ F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
   hsum 按 lane 数重复计数；4-wide 尾 `_mm256_loadu_ps` 超 4 元素越界读。两者都在
   `n_in % 8 != 0` 的直连调用才可达，而 dispatch 的 `n_in % 8 == 0` 门使**生产
   路径从未走过**——已加 n_in=42/44 回归测试锁住。
-- **实测**（Xeon Silver 4410Y，单线程，`--release` fat LTO，
+- **实测**（x86-64 AVX-512 主机，单线程，`--release` fat LTO，
   `avx512_vs_avx2_perf_probe`）：GEMV per-token **1.01×**（8MB 权重带宽 bound，
   符合预期）、tiled x64 1.11×、**L2 常驻 tiled x64 1.33×**（25.1 → 33.6 GFLOPS）；
   release-fast 下三者 0.99×/1.05×/1.01×（见 fast-profile-iteration 的 profile
@@ -5738,7 +5738,7 @@ CPU ⇒ 断言失败。本机跑三个来回，**两次中招**。
 
 ### 4.82 AVX-512 上的两条 TODO：Q8_0 zmm VNNI 接线，以及 VoxCPM2 有序归约重做 SIMD（TODO-148 结案）
 
-主机：Intel Xeon Silver 4410Y（Sapphire Rapids），CPUID 有 `avx512f` / `avx512bw` /
+主机：x86-64 AVX-512 主机，CPUID 有 `avx512f` / `avx512bw` /
 `avx512vl` / `avx512dq` / `avx512_vnni` / `avx512_bf16` / `avx512_fp16` 与 `avx_vnni`，
 **没有 `avxvnniint8`**；rustc 1.99.1，`release-fast`，单线程。此前文档写「dev box 无
 AVX-512」指的是 Core Ultra 5 125H，这台服务器 CPU 有，所以两条 AVX-512 待办现在可以落地。
@@ -5777,7 +5777,7 @@ AVX2 调用。
   ⇒ **zmm VNNI 与 AVX2 基本持平（0.98-1.13×，平均约 1.05×）**，不是 TODO 原来预期的
   1.3-1.5×：每 block 的 8 个权重 scale 仍是跨行 strided 的 8 次 u16 标量读 + 拼 xmm，
   zmm 运算端口/频率也不占便宜；真正剩下的结构化收益要等 `avxvnniint8`（去掉符号修正）
-  或去重排 scale。**ymm AVX-VNNI 在这台 Sapphire Rapids 上反而比 AVX2 快 1.08-1.24×**，
+  或去重排 scale。**ymm AVX-VNNI 在这台 x86-64 AVX-512 主机上反而比 AVX2 快 1.08-1.24×**，
   与 Meteor Lake 的 0.42-0.47× 方向相反 ⇒ plain AVX-VNNI 的 A/B 依机型而变，仍不全局接线。
   本次只把已实测无回退且逐位一致的 zmm AVX-512 VNNI 接入 dispatch。`avxvnniint8` 仍未做
   （本机无该 CPUID，不能盲接）。
@@ -5827,7 +5827,7 @@ AVX2 调用。
 
 ### 4.83 Q4_K/Q5_K × Q8_K 的 AVX-512 zmm VNNI 探针：逐位一致，但比 AVX2 慢 0.81×（不接线）
 
-主机仍是 §4.82 的 Xeon Silver 4410Y（Sapphire Rapids，有 `avx512_vnni` / `avx512bw`
+主机仍是 §4.82 的 x86-64 AVX-512 主机（有 `avx512_vnni` / `avx512bw`
 / `avx_vnni`），rustc 1.99.1，`release-fast`，单线程，带 `target-cpu=native`。
 
 按 §4.82 之后的计划，先只给 Q4_K/Q5_K 写 zmm VNNI 点积探针，量 1 token 与 8 token

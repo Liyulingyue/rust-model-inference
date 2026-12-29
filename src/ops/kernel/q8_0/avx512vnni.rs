@@ -15,7 +15,7 @@
 //!
 //! `_mm512_dpbssd_epi32` (signed×signed, no sign fixup) is AVX-VNNI-INT8,
 //! a different CPUID bit (`avxvnniint8`) that neither this kernel's gate
-//! nor the Sapphire Rapids dev box has.
+//! nor this dev box has.
 
 #![cfg(target_arch = "x86_64")]
 
