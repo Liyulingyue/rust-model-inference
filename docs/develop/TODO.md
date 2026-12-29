@@ -6935,8 +6935,11 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       Q8_0 cooperative 核快 1.7–2.4×，而权重字节只有它的一半）⇒ 「K-quant 的核按字节
       算只有 Q8_0 的一半」在这台设备上不成立；
       ② **Q2_K 与 Q3_K 没有 pairs 核也没有 cooperative 核**，只能走 row 核，而 row 核
-      对它们只有 0–11 GB/s（Q3_K 比 Q4_K 慢 5–9×）⇒ 这两个格式在设备上基本没有
-      可用的核；
+      对它们只有 0–11 GB/s（Q4_K 的 row 核是 3–28 GB/s）⇒ 这两个格式在设备上基本没有
+      可用的核。（2026-12-29 补正：这里的「Q3_K 比 Q4_K 慢 5–9×」是**宽投影上跟
+      Q4_K 的 cooperative 核**比出来的 5.3–9.2×；跟 Q4_K 的 **row 核**比是
+      6.6–12.5×，跟 Q4_K 的 **pairs 核**（宽投影的生产核）比是 8.7–23.9×。
+      比法不同，区间不同，两个都在这儿。）
       ③ **Q6_K 的 row 核比 pairs 快**（14–87 vs 8–47 GB/s），与路由里「Q6_K 不进 pairs」
       的既有判断一致；
       ④ **pairs 核在本机每个形状都最快，包括生产选 cooperative 的窄投影**
@@ -6964,11 +6967,35 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       Q6_K 另有一套。**Q2_K 与 Q3_K 是一个字节四个码**（2 位 / 3 位一组），要变成
       「一字节一码」得把权重摊开 ⇒ 权重字节涨 2–4 倍，正好抵消 K-quant 的意义
       ⇒ **这两个格式不可能有 pairs 核**。真正该做的是把这件事记清楚：
-- [ ] **记下设备路径的格式覆盖不均。** Q3_K 的投影比 Q4_K 慢 5–9×（上表的 row 核），
+- [x] **记下设备路径的格式覆盖不均。** Q3_K 的投影比 Q4_K 慢 5–9×（上表的 row 核），
       而设备门禁只按 arch（`ComputePolicy::has_complete_device_path` 是 arch 的清单，
       不看权重格式）⇒ 拿 Q3_K_M / Q2_K 权重的模型会走上设备路径，但每条投影都按最慢
       的核跑，**没有任何提示**。至少写进 `docs/develop/SUPPORTED_MODELS.md` 相关行
       的限制列（"Q3_K/Q2_K 的设备投影没有快核"），更好的做法是让门禁看格式。
+      **（2026-12-29 已做）** ⇒ 三处都落了：
+
+      ① **代码里有一张表**（`src/vulkan/ops.rs` 的
+      `GpuWeightFormat::decode_projection_is_slow`）：判据是**「这个格式的 row 核
+      按字节取权重」**——Q4_K/Q5_K/Q6_K 的 row 核按 32 位字取，Q2_K/Q3_K 的按字节取
+      （Q3_K 的块是 110 字节，hmask 与 codes 都按字节读）⇒ **Q2_K 与 Q3_K 既没有
+      pairs 核也没有 cooperative 核**，只有那一个慢核。这条判据由
+      `the_slow_decode_formats_are_the_ones_whose_row_kernel_reads_bytes` 钉住
+      （它读的是 shader 源码 ⇒ 表不会和核走偏）。
+
+      ② **门禁看格式了**：设备路径绑定这两档权重时打一行
+      （`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），
+      每进程每种格式一次 ⇒ **不再静默**。**路径仍然完整，跑得动**（这跟
+      `has_complete_device_path` 的「有没有完整设备路径」是两个问题：那两个格式
+      的**稠密投影**是有核的，只是没有快核；**专家**矩阵另有格式白名单，见
+      `check_expert_format`）⇒ 这次**没有动门禁的准入**，只加了提示。
+
+      ③ **文档**：`docs/develop/VULKAN.md` 新增「设备路径的格式覆盖」一节
+      （格式 → decode 用的核 → 权重怎么取 → 实测 GB/s 的逐项范围），
+      `docs/develop/SUPPORTED_MODELS.md` 里**架构有完整设备路径且已验证格式含
+      K-quant 的 11 行**加了限制列的提示（Nemotron 那行本来就有更强的一句
+      ⇒ 没重复加）。
+
+      ⇒ **这一条结案**。剩下的「让门禁按格式选核」是下一条（要两台机器的实测）。
 - [ ] **K-quant 的核该按设备选，不该按阈值选。** 上表结论 ④：本机每个形状都是 pairs
       最快，包括生产选 cooperative 的窄投影（快 1.4–1.6×），而路由里那条
       「columns >= 1024 才走 pairs，否则走 cooperative」是按一台机器定的。

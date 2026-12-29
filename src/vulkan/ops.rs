@@ -1710,6 +1710,28 @@ impl GpuWeightFormat {
             || matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
 
+    /// Whether this format's decode projection is slow on the device.
+    ///
+    /// The claim is limited to what the measured table covers
+    /// (`vulkan_kquant_projection_kernels_on_the_decode_shapes`,
+    /// 2026-12-28, an Intel Core Ultra 5 125H): the K-quant family.
+    /// Q4_K and Q5_K have the paired kernel -- and the cooperative one for
+    /// the narrow projections -- and Q6_K has a row kernel that loads the
+    /// weights as words.  **Q2_K and Q3_K have only the row kernel**,
+    /// which unpacks the codes one 2-bit or 3-bit value at a time; Q3_K's
+    /// block is 110 bytes, so its hmask and its codes are read byte by
+    /// byte as well.  The table puts their row kernels at 0-11 GB/s
+    /// against Q4_K's 3-28 GB/s and Q6_K's 7-87 GB/s.
+    ///
+    /// The device path is still **complete** for them -- the whole decode
+    /// runs on the device -- but every projection takes the slow kernel,
+    /// so the run is worth a notice.  The formats the table does not
+    /// cover are not reported as slow: a notice the measurements do not
+    /// support would be a guess.
+    pub(crate) fn decode_projection_is_slow(self) -> bool {
+        matches!(self, Self::Q2_K | Self::Q3_K)
+    }
+
     pub(crate) fn with_mode(self, mode: GpuMatmulMode) -> GpuMatmulSpec {
         GpuMatmulSpec { format: self, mode }
     }
@@ -1784,6 +1806,58 @@ impl GpuWeightFormat {
             self,
             Self::F16 | Self::BF16 | Self::F32 | Self::MlxAffine4 | Self::MlxAffine8
         )
+    }
+}
+
+/// The one line the device path prints when a weight format has no fast
+/// decode projection.
+///
+/// The path is **complete** for these formats -- the whole decode runs on
+/// the device -- so the run continues.  The line says what the format
+/// costs there instead of leaving it to be found out from the clock.
+///
+/// It does not name a requested backend: the same session is built under
+/// `--compute auto` and under `--compute vulkan`, and the line is about
+/// the weights, not about the policy.
+pub(crate) fn slow_decode_format_notice(format: GpuWeightFormat) -> Option<String> {
+    if !format.decode_projection_is_slow() {
+        return None;
+    }
+    Some(format!(
+        "[GPU] Vulkan weight format {format:?} has no fast decode kernel; \
+         its row kernel reads the weight a byte at a time, and there is no \
+         paired or cooperative kernel to fall back on \
+         (docs/develop/VULKAN.md)"
+    ))
+}
+
+/// The formats in `formats` that the device path has to notice.
+///
+/// The binding happens once per projection per layer, and a model has one
+/// format per weight, so the notice is per format and not per binding.
+pub(crate) fn slow_decode_formats(formats: &[GpuWeightFormat]) -> Vec<GpuWeightFormat> {
+    let mut slow = Vec::new();
+    for &format in formats {
+        if format.decode_projection_is_slow() && !slow.contains(&format) {
+            slow.push(format);
+        }
+    }
+    slow
+}
+
+/// Print the slow-format notice once per format and per process.
+fn warn_slow_decode_format(formats: &[GpuWeightFormat]) {
+    static WARNED: std::sync::Mutex<Vec<GpuWeightFormat>> = std::sync::Mutex::new(Vec::new());
+    for format in slow_decode_formats(formats) {
+        {
+            let mut warned = WARNED.lock().expect("the slow decode format mutex");
+            if warned.contains(&format) {
+                continue;
+            }
+            warned.push(format);
+        }
+        let line = slow_decode_format_notice(format).expect("a slow format has a notice");
+        eprintln!("{line}");
     }
 }
 
@@ -13304,6 +13378,11 @@ fn allocate_bindings_ranges(
             "Vulkan weight buffer and format counts differ".into(),
         ));
     }
+    // The device path is complete for every format the shaders cover, but
+    // two of them have no fast decode kernel: a model quantized to those
+    // walks into the slowest one for every projection, and nothing else
+    // says so.
+    warn_slow_decode_format(formats);
     validate_weight_range(arena.size, 0, arena.size, &context.limits)?;
     for &(buffer, offset, size) in extras {
         validate_weight_range(buffer.size, offset, size, &context.limits)?;
@@ -18077,6 +18156,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The formats the device path has to notice are the ones whose row
+    /// kernel reads the weight a byte at a time.
+    ///
+    /// The K-quant row kernels read the weights as 32-bit words and
+    /// extract the codes in registers; that is what makes them fast
+    /// enough to be worth using.  The Q2_K and Q3_K kernels cannot: their
+    /// scales -- and, for Q3_K, the hmask and the codes as well -- are
+    /// read one byte at a time, so every byte costs a word load and a
+    /// shift.  They have no paired and no cooperative kernel to fall back
+    /// on either, and the measured table
+    /// (`vulkan_kquant_projection_kernels_on_the_decode_shapes`,
+    /// 2026-12-28) puts their row kernels at 0-11 GB/s against Q4_K's
+    /// 3-28 GB/s.
+    ///
+    /// The check reads the shaders, so the table cannot drift away from
+    /// the kernels it describes.
+    #[test]
+    fn the_slow_decode_formats_are_the_ones_whose_row_kernel_reads_bytes() {
+        use super::*;
+        const SOURCES: [(GpuWeightFormat, &str); 5] = [
+            (
+                GpuWeightFormat::Q4_K,
+                include_str!("../../shaders/glsl/q4_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q5_K,
+                include_str!("../../shaders/glsl/q5_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q6_K,
+                include_str!("../../shaders/glsl/q6_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q2_K,
+                include_str!("../../shaders/glsl/q2_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q3_K,
+                include_str!("../../shaders/glsl/q3_k_matmul.comp"),
+            ),
+        ];
+        for (format, source) in SOURCES {
+            let reads_bytes = source.contains("uint wbyte(");
+            assert_eq!(
+                reads_bytes,
+                format.decode_projection_is_slow(),
+                "{format:?}: the row kernel reads the weight byte by byte: {reads_bytes}"
+            );
+        }
+    }
+
+    /// The notice names the format and says what it costs.
+    #[test]
+    fn the_slow_format_notice_names_the_format() {
+        use super::*;
+        assert!(slow_decode_format_notice(GpuWeightFormat::Q4_K).is_none());
+        assert!(slow_decode_format_notice(GpuWeightFormat::Q8_0).is_none());
+        let line = slow_decode_format_notice(GpuWeightFormat::Q3_K).expect("Q3_K is noticed");
+        assert!(line.contains("Q3_K"), "{line}");
+        assert!(line.contains("no fast decode kernel"), "{line}");
+        // The line is about the weights, not about the policy: the same
+        // session is built under `--compute auto` and `--compute vulkan`.
+        assert!(!line.contains("requested="), "{line}");
+    }
+
+    /// A binding of several weights names the slow formats once each.
+    ///
+    /// The binding happens once per projection per layer, so the notice
+    /// has to be per format: a model with fifty layers of the same format
+    /// says it once.
+    #[test]
+    fn the_slow_formats_of_a_binding_are_listed_once_each() {
+        use super::*;
+        assert!(slow_decode_formats(&[GpuWeightFormat::Q4_K]).is_empty());
+        assert!(slow_decode_formats(&[GpuWeightFormat::Q8_0]).is_empty());
+        assert_eq!(
+            slow_decode_formats(&[
+                GpuWeightFormat::Q4_K,
+                GpuWeightFormat::Q3_K,
+                GpuWeightFormat::Q2_K,
+            ]),
+            vec![GpuWeightFormat::Q3_K, GpuWeightFormat::Q2_K]
+        );
+        assert_eq!(
+            slow_decode_formats(&[
+                GpuWeightFormat::Q3_K,
+                GpuWeightFormat::Q3_K,
+                GpuWeightFormat::Q2_K,
+            ]),
+            vec![GpuWeightFormat::Q3_K, GpuWeightFormat::Q2_K]
+        );
     }
 
     /// Every pipeline constant has to name the shader it selects.
