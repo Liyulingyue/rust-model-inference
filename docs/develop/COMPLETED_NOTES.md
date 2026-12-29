@@ -5735,3 +5735,92 @@ CPU ⇒ 断言失败。本机跑三个来回，**两次中招**。
 ⇒ 与 §4.25 那条（进程级 GPU 请求 ⇒ 邻居开了 GPU，CPU 逐位平价测试就失败）是**同一族**
 问题，方向相反：那条是**外部进程**改了全局状态，这条是**测试自己**改了全局状态。
 ⇒ 两条合起来说明：**进程级全局量是共享资源**，谁碰它谁负责隔离。
+
+### 4.82 AVX-512 上的两条 TODO：Q8_0 zmm VNNI 接线，以及 VoxCPM2 有序归约重做 SIMD（TODO-148 结案）
+
+主机：Intel Xeon Silver 4410Y（Sapphire Rapids），CPUID 有 `avx512f` / `avx512bw` /
+`avx512vl` / `avx512dq` / `avx512_vnni` / `avx512_bf16` / `avx512_fp16` 与 `avx_vnni`，
+**没有 `avxvnniint8`**；rustc 1.99.1，`release-fast`，单线程。此前文档写「dev box 无
+AVX-512」指的是 Core Ultra 5 125H，这台服务器 CPU 有，所以两条 AVX-512 待办现在可以落地。
+
+#### Q8_0 AVX-512 VNNI（zmm `vpdpbusd`）
+
+新增 [`src/ops/kernel/q8_0/avx512vnni.rs`](../../src/ops/kernel/q8_0/avx512vnni.rs)，由
+[`dispatch.rs`](../../src/ops/kernel/q8_0/dispatch.rs) 在
+`has_avx512_vnni && has_avx512_fma && has_avx512bw && has_avx2_fma && has_f16c` 时优先于
+AVX2 调用。
+
+- **结构**：8 行一组（四个 zmm 累加器，每个 zmm 装两行：低 256 位 = 一行 8 个 int32 lane，
+  高 256 位 = 下一行），一次 `_mm512_dpbusd_epi32` 同时算两行的每 block int32 点积；
+  四个独立累加链掩盖 `dpbusd → cvtepi32_ps → fmadd` 延迟。`qy` 用
+  `_mm512_inserti64x4` 复制到两个 256 位半区；8 个 f16 权重 scale 一次
+  `_mm256_cvtph_ps` 转换后拆成四对 256 位广播。尾行（最多 7 行）交给 AVX2 处理同一行区间。
+- **符号修正**：`vpdpbusd` 是 unsigned×signed，原来的 `sign_epi8` 修正必须保留。
+  Rust stdarch 没有 `_mm512_sign_epi8`（只有 ymm `_mm256_sign_epi8`），改成
+  `_mm512_abs_epi8` + `_mm512_cmpgt_epi8_mask(0, a)` + `_mm512_mask_mov_epi8(q, mask, -q)`；
+  Q8_0 契约是 ±127，`abs` 不会碰到 -128 饱和边角。
+- **逐位一致**：每 block 的 int32 点积精确，每条 lane 的 f32 FMA 链与 AVX2 相同（按 block
+  顺序、8 lane 分别累加后 `hsum_ps`），测试断言 AVX2 与 AVX-512 VNNI **bit-for-bit 相等**：
+  uniform、±127 极端值、非对齐行区间/尾行，以及 `Qwen3-0.6B-GGUF` 的
+  `blk.0.attn_q.weight` 真实权重；另与标量参考相对误差 < 1e-3。
+- **性能**（`avx512vnni_vs_avx2_perf_probe`，`release-fast`，单线程 50 次均值，ms；ymm 列
+  是既有的 `avxvnni.rs` 参考核）：
+
+  | Q8_0 形状 | AVX2 | ymm AVX-VNNI | zmm AVX-512 VNNI | zmm / AVX2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | 512×512 | 0.014 | 0.013 | 0.014 | 1.02× |
+  | 1024×512 | 0.027 | 0.023 | 0.026 | 1.05× |
+  | 1024×2048 | 0.130 | 0.105 | 0.114 | 1.13× |
+  | 2048×1024 | 0.116 | 0.102 | 0.110 | 1.05× |
+  | 3072×1024 | 0.180 | 0.163 | 0.183 | 0.98× |
+
+  ⇒ **zmm VNNI 与 AVX2 基本持平（0.98-1.13×，平均约 1.05×）**，不是 TODO 原来预期的
+  1.3-1.5×：每 block 的 8 个权重 scale 仍是跨行 strided 的 8 次 u16 标量读 + 拼 xmm，
+  zmm 运算端口/频率也不占便宜；真正剩下的结构化收益要等 `avxvnniint8`（去掉符号修正）
+  或去重排 scale。**ymm AVX-VNNI 在这台 Sapphire Rapids 上反而比 AVX2 快 1.08-1.24×**，
+  与 Meteor Lake 的 0.42-0.47× 方向相反 ⇒ plain AVX-VNNI 的 A/B 依机型而变，仍不全局接线。
+  本次只把已实测无回退且逐位一致的 zmm AVX-512 VNNI 接入 dispatch。`avxvnniint8` 仍未做
+  （本机无该 CPUID，不能盲接）。
+
+#### TODO-148：有序归约的 AVX-512 版本（结案）
+
+[`src/ops/kernel/ordered.rs`](../../src/ops/kernel/ordered.rs) 新增
+`ordered_batch_bf16` / `ordered_batch_f16` 包装：x86-64 上分别要求
+`has_avx512_fma && has_avx512bw`、`has_avx512_fma` 时走 zmm 核，否则回退原来的标量
+`ordered_batch`；`bf16/mod.rs` 与 `f16/mod.rs` 的 `OrderedF32` 调用点改调包装。
+
+- **结构**：16 个 token 占一个 zmm 的 16 个 f32 lane，每次展开 6 个输出列（6 个 zmm
+  累加器）。输入先在入口转置一次成 `packed[k][token]`（按 16 对齐并用 0 补齐尾 lane，
+  尾部 lane 照算但不写回）；按输出列块把 6 行权重**一次性**解码到复用的 f32 缓冲
+  （列尾重复最后一行占位，只写回有效列）；内层对每个 `k`：载入 16 个 token 的 zmm，
+  对 6 列 `_mm512_set1_ps(weight)` + `_mm512_fmadd_ps`，保持每 token 一条按输入顺序
+  的 FMA 链。解码用 16 lane 向量：BF16 是 `_mm256_loadu_si256` +
+  `_mm512_cvtepu16_epi32` + `_mm512_slli_epi32(…, 16)`，F16 是 `_mm512_cvtph_ps`；
+  `n_in % 16` 的尾巴用标量解码。
+- **逐位一致**：与标量有序核比较 `to_bits()` 完全相等（`mul_add` 在两条路径都是单次舍入，
+  链内顺序相同）；测试覆盖 `tokens = 1/2/16/17/31`、`n_in % 16 != 0`、部分列区间、
+  BF16 与 F16 两种解码。同时修正了 TODO 里指向不存在的
+  `src/ops/kernel/bf16/ordered.rs` 的链接（实际一直在 `src/ops/kernel/ordered.rs`）。
+- **性能**（`ordered_avx512_perf_probe`，`release-fast`，单线程，VoxCPM2 配置的合成形状；
+  「默认分块」是 `bf16::avx512::matmul_bf16_vs_f32_avx512_tiled`，ms）：
+
+  | 形状（n_in×n_out × tokens） | 有序标量 | 有序 AVX-512 | 默认 AVX-512 分块 | 有序 SIMD / 分块 |
+  | --- | ---: | ---: | ---: | ---: |
+  | 2048×6144 × 64（LM） | 79.23 | 29.57 | 73.26 | 0.40× |
+  | 1024×4096 × 64（local stack） | 26.93 | 9.54 | 24.38 | 0.39× |
+  | 1024×4096 × 16 | 9.00 | 2.42 | 6.12 | 0.39× |
+
+  有序 AVX-512 比有序标量快 **2.7-3.7×**，也比默认 AVX-512 分块快 **约 2.5×**；
+  有序 SIMD 与分块核的最大绝对差约 1.2e-4 ~ 1.9e-4（归约顺序不同，预期内）。
+  ⇒ **保留有序路径没有性能代价**（反而更快），决定保留。
+
+- **未测项（诚实记录）**：本机 `models/` 没有 VoxCPM2 权重，无法跑端到端 trace，因此
+  「多 token 投影在预填里的占比」没有墙钟拆分数字。按架构算术核对：LM 每层每 token 的
+  投影是 QKV/O 9.44M + gate/up/down 37.75M = **47.2M MAC/层** × 28 层 ≈
+  **1.32B MAC/token**，短句预填里注意力分数远小于它，
+  投影是预填算术的绝对主体（DiT/local stack 的 1024×4096 投影同理）。`performance.json`
+  没有改动，也没有伪造端到端数字。
+
+**验证命令**：`cargo fmt --all -- --check`、`cargo test --profile release-fast --lib`
+的 `q8_0` / `ordered` / `bf16` / `f16` 相关用例（含新增测试），
+`python3 scripts/todo_audit.py --check`、`python3 scripts/default_audit.py --check`。

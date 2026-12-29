@@ -168,6 +168,8 @@ static HAS_AVX512_FMA: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static HAS_AVX512_BW: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
+static HAS_AVX512_VNNI: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "vulkan")]
@@ -427,11 +429,13 @@ fn init_cpu_features() {
     let avxvnni = is_x86_feature_detected!("avxvnni");
     let avx512_fma = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma");
     let avx512bw = is_x86_feature_detected!("avx512bw");
+    let avx512vnni = is_x86_feature_detected!("avx512vnni");
     HAS_AVX2_FMA.store(avx2_fma, Ordering::Relaxed);
     HAS_F16C.store(f16c, Ordering::Relaxed);
     HAS_AVXVNNI.store(avxvnni, Ordering::Relaxed);
     HAS_AVX512_FMA.store(avx512_fma, Ordering::Relaxed);
     HAS_AVX512_BW.store(avx512bw, Ordering::Relaxed);
+    HAS_AVX512_VNNI.store(avx512vnni, Ordering::Relaxed);
     INIT_DONE.store(true, Ordering::Relaxed);
 }
 
@@ -510,6 +514,28 @@ pub fn has_avx512_fma() -> bool {
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 pub const fn has_avx512_fma() -> bool {
+    false
+}
+
+/// AVX-512 VNNI (`vpdpbusd` on zmm): 64 int8 products per instruction,
+/// four times the ymm AVX-VNNI width. Gates the Q8_0 zmm kernel in
+/// `ops/kernel/q8_0/avx512vnni.rs`; see the SIMD table in
+/// `docs/develop/TODO.md`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn has_avx512_vnni() -> bool {
+    if scalar_mode() {
+        return false;
+    }
+    if !INIT_DONE.load(Ordering::Relaxed) {
+        init_cpu_features();
+    }
+    HAS_AVX512_VNNI.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx512_vnni() -> bool {
     false
 }
 
