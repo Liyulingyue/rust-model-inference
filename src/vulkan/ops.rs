@@ -8077,20 +8077,43 @@ impl<'a> Qwen3Ops<'a> {
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
         // with the existing cooperative reduction on the tested devices.
+        //
+        // The dense path's kernel is one shared rule, so that the probe
+        // and the tests cannot drift from what the dispatcher runs.
         if push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
-            if let Some(paired) = self
-                .paired_k_pipeline(pipeline)
-                .filter(|_| push[21] > 1 || (pipeline != Q6_K_MATMUL && columns >= 1024))
-            {
-                if let Ok(grid) = matmul_dispatch(
-                    columns.div_ceil(16),
-                    (push[21] as usize).div_ceil(2),
-                    push[13] as usize,
-                    &self.context.limits,
-                ) {
-                    pipeline = paired;
-                    dispatch = grid;
+            let token_rows = push[21] as usize;
+            if let Some(format) = kquant_format_of_pipeline(pipeline) {
+                match kquant_decode_kernel(format, columns, token_rows, self.paired_k) {
+                    KquantDecodeKernel::Pairs => {
+                        if let Some(paired) = self.paired_k_pipeline(pipeline) {
+                            if let Ok(grid) = matmul_dispatch(
+                                columns.div_ceil(16),
+                                token_rows.div_ceil(2),
+                                push[13] as usize,
+                                &self.context.limits,
+                            ) {
+                                pipeline = paired;
+                                dispatch = grid;
+                            }
+                        }
+                    }
+                    KquantDecodeKernel::Cooperative => {
+                        if let Ok(grid) = matmul_dispatch(
+                            columns.div_ceil(8),
+                            1,
+                            push[13] as usize,
+                            &self.context.limits,
+                        ) {
+                            pipeline = if format == GpuWeightFormat::Q4_K {
+                                Q4_K_MATMUL_COOPERATIVE
+                            } else {
+                                Q5_K_MATMUL_COOPERATIVE
+                            };
+                            dispatch = grid;
+                        }
+                    }
+                    KquantDecodeKernel::Row => {}
                 }
             }
         }
@@ -8110,20 +8133,16 @@ impl<'a> Qwen3Ops<'a> {
         // slot.
         let all_expert_slots =
             push.len() == ROWS_PUSH_WORDS && push[22] != 0 && push[25] >= u32::MAX - 1;
-        if matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
+        if all_expert_slots
+            && matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
             && push.len() == ROWS_PUSH_WORDS
-            && ((push[21] == 1 && push[22] == 0) || all_expert_slots)
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let wide_is_fine = pipeline == Q5_K_MATMUL;
             if columns <= 4096 || wide_is_fine {
-                let expert_rows = if all_expert_slots {
-                    (push[21] as usize)
-                        .checked_mul(push[24] as usize)
-                        .unwrap_or(usize::MAX)
-                } else {
-                    1
-                };
+                let expert_rows = (push[21] as usize)
+                    .checked_mul(push[24] as usize)
+                    .unwrap_or(usize::MAX);
                 if let Ok(grid) = matmul_dispatch(
                     columns.div_ceil(8),
                     expert_rows,
@@ -13556,6 +13575,102 @@ fn row_word(
     // Shader addressing uses uint words, including the final word of the last row.
     as_u32((end - 1) / 4, label)?;
     as_u32(region.offset / 4, label)
+}
+
+/// Which kernel a dense (non-expert) K-quant projection runs.
+///
+/// The dense path is the one every model but the MoE one takes: the
+/// weights are shared between the token rows, so the projection is one
+/// matrix applied to one activation row. Three kernels can run it, and
+/// which one is a policy question, not a shape question.
+///
+/// The pairs kernel (`k_pairs.glsl`) packs two activation bytes into one
+/// multiply-add, so it computes two output rows at once. **It is behind
+/// `enable_paired_k_quants()`, and only the MoE model calls that** -- so a
+/// dense model's projection never reaches the pairs kernel, whatever its
+/// width. The cooperative kernel splits the block's reduction across
+/// eight lanes, which is what a narrow projection needs; Q4_K takes it
+/// up to 4096 columns, Q5_K at any width. The row kernel is the
+/// fallback: one lane per output column, no staging, no split.
+///
+/// The choice is written out here so that the dispatcher, the probe and
+/// the tests all read the same rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KquantDecodeKernel {
+    /// `q*_k_matmul.comp`: one lane per output column.
+    Row,
+    /// `q{4,5}_k_matmul_cooperative.comp`: eight lanes per output row.
+    Cooperative,
+    /// `k_pairs.glsl`: two output rows per multiply-add.
+    Pairs,
+}
+
+/// The kernel a dense K-quant projection of `format` runs.
+///
+/// `columns` is the widest output, `token_rows` the number of token rows
+/// the submit carries, and `paired_k` whether the model enabled the
+/// paired kernels (`enable_paired_k_quants`).
+///
+/// The pairs kernel computes two rows at a time, so it wants more than
+/// one row to pair; with a single row it degenerates to the row kernel
+/// and its extra lane is wasted. Q6_K is excluded from the pairs kernel
+/// for the same reason the router excludes it: the row kernel already
+/// reads its weights as words.
+///
+/// The cooperative kernel splits the block's reduction across eight
+/// lanes. That pays off for a single row -- where the row kernel would
+/// give one lane the whole output column -- and not for many rows,
+/// where there is parallelism enough. Q4_K's split stops paying off
+/// past 4096 columns; Q5_K's has no limit.
+pub(crate) fn kquant_decode_kernel(
+    format: GpuWeightFormat,
+    columns: usize,
+    token_rows: usize,
+    paired_k: bool,
+) -> KquantDecodeKernel {
+    use GpuWeightFormat::{Q2_K, Q3_K, Q4_K, Q5_K, Q6_K};
+    // The pairs kernel computes two token rows at once -- the weight is
+    // read once and used for both -- so it wants more than one row to
+    // pair. With a single row the pair is the row itself and the second
+    // lane is wasted, unless the projection is wide enough that the
+    // pairs kernel's own layout (16 output columns per workgroup) is
+    // what pays.
+    if paired_k && matches!(format, Q4_K | Q5_K | Q6_K) {
+        if token_rows > 1 {
+            return KquantDecodeKernel::Pairs;
+        }
+        if columns >= 1024 && format != Q6_K {
+            return KquantDecodeKernel::Pairs;
+        }
+    }
+    // The cooperative kernel splits the block's reduction across eight
+    // lanes. That pays off for a single row -- where the row kernel would
+    // give one lane the whole output column -- and not for many rows,
+    // where there is parallelism enough. Q4_K's split stops paying off
+    // past 4096 columns; Q5_K's has no limit.
+    if token_rows == 1 {
+        match format {
+            Q4_K if columns <= 4096 => return KquantDecodeKernel::Cooperative,
+            Q5_K => return KquantDecodeKernel::Cooperative,
+            _ => {}
+        }
+    }
+    KquantDecodeKernel::Row
+}
+
+/// The K-quant format whose ordinary row pipeline is `pipeline`.
+///
+/// The dispatcher's kernel choice is keyed on the pipeline, and the
+/// shared rule is keyed on the format; this is the bridge between them.
+fn kquant_format_of_pipeline(pipeline: usize) -> Option<GpuWeightFormat> {
+    match pipeline {
+        Q2_K_MATMUL => Some(GpuWeightFormat::Q2_K),
+        Q3_K_MATMUL => Some(GpuWeightFormat::Q3_K),
+        Q4_K_MATMUL => Some(GpuWeightFormat::Q4_K),
+        Q5_K_MATMUL => Some(GpuWeightFormat::Q5_K),
+        Q6_K_MATMUL => Some(GpuWeightFormat::Q6_K),
+        _ => None,
+    }
 }
 
 /// Whether the k-quant projections use the tiled DP4A kernel.
@@ -21089,16 +21204,17 @@ mod tests {
                 }
                 times.push((name, best / DISPATCHES as f64));
             }
-            // What the dispatcher picks for a single token row (see the
-            // selection logic in `record_weight_matmul_ordinary_rows`): the
-            // pairs kernel for a wide Q4_K/Q5_K projection, the cooperative
-            // kernel for a narrow one, the row kernel for the formats that
-            // have neither.
-            let production = match format {
-                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K if outputs >= 1024 => "pairs",
-                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => "cooperative",
-                _ => "row",
-            };
+            // What the dispatcher picks for this shape. The rule is the
+            // shared one, so the label cannot drift from the code: a dense
+            // model (one that did not enable the paired kernels) takes the
+            // cooperative kernel for a single-row Q4_K/Q5_K projection and
+            // the row kernel for the rest.
+            let production =
+                match kquant_decode_kernel(format, outputs, rows, /* paired_k */ false) {
+                    KquantDecodeKernel::Row => "row",
+                    KquantDecodeKernel::Cooperative => "cooperative",
+                    KquantDecodeKernel::Pairs => "pairs",
+                };
             let fastest = times
                 .iter()
                 .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
@@ -21473,6 +21589,138 @@ mod tests {
                 actual.to_bits(),
                 expected.to_bits(),
                 "decode Q8 width={WIDTH} at {index}"
+            );
+        }
+    }
+
+    /// Which kernel the dense decode path runs for each K-quant format.
+    ///
+    /// The pairs kernel is behind `enable_paired_k_quants()`, which only the
+    /// MoE model calls, so a dense model's single-row projection does not
+    /// reach it: it takes the cooperative kernel -- Q4_K up to 4096 columns,
+    /// Q5_K at any width -- and the row kernel above that. The probe's
+    /// hardcoded "production picks" label said pairs; this test is what says
+    /// which kernel the decode path really runs.
+    #[test]
+    #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
+    fn the_dense_decode_path_selects_the_cooperative_or_row_kernel() {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(dispatch_log_enabled());
+        const WIDTH: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [
+            GpuWeightFormat::Q2_K,
+            GpuWeightFormat::Q3_K,
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let (_, _, row_pipeline) = format.layout();
+            for outputs in [512usize, 1024, 4096, 8192] {
+                let weight = super::synthetic_weight(format, WIDTH, outputs);
+                let layout = BatchedLinearLayout::new(1, WIDTH, outputs).unwrap();
+                let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+                let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                // The kernel only reads the activation, and the routing does
+                // not depend on its values.
+                ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                    .unwrap();
+                let (push, grid) = matmul_rows_push(
+                    layout.size,
+                    &context.limits,
+                    bindings,
+                    layout.q8,
+                    layout.scales,
+                    None,
+                    &[(layout.output, outputs, outputs * 4)],
+                    WIDTH,
+                    1,
+                    WIDTH,
+                )
+                .unwrap();
+                dispatch_log_reset();
+                let commands = TokenCommands::begin(context).unwrap();
+                ops.record_linear_dispatch(&commands, row_pipeline, bindings, &push, grid);
+                commands.submit_and_wait().unwrap();
+                assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+                let chosen = DISPATCH_LOG[0].load(Relaxed) as usize;
+                // The shared rule, not a second copy of it: the dispatcher
+                // and this expectation read the same function.
+                let expected =
+                    match super::kquant_decode_kernel(format, outputs, 1, /* paired_k */ false) {
+                        super::KquantDecodeKernel::Row => row_pipeline,
+                        super::KquantDecodeKernel::Cooperative => {
+                            if format == GpuWeightFormat::Q4_K {
+                                Q4_K_MATMUL_COOPERATIVE
+                            } else {
+                                Q5_K_MATMUL_COOPERATIVE
+                            }
+                        }
+                        super::KquantDecodeKernel::Pairs => {
+                            if format == GpuWeightFormat::Q4_K {
+                                Q4_K_PAIRS
+                            } else if format == GpuWeightFormat::Q5_K {
+                                Q5_K_PAIRS
+                            } else {
+                                Q6_K_PAIRS
+                            }
+                        }
+                    };
+                assert_eq!(
+                    chosen, expected,
+                    "{format:?} at {outputs} columns runs {}, not {}",
+                    OPERATOR_SHADER_NAMES[chosen], OPERATOR_SHADER_NAMES[expected]
+                );
+                unsafe { context.destroy_buffer(&buffer) };
+            }
+        }
+    }
+
+    /// The dense decode path's kernel choice, as a table.
+    ///
+    /// This is the rule the dispatcher runs and the probe labels, pinned
+    /// here so that a change to either shows up as a change to the table.
+    /// The rows are (format, columns, token rows, paired kernels on) and
+    /// the kernel that follows.
+    #[test]
+    fn the_dense_decode_kernel_choice_is_the_table() {
+        use super::KquantDecodeKernel as K;
+        use super::{kquant_decode_kernel, GpuWeightFormat};
+        let cases: &[(GpuWeightFormat, usize, usize, bool, K)] = &[
+            // A dense model: the paired kernels are off, so a single-row
+            // projection takes the cooperative kernel for Q4_K (up to 4096
+            // columns) and Q5_K (any width), and the row kernel for the
+            // rest.
+            (GpuWeightFormat::Q4_K, 1024, 1, false, K::Cooperative),
+            (GpuWeightFormat::Q4_K, 4096, 1, false, K::Cooperative),
+            (GpuWeightFormat::Q4_K, 4097, 1, false, K::Row),
+            (GpuWeightFormat::Q5_K, 1024, 1, false, K::Cooperative),
+            (GpuWeightFormat::Q5_K, 8192, 1, false, K::Cooperative),
+            (GpuWeightFormat::Q6_K, 1024, 1, false, K::Row),
+            (GpuWeightFormat::Q2_K, 1024, 1, false, K::Row),
+            (GpuWeightFormat::Q3_K, 1024, 1, false, K::Row),
+            // A model that enabled the paired kernels (the MoE one) takes
+            // them for a wide projection, and for many rows whatever the
+            // width.
+            (GpuWeightFormat::Q4_K, 1024, 1, true, K::Pairs),
+            (GpuWeightFormat::Q4_K, 1023, 1, true, K::Cooperative),
+            (GpuWeightFormat::Q5_K, 1024, 1, true, K::Pairs),
+            (GpuWeightFormat::Q6_K, 1024, 1, true, K::Row),
+            (GpuWeightFormat::Q6_K, 1024, 4, true, K::Pairs),
+            (GpuWeightFormat::Q4_K, 1024, 4, true, K::Pairs),
+            // Many rows without the paired kernels: the row kernel, which
+            // is the path with the parallelism to spare.
+            (GpuWeightFormat::Q4_K, 1024, 4, false, K::Row),
+            (GpuWeightFormat::Q5_K, 1024, 4, false, K::Row),
+        ];
+        for &(format, columns, rows, paired_k, expected) in cases {
+            assert_eq!(
+                kquant_decode_kernel(format, columns, rows, paired_k),
+                expected,
+                "{format:?} at {columns} columns, {rows} rows, paired_k={paired_k}"
             );
         }
     }
