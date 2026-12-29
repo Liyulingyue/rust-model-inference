@@ -62,7 +62,22 @@ if [ "$mode" != scalar ]; then
     exit 0
 fi
 
-cflags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
+cflags="-U__ARM_NEON -U__ARM_NEON__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
+# No `-U__SSE2__` here on purpose.
+#
+# It used to be needed before the source switch existed: the flag alone could
+# not take ggml's SSE2 layer off (ggml's own `<immintrin.h>` defines
+# `__SSE2__` again), so it only ever papered over the *other* TUs. Now that
+# the layer is switched off in the source, the flag has no numeric effect on
+# anything that matters: llama.cpp's own code has **no** `__SSE2__` tier (the
+# only users of the macro in the tree are the vendored libraries), and ggml's
+# layer is governed by `GGML_RMI_NO_SSE2`.
+#
+# Keeping it is not harmless: the vendored miniaudio picks its MP3 SIMD path
+# by architecture rather than by macro, so with `-U__SSE2__` its own check
+# fails ("MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled") and every
+# builder that needs an mtmd tool cannot compile.
+#
 # The auto-vectorizer flags are compiler-specific: clang and gcc spell them
 # differently.
 if "${CC:-cc}" --version | grep -qi clang; then

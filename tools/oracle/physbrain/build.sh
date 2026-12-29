@@ -37,14 +37,6 @@ if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "$1" scalar)
     flags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
     isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
-    # The mtmd tools are not built in scalar mode: they pull in the vendored
-    # miniaudio, which picks its MP3 SIMD path by architecture rather than by
-    # macro, so `-U__SSE2__` leaves the define set and the check failing
-    # ("MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled"). The scalar mode
-    # is for the text path; the vision comparisons are tolerance-based and
-    # use the ordinary build's `llama-mtmd-debug`.
-    targets="llama-eval-callback llama-tokenize"
-    printf '%s\n' "scalar mode: the mtmd tools are skipped (vendored miniaudio needs SSE2)" >&2
     llamafile=OFF
 else
     # The default build is the one the recorded baselines were taken against.

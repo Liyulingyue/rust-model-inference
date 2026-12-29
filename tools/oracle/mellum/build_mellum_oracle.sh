@@ -66,10 +66,27 @@ fi
 # conclusion recorded on ARM still stands; on x86 these switches are what
 # makes the build scalar. See tools/oracle/shared/build_llama_oracle.sh and
 # docs/develop/REFERENCE_IMPLEMENTATIONS.md.
+# `RMI_ORACLE_SCALAR=1` turns ggml's **SSE2** layer off in the source: the
+# command line cannot do it (ggml's own `<immintrin.h>` defines `__SSE2__`
+# again, so `-U__SSE2__` is empty), and that layer carries the vector-order
+# LayerNorm and softmax reductions -- about one ULP away from this
+# repository's f64 reductions. The switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, the one place that knows how to
+# build a scalar oracle.
+#
+# The default build keeps the SSE2 layer: it is the build the recorded
+# numbers were taken against.
+scalar_cflags=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" ""$llama_dir"" scalar)
+    scalar_cflags=$(printf '\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" ""$llama_dir"" default
+fi
 cmake -S "$llama_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off" \
-    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off" \
+    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off $scalar_cflags" \
+    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off $scalar_cflags" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_ACCELERATE=OFF \
     -DGGML_BLAS=OFF \

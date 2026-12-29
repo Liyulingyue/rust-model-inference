@@ -80,14 +80,6 @@ EXCEPTIONS: dict[str, str] = {
         "to be applied to the submodule's tree, which is not wired up yet -- "
         "recorded on aarch64, an SSE2 oracle on x86-64"
     ),
-    "tools/oracle/gemma4/build_oracle.sh": (
-        "the recorded comparison is bit-exact, but it was recorded on aarch64 "
-        "(no SSE2 layer there); on x86-64 this build is an SSE2 oracle, so "
-        "the record cannot be reproduced bit-for-bit here"
-    ),
-    "tools/oracle/gemma4/build_audio_oracle.sh": (
-        "same as the text oracle: recorded on aarch64, an SSE2 oracle on x86-64"
-    ),
     "tools/oracle/holo4/27b/build_oracles.sh": (
         "the 27B variant's build; the recorded comparison is tolerance-based "
         "and was recorded on aarch64"
@@ -102,26 +94,16 @@ EXCEPTIONS: dict[str, str] = {
     "tools/oracle/longcat/build.sh": (
         "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
     ),
-    "tools/oracle/mellum/build_mellum_oracle.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
     "tools/oracle/minicpm5_moe/build_oracle.sh": (
         "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
     ),
     "tools/oracle/minicpmv/build_minicpmv_oracle.sh": (
         "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
     ),
-    "tools/oracle/nemotron3_nano/build_oracle.sh": (
-        "the comparison is a relative-L2 bound, not a bit-exact one (the "
-        "script says so); recorded on aarch64, an SSE2 oracle on x86-64"
-    ),
     "tools/oracle/ovisocr3/build_oracles.sh": (
         "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
     ),
     "tools/oracle/qwen3_tts/build_qwen3_tts_oracle.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
-    "tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh": (
         "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
     ),
     "tools/oracle/qwen_image_2_1/build_oracle.sh": (

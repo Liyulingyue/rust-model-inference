@@ -6524,3 +6524,66 @@ Talker 那一侧从包装器解析 ✓（`talker.rs` ✓）。
 **关联**：`src/models/qwen3/trunk/{config.rs,weights.rs,session.rs,tests.rs}`、
 `src/vulkan/qwen3.rs`、`src/models/sophon_realtime/talker.rs`、
 `docs/develop/TODO.md`（该条已结案并移出）。
+
+### 4.90 第二批 builder 接上共享的标量开关：名单从 17 降到 12
+
+§4.87 把「怎么编一个真的标量 oracle」收成一处（`tools/oracle/shared/scalar_oracle.sh`），
+并把五个自带 `RMI_ORACLE_SCALAR` 的脚本接了过去 ✓。这一批把**另外五个**也接上：
+`gemma4`（文本 + 音频两个脚本）、`mellum`、`qwen_drive`、`nemotron3_nano`。
+
+⇒ `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 名单从 17 条降到 **12** 条 ✓：
+`dory` / `ernie_image` / `holo4/27b` / `iq_types` / `lfm2moe` / `longcat` /
+`minicpm5_moe` / `minicpmv` / `ovisocr3` / `qwen3_tts` / `qwen_image_2_1` /
+`z_image`。
+
+**每个脚本的改法都一样**（这也是它值得写下来的原因 ✓）：
+
+```sh
+scalar_cflags=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "<checkout>" scalar)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" "<checkout>" default
+fi
+```
+
+⇒ **默认档不动**（那些记录是在 SSE2 oracle 上取的，换默认等于换掉基准 ✓），
+但默认档会把源码层的开关**还原** ⇒ 「先编标量、再编默认」的复跑不会悄悄换基准 ✓。
+
+**两个脚本各自有个坑**：
+
+- `nemotron3_nano` 的源码树是**解包出来的 tarball**（不是 git 检出 ✓）⇒ 开关打在
+  `$work_dir/source` 那棵树上 ✓；它的脚本注释本来就写着「x86 这个构建只是为了能跑
+  这次对照，不是为了逐位」✓ —— 现在它多了一个**真标量**的档 ✓。
+- `gemma4` 的脚本是**克隆**到临时目录再编 ✓ ⇒ 开关要打在克隆出来的那棵树上 ✓
+  （打在外面的检出上没用 ✓ —— 编的不是那棵树 ✓）。
+
+**顺带发现：`-U__SSE2__` 这个标志现在是纯粹的伤害 ✓。** 源码级开关出现之前，
+它多少能盖住几个 TU ✓；现在 ggml 那层由 `GGML_RMI_NO_SSE2` 管 ✓，而 llama.cpp
+**自己的代码里根本没有 `__SSE2__` 那一档** ✓（整棵树里用这个宏的只有 vendored
+的库 ✓）⇒ 这个标志对数值**没有任何影响** ✓ ⇒ 唯一的实际后果是 **vendored
+miniaudio 编不过** ✓（它按架构而不是按宏决定 MP3 的 SIMD 路径 ✓ ⇒ 自己的检查
+失败 ✓：`MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled` ✓）。
+⇒ 共享 helper 里的 `-U__SSE2__` 去掉了 ✓；**顺带**那五个脚本的标量模式现在
+**也能编 mtmd 工具** ✓（它们当初跳过去就是因为这个标志 ✓）⇒ 标量模式不只服务
+文本路径 ✓。
+
+⇒ **教训**：**一个曾经有用的标志，在它的问题被真正解决之后就成了纯负债** ✓ ——
+没人再去问「它现在还有用吗」✓，于是它继续挡着别人的编译 ✓。判据是**它的效果**，
+不是它的来历 ✓。
+
+**留在名单里的两类**（理由也写在 `EXCEPTIONS` 里 ✓）：
+
+- `ernie_image` / `z_image` / `qwen_image_2_1` 编的是 stable-diffusion.cpp 的
+  **ggml 子模块** ⇒ 源码级开关要打在子模块那棵树上 ✓ —— 不是照抄能解决的 ✓；
+- `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel ✓）⇒ 不改 ✓。
+
+⇒ **教训**：「接共享开关」这件事的成本不在改代码 ✓，而在**每个脚本的构建树
+在哪里** ✓ —— 同一个改法在五个脚本上要指向五个不同的路径 ✓（检出 ✓ / 克隆 ✓ /
+解包 ✓）⇒ 所以这一批的 diff 看着像复制粘贴 ✓，实际上每个脚本都先确认了
+「我要编的是哪棵树」✓ —— **开关打错树 = 什么都没发生，而且不报错** ✓。
+
+**关联**：`tools/oracle/{gemma4,mellum,qwen_drive,nemotron3_nano}/`、
+`scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
+`docs/develop/TODO.md`（名单由 17 改成 12 ✓）。
