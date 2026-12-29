@@ -24,7 +24,7 @@ uint weight_word(uint slot, uint word) {
     return w2.data[word];
 }
 
-const uint TOKENS = 32u;
+const uint TOKENS = 64u;
 const uint COLS = 64u;
 const uint CHUNK = 32u;
 const uint BLOCK_ELEMENTS = 256u;
@@ -45,10 +45,10 @@ void main() {
     // Only valid columns are stored.
     uint col = min(column_base + lane, rows - 1u);
     // Each lane accumulates four tokens x four columns in registers.
-    uint token = (lane / 16u) * 8u;
+    uint token = (lane / 16u) * 16u;
     uint column = lane % 16u;
-    precise vec4 acc[8];
-    for (uint t = 0u; t < 8u; ++t) acc[t] = vec4(0.0);
+    precise vec4 acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = vec4(0.0);
 
     for (uint start = 0u; start < pc.n_in; start += CHUNK) {
         for (uint i = lane; i < TOKENS * 8u; i += 64u) {
@@ -90,14 +90,14 @@ void main() {
             vec4 w1 = weights[offset + 16u];
             vec4 w2 = weights[offset + 32u];
             vec4 w3 = weights[offset + 48u];
-            [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+            [[unroll]] for (uint t = 0u; t < 16u; ++t) {
                 vec4 act = activations[(token + t) * 8u + k];
                 acc[t] += vec4(dot(w0, act), dot(w1, act), dot(w2, act), dot(w3, act));
             }
         }
         barrier();
     }
-    for (uint t = 0u; t < 8u; ++t) {
+    for (uint t = 0u; t < 16u; ++t) {
         uint row = token_base + token + t;
         if (row >= pc.token_rows) break;
         for (uint c = 0u; c < 4u; ++c) {
