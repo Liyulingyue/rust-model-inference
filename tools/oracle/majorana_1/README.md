@@ -52,8 +52,9 @@ format for both implementations. The exact tokenizer fixtures are the prompt
 `tools/oracle/inkling2/README.md`. Compare six full 200,058-value logits steps
 on the reference-fed token history. Token IDs and tokenizer IDs are exact
 checks. The shared comparator uses relative L2 ≤ 0.02 and KL ≤ 0.01 for logits.
-It exits with status 1 on the recorded BF16 and Q4_K fixtures. See the per-step
-failures and the separate quantization measurement in [validation.md](validation.md).
+The comparator exits with status 0 for BF16 CPU and 1 for mixed Q4_K on CPU
+and Vulkan. See the per-step errors and the separate quantization measurement
+in [validation.md](validation.md).
 
 ```bash
 RMI_INKLING_MODEL=models/Majorana-1/gguf/Majorana-1-BF16.gguf \

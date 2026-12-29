@@ -37,7 +37,7 @@ for `The capital of France is`.
 
 | Weight format | CPU CLI / HTTP | Auto | Strict Vulkan | Alignment | Status |
 | --- | --- | --- | --- | --- | --- |
-| BF16 | passed | untested | untested | 5/6 CPU | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
+| BF16 | passed | untested | untested | 6/6 CPU | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
 | F32 | pending | pending | pending | pending | converter path present, real export not captured |
 | F16 | pending | pending | pending | pending | converter path present, real export not captured |
 | Q8_0 | pending | pending | pending | pending | converter path present, real export not captured |
@@ -61,20 +61,54 @@ GGUF across all 200,058 active logits per step.
 
 | Weights and device | Greedy matches | Within both tolerances | Max relative L2 | Max KL |
 | --- | --- | --- | --- | --- |
-| BF16 CPU | 6/6 | 5/6 | 0.02023 | 0.00214 |
-| Q4_K mixed CPU | 6/6 | 3/6 | 0.03646 | 0.00337 |
-| Q4_K mixed Vulkan | 6/6 | 3/6 | 0.03646 | 0.00337 |
+| BF16 CPU | 6/6 | 6/6 | 0.019670 | 0.002479 |
+| Q4_K mixed CPU | 6/6 | 3/6 | 0.032178 | 0.002658 |
+| Q4_K mixed Vulkan | 6/6 | 3/6 | 0.032178 | 0.002658 |
 
-The earlier report raised the L2 limits to 0.025 and 0.04 after observing the
-results. The table uses the original comparator defaults. BF16 exceeded the
-L2 limit at step 1 and Q4_K at steps 0, 4 and 5 (zero-based). The cause of
-the implementation differences remains open.
+The original limits apply to every step. Before the changes BF16 passed 5/6
+(maximum relative L2 0.020228) and Q4_K passed 3/6 (0.036464). On replay,
+BF16 passes all steps. Mixed Q4_K exceeds relative L2 at steps 0, 1 and 5
+(zero-based) on both backends. All three KL series pass.
+
+| Step | BF16 CPU relative L2 | Q4_K CPU relative L2 | Q4_K Vulkan relative L2 |
+| ---: | ---: | ---: | ---: |
+| 0 | 0.016643 | 0.031641 | 0.031641 |
+| 1 | 0.019670 | 0.022756 | 0.022756 |
+| 2 | 0.003629 | 0.016947 | 0.016947 |
+| 3 | 0.002628 | 0.014024 | 0.014024 |
+| 4 | 0.012016 | 0.019752 | 0.019752 |
+| 5 | 0.016401 | 0.032178 | 0.032178 |
+
+### Where the deviations grow
+
+The pinned Inkling 2 graph clips channel-scaled vectors with a denominator
+of `max(norm, threshold)`. Adding an epsilon to the norm shrank vectors near
+the threshold. Correcting clipping alone still left BF16 at 5/6. The revised
+BF16 projection rounds activations to BF16, then widens the product sums to
+F64. The F32 router uses the shared vector dot product and the selected
+expert scores are summed in F64 before normalization.
+
+Intermediate captures on the first prompt token show how rounding affects
+the loop. During diagnosis, the BF16 expert input at visit 0 had a relative
+L2 of 1.52e-7 before activation rounding. Two values near -0.000121355
+rounded to adjacent BF16 values. On mixed Q4_K, the expert down projections
+consume Q8_0 activation blocks. At visit 10, the relative L2 of the expert
+inputs was 2.05e-7. The maxima of one 32-element block were 0.81463057 and
+0.81463045. Dividing by 127 and storing the scale in FP16 produced 0.00641632
+and 0.00641251. These diagnostic snapshots precede the final run and
+illustrate the amplification mechanism.
+
+A second CPU capture with expert IDs enabled reproduced the final six
+Q4_K logit vectors. On the last prompt token, the first differing top-eight
+set was at visit 9. Rust selected expert 62 and llama.cpp selected expert
+100 alongside seven common experts. The largest CPU-to-Vulkan relative L2
+over the six steps was zero. Both paths execute the expert loop on CPU.
 
 Quantization loss was measured by replaying the BF16 history in llama.cpp
 with Q4_K. The maximum relative L2 was 0.07693 and maximum KL was 0.01599.
 All six greedy IDs agreed.
 
-## Short decode benchmark
+## Short decode benchmark before the precision changes
 
 Apple M4, 16 GiB, external SSD, Q4_K mixed, eight threads, F32 KV, one
 sequence. The five-token prompt above produced 33 greedy predictions. Replay
@@ -96,8 +130,7 @@ recorded 33 output projections. The CPU handles the remaining layers.
 
 ## Outstanding evidence
 
-- Investigate the relative L2 outliers above and rerun the original gates.
-
+- Reduce the remaining Q4_K replay error and repeat both backends at the original limits.
 - Export and inspect F32, F16, Q8_0, and IQ4_NL GGUFs.
 - Run the six-step reference-fed logit matrix for the remaining formats.
 - Add real-weight JEV coverage for the Majorana chat template.
