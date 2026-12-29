@@ -66,7 +66,7 @@ fn cfmedit_zero_audio_conditioning_produces_finite_output() {
         1,
     )
     .expect("AuK pipeline load");
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
 
     // 5 audio tokens × TEXT_IN=2048 zero embeddings (stand-in for the Qwen
     // audio tower output). The DiT should treat this as 5 extra conditioning
