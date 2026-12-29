@@ -6301,3 +6301,62 @@ f64 顺序归约（`src/ops/norm.rs` 的 parity 臂：sum 在 f64、方差在 f6
 `src/ops/norm.rs`、`src/models/bert_family/compute.rs`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`、
 `docs/develop/TODO.md`（TODO-017）。
+
+### 4.86 位级 oracle 对上以后，两个「语义都过了」的 arch 露出两个**逐元素**的错：tokenizer 少两个特殊 token，dense 头多一次 GELU
+
+**现象**：`tools/oracle/jina_bert_v2/` 补上 `gemma-embedding` 那一档时，先撞上
+token IDs 不一致（oracle 9 个、仓库 7 个），改完再撞上 dense 头的输出不一致。
+两次都不是 ULP 级别：**每一个元素都错**。
+
+**错一：`<bos>`/`<eos>` 没进 encoder。** 仓库的注释写着「EmbeddingGemma ships
+`add_bos_token = false`, so no BOS is injected」，于是 `compute_embedding` 用
+`EncodeOptions { add_special: false }` 编码。**两份权威来源都说不这样**：
+
+- GGUF 的 metadata：`tokenizer.ggml.add_bos_token = 1`、`add_eos_token = 1`；
+- 上游 `google/embeddinggemma-300m` 的 `tokenizer_config.json`：
+  `add_bos_token = true`、`add_eos_token = true`；ST 的 `1_Pooling` 之后还有
+  `4_Normalize`，也就是整条流水线本来就带特殊 token。
+
+⇒ 仓库少喂了 `<bos>`/`<eos>` 两个 token，encoder 看到的输入根本不是同一个。
+
+**错二：dense 头里多了一次 GELU。** 仓库的 `project_pooled` 写的是
+「Mean-pool → `dense_2` → GELU → `dense_3`」。但上游 `2_Dense` / `3_Dense` 的
+`config.json` 里 `activation_function` 都是 `torch.nn.modules.linear.Identity`，
+llama.cpp 的 `build_dense_out` 也**不加任何激活**（只有 `dense_2` → `dense_3`）。
+⇒ 仓库在两个线性层之间插了一次本不该有的非线性。
+
+这两处都**不是**「精度差一点」：它们改的是向量里的每一个元素，而语义类断言
+（相似度排序、向量范数 ≈ 1）照样过 —— 所以仓库自己的测试全绿，HF 的数值也
+没人核。
+
+**顺带拆掉的四处「代数等价但不是逐位等价」的省法**（`gemma_embedding` 路径）：
+
+| 省法 | 参考实现的做法 | 差别 |
+|---|---|---|
+| RMS norm 的平方 | `sum2 += (ggml_float)(x[i00] * x[i00])` —— 乘积先落回 f32 | 仓库在 f64 里平方，平方和与均值都不同 |
+| 注意力缩放 | RoPE 之后单独一次 `ggml_scale` | 仓库折进 score（`dot * kq_scale`），舍入点不同 |
+| 注意力输出的累加 | `ggml_mul_mat` → `ggml_vec_dot_f32`（f64 累加） | 仓库在 f32 里顺序累加 |
+| mean pooling | 每个 token 先乘 `1/n_tokens`，再在 f64 里累加 | 仓库先在 f32 里求和再缩放 |
+
+每处都只差一个 ULP，**四处叠起来就不是「差一个 ULP」**。
+
+**结果**：`tools/oracle/jina_bert_v2/` 现在覆盖四个检查点、三个 arch ——
+`jina-embeddings-v2-base-en`（`jina-bert-v2`）、`bert-base-uncased` 与
+`bge-small-en-v1.5`（`bert`）、`embeddinggemma-300M`（`gemma-embedding`），
+每个 6 组 fixture，合计 **3,270 checkpoint / 45,642,240 个 F32 值逐位相同**，
+token IDs 也逐个相同（记录在 `tools/oracle/jina_bert_v2/verification.json`）。
+
+⇒ **教训**：**「语义验证通过」不等于「数值对」** —— 位级对照一次就抓到两个
+逐元素的错，而这两类错恰好是语义断言看不见的那一类（范数、排序、相似度都照过）。
+⇒ 断言「模型是怎么配置的」要查**两份**权威来源：**GGUF 的 metadata** 与
+**上游的模型配置**（ST/HF 的 `config.json`）。仓库源码里的注释是第三份，它会漂移
+—— 本例里那句「`add_bos_token = false`」就与另外两份都矛盾。
+⇒ **roadmap 里写的 arch 与权重可能对不上**：`embeddinggemma-2` 的
+`general.architecture` 是 `gemma4-embedding`（三塔、另有 oracle 线），
+**不是** `gemma-embedding`；写条目时按权重文件名归类，会把两个 arch 混成一个。
+⇒ 「代数等价」的省法在位级口径下要**逐个拆开数**：折进 score 的缩放、f32 的
+累加、先求和再缩放、f64 的平方 —— 每处单独看都无害，叠起来就不然。
+
+**关联**：`tools/oracle/jina_bert_v2/{build.sh,oracle.cpp,verify.py,verification.json,README.md}`、
+`src/models/gemma_embedding/compute.rs`、`tests/embeddinggemma_300m.rs`、
+`docs/develop/SUPPORTED_MODELS.md`、`docs/develop/TODO.md`（TODO-017，已结案）。

@@ -25,6 +25,56 @@ for old, new in [("inp_embd", "rmi_embedding"), ("inp_norm", "rmi_embedding_norm
     source = source.replace('"' + old + '"', '"' + new + '"')
 path.write_text(source)
 PY
+# The `gemma-embedding` arch needs its own checkpoint names: the BERT family
+# set does not exist in that graph (no embedding LayerNorm, four norms per
+# layer, QK norms, a post-attention norm, no FFN bias).
+python3 - "$clone_dir/src/models/gemma-embedding.cpp" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+source = path.read_text()
+# The post-FFN norm's callback carries no layer index upstream, so all 24
+# layers would land under one name. Give it the layer like its siblings.
+old = 'cb(cur, "ffn_post_norm", -1);'
+assert source.count(old) == 1
+source = source.replace(old, 'cb(cur, "ffn_post_norm", il);')
+# The attention output has no callback upstream. Add one so the checkpoint set
+# covers the projection the way the BERT family set does.
+marker = "                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);\n"
+assert source.count(marker) == 1
+source = source.replace(marker, marker + '            cb(cur, "rmi_attention", il);\n')
+for old, new in [("inp_scaled", "rmi_inp_scaled"), ("attn_norm", "rmi_attn_norm"),
+                 ("Qcur_normed", "rmi_q_normed"), ("Kcur_normed", "rmi_k_normed"),
+                 ("Qcur", "rmi_q"), ("Kcur", "rmi_k"), ("Vcur", "rmi_v"),
+                 ("attn_post_norm", "rmi_attn_post_norm"), ("sa_out", "rmi_sa_out"),
+                 ("ffn_norm", "rmi_ffn_norm"), ("ffn_out", "rmi_ffn_output"),
+                 ("ffn_post_norm", "rmi_ffn_post_norm"), ("l_out", "rmi_l_out"),
+                 ("result_norm", "rmi_result_norm")]:
+    source = source.replace('"' + old + '"', '"' + new + '"')
+path.write_text(source)
+PY
+# `build_pooling` and `build_dense_out` both call back under the name
+# `result_embd_pooled`, and a checkpoint with two tensors under one name is
+# unreadable. The dense head is the second of the two, so it gets its own
+# name; the BERT family checkpoints do not use the dense head at all, so
+# their manifest is unchanged.
+python3 - "$clone_dir/src/llama-graph.cpp" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+source = path.read_text()
+old = """    if (dense_3) {
+        cur = ggml_mul_mat(ctx0, dense_3, cur);
+    }
+    cb(cur, "result_embd_pooled", -1);"""
+new = """    if (dense_3) {
+        cur = ggml_mul_mat(ctx0, dense_3, cur);
+    }
+    cb(cur, "rmi_dense_out", -1);"""
+assert source.count(old) == 1
+source = source.replace(old, new)
+path.write_text(source)
+PY
 # SSE2 is x86-64 baseline and the command line cannot switch it off:
 # ggml's own headers include <immintrin.h>, and that header defines
 # `__SSE2__` itself, so the `#elif defined(__SSE2__)` branches in
