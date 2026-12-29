@@ -264,6 +264,10 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
 /// arena, instead of staging it in shared memory first.
 const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
+/// The cooperative Q8_0 kernel that issues the weight read before it stages
+/// the activation, so the weight bytes move while the staging waits.
+const Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_matmul_cooperative_prefetch.spv");
 /// KV cache write that keeps K and V in F32 instead of rounding them to F16.
 /// Used by the Nemotron-3 Nano path, whose reference harness runs with an F32
 /// KV cache.
@@ -486,6 +490,9 @@ const Q5_K_MATMUL_TILED_DP4A: usize = 86;
 /// Appended at the end of the table, so every existing slot stays where it
 /// is.
 const Q8_MATMUL_COOPERATIVE_DIRECT: usize = FLOAT_MATMUL_SMALL_WIDE + 1;
+/// The cooperative Q8_0 kernel that prefetches the weight before it stages
+/// the activation. Appended after the direct one, for the same reason.
+const Q8_MATMUL_COOPERATIVE_PREFETCH: usize = FLOAT_MATMUL_SMALL_WIDE + 2;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -1047,6 +1054,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q8_matmul_lane_row",
     "float_matmul_small_wide",
     "q8_matmul_cooperative_direct",
+    "q8_matmul_cooperative_prefetch",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1303,6 +1311,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q8_MATMUL_LANE_ROW_SHADER,
     FLOAT_MATMUL_SMALL_WIDE_SHADER,
     Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
+    Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1360,6 +1369,27 @@ fn q8_cooperative_direct_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_VULKAN_Q8_COOPERATIVE_DIRECT")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the Q8_0 device matmul prefetches the weight before it stages the
+/// activation.
+///
+/// The staged kernel waits for the activation to come back from memory
+/// before it reads the weight, and the compiler does not hoist the weight
+/// read across that wait (the SPIR-V keeps every `weight_word` call after
+/// the barrier). This kernel issues the lane's first weight block first, so
+/// the weight bytes move while the staging waits. The arithmetic is the
+/// same, so the result is bit for bit the staged kernel's.
+///
+/// `RMI_VULKAN_Q8_COOPERATIVE_PREFETCH=1` turns it on.
+fn q8_cooperative_prefetch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_Q8_COOPERATIVE_PREFETCH")
             .ok()
             .map(|value| value != "0")
             .unwrap_or(false)
@@ -8102,8 +8132,14 @@ impl<'a> Qwen3Ops<'a> {
                     // for the activation to come back from memory before it
                     // reads the weight, and that round trip is 15-20% of a
                     // wide projection. The arithmetic is the same.
+                    //
+                    // The prefetch kernel keeps the staging but issues the
+                    // weight read first, so the weight bytes move while the
+                    // staging waits.
                     pipeline = if q8_cooperative_direct_enabled() {
                         Q8_MATMUL_COOPERATIVE_DIRECT
+                    } else if q8_cooperative_prefetch_enabled() {
+                        Q8_MATMUL_COOPERATIVE_PREFETCH
                     } else {
                         Q8_MATMUL_COOPERATIVE
                     };
@@ -18425,6 +18461,11 @@ mod tests {
                 "float_matmul_small_wide",
                 FLOAT_MATMUL_SMALL_WIDE_SHADER,
             ),
+            (
+                Q8_MATMUL_COOPERATIVE_PREFETCH,
+                "q8_matmul_cooperative_prefetch",
+                Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -20087,14 +20128,21 @@ mod tests {
         }
     }
 
-    /// The cooperative kernel with the activation staged in shared memory
-    /// and with it read straight from the arena.
+    /// The cooperative kernel with the activation staged in shared memory,
+    /// with it read straight from the arena, and with the weight read
+    /// issued before the staging.
     ///
     /// The staged kernel waits for the activation to come back from memory
     /// before it reads the weight, so every workgroup pays a round trip
     /// before it touches the weight. The unstaged one reads the activation
-    /// where it is used. The arithmetic is the same, so the two have to
-    /// agree bit for bit.
+    /// where it is used. The prefetch one keeps the staging but issues the
+    /// lane's first weight block first, so the weight bytes move while the
+    /// staging waits. The arithmetic is the same in all three, so they have
+    /// to agree bit for bit.
+    ///
+    /// Every variant is timed in the same run, and each timing is the best
+    /// of three repeats: the spread between two runs of the same code is
+    /// large enough that a comparison across runs would decide nothing.
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn q8_cooperative_activation_staging_variants() {
@@ -20172,6 +20220,7 @@ mod tests {
         for (name, pipeline) in [
             ("staged", Q8_MATMUL_COOPERATIVE),
             ("direct", Q8_MATMUL_COOPERATIVE_DIRECT),
+            ("prefetch", Q8_MATMUL_COOPERATIVE_PREFETCH),
         ] {
             let mut best = f64::MAX;
             let mut best_free = f64::MAX;
@@ -21716,6 +21765,7 @@ mod tests {
                     Q8_MATMUL_GROUPED_TILED,
                     Q8_MATMUL_COOPERATIVE,
                     Q8_MATMUL_COOPERATIVE_DIRECT,
+                    Q8_MATMUL_COOPERATIVE_PREFETCH,
                     Q8_MATMUL_GROUPED_TILED_WIDE,
                     Q8_MATMUL_GROUPED_TILED_WIDE_ADD,
                     Q8_MATMUL_TRANSPOSED,
@@ -21764,7 +21814,9 @@ mod tests {
                         dispatch = row_dispatch(2, ROWS.div_ceil(32), &context.limits).unwrap();
                     } else if matches!(
                         pipeline,
-                        Q8_MATMUL_COOPERATIVE | Q8_MATMUL_COOPERATIVE_DIRECT
+                        Q8_MATMUL_COOPERATIVE
+                            | Q8_MATMUL_COOPERATIVE_DIRECT
+                            | Q8_MATMUL_COOPERATIVE_PREFETCH
                     ) {
                         dispatch =
                             matmul_dispatch(OUTPUTS.div_ceil(2), ROWS, 1, &context.limits).unwrap();
@@ -23485,10 +23537,20 @@ mod tests {
         // The unstaged cooperative kernel is appended after the wide float
         // matmul, so the tail of the table is those two.
         assert_eq!(FLOAT_MATMUL_SMALL_WIDE, Q8_MATMUL_COOPERATIVE_DIRECT - 1);
-        assert_eq!(Q8_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(Q8_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 2);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_DIRECT],
             "q8_matmul_cooperative_direct"
+        );
+        // The prefetch kernel is appended after the unstaged one.
+        assert_eq!(
+            Q8_MATMUL_COOPERATIVE_PREFETCH,
+            Q8_MATMUL_COOPERATIVE_DIRECT + 1
+        );
+        assert_eq!(Q8_MATMUL_COOPERATIVE_PREFETCH, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_PREFETCH],
+            "q8_matmul_cooperative_prefetch"
         );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
