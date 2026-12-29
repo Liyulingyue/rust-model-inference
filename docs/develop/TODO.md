@@ -820,24 +820,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
       CLIP 的绝对位置表，原始 SAM F32 表和两张放大表合计约 64 MiB 的分配，另有插值临时缓冲。
       让模型持有已计算的位置表并保留启动校验。用连续请求分别测位置表构建和 Vulkan 权重上传。
-- [ ] **PhysBrain 文本 logits oracle 的界限不可跨主机迁移** — `tools/oracle/physbrain` 的
-      文本对照用固定提示 `What is 2+2?`、8 步 greedy、relative L2 ≤ 0.05 的界限。
-      step 0 是**近似平局**（token 17 与 785 相差 0.075 logits），而记录的 0.0488
-      已经是界限的 97.7%，所以换一台主机或换一个参考构建就会翻转：实测
-      aarch64 + scalar llama.cpp 参考得到 relative L2 0.0677、首个 greedy token 就不同。
-      llama.cpp 侧能**精确复现**记录的 ids（`[17,488,220,17,284,220,19,271]`），
-      所以参考实现没有问题，是 fixture 的包络太紧。
-      现状：main 与本分支**同样不过**，属预存问题，不是回归。
-      选项：① 换一个 top-1 差距更大的提示并重录 oracle；② 放宽界限（例如 0.1）并
-      如实记录实际值；③ 除 argmax 外同时记录 top-k 命中率，让近似平局不再翻转判定。
-- [ ] **Intern-Decision 文本 logits oracle 的界限同样不可跨主机迁移** —
-      `tools/oracle/intern_decision` 的文本对照用固定提示 `What is 2+2?`、8 步 greedy、
-      relative L2 ≤ 0.03 的界限。记录主机（Apple Silicon）每步 0.0143–0.0295，
-      在 aarch64 + NEON 上复测为 0.0156–0.0308：**step 6 恰好越过 0.03**（0.0308），
-      其余七步都在界内，8 步 greedy ids 与 llama.cpp 参考**逐 token 相同**。
-      与 PhysBrain 那条不同，这里不是近似平局翻转，而是包络本身太贴边。
-      选项：① 把界限放宽到 0.035 并如实记录两台主机的实测值；② 换 top-1 差距更大的
-      提示重录；③ 记录 top-k 命中率作为辅助判据。
 - [ ] **ZDTaichu5.0 视觉塔上 GPU（先打通能力，再做计算优化）** — **第一步已完成（2026-11-05）**：
       塔的矩阵权重改走 `Weight`（保持 GGUF 的 BF16、零拷贝借映射字节，不再反量化成 F32：
       匿名内存 3.3GB→无副本），matmul 先试 `try_vulkan_rows` 再回落共享 kernel → 视觉塔
@@ -1144,6 +1126,20 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         （挑一个 GPU 测试与 CPU 逐位测试**同二进制**的文件，例如 `tests/dory_q5_k_m.rs`
         与 `tests/qwen35_reference.rs`），确认「GPU 测试开设备 ⇒ 同二进制的 CPU 逐位
         测试被带跑」是否真的发生；确认后再决定加锁还是分进程。
+- [ ] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
+      `scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方（`.github/workflows/ci.yml`
+      的 `python` job 只调它）。2026-12-29 实测：`tools/` 下有 **124** 个测试文件，
+      脚本覆盖 **111** 个 ⇒ **13 个**没被跑到：
+      `tools/converter/{abot_world_iris/test_contract,ace_music/test_convert_ace_music,
+      dots_scribe/test_convert_dots_scribe,inkling2_dspark/test_convert_inkling2_dspark,
+      ocria/test_convert_ocria,paddleocr_vl/test_convert,underdog_woof/test_convert_underdog_woof,
+      voxcpm2/test_convert}.py`、
+      `tools/oracle/{abot_world_iris/test_compare,idol/test_report_geometry,
+      minicpmv/test_compare_text,vela3/test_compare_requests,vela3/test_d3_oracle}.py`。
+      **没有加进脚本是有原因的**：脚本的说明写着「有些是红的，而这个脚本必须一直是绿的」
+      ⇒ 要做的是**逐个跑一遍、把红的修绿或明确豁免**，然后再加进列表。
+      顺带：ci.yml 与脚本里那句「`tools/` 有 106 个测试文件、CI 点名 25 个、其余 81 个
+      从没跑过」也已经过期（现在 124 / 111 / 13）⇒ 这类数字要跟着量，别让它腐烂。
 
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
@@ -3391,8 +3387,10 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 **待办**：
 
-1. Occamy 的逐步界限改成**两台主机都如实记录**的形式（像 Intern-Decision 那条：把
-   界限放宽到能容纳两台主机的实测值，并保留逐 step 数值），不要让界限只对一台主机成立。
+1. Occamy 的逐步界限改成**两台主机都如实记录**的形式（做法见
+   `docs/develop/COMPLETED_NOTES.md` §2.9 与
+   `tools/oracle/intern_decision/verification.json`：把界限放宽到能容纳所有跑它的
+   主机的实测值，并把逐 step 数值如实记下来），不要让界限只对一台主机成立。
 2. 现象二要么定位到具体算子（MoE 路由在设备上的专家选择、还是 Q8_0 量化路径），
    要么把 TODO-043 里那句「逐位一致」限定清楚（哪份权重、哪个 host、哪个 arch）。
    设备侧 MoE 路由目前没有逐层专家 id 的对拍手段 —— `src/models/qwen35/trunk/moe.rs`
