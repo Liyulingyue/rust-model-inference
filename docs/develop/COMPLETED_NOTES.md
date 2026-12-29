@@ -6093,3 +6093,68 @@ VBMI 优化，进一步压缩了 zmm 的空间；继续给 Q6_K/Q2_K/Q3_K 铺同
 **验证命令**：`cargo test --profile release-fast --lib ops::quant::avx512_k`（3 个逐位
 测试通过；ignored 探针用 `-- --ignored --nocapture` 跑）、`cargo fmt --all -- --check`、
 `python3 scripts/todo_audit.py --check`、`python3 scripts/default_audit.py --check`。
+
+### 4.84 同一份名单抄了三遍，三遍都不对：架构注册表要机器对账，而且**只留一份**
+
+**现象**：引擎认哪些 `general.architecture`，仓库里有**三份**手抄的名单，
+2026-12-29 逐条与代码核对，**三份没有一份跟代码对得上**：
+
+| 名单 | 文档说 | 代码事实 | 差在哪 |
+|---|---|---|---|
+| `docs/develop/ARCHITECTURE.md` §4 | **17** 个 | `src/core/loader.rs` 的 allowlist **46** 个 | 漏 32 个；另有 3 个（`gemma4` / `spark2_5` / `dreamx`）**根本不在 allowlist 里** |
+| `docs/develop/SUPPORTED_MODELS.md`「架构注册表」 | **34** 个 | 同上 46 个 | 漏 21 个；另 9 个不在 allowlist 里 |
+| `docs/develop/VULKAN.md`「有视觉路径」 | **9** 个 | `ComputePolicy::supports_vision` **11** 个 | 漏 `edgeinstant` 与 `qwen4exp` —— 文档说这两个架构带图会被拒，而代码是**放行**的 |
+
+两份注册表**彼此**还差 17 个。
+
+⇒ 这些漂移**编译器看不见、测试套件也看不见**：文档是文档，代码是代码。
+
+**根因不是「忘了更新」，是「抄了不止一份」** —— 一份名单要改三处，
+三处都改对的概率随时间指数下降。而**没有任何东西会提醒**。
+
+**怎么修**（三步，缺一不可）：
+
+1. **只留一份**：`ARCHITECTURE.md` §4 成为唯一的注册表，分**三桶** ——
+   ① **loader 桶**（通用加载器接受的主模型 arch，46 个，事实来源是
+   `src/core/loader.rs` 的 allowlist）；② **专用桶**（走专用加载路径的主模型 arch，
+   9 个）；③ **组件桶**（`clip` / `funasr-sensevoice-encoder` 这类 mmproj 组件，
+   不是可独立生成的主模型）。
+   `SUPPORTED_MODELS.md` **不再抄一份**，改成指向 §4，只留名单表放不下的细节
+   （`qwen3moe` / `minimind2moe` 的 MoE 约定、`mellum` 与 qwen3moe 的三处不一致、
+   `shieldstral` 的子串匹配……）。
+2. **机器对账**：`scripts/arch_audit.py --check` 做四件事 ——
+   ① loader 桶与 allowlist **双向**相等（多一个少一个都报错）；
+   ② 专用桶的每个 arch 都要在 `src/` 里**真的出现过**（防拼错：一个拼错的 arch
+   就是一个**加载不了**的模型）；③ 专用桶与 loader 桶**不许重叠**；
+   ④ `SUPPORTED_MODELS.md` **不许再有名单**（它必须指向 §4）。
+   顺带把 `VULKAN.md` 的视觉名单与 `supports_vision` 双向对账。
+   CI 多一道 `arch-audit`（与 `default-audit` / `todo-audit` / `ggml-audit` 同款）。
+3. **口径写进脚本**：allowlist 怎么抽、表格怎么解析，都在脚本里；
+   文档里**不写**那条 `grep` 命令（上一版的教训，见 §1.16：命令与口径都是手写的，
+   口径一变命令就过期）。
+
+⇒ **第 ② 步里「不许再有名单」那条检查是关键**：如果只检查「两份名单相等」，
+那么两份都得改 ⇒ 仍然是两处 ⇒ 仍然会漂。**要检查的是「只有一份」。**
+
+⇒ **教训**：**「名单」类文档的正确形态是「一份 + 机器对账」，不是「N 份 + 手工同步」。**
+凡是仓库里出现第二份同样的名单，第一反应应该是**把第二份删掉、换成指向第一份**，
+而不是给两份加一道「它们要相等」的检查。
+
+⇒ **教训**：**文档里「某能力不存在/会被拒绝」这种断言，是会误导使用者的**
+（`VULKAN.md` 说 `edgeinstant` / `qwen4exp` 带图会被拒，而代码放行）⇒
+**「拒绝」类的断言尤其要机器对账**：它比「有」更容易让人做出错误决策。
+
+**同一次复查里量到、但**不在**这条 PR 里的其它漂移**（已记进 `TODO.md`）：
+各文档的**行数表**（`REFACTOR_PLAN.md` 的 GPU 文件表 11/12 行全错、
+`MODEL_ORGANIZATION.md` 的尺寸警戒表 10/10 全错）、**`path:line` 定位**（多处指向
+注释或已拆掉的文件）、**`max_n_in` 硬约束**（文档说「所有 forward 的局部
+`max_n_in` 必须与规范式同步」，实测 15 处里 10 处不同 —— 逐处量过，**全是更小**的
+写法，**不会**越界，所以现在没有堆损坏，但那条规则一旦被反向违反就是文档说的
+Windows `STATUS_HEAP_CORRUPTION`）、**oracle 构建脚本的分类**（文档说「~26 个」，
+实测编 llama.cpp 的 **21** 个，而「委托 qwen35 脚本」那一类 11 个里**只有 2 个**
+真的委托）、**markdown 表格的列数**（10 行的列数与表头不一致，其中两行把
+`<|im_start|>` 里的 `|` 没转义，把整行炸开了）。
+
+**关联**：`scripts/arch_audit.py`、`docs/develop/ARCHITECTURE.md` §4、
+`docs/develop/SUPPORTED_MODELS.md`、`docs/develop/VULKAN.md`、
+`.github/workflows/ci.yml` 的 `arch-audit`。
