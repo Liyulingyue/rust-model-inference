@@ -75,9 +75,11 @@ fi
 # The default build keeps the SSE2 layer: it is the build the recorded
 # numbers were taken against.
 scalar_cflags=
+isa=
 if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" scalar)
-    scalar_cflags=$(printf '\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
 else
     sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" default
 fi
@@ -85,6 +87,7 @@ cmake -S "$source_dir" -B "$work_dir/build" \
     -DCMAKE_BUILD_TYPE=Release \
     "-DCMAKE_C_FLAGS=-ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $arch_flags $scalar_cflags" \
     "-DCMAKE_CXX_FLAGS=-ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $arch_flags $scalar_cflags" \
+    $isa \
     -DGGML_NATIVE=OFF \
     -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF \
     -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_F32C=OFF \

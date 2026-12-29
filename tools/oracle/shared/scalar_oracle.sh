@@ -36,6 +36,11 @@
 #     every kernel. That drifts roughly 2 ULP per dot product, which is
 #     enough to move a greedy argmax.
 #
+# The builder's *own* ISA list stays where it is: every knob in this list is
+# `=OFF`, so a builder that lists some of them itself ends up with the union
+# of the two -- never less strict than this list. A builder that forgets one
+# knob therefore cannot make its scalar build drift away from the others.
+#
 # On aarch64 NEON is part of the base ISA and cannot be switched off, so
 # ggml always takes its ARM kernels; the repository picks its kernels at
 # *runtime* and ggml at *compile* time. The `-U__ARM_NEON` flag is what
@@ -86,7 +91,11 @@ else
     autovec="-fno-tree-vectorize"
 fi
 
-isa="-DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF"
+# `GGML_NATIVE=OFF` has to be in the list: it is what stops cmake from
+# passing `-march=native`, and without it the *base* translation unit still
+# compiles ggml's `#if defined(__AVX2__)` branches -- the ISA knobs below
+# only govern ggml's *extra* variants, not the base one.
+isa="-DGGML_NATIVE=OFF -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF"
 isa="$isa -DGGML_F16C=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF"
 isa="$isa -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF"
 isa="$isa -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF"

@@ -32,7 +32,18 @@ This script is the check:
 2. no exception entry points at a file that is gone (the list cannot rot);
 3. no builder outside `tools/oracle/shared/` carries its own copy of the
    source switch -- the inline patch is what let five builders drift apart
-   in the first place.
+   in the first place;
+4. a builder that uses the helper takes the helper's flags with
+   `printf '%s\\n'` -- `printf '\\n'` prints a literal backslash-n, so the
+   flags come out empty and the "scalar" build silently keeps the SSE2 layer;
+5. a builder that uses the helper takes the helper's **third** line (the ggml
+   ISA knobs) -- without it the scalar build keeps ggml's AVX2 backends and
+   is an AVX2 oracle wearing a scalar label.
+
+Rules 4 and 5 exist because both failures are *silent*: the binary is built,
+looks normal, and is not a scalar oracle. The only way to catch them is to
+count the SIMD intrinsics in the preprocessed translation unit, which is why
+the builders are checked by measurement rather than by inspection.
 
 The census rules live here, in the script, rather than in a hand-written
 `grep` line: a `grep` command and the rule it stands for drift apart the
@@ -64,52 +75,34 @@ HELPER = "shared/scalar_oracle.sh"
 # reason has to say what that means for them. The right fix is to move the
 # builder onto the shared helper, not to extend this list.
 EXCEPTIONS: dict[str, str] = {
-    "tools/oracle/dory/build_oracle.sh": (
-        "its only build is the scalar-ish one; the recorded comparison is a "
-        "relative-L2 bound (1%), which an SSE2 oracle stays inside -- but the "
-        "build is not a scalar oracle, so a bit-exact claim against it would "
-        "be wrong"
-    ),
     "tools/oracle/ernie_image/build_oracle.sh": (
         "builds stable-diffusion.cpp's ggml *submodule*; the source switch has "
         "to be applied to the submodule's tree, which is not wired up yet -- "
         "recorded on aarch64, an SSE2 oracle on x86-64"
     ),
-    "tools/oracle/z_image/build_stable_diffusion_oracle.sh": (
+    "tools/oracle/iq_types/build.sh": (
+        "deliberately built for the host's own ISA (the comparison is against "
+        "the same-ISA kernel); recorded on aarch64, an SSE2 oracle on x86-64"
+    ),
+    "tools/oracle/lfm2moe/build_lfm2moe_oracle.sh": (
+        "its flags are the MSVC spelling (`/fp:precise`), so the shared "
+        "helper's GCC-style flags do not fit it; recorded on aarch64, an SSE2 "
+        "oracle on x86-64"
+    ),
+    "tools/oracle/longcat/build.sh": (
         "builds stable-diffusion.cpp's ggml *submodule*; the source switch has "
         "to be applied to the submodule's tree, which is not wired up yet -- "
         "recorded on aarch64, an SSE2 oracle on x86-64"
-    ),
-    "tools/oracle/holo4/27b/build_oracles.sh": (
-        "the 27B variant's build; the recorded comparison is tolerance-based "
-        "and was recorded on aarch64"
-    ),
-    "tools/oracle/iq_types/build.sh": (
-        "the quantized-type comparison is a relative-L2 bound; recorded on "
-        "aarch64, an SSE2 oracle on x86-64"
-    ),
-    "tools/oracle/lfm2moe/build_lfm2moe_oracle.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
-    "tools/oracle/longcat/build.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
-    "tools/oracle/minicpm5_moe/build_oracle.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
-    "tools/oracle/minicpmv/build_minicpmv_oracle.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
-    "tools/oracle/ovisocr3/build_oracles.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
-    ),
-    "tools/oracle/qwen3_tts/build_qwen3_tts_oracle.sh": (
-        "recorded on aarch64; on x86-64 this build is an SSE2 oracle"
     ),
     "tools/oracle/qwen_image_2_1/build_oracle.sh": (
         "builds stable-diffusion.cpp's ggml; the recorded comparison claims "
         "scalar bitwise parity, but on x86-64 the build keeps the SSE2 layer, "
         "so that claim only holds for the aarch64 recording"
+    ),
+    "tools/oracle/z_image/build_stable_diffusion_oracle.sh": (
+        "builds stable-diffusion.cpp's ggml *submodule*; the source switch has "
+        "to be applied to the submodule's tree, which is not wired up yet -- "
+        "recorded on aarch64, an SSE2 oracle on x86-64"
     ),
 }
 
@@ -182,6 +175,28 @@ def main(argv: list[str]) -> int:
             problems.append(
                 f"{rel}: carries its own copy of the SSE2 source switch; the "
                 f"switch belongs in {HELPER}"
+            )
+        # `printf '\n' "$scalar_flags"` prints a *literal* backslash-n, so the
+        # flags come out empty and the scalar build silently keeps the SSE2
+        # layer. It is the one way to use the helper and still get an SSE2
+        # oracle, and it fails silently -- so it is checked here.
+        if "printf '\\n'" in text:
+            problems.append(
+                f"{rel}: extracts the helper's flags with `printf '\\n'`; that "
+                "prints a literal backslash-n and the flags come out empty -- "
+                "use `printf '%s\\n'`"
+            )
+        # The helper prints the ggml ISA knobs on its third line. A builder that
+        # takes only the first two lines gets the source switch and the
+        # auto-vectorizer flags, but ggml's *vector backends* stay on: the
+        # build then compiles the `#if defined(__AVX2__)` branches and is an
+        # AVX2 oracle wearing a scalar label. It fails silently -- the binary
+        # looks fine -- so it is checked here.
+        if uses_helper(text) and "sed -n 3p" not in text:
+            problems.append(
+                f"{rel}: uses the shared helper but does not take its ISA line "
+                f"(`sed -n 3p`); without it the scalar build keeps ggml's AVX2 "
+                f"backends and is not a scalar oracle"
             )
         census.append((rel, state))
 
