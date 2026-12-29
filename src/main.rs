@@ -1876,6 +1876,7 @@ fn main() {
                 options.threads,
                 options.thinking.unwrap_or(false),
                 prefill_batch_size,
+                options.effective_repetition_penalty(),
             ));
         } else {
             app::run_or_exit(app::text::run_cli_inference(

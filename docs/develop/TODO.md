@@ -18,9 +18,11 @@ priority checklist; the bottom carries the detailed investigation notes
 > 的小节标题常常就写着那个编号，例如「TODO-004 结案」）。
 
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
-at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
-NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
-接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录).
+at the bottom of this file (current x86-64 host: AVX-512 with
+AVX2 + FMA + F16C + AVX-VNNI + AVX-512F/BW/VNNI; Core Ultra 5 125H / Meteor Lake has
+AVX2 + FMA + F16C + AVX-VNNI without AVX-512; NEON on aarch64). F32/BF16/F16 zmm matmul
+and the Q8_0 zmm VNNI kernel are runtime-gated and measured on the AVX-512 host — see
+COMPLETED_NOTES §4.41 and §4.82.
 
 ---
 
@@ -527,14 +529,17 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       把每层的多个投影合成一次提交（共享 linear executor 已有 `run_group`），以及把
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
-- [ ] **AVX-VNNI int8 dot 加速**（前提已修正：真正的目标是 **AVX-VNNI-INT8 的
-      `_mm256_dpbssd_epi32`**，待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
+- [ ] **AVX-VNNI-INT8 int8 dot 加速**（范围已缩小：AVX-512 VNNI zmm `vpdpbusd` 已在
+      x86-64 AVX-512 主机上实现、逐位对拍并接入 dispatch，见 COMPLETED_NOTES §4.82；
+      剩下真正的目标是 **AVX-VNNI-INT8 的 `_mm256_dpbssd_epi32` / `_mm512_dpbssd_epi32`**，
+      待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
       ① `_mm256_dpbssd_epi32` 不是 AVX-VNNI，是 **AVX-VNNI-INT8**（CPUID `avxvnniint8`），
       本机只有 plain AVX-VNNI，按原计划实现直接 SIGILL（gdb 定位到 `vpdpbssd`）；
-      ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，实测比
-      AVX2 kernel 慢 2.2-2.4× → **`vpdpbusd` 这一层不做**（参考实现保留在
-      `src/ops/kernel/q8_0/avxvnni.rs` 作测量记录 + bit-exact 测试基线，dispatch 未接线）。
+      ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，在
+      Meteor Lake 上实测比 AVX2 kernel 慢 2.2-2.4×（参考实现保留在
+      `src/ops/kernel/q8_0/avxvnni.rs`，dispatch 未接线；2026-12-29 在 x86-64 AVX-512 主机上
+      复测则比 AVX2 快 1.1-1.24×，两代机器结论相反，不据此全局接线）。
       **待做**：`avxvnniint8` 路径（`vpdpbssd`，signed×signed 直接点积，去 2 条 sign fixup、
       horizontal add 缩 1 条、无 -128 边角）。目标机型：Arrow Lake / Lunar Lake（消费端、
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
@@ -762,11 +767,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       变（M4 与 x86-64 的翻转点不同），重测时要连主机一起记。详见
       [TODO-147](#todo-147-voxcpm2-合成延迟与长句停点)。
 
-- [ ] **VoxCPM2 的有序 BF16 归约换回 SIMD** — BF16 的多 token 投影目前走
-      有序标量核，不走 AVX2/AVX-512 分块核；先在有 AVX-512 的机器上实现并
-      逐位比对有序 SIMD 归约，再量这条代价。详见
-      [TODO-148](#todo-148-voxcpm2-的有序-bf16-归约把-simd-分块核换成了有序标量核)。
-
 - [ ] **nanbeige 的设备端路径已接线，剩独显上的性能复测** ——
       `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
       轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
@@ -929,7 +929,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **TODO-049**。
 - [ ] **讨论：MemoryArena 与 BlockAllocator 组合**
 - [ ] **讨论：GPU 后端架构设计** — Vulkan / wgpu / CUDA 等多后端抽象
-- [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON。后续可考虑 AVX-512 (高端 CPU)、ARM SVE、AVX-VNNI (int8 dot)
+- [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON，以及已接线的 AVX-512F/BW/FMA zmm matmul 与 Q8_0 AVX-512 VNNI（2026-12-29，见 COMPLETED_NOTES §4.82；Q4_K/Q5_K 的 zmm VNNI 实测 0.81× 反而更慢，未接线，见 §4.83）。后续可考虑 AVX-VNNI-INT8 (`vpdpbssd`，待 `avxvnniint8` 机器)、ARM SVE
 - [ ] **GLiNER 特性层补齐** — 12 个模型已 byte-exact，但用户可见**特性**未齐。
       详细清单、划界标准（模型家族特性 vs 框架层）、以及本轮抓到的三个真 bug
       见 [`GLINER_ADAPT_PLAN.md`](GLINER_ADAPT_PLAN.md) 的「特性层待办」一节。
@@ -949,6 +949,11 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
 目标：Q4_K_M 从 ~76 t/s → 120-150 t/s。详见 TODO-001 关联。
+
+> **2026-12-29 探针结论（不接线）**：Q4_K/Q5_K × Q8_K 的 AVX-512 zmm VNNI 内核与 AVX2
+> 逐位一致，但本机所有形状、tok=1 与 tok=8 都是 0.81-0.82×（更慢），因此未接线、也不再
+> 给 Q6_K/Q2_K/Q3_K 铺 zmm 内核；详情与数据见 COMPLETED_NOTES §4.83。剩余路线是这里
+> 的 multi-row tile（共享 q8 载入，对 AVX2 同样有效）。
 
 ### BitNet `I2_S` GGML type 的 provenance 与上游兼容性
 
@@ -1244,14 +1249,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
 
-- [ ] **部分文本解码器仍会忽略重复惩罚或温度大小** ——
-      `src/app/text/multimodal.rs` 的混合解码和 `src/models/lfm2/trunk/forward.rs` 的
-      `run_inference_stream` 收到 `_repetition_penalty` 后没有使用。Qwen3-VL 的
-      `run_shared_inference` 和 Spark 的 CLI 入口也没有传递重复惩罚。
-      另见 `src/models/spark/trunk/forward.rs` 的 `sample_token`，正温度只切换到采样，
-      未按温度缩放 logits。后续应按解码器明确支持范围，配合固定 logits 验证
-      `--repetition-penalty` 和不同正温度的效果，保留默认输出。
-
 ## Low Priority
 
 -
@@ -1344,7 +1341,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 - [ ] **Spark：chat template 整段手写**，未走 `tokenizer.chat_template` 的 Jinja 引擎。
 
 - [ ] **Spark：精度对齐 XFllama.cpp oracle**（参考实现还没 pin，见
-      [docs/usage/spark.md](../usage/spark.md) §5）。
+      [docs/usage/spark.md](../usage/spark.md) §6）。
 
 - [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
       （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)
@@ -6468,24 +6465,6 @@ seed 123 跑 `greeting`。关闭跟踪后，16 块音频共 2.56 秒，HTTP WAV 
 和 `--case greeting`，对比 CPU、Auto、严格 Vulkan 的单次 CLI、服务首请求、
 后续 WAV 和流式整段耗时。另开跟踪核对[提交与传输计数](../../tools/oracle/voxcpm2/performance.json)。
 
-### TODO-148: VoxCPM2 的有序 BF16 归约把 SIMD 分块核换成了有序标量核
-
-VoxCPM2 的投影要按输入顺序累加，才能与 OpenBMB 的 Torch eager 对齐。
-[`ordered_batch`](../../src/ops/kernel/bf16/ordered.rs) 保留每个 token 的
-独立累加链（跨 token 并行，链内按输入顺序），但它在
-[`forward_batched_rows`](../../src/ops/kernel/bf16/mod.rs) 里**先于**
-AVX2/AVX-512 的分块核被选中，所以 x86-64 上 BF16 的多 token 投影不再走
-SIMD 分块核；单 token 解码仍走 SIMD 点积。
-
-- [ ] **在有 AVX-512 的机器上实现有序 SIMD 归约。** 保持输入顺序的 FMA
-      累加（每个 token 一条链，跨 token 并行），同时用上 AVX-512 的 16 个
-      f32 通道。实现后与现在的有序标量核**逐位**比对，再用同一请求比较
-      多 token 投影的耗时。
-- [ ] **量化这条代价。** 分开测「有序标量」「有序 SIMD」「默认 SIMD 分块」
-      三条路径的耗时，说明多 token 投影在预填里的占比，再决定是否保留
-      有序路径。当前 `performance.json` 只有端到端时间，没有拆分归约方式的
-      代价。
-
 ### TODO-149: Qwen3 的设备 decode 只跑到显存的 10% —— Q8_0 投影核在宽输出上塌了
 
 量屏障的时候量出来的东西比屏障本身大得多。
@@ -7090,8 +7069,8 @@ This project targets the following SIMD instruction sets:
 | Architecture | Extensions used | Detection | Files |
 |---|---|---|---|
 | **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录；VNNI 仍开放） |
-| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现，实测更慢，dispatch 未接线——见 TODO-AVX-VNNI） |
+| x86_64 (带 AVX-512 的 Intel/AMD 处理器) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41）与 `src/ops/kernel/q8_0/avx512vnni.rs`（Q8_0 zmm VNNI 已接线，见 §4.82） |
+| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现：Meteor Lake 慢 2.2-2.4×、x86-64 AVX-512 主机快 1.1-1.24×，dispatch 未接线——见 TODO-AVX-VNNI） |
 | x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
 | **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
 | aarch64 (Apple M1+) | + NEON-DOT / SME | runtime | (not yet wired) |
@@ -7105,16 +7084,20 @@ Core Ultra 5 125H, Meteor Lake 有此位）提供 **`vpdpbusd`（unsigned×signe
 `_mm256_dpbuud_epi32` 等属于 **AVX-VNNI-INT8**（CPUID `avxvnniint8`，Granite Rapids /
 Zen 5），是另一个更少见的 CPUID 位——在只有 AVX-VNNI 的机器上执行直接 SIGILL。
 
-**AVX-512 VNNI** (`vpdpbusd` with 64-lane / 32-int32 ops on zmm registers) is the server-class
-extension of the same idea: 2× the throughput per instruction and the only way to reach
-> 50 tok/s on Qwen3-0.6B decode. Sapphire Rapids, Zen 5, and Zen 6 (Medusa Ridge) support it;
-our dev CPU does not.
+**AVX-512 VNNI** (`vpdpbusd` with 64-lane / 16-int32 ops on zmm registers) is the server-class
+extension of the same idea: 2× the throughput per instruction (server-class and newest
+x86 CPUs support it). The current x86-64 dev host has `avx512_vnni`, so the Q8_0 zmm
+kernel was implemented, verified
+bit-exact against AVX2, and wired on 2026-12-29 (COMPLETED_NOTES §4.82); its measured
+advantage over AVX2 is only 0.98-1.13× on that host.
 
 ### TODO-AVX-VNNI: int8 dot 加速
 
-> 状态：**开放项**。原条目前提已修正——`_mm256_dpbssd_epi32` 属 AVX-VNNI-INT8（非
-> AVX-VNNI），plain AVX-VNNI（`vpdpbusd`）本机实测更慢已否证；真正的目标是
-> `avxvnniint8` 的 `vpdpbssd`（见下方"待做"）。
+> 状态：**开放项（范围缩小）**。原条目前提已修正——`_mm256_dpbssd_epi32` 属
+> AVX-VNNI-INT8（非 AVX-VNNI）；plain AVX-VNNI 的 `vpdpbusd` 在 Meteor Lake 上已否证，
+> 但 AVX-512 VNNI 的 zmm `vpdpbusd` 已在 x86-64 AVX-512 主机上实现并接线（COMPLETED_NOTES
+> §4.82，与 AVX2 逐位一致，微基准 0.98-1.13×）。剩下的目标是 `avxvnniint8` 的
+> `vpdpbssd`（见下方"待做"）。
 
 **原始目标**：在 `q8_0/avx2.rs` 的 int8 dot（`_mm256_maddubs_epi16` → `_mm256_madd_epi16`）
 基础上用 AVX-VNNI 缩成 1 条指令，预期 1.3-1.5×。
@@ -7144,6 +7127,14 @@ int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**
 触发；`avx2.rs` / `avxvnni.rs` real-model 测试的输入生成已改到契约内（原来 `(i as i8)`
 会造出 -128，且此前因模型路径 `../models/...` 在本机从未真正跑过）。
 
+**2026-12-29 更新（本机 x86-64 AVX-512 主机）**：AVX-512 VNNI（zmm
+`_mm512_dpbusd_epi32`）已实现并接入 Q8_0 dispatch（`src/ops/kernel/q8_0/avx512vnni.rs`，
+见 COMPLETED_NOTES §4.82）。与 AVX2 逐位一致；release-fast 单线程 50 次均值的
+`zmm/avx2` 为 0.98-1.13×（五个 Qwen3 形状），收益很小。同机复测 ymm 版
+`avxvnni.rs` 反而比 AVX2 快 1.08-1.24×，与 Meteor Lake 的 0.42-0.47× 相反 ⇒ 更加说明
+plain AVX-VNNI 的 A/B 结果依机型而变，不能为了一台机器全局接线；仍需在
+`avxvnniint8` 目标机上实测后再决定 `vpdpbssd` 路径。
+
 **待做（开放项，非否决）**：`avxvnniint8` 路径（`_mm256_dpbssd_epi32`，signed×signed
 直接点积）——去掉 2 条 sign fixup、horizontal add 缩 1 条、无 -128 边角，结构上就是
 原条目想要的收益。按机型分两档：
@@ -7151,7 +7142,7 @@ int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**
 | 机型 | CPUID | 应做的 kernel |
 |---|---|---|
 | **Arrow Lake / Lunar Lake**（消费端，无 AVX-512） | `avxvnniint8` | ymm `_mm256_dpbssd_epi32` —— 那里**唯一可用的单指令 int8 dot**，原条目的预期收益在这档成立 |
-| Granite Rapids / Zen 5 | `avxvnniint8` + AVX-512 | zmm `_mm512_dpbssd_epi32`（2× lane 宽），优于 ymm 版；即上方 SIMD 表中 AVX-512VNNI 未接线行的延伸 |
+| Granite Rapids / Zen 5 | `avxvnniint8` + AVX-512 | zmm `_mm512_dpbssd_epi32`（2× lane 宽），优于 ymm 版；即上方 SIMD 表中 Q8_0 zmm VNNI 内核的 avxvnniint8 延伸（去掉 sign fixup） |
 
 前置条件：本机（Meteor Lake）无法验证 `avxvnniint8`，需要一台目标机型实跑 parity
 测试（复用 `avxvnni.rs` 的 3 测试模板：uniform / ±127 极端值 / 真实权重）通过后才能接

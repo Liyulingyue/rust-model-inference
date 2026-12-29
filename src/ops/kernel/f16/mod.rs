@@ -447,7 +447,7 @@ impl<'a> Kernel for F16Kernel<'a> {
             // The model asked for the input order. The activation stays in F32
             // and the stored F16 weight widens to F32, so the dot matches the
             // reference instead of the F16×F16 contract.
-            super::ordered::ordered_batch(
+            super::ordered::ordered_batch_f16(
                 self.weight,
                 input,
                 output,
@@ -456,7 +456,6 @@ impl<'a> Kernel for F16Kernel<'a> {
                 n_tokens,
                 row_start,
                 row_end,
-                crate::ops::f16_to_f32,
             );
             return true;
         }
