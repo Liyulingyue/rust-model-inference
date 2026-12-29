@@ -153,7 +153,7 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 
 | 架构 | `--compute vulkan` + 图像 | 原因 |
 |---|---|---|
-| **有视觉路径**（`qwen3` / `qwen3vl` / `qwen2vl` / `qwen3vlmoe` / `mage_vl` / `qwen35` / `qwen35moe` / `edge0` / `sensenova_loop`） | **放行** | 视觉塔在 CPU 编码，设备只跑它能跑的部分；完整路径架构走常驻解码器 + CPU 视觉 |
+| **有视觉路径**（`qwen3` / `qwen3vl` / `qwen2vl` / `qwen3vlmoe` / `mage_vl` / `edgeinstant` / `qwen35` / `qwen35moe` / `qwen4exp` / `edge0` / `sensenova_loop`） | **放行** | 视觉塔在 CPU 编码，设备只跑它能跑的部分；完整路径架构走常驻解码器 + CPU 视觉 |
 | **没有视觉路径**（llama 家族、`lfm2moe`、`lfm3`、`falcon-h1`、`mellum`、`spark2_5`、`dory`、`gemma4`…） | **拒绝**，报 "<arch> has no vision path; --mmproj/--image are not supported" | 这些 runtime 没有图像分支，放进去会静默丢掉媒体、只回答纯文本 prompt |
 
 放行**不再**以 `has_complete_device_path` 为界。原因是那条界限保护不了新东西：
