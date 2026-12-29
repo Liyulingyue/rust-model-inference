@@ -30,10 +30,9 @@ const ORACLE_COMMIT: &str = "27584bf1a89da01ef35a03b48d83bc818d2adf2b";
 
 mod cache;
 mod denoiser;
-mod scheduler;
 
+use super::flow_unipc::FlowUniPc;
 use denoiser::Denoiser;
-use scheduler::FlowUniPc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AstronexMode {
@@ -302,7 +301,7 @@ impl AstronexPipeline {
                 }
             };
             restore_reference(&mut block);
-            let mut scheduler = FlowUniPc::new(options.steps, 10.0)?;
+            let mut scheduler = FlowUniPc::astronex(options.steps, 10.0)?;
             for step in 0..options.steps {
                 let timestep = scheduler.timesteps[step];
                 let cond = denoiser.forward(
@@ -516,14 +515,14 @@ mod tests {
 
     #[test]
     fn unipc_uses_official_eight_step_timesteps() {
-        let scheduler = FlowUniPc::new(8, 5.0).unwrap();
+        let scheduler = FlowUniPc::astronex(8, 5.0).unwrap();
         assert_eq!(
             scheduler.timesteps,
             [999, 972, 937, 892, 833, 749, 624, 416]
         );
         assert_eq!(scheduler.sigmas.last().copied(), Some(0.0));
         assert_eq!(
-            FlowUniPc::new(8, 10.0).unwrap().timesteps,
+            FlowUniPc::astronex(8, 10.0).unwrap().timesteps,
             [999, 985, 967, 943, 908, 856, 768, 587]
         );
     }

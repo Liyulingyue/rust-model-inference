@@ -1,4 +1,5 @@
 // Replay through the pinned upstream graph; only observe named tensors.
+#include "chat.h"
 #include "llama.h"
 #include "ggml-backend.h"
 
@@ -76,12 +77,13 @@ static bool capture(ggml_tensor * t, bool ask, void * opaque) {
 
 int main(int argc, char ** argv) {
     try {
-        if (argc != 4) throw std::runtime_error("usage: dory-oracle MODEL RAW_PROMPT_FILE N_PREDICT");
+        const bool chat = argc == 5 && std::string(argv[4]) == "--chat";
+        if (argc != 4 && !chat) throw std::runtime_error("usage: dory-oracle MODEL PROMPT_FILE N_PREDICT [--chat]");
         const int count = std::stoi(argv[3]);
         if (count < 0) throw std::runtime_error("negative N_PREDICT");
         std::ifstream prompt_file(argv[2]);
         if (!prompt_file) throw std::runtime_error("read prompt failed");
-        const std::string text((std::istreambuf_iterator<char>(prompt_file)), {});
+        std::string text((std::istreambuf_iterator<char>(prompt_file)), {});
         trace_state trace(std::getenv("RMI_PARITY_TRACE"));
         llama_backend_init();
         auto mp = llama_model_default_params();
@@ -106,6 +108,18 @@ int main(int argc, char ** argv) {
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
             llama_model_load_from_file(argv[1], mp), llama_model_free);
         if (!model) throw std::runtime_error("load model failed");
+        if (chat) {
+            const auto request = common_json::parse(text);
+            common_chat_templates_inputs inputs;
+            inputs.messages = common_chat_msgs_parse_oaicompat(request.at("messages"));
+            if (request.contains("enable_thinking")) {
+                inputs.enable_thinking = request.at("enable_thinking").get<bool>();
+            }
+            const auto templates = common_chat_templates_init(model.get(), "");
+            text = common_chat_templates_apply(templates.get(), inputs).prompt;
+            std::ofstream rendered(trace.path + ".prompt.txt", std::ios::binary);
+            if (!(rendered << text)) throw std::runtime_error("write rendered prompt failed");
+        }
         const auto * vocab = llama_model_get_vocab(model.get());
         std::vector<llama_token> prompt(text.size() + 16);
         const int n = llama_tokenize(vocab, text.data(), text.size(), prompt.data(), prompt.size(), true, true);

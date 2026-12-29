@@ -72,6 +72,8 @@ BASELINE = [
     "src/core/tokenizer/mod.rs::EncodeOptions",
     "src/core/tokenizer/ugm.rs::NaiveTrie",
     "src/format/ggufrs.rs::ExportOptions",
+    "src/models/ace_music/conditions.rs::Condition",
+    "src/models/ace_music/plan.rs::Plan",
     "src/models/arktts/device.rs::Arena",
     "src/models/arktts/mod.rs::Sampling",
     "src/models/arktts/transformer.rs::Cache",
@@ -85,6 +87,7 @@ BASELINE = [
     "src/models/cohere_asr_v2/alignment.rs::Alignment",
     "src/models/cohere_asr_v2/mod.rs::TranscribeOptions",
     "src/models/dflash/trunk/session.rs::DsparkDraft",
+    "src/models/dots_scribe/runtime.rs::ScribeOptions",
     "src/models/diffusion/abot_world_iris/dit.rs::Kv",
     "src/models/diffusion/abot_world_iris/dit.rs::LayerCache",
     "src/models/diffusion/abot_world_iris/fantasy.rs::Cache",
@@ -101,9 +104,24 @@ BASELINE = [
     "src/models/diffusion/pjit/mod.rs::PjitOptions",
     "src/models/diffusion/sensenova_u1/sampler.rs::Options",
     "src/models/diffusion/sensenova_u1/trunk.rs::LayerMeta",
+    "src/models/diffusion/video_generation.rs::Sampling",
+    "src/models/diffusion/video_generation.rs::Solver",
+    "src/models/diffusion/wan21/dit.rs::Buffers",
+    "src/models/diffusion/wan21/mod.rs::Options",
+    "src/models/diffusion/wan21/vae.rs::History",
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    "src/models/drama3/attention.rs::Attention",
+    "src/models/drama3/mod.rs::Options",
+    # With no pending GPU work, ticket zero is the first turn to be served.
+    "src/models/edgeinstant/device/mod.rs::Schedule",
+    # A new microphone has no prior observation, onset or pending turn.
+    "src/models/edgeinstant/duplex.rs::Detector",
+    # A reply starts unfinished with no emitted text, frame offsets or ACK.
+    "src/models/edgeinstant/duplex.rs::Playback",
+    # Empty, equally sized K/V queues precede the first speech frame.
+    "src/models/edgeinstant/net.rs::Attention",
     "src/models/flung/config.rs::GenerationDefaults",
     "src/models/flung/model.rs::LayerCache",
     "src/models/funasr/config.rs::FunAsrConfig",
@@ -125,6 +143,14 @@ BASELINE = [
     "src/models/minicpm5_moe/tool_xml.rs::Phase",
     "src/models/minicpm5_moe/tool_xml.rs::Scanner",
     "src/models/minicpmv/vision.rs::MiniCpmV47Scratch",
+    "src/models/motubrain2/dit.rs::Kv",
+    "src/models/motubrain2/dit.rs::Qkv",
+    "src/models/motubrain2/dit/device/layout.rs::Inventory",
+    "src/models/motubrain2/dit/device/layout.rs::Memory",
+    "src/models/motubrain2/dit/device/mod.rs::Profile",
+    "src/models/motubrain2/dit/device/record.rs::Counts",
+    "src/models/motubrain2/dit/device/record.rs::Rms",
+    "src/models/motubrain2/dit/device/schedule.rs::Cost",
     "src/models/ocria/layout/decode.rs::DecodeOptions",
     "src/models/ocria/layout/decode.rs::Grid",
     "src/models/ocria/layout/features.rs::ImgInput",
@@ -147,6 +173,8 @@ BASELINE = [
     "src/models/qwen35/trunk/features.rs::FeatureExtractor",
     "src/models/qwen35/trunk/qwen4_qsa.rs::QsaCache",
     "src/models/qwen35/trunk/scratch.rs::RecurrentReplay",
+    # No device or prefix exists before the first successful inference.
+    "src/models/qwen35/trunk/session/resident.rs::DecoderCache",
     "src/models/qwen35/trunk/session.rs::MtpGeneration",
     "src/models/qwen4/forward.rs::StageTimings",
     "src/models/qwen_drive/scene.rs::SceneMeta",
@@ -167,8 +195,21 @@ BASELINE = [
     "src/models/unlimited_svg/decoder.rs::Cache",
     "src/models/vela3/decoder.rs::DecisionUsage",
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
+    # VoxCPM2 starts each utterance without convolution history or KV.
+    "src/models/voxcpm2/codec.rs::DecodeStageState",
+    "src/models/voxcpm2/codec.rs::DecodeState",
+    "src/models/voxcpm2/codec.rs::EncodeStageState",
+    "src/models/voxcpm2/codec.rs::EncoderState",
+    "src/models/voxcpm2/codec/convolution.rs::ConvContext",
+    # Public OpenBMB defaults, with a fresh seed unless explicitly set.
+    "src/models/voxcpm2/mod.rs::Sampling",
+    "src/models/voxcpm2/network/transformer.rs::Kv",
+    # Empty scratch vectors are a legal starting state; the first step resizes them.
+    "src/models/voxlock/weights.rs::LstmScratch",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
+    # The first microphone window has no previous FFT columns to reuse.
+    "src/ops/audio/frontend.rs::RollingMel",
     "src/ops/generation_runtime.rs::CollectSink",
     "src/ops/generation_runtime.rs::SamplingParams",
     "src/ops/kernel/trellis/decode.rs::Window",
@@ -187,6 +228,7 @@ BASELINE = [
     "src/vulkan/ops.rs::ActivationContracts",
     "src/vulkan/ops.rs::GpuMatmulMode",
     "src/vulkan/ops.rs::GpuWeightLayout",
+    "src/vulkan/ops/linear_graph.rs::GraphStats",
     "src/vulkan/ops/trellis.rs::TrellisBindings",
     "tests/lfm3_synthetic.rs::Source",
     "tests/nanbeige.rs::MapTensorSource",
@@ -264,7 +306,7 @@ def audit() -> dict[str, dict]:
     """`<path>::<Type>` -> {"kind": ..., "options": [(field, type), ...]}."""
     found: dict[str, dict] = {}
     for path in source_files():
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
         text = read(path)
         names: list[tuple[str, str]] = []
         for match in DERIVE_RE.finditer(text):

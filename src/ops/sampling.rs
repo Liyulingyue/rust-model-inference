@@ -118,6 +118,13 @@ pub fn sample_top_k_draw<R: rand::Rng>(logits: &[f32], k: usize, rng: &mut R) ->
 ///   3. Temperature scaling (temp = 0 = argmax, temp = 1 = no scale)
 ///   4. Stochastic draw over the resulting distribution
 ///
+/// The order matters: llama.cpp's chain runs `top_p` **before**
+/// `temperature` (`common/common.h`'s default sampler list), so the
+/// nucleus is the softmax of the **raw** logits -- not of the tempered ones.
+/// Tempering first would make the nucleus narrower, and a top_p below one
+/// with a temperature away from one would then keep a different set of
+/// tokens than the reference keeps (COMPLETED_NOTES §3.24).
+///
 /// `rng_u64` is the random number used for the final draw; pass
 /// `rand::random()` or any other source of entropy.
 pub fn sample_llama_cpp(
@@ -140,16 +147,7 @@ pub fn sample_llama_cpp(
         return max_i;
     }
 
-    // 2. Temperature scaling. llama.cpp's temp_impl divides logits by temp.
-    let inv_temp = 1.0f32 / temperature;
-    for l in logits.iter_mut() {
-        *l *= inv_temp;
-    }
-
-    // 3. Find the max logit (for softmax numerical stability).
-    let _max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-
-    // 4. Build a partial sorted vector: first by top_k (if > 0), then by
+    // 2. Build a partial sorted vector: first by top_k (if > 0), then by
     //    top_p nucleus. llama.cpp does top_k first, then top_p, on the
     //    already-reduced set. We do both in one pass for simplicity.
     let vocab = logits.len();
@@ -167,41 +165,54 @@ pub fn sample_llama_cpp(
 
     // Apply top-p (nucleus): softmax then keep smallest set with cumsum >= p.
     if top_p < 1.0 {
-        // Compute softmax probabilities.
+        // The reference sorts the candidates by logit descending -- the
+        // softmax is monotonic, so that is the probability order -- and
+        // accumulates the probabilities of the **raw** logits: its chain
+        // puts top_p before temperature.
+        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        // The softmax probabilities. They decide the nucleus and nothing
+        // else: the candidates keep their logits, because the temperature
+        // and the final draw both work on the logits.
         let max_l = candidates
             .iter()
             .map(|&(_, l)| l)
             .fold(f32::NEG_INFINITY, f32::max);
+        let mut probabilities: Vec<f32> =
+            candidates.iter().map(|&(_, l)| (l - max_l).exp()).collect();
         let mut sum = 0.0f32;
-        for &mut (_, ref mut p) in candidates.iter_mut() {
-            *p = (*p - max_l).exp();
-            sum += *p;
+        for probability in probabilities.iter_mut() {
+            sum += *probability;
         }
         if sum > 0.0 {
-            for &mut (_, ref mut p) in candidates.iter_mut() {
-                *p /= sum;
+            for probability in probabilities.iter_mut() {
+                *probability /= sum;
             }
         }
-
-        // Sort by probability desc (already softmaxed).
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         // Cumsum and find last index where cumsum >= top_p (or include at
         // least one token).
         let mut cum = 0.0f32;
         let mut last_idx = candidates.len();
-        for i in 0..candidates.len() {
-            cum += candidates[i].1;
+        for (index, probability) in probabilities.iter().enumerate() {
+            cum += probability;
             if cum >= top_p {
-                last_idx = i + 1;
+                last_idx = index + 1;
                 break;
             }
         }
         candidates.truncate(last_idx);
     }
 
-    // 5. Renormalise the logits (the temperature-scaled logits were
-    //    already passed in, but after truncation we need to do softmax).
+    // 5. Temperature scaling, now on the retained candidates: the
+    //    reference's chain runs the temperature sampler after top_p, and
+    //    its `temp_impl` divides the logits by the temperature.
+    let inv_temp = 1.0f32 / temperature;
+    for &mut (_, ref mut l) in candidates.iter_mut() {
+        *l *= inv_temp;
+    }
+
+    // 6. Renormalise (softmax) over the tempered candidates.
     let max_l = candidates
         .iter()
         .map(|&(_, l)| l)
@@ -217,7 +228,7 @@ pub fn sample_llama_cpp(
         }
     }
 
-    // 6. Dist sample: pick uniformly in [0, 1), find smallest i where
+    // 7. Dist sample: pick uniformly in [0, 1), find smallest i where
     //    cumsum >= target. Matches llama.cpp's dist sampler.
     let target = (rng_u64 as f64 / u64::MAX as f64) as f32;
     let mut cum = 0.0f32;
@@ -339,22 +350,38 @@ impl LlamaSampler {
         self.all_tokens.extend_from_slice(prompt_tokens);
     }
 
+    /// The draw the sampler would use.
+    ///
+    /// It is seeded from the token history, so a prompt is reproducible.
+    /// The speculative path needs the same number for its own draw.
+    pub fn rng(&self, temperature: f32) -> u64 {
+        if temperature <= 0.0 {
+            return 0;
+        }
+        // Deterministic per prompt: seed from the full token history.
+        let mut rng = 0u64.wrapping_add(0x9E3779B97F4A7C15);
+        for &t in &self.all_tokens {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(t as u64);
+        }
+        rng
+    }
+
+    /// Record a token that was committed without being drawn here.
+    ///
+    /// The speculative path commits the tokens the draft proposed; the
+    /// history is what seeds the next draw, so those tokens have to be in
+    /// it.
+    pub fn commit(&mut self, token: u32) {
+        *self.token_counts.entry(token).or_insert(0) += 1;
+        self.all_tokens.push(token);
+    }
+
     /// Sample the next token id from `logits`.
     pub fn sample(&mut self, logits: &mut [f32], temperature: f32, repetition_penalty: f32) -> u32 {
         apply_repetition_penalty(logits, &self.token_counts, repetition_penalty);
-        let rng_u64 = if temperature <= 0.0 {
-            0
-        } else {
-            // Deterministic per prompt: seed from the full token history.
-            let mut rng = 0u64.wrapping_add(0x9E3779B97F4A7C15);
-            for &t in &self.all_tokens {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(t as u64);
-            }
-            rng
-        };
+        let rng_u64 = self.rng(temperature);
         let chosen = sample_llama_cpp(logits, self.top_k, self.top_p, temperature, rng_u64) as u32;
-        *self.token_counts.entry(chosen).or_insert(0) += 1;
-        self.all_tokens.push(chosen);
+        self.commit(chosen);
         chosen
     }
 }
@@ -415,7 +442,17 @@ impl Lfm2MoeSampler {
 
 #[cfg(test)]
 mod sampler_unification_tests {
-    use super::{greedy_checked, sample_greedy_or_temperature};
+    use super::{
+        apply_repetition_penalty, greedy_checked, sample_greedy_or_temperature, sample_llama_cpp,
+    };
+
+    /// The random number that makes the sampler's draw land on `fraction`.
+    ///
+    /// The sampler turns the u64 into a fraction of `[0, 1)` by
+    /// `rng_u64 / u64::MAX`, so this is the inverse of that.
+    fn rng_for(fraction: f64) -> u64 {
+        (fraction * u64::MAX as f64) as u64
+    }
 
     #[test]
     fn greedy_picks_first_index_on_exact_ties() {
@@ -436,6 +473,33 @@ mod sampler_unification_tests {
             "NaN must error, not panic"
         );
         assert!(sample_greedy_or_temperature(&[1.0, f32::INFINITY], 0.0).is_err());
+    }
+
+    /// The repetition penalty divides the logit of a token that has already
+    /// been generated, so a penalty above 1 can move the pick.
+    ///
+    /// This is the behaviour every decoder in the repository relies on, so
+    /// it is pinned on fixed logits: the token that was generated wins
+    /// without the penalty and loses with it.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_greedy_or_temperature(&logits, 0.0).unwrap(), 1);
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        apply_repetition_penalty(&mut logits, &counts, 4.0);
+        assert_eq!(sample_greedy_or_temperature(&logits, 0.0).unwrap(), 2);
+    }
+
+    /// A penalty of 1.0 is the default and must not move anything.
+    #[test]
+    fn the_default_repetition_penalty_is_a_no_op() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 3u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        apply_repetition_penalty(&mut logits, &counts, 1.0);
+        assert_eq!(logits, [0.25f32, 1.0, 0.5]);
     }
 
     #[test]
@@ -461,5 +525,44 @@ mod sampler_unification_tests {
             let id = sample_greedy_or_temperature(&logits, 0.8).unwrap();
             assert!(id < 64, "id {id} out of range");
         }
+    }
+
+    /// The nucleus is the softmax of the **raw** logits, not of the
+    /// tempered ones: llama.cpp's default chain runs `top_p` before
+    /// `temperature` (`common/common.h`'s sampler list).
+    ///
+    /// The fixture is the one from the TODO: logits `[10, 9.5, 9.4]`,
+    /// `temperature = 0.1`, `top_p = 0.8`.
+    ///
+    /// | the nucleus is computed on | the softmax | the nucleus |
+    /// | --- | --- | --- |
+    /// | the raw logits | `[0.4640, 0.2814, 0.2546]` | all three |
+    /// | the tempered ones | `[0.9909, 0.0067, 0.0025]` | the first only |
+    ///
+    /// So a draw that lands on the second token is only reachable with the
+    /// raw logits -- and the second token's probability is a thousandth of
+    /// the first's, which is why the old order always answered the first.
+    #[test]
+    fn the_nucleus_is_computed_before_the_temperature() {
+        let mut logits = vec![10.0f32, 9.5, 9.4];
+        // 0.995 is past the first token's 0.9909 but inside the second's.
+        let chosen = sample_llama_cpp(&mut logits, 0, 0.8, 0.1, rng_for(0.995));
+        assert_eq!(chosen, 1, "the nucleus must be the raw softmax");
+
+        // A smaller top_p keeps two tokens on the raw softmax and one on
+        // the tempered one.  The tempered pair is [0.9933, 0.0067], so the
+        // draw has to be past 0.9933 to reach the second token.
+        let mut logits = vec![10.0f32, 9.5, 9.4];
+        let chosen = sample_llama_cpp(&mut logits, 0, 0.5, 0.1, rng_for(0.997));
+        assert_eq!(chosen, 1, "the nucleus must be the raw softmax");
+    }
+
+    /// Without a nucleus the order does not matter: the temperature reaches
+    /// every candidate either way.
+    #[test]
+    fn without_a_nucleus_the_temperature_still_reaches_every_candidate() {
+        let mut logits = vec![10.0f32, 9.5, 9.4];
+        let chosen = sample_llama_cpp(&mut logits, 0, 1.0, 0.1, rng_for(0.995));
+        assert_eq!(chosen, 1);
     }
 }

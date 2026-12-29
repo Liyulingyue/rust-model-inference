@@ -16,6 +16,8 @@
 //!
 //! Each case runs the CLI binary (capturing stdout) and drives the same
 //! `TextRuntime` the server builds, then asserts the decoded text matches.
+//! Dory also checks the prompt against the NVIDIA tokenizer and template
+//! with `RMI_DORY_Q5_MODEL` or a Dory `RMI_AGREEMENT_MODEL`.
 
 use rust_model_inference::app::text::{build_text_runtime, RuntimeOptions};
 use rust_model_inference::core::tensor::TensorSource;
@@ -273,8 +275,7 @@ fn cli_and_http_agree_on_greedy_and_temperature() {
         0,
         "arch string should not contain quotes"
     );
-    // Only the two families that had (or could have) a sampler divergence are
-    // covered; other archs are gated on their own models elsewhere.
+    // Check both sampler and prompt agreement for the covered families.
     let covered = matches!(
         arch.as_str(),
         "llama"
@@ -288,6 +289,7 @@ fn cli_and_http_agree_on_greedy_and_temperature() {
             | "qwen35"
             | "nemotron_h"
             | "nemotron_h_moe"
+            | "dory"
     );
     if !covered {
         eprintln!("skipping: arch {arch} is not in the agreement matrix yet");
@@ -311,23 +313,18 @@ fn cli_and_http_agree_on_greedy_and_temperature() {
     // the prompt by hand, so the flag never reached the template while the
     // HTTP front honoured `enable_thinking`. Both fronts now render the
     // checkpoint's own chat template, so the sweep covers qwen35 as well.
-    let thinking_modes: &[bool] = &[false, true];
+    // Keep None so Dory's template can choose its own default.
+    let thinking_modes: &[Option<bool>] = if arch == "dory" {
+        &[None, Some(true), Some(false)]
+    } else {
+        &[Some(false), Some(true)]
+    };
     for &thinking in thinking_modes {
         for temperature in [0.0f32] {
-            let Some(cli) = cli_text(&path, MAX_TOKENS, temperature, Some(thinking), None, None)
-            else {
-                panic!("CLI failed: arch={arch} thinking={thinking} temperature={temperature}");
+            let Some(cli) = cli_text(&path, MAX_TOKENS, temperature, thinking, None, None) else {
+                panic!("CLI failed: arch={arch} thinking={thinking:?} temperature={temperature}");
             };
-            let http = http_text(
-                loader,
-                temperature,
-                &[],
-                PROMPT,
-                Some(thinking),
-                None,
-                None,
-                &[],
-            );
+            let http = http_text(loader, temperature, &[], PROMPT, thinking, None, None, &[]);
             if cli != http {
                 // Where the texts first differ. A split at char 0 means a
                 // forward-path divergence (wrong tokens from step one); a split
@@ -339,7 +336,7 @@ fn cli_and_http_agree_on_greedy_and_temperature() {
                     .take_while(|(a, b)| a == b)
                     .count();
                 panic!(
-                    "CLI and HTTP disagree for arch={arch} thinking={thinking} temperature={temperature}\n\
+                    "CLI and HTTP disagree for arch={arch} thinking={thinking:?} temperature={temperature}\n\
                      divergence at char {common}: CLI={:?} HTTP={:?}\n\
                      CLI : {cli:?}\nHTTP: {http:?}",
                     &cli[common..cli.len().min(common + 40)],
@@ -348,8 +345,127 @@ fn cli_and_http_agree_on_greedy_and_temperature() {
             }
             assert_eq!(
                 cli, http,
-                "CLI and HTTP disagree for arch={arch} thinking={thinking} temperature={temperature}\nCLI : {cli:?}\nHTTP: {http:?}"
+                "CLI and HTTP disagree for arch={arch} thinking={thinking:?} temperature={temperature}\nCLI : {cli:?}\nHTTP: {http:?}"
             );
+        }
+    }
+}
+
+/// Compare the whole prompt as well as the continuation. The two Dory
+/// generation prefixes have equal lengths, but different final tokens.
+#[test]
+fn dory_chat_prompts_match_the_checkpoint() {
+    use rust_model_inference::app::server::api::{
+        protocol::{Message, ToolChoice},
+        tools,
+    };
+    use rust_model_inference::prompt::jinja::{self, ChatMessage, Options};
+
+    let Some(path) = std::env::var_os("RMI_DORY_Q5_MODEL")
+        .map(std::path::PathBuf::from)
+        .or_else(model_path)
+    else {
+        return;
+    };
+    let source = GGUFLoader::from_file(path).unwrap();
+    if source
+        .metadata("general.architecture")
+        .and_then(MetaValue::to_string_val)
+        != Some("dory")
+    {
+        return;
+    }
+    let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned()).unwrap();
+    let template = jinja::template_from_source(&|k| source.metadata(k).cloned())
+        .unwrap()
+        .unwrap();
+    let single = [("user", "What color is the sky?")];
+    let history = [
+        ("system", "Be brief."),
+        ("user", "1+1?"),
+        ("assistant", "<think>2=1+1</think>2"),
+        ("user", "Plus 3?"),
+    ];
+    for turns in [single.as_slice(), history.as_slice()] {
+        let messages: Vec<_> = turns
+            .iter()
+            .map(|&(role, text)| Message {
+                role: role.into(),
+                text: text.into(),
+                calls: vec![],
+                call_id: None,
+                images: vec![],
+            })
+            .collect();
+        let chat: Vec<_> = turns
+            .iter()
+            .map(|&(role, text)| ChatMessage::text(role, text))
+            .collect();
+        for thinking in [None, Some(true), Some(false)] {
+            let expected =
+                jinja::render_tokens(&tokenizer, &template, &chat, true, thinking).unwrap();
+            // Independent llama.cpp (98a74c97) tokens. No implicit <s>.
+            let last = if thinking == Some(false) { 13 } else { 1010 };
+            if turns.len() == 1 {
+                let cli = rust_model_inference::models::dory::prompt::single_turn_tokens(
+                    &source,
+                    &tokenizer,
+                    single[0].1,
+                    None,
+                    thinking,
+                    &Options::default(),
+                )
+                .unwrap();
+                assert_eq!(cli, expected, "CLI thinking={thinking:?}");
+                assert_eq!(
+                    expected,
+                    [
+                        10, 25708, 1010, 11, 1010, 10, 3263, 1010, 7493, 4558, 1395, 1278, 21283,
+                        1063, 11, 1010, 10, 1503, 19464, 1010, 12, last,
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    expected,
+                    [
+                        10, 25708, 1010, 5934, 13426, 1046, 11, 1010, 10, 3263, 1010, 1049, 1043,
+                        1049, 1063, 11, 1010, 10, 1503, 19464, 1010, 12, 13, 1050, 11, 1010, 10,
+                        3263, 1010, 31858, 1032, 1051, 1063, 11, 1010, 10, 1503, 19464, 1010, 12,
+                        last,
+                    ]
+                );
+            }
+            let body = if turns.len() == 1 {
+                "system\n<|im_end|>\n<|im_start|>user\nWhat color is the sky?"
+            } else {
+                "system\nBe brief.<|im_end|>\n<|im_start|>user\n1+1?<|im_end|>\n\
+                 <|im_start|>assistant\n<think></think>2<|im_end|>\n<|im_start|>user\nPlus 3?"
+            };
+            let tail = if thinking == Some(false) {
+                "</think>"
+            } else {
+                "\n"
+            };
+            assert_eq!(
+                tokenizer.decode(&expected, true),
+                format!("<|im_start|>{body}<|im_end|>\n<|im_start|>assistant\n<think>{tail}")
+            );
+            for cached in [None, Some(&template)] {
+                let (ids, images) = tools::build_prompt(
+                    &source,
+                    &tokenizer,
+                    "dory",
+                    &messages,
+                    &[],
+                    &ToolChoice::Auto,
+                    thinking,
+                    &Options::default(),
+                    cached,
+                )
+                .unwrap();
+                assert!(images.is_empty());
+                assert_eq!(ids, expected, "turns={turns:?} thinking={thinking:?}");
+            }
         }
     }
 }

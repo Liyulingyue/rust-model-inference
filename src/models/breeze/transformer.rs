@@ -10,9 +10,13 @@
 //! Follows the qwen3 / dots convention: no per-model `load_weight` shim —
 //! weights are constructed directly via `Weight::from_quantized(
 //! QuantizedTensor::from_bytes(...))` against the live `tensor_info`.
-//! See `docs/develop/TODO.md` (TODO-131) for the consolidation plan that would
-//! fold the remaining `load_weight`/`load_weight_any` variants into a single
-//! core helper.
+//!
+//! The `load_weight` / `load_weight_any` entries left in the tree are
+//! documented in `docs/develop/TODO.md` (TODO-132): the shared loader, and
+//! the two that stay separate because their signature difference has a
+//! reason (qwen35's affine tensors, the trellis vocabulary bands). The one
+//! that really was a duplicate -- the gliner boundary heads -- now calls
+//! the shared loader.
 use super::{bf, trace};
 use crate::core::tensor::{load_f32_tensor, TensorSource};
 use crate::ops::kernel::{QuantizedTensor, Weight};

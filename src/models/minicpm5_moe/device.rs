@@ -757,6 +757,8 @@ impl DeviceSession {
                         continue;
                     }
                     if !submitted {
+                        // The host reads what this submission writes.
+                        commands.host_reads_arena();
                         commands.submit_and_reopen()?;
                         submitted = true;
                     }
@@ -970,6 +972,8 @@ impl DeviceSession {
             }
             #[cfg(feature = "parity-trace")]
             if crate::parity_trace::enabled("minicpm5_moe.hidden") {
+                // The host reads what this submission writes.
+                commands.host_reads_arena();
                 commands.submit_and_reopen()?;
                 let mut values = vec![0.0; rows * h];
                 // Staged copies must reuse the submission guard held here.
@@ -1036,6 +1040,8 @@ impl DeviceSession {
             )?;
         }
         let started = Instant::now();
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         self.weights.warm.store(true, Ordering::Relaxed);
         self.submission_budget.observe(

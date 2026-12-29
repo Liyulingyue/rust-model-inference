@@ -44,6 +44,11 @@ pub struct DflashScratchpad {
     /// The Markov head's bias for one block position, scattered into the
     /// sampler's vocabulary.
     pub markov_bias: Vec<f32>,
+    /// The biased logits of one block position, before the softmax.
+    pub draft_biased: Vec<f32>,
+    /// The draft's distribution over the sampler's vocabulary, one row per
+    /// block position.  Only the rows of a block that was drawn are there.
+    pub draft_probs: Vec<f32>,
     /// The Inkling 2 variant: the mixed target context the recurrent Markov
     /// head reads (`f_rnn`), one row per token.
     pub f_rnn: Vec<f32>,
@@ -125,6 +130,10 @@ impl DflashScratchpad {
             head: vec![0.0f32; n_head_out.max(n_vocab_draft) * max_rows],
             logits: vec![0.0f32; n_vocab * max_rows],
             markov_bias: vec![0.0f32; n_vocab],
+            // The draft's distribution is only there when the session
+            // draws its proposals; the buffers grow then.
+            draft_biased: Vec::new(),
+            draft_probs: Vec::new(),
             f_rnn: vec![0.0f32; n_embd * max_rows],
             rnn_state: vec![0.0f32; markov_rank],
             joint: vec![0.0f32; 2 * markov_rank + 2 * n_embd],

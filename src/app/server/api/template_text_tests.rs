@@ -1,6 +1,6 @@
 use super::{http_tests::state, text_backend_routes, AppState, Backend};
 use crate::ops::generation_runtime::{
-    Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
+    Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, TextRuntime, TokenSink,
 };
 use crate::prompt::jinja::JinjaChatTemplate;
 use crate::BPETokenizer;
@@ -99,7 +99,11 @@ fn fixture(reply: &'static str, sampling: SamplingLog) -> AppState {
         reply,
         sampling,
     })));
-    text.default_top_p = Some(0.75);
+    text.ranked_sampling = RankedSampling {
+        top_k: Some(0),
+        top_p: Some(0.75),
+        seed: true,
+    };
     state
 }
 

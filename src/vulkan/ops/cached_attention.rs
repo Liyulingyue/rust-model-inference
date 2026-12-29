@@ -66,8 +66,27 @@ impl CachedAttentionShape {
         self.slots * self.kv_heads * self.dim / (1 + usize::from(self.packed))
     }
 
-    fn paired_heads(self) -> bool {
+    /// Whether the heads can use the paired-head partitioned kernel.
+    ///
+    /// The partitioned kernel handles **pairs** of query heads at once, so
+    /// it needs a head width of 128 and an even number of query heads per
+    /// KV head. Anything else runs the ordinary kernel.
+    pub(crate) fn paired_heads(self) -> bool {
         self.dim == 128 && (self.heads / self.kv_heads).is_multiple_of(2)
+    }
+
+    /// The kernel a run with these regions uses.
+    ///
+    /// The gate and the partials are **independent**: the gate is applied by
+    /// whichever kernel runs, and the partials only select the kernel. The
+    /// partitioned kernels are the *gated* ones (they apply the gate
+    /// themselves), so partials are consulted only when a gate is present.
+    pub(crate) fn kernel(self, regions: &CachedAttentionRegions) -> AttentionKernel {
+        if regions.gate.is_some() && regions.partials.is_some() && self.paired_heads() {
+            AttentionKernel::Paired
+        } else {
+            AttentionKernel::Ordinary
+        }
     }
 
     /// A maximum of 32 query/partition pairs, each with a value vector,
@@ -91,6 +110,16 @@ impl CachedAttentionShape {
     }
 }
 
+/// Which attention kernel a run uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AttentionKernel {
+    /// The ordinary per-head kernel. It applies the gate itself.
+    Ordinary,
+    /// The paired-head partitioned kernel. It applies the gate itself and
+    /// needs the partials scratch.
+    Paired,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CachedAttentionRegions {
     pub(crate) q: ArenaRegion,
@@ -99,13 +128,34 @@ pub(crate) struct CachedAttentionRegions {
     pub(crate) output: ArenaRegion,
     pub(crate) k: ArenaRegion,
     pub(crate) v: ArenaRegion,
+    /// A per-(row, head, dim) sigmoid gate. It is applied by the kernel
+    /// that runs, so it is **independent** of `partials`: giving a gate
+    /// without partials is legal, and the gate is applied either way.
     pub(crate) gate: Option<ArenaRegion>,
+    /// Scratch for the paired-head partitioned kernel. It only decides
+    /// *which* kernel runs (see [`CachedAttentionShape::paired_heads`]); it
+    /// is not a requirement for the gate.
     pub(crate) partials: Option<ArenaRegion>,
 }
 
 impl Qwen3Ops<'_> {
     /// Append K/V and attend over the causal cache. The query, new key and
     /// value, and optional sigmoid gate are contiguous F32 token rows.
+    ///
+    /// **The gate and the partials are independent.** `regions.gate` is a
+    /// per-(row, head, dim) sigmoid gate that the kernel applies to the
+    /// attention values; `regions.partials` is scratch for the paired-head
+    /// partitioned kernel and only decides *which* kernel runs. Giving a
+    /// gate **without** partials is legal and correct: the ordinary kernel
+    /// applies the gate itself
+    /// (`shaders/glsl/cached_attention.comp`: `if (pc.gate_word !=
+    /// 0xffffffffu) { … value *= 1.0 / (1.0 + exp(-gate)); }`).
+    ///
+    /// The partitioned kernel is used only when the caller supplies
+    /// partials **and** the shape has paired heads
+    /// ([`CachedAttentionShape::paired_heads`]: head width 128 and an even
+    /// number of query heads per KV head). With a gate and without
+    /// partials, the ordinary kernel runs and the gate is still applied.
     pub(crate) fn record_cached_attention(
         &self,
         commands: &TokenCommands<'_>,
@@ -161,7 +211,7 @@ impl Qwen3Ops<'_> {
         push[15] = 0;
         if let Some(scratch) = regions
             .partials
-            .filter(|_| regions.gate.is_some() && shape.paired_heads())
+            .filter(|_| shape.kernel(&regions) == AttentionKernel::Paired)
         {
             // Pick the algorithm by the visible span of each query, so
             // crossing the short-window boundary in a batch gives the same
@@ -311,9 +361,11 @@ impl CachedAttention {
         self.ops.write_f32(self.regions.q, q)?;
         self.ops.write_f32(self.regions.new_k, k)?;
         self.ops.write_f32(self.regions.new_v, v)?;
-        let commands = TokenCommands::begin(self.ops.context)?;
+        let mut commands = TokenCommands::begin(self.ops.context)?;
         self.ops
             .record_cached_attention(&commands, self.shape, self.regions, position, rows)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.regions.output, output.len())?);
         // A later layer can fail after this layer succeeded. Replaying that batch
@@ -327,6 +379,62 @@ impl CachedAttention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate and the partials are independent.
+    ///
+    /// `gate` is applied by whichever kernel runs, so a gate without
+    /// partials is legal and the ordinary kernel applies it. `partials`
+    /// only selects the partitioned kernel, which needs paired heads.
+    ///
+    /// This is the contract #405's validation used to deny (it required a
+    /// gate to come with partials) and #359 correctly removed. The test
+    /// pins the shape of the decision so the next caller cannot read the
+    /// old rule off the signature.
+    #[test]
+    fn the_gate_and_the_partials_are_independent() {
+        // dim 128 with two query heads per KV head: paired heads.
+        let paired = CachedAttentionShape::new(64, 4, Some(512), 4, 2, 128, KvFormat::F32).unwrap();
+        assert!(paired.paired_heads());
+        // dim 64: the heads cannot be paired, so the partitioned kernel is
+        // not available whatever the caller asks for.
+        let narrow = CachedAttentionShape::new(64, 4, Some(512), 4, 2, 64, KvFormat::F32).unwrap();
+        assert!(!narrow.paired_heads());
+
+        let region = f32_region(&mut 0, 4).unwrap();
+        let regions = |gate, partials| CachedAttentionRegions {
+            q: region,
+            new_k: region,
+            new_v: region,
+            output: region,
+            k: region,
+            v: region,
+            gate,
+            partials,
+        };
+
+        // A gate without partials: the ordinary kernel, and the gate is
+        // applied by it.
+        assert_eq!(
+            paired.kernel(&regions(Some(region), None)),
+            AttentionKernel::Ordinary
+        );
+        // A gate with partials and paired heads: the partitioned kernel.
+        assert_eq!(
+            paired.kernel(&regions(Some(region), Some(region))),
+            AttentionKernel::Paired
+        );
+        // No gate: the ordinary kernel, even with partials (the partitioned
+        // kernels are the gated ones).
+        assert_eq!(
+            paired.kernel(&regions(None, Some(region))),
+            AttentionKernel::Ordinary
+        );
+        // Heads that cannot be paired: the ordinary kernel.
+        assert_eq!(
+            narrow.kernel(&regions(Some(region), Some(region))),
+            AttentionKernel::Ordinary
+        );
+    }
 
     #[test]
     #[ignore = "requires a Vulkan device"]
@@ -418,6 +526,29 @@ mod tests {
                         );
                     }
                 }
+                // The gate and the partials are independent: a gate without
+                // partials runs the **ordinary** kernel, and the ordinary
+                // kernel applies the gate itself. The numbers above already
+                // show that (the gated run matches the manually gated
+                // reference); this pins *which* kernel ran.
+                assert_eq!(
+                    shape.kernel(&CachedAttentionRegions {
+                        gate: Some(gate_region),
+                        partials: None,
+                        ..regions
+                    }),
+                    AttentionKernel::Ordinary,
+                    "a gate without partials must run the ordinary kernel"
+                );
+                assert_eq!(
+                    shape.kernel(&CachedAttentionRegions {
+                        gate: Some(gate_region),
+                        partials: Some(scratch),
+                        ..regions
+                    }),
+                    AttentionKernel::Paired,
+                    "a gate with partials runs the partitioned kernel"
+                );
             }
             if !shape.packed {
                 // Two equally weighted large finite values must not overflow

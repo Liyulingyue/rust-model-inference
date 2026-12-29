@@ -9,7 +9,12 @@ on:
     # workflow reads:
     #
     # * `**.md` -- every markdown file in the repository (the whole of
-    #   `docs/` is markdown, and no job reads a document);
+    #   `docs/` is markdown). Two places do read a document: the roadmap
+    #   audit, which reads the roadmap and the oracle READMEs, and one test
+    #   (`tests/gemma4_reference.rs`) that asserts on `README.md`'s content.
+    #   Neither runs on a markdown-only change; the roadmap audit says so in
+    #   its own job, and the README test is the cheaper of the two to lose
+    #   (it only checks that four strings are present).
     # * `.agents/**` -- the agent skills: markdown plus one Python helper
     #   that no job runs;
     # * `LICENSE`.
@@ -182,27 +187,61 @@ jobs:
 
   fmt:
     name: Rustfmt
+    # This job used to carry three checks: `cargo fmt --check`, the
+    # `Default` baseline and the roadmap's own rules. The three have nothing
+    # to do with each other, and a failure in one was reported under the name
+    # of another -- a roadmap failure showed up as "Rustfmt failed", which
+    # sends the reader to the wrong file, and a rustfmt failure hid a
+    # roadmap one behind a green check of the same job. One check, one job,
+    # one name; the other two are below.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --check
-      # The cheapest job, so it also carries the cheapest static check: the
-      # set of types with a `Default` has to match the recorded baseline.
-      # A `Default` whose zero value is not a legal value of its type is
-      # invisible to the compiler and to a passing test suite -- `AukOptions`
-      # had one (TODO-050) and it silently switched a render to a different
-      # time grid. The baseline forces every new `Default` to be looked at
-      # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
+
+  default-audit:
+    name: Default audit
+    # The set of types with a `Default` has to match the recorded baseline.
+    # A `Default` whose zero value is not a legal value of its type is
+    # invisible to the compiler and to a passing test suite -- `AukOptions`
+    # had one (TODO-050) and it silently switched a render to a different
+    # time grid. The baseline forces every new `Default` to be looked at
+    # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
+    #
+    # It used to ride along in the `fmt` job -- see the note there.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: Every type with a `Default` has a recorded judgement
         run: python3 scripts/default_audit.py --check
-      # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
-      # but that rule is enforced by hand, so it is only as strong as the last
-      # editor. A closed entry can stay in the file, an anchor can point at a
-      # heading that is gone, and a source comment can point at a document that
-      # was archived -- all three are invisible to the compiler and to the test
-      # suite. The check finds them; the few judgement calls are recorded in
-      # the script, the way default_audit.py records them for `Default`.
+
+  todo-audit:
+    name: Roadmap audit
+    # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
+    # but that rule is enforced by hand, so it is only as strong as the last
+    # editor. A closed entry can stay in the file, an anchor can point at a
+    # heading that is gone, and a source comment can point at a document that
+    # was archived -- all three are invisible to the compiler and to the test
+    # suite. The check finds them; the few judgement calls are recorded in
+    # the script, the way default_audit.py records them for `Default`.
+    #
+    # It used to ride along in the `fmt` job -- see the note there.
+    #
+    # No toolchain: the script reads the source tree as text.
+    #
+    # This is the one job in this workflow that **reads documents** (the
+    # roadmap, `COMPLETED_NOTES.md` and the oracle READMEs), while the
+    # workflow's `paths-ignore` keeps `**.md` out -- so a change that only
+    # touches markdown runs neither this check nor the suite. Closing that
+    # means giving this check a workflow of its own with a markdown path
+    # filter, so a document-only pull request is gated without the rest of
+    # the suite paying for it; that is a separate decision, not this commit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: The roadmap keeps its own rules
         run: python3 scripts/todo_audit.py --check
 
@@ -494,6 +533,22 @@ jobs:
       - run: cargo check --locked --all-targets
       - run: cargo check --locked --all-targets --features vulkan,parity-trace
       - run: 'cargo test --locked --features vulkan --lib compute::'
+      - name: Qwen3.5 F16 KV attention agrees with CPU and F32 on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib qwen35_half_kv_attention_matches_padded_cpu_on_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib qwen35_online_attention_respects_cache_layer_causal_rows_and_gate -- --ignored --test-threads=1
+      # The whole session on the software ICD: the compute policy takes the
+      # device the strict policy asked for, and the F16 KV path is checked
+      # against the CPU with a declared tolerance. The F16 probes that
+      # demand bit equality are skipped on a software ICD -- it does not
+      # fuse the multiply-add, so its F16 arithmetic rounds differently.
+      - name: The Qwen3.5 F16 KV session agrees with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib qwen35_half_kv_logits_match_cpu_and_f32_on_device -- --ignored --test-threads=1
       - run: 'cargo test --locked --features vulkan --lib vulkan::tests::'
       - run: cargo test --locked --features vulkan --lib woof
       - run: cargo test --locked --features vulkan --lib legacy_auto_requires_gpu_opt_in_before_initializing
@@ -553,11 +608,6 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::a_stale_device_attention_is_not_used -- --ignored --test-threads=1
-      # The F32 KV path is the CLI's default KV format, so its device shaders
-      # need the same coverage the F16 ones have. The F32 probes compare
-      # against the CPU with a declared tolerance rather than demanding the
-      # same bits, so they hold on a software ICD; the F16 probes demand bit
-      # equality with the CPU's F16 dot, which is why they are not in here.
       - name: Gated attention, embedding and sampling on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -566,6 +616,31 @@ jobs:
             gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv \
             packed_embedding_rope_matches_lookup_and_long_position_recurrence \
             device_sampling_handles_tail_tokens_and_repetition
+      # Aion drives the persistent, ungated cache through CachedAttention::forward.
+      # Its F16 and F32 checks use an independent reference with KV storage rounding.
+      - name: Aion and KV cache regressions on Lavapipe
+        shell: bash
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          tests=(
+            models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps
+            models::qwen3::trunk::session::vulkan_tests::vulkan_f32_kv_preserves_cache_precision_across_prefill_and_decode
+            vulkan::ops::external_kv::external_kv_matches_in_arena_attention_at_last_slot_and_after_reset
+            vulkan::ops::tests::qwen3_chunk_attention_validates_all_spans_before_recording
+          )
+          cargo test --locked --features vulkan --lib -- --ignored --exact --test-threads=1 --show-output \
+            "${tests[@]}" | tee target/kv-cache.log
+          # libtest succeeds even when a renamed test no longer matches.
+          if ! grep -Fq "test result: ok. ${#tests[@]} passed;" target/kv-cache.log; then
+            echo "::error::Expected ${#tests[@]} KV cache tests to pass. Check the exact test names above."
+            exit 1
+          fi
+      # The F32 KV path is the CLI's default KV format, so its device shaders
+      # need the same coverage the F16 ones have. The F32 probes compare
+      # against the CPU with a declared tolerance rather than demanding the
+      # same bits, so they hold on a software ICD; the F16 probes demand bit
+      # equality with the CPU's F16 dot, which is why they are not in here.
       - name: Qwen3 F32 KV device contract on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

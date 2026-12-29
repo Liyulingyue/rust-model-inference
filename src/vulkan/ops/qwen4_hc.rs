@@ -253,9 +253,9 @@ impl HcRuntime {
         let rt = &self.runtime;
         let op = &rt.ops;
         #[cfg(test)]
-        let commands = (rt.begin_commands)(op.context)?;
+        let mut commands = (rt.begin_commands)(op.context)?;
         #[cfg(not(test))]
-        let commands = super::TokenCommands::begin(op.context)?;
+        let mut commands = super::TokenCommands::begin(op.context)?;
         // The arena is mapped, so uploading while holding the command guard
         // neither submits a transfer nor races a prior uncertain submission.
         op.write_f32(rt.layout.input, input)?;
@@ -330,6 +330,8 @@ impl HcRuntime {
         )?;
         let final_output = rt.layout.output_slot(0)?;
         project(&self.vocabulary, self.mixed, final_output)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let logits = op.read_f32(final_output, output.len())?;
         if logits.iter().any(|x| !x.is_finite()) {
@@ -774,8 +776,10 @@ impl HcLayerRuntime {
     fn submit_mix(&self, rows: usize, mixer: usize) -> Result<Vec<f32>, VulkanError> {
         let rt = &self.runtime;
         let op = &rt.ops;
-        let commands = super::TokenCommands::begin(op.context)?;
+        let mut commands = super::TokenCommands::begin(op.context)?;
         self.record_mix(&commands, rows, mixer)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let hidden = rows * self.width;
         let mixed = op.read_f32(self.mixed, hidden)?;
@@ -793,11 +797,13 @@ impl HcLayerRuntime {
     ) -> Result<Vec<f32>, VulkanError> {
         let rt = &self.runtime;
         let op = &rt.ops;
-        let commands = super::TokenCommands::begin(op.context)?;
+        let mut commands = super::TokenCommands::begin(op.context)?;
         // The arena is mapped, so this is a host copy into device memory.
         op.write_f32(self.block, block)?;
         self.record_combine(&commands, rows)?;
         self.record_mix(&commands, rows, mixer)?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let hidden = rows * self.width;
         let mixed = op.read_f32(self.mixed, hidden)?;
@@ -1017,6 +1023,7 @@ impl HcLayerRuntime {
                 )?;
             }
         }
+        commands.mark("hc.norms");
         // The low-rank projection and the injection projection read the same
         // activation, so the activation is quantized once and both read
         // those bytes. The injection's dispatch is recorded first and does
@@ -1052,6 +1059,7 @@ impl HcLayerRuntime {
             }
         }
         self.record_projection(commands, &weights.down, self.normalized, self.low, rows)?;
+        commands.mark("hc.lowrank");
         let words = |region, n| op.f32_word(region, n, "Qwen4 HC elementwise region");
         let streams = as_u32(self.streams, "Qwen4 HC streams")?;
         let rows_u = as_u32(rows, "Qwen4 HC rows")?;
@@ -1072,6 +1080,7 @@ impl HcLayerRuntime {
             ],
             [as_u32(n_low.div_ceil(64), "Qwen4 HC SiLU dispatch")?, 1, 1],
         )?;
+        commands.mark("hc.silu");
         // The split kernel quantizes the activation itself, so there the
         // injection projection comes after the low-rank projection: it
         // reads the bytes that projection quantized, before the gate
@@ -1092,6 +1101,7 @@ impl HcLayerRuntime {
             }
         }
         self.record_projection(commands, &weights.up, self.low, self.gate, rows)?;
+        commands.mark("hc.gate");
         let hidden = rows * self.width;
         op.record_custom(
             commands,
@@ -1108,6 +1118,7 @@ impl HcLayerRuntime {
             ],
             [as_u32(hidden.div_ceil(64), "Qwen4 HC mix dispatch")?, 1, 1],
         )?;
+        commands.mark("hc.mix");
         Ok(())
     }
 }

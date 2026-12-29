@@ -407,6 +407,8 @@ impl ExpertExecutor {
             rows,
             !self.weights.warm.load(Ordering::Relaxed),
         )?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         if layer + 1 == self.layers.len() {
             self.weights.warm.store(true, Ordering::Relaxed);

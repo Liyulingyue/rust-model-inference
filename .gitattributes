@@ -18,3 +18,6 @@
 # on nine lines of a 900-line file, and silencing it is better than mangling
 # correct diff syntax to satisfy a text linter.
 *.patch -text whitespace=-blank-at-eol
+
+# The Wan converter embeds this file’s raw SHA-256 in its GGUF metadata.
+src/models/diffusion/wan21/contract.json text eol=lf

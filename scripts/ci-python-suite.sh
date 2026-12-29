@@ -63,8 +63,10 @@ tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
+tools/converter/drama3/test_convert.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
+tools/converter/edgeinstant/test_convert.py
 tools/converter/fastframes_l/test_convert.py
 tools/converter/flung/test_convert.py
 tools/converter/flux3/test_convert_flux3.py
@@ -81,6 +83,7 @@ tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
 tools/converter/neohorse/test_convert_neohorse.py
+tools/converter/neutrino2/test_convert.py
 tools/converter/ocria/test_convert_ocria_layout.py
 tools/converter/ovisocr3/test_convert_ovisocr3.py
 tools/converter/physbrain/test_convert_physbrain.py
@@ -103,6 +106,7 @@ tools/converter/utils/test_model_metadata.py
 tools/converter/utils/test_quantize_gguf.py
 tools/converter/vibevoice/test_convert_vibevoice_asr.py
 tools/converter/vibevoice/test_convert_vibevoice_asr_original.py
+tools/converter/wan21/test_convert.py
 tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
@@ -117,6 +121,7 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02
 PYTEST_DIRS
@@ -134,6 +139,7 @@ tools/oracle/bge
 tools/oracle/breeze
 tools/oracle/d3_turbo
 tools/oracle/dory
+tools/oracle/drama3
 tools/oracle/fastframes_l
 tools/oracle/flux3
 tools/oracle/holo4
@@ -146,6 +152,7 @@ tools/oracle/mage_vl
 tools/oracle/ming_image
 tools/oracle/minicpm5_moe
 tools/oracle/nemotron_reuse
+tools/oracle/neutrino2
 tools/oracle/physbrain
 tools/oracle/pjit
 tools/oracle/pr169
@@ -155,6 +162,7 @@ tools/oracle/sage_a15
 tools/oracle/sensenova_loop
 tools/oracle/timestral
 tools/oracle/unlimited_ocr
+tools/oracle/wan21
 UNITTEST_DIRS
 
 status=0

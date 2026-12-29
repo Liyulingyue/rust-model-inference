@@ -23,7 +23,7 @@ use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
 use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
-    Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
+    Finish, Flow, GeneratedText, GenerationRequest, RankedSampling, TextRuntime, TokenSink,
 };
 use crate::ops::sampling::sample_greedy_or_temperature;
 use crate::ops::sampling::{Lfm2MoeSampler, LlamaSampler};
@@ -373,9 +373,11 @@ pub(crate) fn build_text_runtime_with_media(
         Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
     } else if matches!(
         arch,
-        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "ace_music"
     ) {
         Box::new(HybridTextRuntime::new(options)?)
+    } else if arch == crate::models::edgeinstant::ARCH {
+        Box::new(crate::models::edgeinstant::Runtime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
@@ -428,8 +430,8 @@ impl TextRuntime for ComputeTextRuntime {
     fn context_length(&self) -> usize {
         self.inner.context_length()
     }
-    fn default_top_p(&self) -> Option<f64> {
-        self.inner.default_top_p()
+    fn ranked_sampling(&self) -> RankedSampling {
+        self.inner.ranked_sampling()
     }
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
         self.inner.validate_temperature(temperature)
@@ -557,12 +559,22 @@ fn audio_fingerprint(audio: &[Vec<f32>]) -> u64 {
 ///
 /// Samples `logits` with the server's single-token sampler and returns the
 /// id, or `None` when the eos / `im_end` stop ids are hit.
+///
+/// `counts` holds the tokens generated so far; the repetition penalty
+/// divides the logit of every one of them before the draw -- the same
+/// convention as the CLI (`ops::sampling::apply_repetition_penalty`), and the
+/// prompt is not counted.
 fn sample_step(
-    logits: &[f32],
+    logits: &mut [f32],
     temperature: f32,
+    repetition_penalty: f32,
+    counts: &std::collections::HashMap<u32, u32>,
     eos_id: Option<u32>,
     im_end_id: Option<u32>,
 ) -> Result<Option<u32>, String> {
+    if repetition_penalty != 1.0 && !counts.is_empty() {
+        crate::ops::sampling::apply_repetition_penalty(logits, counts, repetition_penalty);
+    }
     let id = sample_greedy_or_temperature(logits, temperature)?;
     if Some(id) == eos_id || Some(id) == im_end_id {
         return Ok(None);
@@ -1498,6 +1510,9 @@ impl HybridTextRuntime {
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
         let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
+        // The ACE-Music package's loop starts from a per-position table whose
+        // size is the cache's capacity.
+        model.set_capacity(options.capacity_for(model.trunk().config.n_ctx));
         if arch == "qwen4exp" && options.mtp_draft > 0 && !model.trunk().has_mtp_head() {
             return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
         }
@@ -1711,6 +1726,19 @@ impl TextRuntime for HybridTextRuntime {
                 return Err("--ngram-draft needs greedy decoding (temperature 0)".into());
             }
         }
+        // The speculative paths decode inside the session, which has no
+        // repetition penalty of its own, so a penalty asked for here would
+        // be dropped without a word. Say so instead of ignoring it -- the
+        // same rule as the CLI.
+        if request.sampling.repetition_penalty != 1.0
+            && (self.mtp_draft > 0 || dspark_drafts > 0 || self.ngram_draft > 0)
+        {
+            return Err(
+                "--repetition-penalty is not supported with speculative decoding \
+                 (--mtp-draft / --dspark-model / --ngram-draft)"
+                    .into(),
+            );
+        }
         // The speculative path writes the KV of the drafted tokens before it
         // knows whether the target accepts them, so the cache needs room for
         // one round of drafts on top of the committed tokens.
@@ -1765,6 +1793,10 @@ impl TextRuntime for HybridTextRuntime {
         let mut text = String::new();
         let mut token_ids = Vec::new();
         let mut finish = Finish::Limit;
+        // The repetition penalty counts the tokens generated so far; the
+        // prompt is not counted (the same convention as the CLI).
+        let mut penalty_counts: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
         // The speculative paths below commit several tokens per round, so
         // the one-token-at-a-time loop runs zero times when one is on.
         let mtp_enabled = self.mtp_draft > 0
@@ -1784,7 +1816,7 @@ impl TextRuntime for HybridTextRuntime {
                 next_text_position += 1;
             }
             let decode_positions = [[pos, pos, pos, 0]];
-            let logits = if step == 0 {
+            let mut logits = if step == 0 {
                 match &prefill_embeddings {
                     Some(embeddings) => {
                         if let Some((marker, media_token)) = ple_media {
@@ -1801,12 +1833,22 @@ impl TextRuntime for HybridTextRuntime {
             } else {
                 session.step_with_tokens(&token_ids[token_ids.len() - 1..], &decode_positions)?
             };
-            let Some(id) = sample_step(&logits, request.sampling.temperature, eos_id, im_end_id)?
+            let Some(id) = sample_step(
+                &mut logits,
+                request.sampling.temperature,
+                request.sampling.repetition_penalty,
+                &penalty_counts,
+                eos_id,
+                im_end_id,
+            )?
             else {
                 finish = Finish::Eos;
                 break;
             };
             token_ids.push(id);
+            if request.sampling.repetition_penalty != 1.0 {
+                *penalty_counts.entry(id).or_insert(0) += 1;
+            }
             let chunk = decoder.push(id);
             if !chunk.is_empty() {
                 text.push_str(&chunk);
@@ -2172,6 +2214,13 @@ mod tests {
             fn context_length(&self) -> usize {
                 4
             }
+            fn ranked_sampling(&self) -> RankedSampling {
+                RankedSampling {
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    seed: true,
+                }
+            }
             fn validate_request(&self, _: &[u32], _: &[Vec<u8>], _: usize) -> Result<(), String> {
                 Err("probe validation error".into())
             }
@@ -2193,6 +2242,8 @@ mod tests {
             inner: Box::new(Probe("qwen3", ComputePolicy::Cpu)),
             policy: ComputePolicy::Cpu,
         };
+        assert_eq!(runtime.ranked_sampling(), runtime.inner.ranked_sampling());
+        assert_eq!(runtime.ranked_sampling().top_k, Some(0));
         assert_eq!(
             runtime.validate_temperature(0.25).unwrap_err(),
             "probe temperature error"
@@ -2417,6 +2468,28 @@ mod tests {
     }
 
     #[test]
+    fn cli_request_checks_the_loaded_runtime_before_generation() {
+        use crate::app::text::cli_generation_request;
+        let runtime = tiny_hybrid_runtime("qwen35", 64);
+        let mut cli = CliOptions {
+            temperature: Some(0.75),
+            repetition_penalty: Some(1.2),
+            max_tokens: Some(7),
+            ..cli_defaults()
+        };
+        let request = cli_generation_request(vec![1], &cli, &runtime).unwrap();
+        assert_eq!(request.max_new_tokens, 7);
+        assert_eq!(request.sampling.temperature, 0.75);
+        assert_eq!(request.sampling.repetition_penalty, 1.2);
+        assert_eq!(request.sampling.seed, None);
+        cli.seed = Some(0);
+        assert_eq!(
+            cli_generation_request(vec![1], &cli, &runtime).unwrap_err(),
+            "--seed is not supported by qwen35"
+        );
+    }
+
+    #[test]
     fn sophon_preflight_counts_image_tokens_before_inference() {
         use super::*;
         use crate::core::tensor::{MetaValue, MetaValueType};
@@ -2594,6 +2667,60 @@ mod tests {
             .generate(&request, &mut sink)
             .unwrap_err()
             .contains("exceeds context limit 3"));
+    }
+
+    /// The repetition penalty reaches the hybrid sampler: the token that was
+    /// generated wins without the penalty and loses with it.
+    ///
+    /// The penalty counts the tokens generated so far -- the prompt is not
+    /// counted, the same convention as the CLI.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        use super::*;
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_step(&mut logits, 0.0, 1.0, &counts, None, None).unwrap(),
+            Some(1)
+        );
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_step(&mut logits, 0.0, 4.0, &counts, None, None).unwrap(),
+            Some(2)
+        );
+    }
+
+    /// The default penalty (1.0) leaves the pick alone.
+    #[test]
+    fn the_default_repetition_penalty_is_a_no_op() {
+        use super::*;
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 3u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_step(&mut logits, 0.0, 1.0, &counts, None, None).unwrap(),
+            Some(1)
+        );
+    }
+
+    /// The speculative paths decode inside the session, which has no
+    /// repetition penalty of its own, so a penalty asked for there must be
+    /// rejected instead of being dropped silently.
+    #[test]
+    fn a_repetition_penalty_is_rejected_on_the_speculative_paths() {
+        use super::*;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 64);
+        runtime.mtp_draft = 2;
+        let mut request = GenerationRequest::new(vec![0, 1], 2);
+        request.sampling.repetition_penalty = 2.0;
+        let mut sink = crate::ops::generation_runtime::CollectSink::default();
+        assert_eq!(
+            runtime.generate(&request, &mut sink).unwrap_err(),
+            "--repetition-penalty is not supported with speculative decoding \
+             (--mtp-draft / --dspark-model / --ngram-draft)"
+        );
     }
 
     #[test]

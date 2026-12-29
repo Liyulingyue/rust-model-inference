@@ -435,6 +435,7 @@ fn load_export_source(role: ComponentRole, path: &Path) -> Result<ExportSource, 
                     | "minimind2moe"
                     | "qwen3vl"
                     | "qwen3vlmoe"
+                    | "edgeinstant"
                     | "qwen35"
                     | "llama"
             ) {
@@ -480,6 +481,10 @@ fn load_export_source(role: ComponentRole, path: &Path) -> Result<ExportSource, 
                     .metadata("clip.projector_type")
                     .and_then(MetaValue::to_string_val);
                 match (audio_projector, projector) {
+                    (Some("edgeinstant"), _) => {
+                        crate::models::edgeinstant::validate_projector(&source.loader)
+                            .map_err(|message| source_error(&source, message))?;
+                    }
                     (Some("qwen3a"), _) => {
                         validate_qwen3a_source(&source.loader)
                             .map_err(|message| source_error(&source, message))?;

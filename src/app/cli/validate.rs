@@ -1,9 +1,86 @@
 use super::options::{
-    dreamx_cli_options, qwen_drive_cli_options, yue2_cli_options, z_image_cli_options,
+    dreamx_cli_options, qwen_drive_cli_options, yue2_cli_options, z_image_cli_options_with_sampling,
 };
 use super::types::{normalize_tts_language, CliOptions};
+use crate::ops::generation_runtime::RankedSampling;
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    validate_cli_options_with_sampling(options, RankedSampling::NONE)
+}
+
+/// A known capability (including `RankedSampling::NONE`) is checked here.
+/// Pass `None` only for text generation that checks the selected decoder
+/// after loading. Range and task checks still run before loading.
+pub fn validate_cli_options_with_sampling(
+    options: &CliOptions,
+    sampling: impl Into<Option<RankedSampling>>,
+) -> Result<(), String> {
+    let sampling = sampling.into();
+    // The world-action mode owns its own flags, so it is checked before the
+    // other task modes: a world-action request must be refused by the
+    // world-action validator, not answered by another mode's rules.
+    if options.world_action_request.is_some() {
+        return crate::app::world_action::validate_flags(options, options.serve);
+    }
+    if options.world_action_components.is_some() {
+        return Err("--world-action-components requires Motubrain world-action inference".into());
+    }
+    if options.video_solver.is_some() || options.video_shift.is_some() {
+        return Err(
+            "--video-solver and --video-shift require a supported text-to-video model".into(),
+        );
+    }
+    if options.tts
+        && options.edgeinstant_voice.is_some()
+        && options
+            .temperature
+            .is_some_and(|temp| temp != 0. && temp != 0.9)
+    {
+        return Err("EdgeInstant --tts supports --temp 0 (greedy) or 0.9 (sampling)".into());
+    }
+    if options.duplex
+        && (options.edgeinstant_voice.is_none()
+            || options.mmproj.is_none()
+            || options.prompt.is_some()
+            || options.serve
+            || options.tts
+            || options.top_k.is_some()
+            || options.top_p.is_some()
+            || options.audio.is_some()
+            || options.image.is_some()
+            || options.video.is_some()
+            || options.out.is_some()
+            || options.max_tokens.is_some()
+            || options.temperature.is_some()
+            || options.seed.is_some())
+    {
+        return Err("--duplex reads JSONL from stdin and requires --model, --mmproj and --edgeinstant-voice only for the model components. Configure generation through session.update".into());
+    }
+    if options.edgeinstant_voice.is_some()
+        && (options.jev
+            || options.image_upscale
+            || options.tts && (options.top_p.is_some() || options.top_k.is_some())
+            || options.tts_model.is_some()
+            || options.tts_mmproj.is_some()
+            || options.thinking == Some(true)
+            || options.voice.is_some()
+            || options.edit
+            || options.speed.is_some()
+            || options.ref_audio.is_some()
+            || options.language.is_some()
+            || options.instruction.is_some()
+            || options.pronunciations.is_some()
+            || options.realtime_vad.is_some()
+            || options.embedding
+            || options.rerank
+            || options.serve && options.tts
+            || !options.serve && !options.duplex && options.out.is_none())
+    {
+        return Err("EdgeInstant voice requires --out <wav> in CLI mode and cannot be combined with other speech components, thinking or scoring".into());
+    }
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        return crate::app::tts::drama3_options(options).map(|_| ());
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }
@@ -127,8 +204,8 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
         {
             return Err("--enhance cannot be combined with generation, JEV, other task modes or server-side --audio/--out".into());
         }
-        // The mode validates itself; no compute-policy restriction applies
-        // because RE-USE has no device code.
+        // The mode validates itself. RE-USE runs its CPU path; VoxLock runs
+        // CPU or its hybrid Vulkan path and validates strict Vulkan in the loader.
         return Ok(());
     }
     if options.decision_request.is_some() {
@@ -375,8 +452,16 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if yue2_cli_options(options)?.is_some() {
         return Ok(());
     }
-    if (options.top_k.is_some() || options.top_p.is_some()) && (!options.tts || options.edit) {
-        return Err("--top-k/--top-p require Breeze --tts without --edit".into());
+    if sampling.is_some_and(|sampling| {
+        options.top_k.is_some() && sampling.top_k.is_none()
+            || options.top_p.is_some() && sampling.top_p.is_none()
+    }) && (!options.tts || options.edit)
+    {
+        // Breeze TTS handles these itself. Text generation with a deferred
+        // capability checks all three overrides together at dispatch.
+        return Err(
+            "--top-k/--top-p are only honored by the Breeze TTS path (--tts without --edit)".into(),
+        );
     }
     if options
         .top_p
@@ -433,7 +518,7 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if options.jev && options.tts_model.is_some() {
         return Err("--tts-model cannot be combined with --jev".into());
     }
-    z_image_cli_options(options)?;
+    z_image_cli_options_with_sampling(options, sampling)?;
     // The Omni -> TTS post-processor only runs inside the multimodal branch,
     // which needs media or a projector; without either (or with an incomplete
     // pair) the flags would be silently ignored.

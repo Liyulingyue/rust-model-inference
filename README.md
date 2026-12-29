@@ -259,7 +259,9 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json vulkaninfo --summary
 | `--language` | — | ASR 语言代码（如 `en`、`zh`） |
 | `--transcript-mode` | — | Cohere Transcribe 2 专用：`verbatim` 或 `clean` |
 | `--max-tokens` | 128 | 最大生成 token 数 |
-| `--temp` | 0.6 | 采样温度 |
+| `--temp` / `--temperature` | 0.6 | 文本采样温度，0 表示贪心解码 |
+| `--seed N` | 未指定 | 支持按请求设种子的文本模型使用非负整数，0 也是有效种子 |
+| `--top-k N` / `--top-p P` | 模型默认值 | 限制候选数量或累计概率，取决于文本运行时的能力 |
 | `--threads` | `min(available_parallelism, 8)` | 计算线程数 |
 | `--prefill-batch-size` | `64` | prompt 分块大小；`1` 是顺序诊断基线 |
 | `--kv-cache` | `f16` | KV cache 类型：`f16` 或 `f32` |
@@ -269,6 +271,13 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json vulkaninfo --summary
 | `--embedding-output` | `summary` | Embedding 显示：`summary` 或机器可读的 `raw` |
 | `--thinking` | off | 启用链式思维推理（Qwen3） |
 | `--dump-logits` | off | 将 logits 写入 `/tmp/rust_logits.bin` 用于精度验证 |
+
+文本生成时，[MiniCPM5-MoE](docs/usage/minicpm5-moe.md) 和
+[EdgeInstant](docs/develop/EDGEINSTANT.md) 支持例如 `--temp 1 --top-k 40 --top-p 1 --seed 42`。
+同一模型、输入、计算路径和采样参数下，固定种子可重放随机采样。省略种子沿用模型原有行为。
+Qwen3 和 llama 等不接受这些覆盖项的文本解码器会报错并指出参数名。使用贪心解码时请直接传 `--temp 0`。
+HTTP 聊天请求使用 `seed`、`top_k`、`top_p`，不支持的 `seed` 会被忽略并在服务端记录警告。
+图像生成和语音合成沿用各自的种子规则。
 
 ### 调试标志（环境变量）
 
@@ -468,7 +477,7 @@ cargo run --release --bin rust-model-server -- \
 | `/v1/audio/transcriptions` | POST | asr | OpenAI Audio Transcriptions（multipart：`file`、`language`、`prompt`；Cohere Transcribe 2 另支持 `transcript_mode`、`max_tokens`） |
 | `/v1/audio/transcriptions_json` | POST | asr | 同上，但用 JSON 体，`input` 字段为 base64 WAV |
 | `/v1/audio/speech` | POST | tts | OpenAI Audio Speech：`input` 是文本，`voice` 接受 `file://path` 或 `data:audio/wav;base64,...` 形式的参考音频 |
-| `/v1/videos/generations` | POST | video | 文生视频（FastFrames-L）：`prompt` + 几何参数，返回 `video/mp4`；同一进程一次只跑一个生成任务（忙时 429）。见 [docs/usage/fastframes-l.md](docs/usage/fastframes-l.md) |
+| `/v1/videos/generations` | POST | video | 文生视频，返回 `video/mp4`。每进程同时生成一个视频，忙时返回 429。[Wan2.1](docs/usage/wan21.md) · [FastFrames-L](docs/usage/fastframes-l.md) |
 
 ### 示例
 

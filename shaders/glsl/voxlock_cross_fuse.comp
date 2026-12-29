@@ -1,0 +1,172 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(std430, binding = 1) readonly buffer Cross { float data[]; } cross;
+
+layout(push_constant) uniform PC {
+    uint feat_word;
+    uint k_word;
+    uint v_word;
+    uint wq_word;
+    uint bq_word;
+    uint wo_word;
+    uint bo_word;
+    uint frames;
+} pc;
+
+const uint BANDS = 32u;
+const uint DIM = 128u;
+const uint HEADS = 2u;
+const uint HEAD_DIM = 64u;
+const uint CONTEXT = 298u;
+const uint FRAME_TILE = 4u;
+
+shared float q_shared[FRAME_TILE][DIM];
+shared float scores[FRAME_TILE][CONTEXT];
+shared float context_shared[FRAME_TILE][DIM];
+shared float reduction[128];
+
+void main() {
+    uint thread = gl_LocalInvocationID.x;
+    uint band = gl_WorkGroupID.y;
+    if (band >= BANDS) {
+        return;
+    }
+
+    uint frame_base = gl_WorkGroupID.x * FRAME_TILE;
+    bool valid0 = frame_base + 0u < pc.frames;
+    bool valid1 = frame_base + 1u < pc.frames;
+    bool valid2 = frame_base + 2u < pc.frames;
+    bool valid3 = frame_base + 3u < pc.frames;
+    uint feature_base = pc.feat_word + (band * DIM) * pc.frames + frame_base;
+
+    float q0 = cross.data[pc.bq_word + thread];
+    float q1 = q0;
+    float q2 = q0;
+    float q3 = q0;
+    for (uint c = 0u; c < DIM; ++c) {
+        float weight = cross.data[pc.wq_word + c * DIM + thread];
+        uint base = feature_base + c * pc.frames;
+        if (valid0) {
+            q0 += weight * arena.data[base];
+        }
+        if (valid1) {
+            q1 += weight * arena.data[base + 1u];
+        }
+        if (valid2) {
+            q2 += weight * arena.data[base + 2u];
+        }
+        if (valid3) {
+            q3 += weight * arena.data[base + 3u];
+        }
+    }
+    q_shared[0][thread] = q0;
+    q_shared[1][thread] = q1;
+    q_shared[2][thread] = q2;
+    q_shared[3][thread] = q3;
+    barrier();
+
+    for (uint head = 0u; head < HEADS; ++head) {
+        uint k_base = pc.k_word + (band * HEADS + head) * HEAD_DIM * CONTEXT;
+        for (uint entry = thread; entry < CONTEXT; entry += 128u) {
+            float s0 = 0.0;
+            float s1 = 0.0;
+            float s2 = 0.0;
+            float s3 = 0.0;
+            for (uint c = 0u; c < HEAD_DIM; ++c) {
+                float k = cross.data[k_base + c * CONTEXT + entry];
+                uint q = head * HEAD_DIM + c;
+                s0 += q_shared[0][q] * k;
+                s1 += q_shared[1][q] * k;
+                s2 += q_shared[2][q] * k;
+                s3 += q_shared[3][q] * k;
+            }
+            scores[0][entry] = s0;
+            scores[1][entry] = s1;
+            scores[2][entry] = s2;
+            scores[3][entry] = s3;
+        }
+        barrier();
+
+        for (uint frame = 0u; frame < FRAME_TILE; ++frame) {
+            if (frame_base + frame >= pc.frames) {
+                continue;
+            }
+            float local_max = uintBitsToFloat(0xff800000u);
+            for (uint entry = thread; entry < CONTEXT; entry += 128u) {
+                local_max = max(local_max, scores[frame][entry]);
+            }
+            reduction[thread] = local_max;
+            barrier();
+            for (uint offset = 64u; offset > 0u; offset >>= 1u) {
+                if (thread < offset) {
+                    reduction[thread] = max(reduction[thread], reduction[thread + offset]);
+                }
+                barrier();
+            }
+            float maximum = reduction[0];
+            barrier();
+
+            float local_sum = 0.0;
+            for (uint entry = thread; entry < CONTEXT; entry += 128u) {
+                float weight = exp(scores[frame][entry] - maximum);
+                scores[frame][entry] = weight;
+                local_sum += weight;
+            }
+            reduction[thread] = local_sum;
+            barrier();
+            for (uint offset = 64u; offset > 0u; offset >>= 1u) {
+                if (thread < offset) {
+                    reduction[thread] += reduction[thread + offset];
+                }
+                barrier();
+            }
+            float inverse_sum = 1.0 / reduction[0];
+            barrier();
+            for (uint entry = thread; entry < CONTEXT; entry += 128u) {
+                scores[frame][entry] *= inverse_sum;
+            }
+            barrier();
+        }
+
+        uint d = thread % HEAD_DIM;
+        uint pair = thread / HEAD_DIM;
+        uint v_base = pc.v_word + (band * HEADS + head) * CONTEXT * HEAD_DIM;
+        float va = 0.0;
+        float vb = 0.0;
+        for (uint entry = 0u; entry < CONTEXT; ++entry) {
+            float value = cross.data[v_base + entry * HEAD_DIM + d];
+            va += scores[pair * 2u][entry] * value;
+            vb += scores[pair * 2u + 1u][entry] * value;
+        }
+        context_shared[pair * 2u][head * HEAD_DIM + d] = va;
+        context_shared[pair * 2u + 1u][head * HEAD_DIM + d] = vb;
+        barrier();
+    }
+
+    float g0 = cross.data[pc.bo_word + thread];
+    float g1 = g0;
+    float g2 = g0;
+    float g3 = g0;
+    for (uint c = 0u; c < DIM; ++c) {
+        float weight = cross.data[pc.wo_word + c * DIM + thread];
+        g0 += weight * context_shared[0][c];
+        g1 += weight * context_shared[1][c];
+        g2 += weight * context_shared[2][c];
+        g3 += weight * context_shared[3][c];
+    }
+    if (valid0) {
+        arena.data[feature_base + thread * pc.frames] *= g0;
+    }
+    if (valid1) {
+        arena.data[feature_base + 1u + thread * pc.frames] *= g1;
+    }
+    if (valid2) {
+        arena.data[feature_base + 2u + thread * pc.frames] *= g2;
+    }
+    if (valid3) {
+        arena.data[feature_base + 3u + thread * pc.frames] *= g3;
+    }
+}

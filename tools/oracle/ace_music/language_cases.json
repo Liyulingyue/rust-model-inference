@@ -1,0 +1,42 @@
+[
+  {
+    "id": "instrumental",
+    "vocal_language": "en",
+    "lyrics": "[Instrumental]"
+  },
+  {
+    "id": "instrumental-no-language",
+    "vocal_language": null,
+    "lyrics": "[Chorus]\n[00:30] [Bridge]"
+  },
+  {
+    "id": "empty-lyrics",
+    "vocal_language": null,
+    "lyrics": ""
+  },
+  {
+    "id": "the-plan-wins",
+    "vocal_language": "en, de",
+    "lyrics": "hello world"
+  },
+  {
+    "id": "the-plan-wins-trimmed",
+    "vocal_language": " ko ",
+    "lyrics": "hello world"
+  },
+  {
+    "id": "the-placeholder-falls-through",
+    "vocal_language": "unknown",
+    "lyrics": "the rain falls on the roof and the night is long"
+  },
+  {
+    "id": "no-language-with-words",
+    "vocal_language": null,
+    "lyrics": "the rain falls on the roof and the night is long"
+  },
+  {
+    "id": "no-language-with-words-nb",
+    "vocal_language": "N/A",
+    "lyrics": "syng meg en sang om regnet i natt"
+  }
+]

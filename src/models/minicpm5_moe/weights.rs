@@ -61,11 +61,17 @@ impl Model {
 
     pub fn load(source: Arc<dyn TensorSource>, vocab: usize) -> Result<Self, String> {
         let config = Config::load(source.as_ref())?;
+        // The weights borrow the tensor bytes from `source`, and this struct
+        // keeps the `Arc` alive for as long as they are used: the bytes live
+        // in the source's mapping, and nothing reads the weights after the
+        // model is gone.
+        //
+        // The borrow is extended where the bytes are read (see
+        // `static_bytes`), not here. Transmuting the whole weight struct
+        // would make the correctness of this file depend on the *field
+        // order* of `Model` -- the source has to be dropped after the
+        // weights -- and nothing in the type system would say so.
         let weights = Weights::load(source.as_ref(), &config, vocab)?;
-        // SAFETY: Weights borrow immutable data from the retained Arc. The
-        // source field drops after the weights, which are only borrowed from
-        // this Model for inference.
-        let weights = unsafe { std::mem::transmute::<Weights<'_>, Weights<'static>>(weights) };
         Ok(Self {
             config,
             weights,
@@ -78,8 +84,13 @@ impl Model {
     }
 }
 
-impl<'w> Weights<'w> {
-    fn load(source: &'w dyn TensorSource, cfg: &Config, vocab: usize) -> Result<Self, String> {
+impl Weights<'static> {
+    /// Load the weight set.
+    ///
+    /// The returned weights borrow their bytes from `source`, so the caller
+    /// has to keep `source` alive for as long as they are used. `Model::load`
+    /// does that by keeping the `Arc` in the model.
+    fn load(source: &dyn TensorSource, cfg: &Config, vocab: usize) -> Result<Self, String> {
         let h = cfg.hidden;
         let q = cfg.query_width();
         let kv = cfg.kv_width();
@@ -118,7 +129,7 @@ impl<'w> Weights<'w> {
             let vector = |name: &str| {
                 load_f32_tensor(source, &format!("{prefix}.{name}.weight"), &[h as u64])
             };
-            let mlp = |suffix: &str, width| -> Result<Mlp<'w>, String> {
+            let mlp = |suffix: &str, width| -> Result<Mlp<'static>, String> {
                 Ok(Mlp {
                     gate: projection(&format!("ffn_gate{suffix}"), h, width)?,
                     up: projection(&format!("ffn_up{suffix}"), h, width)?,
@@ -183,17 +194,51 @@ impl<'w> Weights<'w> {
         })
     }
 
-    pub fn head(&self) -> &Weight<'w> {
+    pub fn head(&self) -> &Weight<'static> {
         self.output.as_ref().unwrap_or(&self.embedding)
     }
 }
 
-pub(super) fn matrix<'w>(
-    source: &'w dyn TensorSource,
+/// A tensor's bytes, borrowed for the model's lifetime.
+///
+/// # Safety contract
+///
+/// The caller has to keep the `Arc<dyn TensorSource>` alive for as long as
+/// the returned slice is used: the bytes live in the source's mapping, and
+/// the mapping is unmapped when the last `Arc` goes away. `Model::load`
+/// keeps that `Arc` in the model, and nothing reads the weights after the
+/// model is gone, so the borrow outlives every use of it.
+///
+/// This is the only place in the model where a lifetime is extended, so
+/// the relation between the weights and the source is stated once. The
+/// alternative -- transmuting the whole weight struct -- made the
+/// correctness of the file depend on the *field order* of `Model`, and
+/// the type system said nothing about it.
+unsafe fn static_bytes(source: &dyn TensorSource, name: &str) -> Result<&'static [u8], String> {
+    let bytes = source
+        .tensor_slice(name)
+        .ok_or_else(|| format!("missing tensor data {name}"))?;
+    // SAFETY: see the function-level safety contract.
+    Ok(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(bytes) })
+}
+
+/// One matrix of the model, with its bytes borrowed for the model's lifetime.
+///
+/// # Safety contract
+///
+/// The caller has to keep the source alive for as long as the weight is
+/// used; see [`static_bytes`].
+unsafe fn static_weight(weight: Weight<'_>) -> Weight<'static> {
+    // SAFETY: see the function-level safety contract.
+    unsafe { std::mem::transmute::<Weight<'_>, Weight<'static>>(weight) }
+}
+
+pub(super) fn matrix(
+    source: &dyn TensorSource,
     name: &str,
     input: usize,
     output: usize,
-) -> Result<Weight<'w>, String> {
+) -> Result<Weight<'static>, String> {
     let info = source
         .tensor_info(name)
         .ok_or_else(|| format!("missing tensor {name}"))?;
@@ -209,9 +254,9 @@ pub(super) fn matrix<'w>(
         return Err(format!("{name}: unsupported weight storage I2_S"));
     }
     if matches!(info.ggml_type, GGMLType::BF16 | GGMLType::F16) {
-        let bytes = source
-            .tensor_slice(name)
-            .ok_or_else(|| format!("missing tensor data {name}"))?;
+        // SAFETY: the model keeps the source alive for as long as the
+        // weights are used.
+        let bytes = unsafe { static_bytes(source, name)? };
         if info.checked_nbytes() != Some(bytes.len() as u64) {
             return Err(format!(
                 "{name}: invalid {:?} matrix byte length",
@@ -220,7 +265,10 @@ pub(super) fn matrix<'w>(
         }
         return Ok(float16_matrix(bytes, info.ggml_type, input, output));
     }
-    load_weight_any(source, name, input, output, None)
+    let weight = load_weight_any(source, name, input, output, None)?;
+    // SAFETY: the model keeps the source alive for as long as the weights
+    // are used.
+    Ok(unsafe { static_weight(weight) })
 }
 
 struct GroupedMatrix<'w> {
@@ -229,13 +277,13 @@ struct GroupedMatrix<'w> {
     storage: &'w [u8],
 }
 
-fn grouped_matrix<'w>(
-    source: &'w dyn TensorSource,
+fn grouped_matrix(
+    source: &dyn TensorSource,
     name: &str,
     input: usize,
     output: usize,
     count: usize,
-) -> Result<GroupedMatrix<'w>, String> {
+) -> Result<GroupedMatrix<'static>, String> {
     let info = source
         .tensor_info(name)
         .ok_or_else(|| format!("missing tensor {name}"))?;
@@ -251,9 +299,9 @@ fn grouped_matrix<'w>(
             info.ggml_type
         ));
     }
-    let bytes = source
-        .tensor_slice(name)
-        .ok_or_else(|| format!("missing tensor data {name}"))?;
+    // SAFETY: the model keeps the source alive for as long as the weights
+    // are used.
+    let bytes = unsafe { static_bytes(source, name)? };
     if info.checked_nbytes() != Some(bytes.len() as u64) || bytes.is_empty() {
         return Err(format!(
             "{name}: invalid grouped expert byte length or block alignment"
@@ -288,7 +336,12 @@ fn grouped_matrix<'w>(
     })
 }
 
-fn float16_matrix(bytes: &[u8], ty: GGMLType, input: usize, output: usize) -> Weight<'_> {
+fn float16_matrix(
+    bytes: &'static [u8],
+    ty: GGMLType,
+    input: usize,
+    output: usize,
+) -> Weight<'static> {
     // The reference rounds activation rows for BF16 weights and retains
     // F32 rows for F16 weights. Both kernels use native SIMD accumulation.
     Weight {

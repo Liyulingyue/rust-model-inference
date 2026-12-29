@@ -41,12 +41,54 @@ impl GenerationRequest {
     }
 }
 
+/// Which per-request sampling overrides a runtime honors.
+///
+/// The runtime is the only authority. The HTTP server derives its
+/// accept-or-drop decision from it and the CLI derives the same decision
+/// from it, so the two entry points cannot disagree about the same knob.
+/// A runtime that ignores an override says so here, instead of leaving the
+/// caller to infer it from a missing default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RankedSampling {
+    /// A per-request `top_k` reaches the sampler; this is the runtime's own
+    /// default. `Some(0)` selects the complete distribution.
+    pub top_k: Option<usize>,
+    /// A per-request `top_p` reaches the sampler; this is the model's own
+    /// default threshold.
+    pub top_p: Option<f64>,
+    /// A per-request `seed` reaches the sampler.
+    pub seed: bool,
+}
+
+impl RankedSampling {
+    /// Nothing is honored: the runtime's own defaults apply.
+    pub const NONE: Self = Self {
+        top_k: None,
+        top_p: None,
+        seed: false,
+    };
+}
+
 /// Sampling inputs for the selected runtime.
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: usize,
-    /// `None` uses the runtime's default. `Some(1.0)` disables nucleus filtering.
+    /// The nucleus threshold, or `None` for the runtime's own default.
+    ///
+    /// `None` means **the runtime's own default applies**, in every entry
+    /// point: the CLI leaves it alone, and the HTTP server fills in the
+    /// model's default when it echoes the request. A runtime without a
+    /// nucleus default does no nucleus filtering at all -- the same thing
+    /// the old `1.0` default meant -- and `Some(1.0)` asks for the same
+    /// thing explicitly, so the two spellings agree.
+    ///
+    /// It never means "use the caller's default" or "pick one at random":
+    /// a runtime that ignores a per-request override says so through
+    /// [`TextRuntime::ranked_sampling`], and the HTTP API *drops* a
+    /// `top_p` it does not take -- a runtime that does not take one
+    /// answers `SamplingSupport::Temperature`. That is the API saying
+    /// which knobs it takes, not the sampling contract drifting.
     pub top_p: Option<f64>,
     pub repetition_penalty: f32,
     pub seed: Option<u64>,
@@ -153,9 +195,22 @@ pub trait TextRuntime: Send {
     /// Maximum context (prompt + generated) the runtime's KV cache holds.
     /// Used by the server to reject requests that would overflow.
     fn context_length(&self) -> usize;
-    /// The model's nucleus threshold if it supports per-request `top_p` overrides.
-    fn default_top_p(&self) -> Option<f64> {
-        None
+    /// Which per-request sampling overrides this runtime honors.
+    ///
+    /// One answer for both entry points. The HTTP server derives its
+    /// accept-or-drop decision from it, and the CLI derives the same
+    /// decision from it, so the two cannot disagree about the same knob.
+    ///
+    /// The model's own defaults travel with their capabilities. Supporting
+    /// a per-request `top_k` or `top_p` includes the respective default.
+    /// This is the **only** source of a model-specific default: the HTTP
+    /// side reads it to decide whether the API takes a `top_p` at all, and
+    /// the sampler reads it when a request does not carry one. A runtime
+    /// that read the GGUF metadata on the side instead would change the
+    /// HTTP default sampling without the request changing, and the two
+    /// entry points would answer differently.
+    fn ranked_sampling(&self) -> RankedSampling {
+        RankedSampling::NONE
     }
     /// Check request sampling options before starting a streaming response.
     fn validate_temperature(&self, _temperature: f32) -> Result<(), String> {
@@ -291,6 +346,83 @@ impl TokenSink for StdoutSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sampling capability must have **one** answer per runtime.
+    ///
+    /// TODO-140 recorded the danger: a second trait method for the top_k
+    /// default would merge **without a text conflict** and would split the
+    /// answer again — the HTTP tier comes from one and the value from the
+    /// other, so the two would disagree with no compile error and no
+    /// failing test. `RankedSampling` carries both questions ("does this
+    /// runtime honor a per-request top_k" and "what is its own default"),
+    /// so the trait must not grow a second member for it.
+    ///
+    /// The check is on the **source**: a method that does not exist cannot
+    /// be called, so the only way to catch the regression is to look at
+    /// what the trait declares.
+    #[test]
+    fn the_sampling_capability_has_one_answer() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ops/generation_runtime.rs");
+        let source = std::fs::read_to_string(&path).expect("the trait's own file");
+        let start = source
+            .find("pub trait TextRuntime")
+            .expect("the trait is in this file");
+        let block = &source[start..];
+        let end = block.find("\n}").expect("the trait ends");
+        let block = &block[..end];
+        for line in block.lines() {
+            let line = line.trim();
+            // A member that answers a sampling question on its own. The
+            // capability method is the one exception, and it carries no
+            // "top_k" in its name.
+            if line.starts_with("fn ") && line.contains("top_k") {
+                panic!("the trait must not expose a second top_k member: {line}");
+            }
+        }
+        // The same split in another file would be the same two answers.
+        // The needle is built at run time so this test does not match
+        // itself.
+        let forbidden = ["default", "top", "k"].join("_");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        for file in rust_files(&root) {
+            let relative = file.strip_prefix(&root).unwrap().to_string_lossy();
+            if relative == "ops/generation_runtime.rs" {
+                continue;
+            }
+            let code = std::fs::read_to_string(&file)
+                .unwrap()
+                .lines()
+                // A comment does not declare anything.
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let count = code.matches(&forbidden).count();
+            if count > 0 {
+                hits.push((relative.to_string(), count));
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "a second source of the top_k default appeared: {hits:?}"
+        );
+    }
+
+    /// Every Rust file under `dir`.
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("the source tree is next to the test") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
 
     #[test]
     fn collect_sink_accumulates() {

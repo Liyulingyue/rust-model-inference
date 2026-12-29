@@ -427,7 +427,7 @@ Unigram，没有 ByteLevel 的 byte→unicode 映射与 GPT-2 预分词。对齐
 - **`natural` 的 object logits 是 anchor 候选的 `pair_logits` 直通**，不过
   `object_head`。这是最容易漏的一处，单测直接断言 `object_logits == anchor pair_logits`
 - **`anchorless` 用 `object_threshold` 而不是 `anchor_threshold`**（它没有 anchor）。
-  case 里把两个阈值设成 0.99 / 0.1，用错必然选出不���的实例集
+  case 里把两个阈值设成 0.99 / 0.1，用错必然选出不好的实例集
 - **exclusive scalar field 走 LSA 全局分配**；`allows_absent = false`（`required_one`）
   时 absent 列是 `max(candidate_cost) + 50.0` 这个**标量 broadcast 到每一行**，
   不是逐行 max——改成逐行会让「候选便宜的行」逃掉「候选贵的行」被迫接的分配。

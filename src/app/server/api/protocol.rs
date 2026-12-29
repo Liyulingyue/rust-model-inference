@@ -401,6 +401,17 @@ fn validate_options(
         }
     }
 
+    // The seed has no "default" to compare against, so it gets its own
+    // warning: a per-request seed is only meaningful for a runtime that
+    // takes one.
+    if sampling != SamplingSupport::Ranked {
+        if let Some(v) = body.get("seed").filter(|v| !v.is_null()) {
+            log::warn!(
+                "seed={v} requested but this model does not take a per-request seed; field ignored"
+            );
+        }
+    }
+
     for key in ["reasoning_effort", "reasoning", "thinking"] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             let disabled = match key {

@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VOXLOCK_B_TILE 8
+#include "voxlock_lstm_gate4.glsl"

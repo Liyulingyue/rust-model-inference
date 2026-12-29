@@ -1565,6 +1565,7 @@ mod moe_tests {
             is_recurrent: vec![false],
             key_length: 2,
             value_length: 2,
+            bidirectional: false,
             moe: Some(Qwen35Moe {
                 n_expert: 2,
                 n_expert_used: 1,

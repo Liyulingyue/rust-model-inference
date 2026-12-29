@@ -5,7 +5,7 @@ use crate::app::jev::{self, JevInputs};
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
-use crate::ops::generation_runtime::{GenerationRequest, StdoutSink};
+use crate::ops::generation_runtime::{GenerationRequest, RankedSampling, StdoutSink, TextRuntime};
 use crate::prompt::jinja::{render_text_conversation, Options};
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,14 +13,17 @@ use std::time::Instant;
 /// Reject options that would divert this model into a different task backend
 /// or that the selected entry point would otherwise ignore.
 pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Result<(), String> {
-    validate_options(
-        arch,
-        options,
-        crate::models::template_text::supports_ranked_sampling(arch),
-    )
+    validate_options(arch, options)
 }
 
-fn validate_options(arch: &str, options: &CliOptions, ranked: bool) -> Result<(), String> {
+/// The flags this entry point handles.
+///
+/// `--seed`, `--top-k` and `--top-p` are listed here even though not every template
+/// model honors them: the runtime decides, once it is loaded, and a knob it
+/// does not honor is an error rather than a silent drop. Deciding it from
+/// the architecture instead would be a second allow-list that could
+/// disagree with the runtime's own answer.
+fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
     for flag in &options.supplied_flags {
         let common = matches!(
             flag.as_str(),
@@ -57,12 +60,14 @@ fn validate_options(arch: &str, options: &CliOptions, ranked: bool) -> Result<()
                     | "--temp"
                     | "--temperature"
                     | "--seed"
+                    | "--top-k"
+                    | "--top-p"
                     | "--repetition-penalty"
                     | "--thinking"
                     | "--no-thinking"
                     | "--bench"
                     | "--profile"
-            ) || (ranked && matches!(flag.as_str(), "--top-k" | "--top-p"))
+            )
         };
         if !common && !for_mode {
             let mode = if options.serve {
@@ -218,18 +223,7 @@ pub fn run_template_text_cli(
             },
         )
     };
-    let (max_tokens, temperature) = resolve_cli_generation_options(options);
-    let mut request = GenerationRequest::new(tokens, max_tokens);
-    request.sampling.temperature = temperature;
-    if crate::models::template_text::supports_ranked_sampling(&arch) {
-        request.sampling.top_k = options.top_k.unwrap_or(0);
-        request.sampling.top_p = options.top_p.map(f64::from);
-    }
-    request.sampling.repetition_penalty = options.effective_repetition_penalty();
-    request.sampling.seed = options
-        .seed
-        .map(|seed| u64::try_from(seed).map_err(|_| "--seed must be nonnegative"))
-        .transpose()?;
+    let request = cli_generation_request(tokens, options, runtime.as_ref())?;
     let started = Instant::now();
     let generated = runtime.generate(&request, &mut StdoutSink)?;
     println!();
@@ -240,6 +234,70 @@ pub fn run_template_text_cli(
             generated.token_ids.len(),
             started.elapsed().as_secs_f64()
         );
+    }
+    Ok(())
+}
+
+/// All runtime-backed CLI text paths resolve overrides after loading the
+/// runtime, using the same capability that the HTTP backend records.
+pub(crate) fn cli_generation_request(
+    tokens: Vec<u32>,
+    options: &CliOptions,
+    runtime: &dyn TextRuntime,
+) -> Result<GenerationRequest, String> {
+    let (max_tokens, temperature) = resolve_cli_generation_options(options);
+    let mut request = GenerationRequest::new(tokens, max_tokens);
+    request.sampling.temperature = temperature;
+    request.sampling.repetition_penalty = options.effective_repetition_penalty();
+    apply_ranked_sampling(
+        &mut request,
+        options,
+        runtime.ranked_sampling(),
+        runtime.arch(),
+    )?;
+    Ok(request)
+}
+
+/// Direct decoders and the REPL have no per-request sampling interface.
+pub fn validate_direct_sampling(options: &CliOptions, arch: &str) -> Result<(), String> {
+    validate_ranked_sampling(options, RankedSampling::NONE, arch)
+}
+
+fn validate_ranked_sampling(
+    options: &CliOptions,
+    ranked: RankedSampling,
+    arch: &str,
+) -> Result<(), String> {
+    for (flag, supplied, supported) in [
+        ("--top-k", options.top_k.is_some(), ranked.top_k.is_some()),
+        ("--top-p", options.top_p.is_some(), ranked.top_p.is_some()),
+        ("--seed", options.seed.is_some(), ranked.seed),
+    ] {
+        if supplied && !supported {
+            return Err(format!("{flag} is not supported by {arch}"));
+        }
+    }
+    Ok(())
+}
+
+/// Apply only overrides that reach the sampler. Omission preserves the
+/// runtime's defaults, including an absent seed rather than a fixed zero.
+pub(crate) fn apply_ranked_sampling(
+    request: &mut GenerationRequest,
+    options: &CliOptions,
+    ranked: RankedSampling,
+    arch: &str,
+) -> Result<(), String> {
+    validate_ranked_sampling(options, ranked, arch)?;
+    if let Some(top_k) = options.top_k.or(ranked.top_k) {
+        request.sampling.top_k = top_k;
+    }
+    if let Some(top_p) = options.top_p {
+        request.sampling.top_p = Some(f64::from(top_p));
+    }
+    if let Some(seed) = options.seed {
+        request.sampling.seed =
+            Some(u64::try_from(seed).map_err(|_| "--seed must be nonnegative")?);
     }
     Ok(())
 }
@@ -258,6 +316,10 @@ mod tests {
             (&["--prompt", "A", "--top-k", "0"][..], true),
             (&["--prompt", "A", "--top-p", "NaN"][..], false),
             (&["--prompt", "A", "--top-p", "0"][..], false),
+            (&["--prompt", "A", "--seed", "0"][..], true),
+            (&["--prompt", "A", "--seed", "-1"][..], false),
+            (&["--jev", "--seed", "7"][..], false),
+            (&["--serve", "--seed", "7"][..], false),
             (&["--jev", "--top-k", "32"][..], false),
             (&["--serve", "--top-k", "32"][..], false),
         ] {
@@ -267,12 +329,168 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let options = crate::app::parse_cli_options(&argv).unwrap();
+            assert_eq!(validate_options("ranked", &options).is_ok(), ok, "{args:?}");
+            // The architecture no longer decides the sampling knobs -- the
+            // runtime does, once it is loaded -- but the mode still does.
+            let other_ok = if options.jev || options.serve {
+                false
+            } else {
+                ok
+            };
             assert_eq!(
-                validate_options("ranked", &options, true).is_ok(),
-                ok,
+                validate_template_text_options("other", &options).is_ok(),
+                other_ok,
                 "{args:?}"
             );
-            assert!(validate_template_text_options("other", &options).is_err());
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn cli_seed_replays_the_sampler_per_request_and_omission_keeps_model_defaults() {
+        use crate::app::text::build_text_runtime;
+        use crate::models::minicpm5_moe::{tests::runtime_options, ARCH};
+        use crate::ops::generation_runtime::CollectSink;
+
+        // Uniform logits and a five-token nucleus keep EOS out of the draw.
+        // Use the same loaded runtime across requests, as the server does.
+        let mut runtime = build_text_runtime(ARCH, runtime_options(1, Some(0.4))).unwrap();
+        let mut run = |seed: Option<u64>| {
+            let mut args = ["rmi", "--prompt", "a", "--max-tokens", "8", "--temp", "1"]
+                .map(str::to_owned)
+                .to_vec();
+            if let Some(seed) = seed {
+                args.extend(["--seed".into(), seed.to_string()]);
+            }
+            let options = crate::app::parse_cli_options(&args).unwrap();
+            let request = cli_generation_request(vec![0], &options, runtime.as_ref()).unwrap();
+            assert_eq!(request.sampling.seed, seed);
+            assert_eq!(request.sampling.top_k, 0);
+            assert_eq!(request.sampling.top_p, None);
+            assert_eq!(request.sampling.temperature, 1.0);
+            let tokens = runtime
+                .generate(&request, &mut CollectSink::default())
+                .unwrap()
+                .token_ids;
+            assert_eq!(tokens.len(), 8);
+            assert!(tokens.iter().all(|&id| id < 5));
+            tokens
+        };
+        let first = run(Some(0));
+        assert_ne!(first, run(Some(42)));
+        run(None);
+        assert_eq!(first, run(Some(0)));
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn chat_runtime_checks_seed_even_without_template_cli_prevalidation() {
+        let runtime = crate::models::minicpm5_moe::tests::runtime_options(1, None);
+        let cli = CliOptions {
+            seed: Some(-1),
+            max_tokens: Some(1),
+            ..CliOptions::default()
+        };
+        let error = crate::app::text::run_chat_runtime_with_options(
+            runtime,
+            "a",
+            None,
+            &cli,
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error, "--seed must be nonnegative");
+    }
+
+    #[test]
+    fn seed_does_not_require_top_k_or_top_p_support() {
+        let ranked = RankedSampling {
+            seed: true,
+            ..RankedSampling::NONE
+        };
+        for seed in [None, Some(0), Some(42), Some(i64::MAX)] {
+            let options = CliOptions {
+                seed,
+                ..CliOptions::default()
+            };
+            let mut request = GenerationRequest::new(vec![1], 2);
+            apply_ranked_sampling(&mut request, &options, ranked, "test").unwrap();
+            assert_eq!(request.sampling.seed, seed.map(|s| s as u64));
+            assert_eq!(request.sampling.top_k, 1);
+            assert_eq!(request.sampling.top_p, None);
+        }
+        let options = CliOptions {
+            seed: Some(-1),
+            ..CliOptions::default()
+        };
+        let mut request = GenerationRequest::new(vec![1], 2);
+        assert_eq!(
+            apply_ranked_sampling(&mut request, &options, ranked, "test").unwrap_err(),
+            "--seed must be nonnegative"
+        );
+    }
+
+    /// The runtime's capability decides, and a knob it does not honor is an
+    /// error rather than a silent drop.
+    #[test]
+    fn ranked_sampling_follows_the_runtime_capability() {
+        let argv = [
+            "rmi",
+            "--model",
+            "model.gguf",
+            "--prompt",
+            "A",
+            "--top-k",
+            "25",
+            "--top-p",
+            "0.94",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let options = crate::app::parse_cli_options(&argv).unwrap();
+
+        // A runtime that honors both passes them through.
+        let mut request = GenerationRequest::new(vec![0], 1);
+        apply_ranked_sampling(
+            &mut request,
+            &options,
+            RankedSampling {
+                top_k: Some(0),
+                top_p: Some(0.25),
+                seed: true,
+            },
+            "arch",
+        )
+        .unwrap();
+        assert_eq!(request.sampling.top_k, 25);
+        // The CLI carries top_p as f32, so the value is the f32 one.
+        assert!(
+            (request.sampling.top_p.unwrap() - 0.94).abs() < 1e-6,
+            "{:?}",
+            request.sampling.top_p
+        );
+
+        // A runtime that honors neither rejects them.
+        let mut request = GenerationRequest::new(vec![0], 1);
+        let error = apply_ranked_sampling(&mut request, &options, RankedSampling::NONE, "arch")
+            .unwrap_err();
+        assert!(error.contains("--top-k"), "{error}");
+
+        let options = crate::app::parse_cli_options(&argv[..5]).unwrap();
+        for (default, expected) in [(Some(0), 0), (Some(19), 19), (None, 1)] {
+            let mut request = GenerationRequest::new(vec![0], 1);
+            apply_ranked_sampling(
+                &mut request,
+                &options,
+                RankedSampling {
+                    top_k: default,
+                    ..RankedSampling::NONE
+                },
+                "arch",
+            )
+            .unwrap();
+            assert_eq!(request.sampling.top_k, expected);
         }
     }
 

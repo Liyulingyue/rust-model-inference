@@ -116,13 +116,10 @@ pub fn default_template(arch: &str) -> Option<ChatTemplate> {
         // GGUF `tokenizer.chat_template` field for these archs. Falcon-H1
         // ships a Qwen-style im_start/im_end template too.
         "qwen2" | "qwen2vl" | "qwen3" | "qwen3moe" | "minimind2moe" | "qwen3vl" | "qwen3vlmoe"
-        | "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop" | "qwen3tts"
-        | "nemotron_h" | "nemotron_h_moe" | "falcon-h1" | "mellum" => ChatTemplate::ChatML,
-
-        // Dory 1.0 ships the same `<|im_start|>role\n … <|im_end|>\n` markers
-        // as the Qwen family (its GGUF `tokenizer.chat_template` is ChatML
-        // plus an optional `<think>` block), so it renders as ChatML too.
-        "dory" => ChatTemplate::ChatML,
+        | "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        | "qwen3tts" | "nemotron_h" | "nemotron_h_moe" | "falcon-h1" | "mellum" => {
+            ChatTemplate::ChatML
+        }
 
         // Llama family (incl. arch="exaone" which uses llama-style tokens).
         "llama" | "k2-horizon" | "granite" | "nanbeige" => ChatTemplate::Llama3,
