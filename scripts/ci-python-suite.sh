@@ -63,6 +63,7 @@ tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
+tools/converter/drama3/test_convert.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
 tools/converter/edgeinstant/test_convert.py
@@ -82,6 +83,7 @@ tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
 tools/converter/neohorse/test_convert_neohorse.py
+tools/converter/neutrino2/test_convert.py
 tools/converter/ocria/test_convert_ocria_layout.py
 tools/converter/ovisocr3/test_convert_ovisocr3.py
 tools/converter/physbrain/test_convert_physbrain.py
@@ -104,6 +106,7 @@ tools/converter/utils/test_model_metadata.py
 tools/converter/utils/test_quantize_gguf.py
 tools/converter/vibevoice/test_convert_vibevoice_asr.py
 tools/converter/vibevoice/test_convert_vibevoice_asr_original.py
+tools/converter/wall_brain/test_convert.py
 tools/converter/wan21/test_convert.py
 tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
@@ -122,6 +125,7 @@ done <<'PYTEST_DIRS'
 tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02
+tools/oracle/wall_brain
 PYTEST_DIRS
 
 # The oracle directories whose tests import their siblings by **bare** name
@@ -137,6 +141,7 @@ tools/oracle/bge
 tools/oracle/breeze
 tools/oracle/d3_turbo
 tools/oracle/dory
+tools/oracle/drama3
 tools/oracle/fastframes_l
 tools/oracle/flux3
 tools/oracle/holo4
@@ -149,6 +154,7 @@ tools/oracle/mage_vl
 tools/oracle/ming_image
 tools/oracle/minicpm5_moe
 tools/oracle/nemotron_reuse
+tools/oracle/neutrino2
 tools/oracle/physbrain
 tools/oracle/pjit
 tools/oracle/pr169

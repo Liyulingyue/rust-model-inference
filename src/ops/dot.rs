@@ -1101,7 +1101,7 @@ unsafe fn dot_f32_4_queries_neon(q: &[f32], k: &[f32], n: usize) -> [f32; 4] {
 /// accumulators, a scalar fallback, or ggml's f64 accumulator.  The Qwen3-ASR
 /// audio tower needs the device's attention to reproduce the host's dot
 /// **bit for bit**, and the attention's score and value reductions are the
-/// two places where the order shows up (TODO-146), so the tower uses this
+/// two places where the order shows up (COMPLETED_NOTES §1.15), so the tower uses this
 /// order instead.
 ///
 /// It is the x86 AVX2 tree, written out: eight lanes, each accumulating
@@ -2040,7 +2040,7 @@ mod tests {
     /// architecture computes the same bits.  On an x86 host with AVX2 and
     /// FMA it has to be bit for bit what `dot_f32` computes -- that is what
     /// makes the audio tower's host numbers unchanged by the switch to it
-    /// (TODO-146).
+    /// (COMPLETED_NOTES §1.15).
     #[test]
     fn the_reference_dot_is_the_avx2_dot_bit_for_bit() {
         if !crate::ops::has_avx2_fma() || crate::ops::scalar_mode() {

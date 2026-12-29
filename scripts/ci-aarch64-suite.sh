@@ -70,6 +70,8 @@ ops::activation::gelu::tests::gelu_ggml_f16_approx
 ops::attention_value
 models::embeddinggemma2::vision::tests::batched_qk_scores_match_dot_f32
 models::embeddinggemma2::vision::tests::head_major_attention_matches_pre_optimization_bits
+ops::math::exp_exact
+ops::math::tanh_exact
 ops::quant::neon_k
 ops::quant::neon_parity
 ops::quant::iq_tables

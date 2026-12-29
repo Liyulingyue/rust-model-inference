@@ -354,7 +354,8 @@ fn truncate_at_stop(tokenizer: &BPETokenizer, token_ids: &[u32], text: &str) -> 
 ///
 /// The device's decoder keeps what it can in one arena, and the arena grows
 /// with the *capacity* -- the prompt plus the output budget.  The F16 KV
-/// cache now lives outside that arena (one buffer per layer, TODO-145), so
+/// cache now lives outside that arena (one buffer per layer, COMPLETED_NOTES
+/// §3.27), so
 /// what is left in it grows with the capacity is the attention's scores;
 /// the F32 KV cache is still in the arena.  Either way a long budget can
 /// outgrow the card's `maxStorageBufferRange`, and the shared layer then

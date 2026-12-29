@@ -613,7 +613,7 @@ impl<'a> Weight<'a> {
                 | GGMLType::IQ3_S
                 | GGMLType::IQ4_NL
                 | GGMLType::IQ4_XS
-        )
+        ) && !self.kernel.keeps_f32_activation()
     }
 
     pub(crate) fn needs_q8_0_activation(&self) -> bool {
@@ -626,7 +626,7 @@ impl<'a> Weight<'a> {
                 | crate::core::tensor::GGMLType::Q8_0
                 | crate::core::tensor::GGMLType::Q1_0
                 | crate::core::tensor::GGMLType::NVFP4
-        )
+        ) && !self.kernel.keeps_f32_activation()
     }
 
     /// Whether the caller's scratch can hold the activation this kernel
@@ -684,7 +684,9 @@ impl<'a> Weight<'a> {
         use crate::core::tensor::GGMLType;
 
         match self.ggml_type {
-            ty if ty.trellis_bits().is_some() => Some(ActivationFormat::Direct),
+            ty if ty.trellis_bits().is_some() || self.kernel.keeps_f32_activation() => {
+                Some(ActivationFormat::Direct)
+            }
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 Some(ActivationFormat::Direct)
             }
@@ -692,7 +694,7 @@ impl<'a> Weight<'a> {
             // does, so they belong to this arm. Leaving them out made
             // `check_scratch_holds_the_activation` skip them (`None` means
             // "this type has no prepared path"), and the scratch contract
-            // is a hand-written one -- see COMPLETED_NOTES §3.16.
+            // is a hand-written one -- see COMPLETED_NOTES §3.17.
             GGMLType::Q4_0
             | GGMLType::Q4_1
             | GGMLType::Q5_0
@@ -753,7 +755,9 @@ impl<'a> Weight<'a> {
         // not the cause. The check names the cause.
         self.check_scratch_holds_the_activation(n_in, q8k_buf, q8_buf, scale_buf);
         let (input_q8, input_scales, q8_k) = match self.ggml_type {
-            ty if ty.trellis_bits().is_some() => (&[][..], &[][..], None),
+            ty if ty.trellis_bits().is_some() || self.kernel.keeps_f32_activation() => {
+                (&[][..], &[][..], None)
+            }
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 (&[][..], &[][..], None)
             }

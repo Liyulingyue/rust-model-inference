@@ -187,6 +187,8 @@ shader_names=(
     tessera_clip
     tessera_sample
     tessera_commit
+    wan_gelu_exact
+    wan_ffn_act
     voxlock_lstm_gate4_f16
     voxlock_lstm_gate4_b8_f16
     voxlock_batched_gemm

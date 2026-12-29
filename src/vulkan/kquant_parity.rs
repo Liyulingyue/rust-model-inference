@@ -33,7 +33,7 @@
 //! is rounded, the product with the integer sum is rounded, and only then is
 //! it added to the total. They used to fold the last two steps into a fused
 //! multiply-add, which made them the one path that was **not** the CPU's
-//! (TODO-114); the device test
+//! (COMPLETED_NOTES §1.14); the device test
 //! (`vulkan::ops::tests::paired_k_quant_experts_match_the_per_slot_kernel_bit_for_bit`)
 //! now says they are.
 //!
@@ -963,7 +963,7 @@ mod tests {
     ///
     /// The vector types count too: the paired K-quant kernel keeps its two
     /// lanes in a `vec2`, so its accumulators are vector-typed and a
-    /// `float`-only scan would not see them (TODO-114).
+    /// `float`-only scan would not see them (COMPLETED_NOTES §1.14).
     fn float_names(text: &str) -> Vec<&str> {
         let mut names = Vec::new();
         for keyword in ["float", "vec2", "vec3", "vec4"] {
@@ -1120,7 +1120,7 @@ mod tests {
     /// vector-typed. The order is the per-slot kernel's: the factor is
     /// rounded, the product with the integer sum is rounded, and only then
     /// is it added to the total -- three roundings, where a fused
-    /// multiply-add would fold the last two into one (TODO-114).
+    /// multiply-add would fold the last two into one (COMPLETED_NOTES §1.14).
     const PAIRS_STATEMENTS: &[&str] = &[
         "shared vec2 streams[64];",
         "vec2 total = vec2(0);",
@@ -1150,7 +1150,8 @@ mod tests {
     /// The changes to the paired kernel's order that the tie has to reject.
     ///
     /// The first two are the two roundings the fused multiply-add would have
-    /// folded -- the shape the kernel used before TODO-114. The third swaps
+    /// folded -- the shape the kernel used before the pairs fix (COMPLETED_NOTES
+    /// §1.14). The third swaps
     /// the order of the two terms the per-slot kernel adds in.
     const PAIRS_MUTATIONS: &[Mutation] = &[
         Mutation::Rewrite(

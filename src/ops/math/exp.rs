@@ -96,7 +96,7 @@ pub fn exp_inplace(values: &mut [f32]) {
 // the Rust and the GLSL sides parse them to the same doubles: the shader
 // (`shaders/glsl/exp_exact.glsl`) transcribes this function, and the audio
 // tower's Q8_0 activation quantization turns a one-ULP difference into a
-// flipped int8 byte (TODO-146).
+// flipped int8 byte (COMPLETED_NOTES §1.15).
 const EXP_EXACT_LOG2_E: f64 = 1.442_695_040_888_963_4;
 const EXP_EXACT_LN2_HI: f64 = 0.693_147_180_369_123_84;
 const EXP_EXACT_LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
@@ -124,7 +124,7 @@ const EXP_EXACT_COEFFS: [f64; 16] = [
 /// libc's `expf` is **platform dependent**: the glibc and the UCRT
 /// implementations differ by about one ULP on a few percent of the inputs,
 /// so a transcription of it would need one shader per platform -- the same
-/// trouble the audio tower's `erf` had (TODO-146).  This function computes
+/// trouble the audio tower's `erf` had (COMPLETED_NOTES §1.15).  This function computes
 /// the exponential in f64 instead -- a range reduction against a split
 /// `ln 2`, a Taylor polynomial, and one rounding to f32 -- so it is the
 /// correctly rounded value on every platform, and

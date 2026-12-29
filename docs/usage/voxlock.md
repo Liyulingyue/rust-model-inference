@@ -83,6 +83,6 @@ curl --fail -H 'Content-Type: audio/wav' \
 
 相对原版：Rust CPU4 对 PyTorch CPU4 为 `1.09×` / `1.02×`；Rust CPU8 对 PyTorch CPU8 为 `1.58×` / `1.40×`；Rust Vulkan 对 PyTorch MPS 为 `1.39×` / `1.35×`。冷请求（切换输入）中位数为 CPU4 `0.571 / 1.639 s`、CPU8 `0.468 / 1.336 s`、Vulkan `0.179 / 0.467 s`。完整原始数据见 `tools/oracle/voxlock/performance.json`。
 
-上表是 aarch64（M4）数据。x86_64（Intel Xeon Silver 4410Y，48 逻辑 CPU）实测，模型预载后的 HTTP 热请求：CPU 3 秒音频约 `17.6–18.5 s`，Vulkan 约 `0.16–0.25 s`；10 秒音频 CPU 约 `60.9–61.6 s`，Vulkan 约 `0.51–0.60 s`。即 CPU 路径在 x86 上比 M4 慢约 6×（标量 GEMM，且 8 线程以上扩展性下降），而 Vulkan 路径与主机无关（3 秒音频 M4 `0.153 s`、本机 L20 `0.16 s`）。x86 复现记录见 [验证记录](../../tools/oracle/voxlock/validation.md)。
+上表是 aarch64（M4）数据。x86_64（AVX-512 主机，48 逻辑 CPU）实测，模型预载后的 HTTP 热请求：CPU 3 秒音频约 `17.6–18.5 s`，Vulkan 约 `0.16–0.25 s`；10 秒音频 CPU 约 `60.9–61.6 s`，Vulkan 约 `0.51–0.60 s`。即 CPU 路径在 x86 上比 M4 慢约 6×（标量 GEMM，且 8 线程以上扩展性下降），而 Vulkan 路径与主机无关（3 秒音频 M4 `0.153 s`、本机 L20 `0.16 s`）。x86 复现记录见 [验证记录](../../tools/oracle/voxlock/validation.md)。
 
 数值门槛、固定 fixture 和复现命令见 [Oracle 说明](../../tools/oracle/voxlock/README.md) 与 [验证记录](../../tools/oracle/voxlock/validation.md)。

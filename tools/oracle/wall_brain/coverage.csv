@@ -1,0 +1,253 @@
+case,gguf,mmproj,kv,prefill,requested,decoder,impl,cli,route,http,sse,vision_submits,decoder_submits,vulkan_rows,reused,steps,max_abs,max_rl2,min_cosine,vs_cpu_rl2,vs_cpu_score_abs,ref_vs_bf16_rl2,vs_bf16_rl2,same_top1,source_top1,first_difference,status
+text,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+text,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+text,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+text,f16,f16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00443172,0.000362589,0.99999993,-,-,0.00819314,0.00821689,yes,yes,-,pass
+text,f16,f16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..48,165,1/3,4,0.00539589,0.000504603,0.99999992,0.000431514,-,0.00819314,0.00816967,yes,yes,-,pass
+text,f16,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.00539589,0.000504603,0.99999992,0.000431514,-,0.00819314,0.00816967,yes,yes,-,pass
+text,bf16,bf16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000277519,1.6134e-05,1.00000000,-,-,0.0081937,0.00819085,yes,yes,-,pass
+text,bf16,bf16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..48,165,1/3,4,0.000289917,1.61321e-05,1.00000000,1.21355e-06,-,0.0081937,0.00819093,yes,yes,-,pass
+text,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000289917,1.61321e-05,1.00000000,1.21355e-06,-,0.0081937,0.00819093,yes,yes,-,pass
+text,q8_0,q8_0,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000264168,1.46534e-05,1.00000000,-,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..49,165,1/3,4,0.000265598,1.44121e-05,1.00000000,1.45621e-06,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000265598,1.44121e-05,1.00000000,1.45621e-06,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q4_0,f16,f32,256,cpu,cpu,yes,16,/v1/chat/completions,match,match,0,0,0,0/3,2,0.187464,0.0184003,0.99983136,-,-,0.206257,0.20854,yes,no,conversion@1 248046/220 margin=2.25 | quality@1 248046/220 margin=2.25,pass
+text,q4_0,f16,f32,256,auto,cpu+vulkan,yes,16,/v1/chat/completions,match,match,0,34..47,163,1/3,2,0.166185,0.0187347,0.99982475,0.0177606,-,0.206257,0.209066,yes,no,conversion@1 248046/220 margin=2.25 | quality@1 248046/220 margin=2.25,pass
+text,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,16,/v1/chat/completions,match,match,0,34,163,3/3,2,0.166185,0.0187347,0.99982475,0.0177606,-,0.206257,0.209066,yes,no,conversion@1 248046/220 margin=2.25 | quality@1 248046/220 margin=2.25,pass
+text,q4_1,f16,f32,256,cpu,cpu,yes,16,/v1/chat/completions,match,match,0,0,0,0/3,2,0.151862,0.0155645,0.99987931,-,-,0.215977,0.215716,yes,no,conversion@1 248046/220 margin=2.25 | quality@1 248046/220 margin=2.25,pass
+text,q4_1,f16,f32,256,auto,cpu+vulkan,yes,16,/v1/chat/completions,match,match,0,34..47,163,1/3,2,0.184597,0.0202133,0.99979704,0.0216498,-,0.215977,0.210383,yes,no,conversion@1 248046/220 margin=2.25 | quality@1 248046/220 margin=2.25,pass
+text,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,16,/v1/chat/completions,match,match,0,34,163,3/3,2,0.184597,0.0202133,0.99979704,0.0216498,-,0.215977,0.210383,yes,no,conversion@1 248046/220 margin=2.25 | quality@1 248046/220 margin=2.25,pass
+text,q4_k,f16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00031662,1.26233e-05,1.00000000,-,-,0.143134,0.143134,yes,yes,-,pass
+text,q4_k,f16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..49,165,1/3,4,0.000309944,1.25054e-05,1.00000000,1.2591e-06,-,0.143134,0.143134,yes,yes,-,pass
+text,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000309944,1.25054e-05,1.00000000,1.2591e-06,-,0.143134,0.143134,yes,yes,-,pass
+text,q5_k,f16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000317574,2.0085e-05,1.00000000,-,-,0.0867318,0.0867262,yes,yes,-,pass
+text,q5_k,f16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..49,165,1/3,4,0.000330925,2.00361e-05,1.00000000,1.30478e-06,-,0.0867318,0.0867262,yes,yes,-,pass
+text,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000330925,2.00361e-05,1.00000000,1.30478e-06,-,0.0867318,0.0867262,yes,yes,-,pass
+text,q6_k,f16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000299931,1.80448e-05,1.00000000,-,-,0.0475051,0.0475146,yes,yes,-,pass
+text,q6_k,f16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..49,165,1/3,4,0.000313282,1.88427e-05,1.00000000,1.81717e-06,-,0.0475051,0.0475153,yes,yes,-,pass
+text,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000313282,1.88427e-05,1.00000000,1.81717e-06,-,0.0475051,0.0475153,yes,yes,-,pass
+text,q4_k_m,f16,f32,256,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000284672,1.23947e-05,1.00000000,-,-,0.118231,0.118231,yes,yes,-,pass
+text,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36..49,165,1/3,4,0.000278473,1.24904e-05,1.00000000,1.39252e-06,-,0.118231,0.118232,yes,yes,-,pass
+text,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,36,165,3/3,4,0.000278473,1.24904e-05,1.00000000,1.39252e-06,-,0.118231,0.118232,yes,yes,-,pass
+image,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+image,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+image,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+image,f16,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.00411415,0.000419292,0.99999991,-,-,0.00785289,0.00767013,yes,yes,-,pass
+image,f16,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..30,161,2/3,2,0.00439477,0.000508093,0.99999987,0.000302698,-,0.00785289,0.00760363,yes,yes,-,pass
+image,f16,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.00439477,0.000508093,0.99999987,0.000302698,-,0.00785289,0.00760363,yes,yes,-,pass
+image,bf16,bf16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000156403,1.52954e-05,1.00000000,-,-,0.00785276,0.00784517,yes,yes,-,pass
+image,bf16,bf16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..30,161,2/3,2,0.000156403,1.55714e-05,1.00000000,9.16483e-07,-,0.00785276,0.0078449,yes,yes,-,pass
+image,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.000156403,1.55714e-05,1.00000000,9.16483e-07,-,0.00785276,0.0078449,yes,yes,-,pass
+image,q8_0,q8_0,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.0425664,0.0031226,0.99999521,-,-,0.0102175,0.0110801,yes,yes,-,pass
+image,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,1304,18..31,161,2/3,2,0.0425666,0.00312268,0.99999521,9.47924e-07,-,0.0102175,0.0110802,yes,yes,-,pass
+image,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,1304,18,161,3/3,2,0.0425666,0.00312268,0.99999521,9.47924e-07,-,0.0102175,0.0110802,yes,yes,-,pass
+image,q4_0,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.143951,0.0125423,0.99992140,-,-,0.12912,0.129561,yes,yes,-,pass
+image,q4_0,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,34..47,161,2/3,2,0.158114,0.0145425,0.99990738,0.0131426,-,0.12912,0.128489,yes,yes,-,pass
+image,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,34,161,3/3,2,0.158114,0.0145425,0.99990738,0.0131426,-,0.12912,0.128489,yes,yes,-,pass
+image,q4_1,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.162827,0.0136768,0.99990755,-,-,0.113981,0.113984,yes,yes,-,pass
+image,q4_1,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,34..47,161,2/3,2,0.156108,0.0135396,0.99990934,0.0131761,-,0.113981,0.113171,yes,yes,-,pass
+image,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,34,161,3/3,2,0.156108,0.0135396,0.99990934,0.0131761,-,0.113981,0.113171,yes,yes,-,pass
+image,q4_k,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000976562,7.47545e-05,1.00000000,-,-,0.110527,0.110533,yes,yes,-,pass
+image,q4_k,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..31,161,2/3,2,0.000975609,7.47121e-05,1.00000000,1.05771e-06,-,0.110527,0.110533,yes,yes,-,pass
+image,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.000975609,7.47121e-05,1.00000000,1.05771e-06,-,0.110527,0.110533,yes,yes,-,pass
+image,q5_k,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000969887,6.78284e-05,1.00000000,-,-,0.0611825,0.0611897,yes,yes,-,pass
+image,q5_k,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..31,161,2/3,2,0.000966072,6.77882e-05,1.00000000,1.02993e-06,-,0.0611825,0.0611898,yes,yes,-,pass
+image,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.000966072,6.77882e-05,1.00000000,1.02993e-06,-,0.0611825,0.0611898,yes,yes,-,pass
+image,q6_k,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000994682,6.7468e-05,1.00000000,-,-,0.0271482,0.0271401,yes,yes,-,pass
+image,q6_k,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..31,161,2/3,2,0.000993729,6.73253e-05,1.00000000,1.18987e-06,-,0.0271482,0.0271401,yes,yes,-,pass
+image,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.000993729,6.73253e-05,1.00000000,1.18987e-06,-,0.0271482,0.0271401,yes,yes,-,pass
+image,q4_k_m,f16,f32,256,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000930786,7.0048e-05,1.00000000,-,-,0.0795949,0.0795969,yes,yes,-,pass
+image,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18..31,161,2/3,2,0.00092411,6.9969e-05,1.00000000,1.09028e-06,-,0.0795949,0.0795967,yes,yes,-,pass
+image,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,18,161,3/3,2,0.00092411,6.9969e-05,1.00000000,1.09028e-06,-,0.0795949,0.0795967,yes,yes,-,pass
+two images,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+two images,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+two images,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+two images,f16,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00539112,0.000500264,0.99999988,-,-,0.0106292,0.0104872,yes,yes,-,pass
+two images,f16,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..48,176,2/3,4,0.00569344,0.000702867,0.99999976,0.000509785,-,0.0106292,0.0107046,yes,yes,-,pass
+two images,f16,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.00569344,0.000702867,0.99999976,0.000509785,-,0.0106292,0.0107046,yes,yes,-,pass
+two images,bf16,bf16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000223637,1.46611e-05,1.00000000,-,-,0.0106298,0.0106323,yes,yes,-,pass
+two images,bf16,bf16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..48,176,2/3,4,0.000226498,1.47256e-05,1.00000000,8.96783e-07,-,0.0106298,0.0106324,yes,yes,-,pass
+two images,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.000226498,1.47256e-05,1.00000000,8.96783e-07,-,0.0106298,0.0106324,yes,yes,-,pass
+two images,q8_0,q8_0,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.0851965,0.00501402,0.99998743,-,-,0.0136106,0.0138831,yes,yes,-,pass
+two images,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,3260,36..49,176,2/3,4,0.0851965,0.00501402,0.99998743,9.69955e-07,-,0.0136106,0.0138828,yes,yes,-,pass
+two images,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,3260,36,176,3/3,4,0.0851965,0.00501402,0.99998743,9.69955e-07,-,0.0136106,0.0138828,yes,yes,-,pass
+two images,q4_0,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.196495,0.0186209,0.99983942,-,-,0.19865,0.196943,yes,yes,-,pass
+two images,q4_0,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,68..81,176,2/3,4,0.219054,0.0175047,0.99984848,0.0183396,-,0.19865,0.203609,yes,yes,-,pass
+two images,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,68,176,3/3,4,0.219054,0.0175047,0.99984848,0.0183396,-,0.19865,0.203609,yes,yes,-,pass
+two images,q4_1,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.189096,0.0186377,0.99983887,-,-,0.137583,0.137701,yes,yes,-,pass
+two images,q4_1,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,68..81,176,2/3,4,0.238646,0.016048,0.99987537,0.0179449,-,0.137583,0.133805,yes,yes,-,pass
+two images,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,68,176,3/3,4,0.238646,0.016048,0.99987537,0.0179449,-,0.137583,0.133805,yes,yes,-,pass
+two images,q4_k,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00366211,0.000163735,0.99999999,-,-,0.124336,0.124327,yes,yes,-,pass
+two images,q4_k,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..49,176,2/3,4,0.00365829,0.000163721,0.99999999,1.42083e-06,-,0.124336,0.124327,yes,yes,-,pass
+two images,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.00365829,0.000163721,0.99999999,1.42083e-06,-,0.124336,0.124327,yes,yes,-,pass
+two images,q5_k,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00290871,0.000145233,0.99999999,-,-,0.0719753,0.0719487,yes,yes,-,pass
+two images,q5_k,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..49,176,2/3,4,0.00289917,0.000145153,0.99999999,1.14041e-06,-,0.0719753,0.0719485,yes,yes,-,pass
+two images,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.00289917,0.000145153,0.99999999,1.14041e-06,-,0.0719753,0.0719485,yes,yes,-,pass
+two images,q6_k,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00352001,0.000142107,0.99999999,-,-,0.038137,0.0381513,yes,yes,-,pass
+two images,q6_k,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..49,176,2/3,4,0.00352478,0.000142157,0.99999999,1.74008e-06,-,0.038137,0.0381522,yes,yes,-,pass
+two images,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.00352478,0.000142157,0.99999999,1.74008e-06,-,0.038137,0.0381522,yes,yes,-,pass
+two images,q4_k_m,f16,f32,256,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00335312,0.000142801,0.99999999,-,-,0.0845378,0.0845192,yes,yes,-,pass
+two images,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36..49,176,2/3,4,0.00334167,0.000142874,0.99999999,1.09755e-06,-,0.0845378,0.0845192,yes,yes,-,pass
+two images,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,36,176,3/3,4,0.00334167,0.000142874,0.99999999,1.09755e-06,-,0.0845378,0.0845192,yes,yes,-,pass
+video,f32,f32,f32,256,cpu,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+video,f32,f32,f32,256,auto,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+video,f32,f32,f32,256,vulkan,-,yes,-,/v1/chat/completions + /v1/video/chat,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+video,f16,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00490189,0.000412393,0.99999994,-,-,0.00943022,0.00946979,yes,yes,-,pass
+video,f16,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..30,190,4/5,2,0.00575757,0.000474939,0.99999989,0.000428489,-,0.00943022,0.00940884,yes,yes,-,pass
+video,f16,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.00575757,0.000474939,0.99999989,0.000428489,-,0.00943022,0.00940884,yes,yes,-,pass
+video,bf16,bf16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.000610352,3.20092e-05,1.00000000,-,-,0.00943137,0.0094292,yes,yes,-,pass
+video,bf16,bf16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..30,190,4/5,2,0.000621796,3.22139e-05,1.00000000,1.06171e-06,-,0.00943137,0.00942921,yes,yes,-,pass
+video,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.000621796,3.22139e-05,1.00000000,1.06171e-06,-,0.00943137,0.00942921,yes,yes,-,pass
+video,q8_0,q8_0,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.106741,0.00734053,0.99997490,-,-,0.0143907,0.0137548,yes,yes,-,pass
+video,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,5216,18..31,190,4/5,2,0.106739,0.00734046,0.99997490,1.44968e-06,-,0.0143907,0.0137549,yes,yes,-,pass
+video,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,5216,18,190,5/5,2,0.106739,0.00734046,0.99997490,1.44968e-06,-,0.0143907,0.0137549,yes,yes,-,pass
+video,q4_0,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.184944,0.0150788,0.99989158,-,-,0.164685,0.164667,yes,yes,-,pass
+video,q4_0,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,34..47,190,4/5,2,0.188266,0.020758,0.99980356,0.0176296,-,0.164685,0.162227,yes,yes,-,pass
+video,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,34,190,5/5,2,0.188266,0.020758,0.99980356,0.0176296,-,0.164685,0.162227,yes,yes,-,pass
+video,q4_1,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.19055,0.013926,0.99990644,-,-,0.12161,0.12199,yes,yes,-,pass
+video,q4_1,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,34..47,190,4/5,2,0.218101,0.0174767,0.99988598,0.0155835,-,0.12161,0.12399,yes,yes,-,pass
+video,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,34,190,5/5,2,0.218101,0.0174767,0.99988598,0.0155835,-,0.12161,0.12399,yes,yes,-,pass
+video,q4_k,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00249672,0.000156219,0.99999999,-,-,0.113138,0.113171,yes,yes,-,pass
+video,q4_k,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..31,190,4/5,2,0.00249553,0.000156194,0.99999999,1.95709e-06,-,0.113138,0.113171,yes,yes,-,pass
+video,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.00249553,0.000156194,0.99999999,1.95709e-06,-,0.113138,0.113171,yes,yes,-,pass
+video,q5_k,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00337791,0.000177827,0.99999998,-,-,0.0776447,0.0776401,yes,yes,-,pass
+video,q5_k,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..31,190,4/5,2,0.00337124,0.00017777,0.99999998,1.65102e-06,-,0.0776447,0.0776391,yes,yes,-,pass
+video,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.00337124,0.00017777,0.99999998,1.65102e-06,-,0.0776447,0.0776391,yes,yes,-,pass
+video,q6_k,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00316978,0.000161413,0.99999999,-,-,0.0430479,0.0430367,yes,yes,-,pass
+video,q6_k,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..31,190,4/5,2,0.00317347,0.000161471,0.99999999,1.26062e-06,-,0.0430479,0.0430368,yes,yes,-,pass
+video,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.00317347,0.000161471,0.99999999,1.26062e-06,-,0.0430479,0.0430368,yes,yes,-,pass
+video,q4_k_m,f16,f32,256,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00224733,0.000148779,0.99999999,-,-,0.0887973,0.088817,yes,yes,-,pass
+video,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18..31,190,4/5,2,0.00224924,0.000148792,0.99999999,9.31458e-07,-,0.0887973,0.088817,yes,yes,-,pass
+video,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,18,190,5/5,2,0.00224924,0.000148792,0.99999999,9.31458e-07,-,0.0887973,0.088817,yes,yes,-,pass
+JEV text,f32,f32,f32,256,cpu,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV text,f32,f32,f32,256,auto,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV text,f32,f32,f32,256,vulkan,-,yes,-,/v1/jev/score+grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV text,f16,f16,f32,256,cpu,cpu,yes,A 0.999904/A 0.999751,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,f16,f16,f32,256,auto,cpu+vulkan,yes,A 0.999904/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9..21,69..75,2/4,-,-,-,-,-,5.96046e-07,-,-,-,-,-,pass
+JEV text,f16,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999904/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,5.96046e-07,-,-,-,-,-,pass
+JEV text,bf16,bf16,f32,256,cpu,cpu,yes,A 0.999905/A 0.999751,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,bf16,bf16,f32,256,auto,cpu+vulkan,yes,A 0.999905/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9..21,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,A 0.999905/A 0.999751,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q8_0,q8_0,f32,256,cpu,cpu,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,9..22,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q4_0,f16,f32,256,cpu,cpu,yes,A 0.999928/A 0.999833,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q4_0,f16,f32,256,auto,cpu+vulkan,yes,A 0.999927/A 0.999816,/v1/jev/score+grouped,match,n/a,0,17..30,69..75,2/4,-,-,-,-,-,1.7345e-05,-,-,-,-,-,pass
+JEV text,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999927/A 0.999816,/v1/jev/score+grouped,match,n/a,0,17,69..75,4/4,-,-,-,-,-,1.7345e-05,-,-,-,-,-,pass
+JEV text,q4_1,f16,f32,256,cpu,cpu,yes,A 0.999907/A 0.999754,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q4_1,f16,f32,256,auto,cpu+vulkan,yes,A 0.999909/A 0.999742,/v1/jev/score+grouped,match,n/a,0,17..30,69..75,2/4,-,-,-,-,-,1.16825e-05,-,-,-,-,-,pass
+JEV text,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999909/A 0.999742,/v1/jev/score+grouped,match,n/a,0,17,69..75,4/4,-,-,-,-,-,1.16825e-05,-,-,-,-,-,pass
+JEV text,q4_k,f16,f32,256,cpu,cpu,yes,A 0.999909/A 0.999673,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q4_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999909/A 0.999673,/v1/jev/score+grouped,match,n/a,0,9..22,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999909/A 0.999673,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q5_k,f16,f32,256,cpu,cpu,yes,A 0.999897/A 0.999773,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q5_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999897/A 0.999773,/v1/jev/score+grouped,match,n/a,0,9..22,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999897/A 0.999773,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q6_k,f16,f32,256,cpu,cpu,yes,A 0.999908/A 0.999753,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q6_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999908/A 0.999753,/v1/jev/score+grouped,match,n/a,0,9..22,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999908/A 0.999753,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q4_k_m,f16,f32,256,cpu,cpu,yes,A 0.999914/A 0.999667,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,A 0.999914/A 0.999667,/v1/jev/score+grouped,match,n/a,0,9..22,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999914/A 0.999667,/v1/jev/score+grouped,match,n/a,0,9,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,f32,f32,f32,256,cpu,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV image,f32,f32,f32,256,auto,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV image,f32,f32,f32,256,vulkan,-,yes,-,/v1/jev/image+image_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV image,f16,f16,f32,256,cpu,cpu,yes,A 0.999527/A 0.998842,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,f16,f16,f32,256,auto,cpu+vulkan,yes,A 0.999526/A 0.998841,/v1/jev/image+image_grouped,match,n/a,0,9..21,75..81,2/4,-,-,-,-,-,8.4e-07,-,-,-,-,-,pass
+JEV image,f16,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999526/A 0.998841,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,8.4e-07,-,-,-,-,-,pass
+JEV image,bf16,bf16,f32,256,cpu,cpu,yes,A 0.999526/A 0.998843,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,bf16,bf16,f32,256,auto,cpu+vulkan,yes,A 0.999526/A 0.998843,/v1/jev/image+image_grouped,match,n/a,0,9..21,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,A 0.999526/A 0.998843,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q8_0,q8_0,f32,256,cpu,cpu,yes,A 0.999533/A 0.998836,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,A 0.999533/A 0.998836,/v1/jev/image+image_grouped,match,n/a,1304,9..22,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,A 0.999533/A 0.998836,/v1/jev/image+image_grouped,match,n/a,1304,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q4_0,f16,f32,256,cpu,cpu,yes,A 0.999625/A 0.999094,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q4_0,f16,f32,256,auto,cpu+vulkan,yes,A 0.999633/A 0.999039,/v1/jev/image+image_grouped,match,n/a,0,17..30,75..81,2/4,-,-,-,-,-,5.42402e-05,-,-,-,-,-,pass
+JEV image,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999633/A 0.999039,/v1/jev/image+image_grouped,match,n/a,0,17,75..81,4/4,-,-,-,-,-,5.42402e-05,-,-,-,-,-,pass
+JEV image,q4_1,f16,f32,256,cpu,cpu,yes,A 0.999792/A 0.999211,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q4_1,f16,f32,256,auto,cpu+vulkan,yes,A 0.999791/A 0.999238,/v1/jev/image+image_grouped,match,n/a,0,17..30,75..81,2/4,-,-,-,-,-,2.72989e-05,-,-,-,-,-,pass
+JEV image,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999791/A 0.999238,/v1/jev/image+image_grouped,match,n/a,0,17,75..81,4/4,-,-,-,-,-,2.72989e-05,-,-,-,-,-,pass
+JEV image,q4_k,f16,f32,256,cpu,cpu,yes,A 0.999646/A 0.999007,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q4_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999646/A 0.999007,/v1/jev/image+image_grouped,match,n/a,0,9..22,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999646/A 0.999007,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q5_k,f16,f32,256,cpu,cpu,yes,A 0.999573/A 0.999117,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q5_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999573/A 0.999117,/v1/jev/image+image_grouped,match,n/a,0,9..22,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999573/A 0.999117,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q6_k,f16,f32,256,cpu,cpu,yes,A 0.999484/A 0.998794,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q6_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999484/A 0.998794,/v1/jev/image+image_grouped,match,n/a,0,9..22,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999484/A 0.998794,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q4_k_m,f16,f32,256,cpu,cpu,yes,A 0.999665/A 0.998787,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,A 0.999665/A 0.998787,/v1/jev/image+image_grouped,match,n/a,0,9..22,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999665/A 0.998787,/v1/jev/image+image_grouped,match,n/a,0,9,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,f32,f32,f32,256,cpu,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV video,f32,f32,f32,256,auto,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV video,f32,f32,f32,256,vulkan,-,yes,-,/v1/jev/video+video_grouped,-,n/a,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,not run
+JEV video,f16,f16,f32,256,cpu,cpu,yes,A 0.999772/A 0.998466,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,f16,f16,f32,256,auto,cpu+vulkan,yes,A 0.999773/A 0.998465,/v1/jev/video+video_grouped,match,n/a,0,9..21,101..107,2/4,-,-,-,-,-,4.76837e-07,-,-,-,-,-,pass
+JEV video,f16,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999773/A 0.998465,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,4.76837e-07,-,-,-,-,-,pass
+JEV video,bf16,bf16,f32,256,cpu,cpu,yes,A 0.999772/A 0.998467,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,bf16,bf16,f32,256,auto,cpu+vulkan,yes,A 0.999772/A 0.998467,/v1/jev/video+video_grouped,match,n/a,0,9..21,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,bf16,bf16,f32,256,vulkan,cpu+vulkan,yes,A 0.999772/A 0.998467,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q8_0,q8_0,f32,256,cpu,cpu,yes,A 0.999772/A 0.998441,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q8_0,q8_0,f32,256,auto,cpu+vulkan,yes,A 0.999772/A 0.998441,/v1/jev/video+video_grouped,match,n/a,5216,9..22,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q8_0,q8_0,f32,256,vulkan,cpu+vulkan,yes,A 0.999772/A 0.998441,/v1/jev/video+video_grouped,match,n/a,5216,9,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q4_0,f16,f32,256,cpu,cpu,yes,A 0.999833/A 0.998781,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q4_0,f16,f32,256,auto,cpu+vulkan,yes,A 0.999842/A 0.998806,/v1/jev/video+video_grouped,match,n/a,0,17..30,101..107,2/4,-,-,-,-,-,2.47359e-05,-,-,-,-,-,pass
+JEV video,q4_0,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999842/A 0.998806,/v1/jev/video+video_grouped,match,n/a,0,17,101..107,4/4,-,-,-,-,-,2.47359e-05,-,-,-,-,-,pass
+JEV video,q4_1,f16,f32,256,cpu,cpu,yes,A 0.999773/A 0.998901,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q4_1,f16,f32,256,auto,cpu+vulkan,yes,A 0.999780/A 0.998923,/v1/jev/video+video_grouped,match,n/a,0,17..30,101..107,2/4,-,-,-,-,-,2.2471e-05,-,-,-,-,-,pass
+JEV video,q4_1,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999780/A 0.998923,/v1/jev/video+video_grouped,match,n/a,0,17,101..107,4/4,-,-,-,-,-,2.2471e-05,-,-,-,-,-,pass
+JEV video,q4_k,f16,f32,256,cpu,cpu,yes,A 0.999456/A 0.997645,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q4_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999456/A 0.997645,/v1/jev/video+video_grouped,match,n/a,0,9..22,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q4_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999456/A 0.997645,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q5_k,f16,f32,256,cpu,cpu,yes,A 0.999842/A 0.999021,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q5_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999842/A 0.999021,/v1/jev/video+video_grouped,match,n/a,0,9..22,101..107,2/4,-,-,-,-,-,1.19209e-07,-,-,-,-,-,pass
+JEV video,q5_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999842/A 0.999021,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,1.19209e-07,-,-,-,-,-,pass
+JEV video,q6_k,f16,f32,256,cpu,cpu,yes,A 0.999782/A 0.998514,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q6_k,f16,f32,256,auto,cpu+vulkan,yes,A 0.999782/A 0.998514,/v1/jev/video+video_grouped,match,n/a,0,9..22,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q6_k,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999782/A 0.998514,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q4_k_m,f16,f32,256,cpu,cpu,yes,A 0.999545/A 0.997463,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q4_k_m,f16,f32,256,auto,cpu+vulkan,yes,A 0.999545/A 0.997463,/v1/jev/video+video_grouped,match,n/a,0,9..22,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q4_k_m,f16,f32,256,vulkan,cpu+vulkan,yes,A 0.999545/A 0.997463,/v1/jev/video+video_grouped,match,n/a,0,9,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+text,q8_0,f16,f32,64,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000264168,1.46534e-05,1.00000000,-,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q8_0,f16,f32,64,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,54..67,165,1/3,4,0.000265598,1.44121e-05,1.00000000,1.45621e-06,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,54,165,3/3,4,0.000265598,1.44121e-05,1.00000000,1.45621e-06,-,0.0146886,0.0146916,yes,yes,-,pass
+image,q8_0,f16,f32,64,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.00094986,6.91682e-05,1.00000000,-,-,0.0102672,0.0102622,yes,yes,-,pass
+image,q8_0,f16,f32,64,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,36..49,161,2/3,2,0.000943184,6.92443e-05,1.00000000,1.15854e-06,-,0.0102672,0.0102623,yes,yes,-,pass
+image,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,36,161,3/3,2,0.000943184,6.92443e-05,1.00000000,1.15854e-06,-,0.0102672,0.0102623,yes,yes,-,pass
+two images,q8_0,f16,f32,64,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.00347519,0.000139905,0.99999999,-,-,0.0136318,0.0136282,yes,yes,-,pass
+two images,q8_0,f16,f32,64,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,54..67,176,2/3,4,0.00348091,0.000140031,0.99999999,1.13371e-06,-,0.0136318,0.0136282,yes,yes,-,pass
+two images,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,54,176,3/3,4,0.00348091,0.000140031,0.99999999,1.13371e-06,-,0.0136318,0.0136282,yes,yes,-,pass
+video,q8_0,f16,f32,64,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.00265527,0.000156365,0.99999999,-,-,0.0141237,0.0141123,yes,yes,-,pass
+video,q8_0,f16,f32,64,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,36..49,190,4/5,2,0.00265503,0.000156405,0.99999999,1.08738e-06,-,0.0141237,0.0141123,yes,yes,-,pass
+video,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,36,190,5/5,2,0.00265503,0.000156405,0.99999999,1.08738e-06,-,0.0141237,0.0141123,yes,yes,-,pass
+JEV text,q8_0,f16,f32,64,cpu,cpu,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q8_0,f16,f32,64,auto,cpu+vulkan,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,18..31,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,18,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q8_0,f16,f32,64,cpu,cpu,yes,A 0.999535/A 0.998831,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q8_0,f16,f32,64,auto,cpu+vulkan,yes,A 0.999535/A 0.998831,/v1/jev/image+image_grouped,match,n/a,0,18..31,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,A 0.999535/A 0.998831,/v1/jev/image+image_grouped,match,n/a,0,18,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q8_0,f16,f32,64,cpu,cpu,yes,A 0.999772/A 0.998443,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q8_0,f16,f32,64,auto,cpu+vulkan,yes,A 0.999772/A 0.998443,/v1/jev/video+video_grouped,match,n/a,0,18..31,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q8_0,f16,f32,64,vulkan,cpu+vulkan,yes,A 0.999772/A 0.998443,/v1/jev/video+video_grouped,match,n/a,0,18,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+text,q8_0,f32,f32,64,cpu,cpu,yes,16 220 17 220,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000264168,1.46534e-05,1.00000000,-,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q8_0,f32,f32,64,auto,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,54..67,165,1/3,4,0.000265598,1.44121e-05,1.00000000,1.45621e-06,-,0.0146886,0.0146916,yes,yes,-,pass
+text,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,16 220 17 220,/v1/chat/completions,match,match,0,54,165,3/3,4,0.000265598,1.44121e-05,1.00000000,1.45621e-06,-,0.0146886,0.0146916,yes,yes,-,pass
+image,q8_0,f32,f32,64,cpu,cpu,yes,1114,/v1/chat/completions,match,match,0,0,0,0/3,2,0.000147343,1.73814e-05,1.00000000,-,-,0.0102673,0.0102666,yes,yes,-,pass
+image,q8_0,f32,f32,64,auto,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,36..49,161,2/3,2,0.000144958,1.61429e-05,1.00000000,1.86481e-06,-,0.0102673,0.0102668,yes,yes,-,pass
+image,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,1114,/v1/chat/completions,match,match,0,36,161,3/3,2,0.000144958,1.61429e-05,1.00000000,1.86481e-06,-,0.0102673,0.0102668,yes,yes,-,pass
+two images,q8_0,f32,f32,64,cpu,cpu,yes,1114 11 6105,/v1/chat/completions,match,match,0,0,0,0/3,4,0.000228882,1.40702e-05,1.00000000,-,-,0.0136316,0.0136352,yes,yes,-,pass
+two images,q8_0,f32,f32,64,auto,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,54..67,176,2/3,4,0.000225067,1.38916e-05,1.00000000,9.90801e-07,-,0.0136316,0.0136351,yes,yes,-,pass
+two images,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,1114 11 6105,/v1/chat/completions,match,match,0,54,176,3/3,4,0.000225067,1.38916e-05,1.00000000,9.90801e-07,-,0.0136316,0.0136351,yes,yes,-,pass
+video,q8_0,f32,f32,64,cpu,cpu,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,0,0,0/5,2,0.000640869,3.28633e-05,1.00000000,-,-,0.0141241,0.0141229,yes,yes,-,pass
+video,q8_0,f32,f32,64,auto,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,36..49,190,4/5,2,0.000640869,3.297e-05,1.00000000,1.22198e-06,-,0.0141241,0.014123,yes,yes,-,pass
+video,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,1246,/v1/chat/completions + /v1/video/chat,match,match,0,36,190,5/5,2,0.000640869,3.297e-05,1.00000000,1.22198e-06,-,0.0141241,0.014123,yes,yes,-,pass
+JEV text,q8_0,f32,f32,64,cpu,cpu,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV text,q8_0,f32,f32,64,auto,cpu+vulkan,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,18..31,69..75,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV text,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,A 0.999909/A 0.999750,/v1/jev/score+grouped,match,n/a,0,18,69..75,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q8_0,f32,f32,64,cpu,cpu,yes,A 0.999535/A 0.998831,/v1/jev/image+image_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV image,q8_0,f32,f32,64,auto,cpu+vulkan,yes,A 0.999535/A 0.998831,/v1/jev/image+image_grouped,match,n/a,0,18..31,75..81,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV image,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,A 0.999535/A 0.998831,/v1/jev/image+image_grouped,match,n/a,0,18,75..81,4/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q8_0,f32,f32,64,cpu,cpu,yes,A 0.999772/A 0.998444,/v1/jev/video+video_grouped,match,n/a,0,0,0,0/4,-,-,-,-,-,-,-,-,-,-,-,pass
+JEV video,q8_0,f32,f32,64,auto,cpu+vulkan,yes,A 0.999772/A 0.998444,/v1/jev/video+video_grouped,match,n/a,0,18..31,101..107,2/4,-,-,-,-,-,0,-,-,-,-,-,pass
+JEV video,q8_0,f32,f32,64,vulkan,cpu+vulkan,yes,A 0.999772/A 0.998444,/v1/jev/video+video_grouped,match,n/a,0,18,101..107,4/4,-,-,-,-,-,0,-,-,-,-,-,pass

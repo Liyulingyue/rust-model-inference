@@ -180,6 +180,7 @@ nemotron_h_nano_4b
 nemotron_h_parity
 nemotron_h_q8
 nemotron_reuse_cli
+neutrino2_contract
 nomic_embed_text_v1_5
 nomic_embed_text_v2_moe
 ocria_cli

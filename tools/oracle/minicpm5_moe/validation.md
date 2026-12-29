@@ -352,7 +352,7 @@ The `8111358` release also compared Vulkan directly with the Rust CPU backend. T
 
 The Q4_K_M XML fixture passed all four JSON and SSE call and continuation checks on the resident graph with F32 KV. The client supplied the tool result. The assistant returned `CERULEAN-42`. The requests used 231 and 70 prompt tokens. The seeded F16 KV sampling fixture used temperature 0.7, top-k 32, top-p 0.9 and seed 42. CLI, JSON and SSE agreed on all 16 generated IDs and text. JSON and SSE also agreed with top-k disabled, with both filters disabled and with seed 43. Changing the seed changed the sequence. Invalid `top_k` and `seed` inputs returned HTTP 400. Across 16 CLI and 128 HTTP samples there were no F64 probability-boundary replays. See `vk-opt/{final,deliver}-tools` and `vk-opt/{final,deliver}-stochastic`.
 
-> **2026-12-28 起本节的采样结果（16 个生成 ID 与文本）是旧口径的**（TODO-117）：
+> **2026-12-28 起本节的采样结果（16 个生成 ID 与文本）是旧口径的**（docs/develop/COMPLETED_NOTES.md §3.24）：
 > CPU 侧的 `sample_llama_cpp` 原先把温度加在 top_p 的 nucleus **之前**，上游
 > llama.cpp 的默认链是 `TOP_P → TEMPERATURE` ⇒ nucleus 用的是**未加温**的
 > softmax。改后（PR #477）与上游一致 ⇒ 这几组采样的 ID 与文本会变；

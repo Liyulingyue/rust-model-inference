@@ -124,7 +124,7 @@ impl GpuLinear {
             || n_out == 0
             || rows.checked_mul(n_in) != Some(input.len())
             || rows.checked_mul(n_out) != Some(output.len())
-            || input.iter().any(|value| !value.is_finite())
+            || !crate::ops::float::all_finite(input)
             || n_out
                 > std::env::var("RUST_GPU_MAX_ROWS")
                     .ok()
@@ -185,7 +185,7 @@ impl GpuLinear {
                     pool,
                 )?;
             }
-            if output.iter().any(|value| !value.is_finite()) {
+            if !crate::ops::float::all_finite(output) {
                 return Err(crate::vulkan::VulkanError::InitFailed(
                     "non-finite projection output".into(),
                 ));
@@ -251,13 +251,40 @@ pub(crate) fn try_attention(
             .forward(query, key, value, &mut output, spec)
     })();
     match result {
-        Ok(()) if output.iter().all(|v| v.is_finite()) => {
+        Ok(()) if crate::ops::float::all_finite(&output) => {
             // The device has been seen to return the numbers of an earlier
             // call (TODO-044), so the result is checked against the CPU
             // kernel before it is used. A retry of the same call usually
             // returns the right numbers, and a retry keeps the bits of a
             // healthy run.
-            if crate::ops::nn::attention_matches_cpu(query, key, value, &output, spec) {
+            //
+            // The reference is itself an attention over the keys, so for a
+            // large attention it costs more than the device call it checks:
+            // the decoder's middle attention is one head of 384 dimensions
+            // over six thousand tokens, and checking it whole took twenty
+            // seconds against the device's tenths. Past a million multiply
+            // adds three query rows are checked instead, the way the DiT
+            // checks its own attention: the device gets whole tokens or whole
+            // heads wrong, so a wrong result shows up in any row.
+            let work = spec
+                .query_tokens
+                .saturating_mul(spec.key_tokens)
+                .saturating_mul(spec.head_dim);
+            let verify = |values: &[f32]| {
+                if work <= 1 << 20 {
+                    crate::ops::nn::attention_matches_cpu(query, key, value, values, spec)
+                } else {
+                    crate::ops::nn::attention_matches_cpu_sampled(
+                        query,
+                        key,
+                        value,
+                        values,
+                        spec,
+                        &[0, spec.query_tokens / 2, spec.query_tokens - 1],
+                    )
+                }
+            };
+            if verify(&output) {
                 return Some(output);
             }
             let mut attempts = 0;
@@ -271,10 +298,10 @@ pub(crate) fn try_attention(
                 if outcome.is_err() {
                     break;
                 }
-                if !retry.iter().all(|v| v.is_finite()) {
+                if !crate::ops::float::all_finite(&retry) {
                     break;
                 }
-                if crate::ops::nn::attention_matches_cpu(query, key, value, &retry, spec) {
+                if verify(&retry) {
                     return Some(retry);
                 }
             }
@@ -352,7 +379,7 @@ pub(crate) fn try_conv3d(
         )
     })();
     match result {
-        Ok(()) if output.iter().all(|v| v.is_finite()) => true,
+        Ok(()) if crate::ops::float::all_finite(output) => true,
         Ok(()) => {
             crate::vulkan::mark_gpu_broken("non-finite Conv3D output");
             *state = None;
@@ -404,7 +431,7 @@ impl GpuConv {
             || bias.is_some_and(|bias| {
                 bias.len() != output_channels || bias.iter().any(|v| !v.is_finite())
             })
-            || input.iter().any(|v| !v.is_finite())
+            || !crate::ops::float::all_finite(input)
             || output_channels
                 > std::env::var("RUST_GPU_MAX_ROWS")
                     .ok()
@@ -443,7 +470,7 @@ impl GpuConv {
                 kernel,
                 bias,
             )?;
-            if output.iter().any(|value| !value.is_finite()) {
+            if !crate::ops::float::all_finite(output) {
                 return Err(crate::vulkan::VulkanError::InitFailed(
                     "non-finite convolution output".into(),
                 ));

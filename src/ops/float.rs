@@ -168,6 +168,8 @@ static HAS_AVX512_FMA: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static HAS_AVX512_BW: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
+static HAS_AVX512_VNNI: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "vulkan")]
@@ -427,11 +429,13 @@ fn init_cpu_features() {
     let avxvnni = is_x86_feature_detected!("avxvnni");
     let avx512_fma = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma");
     let avx512bw = is_x86_feature_detected!("avx512bw");
+    let avx512vnni = is_x86_feature_detected!("avx512vnni");
     HAS_AVX2_FMA.store(avx2_fma, Ordering::Relaxed);
     HAS_F16C.store(f16c, Ordering::Relaxed);
     HAS_AVXVNNI.store(avxvnni, Ordering::Relaxed);
     HAS_AVX512_FMA.store(avx512_fma, Ordering::Relaxed);
     HAS_AVX512_BW.store(avx512bw, Ordering::Relaxed);
+    HAS_AVX512_VNNI.store(avx512vnni, Ordering::Relaxed);
     INIT_DONE.store(true, Ordering::Relaxed);
 }
 
@@ -513,6 +517,28 @@ pub const fn has_avx512_fma() -> bool {
     false
 }
 
+/// AVX-512 VNNI (`vpdpbusd` on zmm): 64 int8 products per instruction,
+/// four times the ymm AVX-VNNI width. Gates the Q8_0 zmm kernel in
+/// `ops/kernel/q8_0/avx512vnni.rs`; see the SIMD table in
+/// `docs/develop/TODO.md`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn has_avx512_vnni() -> bool {
+    if scalar_mode() {
+        return false;
+    }
+    if !INIT_DONE.load(Ordering::Relaxed) {
+        init_cpu_features();
+    }
+    HAS_AVX512_VNNI.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx512_vnni() -> bool {
+    false
+}
+
 /// AVX-512BW (byte/word granularity zmm ops). The BF16 zmm kernel needs it
 /// for `_mm512_cvtepu16_epi32` (`vpmovzxwd` with a zmm destination).
 #[cfg(target_arch = "x86_64")]
@@ -537,6 +563,77 @@ pub const fn has_avx512bw() -> bool {
 #[inline(always)]
 pub fn has_neon() -> bool {
     !scalar_mode()
+}
+
+/// Whether every f32 in `values` is finite.
+///
+/// A value is finite when its magnitude is below infinity, and that is the
+/// test the hardware's comparison makes, so the answer is the one the
+/// scalar loop gives: a NaN fails the comparison and an infinity is not
+/// below itself.
+#[inline]
+pub fn all_finite(values: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        return unsafe { all_finite_avx2(values) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return unsafe { all_finite_neon(values) };
+    }
+    values.iter().all(|value| value.is_finite())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn all_finite_avx2(values: &[f32]) -> bool {
+    use std::arch::x86_64::*;
+
+    let infinity = _mm256_set1_ps(f32::INFINITY);
+    let sign = _mm256_set1_ps(-0.0);
+    let n8 = values.len() / 8 * 8;
+    let mut i = 0;
+    while i < n8 {
+        let x = _mm256_loadu_ps(values.as_ptr().add(i));
+        let magnitude = _mm256_andnot_ps(sign, x);
+        let finite = _mm256_cmp_ps(magnitude, infinity, _CMP_LT_OQ);
+        if _mm256_movemask_ps(finite) != 0xff {
+            return false;
+        }
+        i += 8;
+    }
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn all_finite_neon(values: &[f32]) -> bool {
+    use std::arch::aarch64::*;
+
+    let infinity = vdupq_n_f32(f32::INFINITY);
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        let x = vld1q_f32(values.as_ptr().add(i));
+        let magnitude = vabsq_f32(x);
+        let finite = vcltq_f32(magnitude, infinity);
+        if vminvq_u32(finite) != u32::MAX {
+            return false;
+        }
+        i += 4;
+    }
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Opt-in scalar dispatch for reproducible inference and bitwise Oracle comparisons.
@@ -879,6 +976,19 @@ unsafe fn f32_slice_to_f16_avx2(src: &[f32], dst: &mut [u16]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_finite_checks_every_lane_and_the_tail() {
+        let mut values = [f32::MAX; 17];
+        assert!(super::all_finite(&values));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..values.len() {
+                values[i] = invalid;
+                assert!(!super::all_finite(&values), "accepted {invalid} at {i}");
+                values[i] = f32::MAX;
+            }
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn legacy_auto_requires_gpu_opt_in_before_initializing() {

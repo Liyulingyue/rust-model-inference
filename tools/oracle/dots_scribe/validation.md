@@ -102,7 +102,7 @@ on the same recording:
 The "after" column is the audio tower keeping only the **valid**
 post-convolution positions -- the upstream drops the padded ones from the
 sequence before the Transformer runs -- and the front end padding the tail
-with silence instead of reflecting it (TODO-144).
+with silence instead of reflecting it (docs/develop/COMPLETED_NOTES.md §2.8).
 
 ### Why the reference degenerates
 
@@ -337,7 +337,7 @@ and the arena has to stay within the card's `maxStorageBufferRange`
 (4 294 967 295 B on this one).
 
 **The arena's KV cache is allocated in the KV's own format** (since
-2026-12-26, TODO-145).  The CLI's default KV format is F16, and before that
+2026-12-26; docs/develop/COMPLETED_NOTES.md §3.27).  The CLI's default KV format is F16, and before that
 change the arena stored it as F32 regardless -- twice the bytes for nothing,
 since the attention rounded the values back to F16 on read.
 

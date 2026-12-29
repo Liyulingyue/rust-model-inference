@@ -792,7 +792,7 @@ decoder），它们不需要更快，只需要不坏。
 > 21728 ⇒ 32 KiB 的设备（Lavapipe）被误拒，CI 的设备回归因此红灯。
 > 修法是让估算等于 shader 的声明，并加一条测试把两者钉在一起
 > （`the_online_kernels_shared_memory_matches_their_shaders`）——
-> 见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15。
+> 见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.16。
 
 ### 12.7 收益
 

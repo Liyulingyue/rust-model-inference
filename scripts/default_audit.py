@@ -106,11 +106,14 @@ BASELINE = [
     "src/models/diffusion/sensenova_u1/trunk.rs::LayerMeta",
     "src/models/diffusion/video_generation.rs::Sampling",
     "src/models/diffusion/video_generation.rs::Solver",
+    "src/models/diffusion/wan21/dit.rs::Buffers",
     "src/models/diffusion/wan21/mod.rs::Options",
     "src/models/diffusion/wan21/vae.rs::History",
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    "src/models/drama3/attention.rs::Attention",
+    "src/models/drama3/mod.rs::Options",
     # With no pending GPU work, ticket zero is the first turn to be served.
     "src/models/edgeinstant/device/mod.rs::Schedule",
     # A new microphone has no prior observation, onset or pending turn.

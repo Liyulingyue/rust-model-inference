@@ -419,9 +419,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--overwrite" => options.overwrite = true,
             "--allow-memory-overcommit" => options.allow_memory_overcommit = true,
             "--temp" => {
-                if i + 1 < args.len() {
-                    options.temperature = Some(args[i + 1].parse().unwrap_or(0.6));
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(temperature) => options.temperature = Some(temperature),
+                        Err(_) => {
+                            options.temperature = Some(0.6);
+                            options.invalid_temperature = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_temperature = true;
                 }
             }
             "--temperature" => {
@@ -601,7 +609,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--image" => {
                 if i + 1 < args.len() {
-                    options.image = Some(args[i + 1].as_str().into());
+                    if let Some(previous) = options.image.replace(args[i + 1].as_str().into()) {
+                        options.previous_images.push(previous);
+                    }
                     i += 1;
                 }
             }
@@ -610,7 +620,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     .get(i + 1)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or("Missing value for --video")?;
-                options.video = Some(value.as_str().into());
+                options.multiple_videos |= options.video.replace(value.as_str().into()).is_some();
                 i += 1;
             }
             "--vae" => {

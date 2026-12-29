@@ -123,7 +123,7 @@ pub fn sample_top_k_draw<R: rand::Rng>(logits: &[f32], k: usize, rng: &mut R) ->
 /// nucleus is the softmax of the **raw** logits -- not of the tempered ones.
 /// Tempering first would make the nucleus narrower, and a top_p below one
 /// with a temperature away from one would then keep a different set of
-/// tokens than the reference keeps (TODO-117).
+/// tokens than the reference keeps (COMPLETED_NOTES §3.24).
 ///
 /// `rng_u64` is the random number used for the final draw; pass
 /// `rand::random()` or any other source of entropy.
@@ -442,7 +442,9 @@ impl Lfm2MoeSampler {
 
 #[cfg(test)]
 mod sampler_unification_tests {
-    use super::{greedy_checked, sample_greedy_or_temperature, sample_llama_cpp};
+    use super::{
+        apply_repetition_penalty, greedy_checked, sample_greedy_or_temperature, sample_llama_cpp,
+    };
 
     /// The random number that makes the sampler's draw land on `fraction`.
     ///
@@ -471,6 +473,33 @@ mod sampler_unification_tests {
             "NaN must error, not panic"
         );
         assert!(sample_greedy_or_temperature(&[1.0, f32::INFINITY], 0.0).is_err());
+    }
+
+    /// The repetition penalty divides the logit of a token that has already
+    /// been generated, so a penalty above 1 can move the pick.
+    ///
+    /// This is the behaviour every decoder in the repository relies on, so
+    /// it is pinned on fixed logits: the token that was generated wins
+    /// without the penalty and loses with it.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_greedy_or_temperature(&logits, 0.0).unwrap(), 1);
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        apply_repetition_penalty(&mut logits, &counts, 4.0);
+        assert_eq!(sample_greedy_or_temperature(&logits, 0.0).unwrap(), 2);
+    }
+
+    /// A penalty of 1.0 is the default and must not move anything.
+    #[test]
+    fn the_default_repetition_penalty_is_a_no_op() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 3u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        apply_repetition_penalty(&mut logits, &counts, 1.0);
+        assert_eq!(logits, [0.25f32, 1.0, 0.5]);
     }
 
     #[test]

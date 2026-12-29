@@ -2,6 +2,7 @@
 
 pub(crate) mod dense;
 pub(crate) mod linear;
+pub(crate) mod profile;
 pub(crate) mod state;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

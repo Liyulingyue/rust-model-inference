@@ -932,7 +932,7 @@ pub(crate) fn log_mel_windows(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudi
 ///
 /// It is `compute_log_mel` with three differences, all three taken from the
 /// upstream, and all three changing the numbers rather than the last bit
-/// (TODO-144):
+/// (COMPLETED_NOTES §2.8):
 ///
 /// * the tail is **silence**, not a reflection: the upstream zero-pads the
 ///   waveform to thirty seconds and computes the STFT over that, so the
@@ -968,7 +968,8 @@ mod asr_front_end_tests {
     use super::{compute_log_mel, compute_log_mel_asr};
 
     /// The ASR front end is the upstream's `Qwen3ASRFeatureExtractor`, and
-    /// three things about it are contracts rather than accidents (TODO-144):
+    /// three things about it are contracts rather than accidents (COMPLETED_NOTES
+    /// §2.8):
     ///
     /// * the frame count is `ceil(samples / hop)`, the upstream's rescaled
     ///   attention mask -- `samples / hop + 1` is one frame more when the

@@ -1,0 +1,63 @@
+{
+  "date": "2026-12-28",
+  "host": "Apple M4 (10 cores), 16 GiB RAM, macOS 27.2.1, MoltenVK 1.4.2",
+  "threads": 8,
+  "profile": "release-fast with vulkan and parity-trace features",
+  "prompt": "The capital of France is",
+  "prompt_tokens": 5,
+  "steps": 6,
+  "kv": "f16",
+  "notes": "Same-host single runs. The 27.8 GB Q8_0 and 18.9 GB Q4_K weights exceed the 16 GiB RAM of this host and are mmap'd from an external SSD, so CPU times include page faults. Rust step 0 is prefill of the five-token prompt plus the first logits; steps 1-5 are single-token decode steps. The official engine runs Metal on the same machine.",
+  "official_fermion_metal": {
+    "package": "fermion-research 0.3.44",
+    "engine": "ColliderNativeEngine, Metal 4, fp16 KV",
+    "prefill_seconds": 6.766681374981999,
+    "decode_seconds": [
+      0.02881462499499321,
+      0.026456583058461547,
+      0.025811958825215697,
+      0.02597516681998968,
+      0.02606137515977025
+    ],
+    "decode_mean_ms": 26.6
+  },
+  "official_metal_variability": {
+    "comparison": "Metal 4 vs Metal 3.2, same prompt and fp16 KV",
+    "greedy_ids_match": true,
+    "max_relative_l2": 0.04699,
+    "max_kl": 0.002011,
+    "min_cosine": 0.99899,
+    "max_abs": 1.3739
+  },
+  "rust_cpu": [
+    {
+      "format": "f16",
+      "prefill_seconds": 25.556,
+      "decode_seconds": [3.976, 5.904, 3.047, 3.822, 5.054],
+      "total_seconds": 47.6
+    },
+    {
+      "format": "q8_0",
+      "prefill_seconds": 11.931386,
+      "decode_seconds": [1.111733, 1.913608, 1.529343, 1.410149, 1.51849],
+      "total_seconds": 19.7
+    },
+    {
+      "format": "q4_k",
+      "prefill_seconds": 6.656315,
+      "decode_seconds": [0.500266, 0.751827, 0.521989, 0.443108, 0.396135],
+      "total_seconds": 9.59
+    }
+  ],
+  "rust_output_projection": {
+    "notes": "Vulkan only executes the LM head (201,024 x 2,304 output projection). Loop, attention, short convolutions and expert layers stay on the CPU, so CPU and Vulkan timings are close.",
+    "cli_say_blue_seconds": {
+      "prompt_tokens": 37,
+      "completion_tokens": 3,
+      "kv": "f32",
+      "f16": {"cpu": 148.0, "auto": 160.3, "vulkan": 155.3},
+      "q8_0": {"cpu": 61.7, "auto": 59.0, "vulkan": 54.6},
+      "q4_k": {"cpu": 20.6, "auto": 22.7, "vulkan": 22.0}
+    }
+  }
+}
