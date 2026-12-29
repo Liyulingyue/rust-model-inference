@@ -1,5 +1,7 @@
 # MiniCPM-o 4.5 fixtures
 
+Measured 2026-12-26–27 and rechecked 2026-12-29 on Apple M3 Max, macOS 27.3 arm64. Revision-specific results are in [validation](validation.md) and [entry points](entrypoints.md).
+
 Reproduction uses the same quantized language weights and the same F16 projectors on both sides. Keep the Python/C++ references outside the runtime. See [validation](validation.md) for acceptance criteria, raw measurements and limits, and the [usage guide](../../../docs/develop/MINICPMO.md) for the CLI and HTTP.
 
 ## Components

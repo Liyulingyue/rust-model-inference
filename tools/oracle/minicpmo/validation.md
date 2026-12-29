@@ -1,8 +1,27 @@
 # MiniCPM-o 4.5 validation
 
-**Experimental** · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. [File hashes](pins.json) · [Reproduction](README.md) · [CLI and HTTP examples](../../../docs/develop/MINICPMO.md) · [Timings](performance.json).
+**Experimental** · Measured 2026-12-26–27, rechecked 2026-12-29 · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. [File hashes](pins.json) · [Reproduction](README.md) · [CLI and HTTP examples](../../../docs/develop/MINICPMO.md) · [Timings](performance.json).
 
 ## Live GPU path
+
+### Which measurements to compare
+
+The [entry-point matrix](entrypoints.md) separates the following two runs. The later run is the reference for the resident implementation. The [historical speech measurements](#speech-voice-cloning-and-duplex) below use the earlier build.
+
+| Run | Reading and spoken-reply PCM pairs | Speaker clips | Duplex clips and minimum margin |
+|---|---:|---:|---|
+| 2026-12-26, `74ee37e6` | 163 | 55 = 42 + 6 + 7 | 7 at 0.3754 |
+| 2026-12-27, `ea99af22` | 168 = 84 outputs × 2 HTTP forms | 57 = 42 + 6 + 9 | 9 at 0.3584 |
+
+The 240 transport pairs in the second run include the 168 above plus 48 KV and sampling checks, 12 question replays and 12 replays with extra inputs. The 108 offline checks are six configurations × (four modalities × two entry points × generation and scoring, plus two SSE responses).
+
+The ten-second CLI device counters are also recorded in [performance.json](performance.json) under `device_counters`. Each process used eight threads, F32 KV, context 512 and seed 17. The static upload counter excludes host-visible file mappings. See [entry points](entrypoints.md#resident-speech-decoding) for the PCM lengths.
+
+### Merge regression on 2026-12-29
+
+The branch was merged with `main` at `9934c113` and retested with release-fast binaries. The six MiniCPM-o configurations (Q4_K_M / Q8_0 × CPU / Auto / Vulkan) passed 30 tests each, followed by four separate ignored hardware and mapped-weight tests. The CLI, HTTP, JEV and speech matrix passed all 234 checks across those configurations. The live matrix passed all 60 checks, including F32 and F16 KV, paced and unpaced WebSocket input, cancellation and rejected routes. The five K-quant transcription checks and the real-device short-projection test also passed.
+
+The full library suite had the same failure names as unmodified `main` at the same commit, with 2,668 passed and 4 failed on CPU and 2,887 passed and 9 failed on Vulkan. The runtime binary passed its 10 tests and the server binary registered no tests. Baseline comparisons also covered the existing models affected by shared code. EdgeInstant matched 204 CLI, HTTP and JEV results, Qwen3 hidden rows and the DOTS speaker embedding were bitwise identical, and the Sophon audio encoder completed under all three compute policies.
 
 The speech session needs both normalized rows for known continuations and the latest hidden row during generation. The previous projection path kept the KV cache on the host to obtain them. The resident Qwen3 decoder now exposes the final residual rows of a single prefill and the normalized last row. The caller splits long continuations into batches of 32. The last two control tokens of a duplex unit need no logits. A resident session includes them in the next prefill, counts them when evicting history and replaces them on interruption.
 
@@ -333,15 +352,17 @@ The following table uses **free generation**. The independent reference gets the
 | Q4_K_M | Vulkan | Both | LLLSSSSSSL | LLLSSSSSLL | 9/10 | 5/10 | 126720 | 11690 / 11674 |
 | Q8_0 | Vulkan | Both | LLLSSSSSLL | LLLSSSSSSL | 9/10 | 5/10 | 132480 | 11836 / 11820 |
 
-### Entry-point evidence
+### Entry-point evidence at `74ee37e6`
 
 The [entry-point matrix](entrypoints.md) gives the inputs, output lengths, timings and dispatch counts for 42 combinations of two language files, three compute policies and seven S3 precisions. Each full-precision S3 run covered both reference voices, short and regular readings, four spoken-answer inputs, microphone replay and cancellation. The six compressed exports were checked with the fixed cloned sentence. Those comparisons are independent of the later temperature fix for generated answers.
 
-In 163 same-configuration comparisons against CLI WAV, the worst relative L2 of the 24 kHz PCM was 0 (limit 0.10). The counts include one additional voice-cloned reply to an audio request. Scoring compares samples at their original positions. The JSON and SSE summaries had to agree on text, token IDs and both counts. Mutating any of these fields, removing the final event or substituting silence caused the comparison to fail. This checks transport consistency. The separate Torch and ONNX tests above check the model computation.
+In the 163 comparisons against CLI WAV at `74ee37e6`, the worst relative L2 of the 24 kHz PCM was 0 (limit 0.10). The counts include one additional voice-cloned reply to an audio request. Scoring compares samples at their original positions. The JSON and SSE summaries had to agree on text, token IDs and both counts. Mutating any of these fields, removing the final event or substituting silence caused the comparison to fail. This checks transport consistency. The separate Torch and ONNX tests above check the model computation.
 
 The plain microphone probe matched all 10 listen/speak decisions and all 24 (Q4_K_M) or 21 (Q8_0) tokens on every policy, for both the CLI and WebSocket. All six cancellation replays passed. CLI and WebSocket also agreed on the complete generated tokens of the eight additional media probes above. Their maximum PCM relative L2 was zero across the two transports. **None** of those eight free runs matched the complete independent token sequence.
 
-#### Speaker and content checks
+#### Speaker and content checks at `74ee37e6`
+
+The table contains 55 clips from that run. The separate [resident speaker table](entrypoints.md#speaker-checks) has 57.
 
 The reference recordings have a mutual CAM++ cosine of 0.5332. For each generated clip, the margin is the cosine with its requested voice minus the cosine with the other voice. Every checked recording favored its requested voice. The separate Q4_K_M CPU answer with Daniel reached 0.9221 against Daniel. The Chinese sentence using the English Samantha reference reached 0.6142 against Samantha. These are diagnostic scores. The same speaker encoder family is used in synthesis and in the comparison.
 
@@ -368,7 +389,7 @@ For the same seed and inputs, switching the language cache can change the condit
 
 #### Understanding and scoring with speech components present
 
-All 108 checks passed. Each of six configurations exercised the CLI and HTTP for the four modalities (text, image, audio and video), repeated all four in JEV mode and exercised SSE for plain text and image responses. The probes checked the five primes, red image, yellow umbrella in the recording and red video. All 48 choice responses selected A. For each row we required P(A) ≥ 0.95 and a maximum absolute CLI versus HTTP probability difference below 0.005.
+All 108 checks passed. Each configuration ran 18 checks, with four generation and four JEV calls on each of CLI and HTTP plus two SSE calls (text and image). The probes checked the five primes, red image, yellow umbrella in the recording and red video. All 48 choice responses selected A. For each row we required P(A) ≥ 0.95 and a maximum absolute CLI versus HTTP probability difference below 0.005.
 
 | Language | Policy | Minimum P(A) | Max difference |
 | --- | --- | --- | --- |

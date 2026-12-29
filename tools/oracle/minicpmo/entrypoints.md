@@ -1,5 +1,7 @@
 # MiniCPM-o 4.5 entry-point measurements
 
+Apple M3 Max, macOS 27.3 arm64. The resident runs are from 2026-12-27 (`ea99af22`, then `9f6b8284`). The [earlier measurements](#before-resident-speech-decoding) are from 2026-12-26 (`74ee37e6`). The totals refer to separate campaigns and must not be added together.
+
 [Commands and inputs](README.md) · [Numerical checks and limitations](validation.md) · [Stage timings](performance.json)
 
 ## Resident speech decoding
@@ -117,6 +119,8 @@ The input frame at cancellation depends on when the first PCM packet arrives. In
 We then [held the cancellation point fixed](README.md#three-turn-interruption) after decision 18 and used greedy speech. The two builds ran both language files on Vulkan and Auto at 512 and 128 positions, for 16 sessions. All cancelled response 2 after exactly 24,000 samples and completed responses 1 and 3. Within each of the eight pairs the text and all 33 decision records matched. At 512 positions these contained 70 IDs for Q4_K_M and 71 for Q8_0. At 128 positions both contained 82. All 16 completed-response waveform comparisons had relative L2 of zero. This test controls input order and does not measure real-time performance.
 
 ## Before resident speech decoding
+
+This section and the tables below cover the earlier `74ee37e6` run only. Its 163 CLI-to-HTTP PCM comparisons and 55 two-voice checks (42 + 6 + 7) predate the 168 and 57 checks in the resident run above.
 
 The following tables record the projection-only baseline at `74ee37e6`. The device submission counts and latencies apply to that revision.
 

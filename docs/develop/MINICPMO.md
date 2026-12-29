@@ -8,7 +8,7 @@
 
 ## CLI
 
-把 `M` 换成存放三个组件的目录。以下示例使用同一组语言权重。纯文本只需要主 GGUF。语音输入使用仓库已有的 `--audio-mmproj`，只做离线理解时需要同时指定 `--mmproj`。加载下文的语音组件时可以单独使用音频投影。
+把 `M` 换成官方 GGUF 目录。纯文本只需主 GGUF，图片和视频帧使用视觉投影 `--mmproj`。读取音频输入需要 `--audio-mmproj`。未配语音输出时，CLI 和服务端都要求音频投影与视觉投影一起提供。配齐 `--tts-model` 和 `--tts-mmproj` 后，纯音频场景可省略视觉投影。
 
 ```sh
 M=models/MiniCPM-o-4_5-GGUF
@@ -27,6 +27,18 @@ target/release/rust-model-server --model "$L" --mmproj "$V" --audio-mmproj "$A" 
 ```
 
 ## HTTP
+
+服务端根据已加载的组件挂载路由。下面的参数在启动时传入，未挂载的路由返回 404。
+
+| 接口 | 语言模型之外还需提供的组件 |
+|---|---|
+| `POST /v1/chat/completions` | 文本无需其他组件。图片需要 `--mmproj` |
+| `POST /v1/video/chat` | `--mmproj`，视频音轨需单独作为音频传入 |
+| `POST /v1/audio/chat` | 输入录音需 `--audio-mmproj`。加载语音输出组件后也可用纯文本或图片请求语音回答 |
+| `POST /v1/audio/speech` | `--tts-model` 和 `--tts-mmproj` |
+| WebSocket `/v1/realtime`、`/v1/duplex` | 两个语音输出组件和 `--audio-mmproj`。握手还会检查原版 `tokenizer_config.json` |
+
+加载器从语言模型元数据识别 MiniCPM-o。指定语音输出后，`--tts-mmproj` 目录必须包含 `encoder.gguf`、`flow_extra.gguf`、`flow_matching.gguf`、`hifigan2.gguf` 和 `prompt_cache.gguf`。缺少文件时错误会列出文件名。复刻音色另需 `reference.gguf` 和音频投影。双工使用同一发布版的屏蔽词表，要求 `bad_token_ids` 去重后有 6,965 项，每项小于 151,643。
 
 文本和图像通过 `POST /v1/chat/completions` 调用。使用内嵌 data URL，图片按内容数组的顺序插入对应用户消息。支持 JSON 与 SSE。默认关闭思考，可用 `enable_thinking` 显式设置。
 
@@ -152,6 +164,8 @@ with urlopen(req) as reply:
 ## 对齐与性能
 
 ### 在 GPU 上跑 Live
+
+Auto 只在支持的 Apple 集成 GPU 上为流式会话自动选择 F32 常驻快速路径。其他设备按常规 Qwen3 精度和硬件能力选择后端。强制 Vulkan 仍受设备能力限制。下列性能数据仅来自 Apple M3 Max。
 
 下面是实测使用的 Apple Silicon 和 Homebrew 环境。已安装 Vulkan Loader 和 MoltenVK，模型路径沿用上文的 `L`、`A`、`T`、`W`。如果系统已经能找到 Vulkan 驱动，可省略两个环境变量。
 

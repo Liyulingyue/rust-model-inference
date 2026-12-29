@@ -625,5 +625,59 @@
       {"weights": "Q8_0", "policy": "cpu", "round": 3, "threads": 8, "kind": "voice", "startup_s": 0.3124, "init_s": 0.0023, "text": "The yellow umbrella costs seven dollars.", "packet_samples": [24000, 24000, 24000, 6720], "arrivals_s": [11.9793, 12.974, 13.9929, 14.2553], "pcm": "227d48d14dd2", "max_window_dbfs": -13.74, "active": 113, "speech_packet": 1, "offset_s": 0.7, "after_question_s": 7.8606, "sensitivity_s": [7.8606, 7.8606], "gpu_before_pct": 0, "other_jobs_before": 2, "overlap_checks": 11, "clear": false, "gpu_before_request_pct": 66},
       {"weights": "Q8_0", "policy": "refcpu", "round": 3, "threads": 8, "kind": "voice", "startup_s": 0.1073, "init_s": 12.5728, "text": "It costs seven dollars.", "packet_samples": [20160, 24960], "arrivals_s": [11.4467, 14.885], "pcm": "2bb614881505", "max_window_dbfs": -13.92, "active": 74, "codes": 44, "distinct": 43, "repeated4299": 1, "speech_packet": 1, "offset_s": 0.24, "after_question_s": 6.868, "sensitivity_s": [6.868, 6.868], "gpu_before_pct": 100, "other_jobs_before": 0, "overlap_checks": 32, "clear": false, "gpu_before_request_pct": 99}
     ]
+  },
+  "device_counters": {
+    "fixture": "10 s CLI replay, F32 KV, context 512, eight threads, seed 17, RMI_COMPUTE_TRACE=1",
+    "host": "Apple M3 Max",
+    "runs": [
+      {
+        "revision": "74ee37e6",
+        "weights": "Q4_K_M",
+        "policy": "Vulkan",
+        "pcm_samples": 88320,
+        "submissions": 8821,
+        "static_upload_bytes": 18181243968
+      },
+      {
+        "revision": "ea99af22",
+        "weights": "Q4_K_M",
+        "policy": "Vulkan",
+        "pcm_samples": 93120,
+        "submissions": 110,
+        "static_upload_bytes": 206903360
+      },
+      {
+        "revision": "ea99af22",
+        "weights": "Q4_K_M",
+        "policy": "Auto",
+        "pcm_samples": 93120,
+        "submissions": 98,
+        "static_upload_bytes": 146888768
+      },
+      {
+        "revision": "74ee37e6",
+        "weights": "Q8_0",
+        "policy": "Vulkan",
+        "pcm_samples": 78720,
+        "submissions": 8387,
+        "static_upload_bytes": 21386150976
+      },
+      {
+        "revision": "ea99af22",
+        "weights": "Q8_0",
+        "policy": "Vulkan",
+        "pcm_samples": 78720,
+        "submissions": 105,
+        "static_upload_bytes": 401938496
+      },
+      {
+        "revision": "ea99af22",
+        "weights": "Q8_0",
+        "policy": "Auto",
+        "pcm_samples": 78720,
+        "submissions": 95,
+        "static_upload_bytes": 356866112
+      }
+    ]
   }
 }
