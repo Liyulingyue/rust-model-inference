@@ -1336,7 +1336,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 - [ ] **Spark：chat template 整段手写**，未走 `tokenizer.chat_template` 的 Jinja 引擎。
 
 - [ ] **Spark：精度对齐 XFllama.cpp oracle**（参考实现还没 pin，见
-      [docs/usage/spark.md](../usage/spark.md) §5）。
+      [docs/usage/spark.md](../usage/spark.md) §6）。
 
 - [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
       （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)

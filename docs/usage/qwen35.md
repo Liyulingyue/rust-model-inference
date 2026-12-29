@@ -51,6 +51,12 @@ Nari Labs 的 Qwen3.8-27B GGUF 复用此架构，线性层和词表使用 NariQ 
   才会命中）：Qwen3.5-2B 上重复 prompt + `--ngram-draft 8 --ngram-lookup 4`
   实测 48 token / 47 轮 / 1 草稿接受；CLI 与 HTTP 一致且与 plain greedy
   相同（哨兵 `cli_and_http_agree_on_ngram_speculative_decode`）。
+- 采样旋钮：CLI `--temp`（`0` = greedy）与 `--repetition-penalty α`（默认 1.0，
+  即禁用）在 Qwen3.5 的**文本与图像路径**上都真的生效——重复惩罚只统计**已生成**
+  的 token，不统计提示词。**投机解码的三条路（`--mtp-draft` / `--dspark-model` /
+  `--ngram-draft`）不支持重复惩罚**：那些解码在 session 内部完成，session 里没有
+  惩罚这一说，所以带惩罚的请求会被**显式拒绝**（"--repetition-penalty is not
+  supported with speculative decoding"），而不是静默忽略。
 
 ## CPU：与 pinned llama.cpp 的对拍
 

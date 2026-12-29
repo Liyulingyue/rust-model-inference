@@ -1532,7 +1532,7 @@ delta **逐位相同**（`to_bits()` 相等）。
 3. **按「共享实现有没有这个入口」对一遍** —— `ops::sampling::apply_repetition_penalty`
    是仓库里那一份实现；谁没调它，谁就是丢的那条路。
 
-**这次收下的五处**：
+**这次收下的六处**：
 
 | 入口 | 之前 | 现在 |
 | --- | --- | --- |
@@ -1541,11 +1541,25 @@ delta **逐位相同**（`to_bits()` 相等）。
 | `tts_bridge::run_multimodal_with_video_capture_text` | `_repetition_penalty` ⇒ 丢 | 转发 |
 | `run_shared_inference`（Qwen3-VL） | 签名里没有 | 收下并施加 |
 | `spark::run_inference`（Spark 2.5 的 CLI 与 HTTP） | 签名里没有 | 收下并施加 |
+| `run_multimodal_with_video_ref` 里的 **Qwen3.5 混合解码循环** | 参数转到了，**循环自己不用** | 计数 + 施加 |
 
 多模态与 TTS bridge 的共同下游 `run_qwen3_family_multimodal` 也没有这个参数 ——
 它调 `Qwen3Model::generate`，而 `generate` 把惩罚**写死成 1.0**（= 不惩罚）⇒ 给
 `Qwen3Model` 加了 `generate_with_repetition_penalty`（走同一条 `generate_with_asr_trace`），
 多模态那条链改调它。
+
+⇒ **「转发到某一层」不等于「那层会用它」**：`run_multimodal_with_video_ref` 这个函数里
+有**两条**解码 —— 一条是 Qwen3-VL 家族的（走 `run_qwen3_family_multimodal`），另一条是
+**Qwen3.5 的混合解码循环**（自己 `session.step()` + 自己抽样）。把参数转进函数、再转给
+第一条，**第二条照样丢** —— 而 Qwen3.5 的 CLI **文本**路径走的正是第二条（它复用多模态
+栈，只是没有图）。⇒ 一条链上有几个解码出口，就要接几个出口；**按「函数」查不够，要按
+「抽样点」查**（`grep -n "sample_token\|argmax" src/`）。
+
+⇒ **不支持的组合要显式拒绝，不要静默忽略**：Qwen3.5 的投机解码三条路（`--mtp-draft` /
+`--dspark-model` / `--ngram-draft`）在 **session 内部**解码，session 里没有惩罚这一说 ⇒
+带惩罚的请求现在**显式报错**（"--repetition-penalty is not supported with speculative
+decoding"），而不是继续假装支持。仓库里已有同款门控（"--mtp-draft needs greedy decoding
+(--temp 0)"、"speculative decoding requires a text-only prompt"），这是同一个约定。
 
 **口径三条**（与仓库里已有的解码器一致）：
 
@@ -1574,10 +1588,19 @@ delta **逐位相同**（`to_bits()` 相等）。
 逐次可复现 ⇒ 改温度没有可比的基线；lfm2 家族的采样按 token 历史播种 ⇒ 贪心档逐字
 可复现 ⇒ 端到端对照用 lfm2，Spark 用**固定 logits** 的单元测试。
 
+**端到端对照**（本机 Intel Core Ultra 5 125H）：
+
+- lfm2（LFM2-350M-Q8_0，`--temp 0`）：改之前 `--repetition-penalty 2.0` 与默认输出
+  **逐字节相同**；改之后不同。
+- Qwen3.5（Qwen3.5-0.8B-Q8_0，`--temp 0`）：改之前 `--repetition-penalty 2.0` 与默认
+  输出**逐字节相同**；改之后不同（`1. **Red** / 2. **Blue**` ⇒ `1. **Red** /
+  2.**Blue***`）。
+
 **关联**：`src/app/text/generation.rs`（CLI 派发表）、`src/app/text/multimodal.rs`、
 `src/app/text/tts_bridge.rs`、`src/models/lfm2/trunk/forward.rs`、
 `src/models/spark/trunk/forward.rs`、`src/models/spark/trunk/runtime.rs`、
-`src/models/qwen3/trunk/forward.rs`、`src/ops/sampling.rs`。
+`src/models/qwen3/trunk/forward.rs`、`src/ops/sampling.rs`、
+`docs/usage/spark.md` §4、`docs/usage/qwen35.md`、`docs/usage/qwen3.md`。
 
 ---
 
