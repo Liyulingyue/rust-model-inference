@@ -8,6 +8,8 @@ pub mod neon_k;
 pub mod q8_0;
 
 mod avx2_k;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx512_k;
 
 use self::iq_tables::KVALUES_IQ4NL;
 
