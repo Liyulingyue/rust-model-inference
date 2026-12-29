@@ -16,11 +16,33 @@ git -C "$clone" checkout --detach "$pin" >&2
 git -C "$clone" submodule update --init --recursive >&2
 git -C "$clone" apply --check "$script_dir/stable-diffusion-z-image-trace.patch" >&2
 git -C "$clone" apply "$script_dir/stable-diffusion-z-image-trace.patch" >&2
+# `RMI_ORACLE_SCALAR=1` turns ggml's **SSE2** layer off in the source: the
+# command line cannot do it (ggml's own `<immintrin.h>` defines `__SSE2__`
+# again, so `-U__SSE2__` is empty), and that layer carries the vector-order
+# LayerNorm and softmax reductions -- about one ULP away from this
+# repository's f64 reductions. The switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, the one place that knows how to
+# build a scalar oracle.
+#
+# The default build keeps the SSE2 layer: it is the build the recorded
+# numbers were taken against.
+scalar_cflags=
+isa=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "$clone" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" "$clone" default
+fi
 cmake -S "$clone" -B "$clone/build" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS="$scalar_cflags" \
+    -DCMAKE_CXX_FLAGS="$scalar_cflags" \
     -DSD_METAL=OFF \
     -DGGML_METAL=OFF \
     -DGGML_ACCELERATE=OFF \
+    $isa \
     -DGGML_BLAS=OFF \
     -DGGML_CUDA=OFF \
     -DGGML_VULKAN=OFF \
