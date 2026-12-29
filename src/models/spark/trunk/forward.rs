@@ -419,6 +419,15 @@ fn sample_token_with(
     if temperature <= 0.0 {
         return Ok(argmax(logits) as u32);
     }
+    // The temperature scales the logits before the softmax, so that
+    // `--temp 0.6` really means a flatter distribution than `--temp 1.0`.
+    // It used to mean the same thing: the switch to sampling happened, the
+    // scaling did not, so every positive temperature drew from the same
+    // distribution.
+    let scale = 1.0 / temperature;
+    for l in logits.iter_mut() {
+        *l *= scale;
+    }
     let mut probs = logits.to_vec();
     softmax_approx_inplace(&mut probs);
     let mut cum = 0.0f32;
@@ -700,6 +709,29 @@ mod tests {
         assert_eq!(
             sample_token_with(&mut logits, -1.0, 1.0, &HashMap::new(), 0.99).unwrap(),
             1
+        );
+    }
+
+    /// The temperature scales the logits: a flatter distribution moves the
+    /// draw's boundary, so the same draw picks a different token at a
+    /// lower temperature.
+    ///
+    /// With the logits `[0, 1, 2]` and the draw `0.14`, the cumulative
+    /// probability of the second token is 0.335 at temperature 1 and
+    /// 0.133 at temperature 0.5 -- the draw falls between the two, so it
+    /// lands on the second token in one case and on the third in the
+    /// other.
+    #[test]
+    fn the_temperature_scales_the_logits() {
+        let mut logits = [0.0f32, 1.0, 2.0];
+        assert_eq!(
+            sample_token_with(&mut logits, 1.0, 1.0, &HashMap::new(), 0.14).unwrap(),
+            1
+        );
+        let mut logits = [0.0f32, 1.0, 2.0];
+        assert_eq!(
+            sample_token_with(&mut logits, 0.5, 1.0, &HashMap::new(), 0.14).unwrap(),
+            2
         );
     }
 
