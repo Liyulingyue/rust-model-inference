@@ -71,6 +71,25 @@ Q8_0 和 K 量化的语言矩阵保留 GGUF 压缩存储，投影直接读取 F3
 
 ## 同机耗时
 
+### 2026-12-29：CPU、Vulkan 与官方原版
+
+在 Apple M3 Max、64 GiB 内存、macOS 27.3 上测量，代码提交为 `6fdf0f36`。保持 8 个 CPU 线程、F32 KV、预填充块 256、上下文 1,024、贪心解码并关闭 thinking。先用文本预热一次，再测三轮；下表为墙钟总耗时的中位数，单位为秒，不含模型加载和预热。Rust 计时从构造本机 HTTP/SSE 请求开始，官方实现从预处理开始，均到完整回答结束。
+
+| 实现与权重 | 设备 | 文本 4 token | 单图 2 token | 视频 42 token | 长回答 128 token | 长回答 tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| 官方 Transformers BF16 | Apple MPS | 1.12 | 0.91 | 8.17 | 22.86 | 5.74 |
+| Rust Q8_0 + F16 | Vulkan 解码器 | 2.21 | 2.26 | 12.38 | 31.82 | 4.20 |
+| Rust Q8_0 + F16 | CPU | 10.86 | 10.95 | 20.13 | 48.27 | 3.79 |
+| Rust BF16 + F16 | Vulkan 解码器 | 15.21 | 14.22 | 32.38 | 47.07 | 3.41 |
+| Rust BF16 + F16 | CPU | 11.54 | 11.30 | 24.97 | 46.68 | 3.67 |
+| 官方 Transformers BF16 | CPU（补充） | 44.56–57.00 | 29.01–137.30 | 380.87–528.43 | 1348.14 † | ≈0.095 † |
+
+官方实现始终使用原始 BF16 权重。MPS 路径禁用 CPU fallback，全部模型参数在 MPS 上。Rust Vulkan 的语言解码器在设备上逐 token 执行，视觉塔 `mmproj` 仍是部分 offload。正式轮次的贪心 token 都与原始 BF16 参考一致。MPS 的首次正式图片请求包含冷视觉路径，耗时 6.10 秒，后两轮约 0.90 秒，因此中位数为 0.91 秒。
+
+官方 CPU 行为补充观测。两次端到端尝试都在长回答完成前因共享机争用而中止，前三列因此给出两次观测的范围。† 的 1348.14 秒来自此前同机 oracle 的 `generate` 记录，不含预处理和解码，与端到端耗时使用不同边界。共享机同时运行其他编译和推理任务，轮次波动明显，这些绝对值只用于复现实测环境，不代表独占硬件成绩。三轮原始数据和完整限制见[2026-12-29 性能记录](../../tools/oracle/wall_brain/performance-2026-12-29.json)。
+
+### 历史优化对照
+
 2026-12-26 在 Apple M3 Max、64 GiB、macOS 27.3 上测量。第一组在加入设备权重复用前测量，语言和视觉权重均为 BF16。每次请求一条序列，8 线程，关闭 thinking，贪心生成至多 4 个 token。先用文本预热一次，再按文本、单图的顺序测两轮。表格为两次墙钟耗时的中位数，单位为秒。
 
 | 输入 | Transformers 5.6.2 CPU | Rust CPU | Rust Vulkan 混合执行 |
@@ -99,4 +118,4 @@ CPU 保留 F32 激活，需要逐行解码权重并对浮点数做点积，因�
 
 表格中的三轮对照在 CPU 整块解码优化前完成。另用完成整块解码优化的版本 `d9af6e44` 和 `c5e67c92` 各测一次。Q4_K 文本的 CPU、Vulkan 耗时分别为 6.72 → 14.08 秒、7.86 → 4.84 秒，Q8_0 分段 CPU 为 9.00 → 20.05 秒。额外的 Vulkan 分段计时因外盘断开而中断，未计入。此前完整的数值测试已完成。
 
-[复现命令](../../tools/oracle/wall_brain/README.md) · [对齐记录](../../tools/oracle/wall_brain/validation.md) · [长回答](../../tools/oracle/wall_brain/long_decode.csv) · [同机耗时](../../tools/oracle/wall_brain/performance.json)
+[复现命令](../../tools/oracle/wall_brain/README.md) · [对齐记录](../../tools/oracle/wall_brain/validation.md) · [长回答](../../tools/oracle/wall_brain/long_decode.csv) · [2026-12-29 性能记录](../../tools/oracle/wall_brain/performance-2026-12-29.json) · [历史优化记录](../../tools/oracle/wall_brain/performance.json)
