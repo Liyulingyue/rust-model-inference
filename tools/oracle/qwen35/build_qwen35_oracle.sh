@@ -102,8 +102,10 @@ git -C "$clone_dir" apply "$script_dir/qwen35-scalar-softmax.patch"
 # numbers were taken against.
 cflags=
 cxx_flags="-DRMI_QWEN35_SCALAR_SOFTMAX"
+isa=
 if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "$clone_dir" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
     cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
     cxx_flags="$cxx_flags $cflags"
 else
@@ -141,7 +143,8 @@ cmake -S "$clone_dir" -B "$build_dir" \
     -DLLAMA_BUILD_SERVER=OFF \
     -DLLAMA_BUILD_TESTS=OFF \
     -DCMAKE_C_FLAGS="$cflags" \
-    -DCMAKE_CXX_FLAGS="$cxx_flags" "$@"
+    -DCMAKE_CXX_FLAGS="$cxx_flags" "$@" \
+    $isa
 # The ISA block above is what makes this a scalar oracle on x86. `GGML_NATIVE=OFF`
 # only stops cmake passing -march=native; ggml's own defaults still compile the
 # `#if defined(__AVX2__)` branches and, with GGML_CPU_ALL_VARIANTS on, build a

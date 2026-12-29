@@ -47,9 +47,11 @@ git -C "$clone_dir" apply "$qwen35_dir/qwen35-scalar-softmax.patch"
 # The default build keeps the SSE2 layer: it is the build the recorded
 # numbers were taken against.
 scalar_cflags=
+isa=
 if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" ""$clone_dir"" scalar)
-    scalar_cflags=$(printf '\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
 else
     sh "$script_dir/../shared/scalar_oracle.sh" ""$clone_dir"" default
 fi
@@ -57,6 +59,7 @@ cmake -S "$clone_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="$scalar_cflags" \
     -DCMAKE_CXX_FLAGS="-DRMI_QWEN35_SCALAR_SOFTMAX $scalar_cflags" \
+    $isa \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_ACCELERATE=OFF \
     -DGGML_BLAS=OFF \

@@ -6587,3 +6587,139 @@ miniaudio 编不过** ✓（它按架构而不是按宏决定 MP3 的 SIMD 路�
 **关联**：`tools/oracle/{gemma4,mellum,qwen_drive,nemotron3_nano}/`、
 `scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
 `docs/develop/TODO.md`（名单由 17 改成 12 ✓）。
+
+### 4.91 第三批 builder 接上共享的标量开关：名单从 12 降到 6
+
+这一批接上六个：`dory` / `holo4/27b` / `minicpm5_moe` / `minicpmv` / `ovisocr3` /
+`qwen3_tts` ⇒ `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 名单从 12 条降到
+**6** 条 ⇒ **27 个 builder 里有 21 个在用同一份口径** ✓。
+
+**这批的 checkout 又是四种不同的形态**（§4.90 说过「要指向的那棵树」才是成本 ✓）：
+
+| 脚本 | 要编的是哪棵树 |
+| --- | --- |
+| `dory` | 解包/克隆出来的 `$work_dir/source` |
+| `holo4/27b` | `$work_dir/llama.cpp` |
+| `minicpm5_moe` / `minicpmv` | 解包出来的 tarball（`$src`） |
+| `ovisocr3` | 克隆出来的 `$clone_dir` |
+| `qwen3_tts` | 克隆出来的 `$build_dir` |
+
+⇒ 每个脚本都先确认了「我要编的是哪棵树」✓ —— **开关打错树 = 什么都没发生，
+而且不报错** ✓（§4.90 的教训在这一批又用上一次 ✓）。
+
+**剩下六个，各有各的理由**（都写在 `EXCEPTIONS` 里 ✓）：
+
+- `ernie_image` / `longcat` / `z_image` 编的是 stable-diffusion.cpp 的
+  **ggml 子模块** ⇒ 源码级开关要打在**子模块**那棵树上 ✓ —— 不是照抄能解决的 ✓；
+- `qwen_image_2_1` 编的也是 stable-diffusion.cpp 的 ggml（但不是子模块 ✓），
+  它那条记录声称「scalar bitwise parity」✓ ⇒ 在 x86 上**这个声称不成立** ✓
+  （SSE2 层还在 ✓）⇒ 已写进名单 ✓；
+- `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel ✓）⇒ 不改 ✓；
+- `lfm2moe` 的标志是 **MSVC 那一套**（`-DCMAKE_C_FLAGS_RELEASE="/fp:precise"` ✓）
+  ⇒ 共享 helper 的 **GCC 风格**标志（`-U__ARM_NEON` / `-fno-tree-vectorize` ✓）
+  套不上 ✓ ⇒ 要么给 helper 再加一套 MSVC 拼法 ✓，要么它单列 ✓ —— 现在单列 ✓。
+
+**这一批当场抓到自己的一个 bug ✓**：`printf '\n' "$scalar_flags"`（我写模板时少了个
+`%s` ✓）**打印的是字面的反斜杠 n** ✓ ⇒ 取出来的标志是**空的** ✓ ⇒ 标量构建照样编得出
+来 ✓ ⇒ **但 SSE2 层还在** ✓ ⇒ 一切照常，**没有任何报错** ✓。
+
+⇒ 是**量出来的**，不是看出来的 ✓：预处理后的 TU 里 `ggml_vec_cvar_f32` /
+`ggml_vec_soft_max_f32` 的 SIMD 调用数是 **13 / 12** ✓（标量应当是 0 / 0 ✓）⇒
+一查 `CMakeCache.txt`：`CMAKE_C_FLAGS:STRING=' '` ✓ ⇒ 一个空格 ✓ ⇒ 标志没进去 ✓。
+
+⇒ 同一个错在**十个脚本**里 ✓（第二批 + 第三批各五个 ✓ —— 手写的那几个是对的 ✓，
+模板生成的才有这个错 ✓）⇒ 全改了 ✓。
+
+⇒ **教训**：
+1. **「静默地什么都没发生」是这类工具最危险的失败模式** ✓ —— 开关打错树、
+   标志取空、模式没进 ⇒ 三个都能编出一个**看起来正常**的二进制 ✓ ⇒ 只有**量**
+   才能发现 ✓ ⇒ 所以「预处理后的 TU 里还有没有那些 intrinsics」这条判据
+   （§4.85 起就在用 ✓）不是多此一举 ✓，它是**唯一**能发现这类错的手段 ✓；
+2. **模板也会复制错误** ✓ —— 「抄一份会漂」不只发生在人抄的代码上 ✓，
+   发生在**我写的模板**里也一样 ✓ ⇒ 所以模板产出的东西**也要量** ✓。
+
+⇒ 于是审计脚本多了一条规则 ✓：**用了共享开关的 builder 不许用 `printf '\n'` 取
+标志** ✓（要用 `printf '%s\n'` ✓）—— 这正是那条「用 helper 却仍然编出 SSE2
+oracle」的路 ✓ ⇒ 机器挡住 ✓。
+
+⇒ **教训**：**「接共享开关」这件事的清单是可以机器算出来的 ✓**（审计脚本 ✓），
+但**接上去的难度取决于每个脚本的构建树形态 ✓** —— 五个脚本就有五种形态 ✓，
+而每一种都要人看一眼「我指的是哪棵树」✓ ⇒ 这部分**没法自动化** ✓ ⇒ 只能靠
+审计脚本把名单**显式化** ✓，让「还剩谁没接」随时可查 ✓。
+
+**关联**：`tools/oracle/{dory,holo4/27b,minicpm5_moe,minicpmv,ovisocr3,qwen3_tts}/`、
+`scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
+`docs/develop/TODO.md`（名单由 12 改成 6 ✓）。
+
+### 4.92 「接上共享开关」不等于「接上共享口径」：helper 有三行标志，接了的人只取了两行
+
+§4.91 把六个 builder 接上共享开关之后，**量**了一下 qwen3_tts 的标量构建 ⇒
+预处理后的 TU 里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 的 SIMD 调用数是
+**13 / 12** ✓（标量应当是 0 / 0 ✓）⇒ 而源码层的开关**确实打上了**
+（`ggml/src/ggml-cpu/vec.h` 里有 `GGML_RMI_NO_SSE2` ✓）⇒ 那 SIMD 是**哪来的**？
+
+⇒ 查 `CMakeCache.txt` ⇒ `CMAKE_C_FLAGS:STRING=' '` ✓ ⇒ 一个空格 ✓ ⇒ 标志没进去 ✓
+⇒ 顺着查下去，发现**两个**问题 ✓：
+
+**一、`printf '\n'`（少个 `%s`）⇒ 取出来的标志是空的 ✓。**
+`scalar_flags=$(...)` 的内容对，但 `printf '\n' "$scalar_flags"` 打印的是**字面的
+反斜杠 n** ✓ ⇒ 管道里没有内容 ⇒ `sed` 取不到东西 ⇒ `scalar_cflags` 是**空串** ✓。
+⇒ 于是**一个空格**进了 `CMAKE_C_FLAGS` ✓ ⇒ 编译**照常成功** ✓ ⇒ 二进制**照常产出**
+✓ ⇒ **SSE2 层还在** ✓ ⇒ **没有任何报错** ✓。
+
+⇒ 同一个错在**十个脚本**里 ✓（第二批 + 第三批各五个 ✓ —— 手写的那几个是对的 ✓，
+**我写的模板**才有这个错 ✓）⇒ 全改了 ✓。
+
+**二、更要命的：helper 的标志有**三行**，而这十个脚本只取了两行 ✓。**
+
+| 行 | 内容 | 少了会怎样 |
+| --- | --- | --- |
+| 1 | `-DGGML_RMI_NO_SSE2 -ffp-contract=off` 等 | 源码层开关不生效 |
+| 2 | `-fno-tree-vectorize` | 编译器自动向量化 |
+| **3** | **`-DGGML_NATIVE=OFF -DGGML_AVX2=OFF …`（ggml 的 ISA 开关）** | **AVX2 层还在 ⇒ 不是标量 oracle** |
+
+⇒ 第 3 行才是**关掉 ggml 自己的向量后端**的那一行 ✓ —— `GGML_NATIVE=OFF` 少了它，
+cmake 照样传 `-march=native` ⇒ **基准 TU 里的 `#if defined(__AVX2__)` 分支照编** ✓
+⇒ 那 13 / 12 个 SIMD 调用就是这么来的 ✓。
+
+⇒ 而 helper **从来没说过要取第 3 行** ✓ —— 它的注释只写了「line 1 / line 2 /
+line 3」✓，**没说 caller 必须取** ✓ ⇒ 抄的人自然只抄了「标志」那两行 ✓
+⇒ **这就是 §4.87 的老问题又长了一只手**：不是「抄了一份口径」，是「**抄了口径的一半**」✓。
+
+⇒ ⇒ **全仓库 21 个用 helper 的脚本，只有一个（`shared/build_llama_oracle.sh`）
+真的取了第 3 行** ✓ —— 其余 20 个分成两类 ✓：
+
+- **13 个自己抄了一份 ISA 列表**（`dory` / `gemma4`×2 / `mellum` / `nemotron3_nano` /
+  `ovisocr3` / `qwen35` / `qwen_drive` / `holo4/27b` / `minicpm5_moe` /
+  `minicpmv` / `qwen3_tts` / `sage_a15`）⇒ 抄的那份**还各不相同**
+  （`nemotron3_nano` 的少了 `AMX` / `AVX512_VBMI` / `AVX512_VNNI` / `AVX_VNNI`
+  / `CPU_ALL_VARIANTS` ✓ —— 也就是说**它的标量构建其实一直不是标量的** ✓）；
+- **8 个（`holo4` / `intern_decision` / `jina_bert_v2` / `nanbeige` / `physbrain` /
+  `pr169` / `sage_a15` / `zdt`）取了第 3 行** ✓ —— 这才是对的写法 ✓。
+
+⇒ **修法**：helper 的第 3 行是**基线** ✓，各 builder 自己那份**留着** ✓ ——
+因为它们那份全是 `=OFF` ✓ ⇒ 两份取**并集** ⇒ **只可能更严，不可能更松** ✓
+⇒ 一个 builder 少抄一个开关，**不会**让它的标量构建比别人的松 ✓ ⇒ 这才是
+「一份口径」该有的形状 ✓（不是「不许有第二份」，是「**第二份只能更严**」✓）。
+
+⇒ 同时给 helper 的第 3 行**补上 `-DGGML_NATIVE=OFF`** ✓ —— 之前它不在里面，
+是因为 8 个用对的 builder **自己**都写了这一行 ✓ ⇒ 现在 helper **自足** ✓
+（新接的 builder 不用再自己知道这件事 ✓ ⇒ §4.91 那张表里「五种树形态」的
+成本**又降了一点** ✓）。
+
+⇒ **审计脚本因此多两条规则** ✓（都在 `scripts/oracle_scalar_audit.py` ✓）：
+1. **不许用 `printf '\n'` 取标志** ✓ —— 那条「用了 helper 却仍然编出 SSE2 oracle」
+   的路 ✓；
+2. **用了 helper 就必须取第 3 行** ✓ —— 那条「用了 helper 却仍然编出 AVX2 oracle」
+   的路 ✓。
+
+⇒ ⇒ **教训**：**「开关打上了」不等于「开关生效了」✓** —— 源码层改了、命令行的
+标志没进去、ISA 的开关没取 ⇒ 三个都能编出一个**看起来正常**的二进制 ✓。
+⇒ 唯一的判据是**量**：预处理后的 TU 里**还有没有那些 intrinsics** ✓。
+⇒ 而**判据要能自动化** ⇒ 所以那两条规则才写进审计脚本 ✓ —— 不然下一批
+「照着模板抄一遍」的时候，又会抄漏一行 ✓。
+
+**关联**：`tools/oracle/shared/scalar_oracle.sh`、`scripts/oracle_scalar_audit.py`、
+`tools/oracle/{dory,gemma4,mellum,nemotron3_nano,ovisocr3,qwen35,qwen_drive}/`、
+`tools/oracle/{holo4/27b,minicpm5_moe,minicpmv,qwen3_tts,sage_a15}/`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`。
