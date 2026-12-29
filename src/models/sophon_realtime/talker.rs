@@ -341,6 +341,9 @@ impl Talker {
                 template: None,
             });
         }
+        // The F16 projections keep their F32 activation; the regression
+        // test for that policy is
+        // `models::qwen3::trunk::tests::f16_projections_keep_f32_activations`.
         decoder.use_f32_f16_activations();
         Ok(Self {
             decoder,

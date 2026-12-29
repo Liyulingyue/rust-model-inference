@@ -1264,11 +1264,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       真实权重 oracle 仍待 Kandinsky 权重。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
 
-- [ ] **补齐 Sophon Talker 的 F16 投影回归测试**。构造覆盖注意力、FFN、可选 MoE
-      专家、输出投影和 `cls_score` 的 F16 测试数据，调用
-      `Qwen3Model::use_f32_f16_activations()` 后逐项断言 `keeps_f32_activation()`。
-      穷尽解构 `Qwen3LayerWeights`，让新增字段触发编译期检查。
-
 - [ ] **共享 weight-only CPU 投影的 F64 累加代价（Aion 端到端计时缺失）** —
       #233 为修 Sophon 的抵消问题，把共享 weight-only 投影的 CPU 点积从 SIMD
       `dot_f32` 换成八路 F64 累加 `dot_wide`（`src/ops/kernel/weight_only.rs`）。
@@ -1403,6 +1398,25 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       只跑一遍。但收益不确定：host↔device 往返很可能把 GPU 的优势吃掉（见上面
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
+
+- [ ] **17 个 oracle builder 在 x86-64 上编的还是 SSE2 oracle** — 名单在
+      `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 里（每条带理由）：
+      `dory` / `ernie_image` / `gemma4`（文本 + 音频）/ `holo4/27b` / `iq_types` /
+      `lfm2moe` / `longcat` / `mellum` / `minicpm5_moe` / `minicpmv` /
+      `nemotron3_nano` / `ovisocr3` / `qwen3_tts` / `qwen_drive` /
+      `qwen_image_2_1` / `z_image`。x86-64 的 SSE2 是基线且 ggml 自己的
+      `<immintrin.h>` 会把 `__SSE2__` 定义回来 ⇒ 命令行的 `-U__SSE2__` 是空的，
+      这些构建里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 走的仍是 SSE2 的
+      f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
+      **它们的记录多半是在 aarch64 上取的**（那里没有 SSE2 层）⇒ 记录本身不因此
+      失效，但**在 x86 上复跑它们拿不到同样的位级结论**。
+      做法：照 `physbrain` / `intern_decision` / `zdt` / `pr169` / `holo4` 这五个
+      现在的样子接到 `tools/oracle/shared/scalar_oracle.sh` 上，**默认档不动**
+      （默认档是那些记录取数时的构建，换默认等于换掉基准）⇒ 记录仍可复现，
+      而「标量模式」这个调试参照变成真的标量。
+      `ernie_image` / `z_image` / `qwen_image_2_1` 编的是 stable-diffusion.cpp 的
+      **ggml 子模块** ⇒ 源码级开关要打在子模块那棵树上，不能直接套用。
+      详见 [COMPLETED_NOTES §4.87](COMPLETED_NOTES.md)。
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)

@@ -101,8 +101,8 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   3. **自带 `RMI_ORACLE_SCALAR` 开关**：`holo4` / `intern_decision` / `physbrain` /
      `pr169` / `zdt`。原先只有 `-U__ARM_NEON`（在 ARM 上够用，在 x86 上不够），
      2026-12-08 补上了整组 x86 ISA 开关 + `-U__SSE2__` + 按 `$CC` 选的自动向量化
-     开关 ⇒ x86 上的「标量」现在是真的标量（实测：默认模式的二进制里有 19 415 处
-     ymm、1 135 处 FMA，标量模式全是 0）。
+     开关 ⇒ 但那个 `-U__SSE2__` **是空的**（见下），2026-12-29 起这五个脚本改成调用
+     共享的 `shared/scalar_oracle.sh` ⇒ 标量模式在 x86 上才是真的标量。
   4. **故意按主机 ISA 构建**：`iq_types`（比的就是同 ISA 的 kernel），不改。
 - **每个脚本里现在都写了为什么**，别再删。原先只有 `qwen35` 合规，其余只带
   `GGML_NATIVE=OFF`——在 x86 上那意味着 `INS_ENB=ON`，`GGML_SSE42/AVX/AVX2/FMA/
@@ -115,13 +115,24 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   定义 `__SSE2__`，于是命令行上的 `-U` 被抵消（预处理后的 TU 里 `ggml_vec_cvar_f32`
   仍然是 `_mm_shuffle_ps` 那条分支）。**要在源码里关**：
   `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))` + `-DGGML_RMI_NO_SSE2`。
-  已经是这个做法（源码级开关）的：`shared/build_llama_oracle.sh`
-  （`RMI_ORACLE_SCALAR=1`）、`nanbeige/build_oracle.sh`、`nemotron3_nano/build_oracle.sh`
-  与 `jina_bert_v2/build.sh`（本轮补上）。**仍然只带命令行 `-U__SSE2__`、也就是在 x86 上
-  还是 SSE2 oracle 的**：`dory` / `holo4` / `intern_decision` / `physbrain` / `pr169` /
-  `qwen_image_2_1` / `sage_a15` / `zdt`。这八个要不要逐个换，取决于各自的结论口径：
-  位级结论的脚本换完可能不再逐位相同（仓库侧跟的是 SSE2 归约），阈值结论的脚本换完
-  只会让数字更靠近参考（包络仍然成立）。逐个 arch 决定，仍待做。
+  已经是这个做法（源码级开关）的**全部实现现在只有一处**：
+  `tools/oracle/shared/scalar_oracle.sh`（配 `tools/oracle/shared/scalar_sse2.py`）——
+  开关、标志集、口径都在那里，`shared/build_llama_oracle.sh`、`nanbeige`、
+  `nemotron3_nano`、`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、
+  `pr169`、`zdt`、`qwen35`、`sage_a15` 都从它取标志 ⇒ 再抄一份就会漂。
+  **实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：预处理后的 TU 里
+  `ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的 SIMD 调用数
+  **标量模式 0 / 0，SSE2 模式 10 / 9** ⇒ 标量模式真的是标量。
+  **还有哪些脚本在 x86 上编的是 SSE2 oracle**：`scripts/oracle_scalar_audit.py`
+  现在是这件事的机器对账（CI 里跑）。名单与理由写在脚本的 `EXCEPTIONS` 里：
+  `dory` / `ernie_image` / `gemma4`（文本 + 音频）/ `holo4/27b` / `iq_types` /
+  `lfm2moe` / `longcat` / `mellum` / `minicpm5_moe` / `minicpmv` /
+  `nemotron3_nano` / `ovisocr3` / `qwen3_tts` / `qwen_drive` /
+  `qwen_image_2_1` / `z_image`。
+  `ernie_image` / `z_image` / `qwen_image_2_1` 编的是 stable-diffusion.cpp 的
+  **ggml 子模块**，源码级开关要打在子模块那棵树上，尚未接线。
+  这些脚本的记录多半是在 aarch64 上取的（那里没有 SSE2 层）⇒ 记录本身不因此失效，
+  但**在 x86 上复跑它们得不到同样的位级结论**。
   **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,
   but SSE/NEON not enabled` —— miniaudio 按架构而不是按宏决定 MP3 的 SIMD 路径），
   所以要编 mtmd 工具的脚本只能编 text path 的目标。

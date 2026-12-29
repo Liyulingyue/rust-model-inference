@@ -6361,6 +6361,124 @@ token IDs 也逐个相同（记录在 `tools/oracle/jina_bert_v2/verification.js
 `src/models/gemma_embedding/compute.rs`、`tests/embeddinggemma_300m.rs`、
 `docs/develop/SUPPORTED_MODELS.md`、`docs/develop/TODO.md`（TODO-017，已结案）。
 
+### 4.87 「标量模式」这个开关本身是空的：五个 builder 各自抄了一份口径，其中一份还是复制粘贴
+
+**现象**：`tools/oracle/{physbrain,intern_decision,zdt,pr169,holo4}/build.sh` 里
+的 `RMI_ORACLE_SCALAR=1` 分支写着「把 ISA 都关掉」，标志是
+`-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off` 加上整组
+`-DGGML_AVX=OFF` 之类。而 §4.85 已经查明：**命令行上的 `-U__SSE2__` 是空的** ——
+ggml 自己的 `ggml-cpu-impl.h` 包含 `<immintrin.h>`，那个头文件会自己定义
+`__SSE2__`，于是 `#elif defined(__SSE2__)` 的分支照旧编译。
+⇒ 那五个脚本的「标量模式」在 x86-64 上**仍然是 SSE2 oracle**：
+`ggml_vec_cvar_f32`（LayerNorm 的方差）与 `ggml_vec_soft_max_f32`（softmax 的分母）
+走的是 SSE2 的 f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
+
+**更糟的是它抄了四份**：源码级开关（`GGML_RMI_NO_SSE2`）的实现散在
+`shared/build_llama_oracle.sh`、`nanbeige/build_oracle.sh`、
+`jina_bert_v2/build.sh` 三份内联 python 里，标志集又散在五份几乎逐字相同的
+shell 片段里。§4.84 的教训（「同一份名单抄了三遍，三遍都不对」）在这里重演：
+**N 份副本就是 N 个会漂的地方**，而且漂了没人知道。
+
+**做法**：把「怎么编一个真的标量 oracle」收成**一处** ——
+`tools/oracle/shared/scalar_oracle.sh`（配 `tools/oracle/shared/scalar_sse2.py`）：
+
+- `scalar_sse2.py` 负责**在源码里**改守卫
+  （`defined(__SSE2__)` → `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))`），
+  两个方向都幂等 ⇒ 同一个 checkout 可以反复构建；
+- `scalar_oracle.sh` 负责把那层开关 + 整组 ISA 标志 + 按 `$CC` 选的自动向量化
+  开关一起吐出来（`scalar` 模式打补丁并吐标志，`default` 模式把补丁还原），
+  **标志集也只此一份**。
+
+⇒ 改用它的 builder：`shared/build_llama_oracle.sh`、`nanbeige`、
+`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、`pr169`、`zdt`、
+`qwen35`、`sage_a15`（后两个本轮新接）。
+**默认档不动**：那些记录是在 SSE2 oracle 上取的，换默认等于换掉它们已验证的
+基准 ⇒ 标量模式仍是**可选的调试参照**。但 `default` 模式现在会把源码层的开关
+**还原**，这样「先编过标量、再编默认」的复跑不会悄悄换掉基准。
+
+**实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：拿构建目录里
+`flags.make` 的**真实编译标志**去预处理 `ggml/src/ggml-cpu/vec.cpp`，数函数体里
+的 SIMD 调用：
+
+| 函数 | 标量模式（`-DGGML_RMI_NO_SSE2`） | 去掉这个宏 |
+| --- | --- | --- |
+| `ggml_vec_cvar_f32` | **0** | 10 |
+| `ggml_vec_soft_max_f32` | **0** | 9 |
+
+⇒ 标量模式真的是标量。**判据是预处理后的 TU，不是脚本里写了什么标志** ——
+脚本里可以写一百个 `-U__SSE2__`。
+
+**顺带修掉的一个同类谎言**：`nanbeige` 的 `RMI_ORACLE_SIMD=1` 模式号称「SIMD」，
+但源码级的开关是**无条件**打上的 ⇒ 那个「SIMD」构建其实仍然是标量回退。
+现在 `SIMD` 模式会先还原那层开关。
+
+**机器对账**：`scripts/oracle_scalar_audit.py`（CI 里跑，job `oracle-scalar-audit`）
+—— 规则就两条：编 ggml 的 builder 要么用共享开关，要么进脚本里那份**冻结**的
+`EXCEPTIONS` 名单（每条写清楚「它的记录是在 aarch64 上取的，x86 上编的是 SSE2
+oracle」）；`tools/oracle/shared/` 之外不许再出现第二份内联开关。
+⇒ 名单现在有 17 条（`dory` / `ernie_image` / `gemma4`×2 / `holo4/27b` /
+`iq_types` / `lfm2moe` / `longcat` / `mellum` / `minicpm5_moe` / `minicpmv` /
+`nemotron3_nano` / `ovisocr3` / `qwen3_tts` / `qwen_drive` /
+`qwen_image_2_1` / `z_image`）。其中 `ernie_image` / `z_image` /
+`qwen_image_2_1` 编的是 stable-diffusion.cpp 的 **ggml 子模块** ⇒ 源码级开关要
+打在子模块那棵树上，尚未接线。
+
+⇒ **教训**：
+1. **一个会被头文件抵消的标志，不是开关，是注释** —— 判据只有一个：预处理后的
+   TU 里还有没有那些 intrinsics。
+2. **「可选模式」最容易变成谎言**：默认档要保住已记录的基准（所以标量模式仍是
+   可选），但可选模式本身必须**真的**是它自称的那个东西。
+3. **口径要有一份，且要有机器盯着**：五份逐字相同的 shell 片段不是「一致」，
+   是「暂时一致」；本轮把它们收成一份，再用一道 CI 门禁挡住第二份。
+
+**关联**：`tools/oracle/shared/{scalar_oracle.sh,scalar_sse2.py,build_llama_oracle.sh}`、
+`tools/oracle/{nanbeige,jina_bert_v2,holo4,intern_decision,physbrain,pr169,zdt,qwen35,sage_a15}/`、
+`scripts/oracle_scalar_audit.py`、`.github/workflows/ci.yml`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`。
+### 4.88 F16 投影的「激活保持 F32」这条策略，原来没人盯：加一条**穷尽**的回归测试
+
+**这件事为什么重要**：Sophon Talker 的贪心语音 ID 依赖激活的舍入方式 ⇒ 它是仓库里
+唯一一个调用 `Qwen3Model::use_f32_f16_activations()` 的地方 ⇒ 那条策略一旦漏掉某个
+投影，Talker 的输出就会变，而**没有任何测试会红**。
+
+**策略本身是全的**（`src/models/qwen3/trunk/weights.rs`）：注意力
+（`wq/wk/wv/wo`）、FFN（`w_gate/w_up/w_down`）、MoE 专家
+（`moe_gate/moe_up/moe_down`）、输出投影（`output`）与分类头（`cls_score`）
+都调了 `kernel.use_f32_activation()` ⇒ F16 kernel 从 `PreparedF16` 变成
+`F32WhenUnbatched` ⇒ `keeps_f32_activation()` 为真。
+
+**缺的是测试**：那条策略是一个**手写的字段清单**，而 `Qwen3LayerWeights` 是会长的
+（新增一个投影字段 ⇒ 清单不会自动跟着长 ⇒ 新字段默默落在策略之外 ⇒ 它的激活被舍入到
+F16 ⇒ Talker 的语音 ID 变 ⇒ 没人知道）。
+
+**做法**（`src/models/qwen3/trunk/tests.rs`）：
+
+1. `f16_weight(n_in, n_out, seed)` —— 与既有的 `f32_weight` 并列的 F16 fixture
+   （`crate::ops::f32_to_f16` 转出来的小端字节 ⇒ `QuantizedTensor::from_bytes`
+   的 F16 分支 ⇒ `F16Kernel` ✓）。
+2. `f16_model()` —— 一份**穷尽**的 `Qwen3LayerWeights` 字面量：注意力、FFN、
+   一个 MoE 专家（`moe_gate/moe_up/moe_down` 都有）、输出投影与 `cls_score`
+   全是 F16。**穷尽在这里是编译期检查**：`Qwen3LayerWeights` 新增字段 ⇒ 这个字面量
+   编译不过 ⇒ 新字段不可能悄悄绕过策略（要绕过就得改这个 fixture，而改动的
+   地方写着「新增字段会在这里断」）。
+3. `f16_projections_keep_f32_activations` —— 先断言策略**之前**每个 F16 投影的
+   `keeps_f32_activation()` 为假（否则这条测试会在「策略本来就是空的」时也绿），
+   调 `use_f32_f16_activations()` 之后**逐项**断言为真。
+
+**验证过它抓得住**：把策略里的 `cls_score` 与 `moe_up` 两段删掉 ⇒ 测试立刻红在
+`moe_up[0] must keep the F32 activation` ⇒ 还原后绿 ✓。
+
+**放哪儿**：qwen3 trunk 的 `tests.rs`（策略的家 ✓，`f32_weight` 等 fixture 也在那儿 ✓），
+而不是 Sophon 那个模块 —— 那边的 fixture 要重建一遍才有同等覆盖 ✗。
+Talker 那一行调用点加了注释，指回这条测试 ✓。
+
+⇒ **教训**：**「一份手写的字段清单」就是一条没有护栏的策略**。它的正确性不该靠
+「写的时候记得全」，而该靠**新增字段编译不过**——枚举本身要是穷尽的，
+这样「漏了一个」与「多了一个」都会在编译期说话。
+
+**关联**：`src/models/qwen3/trunk/tests.rs`、`src/models/qwen3/trunk/weights.rs`、
+`src/models/sophon_realtime/talker.rs`、`src/ops/kernel/f16/mod.rs`、
+
 ### 4.89 三个 Qwen3-VL 开关在四个地方各读一遍：「什么算开」这条规则也要只有一份
 
 **问题**：`qwen3vl.weight_only_projections` / `qwen3vl.vulkan_f32_kv` /

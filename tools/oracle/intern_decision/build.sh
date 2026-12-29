@@ -27,23 +27,16 @@ if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     # only drops `-march=native`; ggml's own defaults stay on, so on x86
     # `GGML_SSE42`/`GGML_AVX`/`GGML_AVX2` -- and `GGML_FMA`/`GGML_F16C`
     # inside the x86 block -- still compile in, and the "scalar" oracle is
-    # a SIMD one. SSE2 is x86-64 baseline and no cmake flag turns it off,
-    # so it is undefined here as well: under SSE2 `ggml_vec_cvar_f32`
-    # reduces the LayerNorm variance in f32 with a vector order and
-    # `ggml_vec_soft_max_f32` reduces the softmax denominator the same way,
-    # while their scalar fallbacks reduce in f64.
-    flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off"
-    # The auto-vectorizer flags are compiler-specific: clang and gcc spell
-    # them differently.
-    if "${CC:-cc}" --version | grep -qi clang; then
-        flags="$flags -fno-vectorize -fno-slp-vectorize"
-    else
-        flags="$flags -fno-tree-vectorize"
-    fi
-    isa="-DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF"
-    isa="$isa -DGGML_F16C=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF"
-    isa="$isa -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF"
-    isa="$isa -DGGML_AMX=OFF"
+    # a SIMD one. SSE2 is x86-64 baseline and no cmake flag turns it off:
+    # under SSE2 `ggml_vec_cvar_f32` reduces the LayerNorm variance in f32
+    # with a vector order and `ggml_vec_soft_max_f32` reduces the softmax
+    # denominator the same way, while their scalar fallbacks reduce in f64.
+    # The switch therefore happens *in the source*, and the switch and the
+    # flag set live in one place -- tools/oracle/shared/scalar_oracle.sh --
+    # so every builder builds the same scalar oracle.
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "$1" scalar)
+    flags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
     # The mtmd tools are not built in scalar mode: they pull in the vendored
     # miniaudio, which picks its MP3 SIMD path by architecture rather than by
     # macro, so `-U__SSE2__` leaves the define set and the check failing
@@ -53,6 +46,11 @@ if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     targets="llama-eval-callback llama-tokenize"
     printf '%s\n' "scalar mode: the mtmd tools are skipped (vendored miniaudio needs SSE2)" >&2
     llamafile=OFF
+else
+    # The default build is the one the recorded baselines were taken against.
+    # On x86-64 that is an SSE2 oracle (the source switch is undone here, so
+    # a re-run after a scalar build does not silently move the baseline).
+    sh "$script_dir/../shared/scalar_oracle.sh" "$1" default
 fi
 # CPU numerical reference; quantized activations and approximate ops are not bitwise checks.
 cmake -S "$1" -B "$2" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \

@@ -311,6 +311,28 @@ jobs:
       - name: The architecture registry matches the code
         run: python3 scripts/arch_audit.py --check
 
+  oracle-scalar-audit:
+    name: oracle scalar build audit
+    # A "scalar oracle" is a llama.cpp / ggml build whose vector layers are
+    # all off, so it can be compared with the repository's `RMI_SCALAR=1`
+    # build check by check. On x86-64 that takes more than a flag: SSE2 is
+    # the baseline and ggml's own `<immintrin.h>` defines `__SSE2__` again,
+    # so the command-line `-U__SSE2__` is empty and the SSE2 branches --
+    # the vector-order LayerNorm and softmax reductions -- still compile in.
+    # The switch therefore has to happen in the source, and five builders
+    # used to carry their own copy of it while the rest had none.
+    #
+    # The check makes the switch live in exactly one place
+    # (`tools/oracle/shared/scalar_oracle.sh`), and makes every builder that
+    # still builds an SSE2 oracle an explicit, frozen entry with a reason.
+    #
+    # No toolchain: the script reads the build scripts as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The oracle builders use the shared scalar switch
+        run: python3 scripts/oracle_scalar_audit.py --check
+
   x86:
     name: x86 dispatch regressions
     # Ubuntu 26.04's loader requires F16C; this job also runs with it masked.
