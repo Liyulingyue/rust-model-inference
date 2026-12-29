@@ -1139,20 +1139,24 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         （挑一个 GPU 测试与 CPU 逐位测试**同二进制**的文件，例如 `tests/dory_q5_k_m.rs`
         与 `tests/qwen35_reference.rs`），确认「GPU 测试开设备 ⇒ 同二进制的 CPU 逐位
         测试被带跑」是否真的发生；确认后再决定加锁还是分进程。
-- [ ] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
-      `scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方（`.github/workflows/ci.yml`
-      的 `python` job 只调它）。2026-12-29 实测：`tools/` 下有 **124** 个测试文件，
-      脚本覆盖 **111** 个 ⇒ **13 个**没被跑到：
-      `tools/converter/{abot_world_iris/test_contract,ace_music/test_convert_ace_music,
-      dots_scribe/test_convert_dots_scribe,inkling2_dspark/test_convert_inkling2_dspark,
-      ocria/test_convert_ocria,paddleocr_vl/test_convert,underdog_woof/test_convert_underdog_woof,
-      voxcpm2/test_convert}.py`、
-      `tools/oracle/{abot_world_iris/test_compare,idol/test_report_geometry,
-      minicpmv/test_compare_text,vela3/test_compare_requests,vela3/test_d3_oracle}.py`。
-      **没有加进脚本是有原因的**：脚本的说明写着「有些是红的，而这个脚本必须一直是绿的」
-      ⇒ 要做的是**逐个跑一遍、把红的修绿或明确豁免**，然后再加进列表。
-      顺带：ci.yml 与脚本里那句「`tools/` 有 106 个测试文件、CI 点名 25 个、其余 81 个
-      从没跑过」也已经过期（现在 124 / 111 / 13）⇒ 这类数字要跟着量，别让它腐烂。
+- [x] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
+      2026-12-29 结案。`scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方
+      （`.github/workflows/ci.yml` 的 `python` job 只调它）。那 13 个**逐个跑过**：
+      **全部是绿的**（converter 那 8 个在 pytest 下全过；`minicpmv` 与 `vela3` 那 3 个
+      按**裸名导入** sibling（`import compare_text` / `from compare_requests import
+      compare`）⇒ 归 `unittest discover` 那组，不是 pytest 那组；`abot_world_iris`
+      与 `idol` 用绝对包导入 ⇒ 归 pytest 的目录组）⇒ **没有一条要豁免，也没有一条要修**。
+      ⇒ 全部进了列表：`tools/` 下 **127** 个测试文件，脚本覆盖 **127** 个。
+      **顺带把那句过期的数字也修了**：脚本头与 ci.yml 里那句「106 个文件 / 点名 25 个 /
+      其余 81 个」早就腐烂（现在 127 / 127），现在写的是**实测值**，而且**有门**：
+      新增 `scripts/tools_test_audit.py --check`（`arch_audit.py` 那个形状）——
+      ① `tools/` 下每个 `test_*.py` 都被**恰好一个**列表覆盖；② 列出的文件都存在、
+      列出的目录都真的有测试文件；③ 脚本头与 ci.yml 引用的两个数字与树一致。
+      CI 的 `python` job 加一步跑它 ⇒ **新加一个测试文件而没人进列表，会在 CI 上变红**。
+      **验过会红**：从列表里删掉一条 ⇒ 三条错误（uncovered + 两处数字过期）⇒ 退出码 1。
+      **本机实测**（Windows，`models/.venv`）：改动前后**失败集逐条相同**（16 条，全部是
+      Windows 特有的：`os.symlink` 要特权（WinError 1314）与 CRLF/LF 断言），而**多跑了
+      76 个测试 + 23 个 subtest** ⇒ 这 13 个文件此前一次都没跑过。
 
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
