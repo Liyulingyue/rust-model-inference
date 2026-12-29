@@ -622,7 +622,7 @@ unsafe fn all_finite_neon(values: &[f32]) -> bool {
         let x = vld1q_f32(values.as_ptr().add(i));
         let magnitude = vabsq_f32(x);
         let finite = vcltq_f32(magnitude, infinity);
-        if vmaxvq_u32(finite) != u32::MAX {
+        if vminvq_u32(finite) != u32::MAX {
             return false;
         }
         i += 4;
@@ -976,6 +976,19 @@ unsafe fn f32_slice_to_f16_avx2(src: &[f32], dst: &mut [u16]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_finite_checks_every_lane_and_the_tail() {
+        let mut values = [f32::MAX; 17];
+        assert!(super::all_finite(&values));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..values.len() {
+                values[i] = invalid;
+                assert!(!super::all_finite(&values), "accepted {invalid} at {i}");
+                values[i] = f32::MAX;
+            }
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn legacy_auto_requires_gpu_opt_in_before_initializing() {

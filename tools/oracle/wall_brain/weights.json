@@ -1,0 +1,145 @@
+{
+  "Wall-Brain-9B-0930-BF16.gguf": {
+    "architecture": "qwen35",
+    "bytes": 17920697824,
+    "file_type": 32,
+    "layout_sha256": "fb538a2fe8f051dc0c722ff8ec8b0f66f16efb6453923a8a868f6f29b160cc09",
+    "sha256": "368e9dae6c8c233e4da21683edbe88460c0961b6d126edabeec08d2bc86d2f84",
+    "types": {
+      "BF16": 250,
+      "F32": 177
+    }
+  },
+  "Wall-Brain-9B-0930-F16.gguf": {
+    "architecture": "qwen35",
+    "bytes": 17920697824,
+    "file_type": 1,
+    "layout_sha256": "80fb566cb7e00bb16ca912b7e0a3ddbc03c2ad3e2beaee9e19aef42ec9b4ed27",
+    "sha256": "88e7e0945d792f18725e4e9b5986134d04e74d951a47072960e5c41fb565e737",
+    "types": {
+      "F16": 250,
+      "F32": 177
+    }
+  },
+  "Wall-Brain-9B-0930-Q4_0.gguf": {
+    "architecture": "qwen35",
+    "bytes": 5051131360,
+    "file_type": 2,
+    "layout_sha256": "9f6bc3223377a9bd0233b4b9cbaf946a1e4128b24ef6874f0f1729c16ab17d42",
+    "sha256": "4b162d602e22897a047efb5caef89ae0637992493de6ef755937ef6121fe2e02",
+    "types": {
+      "F32": 177,
+      "Q4_0": 250
+    }
+  },
+  "Wall-Brain-9B-0930-Q4_1.gguf": {
+    "architecture": "qwen35",
+    "bytes": 5610677728,
+    "file_type": 3,
+    "layout_sha256": "276f79a23ff17404dbe9940599e4685719d044e1c2c73e0a955d14d01b205e48",
+    "sha256": "5fbcb370556812a5884d358d2b569ccadf40ba19ed5e0b84d0523dd08a802048",
+    "types": {
+      "F32": 177,
+      "Q4_1": 250
+    }
+  },
+  "Wall-Brain-9B-0930-Q4_K.gguf": {
+    "architecture": "qwen35",
+    "bytes": 5051131360,
+    "file_type": 14,
+    "layout_sha256": "c2754ab04938ea3f47e97a1fa24fd48c8e06fdfb1d4b1080dad6d41cae5a706d",
+    "sha256": "582a8117c36c52f280dcd1ff422a02994263bc6c7f35e43a641774a484d5ab2b",
+    "types": {
+      "F32": 177,
+      "Q4_K": 250
+    }
+  },
+  "Wall-Brain-9B-0930-Q4_K_M.gguf": {
+    "architecture": "qwen35",
+    "bytes": 5737244128,
+    "file_type": 15,
+    "layout_sha256": "33cbfac817da5d9622b82bbc47dc74db88c6d7c1b0b80ccc4335a737ddb681eb",
+    "sha256": "bebff20db50bce3ade968d4ccf12350eff3ccca8407de9b0012a69274a1c4bb0",
+    "types": {
+      "F32": 177,
+      "Q4_K": 209,
+      "Q6_K": 41
+    }
+  },
+  "Wall-Brain-9B-0930-Q5_K.gguf": {
+    "architecture": "qwen35",
+    "bytes": 6170224096,
+    "file_type": 16,
+    "layout_sha256": "c411a6803e54b91a12f49a5d5412afb32890b85d68f064a2a2677a377bd7c0a8",
+    "sha256": "7db7b242e7445053bf38d0dcbb52cb7769266e5739f8ab6cc8faa8d9b0012dce",
+    "types": {
+      "F32": 177,
+      "Q5_K": 250
+    }
+  },
+  "Wall-Brain-9B-0930-Q6_K.gguf": {
+    "architecture": "qwen35",
+    "bytes": 7359260128,
+    "file_type": 18,
+    "layout_sha256": "7d3b719ff72e7fc1c0277ec46528f48db6de55c5960d58d35c7887965ad0c2fe",
+    "sha256": "6f73c9f65fbeab17dc2146ce177ddab314a40444315ef16c176492e655b2fbd4",
+    "types": {
+      "F32": 177,
+      "Q6_K": 250
+    }
+  },
+  "Wall-Brain-9B-0930-Q8_0.gguf": {
+    "architecture": "qwen35",
+    "bytes": 9527502304,
+    "file_type": 7,
+    "layout_sha256": "393ecfcbced0357031418dbe815dce4abf79048f7f3a973c940177ee9f9ad826",
+    "sha256": "686cafcab4edaa5f5383e125de635f5ac5f8e2f415b3825a9a1826cbf7a45070",
+    "types": {
+      "F32": 177,
+      "Q8_0": 250
+    }
+  },
+  "mmproj-Wall-Brain-9B-0930-BF16.gguf": {
+    "architecture": "clip",
+    "bytes": 918165632,
+    "file_type": 32,
+    "layout_sha256": "0f43ebfc3f6765ac6792f67b89c8dc49fdc4b4bfbe9e0ad0c59c9ef9677d5388",
+    "sha256": "9527b79cc598d696810cfcabdc276b60764d0e000780df52ff480f4555a3f5ce",
+    "types": {
+      "BF16": 112,
+      "F32": 222
+    }
+  },
+  "mmproj-Wall-Brain-9B-0930-F16.gguf": {
+    "architecture": "clip",
+    "bytes": 918165632,
+    "file_type": 1,
+    "layout_sha256": "16f897b14131e110411be0eaa28f5c6663e80d1c6fb8efa230480399c00a2cec",
+    "sha256": "464100089dddd5612eb13b241810493da14f9b83546039e585640e633fab3205",
+    "types": {
+      "F16": 112,
+      "F32": 222
+    }
+  },
+  "mmproj-Wall-Brain-9B-0930-F32.gguf": {
+    "architecture": "clip",
+    "bytes": 1824061568,
+    "file_type": 0,
+    "layout_sha256": "32baaec3584d2c029d78c594d63e7951a2cfc36716ed0c8dccf439177898cdb9",
+    "sha256": "b62a31c9bba3017674916e1e3bfcd77cd88ac0c38fa116a84d9e3f4c2e931934",
+    "types": {
+      "F32": 334
+    }
+  },
+  "mmproj-Wall-Brain-9B-0930-Q8_0.gguf": {
+    "architecture": "clip",
+    "bytes": 891972608,
+    "file_type": 7,
+    "layout_sha256": "23ce1307ad2364275db7ad79d2eb2d1da67bb6971200559c99bb11a5887dd552",
+    "sha256": "ffd4803cd19122f3812a80165181bcb8e91497320955c961ce645535e418008f",
+    "types": {
+      "F32": 251,
+      "Q8_0": 83
+    }
+  }
+}
