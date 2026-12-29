@@ -202,9 +202,11 @@ fn clip(x: &mut [f32], scale: Option<&[f32]>, limit: f32) {
             *v *= s;
         }
     }
-    let gain = (limit / (dot_f32(x, x, x.len()).sqrt() + 1e-6)).min(1.0);
+    // The clip threshold is the floor of the L2 denominator.
+    let norm = (crate::ops::sum_sq_f32(x) as f32).sqrt();
+    let inverse = norm.max(limit).recip();
     for v in x {
-        *v *= gain;
+        *v = (*v * inverse) * limit;
     }
 }
 
@@ -689,14 +691,28 @@ impl<'m, 'a> Session<'m, 'a> {
             )?;
         }
         rms_norm_inplace(&mut ff, &layer.ffn_norm, cfg.eps);
-        let mut scores = self.project(&layer.router, &ff)?;
+        // Router scores decide which experts run. Use the shared dot product
+        // with independent SIMD accumulators for the long F32 rows.
+        let mut scores = if let Some(rows) = layer.router.kernel.f32_slice() {
+            rows.chunks_exact(cfg.width)
+                .map(|row| dot_f32(row, &ff, cfg.width))
+                .collect()
+        } else {
+            self.project(&layer.router, &ff)?
+        };
         sigmoid_inplace(&mut scores);
         let mut experts: Vec<_> = (0..cfg.experts)
             .map(|i| (i, scores[i] + layer.route_bias[i]))
             .collect();
         experts.sort_unstable_by(|(i, x), (j, y)| y.total_cmp(x).then_with(|| i.cmp(j)));
         let chosen = &experts[..cfg.routes];
-        let total = chosen.iter().map(|(i, _)| scores[*i]).sum::<f32>() + 1e-20;
+        let total = chosen
+            .iter()
+            .map(|(i, _)| f64::from(scores[*i]))
+            .sum::<f64>() as f32
+            + 1e-20;
+        let gate_inv = cfg.beta.recip();
+        let up_inv = cfg.up_beta.recip();
         let mut ffn = vec![0.0; cfg.width];
         for &(i, _) in chosen {
             let mut gate_up = self.project(&layer.gate_up[i], &ff)?;
@@ -707,9 +723,9 @@ impl<'m, 'a> Session<'m, 'a> {
             for (g, u) in gate.iter_mut().zip(up) {
                 let sigmoid = 1.0 / (1.0 + (-*g).exp());
                 *g = cfg.beta
-                    * (*g / cfg.beta).tanh()
+                    * (*g * gate_inv).tanh()
                     * sigmoid
-                    * (cfg.up_beta * (*u / cfg.up_beta).tanh());
+                    * (cfg.up_beta * (*u * up_inv).tanh());
             }
             let down = self.project(&layer.down[i], gate)?;
             let weight = (scores[i] / total) * cfg.route_scale * layer.down_scale[i];
@@ -812,7 +828,7 @@ impl<'m, 'a> Session<'m, 'a> {
                     if cfg.softcap > 0.0 {
                         logits
                             .iter_mut()
-                            .for_each(|x| *x = cfg.softcap * (*x / cfg.softcap).tanh());
+                            .for_each(|x| *x = cfg.softcap * (*x * cfg.softcap.recip()).tanh());
                     }
                     if logits.iter().any(|x| !x.is_finite()) {
                         return Err("Inkling 2 produced non-finite logits".into());
@@ -920,6 +936,18 @@ fn attention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_applies_channel_scale_before_bounding_the_norm() {
+        let mut x = [0.0003, 0.0002];
+        clip(&mut x, Some(&[1.0, 2.0]), 0.0005);
+        assert!((x[0] - 0.0003).abs() < 1e-9);
+        assert!((x[1] - 0.0004).abs() < 1e-9);
+
+        clip(&mut x, None, 0.00025);
+        assert!((x[0] - 0.00015).abs() < 1e-9);
+        assert!((x[1] - 0.0002).abs() < 1e-9);
+    }
 
     #[test]
     fn dynamic_convolution_uses_newest_first_but_fixed_taps_are_oldest_first() {
