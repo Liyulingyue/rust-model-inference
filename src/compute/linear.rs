@@ -1906,7 +1906,10 @@ mod tests {
         }));
         let mut gpu = LinearExecutor::new(
             ComputePolicy::Vulkan,
-            vec![LinearBinding::weight_only(&weight)],
+            vec![LinearBinding {
+                weight: &weight,
+                mode: LinearMode::WeightOnly,
+            }],
             1,
             pool(),
         )
