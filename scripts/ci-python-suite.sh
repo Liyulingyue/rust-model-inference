@@ -6,10 +6,13 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2026-12-29: `tools/` holds **124** test files and this script
-# covers **111** of them. The 13 it does not cover are listed in
-# `docs/develop/TODO.md`; adding them is its own job (some of them are
-# red, and this script is the place that would have to stay green).
+# Re-measured 2026-12-29: `tools/` holds **127** test files and this script
+# covers **127** of them. The 13 that were missing before that date are in
+# now -- each one was run first, and all thirteen were green.
+#
+# `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
+# a new test file under `tools/` has to be added here, and the audit says
+# so instead of letting it rot.
 #
 # Two runners, because the three groups import each other differently:
 #
@@ -43,6 +46,7 @@
 # `tools/scripts/acceptance_api.py`.
 #
 # A new test file under `tools/` has to be added here, or it is never run.
+# `scripts/tools_test_audit.py --check` is the gate that says so.
 #
 # Usage: scripts/ci-python-suite.sh [extra pytest arguments]
 #   CI_PYTHON   the interpreter to use (default: python3)
@@ -57,7 +61,9 @@ files=()
 while read -r name; do
   files+=("$name")
 done <<'LIST'
+tools/converter/abot_world_iris/test_contract.py
 tools/converter/abot_world_iris/test_convert.py
+tools/converter/ace_music/test_convert_ace_music.py
 tools/converter/aion/test_convert.py
 tools/converter/arktts/test_convert_arktts.py
 tools/converter/astronex_world/test_convert_astronex_world.py
@@ -68,6 +74,7 @@ tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
+tools/converter/dots_scribe/test_convert_dots_scribe.py
 tools/converter/drama3/test_convert.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
@@ -78,6 +85,7 @@ tools/converter/flux3/test_convert_flux3.py
 tools/converter/gliner/test_convert_boundary.py
 tools/converter/gliner/test_convert_gliner.py
 tools/converter/idol/test_convert_idol.py
+tools/converter/inkling2_dspark/test_convert_inkling2_dspark.py
 tools/converter/kandinsky_imagesr/test_convert.py
 tools/converter/kreflux_reward/test_convert.py
 tools/converter/laya/test_convert_laya.py
@@ -90,8 +98,10 @@ tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
 tools/converter/neohorse/test_convert_neohorse.py
 tools/converter/neutrino2/test_convert.py
+tools/converter/ocria/test_convert_ocria.py
 tools/converter/ocria/test_convert_ocria_layout.py
 tools/converter/ovisocr3/test_convert_ovisocr3.py
+tools/converter/paddleocr_vl/test_convert.py
 tools/converter/physbrain/test_convert_physbrain.py
 tools/converter/pivo/test_convert_pivo.py
 tools/converter/pjit/test_convert_pjit.py
@@ -105,6 +115,7 @@ tools/converter/sophon_realtime/test_convert.py
 tools/converter/sophon_realtime/test_talker.py
 tools/converter/thx02/test_convert_thx02.py
 tools/converter/timestral/test_convert_timestral.py
+tools/converter/underdog_woof/test_convert_underdog_woof.py
 tools/converter/unlimited_ocr/test_convert.py
 tools/converter/utils/test_bf16_q8_0.py
 tools/converter/utils/test_kquants.py
@@ -112,6 +123,7 @@ tools/converter/utils/test_model_metadata.py
 tools/converter/utils/test_quantize_gguf.py
 tools/converter/vibevoice/test_convert_vibevoice_asr.py
 tools/converter/vibevoice/test_convert_vibevoice_asr_original.py
+tools/converter/voxcpm2/test_convert.py
 tools/converter/wall_brain/test_convert.py
 tools/converter/wan21/test_convert.py
 tools/converter/wevisone_vl/test_convert_wevisone_vl.py
@@ -128,6 +140,8 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/abot_world_iris
+tools/oracle/idol
 tools/oracle/motubrain2
 tools/oracle/shared
 tools/oracle/sophon_realtime
@@ -159,6 +173,7 @@ tools/oracle/lfm3
 tools/oracle/mage_vl
 tools/oracle/ming_image
 tools/oracle/minicpm5_moe
+tools/oracle/minicpmv
 tools/oracle/nemotron_reuse
 tools/oracle/neutrino2
 tools/oracle/pjit
@@ -168,6 +183,7 @@ tools/oracle/sage_a15
 tools/oracle/sensenova_loop
 tools/oracle/timestral
 tools/oracle/unlimited_ocr
+tools/oracle/vela3
 tools/oracle/wan21
 UNITTEST_DIRS
 

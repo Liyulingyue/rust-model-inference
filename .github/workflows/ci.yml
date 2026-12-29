@@ -153,9 +153,11 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2026-12-29: `tools/` holds 124 test files and the script
-    # covers 111 of them. The 13 it does not cover are named in
-    # `docs/develop/TODO.md` (they are not in this job's scope yet).
+    # Re-measured 2026-12-29: `tools/` holds 127 test files and the script
+    # covers all 127 of them. The 13 that were missing before that date are
+    # in now. `scripts/tools_test_audit.py --check` is the gate that keeps
+    # it that way: a new test file under `tools/` that nobody adds to the
+    # list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -188,6 +190,12 @@ jobs:
           target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors onnx==1.23.2 pillow scipy einops transformers==5.2.0
           target/python-ci-venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
           CI_PYTHON=target/python-ci-venv/bin/python scripts/ci-python-suite.sh
+      # The list in the script above is explicit, so it is a list nobody
+      # checks -- a new test file under `tools/` would simply never run.
+      # The audit compares the list against the tree and fails when they
+      # disagree.
+      - name: Every tools/ test file is in the CI list
+        run: python3 scripts/tools_test_audit.py --check
 
   fmt:
     name: Rustfmt
