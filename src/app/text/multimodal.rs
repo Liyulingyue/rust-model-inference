@@ -1445,6 +1445,37 @@ pub(super) fn run_gemma4_capture_text(
     Err("Omni → TTS capture-text is not yet implemented for gemma4".into())
 }
 
+/// One sampling step of the Qwen3.5 hybrid decode loop.
+///
+/// The repetition penalty comes first -- it divides the logit of every token
+/// that has already been generated -- and then the step either takes the
+/// argmax (`temperature <= 0`) or draws from the temperature-scaled
+/// distribution.
+///
+/// The arithmetic is the one the decode loop has always used; this is a
+/// move, not a change. It is a separate function so that the penalty can be
+/// tested on fixed logits, the way the lfm2 and Spark samplers are.
+fn sample_qwen35_step(
+    logits: &mut [f32],
+    temperature: f32,
+    repetition_penalty: f32,
+    counts: &std::collections::HashMap<u32, u32>,
+) -> i32 {
+    if repetition_penalty != 1.0 && !counts.is_empty() {
+        crate::ops::sampling::apply_repetition_penalty(logits, counts, repetition_penalty);
+    }
+    if temperature <= 0.0 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i as i32)
+            .unwrap_or(0)
+    } else {
+        sample_token(logits, temperature)
+    }
+}
+
 pub(super) fn run_multimodal_with_video_ref(
     llm_source: &dyn TensorSource,
     model_path: &Path,
@@ -1556,6 +1587,17 @@ pub(super) fn run_multimodal_with_video_ref(
             "Only qwen35, qwen35moe, qwen3vl, and edge0 architectures are supported \
              for multimodal, got: {arch}"
         ));
+    }
+
+    // The speculative paths decode inside the session, which has no
+    // repetition penalty of its own, so a penalty asked for here would be
+    // dropped without a word. Say so instead of ignoring the flag.
+    if repetition_penalty != 1.0 && (mtp_draft > 0 || dspark_model.is_some() || ngram_draft > 0) {
+        return Err(
+            "--repetition-penalty is not supported with speculative decoding \
+             (--mtp-draft / --dspark-model / --ngram-draft)"
+                .into(),
+        );
     }
 
     // Ordinary Qwen projectors expand both the pad IDs and the embedding
@@ -2164,6 +2206,10 @@ pub(super) fn run_multimodal_with_video_ref(
     #[cfg(feature = "parity-trace")]
     let mut greedy_token_ids = Vec::with_capacity(max_tokens);
     let mut decoder = tokenizer.streaming_decoder(false);
+    // The repetition penalty counts the tokens generated so far; the prompt
+    // is not counted -- the same convention as the other decoders in the
+    // repository (`ops::sampling::apply_repetition_penalty`).
+    let mut penalty_counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     println!("\n--- Generation ---");
     let t_gen_start = std::time::Instant::now();
     let mut t_prompt = 0.0;
@@ -2229,9 +2275,10 @@ pub(super) fn run_multimodal_with_video_ref(
         } else {
             &decode_position[..]
         };
-        let logits = session.step(embeddings, n_tok, positions)?;
+        let mut logits = session.step(embeddings, n_tok, positions)?;
         // Parity debugging: top-10 logits per step when RUST_QWEN35_DEBUG_LOGITS
-        // is set (mirrors the other trunks).
+        // is set (mirrors the other trunks). The raw logits are printed, so
+        // the debug output does not change when a penalty is applied.
         if std::env::var("RUST_QWEN35_DEBUG_LOGITS").is_ok() {
             let mut idxs: Vec<(usize, f32)> =
                 logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
@@ -2260,16 +2307,15 @@ pub(super) fn run_multimodal_with_video_ref(
                 .ok_or("Qwen3.5 decode position overflow")?;
         }
 
-        let next_token = if temperature <= 0.0 {
-            logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i as i32)
-                .unwrap_or(0)
-        } else {
-            sample_token(&logits, temperature)
-        };
+        // The repetition penalty comes first: it divides the logit of every
+        // token that has already been generated, and then the step either
+        // takes the argmax or draws from the distribution.
+        let next_token = sample_qwen35_step(
+            &mut logits,
+            temperature,
+            repetition_penalty,
+            &penalty_counts,
+        );
         #[cfg(feature = "parity-trace")]
         greedy_token_ids.push(next_token as u32);
 
@@ -2294,6 +2340,9 @@ pub(super) fn run_multimodal_with_video_ref(
         std::io::Write::flush(&mut std::io::stdout()).ok();
 
         all_tokens.push(next_token);
+        if repetition_penalty != 1.0 && next_token >= 0 {
+            *penalty_counts.entry(next_token as u32).or_insert(0) += 1;
+        }
     }
 
     if mtp_draft > 0 && dspark_drafts == 0 {
@@ -2597,5 +2646,68 @@ mod tests {
                 "{arch}"
             );
         }
+    }
+
+    /// The speculative paths decode inside the session, which has no
+    /// repetition penalty of its own, so a penalty asked for there must be
+    /// rejected instead of being dropped silently.
+    #[test]
+    fn a_repetition_penalty_is_rejected_on_the_speculative_paths() {
+        for arch in ["qwen35", "qwen4exp"] {
+            let source = MetadataOnly(crate::core::tensor::MetaValue::String(arch.into()));
+            let result = run_multimodal_with_video_ref(
+                &source,
+                Path::new("model.gguf"),
+                None,
+                None,
+                None,
+                None,
+                "describe",
+                4,
+                0.0,
+                1,
+                1,
+                64,
+                2.0,
+                None,
+                None,
+                2,
+                None,
+                0,
+                crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
+                &crate::prompt::jinja::Options::default(),
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                "--repetition-penalty is not supported with speculative decoding \
+                 (--mtp-draft / --dspark-model / --ngram-draft)",
+                "{arch}"
+            );
+        }
+    }
+
+    /// The repetition penalty reaches the Qwen3.5 hybrid decode loop: the
+    /// token that was generated wins without the penalty and loses with it.
+    ///
+    /// The penalty counts the tokens generated so far -- the prompt is not
+    /// counted, the same convention as the other decoders in the repository.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_qwen35_step(&mut logits, 0.0, 1.0, &counts), 1);
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_qwen35_step(&mut logits, 0.0, 4.0, &counts), 2);
+    }
+
+    /// The default penalty (1.0) leaves the pick alone.
+    #[test]
+    fn the_default_repetition_penalty_is_a_no_op() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 3u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_qwen35_step(&mut logits, 0.0, 1.0, &counts), 1);
     }
 }
