@@ -2431,6 +2431,28 @@ mod tests {
     }
 
     #[test]
+    fn cli_request_checks_the_loaded_runtime_before_generation() {
+        use crate::app::text::cli_generation_request;
+        let runtime = tiny_hybrid_runtime("qwen35", 64);
+        let mut cli = CliOptions {
+            temperature: Some(0.75),
+            repetition_penalty: Some(1.2),
+            max_tokens: Some(7),
+            ..cli_defaults()
+        };
+        let request = cli_generation_request(vec![1], &cli, &runtime).unwrap();
+        assert_eq!(request.max_new_tokens, 7);
+        assert_eq!(request.sampling.temperature, 0.75);
+        assert_eq!(request.sampling.repetition_penalty, 1.2);
+        assert_eq!(request.sampling.seed, None);
+        cli.seed = Some(0);
+        assert_eq!(
+            cli_generation_request(vec![1], &cli, &runtime).unwrap_err(),
+            "--seed is not supported by qwen35"
+        );
+    }
+
+    #[test]
     fn sophon_preflight_counts_image_tokens_before_inference() {
         use super::*;
         use crate::core::tensor::{MetaValue, MetaValueType};

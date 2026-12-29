@@ -13,7 +13,7 @@ target/release-fast/rust-model-inference --model "$MODEL" --compute cpu \
     --prompt '请用两句话介绍一下深度学习。'
 ```
 
-CLI 和 HTTP 默认使用 GGUF 自带的 Jinja 模板并直接回答。`--thinking`（HTTP `enable_thinking: true`）使用思考模板。`--chat-template-file` 可以替换模板。`--bench` 对原始 `--prompt` 编码，可搭配 `--temp 0 --seed 42` 复现实验。温度采样默认使用模型的 top-p 设置。可以加上 `--temp 0.7 --top-k 32 --top-p 0.9 --seed 42` 限制候选词并固定随机种子。
+CLI 和 HTTP 默认使用 GGUF 自带的 Jinja 模板并直接回答。`--thinking`（HTTP `enable_thinking: true`）使用思考模板。`--chat-template-file` 可以替换模板。`--bench` 对原始 `--prompt` 编码。贪心解码用 `--temp 0`，结果与种子无关。温度采样默认使用模型的 top-p 设置，可以加上 `--temp 0.7 --top-k 32 --top-p 0.9 --seed 42` 限制候选词并固定随机种子。省略 `--seed` 时每次请求随机初始化，`--seed 0` 则固定使用 0。
 
 ```sh
 target/release-fast/rust-model-inference --model "$MODEL" --compute cpu \

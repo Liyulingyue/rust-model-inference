@@ -303,7 +303,7 @@ def audit() -> dict[str, dict]:
     """`<path>::<Type>` -> {"kind": ..., "options": [(field, type), ...]}."""
     found: dict[str, dict] = {}
     for path in source_files():
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
         text = read(path)
         names: list[tuple[str, str]] = []
         for match in DERIVE_RE.finditer(text):

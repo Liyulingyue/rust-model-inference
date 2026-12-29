@@ -235,6 +235,13 @@ Q8_0、F16 KV、严格 Vulkan 另运行 `check_voice.py "$B" "$G/edgeinstant-q8_
 | top-k 7 / top-p 0.8 | `In the quiet, misty` | `A vivid canvas of crimson,` |
 | top-k 1 / top-p 1.0 | `In the heart of the Whisper` | `A canvas of pure, vibrant` |
 
+> **2026-12-28 起本表里的采样文本是旧口径的**（TODO-117）：CPU 侧的
+> `sample_llama_cpp` 原先把温度加在 top_p 的 nucleus **之前**，而上游 llama.cpp
+> 的默认链是 `TOP_P → TEMPERATURE` ⇒ nucleus 用的是**未加温**的 softmax。
+> 改后（PR #477）与上游一致 ⇒ **带 nucleus 且温度 ≠ 1 的那几行文本会变**
+> （本机的温度是 0.8）。表里「CLI 与 HTTP 的输出相同」这个结论不变
+> （两侧走同一个 sampler）。
+
 复测 CLI 命令为 `--temp 0.8 --seed 42 --max-tokens 6 --threads 4 --max-context 512 --prefill-batch-size 64`，对显式设置附加 `--top-k`、`--top-p`。HTTP 对应字段为 `temperature`、`seed`、`max_tokens`、`top_k`、`top_p`。同一 CPU 样例的 `/v1/responses` 默认和限制设置也与 CLI 文本相同，返回的采样值分别为 0 / 1.0 和 7 / 0.8。两个配置的贪心 CLI 与合并前的二进制生成相同文本。严格 Vulkan 的服务器日志有实际 `decoder backend=Vulkan` 分发。
 
 裸 Thinker 的文本普通与分组 JEV 通过 CLI/HTTP 对拍，P(A) 分别为 0.9999957085 和 0.9999970198，选项均为 A。用同一服务分别请求 `/v1/jev/image` 与 `/v1/jev/image_grouped`，两次均返回 HTTP 400，错误为 `EdgeInstant media requires --mmproj`。投影器具备独立的 `ProjectorFamily::EdgeInstant`，其模型专用标记也用于拒绝与通用 Qwen 投影器的错配。
@@ -249,6 +256,7 @@ Q8_0、F16 KV、严格 Vulkan 另运行 `check_voice.py "$B" "$G/edgeinstant-q8_
 
 - Qwen4-35B-A3B UD-Q4_K_S 使用上一轮的两个提示、F32 KV、四线程、六步解码及相同的四项过滤检查点。英文 CPU/Auto 各 745 条，中文 CPU/Auto 各 950 条。总计 3390 条记录和 12,677,448 个 F32 元素，与独立 main 和上轮修订版的记录均逐位相同。Auto 的 12 次最终 HC 混合实际走 Vulkan。CPU/Auto 的全词表 logits 最大绝对误差 1.90735e-6、最大相对 RMSE 6.87416e-8，greedy IDs 全部相同。
 - MiniCPM5-15B-A2.5B Q4_K_M 使用 CPU、F32 KV、四线程、上下文 128，提示 `Write a short creative sentence about a fox.`，温度 0.8、seed 42、上限 5。三个设置（默认、显式 top-k 0、top-k 7 / top-p 0.8）的 CLI、HTTP chat、HTTP responses 在 main 与修订版的文本均为 `The fox slipped through the`。前两个设置返回 top-k 0、top-p 0.949999988079071，第三个返回 7、0.8。保留了 GGUF 的 nucleus 默认值。
+  > **同一口径提醒**（TODO-117，2026-12-28）：这条记录的文本 `The fox slipped through the` 来自旧的 nucleus 顺序（温度在前），改后与上游一致 ⇒ 文本会变；「三个设置的 CLI / HTTP chat / HTTP responses 一致」这个结论不变。
 - Qwen3-0.6B Q8_0 作为通用采样能力的调用方，CPU/F32 KV、温度 0、提示 `The capital of France is`、上限 4。main 与修订版的 CLI 生成文本和 HTTP chat 文本均为 `The capital of France`。
 
 继续使用 `validate.py` 和原 `fixtures.json` 回归 EdgeInstant Q8_0，F32 KV 测文本、图片的 CLI/HTTP 生成，F16 KV 测文本、图片、音频的 CLI/HTTP 生成以及普通和分组 JEV，音频另测 HTTP SSE。
