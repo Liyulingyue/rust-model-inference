@@ -6360,3 +6360,49 @@ token IDs 也逐个相同（记录在 `tools/oracle/jina_bert_v2/verification.js
 **关联**：`tools/oracle/jina_bert_v2/{build.sh,oracle.cpp,verify.py,verification.json,README.md}`、
 `src/models/gemma_embedding/compute.rs`、`tests/embeddinggemma_300m.rs`、
 `docs/develop/SUPPORTED_MODELS.md`、`docs/develop/TODO.md`（TODO-017，已结案）。
+
+### 4.89 三个 Qwen3-VL 开关在四个地方各读一遍：「什么算开」这条规则也要只有一份
+
+**问题**：`qwen3vl.weight_only_projections` / `qwen3vl.vulkan_f32_kv` /
+`qwen3vl.compensated_rms_norm` 这三个开关是 GGUF metadata，它们在**四个**地方被读到
+—— 权重路径（`uses_weight_only_projections`）、session 的设备分发、Vulkan 的
+`dense_shape`，以及 Sophon Talker 的 metadata 包装器。每个地方都自己写了一遍
+「只有布尔 `true` 才算开」：
+
+```rust
+matches!(source.metadata("qwen3vl.weight_only_projections"), Some(MetaValue::Bool(true)))
+```
+
+⇒ **规则有四份**。改一次规则要改四个地方；漏一个地方，那个地方的语义就与其他三个
+不同 —— 而这类差异**不会报错**，只会在某个模型上表现为「开关像是没生效」。
+
+**做法**：`Qwen3VlSwitches`（`src/models/qwen3/trunk/config.rs`）—— 一个类型化的
+配置，在**模型加载时解析一次**（`Qwen3Model::from_source` ✓），之后各处读的是
+`model.switches.*` ✓。规则（只有布尔 `true`）住在 `enabled()` 这一个函数里 ✓。
+
+⇒ 顺带得到一个**编译期**的性质：`Qwen3Model` 多了一个字段 ⇒ 任何手工构造
+`Qwen3Model` 的地方（测试 fixture ✓、Sophon Talker ✓）都必须显式给出这组开关 ⇒
+「忘了」从运行期的一条错误路径变成编译期的一条错误 ✓。
+
+**注意**：Sophon Talker 的包装器（`src/models/sophon_realtime/mod.rs`）是**提供**这些
+metadata 的一方（它按架构决定要不要回 `ENABLED` ✓），不是读的一方 ⇒ 它保持原样 ✓；
+Talker 那一侧从包装器解析 ✓（`talker.rs` ✓）。
+
+**测试**：`qwen3vl_switches_only_accept_the_boolean_true` —— 布尔 `true` 开 ✓；
+`Bool(false)` / `Uint32(1)` / `String("true")` / 缺键 全是关 ✓。
+
+**默认值判断**（`scripts/default_audit.py` 的 baseline ✓，`Qwen3VlSwitches` 记在
+那里 ✓）：零值 = 三个开关全关 ✓ —— 这正是「metadata 里没有这些键」时的含义 ✓
+⇒ 零值是**合法**的 ⇒ 派生的 `Default` 可以留 ✓（对比 `AukOptions` 那个
+`sway_sampling_coef` 派生成 `None` 而入口要 `Some(-1.0)` 的反例 ✓）。
+
+⇒ **教训**：**「什么算开」也是一份口径**，和「开关有哪些」一样。四处各写一遍
+`matches!(..., Some(Bool(true)))` 看着无害，等价于把规则抄了四遍 —— 与 §4.84
+（同一份名单抄三遍，三遍都不对）、§4.87（标量开关抄三份）是同一条规律：
+**N 份副本就是 N 个会漂的地方**。
+⇒ 差别只在于**漂了会不会被发现**：名单漂了会被对账门禁抓到 ✓，而「什么算开」漂了
+只会在某个模型上表现为「开关像是没生效」⇒ 这一类更要收到一处 ✓。
+
+**关联**：`src/models/qwen3/trunk/{config.rs,weights.rs,session.rs,tests.rs}`、
+`src/vulkan/qwen3.rs`、`src/models/sophon_realtime/talker.rs`、
+`docs/develop/TODO.md`（该条已结案并移出）。

@@ -659,10 +659,7 @@ impl<'model> Qwen3Session<'model> {
         let context = if projection_only {
             None
         } else if kv_format == KvFormat::F16
-            || matches!(
-                model.source.metadata("qwen3vl.vulkan_f32_kv"),
-                Some(crate::core::tensor::MetaValue::Bool(true))
-            )
+            || model.switches.vulkan_f32_kv
             // The resident decoder implements the F32 KV contract: the
             // cache keeps the values the CPU path would have kept, and the
             // attention reads them back in F32. It used to require an F16
@@ -1644,6 +1641,13 @@ mod vulkan_tests {
             tensors,
             f32_kv_opt_in,
         });
+        // The source was just swapped, so the switches have to follow it:
+        // they are resolved once at load time, and this fixture's source
+        // carries the opt-in only when `f32_kv_opt_in` is set.
+        model.switches = crate::models::qwen3::trunk::Qwen3VlSwitches {
+            vulkan_f32_kv: f32_kv_opt_in,
+            ..Default::default()
+        };
         model
     }
 
