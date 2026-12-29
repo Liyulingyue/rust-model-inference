@@ -37,39 +37,66 @@ for `The capital of France is`.
 
 | Weight format | CPU CLI / HTTP | Auto | Strict Vulkan | Alignment | Status |
 | --- | --- | --- | --- | --- | --- |
-| BF16 | passed | untested | untested | passed | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
+| BF16 | passed | untested | untested | 5/6 CPU | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
 | F32 | pending | pending | pending | pending | converter path present, real export not captured |
 | F16 | pending | pending | pending | pending | converter path present, real export not captured |
 | Q8_0 | pending | pending | pending | pending | converter path present, real export not captured |
-| Q4_K mixed | passed | passed | passed | passed | 18.0 GiB export, Q8_0 fallback for 1,152-wide expert down rows |
+| Q4_K mixed | passed | passed | passed | 3/6 each CPU and Vulkan | 17.6 GiB export, Q8_0 fallback for 1,152-wide expert down rows |
 | IQ4_NL | pending | pending | pending | pending | converter path present, real export not captured |
 
 The existing Inkling 2 device path offloads the output projection. Attention,
 short convolution, loop controllers, routing, and expert layers execute on the
 CPU. Q4_K Auto and strict Vulkan passed the CLI, HTTP JSON, SSE, and overflow
 checks with five and nine recorded output-projection submissions. Auto with a
-missing ICD fell back to CPU and passed the same checks. BF16 was aligned on
-CPU, while Q4_K was aligned on CPU and Vulkan against the pinned reference.
+missing ICD fell back to CPU and passed the same checks. We compared BF16 on
+CPU and Q4_K on CPU and Vulkan against the pinned reference.
 Strict Vulkan with the ICD hidden rejected startup with a nonzero exit.
 
-## Acceptance gates
+## Six-step replay
 
-Discrete contracts require exact architecture metadata, tensor names, shapes,
-storage types, tokenizer IDs, special tokens, and chat template. BF16 uses
-relative L2 ≤ 0.025, KL ≤ 0.01, and greedy-token agreement. Q4_K implementation
-alignment uses relative L2 ≤ 0.04, KL ≤ 0.01, and greedy-token agreement because
-the quantized path is lossy. The converter reports quantization loss against
-BF16 independently from implementation error against the pinned reference.
+The shared Inkling 2 comparator checks greedy IDs exactly and uses relative L2
+≤ 0.02 and KL ≤ 0.01 for floating-point logits. Each implementation consumed
+the same reference tokens. Each row compares Rust with llama.cpp on the same
+GGUF across all 200,058 active logits per step.
 
-The BF16 six-step CPU replay passed with maximum relative L2 `0.02023`, maximum
-KL `0.00214`, and six matching greedy IDs. Q4_K CPU and Vulkan both passed the
-implementation comparison with maximum relative L2 `0.03646`, maximum KL
-`0.00337`, and six matching greedy IDs. Q4_K versus BF16 on the same token
-history had maximum relative L2 `0.07693`, maximum KL `0.01599`, and six
-matching greedy IDs. Those latter values are quality-loss measurements, not
-bitwise alignment requirements.
+| Weights and device | Greedy matches | Within both tolerances | Max relative L2 | Max KL |
+| --- | --- | --- | --- | --- |
+| BF16 CPU | 6/6 | 5/6 | 0.02023 | 0.00214 |
+| Q4_K mixed CPU | 6/6 | 3/6 | 0.03646 | 0.00337 |
+| Q4_K mixed Vulkan | 6/6 | 3/6 | 0.03646 | 0.00337 |
+
+The earlier report raised the L2 limits to 0.025 and 0.04 after observing the
+results. The table uses the original comparator defaults. BF16 exceeded the
+L2 limit at step 1 and Q4_K at steps 0, 4 and 5 (zero-based). The cause of
+the implementation differences remains open.
+
+Quantization loss was measured by replaying the BF16 history in llama.cpp
+with Q4_K. The maximum relative L2 was 0.07693 and maximum KL was 0.01599.
+All six greedy IDs agreed.
+
+## Short decode benchmark
+
+Apple M4, 16 GiB, external SSD, Q4_K mixed, eight threads, F32 KV, one
+sequence. The five-token prompt above produced 33 greedy predictions. Replay
+used the same history throughout. Each cell shows the median of three runs.
+The first step includes prompt processing after model setup. Decode throughput
+divides the number of steps by their summed durations.
+
+| Path | First step (s) | Next 32 (tokens/s) | Last 16 (tokens/s) |
+| --- | ---: | ---: | ---: |
+| Rust CPU | 2.96 | 3.36 | 3.90 |
+| Rust Vulkan output projection | 3.90 | 2.96 | 3.05 |
+| llama.cpp CPU | 6.76 | 2.95 | 3.96 |
+
+The 17.6 GiB file exceeds physical memory and file cache state varied between
+runs. The llama.cpp probe used CPU, batched prompt, disabled flash attention
+and disabled repacking. Its step timer includes a local logits dump. The Rust
+release-fast oracle ran with parity dumps disabled. All three Vulkan traces
+recorded 33 output projections. The CPU handles the remaining layers.
 
 ## Outstanding evidence
+
+- Investigate the relative L2 outliers above and rerun the original gates.
 
 - Export and inspect F32, F16, Q8_0, and IQ4_NL GGUFs.
 - Run the six-step reference-fed logit matrix for the remaining formats.

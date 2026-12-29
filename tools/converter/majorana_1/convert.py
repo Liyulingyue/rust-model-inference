@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -191,6 +192,13 @@ def check_export(path: Path, source_template: str, outtype: str, config: dict) -
                 raise ValueError(f"{path}: expected {name} with dimensions {dims} and GGML type {qtype}")
 
 
+def _clean_staging(staging: Path) -> None:
+    # macOS may remove an AppleDouble sidecar when its payload is unlinked.
+    for path in staging.iterdir():
+        path.unlink(missing_ok=True)
+    staging.rmdir()
+
+
 def export(source: Path, output: Path, llama_cpp: Path, outtype: str, threads: int,
            quantizer: Path | None) -> None:
     if threads < 1:
@@ -213,15 +221,18 @@ def export(source: Path, output: Path, llama_cpp: Path, outtype: str, threads: i
         lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError as exc:
         raise ValueError(f"Another export is already publishing {output}") from exc
-    os.write(lock_fd, str(os.getpid()).encode())
-    os.close(lock_fd)
-    staging = output.with_name(f".{output.name}.staging")
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(lock.unlink, missing_ok=True)
+        with os.fdopen(lock_fd, "w") as handle:
+            handle.write(str(os.getpid()))
         if output.exists() or output.is_symlink():
             raise ValueError(f"Output already exists: {output}")
-        if staging.exists():
-            raise ValueError(f"Refusing to reuse existing export staging path: {staging}")
-        staging.mkdir()
+        staging = output.with_name(f".{output.name}.staging")
+        try:
+            staging.mkdir()
+        except FileExistsError as exc:
+            raise ValueError(f"Refusing to reuse existing export staging path: {staging}") from exc
+        cleanup.callback(_clean_staging, staging)
         candidate = staging / "export.gguf"
         direct = "bf16" if outtype in REQUANTIZE else outtype
         direct_output = staging / "base.gguf" if outtype in REQUANTIZE else candidate
@@ -239,22 +250,15 @@ def export(source: Path, output: Path, llama_cpp: Path, outtype: str, threads: i
             check_export(direct_output, template, "bf16", config)
             subprocess.run(quantize_command(quantizer, direct_output, candidate, outtype, threads), check=True)
         check_export(candidate, template, outtype, config)
-        if output.exists() or output.is_symlink():
-            raise ValueError(f"Output already exists: {output}")
-        # Some external macOS volumes keep AppleDouble sidecars for large files
-        # and can race a sidecar rename. Copy the validated payload while the
-        # publication lock is held, then remove the staging tree.
-        try:
-            shutil.copyfile(candidate, output)
-        except BaseException:
-            output.unlink(missing_ok=True)
-            raise
-    finally:
-        if staging.exists():
-            for path in staging.iterdir():
-                path.unlink(missing_ok=True)
-            staging.rmdir()
-        lock.unlink(missing_ok=True)
+        # Exclusive creation also protects a file created outside the lock.
+        with candidate.open("rb") as source_file:
+            destination = output.open("xb")
+            try:
+                with destination:
+                    shutil.copyfileobj(source_file, destination, length=8 * 1024**2)
+            except BaseException:
+                output.unlink(missing_ok=True)
+                raise
 
 
 def main() -> None:

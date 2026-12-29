@@ -51,10 +51,9 @@ format for both implementations. The exact tokenizer fixtures are the prompt
 `The capital of France is` and the Unicode fixture from
 `tools/oracle/inkling2/README.md`. Compare six full 200,058-value logits steps
 on the reference-fed token history. Token IDs and tokenizer IDs are exact
-checks. BF16 uses relative L2 ≤ 0.025, KL ≤ 0.01, and greedy-token agreement.
-Q4_K implementation alignment uses relative L2 ≤ 0.04, KL ≤ 0.01, and
-greedy-token agreement because that path is lossy. Quantized quality loss is
-reported against BF16 separately from implementation error.
+checks. The shared comparator uses relative L2 ≤ 0.02 and KL ≤ 0.01 for logits.
+It exits with status 1 on the recorded BF16 and Q4_K fixtures. See the per-step
+failures and the separate quantization measurement in [validation.md](validation.md).
 
 ```bash
 RMI_INKLING_MODEL=models/Majorana-1/gguf/Majorana-1-BF16.gguf \
