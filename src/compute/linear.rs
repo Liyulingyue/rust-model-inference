@@ -455,7 +455,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             {
                 return Ok(false);
             }
-            if !crate::ops::float::all_finite(input) {
+            if !crate::ops::float::all_finite_parallel(&self.pool, input) {
                 return Err(invalid("feed-forward input contains non-finite values"));
             }
             // The intermediate stays F32 on the device, so both projections
@@ -490,7 +490,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 runtime.feed_forward(up, down, input, rows, output, Some(self.pool.as_ref()));
             match attempt {
                 Ok(()) => {
-                    if crate::ops::float::all_finite(output) {
+                    if crate::ops::float::all_finite_parallel(&self.pool, output) {
                         return Ok(true);
                     }
                     // The device's numbers are not usable. The host's path
@@ -659,7 +659,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
         }
         let check_started = std::time::Instant::now();
-        if !crate::ops::float::all_finite(input) {
+        if !crate::ops::float::all_finite_parallel(&self.pool, input) {
             return Err(invalid("linear input contains non-finite values"));
         }
         super::profile::add_check(
@@ -881,7 +881,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 )?;
                 if outputs
                     .iter()
-                    .any(|output| !crate::ops::float::all_finite(output))
+                    .any(|output| !crate::ops::float::all_finite_parallel(&self.pool, output))
                 {
                     return Err(ComputeError::Device(
                         "linear produced non-finite output".into(),
@@ -946,7 +946,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
 
         if outputs
             .iter()
-            .any(|output| !crate::ops::float::all_finite(output))
+            .any(|output| !crate::ops::float::all_finite_parallel(&self.pool, output))
         {
             return Err(ComputeError::Device(
                 "linear produced non-finite output".into(),
