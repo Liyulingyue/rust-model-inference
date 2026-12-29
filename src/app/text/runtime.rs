@@ -227,15 +227,7 @@ pub(crate) fn media_capabilities_for(
     if !crate::models::minicpmo::matches(source) {
         return MediaCapabilities::load(source, vision, audio);
     }
-    if let Some(s) = audio {
-        crate::models::minicpmo::audio::validate(s)?;
-    }
-    Ok(
-        (vision.is_some() || audio.is_some()).then_some(MediaCapabilities {
-            audio: audio.is_some(),
-            video: vision.is_some(),
-        }),
-    )
+    crate::models::minicpmo::runtime::capabilities(vision, audio)
 }
 
 /// Whether a Vulkan request may carry images for `arch`.
@@ -329,9 +321,18 @@ pub(crate) fn build_text_runtime_with_media(
             "Qwen4 --mtp-draft requires --compute cpu or auto; strict Vulkan is unsupported".into(),
         );
     }
+    let omni = crate::models::minicpmo::matches(options.source.as_ref());
+    if !omni
+        && options
+            .mmproj
+            .as_deref()
+            .is_some_and(crate::models::minicpmo::is_projector)
+    {
+        return Err("MiniCPM-o vision projector requires a MiniCPM-o language model".into());
+    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
-        && !crate::models::minicpmo::matches(options.source.as_ref())
+        && !omni
         && !vulkan_allows_images(arch)
     {
         return Err(format!(
@@ -383,7 +384,9 @@ pub(crate) fn build_text_runtime_with_media(
         }
     }
     let _scope = policy.enter_legacy_scope();
-    let inner: Box<dyn TextRuntime> = if crate::app::text::uses_llama_trunk(arch) {
+    let inner: Box<dyn TextRuntime> = if omni {
+        Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?)
+    } else if crate::app::text::uses_llama_trunk(arch) {
         Box::new(LlamaTextRuntime::new(options)?)
     } else if matches!(
         arch,
@@ -756,7 +759,6 @@ pub struct Qwen3TextRuntime {
     options: RuntimeOptions,
     arch: String,
     media: Option<MediaCapabilities>,
-    minicpmo: bool,
     audio_cache: Option<(
         u64,
         Vec<crate::models::sophon_realtime::audio::AudioEmbeddings>,
@@ -779,19 +781,6 @@ impl Qwen3TextRuntime {
             .validate_text_arch(&arch_of(&options.source))?;
         let _scope = options.compute.enter_legacy_scope();
         let arch = arch_of(&options.source);
-        let minicpmo = crate::models::minicpmo::matches(options.source.as_ref());
-        if minicpmo
-            || options
-                .mmproj
-                .as_ref()
-                .is_some_and(|v| crate::models::minicpmo::is_projector(v.as_ref()))
-        {
-            crate::models::minicpmo::validate(
-                options.source.as_ref(),
-                &options.tokenizer,
-                options.mmproj.as_deref(),
-            )?;
-        }
         if arch == "mage_vl" {
             if let Some(vision) = &options.mmproj {
                 crate::models::mage_vl::validate_components(
@@ -800,17 +789,9 @@ impl Qwen3TextRuntime {
                 )?;
             }
         }
-        let decoder_tokenizer = if minicpmo {
-            Arc::new(crate::models::minicpmo::text_decoder_tokenizer(
-                options.source.as_ref(),
-                &options.tokenizer,
-            )?)
-        } else {
-            options.tokenizer.clone()
-        };
         let model = crate::models::qwen3::Qwen3Model::from_source(
             options.source.clone(),
-            decoder_tokenizer,
+            options.tokenizer.clone(),
             options.pool.clone(),
         )?;
         if options.compute == crate::compute::ComputePolicy::Vulkan {
@@ -831,7 +812,6 @@ impl Qwen3TextRuntime {
             options,
             arch,
             media,
-            minicpmo,
             audio_cache: None,
         })
     }
@@ -853,13 +833,12 @@ impl TextRuntime for Qwen3TextRuntime {
             options: self.options.clone(),
             arch: self.arch.clone(),
             media: self.media,
-            minicpmo: self.minicpmo,
             audio_cache: None,
         }))
     }
 
     fn context_length(&self) -> usize {
-        if self.arch == "mage_vl" || self.media.is_some() || self.minicpmo {
+        if self.arch == "mage_vl" || self.media.is_some() {
             self.options.capacity_for(self.model.config().n_ctx)
         } else {
             self.model.config().n_ctx
@@ -882,26 +861,6 @@ impl TextRuntime for Qwen3TextRuntime {
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<Option<usize>, String> {
-        if self.minicpmo {
-            if images.is_empty() {
-                crate::models::minicpmo::verify_images(token_ids, 0)?;
-                return Ok(None);
-            }
-            if self.mmproj.is_none() {
-                return Err("MiniCPM-o images require --mmproj".into());
-            }
-            let decoded = images
-                .iter()
-                .map(|b| crate::app::media::decode_image_bytes(b))
-                .collect::<Result<Vec<_>, _>>()?;
-            return crate::models::minicpmo::prompt_length(
-                &self.tokenizer,
-                token_ids,
-                &decoded,
-                self.context_length().saturating_sub(max_new_tokens),
-            )
-            .map(Some);
-        }
         let Some(media) = self.media else {
             return Ok(None);
         };
@@ -965,10 +924,6 @@ impl TextRuntime for Qwen3TextRuntime {
     ) -> Result<GeneratedText, String> {
         let _scope = self.options.compute.enter_legacy_scope();
         if request.video.is_some() {
-            if self.minicpmo {
-                let input = self.minicpmo_media(request, &[])?;
-                return self.generate_input(request, sink, input.as_input());
-            }
             let (ids, embeddings, deepstack, positions) =
                 self.prepare_video_prefill(request, &[])?;
             return self.generate_input(
@@ -986,7 +941,6 @@ impl TextRuntime for Qwen3TextRuntime {
         if self.options.compute == crate::compute::ComputePolicy::Vulkan
             && !request.images.is_empty()
             && !vulkan_allows_images(&self.arch)
-            && !self.minicpmo
         {
             return Err(format!(
                 "{} has no vision path; --mmproj/--image are not supported",
@@ -1052,14 +1006,6 @@ impl TextRuntime for Qwen3TextRuntime {
     }
 
     fn validate_audio_capability(&self) -> Result<(), String> {
-        if self.minicpmo {
-            return self
-                .options
-                .audio_mmproj
-                .as_deref()
-                .ok_or("MiniCPM-o requires --audio-mmproj".to_string())
-                .and_then(crate::models::minicpmo::audio::validate);
-        }
         self.audio_decoder().map(|_| ())
     }
 
@@ -1072,18 +1018,6 @@ impl TextRuntime for Qwen3TextRuntime {
         request: &GenerationRequest,
         audio: &[Vec<f32>],
     ) -> Result<(), String> {
-        if self.minicpmo {
-            self.validate_audio_capability()?;
-            let ids = crate::models::minicpmo::audio::expand(
-                &request.token_ids,
-                audio,
-                self.context_length().saturating_sub(request.max_new_tokens),
-            )?;
-            if request.video.is_some() {
-                return self.validate_video_context(request, &ids);
-            }
-            return self.validate_request(&ids, &request.images, request.max_new_tokens);
-        }
         let ids =
             self.audio_decoder()?
                 .validate(&request.token_ids, audio, request.max_new_tokens)?;
@@ -1101,10 +1035,6 @@ impl TextRuntime for Qwen3TextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.options.compute.enter_legacy_scope();
-        if self.minicpmo {
-            let input = self.minicpmo_media(request, audio)?;
-            return self.generate_input(request, sink, input.as_input());
-        }
         let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
             self.prepare_video_prefill(request, audio)?
         } else if request.images.is_empty() {
@@ -1134,10 +1064,6 @@ impl TextRuntime for Qwen3TextRuntime {
 
     fn audio_logits(&mut self, ids: &[u32], audio: &[Vec<f32>]) -> Result<Vec<f32>, String> {
         let _scope = self.options.compute.enter_legacy_scope();
-        if self.minicpmo {
-            let request = GenerationRequest::new(ids.to_vec(), 1);
-            return self.prefill_logits(self.minicpmo_media(&request, audio)?.as_input());
-        }
         let fingerprint = audio_fingerprint(audio);
         let cached = match self.audio_cache.take() {
             Some((hash, encoded)) if hash == fingerprint => Some(encoded),
@@ -1171,9 +1097,6 @@ impl TextRuntime for Qwen3TextRuntime {
     fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
         let _scope = self.options.compute.enter_legacy_scope();
         self.validate_request(&request.token_ids, &request.images, 1)?;
-        if self.minicpmo && request.video.is_some() {
-            return self.prefill_logits(self.minicpmo_media(request, &[])?.as_input());
-        }
         let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
             self.prepare_video_prefill(request, &[])?
         } else if request.images.is_empty() {
@@ -1203,9 +1126,6 @@ impl TextRuntime for Qwen3TextRuntime {
             return self.audio_logits(&request.token_ids, audio);
         }
         let _scope = self.options.compute.enter_legacy_scope();
-        if self.minicpmo {
-            return self.prefill_logits(self.minicpmo_media(request, audio)?.as_input());
-        }
         let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
             self.prepare_video_prefill(request, audio)?
         } else {
@@ -1234,16 +1154,6 @@ impl Qwen3TextRuntime {
             return Err("video input requires --mmproj with the vision component".into());
         }
         let video = request.video.as_deref().ok_or("missing video input")?;
-        if self.minicpmo {
-            if !request.images.is_empty() {
-                return Err("MiniCPM-o accepts video or still images in one request".into());
-            }
-            return crate::models::minicpmo::video::check_budget(
-                video.frames.len(),
-                ids.len(),
-                self.context_length().saturating_sub(request.max_new_tokens),
-            );
-        }
         let ids = sophon_realtime::video::expand_ids(&self.tokenizer, ids, video)?;
         self.validate_request(&ids, &request.images, request.max_new_tokens)
     }
@@ -1333,66 +1243,6 @@ impl Qwen3TextRuntime {
         Ok((ids, embeddings, deepstack, positions))
     }
 
-    fn minicpmo_media(
-        &self,
-        request: &GenerationRequest,
-        audio: &[Vec<f32>],
-    ) -> Result<crate::models::minicpmo::Prefill, String> {
-        let budget = self.context_length().saturating_sub(request.max_new_tokens);
-        let ids = if audio.is_empty() {
-            request.token_ids.clone()
-        } else {
-            self.validate_audio_capability()?;
-            crate::models::minicpmo::audio::expand(&request.token_ids, audio, budget)?
-        };
-        let mut prepared = if let Some(video) = &request.video {
-            self.validate_video_context(request, &ids)?;
-            crate::models::minicpmo::video::prepare(
-                &self.model,
-                &self.tokenizer,
-                self.mmproj
-                    .as_deref()
-                    .ok_or("Missing MiniCPM-o vision projector")?,
-                &ids,
-                &video.frames,
-                &self.pool,
-            )?
-        } else if request.images.is_empty() {
-            crate::models::minicpmo::Prefill {
-                embeddings: self.model.embed_tokens(&ids)?,
-                positions: crate::models::qwen3::qwen_text_positions(ids.len()),
-                tokens: ids,
-            }
-        } else {
-            let images = request
-                .images
-                .iter()
-                .map(|b| crate::app::media::decode_image_bytes(b))
-                .collect::<Result<Vec<_>, _>>()?;
-            crate::models::minicpmo::prepare(
-                &self.model,
-                &self.tokenizer,
-                self.mmproj
-                    .as_deref()
-                    .ok_or("MiniCPM-o images require --mmproj")?,
-                &ids,
-                &images,
-                &self.pool,
-                budget,
-            )?
-        };
-        if !audio.is_empty() {
-            prepared.inject_audio(
-                self.options
-                    .audio_mmproj
-                    .as_deref()
-                    .ok_or("Missing MiniCPM-o audio projector")?,
-                &self.pool,
-                audio,
-            )?;
-        }
-        Ok(prepared)
-    }
     fn audio_decoder(
         &self,
     ) -> Result<crate::models::sophon_realtime::audio::AudioDecoder<'_>, String> {
@@ -1422,40 +1272,7 @@ impl Qwen3TextRuntime {
             crate::KvLifecycle::Ephemeral,
             self.options.compute,
         )?;
-        let options_qwen3 = crate::models::qwen3::Qwen3GenerateOptions {
-            max_new_tokens: request.max_new_tokens,
-            temperature: request.sampling.temperature,
-            prefill_batch_size: self.options.prefill_batch_size,
-        };
-        let mut text = String::new();
-        let mut finish = Finish::Limit;
-        // `generate_streaming_until` already owns the decode loop + sampler;
-        // we only translate its boolean callback into `TokenSink`.
-        let sink = &mut *sink;
-        let generation = session.generate_streaming_until(
-            input,
-            options_qwen3,
-            request.sampling.repetition_penalty,
-            |chunk: &str| {
-                if chunk.is_empty() {
-                    return true;
-                }
-                text.push_str(chunk);
-                sink.push_text(chunk) == Flow::Continue
-            },
-        )?;
-        // The closure cannot report `Cancelled` back, so infer it from the
-        // shortfall: fewer ids than requested plus a stopped sink implies a
-        // client-side stop. `Eos` vs `Limit` is not distinguishable here and
-        // stays `Limit` (the wire encoder only maps `Stop`/`Length` anyway).
-        if generation.token_ids.len() < request.max_new_tokens {
-            finish = Finish::Eos;
-        }
-        Ok(GeneratedText {
-            text,
-            token_ids: generation.token_ids.clone(),
-            finish,
-        })
+        session.generate_request(input, request, self.options.prefill_batch_size, sink)
     }
 }
 
@@ -1475,27 +1292,6 @@ impl Qwen3TextRuntime {
             "image input requires a vision projector; start the server with --mmproj <path>"
                 .to_string()
         })?;
-        if self.minicpmo {
-            let images = images
-                .iter()
-                .map(|b| crate::app::media::decode_image_bytes(b))
-                .collect::<Result<Vec<_>, _>>()?;
-            let prepared = crate::models::minicpmo::prepare(
-                &self.model,
-                &self.tokenizer,
-                mmproj.as_ref(),
-                prompt_ids,
-                &images,
-                &self.pool,
-                self.options.capacity_for(self.model.config().n_ctx),
-            )?;
-            return Ok((
-                prepared.tokens,
-                Some(prepared.embeddings),
-                None,
-                prepared.positions,
-            ));
-        }
         let vision_start = self
             .tokenizer
             .special_token_id("vision_start")
@@ -3038,7 +2834,6 @@ mod tests {
             threads: 1,
             options,
             arch: "qwen3vl".into(),
-            minicpmo: false,
             media: Some(MediaCapabilities {
                 audio: false,
                 video: false,

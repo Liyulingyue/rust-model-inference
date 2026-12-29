@@ -59,7 +59,7 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
         DispatchMode::Yue2
     } else if options.song {
         DispatchMode::Song
-    } else if options.tts && options.edgeinstant_voice.is_none() && !options.has_token2wav() {
+    } else if options.tts && options.edgeinstant_voice.is_none() && options.tts_model.is_none() {
         DispatchMode::Tts
     } else if options.laya_request.is_some() {
         DispatchMode::Laya
@@ -1046,6 +1046,12 @@ fn main() {
     };
     let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
     let minicpmo = rust_model_inference::models::minicpmo::matches(source.as_ref());
+    if !minicpmo {
+        if let Err(error) = options.validate_postprocessor() {
+            app::run_or_exit(Err(error));
+            return;
+        }
+    }
     if options.audio_mmproj.is_some() && !sophon && !minicpmo {
         app::run_or_exit(Err(
             "--audio-mmproj requires a Sophon thinker or MiniCPM-o 4.5".into(),
@@ -1258,12 +1264,6 @@ fn main() {
         return;
     }
 
-    if options.has_token2wav() && !minicpmo {
-        app::run_or_exit(Err(
-            "Token2Wav requires the MiniCPM-o 4.5 language model".into()
-        ));
-        return;
-    }
     if minicpmo && tts_model.is_some() {
         app::run_or_exit(app::audio_chat::run_cli(
             source.clone(),
@@ -1276,16 +1276,19 @@ fn main() {
         && (audio.is_some() || video.is_some() || options.audio_mmproj.is_some())
         && !options.embedding
     {
-        if (audio.is_none() && video.is_none())
-            || (video.is_some() && image.is_some())
-            || (audio.is_some() && options.audio_mmproj.is_none())
-            || options.bench
-            || options.dump_logits
-            || options.profile
-        {
-            app::run_or_exit(Err(
-                "MiniCPM-o: pass --video or --audio with --audio-mmproj for text output".into(),
-            ));
+        let error = if options.bench || options.dump_logits || options.profile {
+            Some("audio/video generation is incompatible with --bench, --dump-logits and --profile")
+        } else if video.is_some() && image.is_some() {
+            Some("choose either --image or --video")
+        } else if audio.is_some() && options.audio_mmproj.is_none() {
+            Some("--audio requires --audio-mmproj")
+        } else if audio.is_none() && video.is_none() {
+            Some("pass --audio or --video when using --audio-mmproj without speech output")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            app::run_or_exit(Err(format!("MiniCPM-o 4.5: {error}")));
             return;
         }
         app::run_or_exit(app::audio_chat::run_cli(
@@ -1563,14 +1566,10 @@ fn main() {
                 && !options.dump_logits
                 && !options.profile))
     {
-        if minicpmo
-            && (video.is_some()
-                || audio.is_some()
-                || prompt.is_empty()
-                || options.chat_template.is_some())
-        {
+        if minicpmo && (prompt.is_empty() || options.chat_template.is_some()) {
             app::run_or_exit(Err(
-                "MiniCPM-o 4.5 image chat requires --prompt and its GGUF template".into(),
+                "MiniCPM-o 4.5 chat requires --prompt and the GGUF template (omit --chat-template)"
+                    .into(),
             ));
             return;
         }

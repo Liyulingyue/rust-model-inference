@@ -2717,8 +2717,11 @@ fn build_text_from_source(
             audio_mmproj.as_deref(),
         )?
     };
-    if crate::models::minicpmo::matches(source.as_ref()) {
+    let minicpmo = crate::models::minicpmo::matches(source.as_ref());
+    if minicpmo {
         crate::models::minicpmo::validate(source.as_ref(), &tokenizer, mmproj.as_deref())?;
+    } else {
+        options.validate_postprocessor()?;
     }
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
@@ -2761,15 +2764,14 @@ fn build_text_from_source(
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp)
     .with_audio_mmproj(audio_mmproj);
-    let omni_voice =
-        if crate::models::minicpmo::matches(source.as_ref()) && options.tts_model.is_some() {
-            Some(crate::app::minicpmo::load(
-                runtime_options.clone(),
-                options,
-            )?)
-        } else {
-            None
-        };
+    let omni_voice = if minicpmo && options.tts_model.is_some() {
+        Some(crate::app::minicpmo::load(
+            runtime_options.clone(),
+            options,
+        )?)
+    } else {
+        None
+    };
     let edge_voice = options
         .edgeinstant_voice
         .as_deref()
@@ -2838,7 +2840,7 @@ fn build_text_from_source(
         jinja: options.jinja
             || media.is_some()
             || template_text
-            || crate::models::minicpmo::matches(source.as_ref())
+            || minicpmo
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
             || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
@@ -2905,9 +2907,6 @@ fn build_text_from_source(
     };
     if let Some(voice) = omni_voice {
         return Ok(Backend::MiniCpmO(MiniCpmOBackend { text, voice }));
-    }
-    if options.has_token2wav() {
-        return Err("Token2Wav requires MiniCPM-o 4.5".into());
     }
     if options.tts_model.is_some() {
         if text.media.is_none() {
@@ -3585,14 +3584,14 @@ pub fn run_server() {
             let text = &backend.text;
             let mut router = router.merge(api::text_backend_routes(text)).route(
                 "/v1/audio/speech",
-                post(voice::speech).layer(axum::extract::DefaultBodyLimit::max(
+                post(voice::minicpmo_speech).layer(axum::extract::DefaultBodyLimit::max(
                     crate::app::minicpmo::VOICE_MESSAGE_LIMIT,
                 )),
             );
             if backend.voice.audio.is_some() {
                 router = router
-                    .route("/v1/realtime", get(voice::realtime))
-                    .route("/v1/duplex", get(voice::realtime));
+                    .route("/v1/realtime", get(voice::minicpmo_realtime))
+                    .route("/v1/duplex", get(voice::minicpmo_realtime));
             }
             if !text.media.is_some_and(|m| m.audio) {
                 // A spoken answer can start from text or an image without an audio tower.

@@ -3,13 +3,13 @@
 use super::{
     audio,
     speech::{Speech, Talker},
-    video, Prefill, WIDTH,
+    Prefill, WIDTH,
 };
 use crate::compute::ComputePolicy;
 use crate::core::scratchpad::{KvFormat, KvLifecycle};
 use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::EncodeOptions;
-use crate::models::qwen3::{qwen_text_positions, Qwen3Input, Qwen3Model, Qwen3Session};
+use crate::models::qwen3::{Qwen3Input, Qwen3Model, Qwen3Session};
 use crate::ops::generation_runtime::{Flow, GenerationRequest, TokenSink};
 use crate::ops::{argmax, sample_top_k};
 use rand::{Rng, SeedableRng};
@@ -63,18 +63,16 @@ impl VoiceEngine {
     }
 
     pub(super) fn session(&self) -> Result<Qwen3Session<'_>, String> {
-        let new = if crate::ops::scalar_mode() {
-            Qwen3Session::new_with_projection_compute
-        } else {
-            Qwen3Session::new_with_compute
-        };
-        new(
-            &self.llm,
-            self.capacity,
-            self.kv,
-            KvLifecycle::Ephemeral,
-            self.compute,
-        )
+        if crate::ops::scalar_mode() {
+            return Qwen3Session::new_with_projection_compute(
+                &self.llm,
+                self.capacity,
+                self.kv,
+                KvLifecycle::Ephemeral,
+                self.compute,
+            );
+        }
+        super::runtime::session(&self.llm, self.capacity, self.kv, self.compute)
     }
 
     pub(super) fn tokens(&self, text: &str, special: bool) -> Vec<u32> {
@@ -104,61 +102,18 @@ impl VoiceEngine {
 
     pub(super) fn input(
         &self,
-        mut ids: Vec<u32>,
+        ids: Vec<u32>,
         clips: &[Vec<f32>],
         images: &[image::DynamicImage],
         frames: Option<&[image::RgbImage]>,
         budget: usize,
     ) -> Result<Prefill, String> {
-        if !clips.is_empty() {
-            ids = audio::expand(&ids, clips, budget)?;
+        super::runtime::Projectors {
+            llm: &self.llm,
+            vision: self.vision.as_deref(),
+            audio: self.audio.as_deref(),
         }
-        if ids.len() > budget {
-            return Err("MiniCPM-o speech prompt exceeds context budget".into());
-        }
-        let vision = || {
-            self.vision
-                .as_deref()
-                .ok_or("Missing MiniCPM-o vision projector")
-        };
-        let mut prefill = if let Some(frames) = frames {
-            video::check_budget(frames.len(), ids.len(), budget)?;
-            video::prepare(
-                &self.llm,
-                &self.llm.tokenizer,
-                vision()?,
-                &ids,
-                frames,
-                &self.llm.pool,
-            )?
-        } else if !images.is_empty() {
-            super::prepare(
-                &self.llm,
-                &self.llm.tokenizer,
-                vision()?,
-                &ids,
-                images,
-                &self.llm.pool,
-                budget,
-            )?
-        } else {
-            super::verify_images(&ids, 0)?;
-            Prefill {
-                positions: qwen_text_positions(ids.len()),
-                embeddings: self.llm.embed_tokens(&ids)?,
-                tokens: ids,
-            }
-        };
-        if !clips.is_empty() {
-            prefill.inject_audio(
-                self.audio
-                    .as_deref()
-                    .ok_or("MiniCPM-o voice prompts require --audio-mmproj")?,
-                &self.llm.pool,
-                clips,
-            )?;
-        }
-        Ok(prefill)
+        .prepare(ids, clips, images, frames, budget)
     }
 
     pub(crate) fn synthesize(

@@ -11,6 +11,8 @@ pub(crate) mod conversation;
 #[cfg(feature = "vulkan")]
 mod device;
 pub(crate) mod duplex;
+pub(crate) mod prompt;
+pub(crate) mod runtime;
 pub(crate) mod speech;
 pub mod video;
 mod vision;
@@ -56,14 +58,6 @@ pub fn text_decoder_tokenizer(
             source.metadata(key).cloned()
         }
     })
-}
-
-pub fn media_arch<'a>(s: &dyn TensorSource, arch: &'a str) -> &'a str {
-    if matches(s) {
-        video::PROFILE
-    } else {
-        arch
-    }
 }
 
 pub fn user_prompt(
@@ -434,7 +428,7 @@ mod tests {
     #[ignore = "requires the pinned Q4_K_M language GGUF"]
     fn greedy_against_llama_cpp() {
         use crate::format::ggufrs::{open_model_source, ComponentRole};
-        use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input, Qwen3Session};
+        use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input};
         use crate::prompt::jinja::{render_tokens, template_from_source, ChatMessage};
         let path = std::env::var_os("MINICPMO_LLM").unwrap();
         let source: Arc<dyn TensorSource> =
@@ -472,7 +466,13 @@ mod tests {
         let decoder = Arc::new(text_decoder_tokenizer(source.as_ref(), &t).unwrap());
         let model =
             Qwen3Model::from_source(source, decoder, Arc::new(ComputePool::new(8))).unwrap();
-        let mut session = Qwen3Session::new(&model, 512).unwrap();
+        let mut session = runtime::session(
+            &model,
+            512,
+            crate::core::scratchpad::KvFormat::F16,
+            crate::compute::ComputePolicy::legacy(),
+        )
+        .unwrap();
         let positions = qwen_text_positions(prompt.len());
         let answer = session
             .generate(

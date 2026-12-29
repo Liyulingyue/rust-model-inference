@@ -225,13 +225,13 @@ impl Qwen3Model {
             options.max_new_tokens,
             self.config.n_ctx,
         )?;
-        let mut session = Qwen3Session::new_with_compute_cached(
+        let mut session = Qwen3Session::new_with_plan(
             self,
             capacity,
             KvFormat::F16,
             KvLifecycle::Ephemeral,
             ComputePolicy::legacy(),
-            Some(&mut *cache),
+            super::session::DevicePlan::Cached(cache),
         )?;
         let result = session.generate_with_asr_trace(input, options, true, repetition_penalty);
         if result.is_ok() {

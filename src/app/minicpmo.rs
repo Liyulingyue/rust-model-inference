@@ -10,6 +10,51 @@ const MAX_REFERENCE_BYTES: usize = 2 * 1024 * 1024;
 // Allow the Base64 expansion and JSON envelope of a 2 MiB reference WAV.
 pub(super) const VOICE_MESSAGE_LIMIT: usize = 3 * 1024 * 1024;
 
+fn token2wav_files(root: &std::path::Path, duplex: bool) -> Result<Option<Vec<u32>>, String> {
+    let missing: Vec<_> = [
+        "encoder.gguf",
+        "flow_extra.gguf",
+        "flow_matching.gguf",
+        "hifigan2.gguf",
+        "prompt_cache.gguf",
+    ]
+    .into_iter()
+    .filter(|name| !root.join(name).is_file())
+    .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "MiniCPM-o --tts-mmproj {} is missing {}",
+            root.display(),
+            missing.join(", ")
+        ));
+    }
+    let mask = root.join("tokenizer_config.json");
+    if mask.try_exists().map_err(|e| e.to_string())? {
+        #[derive(serde::Deserialize)]
+        struct Tokenizer {
+            bad_token_ids: Vec<u32>,
+        }
+        let mut ids = serde_json::from_reader::<_, Tokenizer>(std::io::BufReader::new(
+            std::fs::File::open(mask).map_err(|e| e.to_string())?,
+        ))
+        .map_err(|e| format!("Invalid MiniCPM-o tokenizer_config.json: {e}"))?
+        .bad_token_ids;
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != 6965 || ids.last().is_some_and(|&id| id >= 151643) {
+            return Err(format!(
+                "MiniCPM-o 4.5 tokenizer_config.json expects 6965 distinct bad_token_ids below 151643, got {} distinct IDs (largest {}). Use the tokenizer from the same release.",
+                ids.len(), ids.last().map_or_else(|| "none".into(), u32::to_string)
+            ));
+        }
+        Ok(Some(ids))
+    } else if duplex {
+        Err("Duplex requires the original tokenizer_config.json in --tts-mmproj".into())
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) fn load(opts: RuntimeOptions, options: &CliOptions) -> Result<Arc<VoiceEngine>, String> {
     if options.top_k.is_some()
         || options.top_p.is_some()
@@ -47,8 +92,8 @@ pub(super) fn load(opts: RuntimeOptions, options: &CliOptions) -> Result<Arc<Voi
     let root = options
         .tts_mmproj
         .as_deref()
-        .filter(|p| p.is_dir())
         .ok_or("--tts-mmproj must be the token2wav-gguf directory")?;
+    let forbidden = token2wav_files(root, options.duplex)?;
     let open = |name: &str| {
         open_model_source(&root.join(name), ComponentRole::Mmproj)
             .map(Arc::from)
@@ -77,28 +122,6 @@ pub(super) fn load(opts: RuntimeOptions, options: &CliOptions) -> Result<Arc<Voi
             "Voice cloning requires --audio-mmproj and token2wav-gguf/reference.gguf".into(),
         );
     }
-    let mask = root.join("tokenizer_config.json");
-    let forbidden = if mask.try_exists().map_err(|e| e.to_string())? {
-        #[derive(serde::Deserialize)]
-        struct Tokenizer {
-            bad_token_ids: Vec<u32>,
-        }
-        let mut ids = serde_json::from_reader::<_, Tokenizer>(std::io::BufReader::new(
-            std::fs::File::open(mask).map_err(|e| e.to_string())?,
-        ))
-        .map_err(|e| format!("Invalid MiniCPM-o tokenizer_config.json: {e}"))?
-        .bad_token_ids;
-        ids.sort_unstable();
-        ids.dedup();
-        if ids.len() != 6965 || ids.iter().any(|&id| id >= 151643) {
-            return Err("Invalid MiniCPM-o bad_token_ids".into());
-        }
-        Some(ids)
-    } else if options.duplex {
-        return Err("Duplex requires the original tokenizer_config.json in --tts-mmproj".into());
-    } else {
-        None
-    };
     let llm = Qwen3Model::from_source(
         opts.source.clone(),
         opts.tokenizer.clone(),
@@ -191,6 +214,35 @@ pub(super) fn seed(options: &CliOptions) -> Result<u64, String> {
 mod tests {
     use super::*;
     use crate::format::wav::encode_wav_pcm16_channels;
+
+    #[test]
+    fn token2wav_reports_incomplete_components_and_tokenizer_version() {
+        let dir = std::env::temp_dir().join(format!("minicpmo-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("flow_matching.gguf"), []).unwrap();
+        let err = token2wav_files(&dir, false).unwrap_err();
+        for name in [
+            "encoder.gguf",
+            "flow_extra.gguf",
+            "hifigan2.gguf",
+            "prompt_cache.gguf",
+        ] {
+            assert!(err.contains(name));
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(token2wav_files(&dir, false).unwrap(), None);
+        assert!(token2wav_files(&dir, true)
+            .unwrap_err()
+            .contains("tokenizer_config.json"));
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            br#"{"bad_token_ids":[2,2,151643]}"#,
+        )
+        .unwrap();
+        let err = token2wav_files(&dir, true).unwrap_err();
+        assert!(err.contains("6965") && err.contains("2 distinct IDs (largest 151643)"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reference_wav_is_bounded_and_resampled_locally() {

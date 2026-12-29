@@ -404,6 +404,16 @@ pub struct Qwen3Session<'model> {
     pub(super) fail_cpu_prefill_after_layer: Option<usize>,
 }
 
+/// How an independent generation obtains its immutable device weights.
+/// A streaming caller opts into mapped weights and the fast integrated-GPU
+/// tier, retaining projection offload when Auto cannot run the full decoder.
+#[cfg(feature = "vulkan")]
+pub(in crate::models) enum DevicePlan<'a> {
+    Upload,
+    Cached(&'a mut Option<Qwen3DeviceCache>),
+    Streaming,
+}
+
 /// A reusable resident decoder arena for independent generations of one model.
 #[cfg(feature = "vulkan")]
 pub(crate) struct Qwen3DeviceCache {
@@ -532,30 +542,29 @@ impl<'model> Qwen3Session<'model> {
         lifecycle: KvLifecycle,
         compute_policy: ComputePolicy,
     ) -> Result<Self, String> {
-        Self::new_with_compute_cached(
+        Self::new_with_plan(
             model,
             capacity,
             kv_format,
             lifecycle,
             compute_policy,
             #[cfg(feature = "vulkan")]
-            None,
+            DevicePlan::Upload,
         )
     }
 
-    pub(super) fn new_with_compute_cached(
+    pub(in crate::models) fn new_with_plan(
         model: &'model Qwen3Model,
         capacity: usize,
         kv_format: KvFormat,
         lifecycle: KvLifecycle,
         compute_policy: ComputePolicy,
-        #[cfg(feature = "vulkan")] cache: Option<&mut Option<Qwen3DeviceCache>>,
+        #[cfg(feature = "vulkan")] plan: DevicePlan<'_>,
     ) -> Result<Self, String> {
-        // Speech, scoring and ordinary requests can each create a fresh session.
         #[cfg(feature = "vulkan")]
-        let minicpmo = compute_policy != ComputePolicy::Cpu
-            && !crate::ops::scalar_mode()
-            && crate::models::minicpmo::matches(model.source.as_ref());
+        let streaming = matches!(plan, DevicePlan::Streaming)
+            && compute_policy != ComputePolicy::Cpu
+            && !crate::ops::scalar_mode();
         let projection_only = model.config.architecture == crate::models::mage_vl::ARCH;
         if projection_only {
             compute_policy.validate_text_arch(crate::models::mage_vl::ARCH)?;
@@ -693,7 +702,7 @@ impl<'model> Qwen3Session<'model> {
                 let precision = resolve_gpu_precision(
                     context,
                     compute_policy == ComputePolicy::Vulkan
-                        || (minicpmo && context.is_apple_integrated()),
+                        || (streaming && context.is_apple_integrated()),
                 );
                 match precision {
                     None => {
@@ -705,13 +714,15 @@ impl<'model> Qwen3Session<'model> {
                         (None, false)
                     }
                     Some(precision) => {
-                        let result = match cache {
-                            Some(cache) => Qwen3DeviceCache::take_or_build(
+                        let result = match plan {
+                            DevicePlan::Cached(cache) => Qwen3DeviceCache::take_or_build(
                                 cache, model, capacity, context, precision, kv_format,
                             ),
-                            None => Qwen3VulkanSession::try_new_with_streaming(
-                                model, capacity, context, precision, kv_format, minicpmo,
-                            ),
+                            DevicePlan::Upload | DevicePlan::Streaming => {
+                                Qwen3VulkanSession::try_new_with_streaming(
+                                    model, capacity, context, precision, kv_format, streaming,
+                                )
+                            }
                         };
                         match result {
                             Ok(None) if compute_policy == ComputePolicy::Vulkan => {
@@ -793,7 +804,7 @@ impl<'model> Qwen3Session<'model> {
         }
         // Keep the previous projection path if Auto declined a resident tier.
         #[cfg(feature = "vulkan")]
-        if minicpmo
+        if streaming
             && compute_policy == ComputePolicy::Auto
             && session.gpu.is_none()
             && !session.full_model_gpu_failed
@@ -941,6 +952,48 @@ impl<'model> Qwen3Session<'model> {
             );
         }
         Ok(())
+    }
+
+    /// Translate the streaming decoder callback into the common text runtime contract.
+    pub(crate) fn generate_request(
+        &mut self,
+        input: Qwen3Input<'_>,
+        request: &crate::ops::generation_runtime::GenerationRequest,
+        prefill_batch_size: usize,
+        sink: &mut dyn crate::ops::generation_runtime::TokenSink,
+    ) -> Result<crate::ops::generation_runtime::GeneratedText, String> {
+        use crate::ops::generation_runtime::{Finish, Flow, GeneratedText};
+        let options_qwen3 = crate::models::qwen3::Qwen3GenerateOptions {
+            max_new_tokens: request.max_new_tokens,
+            temperature: request.sampling.temperature,
+            prefill_batch_size,
+        };
+        let mut text = String::new();
+        let mut finish = Finish::Limit;
+        // `generate_streaming_until` already owns the decode loop + sampler;
+        // we only translate its boolean callback into `TokenSink`.
+        let sink = &mut *sink;
+        let generation = self.generate_streaming_until(
+            input,
+            options_qwen3,
+            request.sampling.repetition_penalty,
+            |chunk: &str| {
+                if chunk.is_empty() {
+                    return true;
+                }
+                text.push_str(chunk);
+                sink.push_text(chunk) == Flow::Continue
+            },
+        )?;
+        // Preserve the text runtime's short-generation finish reason.
+        if generation.token_ids.len() < request.max_new_tokens {
+            finish = Finish::Eos;
+        }
+        Ok(GeneratedText {
+            text,
+            token_ids: generation.token_ids,
+            finish,
+        })
     }
 
     pub fn generate(
@@ -1201,16 +1254,11 @@ impl<'model> Qwen3Session<'model> {
         {
             return Err("Hidden-sequence extraction requires a fresh F32-KV session and a non-empty input within capacity".into());
         }
-        // This API reads CPU scratch rows; the Vulkan path only exports final logits.
-        #[cfg(feature = "vulkan")]
-        {
-            self.gpu = None;
-        }
         self.append_hidden_rows(input, normalize)
     }
 
     /// Append the normalized row of the token that just produced logits.
-    pub(crate) fn extend_last_hidden(&self, out: &mut Vec<f32>) -> Result<(), String> {
+    pub(in crate::models) fn extend_last_hidden(&self, out: &mut Vec<f32>) -> Result<(), String> {
         #[cfg(feature = "vulkan")]
         if let Some(gpu) = &self.gpu {
             out.extend(gpu.read_hidden().map_err(|e| e.to_string())?);
@@ -1222,7 +1270,7 @@ impl<'model> Qwen3Session<'model> {
 
     /// Append one batch to KV, including resident or projection offload.
     /// Known continuations need hidden states without the vocabulary head.
-    pub(crate) fn append_hidden_rows(
+    pub(in crate::models) fn append_hidden_rows(
         &mut self,
         input: Qwen3Input<'_>,
         normalize: bool,

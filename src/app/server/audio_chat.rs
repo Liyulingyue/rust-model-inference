@@ -1,5 +1,6 @@
 use super::{AppState, Backend};
 use crate::app::audio_chat::Media;
+use crate::app::media::video::Profile;
 use crate::ops::generation_runtime::{CollectSink, Flow, GenerationRequest, TokenSink, VideoInput};
 use axum::{
     extract::{rejection::JsonRejection, State},
@@ -368,7 +369,7 @@ fn decode_video(
     let bytes = upload_bytes(video, "video")?;
     crate::app::media::video::decode_upload(
         &bytes,
-        crate::models::minicpmo::media_arch(text.source.as_ref(), &text.arch),
+        Profile::for_model(text.source.as_ref(), &text.arch),
     )
     .map(Arc::new)
     .map(Some)
@@ -413,6 +414,7 @@ pub(super) fn score_media(
         .lock()
         .map_err(|e| internal(e.to_string()))?;
     crate::app::audio_chat::validate_score(
+        Profile::for_model(text.source.as_ref(), &text.arch),
         runtime.as_ref(),
         &text.tokenizer,
         &template,
@@ -423,6 +425,7 @@ pub(super) fn score_media(
     )
     .map_err(invalid)?;
     crate::app::audio_chat::score(
+        Profile::for_model(text.source.as_ref(), &text.arch),
         runtime.as_mut(),
         &text.tokenizer,
         &template,
@@ -459,6 +462,7 @@ pub(super) fn score_grouped_media(
         .lock()
         .map_err(|e| internal(e.to_string()))?;
     crate::app::audio_chat::validate_grouped_score(
+        Profile::for_model(text.source.as_ref(), &text.arch),
         runtime.as_ref(),
         &text.tokenizer,
         template,
@@ -469,6 +473,7 @@ pub(super) fn score_grouped_media(
     )
     .map_err(invalid)?;
     crate::app::audio_chat::score_grouped(
+        Profile::for_model(text.source.as_ref(), &text.arch),
         text.source.clone(),
         runtime.as_mut(),
         &text.tokenizer,
@@ -668,8 +673,9 @@ pub(super) async fn handle(
         let runtime = text.runtime.as_ref().ok_or("server has no text runtime")?;
         let images = decode_images(&request.images)?;
         let video = decode_video(request.video.as_deref(), text)?;
+        let profile = Profile::for_model(text.source.as_ref(), &text.arch);
         let prompt = crate::app::audio_chat::user_prompt(
-            crate::models::minicpmo::media_arch(text.source.as_ref(), &text.arch),
+            profile,
             &request.prompt,
             usize::from(request.audio.is_some()),
             images.len(),
@@ -693,10 +699,11 @@ pub(super) async fn handle(
         let mut audio = if request.audio.is_none() {
             Vec::new()
         } else {
-            let prompt_len = if let Some(video) = generation.video.as_deref().filter(|_| {
-                text.arch != crate::models::edgeinstant::ARCH
-                    && !crate::models::minicpmo::matches(text.source.as_ref())
-            }) {
+            let prompt_len = if let Some(video) = generation
+                .video
+                .as_deref()
+                .filter(|_| profile == Profile::Sophon)
+            {
                 crate::models::sophon_realtime::video::expand_ids(
                     &text.tokenizer,
                     &generation.token_ids,
@@ -732,14 +739,6 @@ pub(super) async fn handle(
         } else if generation.video.is_some() {
             runtime.validate_video_request(&generation)?;
         } else {
-            if generation
-                .token_ids
-                .len()
-                .saturating_add(request.max_tokens)
-                > text.context_length
-            {
-                return Err("speech prompt plus output budget exceeds context".into());
-            }
             runtime.validate_request(
                 &generation.token_ids,
                 &generation.images,

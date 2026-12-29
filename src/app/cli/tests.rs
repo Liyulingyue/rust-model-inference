@@ -2105,8 +2105,6 @@ fn rejects_conflicting_modes_sizes_and_server_only_input_sources() {
 
 #[test]
 fn minicpmo_speech_and_duplex_share_the_bundle_only() {
-    let dir = std::env::temp_dir().join(format!("minicpmo-{}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
     let check = |flags: &[&str]| {
         let mut values = vec![
             "rmi",
@@ -2115,15 +2113,12 @@ fn minicpmo_speech_and_duplex_share_the_bundle_only() {
             "--tts-model",
             "tts.gguf",
             "--tts-mmproj",
-            dir.to_str().unwrap(),
+            "not-a-real-bundle",
         ];
         values.extend_from_slice(flags);
         validate_cli_options(&parse_cli_options(&args(&values))?)
     };
     let live = ["--audio-mmproj", "mic.gguf", "--duplex"];
-    assert!(check(&live).is_err());
-    let marker = dir.join("flow_matching.gguf");
-    std::fs::write(&marker, []).unwrap();
     check(&live).unwrap();
     check(&["--audio-mmproj", "mic.gguf", "--serve"]).unwrap();
     check(&["--tts", "--prompt", "Hello", "--out", "read.wav"]).unwrap();
@@ -2160,12 +2155,25 @@ fn minicpmo_speech_and_duplex_share_the_bundle_only() {
     ])
     .is_err());
     assert!(check(&["--duplex", "--audio-mmproj", "mic.gguf", "--out", "a.wav"]).is_err());
-    std::fs::remove_file(marker).unwrap();
-    let cache = dir.join("prompt_cache.gguf");
-    std::fs::write(&cache, []).unwrap();
-    check(&live).unwrap(); // Leave missing flow tensors to the component loader.
-    std::fs::remove_file(cache).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    let pair = [
+        "rmi",
+        "--model",
+        "llm.gguf",
+        "--tts-model",
+        "voice.gguf",
+        "--tts-mmproj",
+        "dir",
+    ];
+    for flags in [
+        &live[..],
+        &["--tts", "--prompt", "Hello", "--out", "read.wav"],
+        &["--prompt", "Hello", "--out", "reply.wav"],
+        &["--serve", "--audio-mmproj", "mic.gguf"],
+    ] {
+        let options = parse_cli_options(&args(&[&pair[..], flags].concat())).unwrap();
+        validate_cli_options(&options).unwrap();
+        assert!(options.validate_postprocessor().is_err());
+    }
 }
 
 #[test]

@@ -52,21 +52,30 @@ pub fn run_chat_runtime_with_options(
         .resolve(&|k| options.source.metadata(k).cloned())?
         .ok_or("image model requires a chat template")?;
     let sophon = crate::models::sophon_realtime::is_thinker(options.source.as_ref());
-    let minicpmo = crate::models::minicpmo::matches(options.source.as_ref());
-    let ids = crate::prompt::jinja::render_tokens(
-        options.tokenizer.as_ref(),
-        &template,
-        &[crate::prompt::jinja::ChatMessage {
-            role: "user".into(),
-            content: if image.is_some() && !minicpmo {
-                serde_json::json!([{"type":"image"},{"type":"text","text":prompt}])
-            } else {
-                serde_json::json!(prompt)
-            },
-        }],
-        true,
-        Some(cli.thinking.unwrap_or(!sophon && !minicpmo)),
-    )?;
+    let ids = if crate::models::minicpmo::matches(options.source.as_ref()) {
+        crate::models::minicpmo::prompt::single_turn(
+            &options.tokenizer,
+            &template,
+            None,
+            prompt,
+            cli.thinking,
+        )?
+    } else {
+        crate::prompt::jinja::render_tokens(
+            options.tokenizer.as_ref(),
+            &template,
+            &[crate::prompt::jinja::ChatMessage {
+                role: "user".into(),
+                content: if image.is_some() {
+                    serde_json::json!([{"type":"image"},{"type":"text","text":prompt}])
+                } else {
+                    serde_json::json!(prompt)
+                },
+            }],
+            true,
+            Some(cli.thinking.unwrap_or(!sophon)),
+        )?
+    };
     if sophon && image.is_some() {
         let marker = options
             .tokenizer

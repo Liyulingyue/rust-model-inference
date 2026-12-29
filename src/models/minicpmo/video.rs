@@ -5,7 +5,6 @@ use crate::models::qwen3::{qwen_text_positions, Qwen3Model};
 use crate::{BPETokenizer, ComputePool};
 use std::sync::Arc;
 
-pub const PROFILE: &str = "minicpmo";
 const LIMIT: usize = 8;
 
 pub fn sample(total: usize, fps: f64) -> Result<(Vec<usize>, Vec<f64>), String> {

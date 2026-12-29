@@ -164,7 +164,7 @@ fn matmul_rows(
 
 impl Qwen3Session<'_> {
     // Embedding-input callers can append known tokens without projecting or copying logits.
-    pub(crate) fn prefill(
+    pub(in crate::models) fn prefill(
         &mut self,
         input: &Qwen3Input<'_>,
         batch_size: usize,
