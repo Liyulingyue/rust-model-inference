@@ -1,8 +1,7 @@
 //! Explicit one-second Omni units over the existing voice transport.
 //! The reader remains responsive to cancellation while both workers run.
 use super::{
-    io, json, pcm16_bytes, timeout, BufReader, Duration, Ordering, OwnedSemaphorePermit, Transport,
-    Value, WebSocket, STANDARD,
+    json, pcm16_bytes, Ordering, OwnedSemaphorePermit, Transport, Value, WebSocket, STANDARD,
 };
 use crate::app::{
     minicpmo::{read_reference, reference_base64, seed},
@@ -19,7 +18,6 @@ use std::{
     collections::VecDeque,
     sync::{atomic::AtomicU64, Arc},
 };
-use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
@@ -317,12 +315,6 @@ fn start(
     });
 }
 
-async fn send(transport: &mut Transport, event: Value) -> Result<(), String> {
-    timeout(Duration::from_secs(5), transport.send(&event))
-        .await
-        .map_err(|_| "Voice client stalled")?
-}
-
 async fn drive(
     mut transport: Transport,
     engine: Arc<VoiceEngine>,
@@ -343,7 +335,7 @@ async fn drive(
     let mut mic = Some(mic);
     let mut pending = Input::default();
     let mut active = VecDeque::new();
-    send(&mut transport,json!({"type":"session.created","input_rate":SAMPLES,"output_rate":SAMPLE_RATE,"frame_samples":SAMPLES,"auto_response":true})).await?;
+    transport.start(SAMPLES, SAMPLE_RATE).await?;
     let stdio = matches!(transport, Transport::Stdio(_));
     loop {
         // Keep a slot for the partial PCM unit on commit or EOF. Backpressure
@@ -355,7 +347,7 @@ async fn drive(
                 let event=match result{
                     Ok(event)=>event,
                     Err(e)=>{
-                        send(&mut transport,json!({"type":"error","message":e})).await?;
+                        transport.send(json!({"type":"error","message":e})).await?;
                         return Err(e)
                     }
                 };
@@ -367,10 +359,10 @@ async fn drive(
                         _=>{}
                     }
                 }
-                send(&mut transport,event).await?;
+                transport.send(event).await?;
                 continue
             }
-            input=timeout(Duration::from_secs(300),transport.recv::<Command>()),if can_read=>match input{
+            input=transport.command::<Command>(),if can_read=>match input{
                 Ok(Some(cmd))=>cmd,
                 Ok(None) if stdio=>Ok(Command::Finish),
                 _=>return Ok(())
@@ -472,12 +464,12 @@ async fn drive(
         }
         .await;
         match result {
-            Ok(Some(event)) => send(&mut transport, event).await?,
+            Ok(Some(event)) => transport.send(event).await?,
             Ok(None) => {}
-            Err(e) => send(&mut transport, json!({"type":"error","message":e})).await?,
+            Err(e) => transport.send(json!({"type":"error","message":e})).await?,
         }
     }
-    send(&mut transport, json!({"type":"session.closed"})).await
+    transport.send(json!({"type":"session.closed"})).await
 }
 
 pub(crate) fn stdio(engine: Arc<VoiceEngine>, opts: &CliOptions) -> Result<(), String> {
@@ -487,21 +479,7 @@ pub(crate) fn stdio(engine: Arc<VoiceEngine>, opts: &CliOptions) -> Result<(), S
         seed: seed(opts)?,
         ..Config::default()
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let result = runtime.block_on(async {
-        drive(
-            Transport::Stdio(BufReader::new(io::stdin()).lines()),
-            engine,
-            cfg,
-            None,
-        )
-        .await
-    });
-    runtime.shutdown_timeout(Duration::from_secs(2));
-    result
+    Transport::stdio(|transport| drive(transport, engine, cfg, None))
 }
 
 pub(crate) async fn run(ws: WebSocket, engine: Arc<VoiceEngine>, permit: OwnedSemaphorePermit) {

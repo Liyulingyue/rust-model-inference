@@ -1,4 +1,6 @@
-//! Shared JSONL/WebSocket event loop for live voice. Model work stays off the I/O thread.
+//! EdgeInstant playback and microphone state. Model work stays off the I/O thread.
+mod transport;
+use transport::Transport;
 pub(crate) mod minicpmo;
 use crate::{format::wav::pcm16_bytes, models::edgeinstant::Voice};
 use crate::{
@@ -7,21 +9,13 @@ use crate::{
     },
     ops::generation_runtime::{Flow, TokenSink},
 };
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::WebSocket;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
-use tokio::{
-    io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, Stdin},
-    time::timeout,
-};
-
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 enum Command {
@@ -405,53 +399,8 @@ impl Session {
     }
 }
 
-enum Transport {
-    Web(Box<WebSocket>),
-    Stdio(Lines<BufReader<Stdin>>),
-}
-impl Transport {
-    async fn recv<T: serde::de::DeserializeOwned>(&mut self) -> Option<Result<T, String>> {
-        let line = match self {
-            Self::Web(ws) => loop {
-                match ws.recv().await? {
-                    Ok(Message::Text(text)) => break text.to_string(),
-                    Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-                    Ok(Message::Binary(_)) => return Some(Err("Use JSON text frames".into())),
-                    _ => return None,
-                }
-            },
-            Self::Stdio(input) => input.next_line().await.ok()??,
-        };
-        Some(serde_json::from_str(&line).map_err(|e| e.to_string()))
-    }
-    async fn send(&mut self, event: &Value) -> Result<(), String> {
-        match self {
-            Self::Web(ws) => ws
-                .send(Message::Text(event.to_string().into()))
-                .await
-                .map_err(|e| e.to_string()),
-            Self::Stdio(_) => {
-                let mut stdout = io::stdout();
-                stdout
-                    .write_all(format!("{event}\n").as_bytes())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                stdout.flush().await.map_err(|e| e.to_string())
-            }
-        }
-    }
-}
 pub(crate) fn stdio(voice: Arc<Voice>) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let result = runtime.block_on(async {
-        let input = BufReader::new(io::stdin()).lines();
-        drive(Transport::Stdio(input), voice, None).await
-    });
-    runtime.shutdown_timeout(Duration::from_secs(2));
-    result
+    Transport::stdio(|transport| drive(transport, voice, None))
 }
 pub(super) async fn run(ws: WebSocket, voice: Arc<Voice>, permit: OwnedSemaphorePermit) {
     let _ = drive(Transport::Web(Box::new(ws)), voice, Some(permit)).await;
@@ -517,25 +466,22 @@ async fn drive(
             let _ = tx.blocking_send(Event::Failed(e));
         }
     });
-    let mut pending = vec![
-        json!({"type":"session.created","input_rate":16000,"output_rate":24000,"frame_samples":FRAME,"auto_response":true}),
-    ];
+    transport.start(FRAME, 24000).await?;
+    let mut pending = Vec::new();
     loop {
         for event in pending.drain(..) {
-            timeout(Duration::from_secs(5), transport.send(&event))
-                .await
-                .map_err(|_| "Voice client stalled")??;
+            transport.send(event).await?;
         }
         let result = tokio::select! {
             event=rx.recv()=>match event{
                 Some(Event::Failed(e))=>{
-                    let _=timeout(Duration::from_secs(5),transport.send(&json!({"type":"error","message":e}))).await;
+                    let _=transport.send(json!({"type":"error","message":e})).await;
                     return Err(e);
                 }
                 Some(e)=>s.event(e,&mut pending),
                 None=>break,
             },
-            input=timeout(Duration::from_secs(300),transport.recv::<Command>())=>match input{
+            input=transport.command::<Command>()=>match input{
                 Ok(Some(command))=>command.and_then(|cmd|s.command(cmd)).map(|e|pending.extend(e)),
                 _=>break,
             }
