@@ -255,3 +255,7 @@ Q4_K_M 旧版 CPU 生成 39 步，Auto 和 Vulkan 生成 48 步，修复后都�
 * 定向通过 41 项模型、投影、解码与设备检查。另有 12 项默认忽略。单独运行 12 项 Vulkan 设备测试均通过，包括上游的 K 量化解码探测、两个缺少双精度时的拒绝路径和普通投影回归。上游探测覆盖 Q2_K 至 Q6_K 各 11 种解码形状。另有 3 项 GLiNER 行解码测试通过。
 * `cargo fmt --check`、两个仓库审计和 Wall-Brain 的 Ruff 检查通过。运行 `python -m pytest -q --import-mode=importlib tools/{converter,oracle}/{wall_brain,thx02}`，69 项及 805 个子测试通过。
 * 独立环境用 Python 3.12、NumPy 2.3.4、ONNX 1.23.2、Transformers 5.2.0 和 torch 2.9.1 执行 `scripts/ci-python-suite.sh`。pytest 561 项通过、56 项跳过、1,046 个子测试通过，另有 3 条警告。unittest 共 29 组 140 项，包含 3 项跳过。真实模型参考使用 Transformers 5.6.2。
+
+## 合并后 main 复查
+
+2026-12-29 在 `9934c113` 重新构建 `release-fast`。`cargo test --locked --profile release-fast --features vulkan,parity-trace --lib wall_brain` 的 16 项测试通过。恢复推荐的 Q8_0 语言权重与 F16 视觉投影后，对 CPU 和 Vulkan 各跑三轮文本、单图、分段视频和 128 步长回答，共 26 次请求（含预热），贪心 token 与原始 BF16 参考全部一致。测量时共享机负载较高，耗时波动明显，因此更新[性能记录](performance-2026-12-29.json)时没有采用这组计时。K 量化与其余视觉组合没有在这组较晚的 main 提交上重跑。
