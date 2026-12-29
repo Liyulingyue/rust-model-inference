@@ -555,61 +555,6 @@ COMPLETED_NOTES §4.41 and §4.82.
       「可达/不可达」的结论。
       选项：① 把 CPU↔设备的逐位一致性做成一个可在 CI 跑的夹具（缩小模型或合成权重）；
       ② 把 top-k 的 k 值与间距阈值写进门禁配置；③ 每次动量化路径后重跑一遍并更新记录。
-- [ ] **`_ggml` 后缀函数的收口** — 仓库原则是「实现并采用 `dot_f32` 这样的函数，
-      尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
-      结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
-      `_ggml` 函数，需要逐条评估能否迁回默认入口。
-      **清单已补齐**（2026-12-08 与代码逐个对账，2026-12-11 复核数字）：生产代码里有
-      **55 个** `_ggml` 函数、分布在 18 个文件，而
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)
-      的表此前只登记了 10 个 ⇒ 漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**
-      量化器（CPU + 设备各一份）、falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的
-      linear 等；表已补全并附了对账命令（口径：排除 `#[cfg(test)]` 块与
-      `tests.rs` / `matmul_tests.rs` / `*_tests.rs`）。
-      **描述要更正**：这批函数**大部分是生产路径**（视觉塔、DiT、gemma4 trunk、
-      falcon_h1、hy_simulmt 都在调），不是「历次对拍留下的临时副本」⇒ 按
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 表格的「收口方向」列分三类：
-      ① **生产依赖**（保留，理由已在表里）；② **nemotron 专属**（ops 层的
-      `silu_ggml` / `softmax_ggml_inplace` / `forward_prepared_ggml` /
-      `kernel/f32/ggml.rs` 一组）—— nemotron 验证完毕后可评估迁回默认入口；
-      ③ **两份实现**—— 这才是真正的去重对象：**Q8_K 激活量化器那一份已收敛**
-      （2026-12-08，两条入口共用 `quantize_q8_k_block_signed`）；**剩下 falcon_h1 的本地
-      副本 vs ops/ 层**（语义不同，合并前要先确认 falcon 的 Mamba-2 语义要求）。
-      **注意**：`q5_0::neon` / `q5_1::neon` 的 NEON kernel **不是**对齐副本，而是
-      这两个格式在 aarch64 上的唯一生产实现（被重写成 ggml 结构），所以其他模型也在用；
-      收口前必须确认其他模型的既有 oracle 是否仍成立。
-- [~] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口；具体 kernel 的定位是诊断项，按需再做）** —
-      测量：15 个稠密 LFM2 GGUF，Rust 不设 `RMI_SCALAR`（走 AVX2）vs 标量 oracle，**12/15 greedy 一致**；
-      `RMI_SCALAR=1` 下是 **15/15**。失配三个的 top-2 间距为 **6.6e-3 ~ 9.6e-3 相对**（比 f32 epsilon 高三四个量级），
-      属真实算术差异而非近平局；其中 `LFM2.5-2.6B-Q4_K_M` **第 0 个生成 token 就分歧**。
-      **入口已确认**：逐层 trace 显示 `LFM2.5-2.6B-Q4_K_M` step 0 下，`RMI_SCALAR=1` 时
-      **396 个 checkpoint 全部零失配**，AVX2 时第一个失配就是 `conv_in_proj`（layer 0，Q4_K × Q8_K 矩阵乘，
-      max|delta| 2.5e-07），之后沿层级放大。`attn_norm` 仍然匹配，说明 RMS norm 未受影响。
-      **性质**：2.5e-07 是求和顺序不同的 ULP 级差异，不是算法不同。
-      **注意**：仓库自带的 `ops::quant::avx2_parity` 单元测试（q4k/q6k AVX2 vs scalar）**全部通过**，
-      但那些只用合成的小 block，覆盖不了真实多行 / 真实权重的累加顺序。
-      **未办**：尚未定位到具体 kernel。下一步是用真实 GGUF 权重构一个
-      针对 `conv_in_proj` 矩阵乘的 scalar/AVX2 对照测试（而不是合成 block），该测试应能直接拍住求和顺序。
-      **按判据这不是验收的缺口**：[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 写得很清楚 ——
-      逐位对拍的价值在**诊断**（定位第一个分叉点），验收看的是**行为是否合理**。AVX2 这条的行为级验收
-      已经成立：12/15 greedy 一致，失配的三处 top-2 间距 6.6e-3 ~ 9.6e-3（不是近平局的随机翻），
-      两种输出都合理（`"2"` vs `"2."`），差的只是性能取舍 ⇒ **「定位到具体 kernel」降级为诊断项**：
-      将来真出现需要定位的分歧时再做，不作为未完成项挂着。
-      **机制已看懂，但未定位到具体 kernel**：`vec_dot_q4k_q8k_avx2` 每个 block 用
-      `_mm256_fmadd_ps(vd, sumi, acc)` 累加（**FMA，单次舍入**），最后走 `hsum_ps` 树形归约；
-      标量路径是逐 block `sumf += d * sumi`（**两次舍入**）。两者算的是同一个和，
-      但添加顺序不同 —— 与 2.5e-07 的偏差尺度一致。
-      **这是性能与精度的取舍，不是 bug**：`LFM2.5-2.6B-Q4_K_M` 同一 prompt 下
-      AVX2 输出 `"2"`（25.1 t/s）、scalar 输出 `"2."`（2.0 t/s）——两者都合理，
-      但**AVX2 快 12.5 倍**。要让 AVX2 与标量 oracle 逐位一致，就要拉掉 FMA 和树形归约，
-      代价是吞吐掉一个数量级。**不建议改**；应该把「逐位对齐」明确限定在
-      `RMI_SCALAR=1`，并在文档里写清“默认 AVX2 路径不在逐位契约内”。
-      **文档部分已完成**（2026-12-08 核对）：[REFERENCE_IMPLEMENTATIONS.md](REFERENCE_IMPLEMENTATIONS.md)
-      的「仓库侧必须带 `RMI_SCALAR=1`」与「AVX2 的 FMA 单次舍入与标量的两次舍入之差属于
-      「性能与精度的取舍」，不在逐位契约内」两句已经把这件事写清 ✓。
-      **影响范围**：当前所有逐位结论都只在标量下成立。真实用户在有 AVX2 的机器上跑的是
-      这条路径，**与 oracle 存在 ULP 级差异**，并会在近平局处翻转为 token 级分歧。
-
 ### MiniCPM5-15B-A2.5B 常驻 Vulkan 解码
 
 2026-12-15 在 Apple M4、MoltenVK 1.4.2、官方 Q4_K_M、F16 KV 上跟踪了 93 个解码步。

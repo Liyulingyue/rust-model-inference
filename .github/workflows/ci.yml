@@ -245,6 +245,32 @@ jobs:
       - name: The roadmap keeps its own rules
         run: python3 scripts/todo_audit.py --check
 
+  ggml-audit:
+    name: ggml ledger audit
+    # `docs/develop/GGML_PARITY_BOUNDARY.md` keeps a table of the `_ggml`
+    # functions -- the ones that reproduce llama.cpp / ggml's accumulation
+    # structure -- and states its own rule: "表里没有的 `_ggml` 函数一律视为
+    # 未登记". That rule was enforced by hand, so the table drifted: it
+    # claimed 55 functions in 18 files while the code had 41 in 17, three
+    # production GELU functions were never registered, one registered
+    # function was a test helper, and two functions with the same name
+    # meant two different arithmetic in two different files.
+    #
+    # The check compares the table against the code and fails when they
+    # disagree -- in either direction, and on the location cells, which is
+    # how the same-name-different-meaning case shows up.
+    #
+    # Like the roadmap audit, this job reads a document; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request does
+    # not run it. Any change under `src/` does.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The `_ggml` ledger matches the code
+        run: python3 scripts/ggml_audit.py --check
+
   x86:
     name: x86 dispatch regressions
     # Ubuntu 26.04's loader requires F16C; this job also runs with it masked.
