@@ -8,7 +8,7 @@ use crate::core::scratchpad::{KvCache, KvFormat, KvState};
 use crate::core::tensor::{GGMLType, MetaValue, MetaValueType, TensorInfo, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
-use crate::models::qwen3::trunk::config::{Qwen3Config, Qwen3Rope};
+use crate::models::qwen3::trunk::config::{Qwen3Config, Qwen3Rope, Qwen3VlSwitches};
 use crate::models::qwen3::trunk::forward::{Qwen3GenerateOptions, Qwen3Input};
 use crate::models::qwen3::trunk::session::Qwen3Session;
 use crate::models::qwen3::trunk::weights::{Qwen3LayerWeights, Qwen3Model};
@@ -255,6 +255,7 @@ pub(crate) fn test_model(tokenizer: Arc<BPETokenizer>, n_ctx: usize, n_embd: usi
         token_embedding,
         output,
         cls_score: None,
+        switches: Qwen3VlSwitches::default(),
     }
 }
 
@@ -369,7 +370,47 @@ pub(super) fn deterministic_session_model(n_ctx: usize) -> Qwen3Model {
         token_embedding: f32_weight(WIDTH, VOCAB, 8),
         output: f32_weight(WIDTH, VOCAB, 9),
         cls_score: None,
+        switches: Qwen3VlSwitches::default(),
     }
+}
+
+/// The Qwen3-VL inference switches are read once, at load time, and only the
+/// boolean `true` turns one on.
+///
+/// The rule used to be spelled out at each of the three use sites, so the
+/// sites could disagree about what "on" means. It lives in
+/// [`Qwen3VlSwitches`] now; this pins it.
+#[test]
+fn qwen3vl_switches_only_accept_the_boolean_true() {
+    let source_with = |value: MetaValue| MapTensorSource {
+        metadata: HashMap::from([("qwen3vl.weight_only_projections".into(), value)]),
+        tensors: HashMap::new(),
+    };
+
+    let switches = Qwen3VlSwitches::from_source(&source_with(MetaValue::Bool(true)));
+    assert!(switches.weight_only_projections);
+    // The other two are absent from that source.
+    assert!(!switches.vulkan_f32_kv);
+    assert!(!switches.compensated_rms_norm);
+
+    // Anything that is not the boolean `true` means "off": a different type,
+    // a different value, a missing key.
+    for value in [
+        MetaValue::Bool(false),
+        MetaValue::Uint32(1),
+        MetaValue::String("true".into()),
+    ] {
+        let switches = Qwen3VlSwitches::from_source(&source_with(value));
+        assert!(
+            !switches.weight_only_projections,
+            "only the boolean true enables a switch"
+        );
+    }
+    let switches = Qwen3VlSwitches::from_source(&MapTensorSource {
+        metadata: HashMap::new(),
+        tensors: HashMap::new(),
+    });
+    assert!(!switches.weight_only_projections);
 }
 
 #[test]
