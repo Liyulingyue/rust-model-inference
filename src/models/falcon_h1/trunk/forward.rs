@@ -493,7 +493,7 @@ impl FalconH1Model {
                     let k_row = &k_flat[j * n_attn_kv + kv_h * head_dim_k
                         ..j * n_attn_kv + (kv_h + 1) * head_dim_k];
                     let q_row = &q_f16[h * head_dim_k..(h + 1) * head_dim_k];
-                    scores[j] = dot_f16_ggml(q_row, k_row, head_dim_k) * kq_scale;
+                    scores[j] = dot_f16_ggml_scalar_tail(q_row, k_row, head_dim_k) * kq_scale;
                 }
                 if parity {
                     acc.extend(vec![("kq", scores.to_vec())]);
@@ -509,7 +509,7 @@ impl FalconH1Model {
                     for j in 0..=position {
                         v_col[j] = v_flat[j * n_attn_v_kv + col_off];
                     }
-                    head_out[d] = dot_f16_ggml(probs_f16, v_col, position + 1);
+                    head_out[d] = dot_f16_ggml_scalar_tail(probs_f16, v_col, position + 1);
                 }
             }
             let attn_proj = &mut scratch.attn_proj[..];
@@ -886,12 +886,22 @@ pub(crate) fn q8_matmul_ggml(
 /// F16 x F16 dot with ggml's `vec_dot_f16` AVX2 reduction order:
 /// four FMA accumulators over 32-wide blocks, `(a0+a2)+(a1+a3)` reduce,
 /// then a sequential scalar tail.
-/// Preserve this model's f64 tail and non-x86 fallback; the shared dot rounds differently.
-pub(crate) fn dot_f16_ggml(a: &[u16], b: &[u16], n: usize) -> f32 {
+///
+/// **The name says which fallback it has**: ggml's AVX2 order for `n >= 32`,
+/// and a sequential scalar f64 accumulation for everything else (the short
+/// tails and every non-x86 target). The operator layer's `dot_f16_ggml`
+/// computes the *same* AVX2 order, but falls back to the repository's own
+/// 8-wide AVX2 dot for `16 <= n < 32` and to the NEON dot on aarch64 -- so
+/// the two differ outside `n >= 32` on x86, and everywhere on aarch64.
+/// Keeping this model's own copy is deliberate: its Mamba-2 recursion
+/// amplifies a 1 ULP difference, and the oracle it is compared against is
+/// built with `-U__SSE2__`, where upstream falls back to the scalar path
+/// (`docs/develop/GGML_PARITY_BOUNDARY.md`).
+pub(crate) fn dot_f16_ggml_scalar_tail(a: &[u16], b: &[u16], n: usize) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if crate::ops::has_avx2_fma() && crate::ops::has_f16c() && n >= 32 {
-            unsafe { return dot_f16_ggml_avx2(a, b, n) };
+            unsafe { return dot_f16_ggml_scalar_tail_avx2(a, b, n) };
         }
     }
     let mut sum = 0.0f64;
@@ -907,7 +917,7 @@ pub(crate) fn dot_f16_ggml(a: &[u16], b: &[u16], n: usize) -> f32 {
     target_feature(enable = "avx2", enable = "fma", enable = "f16c")
 )]
 #[inline]
-unsafe fn dot_f16_ggml_avx2(a: &[u16], b: &[u16], n: usize) -> f32 {
+unsafe fn dot_f16_ggml_scalar_tail_avx2(a: &[u16], b: &[u16], n: usize) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
