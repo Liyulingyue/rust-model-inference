@@ -533,17 +533,22 @@ impl Attention {
         if let Some(dev) = &mut self.device {
             let mut output = vec![0.; q.len()];
             let result = dev
-                .forward_noncausal_tiled(q, k, v, &mut output, spec)
+                .forward_noncausal_tiled_f16_query(q, k, v, &mut output, spec)
                 .map_err(|e| e.to_string())
                 .and_then(|_| {
                     if output.iter().all(|x| x.is_finite())
-                        && crate::ops::nn::attention_matches_cpu_sampled(
+                        && crate::ops::nn::attention_matches_cpu_sampled_with_limit(
                             q,
                             k,
                             v,
                             &output,
                             spec,
                             &[0, spec.query_tokens / 2, spec.query_tokens - 1],
+                            // The device kernel rounds the queries to F16, so
+                            // its difference from the host's is about 1e-4 of
+                            // the scale, where the ordinary limit is about
+                            // 1e-5 of it.
+                            8.0,
                         )
                     {
                         Ok(())

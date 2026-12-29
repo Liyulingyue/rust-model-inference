@@ -1275,7 +1275,35 @@ pub(crate) fn attention_matches_cpu_sampled(
     spec: AttentionSpec,
     rows: &[usize],
 ) -> bool {
-    attention_matches_cpu_sampled_with_math(query, key, value, output, spec, rows, None)
+    attention_matches_cpu_sampled_with_math(query, key, value, output, spec, rows, None, 1.0)
+}
+
+/// The same check with a wider limit.
+///
+/// A device path that rounds the queries to F16 before the dot product
+/// carries a difference of about 1e-4 of the scale, where the limit of the
+/// ordinary check is about 1e-5 of it. The factor says how much wider the
+/// limit is; a broken result is off by 1e-2 of the scale, so the two stay
+/// far apart.
+pub(crate) fn attention_matches_cpu_sampled_with_limit(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    output: &[f32],
+    spec: AttentionSpec,
+    rows: &[usize],
+    limit_factor: f32,
+) -> bool {
+    attention_matches_cpu_sampled_with_math(
+        query,
+        key,
+        value,
+        output,
+        spec,
+        rows,
+        None,
+        limit_factor,
+    )
 }
 
 pub(crate) fn attention_matches_cpu_sampled_with_math(
@@ -1286,6 +1314,7 @@ pub(crate) fn attention_matches_cpu_sampled_with_math(
     spec: AttentionSpec,
     rows: &[usize],
     math: Option<AttentionMath>,
+    limit_factor: f32,
 ) -> bool {
     if spec.query_heads == 0 || spec.head_dim == 0 || spec.query_tokens == 0 {
         return true;
@@ -1314,7 +1343,7 @@ pub(crate) fn attention_matches_cpu_sampled_with_math(
     // measured on the released weights: the healthy difference over 8192
     // keys is about 1e-5 of the scale, and a result that carries the
     // numbers of an earlier call differs by 1e-2 of it.
-    let limit = 1.0e-4 * scale * key_scale(spec.key_tokens);
+    let limit = 1.0e-4 * scale * key_scale(spec.key_tokens) * limit_factor;
     let mut worst = 0.0f32;
     for &token in rows {
         if token >= tokens {
