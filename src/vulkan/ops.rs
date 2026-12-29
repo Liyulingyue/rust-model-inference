@@ -74,6 +74,15 @@ const FLOAT_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/float
 /// was reading a quarter of every sector.
 const FLOAT_MATMUL_SMALL_WIDE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/float_matmul_small_wide.spv");
+/// The narrow twin of the wide-chunk F32 projection: one output column per
+/// workgroup instead of eight.
+///
+/// Same arithmetic, same order, same result. The difference is how many
+/// workgroups a narrow projection gets: the wide twin gives it one per
+/// eight columns, and the Qwen4 router (2048 wide into 256 columns) then
+/// had 32 workgroups on a device with fifty of them.
+const FLOAT_MATMUL_SMALL_NARROW_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/float_matmul_small_narrow.spv");
 const ATTENTION_ONLINE_SHADER: &[u8] = include_bytes!("../../shaders/bin/attention_online.spv");
 /// The variant whose warps share one staged copy of the keys and values.
 const ATTENTION_ONLINE_MULTI_SHADER: &[u8] =
@@ -542,6 +551,22 @@ const Q8_MATMUL_LANE_ROW: usize = Q8_MATMUL_TILED_COMPACT + 1;
 /// The wide-chunk F32 projection. Appended to `OPERATOR_SHADERS`, so its
 /// index follows every shared pipeline.
 const FLOAT_MATMUL_SMALL_WIDE: usize = Q8_MATMUL_LANE_ROW + 1;
+/// The narrow-chunk F32 projection. Appended to `OPERATOR_SHADERS`, so its
+/// index follows every shared pipeline.
+const FLOAT_MATMUL_SMALL_NARROW: usize = Q8_MATMUL_COOPERATIVE_DIRECT + 1;
+
+/// The output-column count below which the narrow F32 projection runs.
+///
+/// The wide twin gives a projection one workgroup per eight columns, so
+/// the Qwen4 router (256 columns) had 32 workgroups on a device with fifty
+/// of them, and the whole projection waited for those thirty-two. The
+/// narrow twin gives it one workgroup per two columns.
+///
+/// The narrow twin reads a quarter of every sector and leaves the other
+/// three quarters to the neighbouring workgroups, so the memory system
+/// serves them from the same line -- but it asks for four times the
+/// sectors, and a wide projection has enough workgroups without that.
+const FLOAT_SMALL_NARROW_MAX_COLUMNS: usize = 256;
 const F16_PREPARED_TILE_ROWS: usize = 8;
 const FUSED_F16_ATTENTION_MAX_KEYS: usize = 1024;
 const FUSED_F16_ATTENTION_DIM: usize = 128;
@@ -656,6 +681,21 @@ pub(crate) fn f32_small_wide_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RUST_GPU_F32_SMALL_WIDE")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// True when the narrow F32 projection may replace the wide one.
+///
+/// The narrow twin takes one output column per workgroup, so a narrow
+/// projection gets one workgroup per column instead of one per eight. It
+/// is the narrow twin that wins there, so the switch turns it off to get
+/// the wide kernel's numbers back.
+pub(crate) fn f32_small_narrow_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RUST_GPU_F32_SMALL_NARROW")
             .map(|value| value != "0")
             .unwrap_or(true)
     })
@@ -1072,6 +1112,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q8_matmul_lane_row",
     "float_matmul_small_wide",
     "q8_matmul_cooperative_direct",
+    "float_matmul_small_narrow",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1331,6 +1372,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q8_MATMUL_LANE_ROW_SHADER,
     FLOAT_MATMUL_SMALL_WIDE_SHADER,
     Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
+    FLOAT_MATMUL_SMALL_NARROW_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -6633,6 +6675,11 @@ pub(crate) struct Qwen3Ops<'a> {
     /// The kernel needs a 256-invocation workgroup; a device without one
     /// runs the small F32 kernel, which is slower but the same number.
     f32_small_wide_available: bool,
+    /// Whether the device built the narrow F32 projection.
+    ///
+    /// The narrow twin needs the same limits as the wide one, so it is
+    /// there or not together with it.
+    f32_small_narrow_available: bool,
     rms_norm_fast_pipeline: usize,
     ordered_bf16_vector: bool,
     q8_tiled: bool,
@@ -6796,6 +6843,8 @@ pub(crate) fn build_operator_pipelines(
     // kernel instead.
     let f32_small_wide_fits =
         operators[FLOAT_MATMUL_SMALL_WIDE].as_ptr() == FLOAT_MATMUL_SMALL_WIDE_SHADER.as_ptr();
+    let f32_small_narrow_fits =
+        operators[FLOAT_MATMUL_SMALL_NARROW].as_ptr() == FLOAT_MATMUL_SMALL_NARROW_SHADER.as_ptr();
     let mut tiled_q4_k = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
@@ -6854,6 +6903,7 @@ pub(crate) fn build_operator_pipelines(
     }
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     context.set_f32_small_wide_compiled(f32_small_wide_fits);
+    context.set_f32_small_narrow_compiled(f32_small_narrow_fits);
     Ok(pipelines)
 }
 
@@ -7149,6 +7199,7 @@ impl<'a> Qwen3Ops<'a> {
             tiled_q4_k_available: context.tiled_q4_k_compiled(),
             tiled_q4_k_enabled: false,
             f32_small_wide_available: context.f32_small_wide_compiled(),
+            f32_small_narrow_available: context.f32_small_narrow_compiled(),
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
@@ -9522,6 +9573,12 @@ impl<'a> Qwen3Ops<'a> {
             if columns == 0 {
                 continue;
             }
+            // The narrow twin takes one output column per workgroup, so a
+            // narrow projection gets one workgroup per column instead of
+            // one per eight columns.
+            let narrow = f32_small_narrow_enabled()
+                && self.f32_small_narrow_available
+                && columns <= FLOAT_SMALL_NARROW_MAX_COLUMNS;
             let (pipeline, column_tile, token_tile) = if format == GpuWeightFormat::F16 {
                 (F16_MATMUL_TILED, 64, 32)
             } else if small
@@ -9540,7 +9597,11 @@ impl<'a> Qwen3Ops<'a> {
                 // Qwen4 router is 2048 wide into 256 columns -- was waiting
                 // on a memory round trip per 32 elements and reading a
                 // quarter of every sector.
-                (FLOAT_MATMUL_SMALL_WIDE, 8, 1)
+                if narrow {
+                    (FLOAT_MATMUL_SMALL_NARROW, 2, 1)
+                } else {
+                    (FLOAT_MATMUL_SMALL_WIDE, 8, 1)
+                }
             } else if small {
                 // The regular path of the small shader reads one F32 word
                 // per weight; its ordered path is the only place where
@@ -18521,6 +18582,11 @@ mod tests {
                 "float_matmul_small_wide",
                 FLOAT_MATMUL_SMALL_WIDE_SHADER,
             ),
+            (
+                FLOAT_MATMUL_SMALL_NARROW,
+                "float_matmul_small_narrow",
+                FLOAT_MATMUL_SMALL_NARROW_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -23656,12 +23722,18 @@ mod tests {
             "float_matmul_small_wide"
         );
         // The unstaged cooperative kernel is appended after the wide float
-        // matmul, so the tail of the table is those two.
+        // matmul, and the narrow float twin after that, so the tail of the
+        // table is those three.
         assert_eq!(FLOAT_MATMUL_SMALL_WIDE, Q8_MATMUL_COOPERATIVE_DIRECT - 1);
-        assert_eq!(Q8_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(Q8_MATMUL_COOPERATIVE_DIRECT, FLOAT_MATMUL_SMALL_NARROW - 1);
+        assert_eq!(FLOAT_MATMUL_SMALL_NARROW, OPERATOR_SHADERS.len() - 1);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_DIRECT],
             "q8_matmul_cooperative_direct"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[FLOAT_MATMUL_SMALL_NARROW],
+            "float_matmul_small_narrow"
         );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }

@@ -249,6 +249,7 @@ pub struct VulkanContext {
     /// offer. A device that cannot has to run the small F32 kernel instead,
     /// and this flag keeps that fact out of the arenas.
     f32_small_wide_compiled: AtomicBool,
+    f32_small_narrow_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -681,6 +682,7 @@ impl VulkanContext {
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
                             f32_small_wide_compiled: AtomicBool::new(false),
+                            f32_small_narrow_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -1856,6 +1858,18 @@ impl VulkanContext {
     /// Record whether the device built the wide-chunk F32 projection.
     pub(crate) fn set_f32_small_wide_compiled(&self, compiled: bool) {
         self.f32_small_wide_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the device built the narrow F32 projection.
+    pub(crate) fn f32_small_narrow_compiled(&self) -> bool {
+        self.f32_small_narrow_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the narrow F32 projection.
+    pub(crate) fn set_f32_small_narrow_compiled(&self, compiled: bool) {
+        self.f32_small_narrow_compiled
             .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 

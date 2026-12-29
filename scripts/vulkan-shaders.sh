@@ -202,6 +202,7 @@ shader_names=(
     q8_matmul_lane_row
     q8_matmul_lane_row_dp4a
     float_matmul_small_wide
+    float_matmul_small_narrow
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
