@@ -140,7 +140,7 @@ const WAN_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_gelu_
 /// same, so the values are the host's values.
 const WAN_FFN_ACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_ffn_act.spv");
 const Q4_K_TILE_TOKENS: usize = 64;
-const Q4_K_TILE_COLS: usize = 64;
+const Q4_K_TILE_COLS: usize = 128;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
 const IQ2_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xxs_matmul.spv");
 const IQ2_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xs_matmul.spv");
@@ -23526,9 +23526,9 @@ mod tests {
         assert_eq!(sizes["BLOCK_ELEMENTS"], elements);
         assert_eq!(sizes["BLOCK_WORDS"] * 4, bytes);
         assert_eq!(sizes["CHUNK"] * 8, elements);
-        // Sixty-four tokens of activations and sixty-four columns of
-        // weights.
-        assert_eq!(shader_shared_bytes(source, 64), 16 * 1024);
+        // Sixty-four tokens of activations and one hundred and twenty-eight
+        // columns of weights.
+        assert_eq!(shader_shared_bytes(source, 128), 24 * 1024);
     }
 
     /// The tiled weight-only kernel is one of the table's pipelines.

@@ -1,10 +1,13 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 
-// A 16-token x 64-column tile. Keep the GGUF Q4_K data packed in device
+// A 64-token x 128-column tile. Keep the GGUF Q4_K data packed in device
 // memory. Decode one group of 32 weights per lane into shared memory and
 // reuse it across the tile, without narrowing the F32 activations.
-layout(local_size_x = 64) in;
+//
+// The columns are wide on purpose: the activations of the tile are read
+// once per column block, so a wider block reads them fewer times.
+layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
 layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
@@ -25,7 +28,7 @@ uint weight_word(uint slot, uint word) {
 }
 
 const uint TOKENS = 64u;
-const uint COLS = 64u;
+const uint COLS = 128u;
 const uint CHUNK = 32u;
 const uint BLOCK_ELEMENTS = 256u;
 const uint BLOCK_WORDS = 36u;
@@ -45,13 +48,13 @@ void main() {
     // Only valid columns are stored.
     uint col = min(column_base + lane, rows - 1u);
     // Each lane accumulates four tokens x four columns in registers.
-    uint token = (lane / 16u) * 16u;
-    uint column = lane % 16u;
+    uint token = (lane / 32u) * 16u;
+    uint column = lane % 32u;
     precise vec4 acc[16];
     for (uint t = 0u; t < 16u; ++t) acc[t] = vec4(0.0);
 
     for (uint start = 0u; start < pc.n_in; start += CHUNK) {
-        for (uint i = lane; i < TOKENS * 8u; i += 64u) {
+        for (uint i = lane; i < TOKENS * 8u; i += 128u) {
             uint row = token_base + i / 8u;
             uint index = pc.input_word + row * pc.input_stride + start + (i % 8u) * 4u;
             activations[i] = row < pc.token_rows
@@ -87,9 +90,9 @@ void main() {
             // every token the lane holds, so they are read once and kept
             // in registers instead of being read again for every token.
             vec4 w0 = weights[offset];
-            vec4 w1 = weights[offset + 16u];
-            vec4 w2 = weights[offset + 32u];
-            vec4 w3 = weights[offset + 48u];
+            vec4 w1 = weights[offset + 32u];
+            vec4 w2 = weights[offset + 64u];
+            vec4 w3 = weights[offset + 96u];
             [[unroll]] for (uint t = 0u; t < 16u; ++t) {
                 vec4 act = activations[(token + t) * 8u + k];
                 acc[t] += vec4(dot(w0, act), dot(w1, act), dot(w2, act), dot(w3, act));
@@ -101,7 +104,7 @@ void main() {
         uint row = token_base + token + t;
         if (row >= pc.token_rows) break;
         for (uint c = 0u; c < 4u; ++c) {
-            uint out_col = column_base + column + c * 16u;
+            uint out_col = column_base + column + c * 32u;
             if (out_col < rows) {
                 arena.data[output_word + row * stride + out_col] = floatBitsToUint(acc[t][c]);
             }
