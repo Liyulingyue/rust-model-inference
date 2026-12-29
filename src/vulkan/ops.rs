@@ -6640,6 +6640,21 @@ impl<'a> Qwen3Ops<'a> {
     }
 }
 
+fn operator_needs_float64(index: usize) -> bool {
+    matches!(
+        index,
+        NEMOTRON_H_SSM_DT
+            | NEMOTRON_H_SSM_NORM
+            | NEMOTRON_MOE_ROUTE
+            | PIVO_ATTENTION
+            | RMS_NORM_EXACT
+            | SOFTMAX_EXACT
+            | SOFTMAX_F32_EXACT
+            | WAN_GELU_EXACT
+            | WAN_FFN_ACT
+    )
+}
+
 /// Compile the operator pipelines for this device.
 ///
 /// The set belongs to the device: every arena that records dispatches
@@ -6711,17 +6726,7 @@ pub(crate) fn build_operator_pipelines(
                 // recorder declines the shape anyway
                 // (`require_qwen35_attention`, `record_online_attention`).
                 ATTENTION_SCORES_SHADER
-            } else if matches!(
-                index,
-                NEMOTRON_H_SSM_DT
-                    | NEMOTRON_H_SSM_NORM
-                    | NEMOTRON_MOE_ROUTE
-                    | PIVO_ATTENTION
-                    | RMS_NORM_EXACT
-                    | SOFTMAX_EXACT
-                    | SOFTMAX_F32_EXACT
-            ) && !context.shader_float64
-            {
+            } else if operator_needs_float64(index) && !context.shader_float64 {
                 // Optional FP64 kernels must not prevent ordinary projections from loading.
                 // Their recorders reject unsupported devices before this placeholder is used.
                 ATTENTION_SCORES_SHADER
@@ -12801,6 +12806,11 @@ impl<'a> Qwen3Ops<'a> {
         region: ArenaRegion,
         count: usize,
     ) -> Result<(), VulkanError> {
+        if !self.context.shader_float64 {
+            return Err(VulkanError::UnsupportedShape(
+                "Wan exact GELU requires shaderFloat64".into(),
+            ));
+        }
         let push = [
             self.f32_word(region, count, "GELU input")?,
             self.f32_word(region, count, "GELU output")?,
@@ -12842,6 +12852,12 @@ impl<'a> Qwen3Ops<'a> {
         add_bias: bool,
         gelu: bool,
     ) -> Result<(), VulkanError> {
+        // The shader contains the FP64 GELU even for a bias-only dispatch.
+        if !self.context.shader_float64 {
+            return Err(VulkanError::UnsupportedShape(
+                "Wan FFN activation requires shaderFloat64".into(),
+            ));
+        }
         let count = rows.checked_mul(width).ok_or(VulkanError::OutOfMemory)?;
         let push = [
             self.f32_word(activation, count, "feed-forward activation")?,
@@ -18010,6 +18026,26 @@ mod tests {
                     valid_row_depth = None;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn optional_fp64_slots_match_spirv_capabilities() {
+        use super::{operator_needs_float64, OPERATOR_SHADERS, OPERATOR_SHADER_NAMES};
+
+        // SPIR-V starts with five header words followed by OpCapability
+        // instructions. Each capability occupies two little-endian words.
+        for (index, shader) in OPERATOR_SHADERS.iter().enumerate() {
+            let has_float64 = shader[20..]
+                .chunks_exact(8)
+                .take_while(|op| op[..4] == 0x0002_0011u32.to_le_bytes())
+                .any(|op| op[4..] == 10u32.to_le_bytes());
+            assert_eq!(
+                operator_needs_float64(index),
+                has_float64,
+                "{}",
+                OPERATOR_SHADER_NAMES[index]
+            );
         }
     }
 
