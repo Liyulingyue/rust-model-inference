@@ -1249,14 +1249,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
 
-- [ ] **部分文本解码器仍会忽略重复惩罚或温度大小** ——
-      `src/app/text/multimodal.rs` 的混合解码和 `src/models/lfm2/trunk/forward.rs` 的
-      `run_inference_stream` 收到 `_repetition_penalty` 后没有使用。Qwen3-VL 的
-      `run_shared_inference` 和 Spark 的 CLI 入口也没有传递重复惩罚。
-      另见 `src/models/spark/trunk/forward.rs` 的 `sample_token`，正温度只切换到采样，
-      未按温度缩放 logits。后续应按解码器明确支持范围，配合固定 logits 验证
-      `--repetition-penalty` 和不同正温度的效果，保留默认输出。
-
 ## Low Priority
 
 -
@@ -1349,7 +1341,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 - [ ] **Spark：chat template 整段手写**，未走 `tokenizer.chat_template` 的 Jinja 引擎。
 
 - [ ] **Spark：精度对齐 XFllama.cpp oracle**（参考实现还没 pin，见
-      [docs/usage/spark.md](../usage/spark.md) §5）。
+      [docs/usage/spark.md](../usage/spark.md) §6）。
 
 - [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
       （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)

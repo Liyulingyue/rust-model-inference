@@ -89,18 +89,24 @@ impl TextRuntime for SparkTextRuntime {
 
         let mut session = self.session.lock().map_err(|e| e.to_string())?;
         let temperature = request.sampling.temperature;
+        let repetition_penalty = request.sampling.repetition_penalty;
         let eos_id = self.tokenizer.eos_id();
         let mut decoder = self.tokenizer.streaming_decoder(false);
         let mut text = String::new();
         let mut token_ids = Vec::with_capacity(request.max_new_tokens);
         let mut finish = Finish::Limit;
 
+        // The repetition penalty counts the tokens generated so far; the
+        // prefill steps sample tokens that are thrown away again, so the
+        // count starts empty.
+        let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+
         // Prefill: forward each prompt token via decode_step. The last
         // call produces the first generated token.
         let mut next_token = 0u32;
         for (pos, &tok) in request.token_ids.iter().enumerate() {
             next_token = session
-                .decode_step(tok, pos, temperature)
+                .decode_step(tok, pos, temperature, repetition_penalty, &counts)
                 .map_err(|e| format!("Spark prefill failed at position {pos}: {e}"))?;
         }
 
@@ -113,6 +119,7 @@ impl TextRuntime for SparkTextRuntime {
                 break;
             }
             token_ids.push(next_token);
+            *counts.entry(next_token).or_insert(0) += 1;
             let chunk = decoder.push(next_token);
             if !chunk.is_empty() {
                 text.push_str(&chunk);
@@ -125,7 +132,13 @@ impl TextRuntime for SparkTextRuntime {
                 break;
             }
             next_token = session
-                .decode_step(next_token, position, temperature)
+                .decode_step(
+                    next_token,
+                    position,
+                    temperature,
+                    repetition_penalty,
+                    &counts,
+                )
                 .map_err(|e| format!("Spark decode failed at position {position}: {e}"))?;
             position += 1;
         }
