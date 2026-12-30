@@ -1533,7 +1533,7 @@ mod tests {
         mutations: &'static [Mutation],
     }
 
-    const TRANSCRIPTIONS: [Transcription; 12] = [
+    const TRANSCRIPTIONS: [Transcription; 14] = [
         Transcription {
             shader: "q2_k_matmul.comp",
             source: include_str!("../../shaders/glsl/q2_k_matmul.comp"),
@@ -1585,6 +1585,26 @@ mod tests {
             dot: q4_k_cooperative_shader_dot,
             float_statements: Q4_COOPERATIVE_STATEMENTS,
             mutations: Q4_COOPERATIVE_MUTATIONS,
+        },
+        Transcription {
+            shader: "q4_k_matmul_cooperative_direct.comp",
+            source: include_str!("../../shaders/glsl/q4_k_matmul_cooperative_direct.comp"),
+            block_size: BLOCK_Q4K_SIZE,
+            f16_fields: &[0, 2],
+            reference: vec_dot_q4k_q8k_i32_first,
+            dot: q4_k_cooperative_shader_dot,
+            float_statements: Q4_COOPERATIVE_STATEMENTS,
+            mutations: Q4_COOPERATIVE_MUTATIONS,
+        },
+        Transcription {
+            shader: "q5_k_matmul_cooperative_direct.comp",
+            source: include_str!("../../shaders/glsl/q5_k_matmul_cooperative_direct.comp"),
+            block_size: BLOCK_Q5K_SIZE,
+            f16_fields: &[0, 2],
+            reference: vec_dot_q5k_q8k_i32_first,
+            dot: q5_k_cooperative_shader_dot,
+            float_statements: Q5_COOPERATIVE_STATEMENTS,
+            mutations: Q5_COOPERATIVE_MUTATIONS,
         },
         Transcription {
             shader: "q5_k_matmul.comp",

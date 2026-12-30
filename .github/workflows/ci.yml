@@ -801,6 +801,16 @@ jobs:
       # architecture, because the shader no longer has an architecture switch.
       - name: The K-quant shader arithmetic follows the shared order
         run: 'cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::'
+      # The unstaged K-quant kernels read the activation where it is used
+      # instead of staging it, so their arithmetic has to be the staged
+      # kernel's -- bit for bit. The comparison runs on made-up weights, so
+      # no model file is needed, and it covers both formats the dense decode
+      # path runs.
+      - name: The unstaged K-quant kernels agree with the staged ones bit for bit
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::the_unstaged_cooperative_k_quant_kernel -- --ignored --test-threads=1
       # The same shaders on a device, on made-up weights so that no model file
       # is needed. The step above reads their F32 statements; a wrong nibble,
       # scale or `qh` bit is an integer line and shows only once the shader
