@@ -7131,6 +7131,31 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       上面的表量的是**稠密 decode 路径**的形状，专家矩阵是另一种形状，**没有
       实测 ⇒ 不动它**。
 
+      ⇒ **端到端也量了**（Qwen3-0.6B，K-quant 的两个 build，**RTX 3060 Ti**，
+      Vulkan 设备路径，贪心解码 128 个 token，**三个档交替跑**、各 9 遍取
+      **中位数**；`RMI_GPU_KQUANT_COOPERATIVE=0|1` 强行全走 row 或全走
+      cooperative，`default` 是表本身）：
+
+      | 权重 | default（表） | 全 row | 全 cooperative | default 比 row | default 比 coop |
+      |---|---:|---:|---:|---:|---:|
+      | Q4_K_M | **89.4 t/s** | 83.0 | 85.7 | **+7.7%** | **+4.3%** |
+      | Q5_K_M | **86.2 t/s** | 78.8 | 84.0 | **+9.4%** | **+2.6%** |
+
+      ⇒ **表比两个极端都快** ⇒ 表里那句话（窄投影走 cooperative、宽投影走
+      row）**在整条 decode 上也成立**，不只是微基准 ⇒ **这张表不是只对探针
+      成立**。
+      ⇒ **三个档的输出逐字节相同**（Q4_K 212 字符、Q5_K 337 字符，同一个模型
+      内三档一致）⇒ 那不是「换个核算得快一点」，是**同一个结果的两种走法**。
+      ⇒ **怎么复现**（三个档交替跑，各 9 遍，取 `Generation: X t/s` 的中位数）：
+
+      ```sh
+      target/release-fast/rust-model-inference.exe         --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf         --prompt "Explain, in detail, how a refrigerator works:"         --max-tokens 128 --compute vulkan --temp 0
+      # RMI_GPU_KQUANT_COOPERATIVE=0 ⇒ 全 row；=1 ⇒ 全 cooperative；不设 ⇒ 表本身
+      ```
+      ⇒ 形状上说得通：Qwen3-0.6B 的投影宽度是 1024/2048（q/k/v/o）与 3072
+      （ffn 的 gate/up）⇒ 表把前四个给 cooperative、后两个给 row ⇒ 正好是
+      两头都占。
+
       ⇒ **这一条结案**（两台不一致 ⇒ 按设备列表，而不是一条通用阈值；表再按
       格式分一把 ⇒ 每个默认值都有实测撑着）。
       **（上面 ① 说的「不一致就只把两张表记进本文，默认值不动」与 ③ 的「按设备
