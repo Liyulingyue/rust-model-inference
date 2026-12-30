@@ -786,6 +786,14 @@ jobs:
       # wide the projection is. No device is needed for this check.
       - name: The decode path's kernel choice is the table
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_dense_decode_kernel_choice_is_the_table
+      # Where the cooperative kernel stops paying off is not the same on
+      # every device -- the two measured ones differ by four times -- so
+      # the ceiling is a table keyed by the device name and the format, and
+      # a device nobody measured keeps the rule that was there before. The
+      # table is pinned here so that a changed number is a changed test, not
+      # a silent re-route on someone's machine.
+      - name: The cooperative kernel's ceiling is per device
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_cooperative_kernel_ceiling_is_per_device
       # The K-quant shaders transcribe the shared order (the integers first,
       # then one multiply-add per super-block). The transcription is simulated
       # on the CPU and compared with the reference bit for bit, so a wrong
