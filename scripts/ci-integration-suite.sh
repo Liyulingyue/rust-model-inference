@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # The integration tests that run without a checkpoint.
 #
-# Why an explicit list: the repository has 192 integration test files, and
-# most of them are gated on a checkpoint (a GGUF, a safetensors directory,
-# an oracle binary). Those gates are *runtime* gates -- the test skips when
-# the file is absent -- so on a runner with no `models/` directory they all
-# skip, and what they cost is the **build**, not the run.
+# Why an explicit list: most integration tests are gated on a checkpoint
+# (a GGUF, a safetensors directory, an oracle binary). Those gates are
+# *runtime* gates -- without a `models/` directory the tests skip, and
+# what they cost is the **build**, not the run.
 #
 # The build is the expensive part: a debug integration-test binary of this
-# crate is ~400 MB with the debug info, and 191 of them is 80 GB -- more
-# than a CI runner has. The CI job therefore runs with
+# crate is ~400 MB with debug info. Keeping the whole suite unstripped
+# would fill the CI runner. The CI job therefore runs with
 # `CARGO_PROFILE_DEV_STRIP=debuginfo`, which takes the same binary to
 # ~6 MB (1.2 GB for the whole list).
 #
@@ -17,7 +16,7 @@
 # * every integration test file is **compiled** on every push, so a file
 #   that rotted (a moved CLI contract, a renamed helper) is caught -- that
 #   is how `tests/inference_parity.rs` rotted once (TODO-098);
-# * the 628 assertions that need no checkpoint run for real.
+# * the assertions that need no checkpoint run for real.
 #
 # `tests/nemotron3_nano_moe.rs` is the one file that is not in the list:
 # it is gated on the `parity-trace` feature and produces no test binary
@@ -222,6 +221,7 @@ timestral_cli
 timestral_http
 todo003_loader_diff
 tokenizer_reference
+unimerge
 unlimited_ocr_cli
 unlimited_svg_cli
 vibevoice_encoder_reference

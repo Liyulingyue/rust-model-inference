@@ -80,16 +80,11 @@ pub(crate) fn load_trunk(source: &dyn TensorSource) -> Result<HybridTrunk<'_>, S
 }
 
 /// The default depends on the checkpoint and a custom template can override it.
-pub(crate) fn prompt_starts_thinking(
-    source: &dyn TensorSource,
-    tokenizer: &BPETokenizer,
-    ids: &[u32],
-) -> bool {
-    is_model(source)
-        && tokenizer
-            .decode(&ids[ids.len().saturating_sub(8)..], true)
-            .trim_end()
-            .ends_with("<think>")
+pub(crate) fn prompt_starts_thinking(tokenizer: &BPETokenizer, ids: &[u32]) -> bool {
+    tokenizer
+        .decode(&ids[ids.len().saturating_sub(8)..], true)
+        .trim_end()
+        .ends_with("<think>")
 }
 
 pub fn validate_components(

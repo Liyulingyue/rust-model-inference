@@ -3,11 +3,46 @@
 use crate::core::scratchpad::KvCache;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
+use crate::core::tokenizer::BPETokenizer;
 use crate::models::edge0::Edge0Model;
 use crate::models::qwen35::trunk::session::HybridTrunkModel;
 use crate::models::qwen35::trunk::HybridTrunk;
-use crate::models::qwen35::{Qwen35Model, Qwen35Scratchpad};
+use crate::models::qwen35::{Qwen35Model, Qwen35Scratchpad, VisionGrid};
 use crate::models::qwen4::Qwen4Model;
+use crate::ops::generation_runtime::VideoInput;
+use std::sync::Arc;
+
+type VideoProjection = Result<(Vec<VisionGrid>, Vec<f32>), String>;
+
+pub(crate) struct VideoProcessor {
+    pub validate: fn(&VideoInput, usize) -> Result<(), String>,
+    pub encode: fn(&dyn TensorSource, &VideoInput, &Arc<ComputePool>) -> VideoProjection,
+}
+
+/// Checkpoint-specific behavior that cannot be inferred from the shared architecture.
+pub(crate) struct Capabilities {
+    pub video: Option<VideoProcessor>,
+    pub strict_native_mtp: bool,
+    pub prompt_starts_thinking: Option<fn(&BPETokenizer, &[u32]) -> bool>,
+}
+
+pub(crate) fn capabilities(source: &dyn TensorSource) -> Capabilities {
+    if super::unimerge::is_model(source) {
+        return Capabilities {
+            video: Some(VideoProcessor {
+                validate: super::unimerge::validate_video,
+                encode: super::unimerge::encode_video,
+            }),
+            strict_native_mtp: true,
+            prompt_starts_thinking: Some(super::unimerge::prompt_starts_thinking),
+        };
+    }
+    Capabilities {
+        video: None,
+        strict_native_mtp: false,
+        prompt_starts_thinking: None,
+    }
+}
 
 pub enum HybridTextModel<'a> {
     Qwen35(Qwen35Model<'a>),

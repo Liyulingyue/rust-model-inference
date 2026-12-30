@@ -1724,7 +1724,7 @@ mod tests {
         let tokenizer = thinking_tokenizer();
         let starts = |name: &str, ids: &[u32]| {
             let source = qwen35_source(name);
-            crate::models::unimerge::prompt_starts_thinking(&source, &tokenizer, ids)
+            template_text::prompt_starts_thinking("qwen35", &source, &tokenizer, ids)
         };
         let name = "UniMerge-Qwen3.5-4B-General-10in1";
         let open = tokenizer.token_id("<think>").unwrap();

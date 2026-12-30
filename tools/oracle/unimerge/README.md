@@ -2,6 +2,16 @@
 
 [模型与入口](../../../docs/develop/UNIMERGE.md) · [固定输入哈希](../../converter/unimerge/sources.json) · [结果](validation.md)
 
+## CI 集成测试
+
+`cargo test --locked --test unimerge` 用合成元数据检查模型识别、模板要求和解码器加载校验。按[转换说明](../../../docs/develop/UNIMERGE.md#从官方权重转换)导出 2B DomainMix 的 Q8_0 主模型和投影器后，运行以下命令复测 [matrix.tsv](matrix.tsv) 中的 CPU 红图 JEV。选项 A 的概率与参考值的绝对误差上限为 0.0001。
+
+```sh
+UNIMERGE_Q8_DIR="$OUT" cargo test --locked --test unimerge -- --nocapture
+```
+
+默认从仓库下的 `models/UniMerge-Qwen3.5-2B-DomainMix-16in1/gguf/q8_0` 读取。默认目录中两份权重都缺失时跳过图像测试。显式指定目录或只找到一份权重时，缺件会使测试失败。
+
 ## 固定环境
 
 从仓库根目录执行。参考实现为 [llama.cpp b96806d](https://github.com/ggml-org/llama.cpp/tree/b96806d96061049a5b574269b049bf6241d63d46)，使用其 `conversion.qwen`、`conversion.qwen3vl`、`llama-quantize` 和 CPU 推理。转换器要求该 checkout 干净。另需 CMake、C++17、Rust、FFmpeg 和 ffprobe。

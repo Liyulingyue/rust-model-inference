@@ -19,7 +19,7 @@
 //! decode loops.
 use crate::app::cli::KvFormat;
 use crate::core::tensor::TensorSource;
-use crate::models::hybrid::HybridTextModel;
+use crate::models::hybrid::{capabilities, HybridTextModel};
 use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
 use crate::models::qwen35::trunk::session::resident;
 use crate::models::sophon_realtime::MediaCapabilities;
@@ -1476,7 +1476,7 @@ pub struct HybridTextRuntime {
 
 // With a DSpark sidecar, --mtp-draft is the sidecar's token budget.
 fn strict_mtp_target(arch: &str, source: &dyn TensorSource, sidecar: bool) -> bool {
-    arch == "qwen4exp" || (!sidecar && crate::models::unimerge::is_model(source))
+    arch == "qwen4exp" || (!sidecar && capabilities(source).strict_native_mtp)
 }
 
 // Speculative verification writes a full round of drafts and the target token
@@ -1801,8 +1801,7 @@ impl TextRuntime for HybridTextRuntime {
     fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
         let wall_brain = self.is_wall_brain();
         if !wall_brain
-            && (request.video.is_none()
-                || !crate::models::unimerge::is_model(self._source.as_ref()))
+            && (request.video.is_none() || capabilities(self._source.as_ref()).video.is_none())
         {
             return Err("this text runtime does not support candidate scoring".into());
         }
@@ -3334,10 +3333,14 @@ impl HybridTextRuntime {
         self.video_ids(request)
     }
 
+    fn video_processor(&self) -> Result<crate::models::hybrid::VideoProcessor, String> {
+        capabilities(self._source.as_ref())
+            .video
+            .ok_or_else(|| "this text runtime does not support video input".into())
+    }
+
     fn video_ids(&self, request: &GenerationRequest) -> Result<Vec<u32>, String> {
-        if !crate::models::unimerge::is_model(self._source.as_ref()) {
-            return Err("this text runtime does not support video input".into());
-        }
+        let processor = self.video_processor()?;
         if self.mmproj.is_none() {
             return Err("video input requires --mmproj with the vision component".into());
         }
@@ -3345,7 +3348,7 @@ impl HybridTextRuntime {
             return Err("video requires one clip without images".into());
         }
         let video = request.video.as_deref().ok_or("missing video input")?;
-        crate::models::unimerge::validate_video(video, MAX_VISION_TOKENS)?;
+        (processor.validate)(video, MAX_VISION_TOKENS)?;
         let ids = crate::models::sophon_realtime::video::expand_ids(
             &self.tokenizer,
             &request.token_ids,
@@ -3365,7 +3368,7 @@ impl HybridTextRuntime {
             .tokenizer
             .special_token_id("video_pad")
             .ok_or("missing video_pad")?;
-        let (grids, projected) = crate::models::unimerge::encode_video(
+        let (grids, projected) = (self.video_processor()?.encode)(
             self.mmproj.as_deref().ok_or("missing video projector")?,
             request.video.as_deref().ok_or("missing video input")?,
             &self.pool,

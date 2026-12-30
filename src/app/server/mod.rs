@@ -425,7 +425,10 @@ impl TextBackend {
 
     fn supports_video(&self) -> bool {
         self.media.is_some_and(|media| media.video)
-            || (self.mmproj.is_some() && crate::models::unimerge::is_model(self.source.as_ref()))
+            || (self.mmproj.is_some()
+                && crate::models::hybrid::capabilities(self.source.as_ref())
+                    .video
+                    .is_some())
     }
 }
 
