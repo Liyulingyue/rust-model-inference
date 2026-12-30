@@ -58,7 +58,23 @@ cc -O2 -o "$here/iq_types_oracle" "$here/iq_types_oracle.c" \
     -lggml -lggml-cpu -lggml-base \
     -Wl,-rpath,"$build/bin"
 
+# The dequantization oracle: llama.cpp's own `dequantize_row_iq1_s` /
+# `dequantize_row_iq1_m`, one f32 per element.
+#
+# It lives in ggml-quants.c (the base library), not in ggml-cpu, so it does
+# **not** need `ggml_cpu_init()`: the base library converts f16 with bit
+# arithmetic, while the CPU dot products go through the lookup table that
+# `ggml_cpu_init()` fills in. The dot-product oracle above is the one that
+# needs the call.
+cc -O2 -o "$here/iq_dequant_oracle" "$here/iq_dequant_oracle.c" \
+    -I"$llama_src/ggml/include" \
+    -I"$llama_src/ggml/src" \
+    -L"$build/bin" \
+    -lggml -lggml-cpu -lggml-base \
+    -Wl,-rpath,"$build/bin"
+
 echo "built $here/iq_types_oracle"
+echo "built $here/iq_dequant_oracle"
 echo "run the comparison with:"
 echo "  RMI_LLAMA_ORACLE=$here/iq_types_oracle \\"
-echo "    cargo test --locked --lib -- --ignored ops::quant::neon_parity"
+echo "    cargo test --locked --lib -- --ignored ops::quant::avx2_kq_parity"
