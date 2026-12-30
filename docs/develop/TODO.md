@@ -1113,50 +1113,54 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         `cargo test --locked --features vulkan --lib models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
         与全量套件各若干轮，看它在**旧代码上是否复现、在新代码上是否稳定**。
 
-- [ ] **集成测试里的 `enable_gpu()` 没有设备锁 —— 与 §4.25 同一族的隐患** —
-      2026-12-13 查证。lib 测试构建里的 GPU 请求是**线程级**的
-      （`src/ops/float.rs:68-87` 的 `GPU_ENABLED_TLS`），但**集成测试链接的是不带
-      `cfg(test)` 的 lib** ⇒ `enable_gpu()` 走 `src/ops/float.rs:59` 的
-      `GPU_ENABLED.store(true, ...)` ⇒ **进程级全局 flag，且没有设备锁**。
-      后果与 §4.25 记的完全一样：同一二进制里 GPU 测试与 CPU 逐位测试并发时，
-      后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」。
-      受影响的文件（`tests/` 下 **12 个文件、18 处调用**）：`dory_q5_k_m.rs`（7 测试 /
+- [x] **集成测试里的 `enable_gpu()` 没有设备锁 —— 与 §4.25 同一族的隐患** —
+      2026-12-13 查证，2026-12-29 修掉（**加锁**，不是分进程）。
+      lib 测试构建里的 GPU 请求是**线程级**的（`src/ops/float.rs` 的
+      `GPU_ENABLED_TLS`），但**集成测试链接的是不带 `cfg(test)` 的 lib** ⇒
+      `enable_gpu()` 走的是 `GPU_ENABLED.store(true, ...)` ⇒ **进程级全局 flag，
+      且没有设备锁**。后果与 §4.25 记的完全一样：同一二进制里 GPU 测试与 CPU 逐位
+      测试并发时，后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」。
+      受影响的文件（`tests/` 下 **13 个文件、23 处调用**）：`dory_q5_k_m.rs`（7 测试 /
       4 处）、`qwen35_reference.rs`（15 / 2）、`qwen3_vl_vision_device_parity.rs`
       （2 / 2）、`nemotron_h_nano_4b.rs`（4 / 2）、`gemma4_reference.rs`（15 / 1）、
-      `auk_end_to_end.rs`、`auk_cfmedit_e2e_smoke.rs`、`auk_cfmedit_smoke.rs`、
-      `auk_flash_smoke.rs`、`zdt_oracle.rs`、`nemotron3_nano_30b_device.rs`、
-      `embeddinggemma_2_device_parity.rs`（各 1 处）。
-      **当前不触发**：CI 的 `integration` job 不带 `--features vulkan`
-      （`.github/workflows/ci.yml:108-130`），没有设备路径可走。
-      **待办**：给集成测试一条与 lib 侧等价的隔离（公开的设备锁 + 线程级请求），
-      或者在集成 job 上加一条「带 vulkan feature 时，GPU 测试与 CPU 逐位测试分进程跑」
-      的约束。**先别在集成 job 上加 `--features vulkan`**，否则这一族问题会立刻在 CI 上
-      复现。
-      **需要复核**：
-      - **需要在「给集成 job 加 `--features vulkan`」这一步之前复核** —— 当前 CI 的集成
-        job 不带那个 feature ⇒ 这条隐患**一次也没在 CI 上显形**，本机也没跑过（要设备）。
-        复核方式：先在一台有设备的机器上跑一次带 `--features vulkan` 的集成测试
-        （挑一个 GPU 测试与 CPU 逐位测试**同二进制**的文件，例如 `tests/dory_q5_k_m.rs`
-        与 `tests/qwen35_reference.rs`），确认「GPU 测试开设备 ⇒ 同二进制的 CPU 逐位
-        测试被带跑」是否真的发生；确认后再决定加锁还是分进程。
-- [x] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
-      2026-12-29 结案。`scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方
-      （`.github/workflows/ci.yml` 的 `python` job 只调它）。那 13 个**逐个跑过**：
-      **全部是绿的**（converter 那 8 个在 pytest 下全过；`minicpmv` 与 `vela3` 那 3 个
-      按**裸名导入** sibling（`import compare_text` / `from compare_requests import
-      compare`）⇒ 归 `unittest discover` 那组，不是 pytest 那组；`abot_world_iris`
-      与 `idol` 用绝对包导入 ⇒ 归 pytest 的目录组）⇒ **没有一条要豁免，也没有一条要修**。
-      ⇒ 全部进了列表：`tools/` 下 **127** 个测试文件，脚本覆盖 **127** 个。
-      **顺带把那句过期的数字也修了**：脚本头与 ci.yml 里那句「106 个文件 / 点名 25 个 /
-      其余 81 个」早就腐烂（现在 127 / 127），现在写的是**实测值**，而且**有门**：
-      新增 `scripts/tools_test_audit.py --check`（`arch_audit.py` 那个形状）——
-      ① `tools/` 下每个 `test_*.py` 都被**恰好一个**列表覆盖；② 列出的文件都存在、
-      列出的目录都真的有测试文件；③ 脚本头与 ci.yml 引用的两个数字与树一致。
-      CI 的 `python` job 加一步跑它 ⇒ **新加一个测试文件而没人进列表，会在 CI 上变红**。
-      **验过会红**：从列表里删掉一条 ⇒ 三条错误（uncovered + 两处数字过期）⇒ 退出码 1。
-      **本机实测**（Windows，`models/.venv`）：改动前后**失败集逐条相同**（16 条，全部是
-      Windows 特有的：`os.symlink` 要特权（WinError 1314）与 CRLF/LF 断言），而**多跑了
-      76 个测试 + 23 个 subtest** ⇒ 这 13 个文件此前一次都没跑过。
+      `embeddinggemma_2_device_parity.rs`（5 / 5）、`auk_end_to_end.rs`、
+      `auk_cfmedit_e2e_smoke.rs`、`auk_cfmedit_smoke.rs`、`auk_flash_smoke.rs`、
+      `zdt_oracle.rs`、`nemotron3_nano_30b_device.rs`、`nanbeige_device.rs`（各 1 处）。
+      **修法**：给集成测试一条与 lib 侧**等价**的隔离。
+      * `src/ops/float.rs` 新增 `enable_gpu_for_this_thread()`：请求只留在**调用线程**
+        （以及它 dispatch 的 `ComputePool` worker），并**持有设备锁**
+        （`GPU_TEST_LOCK`）⇒ 两个 GPU 测试不会通过同一个 fence 同时提交；
+        返回的 guard（`GpuRequest`）在 drop 时结束请求 ⇒ 下一个测试从 CPU 路径开始。
+        `gpu_requested()` 的读法随之分档：lib 测试构建只读线程级 flag；二进制与
+        集成构建读「进程级 flag **或**线程级 flag」。
+      * `src/core/thread_pool.rs` 的 worker 继承从 `cfg(all(test, feature = "vulkan"))`
+        放宽到 `cfg(feature = "vulkan")` ⇒ 集成构建里 worker 也看得见线程级请求。
+      * `tests/` 下 **13 个文件、23 处调用**从 `enable_gpu()` 换成
+        `let _device = enable_gpu_for_this_thread();`（guard 必须被持有）。
+      * 新增 `tests/gpu_request_scope.rs`（**不需要设备，也不需要权重**）：三条断言 ——
+        另一个线程**看不到**请求、请求**随 guard 结束**、`ComputePool` worker
+        **继承**请求。
+      **两半都验过会红**：把夹具换成旧的进程级 `enable_gpu()` ⇒
+      「another thread must not inherit the GPU request」与「请求随 guard 结束」
+      两条都红 ⇒ 这道门是真的。
+      **仍然是「先别在集成 job 上加 `--features vulkan`」**：隔离是给**同一进程内的
+      并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
+      的门槛是别的（权重、显存、机器时间），与本条无关。
+
+- [ ] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
+      `scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方（`.github/workflows/ci.yml`
+      的 `python` job 只调它）。2026-12-29 实测：`tools/` 下有 **124** 个测试文件，
+      脚本覆盖 **111** 个 ⇒ **13 个**没被跑到：
+      `tools/converter/{abot_world_iris/test_contract,ace_music/test_convert_ace_music,
+      dots_scribe/test_convert_dots_scribe,inkling2_dspark/test_convert_inkling2_dspark,
+      ocria/test_convert_ocria,paddleocr_vl/test_convert,underdog_woof/test_convert_underdog_woof,
+      voxcpm2/test_convert}.py`、
+      `tools/oracle/{abot_world_iris/test_compare,idol/test_report_geometry,
+      minicpmv/test_compare_text,vela3/test_compare_requests,vela3/test_d3_oracle}.py`。
+      **没有加进脚本是有原因的**：脚本的说明写着「有些是红的，而这个脚本必须一直是绿的」
+      ⇒ 要做的是**逐个跑一遍、把红的修绿或明确豁免**，然后再加进列表。
+      顺带：ci.yml 与脚本里那句「`tools/` 有 106 个测试文件、CI 点名 25 个、其余 81 个
+      从没跑过」也已经过期（现在 124 / 111 / 13）⇒ 这类数字要跟着量，别让它腐烂。
 
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫

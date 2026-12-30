@@ -109,7 +109,7 @@ fn nemotron_h_nano_4b_vulkan_matches_cpu() {
     use rust_model_inference::compute::ComputePolicy;
     assert!(std::env::var_os("RMI_PARITY_TRACE").is_none());
     assert!(std::env::var_os("RMI_SCALAR").is_none());
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let source = source().expect("set RMI_NEMOTRON_Q8_MODEL to the real GGUF");
     let mut cpu_model = NemotronModel::from_source(source.clone(), 4).unwrap();
     let mut gpu_model = NemotronModel::from_source(source, 4).unwrap();
@@ -139,7 +139,7 @@ fn nemotron_h_nano_4b_vulkan_matches_cpu() {
 #[ignore = "requires the real Q8_0 GGUF and a hardware Vulkan device"]
 fn nemotron_h_nano_4b_vulkan_branch_attribution() {
     use rust_model_inference::compute::ComputePolicy;
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let source = source().expect("set RMI_NEMOTRON_Q8_MODEL to the real GGUF");
     let mut cpu_model = NemotronModel::from_source(source.clone(), 4).unwrap();
     let mut gpu_model = NemotronModel::from_source(source, 4).unwrap();
