@@ -139,8 +139,8 @@ const WAN_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_gelu_
 /// The host adds the bias and then applies its GELU; the kernel does the
 /// same, so the values are the host's values.
 const WAN_FFN_ACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_ffn_act.spv");
-const Q4_K_TILE_TOKENS: usize = 16;
-const Q4_K_TILE_COLS: usize = 64;
+const Q4_K_TILE_TOKENS: usize = 64;
+const Q4_K_TILE_COLS: usize = 128;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
 const IQ2_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xxs_matmul.spv");
 const IQ2_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xs_matmul.spv");
@@ -262,12 +262,22 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_add_transposed.spv");
 /// The cooperative Q8_0 kernel reading the activation straight from the
 /// arena, instead of staging it in shared memory first.
+const ATTENTION_ONLINE_MULTI_F16_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/attention_online_multi_f16.spv");
 const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
 /// The cooperative Q8_0 kernel that issues the weight read before it stages
 /// the activation, so the weight bytes move while the staging waits.
 const Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_prefetch.spv");
+/// The cooperative Q4_K kernel reading the activation straight from the
+/// arena, instead of staging it in shared memory first.
+const Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_k_matmul_cooperative_direct.spv");
+/// The cooperative Q5_K kernel reading the activation straight from the
+/// arena, instead of staging it in shared memory first.
+const Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q5_k_matmul_cooperative_direct.spv");
 /// KV cache write that keeps K and V in F32 instead of rounding them to F16.
 /// Used by the Nemotron-3 Nano path, whose reference harness runs with an F32
 /// KV cache.
@@ -493,6 +503,17 @@ const Q8_MATMUL_COOPERATIVE_DIRECT: usize = FLOAT_MATMUL_SMALL_WIDE + 1;
 /// The cooperative Q8_0 kernel that prefetches the weight before it stages
 /// the activation. Appended after the direct one, for the same reason.
 const Q8_MATMUL_COOPERATIVE_PREFETCH: usize = FLOAT_MATMUL_SMALL_WIDE + 2;
+/// The online attention kernel whose queries are staged as F16.
+///
+/// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
+const ATTENTION_ONLINE_MULTI_F16: usize = Q8_MATMUL_COOPERATIVE_PREFETCH + 1;
+/// The cooperative Q4_K kernel without the shared-memory staging.
+///
+/// Appended at the end of the table, so every existing slot stays where it
+/// is.
+const Q4_K_MATMUL_COOPERATIVE_DIRECT: usize = ATTENTION_ONLINE_MULTI_F16 + 1;
+/// The cooperative Q5_K kernel without the shared-memory staging.
+const Q5_K_MATMUL_COOPERATIVE_DIRECT: usize = Q4_K_MATMUL_COOPERATIVE_DIRECT + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -725,6 +746,13 @@ pub(crate) const ONLINE_WARPS: usize = 1;
 pub(crate) const ONLINE_QUERIES: usize = 16;
 pub(crate) const ONLINE_MULTI_WARPS: usize = 6;
 pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
+/// The F16-query kernel's shape.
+///
+/// Its queries are staged as F16, so the workgroup memory per query is half
+/// what it is in the F32 kernel, and the workgroup owns ten warps of eight
+/// queries instead of six.
+pub(crate) const ONLINE_MULTI_F16_WARPS: usize = 10;
+pub(crate) const ONLINE_MULTI_F16_QUERIES: usize = 8;
 
 /// The workgroup memory the online kernel needs.
 ///
@@ -732,7 +760,18 @@ pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 /// are shared by every warp of the workgroup.
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
-    group * 128 * 4 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
+    // The query stage is F32 (32 vec4 per query, 512 bytes), the scores are
+    // 32 keys of F32 (128 bytes) and the scalars are four floats.
+    group * 32 * 16 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
+}
+
+/// The workgroup memory the F16-query kernel needs.
+///
+/// Its query stage is F16, so a query takes half the memory it takes in the
+/// F32 kernel, and a workgroup can own more queries.
+pub(crate) fn online_shared_bytes_f16(warps: usize, queries: usize) -> usize {
+    let group = warps * queries;
+    group * 16 * 16 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
 }
 
 /// The workgroup memory the external F32 KV attention needs.
@@ -771,6 +810,9 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
         ATTENTION_ONLINE => online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES) as u32,
         ATTENTION_ONLINE_MULTI => {
             online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32
+        }
+        ATTENTION_ONLINE_MULTI_F16 => {
+            online_shared_bytes_f16(ONLINE_MULTI_F16_WARPS, ONLINE_MULTI_F16_QUERIES) as u32
         }
         // The wide kernel and the Qwen3.5 one are the same shader source.
         ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
@@ -1055,6 +1097,9 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "float_matmul_small_wide",
     "q8_matmul_cooperative_direct",
     "q8_matmul_cooperative_prefetch",
+    "attention_online_multi_f16",
+    "q4_k_matmul_cooperative_direct",
+    "q5_k_matmul_cooperative_direct",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1312,6 +1357,9 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     FLOAT_MATMUL_SMALL_WIDE_SHADER,
     Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
     Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
+    ATTENTION_ONLINE_MULTI_F16_SHADER,
+    Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
+    Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1390,6 +1438,32 @@ fn q8_cooperative_prefetch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_VULKAN_Q8_COOPERATIVE_PREFETCH")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the Q4_K device projection reads the activation without staging it.
+///
+/// The cooperative kernel copies the block's 256 activation bytes into shared
+/// memory and waits for the copy before it reads the weight, so every
+/// workgroup pays a round trip per super-block before it touches the weight.
+/// The activation is one byte per element, so the copy is small and the L1
+/// already holds it: the staging buys nothing but the round trip.
+///
+/// The arithmetic is untouched -- the same activation bytes, in the same
+/// order -- so the result is bit for bit the staged kernel's.
+///
+/// **It is off by default**: the measurement is not in yet (see TODO-150),
+/// and a kernel that reads the activation in scattered sectors instead of
+/// the staged kernel's coalesced read can lose on a busy arena.
+///
+/// `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1` turns it on.
+fn kquant_cooperative_direct_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT")
             .ok()
             .map(|value| value != "0")
             .unwrap_or(false)
@@ -1710,6 +1784,28 @@ impl GpuWeightFormat {
             || matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
 
+    /// Whether this format's decode projection is slow on the device.
+    ///
+    /// The claim is limited to what the measured table covers
+    /// (`vulkan_kquant_projection_kernels_on_the_decode_shapes`,
+    /// 2026-12-28, an Intel Core Ultra 5 125H): the K-quant family.
+    /// Q4_K and Q5_K have the paired kernel -- and the cooperative one for
+    /// the narrow projections -- and Q6_K has a row kernel that loads the
+    /// weights as words.  **Q2_K and Q3_K have only the row kernel**,
+    /// which unpacks the codes one 2-bit or 3-bit value at a time; Q3_K's
+    /// block is 110 bytes, so its hmask and its codes are read byte by
+    /// byte as well.  The table puts their row kernels at 0-11 GB/s
+    /// against Q4_K's 3-28 GB/s and Q6_K's 7-87 GB/s.
+    ///
+    /// The device path is still **complete** for them -- the whole decode
+    /// runs on the device -- but every projection takes the slow kernel,
+    /// so the run is worth a notice.  The formats the table does not
+    /// cover are not reported as slow: a notice the measurements do not
+    /// support would be a guess.
+    pub(crate) fn decode_projection_is_slow(self) -> bool {
+        matches!(self, Self::Q2_K | Self::Q3_K)
+    }
+
     pub(crate) fn with_mode(self, mode: GpuMatmulMode) -> GpuMatmulSpec {
         GpuMatmulSpec { format: self, mode }
     }
@@ -1784,6 +1880,58 @@ impl GpuWeightFormat {
             self,
             Self::F16 | Self::BF16 | Self::F32 | Self::MlxAffine4 | Self::MlxAffine8
         )
+    }
+}
+
+/// The one line the device path prints when a weight format has no fast
+/// decode projection.
+///
+/// The path is **complete** for these formats -- the whole decode runs on
+/// the device -- so the run continues.  The line says what the format
+/// costs there instead of leaving it to be found out from the clock.
+///
+/// It does not name a requested backend: the same session is built under
+/// `--compute auto` and under `--compute vulkan`, and the line is about
+/// the weights, not about the policy.
+pub(crate) fn slow_decode_format_notice(format: GpuWeightFormat) -> Option<String> {
+    if !format.decode_projection_is_slow() {
+        return None;
+    }
+    Some(format!(
+        "[GPU] Vulkan weight format {format:?} has no fast decode kernel; \
+         its row kernel reads the weight a byte at a time, and there is no \
+         paired or cooperative kernel to fall back on \
+         (docs/develop/VULKAN.md)"
+    ))
+}
+
+/// The formats in `formats` that the device path has to notice.
+///
+/// The binding happens once per projection per layer, and a model has one
+/// format per weight, so the notice is per format and not per binding.
+pub(crate) fn slow_decode_formats(formats: &[GpuWeightFormat]) -> Vec<GpuWeightFormat> {
+    let mut slow = Vec::new();
+    for &format in formats {
+        if format.decode_projection_is_slow() && !slow.contains(&format) {
+            slow.push(format);
+        }
+    }
+    slow
+}
+
+/// Print the slow-format notice once per format and per process.
+fn warn_slow_decode_format(formats: &[GpuWeightFormat]) {
+    static WARNED: std::sync::Mutex<Vec<GpuWeightFormat>> = std::sync::Mutex::new(Vec::new());
+    for format in slow_decode_formats(formats) {
+        {
+            let mut warned = WARNED.lock().expect("the slow decode format mutex");
+            if warned.contains(&format) {
+                continue;
+            }
+            warned.push(format);
+        }
+        let line = slow_decode_format_notice(format).expect("a slow format has a notice");
+        eprintln!("{line}");
     }
 }
 
@@ -6083,6 +6231,18 @@ impl AttentionRuntime {
         output: &mut [f32],
         spec: crate::ops::nn::AttentionSpec,
     ) -> Result<(), VulkanError> {
+        self.forward_noncausal_tiled_inner(q, k, v, output, spec, false)
+    }
+
+    fn forward_noncausal_tiled_inner(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        f16_query: bool,
+    ) -> Result<(), VulkanError> {
         let query_len = product(
             "attention Q",
             &[spec.query_tokens, spec.query_heads, spec.head_dim],
@@ -6104,9 +6264,25 @@ impl AttentionRuntime {
                 query_tokens: query.len() / row_width,
                 ..spec
             };
-            self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0)?;
+            self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0, f16_query)?;
         }
         Ok(())
+    }
+
+    /// The same attention with the queries staged as F16.
+    ///
+    /// The kernel reads the key and value history once for eighty queries
+    /// instead of forty-eight, which is what the bandwidth bound attention
+    /// needs. The numbers are rounded to F16 on the way in.
+    pub(crate) fn forward_noncausal_tiled_f16_query(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+    ) -> Result<(), VulkanError> {
+        self.forward_noncausal_tiled_inner(q, k, v, output, spec, true)
     }
 
     pub(crate) fn forward_noncausal_tiled_with_math(
@@ -6135,7 +6311,7 @@ impl AttentionRuntime {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
-        self.forward_tile(q, k, v, output, spec, (window, grid), 0, true)
+        self.forward_tile(q, k, v, output, spec, (window, grid), 0, true, false)
     }
 
     /// Bidirectional attention with a token-distance band: query `p` sees the
@@ -6162,7 +6338,7 @@ impl AttentionRuntime {
                 "a banded attention is a distance inside one sequence".into(),
             ));
         }
-        self.forward_tile(q, k, v, output, spec, (0, 0), band, true)
+        self.forward_tile(q, k, v, output, spec, (0, 0), band, true, false)
     }
 
     fn forward_tile(
@@ -6175,6 +6351,7 @@ impl AttentionRuntime {
         (window, grid): (u32, u32),
         band: u32,
         upload_kv: bool,
+        f16_query: bool,
     ) -> Result<(), VulkanError> {
         let q_len = product(
             "attention Q",
@@ -6213,20 +6390,37 @@ impl AttentionRuntime {
             self.ops.write_f32(self.v, v)?;
         }
         let mut commands = TokenCommands::begin(self.ops.context)?;
-        self.ops.record_online_attention_banded(
-            &commands,
-            self.q,
-            self.k,
-            self.v,
-            self.output,
-            spec,
-            window,
-            grid,
-            band,
-            spec.query_heads * spec.head_dim,
-            false,
-            false,
-        )?;
+        if f16_query {
+            self.ops.record_online_attention_banded_f16_query(
+                &commands,
+                self.q,
+                self.k,
+                self.v,
+                self.output,
+                spec,
+                window,
+                grid,
+                band,
+                spec.query_heads * spec.head_dim,
+                false,
+                false,
+            )?;
+        } else {
+            self.ops.record_online_attention_banded(
+                &commands,
+                self.q,
+                self.k,
+                self.v,
+                self.output,
+                spec,
+                window,
+                grid,
+                band,
+                spec.query_heads * spec.head_dim,
+                false,
+                false,
+            )?;
+        }
         // The host reads the output out of the mapping right after the wait,
         // so the device's writes have to have reached the host by then.
         commands.host_reads_arena();
@@ -6255,6 +6449,7 @@ impl Qwen3Ops<'_> {
     ) -> Result<(), VulkanError> {
         self.record_online_attention_impl(
             commands, q, k, v, output, spec, window, grid, 0, q_stride, round_f16, kv_is_f16, None,
+            false,
         )
     }
 
@@ -6279,7 +6474,33 @@ impl Qwen3Ops<'_> {
     ) -> Result<(), VulkanError> {
         self.record_online_attention_impl(
             commands, q, k, v, output, spec, window, grid, band, q_stride, round_f16, kv_is_f16,
-            None,
+            None, false,
+        )
+    }
+
+    /// The same attention with the queries staged as F16.
+    ///
+    /// The kernel is its own pipeline: the queries are rounded to F16, so
+    /// the numbers are not the ones the F32 staging gives.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_online_attention_banded_f16_query(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+        band: u32,
+        q_stride: usize,
+        round_f16: bool,
+        kv_is_f16: bool,
+    ) -> Result<(), VulkanError> {
+        self.record_online_attention_impl(
+            commands, q, k, v, output, spec, window, grid, band, q_stride, round_f16, kv_is_f16,
+            None, true,
         )
     }
 
@@ -6299,6 +6520,7 @@ impl Qwen3Ops<'_> {
         round_f16: bool,
         kv_is_f16: bool,
         external: Option<(usize, OperatorBindings)>,
+        f16_query: bool,
     ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
         // The narrow kernel's workgroup shape. The shader bakes it in as a
@@ -6310,7 +6532,18 @@ impl Qwen3Ops<'_> {
         // cannot afford it takes the plain kernel.
         let (pipeline, queries_per_group, shared_bytes) = if spec.head_dim <= 128 {
             let multi = online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES);
-            if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
+            let f16_multi =
+                online_shared_bytes_f16(ONLINE_MULTI_F16_WARPS, ONLINE_MULTI_F16_QUERIES);
+            if f16_query && self.context.limits.max_compute_shared_memory_size >= f16_multi as u32 {
+                // The F16-query kernel owns more queries per workgroup, so it
+                // reads the key and value history fewer times. Its numbers
+                // are rounded to F16, which is why it is a separate pipeline.
+                (
+                    ATTENTION_ONLINE_MULTI_F16,
+                    ONLINE_MULTI_F16_WARPS * ONLINE_MULTI_F16_QUERIES,
+                    f16_multi,
+                )
+            } else if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
                 (
                     ATTENTION_ONLINE_MULTI,
                     ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES,
@@ -6618,6 +6851,8 @@ pub(crate) struct Qwen3Ops<'a> {
     ordered_bf16_vector: bool,
     q8_tiled: bool,
     paired_k: bool,
+    short_q4: Option<usize>,
+    short_q8: Option<usize>,
     native_activations: bool,
     blockwise_k: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
@@ -6735,6 +6970,7 @@ pub(crate) fn build_operator_pipelines(
                     && context.limits.max_compute_shared_memory_size
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
+                || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -6848,6 +7084,17 @@ pub(crate) fn build_operator_pipelines(
 fn f32_small_wide_supported(context: &VulkanContext) -> bool {
     context.limits.max_compute_work_group_invocations >= 256
         && context.limits.max_compute_work_group_size[0] >= 256
+}
+
+/// Whether the device can run the tiled weight-only projection's workgroup.
+///
+/// The tile is 128 columns wide, so every workgroup runs 128 threads. A
+/// device that cannot gets the placeholder, and the arena runs the ordinary
+/// compensated projection instead (the same decline the shared-memory gate
+/// above already produces for a device without the 24 KiB the tile stages).
+fn q4_k_tiled_workgroup_supported(context: &VulkanContext) -> bool {
+    context.limits.max_compute_work_group_invocations >= 128
+        && context.limits.max_compute_work_group_size[0] >= 128
 }
 
 /// The small float matmul shader reads one F32 word per weight in its
@@ -7080,6 +7327,8 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_score_reduction: 0,
             ordered_bf16_vector: false,
             paired_k: false,
+            short_q4: None,
+            short_q8: None,
             native_activations: false,
             blockwise_k: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
@@ -7949,6 +8198,62 @@ impl<'a> Qwen3Ops<'a> {
         self.paired_k = tiled_matmul_enabled();
     }
 
+    pub(crate) fn enable_short_projection(&mut self, format: GpuWeightFormat) {
+        if self.precision != GpuPrecision::Fast || !tiled_matmul_enabled() {
+            return;
+        }
+        let code: &[u8] = match format {
+            GpuWeightFormat::Q4_K => include_bytes!("../../shaders/bin/q4_k_quads.spv"),
+            GpuWeightFormat::Q8_0 if self.context.apple_subgroup_reduction() => {
+                include_bytes!("../../shaders/bin/q8_matmul_short.spv")
+            }
+            _ => return,
+        };
+        match self.add_shader(code) {
+            Ok(kernel) if format == GpuWeightFormat::Q4_K => self.short_q4 = Some(kernel),
+            Ok(kernel) => self.short_q8 = Some(kernel),
+            Err(error) => eprintln!("[GPU] Using ordinary {format:?} projections: {error}"),
+        }
+    }
+
+    // Selected experts and transposed weights need different layouts.
+    fn short_projection(
+        &self,
+        pipeline: usize,
+        layout: GpuWeightLayout,
+        push: &[u32],
+    ) -> Option<(usize, [u32; 3])> {
+        if (self.short_q4.is_none() && self.short_q8.is_none())
+            || layout != GpuWeightLayout::Native
+            || push.len() != ROWS_PUSH_WORDS
+            || push[22] != 0
+        {
+            return None;
+        }
+        let rows = push[21] as usize;
+        let (kernel, cols, tile) = match pipeline {
+            Q4_K_PAIRS if rows > 2 => (self.short_q4?, 16, 4),
+            Q8_MATMUL_GROUPED
+            | Q8_MATMUL_COOPERATIVE
+            | Q8_MATMUL_GROUPED_TILED_WIDE
+            | Q8_MATMUL_GROUPED_TILED_WIDE_ADD
+                if push[2].is_multiple_of(64) && rows <= 64 =>
+            {
+                (self.short_q8?, 8, 16)
+            }
+            _ => return None,
+        };
+        let columns = push[5].max(push[8]).max(push[11]) as usize;
+        let grid = matmul_dispatch(
+            columns.div_ceil(cols),
+            rows.div_ceil(tile),
+            push[13] as usize,
+            &self.context.limits,
+        )
+        .ok()?;
+        Some((kernel, grid))
+    }
+
     fn paired_k_pipeline(&self, ordinary: usize) -> Option<usize> {
         match ordinary {
             Q4_K_MATMUL if self.paired_k => Some(Q4_K_PAIRS),
@@ -8025,28 +8330,64 @@ impl<'a> Qwen3Ops<'a> {
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
         // with the existing cooperative reduction on the tested devices.
+        //
+        // The dense path's kernel is one shared rule, so that the probe
+        // and the tests cannot drift from what the dispatcher runs. The
+        // rule is **per device** (`kquant_cooperative_columns`): the two
+        // measured devices disagree by four times about where the
+        // cooperative kernel stops paying off.
         if !blockwise && push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
-            if let Some(paired) = self
-                .paired_k_pipeline(pipeline)
-                .filter(|_| push[21] > 1 || (pipeline != Q6_K_MATMUL && columns >= 1024))
-            {
-                if let Ok(grid) = matmul_dispatch(
-                    columns.div_ceil(16),
-                    (push[21] as usize).div_ceil(2),
-                    push[13] as usize,
-                    &self.context.limits,
+            let token_rows = push[21] as usize;
+            if let Some(format) = kquant_format_of_pipeline(pipeline) {
+                match kquant_decode_kernel(
+                    self.context.device_name(),
+                    format,
+                    columns,
+                    token_rows,
+                    self.paired_k,
                 ) {
-                    pipeline = paired;
-                    dispatch = grid;
+                    KquantDecodeKernel::Pairs => {
+                        if let Some(paired) = self.paired_k_pipeline(pipeline) {
+                            if let Ok(grid) = matmul_dispatch(
+                                columns.div_ceil(16),
+                                token_rows.div_ceil(2),
+                                push[13] as usize,
+                                &self.context.limits,
+                            ) {
+                                pipeline = paired;
+                                dispatch = grid;
+                            }
+                        }
+                    }
+                    KquantDecodeKernel::Cooperative => {
+                        if let Ok(grid) = matmul_dispatch(
+                            columns.div_ceil(8),
+                            1,
+                            push[13] as usize,
+                            &self.context.limits,
+                        ) {
+                            pipeline = if format == GpuWeightFormat::Q4_K {
+                                Q4_K_MATMUL_COOPERATIVE
+                            } else {
+                                Q5_K_MATMUL_COOPERATIVE
+                            };
+                            dispatch = grid;
+                        }
+                    }
+                    KquantDecodeKernel::Row => {}
                 }
             }
         }
-        // The k-quant cooperative kernels split the block's reduction across
-        // eight lanes, so a narrow projection stops running one warp per SM.
-        // `push[21]` is the token-row count: the split only pays off for a
-        // single row, where the row kernel would give one lane the whole
-        // output column.
+        // The routed experts' cooperative kernel splits the block's
+        // reduction across eight lanes, so a narrow projection stops
+        // running one warp per SM.
+        //
+        // **This path keeps the generic rule** (Q4_K up to 4096 columns,
+        // Q5_K at any width): the per-device ceiling above is measured on
+        // the dense decode path's shapes, and the expert matrices have
+        // their own -- no measurement for them yet, so nothing changes
+        // there.
         //
         // The Q5_K split has no column limit. A wide projection does not
         // need more parallelism -- it has plenty of rows -- but it reads the
@@ -8058,31 +8399,41 @@ impl<'a> Qwen3Ops<'a> {
         // slot.
         let all_expert_slots =
             push.len() == ROWS_PUSH_WORDS && push[22] != 0 && push[25] >= u32::MAX - 1;
-        if !blockwise
+        if all_expert_slots
             && matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
             && push.len() == ROWS_PUSH_WORDS
-            && ((push[21] == 1 && push[22] == 0) || all_expert_slots)
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let wide_is_fine = pipeline == Q5_K_MATMUL;
             if columns <= 4096 || wide_is_fine {
-                let expert_rows = if all_expert_slots {
-                    (push[21] as usize)
-                        .checked_mul(push[24] as usize)
-                        .unwrap_or(usize::MAX)
-                } else {
-                    1
-                };
+                let expert_rows = (push[21] as usize)
+                    .checked_mul(push[24] as usize)
+                    .unwrap_or(usize::MAX);
                 if let Ok(grid) = matmul_dispatch(
                     columns.div_ceil(8),
                     expert_rows,
                     push[13] as usize,
                     &self.context.limits,
                 ) {
-                    pipeline = if pipeline == Q4_K_MATMUL {
-                        Q4_K_MATMUL_COOPERATIVE
-                    } else {
-                        Q5_K_MATMUL_COOPERATIVE
+                    // The unstaged cooperative kernel: the staged one copies
+                    // the activation into shared memory and waits for the
+                    // copy before it reads the weight, and that round trip
+                    // is one per super-block. The arithmetic is the same.
+                    pipeline = match pipeline {
+                        Q4_K_MATMUL => {
+                            if kquant_cooperative_direct_enabled() {
+                                Q4_K_MATMUL_COOPERATIVE_DIRECT
+                            } else {
+                                Q4_K_MATMUL_COOPERATIVE
+                            }
+                        }
+                        _ => {
+                            if kquant_cooperative_direct_enabled() {
+                                Q5_K_MATMUL_COOPERATIVE_DIRECT
+                            } else {
+                                Q5_K_MATMUL_COOPERATIVE
+                            }
+                        }
                     };
                     dispatch = grid;
                 }
@@ -8205,7 +8556,11 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
-        let (shader, trace_id) = if pipeline == WEIGHT_ONLY_MATMUL {
+        let short = self.short_projection(pipeline, bindings.weight_layout, push);
+        let (shader, trace_id) = if let Some((shader, grid)) = short {
+            dispatch = grid;
+            (shader, pipeline)
+        } else if pipeline == WEIGHT_ONLY_MATMUL {
             if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
                 dispatch = grid;
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
@@ -13328,6 +13683,11 @@ fn allocate_bindings_ranges(
             "Vulkan weight buffer and format counts differ".into(),
         ));
     }
+    // The device path is complete for every format the shaders cover, but
+    // two of them have no fast decode kernel: a model quantized to those
+    // walks into the slowest one for every projection, and nothing else
+    // says so.
+    warn_slow_decode_format(formats);
     validate_weight_range(arena.size, 0, arena.size, &context.limits)?;
     for &(buffer, offset, size) in extras {
         validate_weight_range(buffer.size, offset, size, &context.limits)?;
@@ -13501,6 +13861,182 @@ fn row_word(
     // Shader addressing uses uint words, including the final word of the last row.
     as_u32((end - 1) / 4, label)?;
     as_u32(region.offset / 4, label)
+}
+
+/// Which kernel a dense (non-expert) K-quant projection runs.
+///
+/// The dense path is the one every model but the MoE one takes: the
+/// weights are shared between the token rows, so the projection is one
+/// matrix applied to one activation row. Three kernels can run it, and
+/// which one is a policy question, not a shape question.
+///
+/// The pairs kernel (`k_pairs.glsl`) packs two activation bytes into one
+/// multiply-add, so it computes two output rows at once. **It is behind
+/// `enable_paired_k_quants()`, and only the MoE model calls that** -- so a
+/// dense model's projection never reaches the pairs kernel, whatever its
+/// width. The cooperative kernel splits the block's reduction across
+/// eight lanes, which is what a narrow projection needs; Q4_K takes it
+/// up to 4096 columns, Q5_K at any width. The row kernel is the
+/// fallback: one lane per output column, no staging, no split.
+///
+/// The choice is written out here so that the dispatcher, the probe and
+/// the tests all read the same rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KquantDecodeKernel {
+    /// `q*_k_matmul.comp`: one lane per output column.
+    Row,
+    /// `q{4,5}_k_matmul_cooperative.comp`: eight lanes per output row.
+    Cooperative,
+    /// `k_pairs.glsl`: two output rows per multiply-add.
+    Pairs,
+}
+
+/// The kernel a dense K-quant projection of `format` runs.
+///
+/// `columns` is the widest output, `token_rows` the number of token rows
+/// the submit carries, and `paired_k` whether the model enabled the
+/// paired kernels (`enable_paired_k_quants`).
+///
+/// The pairs kernel computes two rows at a time, so it wants more than
+/// one row to pair; with a single row it degenerates to the row kernel
+/// and its extra lane is wasted. Q6_K is excluded from the pairs kernel
+/// for the same reason the router excludes it: the row kernel already
+/// reads its weights as words.
+///
+/// The cooperative kernel splits the block's reduction across eight
+/// lanes. That pays off for a single row -- where the row kernel would
+/// give one lane the whole output column -- and not for many rows,
+/// where there is parallelism enough. Q4_K's split stops paying off
+/// past 4096 columns; Q5_K's has no limit.
+pub(crate) fn kquant_decode_kernel(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    token_rows: usize,
+    paired_k: bool,
+) -> KquantDecodeKernel {
+    use GpuWeightFormat::{Q2_K, Q3_K, Q4_K, Q5_K, Q6_K};
+    // The pairs kernel computes two token rows at once -- the weight is
+    // read once and used for both -- so it wants more than one row to
+    // pair. With a single row the pair is the row itself and the second
+    // lane is wasted, unless the projection is wide enough that the
+    // pairs kernel's own layout (16 output columns per workgroup) is
+    // what pays.
+    if paired_k && matches!(format, Q4_K | Q5_K | Q6_K) {
+        if token_rows > 1 {
+            return KquantDecodeKernel::Pairs;
+        }
+        if columns >= 1024 && format != Q6_K {
+            return KquantDecodeKernel::Pairs;
+        }
+    }
+    // The cooperative kernel splits the block's reduction across eight
+    // lanes. That pays off for a single row -- where the row kernel would
+    // give one lane the whole output column -- and not for many rows,
+    // where there is parallelism enough. Where the split stops paying off
+    // is **per device**, not per shape: see
+    // `kquant_cooperative_columns`.
+    if token_rows == 1 {
+        match format {
+            Q4_K | Q5_K if kquant_cooperative_columns(device, format, columns) => {
+                return KquantDecodeKernel::Cooperative
+            }
+            _ => {}
+        }
+    }
+    KquantDecodeKernel::Row
+}
+
+/// The output-count ceiling at which a dense K-quant projection uses the
+/// cooperative kernel.
+///
+/// The cooperative kernel splits the block's reduction across eight lanes,
+/// so a narrow projection stops running one warp per SM. It wins until the
+/// projection is wide enough for the row kernel's own parallelism to
+/// suffice -- and **where** that is depends on the device, not on the
+/// shape:
+///
+/// | device | format | cooperative wins up to | row wins from |
+/// |---|---|---|---|
+/// | NVIDIA GeForce RTX 3060 Ti | Q4_K | 2048 columns | 3072 |
+/// | NVIDIA GeForce RTX 3060 Ti | Q5_K | 2048 columns | 3072 |
+/// | Intel(R) Graphics (MTL) | Q4_K | 512 columns | 1024 |
+///
+/// The two devices disagree by four times, so no single threshold serves both
+/// (see TODO-150). Measured with the K-quant kernel probe, the two kernels
+/// timed alternately in one run so that a clock that moves cannot decide the
+/// comparison.
+///
+/// The table is keyed by the format as well as the device, because that is
+/// what was measured: the 3060 Ti was measured on both formats and the two
+/// curves cross at the same width, while the Intel iGPU was only measured on
+/// Q4_K. **A cell that was not measured has no entry** -- see
+/// `default_kquant_cooperative` for what such a device keeps.
+///
+/// `None` means **no measurement for this device and format**: the generic
+/// rule applies, and it is what the code did before the table existed.
+fn default_kquant_cooperative_columns(device: &str, format: GpuWeightFormat) -> Option<usize> {
+    match (device, format) {
+        ("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) => Some(2048),
+        ("Intel(R) Graphics (MTL)", GpuWeightFormat::Q4_K) => Some(512),
+        _ => None,
+    }
+}
+
+/// Whether a dense K-quant projection of `columns` output rows uses the
+/// cooperative kernel on `device`.
+///
+/// A measured device and format use the table above. **Everything else keeps
+/// the generic rule**: Q4_K up to 4096 columns, Q5_K at any width -- the
+/// behaviour before the table existed, so an unmeasured device or format
+/// neither gains nor loses. That includes the Intel iGPU's Q5_K, which was
+/// not measured.
+///
+/// `RMI_GPU_KQUANT_COOPERATIVE=0|1` overrides the choice for an A/B
+/// measurement: 0 takes the row kernel everywhere, 1 the cooperative one.
+fn default_kquant_cooperative(device: &str, format: GpuWeightFormat, columns: usize) -> bool {
+    // Only two formats have a cooperative kernel at all.
+    if !matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) {
+        return false;
+    }
+    if let Some(ceiling) = default_kquant_cooperative_columns(device, format) {
+        return columns <= ceiling;
+    }
+    match format {
+        GpuWeightFormat::Q5_K => true,
+        _ => columns <= 4096,
+    }
+}
+
+pub(crate) fn kquant_cooperative_columns(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(forced) = ENABLED.get_or_init(|| {
+        std::env::var("RMI_GPU_KQUANT_COOPERATIVE")
+            .ok()
+            .map(|value| value != "0")
+    }) {
+        return *forced;
+    }
+    default_kquant_cooperative(device, format, columns)
+}
+
+/// The K-quant format whose ordinary row pipeline is `pipeline`.
+///
+/// The dispatcher's kernel choice is keyed on the pipeline, and the
+/// shared rule is keyed on the format; this is the bridge between them.
+fn kquant_format_of_pipeline(pipeline: usize) -> Option<GpuWeightFormat> {
+    match pipeline {
+        Q2_K_MATMUL => Some(GpuWeightFormat::Q2_K),
+        Q3_K_MATMUL => Some(GpuWeightFormat::Q3_K),
+        Q4_K_MATMUL => Some(GpuWeightFormat::Q4_K),
+        Q5_K_MATMUL => Some(GpuWeightFormat::Q5_K),
+        Q6_K_MATMUL => Some(GpuWeightFormat::Q6_K),
+        _ => None,
+    }
 }
 
 /// Whether the k-quant projections use the tiled DP4A kernel.
@@ -17861,9 +18397,9 @@ mod tests {
             };
             let element = match kind {
                 "float" | "int" | "uint" => 4,
-                "vec2" => 8,
-                "vec3" => 12,
-                "vec4" => 16,
+                "vec2" | "uvec2" => 8,
+                "vec3" | "uvec3" => 12,
+                "vec4" | "uvec4" => 16,
                 other => panic!("a shared declaration of an unknown type {other}: {line}"),
             };
             let mut elements = 1usize;
@@ -18050,11 +18586,13 @@ mod tests {
     /// rather than left to a device test.
     #[test]
     fn the_k_quant_shaders_have_no_mode_switch_and_no_barrier_in_non_uniform_flow() {
-        const SHADERS: [&str; 7] = [
+        const SHADERS: [&str; 9] = [
             include_str!("../../shaders/glsl/q4_k_matmul.comp"),
             include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q4_k_matmul_cooperative_direct.comp"),
             include_str!("../../shaders/glsl/q5_k_matmul.comp"),
             include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul_cooperative_direct.comp"),
             include_str!("../../shaders/glsl/q2_k_matmul.comp"),
             include_str!("../../shaders/glsl/q3_k_matmul.comp"),
             include_str!("../../shaders/glsl/q6_k_matmul.comp"),
@@ -18101,6 +18639,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The formats the device path has to notice are the ones whose row
+    /// kernel reads the weight a byte at a time.
+    ///
+    /// The K-quant row kernels read the weights as 32-bit words and
+    /// extract the codes in registers; that is what makes them fast
+    /// enough to be worth using.  The Q2_K and Q3_K kernels cannot: their
+    /// scales -- and, for Q3_K, the hmask and the codes as well -- are
+    /// read one byte at a time, so every byte costs a word load and a
+    /// shift.  They have no paired and no cooperative kernel to fall back
+    /// on either, and the measured table
+    /// (`vulkan_kquant_projection_kernels_on_the_decode_shapes`,
+    /// 2026-12-28) puts their row kernels at 0-11 GB/s against Q4_K's
+    /// 3-28 GB/s.
+    ///
+    /// The check reads the shaders, so the table cannot drift away from
+    /// the kernels it describes.
+    #[test]
+    fn the_slow_decode_formats_are_the_ones_whose_row_kernel_reads_bytes() {
+        use super::*;
+        const SOURCES: [(GpuWeightFormat, &str); 5] = [
+            (
+                GpuWeightFormat::Q4_K,
+                include_str!("../../shaders/glsl/q4_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q5_K,
+                include_str!("../../shaders/glsl/q5_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q6_K,
+                include_str!("../../shaders/glsl/q6_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q2_K,
+                include_str!("../../shaders/glsl/q2_k_matmul.comp"),
+            ),
+            (
+                GpuWeightFormat::Q3_K,
+                include_str!("../../shaders/glsl/q3_k_matmul.comp"),
+            ),
+        ];
+        for (format, source) in SOURCES {
+            let reads_bytes = source.contains("uint wbyte(");
+            assert_eq!(
+                reads_bytes,
+                format.decode_projection_is_slow(),
+                "{format:?}: the row kernel reads the weight byte by byte: {reads_bytes}"
+            );
+        }
+    }
+
+    /// The notice names the format and says what it costs.
+    #[test]
+    fn the_slow_format_notice_names_the_format() {
+        use super::*;
+        assert!(slow_decode_format_notice(GpuWeightFormat::Q4_K).is_none());
+        assert!(slow_decode_format_notice(GpuWeightFormat::Q8_0).is_none());
+        let line = slow_decode_format_notice(GpuWeightFormat::Q3_K).expect("Q3_K is noticed");
+        assert!(line.contains("Q3_K"), "{line}");
+        assert!(line.contains("no fast decode kernel"), "{line}");
+        // The line is about the weights, not about the policy: the same
+        // session is built under `--compute auto` and `--compute vulkan`.
+        assert!(!line.contains("requested="), "{line}");
+    }
+
+    /// A binding of several weights names the slow formats once each.
+    ///
+    /// The binding happens once per projection per layer, so the notice
+    /// has to be per format: a model with fifty layers of the same format
+    /// says it once.
+    #[test]
+    fn the_slow_formats_of_a_binding_are_listed_once_each() {
+        use super::*;
+        assert!(slow_decode_formats(&[GpuWeightFormat::Q4_K]).is_empty());
+        assert!(slow_decode_formats(&[GpuWeightFormat::Q8_0]).is_empty());
+        assert_eq!(
+            slow_decode_formats(&[
+                GpuWeightFormat::Q4_K,
+                GpuWeightFormat::Q3_K,
+                GpuWeightFormat::Q2_K,
+            ]),
+            vec![GpuWeightFormat::Q3_K, GpuWeightFormat::Q2_K]
+        );
+        assert_eq!(
+            slow_decode_formats(&[
+                GpuWeightFormat::Q3_K,
+                GpuWeightFormat::Q3_K,
+                GpuWeightFormat::Q2_K,
+            ]),
+            vec![GpuWeightFormat::Q3_K, GpuWeightFormat::Q2_K]
+        );
     }
 
     /// Every pipeline constant has to name the shader it selects.
@@ -18214,6 +18845,11 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE_DIRECT,
                 "q8_matmul_cooperative_direct",
                 Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
+            ),
+            (
+                ATTENTION_ONLINE_MULTI_F16,
+                "attention_online_multi_f16",
+                ATTENTION_ONLINE_MULTI_F16_SHADER,
             ),
             (
                 QK_NORM_ROPE_INTERLEAVED,
@@ -18489,6 +19125,16 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE_PREFETCH,
                 "q8_matmul_cooperative_prefetch",
                 Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
+            ),
+            (
+                Q4_K_MATMUL_COOPERATIVE_DIRECT,
+                "q4_k_matmul_cooperative_direct",
+                Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
+            ),
+            (
+                Q5_K_MATMUL_COOPERATIVE_DIRECT,
+                "q5_k_matmul_cooperative_direct",
+                Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
             ),
         ];
 
@@ -20152,6 +20798,172 @@ mod tests {
         }
     }
 
+    /// The Q4_K cooperative kernel with the activation staged in shared
+    /// memory, and with it read straight from the arena.
+    ///
+    /// The staged kernel copies the block's 256 activation bytes into shared
+    /// memory and waits for the copy before it reads the weight, so every
+    /// workgroup pays a round trip per super-block before it touches the
+    /// weight. The unstaged one reads the activation where it is used. The
+    /// arithmetic is the same in both, so they have to agree bit for bit.
+    ///
+    /// Every variant is timed in the same run, and each timing is the best
+    /// of three repeats: the spread between two runs of the same code is
+    /// large enough that a comparison across runs would decide nothing.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn kquant_cooperative_activation_staging_variants() {
+        use super::GpuWeightFormat;
+        use super::*;
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            for (width, outputs) in [
+                (1024usize, 1024usize),
+                (1024, 3072),
+                (3072, 1024),
+                (1024, 4096),
+            ] {
+                kquant_cooperative_staging(format, width, outputs);
+            }
+        }
+    }
+
+    /// Time the cooperative Q4_K kernel's two ways of reading the activation.
+    fn kquant_cooperative_staging(format: super::GpuWeightFormat, width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(format, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+        // The activation is the Q8_K one the K-quant kernels read: one byte
+        // per element, and one F32 scale per 256-element block.
+        let codes: Vec<u8> = (0..width).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let packed: Vec<f32> = codes
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(
+            layout.scales,
+            &(0..width / 256)
+                .map(|index| 0.25 + (index % 7) as f32 * 0.125)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+            .unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            ROWS,
+            width,
+        )
+        .unwrap();
+        // The cooperative dispatch: eight lanes per output row.
+        let grid = matmul_dispatch(
+            outputs.div_ceil(8),
+            ROWS,
+            push[13] as usize,
+            &context.limits,
+        )
+        .unwrap();
+        // The weight bytes the kernel reads: one block per 256 elements of
+        // every output row.
+        let (_, block_bytes, _) = format.layout();
+        let bytes = width * outputs * block_bytes / 256;
+        let mut report = Vec::new();
+        let mut baseline: Option<Vec<f32>> = None;
+        // The two variants are timed **alternately**, and each variant's time
+        // is the best of its repeats. Timing one variant to the end and then
+        // the other would let a clock that moves during the run decide the
+        // comparison -- and this box's clock moves by a factor of two when
+        // the desktop compositor wakes up.
+        let variants = [
+            (
+                "staged",
+                if format == GpuWeightFormat::Q4_K {
+                    Q4_K_MATMUL_COOPERATIVE
+                } else {
+                    Q5_K_MATMUL_COOPERATIVE
+                },
+            ),
+            (
+                "direct",
+                if format == GpuWeightFormat::Q4_K {
+                    Q4_K_MATMUL_COOPERATIVE_DIRECT
+                } else {
+                    Q5_K_MATMUL_COOPERATIVE_DIRECT
+                },
+            ),
+        ];
+        let mut best = [f64::MAX; 2];
+        let mut results: [Option<Vec<f32>>; 2] = [None, None];
+        for repeat in 0..REPEATS {
+            // The order swaps every other repeat, so neither variant is
+            // always the first one to pay for a cold clock.
+            let order: Vec<usize> = if repeat % 2 == 0 {
+                vec![0, 1]
+            } else {
+                vec![1, 0]
+            };
+            for index in order {
+                let pipeline = variants[index].1;
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                let micros = started.elapsed().as_secs_f64() * 1.0e6;
+                best[index] = best[index].min(micros);
+                results[index] = Some(ops.read_f32(layout.output, outputs).unwrap().to_vec());
+            }
+        }
+        for (index, (name, _)) in variants.iter().enumerate() {
+            let actual = results[index].clone().unwrap_or_default();
+            let micros = best[index] / DISPATCHES as f64;
+            let identical = match &baseline {
+                None => {
+                    baseline = Some(actual.clone());
+                    true
+                }
+                Some(baseline) => baseline
+                    .iter()
+                    .zip(actual.iter())
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+            };
+            report.push(format!(
+                "{name} {micros:.1}us ({:.0} GB/s){}",
+                bytes as f64 / micros / 1.0e3,
+                if identical { "" } else { " [DIFFERS]" }
+            ));
+        }
+        eprintln!(
+            "[kquant-staging] {format:?} {width}x{outputs}: {}",
+            report.join(", ")
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
     /// The cooperative kernel with the activation staged in shared memory,
     /// with it read straight from the arena, and with the weight read
     /// issued before the staging.
@@ -20918,10 +21730,22 @@ mod tests {
             // The weight bytes the kernel reads: one block of `block_bytes`
             // per 256 elements of every output row.
             let bytes = width * outputs * block_bytes / 256;
-            let mut times = Vec::new();
-            for (name, pipeline, grid) in kernels {
-                let mut best = f64::MAX;
-                for _ in 0..REPEATS {
+            // The kernels are timed **alternately**, and each one's time is
+            // the best of its repeats. Timing one kernel to the end and then
+            // the next would let a clock that moves during the run decide
+            // the comparison -- and this box's clock moves by a factor of
+            // two when the desktop compositor wakes up.
+            let mut times: Vec<(&str, f64)> = Vec::new();
+            let mut best = vec![f64::MAX; kernels.len()];
+            for repeat in 0..REPEATS {
+                // The order reverses every other repeat, so no kernel is
+                // always the first one to pay for a cold clock.
+                let mut order: Vec<usize> = (0..kernels.len()).collect();
+                if repeat % 2 == 1 {
+                    order.reverse();
+                }
+                for index in order {
+                    let (_, pipeline, grid) = kernels[index];
                     let started = std::time::Instant::now();
                     let commands = TokenCommands::begin(context).unwrap();
                     for _ in 0..DISPATCHES {
@@ -20937,19 +21761,27 @@ mod tests {
                         }
                     }
                     commands.submit_and_wait().unwrap();
-                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                    best[index] = best[index].min(started.elapsed().as_secs_f64() * 1.0e6);
                 }
-                times.push((name, best / DISPATCHES as f64));
             }
-            // What the dispatcher picks for a single token row (see the
-            // selection logic in `record_weight_matmul_ordinary_rows`): the
-            // pairs kernel for a wide Q4_K/Q5_K projection, the cooperative
-            // kernel for a narrow one, the row kernel for the formats that
-            // have neither.
-            let production = match format {
-                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K if outputs >= 1024 => "pairs",
-                GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => "cooperative",
-                _ => "row",
+            for (index, (name, _, _)) in kernels.iter().enumerate() {
+                times.push((name, best[index] / DISPATCHES as f64));
+            }
+            // What the dispatcher picks for this shape. The rule is the
+            // shared one, so the label cannot drift from the code: a dense
+            // model (one that did not enable the paired kernels) takes the
+            // cooperative kernel for a single-row Q4_K/Q5_K projection and
+            // the row kernel for the rest.
+            let production = match kquant_decode_kernel(
+                context.device_name(),
+                format,
+                outputs,
+                rows,
+                /* paired_k */ false,
+            ) {
+                KquantDecodeKernel::Row => "row",
+                KquantDecodeKernel::Cooperative => "cooperative",
+                KquantDecodeKernel::Pairs => "pairs",
             };
             let fastest = times
                 .iter()
@@ -20957,7 +21789,8 @@ mod tests {
                 .map(|(name, _)| *name)
                 .unwrap_or("row");
             eprintln!(
-                "[kquant-kernel] {format:?} {width}x{outputs} rows={rows}: {} (production picks {production}, fastest is {fastest})",
+                "[kquant-kernel] {} {format:?} {width}x{outputs} rows={rows}: {} (production picks {production}, fastest is {fastest})",
+                context.device_name(),
                 times
                     .iter()
                     .map(|(name, micros)| format!(
@@ -21325,6 +22158,461 @@ mod tests {
                 actual.to_bits(),
                 expected.to_bits(),
                 "decode Q8 width={WIDTH} at {index}"
+            );
+        }
+    }
+
+    /// Which kernel the dense decode path runs for each K-quant format.
+    ///
+    /// The pairs kernel is behind `enable_paired_k_quants()`, which only the
+    /// MoE model calls, so a dense model's single-row projection does not
+    /// reach it: it takes the cooperative kernel -- Q4_K up to 4096 columns,
+    /// Q5_K at any width -- and the row kernel above that. The probe's
+    /// hardcoded "production picks" label said pairs; this test is what says
+    /// which kernel the decode path really runs.
+    #[test]
+    #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
+    fn the_dense_decode_path_selects_the_cooperative_or_row_kernel() {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(dispatch_log_enabled());
+        const WIDTH: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [
+            GpuWeightFormat::Q2_K,
+            GpuWeightFormat::Q3_K,
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let (_, _, row_pipeline) = format.layout();
+            for outputs in [512usize, 1024, 4096, 8192] {
+                let weight = super::synthetic_weight(format, WIDTH, outputs);
+                let layout = BatchedLinearLayout::new(1, WIDTH, outputs).unwrap();
+                let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+                let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                // The kernel only reads the activation, and the routing does
+                // not depend on its values.
+                ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                    .unwrap();
+                let (push, grid) = matmul_rows_push(
+                    layout.size,
+                    &context.limits,
+                    bindings,
+                    layout.q8,
+                    layout.scales,
+                    None,
+                    &[(layout.output, outputs, outputs * 4)],
+                    WIDTH,
+                    1,
+                    WIDTH,
+                )
+                .unwrap();
+                dispatch_log_reset();
+                let commands = TokenCommands::begin(context).unwrap();
+                ops.record_linear_dispatch(&commands, row_pipeline, bindings, &push, grid);
+                commands.submit_and_wait().unwrap();
+                assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+                let chosen = DISPATCH_LOG[0].load(Relaxed) as usize;
+                // The shared rule, not a second copy of it: the dispatcher
+                // and this expectation read the same function.
+                let expected = match super::kquant_decode_kernel(
+                    context.device_name(),
+                    format,
+                    outputs,
+                    1,
+                    /* paired_k */ false,
+                ) {
+                    super::KquantDecodeKernel::Row => row_pipeline,
+                    super::KquantDecodeKernel::Cooperative => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_MATMUL_COOPERATIVE
+                        } else {
+                            Q5_K_MATMUL_COOPERATIVE
+                        }
+                    }
+                    super::KquantDecodeKernel::Pairs => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_PAIRS
+                        } else if format == GpuWeightFormat::Q5_K {
+                            Q5_K_PAIRS
+                        } else {
+                            Q6_K_PAIRS
+                        }
+                    }
+                };
+                assert_eq!(
+                    chosen, expected,
+                    "{format:?} at {outputs} columns runs {}, not {}",
+                    OPERATOR_SHADER_NAMES[chosen], OPERATOR_SHADER_NAMES[expected]
+                );
+                unsafe { context.destroy_buffer(&buffer) };
+            }
+        }
+    }
+
+    /// The unstaged cooperative K-quant kernel must agree with the staged one
+    /// bit for bit.
+    ///
+    /// The staged kernel copies the block's 256 activation bytes into shared
+    /// memory and waits for the copy before it reads the weight; the unstaged
+    /// one reads the activation where it is used. The arithmetic is the same,
+    /// so the two have to produce the same bits -- the K-quant reduction order
+    /// is what the CPU implements, and a kernel that reorders it stops being
+    /// the CPU's.
+    ///
+    /// The comparison is over several widths and output counts, including a
+    /// narrow one (the cooperative kernel's own case) and a wide one (where
+    /// the row kernel takes over), and over one token row and two.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_unstaged_cooperative_k_quant_kernel_matches_the_staged_one_bits() {
+        use super::*;
+        let context = crate::vulkan::leaked_test_context();
+        for (format, staged_kernel, unstaged_kernel) in [
+            (
+                GpuWeightFormat::Q4_K,
+                Q4_K_MATMUL_COOPERATIVE,
+                Q4_K_MATMUL_COOPERATIVE_DIRECT,
+            ),
+            (
+                GpuWeightFormat::Q5_K,
+                Q5_K_MATMUL_COOPERATIVE,
+                Q5_K_MATMUL_COOPERATIVE_DIRECT,
+            ),
+        ] {
+            for (n_in, n_out) in [(512usize, 64usize), (1024, 256), (2048, 33), (1024, 1024)] {
+                for rows in [1usize, 2] {
+                    let weight = synthetic_weight(format, n_in, n_out);
+                    let mut cursor = 0;
+                    let q8 = region(&mut cursor, rows * n_in).unwrap();
+                    let scales = f32_region(&mut cursor, rows * (n_in / 256)).unwrap();
+                    let staged_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                    let unstaged_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                    let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+                    let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    // The activation is the Q8_K one the K-quant kernels read: one
+                    // byte per element, and one F32 scale per 256-element block.
+                    // Both have to be non-zero, or the comparison would hold for
+                    // two kernels that both read nothing.
+                    let codes: Vec<u8> = (0..rows * n_in)
+                        .map(|index| ((index * 37 + 11) % 251) as u8)
+                        .collect();
+                    let packed: Vec<f32> = codes
+                        .chunks_exact(4)
+                        .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                        .collect();
+                    ops.write_f32(q8, &packed).unwrap();
+                    ops.write_f32(
+                        scales,
+                        &(0..rows * (n_in / 256))
+                            .map(|index| 0.25 + (index % 7) as f32 * 0.125)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                    // Each kernel writes to its own output, so the push has to
+                    // name it: the output region is part of the push.
+                    let (staged_push, _) = matmul_rows_push(
+                        cursor,
+                        &context.limits,
+                        bindings,
+                        q8,
+                        scales,
+                        None,
+                        &[(staged_output, n_out, n_out * 4)],
+                        n_in,
+                        rows,
+                        n_in,
+                    )
+                    .unwrap();
+                    let (unstaged_push, _) = matmul_rows_push(
+                        cursor,
+                        &context.limits,
+                        bindings,
+                        q8,
+                        scales,
+                        None,
+                        &[(unstaged_output, n_out, n_out * 4)],
+                        n_in,
+                        rows,
+                        n_in,
+                    )
+                    .unwrap();
+                    // The two kernels share the cooperative dispatch: eight lanes
+                    // per output row, one workgroup per token row.
+                    let grid = matmul_dispatch(
+                        n_out.div_ceil(8),
+                        rows,
+                        staged_push[13] as usize,
+                        &context.limits,
+                    )
+                    .unwrap();
+                    for (pipeline, push, output) in [
+                        (staged_kernel, &staged_push, staged_output),
+                        (unstaged_kernel, &unstaged_push, unstaged_output),
+                    ] {
+                        ops.write_f32(output, &vec![f32::NAN; rows * n_out])
+                            .unwrap();
+                        let commands = TokenCommands::begin(&context).unwrap();
+                        unsafe {
+                            commands.bind(
+                                ops.pipelines[pipeline],
+                                context.pipeline_layout,
+                                &[bindings.descriptor_set],
+                                bytemuck::cast_slice(push),
+                            );
+                            commands.dispatch(grid[0], grid[1], grid[2]);
+                            ops.barrier(&commands);
+                        }
+                        commands.submit_and_wait().unwrap();
+                    }
+                    let staged = ops.read_f32(staged_output, rows * n_out).unwrap();
+                    let unstaged = ops.read_f32(unstaged_output, rows * n_out).unwrap();
+                    // The comparison is only worth anything if the staged kernel
+                    // computed something: two kernels that both read nothing
+                    // would agree on every bit.
+                    assert!(
+                        staged.iter().any(|value| *value != 0.0)
+                            && staged.iter().all(|v| v.is_finite()),
+                        "{format:?} {n_in}x{n_out} rows={rows}: the staged kernel produced nothing"
+                    );
+                    for (index, (staged, unstaged)) in
+                        staged.iter().zip(unstaged.iter()).enumerate()
+                    {
+                        assert_eq!(
+                            staged.to_bits(),
+                            unstaged.to_bits(),
+                            "{format:?} {n_in}x{n_out} rows={rows} at {index}"
+                        );
+                    }
+                    drop(ops);
+                    unsafe { context.destroy_buffer(&buffer) };
+                }
+            }
+        }
+    }
+
+    /// The dense decode path's kernel choice, as a table.
+    ///
+    /// This is the rule the dispatcher runs and the probe labels, pinned
+    /// here so that a change to either shows up as a change to the table.
+    /// The rows are (format, columns, token rows, paired kernels on) and
+    /// the kernel that follows.
+    #[test]
+    fn the_dense_decode_kernel_choice_is_the_table() {
+        use super::KquantDecodeKernel as K;
+        use super::{kquant_decode_kernel, GpuWeightFormat};
+        // The device matters: the two measured devices disagree about where
+        // the cooperative kernel stops paying off (2048 columns on the
+        // 3060 Ti, 512 on the Intel iGPU). An unmeasured device keeps the
+        // generic rule.
+        const UNMEASURED: &str = "Some Device Nobody Measured";
+        const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const INTEGRATED: &str = "Intel(R) Graphics (MTL)";
+        let cases: &[(&str, GpuWeightFormat, usize, usize, bool, K)] = &[
+            // A dense model: the paired kernels are off, so a single-row
+            // projection takes the cooperative kernel while the projection
+            // is narrow enough, and the row kernel for the rest.
+            (
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1024,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                2048,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (DISCRETE, GpuWeightFormat::Q4_K, 2049, 1, false, K::Row),
+            (
+                DISCRETE,
+                GpuWeightFormat::Q5_K,
+                2048,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (DISCRETE, GpuWeightFormat::Q5_K, 2049, 1, false, K::Row),
+            (
+                INTEGRATED,
+                GpuWeightFormat::Q4_K,
+                512,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (INTEGRATED, GpuWeightFormat::Q4_K, 513, 1, false, K::Row),
+            (
+                INTEGRATED,
+                GpuWeightFormat::Q5_K,
+                512,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (
+                INTEGRATED,
+                GpuWeightFormat::Q5_K,
+                513,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (
+                UNMEASURED,
+                GpuWeightFormat::Q4_K,
+                4096,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (UNMEASURED, GpuWeightFormat::Q4_K, 4097, 1, false, K::Row),
+            (
+                UNMEASURED,
+                GpuWeightFormat::Q5_K,
+                8192,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (UNMEASURED, GpuWeightFormat::Q6_K, 1024, 1, false, K::Row),
+            (UNMEASURED, GpuWeightFormat::Q2_K, 1024, 1, false, K::Row),
+            (UNMEASURED, GpuWeightFormat::Q3_K, 1024, 1, false, K::Row),
+            // A model that enabled the paired kernels (the MoE one) takes
+            // them for a wide projection, and for many rows whatever the
+            // width.
+            (DISCRETE, GpuWeightFormat::Q4_K, 1024, 1, true, K::Pairs),
+            (
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1023,
+                1,
+                true,
+                K::Cooperative,
+            ),
+            (DISCRETE, GpuWeightFormat::Q5_K, 1024, 1, true, K::Pairs),
+            (DISCRETE, GpuWeightFormat::Q6_K, 1024, 1, true, K::Row),
+            (DISCRETE, GpuWeightFormat::Q6_K, 1024, 4, true, K::Pairs),
+            (DISCRETE, GpuWeightFormat::Q4_K, 1024, 4, true, K::Pairs),
+            // Many rows without the paired kernels: the row kernel, which
+            // is the path with the parallelism to spare.
+            (DISCRETE, GpuWeightFormat::Q4_K, 1024, 4, false, K::Row),
+            (DISCRETE, GpuWeightFormat::Q5_K, 1024, 4, false, K::Row),
+        ];
+        for &(device, format, columns, rows, paired_k, expected) in cases {
+            assert_eq!(
+                kquant_decode_kernel(device, format, columns, rows, paired_k),
+                expected,
+                "{device}: {format:?} at {columns} columns, {rows} rows, paired_k={paired_k}"
+            );
+        }
+    }
+
+    /// The per-device ceiling on the cooperative kernel, as measured.
+    ///
+    /// The table is the answer to "the two devices disagree", so it is
+    /// pinned here: a device that is not in it keeps the generic rule, and
+    /// the two measured devices keep their own.
+    ///
+    /// The table is keyed by the format too, because that is what was
+    /// measured -- the 3060 Ti on both formats, the Intel iGPU on Q4_K
+    /// only. A cell that was not measured has no entry and keeps the
+    /// generic rule.
+    #[test]
+    fn the_cooperative_kernel_ceiling_is_per_device() {
+        use super::GpuWeightFormat;
+        use super::{default_kquant_cooperative, default_kquant_cooperative_columns};
+        // The 3060 Ti: the cooperative kernel wins up to 2048 output rows
+        // (1.2x faster there) and the row kernel wins from 3072 on. Both
+        // formats were measured, and both cross at the same width.
+        assert_eq!(
+            default_kquant_cooperative_columns("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q4_K),
+            Some(2048)
+        );
+        assert_eq!(
+            default_kquant_cooperative_columns("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q5_K),
+            Some(2048)
+        );
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            assert!(default_kquant_cooperative(
+                "NVIDIA GeForce RTX 3060 Ti",
+                format,
+                2048
+            ));
+            assert!(!default_kquant_cooperative(
+                "NVIDIA GeForce RTX 3060 Ti",
+                format,
+                2049
+            ));
+        }
+        // The Intel iGPU: the row kernel wins from 1024 output rows on, so
+        // the cooperative kernel only pays off for the narrow ones. Only
+        // Q4_K was measured there.
+        assert_eq!(
+            default_kquant_cooperative_columns("Intel(R) Graphics (MTL)", GpuWeightFormat::Q4_K),
+            Some(512)
+        );
+        assert!(default_kquant_cooperative(
+            "Intel(R) Graphics (MTL)",
+            GpuWeightFormat::Q4_K,
+            512
+        ));
+        assert!(!default_kquant_cooperative(
+            "Intel(R) Graphics (MTL)",
+            GpuWeightFormat::Q4_K,
+            513
+        ));
+        // Its Q5_K was not measured, so it keeps the generic rule: the
+        // cooperative kernel at any width, which is what the code did
+        // before the table existed.
+        assert_eq!(
+            default_kquant_cooperative_columns("Intel(R) Graphics (MTL)", GpuWeightFormat::Q5_K),
+            None
+        );
+        assert!(default_kquant_cooperative(
+            "Intel(R) Graphics (MTL)",
+            GpuWeightFormat::Q5_K,
+            8192
+        ));
+        // A device nobody measured keeps the rule that was there before the
+        // table existed.
+        assert_eq!(
+            default_kquant_cooperative_columns("Some Device", GpuWeightFormat::Q4_K),
+            None
+        );
+        assert!(default_kquant_cooperative(
+            "Some Device",
+            GpuWeightFormat::Q4_K,
+            4096
+        ));
+        assert!(!default_kquant_cooperative(
+            "Some Device",
+            GpuWeightFormat::Q4_K,
+            4097
+        ));
+        assert!(default_kquant_cooperative(
+            "Some Device",
+            GpuWeightFormat::Q5_K,
+            8192
+        ));
+        // The formats without a cooperative kernel never take it.
+        for format in [
+            GpuWeightFormat::Q2_K,
+            GpuWeightFormat::Q3_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert!(
+                !default_kquant_cooperative("NVIDIA GeForce RTX 3060 Ti", format, 1),
+                "{format:?} has no cooperative kernel at all"
             );
         }
     }
@@ -22848,6 +24136,78 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Apple Vulkan with subgroup arithmetic and shuffle"]
+    fn short_projections_match_ordinary_with_partial_tiles() {
+        use super::{
+            BatchedLinearRuntime,
+            GpuWeightFormat::{Q4_K, Q8_0},
+            GpuWeightLayout,
+        };
+        const WIDTH: usize = 768;
+        const OUTPUTS: usize = 65;
+        let context = crate::vulkan::leaked_test_context();
+        if !context.apple_subgroup_reduction() || !super::tiled_matmul_enabled() {
+            return;
+        }
+        for format in [Q4_K, Q8_0] {
+            let weight = super::synthetic_weight(format, WIDTH, OUTPUTS);
+            let mut runtime = BatchedLinearRuntime::new(context, 64, WIDTH, OUTPUTS, 2).unwrap();
+            runtime.ops.enable_paired_k_quants();
+            runtime.ops.enable_short_projection(format);
+            let ops = &runtime.ops;
+            let shader = ops.short_q4.or(ops.short_q8).expect("short pipeline");
+            for rows in [1, 2, 3, 11, 13, 15, 16, 17, 28, 31, 32, 33, 63, 64] {
+                let input: Vec<_> = (0..rows * WIDTH)
+                    .map(|i| ((i * 29 % 251) as f32 - 125.) / 97.)
+                    .collect();
+                let mut project = |kernel| {
+                    let ops = &mut runtime.ops;
+                    match format {
+                        Q4_K => ops.short_q4 = kernel,
+                        _ => ops.short_q8 = kernel,
+                    }
+                    let mut out = vec![f32::NAN; rows * OUTPUTS];
+                    runtime
+                        .matmul_rows_in_layout(
+                            &weight,
+                            format,
+                            &input,
+                            rows,
+                            WIDTH,
+                            OUTPUTS,
+                            &mut out,
+                            None,
+                            GpuWeightLayout::Native,
+                        )
+                        .unwrap();
+                    out
+                };
+                let expected = project(None);
+                let actual = project(Some(shader));
+                let norm = expected.iter().map(|x| x * x).sum::<f32>();
+                let error = expected
+                    .iter()
+                    .zip(&actual)
+                    .map(|(x, y)| (x - y).powi(2))
+                    .sum::<f32>();
+                let relative_l2 = (error / norm).sqrt();
+                let max_abs = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                eprintln!(
+                    "{format:?} {rows} rows: relative_l2={relative_l2:e}, max_abs={max_abs:e}"
+                );
+                assert!(
+                    relative_l2 < 1e-5,
+                    "{format:?} {rows} rows: {error} / {norm}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_grouped_descriptors_are_recycled() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
@@ -23526,7 +24886,9 @@ mod tests {
             assert_eq!(sizes[name], bytes);
         }
         assert_eq!(sizes["CHUNK"] * 8, sizes["BLOCK_ELEMENTS"]);
-        assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
+        // Sixty-four tokens of activations and one hundred and twenty-eight
+        // columns of weights.
+        assert_eq!(shader_shared_bytes(source, 128), 24 * 1024);
     }
 
     /// The tiled weight-only kernel is one of the table's pipelines.
@@ -23559,9 +24921,16 @@ mod tests {
             "float_matmul_small_wide"
         );
         // The unstaged cooperative kernel is appended after the wide float
-        // matmul, so the tail of the table is those two.
+        // matmul, so the tail of the table is those four.
         assert_eq!(FLOAT_MATMUL_SMALL_WIDE, Q8_MATMUL_COOPERATIVE_DIRECT - 1);
-        assert_eq!(Q8_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 2);
+        assert_eq!(
+            Q8_MATMUL_COOPERATIVE_DIRECT,
+            Q8_MATMUL_COOPERATIVE_PREFETCH - 1
+        );
+        assert_eq!(
+            Q8_MATMUL_COOPERATIVE_PREFETCH,
+            ATTENTION_ONLINE_MULTI_F16 - 1
+        );
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_DIRECT],
             "q8_matmul_cooperative_direct"
@@ -23571,10 +24940,34 @@ mod tests {
             Q8_MATMUL_COOPERATIVE_PREFETCH,
             Q8_MATMUL_COOPERATIVE_DIRECT + 1
         );
-        assert_eq!(Q8_MATMUL_COOPERATIVE_PREFETCH, OPERATOR_SHADERS.len() - 1);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_PREFETCH],
             "q8_matmul_cooperative_prefetch"
+        );
+        // The F16-query attention is its own pipeline: its numbers are
+        // rounded to F16.
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_F16],
+            "attention_online_multi_f16"
+        );
+        // The unstaged K-quant kernels are appended after that, so the tail of
+        // the table is those two.
+        assert_eq!(
+            Q4_K_MATMUL_COOPERATIVE_DIRECT,
+            ATTENTION_ONLINE_MULTI_F16 + 1
+        );
+        assert_eq!(
+            Q5_K_MATMUL_COOPERATIVE_DIRECT,
+            Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
+        );
+        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q4_K_MATMUL_COOPERATIVE_DIRECT],
+            "q4_k_matmul_cooperative_direct"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q5_K_MATMUL_COOPERATIVE_DIRECT],
+            "q5_k_matmul_cooperative_direct"
         );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
@@ -23882,7 +25275,10 @@ mod tests {
     fn check_packed_tiles(kind: crate::GGMLType) {
         use super::*;
         let context = crate::vulkan::leaked_test_context();
-        let (tokens, width) = (33, 768);
+        // Sixty-five tokens are two tile blocks and a one-row tail, which
+        // is what the tile's token loop has to get right (the second block
+        // starts at a token base that is not zero).
+        let (tokens, width) = (65, 768);
         // Unequal output tails, including one matrix smaller than a tile.
         let cols = [65, 13, 129];
         let format = GpuWeightFormat::from_ggml_type(kind).unwrap();
@@ -23962,9 +25358,12 @@ mod tests {
         push[17] = elements as u32;
         push[11] = 129;
         push[13] = 3;
-        push[21] = 33;
+        push[21] = 65;
         let selected = |p: &[u32]| gpu.ops.tiled_weight_only_dispatch(bindings, p);
-        assert_eq!(selected(&push), Some((shader, [3, 1, 9])));
+        // Sixty-five rows are two token blocks, and the 129 columns are two
+        // column blocks, so the grid is two by one by two times the three
+        // groups.
+        assert_eq!(selected(&push), Some((shader, [2, 1, 6])));
         for index in [1, 17] {
             let mut invalid = push;
             invalid[index] /= 2;
@@ -23972,7 +25371,7 @@ mod tests {
         }
         push[21] = 15;
         assert_eq!(selected(&push), None);
-        push[21] = 16;
+        push[21] = 64;
         push[22] = 4;
         assert_eq!(selected(&push), None);
         push[22] = 0;

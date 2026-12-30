@@ -5,6 +5,7 @@ use rust_model_inference::app;
 use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
+use rust_model_inference::models::embeddinggemma2::{self, TextGgufFlavor};
 use rust_model_inference::models::qwen3::embedding::print_embedding;
 use rust_model_inference::models::{motubrain2, unlimited_svg};
 use rust_model_inference::open_model_source;
@@ -61,7 +62,7 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
         DispatchMode::Yue2
     } else if options.song {
         DispatchMode::Song
-    } else if options.tts && options.edgeinstant_voice.is_none() {
+    } else if options.tts && options.edgeinstant_voice.is_none() && options.tts_model.is_none() {
         DispatchMode::Tts
     } else if options.laya_request.is_some() {
         DispatchMode::Laya
@@ -228,6 +229,8 @@ fn main() {
         println!("\nKreflux-Reward-9B (the Rerank mode summary above describes the legacy Jina/Qwen3 normalization): --model <Kreflux-Reward-9B-*.gguf> --rerank --rerank-query <PROMPT> --rerank-doc <RESPONSE> [--rerank-doc ...] [--rerank-max-tokens N] [--compute cpu|auto|vulkan] | text-only scalar reward scoring; relevance_score is the raw reward logit; --rerank-instruction, --thinking, --mmproj, --embedding, JEV and non-F32 KV are rejected; see docs/usage/kreflux-reward-9b.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
+        println!("MiniCPM-o 4.5 speech: --model <language.gguf> --tts-model <tts.gguf> --tts-mmproj <token2wav-gguf directory> [--audio-mmproj <audio.gguf> [--ref-audio voice.wav]] [--mmproj <vision.gguf>]");
+        println!("  Read with --tts --prompt TEXT --out speech.wav, answer with --prompt TEXT [--audio WAV] --out reply.wav, or use --duplex with --audio-mmproj for JSONL.");
         println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f16|f32] [--edgeinstant-voice <voice.gguf> --out answer.wav]. Add --tts to read the prompt. Use --duplex with --mmproj and --edgeinstant-voice for JSONL voice sessions.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         println!("Wan2.1 T2V: --model <wan21.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps N --cfg N --seed N --negative-prompt TEXT --video-solver unipc|dpm++ --video-shift N] [--compute cpu|auto|vulkan]. See docs/usage/wan21.md.");
@@ -1055,8 +1058,17 @@ fn main() {
         }
     };
     let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
-    if options.audio_mmproj.is_some() && !sophon {
-        app::run_or_exit(Err("--audio-mmproj requires a Sophon thinker".into()));
+    let minicpmo = rust_model_inference::models::minicpmo::matches(source.as_ref());
+    if !minicpmo {
+        if let Err(error) = options.validate_postprocessor() {
+            app::run_or_exit(Err(error));
+            return;
+        }
+    }
+    if options.audio_mmproj.is_some() && !sophon && !minicpmo {
+        app::run_or_exit(Err(
+            "--audio-mmproj requires a Sophon thinker or MiniCPM-o 4.5".into(),
+        ));
         return;
     }
     if rust_model_inference::models::decision::is_arch(&app::arch_of(source.as_ref())) {
@@ -1265,6 +1277,40 @@ fn main() {
         return;
     }
 
+    if minicpmo && tts_model.is_some() {
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
+    if minicpmo
+        && (audio.is_some() || video.is_some() || options.audio_mmproj.is_some())
+        && !options.embedding
+    {
+        let error = if options.bench || options.dump_logits || options.profile {
+            Some("audio/video generation is incompatible with --bench, --dump-logits and --profile")
+        } else if video.is_some() && image.is_some() {
+            Some("choose either --image or --video")
+        } else if audio.is_some() && options.audio_mmproj.is_none() {
+            Some("--audio requires --audio-mmproj")
+        } else if audio.is_none() && video.is_none() {
+            Some("pass --audio or --video when using --audio-mmproj without speech output")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            app::run_or_exit(Err(format!("MiniCPM-o 4.5: {error}")));
+            return;
+        }
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
     if sophon
         && (audio.is_some()
             || video.is_some()
@@ -1333,20 +1379,51 @@ fn main() {
             ));
         }
         let started = std::time::Instant::now();
-        let result = if app::arch_of(source.as_ref()) == "gemma4-embedding" {
-            if video.is_some() {
-                Err("EmbeddingGemma video embedding is not implemented".into())
-            } else {
-                rust_model_inference::models::embeddinggemma2::compute_media_embedding(
+        let result = match app::embeddinggemma_flavor(&app::arch_of(source.as_ref())) {
+            Some(TextGgufFlavor::Google) => embeddinggemma2::validate_media_kinds(
+                TextGgufFlavor::Google,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            )
+            .and_then(|()| {
+                embeddinggemma2::compute_media_embedding(
                     source.clone(),
                     image,
                     audio,
                     prompt,
                     options.threads,
                 )
-            }
-        } else {
-            app::run_omni_embedding(
+            }),
+            Some(TextGgufFlavor::LlamaCpp) => embeddinggemma2::validate_media_kinds(
+                TextGgufFlavor::LlamaCpp,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            )
+            .and_then(|()| {
+                let mmproj_path = explicit_mmproj.unwrap_or_else(|| {
+                    eprintln!("Image embedding requires --mmproj");
+                    std::process::exit(1);
+                });
+                rust_model_inference::format::ggufrs::open_model_source(
+                    mmproj_path,
+                    rust_model_inference::format::ggufrs::ComponentRole::Mmproj,
+                )
+                .map_err(|error| {
+                    format!("Failed to load mmproj {}: {error}", mmproj_path.display())
+                })
+                .and_then(|mmproj| {
+                    embeddinggemma2::compute_media_embedding_mmproj(
+                        source.clone(),
+                        Arc::from(mmproj),
+                        image,
+                        prompt,
+                        options.threads,
+                    )
+                })
+            }),
+            None => app::run_omni_embedding(
                 source.as_ref(),
                 explicit_mmproj.unwrap_or_else(|| {
                     eprintln!("media embedding requires --mmproj");
@@ -1357,7 +1434,7 @@ fn main() {
                 audio,
                 prompt,
                 options.threads,
-            )
+            ),
         };
         let embedding = match result {
             Ok(value) => value,
@@ -1524,7 +1601,22 @@ fn main() {
     }
 
     let sophon_image = sophon && image.is_some() && video.is_none() && !options.embedding;
-    if !options.jev && (arch == "mage_vl" || sophon_image) {
+    if !options.jev
+        && (arch == "mage_vl"
+            || sophon_image
+            || (minicpmo
+                && (!prompt.is_empty() || image.is_some() || explicit_mmproj.is_some())
+                && !options.bench
+                && !options.dump_logits
+                && !options.profile))
+    {
+        if minicpmo && (prompt.is_empty() || options.chat_template.is_some()) {
+            app::run_or_exit(Err(
+                "MiniCPM-o 4.5 chat requires --prompt and the GGUF template (omit --chat-template)"
+                    .into(),
+            ));
+            return;
+        }
         if arch == "mage_vl"
             && (video.is_some()
                 || audio.is_some()

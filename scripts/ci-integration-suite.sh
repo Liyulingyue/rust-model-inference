@@ -92,6 +92,7 @@ gemma3_270m_it_q4_k_m
 gemma3_4b_it_e2e_embed
 gemma3_4b_it_iq4_xs
 gemma4_reference
+gpu_request_scope
 gliner2_5_base_v1_adaptive_threshold_parity
 gliner2_5_base_v1_assignment_parity
 gliner2_5_base_v1_boundary_attention_window_parity
@@ -225,6 +226,8 @@ unlimited_ocr_cli
 unlimited_svg_cli
 vibevoice_encoder_reference
 vibevoice_llm_reference
+worldseek
+worldseek_http
 yue2_cli_routing
 yue2_reference
 z_image_reference

@@ -739,6 +739,28 @@ pub fn run_qwen3_family_multimodal_logits(
     use crate::core::scratchpad::{KvFormat as Qwen3KvFormat, KvLifecycle};
     use crate::models::qwen3::Qwen3Session;
 
+    if crate::models::minicpmo::matches(llm_source) {
+        if video_path.is_some() || audio_path.is_some() {
+            return Err("MiniCPM-o visual JEV requires a still image".into());
+        }
+        let vision =
+            open_model_source(mmproj_path, ComponentRole::Mmproj).map_err(|e| e.to_string())?;
+        let image = decode_image(image_path.ok_or("MiniCPM-o visual JEV needs an image")?)?;
+        let threads = resolve_thread_count(
+            n_threads_arg,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        );
+        return crate::models::minicpmo::runtime::image_logits(
+            model_source,
+            vision.as_ref(),
+            image,
+            prompt,
+            system_prompt,
+            threads,
+            prefill_batch_size,
+            max_context,
+        );
+    }
     if crate::app::arch_of(llm_source) == "mage_vl" {
         if video_path.is_some() || audio_path.is_some() {
             return Err("Mage-VL-Cowork supports image/text input only".into());

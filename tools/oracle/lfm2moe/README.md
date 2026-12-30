@@ -79,6 +79,32 @@ differ. With the variants off, `GGML_CPU_GENERIC` selects
 
 `GGML_LLAMAFILE=OFF` keeps tinyBLAS out (it accumulates differently again).
 
+### The flag spelling is the compiler's
+
+The recording was taken on an **MSVC** machine, and `/fp:precise` is MSVC's
+spelling of "keep the FP order, do not contract `a*b+c` into FMA". gcc and
+clang spell the same contract `-ffp-contract=off`. The script used to
+hardcode the MSVC spelling, which **gcc rejects** — so it could only ever be
+built on an MSVC machine. It now picks the spelling from the compiler, and
+the *contract* is unchanged.
+
+Two details worth keeping in mind:
+
+* `CMAKE_C_FLAGS_RELEASE` is **set**, not appended, so it *replaces* cmake's
+  default release flags (`-O3 -DNDEBUG` / `/O2 /Ob2 /Oi`). The recording was
+  therefore compiled **without optimisation**, and it stays that way on every
+  compiler — the flags must not drift away from the ones the numbers came
+  from.
+* `RMI_ORACLE_SCALAR=1` additionally takes ggml's **SSE2** layer off *in the
+  source* and hands the ISA knobs to the shared helper
+  (`tools/oracle/shared/scalar_oracle.sh`), which is the one place that knows
+  how to build a scalar oracle. The default build keeps the SSE2 layer: it is
+  the build the recorded numbers were taken against. Measured on the scalar
+  build (2026-12-30, x86-64 / gcc, pin `749f688f`): the preprocessed
+  translation unit has **0 / 0** SIMD calls in `ggml_vec_cvar_f32` /
+  `ggml_vec_soft_max_f32` — a real scalar oracle, not an AVX2 one wearing a
+  scalar label.
+
 Runtime settings the harness itself pins: 1 thread, `n_batch = n_ubatch = 1`,
 F32 KV cache, flash attention off, `warmup = false`.
 

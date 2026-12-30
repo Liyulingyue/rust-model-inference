@@ -21,10 +21,30 @@ if [ -n "$(git -C "$source_dir" status --porcelain --untracked-files=normal -- s
     exit 1
 fi
 cp "$script_dir/oracle.cpp" "$source_dir/examples/eval-callback/eval-callback.cpp"
+# `RMI_ORACLE_SCALAR=1` turns ggml's **SSE2** layer off in the source: the
+# command line cannot do it (ggml's own `<immintrin.h>` defines `__SSE2__`
+# again, so `-U__SSE2__` is empty), and that layer carries the vector-order
+# LayerNorm and softmax reductions -- about one ULP away from this
+# repository's f64 reductions. The switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, the one place that knows how to
+# build a scalar oracle.
+#
+# The default build keeps the SSE2 layer: it is the build the recorded
+# numbers were taken against.
+scalar_cflags=
+isa=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" default
+fi
 cmake -S "$source_dir" -B "$work_dir/build" \
     -DCMAKE_BUILD_TYPE=Release \
-    '-DCMAKE_C_FLAGS=-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf' \
-    '-DCMAKE_CXX_FLAGS=-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf' \
+    "-DCMAKE_C_FLAGS=-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $scalar_cflags" \
+    "-DCMAKE_CXX_FLAGS=-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $scalar_cflags" \
+    $isa \
     -DGGML_NATIVE=OFF \
     -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF \
     -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF \

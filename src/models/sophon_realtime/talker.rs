@@ -7,7 +7,7 @@ use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
 use crate::models::qwen3::trunk::{
     get_f32_tensor, load_layers_static, static_weight, Qwen3Config, Qwen3Input, Qwen3Model,
-    Qwen3Rope, Qwen3Session,
+    Qwen3Rope, Qwen3Session, Qwen3VlSwitches,
 };
 use crate::ops::kernel::Weight;
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -288,6 +288,9 @@ impl Talker {
                 .and_then(MetaValue::to_string_val),
             Some("q8_0" | "q4_0" | "q4_1")
         );
+        // The switches are read once, here: the Talker's source carries the
+        // Qwen3-VL opt-ins through the metadata wrapper below.
+        let switches = Qwen3VlSwitches::from_source(source.as_ref());
         let mut decoder = Qwen3Model {
             config: Qwen3Config {
                 architecture: "qwen2".into(),
@@ -324,6 +327,7 @@ impl Talker {
             token_embedding: static_weight(source.as_ref(), "speech_embd.weight", WIDTH, VOCAB),
             output: static_weight(source.as_ref(), "output.weight", WIDTH, VOCAB),
             cls_score: None,
+            switches,
             tokenizer,
             pool,
             source,
@@ -337,6 +341,9 @@ impl Talker {
                 template: None,
             });
         }
+        // The F16 projections keep their F32 activation; the regression
+        // test for that policy is
+        // `models::qwen3::trunk::tests::f16_projections_keep_f32_activations`.
         decoder.use_f32_f16_activations();
         Ok(Self {
             decoder,

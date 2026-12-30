@@ -60,6 +60,7 @@
 | Jina Embeddings v5 Omni Small Retrieval（Q8_0 text + F16 vision） | `b96806d96061049a5b574269b049bf6241d63d46` | [`tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh`](../../tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh) 构建固定 `llama-debug` / vision Oracle；[`tests/embedding_parity.rs`](../../tests/embedding_parity.rs) 对照 token IDs 与 pooled/final F32 bits，[`tests/qwen_drive_vlm_reference.rs`](../../tests/qwen_drive_vlm_reference.rs) 对照 vision checkpoints |
 | Gemma 4 E2B / 12B 文本 | `3173a56471c1753650cd806694145ffd6dcace67` | [`tools/oracle/gemma4/build_oracle.sh`](../../tools/oracle/gemma4/build_oracle.sh)、[`tests/gemma4_reference.rs`](../../tests/gemma4_reference.rs) |
 | Gemma 4 12B `gemma4ua` 音频 | `b96806d96061049a5b574269b049bf6241d63d46` | [`tools/oracle/gemma4/build_audio_oracle.sh`](../../tools/oracle/gemma4/build_audio_oracle.sh)、[`tools/oracle/gemma4/gemma4ua-trace.patch`](../../tools/oracle/gemma4/gemma4ua-trace.patch)、[`tests/gemma4_reference.rs`](../../tests/gemma4_reference.rs)（AVX2+FMA+F16C x86_64 CPU RMSNorm + F16 projector raw-bit parity） |
+| WorldSeek-Embedding-Mini（`gemma-embedding2` 文本 + `clip`/`gemma4v` 图像） | `4fbc76dec51d0add466f0210855c0596589b60d4`（gemma-embedding2 支持提交 #30054；文本 oracle 用它；图像/图+文 oracle 用 llama.cpp master `a1798caa4`，旧 pin 的 gemma4v 图像路径与 master 自身差 cosine 0.9888） | [`tools/oracle/worldseek/build_oracle.sh`](../../tools/oracle/worldseek/build_oracle.sh)（可选 commit，构建 `llama-server` + `--embedding --pooling mean`）；[`tools/oracle/worldseek/compare_embedding.py`](../../tools/oracle/worldseek/compare_embedding.py)、[`tests/worldseek.rs`](../../tests/worldseek.rs)、[`tests/worldseek_http.rs`](../../tests/worldseek_http.rs)。混合 Q3_K/Q4_K 有损权重 ⇒ 契约是归一化向量上的余弦 / max-abs，不是逐位；CPU 与 Vulkan 均通过该契约。 |
 | Qwen3-TTS Base | `201e50cc2076a20adc460c41598593c7cd7b0813` | [`tools/oracle/qwen3_tts/build_qwen3_tts_oracle.sh`](../../tools/oracle/qwen3_tts/build_qwen3_tts_oracle.sh)、[`tests/qwen3_tts_reference.rs`](../../tests/qwen3_tts_reference.rs) |
 | Apple Silicon 性能基准（一次性快照 2026-08-10） | `7ba604f1cb61cd14898138e9abc0b4ff2601f180` | [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md#52-rust-vs-llamacpp-固定机器对比2026-08-10)；这是性能基准 pin，**不是通用正确性 Oracle**，不随新回归自动刷新 |
 | Nemotron-3 Nano 4B Mamba2 | `96013c511b8e2dc5b6a5dbcf6bf4ad9c10d2bf77`（2026-09-11） | 本地 `references/llama.cpp/build-release/bin/llama-cli`（version 10120），或重新 build；对应 [`tests/nemotron_h_parity.rs`](../../tests/nemotron_h_parity.rs)。**fixture 状态**：`tests/nemotron_h_parity.rs` 期望 `docs/parity_fixtures/nemotron_h_4b/`（含 `README.md`）提供 oracle 文本/token dump — 该目录**当前未随仓库提交**，需手动 drop oracle trace 后再跑，详见 `SUPPORTED_MODELS.md` 对 nemotron_h 的「Experimental」备注与该测试文件头注释 |
@@ -92,19 +93,19 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   比较用 `f32::from_bits` 原始位，但**断言的是第一个分叉点的量级**而不是逐位相同 ——
   见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §2.2）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；
   MiniCPM5 `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
-- **仓库里编 llama.cpp 的 oracle 构建脚本有 ~26 个**（不是 10 个），按「ISA 开关从哪来」
-  分四类（2026-12-08 全树复查）：
-  1. **委托 `qwen35/build_qwen35_oracle.sh`**：`ernie_image` / `gemma4`（两个）/
-     `holo4-27b` / `jina_bert_v2` / `longcat` / `mellum` / `nanbeige` / `qwen_drive` /
-     `qwen_image_2_1` / `sage_a15`。**委托关系是关键**：`qwen35` 的脚本把 build 目录
+- **仓库里编 llama.cpp 的 oracle 构建脚本有 22 个**（不是 10 个；2026-12-30 实测，
+  由 `scripts/doc_claim_audit.py` 对账），按「ISA 开关从哪来」
+  分四类（2026-12-08 全树复查；**四类互不排斥**，一个脚本可能同时落在两类里）：
+  1. **委托 `qwen35/build_qwen35_oracle.sh`**：`holo4/27b` / `sage_a15`（两个）。
+     **委托关系是关键**：`qwen35` 的脚本把 build 目录
      留在 `$work/build`，后续脚本复用同一个目录 ⇒ `-DGGML_AVX2=OFF` 这些留在
      `CMakeCache.txt` 里跟着走。
   2. **共享脚本** `shared/build_llama_oracle.sh`：自带全套。
   3. **自带 `RMI_ORACLE_SCALAR` 开关**：`holo4` / `intern_decision` / `physbrain` /
      `pr169` / `zdt`。原先只有 `-U__ARM_NEON`（在 ARM 上够用，在 x86 上不够），
      2026-12-08 补上了整组 x86 ISA 开关 + `-U__SSE2__` + 按 `$CC` 选的自动向量化
-     开关 ⇒ x86 上的「标量」现在是真的标量（实测：默认模式的二进制里有 19 415 处
-     ymm、1 135 处 FMA，标量模式全是 0）。
+     开关 ⇒ 但那个 `-U__SSE2__` **是空的**（见下），2026-12-29 起这五个脚本改成调用
+     共享的 `shared/scalar_oracle.sh` ⇒ 标量模式在 x86 上才是真的标量。
   4. **故意按主机 ISA 构建**：`iq_types`（比的就是同 ISA 的 kernel），不改。
 - **每个脚本里现在都写了为什么**，别再删。原先只有 `qwen35` 合规，其余只带
   `GGML_NATIVE=OFF`——在 x86 上那意味着 `INS_ENB=ON`，`GGML_SSE42/AVX/AVX2/FMA/
@@ -117,13 +118,35 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   定义 `__SSE2__`，于是命令行上的 `-U` 被抵消（预处理后的 TU 里 `ggml_vec_cvar_f32`
   仍然是 `_mm_shuffle_ps` 那条分支）。**要在源码里关**：
   `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))` + `-DGGML_RMI_NO_SSE2`。
-  已经是这个做法（源码级开关）的：`shared/build_llama_oracle.sh`
-  （`RMI_ORACLE_SCALAR=1`）、`nanbeige/build_oracle.sh`、`nemotron3_nano/build_oracle.sh`
-  与 `jina_bert_v2/build.sh`（本轮补上）。**仍然只带命令行 `-U__SSE2__`、也就是在 x86 上
-  还是 SSE2 oracle 的**：`dory` / `holo4` / `intern_decision` / `physbrain` / `pr169` /
-  `qwen_image_2_1` / `sage_a15` / `zdt`。这八个要不要逐个换，取决于各自的结论口径：
-  位级结论的脚本换完可能不再逐位相同（仓库侧跟的是 SSE2 归约），阈值结论的脚本换完
-  只会让数字更靠近参考（包络仍然成立）。逐个 arch 决定，仍待做。
+  已经是这个做法（源码级开关）的**全部实现现在只有一处**：
+  `tools/oracle/shared/scalar_oracle.sh`（配 `tools/oracle/shared/scalar_sse2.py`）——
+  开关、标志集、口径都在那里，`shared/build_llama_oracle.sh`、`nanbeige`、
+  `nemotron3_nano`、`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、
+  `pr169`、`zdt`、`qwen35`、`sage_a15`、`gemma4`（文本 + 音频）、`mellum`、
+  `qwen_drive`、`dory`、`holo4/27b`、`minicpm5_moe`、`minicpmv`、`ovisocr3`、
+  `qwen3_tts`、`ernie_image`、`longcat`、`qwen_image_2_1`、`z_image`、
+  `lfm2moe` 都从它取标志 ⇒ 再抄一份就会漂。
+  **helper 的标志拼法有三种**（MSVC / clang / gcc ✓）：MSVC 那一套是
+  `/U__ARM_NEON /DGGML_RMI_NO_SSE2 /fp:precise` + `/Qvec-` ✓，
+  gcc/clang 那一套是 `-U__ARM_NEON -DGGML_RMI_NO_SSE2 -ffp-contract=off` +
+  `-fno-tree-vectorize` / `-fno-vectorize -fno-slp-vectorize` ✓。
+  **实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：预处理后的 TU 里
+  `ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的 SIMD 调用数
+  **标量模式 0 / 0，SSE2 模式 10 / 9** ⇒ 标量模式真的是标量。
+  **helper 的标志有三行，三行都要取** ✓：第 1 行是源码层开关要的定义
+  （`-DGGML_RMI_NO_SSE2`）与 `-ffp-contract=off`，第 2 行是关自动向量化的
+  （`-fno-tree-vectorize`），**第 3 行是关 ggml 自己向量后端的 ISA 开关**
+  （`-DGGML_NATIVE=OFF -DGGML_AVX2=OFF …`）✓ —— 少了第 3 行，cmake 照样传
+  `-march=native` ⇒ 基准 TU 里的 `#if defined(__AVX2__)` 分支照编 ⇒
+  **编出来的是 AVX2 oracle，不是标量 oracle**，而且**不报错** ✓。
+  builder 自己那份 ISA 列表可以留着（全是 `=OFF` ⇒ 取并集 ⇒ 只可能更严 ✓）。
+  **还有哪些脚本在 x86 上编的是 SSE2 oracle**：`scripts/oracle_scalar_audit.py`
+  现在是这件事的机器对账（CI 里跑）。名单与理由写在脚本的 `EXCEPTIONS` 里：
+  `iq_types`。
+  `iq_types` 是**故意**按主机 ISA 构建的（`GGML_NATIVE=ON` ⇒ 比的就是同 ISA 的
+  kernel ✓），不改。
+  这些脚本的记录多半是在 aarch64 上取的（那里没有 SSE2 层）⇒ 记录本身不因此失效，
+  但**在 x86 上复跑它们得不到同样的位级结论**。
   **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,
   but SSE/NEON not enabled` —— miniaudio 按架构而不是按宏决定 MP3 的 SIMD 路径），
   所以要编 mtmd 工具的脚本只能编 text path 的目标。

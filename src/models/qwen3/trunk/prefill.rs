@@ -67,7 +67,7 @@ const MODEL_CONTRACT_DECODE_STEPS: usize = 16;
 /// memory budget that is enough to lose the device, so the GPU caps prefill
 /// chunks at 64 rows.
 #[cfg(feature = "vulkan")]
-const VULKAN_MAX_PREFILL_ROWS: usize = 64;
+pub(super) const VULKAN_MAX_PREFILL_ROWS: usize = 64;
 
 impl Qwen3PrefillScratch {
     pub(super) fn new(max_rows: usize, model: &Qwen3Model) -> Self {
@@ -163,7 +163,8 @@ fn matmul_rows(
 }
 
 impl Qwen3Session<'_> {
-    pub(super) fn prefill(
+    // Embedding-input callers can append known tokens without projecting or copying logits.
+    pub(in crate::models) fn prefill(
         &mut self,
         input: &Qwen3Input<'_>,
         batch_size: usize,

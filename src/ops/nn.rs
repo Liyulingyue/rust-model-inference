@@ -29,6 +29,32 @@ pub struct Linear<'a> {
     mode: LinearMode,
 }
 
+/// Add the bias of a projection to every row of its output.
+///
+/// The bias is a vector of the output's width, and every row of the
+/// output gets it: a projection carries millions of values, and one thread
+/// walks them at a few gigabytes a second. The rows do not see each other,
+/// so the pool's threads take a row each, and every row gets the sum the
+/// single-threaded walk gives it.
+fn add_bias_to_rows(pool: &ComputePool, bias: &[f32], output: &mut [f32], width: usize) {
+    if width == 0 || output.len() < width || pool.is_dispatching_here() {
+        for row in output.chunks_exact_mut(width) {
+            vec_add_into(bias, row);
+        }
+        return;
+    }
+    let rows = output.len() / width;
+    let output_ptr = output.as_mut_ptr();
+    pool.compute(|thread, threads| {
+        let per = rows.div_ceil(threads);
+        for row in thread * per..((thread + 1) * per).min(rows) {
+            // Each worker owns the rows it walks for the duration of the dispatch.
+            let y = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(row * width), width) };
+            vec_add_into(bias, y);
+        }
+    });
+}
+
 impl<'a> Linear<'a> {
     pub fn from_weight(weight: Weight<'a>, bias: Option<Vec<f32>>) -> Result<Self, String> {
         if weight.n_in == 0 || weight.n_out == 0 {
@@ -208,9 +234,7 @@ impl<'a> Linear<'a> {
         let started = std::time::Instant::now();
         for (linear, output) in linears.iter().zip(&mut outputs) {
             if let Some(bias) = &linear.bias {
-                for row in output.chunks_exact_mut(linear.n_out()) {
-                    vec_add_into(bias, row);
-                }
+                add_bias_to_rows(executor.pool(), bias, output, linear.n_out());
             }
         }
         crate::compute::profile::add_check(
@@ -252,9 +276,7 @@ impl<'a> Linear<'a> {
         let started = std::time::Instant::now();
         for (linear, output) in linears.iter().zip(&mut outputs) {
             if let Some(bias) = &linear.bias {
-                for row in output.chunks_exact_mut(linear.n_out()) {
-                    vec_add_into(bias, row);
-                }
+                add_bias_to_rows(executor.pool(), bias, output, linear.n_out());
             }
         }
         crate::compute::profile::add_check(
@@ -314,6 +336,29 @@ impl<'a> Linear<'a> {
         rows: usize,
     ) -> Result<Vec<f32>, String> {
         self.forward_impl(pool, input, rows, false)
+    }
+
+    /// Opt into panel reuse for a dense, multi-row host projection.
+    /// Unlike exact reduction paths, activations stay in F32 for F16 weights.
+    pub(crate) fn forward_tiled(
+        &self,
+        pool: &ComputePool,
+        input: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        if rows == 0 || input.len() != checked_len("linear input", &[rows, self.n_in()])? {
+            return Err("Invalid linear input shape".into());
+        }
+        let mut y = vec![0.; checked_len("linear output", &[rows, self.n_out()])?];
+        if !self.weight.try_dense_panels(input, &mut y, pool)? {
+            return self.forward(pool, input, rows);
+        }
+        if let Some(bias) = &self.bias {
+            for row in y.chunks_exact_mut(self.n_out()) {
+                vec_add_into(bias, row)
+            }
+        }
+        Ok(y)
     }
 
     /// Forward a projection and repair a device result that the CPU kernel
@@ -909,6 +954,58 @@ pub fn rms_norm_rows_into(
     Ok(())
 }
 
+/// The row-wise root mean square normalization, over the pool's threads.
+///
+/// The rows do not see each other, so the pool's threads take a row each,
+/// and every row gets the numbers the single-threaded walk gives it: the
+/// sum of the squares and the reduction keep their order inside a row.
+pub fn rms_norm_rows_into_parallel(
+    pool: &ComputePool,
+    input: &[f32],
+    rows: usize,
+    weight: &[f32],
+    epsilon: f32,
+    output: &mut [f32],
+) -> Result<(), String> {
+    let width = weight.len();
+    if rows == 0
+        || width == 0
+        || input.len() != checked_len("RMSNorm input", &[rows, width])?
+        || output.len() != input.len()
+        || !epsilon.is_finite()
+        || epsilon < 0.0
+    {
+        return Err("Invalid RMSNorm tensors".into());
+    }
+    if pool.is_dispatching_here() || pool.n_threads() <= 1 || rows < 2 {
+        return rms_norm_rows_into(input, rows, weight, epsilon, output);
+    }
+    let output_ptr = output.as_mut_ptr();
+    pool.compute(|worker, threads| {
+        let per = rows.div_ceil(threads);
+        for row in worker * per..((worker + 1) * per).min(rows) {
+            let range = row * width..(row + 1) * width;
+            let values = &input[range.clone()];
+            // Each worker owns the rows it walks for the duration of the
+            // dispatch.
+            let out = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(range.start), width) };
+            if crate::ops::scalar_mode() {
+                let mut sum_sq = 0.0f32;
+                for &value in values {
+                    sum_sq += value * value;
+                }
+                let scale = 1.0f32 / (sum_sq / width as f32 + epsilon).sqrt();
+                for index in 0..width {
+                    out[index] = values[index] * scale * weight[index];
+                }
+            } else {
+                rms_norm(values, weight, out, epsilon);
+            }
+        }
+    });
+    Ok(())
+}
+
 pub fn layer_norm_rows(
     input: &[f32],
     rows: usize,
@@ -993,6 +1090,80 @@ pub fn layer_norm_rows_into(
                     + bias.map_or(0.0, |bias| bias[index]);
         }
     }
+    Ok(())
+}
+
+/// The row-wise layer normalization, over the pool's threads.
+///
+/// The rows do not see each other, so the pool's threads take a row each,
+/// and every row gets the numbers the single-threaded walk gives it: the
+/// mean, the variance and the reduction keep their order inside a row.
+pub fn layer_norm_rows_into_parallel(
+    pool: &ComputePool,
+    input: &[f32],
+    rows: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    epsilon: f32,
+    output: &mut [f32],
+) -> Result<(), String> {
+    let width = weight
+        .map(<[f32]>::len)
+        .or_else(|| bias.map(<[f32]>::len))
+        .ok_or("LayerNorm requires a weight or bias")?;
+    if rows == 0
+        || width == 0
+        || weight.is_some_and(|values| values.len() != width)
+        || bias.is_some_and(|values| values.len() != width)
+        || input.len() != checked_len("LayerNorm input", &[rows, width])?
+        || output.len() != input.len()
+        || !epsilon.is_finite()
+        || epsilon < 0.0
+    {
+        return Err("Invalid LayerNorm tensors".into());
+    }
+    if pool.is_dispatching_here() || pool.n_threads() <= 1 || rows < 2 {
+        return layer_norm_rows_into(input, rows, weight, bias, epsilon, output);
+    }
+    let output_ptr = output.as_mut_ptr();
+    pool.compute(|worker, threads| {
+        let per = rows.div_ceil(threads);
+        for row in worker * per..((worker + 1) * per).min(rows) {
+            let range = row * width..(row + 1) * width;
+            let values = &input[range.clone()];
+            // Each worker owns the rows it walks for the duration of the
+            // dispatch.
+            let out = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(range.start), width) };
+            if crate::ops::scalar_mode() {
+                let mut sum = 0.0f32;
+                for &value in values {
+                    sum += value;
+                }
+                let mean = sum / width as f32;
+                let mut variance = 0.0f32;
+                for &value in values {
+                    let centered = value - mean;
+                    variance += centered * centered;
+                }
+                let inverse = 1.0 / (variance / width as f32 + epsilon).sqrt();
+                for index in 0..width {
+                    out[index] = (values[index] - mean)
+                        * inverse
+                        * weight.map_or(1.0, |weight| weight[index])
+                        + bias.map_or(0.0, |bias| bias[index]);
+                }
+                continue;
+            }
+            let mean = (sum_f32(values) / width as f64) as f32;
+            let variance = (sum_sq_centered_f32(values, mean) / width as f64) as f32;
+            let inverse = 1.0 / (variance + epsilon).sqrt();
+            for index in 0..width {
+                out[index] =
+                    (values[index] - mean) * inverse * weight.map_or(1.0, |weight| weight[index])
+                        + bias.map_or(0.0, |bias| bias[index]);
+            }
+        }
+    });
     Ok(())
 }
 
@@ -1256,6 +1427,85 @@ pub(crate) fn attention_is_on_cpu() -> bool {
     ATTENTION_ON_CPU.with(|flag| flag.get())
 }
 
+/// The CPU attention of one query row, over the pool's threads.
+///
+/// The check a device attention has to pass compares a few rows against a
+/// full CPU attention: one row is one attention over the whole key
+/// history, and the host's threads are idle while the device waits for
+/// it. The heads of a row do not see each other, so the pool's threads
+/// take one head each. Every head gets the numbers the single-threaded
+/// walk gives it, because the reduction over the keys keeps its order
+/// inside a head.
+pub(crate) fn attention_row_on_cpu_with_pool(
+    pool: &ComputePool,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+) -> Result<Vec<f32>, String> {
+    spec.validate(query, key, value)?;
+    if spec.query_tokens != 1 {
+        return Err("the parallel CPU attention walks one query row".into());
+    }
+    let heads = spec.query_heads;
+    let dim = spec.head_dim;
+    let group_size = spec.query_heads / spec.key_value_heads;
+    let mut output = vec![0.0f32; heads * dim];
+    let output_ptr = output.as_mut_ptr();
+    pool.compute(|thread, threads| {
+        let per = heads.div_ceil(threads);
+        let start = thread * per;
+        let end = (start + per).min(heads);
+        if start >= end {
+            return;
+        }
+        let mut scores = vec![0.0f32; spec.key_tokens];
+        for head in start..end {
+            let query_start = head * dim;
+            let key_head = head / group_size;
+            let mut maximum = f32::NEG_INFINITY;
+            for (key_token, score) in scores.iter_mut().enumerate() {
+                if !spec.key_visible(0, key_token) {
+                    *score = f32::NEG_INFINITY;
+                    continue;
+                }
+                let key_start = (key_token * spec.key_value_heads + key_head) * dim;
+                let dot = dot_f32(
+                    &query[query_start..query_start + dim],
+                    &key[key_start..key_start + dim],
+                    dim,
+                );
+                // The bias of the general path is zero here, and the
+                // addition is kept so the score is the one the
+                // single-threaded walk computes.
+                let value = dot * spec.scale + 0.0;
+                *score = value;
+                maximum = maximum.max(value);
+            }
+            let mut normalizer = 0.0f32;
+            for &score in &scores {
+                if score.is_finite() {
+                    normalizer += f32::exp(score - maximum);
+                }
+            }
+            // Each worker owns the heads it walks for the duration of the
+            // dispatch.
+            let row = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(head * dim), dim) };
+            for (key_token, &score) in scores.iter().enumerate() {
+                if !score.is_finite() {
+                    continue;
+                }
+                let probability = f32::exp(score - maximum) / normalizer;
+                let value_start = (key_token * spec.key_value_heads + key_head) * dim;
+                for dimension in 0..dim {
+                    row[dimension] += probability * value[value_start + dimension];
+                }
+            }
+        }
+    });
+    Ok(output)
+}
+
 /// Whether a device attention agrees with the CPU kernel on sampled rows.
 ///
 /// This is the check for attentions whose key set is too large for a full
@@ -1275,7 +1525,35 @@ pub(crate) fn attention_matches_cpu_sampled(
     spec: AttentionSpec,
     rows: &[usize],
 ) -> bool {
-    attention_matches_cpu_sampled_with_math(query, key, value, output, spec, rows, None)
+    attention_matches_cpu_sampled_with_math(query, key, value, output, spec, rows, None, 1.0)
+}
+
+/// The same check with a wider limit.
+///
+/// A device path that rounds the queries to F16 before the dot product
+/// carries a difference of about 1e-4 of the scale, where the limit of the
+/// ordinary check is about 1e-5 of it. The factor says how much wider the
+/// limit is; a broken result is off by 1e-2 of the scale, so the two stay
+/// far apart.
+pub(crate) fn attention_matches_cpu_sampled_with_limit(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    output: &[f32],
+    spec: AttentionSpec,
+    rows: &[usize],
+    limit_factor: f32,
+) -> bool {
+    attention_matches_cpu_sampled_with_math(
+        query,
+        key,
+        value,
+        output,
+        spec,
+        rows,
+        None,
+        limit_factor,
+    )
 }
 
 pub(crate) fn attention_matches_cpu_sampled_with_math(
@@ -1286,6 +1564,60 @@ pub(crate) fn attention_matches_cpu_sampled_with_math(
     spec: AttentionSpec,
     rows: &[usize],
     math: Option<AttentionMath>,
+    limit_factor: f32,
+) -> bool {
+    attention_matches_cpu_sampled_inner(
+        None,
+        query,
+        key,
+        value,
+        output,
+        spec,
+        rows,
+        math,
+        limit_factor,
+    )
+}
+
+/// The same check, with the host's threads.
+///
+/// The reference of a row is one attention over the whole key history,
+/// and the device waits for it while the host's threads have nothing to
+/// do. The pool's threads take the heads of the row between them, and
+/// every head gets the reference the single-threaded walk gives it.
+pub(crate) fn attention_matches_cpu_sampled_with_limit_and_pool(
+    pool: &ComputePool,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    output: &[f32],
+    spec: AttentionSpec,
+    rows: &[usize],
+    limit_factor: f32,
+) -> bool {
+    attention_matches_cpu_sampled_inner(
+        Some(pool),
+        query,
+        key,
+        value,
+        output,
+        spec,
+        rows,
+        None,
+        limit_factor,
+    )
+}
+
+fn attention_matches_cpu_sampled_inner(
+    pool: Option<&ComputePool>,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    output: &[f32],
+    spec: AttentionSpec,
+    rows: &[usize],
+    math: Option<AttentionMath>,
+    limit_factor: f32,
 ) -> bool {
     if spec.query_heads == 0 || spec.head_dim == 0 || spec.query_tokens == 0 {
         return true;
@@ -1314,7 +1646,7 @@ pub(crate) fn attention_matches_cpu_sampled_with_math(
     // measured on the released weights: the healthy difference over 8192
     // keys is about 1e-5 of the scale, and a result that carries the
     // numbers of an earlier call differs by 1e-2 of it.
-    let limit = 1.0e-4 * scale * key_scale(spec.key_tokens);
+    let limit = 1.0e-4 * scale * key_scale(spec.key_tokens) * limit_factor;
     let mut worst = 0.0f32;
     for &token in rows {
         if token >= tokens {
@@ -1326,9 +1658,10 @@ pub(crate) fn attention_matches_cpu_sampled_with_math(
         let mut row_spec = spec;
         row_spec.query_tokens = 1;
         let q = &query[token * width..(token + 1) * width];
-        let reference = match math {
-            Some(math) => attention_on_cpu_with_math(q, key, value, row_spec, math),
-            None => attention_on_cpu(q, key, value, row_spec),
+        let reference = match (math, pool) {
+            (Some(math), _) => attention_on_cpu_with_math(q, key, value, row_spec, math),
+            (None, Some(pool)) => attention_row_on_cpu_with_pool(pool, q, key, value, row_spec),
+            (None, None) => attention_on_cpu(q, key, value, row_spec),
         };
         let Ok(reference) = reference else {
             return true;
@@ -3246,6 +3579,68 @@ fn transpose_input_index(
 #[cfg(test)]
 mod tests {
     use super::projection_matches_cpu;
+
+    /// The pool's threads have to give the same numbers the single
+    /// threaded walk gives: the rows of a norm do not see each other, and
+    /// a row keeps its own order.
+    #[test]
+    fn the_parallel_norms_match_the_single_threaded_ones_bit_for_bit() {
+        let pool = crate::ComputePool::new(4);
+        let rows = 37usize;
+        let width = 129usize;
+        let input: Vec<f32> = (0..rows * width).map(|i| (i as f32 * 0.37).sin()).collect();
+        let weight: Vec<f32> = (0..width).map(|i| 1.0 + (i as f32 * 0.01).cos()).collect();
+        let bias: Vec<f32> = (0..width).map(|i| (i as f32 * 0.05).sin()).collect();
+        let mut serial = vec![0.0f32; input.len()];
+        super::rms_norm_rows_into(&input, rows, &weight, 1e-6, &mut serial).unwrap();
+        let mut parallel = vec![0.0f32; input.len()];
+        super::rms_norm_rows_into_parallel(&pool, &input, rows, &weight, 1e-6, &mut parallel)
+            .unwrap();
+        assert_eq!(serial, parallel);
+        let mut serial = vec![0.0f32; input.len()];
+        super::layer_norm_rows_into(&input, rows, Some(&weight), Some(&bias), 1e-6, &mut serial)
+            .unwrap();
+        let mut parallel = vec![0.0f32; input.len()];
+        super::layer_norm_rows_into_parallel(
+            &pool,
+            &input,
+            rows,
+            Some(&weight),
+            Some(&bias),
+            1e-6,
+            &mut parallel,
+        )
+        .unwrap();
+        assert_eq!(serial, parallel);
+    }
+
+    /// The reference of the sampled attention check has to be the one the
+    /// single threaded walk gives: the heads of a row do not see each
+    /// other, and a head keeps its own order over the keys.
+    #[test]
+    fn the_parallel_attention_reference_matches_the_single_threaded_one_bit_for_bit() {
+        let pool = crate::ComputePool::new(4);
+        let keys = 257usize;
+        let heads = 12usize;
+        let dim = 32usize;
+        let width = heads * dim;
+        let query: Vec<f32> = (0..width).map(|i| (i as f32 * 0.17).sin()).collect();
+        let key: Vec<f32> = (0..keys * width).map(|i| (i as f32 * 0.23).cos()).collect();
+        let value: Vec<f32> = (0..keys * width).map(|i| (i as f32 * 0.11).sin()).collect();
+        let spec = AttentionSpec {
+            query_tokens: 1,
+            key_tokens: keys,
+            query_heads: heads,
+            key_value_heads: heads,
+            head_dim: dim,
+            causal: false,
+            scale: (dim as f32).sqrt().recip(),
+        };
+        let serial = attention_on_cpu(&query, &key, &value, spec).unwrap();
+        let parallel =
+            super::attention_row_on_cpu_with_pool(&pool, &query, &key, &value, spec).unwrap();
+        assert_eq!(serial, parallel);
+    }
 
     /// The limit of the sampled check has to grow with the number of keys,
     /// because an attention over thousands of keys sums over thousands of

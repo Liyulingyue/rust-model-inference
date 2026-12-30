@@ -88,33 +88,14 @@ PY
 # comparison against the Rust side (which reduces in f64) cannot pass.
 # The switch therefore has to happen in the source. This is the same
 # layer `tools/oracle/shared/build_llama_oracle.sh` turns off with
-# `RMI_ORACLE_SCALAR=1`.
-python3 - "$clone_dir" <<'PY'
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-for rel in ("ggml/src/ggml-cpu/vec.h", "ggml/src/ggml-cpu/vec.cpp"):
-    path = root / rel
-    text = path.read_text()
-    marked = "(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))"
-    if marked in text:
-        continue
-    if "defined(__SSE2__)" not in text:
-        raise SystemExit(f"{rel}: no __SSE2__ guard to switch off")
-    path.write_text(text.replace("defined(__SSE2__)", marked))
-PY
+# `RMI_ORACLE_SCALAR=1`; the switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, so every builder builds the
+# same scalar oracle.
+scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "$clone_dir" scalar)
 # The scalar build has to defeat the compiler's auto-vectorizer as well, and
-# that flag is compiler-specific: clang and gcc spell it differently. The
-# spelling follows the one in `tools/oracle/qwen_image_2_1/build_oracle.sh`.
-# `-U__ARM_NEON` is what takes NEON off on ARM: the scalar fallback of
-# `ggml_vec_cvar_f32` reduces in f64 sequentially, which is what the Rust
-# side does, so a conclusion recorded on ARM still stands.
-flags='-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -DGGML_RMI_NO_SSE2 -ffp-contract=off'
-if "${CC:-cc}" --version | grep -qi clang; then
-    flags="$flags -fno-vectorize -fno-slp-vectorize"
-else
-    flags="$flags -fno-tree-vectorize"
-fi
+# that flag is compiler-specific: clang and gcc spell it differently.
+flags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
 # `GGML_NATIVE=OFF` alone is not a scalar oracle: it only drops
 # `-march=native`, while ggml's own defaults still enable AVX / AVX2 / FMA /
 # F16C / SSE4.2 (`INS_ENB` is ON unless the compiler defaults to non-native),
@@ -128,6 +109,5 @@ cmake -S "$clone_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF -DGGML_ACCELERATE=OFF -DGGML_BLAS=OFF \
     -DGGML_CCACHE=OFF -DGGML_LLAMAFILE=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF \
     -DGGML_OPENMP=OFF -DGGML_CPU_REPACK=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF \
-    -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_AVX512=OFF \
-    -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF
+    $isa
 cmake --build "$build_dir" --target llama-eval-callback --parallel "${RMI_BUILD_JOBS:-4}"

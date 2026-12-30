@@ -990,6 +990,133 @@ pub fn dot_f32(a: &[f32], b: &[f32], n: usize) -> f32 {
     dot_f32_scalar(a, b, n)
 }
 
+/// Four F32 dot products against one shared vector:
+/// `out[i] = dot(q[i], k)` for four contiguous `n`-element queries.
+///
+/// Each kernel keeps the same per-query accumulation order as [`dot_f32`],
+/// so every result is bit-identical to calling `dot_f32` four times; the
+/// only saving is that `k` is loaded once per block. Dispatch stays inside
+/// the shared op so model code does not check the host ISA.
+pub fn dot_f32_4_queries(q: &[f32], k: &[f32], n: usize) -> [f32; 4] {
+    assert!(q.len() >= 4 * n && k.len() >= n);
+    if crate::ops::scalar_mode() {
+        return std::array::from_fn(|row| dot_f32(&q[row * n..(row + 1) * n], k, n));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        return unsafe { dot_f32_4_queries_avx2(q, k, n) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return unsafe { dot_f32_4_queries_neon(q, k, n) };
+    }
+    std::array::from_fn(|row| dot_f32(&q[row * n..(row + 1) * n], k, n))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_4_queries_avx2(q: &[f32], k: &[f32], n: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+
+    let q0 = q.as_ptr();
+    let q1 = q0.add(n);
+    let q2 = q1.add(n);
+    let q3 = q2.add(n);
+    let kp = k.as_ptr();
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let kv = _mm256_loadu_ps(kp.add(i));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(i)), kv, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(i)), kv, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2.add(i)), kv, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3.add(i)), kv, a3);
+        i += 8;
+    }
+    let mut out = [hsum_ps(a0), hsum_ps(a1), hsum_ps(a2), hsum_ps(a3)];
+    while i < n {
+        let kv = *kp.add(i);
+        out[0] += *q0.add(i) * kv;
+        out[1] += *q1.add(i) * kv;
+        out[2] += *q2.add(i) * kv;
+        out[3] += *q3.add(i) * kv;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_4_queries_neon(q: &[f32], k: &[f32], n: usize) -> [f32; 4] {
+    use std::arch::aarch64::*;
+
+    let q0 = q.as_ptr();
+    let q1 = q0.add(n);
+    let q2 = q1.add(n);
+    let q3 = q2.add(n);
+    let kp = k.as_ptr();
+    let zero = vdupq_n_f32(0.0);
+    let mut a00 = zero;
+    let mut a01 = zero;
+    let mut a02 = zero;
+    let mut a03 = zero;
+    let mut a10 = zero;
+    let mut a11 = zero;
+    let mut a12 = zero;
+    let mut a13 = zero;
+    let mut a20 = zero;
+    let mut a21 = zero;
+    let mut a22 = zero;
+    let mut a23 = zero;
+    let mut a30 = zero;
+    let mut a31 = zero;
+    let mut a32 = zero;
+    let mut a33 = zero;
+    let mut i = 0;
+    while i + 16 <= n {
+        let k0 = vld1q_f32(kp.add(i));
+        let k1 = vld1q_f32(kp.add(i + 4));
+        let k2 = vld1q_f32(kp.add(i + 8));
+        let k3 = vld1q_f32(kp.add(i + 12));
+
+        a00 = vfmaq_f32(a00, vld1q_f32(q0.add(i)), k0);
+        a01 = vfmaq_f32(a01, vld1q_f32(q0.add(i + 4)), k1);
+        a02 = vfmaq_f32(a02, vld1q_f32(q0.add(i + 8)), k2);
+        a03 = vfmaq_f32(a03, vld1q_f32(q0.add(i + 12)), k3);
+        a10 = vfmaq_f32(a10, vld1q_f32(q1.add(i)), k0);
+        a11 = vfmaq_f32(a11, vld1q_f32(q1.add(i + 4)), k1);
+        a12 = vfmaq_f32(a12, vld1q_f32(q1.add(i + 8)), k2);
+        a13 = vfmaq_f32(a13, vld1q_f32(q1.add(i + 12)), k3);
+        a20 = vfmaq_f32(a20, vld1q_f32(q2.add(i)), k0);
+        a21 = vfmaq_f32(a21, vld1q_f32(q2.add(i + 4)), k1);
+        a22 = vfmaq_f32(a22, vld1q_f32(q2.add(i + 8)), k2);
+        a23 = vfmaq_f32(a23, vld1q_f32(q2.add(i + 12)), k3);
+        a30 = vfmaq_f32(a30, vld1q_f32(q3.add(i)), k0);
+        a31 = vfmaq_f32(a31, vld1q_f32(q3.add(i + 4)), k1);
+        a32 = vfmaq_f32(a32, vld1q_f32(q3.add(i + 8)), k2);
+        a33 = vfmaq_f32(a33, vld1q_f32(q3.add(i + 12)), k3);
+        i += 16;
+    }
+    let mut out = [
+        vaddvq_f32(vaddq_f32(vaddq_f32(a00, a02), vaddq_f32(a01, a03))),
+        vaddvq_f32(vaddq_f32(vaddq_f32(a10, a12), vaddq_f32(a11, a13))),
+        vaddvq_f32(vaddq_f32(vaddq_f32(a20, a22), vaddq_f32(a21, a23))),
+        vaddvq_f32(vaddq_f32(vaddq_f32(a30, a32), vaddq_f32(a31, a33))),
+    ];
+    while i < n {
+        let kv = *kp.add(i);
+        out[0] += *q0.add(i) * kv;
+        out[1] += *q1.add(i) * kv;
+        out[2] += *q2.add(i) * kv;
+        out[3] += *q3.add(i) * kv;
+        i += 1;
+    }
+    out
+}
+
 /// The F32 dot in **one** reduction order, for the paths a device has to
 /// reproduce bit for bit.
 ///
@@ -1912,9 +2039,26 @@ unsafe fn sum_sq_centered_f32_neon(values: &[f32], mean: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        dot_f32, dot_f32_reference_order, sum_f32, sum_sq_centered_f32, sum_sq_f32,
-        vec_mad_per_channel_f32, vec_mad_per_channel_f32_broadcast,
+        dot_f32, dot_f32_4_queries, dot_f32_reference_order, sum_f32, sum_sq_centered_f32,
+        sum_sq_f32, vec_mad_per_channel_f32, vec_mad_per_channel_f32_broadcast,
     };
+
+    #[test]
+    fn dot_f32_4_queries_matches_four_dots_bitwise() {
+        for n in [0usize, 1, 3, 7, 8, 15, 16, 33, 64, 513] {
+            let q: Vec<f32> = (0..4 * n)
+                .map(|index| ((index * 37 + 11) % 251) as f32 / 13.0 - 9.0)
+                .collect();
+            let k: Vec<f32> = (0..n)
+                .map(|index| ((index * 53 + 7) % 199) as f32 / 17.0 - 5.0)
+                .collect();
+            let actual = dot_f32_4_queries(&q, &k, n);
+            for row in 0..4 {
+                let expected = dot_f32(&q[row * n..(row + 1) * n], &k, n);
+                assert_eq!(actual[row].to_bits(), expected.to_bits(), "n={n} row={row}");
+            }
+        }
+    }
 
     /// The reference order is the x86 AVX2 tree, written out, so that every
     /// architecture computes the same bits.  On an x86 host with AVX2 and

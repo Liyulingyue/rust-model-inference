@@ -77,7 +77,7 @@ fn flash_distilled_4_step_zero_guidance_produces_finite_output() {
         1,
     )
     .expect("AuK-Flash pipeline load");
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
 
     // AuK-Flash distilled variant: 4 steps, guidance 0 (no CFG unconditional pass).
     let options = rust_model_inference::models::diffusion::auk::AukOptions {

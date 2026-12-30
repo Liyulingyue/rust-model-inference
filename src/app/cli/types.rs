@@ -298,6 +298,32 @@ pub struct JevBlockInput {
 }
 
 impl CliOptions {
+    /// Called once the language model has ruled out native speech generation.
+    pub fn validate_postprocessor(&self) -> Result<(), String> {
+        if self.tts_model.is_none() {
+            return Ok(());
+        }
+        if self.tts || self.duplex || self.ref_audio.is_some() {
+            return Err(
+                "--tts, --duplex and --ref-audio with --tts-model require MiniCPM-o 4.5".into(),
+            );
+        }
+        if self.audio_mmproj.is_some() && self.mmproj.is_none() {
+            return Err("--audio-mmproj requires --mmproj with the vision component".into());
+        }
+        if self.audio.is_none()
+            && self.image.is_none()
+            && self.video.is_none()
+            && self
+                .mmproj
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            return Err("--tts-model/--tts-mmproj require multimodal media or --mmproj".into());
+        }
+        Ok(())
+    }
+
     pub fn compute_policy(&self) -> crate::compute::ComputePolicy {
         self.compute.unwrap_or(if self.gpu {
             crate::compute::ComputePolicy::Auto

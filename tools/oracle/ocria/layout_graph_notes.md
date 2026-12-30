@@ -353,8 +353,8 @@ the graph's order (each `[graph]`, and each matching `net.rs:1040-1084`):
 
 | idx | value |
 | --- | --- |
-| 0 | `min(|cy_i-cy_j| / h_i, 20) / 20` |
-| 1 | `min(|cx_i-cx_j| * 10, 20) / 20` |
+| 0 | `min(\|cy_i-cy_j\| / h_i, 20) / 20` |
+| 1 | `min(\|cx_i-cx_j\| * 10, 20) / 20` |
 | 2 | `clamp((min(x1_i,x1_j) - max(x0_i,x0_j)) * 20, -5, 5) / 5` |
 | 3 | `clamp((min(y1_i,y1_j) - max(y0_i,y0_j)) / h_i, -5, 2) / 5` |
 | 4 | `(cx_i - cx_j) * 5` |
@@ -363,9 +363,9 @@ the graph's order (each `[graph]`, and each matching `net.rs:1040-1084`):
 | 7 | `same_leaf` = `leaf_i == leaf_j && leaf_i >= 0` |
 | 8 | `clamp(max(y0_j-y1_i, y0_i-y1_j) / min(h_i,h_j), -3, 5) / 5` |
 | 9 | `clamp((min(x1_i,x1_j) - max(x0_i,x0_j)) / min(w_i,w_j), -2, 1)` |
-| 10 | `min(|x0_i-x0_j| / min(h_i,h_j), 10) / 10` |
-| 11 | `min(|x1_i-x1_j| / min(h_i,h_j), 10) / 10` |
-| 12 | `min(|(x0_i+x1_i) - (x0_j+x1_j)| / 2 / min(h_i,h_j), 10) / 10` |
+| 10 | `min(\|x0_i-x0_j\| / min(h_i,h_j), 10) / 10` |
+| 11 | `min(\|x1_i-x1_j\| / min(h_i,h_j), 10) / 10` |
+| 12 | `min(\|(x0_i+x1_i) - (x0_j+x1_j)\| / 2 / min(h_i,h_j), 10) / 10` |
 | 13,14 | `pairf[i][j][0], pairf[i][j][1]` |
 
 with `h_i = max(y1_i-y0_i, 1e-4)`, `w_i = max(x1_i-x0_i, 1e-4)`, all features read from

@@ -311,6 +311,63 @@ jobs:
       - name: The architecture registry matches the code
         run: python3 scripts/arch_audit.py --check
 
+  doc-claim-audit:
+    name: document claims audit
+    # The documents quote a lot of facts about the tree: how many lines a
+    # file has, where a function lives, how wide a scratchpad buffer is,
+    # how many oracle builders there are. Every one of those was measured
+    # once, by hand, and then left there -- and they rot:
+    #
+    # * `REFACTOR_PLAN.md` §1's GPU table had 11 of 12 rows wrong
+    #   (`src/vulkan/ops.rs` claims 15059 lines and has 28254);
+    # * `MODEL_ORGANIZATION.md` §9.4's size table had 10 of 10 rows wrong;
+    # * `src/app/cli.rs` and `src/app/text.rs` were split into directories,
+    #   so every `path:line` pointer that named them was a dead pointer;
+    # * `REFERENCE_IMPLEMENTATIONS.md` said "~26 oracle builders" and
+    #   listed 11 scripts as delegating to `qwen35/build_qwen35_oracle.sh`,
+    #   of which 2 delegate.
+    #
+    # The check compares the documents against the tree: line counts, the
+    # `path:line` pointers, every local `max_n_in` (a local that is wider
+    # than the canonical expression is a heap corruption), the oracle
+    # builder census, and the shape of every markdown table.
+    #
+    # Like the audits above, this job reads documents; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request
+    # does not run it. Any change under `src/` does -- which is the case
+    # that matters, because the code is what drifts. (A pull request that
+    # only rewrites a document's numbers is not caught by CI; run
+    # `scripts/doc_claim_audit.py --check` locally for that.)
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The documents' claims match the tree
+        run: python3 scripts/doc_claim_audit.py --check
+
+  oracle-scalar-audit:
+    name: oracle scalar build audit
+    # A "scalar oracle" is a llama.cpp / ggml build whose vector layers are
+    # all off, so it can be compared with the repository's `RMI_SCALAR=1`
+    # build check by check. On x86-64 that takes more than a flag: SSE2 is
+    # the baseline and ggml's own `<immintrin.h>` defines `__SSE2__` again,
+    # so the command-line `-U__SSE2__` is empty and the SSE2 branches --
+    # the vector-order LayerNorm and softmax reductions -- still compile in.
+    # The switch therefore has to happen in the source, and five builders
+    # used to carry their own copy of it while the rest had none.
+    #
+    # The check makes the switch live in exactly one place
+    # (`tools/oracle/shared/scalar_oracle.sh`), and makes every builder that
+    # still builds an SSE2 oracle an explicit, frozen entry with a reason.
+    #
+    # No toolchain: the script reads the build scripts as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The oracle builders use the shared scalar switch
+        run: python3 scripts/oracle_scalar_audit.py --check
+
   x86:
     name: x86 dispatch regressions
     # Ubuntu 26.04's loader requires F16C; this job also runs with it masked.
@@ -754,6 +811,24 @@ jobs:
       # cooperative kernel disagreeing, which needs both in one comparison.
       - name: The K-quant shaders have no mode switch and no barrier in non-uniform flow
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_k_quant_shaders
+      - name: The slow decode formats are the ones whose row kernel reads bytes
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_slow
+      # Which kernel the decode path runs is one rule, and the dispatcher
+      # and the probe both read it -- so a change to the routing shows up
+      # as a change to this table rather than as a silent re-route. The
+      # pairs kernel sits behind a switch that only the MoE model turns
+      # on, so a dense model's decode projection never reaches it, however
+      # wide the projection is. No device is needed for this check.
+      - name: The decode path's kernel choice is the table
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_dense_decode_kernel_choice_is_the_table
+      # Where the cooperative kernel stops paying off is not the same on
+      # every device -- the two measured ones differ by four times -- so
+      # the ceiling is a table keyed by the device name and the format, and
+      # a device nobody measured keeps the rule that was there before. The
+      # table is pinned here so that a changed number is a changed test, not
+      # a silent re-route on someone's machine.
+      - name: The cooperative kernel's ceiling is per device
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_cooperative_kernel_ceiling_is_per_device
       # The K-quant shaders transcribe the shared order (the integers first,
       # then one multiply-add per super-block). The transcription is simulated
       # on the CPU and compared with the reference bit for bit, so a wrong
@@ -761,6 +836,16 @@ jobs:
       # architecture, because the shader no longer has an architecture switch.
       - name: The K-quant shader arithmetic follows the shared order
         run: 'cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::'
+      # The unstaged K-quant kernels read the activation where it is used
+      # instead of staging it, so their arithmetic has to be the staged
+      # kernel's -- bit for bit. The comparison runs on made-up weights, so
+      # no model file is needed, and it covers both formats the dense decode
+      # path runs.
+      - name: The unstaged K-quant kernels agree with the staged ones bit for bit
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::the_unstaged_cooperative_k_quant_kernel -- --ignored --test-threads=1
       # The same shaders on a device, on made-up weights so that no model file
       # is needed. The step above reads their F32 statements; a wrong nibble,
       # scale or `qh` bit is an integer line and shows only once the shader

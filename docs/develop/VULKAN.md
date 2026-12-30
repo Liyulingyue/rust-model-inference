@@ -41,7 +41,8 @@ macOS 会自动查找系统 Loader，以及 Homebrew 的 `/opt/homebrew/lib/libv
 | Embedding | 通过共享 `Weight` / `PreparedRows` 的 BERT、EmbeddingGemma、Qwen 文本编码投影 | embedding lookup、归一化、pooling，以及未接入该入口的多模态编码器 |
 | AuK Base / Flash | DiT F16 / Q8_0 投影；F16 activation 舍入后匹配 CPU AVX2/F16C 点积归约；配套 Qwen2.5-Omni Q8_0 文本投影 | DiT attention、归一化、Euler/CFG、BigVGANFlow F32 VAE，以及参考音频 tower |
 
-共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K；其余格式回退 CPU。
+共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K、Q2_K、Q3_K；其余格式回退 CPU。
+**K-quant 家族内部的快慢不均匀**（Q2_K / Q3_K 没有快核），见下面的「设备路径的格式覆盖」。
 这些是投影级 offload，Edge0 的整图 Vulkan 资格仍为 false。共享投影按格式和 host 输入/输出预算
 分块，各投影持有自己的上传缓存和 arena；Z-Image VAE 的 F16 卷积独立共享 CHW arena。
 全图融合仍需测量。真实 RADV 模型、算子、成品和计时记录见
@@ -113,6 +114,69 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 输出与分块 GPU 逐位一致。共享 runtime 的九种权重格式与故障恢复检查通过。
 完整 Vulkan lib suite 为 1156 passed / 36 failed / 120 ignored；隔离未修改的 `930ae19`
 复现同一失败名单与断言内容，本次没有新增失败，也没有放宽精度门槛。
+
+### 设备路径的格式覆盖（2026-12-29）
+
+设备路径对**它认得的每种权重格式都是完整的**（整条 decode 都在设备上），但**快慢按格式
+差一个量级**：decode（单行）路径按格式选核，而 K-quant 家族的核**不均匀**。
+
+| 权重格式 | decode 用的核 | 权重怎么取 | 实测 GB/s（逐形状的范围） |
+|---|---|---|---|
+| Q4_K | **cooperative 核**（列数上限**按设备**，见下），否则 row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
+| Q5_K | **cooperative 核**（上限同上） | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
+| Q6_K | row 核 | 32 位字，寄存器里拆码 | row 7–87 |
+| **Q2_K** | **只有 row 核** | **一个字节一个字节**（scales） | **row 1–11** |
+| **Q3_K** | **只有 row 核** | **一个字节一个字节**（scales、hmask、codes） | **row 0–3** |
+
+> **（2026-12-30 更正「decode 用的核」那一列。）** 原来写的是「pairs 核（宽投影）」，
+> 那是照着探针里一个写死的标签说的，标签本身错了：**pairs 核在
+> `enable_paired_k_quants()` 后面，而只有 minicpm5_moe 调它** ⇒ **稠密模型
+> （Qwen3 / Qwen3.5 等）的 decode 投影走不到 pairs 核，无论多宽**。上表的
+> 「cooperative 核」才是稠密 decode 路径上的核。表里的 pairs 字节率仍然有用 ——
+> 它是**另两个核**（MoE 模型的专家路径、以及将来可能开的开关）的实测值。
+>
+> 选择规则现在写在一处：`src/vulkan/ops.rs` 的 `kquant_decode_kernel`，
+> **路由器自己调它**，探针的「production picks」标签也调它 ⇒ 标签不会再和代码
+> 走偏。表由 `the_dense_decode_kernel_choice_is_the_table` 钉住（纯 CPU），
+> `the_dense_decode_path_selects_the_cooperative_or_row_kernel` 在设备上核对
+> 路由器选的核是不是那一个。
+>
+> **（2026-12-30：那个列数上限是按设备的。）** cooperative 核把一个块的归约分给
+> 八个 lane，窄投影因此不再一个 warp 占一个 SM；它到多少列为止**看设备，不看
+> 形状**：**RTX 3060 Ti 上到 2048 列为止**（再往上 row 核快 1.1–1.3×），
+> **Intel 核显（MTL）上到 512 列为止**（再往上 row 核快 1.3–1.5×）⇒
+> **同一个形状两台机器给出相反的答案**，一条通用阈值 serve 不了两台 ⇒
+> 表在 `default_kquant_cooperative_columns`（**设备名 + 格式**两把键写死），
+> **没量过的设备或格式保留原来的通用规则**（Q4_K ≤ 4096、Q5_K 任意宽度）⇒
+> 既不赚也不亏。（3060 Ti 的 Q4_K 与 Q5_K 都量了、同一处交叉；核显只量了
+> Q4_K，它的 Q5_K 仍走通用规则。）
+> `RMI_GPU_KQUANT_COOPERATIVE=0|1` 可覆盖。
+
+2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测，
+探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes`（逐形状的表见
+[TODO-150](TODO.md)）。
+
+⇒ **Q2_K 与 Q3_K 既没有 pairs 核也没有 cooperative 核**：它们的 row 核按字节取权重
+（Q3_K 的块是 110 字节，hmask 与 codes 都按字节读），而 Q4_K/Q5_K/Q6_K 的 row 核
+按 32 位字取。⇒ **按那张表逐形状算：Q3_K 的 row 核比 Q4_K 的 row 核慢 6.6–12.5×，
+Q2_K 慢 1.5–2.6×**；跟 Q4_K 的 **cooperative 核**（稠密 decode 路径上真正跑的那个）
+比则是 **5.3–15.0×** 与 **1.2–2.6×**，跟 pairs 核比是 8.7–23.9× 与 1.9–4.4×。
+（TODO-150 里那个「5–9×」是**宽投影上跟 cooperative 核**比出来的 5.3–9.2×，
+几个比法都在那儿，对不上的是把它们混着用；上面这行给的是全部形状的区间。）
+
+⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
+在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：
+**Q3_K 的 row 核比 Q4_K 的 row 核慢 1.9–2.4×、比「Q4_K 模型真正跑的那个
+cooperative 核」慢 1.5–4.1×**；**而 Q2_K 的 row 核并不慢**（与 Q4_K 的 cooperative
+核大体相当，多数形状上**还更快**）⇒ **慢的是 Q3_K，不是 Q2_K** ⇒ **拿 Q2_K 的
+权重跑设备路径这件事，在这台机器上不必担心；要担心的是 Q3_K** ⇒ 而 Q3_K 慢的
+原因**量到了**：它的 row 核**每块 96 次按字节读**权重（块 110 字节、起点只对齐到
+半字）⇒ 能不能按字读，见 TODO 里「Q2_K / Q3_K 的 row 核按字读权重」那条。
+
+⇒ **门禁现在看格式了**：设备路径绑定这两档权重时会打一行
+（`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），
+每进程每种格式一次。**路径仍然完整，跑得动，只是每条投影都按最慢的核跑** ⇒
+要快就把权重换到 Q4_K / Q5_K / Q6_K。
 
 ### 已有整图执行器
 
