@@ -1,7 +1,7 @@
 use super::ops::{
     require_qwen35_attention, required_activation_contracts, ArenaRegion, ExpertSelection,
-    GpuMatmulSpec, GpuWeightFormat, MhcRegions, MhcShape, OperatorBindings, Qwen3Ops,
-    TokenCommands,
+    GpuMatmulSpec, GpuWeightFormat, GpuWeightLayout, MhcRegions, MhcShape, OperatorBindings,
+    Qwen3Ops, TokenCommands,
 };
 use super::qwen3::UploadedBuffers;
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -3366,10 +3366,36 @@ fn upload_weight(
     buffers: &mut UploadedBuffers,
     weight: &Weight<'_>,
     label: &str,
-) -> Result<(GpuBuffer, GpuMatmulSpec), VulkanError> {
+) -> Result<(GpuBuffer, GpuMatmulSpec, GpuWeightLayout), VulkanError> {
     let format = GpuMatmulSpec::prepared(weight)?;
     let bytes = validated_weight_bytes(weight, label)?;
-    Ok((buffers.upload(&bytes)?, format))
+    // The layout is the shared, shape-based one: a projection with many
+    // output rows reads its weight faster in the transposed layout, and the
+    // transposed layout keeps the host's reduction order, so the result
+    // does not move.
+    //
+    // The vocabulary projection is the one that matters: it is the biggest
+    // read of a token (a third of Qwen3.5-0.8B's weights), and in the
+    // native layout it falls off a cliff on a discrete GPU (16 GB/s
+    // against the transposed layout's 420).
+    let layout = crate::vulkan::ops::dense_projection_layout(
+        buffers.context(),
+        format.format,
+        weight.n_in,
+        weight.n_out,
+    );
+    let buffer = if layout == GpuWeightLayout::Transposed {
+        let (n_in, n_out) = (weight.n_in, weight.n_out);
+        let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
+        // The bytes are written straight into the device buffer, so the
+        // host does not hold a second copy of the weight.
+        buffers.upload_filled(size, |packed| {
+            crate::vulkan::q8_layout::transpose_q8_0_weight_into(packed, &bytes, n_in, n_out);
+        })?
+    } else {
+        buffers.upload(&bytes)?
+    };
+    Ok((buffer, format, layout))
 }
 
 fn validated_weight_bytes<'a>(
@@ -3427,8 +3453,9 @@ fn bind_weight(
             input_map: None,
         });
     }
-    let (buffer, format) = upload_weight(buffers, weight, label)?;
-    let binding = ops.bind_weight_buffers_mode(&[buffer], &[format.format], format.mode)?;
+    let (buffer, format, layout) = upload_weight(buffers, weight, label)?;
+    let binding =
+        ops.bind_weight_buffers_mode_layout(&[buffer], &[format.format], format.mode, layout)?;
     bind_projection(ops, buffers, binding, weight.kernel.hadamard_input_map())
 }
 
@@ -3443,19 +3470,49 @@ fn bind_weight_group<const N: usize>(
             .map(|(w, _)| GpuMatmulSpec::prepared(w))
             .collect::<Result<Vec<_>, _>>()?;
         let map = weights[0].0.kernel.hadamard_input_map();
+        // The group shares one binding, so every weight in it has to be in
+        // the same layout. The layout is the shared, shape-based one, so
+        // the group takes it only when the weights agree on it.
+        let layouts: Vec<_> = weights
+            .iter()
+            .map(|(w, _)| {
+                crate::vulkan::ops::dense_projection_layout(
+                    buffers.context(),
+                    formats[0].format,
+                    w.n_in,
+                    w.n_out,
+                )
+            })
+            .collect();
         if formats.iter().all(|f| *f == formats[0])
             && weights
                 .iter()
                 .all(|(w, _)| w.kernel.hadamard_input_map() == map)
+            && layouts.windows(2).all(|pair| pair[0] == pair[1])
         {
+            let layout = layouts[0];
             let gpu_buffers = weights
                 .into_iter()
-                .map(|(w, label)| buffers.upload(&validated_weight_bytes(w, label)?))
+                .map(|(w, label)| {
+                    let bytes = validated_weight_bytes(w, label)?;
+                    if layout == GpuWeightLayout::Transposed {
+                        let (n_in, n_out) = (w.n_in, w.n_out);
+                        let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
+                        buffers.upload_filled(size, |packed| {
+                            crate::vulkan::q8_layout::transpose_q8_0_weight_into(
+                                packed, &bytes, n_in, n_out,
+                            );
+                        })
+                    } else {
+                        buffers.upload(&bytes)
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            let binding = ops.bind_weight_buffers_mode(
+            let binding = ops.bind_weight_buffers_mode_layout(
                 &gpu_buffers,
                 &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
                 formats[0].mode,
+                layout,
             )?;
             return bind_projection(ops, buffers, binding, map).map(WeightBindings::Grouped);
         }
@@ -4516,19 +4573,29 @@ mod tests {
                 .unwrap();
         let mut buffers = super::UploadedBuffers::new(context);
         let mut ops = super::Qwen3Ops::new(context, layout, 2).unwrap();
-        let (gpu_buffers, formats): (Vec<_>, Vec<_>) = weights
+        let uploaded: Vec<_> = weights
             .iter()
             .map(|(weight, label)| {
                 assert!(matches!(weight.ggml_type, GGMLType::F32 | GGMLType::Q8_0));
                 assert_eq!(weight.n_in, n_in);
                 super::upload_weight(&mut buffers, weight, label).unwrap()
             })
-            .unzip();
+            .collect();
+        let gpu_buffers: Vec<_> = uploaded.iter().map(|(buffer, _, _)| *buffer).collect();
+        let formats: Vec<_> = uploaded.iter().map(|(_, spec, _)| *spec).collect();
+        let layouts: Vec<_> = uploaded.iter().map(|(_, _, layout)| *layout).collect();
+        // The group shares one binding, so every weight in it has to be in
+        // the same layout.
+        assert!(
+            layouts.windows(2).all(|pair| pair[0] == pair[1]),
+            "the group's weights disagree on their layout"
+        );
         let bindings = ops
-            .bind_weight_buffers_mode(
+            .bind_weight_buffers_mode_layout(
                 &gpu_buffers,
                 &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
                 formats[0].mode,
+                layouts[0],
             )
             .unwrap();
         let outputs: Vec<_> = [layout.projection, layout.gate, layout.up]
