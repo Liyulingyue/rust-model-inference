@@ -212,8 +212,8 @@ struct Inner {
     id: usize,
     #[cfg(feature = "vulkan")]
     gpu_matmul_disabled: AtomicBool,
-    /// Snapshot of the dispatching thread's test-scoped GPU request.
-    #[cfg(all(test, feature = "vulkan"))]
+    /// Snapshot of the dispatching thread's thread-scoped GPU request.
+    #[cfg(feature = "vulkan")]
     gpu_requested: AtomicBool,
     #[cfg(all(test, feature = "vulkan"))]
     gpu_disabled_workers: AtomicUsize,
@@ -261,7 +261,7 @@ impl ComputePool {
                     id,
                     #[cfg(feature = "vulkan")]
                     gpu_matmul_disabled: AtomicBool::new(false),
-                    #[cfg(all(test, feature = "vulkan"))]
+                    #[cfg(feature = "vulkan")]
                     gpu_requested: AtomicBool::new(false),
                     #[cfg(all(test, feature = "vulkan"))]
                     gpu_disabled_workers: AtomicUsize::new(0),
@@ -288,7 +288,7 @@ impl ComputePool {
             id,
             #[cfg(feature = "vulkan")]
             gpu_matmul_disabled: AtomicBool::new(false),
-            #[cfg(all(test, feature = "vulkan"))]
+            #[cfg(feature = "vulkan")]
             gpu_requested: AtomicBool::new(false),
             #[cfg(all(test, feature = "vulkan"))]
             gpu_disabled_workers: AtomicUsize::new(0),
@@ -439,7 +439,7 @@ impl ComputePool {
         self.inner
             .gpu_matmul_disabled
             .store(gpu_matmul_disabled(), Ordering::Relaxed);
-        #[cfg(all(test, feature = "vulkan"))]
+        #[cfg(feature = "vulkan")]
         self.inner
             .gpu_requested
             .store(crate::ops::gpu_requested(), Ordering::Relaxed);
@@ -499,7 +499,7 @@ impl ComputePool {
 
         let barrier = Arc::new(std::sync::Barrier::new(self.n_threads));
         let mut handles = Vec::with_capacity(self.n_threads - 1);
-        #[cfg(all(test, feature = "vulkan"))]
+        #[cfg(feature = "vulkan")]
         let gpu_requested = crate::ops::gpu_requested();
         for tid in 1..self.n_threads {
             let barrier = barrier.clone();
@@ -507,7 +507,7 @@ impl ComputePool {
             let f = f.clone();
             let handle = std::thread::spawn(move || {
                 barrier.wait();
-                #[cfg(all(test, feature = "vulkan"))]
+                #[cfg(feature = "vulkan")]
                 {
                     crate::ops::float::mark_compute_pool_worker();
                     crate::ops::float::set_thread_gpu_requested(gpu_requested);
@@ -586,7 +586,7 @@ impl Drop for ComputePool {
 }
 
 fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
-    #[cfg(all(test, feature = "vulkan"))]
+    #[cfg(feature = "vulkan")]
     crate::ops::float::mark_compute_pool_worker();
     let mut my_epoch: u32 = 0;
     loop {
@@ -669,7 +669,7 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
             }
             #[cfg(feature = "vulkan")]
             let _gpu_matmul_scope = GpuMatmulScope::set(gpu_matmul_disabled);
-            #[cfg(all(test, feature = "vulkan"))]
+            #[cfg(feature = "vulkan")]
             crate::ops::float::set_thread_gpu_requested(
                 inner.gpu_requested.load(Ordering::Acquire),
             );

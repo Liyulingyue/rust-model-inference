@@ -863,7 +863,7 @@ fn check_holo4_vulkan(batch: usize) {
     std::fs::create_dir_all(&artifacts).unwrap();
     let source = GGUFLoader::from_file(required_path("RMI_HOLO4_MODEL")).unwrap();
     let mut model = Qwen35Model::from_source(&source).unwrap();
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let context = rust_model_inference::ops::get_vulkan_context().expect("Vulkan required");
     let mut session = Qwen35Session::new_with_compute(
         &mut model,
@@ -1009,7 +1009,7 @@ fn holo4_cpu_vision_vulkan_decoder_matches_precision_bounds() {
     image::RgbImage::from_pixel(64, 64, image::Rgb([255, 0, 0]))
         .save(&image)
         .unwrap();
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let context = rust_model_inference::ops::get_vulkan_context().expect("Vulkan required");
     let mut metrics = Vec::new();
     for policy in [ComputePolicy::Cpu, ComputePolicy::Vulkan] {

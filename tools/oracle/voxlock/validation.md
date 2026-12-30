@@ -99,7 +99,7 @@ Cold-request medians (alternating inputs so the voice cache misses): Rust CPU4 `
 
 ## x86_64 host verification
 
-Host: Linux x86_64, Intel Xeon Silver 4410Y (48 logical CPUs), 2x NVIDIA L20, `release-fast` with `--features vulkan`. Oracle environment: Python 3.12, ONNX Runtime 1.32.0, NumPy 2.5.3, same oracle pin `ece71a2` and model revision `1df3074a`. The eight published files were fetched from the same model repository and verified against the SHA256 table above.
+Host: Linux x86_64 AVX-512, 48 logical CPUs, 2x NVIDIA L20, `release-fast` with `--features vulkan`. Oracle environment: Python 3.12, ONNX Runtime 1.32.0, NumPy 2.5.3, same oracle pin `ece71a2` and model revision `1df3074a`. The eight published files were fetched from the same model repository and verified against the SHA256 table above.
 
 Same-precision parity, CPU and Vulkan, over all five weight paths and both the fast path (`mix.wav`, 3 s) and the streaming path (`mix_odd.wav`, 48,001 samples, not a multiple of 128, and `long.wav`, 10 s, two chunks): **24 of 24 runs pass** the thresholds above.
 

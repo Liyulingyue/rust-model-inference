@@ -4,26 +4,36 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_affine
     stream_attention
     stream_bf16
     stream_bf16_vector
     stream_filter
     stream_gate
+    stream_hift
     stream_linear
     stream_map
     stream_norm
     stream_q8
+    stream_relative
     stream_scan
+    stream_taps
     stream_vector
     bias_gelu
+    bias_relu
     bias_gelu_exact
     attention_exact
+    fsmn_shift
+    layer_norm_rows
+    split_qkv_rows
     dory
     dory_matmul
     q8_matmul
+    q8_matmul_short
     q8_matmul_dp4a
     q8_matmul_grouped_dp4a
     q8_matmul_cooperative_dp4a
+    q8_matmul_cooperative_direct
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
@@ -65,6 +75,7 @@ shader_names=(
     iq4_xs_matmul
     pack_expert_pairs
     q4_k_pairs
+    q4_k_quads
     q5_k_pairs
     q6_k_pairs
     sigmoid_moe_route
@@ -87,11 +98,15 @@ shader_names=(
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
+    kv_write_external
     attention_scores
+    attention_scores_external
     softmax
     softmax_exact
     attention_values
+    attention_values_external
     attention_values_f32
+    attention_values_f32_external
     timestral
     bonsai_hadamard
     qwen35_dense_prepare
@@ -120,8 +135,12 @@ shader_names=(
     q8_matmul_tiled_dp4a_transposed
     q8_matmul_tiled_dp4a_wide_transposed
     q8_matmul_tiled_dp4a_wide_add_transposed
+    q8_matmul_tiled_dp4a_compact
     f16_matmul_tiled
+    f16_weight_only_tiled
+    f16_prepared_tiled
     attention_scores_tiled
+    attention_prepared_f16_fused
     float_matmul_tiled
     float_matmul_small
     embedding_rope
@@ -174,6 +193,8 @@ shader_names=(
     tessera_clip
     tessera_sample
     tessera_commit
+    wan_gelu_exact
+    wan_ffn_act
     voxlock_lstm_gate4_f16
     voxlock_lstm_gate4_b8_f16
     voxlock_batched_gemm
@@ -184,6 +205,10 @@ shader_names=(
     voxlock_comm_norm
     voxlock_residual_add
     voxlock_cross_fuse
+    q8_matmul_lane_row
+    q8_matmul_lane_row_dp4a
+    float_matmul_small_wide
+    q8_matmul_cooperative_prefetch
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
@@ -304,7 +329,8 @@ check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
+        attention_prepared_f16_fused.spv) limit=128 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
         voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
         voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac

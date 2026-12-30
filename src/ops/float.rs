@@ -13,17 +13,22 @@ static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[cfg(not(target_arch = "x86_64"))]
 static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Unit-test builds scope the GPU request to the test thread.
-///
-/// libtest runs tests concurrently in one process. A process-wide flag set by
-/// one test changes the backend of every CPU-only test running next to it
-/// (bit-exact prefill comparisons then compare GPU numerics against CPU
-/// numerics), and the failing set changes with scheduling. Each test thread
-/// opts in with `enable_gpu`; `ComputePool` copies the flag to its workers at
-/// dispatch time. Integration tests and the binary keep the process-wide flag.
-#[cfg(all(test, feature = "vulkan"))]
+// The GPU request of the calling thread.
+//
+// libtest runs tests concurrently in one process, and the integration test
+// binaries link the library without `cfg(test)`, so a process-wide flag set
+// by one test changes the backend of every CPU-only test running next to it
+// (bit-exact prefill comparisons then compare GPU numerics against CPU
+// numerics), and the failing set changes with scheduling. The request lives
+// in thread-local storage: the test thread asks for the device with
+// `enable_gpu` (the unit tests) or `enable_gpu_for_this_thread` (the
+// integration tests), and `ComputePool` copies the flag to its workers at
+// dispatch time. The binary's own path stays process-wide.
 thread_local! {
     static GPU_ENABLED_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many thread-scoped requests this thread holds. A guard drops one
+    /// at a time, so a nested request does not clear the flag early.
+    static GPU_REQUEST_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Set once on a `ComputePool` worker. `enable_gpu` must never run there:
     /// the worker would hold `GPU_TEST_LOCK` until the pool drops.
     static COMPUTE_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -66,8 +71,75 @@ pub fn enable_gpu() {
     GPU_ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// A GPU request that belongs to one thread.
+///
+/// The request is visible to the thread that asked for it and to the
+/// `ComputePool` workers it dispatches to, and to nobody else. Dropping the
+/// guard ends the request, so the thread goes back to the CPU path.
+#[cfg(not(test))]
+#[must_use = "the request ends when the guard is dropped"]
+pub struct GpuRequest {
+    /// The device lock. The Vulkan device, its command buffer and its fence
+    /// are process-wide singletons, so two GPU tests must not submit through
+    /// the same fence at the same time.
+    #[cfg(feature = "vulkan")]
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(not(test))]
+impl Drop for GpuRequest {
+    fn drop(&mut self) {
+        GPU_REQUEST_DEPTH.with(|depth| {
+            let remaining = depth.get().saturating_sub(1);
+            depth.set(remaining);
+            if remaining == 0 {
+                GPU_ENABLED_TLS.with(|enabled| enabled.set(false));
+            }
+        });
+    }
+}
+
+/// Ask for the device on the calling thread only.
+///
+/// The integration test binaries link the library without `cfg(test)`, so
+/// `enable_gpu` leaves a process-wide request there: one GPU test in a
+/// binary drags every CPU-only test of the same binary onto the device, and
+/// the bit-exact comparisons then compare GPU numerics against CPU
+/// numerics. This entry point keeps the request inside the calling thread
+/// (and the `ComputePool` workers it dispatches to) and holds the device
+/// lock, so the integration tests get the isolation the unit tests already
+/// have.
+///
+/// The returned guard owns the request: hold it for as long as the test
+/// wants the device.
+#[cfg(not(test))]
+pub fn enable_gpu_for_this_thread() -> GpuRequest {
+    // The same guards the unit-test path has: a worker or a rayon thread
+    // would hold the device lock until the pool drops.
+    assert!(
+        !COMPUTE_POOL_WORKER.with(|worker| worker.get()),
+        "enable_gpu_for_this_thread() called on a ComputePool worker; it would \
+         hold the GPU test lock until the pool drops"
+    );
+    assert!(
+        rayon::current_thread_index().is_none(),
+        "enable_gpu_for_this_thread() called on a rayon worker; it would hold \
+         the GPU test lock for the rayon pool's lifetime"
+    );
+    #[cfg(feature = "vulkan")]
+    let lock = GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    GPU_REQUEST_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    GPU_ENABLED_TLS.with(|enabled| enabled.set(true));
+    GpuRequest {
+        #[cfg(feature = "vulkan")]
+        _lock: lock,
+    }
+}
+
 /// Mark a `ComputePool` worker so `enable_gpu` can reject a deadlocking call.
-#[cfg(all(test, feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 pub(crate) fn mark_compute_pool_worker() {
     COMPUTE_POOL_WORKER.with(|worker| worker.set(true));
 }
@@ -106,14 +178,24 @@ pub fn gpu_requested() -> bool {
         refuse_gpu_policy_from_rayon();
         GPU_ENABLED_TLS.with(|enabled| enabled.get())
     }
-    #[cfg(not(all(test, feature = "vulkan")))]
+    #[cfg(not(test))]
+    {
+        // The binary asks for the device process-wide, an integration test
+        // asks for it on its own thread. A thread that sees neither has no
+        // device to use.
+        if GPU_ENABLED.load(Ordering::Relaxed) {
+            return true;
+        }
+        GPU_ENABLED_TLS.with(|enabled| enabled.get())
+    }
+    #[cfg(all(test, not(feature = "vulkan")))]
     {
         GPU_ENABLED.load(Ordering::Relaxed)
     }
 }
 
 /// Copy the dispatching thread's test-scoped GPU request into a pool worker.
-#[cfg(all(test, feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 pub(crate) fn set_thread_gpu_requested(enabled: bool) {
     GPU_ENABLED_TLS.with(|flag| flag.set(enabled));
 }
@@ -168,6 +250,8 @@ static HAS_AVX512_FMA: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static HAS_AVX512_BW: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
+static HAS_AVX512_VNNI: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "vulkan")]
@@ -182,7 +266,7 @@ static VULKAN_CONTEXT: OnceLock<Result<VulkanContext, String>> = OnceLock::new()
 /// from run to run. [`enable_gpu`] takes the lock for the lifetime of the test
 /// thread; [`gpu_test_guard`] lets a CPU-only test take the same lock when it
 /// must not observe a concurrent GPU test's policy changes.
-#[cfg(all(test, feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, feature = "vulkan"))]
@@ -203,6 +287,13 @@ pub(crate) struct GpuTestScope {
 #[cfg(all(test, feature = "vulkan"))]
 impl Drop for GpuTestScope {
     fn drop(&mut self) {
+        // The thread-scoped request dies with the thread that asked for it.
+        // Only the scope that holds the lock owns the request: the handle
+        // `gpu_test_guard` returns borrows the same scope.
+        if self._lock.is_some() {
+            GPU_ENABLED_TLS.with(|enabled| enabled.set(false));
+        }
+        #[cfg(all(test, feature = "vulkan"))]
         reset_gpu_globals_for_test();
     }
 }
@@ -218,6 +309,7 @@ fn acquire_gpu_test_scope() {
         }
         // `--test-threads=1` reuses one thread, so the TLS scope never drops
         // between tests: clear whatever the previous test left behind.
+        #[cfg(all(test, feature = "vulkan"))]
         reset_gpu_globals_for_test();
     });
 }
@@ -427,11 +519,13 @@ fn init_cpu_features() {
     let avxvnni = is_x86_feature_detected!("avxvnni");
     let avx512_fma = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma");
     let avx512bw = is_x86_feature_detected!("avx512bw");
+    let avx512vnni = is_x86_feature_detected!("avx512vnni");
     HAS_AVX2_FMA.store(avx2_fma, Ordering::Relaxed);
     HAS_F16C.store(f16c, Ordering::Relaxed);
     HAS_AVXVNNI.store(avxvnni, Ordering::Relaxed);
     HAS_AVX512_FMA.store(avx512_fma, Ordering::Relaxed);
     HAS_AVX512_BW.store(avx512bw, Ordering::Relaxed);
+    HAS_AVX512_VNNI.store(avx512vnni, Ordering::Relaxed);
     INIT_DONE.store(true, Ordering::Relaxed);
 }
 
@@ -513,6 +607,28 @@ pub const fn has_avx512_fma() -> bool {
     false
 }
 
+/// AVX-512 VNNI (`vpdpbusd` on zmm): 64 int8 products per instruction,
+/// four times the ymm AVX-VNNI width. Gates the Q8_0 zmm kernel in
+/// `ops/kernel/q8_0/avx512vnni.rs`; see the SIMD table in
+/// `docs/develop/TODO.md`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn has_avx512_vnni() -> bool {
+    if scalar_mode() {
+        return false;
+    }
+    if !INIT_DONE.load(Ordering::Relaxed) {
+        init_cpu_features();
+    }
+    HAS_AVX512_VNNI.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx512_vnni() -> bool {
+    false
+}
+
 /// AVX-512BW (byte/word granularity zmm ops). The BF16 zmm kernel needs it
 /// for `_mm512_cvtepu16_epi32` (`vpmovzxwd` with a zmm destination).
 #[cfg(target_arch = "x86_64")]
@@ -537,6 +653,77 @@ pub const fn has_avx512bw() -> bool {
 #[inline(always)]
 pub fn has_neon() -> bool {
     !scalar_mode()
+}
+
+/// Whether every f32 in `values` is finite.
+///
+/// A value is finite when its magnitude is below infinity, and that is the
+/// test the hardware's comparison makes, so the answer is the one the
+/// scalar loop gives: a NaN fails the comparison and an infinity is not
+/// below itself.
+#[inline]
+pub fn all_finite(values: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        return unsafe { all_finite_avx2(values) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return unsafe { all_finite_neon(values) };
+    }
+    values.iter().all(|value| value.is_finite())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn all_finite_avx2(values: &[f32]) -> bool {
+    use std::arch::x86_64::*;
+
+    let infinity = _mm256_set1_ps(f32::INFINITY);
+    let sign = _mm256_set1_ps(-0.0);
+    let n8 = values.len() / 8 * 8;
+    let mut i = 0;
+    while i < n8 {
+        let x = _mm256_loadu_ps(values.as_ptr().add(i));
+        let magnitude = _mm256_andnot_ps(sign, x);
+        let finite = _mm256_cmp_ps(magnitude, infinity, _CMP_LT_OQ);
+        if _mm256_movemask_ps(finite) != 0xff {
+            return false;
+        }
+        i += 8;
+    }
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn all_finite_neon(values: &[f32]) -> bool {
+    use std::arch::aarch64::*;
+
+    let infinity = vdupq_n_f32(f32::INFINITY);
+    let mut i = 0;
+    while i + 4 <= values.len() {
+        let x = vld1q_f32(values.as_ptr().add(i));
+        let magnitude = vabsq_f32(x);
+        let finite = vcltq_f32(magnitude, infinity);
+        if vminvq_u32(finite) != u32::MAX {
+            return false;
+        }
+        i += 4;
+    }
+    while i < values.len() {
+        if !values[i].is_finite() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Opt-in scalar dispatch for reproducible inference and bitwise Oracle comparisons.
@@ -879,6 +1066,19 @@ unsafe fn f32_slice_to_f16_avx2(src: &[f32], dst: &mut [u16]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_finite_checks_every_lane_and_the_tail() {
+        let mut values = [f32::MAX; 17];
+        assert!(super::all_finite(&values));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..values.len() {
+                values[i] = invalid;
+                assert!(!super::all_finite(&values), "accepted {invalid} at {i}");
+                values[i] = f32::MAX;
+            }
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn legacy_auto_requires_gpu_opt_in_before_initializing() {

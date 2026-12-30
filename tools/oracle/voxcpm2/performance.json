@@ -1,0 +1,230 @@
+{
+  "date": "2026-12-16",
+  "host": "Mac mini, Apple M4, 16 GiB, macOS 27.2.1, arm64, MoltenVK",
+  "rust": "rustc 1.100.1, release-fast, target-cpu=native, LTO off, debug 0, vulkan + parity-trace",
+  "reference": "OpenBMB/VoxCPM 300e4260b509066151d623dc9c0aa922cf82232b, torch 2.15.0 CPU F32",
+  "request": {
+    "input": "你好。",
+    "threads": 4,
+    "batch": 1,
+    "network_storage": "BF16",
+    "codec_storage": "F32",
+    "activation": "F32",
+    "kv": "F32",
+    "seed": 123,
+    "cfg_scale": 2.0,
+    "steps": 10,
+    "max_tokens": 28,
+    "samples": 30720,
+    "seconds": 0.64
+  },
+  "official_seconds": {
+    "buffered": 11.869067125022411,
+    "stream": 12.588685916969553
+  },
+  "scope": "Native wall times in seconds without trace logging. One CLI invocation per backend. Each fresh server was health-checked before one WAV, two more WAVs and two streaming responses. First WAV excludes startup. Repeats include response transfer. Trace counters come from separate runs. The older official observations include model execution and diagnostic hooks, excluding model loading.",
+  "baseline": "31c7fb5c11e2bedf03f60bba869d5161cc379552",
+  "before": {
+    "seconds": {
+      "cpu": {
+        "cli": 6.22590870806016,
+        "samples": 30720,
+        "startup": 0.5326494999462739,
+        "first_wav": [
+          4.7474775420269
+        ],
+        "warm_wav": [
+          4.411938084056601,
+          4.417783166049048
+        ],
+        "warm_stream": [
+          4.655392457963899,
+          4.488363708020188
+        ]
+      },
+      "auto": {
+        "cli": 5.892972999950871,
+        "samples": 30720,
+        "startup": 0.31519012502394617,
+        "first_wav": [
+          5.536043582949787
+        ],
+        "warm_wav": [
+          5.325923125026748,
+          4.928369416971691
+        ],
+        "warm_stream": [
+          5.113112583057955,
+          5.122299917042255
+        ]
+      },
+      "vulkan": {
+        "cli": 7.9456918749492615,
+        "samples": 30720,
+        "startup": 1.149224124965258,
+        "first_wav": [
+          8.774105458054692
+        ],
+        "warm_wav": [
+          7.609745083027519,
+          6.8938782080076635
+        ],
+        "warm_stream": [
+          7.048289375030436,
+          7.2832634169608355
+        ]
+      }
+    },
+    "vulkan": {
+      "natural_cli_totals": {
+        "submissions": 2631,
+        "static_uploads": 437,
+        "static_upload_bytes": 4278723648,
+        "host_write_bytes": 333313060,
+        "host_read_bytes": 518912160,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4289198912,
+        "peak_allocation_bytes": 4289198912
+      },
+      "greeting_cli_totals": {
+        "submissions": 10671,
+        "static_uploads": 437,
+        "static_upload_bytes": 4278723648,
+        "host_write_bytes": 1333814308,
+        "host_read_bytes": 2076735744,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4289198912,
+        "peak_allocation_bytes": 4289198912
+      },
+      "http_cumulative_static_upload_bytes": [
+        4278723648,
+        8557446208,
+        12836168768,
+        17114891328
+      ]
+    },
+    "http_request_order": [
+      "natural-wav",
+      "natural-stream",
+      "greeting-wav",
+      "greeting-stream"
+    ]
+  },
+  "after": {
+    "seconds": {
+      "cpu": {
+        "cli": 6.517338083009236,
+        "samples": 30720,
+        "startup": 0.9398465839913115,
+        "first_wav": [
+          4.141481625032611
+        ],
+        "warm_wav": [
+          4.091000917018391,
+          4.101150625036098
+        ],
+        "warm_stream": [
+          4.203713083057664,
+          4.1829680419759825
+        ]
+      },
+      "auto": {
+        "cli": 6.7542787080165,
+        "samples": 30720,
+        "startup": 1.0491926659597084,
+        "first_wav": [
+          7.7894029170274734
+        ],
+        "warm_wav": [
+          3.0832783330697566,
+          3.050050957943313
+        ],
+        "warm_stream": [
+          3.1270997499814257,
+          3.093470333958976
+        ]
+      },
+      "vulkan": {
+        "cli": 9.852463250048459,
+        "samples": 30720,
+        "startup": 6.124653000035323,
+        "first_wav": [
+          4.085552625008859
+        ],
+        "warm_wav": [
+          3.0822140420787036,
+          3.0775158749893308
+        ],
+        "warm_stream": [
+          3.233065416919999,
+          3.1418147499207407
+        ]
+      }
+    },
+    "vulkan": {
+      "natural_cli_totals": {
+        "submissions": 176,
+        "static_uploads": 561,
+        "static_upload_bytes": 4279534656,
+        "host_write_bytes": 5464612,
+        "host_read_bytes": 4483232,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4889895680,
+        "peak_allocation_bytes": 4889895680
+      },
+      "greeting_cli_totals": {
+        "submissions": 656,
+        "static_uploads": 561,
+        "static_upload_bytes": 4279534656,
+        "host_write_bytes": 21627940,
+        "host_read_bytes": 17778944,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4889895680,
+        "peak_allocation_bytes": 4889895680
+      },
+      "http_cumulative_static_upload_bytes": [
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656
+      ],
+      "natural_groups": {
+        "stacks": {
+          "base": 4,
+          "residual": 4,
+          "encoder": 3,
+          "dit": 36
+        },
+        "heads": 128,
+        "submissions_generation": 175
+      },
+      "greeting_groups": {
+        "stacks": {
+          "base": 16,
+          "residual": 16,
+          "encoder": 15,
+          "dit": 144
+        },
+        "heads": 464,
+        "submissions_generation": 655
+      }
+    },
+    "http_request_order": [
+      "greeting-wav",
+      "greeting-pcm",
+      "greeting-stream",
+      "natural-wav",
+      "natural-pcm",
+      "natural-stream",
+      "journey-wav",
+      "journey-pcm",
+      "journey-stream"
+    ]
+  },
+  "implementation": "365cabc"
+}

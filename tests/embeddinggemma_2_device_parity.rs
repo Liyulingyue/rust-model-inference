@@ -77,7 +77,7 @@ fn vision_tower_device_matches_cpu() {
             .expect("vision tower on the CPU")
     };
 
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let device = {
         let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
         model
@@ -139,7 +139,7 @@ fn text_tower_device_matches_cpu() {
         model.forward(&token_ids).expect("text tower on the CPU")
     };
 
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let device = {
         let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
         model.forward(&token_ids).expect("text tower on the device")
@@ -195,7 +195,7 @@ fn text_tower_device_matches_cpu_across_the_sliding_window() {
         model.forward(&token_ids).expect("text tower on the CPU")
     };
 
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let device = {
         let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
         model.forward(&token_ids).expect("text tower on the device")
@@ -251,7 +251,7 @@ fn the_forced_policy_takes_the_text_tower_even_when_it_is_small() {
     );
     let model = EmbeddingGemmaTextModel::from_source(source.as_ref(), 8).expect("text model");
 
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let Some(context) = rust_model_inference::ops::float::get_vulkan_context() else {
         eprintln!("no Vulkan context; skipping the device parity check");
         return;
@@ -295,7 +295,7 @@ fn audio_tower_device_matches_cpu() {
         model.encode(&pcm).expect("audio tower on the CPU")
     };
 
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let device = {
         let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
         model.encode(&pcm).expect("audio tower on the device")

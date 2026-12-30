@@ -26,6 +26,9 @@ impl<'a> HybridTextModel<'a> {
             Some("qwen35") if crate::models::unimerge::is_model(source) => {
                 Ok(Self::Qwen35(crate::models::unimerge::load_trunk(source)?))
             }
+            Some("qwen35") if crate::models::wall_brain::is_model(source) => {
+                Ok(Self::Qwen35(crate::models::wall_brain::load(source)?))
+            }
             // `qwen35moe` rides the shared trunk: the attention and SSM tensors
             // match `qwen35` and only the FFN differs, which the trunk's MoE
             // hook carries.

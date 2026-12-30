@@ -204,7 +204,7 @@ pub(crate) fn attention_softmax(scores: &mut [f32]) -> Result<(), String> {
 /// libc's `expf` is platform dependent -- the glibc and the UCRT
 /// implementations differ by about one ULP on a few percent of the inputs --
 /// and the tower's Q8_0 activation quantization turns a one-ULP difference
-/// into a flipped int8 byte (TODO-146).
+/// into a flipped int8 byte (COMPLETED_NOTES §1.15).
 ///
 /// The order is the host's: the row maximum, then the exponential of every
 /// score below it, then the sum of those in **token order** in f64, then
@@ -314,7 +314,7 @@ pub(crate) fn full_attention_into(
 /// `full_attention_into`, in the order the device's exact attention shader
 /// reproduces.
 ///
-/// The Qwen3-ASR audio tower's attention (TODO-146).  It differs from
+/// The Qwen3-ASR audio tower's attention (COMPLETED_NOTES §1.15).  It differs from
 /// `full_attention_into` in the two places where the host's arithmetic is
 /// machine dependent:
 ///

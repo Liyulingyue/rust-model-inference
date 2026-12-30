@@ -36,9 +36,17 @@
 //!   `gelu(x) * g` (`llama-graph.cpp:1866-1869`, `vec.h:ggml_vec_geglu_f32`).
 //! - Final: `output_norm` RMSNorm → mean pooling → `dense_2` (768→3072) →
 //!   `dense_3` (3072→768). `dense_1` is intentionally absent in this GGUF.
-//! - `attention.layer_norm_rms_eps` is **0** in this GGUF, so we fall back to
-//!   `model_config.norm_eps`-equivalent clamping to avoid 0/0 (see
-//!   [`safe_eps`]).
+//! - `attention.layer_norm_rms_epsilon` is `1e-6` in this GGUF (the key is
+//!   spelled `_epsilon`, not `_eps`); the loader still clamps a missing or
+//!   zero value so a degenerate packer cannot divide by zero (see
+//!   [`compute::safe_eps`]).
+//! - The tokenizer's special tokens are part of the input: the GGUF carries
+//!   `tokenizer.ggml.add_bos_token = 1` and `add_eos_token = 1`, and the
+//!   sentence-transformers config of `google/embeddinggemma-300m` agrees, so
+//!   the encoder sees `<bos> … <eos>`.
+//! - The dense head has **no activation**: both `2_Dense` and `3_Dense` in the
+//!   sentence-transformers config use `Identity`, and llama.cpp's
+//!   `build_dense_out` applies none either.
 
 pub mod compute;
 pub mod weights;

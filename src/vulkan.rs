@@ -24,6 +24,8 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) mod wan_bench;
 // The K-quant shader arithmetic, simulated on the CPU, for the tests only:
 // nothing outside the tests calls it, so a non-test build would only warn
 // about it. It needs no device and no GPU feature beyond the module it lives
@@ -241,6 +243,12 @@ pub struct VulkanContext {
     /// weight-only projection instead, and this flag keeps that fact out
     /// of the arenas.
     tiled_q4_k_compiled: AtomicBool,
+    /// Whether the device built the wide-chunk F32 projection.
+    ///
+    /// That kernel needs a 256-invocation workgroup, which a device may not
+    /// offer. A device that cannot has to run the small F32 kernel instead,
+    /// and this flag keeps that fact out of the arenas.
+    f32_small_wide_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -530,6 +538,16 @@ enum PipelineVariant {
 
 #[cfg(feature = "vulkan")]
 impl DeviceCandidate {
+    fn feature_summary(&self) -> String {
+        let status = |enabled| if enabled { "supported" } else { "unavailable" };
+        format!(
+            "int8 dot product: {dot}, shader f16: {f16}, shader f64: {f64}",
+            dot = status(self.integer_dot_product),
+            f16 = status(self.shader_float16),
+            f64 = status(self.shader_float64),
+        )
+    }
+
     fn pipeline_variant(&self) -> PipelineVariant {
         if self.integer_dot_product {
             PipelineVariant::IntegerDotProduct
@@ -598,23 +616,9 @@ impl VulkanContext {
                 match Self::create_candidate_resources(&instance, &candidate) {
                     Ok(resources) => {
                         eprintln!(
-                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {}, shader f64: {})",
+                            "[GPU] Vulkan device: {} ({})",
                             candidate.name,
-                            if candidate.integer_dot_product {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float64 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float16 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
+                            candidate.feature_summary(),
                         );
                         // The timestamp pool: one for the whole session,
                         // because a query pool cannot be resized and the
@@ -676,6 +680,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
+                            f32_small_wide_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -823,6 +828,26 @@ impl VulkanContext {
             ));
         }
         lines.join("\n")
+    }
+
+    pub(crate) fn apple_subgroup_reduction(&self) -> bool {
+        // File imports already require an integrated Apple GPU and Vulkan 1.1.
+        if !self.external_memory_host {
+            return false;
+        }
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::builder().push_next(&mut subgroup);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self._physical_device, &mut props)
+        };
+        subgroup.subgroup_size == 32
+            && subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE)
     }
 
     pub(crate) fn is_apple_integrated(&self) -> bool {
@@ -973,7 +998,7 @@ impl VulkanContext {
                     unsafe {
                         self.device
                             .queue_submit(self.queue, &[submit], fence)
-                            .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            .map_err(submit_error)?;
                     }
                     self.submission_count.fetch_add(1, Ordering::Relaxed);
                     let t2 = std::time::Instant::now();
@@ -1046,7 +1071,7 @@ impl VulkanContext {
                     unsafe {
                         self.device
                             .queue_submit(self.queue, &[submit], fence)
-                            .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            .map_err(submit_error)?;
                     }
                     self.submission_count.fetch_add(1, Ordering::Relaxed);
                     let t2 = std::time::Instant::now();
@@ -1260,7 +1285,7 @@ impl VulkanContext {
                 .build();
             self.device
                 .queue_submit(self.keepalive_queue, &[submit], keepalive.fence)
-                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                .map_err(submit_error)?;
             keepalive.submitted = true;
         }
         Ok(())
@@ -1840,6 +1865,18 @@ impl VulkanContext {
     pub(crate) fn tiled_q4_k_compiled(&self) -> bool {
         self.tiled_q4_k_compiled
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the device built the wide-chunk F32 projection.
+    pub(crate) fn f32_small_wide_compiled(&self) -> bool {
+        self.f32_small_wide_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the wide-chunk F32 projection.
+    pub(crate) fn set_f32_small_wide_compiled(&self, compiled: bool) {
+        self.f32_small_wide_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Record whether the device built the tiled weight-only Q4_K kernel.
@@ -2551,6 +2588,37 @@ impl VulkanContext {
             vk::DependencyFlags::empty(),
             std::slice::from_ref(&barrier),
             &[],
+            &[],
+        );
+    }
+
+    /// A barrier scoped to one range of one buffer.
+    ///
+    /// The global barrier waits for every shader write on the device; this
+    /// one waits only for the writes to `offset..offset+size` of `buffer`.
+    pub(crate) unsafe fn compute_barrier_range(
+        &self,
+        command: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+    ) {
+        let barrier = vk::BufferMemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(offset)
+            .size(size)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::BY_REGION,
+            &[],
+            std::slice::from_ref(&barrier),
             &[],
         );
     }
@@ -3618,6 +3686,11 @@ fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> b
         .any(|property| unsafe { CStr::from_ptr(property.extension_name.as_ptr()) == name })
 }
 
+/// Classify a fence wait that did not succeed.
+///
+/// A **device loss** has a variant of its own: the device is gone, so every
+/// later submission fails too — the caller must not treat it as a single
+/// failed projection and carry on.
 fn fence_wait_error(error: vk::Result) -> VulkanError {
     match error {
         vk::Result::TIMEOUT => VulkanError::Timeout,
@@ -3627,11 +3700,41 @@ fn fence_wait_error(error: vk::Result) -> VulkanError {
         vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
             VulkanError::OutOfMemory
         }
-        // Device loss lands here too. It has no variant of its own: a caller
-        // that has to tell "the device is gone" from "the fence failed" reads
-        // the `vk::Result` inside.
+        vk::Result::ERROR_DEVICE_LOST => device_lost(),
         other => VulkanError::FenceWaitFailed(other),
     }
+}
+
+/// Classify a submission that the driver refused.
+///
+/// The submit can fail for the same reason the wait can: the device is gone.
+/// That case gets the same variant, so the caller's handling of "the device
+/// is gone" is the same wherever it is noticed.
+fn submit_error(error: vk::Result) -> VulkanError {
+    if error == vk::Result::ERROR_DEVICE_LOST {
+        device_lost()
+    } else {
+        VulkanError::InitFailed(error.to_string())
+    }
+}
+
+/// The device is gone.
+///
+/// A lost device is gone for the rest of the process: every later
+/// submission fails the same way. So the error carries its own variant
+/// **and** trips the process-wide breaker, which is what the `auto` policy
+/// reads before it takes the device again — the fallback to the CPU happens
+/// once, at the next session, instead of every projection failing on its
+/// own.
+#[cfg(feature = "vulkan")]
+fn device_lost() -> VulkanError {
+    mark_gpu_broken("the Vulkan device was lost");
+    VulkanError::DeviceLost
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn device_lost() -> VulkanError {
+    VulkanError::DeviceLost
 }
 
 #[derive(Debug)]
@@ -3646,6 +3749,25 @@ pub enum VulkanError {
     FenceWaitFailed(vk::Result),
     /// The GPU did not complete the dispatch within the timeout.
     Timeout,
+    /// The device is gone (a driver reset, a TDR, a lost device).
+    ///
+    /// It has its own variant because the disposition differs from a plain
+    /// fence failure: the device stays gone, so the caller must not retry
+    /// the projection and carry on. Taking the error trips the
+    /// process-wide breaker, which is where the fallback to the CPU
+    /// happens.
+    DeviceLost,
+}
+
+impl VulkanError {
+    /// Whether the device is gone: every later submission fails too.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, VulkanError::DeviceLost)
+            || matches!(
+                self,
+                VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
+            )
+    }
 }
 
 impl std::fmt::Display for VulkanError {
@@ -3658,6 +3780,7 @@ impl std::fmt::Display for VulkanError {
             VulkanError::UnsupportedShape(s) => write!(f, "Unsupported shape: {}", s),
             VulkanError::Timeout => write!(f, "GPU dispatch timed out"),
             VulkanError::FenceWaitFailed(error) => write!(f, "GPU fence wait failed ({error:?})"),
+            VulkanError::DeviceLost => write!(f, "The Vulkan device was lost"),
         }
     }
 }
@@ -3695,10 +3818,69 @@ mod tests {
             fence_wait_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             VulkanError::OutOfMemory
         ));
-        assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
-            VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
-        ));
+        // The device-lost case trips the process-wide breaker, so it runs in
+        // a child process: the breaker is process-wide and other tests read
+        // it concurrently.
+    }
+
+    /// A lost device has its own variant, and taking it trips the
+    /// process-wide breaker: the device stays gone, so the fallback to the
+    /// CPU happens once (at the next session) instead of every projection
+    /// failing on its own.
+    ///
+    /// The breaker is process-wide and other tests read it concurrently, so
+    /// the part that trips it runs in a **child process** — the same
+    /// pattern `prebroken_legacy_q8_uses_every_cpu_worker_partition` uses.
+    /// The parent checks that the child agrees and that its own breaker is
+    /// untouched.
+    #[test]
+    fn a_device_loss_has_its_own_variant_and_trips_the_breaker() {
+        const CHILD: &str = "RMI_VULKAN_DEVICE_LOST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vulkan::tests::a_device_loss_has_its_own_variant_and_trips_the_breaker",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The child tripped its own breaker; this process must not have.
+            assert!(
+                !gpu_broken(),
+                "the device-loss path must not disable the device in this process"
+            );
+            return;
+        }
+
+        use super::{fence_wait_error, submit_error, VulkanError};
+        crate::vulkan::reset_gpu_broken_for_test();
+        assert!(!super::gpu_broken());
+
+        let error = fence_wait_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(error, VulkanError::DeviceLost));
+        assert!(error.is_device_lost());
+        assert!(super::gpu_broken(), "the device path must be disabled");
+
+        // The same classification on the submit path.
+        crate::vulkan::reset_gpu_broken_for_test();
+        let error = submit_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(error, VulkanError::DeviceLost));
+        assert!(super::gpu_broken());
+
+        // The other failures are not device losses and leave the breaker
+        // alone: a timeout or an allocation failure can be retried.
+        crate::vulkan::reset_gpu_broken_for_test();
+        assert!(!fence_wait_error(vk::Result::TIMEOUT).is_device_lost());
+        assert!(!fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).is_device_lost());
+        assert!(!submit_error(vk::Result::ERROR_INITIALIZATION_FAILED).is_device_lost());
+        assert!(!super::gpu_broken());
     }
 
     #[test]
@@ -3912,6 +4094,17 @@ mod tests {
             external_memory_fd: false,
             external_memory_host: false,
         }
+    }
+
+    #[test]
+    fn device_summary_distinguishes_shader_float16_and_float64() {
+        let mut device =
+            candidate_for_test(vk::PhysicalDeviceType::INTEGRATED_GPU, true, 32 * 1024);
+        device.shader_float16 = true;
+        assert_eq!(
+            device.feature_summary(),
+            "int8 dot product: supported, shader f16: supported, shader f64: unavailable"
+        );
     }
 
     #[test]

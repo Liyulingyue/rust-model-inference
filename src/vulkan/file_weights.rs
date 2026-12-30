@@ -24,6 +24,8 @@ fn page_ranges(
     tensors: &[&[u8]],
     page: usize,
     offset_alignment: usize,
+    min_weight: usize,
+    max_span: usize,
 ) -> Vec<Range<usize>> {
     if !page.is_power_of_two() || !offset_alignment.is_power_of_two() {
         return Vec::new();
@@ -38,11 +40,11 @@ fn page_ranges(
             let end = start
                 .checked_add(tensor.len())?
                 .checked_next_multiple_of(page)?;
-            (tensor.len() >= MIN_WEIGHT
+            (tensor.len() >= min_weight
                 && aligned >= file.start
                 && end <= file.end
                 && (start - aligned).is_multiple_of(offset_alignment)
-                && end - aligned <= MAX_SPAN)
+                && end - aligned <= max_span)
                 .then_some(aligned..end)
         })
         .collect();
@@ -51,7 +53,7 @@ fn page_ranges(
     for range in ranges {
         if let Some(prev) = spans.last_mut() {
             // Adjacent tensors can share a page. Never import one page twice.
-            if range.start <= prev.end && range.end - prev.start <= MAX_SPAN {
+            if range.start <= prev.end && range.end - prev.start <= max_span {
                 prev.end = prev.end.max(range.end);
                 continue;
             }
@@ -90,6 +92,45 @@ impl FileWeights {
         context: &'static VulkanContext,
         mapping: Option<Arc<Mmap>>,
         tensors: &[&[u8]],
+    ) -> Result<Self, VulkanError> {
+        Self::import(context, mapping, |file, page, alignment| {
+            page_ranges(file, tensors, page, alignment, MIN_WEIGHT, MAX_SPAN)
+        })
+    }
+
+    /// Include narrow key/value projections and vocabulary heads larger than
+    /// 512 MiB. For a small auxiliary GGUF, import its complete pages once.
+    pub(crate) fn streaming(
+        context: &'static VulkanContext,
+        mapping: Option<Arc<Mmap>>,
+        matrices: Option<&[&[u8]]>,
+    ) -> Result<Self, VulkanError> {
+        Self::import(context, mapping, |file, page, alignment| {
+            const LIMIT: usize = 1 << 30;
+            if let Some(tensors) = matrices {
+                page_ranges(file, tensors, page, alignment, 1 << 20, LIMIT)
+            } else if page.is_power_of_two()
+                && file.start.is_multiple_of(page)
+                && page <= LIMIT
+                && (page..=2 * LIMIT).contains(&file.len())
+            {
+                // The vision file just exceeds one span. A matrix crossing
+                // the boundary uses the ordinary upload path.
+                let end = file.end / page * page;
+                (file.start..end)
+                    .step_by(LIMIT)
+                    .map(|at| at..at + (end - at).min(LIMIT))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    fn import(
+        context: &'static VulkanContext,
+        mapping: Option<Arc<Mmap>>,
+        select: impl FnOnce(Range<usize>, usize, usize) -> Vec<Range<usize>>,
     ) -> Result<Self, VulkanError> {
         let mut result = Self {
             context,
@@ -143,7 +184,7 @@ impl FileWeights {
         };
         let base = file.as_ptr() as usize;
         let alignment = context.limits.min_storage_buffer_offset_alignment as usize;
-        let ranges = page_ranges(base..base + file.len(), tensors, page, alignment);
+        let ranges = select(base..base + file.len(), page, alignment);
         result.owner = Some(Arc::clone(&file));
         for range in ranges {
             let pages = &file[range.start - base..range.end - base];
@@ -292,14 +333,41 @@ mod tests {
         let last = &file[32 + MIN_WEIGHT * 2..32 + MIN_WEIGHT * 3];
         let bounds = start..start + MIN_WEIGHT * 3 + 32;
         assert_eq!(
-            page_ranges(bounds.clone(), &[second, last, first, second], PAGE, 16),
+            page_ranges(
+                bounds.clone(),
+                &[second, last, first, second],
+                PAGE,
+                16,
+                MIN_WEIGHT,
+                MAX_SPAN
+            ),
             [start..start + MIN_WEIGHT * 2 + PAGE]
         );
         let other = vec![0u8; MIN_WEIGHT];
         let invalid = [&file[..512], &file[1..1 + MIN_WEIGHT], &other];
-        assert!(page_ranges(bounds.clone(), &invalid, PAGE, 16).is_empty());
-        assert!(page_ranges(bounds.clone(), &[first], PAGE, 256).is_empty());
-        assert!(page_ranges(bounds, &[first], 0, 16).is_empty());
+        assert!(page_ranges(bounds.clone(), &invalid, PAGE, 16, MIN_WEIGHT, MAX_SPAN).is_empty());
+        assert!(page_ranges(bounds.clone(), &[first], PAGE, 256, MIN_WEIGHT, MAX_SPAN).is_empty());
+        assert!(page_ranges(bounds, &[first], 0, 16, MIN_WEIGHT, MAX_SPAN).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Apple Vulkan with VK_EXT_external_memory_host"]
+    fn streaming_import_skips_the_incomplete_final_page() {
+        let context = crate::vulkan::leaked_test_context();
+        if !context.external_memory_host {
+            return;
+        }
+        let bytes = memmap2::MmapMut::map_anon((2 << 20) + 64).unwrap();
+        let file = Arc::new(bytes.make_read_only().unwrap());
+        let small = &file[..1 << 20];
+        let end = &file[2 << 20..];
+        let matrices = [small, end];
+        for tensors in [Some(matrices.as_slice()), None] {
+            let imported = FileWeights::streaming(context, Some(file.clone()), tensors).unwrap();
+            assert!(imported.range(small).is_some());
+            assert!(imported.range(end).is_none());
+            assert!(imported.range(&file[1..64]).is_none());
+        }
     }
 
     #[test]

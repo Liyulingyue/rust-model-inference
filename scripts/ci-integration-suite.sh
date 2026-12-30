@@ -92,6 +92,7 @@ gemma3_270m_it_q4_k_m
 gemma3_4b_it_e2e_embed
 gemma3_4b_it_iq4_xs
 gemma4_reference
+gpu_request_scope
 gliner2_5_base_v1_adaptive_threshold_parity
 gliner2_5_base_v1_assignment_parity
 gliner2_5_base_v1_boundary_attention_window_parity
@@ -180,6 +181,7 @@ nemotron_h_nano_4b
 nemotron_h_parity
 nemotron_h_q8
 nemotron_reuse_cli
+neutrino2_contract
 nomic_embed_text_v1_5
 nomic_embed_text_v2_moe
 ocria_cli
