@@ -6916,6 +6916,7 @@ pub(crate) fn build_operator_pipelines(
                     && context.limits.max_compute_shared_memory_size
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
+                || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -7029,6 +7030,17 @@ pub(crate) fn build_operator_pipelines(
 fn f32_small_wide_supported(context: &VulkanContext) -> bool {
     context.limits.max_compute_work_group_invocations >= 256
         && context.limits.max_compute_work_group_size[0] >= 256
+}
+
+/// Whether the device can run the tiled weight-only projection's workgroup.
+///
+/// The tile is 128 columns wide, so every workgroup runs 128 threads. A
+/// device that cannot gets the placeholder, and the arena runs the ordinary
+/// compensated projection instead (the same decline the shared-memory gate
+/// above already produces for a device without the 24 KiB the tile stages).
+fn q4_k_tiled_workgroup_supported(context: &VulkanContext) -> bool {
+    context.limits.max_compute_work_group_invocations >= 128
+        && context.limits.max_compute_work_group_size[0] >= 128
 }
 
 /// The small float matmul shader reads one F32 word per weight in its

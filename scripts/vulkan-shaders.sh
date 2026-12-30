@@ -306,7 +306,7 @@ check_workgroup_memory() {
     # `online_external_shared_bytes`; the two VoxLock tiles are gated by
     # `WIDE_TILE_SHARED_BYTES` in src/models/voxlock/gpu.rs.
     case "${shader##*/}" in
-        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_multi_f16.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_multi_f16.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|q4_k_weight_only_tiled.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
             return 0
             ;;
     esac
@@ -323,10 +323,13 @@ check_workgroup_memory() {
 check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
+    # The tiled weight-only projection gives the slot a placeholder when the
+    # device cannot run its 128-thread workgroup (q4_k_tiled_workgroup_supported).
     case "${shader##*/}" in
         attention_prepared_f16_fused.spv) limit=128 ;;
         attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
         attention_online_multi.spv|attention_online_multi_f16.spv) limit=512 ;;
+        q4_k_weight_only_tiled.spv) limit=128 ;;
         voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
         voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac
