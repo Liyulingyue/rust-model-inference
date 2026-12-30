@@ -87,7 +87,7 @@ cargo run --release --bin rust-model-inference -- \
 |---|---|---|
 | `--model ... --prompt ...`（无媒体） | `run_gemma4` 文本路径 | `src/models/gemma4/app.rs` |
 | `--image` / `--audio` 任一 + `--mmproj` | `run_gemma4` 多模态路径 | 同上 |
-| `--audio` 但 `arch != gemma4` | 拒绝：`Only gemma4 architecture is supported for multimodal audio, got: ...`（`src/app/text.rs:805-806`） |
+| `--audio` 但 `arch != gemma4` | 拒绝 | `Only gemma4 architecture is supported for multimodal audio, got: ...`（`src/app/text/multimodal.rs:1575`） |
 
 ## 7. 与 llama.cpp 的对齐
 

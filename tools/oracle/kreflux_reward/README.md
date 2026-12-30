@@ -22,7 +22,7 @@ are not sigmoided or softmaxed.
 | Tensor contract | 427 BF16 tensors: 425 trunk + embedding + scalar head |
 | Converter reference | llama.cpp `b96806d96061049a5b574269b049bf6241d63d46` |
 | Official oracle | `torch==2.10.0`, `transformers==5.3.0` |
-| Tokenizer | BPE, NFC, Qwen3.5 pre-tokenizer, no BOS, EOS `<|im_end|>` |
+| Tokenizer | BPE, NFC, Qwen3.5 pre-tokenizer, no BOS, EOS `<\|im_end\|>` |
 | Chat template | `chat_template.jinja`, SHA-256 `a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715` |
 
 The source checkpoint has no MTP tensors even though `config.json` retains

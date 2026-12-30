@@ -262,14 +262,14 @@ CI 的 `arch-audit` 一道门跑它（`python3 scripts/arch_audit.py --check`）
 
 | 二进制 | 路径 | 用途 |
 |---|---|---|
-| `rust-model-inference` | `src/main.rs`（470 行） | CLI 主入口；`DispatchMode` 派发 5 类子模式 |
-| `rust-model-inference-server` | `src/bin/server.rs`（992 行） | axum HTTP 服务；流式 + 请求级动态媒体 |
+| `rust-model-inference` | `src/main.rs`（2306 行） | CLI 主入口；`DispatchMode` 派发 5 类子模式 |
+| `rust-model-inference-server` | `src/bin/server.rs`（3 行，HTTP 服务在 `src/app/server/`） | axum HTTP 服务；流式 + 请求级动态媒体 |
 | `rust-model-inference-ggufrs` | `src/bin/ggufrs.rs` | `.ggufrs` 导出工具 |
 | `micro_bench` / `codec_test` / `dump_*` | `src/bin/` | 诊断与基准 |
 
-启动期：`app::init_rayon_global_pool(n_threads)` 在 `main.rs:106` 调用，对齐 `ComputePool` 与 rayon global pool 的线程数。
+启动期：`app::init_rayon_global_pool(n_threads)` 在 `src/app/text/template_cli.rs:151` 调用，对齐 `ComputePool` 与 rayon global pool 的线程数。
 
-### 5.2 CLI 矩阵（`src/app/cli.rs` 的 `CliOptions`）
+### 5.2 CLI 矩阵（`src/app/cli/types.rs` 的 `CliOptions`）
 
 > **热路径 flag（`run_inference` / `run_shared_inference` / `run_multimodal_with_video` 用）**
 
@@ -314,7 +314,7 @@ CI 的 `arch-audit` 一道门跑它（`python3 scripts/arch_audit.py --check`）
 | `--allow-memory-overcommit` | 允许越过 MAX_HEAD_DIM 等硬约束 |
 | `--edit` | dots.tts.edit 模式 |
 
-完整解析见 [`src/app/cli.rs:247`](../app/cli.rs)（2490 行）。
+完整解析见 [`src/app/cli/parse.rs`](../app/cli/parse.rs)（1117 行）。
 
 ---
 
@@ -398,10 +398,10 @@ pub fn load_logical_cpu(...) -> Result<LogicalCpuDeviceLoad, ...>
 代码注释（`src/core/thread_pool.rs:36-80`）明确写出当前形态与未来方向：
 
 * **ComputePool**（`src/core/thread_pool.rs`）：自旋 + epoch-based BSP 调度；LLM prefill/decode 的唯一调度器；按 `(ith, nth)` 行分区闭包，无 work-stealing。
-* **rayon global pool**（初始化：`src/app/cli.rs:222 init_rayon_global_pool`）：work-stealing；用于 audio conv chunk（`src/models/qwen3/asr/model.rs`）、vision patch encoding（`src/models/qwen3/vision/mod.rs` + `src/models/lfm2/vision.rs`）、qwen35 SSM（`src/models/qwen35/trunk/forward.rs`）。
+* **rayon global pool**（初始化：`src/app/cli/helpers.rs:83 init_rayon_global_pool`）：work-stealing；用于 audio conv chunk（`src/models/qwen3/asr/model.rs`）、vision patch encoding（`src/models/qwen3/vision/mod.rs` + `src/models/lfm2/vision.rs`）、qwen35 SSM（`src/models/qwen35/trunk/forward.rs`）。
 * **未来统一方向**：迁移 audio/vision/qwen35 SSM → ComputePool（drop-in：`compute_with_chunks(n, f)`），**不**迁移 LLM；统一后可移除 rayon 依赖。
 
-两池线程数在 `main.rs:102-106` 对齐到 `--threads` 解析值。
+两池线程数在 `src/app/text/template_cli.rs:145-151` 对齐到 `--threads` 解析值。
 
 ComputePool 的 worker 在两次 `compute()` 之间怎么等（yield 还是 park、阈值取多少）见
 §8.5——那里有实测数据和复现命令。
@@ -490,7 +490,7 @@ yield 窗口太长，不是任务太重。
 | Paged KV (`PagedKVBlock` + `BlockAllocator` + `KVCacheView`) | `src/core/memory.rs` |
 | Vulkan Qwen3 / Qwen3.5 executor | `src/vulkan/{qwen3,qwen35}.rs` |
 | `parity_trace` 回归门禁 | `src/parity_trace.rs`（feature=parity-trace） |
-| 双池模型与 rayon 全局池初始化 | `src/core/thread_pool.rs:36-80` + `src/app/cli.rs:222` |
+| 双池模型与 rayon 全局池初始化 | `src/core/thread_pool.rs:36-80` + `src/app/cli/helpers.rs:83` |
 
 ### 9.2 进行中 / 未完成
 
@@ -515,9 +515,9 @@ yield 窗口太长，不是任务太重。
 | `compute_unchecked` 形式别名违规 | Medium | 实际 disjoint 写入；门禁见 [`PARALLEL_MATMUL_SAFETY.md`](PARALLEL_MATMUL_SAFETY.md) |
 | GQA 多线程 KV 写竞争 | High | KV 写入单线程化（§8.2 Step 2） |
 | ComputePool 大线程数 epoch 竞态 | High | worker `my_epoch` 从 0 初始化（§8.4） |
-| GGUF metadata `context_length` 过大（如 K2-Horizon 524288） | High | `--max-context` 默认 8192（`src/app/cli.rs:91`） |
+| GGUF metadata `context_length` 过大（如 K2-Horizon 524288） | High | `--max-context` 默认 8192（`src/app/cli/types.rs:470`） |
 | Vulkan 不支持算子静默回退 | Medium | `text_encode` 失败时丢弃 GPU 结果用 CPU 重算（[`VULKAN.md`](VULKAN.md) §架构） |
-| 双池线程数漂移 | Low | `main.rs:102-106` 启动期对齐 |
+| 双池线程数漂移 | Low | `src/app/text/template_cli.rs:145-151` 启动期对齐 |
 | 量化类型扩展 | Low | `QuantizedTensor` enum 天然支持；K-quant/I-quant 增量添加 |
 | 多模态动态分辨率 | Medium | CLIP / LFM2-VL 等固定 block + 动态块数 |
 | Nemotron-H Mamba2 scan 正确性 | Medium | 仍 Experimental；fixture + `tests/nemotron_h_parity.rs` 可用 `--include-ignored` 跑 |

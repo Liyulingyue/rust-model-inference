@@ -28,8 +28,8 @@ dispatch 统一汇入 `models::qwen3::trunk`）。
 | RMSNorm `eps` | 1e-6 |
 | `output.weight` | untied（与 `token_embd.weight` 分离） |
 | `vocab_size` | 151,936 |
-| ChatML `<|im_start|>` | 151644 |
-| ChatML `<|im_end|>` | 151645 |
+| ChatML `<\|im_start\|>` | 151644 |
+| ChatML `<\|im_end\|>` | 151645 |
 | Q4_K_M 文件大小 | 1.1 GB |
 | 张量数 | 339（28 层 × 12 张量 + 3 head） |
 

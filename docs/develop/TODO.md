@@ -1160,21 +1160,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
       的门槛是别的（权重、显存、机器时间），与本条无关。
 
-- [ ] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
-      `scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方（`.github/workflows/ci.yml`
-      的 `python` job 只调它）。2026-12-29 实测：`tools/` 下有 **124** 个测试文件，
-      脚本覆盖 **111** 个 ⇒ **13 个**没被跑到：
-      `tools/converter/{abot_world_iris/test_contract,ace_music/test_convert_ace_music,
-      dots_scribe/test_convert_dots_scribe,inkling2_dspark/test_convert_inkling2_dspark,
-      ocria/test_convert_ocria,paddleocr_vl/test_convert,underdog_woof/test_convert_underdog_woof,
-      voxcpm2/test_convert}.py`、
-      `tools/oracle/{abot_world_iris/test_compare,idol/test_report_geometry,
-      minicpmv/test_compare_text,vela3/test_compare_requests,vela3/test_d3_oracle}.py`。
-      **没有加进脚本是有原因的**：脚本的说明写着「有些是红的，而这个脚本必须一直是绿的」
-      ⇒ 要做的是**逐个跑一遍、把红的修绿或明确豁免**，然后再加进列表。
-      顺带：ci.yml 与脚本里那句「`tools/` 有 106 个测试文件、CI 点名 25 个、其余 81 个
-      从没跑过」也已经过期（现在 124 / 111 / 13）⇒ 这类数字要跟着量，别让它腐烂。
-
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
       `models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`
@@ -1223,36 +1208,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **还差**：语料矩阵（≥5 prompt × ≥3 seed）、客观相似度（复用既有 PESQ/STOI）、
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
-
-- [ ] **文档里剩下的几类「手抄名单 / 手抄数字」还没机器对账** ——
-      架构注册表那条已经收掉（`docs/develop/ARCHITECTURE.md` §4 +
-      `scripts/arch_audit.py --check`，见 `COMPLETED_NOTES.md` §4.84）。
-      同一次复查里量到、但**还没收**的还有五类，数字都已实测（2026-12-29）：
-      ① **行数表**：`docs/develop/REFACTOR_PLAN.md` §1 的 GPU 文件表 **11/12 行全错**
-      （`src/vulkan/ops.rs` 写 15059、实测 27422；`src/vulkan.rs` 写 2760、实测 4299）；
-      `docs/develop/MODEL_ORGANIZATION.md` §9.4 的「尺寸警戒」表 **10/10 全错**
-      （`qwen35/vision/mod.rs` 写 2926、实测 4807）；同文档 §9.6 写「57 个条目 / 22 万行」，
-      实测 **78 个条目 / 34.9 万行**。② **`path:line` 定位**：`ARCHITECTURE.md` 里
-      `main.rs:102-106` / `main.rs:106` 指的是**注释**，`src/app/cli.rs:222`、
-      `src/app/cli.rs:91`、`src/app/text.rs:701` 指向的**文件已拆成目录**；
-      `PREFILL_ABSTRACTION.md` 里的 `app/text.rs:890` / `:1083` 同理。
-      ③ **`max_n_in` 硬约束**：`ARCHITECTURE.md` §2 写「所有 forward 的局部 `max_n_in`
-      必须与 `(n_embd * 3).max(n_embd_q).max(n_ff)` 同步」，实测 15 处里 **10 处不同**
-      —— 逐处量过，**全是更小**的写法（不会越界，所以现在没有堆损坏），但那条规则
-      **一旦被反向违反**就是文档说的 Windows `STATUS_HEAP_CORRUPTION`。
-      ⇒ 判据应是「局部值 ≤ 规范式」，可以照 `scripts/default_audit.py` 的形态做成
-      一份逐条 judgement 的 baseline。
-      ④ **oracle 构建脚本的分类**：`docs/develop/REFERENCE_IMPLEMENTATIONS.md` 写
-      「~26 个」，实测编 llama.cpp 的 **21** 个（另有 3 个编的是 stable-diffusion.cpp）；
-      「委托 `qwen35/build_qwen35_oracle.sh`」那一类点了 11 个，**只有 2 个**真的委托
-      （`holo4/27b`、`sage_a15`）—— 文档里那条「复用同一个 build 目录 ⇒ ISA 开关
-      跟着走」的推理链**不成立**。⑤ **markdown 表格的列数**：10 行的列数与表头不一致
-      （`SUPPORTED_MODELS.md` 5 行、`MODEL_LIST.md` 1 行、`ARCHITECTURE.md` 4 行），
-      其中 `MODEL_LIST.md` 与 `SUPPORTED_MODELS.md` 各有一行把 `<|im_start|>` 与
-      `--variant base|flow|turbo` 的 `|` 没转义，**整行被炸开**。
-      **要做什么**：先按「一个脚本读一类表」的顺序做（行数/路径 → `max_n_in` →
-      oracle pin → 表格列数），每加一道就把那份文档改对 —— **脚本第一次跑就红几十条
-      是正常的**，那是它在报既有的漂移，不是它坏了。
 
 ## Low Priority
 
