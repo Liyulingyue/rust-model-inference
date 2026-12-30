@@ -814,6 +814,17 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
           RMI_GPU_KQUANT_TILED=1 cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
+      # The vocabulary projection is the biggest read of a token, and the
+      # transposed layout keeps the host's reduction order, so its result is
+      # the native layout's bit for bit. The comparison runs on made-up
+      # weights, so no model file is needed. The two layouts have to be
+      # given the same bytes: the native one is ggml's layout and the
+      # transposed one is the host's rearrangement of it.
+      - name: The vocabulary projection's transposed layout agrees with the native one
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan::ops::qwen4_flat::vocab_probe -- --ignored --test-threads=1
       # The SiLU shader clamps its exponential at ±80, at ±88 on the x86 CPU
       # and not at all on aarch64. The three bounds are tabulated in
       # `src/ops/math/exp.rs`; this pins the shader's own on a device, so that

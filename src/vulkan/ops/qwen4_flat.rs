@@ -523,7 +523,11 @@ mod tests {
         let q8k = region(&mut layout.size, rows * n_in.div_ceil(4) * 4)?;
         let q8k_scales = f32_region(&mut layout.size, rows * n_in.div_ceil(256))?;
         let mut runtime = BatchedLinearRuntime::with_layout(context, layout, 4)?;
-        let buffer = unsafe { context.upload_static(weight)? };
+        // Device memory, the way the model's weights are. A host-visible
+        // buffer on a discrete GPU is system memory, so the kernel would
+        // read the weight over PCIe -- and the flat arm below reads the
+        // device's own memory, so the three arms would not be comparable.
+        let buffer = unsafe { context.upload_device_static(weight)? };
         let bindings = runtime
             .ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])?;
@@ -607,7 +611,8 @@ mod tests {
         let q8k_scales = f32_region(&mut layout.size, rows * n_in.div_ceil(256))?;
         let mut runtime = BatchedLinearRuntime::with_layout(context, layout, 4)?;
         let packed = crate::vulkan::q8_layout::transpose_q8_0_weight(weight, n_in, n_out);
-        let buffer = unsafe { context.upload_static(&packed)? };
+        // Device memory, for the same reason as the block layout above.
+        let buffer = unsafe { context.upload_device_static(&packed)? };
         let bindings = runtime.ops.bind_weight_buffers_mode_layout(
             &[buffer],
             &[GpuWeightFormat::Q8_0],
@@ -947,6 +952,208 @@ mod upload_probe {
                 serial.as_secs_f64() * 1000.0,
                 pipelined.as_secs_f64() * 1000.0,
                 (pipelined.as_secs_f64() - serial.as_secs_f64()) / serial.as_secs_f64() * 100.0
+            );
+        }
+    }
+}
+/// The vocabulary projection's two layouts, on the model's own shape.
+///
+/// The vocabulary projection is the biggest read of a token: on Qwen3.5-0.8B
+/// the vocabulary matrix is 270 MB of the model's 801 MB, and the projection
+/// takes 17 ms of a 40 ms token. Which layout it uses decides that.
+///
+/// **The weight is uploaded to device memory**, the way the model's weights
+/// are (`UploadedBuffers::upload` goes through `upload_device_static`). The
+/// difference matters: a host-visible buffer on a discrete GPU is system
+/// memory, so the kernel reads the weight over PCIe, and the block layout's
+/// uncoalesced reads turn into 16 GB/s instead of the card's 400.
+///
+/// The two layouts are compared in one process, so their results can be
+/// compared bit for bit: the transposed layout keeps the host's reduction
+/// order, so its result is the block layout's.
+#[cfg(test)]
+mod vocab_probe {
+    use super::super::{
+        f32_region, region, BatchedLinearLayout, BatchedLinearRuntime, GpuWeightLayout,
+    };
+    use super::*;
+    use crate::compute::ComputePolicy;
+    use crate::vulkan::VulkanContext;
+
+    fn context() -> &'static VulkanContext {
+        ComputePolicy::Auto
+            .context()
+            .unwrap()
+            .expect("requires Vulkan device")
+    }
+
+    /// One Q8_0 matrix of `n_in` by `n_out` elements.
+    fn q8_matrix(n_in: usize, n_out: usize, seed: usize) -> Vec<u8> {
+        let mut packed = Vec::with_capacity(n_out * n_in / 32 * 34);
+        for row in 0..n_out {
+            for block in 0..n_in / 32 {
+                let scale = [0x1800u16, 0x1c00, 0x2000, 0x2400][(row + block + seed) % 4];
+                packed.extend_from_slice(&scale.to_le_bytes());
+                for i in 0..32 {
+                    let code = (13 * row + 7 * block + 17 * i + 3 * row * block + 5 * seed) % 41;
+                    packed.push((code as i8 - 20) as u8);
+                }
+            }
+        }
+        packed
+    }
+
+    /// The projection in one layout: the values it computes and how long the
+    /// fastest of ten runs of five dispatches took.
+    fn measure(
+        context: &'static VulkanContext,
+        rows: usize,
+        weight: &[u8],
+        n_in: usize,
+        n_out: usize,
+        input: &[f32],
+        layout: GpuWeightLayout,
+    ) -> (Vec<f32>, f64) {
+        let mut arena = BatchedLinearLayout::new(rows, n_in, n_out).unwrap();
+        let input_region = arena.input;
+        let q8 = arena.q8;
+        let scales = arena.scales;
+        let sums = arena.sums;
+        let output = arena.output_slot(0).unwrap();
+        let q8k = region(&mut arena.size, rows * n_in.div_ceil(4) * 4).unwrap();
+        let q8k_scales = f32_region(&mut arena.size, rows * n_in.div_ceil(256)).unwrap();
+        let mut runtime = BatchedLinearRuntime::with_layout(context, arena, 4).unwrap();
+
+        // The transposed layout needs the weight turned around; the block
+        // one is ggml's own layout.
+        let bytes = match layout {
+            GpuWeightLayout::Transposed => {
+                crate::vulkan::q8_layout::transpose_q8_0_weight(weight, n_in, n_out)
+            }
+            _ => weight.to_vec(),
+        };
+        // Device memory, the way the model's weights are: a host-visible
+        // buffer on a discrete GPU is system memory, and the kernel would
+        // read the weight over PCIe.
+        let buffer = unsafe { context.upload_device_static(&bytes).unwrap() };
+        let bindings = runtime
+            .ops
+            .bind_weight_buffers_mode_layout(
+                &[buffer],
+                &[GpuWeightFormat::Q8_0],
+                GpuMatmulMode::Prepared,
+                layout,
+            )
+            .unwrap();
+        runtime.ops.write_f32(input_region, input).unwrap();
+        // The ordinary path expects the caller to have quantized the
+        // activation: the kernel reads the Q8_0 bytes and their scales from
+        // the arena.
+        runtime
+            .ops
+            .write_f32(scales, &vec![1.0f32; rows * n_in / 32])
+            .unwrap();
+
+        let record = |commands: &TokenCommands<'_>| {
+            runtime.ops.record_weight_matmul_rows(
+                commands,
+                bindings,
+                input_region,
+                q8,
+                scales,
+                sums,
+                q8k,
+                q8k_scales,
+                &[(output, n_out, n_out * 4)],
+                n_in,
+                rows,
+                n_in,
+            )
+        };
+        let commands = TokenCommands::begin(context).unwrap();
+        record(&commands).unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut values = vec![0.0f32; n_out];
+        runtime.ops.read_f32_into(output, &mut values).unwrap();
+
+        let mut best = f64::INFINITY;
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let commands = TokenCommands::begin(context).unwrap();
+            for _ in 0..5 {
+                record(&commands).unwrap();
+            }
+            commands.submit_and_wait().unwrap();
+            best = best.min(start.elapsed().as_secs_f64() / 5.0);
+        }
+        (values, best)
+    }
+
+    /// The vocabulary projection in the two layouts that keep the host's
+    /// reduction order.
+    ///
+    /// The shapes are the ones the models have: Qwen3.5-0.8B's vocabulary
+    /// matrix is 1024 in and 248320 out, Qwen4-35B-A3B's is 2048 in and
+    /// 151936 out.
+    #[test]
+    #[ignore = "measures the vocabulary projection's layouts; needs a Vulkan device"]
+    fn the_vocabulary_projection_in_its_two_layouts() {
+        let context = context();
+        let rows = 1usize;
+        for (n_in, n_out, label) in [
+            (1024usize, 248320usize, "Qwen3.5-0.8B"),
+            (2048, 151936, "Qwen4-35B-A3B"),
+        ] {
+            let weight = q8_matrix(n_in, n_out, 1);
+            let input: Vec<f32> = (0..n_in).map(|i| (0.31 * i as f32).sin()).collect();
+            let bytes = n_out * n_in / 32 * 34;
+
+            let (block_values, block_time) = measure(
+                context,
+                rows,
+                &weight,
+                n_in,
+                n_out,
+                &input,
+                GpuWeightLayout::Native,
+            );
+            let (transposed_values, transposed_time) = measure(
+                context,
+                rows,
+                &weight,
+                n_in,
+                n_out,
+                &input,
+                GpuWeightLayout::Transposed,
+            );
+
+            // The transposed layout keeps the host's reduction order, so its
+            // result has to be the block layout's, bit for bit.
+            let mut worst = 0.0f32;
+            let mut first_bad = None;
+            for (index, (a, b)) in block_values
+                .iter()
+                .zip(transposed_values.iter())
+                .enumerate()
+            {
+                let difference = (a - b).abs();
+                if difference > worst {
+                    worst = difference;
+                }
+                if a.to_bits() != b.to_bits() && first_bad.is_none() {
+                    first_bad = Some(index);
+                }
+            }
+            let block_rate = bytes as f64 / block_time / 1e9;
+            let transposed_rate = bytes as f64 / transposed_time / 1e9;
+            eprintln!(
+                "vocab {label} {n_in}x{n_out}: \
+                 block {:.4} ms = {block_rate:.1} GB/s, \
+                 transposed {:.4} ms = {transposed_rate:.1} GB/s, \
+                 transposed is {:.2}x the block, worst_max_abs={worst:.3e}, first_bad={first_bad:?}",
+                block_time * 1e3,
+                transposed_time * 1e3,
+                block_time / transposed_time,
             );
         }
     }
