@@ -1405,9 +1405,9 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
 
-- [ ] **2 个 oracle builder 在 x86-64 上编的还是 SSE2 oracle** — 名单在
+- [ ] **1 个 oracle builder 不在共享的标量开关上** — 名单在
       `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 里（每条带理由）：
-      `iq_types` / `lfm2moe`。x86-64 的 SSE2 是基线且 ggml 自己的
+      `iq_types`。x86-64 的 SSE2 是基线且 ggml 自己的
       `<immintrin.h>` 会把 `__SSE2__` 定义回来 ⇒ 命令行的 `-U__SSE2__` 是空的，
       这些构建里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 走的仍是 SSE2 的
       f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
@@ -1419,9 +1419,8 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       [COMPLETED_NOTES §4.92](COMPLETED_NOTES.md)），**默认档不动**
       （默认档是那些记录取数时的构建，换默认等于换掉基准）⇒ 记录仍可复现，
       而「标量模式」这个调试参照变成真的标量。
-      `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel），不改。
-      `lfm2moe` 的标志是 **MSVC 那一套**（`/fp:precise`）⇒ 共享 helper 的
-      GCC 风格标志套不上。
+      `iq_types` 是**故意**按主机 ISA 构建的（`GGML_NATIVE=ON` ⇒ 比的就是同 ISA
+      的 kernel：x86 上比 x86 AVX2，aarch64 上比 ARM NEON），不改。
       详见 [COMPLETED_NOTES §4.87](COMPLETED_NOTES.md)。
 ---
 

@@ -7044,3 +7044,80 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
 ⇒ 同一个 token 数的抬高还带来一个连带后果：**启用 tiled 的门槛跟着涨**
 （`rows >= Q4_K_TILE_TOKENS`）⇒ 那个设备测试的行数从 33 改成 **65**（两个 tile 块 +
 一行尾巴，与旧参数下「2×16+1」的覆盖意图一样）。
+
+### 4.101 名单上最后那条「标志是 MSVC 那一套」是**症状**不是原因：那个脚本在别的编译器上**根本编不出来**
+
+`EXCEPTIONS` 里最后一条非故意的例外是 `lfm2moe`，理由写的是「它的标志是 MSVC
+那一套 ⇒ 共享 helper 的 GCC 风格标志套不上」⇒ 读起来像**环境差异** ⇒ 于是它
+一直单列 ⇒ 名单就永远停在这儿。
+
+⇒ **把那条理由当真的，去读那个脚本**：
+
+```sh
+-DCMAKE_C_FLAGS_RELEASE="/fp:precise" \
+-DCMAKE_CXX_FLAGS_RELEASE="/fp:precise" \
+```
+
+⇒ `/fp:precise` 是 **MSVC 的拼法** ⇒ gcc 不认 ⇒ **gcc 直接拒绝这个 flag**
+⇒ ⇒ ⇒ **这个脚本在非 MSVC 的机器上根本编不出来** ⇒ ⇒ ⇒ 什么「共享 helper 的
+GCC 风格标志套不上」——**它自己的 GCC 风格拼法也没有** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ 而它的 README 早就写清楚了：**真正承重的标志是 ggml 的 ISA 开关**
+（`GGML_AVX2=OFF` / `GGML_FMA=OFF` / `GGML_F16C=OFF` + `GGML_NATIVE=OFF` ✓），
+`/fp:precise` 只是「不许把 `a*b+c` 合成 FMA」这条契约的 **MSVC 拼法** ✓ ⇒
+gcc/clang 的同一契约叫 **`-ffp-contract=off`** ✓ ⇒ ⇒ **而共享 helper 已经带了它** ✓.
+
+⇒ ⇒ **所以真正缺的不是「MSVC 那一份标志」，是「helper 自己只会一种拼法」**
+⇒ ⇒ 这是本轮主题（N 份口径 ⇒ N 个会漂的地方）的最后一处残留 ✓：
+**helper 少了 MSVC 这一份** ✓ ⇒ ⇒ ⇒
+
+⇒ **改法**：helper 按编译器给三套拼法 ✓：
+
+| 编译器 | 第 1 行（源码层开关要的定义 + 不许合成 FMA） | 第 2 行（关自动向量化） |
+| --- | --- | --- |
+| MSVC (`cl.exe`) | `/U__ARM_NEON /U__ARM_NEON__ /DGGML_RMI_NO_SSE2 /fp:precise` | `/Qvec-` |
+| clang（含 clang-cl） | `-U__ARM_NEON -U__ARM_NEON__ -DGGML_RMI_NO_SSE2 -ffp-contract=off` | `-fno-vectorize -fno-slp-vectorize` |
+| gcc | 同上 | `-fno-tree-vectorize` |
+
+⇒ **clang-cl 归 clang 那一档** ✓ —— 它的横幅里写着 `Target: ...-msvc` ✓，但它
+**认 gcc 风格的 flag** ✓ ⇒ ⇒ 用 MSVC 那套反而会坏 ✓ ⇒ ⇒ 所以判据是「横幅里有没有
+`Microsoft`」✓（`cl.exe --version` 仍然先打自己的横幅 ✓）。
+
+⇒ `lfm2moe` 那边：`/fp:precise` 改成**按编译器选** ✓，并接上共享开关 ✓。
+
+⇒ ⇒ **复现检查**：**gcc 上 helper 的输出与改前逐字相同** ✓ ⇒ ⇒ ⇒ 现在在共享
+开关上的 27 个 builder 的构建**一个字节都不受影响** ✓ ⇒ ⇒ （MSVC 那一档是新
+加的分支 ⇒ 不影响任何现有路径 ✓）。
+
+⇒ ⇒ **还有一件要说清楚的事**：`CMAKE_C_FLAGS_RELEASE` 是**设置**而不是**追加** ⇒
+⇒ 它会**替换掉** cmake 默认的 release 标志（gcc 的 `-O3 -DNDEBUG` / MSVC 的
+`/O2 /Ob2 /Oi`）⇒ ⇒ ⇒ **记录用的那次构建是「无优化」编出来的** ✓ ⇒ ⇒ ⇒ ⇒
+⇒ 所以移植到 gcc 时**必须保持同一个优化级别**（`-O0` ⇒ 等价）✓ ⇒ ⇒ ⇒ 不然
+「同一份记录」就不是同一份了 ✓ ⇒ ⇒ ⇒（这一条写进了脚本的注释 ✓）。
+
+⇒ ⇒ **实测**（2026-12-30，x86-64 / gcc，pin `749f688f`）：`lfm2moe` 的标量构建
+⇒ 缓存里 `CMAKE_C_FLAGS` 有 `-DGGML_RMI_NO_SSE2` ✓、`GGML_NATIVE` / `GGML_AVX2` /
+`GGML_FMA` / `GGML_AMX` / `GGML_SSE42` / `GGML_CPU_ALL_VARIANTS` 全 `OFF` ✓ ⇒
+预处理后的 TU 里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 的 SIMD 调用数
+**0 / 0** ✓ ⇒ **真的是标量** ✓ ⇒ ⇒ （这脚本之前在本机**连编都编不出来** ✓）。
+
+⇒ ⇒ **顺带修掉名单上唯一剩下的那条理由**：`iq_types` 那条写的是「recorded on
+aarch64, an SSE2 oracle on x86-64」⇒ ⇒ ⇒ 而它的 README 说得很清楚：它**故意**
+用 `GGML_NATIVE=ON` 比**同 ISA** 的 kernel ⇒ ⇒ ⇒ **x86 上比的是 x86 AVX2** ⇒ ⇒ ⇒
+⇒ ⇒ **「SSE2 oracle」这个说法是抄错的** ⇒ ⇒ ⇒ 改成查过的说法 ✓ ⇒ ⇒ census 的
+措辞也从「SSE2 oracle」改成「不在共享开关上」✓（例外项未必是 SSE2 的 ✓）。
+
+⇒ ⇒ **名单**：28 个 oracle builder，**27 个**在共享开关上 ⇒ 剩 1 条例外
+（`iq_types`，**故意**的 ✓）⇒ ⇒ ⇒
+
+⇒ ⇒ **教训**：**「在这个环境上编不出来」本身就是一个 bug** ⇒ ⇒ 它却被记成
+「环境不一样」的例外 ⇒ ⇒ ⇒ 而 §4.93 已经说过：**例外一旦写成「大概是这样」，
+它就会变成「谁都不用去看」的理由** ⇒ ⇒ ⇒ 两个教训叠在一起就是这一条 ⇒ ⇒ ⇒
+⇒ ⇒ ⇒ **所以每条例外的理由都该是「查过之后」写下来的，而且要能回答
+「那它为什么不接？」** ⇒ ⇒ ⇒ —— `lfm2moe` 的答案不是「不接」，是「**接不了**」
+⇒ ⇒ ⇒ 而「接不了」是可以修的 ✓ ⇒ ⇒ ⇒
+
+**关联**：`tools/oracle/shared/scalar_oracle.sh`、
+`tools/oracle/lfm2moe/build_lfm2moe_oracle.sh`、`scripts/oracle_scalar_audit.py`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/TODO.md`
+（名单由 2 改成 1 ✓）。
