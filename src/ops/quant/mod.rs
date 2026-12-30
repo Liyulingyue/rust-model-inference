@@ -929,10 +929,31 @@ pub unsafe fn vec_dot_iq4_xs_q8k_avx2_direct(iq4xs_data: &[u8], q8k: &[BlockQ8K]
     self::avx2_k::vec_dot_iq4_xs_q8k_avx2(iq4xs_data, q8k)
 }
 
+/// Whether the aarch64 Q3_K dotprod fast path is explicitly enabled.
+///
+/// The dotprod kernel follows llama.cpp's 16-element span grouping and is
+/// faster on Apple Silicon, but it is not bit-identical to the scalar,
+/// AVX2, and Vulkan Q3_K order. Keep the bit-exact NEON kernel as the
+/// default so existing Q3_K models do not silently change output; callers
+/// that want the throughput path opt in with `RMI_Q3K_NEON_DOTPROD=1`
+/// before the process starts.
+#[inline]
+pub(crate) fn q3k_neon_dotprod_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_Q3K_NEON_DOTPROD").is_some())
+}
+
 pub fn vec_dot_q3k_q8k(q3k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_q3k_q8k_avx2(q3k_data, q8k) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() {
+        if q3k_neon_dotprod_enabled() && std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { self::neon_k::vec_dot_q3k_q8k_neon_dotprod(q3k_data, q8k) };
+        }
+        return unsafe { self::neon_k::vec_dot_q3k_q8k_neon(q3k_data, q8k) };
     }
     vec_dot_q3k_q8k_scalar(q3k_data, q8k)
 }
