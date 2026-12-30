@@ -311,6 +311,41 @@ jobs:
       - name: The architecture registry matches the code
         run: python3 scripts/arch_audit.py --check
 
+  doc-claim-audit:
+    name: document claims audit
+    # The documents quote a lot of facts about the tree: how many lines a
+    # file has, where a function lives, how wide a scratchpad buffer is,
+    # how many oracle builders there are. Every one of those was measured
+    # once, by hand, and then left there -- and they rot:
+    #
+    # * `REFACTOR_PLAN.md` §1's GPU table had 11 of 12 rows wrong
+    #   (`src/vulkan/ops.rs` claims 15059 lines and has 28254);
+    # * `MODEL_ORGANIZATION.md` §9.4's size table had 10 of 10 rows wrong;
+    # * `src/app/cli.rs` and `src/app/text.rs` were split into directories,
+    #   so every `path:line` pointer that named them was a dead pointer;
+    # * `REFERENCE_IMPLEMENTATIONS.md` said "~26 oracle builders" and
+    #   listed 11 scripts as delegating to `qwen35/build_qwen35_oracle.sh`,
+    #   of which 2 delegate.
+    #
+    # The check compares the documents against the tree: line counts, the
+    # `path:line` pointers, every local `max_n_in` (a local that is wider
+    # than the canonical expression is a heap corruption), the oracle
+    # builder census, and the shape of every markdown table.
+    #
+    # Like the audits above, this job reads documents; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request
+    # does not run it. Any change under `src/` does -- which is the case
+    # that matters, because the code is what drifts. (A pull request that
+    # only rewrites a document's numbers is not caught by CI; run
+    # `scripts/doc_claim_audit.py --check` locally for that.)
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The documents' claims match the tree
+        run: python3 scripts/doc_claim_audit.py --check
+
   oracle-scalar-audit:
     name: oracle scalar build audit
     # A "scalar oracle" is a llama.cpp / ggml build whose vector layers are

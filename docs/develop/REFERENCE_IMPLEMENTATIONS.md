@@ -91,11 +91,11 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   比较用 `f32::from_bits` 原始位，但**断言的是第一个分叉点的量级**而不是逐位相同 ——
   见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §2.2）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；
   MiniCPM5 `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
-- **仓库里编 llama.cpp 的 oracle 构建脚本有 ~26 个**（不是 10 个），按「ISA 开关从哪来」
-  分四类（2026-12-08 全树复查）：
-  1. **委托 `qwen35/build_qwen35_oracle.sh`**：`ernie_image` / `gemma4`（两个）/
-     `holo4-27b` / `jina_bert_v2` / `longcat` / `mellum` / `nanbeige` / `qwen_drive` /
-     `qwen_image_2_1` / `sage_a15`。**委托关系是关键**：`qwen35` 的脚本把 build 目录
+- **仓库里编 llama.cpp 的 oracle 构建脚本有 22 个**（不是 10 个；2026-12-30 实测，
+  由 `scripts/doc_claim_audit.py` 对账），按「ISA 开关从哪来」
+  分四类（2026-12-08 全树复查；**四类互不排斥**，一个脚本可能同时落在两类里）：
+  1. **委托 `qwen35/build_qwen35_oracle.sh`**：`holo4/27b` / `sage_a15`（两个）。
+     **委托关系是关键**：`qwen35` 的脚本把 build 目录
      留在 `$work/build`，后续脚本复用同一个目录 ⇒ `-DGGML_AVX2=OFF` 这些留在
      `CMakeCache.txt` 里跟着走。
   2. **共享脚本** `shared/build_llama_oracle.sh`：自带全套。

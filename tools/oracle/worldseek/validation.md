@@ -25,9 +25,9 @@ image+text (using `--image-prompt`, defaulting to the first text prompt).
 
 | Case | oracle vs rust cosine | max-abs | note |
 |---|---|---|---|
-| text `task: search result | query: a cat lying on a keyboard` | 0.999430 | 0.004562 | pinned oracle; trunk oracle gives 0.999389 / 0.004509 |
-| text `title: none | text: the quick brown fox jumps over the lazy dog` | 0.999507 | 0.003609 | Q3_K/Q4_K lossy |
-| text `task: question answering | query: What is the capital of France?` | 0.999592 | 0.003401 | Q3_K/Q4_K lossy |
+| text `task: search result \| query: a cat lying on a keyboard` | 0.999430 | 0.004562 | pinned oracle; trunk oracle gives 0.999389 / 0.004509 |
+| text `title: none \| text: the quick brown fox jumps over the lazy dog` | 0.999507 | 0.003609 | Q3_K/Q4_K lossy |
+| text `task: question answering \| query: What is the capital of France?` | 0.999592 | 0.003401 | Q3_K/Q4_K lossy |
 | text (zh) `中文测试：今天天气怎么样？` | 0.999461 | 0.004418 | Q3_K/Q4_K lossy |
 | image-only | 0.999788 | 0.002839 | `gemma4v` tower, borrowed Q3_K/Q4_K weights |
 | image + text (same prompt as row 1) | 0.999651 | 0.003547 | full multimodal path |

@@ -3946,7 +3946,7 @@ TODO-002 估的是「decode +5-8% ETE」，实测 decode +12%、prefill +37%。
 
 | 档 | 什么时候用 | 判据 |
 |---|---|---|
-| **strict**（逐值） | 两侧是**同一份权重**（F32/F16 权重 + F32 KV） | greedy ID 相同 ∧ `max|Δ| ≤ 0.001 + 0.0001×peak` ∧ `RMSE ≤ 0.00001 + 0.0001×rms` |
+| **strict**（逐值） | 两侧是**同一份权重**（F32/F16 权重 + F32 KV） | greedy ID 相同 ∧ `max\|Δ\| ≤ 0.001 + 0.0001×peak` ∧ `RMSE ≤ 0.00001 + 0.0001×rms` |
 | **lossy**（分发等效） | 两侧走的**不是同一套算术**（打包/BF16 权重的激活舍入、F16 KV 的舍入、原生激活与 scale 算术 vs ggml 的 kernel） | 决策等价 ∧ 分布距离有界（余弦 ≥ 0.85） |
 
 **为什么**：两侧**走的不是同一套算术**（同一个 GGUF，但打包/BF16 权重要舍入或量化激活、
@@ -7185,3 +7185,69 @@ assertion `left == right` failed: iq2_xxs: AVX2 must match llama.cpp oracle bit-
 两个 oracle 的分工）、`tools/oracle/qwen3/validation.md`（1 bit 的三条腿对照）、
 `src/ops/quant/mod.rs`（新增 dequant 的逐位对照）、
 `docs/develop/TODO.md`（TODO-130 改写成「kernel 已排除之后，问题是什么」）。
+
+### 4.103 文档里那些「手抄的名单 / 手抄的数字」：**一次量完不算数**，得让机器替你对账
+
+roadmap 上那条说「架构注册表那条已经收掉（`scripts/arch_audit.py`），同一次复查里
+量到、但**还没收**的还有五类」⇒ ⇒ 五类是同一件事：**文档对代码的断言** ⇒ ⇒ ⇒
+
+⇒ ⇒ **实测（2026-12-30）**：
+
+① **行数表**：`REFACTOR_PLAN.md` §1 的 GPU 文件表 **11/12 行全错**（`src/vulkan/ops.rs`
+写 15059、实测 **28254**；`src/vulkan.rs` 写 2760、实测 **4319**）；`MODEL_ORGANIZATION.md`
+§9.4 的「尺寸警戒」表 **10/10 全错**（`qwen35/vision/mod.rs` 写 2926、实测 **4807**）；
+`ARCHITECTURE.md` 的二进制表（`src/main.rs` 写 470 行、实测 **2306**；`src/bin/server.rs`
+写 992 行、实测 **3** —— 它已经是个转发壳了）；`REFACTOR_PLAN.md` §4 的 `src/prompt/`
+那一行**漏了一个文件**（`tool.rs`）⇒ ⇒ ⇒ **而条目自己记的数（一周前量的）已经又不对了**
+⇒ ⇒ ⇒ **一天就漂了 832 行** ⇒ ⇒ ⇒
+
+② **`path:line` 定位**：`src/app/cli.rs` 与 `src/app/text.rs` **已经拆成目录** ⇒
+`ARCHITECTURE.md` 4 处、`PREFILL_ABSTRACTION.md` 3 处、`GGUFRS.md` 1 处全是死指针 ⇒
+⇒ 而 `main.rs:106` 指的是**注释**（真正的调用在 `src/app/text/template_cli.rs:151`）⇒
+
+③ **`max_n_in` 硬约束**：19 处里只有 **5 处**是规范式本身 ⇒ ⇒ 其余 14 处**全都更小**
+（或是那个模型特有的宽度）⇒ ⇒ ⇒ 逐处量过，没有越界 ⇒ ⇒ ⇒ **但反过来写就是堆损坏**
+⇒ ⇒ ⇒ 判据只能是「每一项都不比规范式宽」，而「这个少一项安不安全」**机器判不了** ⇒ ⇒ ⇒
+
+④ **oracle 构建脚本**：文档写「~26 个」、「委托 `qwen35/build_qwen35_oracle.sh` 那一类
+点了 11 个」⇒ ⇒ 实测 **22 个**、委托的只有 **2 个**（`holo4/27b`、`sage_a15`）⇒ ⇒ ⇒
+⇒ ⇒ **文档里那条「委托 ⇒ 复用同一个 build 目录 ⇒ ISA 开关跟着走」的推理链不成立** ⇒
+
+⑤ **markdown 表格的列数**：**31 行**与表头不一致 ⇒ ⇒ 其中 `SUPPORTED_MODELS.md` 的 4 行
+**根本是放错了表**（模型行掉在 3 列的「明确不支持」表后面 ⇒ 在 GitHub 上渲染成乱码）⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ **改法**：一个脚本 `scripts/doc_claim_audit.py`，五道检查，各自一份 baseline；
+CI 一个作业（`doc-claim-audit`）⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ **顺带结掉一条早就过期的 roadmap 条目**：「`tools/` 下还有 13 个测试文件从来没被
+CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**（`tools_test_audit.py` 报
+127/127）⇒ ⇒ ⇒ ⇒ ⇒ **又是一个「量了一次就没人再看」的数字** ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ **教训一**：**一次量完不算数** ⇒ ⇒ 「量一次、写下来」这个做法**本身不够** ⇒ ⇒
+⇒ ⇒ ⇒ **要的是「每次都量」** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ **教训二**：**文档里的断言分两种，一种机器判得了，一种判不了** ⇒ ⇒ ⇒
+「行数」「文件在不在」「符号还在不在」「表格几列」「构建脚本几个」**都能判** ⇒ ⇒ ⇒
+⇒ ⇒ 「这个 `max_n_in` 少一项安不安全」**判不了** ⇒ ⇒ ⇒ ⇒ ⇒ **后者只能逐条写下判断**
+（baseline 里 15 条，每条带理由）⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **这跟 `default_audit.py` 一个形态**：
+机器判得了的判，判不了的写下来 ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ **教训三**：**检查脚本第一次跑就红几十条是正常的** ⇒ ⇒ 那不是它坏了，
+是它在报**既有的**漂移 ⇒ ⇒ ⇒ ⇒ ⇒ **先把文档改对，再让脚本绿** ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ **还有一条**：CI 的 `paths-ignore` 把 `**.md` 排掉了 ⇒ ⇒ ⇒ 所以
+**「只改文档里的数字」的 PR，CI 不会跑这道门** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **本地要自己跑**
+`scripts/doc_claim_audit.py --check` ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ **教训四**：**不是所有断言都能用「精确相等」判** ⇒ ⇒ ⇒ **行数是易变的**
+⇒ ⇒ ⇒ 这个 PR 开着的时候，另一个 PR 落地了，给 `src/vulkan/ops.rs` 加了 **294 行**
+⇒ ⇒ ⇒ ⇒ ⇒ 精确相等会把**与文档毫无关系的 PR** 也变成红的 ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+⇒ ⇒ ⇒ ⇒ ⇒ **判据要按「这个数是用来干什么的」定** ⇒ ⇒ ⇒ ⇒ ⇒ 这些数是用来比
+1500 行警戒线的 ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **所以容差取 5%（至少 20 行）** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **谎报（差上万行）照样被抓** ✓ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+⇒ ⇒ ⇒ ⇒ ⇒ **而「该不该顺手把数字改精确」仍然是人的判断** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+
+**关联**：`scripts/doc_claim_audit.py`、`.github/workflows/ci.yml`（`doc-claim-audit` 作业）、
+`docs/develop/REFACTOR_PLAN.md`、`docs/develop/MODEL_ORGANIZATION.md`、
+`docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
