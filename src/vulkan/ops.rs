@@ -20906,7 +20906,10 @@ mod tests {
         let weight = super::synthetic_weight(format, width, outputs);
         let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
         let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
         // The activation is the Q8_K one the K-quant kernels read: one byte
         // per element, and one F32 scale per 256-element block.
@@ -21072,7 +21075,10 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
         let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21561,7 +21567,10 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::F16, width, outputs);
         let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::F16])
             .unwrap();
@@ -21620,7 +21629,10 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
         let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21705,6 +21717,93 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// Measure the same kernel with the weight in host memory and in device
+    /// memory, so the basis of a probe's number is visible.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_weight_memory_basis_of_a_probe() {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        for (width, outputs) in [(1024usize, 1024usize), (1024, 4096)] {
+            let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+            let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
+            let mut q8 = vec![0; width];
+            let mut scales = vec![0.0; width / 32];
+            crate::ops::quantize_q8_0_into(
+                &(0..width)
+                    .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                    .collect::<Vec<_>>(),
+                width,
+                &mut q8,
+                &mut scales,
+            );
+            let packed: Vec<f32> = q8
+                .chunks_exact(4)
+                .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                .collect();
+            let bytes = width * outputs * 34 / 32;
+            for basis in ["host", "device"] {
+                // One ops per basis: a second binding on the same ops
+                // exhausts its descriptor pool.
+                let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                ops.write_f32(layout.q8, &packed).unwrap();
+                ops.write_f32(layout.scales, &scales).unwrap();
+                let buffer = if basis == "host" {
+                    unsafe { context.upload_static(&weight) }.unwrap()
+                } else {
+                    unsafe { context.upload_device_static(&weight) }.unwrap()
+                };
+                let bindings = ops
+                    .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+                    .unwrap();
+                let (push, _) = matmul_rows_push(
+                    layout.size,
+                    &context.limits,
+                    bindings,
+                    layout.q8,
+                    layout.scales,
+                    None,
+                    &[(layout.output, outputs, outputs * 4)],
+                    width,
+                    1,
+                    width,
+                )
+                .unwrap();
+                // The cooperative kernel is the one decode runs.
+                let grid =
+                    matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits)
+                        .unwrap();
+                let mut best = f64::MAX;
+                for _ in 0..REPEATS {
+                    let started = std::time::Instant::now();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    for _ in 0..DISPATCHES {
+                        unsafe {
+                            commands.bind(
+                                ops.pipelines[Q8_MATMUL_COOPERATIVE],
+                                context.pipeline_layout,
+                                &[bindings.descriptor_set],
+                                bytemuck::cast_slice(&push),
+                            );
+                            commands.dispatch(grid[0], grid[1], grid[2]);
+                            ops.barrier(&commands);
+                        }
+                    }
+                    commands.submit_and_wait().unwrap();
+                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                }
+                let micros = best / DISPATCHES as f64;
+                eprintln!(
+                    "[basis] {width}x{outputs} {basis}: {micros:.1}us ({:.0} GB/s)",
+                    bytes as f64 / micros / 1.0e3
+                );
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
+        }
+    }
+
     /// Time the K-quant projection kernels on one shape.
     ///
     /// TODO-150: every K-quant kernel stages the activation in shared memory
@@ -21733,7 +21832,10 @@ mod tests {
             let weight = super::synthetic_weight(format, width, outputs);
             let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
             let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-            let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+            // The weight goes into device memory: a host-visible buffer is
+            // system memory on a discrete GPU, so the kernel would read the
+            // weight over PCIe and the number would be the bus's.
+            let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
             let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
             // The activation is one byte per element with one F32 scale per
             // 256 elements. The kernel only reads them, and the timing does
@@ -21930,7 +22032,10 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
         let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
