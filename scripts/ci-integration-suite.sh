@@ -226,6 +226,8 @@ unlimited_ocr_cli
 unlimited_svg_cli
 vibevoice_encoder_reference
 vibevoice_llm_reference
+worldseek
+worldseek_http
 yue2_cli_routing
 yue2_reference
 z_image_reference
