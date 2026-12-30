@@ -21,8 +21,10 @@ git -C "$work/llama.cpp" apply "$scripts/sage_a15/sequential-trace.patch"
 # in `tools/oracle/shared/scalar_oracle.sh`.
 cflags="-ffp-contract=off -U__ARM_NEON -U__SSE2__"
 cxx_flags="-DRMI_QWEN35_SCALAR_SOFTMAX -ffp-contract=off -U__ARM_NEON -U__SSE2__"
+isa=
 if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
     scalar_flags=$(sh "$scripts/shared/scalar_oracle.sh" "$work/llama.cpp" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
     cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
     cxx_flags="$cxx_flags $cflags"
 else
@@ -30,6 +32,7 @@ else
 fi
 cmake -S "$work/llama.cpp" -B "$work/build" \
     -DCMAKE_C_FLAGS="$cflags" \
-    -DCMAKE_CXX_FLAGS="$cxx_flags"
+    -DCMAKE_CXX_FLAGS="$cxx_flags" \
+    $isa
 cmake --build "$work/build" --target llama-eval-callback llama-tokenize --parallel "${RMI_BUILD_JOBS:-4}"
 printf '%s\n' "$work/build/bin/llama-eval-callback"

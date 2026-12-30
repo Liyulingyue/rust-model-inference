@@ -36,6 +36,11 @@
 #     every kernel. That drifts roughly 2 ULP per dot product, which is
 #     enough to move a greedy argmax.
 #
+# The builder's *own* ISA list stays where it is: every knob in this list is
+# `=OFF`, so a builder that lists some of them itself ends up with the union
+# of the two -- never less strict than this list. A builder that forgets one
+# knob therefore cannot make its scalar build drift away from the others.
+#
 # On aarch64 NEON is part of the base ISA and cannot be switched off, so
 # ggml always takes its ARM kernels; the repository picks its kernels at
 # *runtime* and ggml at *compile* time. The `-U__ARM_NEON` flag is what
@@ -62,7 +67,22 @@ if [ "$mode" != scalar ]; then
     exit 0
 fi
 
-cflags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
+cflags="-U__ARM_NEON -U__ARM_NEON__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
+# No `-U__SSE2__` here on purpose.
+#
+# It used to be needed before the source switch existed: the flag alone could
+# not take ggml's SSE2 layer off (ggml's own `<immintrin.h>` defines
+# `__SSE2__` again), so it only ever papered over the *other* TUs. Now that
+# the layer is switched off in the source, the flag has no numeric effect on
+# anything that matters: llama.cpp's own code has **no** `__SSE2__` tier (the
+# only users of the macro in the tree are the vendored libraries), and ggml's
+# layer is governed by `GGML_RMI_NO_SSE2`.
+#
+# Keeping it is not harmless: the vendored miniaudio picks its MP3 SIMD path
+# by architecture rather than by macro, so with `-U__SSE2__` its own check
+# fails ("MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled") and every
+# builder that needs an mtmd tool cannot compile.
+#
 # The auto-vectorizer flags are compiler-specific: clang and gcc spell them
 # differently.
 if "${CC:-cc}" --version | grep -qi clang; then
@@ -71,7 +91,11 @@ else
     autovec="-fno-tree-vectorize"
 fi
 
-isa="-DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF"
+# `GGML_NATIVE=OFF` has to be in the list: it is what stops cmake from
+# passing `-march=native`, and without it the *base* translation unit still
+# compiles ggml's `#if defined(__AVX2__)` branches -- the ISA knobs below
+# only govern ggml's *extra* variants, not the base one.
+isa="-DGGML_NATIVE=OFF -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF"
 isa="$isa -DGGML_F16C=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF"
 isa="$isa -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF"
 isa="$isa -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF"
