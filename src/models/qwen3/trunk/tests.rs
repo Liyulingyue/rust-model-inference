@@ -393,11 +393,22 @@ pub(super) fn deterministic_session_model(n_ctx: usize) -> Qwen3Model {
     }
 }
 
+/// Search-ASR's MoE decoder has to reach the device in both phases: the
+/// prefill's batched rows and the decode's single row.
+///
+/// This used to be `#[ignore = "requires Vulkan hardware"]`, which meant CI
+/// never ran it -- and CI *has* a Vulkan ICD (Lavapipe). A device path whose
+/// only test never runs can rot silently, so it now skips only when there is
+/// no device at all, and CI runs it on Lavapipe.
 #[cfg(feature = "vulkan")]
 #[test]
-#[ignore = "requires Vulkan hardware"]
 fn search_asr_moe_prefill_and_decode_use_device() {
     use crate::compute::ComputePolicy;
+    crate::ops::float::enable_gpu();
+    if crate::ops::get_vulkan_context().is_none() {
+        eprintln!("no vulkan context; skip");
+        return;
+    }
     let mut model = deterministic_session_model(16);
     model.config.architecture = "qwen3vlmoe".into();
     model.config.moe = Some(crate::core::loader::Qwen3MoeConfig {

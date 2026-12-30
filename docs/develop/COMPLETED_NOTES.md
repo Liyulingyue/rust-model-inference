@@ -7251,3 +7251,56 @@ CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**
 `docs/develop/REFACTOR_PLAN.md`、`docs/develop/MODEL_ORGANIZATION.md`、
 `docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
+
+### 4.104 合并只看文本，所以「丢架构 / 丢测试 / 测试丢了属性」都得让机器对账；Search-ASR 的设备测试从 `#[ignore]` 改成「没有设备就跳过」
+
+两条一起结掉：TODO-120（架构表 / 白名单的漂移在旧分支合并时抓不到）与
+TODO-123（Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它）。
+
+**TODO-120 ⇒ `scripts/merge_drift_audit.py` + CI 作业 `merge-drift-audit`**
+
+合并 `codex/search-asr` 时三类损失都出现过，而且**都不是冲突**：
+
+- **架构表少一行**：架构名是分散在 `src/main.rs` 的 `dispatch_audio_arch`、
+  `src/app/server/mod.rs` 的后端选择、`docs/develop/SUPPORTED_MODELS.md` 的架构列里的
+  字符串；main 只改一处，旧分支的其它表不会自己长。
+- **同名测试只留一边**：两边落在同一个冲突块里。
+- **测试丢了属性**：冲突块共同前缀里的 `#[test]` 只能给一侧 ⇒ 另一侧的函数
+  **编译照过、一次都不跑**，没有任何信号。
+
+脚本对 base ref（本仓库默认 `origin/main`）对账两件事：base 在那几张表里提到过的每个
+架构名，这里仍然要提到；base 标了 `#[test]` 的每个函数，这里仍然要**带测试属性**地
+存在。故意丢弃的写进 `ALLOWED_DROPS` 并带理由（其它审计的 baseline 形态），baseline
+里已经不再发生的条目会被报成 stale。
+
+**门是真门（三种漂移各模拟一次）**：删掉 `src/app/server/mod.rs` 里 `"qwen3vl"` 的全部
+出现 ⇒ 报 `architecture 'qwen3vl' is in origin/main but not here`；摘掉一个测试的
+`#[test]` ⇒ 报 `is no longer marked as a test`；整段删掉一个测试函数 ⇒ 报
+`the test ... is gone`。本分支在合并后的干净状态是 0 架构丢弃、0 测试丢弃。
+
+**TODO-123 ⇒ 设备测试进 CI**
+
+`search_asr_moe_prefill_and_decode_use_device` 原来是
+`#[ignore = "requires Vulkan hardware"]`，而 CI 其实有 lavapipe ⇒ 这条路径可以静默
+烂掉。改成仓库里已有的写法（`operator_pipelines_are_shared`）：`enable_gpu()` 之后
+没有 Vulkan context 就 `eprintln!("no vulkan context; skip"); return;`，并给 vulkan job
+加一步在 lavapipe 上跑它——libtest 在过滤器匹配不到任何测试时也会成功，所以那一步用
+`test result: ok. 1 passed;` 断言它**真的跑了**。
+
+实测三种情形：Intel 核显（`prompt=14 decode=12 tokens=[4, 7, 7]`）、lavapipe（同上）、
+无设备（打印 `no vulkan context; skip`）——前两种通过、第三种跳过。TODO-123 的第 ③ 问
+（仓库里其它 `requires Vulkan hardware` 的 ignored 测试）现在只剩这一条，已改掉；
+`grep -rn "requires Vulkan hardware" src/` 为空。
+
+**教训一**：**git 合并的是文本，不是语义**。同名测试 + 共同前缀里的 `#[test]`
+会产出一个「能编译、永远不跑」的测试——这比丢掉测试更坏，因为它看起来还在。
+
+**教训二**：**属性归属是纯语义的事，文本上看不出来** ⇒ 只能机器对账：拿 base 的
+`#[test]` 集合去比这里的属性块，而不是比函数名在不在。
+
+**教训三**：**一条 `#[ignore]` 的设备测试等于零覆盖**，而 CI 往往已经有软件 ICD；
+「没有设备就 skip」比 `ignore` 好，因为它把「跑不跑」交给环境而不是交给人。
+
+**关联**：`scripts/merge_drift_audit.py`、`.github/workflows/ci.yml`
+（`merge-drift-audit` 作业与 vulkan job 的 Search-ASR 步骤）、
+`src/models/qwen3/trunk/tests.rs`（`search_asr_moe_prefill_and_decode_use_device`）。

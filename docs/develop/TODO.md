@@ -1291,16 +1291,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       Qwen3-Omni 那一侧连说明都没有。
       **要做什么**：重跑这两个模型的 oracle（真权重 + CLI/HTTP），把新旧数值记进
       `tools/oracle/`；超容差就连标注一起改。详见 TODO-119。
-- [ ] **架构表 / 白名单的「漂移」在旧分支合并时抓不到** ——
-      架构名是字符串枚举，分散在 `src/main.rs` 的 `dispatch_audio_arch`、
-      `src/app/server/mod.rs` 的后端选择、`mel_encoder.rs` 的 `audio_linear_type_allowed`、
-      `SUPPORTED_MODELS.md` 的架构列。main 新增一个架构时，旧分支的这些表**不会自动
-      跟着长** ⇒ 合 main 时必须**手工**保留（Search-ASR 分支自己合 main 的提交标题
-      就写着「retaining Cohere and Omni coverage」）。
-      更阴的一类：**同名**测试函数被 git 混进同一冲突块；共同前缀里的 `#[test]`
-      只能给到一侧 ⇒ 另一侧的测试**根本没有测试属性**，**编译照过但一次都不会跑**。
-      **要做什么**：合并检查清单（架构表 + 白名单逐项核对 + 同名测试的属性归属），
-      或者把架构枚举集中到单一来源。详见 TODO-120。
 - [ ] **Search-ASR 的端到端验证欠账 + search 工具循环没实现** ——
       #355 自带的 oracle 记录写明：**完整 63 GB 转换、CLI/HTTP 生成、F16/Q8_0 mmproj
       运行时、GPU 和 Search 工具循环都未验证**。
@@ -1325,19 +1315,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **要做什么**：① 复现并定位（拿到 abort 的栈）；② 改成 `read_unaligned` 或让
       偏移保证对齐；③ 或把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进
       CI 的 aarch64 job（作者的建议是**另开 PR**）。详见 TODO-122。
-- [ ] **Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它** ——
-      #355 的 `475a687e` 给音频塔（`conv3d_tiled` 卷积 + 设备注意力 + 设备线性层）
-      与 MoE 专家投影加了设备路径，**自动化测试只有一个**：
-      `search_asr_moe_prefill_and_decode_use_device`，标着
-      `#[ignore = "requires Vulkan hardware"]` ⇒ **CI 一次都不会跑它**。
-      ⇒ 这条路径**可以静默地烂掉**：改了 shader、改了 `try_conv3d`/`try_attention`
-      的调用参数、改了 LinearExecutor 的绑定顺序 ⇒ **CI 全绿**，真机上才炸。
-      而 CI 里其实**有**可用的 Vulkan ICD（lavapipe，软件光栅化；仓库里
-      `vulkan::nemotron_h` 的设备测试就在那档 job 里跑）⇒ 这条测试本可以在 CI 上跑。
-      **要做什么**：① 让它进某个 job 的过滤器；② 或者改成「没有设备就 skip」而不是
-      `ignore`（仓库里 `operator_pipelines_are_shared` 就是这个写法）；③ 顺带把其它
-      `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在 lavapipe 上跑。
-      详见 TODO-123。
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
       缺的是 **TTS 家族的「档位之间怎么排」**：这类模型的输出是波形，而帧数 / RMS /
@@ -5486,44 +5463,6 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 
 **触发时机**：Search-ASR 合并之后立刻 —— 这是共享路径的回归债，不能只算在新模型头上。
 
-### TODO-120: 架构表 / 白名单的「漂移」在旧分支合并时抓不到
-
-**现状**（2026-12-16 审阅 Search-ASR PR #355 时查证）：架构名是**字符串枚举**，分散在
-多个文件里：`src/main.rs` 的 `dispatch_audio_arch`（第 121 行，CLI 的 `--audio` 路由）、
-`src/app/server/mod.rs` 的后端选择与 `EmbeddingBackend`、`src/models/qwen3/asr/mel_encoder.rs`
-的 `audio_linear_type_allowed`、`docs/develop/SUPPORTED_MODELS.md` 的架构列。
-
-**证据一（作者自己承认）**：这条分支合 main 的那个提交，标题就写着
-「Merge upstream main into Search-ASR, **retaining Cohere and Omni coverage**」
-⇒ 合 main 时，main 侧的 **cohere 架构**（`cohere_asr_v2`）与 **Omni 覆盖**必须
-**手工**保留下来：`dispatch_audio_arch` 的架构表、
-`architecture_aware_audio_dispatch_preserves_asr` 里的 cohere 断言、
-`src/app/server/mod.rs` 里的 `cohere_transcription_rejects_...` 测试、
-`EmbeddingBackend` 的 `n_threads` 字段。
-
-**证据二（自动合并抓不到的那一类）**：两个**同名**测试函数被 git 混进**同一个**冲突块
-（一边是旧的一参数版 `dispatch_audio_arch`，一边是新两参数版 + cohere 断言）⇒ 只留一边
-就静默丢掉 main 的覆盖。
-
-**证据三（最阴的一类）**：冲突块两侧的测试函数，**共同前缀里的 `#[test]` 只能给到一侧**
-⇒ 另一侧的测试函数**根本没有测试属性**：编译照过，测试**一次都不会跑**。
-（本次手工解冲突时实测到 `asr_audio_route_rejects_images` 与
-`cohere_transcription_rejects_formats_prompts_and_non_greedy_options` 都丢了属性。）
-
-**为什么自动合并抓不到**：git 只看**文本**。新架构只加在 main 的一处 ⇒ 旧分支的
-架构表不会自动跟着长出新架构；测试又恰好同名 ⇒ 冲突块把两边的语义差异混在一起；
-而属性归属是**纯语义**的事，文本上看不出来。
-
-**要做什么**（二选一）：
-1. **合并检查清单**：合并落后 main 很多的老分支时，逐个核对「架构名 / 权重白名单 /
-   量化档」这几张表（`dispatch_audio_arch`、`SUPPORTED_MODELS.md` 的架构列、
-   `audio_linear_type_allowed`）与 main 是否一致；合并完再查一遍
-   「同名测试函数 + `#[test]` 属性归属」；
-2. **单一来源**：把架构枚举集中到一处（如 `src/models/registry`），让
-   `dispatch_audio_arch`、后端选择、文档都从它派生 ⇒ 新增架构只改一处。
-
-**触发时机**：下一次合并「落后 main 很多」的分支之前。
-
 ### TODO-121: Search-ASR 的端到端验证欠账 + search 工具循环没实现
 
 **现状**（2026-12-16 审阅 Search-ASR PR #355 时查证）：PR 自带的
@@ -5575,54 +5514,6 @@ F16/Q8_0 mmproj 运行时、GPU 和 Search 工具循环都未验证**。
 
 **触发时机**：aarch64 上有人第一次用 debug profile 跑全量测试时（也就是下次本地
 回归之前）—— 这条会让「跑一遍全量」这个动作本身失去意义。
-
-### TODO-123: Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它
-
-**现状**（2026-12-16 审阅 #355 的 `475a687e` 时查证）：新加的设备路径（音频塔的
-`conv3d_tiled` 卷积 + 设备注意力 + 设备线性层；MoE 解码器的专家投影）**只有一个**
-自动化测试：
-
-```rust
-#[cfg(feature = "vulkan")]
-#[test]
-#[ignore = "requires Vulkan hardware"]
-fn search_asr_moe_prefill_and_decode_use_device()
-```
-
-⇒ **`#[ignore]` ⇒ CI 一次都不会跑它**（CI 的 Vulkan 相关 job 只编译 shader）⇒
-这条路径**可以静默地烂掉**：改了 shader、改了 `try_conv3d` / `try_attention` 的
-调用参数、改了 LinearExecutor 的绑定顺序、改了 push constant 布局 ⇒ **CI 全绿**，
-而真机上才炸。
-
-**对比**：CI 里其实**有**可用的 Vulkan ICD（lavapipe，软件光栅化）—— 仓库里的
-`vulkan::nemotron_h` 设备测试就在那档 job 里跑（而且它们在本机是失败的）⇒
-这条测试本可以在 CI 上跑（慢一点而已）。作者写 `requires Vulkan hardware` 大概是
-想要真卡，但代价是**零 CI 覆盖**。
-
-**要做什么**（三选一或组合）：
-① 让这条测试进某个 job 的过滤器（lavapipe 也行 —— 慢，但能挡住「静默烂掉」）；
-② 或者改成「没有 Vulkan 设备就 skip」而不是 `ignore`（仓库里的写法是
-`eprintln!("no vulkan context; skip"); return;`，见 `operator_pipelines_are_shared`）；
-③ 顺带把仓库里其它 `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在
-lavapipe 上跑 —— 同一类缺口。
-
-**触发时机**：设备路径第一次改动之后 —— 也就是现在。
-
-**数值差异有三处**（启用后全部生效）：
-1. **真 `exp` 取代近似指数**（`silu_exponential` 的近似与真值有差）；
-2. 量化侧 `signed_scale == 2` 用 `roundEven`（**最近偶数**），而其余模式用
-   `nearest_int` / `round_away`；
-3. `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用**原生除法**，而不是
-   `divide_finite_normal`。
-
-**为什么要紧**：native activations 的卖点是「不再为了量化而损失精度」，但它的实现
-**同时改了激活函数的数值** ⇒ 一旦在生产启用，**所有走该路径的模型的 SwiGLU 数值都会
-变**，逐位 oracle 记录随之失效，而这条变更与「激活不量化」这件事本身绑在一起，容易
-被当成同一件事而漏掉记录。
-
-**要做什么**：启用前重跑受影响模型的 oracle 对拍，并记下「native activations 与逐位
-参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
-事，数值后果不同）。
 
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 

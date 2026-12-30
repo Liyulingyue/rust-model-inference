@@ -349,6 +349,31 @@ jobs:
       - name: The documents' claims match the tree
         run: python3 scripts/doc_claim_audit.py --check
 
+  merge-drift-audit:
+    name: merge drift audit
+    # A branch that has been behind `main` for a long time loses things a
+    # merge cannot see: an architecture `main` added to one table and the
+    # branch's copy of the other tables did not grow, a same-named test that
+    # only one side of a conflict block kept, and -- worst -- a test function
+    # whose `#[test]` was in the common prefix, so it compiles and never runs.
+    # All three were seen while merging `codex/search-asr` (TODO-120).
+    #
+    # The check compares the branch with the base branch: every architecture
+    # name the base mentions in a watched table is still mentioned, and every
+    # function the base marks `#[test]` is still a test. A deliberate drop is
+    # a baseline entry with a reason.
+    #
+    # No toolchain: the script reads the two trees as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The branch dropped no architecture and no test
+        run: |
+          git fetch --no-tags origin "${{ github.base_ref || 'main' }}"
+          python3 scripts/merge_drift_audit.py --check --base "origin/${{ github.base_ref || 'main' }}"
+
   oracle-scalar-audit:
     name: oracle scalar build audit
     # A "scalar oracle" is a llama.cpp / ggml build whose vector layers are
@@ -907,6 +932,17 @@ jobs:
       # the device path stays usable, so its bounds need a test.
       - name: Model contract bounds
         run: cargo test --locked --features vulkan --lib model_contract_tests
+      # Search-ASR's MoE decoder device path. It used to be `#[ignore]`d, so
+      # nothing ever ran it even though CI has a Vulkan ICD; it now skips only
+      # when there is no device at all, and this step gives it one. libtest
+      # succeeds when a filter matches nothing, so the "1 passed" line is the
+      # check that the test was really there.
+      - name: Search-ASR's MoE prefill and decode run on the device on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib search_asr_moe_prefill_and_decode_use_device -- --test-threads=1 | tee target/search-asr-device.log
+          grep -Fq "test result: ok. 1 passed;" target/search-asr-device.log
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its
