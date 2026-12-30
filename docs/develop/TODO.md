@@ -6132,7 +6132,8 @@ RoPE / 残差）走线程池，且调制不再每次分配并清零一个 200 MB
    8.4 KB → 12.5 KB ⇒ 每个多处理器放得下的 workgroup 从五个掉到三个）⇒ 而且那个 kernel 的
    token 数**不能超过四个 token 组**（`4 * (tg + 4 * q)` 的一一对应）⇒ 详见 COMPLETED_NOTES
    §4.103。⇒ 剩下可试的是**别的分工**（每 lane 的通道数与 token 数怎么分、每轮多少个
-   输入元素），而不是加宽 tile。
+   输入元素），而不是加宽 tile。⚠️ **每轮吃少一点（CHUNK 16 → 8）也是负路**（慢 5%：
+   共享内存减半换来的更多 workgroup 抵不过轮数翻倍）⇒ ⇒ 分工这条路也到顶了。
 2. **注意力 kernel 的其余部分要分清哪些能改**（O(n²)，32 760 token 时它占大头）⇒ 路线有两条：把注意力改写成
    **QKᵀ + softmax + AV 三步 GEMM**（能复用已有的分块 kernel，而不是自写 fused shader），
    或者保留 fused 但按块分块并让设备侧的 softmax 与访存对齐 ⇒ **逐位不变**是硬要求
@@ -6221,6 +6222,15 @@ RoPE / 残差）走线程池，且调制不再每次分配并清零一个 200 MB
 §4.74 / §4.75 / §4.76 / §4.77 / §4.78 / §4.79、`docs/develop/WAN21.md`、报告
 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段。
 
+3. **tensor core（F16 的矩阵乘）是卷积剩下的唯一一条 2 倍量级的路**：**数值关已经过了**
+   （把卷积的权重改成 F16 舍入 ⇒ 成片 normalized_rmse 0.0054，门槛 0.03，余量 5.6×；
+   用真实 VAE 权重在主机上量的单层相对 RMS 误差：只舍入权重 2.1e-4、权重与激活都舍入
+   3.0e-4）⇒ 但**工具链关过不了**：这台机器有 `VK_NV/KHR_cooperative_matrix`，可**核心
+   subgroup 算子没有 DOT**、`VK_EXT_shader_subgroup_matrix_multiply` 也没有，而仓库的
+   shader 是 GLSL 过 glslang 16.0.0，**glslang 不实现 `GL_KHR_cooperative_matrix`** ⇒
+   ⇒ 要走这条路得**放弃 glslang、手写 SPIR-V**。退回 int8 的 DP4A 也不行（8 位尾数，
+   串联几十层远超门槛）。详见 COMPLETED_NOTES §4.104。⇒ **要做的话，先估手写 SPIR-V
+   的代价**，别先动数值。
 ### TODO-152: F32 投影的答案取决于「这一批有多少行」—— 同一份权重换个批次就换数字
 
 **状态**：⚠️ 已知缺口，未排期。（2026-12-24 在 NVIDIA 机器上优化 Wan 的投影时撞出来）

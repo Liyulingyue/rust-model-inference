@@ -7457,3 +7457,43 @@ padding_stride_and_partial_tiles` 在 **1×1×1** 这种最简卷积上就错（
 （`4 * (tg + 4 * q)` 的一一对应）；要加宽就得连 shader 的读与写一起改成
 `4 * (tg * (TN / 4) + q)`，而那条路**量过是慢的** ⇒ 不用再试。
 ⇒ 顺便在 `CONV3D_TOKENS` 旁边写了这条约束的注释。
+
+### 4.104 卷积的第三轮：每轮吃少一点是负路，而 tensor core 的账算清了——**数值关通过，工具链关不通过**
+
+接着 §4.103 再动一个变量：**每轮吃多少个输入元素**（`CHUNK` 16 → 8）⇒ 共享内存
+8 448 B → 4 352 B（每个多处理器放得下的 workgroup 从五个涨到十一个）⇒ 归约顺序不动
+⇒ 成片逐位不变（`e2162cc6`）⇒ 但 **conv1 10.68 → 11.22 s、conv2 11.03 → 11.61 s
+（慢 5%）** ⇒ **轮数翻倍带来的同步与延迟暴露，比多出来的 workgroup 更贵** ⇒ 不保留。
+
+⇒ ⇒ 到这里，卷积的分工（tile 宽、tile 窄、每轮多少元素）三条都量过了 ⇒ 只能往
+「换一种算术」上想 ⇒ 于是算了一笔 **tensor core 的账**（它是唯一还能带来 2 倍量级的路）：
+
+**① 数值关：通过，而且余量很大。** 临时把卷积的权重改成 F16 舍入（`round_f16_rte`），
+其余一律不动 ⇒ 跑成片 ⇒ **normalized_rmse = 0.0054**（门槛 0.03，**余量 5.6×**）⇒
+与「F16 的 query」那笔（也是 0.0054）叠加也只到 ~0.008 ⇒ 仍有 4 倍余量。
+（用真实的 VAE 权重（`Wan2.2_VAE.pth`）在主机上量的单层相对 RMS 误差：**只舍入权重
+2.1e-4，权重与激活都舍入 3.0e-4** ⇒ 与成片上的数对得上。）
+
+**② 工具链关：不通过。** 本机的能力（仓库自带的诊断
+`print_subgroup_and_f16_capabilities` 的实测输出）：
+
+```
+shared_memory: 49152 bytes  workgroup_invocations: 1024
+shaderFloat16: true
+subgroup ops: BASIC, VOTE, ARITHMETIC, BALLOT, SHUFFLE, SHUFFLE_RELATIVE, CLUSTERED, QUAD
+VK_NV_cooperative_matrix: true      VK_KHR_cooperative_matrix: true
+VK_EXT_shader_subgroup_matrix_multiply: false
+```
+
+⇒ 设备的 **cooperative matrix 有**（NV 与 KHR 两个都在）⇒ 但**核心 subgroup 算子到
+ARITHMETIC 为止、没有 DOT** ⇒ 官方的 `VK_EXT_shader_subgroup_matrix_multiply` **没有** ⇒
+而**仓库的 shader 是 GLSL 过 glslang 16.0.0，glslang 不实现
+`GL_KHR_cooperative_matrix`** ⇒ ⇒ **从 GLSL 里发不出矩阵指令** ⇒ 这条路在本仓库走不通
+（除非放弃 glslang、手写 SPIR-V）。
+⇒ 而**退回 int8 的 DP4A**（仓库已经在 Q8_0 的 kernel 里用它，每条指令 4–8 个 MAC）也
+不行：8 位尾数的相对误差是 4e-3 量级，串联几十层远超门槛 0.03。
+
+⇒ ⇒ **结论**：tensor core 的**数值**是可行的（账已算清、留给将来），**工具链**是拦路虎
+⇒ 这一轮不必再试。顺带记下这台设备的两个硬限制（前面的结论都靠它们）：
+**共享内存 49 152 B**（自注意力那个 kernel 的 GROUP 80 顶满的就是它）、
+**每个 workgroup 1024 个 invocation**。
