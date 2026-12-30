@@ -126,12 +126,10 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 // The draft reads the host residual; the device owns it.
                 layers.disable("MTP verification needs the host residual");
             }
-            if let Some(chain) = scratch.vulkan_chain.as_mut() {
-                // The draft re-runs the recurrent layers and has to put the
-                // state back; the device keeps the state and cannot roll it
-                // back yet.
-                chain.disable("MTP verification needs the host residual and state");
-            }
+            // The chain stays on: the draft block is a block of its own, so
+            // it runs on the host (see `forward_qwen4_mtp`), and the chain's
+            // recurrent state has a shadow to put back (see
+            // `verify_qwen4_mtp`).
         }
         let mut draft = Qwen4DraftState::new(self.model.trunk(), self.capacity);
         let width = draft.pending.len();
@@ -207,14 +205,23 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     ) -> Result<MtpStep, String> {
         let base = self.processed_tokens;
         self.save_mtp_state();
+        // The device's recurrent state advances over every drafted row, and
+        // it cannot be truncated the way the KV cache can. The shadow is
+        // the copy the rollback puts back.
+        #[cfg(feature = "vulkan")]
+        self.device_shadow_recurrent_state()?;
         let target = self.scratch.qwen4.as_ref().unwrap();
         let ple_len = target.ple_tokens.len();
         let ple_state = target.ple_conv_state.clone();
         let positions = (base..base + batch.len())
             .map(|p| [p, p, p, 0])
             .collect::<Vec<_>>();
-        let rewind = |session: &mut Self| {
+        let rewind = |session: &mut Self| -> Result<(), String> {
             session.restore_mtp_state();
+            // The device's state goes back before the replay runs over the
+            // accepted rows: the replay advances it again.
+            #[cfg(feature = "vulkan")]
+            session.device_restore_recurrent_state()?;
             let target = session.scratch.qwen4.as_mut().unwrap();
             target.ple_tokens.truncate(ple_len);
             target.ple_conv_state.copy_from_slice(&ple_state);
@@ -223,6 +230,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             session.last_step_tokens = 0;
             // Main KV & QSA are indexed writes, not recurrent state. Slot rows
             // >= base are invisible and overwritten on replay or later append.
+            Ok(())
         };
         let outcome = (|| {
             let last = self.step_with_tokens(&batch, &positions)?;
@@ -259,7 +267,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             }
             let keep = accepted + 1;
             let next = if keep < batch.len() {
-                rewind(self);
+                rewind(self)?;
                 // Replay from the committed prefix, including PLE token IDs.
                 argmax(&self.step_with_tokens(&batch[..keep], &positions[..keep])?) as u32
             } else {
@@ -276,9 +284,50 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             })
         })();
         if outcome.is_err() {
-            rewind(self);
+            // The round failed, so the state it advanced has to go back
+            // too. The failure is the one worth reporting.
+            if let Err(error) = rewind(self) {
+                eprintln!("[qwen4 mtp] the rollback failed: {error}");
+            }
         }
         outcome
+    }
+
+    /// Copy the device's recurrent state into its shadow.
+    ///
+    /// The verification advances the state over every drafted row, and the
+    /// state cannot be truncated the way the KV cache can. The shadow is
+    /// the copy the rollback puts back, and it lives on the device: the
+    /// state is 67 MB a token.
+    #[cfg(feature = "vulkan")]
+    fn device_shadow_recurrent_state(&mut self) -> Result<(), String> {
+        let Some(chain) = self
+            .scratch
+            .qwen4
+            .as_mut()
+            .and_then(|q| q.vulkan_chain.as_mut())
+        else {
+            return Ok(());
+        };
+        chain.shadow_recurrent_state()
+    }
+
+    /// Put the device's recurrent state back from its shadow.
+    ///
+    /// The rows that were committed on top of the shadow have to be
+    /// replayed over the recurrent layers afterwards: the state update
+    /// consumes nothing but the layers' projections.
+    #[cfg(feature = "vulkan")]
+    fn device_restore_recurrent_state(&mut self) -> Result<(), String> {
+        let Some(chain) = self
+            .scratch
+            .qwen4
+            .as_mut()
+            .and_then(|q| q.vulkan_chain.as_mut())
+        else {
+            return Ok(());
+        };
+        chain.restore_recurrent_state()
     }
 }
 

@@ -443,6 +443,86 @@ impl GdnRuntime {
         self.runtime.ops()
     }
 
+    /// The bytes the recurrent state takes.
+    ///
+    /// The state advances in place, so a rejected draft needs a copy of it
+    /// to put back. That copy is the reason the device chain skips the
+    /// host's per-chunk clone: it is 67 MB a token.
+    pub(crate) fn state_bytes(&self) -> usize {
+        self.conv_state.size + self.ssm_state.size
+    }
+
+    /// Copy the recurrent state into the shadow.
+    ///
+    /// The shadow is a buffer of `state_bytes` bytes: the convolution state
+    /// first, then the SSM state. The copy is the device's own, so the
+    /// state never travels through the host.
+    pub(crate) fn shadow_state(
+        &self,
+        shadow: &GpuBuffer,
+        commands: &TokenCommands<'_>,
+    ) -> Result<(), VulkanError> {
+        let conv = self.conv_state.size;
+        // The allocator pads the buffer, so the shadow is at least as big as
+        // the state, not exactly as big.
+        if (shadow.size as usize) < self.state_bytes() {
+            return Err(VulkanError::UnsupportedShape(
+                "the recurrent state shadow has the wrong size".into(),
+            ));
+        }
+        let arena = self.runtime.ops.arena();
+        commands.copy_buffer_region(arena, self.conv_state.offset, shadow, 0, conv)?;
+        commands.copy_buffer_region(
+            arena,
+            self.ssm_state.offset,
+            shadow,
+            conv,
+            self.ssm_state.size,
+        )
+    }
+
+    /// Put the recurrent state back from the shadow.
+    pub(crate) fn restore_state(
+        &self,
+        shadow: &GpuBuffer,
+        commands: &TokenCommands<'_>,
+    ) -> Result<(), VulkanError> {
+        let conv = self.conv_state.size;
+        // The allocator pads the buffer, so the shadow is at least as big as
+        // the state, not exactly as big.
+        if (shadow.size as usize) < self.state_bytes() {
+            return Err(VulkanError::UnsupportedShape(
+                "the recurrent state shadow has the wrong size".into(),
+            ));
+        }
+        let arena = self.runtime.ops.arena();
+        commands.copy_buffer_region(shadow, 0, arena, self.conv_state.offset, conv)?;
+        commands.copy_buffer_region(
+            shadow,
+            conv,
+            arena,
+            self.ssm_state.offset,
+            self.ssm_state.size,
+        )
+    }
+
+    /// The recurrent state, as the host sees it.
+    ///
+    /// The state lives in the arena, and the arena is mapped, so the host
+    /// reads it straight out of the mapping. The fixtures use it to check
+    /// that the shadow puts the state back.
+    pub(crate) fn read_state(&self) -> Result<(Vec<f32>, Vec<f32>), VulkanError> {
+        let conv = self
+            .runtime
+            .ops
+            .read_f32(self.conv_state, self.conv_state.size / 4)?;
+        let ssm = self
+            .runtime
+            .ops
+            .read_f32(self.ssm_state, self.ssm_state.size / 4)?;
+        Ok((conv.to_vec(), ssm.to_vec()))
+    }
+
     /// Clear the recurrent state.
     ///
     /// The state lives in the arena, and the arena is not zeroed when it is
@@ -1147,6 +1227,137 @@ mod tests {
                 "value {index} differs: {a} against {b}"
             );
         }
+    }
+
+    /// A recurrent runtime with Qwen4's small shapes.
+    fn gdn_runtime(context: &'static VulkanContext, rows: usize) -> (GdnRuntime, Vec<f32>) {
+        let (n_embd, key_dim, value_dim, d_conv, n_group, dt_rank, head_v_dim) =
+            (64usize, 32usize, 32usize, 4usize, 2usize, 2usize, 16usize);
+        let conv_dim = 2 * key_dim + value_dim;
+        let eps = 1e-6f32;
+        let qkv_bytes = q8_matrix(n_embd, conv_dim, 1);
+        let gate_bytes = q8_matrix(n_embd, value_dim, 5);
+        let beta_bytes = q8_matrix(n_embd, dt_rank, 9);
+        let alpha_bytes = q8_matrix(n_embd, dt_rank, 13);
+        let output_bytes = q8_matrix(value_dim, n_embd, 17);
+        let qkv = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &qkv_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            conv_dim,
+        ));
+        let gate = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &gate_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            value_dim,
+        ));
+        let beta = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &beta_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let alpha = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &alpha_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let output = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &output_bytes,
+            crate::GGMLType::Q8_0,
+            value_dim,
+            n_embd,
+        ));
+        let conv: Vec<f32> = (0..conv_dim * d_conv)
+            .map(|i| 0.1 + (i % 7) as f32 * 0.03)
+            .collect();
+        let dt: Vec<f32> = (0..dt_rank).map(|i| -0.2 + i as f32 * 0.05).collect();
+        let a: Vec<f32> = (0..dt_rank).map(|i| 0.5 + i as f32 * 0.1).collect();
+        let norm: Vec<f32> = (0..head_v_dim).map(|i| 0.75 + i as f32 * 0.02).collect();
+        let shape = GdnShape {
+            n_embd,
+            conv_dim,
+            key_dim,
+            value_dim,
+            d_conv,
+            n_group,
+            dt_rank,
+            head_v_dim,
+            eps,
+            layer_count: 1,
+        };
+        let layers = vec![GdnLayerInput {
+            qkv: &qkv,
+            gate: &gate,
+            beta: &beta,
+            alpha: &alpha,
+            output: &output,
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            norm: &norm,
+        }];
+        let input: Vec<f32> = (0..rows * n_embd)
+            .map(|i| (0.21 * i as f32).sin())
+            .collect();
+        let runtime = GdnRuntime::new(context, rows, shape, &layers).unwrap();
+        runtime.write_input(&input).unwrap();
+        (runtime, input)
+    }
+
+    /// The shadow has to put the recurrent state back where it was.
+    ///
+    /// The state advances in place, so a draft that the target rejects
+    /// leaves it advanced over rows that were never committed. The shadow
+    /// is the copy the rollback restores, and it has to restore the state
+    /// bit for bit.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_state_shadow_puts_the_state_back() {
+        let context = context();
+        let rows = 2usize;
+        let (runtime, input) = gdn_runtime(context, rows);
+
+        let commands = TokenCommands::begin(context).unwrap();
+        runtime.record(&commands, 0, rows, false).unwrap();
+        commands.submit_and_wait().unwrap();
+        let (conv, ssm) = runtime.read_state().unwrap();
+
+        let shadow = unsafe { context.alloc_device_static(runtime.state_bytes()).unwrap() };
+        let commands = TokenCommands::begin(context).unwrap();
+        runtime.shadow_state(&shadow, &commands).unwrap();
+        commands.submit_and_wait().unwrap();
+
+        // A second run advances the state further.
+        runtime.write_input(&input).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        runtime.record(&commands, 0, rows, false).unwrap();
+        commands.submit_and_wait().unwrap();
+        let (conv_after, ssm_after) = runtime.read_state().unwrap();
+        assert_ne!(
+            conv, conv_after,
+            "the second run has to move the convolution state"
+        );
+        assert_ne!(ssm, ssm_after, "the second run has to move the SSM state");
+
+        // The restore puts the first state back, bit for bit.
+        let commands = TokenCommands::begin(context).unwrap();
+        runtime.restore_state(&shadow, &commands).unwrap();
+        commands.submit_and_wait().unwrap();
+        let (conv_back, ssm_back) = runtime.read_state().unwrap();
+        for (index, (a, b)) in conv.iter().zip(conv_back.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "convolution state {index} differs"
+            );
+        }
+        for (index, (a, b)) in ssm.iter().zip(ssm_back.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "SSM state {index} differs");
+        }
+        unsafe { context.destroy_completed_buffers(&[shadow]).unwrap() };
     }
 
     fn the_recurrent_layer_matches_the_host() {

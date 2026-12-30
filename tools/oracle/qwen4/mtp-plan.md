@@ -34,7 +34,10 @@
   独立实现 HC stream 混合与合入。PLE 表超过本机单 buffer binding 上限，需分段或 CPU gather。
   final HC → 词表已通过[内部算子](vulkan-hc.md)和[显式 Auto 会话](vulkan-session.md)验证；层内 HC
   已接入，见[层内 HC 设备化](vulkan-hc-layers.md)——残差常驻设备 arena，mix/combine 在设备做，
-  PLE 前后同步一次。GDN、PLE 本体、稀疏 QSA 与混合专家仍在 CPU；路径与 MTP 互斥。
+  PLE 前后同步一次。GDN、PLE 本体、稀疏 QSA 与混合专家仍在 CPU；**2026-12-29 更正**：
+  **不再与 MTP 互斥** ✓ —— 递归状态的影子与回退做完了 ✓（见
+  [设备链](vulkan-chain.md) 的「递归状态的影子与回退」✓），草稿头留在 host 上跑 ✓，
+  门禁是 `mtp_chain_gate.py` ✓（投机解码的 token 必须与 greedy 逐 token 相同 ✓）。
 - **Qwen4-VK-3**：设备 KV 和 QSA 状态一起提交，按每条 query 的原始行号做稀疏注意力；补齐真实
   Q4/IQ4/Q5 混合专家的 prepared 路径和 branch-only 合入。严格 Vulkan 只在全图可运行后开放。
 

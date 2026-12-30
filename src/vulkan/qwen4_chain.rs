@@ -230,6 +230,14 @@ pub(crate) struct Qwen4DeviceChain {
     /// The field comes last on purpose: the runtimes are dropped before it,
     /// and the buffer they recorded into must outlive them.
     shared_arena: Option<GpuBuffer>,
+    /// A copy of the recurrent state, for a rejected draft.
+    ///
+    /// The state advances in place, so a draft that the target rejects has
+    /// to put it back. The copy is the device's own: the state is 67 MB a
+    /// token, and the host's memcpy of it would cost more than the layer
+    /// that produced it. It is allocated when the first draft asks for it,
+    /// so the greedy path never pays for it.
+    state_shadow: Option<GpuBuffer>,
 }
 
 impl Drop for Qwen4DeviceChain {
@@ -239,6 +247,9 @@ impl Drop for Qwen4DeviceChain {
         self.attention = None;
         self.moe = None;
         self.gdn = None;
+        if let Some(shadow) = self.state_shadow.take() {
+            unsafe { self.context.destroy_buffer(&shadow) };
+        }
         if let Some(arena) = self.shared_arena.take() {
             unsafe { self.context.destroy_buffer(&arena) };
         }
@@ -279,6 +290,7 @@ impl Qwen4DeviceChain {
             ple_layer: None,
             disabled: false,
             shared_arena: None,
+            state_shadow: None,
         })
     }
 
@@ -490,6 +502,57 @@ impl Qwen4DeviceChain {
         self.gdn = Some(Box::new(gdn));
         self.recurrent = recurrent;
         self.shared_arena = shared_arena;
+        Ok(())
+    }
+
+    /// Copy the recurrent state into the shadow.
+    ///
+    /// A draft that the target rejects leaves the recurrent state advanced
+    /// over rows that were never committed, and the state cannot be
+    /// truncated the way the KV cache can. The shadow is the copy the
+    /// rollback puts back.
+    pub(crate) fn shadow_recurrent_state(&mut self) -> Result<(), String> {
+        let gdn = self
+            .gdn
+            .as_ref()
+            .ok_or("the recurrent runtime is not built")?;
+        let bytes = gdn.state_bytes();
+        if self.state_shadow.is_none() {
+            let shadow =
+                unsafe { self.context.alloc_device_static(bytes) }.map_err(|e| e.to_string())?;
+            self.state_shadow = Some(shadow);
+        }
+        let shadow = self
+            .state_shadow
+            .as_ref()
+            .ok_or("the recurrent state shadow went away")?;
+        let mut commands = TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
+        gdn.shadow_state(shadow, &commands)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Put the recurrent state back from the shadow.
+    ///
+    /// The caller restores the shadow the draft took before it ran, so the
+    /// state is where the committed rows leave it. The rows that were
+    /// committed on top of it have to be replayed over the recurrent layers
+    /// afterwards; the state update consumes nothing but the layers'
+    /// projections.
+    pub(crate) fn restore_recurrent_state(&mut self) -> Result<(), String> {
+        let gdn = self
+            .gdn
+            .as_ref()
+            .ok_or("the recurrent runtime is not built")?;
+        let shadow = self
+            .state_shadow
+            .as_ref()
+            .ok_or("there is no recurrent state shadow to restore")?;
+        let mut commands = TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
+        gdn.restore_state(shadow, &commands)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
         Ok(())
     }
 

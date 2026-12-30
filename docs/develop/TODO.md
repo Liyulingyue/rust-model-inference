@@ -379,7 +379,7 @@ COMPLETED_NOTES §4.41 and §4.82.
       （`tools/oracle/qwen4/compare_moe_routing.py`）。
       **关联**：[整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)的第 3、4 步、
       [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
-- [ ] **Qwen4 的 recurrent（GDN）层已在设备上；已接进设备链，但设备链与 MTP 互斥** —
+- [ ] **Qwen4 的 MTP 已能在设备链上跑，但草稿头还在 host 上：草稿的词表投影把收益吃光** —
       2026-12-11：设备跑投影、卷积、delta rule 与输出投影，状态留在设备（状态
       85 MB/token，来回搬比层本身还贵），合成夹具里与 host **逐位相同**
       （worst_max_abs = 0.0）。Qwen4 的 GDN 与 Qwen3.5 的差两处，已在 kernel 上处理：
@@ -394,7 +394,7 @@ COMPLETED_NOTES §4.41 and §4.82.
       接进了 forward——递归层的输出不回 host，直接交给 HC 的折回，状态留在设备的 arena
       里（arena 分配时不清零，链在初始化时显式清零）。host 的注意力段因此从 24.9 ms
       降到 3.5 ms。与 host 的数值差异没有变大（逐层 mixed 行漂移与既有设备路径同源）。
-      **与 MTP 互斥的两条硬约束**（`session/qwen4_mtp.rs` 里禁用设备链）：
+      **与 MTP 互斥的两条硬约束**（当时 `session/qwen4_mtp.rs` 里禁用设备链）：
       (1) **残差在设备上，MTP 的草稿要从 host 残差取上一行的 hidden**——该文件读
       `scratch.qwen4.hc_res`，而链式路径下 4 条残差常驻设备 arena，host 那份是陈旧的；
       (2) **递归状态在设备上，投机验证失败要能退回去**——设备的 `conv_state` / `ssm_state`
@@ -419,6 +419,35 @@ COMPLETED_NOTES §4.41 and §4.82.
       **验收**：MTP 在设备链下能跑，且 draft 拒绝后递归状态与 host 一致（逐层对拍
       `qwen4.gdn_state`）；接受率与 host 路径的差异走统计口径（设备路径的 target 与 host
       差 ulp 级）。**关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+      **2026-12-29 更新（设备链与 MTP 不再互斥）**：(1) ✓ 已做（共享 arena，见设备链
+      文档）；(2) ✓ 已做（递归状态的影子与回退）；(3) **不用做了**——链的 forward 结尾
+      本来就把残差读回 host（`read_res` → `copy_residual`），草稿要的上一行 hidden 就是
+      那一份，PLE 层前后的往返也早就在链里；(4) 仍**没做**（可选优化）。
+      **做了什么** ✓：状态影子是**设备内的一份拷贝**（`GdnRuntime::shadow_state` /
+      `restore_state`，走新的 `TokenCommands::copy_buffer_region`）——状态 67 MB/token，
+      走 host 的 memcpy 比产生它的那层还贵；影子在**验证之前**取、在**回退时**放回，
+      放回之后 committed 行再重放一遍，重放就把状态又推到该在的地方。
+      **草稿块为什么留在 host** ✓：MTP 头是**自己的一块**（blk.48，dense QSA + dense
+      MoE，没有 GDN），设备链只认 trunk 的层 → 草稿块走 host 路径（`draft_on_host`）。
+      **验收** ✓：新夹具 `the_state_shadow_puts_the_state_back`（影子放回后**逐位相同** ✓）；
+      新门禁 `tools/oracle/qwen4/mtp_chain_gate.py`——**投机解码的 token 必须与 greedy
+      逐 token 相同**（同一后端内比；设备路径与 host 差 ulp 级，所以参照是设备的
+      greedy），4 个 prompt 全过 ✓，而且**每个用例都真的拒绝过草稿**（否则门禁没碰到
+      回退）；行为门禁 8/8 × 5 变体 ✓。
+      **实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0，--mtp-draft 2）** ✓：
+      - **token**：MTP 与 greedy **逐 token 相同** ✓（SHARED=0 / SCALE=host /
+        SCALE=device 三个变体都相同 ✓）；
+      - **接受率**：设备链 **68.4%**（19 个草稿接受 13 个）✓，host 路径 **83.3%** ✓ ——
+        差的不是 bug，是设备路径的 ulp 级差异（设备的 target 与 host 差在最后一位，
+        草稿被拒的概率因此上升）✓，走统计口径 ✓；
+      - **墙钟**：MTP + 设备链 **90.6 ms/token** ✓，关掉设备链 **88.9 ms/token** ✓
+        （4 轮顺序平衡 A/B）✓，而**纯 greedy 的设备路径是 39 ms/token** ✓ → **MTP 路径
+        现在比 greedy 慢 2.3 倍** ✓：瓶颈是**草稿头在 host 上**——每个草稿行一次
+        248320 维的词表投影（1.3 GB 的 host 读）✓，设备链的收益被它吃光 ✓。
+      **剩下的** ✓：**草稿头的词表投影上设备**（`VulkanOutput` 的 Vocabulary 路径已经
+      在，`disable_mixer_for_mtp` 就是为它准备的）✓ —— 这是让 MTP 在设备链上真正划算的
+      那一件 ✓；其次是 (4) recurrent capture（回退时只重放状态更新、不重读权重）✓。
+
 - [ ] **Qwen3.5 的设备路径的词表投影吃的是 native 速率：值不值得改，要先评估** —
       2026-12-17（记；数据来自 Qwen4-35B-A3B Q8_0 那台 Nvidia 机器，16 线程）。
       **为什么值得看一眼**：Qwen3.5 的设备路径**已经在设备上做词表投影** —— arena 里三个区

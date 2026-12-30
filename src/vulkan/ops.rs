@@ -2795,6 +2795,36 @@ impl<'a> TokenCommands<'a> {
         }
     }
 
+    /// Copy a region of one buffer into another buffer.
+    ///
+    /// The recurrent state advances in place, so a rejected draft needs a
+    /// copy of it to put back. The copy is a device-side one: the state is
+    /// 67 MB a token, and the host's memcpy of it would cost more than the
+    /// layer that produced it.
+    pub(crate) fn copy_buffer_region(
+        &self,
+        source: &GpuBuffer,
+        source_offset: usize,
+        target: &GpuBuffer,
+        target_offset: usize,
+        size: usize,
+    ) -> Result<(), VulkanError> {
+        if size == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.context.record_buffer_copy_device(
+                self.command,
+                *source,
+                *target,
+                source_offset as u64,
+                target_offset as u64,
+                size as u64,
+            );
+        }
+        Ok(())
+    }
+
     /// Copy a region out of one runtime's arena into another runtime's arena.
     ///
     /// The two runtimes own separate arenas, so a hand-off between them

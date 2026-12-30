@@ -404,6 +404,15 @@ fn device_chain(scratch: &Qwen35Scratchpad) -> bool {
         .is_some()
 }
 
+/// Whether the block that runs next stays on the host.
+///
+/// The MTP head is a block of its own, and the chain knows only the
+/// trunk's layers, so the head runs on the host.
+#[cfg(feature = "vulkan")]
+fn device_draft_on_host(scratch: &Qwen35Scratchpad) -> bool {
+    scratch.qwen4.as_ref().is_some_and(|q| q.draft_on_host)
+}
+
 /// Build the device runtimes and seed the device residual.
 #[cfg(feature = "vulkan")]
 fn device_chain_seed(
@@ -1001,8 +1010,11 @@ impl<'a> HybridTrunk<'a> {
         // The device chain owns the layer's device work: the mixers, the
         // projections and the experts go into two submissions, and the host
         // keeps the sparse attention and the shared expert between them.
+        //
+        // The MTP head is the exception: it is a block of its own, and the
+        // chain knows only the trunk's layers.
         #[cfg(feature = "vulkan")]
-        if device_chain(scratch) {
+        if device_chain(scratch) && !device_draft_on_host(scratch) {
             return self.forward_qwen4_block_chain(
                 layer,
                 il,
@@ -1530,7 +1542,13 @@ impl<'a> HybridTrunk<'a> {
         }
         // The draft block runs on the host and must not land in the trunk's
         // account.
-        self.forward_qwen4_block(
+        // The draft block runs on the host: the chain knows only the
+        // trunk's layers, and the head is a block of its own.
+        #[cfg(feature = "vulkan")]
+        if let Some(qwen4) = scratch.qwen4.as_mut() {
+            qwen4.draft_on_host = true;
+        }
+        let block = self.forward_qwen4_block(
             &mtp.layer,
             cfg.n_layer_impl(),
             0,
@@ -1542,7 +1560,12 @@ impl<'a> HybridTrunk<'a> {
             pool,
             &[[position, position, position, 0]],
             output,
-        )?;
+        );
+        #[cfg(feature = "vulkan")]
+        if let Some(qwen4) = scratch.qwen4.as_mut() {
+            qwen4.draft_on_host = false;
+        }
+        block?;
         if !output {
             return Ok(None);
         }

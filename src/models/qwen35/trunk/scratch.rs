@@ -86,6 +86,14 @@ pub struct Qwen4Scratch {
     /// submission, so the dense attention must not project it again.
     #[cfg(feature = "vulkan")]
     pub(crate) chain_projected: bool,
+    /// The next block runs on the host, whatever the chain says.
+    ///
+    /// The MTP head is a block of its own, and the chain knows only the
+    /// trunk's layers -- so the head cannot go through the chain. It runs
+    /// on the host, and the row it reads comes from the host's copy of
+    /// the residual, which the chain's last forward left there.
+    #[cfg(feature = "vulkan")]
+    pub(crate) draft_on_host: bool,
 }
 
 pub struct Qwen35Scratchpad {
@@ -231,6 +239,8 @@ impl Qwen35Scratchpad {
                 vulkan_chain: None,
                 #[cfg(feature = "vulkan")]
                 chain_projected: false,
+                #[cfg(feature = "vulkan")]
+                draft_on_host: false,
             }
         });
 

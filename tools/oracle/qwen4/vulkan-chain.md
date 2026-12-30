@@ -54,6 +54,10 @@ layer tail: 折回注意力的输出 → mix 出专家的 block input →
   共享 arena 仍然更干净，代价是要改四个 op 的区域分配。
 - **MTP 与本路径互斥**：draft 需要 host 侧的残差，而且要把递归状态退回去；设备上的状态
   还不能回退，所以启用 MTP 时本路径被关闭（`session/qwen4_mtp.rs`）。
+  **更正（2026-12-29 ✓）**：**不再互斥** ✓ —— 残差那条本来就不是问题 ✓（链的 forward
+  结尾就把残差读回 host ✓，草稿要的上一行 hidden 就是那一份 ✓）；状态那条做了一份
+  **设备内的影子** ✓（验证之前取 ✓、回退时放回 ✓、committed 行再重放 ✓），所以启用
+  MTP 时本路径**不再被关闭** ✓。见下面「递归状态的影子与回退」✓。
 
 ## 数值边界
 
@@ -1168,6 +1172,59 @@ attention 输出写进块区」这一步留在原地 ✓ —— 录制只录命�
 **73%** ✓（打点本身有开销 ✓）；不打点时端到端 43.3 ms/token ✓ → **~79%** ✓。
 剩下的 **~9 ms/token** ✓ 是 host 侧（稀疏注意力 ✓、KV ✓、选块 ✓）与提交之间的空档 ✓。
 
+### 递归状态的影子与回退：设备链与 MTP 不再互斥（2026-12-29）
+
+**那两条硬约束** ✓（2026-12-11 记的 ✓）：残差在设备上、草稿要从 host 的残差取上一行
+的 hidden ✓；递归状态在设备上、投机验证失败要能退回去 ✓。现在两条都不挡路了 ✓。
+
+**残差那条本来就不是问题** ✓：链的 forward 结尾**本来**就把残差读回 host
+✓（`read_res` → `copy_residual` → `scratch.qwen4.hc_res` ✓），草稿要的「上一行的
+hidden」就是那一份 ✓，PLE 层前后的往返也早就在链里 ✓。所以 (3)「残差同步」**不用做**
+✓ —— 它是既有代码，只是当时没人把这条链走通。
+
+**状态那条要新做** ✓：设备的 `conv_state` / `ssm_state` 随 `record` **就地推进** ✓，
+而验证把整批草稿行都算了一遍 ✓ → 被拒的行推进了状态 ✓，状态不能像 KV 那样截断 ✓ →
+回退要有一份影子 ✓。
+
+**影子是设备内的一份拷贝** ✓（`GdnRuntime::shadow_state` / `restore_state` ✓，走新的
+`TokenCommands::copy_buffer_region` ✓）：状态 **67 MB/token** ✓，走 host 的 memcpy 比
+产生它的那层还贵 ✓，所以拷贝留在设备上 ✓。影子**第一次被要时才分配** ✓ → greedy 路径
+一分不付 ✓。
+
+**回退的顺序** ✓：影子在**验证之前**取 ✓ → 验证把状态推过整批草稿行 ✓ → 拒绝时把影子
+放回 ✓（`restore_recurrent_state` ✓）→ committed 行再**重放**一遍 ✓ → 重放把状态又推到
+该在的地方 ✓。重放走的是链本身 ✓，所以回放后的状态与「没有草稿」时**同一条路径**
+算出来的 ✓。
+
+**草稿块为什么留在 host** ✓：MTP 头是**自己的一块**（blk.48 ✓，dense QSA + dense MoE ✓，
+**没有 GDN** ✓），设备链只认 trunk 的层 ✓ → 草稿块走 host 路径 ✓（`Qwen4Scratch` 的
+`draft_on_host` ✓）。
+
+**验收** ✓：
+- 夹具 `the_state_shadow_puts_the_state_back` ✓：影子放回后**逐位相同** ✓
+  （`conv` 与 `ssm` 各一位一位地比 ✓）；
+- 门禁 `tools/oracle/qwen4/mtp_chain_gate.py` ✓：**投机解码的 token 必须与 greedy 逐
+  token 相同** ✓（同一后端内比 ✓ —— 设备路径与 host 差 ulp 级 ✓，所以参照是**设备的
+  greedy** ✓），4 个 prompt 全过 ✓，而且**每个用例都真的拒绝过草稿** ✓（否则门禁没
+  碰到回退 ✓）；
+- 行为门禁 8/8 × 5 变体 ✓（SHARED=0 ✓ / SCALE=host ✓ / SCALE=device ✓ /
+  SHARED_ARENA=0 ✓ / `RUST_GPU_F32_SMALL_NARROW=0` ✓）。
+
+**实测（Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0，`--mtp-draft 2`）** ✓：
+- **token**：MTP 与 greedy **逐 token 相同** ✓（SHARED=0 ✓ / SCALE=host ✓ /
+  SCALE=device ✓ 三个变体 ✓）；
+- **接受率**：设备链 **68.4%** ✓（19 个草稿接受 13 个 ✓），host 路径 **83.3%** ✓ ——
+  差的不是 bug ✓，是设备路径的 ulp 级差异 ✓（设备的 target 与 host 差在最后一位 ✓，
+  草稿被拒的概率因此上升 ✓），走统计口径 ✓；
+- **墙钟**：MTP + 设备链 **90.6 ms/token** ✓，关掉设备链 **88.9 ms/token** ✓（4 轮顺序
+  平衡 A/B ✓），而**纯 greedy 的设备路径是 39 ms/token** ✓ → **MTP 路径现在比 greedy
+  慢 2.3 倍** ✓：瓶颈是**草稿头在 host 上** ✓ —— 每个草稿行一次 248320 维的词表投影
+  （1.3 GB 的 host 读）✓，设备链的收益被它吃光 ✓。
+
+**接下来那一件** ✓：**草稿头的词表投影上设备** ✓（`VulkanOutput` 的 Vocabulary 路径已经
+在 ✓，`disable_mixer_for_mtp` 就是为它准备的 ✓）—— 这是让 MTP 在设备链上真正划算的那
+一件 ✓；其次是 recurrent capture ✓（回退时只重放状态更新、不重读权重 ✓）。
+
 ### 设备侧的时间都在哪（2026-12-29 的剖面：共享 arena 之后）
 
 **口径** ✓：同前 ✓ —— decode 的单行 ✓（按「一个 token 的第一份提交」切块 ✓、去掉
@@ -1482,20 +1539,14 @@ SHARED=1 SCALE=device）。
    把这两块搬到设备上（[整层上设备](vulkan-whole-layer.md)的第 3、4 步）之后，连续多层才能
    进同一条 command buffer，设备的读取才能离开「空转」区间。
    **这是下一步，也是唯一能兑现「一次提交覆盖多层」的那一步。**
-2. **递归状态的回退**，也就是与 MTP 的互斥。两条硬约束：
-   (1) 残差在设备上，而 MTP 的草稿要从 host 残差取上一行的 hidden
-   （`session/qwen4_mtp.rs` 读 `scratch.qwen4.hc_res`，链式路径下 host 那份是陈旧的）；
-   (2) 设备的 `conv_state` / `ssm_state` 随 `record` 就地推进，没有影子也没有回退路径，
-   而投机验证失败要能退回去。host 侧有 `scratch.conv_states` / `ssm_states`，但**设备链下
-   它们不再被推进**（快照与有限性扫描已省掉，见上面那个判决实验）→ 回退仍然没有影子 ✗。
-   另有一条设计约束（不阻塞解锁，但决定实现形态）：专家选择也在设备上，回退时的重放
-   必须留在设备上做。
-   Qwen3.5 侧零件现成：`commit_shadow_recurrent_state`（`src/vulkan/qwen35.rs:191`）、
-   `restore_recurrent_state`（同文件 3048）、`TokenCommitState`（`src/compute/state.rs:3`）、
-   recurrent capture（qwen35.rs 的 `capture_qkv/z/beta/alpha`）。
-   **前提**：MTP 的验证本质是在设备上重放若干层，所以链式必须支持「从某个状态重放」，
-   而这要求状态、投影捕获与回放缓冲在同一块 arena 里 —— **共享 arena 已经有了**
-   ✓（见下面「四个 runtime 共享一个 arena」✓），这一条的前提**解掉了** ✓。
+2. **递归状态的回退** ✓ **已经做了** ✓（2026-12-29 ✓，见上面「递归状态的影子与回退：
+   设备链与 MTP 不再互斥」✓）：影子是设备内的一份拷贝 ✓，验证之前取 ✓、回退时放回 ✓，
+   放回之后 committed 行重放一遍 ✓。**残差那条不用做** ✓ —— 链的 forward 结尾本来就把
+   残差读回 host ✓。
+   **还没做的是 recurrent capture** ✓（qwen35.rs 的 `capture_qkv/z/beta/alpha` ✓）：
+   回退现在重放的是**整条链** ✓，capture 能让回退只重放状态更新、不重读权重 ✓。
+   **MTP 路径现在比 greedy 慢** ✓（90.6 vs 39 ms/token ✓）：草稿头在 host 上 ✓，
+   下一个要做的是**草稿头的词表投影上设备** ✓。
    解锁顺序与验收见 [TODO-069](../../docs/develop/TODO.md)。
 3. **稀疏注意力的块选择**仍在 host，块数每个 token 不同，host 与设备要按同样的规则算。
 4. **host 侧还有 ~7.6 ms/token** ✓（2026-12-29 的 stage 口径 ✓）：稀疏注意力
