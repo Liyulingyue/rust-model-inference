@@ -2699,7 +2699,7 @@ fn build_text_from_source(
     let mmproj = mmp.clone();
     let unimerge = crate::models::unimerge::is_model(source.as_ref());
     if unimerge {
-        crate::app::cli::validate_unimerge_options(options, source.as_ref())?;
+        crate::models::unimerge::validate_options(options, source.as_ref())?;
     }
     if let Some(projector) = mmproj.as_deref() {
         // A CPU runtime construction error can otherwise become a 501 fallback.

@@ -518,7 +518,7 @@ pub fn normalize_resized_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
+    use crate::core::tensor::{GGMLType, MetaValue, MetaValueType, TensorInfo, TensorSource};
     use std::sync::Arc;
 
     /// A 16 kHz PCM16 WAV with the given samples.
@@ -714,6 +714,29 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn tiled_q8_prefill_is_checkpoint_specific() {
+        for (name, enabled) in [
+            ("UniMerge-Qwen3.5-2B-DomainMix-16in1", true),
+            ("Qwen3.5-0.8B", false),
+            ("UniMerge-Qwen3.5-2B-Other", false),
+        ] {
+            let source = Stub::with(
+                vec![
+                    ("general.name", MetaValue::String(name.into())),
+                    ("general.architecture", MetaValue::String("qwen35".into())),
+                ],
+                &[],
+            );
+            assert_eq!(
+                crate::models::hybrid::capabilities(source.as_ref()).tiled_q8_prefill,
+                enabled,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn unimerge_requires_the_matching_vision_checkpoint() {
         let text = |name: &str| {
@@ -763,6 +786,31 @@ mod tests {
         let decoder = text(name);
         let mut projector = vision(name, 2048);
         validate_vision_pair(decoder.as_ref(), &projector).unwrap();
+        for (mask, valid) in [
+            (
+                MetaValue::Array(MetaValueType::Bool, vec![MetaValue::Bool(false); 24]),
+                true,
+            ),
+            (
+                MetaValue::Array(
+                    MetaValueType::Bool,
+                    vec![MetaValue::Bool(false), MetaValue::Bool(true)],
+                ),
+                false,
+            ),
+            (MetaValue::Bool(true), false),
+        ] {
+            let mut marked = vision(name, 2048);
+            marked
+                .meta
+                .push(("clip.vision.is_deepstack_layers".into(), mask));
+            let result = validate_vision_pair(decoder.as_ref(), &marked);
+            if valid {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("DeepStack"));
+            }
+        }
         for other in ["UniMerge-Qwen3.5-2B-General-10in1", "Qwen3.5"] {
             assert!(validate_vision_pair(decoder.as_ref(), &vision(other, 2048)).is_err());
             assert!(validate_vision_pair(text(other).as_ref(), &projector).is_err());

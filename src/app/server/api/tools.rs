@@ -1680,7 +1680,7 @@ mod tests {
 
     #[test]
     fn unimerge_requires_a_template_to_preserve_the_thinking_default() {
-        use crate::app::cli::{validate_unimerge_options, CliOptions};
+        use crate::app::cli::CliOptions;
         let mut source = qwen35_source("UniMerge-Qwen3.5-4B-General-10in1");
         let mut options = CliOptions::default();
         let key = "tokenizer.chat_template";
@@ -1689,13 +1689,13 @@ mod tests {
                 source.0.insert(key.into(), MetaValue::String(text.into()));
             }
             assert_eq!(
-                validate_unimerge_options(&options, &source).is_ok(),
+                crate::models::unimerge::validate_options(&options, &source).is_ok(),
                 value == Some("{{ messages }}")
             );
         }
         source.0.remove(key);
         options.chat_template_file = Some("custom.jinja".into());
-        validate_unimerge_options(&options, &source).unwrap();
+        crate::models::unimerge::validate_options(&options, &source).unwrap();
 
         let empty = crate::prompt::jinja::JinjaChatTemplate::compile(
             "{% if false %}ignored{% endif %}",

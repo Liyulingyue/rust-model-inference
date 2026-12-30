@@ -1221,7 +1221,7 @@ impl Qwen35VulkanSession {
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?
         };
         ops.enable_tiled_q8_and_k(max_rows);
-        if contracts.q8_0 {
+        if model.tiled_q8_prefill && contracts.q8_0 {
             ops.enable_apple_q8_prefill()?;
         }
         let hadamard = rotation

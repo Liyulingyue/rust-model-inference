@@ -1,5 +1,5 @@
 //! Run the Q8_0 image check with UNIMERGE_Q8_DIR pointing at the converter output.
-use rust_model_inference::app::cli::{validate_unimerge_options, CliOptions};
+use rust_model_inference::app::cli::CliOptions;
 use rust_model_inference::models::{hybrid::HybridTextModel, unimerge};
 use rust_model_inference::{MetaValue, TensorInfo, TensorSource};
 use std::{env, path::PathBuf, process::Command};
@@ -31,7 +31,7 @@ fn shared_architecture_keeps_checkpoint_specific_guards() {
         MetaValue::String(NAME.into()),
     );
     assert!(unimerge::is_model(&source));
-    let error = validate_unimerge_options(&CliOptions::default(), &source).unwrap_err();
+    let error = unimerge::validate_options(&CliOptions::default(), &source).unwrap_err();
     assert!(error.contains("tokenizer.chat_template"), "{error}");
     let error = HybridTextModel::from_source(&source).err().unwrap();
     assert!(

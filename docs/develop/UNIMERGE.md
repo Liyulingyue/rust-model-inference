@@ -8,6 +8,8 @@
 | [4B DomainMix](https://modelscope.cn/models/inclusionAI/UniMerge-Qwen3.5-4B-DomainMix-16in1) / [4B General](https://modelscope.cn/models/inclusionAI/UniMerge-Qwen3.5-4B-General-10in1) | 2560 | 32 | 24 × 1024 | 开 |
 | [9B DomainMix](https://modelscope.cn/models/inclusionAI/UniMerge-Qwen3.5-9B-DomainMix-16in1) / [9B General](https://modelscope.cn/models/inclusionAI/UniMerge-Qwen3.5-9B-General-10in1) | 4096 | 32 | 27 × 1152 | 开 |
 
+运行时用 `general.architecture=qwen35` 和上表六个检查点的完整 `general.name` 识别 UniMerge。请保留转换器写入的元数据，解码器与视觉投影器的 `general.name` 必须相同。可以重命名磁盘文件。改写 GGUF 内部的模型名会使解码器按普通 Qwen3.5 加载，失去 UniMerge 的思考默认值、视频支持和配对校验。投影器只支持最终投影，启用 DeepStack 中间层输出的配置会在加载前报错。
+
 ## 从官方权重转换
 
 先按 [Oracle 构建说明](../../tools/oracle/unimerge/README.md) 准备固定版本的 llama.cpp 和 Python 依赖。在仓库根目录执行以下命令。将 `ROOT` 设置为本地模型目录。
@@ -100,7 +102,7 @@ PY
 
 ### Apple Silicon 上的 Q8_0
 
-UniMerge 的文本解码器沿用 Qwen3.5 的驻留式 Vulkan 路径。M 系列 Mac 使用 NEON 的累加顺序且设备支持分块整数点积时，至少 8 行的原生 Q8_0 投影会调用 `stream_q8`。每个工作组处理 32 行输入和 32 列输出，每条线程算 4 行和 4 列。投影可以复用输入和权重。单词解码沿用单行内核，CPU 对循环状态的有限值检查改为批量处理，仍会在写入缓存前拒绝 NaN 和无穷大。
+UniMerge 的文本解码器沿用 Qwen3.5 的驻留式 Vulkan 路径。M 系列 Mac 使用 NEON 的累加顺序且设备支持分块整数点积时，UniMerge 至少 8 行的原生 Q8_0 投影可调用 `stream_q8`。调度需要满足设备的 X 和 Z 工作组上限。其他 Qwen3.5 检查点沿用原有投影选择。每个工作组处理 32 行输入和 32 列输出，每条线程算 4 行和 4 列。投影可以复用输入和权重。单词解码沿用单行内核，CPU 对循环状态的有限值检查改为批量处理，仍会在写入缓存前拒绝 NaN 和无穷大。
 
 [改动前后的计时与回归](../../tools/oracle/unimerge/validation.md#vulkan-预填充和解码复测)使用相同的 Q8_0 文件，分别列出提示处理耗时和连续解码速度。
 

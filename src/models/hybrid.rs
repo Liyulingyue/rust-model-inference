@@ -23,6 +23,9 @@ pub(crate) struct VideoProcessor {
 pub(crate) struct Capabilities {
     pub video: Option<VideoProcessor>,
     pub strict_native_mtp: bool,
+    /// The 32x32 projection changes the FP32 reduction order.
+    #[cfg(feature = "vulkan")]
+    pub tiled_q8_prefill: bool,
     pub prompt_starts_thinking: Option<fn(&BPETokenizer, &[u32]) -> bool>,
 }
 
@@ -34,12 +37,16 @@ pub(crate) fn capabilities(source: &dyn TensorSource) -> Capabilities {
                 encode: super::unimerge::encode_video,
             }),
             strict_native_mtp: true,
+            #[cfg(feature = "vulkan")]
+            tiled_q8_prefill: true,
             prompt_starts_thinking: Some(super::unimerge::prompt_starts_thinking),
         };
     }
     Capabilities {
         video: None,
         strict_native_mtp: false,
+        #[cfg(feature = "vulkan")]
+        tiled_q8_prefill: false,
         prompt_starts_thinking: None,
     }
 }

@@ -9897,21 +9897,12 @@ impl<'a> Qwen3Ops<'a> {
             format == GpuWeightFormat::Q8_0
                 && bindings.weight_layout == GpuWeightLayout::Native
                 && token_rows >= 8
-                // stream_q8 indexes columns with X alone. The ordinary kernel
-                // can split a wide projection across X and Y.
-                && columns.div_ceil(32) <= self.context.limits.max_compute_work_group_count[0] as usize
         }) {
-            return self.record_custom(
-                commands,
-                kernel,
-                Some(bindings),
-                &push,
-                [
-                    as_u32(columns.div_ceil(32), "stream columns")?,
-                    1,
-                    as_u32(token_rows.div_ceil(32) * outputs.len(), "stream groups")?,
-                ],
-            );
+            if let Some(grid) =
+                stream_q8_dispatch(columns, token_rows, outputs.len(), &self.context.limits)
+            {
+                return self.record_custom(commands, kernel, Some(bindings), &push, grid);
+            }
         }
         let tiled_pipeline = if compact {
             Q8_MATMUL_TILED_COMPACT
@@ -13762,6 +13753,24 @@ fn matmul_dispatch(
         .checked_mul(grouped_weights)
         .ok_or(VulkanError::OutOfMemory)?;
     row_dispatch(output_rows, z, limits)
+}
+
+fn stream_q8_dispatch(
+    columns: usize,
+    token_rows: usize,
+    groups: usize,
+    limits: &vk::PhysicalDeviceLimits,
+) -> Option<[u32; 3]> {
+    // stream_q8 uses X alone for columns and Z for grouped token tiles.
+    // Only the ordinary projection can split a wide grid across X and Y.
+    matmul_dispatch(
+        columns.div_ceil(32),
+        token_rows.div_ceil(32),
+        groups,
+        limits,
+    )
+    .ok()
+    .filter(|grid| grid[1] == 1)
 }
 
 fn expand_dispatch_z(
@@ -25070,6 +25079,21 @@ mod tests {
             assert_eq!(dispatch, expected, "format={format:?}");
             assert_eq!([push[5], push[8], push[11]], [65, 28, 8]);
         }
+    }
+
+    #[test]
+    fn stream_q8_dispatch_requires_unsplit_columns_and_bounded_grouped_tiles() {
+        let limits = super::vk::PhysicalDeviceLimits {
+            max_compute_work_group_count: [2, 8, 6],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::stream_q8_dispatch(64, 64, 3, &limits),
+            Some([2, 1, 6])
+        );
+        assert_eq!(super::stream_q8_dispatch(65, 64, 3, &limits), None);
+        assert_eq!(super::stream_q8_dispatch(64, 65, 3, &limits), None);
+        assert_eq!(super::stream_q8_dispatch(64, usize::MAX, 3, &limits), None);
     }
 
     #[test]

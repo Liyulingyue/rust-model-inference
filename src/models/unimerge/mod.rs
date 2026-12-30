@@ -1,6 +1,8 @@
 //! UniMerge keeps the Qwen3.5 architecture. Its two merges per size have
 //! different vision weights even though the shapes and tokenizer match.
-use crate::core::tensor::{require_tensor_meta, GGMLType, MetaValue, TensorSource};
+use crate::app::CliOptions;
+use crate::core::scratchpad::KvFormat;
+use crate::core::tensor::{require_tensor_meta, GGMLType, MetaValue, MetaValueType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
 use crate::models::qwen35::trunk::{weights::load_weight, HybridTrunk, Qwen35Config};
@@ -87,6 +89,72 @@ pub(crate) fn prompt_starts_thinking(tokenizer: &BPETokenizer, ids: &[u32]) -> b
         .ends_with("<think>")
 }
 
+pub fn validate_options(options: &CliOptions, source: &dyn TensorSource) -> Result<(), String> {
+    // The generic ChatML fallback would silently disable thinking on 4B and 9B.
+    if options.chat_template_file.is_none()
+        && source
+            .metadata("tokenizer.chat_template")
+            .and_then(|v| v.to_string_val())
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err("UniMerge needs tokenizer.chat_template or --chat-template-file".into());
+    }
+    validate_modes(options)
+}
+
+fn validate_modes(options: &CliOptions) -> Result<(), String> {
+    if options.invalid_kv_cache
+        || (options.kv_format_explicit && options.kv_format != KvFormat::F32)
+    {
+        return Err("UniMerge supports only --kv-cache f32".into());
+    }
+    // The hybrid generator does not consume these flags.
+    for (enabled, flag) in [
+        (options.embedding, "--embedding"),
+        (options.rerank, "--rerank"),
+        (options.tts, "--tts"),
+        (options.audio.is_some(), "--audio"),
+        (options.bench, "--bench"),
+        (options.profile, "--profile"),
+        (options.dump_logits, "--dump-logits"),
+        (options.chat_template.is_some(), "--chat-template"),
+    ] {
+        if enabled {
+            return Err(format!("{flag} is not supported for UniMerge"));
+        }
+    }
+    if options
+        .image
+        .as_deref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return Err("Missing value for --image".into());
+    }
+    if (options.image.is_some() || options.video.is_some())
+        && options
+            .mmproj
+            .as_deref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+    {
+        return Err("UniMerge image and video input require a matching --mmproj".into());
+    }
+    let speculative = options.effective_mtp_draft() > 0
+        || options.dspark_model.is_some()
+        || options.effective_ngram_draft() > 0;
+    if speculative
+        && (options.jev
+            || options.image.is_some()
+            || options.video.is_some()
+            || options.tts_model.is_some())
+    {
+        return Err("UniMerge speculative decoding requires text generation without media".into());
+    }
+    if options.video.is_some() && (options.image.is_some() || options.tts_model.is_some()) {
+        return Err("UniMerge video requires a single clip without images or TTS".into());
+    }
+    Ok(())
+}
+
 pub fn validate_components(
     decoder: &dyn TensorSource,
     projector: &dyn TensorSource,
@@ -129,6 +197,14 @@ pub fn validate_components(
     ] {
         if projector.metadata(key).and_then(MetaValue::to_u64) != Some(value) {
             return Err(format!("UniMerge projector requires {key} = {value}"));
+        }
+    }
+    // The hybrid trunk consumes only the final projection, never intermediate features.
+    if let Some(mask) = projector.metadata("clip.vision.is_deepstack_layers") {
+        match mask {
+            MetaValue::Array(MetaValueType::Bool, flags)
+                if flags.iter().all(|v| matches!(v, MetaValue::Bool(false))) => {}
+            _ => return Err("UniMerge requires a vision projector without DeepStack".into()),
         }
     }
     // The shared encoder takes its output width from the tensor itself.
@@ -207,6 +283,37 @@ pub(crate) fn encode_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unimerge_rejects_ignored_modes_and_invalid_video_combinations() {
+        let mut options = CliOptions::default();
+        validate_modes(&options).unwrap();
+        options.kv_format_explicit = true;
+        options.kv_format = KvFormat::F16;
+        assert!(validate_modes(&options).is_err());
+        options.kv_format = KvFormat::F32;
+        options.embedding = true;
+        assert!(validate_modes(&options)
+            .unwrap_err()
+            .contains("--embedding"));
+        options.embedding = false;
+        options.image = Some("".into());
+        assert!(validate_modes(&options).unwrap_err().contains("--image"));
+        options.image = None;
+        options.video = Some("clip.mp4".into());
+        assert!(validate_modes(&options).unwrap_err().contains("--mmproj"));
+        options.mmproj = Some("mmproj.gguf".into());
+        validate_modes(&options).unwrap();
+        options.image = Some("red.png".into());
+        assert!(validate_modes(&options).is_err());
+        options.video = None;
+        options.mtp_draft = Some(2);
+        assert!(validate_modes(&options).is_err());
+        options.image = None;
+        validate_modes(&options).unwrap();
+        options.jev = true;
+        assert!(validate_modes(&options).is_err());
+    }
 
     #[test]
     fn video_budget_counts_the_odd_last_frame_once() {

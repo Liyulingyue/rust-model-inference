@@ -1163,7 +1163,7 @@ fn main() {
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
     if unimerge {
-        app::run_or_exit(app::cli::validate_unimerge_options(
+        app::run_or_exit(rust_model_inference::models::unimerge::validate_options(
             &options,
             source.as_ref(),
         ));
