@@ -7098,11 +7098,31 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
 
       ⇒ **默认关**（`RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1` 才开 ✓）——**理由是
       还没到能默认开的时候**：上面这 15% 是**微基准**，而 TODO 要求的口径是
-      **端到端**（各架构交替跑取中位数，输出逐字节相同才算过），而**本机没有
-      K-quant 的模型**（`models/` 里只有 Q8_0 与 F32）⇒ 端到端那一步没做。
+      **端到端**（各架构交替跑取中位数，输出逐字节相同才算过）。
       再加上**这台机器的时钟不稳**（见下面「按设备选」那条：840 ↔ 1845 MHz），
       宽形状那几行的绝对值 7 遍能差 2 倍（Q5_K 1024×4096 是 122–256 µs）⇒
       **只有窄投影那几行（14–16 µs，7 遍差 < 15%）算数**。
+
+      **（2026-12-30：端到端量了 —— 那个 15% 没有兑现。）** 本机原先没有
+      K-quant 的模型 ⇒ 从 ModelScope 下了 **`unsloth/Qwen3-0.6B-GGUF`** 的
+      `Qwen3-0.6B-Q4_K_M.gguf` 与 `Qwen3-0.6B-Q5_K_M.gguf`（两个都是 K-quant，
+      稠密模型 ⇒ 走 cooperative 核）⇒ **RTX 3060 Ti**，Vulkan 设备路径，贪心
+      解码 128 个 token，**两个档交替跑**（`RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0`
+      ⇒ 暂存、`=1` ⇒ 直读）、各 7 遍取 `Generation: X t/s` 的**中位数**：
+
+      | 权重 | 暂存 | 直读 | 比值 |
+      |---|---:|---:|---:|
+      | Q4_K_M | 85.5 t/s | 86.0 | 1.006 |
+      | Q5_K_M | 85.7 t/s | 85.7 | **1.000** |
+
+      ⇒ **端到端是平手**（Q4_K 那 0.6% 在散布之内）⇒ **微基准那个 15% 兑现不了**
+      ⇒ **默认关是对的**，而且**理由比「还没量」更硬**：量过了，是平手。
+      ⇒ **输出逐字节相同**（Q4_K 212 字符、Q5_K 337 字符）⇒ 两个核**在真实
+      decode 上也是同一个结果**（不只是那个合成权重的逐位对拍）。
+      ⇒ **为什么不兑现**（读数，不是断言）：那 15% 赢在**一个形状**上
+      （Q5_K 1024×1024 的窄投影），而**整条 decode 里那个形状占的比重小**
+      （Qwen3-0.6B 的投影宽度是 1024/2048 与 3072）⇒ 摊到整条 decode 上就被
+      摊平了 ⇒ **这正是微基准不能当结论的原因**。
 
       **为什么另外八个没做**（row 核 5 个 + pairs 核 3 个）：
       * **row 核**（`q{2,3,4,5,6}_k_matmul.comp`）：暂存的是**同一份** 256 字节，
@@ -7247,7 +7267,10 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       ⇒ **怎么复现**（三个档交替跑，各 9 遍，取 `Generation: X t/s` 的中位数）：
 
       ```sh
-      target/release-fast/rust-model-inference.exe         --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf         --prompt "Explain, in detail, how a refrigerator works:"         --max-tokens 128 --compute vulkan --temp 0
+      target/release-fast/rust-model-inference.exe \
+        --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf \
+        --prompt "Explain, in detail, how a refrigerator works:" \
+        --max-tokens 128 --compute vulkan --temp 0
       # RMI_GPU_KQUANT_COOPERATIVE=0 ⇒ 全 row；=1 ⇒ 全 cooperative；不设 ⇒ 表本身
       ```
       ⇒ 形状上说得通：Qwen3-0.6B 的投影宽度是 1024/2048（q/k/v/o）与 3072
@@ -7265,8 +7288,12 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       分界线，还是三个设备三个答案。
       **还差 125H 的 Q5_K**（那台机器只量了 Q4_K）⇒ 补上之前，那台机器的 Q5_K
       仍走通用规则。
-- [ ] **量收益，再决定要不要默认开。** 口径与 Q8_0 那把刀一样（隔离 + 端到端，
-      各架构交替跑取中位数，输出逐字节相同才算过）。
+- [x] **量收益，再决定要不要默认开。** **（2026-12-30 量了：收益是 0 ⇒ 维持
+      默认关。**）** 口径与 Q8_0 那把刀一样（隔离 + 端到端，各架构交替跑取中位数，
+      输出逐字节相同才算过）。用了 ModelScope 上 `unsloth/Qwen3-0.6B-GGUF` 的
+      **Q4_K_M 与 Q5_K_M** 两个 build ⇒ 端到端**平手**（1.006× / 1.000×），
+      输出逐字节相同 ⇒ **结论：默认关**（`RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1`
+      才开）——**理由从「还没量」变成「量了，是平手」**，比原来更硬。
 - [ ] **Q8_0 的 row 核与 transposed 核也在暂存激活**（事实十一的表）⇒ 若 unstaged
       的收益确实来自「少一趟往返」，这两个核也该各有一个 unstaged 变体；但 row 核
       是 96 GB/s 那个（事实四）⇒ 它的瓶颈不在这条往返上，**别顺手改**。
