@@ -122,11 +122,24 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 
 | 权重格式 | decode 用的核 | 权重怎么取 | 实测 GB/s（逐形状的范围） |
 |---|---|---|---|
-| Q4_K | pairs 核（宽投影）/ cooperative 核（窄投影）/ row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
-| Q5_K | pairs 核 / cooperative 核 / row 核 | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
+| Q4_K | **cooperative 核**（≤ 4096 列），否则 row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
+| Q5_K | **cooperative 核**（任何宽度） | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
 | Q6_K | row 核 | 32 位字，寄存器里拆码 | row 7–87 |
 | **Q2_K** | **只有 row 核** | **一个字节一个字节**（scales） | **row 1–11** |
 | **Q3_K** | **只有 row 核** | **一个字节一个字节**（scales、hmask、codes） | **row 0–3** |
+
+> **（2026-12-30 更正「decode 用的核」那一列。）** 原来写的是「pairs 核（宽投影）」，
+> 那是照着探针里一个写死的标签说的，标签本身错了：**pairs 核在
+> `enable_paired_k_quants()` 后面，而只有 minicpm5_moe 调它** ⇒ **稠密模型
+> （Qwen3 / Qwen3.5 等）的 decode 投影走不到 pairs 核，无论多宽**。上表的
+> 「cooperative 核」才是稠密 decode 路径上的核。表里的 pairs 字节率仍然有用 ——
+> 它是**另两个核**（MoE 模型的专家路径、以及将来可能开的开关）的实测值。
+>
+> 选择规则现在写在一处：`src/vulkan/ops.rs` 的 `kquant_decode_kernel`，
+> **路由器自己调它**，探针的「production picks」标签也调它 ⇒ 标签不会再和代码
+> 走偏。表由 `the_dense_decode_kernel_choice_is_the_table` 钉住（纯 CPU），
+> `the_dense_decode_path_selects_the_cooperative_or_row_kernel` 在设备上核对
+> 路由器选的核是不是那一个。
 
 2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测，
 探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes`（逐形状的表见
@@ -135,9 +148,10 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 ⇒ **Q2_K 与 Q3_K 既没有 pairs 核也没有 cooperative 核**：它们的 row 核按字节取权重
 （Q3_K 的块是 110 字节，hmask 与 codes 都按字节读），而 Q4_K/Q5_K/Q6_K 的 row 核
 按 32 位字取。⇒ **按那张表逐形状算：Q3_K 的 row 核比 Q4_K 的 row 核慢 6.6–12.5×，
-Q2_K 慢 1.5–2.6×**；跟 Q4_K 的**生产**核（pairs）比则是 8.7–23.9× 与 1.9–4.4×。
+Q2_K 慢 1.5–2.6×**；跟 Q4_K 的 **cooperative 核**（稠密 decode 路径上真正跑的那个）
+比则是 **5.3–15.0×** 与 **1.2–2.6×**，跟 pairs 核比是 8.7–23.9× 与 1.9–4.4×。
 （TODO-150 里那个「5–9×」是**宽投影上跟 cooperative 核**比出来的 5.3–9.2×，
-两个比法都在那儿，对不上的是把它们混着用。）
+几个比法都在那儿，对不上的是把它们混着用；上面这行给的是全部形状的区间。）
 
 ⇒ **门禁现在看格式了**：设备路径绑定这两档权重时会打一行
 （`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），

@@ -6852,8 +6852,8 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
 * `q2_k_matmul.comp`、`q3_k_matmul.comp`、`q4_k_matmul.comp`、
   `q5_k_matmul.comp`、`q6_k_matmul.comp`（row 核）
 * `q4_k_matmul_cooperative.comp`、`q5_k_matmul_cooperative.comp`（cooperative 核）
-* `k_pairs.glsl` 的 `q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs`（pairs 核，**宽投影的
-  生产 decode 路径**，同样把激活暂存在 `shared uint input_pair[256]`）
+* `k_pairs.glsl` 的 `q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs`（pairs 核，**MoE 模型的
+  路径**——它把激活暂存在 `shared uint input_pair[256]`；稠密模型走不到它，见下）
 
 同一批模型量出来的字节率说明这件事不小：Qwen3-0.6B 的 **Q4_K_M 每 token 读的字节
 比 Q8_0 少 44%，时间却一样**（9.8 vs 9.0 ms/token）⇒ **decode 的瓶颈不是权重有多大，
@@ -6878,9 +6878,11 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       | 3072×512 | — | 193.5 (3) | 1161.4 (1) | 111.7 (8) / 77.6 (11) / **48.6 (18)** | 104.8 (10) / 82.2 (13) / **58.3 (19)** | 74.2 (17) / **60.8 (21)** |
 
       四个结论：
-      ① **pairs 核是 Q4_K / Q5_K 的生产 decode 路径，也是本机最快的**（比同形状的
-      Q8_0 cooperative 核快 1.7–2.4×，而权重字节只有它的一半）⇒ 「K-quant 的核按字节
-      算只有 Q8_0 的一半」在这台设备上不成立；
+      ① **pairs 核在这台设备上最快**（比同形状的 Q8_0 cooperative 核快 1.7–2.4×，
+      而权重字节只有它的一半）⇒ 「K-quant 的核按字节算只有 Q8_0 的一半」在这台设备上
+      不成立。
+      **（2026-12-30 更正：这一条原本还写着「pairs 核是 Q4_K / Q5_K 的生产 decode
+      路径」，那半句是错的 —— 见下面「查清 decode 走哪个核」那条。）**
       ② **Q2_K 与 Q3_K 没有 pairs 核也没有 cooperative 核**，只能走 row 核，而 row 核
       对它们只有 0–11 GB/s（Q4_K 的 row 核是 3–28 GB/s）⇒ 这两个格式在设备上基本没有
       可用的核。（2026-12-29 补正：这里的「Q3_K 比 Q4_K 慢 5–9×」是**宽投影上跟
@@ -6892,11 +6894,42 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       ④ **pairs 核在本机每个形状都最快，包括生产选 cooperative 的窄投影**
       （1024×512：23.4 vs 32.8 µs；3072×512：48.6 vs 77.6 µs ⇒ 快 1.4–1.6×）
       ⇒ 「columns >= 1024 才走 pairs」这条阈值是按设备定的，不是按形状定的。
-- [ ] **查清 decode 走哪个核（动手前的前置，已查）。** `src/vulkan/ops.rs` 的选择逻辑
-      **没有开关**：单 token 行（`push[21] == 1`）且不是专家路径时，Q4_K / Q5_K 先看
-      `columns >= 1024` ⇒ **pairs 核**，否则 **cooperative 核**（Q4_K 还要求
-      `columns <= 4096`）；Q2_K / Q3_K / Q6_K 一律 **row 核**。多 token 行（预填）另走
-      pairs 或 tiled 核，与本条无关。
+      **（2026-12-30 更正：「生产选 cooperative」这半句的前提是错的 —— 稠密模型压根
+      走不到 pairs 核；这条结论说的是「若开了 pairs，它在这些窄形状上也更快」。）**
+- [x] **查清 decode 走哪个核（动手前的前置，已查）。** **（2026-12-30 查完，结论与
+      原来写的不一样。）** 原来这条写的是「选择逻辑没有开关：单 token 行且不是专家路径
+      时，Q4_K / Q5_K 先看 `columns >= 1024` ⇒ pairs 核，否则 cooperative 核」。
+      **那是照着探针里一个写死的标签说的，那个标签本身错了。**
+
+      真相：**选择逻辑有一个开关，而且稠密模型走不到 pairs 核。** pairs 核在
+      `enable_paired_k_quants()` 后面，而**只有 minicpm5_moe 调它**
+      （`src/models/minicpm5_moe/device.rs:584` 与 `expert.rs:307`）⇒ 稠密模型
+      （Qwen3 / Qwen3.5 等）的 decode 投影**永远选不到 pairs 核**，无论多宽。
+
+      规则现在写在一处：`src/vulkan/ops.rs` 的 `kquant_decode_kernel`，**路由器自己
+      调它**，探针的「production picks」标签也调它 ⇒ 标签不会再和代码走偏。
+
+      | 权重格式 | 单 token 行（decode） | 多 token 行（预填） |
+      |---|---|---|
+      | Q4_K | **cooperative**（`columns <= 4096`），否则 row | row |
+      | Q5_K | **cooperative**（任何宽度） | row |
+      | Q6_K | row | row |
+      | Q2_K / Q3_K | row | row |
+      | 开了 pairs 开关的模型（minicpm5_moe） | Q4_K / Q5_K 且 `columns >= 1024` ⇒ pairs；Q6_K 仍 row | pairs |
+
+      三条门把它钉住：
+      * `the_dense_decode_kernel_choice_is_the_table`（纯 CPU，不需设备）——把上面
+        这张表钉成一张测试表；
+      * `the_dense_decode_path_selects_the_cooperative_or_row_kernel`（需设备 +
+        `RUST_GPU_DISPATCH_TRACE=2`）——**跑真的 dispatcher，看它选的核是不是上表
+        那一个**（2026-12-30 在 RTX 3060 Ti 上过：Q4_K/Q5_K 走 cooperative，其余
+        走 row）；
+      * `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`（需设备）——核选对了，
+        逐位也还是 CPU 的。
+
+      ⇒ **对上一个 todo（写 unstaged 变体）的影响：生产 decode 路径上的核是
+      cooperative，不是 pairs** ⇒ 第一个 unstaged 变体该做的是
+      `q4_k_matmul_cooperative.comp`，不是 `k_pairs.glsl`。
 - [ ] **写 K-quant 的 unstaged 变体。** 照 `q8_matmul_cooperative_direct.comp` 的
       形状改：激活在用到的地方直接读，不进共享内存 ⇒ **算术不能动**（K-quant 的
       归约次序有约束，见 `src/ops/quant/kquant_i32_first.rs`）⇒ 与现核**逐位**
@@ -6904,9 +6937,13 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       **0.97×–1.32×**（`q8_cooperative_activation_staging_variants`：1024×3072 是
       1.32×，1024×4096 反而是 0.97×）⇒ 那趟往返在核算术面前不是大头，收益**随设备
       与形状变化**，本机看不到 Q8_0 那边的大头（TODO-149 记的那台机器上 K-quant 与
-      Q8_0 同耗时）。核的清单也要按上面的路由写：row 核 5 个 + cooperative 核 2 个
-      + **pairs 核 3 个**（`k_pairs.glsl` 同样把激活暂存在 `shared uint input_pair[256]`），
-      共 10 个。
+      Q8_0 同耗时）。
+      **（2026-12-30 更正核的清单的排序依据。）** 清单还是 10 个（row 核 5 个 +
+      cooperative 核 2 个 + pairs 核 3 个，`k_pairs.glsl` 同样把激活暂存在
+      `shared uint input_pair[256]`），但**先后次序变了**：稠密 decode 路径上的核是
+      **cooperative**（不是 pairs，见上面「查清 decode 走哪个核」那条）⇒ **第一个
+      unstaged 变体该做 `q4_k_matmul_cooperative.comp`**；pairs 核排在最后，因为
+      只有 MoE 模型走它。
 - [ ] **给 Q2_K / Q3_K 补 pairs 核 —— 做不到，别做。**（2026-12-28 更正：先前写的
       「补 pairs 核」是错的。）pairs 那把刀的机制是「权重**一个字节一个码**，激活两个
       字节打包成 `x + 65536·y`，一次乘法取出两行的整数点积」：Q4_K 靠拆半字节
@@ -6943,9 +6980,10 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       ⇒ 没重复加）。
 
       ⇒ **这一条结案**。剩下的「让门禁按格式选核」是下一条（要两台机器的实测）。
-- [ ] **K-quant 的核该按设备选，不该按阈值选。** 上表结论 ④：本机每个形状都是 pairs
-      最快，包括生产选 cooperative 的窄投影（快 1.4–1.6×），而路由里那条
-      「columns >= 1024 才走 pairs，否则走 cooperative」是按一台机器定的。
+- [ ] **K-quant 的核该按设备选，不该按阈值选。** **（2026-12-30：前提变了 —— 稠密
+      模型压根走不到 pairs 核，所以这条问的是「cooperative 核的阈值该不该按设备选」，
+      而不是「pairs 的阈值」。）** 上表结论 ④：pairs 在每个形状都最快，包括生产选
+      cooperative 的窄投影（快 1.4–1.6×）。
       **但探查结论不能直接变成默认值机制**，也别在启动时校准一次两个核来定路由
       （TODO-039：设备被别的任务占着时，单次计时会骗人，而启动正是最容易骗人的
       时刻；那样选出来的核每次运行可能不同，设备路径的规划也不再可复现）。仓库里
@@ -6957,6 +6995,17 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       ③ 若不一致，阈值就按设备列一张表，别用一条通用阈值。
       前提是先确认 pairs 核在窄投影上的正确性（它现在的调用方都是宽投影，要过
       `src/vulkan/kquant_parity.rs` 那套逐位对拍）。
+      **（2026-12-30：第二台机器量了，但那张表现在不能用。）** 本机的独显是 RTX
+      3060 Ti，**它和 Windows 桌面共用**（合成器一直在跑，`nvidia-smi` 显示常态
+      38–40% 的占用），而**时钟在 840 MHz 与 1845 MHz 之间来回跳**（上限 2100）⇒
+      同一个形状连量三次，Q4_K 1024×4096 的 row 核是 39.6 / 76.1 / 43.0 µs，
+      Q5_K 1024×4096 是 185 / 335.6 / 232.4 µs ⇒ **表的量级都盖不住**。
+      这正是 TODO-039 说的那个坑（设备被别的任务占着时，计时会骗人），只是这次
+      占着它的是桌面本身。
+      ⇒ **要在这台机器上量表，先得让 GPU 独占**（关掉合成器的占用 / 用一台不跑桌面
+      的机器 / 用 `nvidia-smi -lgc` 锁时钟），否则量出来的数不能进默认值。
+      **在那之前，第二台机器的表不记进本文** —— 记一张量级都盖不住的表，比不记更坏：
+      它会让人以为「两台一致」或「两台不一致」已经有答案了。
 - [ ] **量收益，再决定要不要默认开。** 口径与 Q8_0 那把刀一样（隔离 + 端到端，
       各架构交替跑取中位数，输出逐字节相同才算过）。
 - [ ] **Q8_0 的 row 核与 transposed 核也在暂存激活**（事实十一的表）⇒ 若 unstaged

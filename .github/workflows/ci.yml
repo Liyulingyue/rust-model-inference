@@ -776,15 +776,16 @@ jobs:
       # cooperative kernel disagreeing, which needs both in one comparison.
       - name: The K-quant shaders have no mode switch and no barrier in non-uniform flow
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_k_quant_shaders
-      # The device path is complete for every weight format the shaders
-      # cover, but two of them have no fast decode kernel: their row kernel
-      # reads the weight a byte at a time and there is no paired or
-      # cooperative kernel to fall back on. The notice that says so is
-      # driven by a table of which format does what, and the table is read
-      # off the shader sources so that it cannot drift away from the
-      # kernels it describes. No device is needed for either check.
       - name: The slow decode formats are the ones whose row kernel reads bytes
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_slow
+      # Which kernel the decode path runs is one rule, and the dispatcher
+      # and the probe both read it -- so a change to the routing shows up
+      # as a change to this table rather than as a silent re-route. The
+      # pairs kernel sits behind a switch that only the MoE model turns
+      # on, so a dense model's decode projection never reaches it, however
+      # wide the projection is. No device is needed for this check.
+      - name: The decode path's kernel choice is the table
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_dense_decode_kernel_choice_is_the_table
       # The K-quant shaders transcribe the shared order (the integers first,
       # then one multiply-add per super-block). The transcription is simulated
       # on the CPU and compared with the reference bit for bit, so a wrong
