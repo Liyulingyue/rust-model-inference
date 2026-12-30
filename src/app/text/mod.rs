@@ -86,6 +86,8 @@ mod tests {
             cls_score: None,
             cls_score_bias: Vec::new(),
             #[cfg(feature = "vulkan")]
+            tiled_q8_prefill: false,
+            #[cfg(feature = "vulkan")]
             gpu: None,
         }
     }

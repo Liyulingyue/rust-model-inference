@@ -22,6 +22,7 @@ converter/
 ├── qwen4exp/     ← Qwen4-35B-A3B-FP8 → `qwen4exp`（HC/QSA/PLE/MTP、九种格式、mmproj）
 ├── qwen_drive/    ← Qwen-Drive 转换器、测试和 source-tensors.json
 ├── sensenova_u1/  ← SenseNova-U1.6-8B-MoT BF16 safetensors → F16 GGUF 转换器和测试
+├── unimerge/     ← inclusionAI UniMerge-Qwen3.5 的 6 套主模型和视觉投影器，见 docs/develop/UNIMERGE.md
 ├── vibevoice/     ← 原版与扩展精度转换器
 ├── yue2/         ← YuE2 主模型与 decoder-only VAE 转换器
 └── utils/        ← 共享 GGUF reader/writer、dtype 和量化工具

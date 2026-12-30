@@ -424,6 +424,14 @@ impl TextBackend {
     fn has_media_capabilities(&self) -> bool {
         self.media.is_some()
     }
+
+    fn supports_video(&self) -> bool {
+        self.media.is_some_and(|media| media.video)
+            || (self.mmproj.is_some()
+                && crate::models::hybrid::capabilities(self.source.as_ref())
+                    .video
+                    .is_some())
+    }
 }
 
 unsafe impl Send for TextBackend {}
@@ -2888,6 +2896,14 @@ fn build_text_from_source(
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
     let mmproj = mmp.clone();
+    let unimerge = crate::models::unimerge::is_model(source.as_ref());
+    if unimerge {
+        crate::models::unimerge::validate_options(options, source.as_ref())?;
+    }
+    if let Some(projector) = mmproj.as_deref() {
+        // A CPU runtime construction error can otherwise become a 501 fallback.
+        crate::models::unimerge::validate_components(source.as_ref(), projector)?;
+    }
     let audio_mmproj = options
         .audio_mmproj
         .as_deref()
@@ -2997,6 +3013,7 @@ fn build_text_from_source(
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
+                || unimerge
                 || template_text
                 || wall_brain
                 || matches!(
@@ -3038,6 +3055,7 @@ fn build_text_from_source(
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
         jinja: options.jinja
             || media.is_some()
+            || unimerge
             || template_text
             || minicpmo
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
@@ -3950,13 +3968,11 @@ pub fn run_server() {
         ),
     };
     if let Some(text) = state.model.text_backend() {
-        if let Some(media) = text.media {
-            if media.audio {
-                router = router.merge(api::audio_routes(text.context_length));
-            }
-            if media.video {
-                router = router.merge(api::video_routes(text.context_length));
-            }
+        if text.media.is_some_and(|media| media.audio) {
+            router = router.merge(api::audio_routes(text.context_length));
+        }
+        if text.supports_video() {
+            router = router.merge(api::video_routes(text.context_length));
         }
     }
     if matches!(

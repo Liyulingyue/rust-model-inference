@@ -1,0 +1,281 @@
+{
+  "2B-DomainMix-16in1/q3_k_m/text/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "One, two,",
+    "generated": "1. 2",
+    "step": 0,
+    "reference": [
+      [3833, 23.055742263793945],
+      [16, 23.005271911621094]
+    ],
+    "actual": [
+      [16, 22.81403350830078],
+      [3833, 22.785785675048828]
+    ],
+    "reference_text": "One, two, three, four, five.",
+    "reply": "1. 2. 3. 4. 5."
+  },
+  "2B-DomainMix-16in1/iq4_nl/text/auto": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "1, 2",
+    "generated": "One, two,",
+    "step": 0,
+    "reference": [
+      [16, 24.434513092041016],
+      [3833, 24.357473373413086]
+    ],
+    "actual": [
+      [3833, 24.485061645507812],
+      [16, 24.48482894897461]
+    ],
+    "reference_text": "1, 2, 3, 4, 5.",
+    "reply": "One, two, three, four, five."
+  },
+  "2B-DomainMix-16in1/iq4_nl/text/vulkan": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "1, 2",
+    "generated": "One, two,",
+    "step": 0,
+    "reference": [
+      [16, 24.434513092041016],
+      [3833, 24.357473373413086]
+    ],
+    "actual": [
+      [3833, 24.485061645507812],
+      [16, 24.48482894897461]
+    ],
+    "reference_text": "1, 2, 3, 4, 5.",
+    "reply": "One, two, three, four, five."
+  },
+  "4B-DomainMix-16in1/q2_k/video/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "blue",
+    "generated": "Blue",
+    "step": 0,
+    "reference": [
+      [11855, 16.950275421142578],
+      [10025, 16.839292526245117]
+    ],
+    "actual": [
+      [10025, 16.416717529296875],
+      [11855, 16.277950286865234]
+    ]
+  },
+  "4B-DomainMix-16in1/q2_k/video/auto": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "blue",
+    "generated": "Blue",
+    "step": 0,
+    "reference": [
+      [11855, 16.950275421142578],
+      [10025, 16.839292526245117]
+    ],
+    "actual": [
+      [10025, 16.670555114746094],
+      [11855, 16.617033004760742]
+    ]
+  },
+  "4B-DomainMix-16in1/q2_k/video/vulkan": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "blue",
+    "generated": "Blue",
+    "step": 0,
+    "reference": [
+      [11855, 16.950275421142578],
+      [10025, 16.839292526245117]
+    ],
+    "actual": [
+      [10025, 16.670555114746094],
+      [11855, 16.617033004760742]
+    ]
+  },
+  "4B-DomainMix-16in1/iq4_nl/text/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "1, 2",
+    "generated": "1. one  \n",
+    "step": 1,
+    "reference": [
+      [11, 20.302366256713867],
+      [13, 20.22065544128418]
+    ],
+    "actual": [
+      [13, 20.1455078125],
+      [11, 20.136056900024414]
+    ],
+    "reference_text": "1, 2, 3, 4, 5",
+    "reply": "1. one  \n2. two  \n3. three  \n4. four  \n5. five"
+  },
+  "4B-DomainMix-16in1/iq4_nl/text/auto": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "1, 2",
+    "generated": "1. one  \n",
+    "step": 1,
+    "reference": [
+      [11, 20.302366256713867],
+      [13, 20.22065544128418]
+    ],
+    "actual": [
+      [13, 20.04543113708496],
+      [11, 19.981792449951172]
+    ],
+    "reference_text": "1, 2, 3, 4, 5",
+    "reply": "1. one  \n2. two  \n3. three  \n4. four  \n5. five"
+  },
+  "4B-DomainMix-16in1/iq4_nl/text/vulkan": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "1, 2",
+    "generated": "1. one  \n",
+    "step": 1,
+    "reference": [
+      [11, 20.302366256713867],
+      [13, 20.22065544128418]
+    ],
+    "actual": [
+      [13, 20.04543113708496],
+      [11, 19.981792449951172]
+    ],
+    "reference_text": "1, 2, 3, 4, 5",
+    "reply": "1. one  \n2. two  \n3. three  \n4. four  \n5. five"
+  },
+  "4B-General-10in1/q4_0/text/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "1, 2",
+    "generated": "One, two,",
+    "step": 0,
+    "reference": [
+      [16, 19.669795989990234],
+      [3833, 19.65764617919922]
+    ],
+    "actual": [
+      [3833, 19.702045440673828],
+      [16, 19.670005798339844]
+    ],
+    "reference_text": "1, 2, 3, 4, 5.",
+    "reply": "One, two, three, four, five."
+  },
+  "4B-General-10in1/q3_k_m/text/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "one, two,",
+    "generated": "One, two,",
+    "step": 0,
+    "reference": [
+      [588, 18.715869903564453],
+      [3833, 18.65629005432129]
+    ],
+    "actual": [
+      [3833, 18.818063735961914],
+      [588, 18.794382095336914]
+    ],
+    "reference_text": "one, two, three, four, five",
+    "reply": "One, two, three, four, five."
+  },
+  "4B-General-10in1/q6_k/text/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "One, two,",
+    "generated": "1, 2",
+    "step": 0,
+    "reference": [
+      [3833, 19.64059066772461],
+      [16, 19.558753967285156]
+    ],
+    "actual": [
+      [16, 19.678293228149414],
+      [3833, 19.639179229736328]
+    ],
+    "reference_text": "One, two, three, four, five.",
+    "reply": "1, 2, 3, 4, 5."
+  },
+  "4B-General-10in1/q6_k/text/auto": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "One, two,",
+    "generated": "1, 2",
+    "step": 0,
+    "reference": [
+      [3833, 19.64059066772461],
+      [16, 19.558753967285156]
+    ],
+    "actual": [
+      [16, 19.650348663330078],
+      [3833, 19.630477905273438]
+    ],
+    "reference_text": "One, two, three, four, five.",
+    "reply": "1, 2, 3, 4, 5."
+  },
+  "4B-General-10in1/q6_k/text/vulkan": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "One, two,",
+    "generated": "1, 2",
+    "step": 0,
+    "reference": [
+      [3833, 19.64059066772461],
+      [16, 19.558753967285156]
+    ],
+    "actual": [
+      [16, 19.650348663330078],
+      [3833, 19.630477905273438]
+    ],
+    "reference_text": "One, two, three, four, five.",
+    "reply": "1, 2, 3, 4, 5."
+  },
+  "9B-DomainMix-16in1/q3_k_m/text/cpu": {
+    "checks": [
+      "top1",
+      "generation"
+    ],
+    "reference_prefix": "One, two,",
+    "generated": "1. One\n",
+    "step": 0,
+    "reference": [
+      [3833, 23.09709930419922],
+      [16, 23.071908950805664]
+    ],
+    "actual": [
+      [16, 23.052106857299805],
+      [3833, 22.994457244873047]
+    ],
+    "reference_text": "One, two, three, four, five.",
+    "reply": "1. One\n2. Two\n3. Three\n4. Four\n5. Five"
+  }
+}
