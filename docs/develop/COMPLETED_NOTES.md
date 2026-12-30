@@ -7003,3 +7003,29 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
 | **墙钟** | **290.06 s** | **234.50 s（-19.2%）** |
 
 50 步端到端外推（口径与前几轮一样：50 × 各段之和 + VAE）：**2.17 h → 1.54 h**。
+
+### 4.100 合并 main（#492..#511）之后：三个成片的哈希逐位不变，多格式的 tiled kernel 上重放 64×128 的 tile
+
+这一轮结束前把 base 的 19 个提交合了进来（`1ab7e79a` → `6ca90702`）。base 恰好把
+`tiled` 的权重投影 kernel **大改**成多格式（Q8_0 / Q5_K / Q6_K / Q4_K 共用一份
+`word_at` 的取数），所以冲突解法是：**base 的新 kernel 一个字不动，我们的 64 token ×
+128 列的 tile 重新落到它上面**（`TOKENS=64`、`COLS=128`、`local_size_x=128`、每 lane
+16 token × 4 列 ⇒ 共享内存断言 24 KB、`manifest.sha256` 重生成）；操作符表里 base 新加的
+`q8_matmul_cooperative_prefetch` 排在前面，我们的 `attention_online_multi_f16` 仍是最后
+一个；COMPLETED_NOTES 的六节顺延成 §4.94–§4.99（base 原文在前，我们的节接在它之后，
+下次再撞三方合并能自己对齐）。
+
+**复核的结果**（合并之后重跑）：
+
+- **三个成片的 SHA-256 逐位不变**：默认档 81 帧 `017e9f1f8f31616f`、21 帧
+  `e2162cc621b1005d`、严格 Vulkan 档 `2a7a93ee7e6feaf2`——§4.95 之后的三个基线原样。
+- 分段计时与合并前一致：自注意力 **70.18 s**、交叉注意力 4.73 s、投影 **32.48 s**、
+  主机侧 0.75 s、VAE 解码 **115.87 s** ⇒ 墙钟约 235 s。
+- **对齐路径（CPU）另跑了一遍**：96×64 / 9 帧 / 4 步的 CPU 成片
+  `3f3933d038568d6c…`，与 oracle 库 `tools/oracle/wan21/q4_k_tiled.json` 记录的 CPU
+  基线前缀一致 ⇒ CPU 路径从头到尾没被碰过。
+- 全量单测 **2863 过 / 7 失败**：6 个是已知的失败集合（z_image ×2、gemma4 asr、yue2
+  nar noise、attention_value、nemotron_h ssm_scan）；第 7 个
+  `ops::matmul::neon_tests::the_two_f32_ggml_dots_are_different_orders` 是 **base 自己
+  带进来的**——在 `origin/main`（`6ca90702`）的干净 worktree 里同样失败（aarch64 的
+  NEON 归约与该测试的期望不符），与本分支的改动无关。
