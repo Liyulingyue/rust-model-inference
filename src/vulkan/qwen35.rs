@@ -51,6 +51,12 @@ fn check_device_eligibility(shader_float16: bool) -> Result<(), String> {
         .ok_or_else(|| "selected Vulkan device does not support shaderFloat16".into())
 }
 
+// Each recurrent state spans millions of floats. A non-short-circuit fold
+// lets the compiler check several values per instruction.
+fn all_finite(values: &[f32]) -> bool {
+    values.iter().fold(true, |valid, v| valid & v.is_finite())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_shadow_state(
     kv_cache: &mut KvCache,
@@ -147,12 +153,9 @@ pub(crate) fn commit_shadow_state_chunk(
         ));
     }
 
-    if k_delta
-        .iter()
-        .chain(v_delta)
-        .chain(conv_state)
-        .chain(ssm_state)
-        .any(|value| !value.is_finite())
+    if ![k_delta, v_delta, conv_state, ssm_state]
+        .into_iter()
+        .all(all_finite)
     {
         return Err("Qwen3.5 Vulkan chunk contains non-finite shadow state".into());
     }
@@ -239,11 +242,7 @@ pub(crate) fn commit_shadow_recurrent_state(
             ssm_state.len()
         ));
     }
-    if conv_state
-        .iter()
-        .chain(ssm_state)
-        .any(|value| !value.is_finite())
-    {
+    if !all_finite(conv_state) || !all_finite(ssm_state) {
         return Err("Qwen3.5 Vulkan replay produced a non-finite shadow state".into());
     }
     let mut offset = 0;
@@ -1222,6 +1221,9 @@ impl Qwen35VulkanSession {
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?
         };
         ops.enable_tiled_q8_and_k(max_rows);
+        if model.tiled_q8_prefill && contracts.q8_0 {
+            ops.enable_apple_q8_prefill()?;
+        }
         let hadamard = rotation
             .map(|region| {
                 ops.add_shader(include_bytes!("../../shaders/bin/bonsai_hadamard.spv"))
@@ -2876,14 +2878,15 @@ impl Qwen35VulkanSession {
         let mut moe_status = [0.0];
         commands.read_f32_region(&self.ops, self.layout.moe_status, &mut moe_status)?;
         if moe_status[0].to_bits() != 0
-            || self
-                .logits
-                .iter()
-                .chain(&self.k_delta[..delta_count])
-                .chain(&self.v_delta[..delta_count])
-                .chain(&self.conv_state)
-                .chain(&self.ssm_state)
-                .any(|v| !v.is_finite())
+            || ![
+                self.logits.as_slice(),
+                &self.k_delta[..delta_count],
+                &self.v_delta[..delta_count],
+                &self.conv_state,
+                &self.ssm_state,
+            ]
+            .into_iter()
+            .all(all_finite)
             || hidden.iter().any(|v| !v.is_finite())
             || (normalize_rows
                 && self.normed_rows[..input_count]

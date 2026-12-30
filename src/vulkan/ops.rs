@@ -6899,6 +6899,7 @@ pub(crate) struct Qwen3Ops<'a> {
     rms_norm_fast_pipeline: usize,
     ordered_bf16_vector: bool,
     q8_tiled: bool,
+    apple_q8_prefill: Option<usize>,
     paired_k: bool,
     short_q4: Option<usize>,
     short_q8: Option<usize>,
@@ -7378,6 +7379,7 @@ impl<'a> Qwen3Ops<'a> {
             short_q4: None,
             short_q8: None,
             native_activations: false,
+            apple_q8_prefill: None,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -7478,12 +7480,27 @@ impl<'a> Qwen3Ops<'a> {
         self.stream_scan.is_some()
     }
 
+    /// Opt into the 32x32 Q8 projection without changing the recurrent scan.
+    /// Each lane computes four rows by four columns. The fused accumulation
+    /// follows the NEON block order and avoids the wide kernel's 32 accumulators.
+    pub(crate) fn enable_apple_q8_prefill(&mut self) -> Result<(), VulkanError> {
+        if self.q8_tiled
+            && cfg!(target_os = "macos")
+            && q8_dot_mode() == 1
+            && self.context.device_name().starts_with("Apple M")
+        {
+            self.apple_q8_prefill =
+                Some(self.shared_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn enable_stream_scan(&mut self) -> Result<(), VulkanError> {
         if self.stream_scan.is_none() {
             self.stream_scan = Some([
                 self.add_shader(include_bytes!("../../shaders/bin/stream_scan.spv"))?,
                 self.add_shader(include_bytes!("../../shaders/bin/stream_gate.spv"))?,
-                self.add_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?,
+                self.shared_shader(include_bytes!("../../shaders/bin/stream_q8.spv"))?,
                 self.add_shader(include_bytes!("../../shaders/bin/stream_bf16.spv"))?,
                 self.add_shader(include_bytes!("../../shaders/bin/stream_bf16_vector.spv"))?,
             ]);
@@ -10146,22 +10163,19 @@ impl<'a> Qwen3Ops<'a> {
         // so neither one tests `reduction_mode` inside the token loop.
         // The transposed layout has its own twin of every tiled kernel:
         // the arithmetic is the same, only the weight bytes sit elsewhere.
-        if let Some([_, _, kernel, _, _]) = self.stream_scan.filter(|_| {
+        let projection = self
+            .apple_q8_prefill
+            .or_else(|| self.stream_scan.map(|[_, _, q8, _, _]| q8));
+        if let Some(kernel) = projection.filter(|_| {
             format == GpuWeightFormat::Q8_0
                 && bindings.weight_layout == GpuWeightLayout::Native
                 && token_rows >= 8
         }) {
-            return self.record_custom(
-                commands,
-                kernel,
-                Some(bindings),
-                &push,
-                [
-                    as_u32(columns.div_ceil(32), "stream columns")?,
-                    1,
-                    as_u32(token_rows.div_ceil(32) * outputs.len(), "stream groups")?,
-                ],
-            );
+            if let Some(grid) =
+                stream_q8_dispatch(columns, token_rows, outputs.len(), &self.context.limits)
+            {
+                return self.record_custom(commands, kernel, Some(bindings), &push, grid);
+            }
         }
         let tiled_pipeline = if compact {
             Q8_MATMUL_TILED_COMPACT
@@ -14188,6 +14202,24 @@ fn matmul_dispatch(
         .checked_mul(grouped_weights)
         .ok_or(VulkanError::OutOfMemory)?;
     row_dispatch(output_rows, z, limits)
+}
+
+fn stream_q8_dispatch(
+    columns: usize,
+    token_rows: usize,
+    groups: usize,
+    limits: &vk::PhysicalDeviceLimits,
+) -> Option<[u32; 3]> {
+    // stream_q8 uses X alone for columns and Z for grouped token tiles.
+    // Only the ordinary projection can split a wide grid across X and Y.
+    matmul_dispatch(
+        columns.div_ceil(32),
+        token_rows.div_ceil(32),
+        groups,
+        limits,
+    )
+    .ok()
+    .filter(|grid| grid[1] == 1)
 }
 
 fn expand_dispatch_z(
@@ -20758,7 +20790,12 @@ mod tests {
         }
         let mut runtime = BatchedLinearRuntime::new(context, ROWS, WIDTH, OUTPUTS, 2).unwrap();
         // Include decode, small prefill and a partial second 32-token tile.
-        for rows in [1, 3, ROWS] {
+        for rows in [1, 3, ROWS, 7, 8, 32, ROWS] {
+            if rows == 7 {
+                // Re-run the partial tile after opting into just the projection.
+                runtime.ops.enable_apple_q8_prefill().unwrap();
+                assert!(!runtime.ops.streaming_enabled());
+            }
             let mut actual = vec![f32::NAN; rows * OUTPUTS];
             let before = context.submission_count();
             runtime
@@ -26250,6 +26287,21 @@ mod tests {
             assert_eq!(dispatch, expected, "format={format:?}");
             assert_eq!([push[5], push[8], push[11]], [65, 28, 8]);
         }
+    }
+
+    #[test]
+    fn stream_q8_dispatch_requires_unsplit_columns_and_bounded_grouped_tiles() {
+        let limits = super::vk::PhysicalDeviceLimits {
+            max_compute_work_group_count: [2, 8, 6],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::stream_q8_dispatch(64, 64, 3, &limits),
+            Some([2, 1, 6])
+        );
+        assert_eq!(super::stream_q8_dispatch(65, 64, 3, &limits), None);
+        assert_eq!(super::stream_q8_dispatch(64, 65, 3, &limits), None);
+        assert_eq!(super::stream_q8_dispatch(64, usize::MAX, 3, &limits), None);
     }
 
     #[test]

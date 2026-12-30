@@ -363,7 +363,7 @@ fn decode_video(
     let Some(video) = video else {
         return Ok(None);
     };
-    if !text.media.is_some_and(|media| media.video) {
+    if !text.supports_video() {
         return Err("video input requires --mmproj with the vision component".into());
     }
     let bytes = upload_bytes(video, "video")?;
@@ -737,7 +737,7 @@ pub(super) async fn handle(
         if !audio.is_empty() {
             runtime.validate_audio_request(&generation, &audio)?;
         } else if generation.video.is_some() {
-            runtime.validate_video_request(&generation)?;
+            runtime.validate_video_generation(&generation)?;
         } else {
             runtime.validate_request(
                 &generation.token_ids,
