@@ -101,18 +101,46 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   3. **自带 `RMI_ORACLE_SCALAR` 开关**：`holo4` / `intern_decision` / `physbrain` /
      `pr169` / `zdt`。原先只有 `-U__ARM_NEON`（在 ARM 上够用，在 x86 上不够），
      2026-12-08 补上了整组 x86 ISA 开关 + `-U__SSE2__` + 按 `$CC` 选的自动向量化
-     开关 ⇒ x86 上的「标量」现在是真的标量（实测：默认模式的二进制里有 19 415 处
-     ymm、1 135 处 FMA，标量模式全是 0）。
+     开关 ⇒ 但那个 `-U__SSE2__` **是空的**（见下），2026-12-29 起这五个脚本改成调用
+     共享的 `shared/scalar_oracle.sh` ⇒ 标量模式在 x86 上才是真的标量。
   4. **故意按主机 ISA 构建**：`iq_types`（比的就是同 ISA 的 kernel），不改。
 - **每个脚本里现在都写了为什么**，别再删。原先只有 `qwen35` 合规，其余只带
   `GGML_NATIVE=OFF`——在 x86 上那意味着 `INS_ENB=ON`，`GGML_SSE42/AVX/AVX2/FMA/
   F16C` 默认 ON，编出来的是 SIMD oracle。
-- **x86 上还要 `-U__SSE2__`**：SSE2 是 x86-64 的基线，关不掉，于是
-  `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），而标量
-  回退（ARM 上 `-U__ARM_NEON` 走的就是它）在 f64 里顺序归约 —— 两边差 1 ULP。
-  `jina_bert_v2`、`longcat`、上面第 3 类的 5 个，以及
-  `shared/build_llama_oracle.sh` 与 `nanbeige/build_oracle.sh` 已加（这两个只编
-  `llama-eval-callback`，不碰 vendored miniaudio，所以 `-U__SSE2__` 安全）。
+- **x86 上还要关掉 SSE2，而且命令行的 `-U__SSE2__` 做不到**：SSE2 是 x86-64 的基线，
+  `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），
+  `ggml_vec_soft_max_f32` 的分母同理，而标量回退（ARM 上 `-U__ARM_NEON` 走的就是它）
+  在 f64 里顺序归约 —— 两边差 1 ULP。但 `-U__SSE2__` **只对没有包含 intrinsics 头文件的
+  翻译单元有效**：ggml 自己的 `ggml-cpu-impl.h` 包含了 `<immintrin.h>`，那个头文件会自己
+  定义 `__SSE2__`，于是命令行上的 `-U` 被抵消（预处理后的 TU 里 `ggml_vec_cvar_f32`
+  仍然是 `_mm_shuffle_ps` 那条分支）。**要在源码里关**：
+  `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))` + `-DGGML_RMI_NO_SSE2`。
+  已经是这个做法（源码级开关）的**全部实现现在只有一处**：
+  `tools/oracle/shared/scalar_oracle.sh`（配 `tools/oracle/shared/scalar_sse2.py`）——
+  开关、标志集、口径都在那里，`shared/build_llama_oracle.sh`、`nanbeige`、
+  `nemotron3_nano`、`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、
+  `pr169`、`zdt`、`qwen35`、`sage_a15`、`gemma4`（文本 + 音频）、`mellum`、
+  `qwen_drive`、`dory`、`holo4/27b`、`minicpm5_moe`、`minicpmv`、`ovisocr3`、
+  `qwen3_tts`、`ernie_image`、`longcat`、`qwen_image_2_1`、`z_image`
+  都从它取标志 ⇒ 再抄一份就会漂。
+  **实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：预处理后的 TU 里
+  `ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的 SIMD 调用数
+  **标量模式 0 / 0，SSE2 模式 10 / 9** ⇒ 标量模式真的是标量。
+  **helper 的标志有三行，三行都要取** ✓：第 1 行是源码层开关要的定义
+  （`-DGGML_RMI_NO_SSE2`）与 `-ffp-contract=off`，第 2 行是关自动向量化的
+  （`-fno-tree-vectorize`），**第 3 行是关 ggml 自己向量后端的 ISA 开关**
+  （`-DGGML_NATIVE=OFF -DGGML_AVX2=OFF …`）✓ —— 少了第 3 行，cmake 照样传
+  `-march=native` ⇒ 基准 TU 里的 `#if defined(__AVX2__)` 分支照编 ⇒
+  **编出来的是 AVX2 oracle，不是标量 oracle**，而且**不报错** ✓。
+  builder 自己那份 ISA 列表可以留着（全是 `=OFF` ⇒ 取并集 ⇒ 只可能更严 ✓）。
+  **还有哪些脚本在 x86 上编的是 SSE2 oracle**：`scripts/oracle_scalar_audit.py`
+  现在是这件事的机器对账（CI 里跑）。名单与理由写在脚本的 `EXCEPTIONS` 里：
+  `iq_types` / `lfm2moe`。
+  `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel ✓），不改。
+  `lfm2moe` 的标志是 MSVC 那一套（`/fp:precise`）⇒ 共享 helper 的 GCC 风格标志
+  套不上。
+  这些脚本的记录多半是在 aarch64 上取的（那里没有 SSE2 层）⇒ 记录本身不因此失效，
+  但**在 x86 上复跑它们得不到同样的位级结论**。
   **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,
   but SSE/NEON not enabled` —— miniaudio 按架构而不是按宏决定 MP3 的 SIMD 路径），
   所以要编 mtmd 工具的脚本只能编 text path 的目标。
@@ -120,8 +148,10 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   longcat / jina_bert_v2 / qwen_image_2_1）里，mellum / qwen_drive / longcat /
   jina_bert_v2 / ernie_image 是在 ARM 上取得的（那里 `-U__ARM_NEON` 让 oracle 真的是
   标量），而 gemma4 / nanbeige / qwen_image_2_1 **连记录主机都没写** —— 逐个 arch
-  确认结论是否依赖浮点位级一致性，仍待做。`jina_bert_v2` 已在 x86 上复跑并全绿
-  （456 checkpoint / 7 056 384 个 F32 值逐位相同）。
+  确认结论是否依赖浮点位级一致性，仍待做。`jina_bert_v2` 的 x86 记录在 2026-12-29 重做
+  （见下），旧记录（`Linux-7.0.0-44-generic-x86_64`、oracle sha `feb7cba0…`）**复现不了**：
+  当时的脚本编出来的是 SSE2 oracle，位级对照在第一个 LayerNorm 处就会差 1 ULP，
+  「逐位相同」这结论本身当时就没有成立过。
 - 复现方法：用只带 `GGML_NATIVE=OFF` 的标志构建一份 oracle，与全标量那份对同一模型跑
   同一 prompt，再用 [`tools/oracle/lfm2moe/check_scalar.py`](../../tools/oracle/lfm2moe/check_scalar.py)
   对比两份 manifest。

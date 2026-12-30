@@ -28,7 +28,7 @@ pub trait Kernel: Send + Sync {
     /// keeps its own reduction.
     fn prefer_ordered_batches(&mut self) {}
 
-    /// Whether prepared F16 projections keep their input in F32.
+    /// Whether an F16 or packed projection opts into F32 inputs.
     fn keeps_f32_activation(&self) -> bool {
         false
     }
@@ -164,6 +164,20 @@ pub trait Kernel: Send + Sync {
     /// uses a different reduction order (F32, Q8_0) override this so a
     /// model that wants bit-exact oracle parity can opt in without changing
     /// the arithmetic contract for every other model.
+    ///
+    /// A kernel **without** a ggml variant inherits this default, which is
+    /// the repository's own arithmetic -- the name says which entry point
+    /// it is, not what every implementation does. A kernel that *has* one
+    /// overrides this (the F32, Q8_0 and F16 kernels do): the F16 kernel's
+    /// override rounds the activation to F16 the way llama.cpp does, and it
+    /// has no production caller -- the Jina v5 Omni audio tower was its
+    /// user, and that tower measured the alignment to be worth nothing
+    /// (relative L2 1.6e-3, cosine 0.9999987) and went back to the
+    /// repository's arithmetic. That measurement is a property of *that
+    /// tower*, not of the capability: a model whose pinned oracle is
+    /// bit-exact needs the upstream rounding, so the entry stays with its
+    /// contract pinned by a test
+    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill).
     fn forward_prepared_ggml(
         &self,
         input_f32: &[f32],

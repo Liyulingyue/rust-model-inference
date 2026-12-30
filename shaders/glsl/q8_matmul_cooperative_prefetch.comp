@@ -1,0 +1,198 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+// glslang 15 lacks the GLSL dot extension; emit signed packed SPIR-V.
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6018, 6019], id = 4450)
+int dotPacked4x8EXT(int a, int b, spirv_literal uint format);
+// The cooperative kernel that issues the weight read before it stages the
+// activation.
+//
+// The staged kernel stages the activation in shared memory and waits for it
+// to come back before it reads the weight, so the weight read -- the long
+// pole -- cannot start until the staging's round trip is over. The
+// activation is one block per lane and the L1 already holds it, so the
+// staging buys nothing but the round trip.
+//
+// This variant keeps the staging (and the merged read it gives) but issues
+// the lane's first weight block *before* the staging, so the weight bytes
+// are already on their way while the activation makes its round trip.
+//
+// The prefetched words are **named variables, not an array**: an array with
+// a dynamic index becomes a `Function`-storage variable, which is scratch
+// memory, and the prefetch would then be a store and a load -- the very
+// round trip it is meant to remove.
+//
+// A Q8_0 block is 34 bytes: two bytes of F16 scale and 32 bytes of int8.
+// The data starts at byte offset 2, so the eight parts of the block start at
+// words base, base+1, ... base+7 of the weight, and the ninth word is the
+// one the last part reads past its end. Nine words plus the scale word are
+// therefore all the prefetch needs.
+//
+// The arithmetic is untouched -- the same activation bytes, the same order,
+// the same dot products -- so the result is bit for bit the staged kernel's.
+const uint OUTPUT_ROWS = 2u;
+const uint CHUNK_BLOCKS = 32u;
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC {
+    uint q8_word; uint scales_word; uint n_in; uint blocks_per_row;
+    uint output0_word; uint rows0; uint output0_stride;
+    uint output1_word; uint rows1; uint output1_stride;
+    uint output2_word; uint rows2; uint output2_stride;
+    uint group_count; uint reduction_mode; uint input_stride; uint q8_stride;
+    uint scales_stride; uint input_sum_stride; uint q8k_stride;
+    uint q8k_scales_stride; uint token_rows;
+} pc;
+shared uint input_words[CHUNK_BLOCKS * 8];
+shared float input_scales[CHUNK_BLOCKS];
+shared int dots[OUTPUT_ROWS * CHUNK_BLOCKS * 8];
+shared float scales[OUTPUT_ROWS * CHUNK_BLOCKS];
+shared float sums[OUTPUT_ROWS * 8];
+
+float f16_decode(uint bits) {
+    uint sign = (bits >> 15u) & 1u;
+    int exponent = int((bits >> 10u) & 31u);
+    uint mantissa = bits & 1023u;
+    float value;
+    if (exponent == 0) value = (float(mantissa) / 1024.0) * exp2(-14.0);
+    else if (exponent == 31) return 0.0;
+    else value = (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15));
+    return sign == 0u ? value : -value;
+}
+uint weight_word(uint slot, uint index) {
+    if (slot == 0u) return w0.data[index];
+    if (slot == 1u) return w1.data[index];
+    return w2.data[index];
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint token = gl_WorkGroupID.z / pc.group_count;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint first_row = group * OUTPUT_ROWS;
+    uint count = slot == 0u ? pc.rows0 : slot == 1u ? pc.rows1 : pc.rows2;
+    const uint BLOCK_LANES = 64u / OUTPUT_ROWS;
+    uint worker_row = lane / BLOCK_LANES;
+    uint row_offset = min(first_row + worker_row, count - 1u) * pc.blocks_per_row * 34u;
+    uint stream_count = pc.reduction_mode == 8u ? 8u : 1u;
+    uint reducer_row = lane / stream_count;
+    uint reducer_stream = lane % stream_count;
+    precise float acc = 0.0;
+    for (uint chunk = 0u; chunk < pc.blocks_per_row; chunk += CHUNK_BLOCKS) {
+        uint blocks = min(uint(CHUNK_BLOCKS), pc.blocks_per_row - chunk);
+        // The prefetch. The lane's first block is the one the loop below
+        // reads first, so its address is known before the staging; the
+        // clamp keeps the address inside the row when the tail chunk has
+        // fewer blocks than the lane has slots.
+        uint first_block = lane % BLOCK_LANES;
+        uint prefetch_offset = row_offset + (chunk + min(first_block, blocks - 1u)) * 34u;
+        uint prefetch_scale = weight_word(slot, prefetch_offset >> 2u);
+        uint pw0 = weight_word(slot, (prefetch_offset + 2u) >> 2u);
+        uint pw1 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 1u));
+        uint pw2 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 2u));
+        uint pw3 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 3u));
+        uint pw4 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 4u));
+        uint pw5 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 5u));
+        uint pw6 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 6u));
+        uint pw7 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 7u));
+        uint pw8 = weight_word(slot, (((prefetch_offset + 2u) >> 2u) + 8u));
+        for (uint index = lane; index < blocks * 8u; index += 64u)
+            input_words[index] = arena.data[pc.q8_word + token * pc.q8_stride + chunk * 8u + index];
+        for (uint index = lane; index < blocks; index += 64u)
+            input_scales[index] = uintBitsToFloat(arena.data[pc.scales_word + token * pc.scales_stride + chunk + index]);
+        barrier();
+        // The lane's first block, from the prefetched words.
+        if (first_block < blocks) {
+            uint offset = prefetch_offset;
+            uint scale_bits = (offset & 3u) == 0u ? prefetch_scale & 65535u : prefetch_scale >> 16u;
+            uint shift = ((offset + 2u) & 3u) * 8u;
+            uint shared_block = worker_row * CHUNK_BLOCKS + first_block;
+            precise float scale = f16_decode(scale_bits) * input_scales[first_block];
+            scales[shared_block] = scale;
+            int block_dot = 0;
+            uint packed;
+            packed = shift == 0u ? pw0 : (pw0 >> shift) | (pw1 << (32u - shift));
+            int value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 0u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 0u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw1 : (pw1 >> shift) | (pw2 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 1u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 1u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw2 : (pw2 >> shift) | (pw3 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 2u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 2u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw3 : (pw3 >> shift) | (pw4 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 3u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 3u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw4 : (pw4 >> shift) | (pw5 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 4u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 4u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw5 : (pw5 >> shift) | (pw6 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 5u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 5u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw6 : (pw6 >> shift) | (pw7 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 6u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 6u] = value;
+            else block_dot += value;
+            packed = shift == 0u ? pw7 : (pw7 >> shift) | (pw8 << (32u - shift));
+            value = dotPacked4x8EXT(int(packed), int(input_words[first_block * 8u + 7u]), 0u);
+            if (pc.reduction_mode == 8u) dots[shared_block * 8u + 7u] = value;
+            else block_dot += value;
+            if (pc.reduction_mode != 8u) dots[shared_block * 8u] = block_dot;
+        }
+        // The lane's remaining blocks, read from the weight as they come.
+        for (uint block = first_block + BLOCK_LANES; block < blocks; block += BLOCK_LANES) {
+            uint offset = row_offset + (chunk + block) * 34u;
+            uint scale_word = weight_word(slot, offset >> 2u);
+            uint scale_bits = (offset & 3u) == 0u ? scale_word & 65535u : scale_word >> 16u;
+            uint shared_block = worker_row * CHUNK_BLOCKS + block;
+            precise float scale = f16_decode(scale_bits) * input_scales[block];
+            scales[shared_block] = scale;
+            int block_dot = 0;
+            for (uint part = 0u; part < 8u; part++) {
+                uint byte_offset = offset + 2u + part * 4u;
+                uint a = weight_word(slot, byte_offset >> 2u);
+                uint b = weight_word(slot, (byte_offset >> 2u) + 1u);
+                uint shift = (byte_offset & 3u) * 8u;
+                uint packed = shift == 0u ? a : (a >> shift) | (b << (32u - shift));
+                int value = dotPacked4x8EXT(int(packed), int(input_words[block * 8u + part]), 0u);
+                if (pc.reduction_mode == 8u) dots[shared_block * 8u + part] = value;
+                else block_dot += value;
+            }
+            if (pc.reduction_mode != 8u) dots[shared_block * 8u] = block_dot;
+        }
+        barrier();
+        // Integer dots are independent; each FMA/add stream keeps CPU block order.
+        if (reducer_row < OUTPUT_ROWS) {
+            for (uint block = 0u; block < blocks; block++) {
+                uint shared_block = reducer_row * CHUNK_BLOCKS + block;
+                float value = float(dots[shared_block * 8u + reducer_stream]);
+                precise float product = value * scales[shared_block];
+                acc = pc.reduction_mode == 0u ? acc + product : fma(value, scales[shared_block], acc);
+            }
+        }
+        if (chunk + CHUNK_BLOCKS < pc.blocks_per_row) barrier();
+    }
+    if (pc.reduction_mode == 8u) {
+        if (reducer_row < OUTPUT_ROWS) sums[lane] = acc;
+        barrier();
+    }
+    if (lane >= OUTPUT_ROWS || first_row + lane >= count) return;
+    precise float result = acc;
+    if (pc.reduction_mode == 8u) {
+        uint start = lane * 8u;
+        precise float a = (sums[start] + sums[start + 4u]) + (sums[start + 1u] + sums[start + 5u]);
+        precise float b = (sums[start + 2u] + sums[start + 6u]) + (sums[start + 3u] + sums[start + 7u]);
+        result = a + b;
+    }
+    uint output_word = slot == 0u ? pc.output0_word : slot == 1u ? pc.output1_word : pc.output2_word;
+    uint stride = slot == 0u ? pc.output0_stride : slot == 1u ? pc.output1_stride : pc.output2_stride;
+    arena.data[output_word + token * stride + first_row + lane] = floatBitsToUint(result);
+}

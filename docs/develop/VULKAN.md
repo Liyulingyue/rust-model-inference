@@ -41,7 +41,8 @@ macOS 会自动查找系统 Loader，以及 Homebrew 的 `/opt/homebrew/lib/libv
 | Embedding | 通过共享 `Weight` / `PreparedRows` 的 BERT、EmbeddingGemma、Qwen 文本编码投影 | embedding lookup、归一化、pooling，以及未接入该入口的多模态编码器 |
 | AuK Base / Flash | DiT F16 / Q8_0 投影；F16 activation 舍入后匹配 CPU AVX2/F16C 点积归约；配套 Qwen2.5-Omni Q8_0 文本投影 | DiT attention、归一化、Euler/CFG、BigVGANFlow F32 VAE，以及参考音频 tower |
 
-共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K；其余格式回退 CPU。
+共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K、Q2_K、Q3_K；其余格式回退 CPU。
+**K-quant 家族内部的快慢不均匀**（Q2_K / Q3_K 没有快核），见下面的「设备路径的格式覆盖」。
 这些是投影级 offload，Edge0 的整图 Vulkan 资格仍为 false。共享投影按格式和 host 输入/输出预算
 分块，各投影持有自己的上传缓存和 arena；Z-Image VAE 的 F16 卷积独立共享 CHW arena。
 全图融合仍需测量。真实 RADV 模型、算子、成品和计时记录见
@@ -114,6 +115,35 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 完整 Vulkan lib suite 为 1156 passed / 36 failed / 120 ignored；隔离未修改的 `930ae19`
 复现同一失败名单与断言内容，本次没有新增失败，也没有放宽精度门槛。
 
+### 设备路径的格式覆盖（2026-12-29）
+
+设备路径对**它认得的每种权重格式都是完整的**（整条 decode 都在设备上），但**快慢按格式
+差一个量级**：decode（单行）路径按格式选核，而 K-quant 家族的核**不均匀**。
+
+| 权重格式 | decode 用的核 | 权重怎么取 | 实测 GB/s（逐形状的范围） |
+|---|---|---|---|
+| Q4_K | pairs 核（宽投影）/ cooperative 核（窄投影）/ row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
+| Q5_K | pairs 核 / cooperative 核 / row 核 | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
+| Q6_K | row 核 | 32 位字，寄存器里拆码 | row 7–87 |
+| **Q2_K** | **只有 row 核** | **一个字节一个字节**（scales） | **row 1–11** |
+| **Q3_K** | **只有 row 核** | **一个字节一个字节**（scales、hmask、codes） | **row 0–3** |
+
+2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测，
+探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes`（逐形状的表见
+[TODO-150](TODO.md)）。
+
+⇒ **Q2_K 与 Q3_K 既没有 pairs 核也没有 cooperative 核**：它们的 row 核按字节取权重
+（Q3_K 的块是 110 字节，hmask 与 codes 都按字节读），而 Q4_K/Q5_K/Q6_K 的 row 核
+按 32 位字取。⇒ **按那张表逐形状算：Q3_K 的 row 核比 Q4_K 的 row 核慢 6.6–12.5×，
+Q2_K 慢 1.5–2.6×**；跟 Q4_K 的**生产**核（pairs）比则是 8.7–23.9× 与 1.9–4.4×。
+（TODO-150 里那个「5–9×」是**宽投影上跟 cooperative 核**比出来的 5.3–9.2×，
+两个比法都在那儿，对不上的是把它们混着用。）
+
+⇒ **门禁现在看格式了**：设备路径绑定这两档权重时会打一行
+（`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），
+每进程每种格式一次。**路径仍然完整，跑得动，只是每条投影都按最慢的核跑** ⇒
+要快就把权重换到 Q4_K / Q5_K / Q6_K。
+
 ### 已有整图执行器
 
 以下是代码可执行范围，**不代表真实模型数值验收通过**。本轮三个 Qwen 权重均复现了基线 logits 偏差，见验证记录。
@@ -153,7 +183,7 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 
 | 架构 | `--compute vulkan` + 图像 | 原因 |
 |---|---|---|
-| **有视觉路径**（`qwen3` / `qwen3vl` / `qwen2vl` / `qwen3vlmoe` / `mage_vl` / `qwen35` / `qwen35moe` / `edge0` / `sensenova_loop`） | **放行** | 视觉塔在 CPU 编码，设备只跑它能跑的部分；完整路径架构走常驻解码器 + CPU 视觉 |
+| **有视觉路径**（`qwen3` / `qwen3vl` / `qwen2vl` / `qwen3vlmoe` / `mage_vl` / `edgeinstant` / `qwen35` / `qwen35moe` / `qwen4exp` / `edge0` / `sensenova_loop`） | **放行** | 视觉塔在 CPU 编码，设备只跑它能跑的部分；完整路径架构走常驻解码器 + CPU 视觉 |
 | **没有视觉路径**（llama 家族、`lfm2moe`、`lfm3`、`falcon-h1`、`mellum`、`spark2_5`、`dory`、`gemma4`…） | **拒绝**，报 "<arch> has no vision path; --mmproj/--image are not supported" | 这些 runtime 没有图像分支，放进去会静默丢掉媒体、只回答纯文本 prompt |
 
 放行**不再**以 `has_complete_device_path` 为界。原因是那条界限保护不了新东西：

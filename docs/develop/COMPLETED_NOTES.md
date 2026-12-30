@@ -389,6 +389,113 @@ f32 里不精确，累加顺序看得出来。**Q8_0 反而是精确的那一个
 `shaders/glsl/bias_gelu_exact.comp`、`shaders/glsl/attention_exact.comp`、
 `shaders/glsl/exp_exact.glsl`、`docs/develop/QWEN3_ASR.md` §4.8。
 
+### 1.16 `_ggml` 的账本要机器对账：文档里的数字自己会过期，而「同名不同义」是它的默认形态
+
+（roadmap 里那条「`_ggml` 后缀函数的收口」结案）
+
+**现象**：`docs/develop/GGML_PARITY_BOUNDARY.md` 有一张表，登记仓库里所有 `_ggml`
+后缀的函数（复刻上游 ggml / llama.cpp **累加结构**的那些），表头写着它自己的规矩：
+
+> **表里没有的 `_ggml` 函数一律视为未登记。**
+
+这条规矩**是用手执行的** ⇒ 表和代码各走各的。2026-12-29 对账时量到四类漂移：
+
+| 漂移 | 量到的 |
+| --- | --- |
+| 表里的数字过期 | 表写「**55 个** `_ggml` 函数、分布在 18 个文件」，代码里实际是 **41 个 / 17 个文件**（2026-12-11 复核过一次，之后代码又动过：falcon 那三份没有调用点的副本删了、两个函数改了名，**表没跟**） |
+| 生产函数没登记 | `gelu_ggml_f16_approx_mul_inplace` 一族三份**从来没进过表**（它是 **opt-in**：gemma4 明确不用它 —— 它的 pinned oracle 是逐位的，那点 ~1e-7 的漂移会出现在 softmax 之前的 logits 里） |
+| 表里的函数不存在 | `record_quantize_q8_k_ggml` 是 `src/vulkan/ops.rs` 里的**测试辅助函数**（`#[cfg(test)]`），按口径不进普查 |
+| 同名不同义 | `dot_f32_ggml` 有两份（ops 层与 kernel/f32 层），`dot_f16_ggml` 有两份（ops 层与 falcon 层），**签名与算术都不同**；`forward_f32_rows_ggml` 也有两份（F16 kernel 的方法与 f32 模块的自由函数） |
+
+⇒ 这四类漂移**编译器看不见、测试套件也看不见**：表是文档，代码是代码。
+
+⇒ **顺带量到一件把「同名不同义」讲透的事**：清单里数的是「**不同的名字**」，不是
+「实现」。`main` 上是 **41 个名字 / 48 处定义** —— 两对同名函数各占一行，被折叠成
+了一个名字 ⇒ **清单里的数字从来就没能区分「41 个名字」和「41 个实现」**。
+改完名之后同一份普查是 **43 个名字 / 48 处定义**（差的 2 个正是那两对）。
+⇒ **一个按名字计数的清单，天然看不见「同名不同义」** —— 这就是那道「一个名字住在
+几个文件时，表必须用一行把它们列在一起」的检查要单独立一条的原因。
+
+**怎么修**：把表变成**机器对账**的。`scripts/ggml_audit.py --check` 做四件事 ——
+① 生产代码里的 `_ggml` 函数（口径：排除 `#[cfg(test)]` 块与 `tests.rs` /
+`*_tests.rs`，GLSL 那边的 `exp_ggml4` / `silu_ggml4` 也算进来，格式辅助名按名字排除）
+必须**都在表里**；② 表里的名字必须**在代码里**；③ 一个名字住在几个文件时，表必须
+**用一行**把它们列在一起（两行 = 读者只会读到其中一行）；④ 引言里那个「N 个 / M 个
+文件」的数字必须与普查一致。CI 里多了一道 `ggml-audit`（与 `todo-audit` /
+`default-audit` 同款）。
+
+⇒ **顺带得到一条更值钱的规矩**：这张表原本还有一句「复核口径」和一条 `grep` 命令，
+但**命令与口径都是手写的** ⇒ 口径一变，命令就过期。**把口径写进脚本**（而不是留在
+文档里）才有一致性。
+
+**roadmap 真正要的那件事：逐条评估能不能迁回默认入口**。结论分三类：
+
+1. **nemotron 专属的那一组 ⇒ 保留**，理由是**具体的**（不是「为了对齐 ggml」）：
+   - `silu_ggml` / `silu_ggml_inplace`：aarch64 上 nemotron 的 SSM 分支与 oracle
+     **逐位**（52 层 × 6 步，`NEMOTRON3_NANO_30B_MOE.md` §B5）⇒ 不用它，那份记录
+     就不再是同一个东西。
+   - `softmax_ggml_inplace`：这是**行为**对齐 —— 被掩掉的列必须**恰好**贡献 0。
+   - `src/ops/kernel/f32/ggml.rs` 那一组（stride / padded 的 `kqv`）：同一份 52×6
+     的记录依赖它。
+2. **「两份实现」⇒ 不是重复实现，是上游的**两条**路径**：
+   - `matmul_q8_0_vs_q8_0_ggml` 复刻 ggml 的 **NEON** 分支（4 个 lane 累加器、两个
+     block 交错），falcon 本地那份复刻 **AVX2** 分支（每个 block 一个 f32 累加器）
+     ⇒ 上游本来就有两个实现，两份都要留。
+   - falcon 的 `rms_norm_ggml`（标量 f64 平方和）与共享的 `rms_norm`（每 8 个一组
+     树形归约）**不同** ⇒ 不能合并。
+3. **没有调用点的那一支 ⇒ 保留 + 把契约钉住**：F16 kernel 的
+   `forward_prepared_ggml` 与 `forward_f32_rows_ggml` 唯一的用户是 Jina v5 Omni
+   音频塔，而那座塔实测对齐的行为收益是 **0**（余弦 0.9999987，代价是 mel 少一次
+   FMA 融合与一个更不准的方差）⇒ 塔退回仓库自己的算术。
+
+   ⇒ **但那条测量是「那座塔」的性质，不是「这份能力」的性质**：一个 pinned oracle
+   是逐位的模型（gemma4 的就是 —— 它的注释写着那点 ~1e-7 的漂移会出现在 softmax
+   之前的 logits 里）需要上游那个 F16 舍入 ⇒ **能力留着**，契约由一条新测试钉住
+   （`the_f16_ggml_projection_rounds_the_activation_to_f16`：ggml 那条路把激活舍入到
+   F16，默认那条路不）。
+
+   ⇒ 这一条是**这一轮改出来的**（第一版把那支删了，理由写的是「没有调用点」），
+   而同一族里 `sum_sq_centered_f32_ggml`（同样没有调用点）与
+   `gelu_ggml_f16_approx_mul_inplace`（同样没有调用点）都被留着、也都**有测试钉住
+   契约** ⇒ **「没有调用点」不是删除的理由，「没有测试钉住契约」才是。**
+   仓库自己的「允许引入的四种情况」里就写着**精确数值测试**这一条：一个 `_ggml`
+   函数只要有一条测试钉住它的位级契约，它就站得住（哪怕今天没有模型用它）。
+
+**两个同名函数的差，必须**测**，不能靠记忆写**。表里原来那句「falcon 的
+`dot_f16_ggml` 是 4 个 f32 累加器 + f64 尾巴；ops/ 层那支是单累加器 + f32 尾巴」
+**是错的** —— 「单累加器 + f32 尾巴」说的是 `dot_f16_f16_bytes_avx2`（**非** ggml 的
+那一支）；ggml 那支同样是 4 个累加器 + f64 尾巴。实测（本机 x86-64）：
+
+| 对 | `n ≥ 32` | `n < 32` |
+| --- | --- | --- |
+| `ops::dot::dot_f16_ggml` vs falcon `dot_f16_ggml_scalar_tail` | **逐位相同** | 回落不同（ops 落回仓库自己的 8-wide AVX2 dot，falcon 落回标量 f64）⇒ 实测 `n = 31` 差 1 ULP |
+| `ops::dot::dot_f32_ggml` vs kernel/f32 `dot_f32_ggml_neon_order` | 不同（x86 AVX2 的 4 个 256-bit 累加器 vs aarch64 的 4 个 4-lane 累加器）⇒ 实测 `n = 16 / 32 / 33` 差 1 ULP；aarch64 上两者等价 | |
+
+⇒ 三条测试把这张表钉住（`the_two_f16_ggml_dots_agree_from_32_elements_on`、
+`the_two_f16_ggml_dots_diverge_below_32_elements`、
+`the_two_f32_ggml_dots_are_different_orders`）。
+
+**⇒ 教训**：**「没有调用点」与「该删」不是同一件事** —— 该删的是**没有测试钉住
+契约**的那种。能力（capability）与用户（user）是两回事：今天没有模型用它，不等于
+明天没有模型需要它；而**一条钉住位级契约的测试**就是它站得住的理由（仓库的四种
+允许情况里就有「精确数值测试」）。⇒ **删之前先问「它的契约有没有测试」**，而不是
+问「它有没有调用点」。
+
+**⇒ 教训**：**两个同名函数各自是什么算术，是可以测的，不该靠文档记住** —— 这一节
+原来有两句错的描述（一句把 ggml 那支说成非 ggml 那支，一句把 4 个累加器说成单
+累加器），而十个行的测试就能把它们抓住。⇒ **文档里凡是「A 与 B 不同」这种断言，
+都要配一条钉住它的测试**；不然它就是一条会腐烂的散文。
+
+⇒ **名字要自己说清是哪条路径**：两处同名函数都改了名 ——
+`src/ops/kernel/f32/ggml.rs::dot_f32_ggml` ⇒ **`dot_f32_ggml_neon_order`**（复刻的是
+上游 aarch64 那条），falcon 的 `dot_f16_ggml` ⇒ **`dot_f16_ggml_scalar_tail`**（复刻的是
+AVX2 那条、回落是标量）。⇒ **同名不同义的代价由改名消掉，而不是由注释消掉**。
+
+**关联**：`docs/develop/GGML_PARITY_BOUNDARY.md`（账本与口径）、
+`scripts/ggml_audit.py`（机器对账）、`.github/workflows/ci.yml` 的 `ggml-audit`、
+`src/ops/kernel/f32/ggml.rs`、`src/ops/kernel/f16/mod.rs`、`src/ops/kernel/trait_.rs`、
+`src/models/falcon_h1/trunk/forward.rs`、`src/ops/matmul_tests.rs`。
+
 ---
 
 ## 2. 对拍方法论
@@ -591,6 +698,85 @@ dots.scribe-mini 的文本**逐字相同** ✓，但 `speaker_b` 的时间戳从
 Q8_0 的塔与主机仍然**逐位相同**（相对 L2 = 0），BF16 仍是 7.8e-7 ✓。
 
 **契约**：`docs/develop/QWEN3_ASR.md` §4.7。
+
+### 2.9 界限是**所有跑它的主机**的包络；「近似平局」不是失败，是这次测量**决定不了**
+
+（roadmap 里那两条「oracle 的界限不可跨主机迁移」结案：PhysBrain 与 Intern-Decision）
+
+**现象**：两条 fixture 在**非记录主机**上一直是红的 —— 记录写的是「main 与本分支
+**同样不过**，属预存问题，不是回归」。两台 TODO 给的选项是：① 换一个 top-1 差距更大的
+提示并重录 oracle；② 放宽界限并如实记录实际值；③ 除 argmax 外同时记录 top-k 命中率。
+
+**先量根因，不要先改判据。** 量出来的**第一层**红，跟算术毫无关系：
+
+- 本机 `models/` 里那四个 GGUF 的 `general.file_type` 写成了 **u64**，而钉住的
+  llama.cpp 要求 **u32** ⇒ **参考实现连模型都加载不了**
+  （`key general.file_type has wrong type u64 but expected type u32`）；
+- 它们的 SHA-256 与 `verification.json` 记的**四个都不匹配**；
+- 用仓库**当前**的转换器从 safetensors 重转（PhysBrain 4.3 GB、
+  Intern-Decision 1.7 GB，均来自 ModelScope）⇒ **四个文件逐字节复现了记录里的
+  SHA-256** ⇒ **转换器是可复现的，本机那份是旧的**。
+
+⇒ 第一层红是**权重过期**，第二层才是界限太紧。顺序反了，就会用「放宽界限」把
+「权重根本不对」盖住。
+
+**第二层：界限是按一台主机定的。** 三台主机的逐步 relative L2（实测）：
+
+| 模型 | Apple Silicon（记录） | aarch64 NEON | x86-64 AVX2（本机） | 记录里的界限 |
+| --- | --- | --- | --- | --- |
+| PhysBrain | 0.0128-0.0488 | 未记录逐步值（ids 在 step 0 翻转） | 0.0128-0.0438 | 0.05 |
+| Intern-Decision | 0.0143-0.0295 | 0.0156-**0.0308** | 0.0156-**0.0421** | 0.03 |
+
+⇒ 记录里的 0.05 / 0.03 是**那台主机**的实测值，而「界限」要覆盖**所有跑它的主机**
+⇒ 在别的机器上越界是**必然**的，不是回归。
+
+**第三层：「近似平局」机制的量。** PhysBrain step 0（参考侧）：
+
+| 量 | 值 |
+| --- | --- |
+| 参考侧 top-1（token 17）与 runner-up（token 785）的差距 | **0.1518** logits |
+| 引擎在**那个 runner-up** 上的**自身误差** | **0.1764** |
+
+⇒ **测量的误差比两个候选的差距还大** ⇒ 那个顺序**这次测量决定不了** ⇒ 换一台主机
+把它翻过来是**必然**的。（原记录写的是 0.075，本机实测 0.1518 ⇒ **连那个数字本身
+也不可迁移**。）
+
+⇒ **判据要换，而不是只把数字放宽**：
+
+1. **界限取所有跑它的主机的包络**：PhysBrain 0.05 → **0.06**，
+   Intern-Decision 0.03 → **0.05**；每台主机的**逐步值**如实记进
+   `verification.json`（`relative_l2_by_host` / `max_abs_by_host`）。
+2. **argmax 不再单独当判据**：要求参考侧 top-1 在引擎的 **top-5** 内；
+   argmax 不同时，**只有「引擎挑了参考侧的 runner-up」**才原谅（那就是近似平局）；
+   **「谁在前两名」都不一样的分歧仍然红**（那样是引擎把另一个 token 放到了前面）。
+3. **每一步都记**：top-k 命中率、参考侧 top-1 的 gap、这一步是不是翻转 ⇒
+   记录说的是「两个分布有多近」，而不只是「一个 bit 对不对」。
+
+⇒ 改完之后本机两个 fixture 都**绿**，而旧界限**仍然红**（Intern-Decision 在 0.03 下
+step 3 是 0.0421）—— 这正是诚实的样子：**放宽的是包络，不是判据**。
+
+**顺带收了四份副本**：`compare_text.py` 原本是**四份逐字节相同**的文件
+（`physbrain` / `intern_decision` / `pr169` / `zdt`）⇒ 收成
+`tools/oracle/shared/compare_text.py` 一份（与仓库已有的 `tools/oracle/shared/`
+约定一致），三份测试也收成一份。**四份副本 = 四个改检查器的地方**，而它们的周边
+已经开始漂移（`pr169` 多了 `--teacher-forced`，`zdt` 没有测试）。
+
+**⇒ 教训**：
+
+- **「界限」是包络，不是「这台机器上的实测值」**。定界时要问「**还有谁会跑它**」，
+  并把每台主机的值**如实记下来**（不是只记最松的那台）。
+- **「近似平局」要按「这次测量的分辨率」判**：两个 logits 的差距**小于测量的误差**
+  时，**顺序不是测量决定的** ⇒ 把这种情况判成失败，等于**把噪声当成回归**。
+  ⇒ 判「这是噪声」要用**同一份数据里的两个量**（差距 vs 误差），不要拍一个常数。
+- **先量根因，再改判据**：第一层红可能是**权重/构建不对**（u64 的
+  `general.file_type` 让参考实现加载不了），第二层才是界限太紧。
+  **顺序反了，新判据会把真问题盖住。**
+- **判据改了要能说清「它还红吗」**：新的判据必须在**真分歧**上仍然红
+  （测试里就有：引擎挑一个不在参考侧前两名的 token ⇒ 失败）。
+
+**关联**：`tools/oracle/shared/compare_text.py`、`tools/oracle/shared/test_compare_text.py`、
+`tools/oracle/physbrain/{README.md,verification.json}`、
+`tools/oracle/intern_decision/{README.md,verification.json}`。
 
 ---
 
@@ -1514,6 +1700,102 @@ delta **逐位相同**（`to_bits()` 相等）。
 `src/vulkan/dense.rs`、`shaders/glsl/attention_scores.comp`、
 `shaders/glsl/kv_write.comp`、`shaders/glsl/*_narrow.glsl` 与 `shaders/glsl/*_external.comp`、
 `src/models/qwen3/trunk/session.rs`、`docs/develop/DOTS_SCRIBE.md` §4.2 与 §5.1。
+
+### 3.28 「旋钮被接受但被忽略」是一类 bug：采样旋钮要一路送到采样器
+
+（roadmap 里那条「部分文本解码器仍会忽略重复惩罚或温度大小」结案）
+
+**现象**：CLI 接受 `--repetition-penalty` 与 `--temperature`，但有几条路径**收下就丢**：
+参数写成 `_repetition_penalty`（Rust 里 `_` 前缀 = 故意不用，**编译器不报**），或者
+签名里根本没有这个参数。用户以为旋钮在起作用，实际上什么都没发生。
+
+**怎么找出来的**（这三条是可复用的办法）：
+
+1. **按「参数名下划线前缀」搜一遍** —— `grep -rn "_repetition_penalty" src/`：
+   Rust 的 `_name` 是「收下但不用」的唯一标记，编译器与 clippy 都不提醒；
+2. **按「CLI 派发表」对一遍** —— `src/app/text/generation.rs` 里每个 arch 分支把哪些
+   旋钮传了下去、哪些没传，那张表就是答案；
+3. **按「共享实现有没有这个入口」对一遍** —— `ops::sampling::apply_repetition_penalty`
+   是仓库里那一份实现；谁没调它，谁就是丢的那条路。
+
+**这次收下的七处**：
+
+| 入口 | 之前 | 现在 |
+| --- | --- | --- |
+| `lfm2::run_inference_stream`（lfm2 CLI 与 lfm2 vision 都走它） | `_repetition_penalty` ⇒ 丢 | 计数 + 施加 |
+| `run_multimodal_with_video_ref`（图像/音频/视频那条链一路带着它走到这里） | `_repetition_penalty` ⇒ 丢 | 转发 |
+| `tts_bridge::run_multimodal_with_video_capture_text` | `_repetition_penalty` ⇒ 丢 | 转发 |
+| `run_shared_inference`（Qwen3-VL） | 签名里没有 | 收下并施加 |
+| `spark::run_inference`（Spark 2.5 的 CLI 与 HTTP） | 签名里没有 | 收下并施加 |
+| `run_multimodal_with_video_ref` 里的 **Qwen3.5 混合解码循环** | 参数转到了，**循环自己不用** | 计数 + 施加 |
+| `app::text::runtime::HybridTextRuntime`（Qwen3.5 的 HTTP） | `sample_step` 不知道有惩罚 | 收下并施加 |
+
+多模态与 TTS bridge 的共同下游 `run_qwen3_family_multimodal` 也没有这个参数 ——
+它调 `Qwen3Model::generate`，而 `generate` 把惩罚**写死成 1.0**（= 不惩罚）⇒ 给
+`Qwen3Model` 加了 `generate_with_repetition_penalty`（走同一条 `generate_with_asr_trace`），
+多模态那条链改调它。
+
+⇒ **「转发到某一层」不等于「那层会用它」**：`run_multimodal_with_video_ref` 这个函数里
+有**两条**解码 —— 一条是 Qwen3-VL 家族的（走 `run_qwen3_family_multimodal`），另一条是
+**Qwen3.5 的混合解码循环**（自己 `session.step()` + 自己抽样）。把参数转进函数、再转给
+第一条，**第二条照样丢** —— 而 Qwen3.5 的 CLI **文本**路径走的正是第二条（它复用多模态
+栈，只是没有图）。⇒ 一条链上有几个解码出口，就要接几个出口；**按「函数」查不够，要按
+「抽样点」查**（`grep -n "sample_token\|argmax" src/`）。
+
+⇒ **不支持的组合要显式拒绝，不要静默忽略**：Qwen3.5 的投机解码三条路（`--mtp-draft` /
+`--dspark-model` / `--ngram-draft`）在 **session 内部**解码，session 里没有惩罚这一说 ⇒
+带惩罚的请求现在**显式报错**（"--repetition-penalty is not supported with speculative
+decoding"），而不是继续假装支持。仓库里已有同款门控（"--mtp-draft needs greedy decoding
+(--temp 0)"、"speculative decoding requires a text-only prompt"），这是同一个约定。
+
+⇒ **CLI 与 HTTP 是两条链，要各查一遍**：Qwen3.5 的 HTTP 适配器
+（`app::text::runtime::HybridTextRuntime`）自己抽样（`sample_step`），**没有**走 CLI
+那条循环 ⇒ CLI 修好了不代表 HTTP 也修好了。这条适配器的 `sample_step` 现在也收下惩罚
+（签名多了 `repetition_penalty` + 计数），与 CLI 同一口径；仓库里其它 HTTP 适配器
+（llama / qwen3 / lfm2moe / lfm3 / inkling2 / mellum / dory / nemotron_h / falcon_h1 /
+edgeinstant / minicpm5 / spark）本来就都应用惩罚 —— 这一条是那批里**唯一**漏的。
+
+**口径三条**（与仓库里已有的解码器一致）：
+
+- 惩罚只算**已生成**的 token，**不算提示词**（dory / nemotron_h / falcon_h1 / qwen3 的
+  session / `LlamaSampler` 都是这样）；
+- 复用共享的那一份实现 `ops::sampling::apply_repetition_penalty`，不另写一份；
+- Spark 的**预填步**会采样出随后被丢掉的 token ⇒ 计数由**调用方**持有（session 不持有），
+  否则预填会污染计数。
+
+**顺带一条：温度要真的缩放 logits。** Spark 的 `sample_token` 正温度下只切换到采样，
+没有缩放 ⇒ `--temp 0.6` 与 `--temp 1.0` 抽的是**同一个分布**。修法是在 softmax
+**之前**缩放（`l * (1/T)`）；softmax 自己减 max，所以 `softmax(l/T)` 与共享采样器那份
+`((l - max)/T).exp()` 只差一个末位，而 Spark 用的是自己的近似 softmax，本来就不与仓库
+那份逐位相同 ⇒ 这个差不在契约里。
+
+⇒ **教训**：**「声明了旋钮」与「旋钮生效」是同一件事的两半** —— 声明在 CLI 那一侧，
+生效在采样器那一侧，中间隔着好几层转发。**每加一个旋钮，要顺着派发表走一遍到底**，
+而不是看最上面那层接住了没有。⇒ 这一类缺陷的通用形态就是**「中间某层把参数改名叫
+`_x`」**，而 Rust 对此**完全沉默**。
+
+⇒ **温度的默认不是 0**：文本 CLI 的默认温度是 **0.6**（`resolve_cli_generation_options`，
+音频那条才是 0.0）⇒ 一条「温度没生效」的路径，**默认输出就是错的**（抽的是 T=1 的
+分布），而且改它**会改默认输出** ⇒ 这种修复要单独一个提交，并把默认输出的变化写清楚。
+
+⇒ **验收要挑能复现的模型**：Spark 的采样用 `rand::random()`（不按提示词播种）⇒ 输出不
+逐次可复现 ⇒ 改温度没有可比的基线；lfm2 家族的采样按 token 历史播种 ⇒ 贪心档逐字
+可复现 ⇒ 端到端对照用 lfm2，Spark 用**固定 logits** 的单元测试。
+
+**端到端对照**（本机 Intel Core Ultra 5 125H）：
+
+- lfm2（LFM2-350M-Q8_0，`--temp 0`）：改之前 `--repetition-penalty 2.0` 与默认输出
+  **逐字节相同**；改之后不同。
+- Qwen3.5（Qwen3.5-0.8B-Q8_0，`--temp 0`）：改之前 `--repetition-penalty 2.0` 与默认
+  输出**逐字节相同**；改之后不同（`1. **Red** / 2. **Blue**` ⇒ `1. **Red** /
+  2.**Blue***`）。
+
+**关联**：`src/app/text/generation.rs`（CLI 派发表）、`src/app/text/multimodal.rs`、
+`src/app/text/tts_bridge.rs`、`src/app/text/runtime.rs`（HTTP 适配器）、
+`src/models/lfm2/trunk/forward.rs`、
+`src/models/spark/trunk/forward.rs`、`src/models/spark/trunk/runtime.rs`、
+`src/models/qwen3/trunk/forward.rs`、`src/ops/sampling.rs`、
+`docs/usage/spark.md` §4、`docs/usage/qwen35.md`、`docs/usage/qwen3.md`。
 
 ---
 
@@ -3610,7 +3892,7 @@ pinned Oracle 是逐位对拍，近似档的 ~1e-7 漂移在 pre-softmax logits 
 是模型自己的事 —— 先把算子和数字做出来，接线时再按模型决定，比先立一个全局
 env var 更干净 ✓。
 
-**实测**（E2B Q8_0，Xeon Silver 4410Y 48 线程，`--temp 0 --max-tokens 128`，
+**实测**（E2B Q8_0，x86-64 AVX-512 主机 48 线程，`--temp 0 --max-tokens 128`，
 精确/近似交替跑以抵消机器负载波动，load average ~8.8）：
 
 | 指标 | 精确档 | 近似档 | 变化 |
@@ -3743,7 +4025,7 @@ NEON kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精
 （**4.3×**），`--quant f16` 47s → 31s（**1.5×**）；F32 与 BF16 md5 bit-exact
 （`a7c5e3f5...`），三档精度 md5 都已记录 baseline。
 
-**AVX-512（zmm）接线（2026-11-23，Sapphire Rapids 实测）**：新增
+**AVX-512（zmm）接线（2026-11-23，x86-64 AVX-512 主机实测）**：新增
 `src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` /
 `avx512_matmul_packed_tiled!` 宏，与 AVX2 宏同构的 16-lane 骨架）+
 `f32/avx512.rs`、`bf16/avx512.rs`（+tiled）、`f16/avx512.rs`（仅 per-token；
@@ -3759,7 +4041,7 @@ F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
   hsum 按 lane 数重复计数；4-wide 尾 `_mm256_loadu_ps` 超 4 元素越界读。两者都在
   `n_in % 8 != 0` 的直连调用才可达，而 dispatch 的 `n_in % 8 == 0` 门使**生产
   路径从未走过**——已加 n_in=42/44 回归测试锁住。
-- **实测**（Xeon Silver 4410Y，单线程，`--release` fat LTO，
+- **实测**（x86-64 AVX-512 主机，单线程，`--release` fat LTO，
   `avx512_vs_avx2_perf_probe`）：GEMV per-token **1.01×**（8MB 权重带宽 bound，
   符合预期）、tiled x64 1.11×、**L2 常驻 tiled x64 1.33×**（25.1 → 33.6 GFLOPS）；
   release-fast 下三者 0.99×/1.05×/1.01×（见 fast-profile-iteration 的 profile
@@ -5736,7 +6018,755 @@ CPU ⇒ 断言失败。本机跑三个来回，**两次中招**。
 问题，方向相反：那条是**外部进程**改了全局状态，这条是**测试自己**改了全局状态。
 ⇒ 两条合起来说明：**进程级全局量是共享资源**，谁碰它谁负责隔离。
 
-### 4.82 Wan2.1 默认档又排除了三条路：注意力的共享内存、投影的提交、CFG 的批处理
+### 4.82 AVX-512 上的两条 TODO：Q8_0 zmm VNNI 接线，以及 VoxCPM2 有序归约重做 SIMD（TODO-148 结案）
+
+主机：x86-64 AVX-512 主机，CPUID 有 `avx512f` / `avx512bw` /
+`avx512vl` / `avx512dq` / `avx512_vnni` / `avx512_bf16` / `avx512_fp16` 与 `avx_vnni`，
+**没有 `avxvnniint8`**；rustc 1.99.1，`release-fast`，单线程。此前文档写「dev box 无
+AVX-512」指的是 Core Ultra 5 125H，这台服务器 CPU 有，所以两条 AVX-512 待办现在可以落地。
+
+#### Q8_0 AVX-512 VNNI（zmm `vpdpbusd`）
+
+新增 [`src/ops/kernel/q8_0/avx512vnni.rs`](../../src/ops/kernel/q8_0/avx512vnni.rs)，由
+[`dispatch.rs`](../../src/ops/kernel/q8_0/dispatch.rs) 在
+`has_avx512_vnni && has_avx512_fma && has_avx512bw && has_avx2_fma && has_f16c` 时优先于
+AVX2 调用。
+
+- **结构**：8 行一组（四个 zmm 累加器，每个 zmm 装两行：低 256 位 = 一行 8 个 int32 lane，
+  高 256 位 = 下一行），一次 `_mm512_dpbusd_epi32` 同时算两行的每 block int32 点积；
+  四个独立累加链掩盖 `dpbusd → cvtepi32_ps → fmadd` 延迟。`qy` 用
+  `_mm512_inserti64x4` 复制到两个 256 位半区；8 个 f16 权重 scale 一次
+  `_mm256_cvtph_ps` 转换后拆成四对 256 位广播。尾行（最多 7 行）交给 AVX2 处理同一行区间。
+- **符号修正**：`vpdpbusd` 是 unsigned×signed，原来的 `sign_epi8` 修正必须保留。
+  Rust stdarch 没有 `_mm512_sign_epi8`（只有 ymm `_mm256_sign_epi8`），改成
+  `_mm512_abs_epi8` + `_mm512_cmpgt_epi8_mask(0, a)` + `_mm512_mask_mov_epi8(q, mask, -q)`；
+  Q8_0 契约是 ±127，`abs` 不会碰到 -128 饱和边角。
+- **逐位一致**：每 block 的 int32 点积精确，每条 lane 的 f32 FMA 链与 AVX2 相同（按 block
+  顺序、8 lane 分别累加后 `hsum_ps`），测试断言 AVX2 与 AVX-512 VNNI **bit-for-bit 相等**：
+  uniform、±127 极端值、非对齐行区间/尾行，以及 `Qwen3-0.6B-GGUF` 的
+  `blk.0.attn_q.weight` 真实权重；另与标量参考相对误差 < 1e-3。
+- **性能**（`avx512vnni_vs_avx2_perf_probe`，`release-fast`，单线程 50 次均值，ms；ymm 列
+  是既有的 `avxvnni.rs` 参考核）：
+
+  | Q8_0 形状 | AVX2 | ymm AVX-VNNI | zmm AVX-512 VNNI | zmm / AVX2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | 512×512 | 0.014 | 0.013 | 0.014 | 1.02× |
+  | 1024×512 | 0.027 | 0.023 | 0.026 | 1.05× |
+  | 1024×2048 | 0.130 | 0.105 | 0.114 | 1.13× |
+  | 2048×1024 | 0.116 | 0.102 | 0.110 | 1.05× |
+  | 3072×1024 | 0.180 | 0.163 | 0.183 | 0.98× |
+
+  ⇒ **zmm VNNI 与 AVX2 基本持平（0.98-1.13×，平均约 1.05×）**，不是 TODO 原来预期的
+  1.3-1.5×：每 block 的 8 个权重 scale 仍是跨行 strided 的 8 次 u16 标量读 + 拼 xmm，
+  zmm 运算端口/频率也不占便宜；真正剩下的结构化收益要等 `avxvnniint8`（去掉符号修正）
+  或去重排 scale。**ymm AVX-VNNI 在这台 x86-64 AVX-512 主机上反而比 AVX2 快 1.08-1.24×**，
+  与 Meteor Lake 的 0.42-0.47× 方向相反 ⇒ plain AVX-VNNI 的 A/B 依机型而变，仍不全局接线。
+  本次只把已实测无回退且逐位一致的 zmm AVX-512 VNNI 接入 dispatch。`avxvnniint8` 仍未做
+  （本机无该 CPUID，不能盲接）。
+
+#### TODO-148：有序归约的 AVX-512 版本（结案）
+
+[`src/ops/kernel/ordered.rs`](../../src/ops/kernel/ordered.rs) 新增
+`ordered_batch_bf16` / `ordered_batch_f16` 包装：x86-64 上分别要求
+`has_avx512_fma && has_avx512bw`、`has_avx512_fma` 时走 zmm 核，否则回退原来的标量
+`ordered_batch`；`bf16/mod.rs` 与 `f16/mod.rs` 的 `OrderedF32` 调用点改调包装。
+
+- **结构**：16 个 token 占一个 zmm 的 16 个 f32 lane，每次展开 6 个输出列（6 个 zmm
+  累加器）。输入先在入口转置一次成 `packed[k][token]`（按 16 对齐并用 0 补齐尾 lane，
+  尾部 lane 照算但不写回）；按输出列块把 6 行权重**一次性**解码到复用的 f32 缓冲
+  （列尾重复最后一行占位，只写回有效列）；内层对每个 `k`：载入 16 个 token 的 zmm，
+  对 6 列 `_mm512_set1_ps(weight)` + `_mm512_fmadd_ps`，保持每 token 一条按输入顺序
+  的 FMA 链。解码用 16 lane 向量：BF16 是 `_mm256_loadu_si256` +
+  `_mm512_cvtepu16_epi32` + `_mm512_slli_epi32(…, 16)`，F16 是 `_mm512_cvtph_ps`；
+  `n_in % 16` 的尾巴用标量解码。
+- **逐位一致**：与标量有序核比较 `to_bits()` 完全相等（`mul_add` 在两条路径都是单次舍入，
+  链内顺序相同）；测试覆盖 `tokens = 1/2/16/17/31`、`n_in % 16 != 0`、部分列区间、
+  BF16 与 F16 两种解码。同时修正了 TODO 里指向不存在的
+  `src/ops/kernel/bf16/ordered.rs` 的链接（实际一直在 `src/ops/kernel/ordered.rs`）。
+- **性能**（`ordered_avx512_perf_probe`，`release-fast`，单线程，VoxCPM2 配置的合成形状；
+  「默认分块」是 `bf16::avx512::matmul_bf16_vs_f32_avx512_tiled`，ms）：
+
+  | 形状（n_in×n_out × tokens） | 有序标量 | 有序 AVX-512 | 默认 AVX-512 分块 | 有序 SIMD / 分块 |
+  | --- | ---: | ---: | ---: | ---: |
+  | 2048×6144 × 64（LM） | 79.23 | 29.57 | 73.26 | 0.40× |
+  | 1024×4096 × 64（local stack） | 26.93 | 9.54 | 24.38 | 0.39× |
+  | 1024×4096 × 16 | 9.00 | 2.42 | 6.12 | 0.39× |
+
+  有序 AVX-512 比有序标量快 **2.7-3.7×**，也比默认 AVX-512 分块快 **约 2.5×**；
+  有序 SIMD 与分块核的最大绝对差约 1.2e-4 ~ 1.9e-4（归约顺序不同，预期内）。
+  ⇒ **保留有序路径没有性能代价**（反而更快），决定保留。
+
+- **未测项（诚实记录）**：本机 `models/` 没有 VoxCPM2 权重，无法跑端到端 trace，因此
+  「多 token 投影在预填里的占比」没有墙钟拆分数字。按架构算术核对：LM 每层每 token 的
+  投影是 QKV/O 9.44M + gate/up/down 37.75M = **47.2M MAC/层** × 28 层 ≈
+  **1.32B MAC/token**，短句预填里注意力分数远小于它，
+  投影是预填算术的绝对主体（DiT/local stack 的 1024×4096 投影同理）。`performance.json`
+  没有改动，也没有伪造端到端数字。
+
+**验证命令**：`cargo fmt --all -- --check`、`cargo test --profile release-fast --lib`
+的 `q8_0` / `ordered` / `bf16` / `f16` 相关用例（含新增测试），
+`python3 scripts/todo_audit.py --check`、`python3 scripts/default_audit.py --check`。
+
+### 4.83 Q4_K/Q5_K × Q8_K 的 AVX-512 zmm VNNI 探针：逐位一致，但比 AVX2 慢 0.81×（不接线）
+
+主机仍是 §4.82 的 x86-64 AVX-512 主机（有 `avx512_vnni` / `avx512bw`
+/ `avx_vnni`），rustc 1.99.1，`release-fast`，单线程，带 `target-cpu=native`。
+
+按 §4.82 之后的计划，先只给 Q4_K/Q5_K 写 zmm VNNI 点积探针，量 1 token 与 8 token
+（prefill 模拟）的收益，再决定是否铺开到 Q6_K/Q2_K/Q3_K。结论是**不铺开，也不接线**。
+
+#### 内核与逐位一致
+
+新增实验模块 [`src/ops/quant/avx512_k.rs`](../../src/ops/quant/avx512_k.rs)（现在只在
+`cfg(all(test, target_arch = "x86_64"))` 下编译）：
+
+- Q4_K / Q5_K 权重是无符号 4/5-bit，Q8_K 激活是有符号 8-bit，直接用
+  `_mm512_dpbusd_epi32`；每个 32 字节权重 chunk 的低/高 nibble（Q5_K 再加 `qh` 高位）
+  分别放进一个 zmm 的低/高 256 位半区，正好对应 `q8[64j..64j+64]`。
+- 每 32 值组的 scale 用 `scale_pair` 建成低 8 个 i32 lane 为 `s0`、高 8 个为 `s1` 的
+  zmm，`_mm512_mullo_epi32` 后累加到整数 zmm；水平求和后的浮点尾段（Q4_K 的
+  `dmin`/`d` 两项，Q5_K 的四个 class FMA 和 `correction` 与两两配对）照抄 AVX2 共享
+  顺序，因此与 `vec_dot_q4k/q5k_q8k_avx2_direct` **逐位一致**。
+- 逐位测试覆盖 4 个 block 的随机合成权重（5 个 seed）和末尾截断 block；全部
+  `to_bits()` 相等。探针还在计时前对全部行断言 AVX2 与 AVX-512 输出逐位相同。
+- 一开始 `unpack_scales_mins` 是跨模块普通函数，没内联，每 block 一次 `call` +
+  `vzeroupper` 把探针拖到 0.64×；给它加 `#[inline(always)]` 后回到 0.81×，但仍慢。
+  这条不改变生产路径语义（`kquant_i32_first` 也用它），保留该内联。
+
+#### 性能（`kquant_avx512_perf_probe`，合成随机权重，单线程，ms）
+
+形状按 `qwen3-0.6b` 1024×3072、`qwen3-4b` 2560×9728、`lm-up` 2048×6144；
+`tok=1` / `tok=8` 是逐 token 调用的行数（与现有 `PreparedRows` 的 K-quant 路径一致）。
+大形状重复 2 次、小形状 5 次；每次都是先跑 AVX2 再跑 AVX-512。
+
+| 格式 / 形状 / tokens | AVX2 (ms) | AVX-512 VNNI (ms) | AVX-512 / AVX2 |
+| --- | ---: | ---: | ---: |
+| Q4_K 1024×3072 tok=1 | 0.24 | 0.29 | 0.82× |
+| Q4_K 1024×3072 tok=8 | 1.93 | 2.35 | 0.82× |
+| Q5_K 1024×3072 tok=1 | 0.26 | 0.32 | 0.81× |
+| Q5_K 1024×3072 tok=8 | 2.10 | 2.59 | 0.81× |
+| Q4_K 2560×9728 tok=1 | 1.87 | 2.32 | 0.81× |
+| Q4_K 2560×9728 tok=8 | 14.99 | 18.57 | 0.81× |
+| Q5_K 2560×9728 tok=1 | 2.07 | 2.53 | 0.82× |
+| Q5_K 2560×9728 tok=8 | 16.51 | 20.28 | 0.81× |
+| Q4_K 2048×6144 tok=1 | 0.95 | 1.17 | 0.81× |
+| Q4_K 2048×6144 tok=8 | 7.57 | 9.38 | 0.81× |
+| Q5_K 2048×6144 tok=1 | 1.05 | 1.28 | 0.82× |
+| Q5_K 2048×6144 tok=8 | 8.35 | 10.25 | 0.82× |
+
+⇒ **所有形状、两种格式、单 token 与 8 token 都是 0.81-0.82×（没有收益）**。
+8 token 相对 1 token 是线性放大（约 8×），因为现有 `PreparedRows` 对 K-quant 是逐
+token 重读权重，没有多 token 批量；AVX-512 宽度的收益在这里并没有抵消频率/端口和
+per-block scale 构造的开销。AVX2 基线在 `target-cpu=native` 下已被 LLVM 用 AVX-VNNI /
+VBMI 优化，进一步压缩了 zmm 的空间；继续给 Q6_K/Q2_K/Q3_K 铺同样内核没有依据。
+
+**决定**：
+- 不把 Q4_K/Q5_K 的 AVX-512 VNNI 接进 `vec_dot_q4k_q8k` / `vec_dot_q5k_q8k` 的
+  dispatch；`avx512_k` 模块降为 test-only，保留逐位测试与 ignored 探针供以后换硬件
+  复测（例如没有 AVX-VNNI、只有 AVX-512 的机器）。
+- 不继续给 Q6_K/Q2_K/Q3_K 写 zmm VNNI 内核。
+- 真正剩下的 K-quant CPU 优化方向是 **multi-row tile**（多行共享 q8 激活载入、隐藏
+  延迟，对 AVX2 同样有效），以及 `Q4_KKernel::forward_prequantized` / Q6_K 标量
+  prequantized 路径的 SIMD 化；这些与 zmm 宽度无关。
+
+**验证命令**：`cargo test --profile release-fast --lib ops::quant::avx512_k`（3 个逐位
+测试通过；ignored 探针用 `-- --ignored --nocapture` 跑）、`cargo fmt --all -- --check`、
+`python3 scripts/todo_audit.py --check`、`python3 scripts/default_audit.py --check`。
+
+### 4.84 同一份名单抄了三遍，三遍都不对：架构注册表要机器对账，而且**只留一份**
+
+**现象**：引擎认哪些 `general.architecture`，仓库里有**三份**手抄的名单，
+2026-12-29 逐条与代码核对，**三份没有一份跟代码对得上**：
+
+| 名单 | 文档说 | 代码事实 | 差在哪 |
+|---|---|---|---|
+| `docs/develop/ARCHITECTURE.md` §4 | **17** 个 | `src/core/loader.rs` 的 allowlist **46** 个 | 漏 32 个；另有 3 个（`gemma4` / `spark2_5` / `dreamx`）**根本不在 allowlist 里** |
+| `docs/develop/SUPPORTED_MODELS.md`「架构注册表」 | **34** 个 | 同上 46 个 | 漏 21 个；另 9 个不在 allowlist 里 |
+| `docs/develop/VULKAN.md`「有视觉路径」 | **9** 个 | `ComputePolicy::supports_vision` **11** 个 | 漏 `edgeinstant` 与 `qwen4exp` —— 文档说这两个架构带图会被拒，而代码是**放行**的 |
+
+两份注册表**彼此**还差 17 个。
+
+⇒ 这些漂移**编译器看不见、测试套件也看不见**：文档是文档，代码是代码。
+
+**根因不是「忘了更新」，是「抄了不止一份」** —— 一份名单要改三处，
+三处都改对的概率随时间指数下降。而**没有任何东西会提醒**。
+
+**怎么修**（三步，缺一不可）：
+
+1. **只留一份**：`ARCHITECTURE.md` §4 成为唯一的注册表，分**三桶** ——
+   ① **loader 桶**（通用加载器接受的主模型 arch，46 个，事实来源是
+   `src/core/loader.rs` 的 allowlist）；② **专用桶**（走专用加载路径的主模型 arch，
+   9 个）；③ **组件桶**（`clip` / `funasr-sensevoice-encoder` 这类 mmproj 组件，
+   不是可独立生成的主模型）。
+   `SUPPORTED_MODELS.md` **不再抄一份**，改成指向 §4，只留名单表放不下的细节
+   （`qwen3moe` / `minimind2moe` 的 MoE 约定、`mellum` 与 qwen3moe 的三处不一致、
+   `shieldstral` 的子串匹配……）。
+2. **机器对账**：`scripts/arch_audit.py --check` 做四件事 ——
+   ① loader 桶与 allowlist **双向**相等（多一个少一个都报错）；
+   ② 专用桶的每个 arch 都要在 `src/` 里**真的出现过**（防拼错：一个拼错的 arch
+   就是一个**加载不了**的模型）；③ 专用桶与 loader 桶**不许重叠**；
+   ④ `SUPPORTED_MODELS.md` **不许再有名单**（它必须指向 §4）。
+   顺带把 `VULKAN.md` 的视觉名单与 `supports_vision` 双向对账。
+   CI 多一道 `arch-audit`（与 `default-audit` / `todo-audit` / `ggml-audit` 同款）。
+3. **口径写进脚本**：allowlist 怎么抽、表格怎么解析，都在脚本里；
+   文档里**不写**那条 `grep` 命令（上一版的教训，见 §1.16：命令与口径都是手写的，
+   口径一变命令就过期）。
+
+⇒ **第 ② 步里「不许再有名单」那条检查是关键**：如果只检查「两份名单相等」，
+那么两份都得改 ⇒ 仍然是两处 ⇒ 仍然会漂。**要检查的是「只有一份」。**
+
+⇒ **教训**：**「名单」类文档的正确形态是「一份 + 机器对账」，不是「N 份 + 手工同步」。**
+凡是仓库里出现第二份同样的名单，第一反应应该是**把第二份删掉、换成指向第一份**，
+而不是给两份加一道「它们要相等」的检查。
+
+⇒ **教训**：**文档里「某能力不存在/会被拒绝」这种断言，是会误导使用者的**
+（`VULKAN.md` 说 `edgeinstant` / `qwen4exp` 带图会被拒，而代码放行）⇒
+**「拒绝」类的断言尤其要机器对账**：它比「有」更容易让人做出错误决策。
+
+**同一次复查里量到、但**不在**这条 PR 里的其它漂移**（已记进 `TODO.md`）：
+各文档的**行数表**（`REFACTOR_PLAN.md` 的 GPU 文件表 11/12 行全错、
+`MODEL_ORGANIZATION.md` 的尺寸警戒表 10/10 全错）、**`path:line` 定位**（多处指向
+注释或已拆掉的文件）、**`max_n_in` 硬约束**（文档说「所有 forward 的局部
+`max_n_in` 必须与规范式同步」，实测 15 处里 10 处不同 —— 逐处量过，**全是更小**的
+写法，**不会**越界，所以现在没有堆损坏，但那条规则一旦被反向违反就是文档说的
+Windows `STATUS_HEAP_CORRUPTION`）、**oracle 构建脚本的分类**（文档说「~26 个」，
+实测编 llama.cpp 的 **21** 个，而「委托 qwen35 脚本」那一类 11 个里**只有 2 个**
+真的委托）、**markdown 表格的列数**（10 行的列数与表头不一致，其中两行把
+`<|im_start|>` 里的 `|` 没转义，把整行炸开了）。
+
+**关联**：`scripts/arch_audit.py`、`docs/develop/ARCHITECTURE.md` §4、
+`docs/develop/SUPPORTED_MODELS.md`、`docs/develop/VULKAN.md`、
+`.github/workflows/ci.yml` 的 `arch-audit`。
+
+### 4.85 「逐位相同」这句话，先要问 oracle 是不是**真的**标量：命令行的 `-U__SSE2__` 是空的
+
+**现象**：`tools/oracle/jina_bert_v2/` 的旧记录写着「在 x86 上复跑并全绿
+（456 checkpoint / 7 056 384 个 F32 值逐位相同）」，记录主机
+`Linux-7.0.0-44-generic-x86_64`、oracle 二进制 sha `feb7cba0…`。2026-12-29 在同一台
+机器上按同一个 `build.sh` 重跑，**对照在第一个 LayerNorm 就分叉**：9 行里 4 行差
+1–8 ULP（`bert.embedding_norm` 的第 3072 个值，oracle `0x3e0ff735` / rust `0x3e0ff736`）。
+⇒ 那条「全绿」的记录**当时就没有成立过**，而且它的二进制 sha 也复现不出来。
+
+**根因不在仓库侧，在 oracle 侧**：x86-64 的 SSE2 是基线，`-U__SSE2__` 这个命令行开关
+**只对没有包含 intrinsics 头文件的翻译单元有效** —— ggml 自己的
+`ggml/src/ggml-cpu/ggml-cpu-impl.h` 包含了 `<immintrin.h>`，那个头文件会自己定义
+`__SSE2__`，于是命令行上的 `-U` 被抵消。**预处理后的 TU 里 `ggml_vec_cvar_f32` 仍然是
+`_mm_shuffle_ps` 那条分支**（`ggml_vec_soft_max_f32` 同理）：SSE2 路径在 f32 里做向量
+归约（LayerNorm 的方差、softmax 的分母），而标量回退在 f64 里顺序归约。仓库侧走的是
+f64 顺序归约（`src/ops/norm.rs` 的 parity 臂：sum 在 f64、方差在 f64），所以两边**必然**
+差一个 ULP —— 位级对照在 x86 上**根本不可能过**。
+
+**怎么修**（源码里关，不在命令行里关）：
+
+1. `build.sh` 把 `ggml/src/ggml-cpu/vec.{h,cpp}` 里的 `defined(__SSE2__)` 改写成
+   `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))`，并加 `-DGGML_RMI_NO_SSE2`
+   —— 这正是 `tools/oracle/shared/build_llama_oracle.sh` 的 `RMI_ORACLE_SCALAR=1` 那一层
+   （`nanbeige` / `nemotron3_nano` 已经是这么做的）。
+2. **诊断手段比结论更值钱**：把参考实现的算术在 Python 里按位复刻一遍，再拿它同时去比
+   oracle 的字节和仓库侧的字节 —— 一比就分清「谁偏了」。本例里复刻结果与仓库侧
+   **9 行全对（768/768）**、与 SSE2 oracle 只对 5 行 ⇒ 是 oracle 偏了，而不是仓库偏了。
+   反推也能定位到具体量：从 oracle 的输出反解出它的 `mean` 与 `scale`，得到它的方差与
+   f64 顺序归约差 1–2 ULP、却与 f32 顺序归约也差 1–7 ULP ⇒ 既不是仓库的口径，也不是
+   顺序 f32 累加，只能是**第三种归约顺序**（SSE2 的组内 f32 树形归约）。
+3. 顺带查清一个假线索：旧 TODO 里写着「`bert` 的最后一层在图里只有 CLS 行，所以
+   `result_embd` 抓不到」。**这是误判** —— `bert.cpp` 里那段 `inp_out_ids` 截断在这里
+   是**空操作**（`llama_encode` 把每个 token 都标成 output，`split_simple` 于是给出恒等
+   行选择，最后一层仍是整段 token 的 hidden；`RMI_PARITY_TRACE_NODES=1` 打出的形状是
+   `[768,4]`）。图里看不到 `result_embd` 的真因是 **pooling 类型为 `none`**：
+   `build_pooling` 直接复用 encoder 的输出张量，池化节点与 `result_embd` 是同一个张量，
+   只有最后那个名字活下来 ⇒ 报的是 `missing checkpoint: result_embd`。
+   ⇒ **两侧的 pooling 必须钉死**：仓库侧从 GGUF 读 `<arch>.pooling_type`（缺键退回 mean），
+   llama.cpp 自己对缺键的 `bert` 检查点默认 `none`，而 `none` 还会把池化节点变成整段
+   hidden。oracle 侧用 `RMI_PARITY_POOLING` 传（`--pooling` 在 eval-callback 这个
+   example 里没注册，传了会报 `invalid argument`）。
+
+**结果**：`tools/oracle/jina_bert_v2/` 现在覆盖三个检查点、两个 arch ——
+`jina-embeddings-v2-base-en-q8_0`（`jina-bert-v2`，mean）、`bert-base-uncased-q8_0`
+与 `bge-small-en-v1.5-q8_0`（`bert`，mean / cls），每个 6 组 fixture × 76 个 checkpoint，
+合计 **1,368 checkpoint / 17,640,960 个 F32 值逐位相同**，token IDs 也逐个相同
+（记录在 `tools/oracle/jina_bert_v2/verification.json`）。**仓库侧一个数字都没改** ——
+`bert` 变体的位置表取行、两种池化、QKV 拆分、LayerNorm 舍入本来就同口径，
+缺的只是工具侧（oracle 的 checkpoint 名字、pooling 的传递、`verify.py` 支持多模型）。
+
+⇒ **教训**：**位级结论的第一问不是「仓库算得对不对」，而是「oracle 真的是标量构建吗」。**
+命令行上的 ISA 开关**不算数**：x86-64 的 SSE2 关不掉（头文件自己定义宏），必须回源码里
+改守卫；判断依据是**预处理后的 TU 里还有没有那些 intrinsics**，不是脚本里写了什么标志。
+⇒ 推论：**「复现不了」的记录比「全绿」的记录更可信** —— 一条记录如果换台机器就复现不出
+来，那它在当初也可能是没成立的；反过来，一份能当场复跑出来的记录（本例：三个检查点
+逐位过）才值得引用。
+⇒ 归因的顺序也重要：**先按位复刻参考实现的算术，再去比两边**，比「看节点名猜」快得多，
+也不会被「`result_embd` 不在图里」这种假线索带跑。
+
+**关联**：`tools/oracle/jina_bert_v2/{build.sh,oracle.cpp,verify.py,verification.json,README.md}`、
+`src/ops/norm.rs`、`src/models/bert_family/compute.rs`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`、
+`docs/develop/TODO.md`（TODO-017）。
+
+### 4.86 位级 oracle 对上以后，两个「语义都过了」的 arch 露出两个**逐元素**的错：tokenizer 少两个特殊 token，dense 头多一次 GELU
+
+**现象**：`tools/oracle/jina_bert_v2/` 补上 `gemma-embedding` 那一档时，先撞上
+token IDs 不一致（oracle 9 个、仓库 7 个），改完再撞上 dense 头的输出不一致。
+两次都不是 ULP 级别：**每一个元素都错**。
+
+**错一：`<bos>`/`<eos>` 没进 encoder。** 仓库的注释写着「EmbeddingGemma ships
+`add_bos_token = false`, so no BOS is injected」，于是 `compute_embedding` 用
+`EncodeOptions { add_special: false }` 编码。**两份权威来源都说不这样**：
+
+- GGUF 的 metadata：`tokenizer.ggml.add_bos_token = 1`、`add_eos_token = 1`；
+- 上游 `google/embeddinggemma-300m` 的 `tokenizer_config.json`：
+  `add_bos_token = true`、`add_eos_token = true`；ST 的 `1_Pooling` 之后还有
+  `4_Normalize`，也就是整条流水线本来就带特殊 token。
+
+⇒ 仓库少喂了 `<bos>`/`<eos>` 两个 token，encoder 看到的输入根本不是同一个。
+
+**错二：dense 头里多了一次 GELU。** 仓库的 `project_pooled` 写的是
+「Mean-pool → `dense_2` → GELU → `dense_3`」。但上游 `2_Dense` / `3_Dense` 的
+`config.json` 里 `activation_function` 都是 `torch.nn.modules.linear.Identity`，
+llama.cpp 的 `build_dense_out` 也**不加任何激活**（只有 `dense_2` → `dense_3`）。
+⇒ 仓库在两个线性层之间插了一次本不该有的非线性。
+
+这两处都**不是**「精度差一点」：它们改的是向量里的每一个元素，而语义类断言
+（相似度排序、向量范数 ≈ 1）照样过 —— 所以仓库自己的测试全绿，HF 的数值也
+没人核。
+
+**顺带拆掉的四处「代数等价但不是逐位等价」的省法**（`gemma_embedding` 路径）：
+
+| 省法 | 参考实现的做法 | 差别 |
+|---|---|---|
+| RMS norm 的平方 | `sum2 += (ggml_float)(x[i00] * x[i00])` —— 乘积先落回 f32 | 仓库在 f64 里平方，平方和与均值都不同 |
+| 注意力缩放 | RoPE 之后单独一次 `ggml_scale` | 仓库折进 score（`dot * kq_scale`），舍入点不同 |
+| 注意力输出的累加 | `ggml_mul_mat` → `ggml_vec_dot_f32`（f64 累加） | 仓库在 f32 里顺序累加 |
+| mean pooling | 每个 token 先乘 `1/n_tokens`，再在 f64 里累加 | 仓库先在 f32 里求和再缩放 |
+
+每处都只差一个 ULP，**四处叠起来就不是「差一个 ULP」**。
+
+**结果**：`tools/oracle/jina_bert_v2/` 现在覆盖四个检查点、三个 arch ——
+`jina-embeddings-v2-base-en`（`jina-bert-v2`）、`bert-base-uncased` 与
+`bge-small-en-v1.5`（`bert`）、`embeddinggemma-300M`（`gemma-embedding`），
+每个 6 组 fixture，合计 **3,270 checkpoint / 45,642,240 个 F32 值逐位相同**，
+token IDs 也逐个相同（记录在 `tools/oracle/jina_bert_v2/verification.json`）。
+
+⇒ **教训**：**「语义验证通过」不等于「数值对」** —— 位级对照一次就抓到两个
+逐元素的错，而这两类错恰好是语义断言看不见的那一类（范数、排序、相似度都照过）。
+⇒ 断言「模型是怎么配置的」要查**两份**权威来源：**GGUF 的 metadata** 与
+**上游的模型配置**（ST/HF 的 `config.json`）。仓库源码里的注释是第三份，它会漂移
+—— 本例里那句「`add_bos_token = false`」就与另外两份都矛盾。
+⇒ **roadmap 里写的 arch 与权重可能对不上**：`embeddinggemma-2` 的
+`general.architecture` 是 `gemma4-embedding`（三塔、另有 oracle 线），
+**不是** `gemma-embedding`；写条目时按权重文件名归类，会把两个 arch 混成一个。
+⇒ 「代数等价」的省法在位级口径下要**逐个拆开数**：折进 score 的缩放、f32 的
+累加、先求和再缩放、f64 的平方 —— 每处单独看都无害，叠起来就不然。
+
+**关联**：`tools/oracle/jina_bert_v2/{build.sh,oracle.cpp,verify.py,verification.json,README.md}`、
+`src/models/gemma_embedding/compute.rs`、`tests/embeddinggemma_300m.rs`、
+`docs/develop/SUPPORTED_MODELS.md`、`docs/develop/TODO.md`（TODO-017，已结案）。
+
+### 4.87 「标量模式」这个开关本身是空的：五个 builder 各自抄了一份口径，其中一份还是复制粘贴
+
+**现象**：`tools/oracle/{physbrain,intern_decision,zdt,pr169,holo4}/build.sh` 里
+的 `RMI_ORACLE_SCALAR=1` 分支写着「把 ISA 都关掉」，标志是
+`-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off` 加上整组
+`-DGGML_AVX=OFF` 之类。而 §4.85 已经查明：**命令行上的 `-U__SSE2__` 是空的** ——
+ggml 自己的 `ggml-cpu-impl.h` 包含 `<immintrin.h>`，那个头文件会自己定义
+`__SSE2__`，于是 `#elif defined(__SSE2__)` 的分支照旧编译。
+⇒ 那五个脚本的「标量模式」在 x86-64 上**仍然是 SSE2 oracle**：
+`ggml_vec_cvar_f32`（LayerNorm 的方差）与 `ggml_vec_soft_max_f32`（softmax 的分母）
+走的是 SSE2 的 f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
+
+**更糟的是它抄了四份**：源码级开关（`GGML_RMI_NO_SSE2`）的实现散在
+`shared/build_llama_oracle.sh`、`nanbeige/build_oracle.sh`、
+`jina_bert_v2/build.sh` 三份内联 python 里，标志集又散在五份几乎逐字相同的
+shell 片段里。§4.84 的教训（「同一份名单抄了三遍，三遍都不对」）在这里重演：
+**N 份副本就是 N 个会漂的地方**，而且漂了没人知道。
+
+**做法**：把「怎么编一个真的标量 oracle」收成**一处** ——
+`tools/oracle/shared/scalar_oracle.sh`（配 `tools/oracle/shared/scalar_sse2.py`）：
+
+- `scalar_sse2.py` 负责**在源码里**改守卫
+  （`defined(__SSE2__)` → `(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))`），
+  两个方向都幂等 ⇒ 同一个 checkout 可以反复构建；
+- `scalar_oracle.sh` 负责把那层开关 + 整组 ISA 标志 + 按 `$CC` 选的自动向量化
+  开关一起吐出来（`scalar` 模式打补丁并吐标志，`default` 模式把补丁还原），
+  **标志集也只此一份**。
+
+⇒ 改用它的 builder：`shared/build_llama_oracle.sh`、`nanbeige`、
+`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、`pr169`、`zdt`、
+`qwen35`、`sage_a15`（后两个本轮新接）。
+**默认档不动**：那些记录是在 SSE2 oracle 上取的，换默认等于换掉它们已验证的
+基准 ⇒ 标量模式仍是**可选的调试参照**。但 `default` 模式现在会把源码层的开关
+**还原**，这样「先编过标量、再编默认」的复跑不会悄悄换掉基准。
+
+**实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：拿构建目录里
+`flags.make` 的**真实编译标志**去预处理 `ggml/src/ggml-cpu/vec.cpp`，数函数体里
+的 SIMD 调用：
+
+| 函数 | 标量模式（`-DGGML_RMI_NO_SSE2`） | 去掉这个宏 |
+| --- | --- | --- |
+| `ggml_vec_cvar_f32` | **0** | 10 |
+| `ggml_vec_soft_max_f32` | **0** | 9 |
+
+⇒ 标量模式真的是标量。**判据是预处理后的 TU，不是脚本里写了什么标志** ——
+脚本里可以写一百个 `-U__SSE2__`。
+
+**顺带修掉的一个同类谎言**：`nanbeige` 的 `RMI_ORACLE_SIMD=1` 模式号称「SIMD」，
+但源码级的开关是**无条件**打上的 ⇒ 那个「SIMD」构建其实仍然是标量回退。
+现在 `SIMD` 模式会先还原那层开关。
+
+**机器对账**：`scripts/oracle_scalar_audit.py`（CI 里跑，job `oracle-scalar-audit`）
+—— 规则就两条：编 ggml 的 builder 要么用共享开关，要么进脚本里那份**冻结**的
+`EXCEPTIONS` 名单（每条写清楚「它的记录是在 aarch64 上取的，x86 上编的是 SSE2
+oracle」）；`tools/oracle/shared/` 之外不许再出现第二份内联开关。
+⇒ 名单现在有 17 条（`dory` / `ernie_image` / `gemma4`×2 / `holo4/27b` /
+`iq_types` / `lfm2moe` / `longcat` / `mellum` / `minicpm5_moe` / `minicpmv` /
+`nemotron3_nano` / `ovisocr3` / `qwen3_tts` / `qwen_drive` /
+`qwen_image_2_1` / `z_image`）。其中 `ernie_image` / `z_image` /
+`qwen_image_2_1` 编的是 stable-diffusion.cpp 的 **ggml 子模块** ⇒ 源码级开关要
+打在子模块那棵树上，尚未接线。
+
+⇒ **教训**：
+1. **一个会被头文件抵消的标志，不是开关，是注释** —— 判据只有一个：预处理后的
+   TU 里还有没有那些 intrinsics。
+2. **「可选模式」最容易变成谎言**：默认档要保住已记录的基准（所以标量模式仍是
+   可选），但可选模式本身必须**真的**是它自称的那个东西。
+3. **口径要有一份，且要有机器盯着**：五份逐字相同的 shell 片段不是「一致」，
+   是「暂时一致」；本轮把它们收成一份，再用一道 CI 门禁挡住第二份。
+
+**关联**：`tools/oracle/shared/{scalar_oracle.sh,scalar_sse2.py,build_llama_oracle.sh}`、
+`tools/oracle/{nanbeige,jina_bert_v2,holo4,intern_decision,physbrain,pr169,zdt,qwen35,sage_a15}/`、
+`scripts/oracle_scalar_audit.py`、`.github/workflows/ci.yml`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`。
+### 4.88 F16 投影的「激活保持 F32」这条策略，原来没人盯：加一条**穷尽**的回归测试
+
+**这件事为什么重要**：Sophon Talker 的贪心语音 ID 依赖激活的舍入方式 ⇒ 它是仓库里
+唯一一个调用 `Qwen3Model::use_f32_f16_activations()` 的地方 ⇒ 那条策略一旦漏掉某个
+投影，Talker 的输出就会变，而**没有任何测试会红**。
+
+**策略本身是全的**（`src/models/qwen3/trunk/weights.rs`）：注意力
+（`wq/wk/wv/wo`）、FFN（`w_gate/w_up/w_down`）、MoE 专家
+（`moe_gate/moe_up/moe_down`）、输出投影（`output`）与分类头（`cls_score`）
+都调了 `kernel.use_f32_activation()` ⇒ F16 kernel 从 `PreparedF16` 变成
+`F32WhenUnbatched` ⇒ `keeps_f32_activation()` 为真。
+
+**缺的是测试**：那条策略是一个**手写的字段清单**，而 `Qwen3LayerWeights` 是会长的
+（新增一个投影字段 ⇒ 清单不会自动跟着长 ⇒ 新字段默默落在策略之外 ⇒ 它的激活被舍入到
+F16 ⇒ Talker 的语音 ID 变 ⇒ 没人知道）。
+
+**做法**（`src/models/qwen3/trunk/tests.rs`）：
+
+1. `f16_weight(n_in, n_out, seed)` —— 与既有的 `f32_weight` 并列的 F16 fixture
+   （`crate::ops::f32_to_f16` 转出来的小端字节 ⇒ `QuantizedTensor::from_bytes`
+   的 F16 分支 ⇒ `F16Kernel` ✓）。
+2. `f16_model()` —— 一份**穷尽**的 `Qwen3LayerWeights` 字面量：注意力、FFN、
+   一个 MoE 专家（`moe_gate/moe_up/moe_down` 都有）、输出投影与 `cls_score`
+   全是 F16。**穷尽在这里是编译期检查**：`Qwen3LayerWeights` 新增字段 ⇒ 这个字面量
+   编译不过 ⇒ 新字段不可能悄悄绕过策略（要绕过就得改这个 fixture，而改动的
+   地方写着「新增字段会在这里断」）。
+3. `f16_projections_keep_f32_activations` —— 先断言策略**之前**每个 F16 投影的
+   `keeps_f32_activation()` 为假（否则这条测试会在「策略本来就是空的」时也绿），
+   调 `use_f32_f16_activations()` 之后**逐项**断言为真。
+
+**验证过它抓得住**：把策略里的 `cls_score` 与 `moe_up` 两段删掉 ⇒ 测试立刻红在
+`moe_up[0] must keep the F32 activation` ⇒ 还原后绿 ✓。
+
+**放哪儿**：qwen3 trunk 的 `tests.rs`（策略的家 ✓，`f32_weight` 等 fixture 也在那儿 ✓），
+而不是 Sophon 那个模块 —— 那边的 fixture 要重建一遍才有同等覆盖 ✗。
+Talker 那一行调用点加了注释，指回这条测试 ✓。
+
+⇒ **教训**：**「一份手写的字段清单」就是一条没有护栏的策略**。它的正确性不该靠
+「写的时候记得全」，而该靠**新增字段编译不过**——枚举本身要是穷尽的，
+这样「漏了一个」与「多了一个」都会在编译期说话。
+
+**关联**：`src/models/qwen3/trunk/tests.rs`、`src/models/qwen3/trunk/weights.rs`、
+`src/models/sophon_realtime/talker.rs`、`src/ops/kernel/f16/mod.rs`、
+
+### 4.89 三个 Qwen3-VL 开关在四个地方各读一遍：「什么算开」这条规则也要只有一份
+
+**问题**：`qwen3vl.weight_only_projections` / `qwen3vl.vulkan_f32_kv` /
+`qwen3vl.compensated_rms_norm` 这三个开关是 GGUF metadata，它们在**四个**地方被读到
+—— 权重路径（`uses_weight_only_projections`）、session 的设备分发、Vulkan 的
+`dense_shape`，以及 Sophon Talker 的 metadata 包装器。每个地方都自己写了一遍
+「只有布尔 `true` 才算开」：
+
+```rust
+matches!(source.metadata("qwen3vl.weight_only_projections"), Some(MetaValue::Bool(true)))
+```
+
+⇒ **规则有四份**。改一次规则要改四个地方；漏一个地方，那个地方的语义就与其他三个
+不同 —— 而这类差异**不会报错**，只会在某个模型上表现为「开关像是没生效」。
+
+**做法**：`Qwen3VlSwitches`（`src/models/qwen3/trunk/config.rs`）—— 一个类型化的
+配置，在**模型加载时解析一次**（`Qwen3Model::from_source` ✓），之后各处读的是
+`model.switches.*` ✓。规则（只有布尔 `true`）住在 `enabled()` 这一个函数里 ✓。
+
+⇒ 顺带得到一个**编译期**的性质：`Qwen3Model` 多了一个字段 ⇒ 任何手工构造
+`Qwen3Model` 的地方（测试 fixture ✓、Sophon Talker ✓）都必须显式给出这组开关 ⇒
+「忘了」从运行期的一条错误路径变成编译期的一条错误 ✓。
+
+**注意**：Sophon Talker 的包装器（`src/models/sophon_realtime/mod.rs`）是**提供**这些
+metadata 的一方（它按架构决定要不要回 `ENABLED` ✓），不是读的一方 ⇒ 它保持原样 ✓；
+Talker 那一侧从包装器解析 ✓（`talker.rs` ✓）。
+
+**测试**：`qwen3vl_switches_only_accept_the_boolean_true` —— 布尔 `true` 开 ✓；
+`Bool(false)` / `Uint32(1)` / `String("true")` / 缺键 全是关 ✓。
+
+**默认值判断**（`scripts/default_audit.py` 的 baseline ✓，`Qwen3VlSwitches` 记在
+那里 ✓）：零值 = 三个开关全关 ✓ —— 这正是「metadata 里没有这些键」时的含义 ✓
+⇒ 零值是**合法**的 ⇒ 派生的 `Default` 可以留 ✓（对比 `AukOptions` 那个
+`sway_sampling_coef` 派生成 `None` 而入口要 `Some(-1.0)` 的反例 ✓）。
+
+⇒ **教训**：**「什么算开」也是一份口径**，和「开关有哪些」一样。四处各写一遍
+`matches!(..., Some(Bool(true)))` 看着无害，等价于把规则抄了四遍 —— 与 §4.84
+（同一份名单抄三遍，三遍都不对）、§4.87（标量开关抄三份）是同一条规律：
+**N 份副本就是 N 个会漂的地方**。
+⇒ 差别只在于**漂了会不会被发现**：名单漂了会被对账门禁抓到 ✓，而「什么算开」漂了
+只会在某个模型上表现为「开关像是没生效」⇒ 这一类更要收到一处 ✓。
+
+**关联**：`src/models/qwen3/trunk/{config.rs,weights.rs,session.rs,tests.rs}`、
+`src/vulkan/qwen3.rs`、`src/models/sophon_realtime/talker.rs`、
+`docs/develop/TODO.md`（该条已结案并移出）。
+
+### 4.90 第二批 builder 接上共享的标量开关：名单从 17 降到 12
+
+§4.87 把「怎么编一个真的标量 oracle」收成一处（`tools/oracle/shared/scalar_oracle.sh`），
+并把五个自带 `RMI_ORACLE_SCALAR` 的脚本接了过去 ✓。这一批把**另外五个**也接上：
+`gemma4`（文本 + 音频两个脚本）、`mellum`、`qwen_drive`、`nemotron3_nano`。
+
+⇒ `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 名单从 17 条降到 **12** 条 ✓：
+`dory` / `ernie_image` / `holo4/27b` / `iq_types` / `lfm2moe` / `longcat` /
+`minicpm5_moe` / `minicpmv` / `ovisocr3` / `qwen3_tts` / `qwen_image_2_1` /
+`z_image`。
+
+**每个脚本的改法都一样**（这也是它值得写下来的原因 ✓）：
+
+```sh
+scalar_cflags=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "<checkout>" scalar)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" "<checkout>" default
+fi
+```
+
+⇒ **默认档不动**（那些记录是在 SSE2 oracle 上取的，换默认等于换掉基准 ✓），
+但默认档会把源码层的开关**还原** ⇒ 「先编标量、再编默认」的复跑不会悄悄换基准 ✓。
+
+**两个脚本各自有个坑**：
+
+- `nemotron3_nano` 的源码树是**解包出来的 tarball**（不是 git 检出 ✓）⇒ 开关打在
+  `$work_dir/source` 那棵树上 ✓；它的脚本注释本来就写着「x86 这个构建只是为了能跑
+  这次对照，不是为了逐位」✓ —— 现在它多了一个**真标量**的档 ✓。
+- `gemma4` 的脚本是**克隆**到临时目录再编 ✓ ⇒ 开关要打在克隆出来的那棵树上 ✓
+  （打在外面的检出上没用 ✓ —— 编的不是那棵树 ✓）。
+
+**顺带发现：`-U__SSE2__` 这个标志现在是纯粹的伤害 ✓。** 源码级开关出现之前，
+它多少能盖住几个 TU ✓；现在 ggml 那层由 `GGML_RMI_NO_SSE2` 管 ✓，而 llama.cpp
+**自己的代码里根本没有 `__SSE2__` 那一档** ✓（整棵树里用这个宏的只有 vendored
+的库 ✓）⇒ 这个标志对数值**没有任何影响** ✓ ⇒ 唯一的实际后果是 **vendored
+miniaudio 编不过** ✓（它按架构而不是按宏决定 MP3 的 SIMD 路径 ✓ ⇒ 自己的检查
+失败 ✓：`MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled` ✓）。
+⇒ 共享 helper 里的 `-U__SSE2__` 去掉了 ✓；**顺带**那五个脚本的标量模式现在
+**也能编 mtmd 工具** ✓（它们当初跳过去就是因为这个标志 ✓）⇒ 标量模式不只服务
+文本路径 ✓。
+
+⇒ **教训**：**一个曾经有用的标志，在它的问题被真正解决之后就成了纯负债** ✓ ——
+没人再去问「它现在还有用吗」✓，于是它继续挡着别人的编译 ✓。判据是**它的效果**，
+不是它的来历 ✓。
+
+**留在名单里的两类**（理由也写在 `EXCEPTIONS` 里 ✓）：
+
+- `ernie_image` / `z_image` / `qwen_image_2_1` 编的是 stable-diffusion.cpp 的
+  **ggml 子模块** ⇒ 源码级开关要打在子模块那棵树上 ✓ —— 不是照抄能解决的 ✓；
+- `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel ✓）⇒ 不改 ✓。
+
+⇒ **教训**：「接共享开关」这件事的成本不在改代码 ✓，而在**每个脚本的构建树
+在哪里** ✓ —— 同一个改法在五个脚本上要指向五个不同的路径 ✓（检出 ✓ / 克隆 ✓ /
+解包 ✓）⇒ 所以这一批的 diff 看着像复制粘贴 ✓，实际上每个脚本都先确认了
+「我要编的是哪棵树」✓ —— **开关打错树 = 什么都没发生，而且不报错** ✓。
+
+**关联**：`tools/oracle/{gemma4,mellum,qwen_drive,nemotron3_nano}/`、
+`scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
+`docs/develop/TODO.md`（名单由 17 改成 12 ✓）。
+
+### 4.91 第三批 builder 接上共享的标量开关：名单从 12 降到 6
+
+这一批接上六个：`dory` / `holo4/27b` / `minicpm5_moe` / `minicpmv` / `ovisocr3` /
+`qwen3_tts` ⇒ `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 名单从 12 条降到
+**6** 条 ⇒ **27 个 builder 里有 21 个在用同一份口径** ✓。
+
+**这批的 checkout 又是四种不同的形态**（§4.90 说过「要指向的那棵树」才是成本 ✓）：
+
+| 脚本 | 要编的是哪棵树 |
+| --- | --- |
+| `dory` | 解包/克隆出来的 `$work_dir/source` |
+| `holo4/27b` | `$work_dir/llama.cpp` |
+| `minicpm5_moe` / `minicpmv` | 解包出来的 tarball（`$src`） |
+| `ovisocr3` | 克隆出来的 `$clone_dir` |
+| `qwen3_tts` | 克隆出来的 `$build_dir` |
+
+⇒ 每个脚本都先确认了「我要编的是哪棵树」✓ —— **开关打错树 = 什么都没发生，
+而且不报错** ✓（§4.90 的教训在这一批又用上一次 ✓）。
+
+**剩下六个，各有各的理由**（都写在 `EXCEPTIONS` 里 ✓）：
+
+- `ernie_image` / `longcat` / `z_image` 编的是 stable-diffusion.cpp 的
+  **ggml 子模块** ⇒ 源码级开关要打在**子模块**那棵树上 ✓ —— 不是照抄能解决的 ✓；
+- `qwen_image_2_1` 编的也是 stable-diffusion.cpp 的 ggml（但不是子模块 ✓），
+  它那条记录声称「scalar bitwise parity」✓ ⇒ 在 x86 上**这个声称不成立** ✓
+  （SSE2 层还在 ✓）⇒ 已写进名单 ✓；
+- `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel ✓）⇒ 不改 ✓；
+- `lfm2moe` 的标志是 **MSVC 那一套**（`-DCMAKE_C_FLAGS_RELEASE="/fp:precise"` ✓）
+  ⇒ 共享 helper 的 **GCC 风格**标志（`-U__ARM_NEON` / `-fno-tree-vectorize` ✓）
+  套不上 ✓ ⇒ 要么给 helper 再加一套 MSVC 拼法 ✓，要么它单列 ✓ —— 现在单列 ✓。
+
+**这一批当场抓到自己的一个 bug ✓**：`printf '\n' "$scalar_flags"`（我写模板时少了个
+`%s` ✓）**打印的是字面的反斜杠 n** ✓ ⇒ 取出来的标志是**空的** ✓ ⇒ 标量构建照样编得出
+来 ✓ ⇒ **但 SSE2 层还在** ✓ ⇒ 一切照常，**没有任何报错** ✓。
+
+⇒ 是**量出来的**，不是看出来的 ✓：预处理后的 TU 里 `ggml_vec_cvar_f32` /
+`ggml_vec_soft_max_f32` 的 SIMD 调用数是 **13 / 12** ✓（标量应当是 0 / 0 ✓）⇒
+一查 `CMakeCache.txt`：`CMAKE_C_FLAGS:STRING=' '` ✓ ⇒ 一个空格 ✓ ⇒ 标志没进去 ✓。
+
+⇒ 同一个错在**十个脚本**里 ✓（第二批 + 第三批各五个 ✓ —— 手写的那几个是对的 ✓，
+模板生成的才有这个错 ✓）⇒ 全改了 ✓。
+
+⇒ **教训**：
+1. **「静默地什么都没发生」是这类工具最危险的失败模式** ✓ —— 开关打错树、
+   标志取空、模式没进 ⇒ 三个都能编出一个**看起来正常**的二进制 ✓ ⇒ 只有**量**
+   才能发现 ✓ ⇒ 所以「预处理后的 TU 里还有没有那些 intrinsics」这条判据
+   （§4.85 起就在用 ✓）不是多此一举 ✓，它是**唯一**能发现这类错的手段 ✓；
+2. **模板也会复制错误** ✓ —— 「抄一份会漂」不只发生在人抄的代码上 ✓，
+   发生在**我写的模板**里也一样 ✓ ⇒ 所以模板产出的东西**也要量** ✓。
+
+⇒ 于是审计脚本多了一条规则 ✓：**用了共享开关的 builder 不许用 `printf '\n'` 取
+标志** ✓（要用 `printf '%s\n'` ✓）—— 这正是那条「用 helper 却仍然编出 SSE2
+oracle」的路 ✓ ⇒ 机器挡住 ✓。
+
+⇒ **教训**：**「接共享开关」这件事的清单是可以机器算出来的 ✓**（审计脚本 ✓），
+但**接上去的难度取决于每个脚本的构建树形态 ✓** —— 五个脚本就有五种形态 ✓，
+而每一种都要人看一眼「我指的是哪棵树」✓ ⇒ 这部分**没法自动化** ✓ ⇒ 只能靠
+审计脚本把名单**显式化** ✓，让「还剩谁没接」随时可查 ✓。
+
+**关联**：`tools/oracle/{dory,holo4/27b,minicpm5_moe,minicpmv,ovisocr3,qwen3_tts}/`、
+`scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
+`docs/develop/TODO.md`（名单由 12 改成 6 ✓）。
+
+### 4.92 「接上共享开关」不等于「接上共享口径」：helper 有三行标志，接了的人只取了两行
+
+§4.91 把六个 builder 接上共享开关之后，**量**了一下 qwen3_tts 的标量构建 ⇒
+预处理后的 TU 里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 的 SIMD 调用数是
+**13 / 12** ✓（标量应当是 0 / 0 ✓）⇒ 而源码层的开关**确实打上了**
+（`ggml/src/ggml-cpu/vec.h` 里有 `GGML_RMI_NO_SSE2` ✓）⇒ 那 SIMD 是**哪来的**？
+
+⇒ 查 `CMakeCache.txt` ⇒ `CMAKE_C_FLAGS:STRING=' '` ✓ ⇒ 一个空格 ✓ ⇒ 标志没进去 ✓
+⇒ 顺着查下去，发现**两个**问题 ✓：
+
+**一、`printf '\n'`（少个 `%s`）⇒ 取出来的标志是空的 ✓。**
+`scalar_flags=$(...)` 的内容对，但 `printf '\n' "$scalar_flags"` 打印的是**字面的
+反斜杠 n** ✓ ⇒ 管道里没有内容 ⇒ `sed` 取不到东西 ⇒ `scalar_cflags` 是**空串** ✓。
+⇒ 于是**一个空格**进了 `CMAKE_C_FLAGS` ✓ ⇒ 编译**照常成功** ✓ ⇒ 二进制**照常产出**
+✓ ⇒ **SSE2 层还在** ✓ ⇒ **没有任何报错** ✓。
+
+⇒ 同一个错在**十个脚本**里 ✓（第二批 + 第三批各五个 ✓ —— 手写的那几个是对的 ✓，
+**我写的模板**才有这个错 ✓）⇒ 全改了 ✓。
+
+**二、更要命的：helper 的标志有**三行**，而这十个脚本只取了两行 ✓。**
+
+| 行 | 内容 | 少了会怎样 |
+| --- | --- | --- |
+| 1 | `-DGGML_RMI_NO_SSE2 -ffp-contract=off` 等 | 源码层开关不生效 |
+| 2 | `-fno-tree-vectorize` | 编译器自动向量化 |
+| **3** | **`-DGGML_NATIVE=OFF -DGGML_AVX2=OFF …`（ggml 的 ISA 开关）** | **AVX2 层还在 ⇒ 不是标量 oracle** |
+
+⇒ 第 3 行才是**关掉 ggml 自己的向量后端**的那一行 ✓ —— `GGML_NATIVE=OFF` 少了它，
+cmake 照样传 `-march=native` ⇒ **基准 TU 里的 `#if defined(__AVX2__)` 分支照编** ✓
+⇒ 那 13 / 12 个 SIMD 调用就是这么来的 ✓。
+
+⇒ 而 helper **从来没说过要取第 3 行** ✓ —— 它的注释只写了「line 1 / line 2 /
+line 3」✓，**没说 caller 必须取** ✓ ⇒ 抄的人自然只抄了「标志」那两行 ✓
+⇒ **这就是 §4.87 的老问题又长了一只手**：不是「抄了一份口径」，是「**抄了口径的一半**」✓。
+
+⇒ ⇒ **全仓库 21 个用 helper 的脚本，只有一个（`shared/build_llama_oracle.sh`）
+真的取了第 3 行** ✓ —— 其余 20 个分成两类 ✓：
+
+- **13 个自己抄了一份 ISA 列表**（`dory` / `gemma4`×2 / `mellum` / `nemotron3_nano` /
+  `ovisocr3` / `qwen35` / `qwen_drive` / `holo4/27b` / `minicpm5_moe` /
+  `minicpmv` / `qwen3_tts` / `sage_a15`）⇒ 抄的那份**还各不相同**
+  （`nemotron3_nano` 的少了 `AMX` / `AVX512_VBMI` / `AVX512_VNNI` / `AVX_VNNI`
+  / `CPU_ALL_VARIANTS` ✓ —— 也就是说**它的标量构建其实一直不是标量的** ✓）；
+- **8 个（`holo4` / `intern_decision` / `jina_bert_v2` / `nanbeige` / `physbrain` /
+  `pr169` / `sage_a15` / `zdt`）取了第 3 行** ✓ —— 这才是对的写法 ✓。
+
+⇒ **修法**：helper 的第 3 行是**基线** ✓，各 builder 自己那份**留着** ✓ ——
+因为它们那份全是 `=OFF` ✓ ⇒ 两份取**并集** ⇒ **只可能更严，不可能更松** ✓
+⇒ 一个 builder 少抄一个开关，**不会**让它的标量构建比别人的松 ✓ ⇒ 这才是
+「一份口径」该有的形状 ✓（不是「不许有第二份」，是「**第二份只能更严**」✓）。
+
+⇒ 同时给 helper 的第 3 行**补上 `-DGGML_NATIVE=OFF`** ✓ —— 之前它不在里面，
+是因为 8 个用对的 builder **自己**都写了这一行 ✓ ⇒ 现在 helper **自足** ✓
+（新接的 builder 不用再自己知道这件事 ✓ ⇒ §4.91 那张表里「五种树形态」的
+成本**又降了一点** ✓）。
+
+⇒ **审计脚本因此多两条规则** ✓（都在 `scripts/oracle_scalar_audit.py` ✓）：
+1. **不许用 `printf '\n'` 取标志** ✓ —— 那条「用了 helper 却仍然编出 SSE2 oracle」
+   的路 ✓；
+2. **用了 helper 就必须取第 3 行** ✓ —— 那条「用了 helper 却仍然编出 AVX2 oracle」
+   的路 ✓。
+
+⇒ ⇒ **教训**：**「开关打上了」不等于「开关生效了」✓** —— 源码层改了、命令行的
+标志没进去、ISA 的开关没取 ⇒ 三个都能编出一个**看起来正常**的二进制 ✓。
+⇒ 唯一的判据是**量**：预处理后的 TU 里**还有没有那些 intrinsics** ✓。
+⇒ 而**判据要能自动化** ⇒ 所以那两条规则才写进审计脚本 ✓ —— 不然下一批
+「照着模板抄一遍」的时候，又会抄漏一行 ✓。
+
+**关联**：`tools/oracle/shared/scalar_oracle.sh`、`scripts/oracle_scalar_audit.py`、
+`tools/oracle/{dory,gemma4,mellum,nemotron3_nano,ovisocr3,qwen35,qwen_drive}/`、
+`tools/oracle/{holo4/27b,minicpm5_moe,minicpmv,qwen3_tts,sage_a15}/`、
+`docs/develop/REFERENCE_IMPLEMENTATIONS.md`。
+
+### 4.93 「ggml 是子模块」这个障碍，是一句**没有验证过的话**——查一下，路径根本不变
+
+`EXCEPTIONS` 里那三条理由一直这么写着：**「编的是 stable-diffusion.cpp 的 ggml
+*子模块* ⇒ 源码级开关要打在子模块那棵树上，尚未接线」** ⇒ 读起来像是个**结构性的
+困难** ⇒ 于是谁也没去接 ⇒ 它在名单上待了三个批次。
+
+⇒ **查一下，五分钟**：
+
+- 开关脚本找的是 `<root>/ggml/src/ggml-cpu/vec.h` ⇒（`scalar_sse2.py` 的 `GUARDS`）；
+- stable-diffusion.cpp 的 ggml 子模块**正好在** `<sd.cpp>/ggml` ⇒ ⇒
+  **同一个相对路径** ⇒ ⇒ ⇒ **helper 一行都不用改** ✓；
+- 守卫的形状也一样 ⇒：`git ls-tree <sd.cpp pin> ggml` 拿到子模块的 commit ⇒
+  `git show <commit>:src/ggml-cpu/vec.h | grep -c 'defined(__SSE2__)'`
+  ⇒ 三个 pin（`89c4413f` / `8e800cef` / `4bf5f600`）**全是 vec.h 里 1 处、
+  vec.cpp 里 4 处** ⇒ ⇒ ⇒ 补丁脚本那句 `replace("defined(__SSE2__)", MARKED)`
+  直接适用 ✓。
+
+⇒ ⇒ **`ernie_image` / `longcat` / `qwen_image_2_1` / `z_image` 四个都接上了** ✓
+⇒ `EXCEPTIONS` 从 6 条降到 **2** 条 ⇒ **27 个 builder 里 25 个在用同一份口径** ✓
+（只剩 `iq_types` —— **故意**按主机 ISA 构建 —— 和 `lfm2moe` —— 标志是 MSVC 那一套）。
+
+⇒ **这四个里 `z_image` 最糟** ⇒ 它的 cmake 里**一份 ISA 列表都没有** ⇒ ⇒
+它的「标量构建」**带着 AVX2** ⇒ ⇒ ⇒ 它那条记录里的位级结论**只对 aarch64 那次
+取数成立** ✓（这一条原来写对了，但理由写错了 ⇒ 真正的理由是「它连 ISA 都没关」，
+不是「子模块没法接」✓ ⇒ 理由写错 ⇒ 修法也会错 ⇒ ⇒ ⇒ **理由得是查过的**）。
+
+⇒ **实测**（2026-12-30，x86-64 / gcc，sd.cpp `97d29908` + ggml `8e800cef`）：
+`z_image` 的标量构建 ⇒ 缓存里 `CMAKE_C_FLAGS` 有 `-DGGML_RMI_NO_SSE2` ✓、
+`GGML_NATIVE` / `GGML_AVX2` / `GGML_FMA` / `GGML_AMX` / `GGML_SSE42` /
+`GGML_CPU_ALL_VARIANTS` 全是 `OFF` ✓ ⇒ 预处理后的 TU 里
+`ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 的 SIMD 调用数 **0 / 0** ✓
+⇒ **真的是标量** ✓。默认档（记录取数用的那一档）一个字节没动 ✓。
+
+⇒ ⇒ **教训**：**「尚未接线」这种话，如果不标成「待验证的假设」，它就会变成
+「谁都不用去看」的理由** ✓ —— §4.87 说的是「N 份副本就是 N 个会漂的地方」✓，
+这里得补一句：**「N 个说不清的地方，就是 N 个没人去的地方」** ✓ ⇒ ⇒ ⇒
+所以 `EXCEPTIONS` 里的每一条理由都该是**查过之后**写下来的 ✓，
+而不是「大概是这么回事」✓ —— 否则它会挡住真正该做的事 ✓。
+
+**关联**：`tools/oracle/{ernie_image,longcat,qwen_image_2_1,z_image}/`、
+`scripts/oracle_scalar_audit.py`、`docs/develop/REFERENCE_IMPLEMENTATIONS.md`、
+`docs/develop/TODO.md`（名单由 6 改成 2 ✓）。
+### 4.94 Wan2.1 默认档又排除了三条路：注意力的共享内存、投影的提交、CFG 的批处理
 
 这一轮先在新 main 上把默认档（832×480 / 81 帧 / 1 步）重新量了一遍
 （`RMI_WAN_STEP_TIME=1`）：去噪一步 **157.67 s**（自注意力 **96.41 s**、投影 **53.62 s**、
@@ -5777,9 +6807,9 @@ batch 维（`z` 维 = heads × batch，push constant 加 4 个 batch 步长，ba
 算术，不能动调度。要放开逐位契约的话，TODO-152（F32 投影的批次 ⇒ 23%）与注意力的分块
 （flash 式，GROUP 可放大）才是大头的入口。数字都记在 TODO-151 里。
 
-### 4.83 注意力的 query 暂存成 F16：分组从 48 个到 80 个，自注意力快了 21%
+### 4.95 注意力的 query 暂存成 F16：分组从 48 个到 80 个，自注意力快了 21%
 
-§4.82 那三条路都是负的，第四条不是：**注意力的 query 不必以 F32 住在共享内存里**。
+§4.94 那三条路都是负的，第四条不是：**注意力的 query 不必以 F32 住在共享内存里**。
 
 **问题**：multi 变体（6 warp × 8 query，GROUP=48）的共享内存是 48 000 B，设备上限
 49 152 B ⇒ **每个 SM 只放得下 1 个 workgroup**。`query_stage`（GROUP × 512 B =
@@ -5827,16 +6857,16 @@ batch 维（`z` 维 = heads × batch，push constant 加 4 个 batch 步长，ba
 - 严格 Vulkan 档（96×64 / 9 帧 / 4 步）**跑通了**（守卫过）。
 - 全量单测：**2806 过 / 6 失败** ⇒ 失败集合与改动前**逐项一致** ⇒ 别的模型没被牵连。
 
-### 4.84 投影的 tile 从 16 个 token 加到 32 个，检查走线程池
+### 4.96 投影的 tile 从 16 个 token 加到 32 个，检查走线程池
 
-这一轮接着 §4.83 的注意力，再拿两处。
+这一轮接着 §4.95 的注意力，再拿两处。
 
 **① 投影的 tile 从 16 个 token 加到 32 个**（`shaders/glsl/q4_k_weight_only_tiled.comp`）：
 每个 workgroup 处理 16 个 token 与 64 列 ⇒ 每个 workgroup 要把整列的权重读一遍
 （`n_in` 个权重）⇒ **token 越多，这份读取被摊薄得越薄** ⇒ 32 个 token 时每个权重服务
 32 行而不是 16 行 ⇒ 投影 **52.75 s → 44.08 s（-16.5%）**（默认档 81 帧 / 1 步）。
 共享内存从 10 240 B 涨到 12 288 B（激活那一半翻倍），仍在设备的余量里。
-⚠️ **数字不变**：每行的归约顺序没动（k 的顺序），成片的三个 SHA-256 与 §4.83 之后的
+⚠️ **数字不变**：每行的归约顺序没动（k 的顺序），成片的三个 SHA-256 与 §4.95 之后的
 那三个一样 ⇒ 别模型的对拍测试也一个没多失败。
 
 **② 投影的「值是不是有限」检查走线程池**（`src/ops/float.rs` 的
@@ -5850,21 +6880,21 @@ batch 维（`z` 维 = heads × batch，push constant 加 4 个 batch 步长，ba
 
 | 段 | 起点 | 现在 |
 | --- | ---: | ---: |
-| 自注意力 | 96.02 s | **76.21 s**（§4.83 的 F16 query） |
+| 自注意力 | 96.02 s | **76.21 s**（§4.95 的 F16 query） |
 | 投影 | 52.38 s | **44.08 s** |
 | 交叉注意力 | 5.48 s | 5.68 s |
 | 主机侧 | 2.10 s | 2.13 s |
 | VAE 解码 | 117.87 s | 118.04 s |
 | **墙钟** | **290.06 s** | **265.41 s（-8.5%）** |
 
-50 步端到端外推：**2.17 h → 1.82 h**。三个成片的 SHA-256 是 §4.83 之后的那三个
+50 步端到端外推：**2.17 h → 1.82 h**。三个成片的 SHA-256 是 §4.95 之后的那三个
 （默认档 `017e9f1f8f31616f`、21 帧 `e2162cc621b1005d`、严格 Vulkan 档
 `2a7a93ee7e6feaf2`）⇒ 这一轮的两个改动**一个数都没动**。
 全量单测：**2806 过 / 6 失败**，失败集合与改动前逐项一致。
 
-### 4.85 主机侧的工作全部走线程池：默认档一步省下 25.7 s
+### 4.97 主机侧的工作全部走线程池：默认档一步省下 25.7 s
 
-§4.83 / §4.84 拿的是设备侧的两个大头。这一轮先把**主机侧**的账量出来：默认档（832×480 /
+§4.95 / §4.96 拿的是设备侧的两个大头。这一轮先把**主机侧**的账量出来：默认档（832×480 /
 81 帧 / 1 步）的一步里，设备算完之后**主机还要做的事**有这些（`RMI_WAN_STEP_TIME=1` 的
 `[HOST-PROFILE]`，同一台机器、同一份权重）：
 
@@ -5898,7 +6928,7 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
 
 **合起来的数字**（默认档 832×480 / 81 帧 / 1 步）：
 
-| 段 | §4.84 之后 | 现在 |
+| 段 | §4.96 之后 | 现在 |
 | --- | ---: | ---: |
 | 自注意力 | 76.21 s | **70.31 s** |
 | 交叉注意力 | 5.68 s | 4.86 s |
@@ -5912,26 +6942,26 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
 按墙钟算（把逐元素的主机工作也算进去）是 **1.73 h**。
 
 ⚠️ **数字一个都没变**：并行的是**同一批行**（行内的顺序没动）⇒ 三个成片的 SHA-256 与
-§4.83 之后的那三个一样（默认档 `017e9f1f8f31616f`、21 帧 `e2162cc621b1005d`、严格 Vulkan 档
+§4.95 之后的那三个一样（默认档 `017e9f1f8f31616f`、21 帧 `e2162cc621b1005d`、严格 Vulkan 档
 `2a7a93ee7e6feaf2`）⇒ 严格 Vulkan 档（96×64 / 9 帧 / 4 步）**跑通了** ⇒ 全量单测
 **2809 过 / 6 失败**，失败集合与改动前**逐项一致**（多了三个新单测：并行的两个 norm 与并行
 的注意力参考都要与单线程那次**逐位相同**）。
 
-### 4.86 投影的 tile 从 32 个 token 加到 64 个
+### 4.98 投影的 tile 从 32 个 token 加到 64 个
 
-§4.84 把投影的 tile 从 16 个 token 加到 32 个，这一轮再加到 64 个
+§4.96 把投影的 tile 从 16 个 token 加到 32 个，这一轮再加到 64 个
 （`shaders/glsl/q4_k_weight_only_tiled.comp` 与 `Q4_K_TILE_TOKENS`）：每个 workgroup 处理
 64 个 token 与 64 列 ⇒ 每个权重服务的行数从 32 加到 64 ⇒ 每列权重的读取次数减半 ⇒
 **投影 37.57 s → 35.07 s（-6.7%）**（21 帧口径：11.13 s → 10.47 s）。共享内存从
 12 288 B 涨到 16 384 B（激活那一半翻倍），仍在设备的余量里。
 
 ⚠️ **数字不变**：每个输出元素的归约顺序（输入维度的顺序）没动 ⇒ 三个成片的 SHA-256 与
-§4.85 之后的那三个一样 ⇒ 严格 Vulkan 档跑通（哈希不变）⇒ 全量单测 **2809 过 / 6 失败**，
+§4.97 之后的那三个一样 ⇒ 严格 Vulkan 档跑通（哈希不变）⇒ 全量单测 **2809 过 / 6 失败**，
 失败集合与改动前逐项一致（一个登记共享内存大小的断言跟着改了）。
 
 **默认档（832×480 / 81 帧 / 1 步）的累计**：
 
-| 段 | 本轮开始（§4.83 之前） | 现在 |
+| 段 | 本轮开始（§4.95 之前） | 现在 |
 | --- | ---: | ---: |
 | 自注意力 | 96.02 s | **70.52 s** |
 | 交叉注意力 | 5.48 s | 4.80 s |
@@ -5942,9 +6972,9 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
 
 50 步端到端外推（口径与前几轮一样：50 × 各段之和 + VAE）：**2.17 h → 1.58 h**。
 
-### 4.87 投影的 tile 加宽到 128 列：激活的读取次数减半
+### 4.99 投影的 tile 加宽到 128 列：激活的读取次数减半
 
-§4.86 把 tile 的行加到 64 个，这一轮把**列**加到 128 个
+§4.98 把 tile 的行加到 64 个，这一轮把**列**加到 128 个
 （`shaders/glsl/q4_k_weight_only_tiled.comp` 与 `Q4_K_TILE_COLS`）：workgroup 从 64 个线程
 变成 128 个 ⇒ 每个 workgroup 处理 64 个 token 与 **128 列** ⇒ **激活的读取次数减半**
 （激活是每个列块都要读一遍的那一份 ⇒ 列块少一半 ⇒ 读少一半）⇒ **投影
@@ -5958,12 +6988,12 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
 ⚠️ **列加到 256 反而更慢**（投影 9.56 s → 10.12 s，+5.9%）：共享内存到 40 960 B 之后每个
 多处理器只放得下两个 workgroup ⇒ 占用率掉下来的损失大于省下的读取 ⇒ **128 列是甜点**。
 
-⚠️ **数字不变**：每个输出元素的归约顺序没动 ⇒ 三个成片的 SHA-256 与 §4.86 之后的那三个一样
+⚠️ **数字不变**：每个输出元素的归约顺序没动 ⇒ 三个成片的 SHA-256 与 §4.98 之后的那三个一样
 ⇒ 严格 Vulkan 档跑通（哈希不变）⇒ 全量单测 **2809 过 / 6 失败**，失败集合逐项一致。
 
 **默认档（832×480 / 81 帧 / 1 步）的累计**：
 
-| 段 | 本轮开始（§4.83 之前） | 现在 |
+| 段 | 本轮开始（§4.95 之前） | 现在 |
 | --- | ---: | ---: |
 | 自注意力 | 96.02 s | **70.79 s** |
 | 交叉注意力 | 5.48 s | 5.08 s |

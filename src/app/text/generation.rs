@@ -370,6 +370,7 @@ pub fn run_cli_inference(
             bench,
             profile,
             kv_format,
+            repetition_penalty,
             jinja,
         )
     } else if arch == "nemotron_h" || arch == "nemotron_h_moe" {
@@ -805,6 +806,7 @@ pub fn run_shared_inference(
     n_threads_arg: usize,
     thinking: bool,
     prefill_batch_size: usize,
+    repetition_penalty: f32,
 ) -> Result<(), String> {
     crate::models::qwen3::run_shared_inference(
         source,
@@ -814,6 +816,7 @@ pub fn run_shared_inference(
         n_threads_arg,
         thinking,
         prefill_batch_size,
+        repetition_penalty,
     )
 }
 

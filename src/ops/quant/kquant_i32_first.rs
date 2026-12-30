@@ -66,7 +66,8 @@ use crate::ops::quant::{BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE
 ///
 /// Both formats pack them the same way: six bits per value, eight scales
 /// then eight minimums, in twelve bytes.
-fn unpack_scales_mins(packed: &[u8]) -> ([u8; 8], [u8; 8]) {
+#[inline(always)]
+pub(crate) fn unpack_scales_mins(packed: &[u8]) -> ([u8; 8], [u8; 8]) {
     let mut utmp = [0u32; 4];
     for (index, chunk) in utmp.iter_mut().take(3).enumerate() {
         *chunk = u32::from_le_bytes([

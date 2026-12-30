@@ -1,6 +1,6 @@
 # Fun-ASR-MLT-Nano-2512 validation
 
-2026-12-25, Intel Xeon Silver 4410Y, x86_64 Linux 6.14, NVIDIA L20
+2026-12-25, x86_64 AVX-512 host, Linux 6.14, NVIDIA L20
 (driver 575.64.03, NVIDIA Vulkan ICD), the same six bundled GGUF files,
 the official upstream FunASR as the reference, CLI and HTTP, with CPU,
 Auto and strict Vulkan compute. 72/72 passed; see
@@ -26,7 +26,7 @@ and strict Vulkan compute.
 
 ## Official upstream reference on Linux and NVIDIA
 
-2026-12-25, Intel Xeon Silver 4410Y, x86_64 Linux 6.14, NVIDIA L20
+2026-12-25, x86_64 AVX-512 host, Linux 6.14, NVIDIA L20
 (driver 575.64.03, `libGLX_nvidia.so.0` ICD). The reference is the
 **official upstream FunASR** (`QwenAudio/Fun-ASR` `model.py` with
 `funasr` 1.4.30 and the `FunAudioLLM/Fun-ASR-MLT-Nano-2512` checkpoint

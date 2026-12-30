@@ -18,9 +18,11 @@ priority checklist; the bottom carries the detailed investigation notes
 > 的小节标题常常就写着那个编号，例如「TODO-004 结案」）。
 
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
-at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
-NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
-接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录).
+at the bottom of this file (current x86-64 host: AVX-512 with
+AVX2 + FMA + F16C + AVX-VNNI + AVX-512F/BW/VNNI; Core Ultra 5 125H / Meteor Lake has
+AVX2 + FMA + F16C + AVX-VNNI without AVX-512; NEON on aarch64). F32/BF16/F16 zmm matmul
+and the Q8_0 zmm VNNI kernel are runtime-gated and measured on the AVX-512 host — see
+COMPLETED_NOTES §4.41 and §4.82.
 
 ---
 
@@ -527,14 +529,17 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       把每层的多个投影合成一次提交（共享 linear executor 已有 `run_group`），以及把
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
-- [ ] **AVX-VNNI int8 dot 加速**（前提已修正：真正的目标是 **AVX-VNNI-INT8 的
-      `_mm256_dpbssd_epi32`**，待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
+- [ ] **AVX-VNNI-INT8 int8 dot 加速**（范围已缩小：AVX-512 VNNI zmm `vpdpbusd` 已在
+      x86-64 AVX-512 主机上实现、逐位对拍并接入 dispatch，见 COMPLETED_NOTES §4.82；
+      剩下真正的目标是 **AVX-VNNI-INT8 的 `_mm256_dpbssd_epi32` / `_mm512_dpbssd_epi32`**，
+      待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
       ① `_mm256_dpbssd_epi32` 不是 AVX-VNNI，是 **AVX-VNNI-INT8**（CPUID `avxvnniint8`），
       本机只有 plain AVX-VNNI，按原计划实现直接 SIGILL（gdb 定位到 `vpdpbssd`）；
-      ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，实测比
-      AVX2 kernel 慢 2.2-2.4× → **`vpdpbusd` 这一层不做**（参考实现保留在
-      `src/ops/kernel/q8_0/avxvnni.rs` 作测量记录 + bit-exact 测试基线，dispatch 未接线）。
+      ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，在
+      Meteor Lake 上实测比 AVX2 kernel 慢 2.2-2.4×（参考实现保留在
+      `src/ops/kernel/q8_0/avxvnni.rs`，dispatch 未接线；2026-12-29 在 x86-64 AVX-512 主机上
+      复测则比 AVX2 快 1.1-1.24×，两代机器结论相反，不据此全局接线）。
       **待做**：`avxvnniint8` 路径（`vpdpbssd`，signed×signed 直接点积，去 2 条 sign fixup、
       horizontal add 缩 1 条、无 -128 边角）。目标机型：Arrow Lake / Lunar Lake（消费端、
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
@@ -544,67 +549,25 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       偏差是块量化台阶的固有放大（一次块 QDQ 把 1e-07 的实现噪声变成 1e-04，visit 55 达
       1e-01 量级），因此 Q8_0 / Q4_0 这类档位对「官方 F32 前向 + 独立反量化 + 激活 QDQ」参考
       的逐 visit 门禁**不可达**：现在只能把这些数字当记录（lossy 127/570 与 142/570）。
-      **未覆盖**：① 设备路径的「CPU 与设备逐位一致」目前只是人工复跑（本机 56/56），
-      没有 CI 门禁（CI 没有 SenseNova 9B 的权重，也没有真实 GPU）；② top-k 判据的 k 值、
+      **未覆盖**：① 「设备路径的 CPU 与设备逐位一致」**不是一条可达的 CI 判据**。
+      原话里的「本机 56/56」指的是**设备 trace 与它自己的参考**逐 visit 对上
+      （见 COMPLETED_NOTES 3.9），不是两个后端互相逐位一致。逐位只在**块量化档 +
+      x86_64 的物理设备**上成立（Q8_0 投影是**整数点积**，与归约顺序无关；F32 的
+      attention 在 x86 上也按 host 的 8-lane 树归约），而 CI 的 **Lavapipe 是软件 ICD**
+      （超越函数与 host 差 1 ulp）、浮点档则是**设备跑 Fast 档**（F32 64-lane 树）vs
+      host 的 SIMD 树（差 1–2 ULP）⇒ **CI 上逐位不可达**。已改成可达的判据并**进了
+      CI**：合成夹具 `the_device_path_agrees_with_the_cpu_on_every_loop_visit`
+      （`src/models/sensenova_loop/tests.rs`）—— 同一夹具下两个后端**选同一个 token**，
+      胜出间距要大于后端差值十倍且大于 1e-3（⇒ 不是近似平局蒙混过关），数值在模型
+      合同的容差内，**位级差异记录**（本机实测 max logit 差 8.94e-08、max 状态差
+      3.58e-07、1824 个值里 25 个位不同、四步贪心 token 全同）；CI 的 Vulkan 作业在
+      Lavapipe 上跑它（`.github/workflows/ci.yml`）；② top-k 判据的 k 值、
       容差与「最小 logit 间距」的阈值都还没写进 CI；③ 换格式或换量化实现后要重新评估
       「可达/不可达」的结论。
-      选项：① 把 CPU↔设备的逐位一致性做成一个可在 CI 跑的夹具（缩小模型或合成权重）；
+      选项：① ~~把 CPU↔设备的逐位一致性做成一个可在 CI 跑的夹具~~ **已做，但判据是
+      「同一个 token + 容差 + 位级差异记录」而不是逐位**（逐位在 CI 上不可达，理由
+      如上；逐位的那一条仍由块量化档在 x86_64 物理设备上人工复跑）；
       ② 把 top-k 的 k 值与间距阈值写进门禁配置；③ 每次动量化路径后重跑一遍并更新记录。
-- [ ] **`_ggml` 后缀函数的收口** — 仓库原则是「实现并采用 `dot_f32` 这样的函数，
-      尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
-      结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
-      `_ggml` 函数，需要逐条评估能否迁回默认入口。
-      **清单已补齐**（2026-12-08 与代码逐个对账，2026-12-11 复核数字）：生产代码里有
-      **55 个** `_ggml` 函数、分布在 18 个文件，而
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)
-      的表此前只登记了 10 个 ⇒ 漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**
-      量化器（CPU + 设备各一份）、falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的
-      linear 等；表已补全并附了对账命令（口径：排除 `#[cfg(test)]` 块与
-      `tests.rs` / `matmul_tests.rs` / `*_tests.rs`）。
-      **描述要更正**：这批函数**大部分是生产路径**（视觉塔、DiT、gemma4 trunk、
-      falcon_h1、hy_simulmt 都在调），不是「历次对拍留下的临时副本」⇒ 按
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 表格的「收口方向」列分三类：
-      ① **生产依赖**（保留，理由已在表里）；② **nemotron 专属**（ops 层的
-      `silu_ggml` / `softmax_ggml_inplace` / `forward_prepared_ggml` /
-      `kernel/f32/ggml.rs` 一组）—— nemotron 验证完毕后可评估迁回默认入口；
-      ③ **两份实现**—— 这才是真正的去重对象：**Q8_K 激活量化器那一份已收敛**
-      （2026-12-08，两条入口共用 `quantize_q8_k_block_signed`）；**剩下 falcon_h1 的本地
-      副本 vs ops/ 层**（语义不同，合并前要先确认 falcon 的 Mamba-2 语义要求）。
-      **注意**：`q5_0::neon` / `q5_1::neon` 的 NEON kernel **不是**对齐副本，而是
-      这两个格式在 aarch64 上的唯一生产实现（被重写成 ggml 结构），所以其他模型也在用；
-      收口前必须确认其他模型的既有 oracle 是否仍成立。
-- [~] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口；具体 kernel 的定位是诊断项，按需再做）** —
-      测量：15 个稠密 LFM2 GGUF，Rust 不设 `RMI_SCALAR`（走 AVX2）vs 标量 oracle，**12/15 greedy 一致**；
-      `RMI_SCALAR=1` 下是 **15/15**。失配三个的 top-2 间距为 **6.6e-3 ~ 9.6e-3 相对**（比 f32 epsilon 高三四个量级），
-      属真实算术差异而非近平局；其中 `LFM2.5-2.6B-Q4_K_M` **第 0 个生成 token 就分歧**。
-      **入口已确认**：逐层 trace 显示 `LFM2.5-2.6B-Q4_K_M` step 0 下，`RMI_SCALAR=1` 时
-      **396 个 checkpoint 全部零失配**，AVX2 时第一个失配就是 `conv_in_proj`（layer 0，Q4_K × Q8_K 矩阵乘，
-      max|delta| 2.5e-07），之后沿层级放大。`attn_norm` 仍然匹配，说明 RMS norm 未受影响。
-      **性质**：2.5e-07 是求和顺序不同的 ULP 级差异，不是算法不同。
-      **注意**：仓库自带的 `ops::quant::avx2_parity` 单元测试（q4k/q6k AVX2 vs scalar）**全部通过**，
-      但那些只用合成的小 block，覆盖不了真实多行 / 真实权重的累加顺序。
-      **未办**：尚未定位到具体 kernel。下一步是用真实 GGUF 权重构一个
-      针对 `conv_in_proj` 矩阵乘的 scalar/AVX2 对照测试（而不是合成 block），该测试应能直接拍住求和顺序。
-      **按判据这不是验收的缺口**：[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 写得很清楚 ——
-      逐位对拍的价值在**诊断**（定位第一个分叉点），验收看的是**行为是否合理**。AVX2 这条的行为级验收
-      已经成立：12/15 greedy 一致，失配的三处 top-2 间距 6.6e-3 ~ 9.6e-3（不是近平局的随机翻），
-      两种输出都合理（`"2"` vs `"2."`），差的只是性能取舍 ⇒ **「定位到具体 kernel」降级为诊断项**：
-      将来真出现需要定位的分歧时再做，不作为未完成项挂着。
-      **机制已看懂，但未定位到具体 kernel**：`vec_dot_q4k_q8k_avx2` 每个 block 用
-      `_mm256_fmadd_ps(vd, sumi, acc)` 累加（**FMA，单次舍入**），最后走 `hsum_ps` 树形归约；
-      标量路径是逐 block `sumf += d * sumi`（**两次舍入**）。两者算的是同一个和，
-      但添加顺序不同 —— 与 2.5e-07 的偏差尺度一致。
-      **这是性能与精度的取舍，不是 bug**：`LFM2.5-2.6B-Q4_K_M` 同一 prompt 下
-      AVX2 输出 `"2"`（25.1 t/s）、scalar 输出 `"2."`（2.0 t/s）——两者都合理，
-      但**AVX2 快 12.5 倍**。要让 AVX2 与标量 oracle 逐位一致，就要拉掉 FMA 和树形归约，
-      代价是吞吐掉一个数量级。**不建议改**；应该把「逐位对齐」明确限定在
-      `RMI_SCALAR=1`，并在文档里写清“默认 AVX2 路径不在逐位契约内”。
-      **文档部分已完成**（2026-12-08 核对）：[REFERENCE_IMPLEMENTATIONS.md](REFERENCE_IMPLEMENTATIONS.md)
-      的「仓库侧必须带 `RMI_SCALAR=1`」与「AVX2 的 FMA 单次舍入与标量的两次舍入之差属于
-      「性能与精度的取舍」，不在逐位契约内」两句已经把这件事写清 ✓。
-      **影响范围**：当前所有逐位结论都只在标量下成立。真实用户在有 AVX2 的机器上跑的是
-      这条路径，**与 oracle 存在 ULP 级差异**，并会在近平局处翻转为 token 级分歧。
-
 ### MiniCPM5-15B-A2.5B 常驻 Vulkan 解码
 
 2026-12-15 在 Apple M4、MoltenVK 1.4.2、官方 Q4_K_M、F16 KV 上跟踪了 93 个解码步。
@@ -762,11 +725,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       变（M4 与 x86-64 的翻转点不同），重测时要连主机一起记。详见
       [TODO-147](#todo-147-voxcpm2-合成延迟与长句停点)。
 
-- [ ] **VoxCPM2 的有序 BF16 归约换回 SIMD** — BF16 的多 token 投影目前走
-      有序标量核，不走 AVX2/AVX-512 分块核；先在有 AVX-512 的机器上实现并
-      逐位比对有序 SIMD 归约，再量这条代价。详见
-      [TODO-148](#todo-148-voxcpm2-的有序-bf16-归约把-simd-分块核换成了有序标量核)。
-
 - [ ] **nanbeige 的设备端路径已接线，剩独显上的性能复测** ——
       `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
       轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
@@ -875,24 +833,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
       CLIP 的绝对位置表，原始 SAM F32 表和两张放大表合计约 64 MiB 的分配，另有插值临时缓冲。
       让模型持有已计算的位置表并保留启动校验。用连续请求分别测位置表构建和 Vulkan 权重上传。
-- [ ] **PhysBrain 文本 logits oracle 的界限不可跨主机迁移** — `tools/oracle/physbrain` 的
-      文本对照用固定提示 `What is 2+2?`、8 步 greedy、relative L2 ≤ 0.05 的界限。
-      step 0 是**近似平局**（token 17 与 785 相差 0.075 logits），而记录的 0.0488
-      已经是界限的 97.7%，所以换一台主机或换一个参考构建就会翻转：实测
-      aarch64 + scalar llama.cpp 参考得到 relative L2 0.0677、首个 greedy token 就不同。
-      llama.cpp 侧能**精确复现**记录的 ids（`[17,488,220,17,284,220,19,271]`），
-      所以参考实现没有问题，是 fixture 的包络太紧。
-      现状：main 与本分支**同样不过**，属预存问题，不是回归。
-      选项：① 换一个 top-1 差距更大的提示并重录 oracle；② 放宽界限（例如 0.1）并
-      如实记录实际值；③ 除 argmax 外同时记录 top-k 命中率，让近似平局不再翻转判定。
-- [ ] **Intern-Decision 文本 logits oracle 的界限同样不可跨主机迁移** —
-      `tools/oracle/intern_decision` 的文本对照用固定提示 `What is 2+2?`、8 步 greedy、
-      relative L2 ≤ 0.03 的界限。记录主机（Apple Silicon）每步 0.0143–0.0295，
-      在 aarch64 + NEON 上复测为 0.0156–0.0308：**step 6 恰好越过 0.03**（0.0308），
-      其余七步都在界内，8 步 greedy ids 与 llama.cpp 参考**逐 token 相同**。
-      与 PhysBrain 那条不同，这里不是近似平局翻转，而是包络本身太贴边。
-      选项：① 把界限放宽到 0.035 并如实记录两台主机的实测值；② 换 top-1 差距更大的
-      提示重录；③ 记录 top-k 命中率作为辅助判据。
 - [ ] **ZDTaichu5.0 视觉塔上 GPU（先打通能力，再做计算优化）** — **第一步已完成（2026-11-05）**：
       塔的矩阵权重改走 `Weight`（保持 GGUF 的 BF16、零拷贝借映射字节，不再反量化成 F32：
       匿名内存 3.3GB→无副本），matmul 先试 `try_vulkan_rows` 再回落共享 kernel → 视觉塔
@@ -929,7 +869,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **TODO-049**。
 - [ ] **讨论：MemoryArena 与 BlockAllocator 组合**
 - [ ] **讨论：GPU 后端架构设计** — Vulkan / wgpu / CUDA 等多后端抽象
-- [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON。后续可考虑 AVX-512 (高端 CPU)、ARM SVE、AVX-VNNI (int8 dot)
+- [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON，以及已接线的 AVX-512F/BW/FMA zmm matmul 与 Q8_0 AVX-512 VNNI（2026-12-29，见 COMPLETED_NOTES §4.82；Q4_K/Q5_K 的 zmm VNNI 实测 0.81× 反而更慢，未接线，见 §4.83）。后续可考虑 AVX-VNNI-INT8 (`vpdpbssd`，待 `avxvnniint8` 机器)、ARM SVE
 - [ ] **GLiNER 特性层补齐** — 12 个模型已 byte-exact，但用户可见**特性**未齐。
       详细清单、划界标准（模型家族特性 vs 框架层）、以及本轮抓到的三个真 bug
       见 [`GLINER_ADAPT_PLAN.md`](GLINER_ADAPT_PLAN.md) 的「特性层待办」一节。
@@ -949,6 +889,11 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
 目标：Q4_K_M 从 ~76 t/s → 120-150 t/s。详见 TODO-001 关联。
+
+> **2026-12-29 探针结论（不接线）**：Q4_K/Q5_K × Q8_K 的 AVX-512 zmm VNNI 内核与 AVX2
+> 逐位一致，但本机所有形状、tok=1 与 tok=8 都是 0.81-0.82×（更慢），因此未接线、也不再
+> 给 Q6_K/Q2_K/Q3_K 铺 zmm 内核；详情与数据见 COMPLETED_NOTES §4.83。剩余路线是这里
+> 的 multi-row tile（共享 q8 载入，对 AVX2 同样有效）。
 
 ### BitNet `I2_S` GGML type 的 provenance 与上游兼容性
 
@@ -1194,6 +1139,24 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         （挑一个 GPU 测试与 CPU 逐位测试**同二进制**的文件，例如 `tests/dory_q5_k_m.rs`
         与 `tests/qwen35_reference.rs`），确认「GPU 测试开设备 ⇒ 同二进制的 CPU 逐位
         测试被带跑」是否真的发生；确认后再决定加锁还是分进程。
+- [x] **`tools/` 下还有 13 个测试文件从来没被 CI 跑过** ——
+      2026-12-29 结案。`scripts/ci-python-suite.sh` 是 CI 里唯一跑 python 测试的地方
+      （`.github/workflows/ci.yml` 的 `python` job 只调它）。那 13 个**逐个跑过**：
+      **全部是绿的**（converter 那 8 个在 pytest 下全过；`minicpmv` 与 `vela3` 那 3 个
+      按**裸名导入** sibling（`import compare_text` / `from compare_requests import
+      compare`）⇒ 归 `unittest discover` 那组，不是 pytest 那组；`abot_world_iris`
+      与 `idol` 用绝对包导入 ⇒ 归 pytest 的目录组）⇒ **没有一条要豁免，也没有一条要修**。
+      ⇒ 全部进了列表：`tools/` 下 **127** 个测试文件，脚本覆盖 **127** 个。
+      **顺带把那句过期的数字也修了**：脚本头与 ci.yml 里那句「106 个文件 / 点名 25 个 /
+      其余 81 个」早就腐烂（现在 127 / 127），现在写的是**实测值**，而且**有门**：
+      新增 `scripts/tools_test_audit.py --check`（`arch_audit.py` 那个形状）——
+      ① `tools/` 下每个 `test_*.py` 都被**恰好一个**列表覆盖；② 列出的文件都存在、
+      列出的目录都真的有测试文件；③ 脚本头与 ci.yml 引用的两个数字与树一致。
+      CI 的 `python` job 加一步跑它 ⇒ **新加一个测试文件而没人进列表，会在 CI 上变红**。
+      **验过会红**：从列表里删掉一条 ⇒ 三条错误（uncovered + 两处数字过期）⇒ 退出码 1。
+      **本机实测**（Windows，`models/.venv`）：改动前后**失败集逐条相同**（16 条，全部是
+      Windows 特有的：`os.symlink` 要特权（WinError 1314）与 CRLF/LF 断言），而**多跑了
+      76 个测试 + 23 个 subtest** ⇒ 这 13 个文件此前一次都没跑过。
 
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
@@ -1244,13 +1207,35 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
 
-- [ ] **部分文本解码器仍会忽略重复惩罚或温度大小** ——
-      `src/app/text/multimodal.rs` 的混合解码和 `src/models/lfm2/trunk/forward.rs` 的
-      `run_inference_stream` 收到 `_repetition_penalty` 后没有使用。Qwen3-VL 的
-      `run_shared_inference` 和 Spark 的 CLI 入口也没有传递重复惩罚。
-      另见 `src/models/spark/trunk/forward.rs` 的 `sample_token`，正温度只切换到采样，
-      未按温度缩放 logits。后续应按解码器明确支持范围，配合固定 logits 验证
-      `--repetition-penalty` 和不同正温度的效果，保留默认输出。
+- [ ] **文档里剩下的几类「手抄名单 / 手抄数字」还没机器对账** ——
+      架构注册表那条已经收掉（`docs/develop/ARCHITECTURE.md` §4 +
+      `scripts/arch_audit.py --check`，见 `COMPLETED_NOTES.md` §4.84）。
+      同一次复查里量到、但**还没收**的还有五类，数字都已实测（2026-12-29）：
+      ① **行数表**：`docs/develop/REFACTOR_PLAN.md` §1 的 GPU 文件表 **11/12 行全错**
+      （`src/vulkan/ops.rs` 写 15059、实测 27422；`src/vulkan.rs` 写 2760、实测 4299）；
+      `docs/develop/MODEL_ORGANIZATION.md` §9.4 的「尺寸警戒」表 **10/10 全错**
+      （`qwen35/vision/mod.rs` 写 2926、实测 4807）；同文档 §9.6 写「57 个条目 / 22 万行」，
+      实测 **78 个条目 / 34.9 万行**。② **`path:line` 定位**：`ARCHITECTURE.md` 里
+      `main.rs:102-106` / `main.rs:106` 指的是**注释**，`src/app/cli.rs:222`、
+      `src/app/cli.rs:91`、`src/app/text.rs:701` 指向的**文件已拆成目录**；
+      `PREFILL_ABSTRACTION.md` 里的 `app/text.rs:890` / `:1083` 同理。
+      ③ **`max_n_in` 硬约束**：`ARCHITECTURE.md` §2 写「所有 forward 的局部 `max_n_in`
+      必须与 `(n_embd * 3).max(n_embd_q).max(n_ff)` 同步」，实测 15 处里 **10 处不同**
+      —— 逐处量过，**全是更小**的写法（不会越界，所以现在没有堆损坏），但那条规则
+      **一旦被反向违反**就是文档说的 Windows `STATUS_HEAP_CORRUPTION`。
+      ⇒ 判据应是「局部值 ≤ 规范式」，可以照 `scripts/default_audit.py` 的形态做成
+      一份逐条 judgement 的 baseline。
+      ④ **oracle 构建脚本的分类**：`docs/develop/REFERENCE_IMPLEMENTATIONS.md` 写
+      「~26 个」，实测编 llama.cpp 的 **21** 个（另有 3 个编的是 stable-diffusion.cpp）；
+      「委托 `qwen35/build_qwen35_oracle.sh`」那一类点了 11 个，**只有 2 个**真的委托
+      （`holo4/27b`、`sage_a15`）—— 文档里那条「复用同一个 build 目录 ⇒ ISA 开关
+      跟着走」的推理链**不成立**。⑤ **markdown 表格的列数**：10 行的列数与表头不一致
+      （`SUPPORTED_MODELS.md` 5 行、`MODEL_LIST.md` 1 行、`ARCHITECTURE.md` 4 行），
+      其中 `MODEL_LIST.md` 与 `SUPPORTED_MODELS.md` 各有一行把 `<|im_start|>` 与
+      `--variant base|flow|turbo` 的 `|` 没转义，**整行被炸开**。
+      **要做什么**：先按「一个脚本读一类表」的顺序做（行数/路径 → `max_n_in` →
+      oracle pin → 表格列数），每加一道就把那份文档改对 —— **脚本第一次跑就红几十条
+      是正常的**，那是它在报既有的漂移，不是它坏了。
 
 ## Low Priority
 
@@ -1278,16 +1263,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `Norm` / `Conv` / `upsample` 的 1/3/8 线程 bit-identical 测试已加；
       真实权重 oracle 仍待 Kandinsky 权重。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
-
-- [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
-      `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
-      `qwen3vl.compensated_rms_norm` 一次解析到类型化配置，供 prefill、session
-      和 Vulkan 的 `dense_shape`、权重及投影路径使用。保留仅布尔值 true 启用的语义。
-
-- [ ] **补齐 Sophon Talker 的 F16 投影回归测试**。构造覆盖注意力、FFN、可选 MoE
-      专家、输出投影和 `cls_score` 的 F16 测试数据，调用
-      `Qwen3Model::use_f32_f16_activations()` 后逐项断言 `keeps_f32_activation()`。
-      穷尽解构 `Qwen3LayerWeights`，让新增字段触发编译期检查。
 
 - [ ] **共享 weight-only CPU 投影的 F64 累加代价（Aion 端到端计时缺失）** —
       #233 为修 Sophon 的抵消问题，把共享 weight-only 投影的 CPU 点积从 SIMD
@@ -1344,7 +1319,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 - [ ] **Spark：chat template 整段手写**，未走 `tokenizer.chat_template` 的 Jinja 引擎。
 
 - [ ] **Spark：精度对齐 XFllama.cpp oracle**（参考实现还没 pin，见
-      [docs/usage/spark.md](../usage/spark.md) §5）。
+      [docs/usage/spark.md](../usage/spark.md) §6）。
 
 - [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
       （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)
@@ -1423,6 +1398,25 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       只跑一遍。但收益不确定：host↔device 往返很可能把 GPU 的优势吃掉（见上面
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
+
+- [ ] **2 个 oracle builder 在 x86-64 上编的还是 SSE2 oracle** — 名单在
+      `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 里（每条带理由）：
+      `iq_types` / `lfm2moe`。x86-64 的 SSE2 是基线且 ggml 自己的
+      `<immintrin.h>` 会把 `__SSE2__` 定义回来 ⇒ 命令行的 `-U__SSE2__` 是空的，
+      这些构建里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 走的仍是 SSE2 的
+      f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
+      **它们的记录多半是在 aarch64 上取的**（那里没有 SSE2 层）⇒ 记录本身不因此
+      失效，但**在 x86 上复跑它们拿不到同样的位级结论**。
+      做法：照 `physbrain` / `intern_decision` / `zdt` / `pr169` / `holo4`、
+      `gemma4` / `mellum` / `qwen_drive` / `nemotron3_nano` 现在的样子接到
+      `tools/oracle/shared/scalar_oracle.sh` 上（**三行标志都要取** ⇒ 见
+      [COMPLETED_NOTES §4.92](COMPLETED_NOTES.md)），**默认档不动**
+      （默认档是那些记录取数时的构建，换默认等于换掉基准）⇒ 记录仍可复现，
+      而「标量模式」这个调试参照变成真的标量。
+      `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel），不改。
+      `lfm2moe` 的标志是 **MSVC 那一套**（`/fp:precise`）⇒ 共享 helper 的
+      GCC 风格标志套不上。
+      详见 [COMPLETED_NOTES §4.87](COMPLETED_NOTES.md)。
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
@@ -1575,93 +1569,6 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 - `src/app/cli/parse.rs` — 加 `--system` CLI flag
 - `src/main.rs` — interactive dispatch 把 `options.thinking` 透传（qwen35 已做，generic 补上即可）
 - `tests/cli_history.rs`（新）— 多轮 history 一致性测试
-
----
-
-### TODO-017: BERT 家族 + EmbeddingGemma encoder — 位级 oracle 的覆盖还差 2 个 arch（原写 3，数错了）
-
-**前提已更正**（2026-12-09）：本条原来说「`tools/oracle/` 下**没有** `bert/` 也没有
-`gemma_embedding/` 目录——7 个 arch 全部只做了语义验证」。**`tools/oracle/jina_bert_v2/`
-是完整存在的位级 oracle**：`build.sh`（标量 + 关 ISA 的构建 recipe）+ `oracle.cpp`
-（给 llama.cpp 的 `bert.cpp` 打 checkpoint 名字的插桩）+ `verify.py`（逐 checkpoint 比
-**每一个 F32 原始位**）+ `verification.json`。
-
-**而且它在本机复现了**（2026-12-09，Intel Core Ultra 5 125H / Linux x86-64）：
-
-| 项 | 记录值（2026-10-01） | 本机重跑（2026-12-09） |
-|---|---|---|
-| oracle 二进制 sha256 | `…` | **完全相同** |
-| platform | `Linux-7.0.0-44-generic-x86_64` | **完全相同** |
-| fixture | 6 | 6 |
-| checkpoint | 76 / fixture | 76 / fixture |
-| F32 原始位 | 7,056,384 | **7,056,384，逐位相同** |
-| token ids | — | 6/6 相同 |
-
-⇒ **jina-bert-v2 这一档已结案**，不是待办。剩下的缺口是**另外两个有本地权重的 arch**
-（`bert` / `gemma-embedding`；`nomic` 系本来就说无权重——原来说「三个」是数错了，
-第 3 组自己声明「本地无权重」），各自的阻塞点不同：
-
-**1. `bert`（bert-base-uncased、bge-small-en-v1.5，本地 Q8_0）——差一个 checkpoint，
-而且不是工具的毛病**
-
-llama.cpp 的 `bert.cpp` 里 `inp_out_ids` 只有 `bert` 会有（BERT 的池化取 CLS 行）：
-
-```cpp
-if (il == n_layer - 1 && inp_out_ids) {
-    cur  = ggml_get_rows(ctx0, cur, inp_out_ids);
-    inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
-}
-```
-
-⇒ `bert` 的**最后一层输出在图里只有 CLS 那一行**，整段 token 的 hidden 不是图节点，
-**抓不到**。实测（`RMI_PARITY_TRACE_NODES=1` 打出整张图的节点名）：
-
-| arch | 图的尾部节点 |
-|---|---|
-| `jina-bert-v2` | `… norm-11, norm_w-11, result_embd, result_embd (transposed), result_embd_pooled` |
-| `bert` | `… norm-11, norm_w-11, result_embd_pooled`（**没有 `result_embd`**） |
-
-所以 `bert` 的 checkpoint 计划必须**按 arch 单独定**：最后一层要么在
-`inp_out_ids` 截断**之前**插 cb，要么接受「只对 CLS 行」这一口径（仓库侧的
-`bert.layer_output` 也要跟着对齐成同一口径）。
-
-**2. `gemma-embedding`（embeddinggemma-300M Q8_0、embeddinggemma-2 F16，本地）——
-两侧都要新写**
-
-llama.cpp 侧要照 `gemma-embedding.cpp` 的图另打一套 checkpoint 名字（不是 `bert.cpp`
-那套）；**仓库侧更缺**：`src/models/gemma_embedding/compute.rs` 里**一个
-`parity_trace` 调用都没有**（`grep -c parity_trace` = 0），所以要先把
-`bert_family/compute.rs` 里那套 trace 钩子补过去。这是本条里最实的一块活。
-
-**3. `nomic-bert` / `nomic-bert-moe` / `jina-bert-v3`** —— 本地无权重（ModelScope 可取），
-而且这三条走的是 **RoPE** 分支（`bert.cpp:138-139`）而不是 ALiBi，`bert.cpp` 的
-`build_attn` 输入布局不同，checkpoint 计划也要另定。
-
-**2026-12-16 审阅更正——「本地权重」已全部离盘**：全盘实测（`models/`、
-`/mnt/data`、HF/ModelScope cache）找不到 bge-small-en-v1.5、bert-base-uncased、
-embeddinggemma-300M/2、jina-v2 的任何 GGUF；jina oracle README 引用的
-`models/jina-embeddings-v2-base-en-Q8_0-GGUF/` 目录也不在了。⇒ 上面的
-「本地 Q8_0 / 本地」应读作「2026-12-09 复现时在本机，现已删」——**开工前先按
-model-download 流程重新下**。`references/llama.cpp` 的 checkout 也同样要重建
-（`build.sh` 接受外部路径，oracle 结论不受影响——工具四件套与
-`verification.json` 都在盘上，逐条核过）。
-
-逐条复核仍然成立的部分：`gemma_embedding/compute.rs` 的 `parity_trace` 仍是 0 处
-（`bert_family/compute.rs` 是 5 处）；`oracle.cpp` 的 checkpoint() 报缺（`oracle.cpp:41`
-「missing checkpoint: X + captured: …」）与 `RMI_PARITY_TRACE_NODES`（`oracle.cpp:54`）
-都在。
-
-**工具侧已经补上的两处**（本轮）：
-
-- `oracle.cpp` 的缺失 checkpoint 以前是 `std::map::at` → 直接 abort，读的人看不出
-  是哪个 arch 的哪条分支。现在报**缺哪个 + 抓到了哪些**（`checkpoint()`）。
-- 加了 `RMI_PARITY_TRACE_NODES=1`：把整张图的节点名打出来。没有它，上面那条
-  「`result_embd` 不在图里」根本看不出来（ask 阶段是唯一能看到全图的地方）。
-
-**关联**：`tools/oracle/jina_bert_v2/`（`build.sh` / `oracle.cpp` / `verify.py` /
-`verification.json`）、`src/models/bert_family/compute.rs`、
-`src/models/gemma_embedding/compute.rs`、`src/parity_trace.rs`、
-`tests/jina_v2_base_en.rs`。
 
 ### TODO-018: server 的两池超售（audio/diffusion 仍走 rayon；vision 已完成 2026-12-06）
 
@@ -3449,8 +3356,10 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 **待办**：
 
-1. Occamy 的逐步界限改成**两台主机都如实记录**的形式（像 Intern-Decision 那条：把
-   界限放宽到能容纳两台主机的实测值，并保留逐 step 数值），不要让界限只对一台主机成立。
+1. Occamy 的逐步界限改成**两台主机都如实记录**的形式（做法见
+   `docs/develop/COMPLETED_NOTES.md` §2.9 与
+   `tools/oracle/intern_decision/verification.json`：把界限放宽到能容纳所有跑它的
+   主机的实测值，并把逐 step 数值如实记下来），不要让界限只对一台主机成立。
 2. 现象二要么定位到具体算子（MoE 路由在设备上的专家选择、还是 Q8_0 量化路径），
    要么把 TODO-043 里那句「逐位一致」限定清楚（哪份权重、哪个 host、哪个 arch）。
    设备侧 MoE 路由目前没有逐层专家 id 的对拍手段 —— `src/models/qwen35/trunk/moe.rs`
@@ -5841,38 +5750,65 @@ JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `
 
 ### TODO-140: #420 的 `default_top_k()` 会把采样能力重新分成两个答案
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-22 第二轮审阅 #420 时带出；该 PR 仍 open）
+**状态**：✅ 已消解（2026-12-29）。**那件事没有发生**：#420 已 closed，它的
+`default_top_k()` 从未进过树；而且 TODO 要的形状**早就在树里**。剩下的是给它钉一道
+门，让它不能悄悄回来。
 
-**现象**：#438 已把 `TextRuntime` 的采样能力收成**一个**入口
-`ranked_sampling() -> RankedSampling { top_k: bool, top_p: Option<f64>, seed: bool }`
-（`src/ops/generation_runtime.rs`）——「这个 runtime 支不支持 per-request top_k」与
-「它的 top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait 上**另加**了
+**当初的现象**（2026-12-22 第二轮审阅 #420 时带出）：#438 已把 `TextRuntime` 的采样
+能力收成**一个**入口 `ranked_sampling() -> RankedSampling`（`src/ops/
+generation_runtime.rs`）——「这个 runtime 支不支持 per-request top_k」与「它的
+top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait 上**另加**了
 `fn default_top_k(&self) -> usize`（EdgeInstant 覆写为 0 = 不截断分布）。
 
 **为什么危险**：`git merge-tree --write-tree origin/main pr-420` 显示
 `src/ops/generation_runtime.rs` **能自动合并、无文本冲突** ⇒ 合进去之后，trait 上会同时
-存在「top_k 能力（bool）」与「top_k 默认值（usize）」两个答案，HTTP 一处用前者定档位、
-另一处用后者定值 ⇒ 这正是 TODO-126 刚清掉的漂移，会**静默**回来（没有编译错误，也没有
-测试变红）。
+存在「top_k 能力」与「top_k 默认值」两个答案，HTTP 一处用前者定档位、另一处用后者
+定值 ⇒ 这正是 TODO-126 刚清掉的漂移，会**静默**回来（没有编译错误，也没有测试变红）。
 
-**要做什么**（在 #420 的分支上做，不要另开分支绕开它）：
+**现在的状态**（逐条核实，2026-12-29）：
 
-1. **F8（合并前必须做）**：把默认值并回同一个结构，不要另开 trait 方法 ——
-   `RankedSampling { top_k: Option<usize>, top_p: Option<f64>, seed: bool }`
-   （`None` = 不接 per-request top_k）；HTTP 的默认值取
-   `request.top_k.unwrap_or_else(|| capability.top_k.unwrap_or(SamplingParams::default().top_k))`；
-   EdgeInstant 填 `Some(0)`；通用 runtime 填 `None` ⇒ 行为不变；`default_top_k()` 删掉。
-2. **F9**：分支基点落后 main ⇒ `git rebase origin/main`（别手解 `TODO.md` 那处冲突）。
-3. **F10（建议）**：F5 残留的 3 处 dead-code（`new_with_prepared_lowbit_device`、
-   `processed_tokens`、字段 `role` / `text` / `calls` / `call_id`）⇒ 收进 test 模块或
-   标 `#[cfg(test)]`，或在 PR 里写明这是待接线的 API 与接线计划。
-4. **F11（建议）**：`/v1/jev/image` 在 EdgeInstant **不带 mmproj** 时的报错文案会让人
-   以为是 arch 没登记 ⇒ 文案里补一句「需要 mmproj」。
+* **#420 已 closed**（`pr_state.py 420` ⇒ `"state": "closed"`），它的那套代码从未合入；
+* `grep -rn "default_top_k" src/` ⇒ **空** ⇒ trait 上从没有过第二个答案；
+* **TODO 要的形状已经在树里**：`RankedSampling { top_k: Option<usize>, top_p:
+  Option<f64>, seed: bool }`（`src/ops/generation_runtime.rs:55`）——「支不支持
+  per-request top_k」与「它自己的 top_k 默认值」是**同一个字段**的两种读法
+  （`Some(0)` = 接受覆盖且默认不截断；`None` = 不接受覆盖）；
+* **一个能力值决定三处**：CLI 的 `apply_ranked_sampling`
+  （`src/app/text/template_cli.rs`）、HTTP 的 `sampling_support`
+  （`src/app/server/api.rs:441`）、音频聊天路径（`src/app/server/audio_chat.rs:620`）
+  —— 三处都只读 `ranked_sampling()`（或它的 `ranked`）。
 
-**关联**：#420 的第二轮审阅评论（issuecomment-7933526338）、#438（TODO-126 的
-`ranked_sampling()` 契约）、`src/ops/generation_runtime.rs`、
-`src/app/server/api.rs`（`sampling_support`）、TODO-126。
+**F8 / F9 / F10 / F11 的现状**：
 
+* **F8**（把默认值并回同一个结构、删掉 `default_top_k()`）⇒ **已经是这个形状**，无需
+  再做；
+* **F9**（分支基点落后 main ⇒ rebase）⇒ #420 已 closed，moot；
+* **F10**（三处 dead-code 收进 test 模块或写明接线计划）⇒ **三处都已是生产代码**：
+  `new_with_prepared_lowbit_device` 在 `minicpm5_moe/session.rs:516` 与
+  `vulkan/ops.rs:23571` 都是**生产调用**；`processed_tokens` 被
+  `ace_music/speculative.rs:287` 调用；`TextTurn` 的 `role` / `text` / `calls` /
+  `call_id` 四个字段被 `minicpm5_moe/tool_xml.rs` 的工具调用渲染**全部读到**；
+* **F11**（`/v1/jev/image` 在 EdgeInstant 不带 mmproj 时的文案要提「需要 mmproj」）⇒
+  **已在**：`src/app/server/api.rs:1842` 报「EdgeInstant media requires --mmproj」。
+
+**钉住**（新增 `the_sampling_capability_has_one_answer`，
+`src/ops/generation_runtime.rs`）：读**源码**——
+
+* trait `TextRuntime` 的声明里**不得**有第二个带 `top_k` 的成员（`fn ... top_k ...`）；
+* 整棵 `src/` 里**不得**出现 `default_top_k` 这个名字（针脚在运行时拼出来，免得这条
+  测试匹配自己；注释行不算）。
+
+两半都**验过会红**：往 trait 里加 `fn default_top_k(&self) -> usize` ⇒ 红；在别的
+文件里加同名自由函数 ⇒ 红（同名 trait 方法在别的 impl 上根本编译不过 ⇒ 已经是更强的
+保证，但自由函数能编译，所以要查）。
+
+⇒ 「这条会不会悄悄回来」从此不是靠人记得，而是有门。
+
+**关联**：#438（TODO-126 的 `ranked_sampling()` 契约）、#420（已 closed）、
+`src/ops/generation_runtime.rs`（trait 与 `RankedSampling`）、
+`src/app/text/template_cli.rs`（CLI 那一侧）、
+`src/app/server/api.rs`（HTTP 的档位）、
+`src/app/cli/validate.rs`（`validate_cli_options_with_sampling`）。
 ### TODO-141: Wan2.1 默认档（832×480 / 81 帧 / 50 步）的 CFG 两次前向是串行的
 
 **状态**：⚠️ 已知缺口，未排期。（2026-12-23 在 NVIDIA 机器上探测默认档时带出）
@@ -6136,7 +6072,7 @@ RoPE / 残差）走线程池，且调制不再每次分配并清零一个 200 MB
 `017e9f1f8f31616f`、21 帧 `e2162cc621b1005d`、严格 Vulkan 档 `2a7a93ee7e6feaf2`；
 **对齐路径仍是 CPU 路径**（逐位），设备守卫放宽 8 倍（离「坏实现」还有 26 倍）。
 ⇒ 成片的 normalized_rmse **0.0054**（门槛 0.03）、cosine 0.99995、41.6% 的像素完全
-相同；全量单测 2806 过 / 6 失败，失败集合逐项一致。详见 COMPLETED_NOTES §4.83。
+相同；全量单测 2806 过 / 6 失败，失败集合逐项一致。详见 COMPLETED_NOTES §4.95。
 
 **2026-12-29 这一轮又排除的三条**（新 main 上实测，成片哈希全程不变）：
 
@@ -6506,24 +6442,6 @@ seed 123 跑 `greeting`。关闭跟踪后，16 块音频共 2.56 秒，HTTP WAV 
 和 `--case greeting`，对比 CPU、Auto、严格 Vulkan 的单次 CLI、服务首请求、
 后续 WAV 和流式整段耗时。另开跟踪核对[提交与传输计数](../../tools/oracle/voxcpm2/performance.json)。
 
-### TODO-148: VoxCPM2 的有序 BF16 归约把 SIMD 分块核换成了有序标量核
-
-VoxCPM2 的投影要按输入顺序累加，才能与 OpenBMB 的 Torch eager 对齐。
-[`ordered_batch`](../../src/ops/kernel/bf16/ordered.rs) 保留每个 token 的
-独立累加链（跨 token 并行，链内按输入顺序），但它在
-[`forward_batched_rows`](../../src/ops/kernel/bf16/mod.rs) 里**先于**
-AVX2/AVX-512 的分块核被选中，所以 x86-64 上 BF16 的多 token 投影不再走
-SIMD 分块核；单 token 解码仍走 SIMD 点积。
-
-- [ ] **在有 AVX-512 的机器上实现有序 SIMD 归约。** 保持输入顺序的 FMA
-      累加（每个 token 一条链，跨 token 并行），同时用上 AVX-512 的 16 个
-      f32 通道。实现后与现在的有序标量核**逐位**比对，再用同一请求比较
-      多 token 投影的耗时。
-- [ ] **量化这条代价。** 分开测「有序标量」「有序 SIMD」「默认 SIMD 分块」
-      三条路径的耗时，说明多 token 投影在预填里的占比，再决定是否保留
-      有序路径。当前 `performance.json` 只有端到端时间，没有拆分归约方式的
-      代价。
-
 ### TODO-149: Qwen3 的设备 decode 只跑到显存的 10% —— Q8_0 投影核在宽输出上塌了
 
 量屏障的时候量出来的东西比屏障本身大得多。
@@ -6796,6 +6714,57 @@ Nemotron-H / HY / Flung（本地没有权重）✔。
 **先把权重的取发出去，再暂存激活**（权重进寄存器，激活进共享内存），
 两个都到位了才 barrier ⇒ 代价是寄存器与一个特判（宽输入时一个 lane 要管
 好几块 ⇒ 只能预取第一块）。**这是目前最值得做的一步。**
+（⇒ **这一刀已经砍下去了**，见下面的事实十三。）
+
+#### 事实十三：**「权重先取、激活后暂存」写出来了，量过了：不赢**（2026-12-29）
+
+`q8_matmul_cooperative_prefetch.comp`：保留暂存（也就保留了它的合并读），但把
+**lane 的第一块权重**的取发在暂存**之前** ⇒ 权重字节在激活往返的那段时间里已经在
+路上。两个都到位了才 barrier。
+
+**实现上的两个坑（都踩过）**：
+
+* **预取的值不能放在数组里**。写成 `uint prefetch_a[8]` 的话，glslang 把它变成
+  `OpVariable %_ptr_Function__arr_uint_uint_8 Function` ⇒ **scratch 内存**，
+  预取变成「存进去、再读出来」——**那正是它要消掉的那次往返**。
+  ⇒ 必须写成**具名变量**（`pw0`…`pw8`），才留在寄存器里。
+  （这一版的 SPIR-V 里十个取都在第一个 barrier 之前。）
+* **GLSL 的 `>>` 比 `+` 优先级低** ⇒ `(x) >> 2u + 1u` 是 `(x) >> 3u`。
+  写错的时候**黄金位门会红**（`width=96 mode=0 pipeline=121`）——这正是那道门的用处。
+
+**逐位**：黄金位门（`vulkan_q8_reduction_modes_match_golden_bits`）把它加进核的名单
+⇒ 与 CPU 的参考**逐位相同** ✓；探针跑 7 遍 × 4 个形状，**没有一个 [DIFFERS]** ✓；
+端到端三种变体的**输出文本 sha256 相同** ✓。
+
+**微基准**（3060 Ti，7 遍取中位数，`q8_cooperative_activation_staging_variants`）：
+
+| 形状 | staged | direct | prefetch |
+|---|---:|---:|---:|
+| 1024 × 1024 | 12.4 µs | **11.0** | 11.1 |
+| 1024 × 3072 | 173.8 | **133.2** | 177.1 |
+| 3072 × 1024 | 210.7 | **192.1** | 209.6 |
+| 1024 × 4096 | 414.8 | **355.5** | 366.6 |
+
+**端到端**（Qwen3-0.6B Q8_0，128 token，greedy，F32 KV，7 轮交替跑取中位数）：
+
+| 变体 | 生成 | 端到端 |
+|---|---|---|
+| staged | 49.3 t/s | 44.0 t/s |
+| direct | **50.1 t/s** | 44.5 t/s |
+| prefetch | **50.1 t/s** | **44.7 t/s** |
+
+⇒ ⇒ **prefetch 与 direct 打平，比 staged 快 1.6%** ⇒ **不赢**。
+
+⇒ ⇒ **而且它说明了为什么 direct 是最好的那个**：事实九说 direct 在微基准里快
+11–21%、端到端只有 1–3.6%，当时猜是「arena 压力把 direct 的一半收益吃掉了」
+（direct 把激活的读摊成 32 个扇区）。**prefetch 正是那个「保留合并读」的版本** ——
+如果合并读真的值钱，prefetch 应当在端到端**明显赢过** direct。**它没有** ⇒
+⇒ **合并读根本不值钱，那次往返才是全部的代价**，而 `direct` 已经把它消掉了 ⇒
+**direct 就是最好的那个核**，prefetch 只是用更复杂的办法走到了同一个地方。
+
+⇒ **这一刀砍完了，这条路的收益到此为止**。剩下的是事实四里那条「让屏障不排干」
+（驱动的语义 ⇒ 要么换排序原语，要么把两个算子融进一个 kernel ⇒ 又是一次大改），
+和「权重常驻 L2」（NVIDIA 没暴露 L2 保留 ⇒ 不行）。
 
 #### 事实十一：**同一个「先暂存激活、再读权重」的写法，在别的量化路径上也有**（2026-12-28）
 
@@ -6881,8 +6850,8 @@ uint packed = shift == 0u ? a : (a >> shift) | (b << (32u - shift));
   在 Qwen3 上已经用完（Q/K/V 合并了、Gate/Up 合并了）。
 
 ⇒ **⇒ 下一步**（按收益/代价排）：
-1. **权重先取、激活后暂存**（事实九的尾巴）：一个 shader 改动，
-   端到端可能拿回那 11–21% 里被 arena 压力吃掉的部分；
+1. ~~**权重先取、激活后暂存**（事实九的尾巴）~~ ⇒ **已做，量过了：不赢**
+   （事实十三）⇒ 剩下的是「让屏障不排干」与「权重常驻 L2」两条；
 2. **让屏障不排干**：这是 4 倍那条路的真正入口，但它是驱动的语义 ⇒
    要么找一个更便宜的排序原语（event？semaphore？），
    要么**证明某个依赖边其实不需要跨 dispatch**（⇒ 把两个算子融进一个
@@ -6954,8 +6923,11 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       Q8_0 cooperative 核快 1.7–2.4×，而权重字节只有它的一半）⇒ 「K-quant 的核按字节
       算只有 Q8_0 的一半」在这台设备上不成立；
       ② **Q2_K 与 Q3_K 没有 pairs 核也没有 cooperative 核**，只能走 row 核，而 row 核
-      对它们只有 0–11 GB/s（Q3_K 比 Q4_K 慢 5–9×）⇒ 这两个格式在设备上基本没有
-      可用的核；
+      对它们只有 0–11 GB/s（Q4_K 的 row 核是 3–28 GB/s）⇒ 这两个格式在设备上基本没有
+      可用的核。（2026-12-29 补正：这里的「Q3_K 比 Q4_K 慢 5–9×」是**宽投影上跟
+      Q4_K 的 cooperative 核**比出来的 5.3–9.2×；跟 Q4_K 的 **row 核**比是
+      6.6–12.5×，跟 Q4_K 的 **pairs 核**（宽投影的生产核）比是 8.7–23.9×。
+      比法不同，区间不同，两个都在这儿。）
       ③ **Q6_K 的 row 核比 pairs 快**（14–87 vs 8–47 GB/s），与路由里「Q6_K 不进 pairs」
       的既有判断一致；
       ④ **pairs 核在本机每个形状都最快，包括生产选 cooperative 的窄投影**
@@ -6983,11 +6955,35 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       Q6_K 另有一套。**Q2_K 与 Q3_K 是一个字节四个码**（2 位 / 3 位一组），要变成
       「一字节一码」得把权重摊开 ⇒ 权重字节涨 2–4 倍，正好抵消 K-quant 的意义
       ⇒ **这两个格式不可能有 pairs 核**。真正该做的是把这件事记清楚：
-- [ ] **记下设备路径的格式覆盖不均。** Q3_K 的投影比 Q4_K 慢 5–9×（上表的 row 核），
+- [x] **记下设备路径的格式覆盖不均。** Q3_K 的投影比 Q4_K 慢 5–9×（上表的 row 核），
       而设备门禁只按 arch（`ComputePolicy::has_complete_device_path` 是 arch 的清单，
       不看权重格式）⇒ 拿 Q3_K_M / Q2_K 权重的模型会走上设备路径，但每条投影都按最慢
       的核跑，**没有任何提示**。至少写进 `docs/develop/SUPPORTED_MODELS.md` 相关行
       的限制列（"Q3_K/Q2_K 的设备投影没有快核"），更好的做法是让门禁看格式。
+      **（2026-12-29 已做）** ⇒ 三处都落了：
+
+      ① **代码里有一张表**（`src/vulkan/ops.rs` 的
+      `GpuWeightFormat::decode_projection_is_slow`）：判据是**「这个格式的 row 核
+      按字节取权重」**——Q4_K/Q5_K/Q6_K 的 row 核按 32 位字取，Q2_K/Q3_K 的按字节取
+      （Q3_K 的块是 110 字节，hmask 与 codes 都按字节读）⇒ **Q2_K 与 Q3_K 既没有
+      pairs 核也没有 cooperative 核**，只有那一个慢核。这条判据由
+      `the_slow_decode_formats_are_the_ones_whose_row_kernel_reads_bytes` 钉住
+      （它读的是 shader 源码 ⇒ 表不会和核走偏）。
+
+      ② **门禁看格式了**：设备路径绑定这两档权重时打一行
+      （`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），
+      每进程每种格式一次 ⇒ **不再静默**。**路径仍然完整，跑得动**（这跟
+      `has_complete_device_path` 的「有没有完整设备路径」是两个问题：那两个格式
+      的**稠密投影**是有核的，只是没有快核；**专家**矩阵另有格式白名单，见
+      `check_expert_format`）⇒ 这次**没有动门禁的准入**，只加了提示。
+
+      ③ **文档**：`docs/develop/VULKAN.md` 新增「设备路径的格式覆盖」一节
+      （格式 → decode 用的核 → 权重怎么取 → 实测 GB/s 的逐项范围），
+      `docs/develop/SUPPORTED_MODELS.md` 里**架构有完整设备路径且已验证格式含
+      K-quant 的 11 行**加了限制列的提示（Nemotron 那行本来就有更强的一句
+      ⇒ 没重复加）。
+
+      ⇒ **这一条结案**。剩下的「让门禁按格式选核」是下一条（要两台机器的实测）。
 - [ ] **K-quant 的核该按设备选，不该按阈值选。** 上表结论 ④：本机每个形状都是 pairs
       最快，包括生产选 cooperative 的窄投影（快 1.4–1.6×），而路由里那条
       「columns >= 1024 才走 pairs，否则走 cooperative」是按一台机器定的。
@@ -7128,8 +7124,8 @@ This project targets the following SIMD instruction sets:
 | Architecture | Extensions used | Detection | Files |
 |---|---|---|---|
 | **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41 的 AVX-512 接线记录；VNNI 仍开放） |
-| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现，实测更慢，dispatch 未接线——见 TODO-AVX-VNNI） |
+| x86_64 (带 AVX-512 的 Intel/AMD 处理器) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41）与 `src/ops/kernel/q8_0/avx512vnni.rs`（Q8_0 zmm VNNI 已接线，见 §4.82） |
+| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现：Meteor Lake 慢 2.2-2.4×、x86-64 AVX-512 主机快 1.1-1.24×，dispatch 未接线——见 TODO-AVX-VNNI） |
 | x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
 | **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
 | aarch64 (Apple M1+) | + NEON-DOT / SME | runtime | (not yet wired) |
@@ -7143,16 +7139,20 @@ Core Ultra 5 125H, Meteor Lake 有此位）提供 **`vpdpbusd`（unsigned×signe
 `_mm256_dpbuud_epi32` 等属于 **AVX-VNNI-INT8**（CPUID `avxvnniint8`，Granite Rapids /
 Zen 5），是另一个更少见的 CPUID 位——在只有 AVX-VNNI 的机器上执行直接 SIGILL。
 
-**AVX-512 VNNI** (`vpdpbusd` with 64-lane / 32-int32 ops on zmm registers) is the server-class
-extension of the same idea: 2× the throughput per instruction and the only way to reach
-> 50 tok/s on Qwen3-0.6B decode. Sapphire Rapids, Zen 5, and Zen 6 (Medusa Ridge) support it;
-our dev CPU does not.
+**AVX-512 VNNI** (`vpdpbusd` with 64-lane / 16-int32 ops on zmm registers) is the server-class
+extension of the same idea: 2× the throughput per instruction (server-class and newest
+x86 CPUs support it). The current x86-64 dev host has `avx512_vnni`, so the Q8_0 zmm
+kernel was implemented, verified
+bit-exact against AVX2, and wired on 2026-12-29 (COMPLETED_NOTES §4.82); its measured
+advantage over AVX2 is only 0.98-1.13× on that host.
 
 ### TODO-AVX-VNNI: int8 dot 加速
 
-> 状态：**开放项**。原条目前提已修正——`_mm256_dpbssd_epi32` 属 AVX-VNNI-INT8（非
-> AVX-VNNI），plain AVX-VNNI（`vpdpbusd`）本机实测更慢已否证；真正的目标是
-> `avxvnniint8` 的 `vpdpbssd`（见下方"待做"）。
+> 状态：**开放项（范围缩小）**。原条目前提已修正——`_mm256_dpbssd_epi32` 属
+> AVX-VNNI-INT8（非 AVX-VNNI）；plain AVX-VNNI 的 `vpdpbusd` 在 Meteor Lake 上已否证，
+> 但 AVX-512 VNNI 的 zmm `vpdpbusd` 已在 x86-64 AVX-512 主机上实现并接线（COMPLETED_NOTES
+> §4.82，与 AVX2 逐位一致，微基准 0.98-1.13×）。剩下的目标是 `avxvnniint8` 的
+> `vpdpbssd`（见下方"待做"）。
 
 **原始目标**：在 `q8_0/avx2.rs` 的 int8 dot（`_mm256_maddubs_epi16` → `_mm256_madd_epi16`）
 基础上用 AVX-VNNI 缩成 1 条指令，预期 1.3-1.5×。
@@ -7182,6 +7182,14 @@ int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**
 触发；`avx2.rs` / `avxvnni.rs` real-model 测试的输入生成已改到契约内（原来 `(i as i8)`
 会造出 -128，且此前因模型路径 `../models/...` 在本机从未真正跑过）。
 
+**2026-12-29 更新（本机 x86-64 AVX-512 主机）**：AVX-512 VNNI（zmm
+`_mm512_dpbusd_epi32`）已实现并接入 Q8_0 dispatch（`src/ops/kernel/q8_0/avx512vnni.rs`，
+见 COMPLETED_NOTES §4.82）。与 AVX2 逐位一致；release-fast 单线程 50 次均值的
+`zmm/avx2` 为 0.98-1.13×（五个 Qwen3 形状），收益很小。同机复测 ymm 版
+`avxvnni.rs` 反而比 AVX2 快 1.08-1.24×，与 Meteor Lake 的 0.42-0.47× 相反 ⇒ 更加说明
+plain AVX-VNNI 的 A/B 结果依机型而变，不能为了一台机器全局接线；仍需在
+`avxvnniint8` 目标机上实测后再决定 `vpdpbssd` 路径。
+
 **待做（开放项，非否决）**：`avxvnniint8` 路径（`_mm256_dpbssd_epi32`，signed×signed
 直接点积）——去掉 2 条 sign fixup、horizontal add 缩 1 条、无 -128 边角，结构上就是
 原条目想要的收益。按机型分两档：
@@ -7189,7 +7197,7 @@ int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**
 | 机型 | CPUID | 应做的 kernel |
 |---|---|---|
 | **Arrow Lake / Lunar Lake**（消费端，无 AVX-512） | `avxvnniint8` | ymm `_mm256_dpbssd_epi32` —— 那里**唯一可用的单指令 int8 dot**，原条目的预期收益在这档成立 |
-| Granite Rapids / Zen 5 | `avxvnniint8` + AVX-512 | zmm `_mm512_dpbssd_epi32`（2× lane 宽），优于 ymm 版；即上方 SIMD 表中 AVX-512VNNI 未接线行的延伸 |
+| Granite Rapids / Zen 5 | `avxvnniint8` + AVX-512 | zmm `_mm512_dpbssd_epi32`（2× lane 宽），优于 ymm 版；即上方 SIMD 表中 Q8_0 zmm VNNI 内核的 avxvnniint8 延伸（去掉 sign fixup） |
 
 前置条件：本机（Meteor Lake）无法验证 `avxvnniint8`，需要一台目标机型实跑 parity
 测试（复用 `avxvnni.rs` 的 3 测试模板：uniform / ±127 极端值 / 真实权重）通过后才能接

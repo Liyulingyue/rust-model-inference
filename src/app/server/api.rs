@@ -9,6 +9,7 @@ mod stop;
 mod template_text_tests;
 mod think;
 pub mod tools;
+mod video_input;
 
 use protocol::{Message, Request, SamplingSupport};
 use serde_json::{json, Value};
@@ -408,6 +409,7 @@ struct PromptResult {
     input_tokens: usize,
     ids: Vec<u32>,
     images: Vec<Vec<u8>>,
+    video: Option<Arc<crate::ops::generation_runtime::VideoInput>>,
 }
 
 fn parse_request(
@@ -446,7 +448,11 @@ fn sampling_support(capability: RankedSampling) -> SamplingSupport {
     }
 }
 
-async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u16, String)> {
+async fn prompt(
+    state: &AppState,
+    request: &Request,
+    video_url: Option<String>,
+) -> Result<PromptResult, (u16, String)> {
     if let Backend::UnlimitedOcr(native) = state.model.as_ref() {
         return ocr::prepare(&native.model, request).map_err(|e| (400, e));
     }
@@ -489,6 +495,23 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
                 },
             );
         }
+        let video = if let Some(url) = video_url {
+            if !has_vision {
+                return Err((400, "Wall-Brain video requires --mmproj".into()));
+            }
+            if messages.iter().any(|m| !m.images.is_empty()) {
+                return Err((400, "use separate requests for images and video".into()));
+            }
+            let video = video_input::decode(&url).map_err(|e| (400, e))?;
+            let user = messages
+                .last_mut()
+                .ok_or((400, "missing user turn".to_string()))?;
+            user.text = crate::models::wall_brain::user_prompt(&user.text, 0, Some(&video))
+                .map_err(|e| (400, e))?;
+            Some(Arc::new(video))
+        } else {
+            None
+        };
         let (ids, images) = tools::build_prompt(
             &*source,
             &tokenizer,
@@ -502,6 +525,12 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
         )
         .map_err(|e| (400, e))?;
         let mut input_tokens = ids.len();
+        if let Some(video) = video.as_deref() {
+            input_tokens = crate::models::wall_brain::Plan::new(&ids, &images, Some(video))
+                .map_err(|e| (400, e))?
+                .ids
+                .len();
+        }
         if arch == "mage_vl" {
             if images.is_empty() {
                 if ids.contains(&crate::models::mage_vl::IMAGE) {
@@ -544,16 +573,17 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
             runtime
                 .validate_temperature(request.temperature)
                 .map_err(|error| (400, error))?;
-            if let Some(expanded) = runtime
-                .preflight_prompt(&ids, &images, request.max_tokens)
-                .map_err(|error| (400, error))?
-            {
-                input_tokens = expanded;
+            if video.is_none() {
+                input_tokens = runtime
+                    .preflight_prompt(&ids, &images, request.max_tokens)
+                    .map_err(|error| (400, error))?
+                    .unwrap_or(input_tokens);
             }
         }
         Ok(PromptResult {
             ids,
             images,
+            video,
             input_tokens,
         })
     })
@@ -692,11 +722,24 @@ async fn handle(
     protocol: Protocol,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let Json(body) = match body {
+    let Json(mut body) = match body {
         Ok(body) => body,
         Err(rejection) => {
             return error(protocol, rejection.status().as_u16(), rejection.body_text())
         }
+    };
+    let video_url = if matches!(protocol, Protocol::Chat)
+        && state
+            .model
+            .text_backend()
+            .is_some_and(|t| crate::models::wall_brain::is_model(t.source.as_ref()))
+    {
+        match video_input::take_url(&mut body) {
+            Ok(url) => url,
+            Err(e) => return error(protocol, 400, e),
+        }
+    } else {
+        None
     };
     let mut request = match parse_request(&state, protocol, &body, true) {
         Ok(r) => r,
@@ -716,7 +759,7 @@ async fn handle(
             )
         }
     };
-    let prepared = match prompt(&state, &request).await {
+    let prepared = match prompt(&state, &request, video_url).await {
         Ok(prompt) => prompt,
         Err((status, e)) => return error(protocol, status, e),
     };
@@ -831,7 +874,7 @@ async fn count_tokens(
     if let Err((status, e)) = resolve(&state, Protocol::Anthropic, &mut request) {
         return error(Protocol::Anthropic, status, e);
     }
-    match prompt(&state, &request).await {
+    match prompt(&state, &request, None).await {
         Ok(prompt) => Json(serde_json::json!({"input_tokens":prompt.input_tokens})).into_response(),
         Err((status, e)) => error(Protocol::Anthropic, status, e),
     }
@@ -990,7 +1033,7 @@ fn generate(
             seed: request.seed,
         },
         images: prompt.images.clone(),
-        video: None,
+        video: prompt.video.clone(),
     };
     let generation = runtime.generate(&generation_request, &mut sink)?;
     let completion_tokens = generation.token_ids.len();

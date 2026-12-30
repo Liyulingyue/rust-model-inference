@@ -148,10 +148,16 @@ jobs:
 
   python:
     name: Python tool tests
-    # `tools/` holds 106 test files and the CI named 25 of them. The other
-    # 81 were never run, and some of them were red -- nobody knew, because
-    # nothing had run them since they were written. The list is frozen in
-    # `scripts/ci-python-suite.sh`, which now covers all 81.
+    # `tools/` held 106 test files on 2026-12-12 and the CI named 25 of
+    # them. The other 81 were never run, and some of them were red -- nobody
+    # knew, because nothing had run them since they were written. The list
+    # is frozen in `scripts/ci-python-suite.sh`.
+    #
+    # Re-measured 2026-12-29: `tools/` holds 127 test files and the script
+    # covers all 127 of them. The 13 that were missing before that date are
+    # in now. `scripts/tools_test_audit.py --check` is the gate that keeps
+    # it that way: a new test file under `tools/` that nobody adds to the
+    # list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -184,6 +190,12 @@ jobs:
           target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors onnx==1.23.2 pillow scipy einops transformers==5.2.0
           target/python-ci-venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
           CI_PYTHON=target/python-ci-venv/bin/python scripts/ci-python-suite.sh
+      # The list in the script above is explicit, so it is a list nobody
+      # checks -- a new test file under `tools/` would simply never run.
+      # The audit compares the list against the tree and fails when they
+      # disagree.
+      - name: Every tools/ test file is in the CI list
+        run: python3 scripts/tools_test_audit.py --check
 
   fmt:
     name: Rustfmt
@@ -244,6 +256,82 @@ jobs:
       - uses: actions/checkout@v4
       - name: The roadmap keeps its own rules
         run: python3 scripts/todo_audit.py --check
+
+  ggml-audit:
+    name: ggml ledger audit
+    # `docs/develop/GGML_PARITY_BOUNDARY.md` keeps a table of the `_ggml`
+    # functions -- the ones that reproduce llama.cpp / ggml's accumulation
+    # structure -- and states its own rule: "表里没有的 `_ggml` 函数一律视为
+    # 未登记". That rule was enforced by hand, so the table drifted: it
+    # claimed 55 functions in 18 files while the code had 41 in 17, three
+    # production GELU functions were never registered, one registered
+    # function was a test helper, and two functions with the same name
+    # meant two different arithmetic in two different files.
+    #
+    # The check compares the table against the code and fails when they
+    # disagree -- in either direction, and on the location cells, which is
+    # how the same-name-different-meaning case shows up.
+    #
+    # Like the roadmap audit, this job reads a document; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request does
+    # not run it. Any change under `src/` does.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The `_ggml` ledger matches the code
+        run: python3 scripts/ggml_audit.py --check
+
+  arch-audit:
+    name: architecture registry audit
+    # The engine recognises `general.architecture` strings, and three
+    # hand-written lists used to describe that set. None of them matched the
+    # code: `ARCHITECTURE.md` §4 listed 17 names (three of which the loader
+    # rejects) while `src/core/loader.rs` accepted 46, `SUPPORTED_MODELS.md`
+    # carried a second list of 34 that disagreed with the first one on 17
+    # architectures, and `VULKAN.md` claimed 9 architectures with a vision
+    # path while `ComputePolicy::supports_vision` allows 11 -- it was
+    # missing `edgeinstant` and `qwen4exp`, i.e. it said two architectures
+    # that *do* take images would be rejected.
+    #
+    # The check compares the registry against the code in both directions,
+    # refuses a second copy of the list in another document, and checks the
+    # vision row against `supports_vision`.
+    #
+    # Like the two audits above, this job reads documents; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request does
+    # not run it. Any change under `src/` does -- which is the case that
+    # matters, because the code is what drifts.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The architecture registry matches the code
+        run: python3 scripts/arch_audit.py --check
+
+  oracle-scalar-audit:
+    name: oracle scalar build audit
+    # A "scalar oracle" is a llama.cpp / ggml build whose vector layers are
+    # all off, so it can be compared with the repository's `RMI_SCALAR=1`
+    # build check by check. On x86-64 that takes more than a flag: SSE2 is
+    # the baseline and ggml's own `<immintrin.h>` defines `__SSE2__` again,
+    # so the command-line `-U__SSE2__` is empty and the SSE2 branches --
+    # the vector-order LayerNorm and softmax reductions -- still compile in.
+    # The switch therefore has to happen in the source, and five builders
+    # used to carry their own copy of it while the rest had none.
+    #
+    # The check makes the switch live in exactly one place
+    # (`tools/oracle/shared/scalar_oracle.sh`), and makes every builder that
+    # still builds an SSE2 oracle an explicit, frozen entry with a reason.
+    #
+    # No toolchain: the script reads the build scripts as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The oracle builders use the shared scalar switch
+        run: python3 scripts/oracle_scalar_audit.py --check
 
   x86:
     name: x86 dispatch regressions
@@ -602,6 +690,18 @@ jobs:
             resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode \
             expert_window_reuses_one_layer_without_leaking_ranks_or_kv \
             device_sampling_matches_model_sampler_and_preserves_replay_logits
+      # The SenseNova Loop backend gate: the same synthetic fixture on the
+      # CPU and on the device. The two backends do not agree bit for bit --
+      # the device reduces the same sum in a different order -- so the gate
+      # is the answer (the same greedy token), the margin that decides it,
+      # and the model contract's tolerance. The fixture is synthetic, so it
+      # runs without the 9B weights.
+      - name: The SenseNova Loop device path agrees with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            the_device_path_agrees_with_the_cpu_on_every_loop_visit
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -676,6 +776,15 @@ jobs:
       # cooperative kernel disagreeing, which needs both in one comparison.
       - name: The K-quant shaders have no mode switch and no barrier in non-uniform flow
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_k_quant_shaders
+      # The device path is complete for every weight format the shaders
+      # cover, but two of them have no fast decode kernel: their row kernel
+      # reads the weight a byte at a time and there is no paired or
+      # cooperative kernel to fall back on. The notice that says so is
+      # driven by a table of which format does what, and the table is read
+      # off the shader sources so that it cannot drift away from the
+      # kernels it describes. No device is needed for either check.
+      - name: The slow decode formats are the ones whose row kernel reads bytes
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_slow
       # The K-quant shaders transcribe the shared order (the integers first,
       # then one multiply-add per super-block). The transcription is simulated
       # on the CPU and compared with the reference bit for bit, so a wrong

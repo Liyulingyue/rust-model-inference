@@ -16,18 +16,24 @@
 //! `ggml/src/ggml-cpu/simd-mappings.h` (`GGML_F32_STEP = 16`,
 //! `GGML_F32_EPR = 4`, `GGML_F32_ARR = 4`).
 
-/// ggml's `ggml_vec_dot_f32` over two contiguous F32 slices.
-pub fn dot_f32_ggml(x: &[f32], y: &[f32]) -> f32 {
+/// ggml's `ggml_vec_dot_f32` over two contiguous F32 slices -- the
+/// **aarch64** order (four 4-lane accumulators, a pairwise tree reduce),
+/// transcribed in scalar everywhere else.
+///
+/// The name says which order it is: the operator layer has its own
+/// `dot_f32_ggml` (the x86 AVX2 order), and the two are **not** the same
+/// arithmetic -- see `docs/develop/GGML_PARITY_BOUNDARY.md`.
+pub fn dot_f32_ggml_neon_order(x: &[f32], y: &[f32]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if crate::ops::has_neon() {
             // SAFETY: NEON is available (runtime probe) and the slices are
             // contiguous and equal length.
-            return unsafe { neon::dot_f32_ggml(x.as_ptr(), y.as_ptr(), x.len()) };
+            return unsafe { neon::dot_f32_ggml_neon_order(x.as_ptr(), y.as_ptr(), x.len()) };
         }
     }
-    scalar::dot_f32_ggml(x, y)
+    scalar::dot_f32_ggml_neon_order(x, y)
 }
 
 /// ggml's `ggml_vec_dot_f32` where `x[i * stride]` is the i-th element.
@@ -83,7 +89,7 @@ pub fn forward_f32_rows_ggml(
 /// structure and the pairwise reduce have to be reproduced.
 pub mod scalar {
     /// Contiguous ggml `ggml_vec_dot_f32` transcription.
-    pub fn dot_f32_ggml(x: &[f32], y: &[f32]) -> f32 {
+    pub fn dot_f32_ggml_neon_order(x: &[f32], y: &[f32]) -> f32 {
         let n = x.len();
         // Four vectors of four lanes, exactly like the NEON path.
         let mut sum = [[0.0f32; 4]; 4];
@@ -227,7 +233,7 @@ pub mod neon {
 
     /// Contiguous ggml `ggml_vec_dot_f32`.
     #[target_feature(enable = "neon")]
-    pub unsafe fn dot_f32_ggml(x: *const f32, y: *const f32, n: usize) -> f32 {
+    pub unsafe fn dot_f32_ggml_neon_order(x: *const f32, y: *const f32, n: usize) -> f32 {
         let np = n & !(16 - 1);
         let mut sum = [vdupq_n_f32(0.0); 4];
         let mut i = 0;

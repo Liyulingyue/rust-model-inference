@@ -102,8 +102,15 @@ impl<'a> F16Kernel<'a> {
     /// — the aligned projection differs from llama.cpp's by a relative L2 of
     /// 1.6e-3 with a cosine of 0.9999987, which is behaviourally
     /// indistinguishable, so the tower keeps the repository's own arithmetic
-    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill). This stays as
-    /// the opt-in entry point for a parity harness or a diagnostic.
+    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill).
+    ///
+    /// That measurement is a property of **that tower**, not of this
+    /// capability: a model whose pinned oracle is bit-exact (gemma4's is —
+    /// its own comment says a ~1e-7 drift would show up in the pre-softmax
+    /// logits) needs the upstream rounding. So the entry stays, and its
+    /// contract is pinned by a test
+    /// (`the_f16_ggml_projection_rounds_the_activation_to_f16`), the same
+    /// way `sum_sq_centered_f32_ggml` is kept for the same reason.
     fn forward_f32_rows_ggml(
         &self,
         input: &[f32],
@@ -290,6 +297,10 @@ impl<'a> Kernel for F16Kernel<'a> {
         }
     }
 
+    /// ggml-parity variant of `forward_prepared`.
+    ///
+    /// **Not the default, and no production caller uses it** — see
+    /// [`F16Kernel::forward_f32_rows_ggml`] for why the entry stays anyway.
     fn forward_prepared_ggml(
         &self,
         input_f32: &[f32],
@@ -447,7 +458,7 @@ impl<'a> Kernel for F16Kernel<'a> {
             // The model asked for the input order. The activation stays in F32
             // and the stored F16 weight widens to F32, so the dot matches the
             // reference instead of the F16×F16 contract.
-            super::ordered::ordered_batch(
+            super::ordered::ordered_batch_f16(
                 self.weight,
                 input,
                 output,
@@ -456,7 +467,6 @@ impl<'a> Kernel for F16Kernel<'a> {
                 n_tokens,
                 row_start,
                 row_end,
-                crate::ops::f16_to_f32,
             );
             return true;
         }
@@ -930,6 +940,38 @@ mod tests {
         F16Kernel::new(&weight).forward(&input, &mut output, 8, 1);
 
         assert!(output[0] > 8.002, "F32 activation was rounded to F16");
+    }
+
+    /// The ggml-parity projection **rounds the activation to F16 first**,
+    /// the way llama.cpp's `ggml_vec_dot_f16` does when the weight is F16 --
+    /// and that is the whole difference from the default path.
+    ///
+    /// The entry has no production caller (the Jina v5 Omni audio tower
+    /// measured the alignment to be worth nothing *for that tower*), but a
+    /// model whose pinned oracle is bit-exact needs the upstream rounding, so
+    /// the capability stays and this test is what pins its contract: the
+    /// ggml path's value is the F16-rounded one, the default path's is not.
+    #[test]
+    fn the_f16_ggml_projection_rounds_the_activation_to_f16() {
+        let weight = f16_bytes(&[f16::ONE; 8]);
+        // 1.0003 is not representable in F16: it rounds to 1.0 there.
+        let input = [1.0003f32; 8];
+        let mut ggml_output = [0.0f32];
+        let mut default_output = [0.0f32];
+
+        let kernel = F16Kernel::new(&weight);
+        kernel.forward_prepared_ggml(&input, &[], &[], None, &mut ggml_output, 8, 1, 0, 1);
+        kernel.forward(&input, &mut default_output, 8, 1);
+
+        assert_eq!(
+            ggml_output[0].to_bits(),
+            8.0f32.to_bits(),
+            "the ggml path must round the activation to F16 (8 * 1.0)"
+        );
+        assert!(
+            default_output[0] > 8.002,
+            "the default path must keep the F32 activation"
+        );
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

@@ -2695,10 +2695,17 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         if token_ids.is_empty() {
             return Err("Qwen3.5 classify prompt must contain at least one token".into());
         }
-        // Drive the full forward pass (this also produces the lm_head
-        // logits, which we discard — for the 0.8B NLI head the matmul
-        // is a 1024 × 1024 × 248320 step; cheap enough to throw away).
-        let _logits = self.step_with_tokens(token_ids, positions)?;
+        // Drive the full forward pass. Feature-only sessions skip the
+        // lm_head projection; legacy classifier sessions still produce and
+        // discard those logits.
+        // The Vulkan path only copies `normed_buf` when collection is
+        // requested. Without this flag a classifier running on the device
+        // reads the stale/zero host buffer and returns a constant score.
+        let previous_collect_hidden = self.mtp_collect_hidden;
+        self.mtp_collect_hidden = true;
+        let stepped = self.step_with_tokens(token_ids, positions);
+        self.mtp_collect_hidden = previous_collect_hidden;
+        let _logits = stepped?;
         // The classification head expects the **last non-pad token**'s
         // hidden state (HF `modeling_openjev.py` does the same thing via
         // `attention_mask.sum(1) - 1`). `Qwen35Session::last_hidden(N)`

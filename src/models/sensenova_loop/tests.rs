@@ -273,6 +273,25 @@ mod gpu_tests {
         }
     }
 
+    /// The largest difference between two vectors, and how many of their
+    /// values are not the same bits.
+    fn backend_difference(actual: &[f32], expected: &[f32]) -> (f32, usize) {
+        assert_eq!(actual.len(), expected.len());
+        let mut max_abs = 0.0f32;
+        let mut differing = 0usize;
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                actual.is_finite() && expected.is_finite(),
+                "at {index}: not finite"
+            );
+            max_abs = max_abs.max((actual - expected).abs());
+            if actual.to_bits() != expected.to_bits() {
+                differing += 1;
+            }
+        }
+        (max_abs, differing)
+    }
+
     #[test]
     fn full_graph_shader_prefill_decode_cache_and_reset_allows_software_icd() {
         check_shader_graph(false);
@@ -383,6 +402,127 @@ mod gpu_tests {
                 assert_ne!(conv[1], conv[3]);
             }
         }
+    }
+
+    /// The backend gate: the same fixture on the CPU and on the device.
+    ///
+    /// The oracle's gate table asks the two backends for **the same bits** on
+    /// every visit. They do not give them, and the reason is in the code: the
+    /// device path runs the *Fast* tier (`GpuPrecision::Fast`, the F32
+    /// 64-lane tree) while the host reduces with the AVX2 eight-lane tree, so
+    /// the same sum is added in a different order. The Loop then visits every
+    /// physical layer twice, so the two divergences meet in one state.
+    ///
+    /// What is reachable is what this test pins: the two backends pick the
+    /// **same token** at every step, the winner's margin is wide compared
+    /// with the measured difference, and the numbers stay inside the model
+    /// contract's tolerance. The bit difference is counted and reported, so a
+    /// drift shows up in the log instead of staying silent.
+    ///
+    /// The fixture is synthetic, so it runs without the 9B weights and
+    /// without a physical GPU: CI runs it on Lavapipe.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_device_path_agrees_with_the_cpu_on_every_loop_visit() {
+        crate::ops::enable_gpu();
+        let context = crate::ops::get_vulkan_context().expect("a Vulkan device");
+        let mut cpu_model = tiny_loop_model();
+        let mut gpu_model = tiny_loop_model();
+        let cfg = gpu_model.trunk.config.clone();
+        let capacity = 8;
+        let mut cpu = HybridSession::new_with_compute(
+            &mut cpu_model,
+            capacity,
+            3,
+            Arc::new(ComputePool::new(1)),
+            ComputePolicy::Cpu,
+        )
+        .unwrap();
+        let mut gpu = Qwen35VulkanSession::try_new_rows_with_routing(
+            &gpu_model.trunk,
+            capacity,
+            3,
+            context,
+            Some(StreamRouting {
+                plan: &gpu_model.plan,
+                settings: &gpu_model.settings,
+                routers: &gpu_model.routers,
+                rope: None,
+            }),
+            0,
+            false,
+        )
+        .unwrap()
+        .expect("the tiny SenseNova loop must be supported on the device");
+        let mut kv = KvCache::new_f32(cfg.n_layer_impl(), capacity, cfg.n_embd_gqa());
+        let mut conv = cpu.scratch().conv_states.clone();
+        let mut ssm = cpu.scratch().ssm_states.clone();
+        let kv_stride = cfg.n_embd_head() * cfg.n_head_kv;
+        // Four greedy steps. Each step runs the whole plan -- physical
+        // layers 0 and 1, each visited twice -- and the token the CPU picked
+        // is fed back into both backends, so the gate is about the answers
+        // and not about one forward pass.
+        let mut token = 3u32;
+        let mut max_logit = 0.0f32;
+        let mut max_state = 0.0f32;
+        let mut min_margin = f32::INFINITY;
+        let mut differing = 0usize;
+        for step in 0..4 {
+            let tokens = [token];
+            let positions = [[step, step + 3, 2 * step + 7, 0]];
+            let input = cpu.embed_tokens(&tokens).unwrap();
+            let expected = cpu.step_with_tokens(&tokens, &positions).unwrap();
+            let result = gpu.forward_chunk(&input, step, &positions, 1).unwrap();
+            let (gap, bits) = backend_difference(result.logits, &expected);
+            max_logit = max_logit.max(gap);
+            differing += bits;
+            close(result.logits, &expected);
+            let greedy = crate::ops::sampling::argmax(&expected);
+            let margin = expected[greedy]
+                - expected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &value)| (index != greedy).then_some(value))
+                    .fold(f32::NEG_INFINITY, f32::max);
+            min_margin = min_margin.min(margin);
+            // The winner has to be decided: its margin is wide compared with
+            // the measured difference, and wide in absolute terms too, so a
+            // near tie cannot pass as an agreement.
+            assert!(
+                margin > 1e-3 && margin > gap * 10.0,
+                "step {step}: the winner is only {margin:e} ahead and the backends differ \
+                 by {gap:e}, so the token is not decided"
+            );
+            assert_eq!(
+                crate::ops::sampling::argmax(result.logits),
+                greedy,
+                "step {step}: the device picked another token"
+            );
+            commit_shadow_state_chunk(
+                &mut kv,
+                &mut conv,
+                &mut ssm,
+                step,
+                1,
+                capacity,
+                kv_stride,
+                result.k_delta,
+                result.v_delta,
+                result.conv_state,
+                result.ssm_state,
+            )
+            .unwrap();
+            gpu.commit_token();
+            let (state_gap, _) = backend_difference(&shadow_state(&kv, &conv, &ssm), &state(&cpu));
+            max_state = max_state.max(state_gap);
+            close(&shadow_state(&kv, &conv, &ssm), &state(&cpu));
+            token = greedy as u32;
+        }
+        println!(
+            "SenseNova Loop backend gate: max logit gap {max_logit:e}, max state gap \
+             {max_state:e}, smallest winner margin {min_margin:e}, {differing} of the \
+             compared values differ in their bits"
+        );
     }
 
     #[cfg(feature = "parity-trace")]
