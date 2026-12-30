@@ -122,8 +122,12 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   `nemotron3_nano`、`jina_bert_v2`、`holo4`、`intern_decision`、`physbrain`、
   `pr169`、`zdt`、`qwen35`、`sage_a15`、`gemma4`（文本 + 音频）、`mellum`、
   `qwen_drive`、`dory`、`holo4/27b`、`minicpm5_moe`、`minicpmv`、`ovisocr3`、
-  `qwen3_tts`、`ernie_image`、`longcat`、`qwen_image_2_1`、`z_image`
-  都从它取标志 ⇒ 再抄一份就会漂。
+  `qwen3_tts`、`ernie_image`、`longcat`、`qwen_image_2_1`、`z_image`、
+  `lfm2moe` 都从它取标志 ⇒ 再抄一份就会漂。
+  **helper 的标志拼法有三种**（MSVC / clang / gcc ✓）：MSVC 那一套是
+  `/U__ARM_NEON /DGGML_RMI_NO_SSE2 /fp:precise` + `/Qvec-` ✓，
+  gcc/clang 那一套是 `-U__ARM_NEON -DGGML_RMI_NO_SSE2 -ffp-contract=off` +
+  `-fno-tree-vectorize` / `-fno-vectorize -fno-slp-vectorize` ✓。
   **实测**（2026-12-29，x86-64 / gcc，pin `749f688f`）：预处理后的 TU 里
   `ggml_vec_cvar_f32` 与 `ggml_vec_soft_max_f32` 的 SIMD 调用数
   **标量模式 0 / 0，SSE2 模式 10 / 9** ⇒ 标量模式真的是标量。
@@ -136,10 +140,9 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   builder 自己那份 ISA 列表可以留着（全是 `=OFF` ⇒ 取并集 ⇒ 只可能更严 ✓）。
   **还有哪些脚本在 x86 上编的是 SSE2 oracle**：`scripts/oracle_scalar_audit.py`
   现在是这件事的机器对账（CI 里跑）。名单与理由写在脚本的 `EXCEPTIONS` 里：
-  `iq_types` / `lfm2moe`。
-  `iq_types` 是**故意**按主机 ISA 构建的（比的就是同 ISA 的 kernel ✓），不改。
-  `lfm2moe` 的标志是 MSVC 那一套（`/fp:precise`）⇒ 共享 helper 的 GCC 风格标志
-  套不上。
+  `iq_types`。
+  `iq_types` 是**故意**按主机 ISA 构建的（`GGML_NATIVE=ON` ⇒ 比的就是同 ISA 的
+  kernel ✓），不改。
   这些脚本的记录多半是在 aarch64 上取的（那里没有 SSE2 层）⇒ 记录本身不因此失效，
   但**在 x86 上复跑它们得不到同样的位级结论**。
   **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,

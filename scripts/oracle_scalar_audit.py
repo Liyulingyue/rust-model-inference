@@ -76,13 +76,10 @@ HELPER = "shared/scalar_oracle.sh"
 # builder onto the shared helper, not to extend this list.
 EXCEPTIONS: dict[str, str] = {
     "tools/oracle/iq_types/build.sh": (
-        "deliberately built for the host's own ISA (the comparison is against "
-        "the same-ISA kernel); recorded on aarch64, an SSE2 oracle on x86-64"
-    ),
-    "tools/oracle/lfm2moe/build_lfm2moe_oracle.sh": (
-        "its flags are the MSVC spelling (`/fp:precise`), so the shared "
-        "helper's GCC-style flags do not fit it; recorded on aarch64, an SSE2 "
-        "oracle on x86-64"
+        "deliberately built for the host's own ISA (`GGML_NATIVE=ON`): the "
+        "comparison is against llama.cpp's kernel of the *same* architecture, "
+        "so on x86-64 it calls the x86 AVX2 kernel and on aarch64 the ARM "
+        "NEON one -- see tools/oracle/iq_types/README.md"
     ),
 }
 
@@ -145,7 +142,7 @@ def main(argv: list[str]) -> int:
         if uses_helper(text):
             state = "scalar (shared helper)"
         else:
-            state = "SSE2 on x86-64"
+            state = "not on the shared helper"
             if rel not in EXCEPTIONS:
                 problems.append(
                     f"{rel}: builds ggml without {HELPER}; add it to EXCEPTIONS "
@@ -198,8 +195,8 @@ def main(argv: list[str]) -> int:
             f"oracle_scalar_audit: {len(census)} oracle builders, "
             f"{sum(1 for _, state in census if state.startswith('scalar'))} "
             f"on the shared scalar helper, "
-            f"{sum(1 for _, state in census if state.startswith('SSE2'))} "
-            "still building an SSE2 oracle on x86-64"
+            f"{sum(1 for _, state in census if state.startswith('not'))} "
+            "not on the shared scalar helper"
         )
         return 0
 

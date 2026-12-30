@@ -67,7 +67,26 @@ if [ "$mode" != scalar ]; then
     exit 0
 fi
 
-cflags="-U__ARM_NEON -U__ARM_NEON__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
+# The flag spellings are compiler-specific, and there are three of them:
+# MSVC (`cl.exe`), clang (including clang-cl) and gcc.
+#
+# * MSVC: `/U__ARM_NEON` undefines a macro, `/DGGML_RMI_NO_SSE2` defines one,
+#   and `/fp:precise` is MSVC's "keep the FP order, do not contract `a*b+c`
+#   into FMA" -- the same contract as gcc's `-ffp-contract=off`;
+# * clang and gcc: the same three things with the `-` spelling.
+#
+# The MSVC spelling is not decoration: `tools/oracle/lfm2moe` recorded its
+# parity on an MSVC machine, and its build script used to hardcode
+# `/fp:precise` unconditionally -- which gcc rejects, so the script could not
+# build anywhere else at all.
+#
+# clang-cl is *not* the MSVC spelling: it prints "Target: ...-msvc" but it
+# accepts the gcc-style flags, which is what it gets here.
+if "${CC:-cc}" --version 2>&1 | grep -qi "Microsoft"; then
+    cflags="/U__ARM_NEON /U__ARM_NEON__ /DGGML_RMI_NO_SSE2 /fp:precise"
+else
+    cflags="-U__ARM_NEON -U__ARM_NEON__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
+fi
 # No `-U__SSE2__` here on purpose.
 #
 # It used to be needed before the source switch existed: the flag alone could
@@ -83,9 +102,13 @@ cflags="-U__ARM_NEON -U__ARM_NEON__ -DGGML_RMI_NO_SSE2 -ffp-contract=off"
 # fails ("MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled") and every
 # builder that needs an mtmd tool cannot compile.
 #
-# The auto-vectorizer flags are compiler-specific: clang and gcc spell them
-# differently.
-if "${CC:-cc}" --version | grep -qi clang; then
+# The auto-vectorizer flags are compiler-specific: clang, gcc and MSVC each
+# spell them differently. MSVC's `/Qvec-` turns the auto-vectorizer off (it
+# is on by default at `/O2`); gcc's is `-fno-tree-vectorize`; clang's is
+# `-fno-vectorize -fno-slp-vectorize`.
+if "${CC:-cc}" --version 2>&1 | grep -qi "Microsoft"; then
+    autovec="/Qvec-"
+elif "${CC:-cc}" --version 2>&1 | grep -qi clang; then
     autovec="-fno-vectorize -fno-slp-vectorize"
 else
     autovec="-fno-tree-vectorize"
