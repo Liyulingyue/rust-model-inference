@@ -51,6 +51,7 @@ impl Qwen4DraftState {
                 &mut self.scratch,
                 pool,
                 false,
+                None,
             )?;
             prev = current;
         }
@@ -68,6 +69,7 @@ impl Qwen4DraftState {
         mut token: u32,
         n: usize,
         pool: &ComputePool,
+        mut head: Option<&mut Option<crate::vulkan::qwen4::VulkanOutput>>,
     ) -> Result<Vec<u32>, String> {
         let mut hidden = self.pending.clone();
         let mut proposals = Vec::with_capacity(n);
@@ -81,6 +83,7 @@ impl Qwen4DraftState {
                     &mut self.scratch,
                     pool,
                     true,
+                    head.as_mut().map(|head| &mut **head),
                 )?
                 .ok_or("Qwen4 MTP did not return its draft logits")?;
             token = argmax(&draft.logits) as u32;
@@ -191,7 +194,15 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 );
             }
             let mut batch = vec![bonus];
-            batch.extend(draft.propose(self.model.trunk(), bonus, n, &self.pool)?);
+            // The draft's vocabulary projection goes to the device when the
+            // session has a head for it. The head lives in the session's
+            // scratch and the draft has one of its own, so it is handed
+            // over for the duration of the draft.
+            #[cfg(feature = "vulkan")]
+            let head = self.scratch.qwen4.as_mut().map(|q| &mut q.vulkan_output);
+            #[cfg(not(feature = "vulkan"))]
+            let head: Option<&mut Option<crate::vulkan::qwen4::VulkanOutput>> = None;
+            batch.extend(draft.propose(self.model.trunk(), bonus, n, &self.pool, head)?);
             self.verify_qwen4_mtp(&mut draft, batch)
         })();
         self.qwen4_draft = Some(draft);
@@ -401,7 +412,7 @@ mod tests {
             }
             let mut draft = test.qwen4_draft.take().unwrap();
             draft
-                .propose(test.model.trunk(), bonus, batch.len() - 1, &pool)
+                .propose(test.model.trunk(), bonus, batch.len() - 1, &pool, None)
                 .unwrap();
             let verified = test.verify_qwen4_mtp(&mut draft, batch).unwrap();
             assert_eq!(verified.accepted, take);
@@ -425,6 +436,7 @@ mod tests {
                     &mut draft.scratch,
                     &pool,
                     true,
+                    None,
                 )
                 .unwrap()
                 .unwrap();
@@ -439,6 +451,7 @@ mod tests {
                     &mut fresh.scratch,
                     &pool,
                     true,
+                    None,
                 )
                 .unwrap()
                 .unwrap();
@@ -474,7 +487,8 @@ mod tests {
                     &mut full.kv,
                     &mut full.scratch,
                     &pool,
-                    true
+                    true,
+                    None
                 )
                 .unwrap()
                 .is_some());
@@ -486,7 +500,8 @@ mod tests {
                     &mut replay.kv,
                     &mut replay.scratch,
                     &pool,
-                    false
+                    false,
+                    None
                 )
                 .unwrap()
                 .is_none());
@@ -499,7 +514,16 @@ mod tests {
         let final_hidden = hidden(5);
         let eval = |d: &mut Qwen4DraftState| {
             trunk
-                .forward_qwen4_mtp(6, &final_hidden, 5, &mut d.kv, &mut d.scratch, &pool, true)
+                .forward_qwen4_mtp(
+                    6,
+                    &final_hidden,
+                    5,
+                    &mut d.kv,
+                    &mut d.scratch,
+                    &pool,
+                    true,
+                    None,
+                )
                 .unwrap()
                 .unwrap()
         };

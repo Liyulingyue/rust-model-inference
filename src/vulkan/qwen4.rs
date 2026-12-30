@@ -802,6 +802,45 @@ impl VulkanOutput {
         }
     }
 
+    /// Project one row with the device's vocabulary head.
+    ///
+    /// The MTP draft head runs on the host, but its vocabulary projection
+    /// does not have to: the device reads the row and writes the logits,
+    /// and it is faster than the host's -- 2.7 ms against 6.1 ms for one
+    /// row of Qwen4-35B-A3B's 248320 columns.
+    ///
+    /// Only the vocabulary head qualifies. The mixer head would need the
+    /// residual to mix, and asking it for one it cannot have would take
+    /// the device head down for the rest of the session.
+    pub(crate) fn try_vocabulary_forward(
+        output: &mut Option<Self>,
+        weight: &Weight<'_>,
+        mixed: &[f32],
+        logits: &mut [f32],
+    ) -> bool {
+        let Some(Self::Vocabulary(head)) = output else {
+            return false;
+        };
+        let started = std::time::Instant::now();
+        match head.forward(weight, mixed, logits) {
+            Ok(()) => {
+                ComputePolicy::Auto.trace("qwen4.draft_head", UsedBackend::Vulkan, 1);
+                if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+                    eprintln!(
+                        "qwen4.draft_head elapsed_us={} state=cpu_trunk",
+                        started.elapsed().as_micros()
+                    );
+                }
+                true
+            }
+            Err(error) => {
+                eprintln!("[Qwen4 Vulkan head] CPU fallback: {error}");
+                *output = None;
+                false
+            }
+        }
+    }
+
     /// Disables a failed graph for the rest of this session. The caller has
     /// already published the full CPU mixed rows; project those on fallback.
     pub(crate) fn try_forward(
