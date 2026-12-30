@@ -4586,6 +4586,13 @@ pub(crate) struct Conv3dRuntime {
 /// The weights of a workgroup are read once, so a wider tile of tokens
 /// reads them fewer times; the shader and the dispatch have to agree on the
 /// numbers, so they live here.
+///
+/// The tile's token count cannot grow past four token groups: the shader
+/// picks a lane's tokens with `4 * (tg + 4 * q)`, and that is only a
+/// bijection while there are four groups (eight groups make two pairs of
+/// lanes write the same tokens and leave the others unwritten). A wider
+/// tile needs `4 * (tg * (TN / 4) + q)` in the shader's read and its write,
+/// and it measured slower anyway (see COMPLETED_NOTES).
 const CONV3D_CHANNELS: usize = 64;
 const CONV3D_TOKENS: usize = 64;
 
