@@ -139,8 +139,8 @@ const WAN_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_gelu_
 /// The host adds the bias and then applies its GELU; the kernel does the
 /// same, so the values are the host's values.
 const WAN_FFN_ACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_ffn_act.spv");
-const Q4_K_TILE_TOKENS: usize = 16;
-const Q4_K_TILE_COLS: usize = 64;
+const Q4_K_TILE_TOKENS: usize = 64;
+const Q4_K_TILE_COLS: usize = 128;
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
 const IQ2_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xxs_matmul.spv");
 const IQ2_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xs_matmul.spv");
@@ -262,6 +262,8 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_add_transposed.spv");
 /// The cooperative Q8_0 kernel reading the activation straight from the
 /// arena, instead of staging it in shared memory first.
+const ATTENTION_ONLINE_MULTI_F16_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/attention_online_multi_f16.spv");
 const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
 /// The cooperative Q8_0 kernel that issues the weight read before it stages
@@ -493,6 +495,10 @@ const Q8_MATMUL_COOPERATIVE_DIRECT: usize = FLOAT_MATMUL_SMALL_WIDE + 1;
 /// The cooperative Q8_0 kernel that prefetches the weight before it stages
 /// the activation. Appended after the direct one, for the same reason.
 const Q8_MATMUL_COOPERATIVE_PREFETCH: usize = FLOAT_MATMUL_SMALL_WIDE + 2;
+/// The online attention kernel whose queries are staged as F16.
+///
+/// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
+const ATTENTION_ONLINE_MULTI_F16: usize = Q8_MATMUL_COOPERATIVE_PREFETCH + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -725,6 +731,13 @@ pub(crate) const ONLINE_WARPS: usize = 1;
 pub(crate) const ONLINE_QUERIES: usize = 16;
 pub(crate) const ONLINE_MULTI_WARPS: usize = 6;
 pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
+/// The F16-query kernel's shape.
+///
+/// Its queries are staged as F16, so the workgroup memory per query is half
+/// what it is in the F32 kernel, and the workgroup owns ten warps of eight
+/// queries instead of six.
+pub(crate) const ONLINE_MULTI_F16_WARPS: usize = 10;
+pub(crate) const ONLINE_MULTI_F16_QUERIES: usize = 8;
 
 /// The workgroup memory the online kernel needs.
 ///
@@ -732,7 +745,18 @@ pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 /// are shared by every warp of the workgroup.
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
-    group * 128 * 4 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
+    // The query stage is F32 (32 vec4 per query, 512 bytes), the scores are
+    // 32 keys of F32 (128 bytes) and the scalars are four floats.
+    group * 32 * 16 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
+}
+
+/// The workgroup memory the F16-query kernel needs.
+///
+/// Its query stage is F16, so a query takes half the memory it takes in the
+/// F32 kernel, and a workgroup can own more queries.
+pub(crate) fn online_shared_bytes_f16(warps: usize, queries: usize) -> usize {
+    let group = warps * queries;
+    group * 16 * 16 + 1032 * 16 + group * 32 * 4 + group * 4 * 4
 }
 
 /// The workgroup memory the external F32 KV attention needs.
@@ -771,6 +795,9 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
         ATTENTION_ONLINE => online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES) as u32,
         ATTENTION_ONLINE_MULTI => {
             online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32
+        }
+        ATTENTION_ONLINE_MULTI_F16 => {
+            online_shared_bytes_f16(ONLINE_MULTI_F16_WARPS, ONLINE_MULTI_F16_QUERIES) as u32
         }
         // The wide kernel and the Qwen3.5 one are the same shader source.
         ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
@@ -1055,6 +1082,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "float_matmul_small_wide",
     "q8_matmul_cooperative_direct",
     "q8_matmul_cooperative_prefetch",
+    "attention_online_multi_f16",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1312,6 +1340,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     FLOAT_MATMUL_SMALL_WIDE_SHADER,
     Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
     Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
+    ATTENTION_ONLINE_MULTI_F16_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -6151,6 +6180,18 @@ impl AttentionRuntime {
         output: &mut [f32],
         spec: crate::ops::nn::AttentionSpec,
     ) -> Result<(), VulkanError> {
+        self.forward_noncausal_tiled_inner(q, k, v, output, spec, false)
+    }
+
+    fn forward_noncausal_tiled_inner(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        f16_query: bool,
+    ) -> Result<(), VulkanError> {
         let query_len = product(
             "attention Q",
             &[spec.query_tokens, spec.query_heads, spec.head_dim],
@@ -6172,9 +6213,25 @@ impl AttentionRuntime {
                 query_tokens: query.len() / row_width,
                 ..spec
             };
-            self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0)?;
+            self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0, f16_query)?;
         }
         Ok(())
+    }
+
+    /// The same attention with the queries staged as F16.
+    ///
+    /// The kernel reads the key and value history once for eighty queries
+    /// instead of forty-eight, which is what the bandwidth bound attention
+    /// needs. The numbers are rounded to F16 on the way in.
+    pub(crate) fn forward_noncausal_tiled_f16_query(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+    ) -> Result<(), VulkanError> {
+        self.forward_noncausal_tiled_inner(q, k, v, output, spec, true)
     }
 
     pub(crate) fn forward_noncausal_tiled_with_math(
@@ -6203,7 +6260,7 @@ impl AttentionRuntime {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
-        self.forward_tile(q, k, v, output, spec, (window, grid), 0, true)
+        self.forward_tile(q, k, v, output, spec, (window, grid), 0, true, false)
     }
 
     /// Bidirectional attention with a token-distance band: query `p` sees the
@@ -6230,7 +6287,7 @@ impl AttentionRuntime {
                 "a banded attention is a distance inside one sequence".into(),
             ));
         }
-        self.forward_tile(q, k, v, output, spec, (0, 0), band, true)
+        self.forward_tile(q, k, v, output, spec, (0, 0), band, true, false)
     }
 
     fn forward_tile(
@@ -6243,6 +6300,7 @@ impl AttentionRuntime {
         (window, grid): (u32, u32),
         band: u32,
         upload_kv: bool,
+        f16_query: bool,
     ) -> Result<(), VulkanError> {
         let q_len = product(
             "attention Q",
@@ -6281,20 +6339,37 @@ impl AttentionRuntime {
             self.ops.write_f32(self.v, v)?;
         }
         let mut commands = TokenCommands::begin(self.ops.context)?;
-        self.ops.record_online_attention_banded(
-            &commands,
-            self.q,
-            self.k,
-            self.v,
-            self.output,
-            spec,
-            window,
-            grid,
-            band,
-            spec.query_heads * spec.head_dim,
-            false,
-            false,
-        )?;
+        if f16_query {
+            self.ops.record_online_attention_banded_f16_query(
+                &commands,
+                self.q,
+                self.k,
+                self.v,
+                self.output,
+                spec,
+                window,
+                grid,
+                band,
+                spec.query_heads * spec.head_dim,
+                false,
+                false,
+            )?;
+        } else {
+            self.ops.record_online_attention_banded(
+                &commands,
+                self.q,
+                self.k,
+                self.v,
+                self.output,
+                spec,
+                window,
+                grid,
+                band,
+                spec.query_heads * spec.head_dim,
+                false,
+                false,
+            )?;
+        }
         // The host reads the output out of the mapping right after the wait,
         // so the device's writes have to have reached the host by then.
         commands.host_reads_arena();
@@ -6323,6 +6398,7 @@ impl Qwen3Ops<'_> {
     ) -> Result<(), VulkanError> {
         self.record_online_attention_impl(
             commands, q, k, v, output, spec, window, grid, 0, q_stride, round_f16, kv_is_f16, None,
+            false,
         )
     }
 
@@ -6347,7 +6423,33 @@ impl Qwen3Ops<'_> {
     ) -> Result<(), VulkanError> {
         self.record_online_attention_impl(
             commands, q, k, v, output, spec, window, grid, band, q_stride, round_f16, kv_is_f16,
-            None,
+            None, false,
+        )
+    }
+
+    /// The same attention with the queries staged as F16.
+    ///
+    /// The kernel is its own pipeline: the queries are rounded to F16, so
+    /// the numbers are not the ones the F32 staging gives.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_online_attention_banded_f16_query(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+        band: u32,
+        q_stride: usize,
+        round_f16: bool,
+        kv_is_f16: bool,
+    ) -> Result<(), VulkanError> {
+        self.record_online_attention_impl(
+            commands, q, k, v, output, spec, window, grid, band, q_stride, round_f16, kv_is_f16,
+            None, true,
         )
     }
 
@@ -6367,6 +6469,7 @@ impl Qwen3Ops<'_> {
         round_f16: bool,
         kv_is_f16: bool,
         external: Option<(usize, OperatorBindings)>,
+        f16_query: bool,
     ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
         // The narrow kernel's workgroup shape. The shader bakes it in as a
@@ -6378,7 +6481,18 @@ impl Qwen3Ops<'_> {
         // cannot afford it takes the plain kernel.
         let (pipeline, queries_per_group, shared_bytes) = if spec.head_dim <= 128 {
             let multi = online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES);
-            if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
+            let f16_multi =
+                online_shared_bytes_f16(ONLINE_MULTI_F16_WARPS, ONLINE_MULTI_F16_QUERIES);
+            if f16_query && self.context.limits.max_compute_shared_memory_size >= f16_multi as u32 {
+                // The F16-query kernel owns more queries per workgroup, so it
+                // reads the key and value history fewer times. Its numbers
+                // are rounded to F16, which is why it is a separate pipeline.
+                (
+                    ATTENTION_ONLINE_MULTI_F16,
+                    ONLINE_MULTI_F16_WARPS * ONLINE_MULTI_F16_QUERIES,
+                    f16_multi,
+                )
+            } else if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
                 (
                     ATTENTION_ONLINE_MULTI,
                     ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES,
@@ -6804,6 +6918,7 @@ pub(crate) fn build_operator_pipelines(
                     && context.limits.max_compute_shared_memory_size
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
+                || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -6917,6 +7032,17 @@ pub(crate) fn build_operator_pipelines(
 fn f32_small_wide_supported(context: &VulkanContext) -> bool {
     context.limits.max_compute_work_group_invocations >= 256
         && context.limits.max_compute_work_group_size[0] >= 256
+}
+
+/// Whether the device can run the tiled weight-only projection's workgroup.
+///
+/// The tile is 128 columns wide, so every workgroup runs 128 threads. A
+/// device that cannot gets the placeholder, and the arena runs the ordinary
+/// compensated projection instead (the same decline the shared-memory gate
+/// above already produces for a device without the 24 KiB the tile stages).
+fn q4_k_tiled_workgroup_supported(context: &VulkanContext) -> bool {
+    context.limits.max_compute_work_group_invocations >= 128
+        && context.limits.max_compute_work_group_size[0] >= 128
 }
 
 /// The small float matmul shader reads one F32 word per weight in its
@@ -18095,9 +18221,9 @@ mod tests {
             };
             let element = match kind {
                 "float" | "int" | "uint" => 4,
-                "vec2" => 8,
-                "vec3" => 12,
-                "vec4" => 16,
+                "vec2" | "uvec2" => 8,
+                "vec3" | "uvec3" => 12,
+                "vec4" | "uvec4" => 16,
                 other => panic!("a shared declaration of an unknown type {other}: {line}"),
             };
             let mut elements = 1usize;
@@ -18541,6 +18667,11 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE_DIRECT,
                 "q8_matmul_cooperative_direct",
                 Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
+            ),
+            (
+                ATTENTION_ONLINE_MULTI_F16,
+                "attention_online_multi_f16",
+                ATTENTION_ONLINE_MULTI_F16_SHADER,
             ),
             (
                 QK_NORM_ROPE_INTERLEAVED,
@@ -24058,7 +24189,9 @@ mod tests {
             assert_eq!(sizes[name], bytes);
         }
         assert_eq!(sizes["CHUNK"] * 8, sizes["BLOCK_ELEMENTS"]);
-        assert_eq!(shader_shared_bytes(source, 64), 10 * 1024);
+        // Sixty-four tokens of activations and one hundred and twenty-eight
+        // columns of weights.
+        assert_eq!(shader_shared_bytes(source, 128), 24 * 1024);
     }
 
     /// The tiled weight-only kernel is one of the table's pipelines.
@@ -24093,7 +24226,15 @@ mod tests {
         // The unstaged cooperative kernel is appended after the wide float
         // matmul, so the tail of the table is those two.
         assert_eq!(FLOAT_MATMUL_SMALL_WIDE, Q8_MATMUL_COOPERATIVE_DIRECT - 1);
-        assert_eq!(Q8_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 2);
+        assert_eq!(
+            Q8_MATMUL_COOPERATIVE_DIRECT,
+            Q8_MATMUL_COOPERATIVE_PREFETCH - 1
+        );
+        assert_eq!(
+            Q8_MATMUL_COOPERATIVE_PREFETCH,
+            ATTENTION_ONLINE_MULTI_F16 - 1
+        );
+        assert_eq!(ATTENTION_ONLINE_MULTI_F16, OPERATOR_SHADERS.len() - 1);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_DIRECT],
             "q8_matmul_cooperative_direct"
@@ -24103,10 +24244,15 @@ mod tests {
             Q8_MATMUL_COOPERATIVE_PREFETCH,
             Q8_MATMUL_COOPERATIVE_DIRECT + 1
         );
-        assert_eq!(Q8_MATMUL_COOPERATIVE_PREFETCH, OPERATOR_SHADERS.len() - 1);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_PREFETCH],
             "q8_matmul_cooperative_prefetch"
+        );
+        // The F16-query attention is the last operator, and it is its own
+        // pipeline: its numbers are rounded to F16.
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_F16],
+            "attention_online_multi_f16"
         );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
@@ -24414,7 +24560,10 @@ mod tests {
     fn check_packed_tiles(kind: crate::GGMLType) {
         use super::*;
         let context = crate::vulkan::leaked_test_context();
-        let (tokens, width) = (33, 768);
+        // Sixty-five tokens are two tile blocks and a one-row tail, which
+        // is what the tile's token loop has to get right (the second block
+        // starts at a token base that is not zero).
+        let (tokens, width) = (65, 768);
         // Unequal output tails, including one matrix smaller than a tile.
         let cols = [65, 13, 129];
         let format = GpuWeightFormat::from_ggml_type(kind).unwrap();
@@ -24494,9 +24643,12 @@ mod tests {
         push[17] = elements as u32;
         push[11] = 129;
         push[13] = 3;
-        push[21] = 33;
+        push[21] = 65;
         let selected = |p: &[u32]| gpu.ops.tiled_weight_only_dispatch(bindings, p);
-        assert_eq!(selected(&push), Some((shader, [3, 1, 9])));
+        // Sixty-five rows are two token blocks, and the 129 columns are two
+        // column blocks, so the grid is two by one by two times the three
+        // groups.
+        assert_eq!(selected(&push), Some((shader, [2, 1, 6])));
         for index in [1, 17] {
             let mut invalid = push;
             invalid[index] /= 2;
@@ -24504,7 +24656,7 @@ mod tests {
         }
         push[21] = 15;
         assert_eq!(selected(&push), None);
-        push[21] = 16;
+        push[21] = 64;
         push[22] = 4;
         assert_eq!(selected(&push), None);
         push[22] = 0;

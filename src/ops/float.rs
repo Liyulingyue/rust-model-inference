@@ -674,6 +674,43 @@ pub fn all_finite(values: &[f32]) -> bool {
     values.iter().all(|value| value.is_finite())
 }
 
+/// Whether every value is finite, over the pool's threads.
+///
+/// A projection carries millions of values, and one thread walks them at a
+/// few gigabytes a second: the check was a quarter of the projections'
+/// time. The threads of the pool walk them together, and the answer is the
+/// one the single-threaded walk gives.
+pub fn all_finite_parallel(pool: &crate::core::thread_pool::ComputePool, values: &[f32]) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let workers = pool.n_threads();
+    if workers <= 1 || values.len() < 1 << 16 {
+        return all_finite(values);
+    }
+    let finite = AtomicBool::new(true);
+    let seen = &finite;
+    let chunk = values.len().div_ceil(workers);
+    let values_ptr = values.as_ptr();
+    let len = values.len();
+    pool.compute(move |worker, _| {
+        if !seen.load(Ordering::Relaxed) {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(len);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the workers own the segments they read, and the pool's
+        // dispatch finishes before this call returns, so the values are
+        // still there.
+        let segment = unsafe { std::slice::from_raw_parts(values_ptr.add(start), end - start) };
+        if !all_finite(segment) {
+            seen.store(false, Ordering::Relaxed);
+        }
+    });
+    finite.load(Ordering::Relaxed)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn all_finite_avx2(values: &[f32]) -> bool {

@@ -194,6 +194,14 @@ impl Engine {
             crate::vulkan::ops::dump_linear_profile();
             crate::compute::profile::dump();
             eprintln!(
+                "[HOST-PROFILE] modulated={:.2}s rms_norm={:.2}s rope={:.2}s gated_add={:.2}s layer_norm={:.2}s",
+                dit::PROF_MOD.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_NORM.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_ROPE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_GATE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_LN.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+            );
+            eprintln!(
                 "[WAN-STEP-TIME] vae_decode={:.2}s",
                 decode_started.elapsed().as_secs_f64()
             );
