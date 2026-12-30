@@ -6,9 +6,14 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2026-12-29: `tools/` holds **127** test files and this script
-# covers **127** of them. The 13 that were missing before that date are in
+# Re-measured 2026-12-29: `tools/` held **127** test files and this script
+# covered **127** of them. The 13 that were missing before that date are in
 # now -- each one was run first, and all thirteen were green.
+#
+# Re-measured 2026-12-30 (UniMerge): `tools/` holds **129** test files and this script
+# covers **129** of them. The two new UniMerge tests were run first
+# (`tools/converter/unimerge/test_convert.py`,
+# `tools/oracle/unimerge/test_verify.py`) and both were green.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
