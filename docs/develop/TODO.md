@@ -1161,6 +1161,27 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
       的门槛是别的（权重、显存、机器时间），与本条无关。
 
+- [ ] **Z-Image 的 Q/K norm 着色器统一之后，只在 Intel 核显与 lavapipe 上验过，
+      需要在一台大算力机器上跑一遍 Z-Image** ——
+      2026-12-31 把 `qk_norm_rope.comp` 与 `qk_norm_rope_interleaved.comp` 的 norm 体
+      抽到共享的 `shaders/glsl/qk_norm_common.glsl`（interleaved 之前自己内联了倒数
+      Newton），守卫改成 `16 × f32::EPSILON × pair_norm` 的容差（见
+      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.104）。
+      **已验的只有合成夹具**（不需要权重）：Intel 核显上生产 3840 行与缩小 256 行
+      均通过（最坏 3.354 步），lavapipe 上 0 位差。**没验的有三件**：
+      ① **吞吐**：共享实现里多了 `divide_finite_normal` 的 23 次整数移位循环
+      （原来是一次硬件除法加两步 Newton），以及 `precise` 挡住了 FMA 融合——
+      每个 workgroup 只有 lane 0 跑这段，推断可忽略，但**没有实测**；
+      ② **成片**：守卫是纯合成夹具，真权重下 Z-Image 整条链与逐位 host 参考的差异
+      没有量过（扩散多步会把微小差异放大成完全不同的轨迹，只能对 CPU 参考比）；
+      ③ **别的设备**：容差是按 Intel 的 1 ULP 尺差定的，在独显（NVIDIA L20 一类）上
+      到底是逐位还是也落在窗口内，没量过。
+      **待办**：在一台有独显 / 大算力的机器上：① 跑一遍 Z-Image 生成并与 CPU 参考比
+      （相对误差 / 成片对比），② 量一下新旧 shader 的单步耗时 A/B，③ 跑
+      `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 看最坏步数。
+      若吞吐实测有可测回退，把 lane 0 的倒数换成硬件除法 + Newton（并记下因此放弃的
+      跨设备位一致性）。
+
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
       缺的是 **TTS 家族的「档位之间怎么排」**：这类模型的输出是波形，而帧数 / RMS /
