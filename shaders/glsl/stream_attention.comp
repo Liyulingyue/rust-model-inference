@@ -1,0 +1,51 @@
+#version 450
+// One row and head per group. For causal attention, K and V are circular
+// buffers. A multi-row append is used only before the first wrap.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(push_constant) uniform P {
+    uint q,k,v,out_at,dim,heads,kv_heads,stride,position,window;
+} p;
+shared float scores[1600];
+shared float parts[64];
+void main() {
+    uint row=gl_WorkGroupID.x, h=gl_WorkGroupID.y, i=gl_LocalInvocationID.x;
+    uint end=p.window==0?gl_NumWorkGroups.x:p.position+row+1;
+    uint n=p.window==0?end:min(end,p.window);
+    // Keys in a wrapped single-query ring may be visited in storage order.
+    uint kv=(h/(p.heads/p.kv_heads))*p.dim, q=p.q+row*p.stride+h*p.dim;
+    float mx=-3.402823e38;
+    for(uint t=i;t<n;t+=64) {
+        uint b=p.k+t*(p.window==0?p.stride:p.kv_heads*p.dim)+kv;
+        float v=0;
+        for(uint d=0;d<p.dim;d++) v=fma(x[q+d],x[b+d],v);
+        v*=inversesqrt(float(p.dim));
+        scores[t]=v;
+        mx=max(mx,v);
+    }
+    parts[i]=mx;
+    barrier();
+    for(uint j=32;j>0;j>>=1) {
+        if(i<j) parts[i]=max(parts[i],parts[i+j]);
+        barrier();
+    }
+    mx=parts[0];
+    barrier();
+    float sum=0;
+    for(uint t=i;t<n;t+=64) {
+        scores[t]=exp(scores[t]-mx);
+        sum+=scores[t];
+    }
+    parts[i]=sum;
+    barrier();
+    for(uint j=32;j>0;j>>=1) {
+        if(i<j) parts[i]+=parts[i+j];
+        barrier();
+    }
+    for(uint d=i;d<p.dim;d+=64) {
+        float a=0;
+        for(uint t=0;t<n;t++)
+            a=fma(scores[t],x[p.v+t*(p.window==0?p.stride:p.kv_heads*p.dim)+kv+d],a);
+        x[p.out_at+(row*p.heads+h)*p.dim+d]=a/parts[0];
+    }
+}

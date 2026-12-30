@@ -477,9 +477,8 @@ fn build_jev_token_ids_for_arch(
                 },
             ))
         }
-        // Dory 1.0 ships a ChatML template (`<|im_start|>role\n …
-        // <|im_end|>\n` plus an `<|im_start|>assistant\n` generation
-        // prompt), the same shape the single-mode scorer renders.
+        // Match the single-mode JEV scoring position. The chat template
+        // opens a thinking block by default, moving the label logits.
         "dory" => {
             let prompt = format!(
                 "<|im_start|>system\n{system}<|im_end|>\n\
@@ -861,7 +860,10 @@ pub fn run_jev_grouped_image_decision(
     print_grouped_results(&results, output_json)
 }
 
-fn print_grouped_results(results: &[JevGroupedResult], output_json: bool) -> Result<(), String> {
+pub(crate) fn print_grouped_results(
+    results: &[JevGroupedResult],
+    output_json: bool,
+) -> Result<(), String> {
     if output_json {
         for r in results {
             let line = serde_json::to_string(r).map_err(|e| format!("json encode: {e}"))?;

@@ -1,0 +1,14 @@
+#version 450
+// Nine coefficients in the first spectrogram convolution: assign a single
+// lane per pixel/channel rather than a workgroup reduction per output.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(std430,binding=1) readonly buffer Weights { float w[]; };
+layout(push_constant) uniform Params { uint src,dst,m,k,n,bias,period; } p;
+void main(){
+    uint c=gl_GlobalInvocationID.x,t=gl_WorkGroupID.y;
+    if(c>=p.n)return;
+    float v=0;
+    for(uint i=0;i<9;i++)v=fma(x[p.src+t*9+i],w[c*9+i],v);
+    x[p.dst+t*p.n+c]=v+x[p.bias+c];
+}

@@ -24,6 +24,8 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) mod wan_bench;
 // The K-quant shader arithmetic, simulated on the CPU, for the tests only:
 // nothing outside the tests calls it, so a non-test build would only warn
 // about it. It needs no device and no GPU feature beyond the module it lives
@@ -32,6 +34,8 @@ pub(crate) mod matmul_q4k;
 // wherever the tests run.
 #[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
+#[cfg(feature = "vulkan")]
+mod memory_budget;
 #[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
@@ -47,7 +51,11 @@ pub(crate) mod qwen4;
 #[cfg(feature = "vulkan")]
 pub(crate) mod qwen4_chain;
 #[cfg(feature = "vulkan")]
+pub(crate) mod qwen_drive;
+#[cfg(feature = "vulkan")]
 pub(crate) mod timestral;
+#[cfg(feature = "vulkan")]
+pub(crate) mod upload_copier;
 #[cfg(feature = "vulkan")]
 pub(crate) mod weight_transpose;
 #[cfg(feature = "vulkan")]
@@ -210,6 +218,17 @@ pub struct VulkanContext {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// A second command buffer, fence and lock.
+    ///
+    /// The first command buffer belongs to every other path, and its lock
+    /// is held from the beginning of a recording to the end of the wait:
+    /// the buffer must not be recorded again while the device is still
+    /// running it. A second buffer with a second lock lets the Qwen4
+    /// chain record the next layer into it while the device runs the
+    /// current one, which is what hides the host's recording time.
+    secondary_command_buffer: vk::CommandBuffer,
+    secondary_fence: vk::Fence,
+    secondary_mutex: Mutex<CommandSubmission>,
     /// Weights keyed by (data_ptr, byte_len); mmap slices are stable, so the
     /// first matmul over a tensor uploads it and every later call is a hit.
     weight_cache: Mutex<HashMap<(usize, usize), GpuBuffer>>,
@@ -217,6 +236,32 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    ///
+    /// The kernel is one of the operator pipelines, so it is compiled once
+    /// per device. A driver that cannot build it runs the ordinary
+    /// weight-only projection instead, and this flag keeps that fact out
+    /// of the arenas.
+    tiled_q4_k_compiled: AtomicBool,
+    /// Whether the device built the wide-chunk F32 projection.
+    ///
+    /// That kernel needs a 256-invocation workgroup, which a device may not
+    /// offer. A device that cannot has to run the small F32 kernel instead,
+    /// and this flag keeps that fact out of the arenas.
+    f32_small_wide_compiled: AtomicBool,
+    /// The timestamp query pool, when the device has timestamp queries.
+    ///
+    /// A mark in a submission writes a timestamp into this pool, and the
+    /// marks are read back after the submission. That is what turns "the
+    /// layer takes this long" into "this phase of the layer takes this
+    /// long": without it the only numbers available are the isolated
+    /// ones, which are measured on an idle device and inflated by the
+    /// submission each of them pays.
+    timestamp_pool: Option<vk::QueryPool>,
+    /// Nanoseconds one timestamp tick is worth.
+    timestamp_period: f32,
+    /// How many timestamps one submission may write.
+    timestamp_capacity: u32,
     /// The keep-alive, built on the first use.
     ///
     /// The device drops to a low clock when it has nothing to do, and the
@@ -493,6 +538,16 @@ enum PipelineVariant {
 
 #[cfg(feature = "vulkan")]
 impl DeviceCandidate {
+    fn feature_summary(&self) -> String {
+        let status = |enabled| if enabled { "supported" } else { "unavailable" };
+        format!(
+            "int8 dot product: {dot}, shader f16: {f16}, shader f64: {f64}",
+            dot = status(self.integer_dot_product),
+            f16 = status(self.shader_float16),
+            f64 = status(self.shader_float64),
+        )
+    }
+
     fn pipeline_variant(&self) -> PipelineVariant {
         if self.integer_dot_product {
             PipelineVariant::IntegerDotProduct
@@ -561,19 +616,47 @@ impl VulkanContext {
                 match Self::create_candidate_resources(&instance, &candidate) {
                     Ok(resources) => {
                         eprintln!(
-                            "[GPU] Vulkan device: {} (int8 dot product: {}, shader f16: {})",
+                            "[GPU] Vulkan device: {} ({})",
                             candidate.name,
-                            if candidate.integer_dot_product {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
-                            if candidate.shader_float16 {
-                                "supported"
-                            } else {
-                                "unavailable"
-                            },
+                            candidate.feature_summary(),
                         );
+                        // The timestamp pool: one for the whole session,
+                        // because a query pool cannot be resized and the
+                        // marks of a submission are written into it.
+                        let timestamp_capacity = 512u32;
+                        // Two command buffers, two halves of the pool: the
+                        // marks of a submission must not be reset by the
+                        // other buffer's recording.
+                        let timestamp_pool = if candidate.limits.timestamp_period > 0.0 {
+                            let info = vk::QueryPoolCreateInfo::default();
+                            let mut info = info;
+                            info.query_type = vk::QueryType::TIMESTAMP;
+                            info.query_count = timestamp_capacity * 2;
+                            info.flags = vk::QueryPoolCreateFlags::empty();
+                            resources.device.create_query_pool(&info, None).ok()
+                        } else {
+                            None
+                        };
+                        // The second command buffer and fence, for the
+                        // chain that records the next layer while the
+                        // device runs the current one.
+                        let (secondary_command_buffer, secondary_fence) = unsafe {
+                            let buffers = resources
+                                .device
+                                .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
+                                    s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
+                                    p_next: std::ptr::null(),
+                                    command_pool: resources.command_pool,
+                                    level: vk::CommandBufferLevel::PRIMARY,
+                                    command_buffer_count: 1,
+                                })
+                                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            let fence = resources
+                                .device
+                                .create_fence(&vk::FenceCreateInfo::default(), None)
+                                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            (buffers[0], fence)
+                        };
                         return Ok(Self {
                             entry: std::mem::ManuallyDrop::new(entry),
                             instance,
@@ -591,8 +674,16 @@ impl VulkanContext {
                             command_pool: resources.command_pool,
                             command_buffer: resources.command_buffer,
                             fence: resources.fence,
+                            secondary_command_buffer,
+                            secondary_fence,
+                            secondary_mutex: Mutex::new(CommandSubmission::default()),
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            tiled_q4_k_compiled: AtomicBool::new(false),
+                            f32_small_wide_compiled: AtomicBool::new(false),
+                            timestamp_pool,
+                            timestamp_period: candidate.limits.timestamp_period,
+                            timestamp_capacity,
                             keepalive: Mutex::new(None),
                             io_state: Mutex::new(IoState::default()),
                             mutex: Mutex::new(CommandSubmission::default()),
@@ -739,6 +830,35 @@ impl VulkanContext {
         lines.join("\n")
     }
 
+    pub(crate) fn apple_subgroup_reduction(&self) -> bool {
+        // File imports already require an integrated Apple GPU and Vulkan 1.1.
+        if !self.external_memory_host {
+            return false;
+        }
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::builder().push_next(&mut subgroup);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self._physical_device, &mut props)
+        };
+        subgroup.subgroup_size == 32
+            && subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE)
+    }
+
+    pub(crate) fn is_apple_integrated(&self) -> bool {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_properties(self._physical_device)
+        };
+        properties.vendor_id == 0x106b
+            && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    }
+
     pub(crate) fn supports_integer_dot_product(&self) -> bool {
         self.integer_dot_product
     }
@@ -765,7 +885,7 @@ impl VulkanContext {
         submission: &mut CommandSubmission,
     ) -> Result<(), VulkanError> {
         let before = self.submission_count();
-        let result = self.submit_commands(submission);
+        let result = self.submit_commands(submission, self.command_buffer, self.fence);
         self.counters
             .transfer_submissions
             .fetch_add(self.submission_count() - before, Ordering::Relaxed);
@@ -803,21 +923,23 @@ impl VulkanContext {
     }
 
     /// Caller holds mutex, from recovery through submission.
-    fn begin_commands(&self, submission: &mut CommandSubmission) -> Result<(), VulkanError> {
+    fn begin_commands(
+        &self,
+        submission: &mut CommandSubmission,
+        command: vk::CommandBuffer,
+        mark_base: u32,
+    ) -> Result<(), VulkanError> {
         self.recover_commands(submission)?;
         let t = std::time::Instant::now();
         unsafe {
             self.device
-                .reset_command_buffer(
-                    self.command_buffer,
-                    vk::CommandBufferResetFlags::RELEASE_RESOURCES,
-                )
+                .reset_command_buffer(command, vk::CommandBufferResetFlags::RELEASE_RESOURCES)
                 .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
             #[cfg(test)]
             self.command_resets.fetch_add(1, Ordering::Relaxed);
             self.device
                 .begin_command_buffer(
-                    self.command_buffer,
+                    command,
                     &vk::CommandBufferBeginInfo::builder()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
@@ -825,7 +947,21 @@ impl VulkanContext {
         }?;
         // Host writes must become visible before the dispatches that consume
         // them, including writes made while this command buffer is recording.
-        unsafe { self.host_write_barrier(self.command_buffer) };
+        unsafe { self.host_write_barrier(command) };
+        // The marks of this command buffer write into the query pool, so
+        // the pool starts without results.
+        if let Some(pool) = self.timestamp_pool {
+            if crate::vulkan::ops::timestamps_enabled() {
+                unsafe {
+                    self.device.cmd_reset_query_pool(
+                        command,
+                        pool,
+                        mark_base,
+                        self.timestamp_capacity,
+                    );
+                }
+            }
+        }
         if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
             SUBMIT_TRACE
                 .reset
@@ -834,7 +970,12 @@ impl VulkanContext {
         Ok(())
     }
 
-    fn submit_commands(&self, submission: &mut CommandSubmission) -> Result<(), VulkanError> {
+    fn submit_commands(
+        &self,
+        submission: &mut CommandSubmission,
+        command: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), VulkanError> {
         #[cfg(feature = "vulkan")]
         if ops::dispatch_log_enabled() {
             ops::dispatch_log_new_epoch();
@@ -843,21 +984,21 @@ impl VulkanContext {
         let result = (|| -> Result<(), VulkanError> {
             unsafe {
                 self.device
-                    .end_command_buffer(self.command_buffer)
+                    .end_command_buffer(command)
                     .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
                 self.device
-                    .reset_fences(std::slice::from_ref(&self.fence))
+                    .reset_fences(std::slice::from_ref(&fence))
                     .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
                 let submit = vk::SubmitInfo::builder()
-                    .command_buffers(std::slice::from_ref(&self.command_buffer))
+                    .command_buffers(std::slice::from_ref(&command))
                     .build();
                 // queue_submit can fail without proving no work was accepted.
                 submission.submit(|| {
                     let t1 = std::time::Instant::now();
                     unsafe {
                         self.device
-                            .queue_submit(self.queue, &[submit], self.fence)
-                            .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                            .queue_submit(self.queue, &[submit], fence)
+                            .map_err(submit_error)?;
                     }
                     self.submission_count.fetch_add(1, Ordering::Relaxed);
                     let t2 = std::time::Instant::now();
@@ -869,11 +1010,7 @@ impl VulkanContext {
                     // Allow driver JIT, preserving the existing 60-second timeout.
                     unsafe {
                         self.device
-                            .wait_for_fences(
-                                std::slice::from_ref(&self.fence),
-                                true,
-                                60_000_000_000,
-                            )
+                            .wait_for_fences(std::slice::from_ref(&fence), true, 60_000_000_000)
                             .map_err(fence_wait_error)?;
                     }
                     let t3 = std::time::Instant::now();
@@ -901,17 +1038,111 @@ impl VulkanContext {
         result
     }
 
+    /// Submit without waiting, for the chain that records the next layer
+    /// while the device runs the current one.
+    ///
+    /// The wait is a separate call there: the host has work to do before
+    /// it waits, and the work is what the device overlaps with.
+    fn submit_commands_nowait(
+        &self,
+        submission: &mut CommandSubmission,
+        command: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), VulkanError> {
+        #[cfg(feature = "vulkan")]
+        if ops::dispatch_log_enabled() {
+            ops::dispatch_log_new_epoch();
+        }
+        let t0 = std::time::Instant::now();
+        let result = (|| -> Result<(), VulkanError> {
+            unsafe {
+                self.device
+                    .end_command_buffer(command)
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                self.device
+                    .reset_fences(std::slice::from_ref(&fence))
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                let submit = vk::SubmitInfo::builder()
+                    .command_buffers(std::slice::from_ref(&command))
+                    .build();
+                // queue_submit can fail without proving no work was accepted.
+                submission.submit(|| {
+                    let t1 = std::time::Instant::now();
+                    unsafe {
+                        self.device
+                            .queue_submit(self.queue, &[submit], fence)
+                            .map_err(submit_error)?;
+                    }
+                    self.submission_count.fetch_add(1, Ordering::Relaxed);
+                    let t2 = std::time::Instant::now();
+                    if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+                        SUBMIT_TRACE
+                            .submit
+                            .fetch_add(t2.duration_since(t1).as_micros() as u64, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+            }
+        })();
+        if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+            SUBMIT_TRACE.count.fetch_add(1, Ordering::Relaxed);
+            SUBMIT_TRACE
+                .record
+                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Wait for a submission that was made without waiting.
+    fn wait_fence(&self, fence: vk::Fence) -> Result<(), VulkanError> {
+        let t = std::time::Instant::now();
+        unsafe {
+            self.device
+                .wait_for_fences(std::slice::from_ref(&fence), true, 60_000_000_000)
+                .map_err(fence_wait_error)?;
+        }
+        if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+            SUBMIT_TRACE
+                .wait
+                .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// The device's memory heaps, for the record.
     ///
     /// The expert tables are 34.2 GB, and the whole-layer path wants the
     /// attention weights and the states on top of them. Whether that fits
     /// is a question about the heaps, not about the arithmetic.
     #[cfg(feature = "vulkan")]
+    pub(crate) fn max_compute_work_group_invocations(&self) -> u32 {
+        self.limits.max_compute_work_group_invocations
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn max_compute_shared_memory_size(&self) -> u32 {
+        self.limits.max_compute_shared_memory_size
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn min_storage_buffer_offset_alignment(&self) -> u64 {
+        self.limits.min_storage_buffer_offset_alignment
+    }
+
+    #[cfg(feature = "vulkan")]
     pub(crate) fn memory_report(&self) -> String {
         unsafe {
             let properties = self
                 .instance
                 .get_physical_device_memory_properties(self._physical_device);
+            let limits = &self.limits;
+            eprintln!(
+                "[vulkan limits] maxComputeSharedMemorySize={} maxComputeWorkGroupInvocations={} \
+                 maxComputeWorkGroupCount={:?}",
+                limits.max_compute_shared_memory_size,
+                limits.max_compute_work_group_invocations,
+                limits.max_compute_work_group_count
+            );
             let mut heaps: Vec<String> = Vec::new();
             for index in 0..properties.memory_heap_count {
                 let heap = &properties.memory_heaps[index as usize];
@@ -1054,7 +1285,7 @@ impl VulkanContext {
                 .build();
             self.device
                 .queue_submit(self.keepalive_queue, &[submit], keepalive.fence)
-                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                .map_err(submit_error)?;
             keepalive.submitted = true;
         }
         Ok(())
@@ -1319,7 +1550,7 @@ impl VulkanContext {
         debug_assert_eq!(input_q8.len(), n_in);
         debug_assert_eq!(input_scales.len(), blocks_per_row);
         debug_assert_eq!(output.len(), n_out);
-        self.begin_commands(&mut submission)?;
+        self.begin_commands(&mut submission, self.command_buffer, 0)?;
 
         // 1. Weight buffer: cache by (ptr, len); upload on first sight.
         let weight_buffer = self.weight_for(weight)?;
@@ -1381,7 +1612,7 @@ impl VulkanContext {
         self.device
             .cmd_dispatch(self.command_buffer, groups_x, groups_y, 1);
 
-        self.submit_commands(&mut submission)?;
+        self.submit_commands(&mut submission, self.command_buffer, self.fence)?;
         self.completed_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
 
@@ -1477,13 +1708,14 @@ impl VulkanContext {
         )
     }
 
-    unsafe fn alloc_buffer(
+    pub(crate) unsafe fn alloc_buffer(
         &self,
         size: u64,
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
         map: bool,
     ) -> Result<GpuBuffer, VulkanError> {
+        let t0 = std::time::Instant::now();
         let buffer = self
             .device
             .create_buffer(
@@ -1502,6 +1734,7 @@ impl VulkanContext {
                 None,
             )
             .map_err(|e| VulkanError::InitFailed(e.to_string()))?;
+        let t_create = t0.elapsed().as_micros();
 
         let mem_reqs = self.device.get_buffer_memory_requirements(buffer);
         let Some(mem_type) = self
@@ -1512,6 +1745,7 @@ impl VulkanContext {
             return Err(VulkanError::OutOfMemory);
         };
 
+        let t1 = std::time::Instant::now();
         let memory = match self.device.allocate_memory(
             &vk::MemoryAllocateInfo {
                 s_type: vk::StructureType::MEMORY_ALLOCATE_INFO,
@@ -1527,6 +1761,7 @@ impl VulkanContext {
                 return Err(VulkanError::OutOfMemory);
             }
         };
+        let t_alloc_mem = t1.elapsed().as_micros();
 
         if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0) {
             self.device.destroy_buffer(buffer, None);
@@ -1534,6 +1769,7 @@ impl VulkanContext {
             return Err(VulkanError::InitFailed(error.to_string()));
         }
 
+        let t2 = std::time::Instant::now();
         let mapped = if map {
             match self
                 .device
@@ -1549,6 +1785,14 @@ impl VulkanContext {
         } else {
             std::ptr::null_mut()
         };
+        let t_map = t2.elapsed().as_micros();
+        if std::env::var_os("RMI_UPLOAD_TRACE").is_some() {
+            eprintln!(
+                "[alloc] {:.1} MB type={mem_type}: create {t_create} us, allocate_memory \
+                 {t_alloc_mem} us, map {t_map} us",
+                size as f64 / 1e6
+            );
+        }
 
         self.count_allocation(mem_reqs.size);
         Ok(GpuBuffer {
@@ -1615,6 +1859,30 @@ impl VulkanContext {
         let pipelines = crate::vulkan::ops::build_operator_pipelines(self)?;
         *cached = Some(pipelines.clone());
         Ok(pipelines)
+    }
+
+    /// Whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn tiled_q4_k_compiled(&self) -> bool {
+        self.tiled_q4_k_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the device built the wide-chunk F32 projection.
+    pub(crate) fn f32_small_wide_compiled(&self) -> bool {
+        self.f32_small_wide_compiled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the wide-chunk F32 projection.
+    pub(crate) fn set_f32_small_wide_compiled(&self, compiled: bool) {
+        self.f32_small_wide_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record whether the device built the tiled weight-only Q4_K kernel.
+    pub(crate) fn set_tiled_q4_k_compiled(&self, compiled: bool) {
+        self.tiled_q4_k_compiled
+            .store(compiled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Force the host side cache of a mapped range out to the device.
@@ -1737,10 +2005,13 @@ impl VulkanContext {
         let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
         if !self.is_discrete() {
             let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+            let t_alloc = std::time::Instant::now();
             let buffer = self.alloc_persistently_mapped(padded as u64)?;
+            let alloc_us = t_alloc.elapsed().as_micros();
             let target = buffer.mapped as usize;
             let threads = PARALLEL_UPLOAD_THREADS;
             let rows = n_out.div_ceil(threads).max(1);
+            let t_copy = std::time::Instant::now();
             std::thread::scope(|scope| {
                 let mut first = 0usize;
                 while first < n_out {
@@ -1760,7 +2031,16 @@ impl VulkanContext {
                     first = last;
                 }
             });
+            let copy_us = t_copy.elapsed().as_micros();
+            let t_flush = std::time::Instant::now();
             self.flush_mapped(buffer, 0, size as u64)?;
+            let flush_us = t_flush.elapsed().as_micros();
+            if std::env::var_os("RMI_UPLOAD_TRACE").is_some() {
+                eprintln!(
+                    "[upload flat] {:.1} MB: alloc {alloc_us} us, copy {copy_us} us, flush {flush_us} us",
+                    size as f64 / 1e6
+                );
+            }
             self.count_upload(size);
             return Ok(buffer);
         }
@@ -1825,6 +2105,105 @@ impl VulkanContext {
             return Ok(buffer);
         }
         self.upload_device_static(data)
+    }
+
+    /// Allocate the device memory of a Q8_0 matrix in the flat layout.
+    ///
+    /// The allocation is the expensive half of the upload: the driver
+    /// commits the memory when it is allocated -- 16 GB/s on the aarch64
+    /// box -- while the copy into it runs at 50 GB/s. The two are split
+    /// here so that the copy can run against the allocation of the next
+    /// weight; see [`UploadCopier`].
+    ///
+    /// The buffer holds the flat layout of an `n_in` by `n_out` matrix.
+    pub(crate) unsafe fn alloc_flat_q8_0(
+        &self,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+        self.alloc_persistently_mapped(padded as u64)
+    }
+
+    /// Write a Q8_0 matrix into a buffer allocated by [`alloc_flat_q8_0`].
+    ///
+    /// The layout puts the quantized values of a row in one run and the
+    /// scales of the row in a second run, so a warp can walk a row as one
+    /// stream. The bytes are written straight into the device buffer, so
+    /// the layout costs no second copy of the weight.
+    pub(crate) unsafe fn copy_flat_q8_0_into(
+        &self,
+        address: usize,
+        weight: &[u8],
+        n_in: usize,
+        n_out: usize,
+    ) {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        let threads = PARALLEL_UPLOAD_THREADS;
+        let rows = n_out.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let mut first = 0usize;
+            while first < n_out {
+                let last = (first + rows).min(n_out);
+                scope.spawn(move || {
+                    let destination = std::slice::from_raw_parts_mut(address as *mut u8, size);
+                    crate::vulkan::q8_layout::flatten_q8_0_rows_into(
+                        destination,
+                        weight,
+                        n_in,
+                        n_out,
+                        first,
+                        last,
+                    );
+                });
+                first = last;
+            }
+        });
+    }
+
+    /// Allocate the device memory of a weight, without copying into it.
+    ///
+    /// The size is padded so that a final packed load may read the
+    /// surrounding word.
+    pub(crate) unsafe fn alloc_device_static(&self, size: usize) -> Result<GpuBuffer, VulkanError> {
+        let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+        self.alloc_persistently_mapped(padded as u64)
+    }
+
+    /// Copy bytes into a mapped device buffer, over several threads.
+    ///
+    /// The copy is bound by the page faults of the destination, and
+    /// several threads fault their own pages, so the copy of one weight
+    /// does not have to be one thread's worth of faults in a row.
+    ///
+    /// The bytes past the end of the weight are cleared, because a final
+    /// packed load may read the surrounding word.
+    pub(crate) unsafe fn copy_bytes_into(&self, address: usize, bytes: &[u8], padded: usize) {
+        let size = bytes.len();
+        let threads = PARALLEL_UPLOAD_THREADS;
+        let chunk = size.div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let mut start = 0usize;
+            while start < size {
+                let end = (start + chunk).min(size);
+                let source = &bytes[start..end];
+                let offset = start;
+                scope.spawn(move || {
+                    let destination = (address + offset) as *mut u8;
+                    std::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len());
+                });
+                start = end;
+            }
+        });
+        if padded > size {
+            std::ptr::write_bytes((address + size) as *mut u8, 0, padded - size);
+        }
+    }
+
+    /// The size a weight's device memory is padded to.
+    pub(crate) fn padded_size(size: usize) -> usize {
+        size.checked_add(19).unwrap_or(usize::MAX) & !3
     }
 
     /// Same as [`upload_device_static`] for bytes that are produced in place.
@@ -1905,7 +2284,7 @@ impl VulkanContext {
                 .mutex
                 .lock()
                 .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
-            self.begin_commands(&mut submission)?;
+            self.begin_commands(&mut submission, self.command_buffer, 0)?;
             self.record_buffer_copy(
                 self.command_buffer,
                 staging_buffer,
@@ -2015,7 +2394,7 @@ impl VulkanContext {
                 .mutex
                 .lock()
                 .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
-            self.begin_commands(&mut submission)?;
+            self.begin_commands(&mut submission, self.command_buffer, 0)?;
             self.record_buffer_copy(self.command_buffer, host, arena, 0, 0, size as u64);
             self.submit_transfer_commands(&mut submission)
         })();
@@ -2047,6 +2426,59 @@ impl VulkanContext {
     }
 
     /// Caller holds the command mutex; ranges are aligned and in bounds.
+    /// The copy of a region a shader wrote, with a leaner edge.
+    ///
+    /// The general copy waits for the host stage as well, because the
+    /// host may have written the staging buffer a moment earlier. Here the
+    /// source was written by a shader earlier in the same command buffer
+    /// and the host's writes are already visible -- the submission makes
+    /// them visible -- so the edge only has to wait for the compute
+    /// stage.
+    pub(crate) unsafe fn record_buffer_copy_device(
+        &self,
+        command: vk::CommandBuffer,
+        source: GpuBuffer,
+        target: GpuBuffer,
+        source_offset: u64,
+        target_offset: u64,
+        size: u64,
+    ) {
+        let before = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&before),
+            &[],
+            &[],
+        );
+        self.device.cmd_copy_buffer(
+            command,
+            source.buffer,
+            target.buffer,
+            &[vk::BufferCopy {
+                src_offset: source_offset,
+                dst_offset: target_offset,
+                size,
+            }],
+        );
+        let after = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&after),
+            &[],
+            &[],
+        );
+    }
+
     pub(crate) unsafe fn record_buffer_copy(
         &self,
         command: vk::CommandBuffer,
@@ -2153,6 +2585,60 @@ impl VulkanContext {
             command,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            std::slice::from_ref(&barrier),
+            &[],
+            &[],
+        );
+    }
+
+    /// A barrier scoped to one range of one buffer.
+    ///
+    /// The global barrier waits for every shader write on the device; this
+    /// one waits only for the writes to `offset..offset+size` of `buffer`.
+    pub(crate) unsafe fn compute_barrier_range(
+        &self,
+        command: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+    ) {
+        let barrier = vk::BufferMemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(offset)
+            .size(size)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::BY_REGION,
+            &[],
+            std::slice::from_ref(&barrier),
+            &[],
+        );
+    }
+
+    /// Make the device's writes visible to the host.
+    ///
+    /// The host reads a mapped arena straight out of its mapping, and the
+    /// device wrote it. A fence wait alone leaves the write in the device's
+    /// cache on a device whose host memory is cached on the device side too,
+    /// and the host then reads the previous contents of the range it asked
+    /// for. The barrier says the writes reach the host.
+    pub(crate) unsafe fn host_read_barrier(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
             vk::DependencyFlags::empty(),
             std::slice::from_ref(&barrier),
             &[],
@@ -2991,6 +3477,9 @@ impl VulkanContext {
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
+            if let Some(pool) = self.timestamp_pool {
+                self.device.destroy_query_pool(pool, None);
+            }
             self.device.destroy_device(None);
             if let Some((debug_utils, messenger)) = &self.debug_messenger {
                 debug_utils.destroy_debug_utils_messenger(*messenger, None);
@@ -3197,6 +3686,11 @@ fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> b
         .any(|property| unsafe { CStr::from_ptr(property.extension_name.as_ptr()) == name })
 }
 
+/// Classify a fence wait that did not succeed.
+///
+/// A **device loss** has a variant of its own: the device is gone, so every
+/// later submission fails too — the caller must not treat it as a single
+/// failed projection and carry on.
 fn fence_wait_error(error: vk::Result) -> VulkanError {
     match error {
         vk::Result::TIMEOUT => VulkanError::Timeout,
@@ -3206,11 +3700,41 @@ fn fence_wait_error(error: vk::Result) -> VulkanError {
         vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
             VulkanError::OutOfMemory
         }
-        // Device loss lands here too. It has no variant of its own: a caller
-        // that has to tell "the device is gone" from "the fence failed" reads
-        // the `vk::Result` inside.
+        vk::Result::ERROR_DEVICE_LOST => device_lost(),
         other => VulkanError::FenceWaitFailed(other),
     }
+}
+
+/// Classify a submission that the driver refused.
+///
+/// The submit can fail for the same reason the wait can: the device is gone.
+/// That case gets the same variant, so the caller's handling of "the device
+/// is gone" is the same wherever it is noticed.
+fn submit_error(error: vk::Result) -> VulkanError {
+    if error == vk::Result::ERROR_DEVICE_LOST {
+        device_lost()
+    } else {
+        VulkanError::InitFailed(error.to_string())
+    }
+}
+
+/// The device is gone.
+///
+/// A lost device is gone for the rest of the process: every later
+/// submission fails the same way. So the error carries its own variant
+/// **and** trips the process-wide breaker, which is what the `auto` policy
+/// reads before it takes the device again — the fallback to the CPU happens
+/// once, at the next session, instead of every projection failing on its
+/// own.
+#[cfg(feature = "vulkan")]
+fn device_lost() -> VulkanError {
+    mark_gpu_broken("the Vulkan device was lost");
+    VulkanError::DeviceLost
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn device_lost() -> VulkanError {
+    VulkanError::DeviceLost
 }
 
 #[derive(Debug)]
@@ -3225,6 +3749,25 @@ pub enum VulkanError {
     FenceWaitFailed(vk::Result),
     /// The GPU did not complete the dispatch within the timeout.
     Timeout,
+    /// The device is gone (a driver reset, a TDR, a lost device).
+    ///
+    /// It has its own variant because the disposition differs from a plain
+    /// fence failure: the device stays gone, so the caller must not retry
+    /// the projection and carry on. Taking the error trips the
+    /// process-wide breaker, which is where the fallback to the CPU
+    /// happens.
+    DeviceLost,
+}
+
+impl VulkanError {
+    /// Whether the device is gone: every later submission fails too.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, VulkanError::DeviceLost)
+            || matches!(
+                self,
+                VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
+            )
+    }
 }
 
 impl std::fmt::Display for VulkanError {
@@ -3237,6 +3780,7 @@ impl std::fmt::Display for VulkanError {
             VulkanError::UnsupportedShape(s) => write!(f, "Unsupported shape: {}", s),
             VulkanError::Timeout => write!(f, "GPU dispatch timed out"),
             VulkanError::FenceWaitFailed(error) => write!(f, "GPU fence wait failed ({error:?})"),
+            VulkanError::DeviceLost => write!(f, "The Vulkan device was lost"),
         }
     }
 }
@@ -3274,10 +3818,69 @@ mod tests {
             fence_wait_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             VulkanError::OutOfMemory
         ));
-        assert!(matches!(
-            fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
-            VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
-        ));
+        // The device-lost case trips the process-wide breaker, so it runs in
+        // a child process: the breaker is process-wide and other tests read
+        // it concurrently.
+    }
+
+    /// A lost device has its own variant, and taking it trips the
+    /// process-wide breaker: the device stays gone, so the fallback to the
+    /// CPU happens once (at the next session) instead of every projection
+    /// failing on its own.
+    ///
+    /// The breaker is process-wide and other tests read it concurrently, so
+    /// the part that trips it runs in a **child process** — the same
+    /// pattern `prebroken_legacy_q8_uses_every_cpu_worker_partition` uses.
+    /// The parent checks that the child agrees and that its own breaker is
+    /// untouched.
+    #[test]
+    fn a_device_loss_has_its_own_variant_and_trips_the_breaker() {
+        const CHILD: &str = "RMI_VULKAN_DEVICE_LOST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vulkan::tests::a_device_loss_has_its_own_variant_and_trips_the_breaker",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The child tripped its own breaker; this process must not have.
+            assert!(
+                !gpu_broken(),
+                "the device-loss path must not disable the device in this process"
+            );
+            return;
+        }
+
+        use super::{fence_wait_error, submit_error, VulkanError};
+        crate::vulkan::reset_gpu_broken_for_test();
+        assert!(!super::gpu_broken());
+
+        let error = fence_wait_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(error, VulkanError::DeviceLost));
+        assert!(error.is_device_lost());
+        assert!(super::gpu_broken(), "the device path must be disabled");
+
+        // The same classification on the submit path.
+        crate::vulkan::reset_gpu_broken_for_test();
+        let error = submit_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(error, VulkanError::DeviceLost));
+        assert!(super::gpu_broken());
+
+        // The other failures are not device losses and leave the breaker
+        // alone: a timeout or an allocation failure can be retried.
+        crate::vulkan::reset_gpu_broken_for_test();
+        assert!(!fence_wait_error(vk::Result::TIMEOUT).is_device_lost());
+        assert!(!fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).is_device_lost());
+        assert!(!submit_error(vk::Result::ERROR_INITIALIZATION_FAILED).is_device_lost());
+        assert!(!super::gpu_broken());
     }
 
     #[test]
@@ -3491,6 +4094,17 @@ mod tests {
             external_memory_fd: false,
             external_memory_host: false,
         }
+    }
+
+    #[test]
+    fn device_summary_distinguishes_shader_float16_and_float64() {
+        let mut device =
+            candidate_for_test(vk::PhysicalDeviceType::INTEGRATED_GPU, true, 32 * 1024);
+        device.shader_float16 = true;
+        assert_eq!(
+            device.feature_summary(),
+            "int8 dot product: supported, shader f16: supported, shader f64: unavailable"
+        );
     }
 
     #[test]

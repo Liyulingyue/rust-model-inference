@@ -9,14 +9,21 @@ const COL_BLOCK: usize = 128;
 
 /// Transpose a row-major `[n_out][n_in]` matrix of `elem_bytes`-wide
 /// elements into the `[n_in][n_out]` layout the tiled float kernel reads.
+/// Other element widths are left untouched.
 ///
 /// The tiled kernel walks the reduction axis with unit stride, so the
-/// device copy of a BF16/F32 weight is stored transposed. The scalar
-/// element-at-a-time transpose this replaces stores every element on its
-/// own, which costs one cache miss per element and ends up slower than the
-/// PCIe upload it feeds. This version gathers whole tiles first and
-/// scatters them back in contiguous runs, and splits the input columns
-/// across the worker pool.
+/// device copy of a BF16/F32 weight is stored transposed. A transpose that
+/// stores every element on its own costs one cache miss per element and
+/// ends up slower than the PCIe upload it feeds. This version gathers
+/// whole tiles first and scatters them back in contiguous runs, and splits
+/// the input columns across the worker pool.
+///
+/// A column block reads every source row once, so the source pages are
+/// touched once per column block. Consecutive blocks cover the same pages
+/// of a row, so the file cache absorbs the repeats. The band variant that
+/// read the source once for the whole matrix was measured slower on every
+/// shape that fits in the page cache, which is where the device weights
+/// live.
 ///
 /// The pool is the one the inference task already runs on, so the transpose
 /// uses the same `--threads` budget as the rest of the task and does not
@@ -51,20 +58,29 @@ fn transpose_matrix_impl<const E: usize>(
     if n_in == 0 || n_out == 0 {
         return;
     }
+    let size = n_in
+        .checked_mul(n_out)
+        .and_then(|n| n.checked_mul(E))
+        .expect("transpose dimensions overflow");
     assert!(
-        packed.len() >= n_in * n_out * E,
-        "transpose destination is smaller than the matrix"
+        packed.len() >= size && weight.len() >= size,
+        "short transpose buffer"
     );
     // Each worker owns the destination rows of one column block, which is
     // one contiguous run of the transposed layout.
     let blocks = n_in.div_ceil(COL_BLOCK);
-    let chunk = COL_BLOCK * n_out * E;
+    let chunk = COL_BLOCK
+        .checked_mul(n_out)
+        .and_then(|n| n.checked_mul(E))
+        .expect("transpose dimensions overflow");
     match pool {
         Some(pool) if pool.n_threads() > 1 && !pool.is_dispatching_here() => {
             let base = packed.as_mut_ptr();
             pool.compute(|ith, nth| {
                 let start = blocks * ith / nth;
                 let end = blocks * (ith + 1) / nth;
+                // The tile is reused across the blocks of this worker.
+                let mut tile = vec![0u8; ROW_BLOCK * COL_BLOCK * E];
                 for index in start..end {
                     let k0 = index * COL_BLOCK;
                     let cols = (n_in - k0).min(COL_BLOCK);
@@ -75,11 +91,12 @@ fn transpose_matrix_impl<const E: usize>(
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(base.add(index * chunk), cols * n_out * E)
                     };
-                    transpose_block::<E>(dst, weight, n_in, n_out, k0, cols);
+                    transpose_block::<E>(dst, weight, n_in, n_out, k0, cols, &mut tile);
                 }
             });
         }
         _ => {
+            let mut tile = vec![0u8; ROW_BLOCK * COL_BLOCK * E];
             for index in 0..blocks {
                 let k0 = index * COL_BLOCK;
                 let cols = (n_in - k0).min(COL_BLOCK);
@@ -91,6 +108,7 @@ fn transpose_matrix_impl<const E: usize>(
                     n_out,
                     k0,
                     cols,
+                    &mut tile,
                 );
             }
         }
@@ -109,9 +127,14 @@ fn transpose_block<const E: usize>(
     n_out: usize,
     k0: usize,
     cols: usize,
+    tile: &mut [u8],
 ) {
+    // Elements of one store: the destination run of a column is contiguous
+    // in the output rows, so a run is written in one go instead of one
+    // store per element. The width has to stay a compile time constant:
+    // a runtime width turns the packed store into a call per run and
+    // costs about four times the throughput.
     let group: usize = 8 / E;
-    let mut tile = vec![0u8; ROW_BLOCK * cols * E];
     let mut rb = 0;
     while rb < n_out {
         let rows = (n_out - rb).min(ROW_BLOCK);
@@ -198,32 +221,64 @@ mod tests {
         assert_eq!(pooled, serial);
     }
 
-    /// A transpose that runs inside a job of the same pool must not
-    /// dispatch into it again: the dispatch lock is not reentrant.
+    #[test]
+    fn pooled_unaligned_transpose_preserves_edges() {
+        let pool = ComputePool::new(4);
+        // Tile boundary, block boundary, both kinds of edge, and more
+        // workers than blocks. An unaligned subslice is legal for either
+        // element size.
+        for (n_in, n_out) in [(1, 129), (7, 64), (129, 65), (256, 256), (1032, 259)] {
+            for e in [2, 4] {
+                let n = n_in * n_out * e;
+                let src: Vec<u8> = (0..n + 1).map(|v| (v % 251) as u8).collect();
+                let mut dst = vec![0xaa; n + 4];
+                transpose_matrix(&mut dst[3..], &src[1..], n_in, n_out, e, Some(&pool));
+                for r in 0..n_out {
+                    for k in 0..n_in {
+                        let start = 1 + (r * n_in + k) * e;
+                        let out = 3 + (k * n_out + r) * e;
+                        assert_eq!(&dst[out..out + e], &src[start..start + e]);
+                    }
+                }
+                assert_eq!(&dst[..3], &[0xaa; 3]);
+                assert_eq!(dst[n + 3], 0xaa);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "short transpose buffer")]
+    fn transpose_checks_source_bounds_before_loading_tiles() {
+        transpose_matrix(&mut [0; 128], &[0; 127], 8, 8, 2, None);
+    }
+
+    /// The dispatch lock is not reentrant. Invoke the pooled path from each
+    /// worker with its own destination to exercise the serial fallback.
     #[test]
     fn transpose_inside_a_pool_job_takes_the_serial_path() {
-        let (n_in, n_out, elem_bytes) = (64usize, 32usize, 4usize);
+        let (n_in, n_out, elem_bytes) = (128, 256, 4);
         let elements = n_in * n_out;
         let source: Vec<u8> = (0..elements * elem_bytes)
             .map(|v| (v % 251) as u8)
             .collect();
-        let mut packed = vec![0u8; elements * elem_bytes];
+        let mut expected = vec![0u8; source.len()];
+        transpose_matrix(&mut expected, &source, n_in, n_out, elem_bytes, None);
         let pool = ComputePool::new(4);
-        let base = packed.as_mut_ptr();
         pool.compute(|_, _| {
             assert!(pool.is_dispatching_here());
-            // SAFETY: the job owns the destination until the dispatch ends.
-            let dst = unsafe { std::slice::from_raw_parts_mut(base, elements * elem_bytes) };
-            transpose_matrix(dst, &source, n_in, n_out, elem_bytes, Some(&pool));
+            let mut packed = vec![0u8; source.len()];
+            transpose_matrix(&mut packed, &source, n_in, n_out, elem_bytes, Some(&pool));
+            assert_eq!(packed, expected);
         });
-        for k in 0..n_in {
-            for r in 0..n_out {
-                let from = (r * n_in + k) * elem_bytes;
-                let to = (k * n_out + r) * elem_bytes;
-                assert_eq!(
-                    &packed[to..to + elem_bytes],
-                    &source[from..from + elem_bytes]
-                );
+    }
+
+    /// A tile boundary and a column block boundary in the same matrix: the
+    /// gather and the scatter have to agree on where the runs end.
+    #[test]
+    fn transposes_across_tile_and_column_block_boundaries() {
+        for (n_in, n_out) in [(129, 129), (257, 300), (512, 129)] {
+            for e in [2, 4] {
+                check(n_in, n_out, e);
             }
         }
     }

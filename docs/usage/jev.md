@@ -129,8 +129,28 @@ breakdown:
 ## 4. 多 question（顺序 forward pass）
 
 `--jev-question` 可重复，每次开启新问题；选项累积直到下一个
-`--jev-question` 或结束。N 个问题 = N 次顺序 prefill（不共享 KV cache，
-与 OpenJEV 当前实现一致）。
+`--jev-question` 或结束。N 个问题 = N 次顺序 forward，每次只读最后一个位置的
+logits。
+
+**共用的前缀只算一次**（2026-12-20）。走 `Qwen3Session` 的 scorer——Qwen3 一族
+（`qwen2` / `qwen3` / `qwen3moe` / `minimind2moe` / `qwen3vl` / `qwen3vlmoe` /
+`mage_vl` 的文本路径）与 `hunyuan-dense`——会记住上一个 pass 留下的 KV：下一个
+pass 的 prompt 开头与它相同时，只前向从整块边界起的尾部，开头的 KV 沿用上一个
+pass 的。context 因此只 prefill 一次，N 个问题的前向量从
+`N × (context + question_i)` 降到 `context + Σ question_i`。候选超过 26 个时的分组
+打分（§3.4）与 grouped 模式走同一个 scorer，同样受益。
+
+- **分数逐位不变**：续算点落在 `--prefill-batch-size` 的块边界上，后面每个 chunk
+  的行与「完整 prefill 同一个 prompt」时一模一样，所以是同一个计算，不只是数值
+  相等。`tests/jev_shared_prefix.rs` 在真实权重上按 bit 对拍。
+- **`prefill_ms` 的含义随之变了**：第一个问题含 context 的 prefill，之后的只含
+  自己的尾部，所以 JSON 输出里后面问题的 `prefill_ms` 会小得多。
+- **关掉**：`RMI_JEV_SHARED_KV=0` 让每个 pass 都从空 KV 完整 prefill（对拍、排查
+  用）。
+- **设备 session 不共用**：`--compute vulkan` / `auto` 建起常驻设备 session 时，每个
+  pass 仍完整 prefill（stderr 提示一次），见 TODO 的 JEV 条目。
+- **其余 trunk 不共用**：llama / lfm2 / lfm25 / qwen35 / gemma4 / spark /
+  nemotron_h 仍是每 pass 一次完整 prefill。
 
 ```bash
 rust-model-inference --model qwen3.gguf --jev \
@@ -222,10 +242,23 @@ JEV 按 `general.architecture` 自动选 chat template：
 | Mode | Prefill |
 |---|---|
 | Choice / Binary / Score（单 question） | ~5.7s (cold) |
-| Multi-question × N | ~5.7s × N（顺序，不共享 KV） |
+| Multi-question × N | 第 1 题同上；之后的题只 prefill 自己的尾部（§4） |
 
 注意：cold-start 包含模型加载 + tokenizer 初始化；连续运行时每次 prefill
 只算真正的前向传播时间（~200ms 量级）。
+
+**多 question 共用前缀的实测**（2026-12-20，Q8_0，4 线程，`release-fast`，context
+1031 token，`tests/jev_shared_prefix.rs` 的那组问题）：
+
+| | 每题单独 prefill | 共用前缀 |
+|---|---:|---:|
+| Qwen3-0.6B 第 2 题 | 21.6 s | 3.1 s |
+| Qwen3-0.6B 30 个候选（3 趟） | 72.1 s | 20.7 s |
+| Qwen3-0.6B 5 题合计 | 158 s | 74 s |
+| Hy-MT2-1.8B 第 2 题 | 36.0 s | 4.0 s |
+| Hy-MT2-1.8B 5 题合计 | 259 s | 97 s |
+
+合计里有一题是 Score 模式：它的 system prompt 与其它题不同，没有可共用的前缀。
 
 ## 10. 端到端使用
 
@@ -519,7 +552,7 @@ Choice / Binary / Score 与 MultiSelect / BlockChoice 的代码路径**完全隔
 | `src/app/jev/mod.rs` | 模块声明 + `pub use` 重导出 |
 | `src/app/jev/types.rs` | `JevMode` / `JevQuestionInput` / `JevResult` / `JevGroupInput` / `JevGroupedQuestionInput` / `JevGroupResult` / `JevGroupedResult` / `PreparedQuestion` / `PreparedGroup` / `PreparedGroupedQuestion` + `impl Serialize for JevResult` / `JevGroupedResult` |
 | `src/app/jev/single.rs` | `run_jev_decision` 入口 + 10 个 arch 的 dispatch 表 + `JevScorer` trait + `run_jev_decision_core` + 6 个共享 helper（`prepare_jev_questions` / `verify_label_tokens_single` / `jev_system_prompt` / `jev_labels` / `jev_payload_json` / `build_jev_prompt` / `print_jev_question` / `compute_jev_result`） |
-| `src/app/jev/single/qwen3.rs` (114 行) | Qwen3 single-mode scorer + `run_jev_decision_qwen3` |
+| `src/app/jev/single/qwen3.rs` (114 行) | Qwen3 single-mode scorer + `run_jev_decision_qwen3`；`PassForwards` 让相邻 pass 共用前缀的 KV（§4），`Qwen3JevScorer` 与 Hunyuan 的 scorer 共用 |
 | `src/app/jev/single/qwen35.rs` (130 行) | Qwen3.5 single-mode scorer + `run_jev_decision_qwen35`（走 `JevScorer` trait，通过 `run_forward_logits_qwen35_with_batch` free function） |
 | `src/app/jev/single/llama.rs` (141 行) | Llama 家族 single-mode scorer（覆盖 llama / k2-horizon / granite / nanbeige / qwen2_2 / minicpm）+ `run_jev_decision_llama` |
 | `src/app/jev/single/gemma4.rs` (117 行) | Gemma4 single-mode scorer + `run_jev_decision_gemma4` |
@@ -528,7 +561,7 @@ Choice / Binary / Score 与 MultiSelect / BlockChoice 的代码路径**完全隔
 | `src/app/jev/single/lfm25.rs` (89 行) | LFM2.5 包装 `Lfm2JevScorer` 的 single-mode scorer |
 | `src/app/jev/single/lfm2moe.rs` (90 行) | LFM2 MoE 包装 `Lfm2JevScorer` 的 single-mode scorer |
 | `src/app/jev/single/nemotron_h.rs` (90 行) | Nemotron-H single-mode scorer |
-| `src/app/jev/single/hunyuan.rs` (129 行) | Hunyuan-Dense 包装 `Qwen3JevScorer` 的 single-mode scorer |
+| `src/app/jev/single/hunyuan.rs` (129 行) | Hunyuan-Dense single-mode scorer（自持 `Qwen3Model`，forward 走 `PassForwards`） |
 | `src/app/jev/grouped.rs` | `run_jev_grouped_decision` 入口 + 9 个 arch 的 dispatch 表 + `JevGroupedScorer` trait + `run_jev_grouped_core` + 7 个共享 helper（`prepare_jev_grouped_questions` / `build_grouped_system` / `build_grouped_payload` / `allocate_group_labels` / `build_jev_token_ids_for_arch` / `compute_grouped_jev_result` / `print_grouped_result_text`） |
 | `src/app/jev/grouped/qwen3.rs` (92 行) | Qwen3 grouped scorer（包 `Qwen3JevScorer`） |
 | `src/app/jev/grouped/qwen35.rs` (117 行) | Qwen3.5 grouped scorer + `run_jev_grouped_qwen35`（走 `JevGroupedScorer` trait，同上通过 free function） |

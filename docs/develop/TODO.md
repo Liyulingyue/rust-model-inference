@@ -1,9 +1,8 @@
 # TODO — RustModelInference Roadmap
 
-This document merges the legacy `docs/TODO.md` (deep-dive format with
-TODO-001…TODO-018) and the roadmap-style `docs/develop/TODO.md`
-(checklist of upcoming work). The bottom half carries the detailed
-investigation notes; the top half carries the at-a-glance priority list.
+This document is the repository's roadmap. The top carries the at-a-glance
+priority checklist; the bottom carries the detailed investigation notes
+(`### TODO-NNN` entries, one per open thread).
 
 > **本文档只保留未完成的条目。** 已完成的条目已移除：
 > - 做完了的**工作**：细节见 git history；
@@ -12,41 +11,36 @@ investigation notes; the top half carries the at-a-glance priority list.
 > - 做完了的**契约**（某个模型/某个子系统的张量名、形状、参考 pin、复现命令）：见
 >   各自的 oracle README 或 `docs/usage/`。
 >
-> 找不到某条历史记录时，先查上面这三处，再查 git history。
+> 找不到某条历史记录时，先查上面这三处。
+>
+> **正文里出现的 `TODO-NNN` 编号可能是已经移出本文档的历史编号** —— 条目做完就删，
+> 编号不会回收 ⇒ 看到本文档里没有的编号，按上面那三处找（`COMPLETED_NOTES.md`
+> 的小节标题常常就写着那个编号，例如「TODO-004 结案」）。
 
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
-at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
-NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
-接线并在 Xeon Silver 4410Y（Sapphire Rapids）实测——见 TODO-005 2026-11-23 补充).
+at the bottom of this file (current x86-64 host: AVX-512 with
+AVX2 + FMA + F16C + AVX-VNNI + AVX-512F/BW/VNNI; Core Ultra 5 125H / Meteor Lake has
+AVX2 + FMA + F16C + AVX-VNNI without AVX-512; NEON on aarch64). F32/BF16/F16 zmm matmul
+and the Q8_0 zmm VNNI kernel are runtime-gated and measured on the AVX-512 host — see
+COMPLETED_NOTES §4.41 and §4.82.
 
 ---
 
 ## High Priority
 
-- [ ] **绑权重时只校验「format + mode 的组合」，不校验「数据布局」** ——
-      #403 新增的 `Qwen3Ops::bind_weight_ranges_mode` 用 `GpuMatmulSpec::validate()`
-      放行 format+mode 的组合，但 `allocate_bindings_ranges` **从不按 mode 重排数据**
-      —— 绑定进来的 buffer 是什么布局，取决于调用方的上传方。现有生产调用点
-      （`src/vulkan/qwen35/moe.rs`、`nemotron_h.rs`、`hy.rs`）传的是**已经按设备布局
-      备好**的专家权重（`view(gate, weights.stride_gate)`），所以问题还没暴露。
-      危险在于**需要重排**的 mode（`Q4_0 + FoldedQ8_0 / Q8KInput`）：走这个新入口时
-      数据是未折叠的 ⇒ **静默算错**（不报错、数字不对）。
-      **要做什么**：① 把这个入口限制成「不需要重排的组合」，或在 API 上写明「布局由
-      调用方负责」；② 或者给 `GpuMatmulSpec` 加一个「这个 mode 期望什么布局」的字段，
-      由绑定处核对。
-      **触发时机**：part 4~8 第一次用这个入口接专家权重之前。详见 TODO-110。
 - [ ] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
       `ExpertWindow` 把专家按 **expert id × stride** 摆放（与现有 MoE 权重 buffer 的
       布局一致 ⇒ 现有 shader 的 `chosen * rows` 寻址不用改，这正是它这么设计的原因），
-      但**空间按全量专家算**：30B 级 MoE（128 专家 × 每专家约 9.4 MB F16）⇒ 约
-      1.2 GB/层，52 层不可接受。而它只拷贝被选中的专家 ⇒ **绝大部分 arena 空间是
-      没写过的**。⇒ `capacities` 给不下 ⇒ 这个原语在现有布局下对 30B 级 MoE 不可用。
+      但**空间按全量专家算**：30B 级 MoE（128 专家 × 每专家约 9.4 MB F16）⇒ 一个矩阵的
+      单层专家存储约 1.2 GB，窗口预留 gate/up/down **三个**矩阵 ⇒ **3.6 GB（每个 session
+      一次**）。而它只拷贝被选中的专家 ⇒ **绝大部分 arena 空间是没写过的**。
+      ⇒ `capacities` 给不下 ⇒ 这个原语在现有布局下对 30B 级 MoE 不可用。
       **要做什么**：① 改路由/寻址支持**紧凑 slot**（路由器输出 slot 而不是 id，设备端
       用 slot 索引）—— 较大改动；② 或者把窗口限制在小模型/少专家，并在 API 上明确
       「稀疏布局 ⇒ 空间按全量专家算」（现在的 `bounded` 指的是调用方给的 `capacities`
       上限，不是「只放选中的」）。详见 TODO-111。
 - [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
-      2026-12-11 实测（aarch64 20 核，NVIDIA GB10 统一内存，91.3 GB 单一 heap）：
+      2026-12-11 实测（aarch64 20 核，Nvidia 机器的统一内存，91.3 GB 单一 heap）：
       设备路由专家让 MoE 段 30.1 → **22.9 ms/token**（−24%），但设备每 token 读
       1.09 GB 专家权重**把 host 的权重挤出缓存**，host 的注意力慢 4.9 ms、
       hyper-connection 慢 4.1 ms → 端到端持平或更慢。设备注意力档 70.4 ms/token
@@ -72,7 +66,18 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       留在同一块 arena 里），解锁 MTP 也要它（递归状态、投影捕获与回放缓冲要在同一块
       arena 里才能回退，见 GDN 那一条）。数字与复现见
       [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
-- [ ] **共享专家上设备：算子本身在设备上几乎免费，端到端却慢 20%** —
+      **更正（2026-12-25）：设备链现在比 CPU 路径快 1.72×**（**46.79 vs 80.65
+      ms/token**，6 轮轮换中位，32 token，16 线程，Nvidia 机器）。那天记的「仍比 CPU
+      慢 15%」是**三件事叠在一起**的结果，现在三件都处理了：
+      ① **共享专家的 scale 上设备** ⇒ host 每层都不碰（它本来就占每 token 17.5 ms）；
+      ② **连续 3 个递归层一次提交** ⇒ merged 提交 30 → 11/token（一次提交约值
+      195 µs）；③ **host 的线程池在设备路径上 park** ⇒ 稀疏注意力每层白付唤醒代价
+      （attention 段 6.97 → 3.29 ms/token，见共享专家那一条的更正）。
+      **⇒ 「设备比 host 慢」这个前提整个反过来了**：在这台机器上，设备链是这个模型
+      最快的路径。**下一步的杠杆是每层的 dispatch 数**（每层 ~33 个 dispatch、~1.2 ms，
+      而 GPU 时间戳上每个 mark 之间只有几微秒的活 ⇒ 成本在延迟与 barrier 上，
+      见下面「一次提交覆盖多层」那条）。
+- [ ] **共享专家上设备：scale 留在 host 后与 host 逐位相同，端到端 +0.6%~0.9%（默认还关着）** —
       2026-12-15（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
       **为什么做**：共享专家在 host 上每层 438 µs（每 token 17.5 ms）——它把
       3.3 MB 的 Q8_0 权重每个 token 重新反量化一遍。搬上设备后 MoE 的输出就不出
@@ -93,11 +98,103 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **结论**：设备链的速度**对模型的末位数字敏感**（同一个末位差，在 dense 投影
       上让 decode 快 6.6%，在共享专家上让它慢 20%）→ 这条路径**默认关**，实现
       留在树里（它是「一次提交覆盖多层」的前提）。
-      **待做**：要让这条路径划算，需要设备端的共享项与 host **逐位相同**：gate 的
-      F32 点积复刻 host 的归约（现在是 tiled float kernel），三个投影复刻 host 的
-      int8 归约树。夹具已证明差的是**顺序**不是**算法**。
-      **验收**：`RMI_QWEN4_VULKAN_SHARED=1` 的 decode 不慢于默认路径。
-      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md#判决实验共享专家上设备--算子免费端到端不划算)。
+      **更正（2026-12-22）：末位差的根因不是归约树，是 sigmoid 里的 exp。**
+      glibc aarch64 的 `expf` 比正确舍入**低 1 ULP**（设备用的是正确舍入的
+      `exp_accurate`），约 **0.2%** 的参数会差 1 ULP；而 scale 乘的是**整行** →
+      1 ULP 进残差 → 稀疏注意力按阈值**选块** → 块一变后面全变 → 门禁 7/8（差的
+      那一题是「阿里巴巴集团通义实验室」对「阿里巴巴通义实验室」）。
+      **改法**：设备只算两个投影（gate/up 的乘积再过 down = **term**），**scale 留在
+      host**——host 本来就要算那一行激活，scale 只是它的 sigmoid，用 libm 的 `expf`。
+      设备端的 Q8_0 投影与 host 的 Q8_0 kernel **逐位相同**（NEON 的「每块一个精确
+      int32 点积再 fma」= 设备的 mode-1 路径）→ 末位回到 host 的数。
+      **测到的**：host 侧 54 → **10 µs/层**（只剩 gate 点积 + sigmoid + 相加）；设备
+      侧 **46.5 µs/层**（gate_up 26.0 + silu 4.1 + down 16.4）；端到端 **+0.4% ~ +0.9%**
+      （三次 12 轮顺序平衡 A B B A：48.4 → 48.0、48.3 → 48.0、48.2 → 48.0 ms/token），
+      对 main（PR #421）**+3.4% ~ +4.9%**（50.1 → 48.4 与 50.6 → 48.1 ms/token）。
+      **判据**：夹具 `qwen4_shared_expert_matches_the_host` 改成比**位模式**
+      （`to_bits`）：设备端的 term 与 host 的 term **0 个元素不同**，乘上 scale 加到
+      routed 输出上逐位相同；金标准门禁 **8/8**（改前 7/8）。
+      **试过并否掉的**：transposed Q8_0 布局（down 16.4 → 30.7 µs，慢 1.9×）与 flat
+      布局（dense 投影上快 2.7×，但归约顺序不同 → 末位不同）。
+      **还差在哪**：设备的两个投影是**并行度**受限，不是带宽受限——gate_up 2.1 MB /
+      26.0 µs = 81 GB/s（16 个 warp），down 1.05 MB / 16.4 µs = 64 GB/s（64 个 warp），
+      而 DRAM 上限约 250 GB/s、路由专家的 down 能跑到 ~215 GB/s。**一个 lane 一行**，
+      所以并行度 = 输出行数 / 32，每个 warp 串行走完一行的 block，每一步都在等 DRAM
+      → 时间 = 步数 × 延迟。**再拆 workgroup 没有用**（warp 数由行数定死）。
+      要真快只能像 flat / tiled kernel 那样把**归约轴拆给 lane**（再按树相加）——
+      但那**改归约顺序** → 末位不同 → 回到那个坑。
+      **试过了，不划算（2026-12-22）**：让共享专家的 gate_up 与路由专家的 gate_up 并发
+      （两者之间不设 barrier，之后再补一个）—— 端到端 **慢 4.6% ~ 7.8%**（10 轮顺序
+      平衡：48.4 → 51.3 ms/token 与 47.9 → 51.6 ms/token）。**连「共享专家不开、只把
+      路由专家 gate_up 的 barrier 挪到同一处」的对照也是慢 4.6%**：录出来的命令流
+      应当完全一样却更慢，**没解释清楚**；能说的结论是**路由专家 gate_up 之后的那个
+      barrier 在这个驱动上是承重的**，动它之前要先有设备级的测量。
+      （设备确实会让没有依赖的 dispatch **部分重叠**：把共享专家的 gate_up 再录一遍、
+      deferred、中间无 barrier，两次的 wall 是 26.0 + 16.4 µs 而不是 26.0 × 2，合起来
+      99 GB/s 比单个的 81 GB/s 高。重叠本身可行，但把它接到链上就亏。）
+      **更正与补充（2026-12-24）：「保持设备接线」与「scale 在哪边」是两件事。**
+      上一条把「scale 留在 host」写成了唯一的做法，其实那是**接线之后的一个选择**：
+      设备仍然算共享专家的两个投影（接线不变），只是 scale 由谁算可以是变体。新增
+      开关 `RMI_QWEN4_VULKAN_SHARED_SCALE=host|device`（**默认 host**）：`device` 时
+      设备连 gate 的 F32 点积、sigmoid 与 `out += scale * term` 一起做，host 一行
+      都不碰。
+      **设备端可以做到逐位相同，但要两件事**：① gate 的点积必须按 host 的**左到右**
+      顺序（host 的 NEON 是「每 4 个乘积分开乘、分开加」，见
+      `src/ops/kernel/f32/neon.rs`）→ 新 shader `f32_dot_scale.comp`：**乘积并行算、
+      lane 0 顺序相加**（顺序不能拆，但乘积可以并行）；② **设备的 f32 除法不是正确
+      舍入**（实测约 **1/8** 的参数差 1 ULP）→ 商要在 **f64** 里取、再舍入一次到 f32
+      （单次舍入 vs 双重舍入的差别约 1/5 亿，可忽略）。exp 用仓库已有的
+      `glibc_expf.glsl`（glibc `expf` 的逐位转写，需 `shaderFloat64`；本机支持，
+      不支持的设备自动留在 host）。**没有 `shaderFloat64` 的设备走 host 那条**。
+      **判据**：新夹具 `qwen4_shared_gate_and_scale_match_the_host`（4096 行）——
+      gate 与 scale 都与 host **0 个元素不同**；金标准门禁 **8/8**（device 变体在
+      修掉除法之前是 5/8，capital/code/science 三题不同）。
+      **测到的**：device 变体端到端 **61.8 ms/token**，host 变体 **47.9** → **慢
+      29%**（8 轮逐轮轮换取中位：48.16 / 47.89 / 61.84）。**慢的原因不是 kernel**：
+      GPU 时间戳上 dot 24 µs + scale_add 4 µs，而**链上多出的 dispatch 让 host 早到
+      早等**——fence 等待 +240 µs/提交（1538.8 → 1938.1 ms / 1666 次提交），stage
+      trace 上 attention 段 3.5 → 10 ms/token。对照实验：给 host 变体**加一个无害的
+      额外 dispatch**只多 0.6 ms/token（48.3 vs 47.9），所以不是 dispatch 的数量，
+      是**host 不再读回 term 之后，链的时序变了**。
+      **结论**：**scale 留在 host**（默认）；`device` 变体留着——它是「设备端能逐位
+      复现 host 的 sigmoid」这件事的证据，也是以后链的时序改了之后可以重测的开关。
+      **更正（同日晚些时候）：那 29% 的原因没有闭合，不是 GPU 侧慢。** 逐条排除：
+      ① GPU 时间戳说 merged 层只 +1.9%、dense tail 反而 −10%；② host 变体里加
+      **同样**的两个 dispatch 只多 1 ms/token ⇒ 不是 dispatch 的数量或位置；
+      ③ 两变体的逐层状态（140 条 `qwen4.hc_mixed`）**逐位相同** ⇒ 不是落在「重」的
+      轨迹上。⇒ 按提交类型分账，**慢的是 merged 提交（+239 µs/层）**，剩下的嫌疑是
+      device 变体的 host 路径（它做的活更少却更慢），**因果链没闭合**。
+      **判据上的教训**：**墙钟不是这条路径的判据** —— 状态逐位相同、工作量相同，
+      墙钟仍差 30%。要判变体值不值，先让两边落在同一条轨迹上（本例做到了），
+      再解释剩下的差。
+      **更正（2026-12-25）：那 29% 的原因闭合了 —— 是 host 的线程池在 park。**
+      device 变体让 host 在层与层之间**无事可做**（不读回 term、不算 gate/scale/不加、
+      也不写 block），一段几十毫秒；而 `ComputePool` 的 worker 空闲 `PARK_AFTER = 2 ms`
+      就 park，唤醒要几十微秒 ⇒ **唯一需要它们的 host 活（稀疏注意力）每次都付唤醒
+      代价**。按线程数拆开就是证据：16 线程时 host 变体的 attention 2.49 ms、device
+      变体 **7.04 ms**（≈ 单线程的 5.93 ms ⇒ **16 个线程一点用都没有**）。
+      **修法两条**：① `ComputePool::set_keep_warm` —— device 链在跑时让 worker 别
+      park（默认关，别的路径不变）；② **一次提交覆盖多层** —— 3 递归 + 1 稠密的布局里，
+      三个递归层之间 host 没有任何活，device 变体里 host 一层都不碰 ⇒ 一段递归层共用
+      一个 command buffer（merged 提交 30 → 11/token，一次提交约值 195 µs）。
+      **更正上一条的结论**：**`scale 留 host` 不再成立** —— 8 轮中位 47.49（host 的
+      scale）/ 49.12（device，每层一次提交）/ **46.88 ms（device，分段）**，device
+      变体成了最快的一条。默认仍留 host：**1.3% 在噪声量级**，而 device 变体是
+      「一次提交覆盖多层」这条路的前提。
+      **~~顺带记下时钟~~（这条作废，2026-12-25 当日再更正）**：曾写「decode 期间 SM
+      时钟停在 208 MHz、设备一半时间闲着」——**采样来自一个失败的运行**
+      （`--max-context` 太小 ⇒ 量到的是加载阶段），而且 `dmon` 的最后一列是 **pclk**
+      不是 SM 时钟。重新测：**decode 期间 utilization 82%**（设备不闲），`clocks.sm`
+      的读数在这台机器上不可信。⇒ **「占空比/时钟」这条线索没有证据，撤回**；
+      下面的「少提交」那一条仍然成立（它是按提交数量的实测）。
+
+      **还开着**：① **x86 上核对 host 的 AVX2 Q8_0 kernel 的尾部行归约**（不足 4 行
+      一组的走单个累加器，与设备的 mode-8 不同；本模型的 512/2048 行都能被 4 整除，
+      尾部不出现，但没有在 x86 上验过）→ 核对后把 `RMI_QWEN4_VULKAN_SHARED` 默认
+      打开；② 上面那条并发。
+      **验收**：`RMI_QWEN4_VULKAN_SHARED=1` 的 decode 不慢于默认路径 —— **已达**
+      （+0.4% ~ +0.9%）；默认打开还差 x86 的核对。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md#判决实验2026-12-22共享专家上设备--scale-留在-host路径从慢-20-变成快-0409)。
 
 - [ ] **一次提交覆盖多层：设备的带宽在提交之间掉 14 倍，这是现在最大的杠杆** —
       2026-12-15（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
@@ -116,12 +213,13 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       递归层：读回 + host 的共享专家 + 提交开销），不是 500 µs；MoE 的散读其实跑在
       **~56–68 GB/s**（每层 25.2 MB / 370–450 µs）。所以"让设备别闲"这一条只值
       **~7%**，不是 40%。
-      **真正的瓶颈是延迟与占用，不是带宽**（见下一条）：每层 1600 µs 里，HC mixer
+      **真正的瓶颈是延迟与占用，不是带宽**（见 [设备链](../../tools/oracle/qwen4/vulkan-chain.md)
+      的「设备端每层的时间去哪了」那一节）：每层 1600 µs 里，HC mixer
       与 GDN 占了 ~75%，而它们在 1 行（decode）时只有 7–12 GB/s，64 行时却有
       90–103 GB/s。
       **仍要做的**（按收益排序已变）：
       (1) 缩短设备端的**依赖链**：每个 dispatch 之间的 barrier 让本可并行的 dispatch
-      排队（已按此改掉 mixer 的四个流归一化，见下一条）；
+      排队（已按此改掉 mixer 的四个流归一化，测得见同上一节）；
       (2) 递归层的块输出**留在设备上**（链里已有 `pending_combine`，但 host 每层还是
       要把它读回来再写回去），连续 2~3 个递归层录进**同一条 command buffer**
       （Qwen4-35B-A3B 的 30 个 GDN 层是每 4 层一个稠密层，也就是 3 个连续的递归层一组）；
@@ -130,26 +228,33 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **验收**：decode 的每 token 墙钟从 79 ms 继续往下走。
       **风险**：末位数字会变（设备链的速度对它敏感），所以必须重新量端到端、重新过
       行为门禁。**关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、上两条。
-
-- [x] **mixer 的四个流归一化之间不要写 barrier：decode 快 6.5–7.1%** —
-      2026-12-16（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
-      **背景**：HC mixer 要归一化 4 个残差流，每个流一个 RMS norm dispatch。
-      **测到的**：每多一个 norm dispatch，mixer 的成本就多 ~100–150 µs（夹具
-      `qwen4_hc_layer_submit_cost_breakdown`：只发 1 个 norm 时 mixer 的工作是 198 µs，
-      发 4 个是 643 µs），而这四个 dispatch 写的是**互不重叠**的区域 —— 它们之间的
-      barrier 什么都没换来，只是让每个 dispatch 等前一个结束。
-      **做了什么**：`src/vulkan/ops.rs` 加了 `record_rms_norm_rows_deferred`（共享路径
-      的语义不动，原函数照旧写 barrier），HC 的 mixer 用它：前三个流延后 barrier，
-      最后一个照旧。**计算逐位不变**（同一批 kernel、同一批数据、同一批输出）——
-      32 token greedy 的生成结果与改前**逐字相同**。
-      **测到的**：decode（32 token greedy）2.648 s → **2.460 s**，快 **7.1%**（3 轮全稳，
-      两组无重叠）；12 token：0.95 s → 0.89 s；每 token 墙钟 85.5 → 79.4 ms。
-      **待做**：同一把尺子量别处（每处单独量、单独验生成结果逐字相同）：
-      (1) GDN 的 4 个投影（qkv/gate/beta/alpha）互相独立，却各自带着 barrier；
-      (2) mixer 的低秩投影与 inject 投影读同一份量化结果，彼此独立；
-      (3) MoE 的 24 个专家投影互相独立。
-      **验收**：decode 每 token 的墙钟从 79 ms 进 70 ms 档。
-      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+      **已做（2026-12-25）：上面第 (2) 条「连续 2~3 个递归层录进同一条 command
+      buffer」实现了** —— 3 递归 + 1 稠密的布局里，三个递归层之间 host 没有任何活，
+      而 device 的 scale 变体里 host 一层都不碰 ⇒ 一段递归层共用一个 command buffer
+      （`src/vulkan/qwen4_chain.rs` 的 `record_segment`，开关
+      `RMI_QWEN4_VULKAN_CHAIN_SEGMENT=0` 可退回每层一次提交）。
+      **测到的**：merged 提交 **30 → 11/token**；每 token **63.23 → 59.49 ms**
+      （8 轮轮换中位）⇒ **一次提交约值 195 µs**。门禁 8/8（三变体）、逐层状态
+      140 条逐位相同 ✓。
+      **同日再进一步**：**稠密层的 tail 顺带装上它后面那段递归层**（两者之间没有 host
+      的活）⇒ 提交 **34 → 25/token**（merged 11 → 2，9 段跟着前一个稠密层的 tail 走），
+      每 token **46.88 → 45.44 ms**（host 的 scale 47.37）⇒ device 变体比 host 的
+      scale 快 **4.1%**。再一条小的：**GDN 的 qkv/gate 去掉各自的收尾 barrier**
+      （写不相交的区域，alpha 之后那条显式 barrier 已覆盖四条）⇒ **45.50 → 45.28 ms**
+      （0.5%）。**现在设备链 45.28 ms/token，CPU 路径 80.65 ⇒ 1.78×**。
+      **还开着**：**每层 ~33 个 dispatch、每层 ~1.2 ms，而 GPU 时间戳上每个 mark 之间
+      只有几微秒的活** ⇒ 成本在 **dispatch 的延迟与 barrier** 上，不在算术上。
+      **⇒ 下一步是「少 dispatch / 少 barrier」，不是「少算」。**
+      （~~把时钟升上去~~ **这条作废**：曾按 `nvidia-smi` 读到 decode 期间 SM 停在
+      208 MHz 而推断「设备一半时间闲着、驱动把它压在最低档」——**那次采样来自一个
+      失败的运行**（`--max-context` 太小，量到的是模型加载阶段），而且 `dmon` 的最后
+      一列是 **pclk** 不是 SM 时钟。**重新测**：`--max-context 4096`、256 token、
+      每 0.2 s 采样 ⇒ **decode 期间 utilization 82%**（设备不闲），而 `clocks.sm` 在
+      这台机器上读数不可信（加载期与 decode 期都读 208，prefill 的密集段读到 2288）。
+      ⇒ **「占空比/时钟」这条线索没有证据，撤回**；下面的「MTP/批处理让行数变多」
+      也就失去了它的主要理由，**保留为待评估项**（多行确实能填满 kernel：仓库里早
+      有「1 行 7–12 GB/s vs 64 行 90–103 GB/s」的夹具数字）。
+      **验收**：decode 的每 token 墙钟继续下降（现在是 46.79 ms，CPU 路径 80.65）。
 
 - [ ] **GDN 的两个小投影（beta/alpha，各 32 个输出）每层 ~0.2–0.5 ms：它们花的是 dispatch 的钱，不是字节的钱** —
       2026-12-16（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
@@ -164,22 +269,103 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       两次，归约顺序会变 → 末位会变），端到端只快 **0.5%**（2.460 → 2.447 s，
       夹具 16/16 通过、生成结果仍正确）—— 远不是分相数字暗示的 15–37%。
       **所以**：**只有端到端可比**；分相夹具只用来指出「哪一段值得看」，不用来估收益。
+      **再更正一次（2026-12-17，实战路径直接量）**：beta 与 alpha 在**实战**里几乎免费 ——
+      临时跳过这两个投影（诊断用 ✓，已撤 ✓）量每个递归层的设备时间：正常 1194/1219/1210 µs
+      ✓，跳过 1214/1174/1168 µs ✓ → **差 ~36 µs/层**（30 层 → **~1.1 ms/token** ✓，
+      2%）✓。**隔离夹具的 185–480 µs 几乎全是「每次单独 dispatch 要付一次提交」的
+      开销** ✓ —— 实战里这些 dispatch 搭在同一次提交里 ✓ → 所以**不必**给它们写拆
+      workgroup 的 kernel ✓（最多值 2% ✓，不值得一个新 shader ✓）。
       **待做**：
-      (1) 给「输出很少、输入很宽」的投影一个**跨 workgroup 拆归约**的 kernel：
-      HC 那边的 `qwen4_hc_split_k.comp` 只拆到 lane，实测对 HC 的低秩投影只快 5% ✗
-      → 这次要拆到 workgroup ✓。**用端到端量**，别用分相数字估。
+      (1) ~~给「输出很少、输入很宽」的投影一个跨 workgroup 拆归约的 kernel~~ ——
+      **取消** ✓（见上面的更正 ✓）：实战里收益 ~1.1 ms/token ✓，不值得 ✓。
       (2) **顺带查清**：把 beta/alpha 改成复用 qkv 的量化结果（共享路径的
       `PreQuantized` 模式）时，夹具（rows=2）输出 NaN，而 decode（rows=1）与
       prefill（rows=24）正常 → 共享路径的 `PreQuantized` 分支在多行下**可疑**
       （行偏移或量化区的步长），定位并修掉。
       **验收**：decode 每 token 进 70 ms 档。
+      **更正（2026-12-28 的重新剖面 ✓）**：这两段**已经跟着 lane-row 的 kernel 变快了**
+      ✓ —— 它们的输出行数（Q8_0 的 `[2048, 64]` ✓ → 64 行 ✓）< 2048 ✓ → 走的正是
+      那个 kernel ✓：**12.6 → 8.7 µs/次 ✓（beta ✓）与 12.6 → 8.4 µs/次 ✓（alpha ✓）**
+      （**−31.5% / −33.3%** ✓，各 30 次/token ✓ ≈ **245 µs/token** ✓）—— 同一台机器、
+      同一个二进制、两次重复 ✓（两次的差 < 1% ✓）。所以这条的「值得写拆 workgroup 的
+      kernel」**不用做** ✓（那正是 lane-row 干的事 ✓）；剩下的 (2)（`PreQuantized` 在
+      多行下出 NaN ✓）仍然有效 ✓。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+
+- [ ] **设备每 token 有 ~22 ms 在空转（占 40%）：这比任何单个 kernel 都大** —
+      2026-12-21（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
+      **背景**：每 token 的墙钟 ~55 ms ✓，而**设备自己**（GPU 时间戳 ✓）只忙 ~33 ms ✓
+      （30 个递归层 × 880 µs ✓ + 11 个稠密层 × 610 µs ✓）→ **~22 ms 在空转 ✓**
+      （2026-12-22：提前录制把其中 2.5 ms 藏掉了 ✓ —— 递归层与稠密层的 head/tail
+      都提前录了 ✓，还剩 ~19 ms ✓）。
+      host 侧的时间线（提交时刻 + fence 返回时刻 ✓，与 GPU 时间戳对齐 ✓）给出每个
+      递归层 **276 µs** 的空转 ✓：
+      - **record 73 µs** —— CPU 录 ~40 个 dispatch ✓，设备此时无事可做 ✓；
+      - **host 的 shared expert 73 µs** —— CPU 算 shared expert 的 3 个投影 ✓；
+      - **fence 唤醒 ~130 µs** —— 从提交返回到 fence 返回 ✓。
+      **为什么重要**：它**比最大的单个 kernel 还大** ✓（scan 94 µs ✓、qkv 88 µs ✓、
+      router 55 µs ✓ 都是它的零头 ✓），而且**不会随设备变快而变小** ✓ —— 再抠 kernel
+      只能拿到它的零头 ✓。
+      **待做**（都需要评估，按可行性排序 ✓）：
+      (1) **host 的 shared expert 上设备** —— 但要与 host **逐位相同** ✓，否则 MoE 的
+      路由会换 ✓、稀疏注意力的选块会换 ✓（门禁 5/8 不过 ✓）→ 见上面「共享专家上设备」
+      那两条 ✓。
+      **更正（2026-12-22）**：当时以为「逐位相同」做不到 ✓，其实**差在哪已经找到了**
+      ✓ —— host 的 shared expert 的三个投影里，**gate_up 与 down 用的是 Q5_0 权重
+      ✓**，设备上的 Q5_0 kernel 与 host 的 `scalar.rs` **本来就是同一个归约顺序 ✓**
+      ✓（`shaders/glsl/q5_0_matmul.comp` ✓）；**差的是 gate ✓**：host 用 CPU 的
+      F32 点积（`gate_inp_shexp` 是 F32 ✓），设备用 transposed 的 F32 kernel ✓，
+      归约顺序不同 ✓，再叠上 sigmoid 的 expf ✓（libm vs shader ✓）→ 末位差 ✓ →
+      路由换 ✓（实测文本在**第 20 个 token** 才分叉 ✓）。
+      **=> 可行的路径**：**gate 与 sigmoid 留在 host 上算 ✓**（host 本来就有那一行
+      激活 ✓，算一个 2048 的点积 ~2 µs ✓），把算出来的 scale 写回 arena ✓（4 字节
+      ✓），设备只算 gate_up/down ✓（Q5_0 kernel ✓ 顺序与 host 一致 ✓）→ 数值逐位
+      相同 ✓ → 残差不用回 host ✓ → **「一次提交覆盖多层」的前提就具备了 ✓**；
+      (1b) **host 的 sparse attention 上设备**（TODO 里另一条 ✓）—— 3.4 ms/token ✓；
+      (2) **两个 command buffer 交替** —— **已做 ✓**（2026-12-22 ✓，见
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)）：递归层与稠密层的
+      head/tail 都提前录制 ✓，设备执行当前层时 CPU 在录下一层 ✓。**实测每 token 省
+      2.5 ms ✓**（端到端 50.8 → 48.5 ms/token ✓，+4.5% ✓；对 main 50.5 → 48.3
+      ms/token ✓，+4.3% ✓）。
+      **更正**：原来估「省掉 record 的 73 µs/层 ≈ 3.8 ms/token」✓ —— **实测省
+      2.5 ms/token** ✓：录制没有完全藏住 ✓（提交的延迟还暴露 ~26 µs ✓）。
+      **前提（已绕过 ✓）**：host 写的残差必须在下一层执行**之前**写进去 ✓ —— 做法是
+      「录下一层」与「写残差」分开 ✓：录制只录命令 ✓，host 写残差仍在提交之前 ✓，
+      所以**不依赖** shared expert 上设备 ✓。
+      **坑**：PLE 层（layer 1 之前）的 `flush_pending` 会折掉待折叠的块 ✓ —— 提前录制
+      会把这次折叠提前消费掉 ✓，PLE 层读到的残差就少了一次折叠 ✓（生成结果变了，
+      但三次跑一样 ✓，是逻辑错不是竞态 ✓）→ 链现在知道 PLE 层的索引 ✓，不跨它预录 ✓；
+      (3) **fence 的唤醒延迟** —— **已排除 ✓**：自旋轮询 `get_fence_status` 实测**慢
+      56%** ✓（1.65 s → 2.57 s ✓，4 轮顺序平衡 ✓）：阻塞等待把核心让出去 ✓，自旋把
+      16 线程要用的 CPU 抢了 ✓。
+      **验收**：decode 每 token 进 45 ms 档 ✓；设备忙时占墙钟 > 80% ✓（GPU 时间戳量 ✓）。
+      **更正（2026-12-28 的重新剖面 ✓）**：空转的量**已经小了很多** ✓ —— 墙钟从 ~55 ms
+      降到 **43.3 ms/token** ✓，而**设备自己**忙 **34.0 ms/token** ✓（GPU 时间戳 ✓，
+      decode 的单行口径 ✓，两次重复 ✓）→ **空转 ~9.3 ms（21%）✓**，不再是 ~22 ms
+      （40%）✓。**这条仍然是最大的杠杆** ✓（9.3 ms 比任何单个 kernel 都大 ✓：
+      `moe.gate_up` 4.6 ms ✓、`gdn.qkv` 2.9 ms ✓、`hc.gate` 2.3 ms ✓、
+      `hc.norms` 2.1 ms ✓ 都是它的零头 ✓）。剩下的空转是 **host 侧**（稀疏注意力 ✓、
+      KV ✓、选块 ✓）与**提交之间的空档** ✓ —— 要动它就得走上面那几条（shared expert
+      上设备 ✓、稀疏注意力上设备 ✓、一次提交覆盖多层 ✓）。
+      **另外**：设备侧现在有两处**明确的「闲着」** ✓（重新剖面 ✓，decode 的单行口径 ✓）：
+      `hc.gate`（29.1 µs/次 ✓、80 次/token ✓、**~77 GB/s** ✓ ≈ DRAM 上限的 1/3 ✓）
+      与 `hc.norms`（26.4 µs/次 ✓、80 次/token ✓、**纯 dispatch 延迟** ✓）→ 合计
+      **4.4 ms/token（设备时间的 13%）✓** —— 这是「空转」之外的另一类（设备在跑，
+      但跑得不饱 ✓）。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
       设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
       host 做归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。
       只有这两块上了设备，连续多层才能进同一条 command buffer，设备的读取才能离开
-      「空转」区间（真模型现在 62 GB/s，夹具里 365 GB/s）。
+      「空转」区间。
+      **更正（2026-12-18）**：这里原来写着「真模型现在 62 GB/s，夹具里 365 GB/s」✓ ——
+      **那是错的** ✓：62 GB/s 是把整层的时间除以它读的字节 ✓，而层里**读权重的那几段
+      实测 150–250 GB/s** ✓（qkv 196 ✓、gate 165 ✓、专家 235–247 ✓）✓，已经在这台机器
+      的 DRAM 上限（250 GB/s ✓）附近 ✓；夹具那个 365 GB/s 是 **L2 命中**的数字 ✓（高过
+      DRAM 的上限 ✓）。**所以搬注意力上设备的理由不是「提高读速率」** ✓，而是**让 host
+      的活与设备的活重叠** ✓（host 的稀疏注意力 3.4 ms/token ✓ + 共享专家 2.9 ms ✓
+      现在都在设备的关键路径上 ✓，而且每层要等一次 fence ✓）。
       **待做**：(1) KV cache 搬到设备，索引与选块规则与 host 完全一致（块数每个 token
       不同）；(2) 共享专家（`ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp`）上设备
       ——它还是**多段提交的前提**：共享专家在 host 上时，MoE 的输出要回 host 加它再写回
@@ -201,7 +387,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       query/key 用 **legacy L2 归一化**（`x / sqrt(sum(x^2) + eps)`，等于 kernel 的
       第二相位）。
       **不接进去的理由**：recurrent 层现在完全在 host 上，单独搬上设备而不同专家合并到
-      同一次提交，只是多一次往返，收益是负的 → 等共享 arena（上一条）。
+      同一次提交，只是多一次往返，收益是负的 → 等共享 arena（见下面「解锁顺序」的 (1) ✓）。
       **另一个缺口**：draft block 会把 recurrent 层再跑一遍，状态要能退回去；host 有
       shadow state，设备没有。
       **2026-12-11 更新（已接进设备链）**：设备链（`RMI_QWEN4_VULKAN_CHAIN=1`）把 GDN
@@ -213,7 +399,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `scratch.qwen4.hc_res`，而链式路径下 4 条残差常驻设备 arena，host 那份是陈旧的；
       (2) **递归状态在设备上，投机验证失败要能退回去**——设备的 `conv_state` / `ssm_state`
       随 `record` 就地推进，没有影子也没有回退路径；host 侧有 `scratch.conv_states` /
-      `ssm_states` 且每 chunk clone 一份快照。
+      `ssm_states`，**设备链下它们不再被推进**（每 chunk 的 clone 快照已省掉，见
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md) 的「判决实验：设备链下，host 的
+      递归状态快照是纯浪费」那一节 ✓）→ 回退仍然没有影子 ✗。
       另有一条**设计约束**（不阻塞解锁，但决定实现形态）：专家选择也在设备上，host 永远
       不知道某 token 选了哪些专家 → 回退时的重放必须留在设备上做（同一份输入重算，
       选中的专家自然一致）；一旦重放跑到 host 上，ulp 级差异可能换掉边界上的专家。
@@ -231,12 +419,164 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **验收**：MTP 在设备链下能跑，且 draft 拒绝后递归状态与 host 一致（逐层对拍
       `qwen4.gdn_state`）；接受率与 host 路径的差异走统计口径（设备路径的 target 与 host
       差 ulp 级）。**关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+- [x] **Qwen3.5 的设备路径的词表投影吃的是 native 速率：值不值得改，要先评估** —
+      2026-12-17（记；数据来自 Qwen4-35B-A3B Q8_0 那台 Nvidia 机器，16 线程）。
+      **为什么值得看一眼**：Qwen3.5 的设备路径**已经在设备上做词表投影** —— arena 里三个区
+      都是（`logits` ✓、`logits_rows`（投机验证逐行投影 ✓）、`mtp_logits`（草稿头自己的 ✓）），
+      但权重按 **native 布局**上传：布局是跟着 spec 走的（`GpuMatmulSpec::device_layout`
+      ✓），而它只听全局开关 `RMI_GPU_Q8_TRANSPOSED`（**默认关** ✓）→ 这条路吃的是 native
+      的速率 ✓。Qwen4 上刚测过的那个形状（2048→151936）正是 transposed 赢的形状：
+      **96.1 → 227.7 GB/s（2.37×）**，而且**保序** ✓ → logits 逐位相同 ✓（Qwen4 那条已接 ✓）。
+      **为什么不能直接照抄**：Qwen3.5 的权重走 arena 的 descriptor 绑定（`bind_weight` →
+      `upload_weight` → `bind_weight_buffers_mode` ✓），**布局不跟着单个权重走** ✓ → 要按
+      调用点选布局，得动 **Qwen35 的上传路径** ✓（零件其实都在：host 侧重排的
+      `weight_transpose::transpose_matrix` ✓、显式绑布局的 `bind_weight_buffers_mode_layout`
+      ✓），但那不在 Qwen4 那条 PR 的范围 ✓。
+      **要评估的四件事**：
+      (1) **收益有多大**：Qwen3.5 的词表投影（n_in = n_embd、n_out = vocab ✓）在 decode 里
+      占多少 —— 先量形状在三种布局下的速率（夹具 `qwen4_dense_layouts_on_the_model_shapes`
+      加一行即可 ✓）；**若与 Qwen4 同形** ✓，规则 `n_out >= 4096 && n_in >= 1024` 才谈得上
+      适用 ✓。
+      (2) **改上传路径要动多少**：Qwen35 的 arena 有多套权重绑定（层权重 ✓、路由专家 ✓、
+      输出权重 ✓、草稿头 ✓），换布局不是改一处 —— 要评估是**只给词表投影换**（一个调用点 ✓）
+      还是**整条路径统一按形状选**（风险与收益都更大 ✓）。
+      (3) **数值影响**：transposed **保序** ✓ → logits 逐位相同 ✓（这一条最省事 ✓）；
+      若评估时想连稠密投影一起换成 flat（那些形状上 **2.3–3.0×** ✓），flat **变序** ✓ →
+      末位会变 ✓ → 「末位变 → 路由换专家 → 端到端反号」那条连锁要重新量 ✓（见本文件里
+      「共享专家上设备」那一条 ✓）—— **两件事的风险量级不同，要分开评** ✓。
+      (4) **内存与加载时间**：transposed 的副本在上传时替掉 native 那份 ✓（不是两份并存 ✓），
+      但 host 侧重排要时间（Qwen4 的 311 MB 约 1–3 s，一次性 ✓）→ 评估 Qwen3.5 的加载
+      时间能不能接受 ✓。
+      **验收**：出一份评估结论（收益量级 / 要动的范围 / 数值风险 / 加载代价）写进文档 ✓ ——
+      **不是现在就改** ✓；结论说值得做，再另起一条 TODO 写「怎么做」✓。
+      **关联**：本文件里「词表投影上设备」那一条、
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+
+      **（2026-12-30：评估做完了 ⇒ **值得做**，收益是 decode 的四成。）**
+      本机有 `unsloth/Qwen3.5-0.8B-GGUF` 的 `Qwen3.5-0.8B-Q8_0.gguf`（ModelScope
+      下的）⇒ 下面每个数都在这台机器上量过（**RTX 3060 Ti**，Vulkan 设备路径）。
+
+      ① **收益有多大**：**词表投影是 decode 的四成。** 在模型里量的（`RMI_QWEN35_VOCAB_TIME=1`
+      打印「带词表投影那次提交」的时间）：**17.2 ms**，而整个 decode 是 **~40 ms/token**
+      ⇒ **43%**。词表矩阵 270 MB / 801 MB = **34% 的权重** ⇒ 它就该占这个量级。
+      ⇒ **换布局的收益**：同一形状（1024×248320）上，**transposed 布局 0.64 ms
+      （423 GB/s）vs 现在这条 16.9 ms（16.0 GB/s）⇒ 26×** ⇒ **decode 会少掉
+      ~16 ms/token** ⇒ 从 25.6 t/s 到 **~44 t/s（+70%）**。
+
+      ② **改上传路径要动多少**：**一个调用点 + 一条规则。** Qwen3.5 的输出权重走
+      `bind_weight` → `upload_weight` → `bind_weight_buffers_mode` ⇒ **布局不跟着
+      权重走** ⇒ 要按调用点选布局就得改这条上传路径。零件都在：**host 侧重排的
+      `q8_layout::transpose_q8_0_weight`** ✓、**显式绑布局的
+      `bind_weight_buffers_mode_layout`** ✓、**上传到设备内存的
+      `upload_device_static`** ✓（模型的权重就是它传的）。⇒ **只给词表投影换**
+      （输出权重那一个调用点），不是整条路径统一按形状选。
+
+      ③ **数值影响**：**没有。** transposed **保序** ⇒ logits 逐位相同：探针
+      `the_vocabulary_projection_in_its_two_layouts` 在 248320 个值上逐位比，
+      **worst_max_abs = 0.0，一个不同的位都没有** ⇒ **「末位变 → 路由换专家 →
+      端到端反号」那条连锁不会发生**。（**flat 布局会变末位** ⇒ 那一档不用。）
+
+      ④ **内存与加载时间**：transposed 的副本**替掉** native 那份（不是两份并存），
+      但 host 侧要有一份 270 MB 的缓冲，重排的墙钟按 Qwen4 的 311 MB 约 **1–3 s**
+      ⇒ 评估能不能接受这个加载代价（**这一条还没量**）。
+
+      ⇒ **评估结论：值得做**（收益是 decode 的四成，数值零风险，代价是一个调用点
+      + 一次 host 侧重排）⇒ **怎么做另起一条**（下面那条）。
+
+      **（顺带更正一个量法上的坑：**夹具 `qwen4_dense_layouts_on_the_model_shapes`
+      的三个档**不可比** —— block 与 transposed 两档用 `upload_static`（host 可见
+      ⇒ 独显上是**系统内存**，核要过 PCIe 读权重），而 flat 档走
+      `upload_flat_q8_0` ⇒ 独显上**读设备的内存** ⇒ 三个档一个走 PCIe 两个走
+      VRAM。**改成 `upload_device_static` 之后**（本 PR 改的）三个档才可比，
+      修正后的数（RTX 3060 Ti）：
+
+      | 形状 | block | transposed | flat |
+      |---|---:|---:|---:|
+      | 2048×8192 | 106 GB/s | **196（1.85×）** | 185 |
+      | 2048×4096 | **157** | 101（0.64×） | 160 |
+      | 4096×2048 | **137** | 58（0.42×） | 149 |
+      | 2048×512 | **61** | 19（0.30×） | 69 |
+      | 8192×256 | **71** | 11（0.16×） | 73 |
+      | 256×8192 | 105 | **132（1.26×）** | 137 |
+      | **2048×151936（词表）** | 17.1 | **428（25×）** | 247 |
+
+      ⇒ **transposed 只在「输出很宽」的时候赢**（词表那个形状赢 25×，窄输出反而
+      输 3–6×）⇒ **规则不是「一律 transposed」，而是「按形状选」** —— 而按形状
+      选的那把尺子（哪些形状赢）就是上面这张表。**注意：旧数（PCIe 上量的）说
+      transposed 在这些形状上「更慢」，那是 PCIe 的读法，不是布局的读法。**）
+
+- [x] **Qwen3.5 的词表投影换 transposed 布局（上面那条评估说值得做，这是「怎么做」）** —
+      **（2026-12-30 从上一条拆出来；**2026-12-30 做了 ⇒ decode 快 1.3–1.46×，
+      输出逐字节相同**。）** 目标：**把 Qwen3.5 的词表投影从 native 布局换成
+      transposed 布局**。
+      **① 上传路径（这次改动的主体）**：Qwen3.5 的输出权重走 `bind_weight` →
+      `upload_weight` ⇒ **布局不跟着权重走** ⇒ 改成「**先按共享的规则选布局**
+      （`dense_projection_layout`）→ **按那个布局上传** → **用
+      `bind_weight_buffers_mode_layout` 显式绑布局**」⇒ 布局跟着权重走。
+      **⇒ 顺带修掉一个更根上的东西**：`upload_filled` 原来用的是
+      `upload_static_filled` ⇒ **host 可见** ⇒ **在独显上是系统内存，核要过
+      PCIe 读权重** ⇒ 改成 `upload_device_static_filled`（设备内存）⇒
+      **这才是 native 与 transposed 差 26× 的原因**（16 GB/s vs 423 GB/s）⇒
+      **Qwen4 那条夹具之前测的是 PCIe 上的数**（已在上一条里更正）。
+      **② 选布局的规则**：按设备 + 形状（`default_transposed_columns`）：
+      **3060 Ti 上 8192 列起 transposed 更快**（161 GB/s vs 114），**4096 列上
+      native 更快**（110 vs 83）⇒ **没量过的设备保留原来的规则**（4096 列）⇒
+      规则由 `the_transposed_layout_is_chosen_by_shape` 钉住（纯 CPU）。
+      **③ 数值门禁**：**输出逐字节相同**（端到端 624 字符，两个档一致；探针在
+      248320 个值上逐位比，worst_max_abs = 0.0）。
+      **④ 加载代价**：host 侧重排 270 MB 的墙钟 ⇒ **还没单独量**（但端到端的
+      `session_init` 没变 ⇒ 落在启动时间的散布之内）。
+      **⑤ 范围**：只改了 **Qwen3.5** 那条路径（`bind_weight` 与
+      `bind_weight_group`）；**Qwen4 那条链已经接了 transposed** ⇒ 两条没混。
+      **端到端**（Qwen3.5-0.8B Q8_0，RTX 3060 Ti，Vulkan，贪心 128 token，两个
+      档**交替**跑、各 9–15 遍取 `Generation: X t/s` 的中位数）：
+      **量了三遍，比值是 1.46× / 1.32× / 1.22×**（中位 24.8 → 36.3 t/s、
+      20.3 → 26.8、18.6 → 22.7）⇒ **这台机器的时钟会跳 ⇒ 取比值的区间
+      （1.2–1.5×），不取某一遍的绝对数**。
+      **风险**：末位不变 ⇒ 没有「路由换专家」那条连锁；真正的风险是**加载变慢**
+      与**规则写错形状**（窄投影用 transposed 会慢 3–6×）⇒ 规则有测试钉住 ✓。
+      **关联**：本文件里上一条（评估）、本文件里「词表投影上设备」那一条、
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 - [ ] **Qwen4 的设备路径的验收只能走统计口径** —
       设备 MoE 输出与 host 的最大绝对差 2.6e-06（int8 dot 的归约顺序），760 步里
       311 步 top-8 完全相同；文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的
       符号门放大）。**不能要求整段文本逐字相同**，门禁要用统计口径
       （`tools/oracle/qwen4/compare_moe_routing.py` 按 `(name, layer, step)` 对拍）。
       设备注意力投影与设备 recurrent 层是逐位相同的（夹具 worst_max_abs = 0.0）。
+      **2026-12-16 补一条更严的门禁**：设备链的行为门禁改成**金标准文件**型
+      （`tools/oracle/qwen4/device_behavior_gate.py` + `device_behavior_gate.json`）：
+      8 道题的答案存在文件里，改动之后必须**逐字复现**它才算过（`--save` 重写金标准，
+      `--cpu` 另跑一遍 CPU 路径做参照）。理由：设备链对末位数字敏感（MoE 路由换专家、
+      QSA 换选块），**任何改末位的改动都要能一眼看出「答案变了」**；逐位不变的改动
+      （例如上面「设备每 token 有 ~22 ms 在空转」那条里的「两个 command buffer 交替」
+      ✓）就什么都不用改。
+      **2026-12-17 更正：设备链的输出本身就不是逐位可复现的，门禁必须单线程** —
+      同一个 prompt 重复跑会给出不同答案，**但只在机器忙的时候**（空闲 6 次 1 个答案；
+      16 个忙循环压着时 6 次 3 个；main 的二进制同样如此：空闲 8 次 1 个、压着 8 次
+      **4 个**）。**根因不在设备**：host 的投影把活分给线程池，部分和的相加顺序跟着
+      调度走 → host 结果的末位会动 → 设备链读那些末位（稀疏注意力按阈值**选块** ✓、
+      MoE 的 top-k 边界会翻 ✓）。**证明**：`--threads 1`（host 归约顺序固定）时压着机器
+      也稳定（4 次 1 个答案 ✓），16 线程压着时 6 次里有 2 次翻 ✗。
+      **做了什么**：金标准门禁**默认用 1 线程**跑设备路径 ✓；金标准文件里存的是**一个
+      列表**（每道题可接受的答案不止一个）✓，`--save --repeats N` 把见过的变体一起记
+      下来 ✓，命中任一个即通过 ✓。旧的单字符串格式仍可读 ✓。
+      **更正（2026-12-22）：`--threads 1` 也不是「一定可复现」** ——
+      在**空闲**机器上、`--threads 1`、64 token greedy，main 的二进制 6 次跑出
+      **3 种**续写（第 ~28 个 token 就分岔；同一个二进制的 32 token 跑与它自己的
+      64 token 跑也不同）；本分支的二进制 8 次跑出 1 种。**上面那条「1 线程就稳定」
+      的证据不成立**：它是在「压着机器」的条件下测的（那时 1 线程稳定），空闲时反而
+      会翻 → 还有**第二个**变化源，不是 host 的线程池调度。
+      **候选**（都还没排除）：host 写映射 arena 与设备读之间的时序（`write_f32` 有
+      flush ✓，`vkQueueSubmit` 的隐式 host→device 依赖 ✓）、两个 command buffer 的
+      交替（`RMI_QWEN4_VULKAN_PRE=0` 与 `=1` 结果相同 ✓，所以不是预录）、设备 kernel
+      内部（Qwen4 路径上没有原子加 ✓）。
+      **后果**：**逐字对比不能当判据**——「64 token 与 main 逐字相同」这种说法在
+      提交信息里出现过，不可靠 → 判据用**逐位的夹具**与**金标准门禁**（金标准文件
+      存的是**列表** ✓，允许已见过的变体 ✓）。
+      **待做**：找出 host 端归约顺序随调度变化的那几处（若能固定顺序，16 线程也能复现 ✓
+      —— 门禁就可以回到 16 线程，不必单线程）；再定位第二个变化源（逐层的残差哈希对比
+      两次跑的分支点，或给映射内存的读写加 tag）。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 - [ ] **保活默认关闭：它让设备每层快 50–90 µs，但墙钟不动** —
       2026-12-11：设备有 **16 条 compute queue**，保活可以用自己的 queue 与真实工作
       真正并行。夹具上重复读从 39.7 涨到 41.0 GB/s；真模型上设备每层快 50–90 µs，
@@ -274,14 +614,17 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       把每层的多个投影合成一次提交（共享 linear executor 已有 `run_group`），以及把
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
-- [ ] **AVX-VNNI int8 dot 加速**（前提已修正：真正的目标是 **AVX-VNNI-INT8 的
-      `_mm256_dpbssd_epi32`**，待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
+- [ ] **AVX-VNNI-INT8 int8 dot 加速**（范围已缩小：AVX-512 VNNI zmm `vpdpbusd` 已在
+      x86-64 AVX-512 主机上实现、逐位对拍并接入 dispatch，见 COMPLETED_NOTES §4.82；
+      剩下真正的目标是 **AVX-VNNI-INT8 的 `_mm256_dpbssd_epi32` / `_mm512_dpbssd_epi32`**，
+      待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
       ① `_mm256_dpbssd_epi32` 不是 AVX-VNNI，是 **AVX-VNNI-INT8**（CPUID `avxvnniint8`），
       本机只有 plain AVX-VNNI，按原计划实现直接 SIGILL（gdb 定位到 `vpdpbssd`）；
-      ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，实测比
-      AVX2 kernel 慢 2.2-2.4× → **`vpdpbusd` 这一层不做**（参考实现保留在
-      `src/ops/kernel/q8_0/avxvnni.rs` 作测量记录 + bit-exact 测试基线，dispatch 未接线）。
+      ② plain AVX-VNNI 只有 `vpdpbusd`（unsigned×signed），去不掉 sign fixup，在
+      Meteor Lake 上实测比 AVX2 kernel 慢 2.2-2.4×（参考实现保留在
+      `src/ops/kernel/q8_0/avxvnni.rs`，dispatch 未接线；2026-12-29 在 x86-64 AVX-512 主机上
+      复测则比 AVX2 快 1.1-1.24×，两代机器结论相反，不据此全局接线）。
       **待做**：`avxvnniint8` 路径（`vpdpbssd`，signed×signed 直接点积，去 2 条 sign fixup、
       horizontal add 缩 1 条、无 -128 边角）。目标机型：Arrow Lake / Lunar Lake（消费端、
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
@@ -291,66 +634,45 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       偏差是块量化台阶的固有放大（一次块 QDQ 把 1e-07 的实现噪声变成 1e-04，visit 55 达
       1e-01 量级），因此 Q8_0 / Q4_0 这类档位对「官方 F32 前向 + 独立反量化 + 激活 QDQ」参考
       的逐 visit 门禁**不可达**：现在只能把这些数字当记录（lossy 127/570 与 142/570）。
-      **未覆盖**：① 设备路径的「CPU 与设备逐位一致」目前只是人工复跑（本机 56/56），
-      没有 CI 门禁（CI 没有 SenseNova 9B 的权重，也没有真实 GPU）；② top-k 判据的 k 值、
+      **未覆盖**：① 「设备路径的 CPU 与设备逐位一致」**不是一条可达的 CI 判据**。
+      原话里的「本机 56/56」指的是**设备 trace 与它自己的参考**逐 visit 对上
+      （见 COMPLETED_NOTES 3.9），不是两个后端互相逐位一致。逐位只在**块量化档 +
+      x86_64 的物理设备**上成立（Q8_0 投影是**整数点积**，与归约顺序无关；F32 的
+      attention 在 x86 上也按 host 的 8-lane 树归约），而 CI 的 **Lavapipe 是软件 ICD**
+      （超越函数与 host 差 1 ulp）、浮点档则是**设备跑 Fast 档**（F32 64-lane 树）vs
+      host 的 SIMD 树（差 1–2 ULP）⇒ **CI 上逐位不可达**。已改成可达的判据并**进了
+      CI**：合成夹具 `the_device_path_agrees_with_the_cpu_on_every_loop_visit`
+      （`src/models/sensenova_loop/tests.rs`）—— 同一夹具下两个后端**选同一个 token**，
+      胜出间距要大于后端差值十倍且大于 1e-3（⇒ 不是近似平局蒙混过关），数值在模型
+      合同的容差内，**位级差异记录**（本机实测 max logit 差 8.94e-08、max 状态差
+      3.58e-07、1824 个值里 25 个位不同、四步贪心 token 全同）；CI 的 Vulkan 作业在
+      Lavapipe 上跑它（`.github/workflows/ci.yml`）；② top-k 判据的 k 值、
       容差与「最小 logit 间距」的阈值都还没写进 CI；③ 换格式或换量化实现后要重新评估
       「可达/不可达」的结论。
-      选项：① 把 CPU↔设备的逐位一致性做成一个可在 CI 跑的夹具（缩小模型或合成权重）；
+      选项：① ~~把 CPU↔设备的逐位一致性做成一个可在 CI 跑的夹具~~ **已做，但判据是
+      「同一个 token + 容差 + 位级差异记录」而不是逐位**（逐位在 CI 上不可达，理由
+      如上；逐位的那一条仍由块量化档在 x86_64 物理设备上人工复跑）；
       ② 把 top-k 的 k 值与间距阈值写进门禁配置；③ 每次动量化路径后重跑一遍并更新记录。
-- [ ] **`_ggml` 后缀函数的收口** — 仓库原则是「实现并采用 `dot_f32` 这样的函数，
-      尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
-      结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
-      `_ggml` 函数，需要逐条评估能否迁回默认入口。
-      **清单已补齐**（2026-12-08 与代码逐个对账，2026-12-11 复核数字）：生产代码里有
-      **55 个** `_ggml` 函数、分布在 18 个文件，而
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)
-      的表此前只登记了 10 个 ⇒ 漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**
-      量化器（CPU + 设备各一份）、falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的
-      linear 等；表已补全并附了对账命令（口径：排除 `#[cfg(test)]` 块与
-      `tests.rs` / `matmul_tests.rs` / `*_tests.rs`）。
-      **描述要更正**：这批函数**大部分是生产路径**（视觉塔、DiT、gemma4 trunk、
-      falcon_h1、hy_simulmt 都在调），不是「历次对拍留下的临时副本」⇒ 按
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 表格的「收口方向」列分三类：
-      ① **生产依赖**（保留，理由已在表里）；② **nemotron 专属**（ops 层的
-      `silu_ggml` / `softmax_ggml_inplace` / `forward_prepared_ggml` /
-      `kernel/f32/ggml.rs` 一组）—— nemotron 验证完毕后可评估迁回默认入口；
-      ③ **两份实现**—— 这才是真正的去重对象：**Q8_K 激活量化器那一份已收敛**
-      （2026-12-08，两条入口共用 `quantize_q8_k_block_signed`）；**剩下 falcon_h1 的本地
-      副本 vs ops/ 层**（语义不同，合并前要先确认 falcon 的 Mamba-2 语义要求）。
-      **注意**：`q5_0::neon` / `q5_1::neon` 的 NEON kernel **不是**对齐副本，而是
-      这两个格式在 aarch64 上的唯一生产实现（被重写成 ggml 结构），所以其他模型也在用；
-      收口前必须确认其他模型的既有 oracle 是否仍成立。
-- [~] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口；具体 kernel 的定位是诊断项，按需再做）** —
-      测量：15 个稠密 LFM2 GGUF，Rust 不设 `RMI_SCALAR`（走 AVX2）vs 标量 oracle，**12/15 greedy 一致**；
-      `RMI_SCALAR=1` 下是 **15/15**。失配三个的 top-2 间距为 **6.6e-3 ~ 9.6e-3 相对**（比 f32 epsilon 高三四个量级），
-      属真实算术差异而非近平局；其中 `LFM2.5-2.6B-Q4_K_M` **第 0 个生成 token 就分歧**。
-      **入口已确认**：逐层 trace 显示 `LFM2.5-2.6B-Q4_K_M` step 0 下，`RMI_SCALAR=1` 时
-      **396 个 checkpoint 全部零失配**，AVX2 时第一个失配就是 `conv_in_proj`（layer 0，Q4_K × Q8_K 矩阵乘，
-      max|delta| 2.5e-07），之后沿层级放大。`attn_norm` 仍然匹配，说明 RMS norm 未受影响。
-      **性质**：2.5e-07 是求和顺序不同的 ULP 级差异，不是算法不同。
-      **注意**：仓库自带的 `ops::quant::avx2_parity` 单元测试（q4k/q6k AVX2 vs scalar）**全部通过**，
-      但那些只用合成的小 block，覆盖不了真实多行 / 真实权重的累加顺序。
-      **未办**：尚未定位到具体 kernel。下一步是用真实 GGUF 权重构一个
-      针对 `conv_in_proj` 矩阵乘的 scalar/AVX2 对照测试（而不是合成 block），该测试应能直接拍住求和顺序。
-      **按判据这不是验收的缺口**：[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 写得很清楚 ——
-      逐位对拍的价值在**诊断**（定位第一个分叉点），验收看的是**行为是否合理**。AVX2 这条的行为级验收
-      已经成立：12/15 greedy 一致，失配的三处 top-2 间距 6.6e-3 ~ 9.6e-3（不是近平局的随机翻），
-      两种输出都合理（`"2"` vs `"2."`），差的只是性能取舍 ⇒ **「定位到具体 kernel」降级为诊断项**：
-      将来真出现需要定位的分歧时再做，不作为未完成项挂着。
-      **机制已看懂，但未定位到具体 kernel**：`vec_dot_q4k_q8k_avx2` 每个 block 用
-      `_mm256_fmadd_ps(vd, sumi, acc)` 累加（**FMA，单次舍入**），最后走 `hsum_ps` 树形归约；
-      标量路径是逐 block `sumf += d * sumi`（**两次舍入**）。两者算的是同一个和，
-      但添加顺序不同 —— 与 2.5e-07 的偏差尺度一致。
-      **这是性能与精度的取舍，不是 bug**：`LFM2.5-2.6B-Q4_K_M` 同一 prompt 下
-      AVX2 输出 `"2"`（25.1 t/s）、scalar 输出 `"2."`（2.0 t/s）——两者都合理，
-      但**AVX2 快 12.5 倍**。要让 AVX2 与标量 oracle 逐位一致，就要拉掉 FMA 和树形归约，
-      代价是吞吐掉一个数量级。**不建议改**；应该把「逐位对齐」明确限定在
-      `RMI_SCALAR=1`，并在文档里写清“默认 AVX2 路径不在逐位契约内”。
-      **文档部分已完成**（2026-12-08 核对）：[REFERENCE_IMPLEMENTATIONS.md](REFERENCE_IMPLEMENTATIONS.md)
-      的「仓库侧必须带 `RMI_SCALAR=1`」与「AVX2 的 FMA 单次舍入与标量的两次舍入之差属于
-      「性能与精度的取舍」，不在逐位契约内」两句已经把这件事写清 ✓。
-      **影响范围**：当前所有逐位结论都只在标量下成立。真实用户在有 AVX2 的机器上跑的是
-      这条路径，**与 oracle 存在 ULP 级差异**，并会在近平局处翻转为 token 级分歧。
+### MiniCPM5-15B-A2.5B 常驻 Vulkan 解码
+
+2026-12-15 在 Apple M4、MoltenVK 1.4.2、官方 Q4_K_M、F16 KV 上跟踪了 93 个解码步。
+每步提交 1 次，包含 685 次计算调度和 686 条屏障命令，其中 167 次调度用于 Q8_K 激活量化。
+按阶段和逐算子两次独立计时，MoE 占设备时间约 56%–58%，含投影的注意力路径占约 34%–39%。
+
+- [ ] **P0 复用路由专家与共享专家的 Q8_K 输入**。在 [专家投影](../../src/models/minicpm5_moe/expert.rs)
+      中分开保存归一化输入和下投影激活的量化结果，让[共享专家](../../src/models/minicpm5_moe/device.rs)
+      复用前者。27 个 MoE 层的两路输入和量化参数相同，单独验证此改动能否将每步量化从 167 次降到 140 次。
+- [ ] **P0 融合 RMSNorm 与 Q8_K 量化**。路由器仍要读取 F32 归一化结果，验证两路输出和专家选择。
+- [ ] **P0 融合 SiLU、逐元素乘法与下投影输入量化**。覆盖每个专家独立的激活行，检查带步长的批量输入。
+- [ ] **P0 按读写依赖合并屏障**。核对暂存区复用和 KV 写后读，验证分块预填充及连续解码的正确性。
+- [ ] **P0 优化单 token 专家 GEMV**。分别测 Q4_K、Q5_K、Q6_K 的 gate/up 和 down 投影。
+      交换内核测试顺序，复核[此前 Q5_K 单行优化的波动](../../tools/oracle/minicpm5_moe/validation.md#single-token-q5_k-dispatch)。
+- [ ] **P1 合并共享专家与路由专家的投影调度**。比较同一批次中两路权重格式相同和混合的情况，保持按路由排名归约。
+- [ ] **P1 融合注意力输出投影与残差加法**。分别核对短窗口和长上下文下的 F16、F32 KV 路径。
+
+按[测速步骤](../../tools/oracle/minicpm5_moe/README.md#performance-reproduction)关闭跟踪复测同文 32 token
+和 64 token 请求，分别记录首段延迟与后续吞吐。单独跟踪调度和屏障数。按[现有数值容差](../../tools/oracle/minicpm5_moe/validation.md#release-alignment-on-q4_k_m)
+对照相同 token 历史的全词表误差，单列已有超差和新增分叉。
 
 ### JEV 决策评分 follow-ups
 
@@ -362,24 +684,52 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 通用协议与 per-arch chat template 见 [`docs/usage/qwen3.md` §10](../usage/qwen3.md) 与
 [`docs/usage/jev.md`](../usage/jev.md) §14（源码索引）+ §15（trait 重构）。
 
-- [ ] **JEV Multi-question KV 共享** — 当前多 question 模式（`--jev-question × N`）
-      每个 question 都会新建 session 重新 prefill 一遍 context + question 文本，
-      耗时 N × prefill_time。KV 共享方案：让 session 支持 `reset_kv(seq_len)`
-      把 KV cache 截到 context 之后的长度，对每个 question 只 prefill
-      `{"question": ..., "candidates": ...}` 部分复用同一份 context KV。
-      预期 N 个 question 总耗时从 `N × t` 降到 `t + (N-1) × t'`，其中 `t'`
-      是 question-only 部分。
-      适用 trunk：qwen3 / qwen35 / gemma4 / spark（有 Session API）；
-      llama / lfm2 / lfm25 / nemotron_h / hunyuan 需要先把 monolith
-      拆出 session API。
-- [ ] **JEV Shared prefix batching** — 多个 `--jev-question` 不仅共享 prefix，
-      还可以把 K 个不同 question 的最后 token batch 成一次前向（拼接
-      成 `[prefix; q1_suffix; q2_suffix; ...; qK_suffix]`，attention 阶段
-      mask 让 K 个问题互不干扰）。当 K 个 question 文本相似度高时（典型
-      客服路由、FAQ 分类场景），可以把 prefill 提速近 K×。
-      需要先解决：不同 question 的 last-token 位置索引；padding 到统一
-      长度；attention mask 的构造。当前架构（每 question 一个独立 session）
-      完全不支持此模式，需要结构化改造。
+- [~] **JEV Multi-question KV 共享 —— 走 `Qwen3Session` 的 scorer 已做，其余 trunk 还没有** —
+      多 question 模式（`--jev-question × N`）原来每个 pass 都新建 session，从空 KV 把
+      context 重新 prefill 一遍。
+      **已做（2026-12-20）**：`src/app/jev/single/qwen3.rs` 的 `PassForwards` 记住上一个
+      pass 留下的 KV，下一个 pass 的 prompt 开头与它相同时只前向从整块边界起的尾部。
+      `Qwen3JevScorer`（`qwen2` / `qwen3` / `qwen3moe` / `minimind2moe` / `qwen3vl` /
+      `qwen3vlmoe` / `mage_vl` 的文本路径）与 `HunyuanJevScorer`（`hunyuan-dense`）共用它，
+      grouped 模式也走这两个 scorer。结果与不共享时**逐位相同**
+      （`tests/jev_shared_prefix.rs`，真实权重按 bit 对拍）。
+      实测（Q8_0，4 线程，release-fast，context 1031 token）：Qwen3-0.6B 第二题
+      21.6 s → 3.1 s，Hy-MT2-1.8B 第二题 36.0 s → 4.0 s。
+      `RMI_JEV_SHARED_KV=0` 关掉。契约与教训见 COMPLETED_NOTES §4.53。
+      **剩下的**：
+      (1) **`qwen35` / `gemma4` / `spark`**：有 Session API，但 scorer 每次 `forward_logits`
+      都从空 KV 开始（qwen35 还在 free function 里把 model 和 session 一起重建）。要让
+      KV 跨 pass 活下来，各 session 需要一个等价的续算入口；qwen35 的递归状态得和 KV
+      一起保存，不只是截断。
+      (2) **monolith trunk**（llama / lfm2 / lfm25 / lfm2moe / nemotron_h / falcon-h1 …）
+      要先拆出 session API。
+      (3) **设备 session**：**已做（2026-12-22）** —— `Qwen3Session::truncate_kv` 不再对
+      设备 session 报「不能回滚」，而是先回退设备缓存
+      （`DenseVulkanSession::truncate` → `commit_state.truncate`，现成的回退原语）再回退
+      主机影子；`restore_kv_prefix` 仍限主机（设备行只有设备前向写得动）。JEV 的
+      `PassForwards` 改成**常驻 session**：一个 pass 结束后 session 留着它的行，下一个
+      pass 回到公共前缀、只前向尾部。实测（L20，Qwen3-0.6B-Q8_0，10 KiB context，
+      4 题）：每题 9.7 s → **0.25 s**（K=4 总 39 s → 10.4 s），「每 pass 从空缓存重来」
+      的告警消失。契约与教训见 COMPLETED_NOTES §4.67。
+      (4) **只在相邻两个 pass 之间共用**：换 mode 就换 system prompt，prompt 从第一个
+      system token 起分叉，没有可共用的前缀（Score 模式那题实测没有提速）。按公共前缀
+      重排 pass 能共用得更多，但会改变输出的顺序。
+- [ ] **JEV 多问题合成一次前向（不是共享 prefix）** — 原设想是把 K 个 question 的尾部
+      拼成一次前向（`[prefix; q1_suffix; ...; qK_suffix]`，attention 用 block-diagonal
+      mask 让 K 题互不干扰），声称「prefill 提速近 K×」。
+      **前提已被实测否掉**（2026-12-22，Qwen3-0.6B-Q8_0，4 线程，context 10104 B /
+      3600 汉字）：
+      - K=8 总 282 s vs K=1 总 223 s ⇒ prefix 共享已经把「近 K×」拿到了（K=8 的第
+        2..8 题各 ~7.9 s，第 1 题 217 s 吃掉了整段 context）。
+      - 每题 ~7.9 s 随 context **线性**涨（900 字 1.9 s / 1800 字 4.8 s / 3600 字
+        7.7 s）⇒ 成本是 **suffix 对长 prefix 的 attention**，不是权重读取，也不是 chunk
+        对齐的余数（chunk 16/32/64/128 扫过，每题 7.5–8.5 s，无差别）。
+      - ⇒ 合成一次前向省的是权重读取与 KV 拷贝，**摊薄不了那笔 attention**；要摊薄只能
+        让 prefix 的 KV 更小（量化/低秩），不是 mask 能解决的。
+      - 另有一层：block-diagonal mask 要改 CPU 与 Vulkan 的 attention 内核，而 CPU↔GPU
+        的逐位口径（§1）不允许 mask 改变归约顺序。
+      ⇒ 降为低优先级：等 KV 量化把 suffix 读 cache 的成本降下来之后再评估。
+      完整数据与契约见 COMPLETED_NOTES §4.67。
 - [ ] **JEV instruct-tuned GGUF 文档** — 现状：本地 `models/qwen3-0.6b-gguf/`
       只有 base model Qwen3-0.6B（IQ4_NL / Q4_0 / Q8_0 等量化），不是
       Instruct 变体。OpenJEV 锁定 Qwen3-4B-Instruct-2507。要让 JEV 输出
@@ -403,7 +753,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       整模 logits 的 0.02 CPU/GPU 门槛仍失败；此 MiniCPM 权重尚未验证 GPU。
       见 [Holo4 验证](../../tools/oracle/holo4/README.md)。
 - [~] **decode 每个投影一次 pool dispatch：机制已就位且逐位一致，收益已复测 ——
-      4–8%，不是记着的 1.66×** — 2026-12-14 aarch64 复测（20 核 GB10 统一内存）：
+      4–8%，不是记着的 1.66×** — 2026-12-14 aarch64 复测（20 核 Nvidia 机器的统一内存）：
       **一次 dispatch 的固定代价是 0.82 µs（8 线程），不是条目记着的 26 µs**（差 32 倍）。
       那个 26 µs 是**减出来的**（「44 ms − 23 ms 纯计算下界」），而那个 23 ms 用的是
       ~102 GB/s 的带宽**估计**；同一天的 oracle README 记的**实测**是 53 GB/s
@@ -435,13 +785,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       与 [NEMOTRON3_NANO_30B_MOE.md](NEMOTRON3_NANO_30B_MOE.md)。
       剩余（低优先）：按类型家族抽样 3 档真实权重复验（`Q6_K` / `Q4_0` / `IQ4_XS`）；
       10 个 i-quant / Q2_K / Q3_K 档没有设备 kernel，设备 session 建不起来。
-- [ ] **Dory 的默认提示在 CLI / HTTP / 模型自带模板之间三分** —
-      CLI 15 token（无 think 标记）、HTTP 19 token（空 think 块）、模型自带模板 22 token
-      （多一个空 system 轮），三者贪心输出不同，CLI↔HTTP 分叉且 `cli_http_agreement`
-      未覆盖 dory。
-      另外 `--compute vulkan --jev` 明明整条前向都在设备上（4.2× 于 CPU、概率一致）却打出
-      「no complete device path for this mode」。详见
-      [TODO-054](#todo-054-dory-的默认提示在-cli--http--模型自带模板之间三分jev-的backendpartial提示对-dory-是假的)。
 - [ ] **Audio8 fused layer（单 submit/层）未完成** — 当前 GPU 模式每层 8 次 submit
        （2 norm + QKV + attention + O + gate_up + SiLU + down），每次 ~0.25ms 固定开销，
        36 层 × 116 步 ≈ 32K 次提交，submit 开销主导了 GPU 模式 13.5s 的总耗时
@@ -461,6 +804,63 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **MiniCPM-o 4.5 的对齐和实时验证**。定位 Q4 隐藏行与 Q8 首码差异，扩大权重、设备和声纹验证范围，复测实时输入与流控。见 [TODO-154](#todo-154-minicpm-o-45-的对齐和实时验证)。
+
+- [ ] **VoxCPM2 降低合成延迟并复核长句停点** — M4 上生成 2.56 秒音频，
+      热请求在 CPU 上用时 21.55 秒，在 Vulkan 上仍需 10.87 秒。先测 DiT 每步
+      三次提交和读回的成本，再评估 AudioVAE 加速。长句的块数与分叉点随主机
+      变（M4 与 x86-64 的翻转点不同），重测时要连主机一起记。详见
+      [TODO-147](#todo-147-voxcpm2-合成延迟与长句停点)。
+
+- [ ] **nanbeige 的设备端路径已接线，剩独显上的性能复测** ——
+      `nanbeige` 是 `llama` 加一层「22 层物理权重循环两次、44 个逻辑层各自保存 KV、
+      轮间 RMSNorm」；仓库的设备路径只覆盖 `llama` 的 dense 形态
+      （`src/vulkan/dense.rs`），**没有循环展开与逐 loop KV 槽**。
+      4.2 与 4.3 的 CPU 路径都已在 llama trunk 里可用（代码零改动），设备端是另一件事。
+      **已经做到（2026-12-19）**：设备路径按条目里的设计接好了（物理层一次读、权重在
+      两个 loop 间复用、KV 槽按逻辑层切、轮间 RMSNorm 上设备），在**核显**上验过数值
+      （相对 L2 ≤ 8.2e-2，top-1 token 全同，门限 12%）。
+      **要做什么**：在**独显**上复测交替基准与显存占用 —— 核显只验了「跑得对」，没验
+      「跑得快」，而按仓库既有的实测口径（见「设备路径比 CPU 慢」那条），核显上设备
+      路径**跑不过 CPU**（本机 -81%），验不出性能差距。详见 TODO-134。- [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
+      #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
+      只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
+      **只在测试里被调用** ⇒ 这条分支现在**不可达**。
+      数值差异有三处：① 真 exp vs 近似指数；② 量化侧 `signed_scale == 2` 用
+      `roundEven`（最近偶数）而其余模式用 `nearest_int` / `round_away`；③
+      `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用原生除法而不是
+      `divide_finite_normal`。
+      ⇒ **一旦 part 8 在生产启用 native activations，所有走该路径的模型的 SwiGLU
+      数值都会变**，逐位 oracle 记录随之失效。
+      **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
+      逐位参考的差异上限」。详见 TODO-115。
+- [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
+      再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
+-
+- [ ] **IQ1_M 和 IQ1_S 的贪心序列与参考不同** —— 这两个是**最低两档 i-quant**
+      （1 bit），量化误差大到足以翻掉 token，不是「近似并列」。
+      常驻 Vulkan 的打包导出实测：IQ1_M 出 `[2510,33]`、参考 `[34,458]`
+      （RMSE 0.925190、余弦 0.958581、参考胜者排第 2）；IQ1_S 出 `[458,458]`、
+      参考 `[574,1861]`（RMSE 1.090492、余弦 0.949498、参考胜者排第 5）。
+      CPU 聊天扫过里 IQ1_M 同样翻转（RMSE 0.992517、余弦 0.954780），IQ1_S 在
+      那次匹配。⇒ 按新的[门禁口径](../tools/oracle/minicpm5_moe/validation.md#gate-policy)
+      （决策等价 + 分布距离有界）这两个是**唯一没过的导出**。
+      **线索**：IQ1_M 那一步参考的 margin 是 0.9867（本仓库把参考的选择排在第 3）
+      ⇒ 不是并列约定不同，是分布真的不同。
+      **2026-12-30 排除掉的那一半**：IQ1_M / IQ1_S 的 **kernel 不是原因** ——
+      CPU 点积与 llama.cpp **逐位相同**（七个 IQ 类型全部）、dequant 逐位相同、
+      Vulkan 的 IQ1 matmul 与 CPU 逐位相同、激活的 q8_K 量化与 upstream 的
+      signed 契约一致、导出走的又是 llama.cpp 自己的 `llama-quantize` ⇒ ⇒ ⇒
+      而本机 Qwen3-0.6B 的 1 bit 导出上 **llama.cpp 自己也不复现官方实现**
+      （见 [Qwen3 验证](../tools/oracle/qwen3/validation.md#the-two-lowest-i-quant-tiers-2026-12-30)）
+      ⇒ ⇒ ⇒ ⇒ **剩下的问题变成**：kernel 都没错，那 0.925 的 RMSE 是从哪来的。
+      **要做什么**：① 在 M4 上记下**参考自己在 1 bit 上的行为**（同一份文件、
+      同一句提示，llama.cpp 的贪心序列 vs 它自己在 F16 导出上的）—— 若参考自己也
+      翻 ⇒ 贪心序列这一档**不适用**，判据要换成分布口径；② 若参考不翻而本仓库翻 ⇒
+      才是缺陷 ⇒ 用 `parity-trace` 定位分叉层，**重点看混档导出在常驻 Vulkan 上
+      每个张量走了哪条路**；③ 文档侧已按「修不了就摘掉」办妥：IQ1_M / IQ1_S
+      不在 `SUPPORTED_MODELS.md` 的「当前覆盖」列里，`docs/MODEL_LIST.md` 已注明
+      这两档未验证。详见 TODO-130。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -484,6 +884,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       `--compute auto` 要不要变成「先测一次再决定」。**当前合进去的版本没有恶劣
       影响**，核显上的用户应当用 `--compute cpu`。详见
       [TODO-109](#todo-109-两种策略的语义刚分开强制--都走设备自动--按形状分-auto-的判据与这次改动对全仓规则的影响都要重新讨论)。
+- [ ] **复核 Q4_K/Q5_K 协作 kernel 的共享 decode 路径**。为一次提交处理所有选定专家，
+      push constants 由 22 个 `u32` 扩为 26 个，使用共享 pipeline layout 的 128 字节中的 104 字节。
+      常规单 token decode 由同一 recorder 写 26 个字，新增的专家字段清零。还需在真实 Q4_K/Q5_K
+      权重上跨旧模型和设备测数值及单 token 延迟，再评估是否沿用同一协作 kernel。
+      [契约和测试](../../tools/oracle/minicpm5_moe/validation.md#host-vulkan)
+- [ ] **复核低位量化 `Prepared` 的 Vulkan 分发**。MiniCPM5 显式为 Q1_0、Q2_K、Q3_K 和 IQ 权重
+      启用此路径，其他调用方仍使用原设备资格判定。已有 MoltenVK 算子夹具和 MiniCPM5 Q2_K
+      整模短样例，后者的全词表误差超限。还缺跨设备的真实模型数值和性能对照，尤其是 Q2_K 的
+      prefill/decode 形状下是否适合由 Auto 上设备。[覆盖范围](../../tools/oracle/minicpm5_moe/validation.md#host-vulkan)
 - [ ] **三条「设备路径比 CPU 慢」的修复一起放到大算力机器上做** — 2026-12-13
       归并。Idol（设备路径比无复核的旧 head 慢 47%，复核发起 5.10 亿次 `dot_f32`
       调用、算术量只占 6.44%，且在 14 次 aarch64 + NVIDIA 与 1,273 次 AMD 提交里
@@ -522,24 +931,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
       CLIP 的绝对位置表，原始 SAM F32 表和两张放大表合计约 64 MiB 的分配，另有插值临时缓冲。
       让模型持有已计算的位置表并保留启动校验。用连续请求分别测位置表构建和 Vulkan 权重上传。
-- [ ] **PhysBrain 文本 logits oracle 的界限不可跨主机迁移** — `tools/oracle/physbrain` 的
-      文本对照用固定提示 `What is 2+2?`、8 步 greedy、relative L2 ≤ 0.05 的界限。
-      step 0 是**近似平局**（token 17 与 785 相差 0.075 logits），而记录的 0.0488
-      已经是界限的 97.7%，所以换一台主机或换一个参考构建就会翻转：实测
-      aarch64 + scalar llama.cpp 参考得到 relative L2 0.0677、首个 greedy token 就不同。
-      llama.cpp 侧能**精确复现**记录的 ids（`[17,488,220,17,284,220,19,271]`），
-      所以参考实现没有问题，是 fixture 的包络太紧。
-      现状：main 与本分支**同样不过**，属预存问题，不是回归。
-      选项：① 换一个 top-1 差距更大的提示并重录 oracle；② 放宽界限（例如 0.1）并
-      如实记录实际值；③ 除 argmax 外同时记录 top-k 命中率，让近似平局不再翻转判定。
-- [ ] **Intern-Decision 文本 logits oracle 的界限同样不可跨主机迁移** —
-      `tools/oracle/intern_decision` 的文本对照用固定提示 `What is 2+2?`、8 步 greedy、
-      relative L2 ≤ 0.03 的界限。记录主机（Apple Silicon）每步 0.0143–0.0295，
-      在 aarch64 + NEON 上复测为 0.0156–0.0308：**step 6 恰好越过 0.03**（0.0308），
-      其余七步都在界内，8 步 greedy ids 与 llama.cpp 参考**逐 token 相同**。
-      与 PhysBrain 那条不同，这里不是近似平局翻转，而是包络本身太贴边。
-      选项：① 把界限放宽到 0.035 并如实记录两台主机的实测值；② 换 top-1 差距更大的
-      提示重录；③ 记录 top-k 命中率作为辅助判据。
 - [ ] **ZDTaichu5.0 视觉塔上 GPU（先打通能力，再做计算优化）** — **第一步已完成（2026-11-05）**：
       塔的矩阵权重改走 `Weight`（保持 GGUF 的 BF16、零拷贝借映射字节，不再反量化成 F32：
       匿名内存 3.3GB→无副本），matmul 先试 `try_vulkan_rows` 再回落共享 kernel → 视觉塔
@@ -562,16 +953,21 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       顺带：改用 `Weight` 后 `qwen3::vision::matmul_f32_weight` 已退回私有。
       **第二步（优化）仍在，且第一步不是"激活常驻"**：trace 把 27.6s 全部解释掉了 ——
       `GpuLinear` 的 runtime 缓存按**权重指针**分桶（`src/ops/kernel/vulkan.rs`），每个权重
-      都要重建一次管线，实测 **213ms/次 × 131 个权重 = 27.9s**（≈100%）；fence 只有
+      都要新建一次 runtime，实测 **213ms/次 × 131 个权重 = 27.9s**（≈100%）；fence 只有
       2.5ms × 229 = 0.57s，host↔device 传输 2.7GB ≈ 30ms，都不是瓶颈。
       塔的权重只有约 6 种形状 → 把缓存键改成 `(format, n_in, n_out, tile_rows)` 共享，
       创建次数从 131 降到个位数，预期 27.6s → ~2s。详见 **TODO-049**。之后才轮到 fence 批处理
-      （`BatchedLinearRuntime::with_output_slots` + `run_group_gpu` 已支持一层的多个 matmul
+      （`BatchedLinearRuntime::with_output_slots` + `matmul_rows_group` 已支持一层的多个 matmul
       进一个 command buffer）与激活常驻。另外本机 GPU 对 9B 文本塔反而慢 2 倍
       （dispatch 开销占比高），批量/长上下文才是 GPU 的强项。
+      ⚠ **2026-12-18 更正（TODO-049 审阅）**：上面这组数是**那台 aarch64 统一内存主机特有的**，
+      不是代码的性质 —— 同形状的 runtime 在独显上只要 **~0.27ms/次**（131 个权重 ≈ 35ms），
+      而且那 213ms 里**不含管线编译**（算子管线每设备编译一次，2026-10-27 起就共享了）。
+      所以「只快 25%」与「27.6s → ~2s」都不能外推到别的机器；真正的修复方案与复测清单见
+      **TODO-049**。
 - [ ] **讨论：MemoryArena 与 BlockAllocator 组合**
 - [ ] **讨论：GPU 后端架构设计** — Vulkan / wgpu / CUDA 等多后端抽象
-- [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON。后续可考虑 AVX-512 (高端 CPU)、ARM SVE、AVX-VNNI (int8 dot)
+- [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON，以及已接线的 AVX-512F/BW/FMA zmm matmul 与 Q8_0 AVX-512 VNNI（2026-12-29，见 COMPLETED_NOTES §4.82；Q4_K/Q5_K 的 zmm VNNI 实测 0.81× 反而更慢，未接线，见 §4.83）。后续可考虑 AVX-VNNI-INT8 (`vpdpbssd`，待 `avxvnniint8` 机器)、ARM SVE
 - [ ] **GLiNER 特性层补齐** — 12 个模型已 byte-exact，但用户可见**特性**未齐。
       详细清单、划界标准（模型家族特性 vs 框架层）、以及本轮抓到的三个真 bug
       见 [`GLINER_ADAPT_PLAN.md`](GLINER_ADAPT_PLAN.md) 的「特性层待办」一节。
@@ -591,6 +987,11 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
 目标：Q4_K_M 从 ~76 t/s → 120-150 t/s。详见 TODO-001 关联。
+
+> **2026-12-29 探针结论（不接线）**：Q4_K/Q5_K × Q8_K 的 AVX-512 zmm VNNI 内核与 AVX2
+> 逐位一致，但本机所有形状、tok=1 与 tok=8 都是 0.81-0.82×（更慢），因此未接线、也不再
+> 给 Q6_K/Q2_K/Q3_K 铺 zmm 内核；详情与数据见 COMPLETED_NOTES §4.83。剩余路线是这里
+> 的 multi-row tile（共享 q8 载入，对 AVX2 同样有效）。
 
 ### BitNet `I2_S` GGML type 的 provenance 与上游兼容性
 
@@ -659,13 +1060,63 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       gate/up 彼此独立，可以合成一次 dispatch 或至少省掉中间的屏障）；
       ② 换成 execution barrier + 精确的 access scope，而不是全局屏障；
       ③ ~~先在别的模型上量一遍，确认这不是核显特有的~~ —— **2026-12-10 已做**
-      （上面的 Qwen3-0.6B 跨模型实测）。剩下 ①②。
+      （上面的 Qwen3-0.6B 跨模型实测）。
       **风险**：屏障不能整体删 —— 实测去掉后结果会错（端到端从 1.009× 变成 1.431×，
       帧数分叉），所以只能按依赖关系收窄。
+
+      #### 2026-12-14 实测结案：② 的收益是零，屏障的贵处在**排空**本身
+
+      宿主侧 vs 设备侧分开量（`TokenCommands::barrier` 加了 host 计时，
+      `[GPU-BARRIER] count=… host_avg=…us` 随 dispatch trace 一起打印）：
+
+      | | 每个屏障 | 每 token |
+      |---|---|---|
+      | 宿主侧（驱动里的 `cmd_pipeline_barrier` 调用） | **0.21 µs** | 0.107 ms（507 次屏障） |
+      | 设备侧（差值） | **≈5.2 µs** | ≈2.6 ms（占 15.1 ms GPU 时间的 17%） |
+
+      屏障数比 dispatch trace 显示的多得多：**trace 只数线性 dispatch**，
+      非线性的（norm / rope / kv 写 / scores / softmax / values / add / silu）
+      不进计数器。Qwen3-0.6B 的 decode 每 token 是 **507 次屏障**
+      （113 次 Q8_0 量化 + 112 次投影 + 280 次非线性 + 2 次 head）。
+
+      **收窄范围没有用**：把全局 `vk::MemoryBarrier` 换成覆盖 arena 地址范围的
+      `vk::BufferMemoryBarrier`（dst=SHADER_READ、`BY_REGION`），实测每 dispatch
+      **11.23 µs → 11.52 µs**（噪声范围内，甚至更慢）。原因是结构性的：计算着色器
+      只写 arena（权重由主机写、由 host barrier 排），所以「收窄到 arena」覆盖的
+      写集合与全局屏障**完全相同**，区别只剩驱动实现 —— 而驱动的代价是**排空**
+      （等前一个 dispatch 的全部 workgroup 退休），不是内存范围。端到端也是：
+      global 54.5/55.0/55.0 t/s vs arena 55.7/55.3/54.5 t/s（噪声）。
+
+      逐条依赖边也检查过：Qwen3 每层的 dispatch 链
+      （norm → 量化 → 投影 → rope → kv 写 → scores → softmax → values →
+      量化 → 投影 → add → norm → 量化 → gate/up → silu → 量化 → down → add）
+      **每一对相邻 dispatch 都是一条真实依赖边**（scores 读的是 kv 写刚写的
+      KV cache，values 读的是 softmax 刚写的 scores），而且 q/k/v 与 gate/up
+      已经是 Grouped（各一次 dispatch）⇒ **① 对 Qwen3 也是零**。
+
+      ⇒ **这条的收益上限是 17% 的 GPU 时间（≈10% 的 token）**，而且只能靠
+      **减少 dispatch 数**拿到（融合算子），不能靠改屏障的形态拿到。
+      剩下的 dispatch 数问题记在下面那条。
+
+      **留下的仪器**（都是测量工具，默认行为不变）：
+      `BarrierForm`（global / arena / none，`RMI_VULKAN_BARRIER` 选，none 会打印
+      一行「结果会错」的告警）、`[GPU-BARRIER]` 计数与 host 计时、
+      `vulkan_barrier_forms_cost_per_dispatch` 探针（三个形态各量一遍，
+      在 `src/vulkan/ops.rs` 的测试里）。arena 形态虽然不更快，但它是**正确的**：
+      `RMI_VULKAN_BARRIER=arena` 下 `RMI_MODEL_CONTRACT=1` 连跑 20 次，
+      每次都与 CPU **逐位一致**（0/20 分叉）—— 这同时证明了「计算着色器只写
+      arena」这个前提。
+
       关联：`src/vulkan/ops.rs::record_linear_dispatch`、
       `src/vulkan.rs::compute_barrier`、
       `src/models/pivo/tests.rs::device_encoder_cost`、
       [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)。
+- [ ] **Qwen3 的设备 decode 只跑到显存的 10%** — 2026-12-14 实测：每 token 要读
+      468 MB 的 Q8_0 权重，GPU 用 15.1 ms ⇒ **31 GB/s**（这张卡能到 ~300 GB/s）。
+      同一个投影核，**输出越宽字节率越差**：1024×1024 是 214 GB/s，1024×4096
+      （QKV）只有 12 GB/s —— 差 18 倍；QKV 那一次就是 15.1 ms 里的 68%。
+      屏障不是原因（宽投影开不开屏障一样慢）。详见
+      [TODO-149](#todo-149-qwen3-的设备-decode-只跑到显存的-10--q8_0-投影核在宽输出上塌了)。
 - [ ] **BitNet I2_S 的 GPU 路径（W1.58A8 契约）** — I2_S 是量化格式，但走 BitNet
       自己的 per-token absmax BitLinear 前向，不是共享的 Q8_0/Q8_K prepared 契约；
       通用 I2_S kernel 是 noop，BitNet trunk 目前 CPU-only、没有 `ComputePolicy`/
@@ -760,32 +1211,39 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         `cargo test --locked --features vulkan --lib models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
         与全量套件各若干轮，看它在**旧代码上是否复现、在新代码上是否稳定**。
 
-- [ ] **集成测试里的 `enable_gpu()` 没有设备锁 —— 与 §4.25 同一族的隐患** —
-      2026-12-13 查证。lib 测试构建里的 GPU 请求是**线程级**的
-      （`src/ops/float.rs:68-87` 的 `GPU_ENABLED_TLS`），但**集成测试链接的是不带
-      `cfg(test)` 的 lib** ⇒ `enable_gpu()` 走 `src/ops/float.rs:59` 的
-      `GPU_ENABLED.store(true, ...)` ⇒ **进程级全局 flag，且没有设备锁**。
-      后果与 §4.25 记的完全一样：同一二进制里 GPU 测试与 CPU 逐位测试并发时，
-      后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」。
-      受影响的文件（`tests/` 下 **12 个文件、18 处调用**）：`dory_q5_k_m.rs`（7 测试 /
+- [x] **集成测试里的 `enable_gpu()` 没有设备锁 —— 与 §4.25 同一族的隐患** —
+      2026-12-13 查证，2026-12-29 修掉（**加锁**，不是分进程）。
+      lib 测试构建里的 GPU 请求是**线程级**的（`src/ops/float.rs` 的
+      `GPU_ENABLED_TLS`），但**集成测试链接的是不带 `cfg(test)` 的 lib** ⇒
+      `enable_gpu()` 走的是 `GPU_ENABLED.store(true, ...)` ⇒ **进程级全局 flag，
+      且没有设备锁**。后果与 §4.25 记的完全一样：同一二进制里 GPU 测试与 CPU 逐位
+      测试并发时，后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」。
+      受影响的文件（`tests/` 下 **13 个文件、23 处调用**）：`dory_q5_k_m.rs`（7 测试 /
       4 处）、`qwen35_reference.rs`（15 / 2）、`qwen3_vl_vision_device_parity.rs`
       （2 / 2）、`nemotron_h_nano_4b.rs`（4 / 2）、`gemma4_reference.rs`（15 / 1）、
-      `auk_end_to_end.rs`、`auk_cfmedit_e2e_smoke.rs`、`auk_cfmedit_smoke.rs`、
-      `auk_flash_smoke.rs`、`zdt_oracle.rs`、`nemotron3_nano_30b_device.rs`、
-      `embeddinggemma_2_device_parity.rs`（各 1 处）。
-      **当前不触发**：CI 的 `integration` job 不带 `--features vulkan`
-      （`.github/workflows/ci.yml:108-130`），没有设备路径可走。
-      **待办**：给集成测试一条与 lib 侧等价的隔离（公开的设备锁 + 线程级请求），
-      或者在集成 job 上加一条「带 vulkan feature 时，GPU 测试与 CPU 逐位测试分进程跑」
-      的约束。**先别在集成 job 上加 `--features vulkan`**，否则这一族问题会立刻在 CI 上
-      复现。
-      **需要复核**：
-      - **需要在「给集成 job 加 `--features vulkan`」这一步之前复核** —— 当前 CI 的集成
-        job 不带那个 feature ⇒ 这条隐患**一次也没在 CI 上显形**，本机也没跑过（要设备）。
-        复核方式：先在一台有设备的机器上跑一次带 `--features vulkan` 的集成测试
-        （挑一个 GPU 测试与 CPU 逐位测试**同二进制**的文件，例如 `tests/dory_q5_k_m.rs`
-        与 `tests/qwen35_reference.rs`），确认「GPU 测试开设备 ⇒ 同二进制的 CPU 逐位
-        测试被带跑」是否真的发生；确认后再决定加锁还是分进程。
+      `embeddinggemma_2_device_parity.rs`（5 / 5）、`auk_end_to_end.rs`、
+      `auk_cfmedit_e2e_smoke.rs`、`auk_cfmedit_smoke.rs`、`auk_flash_smoke.rs`、
+      `zdt_oracle.rs`、`nemotron3_nano_30b_device.rs`、`nanbeige_device.rs`（各 1 处）。
+      **修法**：给集成测试一条与 lib 侧**等价**的隔离。
+      * `src/ops/float.rs` 新增 `enable_gpu_for_this_thread()`：请求只留在**调用线程**
+        （以及它 dispatch 的 `ComputePool` worker），并**持有设备锁**
+        （`GPU_TEST_LOCK`）⇒ 两个 GPU 测试不会通过同一个 fence 同时提交；
+        返回的 guard（`GpuRequest`）在 drop 时结束请求 ⇒ 下一个测试从 CPU 路径开始。
+        `gpu_requested()` 的读法随之分档：lib 测试构建只读线程级 flag；二进制与
+        集成构建读「进程级 flag **或**线程级 flag」。
+      * `src/core/thread_pool.rs` 的 worker 继承从 `cfg(all(test, feature = "vulkan"))`
+        放宽到 `cfg(feature = "vulkan")` ⇒ 集成构建里 worker 也看得见线程级请求。
+      * `tests/` 下 **13 个文件、23 处调用**从 `enable_gpu()` 换成
+        `let _device = enable_gpu_for_this_thread();`（guard 必须被持有）。
+      * 新增 `tests/gpu_request_scope.rs`（**不需要设备，也不需要权重**）：三条断言 ——
+        另一个线程**看不到**请求、请求**随 guard 结束**、`ComputePool` worker
+        **继承**请求。
+      **两半都验过会红**：把夹具换成旧的进程级 `enable_gpu()` ⇒
+      「another thread must not inherit the GPU request」与「请求随 guard 结束」
+      两条都红 ⇒ 这道门是真的。
+      **仍然是「先别在集成 job 上加 `--features vulkan`」**：隔离是给**同一进程内的
+      并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
+      的门槛是别的（权重、显存、机器时间），与本条无关。
 
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
@@ -880,17 +1338,26 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `ignore`（仓库里 `operator_pipelines_are_shared` 就是这个写法）；③ 顺带把其它
       `requires Vulkan hardware` 的 ignored 测试列一遍，看哪些能在 lavapipe 上跑。
       详见 TODO-123。
+- [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
+      文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
+      缺的是 **TTS 家族的「档位之间怎么排」**：这类模型的输出是波形，而帧数 / RMS /
+      尾部能量**不是保真的单调读数**——AR + flow-matching 的输出对量化扰动是**混沌
+      响应**，同机同日同二进制、单 prompt 单 seed 下，6-bit 的 Q6_K（每次 matmul 比
+      4-bit 的 Q4_0 准 3.5 倍）反而比 Q4_0 更脏，帧数 29 / 26 / 45 / 50 跨档乱序
+      （**不是 bug**，运行时已逐项验证正确；是 token 序列在 1–3 步内分叉后 utterance
+      变成另一次抽样）。
+      **代价**：档位推荐目前只有**单样本**支撑，下一个 TTS 或下一个量化格式会原样再
+      踩一遍（「帧数最近就是保真最好」这个反直觉读数已被教训过一次）。
+      **已做**：ASR 回读工具 `tools/oracle/breeze/asr_tier_check.py`（CER + 词间静音
+      gap + 语音跨度）＋七档实测——CER 全 0（内容保真机器可复现确认），Q6_K 的
+      gap 2.88s 把句末爆音自动抓了出来。
+      **还差**：语料矩阵（≥5 prompt × ≥3 seed）、客观相似度（复用既有 PESQ/STOI）、
+      AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
+      详见 TODO-136。
 
 ## Low Priority
 
-- [ ] **device loss 没有独立的错误变体** ——
-      `fence_wait_error` 把 timeout、分配失败（host 与 device 两侧）、其它分开，
-      但 **device loss 与普通 fence 失败一起落在 `FenceWaitFailed(vk::Result)`**。
-      device lost 之后整条设备路径不可用，与「这次 fence 没等到」的处置完全不同，
-      而调用方要判别得再 match 一次 `vk::Result`。
-      **要做什么**：给 `VulkanError` 加一个 `DeviceLost` 变体（或在 `FenceWaitFailed`
-      上加 `is_device_lost()`），并让「设备没了」这条路径有明确处置（停用整条设备
-      路径，而不是当作单次投影失败重试）。详见 TODO-113。
+-
 - [ ] **Ternary Bonsai 2.5 的视频输入未纳入支持范围** — `MODEL_LIST` /
       `SUPPORTED_MODELS` 只声明文本、图像、JEV 和贪心文本 MTP；`qwen35` 的
       `--video` 路径（`encode_qwen35_frame_pairs` + `expand_qwen35_video`）没有用
@@ -914,16 +1381,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `Norm` / `Conv` / `upsample` 的 1/3/8 线程 bit-identical 测试已加；
       真实权重 oracle 仍待 Kandinsky 权重。详见
       [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
-
-- [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
-      `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
-      `qwen3vl.compensated_rms_norm` 一次解析到类型化配置，供 prefill、session
-      和 Vulkan 的 `dense_shape`、权重及投影路径使用。保留仅布尔值 true 启用的语义。
-
-- [ ] **补齐 Sophon Talker 的 F16 投影回归测试**。构造覆盖注意力、FFN、可选 MoE
-      专家、输出投影和 `cls_score` 的 F16 测试数据，调用
-      `Qwen3Model::use_f32_f16_activations()` 后逐项断言 `keeps_f32_activation()`。
-      穷尽解构 `Qwen3LayerWeights`，让新增字段触发编译期检查。
 
 - [ ] **共享 weight-only CPU 投影的 F64 累加代价（Aion 端到端计时缺失）** —
       #233 为修 Sophon 的抵消问题，把共享 weight-only 投影的 CPU 点积从 SIMD
@@ -980,7 +1437,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 - [ ] **Spark：chat template 整段手写**，未走 `tokenizer.chat_template` 的 Jinja 引擎。
 
 - [ ] **Spark：精度对齐 XFllama.cpp oracle**（参考实现还没 pin，见
-      [docs/usage/spark.md](../usage/spark.md) §5）。
+      [docs/usage/spark.md](../usage/spark.md) §6）。
 
 - [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
       （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)
@@ -1059,127 +1516,104 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       只跑一遍。但收益不确定：host↔device 往返很可能把 GPU 的优势吃掉（见上面
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
+
+- [ ] **1 个 oracle builder 不在共享的标量开关上** — 名单在
+      `scripts/oracle_scalar_audit.py` 的 `EXCEPTIONS` 里（每条带理由）：
+      `iq_types`。x86-64 的 SSE2 是基线且 ggml 自己的
+      `<immintrin.h>` 会把 `__SSE2__` 定义回来 ⇒ 命令行的 `-U__SSE2__` 是空的，
+      这些构建里 `ggml_vec_cvar_f32` / `ggml_vec_soft_max_f32` 走的仍是 SSE2 的
+      f32 向量归约，而仓库侧是 f64 顺序归约 ⇒ 差一个 ULP。
+      **它们的记录多半是在 aarch64 上取的**（那里没有 SSE2 层）⇒ 记录本身不因此
+      失效，但**在 x86 上复跑它们拿不到同样的位级结论**。
+      做法：照 `physbrain` / `intern_decision` / `zdt` / `pr169` / `holo4`、
+      `gemma4` / `mellum` / `qwen_drive` / `nemotron3_nano` 现在的样子接到
+      `tools/oracle/shared/scalar_oracle.sh` 上（**三行标志都要取** ⇒ 见
+      [COMPLETED_NOTES §4.92](COMPLETED_NOTES.md)），**默认档不动**
+      （默认档是那些记录取数时的构建，换默认等于换掉基准）⇒ 记录仍可复现，
+      而「标量模式」这个调试参照变成真的标量。
+      `iq_types` 是**故意**按主机 ISA 构建的（`GGML_NATIVE=ON` ⇒ 比的就是同 ISA
+      的 kernel：x86 上比 x86 AVX2，aarch64 上比 ARM NEON），不改。
+      详见 [COMPLETED_NOTES §4.87](COMPLETED_NOTES.md)。
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
 
 
-### TODO-004: Breeze Q4_0 不可用 — 走 per-tensor 混合精度路径
-
-#### TL;DR
-
-**Q4_0 单层全量化对 Breeze 不可用**（128 frames vs BF16 59 frames = 117% 偏差）。
-短期路线不是"再换一种 4-bit 格式"，而是 **per-tensor 混合精度**：embedding / lm_head / codebook 保留 BF16 或 Q8_0，
-hidden-attn / mlp 主矩阵走 Q4_0 或 Q4_K。长期再评估 Q4_K / Q6_K 全替换。
-
-#### 现状
-
-实测推理结果：
-
-| 精度 | 帧数（prompt "你好。"，seed 42） | 文件大小 | 备注 |
-|---|---|---|---|
-| BF16 | 29 | 6.6 GB | 与原字节等价 |
-| F16 | 35 | 6.6 GB | 同源 |
-| F32 | 29 | 13 GB | md5 与 BF16 bit-exact |
-| Q8_0 | 37 | 3.6 GB | **3.6× 加速，推荐部署** |
-| **Q4_0** | **128** | 2.1 GB | **输出退化** |
-
-#### 关联文件
-
-- `tools/converter/breeze/convert_breeze.py` — `_must_keep_source` / `_source_ggml_type`
-- `src/ops/kernel/quantized_tensor.rs:275-...` — `QuantizedTensor::from_bytes`
-- `models/Breeze-TTS-2-gguf/breeze-tts-2-Q4_0.wav` — 当前 Q4_0 输出（退化证据）
-
-详见原 `docs/TODO.md` §TODO-004 完整分析（256 行），含 per-tensor 风险表、推荐方案、实施步骤。
-
----
-
-### TODO-005: F32 / F16 / BF16 的 SIMD 收敛计划
-
-**状态**：x86_64 部分 ✅ 已完成；下面三条仍开放（代码里有 7 处指向这里）。
-
-**已完成**（2026-10）：`src/ops/kernel/f32/avx2.rs` 实现完成，F32 / F16 的 NEON
-kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度的 matmul 共享
-`avx2_matmul_packed!` 宏。实测：Breeze `--quant f32` scalar 234s → AVX2 54s（4.3×），
-`--quant f16` 47s → 31s（1.5×）；F32 与 BF16 md5 bit-exact（a7c5e3f5...），三档精度
-md5 都已记录 baseline。
-
-**仍开放的两条**：
-
-1. **三档精度共用一个 kernel**。BF16 / F16 / F32 各自的 matmul 仍是一份宏实例化，
-   计划收敛到单个 `matmul_f32_vs_f32_simd` 核心（`ops/kernel/simd_avx2.rs`、
-   `f16/mod.rs`、`f32/mod.rs`）。
-2. **rope 的 aarch64 NEON 变体**。`ops/rope/neox.rs` 的 aarch64 分支仍回落到标量
-   —— 但它的测试现在**在 CI 的 aarch64 作业里跑**（QEMU），所以这条一旦动了，
-   回落分支的数值会被当场对拍出来。
-
-（原第 2 条「aarch64 的标量参考校验」**已闭合**，2026-12-13：仓库现在**有**
-aarch64 CI 作业，F16 / F32 的 NEON 与 `super::scalar` 的对拍在模拟器上每次 push
-都跑；连同 BF16 / Q1_0 / K-quant 一共 **25 条只在 aarch64 上存在的测试**原先
-一次都没跑过。清单与自查见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.24。）
-
-**2026-11-23 补充：AVX-512（zmm）接线（Sapphire Rapids 实测）**。新增
-`src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` / `avx512_matmul_packed_tiled!`
-宏，与 AVX2 宏同构的 16-lane 骨架）+ `f32/avx512.rs`、`bf16/avx512.rs`（+tiled）、
-`f16/avx512.rs`（仅 per-token；F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
-Dispatch：`n_in % 16 == 0 && has_avx512_fma()` 时优先 zmm，否则回落 AVX2（`n_in % 8`）；
-BF16 追加 `avx512bw`（`vpmovzxwd` zmm），F16 走 F16C ymm ×2 + `vinsertf64x4` 合并
-（不依赖 AVX512-FP16，Zen4 也可用）。门禁在 `src/ops/float.rs`（`has_avx512_fma` /
-`has_avx512bw`，`RMI_SCALAR=1` 同样能压掉）。
-测试：每档 vs scalar 容差对拍（small/large/tail 3x40）、zmm tiled 与 per-token
-位级一致（n_in=192 跨 32 行/32 token tile 边界）；顺带修复了共享 AVX2 宏的
-**潜在尾部 bug**（scalar 尾乘进 lane 累加器会被 hsum 按 lane 数重复计数；
-4-wide 尾 `_mm256_loadu_ps` 超 4 元素越界读——两者都在 `n_in % 8 != 0` 的直连调用才可达，
-dispatch 的 `n_in % 8 == 0` 门使生产路径从未走过，已加 n_in=42/44 回归测试锁住）。
-实测（Xeon Silver 4410Y，单线程，`--release` fat LTO，`avx512_vs_avx2_perf_probe`）：
-GEMV per-token **1.01×**（8MB 权重带宽 bound，符合预期）、tiled x64 1.11×、
-**L2 常驻 tiled x64 1.33×**（25.1 → 33.6 GFLOPS）；release-fast 下三者
-0.99×/1.05×/1.01×（见 fast-profile-iteration 的 profile 门槛说明）。
-结论：解码 GEMV 无收益，prefill/batched 有 1.1-1.33×；接线为 AVX-512 级机器
-（Granite Rapids / Zen 5）铺路，未测机器无回归（dispatch 按检测位回退）。
-
----
-
 ### TODO-010: Prefill runtime 通用化，避免每个模型重复实现 chunk 调度
 
-#### 现状
+**状态**（2026-12-16 审阅更新）：四层设想（Runner / Context / ChunkTxn / Kernel）
+实际走出了**轻量 trait 路线**——`ChunkedPrefill` 已落地（2026-09-21，#85 的
+`6897a724`/`f49ddab6`），5 家接入；剩 qwen3 / qwen35 迁移与 ChunkTxn（后者需
+重新评估值不值得做）。
 
-`src/core/prefill.rs` 目前只提供 `prefill_chunks()` 和 batch size 校验。
-Qwen3、Qwen3.5、Gemma4 仍分别维护自己的 chunk loop、CPU/Vulkan fallback、KV/state snapshot、commit/rollback 和 logits 输出处理。
+#### 现状（2026-12-16 实测）
 
-#### 目标
+`src/core/prefill.rs` 的 **`ChunkedPrefill` trait** 已存在：default `prefill()`
+循环负责 chunk 切分、`base_position`、末 chunk 才投 logits、`seq_len` 推进——
+即实施顺序第 1 步的轻量版。**5 家已 `impl`**：llama、lfm2、lfm2moe、spark、
+gemma4。
 
-参考 llama.cpp 的 `llama_batch_allocr`、`llama_memory_context_i` 和 `process_ubatch` 分层：
+原描述「Qwen3、Qwen3.5、Gemma4 仍分别维护」已失实：**gemma4 已接 trait**
+（`session.rs:274`）；反而是 TODO 点名的 **qwen3 / qwen35 没接**——qwen3 的
+`prefill.rs`（1321 行）用 `prefill_chunks` 工具自管 loop（GPU fallback、DSpark
+中间量捕获都在 loop 里）；qwen35 的 `session.rs` 三处自管 loop + MTP 影子状态。
 
-- 公共 `PrefillRunner` 负责输入校验、chunk 切分、`base_position`、输出顺序、失败重试、backend fallback 和 chunk 级事务；
-- 公共 `PrefillContext` / `ChunkTxn` 统一 row shape、状态快照、commit/rollback；
-- 模型只实现 `PrefillKernel::forward_chunk`，保留各自的 attention、SSM/conv、MoE 和多模态 position 语义；
-- 不支持多行 batch 的模型声明 singleton fallback，不阻塞模型接入。
+trait 注释自己说明了取舍：「deliberately `forward_chunk(...)` rather than
+something richer so trunks don't have to bend their internal data layout」——
+即**刻意没做** Runner/Context/ChunkTxn 那套重抽象。
 
-#### 实施顺序
+#### 剩余（本条真正的工作）
 
-1. 抽 `PrefillRunner` 包裹现有 Qwen3/Qwen3.5/Gemma4 loop，不改变数值行为。
-2. 抽 `PrefillContext` / `ChunkTxn`，统一 KV/state commit、rollback 和 CPU/GPU fallback。
-3. 模型接口收敛为 `PrefillKernel` + capability；无 batch 能力时自动走 batch=1。
-4. 复用 shape 兼容的 scratch/graph，补充 batch=1、跨 chunk、失败回滚和真实 GGUF parity/benchmark。
+1. **qwen3 / qwen35 迁到 trait**：删重复 loop。qwen3 的 DSpark 中间量捕获与
+   qwen35 的 GPU fallback 是「必须 override default 循环」的实例，trait 允许
+   override——迁移是可行的，风险=数值行为不能变（有 parity 测试可锁）。
+2. **`ChunkTxn`（commit/rollback/snapshot）零开工**：qwen35 的回滚是手写的
+   （`commit_shadow_state_chunk` 等，仅它一家需要）。要不要抽，取决于第二家
+   需要事务的模型出现——现在抽是为一份使用方造抽象，**建议等**。
+3. singleton fallback（无 batch 能力声明）未做；gemma4 的 impl 是「rows !=
+   input.len() 即报错」的退化处理，够用。
+
+#### 原四层架构的判定（保留思路，降优先级）
+
+参考 llama.cpp 的 `llama_batch_allocr` / `llama_memory_context_i` /
+`process_ubatch` 分层在**当时是合理的对标**，但实践选择了更轻的形态：
+trait default 循环 + 允许 override，比「Runner 负责一切（含失败重试、backend
+fallback）」更贴合各 trunk 差异巨大的现状。Singleton fallback / ChunkTxn
+留到有第二个使用方时再议。
 
 #### 关联文件
 
 - llama.cpp：`src/llama-batch.h`、`src/llama-memory.h`、`src/llama-context.cpp`、`src/llama-graph.h`
-- 当前 Rust：`src/core/prefill.rs`、`src/ops/kernel/mod.rs::PreparedRows`、`src/models/qwen3/trunk/prefill.rs`、`src/models/qwen35/trunk/session.rs`、`src/models/gemma4/trunk/forward.rs`
+- 当前 Rust：`src/core/prefill.rs`（trait + default 循环）、`src/ops/kernel/mod.rs::PreparedRows`、`src/models/qwen3/trunk/prefill.rs`（未迁，1321 行）、`src/models/qwen35/trunk/session.rs`（未迁，3 处自管 loop）、`src/models/gemma4/trunk/session.rs:274`（已接）
 
 ---
 
 ### TODO-013: CLI interactive mode — multi-turn history + slash commands
 
-#### 现状
+**2026-12-18 状态（P1 档已实施，详见 COMPLETED_NOTES §4.43）**：lfm2/lfm2moe
+家族的 REPL 已支持 multi-turn history（`/clear` 清空、`/system` 设置/清除 system
+turn、assistant reply 回填 history，`run_interactive` 重写）；`--thinking` 在
+generic REPL 全路径透传（lfm2 家族默认 false，其他 arch 沿用 `is_arch` 默认）；
+qwen35 REPL 加了 `/exit`。真机验证：LFM2.5-2.6B-Q4_0 第二轮记住 "Alice"，
+`/clear` 后遗忘，`/system` 海盗人设生效。**仍未做（后续档）**：streaming
+token 输出（lfm2 主路径仍整段生成）、KV cache 增量（每轮重 prefill，代价是
+history 正确性优先于速度）、qwen35 的 history（multimodal 路径单 turn）。
+下方 2026-12-16 审阅快照保留作当时的 gap 记录。
 
-CLI interactive mode **已存在**（`src/app/text/generation.rs:218` 的
-`run_interactive` 和 `:267` 的 `run_interactive_qwen35`），触发条件是
-`options.prompt.is_empty()`（`src/main.rs:495` 的 else 分支）。REPL
-loop 完整，从 stdin 读行、Ctrl+C / EOF 退出。
+**状态**（2026-12-16 审阅更新）：核心缺口（multi-turn history / system / slash
+commands / KV 增量）**全部仍然成立**；`--thinking` 透传已修了一半（qwen35 REPL
+已传 `options.thinking`，generic REPL 仍 hardcode false）。行号全部刷新。
 
-但**核心功能缺失**：
+#### 现状（2026-12-16 实测）
+
+CLI interactive mode **已存在**（`src/app/text/generation.rs:431` 的
+`run_interactive` 和 `:486` 的 `run_interactive_qwen35`），触发是
+`main.rs:1722` 的 else 分支（prompt 为空即进 REPL）。REPL loop 完整，从 stdin
+读行、Ctrl+C / EOF 退出。qwen35 分派覆盖 `qwen35 | qwen35moe | qwen4exp |
+edge0 | sensenova_loop`（`main.rs:1756`），speculative flags 在进 REPL 前被
+拦下报错（不再静默丢弃）。
+
+但**核心功能缺失**（逐条验证过）：
 
 | 功能 | 状态 |
 |---|---|
@@ -1189,9 +1623,13 @@ loop 完整，从 stdin 读行、Ctrl+C / EOF 退出。
 | **multi-turn history** | ❌ 每行独立，模型看不到前文 |
 | **system turn（CLI 配置）** | ❌ 无 CLI 接口；模型不知道角色 |
 | **`/clear` / `/system "..."` / `/exit` 命令** | ❌ |
-| **streaming token-by-token 输出** | ❌ 整段生成完才 print |
-| **`--thinking` / `--no-thinking` 生效** | ❌ `run_inference` 在 interactive 路径 hardcode `thinking=false` |
+| **streaming token-by-token 输出** | ⚠️ 部分——较新的 runtime（aion / inkling2 / hy_v3，走 `generation_runtime` 的 `StdoutSink`）已流式；lfm2 主 CLI 路径仍整段生成完才 print |
+| **`--thinking` / `--no-thinking` 生效** | ⚠️ qwen35 REPL 已透传 `options.thinking`（`main.rs:1770`）；generic REPL 的 `run_inference` 调用仍 hardcode `thinking=false`（`generation.rs:476`） |
 | **KV cache 增量（不重 prefill）** | ❌ 每轮从 0 开始 |
+
+注：lfm2 的 `run_inference_stream`（`trunk/forward.rs:115`）不是聊天流式/
+多_turn 设施——它的 `Lfm2StreamItem` 是 vision prefill 的 Token/Embedding 混合
+流，别被名字骗到。
 
 **最大痛点**：
 ```bash
@@ -1202,10 +1640,9 @@ Hello Alice!
 I don't know your name.  # ← 不记得 "Alice"
 ```
 
-根因：`lfm2::run_inference` 和 `lfm25::run_inference` 都签名是
-`(..., prompt: &str, ...)`，内部 `build_lfm2_chat_prompt_with_thinking`
-的 `&[Lfm2Message]` 被 hardcode 为 `[Lfm2Message { role: "user",
-content: prompt }]`，没有 history / system 概念。
+根因：`lfm2::run_inference` 和 `lfm2moe::run_inference_with_batch` 都签名是
+`(..., prompt: &str, ...)`（`generation.rs:148` / `:280`），内部 chat prompt
+builder 的消息列表被 hardcode 为单条 user，没有 history / system 概念。
 
 HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CLI。
 
@@ -1244,85 +1681,19 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 #### 关联文件（实施时）
 
 - `src/models/lfm2/trunk/forward.rs` — `run_inference` 接受 turns
-- `src/models/lfm25/trunk/forward.rs` — 同上
+- `src/models/lfm2moe/trunk/forward.rs` — `run_inference_with_batch` 同上
 - `src/app/text/generation.rs` — `run_interactive` 重写 + 加 streaming 接口
 - `src/app/cli/parse.rs` — 加 `--system` CLI flag
-- `src/main.rs` — interactive dispatch 把 `options.thinking` 透传
+- `src/main.rs` — interactive dispatch 把 `options.thinking` 透传（qwen35 已做，generic 补上即可）
 - `tests/cli_history.rs`（新）— 多轮 history 一致性测试
 
----
-
-### TODO-017: BERT 家族 + EmbeddingGemma encoder — 位级 oracle 的覆盖还差 3 个 arch
-
-**前提已更正**（2026-12-09）：本条原来说「`tools/oracle/` 下**没有** `bert/` 也没有
-`gemma_embedding/` 目录——7 个 arch 全部只做了语义验证」。**`tools/oracle/jina_bert_v2/`
-是完整存在的位级 oracle**：`build.sh`（标量 + 关 ISA 的构建 recipe）+ `oracle.cpp`
-（给 llama.cpp 的 `bert.cpp` 打 checkpoint 名字的插桩）+ `verify.py`（逐 checkpoint 比
-**每一个 F32 原始位**）+ `verification.json`。
-
-**而且它在本机复现了**（2026-12-09，Intel Core Ultra 5 125H / Linux x86-64）：
-
-| 项 | 记录值（2026-10-01） | 本机重跑（2026-12-09） |
-|---|---|---|
-| oracle 二进制 sha256 | `…` | **完全相同** |
-| platform | `Linux-7.0.0-44-generic-x86_64` | **完全相同** |
-| fixture | 6 | 6 |
-| checkpoint | 76 / fixture | 76 / fixture |
-| F32 原始位 | 7,056,384 | **7,056,384，逐位相同** |
-| token ids | — | 6/6 相同 |
-
-⇒ **jina-bert-v2 这一档已结案**，不是待办。剩下的缺口是**另外三个有本地权重的 arch**，
-各自的阻塞点不同：
-
-**1. `bert`（bert-base-uncased、bge-small-en-v1.5，本地 Q8_0）——差一个 checkpoint，
-而且不是工具的毛病**
-
-llama.cpp 的 `bert.cpp` 里 `inp_out_ids` 只有 `bert` 会有（BERT 的池化取 CLS 行）：
-
-```cpp
-if (il == n_layer - 1 && inp_out_ids) {
-    cur  = ggml_get_rows(ctx0, cur, inp_out_ids);
-    inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
-}
-```
-
-⇒ `bert` 的**最后一层输出在图里只有 CLS 那一行**，整段 token 的 hidden 不是图节点，
-**抓不到**。实测（`RMI_PARITY_TRACE_NODES=1` 打出整张图的节点名）：
-
-| arch | 图的尾部节点 |
-|---|---|
-| `jina-bert-v2` | `… norm-11, norm_w-11, result_embd, result_embd (transposed), result_embd_pooled` |
-| `bert` | `… norm-11, norm_w-11, result_embd_pooled`（**没有 `result_embd`**） |
-
-所以 `bert` 的 checkpoint 计划必须**按 arch 单独定**：最后一层要么在
-`inp_out_ids` 截断**之前**插 cb，要么接受「只对 CLS 行」这一口径（仓库侧的
-`bert.layer_output` 也要跟着对齐成同一口径）。
-
-**2. `gemma-embedding`（embeddinggemma-300M Q8_0、embeddinggemma-2 F16，本地）——
-两侧都要新写**
-
-llama.cpp 侧要照 `gemma-embedding.cpp` 的图另打一套 checkpoint 名字（不是 `bert.cpp`
-那套）；**仓库侧更缺**：`src/models/gemma_embedding/compute.rs` 里**一个
-`parity_trace` 调用都没有**（`grep -c parity_trace` = 0），所以要先把
-`bert_family/compute.rs` 里那套 trace 钩子补过去。这是本条里最实的一块活。
-
-**3. `nomic-bert` / `nomic-bert-moe` / `jina-bert-v3`** —— 本地无权重（ModelScope 可取），
-而且这三条走的是 **RoPE** 分支（`bert.cpp:138-139`）而不是 ALiBi，`bert.cpp` 的
-`build_attn` 输入布局不同，checkpoint 计划也要另定。
-
-**工具侧已经补上的两处**（本轮）：
-
-- `oracle.cpp` 的缺失 checkpoint 以前是 `std::map::at` → 直接 abort，读的人看不出
-  是哪个 arch 的哪条分支。现在报**缺哪个 + 抓到了哪些**（`checkpoint()`）。
-- 加了 `RMI_PARITY_TRACE_NODES=1`：把整张图的节点名打出来。没有它，上面那条
-  「`result_embd` 不在图里」根本看不出来（ask 阶段是唯一能看到全图的地方）。
-
-**关联**：`tools/oracle/jina_bert_v2/`（`build.sh` / `oracle.cpp` / `verify.py` /
-`verification.json`）、`src/models/bert_family/compute.rs`、
-`src/models/gemma_embedding/compute.rs`、`src/parity_trace.rs`、
-`tests/jina_v2_base_en.rs`。
-
 ### TODO-018: server 的两池超售（audio/diffusion 仍走 rayon；vision 已完成 2026-12-06）
+
+**2026-12-16 审阅**：§1–§6 六段逐条实测复核**全部仍然成立**（server
+`init_rayon_global_pool` 在 `server/mod.rs:2909` ✅；vision 两文件只剩注释性
+rayon 字样 ✅；mel encoder / FunASR 无 rayon ✅；`conv.rs:35` 的 `None ⇒ rayon`
+回退与 ArkTTS 传 `None` 如文中所述 ✅；`refuse_gpu_policy_from_rayon` 在
+`ops/float.rs:89` ✅）。**失实处是「仍开放」清单漏了 5 条**，见文末更新。
 
 **2026-12-06 状态**：vision 已经全部迁到 `ComputePool`，本条只剩 audio/diffusion 的
 rayon 路径；详见第 3 节的更新。第 2 节是已结案的测量误报，保留作教训。
@@ -1455,12 +1826,38 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
   合成测试覆盖两个并行原语。
 
 **仍开放的部分**：rayon 还服务 audio/diffusion，例如
-`src/models/idol/*`、`src/models/breeze/*`；
+`src/models/idol/*`、`src/models/breeze/*`（主图已不是问题，见下）；
 ArkTTS 的 codec 仍通过 `conv_transpose1d_causal(..., None)` 走 rayon 回退。
 这些路径没有一起迁，所以
 `rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
 “audio/diffusion 两池”，vision、ASR mel encoder（含 Omni）、TTS codec 与
 FunASR VAD 部分关闭。
+
+**2026-12-18 更新（breeze 主图分离完成）**：breeze 接入 Vulkan auto 分发
+（`COMPLETED_NOTES.md` §4.42）时把 GPU 决策移回了调用线程——`generate` 不再
+被 `pool.install` 包住，transformer 自持模型池并把 install 收窄到 attention
+`par_chunks_mut` 一处；`linear()` 的门禁查询因此发生在调用线程，满足本条的
+「GPU 决策只发生在调用线程或 ComputePool」。breeze 剩余的 rayon 消费只剩
+attention fan-out（专用池）与 codec（ambient/global），不在 ① 的迁移名单里。
+
+**2026-12-16 审阅——开放清单的实测更正（漏了 5 条）**。全仓 grep 生产性
+`into_par_iter` / `par_chunks_mut`（排除纯注释命中与 `#[cfg(test)]`），priority-①
+枚举（idol、yue2、thx02、qwen_image_2_1、longcat、timestral、arktts、breeze）
+之外还有：
+
+- `src/models/nemotron_reuse/network.rs`（**6 处**，未列单条里最大头；SEMamba
+  语音增强）；
+- `src/models/qwen35/bonsai/packing.rs:27`（`repack` 的 `par_chunks_mut`）——
+  **文本模型**的权重 repack 走 rayon，「audio/diffusion 仍走 rayon」的框架
+  对它不成立；
+- `src/models/unlimited_ocr/decoder.rs:244`（routed-expert MoE attention）——
+  第 3 节迁的是 `Vision::encode`，同模型的 expert 路由路径没迁、也没列；
+- `src/models/paddleocr_vl/compute.rs`（1 处）；
+- **`src/vulkan/dense.rs`**（`:480` / `:519` / `:534` 调用的三个 transpose
+  助手 `transpose_f32_weights` / `transpose_half_bytes` /
+  `transpose_projection_bytes`，各用 `par_chunks_mut`）——在 `src/models/`
+  **之外**、整个条目从未提及；这是 Vulkan 权重上传路径的生产 rayon 消费，
+  恰好落在「GPU 决策/资源只应发生在调用线程或 ComputePool」的关切面上。
 
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
@@ -1472,142 +1869,13 @@ FunASR VAD 部分关闭。
 所以剩余 rayon 路径不只是“两池统一”问题，也是“GPU 后端选择可预测”的前置条件。
 优先级：① 与 GPU 分支共存的 CPU 回退（`idol/*`、`yue2/vae.rs`、`thx02/forward.rs`、
 `qwen_image_2_1/{dit,vae}.rs`、`longcat/dit.rs`、`timestral/*`、`arktts/*`）——
-保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（Breeze）——
+保证 GPU 决策只发生在调用线程或 ComputePool（breeze 已于 2026-12-18 完成这一步，
+见上方更新）；② 纯 CPU 批处理（Breeze 的 codec/attention fan-out 已归位：attention
+用模型专用池、决策在调用线程，剩余仅 codec 的 ambient rayon）——
 按原计划迁（ASR mel encoder 见第 4 节，TTS codec conv 见第 5 节，FunASR VAD
 见第 6 节）。
 
 注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
-
-## 归档：已完成适配的模型
-
-已完成适配的模型，其**契约**（张量名、形状、参考 pin、复现命令）都在各自的
-oracle README 或 usage 文档里，这里不再重复；只列**还没做完的部分**。
-
-### ERNIE-Image / Turbo (8B, single-stream DiT) — CPU 实验支持（2026-10-05）
-
-契约与复现命令见
-[`tools/oracle/ernie_image/README.md`](../../tools/oracle/ernie_image/README.md)。
-
-**待完成**：
-
-- Turbo 独立权重；
-- SIMD/FMA 数值对齐，及 512/1024 的生成质量验证（CPU 路径；尚无 ERNIE
-  Vulkan/GPU 支持验证，不能继承 Z-Image 的加速结论）。
-
-### AuK-Base (1.5B, Flux2Edit 音频 DiT) — 🚧 进行中（2026-10）
-
-契约见 [`docs/usage/auk.md`](../usage/auk.md)，数值对齐与复现见
-[`tools/oracle/auk/README.md`](../../tools/oracle/auk/README.md)。
-
-**待优化**（follow-up，no rush）已挪到上面的 Low Priority 清单里。
-
-### Spark-X2.5-1.7B / 4B-GGUF 适配 — ✅ 功能完成
-
-契约与已知限制见 [`docs/usage/spark.md`](../usage/spark.md)。
-
-**待优化**已挪到上面的 Low Priority 清单里。
-
----
-
-## SIMD extension inventory
-
-This project targets the following SIMD instruction sets:
-
-| Architecture | Extensions used | Detection | Files |
-|---|---|---|---|
-| **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
-| x86_64 (Skylake-X, Ice Lake, Sapphire Rapids, Zen 5) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 TODO-005 2026-11-23 补充；VNNI 仍开放） |
-| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现，实测更慢，dispatch 未接线——见 TODO-AVX-VNNI） |
-| x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
-| **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
-| aarch64 (Apple M1+) | + NEON-DOT / SME | runtime | (not yet wired) |
-
-### AVX-VNNI / AVX-512 background
-
-**AVX-VNNI**（CPUID `avx_vnni`，Intel Tiger Lake 2020 / AMD Zen 5 起支持；dev box
-Core Ultra 5 125H, Meteor Lake 有此位）提供 **`vpdpbusd`（unsigned×signed int8 dot，
-`_mm256_dpbusd_epi32`）** 与 `vpdpwssd`（i16×i16）。每条指令把 32 个 int8 乘积按
-8 个 int32 lane 水平累加。**注意**：`_mm256_dpbssd_epi32`（signed×signed）、
-`_mm256_dpbuud_epi32` 等属于 **AVX-VNNI-INT8**（CPUID `avxvnniint8`，Granite Rapids /
-Zen 5），是另一个更少见的 CPUID 位——在只有 AVX-VNNI 的机器上执行直接 SIGILL。
-
-**AVX-512 VNNI** (`vpdpbusd` with 64-lane / 32-int32 ops on zmm registers) is the server-class
-extension of the same idea: 2× the throughput per instruction and the only way to reach
-> 50 tok/s on Qwen3-0.6B decode. Sapphire Rapids, Zen 5, and Zen 6 (Medusa Ridge) support it;
-our dev CPU does not.
-
-### TODO-AVX-VNNI: int8 dot 加速
-
-> 状态：**开放项**。原条目前提已修正——`_mm256_dpbssd_epi32` 属 AVX-VNNI-INT8（非
-> AVX-VNNI），plain AVX-VNNI（`vpdpbusd`）本机实测更慢已否证；真正的目标是
-> `avxvnniint8` 的 `vpdpbssd`（见下方"待做"）。
-
-**原始目标**：在 `q8_0/avx2.rs` 的 int8 dot（`_mm256_maddubs_epi16` → `_mm256_madd_epi16`）
-基础上用 AVX-VNNI 缩成 1 条指令，预期 1.3-1.5×。
-
-**调查结论（2026-11-21，Core Ultra 5 125H / Meteor Lake 实测）**：
-
-1. **原条目指令名写错了**。`_mm256_dpbssd_epi32`（signed×signed int8 dot）属于
-   **AVX-VNNI-INT8**（CPUID `avxvnniint8`，Granite Rapids / Zen 5），不是 AVX-VNNI；
-   在 dev box 上按原计划实现直接 `SIGILL`（gdb 定位到 `vpdpbssd %ymm`）。
-   AVX-VNNI（CPUID `avx_vnni`）只有 `vpdpbusd`（unsigned×signed）/ `vpdpwssd`（i16×i16）。
-2. **AVX-VNNI 无法去掉 sign fixup**。Q8_0 权重和 activation 都是有符号 int8，`vpdpbusd`
-   要求第一操作数无符号，`_mm256_sign_epi8` ×2 必须保留；能省的只有
-   `maddubs → madd` 两条里的 1 条，还要多 1 条 `vpxor` 清零三操作数累加器。
-3. **实测更慢**。release 单线程、Qwen3-0.6B `blk.0.attn_q`（1024×2048）交替测量 5 轮：
-   AVX2 kernel 5.4-5.8 ms / 100 次 vs AVX-VNNI kernel 12.5-13.2 ms / 100 次
-   （**0.42-0.47×**）。Meteor Lake 上 `vpdpbusd ymm` 的 uop 成本高于流水良好的
-   `vpmaddubsw` + `vpmaddwd` 组合。
-
-**落地产物**：`src/ops/kernel/q8_0/avxvnni.rs`（`vpdpbusd` 版 kernel + 3 个测试：uniform、
-±127 极端值、Qwen3-0.6B 真实权重）。kernel 与 AVX2 路径**逐位一致**（两者每 block 的
-int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**dispatch 保持 AVX2 默认**；
-该文件仅作测量记录，任何机型启用前必须重测 A/B。
-
-**顺手修的契约边界**：`_mm256_sign_epi8(-128, …)` 在 int8 里无法取负（|-128| 仍是 -128），
-权重或 activation 含 -128 时 sign fixup 会算错。仓库 Q8_0 量化器
-（`quantize_q8_0_into_scalar_range`）clamp 到 ±127，真实权重文件同样是 ±127，生产不会
-触发；`avx2.rs` / `avxvnni.rs` real-model 测试的输入生成已改到契约内（原来 `(i as i8)`
-会造出 -128，且此前因模型路径 `../models/...` 在本机从未真正跑过）。
-
-**待做（开放项，非否决）**：`avxvnniint8` 路径（`_mm256_dpbssd_epi32`，signed×signed
-直接点积）——去掉 2 条 sign fixup、horizontal add 缩 1 条、无 -128 边角，结构上就是
-原条目想要的收益。按机型分两档：
-
-| 机型 | CPUID | 应做的 kernel |
-|---|---|---|
-| **Arrow Lake / Lunar Lake**（消费端，无 AVX-512） | `avxvnniint8` | ymm `_mm256_dpbssd_epi32` —— 那里**唯一可用的单指令 int8 dot**，原条目的预期收益在这档成立 |
-| Granite Rapids / Zen 5 | `avxvnniint8` + AVX-512 | zmm `_mm512_dpbssd_epi32`（2× lane 宽），优于 ymm 版；即上方 SIMD 表中 AVX-512VNNI 未接线行的延伸 |
-
-前置条件：本机（Meteor Lake）无法验证 `avxvnniint8`，需要一台目标机型实跑 parity
-测试（复用 `avxvnni.rs` 的 3 测试模板：uniform / ±127 极端值 / 真实权重）通过后才能接
-dispatch——`vpdpbssd` 在有该 CPUID 的机器上语义更简单（无 sign fixup），但**没实测过的
-kernel 不接线**的纪律不变。
-
-### LLama trunk matmul 真实瓶颈（per-token）
-
-解码时 n_out=1，所有 matmul kernel 的内并行（按 n_out 切 rows）失效——线程利用率 12.5%（1/8）。
-**这是 autoregressive decode 慢的真凶**，不是 SIMD 缺位。
-
-修复路径见 TODO-010（batched prefill）+ 自动接受单 token decode 慢的现实（llama.cpp 同样慢）。
-
-### Standard gemma3 trunk —— 剩 4B/12B/27B standard gemma3 的前置
-
-270M-it 的 embedding 提取路径已完成（`src/models/gemma3/` 同时服务 BitNet 270M 与
-standard gemma3-270m-it，两条 forward 共享 `text_encode`、`cfg.is_bitnet` 在 7 个投影
-处分发）；契约、e2e 与已知的模型限制见
-[`docs/usage/gemma.md`](../../docs/usage/gemma.md) 与
-`tests/gemma3_270m_it_e2e_embed.rs` / `tests/gemma3_270m_it_q4_k_m.rs`。
-
-**未做**（4B/12B/27B standard gemma3 的前置）：
-
-1. KV cache + decode loop（生成模式；当前只有 embedding extraction = last-token）。
-2. IT chat template（`tokenizer.chat_template` 已在 contract test 里锁定含
-   `<start_of_turn>{role}\n…<end_of_turn>\n`，但 `run_shared_inference` 仍返回 error）。
-3. **Bit-exact 对照 oracle**：本机没有 cmake/PyTorch/bitnet.cpp build；任何
-   "对得上 llama.cpp b96806d --temp 0 --top-k 1 golden log" 的工作需 cmake 工具链，
-   目前不可达。Forward 通过有限 golden test 验证（shape / finite / range /
-   determinism / discrimination）—— 跟 BitNet-270M 的 e2e 套件同级别。
 
 ---
 
@@ -1723,6 +1991,27 @@ if let Some(mut session) = take_gpu_session(scratch, total_tokens, &mut gpu_enab
 
 ### TODO-028: f32 的 aarch64 NEON kernel 名不副实，BGE 在 ARM 上拿不到 SIMD 加速
 
+**2026-12-16 审阅**：逐条复核，条目**全部仍然成立**——
+`vmulq_f32` + 逐 lane `vget_lane` 抽回标量的形状原样在（`f32/neon.rs:36-43`
+主 kernel、`:126-130` tiled 变体）、`vfmaq_f32` 在本文件 0 处、「有意的精度
+选择换性能放弃」的动机注释在（`:31-33`）、CI aarch64 作业跑 `f32::neon`
+（`ci-aarch64-suite.sh:62`，含 `neon_matches_scalar_with_tail` 与
+`neon_tiled_matches_per_token_loop_bits`）、`decoder_embedding.rs` 走
+`LlamaSession` 的影响面在。三方案与「先实测再动、别无实测放宽 decoder 求和
+契约」的结论都不过时。
+
+两处小更正（都不影响结论）：
+
+- 上面引的「文件头原来写着 `TODO-005: once a CI target exposes aarch64, …`」
+  **已被清掉**——现文件头改为正面陈述（「The scalar reference is checked on
+  aarch64: the CI's aarch64 job runs this module's tests on the emulator」），
+  即 2026-12-13 更正段描述的清理已完成；（引文里的 **TODO-005** 指的是当年那条
+  「F32 / F16 / BF16 的 SIMD 收敛计划」，它已结案并移出本文档，见
+  [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.41）
+- 姊妹 kernel 对照表可补一行：`f16/neon.rs` 也是向量累加器形态（与
+  bf16/neon 同构）——即 f32 是三档里唯一逐 lane 抽回标量的，与本仓库
+  「f32↔BF16 bit-exact 是 pinned 门禁」的约束史一致。
+
 在 `codex/bge-embedding-gguf` 上审 BGE embedding 支持时发现。BGE 的 decoder 变体
 （Mistral / Qwen2 / Gemma2）走 `LlamaSession`（`src/models/decoder_embedding.rs`），
 f32 权重落到 `src/ops/kernel/f32/neon.rs::matmul_f32_vs_f32_neon`。
@@ -1795,15 +2084,32 @@ ARM 上拿不到 SIMD 收益；**不是「没被验证」**了。
 若要推进，先做实测：同一批文本比对三种方案的 embedding 余弦相似度与端到端
 检索一致性，再决定。**不要在没有实测的情况下放宽 decoder 的求和契约。**
 
-### TODO-031: Qwen3 resident Vulkan decode 在 aarch64 上打不过 CPU，且默认根本不启用
+### TODO-031: Qwen3 resident Vulkan decode 在 aarch64 上的结论待独占设备复测（旧数据取自被占用的设备）
+
+**状态**（2026-12-17 审阅更新）：**结论待复测** —— §2 那张 aarch64 表是 2026-10-21
+在**另一个租户占着 79–92% 设备**的机器上测的（见
+[TODO-039](#todo-039-pytorch-参照证明-gpu-路径不是实现得不好是设备被占着)：**同一天
+写下的** TODO-039 判断「设备空闲时 GPU 在 8B 上应该能到 20 t/s 以上、也就是会赢过 CPU 的
+11.1 t/s」，并写明「这两个边界都需要在**独占设备**上重新测一遍」）⇒ **「aarch64 打不过
+CPU」目前是一条证据基础已失效的结论**，不是今天的结论。
+
+两条前提也已经过期：
+
+- 标题里的「**默认根本不启用**」—— F16 KV 的门在 2026-12-14 放开（见
+  [COMPLETED_NOTES 4.34](COMPLETED_NOTES.md#434-f32-kv-的设备路径与-cpu-逐位一致差的那-1-ulp-来自-value-归约)），
+  `src/models/qwen3/trunk/session.rs:533-552` 现在直接接受**默认的 F32 KV** ⇒ **今天在 aarch64
+  上默认配置就走设备**（aarch64 的 score 归约不是 CPU 的 AVX2 8 通道树 ⇒ 末位有差，仍在
+  0.05 质量门内）。
+- §4 的「**Q4_K 没有 rows=1 专用 kernel**」—— `#184`/`#187`（2026-10-27/28）之后单行的
+  Q4_K 走 `Q4_K_MATMUL_COOPERATIVE`（`src/vulkan/ops.rs` 的 Q4_K/Q5_K 单行分支）。
 
 排查「Qwen3 为什么没有 GPU 加速」时挖出三层问题，从表面到根因。
 
 #### 1. 默认配置下 `--gpu` 是静默空操作（已修，a66705f）
 
 Qwen3 唯一的 GPU 路径是常驻 Vulkan 解码器 `Qwen3VulkanSession`
-（`src/vulkan/qwen3.rs`），它**要求 F16 KV**。而 CLI 默认是 F32
-（`src/app/text/runtime.rs:50` 的 `defaults::KV_FORMAT = KvFormat::F32`），
+（`src/vulkan/qwen3.rs`），它**当时要求 F16 KV**。而 CLI 默认是 F32
+（`src/app/text/runtime.rs:52` 的 `defaults::KV_FORMAT = KvFormat::F32`），
 于是 `src/models/qwen3/trunk/session.rs` 里 `compute_policy.context()` 那段
 直接落到 `None` 分支，**不报错、不提示**，全程 CPU 跑完，日志里还照样打印
 `[GPU] Vulkan device: NVIDIA <GPU>`。
@@ -1836,6 +2142,19 @@ Qwen3 唯一的 GPU 路径是常驻 Vulkan 解码器 `Qwen3VulkanSession`
 在 aarch64 Vulkan 主机（int8 dot product: supported）上实测，
 同一台机器、同一 prompt（220 词）、`--threads 8`、等待 load<3、
 多次重复取中位数：
+
+> **这张表的数据来源与今天的代码、与这台机器独占时的样子，都对不上**
+> （2026-12-17 审阅补注）：
+>
+> - **测量日期 2026-10-21**（表最后一次改动是 `9ddf79f1`）。当时算子表 **33** 个
+>   shader，今天 main 上 **111** 个 ⇒ 中间换过 F32 KV 设备路径、Q4_K 单行协同核、
+>   Q8_0 协同/tiled 核、MoE 投影分组、屏障收窄…… **这张表描述的是 2026-10-21 的代码**。
+> - **口径是显式 `--kv-cache f16`**；今天的默认是 F32 KV ⇒ 走的是另一条设备路径
+>   （attention 的归约档不同）⇒ 数字不能直接搬。
+> - **设备不是独占的**：TODO-039 记着测量期间另一个租户占着 79–92% 的设备 ⇒ 这张表
+>   既是「旧代码」的结果，也是「被占设备」的结果，**两个变量都没被隔离**。
+>
+> ⇒ **引用这张表时必须带上这三个限定**，否则会被当成「aarch64 的硬件属性」。
 
 | 模型 | 大小 | 生成 ratio (GPU/CPU) | 端到端 ratio | wall CPU | wall GPU |
 |---|---|---|---|---|---|
@@ -1884,6 +2203,12 @@ pipeline JIT 和权重上传是一次性 CLI 进程无法摊销的成本。
 这台机器的 CPU（含 AVX2/FMA 路径）在这个工作负载上就是比这条 Vulkan
 dense 路径强。
 
+> **（2026-12-17 补注）** 这一节的三个数（1.2 GB/s 有效带宽、22 GB/s 的 LM head、
+> 8B prefill 11.3 vs 5.7 t/s）与 §2 出自**同一次测量**：2026-10-21、同一台
+> **被另一个租户占着 79–92% 设备**的机器（见 TODO-039）。根因分析本身仍然成立
+> （M 太小 ⇒ 填不满 SMs ⇒ 既算不出强度也吃不到带宽），但**那三个数要在今天的
+> 算子集（111 个 shader）上重测**才值得引用 —— 复测清单第 3 项。
+
 #### 为什么先不写「按模型大小决定是否上 GPU」的阈值
 
 本来想用上面的表定一个尺寸阈值，但数据不支持：**4B 以上生成只是持平，
@@ -1900,8 +2225,31 @@ dense 路径强。
   `GpuMatmulMode::Dot`（GEMV/split-K 路径）只对 F16/BF16 存在，
   Q4_K 只能走 `Prepared` -> `Q4_K_MATMUL`，没有 rows=1 专用 kernel。
   这和 `7750eeb` 里 LFM2.5 MoE 的结论是同一件事的两个入口。
+  **（2026-12-17 更正）**：后半句「没有 rows=1 专用 kernel」**已过期** —— `#184`/`#187`
+  之后单行的 Q4_K/Q5_K 走 `Q4_K_MATMUL_COOPERATIVE`/`Q5_K_MATMUL_COOPERATIVE`
+  （`src/vulkan/ops.rs` 的 Q4_K/Q5_K 单行分支：把块的归约拆到 8 个 lane，列宽 ≤ 4096）。
+  ⇒ Q4_K_M 那几行（0.11x / 0.19x）**要在今天的代码上重测**，不能直接引用。
 - **8B-Q8_0 的 GPU 运行峰值 RSS 约 18.7 GB**，超过 15 GiB 预算；
   一次性 CLI 同时持有 mmap 权重和显存副本是原因之一。
+
+#### 复测清单（2026-12-17 定；待独占的 aarch64 设备）
+
+前置：恢复那台**共享内存的 aarch64 NVIDIA GB10** 的访问 —— `192.168.0.143`(N150)
+主机密钥不认、`192.168.0.193`(微星) 不认本机 key；`radeon-cloud` 是 AMD W7900，
+不适用。**独占**是硬要求：这张表的历史数据就是被占设备测出来的。
+
+| # | 要量的 | 口径 | 判据 |
+|---|---|---|---|
+| 1 | Qwen3-0.6B / 4B / 8B 的 Q8_0（另加 Q4_K_M、BF16）设备 vs CPU 的**生成**与**端到端** ratio | 今天的 main；**默认 F32 KV**（§2 是 F16 口径 ⇒ 另跑 F16 KV 作对照）；8 与 16 线程；**ABBA 交错**；多次取**中位数** | 独占时 8B 上 GPU 仍输 ⇒ §2 的结论成立，改写成「共享内存 aarch64 的硬件属性」，并把 TODO-039 的 20 t/s 预测标为不成立；独占时 GPU 赢 ⇒ **§2 那张表作废**，结论改成「此前的差距是被占设备的伪影」 |
+| 2 | **设备占用** | 每次跑都采样 `nvidia-smi` 的利用率，占用率做成表格的一列而不是脚注 | 这正是 TODO-039 缺的那一列 |
+| 3 | §3 的根因（dense GEMM 在 M 小时被饿死、1.2 GB/s 有效带宽、CPU 更快一倍） | 今天的算子集（111 个 shader）重测 lm_head 与其余投影形状 | 根因变了就改写 §3 |
+| 4 | 端到端启动成本 | `RMI_SETUP_TRACE` 拆 pipeline JIT 与权重上传 | 算子 33 → 111 ⇒ JIT 只更贵 ⇒ e2e 只会更亏（这条目前是推论，要量） |
+
+口径提醒：这张表用**中位数**，不用最小值 —— 仓库里有前例（分组前 16 次里混进一个
+3998 ms 的离群值，最小值会把它翻过来）。另外 §2 那张表是 `--kv-cache f16` 下的，
+今天的默认 F32 KV 在 aarch64 上**末位与 CPU 不同**（score 归约档不同，
+`src/vulkan/ops.rs:5587` 的 `enable_f32_kv_cpu_reductions` 会打印那行说明）⇒
+复测时用**同权重、同格式**的两条路径比，不要把 F32 的设备结果和 F16 的历史数字混着比。
 
 ### TODO-034: Z-Image GPU 路径罕见地不可复现（同 seed 约 1/20 次输出不同）
 
@@ -2298,6 +2646,10 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 ### TODO-045: LFM3 的 GPU 路径只搬了 matmul；剩余算子占 CPU 时间 18%，集显上 Auto 比 CPU 慢 8.4–9.25×
 
+**状态**（2026-12-17 审阅更新）：**结论未变**（GPU 只搬投影、其余算子仍在 host、集显上
+Auto 是亏的），但**「下一步」清单要按今天的 shader 库存重排**（下面表里三行已过期），
+另外那条 18% 的拆分是**某一台机器的数字**、不是模型的性质。详见下文各处补注。
+
 **现状**：`src/models/lfm3/trunk/session.rs:102-127` 把每层的 `w_gate/w_up/w_down`、
 `wq/wk/wv/wo/attn_gate`（attention 层）或 `shortconv_in/shortconv_out`（shortconv 层）
 加上最后的 `model.output` 注册成 `LinearBinding`，这就是 GPU 上的全部负载。诊断行
@@ -2308,15 +2660,15 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 | 算子 | 次数 | 仓库里有没有现成 shader |
 | --- | --- | --- |
-| RMSNorm（attn/q/k/ffn/post_*/out_norm） | ~5/层 | ✅ `shaders/glsl/rms_norm.comp` |
+| RMSNorm（attn/q/k/ffn/post_*/out_norm） | ~5/层 | ✅ `shaders/glsl/rms_norm.comp`（另有 `rms_norm_exact.comp`、`rms_norm_compensated.comp`） |
 | q_norm+k_norm+RoPE（双 freq_base 1e6 / 1e4） | 1/层 | ✅ `shaders/glsl/qk_norm_rope.comp`（freq_base 走系数缓冲，`fill_rope_neox` 已有） |
 | SwiGLU（silu*up） | 1/层 | ✅ `shaders/glsl/silu_mul.comp` |
 | 残差加 | 2/层 | ✅ `shaders/glsl/add.comp` |
-| softmax | 1/层 | ✅ `shaders/glsl/softmax.comp` |
-| KV 写入 + F32/F16 转换 | 1/层 | ✅ `shaders/glsl/kv_write.comp` |
-| attention（full + **SWA**） | 1/层 | ⚠️ 有 `attention_online/scores/values`，但**整个 `shaders/glsl/` 里没有任何支持滑窗的 shader**；LFM3 有 5 个 SWA 层（layer 4/8/12/16/20） |
-| head gate（sigmoid） | 1/层 | ❌ **没有 sigmoid shader**；`silu_mul.comp` 有 `exp_mode` 字段可改 |
-| shortconv（`l_cache=7` + b/c 三路门控） | 1/层 | ❌ LFM3 特有结构；`qwen35_recurrent_conv.comp` 的布局不同 |
+| softmax | 1/层 | ✅ `shaders/glsl/softmax.comp`（另有 exact / f32 两档） |
+| KV 写入 + F32/F16 转换 | 1/层 | ✅ `shaders/glsl/kv_write.comp`（另有 `kv_write_f32.comp`） |
+| attention（full + **SWA**） | 1/层 | ⚠️ **仍然没有滑窗 shader**（2026-12-17 复核：`attention_online.comp` 里没有窗口参数，`src/vulkan/` 下也搜不到 `sliding_window`/`window_size`）；LFM3 有 5 个 SWA 层（layer 4/8/12/16/20）。设备侧倒是多了一批 attention 核（`attention_online_multi`、`gated_cached_attention`、`gated_short_attention`、`cached_attention`、`attention_scores_tiled`…），但**都不能吃 LFM3 的 SWA** |
+| head gate（sigmoid） | 1/层 | ⚠️ **2026-12-17 更正**：不再是「一个 sigmoid shader 都没有」—— 有了 `shaders/glsl/sigmoid_scale_add.comp`（`target += sigmoid(gate) * addition` 的**固定形状**）。head gate 只有 16 个标量 ⇒ 要么一个小 kernel，要么复用 `silu_mul.comp` 的 `exp_mode` 字段 |
+| shortconv（`l_cache=7` + b/c 三路门控） | 1/层 | ⚠️ **2026-12-17 更正**：仓库现在有 `qwen35_recurrent_conv.comp`、`conv1d_tiled.comp`、`pivo_conv1d.comp`、`nemotron_h_ssm_conv.comp` ⇒ 不是「只有 LFM3 特有结构」，而是**LFM3 这一种布局（7 tap + b/c 三路门控）还没有对应核** |
 
 **但"算子没上 GPU"不是主要矛盾。** LFM3 每 token 的投影工作量与本机实测：
 
@@ -2325,9 +2677,22 @@ Mage-Flow 缺的仍然是根因，不是证据。
 - 每 token 投影 **1.728 G MAC = 3.46 GFLOP**（含 lm_head 2048×128000）。
 - 本机 Q8_0 GEMM 实测 **80 GFLOPS**（`target/release-fast/micro-bench`，AVX2/FMA）→
   投影理论 **43.2 ms/token**。
+  **（2026-12-17 补注）** `micro-bench` 这个例子已经不在仓库里（`examples/` 现在是
+  `bench_kquant_dot.rs`、`bitlinear_bench.rs`、`dit_vk_bench.rs`、`pool_dispatch_bench.rs`、
+  `prefill_bench.rs`）⇒ **这 80 GFLOPS 现在复现不出来**，要引用就得重测（见上面的
+  18% 补注）。**
 - 实测 CPU 解码 **52.6 ms/token**（`--profile`：947.02 ms / 18 token）。
 
 → **投影占 CPU 解码约 82%，其余所有算子加起来约 18%。**
+
+> **（2026-12-17 补注）** 这 82/18 是**某一台机器的数字**，不是模型的性质：配置那几行
+> 是模型自己的（`src/models/lfm3/trunk/config.rs` 从 GGUF 元数据读：24 层 / d=2048 /
+> n_ff=7680 / vocab=128000 / 11 attention + 13 shortconv / 5 个 SWA），而 **80 GFLOPS 的
+> Q8_0 GEMM 与 52.6 ms/token 的 CPU 解码都是 Meteor Lake 集显那台机器上的数**
+> （2026-10-29/30 的记录，见 `tools/oracle/lfm3/README.md`）。
+> ⇒ 在更强的 CPU 上这个比例会往「其余算子」那边挪：投影是 compute-bound（跟着核心数与
+> SIMD 走），而 attention / shortconv / norm 是 memory-bound（跟着内存带宽走）⇒
+> **18% 是下界，不是上界**。引用这个数时要带机器。
 
 **影响**：
 
@@ -2343,20 +2708,48 @@ Mage-Flow 缺的仍然是根因，不是证据。
    而不是"这个后端在这个设备上不划算"。这与 TODO-038 的结论同源：自动分发应当
    **按实测选后端**（首 token 实测延迟对比 CPU 基线，落后就回退），而不是按模型
    大小或"用户要求了 GPU"。
+   **（2026-12-17 补注）** 要分清两件事：**已经有的**那行提示是
+   `policy.validate_text_arch("lfm3")`（`src/models/lfm3/trunk/session.rs:94`）打的
+   `compute requested=Vulkan backend=partial arch=lfm3 note=no complete device path …`
+   —— 它说的是「**部分算子在 CPU**」，**不是**「比 CPU 慢」；而且它**只在
+   `--compute vulkan` 下打印**（`validate_text_arch` 只在 Vulkan 档打印，
+   `src/compute/mod.rs:196`）⇒
+   **`--compute auto` 这一路一行提示都没有**。**还缺**的是「比 CPU 慢」那句。
+   而「按实测选后端」的机制今天只有
+   `ComputePolicy::one_shot_device_path_pays_off`（`src/compute/mod.rs:152`），
+   它目前只把 `cohere_asr_v2` 排除掉 ⇒ **LFM3 这种「设备类别不划算」的情况还没进
+   那个机制**，而它要判的是**设备类别**（集显 vs 独显），不是模型 ⇒ 落点应当是
+   「按设备能力/类别判」，不是再往 arch 白名单里加一条。
 
 **下一步（建议顺序，仅当有独显可测时）**：
 
 1. **滑窗 attention** —— 给 `attention_online.comp` 加 window 参数。影响 5/11 个
    attention 层，且 SWA 层是最吃 attention 的；这是唯一一处"必须新写"的 attention 逻辑。
+   **（2026-12-17 复核：这条仍然成立 —— `attention_online.comp` 至今没有窗口参数，
+   `src/vulkan/` 下也搜不到 `sliding_window`/`window_size`。但落点可以重新选：设备侧
+   已经有 `attention_online_multi.comp`、`cached_attention.comp` 等新核，窗口参数加在
+   哪个核上取决于 LFM3 要不要跟别的模型共用 attention 路径。）**
 2. **q/k norm + RoPE 合并** —— `qk_norm_rope.comp` 现成，push constant 已有
    `q_heads/k_heads/head_dim/norm_flags/eps`，只需喂两组 freq_base 的系数缓冲
    （`fill_rope_coefficients` / `fill_rope_neox` 已在 `src/vulkan/ops.rs`）。
 3. **RMSNorm 融合进投影后处理** —— 照抄 `silu_mul.comp` 的 `exp_mode` 模式。
 4. **head gate 的 sigmoid** —— 每层只有 16 个标量，最便宜，放哪儿都行。
+   **（2026-12-17 复核：`sigmoid_scale_add.comp` 的形状是
+   `target += sigmoid(gate) * addition`，而 head gate 是 `x *= sigmoid(gate)` ⇒
+   形状不同，仍要一个小 kernel；好消息是 sigmoid 的表达式与主机侧已经一致。）**
 5. **shortconv** —— 13 层 × 6144 × 7 tap，FLOPs 最小但结构最 bespoke，最后做。
+   **（2026-12-17 复核：仓库已有 `qwen35_recurrent_conv.comp`、`conv1d_tiled.comp`、
+   `pivo_conv1d.comp` 三个近邻可参照 ⇒ 这条不再是「没有先例」，而是「LFM3 的
+   7 tap + b/c 三路门控要落成哪一种核」。）**
 
-**尚未验证**：以上任何一项都没有实机数据；本机只有集显，而集显上 GPU 路径本就不该
-作为加速路径。需要一台有独立显存的机器重测，否则做了也证明不了收益。
+**尚未验证**：以上任何一项都没有实机数据；集显上 GPU 路径本就不该作为加速路径。
+**（2026-12-17 复核）** 「需要一台有独立显存的机器」这个前置**今天满足了**（本机是
+RTX 3060 Ti 独显）；**现在卡在权重上** —— 本地没有 LFM3 的 GGUF，oracle 用的是官方
+`LiquidAI/LFM3-1.7B-GGUF`（2026-10-29 下载校验，见 `tools/oracle/lfm3/README.md`）。
+⇒ 拿到权重后，**复测口径沿用 oracle 那套**（32 步 greedy 与 216 token prompt + 8 步
+decode 两种输入，CPU / Auto / 严格 Vulkan 三路，输出逐字节对比），在**独显**上补一组
+与 §「同一台机器上的 Auto/Vulkan 投影路径」同格式的表 —— 集显那组 8.4×/9.25× 留在原地，
+**两组都要带设备类别**。
 
 **关联**：[TODO-038](#todo-038-cpugpu-自动分发应该按实测选后端而不是按模型大小)、
 `docs/develop/SUPPORTED_MODELS.md` 的 LFM3 行（状态 `Verified`（CPU/Q8_0 运行）；
@@ -2365,20 +2758,41 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 ---
 
-### TODO-049: `GpuLinear` 的 runtime 缓存按**权重指针**分桶，多权重模型按权重数付管线创建费
+### TODO-049: `GpuLinear` 的 runtime 缓存按**权重指针**分桶（机制仍在；213ms/次 是那台统一内存主机特有的）
 
-> **2026-11-06 补充（EmbeddingGemma-2）**：同一根因在 EG2 上更明显。EG2 的文本塔
-> 有 24 层 × 约 6 个权重 = 约 145 个投影，每个都重建一次 `BatchedLinearRuntime`，
-> 于是**文本塔上设备一律是亏的**：媒体路径（260 token）慢约 0.7 s（6.97 s vs
-> 6.26 s），短提示（7 token）慢得多（0.49 s vs 0.08 s）—— 固定开销摊不开。
-> EG2 的自动策略因此把文本塔与音频塔的投影都留在主机 ✓
-> （`src/models/embeddinggemma2/text.rs` ✓、`audio.rs` ✓），只让视觉塔上设备 ✓
-> （它的投影与注意力都是净赚 ✓）。修好这个 TODO（runtime 按形状共享 ✓）后，
-> 文本塔与音频塔就能一起上设备 ✓。
+**状态**（2026-12-18 审阅更新）：**根因未变，但成本归因与影响面都要重写**。
+缓存键今天仍是权重指针（`src/ops/kernel/vulkan.rs:153`），机制照旧；
+但条目里「每次都要建管线」这句**是错的** —— 算子管线是**每设备编译一次**的，
+2026-10-27（#182）就改成共享了，比 213ms 的测量日（2026-11-05）早 9 天 ⇒ **那 213ms 里没有管线编译**。
+把成本拆开重测后（RTX 3060 Ti，x86_64）：同样形状的 runtime **~0.27ms/次**，
+131 个权重合计 **~35ms**，与 GB10 上的 27.9s 差 **~800×**。
+⇒ 「ZDT 视觉塔上设备只快 25%」与「修好后 27.6s → ~2s」两个数**只在 GB10 那台上成立**；
+在有独显的机器上 runtime 创建根本不是瓶颈。条目降级为**共享层优化**，
+不再是 ZDT 的阻塞项。
+
+> **2026-12-08 起，PR #342（`codex/todo-049-062`，**未合**）已经在做待办 1**，而且
+> **它的实测独立地证伪了这条旧的归因**：它把 131 次 runtime 创建压成个位数，那台
+> 统一内存主机上的时间**一点没变**（稳态 25.43 s → 25.44 s）⇒
+> 「213ms × 131 = 27.9s」**连在测出它的那台机器上都不成立**。它带来的收益是**显存**
+> （131 个 ~21 MB 的 per-weight arena 塌成几个共享的，省 **2.14 GB**），不是时间。
+> 真正的开销在别处：**它的 trace 显示 GPU 只执行了 0.70 s**（229 次提交，fence 合计
+> 701 ms = 2.7%），**其余 97% 在 host 侧** —— 每次投影 1.21 GB 激活暂存 + 1.55 GB 结果读回；
+> 根源是**塔被劈成两半**（线性投影在设备上，注意力/归一化/softmax 仍在 CPU）
+> ⇒ 下一步的杠杆是**别把塔劈开**，不是少建 runtime。
+
+> **2026-11-06 补充（EmbeddingGemma-2）已过期**：那条补充说「EG2 的自动策略把文本塔与
+> 音频塔的投影都留在主机 ✓」「修好这个 TODO（runtime 按形状共享 ✓）后，文本塔与音频塔
+> 就能一起上设备 ✓」—— **#409（2026-12-16）已经把它们放上设备了，而且没有等这个 TODO**：
+> 去掉的是**策略门**（`ComputePolicy::legacy() == Vulkan`），改由形状决定
+> （`src/compute/mod.rs:188-194` 的 `shape_pays_for_dispatch`：`--compute vulkan` 全要，
+> `--compute auto` 过 16K 阈值）。投影数也从补充里的 145 变成 #409 记的 **218**。
+> 剩下的真问题变成：在**真 GPU 主机**上文本塔/音频塔上设备是赚是亏（TODO-107 第一项）——
+> #409 手上那台只有 iGPU，「设备比 CPU 慢」是那台机器的性质，不能外推。
+> 而按今天的数：这 218 个投影在独显上约 5ms，在统一内存主机上则可能是几百 ms ⇒ 需要实测。
 
 
 **现象**：ZDTaichu5.0 的视觉塔上设备后，投影只快 25%（CPU 36.93s → 设备 27.62s）。
-一开始以为是激活往返，逐项量下来不是：
+一开始以为是激活往返，逐项量下来不是（**这张表全是 2026-11-05 在 GB10 上测的**）：
 
 | 项 | 实测 | 占比 |
 | --- | --- | --- |
@@ -2387,43 +2801,113 @@ Mage-Flow 缺的仍然是根因，不是证据。
 | host↔device 传输 | 写 1.21GB + 读 1.55GB ≈ 30ms | 0.1% |
 | 权重上传 | 1.64GB ≈ 1.3ms | ~0% |
 
-`BatchedLinearRuntime::new` → `Qwen3Ops::new_with_size` 每次都要建管线/描述符，
+`BatchedLinearRuntime::new` → `Qwen3Ops::new_with_size` 每次都要建一个 **arena + 描述符池**，
 **实测 213ms/次**（`BatchedLinearRuntime::new(ctx, 1034, 1280, 3840, 2)` 连建 10 次 = 2.13s）。
+**不是管线** —— 见下面的「成本归因」。
+
+#### 成本归因（2026-12-18 重查）
+
+`new_with_arena`（`src/vulkan/ops.rs:5439`）每个 runtime 做三件事：
+
+1. `context.operator_pipelines()` —— **每设备一次**的管线集（`src/vulkan.rs:1617`）。
+   注释写着「The operator pipelines belong to the device ... Sharing them removes the
+   per-arena cost of compiling every shader again, which the denoiser paid for each of its
+   hundred odd projections per step」。这个共享 2026-10-27（#182）就有了 ⇒
+   **测量日已经在共享之后**，213ms 里不含管线编译。
+2. `allocate_operator_arena(size)` —— 主机可见映射 + **整块 arena 零填充**
+   （`std::ptr::write_bytes(host.mapped, 0, size)`，`src/vulkan.rs:2007`）。
+   这是**唯一与大小成正比**的一次性成本（ZDT 形状 = 22.8 MB）。
+3. 描述符池 + arena 绑定（`create_descriptor_pool` + `allocate_bindings`）。
+
+**RTX 3060 Ti（x86_64，2026-12-18 实测；探针见 `src/vulkan/ops.rs` 的
+`batched_linear_runtime_creation_cost`）**：
+
+| 项 | 独显（本机） | GB10（条目原值） |
+| --- | --- | --- |
+| 每设备一次：112 个算子着色器的管线编译 | **19–28 ms** | 未测 |
+| 每个 runtime（1034×1280→3840，arena 22.8 MB） | **0.23–0.32 ms**（中位 ~0.27） | **213 ms** |
+| └ arena 映射 + 零填充 | ≈0.28 ms | 未拆 |
+| └ 只映射（不零填充） | ≈0.17 ms | 未拆 |
+| 131 个权重合计 | **≈35 ms** | 27.9 s |
+
+⇒ 差 **~800×**。GB10 是**统一内存**主机：主机可见的那块 arena 落在设备内存里，
+首次触碰每一页都要更新 GPU 页表（22.8 MB = 5.6k 页，~35 µs/页 ≈ 195 ms，量级对得上）；
+另一个候选是驱动的分配本身慢 —— 探针的「只映射」那一栏正好能分开这两者。
+**不是被占用**：那个租户在 2026-11-04 就退出了（见 TODO-051 的 CUDA 对照记录），
+ZDT 是 11-05 测的 ⇒ 设备当时应该是空的（这一条是推断，条目没留下占用采样）。
 
 **根因**：`src/ops/kernel/vulkan.rs` 的 `GpuLinear` 持有
 `state: Mutex<Option<LinearState>>`，而 `LinearState.weight` 是**权重指针**：
 
 ```rust
+let key = (weight.as_ptr() as usize, weight.len());
+...
 if state.as_ref().is_none_or(|cached| {
-    cached.weight != key || cached.spec != spec || cached.shape != shape
+    cached.weight != key
+        || cached.spec != spec
+        || cached.shape.0 < tile_rows
+        || cached.shape.1 != n_in
+        || cached.shape.2 != n_out
 })
 ```
 
-每个 `Weight` 的 `VulkanKernel` 各有一个 `GpuLinear` → 每个权重一份缓存 → 第一次用这个
-权重就重建一次管线。视觉塔 131 个权重**每个只用一次** → 131 次全价创建。
-而塔的权重只有约 6 种形状（每层 4 种 × 32 + head 2 种）→ 同一形状被重复建了几十次。
+（2026-11-06 那份写的是 `cached.shape != shape`；今天 `shape.0` 放宽成 `< tile_rows`
+—— 行数变大时不再重建。）
+
+每个 `Weight` 的 `VulkanKernel` 各有一个 `GpuLinear`（`src/ops/kernel/vulkan.rs:1892-1907`）
+→ 每个权重一份缓存 → 第一次用这个权重就建一次 runtime。视觉塔 131 个权重**每个只用一次**
+→ 131 次创建。而塔的权重只有约 6 种形状（每层 4 种 × 32 + head 2 种）→ 同一形状被重复建了几十次。
 
 **影响面**：任何**权重多、每个权重用得少**的模型都中招（视觉塔、DiT、多投影塔）。
 权重少但复用多的模型（LLM 的每层权重被很多 token 复用）看不出来，因为第一次创建后
-命中缓存了。
+命中缓存了。**但代价多大取决于主机**：独显上 131 个权重 ≈ 35ms（无所谓），
+统一内存主机上 ≈ 28s（致命）—— 这就是为什么这条不能按「到处都慢」来排优先级。
 
-**待办**：
+**待办**（按 2026-12-18 的重查修订）：
 
 1. 把 runtime 缓存的键从权重指针改成 `(format, n_in, n_out, tile_rows)`，进程级共享
-   （管线与权重无关，权重是 dispatch 时绑定的 buffer）。预计 ZDT 视觉投影
-   27.6s → **~2s**，创建次数 131 → 个位数。
+   —— **前提要改**：与权重无关的是**管线**，不是 runtime。runtime 自己持有权重设备 buffer
+   与其描述符绑定（`weights: HashMap<WeightCacheKey, (GpuBuffer, OperatorBindings)>`，
+   `src/vulkan/ops.rs:2436`），而 `GpuLinear` 用的 `BatchedLinearRuntime::new(..., 2)`
+   给出 `weight_capacity = descriptor_capacity - 1 = 1` ⇒ **一个 runtime 只装得下一个权重**。
+   按形状共享 runtime 必须同时放大描述符池，否则第二个权重就
+   `batched linear descriptor capacity exhausted`。**收益按 PR #342 的实测重写**：
+   把 131 次创建压成个位数后，那台统一内存主机上的时间**没变**（25.43 → 25.44 s）
+   ⇒ 这条待办的收益在那台机器上是**显存**（省 2.14 GB）而不是时间；在独显上则是
+   ~35ms → <1ms（本就不值钱）。⇒ **这条待办已被 PR #342 覆盖**，别再做一遍。
 2. 缓存要挂在比 `GpuLinear` 更外层的地方（`GpuLinear` 是 per-weight 的），且要考虑
-   `descriptor_capacity` / `output_slots` 也进键。
-3. 改完要复核：共享 runtime 的并发安全性（多个 `Weight` 同时用同一 runtime）、显存
-   里权重 buffer 的生命周期、以及现有 GPU 路径的数值不变。
-4. 之后再看 fence 批处理（229 次 × 2.5ms = 0.57s）：`BatchedLinearRuntime::with_output_slots`
-   + `run_group_gpu` 已支持把一层的多个 matmul 记进同一个 command buffer。
+   `descriptor_capacity` / `output_slots` 也进键。**更省的做法是只共享 arena**：
+   arena 是纯 scratch（输入/q8/scales/sums/输出），按尺寸共享一块就能砍掉那笔与大小
+   成正比的零填充，同时保留 per-weight 的权重 buffer 与描述符绑定，也就绕开了第 1 条的
+   描述符容量问题。代价：两个权重不能同时用同一块 arena（现在 per-weight 独占反而安全），
+   共享时要加锁或按调用序列行。
+3. 改完要复核：共享 runtime/arena 的并发安全性（多个 `Weight` 同时用同一 runtime）、
+   显存里权重 buffer 的生命周期、以及现有 GPU 路径的数值不变。
+   **与 TODO-051（Mellum）的方向不同，别互相顶替**：TODO-051 要的是 runtime **跨形状存活**
+   ——prefill 的多行与 decode 的单行形状不同，形状一变就重建 runtime，权重跟着重传
+   （2 token 时 1047 次上传 / 2.92 GB）。而**按形状共享 runtime 解决不了它**：形状变了
+   就是另一个键、另一个 runtime、还是一次重传。真要解决，得让**权重的 device buffer
+   归权重自己所有**、而不是随 runtime 生死。这与本条的第 1/2 条是两件事，可以一起做。
+4. 之后再看 fence 批处理（229 次 × 2.5ms = 0.57s，**GB10 的数**）：
+   `BatchedLinearRuntime::with_output_slots`（`src/vulkan/ops.rs:2528`）+
+   **`matmul_rows_group`**（`src/vulkan/ops.rs:2801`）已支持把多个 matmul 记进同一个
+   command buffer —— 条目里写的 `run_group_gpu` **仓库里没有这个名字**；
+   现有调用方是 `src/compute/linear.rs:599` 与 `src/models/yue2/ar.rs:3238`。
 
 **不做**：激活常驻。当前传输只有 ~30ms，**不是瓶颈**；等 1、4 做完再谈。
 
+#### 复测清单（2026-12-18 定；待那台 aarch64 统一内存主机）
+
+| # | 做什么 | 判据 |
+| --- | --- | --- |
+| 1 | 在那台机器上跑探针：`cargo test --profile release-fast --features vulkan --lib batched_linear_runtime_creation_cost -- --ignored --nocapture`，拿三个数：每设备一次的管线编译、每 runtime、arena 映射+零填充 vs 只映射 | 「只映射」就吃掉 ~200ms ⇒ 是驱动的分配慢，共享 arena 没用，得另想；「零填充」吃掉 ⇒ 是统一内存的首次触碰缺页，共享 arena（或免零填充）可解 |
+| 2 | 同机重跑 ZDT 视觉塔（131 权重）的设备路径总时间，并记 `nvidia-smi` 占用 | runtime 创建占比 < 5% ⇒ 这条在真 GPU 上不再是瓶颈，条目按「共享层优化」归档；仍占 ~100% ⇒ 保留原结论，但要写清它是这台主机的属性。**注意**：PR #342 在这台机器上的 trace 已经给出答案 —— 创建占比 **≈ 0**（压成个位数后时间不变），真正的开销是 host 侧激活暂存与结果读回（占 97%） |
+| 3 | 同条件下量 EG2 文本塔 218 个投影的设备 vs CPU | 设备更快 ⇒ 文本塔留在设备（今天已经在了）；更慢 ⇒ 要等第 1 条修好才能留 |
+
 **关联**：`src/ops/kernel/vulkan.rs`（`GpuLinear::state` / `LinearState`）、
-`src/vulkan/ops.rs`（`BatchedLinearRuntime::new` → `Qwen3Ops::new_with_size`）、
-`tools/oracle/zdt/README.md` 的 device path 一节。
+`src/vulkan/ops.rs`（`BatchedLinearRuntime::new` → `Qwen3Ops::new_with_size`，
+以及 `operator_pipelines` 的每设备缓存）、`tools/oracle/zdt/README.md` 的 device path 一节。
+交叉引用：同文件的 ZDT 那条 checklist 与 TODO-051（Mellum）都写着同一机制。
 
 ---
 
@@ -2833,7 +3317,7 @@ gate、再 SwiGLU、再全部 down），专家的折叠顺序与五个 trace che
 16 线程 **12 µs**。所以这条改动的收益是**分档**的：本机 8 线程约 **0.8%**、
 本机 16 线程约 **18%**。**aarch64 那一档已复测，见下一节。**
 
-#### 2026-12-14 aarch64 复测（共享内存的 aarch64 NVIDIA GB10 那台，TODO-038/039 记的那台机器；驱动 580.173.02）
+#### 2026-12-14 aarch64 复测（共享内存的 aarch64 Nvidia 机器那台，TODO-038/039 记的那台机器；驱动 580.173.02）
 
 复测清单的三项都做了。**结论与记录里的预期不同：aarch64 的 dispatch 代价不是 26 µs，
 是 0.82 µs —— 差 32 倍。于是 1.66× 的预期变成 1.04×。**
@@ -2966,114 +3450,6 @@ ReLU、oracle 对拍全 52 层 × 6 步逐位一致、CLI / HTTP / JEV 入口、
 设备 session 建不起来（`auto` 回退 CPU，`--compute vulkan` 严格报错），给它们做
 「设备 vs CPU」评估没有意义。
 
-### TODO-054: Dory 的默认提示在 CLI / HTTP / 模型自带模板之间三分；JEV 的「backend=partial」提示对 Dory 是假的
-
-两条都是**文档/提示与实测不符**，实现在数值上没错。
-（原标题里的「pixtral 缺强制 BOS」已改为 **F2 强制 BOS 的优先级写反**，
-且那条已修；见下面的 F2。）
-
-#### F1：CLI 与 HTTP 给 Dory 的默认提示不一致，三条路径三个形态
-
-`src/models/dory/forward.rs:773` 走 `prompt::legacy::format_chat("dory", …)`，
-`src/app/server/api/tools.rs:554` 走 `prompt::build_qwen_chat_prompt(…)`，
-两者都把 `dory` 映射到 `ChatTemplate::ChatML`，但渲染结果不同。
-用仓库自己的 tokenizer 把 token id 打出来（`What color is the sky?`）：
-
-| 路径 | 结尾形态 | token 数 |
-|---|---|---|
-| CLI 内置 | `<\|im_start\|>user\n{q}<\|im_end\|>\n<\|im_start\|>assistant\n` | **15** |
-| HTTP 内置 | 同上，再补 `<think>\n</think>\n` | **19** |
-| 模型自带模板（thinking=false） | 多一个空 system 轮，结尾 `<think></think>` | 22 |
-| 模型自带模板（thinking=true） | 同上，结尾 `<think>\n` | 22 |
-
-- CLI 一个 think 标记都没有（模型直接开答）；
-- HTTP 补一个**空** think 块（`append_qwen_assistant_prefix(…, enable_thinking=false)`）；
-- 模型自带模板多一个**空 system 轮**（`{%- set system_message = "" %}` 让
-  `{%- if system_message is defined %}` 成立）并且 think 块**开着**。
-
-贪心解码下三条路径给出不同文本（CLI `The sky appears blue during the day due to
-Rayleigh scattering` / HTTP `The sky is most commonly perceived as blue during the
-day because the Earth's atmosphere scatteres sunlight (`）。
-
-`tests/cli_http_agreement.rs` 只覆盖 llama / qwen3 / qwen35，**没有 dory**，
-所以这条分叉落在覆盖矩阵的盲区里。
-
-修法：让 dory 的两条入口都走模型自带模板，并把 dory 加进
-`tests/cli_http_agreement.rs` 锁住两条入口逐 token 一致。
-
-#### F2：强制 BOS 的**优先级**与 llama.cpp 相反 ✅ 已修
-
-> **更正（2026-11-05，做 30B 适配时重新核对）**：本条原先写「pixtral 的强制 BOS
-> 没有实现 → Dory 的提示少了 `<s>`」，**结论是错的**。Dory 的 GGUF 明写
-> `add_bos_token = false`，参考实现因此**不加** BOS，仓库也没加 —— 两边一致。
-> 真正错的是**优先级**。
-
-`src/core/tokenizer/mod.rs` 的注释写着 llama.cpp 对 llama3 预分词家族
-（含 **pixtral**）强制 `add_bos = true`，但实现里 `force_add_bos = true` **只给了
-falcon-h1**，而且取值写成 `bool_meta(add_bos_token)? || forced_add_bos` ——
-**强制值赢过 GGUF**。
-
-llama.cpp 的真实语义（上游 master 与 NVIDIA 的 Dory fork `98a74c97`
-**完全一致**，`src/llama-vocab.cpp`）是两步：
-
-1. pre 分词器分支给**默认值**（pixtral / tekken → `add_bos = true`）；
-2. GGUF 的 key **覆盖**默认值，连 `false` 都赢：
-   ```c
-   bool temp = true;
-   if (ml.get_key(LLM_KV_TOKENIZER_ADD_BOS, temp, false)) { add_bos = temp; }
-   ```
-
-所以应该是「**key 存在则用 key，key 缺失则用 pre 默认值**」。
-
-| GGUF | `pre` | `add_bos_token` | llama.cpp | 修正前仓库 |
-|---|---|---|---|---|
-| Dory 1.0 4B | `pixtral` | 有，`false` | `false` | `false` ✅ |
-| Nemotron-3-Nano 30B | `pixtral` | **无** | `true` | `false` ❌ |
-| Nemotron-3-Nano 4B | — | `true` | `true` | `true` ✅ |
-
-**缺 BOS 的是 key 缺失的情况**，30B 正是这一类。顺带修正前对 **falcon-h1**
-也是错的（仓库无条件强制 BOS，参考实现里 GGUF 的 `false` 会盖掉它）。
-
-修法（已实施）：`add_bos` 改成「key 存在则用 key，否则用 `forced_add_bos`」；
-`forced_add_bos` 补齐 llama.cpp 的表（本仓库支持的 pre 里是 `llama-bpe` /
-`pixtral` / `tekken` / `lfm2` / `falcon-h1`；`exaone` / `exaone4` /
-`exaone-moe` **不在**表里）。回归测试 `core::tokenizer::tests` 三条：
-`pixtral_defaults_to_adding_bos` / `gguf_add_bos_token_overrides_the_pretokenizer_default` /
-`gguf_add_bos_token_true_adds_bos_without_a_default`。
-
-Dory 的 oracle 对拍是**喂 token id** 的，验的是前向不是提示构造，所以这条一直
-没被抓到；30B 这边同样的道理，提示构造要单独对 token id。
-
-#### F3：`--compute vulkan --jev` 对 Dory 打出的「没有完整设备路径」提示是错的
-
-`src/app/cli/types.rs:240` 的 `vulkan_partial_mode()` 只看**模式**不看 **arch**，
-而 `ComputePolicy::has_complete_device_path()` 里 `dory` 是在列的。实测 Dory 的 JEV
-前向**整条在设备上**：
-
-| 路径 | prefill | 概率 |
-|---|---|---|
-| Vulkan（aarch64） | 5886 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-| CPU | 24646 ms | A 0.9309 / B 0.0166 / C 0.0505 |
-
-4.2× 的差距 + 完全一致的概率说明整条前向走了设备。服务端
-`src/app/server/mod.rs:1911` 打的是同一句，而且注释描述的是 qwen3 那种部分 offload
-的模型（「the projections move to the device, the rest stays on the host」），
-对 Dory 也不成立。
-
-修法：打印前先问 `has_complete_device_path(arch)`。
-
-**2026-12-09 清理**：核对了三条子项的状态，**F1 与 F3 都还没做**（F2 已修）——
-- **F1 仍未做**：`src/models/dory/forward.rs:773` 仍走
-  `crate::prompt::legacy::format_chat("dory", …)`，服务端仍走
-  `prompt::build_qwen_chat_prompt(…)`；`tests/cli_http_agreement.rs` 里**没有 dory**
-  （`grep dory` 无命中）⇒ 三条路径三个形态那条分叉仍在盲区里。
-- **F3 仍未做**：`src/app/cli/types.rs:297` 的 `vulkan_partial_mode()` 仍然**只看模式
-  不看 arch**（`self.jev => Some("jev")`），arch 直到 `report_*_device_path` 那一层
-  才被用上；服务端 `src/app/server/mod.rs:2587` 打的是同一句 `backend=partial
-  mode=jev`，注释描述的也是 qwen3 那种部分 offload 的模型。
-⇒ 本条**保持开放**，标题里的两条都还没落地。
----
-
 ### TODO-055: Occamy-1.0 的 logits 包络不跨主机（step 6 越界），且 CPU 与设备的 greedy 不同
 
 **现象一：包络越界。** `tools/oracle/pr169` 的 Occamy 默认路径界限是 relative L2 ≤ 0.1，
@@ -3097,8 +3473,10 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 **待办**：
 
-1. Occamy 的逐步界限改成**两台主机都如实记录**的形式（像 Intern-Decision 那条：把
-   界限放宽到能容纳两台主机的实测值，并保留逐 step 数值），不要让界限只对一台主机成立。
+1. Occamy 的逐步界限改成**两台主机都如实记录**的形式（做法见
+   `docs/develop/COMPLETED_NOTES.md` §2.9 与
+   `tools/oracle/intern_decision/verification.json`：把界限放宽到能容纳所有跑它的
+   主机的实测值，并把逐 step 数值如实记下来），不要让界限只对一台主机成立。
 2. 现象二要么定位到具体算子（MoE 路由在设备上的专家选择、还是 Q8_0 量化路径），
    要么把 TODO-043 里那句「逐位一致」限定清楚（哪份权重、哪个 host、哪个 arch）。
    设备侧 MoE 路由目前没有逐层专家 id 的对拍手段 —— `src/models/qwen35/trunk/moe.rs`
@@ -3150,41 +3528,207 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ---
 
-### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）没有设备路径
+### TODO-058: qwen35 的 CLIP 视觉塔（mmproj）已接线，剩铺开与逐模型 oracle
 
-**现状**：文本塔在设备上，视觉塔不在。
+**现状**（2026-12-21 更新：设备路径**已接线**、默认关，见下）：文本塔在设备上，视觉塔的
+**投影与注意力也有了设备路径**。
 
 - 文本塔（`qwen35moe` / Occamy-1.0）：**完整在设备上** —— trace 显示
   `scope=resident_hybrid_decoder backend=Vulkan`（prefill rows=19、decode rows=1），
   733 个权重张量一次性上传 36.35 GB，之后每 token 41 次 submission；但比 CPU 慢 4 倍
   （3.8 vs 15.2 t/s）→ 见 TODO-055。
-- 视觉塔（mmproj）：**不上设备** —— `src/models/qwen35/vision/mod.rs` 的
-  `matmul_weight_batch` 直接调 `weight.kernel.forward_batched(...)`，而
-  `VulkanKernel::forward_batched` 只是转发给内部的 **CPU** kernel。视觉编码两个后端
-  耗时完全一样（CPU 0.539 s vs Vulkan 0.540 s），CLI 因此如实报
-  `backend=partial mode=mmproj`。
+- 视觉塔（mmproj）：**已有设备路径，默认关** —— 两个开关：
+  `RMI_VISION_DEVICE_ATTENTION=1`（注意力）与 `RMI_VISION_DEVICE_MATMUL=1`（投影）。
+  核显上注意力**持平**、投影**慢 25-38%**（两者一起慢约 20%）；**独显上翻转**（塔级
+  整塔 6.1×、端到端 vision 阶段 3.02×：81.2 s → 26.9 s）。漂移在仓库口径内（塔级相对
+  L2：F16 塔 7.3e-3、BF16 塔 1.7e-3；行为门限 top-1 相同）⇒ 测量与逐段归因见下面
+  「第 1 步 / 之二 / 之三」与 `COMPLETED_NOTES.md` §4.54-§4.56。
 - ZDTaichu5.0 的 RADIO 塔**已经**接上设备（`src/models/zdt/vision/mod.rs:115` 先试
   `weight.try_vulkan_rows(...)`）→ 同一仓库里两种做法并存。
 
 **影响面**：qwen35 的 CLIP 塔是多模型共用的底座（Qwen3.5-0.8B/2B、Qwen3.8-27B、
 OvisOCR3、Sage-A1.5、Holo4-27B、LensVLM-9B、Occamy-1.0、Intern-Decision-0.8B、
 PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12 个），
-改它会改掉所有这些模型的图像输出 → **先测量再决定，不要顺手改**。
+改它会改掉所有这些模型的图像输出 ⇒ **默认关**：测量已经做完（第 1 步 / 之二 / 之三），
+剩下的活是**逐模型跑各自的 oracle**，逐个模型验过再开。
 
-**F16 是第二道闸**：文本路径明确把 F16 权重排除在设备之外（`gpu_compatible`：
-"Vulkan has no matching F16 activation/reduction contract"），而 mmproj 正是 F16 →
-要先量出 F16 的设备/CPU 数值差（Occamy 的 oracle 显示同权重 F32 激活 vs F16 激活
-的投影差 0.0268）。
+---
 
-**待办**：
+#### 第 1 步（已完成，2026-12-19）：F16 的设备/CPU 差已量出
 
-1. 先测量：给塔加 `try_vulkan_rows` 分支（不动默认路径），用现成的 llama.cpp dump
-   量 F16 的差并定界。
-2. 差在界内 → 再谈铺开到各模型（每个模型跑各自的 oracle）；不可接受 → 写下
-   "F16 的 CLIP 塔留在 CPU"并关掉本条。
-3. 顺带评估收益上限：塔的 attention/softmax/norm 仍在 CPU，只搬 matmul 未必有墙钟收益。
+**做法**（默认路径不动）：`src/models/qwen35/vision/mod.rs` 的
+`matmul_weight_batch_pooled` 加了一个**默认关闭**的分支
+（`RMI_VISION_DEVICE_MATMUL=1` 打开）：F16 权重走
+`weight.try_vulkan_rows(...)`，即 ZDT 塔那条路。设备的 F16 kernel（`f16_matmul` /
+`f16_matmul_tiled`）**在寄存器里把激活舍入到 F16**，与 CPU 的批量路径
+（`forward_batched` 每个 token 舍入一次再跑 F16×F16 点积）**同一契约** ⇒ 两侧的激活
+相同，只可能是归约顺序不同。
 
-**关联**：`src/models/qwen35/vision/mod.rs`、`src/models/zdt/vision/mod.rs`、
+**机器**：Intel Core Ultra 5 125H 核显（ANV），Qwen3.5-0.8B + `mmproj-F16`
+（12 层、768 维、F16 ViT 权重、768×768 ⇒ 2304 patch），`tests` 里的
+`qwen35_vision_device_f16_difference`（逐层 trace）与
+`qwen35_vision_device_embeddings_keep_the_text_tower_answer`（行为门限）。
+
+| 量 | 值 | 说明 |
+| --- | --- | --- |
+| **逐投影的差**（第 0 层的 `query`） | **3.39e-7** 相对 L2 | ≈1-2 ULP of F32；**纯归约顺序差** |
+| 轮转后的 query | 3.41e-7 | mRoPE 是 CPU 上的逐元素算子，两侧相同 |
+| 逐层输出 `layer_out[0…11]` | 4.70e-5 → 2.50e-4 → 4.17e-4 → 5.11e-4 → 6.33e-4 → 1.20e-3 → … → **3.07e-3** | 单调放大 |
+| **塔的最终投影** | **8.77e-3** 相对 L2（scaled max 5.57e-2） | 逐位相同的元素 6/589824 |
+| **文本塔的 logits** | **5.81e-2** 相对 L2 | 文本塔自己又放大 6.6 倍 |
+| **行为门限** | **top-1 相同**（都是 token 357） | margin 1.64 → 0.97，**不是翻转边缘** |
+| 速度（本机核显） | CPU 9.9-11.2 s vs 设备 15.0-16.1 s | **设备慢 ~45%** |
+| 设备侧开销 | 111 submissions、51 次权重上传、195 MB、峰值 1.1 GB | 塔有 51 个 F16 权重 |
+
+#### 第 1 步之二（已完成）：注意力也上设备
+
+**做法**：`src/models/qwen35/vision/mod.rs` 的 `forward_vit_layer` 在注意力那一段加了
+第二个**默认关闭**的分支（`RMI_VISION_DEVICE_ATTENTION=1`）：把 q/k/v 从 ViT 的
+`[head, token, dim]` 重排成设备的 `[token, head, dim]`，交给共享的 `AttentionRuntime`
+（`causal=false`），再排回去。这座塔没有 `clip.vision.n_wa_pattern` ⇒ **全局双向注意力**
+⇒ 共享 runtime 能直接表达（qwen3-vl 的塔已有同一套实现）。
+**窗口层留在 CPU**：`n_wa_pattern == 8` 的塔有窗口注意力，共享 runtime 只有 causal 开关，
+表达不了 mask ⇒ 那类塔（Qwen2.5-VL 系的 CLIP）自动留在 CPU。
+
+**同一台机器、同一 fixture 的三种配置**（每种 2-3 次，取范围）：
+
+| 配置 | 设备上的部分 | CPU 塔 | 设备塔 | 塔输出相对 L2 | 文本 logits 相对 L2 | 行为门限 | 设备侧 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `matmul` | 4 个 F16 投影 | 10.2-11.1 s | 13.3-14.1 s | 8.77e-3 | 5.81e-2 | top-1 同（357），margin 1.64→0.97 | 111 提交、195 MB 上传 |
+| `attention` | 12 层注意力 | 10.4-11.4 s | **10.4-11.3 s** | 7.80e-3 | 4.51e-2 | top-1 同（357），margin 1.64→1.38 | 13 提交、255 MB 写 / 85 MB 读 |
+| `device` | 两者 | 10.3-11.5 s | 12.8-13.2 s | 7.25e-3 | 5.02e-2 | top-1 同（357），margin 1.64→1.09 | 123 提交、195 MB 上传 |
+
+**逐层归因（attention 模式）**：`query` 与 `rotated_query` **逐位相同**（投影还在 CPU）⇒
+差异确实起自第 0 层的注意力（`layer_out[0]` = 6.00e-5，比投影那次的 3.4e-7 大两个量级
+—— 注意力是 2304 长度的归约，顺序差累积得更多），随后同样被 12 层放大到 3.38e-3。
+
+**读法**：
+
+1. **注意力上设备在核显上是「持平」**（10.4-11.3 vs 10.4-11.4）—— 设备的注意力与 CPU
+   的注意力一样快（注意力的访存模式对 GPU 友好，而 iGPU 的算力与 CPU 同量级）。
+   **投影上设备则是亏的**（慢 25-38%）：每个权重建一个 runtime、195 MB 上传，而 F16 的
+   float 路径在 iGPU 上没有优势 ⇒ **投影那部分要等独显**（那里权重常驻与 F16 吞吐才有
+   意义），**注意力这部分在核显上就已经中性**。
+2. **两个机制的漂移量级相当**（投影 8.8e-3、注意力 7.8e-3、两者 7.3e-3），且**行为门限
+   都过**（top-1 相同、margin 健康）⇒ 数值上仍然没有阻止铺开的理由。
+3. 这次也印证了「**注意力是塔的主要成本**」：2304 patch 的注意力是 O(n²)，768² 的图
+   一层 0.645 s、12 层 7.7 s，占塔的 60% 以上（448² 时占 27%）。
+
+**读法**：
+
+1. **F16 那道闸不是闸**。逐投影的差在 **F32 的舍入地板**（3.4e-7）上 —— 设备侧不是
+   「另一种 F16 语义」，只是归约顺序不同（CPU 的 AVX2 点积是 8 lane + hsum，设备的
+   tiled F16 kernel 沿 n_in 串行累加）。TODO 里担心的「F32 激活 vs F16 激活的投影差
+   0.0268」**不适用**：设备在寄存器里做了与 CPU 一样的激活舍入。
+2. **放大来自塔自己**。3.4e-7 → 8.8e-3 是 12 层 ViT 的放大（×26000），不是设备误差
+   在变大；文本塔再放大 6.6 倍到 5.8e-2 —— 与仓库其他设备路径的量级相同
+   （nanbeige 的设备路径 logits 差 8.2e-2，门限 12%）。
+3. **行为门限过了**，且 margin 健康 ⇒ 数值上**没有**阻止铺开的理由。
+
+#### 第 1 步之三（2026-12-21）：**独显复核** —— iGPU 的「持平 / 亏」在独显上翻转
+
+**做了什么**：在 NVIDIA 机器（aarch64 20 核、121 GiB 统一内存、驱动 580.173.02）上把上面
+两个机制重测一遍，fixture 换成 **Qwen-Drive 的 BF16 mmproj**（768² ⇒ 2304 patch、
+**24 层**、hidden 1024、FFN 4096）⇒ 顺带补上本条目一直缺的一格：**BF16 的塔**。
+BF16 塔能上设备是因为它的 CPU 契约**不把激活舍入**（激活留在 F32），设备的 BF16 路径
+同样 F32 累加 ⇒ 两侧乘积相同、只有归约顺序不同（与 F16 那条论证同形，理由不同）。
+
+**塔级逐段**（塔自己的差异测试 + `PROFILE_VIT_LAYER=1`，第 23 层稳态，单位秒）：
+
+| 段 | CPU | 只搬注意力 | 只搬投影 | 两者 |
+| --- | --- | --- | --- | --- |
+| ln1+qkv | 0.081 | 0.086 | **0.020** | **0.020** |
+| rope | 0.012 | 0.012 | 0.012 | 0.012 |
+| **attn** | 0.869 | **0.016（54×）** | 0.871 | **0.014（62×）** |
+| attn_out | 0.029 | 0.029 | **0.009** | **0.012** |
+| ln2+ffn_up | 0.110 | 0.115 | **0.020** | **0.026** |
+| act | 0.113 | 0.112 | 0.112 | 0.112 |
+| ffn_down | 0.261 | 0.260 | **0.024** | **0.024** |
+| **层合计** | **1.476** | **0.629** | **1.068** | **0.220** |
+
+⇒ **收益严格可加**：CPU − 只搬注意力 = 0.847，CPU − 只搬投影 = 0.408，和 1.255，而
+CPU − 两者 = **1.256**。
+
+**塔级整塔与设备侧的账**：
+
+| 配置 | 塔（CPU，4 线程） | 塔（设备） | 倍数 | 相对 L2 | scaled max_abs | 提交 | 权重上传 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 只搬投影 | 35.9 s | 26.5 s | 1.36× | 1.98e-3 | 5.92e-3 | 268 | 99 次 / 658 MB |
+| 只搬注意力 | 35.9 s | 16-23 s | 2.2× | 1.55e-3 | 4.30e-3 | 25 | **1 次 / 1 KB** |
+| 两者 | 34.5 s | **5.9 s** | **6.1×** | 1.73e-3 | 5.69e-3 | 292 | 99 次 / 658 MB |
+
+**端到端**（Qwen-Drive 官方 demo 单场景，18 帧，20 线程，`--compute vulkan`）：
+
+| 配置 | vision | prefill | planner | 墙钟 | 用户 CPU |
+| --- | --- | --- | --- | --- | --- |
+| 基线（塔在 CPU） | 81.20 s | 100.28 s | 6.78 s | 3:09.55 | 783.5 s |
+| 只搬注意力 | 42.62 s（1.91×） | 100.10 s | 6.58 s | 2:30.57 | 358.4 s |
+| 只搬投影 | 71.03 s（1.14×） | 101.36 s | 6.67 s | 3:00.51 | 487.8 s |
+| 两者 | **26.92 s（3.02×）** | 100.08 s | 6.48 s | **2:14.89（1.38×）** | **45.2 s** |
+
+行为门限：三种配置的规划轨迹**逐 token 相同、文本逐字相同**，轨迹最大差 0.0403 m / 量程
+6.4 m（0.63%）—— 与 PR #428 记录的**文本塔自己的设备差**同值 ⇒ 塔上设备没有额外贡献
+可见的漂移。
+
+**读法**：
+
+1. **「等独显」兑现了，但兑现的方式不是「独显算得快」，而是「独显的固定成本占比低」**。
+   注意力没有权重 ⇒ 上传 1 KB；投影要 99 次上传 / 658 MB（每个权重建一个 runtime）
+   ⇒ **在算力弱的核显上，投影那部分被固定成本吃掉（亏 25-38%），在独显上变成赚**
+   （塔级 1.36×、端到端 vision 1.14×）。
+2. **注意力的加速比最大（单段 54-62×）但它只占层成本的 59%；投影只占 33%** ⇒ 两个
+   机制都上设备才有整塔的 6.1×；只上一个时端到端 vision 只有 1.14-1.91×。
+3. **塔的 dtype 决定漂移的量级**：BF16 塔的投影漂移 1.98e-3，比 F16 塔（8.77e-3）小
+   4.4 倍 —— BF16 塔两侧都不舍入激活，乘积相同、只有归约顺序不同；F16 塔两侧都把激活
+   舍入到 F16，误差在投影那层就已经更大。**漂移是契约的函数，不是硬件的函数**。
+4. **~~有一个未复现的异常读数要盯~~ —— 已定位并修掉**（2026-12-22，见 TODO-138 /
+   COMPLETED_NOTES §4.66）：注意力档的相对 L2 连跑 9 次逐位相同（1.550408e-3），
+   两者档 3 次也相同（1.728701e-3）；**但最早一批的第 3 次运行给出 1.76e-2**（大 11 倍、
+   逐位相同的元素从 60 掉到 8），之后的 14 次（空闲 / 与跑测并发 / 紧跟投影档）全部回到
+   稳态。**根因就是 host 读设备写的映射内存读得比写入落地还早**（fence 只管执行顺序，
+   不管可见性）⇒ 那次跑测读到的是**上一次调用留在同一区域里的旧值**，于是差值突然放大
+   11 倍。**注意力的读回与投影的读回都补上了 `SHADER_WRITE → HOST_READ` 的边**
+   （`VulkanContext::host_read_barrier`）⇒ 修后同一测试连跑多次都是 1.728701e-3，
+   端到端同一场景两遍的规划轨迹逐位相同（`max_abs_diff = 0`，改前差 0.043 m / 6.4 m）。
+   ⇒ **这条不再是回归项，改成了「host 读回映射内存必须有那条边」的通则**（仓库里还没扫完
+   的读回点见 TODO-138 第 2 项）。
+
+**第 2 步的结论**：差**在界内**（按仓库的设备路径口径：误差 + 行为等价）⇒ 可以谈铺开，
+但**铺开本身还没做**，剩下的按原条目：
+
+0. **与 Qwen-Drive 那条设备路径的条目合流 —— 已合**（2026-12-21）：两条目都进了 main，
+   TODO-133（Qwen-Drive 的设备路径）把本塔列为第 ⑤ 项（「CLIP 视觉塔的设备路径（并入
+   TODO-058）」），它的设备覆盖矩阵里「CLIP 视觉塔（mmproj）」那一行已改成「✅ 已有设备
+   路径（注意力 + 投影，默认关）」⇒ 两边对得上。
+0.5 **⚠ 铺开的前置条件多了一条：设备路径要逐次可复现**（2026-12-21 撞上，2026-12-22
+   **根因定位并修掉**，见 **TODO-138** 与 COMPLETED_NOTES §4.66）。塔的设备路径在**帧大小
+   变化**之后**不是逐次可复现的**：同一次二进制、同一张图，两次跑测的结果不同（轨迹差
+   0.043 m / 6.4 m），而 CPU 塔基线连跑 5 次逐字节相同。根因是 **host 读设备写的映射
+   内存读得比写入落地还早**（fence 只管执行顺序，不管可见性；仓库在 `submit_read_f32`
+   里早有这条边，注意力的读回与投影的读回都缺）⇒ 已修（`VulkanContext::host_read_barrier`），
+   修后 device 模式 8/8 连跑逐位相同、端到端同一场景两遍轨迹逐位相同。⇒ 铺开前的检查表
+   要加「同一输入跑两遍、要求逐位相同」，**这条结案之前不铺开**。
+1. **逐模型跑各自的 oracle**（≥12 个模型共用这座塔）。Qwen-Drive 的 oracle 工具链是齐的
+   （`tools/oracle/qwen_drive/`：llama.cpp 的 VLM/vision trace patch + PyTorch 的 planner
+   oracle），**本机只是没有那份 checkpoint**（原始权重 VLM 9.08 GB + planner 2.08 GB +
+   perception 0.5 GB，按 SHA256 锁定）⇒ 拿到权重就能跑，不是「跑不了」。
+2. **CPU 路径必须继续逐位**（它是参考）：本分支默认关闭，CPU 路径一行未改 ✓。
+3. **收益上限**（原第 3 步）：**已做** —— 注意力与投影都能上设备（见上）。核显上：注意力
+   **持平**、投影**慢 25-38%**、两者一起**慢 ~20%**；**独显上翻转**（第 1 步之三）：
+   塔级注意力单段 54-62×、投影单段 2.3-10.9×、整塔 6.1×，端到端 vision 阶段 3.02×
+   （81.20 s → 26.92 s），整条规划路径 3:09.55 s → 2:14.89 s。⇒ 「等独显」这个赌注
+   兑现了，但兑现的机制是**固定成本占比**（见第 1 步之三的读法 1），不是「算得快」。
+4. **设备侧的工程问题**：F16 塔有 51 个权重、BF16 塔有 99 个，`try_vulkan_rows`
+   **每个权重建一个 runtime**（F16：195 MB 上传、111 次提交；BF16：**658 MB 上传、
+   268 次提交**）—— 这与 ZDT 塔那条已知结论一致（「权重多、每个权重用得少」的模型要压
+   runtime 创建）。**注意力没有这个问题**（1 次上传 / 1 KB）⇒ 上塔的设备路径时，
+   **注意力先上、投影后上**。
+5. **BF16 的塔已放行**（2026-12-21）：塔的 BF16 权重走**不舍入激活**的普通 kernel，
+   设备的 BF16 路径同样 F32 累加 ⇒ 两侧乘积相同、只有归约顺序不同（塔级相对 L2
+   1.98e-3）。F16 的塔仍按原路径放行。
+
+**关联**：`src/models/qwen35/vision/mod.rs`（分支 + 两个测试）、
+`src/app/text/mod.rs`（行为门限测试）、`src/models/zdt/vision/mod.rs`、
 `src/ops/kernel/vulkan.rs`、`src/compute/linear.rs`、TODO-055。
 
 ---
@@ -4122,6 +4666,13 @@ Q2_K / Q3_K / Q6_K 已修复并验证（2026-12-07，x86_64 + NVIDIA L20 实测�
 `push[14]` 可移植模式删除。三份规范顺序与「标量顺序」的浮点尾部见
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §1.4。
 
+**2026-12-23 WorldSeek 优化补记**：aarch64 新增 Q3_K NEON 内核——默认走与 scalar 逐位一致的
+`vec_dot_q3k_q8k_neon`；设置 `RMI_Q3K_NEON_DOTPROD=1` 且 CPU 支持 dotprod 时，才走 llama.cpp
+ARM 同款的 16 元素 span 整数分组（`vec_dot_q3k_q8k_neon_dotprod`）。后者与 scalar 顺序只差
+浮点尾部（≤1 ULP），因此 Q3_K 的 AVX2 / Vulkan shader 继续实现 scalar 顺序；启用该开关时
+CPU 快路径与 GPU 按有损 cosine/max-abs 契约验收，默认路径仍逐位一致（GPU↔CPU parity 测试在
+aarch64 对 Q3_K 以 scalar 顺序为参考）；Q2_K/Q4_K/Q5_K/Q6_K 的逐位 parity 不变。
+
 **TODO-082 结案后仍留的测试缺口**（2026-12-05）：
 
 - Lavapipe 上 Q5_K 只能验到容差（llvmpipe 不做融合乘加）；硬件设备上仍逐位。
@@ -4302,7 +4853,7 @@ CLI/HTTP 结果；没有“只有 attention 测过”的空白。
 Vulkan 设备（TODO-069 最后一条「设备路径的 DSpark 仍不可用」已更正为已实现），
 但**只有 Qwen3.5-2B Q8_0 + 其 DSpark sidecar 一档的实测**。
 
-**已知的数**（本机 aarch64 / NVIDIA GB10，同机对照，prompt `The capital of France is`）：
+**已知的数**（本机 aarch64 / Nvidia 机器，同机对照，prompt `The capital of France is`）：
 
 | | 设备 | CPU | 比值 |
 |---|---|---|---|
@@ -4382,7 +4933,7 @@ dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
 | 两个 connector | `SpeechConnector`（线性投影 + 标准化） | 可能能复用 `weight_only_matmul` 一类的通用 kernel，要逐个看 |
 | Qwen2 decoder | 自回归逐 chunk 解码 | **不能**：设备路径的资格检查 `src/vulkan/qwen3.rs:20` 的 `check_eligibility` 放行的是 `qwen3` / `qwen3vl` / `qwen3vlmoe`，**`qwen2` 不在列**（那里有 `unsupported_architecture_stays_on_cpu` 这个测试守着）。而且 VibeVoice 的 decoder 不是 `Qwen3Model`，是 `src/models/vibevoice_asr/llm.rs` 里自己的 `VibeVoiceAsrLlm`（只复用了 `Qwen3Config` 解析配置）；两者都带 Q/K/V bias，差别在输出头：7B 的 `lm_head` 与输入 embedding **不绑**，而 1.5B 是 `tie_word_embeddings = true` |
 
-**代价多大，先看时间都花在哪。** 2026-12-11 的真权重实测（aarch64 + GB10）：
+**代价多大，先看时间都花在哪。** 2026-12-11 的真权重实测（aarch64 + Nvidia 机器）：
 流式 7B 的 RTF 15.8、流式 1.5B 14.7、离线 7B 13.1 —— 也就是比实时慢十几倍。
 分段看：编码器每个 window 跑一次（整段音频只跑一遍），**decoder 是逐 chunk
 自回归的**，每 chunk 要解码到 EOS 或上限。所以**大头在 decoder，不在编码器**；
@@ -4807,36 +5358,6 @@ for j in 0..gate_buf.len() {
 `src/models/embeddinggemma2/{text,audio}.rs`、
 TODO-107（第 1/5/6/7 条）、[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.37。
 
-### TODO-110: `bind_weight_ranges_mode` 只校验「format + mode 的组合」，不校验「数据布局」
-
-**现状**（2026-12-16 审阅 #403 时查证）：#403 新增了
-`Qwen3Ops::bind_weight_ranges_mode`，它先用 `format.with_mode(mode).validate()` 放行
-format+mode 的组合，再调 `bind_weight_ranges` 绑定，最后把 `bindings.weight_mode`
-改成调用方要的 mode。
-
-问题在绑定这一侧：`allocate_bindings_ranges` 一直把 `weight_mode` 硬编码成
-`Prepared`，**它从不按 mode 重排数据**。⇒ 绑定进去的 buffer 是什么布局，取决于
-**调用方的上传方**。
-
-现有生产调用点（`src/vulkan/qwen35/moe.rs:39-56`、`src/vulkan/nemotron_h.rs:653`、
-`src/vulkan/hy.rs:472`）传的都是**已经按设备布局备好**的专家权重
-（`view(gate, weights.stride_gate)`），mode 也是 `Prepared` ⇒ 没有暴露。
-
-**危险在哪**：`GpuMatmulSpec::validate` 的白名单里有
-`(Q4_0, FoldedQ8_0 | Q8KInput)` 这类**需要重排**的组合。走这个新入口绑定它们时，
-数据是**未折叠**的 ⇒ 设备按折叠布局读 ⇒ **静默算错**：不报错，只是数字不对。
-
-**为什么现在还没出事**：`bind_weight_ranges_mode` 只有测试在用（`F32 + Dot`，
-不需要重排）。它是为 part 4~8 准备的入口。
-
-**要做什么**（二选一）：
-1. 把这个入口限制成「不需要重排的组合」，或者在文档里写明「**布局由调用方负责**」
-   —— 与现有 `bind_weight_ranges` 的实际语义一致；
-2. 给 `GpuMatmulSpec` 加一个「这个 mode 期望什么布局」的字段，由绑定处核对；
-   更彻底的做法是让绑定函数自己按 mode 重排（那它就不能只接受裸 range）。
-
-**触发时机**：part 4~8 第一次用这个入口接专家权重之前。
-
 ### TODO-111: 专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间
 
 **现状**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
@@ -4850,8 +5371,12 @@ arena 的 **expert id × stride** 处（`matrix.shifted(i * stride)`），也就
 sparse offsets … without remapping token ranks」说的就是这件事。
 
 **代价**：空间按**全量专家**算，不是按选中的算。30B 级 MoE（128 专家 × 每专家约
-9.4 MB F16）⇒ 约 **1.2 GB/层**，52 层不可接受。而 `stage` 只拷贝被选中的专家 ⇒
-**绝大部分 arena 空间是没写过的**。
+9.4 MB F16）⇒ **一个矩阵**的**单层**专家存储是 1.2 GB，而窗口预留的是 gate/up/down
+**三个**矩阵 ⇒ **3.6 GB（每个 session 一次**——窗口是每个 session 一个、逐层重新
+`stage`，不是每层一个）。而 `stage` 只拷贝被选中的专家 ⇒ **绝大部分 arena 空间是
+没写过的**。（旧版这里写的「1.2 GB/层，52 层不可接受」把两个数混在了一起：52 层
+× 1.2 GB ≈ 62 GB 说的是**上传**的专家权重总量，那才是 `cache_limit` 要挡的东西；
+窗口这份 arena 预留只是一次，3.6 GB。）
 
 ⇒ 结论：这个原语在现有布局下对 30B 级 MoE **不可用**，`capacities` 给不下。
 另外 `bounded` 这个词现在指的是**调用方给的 `capacities` 上限**，不是「只放选中的
@@ -4894,20 +5419,21 @@ sparse offsets … without remapping token ranks」说的就是这件事。
 `tools/oracle/`。顺便记下该设备实际的 `min_storage_buffer_offset_alignment` ——
 它决定「页内余量」那个条件能不能过。
 
-### TODO-113: device loss 没有独立的错误变体
+### TODO-115: native activations 一旦启用，SiLU 的数值就会变
 
-**现状**（2026-12-16 审阅 #403 时查证）：#403 把 fence 等待的错误分了类：
-timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，其余 ⇒
-`FenceWaitFailed(vk::Result)`。
+**现状**（2026-12-16 审阅 #404 时查证）：#404 给 `shaders/glsl/silu_mul.comp` 加了
+一个分支：
 
-**缺口**：**device loss 落在 `FenceWaitFailed` 里**，与普通的 fence 失败混在一起。
-两者的处置完全不同：device lost 之后**整条设备路径都不可用**（后续的每一次提交
-都会失败），而「这次 fence 没等到」可能只是慢。调用方要判别得再 match 一次
-`vk::Result`。
+```glsl
+if (pc.exp_mode == 3u) {
+    arena.data[pc.output_word + index] = floatBitsToUint((gate / (1.0 + exp(-gate))) * up);
+    return;
+}
+```
 
-**要做什么**：给 `VulkanError` 加一个 `DeviceLost` 变体，或在 `FenceWaitFailed` 上加
-一个 `is_device_lost()`；并让「设备没了」这条路径有明确处置（停用整条设备路径，
-而不是当作单次投影失败重试）。
+host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
+`self.native_activations` 为真时写入（`src/vulkan/ops.rs` 的 SiLU 记录处）⇒ 而
+`enable_native_activations()` **当前只在测试里被调用** ⇒ **这条分支现在不可达**。
 
 **顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
 （原来只有 device 侧），两侧现在对称。
@@ -5082,4 +5608,2262 @@ lavapipe 上跑 —— 同一类缺口。
 
 **触发时机**：设备路径第一次改动之后 —— 也就是现在。
 
+**数值差异有三处**（启用后全部生效）：
+1. **真 `exp` 取代近似指数**（`silu_exponential` 的近似与真值有差）；
+2. 量化侧 `signed_scale == 2` 用 `roundEven`（**最近偶数**），而其余模式用
+   `nearest_int` / `round_away`；
+3. `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用**原生除法**，而不是
+   `divide_finite_normal`。
+
+**为什么要紧**：native activations 的卖点是「不再为了量化而损失精度」，但它的实现
+**同时改了激活函数的数值** ⇒ 一旦在生产启用，**所有走该路径的模型的 SwiGLU 数值都会
+变**，逐位 oracle 记录随之失效，而这条变更与「激活不量化」这件事本身绑在一起，容易
+被当成同一件事而漏掉记录。
+
+**要做什么**：启用前重跑受影响模型的 oracle 对拍，并记下「native activations 与逐位
+参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
+事，数值后果不同）。
+
+### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
+
+**现状**（2026-12-30 更新；原始记录是 2026-12-17 审阅 #359、改门禁口径时记下）：
+把 MiniCPM5 的全词表门禁分成两档之后（见
+`tools/oracle/minicpm5_moe/validation.md#gate-policy`），28 个本地打包导出里
+**26 个**满足「分发等效」，**两个**不满足：
+
+| 导出 | 本仓库 | 参考 | RMSE | 余弦 | 参考胜者的名次 |
+|---|---|---|---:|---:|---:|
+| IQ1_M | `[2510,33]` | `[34,458]` | 0.925190 | 0.958581 | 2 |
+| IQ1_S | `[458,458]` | `[574,1861]` | 1.090492 | 0.949498 | 5 |
+
+（CPU 聊天扫过里 IQ1_M 同样翻转，RMSE 0.992517、余弦 0.954780；IQ1_S 在那次匹配，
+只有常驻 Vulkan 那次不一致。）
+
+**2026-12-30：kernel 这一层排除掉了**。IQ1_M / IQ1_S 的 **CPU 点积与 llama.cpp
+逐位相同**（七个 IQ 类型全部过，`tools/oracle/iq_types/`），**dequant 逐位相同**
+（新增的 `iq_dequant_oracle`，iq1_s 与 iq1_m 各 16384 个元素全对），**Vulkan 的
+IQ1 matmul 与 CPU 逐位相同**（`src/vulkan/matmul_iq.rs` 的真权重测试本来就覆盖
+这两个类型），**激活的 q8_K 量化与 upstream 的 signed 契约一致**，导出走的又是
+llama.cpp 自己的 `llama-quantize`（权重字节与参考相同）⇒ ⇒ ⇒ **那 0.925 的 RMSE
+不可能来自 IQ1 的 kernel** ⇒ ⇒ ⇒ ⇒ 问题换了一个：**kernel 都没错，差是从哪来的。**
+
+**2026-12-30：本地复现（Qwen3-0.6B，本机有的 1 bit 导出）**。三条腿：官方 PyTorch
+（原始 safetensors，fp32）/ 本仓库 / llama.cpp，提示 `17 + 25 =`：
+
+| 导出 | 官方 PyTorch | 本仓库 | llama.cpp |
+|---|---|---|---|
+| `Q4_0`（对照） | `16 22 488 220 17 20 284 220` | 相同 | 相同 |
+| `UD-IQ2_XXS`（2 bit 对照） | `16 22 488 220 17 20 284 220` | `108599 107605 3837 112934 46944 82587 1773 99817` | `60765 25 220 16 22 488 220 17` |
+| `UD-IQ1_M` | `16 22 488 220 17 20 284 220` | `3253 198 19 198 17 198 198 198` | `8294 198 38264 198 3253 198 17 198` |
+| `UD-IQ1_S` | `16 22 488 220 17 20 284 220` | `6801 311 198 576 2701 315 198 220` | `6801 311 220 16 13 220 16 13` |
+
+⇒ ⇒ ⇒ **对照组三条腿全同** ⇒ ⇒ ⇒ **1 bit 的两档，llama.cpp 自己也不复现官方
+实现**，本仓库与 llama.cpp 之间也不相同 ⇒ ⇒ ⇒ ⇒ ⇒ **在 1 bit 这一档，贪心序列
+不是权重的稳定函数** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **拿贪心序列当判据，分不出「有缺陷」和
+「这一档就是这么粗」** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ （2 bit 那一行把同一件事提前一档说清楚了：
+两条腿**前几个 token 相同**、随后才漂开 ⇒ ⇒ 也就是说两个实现算的是差不多同一个
+东西，是前两名的差距小到由噪声决定 ⇒ ⇒） （完整记录见
+`tools/oracle/qwen3/validation.md`。）
+
+**为什么这不是「口径」问题**：门禁对「翻转」的豁免只有一种情形 —— **参考自己就没把
+它的前两名分开**（margin ≤ 逐值容差的十倍）。IQ1_M 那一步的参考 margin 是 **0.9867**
+（本仓库把参考的选择排在第 3 名）⇒ 参考确实分开了前两名，而本仓库选了另一个 ⇒
+**是两个分布真的不同**，不是并列约定。
+
+**为什么要紧**：IQ1_M / IQ1_S 是最低的两档 i-quant（1 bit）。它们翻掉的是**用户
+看得见的 token**，所以这两个导出不能算「可用」；而 26 个通过的导出里已经包含了
+Q4_K_M、Q5_K_M、Q6_K、Q8_0 这些主流档 ⇒ 缺口是窄的，但它是**真的**。
+
+**要做什么**：
+① 在 M4 上记下**参考自己在 1 bit 上的行为**：同一份导出、同一句提示，llama.cpp 的
+贪心序列 vs 它自己在 F16 导出上的贪心序列 ⇒ 若参考自己也翻 ⇒ 这一档的判据要换
+成分布口径（RMSE / 余弦 vs **同一个实现**的 F16 导出），而不是贪心相等；
+② 若参考不翻而本仓库翻 ⇒ 那才是缺陷 ⇒ 用 `parity-trace` 定位分叉层，**重点看
+混档导出在常驻 Vulkan 上每个张量走了哪条路**（kernel 已排除 ⇒ 嫌疑在路径，
+不在算术）；
+③ 文档侧已按「修不了就摘掉」办妥：IQ1_M / IQ1_S 不在
+`docs/develop/SUPPORTED_MODELS.md` 的「当前覆盖」列里，`docs/MODEL_LIST.md`
+注明这两档未验证。
+
+**顺带**：按新口径**重跑一次**全部导出与 BF16 —— 记录里没有 BF16 的余弦，所以
+它在新口径下的判定还缺一个数（BF16 的决策与参考一致，RMSE 对 stock 是 0.14815）。
+重跑需要 M4 与官方 Q4_K_M 之外的本地导出。
+
+**触发时机**：下一次在 M4 上跑 MiniCPM5 的导出矩阵时。
+
+### TODO-131: aarch64/Linux 上 CPU 路径与常驻 Vulkan 在 raw 第三个 token 上分叉
+
+**现状**（2026-12-17 在 NVIDIA 机器（aarch64）上复跑 MiniCPM5 的 oracle 时记下）：
+用官方 Q4_K_M、同一个 llama.cpp 参考（`e18d1b21505423004e48b85403e3c699407e97c1`）
+跑完整门禁，**常驻 Vulkan 路径八个 logit 行全部与参考一致**，而 **CPU 路径在 raw
+的第三个 token 上与参考不同**：
+
+| 侧 | raw 贪心序列 | 与参考的关系 |
+|---|---|---|
+| llama.cpp 参考 | `[242,42,130063,242]` | — |
+| 常驻 Vulkan | `[242,42,130063,242]` | 四个 ID 全同 ✅ |
+| CPU | `[242,42,51478,1309]` | 第三个 token 分叉 ❌ |
+
+**这不是设备的差别，是平台的差别**：M4 上（见
+`tools/oracle/minicpm5_moe/validation.md#release-results-on-5ad83f5`）CPU 路径与
+常驻 Vulkan **都**选 130063，参考也选 130063 ⇒ 三个一致。本机上是「常驻 Vulkan 跟
+参考一致，CPU 跟参考不一致」。
+
+**为什么不是并发或不确定性**：1 / 2 / 4 / 8 / 16 / 20 线程跑同一条 raw 样例，
+四个 ID 完全一样 ⇒ 是算术，不是竞态。
+
+**差多少**：两个候选在 CPU 侧只差 **0.0708** logit（常驻 Vulkan 侧差 0.0654），
+而参考自己把 130063 拉前了 0.7536（对着共同并列规则的诊断参考是 0.9052）⇒
+两边都没有「明确分开前两名」，但门禁的并列带只有 `0.001 × peak` ≈ 0.013 ⇒ 判不过。
+与参考的距离没变（RMSE 0.322864，M4 的 CPU 跑是 0.304931；余弦 0.987986 对
+0.991551）⇒ **分布一样近，只是这个近并列的决策翻了**。
+
+**要做什么**：
+① 用仓库现成的 `--dump-hidden --stable-router-ties` 逐层对比（`--features parity-trace`
++ `RMI_GPU_DISPATCH_TRACE=2`）：定位 CPU 路径从第几层开始与参考分叉，以及分叉点是
+**路由的近并列**（选中的专家集合变了）还是**投影的数值漂移**（专家集合没变、输出变了）；
+② 若①给出的是路由近并列 ⇒ 与 TODO-130 一起看：并列带的口径要不要同时看**两侧**的
+margin（现在只看参考侧的），以及并列规则要不要在两个平台之间统一；
+③ 若①给出的是数值漂移 ⇒ 查 aarch64 的量化 dot（Q4_K/Q5_K 的 NEON kernel）与
+M4 上的编译差异 —— 仓库已经记过同类问题（TODO-025：「同一个函数在不同主机上含义不同」）；
+④ 修不了就在 `docs/develop/SUPPORTED_MODELS.md` 的 MiniCPM5 行限制列里写明
+「aarch64/Linux 上 CPU 路径在近并列处可能与设备路径选到不同的 token」。
+
+**触发时机**：下一次在 aarch64 或 x86 上重跑 MiniCPM5 的 oracle 矩阵时。
 ---
+
+### TODO-133: Qwen-Drive 的设备路径还差「常驻 planner 图」与感知侧的三个算子
+
+**怎么发现的**（2026-12-18，给 Qwen-Drive-1.0-4B 接 GPU 时逐段核对）：把官方
+WOD-E2E demo 场景跑起来后，设备路径一段一段补齐，剩下的是主机上的算子。
+
+| 段 | 设备状态 |
+| --- | --- |
+| VLM 解码器（`qwen35`） | ✅ 常驻设备图：`scope=resident_hybrid_decoder backend=Vulkan` |
+| planner 的 32 层线性投影 | ✅ 投影级 offload：`scope=linear backend=Vulkan rows=50`（单场景 1340 次） |
+| planner 的 attention（joint scene/self KV） | ✅ 设备 attention（`AttentionRuntime`），全可见掩码 + `scale=1/√head_dim` |
+| planner 的 waypoint mRoPE / RMSNorm / adaLN 融合 | ❌ 纯 CPU，无设备 kernel |
+| CLIP 视觉塔（mmproj） | ✅ 已有设备路径（注意力 + 投影，`RMI_VISION_DEVICE_ATTENTION` / `RMI_VISION_DEVICE_MATMUL`，**默认关**；见 TODO-058 第 1 步之三：独显上 vision 阶段 81.2 s → 26.9 s） |
+| perception 的 `grid_sample_bilinear` / `voxel_pool_depth` / `ms_deform_attn` | ❌ 无设备 kernel |
+
+**实测**（本机：NVIDIA 机器 / aarch64，20 核，121 GiB 统一内存，驱动 580.173.02；
+官方 demo 单场景，三视角 × 四帧，50 点轨迹，`--num-steps 10`）：
+
+| 配置 | 墙钟 | 用户 CPU | vision | prefill | planner |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全 CPU | 16m56.2s | 10594 s | 85.3s | 761.2s | 166.7s |
+| 仅 VLM 上设备 | 10m15.9s | 1388 s | — | — | 164.1s |
+| VLM + planner 投影上设备 | 9m43.6s | 918 s | — | — | 132.1s |
+| VLM + planner 投影 + attention 上设备 | 7m34.4s | 791 s | 83.6s | 360.4s | 7.6s |
+| **＋ BF16 投影走并行补偿路径** | **3m15.0s** | 778 s | 83.4s | **100.8s** | 9.4s |
+| **＋ CLIP 塔上设备**（注意力 + 投影，默认关） | **2m14.9s** | **45 s** | **26.9s** | 100.1s | 6.5s |
+
+⇒ 端到端 **5.22×**（vs 全 CPU）；**再把 CLIP 塔上设备 ⇒ 7.5×**（16m56.2s → 2m14.9s，
+其中 vision 阶段 83.4 s → 26.9 s）。两笔最大的：planner 的 attention 上设备（planner
+阶段 166.7s → 7.6s，标量 kernel 要为每个 query、每个 head 走一遍整个 scene KV）；
+**共享的 BF16 matmul 路径**（prefill 360.4s → 100.8s，见下）；**塔的注意力 + 投影上设备**
+（vision 阶段 81.2 s → 26.9 s，见 TODO-058 第 1 步之三的逐段归因）。
+
+**要做什么**（按收益排序）：
+① **planner 常驻设备图**：现在每个投影、每个 attention 各付一次 fence（本机约
+   2.5 ms），joint scene/self 的 key set 也要为每层每步重新上传；把 32 层录进
+   一条 command buffer、把 scene KV 常驻显存，能再省下这一段；
+② **planner 的 mRoPE / RMSNorm / adaLN 融合**上设备——三轴 waypoint mRoPE 不是
+   文本塔那套四轴 interleaved，要新写 kernel；
+③ **感知侧的三个自定义算子**上设备——这是感知路径能上设备的前提（官方 CPU 口径
+   22,886 s / 15.4 GiB RSS，没有设备 kernel 就没法谈端到端 parity）；
+④ **HTTP 入口**：Qwen-Drive 目前只有 CLI，`src/app/server/mod.rs` 直接拒绝
+   `--planner` / `--perception`，要按能力命名补一条路由；
+⑤ **CLIP 视觉塔的设备路径（并入 TODO-058）**：**已接线**（`RMI_VISION_DEVICE_ATTENTION` /
+   `RMI_VISION_DEVICE_MATMUL`，默认关）；本机（NVIDIA 机器）实测 vision 阶段
+   81.2 s → **26.9 s**（3.02×），整条路径 3m09.6 s → 2m14.9 s ⇒ 剩下的是逐模型 oracle
+   与铺开（见 TODO-058 第 1 步之三）。
+
+**prefill 的真根因在共享的 BF16 matmul 路径**（不是 Qwen-Drive 自己的问题）：
+
+- 这个 VLM 的权重是 BF16，且模型用的是 llama.cpp 的 **BF16 激活 + 标量累加
+  契约**（`BF16Kernel::with_bf16_input` → `ActivationMode::ScalarReference`）：
+  激活先舍入到 BF16，乘积在 F32 里**精确**，和用 **F64 累加**后一次性舍入。
+  设备要跟它逐位一致，就不能用普通的 F32 累加（差 ~1 ULP），得带**补偿**。
+- 设备侧原来把这个契约落在 shader 的**串行补偿路径**上（`reduction_lanes = 1`）：
+  一个线程算一个输出元素、逐列串行、权重访存完全不合并、也没有 batch 复用 ⇒
+  64 行 chunk 的每层投影要 57~85 ms，整个 prefill 的权重流量 = 矩阵大小 ×
+  token 行数（本机 FFN 一次 94 MB × 64 ≈ 6 GB）⇒ 实际是**带宽受限**，不是算力
+  受限。
+- 现在改成**并行补偿路径**：4 lane（NEON）/ 8 lane（AVX2，与主机 kernel 的 FMA
+  流同数），每个 lane 用补偿对累加自己的列，再把各 lane 的补偿对合并；四行
+  token 共享一次权重读取（`batch_rows = 4`）。权重流量降 4 倍、访存变合并 ⇒
+  每层投影快 3.6~4.9×（FFN gate+up：84.9ms → 24.3ms）。
+- **数值不变**：补偿对保证求和仍是正确舍入 ⇒ 设备输出与改前**逐字节一致**
+  （真实场景跑测 `max_abs_diff = 0`），设备↔CPU 的 BF16 检查也是**逐位**一致
+  （`max_abs = 0`）。这是硬约束：`compute::linear` 的
+  `rounded_bf16_prepared_linear_matches_cpu_with_tails` 钉的就是它。
+- **踩过的坑**：补偿的两个字必须 `precise`，否则编译器可以重结合/收缩补偿算术，
+  结果就与主机差 1 ULP——症状是「快路径跑得飞快但对拍差 1 ULP」。
+
+⇒ 剩下的空间在**访存**：现在每层投影仍要把激活按输出行重读一遍（FFN 一次
+6 GB 的 L2 流量），要再快需要**分块 matmul**（把输入行搬进 shared memory 再算
+多个输出行），这是共享路径的独立立项。
+
+**顺带更正一个曾经的误判**：prefill 慢**不是** SSM 递归层造成的。逐段量过：
+SSM dispatch（`qwen35_recurrent_ssm.comp`，32 个 workgroup 串行扫 64 行）一个
+64 行 chunk 只要 **7.5 ms**，24 层合计 180 ms，相对 360 s 的 prefill 可以忽略。
+真正的量级差在权重投影上——**先量每一段的耗时，再下结论**。
+
+**数值提醒**：设备路径与 CPU 路径不是逐位一致（BF16 累加顺序、attention 归约
+不同），本机实测轨迹最大绝对差 0.0403 m / 量程 6.4 m，其中几乎全部来自 VLM 常驻
+图，planner 的设备 kernel 贡献 ~0.001 m ⇒ **CPU 路径仍是位级参考**，设备路径按
+容差验收。
+
+**关联**：`src/models/qwen_drive/weights.rs`、`src/models/qwen_drive/planning.rs`、
+`src/models/qwen_drive/perception/ops.rs`、`src/vulkan/qwen_drive.rs`、
+`src/vulkan/qwen35.rs`、`src/vulkan/ops.rs`、`shaders/glsl/bf16_matmul.comp`、
+`src/app/qwen_drive.rs`、`src/app/cli/types.rs`、`tools/oracle/qwen_drive/README.md`、
+TODO-058。
+
+### TODO-134: nanbeige 的设备端路径已接线，剩独显上的性能复测
+
+**现状**（2026-12-19）：设备路径**已实现并在本机核显上验过**。CPU 路径依旧不需要新代码 ——
+4.2 与 4.3 共用 `src/models/llama/trunk/` 的同一套实现，差别只在 metadata（`rope.freq_base`、
+`context_length`）。仓库的 Vulkan 侧原本只覆盖 `llama` 的 dense 形态（`src/vulkan/dense.rs`），
+没有「物理权重在多个 loop 间复用、但每个 loop 有独立 KV 槽、轮间还要插一次 RMSNorm」这套机制。
+
+**已经做到的**（`src/vulkan/dense.rs` + `src/models/llama/trunk/dense.rs`）：
+
+1. **循环展开**：`DenseShape` 现在有 `n_layer`（逻辑层，拥有 KV 槽）与 `n_physical_layer`
+   （物理权重组）两个数。nanbeige 是 22 组物理权重跑 44 个逻辑层 ⇒ 权重**只上传一次**，
+   两个 loop 复用同一份绑定（`src/vulkan/dense.rs` 的 `build()` 只按物理层建
+   `LayerBindings`）。
+2. **逐 loop 的 KV 槽**：arena 的 KV 区按 `n_layer`（44）切，注意力读写用的
+   `layer_index` 是**逻辑层号** ⇒ 每个逻辑层一份 K/V（Nanbeige4.3 的 F16 KV 是
+   176 KiB/token）。
+3. **轮间 RMSNorm**：`loop_final_norm` 为真时，在每个 loop 末尾（最后一个 loop 除外），
+   设备上对残差流做一次**原地** RMSNorm（用 `output_norm` 权重），下一轮读到的就是
+   归一化后的残差。原地安全：`rms_norm.comp` 的第二阶段每个 lane 读一个元素、写同一个
+   元素，跨 lane 无依赖。
+4. **CPU 参考不动**：CPU 的 dense 路径仍然只认「一层一组权重」，所以 nanbeige 在 CPU 上
+   走原来的通用路径（`forward_one_token` / `forward_chunk_batched_real`），那条路径是
+   与上游逐位对上的。设备路径新增的 `eligible_device()` 只放宽**设备**侧。
+
+**验收结果**（2026-12-19，Intel Meteor Lake 核显 ANV，Nanbeige4.3-3B Q8_0，F16 KV，
+`tests/nanbeige_device.rs` + `examples/vk_model_check nanbeige`）：
+
+| 对照 | 最差相对 L2 |
+| --- | --- |
+| 设备 vs host | **8.2e-2**（37 token prompt + 32 步 greedy；prefill 5.1e-2） |
+| **host 自己的 F32 KV vs F16 KV** | **5.2e-2**（同一 fixture） |
+
+⇒ 设备离 host 的距离，和 host 自己两种 KV 格式之间的距离同量级：设备站在 F16 舍入的
+另一侧，不是算错了。**门限 12%**（相对 L2 与 scaled max 同时卡），**功能门限是
+top-1 token 相同**（32 步 greedy 全部相同）。KV cache 对照 3.4e-2。
+
+**不依赖真模型的回归**（`src/models/llama/trunk/compute_tests.rs` 的
+`nanbeige_loop_device_matches_cpu`）：合成的 2 物理层 × 2 loop = 4 逻辑层 fixture，
+CPU 与设备各跑一遍 prefill + 8 步 greedy。这条测试**有牙**：三种改坏都能被抓到 ——
+① 去掉轮间 RMSNorm；② 让 KV 槽跟着物理层走（第二轮覆盖第一轮）；③ 让所有逻辑层都读
+第一组权重。测的是接线本身，不用 3B 的 GGUF 也能跑。
+
+**性能**：核显上**设备比 CPU 慢**（batch=1：prompt 2.93 vs 5.36 tok/s，decode 2.74 vs
+4.92 tok/s，wall 24.3 s vs 13.4 s，-81%）。这与仓库既有口径一致（核显上设备路径跑不过
+CPU），nanbeige 还多一层不利因素：权重每个 token 要读两遍（两个 loop）。
+
+**还差什么**：
+
+1. **独显上复测**：核显只验了「跑得对」，没验「跑得快」。要记的是独显上的交替基准
+   （`vk_model_check nanbeige --benchmark`）与设备缓冲峰值（核显上是 4.08 GB：3.3 GB
+   权重 + arena）。
+2. **长上下文的显存**：arena 的 KV 区按 `n_layer × capacity` 切，32k 上下文在 F32 尺寸的
+   区里要 11.5 GB ⇒ 设备路径在长上下文上会顶到显存墙，要记清楚适用区间。
+
+**关联**：`src/vulkan/dense.rs`、`src/models/llama/trunk/dense.rs`、
+`src/models/llama/trunk/weights.rs::layer_loop_config`、
+`src/models/llama/trunk/compute_tests.rs::nanbeige_loop_device_matches_cpu`、
+`tests/nanbeige_device.rs`、`examples/vk_model_check.rs`、`docs/usage/llama.md` §3.1。
+
+### TODO-135: EdgeIn-Omni-2B 在 M4 上持续实时全双工
+
+[PR #420](https://github.com/Liyulingyue/rust-model-inference/pull/420) 的
+[分段实测](../../tools/oracle/edgeinstant/streaming.md)和[逐次记录](../../tools/oracle/edgeinstant/streaming-m4.json)
+以 `4827aa35` 为基线。M4 16 GiB、4 线程、F16 KV，以下按优先顺序推进。
+
+- [ ] **监听**。完整 release 关闭跟踪后，BF16、Q8_0 串行监听中位数分别为
+      685、843 毫秒，预热后的 24 窗各自全部超时。分测音频塔卷积、双向注意力和
+      Thinker 前 8 层的投影，评估把音频特征和状态头输入留在设备上，减少每窗
+      819,232 字节的回读。滑窗移动后保留完整双向上下文，验证跨窗复用的正确性。
+- [ ] **语音合成**。固定条件生成 7 帧共 560 毫秒音频，Vulkan 用时 5.43 秒，
+      同期 MPS 用时 4.70 秒。分别测 Talker、残差码本预测、流式 codec 的提交和等待，
+      评估合并帧内调度、复用中间缓冲，并对照 Auto 的 CPU 合成路径。
+- [ ] **并发调度**。Q8_0 严格 Vulkan 两轮都报麦克风队列满，Auto 播放 0.96 秒
+      累计停顿 235～1040 毫秒。按录放截止时间安排设备任务，检查积压期间的插话、
+      取消、播放确认和重答。手动模式逐帧返回状态，自动模式另报合并数与漏检情况。
+- [ ] **话轮判断**。追踪从语音结束到动作返回的各段排队时间。尝试复用未变化的
+      对话前缀和媒体特征，核对三个位置的隐藏状态。30 帧自动回放只有 7 次状态读取，
+      从采集开始到返回 `listen` 用了 10.14 秒。
+- [ ] **新对话首段**。Q8_0 Auto 从提交到首段 PCM 等待 10.65～12.87 秒。
+      拆分首次设备初始化、权重上传、预填充和首帧合成，评估预热与跨会话共享只读权重，
+      同时记录峰值内存，验证新回答不会继承上次的 KV 和递归状态。单列朗读静音前缀命中。
+
+**验收**。按[复现步骤](../../tools/oracle/edgeinstant/README.md)在同机相近负载下交替跑
+原版 MPS 和 Rust，分开记录冷启动与预热后的中位数、P95 和超时次数。用
+`duplex_clock.py` 复测 BF16、Q8_0 的 Auto 与严格 Vulkan，再用长对话和真实音频设备
+检查持续录放。目标为每 160 毫秒收到监听状态、每 80 毫秒供给一帧音频，零预缓冲下
+无停顿、无队列溢出，打断后历史只包含已确认播放的文字。
+
+每项改动复跑 CPU、Auto、Vulkan 和两种 KV 的对齐。固定条件核对码本、EOS、播放位置与
+波形，允许有损加速算子按误差验收。另查 Q8_0 加 F32 KV 对官方浮点参考的最大绝对差
+0.02429 超过 0.02，以及 Q8_0 Vulkan 独立朗读多出一帧的问题，保留原阈值。
+
+### TODO-136: 波形输出模型的量化档验收协议 —— ASR 回读已落地，剩语料矩阵 / 客观指标 / 盲评 / 门槛
+
+**状态**（2026-12-21 自 TODO-004 结案时带出；同日补上第一块实现）：Breeze 的量化档位轴已结案
+（COMPLETED_NOTES §4.44 / §4.48 / §4.49 / §4.50 / §4.51），但它暴露的**方法论缺口**是跨模型的，
+必须单独立项。2026-12-21 已落第一块：ASR 回读工具 + 七档实测表（§4.52）。
+
+**缺口在哪一层**：文本 LM 侧**不缺判据**——仓库对上游有逐位 / 数值容差口径
+（`tests/inference_parity.rs`、各模型 oracle），ArkTTS 也有按格式分档的容差
+（`docs/usage/arktts.md`）。缺的是**波形输出模型（TTS 家族）的「档位之间怎么排」**：
+输出是波形，而现有读数（帧数、RMS、尾部能量）**不是保真的单调读数**。
+
+**问题**（Breeze 作为 worked example）：§4.50 用同机同日同二进制的单 prompt（"你好。"）单 seed
+实测，给出的读数是：Q6_K（6-bit、每次 matmul 比 Q4_0 准 3.5 倍）比 Q4_0（4-bit）更脏；
+帧数 29 / 26 / 45 / 50 跨档乱序。原因不是 bug（运行时逐项验证正确），而是
+**AR + flow-matching 的输出对量化扰动是混沌响应**：首步 token 各档一致，之后 1–3 步内分叉，
+分叉后的 utterance 等于另一次抽样。§4.51 的人耳试听进一步确认「劣化的是实现、不是内容」
+（各档都还能听出是「你好」）。
+
+**为什么不能就此收工**：Breeze 的档位推荐（Q8_0 / Q8_MIXED / Q4_MIXED）目前只有**单样本**
+支撑；下一个 TTS 模型（或下一个量化格式）会原样再踩一遍——「帧数最近就是保真最好」这个反直觉
+读数已被 §4.46 教训过一次。
+
+**要做什么**：
+
+1. **语料矩阵**：≥5 条 prompt（覆盖不同长度 / 标点 / 纯数字）× ≥3 个 seed × 各量化档，
+   产物按 `<tier>/<prompt-id>/<seed>.wav` 组织。这是下面所有读数的前提——**单 prompt 的 CER
+   没有分辨力**（两字参考错一字即 0.5）。
+2. **读数**（按「先自动化、后人」排序）：
+   - **ASR 回读 CER + 词间静音 gap + 语音跨度**：**已落地**——
+     `tools/oracle/breeze/asr_tier_check.py`（numpy + scipy；用法与三个陷阱见
+     `tools/oracle/breeze/README.md`）。七档实测（§4.52）：**CER 全 0**（内容保真机器
+     可复现确认）、**Q6_K 的 gap = 2.88s**（句末爆音被自动抓到：两字相隔 2.9s）、
+     **QK_MIXED 的 span = 1.68s**（连续噪声被读成一整段语音，BF16 只有 0.46s）。
+     三个陷阱已写进工具：24k→16k 是 **1.5 倍**（按 3 抽取 ⇒ 音频快一倍 ⇒ ASR 返回
+     **空**）、识别器必须 **BF16**（仓库里也有 q4_1/q5_k/q6_k 版）、单 prompt 的 CER
+     没有分辨力；
+   - **客观相似度（以 BF16 档为参考）**：复用仓库既有的
+     `tools/oracle/nemotron_reuse/quality.py`（**PESQ + STOI**，已带阈值
+     `pesq=0.05 / stoi=0.005`），量「这一档相对基线劣化了多少」。**不要另造指标**——
+     仓库已经有现成且校准过的语音质量口径（旁证：YuE2 的 Q8_0/Q4_0 毁掉 NAR 音频流，
+     那一课正是靠客观指标而非试听定性的）；
+   - **波形尾部能量占比**：句末爆音（Q4_0 的那种）在 ASR 的 gap 上**不显形**，需要波形
+     这一维补上——单一指标不够，gap（断裂）/ span（连续性）/ 尾部能量（爆音）三者互补；
+   - **AR token 序列一致率**：与 BF16 基线比最长公共前缀。**目前没有导出接口**——§4.50
+     只能 dump lm_head logits，TTS 侧还需要能导出采样出的 code 序列；
+3. **盲评 A/B**：顺序随机化、隐藏档位标签，≥3 名评分者，至少 MOS-CRQ + 偏好对；
+4. **口径落地**：把协议与阈值写进 `docs/usage/`（各 TTS 的量化档表）与
+   `tools/converter/README.md`；此后新增量化档一律按协议验收。**推广面不止 Breeze**——
+   其他 TTS 的档位表目前仍在用帧数 / 试听这类读数。
+
+**现状与边界**：Breeze 现有可用档仍是 **Q8_0 / Q8_MIXED / Q4_MIXED**；Q6_K 与
+QK_MIXED 的转换器能力保留但不作部署档（§4.50）。本条不改变任何现有结论，只补
+「怎么可复核地判定一个量化档」。
+
+---
+
+### TODO-138: 视觉塔的设备路径**逐次不可复现** —— 根因已找到并修掉，剩「把可复现性做成门」
+
+**状态**（2026-12-21 接手 PR #433 的独显复核时撞上；2026-12-22 **根因定位并修掉**）：
+塔的设备路径（注意力 + 投影都上设备）**不是逐次可复现的**。同一次二进制、同一个输入、
+同一组开关，两次跑测的规划轨迹差 **0.043 m / 量程 6.4 m（0.67%）**；而**同一个场景的 CPU 塔
+基线连跑 5 次逐字节相同**（`max_abs_diff = 0`）⇒ 不在 CPU 侧，在设备侧。
+
+**根因（已修，见 COMPLETED_NOTES §4.66）**：**host 读设备写的映射内存读得比写入落地还早**。
+Vulkan 的 fence 只保证**执行顺序**；设备写的值要**对 host 可见**需要一条
+`SHADER_WRITE → HOST_READ` 的边。仓库在 `submit_read_f32` 里早就带着这条边（注释写着
+「The fence orders execution, but shader writes must also become visible to the host」），
+**缺的是注意力的读回与投影的读回**。改法：新增 `VulkanContext::host_read_barrier`，在
+注意力、投影组、conv3d、F16 tiled matmul 的读回提交里补上。
+
+**判据（这次的关键）**：**同一个输出区读两遍读数不同** ⇒ 是 host 侧读早了，不是设备算错。
+这条判据把「kernel 有竞态」的猜想（多 warp 变体坏、单 warp 变体不坏）排除了 —— 那只是**时序**
+（换 kernel 就换了速度，竞态窗口跟着变）。排查里的死路都记在 §4.66。
+
+**复现**：`src/models/qwen35/vision/mod.rs` 的
+`qwen35_vision_device_frame_sequence_repeats`（`#[ignore]`，要 `RMI_QWEN35_MMPROJ` 与一块
+硬件 Vulkan 设备）：12 帧（两种尺寸交替）编码两遍，比较同一帧的两遍输出。
+
+| 配置 | 改前 | 改后 |
+| --- | --- | --- |
+| 只搬注意力 | 12 帧全部逐位相同 ✓ | ✓ |
+| 只搬投影 | 12 帧全部逐位相同 ✓ | ✓ |
+| 两者都搬 | **大帧**（2304 patch）在第二遍与第一遍不同（实测 1474521/1474560 个值不同，max\|d\| 3.5e-2 ~ 1.4） | **8/8 连跑逐位相同** ✓ |
+
+⇒ 改前的触发条件是「帧大小变化」+「两个机制同时开」，复现率随**时序**变（加
+`RMI_GPU_TRACE_MATMUL=1` 后 6/6 必现，不加约 1/3）⇒ 与「读早了」一致。
+
+**修完之后的读数**：device 模式 8/8 连跑逐位相同 ✓；attention / matmul / cpu 模式各 3/3 ✓；
+塔级 device-vs-CPU 的**相对 L2 仍是 1.728701e-3（没变）** ✓；CPU 塔逐字节不变 ✓。
+
+**为什么现在还要紧**：塔的设备路径虽然默认关着，但「**同一张图两次算出来不一样**」是铺开的
+前置条件里最硬的一条 —— 铺开意味着这条路径要接管 ≥12 个共用这座塔的模型的图像输出，而它们的
+oracle 是**逐位对拍** ⇒ **不可复现的路径过不了逐位对拍**。
+
+**要做什么**：
+
+1. **把可复现性做成门**：塔的设备路径每次铺开前要连跑 N 次（同一输入）并要求**逐位相同**。
+   现有的 `qwen35_vision_device_f16_difference` 只比「设备 vs CPU」一次，**比不出这种漂移**
+   （设备侧两次结果不同这件事，只有「同输入跑两遍」才看得出来）。
+2. **~~扫一遍别的读回点~~ —— 已扫完**（2026-12-22）：这条 `SHADER_WRITE → HOST_READ` 的边
+   现在补在**所有「提交完就把映射内存读回 host」的地方**上，共 30 余处：注意力与投影
+   （塔）、Qwen4 的注意力/词表投影/专家/合流、Qwen3.5 的常驻图（捕获、MTP 输出、
+   conv/ssm 状态、逐行 logits、KV delta）、dense 的 logits 与 KV delta、Dory 的 logits、
+   MiniCPM5-MoE 的路由状态与 logits、ArkTTS、Audio8、Sophon、Z-Image、Tessera、
+   Unlimited-OCR、Hunyuan、Nemotron-H、Timestral、Yue2、Qwen4-HC、Expert-Window，
+   以及 `zimage_probe` 的五处读回。边是 `TokenCommands::host_reads_arena()` ——
+   **调用方在提交前说一句「我要读了」**，不用去摸命令缓冲。
+   ⇒ 扫描脚本的口径：**写那个区域的提交里必须带着这条边**；仓库里现在没有例外
+   （`read_f32_region` 的映射分支读的是**上一次**提交的结果，那次提交自己带着边 ✓）。
+   ⇒ **口径本身也被修正过一次**：原先按「读回点前面有 submit」找，漏掉了
+   `record_group_matmul` —— 它的提交藏在 helper 内部、区域返回给调用方去读 ⇒
+   按写入方找才对（这条是被 Wan21 的分支撞出来的）。
+3. **这条结案之前不铺开**（两个开关保持默认关），并把「同一输入跑两遍」加进铺开前的检查表。
+
+**关联**：`src/models/qwen35/vision/mod.rs`（复现测试）、`src/vulkan/ops.rs`
+（`AttentionRuntime::forward_tile` 与投影读回）、`src/vulkan.rs`（`host_read_barrier`）、
+TODO-058、COMPLETED_NOTES §4.56 / **§4.65** / **§4.66**。
+### TODO-139: 设备 session 的容量只能换、不能长 —— 换 session 时搬不动设备行
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-22 由 JEV 设备路径的 prefix 共享带出）
+
+**现象**：JEV 多问题在设备上共享 prefix（COMPLETED_NOTES §4.67）时，若后一题比前一题
+长出整块（session 的容量不够），那一 pass 只能**整段重新 prefill**：`PassForwards` 的扩容
+分支会另起一个更大的 session，再把旧 session 的行拷进去，而
+`Qwen3Session::restore_kv_prefix` 是**主机操作**（`require_host_kv()`：设备行只有设备前向
+写得动）⇒ 设备上拷不过去 ⇒ 那一 pass 从空缓存开始（正确，但慢一个数量级）。
+
+**为什么这不是「设备不能增长」**：设备 session **能**原地增长 ——
+`DenseVulkanSession::reserve_dense_rows` 会按新的行数重建自己，把 K/V 拷过去并把
+`commit_state` 一起搬走（`src/vulkan/dense.rs`）⇒ **它自己的行在增长后还在**。缺的是
+**session 层面的「长大」入口**：
+
+- `Qwen3Session` 的 `capacity` 在构造时定死（`capacity == 0 || capacity > n_ctx` 即报错），
+  没有 `grow`；
+- 主机影子 `KvState` 的容量也是构造时定死的，且**没有 in-place grow**（只有 `truncate`）
+  ⇒ 主机上只能「新 session + 拷行」（今天 CPU 路径走的就是这条）；
+- 设备路径上主机影子只是账本（`seq_len` / arch / format），设备前向不写它 ⇒ 设备上
+  「换账本」即可，行不用动。
+
+**要做什么**（按代价从低到高）：
+
+1. **JEV 侧：先量出最长的 prompt，一次把 session 开够** ⇒ 根本不增长 ⇒ 边界消失。
+   代价：所有 prompt 要先渲染出来（token id 都在内存里，量级可忽略），内存按最长题算。
+2. **session 侧：给 `Qwen3Session` 加 `grow(new_capacity)`** ——
+   - 设备：`gpu.reserve_rows(model, new_capacity)`（行随 session 一起搬过去）+ 换主机影子；
+   - 主机：要么给 `KvState` 加 in-place grow（把行拷进更大的 buffer），要么沿用
+     「新 session + `restore_kv_prefix`」；
+   ⇒ 之后 JEV 的扩容分支在设备上也不用整段 prefill。
+3. **通用版：设备 → 设备的行拷贝**（把 A 的 [0, n) 行搬进 B）—— 比 1/2 通用得多
+   （HTTP 多会话、prefill 续算、跨请求复用都缺它），但也最贵：需要一条 copy-region 的
+   命令缓冲入口，且**只能搬同一个 token 序列算出来的行**（否则逐位契约不成立）。
+
+**验收**：设备上「扩容后继续从公共前缀前向」的 logits 与整段前向**逐位相同**（形状照
+`models::qwen3::trunk::session::vulkan_tests::a_rewound_session_scores_the_same_bits_as_a_whole_prompt`）；
+JEV 题长递增的场景在设备上不再出现整段 prefill（读每题的 `prefill_ms`）。
+
+**关联**：`src/models/qwen3/trunk/session.rs`（`restore_kv_prefix` / `truncate_kv` /
+`capacity`）、`src/vulkan/dense.rs`（`reserve_dense_rows` / `truncate`）、
+`src/core/scratchpad.rs`（`KvState`）、`src/app/jev/single/qwen3.rs`（`PassForwards` 的
+扩容分支）、COMPLETED_NOTES §4.67、TODO-063（JEV 的完整设备路径）。
+
+### TODO-140: #420 的 `default_top_k()` 会把采样能力重新分成两个答案
+
+**状态**：✅ 已消解（2026-12-29）。**那件事没有发生**：#420 已 closed，它的
+`default_top_k()` 从未进过树；而且 TODO 要的形状**早就在树里**。剩下的是给它钉一道
+门，让它不能悄悄回来。
+
+**当初的现象**（2026-12-22 第二轮审阅 #420 时带出）：#438 已把 `TextRuntime` 的采样
+能力收成**一个**入口 `ranked_sampling() -> RankedSampling`（`src/ops/
+generation_runtime.rs`）——「这个 runtime 支不支持 per-request top_k」与「它的
+top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait 上**另加**了
+`fn default_top_k(&self) -> usize`（EdgeInstant 覆写为 0 = 不截断分布）。
+
+**为什么危险**：`git merge-tree --write-tree origin/main pr-420` 显示
+`src/ops/generation_runtime.rs` **能自动合并、无文本冲突** ⇒ 合进去之后，trait 上会同时
+存在「top_k 能力」与「top_k 默认值」两个答案，HTTP 一处用前者定档位、另一处用后者
+定值 ⇒ 这正是 TODO-126 刚清掉的漂移，会**静默**回来（没有编译错误，也没有测试变红）。
+
+**现在的状态**（逐条核实，2026-12-29）：
+
+* **#420 已 closed**（`pr_state.py 420` ⇒ `"state": "closed"`），它的那套代码从未合入；
+* `grep -rn "default_top_k" src/` ⇒ **空** ⇒ trait 上从没有过第二个答案；
+* **TODO 要的形状已经在树里**：`RankedSampling { top_k: Option<usize>, top_p:
+  Option<f64>, seed: bool }`（`src/ops/generation_runtime.rs:55`）——「支不支持
+  per-request top_k」与「它自己的 top_k 默认值」是**同一个字段**的两种读法
+  （`Some(0)` = 接受覆盖且默认不截断；`None` = 不接受覆盖）；
+* **一个能力值决定三处**：CLI 的 `apply_ranked_sampling`
+  （`src/app/text/template_cli.rs`）、HTTP 的 `sampling_support`
+  （`src/app/server/api.rs:441`）、音频聊天路径（`src/app/server/audio_chat.rs:620`）
+  —— 三处都只读 `ranked_sampling()`（或它的 `ranked`）。
+
+**F8 / F9 / F10 / F11 的现状**：
+
+* **F8**（把默认值并回同一个结构、删掉 `default_top_k()`）⇒ **已经是这个形状**，无需
+  再做；
+* **F9**（分支基点落后 main ⇒ rebase）⇒ #420 已 closed，moot；
+* **F10**（三处 dead-code 收进 test 模块或写明接线计划）⇒ **三处都已是生产代码**：
+  `new_with_prepared_lowbit_device` 在 `minicpm5_moe/session.rs:516` 与
+  `vulkan/ops.rs:23571` 都是**生产调用**；`processed_tokens` 被
+  `ace_music/speculative.rs:287` 调用；`TextTurn` 的 `role` / `text` / `calls` /
+  `call_id` 四个字段被 `minicpm5_moe/tool_xml.rs` 的工具调用渲染**全部读到**；
+* **F11**（`/v1/jev/image` 在 EdgeInstant 不带 mmproj 时的文案要提「需要 mmproj」）⇒
+  **已在**：`src/app/server/api.rs:1842` 报「EdgeInstant media requires --mmproj」。
+
+**钉住**（新增 `the_sampling_capability_has_one_answer`，
+`src/ops/generation_runtime.rs`）：读**源码**——
+
+* trait `TextRuntime` 的声明里**不得**有第二个带 `top_k` 的成员（`fn ... top_k ...`）；
+* 整棵 `src/` 里**不得**出现 `default_top_k` 这个名字（针脚在运行时拼出来，免得这条
+  测试匹配自己；注释行不算）。
+
+两半都**验过会红**：往 trait 里加 `fn default_top_k(&self) -> usize` ⇒ 红；在别的
+文件里加同名自由函数 ⇒ 红（同名 trait 方法在别的 impl 上根本编译不过 ⇒ 已经是更强的
+保证，但自由函数能编译，所以要查）。
+
+⇒ 「这条会不会悄悄回来」从此不是靠人记得，而是有门。
+
+**关联**：#438（TODO-126 的 `ranked_sampling()` 契约）、#420（已 closed）、
+`src/ops/generation_runtime.rs`（trait 与 `RankedSampling`）、
+`src/app/text/template_cli.rs`（CLI 那一侧）、
+`src/app/server/api.rs`（HTTP 的档位）、
+`src/app/cli/validate.rs`（`validate_cli_options_with_sampling`）。
+### TODO-141: Wan2.1 默认档（832×480 / 81 帧 / 50 步）的 CFG 两次前向是串行的
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-23 在 NVIDIA 机器上探测默认档时带出）
+
+**现象**：默认档（`Options::default()`：832×480、81 帧、50 步、CFG 5）在这台机器上**跑得通**
+（实测：1 步墙钟 20:23、峰值 RSS 13.1 GiB、设备注意力分块、不 OOM），但**50 步要约 10.6 小时**。
+时间几乎全在 DiT：81 帧那档一步的 DiT 是 755.83 s（32 760 个 token），VAE 解码 464.34 s。
+
+**为什么值得做**：采样器把 **cond 分支和 uncond 分支串行跑成两次完整前向**
+（`src/models/diffusion/wan21/dit.rs` 的 `Run::predict` 里 `for (b, flow) in flows.iter_mut().enumerate()`，
+每个分支 30 个 block）⇒ 每步的设备工作量是必要量的两倍。**把两个分支拼成一次前向**
+（batch 维）⇒ 理论上接近 **2×**，默认档从 10.6 小时降到 6 小时上下。
+
+**要做什么**：
+
+1. 先量清楚两个分支能不能真的批：注意力是逐 batch 独立的 ⇒ **逐位相同**；投影与 RoPE
+   也要按 batch 切 ⇒ 共享层（`src/compute/linear.rs` / `src/ops/nn.rs`）要能吃 batch 维。
+2. 批处理会动共享层 ⇒ 门禁按老规矩来：**全量 lib 测试 + 44 个 Vulkan 测试（串行）**，
+   改前改后失败集合必须逐项一致；Wan 的成片**逐位不变**（MP4 的 SHA-256 相同）。
+3. 如果共享层吃不了 batch 维，退一步：**只在 Wan 的 DiT 里把两个分支的 token 拼成一行**
+   （self-attention 跨分支会串 ⇒ 不行）⇒ 那就只剩「两个分支的投影批成一次」这一小步，
+   收益看测量结果再定。
+
+**实测数据**（NVIDIA 机器，832×480，Q4_K，1 步，CFG 5）：
+
+| 画布 | latent 帧 | token | 文本编码 | DiT | VAE | 墙钟 | 峰值 RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 9 帧 | 3 | 4 680 | 9.41 s | 68.56 s | 54.01 s | 132.84 s | 12.7 GiB |
+| 21 帧 | 7 | 10 920 | 1.92 s | 146.31 s | 120.07 s | 269.31 s | 12.8 GiB |
+| **81 帧（默认）** | 21 | **32 760** | 1.84 s | **755.83 s** | 464.34 s | **1 223.46 s** | 13.1 GiB |
+
+⇒ 线程数无关（8 / 16 / 20 线程差 <2%，投影与注意力都在设备上）；strict Vulkan 比 auto 慢 2%。
+
+**关联**：`src/models/diffusion/wan21/dit.rs`（`Run::predict`）、`src/models/diffusion/wan21/mod.rs`、
+`docs/develop/WAN21.md`、报告 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段。
+
+### TODO-143: ACE-Music 的循环语言模型上不了设备 —— 整条歌曲路线剩下最大的一块
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-23 的 ACE-Music 适配阶段 9 收尾时
+带出；阶段 0–9 已落地，见 #432）
+
+**现象**：ACE-Music-V1-Flash 的语言模型是**循环**的——24 个物理层展成 32 个
+逻辑 visit（8 prelude + 8 core×2 + 8 coda），每个 visit 有自己的 KV 槽与
+递归状态。所以：
+
+* `--compute vulkan` 明确拒绝（`This hybrid model does not support full-model
+  Vulkan`），像别的没有设备路径的混合架构一样；
+* `--compute auto` 找到设备，但**整段留在 CPU**（输出相同）。
+
+**为什么这不是「把循环摊平就行」**：仓库里的设备路径是**常驻的设备图**——
+权重常驻显存、整条前向录进一条 command buffer。而循环的每个 visit 都要
+**单独**驱动一次主干（`src/models/ace_music/session.rs` 的 `run_stage` 逐层
+跑），每个 visit 读自己的 KV 槽、读自己的递归状态表、还要在边界做注入
+（`inject()`：正交注入把保留态沿写入方向的分量去掉）。⇒ 一个 visit = 一次
+前向 = 一次设备提交，而**提交之间的注入是 host 侧的标量运算** ⇒ 32 次提交
+加上 32 次 host↔device 的往返。
+
+**它卡住的东西**（按影响排序）：
+
+1. **投机解码的便宜**。契约、抓取、验证/回滚与**精确拒绝采样**都接上了
+   （贪心接受下音乐阶段的 token 与普通跑**逐个相同**；拒绝采样抽出来的确实是
+   目标的分布，6 万次抽样 0.5/0.3/0.2），但实测在 CPU 上**慢 1.7 倍**（同样
+   50 个 token，投机的 70.1 秒、普通的 40.8 秒）——投机轮要把目标在整个草稿块
+   上跑一遍（8 个草稿 = 9 行），而 CPU 从更宽的批里拿不到便宜（矩阵乘按行
+   线性计价）。**投机的便宜在设备的批处理上**，所以语言模型上了设备，投机才
+   值得打开（现在靠 `--song-drafter` / `"drafter": true` 手动开）。
+2. **DiT 的去噪速度**。DiT 那侧是 flow-matching 的多步采样（默认 16 个区间
+   ⇒ 32 次前向），现在也在 CPU 上。
+3. **整首歌的时间**。解码器那头已经解决了（八帧 181 秒 → **5.7 秒**，见阶段
+   7），所以剩下的时间主要在语言模型与 DiT 上。
+
+**要做什么**（没有现成的形状，得先设计）：
+
+1. **先量**：循环 LM 的一个 visit 在设备上能占多少时间？现在的缺口是
+   「32 次前向」还是「32 次提交之间的往返」？⇒ 用一个 visit 的实测把两件事
+   分开，再决定是**整张图**（把 32 个 visit 录进一条 command buffer，注入变成
+   设备上的算子）还是**分段常驻**（权重常驻，visit 逐个提交，注入在 host 侧
+   但只传一个小向量）。**前者快得多，后者改动小得多。**
+2. **注入的落点**：`inject()` 是 host 侧的标量运算，读写的是递归状态表与
+   写入向量——两者都在设备上时，它要么变成一个设备算子，要么变成一次
+   「取回小向量 → host 算 → 送回」的往返。**先量往返的代价**（状态表的形状
+   是 `[位置, 通道]`，`width = 64 * 128 = 8192` 个 float32 ≈ 32 KB/visit）。
+3. **数值契约**：设备路径要保住仓库既有的**逐位一致**口径（见
+   `docs/develop/GGML_PARITY_BOUNDARY.md`）。Qwen3.5 的主干在设备上已经
+   有路径（`src/vulkan/qwen35.rs`），但 ACE-Music 的主干加载走 **float32
+   激活**（上游口径，不是 llama.cpp 的 BF16 收窄）⇒ 设备的算子得按 float32
+   契约选，不是按 llama.cpp 那套。
+4. **门**：设备上的循环 LM 与 CPU 的**逐 token 相同**（用现有的
+   `RMI_ACE_LOGITS_DUMP` 对拍，逐 step 比 logits 而不是只比贪心 token），
+   加上整首歌的波形门（CPU 与设备各 1 × 10⁻⁴ 以内）。
+
+**关联**：`src/models/ace_music/session.rs`（逐 visit 驱动与注入）、
+`src/models/ace_music/plan.rs`（循环的展开）、`src/models/qwen35/trunk/`
+（共享主干）、`src/vulkan/qwen35.rs`（主干那侧的设备路径）、
+`src/models/diffusion/auk/vae_gpu.rs`（设备驻留运行时的形状参考）、
+`src/vulkan/dense.rs`（常驻设备图）、TODO-063（JEV 的完整设备路径）、
+TODO-069 / TODO-072（投机解码的设备侧）、#432。
+
+### TODO-151: Wan2.1 的设备路径比官方 PyTorch CUDA 慢一个量级 —— 默认档现在是「能跑但不可用」
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-24 在 NVIDIA 机器上做默认档的正确性比对时量出）
+
+**现象**：默认档（832×480 / 81 帧 / 50 步）**跑得通**（10:35:41、成片正常、逐检查点 45/45 过，
+见 `docs/develop/COMPLETED_NOTES.md` §4.70 / §4.71），但**速度差官方 PyTorch CUDA 一个量级**。
+同一块 GPU、同一份 Q4_K GGUF、同一画布、同一份噪声（逐位相同）、同样 4 步、同样 CFG 5、
+两边都串行跑 cond/uncond 两次前向、两边都写同样的 trace（4 步约 2.5 GB，各占几秒，不影响比值）：
+
+| 阶段（832×480、81 帧、4 步） | 本仓库（Vulkan） | 官方 PyTorch CUDA | 差异 |
+| --- | ---: | ---: | ---: |
+| DiT 4 步 | 3 777.8 s | 203.0 s | **慢 18.6×** |
+| VAE 解码 81 帧 | 493.8 s | 61.5 s | **慢 8.0×** |
+| 合计 | 4 272 s | 265 s | **慢 16.2×** |
+| 50 步端到端 | **10 h 36 min**（实测） | 约 **43 min**（外推） | **慢 ~15×** |
+
+**为什么重要**：默认档是现在唯一有大画布端到端证据的一档，但它**只能当正确性基准用，不是可用档**：
+拿官方 PyTorch 跑 43 分钟就能拿到的东西，我们要 10.6 小时 ⇒ 任何人拿 PyTorch 对照都会以为我们的
+设备路径和官方一个量级，而事实是差 16-19 倍。**这个数字以前没记过**，是这一条要留下的原因。
+
+**差距在哪（归因）**：**在 kernel 质量上，不在算法上** —— 两边的调度、采样器、CFG、量化权重、
+画布、帧数全一样。
+
+| 环节 | 官方 | 本仓库 |
+| --- | --- | --- |
+| 注意力（32 760 token × 40 头，O(n²)） | flash / mem-efficient SDPA（Triton 模板，针对 sm_121 JIT 出来） | 自写 Vulkan shader |
+| 线性层 | cuBLAS / cuBLASLt | 自写 shader + 权重上传与回读 |
+| 卷积（VAE） | cuDNN | 自写 shader |
+
+⇒ **TODO-141（CFG 批处理，理论上 2×）只是零头**：即使把两次前向批成一次，10.6 h 也只到 6 h。
+
+**设备侧已经拆开了**（`RMI_WAN_STEP_TIME=1`，默认档 832×480 / 81 帧 / 4 步 / 1 步，60 个
+block）：
+
+| 去噪一步 | 时间 | 占一步 |
+| --- | ---: | ---: |
+| **自注意力** | **375.06 s** | **50%** |
+| **投影** | **335.00 s** | **44%** |
+| 交叉注意力 | 18.64 s | 2.5% |
+| 主机侧（归一化、RoPE、采样器、布局） | 2.60 s | 0.4% |
+
+（合计 731.3 s，与实测的 DiT 755.83 s 对得上。）投影内部再拆（`RMI_GPU_LINEAR_PROFILE=1`）：
+写输入 2.92 s、**记录并提交 75.97 s**、读回 5.69 s ⇒ 剩下的 250 s 是「q,k,v 三合一」那条路径
+的设备计算 ⇒ **投影的时间几乎全在设备上**，不是同步。
+
+**分支上的收益**（都在本分支上，**成片逐位不变**；默认档 832×480 / 81 帧 / 1 步）：
+
+| 去噪一步 | 分支起点 | 分支终点 | 加速 |
+| --- | ---: | ---: | ---: |
+| 自注意力 | 375.06 s | **97.01 s** | **3.87×** |
+| 投影 | 335.00 s | **53.54 s** | **6.26×** |
+| 交叉注意力 | 18.64 s | **6.07 s** | 3.07× |
+| 主机侧 | 2.60 s | **2.13 s** | — |
+| GELU | （在投影里、主机侧） | **0**（在设备上） | — |
+| **一步合计** | **728.02 s** | **158.75 s** | **4.59×** |
+| VAE 解码 81 帧 | 490 s 上下 | **118.57 s** | 4.13× |
+| **墙钟** | **1 218.13 s** | **298.99 s** | **4.08×** |
+
+（成片的 SHA-256 全程是 **`35a27e528802f9a6`** ⇒ **同一个文件**。21 帧 / 1 步那一档全程是
+`da3f9fe54d7100c1`，96×64 / 9 帧 / 4 步的严格 Vulkan 档是 `cb8134e4f8ec7170`。
+逐段的数在 `tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas.step_split.stages`。）
+
+分别是：
+
+1. **注意力的提交粒度**（`src/models/diffusion/wan21/dit.rs`）：Wan 把 query 按
+   **128 个 token 一批**提交，每批只有 **36 个 workgroup**（3 个 query 组 × 12 个头）⇒
+   设备有 48 个多处理器，只用上 36 个，而且每个只有 1 个 block（6 个 warp，12.5% 占用）⇒
+   **注意力慢 2.8 倍**。把一批改成 **4 224 个 token**（1 056 个 workgroup，设备一次跑 96 个
+   ⇒ 十一整波）后：自注意力 **375.06 s → 137.90 s**。
+   ⚠️ 注意这是**提交粒度**，不是 kernel 改动 ⇒ 逐位相同。
+   （`src/vulkan/wan_bench.rs` 里的 bench 量了这条：128 token 6.04 s、256 3.16 s、
+   512 3.07 s、1 024 2.26 s、1 056 2.23 s、2 112 2.29 s、**4 224 2.13 s**、8 448 2.15 s。）
+2. **FFN 的 GELU 在主机侧单线程跑**：默认档上 FFN 的中间量是 **50 亿个元素**，AVX2 路径把
+   `tanh` 逐元素交给 libm ⇒ **单线程 44.12 s**，比整条投影链的设备时间还多 ⇒ 改成按
+   线程池切分（每个元素仍走同一个 `gelu_inplace` ⇒ **位元不变**）⇒ **44.12 s → 12.35 s**
+   （8 线程）。
+3. **打包投影的行批次**：打包的 kernel 对任何批次大小都给同样的数 ⇒ 批次从 128 行改成
+   **1 024 行**（两个 F32 投影保持 128 行，见 TODO-152）⇒ 投影 **200.57 s → 175.23 s**。
+4. **投影的输出过了三遍内存**：设备 → executor 的 staging → 那一批的输出 → 模型的累加器，
+   而且每次调用都把这些向量丢掉（> 32 MiB 的向量还给系统 ⇒ 下次一页一页重新缺页）
+   ⇒ executor 直接写进调用方的缓冲区、模型那侧一直用同一批缓冲区 ⇒
+   **175.23 s → 118.81 s**（21 帧口径 **51.25 s → 35.75 s**）。
+   顺带把「输入/输出有没有 NaN」的检查改成**硬件比较**（一个值的模小于无穷大就是有限的）。
+5. **解码器的卷积 kernel**：原来每个 lane 拿 1 个通道与 32 个 token，输入**一个元素一个元素
+   地聚**（每个元素四次整数除法）⇒ 改成每个 lane 拿 **4 个通道与 8 个 token**（每次乘加的
+   共享内存流量降到四分之一）、tile 的 token 挨在一起（两次向量读）、输入按顺序读、
+   除法每个 chunk 付一次 ⇒ **每秒乘加 0.84 → 1.97 tera**，21 帧口径的解码
+   **105.85 s → 76.04 s**，默认档的 VAE 解码 **390.91 s → 289.76 s**。
+6. **解码器的归一化取指数改成四个值一次**（`src/ops/math/exp_exact.rs`）：几十亿个
+   元素逐个调 libm 的 `expf` 比整条卷积链还贵 ⇒ 改成**平台自己的** `expf` kernel
+   四个值一次（同样的归约、同样的多项式、同样的乘加合并）⇒ **每一位都是库返回的那一位**
+   ⇒ 21 帧口径的归一化 **2.25 s → 1.70 s**、解码 **38.93 s → 37.87 s**，
+   默认档的 VAE 解码 **156.73 s → 140.25 s**。
+7. **解码器的张量走缓冲池**（`src/models/diffusion/wan21/vae.rs`）：探针量出 21 帧口径
+   的解码**分配了 54.7 GB** 的缓冲，分配器把大块还给系统 ⇒ 下一次一页一页重新缺页
+   （约 3.1 GB/s）⇒ 页比卷积还贵 ⇒ **先用 glibc 的 `MALLOC_MMAP_THRESHOLD_=1G` 验证**
+   （解码 **37.87 s → 34.91 s**、成片不变）⇒ **再用缓冲池做掉**（卷积写进调用方自己的
+   缓冲，`conv3d_with_options_into`）⇒ 分配量 **54.7 GB → 0** ⇒ 解码 **37.87 s → 35.01 s**、
+   默认档的 VAE 解码 **140.25 s → 129.66 s** ⇒ **每个值在读之前都被写满** ⇒ 逐位相同。
+8. **FFN 的中间量留在设备上**（`BatchedLinearRuntime::feed_forward`）：中间量是这一步里
+   最宽的张量（每 token 8 960 个值，一步 40 GB），而它在主机与设备之间过了三遍
+   ⇒ 一条命令缓冲里：投影 up 写进 arena、激活在 arena 里就地改写、投影 down 从 arena
+   里读，**只有结果回到主机** ⇒ 主机那份最宽的张量没有了 ⇒ 默认档的投影
+   **84.66 s → 53.54 s**、主机侧的 GELU **22.30 s → 0**（设备的同一个 kernel
+   **4.85 G 值/秒** 对主机的 **0.12 G 值/秒**）、墙钟 **336.89 s → 305.06 s**。
+   ⚠️ **激活必须是主机的那个激活**：设备照抄平台自己的 `tanhf`（**GLSL 的 `fma` 是
+   `x * y + z`，与主机的 `mul_add` 相反**；**设备的 f32 除法不保证正确舍入** ⇒ 改用
+   双精度；**NaN 与无穷按主机算完的样子写出去**）⇒ 逐位对拍（一百万个值 +
+   每个分支边界）**0 处不同** ⇒ 成片逐位不变。
+9. **解码器的卷积 kernel 换 tile**（`shaders/glsl/conv3d_tiled.comp`）：tile 从 32 个
+   token 改成 **64 个**（每个 lane 从 8 个 token 改成 16 个）⇒ **一个 workgroup 的
+   权重读次数减半**；**输出不过共享内存**（lane 直接从自己的寄存器写自己的 token）
+   ⇒ 共享内存 **16 640 B → 8 448 B**（每个多处理器上多放一倍的 workgroup）⇒
+   21 帧口径的设备卷积 **21.61 s → 18.53 s**、默认档的 VAE 解码
+   **128.40 s → 118.57 s**、墙钟 **305.06 s → 298.99 s**。
+   ⚠️ 之前那个 bench 的形状是**自己编的**（输出比输入大四倍，多出来的四分之三的 token
+   取到的是零）⇒ 它量出来的 2.1-2.6 T MAC/s **不代表解码器**；新 bench 用解码器
+   自己的形状，真实的速度是 **1.11-1.65 T MAC/s** ⇒ 改后 **1.47-1.88**。
+   ⚠️ **两处踩过的坑**：`floatBitsToUint(vec4)` 返回的是 **uvec4**，写进一个 uint
+   元素**只写进去四个值里的第一个**；**主机按 `CONV3D_TOKENS` 算 workgroup 数、
+   shader 按 `TOKENS` 算 token 的起点**，两者不一致时设备**只算前一半**。
+
+
+**已经试过并放弃的两条**（都留在这个分支的记录里）：
+
+- **投影 kernel：把每列的四个权重向量提到寄存器**（四个 token 复用）⇒ shared 读降 2.5× ⇒
+  **没有收益**（21 帧 / 1 步，三轮交替：276.12 / 278.22、265.46 / 267.16 s，改后反而略慢 1%：
+  多了 16 个寄存器，occupancy 降了）⇒ **瓶颈不是 shared 读**。
+- **为什么投影的天花板不高**：`precise` 禁止 FMA 收缩 ⇒ 每次乘加两条指令；F32 的带宽是 BF16 的
+  两倍 ⇒ 而官方是 BF16 + FMA ⇒ **在「逐位相同」的契约下，这两条都动不了** ⇒ 剩下的空间
+  （tile 大小、解码摊销）实测都在 10% 以内。
+
+**2026-12-30 合并 main（#492..#511）之后的复核**：base 把 tiled 投影 kernel 大改成多格式
+（Q8_0/Q5_K/Q6_K/Q4_K）⇒ 我们的 64×128 tile **重新落到新版本上**；操作符表里 base 的
+`q8_matmul_cooperative_prefetch` 排在我们的 `attention_online_multi_f16` 前面。⇒ 复核：
+**三个成片的 SHA-256 逐位不变**（§4.95 之后的三个基线原样），分段计时一致（自注意力
+70.18 s、投影 32.48 s、VAE 115.87 s）；全量单测 2863 过 / 7 失败——第 7 个
+`the_two_f32_ggml_dots_are_different_orders` 在 `origin/main` 的干净 worktree 里同样失败
+（aarch64），是 base 带进来的，与本分支无关。开 PR 后 main 又进了 #499（碰
+`src/ops/float.rs` 与 `src/core/thread_pool.rs`）⇒ 又合了一次：三个哈希**仍逐位不变**、
+测试集合一致。详见 COMPLETED_NOTES §4.100。
+
+**2026-12-29 这一轮拿到的第五条**：**投影的 tile 加宽到 128 列**（128 个线程）⇒ 激活的
+读取次数减半 ⇒ 每做一次 MAC 要搬的字节从 0.071 B 降到 0.049 B ⇒ **投影
+35.07 s → 32.01 s（-8.7%）** ⇒ 默认档墙钟 **236.72 s → 234.50 s** ⇒ **一个数都没变**。
+（列加到 256 反而慢 5.9%：共享内存到 40 960 B ⇒ 每个多处理器只放得下两个 workgroup ⇒
+占用率的损失大于省下的读取 ⇒ **128 列是甜点**。）
+
+**2026-12-29 这一轮拿到的第四条**：**投影的 tile 从 32 个 token 加到 64 个** ⇒ 每个权重
+服务的行数翻倍 ⇒ 每列权重的读取次数减半 ⇒ **投影 37.57 s → 35.07 s（-6.7%）** ⇒ 默认档
+墙钟 **239.73 s → 236.72 s** ⇒ **一个数都没变**（三个成片的 SHA-256 与上一条一样）⇒
+共享内存 12 288 B → 16 384 B。
+
+**2026-12-29 这一轮拿到的第三条**：**主机侧的工作全部走线程池** ⇒ 注意力校验的 CPU 参考
+（按头分）与输出的 finite 扫描走线程池 ⇒ **自注意力 76.21 s → 70.31 s**；投影的**偏置加法**
+走线程池 ⇒ **投影 44.08 s → 37.57 s**；Wan 的**逐元素工作**（调制 / layer_norm / rms_norm /
+RoPE / 残差）走线程池，且调制不再每次分配并清零一个 200 MB 的张量 ⇒ **16.21 s → 4.01 s**
+⇒ 默认档墙钟 **265.41 s → 239.73 s（-9.7%）** ⇒ 50 步外推 **1.82 h → 1.61 h**（按墙钟
+1.73 h）⇒ **一个数都没变**（三个成片的 SHA-256 与上一条一样）。
+
+**2026-12-29 这一轮拿到的另两条**：**投影的 tile 从 16 个 token 加到 32 个**
+（`q4_k_weight_only_tiled.comp`）⇒ 每列的权重读被两倍的行摊薄 ⇒ 投影
+**52.75 s → 44.08 s（-16.5%）**；**投影的「值是不是有限」检查走线程池**
+（`all_finite_parallel`）⇒ 21 帧口径的 input 检查 1019 ms → 238 ms、group 桶
+16 820 ms → 6 822 ms。⇒ 两个都**不改数字** ⇒ 三个成片的 SHA-256 与上一条一样。
+
+**2026-12-29 这一轮拿到的一条加速**：**注意力的 query 暂存成 F16** ⇒ 共享内存每 query
+从 512 B 降到 256 B ⇒ 一个 workgroup 能拥有 **80 个 query 而不是 48 个** ⇒ K/V 的读取
+降到 0.6 倍 ⇒ **自注意力 96.02 s → 76.21 s（-20.7%）**、默认档墙钟 **290.06 → 265.41 s
+（-8.5%，含下面两条投影的改动）** ⇒ 50 步外推 **2.17 h → 1.82 h**。⇒ 它是**自己的 pipeline**
+（`attention_online_multi_f16`），别的模型一个字没动 ⇒ 守卫与数字都不变。⇒ 数值契约
+**故意**变了（设备快路径把 query 舍入到 F16）：新的三个基线是默认档
+`017e9f1f8f31616f`、21 帧 `e2162cc621b1005d`、严格 Vulkan 档 `2a7a93ee7e6feaf2`；
+**对齐路径仍是 CPU 路径**（逐位），设备守卫放宽 8 倍（离「坏实现」还有 26 倍）。
+⇒ 成片的 normalized_rmse **0.0054**（门槛 0.03）、cosine 0.99995、41.6% 的像素完全
+相同；全量单测 2806 过 / 6 失败，失败集合逐项一致。详见 COMPLETED_NOTES §4.95。
+
+**2026-12-29 这一轮又排除的三条**（新 main 上实测，成片哈希全程不变）：
+
+先重新量了默认档（832×480 / 81 帧 / 1 步）的分段（`RMI_WAN_STEP_TIME=1`）：去噪一步
+**157.67 s**（自注意力 **96.41 s**、投影 **53.62 s**、交叉注意力 5.52 s、主机侧 2.12 s）
+＋ VAE 解码 **116.67 s** ＋ 前置约 15 s ⇒ 墙钟 **291 s**。50 步时去噪占 97% ⇒ 只有去噪的
+大头有账可算。
+
+1. **注意力：把 `query_stage` 从共享内存去掉、query 直接从 arena 读**
+   （`shaders/glsl/attention_online_base.glsl`）⇒ 共享内存 48 000 B → 23 424 B ⇒ 每 SM 能放
+   2 个 workgroup（occupancy 2×）⇒ **但自注意力 9.58 s → 20.73 s（慢 2.16×）**。
+   ⇒ **query 必须住在共享内存里**：去掉它之后每轮（32 个 key）每 lane 要读 8 个 float 的
+   query ⇒ 与 K/V 的 32 KB/轮 同量级的读取，L1 命中也扛不住。而保留 `query_stage` 时
+   GROUP 的上限就是 (49 152 − 16 384) / 656 = **49 ⇒ 48 已经顶满** ⇒ 共享内存是硬约束。
+2. **投影：打包投影的行批次 4 096 → 8 192**（`PACKED_PROJECTION_ROWS`）⇒ 每步的提交次数
+   减半（默认档 8 块 → 4 块）⇒ 投影 **52.38 s → 51.08 s（-2.5%）**、21 帧口径
+   15.43 → 14.97 s（-3%）⇒ 哈希不变 ⇒ 但收益太小、而 arena 的 input 区域翻倍（+168 MB）
+   ⇒ **不保留**。顺带量出**每次提交约 1.4 ms**（不是以为的 20 ms）：投影的 52 s 是设备计算
+   本身（1536×1536 的 qkv 三投影约 **1.03 T MAC/s**，bench 是 1.5）。
+3. **CFG 批处理：两个分支的自注意力合成一次 dispatch**（`z` 维 = heads × batch，kernel 加
+   4 个 batch 步长；逐位相同的单元测试过）⇒ **自注意力 9.58 s → 10.29 s（慢 7%）**。
+   ⇒ **注意力本来就是带宽受限的**：两个分支同时读两倍的 K/V，同一个 head 的 L2 复用被
+   破坏 ⇒ 填进来的空闲被多出来的带宽吃掉。
+
+**GPU 利用率时间线**（0.4 s 采样 + 日志时间戳对齐）：去噪一步**中位 86%**（均值 69%）、
+**VAE 解码中位只有 66%**（均值 59%）⇒ 设备空转的 34%（约 40 s）**全在 VAE 解码的主机侧**：
+`normalize` 两次（6.99 + 7.13 s）、上采样搬移（9.17 + 1.75 s）、加（1.38 s）与卷积的读写。
+这些**已经多线程 + NEON**，剩下的成本是逐元素的 `expf` 必须与平台 libm 逐位一致
+⇒ 逐位契约下不可动。VAE 的「拼接」（`[CONV-SHAPE]` 的 join 合计 **2.09 s**，21 帧口径）比
+之前估的小一个量级 ⇒ 「拼接 + 写进设备合成一处」那条**不值得做**。
+
+**新查到的一条（投影的批次大小会改数字）**：把投影的行批次从 128 行改成 1 024 行，
+投影从 33.61 s 降到 25.87 s（21 帧 / 1 步，**-23%**），但**成片的 SHA-256 变了**
+（`da3f9fe54d7100c1` → `66770b624b1b597c`）。逐层对拍找到原因：**F32 的两个投影
+（patch embedding 与 head）按「这一批有多少行」选 kernel**（≤ 32 行走
+`float_matmul_small`，它把输入维**按树归约**；更多行走 `float_matmul_tiled`，它
+**按顺序累加**）⇒ 两个 kernel 的最后几位不同 ⇒ **128 行那批的尾巴 16 行走了树归约，
+1 024 行那批的尾巴 144 行走了顺序累加** ⇒ 数字不同。
+⇒ 这条**先不改**：改了就得重建成片哈希基线，而收益只有 5% 左右。⚠️ 但它是共享层的一个
+**真问题**（同一个投影换个批次大小就换答案），要单独立一条。
+
+**要做什么**：
+
+1. **注意力还要再快**：现在 14.61 s（21 帧 / 1 步）⇒ 默认档上约 140 s。它仍然是**访存受限**：
+   每个 workgroup 只处理 48 个 query，却要读整个 K 和 V（32 760 keys × 128 dim × 2 =
+   33.5 MB）⇒ 683 个 workgroup ⇒ **每次调用 23 GB 的 K/V 读取**，算术强度只有 6 MAC/byte ⇒
+   **提高每个 workgroup 的 query 数**能把 K/V 的读摊薄 ⇒ 而每个 query 的计算是独立的 ⇒
+   **归约顺序不变 ⇒ 逐位相同**。⚠️ 拦路的是**共享内存**：48 个 query 的 kernel 已经用了
+   47 872 B，而设备的 `maxComputeSharedMemorySize` 只有 **49 152 B** ⇒ 再加就要动
+   `query_stage`（每个 query 512 B）或 `scores`（每个 query 128 B）的布局 ⇒ **共享 kernel
+   的规矩**。
+2. **注意力 kernel 的其余部分要分清哪些能改**（O(n²)，32 760 token 时它占大头）⇒ 路线有两条：把注意力改写成
+   **QKᵀ + softmax + AV 三步 GEMM**（能复用已有的分块 kernel，而不是自写 fused shader），
+   或者保留 fused 但按块分块并让设备侧的 softmax 与访存对齐 ⇒ **逐位不变**是硬要求
+   （仓库的契约：归约顺序不能变），所以只能选后者能保位元的写法。
+3. **线性层**：设备侧 arena 常驻 722 MiB、静态权重上传 3.31 GB、主机写/读 3.12 / 1.62 GB ⇒
+   看能不能像 PyTorch 那样把权重常驻设备、少上传少回读。
+   ✅ **投影的输出过三遍内存已经改掉**（本分支）：executor 直接写进调用方的缓冲区，
+   模型那侧一直用同一批缓冲区 ⇒ 默认档一步省掉 310 GB 的拷贝，投影 **175.23 → 118.81 s**。
+   ✅ **共享层多了两个入口，旧的入口一个字没改**：`Linear::forward_group_into` 与
+   `LinearExecutor::run_group_into`（**按引用**收缓冲区）—— 只有 Wan 用得上（它要留住
+   缓冲区好复用），别的模型要的是「把缓冲区交给你，写完我不用了」，那正是旧入口
+   `LinearExecutor::run_group` 的语义 ⇒ **直接调用它的 13 个模型文件（aion、audio8、
+   cohere_asr_v2、ming_image、flung、gemma4、hy_simulmt ×2、lfm3、minicpm5_moe、
+   motubrain2、qwen3、yue2）一行没动**，共享层的改动是**纯增量**。
+   ⇒ **三份收益不是人人都拿到**：去掉 staging 中转那一遍（设备路径上的整块输出 memcpy）
+   **人人有份**；「缓冲区跨调用复用 ⇒ 不再每次新建/丢弃/重新缺页」**只有 Wan 有**
+   （别的模型仍然每次 `vec![0.0; rows * n_out]` 新建 ⇒ 超过 32 MiB 的照样还给系统）。
+   ⚠️ **剩下的**：别的模型要拿到第二份，就得改成用按引用的入口并自己持有缓冲区 ——
+   那是逐个模型的改动，不在这个分支里（TODO-153）。
+4. **VAE 卷积**：cuDNN 级的卷积 ⇒ 可试把 VAE 的 1×1 与 3×3 卷积改写成 GEMM 形式走我们的分块 kernel。
+   ✅ **卷积 kernel 本分支已经重写两次**（`shaders/glsl/conv3d_tiled.comp`）：第一次是
+   每个 lane 拿 4 个通道与 8 个 token、tile 的 token 挨在一起、输入按顺序读、除法每个
+   chunk 付一次 ⇒ 每秒乘加 **0.84 → 1.97 tera**；第二次是 **tile 换成 64 个 token、
+   输出不过共享内存** ⇒ 解码器的真实形状上 **1.11-1.65 → 1.47-1.88 T MAC/s**、
+   默认档的 VAE 解码 **128.40 s → 118.57 s**。
+   ⚠️ **剩下能做的**（这一轮重新量过）：
+   - **换 tile 这件事只有配合「输出不过共享内存」才有收益**：单独把 tile 改成 64 个
+     token、而输出仍走共享内存时，共享内存从 8 448 B 涨到 16 640 B ⇒ **一点收益都没有**
+     （每个多处理器上能放的 workgroup 少了一半）；
+   - **双缓冲**（把下一批的取数与这一批的乘法叠起来）要多 4.4 KiB 共享内存 ⇒ 占用从
+     11 个 block 掉到 7 个 ⇒ **实测更慢** ⇒ 要先想清楚怎么把共享内存压下去；
+   - **每个 lane 8 个通道**要 64 个累加器 ⇒ 寄存器压力 ⇒ **实测慢 1.5 倍**；
+   - **剩下的时间里约 35% 是权重的取数**（权重每个 workgroup 重读一遍）⇒ 靠更大的
+     token tile 摊薄，而更大的 token tile 又要求更多累加器 ⇒ **同一个矛盾**；
+   - **取数（gather）本身是剩下的一大块**：把取数换成常量读，21 帧口径的 stage3 卷积
+     从 0.211 s 降到 0.177 s（**-16%**）⇒ 下一步是把取数的整数运算摊薄（边界判断、
+     下标递推），而不是改 tile；
+   - **head 那次卷积（96→3）是浪费的**：kernel 按 64 个输出通道算，3 个通道的那次有
+     **95% 的乘加是白算的**（21 帧口径 0.101 s）⇒ 给小输出通道数单独一条路径。
+5. **验收**：任何 kernel 改动都要过**全量 lib 测试 + 44 个 Vulkan 测试（串行）**，改前改后失败集合
+   必须逐项一致；Wan 的成片**逐位不变**（MP4 的 SHA-256 相同）；默认档的逐检查点比对
+   （45/45）要重新跑一遍。
+6. **目标**：定一个可接受的口径再动手（例如默认档 50 步 ≤ 2 小时，即相对官方慢 < 3×）。
+   ⚠️ 当前的口径：默认档 50 步外推 **约 2.25 h**（相对官方慢 ~3.1×）；下一步的大头是
+   **自注意力（97.01 s）**、**VAE 解码（128.40 s）** 与 **投影（53.54 s）**。
+   ⇒ **VAE 解码**里剩下的 128.40 s（21 帧口径拆开）：卷积的设备时间 **23.23 s**
+   （**已经到 kernel 的 bench 速度** 1.85-2.56 tera 乘加/秒，再快要改 kernel）、
+   **读回 1.57 s** 与**写进设备 1.25 s**（都改成多线程拷了）、**拼接 3.98 s**、
+   **主机侧的归一化约 4.85 s**、上采样的搬移约 4.2 s ⇒ 默认档上大约是
+   **86 / 6 / 5 / 15 / 18 / 15 s**。
+   ⇒ **拼接 + 写进设备**可以合成一处：让主机侧归一化**直接写进设备的 arena**，
+   历史那几帧再拷进去 ⇒ 一份中间张量都不用建（默认档约 20 s）。
+   ⇒ **设备 kernel 都在峰值的四分之一**：用 FMA 探针量出这台设备的浮点峰值约
+   **8.6 tera FMA/s**，而卷积 kernel 是 **2.38**、注意力 **2.04**、投影 **约 2**
+   ⇒ **还有三到四倍**，但还没找到卡在哪（试过的：投影的寄存器 tile、软件预取、
+   注意力的 3 warp × 16 query，全都没有赢）。
+   ⇒ **主机侧的线程数**：默认档上主机侧那几段是**设备闲着的**，所以给模型的线程数
+   比语言模型解码那一档多更好（本机 20 核：`--threads 16` 比 `--threads 8` 让 21 帧
+   口径的一步 **42.9 s → 38.4 s**）⇒ CLI 的默认 `DEFAULT_THREAD_CAP=8` 是按语言模型
+   解码的曲线定的，视频路径要不要另定一个，是**待定的策略问题**。
+
+6. **注意力的 key 改成和 value 一样取**（`shaders/glsl/attention_online_base.glsl`）：
+   原来一个线程取一个 key 的四个连续维度，但**分四次读**，而且那个循环编译器展不开
+   ⇒ 改成一次读四个连续维度，共享内存里的 key 每 128 维留一个空位（写的时候摊到不同的
+   bank 上），query 与 score 也按向量放 ⇒ 自注意力 **137.84 s → 97.17 s**，
+   bench 上 4 224 token 那一档 **2.133 s → 1.454 s** ⇒ **归约顺序没动** ⇒ 逐位相同。
+7. **设备的结果改成用硬件比较查非有限值**（`src/ops/float.rs`）：逐元素扫 ⇒ 四个值一次
+   ⇒ 解码器中间块那个注意力**只查三行**（一百万次乘加以上）⇒ VAE 解码
+   **289.76 s → 235.92 s**。
+8. **激活的 tanh 改成四个值一次跑平台自己的 kernel**（`src/ops/math/tanh_exact.rs`）：
+   FFN 的中间量在默认档上是**一百七十亿个元素**，逐元素的库调用比整条投影链还贵
+   ⇒ kernel 就是库的那个（同样的归约、同样的多项式、同样的乘加合并），分支变成掩码
+   ⇒ **每一位都是库返回的那一位** ⇒ GELU **44.42 s → 23.61 s**。
+9. **解码器拼出来的张量整趟解码共用一块缓冲**（`src/models/diffusion/wan21/vae.rs`）：
+   最宽的卷积要九百兆字节，每次拼一次就重新缺页一遍 ⇒ VAE 解码 **235.92 s → 175.30 s**。
+10. **打包投影的行批次改成 4 096 行**（`src/models/diffusion/wan21/dit.rs`）：bench 量的是
+    一千零二十四行 **1.5 tera MAC/s**、四千行 **1.8**，而每一趟的来回也随行数变少
+    ⇒ 投影 **99.02 s → 91.16 s** ⇒ **打包 kernel 对任何批次给同样的数** ⇒ 逐位相同。
+11. **主机与设备之间的拷贝用主机的线程做**（`src/vulkan/ops.rs` 的 `copy_bytes` /
+    `copy_f32_into`）：arena 在统一内存的设备上是主机可见的，所以设备算出来的每个数
+    都是主机拷过去的 ⇒ 一个线程每秒搬约 4 GB、十六个线程搬约 20 GB ⇒ 21 帧口径的
+    读回 **7.68 s → 1.57 s**、写进设备 **2.80 s → 1.25 s** ⇒ 解码 **48.48 s → 42.48 s**、
+    默认档 **175.30 s → 156.73 s** ⇒ **字节还是那些字节、还在那些位置** ⇒ 逐位相同。
+
+**关联**：TODO-141（CFG 批处理）、`docs/develop/COMPLETED_NOTES.md` §4.69 / §4.70 / §4.71 /
+§4.74 / §4.75 / §4.76 / §4.77 / §4.78 / §4.79、`docs/develop/WAN21.md`、报告
+`tools/oracle/wan21/q4_k_tiled.json` 的 `default_canvas` 段。
+
+### TODO-152: F32 投影的答案取决于「这一批有多少行」—— 同一份权重换个批次就换数字
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-24 在 NVIDIA 机器上优化 Wan 的投影时撞出来）
+
+**现象**：`record_transposed_float_matmul_rows` 按**这一批的行数**选 kernel：
+`token_rows <= 32 && n_out <= 4096` 走 `float_matmul_small`，否则走 `float_matmul_tiled`。
+两个 kernel 求的是同一个和，但**归约顺序不同**：
+
+- `float_matmul_tiled.comp`：每个 lane 负责一组列，**按 k 的顺序**用 FMA 累加
+  （没有跨 lane 的归约）；
+- `float_matmul_small.comp`：32 个 lane 各拿一段 k，累加完再**按树归约**。
+
+⇒ **同一个投影、同一份权重、同一个输入，只要换一批的行数（跨过 32 这个界），最后几位
+就会不同**。实测：Wan 的默认档把 executor 的行批次从 128 改成 1 024，成片的 SHA-256 从
+`da3f9fe54d7100c1` 变成 `66770b624b1b597c`（21 帧 / 1 步）⇒ 差异出在**尾巴那一批**
+（128 行那批的尾巴是 16 行 ⇒ 走树归约；1 024 行那批的尾巴是 144 行 ⇒ 走顺序累加）。
+
+**为什么重要**：仓库的契约是「设备与 CPU 逐位相同」，而这里**设备自己跟自己都不相同**
+⇒ 任何依赖「同一段权重、同样输入 ⇒ 同样输出」的推理（比如 KV cache 的复用、批处理的
+拼接、跨步的增量）都会踩到这条。Wan 现在只是**恰好**每次都用 128 行（`PROJECTION_ROWS`），
+所以它的基线哈希是稳的；但这个稳定性是巧合，不是设计。
+
+**要做什么**：
+
+1. **先定口径**：两个 kernel 哪个是「对的那个」？`float_matmul_tiled` 的顺序累加与 CPU
+   的 `dot_f32` 同序 ⇒ 看起来它更接近 CPU 的契约 ⇒ 那么 `float_matmul_small` 就是偏离的
+   那个 ⇒ 要么让它也按顺序累加（32 个 lane 各拿一段、但**按 k 的顺序串起来**），要么在
+   ≤ 32 行时也用 tiled kernel。
+2. **核对 CPU**：用现成的 `projection_matches_cpu` 对两个 kernel 各对拍一次，确认哪个与
+   CPU 一致（现在只有 BF16 权重走这条核对，F32 权重没有）。
+3. **改完之后**：Wan 的成片哈希要重建基线（§4.71 那套 45/45 的逐检查点证据也要重跑），
+   仓库里所有记着 Wan 成片哈希的地方都要更新。
+4. **收益**：把批次放大（1 024 行）本身能让 Wan 的投影快 23%（21 帧 / 1 步：33.61 s →
+   25.87 s），但要先解决这条。
+
+**关联**：TODO-151（Wan 的速度差）、`docs/develop/COMPLETED_NOTES.md` §4.74、
+`shaders/glsl/float_matmul_small.comp`、`shaders/glsl/float_matmul_tiled.comp`、
+`src/vulkan/ops.rs` 的 `record_transposed_float_matmul_rows`。
+
+### TODO-153: 别的模型还没拿到「缓冲区跨调用复用」那一份收益 —— 先量，再改
+
+**状态**：⚠️ 待量。（2026-12-28 在 Wan2.1 设备路径那一轮收尾时带出）
+
+**背景**：这一轮把投影的输出**直接写进调用方的缓冲区**，共享层为此多了两个入口
+（`Linear::forward_group_into` 与 `LinearExecutor::run_group_into`，**按引用**收缓冲区），
+而**旧的那两个入口一个字没改** ⇒ 直接调用 `run_group` 的 13 个模型文件一行没动
+（aion、audio8、cohere_asr_v2、ming_image、flung、gemma4、hy_simulmt ×2、lfm3、
+minicpm5_moe、motubrain2、qwen3、yue2）。
+
+⇒ **但三份收益不是人人都拿到**：
+
+| 收益 | 谁拿到了 |
+|---|---|
+| ① 去掉 executor 内部 staging 中转那一遍（设备路径上整块输出的 memcpy） | **人人有份** |
+| ② 模型侧累加器那一遍（Wan 分块拼接才有） | 只有 Wan |
+| ③ **缓冲区跨调用复用 ⇒ 不再每次新建/丢弃/重新缺页** | **只有 Wan** |
+
+③ 的门槛是**单次投影输出 > 32 MiB**（glibc 的 mmap 阈值上限）：小于它，分配器把那块
+留在堆里，下一次直接复用 ⇒ 没有「还给系统、再一页一页重新缺页」的问题。
+
+**已经能确定的两头**：
+
+- **LLM 形状的那些不是问题**：它们的投影按块走（`qwen3` 的 executor `max_rows` 就是
+  `PROJECTION_ROWS = 128` 行 ⇒ 宽度 4096 时单次输出 **2 MiB**，离阈值差一个数量级；
+  `hy_simulmt`、`audio8` 是逐 token 的，`cohere_asr_v2` 按 executor 的 `max_rows` 分块）
+  ⇒ **不必改**。
+- **扩散形状的那些是候选**：`ming_image` 一次投影的 rows 是**全部 token**、宽度是模型
+  宽度 ⇒ 很容易越过阈值（本机没有它的权重 ⇒ 量不了 ⇒ 就是下面第 1 条要量的）。
+
+**要做什么**：
+
+1. **量**：对每个直接调用 `run_group` 的模型，算出它**单次调用**的投影输出字节
+   （分块后的行数 × `n_out` × 4），列出越过 32 MiB 的那些。本机有权重的是 audio8、
+   cohere_asr_v2（Search-ASR）、hy_simulmt（Hy-MT3）、minicpm5_moe、qwen3（Qwen3.8/4）、
+   yue2；**aion、flung、gemma4、lfm3、ming_image、motubrain2 的权重本机没有** ⇒
+   要么在有它们的机器上量，要么按它们的配置上限算。
+2. **改**：越过阈值的那些，改用按引用的入口（`run_group_into` / `forward_group_into`），
+   并**让模型自己持有那批缓冲区**（像 Wan 的 `Buffers` 那样跨调用复用）⇒ 少一遍缺页。
+3. **注意**：这是**逐个模型**的改动，不是一个共享层的改动 ⇒ 每个模型都要自己验一遍
+   （那 13 个模型的输出哈希本机没有基线 ⇒ 先记基线再改）。
+
+**关联**：TODO-151（那三份收益的账）、`docs/develop/COMPLETED_NOTES.md` §4.75。
+
+### TODO-154: MiniCPM-o 4.5 的对齐和实时验证
+
+参考[独立对照与实测](../../tools/oracle/minicpmo/validation.md)和[使用说明](MINICPMO.md)。以下各项仍需验证或实现。
+
+- 定位 Q4_K_M 原始语言隐藏行相对 L2 超过 0.05 的来源，以及 Q8_0 在 CPU 上首个语音码与参照分叉的原因。继续比较有图像和参考音时的双工决策与句尾截断。
+- 逐档验证 Q4_K_M、Q8_0 以外的语言权重。原始完整 safetensors 尚无运行时加载器。
+- 在 Apple M3 Max 之外验证 Vulkan 设备路径和性能。评估 TTS 解码、音高、激励和波形重建剩余的 CPU 工作。
+- 补充真实麦克风、扬声器和视频连续采集的测试，验证回声消除和自动打断。两次不限速回放曾触及麦克风队列上限，需用长会话复测流控和取消延迟。
+- 扩充音色复刻的说话人与录音环境。现有相似度检查只用了两个本地合成音的短句。
+
+
+### TODO-142: dots.scribe-mini 的解码约束与量化都还缺
+
+**状态**：⚠️ 部分已还，其余未排期。（2026-12-24 的 dots.scribe-mini 适配收尾时
+带出；协议、转换器、CLI 与 HTTP 路线已落地，见
+`docs/develop/DOTS_SCRIBE.md`）
+
+**已还的：JSON 语法约束**（2026-12-27，下面第 1 条）。上游把答案的 schema 编译成
+XGrammar 语法再遮蔽 logits；引擎这一侧把它做成**字节级 DFA**（`grammar.rs`）：
+答案的每一个字节都过一遍自动机，一个状态一张词表掩码，掩码按状态缓存。上游钉的
+`xgrammar==0.1.33` 在 Windows 上有轮子，装进 `models/.venv` 就能当**对照**用——
+引擎的掩码与它的**逐位相同**（见下面的「怎么确认」）。dots.scribe 这一路默认
+开着，`--no-json-grammar` 关掉。
+
+**已还的：防复读**（2026-12-26，下面第 2 条）。上游的 `TextGuard` 逐条搬进
+`src/models/dots_scribe/guard.rs`，接在解码循环新增的一个**可选** logits 钩子上
+（`Qwen3Session::generate_with_asr_trace_and_processor`；其它调用方全传 `None`，
+数字不变）；dots.scribe 这一路默认开着，`--no-text-guard` 关掉。
+
+**怎么确认搬对了**：期望值全部来自上游自己的代码，不另写第二份实现——手挑的
+边界用例逐个钉死，再加 400 条随机回答（35 629 个 token、7 693 次处罚）逐步对比
+（`tools/oracle/dots_scribe/guard_cases.txt`）。然后做一遍**变异检查**：把移植
+故意改错 19 处，测试必须报错——第一版漏了 4 处真漏洞（16 token 的长模式、只看
+最近 48 个 token 的窗口、第三个片段写到和第二个一样长就停、三个 token 的
+顺序），补完才收（19 处里 17 处被抓，剩下 2 处是改了也不变的等价变异）。
+
+**语法约束的对照**（2026-12-27）：上游的 `xgrammar==0.1.33` 装进 `models/.venv`
+（`tools/oracle/dots_scribe/requirements.txt`），拿它自己编出来的语法当标准：
+* **521 条整串**逐字节对（`grammar_cases.txt` 的 `S` 行：XGrammar 接受前几个
+  字节、整串是不是一个完整答案）；
+* **193 条合成用例**（`T`/`E` 行）：真实词表里没有的 token——半个多字节字符、
+  过长编码、含 NUL 的 token——问 XGrammar 允不允许；
+* **125 次游走、7 859 步**（`W` 行）：每一步 XGrammar 的掩码与引擎的**逐位相同**
+  （掩码的 SHA-256）；
+* 变异检查：把移植故意改错 19 处，18 处被抓（剩下 1 处在只有分词器的那条路径上，
+  由上面的游走回放抓住）。
+
+**实测**：正常录音开/关 guard 的答案逐字节相同、一次不触发；一段 40 遍
+「buffalo」的录音，关 guard 时贪心解码停不下来（3000 token 预算跑满，553 秒，
+答案不闭合、0 个片段），开 guard 47 秒出一份合法转写。代价：音频里真的在重复
+时，转写会提前收尾（40 遍只留 25 遍）——这是上游的设计取舍。数字见
+`tools/oracle/dots_scribe/validation.md`。
+
+**现象**：`dots.scribe-mini` 的答案是一个 JSON 对象，上游在**解码**上还有
+两件引擎做不到的事：
+
+1. **XGrammar 的 JSON 约束**——上游把答案的 schema 编译成 XGrammar 语法，
+   用它遮蔽 logits（`dots_scribe/mini_decoding.py` 的
+   `xgr.contrib.hf.LogitsProcessor`）。仓库的 venv 里没有 XGrammar，引擎也
+   没有「语法约束采样」这个东西。
+2. **防复读**——上游的 `TextGuard` 是一个 logits processor：它在 `text`
+   值里看到重复的后缀就把下一次出现的概率压下去；它还压掉「第三个完全
+   一样的片段」。~~引擎的贪心解码没有 logits processor 的钩子。~~ **已还**
+   （见上）。
+
+⇒ 没有 XGrammar，引擎这一路的答案**可能不是合法 JSON**（`strict_json_ok`
+会是 `false`）。对拍时 XGrammar **两侧都关着**，所以对拍比的是模型行为，
+不是解码器差别。
+
+**还欠的**：
+
+1. **语法约束采样**（引擎侧）——仓库里没有任何「按语法遮蔽 logits」的原语。
+   要做的话，最小的形状是一个**增量式**的 JSON 状态机：每步给合法 token
+   集合打掩码。XGrammar 是现成的实现，但它是 Rust 侧没有的 Python 依赖；
+   自己写一个 JSON 子集的增量状态机是可做的（上游的 schema 只用对象、
+   数组、字符串、数字、整数五种类型），但要接进 `src/ops/generation_runtime.rs`
+   的采样路径。
+2. **防复读**（引擎侧）——比第 1 条小得多：一个「最近 48 个 token 里某个
+   token 出现 12 次以上就罚它」+「最近 16 个 token 是某个短模式的 3–4 次
+   重复就罚它」的 logits 处理器。仓库的采样路径需要一个新的钩子。
+3. **量化档**——上游只发布 BF16。
+   - **Q8_0：已量**（2026-12-26）。`--quant q8_0` 第一次真跑：文本塔
+     4.07 GB → **2.17 GB**，音频塔 642 MB → **356 MB**。三段录音上主机的答案与
+     BF16 档**逐字节相同**，设备上的答案与主机**逐字节相同**（音频塔也走
+     设备）；空载下 CPU **更快**（7.17 s 的录音 15.8 s，BF16 是 25.2 s）。
+     音频嵌入与 BF16 档差 **1.5%**（相对 L2）——那是量化本身，不是缺陷。
+     逐条的数字在 `tools/oracle/dots_scribe/validation.md`。
+     **这一档还没量的**：HTTP、`--compute auto`、中文、长录音。
+     顺带记一条教训：和编译抢着 CPU 量出来的耗时是**反的**（Q8_0 读成
+     52.8 s、BF16 43.0 s）——量耗时必须在空载下量。
+   - **Q4_K_M**：转换器没有 k-quants，还没接。配方照 ACE-Music 那条
+     （见 TODO-140 第 3 条）。
+4. **长录音**——上游的上下文是 81 920 token（音频、时间标记、提示词与输出
+   共享），默认输出预算 22 000 token；仓库的 CLI 默认 `--max-tokens` 远小于
+   那个数，长会议需要显式给。
+5. **设备路径**——文本塔在设备上（仓库既有的 `qwen3vl` 设备会话），音频塔的
+   Transformer 与 projector 也走设备（卷积栈留在 CPU 上，答案逐字相同，详见
+   [`QWEN3_ASR.md`](QWEN3_ASR.md) §4.8）。输出预算在设备上**不再是硬上限**了：F16 那一档的 KV 缓存按**层**
+   分到 arena 之外的 buffer 里（arena 只剩注意力的分数与激活，**不再随容量增
+   长**），剩下的上限是**显存**（RTX 3060 Ti 上 `--max-tokens` 60 000 **通**，
+   70 000 报 `Out of GPU memory`；上游的默认预算 22 000 当然装得下）。`--kv-cache
+   f32` 那一档仍在 arena 里，上限还是 ≈ 17 600（见
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §3.27）。
+
+上面第 1、2 条**已经还了**（2026-12-26/27，见上面的「已还的」两段）：防复读是
+`guard.rs`，JSON 语法约束是 `grammar.rs`（上游那份 schema 的字节级 DFA，接在
+同一个 logits 钩子上、排在防复读之后，与上游的 processor 顺序一致；它只管
+dots.scribe 这一族的 schema，不是通用的「按语法采样」原语）。两条都默认开着，
+各有一个 `--no-text-guard` / `--no-json-grammar` 可以关掉。
+
+**关联**：`src/models/dots_scribe/`（协议层；`guard.rs` 是防复读、`grammar.rs` 是语法约束）、
+`src/ops/generation_runtime.rs`（采样路径）、
+`src/app/asr/dots_scribe.rs`（CLI）、`src/app/server/mod.rs`（HTTP）、
+`tools/converter/dots_scribe/`（转换器）、
+`tools/oracle/dots_scribe/`（对拍）、TODO-140（Q4_K_M 的配方）、
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §3.27（设备 arena 的容量上限）。
+
+### TODO-147: VoxCPM2 合成延迟与长句停点
+
+2026-12-16 在 Apple M4（16 GiB，4 线程）用 `3640eac`、BF16、10 步、
+seed 123 跑 `greeting`。关闭跟踪后，16 块音频共 2.56 秒，HTTP WAV 热请求
+两次均值为 CPU 21.55 秒、Vulkan 10.87 秒。按耗时除以音频时长计算，
+实时率分别为 8.42 和 4.25，持续实时合成需要降到 1 以内。
+
+- [ ] **先测扩散循环的同步开销。** 每块的第一个 Euler 步跳过模型求值，余下
+      9 步各调用一次 [`Dit::predict`](../../src/models/voxcpm2/network.rs)，依次执行
+      输入投影、DiT 主干和输出投影。
+      [设备路径](../../src/models/voxcpm2/network/transformer/device.rs)每段都提交并读回，
+      CPU 拼接两路输入、截取输出并做 CFG 和 Euler 更新。仅这三段就有
+      16 × 9 × 3 = 432 次提交，生成阶段共 655 次。主干每次读回 22 行，
+      输出投影只用每路的最后 4 行。先计时区分计算与等待，再试把两次投影、
+      输入拼接和主干放进同一命令缓冲区，只读回两路预测。若同步等待仍占大头，
+      再将 CFG 和 Euler 更新留在设备上。用端到端耗时验证收益，提交次数占比
+      不能直接推算耗时占比。
+- [ ] **分开测解码和冷启动。** [AudioVAE](../../src/models/voxcpm2/mod.rs)
+      在 CPU 上解码，流式路径每块同步调用 `decode_chunk`。测首块延迟和整段
+      解码耗时，再决定是否将卷积移到设备。另测权重转置、上传和 KV 分配，
+      严格 Vulkan 启动需准备约 4.28 GB 静态数据，短句 `natural` 的单次 CLI
+      含加载耗时 9.85 秒，高于 CPU 的 6.52 秒。复用权重只惠及后续请求。
+- [ ] **优化时保留独立生成对照。** `journey` 第 7 块的语义差异与 FSQ 第 243 列
+      （从 0 起）变化一档吻合。生成的音频块会作为下一步输入，舍入误差可能
+      逐步放大。官方在 48 块停止，CPU 为 47 块，Auto 和 Vulkan 为 49 块，
+      每块相差 160 毫秒。**这组块数是 Apple M4 的记录，换主机会变**：
+      2026-12-26 在 x86-64（Intel Core Ultra 5 125H）用同一份 BF16 权重重跑
+      `greeting`，官方与 Auto、Vulkan 都是 16 块，**CPU 是 15 块**——分叉点在
+      第 7 块（前 6 块的语义相对误差约 1.2e-07，第 7 块跳到 7.3e-03，
+      正是那次 FSQ 档位翻转），随后逐块放大，第 14 块的停止判定翻转。
+      同一台机器上逐块回放官方历史的 16 块时，CPU 的潜变量相对 RMSE 是
+      4.81e-05、Vulkan 是 3.42e-05，停止判定零分歧 ⇒ 分叉来自自由生成时的
+      单次离散翻转，不是实现错误。先对照量化前的值与舍入边界，再用相同历史
+      逐步重放定位误差。`greeting` 的设备路径也要复查潜变量和停止分数。沿用
+      [原容差和完整长度检查](../../tools/oracle/voxcpm2/validation.md#longer-speech)，
+      单步重放通过后仍须验证独立生成，不能裁剪波形或放宽阈值。
+
+按[计时说明](../../tools/oracle/voxcpm2/README.md#timing)分别跑 `--case natural`
+和 `--case greeting`，对比 CPU、Auto、严格 Vulkan 的单次 CLI、服务首请求、
+后续 WAV 和流式整段耗时。另开跟踪核对[提交与传输计数](../../tools/oracle/voxcpm2/performance.json)。
+
+### TODO-149: Qwen3 的设备 decode 只跑到显存的 10% —— Q8_0 投影核在宽输出上塌了
+
+量屏障的时候量出来的东西比屏障本身大得多。
+
+#### 事实一：decode 的字节率只有显存的 10%
+
+Qwen3-0.6B（1024 宽 / 28 层 / n_ff 3072 / Q8_0 权重）的 decode 每 token 要读
+**整份权重**：
+
+| 每层 | 权重个数 |
+|---|---|
+| QKV（1024 → 16×128 + 8×128 + 8×128） | 4.19 M |
+| AttnOut（2048 → 1024） | 2.10 M |
+| GateUp（1024 → 2×3072） | 6.29 M |
+| Down（3072 → 1024） | 3.15 M |
+| **每层合计** | **15.73 M** |
+
+28 层 = 440 M 个 Q8_0 权重 = **468 MB**（head 不在设备上，见下）。
+RTX 3060 Ti 上实测 GPU 时间 **15.1 ms/token** ⇒ **31 GB/s**。
+这张卡的峰值是 448 GB/s，一次普通顺序读能拿到 ~300 GB/s ⇒ **设备 decode 只跑到
+可达到的 10%**。CPU 那边同样这些字节要 25.4 ms/token（18 GB/s，走系统内存），
+所以设备只有 CPU 的 **1.7 倍**字节率，而显存的带宽是主机内存的十几倍。
+
+⚠️ **「10%」是这张卡（RTX 3060 Ti）的数字，不是设备的**（2026-12-28 补）：
+同一个形状在 NVIDIA 独显机器上能跑到 **153–351 GB/s** ⇒ 落差来自**这张卡的 L2 装不下
+那几 MB 权重**（事实三 + 事实十）⇒ 换一张卡结论就要重测。
+
+#### 事实二：越宽的投影，字节率越差（同一个核）
+
+微基准（`vulkan_q8_projection_kernels_on_the_decode_shapes`，rows=1，64 次
+dispatch 取最小；三个核各量一遍）：
+
+| 形状 | 权重 | cooperative（decode 用的） | row | tiled（prefill 用的） |
+|---|---|---|---|---|
+| 1024 × 1024 | 1.11 MB | 13.0 µs（86 GB/s） | 44.8（25） | 48.3（23） |
+| 1024 × 2048 | 2.23 MB | 19.7 µs（113 GB/s） | 63.9（35） | 77.0（29） |
+| 1024 × 3072 | 3.34 MB | 160.6 µs（**21 GB/s**） | 502.4（7） | 615.0（5） |
+| 1024 × 4096（QKV） | 4.45 MB | 365.1 µs（**12 GB/s**） | 967.6（5） | 952.8（5） |
+| 3072 × 1024 | 3.34 MB | 165.1 µs（20 GB/s） | 365.1（9） | 460.4（7） |
+
+**cooperative 是三个核里最快的，decode 已经用它了** ⇒ 换核不是答案。
+按模型算：**QKV 那一次投影 365 µs × 28 层 ≈ 10.2 ms，就是 15.1 ms 里的 68%。**
+
+#### 事实三：断崖在**工作集**，不在列数
+
+| 形状 | 列数 | 权重 | 字节率 |
+|---|---|---|---|
+| 256 × 4096 | 4096 | 0.35 MB | 73 GB/s |
+| 512 × 4096 | 4096 | 0.70 MB | 118 GB/s |
+| 1024 × 2048 | 2048 | 2.23 MB | 113 GB/s |
+| 1024 × 3072 | 3072 | 3.34 MB | **21 GB/s** |
+| 2048 × 2048 | 2048 | 4.45 MB | **9 GB/s** |
+| 3072 × 1024 | 1024 | 3.34 MB | **20 GB/s** |
+
+列数一样（4096）而工作集小 ⇒ 快；工作集一样而列数不同 ⇒ 一样慢。
+断崖在 **2.2 MB 与 3.3 MB** 之间 —— 那是 L2 装不装得下权重的地方。
+装得下时是 113–118 GB/s（**这已经是核自己的天花板，不是 L2 的**）；
+装不下时掉到 9–21 GB/s（DRAM + 扇区浪费）。
+
+⇒ 两个独立的损失：**核的天花板只有 ~120 GB/s**（离 L2 能给的差一个量级），
+**装不进 L2 时再掉一个量级**。
+
+#### 事实四：**同步要分两种核看**（2026-12-16 补测）
+
+同一个形状、同一个屏障，只换核（`q8_decode_shapes_layouts_and_kernels`，
+64 次 dispatch 取最小，单位 µs，括号里是 GB/s）：
+
+| 形状 | native+cooperative（decode 在用） | native+row | transposed+row |
+|---|---|---|---|
+| 1024 × 1024 | 12.2（92） | 45.7（24） | 31.2（36） |
+| 1024 × 3072 | 150.7（22） | 381.0（9） | 160.0（21） |
+| 3072 × 1024 | 190.3（18） | 440.0（8） | 207.4（16） |
+| 1024 × 4096 | 374.9（12） | 907.0（5） | 366.3（12） |
+
+**三个核的结果逐位相同**（布局与核都只改字节的位置，不改算术 ⇒ 数值不变，
+这条门过了）。
+
+把屏障去掉（结果会错，只量时间）：
+
+| 形状 | cooperative | native+row | transposed+row |
+|---|---|---|---|
+| 1024 × 1024 | 8.0 | 10.6 | **4.6** |
+| 1024 × 3072 | 110.6 | 37.5 | **20.0** |
+| 3072 × 1024 | 104.2 | 25.4 | **12.7** |
+| 1024 × 4096 | 310.8 | 73.0 | **45.7（96 GB/s）** |
+
+⇒ **两个核各缺一半**：
+
+- **row 核能填满显存**（96 GB/s，7 倍），但**填不满是因为屏障**：
+  屏障把上一次 dispatch 的权重读**排干**了，下一次 dispatch 只能从空的
+  内存管线起步。换成 arena 范围的 buffer barrier 只从 365 µs 降到 323 µs
+  ⇒ **排干是驱动的屏障语义给的，不是范围给���**（`RMI_VULKAN_BARRIER=arena`）。
+- **cooperative 核不被屏障影响**（403 vs 404 µs）⇒ 它**自己就填不满**：
+  一次 dispatch 2048 个 workgroup 也不够把 DRAM 打满。
+
+⇒ ⇒ **想要 96 GB/s，两个条件缺一不可**：① 读要连续（transposed 布局，
+仓库里已经有了）；② 相邻 dispatch 的权重读要能重叠（**屏障不让**）。
+
+#### 事实五：仓库里已有的 transposed 布局在 decode 上**没有**收益（2026-12-16）
+
+`RMI_GPU_Q8_TRANSPOSED=1` 端到端跑 Qwen3-0.6B（64 token，greedy，F32 KV）：
+
+| 布局 | 生成速度 |
+|---|---|
+| native（默认） | 54.0 / 55.0 t/s |
+| transposed | 54.7 / 55.4 t/s |
+
+⇒ **没有差别**，与上面的表一致：开了 transposed 之后 decode 走的是
+`q8_matmul_transposed`（row 核），它比 cooperative 核**并行度低得多**
+（1024×4096 上 64 个 workgroup vs 2048 个）⇒ 连续读的好处被并行度的损失
+吃掉了。而 transposed 布局是**按 64 行分块**的，cooperative 核一个 warp
+读的是**一行**的 32 个块 ⇒ 两者的寻址方式不兼容 ⇒ **transposed 布局
+配不上 decode 现在用的核**。
+
+⇒ **教训**：transposed 布局是为 row/tiled 核设计的（它把 64 行放在一起），
+cooperative 核要的是「一行自己的块挨在一起」⇒ **那是 split 布局
+（数据 32 字节一块连续 + scale 单独一个数组）**，两者不是一回事。
+
+#### 事实六：四个"看起来该赢"的改法都**量过了，没测出收益**（2026-12-16）
+
+⚠️ **先说量法的散布**：同一份代码、同一张卡，**跑两遍能差 1.5–2 倍**
+（GPU 的时钟爬坡 + 一次提交里 dispatch 的条数都会影响）。
+⇒ 下面这张表里"没赢"的结论都是"**在跑间散布之内**"，
+只有**跨越散布**的差（事实四里那个 7 倍）才算数。
+
+| 试的东西 | 怎么试的 | 1024 × 4096 的结果 |
+|---|---|---|
+| **拆成多次 dispatch**（块与块之间不插屏障） | `q8_decode_shapes_chunked_dispatch`：把 4096 行拆成 16 块各 256 行，各绑各的权重区间，块之间不插屏障，最后插一次 | 两遍跑出来是 349.9 µs（不赢）和 337.4 µs（赢 2 倍，但同一遍里的 whole 是 640 µs）⇒ **在散布之内，定不了** |
+| **每个 workgroup 处理的列数**（`OUTPUT_ROWS` 2/4/8/16） | 改 `q8_matmul_cooperative_dp4a.comp` 的常量重编 SPIR-V | 宽形状全是 11-26 GB/s ⇒ 不赢。**顺带证伪了"并发权重流太多"这个猜想**；而且 **OUTPUT_ROWS > 8 在结构上就不可能**：归约的 8 条流每行要 8 个 lane，64 个 lane 只够 8 行 ⇒ rows=16 的结果里有 8 行是垃圾 |
+| **共享内存块的大小**（`CHUNK_BLOCKS` 8/16/32/64） | 同上，改常量重编 | 32（现状）与 64、16、8 的差别都在散布之内 ⇒ 不赢 ⇒ **共享内存挤占 L1 不是主因** |
+| **共享数组的步长 8 → 9**（消 4 路 bank 冲突，见下"修法 A"） | 同上，改常量重编 | 389.6 → 398.4 µs ⇒ 不赢 ⇒ **bank 冲突不是主因**（变体与现状逐位相同 ✓） |
+
+⇒ ⇒ **L1 的扇区浪费、共享内存的 bank 冲突、并发流数量、拆 dispatch**
+这四个候选机制**都不像是主因**。主因是**事实四**里那一条：**内存管线填不满**。
+
+#### 事实七：**split 布局量过了，不赢**（2026-12-16）
+
+「修法 B」写得很具体：数据 32 字节一块连续 + scale 单独一个数组 ⇒ 一个 lane
+的 payload 是 8 个对齐的字、warp 的 32 个 scale 是 64 个连续字节 ⇒ 取指令从
+17 次降到 9 次。**照着写出来了**（`q8_matmul_cooperative_split.comp`，
+外加一个用 `uvec4` 数组取 16 字节的变体），也编出来了（远程 glslang 16.2.0，
+`spirv-val` 过），**数值逐位相同** ✓（三种布局与 CPU 参考都一致）。
+
+| 形状（1024×4096 等） | native | split | split-vec4 |
+|---|---|---|---|
+| 1024 × 3072 | 287.4 µs | 277.3 | 274.2 |
+| 3072 × 1024 | 224.0 µs | 300.3 | 301.3 |
+| 1024 × 4096 | 635.3 µs | 549.2 | 544.4 |
+
+⇒ **在散布之内，不赢**（3072×1024 还更慢）。
+⇒ ⇒ **「DRAM 流量本来就是 1 倍」这个推论被测量支持**：如果流量真是 8 倍，
+split 布局把它降到 1 倍就该看到 8 倍的收益 ⇒ **没有** ⇒ **扇区重取不是主因**。
+
+**顺带证伪了一条路**：`uvec4 data[]` 在 storage buffer 里 glslang 不收；
+用「结构体数组套一个 uvec4」能编过，但**反汇编出来还是 32 位的标量取**
+⇒ **16 字节的宽取在这个仓库里写不出来** ⇒ 任何依赖宽取的方案都不用想了。
+
+⇒ **⇒ 剩下的路只有一条**：让**相邻 dispatch 的权重读能重叠**
+（= 不被屏障排干），而且**不能靠预取**（见下）。
+
+#### 事实八：预取这条路被 **L2 的大小**堵死（2026-12-16）
+
+预取（在 matmul 之前插一个只读权重的 dispatch，不插屏障 ⇒ 权重在别的算子算
+的时候进 L2 ⇒ matmul 命中 L2）⇒ **L2 装不装得下**是全部：
+- 实测的有效工作集是 **2.2 MB（快）～ 3.3 MB（慢）**（事实三）；
+- decode 的投影：QKV 的权重 **4.19 MB**、Gate/Up 与 Down 各 **3.34 MB**、
+  AttnOut 1.11 MB；
+⇒ **三个最大的投影都超过有效工作集** ⇒ 预取只能热起来一部分 ⇒ 而预取读
+还要**把 KV cache 挤出 L2** ⇒ **这条路在 3060 Ti 上堵死**。
+
+#### 事实九：**唯一赢的那一刀：不要把激活暂存进共享内存**（2026-12-16）
+
+`q8_matmul_cooperative_dp4a.comp` 的每个 workgroup 先把激活**暂存**进共享
+内存、**barrier 之后**才读权重 ⇒ **每个 workgroup 在碰权重之前先付一次
+内存往返**。而激活**每个 lane 只要自己那一块**、而且 L1 里就有 ⇒ 暂存买不到
+任何东西，只买来那次往返。
+
+**去掉暂存**（`q8_matmul_cooperative_direct.comp`：激活在用到的地方直接从
+arena 读）⇒ **算术一个字没改**（同样的激活字节、同样的次序）⇒ **逐位相同** ✓
+（黄金位测试 `vulkan_q8_reduction_modes_match_golden_bits` 把它加进核的名单 ✓）。
+
+微基准（同一个 run 内比，`q8_cooperative_activation_staging_variants`）：
+
+| 形状 | staged | direct |
+|---|---|---|
+| 1024 × 1024 | 13.2 µs | **11.7** |
+| 1024 × 3072 | 246.4 µs | **215.6** |
+| 3072 × 1024 | 243.0 µs | **191.6** |
+| 1024 × 4096 | 517.2 µs | **445.4** |
+
+⇒ **孤立看宽投影快 11–21%** ✓。
+
+**但端到端只有 ~2%**（56.6 vs 55.2 t/s，四对里三对是新的快）：
+微基准的 arena 里**只有**激活，模型的 arena 里还有 KV cache 与残差 ⇒
+**direct 版把激活的读摊成了 32 个扇区（L1 命中没问题，模型的 L1 压力大）
+⇒ 那 11–21% 里有一大半被吃掉了**。
+
+⇒ **默认关**（`RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` 才开 ✓）：跟
+`RMI_GPU_Q8_TRANSPOSED` 一个口径 —— **各架构都量过再开** ✓。
+关掉时 decode 走的就是**原来那个暂存核** ⇒ **对其它模型零行为变化** ✓。
+
+**四个架构都量过了**（3060 Ti，Q8_0，中位数，交替跑）：
+
+| 模型 | 架构 | 层/embd/ff | direct 关 | direct 开 | 差 |
+|---|---|---|---|---|---|
+| Qwen3-0.6B | qwen3 | 28 / 1024 / 3072 | 5488 ms | **5433** | 快 1.0% |
+| Qwen3-ASR-0.6B | qwen3vl | 28 / 1024 / 3072 | 2220 ms | **2164** | 快 2.5% |
+| MiniCPM5-1B | llama | 24 / 1536 / 4608 | 3830 ms | **3691** | 快 3.6% |
+| OvisOCR3 | qwen35 | 24 / 1024 / 3584 | 5.612 s | **5.555** | 快 1.0% |
+
+⇒ **四个都赢，没有一个输** ✓，**输出逐字节相同** ✓（四家各跑一遍对比），
+**换核的 dispatch 数一个不多一个不少**（Qwen3-0.6B 784 次、OvisOCR3 672 次、
+MiniCPM5-1B 936 次从暂存核搬到 direct 核 ✓）。
+⇒ 但**幅度只有 1–3.6%**，而且 Nemotron-H / HY / Flung / Qwen4 / 更大的
+Qwen3 **仍没量过**（本地没有权重）⇒ **默认还是关**，先当**可选项**用着。
+
+#### 事实十：**在 NVIDIA 独显机器上复测：收益是设备相关的，而且更好**（2026-12-28）
+
+上面所有数字都来自 RTX 3060 Ti。同一份代码（合完 main 之后的
+`d830c174`）在 NVIDIA 独显机器（48 GB 显存，驱动 575.64.03）上复测：
+
+**微基准**（同一个 run 内比，`q8_cooperative_activation_staging_variants`）：
+
+| 形状 | staged | direct | 差 |
+|---|---|---|---|
+| 1024 × 1024 | 7.3 µs（153 GB/s） | **6.5（171）** | 快 11% |
+| 1024 × 3072 | 16.0（209） | **11.0（305）** | 快 31% |
+| 3072 × 1024 | 13.7（243） | **11.4（294）** | 快 17% |
+| 1024 × 4096 | 19.3（231） | **12.7（351）** | 快 34% |
+
+（`free` —— 完全不暂存激活的上限 —— 是 **488–530 GB/s** ⇒ 暂存的代价占
+自由带宽的 1/3～1/2 ✔。）
+
+⇒ **direct 在 NVIDIA 独显机器上比 3060 Ti 更值钱**（11–21% → 11–34%）；
+而且 **3060 Ti 那个「工作集断崖」在 NVIDIA 独显机器上不复现**：staged 版本本身就有
+153–243 GB/s（3060 Ti 上同样形状只有 21–113 GB/s）⇒ **断崖是 L2 大小的问题，
+不是核的问题** ⇒ 事实一里那个「10%」同样只是 3060 Ti 的。
+
+**端到端**（NVIDIA 独显机器，本地已有的 Q8_0 权重，5 轮交替跑取中位数，
+`RMI_VULKAN_Q8_COOPERATIVE_DIRECT` 开 / 关，只换这一个环境变量）：
+
+| 模型 | 架构 | 端到端 | 解码段 | 输出 |
+|---|---|---|---|---|
+| Qwen3-0.6B | qwen3 | 快 2.8% | 664 → **618** ms（-6.9%） | 逐字节相同 ✓ |
+| Qwen3-4B | qwen3 | 快 0.3% | 2435 → **2316** ms（-4.9%） | 逐字节相同 ✓ |
+| gemma-4-E2B-It | gemma4 | 快 3.2% | — | 逐字节相同 ✓ |
+| Aion-2.3B | aion_instruct | **慢 2.6%** | — | 逐字节相同 ✓ |
+| Fun-ASR-MLT-Nano-2512 | qwen3vl | 快 2.6% | 1106 → **1037** ms（-6.2%） | 逐字节相同 ✓ |
+| Breeze-TTS-2 | breeze | 快 2.3% | — | 波形 sha256 相同 ✓ |
+
+⇒ **六个架构五个赢一个输**（Aion 那 +2.6% 在跑间散布之内 ✔），
+**解码段稳定快 5–7%**（3060 Ti 上只有 1–3.6%）✔，
+**所有输出逐字节相同** ✔（TTS 比的是 WAV 的 sha256 ✔）。
+⇒ **更大的 Qwen3 现在量过了**（Qwen3-4B ✔）；**仍没量过的**：Qwen4 /
+Nemotron-H / HY / Flung（本地没有权重）✔。
+
+⇒ ⇒ **NVIDIA 独显机器上的设备字节率**：468 MB 权重 / 8.6 ms/token（618 ms ÷ 72 token）
+= **~55 GB/s**，是 3060 Ti 那 31 GB/s 的 1.8 倍 ⇒ **「设备 decode 只能跑到
+显存的 10%」是那张卡的读数，不是这条路的天花板** ✔。
+**CPU 基线**（同一台机，8 线程）：1207 ms / 72 token = **16.8 ms/token**
+（27.9 GB/s，走系统内存）⇒ 设备只比 CPU 快 **1.96 倍**（3060 Ti 那台 1.7 倍）
+—— 而 VRAM 的带宽是系统内存的十几倍 ⇒ **设备侧还差着一大截**，这才是这条路的
+真问题（不换核能解决的那种）✔。
+
+⇒ ⇒ **仍然默认关** ✔：端到端只有 2–3%，而且**有输的案例**（Aion）；
+但「各架构都量过再开」这条现在有 **6 个架构 + 2 张卡**的数据 ⇒
+**要不要默认开是产品决定**（想开就 `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` ✔）。
+
+⇒ ⇒ **下一刀就在这里**：**既保留暂存的合并读，又不付那次往返** ⇒
+**先把权重的取发出去，再暂存激活**（权重进寄存器，激活进共享内存），
+两个都到位了才 barrier ⇒ 代价是寄存器与一个特判（宽输入时一个 lane 要管
+好几块 ⇒ 只能预取第一块）。**这是目前最值得做的一步。**
+（⇒ **这一刀已经砍下去了**，见下面的事实十三。）
+
+#### 事实十三：**「权重先取、激活后暂存」写出来了，量过了：不赢**（2026-12-29）
+
+`q8_matmul_cooperative_prefetch.comp`：保留暂存（也就保留了它的合并读），但把
+**lane 的第一块权重**的取发在暂存**之前** ⇒ 权重字节在激活往返的那段时间里已经在
+路上。两个都到位了才 barrier。
+
+**实现上的两个坑（都踩过）**：
+
+* **预取的值不能放在数组里**。写成 `uint prefetch_a[8]` 的话，glslang 把它变成
+  `OpVariable %_ptr_Function__arr_uint_uint_8 Function` ⇒ **scratch 内存**，
+  预取变成「存进去、再读出来」——**那正是它要消掉的那次往返**。
+  ⇒ 必须写成**具名变量**（`pw0`…`pw8`），才留在寄存器里。
+  （这一版的 SPIR-V 里十个取都在第一个 barrier 之前。）
+* **GLSL 的 `>>` 比 `+` 优先级低** ⇒ `(x) >> 2u + 1u` 是 `(x) >> 3u`。
+  写错的时候**黄金位门会红**（`width=96 mode=0 pipeline=121`）——这正是那道门的用处。
+
+**逐位**：黄金位门（`vulkan_q8_reduction_modes_match_golden_bits`）把它加进核的名单
+⇒ 与 CPU 的参考**逐位相同** ✓；探针跑 7 遍 × 4 个形状，**没有一个 [DIFFERS]** ✓；
+端到端三种变体的**输出文本 sha256 相同** ✓。
+
+**微基准**（3060 Ti，7 遍取中位数，`q8_cooperative_activation_staging_variants`）：
+
+| 形状 | staged | direct | prefetch |
+|---|---:|---:|---:|
+| 1024 × 1024 | 12.4 µs | **11.0** | 11.1 |
+| 1024 × 3072 | 173.8 | **133.2** | 177.1 |
+| 3072 × 1024 | 210.7 | **192.1** | 209.6 |
+| 1024 × 4096 | 414.8 | **355.5** | 366.6 |
+
+**端到端**（Qwen3-0.6B Q8_0，128 token，greedy，F32 KV，7 轮交替跑取中位数）：
+
+| 变体 | 生成 | 端到端 |
+|---|---|---|
+| staged | 49.3 t/s | 44.0 t/s |
+| direct | **50.1 t/s** | 44.5 t/s |
+| prefetch | **50.1 t/s** | **44.7 t/s** |
+
+⇒ ⇒ **prefetch 与 direct 打平，比 staged 快 1.6%** ⇒ **不赢**。
+
+⇒ ⇒ **而且它说明了为什么 direct 是最好的那个**：事实九说 direct 在微基准里快
+11–21%、端到端只有 1–3.6%，当时猜是「arena 压力把 direct 的一半收益吃掉了」
+（direct 把激活的读摊成 32 个扇区）。**prefetch 正是那个「保留合并读」的版本** ——
+如果合并读真的值钱，prefetch 应当在端到端**明显赢过** direct。**它没有** ⇒
+⇒ **合并读根本不值钱，那次往返才是全部的代价**，而 `direct` 已经把它消掉了 ⇒
+**direct 就是最好的那个核**，prefetch 只是用更复杂的办法走到了同一个地方。
+
+⇒ **这一刀砍完了，这条路的收益到此为止**。剩下的是事实四里那条「让屏障不排干」
+（驱动的语义 ⇒ 要么换排序原语，要么把两个算子融进一个 kernel ⇒ 又是一次大改），
+和「权重常驻 L2」（NVIDIA 没暴露 L2 保留 ⇒ 不行）。
+
+#### 事实十一：**同一个「先暂存激活、再读权重」的写法，在别的量化路径上也有**（2026-12-28）
+
+把仓库里所有 **decode（单行）路径**的核过了一遍，找那两行：
+
+```glsl
+input_words[index] = arena.data[...];   // 暂存激活
+barrier();                              // 等它从内存回来
+```
+
+| 核 | 量化 | 暂存激活？ |
+|---|---|---|
+| `q8_matmul_cooperative_dp4a.comp` | Q8_0 | **是**（`input_words[CHUNK_BLOCKS * 8]`）—— 事实九说的那个 |
+| `q8_matmul_cooperative_direct.comp` | Q8_0 | 否（本 PR 新加的那个） |
+| `q8_matmul_grouped.comp` | Q8_0 | **是**（row 核，96 GB/s 的那个） |
+| `q8_matmul_transposed.comp` | Q8_0 | **是** |
+| `q8_matmul_lane_row.comp` | Q8_0 | 否（上游 #458 新加的，本来就不暂存） |
+| `q4_k_matmul.comp`、`q4_k_matmul_cooperative.comp` | Q4_K | **是**（`input_q8[256]`） |
+| `q5_k_matmul.comp`、`q5_k_matmul_cooperative.comp` | Q5_K | **是** |
+| `q6_k_matmul.comp` | Q6_K | **是** |
+| `q2_k_matmul.comp`、`q3_k_matmul.comp` | Q2_K / Q3_K | **是** |
+| `f16_matmul.comp` | F16 | 否（F16 那条路慢是**另一个**原因，见「顺带记下」） |
+| `f32_matmul.comp` | F32 | 否 |
+
+⇒ **凡是 K-quant 的 decode 核都在暂存激活** ⇒ 事实九那把刀（激活在用到的地方直接读）
+**对它们同样成立**，而且**一份都还没做** ⇒ 见 **TODO-150**。
+
+**哪些核不算这个问题**：多行 tile 的核（`q8_matmul_tiled_dp4a_compact`、
+`q4_k_matmul_tiled_dp4a`、`q4_0_matmul_tiled_dp4a`）也暂存激活，但那是**有意的**：
+一批 token 共用一次权重读，暂存换来的正是「权重读被复用 N 次」⇒ 那里暂存是赚的。
+
+**这个问题有多大**：同一个 Qwen3-0.6B，换量化档，量设备 decode 的字节率
+（NVIDIA 独显机器；每 token 读的层权重 ÷ 每 token 的时间；CPU 侧同样量一遍）：
+
+| 档位 | 每 token 读的层权重 | 设备 ms/token | 设备 GB/s | CPU ms/token | CPU GB/s |
+|---|---|---|---|---|---|
+| Q8_0 | 468 MB | **9.0** | **52.0** | 16.3 | 28.7 |
+| Q5_K_M | 311 MB | 10.1 | 30.7 | 16.8 | 18.5 |
+| Q4_K_M | 263 MB | 9.8 | 26.7 | 15.7 | 16.8 |
+| Q3_K_XL | 223 MB | 14.6 | 15.2 | 22.8 | 9.8 |
+| Q2_K_XL | 168 MB | 21.2 | 7.9 | 27.1 | 6.2 |
+
+⇒ **权重少读 44%，时间一点没少**（Q4_K_M 每 token 9.8 ms，比 Q8_0 的 9.0 ms 还慢）⇒
+**decode 的瓶颈不是权重有多大，而是那条往返** ⇒ 而且 **K-quant 的核按字节算比 Q8_0 的
+慢一半**（26.7 vs 52.0 GB/s）⇒ 事实九那句「暂存换来的只有往返」在它们身上更成立。
+
+#### 核里的机制（读 `shaders/glsl/q8_matmul_cooperative_dp4a.comp`）
+
+Q8_0 的块是 **34 字节**：2 字节 F16 scale + 32 字节 int8。核的内层循环是：
+
+```glsl
+uint byte_offset = offset + 2u + part * 4u;
+uint a = weight_word(slot, byte_offset >> 2u);
+uint b = weight_word(slot, (byte_offset >> 2u) + 1u);   // 无条件取，shift==0 时也取
+uint shift = (byte_offset & 3u) * 8u;
+uint packed = shift == 0u ? a : (a >> shift) | (b << (32u - shift));
+```
+
+⇒ **每个块 17 次 4 字节取**（1 次 scale + 8 组 × 2 次），而一个 warp 的 64 个 lane
+各自读**不同的列**（列间距 = blocks_per_row × 34 字节）⇒ **每次取指令都碰 32 个
+不同的 32 字节扇区**，一个 warp-load 只用掉 128 字节里的 128，但 L1 要搬 32 个
+扇区（1024 字节）⇒ **L1 带宽被浪费 8 倍**。
+而且数据在块内偏移 2（34 不是 4 的倍数）⇒ 一半的块还要两次取加移位才能凑出
+4 个字节。
+
+还有一处：`dots[shared_block * 8u + part]` 与 `input_words[block * 8u + part]`
+的**跨 lane 步长是 8 个 int** ⇒ 一个 warp 的 32 个 lane 只落在 8 个 bank 上 ⇒
+**4 路 bank 冲突**（每块约 26 次共享访问 × 4）。
+
+⇒ **上面这两个机制都不是主因**（事实六）⇒ 真正的机制是**事实四**：
+**一次 dispatch 的权重读填不满 DRAM，而屏障又不让相邻 dispatch 接着填。**
+
+#### 待做：能赢的只有一条路，而且要两半一起做
+
+**要的东西**：① 权重读连续（不要 34 字节块里那个 2 字节偏移）；
+② 相邻 dispatch 的权重读能重叠（不要被屏障排干）。
+
+- **①（读要连续）：split 布局量过了，不赢**（事实七）⇒ 而且 16 字节宽取在
+  这个仓库里写不出来 ⇒ **这条路封了**。
+- **②（相邻 dispatch 的读要重叠）：没有现成答案**。屏障排干是驱动的语义
+  （`membar` 等的是**所有**在飞的内存操作，包括没人要的权重读）；
+  预取被 L2 的大小堵死（事实八）；把相邻的独立投影合并成一次 dispatch 这条
+  在 Qwen3 上已经用完（Q/K/V 合并了、Gate/Up 合并了）。
+
+⇒ **⇒ 下一步**（按收益/代价排）：
+1. ~~**权重先取、激活后暂存**（事实九的尾巴）~~ ⇒ **已做，量过了：不赢**
+   （事实十三）⇒ 剩下的是「让屏障不排干」与「权重常驻 L2」两条；
+2. **让屏障不排干**：这是 4 倍那条路的真正入口，但它是驱动的语义 ⇒
+   要么找一个更便宜的排序原语（event？semaphore？），
+   要么**证明某个依赖边其实不需要跨 dispatch**（⇒ 把两个算子融进一个
+   kernel ⇒ 又是一次大改）；
+3. 换一条完全不同的路：**权重常驻 L2**（把 decode 常用的那几层权重钉在
+   L2 里 ⇒ 需要一个"钉住"机制 ✗ NVIDIA 没有暴露 L2 保留 ✗）⇒ 不行。
+
+**⇒ 测的时候要注意**：一次提交里的 dispatch 条数会改结果（GPU 时钟爬坡），
+⇒ **每个变体都要和现状在同一遍里比**，且**至少跑三遍**取中位数。
+上面两个探针（`q8_decode_shapes_layouts_and_kernels`、
+`q8_decode_shapes_chunked_dispatch`）已经按同遍对比写好了。
+
+#### 顺带记下
+
+- **head（1024 × 151936 = 155 MB）不在设备上**：模型在 CPU 上算它（dispatch trace
+  每 token 113 次量化 = 112 次层内投影 + 1 次 head 的输入量化，但投影只有 112 次）。
+  设备上跑 head 的形状实测 **254 ms/次**（0.6 GB/s）⇒ head 上设备是另一件事，
+  得先修核。
+- **换 F16 权重**（设备上存 F16，用连续对齐的 F16 核）是另一个方向：内存 ×2，
+  数值不再是 CPU 的整数点积（**逐位一致会丢**），属于取舍不是纯性能改动。
+  **但别拿仓库现在的 F16 核当带宽参照**：`vulkan_f16_projection_kernels_on_the_decode_shapes`
+  量到的 F16 row 核在这些形状上是 **4–8 GB/s**（比 Q8_0 的 cooperative 核还
+  低一个量级）—— 它也是一行一列地读权重，同样散 ⇒ **它说明的是"F16 这条路
+  现在也慢"，不是"内存能做多快"**。
+
+**关联**：`shaders/glsl/q8_matmul_cooperative_dp4a.comp`、
+`shaders/glsl/q8_matmul_grouped{,_dp4a}.comp`、
+`shaders/glsl/q8_matmul_tiled_dp4a.comp`、`src/vulkan/ops.rs`
+（`split_q8_0_blocks`、`vulkan_q8_projection_kernels_on_the_decode_shapes`、
+`vulkan_f16_projection_kernels_on_the_decode_shapes`、
+`q8_decode_shapes_layouts_and_kernels`、`q8_decode_shapes_chunked_dispatch`）。
+
+### TODO-150: K-quant 的 decode 核也在暂存激活 —— 把 Q8_0 那把刀复制过去
+
+TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的核都是「先把激活拷进
+共享内存、等屏障回来、再读权重」。Q8_0 的那个已经被本 PR 的 unstaged 核覆盖，
+**K-quant 的一个都还没有**：
+
+* `q2_k_matmul.comp`、`q3_k_matmul.comp`、`q4_k_matmul.comp`、
+  `q5_k_matmul.comp`、`q6_k_matmul.comp`（row 核）
+* `q4_k_matmul_cooperative.comp`、`q5_k_matmul_cooperative.comp`（cooperative 核）
+* `k_pairs.glsl` 的 `q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs`（pairs 核，**MoE 模型的
+  路径**——它把激活暂存在 `shared uint input_pair[256]`；稠密模型走不到它，见下）
+
+同一批模型量出来的字节率说明这件事不小：Qwen3-0.6B 的 **Q4_K_M 每 token 读的字节
+比 Q8_0 少 44%，时间却一样**（9.8 vs 9.0 ms/token）⇒ **decode 的瓶颈不是权重有多大，
+是那趟往返**；而且 K-quant 的核按字节算只有 Q8_0 的一半（26.7 vs 52.0 GB/s）。
+
+- [x] **先量 K-quant 的 decode 核在 decode 形状上的字节率。** 探针已加：
+      `vulkan_kquant_projection_kernels_on_the_decode_shapes`（`src/vulkan/ops.rs`，
+      合成权重 + 单 token 行，覆盖 Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 的 row 核、
+      Q4_K / Q5_K 的 cooperative 核、Q4_K / Q5_K / Q6_K 的 pairs 核）。
+      **2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测**
+      （µs / GB/s，取三次中位；同机 Q8_0 的三个核作对照）：
+
+      | 形状 | Q8_0 coop / row | Q2_K row | Q3_K row | Q4_K row / coop / pairs | Q5_K row / coop / pairs | Q6_K row / pairs |
+      |---|---|---|---|---|---|---|
+      | 1024×1024 | 54.8 / 99.7 | 104.6 (3) | 426.4 (1) | 41.0 (14) / 52.7 (11) / **23.7 (25)** | 42.3 (17) / 49.2 (15) / **25.9 (28)** | **31.6 (27)** / 32.2 (27) |
+      | 1024×3072 | 133.4 / 207.0 | 104.2 (10) | 493.4 (3) | 65.6 (27) / 83.1 (21) / **54.3 (33)** | 73.6 (29) / 80.4 (27) / **59.4 (36)** | **39.5 (65)** / 67.1 (38) |
+      | 1024×4096 | 151.0 / 304.8 | 120.2 (11) | 545.0 (3) | 82.8 (28) / 103.9 (23) / **62.6 (38)** | 101.5 (28) / 103.5 (28) / **67.2 (43)** | **39.4 (87)** / 70.9 (49) |
+      | 3072×1024 | 125.5 / 245.5 | 196.7 (5) | 1153.8 (1) | 92.0 (19) / 125.2 (14) / **57.4 (31)** | 113.1 (19) / 139.2 (16) / **63.0 (34)** | **78.2 (33)** / 80.9 (32) |
+      | 2048×2048 | 158.9 / 323.3 | 166.1 (8) | 850.8 (2) | 89.2 (26) / 128.8 (18) / **72.5 (33)** | 99.6 (29) / 132.9 (22) / **79.8 (36)** | **57.5 (60)** / 86.9 (40) |
+      | 1024×512 | — | 73.3 (2) | 419.7 (1) | 42.5 (7) / 32.8 (9) / **23.4 (13)** | 39.4 (9) / 33.8 (11) / **23.5 (15)** | 30.7 (14) / **25.7 (17)** |
+      | 1024×256 | — | 73.5 (1) | 423.0 (0) | 44.6 (3) / 28.2 (5) / **24.8 (6)** | 38.6 (5) / 26.1 (7) / **22.5 (8)** | 31.4 (7) / **25.4 (8)** |
+      | 3072×512 | — | 193.5 (3) | 1161.4 (1) | 111.7 (8) / 77.6 (11) / **48.6 (18)** | 104.8 (10) / 82.2 (13) / **58.3 (19)** | 74.2 (17) / **60.8 (21)** |
+
+      四个结论：
+      ① **pairs 核在这台设备上最快**（比同形状的 Q8_0 cooperative 核快 1.7–2.4×，
+      而权重字节只有它的一半）⇒ 「K-quant 的核按字节算只有 Q8_0 的一半」在这台设备上
+      不成立。
+      **（2026-12-30 更正：这一条原本还写着「pairs 核是 Q4_K / Q5_K 的生产 decode
+      路径」，那半句是错的 —— 见下面「查清 decode 走哪个核」那条。）**
+      ② **Q2_K 与 Q3_K 没有 pairs 核也没有 cooperative 核**，只能走 row 核，而 row 核
+      对它们只有 0–11 GB/s（Q4_K 的 row 核是 3–28 GB/s）⇒ 这两个格式在设备上基本没有
+      可用的核。（2026-12-29 补正：这里的「Q3_K 比 Q4_K 慢 5–9×」是**宽投影上跟
+      Q4_K 的 cooperative 核**比出来的 5.3–9.2×；跟 Q4_K 的 **row 核**比是
+      6.6–12.5×，跟 Q4_K 的 **pairs 核**（宽投影的生产核）比是 8.7–23.9×。
+      比法不同，区间不同，两个都在这儿。）
+      ③ **Q6_K 的 row 核比 pairs 快**（14–87 vs 8–47 GB/s），与路由里「Q6_K 不进 pairs」
+      的既有判断一致；
+      ④ **pairs 核在本机每个形状都最快，包括生产选 cooperative 的窄投影**
+      （1024×512：23.4 vs 32.8 µs；3072×512：48.6 vs 77.6 µs ⇒ 快 1.4–1.6×）
+      ⇒ 「columns >= 1024 才走 pairs」这条阈值是按设备定的，不是按形状定的。
+      **（2026-12-30 更正：「生产选 cooperative」这半句的前提是错的 —— 稠密模型压根
+      走不到 pairs 核；这条结论说的是「若开了 pairs，它在这些窄形状上也更快」。）**
+- [x] **查清 decode 走哪个核（动手前的前置，已查）。** **（2026-12-30 查完，结论与
+      原来写的不一样。）** 原来这条写的是「选择逻辑没有开关：单 token 行且不是专家路径
+      时，Q4_K / Q5_K 先看 `columns >= 1024` ⇒ pairs 核，否则 cooperative 核」。
+      **那是照着探针里一个写死的标签说的，那个标签本身错了。**
+
+      真相：**选择逻辑有一个开关，而且稠密模型走不到 pairs 核。** pairs 核在
+      `enable_paired_k_quants()` 后面，而**只有 minicpm5_moe 调它**
+      （`src/models/minicpm5_moe/device.rs:584` 与 `expert.rs:307`）⇒ 稠密模型
+      （Qwen3 / Qwen3.5 等）的 decode 投影**永远选不到 pairs 核**，无论多宽。
+
+      规则现在写在一处：`src/vulkan/ops.rs` 的 `kquant_decode_kernel`，**路由器自己
+      调它**，探针的「production picks」标签也调它 ⇒ 标签不会再和代码走偏。
+
+      | 权重格式 | 单 token 行（decode） | 多 token 行（预填） |
+      |---|---|---|
+      | Q4_K | **cooperative**（`columns <= 4096`），否则 row | row |
+      | Q5_K | **cooperative**（任何宽度） | row |
+      | Q6_K | row | row |
+      | Q2_K / Q3_K | row | row |
+      | 开了 pairs 开关的模型（minicpm5_moe） | Q4_K / Q5_K 且 `columns >= 1024` ⇒ pairs；Q6_K 仍 row | pairs |
+
+      三条门把它钉住：
+      * `the_dense_decode_kernel_choice_is_the_table`（纯 CPU，不需设备）——把上面
+        这张表钉成一张测试表；
+      * `the_dense_decode_path_selects_the_cooperative_or_row_kernel`（需设备 +
+        `RUST_GPU_DISPATCH_TRACE=2`）——**跑真的 dispatcher，看它选的核是不是上表
+        那一个**（2026-12-30 在 RTX 3060 Ti 上过：Q4_K/Q5_K 走 cooperative，其余
+        走 row）；
+      * `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`（需设备）——核选对了，
+        逐位也还是 CPU 的。
+
+      ⇒ **对上一个 todo（写 unstaged 变体）的影响：生产 decode 路径上的核是
+      cooperative，不是 pairs** ⇒ 第一个 unstaged 变体该做的是
+      `q4_k_matmul_cooperative.comp`，不是 `k_pairs.glsl`。
+- [x] **写 K-quant 的 unstaged 变体。** **（2026-12-30 做了两个，量了，其余八个
+      没做 —— 理由在下面。）** 照 `q8_matmul_cooperative_direct.comp` 的形状改：
+      激活在用到的地方直接读，不进共享内存 ⇒ **算术不能动**（K-quant 的归约次序
+      有约束，见 `src/ops/quant/kquant_i32_first.rs`）⇒ 与现核**逐位**比对通过才能用。
+      **先量收益再动手**：同一台设备上 Q8_0 的「暂存 vs 直读」只差 **0.97×–1.32×**
+      （`q8_cooperative_activation_staging_variants`：1024×3072 是 1.32×，1024×4096
+      反而是 0.97×）⇒ 那趟往返在核算术面前不是大头，收益**随设备与形状变化**。
+      **（2026-12-30 更正核的清单的排序依据。）** 清单还是 10 个（row 核 5 个 +
+      cooperative 核 2 个 + pairs 核 3 个，`k_pairs.glsl` 同样把激活暂存在
+      `shared uint input_pair[256]`），但**先后次序变了**：稠密 decode 路径上的核是
+      **cooperative**（不是 pairs，见上面「查清 decode 走哪个核」那条）⇒ **第一个
+      unstaged 变体该做 `q4_k_matmul_cooperative.comp`**；pairs 核排在最后，因为
+      只有 MoE 模型走它。
+
+      **写了两个**：稠密 decode 路径上跑的两个 cooperative 核 ——
+      `q4_k_matmul_cooperative_direct.comp` 与 `q5_k_matmul_cooperative_direct.comp`
+      （激活直接读 arena，不进 `shared int input_q8[256]`）。**其余八个没做**，
+      理由见下面的「为什么另外八个没做」。
+
+      **逐位**：与现核**逐位相同**（`the_unstaged_cooperative_k_quant_kernel_matches_the_staged_one_bits`，
+      Q4_K / Q5_K × 四个形状 × 1/2 个 token 行；还带一条「现核必须真的算出了东西」
+      的防空判）。两个新核也进了 `src/vulkan/kquant_parity.rs` 的**转写表** ⇒ 它们的
+      F32 次序与现核**同一张表**钉住（`Q4_COOPERATIVE_STATEMENTS` /
+      `Q5_COOPERATIVE_STATEMENTS`）⇒ 有人改了它们的归约次序，那道门会红。
+      **并且验过这道门会红**：把 Q4_K 新核的激活字节序换了个方向，测试立刻报出
+      不同的位。
+
+      **微基准**（RTX 3060 Ti，7 遍，**两个核交替计时**、各取中位数，
+      `kquant_cooperative_activation_staging_variants`；比值 = 直读 / 暂存，
+      **小于 1 是直读更快**）：
+
+      | 格式 / 形状 | 暂存 | 直读 | 比值 | 7 遍的比值范围 | 暂存的 7 遍范围 |
+      |---|---:|---:|---:|---|---|
+      | Q4_K 1024×1024 | 14.8 µs | 15.3 | 1.03 | 0.99–1.06 | 14.0–15.7 |
+      | Q4_K 1024×3072 | 27.7 | 28.1 | 1.01 | 0.99–1.03 | 26.4–29.5 |
+      | Q4_K 3072×1024 | 37.7 | 39.5 | 1.05 | 1.03–1.05 | 36.7–40.8 |
+      | Q4_K 1024×4096 | 41.3 | 40.6 | 0.98 | 0.90–1.02 | 36.5–158.8 |
+      | **Q5_K 1024×1024** | 15.4 | **13.1** | **0.85** | **0.81–0.91** | 14.4–16.3 |
+      | Q5_K 1024×3072 | 34.8 | 33.5 | 0.96 | 0.95–1.00 | 31.8–36.2 |
+      | Q5_K 3072×1024 | 57.6 | 58.0 | 1.01 | 0.89–1.03 | 39.1–78.2 |
+      | Q5_K 1024×4096 | 212.3 | 209.0 | 0.98 | 0.97–1.17 | 122.1–256.4 |
+
+      ⇒ **只有一处是真的赢了**：**Q5_K 的 1024×1024（窄投影）**，直读快 **15%**，
+      **7 遍全在 0.81–0.91**（一遍都没输）。Q5_K 的 1024×3072 略赢（0.96），
+      **其余六处都是打平**（0.98–1.05）。
+
+      ⇒ **为什么 Q5_K 的窄投影赢、Q4_K 不赢**（读数，不是断言）：那个形状上两个
+      核的耗时**几乎一样**（14.8 vs 15.4 µs），可 Q5_K 的块比 Q4_K 大 22%（176 vs
+      144 字节）⇒ **Q5_K 那个核更贴带宽，Q4_K 那个不是** ⇒ **那趟往返是延迟，
+      只有在等权重的时候才暴露**。Q5_K 的 1024×4096 就不赢了（输出列够多，
+      并行度把延迟盖住）⇒ 与这个读法一致。
+
+      ⇒ **默认关**（`RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1` 才开 ✓）——**理由是
+      还没到能默认开的时候**：上面这 15% 是**微基准**，而 TODO 要求的口径是
+      **端到端**（各架构交替跑取中位数，输出逐字节相同才算过）。
+      再加上**这台机器的时钟不稳**（见下面「按设备选」那条：840 ↔ 1845 MHz），
+      宽形状那几行的绝对值 7 遍能差 2 倍（Q5_K 1024×4096 是 122–256 µs）⇒
+      **只有窄投影那几行（14–16 µs，7 遍差 < 15%）算数**。
+
+      **（2026-12-30：端到端量了 —— 那个 15% 没有兑现。）** 本机原先没有
+      K-quant 的模型 ⇒ 从 ModelScope 下了 **`unsloth/Qwen3-0.6B-GGUF`** 的
+      `Qwen3-0.6B-Q4_K_M.gguf` 与 `Qwen3-0.6B-Q5_K_M.gguf`（两个都是 K-quant，
+      稠密模型 ⇒ 走 cooperative 核）⇒ **RTX 3060 Ti**，Vulkan 设备路径，贪心
+      解码 128 个 token，**两个档交替跑**（`RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0`
+      ⇒ 暂存、`=1` ⇒ 直读）、各 7 遍取 `Generation: X t/s` 的**中位数**：
+
+      | 权重 | 暂存 | 直读 | 比值 |
+      |---|---:|---:|---:|
+      | Q4_K_M | 85.5 t/s | 86.0 | 1.006 |
+      | Q5_K_M | 85.7 t/s | 85.7 | **1.000** |
+
+      ⇒ **端到端是平手**（Q4_K 那 0.6% 在散布之内）⇒ **微基准那个 15% 兑现不了**
+      ⇒ **默认关是对的**，而且**理由比「还没量」更硬**：量过了，是平手。
+      ⇒ **输出逐字节相同**（Q4_K 212 字符、Q5_K 337 字符）⇒ 两个核**在真实
+      decode 上也是同一个结果**（不只是那个合成权重的逐位对拍）。
+      ⇒ **为什么不兑现**（读数，不是断言）：那 15% 赢在**一个形状**上
+      （Q5_K 1024×1024 的窄投影），而**整条 decode 里那个形状占的比重小**
+      （Qwen3-0.6B 的投影宽度是 1024/2048 与 3072）⇒ 摊到整条 decode 上就被
+      摊平了 ⇒ **这正是微基准不能当结论的原因**。
+
+      **为什么另外八个没做**（row 核 5 个 + pairs 核 3 个）：
+      * **row 核**（`q{2,3,4,5,6}_k_matmul.comp`）：暂存的是**同一份** 256 字节，
+        但一个 invocation 只算**一条**输出行 ⇒ 权重那边是 8 倍的流量 ⇒ **激活
+        那趟往返占比更小** ⇒ Q4_K 的 cooperative 核（同一份暂存、8 条输出行）都
+        没赢，它更不会赢；
+      * **pairs 核**（`k_pairs.glsl`）：暂存 1 KB（两条行），是三个里最多的 ⇒
+        **可能有收益**，但它只有 MoE 模型走（`enable_paired_k_quants`）⇒ 要量的
+        是**专家矩阵**的形状，收益也要在那边量 ⇒ 与「decode 路径」这条待办无关，
+        该跟 MoE 那条一起量；
+      * ⇒ **要推翻这个结论，需要的是一台安静的机器**（独占 GPU）加上**一个
+        K-quant 的模型**（端到端）⇒ 那两样到位之前，先把这两个核的数记在这儿。
+
+      ⇒ **这一条结案**（写了两个、量了、其余八个有理由地没做）。
+- [x] **给 Q2_K / Q3_K 补 pairs 核 —— 做不到，别做。**（2026-12-28 更正：先前写的
+      「补 pairs 核」是错的。）pairs 那把刀的机制是「权重**一个字节一个码**，激活两个
+      字节打包成 `x + 65536·y`，一次乘法取出两行的整数点积」：Q4_K 靠拆半字节
+      （`lo = packed & 0x0f0f0f0f` / `hi = packed >> 4`）、Q5_K 再补一个高位来做到，
+      Q6_K 另有一套。**Q2_K 与 Q3_K 是一个字节四个码**（2 位 / 3 位一组），要变成
+      「一字节一码」得把权重摊开 ⇒ 权重字节涨 2–4 倍，正好抵消 K-quant 的意义
+      ⇒ **这两个格式不可能有 pairs 核**。真正该做的是把这件事记清楚：
+      **（2026-12-30 记清楚了，结论在下面三条地方）**
+      ① **机制**：`k_pairs.glsl` 的 `dot_pair` 每次乘的是**一个字节的一个码**
+      （`code = bitfieldExtract(w, 8 * k, 8)`）⇒ 权重得是「一字节一码」的布局；
+      而 **Q2_K / Q3_K 是「一字节四个码」**（2 位 / 3 位一组）⇒ 要喂给它就得把
+      码摊开 ⇒ **权重字节涨 2–4 倍**（Q2_K 的块 84 字节 → 256 字节；Q3_K 的块
+      110 字节 → 256 字节）⇒ **正好抵消 K-quant 的意义**（省下来的带宽全被摊开的
+      字节吃掉）⇒ **这两个格式不可能有 pairs 核**。
+      ② **量化到底差多少**：**RTX 3060 Ti 实测**（探针
+      `vulkan_kquant_projection_kernels_on_the_decode_shapes`，同一个 run 内，
+      两个核交替计时；**单位是 µs，越小越好**；最后两列是**比值**）：
+
+      | 形状 | Q2_K row | Q3_K row | Q4_K row | Q4_K coop（生产选的那个） | Q3_K/Q4_K coop | Q2_K/Q4_K coop |
+      |---|---:|---:|---:|---:|---:|---:|
+      | 256×4096 | 8.3 | 16.2 | 8.5 | 10.5 | **1.54×** | 0.79× |
+      | 512×4096 | 16.3 | 36.5 | 15.5 | 18.2 | **2.01×** | 0.90× |
+      | 1024×256 | 19.9 | 44.5 | 21.3 | 11.0 | **4.05×** | 1.81× |
+      | 1024×512 | 19.3 | 47.5 | 24.9 | 16.4 | **2.90×** | 1.18× |
+      | 1024×1024 | 24.0 | 48.8 | 23.4 | 16.4 | **2.98×** | 1.46× |
+      | 1024×2048 | 25.4 | 53.5 | 28.8 | 23.9 | **2.24×** | 1.06× |
+      | 1024×3072 | 24.4 | 84.4 | 44.8 | 38.9 | **2.17×** | 0.63× |
+      | 1024×4096 | 24.6 | 84.8 | 41.9 | 45.1 | **1.88×** | 0.55× |
+      | 2048×2048 | 39.6 | 99.9 | 51.2 | 37.0 | **2.70×** | 1.07× |
+      | 3072×512 | 51.0 | 125.0 | 58.0 | 32.3 | **3.87×** | 1.58× |
+      | 3072×1024 | 54.6 | 125.9 | 60.6 | 38.4 | **3.28×** | 1.42× |
+
+      ⇒ **Q3_K 的 row 核比「Q4_K 模型真正跑的那个核」慢 1.5–4.1×**（125H 核显上
+      是 5.3–15.0× ⇒ **慢多少是设备的事，不是格式的事**）；**比 Q4_K 的 row 核慢
+      1.9–2.4×**。
+      ⇒ **Q2_K 的 row 核在这台机器上并不慢**（0.55–1.81×，**多数形状上比 Q4_K 的
+      cooperative 核还快**）⇒ **「Q2_K / Q3_K 没有快核 ⇒ 慢」这个说法是设备相关
+      的**：125H 核显上 Q2_K 的 row 比 Q4_K 的 row 慢 1.5–2.6×，这台独显上却
+      与 Q4_K 的 cooperative 核大体相当 ⇒ **慢的是 Q3_K，不是 Q2_K**。
+      ⇒ **（这台机器的时钟会跳 ⇒ 同一形状连量几遍能差 2 倍（宽形状那几行尤其
+      明显）⇒ 上面的数取自一次 run，**结论只取那些几遍都不动的比值** ⇒ 窄投影
+      那几行（Q3_K/Q4_K coop = 1.9–4.1×）是最稳的。）**
+      ③ **慢在哪（读数，不是断言）**：**看两个核读权重的方式**：
+      * **Q4_K**（`q4_k_matmul.comp`）：**按 32 位字取**（36 个字/块），
+        内层 **4×8 = 32** 次字级运算 ⇒ **7–80 GB/s**；
+      * **Q2_K**（`q2_k_matmul.comp`）：**16 个字**取码（`qs_w[16]`，因为**块是
+        84 字节、84 % 4 == 0 ⇒ 起点本来就对齐到字**，shader 的注释里写了这一句），
+        再展开成 64 个字节；**16 个字节**取标度（`wbyte`，那 16 个字节是 4 个字
+        却按字节取）；内层 **2×4×16 = 128** 次标量运算 ⇒ **4–61 GB/s**；
+      * **Q3_K**（`q3_k_matmul.comp`）：**96 次按字节取**（`hm[32]` + `qs_b[64]`，
+        因为**块是 110 字节、110 % 4 == 2 ⇒ 起点只对齐到半字** ⇒ 注释里写了
+        「the hmask and qs regions are read byte by byte」），内层 **2×4×32 = 256**
+        次标量运算 ⇒ **3–28 GB/s**；
+      * **Q4_K**（`q4_k_matmul.comp`）：**36 个字**（整块 144 字节），内层
+        **4×8 = 32** 次字级运算 ⇒ **7–80 GB/s**。
+      ⇒ **Q3_K 的核每块要 96 次字节读与 256 次标量迭代，Q2_K 是 16 次字读 + 16
+      次字节读与 128 次迭代，Q4_K 是 36 次字读与 32 次字级运算** ⇒ **Q3_K 慢在
+      「按字节读」加上「迭代数翻倍」**，不是慢在格式本身。
+      ⇒ **能不能按字读？** **Q2_K 不用改摆法**（块已经对齐到字）⇒ 只需把那 16 个
+      标度字节按 4 个字取、内层直接从 `qs_w` 取码（不展开成 `qs_b[64]`）。
+      **Q3_K 要改摆法**：把块按 4 字节对齐（110 → **112 字节，+1.8%**）⇒ hmask
+      8 个字 + qs 16 个字 + 标度 4 个字 = **28 次字读**（替掉 96 次字节读），
+      内层也能直接从字里取码 ⇒ **⇒ 另起一条 TODO（下面那条）。**
+      **（数字的出处：TODO-150 事实十一那张表是 125H 核显的；上面这张是 RTX 3060 Ti
+      的 ⇒ **两个设备都要看，别把一个设备的比值当另一个设备的。**）**
+- [ ] **Q2_K / Q3_K 的 row 核按字读权重（把块对齐到 4 字节）** ——
+      **（2026-12-30 从上一条拆出来：上一条量出来的「慢在哪」指向这里。）**
+      **问题**：Q3_K 的 row 核**每块 96 次按字节读**权重（`hm[32]` + `qs_b[64]`），
+      因为**块是 110 字节、起点只对齐到半字** ⇒ 内层还要 **256 次标量迭代**
+      （Q2_K 是 16 次字读 + 128 次迭代，Q4_K 是 36 次字读 + 32 次字级运算）
+      ⇒ **Q3_K 的 row 核比「Q4_K 模型真正跑的那个核」慢 1.5–4.1×**（RTX 3060 Ti
+      实测；125H 核显上是 5.3–15.0×）。**Q2_K 不慢**（这台机器上它的 row 核与
+      Q4_K 的 cooperative 核大体相当 ⇒ **要改的是 Q3_K**）。
+      **改法**：
+      * **Q3_K**：**要改权重的摆法** —— 块 110 → **112 字节**（**+1.8%**）⇒
+        hmask 8 个字 + qs 16 个字 + 标度 4 个字 = **28 次字读**（替掉 96 次字节读）
+        ⇒ 内层直接从字里取码（不再展开成 `qs_b[64]`）⇒ 迭代数也能从 256 降下来；
+      * **Q2_K**：**不用改摆法**（块 84 字节、84 % 4 == 0 ⇒ 起点本来就对齐到字）
+        ⇒ 只需把那 **16 个标度字节按 4 个字取**（现在是 16 次 `wbyte`）、
+        内层直接从 `qs_w[16]` 取 2 位码（不展开成 `qs_b[64]`）。
+      ⇒ **数值上必须逐位相同**（Q3_K 的整数部分「和的次序是自由的」⇒ 摆法不影响
+      整数部分；**但那个浮点尾巴的次序不能动**：一个舍入后的 `d_total`，然后八
+      个 `total += d * float(aux32[l])` **依次、不融合**地加 ⇒ 见
+      `q3_k_matmul.comp` 顶上的注释）⇒ **门禁是「与现在的核逐位相同」**。
+      **怎么摆**：这是**上传路径**的事（跟「Qwen3.5 词表投影换 transposed 布局」
+      那条同一类：布局跟着权重走）⇒ **要动 `GpuWeightLayout`**（现在只有
+      `Native` / `Transposed` / `Flat` 三个）⇒ 加第四个（`Q3_KAligned` 之类）
+      ⇒ **host 侧重排的代价**：Q3_K_M 的权重要整体重排一遍（字节涨 1.8%）。
+      **验收**：探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes` 上
+      **Q3_K / Q2_K 的 row 核的速率**（现在 3–28 / 4–61 GB/s）⇒ 目标是**至少
+      追平 Q4_K 的 row 核**（7–80 GB/s）；**且与现在的核逐位相同**。
+      **风险**：**末位不变** ⇒ 没有「路由换专家」那条连锁；真正的风险是**上传变慢**
+      与**重排写错**（逐位门禁能抓住后者）。
+      **前置**：**先量一下上传重排要多久**（Q3_K_M 那个规模），别把它当成免费的。
+      **关联**：上一条（量出来的「慢在哪」）、本文件里「记下设备路径的格式覆盖不均」
+      那条、`shaders/glsl/q{2,3}_k_matmul.comp`。
+- [x] **记下设备路径的格式覆盖不均。** Q3_K 的投影比 Q4_K 慢 5–9×（上表的 row 核），
+      而设备门禁只按 arch（`ComputePolicy::has_complete_device_path` 是 arch 的清单，
+      不看权重格式）⇒ 拿 Q3_K_M / Q2_K 权重的模型会走上设备路径，但每条投影都按最慢
+      的核跑，**没有任何提示**。至少写进 `docs/develop/SUPPORTED_MODELS.md` 相关行
+      的限制列（"Q3_K/Q2_K 的设备投影没有快核"），更好的做法是让门禁看格式。
+      **（2026-12-29 已做）** ⇒ 三处都落了：
+
+      ① **代码里有一张表**（`src/vulkan/ops.rs` 的
+      `GpuWeightFormat::decode_projection_is_slow`）：判据是**「这个格式的 row 核
+      按字节取权重」**——Q4_K/Q5_K/Q6_K 的 row 核按 32 位字取，Q2_K/Q3_K 的按字节取
+      （Q3_K 的块是 110 字节，hmask 与 codes 都按字节读）⇒ **Q2_K 与 Q3_K 既没有
+      pairs 核也没有 cooperative 核**，只有那一个慢核。这条判据由
+      `the_slow_decode_formats_are_the_ones_whose_row_kernel_reads_bytes` 钉住
+      （它读的是 shader 源码 ⇒ 表不会和核走偏）。
+
+      ② **门禁看格式了**：设备路径绑定这两档权重时打一行
+      （`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），
+      每进程每种格式一次 ⇒ **不再静默**。**路径仍然完整，跑得动**（这跟
+      `has_complete_device_path` 的「有没有完整设备路径」是两个问题：那两个格式
+      的**稠密投影**是有核的，只是没有快核；**专家**矩阵另有格式白名单，见
+      `check_expert_format`）⇒ 这次**没有动门禁的准入**，只加了提示。
+
+      ③ **文档**：`docs/develop/VULKAN.md` 新增「设备路径的格式覆盖」一节
+      （格式 → decode 用的核 → 权重怎么取 → 实测 GB/s 的逐项范围），
+      `docs/develop/SUPPORTED_MODELS.md` 里**架构有完整设备路径且已验证格式含
+      K-quant 的 11 行**加了限制列的提示（Nemotron 那行本来就有更强的一句
+      ⇒ 没重复加）。
+
+      ⇒ **这一条结案**。剩下的「让门禁按格式选核」是下一条（要两台机器的实测）。
+- [x] **K-quant 的核该按设备选，不该按阈值选。** **（2026-12-30：前提变了 —— 稠密
+      模型压根走不到 pairs 核，所以这条问的是「cooperative 核的阈值该不该按设备选」，
+      而不是「pairs 的阈值」。）** 上表结论 ④：pairs 在每个形状都最快，包括生产选
+      cooperative 的窄投影（快 1.4–1.6×）。
+      **但探查结论不能直接变成默认值机制**，也别在启动时校准一次两个核来定路由
+      （TODO-039：设备被别的任务占着时，单次计时会骗人，而启动正是最容易骗人的
+      时刻；那样选出来的核每次运行可能不同，设备路径的规划也不再可复现）。仓库里
+      正确的形状是 `kquant_tiled_enabled`（`src/vulkan/ops.rs`）那三件套：
+      **静态默认值**（`default_kquant_tiled`：设备名 + 格式 + 形状写死，依据是实测表）
+      + **env 开关可覆盖**（`RMI_GPU_KQUANT_TILED=0|1`）+ **一条钉住默认值的测试**。
+      所以这一步是：① 先补第二台机器的实测（两台一致才动默认值；不一致就只把两张表
+      记进本文，默认值不动）；② 若一致，按上面那个形状写成静态规则 + 开关 + 测试；
+      ③ 若不一致，阈值就按设备列一张表，别用一条通用阈值。
+      前提是先确认 pairs 核在窄投影上的正确性（它现在的调用方都是宽投影，要过
+      `src/vulkan/kquant_parity.rs` 那套逐位对拍）。
+
+      **（2026-12-30：两台机器量了，而且它们**不一致** ⇒ 按设备列了一张表。）**
+      本机的独显是 RTX 3060 Ti，**它和 Windows 桌面共用**（合成器一直在跑），
+      **时钟在 840 MHz 与 1845 MHz 之间来回跳**（上限 2100）⇒ **一个一个核顺序
+      量是不行的**（第一个核占便宜，时钟在它量的时候是低的）⇒ **先把探针改成
+      两个核交替计时**（`kquant_projection_kernels_on_the_decode_shapes`：
+      **每一遍轮换顺序**，每个核取它 **3 遍里最好的一遍**）⇒ 这样一个时钟抖动
+      打不到两个核（**一遍的先后不再有便宜可占**）。
+
+      ⇒ **两台机器的分歧点**（cooperative 核 vs row 核，输出列数；比值 =
+      **row / cooperative**，**大于 1 是 cooperative 更快**；**3060 Ti 那两列是
+      探针所有记录遍的中位数** —— 一次跑里的那个「最好的一遍」不作为结论，
+      它会把桌面合成器的抖动算成收益）：
+
+      | 输出列数 | 3060 Ti（Q4_K） | 3060 Ti（Q5_K） | 125H 核显（Q4_K） |
+      |---|---:|---:|---:|
+      | 256 | 2.07 | 1.99 | 1.58 |
+      | 512 | 1.91 | 1.89 | 1.30 |
+      | 1024 | 1.50 | 1.47 | **0.77**（row 更快） |
+      | 2048 | 1.17 | 1.13 | **0.69**（row 更快） |
+      | 3072 | **0.93**（row 更快） | **0.98**（row 更快） | **0.75**（row 更快） |
+      | 4096 | **0.86**（row 更快） | **0.84**（row 更快） | **0.80**（row 更快） |
+
+      ⇒ **4096 列那一行散布大**（3060 Ti 的 Q4_K 是 0.76–1.27，中位数 0.86）——
+      那个形状本身就慢，桌面合成器一醒就抖 ⇒ **结论取中位数**，不取最好看的那遍。
+
+      ⇒ **同一个形状，两台机器给出相反的答案**（1024×1024：3060 Ti 上 cooperative
+      快 1.50×，125H 上 row 快 1.30×）⇒ **分歧是 4 倍**（分界点在 2048 与 512），
+      **不是噪声** ⇒ ⇒ **一条通用阈值serve不了两台** ⇒ **按设备列一张表**
+      （就是上面 ③ 那条说的做法）。
+
+      ⇒ **表长这样**（`src/vulkan/ops.rs` 的 `default_kquant_cooperative_columns`，
+      **两把键：设备 + 格式**）：
+
+      | 设备 | 格式 | cooperative 核用到多少输出列 |
+      |---|---|---|
+      | `NVIDIA GeForce RTX 3060 Ti` | Q4_K | 2048 |
+      | `NVIDIA GeForce RTX 3060 Ti` | Q5_K | 2048 |
+      | `Intel(R) Graphics (MTL)` | Q4_K | 512 |
+      | **没量过的设备或格式** | | **原来的通用规则**（Q4_K ≤ 4096、Q5_K 任意宽度）⇒ **既不赚也不亏** |
+
+      ⇒ **为什么表要按格式再分一把**：3060 Ti **两个格式都量了**（两条曲线在
+      **同一处**交叉 ⇒ 同一行 2048），而 **125H 核显只量了 Q4_K** ⇒ 它的 Q5_K
+      **没有条目** ⇒ 仍走通用规则（任意宽度都用 cooperative）⇒ **表里每一格都有
+      实测撑着**，没量的格子不猜。（**125H 的 Q5_K 若跟它的 Q4_K 一样地在那里
+      亏，现在还没改** —— 要在那台机器上补一次 Q5_K 的量。）
+
+      三件套照 `kquant_tiled_enabled` 的形状：**静态默认值**（设备名写死的表）
+      + **env 开关可覆盖**（`RMI_GPU_KQUANT_COOPERATIVE=0|1`，0 一律 row、1 一律
+      cooperative）+ **一条钉住默认值的测试**
+      （`the_cooperative_kernel_ceiling_is_per_device`）。
+
+      ⇒ **路由规则本身也按设备走**（`kquant_decode_kernel` 多一个设备参数），
+      **探针的「production picks」标签与那条路由共用同一个函数** ⇒ 标签不会和代码
+      走偏；三条门（纯 CPU 的表 + 设备上跑真 dispatcher 的那条 + K-quant 核与 CPU
+      逐位相同的那条）把它钉住。
+
+      ⇒ **专家矩阵那条路径没动**（`all_expert_slots`）：它保留原来的通用规则 ——
+      上面的表量的是**稠密 decode 路径**的形状，专家矩阵是另一种形状，**没有
+      实测 ⇒ 不动它**。
+
+      ⇒ **端到端也量了**（Qwen3-0.6B，K-quant 的两个 build，**RTX 3060 Ti**，
+      Vulkan 设备路径，贪心解码 128 个 token，**三个档交替跑**、各 9 遍取
+      **中位数**；`RMI_GPU_KQUANT_COOPERATIVE=0|1` 强行全走 row 或全走
+      cooperative，`default` 是表本身）：
+
+      | 权重 | default（表） | 全 row | 全 cooperative | default 比 row | default 比 coop |
+      |---|---:|---:|---:|---:|---:|
+      | Q4_K_M | **89.4 t/s** | 83.0 | 85.7 | **+7.7%** | **+4.3%** |
+      | Q5_K_M | **86.2 t/s** | 78.8 | 84.0 | **+9.4%** | **+2.6%** |
+
+      ⇒ **表比两个极端都快** ⇒ 表里那句话（窄投影走 cooperative、宽投影走
+      row）**在整条 decode 上也成立**，不只是微基准 ⇒ **这张表不是只对探针
+      成立**。
+      ⇒ **三个档的输出逐字节相同**（Q4_K 212 字符、Q5_K 337 字符，同一个模型
+      内三档一致）⇒ 那不是「换个核算得快一点」，是**同一个结果的两种走法**。
+      ⇒ **怎么复现**（三个档交替跑，各 9 遍，取 `Generation: X t/s` 的中位数）：
+
+      ```sh
+      target/release-fast/rust-model-inference.exe \
+        --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf \
+        --prompt "Explain, in detail, how a refrigerator works:" \
+        --max-tokens 128 --compute vulkan --temp 0
+      # RMI_GPU_KQUANT_COOPERATIVE=0 ⇒ 全 row；=1 ⇒ 全 cooperative；不设 ⇒ 表本身
+      ```
+      ⇒ 形状上说得通：Qwen3-0.6B 的投影宽度是 1024/2048（q/k/v/o）与 3072
+      （ffn 的 gate/up）⇒ 表把前四个给 cooperative、后两个给 row ⇒ 正好是
+      两头都占。
+
+      ⇒ **这一条结案**（两台不一致 ⇒ 按设备列表，而不是一条通用阈值；表再按
+      格式分一把 ⇒ 每个默认值都有实测撑着）。
+      **（上面 ① 说的「不一致就只把两张表记进本文，默认值不动」与 ③ 的「按设备
+      列一张表」怎么取舍：取 ③。）** 理由是**每一条默认值背后都有那台设备自己
+      的读数**（3060 Ti 的 2048、125H 的 512），而**没量过的设备与格式一行表
+      都没有 ⇒ 仍走原来的通用规则** ⇒ ① 要防的那个「两条不一致的读数硬凑成
+      一个默认值」没有发生 ⇒ **表里的数会改，通用规则不会改**。
+      **还差的是第三台机器** —— 有了第三台，才知道「核显 vs 独显」是不是那条
+      分界线，还是三个设备三个答案。
+      **还差 125H 的 Q5_K**（那台机器只量了 Q4_K）⇒ 补上之前，那台机器的 Q5_K
+      仍走通用规则。
+- [x] **量收益，再决定要不要默认开。** **（2026-12-30 量了：收益是 0 ⇒ 维持
+      默认关。**）** 口径与 Q8_0 那把刀一样（隔离 + 端到端，各架构交替跑取中位数，
+      输出逐字节相同才算过）。用了 ModelScope 上 `unsloth/Qwen3-0.6B-GGUF` 的
+      **Q4_K_M 与 Q5_K_M** 两个 build ⇒ 端到端**平手**（1.006× / 1.000×），
+      输出逐字节相同 ⇒ **结论：默认关**（`RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1`
+      才开）——**理由从「还没量」变成「量了，是平手」**，比原来更硬。
+- [ ] **Q8_0 的 row 核与 transposed 核也在暂存激活**（事实十一的表）⇒ 若 unstaged
+      的收益确实来自「少一趟往返」，这两个核也该各有一个 unstaged 变体；但 row 核
+      是 96 GB/s 那个（事实四）⇒ 它的瓶颈不在这条往返上，**别顺手改**。
+
+**关联**：`shaders/glsl/q4_k_matmul{,_cooperative}.comp`、
+`shaders/glsl/q5_k_matmul{,_cooperative}.comp`、`shaders/glsl/q6_k_matmul.comp`、
+`shaders/glsl/q2_k_matmul.comp`、`shaders/glsl/q3_k_matmul.comp`、
+`shaders/glsl/q8_matmul_cooperative_direct.comp`、`src/vulkan/ops.rs`、
+TODO-149 的事实九与事实十一。
+
+## 归档：已完成适配的模型
+
+已完成适配的模型，其**契约**（张量名、形状、参考 pin、复现命令）都在各自的
+oracle README 或 usage 文档里，这里不再重复；只列**还没做完的部分**。
+
+### ERNIE-Image / Turbo (8B, single-stream DiT) — CPU 实验支持（2026-10-05）
+
+契约与复现命令见
+[`tools/oracle/ernie_image/README.md`](../../tools/oracle/ernie_image/README.md)。
+
+**待完成**：
+
+- Turbo 独立权重；
+- SIMD/FMA 数值对齐，及 512/1024 的生成质量验证（CPU 路径；尚无 ERNIE
+  Vulkan/GPU 支持验证，不能继承 Z-Image 的加速结论）。
+
+### AuK-Base (1.5B, Flux2Edit 音频 DiT) — 🚧 进行中（2026-10）
+
+契约见 [`docs/usage/auk.md`](../usage/auk.md)，数值对齐与复现见
+[`tools/oracle/auk/README.md`](../../tools/oracle/auk/README.md)。
+
+**待优化**（follow-up，no rush）已挪到上面的 Low Priority 清单里。
+
+### ACE-Music-V1-Flash (循环 LM + flow-matching DiT + 频谱解码器) — 阶段 0–9 已落地（2026-12-23）
+
+契约、门与复现命令见
+[`tools/oracle/ace_music/README.md`](../../tools/oracle/ace_music/README.md)
+与
+[`validation.md`](../../tools/oracle/ace_music/validation.md)；工程说明见
+[`docs/develop/ACE_MUSIC.md`](ACE_MUSIC.md)。
+
+**总账在 [#432](https://github.com/Liyulingyue/rust-model-inference/issues/432)** ——
+所有 ACE 相关的进展都沉淀在那个 issue 里：正文是当前状态，每落一步发一条
+评论（阶段、提交、门、数字）。要往这个模型上加东西，先去那里记一笔。
+
+**待完成**（按性价比排序；做完了的阶段与踩过的坑见 #432 与 git history）：
+
+- **语言模型的设备路径** —— 循环**逐层驱动**主干（每个逻辑 visit 一次前向），
+  所以常驻的设备执行器接不了手；`--compute vulkan` 明确拒绝
+  （`This hybrid model does not support full-model Vulkan`），`--compute auto`
+  找到设备但整段留在 CPU。**这是整条歌曲路线剩下的最大一块**：它同时决定
+  投机的便宜（见下）、DiT 的去噪速度与整首歌的时间。参考同仓库别的混合架构
+  （`src/models/diffusion/auk/vae_gpu.rs` 那种设备驻留的运行时），
+  但循环的 32 个 visit 每个都有自己的 KV 槽与递归状态 ⇒ 不是一个现成的形状。
+  **深挖在 [TODO-143](#todo-143-ace-music-的循环语言模型上不了设备--整条歌曲路线剩下最大的一块)**；
+- **投机解码默认关着** —— 契约、抓取、验证/回滚与**精确拒绝采样**都接上了
+  （贪心接受下音乐阶段的 token 与普通跑**逐个相同**；拒绝采样的单测证明它
+  抽出来的确实是目标的分布），但实测在 CPU 上**慢 1.7 倍**（同样 50 个 token，
+  投机的 70.1 秒、普通的 40.8 秒）——投机轮要把目标在整个草稿块上跑一遍
+  （8 个草稿 = 9 行），而 CPU 从更宽的批里拿不到便宜（矩阵乘按行线性计价）。
+  **投机的便宜在设备的批处理上**，所以这一条是上面那条的下游：语言模型上了
+  设备，投机才值得打开。CLI 的 `--song-drafter` 与 HTTP 的 `"drafter": true`
+  可以现在打开；
+- **Q4_K_M 的质量验证** —— 故意没跑；配方写在
+  [ACE_MUSIC.md](ACE_MUSIC.md#the-q4_k_m-quality-validation)，三步按顺序：
+  ① 转换器要能出**混合**的 Q4_K_M（现在 `--quant q4_k` 写的是**纯** Q4_K，
+  混合类型要共享量化器 `tools/converter/utils/quantize_gguf.py` 为这个模型
+  做逐行的 Q4_K/Q6_K/Q8_0 选择）；② 引擎自己的门要在那个包上跑一遍
+  （LM 阶段的 43 个 prompt token 与 16 个贪心 token、流水线的 latent 与波形、
+  流式配方的 latent）；③ 与上游**同一批提示和 seed** 的质量比较
+  （WildSongBench 192 条 × 2 首，取 PER 较低的那首；ASB 上游那 200 条，各一首），
+  用公开的评分器打分。比较的是**均值**，不是逐首的门——上游说同一个 seed 在
+  不同运行时给出不同的歌，SongBench 均值在提示重采样下的标准差约 0.03，
+  那个量级的差是**平级**，不是退化。**注意**：上游的**质量验证**是那两个外部
+  基准；上游自己的配方是 16/15/50 步（`midpoint` 16 步 ⇒ 32 次前向、
+  `ab3` 15 个区间、`euler50` 50 步），**没有**「64 步」那一说；
+- **转置卷积的设备路径** —— 解码器的两个卷积已经走**平面式**的核
+  （`conv2d_plane` 与转置卷积的相位分解 `conv_transpose2d_phases`），两者都是
+  共享核的**逐位相同**算术（单测断言位相同）但快 42–114 倍，八帧解码从
+  **181 秒到 5.7 秒**（31 倍），波形与上游的差还是 **2.75e-6**。**剩下的**
+  是转置卷积自己的设备核：它没有，而新写一个着色器需要 CI 那套可复现的
+  工具链（glslang **15.1.0** 逐字节重建全部 SPIR-V）——这台机器上还没有。
+  **优先级已经变了**：CPU 这一侧不再是歌曲的瓶颈，所以设备核是「锦上添花」
+  而不是「不做就慢」；
+- **上游 `py3langid` 那条规则（去掉 `nb` 的版本）** —— 上游的第三条规则在
+  钉住的版本里**跑不起来**（`py3langid==0.4.0` 的模型没有 `nb` 类别，
+  `set_languages` 拒绝它 ⇒ 上游在分类之前就抛 `ValueError`），所以引擎同样
+  拒绝并把原因说清楚，门是逐条对拍上游自己的规则（参考脚本带真的
+  `py3langid`）：8/8，含上游抛错的三条。**想跑上游「本来想要」的那条规则**
+  是可以的，而且**不依赖 Python**：特征是字节 n-gram（长度 2–6），它那 39 MB
+  的 DFA **不用带**——行为等价于「每个位置取最长的、在特征词表里的后缀」
+  （在上游自己的 160 条歌词上逐个特征的计数完全相同，在 3000 条随机字节串上
+  也完全相同）；特征词表 101 381 条（约 400 KB），朴素贝叶斯的表 100 053 × 49
+  个 float16（约 10 MB）。也就是说那条规则**可以**跑，只是那 10 MB 的表得进
+  GGUF 包，而那已经**比上游多走一步**（上游是崩，我们是出语言）⇒ 先记着，
+  不擅自做。
+
+### Standard gemma3 trunk —— 剩 4B/12B/27B standard gemma3 的前置
+
+270M-it 的 embedding 提取路径已完成（`src/models/gemma3/` 同时服务 BitNet 270M 与
+standard gemma3-270m-it，两条 forward 共享 `text_encode`、`cfg.is_bitnet` 在 7 个投影
+处分发）；契约、e2e 与已知的模型限制见
+[`docs/usage/gemma.md`](../../docs/usage/gemma.md) 与
+`tests/gemma3_270m_it_e2e_embed.rs` / `tests/gemma3_270m_it_q4_k_m.rs`。
+
+**未做**（4B/12B/27B standard gemma3 的前置）：
+
+1. KV cache + decode loop（生成模式；当前只有 embedding extraction = last-token）。
+2. IT chat template（`tokenizer.chat_template` 已在 contract test 里锁定含
+   `<start_of_turn>{role}\n…<end_of_turn>\n`，但 `run_shared_inference` 仍返回 error）。
+3. **Bit-exact 对照 oracle**：本机没有 cmake/PyTorch/bitnet.cpp build；任何
+   "对得上 llama.cpp b96806d --temp 0 --top-k 1 golden log" 的工作需 cmake 工具链，
+   目前不可达。Forward 通过有限 golden test 验证（shape / finite / range /
+   determinism / discrimination）—— 跟 BitNet-270M 的 e2e 套件同级别。
+
+---
+
+## SIMD extension inventory
+
+This project targets the following SIMD instruction sets:
+
+| Architecture | Extensions used | Detection | Files |
+|---|---|---|---|
+| **x86_64** (Intel Core Ultra 5 125H, AMD Zen 4, etc.) | SSE2 / SSE4.2 / AVX / **AVX2** / **FMA** / **F16C** / **BMI2** | `is_x86_feature_detected!` | `src/ops/simd_avx2.rs`, `src/ops/kernel/*/avx2*.rs` |
+| x86_64 (带 AVX-512 的 Intel/AMD 处理器) | + **AVX-512F** / **AVX-512BW** / **AVX-512VNNI** | runtime gate | `src/ops/kernel/simd_avx512.rs`（F32/BF16/F16 zmm matmul 已接线，见 COMPLETED_NOTES §4.41）与 `src/ops/kernel/q8_0/avx512vnni.rs`（Q8_0 zmm VNNI 已接线，见 §4.82） |
+| x86_64 (Intel Alder Lake+, Zen 5) | + **AVX-VNNI** (`vpdpbusd`/`vpdpwssd`) | CPUID `avx_vnni` | `src/ops/kernel/q8_0/avxvnni.rs`（仅参考实现：Meteor Lake 慢 2.2-2.4×、x86-64 AVX-512 主机快 1.1-1.24×，dispatch 未接线——见 TODO-AVX-VNNI） |
+| x86_64 (Arrow Lake, Lunar Lake, Granite Rapids, Zen 5) | + **AVX-VNNI-INT8** (`vpdpbssd`) | CPUID `avxvnniint8` | (not yet wired — see TODO-AVX-VNNI below) |
+| **aarch64** | NEON / NEON-F16 / NEON-F32 | `is_aarch64_feature_detected!` | `src/ops/kernel/*/neon*.rs` |
+| aarch64 (Apple M1+) | + NEON-DOT / SME | runtime | (not yet wired) |
+
+### AVX-VNNI / AVX-512 background
+
+**AVX-VNNI**（CPUID `avx_vnni`，Intel Tiger Lake 2020 / AMD Zen 5 起支持；dev box
+Core Ultra 5 125H, Meteor Lake 有此位）提供 **`vpdpbusd`（unsigned×signed int8 dot，
+`_mm256_dpbusd_epi32`）** 与 `vpdpwssd`（i16×i16）。每条指令把 32 个 int8 乘积按
+8 个 int32 lane 水平累加。**注意**：`_mm256_dpbssd_epi32`（signed×signed）、
+`_mm256_dpbuud_epi32` 等属于 **AVX-VNNI-INT8**（CPUID `avxvnniint8`，Granite Rapids /
+Zen 5），是另一个更少见的 CPUID 位——在只有 AVX-VNNI 的机器上执行直接 SIGILL。
+
+**AVX-512 VNNI** (`vpdpbusd` with 64-lane / 16-int32 ops on zmm registers) is the server-class
+extension of the same idea: 2× the throughput per instruction (server-class and newest
+x86 CPUs support it). The current x86-64 dev host has `avx512_vnni`, so the Q8_0 zmm
+kernel was implemented, verified
+bit-exact against AVX2, and wired on 2026-12-29 (COMPLETED_NOTES §4.82); its measured
+advantage over AVX2 is only 0.98-1.13× on that host.
+
+### TODO-AVX-VNNI: int8 dot 加速
+
+> 状态：**开放项（范围缩小）**。原条目前提已修正——`_mm256_dpbssd_epi32` 属
+> AVX-VNNI-INT8（非 AVX-VNNI）；plain AVX-VNNI 的 `vpdpbusd` 在 Meteor Lake 上已否证，
+> 但 AVX-512 VNNI 的 zmm `vpdpbusd` 已在 x86-64 AVX-512 主机上实现并接线（COMPLETED_NOTES
+> §4.82，与 AVX2 逐位一致，微基准 0.98-1.13×）。剩下的目标是 `avxvnniint8` 的
+> `vpdpbssd`（见下方"待做"）。
+
+**原始目标**：在 `q8_0/avx2.rs` 的 int8 dot（`_mm256_maddubs_epi16` → `_mm256_madd_epi16`）
+基础上用 AVX-VNNI 缩成 1 条指令，预期 1.3-1.5×。
+
+**调查结论（2026-11-21，Core Ultra 5 125H / Meteor Lake 实测）**：
+
+1. **原条目指令名写错了**。`_mm256_dpbssd_epi32`（signed×signed int8 dot）属于
+   **AVX-VNNI-INT8**（CPUID `avxvnniint8`，Granite Rapids / Zen 5），不是 AVX-VNNI；
+   在 dev box 上按原计划实现直接 `SIGILL`（gdb 定位到 `vpdpbssd %ymm`）。
+   AVX-VNNI（CPUID `avx_vnni`）只有 `vpdpbusd`（unsigned×signed）/ `vpdpwssd`（i16×i16）。
+2. **AVX-VNNI 无法去掉 sign fixup**。Q8_0 权重和 activation 都是有符号 int8，`vpdpbusd`
+   要求第一操作数无符号，`_mm256_sign_epi8` ×2 必须保留；能省的只有
+   `maddubs → madd` 两条里的 1 条，还要多 1 条 `vpxor` 清零三操作数累加器。
+3. **实测更慢**。release 单线程、Qwen3-0.6B `blk.0.attn_q`（1024×2048）交替测量 5 轮：
+   AVX2 kernel 5.4-5.8 ms / 100 次 vs AVX-VNNI kernel 12.5-13.2 ms / 100 次
+   （**0.42-0.47×**）。Meteor Lake 上 `vpdpbusd ymm` 的 uop 成本高于流水良好的
+   `vpmaddubsw` + `vpmaddwd` 组合。
+
+**落地产物**：`src/ops/kernel/q8_0/avxvnni.rs`（`vpdpbusd` 版 kernel + 3 个测试：uniform、
+±127 极端值、Qwen3-0.6B 真实权重）。kernel 与 AVX2 路径**逐位一致**（两者每 block 的
+int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**dispatch 保持 AVX2 默认**；
+该文件仅作测量记录，任何机型启用前必须重测 A/B。
+
+**顺手修的契约边界**：`_mm256_sign_epi8(-128, …)` 在 int8 里无法取负（|-128| 仍是 -128），
+权重或 activation 含 -128 时 sign fixup 会算错。仓库 Q8_0 量化器
+（`quantize_q8_0_into_scalar_range`）clamp 到 ±127，真实权重文件同样是 ±127，生产不会
+触发；`avx2.rs` / `avxvnni.rs` real-model 测试的输入生成已改到契约内（原来 `(i as i8)`
+会造出 -128，且此前因模型路径 `../models/...` 在本机从未真正跑过）。
+
+**2026-12-29 更新（本机 x86-64 AVX-512 主机）**：AVX-512 VNNI（zmm
+`_mm512_dpbusd_epi32`）已实现并接入 Q8_0 dispatch（`src/ops/kernel/q8_0/avx512vnni.rs`，
+见 COMPLETED_NOTES §4.82）。与 AVX2 逐位一致；release-fast 单线程 50 次均值的
+`zmm/avx2` 为 0.98-1.13×（五个 Qwen3 形状），收益很小。同机复测 ymm 版
+`avxvnni.rs` 反而比 AVX2 快 1.08-1.24×，与 Meteor Lake 的 0.42-0.47× 相反 ⇒ 更加说明
+plain AVX-VNNI 的 A/B 结果依机型而变，不能为了一台机器全局接线；仍需在
+`avxvnniint8` 目标机上实测后再决定 `vpdpbssd` 路径。
+
+**待做（开放项，非否决）**：`avxvnniint8` 路径（`_mm256_dpbssd_epi32`，signed×signed
+直接点积）——去掉 2 条 sign fixup、horizontal add 缩 1 条、无 -128 边角，结构上就是
+原条目想要的收益。按机型分两档：
+
+| 机型 | CPUID | 应做的 kernel |
+|---|---|---|
+| **Arrow Lake / Lunar Lake**（消费端，无 AVX-512） | `avxvnniint8` | ymm `_mm256_dpbssd_epi32` —— 那里**唯一可用的单指令 int8 dot**，原条目的预期收益在这档成立 |
+| Granite Rapids / Zen 5 | `avxvnniint8` + AVX-512 | zmm `_mm512_dpbssd_epi32`（2× lane 宽），优于 ymm 版；即上方 SIMD 表中 Q8_0 zmm VNNI 内核的 avxvnniint8 延伸（去掉 sign fixup） |
+
+前置条件：本机（Meteor Lake）无法验证 `avxvnniint8`，需要一台目标机型实跑 parity
+测试（复用 `avxvnni.rs` 的 3 测试模板：uniform / ±127 极端值 / 真实权重）通过后才能接
+dispatch——`vpdpbssd` 在有该 CPUID 的机器上语义更简单（无 sign fixup），但**没实测过的
+kernel 不接线**的纪律不变。
+
+### LLama trunk matmul 真实瓶颈（per-token）
+
+解码时 n_out=1，所有 matmul kernel 的内并行（按 n_out 切 rows）失效——线程利用率 12.5%（1/8）。
+**这是 autoregressive decode 慢的真凶**，不是 SIMD 缺位。
+
+修复路径见 TODO-010（batched prefill）+ 自动接受单 token decode 慢的现实（llama.cpp 同样慢）。

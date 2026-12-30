@@ -39,6 +39,27 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--enhance" => options.enhance = true,
             "--yue2" => options.yue2 = true,
+            "--song" => options.song = true,
+            "--no-streaming" => options.no_streaming = true,
+            "--song-drafter" => options.song_drafter = true,
+            "--no-text-guard" => options.no_text_guard = true,
+            "--no-json-grammar" => options.no_json_grammar = true,
+            "--caption" => {
+                options.caption = Some(required_string_value(args, &mut i, "--caption")?);
+            }
+            "--bpm" => {
+                options.bpm = Some(required_string_value(args, &mut i, "--bpm")?);
+            }
+            "--keyscale" => {
+                options.keyscale = Some(required_string_value(args, &mut i, "--keyscale")?);
+            }
+            "--timesignature" => {
+                options.timesignature =
+                    Some(required_string_value(args, &mut i, "--timesignature")?);
+            }
+            "--sampler" => {
+                options.sampler = Some(required_string_value(args, &mut i, "--sampler")?);
+            }
             "--dreamx" => options.dreamx = true,
             "--astronex" => options.astronex = true,
             "--planner" => {
@@ -94,6 +115,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--video-request" => {
                 options.video_request = Some(required_path_value(args, &mut i, "--video-request")?);
+            }
+            "--world-action-request" => {
+                options.world_action_request =
+                    Some(required_path_value(args, &mut i, "--world-action-request")?);
+            }
+            "--world-action-components" => {
+                options.world_action_components = Some(required_path_value(
+                    args,
+                    &mut i,
+                    "--world-action-components",
+                )?);
             }
             "--system-one-request" => {
                 options.system_one_request =
@@ -240,6 +272,16 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
                 i += 1;
             }
+            "--video-solver" => {
+                options.video_solver = Some(required_string_value(args, &mut i, "--video-solver")?);
+            }
+            "--video-shift" => {
+                options.video_shift = Some(
+                    required_string_value(args, &mut i, "--video-shift")?
+                        .parse()
+                        .map_err(|e| format!("invalid --video-shift: {e}"))?,
+                );
+            }
             "--video-frames" => {
                 let value = args.get(i + 1).ok_or("Missing value for --video-frames")?;
                 options.astronex_frames = Some(
@@ -377,9 +419,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--overwrite" => options.overwrite = true,
             "--allow-memory-overcommit" => options.allow_memory_overcommit = true,
             "--temp" => {
-                if i + 1 < args.len() {
-                    options.temperature = Some(args[i + 1].parse().unwrap_or(0.6));
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(temperature) => options.temperature = Some(temperature),
+                        Err(_) => {
+                            options.temperature = Some(0.6);
+                            options.invalid_temperature = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_temperature = true;
                 }
             }
             "--temperature" => {
@@ -431,9 +481,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 i += 1;
             }
             "--threads" => {
-                if i + 1 < args.len() {
-                    options.threads = args[i + 1].parse().unwrap_or(0);
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(threads) => options.threads = threads,
+                        Err(_) => {
+                            options.threads = 0;
+                            options.invalid_threads = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_threads = true;
                 }
             }
             "--dump-logits" => options.dump_logits = true,
@@ -485,6 +543,8 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
             }
             "--kv-cache" => {
+                options.invalid_kv_cache =
+                    !matches!(args.get(i + 1).map(String::as_str), Some("f16" | "f32"));
                 if i + 1 < args.len() {
                     options.kv_format = match args[i + 1].get(0..) {
                         Some("f32") => KvFormat::F32,
@@ -517,6 +577,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     i += 1;
                 }
             }
+            "--duplex" => options.duplex = true,
+            "--edgeinstant-voice" => {
+                let path = args
+                    .get(i + 1)
+                    .filter(|x| !x.starts_with("--") && !x.is_empty())
+                    .ok_or("--edgeinstant-voice requires a GGUF path")?;
+                options.edgeinstant_voice = Some(path.into());
+                i += 1;
+            }
             "--tts-model" => {
                 if i + 1 < args.len() {
                     options.tts_model = Some(args[i + 1].as_str().into());
@@ -540,7 +609,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--image" => {
                 if i + 1 < args.len() {
-                    options.image = Some(args[i + 1].as_str().into());
+                    if let Some(previous) = options.image.replace(args[i + 1].as_str().into()) {
+                        options.previous_images.push(previous);
+                    }
                     i += 1;
                 }
             }
@@ -549,7 +620,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     .get(i + 1)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or("Missing value for --video")?;
-                options.video = Some(value.as_str().into());
+                options.multiple_videos |= options.video.replace(value.as_str().into()).is_some();
                 i += 1;
             }
             "--vae" => {

@@ -7,7 +7,7 @@
 //! [`load_weight`] had to be made ten times. This module is the single copy.
 
 use crate::core::tensor::TensorSource;
-use crate::ops::kernel::{QuantizedTensor, Weight};
+use crate::ops::kernel::Weight;
 
 pub(crate) fn load_vec(
     source: &dyn TensorSource,
@@ -18,30 +18,26 @@ pub(crate) fn load_vec(
         .map_err(|e| format!("{name}: {e}"))
 }
 
+/// Load one boundary-head matrix.
+///
+/// This used to be a copy of the shared loader, and the copy was the
+/// narrower one: it checked the declared shape and then built the weight,
+/// without the format whitelist, without the "no kernel can hold this
+/// format" guard (`QuantizedTensor::from_bytes` panics on such a format,
+/// on the path that reads a user's model file), without the row length
+/// check against the format's block size, and without the byte length
+/// check against the declared shape.
+///
+/// The shared loader does all of that, so the copy is gone: the boundary
+/// heads are the only callers and they have no format of their own to
+/// allow-list.
 pub(crate) fn load_weight<'a>(
     source: &'a dyn TensorSource,
     name: &str,
     n_in: usize,
     n_out: usize,
 ) -> Result<Weight<'a>, String> {
-    let info = source
-        .tensor_info(name)
-        .ok_or_else(|| format!("missing tensor {name}"))?;
-    if info.dims != [n_in as u64, n_out as u64] {
-        return Err(format!(
-            "tensor {name} has dims {:?}, expected [{n_in}, {n_out}]",
-            info.dims
-        ));
-    }
-    let bytes = source
-        .tensor_slice(name)
-        .ok_or_else(|| format!("missing tensor data {name}"))?;
-    Ok(Weight::from_quantized(QuantizedTensor::from_bytes(
-        bytes,
-        info.ggml_type,
-        n_in,
-        n_out,
-    )))
+    crate::core::tensor::load_weight_any(source, name, n_in, n_out, None)
 }
 
 pub(crate) fn apply_linear_full(
@@ -92,6 +88,81 @@ pub(crate) fn apply_linear_rows(
             weight,
             bias,
             &mut output[row * n_out..][..n_out],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tensor::{GGMLType, MetaValue, TensorInfo};
+
+    struct OneTensor {
+        info: TensorInfo,
+        bytes: Vec<u8>,
+    }
+
+    impl TensorSource for OneTensor {
+        fn metadata(&self, _key: &str) -> Option<&MetaValue> {
+            None
+        }
+
+        fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+            (name == "w").then_some(&self.info)
+        }
+
+        fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+            (name == "w").then_some(self.bytes.as_slice())
+        }
+    }
+
+    fn source(ty: GGMLType, bytes: Vec<u8>) -> OneTensor {
+        OneTensor {
+            info: TensorInfo {
+                name: "w".into(),
+                dims: vec![4, 2],
+                ggml_type: ty,
+                offset: 0,
+            },
+            bytes,
+        }
+    }
+
+    /// A format no kernel can hold is an error, not a panic.
+    ///
+    /// The loader this replaced built the weight straight from the bytes,
+    /// so a format the shared kernels cannot read reached
+    /// `QuantizedTensor::from_bytes`, which panics on it -- on the path
+    /// that reads a user's model file. The shared loader reports it.
+    ///
+    /// `Q8_1` is a valid GGML type (it is the activation format of some
+    /// quantizers) and no weight kernel holds it, so it is the case the
+    /// shared loader has to refuse.
+    #[test]
+    fn a_format_without_a_kernel_is_an_error_not_a_panic() {
+        let error = match load_weight(&source(GGMLType::Q8_1, vec![0; 8]), "w", 4, 2) {
+            Err(error) => error,
+            Ok(_) => panic!("a format without a kernel was accepted"),
+        };
+        assert!(
+            error.contains("no weight kernel"),
+            "unexpected error: {error}",
+        );
+    }
+
+    /// A byte length that does not match the declared shape is an error.
+    ///
+    /// The copy this replaced never checked it: it handed the bytes to the
+    /// kernel as they were, so a truncated tensor was read past its end.
+    #[test]
+    fn a_short_tensor_is_an_error() {
+        let error = match load_weight(&source(GGMLType::F32, vec![0; 8]), "w", 4, 2) {
+            Err(error) => error,
+            Ok(_) => panic!("a short tensor was accepted"),
+        };
+        assert!(
+            error.contains("byte length") || error.contains("data length"),
+            "unexpected error: {error}",
         );
     }
 }

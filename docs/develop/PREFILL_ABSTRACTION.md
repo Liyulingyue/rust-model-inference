@@ -63,7 +63,7 @@ Plus the existing helpers:
 | `nemotron_h` | partial (`prefill()` calls `forward_layer(length)` which still loops `for t in 0..length`) | ❌ | ❌ |  |
 | `qwen3/asr` | ✅ | ✅ | ❌ |  |
 | `qwen3/tts` | ✅ | ✅ | ❌ |  |
-| `llama` | ✅ (`session.rs::forward_chunk_batched_real`) | ✅ (via `prefill_chunks` + `ChunkedPrefill`) | ✅ (`LlamaSession` impl; **real batched Q/K/V + wo + gate/up/down matmul + batched flash attention** at `B > 1`; wired into `app/text.rs:701` JEV path; legacy free-function retained as fallback) | **~2× prefill speedup at `B = 64`** |
+| `llama` | ✅ (`session.rs::forward_chunk_batched_real`) | ✅ (via `prefill_chunks` + `ChunkedPrefill`) | ✅ (`LlamaSession` impl; **real batched Q/K/V + wo + gate/up/down matmul + batched flash attention** at `B > 1`; wired into `src/app/jev/single/llama.rs:191` JEV path; legacy free-function retained as fallback) | **~2× prefill speedup at `B = 64`** |
 | `lfm2` | ❌ | ✅ (dispatch loop marked `_prefill_chunks`) | ✅ (`Lfm2Session` impl; B=1 fallback delegates to `run_forward_logits_lfm2_with_batch`; `forward_attention_chunked(rows, base_position, …)` skeleton with rows threaded but `rows > 1` branch still per-row placeholder) | shortconv SSM keeps per-row by construction; per-row attention math makes lifting a 200+ line change with no easy isolation boundary |
 | `lfm25` | ❌ | ✅ (dispatch loop marked `_prefill_chunks`) | ✅ (`Lfm25Session` impl; B=1 fallback delegates to `run_forward_logits_lfm25_with_batch`) | same as lfm2 |
 | `lfm2moe` | ❌ | ✅ (dispatch loop marked `_prefill_chunks`) | ✅ (`Lfm2MoeSession` impl; B=1 fallback delegates to `run_forward_logits_lfm2moe_with_batch`; new `_inner` body extracted from `run_inference`) | MoE router + SSM shortconv keep per-row by construction |
@@ -137,11 +137,13 @@ The session's `forward_chunk` dispatches on `rows`:
   loaded once per head instead of `rows × n_head` times; online
   softmax with rescale); LM head projects the last row only.
 
-The batched path is wired into `app/text.rs:701` (JEV question
-classifier) as a forwarder around `LlamaSession::from_source_with_max_rows
-(...).forward_logits_chunked(...)`; on construction failure we fall
-back to the legacy `run_forward_logits_llama_inner` so JEV still
-works on models that don't fit the new session.
+The batched path is wired into `src/app/jev/single/llama.rs:191` (JEV
+question classifier) as a forwarder around
+`run_forward_logits_llama_with_batch`
+(`src/models/llama/trunk/forward.rs:2218`), which builds a
+`LlamaSession` and calls `forward_logits_chunked(...)`; on construction
+failure we fall back to the legacy `run_forward_logits_llama_inner` so JEV
+still works on models that don't fit the new session.
 
 ### `lfm2` / `lfm25` / `lfm2moe`
 
@@ -165,7 +167,9 @@ tiled flash attention is the next step, and is the same shape as
 the llama lift. As a stop-gap, the per-step loop in
 `run_forward_logits_lfm2` is wrapped by an outer `prefill_chunks`
 so the dispatch matches the trait default; `--prefill-batch-size`
-routes through the new wrappers in `app/text.rs:890, 1083`.
+routes through the new wrappers in `src/models/lfm2/trunk/forward.rs:1411`
+(lfm2, and lfm25 which re-exports it) and
+`src/models/lfm2moe/trunk/forward.rs:260` (lfm2moe).
 
 ### `spark`
 

@@ -111,7 +111,8 @@ src/models/{model_name}/
 | 模型 | 实际结构 | 说明 |
 |------|---------|------|
 | **dots** | 不适用 trunk/ — LLM 部分为 arch=`qwen2` 独立 GGUF，由元数据驱动加载；mmproj 部分为 arch=`dotstts` | TTS：`tools/converter/dots/convert_dots_tts.py` 导出 LLM gguf（arch=qwen2, 255 tensors）+ mmproj（arch=dotstts）。子模块：`config.rs`、`schedule.rs`、`llm.rs`、`patch_encoder.rs`、`dit.rs`、`speaker.rs`、`vocoder.rs`、`generate.rs`、`edit.rs`、`weights.rs`、`speaker/{exp, log, melbank}.rs`。推理入口 `--tts --model … --mmproj … [--ref-audio] [--ref-text]` |
-| **breeze** | **未迁移** — 应进 `trunk/` | 当前 `breeze/mod.rs`（702 行）+ `breeze/transformer.rs`（648 行 backbone）+ `breeze/tests.rs`（334 行）+ `breeze/codec/{decoder, encoder, mod, tests}.rs`（codec 是 sibling）。`transformer.rs` 是 backbone，应拆到 `trunk/{config, weights, forward, session}.rs`（§9 待迁移）。`transformer.rs` 反向依赖 `breeze::codec::BreezeCodec`，与 §2.2 sibling → trunk 方向一致 |
+| **voxcpm2** | `network.rs` 与 `network/` 承担主干职责 | 双因果 LM、局部编码器和扩散模型共用 `network/transformer.rs`。配置、权重加载、前向与会话状态由 `network` 模块管理。顶层 `mod.rs` 提供 `generate`、`synthesize` 和 `stream`，协调主干与 `codec/` AudioVAE，供 CLI 和 HTTP 共用。 |
+| **breeze** | **未迁移** — 应进 `trunk/` | 当前 `breeze/mod.rs`（761 行）+ `breeze/transformer.rs`（648 行 backbone）+ `breeze/tests.rs`（407 行）+ `breeze/codec/{decoder, encoder, mod, tests}.rs`（codec 是 sibling）。`transformer.rs` 是 backbone，应拆到 `trunk/{config, weights, forward, session}.rs`（§9 待迁移）。`transformer.rs` 反向依赖 `breeze::codec::BreezeCodec`，与 §2.2 sibling → trunk 方向一致 |
 | **vibevoice_asr** | **未迁移** — 应进 `trunk/` | 当前 `vibevoice_asr/{config, encoder, generate, llm, mod}.rs`。`llm.rs` 848 行是 arch=`qwen2` LLM + `clip` mmproj + `vibevoice_asr` projector 的 LLM 部分，应拆到 `trunk/{config, weights, forward, session}.rs`；`encoder.rs` 是 acoustic + semantic tokenizer sibling（§9 待迁移） |
 | **qwen_drive** | **跨模型 trunk 复用** — 无独立 trunk/ | 直接使用 `qwen35::Qwen35Model` 作 backbone；本目录只放规划头（`planning.rs` 1498 行）+ 感知头（`perception/{bev, fpn, heads, mod, ops}.rs`） + `scene.rs` + `weights.rs` + `config.rs` + `rng.rs`。§6 「单一事实源」不适用，因为没有自己的 trunk 复制 |
 | **diffusion** | 不适用 trunk/ — 多个独立子项目 | 当前结构 `diffusion/{mod.rs, pig.rs}` + `diffusion/dreamx/{mod, audio_vae, config, creator, kernels, lightvae, media, refiner, text, upsampler, video_vae}.rs`（DreamX-Creator，Experimental）+ `diffusion/z_image/{mod, dit, text, vae, qwen_merges.txt}.rs`（Z-Image Turbo，§4 旧版只提到 `pig.rs / dit.rs / vae.rs` 已过期）。`z_image/text.rs` 复用 qwen3 trunk 作为文本编码器；`z_image/dit.rs` 2314 行 + `video_vae.rs` 1914 行均超警戒线（§9 待评估） |
@@ -189,7 +190,7 @@ src/models/{model_name}/
 | `SUPPORTED_EMBEDDING_TYPES` | `ops/embedding.rs`（已统一） | — ✅ |
 | qwen3/asr/mel_encoder 的 `add_residual` / `layer_norm_rows` / `apply_gelu_erf` / `full_attention_into` / `checked_product` / `resize_f32` / `reserved_f32` / `static_tensor` / `load_f32_tensor` | qwen3/asr/mel_encoder.rs（`qwen3/omni.rs` 当前直接 `use`） | §2.2 sibling → sibling 禁止；helper 应公开 `pub(crate)` 或下沉到 `core/audio.rs`（§9 待迁移） |
 | lfm2 / lfm25 / lfm2moe 的 shortconv state buffer（`Vec<Vec<f32>>` + `l_cache` × `n_embd` × `d_conv`） | `forward.rs` 内嵌（lfm2:184、lfm25 同上） | 若 §4 描述「需 `trunk/scratch.rs`」成立，应抽到 `trunk/scratch.rs`；目前 §4 描述与现实不一致，记入 §9 |
-| qwen35 mamba2 SSM state / qwen_drive perception feature map | `qwen35/trunk/scratch.rs`（197 行）/ `qwen_drive/perception/` 各模块 | 已下沉到各模型 scratch；qwen_drive 不走统一 scratchpad 是因为 perception 是非 transformer 算子（BEVFormer / MS-Deform-Attn / FPN），与 §3 「执行 hot path 走 Arena」的法则二一致 |
+| qwen35 mamba2 SSM state / qwen_drive perception feature map | `qwen35/trunk/scratch.rs`（463 行）/ `qwen_drive/perception/` 各模块 | 已下沉到各模型 scratch；qwen_drive 不走统一 scratchpad 是因为 perception 是非 transformer 算子（BEVFormer / MS-Deform-Attn / FPN），与 §3 「执行 hot path 走 Arena」的法则二一致 |
 
 未来新增任何跨模型共性工具，按同样模式处理：**先入 `core/`，再被模型调用，不允许模型内部重新实现等价逻辑**。
 
@@ -420,16 +421,16 @@ for _n in 0..(QK_K / 128) {
 
 | # | 文件 | 行数 | 评估 | 建议 |
 |---|------|------|------|------|
-| Z-1 | `qwen35/vision/mod.rs` | 2926 | 已超 §2.2 警戒线（≥1500） | 按 vision encoder / projector / mRoPE / deepstack / scratchpad 职责再拆 4–5 个文件 |
-| Z-2 | `qwen3/asr/mel_encoder.rs` | 2840 | 高内聚音频编码算法 | 关注 |
-| Z-3 | `diffusion/z_image/dit.rs` | 2314 | 高内聚 DiT forward（per-block compute） | 关注 |
-| Z-4 | `diffusion/dreamx/video_vae.rs` | 1914 | 高内聚 video VAE | 关注 |
-| Z-5 | `qwen3/vision/mod.rs` | 1806 | 已超警戒线 | 按 vision encoder / projector / deepstack / scratchpad 拆 3–4 个文件 |
-| Z-6 | `diffusion/dreamx/creator.rs` | 1519 | 刚超警戒线 | 关注 |
-| Z-7 | `dots/speaker.rs` | 2309 | 高内聚 speaker encoder + 合成 | 关注 |
-| Z-8 | `dots/vocoder.rs` | 1797 | 高内聚 vocoder | 关注 |
-| Z-9 | `dots/llm.rs` | 1384 | 接近警戒线 | 关注 |
-| Z-10 | `dots/patch_encoder.rs` | 1402 | 接近警戒线 | 关注 |
+| Z-1 | `qwen35/vision/mod.rs` | 4807 | 已超 §2.2 警戒线（≥1500） | 按 vision encoder / projector / mRoPE / deepstack / scratchpad 职责再拆 4–5 个文件 |
+| Z-2 | `qwen3/asr/mel_encoder.rs` | 3409 | 高内聚音频编码算法 | 关注 |
+| Z-3 | `diffusion/z_image/dit.rs` | 4672 | 高内聚 DiT forward（per-block compute） | 关注 |
+| Z-4 | `diffusion/dreamx/video_vae.rs` | 2378 | 高内聚 video VAE | 关注 |
+| Z-5 | `qwen3/vision/mod.rs` | 2950 | 已超警戒线 | 按 vision encoder / projector / deepstack / scratchpad 拆 3–4 个文件 |
+| Z-6 | `diffusion/dreamx/creator.rs` | 1589 | 刚超警戒线 | 关注 |
+| Z-7 | `dots/speaker.rs` | 2343 | 高内聚 speaker encoder + 合成 | 关注 |
+| Z-8 | `dots/vocoder.rs` | 1927 | 高内聚 vocoder | 关注 |
+| Z-9 | `dots/llm.rs` | 1420 | 接近警戒线 | 关注 |
+| Z-10 | `dots/patch_encoder.rs` | 1461 | 接近警戒线 | 关注 |
 
 评估标准：高内聚单一职责（如音频编码、DiT、VAE、speaker encoder）即使 >1500 行也可接受；多职责混合（如 vision encoder + projector + scratchpad 同一文件）必须拆。
 
@@ -449,7 +450,8 @@ for _n in 0..(QK_K / 128) {
 ### 9.6 长期方向：架构数增长的系统性解
 
 §9.1–9.5 都是「单目录级」的存量偏差修复；但 `src/models/` 的架构数本身仍在
-线性增长（2026-09-22 时 10 个，2026-11-19 已 57 个条目 / 22 万行）。目录规范
+线性增长（2026-09-22 时 10 个；2026-12-30 实测 `src/models/` 下 **78** 个条目、
+**358,483** 行）。目录规范
 只治「每个模型放哪儿」，不治「每接入一个新架构就要手写 ~1500 行 forward」。
 半步图组装器（layer_template）、组件级组装、按需编译（feature gate）三个
 方向的论证见 [`ARCHITECTURE_EVOLUTION.md`](ARCHITECTURE_EVOLUTION.md)——

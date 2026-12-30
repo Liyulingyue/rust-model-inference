@@ -27,7 +27,10 @@ pub(crate) mod clm;
 pub(crate) mod grouped;
 mod inkling2;
 pub(crate) mod single;
+mod template;
 pub(crate) mod types;
+
+pub(crate) use template::TemplateScorer;
 
 pub use adapters::gliner2::{
     gliner2_schema, load_gliner2_source, parse_schema, run_gliner2_decision, run_gliner2_scoring,

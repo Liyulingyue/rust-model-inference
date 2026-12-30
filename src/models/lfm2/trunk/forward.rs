@@ -70,33 +70,68 @@ pub fn run_inference(
     thinking: bool,
     jinja: &crate::prompt::jinja::Options,
 ) -> Result<(), String> {
+    run_inference_turns(
+        source,
+        &[Lfm2Message {
+            role: "user",
+            content: prompt,
+        }],
+        max_tokens,
+        temperature,
+        n_threads_arg,
+        profile,
+        kv_format,
+        max_context,
+        repetition_penalty,
+        thinking,
+        jinja,
+    )
+    .map(drop)
+}
+
+/// Multi-turn entry: renders the whole conversation (system / user /
+/// assistant turns) through the same precedence as the one-shot path —
+/// `--jinja` template first, hand-written builder as the fallback — and
+/// returns the generated text so the interactive REPL can append it to its
+/// history. One-shot callers use [`run_inference`], which drops the reply.
+pub fn run_inference_turns(
+    source: &dyn TensorSource,
+    messages: &[Lfm2Message],
+    max_tokens: usize,
+    temperature: f32,
+    n_threads_arg: usize,
+    profile: bool,
+    kv_format: KvFormat,
+    max_context: usize,
+    repetition_penalty: f32,
+    thinking: bool,
+    jinja: &crate::prompt::jinja::Options,
+) -> Result<String, String> {
     let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
         .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
     // `--jinja` renders the model's own template. For LFM2.5 that is not
     // cosmetic: the hand-written builder omits `<|im_end|>` entirely, so the
     // two paths genuinely differ. See docs/usage/chat-template.md.
-    let input_tokens = match crate::prompt::jinja::single_turn_tokens(
+    let chat: Vec<crate::prompt::jinja::ChatMessage> = messages
+        .iter()
+        .map(|m| crate::prompt::jinja::ChatMessage::text(m.role, m.content))
+        .collect();
+    let input_tokens = match crate::prompt::jinja::conversation_tokens(
         &tokenizer,
         jinja,
         &|k| source.metadata(k).cloned(),
-        prompt,
+        &chat,
+        true,
         Some(thinking),
     )? {
         Some(ids) => ids,
-        None => build_lfm2_chat_prompt_with_thinking(
-            &tokenizer,
-            &[Lfm2Message {
-                role: "user",
-                content: prompt,
-            }],
-            thinking,
-        )?,
+        None => build_lfm2_chat_prompt_with_thinking(&tokenizer, messages, thinking)?,
     };
     let stream: Vec<Lfm2StreamItem> = input_tokens
         .iter()
         .map(|&t| Lfm2StreamItem::Token(t))
         .collect();
-    run_inference_stream(
+    let generated = run_inference_stream(
         source,
         stream,
         max_tokens,
@@ -106,7 +141,51 @@ pub fn run_inference(
         kv_format,
         max_context,
         repetition_penalty,
-    )
+    )?;
+    Ok(tokenizer.decode(&generated, false))
+}
+
+/// One sampling step of the lfm2 decode loop, on the logits of the last row.
+///
+/// The repetition penalty comes first -- it divides the logit of every token
+/// that has already been generated -- and then the step either takes the
+/// argmax (`temperature <= 0`) or draws from the temperature-scaled top-40
+/// distribution with an RNG seeded from the token history.
+///
+/// The arithmetic is the one the decode loop has always used; this is a
+/// move, not a change. It is a separate function so that the penalty and
+/// the draw can be tested on fixed logits.
+fn sample_lfm2_step(
+    logits: &mut [f32],
+    temperature: f32,
+    repetition_penalty: f32,
+    counts: &std::collections::HashMap<u32, u32>,
+    rng: u64,
+) -> u32 {
+    crate::ops::sampling::apply_repetition_penalty(logits, counts, repetition_penalty);
+    if temperature <= 0.0 {
+        return logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+    }
+    for l in logits.iter_mut() {
+        *l /= temperature;
+    }
+    let top = sample_top_k(logits, 40);
+    let r = ((rng >> 33) as f32) / (1u32 << 31) as f32;
+    let mut cum = 0.0f32;
+    let mut chosen = top[0].0;
+    for &(idx, prob) in &top {
+        cum += prob;
+        if cum >= r {
+            chosen = idx;
+            break;
+        }
+    }
+    chosen as u32
 }
 
 /// Multimodal entry: `stream` mixes text tokens and image embedding rows
@@ -121,8 +200,8 @@ pub fn run_inference_stream(
     _profile: bool,
     kv_format: KvFormat,
     max_context: usize,
-    _repetition_penalty: f32,
-) -> Result<(), String> {
+    repetition_penalty: f32,
+) -> Result<Vec<u32>, String> {
     let t0 = Instant::now();
     let cfg = Lfm2Config::from_source(source)?;
     let n_embd = cfg.n_embd;
@@ -237,6 +316,10 @@ pub fn run_inference_stream(
     let eos_id = tokenizer.eos_id();
     let mut generated_tokens: Vec<u32> = Vec::new();
     let mut all_tokens: Vec<u32> = Vec::new();
+    // The repetition penalty counts the tokens generated so far (the prompt
+    // is not counted -- the same convention as the other decoders in the
+    // repository: `ops::sampling::apply_repetition_penalty`).
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for item in &stream {
         if let Lfm2StreamItem::Token(t) = item {
             all_tokens.push(*t);
@@ -390,36 +473,11 @@ pub fn run_inference_stream(
         }
 
         let logits = &mut scratch.logits;
-        let chosen = if temperature <= 0.0 {
-            logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        } else {
-            for l in logits.iter_mut() {
-                *l /= temperature;
-            }
-            let top = sample_top_k(logits, 40);
-            let mut rng = 0u64;
-            for &t in &all_tokens {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(t as u64);
-            }
-            let r = ((rng >> 33) as f32) / (1u32 << 31) as f32;
-            let mut cum = 0.0f32;
-            let mut chosen = top[0].0;
-            for &(idx, prob) in &top {
-                cum += prob;
-                if cum >= r {
-                    chosen = idx;
-                    break;
-                }
-            }
-            chosen
-        };
-
-        let chosen_id = chosen as u32;
+        let mut rng = 0u64;
+        for &t in &all_tokens {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(t as u64);
+        }
+        let chosen_id = sample_lfm2_step(logits, temperature, repetition_penalty, &counts, rng);
         if eos_id == Some(chosen_id) {
             break;
         }
@@ -429,6 +487,7 @@ pub fn run_inference_stream(
 
         generated_tokens.push(chosen_id);
         all_tokens.push(chosen_id);
+        *counts.entry(chosen_id).or_insert(0) += 1;
 
         let text = decoder.push(chosen_id);
         print!("{}", text);
@@ -474,7 +533,9 @@ pub fn run_inference_stream(
     // the oracle's prompt-only record.
     trace::tokens("prompt_ids", &all_tokens[..n_prompt]);
     trace::tokens("generated_ids", &generated_tokens);
-    Ok(())
+    // The generated ids flow back to the caller so the interactive REPL can
+    // append the assistant turn to its history; one-shot callers drop them.
+    Ok(generated_tokens)
 }
 
 fn forward_layer(
@@ -1459,4 +1520,35 @@ pub fn run_forward_logits_lfm2_with_batch(
         },
     );
     Ok((logits, prefill_time))
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sample_lfm2_step;
+
+    /// The repetition penalty reaches the lfm2 decode loop: the token that
+    /// was generated wins without the penalty and loses with it.
+    ///
+    /// The penalty counts the tokens generated so far -- the prompt is not
+    /// counted, the same convention as the other decoders in the
+    /// repository.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_lfm2_step(&mut logits, 0.0, 1.0, &counts, 0), 1);
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_lfm2_step(&mut logits, 0.0, 4.0, &counts, 0), 2);
+    }
+
+    /// The default penalty (1.0) leaves the pick alone.
+    #[test]
+    fn the_default_repetition_penalty_is_a_no_op() {
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(sample_lfm2_step(&mut logits, 0.0, 1.0, &counts, 0), 1);
+    }
 }

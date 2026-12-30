@@ -16,7 +16,7 @@
 //!
 //! # The shaders
 //!
-//! Nine shaders, five formats, three paths:
+//! Five formats, three paths:
 //!
 //! * **row** -- `q4_k_matmul.comp`, `q5_k_matmul.comp`, `q2_k_matmul.comp`,
 //!   `q3_k_matmul.comp`, `q6_k_matmul.comp`. The default path for two or
@@ -27,24 +27,40 @@
 //! * **tiled DP4A** -- `q4_k_matmul_tiled_dp4a.comp`,
 //!   `q5_k_matmul_tiled_dp4a.comp`. Behind `RMI_GPU_KQUANT_TILED=1`.
 //!
+//! The paired kernels in `k_pairs.glsl` compute two output rows at once --
+//! two activation bytes share one integer dot product -- and keep their two
+//! lanes in a `vec2`. Their F32 order is the per-slot kernel's: the factor
+//! is rounded, the product with the integer sum is rounded, and only then is
+//! it added to the total. They used to fold the last two steps into a fused
+//! multiply-add, which made them the one path that was **not** the CPU's
+//! (COMPLETED_NOTES §1.14); the device test
+//! (`vulkan::ops::tests::paired_k_quant_experts_match_the_per_slot_kernel_bit_for_bit`)
+//! now says they are.
+//!
 //! Q4_K keeps one F32 accumulator per row and, per super-block, adds the
 //! minimum correction and then the main term, each a separately rounded
 //! multiplication and addition. Q5_K keeps four F32 accumulators per row --
 //! one per position class inside a 32-value group, fed by a fused
 //! multiply-add -- plus a separate correction accumulator.
 //!
-//! Q2_K and Q3_K keep one F32 accumulator per row and transcribe their
-//! **scalar** kernels' order (the canonical order for those two formats --
-//! they have no NEON variant, so every host runs either the scalar itself or
-//! an AVX2 kernel that reproduces it bit for bit): the integer
-//! `aux32`/`sumi` sums are exact, and the float epilogue is the scalar's --
-//! eight unfused `total += d * float(aux)` terms, plus the minimum
-//! correction for Q2_K. Q6_K transcribes the i32-first reference
+//! Q2_K and Q3_K shaders keep one F32 accumulator per row and transcribe
+//! their **scalar** kernels' order: the integer `aux32`/`sumi` sums are exact, and
+//! the float epilogue is the scalar's -- eight unfused
+//! `total += d * float(aux)` terms, plus the minimum correction for Q2_K.
+//! Q2_K has no NEON variant, so every host runs either the scalar itself or
+//! an AVX2 kernel that reproduces it bit for bit. Q3_K's default aarch64 NEON
+//! kernel also reproduces the scalar order bit for bit; setting
+//! `RMI_Q3K_NEON_DOTPROD=1` opts into a dotprod path
+//! (`vec_dot_q3k_q8k_neon_dotprod`) that follows llama.cpp's 16-element span
+//! grouping and differs from this scalar order by at most one ULP in the
+//! float epilogue. The shader stays on the scalar order, so the parity test
+//! compares it against `vec_dot_q3k_q8k_scalar` rather than the aarch64
+//! dispatcher. Q6_K transcribes the i32-first reference
 //! (`vec_dot_q6k_q8k_i32_first`, the dotprod NEON kernel's order): four F32
 //! lanes per row, one fused multiply-add each per super-block, reduced with
 //! the `vaddvq_f32` pairwise tree.
 //!
-//! The three paths of a format share one order of F32 operations; what
+//! The paths of a format share one order of F32 operations; what
 //! differs is how the integer sums are spread over invocations, and an
 //! integer sum is exact however it is spread. So the cooperative shaders'
 //! arithmetic is the row shaders': they exchange the same lane sums through
@@ -877,6 +893,38 @@ pub(crate) mod vectors {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row() {
+        // Q4_K and Q5_K accumulate eight terms before unpacking. Q6_K
+        // accumulates four signed products. Include the full i8 range,
+        // opposing signs, and cancellation within a tile.
+        for (terms, min, max) in [(8, 0, 15), (8, 0, 31), (4, -32, 31)] {
+            for w in min..=max {
+                for x in -128i32..=127 {
+                    for y in [-128i32, -1, 0, 1, 127] {
+                        let mut pair = 0u32;
+                        let mut expected = [0, 0];
+                        for i in 0..terms {
+                            let (a, b) = if i >= terms / 2 && y == 0 {
+                                (-x.clamp(-127, 127), x)
+                            } else {
+                                (x, y)
+                            };
+                            let packed = (a as u32).wrapping_add((b as u32) << 16);
+                            pair = pair.wrapping_add(packed.wrapping_mul(w as u32));
+                            expected[0] += a * w;
+                            expected[1] += b * w;
+                            assert_eq!(
+                                [pair as i16 as i32, (pair.wrapping_add(0x8000) as i32) >> 16],
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::vectors::{
         activations, pseudo_random_bytes, usable_weights, usable_weights_with_f16_fields,
     };
@@ -910,34 +958,40 @@ mod tests {
         })
     }
 
-    /// The F32 names of a shader: the identifiers declared with type `float`,
-    /// which includes the helper that returns one.
+    /// The F32 names of a shader: the identifiers declared with a
+    /// floating-point type, which includes the helper that returns one.
+    ///
+    /// The vector types count too: the paired K-quant kernel keeps its two
+    /// lanes in a `vec2`, so its accumulators are vector-typed and a
+    /// `float`-only scan would not see them (COMPLETED_NOTES §1.14).
     fn float_names(text: &str) -> Vec<&str> {
         let mut names = Vec::new();
-        let mut rest = text;
-        let mut consumed = 0usize;
-        while let Some(at) = rest.find("float") {
-            let keyword = consumed + at;
-            consumed += at + "float".len();
-            rest = &text[consumed..];
-            let bytes = text.as_bytes();
-            if keyword > 0 && is_identifier(bytes[keyword - 1]) {
-                continue;
-            }
-            if rest
-                .as_bytes()
-                .first()
-                .is_some_and(|byte| is_identifier(*byte))
-            {
-                continue;
-            }
-            let candidate = rest.trim_start();
-            let end = candidate
-                .bytes()
-                .position(|byte| !is_identifier(byte))
-                .unwrap_or(candidate.len());
-            if end > 0 && !candidate.starts_with(|c: char| c.is_ascii_digit()) {
-                names.push(&candidate[..end]);
+        for keyword in ["float", "vec2", "vec3", "vec4"] {
+            let mut rest = text;
+            let mut consumed = 0usize;
+            while let Some(at) = rest.find(keyword) {
+                let at = consumed + at;
+                consumed = at + keyword.len();
+                rest = &text[consumed..];
+                let bytes = text.as_bytes();
+                if at > 0 && is_identifier(bytes[at - 1]) {
+                    continue;
+                }
+                if rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|byte| is_identifier(*byte))
+                {
+                    continue;
+                }
+                let candidate = rest.trim_start();
+                let end = candidate
+                    .bytes()
+                    .position(|byte| !is_identifier(byte))
+                    .unwrap_or(candidate.len());
+                if end > 0 && !candidate.starts_with(|c: char| c.is_ascii_digit()) {
+                    names.push(&candidate[..end]);
+                }
             }
         }
         names
@@ -1034,18 +1088,21 @@ mod tests {
         "return sign == 0u ? value : -value; }"
     );
     const ROW_STORE: &str = concat!(
-        "arena.data[output_word + token_row * (slot == 0u ? pc.output0_stride : ",
-        "(slot == 1u ? pc.output1_stride : pc.output2_stride)) + row] = floatBitsToUint(sum);"
+        "arena.data[output_word + token_row * output_stride + row + ",
+        "(all_expert_slots ? expert_slot * rows : 0u)] = floatBitsToUint(sum);"
     );
-    const COOPERATIVE_STORE: &str =
-        "arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);";
+    const COOPERATIVE_STORE: &str = ROW_STORE;
     const ROW_Q8_SCALE: &str = concat!(
         "precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word ",
         "+ token_row * pc.scales_stride + block]);"
     );
     const COOPERATIVE_Q5_Q8_SCALE: &str = concat!(
         "q8_scale = uintBitsToFloat(arena.data[pc.scales_word ",
-        "+ token_row * pc.scales_stride + block]);"
+        "+ activation_row * pc.scales_stride + block]);"
+    );
+    const EXPERT_ROW_Q8_SCALE: &str = concat!(
+        "precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word ",
+        "+ activation_row * pc.scales_stride + block]);"
     );
 
     const Q4_TOTAL_ZERO: &str = "precise float block_total = 0.0;";
@@ -1057,12 +1114,66 @@ mod tests {
     const Q4_ADD_MAIN: &str = "block_total = block_total + main_term;";
     const Q4_SUM: &str = "precise float sum = block_total;";
 
+    /// The paired K-quant kernel's F32 lines, in source order.
+    ///
+    /// The kernel keeps its two lanes in a `vec2`, so its accumulators are
+    /// vector-typed. The order is the per-slot kernel's: the factor is
+    /// rounded, the product with the integer sum is rounded, and only then
+    /// is it added to the total -- three roundings, where a fused
+    /// multiply-add would fold the last two into one (COMPLETED_NOTES §1.14).
+    const PAIRS_STATEMENTS: &[&str] = &[
+        "shared vec2 streams[64];",
+        "vec2 total = vec2(0);",
+        "vec2 correction = vec2(0);",
+        "vec2 scale = uintBitsToFloat(load_pair(",
+        "float d = unpackHalf2x16(word(slot, base + 52u))[block & 1u];",
+        "total = fma(d * scale, vec2(main_sum), total);",
+        "vec2 factors = unpackHalf2x16(word(slot, base));",
+        "total = fma(factors.x * scale, vec2(main_sum), total);",
+        "precise vec2 minimum_factor = -factors.y * scale;",
+        "precise vec2 minimum_term = minimum_factor * vec2(minimum);",
+        "total = total + minimum_term;",
+        "precise vec2 factor = factors.x * scale;",
+        "precise vec2 main_term = factor * vec2(main_sum);",
+        "total = total + main_term;",
+        "precise vec2 minimum_factor = -factors.y * scale;",
+        "precise vec2 minimum_term = minimum_factor * vec2(minimum);",
+        "correction = correction + minimum_term;",
+        "streams[invocation] = total;",
+        "total = (total + streams[invocation + 1u])",
+        "+ (streams[invocation + 2u] + streams[invocation + 3u]);",
+        "total += correction;",
+        "arena.data[dest + item * stride] = floatBitsToUint(total.x);",
+        "if (paired) arena.data[dest + mate * stride] = floatBitsToUint(total.y);",
+    ];
+
+    /// The changes to the paired kernel's order that the tie has to reject.
+    ///
+    /// The first two are the two roundings the fused multiply-add would have
+    /// folded -- the shape the kernel used before the pairs fix (COMPLETED_NOTES
+    /// §1.14). The third swaps
+    /// the order of the two terms the per-slot kernel adds in.
+    const PAIRS_MUTATIONS: &[Mutation] = &[
+        Mutation::Rewrite(
+            "total = total + minimum_term;",
+            "total = fma(minimum_factor, vec2(minimum), total);",
+        ),
+        Mutation::Rewrite(
+            "total = total + main_term;",
+            "total = fma(factor, vec2(main_sum), total);",
+        ),
+        Mutation::Swap(
+            "total = total + minimum_term;",
+            "total = total + main_term;",
+        ),
+    ];
+
     const Q4_ROW_STATEMENTS: &[&str] = &[
         F16_DECODE,
         Q4_TOTAL_ZERO,
         "precise float q4_scale = f16_decode(h0 & 0xffffu);",
         "precise float q4_min = f16_decode(h0 >> 16u);",
-        ROW_Q8_SCALE,
+        EXPERT_ROW_Q8_SCALE,
         Q4_FACTOR,
         Q4_MAIN_TERM,
         Q4_MINIMUM_TERM,
@@ -1104,7 +1215,7 @@ mod tests {
         "precise float correction = 0.0;",
         "precise float q5_scale = f16_decode(h0 & 0xffffu);",
         "precise float q5_min = f16_decode(h0 >> 16u);",
-        ROW_Q8_SCALE,
+        EXPERT_ROW_Q8_SCALE,
         "precise float factor = q8_scale * q5_scale;",
         Q5_ROW_FMA,
         Q5_MINIMUM_FACTOR,
@@ -1316,26 +1427,31 @@ mod tests {
     /// The single accumulator of the Q2_K/Q3_K row shaders.
     const TOTAL_ZERO: &str = "precise float total = 0.0;";
 
-    /// The Q2_K store, spelled as `q2_k_matmul.comp` spells it.
-    const Q2_ROW_STORE: &str =
-        "arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(total);";
+    // All-slot dispatch changes only the Q8 source row and output address.
+    // Gate and up read the token row, down reads the token/rank row.
+    // The scalar accumulation order remains identical in both cases.
+    const ROUTED_Q8: &str = concat!(
+        "int q8(uint index) { uint value = (arena.data[pc.q8_word ",
+        "+ routed_activation_row() * pc.q8_stride + (index >> 2u)] ",
+        ">> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : ",
+        "int(value); }"
+    );
+    const ROUTED_ROW_STORE: &str = concat!(
+        "arena.data[output_word + routed_output_offset(rows, out_stride) + row] ",
+        "= floatBitsToUint(total);"
+    );
     const Q2_ADD_AUX: &str = "total += d * float(aux32[l]);";
     const Q2_SUB_MINIMUM: &str = "total -= dmin * q8_scale * float(sumi);";
     const Q2_ROW_STATEMENTS: &[&str] = &[
         F16_DECODE,
-        concat!(
-            "int q8(uint index) { uint value = (arena.data[pc.q8_word ",
-            "+ (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] ",
-            ">> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : ",
-            "int(value); }"
-        ),
+        ROUTED_Q8,
         TOTAL_ZERO,
         ROW_Q8_SCALE,
         "precise float d = f16_decode(wshort(slot, rb + 80u) & 0xffffu) * q8_scale;",
         "precise float dmin = f16_decode(wshort(slot, rb + 82u) & 0xffffu);",
         Q2_ADD_AUX,
         Q2_SUB_MINIMUM,
-        Q2_ROW_STORE,
+        ROUTED_ROW_STORE,
     ];
     const Q2_ROW_MUTATIONS: &[Mutation] = &[
         Mutation::Swap(Q2_ADD_AUX, Q2_SUB_MINIMUM),
@@ -1343,25 +1459,17 @@ mod tests {
         Mutation::Rewrite(Q2_SUB_MINIMUM, "total -= dmin * (q8_scale * float(sumi));"),
     ];
 
-    /// The Q3_K store, the same line shape as Q2_K's.
-    const Q3_ROW_STORE: &str =
-        "arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(total);";
     const Q3_D: &str =
         "precise float d = f16_decode(wshort(slot, rb + 108u) & 0xffffu) * q8_scale;";
     const Q3_ADD_AUX: &str = "total += d * float(aux32[l]);";
     const Q3_ROW_STATEMENTS: &[&str] = &[
         F16_DECODE,
-        concat!(
-            "int q8(uint index) { uint value = (arena.data[pc.q8_word ",
-            "+ (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] ",
-            ">> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : ",
-            "int(value); }"
-        ),
+        ROUTED_Q8,
         TOTAL_ZERO,
         ROW_Q8_SCALE,
         Q3_D,
         Q3_ADD_AUX,
-        Q3_ROW_STORE,
+        ROUTED_ROW_STORE,
     ];
     const Q3_ROW_MUTATIONS: &[Mutation] = &[
         Mutation::Rewrite(Q3_ADD_AUX, "total = fma(d, float(aux32[l]), total);"),
@@ -1380,7 +1488,7 @@ mod tests {
     const Q6_SCALE_FIRST: &str =
         "precise float scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))";
     const Q6_SCALE_SECOND: &str =
-        "* uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);";
+        "* uintBitsToFloat(arena.data[pc.scales_word + activation_row * pc.scales_stride + block]);";
     const Q6_FMA: &str = "sum = fma(scale, float(acc), sum);";
     const Q6_TREE_FIRST: &str =
         "precise float result = (partial_sums[invocation] + partial_sums[invocation + 1u])";
@@ -1397,7 +1505,10 @@ mod tests {
         "partial_sums[invocation] = sum;",
         Q6_TREE_FIRST,
         Q6_TREE_SECOND,
-        "arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(result);",
+        concat!(
+            "arena.data[output_word + token_row * output_stride + row + ",
+            "(all_expert_slots ? expert_slot * rows : 0u)] = floatBitsToUint(result);"
+        ),
     ];
     const Q6_ROW_MUTATIONS: &[Mutation] = &[
         Mutation::Rewrite(Q6_FMA, "sum += scale * float(acc);"),
@@ -1422,7 +1533,7 @@ mod tests {
         mutations: &'static [Mutation],
     }
 
-    const TRANSCRIPTIONS: [Transcription; 9] = [
+    const TRANSCRIPTIONS: [Transcription; 14] = [
         Transcription {
             shader: "q2_k_matmul.comp",
             source: include_str!("../../shaders/glsl/q2_k_matmul.comp"),
@@ -1438,6 +1549,8 @@ mod tests {
             source: include_str!("../../shaders/glsl/q3_k_matmul.comp"),
             block_size: BLOCK_Q3K_SIZE,
             f16_fields: &[108],
+            // Q3_K's shader stays on the scalar order; the aarch64 dotprod
+            // fast path is the documented ≤1 ULP exception, not this reference.
             reference: vec_dot_q3k_q8k_scalar,
             dot: q3_k_shader_dot,
             float_statements: Q3_ROW_STATEMENTS,
@@ -1472,6 +1585,26 @@ mod tests {
             dot: q4_k_cooperative_shader_dot,
             float_statements: Q4_COOPERATIVE_STATEMENTS,
             mutations: Q4_COOPERATIVE_MUTATIONS,
+        },
+        Transcription {
+            shader: "q4_k_matmul_cooperative_direct.comp",
+            source: include_str!("../../shaders/glsl/q4_k_matmul_cooperative_direct.comp"),
+            block_size: BLOCK_Q4K_SIZE,
+            f16_fields: &[0, 2],
+            reference: vec_dot_q4k_q8k_i32_first,
+            dot: q4_k_cooperative_shader_dot,
+            float_statements: Q4_COOPERATIVE_STATEMENTS,
+            mutations: Q4_COOPERATIVE_MUTATIONS,
+        },
+        Transcription {
+            shader: "q5_k_matmul_cooperative_direct.comp",
+            source: include_str!("../../shaders/glsl/q5_k_matmul_cooperative_direct.comp"),
+            block_size: BLOCK_Q5K_SIZE,
+            f16_fields: &[0, 2],
+            reference: vec_dot_q5k_q8k_i32_first,
+            dot: q5_k_cooperative_shader_dot,
+            float_statements: Q5_COOPERATIVE_STATEMENTS,
+            mutations: Q5_COOPERATIVE_MUTATIONS,
         },
         Transcription {
             shader: "q5_k_matmul.comp",
@@ -1512,6 +1645,36 @@ mod tests {
             dot: q5_k_tiled_shader_dot,
             float_statements: Q5_TILED_STATEMENTS,
             mutations: Q5_TILED_MUTATIONS,
+        },
+        Transcription {
+            shader: "k_pairs.glsl (K_BITS=4)",
+            source: include_str!("../../shaders/glsl/k_pairs.glsl"),
+            block_size: BLOCK_Q4K_SIZE,
+            f16_fields: &[0, 2],
+            reference: vec_dot_q4k_q8k_i32_first,
+            dot: q4_k_row_shader_dot,
+            float_statements: PAIRS_STATEMENTS,
+            mutations: PAIRS_MUTATIONS,
+        },
+        Transcription {
+            shader: "k_pairs.glsl (K_BITS=5)",
+            source: include_str!("../../shaders/glsl/k_pairs.glsl"),
+            block_size: BLOCK_Q5K_SIZE,
+            f16_fields: &[0, 2],
+            reference: vec_dot_q5k_q8k_i32_first,
+            dot: q5_k_row_shader_dot,
+            float_statements: PAIRS_STATEMENTS,
+            mutations: PAIRS_MUTATIONS,
+        },
+        Transcription {
+            shader: "k_pairs.glsl (K_BITS=6)",
+            source: include_str!("../../shaders/glsl/k_pairs.glsl"),
+            block_size: BLOCK_Q6K_SIZE,
+            f16_fields: &[208],
+            reference: vec_dot_q6k_q8k_i32_first,
+            dot: q6_k_shader_dot,
+            float_statements: PAIRS_STATEMENTS,
+            mutations: PAIRS_MUTATIONS,
         },
     ];
 

@@ -158,7 +158,7 @@ fn assert_numerically_aligned(actual: &[f32], expected: &[f32]) {
 #[ignore = "requires the real 30B GGUF and a hardware Vulkan device"]
 fn nemotron3_nano_30b_vulkan_matches_cpu() {
     use rust_model_inference::compute::ComputePolicy;
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let source = source().expect("set RMI_NEMOTRON_MOE_MODEL to the real GGUF");
     let mut cpu_model = NemotronModel::from_source(source.clone(), 4).unwrap();
     let mut gpu_model = NemotronModel::from_source(source, 4).unwrap();

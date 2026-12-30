@@ -68,12 +68,25 @@ pub fn encode_wav_pcm16_channels(
     bytes.extend_from_slice(&16u16.to_le_bytes());
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    append_pcm16(samples, &mut bytes);
+    Ok(bytes)
+}
+
+pub(crate) fn pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
+    if samples.is_empty() || !samples.iter().all(|s| s.is_finite()) {
+        return Err("Expected a non-empty finite PCM frame".into());
+    }
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    append_pcm16(samples, &mut bytes);
+    Ok(bytes)
+}
+
+fn append_pcm16(samples: &[f32], bytes: &mut Vec<u8>) {
     for &sample in samples {
         let clamped = sample.clamp(-1.0, 1.0);
         let pcm = (clamped * i16::MAX as f32) as i16;
         bytes.extend_from_slice(&pcm.to_le_bytes());
     }
-    Ok(bytes)
 }
 
 /// Encode F64 samples as a RIFF/WAVE PCM16 file.

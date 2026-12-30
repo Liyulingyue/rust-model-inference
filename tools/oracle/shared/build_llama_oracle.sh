@@ -26,6 +26,49 @@ else
     exit 1
 fi
 
+# `RMI_ORACLE_SCALAR=1` turns the SSE2 layer off **in the source**.
+#
+# `-U__SSE2__` on the command line does NOT take that layer off: ggml's own
+# headers include <emmintrin.h>, and the Intel intrinsics headers define
+# `__SSE2__` themselves, so the `#elif defined(__SSE2__)` branches in
+# vec.h / vec.cpp still compile in.  What they carry is the polynomial `exp`
+# behind `ggml_v_silu` (so the SwiGLU product is not libm's `expf`) plus the
+# vector-order reductions in `ggml_vec_cvar_f32` and `ggml_vec_soft_max_f32`.
+# An x86-64 oracle that keeps them is an SSE2 oracle.
+#
+# Why this is opt-in rather than the default: the models verified against
+# this script took their numbers against the SSE2 oracle, so switching the
+# default would move their baseline.  The scalar mode is the *debugging*
+# reference -- the one that matches this repository's `RMI_SCALAR=1` build,
+# so a divergence can be attributed to the engine instead of to the oracle.
+# `tools/oracle/nanbeige/build_oracle.sh` always builds the scalar one,
+# because Nanbeige's own contract is a bit-exact comparison.
+#
+# The switch itself, and the flag set that goes with it, live in
+# `tools/oracle/shared/scalar_oracle.sh` -- one place, so the builders
+# cannot drift apart (the reasoning about `-U__SSE2__` lives in
+# `tools/oracle/shared/scalar_sse2.py`).
+case "${RMI_ORACLE_SCALAR:-0}" in
+    1) mode=scalar ;;
+    0) mode=default ;;
+    *) echo "RMI_ORACLE_SCALAR must be 0 or 1" >&2; exit 2 ;;
+esac
+scalar_flags=$(sh "$script_dir/scalar_oracle.sh" "$llama_dir" "$mode")
+if [ "$mode" = scalar ]; then
+    flags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+else
+    # The default build is the SSE2 oracle the recorded baselines were taken
+    # against, so it keeps the SSE2 layer (the source switch is undone) and
+    # keeps ggml's vector backends off -- the comparison is not against an
+    # AVX2 kernel, but it is against an SSE2 one.
+    flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off"
+    isa="-DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF"
+    isa="$isa -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF"
+    isa="$isa -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF"
+fi
+isa="$isa -DGGML_CPU_ALL_VARIANTS=OFF"
+
 # `GGML_NATIVE=OFF` on its own is NOT enough to get a scalar oracle.
 #
 # It only stops cmake from passing -march=native. It does not change ggml's own
@@ -42,20 +85,18 @@ fi
 # arch that claims bit-exact parity through this script has to turn these off
 # explicitly. -ffp-contract=off additionally stops the compiler from fusing
 # multiply-add in the scalar paths.
- #
- # SSE2 is the one layer a cmake flag cannot switch off: it is x86-64
- # baseline. Under SSE2, `ggml_vec_cvar_f32` reduces the LayerNorm variance in
- # f32 with a vector order and `ggml_vec_soft_max_f32` reduces the softmax
- # denominator the same way, while their scalar fallbacks reduce in f64
- # sequentially -- so an SSE2 oracle and a scalar oracle disagree by about
- # one ULP on every normalized activation. `-U__SSE2__` takes that layer off.
- # It is safe here because this script only builds `llama-eval-callback`: the
- # vendored miniaudio (pulled in by the mtmd tools) decides its MP3 SIMD path
- # by architecture rather than by macro and refuses to compile without SSE2.
+#
+# SSE2 is the one layer a cmake flag cannot switch off: it is x86-64
+# baseline. Under SSE2, `ggml_vec_cvar_f32` reduces the LayerNorm variance in
+# f32 with a vector order and `ggml_vec_soft_max_f32` reduces the softmax
+# denominator the same way, while their scalar fallbacks reduce in f64
+# sequentially -- so an SSE2 oracle and a scalar oracle disagree by about
+# one ULP on every normalized activation. That is exactly the layer
+# `RMI_ORACLE_SCALAR=1` switches off in the source (see above).
 cmake -S "$llama_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off" \
-    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off" \
+    -DCMAKE_C_FLAGS="$flags" \
+    -DCMAKE_CXX_FLAGS="$flags" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_ACCELERATE=OFF \
     -DGGML_BLAS=OFF \
@@ -64,17 +105,7 @@ cmake -S "$llama_dir" -B "$build_dir" \
     -DGGML_METAL=OFF \
     -DGGML_NATIVE=OFF \
     -DGGML_OPENMP=OFF \
-    -DGGML_AVX=OFF \
-    -DGGML_AVX2=OFF \
-    -DGGML_FMA=OFF \
-    -DGGML_F16C=OFF \
-    -DGGML_AVX512=OFF \
-    -DGGML_AVX512_VBMI=OFF \
-    -DGGML_AVX512_VNNI=OFF \
-    -DGGML_AVX512_BF16=OFF \
-    -DGGML_AVX_VNNI=OFF \
-    -DGGML_AMX=OFF \
-    -DGGML_CPU_ALL_VARIANTS=OFF \
+    $isa \
     -DLLAMA_BUILD_SERVER=OFF \
     -DLLAMA_BUILD_TESTS=OFF
 cmake --build "$build_dir" --target llama-eval-callback --parallel "${RMI_BUILD_JOBS:-4}"

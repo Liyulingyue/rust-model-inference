@@ -7,6 +7,7 @@ use super::config::PlannerConfig;
 use super::rng::TorchNormalRng;
 use super::scene::PlanningScene;
 use super::weights::{HeadLinear, HeadLinearScratch};
+use crate::compute::ComputePolicy;
 use crate::core::thread_pool::ComputePool;
 
 fn bf16(value: f32) -> f32 {
@@ -467,6 +468,161 @@ fn planner_attention(
     output
 }
 
+/// The scalar attention, for the device test that compares against it.
+#[cfg(test)]
+pub(crate) fn planner_attention_for_test(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    query_tokens: usize,
+    key_tokens: usize,
+    query_heads: usize,
+    key_value_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    planner_attention(
+        query,
+        key,
+        value,
+        query_tokens,
+        key_tokens,
+        query_heads,
+        key_value_heads,
+        head_dim,
+        0,
+    )
+}
+
+/// The planning head's attention.
+///
+/// The planner attends over the joint key set -- the scene KV the VLM left
+/// behind plus the planner's own tokens -- so the mask is full and the key
+/// set is long. On the host that walk is the planner's dominant cost, and it
+/// is the one part of the head the device can take over as it stands.
+///
+/// The device and the CPU kernel see the same tensors and differ only in
+/// the accumulation order, so the CPU path stays the bit-exact reference and
+/// the device path is compared against it with a tolerance.
+pub(crate) struct PlannerAttention {
+    /// The device runtime, if the device could take this geometry.
+    ///
+    /// It is behind a lock because the layer loop borrows the runner
+    /// immutably while the runtime submits work.
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<Option<crate::vulkan::qwen_drive::PlannerAttention>>,
+}
+
+impl PlannerAttention {
+    /// Build the runner and, when the policy allows it, the device runtime.
+    ///
+    /// `key_tokens` is the size of the joint key set: the scene KV plus the
+    /// planner's own tokens.
+    pub(crate) fn new(
+        config: &PlannerConfig,
+        key_tokens: usize,
+        compute: ComputePolicy,
+    ) -> Result<Self, String> {
+        #[cfg(feature = "vulkan")]
+        {
+            let device = match compute.context() {
+                Ok(Some(context)) => {
+                    // The CPU kernel scales the query and the key each, so
+                    // the dot product carries the square of the scale.
+                    let scale = 1.0 / (config.head_dim as f32).sqrt().sqrt();
+                    match crate::vulkan::qwen_drive::PlannerAttention::new(
+                        context,
+                        config.future_points,
+                        key_tokens,
+                        config.heads,
+                        config.kv_heads,
+                        config.head_dim,
+                        scale * scale,
+                    ) {
+                        Ok(runtime) => Some(runtime),
+                        Err(error) => {
+                            if compute == ComputePolicy::Vulkan {
+                                return Err(format!(
+                                    "Qwen-Drive planner attention is unavailable on the device: {error}"
+                                ));
+                            }
+                            eprintln!(
+                                "[GPU] planner attention unavailable: {error}. Falling back to CPU."
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    if compute == ComputePolicy::Vulkan {
+                        return Err(format!(
+                            "Qwen-Drive planner attention is unavailable on the device: {error}"
+                        ));
+                    }
+                    eprintln!("[GPU] planner attention unavailable: {error}. Falling back to CPU.");
+                    None
+                }
+            };
+            return Ok(Self {
+                device: std::sync::Mutex::new(device),
+            });
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (config, key_tokens, compute);
+            Ok(Self {})
+        }
+    }
+
+    /// Run the attention over the joint key set.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        query: &[f32],
+        key: &[f32],
+        value: &[f32],
+        query_tokens: usize,
+        key_tokens: usize,
+        query_heads: usize,
+        key_value_heads: usize,
+        head_dim: usize,
+        layer: usize,
+    ) -> Result<Vec<f32>, String> {
+        #[cfg(feature = "vulkan")]
+        {
+            let mut slot = self
+                .device
+                .lock()
+                .map_err(|_| "Qwen-Drive planner attention runtime poisoned".to_string())?;
+            if let Some(device) = slot.as_ref() {
+                let mut output = vec![0.0; query.len()];
+                match device.forward(query, key, value, &mut output) {
+                    Ok(()) => return Ok(output),
+                    Err(error) => {
+                        // The device cannot take this geometry: keep the CPU
+                        // kernel for the rest of the request and say so once.
+                        *slot = None;
+                        eprintln!(
+                            "[GPU] planner attention unavailable: {error}. Falling back to CPU."
+                        );
+                    }
+                }
+            }
+        }
+        Ok(planner_attention(
+            query,
+            key,
+            value,
+            query_tokens,
+            key_tokens,
+            query_heads,
+            key_value_heads,
+            head_dim,
+            layer,
+        ))
+    }
+}
+
 fn rms_norm_rows(
     input: &[f32],
     rows: usize,
@@ -636,6 +792,7 @@ impl<'a> PlanningLayer<'a> {
         anchor: [usize; 3],
         condition: &[f32],
         config: &PlannerConfig,
+        attention: &PlannerAttention,
         pool: &ComputePool,
         scratch: &mut HeadLinearScratch,
     ) -> Result<Vec<f32>, String> {
@@ -812,7 +969,7 @@ impl<'a> PlanningLayer<'a> {
                 &[1, scene.tokens + tokens, config.kv_heads, config.head_dim],
                 &joint_value,
             );
-            let mut output = planner_attention(
+            let mut output = attention.forward(
                 &rotated_query,
                 &joint_key,
                 &joint_value,
@@ -822,7 +979,7 @@ impl<'a> PlanningLayer<'a> {
                 config.kv_heads,
                 config.head_dim,
                 self.index,
-            );
+            )?;
             output.iter_mut().for_each(|value| *value = bf16(*value));
             trace(
                 "qwen_drive.planner.attention_raw",
@@ -939,6 +1096,11 @@ pub struct PlanningExpert<'a> {
     layers: Vec<PlanningLayer<'a>>,
     final_norm: Vec<f32>,
     output: HeadLinear<'a>,
+    /// The requested backend.
+    ///
+    /// The planner asks for the device itself, so the policy travels with
+    /// the expert instead of being read back from the process-wide scope.
+    compute: ComputePolicy,
 }
 
 pub(crate) fn validate_sample_request(
@@ -1012,7 +1174,10 @@ pub(crate) fn validate_sample_request(
 }
 
 impl<'a> PlanningExpert<'a> {
-    pub fn from_source<S: TensorSource + ?Sized>(source: &'a S) -> Result<Self, String> {
+    pub fn from_source<S: TensorSource + ?Sized>(
+        source: &'a S,
+        compute: ComputePolicy,
+    ) -> Result<Self, String> {
         let config = PlannerConfig::from_source(source)?;
         let name = "qwen_drive_planner";
         let fourier_input = config.point_dim * config.fourier_features * 2;
@@ -1096,6 +1261,7 @@ impl<'a> PlanningExpert<'a> {
             )?,
             layers,
             config,
+            compute,
         })
     }
 
@@ -1168,6 +1334,7 @@ impl<'a> PlanningExpert<'a> {
         anchor: [usize; 3],
         nav_command: usize,
         ego_status: &[f32; 8],
+        attention: &PlannerAttention,
         pool: &ComputePool,
         scratch: &mut HeadLinearScratch,
     ) -> Result<Vec<f32>, String> {
@@ -1278,6 +1445,7 @@ impl<'a> PlanningExpert<'a> {
                 anchor,
                 &condition,
                 &self.config,
+                attention,
                 pool,
                 scratch,
             )?;
@@ -1340,6 +1508,14 @@ impl<'a> PlanningExpert<'a> {
         );
         let mut scratch = HeadLinearScratch::default();
         let history = self.encode_history(scene, pool, &mut scratch)?;
+        // The joint key set is the scene KV plus the planner's own tokens,
+        // so the device runtime can only be sized once the scene is known.
+        let key_tokens = scene_cache
+            .first()
+            .map(|cache| cache.tokens)
+            .unwrap_or_default()
+            .saturating_add(self.config.future_points);
+        let attention = PlannerAttention::new(&self.config, key_tokens, self.compute)?;
         let step = 1.0 / steps as f64;
         for index in 0..steps {
             let time = index as f64 * step;
@@ -1352,6 +1528,7 @@ impl<'a> PlanningExpert<'a> {
                 position_anchor,
                 scene.nav_command,
                 &scene.ego_status,
+                &attention,
                 pool,
                 &mut scratch,
             )?;

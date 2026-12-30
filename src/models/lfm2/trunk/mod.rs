@@ -12,6 +12,8 @@ pub mod trace;
 pub mod weights;
 
 pub use config::Lfm2Config;
-pub use forward::{run_forward_logits_lfm2_with_batch, run_inference, run_inference_stream};
+pub use forward::{
+    run_forward_logits_lfm2_with_batch, run_inference, run_inference_stream, run_inference_turns,
+};
 pub use session::Lfm2Session;
 pub use weights::{get_f32_tensor, load_layers, Lfm2LayerWeights};

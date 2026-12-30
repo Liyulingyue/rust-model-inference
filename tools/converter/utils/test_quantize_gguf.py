@@ -1,3 +1,4 @@
+import errno
 import importlib
 
 import numpy as np
@@ -93,6 +94,23 @@ def test_publish_preserves_output_created_during_conversion(tmp_path, monkeypatc
         quantize_gguf(source, output)
     assert output.read_bytes() == b"another completed export"
     assert not output.with_suffix(".gguf.tmp").exists()
+
+
+def test_publish_falls_back_when_hard_links_are_unsupported(tmp_path, monkeypatch):
+    module = importlib.import_module("tools.converter.utils.quantize_gguf")
+    source = tmp_path / "source.gguf"
+    _write_source(source, {"projection": (GGML_F32, (256, 2), _values(512).tobytes())})
+    output = tmp_path / "out.gguf"
+
+    def unsupported(*_args):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(module.os, "link", unsupported)
+    quantize_gguf(source, output, target_format="q8_0")
+    assert output.is_file()
+    assert not output.with_suffix(".gguf.tmp").exists()
+    _, tensors = _read(output)
+    assert tensors["projection"][0] == GGML_Q8_0
 
 
 def test_preserves_partial_output_created_after_initial_check(tmp_path, monkeypatch):

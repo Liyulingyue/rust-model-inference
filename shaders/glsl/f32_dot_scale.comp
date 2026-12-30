@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// One F32 dot, in the host's order, and the sigmoid of it.
+//
+// The host's F32 dot keeps a scalar left-to-right accumulation: every
+// product is rounded to F32 and added to the running total one at a time,
+// in order. A dot that sums a tree gives a different last bit, and the
+// shared expert's gate is scaled by a sigmoid and multiplied into a whole
+// row, so the difference reaches the residual, where the sparse attention
+// picks another block.
+//
+// The order is the point, so the reduction cannot be split across lanes:
+// the adds are a chain of `n_in` dependent additions. The products, on the
+// other hand, do not depend on each other, so every lane of the workgroup
+// computes its share of them and hands them over through shared memory.
+// One lane that loaded the weights and the activations on its own would
+// wait for one memory latency per element -- 2048 of them -- and the dot
+// would cost more than the rest of the shared expert.
+//
+// The scale is the host's sigmoid of the gate: `1 / (1 + exp(-gate))`. The
+// exponential is glibc's `expf`, transcribed, and the quotient is taken in
+// f64: the device's f32 division is not correctly rounded -- it is off by
+// an ulp on about one argument in eight -- and the scale multiplies a whole
+// row, so an ulp there is a different answer.
+//
+// The exponential is f64, and f64 is slow on this class of device, so it
+// runs once per row: the lane that owns the dot is the only one that
+// computes it. Every lane of the scale kernel would otherwise compute it,
+// and the kernel runs a workgroup per 64 elements of a row.
+
+#include "glibc_expf.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W { float w_data[]; };
+
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint weight_word;
+    uint output_word;
+    uint scale_word;
+    uint n_in;
+    uint rows;
+    uint input_stride;
+} pc;
+
+// The products of one chunk of the row.
+const uint CHUNK = 256u;
+shared float chunk_product[256];
+
+void main() {
+    // The dispatch carries the row in z, like the other row kernels.
+    uint row = gl_WorkGroupID.z;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint lane = gl_LocalInvocationID.x;
+    uint base = row * pc.input_stride;
+    // Only the first lane accumulates, but every lane runs the loop: the
+    // barriers inside it have to be reached by the whole workgroup.
+    precise float total = 0.0;
+    for (uint chunk = 0u; chunk < pc.n_in; chunk += CHUNK) {
+        uint count = min(CHUNK, pc.n_in - chunk);
+        // The products of this chunk, one lane's share each.
+        for (uint index = lane; index < count; index += 64u) {
+            float w = w_data[pc.weight_word + chunk + index];
+            float x = uintBitsToFloat(arena.data[pc.input_word + base + chunk + index]);
+            chunk_product[index] = w * x;
+        }
+        barrier();
+        if (lane == 0u) {
+            // The host's order: one product at a time, from the left.
+            for (uint index = 0u; index < count; index++) {
+                total = total + chunk_product[index];
+            }
+        }
+        // The next chunk overwrites the buffer.
+        barrier();
+    }
+    if (lane == 0u) {
+        precise float sum = 1.0 + glibc_expf(-total);
+        float scale = float(double(1.0) / double(sum));
+        arena.data[pc.output_word + row] = floatBitsToUint(total);
+        arena.data[pc.scale_word + row] = floatBitsToUint(scale);
+    }
+}

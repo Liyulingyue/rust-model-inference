@@ -428,7 +428,7 @@ impl<'a> LlamaSession<'a> {
         #[cfg(feature = "vulkan")]
         if compute_policy == crate::compute::ComputePolicy::Vulkan {
             let attempt = (|| {
-                super::dense::eligible(&session)?;
+                super::dense::eligible_device(&session)?;
                 if kv_format != KvFormat::F16 {
                     return Err("dense Vulkan currently requires F16 KV".into());
                 }
@@ -1145,6 +1145,8 @@ impl<'a> LlamaSession<'a> {
             return Err("decoder input exceeds context length".into());
         }
 
+        // CPU FFN workers own disjoint rows even inside a GPU-enabled pipeline.
+        let _scope = self.compute_policy.cpu_scope();
         let cfg = &self.config;
         let pos = self.seq_len;
         let scratch = &mut self.scratch;

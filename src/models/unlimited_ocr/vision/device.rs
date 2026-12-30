@@ -745,7 +745,7 @@ impl DeviceVision {
 
     fn checkpoint<'a>(
         &'a self,
-        commands: TokenCommands<'a>,
+        mut commands: TokenCommands<'a>,
         name: &str,
         layer: Option<usize>,
         shape: &[usize],
@@ -754,6 +754,8 @@ impl DeviceVision {
     ) -> Result<TokenCommands<'a>> {
         #[cfg(feature = "parity-trace")]
         if crate::parity_trace::enabled(name) {
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
             commands.submit_and_wait()?;
             self.trace(name, layer, shape, region)?;
             return TokenCommands::begin(self.ops.context());

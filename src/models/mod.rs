@@ -1,6 +1,8 @@
+pub mod ace_music;
 pub mod aion;
 pub mod arktts;
 pub mod audio8;
+pub mod audio_enhancement;
 pub mod bert_family;
 pub mod bge_vl;
 pub mod bitnet;
@@ -23,7 +25,10 @@ pub mod dflash;
 pub mod diffusion;
 pub mod dory;
 pub mod dots;
+pub mod dots_scribe;
+pub mod drama3;
 pub mod edge0;
+pub mod edgeinstant;
 pub mod embeddinggemma2;
 pub mod falcon_h1;
 pub mod flung;
@@ -47,7 +52,10 @@ pub mod lfm3;
 pub mod llama;
 pub mod mage_vl;
 pub mod mellum;
+pub mod minicpm5_moe;
+pub mod minicpmo;
 pub mod minicpmv;
+pub mod motubrain2;
 pub mod nemotron_h;
 pub mod nemotron_reuse;
 pub mod occamy;
@@ -62,6 +70,7 @@ pub mod qwen_drive;
 pub mod sensenova_loop;
 pub mod sophon_realtime;
 pub mod spark;
+pub(crate) mod template_text;
 pub mod tessera;
 pub mod thx02;
 pub mod timestral;
@@ -70,7 +79,36 @@ pub mod unlimited_ocr;
 pub mod unlimited_svg;
 pub mod vela3;
 pub mod vibevoice_asr;
+pub mod voxcpm2;
+pub mod voxlock;
+pub mod wall_brain;
 pub mod wevisone_vl;
 pub mod xing4_0;
 pub mod yue2;
 pub mod zdt;
+
+/// Why an audio enhancement request failed.
+///
+/// `Input` is a problem with the submitted audio (bad container, wrong format,
+/// too long); `Internal` is a model or runtime defect. The HTTP layer answers
+/// `400` and `500` respectively, so a broken checkpoint is never reported as a
+/// bad upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnhanceError {
+    Input(String),
+    Internal(String),
+}
+
+impl EnhanceError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Input(message) | Self::Internal(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for EnhanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}

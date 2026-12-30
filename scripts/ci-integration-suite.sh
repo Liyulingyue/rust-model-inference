@@ -60,6 +60,7 @@ bitnet_embedding_0_6b_e2e_embed
 bitnet_embedding_0_6b_q4_k_m
 bitnet_embedding_270m_e2e_embed
 bitnet_embedding_270m_q4_k_m
+body_limit_context
 cli_http_agreement
 d3_turbo_cli
 decision_cli
@@ -68,6 +69,7 @@ dots_tts_reference
 dreamx_reference
 e5_small_v2
 edge0_tokenizer
+edgeinstant
 embedding_parity
 embeddinggemma_2
 embeddinggemma_2_audio_smoke
@@ -90,6 +92,7 @@ gemma3_270m_it_q4_k_m
 gemma3_4b_it_e2e_embed
 gemma3_4b_it_iq4_xs
 gemma4_reference
+gpu_request_scope
 gliner2_5_base_v1_adaptive_threshold_parity
 gliner2_5_base_v1_assignment_parity
 gliner2_5_base_v1_boundary_attention_window_parity
@@ -178,6 +181,7 @@ nemotron_h_nano_4b
 nemotron_h_parity
 nemotron_h_q8
 nemotron_reuse_cli
+neutrino2_contract
 nomic_embed_text_v1_5
 nomic_embed_text_v2_moe
 ocria_cli
@@ -222,6 +226,8 @@ unlimited_ocr_cli
 unlimited_svg_cli
 vibevoice_encoder_reference
 vibevoice_llm_reference
+worldseek
+worldseek_http
 yue2_cli_routing
 yue2_reference
 z_image_reference

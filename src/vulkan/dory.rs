@@ -970,7 +970,7 @@ impl DoryVulkanSession {
             final_hidden,
             cfg.n_embd,
         )?;
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         self.project(&commands, final_hidden, &[(&self.output, l.logits)], 1)?;
         self.graph(
             &commands,
@@ -993,6 +993,8 @@ impl DoryVulkanSession {
             ],
             cfg.vocab_size,
         )?;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         let mut logits = vec![0.0; cfg.vocab_size];
         self.ops.read_f32_into(l.logits, &mut logits)?;
@@ -1013,7 +1015,7 @@ impl DoryVulkanSession {
     /// been recorded and reopens the buffer, so the caller keeps recording.
     fn checkpoint<'a>(
         &self,
-        commands: &mut TokenCommands<'a>,
+        mut commands: &mut TokenCommands<'a>,
         layer: usize,
         position: usize,
         rows: usize,
@@ -1028,6 +1030,8 @@ impl DoryVulkanSession {
                 // only sees the values of the last submission: submitting the
                 // recorded dispatches first makes the trace show this step.
                 if self.ops.arena_needs_staging() {
+                    // The host reads what this submission writes.
+                    commands.host_reads_arena();
                     commands.submit_and_reopen()?;
                 }
                 commands.read_f32_region(

@@ -227,7 +227,7 @@ fn bytes(samples: &[f32], format: Format) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
-    bytes(samples, Format::Pcm)
+    crate::format::wav::pcm16_bytes(samples)
 }
 fn error(status: StatusCode, message: impl ToString) -> Response {
     (status, Json(json!({"error":message.to_string()}))).into_response()

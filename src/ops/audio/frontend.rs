@@ -204,6 +204,7 @@ pub(crate) fn decode_pcm16_wav_any_bounded(
     })
 }
 
+#[derive(Clone)]
 pub struct MelWindow {
     pub values: Vec<f32>,
     pub frames: usize,
@@ -508,11 +509,110 @@ fn fft_real(
 }
 
 pub(crate) fn compute_log_mel_trimmed(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
-    compute_log_mel_impl(samples, 1e-10, true)
+    compute_log_mel_impl::<false>(samples, 1e-10, true)
+}
+
+/// Short streaming windows reuse the narrow support of each mel filter.
+/// Preserve the same four-bin groups, FMA order and scalar tail as the
+/// dense implementation. All powers have already passed the finite check.
+pub(crate) fn streaming_log_mel_trimmed(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
+    compute_log_mel_impl::<true>(samples, 1e-10, true)
+}
+
+/// One monitor owns this cache. Reuse only raw FFT/mel columns whose
+/// entire padded input is identical. Recompute normalization for each window.
+#[derive(Default)]
+pub(crate) struct RollingMel {
+    last: Option<(Vec<f32>, LogMel)>,
+}
+
+impl RollingMel {
+    pub(crate) fn trimmed(
+        &mut self,
+        samples: &[f32],
+        advance: usize,
+    ) -> Result<&LogMel, AsrAudioError> {
+        if samples.is_empty() || samples.iter().any(|x| !x.is_finite()) {
+            return Err(AsrAudioError::Invalid(
+                "audio samples must be non-empty and finite".into(),
+            ));
+        }
+        let padded = reflect_pad(samples)?;
+        let previous = self.last.as_ref().map(|(p, m)| (p.as_slice(), m, advance));
+        let mel =
+            compute_log_mel_from_padded::<true>(&padded, samples.len() / HOP, 1e-10, previous)?;
+        Ok(&self.last.insert((padded, mel)).1)
+    }
+}
+
+fn filter_ranges(filters: &[f32]) -> &'static [(usize, usize); MEL_BINS] {
+    static RANGES: std::sync::OnceLock<[(usize, usize); MEL_BINS]> = std::sync::OnceLock::new();
+    const BINS: usize = FFT_SIZE / 2 + 1;
+    RANGES.get_or_init(|| {
+        std::array::from_fn(|mel| {
+            let row = &filters[mel * BINS..][..BINS];
+            let first = row.iter().position(|&v| v != 0.).unwrap_or(0);
+            let end = row.iter().rposition(|&v| v != 0.).map_or(0, |i| i + 1);
+            (first / 4 * 4, (end.div_ceil(4) * 4).min(BINS))
+        })
+    })
 }
 
 #[cfg(test)]
 mod trimmed_mel_tests {
+    #[test]
+    fn sparse_streaming_mel_keeps_every_dense_bit() {
+        for n in [160, 499, 16_000, 387 * super::HOP] {
+            let mut values: Vec<_> = (0..n)
+                .map(|i| ((i * 97 % 137) as f32 - 68.) * 0.01)
+                .collect();
+            values[0] = 1.;
+            values[n - 1] = -1.;
+            let expected = super::compute_log_mel_trimmed(&values).unwrap();
+            let actual = super::streaming_log_mel_trimmed(&values).unwrap();
+            assert_eq!(actual.frames, expected.frames);
+            for (v, r) in actual
+                .raw
+                .iter()
+                .chain(&actual.normalized)
+                .zip(expected.raw.iter().chain(&expected.normalized))
+            {
+                assert_eq!(v.to_bits(), r.to_bits());
+            }
+        }
+        assert!(super::streaming_log_mel_trimmed(&[f32::NAN; 400]).is_err());
+    }
+
+    #[test]
+    fn rolling_columns_match_dense_at_boundaries_and_after_gaps() {
+        let mut cache = super::RollingMel::default();
+        let mut window = vec![0.; (384 + 3) * super::HOP];
+        for (n, advance) in [16, 16, 32, 16, 80, 16, 16].into_iter().enumerate() {
+            let end = 384 * super::HOP;
+            let start = end - advance * super::HOP;
+            window.copy_within(advance * super::HOP..end, 0);
+            for (i, x) in window[start..end].iter_mut().enumerate() {
+                *x = ((i + n * 339) as f32 * 0.011).sin();
+            }
+            if n == 3 {
+                window[56 * super::HOP] = 1.0;
+            }
+            if n == 5 {
+                window.fill(0.);
+            }
+            let expected = super::compute_log_mel_trimmed(&window).unwrap();
+            let actual = cache.trimmed(&window, advance).unwrap();
+            for (a, b) in actual
+                .raw
+                .iter()
+                .chain(&actual.normalized)
+                .zip(expected.raw.iter().chain(&expected.normalized))
+            {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
     #[test]
     fn trimmed_mel_drops_the_trailing_frame_and_uses_1e_minus_10_floor() {
         let mel = super::compute_log_mel_trimmed(&vec![0.0; 16_000]).unwrap();
@@ -527,7 +627,7 @@ mod trimmed_mel_tests {
 }
 
 pub(crate) fn compute_log_mel(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
-    compute_log_mel_impl(samples, 5.960464477539063e-8, false)
+    compute_log_mel_impl::<false>(samples, 5.960464477539063e-8, false)
 }
 
 /// llama.cpp's Whisper front end (`mtmd_audio_preprocessor_whisper`), used
@@ -556,7 +656,7 @@ pub(crate) fn compute_log_mel_whisper(samples: &[f32]) -> Result<LogMel, AsrAudi
         .and_then(|length| length.checked_div(HOP))
         .and_then(|frames| frames.checked_add(1))
         .ok_or_else(|| AsrAudioError::Invalid("STFT frame count overflow".into()))?;
-    compute_log_mel_from_padded(&padded, frames, 5.960464477539063e-08)
+    compute_log_mel_from_padded::<false>(&padded, frames, 5.960464477539063e-08, None)
 }
 
 /// Build the sample buffer llama.cpp's Whisper front end analyses.
@@ -589,7 +689,7 @@ fn whisper_pad(samples: &[f32]) -> Result<Vec<f32>, AsrAudioError> {
     Ok(padded)
 }
 
-fn compute_log_mel_impl(
+fn compute_log_mel_impl<const SPARSE: bool>(
     samples: &[f32],
     floor: f64,
     drop_last: bool,
@@ -614,13 +714,14 @@ fn compute_log_mel_impl(
     let frames = stft_frames
         .min(sample_frames)
         .saturating_sub(usize::from(drop_last));
-    compute_log_mel_from_padded(&padded, frames, floor)
+    compute_log_mel_from_padded::<SPARSE>(&padded, frames, floor, None)
 }
 
-fn compute_log_mel_from_padded(
+fn compute_log_mel_from_padded<const SPARSE: bool>(
     padded: &[f32],
     frames: usize,
     floor: f64,
+    previous: Option<(&[f32], &LogMel, usize)>,
 ) -> Result<LogMel, AsrAudioError> {
     let raw_len = MEL_BINS
         .checked_mul(frames)
@@ -628,6 +729,11 @@ fn compute_log_mel_from_padded(
     let mut raw = zeroed_f32(raw_len)?;
     let filters = mel_filters()?;
     let fft_bins = FFT_SIZE / 2 + 1;
+    let ranges = if SPARSE {
+        filter_ranges(filters)
+    } else {
+        &[(0, FFT_SIZE / 2 + 1); MEL_BINS]
+    };
     let mut frame = zeroed_f32(FFT_SIZE)?;
     let hann = periodic_hann_window();
     let mut fft = RealFft::new(FFT_SIZE)?;
@@ -643,6 +749,23 @@ fn compute_log_mel_from_padded(
         let input = padded
             .get(start..end)
             .ok_or_else(|| AsrAudioError::Invalid("truncated padded frame".into()))?;
+        if let Some((old, mel, advance)) = previous {
+            let source = frame_index.saturating_add(advance);
+            if source < mel.frames {
+                let offset = source * HOP;
+                let prior = &old[offset..offset + FFT_SIZE];
+                if input
+                    .iter()
+                    .zip(prior)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                {
+                    for m in 0..MEL_BINS {
+                        raw[m * frames + frame_index] = mel.raw[m * mel.frames + source];
+                    }
+                    continue;
+                }
+            }
+        }
         for i in 0..FFT_SIZE {
             frame[i] = input[i] * hann[i];
         }
@@ -650,11 +773,10 @@ fn compute_log_mel_from_padded(
         if power.iter().any(|value| !value.is_finite()) {
             return Err(AsrAudioError::Invalid("non-finite FFT output".into()));
         }
-        for mel in 0..MEL_BINS {
+        for (mel, &(mut bin, limit)) in ranges.iter().enumerate() {
             let filter = &filters[mel * fft_bins..(mel + 1) * fft_bins];
             let mut power_sum = 0.0f64;
-            let mut bin = 0;
-            while bin + 3 < fft_bins {
+            while bin + 3 < limit {
                 let sum = power[bin + 1] * filter[bin + 1];
                 let sum = power[bin].mul_add(filter[bin], sum);
                 let sum = power[bin + 2].mul_add(filter[bin + 2], sum);
@@ -662,7 +784,7 @@ fn compute_log_mel_from_padded(
                 power_sum += f64::from(sum);
                 bin += 4;
             }
-            while bin < fft_bins {
+            while bin < limit {
                 power_sum += f64::from(power[bin] * filter[bin]);
                 bin += 1;
             }
@@ -802,16 +924,121 @@ pub(crate) fn split_mel_windows(
 }
 
 pub(crate) fn log_mel_windows(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudioError> {
-    let log_mel = compute_log_mel(samples)?;
+    let log_mel = compute_log_mel_asr(samples)?;
     split_mel_windows(&log_mel.normalized, log_mel.frames)
 }
 
-/// Qwen3-Audio / Qwen3-Omni use the Transformers Whisper frontend, which
-/// drops the last STFT frame and floors at `1e-10`.  Qwen2.5-Omni and Jina
-/// keep using [`log_mel_windows`].
+/// Search-ASR's audio tower keeps the trimmed Transformers Whisper frontend:
+/// it drops the last STFT frame and floors at `1e-10`.  The Qwen3-ASR and
+/// Qwen3-Omni towers use [`log_mel_windows`], which is `compute_log_mel_asr`.
 pub(crate) fn log_mel_windows_trimmed(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudioError> {
     let log_mel = compute_log_mel_trimmed(samples)?;
     split_mel_windows(&log_mel.normalized, log_mel.frames)
+}
+
+/// The Qwen3-ASR front end: the upstream's `Qwen3ASRFeatureExtractor`.
+///
+/// It is `compute_log_mel` with three differences, all three taken from the
+/// upstream, and all three changing the numbers rather than the last bit
+/// (COMPLETED_NOTES §2.8):
+///
+/// * the tail is **silence**, not a reflection: the upstream zero-pads the
+///   waveform to thirty seconds and computes the STFT over that, so the
+///   frames near the end see zeros past the last sample.  `compute_log_mel`
+///   reflects instead, which moved the last Mel frame by 6.8e-3 -- and with
+///   it the last chunk's convolution output, the rows built from it, and
+///   (through the attention) every other row;
+/// * the frame count is `ceil(samples / hop)`, the upstream's rescaled
+///   attention mask.  `compute_log_mel` keeps `samples / hop + 1`, which is
+///   one frame more when the sample count is a multiple of the hop;
+/// * the floor is `1e-10` (the upstream's `clamp(min=1e-10)`).
+///
+/// The Mel filter bank, the Hann window, the normalization (`(x + 4) / 4`
+/// with the `max - 8` clamp) and the reflection at the **start** are the
+/// same on both sides.
+pub(crate) fn compute_log_mel_asr(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
+    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(AsrAudioError::Invalid(
+            "audio samples must be non-empty and finite".into(),
+        ));
+    }
+    let padded = whisper_pad(samples)?;
+    let frames = samples
+        .len()
+        .checked_add(HOP - 1)
+        .and_then(|length| length.checked_div(HOP))
+        .ok_or_else(|| AsrAudioError::Invalid("effective frame count overflow".into()))?;
+    compute_log_mel_from_padded::<false>(&padded, frames, 1e-10, None)
+}
+
+#[cfg(test)]
+mod asr_front_end_tests {
+    use super::{compute_log_mel, compute_log_mel_asr};
+
+    /// The ASR front end is the upstream's `Qwen3ASRFeatureExtractor`, and
+    /// three things about it are contracts rather than accidents (COMPLETED_NOTES
+    /// §2.8):
+    ///
+    /// * the frame count is `ceil(samples / hop)`, the upstream's rescaled
+    ///   attention mask -- `samples / hop + 1` is one frame more when the
+    ///   sample count is a multiple of the hop;
+    /// * the tail is **silence**: the upstream zero-pads the waveform to
+    ///   thirty seconds before the STFT, so the frames near the end see
+    ///   zeros, while `compute_log_mel` reflects the signal's end;
+    /// * the floor is `1e-10`, the upstream's `clamp(min=1e-10)`, so the
+    ///   silent bins sit at `(log10(1e-10) + 4) / 4 = -1.5`.
+    ///
+    /// The frames **before** the tail are the same as the old front end's:
+    /// the change only moves the tail.
+    #[test]
+    fn the_asr_front_end_counts_frames_and_pads_the_tail_with_silence() {
+        use super::LogMel;
+
+        let samples: Vec<f32> = (0..1600).map(|index| (index as f32 * 0.05).sin()).collect();
+        let asr = compute_log_mel_asr(&samples).expect("the ASR front end");
+        let old = compute_log_mel(&samples).expect("the old front end");
+
+        // The frame count is the upstream's rescaled attention mask:
+        // ceil(samples / hop).  The old front end keeps one frame more.
+        assert_eq!(asr.frames, 10, "ceil(1600 / 160) frames");
+        assert_eq!(old.frames, 11, "the old front end keeps one frame more");
+
+        // The upstream clamps the Mel spectrum at 1e-10; the old front end
+        // uses llama.cpp's 2^-24.  A silent bin sits at the log of the
+        // floor, so the two differ there and nowhere else.
+        let quietest = |mel: &LogMel| mel.raw.iter().copied().fold(f32::MAX, f32::min);
+        assert_eq!(quietest(&asr), -10.0, "the floor is not 1e-10");
+        assert_eq!(quietest(&old), (5.960_464_5e-8f32).log10());
+
+        // The frames before the tail carry the same signal: the loudest bin
+        // of each frame is the same on both sides.
+        let loudest = |mel: &LogMel, frame: usize| {
+            (0..128)
+                .map(|index| mel.raw[index * mel.frames + frame])
+                .fold(f32::MIN, f32::max)
+        };
+        for frame in 0..8 {
+            assert_eq!(
+                loudest(&asr, frame).to_bits(),
+                loudest(&old, frame).to_bits(),
+                "frame {frame} moved"
+            );
+        }
+
+        // A loud last sample: the old front end reflects the signal's end
+        // into the tail frames, the ASR front end pads the tail with
+        // silence.
+        let mut loud = samples.clone();
+        loud[1599] = 50.0;
+        let asr = compute_log_mel_asr(&loud).expect("the ASR front end");
+        let old = compute_log_mel(&loud).expect("the old front end");
+        let asr_last = loudest(&asr, asr.frames - 1);
+        let old_last = loudest(&old, old.frames - 2);
+        assert!(
+            asr_last < old_last,
+            "the tail is still reflected: {asr_last} against {old_last}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -821,10 +1048,13 @@ mod tests {
     #[test]
     fn trimmed_mel_matches_the_transformers_frame_count() {
         let samples = vec![0.0; 16_000];
+        // Since the ASR front end (`compute_log_mel_asr`) counts
+        // `ceil(samples / hop)` frames, a sample count that is a multiple of
+        // the hop makes both windows carry the trimmed Transformers count.
         let untrimmed = log_mel_windows(&samples).unwrap();
         assert_eq!(untrimmed.len(), 1);
-        assert_eq!(untrimmed[0].valid_frames, 101);
-        assert_eq!(untrimmed[0].frames, 200);
+        assert_eq!(untrimmed[0].valid_frames, 100);
+        assert_eq!(untrimmed[0].frames, 100);
 
         let trimmed = log_mel_windows_trimmed(&samples).unwrap();
         assert_eq!(trimmed.len(), 1);

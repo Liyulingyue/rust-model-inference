@@ -134,13 +134,7 @@ pub struct Engine {
     tokenizer: tokenizers::Tokenizer,
 }
 
-pub struct Video {
-    pub rgb: Vec<u8>,
-    pub width: usize,
-    pub height: usize,
-    pub frames: usize,
-    pub fps: usize,
-}
+pub use super::video_generation::Video;
 
 impl Engine {
     pub fn load(source: Arc<dyn TensorSource>, threads: usize) -> Result<Self, String> {

@@ -1,9 +1,13 @@
 use crate::ops::audio::transformer::{
-    apply_gelu_erf, checked_product, full_attention_into, layer_norm, layer_norm_rows,
-    reserved_f32, resize_f32, LayerNormWeights,
+    apply_gelu_erf, apply_gelu_erf_exact, checked_product, full_attention_exact_into, layer_norm,
+    layer_norm_rows, reserved_f32, resize_f32, LayerNormWeights,
 };
 #[cfg(test)]
-use crate::ops::audio::transformer::{attention_softmax, transpose_value_head};
+use crate::ops::audio::transformer::{
+    attention_softmax, attention_softmax_exact, transpose_value_head,
+};
+#[cfg(test)]
+use crate::ops::dot_f32_reference_order;
 #[cfg(test)]
 use crate::ops::gelu_erf;
 
@@ -12,19 +16,32 @@ use crate::ops::gelu_erf;
 // Phase 4b split from qwen3a.rs. Owns: Qwen3AudioConfig, Qwen3AudioModel, the per-layer
 // weight structs, validate_qwen3a_source, and corresponding tests.
 
-use crate::compute::{linear::LinearExecutor, ComputePolicy, UsedBackend};
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
-use crate::ops::{
-    bf16_to_f32, dot_f16_f16_bytes, dot_f32, f16_to_f32, quantize_q8_0_into, vec_add_into,
-};
+use crate::ops::{bf16_to_f32, dot_f16_f16_bytes, f16_to_f32, quantize_q8_0_into, vec_add_into};
 use std::sync::Arc;
 
 use crate::ops::audio::frontend::{
     compute_log_mel, decode_pcm16_wav, log_mel_windows, periodic_hann_window, reflect_pad,
     split_mel_windows, AsrAudioError, MelWindow, CHUNK_FRAMES, MEL_BINS, WINDOW_FRAMES,
 };
+
+/// The audio tower's convolution width (`downsample_hidden_size`). Both
+/// published members of the family -- the 0.6B checkpoint and the 1.7B one
+/// behind `dots.scribe-mini` -- use 480, and the mmproj metadata carries no
+/// key for it, so it stays a constant here.
+const CONV_WIDTH: usize = 480;
+
+/// The convolution output's width: `CONV_WIDTH` channels times the 16 mel
+/// bands the three stride-two convolutions leave behind (128 -> 64 -> 32 ->
+/// 16). This is the `conv_out` projection's input width.
+const CONV_OUT_LENGTH: usize = CONV_WIDTH * 16;
+
+/// The position table's length (`max_source_positions`). The upstream's
+/// table is a computed sinusoid, not a parameter, so the length comes from
+/// the checkpoint's config -- and both family members use 1500.
+const POSITION_COUNT: usize = 1500;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Qwen3AudioConfig {
@@ -49,10 +66,10 @@ struct F16Tensor {
 }
 
 pub(in crate::models::qwen3) struct AudioLinear {
-    weight: Weight<'static>,
-    input: usize,
-    output: usize,
-    bias: Vec<f32>,
+    pub(in crate::models::qwen3) weight: Weight<'static>,
+    pub(in crate::models::qwen3) input: usize,
+    pub(in crate::models::qwen3) output: usize,
+    pub(in crate::models::qwen3) bias: Vec<f32>,
 }
 
 struct Conv2dWeights {
@@ -62,50 +79,77 @@ struct Conv2dWeights {
     output_channels: usize,
 }
 
-struct AudioDevice<'model> {
-    linear: LinearExecutor<'model, 'static>,
-    filters: [Vec<f32>; 3],
+struct AudioHidden {
+    values: Vec<f32>,
+    tokens: usize,
 }
 
-impl AudioDevice<'_> {
-    fn project(
-        &mut self,
-        projection: &AudioLinear,
-        input: &[f32],
-        rows: usize,
-        output: &mut Vec<f32>,
-    ) -> Result<(), String> {
-        resize_f32(
-            output,
-            "audio Vulkan output",
-            checked_product("audio Vulkan output", rows, projection.output)?,
-        )?;
-        let id = self
-            .linear
-            .id_for(&projection.weight)
-            .map_err(|error| error.to_string())?;
-        let backend = self
-            .linear
-            .run(id, input, rows, output)
-            .map_err(|error| error.to_string())?;
-        if backend != UsedBackend::Vulkan {
-            return Err("Qwen3A projection did not execute on Vulkan".into());
+impl AudioHidden {
+    /// Drop the padded positions, the way the upstream does.
+    ///
+    /// The upstream keeps only the **valid** post-convolution positions of
+    /// every chunk: the ones whose input frames were real (`valid_mask` in
+    /// `Qwen3ASREncoder.forward`).  The padded ones are *removed from the
+    /// sequence* before the Transformer runs, so the attention never sees
+    /// them and the valid rows do not depend on them.
+    ///
+    /// The tower used to keep them: every position of every chunk went into
+    /// the attention, so a valid row was pulled around by the padded
+    /// positions after it.  The deviation grew with the row index, which is
+    /// exactly what that predicts (COMPLETED_NOTES §2.8).
+    ///
+    /// `counts` says how many of each chunk's thirteen positions are real.
+    fn select_valid_positions(&mut self, counts: &[usize]) -> Result<(), String> {
+        if self.tokens == 0 || counts.is_empty() || self.tokens != counts.len() * 13 {
+            return Err("Invalid audio position selection".into());
         }
-        for row in output.chunks_exact_mut(projection.output) {
-            for (value, bias) in row.iter_mut().zip(&projection.bias) {
-                *value += *bias;
-            }
+        let width = self.values.len() / self.tokens;
+        let kept: usize = counts.iter().sum();
+        if kept > self.tokens {
+            return Err("Invalid audio position selection".into());
         }
-        if output.iter().any(|value| !value.is_finite()) {
-            return Err("Non-finite Qwen3A Vulkan output".into());
+        let mut values = Vec::with_capacity(kept * width);
+        for (chunk, count) in counts.iter().enumerate() {
+            let start = chunk * 13 * width;
+            let end = start + count * width;
+            values.extend_from_slice(&self.values[start..end]);
         }
+        self.values = values;
+        self.tokens = kept;
         Ok(())
     }
 }
 
-struct AudioHidden {
-    values: Vec<f32>,
-    tokens: usize,
+/// The upstream's `_post_cnn_length`: the length after three convolutions
+/// of kernel 3, stride 2 and padding 1.
+///
+/// A chunk of `n` Mel frames becomes `ceil(n / 2)` positions per
+/// convolution, which is `(n - 1) / 2 + 1` for `n > 0`; an empty chunk
+/// stays empty.
+fn post_cnn_length(length: usize) -> usize {
+    let mut length = length;
+    for _ in 0..3 {
+        length = if length > 0 { (length - 1) / 2 + 1 } else { 0 };
+    }
+    length
+}
+
+/// How many of each chunk's post-convolution positions are real.
+///
+/// One entry per chunk of a hundred Mel frames.  A chunk's real frames are
+/// the window's valid frames that fall inside it.
+fn valid_chunk_positions(window: &MelWindow) -> Result<Vec<usize>, String> {
+    if window.frames == 0 || window.frames % CHUNK_FRAMES != 0 {
+        return Err("Invalid Mel window frame count".into());
+    }
+    let chunks = window.frames / CHUNK_FRAMES;
+    let mut counts = Vec::with_capacity(chunks);
+    for chunk in 0..chunks {
+        let start = chunk * CHUNK_FRAMES;
+        let valid = window.valid_frames.saturating_sub(start).min(CHUNK_FRAMES);
+        counts.push(post_cnn_length(valid));
+    }
+    Ok(counts)
 }
 
 pub(crate) struct AudioEmbeddings {
@@ -114,15 +158,42 @@ pub(crate) struct AudioEmbeddings {
     pub dim: usize,
 }
 
-struct AudioTransformerLayer {
-    ln1: LayerNormWeights,
-    q: AudioLinear,
-    k: AudioLinear,
-    v: AudioLinear,
-    output: AudioLinear,
-    ln2: LayerNormWeights,
-    up: AudioLinear,
-    down: AudioLinear,
+impl AudioEmbeddings {
+    /// Keep the first `tokens` rows.
+    ///
+    /// The upstream keeps only the *valid* post-convolution positions of the
+    /// last chunk (its `_post_cnn_length`), while the tower here keeps
+    /// every position of every chunk.  The positions the upstream keeps are
+    /// the tower's first ones -- the padded input and the convolution are
+    /// the same -- so the surplus sits at the end.
+    pub(crate) fn truncated(&self, tokens: usize) -> Result<Self, String> {
+        if tokens > self.tokens {
+            return Err(format!(
+                "cannot keep {tokens} of the {} audio rows",
+                self.tokens
+            ));
+        }
+        let values = checked_product("audio rows", tokens, self.dim)?;
+        if values > self.values.len() {
+            return Err("audio rows overflow the embeddings".to_string());
+        }
+        Ok(Self {
+            values: self.values[..values].to_vec(),
+            tokens,
+            dim: self.dim,
+        })
+    }
+}
+
+pub(in crate::models::qwen3) struct AudioTransformerLayer {
+    pub(in crate::models::qwen3) ln1: LayerNormWeights,
+    pub(in crate::models::qwen3) q: AudioLinear,
+    pub(in crate::models::qwen3) k: AudioLinear,
+    pub(in crate::models::qwen3) v: AudioLinear,
+    pub(in crate::models::qwen3) output: AudioLinear,
+    pub(in crate::models::qwen3) ln2: LayerNormWeights,
+    pub(in crate::models::qwen3) up: AudioLinear,
+    pub(in crate::models::qwen3) down: AudioLinear,
 }
 
 struct AudioScratch {
@@ -151,6 +222,12 @@ pub struct Qwen3AudioModel {
     post_ln: LayerNormWeights,
     projector_1: AudioLinear,
     projector_2: AudioLinear,
+    /// The Transformer's device session, when the policy asked for one.
+    ///
+    /// The convolution stack stays on the host, so the session owns the
+    /// Transformer and the projector only.
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<Option<super::device::AudioDevice>>,
     #[cfg(test)]
     encoded_window_tokens: std::sync::Mutex<Vec<usize>>,
 }
@@ -170,14 +247,18 @@ impl Qwen3AudioModel {
             &source,
             "a.conv_out.weight",
             None,
-            7680,
+            CONV_OUT_LENGTH,
             config.hidden,
             GGMLType::F16,
+            config.layers,
         )?;
         let positions = load_f32_tensor(
             source.as_ref(),
             "a.position_embd.weight",
-            &[to_u64(config.hidden, "audio hidden width")?, 1500],
+            &[
+                to_u64(config.hidden, "audio hidden width")?,
+                to_u64(POSITION_COUNT, "audio position count")?,
+            ],
         )?;
         let hidden_dim = [to_u64(config.hidden, "audio hidden width")?];
         let mut layers = Vec::new();
@@ -199,6 +280,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 k: AudioLinear::load(
                     &source,
@@ -207,6 +289,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 v: AudioLinear::load(
                     &source,
@@ -215,6 +298,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 output: AudioLinear::load(
                     &source,
@@ -223,6 +307,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 ln2: LayerNormWeights::load(
                     source.as_ref(),
@@ -236,6 +321,7 @@ impl Qwen3AudioModel {
                     config.hidden,
                     config.ffn,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
                 down: AudioLinear::load(
                     &source,
@@ -244,6 +330,7 @@ impl Qwen3AudioModel {
                     config.ffn,
                     config.hidden,
                     GGMLType::Q8_0,
+                    config.layers,
                 )?,
             });
         }
@@ -255,6 +342,7 @@ impl Qwen3AudioModel {
             config.hidden,
             config.hidden,
             GGMLType::Q8_0,
+            config.layers,
         )?;
         let projector_2 = AudioLinear::load(
             &source,
@@ -263,6 +351,7 @@ impl Qwen3AudioModel {
             config.hidden,
             config.projection,
             GGMLType::Q8_0,
+            config.layers,
         )?;
         Ok(Self {
             source,
@@ -275,9 +364,70 @@ impl Qwen3AudioModel {
             post_ln,
             projector_1,
             projector_2,
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             #[cfg(test)]
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Put the Transformer's device session in place, when the policy asks
+    /// for one.
+    ///
+    /// The audio tower is a **partial** device path: the convolution stack
+    /// stays on the host whatever the policy says.  So a device that cannot
+    /// host the Transformer is a note, not an error -- the tower runs on the
+    /// host and says so.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device(&self) {
+        self.enable_device_with(crate::compute::ComputePolicy::legacy());
+    }
+
+    /// The same, with the policy spelled out.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device_with(&self, policy: crate::compute::ComputePolicy) {
+        if policy == crate::compute::ComputePolicy::Cpu {
+            return;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("[GPU] Qwen3-ASR audio tower unavailable: {error}");
+                return;
+            }
+        };
+        // The widest window the tower sees: eight chunks of a hundred
+        // frames, thirteen tokens each.
+        let max_tokens = (WINDOW_FRAMES / CHUNK_FRAMES) * 13;
+        match super::device::AudioDevice::new(
+            context,
+            self.config.hidden,
+            self.config.ffn,
+            self.config.heads,
+            self.config.projection,
+            self.config.epsilon,
+            max_tokens,
+            &self.layers,
+            &self.post_ln,
+            &self.projector_1,
+            &self.projector_2,
+            // The exact LayerNorm needs `shaderFloat64`.
+            context.supports_shader_float64(),
+        ) {
+            Ok(device) => {
+                if let Ok(mut guard) = self.device.lock() {
+                    *guard = Some(device);
+                }
+                eprintln!("[GPU] Qwen3-ASR audio tower: the Transformer runs on the device");
+            }
+            Err(error) => {
+                eprintln!(
+                    "[GPU] Qwen3-ASR audio tower unavailable: {error}. \
+                     The tower runs on the host."
+                );
+            }
+        }
     }
 
     pub(crate) fn encode(&self, windows: &[MelWindow]) -> Result<AudioEmbeddings, String> {
@@ -299,20 +449,8 @@ impl Qwen3AudioModel {
         values
             .try_reserve_exact(output_len)
             .map_err(|_| "Failed to allocate audio embedding values".to_string())?;
-        let policy = ComputePolicy::legacy();
-        policy.check_build()?;
-        let mut device =
-            self.audio_device(policy, total_tokens.min(WINDOW_FRAMES / CHUNK_FRAMES * 13))?;
         for window in windows {
-            let embeddings = match self.encode_window(window, device.as_mut()) {
-                Err(error) if device.is_some() && policy == ComputePolicy::Auto => {
-                    eprintln!("compute scope=qwen3a backend=Cpu reason={error}");
-                    device = None;
-                    let _scope = ComputePolicy::Cpu.enter_legacy_scope();
-                    self.encode_window(window, None)?
-                }
-                result => result?,
-            };
+            let embeddings = self.encode_window(window)?;
             if embeddings.dim != self.config.projection
                 || embeddings.tokens == 0
                 || embeddings.values.len()
@@ -341,69 +479,9 @@ impl Qwen3AudioModel {
         self.config
     }
 
-    fn audio_device(
-        &self,
-        policy: ComputePolicy,
-        rows: usize,
-    ) -> Result<Option<AudioDevice<'_>>, String> {
-        if policy == ComputePolicy::Cpu {
-            return Ok(None);
-        }
-        #[cfg(feature = "vulkan")]
-        if policy
-            .context()
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            use crate::compute::linear::LinearBinding;
-            let projections = self
-                .layers
-                .iter()
-                .flat_map(|layer| {
-                    [
-                        &layer.q,
-                        &layer.k,
-                        &layer.v,
-                        &layer.output,
-                        &layer.up,
-                        &layer.down,
-                    ]
-                })
-                .chain([&self.conv_out, &self.projector_1, &self.projector_2]);
-            let bindings = projections
-                .map(|linear| LinearBinding::forward_projection(&linear.weight))
-                .collect();
-            match LinearExecutor::new(ComputePolicy::Vulkan, bindings, rows, self.pool.clone()) {
-                Ok(linear) if linear.uses_vulkan() => {
-                    let filters = self.conv.each_ref().map(|conv| {
-                        conv.weight
-                            .bytes
-                            .chunks_exact(2)
-                            .map(|pair| f16_to_f32(u16::from_le_bytes([pair[0], pair[1]])))
-                            .collect()
-                    });
-                    return Ok(Some(AudioDevice { linear, filters }));
-                }
-                Ok(_) if policy == ComputePolicy::Vulkan => {
-                    return Err("Qwen3A requires Vulkan projections".into())
-                }
-                Err(error) if policy == ComputePolicy::Vulkan => return Err(error.to_string()),
-                Err(error) => eprintln!("compute scope=qwen3a backend=Cpu reason={error}"),
-                Ok(_) => {}
-            }
-        }
-        #[cfg(not(feature = "vulkan"))]
-        let _ = rows;
-        Ok(None)
-    }
-
-    fn encode_window(
-        &self,
-        window: &MelWindow,
-        mut device: Option<&mut AudioDevice<'_>>,
-    ) -> Result<AudioEmbeddings, String> {
+    fn encode_window(&self, window: &MelWindow) -> Result<AudioEmbeddings, String> {
         let tw0 = std::time::Instant::now();
-        let mut hidden = self.encode_convolution(window, device.as_deref_mut())?;
+        let mut hidden = self.encode_convolution(window)?;
         let tw1 = std::time::Instant::now();
         if hidden.tokens == 0 || self.layers.len() != self.config.layers {
             return Err("Invalid audio Transformer configuration".into());
@@ -414,6 +492,25 @@ impl Qwen3AudioModel {
             .map_err(|_| "Audio test counter poisoned".to_string())?
             .push(hidden.tokens);
         add_position_embeddings(&mut hidden, &self.positions, self.config.hidden)?;
+        // The upstream drops the padded positions of every chunk from the
+        // sequence before the Transformer runs, so the attention never sees
+        // them.  The tower used to keep them, which made the valid rows
+        // depend on the padded ones (COMPLETED_NOTES §2.8).
+        hidden.select_valid_positions(&valid_chunk_positions(window)?)?;
+        #[cfg(feature = "vulkan")]
+        if let Some(values) = self.encode_window_on_device(&hidden)? {
+            eprintln!(
+                "    [enc-window] tokens={} conv={:.3}s device={:.3}s",
+                hidden.tokens,
+                (tw1 - tw0).as_secs_f64(),
+                (std::time::Instant::now() - tw1).as_secs_f64(),
+            );
+            return Ok(AudioEmbeddings {
+                values,
+                tokens: hidden.tokens,
+                dim: self.config.projection,
+            });
+        }
         let head_dim = self
             .config
             .hidden
@@ -439,7 +536,7 @@ impl Qwen3AudioModel {
             layer.q.project(
                 &scratch.normed,
                 hidden.tokens,
-                device.as_deref_mut(),
+                &self.pool,
                 &mut scratch.q,
                 &mut scratch.q8,
                 &mut scratch.scales,
@@ -447,7 +544,7 @@ impl Qwen3AudioModel {
             layer.k.project(
                 &scratch.normed,
                 hidden.tokens,
-                device.as_deref_mut(),
+                &self.pool,
                 &mut scratch.k,
                 &mut scratch.q8,
                 &mut scratch.scales,
@@ -455,44 +552,25 @@ impl Qwen3AudioModel {
             layer.v.project(
                 &scratch.normed,
                 hidden.tokens,
-                device.as_deref_mut(),
+                &self.pool,
                 &mut scratch.v,
                 &mut scratch.q8,
                 &mut scratch.scales,
             )?;
-            if device.is_some() {
-                #[cfg(feature = "vulkan")]
-                {
-                    let spec = crate::ops::nn::AttentionSpec {
-                        query_tokens: hidden.tokens,
-                        key_tokens: hidden.tokens,
-                        query_heads: self.config.heads,
-                        key_value_heads: self.config.heads,
-                        head_dim,
-                        causal: false,
-                        scale: 1.0 / (head_dim as f32).sqrt(),
-                    };
-                    scratch.attention = crate::ops::kernel::vulkan::try_attention(
-                        &scratch.q, &scratch.k, &scratch.v, spec,
-                    )
-                    .ok_or("Qwen3A Vulkan attention unavailable")?;
-                }
-            } else {
-                full_attention_into(
-                    &scratch.q,
-                    &scratch.k,
-                    &scratch.v,
-                    hidden.tokens,
-                    self.config.heads,
-                    head_dim,
-                    &mut scratch.scores,
-                    &mut scratch.attention,
-                )?;
-            }
+            full_attention_exact_into(
+                &scratch.q,
+                &scratch.k,
+                &scratch.v,
+                hidden.tokens,
+                self.config.heads,
+                head_dim,
+                &mut scratch.scores,
+                &mut scratch.attention,
+            )?;
             layer.output.project(
                 &scratch.attention,
                 hidden.tokens,
-                device.as_deref_mut(),
+                &self.pool,
                 &mut scratch.attention_output,
                 &mut scratch.q8,
                 &mut scratch.scales,
@@ -511,7 +589,7 @@ impl Qwen3AudioModel {
                 hidden.tokens,
                 &layer.up,
                 &layer.down,
-                device.as_deref_mut(),
+                &self.pool,
                 &mut scratch,
             )?;
             scratch.normed = normed;
@@ -527,17 +605,9 @@ impl Qwen3AudioModel {
             &self.projector_1,
             &self.projector_2,
             self.config.epsilon,
-            device.as_deref_mut(),
+            &self.pool,
             &mut scratch,
         )?;
-        if device.is_some() {
-            eprintln!(
-                "compute scope=qwen3a backend=Vulkan conv={} attention={} linear={}",
-                window.frames / CHUNK_FRAMES * 3,
-                self.layers.len(),
-                self.layers.len() * 6 + 3
-            );
-        }
         let tw3 = std::time::Instant::now();
         eprintln!(
             "    [enc-window] tokens={} conv={:.3}s layers={:.3}s ({:.3}s/layer) projector={:.3}s",
@@ -554,7 +624,7 @@ impl Qwen3AudioModel {
                 "asr.after_transformer",
                 None,
                 &[hidden.tokens, self.config.hidden],
-                &hidden.values,
+                &scratch.normed,
             ));
             crate::parity_trace::report(crate::parity_trace::checkpoint(
                 "asr.projected",
@@ -570,11 +640,32 @@ impl Qwen3AudioModel {
         })
     }
 
-    fn encode_convolution(
-        &self,
-        window: &MelWindow,
-        device: Option<&mut AudioDevice<'_>>,
-    ) -> Result<AudioHidden, String> {
+    /// Run the Transformer and the projector on the device.
+    ///
+    /// `Ok(None)` means the tower has no device session, so the caller runs
+    /// the host path.  A device that fails mid-run is a fallback, not an
+    /// error: the tower is a partial device path, and the host's answer is
+    /// the same one.
+    #[cfg(feature = "vulkan")]
+    fn encode_window_on_device(&self, hidden: &AudioHidden) -> Result<Option<Vec<f32>>, String> {
+        let mut guard = self
+            .device
+            .lock()
+            .map_err(|_| "Audio device lock poisoned".to_string())?;
+        let Some(device) = guard.as_mut() else {
+            return Ok(None);
+        };
+        match device.encode(&hidden.values, hidden.tokens) {
+            Ok(values) => Ok(Some(values)),
+            Err(error) => {
+                eprintln!("[GPU] Qwen3-ASR audio tower: {error}. The tower runs on the host.");
+                *guard = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn encode_convolution(&self, window: &MelWindow) -> Result<AudioHidden, String> {
         if window.frames == 0
             || window.frames > WINDOW_FRAMES
             || window.frames % CHUNK_FRAMES != 0
@@ -589,13 +680,15 @@ impl Qwen3AudioModel {
         }
 
         let chunks = window.frames / CHUNK_FRAMES;
-        let tokens = window_token_count(window)?;
+        let tokens = checked_product("convolution tokens", chunks, 13)?;
         let hidden_len = checked_product("convolution hidden values", tokens, self.config.hidden)?;
         let mut hidden = Vec::new();
         hidden
             .try_reserve_exact(hidden_len)
             .map_err(|_| "Failed to allocate convolution hidden values".to_string())?;
-        let filters = device.as_ref().map(|device| &device.filters);
+        let conv0 = &self.conv[0];
+        let conv1 = &self.conv[1];
+        let conv2 = &self.conv[2];
         let window_values = &window.values;
 
         // Per-chunk closure: runs 3 conv2d layers + flatten. Each chunk gets
@@ -607,6 +700,7 @@ impl Qwen3AudioModel {
                 "Mel convolution chunk",
                 checked_product("Mel convolution chunk", MEL_BINS, CHUNK_FRAMES)?,
             )?;
+            let mut stage_a = Vec::new();
             let mut stage_b = Vec::new();
 
             let tcc0 = std::time::Instant::now();
@@ -627,22 +721,15 @@ impl Qwen3AudioModel {
                     .copy_from_slice(&window_values[source_start..source_end]);
             }
 
-            let mut height = MEL_BINS;
-            let mut width = CHUNK_FRAMES;
-            let mut stage_a = chunk;
-            for (index, conv) in self.conv.iter().enumerate() {
-                (height, width) = audio_convolution(
-                    &stage_a,
-                    conv.input_channels,
-                    height,
-                    width,
-                    conv,
-                    &mut stage_b,
-                    filters.map(|weights| weights[index].as_slice()),
-                )?;
-                apply_gelu(&mut stage_b)?;
-                std::mem::swap(&mut stage_a, &mut stage_b);
-            }
+            let (height, width) =
+                conv2d_stride2_padding1(&chunk, 1, MEL_BINS, CHUNK_FRAMES, conv0, &mut stage_a)?;
+            apply_gelu(&mut stage_a)?;
+            let (height, width) =
+                conv2d_stride2_padding1(&stage_a, 480, height, width, conv1, &mut stage_b)?;
+            apply_gelu(&mut stage_b)?;
+            let (height, width) =
+                conv2d_stride2_padding1(&stage_b, 480, height, width, conv2, &mut stage_a)?;
+            apply_gelu(&mut stage_a)?;
             let conv_seconds = if chunk_index == 0 {
                 Some(tcc0.elapsed().as_secs_f64())
             } else {
@@ -667,15 +754,9 @@ impl Qwen3AudioModel {
             Ok((flattened, conv_seconds))
         };
 
-        let per_chunk = if filters.is_some() {
-            (0..chunks)
-                .map(process_chunk)
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            run_chunks_in_pool(&self.pool, chunks, process_chunk)?
-        };
+        let per_chunk = run_chunks_in_pool(&self.pool, chunks, process_chunk)?;
 
-        let mut flattened = Vec::with_capacity(chunks * 13 * 7680);
+        let mut flattened = Vec::with_capacity(chunks * 13 * 480);
         let mut conv_seconds = None;
         for (chunk, timing) in per_chunk {
             if conv_seconds.is_none() {
@@ -685,28 +766,8 @@ impl Qwen3AudioModel {
         }
 
         let tproj = std::time::Instant::now();
-        let flattened_rows = checked_product("convolution flattened rows", chunks, 13)?;
-        let flattened_len = checked_product("convolution flattened values", flattened_rows, 7680)?;
-        if flattened.len() != flattened_len || tokens > flattened_rows {
-            return Err("Invalid convolution flattened layout".into());
-        }
-        let valid_flattened_len = checked_product("convolution valid values", tokens, 7680)?;
-        if let Some(device) = device {
-            device.project(
-                &self.conv_out,
-                &flattened[..valid_flattened_len],
-                tokens,
-                &mut hidden,
-            )?;
-        } else {
-            self.conv_out.project_f16_with_pool(
-                &flattened[..valid_flattened_len],
-                tokens,
-                &mut hidden,
-                false,
-                &self.pool,
-            )?;
-        }
+        self.conv_out
+            .project_f16_with_pool(&flattened, tokens, &mut hidden, false, &self.pool)?;
         if let Some(conv_s) = conv_seconds {
             eprintln!(
                 "    [enc-conv] 3xconv2d={:.3}s project_f16={:.3}s",
@@ -762,18 +823,24 @@ impl AudioLinear {
         input: usize,
         output: usize,
         kind: GGMLType,
+        audio_layers: usize,
     ) -> Result<Self, String> {
         // Trust the tensor's actual ggml_type when present — some
         // Unsloth re-quantization rounds trip Q8_0 → BF16 (or F16 ↔ BF16)
         // and we want to accept any of them. Only fall back to the
         // caller's hint when the tensor is missing (which becomes a
         // "Missing tensor" error from `static_tensor` anyway).
-        let hint = kind;
         let kind = source
             .tensor_info(weight_name)
             .map(|info| info.ggml_type)
             .unwrap_or(kind);
-        if !audio_linear_type_allowed(hint, kind) {
+        let allowed = (weight_name == "a.conv_out.weight"
+            && matches!(kind, GGMLType::F16 | GGMLType::BF16))
+            || (matches!(kind, GGMLType::F16 | GGMLType::BF16)
+                && is_qwen25_omni_audio_linear(weight_name))
+            || (matches!(kind, GGMLType::Q8_0 | GGMLType::BF16)
+                && is_q8_audio_linear(weight_name, audio_layers));
+        if !allowed {
             return Err(format!(
                 "Unsupported audio linear tensor {weight_name} type {kind:?}"
             ));
@@ -897,14 +964,11 @@ impl AudioLinear {
         &self,
         input: &[f32],
         rows: usize,
-        device: Option<&mut AudioDevice<'_>>,
+        _pool: &ComputePool,
         result: &mut Vec<f32>,
         q8: &mut [u8],
         scales: &mut [f32],
     ) -> Result<(), String> {
-        if let Some(device) = device {
-            return device.project(self, input, rows, result);
-        }
         match self.weight.ggml_type {
             GGMLType::F16 | GGMLType::BF16 => {
                 return self.project_dense(input, rows, result);
@@ -1009,20 +1073,6 @@ impl AudioLinear {
     }
 }
 
-fn audio_linear_type_allowed(hint: GGMLType, actual: GGMLType) -> bool {
-    match hint {
-        // qwen3a linears are quantized to Q8_0 by llama.cpp, but BF16 and
-        // F16 exports are also produced by the converter's lossless modes.
-        GGMLType::Q8_0 => matches!(actual, GGMLType::Q8_0 | GGMLType::BF16 | GGMLType::F16),
-        // qwen2.5o audio linears are only consumed by the F16/BF16
-        // `project_f16_with_pool` path.
-        GGMLType::F16 | GGMLType::BF16 => {
-            matches!(actual, GGMLType::F16 | GGMLType::BF16)
-        }
-        _ => actual == hint,
-    }
-}
-
 #[cfg(target_arch = "aarch64")]
 fn ggml_q8_chunk_shape(output: usize, rows: usize, threads: usize) -> (usize, usize) {
     let chunk_size = if output == 1 || rows == 1 { 64 } else { 16 };
@@ -1055,6 +1105,50 @@ fn q8_worker_output_partition(
     Some(start..end)
 }
 
+fn is_q8_audio_linear(name: &str, layers: usize) -> bool {
+    if matches!(name, "mm.a.mlp.1.weight" | "mm.a.mlp.2.weight") {
+        return true;
+    }
+    let Some((layer, suffix)) = name
+        .strip_prefix("a.blk.")
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    layer.parse::<usize>().is_ok_and(|layer| layer < layers)
+        && matches!(
+            suffix,
+            "attn_q.weight"
+                | "attn_k.weight"
+                | "attn_v.weight"
+                | "attn_out.weight"
+                | "ffn_up.weight"
+                | "ffn_down.weight"
+        )
+}
+
+fn is_qwen25_omni_audio_linear(name: &str) -> bool {
+    if name == "mm.a.fc.weight" {
+        return true;
+    }
+    let Some((layer, suffix)) = name
+        .strip_prefix("a.blk.")
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    layer.parse::<usize>().is_ok_and(|layer| layer < 32)
+        && matches!(
+            suffix,
+            "attn_q.weight"
+                | "attn_k.weight"
+                | "attn_v.weight"
+                | "attn_out.weight"
+                | "ffn_up.weight"
+                | "ffn_down.weight"
+        )
+}
+
 fn load_conv2d(
     source: &Arc<dyn TensorSource>,
     prefix: &str,
@@ -1084,7 +1178,6 @@ fn load_conv2d(
     })
 }
 
-#[cfg(test)]
 fn conv2d_stride2_padding1(
     input: &[f32],
     input_channels: usize,
@@ -1092,26 +1185,6 @@ fn conv2d_stride2_padding1(
     input_width: usize,
     weights: &Conv2dWeights,
     output: &mut Vec<f32>,
-) -> Result<(usize, usize), String> {
-    audio_convolution(
-        input,
-        input_channels,
-        input_height,
-        input_width,
-        weights,
-        output,
-        None,
-    )
-}
-
-fn audio_convolution(
-    input: &[f32],
-    input_channels: usize,
-    input_height: usize,
-    input_width: usize,
-    weights: &Conv2dWeights,
-    output: &mut Vec<f32>,
-    filter: Option<&[f32]>,
 ) -> Result<(usize, usize), String> {
     if input_channels == 0 || input_height == 0 || input_width == 0 {
         return Err("Convolution input dimensions must be non-zero".into());
@@ -1161,36 +1234,6 @@ fn audio_convolution(
         output_width,
     )?;
     resize_f32(output, "convolution output", output_len)?;
-    if let Some(filter) = filter {
-        #[cfg(feature = "vulkan")]
-        {
-            let rounded: Vec<_> = input
-                .iter()
-                .map(|&value| f16_to_f32(crate::ops::f32_to_f16(value)))
-                .collect();
-            if filter.len() == weight_elements
-                && crate::ops::kernel::vulkan::try_conv3d(
-                    &rounded,
-                    filter,
-                    Some(&weights.bias),
-                    output,
-                    [input_channels, 1, input_height, input_width],
-                    [weights.output_channels, input_channels, 1, 3, 3],
-                    [weights.output_channels, 1, output_height, output_width],
-                    crate::ops::nn::Conv3dSpec {
-                        stride: [1, 2, 2],
-                        padding: [0, 1, 1],
-                        ..Default::default()
-                    },
-                )
-            {
-                return Ok((output_height, output_width));
-            }
-        }
-        #[cfg(not(feature = "vulkan"))]
-        let _ = filter;
-        return Err("Qwen3A Vulkan convolution unavailable".into());
-    }
 
     for output_channel in 0..weights.output_channels {
         let plane_start = checked_product(
@@ -1325,41 +1368,14 @@ fn window_token_count(window: &MelWindow) -> Result<usize, String> {
     if window.values.len() != expected || window.values.iter().any(|value| !value.is_finite()) {
         return Err("Invalid Mel window values".into());
     }
-    let mut tokens = 0usize;
-    for chunk in 0..window.frames / CHUNK_FRAMES {
-        let remaining = window.valid_frames.saturating_sub(checked_product(
-            "Mel chunk offset",
-            chunk,
-            CHUNK_FRAMES,
-        )?);
-        if remaining == 0 {
-            break;
-        }
-        tokens = tokens
-            .checked_add(conv_output_tokens(remaining.min(CHUNK_FRAMES))?)
-            .ok_or_else(|| "Audio token count overflow".to_string())?;
+    // The upstream keeps only the valid post-convolution positions of every
+    // chunk, so a window's token count is the sum of its chunks' valid
+    // positions -- not the chunks' full thirteen each.
+    let kept: usize = valid_chunk_positions(window)?.iter().sum();
+    if kept == 0 {
+        return Err("Mel window has no valid positions".into());
     }
-    if tokens == 0 {
-        return Err("Invalid Mel window frame count".into());
-    }
-    Ok(tokens)
-}
-
-/// Output length of the three stride-2 convolutions for one chunk.  This is
-/// Transformers' `_get_feat_extract_output_lengths` without the full-chunk
-/// multiplier: `ceil(ceil(ceil(frames / 2) / 2) / 2)`.
-fn conv_output_tokens(frames: usize) -> Result<usize, String> {
-    if frames == 0 {
-        return Err("Mel chunk frame count must be greater than zero".into());
-    }
-    let mut tokens = frames;
-    for _ in 0..3 {
-        tokens = tokens
-            .checked_add(1)
-            .ok_or_else(|| "Audio token count overflow".to_string())?
-            / 2;
-    }
-    Ok(tokens)
+    Ok(kept)
 }
 
 fn full_attention(
@@ -1372,7 +1388,7 @@ fn full_attention(
 ) -> Result<Vec<f32>, String> {
     let mut scores = reserved_f32("attention scores", tokens)?;
     let mut output = Vec::new();
-    full_attention_into(
+    full_attention_exact_into(
         query,
         key,
         value,
@@ -1444,7 +1460,7 @@ fn audio_ffn(
     rows: usize,
     up: &AudioLinear,
     down: &AudioLinear,
-    mut device: Option<&mut AudioDevice<'_>>,
+    pool: &ComputePool,
     scratch: &mut AudioScratch,
 ) -> Result<(), String> {
     if up.output != down.input || up.input != down.output {
@@ -1453,16 +1469,16 @@ fn audio_ffn(
     up.project(
         input,
         rows,
-        device.as_deref_mut(),
+        pool,
         &mut scratch.ffn_up,
         &mut scratch.q8,
         &mut scratch.scales,
     )?;
-    apply_gelu_erf(&mut scratch.ffn_up)?;
+    apply_gelu_erf_exact(&mut scratch.ffn_up)?;
     down.project(
         &scratch.ffn_up,
         rows,
-        device,
+        pool,
         &mut scratch.ffn_down,
         &mut scratch.q8,
         &mut scratch.scales,
@@ -1478,7 +1494,7 @@ fn audio_projector(
     first: &AudioLinear,
     second: &AudioLinear,
     epsilon: f32,
-    mut device: Option<&mut AudioDevice<'_>>,
+    pool: &ComputePool,
     scratch: &mut AudioScratch,
 ) -> Result<(), String> {
     if first.input != post_ln.weight.len()
@@ -1491,16 +1507,16 @@ fn audio_projector(
     first.project(
         &scratch.normed,
         rows,
-        device.as_deref_mut(),
+        pool,
         &mut scratch.ffn_up,
         &mut scratch.q8,
         &mut scratch.scales,
     )?;
-    apply_gelu_erf(&mut scratch.ffn_up)?;
+    apply_gelu_erf_exact(&mut scratch.ffn_up)?;
     second.project(
         &scratch.ffn_up,
         rows,
-        device,
+        pool,
         &mut scratch.projected,
         &mut scratch.q8,
         &mut scratch.scales,
@@ -1579,24 +1595,26 @@ fn require_bool(source: &dyn TensorSource, key: &str, expected: bool) -> Result<
     }
 }
 
-fn require_positive_u32(source: &dyn TensorSource, key: &str) -> Result<u32, String> {
+/// A metadata value that carries a shape.
+///
+/// The Qwen3-A family has more than one member -- the 0.6B tower and the
+/// 1.7B one behind `dots.scribe-mini` -- so the widths and the depths are
+/// read from the mmproj's own metadata instead of being pinned here.
+fn read_u32(source: &dyn TensorSource, key: &str) -> Result<u32, String> {
     match source.metadata(key) {
         Some(MetaValue::Uint32(value)) if *value > 0 => Ok(*value),
-        Some(MetaValue::Uint32(0)) => Err(format!("Invalid Qwen3A metadata {key}: expected > 0")),
-        Some(_) => Err(format!(
-            "Invalid Qwen3A metadata {key}: expected a positive Uint32"
+        _ => Err(format!(
+            "Invalid Qwen3A metadata {key}: expected a positive uint32"
         )),
-        None => Err(format!("Missing Qwen3A metadata {key}")),
     }
 }
 
-fn require_positive_f32(source: &dyn TensorSource, key: &str) -> Result<f32, String> {
+fn require_f32(source: &dyn TensorSource, key: &str, expected: f32) -> Result<(), String> {
     match source.metadata(key) {
-        Some(MetaValue::Float32(value)) if value.is_finite() && *value > 0.0 => Ok(*value),
-        Some(_) => Err(format!(
-            "Invalid Qwen3A metadata {key}: expected a positive finite Float32"
+        Some(MetaValue::Float32(value)) if *value == expected => Ok(()),
+        _ => Err(format!(
+            "Invalid Qwen3A metadata {key}: expected {expected}"
         )),
-        None => Err(format!("Missing Qwen3A metadata {key}")),
     }
 }
 
@@ -1622,14 +1640,9 @@ fn require_audio_linear_tensor(
     let info = source
         .tensor_info(name)
         .ok_or_else(|| format!("Missing Qwen3A tensor: {name}"))?;
-    if info.dims != dims
-        || !matches!(
-            info.ggml_type,
-            GGMLType::Q8_0 | GGMLType::BF16 | GGMLType::F16
-        )
-    {
+    if info.dims != dims || !matches!(info.ggml_type, GGMLType::Q8_0 | GGMLType::BF16) {
         return Err(format!(
-            "Invalid Qwen3A audio linear {name}: shape {:?} type {:?}; expected {:?} Q8_0, BF16, or F16",
+            "Invalid Qwen3A audio linear {name}: shape {:?} type {:?}; expected {:?} Q8_0 or BF16",
             info.dims, info.ggml_type, dims
         ));
     }
@@ -1643,56 +1656,72 @@ pub(crate) fn validate_qwen3a_source(
     require_string(source, "general.type", "mmproj")?;
     require_bool(source, "clip.has_audio_encoder", true)?;
     require_string(source, "clip.audio.projector_type", "qwen3a")?;
-    let hidden = usize::try_from(require_positive_u32(source, "clip.audio.embedding_length")?)
+    let hidden = usize::try_from(read_u32(source, "clip.audio.embedding_length")?)
         .map_err(|_| "clip.audio.embedding_length does not fit usize")?;
-    let ffn = usize::try_from(require_positive_u32(
-        source,
-        "clip.audio.feed_forward_length",
-    )?)
-    .map_err(|_| "clip.audio.feed_forward_length does not fit usize")?;
-    let layers = usize::try_from(require_positive_u32(source, "clip.audio.block_count")?)
+    let ffn = usize::try_from(read_u32(source, "clip.audio.feed_forward_length")?)
+        .map_err(|_| "clip.audio.feed_forward_length does not fit usize")?;
+    let layers = usize::try_from(read_u32(source, "clip.audio.block_count")?)
         .map_err(|_| "clip.audio.block_count does not fit usize")?;
-    let heads = usize::try_from(require_positive_u32(
-        source,
-        "clip.audio.attention.head_count",
-    )?)
-    .map_err(|_| "clip.audio.attention.head_count does not fit usize")?;
-    let mel_bins = usize::try_from(require_positive_u32(source, "clip.audio.num_mel_bins")?)
+    let heads = usize::try_from(read_u32(source, "clip.audio.attention.head_count")?)
+        .map_err(|_| "clip.audio.attention.head_count does not fit usize")?;
+    let mel_bins = usize::try_from(read_u32(source, "clip.audio.num_mel_bins")?)
         .map_err(|_| "clip.audio.num_mel_bins does not fit usize")?;
-    let projection = usize::try_from(require_positive_u32(source, "clip.audio.projection_dim")?)
+    let projection = usize::try_from(read_u32(source, "clip.audio.projection_dim")?)
         .map_err(|_| "clip.audio.projection_dim does not fit usize")?;
-    let epsilon = require_positive_f32(source, "clip.audio.attention.layer_norm_epsilon")?;
+    require_f32(source, "clip.audio.attention.layer_norm_epsilon", 1e-5)?;
 
-    if mel_bins != MEL_BINS {
-        return Err(format!(
-            "Invalid Qwen3A metadata clip.audio.num_mel_bins: expected {MEL_BINS}, got {mel_bins}"
-        ));
-    }
-    if hidden % heads != 0 {
-        return Err(format!(
-            "Invalid Qwen3A attention shape: hidden {hidden} is not divisible by {heads} heads"
-        ));
-    }
-    // The Q8_0 scratch buffers are allocated for the widest audio matrix;
-    // both the 0.6B ASR tower and the 30B Omni tower satisfy this.
-    if hidden % 32 != 0 || ffn % 32 != 0 {
-        return Err(format!(
-            "Invalid Qwen3A widths: hidden {hidden} and FFN {ffn} must be multiples of 32"
-        ));
-    }
+    // Every width below comes from the mmproj metadata, so the family's
+    // other member (the 1.7B tower behind `dots.scribe-mini`: d_model 1024,
+    // 24 layers, 16 heads, ffn 4096, projection 2048) loads through the
+    // same path as the 0.6B one (896 / 18 / 14 / 3584 / 1024).
+    let hidden_dim = to_u64(hidden, "audio hidden width")?;
+    let ffn_dim = to_u64(ffn, "audio FFN width")?;
+    let projection_dim = to_u64(projection, "audio projection width")?;
+    let conv_width = to_u64(CONV_WIDTH, "audio convolution width")?;
+    let conv_out_length = to_u64(CONV_OUT_LENGTH, "audio convolution output width")?;
+    let position_count = to_u64(POSITION_COUNT, "audio position count")?;
 
-    let h = to_u64(hidden, "audio hidden width")?;
-    let f = to_u64(ffn, "audio FFN width")?;
-    let p = to_u64(projection, "audio projection width")?;
+    // The widths come from the metadata, so the tensors that encode them
+    // are checked against it first: a tensor that drifted is reported
+    // against the key it drifted from, not only against its own name.
+    let mut expect_shape = |name: &str, dims: &[u64], key: &str| -> Result<(), String> {
+        match source.tensor_info(name) {
+            Some(info) if info.dims == dims => Ok(()),
+            Some(info) => Err(format!(
+                "Invalid Qwen3A tensor {name}: shape {:?}; expected {:?} (from {key})",
+                info.dims, dims
+            )),
+            None => Err(format!("Missing Qwen3A tensor: {name}")),
+        }
+    };
+    expect_shape(
+        "a.post_ln.weight",
+        &[hidden_dim],
+        "clip.audio.embedding_length",
+    )?;
+    expect_shape(
+        "a.blk.0.ffn_up.bias",
+        &[ffn_dim],
+        "clip.audio.feed_forward_length",
+    )?;
+    expect_shape(
+        "mm.a.mlp.2.bias",
+        &[projection_dim],
+        "clip.audio.projection_dim",
+    )?;
 
     for i in 0..layers {
         let prefix = format!("a.blk.{i}");
         for name in ["attn_q", "attn_k", "attn_v", "attn_out"] {
-            require_audio_linear_tensor(source, &format!("{prefix}.{name}.weight"), &[h, h])?;
+            require_audio_linear_tensor(
+                source,
+                &format!("{prefix}.{name}.weight"),
+                &[hidden_dim, hidden_dim],
+            )?;
             require_tensor(
                 source,
                 &format!("{prefix}.{name}.bias"),
-                &[h],
+                &[hidden_dim],
                 GGMLType::F32,
             )?;
         }
@@ -1700,52 +1729,77 @@ pub(crate) fn validate_qwen3a_source(
             require_tensor(
                 source,
                 &format!("{prefix}.{name}.weight"),
-                &[h],
+                &[hidden_dim],
                 GGMLType::F32,
             )?;
             require_tensor(
                 source,
                 &format!("{prefix}.{name}.bias"),
-                &[h],
+                &[hidden_dim],
                 GGMLType::F32,
             )?;
         }
-        require_audio_linear_tensor(source, &format!("{prefix}.ffn_up.weight"), &[h, f])?;
+        require_audio_linear_tensor(
+            source,
+            &format!("{prefix}.ffn_up.weight"),
+            &[hidden_dim, ffn_dim],
+        )?;
         require_tensor(
             source,
             &format!("{prefix}.ffn_up.bias"),
-            &[f],
+            &[ffn_dim],
             GGMLType::F32,
         )?;
-        require_audio_linear_tensor(source, &format!("{prefix}.ffn_down.weight"), &[f, h])?;
+        require_audio_linear_tensor(
+            source,
+            &format!("{prefix}.ffn_down.weight"),
+            &[ffn_dim, hidden_dim],
+        )?;
         require_tensor(
             source,
             &format!("{prefix}.ffn_down.bias"),
-            &[h],
+            &[hidden_dim],
             GGMLType::F32,
         )?;
     }
-    // The GGUF metadata carries no separate downsample width. Both current
-    // qwen3a variants (Qwen3-ASR 0.6B and Qwen3-Omni 30B) use the same
-    // 480-channel, 16 x 13 convolution frontend.
     for (name, dims, ggml_type) in [
-        ("a.position_embd.weight", &[h, 1500][..], GGMLType::F32),
-        ("a.conv2d.1.weight", &[3, 3, 1, 480][..], GGMLType::F16),
-        ("a.conv2d.1.bias", &[1, 1, 480][..], GGMLType::F32),
-        ("a.conv2d.2.weight", &[3, 3, 480, 480][..], GGMLType::F16),
-        ("a.conv2d.2.bias", &[1, 1, 480][..], GGMLType::F32),
-        ("a.conv2d.3.weight", &[3, 3, 480, 480][..], GGMLType::F16),
-        ("a.conv2d.3.bias", &[1, 1, 480][..], GGMLType::F32),
-        ("a.conv_out.weight", &[7680, h][..], GGMLType::F16),
-        ("a.post_ln.weight", &[h][..], GGMLType::F32),
-        ("a.post_ln.bias", &[h][..], GGMLType::F32),
-        ("mm.a.mlp.1.bias", &[h][..], GGMLType::F32),
-        ("mm.a.mlp.2.bias", &[p][..], GGMLType::F32),
+        (
+            "a.position_embd.weight",
+            &[hidden_dim, position_count][..],
+            GGMLType::F32,
+        ),
+        (
+            "a.conv2d.1.weight",
+            &[3, 3, 1, conv_width][..],
+            GGMLType::F16,
+        ),
+        ("a.conv2d.1.bias", &[1, 1, conv_width][..], GGMLType::F32),
+        (
+            "a.conv2d.2.weight",
+            &[3, 3, conv_width, conv_width][..],
+            GGMLType::F16,
+        ),
+        ("a.conv2d.2.bias", &[1, 1, conv_width][..], GGMLType::F32),
+        (
+            "a.conv2d.3.weight",
+            &[3, 3, conv_width, conv_width][..],
+            GGMLType::F16,
+        ),
+        ("a.conv2d.3.bias", &[1, 1, conv_width][..], GGMLType::F32),
+        (
+            "a.conv_out.weight",
+            &[conv_out_length, hidden_dim][..],
+            GGMLType::F16,
+        ),
+        ("a.post_ln.weight", &[hidden_dim][..], GGMLType::F32),
+        ("a.post_ln.bias", &[hidden_dim][..], GGMLType::F32),
+        ("mm.a.mlp.1.bias", &[hidden_dim][..], GGMLType::F32),
+        ("mm.a.mlp.2.bias", &[projection_dim][..], GGMLType::F32),
     ] {
         require_tensor(source, name, dims, ggml_type)?;
     }
-    require_audio_linear_tensor(source, "mm.a.mlp.1.weight", &[h, h])?;
-    require_audio_linear_tensor(source, "mm.a.mlp.2.weight", &[h, p])?;
+    require_audio_linear_tensor(source, "mm.a.mlp.1.weight", &[hidden_dim, hidden_dim])?;
+    require_audio_linear_tensor(source, "mm.a.mlp.2.weight", &[hidden_dim, projection_dim])?;
 
     Ok(Qwen3AudioConfig {
         hidden,
@@ -1754,7 +1808,7 @@ pub(crate) fn validate_qwen3a_source(
         heads,
         mel_bins,
         projection,
-        epsilon,
+        epsilon: 1e-5,
     })
 }
 
@@ -1763,6 +1817,59 @@ mod tests {
     use super::*;
     use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
     use std::collections::HashMap;
+
+    /// The tower's token count is the upstream's, position for position.
+    ///
+    /// The upstream keeps only the valid post-convolution positions of every
+    /// chunk, so a recording of `frames` Mel frames becomes
+    /// `13 * (frames / 100) + post_cnn_length(frames % 100)` positions.
+    /// That is the same count the dots.scribe prompt uses for its audio
+    /// slots -- and that count was checked against the upstream one value
+    /// at a time (COMPLETED_NOTES §2.8).
+    ///
+    /// The tower's own count is computed the long way: the window is split
+    /// into chunks of a hundred frames, each chunk's valid frames go
+    /// through the three convolutions, and the padded positions are
+    /// dropped.  The two have to agree for every recording length, or the
+    /// audio slots would not line up with the embeddings.
+    #[test]
+    fn the_tower_keeps_the_upstreams_number_of_positions() {
+        for frames in [
+            1usize, 7, 8, 9, 16, 17, 50, 99, 100, 101, 200, 717, 799, 800, 801, 850, 1000, 1600,
+            2000,
+        ] {
+            let mel = vec![0.0f32; MEL_BINS * frames];
+            let windows = split_mel_windows(&mel, frames).expect("the windows");
+            let tower: usize = windows
+                .iter()
+                .map(|window| {
+                    valid_chunk_positions(window)
+                        .expect("the positions")
+                        .iter()
+                        .sum::<usize>()
+                })
+                .sum();
+            let (_, slots) = crate::models::dots_scribe::prompt::audio_span(frames)
+                .expect("the upstream's slot count");
+            assert_eq!(
+                tower, slots,
+                "the tower keeps {tower} positions for {frames} frames, the upstream {slots}"
+            );
+        }
+    }
+
+    /// The upstream's `_post_cnn_length`: three convolutions of kernel 3,
+    /// stride 2 and padding 1.
+    #[test]
+    fn the_post_cnn_length_is_three_halvings() {
+        assert_eq!(post_cnn_length(0), 0);
+        assert_eq!(post_cnn_length(1), 1);
+        assert_eq!(post_cnn_length(8), 1);
+        assert_eq!(post_cnn_length(9), 2);
+        assert_eq!(post_cnn_length(17), 3);
+        assert_eq!(post_cnn_length(50), 7);
+        assert_eq!(post_cnn_length(100), 13);
+    }
 
     #[test]
     fn layer_norm_uses_weight_bias_and_population_variance() {
@@ -1944,6 +2051,22 @@ mod tests {
         assert!((output[3] - 3.339_523).abs() < 1e-5);
     }
 
+    /// The attention reduces the values like ggml's f32 dot.
+    ///
+    /// The order ggml uses is the four-accumulator one, and
+    /// `dot_f32_reference_order` is that order written down so that every
+    /// architecture computes it the same way. The machine's own `dot_f32`
+    /// is **not** that order on every architecture: on x86 with AVX2 and
+    /// FMA it is (its eight lanes and its horizontal sum are the ones the
+    /// reference order spells out), and on aarch64 the NEON kernel groups
+    /// the elements into sixteen lanes instead of eight, so the rounding
+    /// differs by a few ULP.
+    ///
+    /// The attention is the *exact* one -- the one the device's shader
+    /// transcribes -- so it reduces with the reference order on purpose:
+    /// the host and the device have to agree bit for bit on the tower
+    /// (COMPLETED_NOTES §1.15), and that has to hold on every architecture,
+    /// not only on the one whose `dot_f32` happens to be the reference order.
     #[test]
     fn full_attention_reduces_values_like_ggml_f32_dot() {
         let tokens = 104;
@@ -1953,8 +2076,8 @@ mod tests {
             .map(|index| ((index * 37 % 101) as f32 - 50.0) * 0.03125)
             .collect::<Vec<_>>();
         let mut probabilities = vec![0.0; tokens];
-        attention_softmax(&mut probabilities).unwrap();
-        let expected = dot_f32(&probabilities, &value, tokens);
+        attention_softmax_exact(&mut probabilities).unwrap();
+        let expected = dot_f32_reference_order(&probabilities, &value, tokens);
 
         let output = full_attention(&query, &key, &value, tokens, 1, 1).unwrap();
 
@@ -2025,9 +2148,10 @@ mod tests {
         let down = q8_identity_linear(32);
         let mut input = vec![0.0; 32];
         input[0] = 2.0;
+        let pool = crate::core::thread_pool::ComputePool::new(1);
         let mut scratch = AudioScratch::new(1, 32, 32, 32).unwrap();
 
-        audio_ffn(&input, 1, &up, &down, None, &mut scratch).unwrap();
+        audio_ffn(&input, 1, &up, &down, &pool, &mut scratch).unwrap();
 
         assert!((scratch.ffn_down[0] - 1.954_5).abs() < 2e-3);
         assert!(scratch.ffn_down[1..].iter().all(|value| *value == 0.0));
@@ -2070,6 +2194,7 @@ mod tests {
         let input: Vec<f32> = (0..width)
             .map(|index| if index % 2 == 0 { -2.0 } else { 2.0 })
             .collect();
+        let pool = crate::core::thread_pool::ComputePool::new(1);
         let mut scratch = AudioScratch::new(1, width, width, width).unwrap();
 
         audio_projector(
@@ -2079,7 +2204,7 @@ mod tests {
             &first,
             &second,
             0.0,
-            None,
+            &pool,
             &mut scratch,
         )
         .unwrap();
@@ -2179,23 +2304,10 @@ mod tests {
             post_ln: norm(),
             projector_1: zero_q8_linear(hidden, hidden),
             projector_2: zero_q8_linear(hidden, hidden),
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         }
-    }
-
-    #[cfg(not(feature = "vulkan"))]
-    #[test]
-    fn audio_auto_falls_back_but_strict_requires_vulkan_build() {
-        let model = synthetic_audio_model();
-        let windows = split_mel_windows(&vec![0.0; MEL_BINS * 8], 8).unwrap();
-        let _auto = ComputePolicy::Auto.enter_legacy_scope();
-        assert_eq!(model.encode(&windows).unwrap().tokens, 1);
-        let _strict = ComputePolicy::Vulkan.enter_legacy_scope();
-        let error = model
-            .encode(&windows)
-            .err()
-            .expect("strict Vulkan must fail");
-        assert!(error.contains("--features vulkan"), "{error}");
     }
 
     #[test]
@@ -2560,15 +2672,18 @@ mod tests {
     }
 
     #[test]
-    fn audio_linear_type_follows_the_callers_precision_hint() {
-        for actual in [GGMLType::Q8_0, GGMLType::BF16, GGMLType::F16] {
-            assert!(audio_linear_type_allowed(GGMLType::Q8_0, actual));
-        }
-        assert!(!audio_linear_type_allowed(GGMLType::Q8_0, GGMLType::F32));
-        for actual in [GGMLType::F16, GGMLType::BF16] {
-            assert!(audio_linear_type_allowed(GGMLType::F16, actual));
-        }
-        assert!(!audio_linear_type_allowed(GGMLType::F16, GGMLType::Q8_0));
+    fn audio_linear_loader_accepts_only_fixed_q8_names() {
+        // The window follows the loaded tower's depth: the 0.6B tower has 18
+        // layers, the 1.7B one behind `dots.scribe-mini` has 24.
+        assert!(is_q8_audio_linear("a.blk.0.attn_q.weight", 18));
+        assert!(is_q8_audio_linear("a.blk.17.ffn_down.weight", 18));
+        assert!(!is_q8_audio_linear("a.blk.18.attn_q.weight", 18));
+        assert!(is_q8_audio_linear("a.blk.18.attn_q.weight", 24));
+        assert!(is_q8_audio_linear("a.blk.23.ffn_down.weight", 24));
+        assert!(!is_q8_audio_linear("a.blk.24.attn_q.weight", 24));
+        assert!(is_q8_audio_linear("mm.a.mlp.2.weight", 18));
+        assert!(!is_q8_audio_linear("a.blk.x.attn_q.weight", 18));
+        assert!(!is_q8_audio_linear("a.blk.0.other.weight", 18));
     }
 
     #[test]
@@ -2879,13 +2994,7 @@ mod tests {
         );
     }
 
-    fn qwen3a_source_with(
-        hidden: u32,
-        ffn: u32,
-        layers: u32,
-        heads: u32,
-        projection: u32,
-    ) -> MapTensorSource {
+    fn valid_qwen3a_source() -> MapTensorSource {
         let mut source = MapTensorSource {
             metadata: HashMap::from([
                 (
@@ -2898,24 +3007,18 @@ mod tests {
                     "clip.audio.projector_type".into(),
                     MetaValue::String("qwen3a".into()),
                 ),
-                (
-                    "clip.audio.embedding_length".into(),
-                    MetaValue::Uint32(hidden),
-                ),
+                ("clip.audio.embedding_length".into(), MetaValue::Uint32(896)),
                 (
                     "clip.audio.feed_forward_length".into(),
-                    MetaValue::Uint32(ffn),
+                    MetaValue::Uint32(3584),
                 ),
-                ("clip.audio.block_count".into(), MetaValue::Uint32(layers)),
+                ("clip.audio.block_count".into(), MetaValue::Uint32(18)),
                 (
                     "clip.audio.attention.head_count".into(),
-                    MetaValue::Uint32(heads),
+                    MetaValue::Uint32(14),
                 ),
                 ("clip.audio.num_mel_bins".into(), MetaValue::Uint32(128)),
-                (
-                    "clip.audio.projection_dim".into(),
-                    MetaValue::Uint32(projection),
-                ),
+                ("clip.audio.projection_dim".into(), MetaValue::Uint32(1024)),
                 (
                     "clip.audio.attention.layer_norm_epsilon".into(),
                     MetaValue::Float32(1e-5),
@@ -2924,22 +3027,19 @@ mod tests {
             tensors: HashMap::new(),
             data: HashMap::new(),
         };
-        let h = u64::from(hidden);
-        let f = u64::from(ffn);
-        let p = u64::from(projection);
-        for i in 0..layers {
+        for i in 0..18 {
             let prefix = format!("a.blk.{i}");
             for name in ["attn_q", "attn_k", "attn_v", "attn_out"] {
                 add_tensor(
                     &mut source,
                     format!("{prefix}.{name}.weight"),
-                    &[h, h],
+                    &[896, 896],
                     GGMLType::Q8_0,
                 );
                 add_tensor(
                     &mut source,
                     format!("{prefix}.{name}.bias"),
-                    &[h],
+                    &[896],
                     GGMLType::F32,
                 );
             }
@@ -2947,68 +3047,60 @@ mod tests {
                 add_tensor(
                     &mut source,
                     format!("{prefix}.{name}.weight"),
-                    &[h],
+                    &[896],
                     GGMLType::F32,
                 );
                 add_tensor(
                     &mut source,
                     format!("{prefix}.{name}.bias"),
-                    &[h],
+                    &[896],
                     GGMLType::F32,
                 );
             }
             add_tensor(
                 &mut source,
                 format!("{prefix}.ffn_up.weight"),
-                &[h, f],
+                &[896, 3584],
                 GGMLType::Q8_0,
             );
             add_tensor(
                 &mut source,
                 format!("{prefix}.ffn_up.bias"),
-                &[f],
+                &[3584],
                 GGMLType::F32,
             );
             add_tensor(
                 &mut source,
                 format!("{prefix}.ffn_down.weight"),
-                &[f, h],
+                &[3584, 896],
                 GGMLType::Q8_0,
             );
             add_tensor(
                 &mut source,
                 format!("{prefix}.ffn_down.bias"),
-                &[h],
+                &[896],
                 GGMLType::F32,
             );
         }
         for (name, dims, ggml_type) in [
-            ("a.position_embd.weight", &[h, 1500][..], GGMLType::F32),
+            ("a.position_embd.weight", &[896, 1500][..], GGMLType::F32),
             ("a.conv2d.1.weight", &[3, 3, 1, 480][..], GGMLType::F16),
             ("a.conv2d.1.bias", &[1, 1, 480][..], GGMLType::F32),
             ("a.conv2d.2.weight", &[3, 3, 480, 480][..], GGMLType::F16),
             ("a.conv2d.2.bias", &[1, 1, 480][..], GGMLType::F32),
             ("a.conv2d.3.weight", &[3, 3, 480, 480][..], GGMLType::F16),
             ("a.conv2d.3.bias", &[1, 1, 480][..], GGMLType::F32),
-            ("a.conv_out.weight", &[7680, h][..], GGMLType::F16),
-            ("a.post_ln.weight", &[h][..], GGMLType::F32),
-            ("a.post_ln.bias", &[h][..], GGMLType::F32),
-            ("mm.a.mlp.1.weight", &[h, h][..], GGMLType::Q8_0),
-            ("mm.a.mlp.1.bias", &[h][..], GGMLType::F32),
-            ("mm.a.mlp.2.weight", &[h, p][..], GGMLType::Q8_0),
-            ("mm.a.mlp.2.bias", &[p][..], GGMLType::F32),
+            ("a.conv_out.weight", &[7680, 896][..], GGMLType::F16),
+            ("a.post_ln.weight", &[896][..], GGMLType::F32),
+            ("a.post_ln.bias", &[896][..], GGMLType::F32),
+            ("mm.a.mlp.1.weight", &[896, 896][..], GGMLType::Q8_0),
+            ("mm.a.mlp.1.bias", &[896][..], GGMLType::F32),
+            ("mm.a.mlp.2.weight", &[896, 1024][..], GGMLType::Q8_0),
+            ("mm.a.mlp.2.bias", &[1024][..], GGMLType::F32),
         ] {
             add_tensor(&mut source, name, dims, ggml_type);
         }
         source
-    }
-
-    fn valid_qwen3a_source() -> MapTensorSource {
-        qwen3a_source_with(896, 3584, 18, 14, 1024)
-    }
-
-    fn valid_qwen3_omni_audio_source() -> MapTensorSource {
-        qwen3a_source_with(1280, 5120, 32, 20, 2048)
     }
 
     fn filled_f16(elements: usize, value: f32) -> Vec<u8> {
@@ -3171,6 +3263,7 @@ mod tests {
                 7680,
                 896,
                 GGMLType::F16,
+                18,
             )
             .unwrap(),
             source,
@@ -3182,6 +3275,8 @@ mod tests {
             },
             projector_1: zero_q8_linear(32, 32),
             projector_2: zero_q8_linear(32, 32),
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -3195,75 +3290,11 @@ mod tests {
             valid_frames: 100,
         };
 
-        let hidden = model.encode_convolution(&window, None).unwrap();
+        let hidden = model.encode_convolution(&window).unwrap();
 
         assert_eq!(hidden.tokens, 13);
         assert_eq!(hidden.values.len(), 13 * 896);
         assert!(hidden.values.iter().all(|value| value.is_finite()));
-    }
-
-    #[test]
-    fn partial_mel_chunks_emit_only_the_valid_conv_rows() {
-        let model = qwen3a_conv_only_model(Arc::new(ComputePool::new(1)));
-        for (valid_frames, frames, expected_tokens) in
-            [(24, 100, 3), (100, 100, 13), (101, 200, 14), (150, 200, 20)]
-        {
-            let window = MelWindow {
-                values: vec![0.0; 128 * frames],
-                frames,
-                valid_frames,
-            };
-            assert_eq!(
-                window_token_count(&window).unwrap(),
-                expected_tokens,
-                "valid_frames={valid_frames}"
-            );
-            let hidden = model.encode_convolution(&window, None).unwrap();
-            assert_eq!(hidden.tokens, expected_tokens);
-            assert_eq!(hidden.values.len(), expected_tokens * 896);
-        }
-    }
-
-    #[test]
-    fn window_token_counts_match_the_transformers_tail_rule() {
-        let count = |frames: usize, valid_frames: usize| {
-            window_token_count(&MelWindow {
-                values: vec![0.0; 128 * frames],
-                frames,
-                valid_frames,
-            })
-            .unwrap()
-        };
-        assert_eq!(count(100, 1), 1);
-        assert_eq!(count(100, 99), 13);
-        assert_eq!(count(100, 100), 13);
-        assert_eq!(count(200, 101), 14);
-        assert_eq!(count(200, 110), 15);
-        assert_eq!(count(200, 200), 26);
-        assert_eq!(count(300, 210), 28);
-        assert_eq!(count(800, 800), 104);
-        assert_eq!(count(800, 10), 2);
-        assert_eq!(count(300, 224), 29);
-    }
-
-    #[test]
-    fn conv_output_length_matches_three_stride_two_layers() {
-        for (frames, expected) in [
-            (1, 1),
-            (2, 1),
-            (3, 1),
-            (4, 1),
-            (5, 1),
-            (8, 1),
-            (9, 2),
-            (10, 2),
-            (24, 3),
-            (50, 7),
-            (99, 13),
-            (100, 13),
-        ] {
-            assert_eq!(conv_output_tokens(frames).unwrap(), expected, "{frames}");
-        }
     }
 
     /// The chunk scheduler must return results in chunk order for every pool
@@ -3295,7 +3326,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen3a_contract_reads_the_qwen3_asr_dimensions() {
+    fn qwen3a_contract_accepts_only_the_fixed_model() {
         let expected = Qwen3AudioConfig {
             hidden: 896,
             ffn: 3584,
@@ -3307,23 +3338,6 @@ mod tests {
         };
         assert_eq!(
             Qwen3AudioConfig::from_source(&valid_qwen3a_source()).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    fn qwen3a_contract_reads_the_qwen3_omni_dimensions() {
-        let expected = Qwen3AudioConfig {
-            hidden: 1280,
-            ffn: 5120,
-            layers: 32,
-            heads: 20,
-            mel_bins: 128,
-            projection: 2048,
-            epsilon: 1e-5,
-        };
-        assert_eq!(
-            Qwen3AudioConfig::from_source(&valid_qwen3_omni_audio_source()).unwrap(),
             expected
         );
     }
@@ -3379,7 +3393,7 @@ mod tests {
             .insert("clip.audio.projection_dim".into(), MetaValue::Uint32(512));
         assert!(validate_qwen3a_source(&wrong_projection)
             .unwrap_err()
-            .contains("mm.a.mlp.2"));
+            .contains("clip.audio.projection_dim"));
     }
 
     #[test]
@@ -3391,73 +3405,5 @@ mod tests {
             .unwrap()
             .ggml_type = GGMLType::BF16;
         assert!(validate_qwen3a_source(&source).is_ok());
-    }
-
-    /// Reproduce the audio-tower parity trace against a real mmproj.
-    ///
-    /// This is intentionally ignored: it needs the 1.2 GB Search-ASR mmproj
-    /// and a 16 kHz mono PCM16 WAV.  Run with `--features parity-trace` and
-    /// the paths in the environment; see `tools/oracle/search_asr/README.md`.
-    #[cfg(feature = "parity-trace")]
-    #[test]
-    #[ignore = "requires RMI_SEARCH_ASR_MMPROJ and RMI_SEARCH_ASR_WAV"]
-    fn search_asr_audio_tower_trace() {
-        use crate::ops::audio::frontend::log_mel_windows_trimmed;
-
-        let policy = match std::env::var("RMI_SEARCH_ASR_COMPUTE").as_deref() {
-            Ok("vulkan") => crate::compute::ComputePolicy::Vulkan,
-            Ok("auto") => crate::compute::ComputePolicy::Auto,
-            Ok("cpu") | Err(_) => crate::compute::ComputePolicy::Cpu,
-            _ => panic!("expected cpu, auto or vulkan"),
-        };
-        let _scope = policy.configure_cli().unwrap();
-
-        if let Ok(trace) = std::env::var("RMI_PARITY_TRACE") {
-            let _ = std::fs::remove_file(trace);
-        }
-        let mmproj = std::env::var("RMI_SEARCH_ASR_MMPROJ")
-            .expect("RMI_SEARCH_ASR_MMPROJ must point at the Search-ASR mmproj GGUF");
-        let wav = std::env::var("RMI_SEARCH_ASR_WAV")
-            .expect("RMI_SEARCH_ASR_WAV must point at a 16 kHz mono PCM16 WAV");
-        let source: Arc<dyn TensorSource> = Arc::from(
-            crate::format::ggufrs::open_model_source(
-                std::path::Path::new(&mmproj),
-                crate::format::ggufrs::ComponentRole::Mmproj,
-            )
-            .expect("open Search-ASR mmproj"),
-        );
-        let bytes = std::fs::read(&wav).expect("read Search-ASR parity WAV");
-        let samples = decode_pcm16_wav(&bytes).expect("decode Search-ASR parity WAV");
-        let windows = log_mel_windows_trimmed(&samples).expect("Search-ASR Mel windows");
-        let model = Qwen3AudioModel::from_source(source, Arc::new(ComputePool::new(1)))
-            .expect("load Search-ASR audio tower");
-        #[cfg(feature = "vulkan")]
-        let before = policy
-            .context()
-            .unwrap()
-            .map(|device| (device, device.compute_stats()));
-        let started = std::time::Instant::now();
-        let embeddings = model
-            .encode(&windows)
-            .expect("encode Search-ASR audio tower");
-        eprintln!("audio compute={policy:?} elapsed={:?}", started.elapsed());
-        #[cfg(feature = "vulkan")]
-        if let Some((device, initial)) = before {
-            let stats = device.compute_stats().since(initial);
-            eprintln!("audio device stats {stats:?}");
-            if policy == crate::compute::ComputePolicy::Vulkan {
-                assert!(stats.submissions >= (model.config.layers * 7 + 6) as u64);
-            }
-        }
-        assert!(embeddings.tokens > 0);
-        assert_eq!(embeddings.dim, model.config().projection);
-        assert_eq!(embeddings.values.len(), embeddings.tokens * embeddings.dim);
-        eprintln!(
-            "search-asr audio trace: {} samples, {} windows, {} tokens, {} values",
-            samples.len(),
-            windows.len(),
-            embeddings.tokens,
-            embeddings.values.len()
-        );
     }
 }

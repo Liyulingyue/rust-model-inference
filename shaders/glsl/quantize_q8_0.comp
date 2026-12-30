@@ -92,6 +92,9 @@ int round_even_stable(float value, float scaled, float amax, uint cpu_mode) {
 }
 
 void main() {
+    // Native activations retain the packed scale and rounding convention.
+    bool native_math = (pc.cpu_mode & 0x80000000u) != 0u;
+    uint mode = pc.cpu_mode & 0x7fffffffu;
     uint row = gl_WorkGroupID.z;
     uint block = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint blocks = pc.count / 32u;
@@ -115,12 +118,12 @@ void main() {
     if (lane == 0u) {
         precise float scale = partial[0] == 0.0
             ? 0.0
-            : divide_finite_normal(partial[0], 127.0);
+            : native_math ? partial[0] / 127.0 : divide_finite_normal(partial[0], 127.0);
         raw_scale = scale;
         inverse_scale = partial[0] == 0.0
             ? 0.0
             // AVX2 divides directly; NEON/scalar use the rounded scale's reciprocal.
-            : (pc.cpu_mode == 8u
+            : (native_math || mode == 8u
                 ? 127.0 / partial[0]
                 : divide_finite_normal(1.0, scale));
         float stored_scale = round_f16_rte(scale);
@@ -133,9 +136,10 @@ void main() {
         for (uint byte_index = 0u; byte_index < 4u; byte_index++) {
             uint value_index = lane * 4u + byte_index;
             precise float scaled = values[value_index] * inverse_scale;
-            int quantized = pc.cpu_mode == 0u
+            int quantized = mode == 0u
                 ? round_away(scaled)
-                : round_even_stable(values[value_index], scaled, partial[0], pc.cpu_mode);
+                : native_math ? int(roundEven(scaled))
+                : round_even_stable(values[value_index], scaled, partial[0], mode);
             quantized = clamp(quantized, -128, 127);
             quantized_values[value_index] = quantized;
             packed |= (uint(quantized) & 0xffu) << (byte_index * 8u);

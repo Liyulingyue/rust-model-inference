@@ -1,9 +1,11 @@
+pub mod ace_music;
 pub(crate) mod asr;
 pub mod audio;
 pub mod audio_chat;
 pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;
+mod duplex;
 pub mod element_recognition;
 pub mod flung;
 pub mod geometry;
@@ -12,6 +14,7 @@ pub mod image_vectorization;
 pub mod iris_video;
 pub(crate) mod jev;
 pub(crate) mod media;
+mod minicpmo;
 pub mod ocr_nano;
 pub(crate) mod omni;
 pub(crate) mod qwen_drive;
@@ -22,21 +25,24 @@ pub mod text;
 pub(crate) mod tts;
 pub mod video_generation;
 pub mod wevisone_vl;
+pub mod world_action;
 pub(crate) mod yue2;
 
 pub use crate::models::qwen3::embedding::{
     compute_embedding as qwen3_compute_embedding, run_embedding as qwen3_run_embedding,
 };
+pub use ace_music::run_ace_music_cli;
 pub use asr::run_asr_cli;
 pub use cli::{
-    astronex_cli_options, dreamx_cli_options, inference_step_budget, init_rayon_global_pool,
-    longcat_cli_options, normalize_tts_language, parse_cli_options, per_second,
-    qwen_drive_cli_options, resolve_cli_generation_options, resolve_thread_count,
-    transcription_options, validate_cli_options, validate_qwen3vl_decoder_mode, yue2_cli_options,
-    z_image_cli_options, AstronexCliOptions, CliOptions, DreamXCliOptions, DreamXOptions,
-    DreamXRefinerOptions, EmbeddingOutput, JevBlockInput, KvFormat, LatentUpsampleKind,
-    LongCatCliOptions, PlanningMode, QwenDriveCliOptions, QwenDriveHead, RefinerDecoderKind,
-    YuE2CliOptions, ZImageCliOptions, DEFAULT_THREAD_CAP,
+    ace_music_cli_options, astronex_cli_options, dreamx_cli_options, inference_step_budget,
+    init_rayon_global_pool, longcat_cli_options, normalize_tts_language, parse_cli_options,
+    per_second, qwen_drive_cli_options, resolve_cli_generation_options, resolve_thread_count,
+    transcription_options, validate_cli_options, validate_cli_options_with_sampling,
+    validate_qwen3vl_decoder_mode, yue2_cli_options, z_image_cli_options,
+    z_image_cli_options_with_sampling, AceMusicCliOptions, AstronexCliOptions, CliOptions,
+    DreamXCliOptions, DreamXOptions, DreamXRefinerOptions, EmbeddingOutput, JevBlockInput,
+    KvFormat, LatentUpsampleKind, LongCatCliOptions, PlanningMode, QwenDriveCliOptions,
+    QwenDriveHead, RefinerDecoderKind, YuE2CliOptions, ZImageCliOptions, DEFAULT_THREAD_CAP,
 };
 pub use diffusion::{
     read_f32_file, run_astronex_cli, run_auk_cli, run_dreamx_cli, run_ernie_image_cli,
@@ -69,7 +75,7 @@ pub use text::{
     run_multimodal_with_video_capture_text, run_qwen35_family_multimodal_logits,
     run_qwen3_family_multimodal, run_qwen3_family_multimodal_logits, run_shared_inference,
 };
-pub use tts::{run_tts_cli, synthesize_tts_to_wav};
+pub use tts::{run_tts_cli, synthesize_tts_to_wav, try_run_voxcpm2_cli};
 pub use yue2::run_yue2_cli;
 
 use crate::core::tensor::TensorSource;
@@ -99,6 +105,10 @@ fn is_last_token_embedding(source: &dyn TensorSource, arch: &str) -> bool {
 /// is documented per model in `docs/develop/SUPPORTED_MODELS.md`.
 /// An unknown arch is an error rather than a silent fallback (per
 /// `.agents/skills/adapting-new-models`).
+pub fn embeddinggemma_flavor(arch: &str) -> Option<crate::models::embeddinggemma2::TextGgufFlavor> {
+    crate::models::embeddinggemma2::TextGgufFlavor::from_arch_name(arch)
+}
+
 pub fn compute_embedding(
     source: &dyn TensorSource,
     prompt: &str,
@@ -114,7 +124,10 @@ pub fn compute_embedding(
         "gemma-embedding" => {
             crate::models::gemma_embedding::compute_embedding(source, prompt, n_threads_arg)
         }
-        "gemma4-embedding" => {
+        // Google single-GGUF `gemma4-embedding` and the llama.cpp-native
+        // `gemma-embedding2` split GGUF (WorldSeek) share one embedding tower;
+        // the flavor inside `embeddinggemma2` selects the metadata contract.
+        arch if embeddinggemma_flavor(arch).is_some() => {
             crate::models::embeddinggemma2::compute_embedding(source, prompt, n_threads_arg)
         }
         // gemma3 arch: BitNet b1.58 270M (file_type=40) hits the
@@ -164,21 +177,16 @@ pub fn run_embedding(
     }
     let arch = arch_of(source);
     match arch.as_str() {
-        "gemma4-embedding" => crate::models::embeddinggemma2::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
+        arch if embeddinggemma_flavor(arch).is_some() => {
+            crate::models::embeddinggemma2::run_embedding(
+                source,
+                prompt,
+                n_threads_arg,
+                kv_format,
+                output,
+            )
+        }
         "gemma-embedding" => crate::models::gemma_embedding::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
-        "gemma4-embedding" => crate::models::embeddinggemma2::run_embedding(
             source,
             prompt,
             n_threads_arg,
@@ -252,6 +260,9 @@ pub fn run_embedding(
 /// - `qwen3` with `pooling_type = 4` + `cls.output.weight`: causal prefill
 ///   of the standard ChatML prompt + last-token classification head
 ///   (`src/models/qwen3::trunk`).
+/// - `qwen35` with the Kreflux scalar-reward markers: render the checkpoint's
+///   user/assistant chat template, left-truncate to 4096 tokens by default,
+///   and project the last normalized hidden state to one raw reward logit.
 ///
 /// Anything else returns an error rather than falling back to a generic
 /// embedder — rerank is a deliberately arch-locked contract and silently
@@ -262,6 +273,8 @@ pub fn run_rerank(
     documents: &[String],
     n_threads_arg: usize,
     instruction: Option<&str>,
+    max_tokens: Option<usize>,
+    prefill_batch_size: usize,
 ) -> Result<Vec<f32>, String> {
     let arch = arch_of(source.as_ref());
     match arch.as_str() {
@@ -278,10 +291,29 @@ pub fn run_rerank(
             n_threads_arg,
             instruction,
         ),
+        "qwen35" => {
+            if instruction.is_some() {
+                return Err(
+                    "--rerank-instruction is not supported by Kreflux-Reward-9B; \
+                     its prompt contract is user/assistant messages only"
+                        .into(),
+                );
+            }
+            let pool = Arc::new(crate::core::thread_pool::ComputePool::new(
+                n_threads_arg.max(1),
+            ));
+            let mut model = crate::models::qwen35::Qwen35RewardModel::from_source(
+                source.as_ref(),
+                pool,
+                prefill_batch_size,
+            )?;
+            model.score_responses(query, documents, max_tokens)
+        }
         other => Err(format!(
             "--rerank does not support architecture {other:?}; \
-             expected jina-bert-v2 (with cls.weight + cls.bias) or qwen3 \
-             (with pooling_type=4 + cls.output.weight)"
+             expected jina-bert-v2 (with cls.weight + cls.bias), qwen3 \
+             (with pooling_type=4 + cls.output.weight), or qwen35 \
+             (with qwen35.classifier.task=scalar_reward)"
         )),
     }
 }

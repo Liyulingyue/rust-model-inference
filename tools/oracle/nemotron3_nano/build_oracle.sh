@@ -20,6 +20,14 @@
 # repository's polynomial bit for bit -- see the "口径" section in
 # docs/develop/GGML_PARITY_BOUNDARY.md.
 #
+# For the record, the SSE2 layer *can* be switched off, but only in the
+# source: `-U__SSE2__` on the command line is undone by ggml's own
+# `<emmintrin.h>`, which defines `__SSE2__` again, so the `#elif
+# defined(__SSE2__)` branches still compile in. The source-level switch is
+# `GGML_RMI_NO_SSE2` (see tools/oracle/nanbeige/build_oracle.sh). This
+# script does not use it: the comparison it serves is the aarch64 one, and
+# its x86 build exists to run the comparison at all, not to be bit-exact.
+#
 # On aarch64 that is not enough: NEON is part of the base ISA and cannot
 # be switched off, so ggml always takes its ARM kernels. The repository
 # picks its kernels at *runtime* (it detects `dotprod` and uses the native
@@ -56,10 +64,30 @@ arch_flags=""
 if [ "$(uname -m)" = "aarch64" ]; then
     arch_flags="-march=armv8.2-a+dotprod"
 fi
+# `RMI_ORACLE_SCALAR=1` turns ggml's **SSE2** layer off in the source: the
+# command line cannot do it (ggml's own `<immintrin.h>` defines `__SSE2__`
+# again, so `-U__SSE2__` is empty), and that layer carries the vector-order
+# LayerNorm and softmax reductions -- about one ULP away from this
+# repository's f64 reductions. The switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, the one place that knows how to
+# build a scalar oracle.
+#
+# The default build keeps the SSE2 layer: it is the build the recorded
+# numbers were taken against.
+scalar_cflags=
+isa=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" default
+fi
 cmake -S "$source_dir" -B "$work_dir/build" \
     -DCMAKE_BUILD_TYPE=Release \
-    "-DCMAKE_C_FLAGS=-ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $arch_flags" \
-    "-DCMAKE_CXX_FLAGS=-ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $arch_flags" \
+    "-DCMAKE_C_FLAGS=-ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $arch_flags $scalar_cflags" \
+    "-DCMAKE_CXX_FLAGS=-ffp-contract=off -fno-builtin-sinf -fno-builtin-cosf $arch_flags $scalar_cflags" \
+    $isa \
     -DGGML_NATIVE=OFF \
     -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF \
     -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_F32C=OFF \

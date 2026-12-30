@@ -662,8 +662,8 @@ mod tests {
     /// oracle itself needs the released weights and the remote host.
     ///
     /// The device is opened directly, the way the other device regressions
-    /// do, because a software Vulkan device is not an accelerator and the
-    /// compute policy refuses it.
+    /// do, because this regression is about the attention kernel and not
+    /// about a session's compute policy.
     #[test]
     #[ignore = "requires a serialized Vulkan context"]
     fn device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes() {

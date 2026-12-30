@@ -1,5 +1,97 @@
-use super::Weight;
+use super::{Kernel, Weight};
 use crate::core::thread_pool::ComputePool;
+
+mod tiled;
+
+/// A packed projection whose prepared path reads the original activation.
+/// Keep the backing bytes for the device and unpack one row per CPU worker.
+struct WeightOnly<'a>(Box<dyn Kernel + 'a>);
+
+impl Kernel for WeightOnly<'_> {
+    fn keeps_f32_activation(&self) -> bool {
+        true
+    }
+
+    fn weight_bytes(&self) -> Option<&[u8]> {
+        self.0.weight_bytes()
+    }
+
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
+    fn embedding_lookup(&self, id: u32, width: usize, out: &mut [f32]) {
+        self.0.embedding_lookup(id, width, out);
+    }
+
+    fn forward_prequantized(
+        &self,
+        x: &[u8],
+        scales: &[f32],
+        out: &mut [f32],
+        width: usize,
+        columns: usize,
+        worker: usize,
+        workers: usize,
+    ) {
+        self.0
+            .forward_prequantized(x, scales, out, width, columns, worker, workers);
+    }
+
+    fn forward(&self, input: &[f32], output: &mut [f32], width: usize, columns: usize) {
+        self.forward_batched_rows(input, output, width, columns, 1, 0, columns);
+    }
+
+    fn forward_prepared(
+        &self,
+        input: &[f32],
+        _: &[u8],
+        _: &[f32],
+        _: Option<&[crate::ops::quant::BlockQ8K]>,
+        output: &mut [f32],
+        width: usize,
+        columns: usize,
+        worker: usize,
+        workers: usize,
+    ) {
+        let count = columns.div_ceil(workers);
+        let first = worker * count;
+        self.forward_batched_rows(
+            input,
+            output,
+            width,
+            columns,
+            1,
+            first,
+            columns.min(first + count),
+        );
+    }
+
+    fn supports_token_tiled_batching(&self, _: usize) -> bool {
+        true
+    }
+
+    fn forward_batched_rows(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        width: usize,
+        columns: usize,
+        tokens: usize,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let mut row = vec![0.; width];
+        for col in start..end {
+            self.embedding_lookup(col as u32, width, &mut row);
+            for t in 0..tokens {
+                output[t * columns + col] =
+                    crate::ops::dot_f32(&input[t * width..][..width], &row, width);
+            }
+        }
+        true
+    }
+}
 
 fn dot_wide(a: &[f32], b: &[f32]) -> f32 {
     let (a, a_tail) = a.as_chunks::<8>();
@@ -19,6 +111,19 @@ fn dot_wide(a: &[f32], b: &[f32]) -> f32 {
 }
 
 impl Weight<'_> {
+    /// Preserve the packed bytes and skip the extra activation quantization
+    /// for Q8_0 and K projections. Other formats retain their native kernels.
+    pub(crate) fn with_weight_only_q8_and_k(mut self) -> Option<Self> {
+        use crate::GGMLType::{Q4K, Q5K, Q6K, Q8_0};
+        if matches!(self.ggml_type, Q8_0 | Q4K | Q5K | Q6K) {
+            if !self.supports_embedding_lookup() || self.n_out > u32::MAX as usize {
+                return None;
+            }
+            self.kernel = Box::new(WeightOnly(self.kernel));
+        }
+        Some(self)
+    }
+
     /// Multiply packed weights by unrounded F32 activations. Decode a weight
     /// row once per batch and keep only one unpacked row per active worker.
     ///
@@ -67,8 +172,31 @@ impl Weight<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::kernel::QuantizedTensor;
+    use crate::ops::kernel::{ActivationFormat, QuantizedTensor};
     use crate::GGMLType;
+
+    #[test]
+    fn weight_only_opt_in_leaves_native_q4_and_other_instances_alone() {
+        use GGMLType::{Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
+        for kind in [Q8_0, Q4K, Q5K, Q6K, Q4_0, Q4_1] {
+            let (width, bytes) = kind.type_traits();
+            let block = vec![0; bytes];
+            let load =
+                || Weight::from_quantized(QuantizedTensor::from_bytes(&block, kind, width, 1));
+            let native = load();
+            let opted = load().with_weight_only_q8_and_k().unwrap();
+            let direct = !matches!(kind, Q4_0 | Q4_1);
+            assert_eq!(native.uses_q8_k(), matches!(kind, Q4K | Q5K | Q6K));
+            assert_eq!(native.needs_q8_0_activation(), !native.uses_q8_k());
+            assert_eq!(
+                opted.activation_format() == Some(ActivationFormat::Direct),
+                direct
+            );
+            assert!(!opted.uses_q8_k());
+            assert_eq!(opted.needs_q8_0_activation(), !direct);
+            assert_eq!(opted.kernel.weight_bytes(), native.kernel.weight_bytes());
+        }
+    }
 
     #[test]
     fn packed_projection_retains_small_activations_across_rows_and_partitions() {

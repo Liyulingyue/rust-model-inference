@@ -47,7 +47,7 @@ Python 3.9 `.venv` 中的 torch 2.5.1，CPU 单线程、F32；官方语义固定
 
 ## 音频塔结果
 
-门禁定义见 [`README.md`](README.md#门槛)。`rel_rmse` 为相对 RMSE，
+门禁定义见 [`README.md`](README.md#bf16-参考门槛)。`rel_rmse` 为相对 RMSE，
 `cos` 为 cosine。`after_conv_blocks` 的 `occ` 是 chunk 序号。
 
 ### 1.00 s（100 mel 帧，1 个完整 chunk）

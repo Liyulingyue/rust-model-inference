@@ -14,6 +14,7 @@ pub enum HybridTextModel<'a> {
     Qwen4(Qwen4Model<'a>),
     Edge0(Edge0Model<'a>),
     SenseNova(crate::models::sensenova_loop::SenseNovaLoopModel<'a>),
+    AceMusic(crate::models::ace_music::session::AceMusicModel<'a>),
 }
 
 impl<'a> HybridTextModel<'a> {
@@ -22,6 +23,9 @@ impl<'a> HybridTextModel<'a> {
             .metadata("general.architecture")
             .and_then(|value| value.to_string_val())
         {
+            Some("qwen35") if crate::models::wall_brain::is_model(source) => {
+                Ok(Self::Qwen35(crate::models::wall_brain::load(source)?))
+            }
             // `qwen35moe` rides the shared trunk: the attention and SSM tensors
             // match `qwen35` and only the FFN differs, which the trunk's MoE
             // hook carries.
@@ -30,8 +34,25 @@ impl<'a> HybridTextModel<'a> {
             Some("sensenova_loop") => Ok(Self::SenseNova(
                 crate::models::sensenova_loop::SenseNovaLoopModel::from_source(source)?,
             )),
+            Some(crate::models::edgeinstant::ARCH) => {
+                Ok(Self::Qwen35(crate::models::edgeinstant::thinker(source)?))
+            }
             Some("edge0") => Ok(Self::Edge0(Edge0Model::from_source(source)?)),
+            Some("ace_music") => Ok(Self::AceMusic(
+                crate::models::ace_music::session::AceMusicModel::from_source(source)?,
+            )),
             arch => Err(format!("Unsupported hybrid architecture: {arch:?}")),
+        }
+    }
+
+    /// Tell the model how many token positions it has to cover.
+    ///
+    /// The ACE-Music package builds its loop's initial state table from the
+    /// KV cache's capacity, which the caller only knows after the model is
+    /// loaded.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        if let Self::AceMusic(model) = self {
+            model.set_capacity(capacity);
         }
     }
 
@@ -41,6 +62,7 @@ impl<'a> HybridTextModel<'a> {
             Self::Qwen4(model) => model,
             Self::Edge0(model) => &model.trunk,
             Self::SenseNova(model) => &model.trunk,
+            Self::AceMusic(model) => &model.trunk,
         }
     }
 }
@@ -67,6 +89,9 @@ impl<'m> HybridTrunkModel<'m> for HybridTextModel<'m> {
                 model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
             }
             Self::SenseNova(model) => {
+                model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
+            }
+            Self::AceMusic(model) => {
                 model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
             }
             Self::Edge0(model) => {

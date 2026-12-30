@@ -12,7 +12,7 @@ layout(push_constant) uniform PC {
     uint output_stride;
     uint scales_stride;
     uint token_rows;
-    uint signed_scale;
+    uint signed_scale; // 0 unsigned, 1 signed, 2 signed with native division
     uint scale_copies;
 } pc;
 
@@ -38,45 +38,61 @@ void store_scale(uint row, uint block, float scale) {
     for (uint i = 0u; i < pc.scale_copies; ++i) arena.data[base + i] = floatBitsToUint(scale);
 }
 
+shared float maxima[64];
+shared float inverse_scale;
+
 void main() {
-    if (gl_LocalInvocationID.x != 0u) return;
     uint block = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint row = gl_WorkGroupID.z;
     uint base = block * 256u;
     if (base >= pc.count) return;
-    float amax = 0.0;
-    float max_value = 0.0;
-    for (uint index = 0u; index < 256u; ++index) {
-        float value = value_at(base + index);
-        float absolute = abs(value);
-        if (absolute > amax) {
-            amax = absolute;
-            max_value = value;
+    uint lane = gl_LocalInvocationID.x;
+    float values[4];
+    float best = 0.0;
+    for (uint i = 0u; i < 4u; ++i) {
+        float value = value_at(base + 4u * lane + i);
+        values[i] = value;
+        if (abs(value) > abs(best)) best = value;
+    }
+    maxima[lane] = best;
+    barrier();
+    // Merge adjacent ranges left to right so a tie keeps the first sign.
+    for (uint span = 1u; span < 64u; span *= 2u) {
+        uint left = lane * (2u * span);
+        if (left < 64u) {
+            float right = maxima[left + span];
+            if (abs(right) > abs(maxima[left])) maxima[left] = right;
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        float maximum = maxima[0];
+        precise float scale = 0.0;
+        precise float inv = 0.0;
+        if (maximum != 0.0) {
+            if (pc.signed_scale == 2u) {
+                scale = maximum / -127.0;
+                inv = -127.0 / maximum;
+            } else if (pc.signed_scale != 0u) {
+                inv = divide_finite_normal(-127.0, maximum);
+                scale = divide_finite_normal(1.0, inv);
+            } else {
+                scale = divide_finite_normal(abs(maximum), 127.0);
+                inv = divide_finite_normal(1.0, scale);
+            }
+        }
+        inverse_scale = inv;
+        store_scale(row, block, scale);
+    }
+    barrier();
+    uint packed = 0u;
+    if (maxima[0] != 0.0) {
+        for (uint i = 0u; i < 4u; ++i) {
+            precise float scaled = inverse_scale * values[i];
+            int quantized = pc.signed_scale == 2u ? int(roundEven(scaled))
+                : pc.signed_scale != 0u ? nearest_int(scaled) : round_away(scaled);
+            packed |= uint(clamp(quantized, -127, 127) & 255) << (i * 8u);
         }
     }
-    if (amax == 0.0) {
-        for (uint index = 0u; index < 64u; ++index) {
-            arena.data[pc.output_word + row * pc.output_stride + block * 64u + index] = 0u;
-        }
-        store_scale(row, block, 0.0);
-        return;
-    }
-    precise float scale = pc.signed_scale != 0u
-        ? 0.0 : divide_finite_normal(amax, 127.0);
-    precise float iscale = pc.signed_scale != 0u
-        ? divide_finite_normal(-127.0, max_value)
-        : divide_finite_normal(1.0, scale);
-    for (uint index = 0u; index < 64u; ++index) {
-        uint packed = 0u;
-        for (uint byte = 0u; byte < 4u; ++byte) {
-            precise float scaled = iscale * value_at(base + index * 4u + byte);
-            int quantized = pc.signed_scale != 0u
-                ? clamp(nearest_int(scaled), -127, 127)
-                : clamp(round_away(scaled), -127, 127);
-            packed |= uint(quantized & 255) << (byte * 8u);
-        }
-        arena.data[pc.output_word + row * pc.output_stride + block * 64u + index] = packed;
-    }
-    if (pc.signed_scale != 0u) scale = divide_finite_normal(1.0, iscale);
-    store_scale(row, block, scale);
+    arena.data[pc.output_word + row * pc.output_stride + block * 64u + lane] = packed;
 }

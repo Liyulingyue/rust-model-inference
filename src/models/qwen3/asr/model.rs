@@ -209,6 +209,8 @@ impl AsrRuntime {
             checked_prefill_batch_size(Some(prefill_batch_size)).map_err(internal)?;
         let protocol = AsrProtocol::detect(decoder.as_ref(), audio_source.as_ref())?;
         let audio = Qwen3AudioModel::from_source(audio_source, decoder.pool()).map_err(internal)?;
+        #[cfg(feature = "vulkan")]
+        audio.enable_device();
         if audio.config().projection != decoder.config().n_embd {
             return Err(internal(format!(
                 "Audio projection width {} does not match decoder embedding width {}",

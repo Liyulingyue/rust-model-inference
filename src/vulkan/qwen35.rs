@@ -1,7 +1,7 @@
 use super::ops::{
     require_qwen35_attention, required_activation_contracts, ArenaRegion, ExpertSelection,
-    GpuMatmulSpec, GpuWeightFormat, MhcRegions, MhcShape, OperatorBindings, Qwen3Ops,
-    TokenCommands,
+    GpuMatmulSpec, GpuWeightFormat, GpuWeightLayout, MhcRegions, MhcShape, OperatorBindings,
+    Qwen3Ops, TokenCommands,
 };
 use super::qwen3::UploadedBuffers;
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -116,10 +116,11 @@ pub(crate) fn commit_shadow_state_chunk(
         .checked_mul(capacity)
         .and_then(|count| count.checked_mul(kv_stride))
         .ok_or_else(|| "Qwen3.5 KV cache length overflow".to_string())?;
-    let KvCache::F32(cache) = kv_cache else {
-        return Err("Qwen3.5 Vulkan requires an F32 CPU shadow KV cache".into());
+    let sizes = match kv_cache {
+        KvCache::F32(c) => (c.k.len(), c.v.len()),
+        KvCache::F16(c) => (c.k.len(), c.v.len()),
     };
-    if cache.k.len() != cache_len || cache.v.len() != cache_len {
+    if sizes != (cache_len, cache_len) {
         return Err("Invalid Qwen3.5 CPU shadow KV cache length".into());
     }
 
@@ -155,9 +156,31 @@ pub(crate) fn commit_shadow_state_chunk(
     {
         return Err("Qwen3.5 Vulkan chunk contains non-finite shadow state".into());
     }
+    if matches!(kv_cache, KvCache::F16(_))
+        && k_delta
+            .iter()
+            .chain(v_delta)
+            .any(|&value| crate::ops::f32_to_f16(value) & 0x7c00 == 0x7c00)
+    {
+        return Err("Qwen3.5 Vulkan chunk exceeds F16 KV range".into());
+    }
     for layer in 0..layer_count {
         let source = layer * rows * kv_stride;
         let target = (layer * capacity + position) * kv_stride;
+        if let KvCache::F16(cache) = kv_cache {
+            for row in 0..rows {
+                for d in 0..kv_stride {
+                    let i = row * kv_stride + d;
+                    cache.k[target + i] = crate::ops::f32_to_f16(k_delta[source + i]);
+                    cache.v[(layer * kv_stride + d) * capacity + position + row] =
+                        crate::ops::f32_to_f16(v_delta[source + i]);
+                }
+            }
+            continue;
+        }
+        let KvCache::F32(cache) = kv_cache else {
+            unreachable!()
+        };
         cache.k[target..target + rows * kv_stride]
             .copy_from_slice(&k_delta[source..source + rows * kv_stride]);
         for row in 0..rows {
@@ -318,6 +341,7 @@ struct Qwen35ArenaLayout {
     q8k: ArenaRegion,
     q8k_scales: ArenaRegion,
     dense_layers: usize,
+    half_kv: bool,
     kv_k: ArenaRegion,
     kv_v: ArenaRegion,
     kv_delta_k: ArenaRegion,
@@ -353,6 +377,29 @@ impl Qwen35ArenaLayout {
         head_ffn: usize,
         row_logits: usize,
         recurrent_capture: bool,
+    ) -> Result<Self, VulkanError> {
+        Self::layout_with_kv(
+            config,
+            capacity,
+            rows,
+            streams,
+            head_ffn,
+            row_logits,
+            recurrent_capture,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with_kv(
+        config: &Qwen35Config,
+        capacity: usize,
+        rows: usize,
+        streams: usize,
+        head_ffn: usize,
+        row_logits: usize,
+        recurrent_capture: bool,
+        half_kv: bool,
     ) -> Result<Self, VulkanError> {
         let layer_count = config.n_layer_impl();
         let head_dim = config.n_embd_head();
@@ -570,6 +617,14 @@ impl Qwen35ArenaLayout {
             &mut cursor,
             qwen35_product("Q8K scales", &[rows, quant_len.div_ceil(256)])?,
         )?;
+        // Persistent K and V are packed pairs. Transaction deltas stay
+        // expanded, rounded once by the same shader that writes the cache.
+        if half_kv && !head_dim.is_multiple_of(2) {
+            return Err(VulkanError::UnsupportedShape(
+                "F16 KV requires an even head width".into(),
+            ));
+        }
+        let kv_cache = if half_kv { kv_cache / 2 } else { kv_cache };
         let kv_k = qwen35_f32_region(&mut cursor, kv_cache)?;
         let kv_v = qwen35_f32_region(&mut cursor, kv_cache)?;
         let kv_delta_k = qwen35_f32_region(&mut cursor, kv_delta)?;
@@ -645,6 +700,7 @@ impl Qwen35ArenaLayout {
             q8k,
             q8k_scales,
             dense_layers,
+            half_kv,
             kv_k,
             kv_v,
             kv_delta_k,
@@ -935,7 +991,7 @@ pub(crate) struct Qwen35VulkanSession {
     /// The draft head's weights, when the checkpoint has a head.
     mtp: Option<MtpBindings>,
     output_norm: OperatorBindings,
-    output: Projection,
+    output: Option<Projection>,
     layout: Qwen35ArenaLayout,
     hadamard: Option<(usize, ArenaRegion)>,
     config: Qwen35Config,
@@ -1015,6 +1071,31 @@ impl Qwen35VulkanSession {
         row_logits: usize,
         recurrent_capture: bool,
     ) -> Result<Option<Self>, VulkanError> {
+        Self::try_new_with_kv(
+            model,
+            capacity,
+            max_rows,
+            context,
+            routing,
+            row_logits,
+            recurrent_capture,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_kv(
+        model: &Qwen35Model<'_>,
+        capacity: usize,
+        max_rows: usize,
+        context: &'static VulkanContext,
+        routing: Option<crate::models::sensenova_loop::StreamRouting<'_, '_>>,
+        row_logits: usize,
+        recurrent_capture: bool,
+        half_kv: bool,
+        features_only: bool,
+    ) -> Result<Option<Self>, VulkanError> {
         let plan = routing
             .as_ref()
             .map_or_else(|| (0..model.layers.len()).collect(), |r| r.plan.to_vec());
@@ -1066,7 +1147,7 @@ impl Qwen35VulkanSession {
             .and_then(|mtp| mtp.layer.ffn_gate.as_ref())
             .map_or(config.n_ff, |weight| weight.n_out);
         let row_logits = row_logits.max(if config.n_nextn > 0 { max_rows } else { 0 });
-        let layout = Qwen35ArenaLayout::new_rows_with_streams(
+        let layout = Qwen35ArenaLayout::layout_with_kv(
             &config,
             capacity,
             max_rows,
@@ -1074,6 +1155,7 @@ impl Qwen35VulkanSession {
             head_ffn,
             row_logits,
             recurrent_capture,
+            half_kv,
         )?;
         let descriptor_capacity = model.layers.iter().try_fold(3usize, |count, layer| {
             let experts = layer
@@ -1139,6 +1221,7 @@ impl Qwen35VulkanSession {
         } else {
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?
         };
+        ops.enable_tiled_q8_and_k(max_rows);
         let hadamard = rotation
             .map(|region| {
                 ops.add_shader(include_bytes!("../../shaders/bin/bonsai_hadamard.spv"))
@@ -1377,12 +1460,16 @@ impl Qwen35VulkanSession {
 
         let output_norm_buffer = buffers.upload_f32(&model.output_norm)?;
         let output_norm = ops.bind_buffers(&[output_norm_buffer])?;
-        let output = bind_weight(
-            &mut ops,
-            &mut buffers,
-            &model.output_weight,
-            "Qwen3.5 output",
-        )?;
+        let output = if features_only {
+            None
+        } else {
+            Some(bind_weight(
+                &mut ops,
+                &mut buffers,
+                &model.output_weight,
+                "Qwen3.5 output",
+            )?)
+        };
         // The draft head, when the checkpoint has one. It is a dense block
         // of its own with a KV cache of its own. A head whose weights the
         // device cannot hold stays on the CPU: the target still runs here.
@@ -1443,7 +1530,7 @@ impl Qwen35VulkanSession {
             fail_after_row: None,
             commit_state: TokenCommitState::new(0, capacity),
             rope: vec![0.0; qwen35_product("mRoPE rows", &[rope_dim, max_rows])?],
-            logits: vec![0.0; vocab],
+            logits: vec![0.0; if features_only { 0 } else { vocab }],
             collect_normed: false,
             collect_logits: false,
             collect_capture: false,
@@ -1474,6 +1561,23 @@ impl Qwen35VulkanSession {
         positions: &[[usize; 4]],
         rows: usize,
     ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        self.forward_prefill_chunk(input, base_position, positions, rows, false)
+    }
+
+    pub(crate) fn streaming_enabled(&self) -> bool {
+        self.ops.streaming_enabled()
+    }
+
+    pub(crate) fn forward_prefill_chunk<'a>(
+        &'a mut self,
+        input: &[f32],
+        base_position: usize,
+        positions: &[[usize; 4]],
+        rows: usize,
+        intermediate: bool,
+    ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        // Intermediate streaming chunks must still return every KV and
+        // recurrent delta for Auto recovery. Only the last row is sampled.
         let count = qwen35_product(
             "KV delta",
             &[
@@ -1487,12 +1591,14 @@ impl Qwen35VulkanSession {
             self.commit_state.abort();
             return Err(VulkanError::UnsupportedShape(error));
         }
-        if let Err(error) = self.forward_chunk_inner(input, base_position, positions, rows) {
+        if let Err(error) =
+            self.forward_chunk_inner(input, base_position, positions, rows, false, intermediate)
+        {
             self.commit_state.abort();
             return Err(error);
         }
         Ok(Qwen35GpuChunkResult {
-            logits: &self.logits,
+            logits: if intermediate { &[] } else { &self.logits },
             normed: if self.collect_normed || self.mhc.is_some() {
                 &self.normed_rows[..rows * self.config.n_embd]
             } else {
@@ -1896,6 +2002,8 @@ impl Qwen35VulkanSession {
     #[cfg(feature = "parity-trace")]
     fn submit_before_trace(&self, commands: &mut TokenCommands<'_>) -> Result<(), VulkanError> {
         if self.ops.arena_needs_staging() {
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
             commands.submit_and_reopen()?;
         }
         Ok(())
@@ -2024,6 +2132,11 @@ impl Qwen35VulkanSession {
         let cache_offset =
             qwen35_product("KV slot offset", &[cache_slot, self.capacity, kv_row_bytes])?;
         let delta_offset = qwen35_product("KV delta offset", &[logical_layer, rows, kv_row_bytes])?;
+        let cache_offset = if self.layout.half_kv {
+            cache_offset / 2
+        } else {
+            cache_offset
+        };
         let k = self.layout.kv_k.shifted(cache_offset);
         let v = self.layout.kv_v.shifted(cache_offset);
         self.ops.record_qwen35_dense_prepare(
@@ -2049,6 +2162,7 @@ impl Qwen35VulkanSession {
             c.rope_dimension_count,
             c.norm_eps,
             rows,
+            self.layout.half_kv,
         )?;
         self.ops.record_qwen35_attention(
             commands,
@@ -2065,7 +2179,37 @@ impl Qwen35VulkanSession {
             c.n_head_kv,
             dim,
             rows,
+            self.layout.half_kv,
         )
+    }
+
+    pub(crate) fn enable_streaming(&mut self) -> Result<(), VulkanError> {
+        self.ops.enable_stream_scan()
+    }
+
+    /// A stand-alone feature window has no continuation. Never publish its
+    /// device state as a committed prefix, or copy unused shadows to the host.
+    pub(crate) fn feature_window(
+        &mut self,
+        input: &[f32],
+        positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, VulkanError> {
+        let rows = positions.len();
+        if self.output.is_some()
+            || self.mhc.is_some()
+            || self.config.moe.is_some()
+            || rows == 0
+            || rows > self.capacity
+            || rows > self.max_rows
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "expected one dense feature window".into(),
+            ));
+        }
+        self.ops.enable_stream_scan()?;
+        self.set_collect(true, false);
+        self.forward_chunk_inner(input, 0, positions, rows, true, false)?;
+        Ok(self.normed_rows[..input.len()].to_vec())
     }
 
     fn forward_chunk_inner(
@@ -2074,6 +2218,8 @@ impl Qwen35VulkanSession {
         cache_position: usize,
         positions: &[[usize; 4]],
         rows: usize,
+        window: bool,
+        intermediate: bool,
     ) -> Result<(), VulkanError> {
         let config = &self.config;
         let _numerics = crate::ops::ScalarDispatchScope::new(config.reference_arithmetic());
@@ -2111,13 +2257,15 @@ impl Qwen35VulkanSession {
         // recording, so they happen before this chunk's command buffer is
         // taken.
         self.ops.write_f32(self.layout.x, input)?;
-        self.ops.zero_region(self.layout.moe_status)?;
-        // Recurrent layers have no dense delta; active rows change its layer stride.
-        for region in [self.layout.kv_delta_k, self.layout.kv_delta_v] {
-            self.ops.zero_region(ArenaRegion {
-                offset: region.offset,
-                size: delta_bytes,
-            })?;
+        if !window {
+            self.ops.zero_region(self.layout.moe_status)?;
+            // Recurrent layers have no dense delta; active rows change its layer stride.
+            for region in [self.layout.kv_delta_k, self.layout.kv_delta_v] {
+                self.ops.zero_region(ArenaRegion {
+                    offset: region.offset,
+                    size: delta_bytes,
+                })?;
+            }
         }
         #[cfg(test)]
         let failure = match self.fail_after_row.take() {
@@ -2168,7 +2316,17 @@ impl Qwen35VulkanSession {
         // produces wrong logits on Meteor Lake: the LM head then reads a hidden
         // state that never reflects the recorded layers. Chunking keeps each
         // submission short enough for the drivers to honour every dispatch.
-        const MAX_DISPATCHES_PER_CHUNK: usize = 16;
+        // On Apple silicon an idle host wait between every two layers is
+        // expensive. Only the opt-in streaming path can use the longer
+        // submission. Explicit intermediate captures still close it.
+        let dispatch_limit = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && self.ops.streaming_enabled()
+            && self.context.device_name().starts_with("Apple M")
+        {
+            512
+        } else {
+            16
+        };
         let mut chunk_start = self.ops.recorded_dispatch_count();
         // The recurrent layers in the order they run: the capture has one
         // slot for each of them.
@@ -2180,7 +2338,7 @@ impl Qwen35VulkanSession {
                 .mhc
                 .as_ref()
                 .filter(|m| (m.start..m.end).contains(&physical));
-            if self.ops.recorded_dispatch_count() - chunk_start >= MAX_DISPATCHES_PER_CHUNK {
+            if self.ops.recorded_dispatch_count() - chunk_start >= dispatch_limit {
                 commands = commands.flush()?;
                 chunk_start = self.ops.recorded_dispatch_count();
             }
@@ -2277,7 +2435,7 @@ impl Qwen35VulkanSession {
                     #[cfg(feature = "parity-trace")]
                     if self.mhc.is_none()
                         && rows == 1
-                        && std::env::var_os("RMI_PARITY_TRACE").is_some()
+                        && crate::models::qwen35::trunk::trace::token_major()
                     {
                         for (name, region, count) in [
                             ("q_conv_predelta", self.layout.q, key_dim),
@@ -2343,7 +2501,8 @@ impl Qwen35VulkanSession {
                 config.n_embd,
             )?;
             #[cfg(feature = "parity-trace")]
-            if self.mhc.is_none() && rows == 1 && std::env::var_os("RMI_PARITY_TRACE").is_some() {
+            if self.mhc.is_none() && rows == 1 && crate::models::qwen35::trunk::trace::token_major()
+            {
                 for (name, region) in [
                     ("attn_residual", self.layout.x),
                     ("attn_post_norm", self.layout.normed),
@@ -2432,6 +2591,8 @@ impl Qwen35VulkanSession {
                 // The readback needs the dispatches of this layer to be
                 // done, so the chunk is submitted and a fresh command buffer
                 // takes over.
+                // The host reads what this submission writes.
+                commands.host_reads_arena();
                 commands.submit_and_wait()?;
                 let mut values = vec![0.0f32; rows * config.n_embd];
                 self.ops.read_f32_into(self.layout.x, &mut values)?;
@@ -2452,7 +2613,7 @@ impl Qwen35VulkanSession {
                 }
             }
             #[cfg(feature = "parity-trace")]
-            if self.mhc.is_none() && std::env::var_os("RMI_PARITY_TRACE").is_some() {
+            if self.mhc.is_none() && crate::models::qwen35::trunk::trace::token_major() {
                 if rows != 1 {
                     return Err(VulkanError::UnsupportedShape(
                         "Vulkan parity tracing requires single-token chunks".into(),
@@ -2570,6 +2731,8 @@ impl Qwen35VulkanSession {
         // Submit the chunk and keep the guard: the trace reads below go
         // through this command buffer, and the submission lock is not
         // reentrant.
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_reopen()?;
         #[cfg(feature = "parity-trace")]
         self.trace_region(
@@ -2598,55 +2761,73 @@ impl Qwen35VulkanSession {
                 config.n_embd,
             )?;
         }
-        // One projection for the whole chunk, or one for its last row. The
-        // vocabulary matrix is the same either way; the batched form reads
-        // it once instead of once per row.
-        let output_region = if collect_logits {
-            self.layout.logits_rows
-        } else {
-            self.layout.logits
-        };
-        self.record_weights(
-            &commands,
-            self.output,
-            head_input,
-            &[(output_region, config.vocab_size)],
-            config.n_embd,
-            projection_rows,
-        )?;
-        commands.submit_and_reopen()?;
-
-        #[cfg(feature = "parity-trace")]
-        {
-            let traced = if collect_logits {
-                ArenaRegion {
-                    offset: self.layout.logits_rows.offset + (rows - 1) * config.vocab_size * 4,
-                    size: config.vocab_size * 4,
-                }
+        if let Some(output) = self.output.filter(|_| !intermediate) {
+            // One projection for the whole chunk, or one for its last row. The
+            // vocabulary matrix is the same either way; the batched form reads
+            // it once instead of once per row.
+            let output_region = if collect_logits {
+                self.layout.logits_rows
             } else {
                 self.layout.logits
             };
-            self.trace_region(
-                &mut commands,
-                "result_output",
-                None,
-                cache_position,
-                traced,
-                config.vocab_size,
-                false,
+            self.record_weights(
+                &commands,
+                output,
+                head_input,
+                &[(output_region, config.vocab_size)],
+                config.n_embd,
+                projection_rows,
             )?;
-        }
-        if collect_logits {
-            let logits_count = qwen35_product("row logits", &[rows, config.vocab_size])?;
-            commands.read_f32_region(
-                &self.ops,
-                self.layout.logits_rows,
-                &mut self.logits_rows[..logits_count],
-            )?;
-            self.logits
-                .copy_from_slice(&self.logits_rows[(rows - 1) * config.vocab_size..logits_count]);
-        } else {
-            commands.read_f32_region(&self.ops, self.layout.logits, &mut self.logits)?;
+            // The host reads what this submission writes.
+            commands.host_reads_arena();
+            // The vocabulary projection is the biggest read of a token, and
+            // the submission that carries it is the one the host waits for.
+            // `RMI_QWEN35_VOCAB_PROFILE=1` says how long it took, so the
+            // projection's share of a decode step can be read off rather
+            // than inferred from the weight's size.
+            let vocab_started = std::time::Instant::now();
+            commands.submit_and_reopen()?;
+            if std::env::var_os("RMI_QWEN35_VOCAB_PROFILE").is_some() {
+                eprintln!(
+                    "[qwen35-vocab] the vocabulary projection's submit took {:.3} ms ({} columns)",
+                    vocab_started.elapsed().as_secs_f64() * 1e3,
+                    config.vocab_size,
+                );
+            }
+
+            #[cfg(feature = "parity-trace")]
+            {
+                let traced = if collect_logits {
+                    ArenaRegion {
+                        offset: self.layout.logits_rows.offset + (rows - 1) * config.vocab_size * 4,
+                        size: config.vocab_size * 4,
+                    }
+                } else {
+                    self.layout.logits
+                };
+                self.trace_region(
+                    &mut commands,
+                    "result_output",
+                    None,
+                    cache_position,
+                    traced,
+                    config.vocab_size,
+                    false,
+                )?;
+            }
+            if collect_logits {
+                let logits_count = qwen35_product("row logits", &[rows, config.vocab_size])?;
+                commands.read_f32_region(
+                    &self.ops,
+                    self.layout.logits_rows,
+                    &mut self.logits_rows[..logits_count],
+                )?;
+                self.logits.copy_from_slice(
+                    &self.logits_rows[(rows - 1) * config.vocab_size..logits_count],
+                );
+            } else {
+                commands.read_f32_region(&self.ops, self.layout.logits, &mut self.logits)?;
+            }
         }
         if normalize_rows {
             commands.read_f32_region(
@@ -2664,6 +2845,18 @@ impl Qwen35VulkanSession {
                 &[1, self.logits.len()],
                 &self.logits,
             ));
+        }
+        if window {
+            if !normalize_rows
+                || self.normed_rows[..input_count]
+                    .iter()
+                    .any(|v| !v.is_finite())
+            {
+                return Err(VulkanError::UnsupportedShape(
+                    "non-finite feature window".into(),
+                ));
+            }
+            return Ok(());
         }
         let delta_count = qwen35_product("KV delta", &[layer_count, rows, dense_kv])?;
         commands.read_f32_region(
@@ -2936,7 +3129,12 @@ impl Qwen35VulkanSession {
                 n_embd,
                 n_embd,
             )?;
-            let head = mtp.head.unwrap_or(self.output);
+            let head = mtp
+                .head
+                .or(self.output)
+                .ok_or(VulkanError::UnsupportedShape(
+                    "MTP requires a vocabulary projection".into(),
+                ))?;
             self.record_weights(
                 &commands,
                 head,
@@ -2946,6 +3144,8 @@ impl Qwen35VulkanSession {
                 rows,
             )?;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
 
         let mut head_hidden = vec![0.0; rows * n_embd];
@@ -3103,7 +3303,7 @@ impl Qwen35VulkanSession {
                 "Qwen3.5 Vulkan recurrent replay needs the captured layer projections".into(),
             ));
         }
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         let mut recurrent_index = 0usize;
         for (layer_index, &physical) in self.plan.iter().enumerate() {
             let bindings = &self.layers[physical];
@@ -3122,6 +3322,8 @@ impl Qwen35VulkanSession {
             )?;
             recurrent_index += 1;
         }
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
         commands.submit_and_wait()?;
         self.ops
             .read_f32_into(self.layout.conv_state, &mut self.conv_state)?;
@@ -3164,10 +3366,36 @@ fn upload_weight(
     buffers: &mut UploadedBuffers,
     weight: &Weight<'_>,
     label: &str,
-) -> Result<(GpuBuffer, GpuMatmulSpec), VulkanError> {
+) -> Result<(GpuBuffer, GpuMatmulSpec, GpuWeightLayout), VulkanError> {
     let format = GpuMatmulSpec::prepared(weight)?;
     let bytes = validated_weight_bytes(weight, label)?;
-    Ok((buffers.upload(&bytes)?, format))
+    // The layout is the shared, shape-based one: a projection with many
+    // output rows reads its weight faster in the transposed layout, and the
+    // transposed layout keeps the host's reduction order, so the result
+    // does not move.
+    //
+    // The vocabulary projection is the one that matters: it is the biggest
+    // read of a token (a third of Qwen3.5-0.8B's weights), and in the
+    // native layout it falls off a cliff on a discrete GPU (16 GB/s
+    // against the transposed layout's 420).
+    let layout = crate::vulkan::ops::dense_projection_layout(
+        buffers.context(),
+        format.format,
+        weight.n_in,
+        weight.n_out,
+    );
+    let buffer = if layout == GpuWeightLayout::Transposed {
+        let (n_in, n_out) = (weight.n_in, weight.n_out);
+        let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
+        // The bytes are written straight into the device buffer, so the
+        // host does not hold a second copy of the weight.
+        buffers.upload_filled(size, |packed| {
+            crate::vulkan::q8_layout::transpose_q8_0_weight_into(packed, &bytes, n_in, n_out);
+        })?
+    } else {
+        buffers.upload(&bytes)?
+    };
+    Ok((buffer, format, layout))
 }
 
 fn validated_weight_bytes<'a>(
@@ -3225,8 +3453,9 @@ fn bind_weight(
             input_map: None,
         });
     }
-    let (buffer, format) = upload_weight(buffers, weight, label)?;
-    let binding = ops.bind_weight_buffers_mode(&[buffer], &[format.format], format.mode)?;
+    let (buffer, format, layout) = upload_weight(buffers, weight, label)?;
+    let binding =
+        ops.bind_weight_buffers_mode_layout(&[buffer], &[format.format], format.mode, layout)?;
     bind_projection(ops, buffers, binding, weight.kernel.hadamard_input_map())
 }
 
@@ -3241,19 +3470,50 @@ fn bind_weight_group<const N: usize>(
             .map(|(w, _)| GpuMatmulSpec::prepared(w))
             .collect::<Result<Vec<_>, _>>()?;
         let map = weights[0].0.kernel.hadamard_input_map();
+        // The group shares one binding, so every weight in it has to be in
+        // the same layout. The layout is the shared, shape-based one, so
+        // the group takes it only when the weights agree on it.
+        let layouts: Vec<_> = weights
+            .iter()
+            .zip(formats.iter())
+            .map(|((w, _), spec)| {
+                crate::vulkan::ops::dense_projection_layout(
+                    buffers.context(),
+                    spec.format,
+                    w.n_in,
+                    w.n_out,
+                )
+            })
+            .collect();
         if formats.iter().all(|f| *f == formats[0])
             && weights
                 .iter()
                 .all(|(w, _)| w.kernel.hadamard_input_map() == map)
+            && layouts.windows(2).all(|pair| pair[0] == pair[1])
         {
+            let layout = layouts[0];
             let gpu_buffers = weights
                 .into_iter()
-                .map(|(w, label)| buffers.upload(&validated_weight_bytes(w, label)?))
+                .map(|(w, label)| {
+                    let bytes = validated_weight_bytes(w, label)?;
+                    if layout == GpuWeightLayout::Transposed {
+                        let (n_in, n_out) = (w.n_in, w.n_out);
+                        let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
+                        buffers.upload_filled(size, |packed| {
+                            crate::vulkan::q8_layout::transpose_q8_0_weight_into(
+                                packed, &bytes, n_in, n_out,
+                            );
+                        })
+                    } else {
+                        buffers.upload(&bytes)
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            let binding = ops.bind_weight_buffers_mode(
+            let binding = ops.bind_weight_buffers_mode_layout(
                 &gpu_buffers,
                 &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
                 formats[0].mode,
+                layout,
             )?;
             return bind_projection(ops, buffers, binding, map).map(WeightBindings::Grouped);
         }
@@ -3643,6 +3903,34 @@ mod tests {
     }
 
     #[test]
+    fn half_shadow_checks_range_before_writing_any_row() {
+        let mut cache = KvCache::new_f16(1, 3, 2);
+        let mut conv = vec![vec![1.0]];
+        let mut ssm = vec![vec![2.0]];
+        assert!(super::commit_shadow_state_chunk(
+            &mut cache,
+            &mut conv,
+            &mut ssm,
+            1,
+            2,
+            3,
+            2,
+            &[4.; 4],
+            &[1., 2., 3., 70000.],
+            &[5.],
+            &[6.],
+        )
+        .is_err());
+        let KvCache::F16(half) = cache else {
+            unreachable!()
+        };
+        assert_eq!(half.k, [0; 6]);
+        assert_eq!(half.v, [0; 6]);
+        assert_eq!(conv, [vec![1.]]);
+        assert_eq!(ssm, [vec![2.]]);
+    }
+
+    #[test]
     fn commit_shadow_state_chunk_is_atomic_and_transposes_values() {
         let mut cache = KvCache::new_f32(2, 5, 2);
         let mut conv = vec![vec![1.0, 2.0]; 2];
@@ -3763,6 +4051,7 @@ mod tests {
                     4,
                     0.0,
                     1,
+                    false,
                 )
                 .unwrap();
             commands.submit_and_wait().unwrap();
@@ -4285,19 +4574,29 @@ mod tests {
                 .unwrap();
         let mut buffers = super::UploadedBuffers::new(context);
         let mut ops = super::Qwen3Ops::new(context, layout, 2).unwrap();
-        let (gpu_buffers, formats): (Vec<_>, Vec<_>) = weights
+        let uploaded: Vec<_> = weights
             .iter()
             .map(|(weight, label)| {
                 assert!(matches!(weight.ggml_type, GGMLType::F32 | GGMLType::Q8_0));
                 assert_eq!(weight.n_in, n_in);
                 super::upload_weight(&mut buffers, weight, label).unwrap()
             })
-            .unzip();
+            .collect();
+        let gpu_buffers: Vec<_> = uploaded.iter().map(|(buffer, _, _)| *buffer).collect();
+        let formats: Vec<_> = uploaded.iter().map(|(_, spec, _)| *spec).collect();
+        let layouts: Vec<_> = uploaded.iter().map(|(_, _, layout)| *layout).collect();
+        // The group shares one binding, so every weight in it has to be in
+        // the same layout.
+        assert!(
+            layouts.windows(2).all(|pair| pair[0] == pair[1]),
+            "the group's weights disagree on their layout"
+        );
         let bindings = ops
-            .bind_weight_buffers_mode(
+            .bind_weight_buffers_mode_layout(
                 &gpu_buffers,
                 &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
                 formats[0].mode,
+                layouts[0],
             )
             .unwrap();
         let outputs: Vec<_> = [layout.projection, layout.gate, layout.up]
@@ -4618,7 +4917,23 @@ mod tests {
             value_length: 4,
             moe: None,
             qwen4: None,
+            bidirectional: false,
         }
+    }
+
+    #[test]
+    fn half_storage_only_packs_the_dense_cache() {
+        let mut c = layout_config();
+        c.n_nextn = 0;
+        let layout =
+            |half| Qwen35ArenaLayout::layout_with_kv(&c, 7, 2, 1, 0, 0, false, half).unwrap();
+        let (a, b) = (layout(true), layout(false));
+        assert_eq!(a.kv_k.size * 2, b.kv_k.size);
+        assert_eq!(a.kv_v.size * 2, b.kv_v.size);
+        assert_eq!(a.kv_delta_k.size, b.kv_delta_k.size);
+        assert_eq!(a.kv_delta_v.size, b.kv_delta_v.size);
+        assert_eq!(a.conv_state.size, b.conv_state.size);
+        assert_eq!(a.ssm_state.size, b.ssm_state.size);
     }
 
     #[test]
@@ -4838,6 +5153,255 @@ mod tests {
                     expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    /// Time the recurrent SSM dispatch on its own.
+    ///
+    /// The chunk timing only says how long a whole prefill chunk took; the
+    /// scan needs a number of its own, because a chunk is a mix of the
+    /// recurrent layers, the dense layers and the projections.
+    #[test]
+    #[ignore = "requires a Vulkan device and RMI_QWEN35_MODEL"]
+    fn qwen35_ssm_dispatch_timing() {
+        let path = std::env::var("RMI_QWEN35_MODEL").expect("RMI_QWEN35_MODEL must be set");
+        let source =
+            crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm)
+                .unwrap();
+        let model = super::Qwen35Model::from_source(source.as_ref()).unwrap();
+        let context = crate::vulkan::leaked_test_context();
+        let config = &model.config;
+        let layer_index = config
+            .is_recurrent
+            .iter()
+            .position(|is_recurrent| *is_recurrent)
+            .expect("the model has recurrent layers");
+        let value_heads = config.ssm_dt_rank;
+        let key_heads = config.ssm_n_group;
+        let head_dim = config.head_v_dim();
+        let layer_count = config.n_layer_impl();
+        println!(
+            "model: layers={layer_count} recurrent={} value_heads={value_heads} key_heads={key_heads} \
+             head_dim={head_dim}",
+            config.is_recurrent.iter().filter(|r| **r).count()
+        );
+        for rows in [1usize, 8, 64] {
+            let mut gpu = super::Qwen35VulkanSession::try_new_rows(&model, 256, rows, context)
+                .unwrap()
+                .unwrap();
+            let super::AttentionBindings::Recurrent(recurrent) = &gpu.layers[layer_index].attention
+            else {
+                panic!("layer {layer_index} is not recurrent");
+            };
+            let fill = |count: usize, seed: f32| -> Vec<f32> {
+                (0..count)
+                    .map(|index| ((index as f32 * seed) % 1.0) - 0.5)
+                    .collect()
+            };
+            gpu.ops
+                .write_f32(gpu.layout.q, &fill(rows * key_heads * head_dim, 0.017))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.k, &fill(rows * key_heads * head_dim, 0.031))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.v, &fill(rows * value_heads * head_dim, 0.023))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.z, &fill(rows * value_heads * head_dim, 0.041))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.beta, &fill(rows * value_heads, 0.011))
+                .unwrap();
+            gpu.ops
+                .write_f32(gpu.layout.alpha, &fill(rows * value_heads, 0.013))
+                .unwrap();
+            // One warm-up pass, then the timed ones.
+            let mut elapsed = Vec::new();
+            for _ in 0..3 {
+                let commands = super::TokenCommands::begin(context).unwrap();
+                gpu.ops
+                    .record_qwen35_recurrent_ssm_layout(
+                        &commands,
+                        recurrent.ssm,
+                        gpu.layout.q,
+                        gpu.layout.k,
+                        gpu.layout.v,
+                        gpu.layout.z,
+                        gpu.layout.beta,
+                        gpu.layout.alpha,
+                        gpu.layout.attn,
+                        gpu.layout.ssm_state,
+                        layer_index,
+                        layer_count,
+                        key_heads,
+                        value_heads,
+                        head_dim,
+                        config.norm_eps,
+                        rows,
+                        gpu.mhc.is_some(),
+                        false,
+                    )
+                    .unwrap();
+                let start = std::time::Instant::now();
+                commands.submit_and_wait().unwrap();
+                elapsed.push(start.elapsed().as_secs_f64());
+            }
+            let best = elapsed.iter().copied().fold(f64::INFINITY, f64::min);
+            println!(
+                "ssm dispatch rows={rows}: best={best:.4}s all={elapsed:?} per_row={:.1}us",
+                best / rows as f64 * 1e6
+            );
+        }
+    }
+
+    /// Time the parts of one layer.
+    ///
+    /// The chunk timing says a prefill chunk takes seconds; this says which
+    /// dispatch inside a layer is responsible.
+    #[test]
+    #[ignore = "requires a Vulkan device and RMI_QWEN35_MODEL"]
+    fn qwen35_layer_part_timing() {
+        let path = std::env::var("RMI_QWEN35_MODEL").expect("RMI_QWEN35_MODEL must be set");
+        let source =
+            crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm)
+                .unwrap();
+        let model = super::Qwen35Model::from_source(source.as_ref()).unwrap();
+        let context = crate::vulkan::leaked_test_context();
+        let config = &model.config;
+        let rows = 64;
+        let mut gpu = super::Qwen35VulkanSession::try_new_rows(&model, 256, rows, context)
+            .unwrap()
+            .unwrap();
+        let recurrent_index = config
+            .is_recurrent
+            .iter()
+            .position(|is_recurrent| *is_recurrent)
+            .expect("the model has recurrent layers");
+        let dense_index = config
+            .is_recurrent
+            .iter()
+            .position(|is_recurrent| !*is_recurrent)
+            .expect("the model has dense layers");
+        let projection = super::RecurrentProjection {
+            qkv: gpu.layout.raw_qkv,
+            z: gpu.layout.z,
+            beta: gpu.layout.beta,
+            alpha: gpu.layout.alpha,
+        };
+        let dense_raw_q = config.n_head * config.n_embd_head();
+        let dense_kv = config.n_head_kv * config.n_embd_head();
+        // Time a dispatch: the recording is CPU-side, the wait is the GPU.
+        let mut timed = |name: &str, record: &mut dyn FnMut(&super::TokenCommands<'_>)| {
+            let mut record_time = 0.0;
+            let mut gpu_time = 0.0;
+            for _ in 0..3 {
+                let commands = super::TokenCommands::begin(context).unwrap();
+                let start = std::time::Instant::now();
+                record(&commands);
+                record_time += start.elapsed().as_secs_f64();
+                let start = std::time::Instant::now();
+                commands.submit_and_wait().unwrap();
+                gpu_time += start.elapsed().as_secs_f64();
+            }
+            println!(
+                "{name}: record={:.4}s gpu={:.4}s",
+                record_time / 3.0,
+                gpu_time / 3.0
+            );
+        };
+        {
+            let super::AttentionBindings::Recurrent(recurrent) =
+                &gpu.layers[recurrent_index].attention
+            else {
+                panic!("layer {recurrent_index} is not recurrent");
+            };
+            let recurrent = *recurrent;
+            timed("recurrent projection", &mut |commands| {
+                gpu.record_recurrent_projection(
+                    commands,
+                    &recurrent,
+                    gpu.layout.normed,
+                    rows,
+                    projection,
+                )
+                .unwrap();
+            });
+            timed("recurrent conv+ssm", &mut |commands| {
+                gpu.record_recurrent_state_update(
+                    commands,
+                    recurrent_index,
+                    &recurrent,
+                    projection,
+                    rows,
+                )
+                .unwrap();
+            });
+        }
+        {
+            let super::AttentionBindings::Dense(dense) = &gpu.layers[dense_index].attention else {
+                panic!("layer {dense_index} is not dense");
+            };
+            let dense = *dense;
+            timed("dense qkv", &mut |commands| {
+                gpu.record_weight_group(
+                    commands,
+                    dense.qkv,
+                    gpu.layout.normed,
+                    [
+                        (gpu.layout.raw_qkv, dense_raw_q),
+                        (gpu.layout.raw_k, dense_kv),
+                        (gpu.layout.v, dense_kv),
+                    ],
+                    config.n_embd,
+                    rows,
+                )
+                .unwrap();
+            });
+            timed("dense attention", &mut |commands| {
+                gpu.record_gated_attention(commands, dense.prepare, 0, dense_index, 0, rows)
+                    .unwrap();
+            });
+            timed("dense output", &mut |commands| {
+                gpu.record_weights(
+                    commands,
+                    dense.output,
+                    gpu.layout.attn,
+                    &[(gpu.layout.projection, config.n_embd)],
+                    config.n_embd,
+                    rows,
+                )
+                .unwrap();
+            });
+            let super::FfnBindings::Dense { gate_up, down } = &gpu.layers[dense_index].ffn else {
+                panic!("layer {dense_index} is not dense");
+            };
+            let (gate_up, down) = (*gate_up, *down);
+            timed("dense ffn gate+up", &mut |commands| {
+                gpu.record_weight_group(
+                    commands,
+                    gate_up,
+                    gpu.layout.normed,
+                    [
+                        (gpu.layout.ffn_gate, config.n_ff),
+                        (gpu.layout.ffn_up, config.n_ff),
+                    ],
+                    config.n_embd,
+                    rows,
+                )
+                .unwrap();
+            });
+            timed("dense ffn down", &mut |commands| {
+                gpu.record_weights(
+                    commands,
+                    down,
+                    gpu.layout.ffn_up,
+                    &[(gpu.layout.down, config.n_embd)],
+                    config.n_ff,
+                    rows,
+                )
+                .unwrap();
+            });
         }
     }
 }

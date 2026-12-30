@@ -25,6 +25,33 @@ pub struct CliOptions {
     /// Parsed option names, excluding their values, for capability-specific validation.
     pub supplied_flags: Vec<String>,
     pub yue2: bool,
+    /// The ACE-Music song route: `--song` renders a waveform.
+    pub song: bool,
+    /// The ACE-Music song's description.
+    pub caption: Option<String>,
+    /// The ACE-Music song's tempo.
+    pub bpm: Option<String>,
+    /// The ACE-Music song's key and mode.
+    pub keyscale: Option<String>,
+    /// The ACE-Music song's time signature.
+    pub timesignature: Option<String>,
+    /// The flow sampler: `euler`, `ab3` or `midpoint`.
+    pub sampler: Option<String>,
+    /// Whether the song is rendered in one pass instead of window by window.
+    pub no_streaming: bool,
+    /// Whether the music stage is decoded with the DSpark draft.
+    ///
+    /// The draft is off by default: on the CPU the speculation is slower
+    /// than the plain decoding, because a speculative round runs the
+    /// target over the whole draft block and the CPU gains nothing from
+    /// the wider batch.
+    pub song_drafter: bool,
+    /// dots.scribe only: turns the upstream's anti-repetition guard off,
+    /// so the greedy decode runs bare (`--no-text-guard`).
+    pub no_text_guard: bool,
+    /// dots.scribe only: turns the upstream's JSON grammar off, so the
+    /// answer is not held to its schema (`--no-json-grammar`).
+    pub no_json_grammar: bool,
     pub dreamx: bool,
     pub astronex: bool,
     pub planner: Option<PathBuf>,
@@ -61,8 +88,11 @@ pub struct CliOptions {
     pub enhance: bool,
     pub ref_audio: Option<PathBuf>,
     pub ref_text: Option<String>,
+    /// Earlier --image arguments in camera order. Single-image modes keep the last path.
+    pub previous_images: Vec<PathBuf>,
     pub image: Option<PathBuf>,
     pub video: Option<PathBuf>,
+    pub multiple_videos: bool,
     pub vae: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub prompt: Option<String>,
@@ -104,6 +134,8 @@ pub struct CliOptions {
     /// Astronex output latent-frame count. `--frames` remains reserved for
     /// Qwen-Drive's frame manifest, so the video path uses `--video-frames`.
     pub astronex_frames: Option<usize>,
+    pub video_solver: Option<String>,
+    pub video_shift: Option<f64>,
     pub resolution: Option<usize>,
     pub width: Option<usize>,
     pub height: Option<usize>,
@@ -135,6 +167,9 @@ pub struct CliOptions {
     pub overwrite: bool,
     pub allow_memory_overcommit: bool,
     pub temperature: Option<f32>,
+    /// Records malformed or missing explicit `--temp` values for modes that
+    /// validate temperature flags.
+    pub invalid_temperature: bool,
     pub cfg_scale: Option<f32>,
     /// Sway sampling coefficient for the AuK flow-matching time grid.
     /// `None` (the default) uses the official `-1.0` warp.
@@ -144,6 +179,8 @@ pub struct CliOptions {
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub threads: usize,
+    /// Records malformed explicit values for modes that validate thread flags.
+    pub invalid_threads: bool,
     /// Tri-state: `--thinking` / `--no-thinking`, `None` when neither was
     /// passed. `None` reaches the chat template as an *undefined* variable,
     /// so the model's own training default applies there. The hand-written
@@ -162,6 +199,9 @@ pub struct CliOptions {
     /// asked for it. Without this flag the guard would also reject the
     /// default and block plain-text Qwen3-VL entirely.
     pub kv_format_explicit: bool,
+    /// The legacy parser falls back to F16 for unknown values. Entry points
+    /// that validate all their options can reject that fallback explicitly.
+    pub invalid_kv_cache: bool,
     /// True when `--serve` was passed. The server owns the WeVisOne
     /// prediction route, so it accepts `--wevisone-decoder` without a
     /// `--wevisone-request` file.
@@ -184,6 +224,8 @@ pub struct CliOptions {
     pub use_xvector: XVectorMode,
     pub use_xvector_supplied: bool,
     pub out: Option<PathBuf>,
+    pub duplex: bool,
+    pub edgeinstant_voice: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
     pub realtime_vad: Option<PathBuf>,
@@ -193,6 +235,8 @@ pub struct CliOptions {
     pub wevisone_request: Option<PathBuf>,
     pub wevisone_decoder: Option<PathBuf>,
     pub video_request: Option<PathBuf>,
+    pub world_action_request: Option<PathBuf>,
+    pub world_action_components: Option<PathBuf>,
     pub timestral_request: Option<PathBuf>,
     pub system_one_request: Option<PathBuf>,
     pub decision_request: Option<PathBuf>,
@@ -220,7 +264,8 @@ pub struct CliOptions {
     /// Cross-encoder rerank: rank a query against a list of documents.
     /// Backend chosen by the loaded GGUF's architecture
     /// (`jina-bert-v2` + `cls.weight`/`cls.bias` → bert_family forward,
-    /// `qwen3` + `cls.output.weight` + `pooling_type=4` → qwen3 trunk).
+    /// `qwen3` + `cls.output.weight` + `pooling_type=4` → qwen3 trunk,
+    /// `qwen35` + scalar-reward markers → Kreflux-Reward-9B).
     pub rerank: bool,
     /// Rerank query (mandatory when `rerank = true`).
     pub rerank_query: Option<String>,
@@ -228,9 +273,11 @@ pub struct CliOptions {
     pub rerank_documents: Vec<String>,
     /// Newline-separated documents file (alternative to `--rerank-doc *`).
     pub rerank_documents_file: Option<PathBuf>,
-    /// Optional instruction / system prompt (qwen3 path only).
+    /// Optional instruction / system prompt (qwen3 path only; rejected by
+    /// Kreflux because its prompt contract has no instruction slot).
     pub rerank_instruction: Option<String>,
-    /// Soft word-based cap on per-doc length (0 = unlimited; default 512).
+    /// Qwen3/Jina: soft word cap (0 = unlimited, default 512). Kreflux:
+    /// token cap with left truncation (0 = full context, default 4096).
     pub rerank_max_tokens: Option<usize>,
 }
 
@@ -247,6 +294,32 @@ pub struct JevBlockInput {
 }
 
 impl CliOptions {
+    /// Called once the language model has ruled out native speech generation.
+    pub fn validate_postprocessor(&self) -> Result<(), String> {
+        if self.tts_model.is_none() {
+            return Ok(());
+        }
+        if self.tts || self.duplex || self.ref_audio.is_some() {
+            return Err(
+                "--tts, --duplex and --ref-audio with --tts-model require MiniCPM-o 4.5".into(),
+            );
+        }
+        if self.audio_mmproj.is_some() && self.mmproj.is_none() {
+            return Err("--audio-mmproj requires --mmproj with the vision component".into());
+        }
+        if self.audio.is_none()
+            && self.image.is_none()
+            && self.video.is_none()
+            && self
+                .mmproj
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            return Err("--tts-model/--tts-mmproj require multimodal media or --mmproj".into());
+        }
+        Ok(())
+    }
+
     pub fn compute_policy(&self) -> crate::compute::ComputePolicy {
         self.compute.unwrap_or(if self.gpu {
             crate::compute::ComputePolicy::Auto
@@ -290,6 +363,19 @@ impl CliOptions {
         }
     }
 
+    /// Text JEV shares the decoder's forward path. Dedicated scorers
+    /// (CLM and GLiNER2) have no such decoder, even with a Qwen encoder.
+    pub(super) fn jev_device_path_is_partial(&self, text_arch: Option<&str>) -> bool {
+        self.compute_policy() == crate::compute::ComputePolicy::Vulkan
+            && !text_arch.is_some_and(crate::compute::ComputePolicy::has_complete_device_path)
+    }
+
+    pub(crate) fn report_jev_device_path(&self, text_arch: Option<&str>) {
+        if self.jev_device_path_is_partial(text_arch) {
+            warn_partial_device_mode("jev");
+        }
+    }
+
     /// The mode whose device path is partial, if the request names one.
     ///
     /// `--compute vulkan` asks for a real device. A mode that cannot put
@@ -302,7 +388,8 @@ impl CliOptions {
         if self.embedding {
             Some("embedding")
         } else if self.jev {
-            Some("jev")
+            // Wait for the scorer and architecture in validate_compute_model.
+            None
         } else if self.rerank {
             Some("rerank")
         } else if self.tts {
@@ -315,16 +402,16 @@ impl CliOptions {
             Some("audio")
         } else if self.video.is_some() {
             Some("video")
+        } else if self.planner.is_some() {
+            Some("planner")
+        } else if self.perception.is_some() {
+            Some("perception")
         } else if self.mmproj.is_some() {
             Some("mmproj")
         } else if self.vae.is_some() {
             Some("vae")
         } else if self.text_encoder.is_some() {
             Some("text-encoder")
-        } else if self.planner.is_some() {
-            Some("planner")
-        } else if self.perception.is_some() {
-            Some("perception")
         } else if self.laya_request.is_some() {
             Some("laya")
         } else if self.longcat_kind.is_some() {
@@ -344,6 +431,10 @@ impl CliOptions {
 
     pub fn validate_compute_model(&self, arch: &str) -> Result<(), String> {
         self.validate_compute_mode()?;
+        if self.jev {
+            let text = self.clm_head.is_none() && !self.gliner2_decide && !self.gliner2_boundary;
+            self.report_jev_device_path(text.then_some(arch));
+        }
         self.compute_policy().validate_text_arch(arch)
     }
     pub fn effective_prefill_batch_size(&self) -> Result<usize, String> {
@@ -418,6 +509,25 @@ pub struct LongCatCliOptions {
     pub overwrite: bool,
 }
 
+/// The ACE-Music song route: a caption, a lyric and a waveform out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AceMusicCliOptions {
+    pub model: PathBuf,
+    pub caption: String,
+    pub lyrics: String,
+    pub out: PathBuf,
+    pub duration_seconds: Option<f64>,
+    pub bpm: Option<String>,
+    pub keyscale: Option<String>,
+    pub timesignature: Option<String>,
+    pub language: Option<String>,
+    pub seed: u64,
+    pub steps: usize,
+    pub sampler: crate::models::ace_music::sampler::FlowSampler,
+    pub streaming: bool,
+    pub drafter: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct YuE2CliOptions {
     pub model: PathBuf,
@@ -480,6 +590,12 @@ pub struct QwenDriveCliOptions {
     pub samples: usize,
     pub steps: usize,
     pub seed: i64,
+    /// The requested backend.
+    ///
+    /// Qwen-Drive runs three graphs with different device coverage, so the
+    /// policy travels with the request instead of being read back from the
+    /// process-wide legacy scope.
+    pub compute: crate::compute::ComputePolicy,
 }
 
 pub fn parse_embedding_output(value: Option<&str>) -> Result<EmbeddingOutput, String> {

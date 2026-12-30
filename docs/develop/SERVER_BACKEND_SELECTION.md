@@ -173,6 +173,25 @@ JEV 把既有 typed question/options 映射到同一个 `models::thx02::Engine`�
 HTTP 图片先经过既有解码和远程访问校验，再以 data URL 交给模型；本地文件
 只允许 CLI 访问。用法及验证范围见 [THX-02](../usage/thx02.md)。
 
+## Motubrain2.0-Base world-action backend
+
+`general.architecture=motubrain2`（GGUF）或原生 Base 目录（`config.json` 同时带
+`video_dim`/`action_dim`/`video_rope`/`bridge_start`）选择 `WorldAction`。判别
+信息全在模型里，不需要 flag；`--world-action-components <manifest.json>` 只是
+可选的原生观测组件清单。该判定在 `run_server()` 的文本兜底之前完成，两个服务端
+入口（`rust-model-server` 与 `--serve`）走同一条路径。
+
+服务端只接受该模型自己的 flag（`--model`/`--threads`/`--compute`/`--gpu`/
+`--world-action-components`），所以 `--max-tokens` 之类的生成 flag 在启动时就被
+拒绝，而不是被静默丢掉；`--world-action-request` 是 CLI 输入文件，服务器改用
+请求体，因此同样被拒绝。
+
+该 backend 只挂载 `POST /v1/world/actions`：请求体上限 384 MiB（与 CLI 请求文件
+同上限），上传停滞 120 秒返回 408，并发请求返回 429，格式错误与超出设备
+attention 容量返回 400，content type 不支持返回 415，body 超限返回 413。同一
+进程一次只跑一个 world-action 请求。推理在 `src/models/motubrain2/` 内闭环，
+路由层只做请求校验与分发。用法与验证范围见 [MOTUBRAIN2](MOTUBRAIN2.md)。
+
 ## FastFrames-L video backend
 
 `general.architecture=fastframes_l`（显式 arch，附带 contract/tokenizer 哈希

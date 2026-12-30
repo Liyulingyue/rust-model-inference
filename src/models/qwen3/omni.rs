@@ -4,7 +4,7 @@ use crate::models::qwen3::asr::mel_encoder::Qwen3AudioModel;
 use crate::models::qwen3::asr::mel_encoder::{
     add_residual, load_f32_tensor, static_tensor, AudioLinear,
 };
-use crate::ops::audio::frontend::log_mel_windows_trimmed;
+use crate::ops::audio::frontend::log_mel_windows;
 use crate::ops::audio::frontend::{compute_log_mel, compute_log_mel_whisper, LogMel, HOP};
 use crate::ops::audio::transformer::{
     apply_gelu_erf, checked_product, full_attention_into, layer_norm_rows, reserved_f32,
@@ -74,6 +74,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 k: AudioLinear::load(
                     &source,
@@ -82,6 +83,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 v: AudioLinear::load(
                     &source,
@@ -90,6 +92,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 output: AudioLinear::load(
                     &source,
@@ -98,6 +101,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 ln2: LayerNormWeights::load(source.as_ref(), &format!("{prefix}.ln2"), &hidden)?,
                 up: AudioLinear::load(
@@ -107,6 +111,7 @@ impl Qwen25OmniAudioModel {
                     config.hidden,
                     config.ffn,
                     GGMLType::F16,
+                    config.layers,
                 )?,
                 down: AudioLinear::load(
                     &source,
@@ -115,6 +120,7 @@ impl Qwen25OmniAudioModel {
                     config.ffn,
                     config.hidden,
                     GGMLType::F16,
+                    config.layers,
                 )?,
             });
         }
@@ -126,6 +132,7 @@ impl Qwen25OmniAudioModel {
             config.hidden,
             config.projection,
             GGMLType::F16,
+            config.layers,
         )?;
         Ok(Self {
             _source: source,
@@ -602,8 +609,8 @@ pub fn encode_audio(
         .is_some_and(|value| value == "qwen3a")
     {
         let model = Qwen3AudioModel::from_source(Arc::clone(&source), Arc::clone(&pool))?;
-        let windows = log_mel_windows_trimmed(samples)
-            .map_err(|error| format!("Audio Mel error: {error:?}"))?;
+        let windows =
+            log_mel_windows(samples).map_err(|error| format!("Audio Mel error: {error:?}"))?;
         return Ok(model.encode(&windows)?.values);
     }
     // qwen2.5o (Jina v5 Omni audio tower) - the recording is analysed as a

@@ -1,0 +1,99 @@
+#version 450
+// One workgroup per query head. When the whole causal span fits in
+// shared memory, normalize scores before accumulating values. Each lane
+// computes up to four independent dot products and four output channels.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint q_word; uint new_k_word; uint new_v_word; uint out_word;
+    uint k_word; uint v_word; uint position; uint slots;
+    uint rows; uint heads; uint kv_heads; uint dim;
+    uint window; uint packed; float scale; uint append;
+    uint gate_word;
+} pc;
+
+shared float query[128];
+shared float scores[128];
+shared float groups[32];
+shared float peak;
+shared float inverse_sum;
+
+float key_dot(uint base) {
+    vec4 acc = vec4(0.0);
+    for (uint i = 0u; i < 128u; i += 4u) {
+        vec4 key;
+        if (pc.packed != 0u) {
+            uint word = pc.k_word + (base + i) / 2u;
+            key = vec4(unpackHalf2x16(arena.data[word]), unpackHalf2x16(arena.data[word + 1u]));
+        } else {
+            uint word = pc.k_word + base + i;
+            key = uintBitsToFloat(uvec4(arena.data[word], arena.data[word + 1u],
+                                        arena.data[word + 2u], arena.data[word + 3u]));
+        }
+        acc = fma(vec4(query[i], query[i + 1u], query[i + 2u], query[i + 3u]), key, acc);
+    }
+    return dot(acc, vec4(1.0));
+}
+
+float cached_value(uint index) {
+    if (pc.packed == 0u) return uintBitsToFloat(arena.data[pc.v_word + index]);
+    return unpackHalf2x16(arena.data[pc.v_word + index / 2u])[index % 2u];
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= pc.rows) return;
+    uint head = gl_WorkGroupID.z;
+    uint kv_head = head / (pc.heads / pc.kv_heads);
+    uint q_offset = (row * pc.heads + head) * 128u;
+    for (uint d = lane; d < 128u; d += 32u)
+        query[d] = uintBitsToFloat(arena.data[pc.q_word + q_offset + d]);
+    barrier();
+
+    uint end = pc.position + row + 1u;
+    uint n = min(pc.window, end);
+    uint start = end - n;
+    for (uint t = lane; t < n; t += 32u) {
+        uint base = (((start + t) % pc.slots) * pc.kv_heads + kv_head) * 128u;
+        scores[t] = key_dot(base) * pc.scale;
+    }
+    barrier();
+    if (lane == 0u) {
+        float maximum = scores[0];
+        for (uint i = 1u; i < n; ++i) maximum = max(maximum, scores[i]);
+        peak = maximum;
+    }
+    barrier();
+    float mass = 0.0;
+    for (uint i = lane; i < n; i += 32u) {
+        float weight = exp(scores[i] - peak);
+        scores[i] = weight;
+        mass += weight;
+    }
+    groups[lane] = mass;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint i = 0u; i < min(n, 32u); ++i) sum += groups[i];
+        inverse_sum = 1.0 / sum;
+    }
+    barrier();
+    // Normalize before multiplying by V. An unnormalized F32 sum can
+    // overflow even when the convex combination is representable.
+    for (uint i = lane; i < n; i += 32u) scores[i] *= inverse_sum;
+    barrier();
+
+    vec4 acc = vec4(0.0);
+    for (uint i = 0u; i < n; ++i) {
+        uint base = (((start + i) % pc.slots) * pc.kv_heads + kv_head) * 128u;
+        for (uint j = 0u; j < 4u; ++j)
+            acc[j] = fma(scores[i], cached_value(base + j * 32u + lane), acc[j]);
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        uint offset = q_offset + j * 32u + lane;
+        float gate = uintBitsToFloat(arena.data[pc.gate_word + offset]);
+        float sigmoid = 1.0 / (1.0 + exp(-gate));
+        arena.data[pc.out_word + offset] = floatBitsToUint(acc[j] * sigmoid);
+    }
+}

@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define K_BITS 4
+#include "k_pairs.glsl"

@@ -1,3 +1,4 @@
+mod ace_music;
 pub mod api;
 mod audio;
 mod audio_chat;
@@ -21,6 +22,8 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
+mod voice;
+mod world_action;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +50,7 @@ use crate::format::ggufrs::ComponentRole;
 use crate::format::wav::encode_wav_pcm16_channels;
 use crate::models::audio8::streaming as audio8_streaming;
 use crate::models::diffusion::ming_image;
+use crate::models::embeddinggemma2::{self, TextGgufFlavor};
 use crate::models::qwen3::asr::model::{
     open_bundled_audio_source, AsrRuntime, TranscriptionOptions,
 };
@@ -56,7 +60,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE or VoxLock safetensors/ONNX; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nEdgeIn-Omni-2B: --mmproj <projector> --edgeinstant-voice <voice.gguf> enables /v1/audio/speech and /v1/realtime.\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)\nACE-Music-V1-Flash: --model <ace.gguf> serves POST /v1/chat/completions (the planning pass) and POST /v1/audio/song (the whole pipeline: {\"caption\",\"lyrics\",\"duration_seconds\",\"seed\",\"steps\",\"sampler\"}); the decoder's convolutions run in the plane-wise form, so a song renders in seconds on the CPU\nMotubrain2.0-Base: --model <Motubrain Base directory|motubrain2.gguf> [--world-action-components components.json] selects POST /v1/world/actions; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -96,6 +100,8 @@ fn hy_transcription_task<T: Send + 'static>(
 
 enum Backend {
     Text(TextBackend),
+    EdgeInstant(EdgeInstantBackend),
+    MiniCpmO(MiniCpmOBackend),
     Pjit(image_generation::PjitBackend),
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
@@ -114,7 +120,13 @@ enum Backend {
     UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
+    EmbeddingGemma(EmbeddingGemmaBackend),
     Asr(AsrBackend),
+    FunAsr(FunAsrBackend),
+    /// The dots.scribe-mini checkpoints: a `qwen3vl` decoder plus a `clip`
+    /// mmproj, with the TM2S protocol on top.  The answer is a JSON
+    /// object, not a plain transcript.
+    DotsScribe(DotsScribeBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
     /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
@@ -123,7 +135,7 @@ enum Backend {
     /// mmproj metadata says which.
     VibeVoice(VibeVoiceBackend),
     CohereAsr(CohereAsrBackend),
-    AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
+    AudioEnhancement(Arc<crate::models::audio_enhancement::Model>),
     Tts(TtsBackend),
     TagSpeech(speech_output::SpeechBackend),
     AudioChat(audio_chat::AudioChatBackend),
@@ -134,6 +146,8 @@ enum Backend {
     /// text frontend, the acoustic decoder and the bundled vocoder.
     Pivo(speech::PivoBackend),
     UnderdogWoof(speech::UnderdogWoofBackend),
+    Drama3(speech::Drama3Backend),
+    VoxCpm2(speech::VoxCpm2Backend),
     /// The AuK flow-matching audio DiT: a DiT GGUF, a BigVGANFlow VAE GGUF
     /// and an optional Qwen2.5-Omni text encoder. It serves the audio
     /// speech routes.
@@ -147,6 +161,13 @@ enum Backend {
     /// script router, four CTC recognizers). Serves `/v1/ocr`.
     Ocria(Arc<crate::models::ocria::Model>),
     Decision(crate::models::decision::Engine),
+    /// ACE-Music-V1-Flash: the language model's text route and the song
+    /// route, which is the whole pipeline -- the plan, the music tokens, the
+    /// diffusion transformer and the spectrogram decoder.
+    AceMusic(ace_music::AceMusicBackend),
+    /// Motubrain2.0-Base: the world/action transformer. It answers the
+    /// world-action route and nothing else.
+    WorldAction(crate::models::motubrain2::Engine),
 }
 
 impl Backend {
@@ -154,19 +175,31 @@ impl Backend {
     /// in the error messages that name the loaded model.
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
+            Self::Text(_)
+            | Self::MiniCpmO(_)
+            | Self::EdgeInstant(_)
+            | Self::WeVisOne(_)
+            | Self::AudioChat(_) => "text",
+            Self::AceMusic(_) => "ace_music",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
             Self::PaddleOcrVl(_) => "paddleocr_vl",
             Self::UnlimitedSvg(_) => "unlimited-svg",
-            Self::Embedding(_) => "embedding",
+            Self::Embedding(_) | Self::EmbeddingGemma(_) => "embedding",
             Self::Asr(_) => "asr",
+            Self::FunAsr(_) => "funasr",
+            Self::DotsScribe(_) => "dots-scribe",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
             Self::VibeVoice(_) => "vibevoice",
             Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
-            Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
+            Self::Tts(_)
+            | Self::TagSpeech(_)
+            | Self::Pivo(_)
+            | Self::UnderdogWoof(_)
+            | Self::Drama3(_)
+            | Self::VoxCpm2(_) => "tts",
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
@@ -182,6 +215,7 @@ impl Backend {
             Self::Ocria(_) => "ocria",
             Self::Idol(_) => "idol",
             Self::Decision(_) => "decision",
+            Self::WorldAction(_) => "world-action",
         }
     }
 
@@ -190,11 +224,49 @@ impl Backend {
     fn text_backend(&self) -> Option<&TextBackend> {
         match self {
             Backend::Text(text) => Some(text),
+            Backend::EdgeInstant(backend) => Some(&backend.text),
+            Backend::MiniCpmO(backend) => Some(&backend.text),
             Backend::WeVisOne(wevisone) => Some(&wevisone.text),
             Backend::AudioChat(backend) => Some(&backend.text),
+            Backend::AceMusic(backend) => Some(&backend.text),
             _ => None,
         }
     }
+
+    /// EdgeInstant scores through its resident runtime even when it is
+    /// started without a projector. Other media runtimes use the same scorer
+    /// after startup has validated their components.
+    fn uses_media_jev_runtime(&self) -> bool {
+        matches!(self, Self::EdgeInstant(_))
+            || self
+                .text_backend()
+                .is_some_and(TextBackend::has_media_capabilities)
+    }
+
+    fn omni_voice(&self) -> Option<&Arc<crate::models::minicpmo::conversation::VoiceEngine>> {
+        match self {
+            Self::MiniCpmO(backend) => Some(&backend.voice),
+            _ => None,
+        }
+    }
+
+    fn edge_voice(&self) -> Option<&Arc<crate::models::edgeinstant::Voice>> {
+        match self {
+            Backend::EdgeInstant(backend) => backend.voice.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Text and audiovisual inference, with optional native speech output.
+struct EdgeInstantBackend {
+    text: TextBackend,
+    voice: Option<Arc<crate::models::edgeinstant::Voice>>,
+}
+
+struct MiniCpmOBackend {
+    text: TextBackend,
+    voice: Arc<crate::models::minicpmo::conversation::VoiceEngine>,
 }
 
 /// WeVisOne backend: the generic text backend plus the components the
@@ -269,31 +341,37 @@ struct ClmBackend {
     context_length: usize,
 }
 
-/// The two cross-encoder rerank families this server understands.
+/// Cross-encoder runtimes served by `/v1/rerank`.
 ///
-/// `Qwen3` reuses the qwen3 trunk (causal prefill + last-token
-/// classification head). `JinaBertV2` reuses the bert-encoder forward loop
-/// (bidirectional CLS token + `cls.weight` linear projection), which is
-/// structurally different: no causal mask, no Qwen3Session.
-enum RerankKind {
-    Qwen3,
-    JinaBertV2,
+/// Qwen3 uses a causal prefill plus a 2-class head (softmax yes/no), Jina
+/// uses a bidirectional CLS projection, and Kreflux-Reward-9B uses the
+/// Qwen3.5 trunk plus its single raw scalar reward head. Each runtime owns
+/// the state it needs; the handler only supplies query/documents and sorts
+/// the returned scores.
+enum RerankRuntime {
+    Qwen3 {
+        /// Leaked to `'static` so per-request sessions borrow without
+        /// re-loading the 28-layer trunk.
+        model: Arc<&'static Qwen3Model>,
+        tokenizer: Arc<BPETokenizer>,
+    },
+    Qwen35Reward(Qwen35RewardRuntime),
+    JinaBertV2 {
+        source: Arc<dyn TensorSource>,
+        _tokenizer: Arc<BPETokenizer>,
+    },
+}
+
+struct Qwen35RewardRuntime {
+    source: &'static Arc<dyn TensorSource>,
+    pool: Arc<ComputePool>,
+    session: Mutex<crate::models::qwen35::reward::Qwen35RewardSession>,
 }
 
 struct RerankBackend {
-    /// Qwen3 model loaded with the optional `cls.output.weight` rerank
-    /// head. Leaked to `'static` so per-request `Qwen3Session`s can
-    /// borrow from it without re-loading. `None` for `JinaBertV2`.
-    model: Option<Arc<&'static Qwen3Model>>,
-    tokenizer: Arc<BPETokenizer>,
+    runtime: RerankRuntime,
     prefill_batch_size: usize,
     context_length: usize,
-    /// jina-bert-v2 backend keeps the raw `TensorSource` and reuses the
-    /// shared `bert_family::compute_rerank_score` for scoring. `None` for
-    /// `Qwen3` (the qwen3 path doesn't need it).
-    jina_source: Option<Arc<dyn TensorSource>>,
-    /// Selects the per-doc scoring path in `rerank::score_one_doc`.
-    kind: RerankKind,
 }
 
 unsafe impl Send for Backend {}
@@ -306,18 +384,20 @@ struct TextBackend {
     /// `--jinja` / `--chat-template-file` for chat and template-aware JEV scorers.
     /// `Options` is `Send + Sync` (bool + PathBuf), so it can live here.
     chat_template: std::sync::Arc<crate::prompt::jinja::Options>,
-    /// The template `chat_template` resolves to, compiled once at load time.
-    ///
-    /// Resolving per request re-read the GGUF metadata and recompiled the
-    /// Jinja source on every `/v1/chat/completions` call. `None` means Jinja
-    /// is off or the model ships no template, which is also `None` in
-    /// `chat_template`, so this cannot disagree with it.
+    /// Chat template compiled once at load time. Dory chat always loads one,
+    /// while its JEV scorers only use Jinja when requested explicitly.
     compiled_chat_template: std::sync::Arc<Option<crate::prompt::jinja::JinjaChatTemplate>>,
     prefill_batch_size: usize,
     context_length: usize,
     /// Per-arch generation adapter. `None` = arch has no adapter yet; those
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
+    /// Immutable sampling capability read at startup without locking the runtime per request.
+    ///
+    /// The runtime is the only authority on which per-request sampling
+    /// overrides reach the sampler, so the HTTP server and the CLI derive
+    /// the same decision from this one value.
+    ranked_sampling: crate::ops::generation_runtime::RankedSampling,
     /// Input capabilities validated with the model's projectors at startup.
     media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
@@ -355,13 +435,42 @@ struct EmbeddingBackend {
     /// The thread count the embedding models run with. The server resolves
     /// `--threads` once at startup and hands it to every request: a model
     /// that clamps the count it is given (`ComputePool::new(n.max(1))`) would
-    /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
-    /// ones that clamp.
+    /// otherwise run single-threaded on a `0`.
     n_threads: usize,
+}
+
+/// EmbeddingGemma-2 keeps a tokenizer and, for the llama.cpp split flavor, a
+/// separate mmproj. Both are immutable after startup and are expensive enough
+/// that rebuilding them per request showed up directly in short-request
+/// latency, so this capability owns a dedicated backend instead of growing
+/// the generic embedding struct with model-specific fields.
+struct EmbeddingGemmaBackend {
+    source: Arc<dyn TensorSource>,
+    n_threads: usize,
+    mmproj_source: Option<Arc<dyn TensorSource>>,
+    tokenizer: Arc<BPETokenizer>,
+    flavor: TextGgufFlavor,
 }
 
 struct AsrBackend {
     runtime: Arc<AsrRuntime>,
+}
+
+struct FunAsrBackend {
+    runtime: Arc<crate::models::funasr::model::FunAsrRuntime>,
+    language: Option<String>,
+    max_tokens: usize,
+    prefill_batch_size: usize,
+    repetition_penalty: f32,
+}
+
+/// The dots.scribe-mini backend: the speaker-attributed transcription
+/// runtime, plus the options the requests use.
+struct DotsScribeBackend {
+    runtime: Arc<crate::models::dots_scribe::runtime::ScribeRuntime>,
+    max_new_tokens: usize,
+    text_guard: bool,
+    json_grammar: bool,
 }
 
 /// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
@@ -449,6 +558,10 @@ struct EmbeddingRequest {
     model: Option<String>,
     /// Text inputs for the text-only embedding path. Optional when
     /// `audio`/`image`/`video` is present (multimodal path).
+    /// Also accepts the OpenAI content-list form the llama.cpp server uses
+    /// (`[{"content": [{"type": "image_url", ...}, {"type": "text", ...}]}]`):
+    /// each object produces one embedding and its media blocks are folded
+    /// into the same `image`/`audio`/`video` fields used below.
     #[serde(default)]
     input: Option<serde_json::Value>,
     #[serde(default)]
@@ -473,6 +586,153 @@ struct EmbeddingRequest {
     /// document ..."). Defaults to "" when omitted.
     #[serde(default)]
     prompt: Option<String>,
+}
+
+/// One normalized `/v1/embeddings` input once the top-level `image`/`audio`/
+/// `video` fields and the OpenAI content-list form are folded together.
+#[derive(Debug)]
+enum EmbeddingItem {
+    Text(String),
+    Media {
+        prompt: String,
+        /// Media bytes as base64; decoded by the compute worker. Kept as
+        /// the payload string (with any `data:<mime>;base64,` prefix
+        /// stripped) so every source shape shares one decode path.
+        image: Option<String>,
+        audio: Option<String>,
+        video: Option<String>,
+    },
+}
+
+/// The base64 payload of a `data:<mime>;base64,<payload>` URL (or a bare
+/// base64 blob) as a string, matching what `/v1/embeddings` already decodes.
+fn data_url_base64(source: &str) -> Result<String, String> {
+    let source = source.trim();
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return Err(
+            "remote URLs are not supported; send a base64 data URL (data:<mime>;base64,...)".into(),
+        );
+    }
+    if let Some(rest) = source.strip_prefix("data:") {
+        let (header, body) = rest
+            .split_once(',')
+            .ok_or("malformed data URL: missing comma")?;
+        if !header.contains(";base64") {
+            return Err("only base64 data URLs are supported (data:<mime>;base64,<data>)".into());
+        }
+        Ok(body.to_string())
+    } else {
+        Ok(source.to_string())
+    }
+}
+
+/// Parse one OpenAI content-list object (`{"content": ...}`) into an
+/// [`EmbeddingItem`]. A `content` string is text; an array is scanned for
+/// `text`, `image_url`, `video_url` and `input_audio` blocks. Media-bearing
+/// items become a single-media [`EmbeddingItem::Media`].
+fn content_list_item(item: &serde_json::Value) -> Result<EmbeddingItem, String> {
+    let object = match item {
+        serde_json::Value::String(text) => {
+            return Ok(EmbeddingItem::Text(text.clone()));
+        }
+        value => value.as_object().ok_or_else(|| {
+            "embedding input must be a string or an object with a content field".to_string()
+        })?,
+    };
+    let content = object
+        .get("content")
+        .ok_or_else(|| "embedding input object requires a content field".to_string())?;
+    let mut prompt = String::new();
+    let mut image = None;
+    let mut audio = None;
+    let mut video = None;
+    match content {
+        serde_json::Value::String(text) => prompt.push_str(text),
+        serde_json::Value::Array(blocks) => {
+            for block in blocks {
+                let kind = block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("content block requires a type")?;
+                match kind {
+                    "text" => {
+                        if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                            prompt.push_str(text);
+                        }
+                    }
+                    "image_url" => {
+                        let url = block
+                            .get("image_url")
+                            .and_then(|v| v.get("url").or(Some(v)))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("image_url block requires a string url")?;
+                        image = Some(data_url_base64(url)?);
+                    }
+                    "video_url" => {
+                        let url = block
+                            .get("video_url")
+                            .and_then(|v| v.get("url").or(Some(v)))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("video_url block requires a string url")?;
+                        video = Some(data_url_base64(url)?);
+                    }
+                    "input_audio" => {
+                        let data = block
+                            .get("input_audio")
+                            .and_then(|v| v.get("data"))
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("input_audio block requires base64 data")?;
+                        audio = Some(data.to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported content block type {other:?}; only text, image_url, \
+                             video_url and input_audio are supported"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => return Err("content must be a string or an array of content blocks".into()),
+    }
+    if image.is_some() || audio.is_some() || video.is_some() {
+        Ok(EmbeddingItem::Media {
+            prompt,
+            image,
+            audio,
+            video,
+        })
+    } else {
+        Ok(EmbeddingItem::Text(prompt))
+    }
+}
+
+/// Normalize a `/v1/embeddings` request into one [`EmbeddingItem`] per
+/// returned vector. The top-level `image`/`audio`/`video` fields win over
+/// `input`; otherwise `input` may be a string, an array of strings, or an
+/// array of OpenAI content-list objects.
+fn parse_embedding_items(req: &EmbeddingRequest) -> Result<Vec<EmbeddingItem>, String> {
+    if req.audio.is_some() || req.image.is_some() || req.video.is_some() {
+        return Ok(vec![EmbeddingItem::Media {
+            prompt: req.prompt.clone().unwrap_or_default(),
+            image: req.image.clone(),
+            audio: req.audio.clone(),
+            video: req.video.clone(),
+        }]);
+    }
+    let Some(input) = &req.input else {
+        return Err("embedding input is required when audio/image/video are not set".into());
+    };
+    match input {
+        serde_json::Value::String(text) => Ok(vec![EmbeddingItem::Text(text.clone())]),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return Ok(vec![]);
+            }
+            items.iter().map(content_list_item).collect()
+        }
+        _ => Err("embedding input must be string or array of strings or content list".into()),
+    }
 }
 
 #[derive(Serialize)]
@@ -514,7 +774,7 @@ struct TranscriptionRequest {
     response_format: Option<String>,
     #[serde(default)]
     temperature: Option<f32>,
-    /// Cohere Transcribe 2 only: cap on newly generated tokens.
+    /// Cap on newly generated tokens for Cohere Transcribe 2 and FunASR.
     #[serde(default)]
     max_tokens: Option<usize>,
 }
@@ -586,25 +846,65 @@ async fn embeddings(
     State(state): State<AppState>,
     Json(req): Json<EmbeddingRequest>,
 ) -> impl IntoResponse {
-    let Backend::Embedding(backend) = state.model.as_ref() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Server is not running an embedding model".into(),
-            }),
-        )
-            .into_response();
+    let (source, mmproj_path, n_threads, gemma_flavor, gemma_tokenizer, gemma_mmproj) =
+        match state.model.as_ref() {
+            Backend::Embedding(backend) => (
+                backend.source.clone(),
+                backend.mmproj_path.clone(),
+                backend.n_threads,
+                None,
+                None,
+                None,
+            ),
+            Backend::EmbeddingGemma(backend) => (
+                backend.source.clone(),
+                None,
+                backend.n_threads,
+                Some(backend.flavor),
+                Some(backend.tokenizer.clone()),
+                backend.mmproj_source.clone(),
+            ),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "Server is not running an embedding model".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+    let items = match parse_embedding_items(&req) {
+        Ok(value) => value,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
     };
-    let has_media = req.audio.is_some() || req.image.is_some() || req.video.is_some();
-    if has_media {
-        let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
-        // EmbeddingGemma-2 keeps its text, vision and audio towers in one
-        // GGUF, so a media request needs no mmproj: it goes straight to the
-        // model's own vision or audio tower. The CLI has had that branch
-        // since the model was adapted; the server did not, so every media
-        // request was refused with "requires --mmproj".
-        let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
-        if bge_visual && (req.audio.is_some() || req.video.is_some()) {
+    let bge_visual = gemma_flavor.is_none() && crate::models::bge_vl::is_visual(source.as_ref());
+    let mut has_media = false;
+    for item in &items {
+        let EmbeddingItem::Media {
+            image,
+            audio,
+            video,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        has_media = true;
+        if let Some(flavor) = gemma_flavor {
+            if let Err(error) = embeddinggemma2::validate_media_kinds(
+                flavor,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            ) {
+                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+            }
+            continue;
+        }
+        if bge_visual && (audio.is_some() || video.is_some()) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -613,28 +913,9 @@ async fn embeddings(
             )
                 .into_response();
         }
-        if eg2 && req.video.is_some() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "EmbeddingGemma video embedding is not implemented".into(),
-                }),
-            )
-                .into_response();
-        }
-        let mmproj_path = backend.mmproj_path.clone();
-        if !bge_visual && !eg2 && mmproj_path.is_none() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "Multimodal embedding requires --mmproj on server startup".into(),
-                }),
-            )
-                .into_response();
-        }
-        let media_count = usize::from(req.audio.is_some())
-            + usize::from(req.image.is_some())
-            + usize::from(req.video.is_some());
+        let media_count = usize::from(audio.is_some())
+            + usize::from(image.is_some())
+            + usize::from(video.is_some());
         if media_count != 1 {
             return (
                 StatusCode::BAD_REQUEST,
@@ -644,140 +925,124 @@ async fn embeddings(
             )
                 .into_response();
         }
-        let media_b64 = req
-            .audio
-            .as_ref()
-            .or(req.image.as_ref())
-            .or(req.video.as_ref())
-            .cloned()
-            .unwrap();
-        let ext = if req.audio.is_some() {
-            "wav"
-        } else if req.image.is_some() {
-            "jpg"
-        } else {
-            "mp4"
-        };
-        let prompt = req.prompt.unwrap_or_default();
-        let source = backend.source.clone();
-        let n_threads = backend.n_threads;
-        let result = match compute_task(state.compute, move || {
-            let temp_path = std::env::temp_dir().join(format!(
-                "rmi-media-{}.{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-                ext
-            ));
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(media_b64.trim())
-                .map_err(|error| format!("Invalid base64 media payload: {error}"))?;
-            std::fs::write(&temp_path, &bytes)
-                .map_err(|error| format!("Failed to write media temp file: {error}"))?;
-            let image_path = if req.image.is_some() {
-                Some(temp_path.as_path())
-            } else {
-                None
-            };
-            let video_path = if req.video.is_some() {
-                Some(temp_path.as_path())
-            } else {
-                None
-            };
-            let audio_path = if req.audio.is_some() {
-                Some(temp_path.as_path())
-            } else {
-                None
-            };
-            let result = if eg2 {
-                crate::models::embeddinggemma2::compute_media_embedding(
-                    source.clone(),
-                    image_path,
-                    audio_path,
-                    &prompt,
-                    n_threads,
-                )
-            } else if bge_visual {
-                crate::models::bge_vl::compute_embedding(source.as_ref(), &prompt, image_path, 0)
-            } else {
-                crate::app::run_omni_embedding(
-                    source.as_ref(),
-                    mmproj_path
-                        .as_deref()
-                        .ok_or("Multimodal embedding requires --mmproj")?,
-                    image_path,
-                    video_path,
-                    audio_path,
-                    &prompt,
-                    0,
-                )
-            };
-            let _ = std::fs::remove_file(&temp_path);
-            let embedding = result?;
-            Ok::<_, String>(EmbeddingObject {
-                object: "embedding".to_string(),
-                embedding,
-                index: 0,
-            })
-        })
-        .await
-        {
-            Ok(Ok(object)) => vec![object],
-            Ok(Err(error)) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error }),
-                )
-                    .into_response();
-            }
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: format!("embedding worker failed: {error}"),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let total_tokens: usize = result.len();
-        let response = EmbeddingResponse {
-            object: "list".to_string(),
-            data: result,
-            model: state.model_name.clone(),
-            usage: EmbeddingUsage {
-                prompt_tokens: total_tokens,
-                total_tokens,
-            },
-        };
-        return (StatusCode::OK, Json(response)).into_response();
     }
-    let inputs: Result<Vec<String>, String> = match req.input {
-        Some(serde_json::Value::String(text)) => Ok(vec![text]),
-        Some(serde_json::Value::Array(items)) => items
-            .into_iter()
-            .map(|item| {
-                item.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| "embedding input must be string or array of strings".to_string())
-            })
-            .collect(),
-        Some(_) => Err("embedding input must be string or array of strings".into()),
-        None => Err("embedding input is required when audio/image/video are not set".into()),
+    let missing_mmproj = match gemma_flavor {
+        Some(TextGgufFlavor::Google) => false,
+        Some(TextGgufFlavor::LlamaCpp) => gemma_mmproj.is_none(),
+        None => !bge_visual && mmproj_path.is_none(),
     };
-    let inputs = match inputs {
-        Ok(value) => value,
-        Err(error) => {
-            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
-        }
-    };
-    let source = backend.source.clone();
-    let backend_n_threads = backend.n_threads;
+    if has_media && missing_mmproj {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "Multimodal embedding requires --mmproj on server startup".into(),
+            }),
+        )
+            .into_response();
+    }
     let result = match compute_task(state.compute, move || {
-        let mut data = Vec::with_capacity(inputs.len());
-        for (index, prompt) in inputs.iter().enumerate() {
-            let embedding = compute_embedding(source.as_ref(), prompt, backend_n_threads)?;
+        let mut data = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let embedding = match item {
+                EmbeddingItem::Text(prompt) => match gemma_tokenizer.as_deref() {
+                    Some(tokenizer) => {
+                        crate::models::embeddinggemma2::compute_embedding_with_tokenizer(
+                            source.as_ref(),
+                            prompt,
+                            n_threads,
+                            tokenizer,
+                        )?
+                    }
+                    None => compute_embedding(source.as_ref(), prompt, n_threads)?,
+                },
+                EmbeddingItem::Media {
+                    prompt,
+                    image,
+                    audio,
+                    video,
+                } => {
+                    let media_b64 =
+                        audio.as_ref().or(image.as_ref()).or(video.as_ref()).ok_or(
+                            "multimodal embedding requires an image, audio or video input",
+                        )?;
+                    let ext = if audio.is_some() {
+                        "wav"
+                    } else if image.is_some() {
+                        "jpg"
+                    } else {
+                        "mp4"
+                    };
+                    let temp_path = std::env::temp_dir().join(format!(
+                        "rmi-media-{}-{}.{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0),
+                        index,
+                        ext
+                    ));
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(media_b64.trim())
+                        .map_err(|error| format!("Invalid base64 media payload: {error}"))?;
+                    std::fs::write(&temp_path, &bytes)
+                        .map_err(|error| format!("Failed to write media temp file: {error}"))?;
+                    let result = (|| -> Result<Vec<f32>, String> {
+                        let image_path = image.as_ref().map(|_| temp_path.as_path());
+                        let video_path = video.as_ref().map(|_| temp_path.as_path());
+                        let audio_path = audio.as_ref().map(|_| temp_path.as_path());
+                        match gemma_flavor {
+                            Some(TextGgufFlavor::Google) => {
+                                let tokenizer = gemma_tokenizer
+                                    .as_deref()
+                                    .ok_or("EmbeddingGemma tokenizer was not initialized")?;
+                                embeddinggemma2::compute_media_embedding_with_tokenizer(
+                                    source.clone(),
+                                    image_path,
+                                    audio_path,
+                                    prompt,
+                                    n_threads,
+                                    tokenizer,
+                                )
+                            }
+                            Some(TextGgufFlavor::LlamaCpp) => {
+                                let tokenizer = gemma_tokenizer
+                                    .as_deref()
+                                    .ok_or("EmbeddingGemma tokenizer was not initialized")?;
+                                let mmproj = gemma_mmproj
+                                    .clone()
+                                    .ok_or("Multimodal embedding requires --mmproj")?;
+                                embeddinggemma2::compute_media_embedding_mmproj_with_tokenizer(
+                                    source.clone(),
+                                    mmproj,
+                                    image_path,
+                                    prompt,
+                                    n_threads,
+                                    tokenizer,
+                                )
+                            }
+                            None if bge_visual => crate::models::bge_vl::compute_embedding(
+                                source.as_ref(),
+                                prompt,
+                                image_path,
+                                0,
+                            ),
+                            None => crate::app::run_omni_embedding(
+                                source.as_ref(),
+                                mmproj_path
+                                    .as_deref()
+                                    .ok_or("Multimodal embedding requires --mmproj")?,
+                                image_path,
+                                video_path,
+                                audio_path,
+                                prompt,
+                                0,
+                            ),
+                        }
+                    })();
+                    let _ = std::fs::remove_file(&temp_path);
+                    result?
+                }
+            };
             data.push(EmbeddingObject {
                 object: "embedding".to_string(),
                 embedding,
@@ -897,7 +1162,7 @@ async fn transcriptions(
             "response_format" | "temperature"
                 if matches!(
                     state.model.as_ref(),
-                    Backend::HySimulMt(_) | Backend::CohereAsr(_)
+                    Backend::HySimulMt(_) | Backend::CohereAsr(_) | Backend::FunAsr(_)
                 ) =>
             {
                 let text = match field.text().await {
@@ -970,6 +1235,17 @@ async fn transcriptions(
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     }
+    if matches!(state.model.as_ref(), Backend::FunAsr(_)) {
+        if let Err(error) = funasr_transcription_options(
+            response_format.as_deref(),
+            temperature,
+            prompt.as_deref(),
+            language.as_deref(),
+            max_tokens,
+        ) {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    }
     if transcript_mode.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
         return (
             StatusCode::BAD_REQUEST,
@@ -979,11 +1255,16 @@ async fn transcriptions(
         )
             .into_response();
     }
-    if max_tokens.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+    if max_tokens.is_some()
+        && !matches!(
+            state.model.as_ref(),
+            Backend::CohereAsr(_) | Backend::FunAsr(_)
+        )
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
-                error: "max_tokens is only supported by Cohere Transcribe 2".into(),
+                error: "max_tokens is only supported by Cohere Transcribe 2 and FunASR".into(),
             }),
         )
             .into_response();
@@ -1044,6 +1325,17 @@ async fn transcriptions_json(
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     }
+    if matches!(state.model.as_ref(), Backend::FunAsr(_)) {
+        if let Err(error) = funasr_transcription_options(
+            req.response_format.as_deref(),
+            req.temperature,
+            req.prompt.as_deref(),
+            req.language.as_deref(),
+            req.max_tokens,
+        ) {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    }
     if req.transcript_mode.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1053,11 +1345,16 @@ async fn transcriptions_json(
         )
             .into_response();
     }
-    if req.max_tokens.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+    if req.max_tokens.is_some()
+        && !matches!(
+            state.model.as_ref(),
+            Backend::CohereAsr(_) | Backend::FunAsr(_)
+        )
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
-                error: "max_tokens is only supported by Cohere Transcribe 2".into(),
+                error: "max_tokens is only supported by Cohere Transcribe 2 and FunASR".into(),
             }),
         )
             .into_response();
@@ -1084,6 +1381,29 @@ fn hy_transcription_options(
     if temperature.is_some_and(|value| value != 0.0) {
         return Err("Hy-SimulMT requires greedy decoding (temperature 0)".into());
     }
+    Ok(())
+}
+
+fn funasr_transcription_options(
+    response_format: Option<&str>,
+    temperature: Option<f32>,
+    prompt: Option<&str>,
+    language: Option<&str>,
+    max_tokens: Option<usize>,
+) -> Result<(), String> {
+    if response_format.is_some_and(|format| format != "json") {
+        return Err("FunASR supports response_format=json only".into());
+    }
+    if temperature.is_some_and(|value| value != 0.0) {
+        return Err("FunASR requires greedy decoding (temperature 0)".into());
+    }
+    if prompt.is_some_and(|value| !value.trim().is_empty()) {
+        return Err("FunASR supports language hints via language, not prompt".into());
+    }
+    if max_tokens.is_some_and(|value| value == 0 || value > 40960) {
+        return Err("FunASR max_tokens must be within 1..=40960".into());
+    }
+    crate::models::funasr::model::transcription_prompt(language)?;
     Ok(())
 }
 
@@ -1120,6 +1440,50 @@ async fn do_transcribe(
     response_format: Option<String>,
 ) -> axum::response::Response {
     match state.model.as_ref() {
+        Backend::FunAsr(backend) => {
+            let runtime = Arc::clone(&backend.runtime);
+            let language = language.or_else(|| backend.language.clone());
+            let max_tokens = max_tokens.unwrap_or(backend.max_tokens);
+            let batch = backend.prefill_batch_size;
+            let penalty = backend.repetition_penalty;
+            let result = match hy_transcription_task(
+                state.compute,
+                state.generation_slot.clone(),
+                move || {
+                    let samples =
+                        crate::models::funasr::model::decode_wav(&wav, Some(30 * 16_000))?;
+                    runtime.transcribe(&samples, language.as_deref(), max_tokens, batch, penalty)
+                },
+            ) {
+                Ok(task) => task.await,
+                Err(_) => {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(ErrorResponse {
+                            error: "FunASR is processing another audio request".into(),
+                        }),
+                    )
+                        .into_response()
+                }
+            };
+            match result {
+                Ok(Ok(text)) => {
+                    (StatusCode::OK, Json(TranscriptionResponse { text })).into_response()
+                }
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("FunASR worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         Backend::Asr(backend) => {
             let options = asr_transcription_options(language.clone(), prompt.clone());
             let runtime = backend.runtime.clone();
@@ -1145,6 +1509,40 @@ async fn do_transcribe(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse {
                         error: format!("asr worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+        Backend::DotsScribe(backend) => {
+            let runtime = backend.runtime.clone();
+            let options = crate::models::dots_scribe::runtime::ScribeOptions {
+                max_new_tokens: backend.max_new_tokens,
+                text_guard: backend.text_guard,
+                json_grammar: backend.json_grammar,
+            };
+            let wav = wav;
+            let result = compute_task(state.compute, move || {
+                runtime.transcribe_wav(&wav, &options)
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => (
+                    StatusCode::OK,
+                    Json(TranscriptionResponse {
+                        text: value.to_json(),
+                    }),
+                )
+                    .into_response(),
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("dots.scribe worker failed: {error}"),
                     }),
                 )
                     .into_response(),
@@ -1565,6 +1963,17 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        let defaults = crate::app::tts::drama3_options(options)?;
+        let model = Arc::new(crate::models::drama3::Model::load_with_compute(
+            &options.model,
+            options.compute_policy(),
+        )?);
+        return Ok(Arc::new(Backend::Drama3(speech::Drama3Backend {
+            model,
+            defaults,
+        })));
+    }
     if options.image_upscale {
         return Ok(Arc::new(Backend::ImageUpscale(Arc::new(
             crate::app::image_upscale::load(options)?,
@@ -1583,7 +1992,10 @@ fn build_backend(
     }
     if options.enhance {
         return Ok(Arc::new(Backend::AudioEnhancement(Arc::new(
-            crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?,
+            crate::models::audio_enhancement::Model::load(
+                &options.model,
+                options.compute_policy(),
+            )?,
         ))));
     }
     options.validate_compute_mode()?;
@@ -1613,14 +2025,14 @@ fn build_backend(
     }
     if let Ok(source) = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
     {
-        if crate::models::diffusion::abot_world_iris::matches_model(source.as_ref()) {
-            return Ok(Arc::new(Backend::Iris(iris_video::build_iris(
+        if crate::models::funasr::is_bundled_funasr(source.as_ref()) {
+            return Ok(Arc::new(Backend::FunAsr(build_funasr(
                 options,
                 Arc::from(source),
             )?)));
         }
-        if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
-            return Ok(Arc::new(Backend::Video(video_generation::build(
+        if crate::models::diffusion::abot_world_iris::matches_model(source.as_ref()) {
+            return Ok(Arc::new(Backend::Iris(iris_video::build_iris(
                 options,
                 Arc::from(source),
             )?)));
@@ -1785,6 +2197,9 @@ fn build_backend(
         if is_cohere_asr_v2_gguf(&options.model) {
             return Ok(Arc::new(Backend::CohereAsr(build_cohere_asr(options)?)));
         }
+        if is_dots_scribe_gguf(&options.model) {
+            return Ok(Arc::new(Backend::DotsScribe(build_dots_scribe(options)?)));
+        }
         if is_hy_simulmt_gguf(&options.model) {
             return Ok(Arc::new(Backend::HySimulMt(build_hy_simulmt(options)?)));
         }
@@ -1805,23 +2220,57 @@ fn build_backend(
         return Ok(Arc::new(Backend::Asr(build_asr(options)?)));
     }
     if options.embedding {
+        if is_qwen35_reward_gguf(&options.model) {
+            return Err(
+                "Kreflux-Reward-9B is a scalar reward model; --embedding is unsupported".into(),
+            );
+        }
         let source = open_or_exit(&options.model, ComponentRole::Llm);
-        if source
+        let arch = source
             .metadata("general.architecture")
-            .and_then(crate::MetaValue::to_string_val)
-            == Some("qwen4exp")
-        {
+            .and_then(crate::MetaValue::to_string_val);
+        if arch == Some("qwen4exp") {
             return Err("Qwen4 does not support --embedding".into());
+        }
+        let n_threads = crate::app::resolve_thread_count(
+            options.threads,
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(4),
+        );
+        if let Some(flavor) = arch.as_deref().and_then(TextGgufFlavor::from_arch_name) {
+            let tokenizer = Arc::new(
+                BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned())
+                    .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?,
+            );
+            let mmproj_source: Option<Arc<dyn TensorSource>> = if flavor == TextGgufFlavor::LlamaCpp
+            {
+                match &options.mmproj {
+                    Some(path) => {
+                        let mmproj =
+                            crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj)
+                                .map_err(|error| format!("Failed to load mmproj: {error}"))?;
+                        embeddinggemma2::validate_clip_mmproj(mmproj.as_ref())
+                            .map_err(|error| format!("Failed to load mmproj: {error}"))?;
+                        Some(Arc::from(mmproj))
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            return Ok(Arc::new(Backend::EmbeddingGemma(EmbeddingGemmaBackend {
+                source: Arc::from(source),
+                n_threads,
+                mmproj_source,
+                tokenizer,
+                flavor,
+            })));
         }
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
-            n_threads: crate::app::resolve_thread_count(
-                options.threads,
-                std::thread::available_parallelism()
-                    .map(|value| value.get())
-                    .unwrap_or(4),
-            ),
+            n_threads,
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries
@@ -1834,7 +2283,10 @@ fn build_backend(
     // Decision/forecast architectures select their own task pipelines; rerank
     // needs this probe because it shares an architecture with text generation.
     // See docs/develop/SERVER_BACKEND_SELECTION.md.
-    if is_rerank_gguf(&options.model) || is_jina_rerank_gguf(&options.model) {
+    if is_rerank_gguf(&options.model)
+        || is_qwen35_reward_gguf(&options.model)
+        || is_jina_rerank_gguf(&options.model)
+    {
         // The probe outranks the flag-driven backends below, so a caller
         // who explicitly selected one of them would have it silently
         // dropped (their flag ignored, the rerank backend served).
@@ -1862,31 +2314,71 @@ fn build_backend(
             options,
         )?)));
     }
-    let (text, wevisone) = build_text(options)?;
-    if options.tts_model.is_some() {
-        if text.media.is_none() {
-            return Err(
-                "--tts-model requires a Sophon realtime thinker model with --tts-mmproj".into(),
-            );
-        }
-        return Ok(Arc::new(Backend::AudioChat(audio_chat::AudioChatBackend {
-            realtime: options
-                .realtime_vad
-                .as_deref()
-                .map(|path| realtime::RealtimeBackend::load(path, &text))
-                .transpose()?,
+    let batch = options.effective_prefill_batch_size()?;
+    let source = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let backend = build_text_from_source(options, source, batch)?;
+    let Backend::Text(text) = backend else {
+        return Ok(Arc::new(backend));
+    };
+    // The ACE-Music package serves two routes: the language model's own
+    // text route (the planning pass) and the song route, which is the whole
+    // pipeline -- the plan, the music tokens, the diffusion transformer and
+    // the spectrogram decoder.
+    if text.arch == crate::models::ace_music::ARCH {
+        let source = Arc::clone(&text.source);
+        let pool = Arc::clone(&text.pool);
+        let backend_source = Arc::clone(&source);
+        let tokenizer: Arc<dyn crate::core::tokenizer::Tokenizer> =
+            Arc::from(crate::core::tokenizer::load_tokenizer(|key| {
+                source.metadata(key).cloned()
+            })?);
+        let pipeline = crate::models::ace_music::pipeline::AceMusicPipeline::from_source(source)?;
+        return Ok(Arc::new(Backend::AceMusic(ace_music::AceMusicBackend {
             text,
-            speech: speech_output::build_postprocessor(options)?,
+            pipeline: std::sync::Mutex::new(pipeline),
+            tokenizer,
+            pool,
+            source: backend_source,
+            defaults: ace_music::Defaults {
+                seed: 42,
+                steps: 16,
+                sampler: crate::models::ace_music::sampler::FlowSampler::Midpoint,
+            },
         })));
     }
-    Ok(Arc::new(match wevisone {
-        Some(extra) => Backend::WeVisOne(WeVisOneBackend {
-            text,
-            decoder: extra.decoder,
-            options: extra.options,
-        }),
-        None => Backend::Text(text),
-    }))
+    Ok(Arc::new(Backend::Text(text)))
+}
+
+/// Whether the server must serve the world-action route for this model.
+///
+/// The Base directory carries the release configuration and the GGUF carries
+/// the architecture name, so both identify the model without loading the
+/// weights. A text model therefore never reaches the world-action backend.
+fn is_world_action_model(options: &CliOptions, arch: Option<&str>) -> bool {
+    crate::models::motubrain2::matches_directory(&options.model)
+        || arch == Some(crate::models::motubrain2::ARCH)
+}
+
+/// Builds the Motubrain2.0-Base engine for the world-action route.
+///
+/// The engine keeps its weights resident, so the file is opened once at
+/// startup, the same way the CLI opens it. The native observation stack is
+/// optional and is loaded from the component manifest the operator passed
+/// at startup; it runs on the CPU, so strict Vulkan refuses it before the
+/// weights are read.
+fn build_world_action(options: &CliOptions) -> Result<crate::models::motubrain2::Engine, String> {
+    let policy = options.compute_policy();
+    crate::models::motubrain2::Engine::validate_compute(policy)?;
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let threads = resolve_thread_count(options.threads, available);
+    let engine = crate::models::motubrain2::Engine::open(&options.model, threads)?;
+    // The device limits are checked against the loaded weights, so the
+    // server refuses a model it could not serve instead of failing the
+    // first request.
+    engine.validate_backend(policy)?;
+    engine.with_observation_components(options.world_action_components.as_deref(), policy)
 }
 
 /// Returns `true` if the GGUF at `path` looks like a Qwen3 rerank
@@ -1906,7 +2398,7 @@ fn build_backend(
 fn rerank_probe_flag_conflict(options: &CliOptions) -> Option<String> {
     let model = options.model.display();
     let reranker =
-        format!("{model} looks like a Qwen3 reranker (pooling_type=4 + cls.output.weight)");
+        format!("{model} looks like a rerank/reward model (classifier head in the GGUF)");
     if let Some(head) = &options.clm_head {
         return Some(format!(
             "--clm-head selects the CLM backend, but {reranker}; the probe wins and {} \
@@ -1960,11 +2452,37 @@ fn is_rerank_gguf(path: &std::path::Path) -> bool {
     loader.tensor_info("cls.output.weight").is_some()
 }
 
+/// Kreflux-Reward-9B: Qwen3.5 text trunk plus the explicit scalar-reward
+/// markers written by `tools/converter/kreflux_reward`. The marker keeps
+/// 3-class Qwen3.5 NLI checkpoints from being routed through this path.
+fn is_qwen35_reward_gguf(path: &std::path::Path) -> bool {
+    use crate::MetaValue;
+    let Ok(loader) = crate::GGUFLoader::from_file(path) else {
+        return false;
+    };
+    let arch = loader
+        .metadata("general.architecture")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    let task = loader
+        .metadata("qwen35.classifier.task")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    let prompt_format = loader
+        .metadata("qwen35.classifier.prompt_format")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    arch == "qwen35"
+        && task == "scalar_reward"
+        && prompt_format == "kreflux_reward_v1"
+        && loader.tensor_info("cls.output.weight").is_some()
+}
+
 /// Returns `true` when the GGUF at `path` looks like a jina-bert-v2
 /// reranker: `arch = jina-bert-v2` AND the `cls.weight` + `cls.bias`
 /// classification tensors are present. Parallel probe to
-/// [`is_rerank_gguf`] — used by the same dispatcher to choose
-/// `RerankKind::JinaBertV2` over `RerankKind::Qwen3`.
+/// [`is_rerank_gguf`] — used by the same dispatcher to choose the Jina
+/// runtime over the Qwen3 runtime.
 fn is_jina_rerank_gguf(path: &std::path::Path) -> bool {
     use crate::MetaValue;
     let Ok(loader) = crate::GGUFLoader::from_file(path) else {
@@ -1998,6 +2516,51 @@ fn is_audio8_gguf(path: &std::path::Path) -> bool {
 /// Returns `true` when the GGUF at `name` is a Cohere Transcribe 2
 /// checkpoint. The probe is also used before the `--audio` branch to
 /// reject `--transcript-mode` on other architectures.
+/// True when the file holds a dots.scribe-mini checkpoint.
+///
+/// The 0.6B member of the family shares the `qwen3vl` architecture and the
+/// `qwen3a` projector, so the shapes alone cannot tell the two apart: the
+/// converter's own `dots_scribe.protocol` marker decides.
+fn is_dots_scribe_gguf(path: &std::path::Path) -> bool {
+    crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+        .ok()
+        .is_some_and(|source| crate::app::asr::dots_scribe::is_dots_scribe(source.as_ref()))
+}
+
+fn build_dots_scribe(options: &CliOptions) -> Result<DotsScribeBackend, String> {
+    use crate::models::dots_scribe::runtime::{ScribeOptions, ScribeRuntime};
+    let prefill_batch_size = options.effective_prefill_batch_size()?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
+        llm_source.metadata(k).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(options.threads));
+    let decoder = Arc::new(Qwen3Model::from_source(
+        llm_source.clone(),
+        tokenizer,
+        pool,
+    )?);
+    if decoder.config().architecture != "qwen3vl" {
+        return Err("--audio requires a qwen3vl decoder".into());
+    }
+    let audio_source = match options.mmproj.as_deref() {
+        Some(path) => Arc::from(open_or_exit(path, ComponentRole::Mmproj)),
+        None => {
+            open_bundled_audio_source(&options.model)?.ok_or("raw GGUF ASR requires --mmproj")?
+        }
+    };
+    let runtime = ScribeRuntime::new(decoder, audio_source, prefill_batch_size)?;
+    Ok(DotsScribeBackend {
+        runtime: Arc::new(runtime),
+        max_new_tokens: options
+            .max_tokens
+            .unwrap_or(crate::models::dots_scribe::runtime::DEFAULT_MAX_NEW_TOKENS),
+        text_guard: !options.no_text_guard,
+        json_grammar: !options.no_json_grammar,
+    })
+}
+
 fn is_cohere_asr_v2_gguf(path: &std::path::Path) -> bool {
     crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
         .ok()
@@ -2054,13 +2617,45 @@ fn build_timestral(options: &CliOptions) -> Result<TimestralBackend, String> {
 }
 
 fn build_rerank(options: &CliOptions) -> Result<RerankBackend, String> {
+    if is_qwen35_reward_gguf(&options.model) {
+        if options.thinking == Some(true) {
+            return Err(
+                "Kreflux-Reward-9B fixes enable_thinking=false and cannot run with --thinking"
+                    .into(),
+            );
+        }
+        if options.kv_format_explicit && options.kv_format != KvFormat::F32 {
+            return Err("Kreflux-Reward-9B currently requires --kv-cache f32".into());
+        }
+        let prefill_batch_size = options.effective_prefill_batch_size()?;
+        let source: Arc<dyn TensorSource> =
+            Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+        let source: &'static Arc<dyn TensorSource> = Box::leak(Box::new(source));
+        let pool = Arc::new(ComputePool::new(options.threads));
+        let model = crate::models::qwen35::Qwen35RewardModel::from_source(
+            source.as_ref(),
+            Arc::clone(&pool),
+            prefill_batch_size,
+        )?;
+        let context_length = model.context_length();
+        let resident_capacity =
+            context_length.min(crate::models::qwen35::reward::DEFAULT_MAX_TOKENS);
+        let session = Box::new(model).into_static_session(resident_capacity)?;
+        return Ok(RerankBackend {
+            runtime: RerankRuntime::Qwen35Reward(Qwen35RewardRuntime {
+                source,
+                pool,
+                session: Mutex::new(session),
+            }),
+            prefill_batch_size,
+            context_length,
+        });
+    }
     if is_jina_rerank_gguf(&options.model) {
         // jina-bert-v2 cross-encoder reranker. No qwen3 trunk: the forward
         // loop lives in `bert_family::compute_rerank_score`, which takes
-        // `&dyn TensorSource` directly. The tokenizer here is unused by
-        // the scoring path itself (compute_rerank_score builds tokens
-        // internally) but we still keep one so future endpoints
-        // (e.g. /v1/rerank echoes the input) can decode.
+        // `&dyn TensorSource` directly and builds tokens internally. Keep the
+        // tokenizer validation at startup for the existing backend contract.
         let source: Arc<dyn TensorSource> =
             Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
         let tokenizer = Arc::new(
@@ -2073,12 +2668,12 @@ fn build_rerank(options: &CliOptions) -> Result<RerankBackend, String> {
             .map(|v| v as usize)
             .unwrap_or(8192);
         return Ok(RerankBackend {
-            model: None,
-            tokenizer,
+            runtime: RerankRuntime::JinaBertV2 {
+                source,
+                _tokenizer: tokenizer,
+            },
             prefill_batch_size: 0,
             context_length,
-            jina_source: Some(source),
-            kind: RerankKind::JinaBertV2,
         });
     }
 
@@ -2100,12 +2695,12 @@ fn build_rerank(options: &CliOptions) -> Result<RerankBackend, String> {
     // on `Qwen3Session` is satisfied for the server lifetime.
     let model: &'static Qwen3Model = Box::leak(Box::new(model));
     Ok(RerankBackend {
-        model: Some(Arc::new(model)),
-        tokenizer,
+        runtime: RerankRuntime::Qwen3 {
+            model: Arc::new(model),
+            tokenizer,
+        },
         prefill_batch_size,
         context_length,
-        jina_source: None,
-        kind: RerankKind::Qwen3,
     })
 }
 
@@ -2213,10 +2808,11 @@ fn build_gliner2_boundary(options: &CliOptions) -> Result<Gliner2BoundaryBackend
     })
 }
 
-fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra>), String> {
-    let prefill_batch_size = options.effective_prefill_batch_size()?;
-    let raw_source: Arc<dyn TensorSource> =
-        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+fn build_text_from_source(
+    options: &CliOptions,
+    raw_source: Arc<dyn TensorSource>,
+    prefill_batch_size: usize,
+) -> Result<Backend, String> {
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
@@ -2281,6 +2877,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
         source.metadata(k).cloned()
     })?);
+    let template_text = crate::app::text::is_template_text_arch(&arch);
     let pool = Arc::new(ComputePool::new(options.threads));
     // Optional CLIP / Omni vision encoder. Only loaded when the user
     // passed `--mmproj`; the multimodal JEV endpoints
@@ -2302,8 +2899,36 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .audio_mmproj
         .as_deref()
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
-    let media =
-        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?;
+    let wall_brain = crate::models::wall_brain::is_model(source.as_ref());
+    let media = if wall_brain {
+        if options.tts_model.is_some() || options.tts_mmproj.is_some() || audio_mmproj.is_some() {
+            return Err("Wall-Brain does not support speech components".into());
+        }
+        Some(MediaCapabilities {
+            audio: false,
+            video: mmproj.is_some(),
+        })
+    } else if arch == crate::models::edgeinstant::ARCH {
+        if options.tts_model.is_some() || options.tts_mmproj.is_some() {
+            return Err("EdgeInstant uses --edgeinstant-voice for speech output".into());
+        }
+        Some(MediaCapabilities {
+            audio: mmproj.is_some(),
+            video: mmproj.is_some(),
+        })
+    } else {
+        crate::app::text::runtime::media_capabilities_for(
+            source.as_ref(),
+            mmproj.as_deref(),
+            audio_mmproj.as_deref(),
+        )?
+    };
+    let minicpmo = crate::models::minicpmo::matches(source.as_ref());
+    if minicpmo {
+        crate::models::minicpmo::validate(source.as_ref(), &tokenizer, mmproj.as_deref())?;
+    } else {
+        options.validate_postprocessor()?;
+    }
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
             crate::models::mage_vl::validate_components(source.as_ref(), vision.as_ref())?;
@@ -2345,22 +2970,49 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp)
     .with_audio_mmproj(audio_mmproj);
+    let omni_voice = if minicpmo && options.tts_model.is_some() {
+        Some(crate::app::minicpmo::load(
+            runtime_options.clone(),
+            options,
+        )?)
+    } else {
+        None
+    };
+    let edge_voice = options
+        .edgeinstant_voice
+        .as_deref()
+        .map(|path| {
+            if arch != crate::models::edgeinstant::ARCH || runtime_options.mmproj.is_none() {
+                return Err("EdgeInstant voice server requires its Thinker and --mmproj".into());
+            }
+            crate::app::audio_chat::open_voice(runtime_options.clone(), path).map(Arc::new)
+        })
+        .transpose()?;
     // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
-    let (runtime, context_length) = match crate::app::text::runtime::build_text_runtime_with_media(
-        &arch,
-        runtime_options,
-        media,
-    ) {
+    let runtime =
+        crate::app::text::runtime::build_text_runtime_with_media(&arch, runtime_options, media);
+    let (runtime, context_length, ranked_sampling) = match runtime {
         Ok(runtime) => {
             let context = runtime.context_length();
-            (Some(std::sync::Mutex::new(runtime)), context)
+            let ranked_sampling = runtime.ranked_sampling();
+            (
+                Some(std::sync::Mutex::new(runtime)),
+                context,
+                ranked_sampling,
+            )
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
+                || template_text
+                || wall_brain
                 || matches!(
                     arch.as_str(),
-                    crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
+                    crate::models::edgeinstant::ARCH
+                        | crate::models::sensenova_loop::ARCH
+                        | crate::models::ace_music::ARCH
+                        | "aion_instruct"
+                        | "qwen4exp"
                 )
                 || crate::models::inkling2::is_arch(&arch)
                 || dspark_path.is_some()
@@ -2371,17 +3023,19 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         }
         Err(error) => {
             log::info!("text runtime unavailable: {error}");
-            (None, 0)
+            (
+                None,
+                0,
+                crate::ops::generation_runtime::RankedSampling::NONE,
+            )
         }
     };
-    // Built once: the `Options` and the compiled template below must always
-    // agree, and constructing both from separate literals is how a new flag
-    // would end up on one and not the other.
+    // Resolve chat from the same options passed to the JEV scorers. Apply
+    // Dory's implicit template only to chat, preserving JEV's scoring prefix.
     //
     // Resolving here is why a broken `--chat-template-file` fails startup
-    // instead of every request. That is deliberate: it only happens when the
-    // user explicitly asked for a template, and a config error should surface
-    // at startup rather than on the first request.
+    // instead of every request. Architectures that require the model's
+    // template also report missing or invalid metadata here.
     // `hy_v3` (Hy-MT3-30B-A3B) always renders its own template: the GGUF ships
     // an 11 KB one whose first token is `<｜hy_begin▁of▁sentence｜>`, and the
     // hand-written Hy-MT renderer emits a control token at position 0 with no
@@ -2391,6 +3045,8 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
         jinja: options.jinja
             || media.is_some()
+            || template_text
+            || minicpmo
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
             || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
@@ -2400,13 +3056,18 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             source.as_ref(),
             &chat_template,
         )?)
+    } else if arch == "dory" {
+        Some(crate::models::dory::prompt::load_template(
+            source.as_ref(),
+            &chat_template,
+        )?)
     } else if crate::models::inkling2::is_arch(&arch) {
         Some(crate::models::inkling2::runtime::load_template(
             source.as_ref(),
             &chat_template,
         )?)
     } else {
-        chat_template.resolve(&|k| source.metadata(k).cloned())?
+        crate::app::text::runtime::resolve_text_template(&arch, source.as_ref(), &chat_template)?
     });
     let wevisone_options = if crate::models::qwen3::is_wevisone(source.as_ref()) {
         Some(crate::models::wevisone_vl::PredictionOptions::from_cli(
@@ -2443,24 +3104,46 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         prefill_batch_size,
         context_length,
         runtime,
+        ranked_sampling,
         media,
         source,
         model_path: Some(model_path),
         mmproj,
         mmproj_path: options.mmproj.clone().filter(|p| !p.as_os_str().is_empty()),
     };
-    let wevisone = wevisone_options.map(|options| WeVisOneExtra {
-        options,
-        decoder: wevisone_decoder,
-    });
-    Ok((text, wevisone))
-}
-
-/// The WeVisOne-specific components a text backend carries on top of
-/// the generic one.
-struct WeVisOneExtra {
-    options: crate::models::wevisone_vl::PredictionOptions,
-    decoder: Option<Arc<dyn TensorSource>>,
+    if let Some(voice) = omni_voice {
+        return Ok(Backend::MiniCpmO(MiniCpmOBackend { text, voice }));
+    }
+    if options.tts_model.is_some() {
+        if text.media.is_none() {
+            return Err(
+                "--tts-model requires a Sophon realtime thinker model with --tts-mmproj".into(),
+            );
+        }
+        return Ok(Backend::AudioChat(audio_chat::AudioChatBackend {
+            realtime: options
+                .realtime_vad
+                .as_deref()
+                .map(|path| realtime::RealtimeBackend::load(path, &text))
+                .transpose()?,
+            text,
+            speech: speech_output::build_postprocessor(options)?,
+        }));
+    }
+    Ok(if let Some(options) = wevisone_options {
+        Backend::WeVisOne(WeVisOneBackend {
+            text,
+            decoder: wevisone_decoder,
+            options,
+        })
+    } else if text.arch == crate::models::edgeinstant::ARCH {
+        Backend::EdgeInstant(EdgeInstantBackend {
+            text,
+            voice: edge_voice,
+        })
+    } else {
+        Backend::Text(text)
+    })
 }
 
 fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
@@ -2502,6 +3185,42 @@ fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
         .map_err(|error| error.to_string())?;
     Ok(AsrBackend {
         runtime: Arc::new(runtime),
+    })
+}
+
+fn build_funasr(
+    options: &CliOptions,
+    source: Arc<dyn TensorSource>,
+) -> Result<FunAsrBackend, String> {
+    if options.mmproj.is_some() {
+        return Err("Bundled FunASR contains its encoder; omit --mmproj".into());
+    }
+    if options.vad.is_some() || options.chunk_seconds.is_some() || options.srt {
+        return Err(
+            "FunASR HTTP accepts a single audio segment; omit --vad, --chunk and --srt".into(),
+        );
+    }
+    funasr_transcription_options(
+        None,
+        options.temperature,
+        options.prompt.as_deref(),
+        options.language.as_deref(),
+        options.max_tokens,
+    )?;
+    let pool = Arc::new(ComputePool::new(resolve_thread_count(
+        options.threads,
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+    )));
+    let (encoder, decoder) = crate::models::funasr::bundled_sources(source)?;
+    let runtime = crate::models::funasr::model::FunAsrRuntime::new(encoder, decoder, pool)?;
+    Ok(FunAsrBackend {
+        runtime: Arc::new(runtime),
+        language: options.language.clone(),
+        max_tokens: options.max_tokens.unwrap_or(512),
+        prefill_batch_size: options.effective_prefill_batch_size()?,
+        repetition_penalty: options.effective_repetition_penalty(),
     })
 }
 
@@ -2774,11 +3493,14 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("Fish Audio Drama 3: --tts --model <drama-3 directory> [--compute cpu|auto|vulkan] (device path covers DAC) serves POST /v1/audio/speech on 127.0.0.1 by default. See tools/oracle/drama3/README.md.");
+        println!("Text-to-video GGUFs (including Wan2.1 T2V) serve POST /v1/videos/generations and return video/mp4. See docs/usage/wan21.md.");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!(
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("VoxCPM2: --model VoxCPM2-BF16.gguf --tts [--steps N] [--cfg-scale F] [--max-tokens N] [--seed U32] [--instruction STYLE] serves POST /v1/audio/speech with input, optional reference_audio_base64 and paired prompt_audio_base64/prompt_text, WAV or streaming PCM at 48 kHz");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
@@ -2786,7 +3508,7 @@ pub fn run_server() {
     // Pre-parse --host/--port (server-only) before passing the rest to the
     // shared CLI parser so the rest of the surface stays in lockstep with
     // the main `rust-model-inference` binary.
-    let mut host = "0.0.0.0".to_string();
+    let mut host = None;
     let mut port: u16 = 8080;
     // Off by default: fetching remote URLs from an inference server is an SSRF
     // surface (internal-network probing, request amplification). When enabled,
@@ -2805,7 +3527,7 @@ pub fn run_server() {
             }
             "--host" => {
                 if i + 1 < raw_args.len() {
-                    host = raw_args[i + 1].clone();
+                    host = Some(raw_args[i + 1].clone());
                     i += 2;
                     continue;
                 }
@@ -2823,9 +3545,6 @@ pub fn run_server() {
         i += 1;
     }
 
-    // Apply the parsed flag before any request can be decoded.
-    api::image_input::set_allow_remote(allow_remote_images);
-
     let mut options = match parse_cli_options(&cli_args) {
         Ok(value) => value,
         Err(error) => {
@@ -2839,22 +3558,52 @@ pub fn run_server() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let drama3 = options.model.is_dir() && crate::models::drama3::is_model(&options.model);
+    // Keep Drama 3 local by default. Providing hosted speech generation
+    // to third parties is separately licensed by Fish Audio.
+    let host = host.unwrap_or_else(|| if drama3 { "127.0.0.1" } else { "0.0.0.0" }.to_owned());
     let ming_directory =
-        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if ming_directory {
+        !drama3 && !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if drama3 || ming_directory {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
     };
+    if source
+        .as_deref()
+        .is_some_and(crate::models::funasr::is_bundled_funasr)
+        && options.audio.is_none()
+    {
+        options.audio = Some(std::path::PathBuf::from("http"));
+    }
+    let video_invocation = source
+        .as_deref()
+        .and_then(crate::models::diffusion::video_generation::Kind::detect);
+    if video_invocation.is_none()
+        && (options.video_solver.is_some() || options.video_shift.is_some())
+    {
+        eprintln!("--video-solver and --video-shift require a supported text-to-video model");
+        std::process::exit(2);
+    }
     let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()
             .is_some_and(crate::models::paddleocr_vl::matches_source);
-    let source = source.filter(|_| element_invocation || !options.image_upscale);
+    let voxcpm2 = source
+        .as_deref()
+        .is_some_and(crate::models::voxcpm2::matches_source);
+    // Keep the source for architecture-specific flag validation even when
+    // --image-upscale was supplied for a text, speech or element-recognition model.
+    let source = source.filter(|source| {
+        element_invocation
+            || voxcpm2
+            || !options.image_upscale
+            || crate::app::text::is_template_text_arch(&crate::app::arch_of(source.as_ref()))
+    });
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts && !element_invocation {
+    if options.tts && !drama3 && !element_invocation && !voxcpm2 {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2869,12 +3618,33 @@ pub fn run_server() {
         }
     }
     let image_arch = source.as_deref().map(crate::app::arch_of);
+    if options.edgeinstant_voice.is_some()
+        && image_arch.as_deref() != Some(crate::models::edgeinstant::ARCH)
+    {
+        eprintln!("--edgeinstant-voice requires an EdgeInstant Thinker");
+        std::process::exit(2);
+    }
+    let template_text = image_arch
+        .as_deref()
+        .is_some_and(crate::app::text::is_template_text_arch);
+    // Motubrain2.0-Base answers the world-action route only, so it is
+    // detected before the text backends claim the model.
+    let motubrain2_invocation = is_world_action_model(&options, image_arch.as_deref());
+    if let Some(arch) = image_arch.as_deref().filter(|_| template_text) {
+        if allow_remote_images {
+            eprintln!("Architecture {arch} does not support --allow-remote-images");
+            std::process::exit(2);
+        }
+        if let Err(error) = crate::app::text::validate_template_text_options(arch, &options) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    }
+    // Apply the parsed flag before any request can be decoded.
+    api::image_input::set_allow_remote(allow_remote_images);
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
-    let video_invocation = source
-        .as_deref()
-        .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
     let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
     // AuK requires a separate VAE GGUF and its options skip the image validators.
@@ -2887,18 +3657,24 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if element_invocation {
+        let validation = if let Some(kind) = video_invocation {
+            crate::app::video_generation::options(kind, &options, true).map(|_| ())
+        } else if element_invocation {
             crate::app::element_recognition::validate_options(&options)
+        } else if voxcpm2 {
+            crate::app::tts::validate_voxcpm2_options(&options).map(|_| ())
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
-        } else if video_invocation {
-            crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
         } else if let Some(kind) = diffusion_kind {
             diffusion::validate_server_options(kind, &options)
         } else if auk_invocation {
             auk::validate_server_options(&options)
+        } else if motubrain2_invocation {
+            // The world-action flags are the model's own surface, so they are
+            // checked here instead of by the generic text validators.
+            crate::app::world_action::validate_flags(&options, true).map(|_| ())
         } else {
             validate_cli_options(&options)
         };
@@ -2917,6 +3693,13 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
+    if drama3 {
+        options.report_tts_device_path("drama3");
+        eprintln!(
+            "Drama 3: requested={:?} scope=backbone+mtp backend=Cpu",
+            options.compute_policy()
+        );
+    }
     // Element recognition owns its compute policy and pools.
     let _compute_scope = (!element_invocation).then(|| {
         let scope = configure_gpu(&options).unwrap_or_else(|error| {
@@ -2932,12 +3715,30 @@ pub fn run_server() {
         ));
         scope
     });
-    let backend = if element_invocation {
+    let backend = if motubrain2_invocation {
+        build_world_action(&options).map(|engine| Arc::new(Backend::WorldAction(engine)))
+    } else if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if voxcpm2 {
+        let source = source.expect("VoxCPM2 source was just checked");
+        speech::build_voxcpm2(&options, Arc::from(source))
+            .map(|backend| Arc::new(Backend::VoxCpm2(backend)))
+    } else if let Some(kind) = video_invocation {
+        video_generation::build(
+            kind,
+            &options,
+            Arc::from(source.expect("text-to-video model was just detected")),
+        )
+        .map(|backend| Arc::new(Backend::Video(backend)))
     } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
+    } else if template_text {
+        let source = Arc::from(source.expect("text source was just checked"));
+        options
+            .effective_prefill_batch_size()
+            .and_then(|batch| build_text_from_source(&options, source, batch).map(Arc::new))
     } else {
         let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
         build_backend(&options, auk_source)
@@ -2957,7 +3758,7 @@ pub fn run_server() {
     }
     let model_name = if matches!(
         backend.as_ref(),
-        Backend::MingImage(_) | Backend::PaddleOcrVl(_)
+        Backend::MingImage(_) | Backend::PaddleOcrVl(_) | Backend::Drama3(_)
     ) && options.model.is_dir()
     {
         options.model.file_name()
@@ -2997,15 +3798,49 @@ pub fn run_server() {
         .route("/health", get(health))
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
-        Backend::Text(_) => router.merge(api::routes()),
+        Backend::Text(text) => router.merge(api::text_backend_routes(text)),
+        Backend::MiniCpmO(backend) => {
+            let text = &backend.text;
+            let mut router = router.merge(api::text_backend_routes(text)).route(
+                "/v1/audio/speech",
+                post(voice::minicpmo_speech).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::app::minicpmo::VOICE_MESSAGE_LIMIT,
+                )),
+            );
+            if backend.voice.audio.is_some() {
+                router = router
+                    .route("/v1/realtime", get(voice::minicpmo_realtime))
+                    .route("/v1/duplex", get(voice::minicpmo_realtime));
+            }
+            if !text.media.is_some_and(|m| m.audio) {
+                // A spoken answer can start from text or an image without an audio tower.
+                router = router.route(
+                    "/v1/audio/chat",
+                    post(audio_chat::handle).layer(axum::extract::DefaultBodyLimit::max(
+                        api::body_limit_bytes(text.context_length),
+                    )),
+                );
+            }
+            router
+        }
+        Backend::EdgeInstant(backend) => {
+            let router = router.merge(api::text_backend_routes(&backend.text));
+            if backend.voice.is_some() {
+                router
+                    .route("/v1/audio/speech", post(voice::speech))
+                    .route("/v1/realtime", get(voice::realtime))
+            } else {
+                router
+            }
+        }
+        Backend::AceMusic(backend) => router
+            .merge(api::text_backend_routes(backend.text()))
+            .route("/v1/audio/song", post(ace_music::render)),
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
-            // 256 KiB covers the documented 65,536-byte prompt limit even in
-            // its worst JSON encoding (a prompt of all 4-byte characters
-            // escapes to ~12 bytes per character, ~196 KiB); 128 KiB would
-            // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
-            post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+            post(video_generation::generate)
+                .layer(DefaultBodyLimit::max(video_generation::MAX_JSON_BYTES)),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
@@ -3032,7 +3867,7 @@ pub fn run_server() {
         ),
         Backend::AudioChat(backend) => {
             let router = router
-                .merge(api::routes())
+                .merge(api::routes(api::NO_TEXT_CONTEXT))
                 .route("/v1/audio/speech", post(speech_output::handle));
             if backend.realtime.is_some() {
                 router
@@ -3042,23 +3877,25 @@ pub fn run_server() {
                 router
             }
         }
-        Backend::WeVisOne(_) => router.merge(api::routes()).route(
+        Backend::WeVisOne(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
-        Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::UnlimitedOcr(_) => router.merge(api::routes(api::NO_TEXT_CONTEXT)),
         Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
             post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
-        Backend::Embedding(_) => router.route(
+        Backend::Embedding(_) | Backend::EmbeddingGemma(_) => router.route(
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
         Backend::Asr(_)
+        | Backend::FunAsr(_)
         | Backend::Audio8(_)
         | Backend::CohereAsr(_)
+        | Backend::DotsScribe(_)
         | Backend::HySimulMt(_)
         | Backend::VibeVoice(_) => router
             .route(
@@ -3080,9 +3917,18 @@ pub fn run_server() {
             post(audio::enhance).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
         Backend::Pivo(_) => router.route("/v1/audio/speech", post(speech::synthesize)),
+        Backend::Drama3(_) => router.route(
+            "/v1/audio/speech",
+            // 16 MiB of base64-encoded PCM16 WAV plus the textual request.
+            post(speech::synthesize_drama3).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        ),
         Backend::UnderdogWoof(_) => {
             router.route("/v1/audio/speech", post(speech::synthesize_underdog_woof))
         }
+        Backend::VoxCpm2(_) => router.route(
+            "/v1/audio/speech",
+            post(speech::synthesize_voxcpm2).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        ),
         Backend::Auk(_) => router
             .route("/v1/audio/speech", post(auk::speech))
             .route("/v1/audio/generations", post(auk::generations)),
@@ -3113,36 +3959,37 @@ pub fn run_server() {
             post(geometry::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
+        // The world-action request carries the encoded latent, the text
+        // features and the action mask, so it uses the same 384 MiB limit as
+        // the CLI request file.
+        Backend::WorldAction(_) => router.route(
+            "/v1/world/actions",
+            post(world_action::predict).layer(DefaultBodyLimit::max(
+                crate::app::world_action::MAX_REQUEST_BYTES,
+            )),
+        ),
     };
-    if let Some(media) = state.model.text_backend().and_then(|text| text.media) {
-        if media.audio {
-            router = router.merge(api::audio_routes());
-        }
-        if media.video {
-            router = router.merge(api::video_routes());
+    if let Some(text) = state.model.text_backend() {
+        if let Some(media) = text.media {
+            if media.audio {
+                router = router.merge(api::audio_routes(text.context_length));
+            }
+            if media.video {
+                router = router.merge(api::video_routes(text.context_length));
+            }
         }
     }
-    if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
-        && matches!(
-            state.model.as_ref(),
-            Backend::Text(_)
-                | Backend::WeVisOne(_)
-                | Backend::AudioChat(_)
-                | Backend::Clm(_)
-                | Backend::Gliner2(_)
-        )
-    {
-        // The JEV routes score with the same text forward pass, so they
-        // take the same device path as the chat routes: the projections
-        // move to the device, the rest stays on the host. The model's own
-        // contract gate decides whether its numbers still agree with the
-        // CPU, so there is nothing to refuse here -- but the caller asked
-        // for a device and gets a partial one, so say so once.
-        eprintln!(
-            "compute requested=Vulkan backend=partial mode=jev \
-             note=no complete device path for this mode; any \
-             offloadable parts run on the device"
-        );
+    if matches!(
+        state.model.as_ref(),
+        Backend::Text(_)
+            | Backend::MiniCpmO(_)
+            | Backend::EdgeInstant(_)
+            | Backend::WeVisOne(_)
+            | Backend::AudioChat(_)
+            | Backend::Clm(_)
+            | Backend::Gliner2(_)
+    ) {
+        options.report_jev_device_path(state.model.text_backend().map(|text| text.arch.as_str()));
     }
     let app = router.layer(CorsLayer::permissive()).with_state(state);
 
@@ -3272,6 +4119,97 @@ mod server_mode_tests {
     }
 
     #[test]
+    fn drama3_directory_routes_to_the_same_loader_and_checks_flags_before_loading() {
+        use crate::app::cli::{parse_cli_options, validate_cli_options};
+        let path = std::env::temp_dir().join(format!(
+            "drama3-entry-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("config.json"), r#"{"model_type":"fish_omni"}"#).unwrap();
+        let options = |flags: &[&str]| {
+            let mut args = vec!["rmi", "--model", path.to_str().unwrap()];
+            args.extend_from_slice(flags);
+            parse_cli_options(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        let output = path.join("speech.wav");
+        let cli = options(&[
+            "--tts",
+            "--prompt",
+            "你好。",
+            "--out",
+            output.to_str().unwrap(),
+            "--max-tokens",
+            "2",
+            "--temp",
+            "0",
+            "--top-k",
+            "1",
+            "--top-p",
+            "0.7",
+            "--seed",
+            "12",
+            "--compute",
+            "auto",
+            "--threads",
+            "1",
+        ])
+        .unwrap();
+        validate_cli_options(&cli).unwrap();
+        let sampling = crate::app::tts::drama3_options(&cli).unwrap();
+        assert_eq!(
+            (sampling.max_frames, sampling.temperature, sampling.seed),
+            (2, 0.0, 12)
+        );
+        assert_eq!((sampling.top_k, sampling.top_p, cli.threads), (1, 0.7, 1));
+        let mut paired = cli;
+        paired.ref_audio = Some(path.join("ref.wav"));
+        assert!(validate_cli_options(&paired).is_err());
+        paired.ref_text = Some("<|im_end|>".into());
+        assert!(validate_cli_options(&paired).is_err());
+        paired.ref_text = Some("Test.".into());
+        validate_cli_options(&paired).unwrap();
+        let wav =
+            crate::format::wav::encode_wav_pcm16_channels(&[0.25, 0.0, -0.25, 0.0], 44_100, 2)
+                .unwrap();
+        std::fs::write(path.join("ref.wav"), wav).unwrap();
+        let server = options(&["--tts", "--serve"]).unwrap();
+        validate_cli_options(&server).unwrap();
+        let expected = crate::models::drama3::Model::load(&path).err().unwrap();
+        assert_eq!(crate::app::run_tts_cli(&paired).unwrap_err(), expected);
+        std::fs::remove_file(path.join("ref.wav")).unwrap();
+        assert_eq!(super::build_backend(&server, None).err().unwrap(), expected);
+        assert!(validate_cli_options(&options(&["--serve"]).unwrap()).is_err());
+        assert!(validate_cli_options(&options(&["--tts"]).unwrap()).is_err());
+        let strict = options(&["--tts", "--serve", "--compute", "vulkan"]).unwrap();
+        assert_eq!(
+            validate_cli_options(&strict).is_ok(),
+            cfg!(feature = "vulkan")
+        );
+        for extra in [
+            vec!["--jev"],
+            vec!["--audio", "a.wav"],
+            vec!["--mmproj", "codec.gguf"],
+            vec!["--ref-audio", "ref.wav"],
+            vec!["--ref-audio", "ref.wav", "--ref-text", "Hello."],
+            vec!["--max-tokens", "bad"],
+            vec!["--temp", "bad"],
+            vec!["--seed", "-1"],
+            vec!["--threads", "bad"],
+            vec!["--kv-cache", "f16"],
+            vec!["--out", "unused.wav"],
+        ] {
+            let mut flags = vec!["--tts", "--serve"];
+            flags.extend_from_slice(&extra);
+            let parsed = options(&flags).unwrap_or_else(|error| panic!("{flags:?}: {error}"));
+            assert!(validate_cli_options(&parsed).is_err(), "{flags:?}");
+        }
+        std::fs::remove_file(path.join("config.json")).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
     fn woof_backend_selects_its_contract_before_projector_tts() {
         let fixture = crate::app::tts::tests::WoofMetadataFixture::new();
         let options = CliOptions {
@@ -3331,6 +4269,18 @@ mod server_mode_tests {
         drop(permit);
         let next = super::hy_transcription_task(ComputePolicy::Cpu, slot, || 42).unwrap();
         assert_eq!(next.await.unwrap(), 42);
+    }
+
+    #[test]
+    fn funasr_transcription_rejects_unavailable_request_options() {
+        let validate = super::funasr_transcription_options;
+        assert!(validate(Some("json"), Some(0.0), None, Some("ko"), Some(128)).is_ok());
+        assert!(validate(None, None, None, Some("auto"), None).is_ok());
+        assert!(validate(Some("verbose_json"), None, None, None, None).is_err());
+        assert!(validate(None, Some(0.5), None, None, None).is_err());
+        assert!(validate(None, None, Some("hotwords"), None, None).is_err());
+        assert!(validate(None, None, None, Some("ru"), None).is_err());
+        assert!(validate(None, None, None, None, Some(0)).is_err());
     }
 
     #[test]
@@ -3574,5 +4524,170 @@ mod server_mode_tests {
         let error = rerank_probe_flag_conflict(&options).expect("expected conflict");
         assert!(error.contains("--clm-head"), "{error}");
         assert!(!error.contains("--gliner2-decide"), "{error}");
+    }
+
+    #[test]
+    fn world_action_models_are_selected_by_the_release_layout_or_the_arch() {
+        // The GGUF names the world-action architecture.
+        let options = CliOptions {
+            model: PathBuf::from("motubrain2.gguf"),
+            ..Default::default()
+        };
+        assert!(super::is_world_action_model(&options, Some("motubrain2")));
+        assert!(!super::is_world_action_model(&options, Some("qwen3")));
+        assert!(!super::is_world_action_model(&options, None));
+        // The Base directory is recognized by its release configuration.
+        let directory =
+            std::env::temp_dir().join(format!("rmi-motubrain2-selection-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("config.json"),
+            r#"{"video_dim":1,"action_dim":1,"video_rope":1,"bridge_start":1}"#,
+        )
+        .unwrap();
+        let options = CliOptions {
+            model: directory.clone(),
+            ..Default::default()
+        };
+        assert!(super::is_world_action_model(&options, None));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn world_action_server_refuses_the_cli_request_file() {
+        // The HTTP route takes the request in the body, so the CLI input
+        // file is refused instead of being ignored.
+        let options = CliOptions {
+            model: PathBuf::from("motubrain2.gguf"),
+            world_action_request: Some(PathBuf::from("request.json")),
+            serve: true,
+            ..Default::default()
+        };
+        let error = crate::app::world_action::validate_flags(&options, true)
+            .expect_err("the CLI request file must be refused");
+        assert!(error.contains("POST /v1/world/actions"), "{error}");
+        // A text-only flag is not part of the world-action surface.
+        let options = CliOptions {
+            model: PathBuf::from("motubrain2.gguf"),
+            supplied_flags: vec!["--max-tokens".into()],
+            serve: true,
+            ..Default::default()
+        };
+        let error = crate::app::world_action::validate_flags(&options, true)
+            .expect_err("the text flag must be refused");
+        assert!(error.contains("--max-tokens"), "{error}");
+    }
+
+    #[test]
+    fn world_action_backend_reports_a_missing_model() {
+        let options = CliOptions {
+            model: PathBuf::from("/nonexistent/motubrain2.gguf"),
+            ..Default::default()
+        };
+        let Err(error) = super::build_world_action(&options) else {
+            panic!("a missing model must not build a world-action backend");
+        };
+        assert!(error.contains("Motubrain"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod embedding_request_tests {
+    use super::{data_url_base64, parse_embedding_items, EmbeddingItem};
+
+    fn request(input: Option<serde_json::Value>) -> super::EmbeddingRequest {
+        super::EmbeddingRequest {
+            model: None,
+            input,
+            encoding_format: None,
+            audio: None,
+            image: None,
+            video: None,
+            prompt: None,
+        }
+    }
+
+    #[test]
+    fn content_list_text_and_image_blocks_become_items() {
+        let items = parse_embedding_items(&request(Some(serde_json::json!([
+            "plain text item",
+            {
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                    {"type": "text", "text": "cat"}
+                ]
+            }
+        ]))))
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        match (&items[0], &items[1]) {
+            (EmbeddingItem::Text(text), EmbeddingItem::Media { prompt, image, .. }) => {
+                assert_eq!(text, "plain text item");
+                assert_eq!(prompt, "cat");
+                assert_eq!(image.as_deref(), Some("aGVsbG8="));
+            }
+            other => panic!("unexpected items: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn content_list_audio_and_video_blocks_are_folded() {
+        let items = parse_embedding_items(&request(Some(serde_json::json!([
+            {
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "c2FtcGxl"}},
+                    {"type": "text", "text": "caption"}
+                ]
+            },
+            {
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,dmlkZW8="}}
+                ]
+            }
+        ]))))
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        match (&items[0], &items[1]) {
+            (EmbeddingItem::Media { prompt, audio, .. }, EmbeddingItem::Media { video, .. }) => {
+                assert_eq!(prompt, "caption");
+                assert_eq!(audio.as_deref(), Some("c2FtcGxl"));
+                assert_eq!(video.as_deref(), Some("dmlkZW8="));
+            }
+            other => panic!("unexpected items: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn content_list_rejects_non_media_blocks() {
+        let error = parse_embedding_items(&request(Some(serde_json::json!([
+            {"content": [{"type": "audio_url", "audio_url": {"url": "x"}}]}
+        ]))))
+        .unwrap_err();
+        assert!(error.contains("unsupported content block type"), "{error}");
+    }
+
+    #[test]
+    fn data_url_base64_accepts_the_two_source_shapes() {
+        assert_eq!(
+            data_url_base64("data:image/png;base64,aGVsbG8=").unwrap(),
+            "aGVsbG8="
+        );
+        assert_eq!(data_url_base64("c2FtcGxl").unwrap(), "c2FtcGxl");
+        assert!(data_url_base64("https://example.com/a.png").is_err());
+        assert!(data_url_base64("data:image/png,abc").is_err());
+    }
+
+    #[test]
+    fn top_level_media_fields_win_over_input() {
+        let mut reference = request(Some(serde_json::json!(["ignored text"])));
+        reference.image = Some("dG9wLWxldmVs".to_string());
+        let items = parse_embedding_items(&reference).unwrap();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EmbeddingItem::Media { image, .. } => {
+                assert_eq!(image.as_deref(), Some("dG9wLWxldmVs"));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
     }
 }

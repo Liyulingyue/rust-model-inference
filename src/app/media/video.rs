@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PACKET_BYTES: usize = 32_000_000;
+pub(crate) const MAX_PACKET_BYTES: usize = 32_000_000;
 const MAX_FRAME_PIXELS: u64 = 8_294_400;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(120);
 static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
@@ -26,7 +26,26 @@ impl Drop for Upload {
     }
 }
 
-pub(crate) fn decode_upload(bytes: &[u8]) -> Result<VideoInput, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Profile {
+    EdgeInstant,
+    WallBrain,
+    MiniCpmO,
+    Sophon,
+}
+
+impl Profile {
+    pub(crate) fn for_model(source: &dyn crate::core::tensor::TensorSource, arch: &str) -> Self {
+        match arch {
+            crate::models::edgeinstant::ARCH => Self::EdgeInstant,
+            "qwen35" => Self::WallBrain,
+            _ if crate::models::minicpmo::matches(source) => Self::MiniCpmO,
+            _ => Self::Sophon,
+        }
+    }
+}
+
+pub(crate) fn decode_upload(bytes: &[u8], profile: Profile) -> Result<VideoInput, String> {
     if bytes.is_empty() || bytes.len() > MAX_PACKET_BYTES {
         return Err("video upload must contain 1 to 32,000,000 bytes".into());
     }
@@ -49,7 +68,7 @@ pub(crate) fn decode_upload(bytes: &[u8]) -> Result<VideoInput, String> {
     file.write_all(bytes)
         .map_err(|e| format!("write video upload: {e}"))?;
     drop(file);
-    decode(&upload.0)
+    decode(&upload.0, profile)
 }
 
 fn input(program: &str) -> Command {
@@ -107,18 +126,25 @@ fn read_process<T: Send>(
     })
 }
 
-pub(crate) fn decode(path: &Path) -> Result<VideoInput, String> {
+pub(crate) fn decode(path: &Path, profile: Profile) -> Result<VideoInput, String> {
     if !path.is_file() {
         return Err("video input must be a local file".into());
     }
+    let edgeinstant = profile == Profile::EdgeInstant;
     let mut probe = input("ffprobe");
+    let fields = if edgeinstant {
+        probe.arg("-show_frames");
+        "stream=width,height,avg_frame_rate,start_time:frame=best_effort_timestamp_time:format=start_time,duration"
+    } else {
+        "stream=width,height,avg_frame_rate,nb_frames,nb_read_frames"
+    };
     probe
         .args([
             "-select_streams",
             "v:0",
             "-count_frames",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,nb_frames,nb_read_frames",
+            fields,
             "-of",
             "json",
             "-i",
@@ -126,10 +152,11 @@ pub(crate) fn decode(path: &Path) -> Result<VideoInput, String> {
         .arg(path);
     let meta = read_process(probe, |pipe| {
         let mut bytes = Vec::new();
-        pipe.take(4097)
+        let limit = if edgeinstant { 4 << 20 } else { 4096 };
+        pipe.take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        if bytes.len() > 4096 {
+        if bytes.len() > limit as usize {
             return Err("video metadata exceeds the probe budget".into());
         }
         serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("invalid video metadata: {e}"))
@@ -154,19 +181,67 @@ pub(crate) fn decode(path: &Path) -> Result<VideoInput, String> {
         .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
         .filter(|fps| fps.is_finite() && *fps > 0.0)
         .unwrap_or(24.0);
-    let total = ["nb_read_frames", "nb_frames"]
-        .iter()
-        .find_map(|key| {
-            stream[*key]
-                .as_str()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-        })
-        .ok_or("video metadata does not contain a frame count")?;
-    let indices = sample_frames(total, fps)?;
-    let timestamps = patch_timestamps(&indices, fps);
+    let (indices, timestamps, target_w, target_h) = if edgeinstant {
+        let (indices, timestamps) = crate::models::edgeinstant::video_samples(&meta)?;
+        let scale = (65536. / pixels as f64).sqrt().min(1.);
+        let w = ((width as f64 * scale) as usize).max(32);
+        let h = ((height as f64 * scale) as usize).max(32);
+        if w * h * indices.len() > 50_331_648 {
+            return Err("EdgeInstant video exceeds decoded pixel budget".into());
+        }
+        (indices, timestamps, w, h)
+    } else {
+        let total = ["nb_read_frames", "nb_frames"]
+            .iter()
+            .find_map(|key| {
+                stream[*key]
+                    .as_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+            })
+            .ok_or("video metadata does not contain a frame count")?;
+        if profile == Profile::MiniCpmO {
+            let (indices, timestamps) = crate::models::minicpmo::video::sample(total, fps)?;
+            let scale = (448.0 / (width.max(height) as f64)).min(1.);
+            (
+                indices,
+                timestamps,
+                ((width as f64 * scale) as usize).max(1),
+                ((height as f64 * scale) as usize).max(1),
+            )
+        } else {
+            let indices = if profile == Profile::WallBrain && total == 1 {
+                vec![0]
+            } else {
+                sample_frames(total, fps)?
+            };
+            let timestamps = patch_timestamps(&indices, fps);
+            let count = indices.len();
+            let (target_w, target_h) = if profile == Profile::WallBrain {
+                crate::models::wall_brain::resized_dimensions(
+                    width as usize,
+                    height as usize,
+                    Some(count),
+                )?
+            } else {
+                resized_dimensions(width as usize, height as usize, count)?
+            };
+            (indices, timestamps, target_w, target_h)
+        }
+    };
     let count = indices.len();
-    let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
+    let scale_with_ffmpeg = edgeinstant || profile == Profile::MiniCpmO;
+    let (width, height) = if scale_with_ffmpeg {
+        (target_w as u32, target_h as u32)
+    } else {
+        (width, height)
+    };
+    let pixels = u64::from(width) * u64::from(height);
+    let scale = if scale_with_ffmpeg {
+        format!(",scale={width}:{height}")
+    } else {
+        String::new()
+    };
     let select = indices
         .iter()
         .map(|i| format!("eq(n\\,{i})"))
@@ -178,7 +253,7 @@ pub(crate) fn decode(path: &Path) -> Result<VideoInput, String> {
         "0:v:0",
         "-vf",
         // A synthetic CFR timeline prevents FFmpeg from duplicating sampled frames.
-        &format!("select={select},settb=1/1,setpts=N"),
+        &format!("select={select}{scale},settb=1/1,setpts=N"),
         "-r",
         "1",
         "-frames:v",
@@ -215,7 +290,15 @@ pub(crate) fn decode(path: &Path) -> Result<VideoInput, String> {
     })?;
     #[cfg(feature = "parity-trace")]
     crate::parity_trace::report(crate::parity_trace::token_ids(
-        "sophon.video.frame_indices",
+        if edgeinstant {
+            "edgeinstant.video.frame_indices"
+        } else if profile == Profile::WallBrain {
+            "wall_brain.video.frame_indices"
+        } else if profile == Profile::MiniCpmO {
+            "minicpmo.video.frame_indices"
+        } else {
+            "sophon.video.frame_indices"
+        },
         &indices.into_iter().map(|i| i as u32).collect::<Vec<_>>(),
     ));
     Ok(VideoInput { frames, timestamps })
@@ -229,7 +312,7 @@ mod tests {
     #[ignore = "requires ffmpeg, ffprobe and RMI_SOPHON_VIDEO_FIXTURE on the model host"]
     fn decodes_sampled_frames_with_current_ffmpeg() {
         let path = std::env::var_os("RMI_SOPHON_VIDEO_FIXTURE").unwrap();
-        let video = decode(Path::new(&path)).unwrap();
+        let video = decode(Path::new(&path), Profile::Sophon).unwrap();
         assert_eq!(video.frames.len(), 5);
         assert!(video
             .frames

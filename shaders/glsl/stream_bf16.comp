@@ -1,0 +1,54 @@
+#version 450
+// Native row-major BF16 weights. Reuse each load across a 32x32 tile
+// without expanding the resident matrix. Round inputs only when requested and accumulate in F32.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { float x[]; };
+layout(std430,binding=1) readonly buffer W0 { uvec2 w0[]; };
+layout(std430,binding=2) readonly buffer W1 { uvec2 w1[]; };
+layout(std430,binding=3) readonly buffer W2 { uvec2 w2[]; };
+layout(push_constant) uniform Params {
+    uint src,lanes,k,stride;
+    uvec3 out0; uint out1_at,out1_n,out1_stride,out2_at,out2_n,out2_stride;
+    uint groups,unused,input_stride,q_stride,scale_stride,sum_stride,k_stride,ks_stride,m;
+} p;
+shared vec4 lhs[128], rhs[128];
+void main() {
+    uint g=gl_WorkGroupID.z%p.groups, l=gl_LocalInvocationID.x;
+    uvec3 dst=g==0?p.out0:(g==1?uvec3(p.out1_at,p.out1_n,p.out1_stride):
+        uvec3(p.out2_at,p.out2_n,p.out2_stride));
+    uint r=gl_WorkGroupID.z/p.groups*32, c=gl_WorkGroupID.x*32;
+    if(c>=dst.y)return;
+    uint row=l/8*4, col=l%8*4;
+    vec4 acc[4];
+    for(uint t=0;t<4;t++)acc[t]=vec4(0);
+    for(uint b=0;b<p.k;b+=16) {
+        for(uint i=l;i<128;i+=64) {
+            uint j=i/4, k=b+i%4*4;
+            uint a=p.src+min(r+j,p.m-1)*p.input_stride+k;
+            vec4 u=vec4(x[a],x[a+1],x[a+2],x[a+3]);
+            if (p.lanes==1) {
+                uvec4 bits=floatBitsToUint(u);
+                uvec4 rounded=(bits+0x7fffu+((bits>>16)&1u))&0xffff0000u;
+                u=mix(uintBitsToFloat(rounded),u,equal(bits&0x7f800000u,uvec4(0x7f800000u)));
+            }
+            lhs[i]=u;
+            uint index=(min(c+j,dst.y-1)*p.stride+k)/4;
+            uvec2 v=g==0?w0[index]:(g==1?w1[index]:w2[index]);
+            rhs[i]=uintBitsToFloat(uvec4(v.x<<16,v.x&0xffff0000u,v.y<<16,v.y&0xffff0000u));
+        }
+        barrier();
+        for(uint i=0;i<4;i++) {
+            uint j=col*4+i;
+            vec4 v0=rhs[j],v1=rhs[j+4],v2=rhs[j+8],v3=rhs[j+12];
+            for(uint t=0;t<4;t++) {
+                vec4 u=lhs[(row+t)*4+i];
+                acc[t]+=vec4(dot(u,v0),dot(u,v1),dot(u,v2),dot(u,v3));
+            }
+        }
+        barrier();
+    }
+    for(uint t=0;t<4;t++)for(uint j=0;j<4;j++){
+        uint a=r+row+t,z=c+col+j;
+        if(a<p.m && z<dst.y)x[dst.x+a*dst.z+z]=acc[t][j];
+    }
+}

@@ -40,9 +40,15 @@ git -C target/zdt/llama.cpp checkout 11fe02151f79c41d0d4af7da708755d73b9c0da6
 hook to llama.cpp's `nemotron_v2_vl` graph and the `result_output` hook to the
 text path. Set `RMI_ORACLE_SCALAR=1` for the scalar build: it disables NEON,
 llamafile, FP contraction, ggml's own x86 ISA defaults
-(`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) and `-U__SSE2__`, so it
-is scalar on x86 and not only on ARM (`GGML_NATIVE=OFF` alone does not do that:
-it only drops `-march=native`, while ggml's own defaults stay on). It skips the
+(`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) and the SSE2 layer
+itself, so it is scalar on x86 and not only on ARM (`GGML_NATIVE=OFF` alone
+does not do that: it only drops `-march=native`, while ggml's own defaults
+stay on). The SSE2 layer cannot be switched off from the command line at all:
+ggml's own `<immintrin.h>` defines `__SSE2__` again, so `-U__SSE2__` is empty
+and the SSE2 branches (the vector-order LayerNorm and softmax reductions)
+still compile in -- the switch happens in the source (`GGML_RMI_NO_SSE2`). The
+switch and the flag set come from `tools/oracle/shared/scalar_oracle.sh`, the
+one place that knows how to build a scalar oracle. It skips the
 mtmd tools, because the vendored miniaudio refuses to compile without SSE2.
 
 ## The vision projection
@@ -170,10 +176,36 @@ the tower's arithmetic would allow. The trace accounts for the whole 27.6 s:
 | host/device traffic | 2.7 GB = ~30 ms | 0.1% |
 
 `GpuLinear` caches its `BatchedLinearRuntime` per weight pointer, and every
-weight pays for a fresh pipeline, so the tower's 131 weights rebuild the same
+weight pays for a fresh runtime, so the tower's 131 weights rebuild the same
 handful of shapes 131 times. The tower's weights have about six distinct
 shapes, so keying the runtime on the shape instead of the weight would cut
 the creation count by more than an order of magnitude.
+
+> **Attribution note (2026-12-18, TODO-049 review).** The mechanism above is
+> still there, but two readings of the table do not travel:
+>
+> - The 213 ms is a property of *this host* (an aarch64 unified-memory box),
+>   not of the code. The same shape costs **~0.27 ms** per runtime on a
+>   discrete GPU (RTX 3060 Ti, x86_64), so the tower's 131 runtimes cost
+>   ~35 ms there instead of 27.9 s. The one-time cost per device -- the 112
+>   operator shaders -- is 19-28 ms there, and those pipelines are *shared*
+>   by every arena (they belong to the device since 2026-10-27), so they are
+>   not part of the 213 ms either.
+> - "Only 25% faster" and "27.6 s -> ~2 s" therefore hold on this host and
+>   are not expected to hold on a machine with a discrete GPU, where the
+>   runtime creation stops being the bottleneck and the fence latency does.
+>
+> PR #342 (open) measures the same host and goes further: it collapses those
+> 131 runtime creations into a handful and the time does not move (25.43 s ->
+> 25.44 s steady state), so the creation cost was not the 26 s even *here*.
+> Its trace puts the GPU at 0.70 s of 25.45 s; the other 97% is host-side
+> activation staging and result read-back, because the tower is split in
+> half (linear projections on the device, attention/normalisation/softmax on
+> the CPU).
+>
+> The probe that separates the parts lives in `src/vulkan/ops.rs`
+> (`batched_linear_runtime_creation_cost`); run it on the aarch64 host to
+> re-measure. See `docs/develop/TODO.md` TODO-049.
 
 The activation traffic is not the problem, so keeping the activations
 resident is not the next step; the runtime cache is. That is tracked in
@@ -204,7 +236,7 @@ cargo build --profile release-fast --features parity-trace --bin rust-model-infe
 RMI_PARITY_TRACE=target/zdt/text-rust.jsonl RMI_PARITY_FILTER='qwen35.prompt_ids,prompt_ids,result_output' \
   target/release-fast/rust-model-inference --model "$RMI_ZDT_TEXT" \
   --prompt 'What is 2+2?' --max-tokens 8 --max-context 512 --threads 8 --temperature 0 > target/zdt/text-rust.log 2>&1
-./.venv/bin/python tools/oracle/zdt/compare_text.py target/zdt/text-rust.jsonl target/zdt/text-reference target/zdt/text-reference.log --relative-l2 0.02
+./.venv/bin/python -m tools.oracle.shared.compare_text target/zdt/text-rust.jsonl target/zdt/text-reference target/zdt/text-reference.log --relative-l2 0.02
 ```
 
 Measured: the greedy IDs `[19, 248046]` match llama.cpp token for token, and

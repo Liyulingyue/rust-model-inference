@@ -1,0 +1,29 @@
+#version 450
+// Pack a bounded tile of [token,rank] assignments into two-column GEMMs.
+// A leader names its partner, a singleton names itself and a partner is
+// marked inactive. The original row numbers are also the scatter indices.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform Params { uint ids; uint pairs; uint count; } pc;
+shared uint experts[256];
+
+void main() {
+    uint base = gl_WorkGroupID.x * 256u;
+    uint n = min(256u, pc.count - base);
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 64u)
+        experts[i] = arena.data[pc.ids + base + i];
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 64u) {
+        uint id = experts[i];
+        uint rank = 0u;
+        for (uint j = 0u; j < i; ++j) rank += uint(experts[j] == id);
+        uint mate = 0xffffffffu;
+        if ((rank & 1u) == 0u) {
+            mate = base + i;
+            for (uint j = i + 1u; j < n; ++j) {
+                if (experts[j] == id) { mate = base + j; break; }
+            }
+        }
+        arena.data[pc.pairs + base + i] = mate;
+    }
+}

@@ -1,0 +1,356 @@
+{
+  "schema_version": 2,
+  "date": "2026-12-15",
+  "host": "Apple M4, 16 GiB RAM, macOS 27.2.1",
+  "threads": 4,
+  "rust_profile": "release",
+  "llama_commit": "e18d1b21505423004e48b85403e3c699407e97c1",
+  "scope": "The latest HTTP series uses release binaries on the same M4 and a fresh process per policy. Each request has fresh KV. Server process startup, the first one-token request and warm measurements are separate. OS file caching and system load are uncontrolled.",
+  "benchmark_suites": {
+    "native_activations_m4": {
+      "runtime": "5ad83f5",
+      "baseline": "8111358",
+      "model": "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "method": "One cold request, warmup, three measured pairs per server. Trace measured separately. Warm 32-token replies matched across both builds and policies. The 64-token responses first differed at character offset 308.",
+      "series": {
+        "bench64": {
+          "receipt": "lossy/bench64/summary.json",
+          "server_sha256": "df8cf1d1cbacb0a055d9771666adf12656cb0ebad1963f40c43751c6ae2aa620",
+          "weight_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+          "order": [
+            "cpu",
+            "vulkan"
+          ],
+          "parameters": {
+            "resident_weights": "default",
+            "threads": 4,
+            "kv": "f16",
+            "context": 512,
+            "batch": 8,
+            "tokens": 64,
+            "temperature": 0,
+            "top_k": null,
+            "top_p": null,
+            "seed": null,
+            "repeat": 3,
+            "trace": false,
+            "stream": false,
+            "process_io": true,
+            "prompt": "Explain photosynthesis in one short paragraph."
+          },
+          "cpu": {
+            "cold_one_seconds": 7.087715541012585,
+            "warm_one_seconds": [
+              0.5765393750043586,
+              0.5683157079620287,
+              0.567240291973576
+            ],
+            "full_seconds": [
+              3.2253710830118507,
+              3.0811299579800107,
+              3.2002738330047578
+            ],
+            "median_seconds": 3.2002738330047578,
+            "median_one_seconds": 0.5683157079620287,
+            "completion_tps": 19.998288690161864,
+            "repeatable_text": true,
+            "text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
+          },
+          "vulkan": {
+            "cold_one_seconds": 4.68952137499582,
+            "warm_one_seconds": [
+              0.2999572089756839,
+              0.3237175830290653,
+              0.30543533398304135
+            ],
+            "full_seconds": [
+              3.431803082989063,
+              3.441684667021036,
+              3.3262488750042394
+            ],
+            "expert_window": false,
+            "median_seconds": 3.431803082989063,
+            "median_one_seconds": 0.30543533398304135,
+            "completion_tps": 18.649088672143943,
+            "repeatable_text": true,
+            "text_sha256": "6c9cabd13a2d8501c032352d8f0a1ecd29609642eadc265e7e511f4443a3fb44"
+          },
+          "first_text_difference": 308
+        },
+        "stream64": {
+          "receipt": "lossy/stream64/summary.json",
+          "server_sha256": "df8cf1d1cbacb0a055d9771666adf12656cb0ebad1963f40c43751c6ae2aa620",
+          "weight_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+          "order": [
+            "vulkan",
+            "cpu"
+          ],
+          "parameters": {
+            "resident_weights": "default",
+            "threads": 4,
+            "kv": "f16",
+            "context": 512,
+            "batch": 8,
+            "tokens": 64,
+            "temperature": 0,
+            "top_k": null,
+            "top_p": null,
+            "seed": null,
+            "repeat": 3,
+            "trace": false,
+            "stream": true,
+            "process_io": true,
+            "prompt": "Explain photosynthesis in one short paragraph."
+          },
+          "vulkan": {
+            "cold_one_seconds": 0.5648066249559633,
+            "warm_one_seconds": [
+              0.2981153749860823,
+              0.2931664999923669,
+              0.30242783401627094
+            ],
+            "full_seconds": [
+              3.459241833013948,
+              3.385327583004255,
+              3.3203982090344653
+            ],
+            "expert_window": false,
+            "median_seconds": 3.385327583004255,
+            "median_one_seconds": 0.2981153749860823,
+            "completion_tps": 18.905112852684177,
+            "repeatable_text": true,
+            "median_first_text_seconds": 0.3058634999906644,
+            "median_post_first_text_tps": 20.389209516707965,
+            "text_sha256": "6c9cabd13a2d8501c032352d8f0a1ecd29609642eadc265e7e511f4443a3fb44"
+          },
+          "cpu": {
+            "cold_one_seconds": 1.1583394579938613,
+            "warm_one_seconds": [
+              0.5808181670145132,
+              0.5912501250277273,
+              0.6046975419740193
+            ],
+            "full_seconds": [
+              3.171767459018156,
+              3.3091458749840967,
+              3.444649292039685
+            ],
+            "median_seconds": 3.3091458749840967,
+            "median_one_seconds": 0.5912501250277273,
+            "completion_tps": 19.340338086578782,
+            "repeatable_text": true,
+            "median_first_text_seconds": 0.5804906669654883,
+            "median_post_first_text_tps": 23.088969022941917,
+            "text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
+          },
+          "first_text_difference": 308
+        },
+        "old32": {
+          "receipt": "lossy/old32/summary.json",
+          "server_sha256": "5c5fce36044f5fbd7090a654baa3c8f58080719fd27c518617675981ce896ed9",
+          "weight_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+          "order": [
+            "vulkan",
+            "cpu"
+          ],
+          "parameters": {
+            "resident_weights": "default",
+            "threads": 4,
+            "kv": "f16",
+            "context": 512,
+            "batch": 8,
+            "tokens": 32,
+            "temperature": 0,
+            "top_k": null,
+            "top_p": null,
+            "seed": null,
+            "repeat": 3,
+            "trace": false,
+            "stream": false,
+            "process_io": true,
+            "prompt": "Explain photosynthesis in one short paragraph."
+          },
+          "vulkan": {
+            "cold_one_seconds": 0.8098770000506192,
+            "warm_one_seconds": [
+              0.3146671249996871,
+              0.30653208296280354,
+              0.3085960830212571
+            ],
+            "full_seconds": [
+              1.8532513750251383,
+              1.852286165987607,
+              1.853771791968029
+            ],
+            "expert_window": false,
+            "median_seconds": 1.8532513750251383,
+            "median_one_seconds": 0.3085960830212571,
+            "completion_tps": 17.26695063132811,
+            "repeatable_text": true,
+            "text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+          },
+          "cpu": {
+            "cold_one_seconds": 0.7274935420136899,
+            "warm_one_seconds": [
+              0.598129375022836,
+              0.5991208749474026,
+              0.6042729580076411
+            ],
+            "full_seconds": [
+              1.9154377919621766,
+              1.8958036249969155,
+              1.8520019170246087
+            ],
+            "median_seconds": 1.8958036249969155,
+            "median_one_seconds": 0.5991208749474026,
+            "completion_tps": 16.879385384681953,
+            "repeatable_text": true,
+            "text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+          },
+          "first_text_difference": null
+        },
+        "new32": {
+          "receipt": "lossy/new32/summary.json",
+          "server_sha256": "df8cf1d1cbacb0a055d9771666adf12656cb0ebad1963f40c43751c6ae2aa620",
+          "weight_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+          "order": [
+            "cpu",
+            "vulkan"
+          ],
+          "parameters": {
+            "resident_weights": "default",
+            "threads": 4,
+            "kv": "f16",
+            "context": 512,
+            "batch": 8,
+            "tokens": 32,
+            "temperature": 0,
+            "top_k": null,
+            "top_p": null,
+            "seed": null,
+            "repeat": 3,
+            "trace": false,
+            "stream": false,
+            "process_io": true,
+            "prompt": "Explain photosynthesis in one short paragraph."
+          },
+          "cpu": {
+            "cold_one_seconds": 0.6845760829746723,
+            "warm_one_seconds": [
+              0.5735052910167724,
+              0.5880005410290323,
+              0.5903322079684585
+            ],
+            "full_seconds": [
+              1.833730790996924,
+              1.8398873750120401,
+              1.8798204580089077
+            ],
+            "median_seconds": 1.8398873750120401,
+            "median_one_seconds": 0.5880005410290323,
+            "completion_tps": 17.392368921380633,
+            "repeatable_text": true,
+            "text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+          },
+          "vulkan": {
+            "cold_one_seconds": 0.8800718329730444,
+            "warm_one_seconds": [
+              0.2904720000224188,
+              0.30515720800030977,
+              0.2852777919615619
+            ],
+            "full_seconds": [
+              1.858738417038694,
+              1.8299294169992208,
+              1.7358687920495868
+            ],
+            "expert_window": false,
+            "median_seconds": 1.8299294169992208,
+            "median_one_seconds": 0.2904720000224188,
+            "completion_tps": 17.48701327096794,
+            "repeatable_text": true,
+            "text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+          },
+          "first_text_difference": null
+        },
+        "trace": {
+          "receipt": "lossy/trace/summary.json",
+          "server_sha256": "df8cf1d1cbacb0a055d9771666adf12656cb0ebad1963f40c43751c6ae2aa620",
+          "weight_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+          "order": [
+            "vulkan"
+          ],
+          "parameters": {
+            "resident_weights": "default",
+            "threads": 4,
+            "kv": "f16",
+            "context": 512,
+            "batch": 8,
+            "tokens": 8,
+            "temperature": 0,
+            "top_k": null,
+            "top_p": null,
+            "seed": null,
+            "repeat": 3,
+            "trace": true,
+            "stream": false,
+            "process_io": true,
+            "prompt": "Explain photosynthesis in one short paragraph."
+          },
+          "vulkan": {
+            "cold_one_seconds": 0.5144746250007302,
+            "warm_one_seconds": [
+              0.2999457080150023,
+              0.3000582499662414,
+              0.3011657079914585
+            ],
+            "full_seconds": [
+              0.6406012080260552,
+              0.6175307090161368,
+              0.6141602920251898
+            ],
+            "expert_window": false,
+            "prefill_counters": [
+              {
+                "submissions": 9,
+                "static_upload_bytes": 0,
+                "host_write_bytes": 17364,
+                "host_read_bytes": 8
+              },
+              {
+                "submissions": 9,
+                "static_upload_bytes": 0,
+                "host_write_bytes": 17364,
+                "host_read_bytes": 8
+              },
+              {
+                "submissions": 9,
+                "static_upload_bytes": 0,
+                "host_write_bytes": 17364,
+                "host_read_bytes": 8
+              }
+            ],
+            "decode_steps": 21,
+            "decode_counters": {
+              "submissions": [
+                1
+              ],
+              "static_upload_bytes": [
+                0
+              ],
+              "host_write_bytes": [
+                0
+              ],
+              "host_read_bytes": [
+                8
+              ]
+            },
+            "text_sha256": "380e910bfafcce8481424436da008aec5a8ad6c1307947065acfd3fba37df3fe"
+          }
+        }
+      }
+    }
+  },
+  "archive_url": "https://github.com/gouzil-bot/rust-model-inference/blob/996501174a1a3bae24a352aad480c4fc49f67fca/tools/oracle/minicpm5_moe/performance.json"
+}

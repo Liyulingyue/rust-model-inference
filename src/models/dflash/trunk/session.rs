@@ -123,6 +123,16 @@ pub struct DflashSession<'d, 't> {
     p_min: f32,
     /// The Markov head's context state, one row per position.
     context: ContextStates,
+    /// Whether the draft's proposals are draws from its distribution
+    /// instead of the largest logit.
+    ///
+    /// The speculative sampling's guarantee needs a draw: the acceptance
+    /// ratio `min(1, p(x) / q(x))` only leaves the target's distribution
+    /// intact when the proposal is a sample from the draft's.  The greedy
+    /// pick is llama.cpp's, and it is the default here too.
+    sample_drafts: bool,
+    /// The seed of the draft's draws.
+    draft_rng: u64,
 }
 
 impl<'d, 't> DflashSession<'d, 't> {
@@ -179,7 +189,55 @@ impl<'d, 't> DflashSession<'d, 't> {
             scratch,
             p_min: 0.0,
             context,
+            sample_drafts: false,
+            draft_rng: 0,
         }
+    }
+
+    /// Draw the draft's proposals from its distribution.
+    ///
+    /// `seed` is the seed of the draws; the session advances it on every
+    /// proposal, so a round's proposals differ.
+    pub fn set_sample_drafts(&mut self, sample: bool, seed: u64) {
+        self.sample_drafts = sample;
+        self.draft_rng = seed | 1;
+        if sample {
+            // The buffers for the distribution grow only when the session
+            // draws its proposals: they are as large as the logits.
+            let n_vocab = self.scratch.n_vocab;
+            let rows = self.scratch.max_rows;
+            if self.scratch.draft_biased.len() != n_vocab {
+                self.scratch.draft_biased = vec![0.0f32; n_vocab];
+            }
+            if self.scratch.draft_probs.len() != n_vocab * rows {
+                self.scratch.draft_probs = vec![0.0f32; n_vocab * rows];
+            }
+        }
+    }
+
+    /// The draft's distribution over the sampler's vocabulary at one
+    /// position of the last block.
+    ///
+    /// The values are the probabilities of the biased logits — the head's
+    /// own plus the Markov head's bias — scattered into the target's
+    /// vocabulary.  They are only there when the session draws its
+    /// proposals.
+    pub fn draft_distribution(&self, slot: usize) -> Option<&[f32]> {
+        let n_vocab = self.scratch.n_vocab;
+        let start = slot * n_vocab;
+        let end = start + n_vocab;
+        if end > self.scratch.draft_probs.len() {
+            return None;
+        }
+        Some(&self.scratch.draft_probs[start..end])
+    }
+
+    /// The next number of a draw sequence.
+    fn advance(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
     }
 
     /// The confidence gate: draft positions whose acceptance estimate falls
@@ -271,6 +329,9 @@ impl<'d, 't> DflashSession<'d, 't> {
         pool: &ComputePool,
     ) -> Result<DsparkDraft, String> {
         let config = &self.weights.config;
+        // The draw sequence is a local of the block, so the borrow of the
+        // scratch does not conflict with it.
+        let mut rng = self.draft_rng;
         let n_block = if config.sample_from_anchor {
             n_draft
         } else {
@@ -432,23 +493,57 @@ impl<'d, 't> DflashSession<'d, 't> {
                 break;
             }
 
-            // The greedy pick over the biased logits — llama.cpp samples
-            // through a top-k=10 chain and takes the first candidate, which
-            // is the argmax.
+            // The pick over the biased logits.  llama.cpp samples through a
+            // top-k=10 chain and takes the first candidate, which is the
+            // argmax; the speculative sampling needs a draw instead, and
+            // the distribution is kept for the acceptance.
             let base = &self.scratch.logits[slot * n_vocab..(slot + 1) * n_vocab];
-            let mut best = 0usize;
-            let mut best_value = f32::NEG_INFINITY;
-            for (id, (logit, bias)) in base.iter().zip(bias.iter()).enumerate() {
-                let value = logit + bias;
-                if value > best_value {
-                    best_value = value;
-                    best = id;
+            let best = if self.sample_drafts {
+                let draw = Self::advance(&mut rng);
+                let biased = &mut self.scratch.draft_biased[..n_vocab];
+                for (index, value) in biased.iter_mut().enumerate() {
+                    *value = base[index] + bias[index];
                 }
-            }
+                let highest = biased.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for value in biased.iter_mut() {
+                    *value = (*value - highest).exp();
+                    sum += *value;
+                }
+                if sum > 0.0 {
+                    for value in biased.iter_mut() {
+                        *value /= sum;
+                    }
+                }
+                let start = slot * n_vocab;
+                self.scratch.draft_probs[start..start + n_vocab].copy_from_slice(biased);
+                let mut rest = ((draw >> 11) as f64) / ((1u64 << 53) as f64);
+                let mut pick = n_vocab - 1;
+                for (index, probability) in biased.iter().enumerate() {
+                    rest -= *probability as f64;
+                    if rest <= 0.0 {
+                        pick = index;
+                        break;
+                    }
+                }
+                pick
+            } else {
+                let mut best = 0usize;
+                let mut best_value = f32::NEG_INFINITY;
+                for (id, (logit, bias)) in base.iter().zip(bias.iter()).enumerate() {
+                    let value = logit + bias;
+                    if value > best_value {
+                        best_value = value;
+                        best = id;
+                    }
+                }
+                best
+            };
             draft.tokens.push(best as u32);
             draft.confidences.push(confidence);
             prev = best;
         }
+        self.draft_rng = rng;
         Ok(draft)
     }
 
