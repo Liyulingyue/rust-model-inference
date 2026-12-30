@@ -116,6 +116,33 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    let minicpmo = crate::models::minicpmo::matches(source);
+    let enable_thinking = enable_thinking.or_else(|| minicpmo.then_some(false));
+    if minicpmo && messages.iter().any(|m| !m.images.is_empty()) {
+        use crate::models::minicpmo::prompt::{build_chat_prompt, Turn};
+        let turns = messages.iter().map(|m| Turn {
+            role: &m.role,
+            text: &m.text,
+            image_offsets: m
+                .images
+                .iter()
+                .map(|image| image.text_offset.unwrap_or(0))
+                .collect(),
+            has_calls: !m.calls.is_empty() || m.call_id.is_some(),
+        });
+        let ids = build_chat_prompt(
+            tokenizer,
+            compiled_jinja,
+            turns,
+            !tools.is_empty(),
+            enable_thinking,
+        )?;
+        let images = messages
+            .iter()
+            .flat_map(|m| m.images.iter().map(|image| image.bytes.clone()))
+            .collect();
+        return Ok((ids, images));
+    }
     if let Some(model) = template_text::for_arch(arch) {
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err(format!("Architecture {arch} does not support image input"));

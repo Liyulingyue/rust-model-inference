@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Each 32-lane subgroup computes four columns for up to 16 rows.
+// Adjacent lanes share a pair of 34-byte blocks. Each computes a
+// 16-byte partial dot and sends it to the lane owning the block.
+// All integer sums fit in F32 before the owning lane applies scales.
+layout(local_size_x=64) in;
+layout(std430, binding=0) buffer Arena { uint x[]; };
+layout(std430, binding=1) readonly buffer W0 { uint w0[]; };
+layout(std430, binding=2) readonly buffer W1 { uint w1[]; };
+layout(std430, binding=3) readonly buffer W2 { uint w2[]; };
+layout(push_constant) uniform Params {
+    uint input_at, scales, width, blocks;
+    uint outputs[9];
+    uint groups, mode, input_stride, q_stride, scale_stride, unused[3], rows;
+} p;
+
+uint word(uint slot, uint i) {
+    return slot == 0u ? w0[i] : slot == 1u ? w1[i] : w2[i];
+}
+
+vec4 bytes(uint code) {
+    // Flip the sign bit to bias each byte by 128. At 2^23 the F32 spacing
+    // is one, so these mantissa bits convert exactly before we undo both biases.
+    return uintBitsToFloat(((uvec4(code ^ 0x80808080u) >> uvec4(0, 8, 16, 24)) & 255u)
+                           | 0x4b000000u) - (8388608. + 128.);
+}
+
+void main() {
+    uint slot = gl_WorkGroupID.z % p.groups;
+    uint start = gl_WorkGroupID.z / p.groups * 16u;
+    uint col = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x)*8u + gl_SubgroupID*4u;
+    uint columns = p.outputs[slot*3u+1u];
+    if (col >= columns) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint shift = (lane & 1u)*4u;
+    vec4 sum[16];
+    for (uint i=0u; i<16u; i++) sum[i] = vec4(0.);
+    // Width is a multiple of 64, so the last pair is complete.
+    for (uint first=lane & ~1u; first<p.blocks; first+=32u) {
+        [[dont_unroll]] for (uint b=first; b<first+2u; b++) {
+            vec4 w[16];
+            vec4 scales;
+            [[unroll]] for (uint j=0u; j<4u; j++) {
+                // The scale starts on alternating halves of a word.
+                uint at = (min(col+j,columns-1u)*p.blocks+b)*17u/2u;
+                scales[j] = unpackHalf2x16(word(slot,at))[b & 1u];
+                uint last = word(slot,at+shift);
+                [[unroll]] for (uint i=0u; i<4u; i++) {
+                    uint q = word(slot,at+shift+i+1u);
+                    w[j*4u+i] = bytes((b & 1u) != 0u ? q : (last>>16u)|(q<<16u));
+                    last = q;
+                }
+            }
+            // Both lanes supply a partial dot, but only the owner contributes its scale.
+            if ((lane & 1u) != (b & 1u)) scales = vec4(0.);
+            [[unroll]] for (uint t=0u; t<16u; t++) {
+                uint row = start+t;
+                if (row >= p.rows) break;
+                uint addr = p.input_at+row*p.q_stride+b*8u+shift;
+                float d = uintBitsToFloat(x[p.scales+row*p.scale_stride+b]);
+                vec4 dots = vec4(0.);
+                [[unroll]] for (uint i=0u; i<4u; i++) {
+                    vec4 y = bytes(x[addr+i]);
+                    dots += vec4(dot(w[i],y), dot(w[i+4u],y), dot(w[i+8u],y), dot(w[i+12u],y));
+                }
+                dots += subgroupShuffleXor(dots,1u);
+                sum[t] += (d*scales)*dots;
+            }
+        }
+    }
+    for (uint t=0u; t<16u && start+t<p.rows; t++) {
+        vec4 value = subgroupAdd(sum[t]);
+        if (lane == 0u) {
+            uint dst = p.outputs[slot*3u]+(start+t)*p.outputs[slot*3u+2u]+col;
+            for (uint j=0u; j<4u && col+j<columns; j++) x[dst+j] = floatBitsToUint(value[j]);
+        }
+    }
+}

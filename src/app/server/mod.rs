@@ -100,6 +100,7 @@ fn hy_transcription_task<T: Send + 'static>(
 enum Backend {
     Text(TextBackend),
     EdgeInstant(EdgeInstantBackend),
+    MiniCpmO(MiniCpmOBackend),
     Pjit(image_generation::PjitBackend),
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
@@ -172,7 +173,11 @@ impl Backend {
     /// in the error messages that name the loaded model.
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Text(_) | Self::EdgeInstant(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
+            Self::Text(_)
+            | Self::MiniCpmO(_)
+            | Self::EdgeInstant(_)
+            | Self::WeVisOne(_)
+            | Self::AudioChat(_) => "text",
             Self::AceMusic(_) => "ace_music",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
@@ -218,6 +223,7 @@ impl Backend {
         match self {
             Backend::Text(text) => Some(text),
             Backend::EdgeInstant(backend) => Some(&backend.text),
+            Backend::MiniCpmO(backend) => Some(&backend.text),
             Backend::WeVisOne(wevisone) => Some(&wevisone.text),
             Backend::AudioChat(backend) => Some(&backend.text),
             Backend::AceMusic(backend) => Some(&backend.text),
@@ -235,6 +241,13 @@ impl Backend {
                 .is_some_and(TextBackend::has_media_capabilities)
     }
 
+    fn omni_voice(&self) -> Option<&Arc<crate::models::minicpmo::conversation::VoiceEngine>> {
+        match self {
+            Self::MiniCpmO(backend) => Some(&backend.voice),
+            _ => None,
+        }
+    }
+
     fn edge_voice(&self) -> Option<&Arc<crate::models::edgeinstant::Voice>> {
         match self {
             Backend::EdgeInstant(backend) => backend.voice.as_ref(),
@@ -247,6 +260,11 @@ impl Backend {
 struct EdgeInstantBackend {
     text: TextBackend,
     voice: Option<Arc<crate::models::edgeinstant::Voice>>,
+}
+
+struct MiniCpmOBackend {
+    text: TextBackend,
+    voice: Arc<crate::models::minicpmo::conversation::VoiceEngine>,
 }
 
 /// WeVisOne backend: the generic text backend plus the components the
@@ -2090,23 +2108,12 @@ fn build_backend(
             options,
         )?)));
     }
-    let (text, wevisone, edge_voice) = build_text(options)?;
-    if options.tts_model.is_some() {
-        if text.media.is_none() {
-            return Err(
-                "--tts-model requires a Sophon realtime thinker model with --tts-mmproj".into(),
-            );
-        }
-        return Ok(Arc::new(Backend::AudioChat(audio_chat::AudioChatBackend {
-            realtime: options
-                .realtime_vad
-                .as_deref()
-                .map(|path| realtime::RealtimeBackend::load(path, &text))
-                .transpose()?,
-            text,
-            speech: speech_output::build_postprocessor(options)?,
-        })));
-    }
+    let batch = options.effective_prefill_batch_size()?;
+    let source = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let backend = build_text_from_source(options, source, batch)?;
+    let Backend::Text(text) = backend else {
+        return Ok(Arc::new(backend));
+    };
     // The ACE-Music package serves two routes: the language model's own
     // text route (the planning pass) and the song route, which is the whole
     // pipeline -- the plan, the music tokens, the diffusion transformer and
@@ -2133,20 +2140,7 @@ fn build_backend(
             },
         })));
     }
-    Ok(Arc::new(match wevisone {
-        Some(extra) => Backend::WeVisOne(WeVisOneBackend {
-            text,
-            decoder: extra.decoder,
-            options: extra.options,
-        }),
-        None if text.arch == crate::models::edgeinstant::ARCH => {
-            Backend::EdgeInstant(EdgeInstantBackend {
-                text,
-                voice: edge_voice,
-            })
-        }
-        None => Backend::Text(text),
-    }))
+    Ok(Arc::new(Backend::Text(text)))
 }
 
 /// Whether the server must serve the world-action route for this model.
@@ -2608,34 +2602,11 @@ fn build_gliner2_boundary(options: &CliOptions) -> Result<Gliner2BoundaryBackend
     })
 }
 
-fn build_text(
-    options: &CliOptions,
-) -> Result<
-    (
-        TextBackend,
-        Option<WeVisOneExtra>,
-        Option<Arc<crate::models::edgeinstant::Voice>>,
-    ),
-    String,
-> {
-    let prefill_batch_size = options.effective_prefill_batch_size()?;
-    let raw_source: Arc<dyn TensorSource> =
-        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
-    build_text_from_source(options, raw_source, prefill_batch_size)
-}
-
 fn build_text_from_source(
     options: &CliOptions,
     raw_source: Arc<dyn TensorSource>,
     prefill_batch_size: usize,
-) -> Result<
-    (
-        TextBackend,
-        Option<WeVisOneExtra>,
-        Option<Arc<crate::models::edgeinstant::Voice>>,
-    ),
-    String,
-> {
+) -> Result<Backend, String> {
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
@@ -2740,8 +2711,18 @@ fn build_text_from_source(
             video: mmproj.is_some(),
         })
     } else {
-        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?
+        crate::app::text::runtime::media_capabilities_for(
+            source.as_ref(),
+            mmproj.as_deref(),
+            audio_mmproj.as_deref(),
+        )?
     };
+    let minicpmo = crate::models::minicpmo::matches(source.as_ref());
+    if minicpmo {
+        crate::models::minicpmo::validate(source.as_ref(), &tokenizer, mmproj.as_deref())?;
+    } else {
+        options.validate_postprocessor()?;
+    }
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
             crate::models::mage_vl::validate_components(source.as_ref(), vision.as_ref())?;
@@ -2783,6 +2764,14 @@ fn build_text_from_source(
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp)
     .with_audio_mmproj(audio_mmproj);
+    let omni_voice = if minicpmo && options.tts_model.is_some() {
+        Some(crate::app::minicpmo::load(
+            runtime_options.clone(),
+            options,
+        )?)
+    } else {
+        None
+    };
     let edge_voice = options
         .edgeinstant_voice
         .as_deref()
@@ -2851,6 +2840,7 @@ fn build_text_from_source(
         jinja: options.jinja
             || media.is_some()
             || template_text
+            || minicpmo
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
             || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
@@ -2915,18 +2905,39 @@ fn build_text_from_source(
         mmproj,
         mmproj_path: options.mmproj.clone().filter(|p| !p.as_os_str().is_empty()),
     };
-    let wevisone = wevisone_options.map(|options| WeVisOneExtra {
-        options,
-        decoder: wevisone_decoder,
-    });
-    Ok((text, wevisone, edge_voice))
-}
-
-/// The WeVisOne-specific components a text backend carries on top of
-/// the generic one.
-struct WeVisOneExtra {
-    options: crate::models::wevisone_vl::PredictionOptions,
-    decoder: Option<Arc<dyn TensorSource>>,
+    if let Some(voice) = omni_voice {
+        return Ok(Backend::MiniCpmO(MiniCpmOBackend { text, voice }));
+    }
+    if options.tts_model.is_some() {
+        if text.media.is_none() {
+            return Err(
+                "--tts-model requires a Sophon realtime thinker model with --tts-mmproj".into(),
+            );
+        }
+        return Ok(Backend::AudioChat(audio_chat::AudioChatBackend {
+            realtime: options
+                .realtime_vad
+                .as_deref()
+                .map(|path| realtime::RealtimeBackend::load(path, &text))
+                .transpose()?,
+            text,
+            speech: speech_output::build_postprocessor(options)?,
+        }));
+    }
+    Ok(if let Some(options) = wevisone_options {
+        Backend::WeVisOne(WeVisOneBackend {
+            text,
+            decoder: wevisone_decoder,
+            options,
+        })
+    } else if text.arch == crate::models::edgeinstant::ARCH {
+        Backend::EdgeInstant(EdgeInstantBackend {
+            text,
+            voice: edge_voice,
+        })
+    } else {
+        Backend::Text(text)
+    })
 }
 
 fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
@@ -3506,18 +3517,9 @@ pub fn run_server() {
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else if template_text {
         let source = Arc::from(source.expect("text source was just checked"));
-        options.effective_prefill_batch_size().and_then(|batch| {
-            build_text_from_source(&options, source, batch).map(|(text, _, edge_voice)| {
-                if text.arch == crate::models::edgeinstant::ARCH {
-                    Arc::new(Backend::EdgeInstant(EdgeInstantBackend {
-                        text,
-                        voice: edge_voice,
-                    }))
-                } else {
-                    Arc::new(Backend::Text(text))
-                }
-            })
-        })
+        options
+            .effective_prefill_batch_size()
+            .and_then(|batch| build_text_from_source(&options, source, batch).map(Arc::new))
     } else {
         let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
         build_backend(&options, auk_source)
@@ -3578,6 +3580,30 @@ pub fn run_server() {
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
         Backend::Text(text) => router.merge(api::text_backend_routes(text)),
+        Backend::MiniCpmO(backend) => {
+            let text = &backend.text;
+            let mut router = router.merge(api::text_backend_routes(text)).route(
+                "/v1/audio/speech",
+                post(voice::minicpmo_speech).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::app::minicpmo::VOICE_MESSAGE_LIMIT,
+                )),
+            );
+            if backend.voice.audio.is_some() {
+                router = router
+                    .route("/v1/realtime", get(voice::minicpmo_realtime))
+                    .route("/v1/duplex", get(voice::minicpmo_realtime));
+            }
+            if !text.media.is_some_and(|m| m.audio) {
+                // A spoken answer can start from text or an image without an audio tower.
+                router = router.route(
+                    "/v1/audio/chat",
+                    post(audio_chat::handle).layer(axum::extract::DefaultBodyLimit::max(
+                        api::body_limit_bytes(text.context_length),
+                    )),
+                );
+            }
+            router
+        }
         Backend::EdgeInstant(backend) => {
             let router = router.merge(api::text_backend_routes(&backend.text));
             if backend.voice.is_some() {
@@ -3737,6 +3763,7 @@ pub fn run_server() {
     if matches!(
         state.model.as_ref(),
         Backend::Text(_)
+            | Backend::MiniCpmO(_)
             | Backend::EdgeInstant(_)
             | Backend::WeVisOne(_)
             | Backend::AudioChat(_)

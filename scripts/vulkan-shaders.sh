@@ -4,16 +4,20 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_affine
     stream_attention
     stream_bf16
     stream_bf16_vector
     stream_filter
     stream_gate
+    stream_hift
     stream_linear
     stream_map
     stream_norm
     stream_q8
+    stream_relative
     stream_scan
+    stream_taps
     stream_vector
     bias_gelu
     bias_relu
@@ -25,6 +29,7 @@ shader_names=(
     dory
     dory_matmul
     q8_matmul
+    q8_matmul_short
     q8_matmul_dp4a
     q8_matmul_grouped_dp4a
     q8_matmul_cooperative_dp4a
@@ -70,6 +75,7 @@ shader_names=(
     iq4_xs_matmul
     pack_expert_pairs
     q4_k_pairs
+    q4_k_quads
     q5_k_pairs
     q6_k_pairs
     sigmoid_moe_route

@@ -211,12 +211,23 @@ impl RuntimeOptions {
     }
 
     fn media_capabilities(&self) -> Result<Option<MediaCapabilities>, String> {
-        MediaCapabilities::load(
+        media_capabilities_for(
             self.source.as_ref(),
             self.mmproj.as_deref(),
             self.audio_mmproj.as_deref(),
         )
     }
+}
+
+pub(crate) fn media_capabilities_for(
+    source: &dyn TensorSource,
+    vision: Option<&dyn TensorSource>,
+    audio: Option<&dyn TensorSource>,
+) -> Result<Option<MediaCapabilities>, String> {
+    if !crate::models::minicpmo::matches(source) {
+        return MediaCapabilities::load(source, vision, audio);
+    }
+    crate::models::minicpmo::runtime::capabilities(vision, audio)
 }
 
 /// Whether a Vulkan request may carry images for `arch`.
@@ -310,8 +321,18 @@ pub(crate) fn build_text_runtime_with_media(
             "Qwen4 --mtp-draft requires --compute cpu or auto; strict Vulkan is unsupported".into(),
         );
     }
+    let omni = crate::models::minicpmo::matches(options.source.as_ref());
+    if !omni
+        && options
+            .mmproj
+            .as_deref()
+            .is_some_and(crate::models::minicpmo::is_projector)
+    {
+        return Err("MiniCPM-o vision projector requires a MiniCPM-o language model".into());
+    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
+        && !omni
         && !vulkan_allows_images(arch)
     {
         return Err(format!(
@@ -363,7 +384,9 @@ pub(crate) fn build_text_runtime_with_media(
         }
     }
     let _scope = policy.enter_legacy_scope();
-    let inner: Box<dyn TextRuntime> = if crate::app::text::uses_llama_trunk(arch) {
+    let inner: Box<dyn TextRuntime> = if omni {
+        Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?)
+    } else if crate::app::text::uses_llama_trunk(arch) {
         Box::new(LlamaTextRuntime::new(options)?)
     } else if matches!(
         arch,
@@ -1249,40 +1272,7 @@ impl Qwen3TextRuntime {
             crate::KvLifecycle::Ephemeral,
             self.options.compute,
         )?;
-        let options_qwen3 = crate::models::qwen3::Qwen3GenerateOptions {
-            max_new_tokens: request.max_new_tokens,
-            temperature: request.sampling.temperature,
-            prefill_batch_size: self.options.prefill_batch_size,
-        };
-        let mut text = String::new();
-        let mut finish = Finish::Limit;
-        // `generate_streaming_until` already owns the decode loop + sampler;
-        // we only translate its boolean callback into `TokenSink`.
-        let sink = &mut *sink;
-        let generation = session.generate_streaming_until(
-            input,
-            options_qwen3,
-            request.sampling.repetition_penalty,
-            |chunk: &str| {
-                if chunk.is_empty() {
-                    return true;
-                }
-                text.push_str(chunk);
-                sink.push_text(chunk) == Flow::Continue
-            },
-        )?;
-        // The closure cannot report `Cancelled` back, so infer it from the
-        // shortfall: fewer ids than requested plus a stopped sink implies a
-        // client-side stop. `Eos` vs `Limit` is not distinguishable here and
-        // stays `Limit` (the wire encoder only maps `Stop`/`Length` anyway).
-        if generation.token_ids.len() < request.max_new_tokens {
-            finish = Finish::Eos;
-        }
-        Ok(GeneratedText {
-            text,
-            token_ids: generation.token_ids.clone(),
-            finish,
-        })
+        session.generate_request(input, request, self.options.prefill_batch_size, sink)
     }
 }
 

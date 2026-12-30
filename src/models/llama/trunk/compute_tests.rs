@@ -20,6 +20,34 @@ impl TensorSource for DenseFixture {
         self.tensors.get(name).map(|x| x.1.as_slice())
     }
 }
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Vulkan device in a fresh process"]
+fn cpu_embeddings_inside_vulkan_keep_the_host_worker_partition() {
+    let source = fixture();
+    let mut decoder = LlamaSession::from_source_with_compute(
+        &source,
+        4,
+        KvFormat::F32,
+        96,
+        1,
+        ComputePolicy::Cpu,
+    )
+    .unwrap();
+    let row: Vec<f32> = (0..256).map(|i| (i as f32 * 0.37).sin()).collect();
+    let baseline = {
+        let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
+        decoder.forward_embedding(&row).unwrap();
+        decoder.last_hidden().to_vec()
+    };
+    let _device = ComputePolicy::Vulkan.configure_cli().unwrap();
+    for _ in 0..4 {
+        decoder.reset();
+        decoder.forward_embedding(&row).unwrap();
+        close(decoder.last_hidden(), &baseline);
+    }
+}
+
 fn fixture() -> DenseFixture {
     fixture_with_scale(0.0005)
 }

@@ -126,7 +126,7 @@ pub(super) fn decode(url: &str) -> Result<VideoInput, String> {
     } else {
         return Err("expected data:video/...;base64,... or an HTTP(S) video URL".into());
     };
-    decode_upload(&bytes, "qwen35")
+    decode_upload(&bytes, crate::app::media::video::Profile::WallBrain)
 }
 
 #[cfg(test)]

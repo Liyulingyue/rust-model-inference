@@ -193,7 +193,8 @@ pub(crate) fn jev_model(
 ) -> Result<JevModel, String> {
     let mut jinja = jinja.clone();
     jinja.jinja |= crate::models::qwen3::is_wevisone(source.as_ref());
-    jinja.jinja |= crate::app::arch_of(source.as_ref()) == "mage_vl";
+    jinja.jinja |= crate::app::arch_of(source.as_ref()) == "mage_vl"
+        || crate::models::minicpmo::matches(source.as_ref());
     let jinja = jinja.resolve(&|k| source.metadata(k).cloned())?;
     let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())
         .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;

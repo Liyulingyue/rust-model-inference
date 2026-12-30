@@ -119,6 +119,17 @@ impl Qwen3VulkanSession {
         precision: GpuPrecision,
         kv_format: KvFormat,
     ) -> Result<Option<Self>, VulkanError> {
+        Self::try_new_with_streaming(model, capacity, context, precision, kv_format, false)
+    }
+
+    pub(crate) fn try_new_with_streaming(
+        model: &Qwen3Model,
+        capacity: usize,
+        context: &'static VulkanContext,
+        precision: GpuPrecision,
+        kv_format: KvFormat,
+        streaming: bool,
+    ) -> Result<Option<Self>, VulkanError> {
         let facts = match eligibility_facts(model) {
             Ok(facts) => facts,
             Err(reason) => {
@@ -152,13 +163,26 @@ impl Qwen3VulkanSession {
             }
         }
         let shape = dense_shape(model, kv_format);
+        let weights = dense_weights(model)?;
+        let mapped = if streaming && context.is_apple_integrated() {
+            let matrices: Vec<_> = weights.projections().map(|w| w.bytes).collect();
+            let file = super::file_weights::FileWeights::streaming(
+                context,
+                model.source.mapped_file(),
+                Some(&matrices),
+            )?;
+            Some(file)
+        } else {
+            None
+        };
         Self::new_with_precision(
             shape,
-            &dense_weights(model)?,
+            &weights,
             capacity,
             capacity.min(crate::core::prefill::DEFAULT_PREFILL_BATCH_SIZE),
             context,
             precision,
+            mapped,
         )
         .map(Some)
     }

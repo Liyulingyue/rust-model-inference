@@ -14,6 +14,7 @@ pub mod image_vectorization;
 pub mod iris_video;
 pub(crate) mod jev;
 pub(crate) mod media;
+mod minicpmo;
 pub mod ocr_nano;
 pub(crate) mod omni;
 pub(crate) mod qwen_drive;
