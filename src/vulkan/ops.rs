@@ -708,6 +708,39 @@ pub(crate) fn f32_small_narrow_enabled() -> bool {
 /// projections already fill the device and keep the per-row kernel, which
 /// does not re-read its activation per output row.
 const Q8_LANE_ROW_MAX_OUTPUTS: usize = 2048;
+/// The tiled Q8_0 kernel's workgroup shape: 64 output columns, 32 token rows.
+///
+/// The dispatch has to match the shader's tile, so the two numbers live
+/// next to the kernel's selection.
+const Q8_TILED_COLUMN_ROWS: usize = 64;
+const Q8_TILED_TOKEN_ROWS: usize = 32;
+/// The workgroups the tiled kernel needs before it is worth its weight reads.
+///
+/// The tiled kernel reads the weight once for a tile of token rows, so it
+/// is the cheaper kernel for a wide projection -- but only if the device
+/// has enough workgroups to keep the bandwidth busy. Below this the
+/// lane-row kernel wins: it reads the weight once per row, but it gives
+/// every output column its own workgroup.
+const Q8_TILED_MIN_WORKGROUPS: usize = 64;
+
+/// Whether a multi-row Q8_0 projection should take the tiled kernel.
+///
+/// The tiled kernel gives a workgroup 64 output columns and 32 token rows,
+/// so a projection with few columns leaves the device idle: the mixer's
+/// low-rank projection (8192 in, 256 out) has four workgroups on a device
+/// with fifty of them, and it read its weight at a seventh of the
+/// bandwidth. The lane-row kernel gives every output column its own
+/// workgroup and the token rows ride in the dispatch's z, so the tiled
+/// kernel only takes the shapes it can fill.
+fn q8_tiled_rows_take(columns: usize, rows: usize) -> bool {
+    if rows <= 1 {
+        // One row: the per-row kernel reads the weight once, and the
+        // dispatcher picks the kernel that reads it least.
+        return false;
+    }
+    let tiles = rows.div_ceil(Q8_TILED_TOKEN_ROWS);
+    columns.div_ceil(Q8_TILED_COLUMN_ROWS) * tiles >= Q8_TILED_MIN_WORKGROUPS
+}
 
 /// Block count below which a row's blocks go to the lanes.
 ///
@@ -8123,6 +8156,31 @@ impl<'a> Qwen3Ops<'a> {
         self.record_linear_dispatch_inner(commands, pipeline, bindings, push, dispatch, true);
     }
 
+    /// Record a dispatch with the pipeline the caller names.
+    ///
+    /// The dispatcher picks a kernel of its own for most shapes, so a
+    /// comparison between two kernels has to name them itself.
+    #[cfg(test)]
+    pub(crate) fn record_linear_dispatch_forced(
+        &self,
+        commands: &TokenCommands<'_>,
+        pipeline: usize,
+        bindings: OperatorBindings,
+        push: &[u32],
+        dispatch: [u32; 3],
+    ) {
+        unsafe {
+            commands.bind(
+                self.pipelines[pipeline],
+                self.context.pipeline_layout,
+                &[bindings.descriptor_set],
+                std::slice::from_raw_parts(push.as_ptr().cast(), push.len() * 4),
+            );
+            commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
+            self.barrier(commands);
+        }
+    }
+
     /// The same dispatch without the barrier that would wait for it.
     ///
     /// The caller has to put a barrier before anything that reads what
@@ -8269,14 +8327,23 @@ impl<'a> Qwen3Ops<'a> {
             && q8_lane_row_enabled()
             && push.len() == ROWS_PUSH_WORDS
             && push[22] == 0
-            && push[21] == 1
             && push[14] != 8
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             if columns < Q8_LANE_ROW_MAX_OUTPUTS || push[3] < Q8_LANE_ROW_MIN_BLOCKS {
-                if let Ok(grid) =
-                    matmul_dispatch(columns, 1, push[13] as usize, &self.context.limits)
-                {
+                // The token rows ride in the dispatch's z, next to the
+                // weight groups: the kernel reads its activation row and
+                // writes its output row from that index. A batch of rows
+                // used to be excluded here, and the per-row kernel it fell
+                // back to gives one lane a whole row -- so the mixer's
+                // low-rank projection (8192 in, 256 out) read its 256
+                // blocks one after another, once per row.
+                if let Ok(grid) = matmul_dispatch(
+                    columns,
+                    push[21] as usize,
+                    push[13] as usize,
+                    &self.context.limits,
+                ) {
                     pipeline = Q8_MATMUL_LANE_ROW;
                     dispatch = grid;
                 }
@@ -8760,7 +8827,11 @@ impl<'a> Qwen3Ops<'a> {
         // For a single token, record_linear_dispatch selects the Q4_0
         // matvec so that lanes can cooperate on the input blocks instead.
         let tiled = match format {
-            GpuWeightFormat::Q8_0 | GpuWeightFormat::Q4_0 => token_rows > 1,
+            GpuWeightFormat::Q8_0 => {
+                let columns = outputs.iter().map(|&(_, n, _)| n).max().unwrap_or(0);
+                q8_tiled_rows_take(columns, token_rows)
+            }
+            GpuWeightFormat::Q4_0 => token_rows > 1,
             GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => {
                 kquant_tiled_enabled(self.context.device_name(), format, token_rows)
             }
@@ -21532,6 +21603,111 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// The multi-row Q8_0 projection with few output columns must agree
+    /// with the tiled kernel, bit for bit.
+    ///
+    /// The tiled kernel gives a workgroup 64 output columns and 32 token
+    /// rows, so a projection with few columns leaves the device idle: the
+    /// mixer's low-rank projection (8192 in, 256 out) had four workgroups
+    /// on a device with fifty of them, and it read its weight at a
+    /// seventh of the bandwidth. The lane-row kernel gives every output
+    /// column its own workgroup and the token rows ride in the dispatch's
+    /// z, so the two kernels have to compute the same numbers.
+    /// The tiled kernel only takes the multi-row shapes it can fill.
+    ///
+    /// The mixer's low-rank projection (8192 in, 256 out) has four
+    /// workgroups in the tiled kernel -- four on a device with fifty of
+    /// them -- so it takes the lane-row kernel instead, which gives every
+    /// output column its own workgroup. The mixer's gate projection (256
+    /// in, 8192 out) has 128, so it keeps the tiled kernel and reads the
+    /// weight once for the whole tile.
+    #[test]
+    fn the_tiled_kernel_takes_the_shapes_it_can_fill() {
+        use super::*;
+        assert!(!q8_tiled_rows_take(256, 3));
+        assert!(!q8_tiled_rows_take(256, 18));
+        assert!(!q8_tiled_rows_take(4, 3));
+        assert!(q8_tiled_rows_take(8192, 3));
+        assert!(q8_tiled_rows_take(8192, 18));
+        // 2048 columns are 32 workgroups in the tiled kernel: below the
+        // threshold, so the lane-row kernel takes them.
+        assert!(!q8_tiled_rows_take(2048, 3));
+        // One row never takes it: the dispatcher picks the kernel that
+        // reads the weight least.
+        assert!(!q8_tiled_rows_take(8192, 1));
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_multi_row_lane_row_projection_matches_the_tiled_one() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let (n_in, n_out, rows) = (8192usize, 256usize, 3usize);
+        let weight = synthetic_q8_weight(n_in, n_out, 11);
+        let mut cursor = 0;
+        let activation = f32_region(&mut cursor, rows * n_in).unwrap();
+        let q8 = region(&mut cursor, rows * n_in).unwrap();
+        let scales = f32_region(&mut cursor, rows * n_in / 32).unwrap();
+        let sums = f32_region(&mut cursor, rows * n_in / 32).unwrap();
+        let lane_output = f32_region(&mut cursor, rows * n_out).unwrap();
+        let tiled_output = f32_region(&mut cursor, rows * n_out).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let input: Vec<f32> = (0..rows * n_in)
+            .map(|index| ((index * 37 + 11) % 251) as f32 * 0.002)
+            .collect();
+        ops.write_f32(activation, &input).unwrap();
+        // The ordinary path: with few output columns it now takes the
+        // lane-row kernel.
+        let commands = TokenCommands::begin(&context).unwrap();
+        ops.record_weight_matmul_rows(
+            &commands,
+            bindings,
+            activation,
+            q8,
+            scales,
+            sums,
+            q8,
+            scales,
+            &[(lane_output, n_out, n_out * 4)],
+            n_in,
+            rows,
+            n_in,
+        )
+        .unwrap();
+        commands.submit_and_wait().unwrap();
+        // The tiled path: what the shape used to take.
+        let commands = TokenCommands::begin(&context).unwrap();
+        ops.record_weight_matmul_tiled_rows(
+            &commands,
+            bindings,
+            activation,
+            q8,
+            scales,
+            sums,
+            q8,
+            scales,
+            &[(tiled_output, n_out, n_out * 4)],
+            n_in,
+            rows,
+            n_in,
+        )
+        .unwrap();
+        commands.submit_and_wait().unwrap();
+        let lane = ops.read_f32(lane_output, rows * n_out).unwrap();
+        let tiled = ops.read_f32(tiled_output, rows * n_out).unwrap();
+        for (index, (a, b)) in lane.iter().zip(tiled.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "value {index} differs: {a} against {b}"
+            );
+        }
+    }
+
     /// The one-row-per-workgroup Q8_0 kernel must agree with the per-row
     /// kernel bit for bit, over multiple block counts, output widths and
     /// token rows, in both serial reduction modes.
@@ -21608,23 +21784,22 @@ mod tests {
                 for mode in [0u32, 1u32] {
                     grouped_push[14] = mode;
                     lane_push[14] = mode;
-                    // The per-row kernel ignores the token-row word; keep the
-                    // recorder's small-matvec selections from taking over this
-                    // explicit comparison dispatch.
-                    grouped_push[21] = 2;
                     ops.write_f32(grouped_output, &vec![f32::NAN; rows * n_out])
                         .unwrap();
                     ops.write_f32(lane_output, &vec![f32::NAN; rows * n_out])
                         .unwrap();
                     let commands = TokenCommands::begin(&context).unwrap();
-                    ops.record_linear_dispatch(
+                    // The two kernels are named directly: the dispatcher
+                    // picks a kernel of its own, and this comparison is
+                    // about these two.
+                    ops.record_linear_dispatch_forced(
                         &commands,
                         Q8_MATMUL_GROUPED,
                         bindings,
                         &grouped_push,
                         grouped_grid,
                     );
-                    ops.record_linear_dispatch(
+                    ops.record_linear_dispatch_forced(
                         &commands,
                         Q8_MATMUL_LANE_ROW,
                         bindings,
