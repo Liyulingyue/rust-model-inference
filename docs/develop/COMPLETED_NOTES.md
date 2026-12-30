@@ -7029,3 +7029,7 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
   `ops::matmul::neon_tests::the_two_f32_ggml_dots_are_different_orders` 是 **base 自己
   带进来的**——在 `origin/main`（`6ca90702`）的干净 worktree 里同样失败（aarch64 的
   NEON 归约与该测试的期望不符），与本分支的改动无关。
+- PR 开出之后 main 又进了一个提交（`944118f4`，#499：集成测试的设备隔离，碰了
+  `src/ops/float.rs` 与 `src/core/thread_pool.rs`）⇒ 又合了一次并复核：三个成片的
+  SHA-256 **仍逐位不变**、分段计时一致（自注意力 70.62 s、投影 32.59 s、VAE
+  116.10 s），全量单测 **2863 过 / 7 失败**（同样的 7 个）。

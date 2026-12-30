@@ -6049,7 +6049,9 @@ block）：
 **三个成片的 SHA-256 逐位不变**（§4.95 之后的三个基线原样），分段计时一致（自注意力
 70.18 s、投影 32.48 s、VAE 115.87 s）；全量单测 2863 过 / 7 失败——第 7 个
 `the_two_f32_ggml_dots_are_different_orders` 在 `origin/main` 的干净 worktree 里同样失败
-（aarch64），是 base 带进来的，与本分支无关。详见 COMPLETED_NOTES §4.100。
+（aarch64），是 base 带进来的，与本分支无关。开 PR 后 main 又进了 #499（碰
+`src/ops/float.rs` 与 `src/core/thread_pool.rs`）⇒ 又合了一次：三个哈希**仍逐位不变**、
+测试集合一致。详见 COMPLETED_NOTES §4.100。
 
 **2026-12-29 这一轮拿到的第五条**：**投影的 tile 加宽到 128 列**（128 个线程）⇒ 激活的
 读取次数减半 ⇒ 每做一次 MAC 要搬的字节从 0.071 B 降到 0.049 B ⇒ **投影
