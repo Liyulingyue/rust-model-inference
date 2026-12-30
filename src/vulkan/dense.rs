@@ -621,12 +621,19 @@ impl UploadedBuffers {
     /// The transposed Q8_0 layout is a permutation of the input, so it is
     /// written straight into the device buffer instead of being staged in
     /// a second host buffer and copied over.
+    ///
+    /// The buffer is **device-local**. A host-visible allocation is system
+    /// memory on a discrete GPU, and the kernel would read the weight over
+    /// PCIe -- which is slower than the layout saves: the transposed layout
+    /// reads the weight at 420 GB/s from the device's own memory against
+    /// 16 GB/s from the host's. On a device with unified memory the two
+    /// are the same memory, so nothing changes there.
     pub(crate) fn upload_filled(
         &mut self,
         size: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<GpuBuffer, VulkanError> {
-        let buffer = unsafe { self.context.upload_static_filled(size, fill)? };
+        let buffer = unsafe { self.context.upload_device_static_filled(size, fill)? };
         self.values.push(buffer);
         Ok(buffer)
     }

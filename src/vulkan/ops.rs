@@ -1536,14 +1536,69 @@ pub(crate) fn dense_projection_layout(
     n_in: usize,
     n_out: usize,
 ) -> GpuWeightLayout {
-    if format == GpuWeightFormat::Q8_0
-        && context.supports_integer_dot_product()
-        && n_out >= 4096
-        && n_in >= 1024
-    {
+    if format != GpuWeightFormat::Q8_0 || !context.supports_integer_dot_product() {
+        return GpuWeightLayout::Native;
+    }
+    // `RMI_VULKAN_DENSE_TRANSPOSED=0|1` overrides the choice, for the A/B
+    // measurement: 0 never uses the transposed layout, 1 always does.
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_TRANSPOSED")
+            .ok()
+            .map(|value| value != "0")
+    });
+    match forced {
+        Some(true) => GpuWeightLayout::Transposed,
+        Some(false) => GpuWeightLayout::Native,
+        None => dense_projection_layout_for(context.device_name(), format, n_in, n_out),
+    }
+}
+
+/// The layout a dense projection reads its weight in, by device and shape.
+///
+/// The pure part of [`dense_projection_layout`]: the device's name and the
+/// projection's shape decide it, so it can be pinned by a test that needs
+/// no device.
+pub(crate) fn dense_projection_layout_for(
+    device: &str,
+    format: GpuWeightFormat,
+    n_in: usize,
+    n_out: usize,
+) -> GpuWeightLayout {
+    if format != GpuWeightFormat::Q8_0 {
+        return GpuWeightLayout::Native;
+    }
+    if n_out >= default_transposed_columns(device) && n_in >= 1024 {
         GpuWeightLayout::Transposed
     } else {
         GpuWeightLayout::Native
+    }
+}
+
+/// The output-row count from which the transposed Q8_0 layout wins.
+///
+/// The transposed layout turns the weight reads into one contiguous run per
+/// warp, so it pays off once the projection is wide enough for that run to
+/// be worth more than the rows the warp does not need. **Where that is
+/// depends on the device**:
+///
+/// | device | the native layout wins up to | the transposed one wins from |
+/// |---|---|---|
+/// | NVIDIA GeForce RTX 3060 Ti | 4096 columns | 8192 columns |
+/// | the aarch64 box | 4095 columns | 4096 columns |
+///
+/// The 3060 Ti's native layout falls off a cliff between 16384 and 32768
+/// output rows (114 GB/s → 23 GB/s) while the transposed one keeps
+/// climbing (284 → 342 GB/s) ⇒ **there the transposed one is 15× faster**.
+/// At 4096 columns the native layout is still ahead (110 against 83 GB/s),
+/// so the crossing is at 8192.
+///
+/// A device nobody measured keeps the rule that was there before the table
+/// existed: 4096 columns.
+fn default_transposed_columns(device: &str) -> usize {
+    match device {
+        "NVIDIA GeForce RTX 3060 Ti" => 8192,
+        _ => 4096,
     }
 }
 
@@ -22369,6 +22424,67 @@ mod tests {
                     unsafe { context.destroy_buffer(&buffer) };
                 }
             }
+        }
+    }
+
+    /// The dense projection's weight layout, as a table.
+    ///
+    /// The transposed layout reads the weight faster once the projection is
+    /// wide enough, and **where that is depends on the device** (the
+    /// 3060 Ti's native layout falls off a cliff at 16384 output rows, the
+    /// aarch64 box's does not). The table is pinned here so that a changed
+    /// number is a changed test, not a silent re-route on someone's
+    /// machine.
+    #[test]
+    fn the_transposed_layout_is_chosen_by_shape() {
+        use super::GpuWeightFormat;
+        use super::{dense_projection_layout_for, GpuWeightLayout};
+        const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const UNMEASURED: &str = "Some Device Nobody Measured";
+        // The 3060 Ti: the native layout wins up to 4096 output rows
+        // (110 GB/s against the transposed layout's 83) and the transposed
+        // one wins from 8192 on (161 GB/s against 114).
+        assert_eq!(
+            dense_projection_layout_for(DISCRETE, GpuWeightFormat::Q8_0, 1024, 4096),
+            GpuWeightLayout::Native
+        );
+        assert_eq!(
+            dense_projection_layout_for(DISCRETE, GpuWeightFormat::Q8_0, 1024, 8192),
+            GpuWeightLayout::Transposed
+        );
+        // The vocabulary projection's shape: 248320 output rows.
+        assert_eq!(
+            dense_projection_layout_for(DISCRETE, GpuWeightFormat::Q8_0, 1024, 248320),
+            GpuWeightLayout::Transposed
+        );
+        // A narrow input stays native: the transposed layout's run is not
+        // worth more than the rows the warp does not need.
+        assert_eq!(
+            dense_projection_layout_for(DISCRETE, GpuWeightFormat::Q8_0, 512, 248320),
+            GpuWeightLayout::Native
+        );
+        // A device nobody measured keeps the rule that was there before the
+        // table existed.
+        assert_eq!(
+            dense_projection_layout_for(UNMEASURED, GpuWeightFormat::Q8_0, 1024, 4096),
+            GpuWeightLayout::Transposed
+        );
+        assert_eq!(
+            dense_projection_layout_for(UNMEASURED, GpuWeightFormat::Q8_0, 1024, 4095),
+            GpuWeightLayout::Native
+        );
+        // The other formats have no transposed kernel.
+        for format in [
+            GpuWeightFormat::F32,
+            GpuWeightFormat::F16,
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert_eq!(
+                dense_projection_layout_for(DISCRETE, format, 1024, 248320),
+                GpuWeightLayout::Native,
+                "{format:?} has no transposed kernel"
+            );
         }
     }
 
