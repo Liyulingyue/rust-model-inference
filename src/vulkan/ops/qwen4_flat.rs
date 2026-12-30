@@ -977,14 +977,14 @@ mod vocab_probe {
         f32_region, region, BatchedLinearLayout, BatchedLinearRuntime, GpuWeightLayout,
     };
     use super::*;
-    use crate::compute::ComputePolicy;
     use crate::vulkan::VulkanContext;
 
+    /// The device, forced.
+    ///
+    /// `ComputePolicy::Auto` picks the CPU on a software device (Lavapipe),
+    /// and this probe needs the device to compare the two layouts on it.
     fn context() -> &'static VulkanContext {
-        ComputePolicy::Auto
-            .context()
-            .unwrap()
-            .expect("requires Vulkan device")
+        crate::vulkan::leaked_test_context()
     }
 
     /// One Q8_0 matrix of `n_in` by `n_out` elements.
@@ -1100,10 +1100,22 @@ mod vocab_probe {
     fn the_vocabulary_projection_in_its_two_layouts() {
         let context = context();
         let rows = 1usize;
-        for (n_in, n_out, label) in [
-            (1024usize, 248320usize, "Qwen3.5-0.8B"),
-            (2048, 151936, "Qwen4-35B-A3B"),
-        ] {
+        // The shapes are the two models' vocabulary matrices, unless the
+        // caller asks for one of its own: the rule that picks the layout
+        // is by shape, so the rule needs the numbers around the crossing.
+        let shapes: Vec<(usize, usize, &str)> = match (
+            std::env::var("RMI_VOCAB_N_IN").ok(),
+            std::env::var("RMI_VOCAB_N_OUT").ok(),
+        ) {
+            (Some(n_in), Some(n_out)) => {
+                vec![(n_in.parse().unwrap(), n_out.parse().unwrap(), "custom")]
+            }
+            _ => vec![
+                (1024usize, 248320usize, "Qwen3.5-0.8B"),
+                (2048, 151936, "Qwen4-35B-A3B"),
+            ],
+        };
+        for (n_in, n_out, label) in shapes {
             let weight = q8_matrix(n_in, n_out, 1);
             let input: Vec<f32> = (0..n_in).map(|i| (0.31 * i as f32).sin()).collect();
             let bytes = n_out * n_in / 32 * 34;
