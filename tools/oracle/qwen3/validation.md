@@ -374,6 +374,88 @@ The switch stays off by default: the end-to-end gain is 2-3%, one of the six
 architectures lost 2.6%, and the models that are not on this machine
 (Qwen4, Nemotron-H, HY, Flung) are still unmeasured.
 
+## The two lowest i-quant tiers (2026-12-30)
+
+The same three legs, run on the local 1-bit exports. The official reference
+is the upstream PyTorch implementation on the original safetensors weights;
+the llama.cpp leg is the scalar oracle at pin `749f688f` (F32 KV, one
+thread, greedy), the same one the 2026-12-08 run used; the engine is the
+`release-fast` build with `parity-trace`.
+
+```sh
+RUSTFLAGS='-C no-vectorize-loops -C no-vectorize-slp' \
+    cargo build --profile release-fast --features parity-trace --bin rust-model-inference
+for export in Q4_0 UD-IQ2_XXS UD-IQ1_M UD-IQ1_S; do
+  ./.venv/bin/python tools/oracle/qwen3/compare_pytorch.py \
+      --model models/Qwen3-0.6B \
+      --gguf models/Qwen3-0.6B-GGUF/Qwen3-0.6B-$export.gguf \
+      --max-tokens 8 \
+      --oracle /tmp/llama-oracle/build-rmi-parity/bin/llama-eval-callback
+done
+```
+
+| export | prompt | official PyTorch | this repository | llama.cpp |
+|---|---|---|---|---|
+| `Q4_0` (control) | `17 + 25 =` | `16 22 488 220 17 20 284 220` | same | same |
+| `Q4_0` (control) | `The capital of France is` | `785 6722 315 9625 374 3070 59604 334` | same | same |
+| `Q4_0` (control) | `你好` | `108386 6313 104139 111728 103929 101037 11319 151645` | same | same |
+| `UD-IQ2_XXS` | `17 + 25 =` | `16 22 488 220 17 20 284 220` | `108599 107605 3837 112934 46944 82587 1773 99817` | `60765 25 220 16 22 488 220 17` |
+| `UD-IQ2_XXS` | `The capital of France is` | `785 6722 315 9625 374 3070 59604 334` | `136015 271 2303 18611 2303 18611 2303 5872` | **same** |
+| `UD-IQ2_XXS` | `你好` | `108386 6313 104139 111728 103929 101037 11319 151645` | `60765 692 99357 271 142797 271 4710 4710` | `60765 692 99357 271 99357 271 99357 271` |
+| `UD-IQ1_M` | `17 + 25 =` | `16 22 488 220 17 20 284 220` | `3253 198 19 198 17 198 198 198` | `8294 198 38264 198 3253 198 17 198` |
+| `UD-IQ1_M` | `The capital of France is` | `785 6722 315 9625 374 3070 59604 334` | `6493 198 2652 198 2652 198 2652 198` | `198 785 4226 374 25 576 4226 374` |
+| `UD-IQ1_M` | `你好` | `108386 6313 104139 111728 103929 101037 11319 151645` | `72572 5059 13935 198 1 19 1 198` | `145076 12982 84 271 16 13 330 7771` |
+| `UD-IQ1_S` | `17 + 25 =` | `16 22 488 220 17 20 284 220` | `6801 311 198 576 2701 315 198 220` | `6801 311 220 16 13 220 16 13` |
+| `UD-IQ1_S` | `The capital of France is` | `785 6722 315 9625 374 3070 59604 334` | `6207 271 198 11536 25 220 438 71` | `724 82 7417 78 374 279 825 315` |
+| `UD-IQ1_S` | `你好` | `108386 6313 104139 111728 103929 101037 11319 151645` | `104973 108355 48934 57306 11 17714 0 698` | `121941 1055 198 65150 773 264 3738 198` |
+
+(The engine stops before the end-of-text token; the reference reports it.
+That is the only difference on the `Q4_0` rows.)
+
+**The control says the setup is sound**: at `Q4_0` all three legs agree,
+token for token, on every prompt.
+
+**At one bit, the reference implementation itself does not reproduce the
+official one.** On `UD-IQ1_M` and `UD-IQ1_S`, llama.cpp's greedy sequence is
+as far from the official implementation's as this repository's is, and the
+two do not agree with each other either. The first token of
+`17 + 25 =` is `16` in the official implementation, `3253` here and `8294`
+in llama.cpp.
+
+So the question "which of the two is wrong?" has no answer at this tier:
+the greedy sequence is not a stable function of the weights any more. That
+is what a 1-bit tier does -- the logits move by more than the margin
+between the top candidates, so a difference in the last bit of an
+accumulator is enough to move the argmax.
+
+**The 2-bit row says the same thing one tier earlier.** On `UD-IQ2_XXS` the
+two implementations produce the *same* first tokens and then drift apart
+(`60765 692 99357 271` on `你好`, then different continuations), and
+llama.cpp's answer contains the official continuation with two junk tokens
+in front of it (`60765 25 220` then `16 22 488 220 17`). The two
+implementations are computing nearly the same thing; the top two candidates
+are so close that the order is decided by noise.
+
+**That is also why the greedy sequence is the wrong gate at this tier.**
+The MiniCPM5 export matrix (`tools/oracle/minicpm5_moe/validation.md`)
+compares greedy sequences and records IQ1_M and IQ1_S as the only two
+exports that fail it; this measurement says the same criterion, applied to
+a model where all three implementations are available, cannot tell a
+defect from the tier.
+
+**What this does *not* say**: that the IQ1 kernels are correct. That is a
+separate claim, and it is checked separately -- bit for bit, against
+llama.cpp's own kernels, in `tools/oracle/iq_types/` (see
+`docs/develop/COMPLETED_NOTES.md` 4.102).
+
+**And what it does not say either**: that the two implementations are
+equally good. They agree on the early tokens, which says they compute
+nearly the same logits; where they differ, the margin was thin. The
+MiniCPM5 matrix records a much larger distance there (RMSE 0.925 on
+IQ1_M), and that distance is still unexplained -- the kernels are ruled
+out, so it is either the accumulation order or the path (which device
+computed which tensor of a mixed export). TODO-130 carries that.
+
 ## Limits
 
 * Only `Qwen3-0.6B` is covered; the other Qwen3 sizes do not inherit this

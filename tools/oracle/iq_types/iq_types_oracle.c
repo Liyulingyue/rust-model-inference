@@ -22,6 +22,7 @@
 // lays it out.
 
 #include "ggml.h"
+#include "ggml-cpu.h"
 
 // The dot products are internal to ggml-cpu; this is where they are declared.
 #include "ggml-cpu/quants.h"
@@ -47,6 +48,13 @@ static void read_exact(void * dst, size_t n) {
 }
 
 int main(void) {
+    // The x86 vec_dot kernels are chosen by `ggml_cpu_init()`: without it the
+    // CPU features are not probed and the kernel returns zero. The harness
+    // used to skip this call, so every comparison it produced was "the
+    // oracle says 0" -- which reads as "the repository is wrong" and is
+    // nothing of the kind.
+    ggml_cpu_init();
+
     uint32_t kind = 0;
     uint32_t nb = 0;
     read_exact(&kind, sizeof(kind));

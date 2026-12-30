@@ -762,9 +762,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （决策等价 + 分布距离有界）这两个是**唯一没过的导出**。
       **线索**：IQ1_M 那一步参考的 margin 是 0.9867（本仓库把参考的选择排在第 3）
       ⇒ 不是并列约定不同，是分布真的不同。
-      **要做什么**：① 用 `parity-trace` 定位从第几层开始分叉；② 看 i-quant 1-bit
-      的 scale 解码与专家权重误差；③ 修不了就把 IQ1_M / IQ1_S 在
-      `SUPPORTED_MODELS.md` 的「当前覆盖」列里去掉。详见 TODO-130。
+      **2026-12-30 排除掉的那一半**：IQ1_M / IQ1_S 的 **kernel 不是原因** ——
+      CPU 点积与 llama.cpp **逐位相同**（七个 IQ 类型全部）、dequant 逐位相同、
+      Vulkan 的 IQ1 matmul 与 CPU 逐位相同、激活的 q8_K 量化与 upstream 的
+      signed 契约一致、导出走的又是 llama.cpp 自己的 `llama-quantize` ⇒ ⇒ ⇒
+      而本机 Qwen3-0.6B 的 1 bit 导出上 **llama.cpp 自己也不复现官方实现**
+      （见 [Qwen3 验证](../tools/oracle/qwen3/validation.md#the-two-lowest-i-quant-tiers-2026-12-30)）
+      ⇒ ⇒ ⇒ ⇒ **剩下的问题变成**：kernel 都没错，那 0.925 的 RMSE 是从哪来的。
+      **要做什么**：① 在 M4 上记下**参考自己在 1 bit 上的行为**（同一份文件、
+      同一句提示，llama.cpp 的贪心序列 vs 它自己在 F16 导出上的）—— 若参考自己也
+      翻 ⇒ 贪心序列这一档**不适用**，判据要换成分布口径；② 若参考不翻而本仓库翻 ⇒
+      才是缺陷 ⇒ 用 `parity-trace` 定位分叉层，**重点看混档导出在常驻 Vulkan 上
+      每个张量走了哪条路**；③ 文档侧已按「修不了就摘掉」办妥：IQ1_M / IQ1_S
+      不在 `SUPPORTED_MODELS.md` 的「当前覆盖」列里，`docs/MODEL_LIST.md` 已注明
+      这两档未验证。详见 TODO-130。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -5341,9 +5352,10 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 
-**现状**（2026-12-17 审阅 #359、改门禁口径时记下）：把 MiniCPM5 的全词表门禁
-分成两档之后（见 `tools/oracle/minicpm5_moe/validation.md#gate-policy`），28 个
-本地打包导出里 **26 个**满足「分发等效」，**两个**不满足：
+**现状**（2026-12-30 更新；原始记录是 2026-12-17 审阅 #359、改门禁口径时记下）：
+把 MiniCPM5 的全词表门禁分成两档之后（见
+`tools/oracle/minicpm5_moe/validation.md#gate-policy`），28 个本地打包导出里
+**26 个**满足「分发等效」，**两个**不满足：
 
 | 导出 | 本仓库 | 参考 | RMSE | 余弦 | 参考胜者的名次 |
 |---|---|---|---:|---:|---:|
@@ -5352,6 +5364,32 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 
 （CPU 聊天扫过里 IQ1_M 同样翻转，RMSE 0.992517、余弦 0.954780；IQ1_S 在那次匹配，
 只有常驻 Vulkan 那次不一致。）
+
+**2026-12-30：kernel 这一层排除掉了**。IQ1_M / IQ1_S 的 **CPU 点积与 llama.cpp
+逐位相同**（七个 IQ 类型全部过，`tools/oracle/iq_types/`），**dequant 逐位相同**
+（新增的 `iq_dequant_oracle`，iq1_s 与 iq1_m 各 16384 个元素全对），**Vulkan 的
+IQ1 matmul 与 CPU 逐位相同**（`src/vulkan/matmul_iq.rs` 的真权重测试本来就覆盖
+这两个类型），**激活的 q8_K 量化与 upstream 的 signed 契约一致**，导出走的又是
+llama.cpp 自己的 `llama-quantize`（权重字节与参考相同）⇒ ⇒ ⇒ **那 0.925 的 RMSE
+不可能来自 IQ1 的 kernel** ⇒ ⇒ ⇒ ⇒ 问题换了一个：**kernel 都没错，差是从哪来的。**
+
+**2026-12-30：本地复现（Qwen3-0.6B，本机有的 1 bit 导出）**。三条腿：官方 PyTorch
+（原始 safetensors，fp32）/ 本仓库 / llama.cpp，提示 `17 + 25 =`：
+
+| 导出 | 官方 PyTorch | 本仓库 | llama.cpp |
+|---|---|---|---|
+| `Q4_0`（对照） | `16 22 488 220 17 20 284 220` | 相同 | 相同 |
+| `UD-IQ2_XXS`（2 bit 对照） | `16 22 488 220 17 20 284 220` | `108599 107605 3837 112934 46944 82587 1773 99817` | `60765 25 220 16 22 488 220 17` |
+| `UD-IQ1_M` | `16 22 488 220 17 20 284 220` | `3253 198 19 198 17 198 198 198` | `8294 198 38264 198 3253 198 17 198` |
+| `UD-IQ1_S` | `16 22 488 220 17 20 284 220` | `6801 311 198 576 2701 315 198 220` | `6801 311 220 16 13 220 16 13` |
+
+⇒ ⇒ ⇒ **对照组三条腿全同** ⇒ ⇒ ⇒ **1 bit 的两档，llama.cpp 自己也不复现官方
+实现**，本仓库与 llama.cpp 之间也不相同 ⇒ ⇒ ⇒ ⇒ ⇒ **在 1 bit 这一档，贪心序列
+不是权重的稳定函数** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **拿贪心序列当判据，分不出「有缺陷」和
+「这一档就是这么粗」** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ （2 bit 那一行把同一件事提前一档说清楚了：
+两条腿**前几个 token 相同**、随后才漂开 ⇒ ⇒ 也就是说两个实现算的是差不多同一个
+东西，是前两名的差距小到由噪声决定 ⇒ ⇒） （完整记录见
+`tools/oracle/qwen3/validation.md`。）
 
 **为什么这不是「口径」问题**：门禁对「翻转」的豁免只有一种情形 —— **参考自己就没把
 它的前两名分开**（margin ≤ 逐值容差的十倍）。IQ1_M 那一步的参考 margin 是 **0.9867**
@@ -5363,13 +5401,15 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 Q4_K_M、Q5_K_M、Q6_K、Q8_0 这些主流档 ⇒ 缺口是窄的，但它是**真的**。
 
 **要做什么**：
-① 用仓库现成的 `parity-trace`（`--features parity-trace,vulkan` +
-`RMI_GPU_DISPATCH_TRACE=2`）定位从第几层开始分叉 —— `device.rs` 里的
-`minicpm5_moe.*` 检查点会逐层记下 Q/K/V、门控输出和路由分数；
-② 看 i-quant 1-bit 的 scale 解码（`dequantize_row_iq1_s` / `iq1_m`）与专家权重的
-实际误差 —— 1 bit 的量化台阶在这一档上是否本来就大到能翻 token；
-③ 修不了就把 IQ1_M / IQ1_S 从 `docs/develop/SUPPORTED_MODELS.md` 的「当前覆盖」
-列里去掉，并在 `docs/MODEL_LIST.md` 里注明这两档未验证。
+① 在 M4 上记下**参考自己在 1 bit 上的行为**：同一份导出、同一句提示，llama.cpp 的
+贪心序列 vs 它自己在 F16 导出上的贪心序列 ⇒ 若参考自己也翻 ⇒ 这一档的判据要换
+成分布口径（RMSE / 余弦 vs **同一个实现**的 F16 导出），而不是贪心相等；
+② 若参考不翻而本仓库翻 ⇒ 那才是缺陷 ⇒ 用 `parity-trace` 定位分叉层，**重点看
+混档导出在常驻 Vulkan 上每个张量走了哪条路**（kernel 已排除 ⇒ 嫌疑在路径，
+不在算术）；
+③ 文档侧已按「修不了就摘掉」办妥：IQ1_M / IQ1_S 不在
+`docs/develop/SUPPORTED_MODELS.md` 的「当前覆盖」列里，`docs/MODEL_LIST.md`
+注明这两档未验证。
 
 **顺带**：按新口径**重跑一次**全部导出与 BF16 —— 记录里没有 BF16 的余弦，所以
 它在新口径下的判定还缺一个数（BF16 的决策与参考一致，RMSE 对 stock 是 0.14815）。

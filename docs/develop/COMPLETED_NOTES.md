@@ -7121,3 +7121,67 @@ aarch64, an SSE2 oracle on x86-64」⇒ ⇒ ⇒ 而它的 README 说得很清楚
 `tools/oracle/lfm2moe/build_lfm2moe_oracle.sh`、`scripts/oracle_scalar_audit.py`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/TODO.md`
 （名单由 2 改成 1 ✓）。
+
+### 4.102 那把逐位对照的尺子**一直是坏的**：oracle 少了一句 `ggml_cpu_init()`，于是每一次比较都是「参考说 0」
+
+TODO-130 说 IQ1_M / IQ1_S 的贪心序列与参考不同 ⇒ 要查 ⇒ 而仓库里**已经有**一把
+逐位对照的尺子：`tools/oracle/iq_types/iq_types_oracle.c`（它链 llama.cpp 的
+kernel，把同一批 super-block 分别推过参考与本仓库的 AVX2/NEON 端口，要求 f32
+的位相同）⇒ ⇒ ⇒ 拿它来查就行了 ⇒ ⇒ ⇒
+
+⇒ **它对任何输入都回答 0** ⇒ ⇒ ⇒ 而仓库那一侧给出 113.89209 ⇒ ⇒ ⇒
+
+⇒ **根因**：x86 上 ggml 把 f16 转 f32 走**查表**（`ggml_table_f32_f16`，256 KB），
+那张表是 `ggml_cpu_init()` 填的 ⇒ ⇒ **没调它 ⇒ 每个 f16 都读成 0** ⇒ ⇒ 而这七个
+IQ 类型**每一个**都用 f16 的块 scale ⇒ ⇒ ⇒ **整条点积被乘成 0** ⇒ ⇒ ⇒
+
+⇒ 而且它失败的样子是**冤枉人**的：
+
+```text
+assertion `left == right` failed: iq2_xxs: AVX2 must match llama.cpp oracle bit-for-bit
+  left: 1122224320
+ right: 0
+```
+
+⇒ 读起来像「仓库的 kernel 错了」⇒ 而错的是**尺子** ⇒ ⇒ ⇒ 而且这条测试是
+`#[ignore]` 的 ⇒ **CI 从来没跑过它** ⇒ ⇒ ⇒ ⇒ 「我们和 llama.cpp 逐位一致」这句话
+**从来没有被验证过** ⇒ ⇒ ⇒
+
+⇒ **修好之后**（补一句 `ggml_cpu_init()`）：七个类型**全部**逐位一致 ✓
+（iq2_xxs `42e3c8c0`、iq1_s `4405d34e`、iq1_m `c5fa6dd8` …）⇒ ⇒ ⇒
+
+⇒ ⇒ **顺带补上一件没人比过的事**：**dequant 之前根本没有对过** ⇒ ⇒ llama.cpp 的
+`dequantize_row_iq1_s` / `_iq1_m`（住在 ggml-quants.c，也就是 base 库里）⇒ ⇒
+新增 `iq_dequant_oracle` ⇒ ⇒ ⇒ **16384 个元素逐位一致**（iq1_s 与 iq1_m 各）✓ ⇒ ⇒ ⇒
+⇒ 这两个类型的 scale 是**藏在块里的**（IQ1_M 由四个 nibble 拼出来，IQ1_S 是 3 位
+加一个符号位）⇒ ⇒ ⇒ 读错 scale 是**系统性**错误，不是舍入差 ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ **端到端的本地复现**：本机就有 Qwen3-0.6B 的 UD-IQ1_M / UD-IQ1_S 导出 ⇒ ⇒
+三条腿（官方 PyTorch / 本仓库 / llama.cpp）⇒ ⇒ ⇒ **Q4_0 对照组三条腿全同** ✓ ⇒ ⇒ ⇒
+⇒ **1 bit 的两档：llama.cpp 自己也不复现官方实现**（`17 + 25 =` 的第一个 token：
+官方 `16`、本仓库 `3253`、llama.cpp `8294`）⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **不是本仓库的 kernel 错** ⇒ ⇒ ⇒
+⇒ ⇒ ⇒ ⇒ 而且**仓库的 GPU 路径也已经排除**：Vulkan 的 IQ1 matmul 与 CPU 逐位一致
+（`src/vulkan/matmul_iq.rs` 的真权重测试，本来就覆盖 iq1_s / iq1_m）⇒ ⇒ ⇒ ⇒ ⇒
+⇒ ⇒ ⇒ ⇒ ⇒ **2 bit 的对照组（UD-IQ2_XXS）把同一件事提前一档说清楚了**：两条腿
+**前几个 token 相同**、随后才漂开（`你好` 都是 `60765 692 99357 271`，后面各自走
+不同的路），而 llama.cpp 的答案是**官方答案前面插了两个垃圾 token**
+（`60765 25 220` 之后才是 `16 22 488 220 17`）⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **两个实现算的是
+差不多同一个东西，是前两名的差距小到由噪声决定** ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ ⇒ **教训一**：**一把没被用过的尺子不能算尺子；一把坏掉的尺子更坏 ——
+它给出的是一个看起来像结论的数**（0）⇒ ⇒ ⇒ ⇒ ⇒ 「参考说 0」这件事本身就该触发
+「尺子是不是坏了」的怀疑 ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **判据**：**oracle 的输出必须随输入变化**；
+恒定的 oracle 只能说明**它**坏了，不能说明被测的东西坏了 ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ ⇒ **教训二**：**「逐位一致」这种话，得说清楚是谁跟谁逐位一致、在哪台
+机器上、用哪个 pin** ⇒ ⇒ ⇒ 仓库里那条测试是 `#[ignore]` 的 ⇒ ⇒ ⇒ **没人跑过** ⇒ ⇒ ⇒
+⇒ ⇒ **「逐位一致」就只是一句愿望** ⇒ ⇒ ⇒ ⇒ ⇒
+
+⇒ ⇒ ⇒ ⇒ ⇒ **教训三**：**门禁的判据要跟被测的性质相称** ⇒ ⇒ ⇒ 贪心序列在 1 bit
+这一档**不是权重的稳定函数** ⇒ ⇒ ⇒ 用它当判据，分不出「有缺陷」和「这一档就是
+这么粗」⇒ ⇒ ⇒ ⇒ （1 bit 的两档因此不能算「可用」，文档里已经写明。）
+
+**关联**：`tools/oracle/iq_types/`（README 写了 `ggml_cpu_init()` 的必要性、
+两个 oracle 的分工）、`tools/oracle/qwen3/validation.md`（1 bit 的三条腿对照）、
+`src/ops/quant/mod.rs`（新增 dequant 的逐位对照）、
+`docs/develop/TODO.md`（TODO-130 改写成「kernel 已排除之后，问题是什么」）。

@@ -5209,3 +5209,152 @@ mod q8k_padding_tests {
         );
     }
 }
+
+/// The IQ1_M / IQ1_S **dequantization**, checked against llama.cpp's own
+/// `dequantize_row_iq1_m` / `dequantize_row_iq1_s` bit for bit.
+///
+/// These two types carry their scale *inside* the block: the IQ1_M
+/// super-scale is assembled out of four nibbles in the `scales` field, and
+/// the IQ1_S scale is a 3-bit field plus a sign bit in `qh`. A mis-read
+/// scale is therefore a **systematic** error, not a rounding difference --
+/// and these are the lowest two i-quant tiers, where a systematic error is
+/// large enough to flip the greedy token (TODO-130).
+///
+/// The dot products of the same two types are covered by
+/// `avx2_kq_parity::iq_avx2_matches_llama_cpp_oracle_bitwise` (x86) and by
+/// `neon_parity` (aarch64); this one covers the **dequantization**, which
+/// is what the Vulkan path falls back to (`src/vulkan/ops.rs`).
+///
+/// The harness is `tools/oracle/iq_types/iq_dequant_oracle.c`, built from the
+/// pinned llama.cpp checkout; point `RMI_LLAMA_DEQUANT_ORACLE` at it.
+#[cfg(test)]
+mod iq1_dequant_parity {
+    use super::*;
+
+    /// xorshift64* PRNG: deterministic, no external dependency; full-width
+    /// bytes so parity covers every bit pattern, not just hand-picked ones.
+    fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Pin the f16 scale of a super-block to a small positive value, so a
+    /// random payload cannot produce an Inf or NaN scale.
+    fn set_f16_scale_at(blocks: &mut [u8], off: usize) {
+        let d_bits = crate::ops::f32_to_f16(0.01 + 0.001 * (((off / 2) % 7) as f32)).to_le_bytes();
+        blocks[off] = d_bits[0];
+        blocks[off + 1] = d_bits[1];
+    }
+
+    /// IQ1_M has no `d` field; its super-scale is assembled from 4-bit
+    /// nibbles across `scales` (offset 48), so pin those bytes to a pattern
+    /// whose assembled f16 stays finite and positive.
+    fn set_iq1m_scale(blocks: &mut [u8], off: usize) {
+        let sc: [u8; 8] = [0x33, 0x33, 0x33, 0x03, 0x33, 0xC3, 0x33, 0x33];
+        blocks[off + 48..off + 56].copy_from_slice(&sc);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned llama.cpp build; run with RMI_LLAMA_DEQUANT_ORACLE=<harness path>"]
+    fn iq1_dequant_matches_llama_cpp_oracle_bitwise() {
+        let harness = match std::env::var("RMI_LLAMA_DEQUANT_ORACLE") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let cases: [(
+            &str,
+            u32,
+            usize,
+            fn(&[u8], &mut [f32]),
+            fn(&mut [u8], usize),
+        ); 2] = [
+            (
+                "iq1_s",
+                5,
+                BLOCK_IQ1_S_SIZE,
+                dequantize_row_iq1_s,
+                set_f16_scale_at,
+            ),
+            (
+                "iq1_m",
+                6,
+                BLOCK_IQ1_M_SIZE,
+                dequantize_row_iq1_m,
+                set_iq1m_scale,
+            ),
+        ];
+        let nb = 64usize;
+        for (label, kind, block_size, dequant, fix_scale) in cases {
+            let seed = 0x2026_1121_10C2_0000 ^ (kind as u64 + 1);
+            let mut blocks = prng_bytes(seed, nb * block_size);
+            for b in 0..nb {
+                fix_scale(&mut blocks, b * block_size);
+            }
+
+            // The harness reads the q8 side and ignores it, but it still has
+            // to be there: the protocol is one payload for both oracles.
+            let mut payload = Vec::with_capacity(8 + blocks.len() + nb * 292);
+            payload.extend_from_slice(&kind.to_le_bytes());
+            payload.extend_from_slice(&(nb as u32).to_le_bytes());
+            payload.extend_from_slice(&blocks);
+            for _ in 0..nb {
+                payload.extend_from_slice(&1.0f32.to_le_bytes());
+                payload.extend_from_slice(&[0u8; 256]);
+                payload.extend_from_slice(&[0u8; 32]);
+            }
+
+            use std::io::Write;
+            let mut child = std::process::Command::new(&harness)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn dequant oracle");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&payload)
+                .expect("write payload");
+            let out = child.wait_with_output().expect("wait harness");
+            assert!(out.status.success(), "{label}: harness failed");
+
+            let mut oracle_bits = Vec::with_capacity(nb * QK_K);
+            for token in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                oracle_bits.push(u32::from_str_radix(token, 16).expect("parse oracle bits"));
+            }
+            assert_eq!(
+                oracle_bits.len(),
+                nb * QK_K,
+                "{label}: oracle element count"
+            );
+
+            let mut ours = vec![0f32; nb * QK_K];
+            dequant(&blocks, &mut ours);
+            let mut mismatches = 0usize;
+            let mut first = None;
+            for (i, (a, b)) in ours.iter().zip(oracle_bits.iter()).enumerate() {
+                if a.to_bits() != *b {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some((i, *a, a.to_bits(), *b));
+                    }
+                }
+            }
+            eprintln!(
+                "{label}: {mismatches} mismatching elements out of {}",
+                nb * QK_K
+            );
+            assert_eq!(
+                mismatches, 0,
+                "{label}: dequant must match llama.cpp bit-for-bit; first mismatch {first:?}"
+            );
+        }
+    }
+}
