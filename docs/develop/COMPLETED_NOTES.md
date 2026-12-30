@@ -7251,3 +7251,54 @@ CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**
 `docs/develop/REFACTOR_PLAN.md`、`docs/develop/MODEL_ORGANIZATION.md`、
 `docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
+
+### 4.104 Intel 核显上 Z-Image 的 interleaved Q/K norm+RoPE 差 1 ULP：进位空间不是尺子，CI 上那条守卫从来没跑过
+
+roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
+`gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在 Intel 核显上真跑了并差 1 ULP，
+而它在 CI 上**每次都走「跳过」分支**（`context.is_software_icd()`，CI 的 vulkan job
+强制 lavapipe），所以既没定位过来源，也没在 CI 上真正执行过；`VULKAN.md` 里「生产规模下
+与 host 逐位一致」那句也只在作者的 NVIDIA L20 上成立过。
+
+⇒ ⇒ **根因**：shader 里的 `sqrt` 在 Intel 驱动上不是正确舍入的，比正确舍入低 1–2 ULP；
+host 侧用的是硬件正确舍入的 `sqrt`。`f32_norm.glsl` 的 `sqrt_f32` 用一次 Newton 修正
+（`fma(residual, 0.5 / root, root)`），但 SPIR-V / Vulkan 并不保证 `sqrt`、除法或
+`fma` 的舍入（除法允许约 2.5 ULP），修正项本身也会带进偏差。实测 Intel 上倒数 RMS
+`scale` 比 host 大 1 ULP，乘进归一化值后再经旋转的 `a*cos - b*sin` 相消，小的绝对误差
+在小输出上变成「好几个 ULP」。llvmpipe（lavapipe）与 host 逐位一致，`worst = 0`。
+⇒ ⇒ **「逐位一致」跨设备不可达**（至多在特定设备/驱动上成立），守卫的契约必须按
+「有依据的容差」定，而不是把某台机器的位数当契约。
+
+⇒ ⇒ **另外修正了度量本身**：最初把守卫改成按「表示步数（bit 空间 ULP）」比较，结果
+旋转后接近 0 的元素一个小绝对误差就折算成 7–8 ULP ⇒ ⇒ 指标失效，看起来像 shader
+回退。正确基准是**成对幅值**：RMS norm 的尺差是相对误差，`a*cos - b*sin` 用掉一整个
+正交对，旋转保持成对范数 `pair_norm = hypot(a, b)` ⇒ ⇒ 允许误差写成
+`16 × f32::EPSILON × pair_norm`；实测 Intel 核显最坏 **3.354** 步（生产 3840 行与
+缩小 256 行同值），留出约 4.8× 余量。V 区（shader 根本收不到第三段）仍保持**逐位**
+比较——K 基址算错只会在这里显形。
+
+⇒ ⇒ **shader 归一并进守卫**：两个 kernel 的 norm 体复制了同一段序列 Kahan
+reduction，本 PR 把共享部分提到 `shaders/glsl/qk_norm_common.glsl`，两个 `.comp` 都
+`#include` 它（`qk_norm_rope_interleaved.comp` 原先自己内联了倒数 Newton），
+`qk_norm_rope.comp` 路径仍逐位一致。`.spv` 与 `manifest.sha256` 由
+`scripts/vulkan-shaders.sh update` 重生成，`check` 绿。
+
+⇒ ⇒ **CI 上真会执行的位置**：保留生产形状测试（真加速器，软件 ICD 跳过），新增同样
+夹具的缩小形状测试 `gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape`
+（256 行，arena 装得下 lavapipe 的 `maxStorageBufferRange`，不走跳过分支），并在
+`.github/workflows/ci.yml` 的 vulkan job 里显式加一步用 lavapipe 跑它。本机
+lavapipe 上实测 `bit differences: 0, worst 0.000 epsilon steps`。
+
+**教训一**：**「逐位一致」前面要写清哪台设备、哪个驱动**；SPIR-V 的浮点精度只到
+「若干 ULP」，把位相等当跨设备契约迟早会红，且红在别人机器上时很难复现。
+
+**教训二**：**度量选错了，看到的「回退」可能是尺子的错**。近零值的 bit-space ULP 会把
+相消放大到失真；先问「误差的自然尺度是什么」（这里是对向量幅值），再定容差。
+
+**教训三**：**守卫在 CI 上必须能走到断言**。`if software_icd { return }` 让这一步在
+CI 上永远是绿的，等于没有门；缩小形状的等价夹具才是让 CI 真跑的办法。
+
+**关联**：`shaders/glsl/qk_norm_common.glsl`、`shaders/glsl/qk_norm_rope.comp`、
+`shaders/glsl/qk_norm_rope_interleaved.comp`、`src/models/diffusion/z_image/dit.rs`
+（`QK_NORM_EPSILON_STEPS` 与两条守卫）、`.github/workflows/ci.yml`（vulkan job）、
+`docs/develop/VULKAN.md`。

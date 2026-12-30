@@ -888,6 +888,17 @@ jobs:
       # the device path stays usable, so its bounds need a test.
       - name: Model contract bounds
         run: cargo test --locked --features vulkan --lib model_contract_tests
+      # Z-Image's fused interleaved Q/K norm + RoPE: production shape needs a
+      # real accelerator (the arena is past Lavapipe's maxStorageBufferRange),
+      # so the guard was always skipped here. The reduced 256-row fixture fits
+      # and holds on Lavapipe to the bits; on Intel's integrated graphics the
+      # device `sqrt` is off by 1 ULP and the rotated pair stays within
+      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.104.
+      - name: Z-Image interleaved Q/K norm+RoPE agrees with the host chain on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape -- --nocapture
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its

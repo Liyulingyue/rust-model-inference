@@ -1078,7 +1078,8 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       2379 passed / 1 failed / 371 ignored），**失败集合逐轮完全相同**；
       两个记录在案的测试与两条回归测试 **5/5 轮全绿**。那唯一一条失败是
       `z_image::dit::gpu_interleaved_qk_norm_rope_…` —— 在 Intel 核显上它真跑了并差
-      1 ULP，是**另一条**新问题（见下面那条），不是 flaky。CI 侧：vulkan job 里
+      1 ULP，是**另一条**新问题（已结案，见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.104），
+      不是 flaky。CI 侧：vulkan job 里
       「全量 vulkan 套件」那一步是 2026-12-12 的 #367（`539d7ccf`）加的
       （`.github/workflows/ci.yml:558`），从那以后 **6 轮该 job 全绿**。
       其余四步：① 枚举结果是**空的**（空枚举 ≠ 没有 flaky）；④ CI 现在有 8 个 job，
@@ -1160,38 +1161,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
       的门槛是别的（权重、显存、机器时间），与本条无关。
 
-- [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
-      而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
-      `models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`
-      断言设备上的交错 Q/K norm+RoPE 与 host 链**逐位相同**（并断言 V 未被触碰——
-      V 被写坏是 K 基址算错的唯一可观测信号，见
-      [`VULKAN.md`](VULKAN.md) 的「行跨度与行内 span 是两个数」）。
-      **它只在 `context.is_software_icd()` 时跳过**
-      （`src/models/diffusion/z_image/dit.rs:2808`），而 **CI 的 vulkan job 强制
-      lavapipe**（`.github/workflows/ci.yml:560-561`）⇒ **这条守卫在 CI 上每次都走的是
-      「跳过」分支，从来没被真正执行过**；它也不在任何 CI 过滤器里（`ci.yml` 全文无
-      `interleaved_qk_norm_rope`）。
-      本机（Core Ultra 5 125H，**Intel 核显**，非软件 ICD）实测**失败**：
-      `rows=3840 heads=30 dim=128`，发散行 `[768, 771, 772, 773, 774, 775, 776, 778]`，
-      got `-1.2289251` vs expected `-1.2289249`（**1 ULP 级**，相对误差 ~2e-7）。
-      A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 且**通过**；
-      不设 ⇒ **失败**。
-      ⇒ [`VULKAN.md`](VULKAN.md) 记的「在生产规模下与 host 逐位一致」目前只在作者的
-      NVIDIA L20 上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
-      （候选：shader 的 fused multiply-add 与 host 链的舍入顺序不同——与
-      `VULKAN.md` 里「数学等价写法差 1 ulp 也会破坏位对齐」那条同类）。
-      **待办**：① 定位这 1 ULP 的来源（先对 host 链与 shader 的 FMA / 除法写法）；
-      ② 定契约：要么把守卫放宽成 ULP 窗口并在注释里写明依据，要么把 shader 改到逐位；
-      ③ 给这条守卫一个**在 CI 上真会执行**的位置（软件 ICD 上它必然跳过 ⇒ 需要一条
-      不依赖 `is_software_icd()` 的等价检查，或者明确写下「这条守卫只在真加速器上
-      有效，CI 不覆盖」）。
-      **需要复核**：
-      - **需要在一块非 Intel 核显的设备上复核那 1 ULP** —— 本机只有 **Intel 核显**与
-        **lavapipe** 两个 ICD，发散可能与实现有关。复核方式：在独显（NVIDIA/AMD）上跑
-        同一条测试，看发散是「Intel 核显特有」还是「通用」。
-      - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
-        那句话很可能**只在作者的 NVIDIA L20 上验过**，在别的设备上从未被检验过
-        ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
       缺的是 **TTS 家族的「档位之间怎么排」**：这类模型的输出是波形，而帧数 / RMS /
