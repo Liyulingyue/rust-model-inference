@@ -2,7 +2,7 @@
 
 [有道发布的模型](https://huggingface.co/netease-youdao/Confucius4-T3PO)接收文字片段。每次推理可以等待更多原文，也可以提交一段译文。输入可以是上游 ASR 已经确认的增量文字。语音识别、改写上一段输入、术语表和朗读不在这个解码器的范围内。
 
-当前状态为 **Experimental**。优先使用[官方 Q5_K_M](https://huggingface.co/netease-youdao/Confucius4-T3PO-GGUF) 和 `--kv-cache f32`。各精度的运行记录和残留误差见[验证记录](../../tools/oracle/confucius4_t3po/validation.md)。
+当前状态为 **Experimental**。优先使用[官方 Q5_K_M](https://huggingface.co/netease-youdao/Confucius4-T3PO-GGUF) 和 `--kv-cache f32`。各精度的运行记录和误差分析见[验证记录](../../tools/oracle/confucius4_t3po/validation.md)。
 
 ## 快速运行
 
@@ -78,9 +78,11 @@ SSE 逐段发送 `wait` 或 `translation`。最后的 `done` 事件带上新的 
 
 共享 Qwen3 会话的整图设备实现缺少本模型需要的 QKV 偏置，因此使用保留主机计算的投影接口。按 token ID 复用最长公共前缀，重新分词会改变末尾合并边界。重复提交同一段待译文字时，只有 KV 长度也一致才复用采样前的 logits。
 
+在支持 dotprod 的 ARM64 主机上，T3PO 的 Q4_K、Q5_K、Q6_K 投影将每个量化块的整数点积相加后再缩放；Vulkan 使用对应的行内核。F16 KV 使用原生半精度向量点积时，若结果溢出会用 F32 重算。CPU、Auto、严格 Vulkan 的数值门槛相同。其他架构沿用原有内核。
+
 ## 性能
 
-同机测量方法和原始时间见 [performance.json](../../tools/oracle/confucius4_t3po/performance.json)。每个设备投影都要跨主机和设备传递输入、输出，单 token 解码时提交成本占比更高。
+下表记录相对 L2 修复前的性能。K 量化的投影调度已更改，修复后的速度需要单独测量。同机测量方法和原始时间见 [performance.json](../../tools/oracle/confucius4_t3po/performance.json)。每个设备投影都要跨主机和设备传递输入、输出，单 token 解码时提交成本占比更高。
 
 Apple M3 Max、8 线程、批量 1、F32 KV。每格为 **236 个 token 的预填充 / 随后 4 步解码** 的秒数，各取 3 次独立进程的中位数。预热文件缓存，不计加载。Q5_K_M 使用本分支早期构建，Q4_0 使用批量投影优化后的构建。测试机还有其他计算负载，换页会显著影响时间，请结合原始三轮读数判断。
 
