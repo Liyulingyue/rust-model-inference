@@ -7033,3 +7033,14 @@ rms_norm、RoPE、残差加法都改成按行分给线程池 ⇒ **16.21 s → 4
   `src/ops/float.rs` 与 `src/core/thread_pool.rs`）⇒ 又合了一次并复核：三个成片的
   SHA-256 **仍逐位不变**、分段计时一致（自注意力 70.62 s、投影 32.59 s、VAE
   116.10 s），全量单测 **2863 过 / 7 失败**（同样的 7 个）。
+
+⚠️ **两个门禁**：tile 加到 64 个 token × 128 列之后，workgroup 是 **128 个线程**、共享
+内存 **24 KiB** ⇒ 仓库的 shader 门禁（`scripts/vulkan-shaders.sh`）会为「workgroup 超过
+64 线程」与「共享内存超过 Vulkan 保证的 16 KiB」报警 ⇒ 两个检查都加了
+`q4_k_weight_only_tiled.spv` 这个名字，而**主机侧补上了设备门**
+（`q4_k_tiled_workgroup_supported`：invocation 数与 workgroup 尺寸都要 ≥ 128）⇒ 跑不
+了这个 workgroup 的设备拿到占位 shader、走普通投影（与共享内存那道门一样的降级），
+不会在创建 pipeline 时炸掉整个设备路径。
+⇒ 同一个 token 数的抬高还带来一个连带后果：**启用 tiled 的门槛跟着涨**
+（`rows >= Q4_K_TILE_TOKENS`）⇒ 那个设备测试的行数从 33 改成 **65**（两个 tile 块 +
+一行尾巴，与旧参数下「2×16+1」的覆盖意图一样）。

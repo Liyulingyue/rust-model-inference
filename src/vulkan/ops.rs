@@ -24176,7 +24176,10 @@ mod tests {
     fn check_packed_tiles(kind: crate::GGMLType) {
         use super::*;
         let context = crate::vulkan::leaked_test_context();
-        let (tokens, width) = (33, 768);
+        // Sixty-five tokens are two tile blocks and a one-row tail, which
+        // is what the tile's token loop has to get right (the second block
+        // starts at a token base that is not zero).
+        let (tokens, width) = (65, 768);
         // Unequal output tails, including one matrix smaller than a tile.
         let cols = [65, 13, 129];
         let format = GpuWeightFormat::from_ggml_type(kind).unwrap();
@@ -24256,9 +24259,12 @@ mod tests {
         push[17] = elements as u32;
         push[11] = 129;
         push[13] = 3;
-        push[21] = 33;
+        push[21] = 65;
         let selected = |p: &[u32]| gpu.ops.tiled_weight_only_dispatch(bindings, p);
-        assert_eq!(selected(&push), Some((shader, [3, 1, 9])));
+        // Sixty-five rows are two token blocks, and the 129 columns are two
+        // column blocks, so the grid is two by one by two times the three
+        // groups.
+        assert_eq!(selected(&push), Some((shader, [2, 1, 6])));
         for index in [1, 17] {
             let mut invalid = push;
             invalid[index] /= 2;
@@ -24266,7 +24272,7 @@ mod tests {
         }
         push[21] = 15;
         assert_eq!(selected(&push), None);
-        push[21] = 16;
+        push[21] = 64;
         push[22] = 4;
         assert_eq!(selected(&push), None);
         push[22] = 0;
