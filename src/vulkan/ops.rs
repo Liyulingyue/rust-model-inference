@@ -270,6 +270,14 @@ const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
 /// the activation, so the weight bytes move while the staging waits.
 const Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_prefetch.spv");
+/// The cooperative Q4_K kernel reading the activation straight from the
+/// arena, instead of staging it in shared memory first.
+const Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_k_matmul_cooperative_direct.spv");
+/// The cooperative Q5_K kernel reading the activation straight from the
+/// arena, instead of staging it in shared memory first.
+const Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q5_k_matmul_cooperative_direct.spv");
 /// KV cache write that keeps K and V in F32 instead of rounding them to F16.
 /// Used by the Nemotron-3 Nano path, whose reference harness runs with an F32
 /// KV cache.
@@ -499,6 +507,13 @@ const Q8_MATMUL_COOPERATIVE_PREFETCH: usize = FLOAT_MATMUL_SMALL_WIDE + 2;
 ///
 /// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
 const ATTENTION_ONLINE_MULTI_F16: usize = Q8_MATMUL_COOPERATIVE_PREFETCH + 1;
+/// The cooperative Q4_K kernel without the shared-memory staging.
+///
+/// Appended at the end of the table, so every existing slot stays where it
+/// is.
+const Q4_K_MATMUL_COOPERATIVE_DIRECT: usize = ATTENTION_ONLINE_MULTI_F16 + 1;
+/// The cooperative Q5_K kernel without the shared-memory staging.
+const Q5_K_MATMUL_COOPERATIVE_DIRECT: usize = Q4_K_MATMUL_COOPERATIVE_DIRECT + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -1083,6 +1098,8 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q8_matmul_cooperative_direct",
     "q8_matmul_cooperative_prefetch",
     "attention_online_multi_f16",
+    "q4_k_matmul_cooperative_direct",
+    "q5_k_matmul_cooperative_direct",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1341,6 +1358,8 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
     Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
     ATTENTION_ONLINE_MULTI_F16_SHADER,
+    Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
+    Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1419,6 +1438,32 @@ fn q8_cooperative_prefetch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_VULKAN_Q8_COOPERATIVE_PREFETCH")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the Q4_K device projection reads the activation without staging it.
+///
+/// The cooperative kernel copies the block's 256 activation bytes into shared
+/// memory and waits for the copy before it reads the weight, so every
+/// workgroup pays a round trip per super-block before it touches the weight.
+/// The activation is one byte per element, so the copy is small and the L1
+/// already holds it: the staging buys nothing but the round trip.
+///
+/// The arithmetic is untouched -- the same activation bytes, in the same
+/// order -- so the result is bit for bit the staged kernel's.
+///
+/// **It is off by default**: the measurement is not in yet (see TODO-150),
+/// and a kernel that reads the activation in scattered sectors instead of
+/// the staged kernel's coalesced read can lose on a busy arena.
+///
+/// `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1` turns it on.
+fn kquant_cooperative_direct_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT")
             .ok()
             .map(|value| value != "0")
             .unwrap_or(false)
@@ -8348,10 +8393,25 @@ impl<'a> Qwen3Ops<'a> {
                     push[13] as usize,
                     &self.context.limits,
                 ) {
-                    pipeline = if pipeline == Q4_K_MATMUL {
-                        Q4_K_MATMUL_COOPERATIVE
-                    } else {
-                        Q5_K_MATMUL_COOPERATIVE
+                    // The unstaged cooperative kernel: the staged one copies
+                    // the activation into shared memory and waits for the
+                    // copy before it reads the weight, and that round trip
+                    // is one per super-block. The arithmetic is the same.
+                    pipeline = match pipeline {
+                        Q4_K_MATMUL => {
+                            if kquant_cooperative_direct_enabled() {
+                                Q4_K_MATMUL_COOPERATIVE_DIRECT
+                            } else {
+                                Q4_K_MATMUL_COOPERATIVE
+                            }
+                        }
+                        _ => {
+                            if kquant_cooperative_direct_enabled() {
+                                Q5_K_MATMUL_COOPERATIVE_DIRECT
+                            } else {
+                                Q5_K_MATMUL_COOPERATIVE
+                            }
+                        }
                     };
                     dispatch = grid;
                 }
@@ -18503,11 +18563,13 @@ mod tests {
     /// rather than left to a device test.
     #[test]
     fn the_k_quant_shaders_have_no_mode_switch_and_no_barrier_in_non_uniform_flow() {
-        const SHADERS: [&str; 7] = [
+        const SHADERS: [&str; 9] = [
             include_str!("../../shaders/glsl/q4_k_matmul.comp"),
             include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q4_k_matmul_cooperative_direct.comp"),
             include_str!("../../shaders/glsl/q5_k_matmul.comp"),
             include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul_cooperative_direct.comp"),
             include_str!("../../shaders/glsl/q2_k_matmul.comp"),
             include_str!("../../shaders/glsl/q3_k_matmul.comp"),
             include_str!("../../shaders/glsl/q6_k_matmul.comp"),
@@ -19040,6 +19102,16 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE_PREFETCH,
                 "q8_matmul_cooperative_prefetch",
                 Q8_MATMUL_COOPERATIVE_PREFETCH_SHADER,
+            ),
+            (
+                Q4_K_MATMUL_COOPERATIVE_DIRECT,
+                "q4_k_matmul_cooperative_direct",
+                Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
+            ),
+            (
+                Q5_K_MATMUL_COOPERATIVE_DIRECT,
+                "q5_k_matmul_cooperative_direct",
+                Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
             ),
         ];
 
@@ -20703,6 +20775,172 @@ mod tests {
         }
     }
 
+    /// The Q4_K cooperative kernel with the activation staged in shared
+    /// memory, and with it read straight from the arena.
+    ///
+    /// The staged kernel copies the block's 256 activation bytes into shared
+    /// memory and waits for the copy before it reads the weight, so every
+    /// workgroup pays a round trip per super-block before it touches the
+    /// weight. The unstaged one reads the activation where it is used. The
+    /// arithmetic is the same in both, so they have to agree bit for bit.
+    ///
+    /// Every variant is timed in the same run, and each timing is the best
+    /// of three repeats: the spread between two runs of the same code is
+    /// large enough that a comparison across runs would decide nothing.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn kquant_cooperative_activation_staging_variants() {
+        use super::GpuWeightFormat;
+        use super::*;
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            for (width, outputs) in [
+                (1024usize, 1024usize),
+                (1024, 3072),
+                (3072, 1024),
+                (1024, 4096),
+            ] {
+                kquant_cooperative_staging(format, width, outputs);
+            }
+        }
+    }
+
+    /// Time the cooperative Q4_K kernel's two ways of reading the activation.
+    fn kquant_cooperative_staging(format: super::GpuWeightFormat, width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(format, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+        // The activation is the Q8_K one the K-quant kernels read: one byte
+        // per element, and one F32 scale per 256-element block.
+        let codes: Vec<u8> = (0..width).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let packed: Vec<f32> = codes
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(
+            layout.scales,
+            &(0..width / 256)
+                .map(|index| 0.25 + (index % 7) as f32 * 0.125)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+            .unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            ROWS,
+            width,
+        )
+        .unwrap();
+        // The cooperative dispatch: eight lanes per output row.
+        let grid = matmul_dispatch(
+            outputs.div_ceil(8),
+            ROWS,
+            push[13] as usize,
+            &context.limits,
+        )
+        .unwrap();
+        // The weight bytes the kernel reads: one block per 256 elements of
+        // every output row.
+        let (_, block_bytes, _) = format.layout();
+        let bytes = width * outputs * block_bytes / 256;
+        let mut report = Vec::new();
+        let mut baseline: Option<Vec<f32>> = None;
+        // The two variants are timed **alternately**, and each variant's time
+        // is the best of its repeats. Timing one variant to the end and then
+        // the other would let a clock that moves during the run decide the
+        // comparison -- and this box's clock moves by a factor of two when
+        // the desktop compositor wakes up.
+        let variants = [
+            (
+                "staged",
+                if format == GpuWeightFormat::Q4_K {
+                    Q4_K_MATMUL_COOPERATIVE
+                } else {
+                    Q5_K_MATMUL_COOPERATIVE
+                },
+            ),
+            (
+                "direct",
+                if format == GpuWeightFormat::Q4_K {
+                    Q4_K_MATMUL_COOPERATIVE_DIRECT
+                } else {
+                    Q5_K_MATMUL_COOPERATIVE_DIRECT
+                },
+            ),
+        ];
+        let mut best = [f64::MAX; 2];
+        let mut results: [Option<Vec<f32>>; 2] = [None, None];
+        for repeat in 0..REPEATS {
+            // The order swaps every other repeat, so neither variant is
+            // always the first one to pay for a cold clock.
+            let order: Vec<usize> = if repeat % 2 == 0 {
+                vec![0, 1]
+            } else {
+                vec![1, 0]
+            };
+            for index in order {
+                let pipeline = variants[index].1;
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                let micros = started.elapsed().as_secs_f64() * 1.0e6;
+                best[index] = best[index].min(micros);
+                results[index] = Some(ops.read_f32(layout.output, outputs).unwrap().to_vec());
+            }
+        }
+        for (index, (name, _)) in variants.iter().enumerate() {
+            let actual = results[index].clone().unwrap_or_default();
+            let micros = best[index] / DISPATCHES as f64;
+            let identical = match &baseline {
+                None => {
+                    baseline = Some(actual.clone());
+                    true
+                }
+                Some(baseline) => baseline
+                    .iter()
+                    .zip(actual.iter())
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+            };
+            report.push(format!(
+                "{name} {micros:.1}us ({:.0} GB/s){}",
+                bytes as f64 / micros / 1.0e3,
+                if identical { "" } else { " [DIFFERS]" }
+            ));
+        }
+        eprintln!(
+            "[kquant-staging] {format:?} {width}x{outputs}: {}",
+            report.join(", ")
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
     /// The cooperative kernel with the activation staged in shared memory,
     /// with it read straight from the arena, and with the weight read
     /// issued before the staging.
@@ -21988,6 +22226,148 @@ mod tests {
                     OPERATOR_SHADER_NAMES[chosen], OPERATOR_SHADER_NAMES[expected]
                 );
                 unsafe { context.destroy_buffer(&buffer) };
+            }
+        }
+    }
+
+    /// The unstaged cooperative K-quant kernel must agree with the staged one
+    /// bit for bit.
+    ///
+    /// The staged kernel copies the block's 256 activation bytes into shared
+    /// memory and waits for the copy before it reads the weight; the unstaged
+    /// one reads the activation where it is used. The arithmetic is the same,
+    /// so the two have to produce the same bits -- the K-quant reduction order
+    /// is what the CPU implements, and a kernel that reorders it stops being
+    /// the CPU's.
+    ///
+    /// The comparison is over several widths and output counts, including a
+    /// narrow one (the cooperative kernel's own case) and a wide one (where
+    /// the row kernel takes over), and over one token row and two.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_unstaged_cooperative_k_quant_kernel_matches_the_staged_one_bits() {
+        use super::*;
+        let context = crate::vulkan::leaked_test_context();
+        for (format, staged_kernel, unstaged_kernel) in [
+            (
+                GpuWeightFormat::Q4_K,
+                Q4_K_MATMUL_COOPERATIVE,
+                Q4_K_MATMUL_COOPERATIVE_DIRECT,
+            ),
+            (
+                GpuWeightFormat::Q5_K,
+                Q5_K_MATMUL_COOPERATIVE,
+                Q5_K_MATMUL_COOPERATIVE_DIRECT,
+            ),
+        ] {
+            for (n_in, n_out) in [(512usize, 64usize), (1024, 256), (2048, 33), (1024, 1024)] {
+                for rows in [1usize, 2] {
+                    let weight = synthetic_weight(format, n_in, n_out);
+                    let mut cursor = 0;
+                    let q8 = region(&mut cursor, rows * n_in).unwrap();
+                    let scales = f32_region(&mut cursor, rows * (n_in / 256)).unwrap();
+                    let staged_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                    let unstaged_output = f32_region(&mut cursor, rows * n_out).unwrap();
+                    let mut ops = Qwen3Ops::new_with_size(&context, cursor, 2).unwrap();
+                    let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    // The activation is the Q8_K one the K-quant kernels read: one
+                    // byte per element, and one F32 scale per 256-element block.
+                    // Both have to be non-zero, or the comparison would hold for
+                    // two kernels that both read nothing.
+                    let codes: Vec<u8> = (0..rows * n_in)
+                        .map(|index| ((index * 37 + 11) % 251) as u8)
+                        .collect();
+                    let packed: Vec<f32> = codes
+                        .chunks_exact(4)
+                        .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                        .collect();
+                    ops.write_f32(q8, &packed).unwrap();
+                    ops.write_f32(
+                        scales,
+                        &(0..rows * (n_in / 256))
+                            .map(|index| 0.25 + (index % 7) as f32 * 0.125)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                    // Each kernel writes to its own output, so the push has to
+                    // name it: the output region is part of the push.
+                    let (staged_push, _) = matmul_rows_push(
+                        cursor,
+                        &context.limits,
+                        bindings,
+                        q8,
+                        scales,
+                        None,
+                        &[(staged_output, n_out, n_out * 4)],
+                        n_in,
+                        rows,
+                        n_in,
+                    )
+                    .unwrap();
+                    let (unstaged_push, _) = matmul_rows_push(
+                        cursor,
+                        &context.limits,
+                        bindings,
+                        q8,
+                        scales,
+                        None,
+                        &[(unstaged_output, n_out, n_out * 4)],
+                        n_in,
+                        rows,
+                        n_in,
+                    )
+                    .unwrap();
+                    // The two kernels share the cooperative dispatch: eight lanes
+                    // per output row, one workgroup per token row.
+                    let grid = matmul_dispatch(
+                        n_out.div_ceil(8),
+                        rows,
+                        staged_push[13] as usize,
+                        &context.limits,
+                    )
+                    .unwrap();
+                    for (pipeline, push, output) in [
+                        (staged_kernel, &staged_push, staged_output),
+                        (unstaged_kernel, &unstaged_push, unstaged_output),
+                    ] {
+                        ops.write_f32(output, &vec![f32::NAN; rows * n_out])
+                            .unwrap();
+                        let commands = TokenCommands::begin(&context).unwrap();
+                        unsafe {
+                            commands.bind(
+                                ops.pipelines[pipeline],
+                                context.pipeline_layout,
+                                &[bindings.descriptor_set],
+                                bytemuck::cast_slice(push),
+                            );
+                            commands.dispatch(grid[0], grid[1], grid[2]);
+                            ops.barrier(&commands);
+                        }
+                        commands.submit_and_wait().unwrap();
+                    }
+                    let staged = ops.read_f32(staged_output, rows * n_out).unwrap();
+                    let unstaged = ops.read_f32(unstaged_output, rows * n_out).unwrap();
+                    // The comparison is only worth anything if the staged kernel
+                    // computed something: two kernels that both read nothing
+                    // would agree on every bit.
+                    assert!(
+                        staged.iter().any(|value| *value != 0.0)
+                            && staged.iter().all(|v| v.is_finite()),
+                        "{format:?} {n_in}x{n_out} rows={rows}: the staged kernel produced nothing"
+                    );
+                    for (index, (staged, unstaged)) in
+                        staged.iter().zip(unstaged.iter()).enumerate()
+                    {
+                        assert_eq!(
+                            staged.to_bits(),
+                            unstaged.to_bits(),
+                            "{format:?} {n_in}x{n_out} rows={rows} at {index}"
+                        );
+                    }
+                    drop(ops);
+                    unsafe { context.destroy_buffer(&buffer) };
+                }
             }
         }
     }
@@ -24518,7 +24898,7 @@ mod tests {
             "float_matmul_small_wide"
         );
         // The unstaged cooperative kernel is appended after the wide float
-        // matmul, so the tail of the table is those two.
+        // matmul, so the tail of the table is those four.
         assert_eq!(FLOAT_MATMUL_SMALL_WIDE, Q8_MATMUL_COOPERATIVE_DIRECT - 1);
         assert_eq!(
             Q8_MATMUL_COOPERATIVE_DIRECT,
@@ -24528,7 +24908,6 @@ mod tests {
             Q8_MATMUL_COOPERATIVE_PREFETCH,
             ATTENTION_ONLINE_MULTI_F16 - 1
         );
-        assert_eq!(ATTENTION_ONLINE_MULTI_F16, OPERATOR_SHADERS.len() - 1);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_DIRECT],
             "q8_matmul_cooperative_direct"
@@ -24542,11 +24921,30 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q8_MATMUL_COOPERATIVE_PREFETCH],
             "q8_matmul_cooperative_prefetch"
         );
-        // The F16-query attention is the last operator, and it is its own
-        // pipeline: its numbers are rounded to F16.
+        // The F16-query attention is its own pipeline: its numbers are
+        // rounded to F16.
         assert_eq!(
             OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_F16],
             "attention_online_multi_f16"
+        );
+        // The unstaged K-quant kernels are appended after that, so the tail of
+        // the table is those two.
+        assert_eq!(
+            Q4_K_MATMUL_COOPERATIVE_DIRECT,
+            ATTENTION_ONLINE_MULTI_F16 + 1
+        );
+        assert_eq!(
+            Q5_K_MATMUL_COOPERATIVE_DIRECT,
+            Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
+        );
+        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q4_K_MATMUL_COOPERATIVE_DIRECT],
+            "q4_k_matmul_cooperative_direct"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q5_K_MATMUL_COOPERATIVE_DIRECT],
+            "q5_k_matmul_cooperative_direct"
         );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
