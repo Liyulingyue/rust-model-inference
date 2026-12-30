@@ -2780,7 +2780,20 @@ impl Qwen35VulkanSession {
             )?;
             // The host reads what this submission writes.
             commands.host_reads_arena();
+            // The vocabulary projection is the biggest read of a token, and
+            // the submission that carries it is the one the host waits for.
+            // `RMI_QWEN35_VOCAB_PROFILE=1` says how long it took, so the
+            // projection's share of a decode step can be read off rather
+            // than inferred from the weight's size.
+            let vocab_started = std::time::Instant::now();
             commands.submit_and_reopen()?;
+            if std::env::var_os("RMI_QWEN35_VOCAB_PROFILE").is_some() {
+                eprintln!(
+                    "[qwen35-vocab] the vocabulary projection's submit took {:.3} ms ({} columns)",
+                    vocab_started.elapsed().as_secs_f64() * 1e3,
+                    config.vocab_size,
+                );
+            }
 
             #[cfg(feature = "parity-trace")]
             {
