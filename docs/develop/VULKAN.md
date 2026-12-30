@@ -43,6 +43,18 @@ macOS 会自动查找系统 Loader，以及 Homebrew 的 `/opt/homebrew/lib/libv
 
 共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K、Q2_K、Q3_K；其余格式回退 CPU。
 **K-quant 家族内部的快慢不均匀**（Q2_K / Q3_K 没有快核），见下面的「设备路径的格式覆盖」。
+
+**（2026-12-30：Q8_0 的大投影按「输出宽不宽」换权重布局。）** 权重有两种摆法：
+**native**（ggml 自己的，一行接一行）与 **transposed**（把 64 行一组排在一起，
+一个 warp 读一条连续的流）⇒ **transposed 保留 host 的归约次序 ⇒ 结果逐位相同**。
+**规则按设备 + 形状**（`dense_projection_layout`）：**RTX 3060 Ti 上 8192 个输出列
+起 transposed 更快**（161 GB/s vs 114；词表那个形状 423 GB/s vs 16 ⇒ **26×**），
+**4096 列上 native 更快**（110 vs 83）⇒ **没量过的设备保留原来的规则**（4096 列）。
+**这一条对词表投影最要紧**：它是 token 的最大一次读（Qwen3.5-0.8B 的词表矩阵占
+801 MB 里的 270 MB）⇒ 换布局后 **Qwen3.5-0.8B 的 decode 快 1.3–1.46×，输出逐字节
+相同**。⇒ **另外，权重必须上传到设备内存**：host 可见的那份在独显上是系统内存，
+核要过 PCIe 读 ⇒ **那才是「native 只有 16 GB/s」的原因**（Qwen4 那条夹具之前测的
+就是 PCIe 上的数）。
 这些是投影级 offload，Edge0 的整图 Vulkan 资格仍为 false。共享投影按格式和 host 输入/输出预算
 分块，各投影持有自己的上传缓存和 arena；Z-Image VAE 的 F16 卷积独立共享 CHW arena。
 全图融合仍需测量。真实 RADV 模型、算子、成品和计时记录见
