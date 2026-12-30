@@ -8265,12 +8265,21 @@ impl<'a> Qwen3Ops<'a> {
         // with the existing cooperative reduction on the tested devices.
         //
         // The dense path's kernel is one shared rule, so that the probe
-        // and the tests cannot drift from what the dispatcher runs.
+        // and the tests cannot drift from what the dispatcher runs. The
+        // rule is **per device** (`kquant_cooperative_columns`): the two
+        // measured devices disagree by four times about where the
+        // cooperative kernel stops paying off.
         if push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let token_rows = push[21] as usize;
             if let Some(format) = kquant_format_of_pipeline(pipeline) {
-                match kquant_decode_kernel(format, columns, token_rows, self.paired_k) {
+                match kquant_decode_kernel(
+                    self.context.device_name(),
+                    format,
+                    columns,
+                    token_rows,
+                    self.paired_k,
+                ) {
                     KquantDecodeKernel::Pairs => {
                         if let Some(paired) = self.paired_k_pipeline(pipeline) {
                             if let Ok(grid) = matmul_dispatch(
@@ -8303,11 +8312,15 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
-        // The k-quant cooperative kernels split the block's reduction across
-        // eight lanes, so a narrow projection stops running one warp per SM.
-        // `push[21]` is the token-row count: the split only pays off for a
-        // single row, where the row kernel would give one lane the whole
-        // output column.
+        // The routed experts' cooperative kernel splits the block's
+        // reduction across eight lanes, so a narrow projection stops
+        // running one warp per SM.
+        //
+        // **This path keeps the generic rule** (Q4_K up to 4096 columns,
+        // Q5_K at any width): the per-device ceiling above is measured on
+        // the dense decode path's shapes, and the expert matrices have
+        // their own -- no measurement for them yet, so nothing changes
+        // there.
         //
         // The Q5_K split has no column limit. A wide projection does not
         // need more parallelism -- it has plenty of rows -- but it reads the
@@ -13813,6 +13826,7 @@ pub(crate) enum KquantDecodeKernel {
 /// where there is parallelism enough. Q4_K's split stops paying off
 /// past 4096 columns; Q5_K's has no limit.
 pub(crate) fn kquant_decode_kernel(
+    device: &str,
     format: GpuWeightFormat,
     columns: usize,
     token_rows: usize,
@@ -13836,16 +13850,95 @@ pub(crate) fn kquant_decode_kernel(
     // The cooperative kernel splits the block's reduction across eight
     // lanes. That pays off for a single row -- where the row kernel would
     // give one lane the whole output column -- and not for many rows,
-    // where there is parallelism enough. Q4_K's split stops paying off
-    // past 4096 columns; Q5_K's has no limit.
+    // where there is parallelism enough. Where the split stops paying off
+    // is **per device**, not per shape: see
+    // `kquant_cooperative_columns`.
     if token_rows == 1 {
         match format {
-            Q4_K if columns <= 4096 => return KquantDecodeKernel::Cooperative,
-            Q5_K => return KquantDecodeKernel::Cooperative,
+            Q4_K | Q5_K if kquant_cooperative_columns(device, format, columns) => {
+                return KquantDecodeKernel::Cooperative
+            }
             _ => {}
         }
     }
     KquantDecodeKernel::Row
+}
+
+/// The output-count ceiling at which a dense K-quant projection uses the
+/// cooperative kernel.
+///
+/// The cooperative kernel splits the block's reduction across eight lanes,
+/// so a narrow projection stops running one warp per SM. It wins until the
+/// projection is wide enough for the row kernel's own parallelism to
+/// suffice -- and **where** that is depends on the device, not on the
+/// shape:
+///
+/// | device | format | cooperative wins up to | row wins from |
+/// |---|---|---|---|
+/// | NVIDIA GeForce RTX 3060 Ti | Q4_K | 2048 columns | 3072 |
+/// | NVIDIA GeForce RTX 3060 Ti | Q5_K | 2048 columns | 3072 |
+/// | Intel(R) Graphics (MTL) | Q4_K | 512 columns | 1024 |
+///
+/// The two devices disagree by four times, so no single threshold serves both
+/// (see TODO-150). Measured with the K-quant kernel probe, the two kernels
+/// timed alternately in one run so that a clock that moves cannot decide the
+/// comparison.
+///
+/// The table is keyed by the format as well as the device, because that is
+/// what was measured: the 3060 Ti was measured on both formats and the two
+/// curves cross at the same width, while the Intel iGPU was only measured on
+/// Q4_K. **A cell that was not measured has no entry** -- see
+/// `default_kquant_cooperative` for what such a device keeps.
+///
+/// `None` means **no measurement for this device and format**: the generic
+/// rule applies, and it is what the code did before the table existed.
+fn default_kquant_cooperative_columns(device: &str, format: GpuWeightFormat) -> Option<usize> {
+    match (device, format) {
+        ("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) => Some(2048),
+        ("Intel(R) Graphics (MTL)", GpuWeightFormat::Q4_K) => Some(512),
+        _ => None,
+    }
+}
+
+/// Whether a dense K-quant projection of `columns` output rows uses the
+/// cooperative kernel on `device`.
+///
+/// A measured device and format use the table above. **Everything else keeps
+/// the generic rule**: Q4_K up to 4096 columns, Q5_K at any width -- the
+/// behaviour before the table existed, so an unmeasured device or format
+/// neither gains nor loses. That includes the Intel iGPU's Q5_K, which was
+/// not measured.
+///
+/// `RMI_GPU_KQUANT_COOPERATIVE=0|1` overrides the choice for an A/B
+/// measurement: 0 takes the row kernel everywhere, 1 the cooperative one.
+fn default_kquant_cooperative(device: &str, format: GpuWeightFormat, columns: usize) -> bool {
+    // Only two formats have a cooperative kernel at all.
+    if !matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) {
+        return false;
+    }
+    if let Some(ceiling) = default_kquant_cooperative_columns(device, format) {
+        return columns <= ceiling;
+    }
+    match format {
+        GpuWeightFormat::Q5_K => true,
+        _ => columns <= 4096,
+    }
+}
+
+pub(crate) fn kquant_cooperative_columns(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(forced) = ENABLED.get_or_init(|| {
+        std::env::var("RMI_GPU_KQUANT_COOPERATIVE")
+            .ok()
+            .map(|value| value != "0")
+    }) {
+        return *forced;
+    }
+    default_kquant_cooperative(device, format, columns)
 }
 
 /// The K-quant format whose ordinary row pipeline is `pipeline`.
@@ -21376,10 +21469,22 @@ mod tests {
             // The weight bytes the kernel reads: one block of `block_bytes`
             // per 256 elements of every output row.
             let bytes = width * outputs * block_bytes / 256;
-            let mut times = Vec::new();
-            for (name, pipeline, grid) in kernels {
-                let mut best = f64::MAX;
-                for _ in 0..REPEATS {
+            // The kernels are timed **alternately**, and each one's time is
+            // the best of its repeats. Timing one kernel to the end and then
+            // the next would let a clock that moves during the run decide
+            // the comparison -- and this box's clock moves by a factor of
+            // two when the desktop compositor wakes up.
+            let mut times: Vec<(&str, f64)> = Vec::new();
+            let mut best = vec![f64::MAX; kernels.len()];
+            for repeat in 0..REPEATS {
+                // The order reverses every other repeat, so no kernel is
+                // always the first one to pay for a cold clock.
+                let mut order: Vec<usize> = (0..kernels.len()).collect();
+                if repeat % 2 == 1 {
+                    order.reverse();
+                }
+                for index in order {
+                    let (_, pipeline, grid) = kernels[index];
                     let started = std::time::Instant::now();
                     let commands = TokenCommands::begin(context).unwrap();
                     for _ in 0..DISPATCHES {
@@ -21395,28 +21500,36 @@ mod tests {
                         }
                     }
                     commands.submit_and_wait().unwrap();
-                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                    best[index] = best[index].min(started.elapsed().as_secs_f64() * 1.0e6);
                 }
-                times.push((name, best / DISPATCHES as f64));
+            }
+            for (index, (name, _, _)) in kernels.iter().enumerate() {
+                times.push((name, best[index] / DISPATCHES as f64));
             }
             // What the dispatcher picks for this shape. The rule is the
             // shared one, so the label cannot drift from the code: a dense
             // model (one that did not enable the paired kernels) takes the
             // cooperative kernel for a single-row Q4_K/Q5_K projection and
             // the row kernel for the rest.
-            let production =
-                match kquant_decode_kernel(format, outputs, rows, /* paired_k */ false) {
-                    KquantDecodeKernel::Row => "row",
-                    KquantDecodeKernel::Cooperative => "cooperative",
-                    KquantDecodeKernel::Pairs => "pairs",
-                };
+            let production = match kquant_decode_kernel(
+                context.device_name(),
+                format,
+                outputs,
+                rows,
+                /* paired_k */ false,
+            ) {
+                KquantDecodeKernel::Row => "row",
+                KquantDecodeKernel::Cooperative => "cooperative",
+                KquantDecodeKernel::Pairs => "pairs",
+            };
             let fastest = times
                 .iter()
                 .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
                 .map(|(name, _)| *name)
                 .unwrap_or("row");
             eprintln!(
-                "[kquant-kernel] {format:?} {width}x{outputs} rows={rows}: {} (production picks {production}, fastest is {fastest})",
+                "[kquant-kernel] {} {format:?} {width}x{outputs} rows={rows}: {} (production picks {production}, fastest is {fastest})",
+                context.device_name(),
                 times
                     .iter()
                     .map(|(name, micros)| format!(
@@ -21844,26 +21957,31 @@ mod tests {
                 let chosen = DISPATCH_LOG[0].load(Relaxed) as usize;
                 // The shared rule, not a second copy of it: the dispatcher
                 // and this expectation read the same function.
-                let expected =
-                    match super::kquant_decode_kernel(format, outputs, 1, /* paired_k */ false) {
-                        super::KquantDecodeKernel::Row => row_pipeline,
-                        super::KquantDecodeKernel::Cooperative => {
-                            if format == GpuWeightFormat::Q4_K {
-                                Q4_K_MATMUL_COOPERATIVE
-                            } else {
-                                Q5_K_MATMUL_COOPERATIVE
-                            }
+                let expected = match super::kquant_decode_kernel(
+                    context.device_name(),
+                    format,
+                    outputs,
+                    1,
+                    /* paired_k */ false,
+                ) {
+                    super::KquantDecodeKernel::Row => row_pipeline,
+                    super::KquantDecodeKernel::Cooperative => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_MATMUL_COOPERATIVE
+                        } else {
+                            Q5_K_MATMUL_COOPERATIVE
                         }
-                        super::KquantDecodeKernel::Pairs => {
-                            if format == GpuWeightFormat::Q4_K {
-                                Q4_K_PAIRS
-                            } else if format == GpuWeightFormat::Q5_K {
-                                Q5_K_PAIRS
-                            } else {
-                                Q6_K_PAIRS
-                            }
+                    }
+                    super::KquantDecodeKernel::Pairs => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_PAIRS
+                        } else if format == GpuWeightFormat::Q5_K {
+                            Q5_K_PAIRS
+                        } else {
+                            Q6_K_PAIRS
                         }
-                    };
+                    }
+                };
                 assert_eq!(
                     chosen, expected,
                     "{format:?} at {outputs} columns runs {}, not {}",
@@ -21884,38 +22002,214 @@ mod tests {
     fn the_dense_decode_kernel_choice_is_the_table() {
         use super::KquantDecodeKernel as K;
         use super::{kquant_decode_kernel, GpuWeightFormat};
-        let cases: &[(GpuWeightFormat, usize, usize, bool, K)] = &[
+        // The device matters: the two measured devices disagree about where
+        // the cooperative kernel stops paying off (2048 columns on the
+        // 3060 Ti, 512 on the Intel iGPU). An unmeasured device keeps the
+        // generic rule.
+        const UNMEASURED: &str = "Some Device Nobody Measured";
+        const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const INTEGRATED: &str = "Intel(R) Graphics (MTL)";
+        let cases: &[(&str, GpuWeightFormat, usize, usize, bool, K)] = &[
             // A dense model: the paired kernels are off, so a single-row
-            // projection takes the cooperative kernel for Q4_K (up to 4096
-            // columns) and Q5_K (any width), and the row kernel for the
-            // rest.
-            (GpuWeightFormat::Q4_K, 1024, 1, false, K::Cooperative),
-            (GpuWeightFormat::Q4_K, 4096, 1, false, K::Cooperative),
-            (GpuWeightFormat::Q4_K, 4097, 1, false, K::Row),
-            (GpuWeightFormat::Q5_K, 1024, 1, false, K::Cooperative),
-            (GpuWeightFormat::Q5_K, 8192, 1, false, K::Cooperative),
-            (GpuWeightFormat::Q6_K, 1024, 1, false, K::Row),
-            (GpuWeightFormat::Q2_K, 1024, 1, false, K::Row),
-            (GpuWeightFormat::Q3_K, 1024, 1, false, K::Row),
+            // projection takes the cooperative kernel while the projection
+            // is narrow enough, and the row kernel for the rest.
+            (
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1024,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                2048,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (DISCRETE, GpuWeightFormat::Q4_K, 2049, 1, false, K::Row),
+            (
+                DISCRETE,
+                GpuWeightFormat::Q5_K,
+                2048,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (DISCRETE, GpuWeightFormat::Q5_K, 2049, 1, false, K::Row),
+            (
+                INTEGRATED,
+                GpuWeightFormat::Q4_K,
+                512,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (INTEGRATED, GpuWeightFormat::Q4_K, 513, 1, false, K::Row),
+            (
+                INTEGRATED,
+                GpuWeightFormat::Q5_K,
+                512,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (
+                INTEGRATED,
+                GpuWeightFormat::Q5_K,
+                513,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (
+                UNMEASURED,
+                GpuWeightFormat::Q4_K,
+                4096,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (UNMEASURED, GpuWeightFormat::Q4_K, 4097, 1, false, K::Row),
+            (
+                UNMEASURED,
+                GpuWeightFormat::Q5_K,
+                8192,
+                1,
+                false,
+                K::Cooperative,
+            ),
+            (UNMEASURED, GpuWeightFormat::Q6_K, 1024, 1, false, K::Row),
+            (UNMEASURED, GpuWeightFormat::Q2_K, 1024, 1, false, K::Row),
+            (UNMEASURED, GpuWeightFormat::Q3_K, 1024, 1, false, K::Row),
             // A model that enabled the paired kernels (the MoE one) takes
             // them for a wide projection, and for many rows whatever the
             // width.
-            (GpuWeightFormat::Q4_K, 1024, 1, true, K::Pairs),
-            (GpuWeightFormat::Q4_K, 1023, 1, true, K::Cooperative),
-            (GpuWeightFormat::Q5_K, 1024, 1, true, K::Pairs),
-            (GpuWeightFormat::Q6_K, 1024, 1, true, K::Row),
-            (GpuWeightFormat::Q6_K, 1024, 4, true, K::Pairs),
-            (GpuWeightFormat::Q4_K, 1024, 4, true, K::Pairs),
+            (DISCRETE, GpuWeightFormat::Q4_K, 1024, 1, true, K::Pairs),
+            (
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1023,
+                1,
+                true,
+                K::Cooperative,
+            ),
+            (DISCRETE, GpuWeightFormat::Q5_K, 1024, 1, true, K::Pairs),
+            (DISCRETE, GpuWeightFormat::Q6_K, 1024, 1, true, K::Row),
+            (DISCRETE, GpuWeightFormat::Q6_K, 1024, 4, true, K::Pairs),
+            (DISCRETE, GpuWeightFormat::Q4_K, 1024, 4, true, K::Pairs),
             // Many rows without the paired kernels: the row kernel, which
             // is the path with the parallelism to spare.
-            (GpuWeightFormat::Q4_K, 1024, 4, false, K::Row),
-            (GpuWeightFormat::Q5_K, 1024, 4, false, K::Row),
+            (DISCRETE, GpuWeightFormat::Q4_K, 1024, 4, false, K::Row),
+            (DISCRETE, GpuWeightFormat::Q5_K, 1024, 4, false, K::Row),
         ];
-        for &(format, columns, rows, paired_k, expected) in cases {
+        for &(device, format, columns, rows, paired_k, expected) in cases {
             assert_eq!(
-                kquant_decode_kernel(format, columns, rows, paired_k),
+                kquant_decode_kernel(device, format, columns, rows, paired_k),
                 expected,
-                "{format:?} at {columns} columns, {rows} rows, paired_k={paired_k}"
+                "{device}: {format:?} at {columns} columns, {rows} rows, paired_k={paired_k}"
+            );
+        }
+    }
+
+    /// The per-device ceiling on the cooperative kernel, as measured.
+    ///
+    /// The table is the answer to "the two devices disagree", so it is
+    /// pinned here: a device that is not in it keeps the generic rule, and
+    /// the two measured devices keep their own.
+    ///
+    /// The table is keyed by the format too, because that is what was
+    /// measured -- the 3060 Ti on both formats, the Intel iGPU on Q4_K
+    /// only. A cell that was not measured has no entry and keeps the
+    /// generic rule.
+    #[test]
+    fn the_cooperative_kernel_ceiling_is_per_device() {
+        use super::GpuWeightFormat;
+        use super::{default_kquant_cooperative, default_kquant_cooperative_columns};
+        // The 3060 Ti: the cooperative kernel wins up to 2048 output rows
+        // (1.2x faster there) and the row kernel wins from 3072 on. Both
+        // formats were measured, and both cross at the same width.
+        assert_eq!(
+            default_kquant_cooperative_columns("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q4_K),
+            Some(2048)
+        );
+        assert_eq!(
+            default_kquant_cooperative_columns("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q5_K),
+            Some(2048)
+        );
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            assert!(default_kquant_cooperative(
+                "NVIDIA GeForce RTX 3060 Ti",
+                format,
+                2048
+            ));
+            assert!(!default_kquant_cooperative(
+                "NVIDIA GeForce RTX 3060 Ti",
+                format,
+                2049
+            ));
+        }
+        // The Intel iGPU: the row kernel wins from 1024 output rows on, so
+        // the cooperative kernel only pays off for the narrow ones. Only
+        // Q4_K was measured there.
+        assert_eq!(
+            default_kquant_cooperative_columns("Intel(R) Graphics (MTL)", GpuWeightFormat::Q4_K),
+            Some(512)
+        );
+        assert!(default_kquant_cooperative(
+            "Intel(R) Graphics (MTL)",
+            GpuWeightFormat::Q4_K,
+            512
+        ));
+        assert!(!default_kquant_cooperative(
+            "Intel(R) Graphics (MTL)",
+            GpuWeightFormat::Q4_K,
+            513
+        ));
+        // Its Q5_K was not measured, so it keeps the generic rule: the
+        // cooperative kernel at any width, which is what the code did
+        // before the table existed.
+        assert_eq!(
+            default_kquant_cooperative_columns("Intel(R) Graphics (MTL)", GpuWeightFormat::Q5_K),
+            None
+        );
+        assert!(default_kquant_cooperative(
+            "Intel(R) Graphics (MTL)",
+            GpuWeightFormat::Q5_K,
+            8192
+        ));
+        // A device nobody measured keeps the rule that was there before the
+        // table existed.
+        assert_eq!(
+            default_kquant_cooperative_columns("Some Device", GpuWeightFormat::Q4_K),
+            None
+        );
+        assert!(default_kquant_cooperative(
+            "Some Device",
+            GpuWeightFormat::Q4_K,
+            4096
+        ));
+        assert!(!default_kquant_cooperative(
+            "Some Device",
+            GpuWeightFormat::Q4_K,
+            4097
+        ));
+        assert!(default_kquant_cooperative(
+            "Some Device",
+            GpuWeightFormat::Q5_K,
+            8192
+        ));
+        // The formats without a cooperative kernel never take it.
+        for format in [
+            GpuWeightFormat::Q2_K,
+            GpuWeightFormat::Q3_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert!(
+                !default_kquant_cooperative("NVIDIA GeForce RTX 3060 Ti", format, 1),
+                "{format:?} has no cooperative kernel at all"
             );
         }
     }

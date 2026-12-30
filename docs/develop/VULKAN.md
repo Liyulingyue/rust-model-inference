@@ -122,8 +122,8 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 
 | 权重格式 | decode 用的核 | 权重怎么取 | 实测 GB/s（逐形状的范围） |
 |---|---|---|---|
-| Q4_K | **cooperative 核**（≤ 4096 列），否则 row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
-| Q5_K | **cooperative 核**（任何宽度） | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
+| Q4_K | **cooperative 核**（列数上限**按设备**，见下），否则 row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
+| Q5_K | **cooperative 核**（上限同上） | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
 | Q6_K | row 核 | 32 位字，寄存器里拆码 | row 7–87 |
 | **Q2_K** | **只有 row 核** | **一个字节一个字节**（scales） | **row 1–11** |
 | **Q3_K** | **只有 row 核** | **一个字节一个字节**（scales、hmask、codes） | **row 0–3** |
@@ -140,6 +140,17 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 > 走偏。表由 `the_dense_decode_kernel_choice_is_the_table` 钉住（纯 CPU），
 > `the_dense_decode_path_selects_the_cooperative_or_row_kernel` 在设备上核对
 > 路由器选的核是不是那一个。
+>
+> **（2026-12-30：那个列数上限是按设备的。）** cooperative 核把一个块的归约分给
+> 八个 lane，窄投影因此不再一个 warp 占一个 SM；它到多少列为止**看设备，不看
+> 形状**：**RTX 3060 Ti 上到 2048 列为止**（再往上 row 核快 1.1–1.3×），
+> **Intel 核显（MTL）上到 512 列为止**（再往上 row 核快 1.3–1.5×）⇒
+> **同一个形状两台机器给出相反的答案**，一条通用阈值 serve 不了两台 ⇒
+> 表在 `default_kquant_cooperative_columns`（**设备名 + 格式**两把键写死），
+> **没量过的设备或格式保留原来的通用规则**（Q4_K ≤ 4096、Q5_K 任意宽度）⇒
+> 既不赚也不亏。（3060 Ti 的 Q4_K 与 Q5_K 都量了、同一处交叉；核显只量了
+> Q4_K，它的 Q5_K 仍走通用规则。）
+> `RMI_GPU_KQUANT_COOPERATIVE=0|1` 可覆盖。
 
 2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测，
 探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes`（逐形状的表见
