@@ -395,6 +395,7 @@ pub struct Qwen3Session<'model> {
     pub(super) hidden_linear: Option<crate::compute::linear::LinearExecutor<'model, 'static>>,
     // Keep the prepared low-bit contract when a larger prefill rebuilds the executor.
     prepared_lowbit_device: bool,
+    pub(super) blockwise_k: bool,
     pub(crate) capacity: usize,
     #[cfg(feature = "vulkan")]
     pub(crate) gpu: Option<Qwen3VulkanSession>,
@@ -521,6 +522,13 @@ impl<'model> Qwen3Session<'model> {
         }
         session.compute_policy = policy;
         Ok(session)
+    }
+
+    pub(crate) fn enable_blockwise_k(&mut self) {
+        self.blockwise_k = true;
+        if let Some(runtime) = &mut self.hidden_linear {
+            runtime.enable_blockwise_k();
+        }
     }
 
     pub fn new(model: &'model Qwen3Model, capacity: usize) -> Result<Self, String> {
@@ -788,6 +796,7 @@ impl<'model> Qwen3Session<'model> {
             prefill_scratch: Qwen3PrefillScratch::new(1, model),
             hidden_linear: None,
             prepared_lowbit_device: false,
+            blockwise_k: false,
             capacity,
             #[cfg(feature = "vulkan")]
             gpu,
@@ -1171,15 +1180,17 @@ impl<'model> Qwen3Session<'model> {
         } else {
             LinearExecutor::new
         };
-        self.hidden_linear = Some(
-            build(
-                projection_policy,
-                bindings,
-                max_rows,
-                self.model.pool.clone(),
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        let mut linear = build(
+            projection_policy,
+            bindings,
+            max_rows,
+            self.model.pool.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        if self.blockwise_k {
+            linear.enable_blockwise_k();
+        }
+        self.hidden_linear = Some(linear);
         Ok(())
     }
 

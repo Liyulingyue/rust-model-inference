@@ -20,6 +20,19 @@ pub(super) struct Runtime {
     batch: usize,
 }
 
+fn use_blockwise_k(model: &Qwen3Model) -> bool {
+    use crate::core::tensor::GGMLType::{Q4K, Q5K, Q6K};
+    #[cfg(target_arch = "aarch64")]
+    let supported = crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod");
+    #[cfg(not(target_arch = "aarch64"))]
+    let supported = false;
+    supported
+        && model
+            .layers()
+            .first()
+            .is_some_and(|l| matches!(l.wq.ggml_type, Q4K | Q5K | Q6K))
+}
+
 impl Runtime {
     pub(super) fn new(options: RuntimeOptions) -> Result<Self, String> {
         if options.mmproj.is_some() || options.audio_mmproj.is_some() {
@@ -50,7 +63,7 @@ impl Runtime {
         // The resident Qwen3 graph lacks QKV biases. Offload the seven projections
         // and keep bias, NeoX rotation, attention, KV and LM head on the host.
         let decoder = Yoke::try_attach_to_cart(Box::new(model), |model| {
-            Qwen3Session::new_with_projection_options(
+            let mut session = Qwen3Session::new_with_projection_options(
                 model,
                 capacity,
                 options.kv_format,
@@ -58,8 +71,13 @@ impl Runtime {
                 options.compute,
                 batch,
                 true,
-            )
-            .map(Decoder)
+            )?;
+            // Small reduction differences can change the next Q8_K scale and
+            // compound through all 48 layers. Only opt in on supported ARM hosts.
+            if use_blockwise_k(model) {
+                session.enable_blockwise_k();
+            }
+            Ok::<_, String>(Decoder(session))
         })?;
         Ok(Self {
             decoder,

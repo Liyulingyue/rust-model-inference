@@ -90,6 +90,8 @@ pub(crate) struct PreparedRows {
     /// weights needs the unquantised form. Off unless [`Self::prepare_f32`] is
     /// used, so every existing caller keeps its current arithmetic.
     dequant: bool,
+    /// Reduce K dots in integer blocks before applying the floating-point scale.
+    pub(crate) blockwise_k: bool,
     q8: Vec<u8>,
     scales: Vec<f32>,
     q8k: Vec<crate::ops::quant::BlockQ8K>,
@@ -104,6 +106,7 @@ impl PreparedRows {
             n_in: 0,
             need_q8: false,
             need_q8k: false,
+            blockwise_k: false,
             dequant: false,
             q8: Vec::new(),
             scales: Vec::new(),
@@ -311,7 +314,8 @@ impl PreparedRows {
         let q8k_blocks = self.n_in / crate::ops::quant::QK_K;
         let projections = projections.map(|(weight, output)| {
             #[cfg(feature = "vulkan")]
-            let gpu_done = weight.try_vulkan_rows(input, output, self.rows, Some(pool));
+            let gpu_done = !(self.blockwise_k && weight.uses_q8_k())
+                && weight.try_vulkan_rows(input, output, self.rows, Some(pool));
             #[cfg(not(feature = "vulkan"))]
             let gpu_done = false;
             (weight, output.as_mut_ptr(), gpu_done)
@@ -468,8 +472,25 @@ impl PreparedRows {
                     // writes are disjoint across workers. Audited alias
                     // pattern — see
                     // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §4.
+                    let row_ptr = *output_ptr;
+                    *output_ptr = unsafe { output_ptr.add(weight.n_out) };
+                    #[cfg(target_arch = "aarch64")]
+                    if self.blockwise_k
+                        && q8k.is_some_and(|blocks| {
+                            let chunk = weight.n_out.div_ceil(nth);
+                            let start = (ith * chunk).min(weight.n_out);
+                            let end = (start + chunk).min(weight.n_out);
+                            // SAFETY: workers borrow only their disjoint columns.
+                            let out = unsafe {
+                                std::slice::from_raw_parts_mut(row_ptr.add(start), end - start)
+                            };
+                            crate::ops::quant::neon_k::block_projection(weight, blocks, out, start)
+                        })
+                    {
+                        continue;
+                    }
                     let output_row =
-                        unsafe { std::slice::from_raw_parts_mut(*output_ptr, weight.n_out) };
+                        unsafe { std::slice::from_raw_parts_mut(row_ptr, weight.n_out) };
                     weight.kernel.forward_prepared(
                         input_row,
                         q8,
@@ -481,9 +502,6 @@ impl PreparedRows {
                         ith,
                         nth,
                     );
-                    // SAFETY: output lengths were checked above, so advancing
-                    // one row stays within each output allocation.
-                    *output_ptr = unsafe { output_ptr.add(weight.n_out) };
                 }
             }
         });

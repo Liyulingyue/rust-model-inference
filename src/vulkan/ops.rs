@@ -3176,6 +3176,10 @@ impl BatchedLinearRuntime {
         &self.ops
     }
 
+    pub(crate) fn enable_blockwise_k(&mut self) {
+        self.ops.blockwise_k = true;
+    }
+
     pub(crate) fn prefer_tiled_q4_0_weight_only(&mut self) {}
     fn from_ops(
         ops: Qwen3Ops<'static>,
@@ -4055,13 +4059,15 @@ impl BatchedLinearRuntime {
         let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
         let mut commands = TokenCommands::begin(context)?;
+        // The tiled K kernels use a different reduction and quantize their own input.
         let prequantize_q8k = group
             .iter()
             .all(|(_, spec, _, _)| !spec.uses_f32_input() && spec.format.uses_q8k_activation())
             && group.iter().all(|(_, _, rows, _)| *rows == group[0].2)
-            && !group.iter().any(|(_, spec, rows, _)| {
-                kquant_tiled_enabled(context.device_name(), spec.format, *rows)
-            });
+            && (self.ops.blockwise_k
+                || !group.iter().any(|(_, spec, rows, _)| {
+                    kquant_tiled_enabled(context.device_name(), spec.format, *rows)
+                }));
         if prequantize_q8k {
             let rows = group[0].2;
             let push = quantize_rows_push(
@@ -6613,6 +6619,7 @@ pub(crate) struct Qwen3Ops<'a> {
     q8_tiled: bool,
     paired_k: bool,
     native_activations: bool,
+    blockwise_k: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
     ///
     /// 0 is the compensated sum, 1 the CPU's sequential sum. The mode is a
@@ -7074,6 +7081,7 @@ impl<'a> Qwen3Ops<'a> {
             ordered_bf16_vector: false,
             paired_k: false,
             native_activations: false,
+            blockwise_k: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -7999,11 +8007,25 @@ impl<'a> Qwen3Ops<'a> {
         } else {
             push
         };
+        // Only the row kernels reduce integers within a whole K block.
+        // The expert slot is unused for dense projections.
+        let blockwise = self.blockwise_k
+            && matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL | Q6_K_MATMUL)
+            && push.len() == ROWS_PUSH_WORDS
+            && push[22] == 0;
+        let mut block_push;
+        let push = if blockwise {
+            block_push = <[u32; ROWS_PUSH_WORDS]>::try_from(push).expect("row push layout");
+            block_push[25] = 1;
+            &block_push[..]
+        } else {
+            push
+        };
         // Consecutive prompt rows use the same matrix. The paired kernel
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
         // with the existing cooperative reduction on the tested devices.
-        if push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
+        if !blockwise && push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             if let Some(paired) = self
                 .paired_k_pipeline(pipeline)
@@ -8036,7 +8058,8 @@ impl<'a> Qwen3Ops<'a> {
         // slot.
         let all_expert_slots =
             push.len() == ROWS_PUSH_WORDS && push[22] != 0 && push[25] >= u32::MAX - 1;
-        if matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
+        if !blockwise
+            && matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
             && push.len() == ROWS_PUSH_WORDS
             && ((push[21] == 1 && push[22] == 0) || all_expert_slots)
         {
@@ -8612,7 +8635,8 @@ impl<'a> Qwen3Ops<'a> {
         let tiled = match format {
             GpuWeightFormat::Q8_0 | GpuWeightFormat::Q4_0 => token_rows > 1,
             GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => {
-                kquant_tiled_enabled(self.context.device_name(), format, token_rows)
+                !self.blockwise_k
+                    && kquant_tiled_enabled(self.context.device_name(), format, token_rows)
             }
             _ => false,
         };
