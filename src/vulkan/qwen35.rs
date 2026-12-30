@@ -3475,10 +3475,11 @@ fn bind_weight_group<const N: usize>(
         // the group takes it only when the weights agree on it.
         let layouts: Vec<_> = weights
             .iter()
-            .map(|(w, _)| {
+            .zip(formats.iter())
+            .map(|((w, _), spec)| {
                 crate::vulkan::ops::dense_projection_layout(
                     buffers.context(),
-                    formats[0].format,
+                    spec.format,
                     w.n_in,
                     w.n_out,
                 )
