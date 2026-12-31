@@ -283,6 +283,13 @@ pub struct VulkanContext {
     /// cannot build it runs everything else as usual, and the spike's test
     /// declines instead of failing.
     coop_gemm_compiled: AtomicBool,
+    /// Whether the device built the narrow convolution tile.
+    ///
+    /// The narrow tile serves only the convolutions whose output has few
+    /// channels, and it is optional: a device whose driver cannot build it
+    /// runs the wide tile instead, which computes the same numbers and
+    /// throws away the channels it does not need.
+    conv3d_tiled_small_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -760,6 +767,7 @@ impl VulkanContext {
                                 && candidate.diagnostics,
                             vulkan_memory_model: candidate.vulkan_memory_model,
                             coop_gemm_compiled: AtomicBool::new(false),
+                            conv3d_tiled_small_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -862,6 +870,17 @@ impl VulkanContext {
     /// Record whether the device built the cooperative matrix spike.
     pub(crate) fn set_coop_gemm_compiled(&self, compiled: bool) {
         self.coop_gemm_compiled.store(compiled, Ordering::Relaxed);
+    }
+
+    /// Whether the device built the narrow convolution tile.
+    pub(crate) fn conv3d_tiled_small_compiled(&self) -> bool {
+        self.conv3d_tiled_small_compiled.load(Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the narrow convolution tile.
+    pub(crate) fn set_conv3d_tiled_small_compiled(&self, compiled: bool) {
+        self.conv3d_tiled_small_compiled
+            .store(compiled, Ordering::Relaxed);
     }
 
     pub(crate) fn validate_qwen3_core_contract(&self) -> Result<(), String> {
