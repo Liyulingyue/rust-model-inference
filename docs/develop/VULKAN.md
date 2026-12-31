@@ -257,6 +257,22 @@ Qwen3-0.6B-Q4_K_M 在 RTX 3060 Ti 上**每个 decode token 有 310 个 dispatch*
 个数（**去掉 9% 的 dispatch 量了：端到端 0.6%，在散布之内**）。
 ⇒ 见 TODO-149 事实十六（含当天的更正）与两条新待办。
 
+⇒ **（2026-12-31：同格式的投影现在合进一个 dispatch 了。）**
+稠密路径的投影分组规则从「全同格式才 grouped」改成**按格式切成连续的 run**
+（`format_runs`，`src/vulkan/dense.rs`）⇒ **Q 与 K（都是 Q4_K）一个 dispatch**
+（`grid=128x1x2`）、V（Q6_K）一个 ⇒ **Qwen3-0.6B-Q4_K_M 每 token 310 → 282 个
+dispatch（−9%）**。**输出逐字节相同**。
+**为什么值得合**：不是「少一次 dispatch」（上面的事实：dispatch 的固定开销不是
+瓶颈）⇒ 而是 **grid 变大** ⇒ 并发读更多 ⇒ 冷矩阵读得更快（64 个 workgroup 时
+37 GB/s，512 个时 128 GB/s）。
+**端到端**（RTX 3060 Ti，200 token 的长输出，两个档**交替**跑取中位数）：
+**Q4_K_M 90.30 → 93.90 t/s（+3.9%，配对 17/21 胜）、Q5_K_M 93.60 → 97.10 t/s
+（+3.7%，配对 12/15 胜）** ⇒ **默认开**，`RMI_VULKAN_DENSE_GROUP_PROJECTIONS=0`
+关掉（那是复现测量用的）。
+**还差一点**：pairs 核的 grid 按**最宽的槽**算（`columns = max(rows0, rows1,
+rows2)`）⇒ **K 只有 Q 的一半宽** ⇒ **一半的 workgroup 是白做的**（`valid =
+column < rows` 为假的那些仍要走完整个 block 循环 —— barrier 不许它们提前退）。
+
 **量时间在哪的三个开关**：
 
 | 开关 | 给什么 |

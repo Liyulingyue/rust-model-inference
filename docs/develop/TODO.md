@@ -8016,7 +8016,46 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       **关联**：本文件里事实十六（含当天的更正）、本文件里「Vulkan 的每次 dispatch
       后面都跟一次全屏障」那条、`src/vulkan/ops.rs` 的
       `record_shared_input_projections` / `record_selected_weight_matmul_rows_inner`、
-      `src/vulkan/dense.rs` 的 `record_weight_group_shared`。
+      `src/vulkan/dense.rs` 的 `record_projection_group`。
+
+- [x] **把同格式的投影合进一个 dispatch（Q+K）—— 做了，量了：+3.7~3.9%，真的赢了**（2026-12-31）
+      **（2026-12-31 从「核读一个冷矩阵只有 37–44 GB/s」那条的第 ② 步「加大工作集」
+      拆出来。）**
+      **问题**：**Qwen3-0.6B 的分层量化是混的**：28 层里 **14 层全是 Q4_K**
+      （⇒ Q、K、V 已经合进一个 dispatch，`grid=128x1x3`）、**14 层的 V 与 down 是
+      Q6_K**（⇒ Q、K、V 各一个 dispatch）。而 **Q 与 K 在所有层里都是 Q4_K**
+      ⇒ **它们可以合进一个 dispatch**（核有槽位：`w0/w1/w2` + `output0-2`）。
+      **为什么值得试**：不是「少一次 dispatch」（事实十六：dispatch 的固定开销不是
+      瓶颈）⇒ 而是 **grid 变大**：一个 dispatch 覆盖 2 倍的 workgroup ⇒ **并发读
+      更多** ⇒ 冷矩阵读得更快（`the_kernel_rate_over_a_cold_weight`：64 个 workgroup
+      时 37 GB/s，512 个时 128 GB/s）。
+      **做了**：`src/vulkan/dense.rs` 的投影分组规则从「全同格式才 grouped」改成
+      **按格式切成连续的 run**（`format_runs`）⇒ Q+K 一个 dispatch（`grid=128x1x2`）、
+      V 一个 ⇒ **310 → 282 个 dispatch/token（−9%）**，**输出逐字节相同**。
+      **量了**（RTX 3060 Ti，200 token 的长输出，两个档**交替**跑，取中位数）：
+
+      | 模型 | 档 | 中位数 | 最小 | 最大 |
+      |---|---|---:|---:|---:|
+      | Q4_K_M | 每个投影一个 dispatch | 90.30 t/s | 88.20 | 99.60 |
+      | Q4_K_M | **同格式的合一个 dispatch** | **93.90 t/s** | 90.10 | 99.70 |
+      | Q5_K_M | 每个投影一个 dispatch | 93.60 t/s | 87.50 | 97.20 |
+      | Q5_K_M | **同格式的合一个 dispatch** | **97.10 t/s** | 88.80 | 99.70 |
+
+      ⇒ **+3.9% / +3.7%**，且**配对里赢了 17/21（Q4_K_M）与 12/15（Q5_K_M）**
+      ⇒ **不是平手** ⇒ **默认开**（`RMI_VULKAN_DENSE_GROUP_PROJECTIONS=0` 才关）——
+      与仓库里 `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT`（默认开）那条同形；
+      与 `RMI_VULKAN_DENSE_SHARED_QUANTIZE`（默认关，因为量出来是平手）不同形。
+      **为什么只赢这么点**：pairs 核的 grid 按**最宽的槽**算
+      （`columns = max(rows0, rows1, rows2)`）⇒ **K 只有 Q 的一半宽**
+      （1024 vs 2048 列）⇒ **一半的 workgroup 是白做的**（`valid = column < rows`
+      为假的那些仍要走完整个 block 循环 —— barrier 不许它们提前退）⇒
+      **并发度的收益被这份浪费抵掉** ⇒ **等 pairs 核的 grid 改成按槽算**，
+      这条能拿到的更多。
+      ⇒ **留下的**：`RMI_VULKAN_DENSE_GROUP_PROJECTIONS=0|1` 这个开关、
+      投影分组规则（`ProjectionGroup` 的 part 结构）、`format_runs`。
+      **关联**：本文件里事实十六、「核读一个冷矩阵只有 37–44 GB/s」那条、
+      「每 token 310 个 dispatch」那条、`src/vulkan/dense.rs` 的
+      `record_projection_group` / `format_runs` / `dense_group_projections_enabled`。
 
 - [ ] **两个布局探针（native / transposed / split）还在 PCIe 上量 —— 事实五与事实七要在设备内存上重测**
       **（2026-12-31 从事实十五拆出来。）**
