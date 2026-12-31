@@ -65,6 +65,20 @@ pub(crate) fn min_gpu_matmul_outputs() -> usize {
         .unwrap_or(16 * 1024)
 }
 
+/// How many projections the shared path left on the CPU by its own gates.
+///
+/// The strict Vulkan policy promises that the request really ran on the
+/// device; when it did not, this counter says how many projections the
+/// gates sent back to the host. It is a process-wide counter, so a reader
+/// compares two readings rather than expecting an absolute number.
+static GATE_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of projections the gates have rejected since the process
+/// started.
+pub(crate) fn gate_rejected_count() -> u64 {
+    GATE_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn offload_enabled() -> bool {
     // Tracing observes the requested backend; CPU/scalar scopes select exact CPU paths.
     crate::compute::ComputePolicy::legacy() != crate::compute::ComputePolicy::Cpu
@@ -134,6 +148,7 @@ impl GpuLinear {
                 !crate::compute::ComputePolicy::legacy().shape_pays_for_dispatch(outputs)
             })
         {
+            GATE_REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if std::env::var_os("RMI_GPU_TRACE_MATMUL").is_some() {
                 eprintln!("[gpu-matmul] gate-rejected rows={rows} n_in={n_in} n_out={n_out}");
             }
@@ -620,6 +635,32 @@ mod tests {
                 device_q8 / cpu,
             );
         }
+    }
+
+    /// A projection the gates reject stays on the CPU, and the strict
+    /// policy's end-of-request check needs to be able to say how many did.
+    #[test]
+    fn a_gated_projection_is_counted() {
+        let before = gate_rejected_count();
+        // One row is below the gate: the call returns false without touching
+        // the device, so the test needs no device.
+        let input = [1.0f32; 8];
+        let mut output = [0.0f32; 8];
+        let took = GpuLinear::default().try_matmul(
+            &[0u8; 8 * 8 * 4],
+            crate::vulkan::ops::GpuWeightFormat::Q8_0,
+            &input,
+            &mut output,
+            8,
+            8,
+            1,
+            None,
+        );
+        assert!(!took);
+        assert!(
+            gate_rejected_count() > before,
+            "the gate rejection was not counted"
+        );
     }
 
     #[test]
