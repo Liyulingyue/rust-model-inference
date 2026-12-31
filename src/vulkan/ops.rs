@@ -6056,6 +6056,33 @@ mod video_gpu_tests {
         assert!(worst < 1e-3, "cooperative matrix product is wrong: {worst}");
     }
 
+    /// The models' device does not carry the spike's two features.
+    ///
+    /// The spike is a diagnostic, and the two features it needs are
+    /// device-wide: the memory model changes how the driver compiles every
+    /// shader on the device. So the device the models run on leaves both
+    /// alone, and the diagnostic device turns them on when the device can
+    /// do the instructions at all. Without this the claim would only be a
+    /// sentence in a document, and the 1.2 path once did enable the memory
+    /// model on the models' device whatever the claim said.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_models_device_leaves_the_spikes_features_off() {
+        let models = crate::vulkan::VulkanContext::new().unwrap();
+        assert!(!models.cooperative_matrix_enabled());
+        assert!(!models.vulkan_memory_model_enabled());
+
+        let diagnostic = crate::vulkan::VulkanContext::new_with_diagnostics(true).unwrap();
+        assert_eq!(
+            diagnostic.cooperative_matrix_enabled(),
+            diagnostic.supports_cooperative_matrix()
+        );
+        assert_eq!(
+            diagnostic.vulkan_memory_model_enabled(),
+            diagnostic.supports_vulkan_memory_model()
+        );
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_float_projection_preserves_range_and_partial_tiles() {

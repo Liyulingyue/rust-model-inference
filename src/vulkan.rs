@@ -264,6 +264,19 @@ pub struct VulkanContext {
     /// with it changes how the driver compiles every shader, so the models'
     /// device leaves both alone and the spike's slot holds a placeholder.
     cooperative_matrix_enabled: bool,
+    /// Whether the Vulkan memory model is enabled on this device.
+    ///
+    /// The memory model changes how the driver compiles every shader on the
+    /// device, so only the diagnostic device turns it on. The models' device
+    /// leaves it alone, which is what keeps the spike from reaching the
+    /// production path.
+    vulkan_memory_model_enabled: bool,
+    /// Whether the device can run shaders in the Vulkan memory model.
+    ///
+    /// That is what the device reports; whether the model is enabled on it
+    /// is another matter, for the same reason the cooperative matrix
+    /// feature has two answers.
+    vulkan_memory_model: bool,
     /// Whether the device built the cooperative matrix spike.
     ///
     /// The spike is a diagnostic, not a production kernel: a device that
@@ -743,6 +756,9 @@ impl VulkanContext {
                             cooperative_matrix: candidate.cooperative_matrix,
                             cooperative_matrix_enabled: candidate.cooperative_matrix
                                 && candidate.diagnostics,
+                            vulkan_memory_model_enabled: candidate.vulkan_memory_model
+                                && candidate.diagnostics,
+                            vulkan_memory_model: candidate.vulkan_memory_model,
                             coop_gemm_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
@@ -826,6 +842,16 @@ impl VulkanContext {
     /// Whether the cooperative matrix feature is enabled on this device.
     pub(crate) fn cooperative_matrix_enabled(&self) -> bool {
         self.cooperative_matrix_enabled
+    }
+
+    /// Whether the Vulkan memory model is enabled on this device.
+    pub(crate) fn vulkan_memory_model_enabled(&self) -> bool {
+        self.vulkan_memory_model_enabled
+    }
+
+    /// Whether the device can run shaders in the Vulkan memory model.
+    pub(crate) fn supports_vulkan_memory_model(&self) -> bool {
+        self.vulkan_memory_model
     }
 
     /// Whether the device built the cooperative matrix spike.
@@ -3266,12 +3292,21 @@ impl VulkanContext {
         // The 1.2 structure carries the 16-bit float and the memory model,
         // and it must be the only one of the three in the chain: the
         // specification forbids naming the same feature in two structures.
+        //
+        // It lives out here, not inside the branch below, because the
+        // chain holds its address until `vkCreateDevice` runs: a structure
+        // that dies at the end of its block leaves the driver reading a
+        // stack slot that is already free, and that is a crash inside the
+        // loader, not an error the driver reports.
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+        features12.shader_float16 = candidate.shader_float16.into();
+        // The memory model changes how the driver compiles every shader, so
+        // only the diagnostic device turns it on.
+        features12.vulkan_memory_model =
+            (candidate.vulkan_memory_model && candidate.diagnostics).into();
+        features12.vulkan_memory_model_device_scope =
+            (candidate.vulkan_memory_model_device_scope && candidate.diagnostics).into();
         if candidate.api_version >= vk::API_VERSION_1_2 {
-            let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
-            features12.shader_float16 = candidate.shader_float16.into();
-            features12.vulkan_memory_model = candidate.vulkan_memory_model.into();
-            features12.vulkan_memory_model_device_scope =
-                candidate.vulkan_memory_model_device_scope.into();
             features12.p_next = next;
             next = &mut features12 as *mut _ as *mut std::os::raw::c_void;
         } else {
@@ -3305,11 +3340,17 @@ impl VulkanContext {
             extension_names.push(vk::KhrShaderFloat16Int8Fn::name().as_ptr());
         }
         // The cooperative matrix extension is never promoted to core either.
-        if candidate.cooperative_matrix {
+        // It belongs to the diagnostic device: the models' device does not
+        // use the instructions, and enabling the extension there would
+        // change the device for no reason.
+        if candidate.cooperative_matrix && candidate.diagnostics {
             extension_names.push(cooperative::EXTENSION_NAME.as_ptr());
         }
         // Before 1.2 the memory model is an extension of its own.
-        if candidate.vulkan_memory_model && candidate.api_version < vk::API_VERSION_1_2 {
+        if candidate.vulkan_memory_model
+            && candidate.diagnostics
+            && candidate.api_version < vk::API_VERSION_1_2
+        {
             extension_names.push(vk::KhrVulkanMemoryModelFn::name().as_ptr());
         }
 
