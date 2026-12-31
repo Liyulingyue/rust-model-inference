@@ -34,7 +34,7 @@ fn relative_l2(actual: &[f32], expected: &[f32]) -> f64 {
 /// the reference is measured on the device's numbers.
 fn request_device_if_asked() {
     if std::env::var_os("RMI_ZDT_GPU").is_some() {
-        rust_model_inference::ops::enable_gpu();
+        let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     }
 }
 

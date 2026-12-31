@@ -2104,6 +2104,79 @@ fn rejects_conflicting_modes_sizes_and_server_only_input_sources() {
 }
 
 #[test]
+fn minicpmo_speech_and_duplex_share_the_bundle_only() {
+    let check = |flags: &[&str]| {
+        let mut values = vec![
+            "rmi",
+            "--model",
+            "omni.gguf",
+            "--tts-model",
+            "tts.gguf",
+            "--tts-mmproj",
+            "not-a-real-bundle",
+        ];
+        values.extend_from_slice(flags);
+        validate_cli_options(&parse_cli_options(&args(&values))?)
+    };
+    let live = ["--audio-mmproj", "mic.gguf", "--duplex"];
+    check(&live).unwrap();
+    check(&["--audio-mmproj", "mic.gguf", "--serve"]).unwrap();
+    check(&["--tts", "--prompt", "Hello", "--out", "read.wav"]).unwrap();
+    check(&[
+        "--tts",
+        "--prompt",
+        "Hello",
+        "--audio-mmproj",
+        "mic.gguf",
+        "--ref-audio",
+        "voice.wav",
+        "--out",
+        "read.wav",
+    ])
+    .unwrap();
+    check(&[
+        "--mmproj",
+        "frame.gguf",
+        "--image",
+        "red.png",
+        "--prompt",
+        "Color?",
+        "--out",
+        "reply.wav",
+    ])
+    .unwrap();
+    assert!(check(&["--duplex"]).is_err());
+    assert!(check(&[
+        "--duplex",
+        "--audio-mmproj",
+        "mic.gguf",
+        "--prompt",
+        "Hello"
+    ])
+    .is_err());
+    assert!(check(&["--duplex", "--audio-mmproj", "mic.gguf", "--out", "a.wav"]).is_err());
+    let pair = [
+        "rmi",
+        "--model",
+        "llm.gguf",
+        "--tts-model",
+        "voice.gguf",
+        "--tts-mmproj",
+        "dir",
+    ];
+    for flags in [
+        &live[..],
+        &["--tts", "--prompt", "Hello", "--out", "read.wav"],
+        &["--prompt", "Hello", "--out", "reply.wav"],
+        &["--serve", "--audio-mmproj", "mic.gguf"],
+    ] {
+        let options = parse_cli_options(&args(&[&pair[..], flags].concat())).unwrap();
+        validate_cli_options(&options).unwrap();
+        assert!(options.validate_postprocessor().is_err());
+    }
+}
+
+#[test]
 fn edgeinstant_voice_cli_routes_and_conflicts() {
     let parse = |flags: &[&str]| {
         let mut values = vec![

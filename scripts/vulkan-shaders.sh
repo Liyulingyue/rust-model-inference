@@ -4,16 +4,20 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_affine
     stream_attention
     stream_bf16
     stream_bf16_vector
     stream_filter
     stream_gate
+    stream_hift
     stream_linear
     stream_map
     stream_norm
     stream_q8
+    stream_relative
     stream_scan
+    stream_taps
     stream_vector
     bias_gelu
     bias_relu
@@ -25,6 +29,7 @@ shader_names=(
     dory
     dory_matmul
     q8_matmul
+    q8_matmul_short
     q8_matmul_dp4a
     q8_matmul_grouped_dp4a
     q8_matmul_cooperative_dp4a
@@ -55,6 +60,7 @@ shader_names=(
     q4_k_matmul
     q4_k_matmul_tiled_dp4a
     q4_k_matmul_cooperative
+    q4_k_matmul_cooperative_direct
     q5_0_matmul
     q5_1_matmul
     q1_0_matmul
@@ -70,6 +76,7 @@ shader_names=(
     iq4_xs_matmul
     pack_expert_pairs
     q4_k_pairs
+    q4_k_quads
     q5_k_pairs
     q6_k_pairs
     sigmoid_moe_route
@@ -78,6 +85,7 @@ shader_names=(
     q5_k_matmul
     q5_k_matmul_tiled_dp4a
     q5_k_matmul_cooperative
+    q5_k_matmul_cooperative_direct
     q6_k_matmul
     f16_matmul
     bf16_matmul
@@ -146,6 +154,7 @@ shader_names=(
     attention_online
     attention_online_external
     attention_online_multi
+    attention_online_multi_f16
     attention_online_wide
     attention_noncausal_math
     kv_append_external
@@ -202,6 +211,7 @@ shader_names=(
     q8_matmul_lane_row
     q8_matmul_lane_row_dp4a
     float_matmul_small_wide
+    q8_matmul_cooperative_prefetch
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
@@ -304,7 +314,7 @@ check_workgroup_memory() {
     # `online_external_shared_bytes`; the two VoxLock tiles are gated by
     # `WIDE_TILE_SHARED_BYTES` in src/models/voxlock/gpu.rs.
     case "${shader##*/}" in
-        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_multi_f16.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|q4_k_weight_only_tiled.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
             return 0
             ;;
     esac
@@ -321,9 +331,13 @@ check_workgroup_memory() {
 check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
+    # The tiled weight-only projection gives the slot a placeholder when the
+    # device cannot run its 128-thread workgroup (q4_k_tiled_workgroup_supported).
     case "${shader##*/}" in
         attention_prepared_f16_fused.spv) limit=128 ;;
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
+        attention_online_multi.spv|attention_online_multi_f16.spv) limit=512 ;;
+        q4_k_weight_only_tiled.spv) limit=128 ;;
         voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
         voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac

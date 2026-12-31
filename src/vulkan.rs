@@ -374,6 +374,8 @@ pub struct ComputeStats {
     pub submissions: u64,
     pub static_uploads: u64,
     pub static_upload_bytes: u64,
+    /// Uploads that wanted device memory and got host memory instead.
+    pub device_upload_fallbacks: u64,
     pub host_write_bytes: u64,
     pub host_read_bytes: u64,
     pub transfer_submissions: u64,
@@ -389,6 +391,9 @@ impl ComputeStats {
             static_upload_bytes: self
                 .static_upload_bytes
                 .saturating_sub(before.static_upload_bytes),
+            device_upload_fallbacks: self
+                .device_upload_fallbacks
+                .saturating_sub(before.device_upload_fallbacks),
             host_write_bytes: self
                 .host_write_bytes
                 .saturating_sub(before.host_write_bytes),
@@ -406,6 +411,13 @@ impl ComputeStats {
 struct ComputeCounters {
     static_uploads: AtomicU64,
     static_upload_bytes: AtomicU64,
+    /// Uploads that wanted device memory and got host memory instead,
+    /// because the device heap was full.
+    ///
+    /// A host-visible buffer is system memory on a discrete GPU, so the
+    /// kernel reads such a weight over PCIe. That is a correct fallback and
+    /// a slow one, and nothing else in the process says which happened.
+    device_upload_fallbacks: AtomicU64,
     host_write_bytes: AtomicU64,
     host_read_bytes: AtomicU64,
     transfer_submissions: AtomicU64,
@@ -830,6 +842,26 @@ impl VulkanContext {
         lines.join("\n")
     }
 
+    pub(crate) fn apple_subgroup_reduction(&self) -> bool {
+        // File imports already require an integrated Apple GPU and Vulkan 1.1.
+        if !self.external_memory_host {
+            return false;
+        }
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::builder().push_next(&mut subgroup);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self._physical_device, &mut props)
+        };
+        subgroup.subgroup_size == 32
+            && subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE)
+    }
+
     pub(crate) fn is_apple_integrated(&self) -> bool {
         let properties = unsafe {
             self.instance
@@ -852,6 +884,10 @@ impl VulkanContext {
             submissions: self.submission_count(),
             static_uploads: self.counters.static_uploads.load(Ordering::Relaxed),
             static_upload_bytes: self.counters.static_upload_bytes.load(Ordering::Relaxed),
+            device_upload_fallbacks: self
+                .counters
+                .device_upload_fallbacks
+                .load(Ordering::Relaxed),
             host_write_bytes: self.counters.host_write_bytes.load(Ordering::Relaxed),
             host_read_bytes: self.counters.host_read_bytes.load(Ordering::Relaxed),
             transfer_submissions: self.counters.transfer_submissions.load(Ordering::Relaxed),
@@ -877,6 +913,28 @@ impl VulkanContext {
         self.counters
             .static_upload_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Count an upload that wanted device memory and got host memory, and
+    /// report the first one in this process.
+    fn count_device_upload_fallback(&self, bytes: usize) {
+        if self
+            .counters
+            .device_upload_fallbacks
+            .fetch_add(1, Ordering::Relaxed)
+            == 0
+        {
+            eprintln!(
+                "[GPU] Device memory is full: a {bytes}-byte upload fell back to host                  memory, so the kernels read it over PCIe. Free device memory to get                  the device's own speed back."
+            );
+        }
+    }
+
+    /// How many uploads wanted device memory and got host memory instead.
+    pub(crate) fn device_upload_fallbacks(&self) -> u64 {
+        self.counters
+            .device_upload_fallbacks
+            .load(Ordering::Relaxed)
     }
 
     fn recover_commands(&self, submission: &mut CommandSubmission) -> Result<(), VulkanError> {
@@ -2251,6 +2309,12 @@ impl VulkanContext {
                 // A full VRAM heap must preserve the shared-memory fallback.
                 // The staging buffer becomes the device buffer, so it must not
                 // go back into the slot.
+                //
+                // The fallback is silent by nature, and a silent fallback is
+                // how a probe ends up measuring PCIe and calling it the
+                // kernel: the numbers look exactly the same. So it is counted,
+                // and the first one in a process says so.
+                self.count_device_upload_fallback(size);
                 self.count_upload(size);
                 return Ok(staging_buffer);
             }

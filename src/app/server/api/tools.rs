@@ -103,6 +103,25 @@ fn validate_tools(tools: &[Tool], choice: &ToolChoice) -> Result<(), String> {
     crate::prompt::tool::validate_tools(tools, choice, tag_name)
 }
 
+fn validate_template_tokens(
+    tokenizer: &BPETokenizer,
+    ids: &[u32],
+    count: usize,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err("Chat template rendered an empty prompt".into());
+    }
+    if count > 0 {
+        let marker = tokenizer
+            .special_token_id("image_pad")
+            .ok_or("Required token missing: <|image_pad|>")?;
+        if ids.iter().filter(|&&id| id == marker).count() != count {
+            return Err("Chat template must emit one image placeholder per attached image".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn build_prompt(
     source: &dyn TensorSource,
     tokenizer: &BPETokenizer,
@@ -116,6 +135,33 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    let minicpmo = crate::models::minicpmo::matches(source);
+    let enable_thinking = enable_thinking.or_else(|| minicpmo.then_some(false));
+    if minicpmo && messages.iter().any(|m| !m.images.is_empty()) {
+        use crate::models::minicpmo::prompt::{build_chat_prompt, Turn};
+        let turns = messages.iter().map(|m| Turn {
+            role: &m.role,
+            text: &m.text,
+            image_offsets: m
+                .images
+                .iter()
+                .map(|image| image.text_offset.unwrap_or(0))
+                .collect(),
+            has_calls: !m.calls.is_empty() || m.call_id.is_some(),
+        });
+        let ids = build_chat_prompt(
+            tokenizer,
+            compiled_jinja,
+            turns,
+            !tools.is_empty(),
+            enable_thinking,
+        )?;
+        let images = messages
+            .iter()
+            .flat_map(|m| m.images.iter().map(|image| image.bytes.clone()))
+            .collect();
+        return Ok((ids, images));
+    }
     if let Some(model) = template_text::for_arch(arch) {
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err(format!("Architecture {arch} does not support image input"));
@@ -211,7 +257,34 @@ pub fn build_prompt(
         );
         return Ok((ids, Vec::new()));
     }
-    if arch == "mage_vl" {
+    let unimerge = crate::models::unimerge::is_model(source);
+    let model_jinja;
+    let jinja = if arch == "lfm3" || unimerge {
+        model_jinja = crate::prompt::jinja::Options {
+            jinja: true,
+            file: jinja.file.clone(),
+        };
+        &model_jinja
+    } else {
+        jinja
+    };
+    let last_user = messages.iter().rposition(|m| m.role == "user");
+    if matches!(
+        arch,
+        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop"
+    ) && messages
+        .iter()
+        .enumerate()
+        .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
+    {
+        return Err("Image input is supported only in the final user message".into());
+    }
+    let tool_history = || {
+        messages
+            .iter()
+            .any(|m| !m.calls.is_empty() || m.role == "tool")
+    };
+    if arch == "mage_vl" || (unimerge && (!tools.is_empty() || tool_history())) {
         validate_tools(tools, choice)?;
         if messages.is_empty() {
             return Err("No messages provided".into());
@@ -293,11 +366,33 @@ pub fn build_prompt(
         let owned;
         let template = if let Some(t) = compiled_jinja {
             t
+        } else if unimerge {
+            owned = jinja
+                .resolve(&|k| source.metadata(k).cloned())?
+                .ok_or("missing UniMerge chat template")?;
+            &owned
         } else {
             owned = crate::prompt::jinja::template_from_source(&|k| source.metadata(k).cloned())
                 .ok_or("missing Mage-VL chat template")??;
             &owned
         };
+        if unimerge {
+            let mut context =
+                json!({"messages": turns, "tools": tools, "add_generation_prompt": true});
+            if let Some(thinking) = enable_thinking {
+                context["enable_thinking"] = json!(thinking);
+            }
+            let text = template.render_context(&context)?;
+            let ids = tokenizer.encode(
+                &text,
+                crate::core::tokenizer::EncodeOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            );
+            validate_template_tokens(tokenizer, &ids, images.len())?;
+            return Ok((ids, images));
+        }
         return Ok((
             crate::models::mage_vl::prompt_tokens(
                 tokenizer,
@@ -463,36 +558,18 @@ pub fn build_prompt(
         jinja
     };
     let wall_brain = crate::models::wall_brain::is_model(source);
-    if wall_brain
-        && (!tools.is_empty()
-            || messages
-                .iter()
-                .any(|m| !m.calls.is_empty() || m.role == "tool"))
-    {
+    if wall_brain && (!tools.is_empty() || tool_history()) {
         return Err("Wall-Brain tool calls are unsupported".into());
     }
-    let last_user = messages.iter().rposition(|m| m.role == "user");
-    if matches!(
-        arch,
-        "edgeinstant" | "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop"
-    ) && messages
-        .iter()
-        .enumerate()
-        .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
-    {
-        return Err("Image input is supported only in the final user message".into());
-    }
     // The vision runtime expands one image marker per attachment after resize.
-    // Sophon conversations with tool history still need the tool-aware renderer.
+    // Conversations with tool history still need the tool-aware renderer.
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let template_handles_images = matches!(
         arch,
         crate::models::edgeinstant::ARCH | crate::models::sensenova_loop::ARCH
-    ) || wall_brain
-        || (crate::models::sophon_realtime::is_thinker(source)
-            && messages
-                .iter()
-                .all(|m| m.calls.is_empty() && m.role != "tool"));
+    ) || unimerge
+        || wall_brain
+        || (crate::models::sophon_realtime::is_thinker(source) && !tool_history());
     if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()
@@ -554,16 +631,7 @@ pub fn build_prompt(
             )?
         };
         if let Some(ids) = ids {
-            if has_images {
-                let marker = tokenizer
-                    .special_token_id("image_pad")
-                    .ok_or("Required token missing: <|image_pad|>")?;
-                if ids.iter().filter(|&&id| id == marker).count() != attached_images.len() {
-                    return Err(
-                        "Chat template must emit one image placeholder per attached image".into(),
-                    );
-                }
-            }
+            validate_template_tokens(tokenizer, &ids, attached_images.len())?;
             return Ok((ids, attached_images));
         }
     }
@@ -1600,6 +1668,74 @@ mod tests {
         .unwrap()
     }
 
+    fn qwen35_source(name: &str) -> MetadataOnly {
+        MetadataOnly(HashMap::from([
+            (
+                "general.architecture".into(),
+                MetaValue::String("qwen35".into()),
+            ),
+            ("general.name".into(), MetaValue::String(name.into())),
+        ]))
+    }
+
+    #[test]
+    fn unimerge_requires_a_template_to_preserve_the_thinking_default() {
+        use crate::app::cli::CliOptions;
+        let mut source = qwen35_source("UniMerge-Qwen3.5-4B-General-10in1");
+        let mut options = CliOptions::default();
+        let key = "tokenizer.chat_template";
+        for value in [None, Some(" "), Some("{{ messages }}")] {
+            if let Some(text) = value {
+                source.0.insert(key.into(), MetaValue::String(text.into()));
+            }
+            assert_eq!(
+                crate::models::unimerge::validate_options(&options, &source).is_ok(),
+                value == Some("{{ messages }}")
+            );
+        }
+        source.0.remove(key);
+        options.chat_template_file = Some("custom.jinja".into());
+        crate::models::unimerge::validate_options(&options, &source).unwrap();
+
+        let empty = crate::prompt::jinja::JinjaChatTemplate::compile(
+            "{% if false %}ignored{% endif %}",
+            "conditional template",
+        )
+        .unwrap();
+        for available in [Vec::new(), tools()] {
+            assert!(build_prompt(
+                &source,
+                &tokenizer(),
+                "qwen35",
+                &user_message(),
+                &available,
+                &ToolChoice::Auto,
+                None,
+                &Default::default(),
+                Some(&empty),
+            )
+            .unwrap_err()
+            .contains("empty"));
+        }
+    }
+
+    #[test]
+    fn unimerge_detects_an_open_think_block_in_the_rendered_prompt() {
+        let tokenizer = thinking_tokenizer();
+        let starts = |name: &str, ids: &[u32]| {
+            let source = qwen35_source(name);
+            template_text::prompt_starts_thinking("qwen35", &source, &tokenizer, ids)
+        };
+        let name = "UniMerge-Qwen3.5-4B-General-10in1";
+        let open = tokenizer.token_id("<think>").unwrap();
+        let close = tokenizer.token_id("</think>").unwrap();
+        let lf = tokenizer.token_id("Ċ").unwrap();
+        assert!(starts(name, &[open, lf]));
+        assert!(!starts(name, &[open, lf, lf, close, lf, lf]));
+        assert!(!starts(name, &[]));
+        assert!(!starts("Qwen3.5", &[open, lf]));
+    }
+
     fn prompt_ids_for_arch(arch: &str, enable_thinking: Option<bool>) -> Vec<u32> {
         let tokenizer = thinking_tokenizer();
         let source = MetadataOnly(HashMap::new());
@@ -2495,6 +2631,10 @@ mod tests {
         let edge = render(&sense_nova, "edgeinstant", &messages, &template).unwrap();
         assert_eq!(edge.0, ids);
         assert_eq!(edge.1, images);
+        let unimerge = qwen35_source("UniMerge-Qwen3.5-2B-DomainMix-16in1");
+        let merged = render(&unimerge, "qwen35", &messages, &template).unwrap();
+        assert_eq!(merged.0, ids);
+        assert_eq!(merged.1, images);
         let marker = tokenizer.special_token_id("image_pad").unwrap();
         let cli = crate::prompt::jinja::media_conversation_tokens(
             &tokenizer,
@@ -2518,6 +2658,10 @@ mod tests {
         );
         messages[0].images[0].text_offset = Some(3);
         let ordered = render_sensenova(&messages, &template).unwrap().0;
+        assert_eq!(
+            render(&unimerge, "qwen35", &messages, &template).unwrap().0,
+            ordered
+        );
         assert!(tokenizer
             .decode(&ordered, true)
             .contains("que<|vision_start|><|image_pad|><|vision_end|>stion"));
@@ -2534,6 +2678,59 @@ mod tests {
         assert!(render_sensenova(&messages, &template)
             .unwrap_err()
             .contains("final user message"));
+    }
+
+    #[test]
+    fn unimerge_renders_tools_and_history_with_the_checkpoint_template() {
+        let source = qwen35_source("UniMerge-Qwen3.5-4B-General-10in1");
+        let tokenizer = tokenizer();
+        let template = crate::prompt::jinja::JinjaChatTemplate::compile(
+            "{{ tools[0].function.name if tools else messages[1].tool_calls[0].function.name }}\
+             {% if messages[0].content[1].type == 'image' %}<|image_pad|>{% endif %}\
+             {% if enable_thinking is not defined %}default{% endif %}",
+            "UniMerge tools",
+        )
+        .unwrap();
+        let mut messages = user_message();
+        let mut image = super::super::image_input::ImageRef::new(vec![1], "photo");
+        image.text_offset = Some(3);
+        messages[0].images.push(image);
+        let render = |messages: &[Message], tools: &[Tool]| {
+            let (ids, images) = build_prompt(
+                &source,
+                &tokenizer,
+                "qwen35",
+                messages,
+                tools,
+                &ToolChoice::Auto,
+                None,
+                &Default::default(),
+                Some(&template),
+            )
+            .unwrap();
+            assert_eq!(images, vec![vec![1]]);
+            assert_eq!(tokenizer.decode(&ids, true), "lookup<|image_pad|>default");
+        };
+        render(&messages, &tools());
+        messages.push(Message {
+            role: "assistant".into(),
+            text: String::new(),
+            calls: vec![ToolCall {
+                id: "first".into(),
+                name: "lookup".into(),
+                arguments: json!({"city": "Paris"}),
+            }],
+            call_id: None,
+            images: vec![],
+        });
+        messages.push(Message {
+            role: "tool".into(),
+            text: "OK".into(),
+            calls: vec![],
+            call_id: Some("first".into()),
+            images: vec![],
+        });
+        render(&messages, &[]);
     }
 
     #[test]

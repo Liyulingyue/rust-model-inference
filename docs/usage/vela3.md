@@ -18,7 +18,7 @@
 
 ## 权重目录
 
-保留官方包的配置、tokenizer、chat template 和所用任务的 safetensors。下载位置使用 `models/<repo>/`，文件哈希与固定参考版本见 [snapshots.json](../../tools/oracle/vela3/snapshots.json)。
+保留官方包的配置、tokenizer、chat template 和所用任务的 safetensors。下载位置使用 `models/<repo>/`，文件哈希与固定参考版本见 [snapshots.json](../../src/models/vela3/snapshots.json)。
 
 d3 四个变体还需要其 `vela3_config.json` 固定的独立底座，包含完整模型分片、`readout.safetensors`、`decision_config.json` 与 tokenizer。必须匹配 **base.revision**：当前魔搭 d3-mini、d3-turbo 镜像权重与 Vela 固定版本不同，不能把镜像最新版当成同一个参考 checkpoint。加载时按内置 snapshots.json 流式校验配置、tokenizer、完整权重分片和 readout 的 SHA256，并确认分片索引只选择已校验文件；缺少或未知的 base.revision、同形状的错误底座都会报错。校验需要顺序读取权重，会增加启动时间。
 

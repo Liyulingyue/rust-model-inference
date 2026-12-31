@@ -170,7 +170,7 @@ Q4_K_M + 翻译 prompt + greedy 三者组合的退化，不是代码 bug。llama
 
 | GGUF `general.architecture` | tokenizer.ggml.pre | 进入 trunk | chat template | 入口 |
 |---|---|---|---|---|
-| `hunyuan-dense` | `hunyuan-dense` | qwen3 trunk（委托） | `<|hy_User|>...<|hy_Assistant|>` | `src/models/qwen3/hunyuan.rs` → `qwen3::text::run_inference_tokens` |
+| `hunyuan-dense` | `hunyuan-dense` | qwen3 trunk（委托） | `<\|hy_User\|>...<\|hy_Assistant\|>` | `src/models/qwen3/hunyuan.rs` → `qwen3::text::run_inference_tokens` |
 | `hunyuan` | `hunyuan` | qwen3 trunk（委托） | **无 chat 模板**，raw 文本（无 BOS） | 同上；`build_hunyuan_chat_prompt` 自动判别 |
 
 `src/app/text.rs` 按 `arch == "hunyuan-dense"` 或 `arch == "hunyuan"` 把 CLI 路由到 hunyuan.rs。

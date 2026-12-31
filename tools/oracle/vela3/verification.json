@@ -13,7 +13,7 @@
   },
   "scope": "Native Rust safetensors System One; original records use CPU, and gpu_2026_11_06 adds shared Vulkan projections. No Python or external inference framework in runtime.",
   "reference_manifest": {
-    "path": "tools/oracle/vela3/snapshots.json",
+    "path": "src/models/vela3/snapshots.json",
     "sha256": "630393a780ae9886997e5065c33e37a2ca388591df6aba7d3b7069516bf1ace3"
   },
   "comparison_policy": {

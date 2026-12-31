@@ -13,17 +13,22 @@ static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[cfg(not(target_arch = "x86_64"))]
 static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Unit-test builds scope the GPU request to the test thread.
-///
-/// libtest runs tests concurrently in one process. A process-wide flag set by
-/// one test changes the backend of every CPU-only test running next to it
-/// (bit-exact prefill comparisons then compare GPU numerics against CPU
-/// numerics), and the failing set changes with scheduling. Each test thread
-/// opts in with `enable_gpu`; `ComputePool` copies the flag to its workers at
-/// dispatch time. Integration tests and the binary keep the process-wide flag.
-#[cfg(all(test, feature = "vulkan"))]
+// The GPU request of the calling thread.
+//
+// libtest runs tests concurrently in one process, and the integration test
+// binaries link the library without `cfg(test)`, so a process-wide flag set
+// by one test changes the backend of every CPU-only test running next to it
+// (bit-exact prefill comparisons then compare GPU numerics against CPU
+// numerics), and the failing set changes with scheduling. The request lives
+// in thread-local storage: the test thread asks for the device with
+// `enable_gpu` (the unit tests) or `enable_gpu_for_this_thread` (the
+// integration tests), and `ComputePool` copies the flag to its workers at
+// dispatch time. The binary's own path stays process-wide.
 thread_local! {
     static GPU_ENABLED_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many thread-scoped requests this thread holds. A guard drops one
+    /// at a time, so a nested request does not clear the flag early.
+    static GPU_REQUEST_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Set once on a `ComputePool` worker. `enable_gpu` must never run there:
     /// the worker would hold `GPU_TEST_LOCK` until the pool drops.
     static COMPUTE_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -66,8 +71,75 @@ pub fn enable_gpu() {
     GPU_ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// A GPU request that belongs to one thread.
+///
+/// The request is visible to the thread that asked for it and to the
+/// `ComputePool` workers it dispatches to, and to nobody else. Dropping the
+/// guard ends the request, so the thread goes back to the CPU path.
+#[cfg(not(test))]
+#[must_use = "the request ends when the guard is dropped"]
+pub struct GpuRequest {
+    /// The device lock. The Vulkan device, its command buffer and its fence
+    /// are process-wide singletons, so two GPU tests must not submit through
+    /// the same fence at the same time.
+    #[cfg(feature = "vulkan")]
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(not(test))]
+impl Drop for GpuRequest {
+    fn drop(&mut self) {
+        GPU_REQUEST_DEPTH.with(|depth| {
+            let remaining = depth.get().saturating_sub(1);
+            depth.set(remaining);
+            if remaining == 0 {
+                GPU_ENABLED_TLS.with(|enabled| enabled.set(false));
+            }
+        });
+    }
+}
+
+/// Ask for the device on the calling thread only.
+///
+/// The integration test binaries link the library without `cfg(test)`, so
+/// `enable_gpu` leaves a process-wide request there: one GPU test in a
+/// binary drags every CPU-only test of the same binary onto the device, and
+/// the bit-exact comparisons then compare GPU numerics against CPU
+/// numerics. This entry point keeps the request inside the calling thread
+/// (and the `ComputePool` workers it dispatches to) and holds the device
+/// lock, so the integration tests get the isolation the unit tests already
+/// have.
+///
+/// The returned guard owns the request: hold it for as long as the test
+/// wants the device.
+#[cfg(not(test))]
+pub fn enable_gpu_for_this_thread() -> GpuRequest {
+    // The same guards the unit-test path has: a worker or a rayon thread
+    // would hold the device lock until the pool drops.
+    assert!(
+        !COMPUTE_POOL_WORKER.with(|worker| worker.get()),
+        "enable_gpu_for_this_thread() called on a ComputePool worker; it would \
+         hold the GPU test lock until the pool drops"
+    );
+    assert!(
+        rayon::current_thread_index().is_none(),
+        "enable_gpu_for_this_thread() called on a rayon worker; it would hold \
+         the GPU test lock for the rayon pool's lifetime"
+    );
+    #[cfg(feature = "vulkan")]
+    let lock = GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    GPU_REQUEST_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    GPU_ENABLED_TLS.with(|enabled| enabled.set(true));
+    GpuRequest {
+        #[cfg(feature = "vulkan")]
+        _lock: lock,
+    }
+}
+
 /// Mark a `ComputePool` worker so `enable_gpu` can reject a deadlocking call.
-#[cfg(all(test, feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 pub(crate) fn mark_compute_pool_worker() {
     COMPUTE_POOL_WORKER.with(|worker| worker.set(true));
 }
@@ -106,14 +178,24 @@ pub fn gpu_requested() -> bool {
         refuse_gpu_policy_from_rayon();
         GPU_ENABLED_TLS.with(|enabled| enabled.get())
     }
-    #[cfg(not(all(test, feature = "vulkan")))]
+    #[cfg(not(test))]
+    {
+        // The binary asks for the device process-wide, an integration test
+        // asks for it on its own thread. A thread that sees neither has no
+        // device to use.
+        if GPU_ENABLED.load(Ordering::Relaxed) {
+            return true;
+        }
+        GPU_ENABLED_TLS.with(|enabled| enabled.get())
+    }
+    #[cfg(all(test, not(feature = "vulkan")))]
     {
         GPU_ENABLED.load(Ordering::Relaxed)
     }
 }
 
 /// Copy the dispatching thread's test-scoped GPU request into a pool worker.
-#[cfg(all(test, feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 pub(crate) fn set_thread_gpu_requested(enabled: bool) {
     GPU_ENABLED_TLS.with(|flag| flag.set(enabled));
 }
@@ -184,7 +266,7 @@ static VULKAN_CONTEXT: OnceLock<Result<VulkanContext, String>> = OnceLock::new()
 /// from run to run. [`enable_gpu`] takes the lock for the lifetime of the test
 /// thread; [`gpu_test_guard`] lets a CPU-only test take the same lock when it
 /// must not observe a concurrent GPU test's policy changes.
-#[cfg(all(test, feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, feature = "vulkan"))]
@@ -205,6 +287,13 @@ pub(crate) struct GpuTestScope {
 #[cfg(all(test, feature = "vulkan"))]
 impl Drop for GpuTestScope {
     fn drop(&mut self) {
+        // The thread-scoped request dies with the thread that asked for it.
+        // Only the scope that holds the lock owns the request: the handle
+        // `gpu_test_guard` returns borrows the same scope.
+        if self._lock.is_some() {
+            GPU_ENABLED_TLS.with(|enabled| enabled.set(false));
+        }
+        #[cfg(all(test, feature = "vulkan"))]
         reset_gpu_globals_for_test();
     }
 }
@@ -220,6 +309,7 @@ fn acquire_gpu_test_scope() {
         }
         // `--test-threads=1` reuses one thread, so the TLS scope never drops
         // between tests: clear whatever the previous test left behind.
+        #[cfg(all(test, feature = "vulkan"))]
         reset_gpu_globals_for_test();
     });
 }
@@ -582,6 +672,43 @@ pub fn all_finite(values: &[f32]) -> bool {
         return unsafe { all_finite_neon(values) };
     }
     values.iter().all(|value| value.is_finite())
+}
+
+/// Whether every value is finite, over the pool's threads.
+///
+/// A projection carries millions of values, and one thread walks them at a
+/// few gigabytes a second: the check was a quarter of the projections'
+/// time. The threads of the pool walk them together, and the answer is the
+/// one the single-threaded walk gives.
+pub fn all_finite_parallel(pool: &crate::core::thread_pool::ComputePool, values: &[f32]) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let workers = pool.n_threads();
+    if workers <= 1 || values.len() < 1 << 16 {
+        return all_finite(values);
+    }
+    let finite = AtomicBool::new(true);
+    let seen = &finite;
+    let chunk = values.len().div_ceil(workers);
+    let values_ptr = values.as_ptr();
+    let len = values.len();
+    pool.compute(move |worker, _| {
+        if !seen.load(Ordering::Relaxed) {
+            return;
+        }
+        let start = worker * chunk;
+        let end = (start + chunk).min(len);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the workers own the segments they read, and the pool's
+        // dispatch finishes before this call returns, so the values are
+        // still there.
+        let segment = unsafe { std::slice::from_raw_parts(values_ptr.add(start), end - start) };
+        if !all_finite(segment) {
+            seen.store(false, Ordering::Relaxed);
+        }
+    });
+    finite.load(Ordering::Relaxed)
 }
 
 #[cfg(target_arch = "x86_64")]

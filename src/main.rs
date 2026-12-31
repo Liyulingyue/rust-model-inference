@@ -5,6 +5,7 @@ use rust_model_inference::app;
 use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
+use rust_model_inference::models::embeddinggemma2::{self, TextGgufFlavor};
 use rust_model_inference::models::qwen3::embedding::print_embedding;
 use rust_model_inference::models::{motubrain2, unlimited_svg};
 use rust_model_inference::open_model_source;
@@ -15,6 +16,8 @@ use rust_model_inference::MetaValue;
 use rust_model_inference::TensorSource;
 
 const USAGE: &str = "Usage: rust-model-inference --model <path.gguf-or-ggufrs> [--prompt ...] [--threads N] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--max-context N (default 8192)] [--repetition-penalty α (default 1.0 = disabled)] [--serve [--host 0.0.0.0] [--port 8080]]\n\nFLUNG-8B: --model <safetensors-directory|flung.gguf> --prompt TEXT [--steps N --stable-stop N --max-tokens N --threads N --compute cpu|auto|vulkan] | Semi-autoregressive flow language model; official BF16 safetensors or the BF16/Q4_0 GGUF this repository exports; a Q4_0 GGUF on a Vulkan device runs the persistent device graph (all 34 layers in one command buffer); see docs/develop/FLUNG.md
+
+Streaming translation: --model <Confucius4-T3PO.gguf> --translate zh2en|en2zh [--latency-mode low|native|high] [--prompt TEXT] [--max-tokens N]. Without --prompt, feed one text chunk per line on stdin. EOF flushes pending input. HTTP POST /v1/translations.
 
 Text generation accepts --seed N (nonnegative), --top-k N and --top-p P only when supported by the decoder. Omit --seed for the original sampling behavior. Use --temp 0 for greedy decoding.
 MTP draft head: --mtp-draft N turns the Qwen3.5 decode into a speculative one: the checkpoint's own MTP head (block 64) proposes N tokens per round and the target verifies them in one forward pass. Greedy only (--temp 0) and text-only prompts; the draft head runs on the CPU, so on a 27B Q8_0 checkpoint the speculative decode is not faster than the plain one (the forward is compute bound). Qwen4 checkpoints that carry an MTP head are supported too, on --compute cpu or auto. See docs/develop/TODO.md (TODO-072).
@@ -59,7 +62,7 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
         DispatchMode::Yue2
     } else if options.song {
         DispatchMode::Song
-    } else if options.tts && options.edgeinstant_voice.is_none() {
+    } else if options.tts && options.edgeinstant_voice.is_none() && options.tts_model.is_none() {
         DispatchMode::Tts
     } else if options.laya_request.is_some() {
         DispatchMode::Laya
@@ -223,8 +226,11 @@ fn main() {
         println!("\nPaddleOCR-VL: --model <safetensors directory or GGUF> --image <path|-> [--prompt OCR:] [--max-tokens N] [--out result.txt --overwrite] [--compute cpu|auto|vulkan]. Use the official task prompt for tables, formulas, charts, seals or spotting.");
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
+        println!("\nKreflux-Reward-9B (the Rerank mode summary above describes the legacy Jina/Qwen3 normalization): --model <Kreflux-Reward-9B-*.gguf> --rerank --rerank-query <PROMPT> --rerank-doc <RESPONSE> [--rerank-doc ...] [--rerank-max-tokens N] [--compute cpu|auto|vulkan] | text-only scalar reward scoring; relevance_score is the raw reward logit; --rerank-instruction, --thinking, --mmproj, --embedding, JEV and non-F32 KV are rejected; see docs/usage/kreflux-reward-9b.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
+        println!("MiniCPM-o 4.5 speech: --model <language.gguf> --tts-model <tts.gguf> --tts-mmproj <token2wav-gguf directory> [--audio-mmproj <audio.gguf> [--ref-audio voice.wav]] [--mmproj <vision.gguf>]");
+        println!("  Read with --tts --prompt TEXT --out speech.wav, answer with --prompt TEXT [--audio WAV] --out reply.wav, or use --duplex with --audio-mmproj for JSONL.");
         println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f16|f32] [--edgeinstant-voice <voice.gguf> --out answer.wav]. Add --tts to read the prompt. Use --duplex with --mmproj and --edgeinstant-voice for JSONL voice sessions.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         println!("Wan2.1 T2V: --model <wan21.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps N --cfg N --seed N --negative-prompt TEXT --video-solver unipc|dpm++ --video-shift N] [--compute cpu|auto|vulkan]. See docs/usage/wan21.md.");
@@ -247,6 +253,18 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
+    if options.translate.is_some() {
+        let source =
+            open_model_source(&options.model, ComponentRole::Llm).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2)
+            });
+        app::run_or_exit(app::text::run_template_text_cli(
+            Arc::from(source),
+            &options,
+        ));
+        return;
+    }
     if options.enhance
         && rust_model_inference::models::audio_enhancement::requires_early_dispatch(&options.model)
     {
@@ -388,12 +406,10 @@ fn main() {
         ));
         return;
     }
-    if source.as_deref().is_some_and(|source| {
-        source
-            .metadata("general.architecture")
-            .and_then(MetaValue::to_string_val)
-            .is_some_and(app::text::is_template_text_arch)
-    }) {
+    if source
+        .as_deref()
+        .is_some_and(|source| app::text::is_template_text_arch(app::text::text_arch(source)))
+    {
         let source = Arc::from(source.expect("text source was just checked"));
         app::run_or_exit(app::text::run_template_text_cli(source, &options));
         return;
@@ -1042,8 +1058,17 @@ fn main() {
         }
     };
     let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
-    if options.audio_mmproj.is_some() && !sophon {
-        app::run_or_exit(Err("--audio-mmproj requires a Sophon thinker".into()));
+    let minicpmo = rust_model_inference::models::minicpmo::matches(source.as_ref());
+    if !minicpmo {
+        if let Err(error) = options.validate_postprocessor() {
+            app::run_or_exit(Err(error));
+            return;
+        }
+    }
+    if options.audio_mmproj.is_some() && !sophon && !minicpmo {
+        app::run_or_exit(Err(
+            "--audio-mmproj requires a Sophon thinker or MiniCPM-o 4.5".into(),
+        ));
         return;
     }
     if rust_model_inference::models::decision::is_arch(&app::arch_of(source.as_ref())) {
@@ -1079,6 +1104,20 @@ fn main() {
         .metadata("general.architecture")
         .and_then(MetaValue::to_string_val)
         .unwrap_or_default();
+    let is_kreflux_reward = arch == "qwen35"
+        && rust_model_inference::models::qwen35::validate_reward_contract(source.as_ref()).is_ok();
+    if options.jev && is_kreflux_reward {
+        app::run_or_exit(Err(
+            "Kreflux-Reward-9B has a scalar reward head and no LM head; JEV is unsupported".into(),
+        ));
+        return;
+    }
+    if options.embedding && is_kreflux_reward {
+        app::run_or_exit(Err(
+            "Kreflux-Reward-9B is a scalar reward model; --embedding is unsupported".into(),
+        ));
+        return;
+    }
     if arch == "qwen4exp" {
         if options.kv_format_explicit && options.kv_format != app::KvFormat::F32 {
             app::run_or_exit(Err("Qwen4 supports only --kv-cache f32".into()));
@@ -1125,10 +1164,10 @@ fn main() {
 
     let (max_tokens, temperature) = app::resolve_cli_generation_options(&options);
     let prompt = options.prompt.as_deref().unwrap_or_default();
-    // `--jinja` / `--chat-template-file`. Off unless asked for, so the
-    // hand-written builders keep producing today's exact token ids.
+    // UniMerge's default thinking policy differs between the 2B and larger releases.
+    let unimerge = rust_model_inference::models::unimerge::is_model(source.as_ref());
     let jinja_options = rust_model_inference::prompt::jinja::Options {
-        jinja: options.jinja || sophon,
+        jinja: options.jinja || sophon || unimerge,
         file: options.chat_template_file.clone(),
     };
 
@@ -1136,6 +1175,21 @@ fn main() {
         .mmproj
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
+    if unimerge {
+        app::run_or_exit(rust_model_inference::models::unimerge::validate_options(
+            &options,
+            source.as_ref(),
+        ));
+        if let Some(path) =
+            explicit_mmproj.filter(|_| options.image.is_none() && options.video.is_none())
+        {
+            let vision = open_or_exit(path, ComponentRole::Mmproj);
+            app::run_or_exit(rust_model_inference::models::unimerge::validate_components(
+                source.as_ref(),
+                vision.as_ref(),
+            ));
+        }
+    }
     if sophon && options.audio.is_none() {
         if let Some(path) = explicit_mmproj {
             let vision = open_or_exit(path, ComponentRole::Mmproj);
@@ -1238,6 +1292,50 @@ fn main() {
         return;
     }
 
+    if unimerge && video.is_some() && options.jev {
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
+
+    if minicpmo && tts_model.is_some() {
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
+    if minicpmo
+        && (audio.is_some() || video.is_some() || options.audio_mmproj.is_some())
+        && !options.embedding
+    {
+        let error = if options.bench || options.dump_logits || options.profile {
+            Some("audio/video generation is incompatible with --bench, --dump-logits and --profile")
+        } else if video.is_some() && image.is_some() {
+            Some("choose either --image or --video")
+        } else if audio.is_some() && options.audio_mmproj.is_none() {
+            Some("--audio requires --audio-mmproj")
+        } else if audio.is_none() && video.is_none() {
+            Some("pass --audio or --video when using --audio-mmproj without speech output")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            app::run_or_exit(Err(format!("MiniCPM-o 4.5: {error}")));
+            return;
+        }
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
+
     if sophon
         && (audio.is_some()
             || video.is_some()
@@ -1306,20 +1404,51 @@ fn main() {
             ));
         }
         let started = std::time::Instant::now();
-        let result = if app::arch_of(source.as_ref()) == "gemma4-embedding" {
-            if video.is_some() {
-                Err("EmbeddingGemma video embedding is not implemented".into())
-            } else {
-                rust_model_inference::models::embeddinggemma2::compute_media_embedding(
+        let result = match app::embeddinggemma_flavor(&app::arch_of(source.as_ref())) {
+            Some(TextGgufFlavor::Google) => embeddinggemma2::validate_media_kinds(
+                TextGgufFlavor::Google,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            )
+            .and_then(|()| {
+                embeddinggemma2::compute_media_embedding(
                     source.clone(),
                     image,
                     audio,
                     prompt,
                     options.threads,
                 )
-            }
-        } else {
-            app::run_omni_embedding(
+            }),
+            Some(TextGgufFlavor::LlamaCpp) => embeddinggemma2::validate_media_kinds(
+                TextGgufFlavor::LlamaCpp,
+                image.is_some(),
+                audio.is_some(),
+                video.is_some(),
+            )
+            .and_then(|()| {
+                let mmproj_path = explicit_mmproj.unwrap_or_else(|| {
+                    eprintln!("Image embedding requires --mmproj");
+                    std::process::exit(1);
+                });
+                rust_model_inference::format::ggufrs::open_model_source(
+                    mmproj_path,
+                    rust_model_inference::format::ggufrs::ComponentRole::Mmproj,
+                )
+                .map_err(|error| {
+                    format!("Failed to load mmproj {}: {error}", mmproj_path.display())
+                })
+                .and_then(|mmproj| {
+                    embeddinggemma2::compute_media_embedding_mmproj(
+                        source.clone(),
+                        Arc::from(mmproj),
+                        image,
+                        prompt,
+                        options.threads,
+                    )
+                })
+            }),
+            None => app::run_omni_embedding(
                 source.as_ref(),
                 explicit_mmproj.unwrap_or_else(|| {
                     eprintln!("media embedding requires --mmproj");
@@ -1330,7 +1459,7 @@ fn main() {
                 audio,
                 prompt,
                 options.threads,
-            )
+            ),
         };
         let embedding = match result {
             Ok(value) => value,
@@ -1348,6 +1477,28 @@ fn main() {
     }
 
     if options.rerank {
+        if is_kreflux_reward {
+            if options
+                .mmproj
+                .as_deref()
+                .is_some_and(|path| !path.as_os_str().is_empty())
+            {
+                eprintln!(
+                    "Inference error: Kreflux-Reward-9B is text-only and does not accept --mmproj"
+                );
+                std::process::exit(1);
+            }
+            if options.thinking == Some(true) {
+                eprintln!(
+                    "Inference error: Kreflux-Reward-9B fixes enable_thinking=false and cannot run with --thinking"
+                );
+                std::process::exit(1);
+            }
+            if options.kv_format_explicit && options.kv_format != app::KvFormat::F32 {
+                eprintln!("Inference error: Kreflux-Reward-9B currently requires --kv-cache f32");
+                std::process::exit(1);
+            }
+        }
         // Load documents from --rerank-doc (repeatable) and/or
         // --rerank-documents <file>. The CLI validator in
         // `validate_cli_options` already required at least one source;
@@ -1368,11 +1519,11 @@ fn main() {
                 }
             }
         }
-        // Soft per-doc word-based truncation (qwen3 path); the jina
-        // path already runs per-doc and the limit is enforced by
-        // context_length inside compute_rerank_score.
+        // Qwen3/Jina keep the legacy soft word cap. Kreflux-Reward-9B uses
+        // its model-card contract instead: tokenize the full rendered chat
+        // and left-truncate to `--rerank-max-tokens` (default 4096).
         let max_words = options.rerank_max_tokens.unwrap_or(512);
-        let docs: Vec<String> = if max_words == 0 {
+        let docs: Vec<String> = if is_kreflux_reward || max_words == 0 {
             docs
         } else {
             docs.into_iter()
@@ -1403,6 +1554,8 @@ fn main() {
             &docs,
             n_threads,
             options.rerank_instruction.as_deref(),
+            options.rerank_max_tokens,
+            prefill_batch_size,
         ) {
             Ok(scores) => scores,
             Err(error) => {
@@ -1411,7 +1564,9 @@ fn main() {
             }
         };
         // jina-bert-v2 returns raw CLS logits, qwen3 returns softmaxed
-        // yes_probabilities. Normalize to `[0, 1]` for a unified column.
+        // yes_probabilities, and qwen35 reward returns its raw scalar logit.
+        // Only Jina is normalized here; reward scores are intentionally
+        // relative within a prompt and are not calibrated probabilities.
         let scores: Vec<f32> = if arch == "jina-bert-v2" {
             scores
                 .iter()
@@ -1471,7 +1626,22 @@ fn main() {
     }
 
     let sophon_image = sophon && image.is_some() && video.is_none() && !options.embedding;
-    if !options.jev && (arch == "mage_vl" || sophon_image) {
+    if !options.jev
+        && (arch == "mage_vl"
+            || sophon_image
+            || (minicpmo
+                && (!prompt.is_empty() || image.is_some() || explicit_mmproj.is_some())
+                && !options.bench
+                && !options.dump_logits
+                && !options.profile))
+    {
+        if minicpmo && (prompt.is_empty() || options.chat_template.is_some()) {
+            app::run_or_exit(Err(
+                "MiniCPM-o 4.5 chat requires --prompt and the GGUF template (omit --chat-template)"
+                    .into(),
+            ));
+            return;
+        }
         if arch == "mage_vl"
             && (video.is_some()
                 || audio.is_some()

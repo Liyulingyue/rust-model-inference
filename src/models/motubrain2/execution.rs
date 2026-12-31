@@ -159,6 +159,7 @@ impl<'a> Execution<'a> {
                         spec,
                         &check_rows,
                         self.attention_math,
+                        1.0,
                     )
                 {
                     Ok(())

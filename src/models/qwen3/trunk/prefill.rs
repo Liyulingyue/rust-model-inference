@@ -67,7 +67,7 @@ const MODEL_CONTRACT_DECODE_STEPS: usize = 16;
 /// memory budget that is enough to lose the device, so the GPU caps prefill
 /// chunks at 64 rows.
 #[cfg(feature = "vulkan")]
-const VULKAN_MAX_PREFILL_ROWS: usize = 64;
+pub(super) const VULKAN_MAX_PREFILL_ROWS: usize = 64;
 
 impl Qwen3PrefillScratch {
     pub(super) fn new(max_rows: usize, model: &Qwen3Model) -> Self {
@@ -163,7 +163,8 @@ fn matmul_rows(
 }
 
 impl Qwen3Session<'_> {
-    pub(super) fn prefill(
+    // Embedding-input callers can append known tokens without projecting or copying logits.
+    pub(in crate::models) fn prefill(
         &mut self,
         input: &Qwen3Input<'_>,
         batch_size: usize,
@@ -594,6 +595,14 @@ impl Qwen3Session<'_> {
             checked_product("KV cache rows", config.n_layer, capacity)?,
             kv_stride,
         )?;
+        let blockwise = self.blockwise_k;
+        self.prefill_scratch.prepared.blockwise_k = blockwise;
+        let softmax = if blockwise {
+            softmax_ggml_inplace
+        } else {
+            softmax_inplace
+        };
+        let kv_dot = if blockwise { dot_f16_kv } else { dot_f16 };
         let group_size = config.n_head / config.n_head_kv;
         let kq_scale = 1.0 / (config.n_embd_head_k as f32).sqrt();
         let kv_ptrs = match &mut self.kv_state.cache {
@@ -896,6 +905,7 @@ impl Qwen3Session<'_> {
                                         score_stride,
                                     )
                                 };
+                                let mut column = Vec::new();
                                 let f16_scratch = scores.as_mut_ptr().cast::<u16>();
                                 let head_start = thread * config.n_head / threads;
                                 let head_end = (thread + 1) * config.n_head / threads;
@@ -942,14 +952,14 @@ impl Qwen3Session<'_> {
                                                     let cache_row = layer_base + token * kv_stride;
                                                     let key_offset =
                                                         cache_row + kv_head * config.n_embd_head_k;
-                                                    scores[token] = dot_f16(
+                                                    scores[token] = kv_dot(
                                                         query,
                                                         &k_cache[key_offset
                                                             ..key_offset + config.n_embd_head_k],
                                                         config.n_embd_head_k,
                                                     ) * kq_scale;
                                                 }
-                                                softmax_inplace(&mut scores[..n_padded]);
+                                                softmax(&mut scores[..n_padded]);
                                                 for index in 0..n_padded {
                                                     unsafe {
                                                         *f16_scratch.add(index) =
@@ -978,7 +988,7 @@ impl Qwen3Session<'_> {
                                                             + dimension];
                                                     }
                                                     output[dimension] =
-                                                        dot_f16(values, weights, n_padded);
+                                                        kv_dot(values, weights, n_padded);
                                                 }
                                             }
                                         }
@@ -1009,8 +1019,26 @@ impl Qwen3Session<'_> {
                                                         config.n_embd_head_k,
                                                     ) * kq_scale;
                                                 }
-                                                softmax_inplace(&mut scores[..n_padded]);
+                                                softmax(&mut scores[..n_padded]);
                                                 let weights = &scores[..n_padded];
+                                                if blockwise {
+                                                    // Use the same vector reduction as QK with a zero-padded V column.
+                                                    column.resize(n_padded, 0.0);
+                                                    for (dimension, out) in
+                                                        output.iter_mut().enumerate()
+                                                    {
+                                                        for (token, value) in
+                                                            column[..visible].iter_mut().enumerate()
+                                                        {
+                                                            *value = v_cache[layer_base
+                                                                + token * kv_stride
+                                                                + kv_head * config.n_embd_head_v
+                                                                + dimension];
+                                                        }
+                                                        *out = dot_f32(&column, weights, n_padded);
+                                                    }
+                                                    continue;
+                                                }
                                                 for dimension in 0..config.n_embd_head_v {
                                                     let mut value = 0.0;
                                                     let mut exact = 0.0f64;

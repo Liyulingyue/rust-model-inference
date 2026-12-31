@@ -1,4 +1,5 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
+use super::file_weights::FileWeights;
 use super::ops::{
     fill_rope_coefficients, ArenaLayout, ArenaRegion, AttentionMode, ExpertSelection, ExternalKv,
     ExternalKvCache, GpuMatmulMode, GpuMatmulSpec, GpuPrecision, GpuWeightFormat, KvPlacement,
@@ -541,6 +542,27 @@ impl UploadedBuffers {
         self.context
     }
 
+    pub(crate) fn upload_or_import(
+        &mut self,
+        file: &FileWeights,
+        data: &[u8],
+    ) -> Result<super::file_weights::WeightRange, VulkanError> {
+        self.upload_or_import_reused(file, data, &mut None)
+    }
+
+    fn upload_or_import_reused(
+        &mut self,
+        file: &FileWeights,
+        data: &[u8],
+        replay: &mut Option<usize>,
+    ) -> Result<super::file_weights::WeightRange, VulkanError> {
+        if let Some(range) = file.range(data) {
+            return Ok(range);
+        }
+        let buffer = self.upload_or_reuse(data, replay)?;
+        Ok((buffer, 0, buffer.size))
+    }
+
     pub(crate) fn upload(&mut self, bytes: &[u8]) -> Result<GpuBuffer, VulkanError> {
         let buffer = unsafe { self.context.upload_device_static(bytes)? };
         self.values.push(buffer);
@@ -599,12 +621,19 @@ impl UploadedBuffers {
     /// The transposed Q8_0 layout is a permutation of the input, so it is
     /// written straight into the device buffer instead of being staged in
     /// a second host buffer and copied over.
+    ///
+    /// The buffer is **device-local**. A host-visible allocation is system
+    /// memory on a discrete GPU, and the kernel would read the weight over
+    /// PCIe -- which is slower than the layout saves: the transposed layout
+    /// reads the weight at 420 GB/s from the device's own memory against
+    /// 16 GB/s from the host's. On a device with unified memory the two
+    /// are the same memory, so nothing changes there.
     pub(crate) fn upload_filled(
         &mut self,
         size: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<GpuBuffer, VulkanError> {
-        let buffer = unsafe { self.context.upload_static_filled(size, fill)? };
+        let buffer = unsafe { self.context.upload_device_static_filled(size, fill)? };
         self.values.push(buffer);
         Ok(buffer)
     }
@@ -1307,6 +1336,7 @@ pub(crate) struct DenseVulkanSession {
     external_kv: Option<ExternalKv>,
     external_cache: Option<ExternalKvCache>,
     _buffers: UploadedBuffers,
+    _mapped: Option<FileWeights>,
     layers: Vec<LayerBindings>,
     output_norm: OperatorBindings,
     output: Projection,
@@ -1341,6 +1371,7 @@ impl DenseVulkanSession {
             max_rows,
             context,
             GpuPrecision::Fast,
+            None,
         )
     }
 
@@ -1356,9 +1387,10 @@ impl DenseVulkanSession {
         max_rows: usize,
         context: &'static VulkanContext,
         precision: GpuPrecision,
+        mapped: Option<FileWeights>,
     ) -> Result<Self, VulkanError> {
         Self::build(
-            config, weights, capacity, max_rows, context, precision, false, false, None,
+            config, weights, capacity, max_rows, context, precision, false, false, mapped, None,
         )
     }
 
@@ -1383,6 +1415,7 @@ impl DenseVulkanSession {
             true,
             compact_top1,
             None,
+            None,
         )
     }
 
@@ -1399,18 +1432,8 @@ impl DenseVulkanSession {
         super::ops::require_online_attention(context)?;
         weights.validate(config, true)?;
         let range = context.limits.max_storage_buffer_range as usize;
-        if std::iter::once(weights.output)
-            .chain(weights.layers.iter().flat_map(|layer| {
-                [
-                    layer.wq,
-                    layer.wk,
-                    layer.wv,
-                    layer.wo,
-                    layer.w_gate,
-                    layer.w_up,
-                    layer.w_down,
-                ]
-            }))
+        if weights
+            .projections()
             .any(|weight| weight.bytes.len().saturating_add(16) > range)
         {
             return Err(VulkanError::UnsupportedShape(
@@ -1430,6 +1453,7 @@ impl DenseVulkanSession {
         precision: GpuPrecision,
         f32_resident: bool,
         compact_top1: bool,
+        mapped: Option<FileWeights>,
         reused_buffers: Option<UploadedBuffers>,
     ) -> Result<Self, VulkanError> {
         if !f32_resident {
@@ -1534,6 +1558,14 @@ impl DenseVulkanSession {
         } else {
             Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?
         };
+        if mapped.is_some() {
+            ops.enable_paired_k_quants();
+            for format in [GGMLType::Q4K, GGMLType::Q8_0] {
+                if weights.projections().any(|w| w.ggml_type == format) {
+                    ops.enable_short_projection(GpuWeightFormat::from_ggml_type(format)?);
+                }
+            }
+        }
         if config.compensated_rms_norm {
             ops.enable_compensated_rms_norm()?;
         }
@@ -1591,17 +1623,24 @@ impl DenseVulkanSession {
             let transposed = f32_resident
                 && matrices[0].n_in.is_multiple_of(2)
                 && matches!(kind, GGMLType::BF16 | GGMLType::F32);
-            let buffers = matrices
-                .iter()
-                .map(|matrix| match (transposed, kind) {
-                    (true, GGMLType::F32) => buffers.upload_resident_transposed::<4>(*matrix),
-                    (true, _) => buffers.upload_resident_transposed::<2>(*matrix),
-                    (false, _) => buffers.upload_or_reuse(matrix.bytes, replay),
-                })
-                .collect::<Result<Vec<_>, VulkanError>>()?;
-            let formats = [format; 3];
-            let bindings =
-                ops.bind_weight_buffers_mode(&buffers, &formats[..buffers.len()], mode)?;
+            let formats = &[format; 3][..matrices.len()];
+            let bindings = if let Some(file) = &mapped {
+                let ranges = matrices
+                    .iter()
+                    .map(|m| buffers.upload_or_import_reused(file, m.bytes, replay))
+                    .collect::<Result<Vec<_>, _>>()?;
+                ops.bind_weight_ranges_mode(&ranges, formats, mode)?
+            } else {
+                let buffers = matrices
+                    .iter()
+                    .map(|matrix| match (transposed, kind) {
+                        (true, GGMLType::F32) => buffers.upload_resident_transposed::<4>(*matrix),
+                        (true, _) => buffers.upload_resident_transposed::<2>(*matrix),
+                        (false, _) => buffers.upload_or_reuse(matrix.bytes, replay),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                ops.bind_weight_buffers_mode(&buffers, formats, mode)?
+            };
             Ok::<_, VulkanError>(Projection {
                 bindings,
                 transposed,
@@ -1698,6 +1737,7 @@ impl DenseVulkanSession {
             external_kv,
             external_cache,
             _buffers: buffers,
+            _mapped: mapped,
             layers,
             output_norm,
             output,
@@ -1792,6 +1832,7 @@ impl DenseVulkanSession {
             precision,
             false,
             false,
+            self._mapped,
             Some(self._buffers),
         )
     }
@@ -1913,6 +1954,17 @@ impl DenseVulkanSession {
             .ops
             .read_f32(self.layout.normed, self.config.n_embd)?
             .to_vec())
+    }
+
+    /// Final residual stream of the most recent host-visible chunk. The
+    /// output norm buffer holds only its last row, even for a batched prefill.
+    pub(crate) fn residual_rows(&self, rows: usize) -> Result<&[f32], VulkanError> {
+        if self.f32_resident || rows > self.max_rows {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid dense residual read".into(),
+            ));
+        }
+        self.ops.read_f32(self.layout.x, rows * self.config.n_embd)
     }
 
     fn record_weights(
@@ -2660,7 +2712,21 @@ pub(crate) struct DenseWeights<'a> {
     pub output: DenseWeight<'a>,
     pub weight_only_projections: bool,
 }
-impl DenseWeights<'_> {
+impl<'a> DenseWeights<'a> {
+    pub(super) fn projections(&self) -> impl Iterator<Item = DenseWeight<'a>> + '_ {
+        std::iter::once(self.output).chain(self.layers.iter().flat_map(|layer| {
+            [
+                layer.wq,
+                layer.wk,
+                layer.wv,
+                layer.wo,
+                layer.w_gate,
+                layer.w_up,
+                layer.w_down,
+            ]
+        }))
+    }
+
     fn validate(&self, c: &DenseShape, f32_resident: bool) -> Result<(), VulkanError> {
         let invalid =
             || VulkanError::UnsupportedShape("invalid dense geometry or norm weights".into());

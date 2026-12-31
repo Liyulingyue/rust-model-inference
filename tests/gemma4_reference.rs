@@ -1164,7 +1164,7 @@ fn gemma4_rust_prefill_batches_match_on_cpu_and_vulkan() {
     );
     for backend in ["cpu", "vulkan"] {
         let context = if backend == "vulkan" {
-            rust_model_inference::ops::enable_gpu();
+            let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
             Some(rust_model_inference::ops::get_vulkan_context().expect("real Vulkan device"))
         } else {
             None

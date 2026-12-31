@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
 # The Python tests under `tools/` that no CI job ran.
 #
-# Why an explicit list: `tools/` holds 106 test files and the CI named
+# Why an explicit list: `tools/` held 106 test files and the CI named
 # **25** of them (measured 2026-12-12 by reading `ci.yml`: six modules
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
+#
+# Re-measured 2026-12-29: `tools/` held **127** test files and this script
+# covered **127** of them. The 13 that were missing before that date are in
+# now -- each one was run first, and all thirteen were green.
+#
+# Re-measured 2026-12-30 (Confucius4-T3PO and UniMerge): `tools/` holds **131** test files and this script
+# covers **131** of them. The two new
+# T3PO tests (`tools/converter/confucius4_t3po/test_convert.py`,
+# `tools/oracle/confucius4_t3po`) and the two new UniMerge tests
+# (`tools/converter/unimerge/test_convert.py`,
+# `tools/oracle/unimerge/test_verify.py`) were run first and passed.
+#
+# `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
+# a new test file under `tools/` has to be added here, and the audit says
+# so instead of letting it rot.
 #
 # Two runners, because the three groups import each other differently:
 #
@@ -16,7 +31,7 @@
 #   unittest found 371. `--import-mode=importlib` is required: several
 #   directories hold a `test_convert.py`, and the default import mode
 #   cannot import two modules with the same basename.
-# * the two **oracle** directories whose helpers use relative imports
+# * the **oracle** directories that use package imports
 #   (`from .oracle import ...`) also go to pytest: a relative import needs
 #   a package, and pytest imports them as `tools.oracle.<dir>.<module>`.
 # * the other **oracle** directories import their siblings by bare name
@@ -38,6 +53,7 @@
 # `tools/scripts/acceptance_api.py`.
 #
 # A new test file under `tools/` has to be added here, or it is never run.
+# `scripts/tools_test_audit.py --check` is the gate that says so.
 #
 # Usage: scripts/ci-python-suite.sh [extra pytest arguments]
 #   CI_PYTHON   the interpreter to use (default: python3)
@@ -52,7 +68,9 @@ files=()
 while read -r name; do
   files+=("$name")
 done <<'LIST'
+tools/converter/abot_world_iris/test_contract.py
 tools/converter/abot_world_iris/test_convert.py
+tools/converter/ace_music/test_convert_ace_music.py
 tools/converter/aion/test_convert.py
 tools/converter/arktts/test_convert_arktts.py
 tools/converter/astronex_world/test_convert_astronex_world.py
@@ -61,8 +79,10 @@ tools/converter/bge/test_convert_bge_visual.py
 tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
+tools/converter/confucius4_t3po/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
+tools/converter/dots_scribe/test_convert_dots_scribe.py
 tools/converter/drama3/test_convert.py
 tools/converter/dreamx/test_convert_dreamx_creator.py
 tools/converter/edge0/test_convert_edge0.py
@@ -73,7 +93,9 @@ tools/converter/flux3/test_convert_flux3.py
 tools/converter/gliner/test_convert_boundary.py
 tools/converter/gliner/test_convert_gliner.py
 tools/converter/idol/test_convert_idol.py
+tools/converter/inkling2_dspark/test_convert_inkling2_dspark.py
 tools/converter/kandinsky_imagesr/test_convert.py
+tools/converter/kreflux_reward/test_convert.py
 tools/converter/laya/test_convert_laya.py
 tools/converter/mage_flow/test_convert_mage_flow.py
 tools/converter/mage_flow/test_convert_qwen3vl_vision.py
@@ -84,8 +106,10 @@ tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
 tools/converter/neohorse/test_convert_neohorse.py
 tools/converter/neutrino2/test_convert.py
+tools/converter/ocria/test_convert_ocria.py
 tools/converter/ocria/test_convert_ocria_layout.py
 tools/converter/ovisocr3/test_convert_ovisocr3.py
+tools/converter/paddleocr_vl/test_convert.py
 tools/converter/physbrain/test_convert_physbrain.py
 tools/converter/pivo/test_convert_pivo.py
 tools/converter/pjit/test_convert_pjit.py
@@ -99,6 +123,8 @@ tools/converter/sophon_realtime/test_convert.py
 tools/converter/sophon_realtime/test_talker.py
 tools/converter/thx02/test_convert_thx02.py
 tools/converter/timestral/test_convert_timestral.py
+tools/converter/underdog_woof/test_convert_underdog_woof.py
+tools/converter/unimerge/test_convert.py
 tools/converter/unlimited_ocr/test_convert.py
 tools/converter/utils/test_bf16_q8_0.py
 tools/converter/utils/test_kquants.py
@@ -106,14 +132,15 @@ tools/converter/utils/test_model_metadata.py
 tools/converter/utils/test_quantize_gguf.py
 tools/converter/vibevoice/test_convert_vibevoice_asr.py
 tools/converter/vibevoice/test_convert_vibevoice_asr_original.py
+tools/converter/voxcpm2/test_convert.py
 tools/converter/wall_brain/test_convert.py
 tools/converter/wan21/test_convert.py
 tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
 
-# The oracle directories whose helpers use **relative** imports (`from
-# .oracle import ...`). Those only resolve when the directory is imported as
+# Oracle tests using package imports. Relative imports (`from .oracle
+# import ...`) only resolve when the directory is imported as
 # a package, and `unittest discover -s <dir>` imports it as a *top level*
 # module -- so it fails with "attempted relative import with no known
 # parent package". pytest imports it as `tools.oracle.<dir>.<module>`, which
@@ -122,9 +149,14 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/abot_world_iris
+tools/oracle/confucius4_t3po
+tools/oracle/idol
 tools/oracle/motubrain2
+tools/oracle/shared
 tools/oracle/sophon_realtime
 tools/oracle/thx02
+tools/oracle/unimerge
 tools/oracle/wall_brain
 PYTEST_DIRS
 
@@ -146,24 +178,23 @@ tools/oracle/fastframes_l
 tools/oracle/flux3
 tools/oracle/holo4
 tools/oracle/hy_simulmt
-tools/oracle/intern_decision
 tools/oracle/kandinsky-imagesr
 tools/oracle/laya
 tools/oracle/lfm3
 tools/oracle/mage_vl
 tools/oracle/ming_image
 tools/oracle/minicpm5_moe
+tools/oracle/minicpmv
 tools/oracle/nemotron_reuse
 tools/oracle/neutrino2
-tools/oracle/physbrain
 tools/oracle/pjit
-tools/oracle/pr169
 tools/oracle/qwen35
 tools/oracle/qwen_image_2_1
 tools/oracle/sage_a15
 tools/oracle/sensenova_loop
 tools/oracle/timestral
 tools/oracle/unlimited_ocr
+tools/oracle/vela3
 tools/oracle/wan21
 UNITTEST_DIRS
 

@@ -87,11 +87,36 @@ export GIT_CEILING_DIRECTORIES
 git -C "$clone_dir" apply "$script_dir/qwen35-llama-trace.patch"
 # Match Rust's precise softmax without changing the production implementation.
 git -C "$clone_dir" apply "$script_dir/qwen35-scalar-softmax.patch"
+# `RMI_ORACLE_SCALAR=1` additionally turns ggml's SSE2 layer off **in the
+# source**. `-U__SSE2__` on the command line does NOT take that layer off:
+# ggml's own headers include <immintrin.h>, and the Intel intrinsics headers
+# define `__SSE2__` themselves, so the `#elif defined(__SSE2__)` branches in
+# vec.h / vec.cpp still compile in. What they carry is the polynomial `exp`
+# behind `ggml_v_silu` plus the vector-order reductions in
+# `ggml_vec_cvar_f32` and `ggml_vec_soft_max_f32` -- the layers that decide
+# whether the router argmax moves. The switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, so every builder builds the same
+# scalar oracle.
+#
+# The default build keeps the SSE2 layer: it is the build the recorded
+# numbers were taken against.
+cflags=
+cxx_flags="-DRMI_QWEN35_SCALAR_SOFTMAX"
+isa=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" "$clone_dir" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    cxx_flags="$cxx_flags $cflags"
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" "$clone_dir" default
+fi
 set --
 if [ "${RMI_QWEN35_SCALAR_KQUANT:-0}" = 1 ]; then
     # Match the existing ARM64 Rust Q4_K/Q5_K/Q6_K scalar dot products.
     git -C "$clone_dir" apply "$script_dir/qwen35-scalar-kquant.patch"
-    set -- -DGGML_CPU_REPACK=OFF -DCMAKE_C_FLAGS=-ffp-contract=off
+    set -- -DGGML_CPU_REPACK=OFF
+    cflags="-ffp-contract=off $cflags"
 fi
 cmake -S "$clone_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -117,7 +142,9 @@ cmake -S "$clone_dir" -B "$build_dir" \
     -DGGML_CPU_ALL_VARIANTS=OFF \
     -DLLAMA_BUILD_SERVER=OFF \
     -DLLAMA_BUILD_TESTS=OFF \
-    -DCMAKE_CXX_FLAGS=-DRMI_QWEN35_SCALAR_SOFTMAX "$@"
+    -DCMAKE_C_FLAGS="$cflags" \
+    -DCMAKE_CXX_FLAGS="$cxx_flags" "$@" \
+    $isa
 # The ISA block above is what makes this a scalar oracle on x86. `GGML_NATIVE=OFF`
 # only stops cmake passing -march=native; ggml's own defaults still compile the
 # `#if defined(__AVX2__)` branches and, with GGML_CPU_ALL_VARIANTS on, build a

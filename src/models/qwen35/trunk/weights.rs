@@ -335,6 +335,8 @@ pub struct HybridTrunk<'a> {
     /// present, is a separate `Vec<f32>` of length `num_labels`.
     pub cls_score: Option<Weight<'a>>,
     pub cls_score_bias: Vec<f32>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) tiled_q8_prefill: bool,
     /// Lazily-initialized Vulkan session. Built on the first decode token
     /// after `--gpu` enables the global Vulkan context. `None` means CPU
     /// fallback (no eligible GPU or Vulkan init failed).
@@ -1407,6 +1409,8 @@ impl<'a> HybridTrunk<'a> {
             qwen4_mtp,
             cls_score: load_weight(source, "cls.output.weight"),
             cls_score_bias: load_weight_f32(source, "cls.output.bias").unwrap_or_default(),
+            #[cfg(feature = "vulkan")]
+            tiled_q8_prefill: crate::models::hybrid::capabilities(source).tiled_q8_prefill,
             #[cfg(feature = "vulkan")]
             gpu: None,
         })

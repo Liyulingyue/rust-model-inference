@@ -65,6 +65,20 @@ pub(crate) fn min_gpu_matmul_outputs() -> usize {
         .unwrap_or(16 * 1024)
 }
 
+/// How many projections the shared path left on the CPU by its own gates.
+///
+/// The strict Vulkan policy promises that the request really ran on the
+/// device; when it did not, this counter says how many projections the
+/// gates sent back to the host. It is a process-wide counter, so a reader
+/// compares two readings rather than expecting an absolute number.
+static GATE_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of projections the gates have rejected since the process
+/// started.
+pub(crate) fn gate_rejected_count() -> u64 {
+    GATE_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn offload_enabled() -> bool {
     // Tracing observes the requested backend; CPU/scalar scopes select exact CPU paths.
     crate::compute::ComputePolicy::legacy() != crate::compute::ComputePolicy::Cpu
@@ -134,6 +148,7 @@ impl GpuLinear {
                 !crate::compute::ComputePolicy::legacy().shape_pays_for_dispatch(outputs)
             })
         {
+            GATE_REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if std::env::var_os("RMI_GPU_TRACE_MATMUL").is_some() {
                 eprintln!("[gpu-matmul] gate-rejected rows={rows} n_in={n_in} n_out={n_out}");
             }
@@ -492,6 +507,161 @@ impl GpuConv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The device's Q8_0 layout: per row, blocks of 32 int8 and one f32
+    /// scale.
+    fn q8_0_weight_bytes(values: &[f32], n_in: usize, n_out: usize) -> Vec<u8> {
+        let blocks = n_in / 32;
+        let mut data = vec![0u8; n_out * blocks * 36];
+        for row in 0..n_out {
+            let row_values = &values[row * n_in..(row + 1) * n_in];
+            let mut packed = vec![0u8; n_in];
+            let mut scales = vec![0.0f32; blocks];
+            crate::ops::quantize_q8_0_into(row_values, n_in, &mut packed, &mut scales);
+            for block in 0..blocks {
+                let offset = (row * blocks + block) * 36;
+                data[offset..offset + 32].copy_from_slice(&packed[block * 32..block * 32 + 32]);
+                data[offset + 32..offset + 36].copy_from_slice(&scales[block].to_le_bytes());
+            }
+        }
+        data
+    }
+
+    /// Where the automatic policy's shape threshold should be.
+    ///
+    /// The threshold exists because the device pays a **fixed** cost per
+    /// dispatch while the CPU pays for the work it does. Both sides of the
+    /// same projection are measured here, so the crossover is a measurement
+    /// and not a number somebody picked.
+    ///
+    /// The device side runs under the **strict** policy on purpose: that
+    /// policy has no shape threshold, so the small shapes are measured too
+    /// (the automatic policy would have refused them).
+    ///
+    /// Reproduce with
+    /// `cargo test --profile release-fast --features vulkan --lib
+    ///  ops::kernel::vulkan::the_auto_threshold_crossover -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_auto_threshold_crossover() {
+        use crate::compute::ComputePolicy;
+        use crate::ops::kernel::f32::F32Kernel;
+        crate::ops::float::enable_gpu();
+        let _scope = ComputePolicy::Vulkan.enter_legacy_scope();
+        const N_IN: usize = 1024;
+        const ROWS: usize = 4;
+        // The device side is slow on some devices, so the probe keeps the
+        // number of calls small: the ratio does not need a tight estimate.
+        const REPEATS: usize = 3;
+        for n_out in [1024usize, 4096, 16384, 65536, 262144] {
+            let values_for_q8: Vec<f32> = (0..N_IN * n_out)
+                .map(|index| ((index % 97) as f32) * 0.01 - 0.5)
+                .collect();
+            let values = values_for_q8.clone();
+            let bytes: Vec<u8> = values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let input: Vec<f32> = (0..ROWS * N_IN)
+                .map(|index| (index % 31) as f32 * 0.05)
+                .collect();
+            let mut out = vec![0.0f32; ROWS * n_out];
+
+            // The CPU side: the shared F32 projection.
+            let kernel = F32Kernel::new(values, N_IN, n_out);
+            let mut cpu = f64::MAX;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                for _ in 0..REPEATS {
+                    kernel.forward_batched(&input, &mut out, N_IN, n_out);
+                }
+                cpu = cpu.min(started.elapsed().as_secs_f64() / REPEATS as f64);
+            }
+
+            // The device side: the same projection through the shared path.
+            let mut device = f64::MAX;
+            let mut took = false;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                for _ in 0..REPEATS {
+                    took = GpuLinear::default().try_matmul(
+                        &bytes,
+                        crate::vulkan::ops::GpuWeightFormat::F32,
+                        &input,
+                        &mut out,
+                        N_IN,
+                        n_out,
+                        ROWS,
+                        None,
+                    );
+                    if !took {
+                        break;
+                    }
+                }
+                device = device.min(started.elapsed().as_secs_f64() / REPEATS as f64);
+            }
+            // The same shapes with quantized weights: this is the path the
+            // real models take, and on a device with an integer dot product
+            // it is a different kernel from the F32 one above.
+            let quantized = q8_0_weight_bytes(&values_for_q8, N_IN, n_out);
+            let mut device_q8 = f64::MAX;
+            let mut took_q8 = false;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                for _ in 0..REPEATS {
+                    took_q8 = GpuLinear::default().try_matmul(
+                        &quantized,
+                        crate::vulkan::ops::GpuWeightFormat::Q8_0,
+                        &input,
+                        &mut out,
+                        N_IN,
+                        n_out,
+                        ROWS,
+                        None,
+                    );
+                    if !took_q8 {
+                        break;
+                    }
+                }
+                device_q8 = device_q8.min(started.elapsed().as_secs_f64() / REPEATS as f64);
+            }
+            println!(
+                "[auto-threshold] n_out={n_out} outputs={} cpu_f32={:.1}us device_f32={:.1}us ratio={:.2}x device_q8_0={:.1}us ratio_vs_cpu={:.2}x took={took}/{took_q8}",
+                ROWS * n_out,
+                cpu * 1e6,
+                device * 1e6,
+                device / cpu,
+                device_q8 * 1e6,
+                device_q8 / cpu,
+            );
+        }
+    }
+
+    /// A projection the gates reject stays on the CPU, and the strict
+    /// policy's end-of-request check needs to be able to say how many did.
+    #[test]
+    fn a_gated_projection_is_counted() {
+        let before = gate_rejected_count();
+        // One row is below the gate: the call returns false without touching
+        // the device, so the test needs no device.
+        let input = [1.0f32; 8];
+        let mut output = [0.0f32; 8];
+        let took = GpuLinear::default().try_matmul(
+            &[0u8; 8 * 8 * 4],
+            crate::vulkan::ops::GpuWeightFormat::Q8_0,
+            &input,
+            &mut output,
+            8,
+            8,
+            1,
+            None,
+        );
+        assert!(!took);
+        assert!(
+            gate_rejected_count() > before,
+            "the gate rejection was not counted"
+        );
+    }
 
     #[test]
     fn wrapper_preserves_cpu_token_tiled_batching() {
