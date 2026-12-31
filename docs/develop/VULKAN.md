@@ -202,6 +202,15 @@ buffer 当设备 buffer，**不报错也不打印**）⇒ 探针会静默量回 
 host 可见 11.8 µs / 设备内存 9.1 µs（1.30×，小权重被 L2 缓存住），1024×4096 上
 395.7 µs / 27.5 µs（**14.4×**）。⇒ **探针一律用 `upload_device_static`**；
 `the_weight_memory_basis_of_a_probe`（需设备）把这个对照留在仓库里。
+⇒ **（2026-12-31：最后两个还在 PCIe 上的探针也搬上去了。）**
+`q8_decode_shapes_layouts_and_kernels`（native / transposed）与
+`q8_decode_shapes_chunked_dispatch`（拆成多次 dispatch）现在也用
+`upload_device_static`，并且**设备堆满了退回 host 内存会直接 `assert` 失败**
+（而不是安静地量出总线的数）⇒ **在设备内存上重测 ⇒ 结论有两处要改**：
+**转置布局对 row 核快 19–31%**（PCIe 上看不出来），**但 decode 用的
+cooperative 核仍然最快** ⇒ 事实五的结论不变、理由要改；**「拆成多次 dispatch」
+在宽形状上是小赢**（1024×4096：58.5 → 51.9 µs）⇒ 事实六那条「定不了」变成
+「小赢」。详见 TODO-149 的事实五与事实六。
 
 ⇒ **（2026-12-31：稠密 decode 现在走得到 pairs 核了，在实测过的设备上。）**
 `enable_dense_paired_k_quants()`（`src/vulkan/dense.rs` 与 `src/vulkan/qwen35.rs`
