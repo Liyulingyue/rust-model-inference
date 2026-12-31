@@ -411,15 +411,23 @@ impl DecodeProfile {
 /// The process-wide decode profile.
 static DECODE_PROFILE: std::sync::Mutex<Option<DecodeProfile>> = std::sync::Mutex::new(None);
 
+/// Whether the decode profile is collected.
+///
+/// Read once: the hot path is a decode step, and `std::env::var_os`
+/// allocates on every call.
+fn decode_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_QWEN3_DECODE_PROFILE").is_some())
+}
+
 /// Add one segment of one decode step to the global profile.
 pub(crate) fn add_decode_segment(segment: usize, nanos: u64) {
-    let enabled = std::env::var_os("RMI_QWEN3_DECODE_PROFILE").is_some();
-    if !enabled {
+    if !decode_profile_enabled() {
         return;
     }
     let mut guard = DECODE_PROFILE.lock().expect("decode profile poisoned");
     let profile = guard.get_or_insert(DecodeProfile {
-        enabled,
+        enabled: true,
         ..DecodeProfile::default()
     });
     profile.nanos[segment] += nanos;

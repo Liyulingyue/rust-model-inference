@@ -1202,6 +1202,25 @@ pub(crate) fn dispatch_record_ns() -> u64 {
     DISPATCH_RECORD_NS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Print the host time spent recording dispatches.
+///
+/// The counter only moves when the dispatch trace is on, so this prints
+/// nothing otherwise: a number that is always zero is worse than no number.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dump_dispatch_record_time() {
+    if !DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let nanos = dispatch_record_ns();
+    if nanos == 0 {
+        return;
+    }
+    eprintln!(
+        "[GPU-RECORD] the host spent {:.1}ms recording dispatches",
+        nanos as f64 / 1.0e6
+    );
+}
+
 /// Print the accumulated batched linear device timings.
 #[cfg(feature = "vulkan")]
 pub(crate) fn dump_linear_profile() {
