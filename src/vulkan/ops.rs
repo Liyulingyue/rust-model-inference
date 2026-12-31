@@ -5989,12 +5989,8 @@ mod video_gpu_tests {
         }
         // Values that are exactly representable in half precision, so the
         // host's product is the device's product.
-        let a: Vec<f32> = (0..N * N)
-            .map(|i| ((i % 7) as f32 - 3.0) * 0.5)
-            .collect();
-        let b: Vec<f32> = (0..N * N)
-            .map(|i| ((i % 5) as f32 - 2.0) * 0.25)
-            .collect();
+        let a: Vec<f32> = (0..N * N).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+        let b: Vec<f32> = (0..N * N).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
         let pack = |values: &[f32]| -> Vec<u8> {
             let mut bytes = Vec::with_capacity(values.len() * 2);
             for pair in values.chunks(2) {
@@ -6046,9 +6042,7 @@ mod video_gpu_tests {
         let mut worst = 0.0f32;
         for row in 0..N {
             for column in 0..N {
-                let expected: f32 = (0..N)
-                    .map(|k| ah[row * N + k] * bh[k * N + column])
-                    .sum();
+                let expected: f32 = (0..N).map(|k| ah[row * N + k] * bh[k * N + column]).sum();
                 let got = actual[row * N + column];
                 worst = worst.max((got - expected).abs());
             }
@@ -19334,11 +19328,7 @@ mod tests {
                 "q5_k_matmul_cooperative_direct",
                 Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
             ),
-            (
-                COOP_GEMM_F16,
-                "coop_gemm_f16",
-                COOP_GEMM_F16_SHADER,
-            ),
+            (COOP_GEMM_F16, "coop_gemm_f16", COOP_GEMM_F16_SHADER),
         ];
 
         for (index, name, shader) in operators {
