@@ -1,0 +1,634 @@
+{
+  "date_utc": "2026-12-29",
+  "binary_source_revision": "6fdf0f36a12d438fbc9e334d5838ee1b1e0c696a",
+  "documented_branch_head": "6504c6acfd1d063498872d678d3e2ea9f96f76b2",
+  "machine": {
+    "soc": "Apple M3 Max",
+    "cpu_cores": 16,
+    "ram_gib": 64,
+    "os": "macOS 27.3",
+    "vulkan": "MoltenVK",
+    "storage": "shared external exFAT volume"
+  },
+  "runtime": {
+    "python": "3.12.13",
+    "torch": "2.9.1",
+    "transformers": "5.6.2"
+  },
+  "protocol": {
+    "dtype_official": "original BF16 language and vision weights",
+    "dtype_rust_q8": "Q8_0 language + F16 vision",
+    "dtype_rust_bf16": "BF16 language + F16 vision",
+    "cpu_threads": 8,
+    "decode": "greedy",
+    "thinking": false,
+    "kv_cache": "f32",
+    "prefill_batch_size": 256,
+    "max_context": 1024,
+    "formal_rounds": 3,
+    "total_s": "request construction or preprocessing through complete decoded text; model load and warmup excluded",
+    "decode_tps": "median over rounds of (visible_tokens - 1) / (last_visible_time - first_visible_time) for the 128-token count workload",
+    "official_mps": "all model parameters on MPS with PYTORCH_ENABLE_MPS_FALLBACK=0",
+    "rust_vulkan": "language decoder verified on Vulkan; vision mmproj is partial offload"
+  },
+  "workloads": {
+    "text": {
+      "prompt_tokens": 162,
+      "max_new_tokens": 4
+    },
+    "image": {
+      "prompt_tokens": 160,
+      "max_new_tokens": 2
+    },
+    "segment": {
+      "prompt_tokens": 208,
+      "max_new_tokens": 42
+    },
+    "count": {
+      "prompt_tokens": 169,
+      "max_new_tokens": 128
+    }
+  },
+  "measurements": [
+    {
+      "id": "official-mps",
+      "implementation": "官方 Transformers BF16（原始权重）",
+      "device": "Apple MPS",
+      "warmup": "text",
+      "rounds": [
+        {
+          "workload": "text",
+          "round": 1,
+          "first_s": 0.474205,
+          "total_s": 0.790854,
+          "matches_original_bf16": true,
+          "host_load_1m": 40.65
+        },
+        {
+          "workload": "image",
+          "round": 1,
+          "first_s": 5.940965,
+          "total_s": 6.099398,
+          "matches_original_bf16": true,
+          "host_load_1m": 40.65
+        },
+        {
+          "workload": "segment",
+          "round": 1,
+          "first_s": 2.220633,
+          "total_s": 8.462723,
+          "matches_original_bf16": true,
+          "host_load_1m": 37.56
+        },
+        {
+          "workload": "count",
+          "round": 1,
+          "first_s": 0.709496,
+          "total_s": 22.157304,
+          "matches_original_bf16": true,
+          "host_load_1m": 32.95
+        },
+        {
+          "workload": "count",
+          "round": 2,
+          "first_s": 0.729588,
+          "total_s": 22.855102,
+          "matches_original_bf16": true,
+          "host_load_1m": 25.29
+        },
+        {
+          "workload": "segment",
+          "round": 2,
+          "first_s": 0.914606,
+          "total_s": 8.169875,
+          "matches_original_bf16": true,
+          "host_load_1m": 20.33
+        },
+        {
+          "workload": "image",
+          "round": 2,
+          "first_s": 0.732454,
+          "total_s": 0.910313,
+          "matches_original_bf16": true,
+          "host_load_1m": 19.02
+        },
+        {
+          "workload": "text",
+          "round": 2,
+          "first_s": 0.646733,
+          "total_s": 1.155049,
+          "matches_original_bf16": true,
+          "host_load_1m": 19.02
+        },
+        {
+          "workload": "text",
+          "round": 3,
+          "first_s": 0.615647,
+          "total_s": 1.118778,
+          "matches_original_bf16": true,
+          "host_load_1m": 18.14
+        },
+        {
+          "workload": "image",
+          "round": 3,
+          "first_s": 0.728137,
+          "total_s": 0.904391,
+          "matches_original_bf16": true,
+          "host_load_1m": 18.14
+        },
+        {
+          "workload": "segment",
+          "round": 3,
+          "first_s": 0.839828,
+          "total_s": 7.789161,
+          "matches_original_bf16": true,
+          "host_load_1m": 18.14
+        },
+        {
+          "workload": "count",
+          "round": 3,
+          "first_s": 0.691685,
+          "total_s": 23.331918,
+          "matches_original_bf16": true,
+          "host_load_1m": 16.34
+        }
+      ]
+    },
+    {
+      "id": "rust-q8-gpu",
+      "implementation": "Rust Q8_0 + F16",
+      "device": "Vulkan 解码器 GPU，视觉部分 offload",
+      "warmup": "text",
+      "rounds": [
+        {
+          "workload": "text",
+          "round": 1,
+          "first_s": 1.568221,
+          "total_s": 2.307643,
+          "matches_original_bf16": true,
+          "host_load_1m": 27.62
+        },
+        {
+          "workload": "image",
+          "round": 1,
+          "first_s": 2.136466,
+          "total_s": 2.412265,
+          "matches_original_bf16": true,
+          "host_load_1m": 27.62
+        },
+        {
+          "workload": "segment",
+          "round": 1,
+          "first_s": 2.397226,
+          "total_s": 13.332492,
+          "matches_original_bf16": true,
+          "host_load_1m": 27.01
+        },
+        {
+          "workload": "count",
+          "round": 1,
+          "first_s": 1.573888,
+          "total_s": 32.450811,
+          "matches_original_bf16": true,
+          "host_load_1m": 33.62
+        },
+        {
+          "workload": "count",
+          "round": 2,
+          "first_s": 1.527632,
+          "total_s": 31.578638,
+          "matches_original_bf16": true,
+          "host_load_1m": 23.9
+        },
+        {
+          "workload": "segment",
+          "round": 2,
+          "first_s": 2.23965,
+          "total_s": 11.934291,
+          "matches_original_bf16": true,
+          "host_load_1m": 23.05
+        },
+        {
+          "workload": "image",
+          "round": 2,
+          "first_s": 1.928358,
+          "total_s": 2.164135,
+          "matches_original_bf16": true,
+          "host_load_1m": 22.32
+        },
+        {
+          "workload": "text",
+          "round": 2,
+          "first_s": 1.491256,
+          "total_s": 2.197892,
+          "matches_original_bf16": true,
+          "host_load_1m": 23.02
+        },
+        {
+          "workload": "text",
+          "round": 3,
+          "first_s": 1.502677,
+          "total_s": 2.211777,
+          "matches_original_bf16": true,
+          "host_load_1m": 23.02
+        },
+        {
+          "workload": "image",
+          "round": 3,
+          "first_s": 2.012915,
+          "total_s": 2.260428,
+          "matches_original_bf16": true,
+          "host_load_1m": 22.22
+        },
+        {
+          "workload": "segment",
+          "round": 3,
+          "first_s": 2.379823,
+          "total_s": 12.378444,
+          "matches_original_bf16": true,
+          "host_load_1m": 22.22
+        },
+        {
+          "workload": "count",
+          "round": 3,
+          "first_s": 1.549631,
+          "total_s": 31.820934,
+          "matches_original_bf16": true,
+          "host_load_1m": 25.61
+        }
+      ]
+    },
+    {
+      "id": "rust-q8-cpu",
+      "implementation": "Rust Q8_0 + F16",
+      "device": "CPU",
+      "warmup": "text",
+      "rounds": [
+        {
+          "workload": "text",
+          "round": 1,
+          "first_s": 14.646696,
+          "total_s": 15.412576,
+          "matches_original_bf16": true,
+          "host_load_1m": 13.19
+        },
+        {
+          "workload": "image",
+          "round": 1,
+          "first_s": 18.147251,
+          "total_s": 18.487731,
+          "matches_original_bf16": true,
+          "host_load_1m": 14.51
+        },
+        {
+          "workload": "segment",
+          "round": 1,
+          "first_s": 23.782291,
+          "total_s": 35.580502,
+          "matches_original_bf16": true,
+          "host_load_1m": 18.71
+        },
+        {
+          "workload": "count",
+          "round": 1,
+          "first_s": 15.495421,
+          "total_s": 66.801652,
+          "matches_original_bf16": true,
+          "host_load_1m": 25.02
+        },
+        {
+          "workload": "count",
+          "round": 2,
+          "first_s": 14.728492,
+          "total_s": 48.271428,
+          "matches_original_bf16": true,
+          "host_load_1m": 29.24
+        },
+        {
+          "workload": "segment",
+          "round": 2,
+          "first_s": 13.833438,
+          "total_s": 19.917447,
+          "matches_original_bf16": true,
+          "host_load_1m": 23.01
+        },
+        {
+          "workload": "image",
+          "round": 2,
+          "first_s": 10.802031,
+          "total_s": 10.95212,
+          "matches_original_bf16": true,
+          "host_load_1m": 21.14
+        },
+        {
+          "workload": "text",
+          "round": 2,
+          "first_s": 10.366763,
+          "total_s": 10.800543,
+          "matches_original_bf16": true,
+          "host_load_1m": 20.05
+        },
+        {
+          "workload": "text",
+          "round": 3,
+          "first_s": 10.42625,
+          "total_s": 10.858039,
+          "matches_original_bf16": true,
+          "host_load_1m": 18.74
+        },
+        {
+          "workload": "image",
+          "round": 3,
+          "first_s": 10.757467,
+          "total_s": 10.904279,
+          "matches_original_bf16": true,
+          "host_load_1m": 17.28
+        },
+        {
+          "workload": "segment",
+          "round": 3,
+          "first_s": 14.345177,
+          "total_s": 20.133006,
+          "matches_original_bf16": true,
+          "host_load_1m": 16.29
+        },
+        {
+          "workload": "count",
+          "round": 3,
+          "first_s": 10.800864,
+          "total_s": 30.801384,
+          "matches_original_bf16": true,
+          "host_load_1m": 15.57
+        }
+      ]
+    },
+    {
+      "id": "rust-bf16-gpu",
+      "implementation": "Rust BF16 + F16",
+      "device": "Vulkan 解码器 GPU，视觉部分 offload",
+      "warmup": "text",
+      "rounds": [
+        {
+          "workload": "text",
+          "round": 1,
+          "first_s": 15.081502,
+          "total_s": 16.610715,
+          "matches_original_bf16": true,
+          "host_load_1m": 15.0
+        },
+        {
+          "workload": "image",
+          "round": 1,
+          "first_s": 9.996429,
+          "total_s": 10.186768,
+          "matches_original_bf16": true,
+          "host_load_1m": 13.69
+        },
+        {
+          "workload": "segment",
+          "round": 1,
+          "first_s": 10.32208,
+          "total_s": 17.403203,
+          "matches_original_bf16": true,
+          "host_load_1m": 13.83
+        },
+        {
+          "workload": "count",
+          "round": 1,
+          "first_s": 8.430947,
+          "total_s": 45.708802,
+          "matches_original_bf16": true,
+          "host_load_1m": 11.99
+        },
+        {
+          "workload": "count",
+          "round": 2,
+          "first_s": 10.524634,
+          "total_s": 47.068003,
+          "matches_original_bf16": true,
+          "host_load_1m": 11.4
+        },
+        {
+          "workload": "segment",
+          "round": 2,
+          "first_s": 17.792571,
+          "total_s": 32.38026,
+          "matches_original_bf16": true,
+          "host_load_1m": 12.29
+        },
+        {
+          "workload": "image",
+          "round": 2,
+          "first_s": 13.896171,
+          "total_s": 14.223338,
+          "matches_original_bf16": true,
+          "host_load_1m": 10.56
+        },
+        {
+          "workload": "text",
+          "round": 2,
+          "first_s": 12.207722,
+          "total_s": 13.165027,
+          "matches_original_bf16": true,
+          "host_load_1m": 11.7
+        },
+        {
+          "workload": "text",
+          "round": 3,
+          "first_s": 14.123334,
+          "total_s": 15.209748,
+          "matches_original_bf16": true,
+          "host_load_1m": 10.21
+        },
+        {
+          "workload": "image",
+          "round": 3,
+          "first_s": 14.314368,
+          "total_s": 14.712901,
+          "matches_original_bf16": true,
+          "host_load_1m": 10.06
+        },
+        {
+          "workload": "segment",
+          "round": 3,
+          "first_s": 21.869869,
+          "total_s": 39.700118,
+          "matches_original_bf16": true,
+          "host_load_1m": 11.23
+        },
+        {
+          "workload": "count",
+          "round": 3,
+          "first_s": 17.37475,
+          "total_s": 69.957702,
+          "matches_original_bf16": true,
+          "host_load_1m": 12.52
+        }
+      ]
+    },
+    {
+      "id": "rust-bf16-cpu",
+      "implementation": "Rust BF16 + F16",
+      "device": "CPU",
+      "warmup": "text",
+      "rounds": [
+        {
+          "workload": "text",
+          "round": 1,
+          "first_s": 14.07985,
+          "total_s": 15.052851,
+          "matches_original_bf16": true,
+          "host_load_1m": 39.59
+        },
+        {
+          "workload": "image",
+          "round": 1,
+          "first_s": 11.820654,
+          "total_s": 12.089571,
+          "matches_original_bf16": true,
+          "host_load_1m": 37.55
+        },
+        {
+          "workload": "segment",
+          "round": 1,
+          "first_s": 14.616087,
+          "total_s": 25.579847,
+          "matches_original_bf16": true,
+          "host_load_1m": 33.56
+        },
+        {
+          "workload": "count",
+          "round": 1,
+          "first_s": 11.355486,
+          "total_s": 46.89167,
+          "matches_original_bf16": true,
+          "host_load_1m": 25.5
+        },
+        {
+          "workload": "count",
+          "round": 2,
+          "first_s": 12.050426,
+          "total_s": 46.684319,
+          "matches_original_bf16": true,
+          "host_load_1m": 21.75
+        },
+        {
+          "workload": "segment",
+          "round": 2,
+          "first_s": 14.121233,
+          "total_s": 24.966951,
+          "matches_original_bf16": true,
+          "host_load_1m": 17.59
+        },
+        {
+          "workload": "image",
+          "round": 2,
+          "first_s": 11.019241,
+          "total_s": 11.283565,
+          "matches_original_bf16": true,
+          "host_load_1m": 16.36
+        },
+        {
+          "workload": "text",
+          "round": 2,
+          "first_s": 10.745316,
+          "total_s": 11.531889,
+          "matches_original_bf16": true,
+          "host_load_1m": 15.69
+        },
+        {
+          "workload": "text",
+          "round": 3,
+          "first_s": 10.759287,
+          "total_s": 11.53859,
+          "matches_original_bf16": true,
+          "host_load_1m": 14.83
+        },
+        {
+          "workload": "image",
+          "round": 3,
+          "first_s": 11.030758,
+          "total_s": 11.297098,
+          "matches_original_bf16": true,
+          "host_load_1m": 14.31
+        },
+        {
+          "workload": "segment",
+          "round": 3,
+          "first_s": 14.102301,
+          "total_s": 24.93883,
+          "matches_original_bf16": true,
+          "host_load_1m": 13.8
+        },
+        {
+          "workload": "count",
+          "round": 3,
+          "first_s": 11.832497,
+          "total_s": 46.215709,
+          "matches_original_bf16": true,
+          "host_load_1m": 13.32
+        }
+      ]
+    }
+  ],
+  "official_cpu_supplement": {
+    "end_to_end_attempts": {
+      "hf-cpu": [
+        {
+          "workload": "text",
+          "first_s": 17.360295,
+          "total_s": 44.557079,
+          "matches_original_bf16": true,
+          "host_load_1m": 19.2
+        },
+        {
+          "workload": "image",
+          "first_s": 19.923079,
+          "total_s": 29.01335,
+          "matches_original_bf16": true,
+          "host_load_1m": 19.9
+        },
+        {
+          "workload": "segment",
+          "first_s": 20.385223,
+          "total_s": 380.868631,
+          "matches_original_bf16": true,
+          "host_load_1m": 25.1
+        }
+      ],
+      "cpu-mmap-full": [
+        {
+          "workload": "text",
+          "first_s": 29.764737,
+          "total_s": 57.00006,
+          "matches_original_bf16": true,
+          "host_load_1m": 23.16
+        },
+        {
+          "workload": "image",
+          "first_s": 54.539661,
+          "total_s": 137.299025,
+          "matches_original_bf16": true,
+          "host_load_1m": 16.42
+        },
+        {
+          "workload": "segment",
+          "first_s": 88.108295,
+          "total_s": 528.425936,
+          "matches_original_bf16": true,
+          "host_load_1m": 31.35
+        }
+      ]
+    },
+    "oracle_count_generate_only": {
+      "seconds": 1348.1407,
+      "tokens": 128
+    },
+    "caveat": "Both end-to-end CPU attempts were stopped during the count workload because other jobs on the shared host heavily contended for memory and CPU. The first three workloads are separate observations. The count value is an earlier generate-only oracle record and has a different timing boundary."
+  },
+  "limitations": [
+    "Shared host; other compilation and inference workloads caused substantial run-to-run variation, especially for CPU and the Vulkan BF16 rows.",
+    "Absolute timings apply to this M3 Max host and should not be generalized to dedicated hardware.",
+    "The official CPU count timing is generate-only from an earlier run; it is excluded from the main three-round table."
+  ]
+}

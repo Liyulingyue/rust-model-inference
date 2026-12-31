@@ -1,10 +1,13 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 
-// A 16-token x 64-column tile. Keep the GGUF Q4_K data packed in device
-// memory. Decode one group of 32 weights per lane into shared memory and
-// reuse it across the tile, without narrowing the F32 activations.
-layout(local_size_x = 64) in;
+// A 64-token x 128-column tile. Keep GGUF Q8_0 and K weights packed in
+// device memory. Decode one group of 32 weights per lane into shared memory
+// and reuse it across the tile, without narrowing the F32 activations.
+//
+// The columns are wide on purpose: the activations of the tile are read
+// once per column block, so a wider block reads them fewer times.
+layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
 layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
@@ -24,13 +27,77 @@ uint weight_word(uint slot, uint word) {
     return w2.data[word];
 }
 
-const uint TOKENS = 16u;
-const uint COLS = 64u;
+const uint TOKENS = 64u;
+const uint COLS = 128u;
 const uint CHUNK = 32u;
 const uint BLOCK_ELEMENTS = 256u;
-const uint BLOCK_WORDS = 36u;
+const uint Q4_K_BYTES = 144u;
+const uint Q5_K_BYTES = 176u;
+const uint Q6_K_BYTES = 210u;
+const uint Q8_0_BYTES = 34u;
 shared vec4 activations[TOKENS * 8];
 shared vec4 weights[COLS * 8];
+
+// Q8_0 and Q6_K blocks start on a two-byte boundary.
+uint word_at(uint slot, uint offset) {
+    uint lo = weight_word(slot, offset / 4u);
+    if ((offset & 2u) == 0u) return lo;
+    return (lo >> 16u) | (weight_word(slot, offset / 4u + 1u) << 16u);
+}
+
+float half_at(uint slot, uint offset) {
+    return unpackHalf2x16(weight_word(slot, offset / 4u))[(offset / 2u) % 2u];
+}
+
+void load_weights(uint slot, uint col, uint start, uint lane) {
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    if (pc.block_bytes == Q8_0_BYTES) { // Q8_0
+        uint base = (col * pc.blocks_per_row + start / CHUNK) * Q8_0_BYTES;
+        precise float d = half_at(slot, base);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            int codes = int(word_at(slot, base + 2u + 4u * i));
+            ivec4 signed_codes = (ivec4(codes) << (24u - shifts)) >> 24u;
+            weights[i * COLS + lane] = vec4(signed_codes) * d;
+        }
+        return;
+    }
+    uint block = col * pc.blocks_per_row + start / BLOCK_ELEMENTS;
+    uint group = (start / CHUNK) % (BLOCK_ELEMENTS / CHUNK);
+    if (pc.block_bytes == Q6_K_BYTES) { // Q6_K, two signed scales per 32 values
+        uint base = block * Q6_K_BYTES;
+        uint low = base + (group / 4u) * 64u + (group % 2u) * 32u;
+        uint high = base + 128u + (group / 4u) * 32u;
+        int scales = int(word_at(slot, base + 192u + (group / 2u) * 4u));
+        precise float d = half_at(slot, base + 208u);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            uint lo = word_at(slot, low + i * 4u) >> ((group / 2u % 2u) * 4u);
+            uint hi = word_at(slot, high + i * 4u) >> ((group % 4u) * 2u);
+            uint codes = (lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4u);
+            int scale = bitfieldExtract(scales, int(group % 2u) * 16 + int(i / 4u) * 8, 8);
+            weights[i * COLS + lane] = (vec4((uvec4(codes) >> shifts) & 63u) - 32.0) * (d * float(scale));
+        }
+        return;
+    }
+    // Q4_K and Q5_K share six-bit scales and minima. Q5_K has a high-bit plane.
+    bool q5 = pc.block_bytes == Q5_K_BYTES;
+    uint base = block * ((q5 ? Q5_K_BYTES : Q4_K_BYTES) / 4u);
+    // Keep the scale product separate from the offset, as in the scalar decoder.
+    precise vec2 dm = unpackHalf2x16(weight_word(slot, base));
+    uint shift = (group % 4u) * 8u;
+    uint scale = (weight_word(slot, base + 1u) >> shift) & 255u;
+    uint minimum = (weight_word(slot, base + 2u) >> shift) & 255u;
+    uint hi = (weight_word(slot, base + 3u) >> shift) & 255u;
+    scale = group < 4u ? scale & 63u : (hi & 15u) | ((scale >> 6u) << 4u);
+    minimum = group < 4u ? minimum & 63u : (hi >> 4u) | ((minimum >> 6u) << 4u);
+    precise float d = dm.x * float(scale);
+    precise float m = dm.y * float(minimum);
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint low = weight_word(slot, base + (q5 ? 12u : 4u) + (group / 2u) * 8u + i);
+        uint codes = (low >> (4u * (group % 2u))) & 0x0f0f0f0fu;
+        if (q5) codes |= ((weight_word(slot, base + 4u + i) >> group) & 0x01010101u) << 4u;
+        weights[i * COLS + lane] = vec4((uvec4(codes) >> shifts) & 31u) * d - m;
+    }
+}
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -44,14 +111,14 @@ void main() {
     // Keep all lanes participating in both barriers, including the tail.
     // Only valid columns are stored.
     uint col = min(column_base + lane, rows - 1u);
-    // Each lane accumulates four tokens x four columns in registers.
-    uint token = (lane / 16u) * 4u;
-    uint column = lane % 16u;
-    precise vec4 acc[4];
-    for (uint t = 0u; t < 4u; ++t) acc[t] = vec4(0.0);
+    // Each lane accumulates sixteen tokens x four columns in registers.
+    uint token = (lane / 32u) * 16u;
+    uint column = lane % 32u;
+    precise vec4 acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = vec4(0.0);
 
     for (uint start = 0u; start < pc.n_in; start += CHUNK) {
-        for (uint i = lane; i < TOKENS * 8u; i += 64u) {
+        for (uint i = lane; i < TOKENS * 8u; i += 128u) {
             uint row = token_base + i / 8u;
             uint index = pc.input_word + row * pc.input_stride + start + (i % 8u) * 4u;
             activations[i] = row < pc.token_rows
@@ -60,42 +127,29 @@ void main() {
                 : vec4(0.0);
         }
 
-        // Each 144-byte block contains two half scales, three packed words
-        // of six-bit scales/minima and four pairs of nibble groups.
-        uint base = (col * pc.blocks_per_row + start / BLOCK_ELEMENTS) * BLOCK_WORDS;
-        uint group = (start / CHUNK) % (BLOCK_ELEMENTS / CHUNK);
-        // The F16 decode and the scale product are marked `precise`, like
-        // the ordinary Q4_K kernel: a contracted scale changes the drift
-        // against the host, and the drift is the contract.
-        precise vec2 dm = unpackHalf2x16(weight_word(slot, base));
-        uint shift = (group % 4u) * 8u;
-        uint scale = (weight_word(slot, base + 1u) >> shift) & 255u;
-        uint minimum = (weight_word(slot, base + 2u) >> shift) & 255u;
-        uint hi = (weight_word(slot, base + 3u) >> shift) & 255u;
-        scale = group < 4u ? scale & 63u : (hi & 15u) | ((scale >> 6u) << 4u);
-        minimum = group < 4u ? minimum & 63u : (hi >> 4u) | ((minimum >> 6u) << 4u);
-        precise float d = dm.x * float(scale);
-        precise float m = dm.y * float(minimum);
-        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
-            uint word = weight_word(slot, base + 4u + (group / 2u) * 8u + i) >> (4u * (group % 2u));
-            weights[i * COLS + lane] = vec4((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 15u) * d - m;
-        }
+        load_weights(slot, col, start, lane);
         barrier();
         [[unroll]] for (uint k = 0u; k < 8u; ++k) {
             uint offset = k * COLS + column;
-            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            // The weights of this step of the reduction are the same for
+            // every token the lane holds, so they are read once and kept
+            // in registers instead of being read again for every token.
+            vec4 w0 = weights[offset];
+            vec4 w1 = weights[offset + 32u];
+            vec4 w2 = weights[offset + 64u];
+            vec4 w3 = weights[offset + 96u];
+            [[unroll]] for (uint t = 0u; t < 16u; ++t) {
                 vec4 act = activations[(token + t) * 8u + k];
-                acc[t] += vec4(dot(weights[offset], act), dot(weights[offset + 16u], act),
-                               dot(weights[offset + 32u], act), dot(weights[offset + 48u], act));
+                acc[t] += vec4(dot(w0, act), dot(w1, act), dot(w2, act), dot(w3, act));
             }
         }
         barrier();
     }
-    for (uint t = 0u; t < 4u; ++t) {
+    for (uint t = 0u; t < 16u; ++t) {
         uint row = token_base + token + t;
         if (row >= pc.token_rows) break;
         for (uint c = 0u; c < 4u; ++c) {
-            uint out_col = column_base + column + c * 16u;
+            uint out_col = column_base + column + c * 32u;
             if (out_col < rows) {
                 arena.data[output_word + row * stride + out_col] = floatBitsToUint(acc[t][c]);
             }

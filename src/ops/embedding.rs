@@ -80,11 +80,15 @@ pub fn embedding_lookup_f16(weight: &[u8], token_id: u32, n_embd: usize, out: &m
 pub fn embedding_lookup_q8_0(weight: &[u8], token_id: u32, n_embd: usize, out: &mut [f32]) {
     let blocks_per_row = n_embd / 32;
     let row_off = token_id as usize * blocks_per_row * 34;
-    for b in 0..blocks_per_row {
-        let off = row_off + b * 34;
-        let d = super::f16_to_f32(u16::from_le_bytes([weight[off], weight[off + 1]]));
-        for j in 0..32usize {
-            out[b * 32 + j] = d * (weight[off + 2 + j] as i8 as f32);
+    // Bound both slices once so the compiler can vectorize all 32 codes.
+    let row = &weight[row_off..][..blocks_per_row * 34];
+    for (block, values) in row
+        .chunks_exact(34)
+        .zip(out[..blocks_per_row * 32].chunks_exact_mut(32))
+    {
+        let d = super::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (value, &q) in values.iter_mut().zip(&block[2..]) {
+            *value = d * (q as i8 as f32);
         }
     }
 }
@@ -214,6 +218,24 @@ pub fn embedding_lookup_q1_0(weight: &[u8], token_id: u32, n_embd: usize, out: &
 mod tests {
     use super::{embedding_lookup, embedding_lookup_f32, is_supported_embedding};
     use crate::core::tensor::GGMLType;
+
+    #[test]
+    fn q8_rows_decode_signed_codes_with_independent_block_scales() {
+        let mut data = [0; 4 * 34];
+        for (block, scale) in data[68..].chunks_exact_mut(34).zip([0.5, -2.0]) {
+            block[..2].copy_from_slice(&crate::ops::f32_to_f16(scale).to_le_bytes());
+            for (i, q) in block[2..].iter_mut().enumerate() {
+                *q = (i as i8 - 16) as u8;
+            }
+        }
+        let mut output = [99.0; 65];
+        embedding_lookup(&data, 1, 64, GGMLType::Q8_0, &mut output);
+        for (i, &v) in output[..64].iter().enumerate() {
+            let expected = ((i % 32) as f32 - 16.0) * if i < 32 { 0.5 } else { -2.0 };
+            assert!((v - expected).abs() < 1e-6);
+        }
+        assert_eq!(output[64], 99.0);
+    }
 
     #[test]
     fn f32_embedding_lookup_reads_little_endian_rows() {

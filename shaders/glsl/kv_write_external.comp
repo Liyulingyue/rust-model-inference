@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The cache of this layer lives in its own buffer, so the whole KV cache
+// does not have to fit in one storage buffer.
+#define RMI_EXTERNAL_KV
+#include "kv_write_narrow.glsl"

@@ -40,9 +40,15 @@ git -C target/zdt/llama.cpp checkout 11fe02151f79c41d0d4af7da708755d73b9c0da6
 hook to llama.cpp's `nemotron_v2_vl` graph and the `result_output` hook to the
 text path. Set `RMI_ORACLE_SCALAR=1` for the scalar build: it disables NEON,
 llamafile, FP contraction, ggml's own x86 ISA defaults
-(`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) and `-U__SSE2__`, so it
-is scalar on x86 and not only on ARM (`GGML_NATIVE=OFF` alone does not do that:
-it only drops `-march=native`, while ggml's own defaults stay on). It skips the
+(`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) and the SSE2 layer
+itself, so it is scalar on x86 and not only on ARM (`GGML_NATIVE=OFF` alone
+does not do that: it only drops `-march=native`, while ggml's own defaults
+stay on). The SSE2 layer cannot be switched off from the command line at all:
+ggml's own `<immintrin.h>` defines `__SSE2__` again, so `-U__SSE2__` is empty
+and the SSE2 branches (the vector-order LayerNorm and softmax reductions)
+still compile in -- the switch happens in the source (`GGML_RMI_NO_SSE2`). The
+switch and the flag set come from `tools/oracle/shared/scalar_oracle.sh`, the
+one place that knows how to build a scalar oracle. It skips the
 mtmd tools, because the vendored miniaudio refuses to compile without SSE2.
 
 ## The vision projection
@@ -230,7 +236,7 @@ cargo build --profile release-fast --features parity-trace --bin rust-model-infe
 RMI_PARITY_TRACE=target/zdt/text-rust.jsonl RMI_PARITY_FILTER='qwen35.prompt_ids,prompt_ids,result_output' \
   target/release-fast/rust-model-inference --model "$RMI_ZDT_TEXT" \
   --prompt 'What is 2+2?' --max-tokens 8 --max-context 512 --threads 8 --temperature 0 > target/zdt/text-rust.log 2>&1
-./.venv/bin/python tools/oracle/zdt/compare_text.py target/zdt/text-rust.jsonl target/zdt/text-reference target/zdt/text-reference.log --relative-l2 0.02
+./.venv/bin/python -m tools.oracle.shared.compare_text target/zdt/text-rust.jsonl target/zdt/text-reference target/zdt/text-reference.log --relative-l2 0.02
 ```
 
 Measured: the greedy IDs `[19, 248046]` match llama.cpp token for token, and

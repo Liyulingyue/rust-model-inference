@@ -193,8 +193,8 @@ The 280845-token vocabulary decomposes as:
 | ids | count | what |
 | --- | --- | --- |
 | 0..248043 | 248044 | the base BPE vocabulary |
-| 248044..248076 | 33 | the Qwen3.5 specials (`<|endoftext|>`, `<|im_start|>`, …) |
-| 248077..280844 | 32768 | the music tokens `<|00000|>`..`<|32767|>` |
+| 248044..248076 | 33 | the Qwen3.5 specials (`<\|endoftext\|>`, `<\|im_start\|>`, …) |
+| 248077..280844 | 32768 | the music tokens `<\|00000\|>`..`<\|32767\|>` |
 
 The upstream's stage protocol makes the block a hard boundary: the `plan`
 stage may emit **any token but a music token**, the `abc` stage is limited to

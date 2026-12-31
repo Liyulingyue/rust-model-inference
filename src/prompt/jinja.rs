@@ -390,6 +390,9 @@ pub fn template_from_source(
 pub fn template_from_file(path: &std::path::Path) -> Result<JinjaChatTemplate, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("chat template file {}: {e}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Err(format!("chat template file {} is empty", path.display()));
+    }
     JinjaChatTemplate::compile(&raw, &path.display().to_string())
 }
 
@@ -1329,6 +1332,8 @@ mod tests {
             .unwrap(),
             "FILE:x"
         );
+        std::fs::write(&path, " \n ").unwrap();
+        assert!(opts.resolve(&|_| None).is_err());
         let _ = std::fs::remove_file(&path);
     }
 

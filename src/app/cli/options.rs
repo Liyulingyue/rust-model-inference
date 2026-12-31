@@ -787,15 +787,15 @@ pub fn z_image_cli_options(options: &CliOptions) -> Result<Option<ZImageCliOptio
     z_image_cli_options_with_sampling(options, RankedSampling::NONE)
 }
 
-/// A previously identified text runtime may own the seed flag even when
-/// there are no diffusion components.
+/// Without diffusion components a text decoder may own the seed flag.
+/// `None` defers the decision to the selected text decoder.
 pub fn z_image_cli_options_with_sampling(
     options: &CliOptions,
-    sampling: RankedSampling,
+    sampling: impl Into<Option<RankedSampling>>,
 ) -> Result<Option<ZImageCliOptions>, String> {
     if options.text_encoder.is_none() && options.vae.is_none() {
         return if options.seed.is_some()
-            && !sampling.seed
+            && sampling.into().is_some_and(|sampling| !sampling.seed)
             && options.planner.is_none()
             && options.perception.is_none()
             && !options.tts

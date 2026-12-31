@@ -41,7 +41,20 @@ macOS 会自动查找系统 Loader，以及 Homebrew 的 `/opt/homebrew/lib/libv
 | Embedding | 通过共享 `Weight` / `PreparedRows` 的 BERT、EmbeddingGemma、Qwen 文本编码投影 | embedding lookup、归一化、pooling，以及未接入该入口的多模态编码器 |
 | AuK Base / Flash | DiT F16 / Q8_0 投影；F16 activation 舍入后匹配 CPU AVX2/F16C 点积归约；配套 Qwen2.5-Omni Q8_0 文本投影 | DiT attention、归一化、Euler/CFG、BigVGANFlow F32 VAE，以及参考音频 tower |
 
-共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K；其余格式回退 CPU。
+共享投影支持 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K、Q2_K、Q3_K；其余格式回退 CPU。
+**K-quant 家族内部的快慢不均匀**（Q2_K / Q3_K 没有快核），见下面的「设备路径的格式覆盖」。
+
+**（2026-12-30：Q8_0 的大投影按「输出宽不宽」换权重布局。）** 权重有两种摆法：
+**native**（ggml 自己的，一行接一行）与 **transposed**（把 64 行一组排在一起，
+一个 warp 读一条连续的流）⇒ **transposed 保留 host 的归约次序 ⇒ 结果逐位相同**。
+**规则按设备 + 形状**（`dense_projection_layout`）：**RTX 3060 Ti 上 8192 个输出列
+起 transposed 更快**（161 GB/s vs 114；词表那个形状 423 GB/s vs 16 ⇒ **26×**），
+**4096 列上 native 更快**（110 vs 83）⇒ **没量过的设备保留原来的规则**（4096 列）。
+**这一条对词表投影最要紧**：它是 token 的最大一次读（Qwen3.5-0.8B 的词表矩阵占
+801 MB 里的 270 MB）⇒ 换布局后 **Qwen3.5-0.8B 的 decode 快 1.3–1.46×，输出逐字节
+相同**。⇒ **另外，权重必须上传到设备内存**：host 可见的那份在独显上是系统内存，
+核要过 PCIe 读 ⇒ **那才是「native 只有 16 GB/s」的原因**（Qwen4 那条夹具之前测的
+就是 PCIe 上的数）。
 这些是投影级 offload，Edge0 的整图 Vulkan 资格仍为 false。共享投影按格式和 host 输入/输出预算
 分块，各投影持有自己的上传缓存和 arena；Z-Image VAE 的 F16 卷积独立共享 CHW arena。
 全图融合仍需测量。真实 RADV 模型、算子、成品和计时记录见
@@ -114,6 +127,92 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 完整 Vulkan lib suite 为 1156 passed / 36 failed / 120 ignored；隔离未修改的 `930ae19`
 复现同一失败名单与断言内容，本次没有新增失败，也没有放宽精度门槛。
 
+### 设备路径的格式覆盖（2026-12-29）
+
+设备路径对**它认得的每种权重格式都是完整的**（整条 decode 都在设备上），但**快慢按格式
+差一个量级**：decode（单行）路径按格式选核，而 K-quant 家族的核**不均匀**。
+
+| 权重格式 | decode 用的核 | 权重怎么取 | 实测 GB/s（逐形状的范围） |
+|---|---|---|---|
+| Q4_K | **cooperative 核**（列数上限**按设备**，见下），否则 row 核 | 32 位字，寄存器里拆码 | pairs 6–38、coop 5–23、row 3–28 |
+| Q5_K | **cooperative 核**（上限同上） | 32 位字，寄存器里拆码 | pairs 8–43、coop 7–28、row 5–29 |
+| Q6_K | row 核 | 32 位字，寄存器里拆码 | row 7–87 |
+| **Q2_K** | **只有 row 核** | **一个字节一个字节**（scales） | **row 1–11** |
+| **Q3_K** | **只有 row 核** | **一个字节一个字节**（scales、hmask、codes） | **row 0–3** |
+
+> **（2026-12-30 更正「decode 用的核」那一列。）** 原来写的是「pairs 核（宽投影）」，
+> 那是照着探针里一个写死的标签说的，标签本身错了：**pairs 核在
+> `enable_paired_k_quants()` 后面，而只有 minicpm5_moe 调它** ⇒ **稠密模型
+> （Qwen3 / Qwen3.5 等）的 decode 投影走不到 pairs 核，无论多宽**。上表的
+> 「cooperative 核」才是稠密 decode 路径上的核。表里的 pairs 字节率仍然有用 ——
+> 它是**另两个核**（MoE 模型的专家路径、以及将来可能开的开关）的实测值。
+>
+> 选择规则现在写在一处：`src/vulkan/ops.rs` 的 `kquant_decode_kernel`，
+> **路由器自己调它**，探针的「production picks」标签也调它 ⇒ 标签不会再和代码
+> 走偏。表由 `the_dense_decode_kernel_choice_is_the_table` 钉住（纯 CPU），
+> `the_dense_decode_path_selects_the_cooperative_or_row_kernel` 在设备上核对
+> 路由器选的核是不是那一个。
+>
+> **（2026-12-30：那个列数上限是按设备的。）** cooperative 核把一个块的归约分给
+> 八个 lane，窄投影因此不再一个 warp 占一个 SM；它到多少列为止**看设备，不看
+> 形状**：**RTX 3060 Ti 上到 2048 列为止**（再往上 row 核快 1.1–1.3×），
+> **Intel 核显（MTL）上到 512 列为止**（再往上 row 核快 1.3–1.5×）⇒
+> **同一个形状两台机器给出相反的答案**，一条通用阈值 serve 不了两台 ⇒
+> 表在 `default_kquant_cooperative_columns`（**设备名 + 格式**两把键写死），
+> **没量过的设备或格式保留原来的通用规则**（Q4_K ≤ 4096、Q5_K 任意宽度）⇒
+> 既不赚也不亏。（3060 Ti 的 Q4_K 与 Q5_K 都量了、同一处交叉；核显只量了
+> Q4_K，它的 Q5_K 仍走通用规则。）
+> `RMI_GPU_KQUANT_COOPERATIVE=0|1` 可覆盖。
+
+2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测，
+探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes`（逐形状的表见
+[TODO-150](TODO.md)）。
+
+⇒ **Q2_K 与 Q3_K 既没有 pairs 核也没有 cooperative 核**：它们的 row 核按字节取权重
+（Q3_K 的块是 110 字节，hmask 与 codes 都按字节读），而 Q4_K/Q5_K/Q6_K 的 row 核
+按 32 位字取。⇒ **按那张表逐形状算：Q3_K 的 row 核比 Q4_K 的 row 核慢 6.6–12.5×，
+Q2_K 慢 1.5–2.6×**；跟 Q4_K 的 **cooperative 核**（稠密 decode 路径上真正跑的那个）
+比则是 **5.3–15.0×** 与 **1.2–2.6×**，跟 pairs 核比是 8.7–23.9× 与 1.9–4.4×。
+（TODO-150 里那个「5–9×」是**宽投影上跟 cooperative 核**比出来的 5.3–9.2×，
+几个比法都在那儿，对不上的是把它们混着用；上面这行给的是全部形状的区间。）
+
+⇒ **（2026-12-31 更正：3060 Ti 那两段比值的**绝对数**是错的 —— 探针的权重在系统
+内存里，核是过 PCIe 读的；换成设备内存后是 1.54–4.69× 与 1.95–3.22×，区间略宽、
+结论不变。**并且 3060 Ti 的 pairs 核在每个形状上都最快**（Q4_K 比 cooperative 快
+1.16–2.56×）⇒ 见 TODO 里「让稠密模型的 decode 走得到 pairs 核」。）**
+
+**探针必须说得出自己量的是哪种内存**（2026-12-31）：设备上传在**显存堆满**时会
+退回 host 可见内存（`alloc_device_buffer` 返回 `OutOfMemory` ⇒ 直接拿 staging
+buffer 当设备 buffer，**不报错也不打印**）⇒ 探针会静默量回 PCIe 上的数。现在
+退回被计数（`ComputeStats::device_upload_fallbacks`），进程里第一次会打一行
+（`[GPU] Device memory is full: ...`），**每个探针上传后也标出自己量的是哪种内存**
+（`[GPU] probe weight: device memory` / `host memory (upload_static)` /
+`HOST memory (the device heap was full, ...)`）⇒ 「量错了」和「量对了」不再长得
+一样。模型那条路走同一个函数，所以一个显存装不下权重的模型也会说。
+
+**计时探针的权重必须在设备内存里**（2026-12-31 起的规矩）：`upload_static` 要的是
+`HOST_VISIBLE | HOST_COHERENT`（优先 `HOST_CACHED`）的内存类型，在独显上那落在
+**系统内存堆**里 ⇒ 核每读一次权重都过 PCIe。**模型的权重走
+`UploadedBuffers::upload` → `upload_device_static`（显存）** ⇒ 探针用
+`upload_static` 量的就不是模型跑的那条路：同一个核、同一份权重，1024×1024 上
+host 可见 11.8 µs / 设备内存 9.1 µs（1.30×，小权重被 L2 缓存住），1024×4096 上
+395.7 µs / 27.5 µs（**14.4×**）。⇒ **探针一律用 `upload_device_static`**；
+`the_weight_memory_basis_of_a_probe`（需设备）把这个对照留在仓库里。
+
+⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
+在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：
+**Q3_K 的 row 核比 Q4_K 的 row 核慢 1.9–2.4×、比「Q4_K 模型真正跑的那个
+cooperative 核」慢 1.5–4.1×**；**而 Q2_K 的 row 核并不慢**（与 Q4_K 的 cooperative
+核大体相当，多数形状上**还更快**）⇒ **慢的是 Q3_K，不是 Q2_K** ⇒ **拿 Q2_K 的
+权重跑设备路径这件事，在这台机器上不必担心；要担心的是 Q3_K** ⇒ 而 Q3_K 慢的
+原因**量到了**：它的 row 核**每块 96 次按字节读**权重（块 110 字节、起点只对齐到
+半字）⇒ 能不能按字读，见 TODO 里「Q2_K / Q3_K 的 row 核按字读权重」那条。
+
+⇒ **门禁现在看格式了**：设备路径绑定这两档权重时会打一行
+（`[GPU] Vulkan weight format Q3_K has no fast decode kernel; ...`），
+每进程每种格式一次。**路径仍然完整，跑得动，只是每条投影都按最慢的核跑** ⇒
+要快就把权重换到 Q4_K / Q5_K / Q6_K。
+
 ### 已有整图执行器
 
 以下是代码可执行范围，**不代表真实模型数值验收通过**。本轮三个 Qwen 权重均复现了基线 logits 偏差，见验证记录。
@@ -129,6 +228,15 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
   Qwen3.5 保留原有按 dispatch 数分段 flush，规避长 command buffer 的驱动正确性问题，不能承诺每 chunk 只提交一次。
   初始化、扩容及独显 staging 的 transfer 提交单独计数。embedding lookup 和 greedy sampling 仍在 CPU；提交成功后，Qwen3 同步 F16
   shadow KV，Qwen3.5 同步 F32 shadow KV 与 recurrent state。
+- **同步模型**：每个 dispatch 之后都跟一次 compute→compute 的内存屏障
+  （`src/vulkan.rs::compute_barrier`），这是共享层的策略，每个走 Vulkan 的模型都
+  按自己的 dispatch 数付这笔钱。实测（RTX 3060 Ti，Qwen3-0.6B F32 KV）：
+  屏障的**宿主侧**只有 0.21 µs，**设备侧约 4.5～25 µs**（占 decode 的 GPU 时间
+  15～30%）；把它换成只覆盖 arena 地址范围的 `vk::BufferMemoryBarrier`
+  （`BY_REGION`、dst=SHADER_READ）**没有变快**（11.2 vs 11.5 µs/dispatch，噪声），
+  因为计算着色器只写 arena，收窄后覆盖的写集合与全局屏障相同，驱动的代价是
+  **排空**而不是内存范围。`RMI_VULKAN_BARRIER=arena|global` 可复现这个对比，
+  计数器随 `RUST_GPU_DISPATCH_TRACE=1` 打印（`[GPU-BARRIER]`）。
 - hidden-row/text_encode 路径当前使用 CPU scratch；强制 Vulkan 拒绝该模式。
 - Auto 的失败 chunk 从已提交 KV/shadow 前缀重算；CPU 重试也失败时保留两个错误来源。
   强制 Vulkan 失败后丢弃不安全的 GPU session，保留前缀并返回错误。
@@ -144,7 +252,7 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 
 | 架构 | `--compute vulkan` + 图像 | 原因 |
 |---|---|---|
-| **有视觉路径**（`qwen3` / `qwen3vl` / `qwen2vl` / `qwen3vlmoe` / `mage_vl` / `qwen35` / `qwen35moe` / `edge0` / `sensenova_loop`） | **放行** | 视觉塔在 CPU 编码，设备只跑它能跑的部分；完整路径架构走常驻解码器 + CPU 视觉 |
+| **有视觉路径**（`qwen3` / `qwen3vl` / `qwen2vl` / `qwen3vlmoe` / `mage_vl` / `edgeinstant` / `qwen35` / `qwen35moe` / `qwen4exp` / `edge0` / `sensenova_loop`） | **放行** | 视觉塔在 CPU 编码，设备只跑它能跑的部分；完整路径架构走常驻解码器 + CPU 视觉 |
 | **没有视觉路径**（llama 家族、`lfm2moe`、`lfm3`、`falcon-h1`、`mellum`、`spark2_5`、`dory`、`gemma4`…） | **拒绝**，报 "<arch> has no vision path; --mmproj/--image are not supported" | 这些 runtime 没有图像分支，放进去会静默丢掉媒体、只回答纯文本 prompt |
 
 放行**不再**以 `has_complete_device_path` 为界。原因是那条界限保护不了新东西：
@@ -388,6 +496,13 @@ MoltenVK 路径是正确性后端，不宣称比 4-thread CPU 更快。
 - **ANV/Meteor Lake 偶发 wedge**：层 matmul dispatch 间歇性阻塞在驱动内部
   （`vkWaitForFences` 超时不生效）。看门狗超时后放弃该调用并 CPU 重算，进程不再挂死；
   被放弃的线程可能在驱动内持续自旋（占用 1 核直到进程退出）。
+- **保活与 fence 自旋等待（这台驱动，别再试）**：保活（`RMI_QWEN4_KEEPALIVE_ROUNDS`，
+  默认 0）让设备每层快 50–90 µs，但保活排队与等待的开销正好抵消 ⇒ **墙钟不动**；
+  `get_fence_status` 轮询与零超时 `wait_for_fences` 轮询**都会把暖机搞坏**（读到脏
+  数据，期望 32 差 32），暖机一坏整个 Vulkan 设备被禁用、进程静默退回 CPU ⇒ 这两条
+  路**不要再试**。设备空着会掉频（轮间空转 1 ms 后从 220 GB/s 掉到 16.9 GB/s），但
+  **填满设备本身要花时间** ⇒ 「让设备别闲下来」不是解法，**颗粒度**才是。详见
+  [`QWEN4.md`](QWEN4.md)。
 - **共享 GEMV 入口缺少行数下界**：`matmul_q8_0_quantized_parallel_rows` 只有
   `n_in` 上界，`rows = 1` 的调用也会上设备并各自 fence 一次。当某个模型的
   forward 是逐 token / 逐像素的细粒度循环时，这会比 CPU 慢一个数量级——

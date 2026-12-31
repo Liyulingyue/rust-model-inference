@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PACKET_BYTES: usize = 32_000_000;
+pub(crate) const MAX_PACKET_BYTES: usize = 32_000_000;
 const MAX_FRAME_PIXELS: u64 = 8_294_400;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(120);
 static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
@@ -26,7 +26,28 @@ impl Drop for Upload {
     }
 }
 
-pub(crate) fn decode_upload(bytes: &[u8], arch: &str) -> Result<VideoInput, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Profile {
+    EdgeInstant,
+    WallBrain,
+    MiniCpmO,
+    MuseGlimmer,
+    Sophon,
+}
+
+impl Profile {
+    pub(crate) fn for_model(source: &dyn crate::core::tensor::TensorSource, arch: &str) -> Self {
+        match arch {
+            crate::models::edgeinstant::ARCH => Self::EdgeInstant,
+            "qwen35" => Self::WallBrain,
+            _ if crate::models::minicpmo::matches(source) => Self::MiniCpmO,
+            crate::models::muse_glimmer::ARCH => Self::MuseGlimmer,
+            _ => Self::Sophon,
+        }
+    }
+}
+
+pub(crate) fn decode_upload(bytes: &[u8], profile: Profile) -> Result<VideoInput, String> {
     if bytes.is_empty() || bytes.len() > MAX_PACKET_BYTES {
         return Err("video upload must contain 1 to 32,000,000 bytes".into());
     }
@@ -49,7 +70,7 @@ pub(crate) fn decode_upload(bytes: &[u8], arch: &str) -> Result<VideoInput, Stri
     file.write_all(bytes)
         .map_err(|e| format!("write video upload: {e}"))?;
     drop(file);
-    decode(&upload.0, arch)
+    decode(&upload.0, profile)
 }
 
 fn input(program: &str) -> Command {
@@ -107,12 +128,12 @@ fn read_process<T: Send>(
     })
 }
 
-pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
+pub(crate) fn decode(path: &Path, profile: Profile) -> Result<VideoInput, String> {
     if !path.is_file() {
         return Err("video input must be a local file".into());
     }
-    let edgeinstant = arch == crate::models::edgeinstant::ARCH;
-    let muse = arch == crate::models::muse_glimmer::ARCH;
+    let edgeinstant = profile == Profile::EdgeInstant;
+    let muse = profile == Profile::MuseGlimmer;
     let mut probe = input("ffprobe");
     let fields = if edgeinstant {
         probe.arg("-show_frames");
@@ -191,22 +212,44 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
                 return Err("Muse Glimmer video exceeds decoded pixel budget".into());
             }
             (indices, timestamps, target_w as usize, target_h as usize)
+        } else if profile == Profile::MiniCpmO {
+            let (indices, timestamps) = crate::models::minicpmo::video::sample(total, fps)?;
+            let scale = (448.0 / (width.max(height) as f64)).min(1.);
+            (
+                indices,
+                timestamps,
+                ((width as f64 * scale) as usize).max(1),
+                ((height as f64 * scale) as usize).max(1),
+            )
         } else {
-            let indices = sample_frames(total, fps)?;
+            let indices = if profile == Profile::WallBrain && total == 1 {
+                vec![0]
+            } else {
+                sample_frames(total, fps)?
+            };
             let timestamps = patch_timestamps(&indices, fps);
             let count = indices.len();
-            let (target_w, target_h) = resized_dimensions(width as usize, height as usize, count)?;
+            let (target_w, target_h) = if profile == Profile::WallBrain {
+                crate::models::wall_brain::resized_dimensions(
+                    width as usize,
+                    height as usize,
+                    Some(count),
+                )?
+            } else {
+                resized_dimensions(width as usize, height as usize, count)?
+            };
             (indices, timestamps, target_w, target_h)
         }
     };
     let count = indices.len();
-    let (width, height) = if edgeinstant {
+    let scale_with_ffmpeg = edgeinstant || profile == Profile::MiniCpmO;
+    let (width, height) = if scale_with_ffmpeg {
         (target_w as u32, target_h as u32)
     } else {
         (width, height)
     };
     let pixels = u64::from(width) * u64::from(height);
-    let scale = if edgeinstant {
+    let scale = if scale_with_ffmpeg {
         format!(",scale={width}:{height}")
     } else {
         String::new()
@@ -270,6 +313,10 @@ pub(crate) fn decode(path: &Path, arch: &str) -> Result<VideoInput, String> {
             "edgeinstant.video.frame_indices"
         } else if muse {
             "muse-glimmer.video.frame_indices"
+        } else if profile == Profile::WallBrain {
+            "wall_brain.video.frame_indices"
+        } else if profile == Profile::MiniCpmO {
+            "minicpmo.video.frame_indices"
         } else {
             "sophon.video.frame_indices"
         },
@@ -286,7 +333,7 @@ mod tests {
     #[ignore = "requires ffmpeg, ffprobe and RMI_SOPHON_VIDEO_FIXTURE on the model host"]
     fn decodes_sampled_frames_with_current_ffmpeg() {
         let path = std::env::var_os("RMI_SOPHON_VIDEO_FIXTURE").unwrap();
-        let video = decode(Path::new(&path), "sophon_realtime").unwrap();
+        let video = decode(Path::new(&path), Profile::Sophon).unwrap();
         assert_eq!(video.frames.len(), 5);
         assert!(video
             .frames

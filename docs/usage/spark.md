@@ -57,16 +57,45 @@ cargo run --release --bin rust-model-inference -- \
 
 > 当前 CPU 路径对 4B 较慢；建议保留 `--threads` 显式给出。
 
-## 4. CLI 路由速查
+## 4. 采样参数
+
+Spark 的 CLI 与 HTTP 走**同一段**采样代码
+（`src/models/spark/trunk/forward.rs::sample_token_with`），两个入口行为一致。
+
+| 参数 | 默认 | 行为 |
+|---|---|---|
+| `--temp T` | 0.6（文本 CLI 的全局默认） | `T <= 0` 走贪心（取 argmax）；`T > 0` 时**先按 `1/T` 缩放 logits**，再对缩放后的分布抽样 |
+| `--repetition-penalty α` | 1.0（禁用） | `α > 1` 抑制重复：把**已生成过**的 token 的 logit 除以 `α`（与 llama.cpp / Hugging Face `repetition_penalty` 同义） |
+
+两条口径：
+
+- **重复惩罚只统计已生成的 token，不统计提示词**（与仓库里其它解码器一致）。Spark 的
+  预填步会采样出随后被丢掉的 token，所以计数从空开始，只随生成的 token 增长。
+- **温度的默认不是 0**：文本 CLI 的全局默认温度是 0.6（`resolve_cli_generation_options`），
+  所以 Spark 默认走的是 T=0.6 的采样，不是贪心。
+
+```bash
+rust-model-inference --model models/Spark-X2.5-1.7B.gguf \
+  --prompt "Name three colours." --temp 0 --max-tokens 32 --threads 8
+```
+
+> ⚠️ **正温度曾经不缩放 logits**：老实现只在正温度下「切换到采样」，温度的**数值部分是
+> 装饰** ⇒ `--temp 0.6` 与 `--temp 1.0` 抽的是同一个分布。现在温度真的会缩放 logits，
+> 所以 **Spark 默认档（`--temp 0.6`）的输出与修复前不同**。
+>
+> Spark 的采样用 `rand::random()`（不按提示词播种）⇒ 输出本来就不逐次可复现，没有
+> 可比的基线；要逐字对照请用 `--temp 0`（贪心）。
+
+## 5. CLI 路由速查
 
 | GGUF `general.architecture` | 进入 trunk | Modes |
 |---|---|---|
-| `spark2_5` | `src/models/spark/trunk/forward.rs` | 文本（仅 `--thinking`） |
+| `spark2_5` | `src/models/spark/trunk/forward.rs` | 文本（`--thinking` / `--temp` / `--repetition-penalty`） |
 
 `src/app/text.rs:110-121` 把 `arch == "spark2_5"` 路由到 spark run_inference，
 其余 arch 走默认 qwen3 fallback。
 
-## 5. 与 llama.cpp 的对齐
+## 6. 与 llama.cpp 的对齐
 
 参考实现：[XHToken/llama.cpp](https://github.com/XHToken/llama.cpp)（仓库内
 旧称 `XFllama.cpp`），对应 `Spark2.5` 模型代码。
@@ -83,7 +112,7 @@ cargo run --release --bin rust-model-inference -- \
 2. 写 `tools/spark/build_oracle.sh`
 3. 加 `tests/spark_reference.rs` 做 token 级对照
 
-## 6. 已确认的限制 / 边界
+## 7. 已确认的限制 / 边界
 
 | 范围 | 行为 |
 |---|---|
@@ -92,7 +121,7 @@ cargo run --release --bin rust-model-inference -- \
 | thinking 切换 | 仅 `--thinking` 显式控制；默认 false（直接回答）。没有 `--no-thinking` 标志 |
 | 计算性能 | 4B CPU 较慢；通过 ComputePool + BF16 AVX2 kernel 缓解但仍未与兄弟模型持平 |
 
-## 7. 已知 bug 与修复历史
+## 8. 已知 bug 与修复历史
 
 | Issue | 描述 | 修复 commit |
 |---|---|---|
@@ -103,7 +132,7 @@ cargo run --release --bin rust-model-inference -- \
 参考 [docs/PARALLEL_MATMUL_SAFETY.md](../develop/PARALLEL_MATMUL_SAFETY.md) 关于
 并行 matmul `&mut` 别名问题。
 
-## 8. 相关源码索引
+## 9. 相关源码索引
 
 - `src/models/spark/trunk/config.rs` — 配置加载（专用 config loader）
 - `src/models/spark/trunk/forward.rs` — SparkSession + run_inference
@@ -111,13 +140,13 @@ cargo run --release --bin rust-model-inference -- \
 - `src/app/text.rs:110-121` — CLI 路由
 - `docs/REFERENCE_IMPLEMENTATIONS.md` — XHToken/llama.cpp 参考条目
 
-## 9. JEV 决策评分
+## 10. JEV 决策评分
 
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式。通用协议、
 3 种 mode、JSON 输出、已知限制见 [`docs/usage/jev.md`](jev.md)
 和 [`docs/usage/qwen3.md` §10](qwen3.md)。
 
-### 9.1 Arch 路由
+### 10.1 Arch 路由
 
 | Arch | JEV 路径 |
 |---|---|
@@ -127,7 +156,7 @@ Spark 2.5 的 chat template 用 `<｜start▁of▁sentence｜>` / `<｜end▁of�
 包裹每个 role block。JEV 在 `run_jev_decision_spark` 中用对应格式拼
 prompt（始终以 `</think>` 收尾，跳过 thinking block）。
 
-### 9.2 示例
+### 10.2 示例
 
 ```bash
 # Spark-X2.5-1.7B — Choice mode

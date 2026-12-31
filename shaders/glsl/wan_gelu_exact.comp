@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The GELU of the Wan's feed-forward layer, with the platform's tangent.
+//
+// The host's GELU calls the platform's `tanhf`; the kernel is the same
+// arithmetic in the same order, so the two agree bit for bit.
+//
+// The tangent's own file (`tanh_exact.glsl`) carries the platform's
+// constants and the platform's multiply-adds.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint count;
+} pc;
+
+#include "wan_gelu_exact.glsl"
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.count) return;
+    float x = uintBitsToFloat(arena.data[pc.input_word + index]);
+    arena.data[pc.output_word + index] = floatBitsToUint(wan_gelu_exact(x));
+}

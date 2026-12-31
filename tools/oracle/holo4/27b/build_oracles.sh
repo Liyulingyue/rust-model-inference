@@ -21,7 +21,29 @@ target_link_libraries(rmi-holo4-$probe PRIVATE mtmd)
 target_compile_features(rmi-holo4-$probe PRIVATE cxx_std_17)
 EOF
 done
-cmake -S "$source_dir" -B "$build_dir"
+# `RMI_ORACLE_SCALAR=1` turns ggml's **SSE2** layer off in the source: the
+# command line cannot do it (ggml's own `<immintrin.h>` defines `__SSE2__`
+# again, so `-U__SSE2__` is empty), and that layer carries the vector-order
+# LayerNorm and softmax reductions -- about one ULP away from this
+# repository's f64 reductions. The switch and the flag set live in
+# `tools/oracle/shared/scalar_oracle.sh`, the one place that knows how to
+# build a scalar oracle.
+#
+# The default build keeps the SSE2 layer: it is the build the recorded
+# numbers were taken against.
+scalar_cflags=
+isa=
+if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
+    scalar_flags=$(sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" scalar)
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+    scalar_cflags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+else
+    sh "$script_dir/../shared/scalar_oracle.sh" ""$source_dir"" default
+fi
+cmake -S "$source_dir" -B "$build_dir" \
+    -DCMAKE_C_FLAGS="$scalar_cflags" \
+    -DCMAKE_CXX_FLAGS="$scalar_cflags" \
+    $isa
 cmake --build "$build_dir" --target rmi-holo4-image --parallel "${RMI_BUILD_JOBS:-4}"
 cp "$build_dir/bin/rmi-holo4-image" "$build_dir/bin/rmi-holo4-image-scalar"
 # Only the K-quant dot product changes; flags, softmax and graph instrumentation stay fixed.

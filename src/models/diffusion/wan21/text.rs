@@ -99,7 +99,11 @@ pub(super) fn encode(
                 tokens,
                 TextDimensions::RELEASED,
                 |linear, values| {
-                    let [output] = project(&mut executor, [linear], values)?;
+                    let mut output = [Vec::new()];
+                    project(&mut executor, [linear], values, &mut output)?;
+                    // The vector is moved out, not cloned: the projection
+                    // filled it and nobody else looks at it.
+                    let [output] = output;
                     Ok(output)
                 },
             )?;

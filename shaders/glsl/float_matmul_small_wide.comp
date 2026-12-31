@@ -1,0 +1,159 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// F32 projection, eight output columns per workgroup, wide chunks.
+//
+// `float_matmul_small.comp` stages the weight tile 32 elements at a time,
+// so a 2048-wide row costs 64 chunk iterations, each with two barriers and
+// a cold round trip to the memory. It also takes two columns per workgroup,
+// and the weight is stored in [input, output] order: the two columns of one
+// element are eight bytes, so a 32-byte sector holds eight columns and only
+// a quarter of it is used. The router's 2 MB were read as 8 MB.
+//
+// This kernel stages 256 elements at a time and takes eight columns per
+// workgroup, so a sector is read whole. The workgroup has 256 invocations
+// -- eight columns of 32 lanes each -- so the device still has as many
+// lanes in flight as the small kernel had. The next chunk is fetched into
+// registers while the current one is summed, so the row costs one memory
+// round trip instead of eight.
+//
+// The arithmetic is the small kernel's, unchanged: the lanes of a column own
+// the elements 32 apart, each lane accumulates its own chain with one fma
+// per element, and the 32 partials are added in the same tree. The result is
+// bit for bit the small kernel's -- which matters here, because the
+// router's last bits decide which experts a token uses.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC {
+    uint input_word; uint unused; uint n_in; uint elements_per_row;
+    uint output0_word; uint rows0; uint output0_stride;
+    uint output1_word; uint rows1; uint output1_stride;
+    uint output2_word; uint rows2; uint output2_stride;
+    uint group_count; uint input_sum_word; uint input_stride; uint weight_bytes;
+    uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
+} pc;
+
+// The elements of a chunk each lane owns.
+const uint CHUNK = 256u;
+// The columns of a workgroup. Eight columns are 32 bytes of one element
+// row, which is one sector.
+const uint COLUMNS = 8u;
+// The lanes of a column.
+const uint K_LANES = 32u;
+// The element positions of a chunk each lane owns.
+const uint STEPS = CHUNK / K_LANES;
+// The staged weights are padded by one float, so the lanes of a column read
+// them with a stride of nine and land on nine different banks.
+const uint STRIDE = COLUMNS + 1u;
+// The weight elements a lane stages per chunk.
+const uint REGISTERS = CHUNK * COLUMNS / 256u;
+
+shared float input_stage[CHUNK];
+shared float weight_stage[CHUNK * STRIDE];
+shared float partial[COLUMNS * K_LANES];
+
+uint weight_word(uint slot, uint index) {
+    if (slot == 0u) return w0.data[index];
+    if (slot == 1u) return w1.data[index];
+    return w2.data[index];
+}
+
+// Fetch one chunk into registers.
+//
+// The loads are issued here and waited for at the store of the next
+// iteration, so the round trip overlaps the arithmetic of the chunk that is
+// being summed.
+void fetch_chunk(
+    uint slot,
+    uint token_row,
+    uint column_base,
+    uint rows,
+    uint chunk,
+    out float weights[REGISTERS],
+    out float input_value
+) {
+    uint lane = gl_LocalInvocationID.x;
+    uint count = min(CHUNK, pc.n_in - chunk * CHUNK);
+    for (uint t = 0u; t < REGISTERS; t++) {
+        uint index = lane + t * 256u;
+        uint k = index / COLUMNS;
+        uint relative = index % COLUMNS;
+        uint absolute = column_base + relative;
+        weights[t] = k < count && absolute < rows
+            ? uintBitsToFloat(weight_word(slot, (chunk * CHUNK + k) * rows + absolute))
+            : 0.0;
+    }
+    input_value = lane < count
+        ? uintBitsToFloat(
+            arena.data[pc.input_word + token_row * pc.input_stride + chunk * CHUNK + lane])
+        : 0.0;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_row = gl_WorkGroupID.z / pc.group_count;
+    uint column = lane / K_LANES;
+    uint k_lane = lane % K_LANES;
+    uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * COLUMNS;
+    uint out_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
+
+    // The chain of a lane runs over the whole row, so the accumulator has to
+    // survive the chunk loop.
+    precise float acc = 0.0;
+    float weights[REGISTERS];
+    float input_value;
+    uint chunks = (pc.n_in + CHUNK - 1u) / CHUNK;
+    fetch_chunk(slot, token_row, column_base, rows, 0u, weights, input_value);
+    for (uint chunk = 0u; chunk < chunks; chunk++) {
+        // Stage the chunk. The eight columns of one element are eight
+        // adjacent floats, so the lanes read whole sectors. The elements
+        // past the end are staged as zero, so the fma chains see what the
+        // small kernel's chains saw.
+        for (uint t = 0u; t < REGISTERS; t++) {
+            uint index = lane + t * 256u;
+            uint k = index / COLUMNS;
+            uint relative = index % COLUMNS;
+            weight_stage[k * STRIDE + relative] = weights[t];
+        }
+        input_stage[lane] = input_value;
+        if (chunk + 1u < chunks) {
+            fetch_chunk(
+                slot, token_row, column_base, rows, chunk + 1u, weights, input_value);
+        }
+        barrier();
+        // The lanes of a column own the elements 32 apart, in order.
+        for (uint step = 0u; step < STEPS; step++) {
+            uint index = step * K_LANES + k_lane;
+            acc = fma(weight_stage[index * STRIDE + column], input_stage[index], acc);
+        }
+        barrier();
+    }
+
+    // The lanes of a column add their partial sums. The small kernel walks
+    // this tree over the 64 lanes (steps 32, 16, 8, 4, 2), which is the
+    // same tree over the 32 lanes of a column (steps 16, 8, 4, 2, 1).
+    partial[column * K_LANES + k_lane] = acc;
+    barrier();
+    for (uint step = K_LANES / 2u; step > 0u; step >>= 1u) {
+        for (uint index = lane; index < COLUMNS * step; index += 256u) {
+            uint c = index / step;
+            uint k = index % step;
+            partial[c * K_LANES + k] += partial[c * K_LANES + k + step];
+        }
+        barrier();
+    }
+    if (lane >= COLUMNS) return;
+    uint out_column = column_base + lane;
+    if (out_column < rows) {
+        arena.data[out_word + token_row * stride + out_column] =
+            floatBitsToUint(partial[lane * K_LANES]);
+    }
+}

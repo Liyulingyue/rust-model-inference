@@ -2,6 +2,7 @@
 
 pub(crate) mod dense;
 pub(crate) mod linear;
+pub(crate) mod profile;
 pub(crate) mod state;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,14 +26,68 @@ thread_local! {
 /// Synchronous compatibility scope for entry points with pre-policy signatures.
 pub struct LegacyComputeScope {
     previous: Option<ComputePolicy>,
+    /// The policy this scope asked for, kept for the end-of-scope check.
+    policy: ComputePolicy,
+    /// The device's submission count when the scope opened, and the number
+    /// of projections the shared path had already sent back to the host.
+    ///
+    /// `None` means there was no device to count, so the check cannot say
+    /// anything and stays quiet.
+    #[cfg(feature = "vulkan")]
+    device_at_start: Option<DeviceWorkAtStart>,
     _cpu: ComputeScope,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// What the device had done when a scope opened.
+#[cfg(feature = "vulkan")]
+#[derive(Clone, Copy)]
+struct DeviceWorkAtStart {
+    submissions: u64,
+    gated_projections: u64,
 }
 
 impl Drop for LegacyComputeScope {
     fn drop(&mut self) {
         LEGACY_POLICY.with(|policy| policy.set(self.previous));
+        // The strict policy's promise is "this request really ran on the
+        // device". A request whose every projection fell back to the host
+        // breaks that promise and still succeeds, so the promise has to be
+        // visible: the request says so when it ends.
+        #[cfg(feature = "vulkan")]
+        if self.policy == ComputePolicy::Vulkan {
+            if let Some(start) = self.device_at_start {
+                let submissions = crate::ops::get_vulkan_context()
+                    .map(|context| context.submission_count())
+                    .unwrap_or(start.submissions);
+                let gated = crate::ops::kernel::vulkan::gate_rejected_count()
+                    .saturating_sub(start.gated_projections);
+                if let Some(message) =
+                    strict_vulkan_device_work_marker(submissions - start.submissions, gated)
+                {
+                    eprintln!("{message}");
+                }
+            }
+        }
     }
+}
+
+/// The marker the strict Vulkan policy prints when a request did no device
+/// work at all.
+///
+/// `submissions` is the device's submissions during the scope and `gated` the
+/// projections the shared path sent back to the host by its own gates. The
+/// strict policy does not reject a small projection (that is the automatic
+/// policy's judgement), so the only thing worth reporting is a request that
+/// did **no** device work: that one was honoured on paper only.
+fn strict_vulkan_device_work_marker(submissions: u64, gated: u64) -> Option<String> {
+    if submissions > 0 {
+        return None;
+    }
+    Some(format!(
+        "[GPU] strict Vulkan: this request did no device work (device submissions = 0); \
+         the projections ran on the CPU ({gated} of them were left there by the gates)"
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,8 +293,16 @@ impl ComputePolicy {
     }
 
     pub fn enter_legacy_scope(self) -> LegacyComputeScope {
+        #[cfg(feature = "vulkan")]
+        let device_at_start = crate::ops::get_vulkan_context().map(|context| DeviceWorkAtStart {
+            submissions: context.submission_count(),
+            gated_projections: crate::ops::kernel::vulkan::gate_rejected_count(),
+        });
         LegacyComputeScope {
             previous: LEGACY_POLICY.with(|policy| policy.replace(Some(self))),
+            policy: self,
+            #[cfg(feature = "vulkan")]
+            device_at_start,
             _cpu: self.cpu_scope(),
             _thread_bound: std::marker::PhantomData,
         }
@@ -503,5 +566,18 @@ mod tests {
             ComputePolicy::Vulkan.context_with::<()>(|| Err("no device".into())),
             Err(ComputeError::Device(_))
         ));
+    }
+
+    /// The strict policy's promise is "this request really ran on the
+    /// device". A request with no device work at all has to say so, because
+    /// it is honoured on paper only.
+    #[test]
+    fn the_strict_policy_marks_a_request_without_device_work() {
+        assert!(strict_vulkan_device_work_marker(0, 0).is_some());
+        assert!(strict_vulkan_device_work_marker(0, 7)
+            .expect("the marker")
+            .contains('7'));
+        // One device submission is enough: the request did run on the device.
+        assert!(strict_vulkan_device_work_marker(1, 7).is_none());
     }
 }

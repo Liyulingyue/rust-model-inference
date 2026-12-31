@@ -28,6 +28,21 @@ pub(crate) fn supports_media(arch: &str) -> bool {
     for_arch(arch).is_some_and(TemplateText::supports_media)
 }
 
+/// Hybrid checkpoints may share an architecture but use different thinking defaults.
+pub(crate) fn prompt_starts_thinking(
+    arch: &str,
+    source: &dyn TensorSource,
+    tokenizer: &BPETokenizer,
+    ids: &[u32],
+) -> bool {
+    if let Some(model) = for_arch(arch) {
+        return model.prompt_starts_thinking(tokenizer, ids);
+    }
+    super::hybrid::capabilities(source)
+        .prompt_starts_thinking
+        .is_some_and(|detect| detect(tokenizer, ids))
+}
+
 pub(crate) struct TextTurn<'a> {
     pub(crate) role: &'a str,
     pub(crate) text: &'a str,

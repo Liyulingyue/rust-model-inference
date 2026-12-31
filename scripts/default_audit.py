@@ -51,6 +51,10 @@ BASELINE = [
     "src/app/cli/types.rs::EmbeddingOutput",
     "src/app/cli/types.rs::JevBlockInput",
     "src/app/cli/types.rs::JevQuestion",
+    # Explicit upstream temperatures and the stock voice are valid without session.update.
+    "src/app/duplex/minicpmo.rs::Config",
+    # A new microphone unit starts with neither samples nor a video frame.
+    "src/app/duplex/minicpmo.rs::Input",
     "src/app/jev/adapters/gliner2_boundary.rs::LongDocumentOptions",
     "src/app/server/api.rs::ResponsesStore",
     "src/app/server/api/think.rs::ThinkFilter",
@@ -87,6 +91,7 @@ BASELINE = [
     "src/models/cohere_asr_v2/alignment.rs::Alignment",
     "src/models/cohere_asr_v2/mod.rs::TranscribeOptions",
     "src/models/dflash/trunk/session.rs::DsparkDraft",
+    "src/models/dots_scribe/runtime.rs::ScribeOptions",
     "src/models/diffusion/abot_world_iris/dit.rs::Kv",
     "src/models/diffusion/abot_world_iris/dit.rs::LayerCache",
     "src/models/diffusion/abot_world_iris/fantasy.rs::Cache",
@@ -105,11 +110,14 @@ BASELINE = [
     "src/models/diffusion/sensenova_u1/trunk.rs::LayerMeta",
     "src/models/diffusion/video_generation.rs::Sampling",
     "src/models/diffusion/video_generation.rs::Solver",
+    "src/models/diffusion/wan21/dit.rs::Buffers",
     "src/models/diffusion/wan21/mod.rs::Options",
     "src/models/diffusion/wan21/vae.rs::History",
     "src/models/diffusion/z_image/dit_gpu_block.rs::Timings",
     "src/models/dots/edit.rs::XVectorMode",
     "src/models/dots/generate.rs::GenerateOptions",
+    "src/models/drama3/attention.rs::Attention",
+    "src/models/drama3/mod.rs::Options",
     # With no pending GPU work, ticket zero is the first turn to be served.
     "src/models/edgeinstant/device/mod.rs::Schedule",
     # A new microphone has no prior observation, onset or pending turn.
@@ -138,6 +146,10 @@ BASELINE = [
     "src/models/minicpm5_moe/tool_xml.rs::Parser",
     "src/models/minicpm5_moe/tool_xml.rs::Phase",
     "src/models/minicpm5_moe/tool_xml.rs::Scanner",
+    # Empty K/V, waveform and carry select the first input unit or prompt prefill.
+    "src/models/minicpmo/audio.rs::AudioKv",
+    "src/models/minicpmo/audio.rs::AudioStream",
+    "src/models/minicpmo/speech/flow.rs::Kv",
     "src/models/minicpmv/vision.rs::MiniCpmV47Scratch",
     "src/models/motubrain2/dit.rs::Kv",
     "src/models/motubrain2/dit.rs::Qkv",
@@ -161,6 +173,7 @@ BASELINE = [
     "src/models/paddleocr_vl/vision.rs::DeviceCache",
     "src/models/pivo/vocoder.rs::State",
     "src/models/qwen3/asr/model.rs::TranscriptionOptions",
+    "src/models/qwen3/trunk/config.rs::Qwen3VlSwitches",
     "src/models/qwen3/trunk/tests.rs::MapTensorSource",
     "src/models/qwen3/tts/codec/conv.rs::CausalConv1dState",
     "src/models/qwen3/tts/codec/conv.rs::ConvTranspose1dState",
@@ -191,6 +204,17 @@ BASELINE = [
     "src/models/unlimited_svg/decoder.rs::Cache",
     "src/models/vela3/decoder.rs::DecisionUsage",
     "src/models/vibevoice_asr/generate.rs::TranscribeOptions",
+    # VoxCPM2 starts each utterance without convolution history or KV.
+    "src/models/voxcpm2/codec.rs::DecodeStageState",
+    "src/models/voxcpm2/codec.rs::DecodeState",
+    "src/models/voxcpm2/codec.rs::EncodeStageState",
+    "src/models/voxcpm2/codec.rs::EncoderState",
+    "src/models/voxcpm2/codec/convolution.rs::ConvContext",
+    # Public OpenBMB defaults, with a fresh seed unless explicitly set.
+    "src/models/voxcpm2/mod.rs::Sampling",
+    "src/models/voxcpm2/network/transformer.rs::Kv",
+    # Empty scratch vectors are a legal starting state; the first step resizes them.
+    "src/models/voxlock/weights.rs::LstmScratch",
     "src/models/yue2/protocol.rs::SamplingConfig",
     "src/models/yue2/tests.rs::MapTensorSource",
     # The first microphone window has no previous FFT columns to reuse.
@@ -291,7 +315,7 @@ def audit() -> dict[str, dict]:
     """`<path>::<Type>` -> {"kind": ..., "options": [(field, type), ...]}."""
     found: dict[str, dict] = {}
     for path in source_files():
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
         text = read(path)
         names: list[tuple[str, str]] = []
         for match in DERIVE_RE.finditer(text):

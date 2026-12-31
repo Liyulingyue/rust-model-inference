@@ -44,9 +44,9 @@ const uint QUERIES = uint(ONLINE_QUERIES);
 const uint LOCAL = 32u * WARPS;
 /// The queries a warp owns; the workgroup owns `WARPS * QUERIES` of them.
 const uint GROUP = WARPS * QUERIES;
-shared float query_stage[GROUP][128];
-shared vec4 stage[1024];
-shared float scores[GROUP][32];
+shared vec4 query_stage[GROUP][32];
+shared vec4 stage[1032];
+shared vec4 scores[GROUP][8];
 shared float maximum[GROUP];
 shared float normalizer[GROUP];
 /// The low part of the denominator's compensated sum.
@@ -84,16 +84,22 @@ void main() {
     uint key_end = pc.band == 0u ? pc.keys : min(pc.keys, group_base + GROUP + pc.band);
     uint head = gl_WorkGroupID.z;
     uint kv_head = head / (pc.q_heads / pc.kv_heads);
-    for (uint i = lane; i < QUERIES * 128u; i += 32u) {
-        uint row = query_base + i / 128u;
-        uint d = i % 128u;
-        float query_value = 0.0;
-        if (row < pc.queries && d < pc.dim) {
-            query_value =
-                uintBitsToFloat(arena.data[pc.q_word + row * pc.q_stride + head * pc.dim + d]);
-            if (pc.round_f16 != 0u) query_value = round_f16_rte(query_value);
+    for (uint i = lane; i < QUERIES * 32u; i += 32u) {
+        uint row = query_base + i / 32u;
+        uint d4 = i % 32u;
+        vec4 query_value = vec4(0.0);
+        if (row < pc.queries) {
+            for (uint j = 0u; j < 4u; j++) {
+                uint d = d4 * 4u + j;
+                if (d < pc.dim) {
+                    float value = uintBitsToFloat(
+                        arena.data[pc.q_word + row * pc.q_stride + head * pc.dim + d]);
+                    if (pc.round_f16 != 0u) value = round_f16_rte(value);
+                    query_value[j] = value;
+                }
+            }
         }
-        query_stage[slice + i / 128u][d] = query_value;
+        query_stage[slice + i / 32u][d4] = query_value;
     }
     if (lane < QUERIES) {
         maximum[slice + lane] = -3.402823466e38;
@@ -105,33 +111,51 @@ void main() {
     barrier();
     for (uint start = key_begin; start < key_end; start += 32u) {
         uint live = min(32u, key_end - start);
+        // A thread takes four consecutive dimensions of one key, so the
+        // lanes walk a key's row in order and the loop is the same shape as
+        // the value staging.
         for (uint i = tid; i < 1024u; i += LOCAL) {
-            uint d = i / 8u;
-            uint key = start + (i % 8u) * 4u;
-            vec4 value = vec4(0.0);
+            uint key_local = i / 32u;
+            uint d4 = (i % 32u) * 4u;
+            uint key = start + key_local;
+            uint kg = key_local / 4u;
+            uint c = key_local % 4u;
             for (uint j = 0u; j < 4u; j++) {
-                if (key + j < key_end && d < pc.dim) {
-                    uint element = ((key + j) * pc.kv_heads + kv_head) * pc.dim + d;
-                    float key_value = pc.kv_is_f16 != 0u
+                uint d = d4 + j;
+                float key_value = 0.0;
+                if (key < key_end && d < pc.dim) {
+                    uint element = (key * pc.kv_heads + kv_head) * pc.dim + d;
+                    key_value = pc.kv_is_f16 != 0u
                         ? f16_half(arena.data[pc.k_word + element / 2u], element)
                         : uintBitsToFloat(arena.data[pc.k_word + element]);
-                    // A packed cache already holds the rounded value, so the
-                    // rounding is only needed on the F32 path.
                     if (pc.round_f16 != 0u && pc.kv_is_f16 == 0u) {
                         key_value = round_f16_rte(key_value);
                     }
-                    value[j] = key_value;
                 }
+                stage[kg * 129u + d][c] = key_value;
             }
-            stage[i] = value;
         }
         barrier();
         vec4 score[QUERIES / 4u];
         for (uint q = 0u; q < QUERIES / 4u; q++) score[q] = vec4(0.0);
-        for (uint d = 0u; d < pc.dim; d++) {
-            vec4 key = stage[d * 8u + lane % 8u];
+        uint query_first = slice + (lane / 8u) * (QUERIES / 4u);
+        uint d4 = 0u;
+        for (; d4 < pc.dim / 4u; d4++) {
+            vec4 query_value[QUERIES / 4u];
             [[unroll]] for (uint q = 0u; q < QUERIES / 4u; q++) {
-                score[q] = fma(vec4(query_stage[slice + (lane / 8u) * (QUERIES / 4u) + q][d]), key, score[q]);
+                query_value[q] = query_stage[query_first + q][d4];
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                vec4 key = stage[(lane % 8u) * 129u + d4 * 4u + j];
+                [[unroll]] for (uint q = 0u; q < QUERIES / 4u; q++) {
+                    score[q] = fma(vec4(query_value[q][j]), key, score[q]);
+                }
+            }
+        }
+        for (uint d = d4 * 4u; d < pc.dim; d++) {
+            vec4 key = stage[(lane % 8u) * 129u + d];
+            [[unroll]] for (uint q = 0u; q < QUERIES / 4u; q++) {
+                score[q] = fma(vec4(query_stage[query_first + q][d / 4u][d % 4u]), key, score[q]);
             }
         }
         for (uint q = 0u; q < QUERIES / 4u; q++) for (uint d = 0u; d < 4u; d++) {
@@ -147,7 +171,8 @@ void main() {
             bool visible = key < live && query_row < pc.queries
                 && (pc.causal == 0u || key_row <= query_row + pc.keys - pc.queries)
                 && (pc.band != 0u ? in_band : in_window);
-            scores[slice + query][key] = visible ? score[q][d] * pc.scale : -3.402823466e38;
+            scores[slice + query][key / 4u][key % 4u] =
+                visible ? score[q][d] * pc.scale : -3.402823466e38;
         }
         barrier();
         // The values are staged while the softmax runs: the staging writes
@@ -171,7 +196,7 @@ void main() {
         if (lane < QUERIES) {
             float next_max = maximum[slice + lane];
             for (uint k = 0u; k < live; k++) {
-                next_max = max(next_max, scores[slice + lane][k]);
+                next_max = max(next_max, scores[slice + lane][k / 4u][k % 4u]);
             }
             float old_scale = exp(maximum[slice + lane] - next_max);
             // A new maximum rescales the sum that is already there, and the
@@ -179,10 +204,9 @@ void main() {
             float sum = normalizer[slice + lane] * old_scale;
             float low = correction[slice + lane] * old_scale;
             for (uint k = 0u; k < live; k++) {
-                float p = scores[slice + lane][k] == -3.402823466e38
-                    ? 0.0
-                    : exp(scores[slice + lane][k] - next_max);
-                scores[slice + lane][k] = p;
+                float entry = scores[slice + lane][k / 4u][k % 4u];
+                float p = entry == -3.402823466e38 ? 0.0 : exp(entry - next_max);
+                scores[slice + lane][k / 4u][k % 4u] = p;
                 add_pair(sum, low, p);
             }
             maximum[slice + lane] = next_max;
@@ -192,10 +216,23 @@ void main() {
         }
         barrier();
         for (uint q = 0u; q < QUERIES; q++) output_value[q] *= rescale[slice + q];
-        for (uint k = 0u; k < live; k++) {
+        uint full_quads = live / 4u;
+        for (uint k4 = 0u; k4 < full_quads; k4++) {
+            vec4 probability[QUERIES];
+            [[unroll]] for (uint q = 0u; q < QUERIES; q++) {
+                probability[q] = scores[slice + q][k4];
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                vec4 value = stage[(k4 * 4u + j) * 32u + lane];
+                [[unroll]] for (uint q = 0u; q < QUERIES; q++) {
+                    output_value[q] = fma(vec4(probability[q][j]), value, output_value[q]);
+                }
+            }
+        }
+        for (uint k = full_quads * 4u; k < live; k++) {
             vec4 value = stage[k * 32u + lane];
             [[unroll]] for (uint q = 0u; q < QUERIES; q++) {
-                output_value[q] = fma(vec4(scores[slice + q][k]), value, output_value[q]);
+                output_value[q] = fma(vec4(scores[slice + q][k / 4u][k % 4u]), value, output_value[q]);
             }
         }
         barrier();
