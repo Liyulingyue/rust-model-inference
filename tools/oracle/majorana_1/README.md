@@ -18,8 +18,18 @@ The conversion oracle is llama.cpp commit
 `e18d1b21505423004e48b85403e3c699407e97c1`. The converter checks the SHA-256
 of its five Python exporter files. Build the oracle with CPU backends only and
 keep the source checkout outside this repository if desired.
-For Q4_K and IQ4_NL, use the pinned `llama-quantize` executable with SHA-256
-`a3e5f5f80d3ad3f5ee9be06ff5263ce3944d63143e10f27a3b0c6cef9d728648`.
+For Q4_K and IQ4_NL, build `llama-quantize` from a Git checkout at the same
+commit. The converter checks the pinned quantizer source files and the commit
+embedded in the binary's build info, so a local build from that commit works
+on other platforms and compilers. Build it with:
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp
+git -C llama.cpp checkout e18d1b21505423004e48b85403e3c699407e97c1
+cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+cmake --build llama.cpp/build --target llama-quantize -j
+```
 
 ## Materialize and export
 

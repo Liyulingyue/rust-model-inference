@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -47,7 +48,7 @@ def verify_source(source: Path) -> None:
             raise ValueError(f"SHA-256 mismatch for {path}")
 
 
-def _shard_header(path: Path) -> tuple[dict[str, int], int]:
+def _shard_header(path: Path) -> tuple[dict[str, int], int, dict[str, str]]:
     """Read a safetensors header without mapping or materializing tensor data."""
     with path.open("rb") as stream:
         raw_size = stream.read(8)
@@ -55,6 +56,11 @@ def _shard_header(path: Path) -> tuple[dict[str, int], int]:
             raise ValueError(f"Truncated safetensors shard: {path}")
         header_size = struct.unpack("<Q", raw_size)[0]
         header = json.loads(stream.read(header_size))
+    metadata = header.get("__metadata__", {})
+    if not isinstance(metadata, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in metadata.items()
+    ):
+        raise ValueError(f"Invalid safetensors metadata in {path}")
     data_start = 8 + header_size
     locations: dict[str, int] = {}
     total_size = 0
@@ -75,10 +81,22 @@ def _shard_header(path: Path) -> tuple[dict[str, int], int]:
             raise ValueError(f"Invalid data range for {name} in {path}")
         locations[name] = expected
         total_size += expected
-    return locations, total_size
+    if not locations:
+        raise ValueError(f"Empty safetensors shard: {path}")
+    return locations, total_size, metadata
 
 
-def _existing_shards(output: Path) -> tuple[dict[str, int], int, int]:
+def _check_provenance(path: Path, metadata: dict[str, str], provenance: dict[str, str]) -> None:
+    for key, expected in provenance.items():
+        if metadata.get(key) != expected:
+            raise ValueError(
+                f"Materialization shard {path} was not written by the current source/decoder provenance"
+            )
+
+
+def _existing_shards(
+    output: Path, provenance: dict[str, str] | None = None
+) -> tuple[dict[str, int], int, int]:
     partials = sorted(output.glob("shard-*.partial"))
     locations: dict[str, int] = {}
     total_size = 0
@@ -86,7 +104,9 @@ def _existing_shards(output: Path) -> tuple[dict[str, int], int, int]:
         match = re.fullmatch(r"shard-(\d{5})\.partial", path.name)
         if match is None or int(match.group(1)) != expected_index:
             raise ValueError(f"Non-contiguous materialization shard: {path}")
-        names, shard_size = _shard_header(path)
+        names, shard_size, metadata = _shard_header(path)
+        if provenance is not None:
+            _check_provenance(path, metadata, provenance)
         for name in names:
             if name in locations:
                 raise ValueError(f"Duplicate materialized tensor in resumed shards: {name}")
@@ -98,18 +118,26 @@ def _existing_shards(output: Path) -> tuple[dict[str, int], int, int]:
 class ShardWriter:
     """Retain at most one shard of tensors saved by the publisher's decoder."""
 
-    def __init__(self, output: Path, max_shard_bytes: int = SHARD_BYTES, *, resume: bool = False):
+    def __init__(
+        self,
+        output: Path,
+        max_shard_bytes: int = SHARD_BYTES,
+        *,
+        resume: bool = False,
+        provenance: dict[str, str] | None = None,
+    ):
         if max_shard_bytes < 1:
             raise ValueError("Shard size must be positive")
         self.output = output
         self.limit = max_shard_bytes
+        self.provenance = dict(provenance or {})
         self.pending: dict[str, torch.Tensor] = {}
         self.locations: dict[str, int] = {}
         self.pending_bytes = 0
         self.total_bytes = 0
         self.shard = 0
         if resume:
-            self.locations, self.total_bytes, self.shard = _existing_shards(output)
+            self.locations, self.total_bytes, self.shard = _existing_shards(output, self.provenance)
 
     def __setitem__(self, name: str, tensor: torch.Tensor) -> None:
         if name in self.locations:
@@ -135,7 +163,7 @@ class ShardWriter:
             temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
             if destination.exists():
                 raise ValueError(f"Refusing to overwrite existing materialization shard: {destination}")
-            save_file(self.pending, temporary, metadata={"format": "pt"})
+            save_file(self.pending, temporary, metadata={"format": "pt", **self.provenance})
             os.replace(temporary, destination)
             self.pending.clear()
             self.pending_bytes = 0
@@ -160,12 +188,14 @@ class ShardWriter:
             "metadata": {"total_size": self.total_bytes},
             "weight_map": {k: names[i] for k, i in sorted(self.locations.items())},
         }
-        (self.output / "model.safetensors.index.json").write_text(
-            json.dumps(index, indent=2) + "\n", encoding="utf-8"
-        )
+        temporary_index = self.output / ".model.safetensors.index.json.tmp"
+        temporary_index.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary_index, self.output / "model.safetensors.index.json")
 
 
-def stream_decoder(source: str, resume_layers: int = 0) -> str:
+def stream_decoder(
+    source: str, resume_layers: int = 0, provenance: dict[str, str] | None = None
+) -> str:
     """Adapt just the storage boundary and expert batch size of the pinned script."""
     before = "    tensors: dict[str, torch.Tensor] = {}\n"
     chunk = "                chunk = 32\n"
@@ -174,7 +204,8 @@ def stream_decoder(source: str, resume_layers: int = 0) -> str:
     main = "\n\ndef main() -> None:\n"
     if any(source.count(marker) != 1 for marker in (before, chunk, epilogue, loop, main)):
         raise ValueError("Unexpected publisher decoder layout")
-    source = source.replace(before, "    tensors = ShardWriter(out_dir, resume=True)\n")
+    writer = f"    tensors = ShardWriter(out_dir, resume=True, provenance={dict(provenance or {})!r})\n"
+    source = source.replace(before, writer)
     # Cap the temporary state expansion in the decoder's CPU expert batches.
     source = source.replace(chunk, "                chunk = 4\n")
     if not 0 <= resume_layers <= 24:
@@ -187,19 +218,131 @@ def stream_decoder(source: str, resume_layers: int = 0) -> str:
     return source[:start] + "    tensors.finish()\n" + source[end:]
 
 
-def _resume_layers(output: Path) -> int:
-    locations, _, _ = _existing_shards(output)
-    layers = set()
-    for name in locations:
-        match = re.fullmatch(r"model\.llm\.layers\.(\d+)\.mlp\.experts\.w(?:13|2)_weight(?:_scale)?", name)
-        if match:
-            layers.add(int(match.group(1)))
-    if not layers:
-        return 0
-    expected = set(range(max(layers) + 1))
-    if layers != expected:
-        raise ValueError(f"Materialization shards stop at a non-contiguous layer set: {sorted(layers)}")
-    return max(layers) + 1
+_EXPERT_TENSOR = re.compile(
+    r"model\.llm\.layers\.(\d+)\.mlp\.experts\.(w13_weight|w13_weight_scale|w2_weight|w2_weight_scale)"
+)
+_EXPERT_SUFFIXES = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+
+
+def _expert_layer(name: str) -> int | None:
+    match = _EXPERT_TENSOR.fullmatch(name)
+    return int(match.group(1)) if match else None
+
+
+def _complete_expert_layers(shards: list[dict[str, int]]) -> int:
+    per_layer: dict[int, set[str]] = {}
+    for names in shards:
+        for name in names:
+            match = _EXPERT_TENSOR.fullmatch(name)
+            if match:
+                per_layer.setdefault(int(match.group(1)), set()).add(match.group(2))
+    layer = 0
+    while layer < 24 and per_layer.get(layer, set()) == set(_EXPERT_SUFFIXES):
+        layer += 1
+    return layer
+
+
+def _is_incomplete_tensor(name: str, complete_layers: int) -> bool:
+    layer = _expert_layer(name)
+    return layer is None or layer >= complete_layers
+
+
+def _restore_finalized_partials(output: Path) -> None:
+    """Undo the partial-to-final rename phase if a previous run stopped midway."""
+    finals = sorted(output.glob("model-*-of-*.safetensors"))
+    if not finals:
+        return
+    if (output / "model.safetensors.index.json").exists():
+        raise ValueError(f"Materialization already has a checkpoint index in {output}")
+    partials = {
+        int(match.group(1)): path
+        for path in output.glob("shard-*.partial")
+        if (match := re.fullmatch(r"shard-(\d{5})\.partial", path.name))
+    }
+    totals = set()
+    finalized: dict[int, Path] = {}
+    for path in finals:
+        match = re.fullmatch(r"model-(\d{5})-of-(\d{5})\.safetensors", path.name)
+        if match is None:
+            raise ValueError(f"Unexpected safetensors shard in resume directory: {path}")
+        index, total = int(match.group(1)), int(match.group(2))
+        totals.add(total)
+        if index in finalized or index in partials:
+            raise ValueError(f"Duplicate materialization shard index in resume directory: {index}")
+        finalized[index] = path
+    if len(totals) != 1:
+        raise ValueError(f"Finalized materialization shards disagree on shard count in {output}")
+    total = totals.pop()
+    if set(finalized) | set(partials) != set(range(1, total + 1)):
+        raise ValueError(f"Non-contiguous materialization shard set in {output}")
+    for index, path in finalized.items():
+        path.rename(output / f"shard-{index:05d}.partial")
+
+
+def _prepare_resume(output: Path, provenance: dict[str, str]) -> int:
+    """Validate provenance and drop incomplete trailing work before resuming."""
+    if (output / "materialized.json").exists():
+        raise ValueError(f"Materialization is already complete in {output}")
+    _restore_finalized_partials(output)
+    for temporary in output.glob(".*.partial.*.tmp"):
+        temporary.unlink(missing_ok=True)
+    partials = sorted(output.glob("shard-*.partial"))
+    shards: list[tuple[Path, dict[str, int]]] = []
+    for expected_index, path in enumerate(partials, 1):
+        match = re.fullmatch(r"shard-(\d{5})\.partial", path.name)
+        if match is None or int(match.group(1)) != expected_index:
+            raise ValueError(f"Non-contiguous materialization shard: {path}")
+        names, _, metadata = _shard_header(path)
+        _check_provenance(path, metadata, provenance)
+        shards.append((path, names))
+    while True:
+        complete = _complete_expert_layers([names for _, names in shards])
+        cut = None
+        for index, (_, names) in enumerate(shards):
+            if any(_is_incomplete_tensor(name, complete) for name in names):
+                cut = index
+                break
+        if cut is None:
+            return complete
+        for path, _ in shards[cut:]:
+            path.unlink()
+        shards = shards[:cut]
+
+
+def _acquire_lock(output: Path) -> int:
+    """Take an advisory lock that the kernel releases even after SIGKILL."""
+    lock = output / ".materialize.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise ValueError(f"Materialization is already running in {output}") from exc
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    return fd
+
+
+def _provenance(decoder_sha256: str) -> dict[str, str]:
+    return {
+        "majorana.source_manifest_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
+        "majorana.decoder_sha256": decoder_sha256,
+    }
+
+
+def _verify_final_provenance(
+    output: Path, index_path: Path, provenance: dict[str, str]
+) -> None:
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map = index.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Invalid materialized weight map in {index_path}")
+    for name in sorted(set(weight_map.values())):
+        path = output / name
+        if not path.is_file():
+            raise ValueError(f"Missing materialized shard: {path}")
+        _, _, metadata = _shard_header(path)
+        _check_provenance(path, metadata, provenance)
 
 
 def _write_receipt(output: Path, source: Path, decoder_sha256: str) -> None:
@@ -243,7 +386,9 @@ def _write_receipt(output: Path, source: Path, decoder_sha256: str) -> None:
         contract[f"{prefix}.w2_weight"] = {"shape": [128, 2304, 1152], "dtype": "F8_E4M3"}
         contract[f"{prefix}.w2_weight_scale"] = {"shape": [128, 2304, 36], "dtype": "U8"}
     receipt["tensor_contract"] = contract
-    (output / "materialized.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    temporary = output / ".materialized.json.tmp"
+    temporary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, output / "materialized.json")
 
 
 def materialize(source: Path, output: Path, threads: int, *, resume: bool = False) -> None:
@@ -255,13 +400,7 @@ def materialize(source: Path, output: Path, threads: int, *, resume: bool = Fals
     else:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.mkdir()
-    lock = output / ".materialize.lock"
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise ValueError(f"Materialization is already running in {output}") from exc
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
+    lock_fd = _acquire_lock(output)
     try:
         verify_source(source)
         decoder_path = source / "decode.py"
@@ -269,9 +408,21 @@ def materialize(source: Path, output: Path, threads: int, *, resume: bool = Fals
         expected = json.loads(SOURCE.read_text(encoding="utf-8"))["files"]["decode.py"]["sha256"]
         if hashlib.sha256(publisher).hexdigest() != expected:
             raise ValueError(f"SHA-256 mismatch for {decoder_path}")
-        decoder_sha256 = hashlib.sha256(publisher).hexdigest()
+        decoder_sha256 = expected
+        provenance = _provenance(decoder_sha256)
+        if resume:
+            index_path = output / "model.safetensors.index.json"
+            if index_path.is_file():
+                if (output / "materialized.json").exists():
+                    raise ValueError(f"Materialization is already complete in {output}")
+                _verify_final_provenance(output, index_path, provenance)
+                _write_receipt(output, source, decoder_sha256)
+                return
+            resume_layers = _prepare_resume(output, provenance)
+        else:
+            resume_layers = 0
         decoder = compile(
-            stream_decoder(publisher.decode("utf-8"), _resume_layers(output)),
+            stream_decoder(publisher.decode("utf-8"), resume_layers, provenance),
             str(decoder_path),
             "exec",
         )
@@ -281,7 +432,7 @@ def materialize(source: Path, output: Path, threads: int, *, resume: bool = Fals
         namespace["materialize"](source, output, device_str="cpu", no_base=True)
         _write_receipt(output, source, decoder_sha256)
     finally:
-        lock.unlink(missing_ok=True)
+        os.close(lock_fd)
 
 
 def main() -> None:

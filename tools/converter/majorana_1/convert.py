@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,6 @@ from tools.converter.utils.gguf import read_gguf_directory
 
 
 LLAMA_CPP = "e18d1b21505423004e48b85403e3c699407e97c1"
-QUANTIZER_SHA256 = "a3e5f5f80d3ad3f5ee9be06ff5263ce3944d63143e10f27a3b0c6cef9d728648"
 # Key exporter files from the pinned tree. This also accepts a source archive
 # of that tree on machines where a Git checkout is impractical.
 EXPORTER_FILES = {
@@ -31,6 +31,17 @@ EXPORTER_FILES = {
     "conversion/base.py": "906a8ebc0030a32537a554615cf0bf315fa4de4a27720453872d861bb201def5",
     "gguf-py/gguf/tensor_mapping.py": "2556159a10103798e0eb8ff043a37fed657d2efc188754433e8ce457303fbf6f",
     "gguf-py/gguf/constants.py": "f9d372f33f5d01a80d8c2e4d67e66a7b4b9c3aab7ff94e8fabde745963166b56",
+}
+# Quantizer CLI, tensor selection, dispatch and the Q4_K / IQ4_NL encoders.
+# These hashes accept a locally built binary from the pinned commit instead of
+# requiring one platform's exact executable bytes.
+QUANTIZER_SOURCES = {
+    "tools/quantize/quantize.cpp": "732e06c8e9fe46f0b03e3f2b76a36803153e57e3124bd97f1de9ad984e1eec38",
+    "src/llama-quant.cpp": "280584002bfa3a8f665d361d3c68ccdf68aa0d9e96c2b6ad732073a36bce4499",
+    "ggml/src/ggml.c": "bc59f22bf588af2f9182de67aa617a2978f97130aa13fd9acbe25850a2062bc1",
+    "ggml/src/ggml-quants.c": "1665bffa9c0ef0e692f8799523a729879960a6aa07adaa32f9efb41f7076a3da",
+    "ggml/src/ggml-quants.h": "d8ed2c13734cbbc5016011611b6acf14905a54a7d1a3b2c6c3389164dc068418",
+    "ggml/src/ggml-common.h": "0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c",
 }
 SOURCE = Path(__file__).with_name("source.json")
 DIRECT = ("f32", "f16", "bf16", "q8_0")
@@ -44,13 +55,48 @@ def verify_exporter(llama_cpp: Path) -> None:
             raise ValueError(f"Expected llama.cpp {LLAMA_CPP}: {path} differs from the pinned exporter")
 
 
-def verify_quantizer(binary: Path) -> None:
+def verify_quantizer_sources(llama_cpp: Path) -> None:
+    for name, expected in QUANTIZER_SOURCES.items():
+        path = llama_cpp / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(
+                f"Expected llama.cpp {LLAMA_CPP} quantizer sources: {path} differs from the pinned source"
+            )
+
+
+def _quantizer_build_commit(binary: Path) -> str:
+    try:
+        probe = subprocess.run(
+            [
+                str(binary), "--dry-run",
+                "/nonexistent/majorana-probe.gguf",
+                "/nonexistent/majorana-probe-out.gguf",
+                "Q4_K_S", "1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"Timed out reading the llama.cpp commit embedded in {binary}") from exc
+    match = re.search(r"\(build \d+, commit ([0-9a-f]+)\)", f"{probe.stdout}\n{probe.stderr}")
+    if match is None:
+        raise ValueError(
+            f"Could not read the llama.cpp commit embedded in {binary}; "
+            f"build llama-quantize from a Git checkout at {LLAMA_CPP}"
+        )
+    return match.group(1)
+
+
+def verify_quantizer(binary: Path, llama_cpp: Path) -> None:
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f"Pinned llama-quantize executable is missing or not executable: {binary}")
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    if digest != QUANTIZER_SHA256:
+    verify_quantizer_sources(llama_cpp)
+    commit = _quantizer_build_commit(binary)
+    if len(commit) < 7 or not LLAMA_CPP.startswith(commit):
         raise ValueError(
-            f"Expected llama-quantize built from llama.cpp {LLAMA_CPP}: {binary} differs from the pinned binary"
+            f"Expected llama-quantize built from llama.cpp {LLAMA_CPP}: {binary} reports commit {commit}"
         )
 
 
@@ -77,6 +123,8 @@ def verify_checkpoint(source: Path) -> None:
         raise ValueError(f"Unsupported materialized checkpoint receipt in {source}")
     if receipt.get("source_revision") != json.loads(SOURCE.read_text(encoding="utf-8"))["revision"]:
         raise ValueError("Materialized checkpoint was decoded from a different ModelScope revision")
+    if receipt.get("source_manifest_sha256") != hashlib.sha256(SOURCE.read_bytes()).hexdigest():
+        raise ValueError("Materialized checkpoint was decoded from a different source manifest")
     if receipt.get("decoder_sha256") != inputs["decode.py"]["sha256"]:
         raise ValueError("Materialized checkpoint was decoded by an unpinned decoder")
     index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -208,7 +256,7 @@ def export(source: Path, output: Path, llama_cpp: Path, outtype: str, threads: i
     if outtype in REQUANTIZE and quantizer is None:
         raise ValueError("--llama-quantize is required for q4_k and iq4_nl")
     if quantizer is not None:
-        verify_quantizer(quantizer)
+        verify_quantizer(quantizer, llama_cpp)
     if output.exists() or output.is_symlink():
         raise ValueError(f"Output already exists: {output}")
     verify_exporter(llama_cpp)
@@ -268,7 +316,10 @@ def main() -> None:
     parser.add_argument("--llama-cpp", type=Path, required=True, help=f"llama.cpp {LLAMA_CPP} source tree")
     parser.add_argument("--outtype", choices=(*DIRECT, *REQUANTIZE), default="bf16")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--llama-quantize", type=Path, help="llama-quantize built at the same pin")
+    parser.add_argument(
+        "--llama-quantize", type=Path,
+        help=f"llama-quantize built from a Git checkout at llama.cpp {LLAMA_CPP}",
+    )
     args = parser.parse_args()
     try:
         export(args.source, args.output, args.llama_cpp, args.outtype, args.threads,

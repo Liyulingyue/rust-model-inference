@@ -1,9 +1,16 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from tools.converter.majorana_1.convert import export, quantize_command
+from tools.converter.majorana_1.convert import (
+    LLAMA_CPP,
+    export,
+    quantize_command,
+    verify_quantizer,
+    verify_quantizer_sources,
+)
 
 
 class QuantizeTest(unittest.TestCase):
@@ -21,6 +28,43 @@ class QuantizeTest(unittest.TestCase):
     def test_unknown_quant_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "Unsupported"):
             quantize_command(Path("quant"), Path("base.gguf"), Path("out.gguf"), "q5_k", 4)
+
+
+class QuantizerTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.binary = self.root / "llama-quantize"
+        self.binary.write_bytes(b"#!/bin/sh\n")
+        os.chmod(self.binary, 0o755)
+
+    @patch("tools.converter.majorana_1.convert.verify_quantizer_sources")
+    @patch("tools.converter.majorana_1.convert.subprocess.run")
+    def test_quantizer_accepts_matching_source_and_embedded_commit(self, run, sources):
+        run.return_value = Mock(
+            stdout="", stderr=f"version: 1 (build 123, commit {LLAMA_CPP[:7]})\n"
+        )
+        verify_quantizer(self.binary, self.root)
+        sources.assert_called_once_with(self.root)
+
+    @patch("tools.converter.majorana_1.convert.verify_quantizer_sources")
+    @patch("tools.converter.majorana_1.convert.subprocess.run")
+    def test_quantizer_rejects_a_binary_from_another_commit(self, run, sources):
+        run.return_value = Mock(stdout="", stderr="version: 1 (build 123, commit deadbeef)\n")
+        with self.assertRaisesRegex(ValueError, "reports commit deadbeef"):
+            verify_quantizer(self.binary, self.root)
+
+    @patch("tools.converter.majorana_1.convert.verify_quantizer_sources")
+    @patch("tools.converter.majorana_1.convert.subprocess.run")
+    def test_quantizer_rejects_a_binary_without_a_commit(self, run, sources):
+        run.return_value = Mock(stdout="", stderr="version: 1 (build 0, commit unknown)\n")
+        with self.assertRaisesRegex(ValueError, "Could not read"):
+            verify_quantizer(self.binary, self.root)
+
+    def test_quantizer_sources_reject_a_missing_pinned_file(self):
+        with self.assertRaisesRegex(ValueError, "quantizer sources"):
+            verify_quantizer_sources(self.root)
 
 
 @patch("tools.converter.majorana_1.convert.verify_exporter")
