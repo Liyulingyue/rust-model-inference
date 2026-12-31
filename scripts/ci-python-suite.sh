@@ -10,12 +10,14 @@
 # covered **127** of them. The 13 that were missing before that date are in
 # now -- each one was run first, and all thirteen were green.
 #
-# Re-measured 2026-12-30 (Confucius4-T3PO and UniMerge): `tools/` holds **131** test files and this script
-# covers **131** of them. The two new
+# Re-measured 2026-12-31 (Confucius4-T3PO, UniMerge and Majorana 1): `tools/` holds **133** test files and this script
+# covers **133** of them. The two new
 # T3PO tests (`tools/converter/confucius4_t3po/test_convert.py`,
 # `tools/oracle/confucius4_t3po`) and the two new UniMerge tests
 # (`tools/converter/unimerge/test_convert.py`,
-# `tools/oracle/unimerge/test_verify.py`) were run first and passed.
+# `tools/oracle/unimerge/test_verify.py`) were run first and passed. The two
+# Majorana 1 converter tests (`tools/converter/majorana_1/test_convert.py`,
+# `test_materialize.py`) are in the list now and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -100,6 +102,8 @@ tools/converter/laya/test_convert_laya.py
 tools/converter/mage_flow/test_convert_mage_flow.py
 tools/converter/mage_flow/test_convert_qwen3vl_vision.py
 tools/converter/mage_vl/test_convert_mage_vl.py
+tools/converter/majorana_1/test_convert.py
+tools/converter/majorana_1/test_materialize.py
 tools/converter/ming_image/test_convert_ming_image.py
 tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
