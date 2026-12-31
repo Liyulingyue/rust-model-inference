@@ -496,6 +496,13 @@ MoltenVK 路径是正确性后端，不宣称比 4-thread CPU 更快。
 - **ANV/Meteor Lake 偶发 wedge**：层 matmul dispatch 间歇性阻塞在驱动内部
   （`vkWaitForFences` 超时不生效）。看门狗超时后放弃该调用并 CPU 重算，进程不再挂死；
   被放弃的线程可能在驱动内持续自旋（占用 1 核直到进程退出）。
+- **保活与 fence 自旋等待（这台驱动，别再试）**：保活（`RMI_QWEN4_KEEPALIVE_ROUNDS`，
+  默认 0）让设备每层快 50–90 µs，但保活排队与等待的开销正好抵消 ⇒ **墙钟不动**；
+  `get_fence_status` 轮询与零超时 `wait_for_fences` 轮询**都会把暖机搞坏**（读到脏
+  数据，期望 32 差 32），暖机一坏整个 Vulkan 设备被禁用、进程静默退回 CPU ⇒ 这两条
+  路**不要再试**。设备空着会掉频（轮间空转 1 ms 后从 220 GB/s 掉到 16.9 GB/s），但
+  **填满设备本身要花时间** ⇒ 「让设备别闲下来」不是解法，**颗粒度**才是。详见
+  [`QWEN4.md`](QWEN4.md)。
 - **共享 GEMV 入口缺少行数下界**：`matmul_q8_0_quantized_parallel_rows` 只有
   `n_in` 上界，`rows = 1` 的调用也会上设备并各自 fence 一次。当某个模型的
   forward 是逐 token / 逐像素的细粒度循环时，这会比 CPU 慢一个数量级——
