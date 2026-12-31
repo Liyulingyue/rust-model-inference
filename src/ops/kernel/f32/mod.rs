@@ -37,10 +37,8 @@ pub mod scalar;
 
 #[derive(Debug)]
 pub struct F32Kernel<'a> {
-    /// Raw little-endian f32 bytes. Always borrowed when the weight comes
-    /// from a GGUF; the owned variant is only for callers that build a
-    /// matrix in memory.
-    weight: Cow<'a, [u8]>,
+    /// Where the matrix lives.
+    storage: F32Storage<'a>,
     /// Decoded rows for `Kernel::f32_slice` when the bytes cannot be cast
     /// directly (BE hosts or an unaligned slice). Matmul never uses this.
     decoded: std::sync::OnceLock<Vec<f32>>,
@@ -48,13 +46,50 @@ pub struct F32Kernel<'a> {
     n_out: usize,
 }
 
+/// Where an F32 kernel's matrix lives.
+///
+/// The borrowed form is the common one: a GGUF's bytes are already there, and
+/// the kernel only reads them. The owned form is for callers that build a
+/// matrix in memory: it keeps the `Vec<f32>` **as it is** and derives the
+/// little-endian bytes only when a path asks for them. Before this split,
+/// building the kernel copied the matrix into bytes (a transient second
+/// copy) and `f32_slice` decoded a **third** copy whenever the byte buffer
+/// was not four-byte aligned.
+#[derive(Debug)]
+enum F32Storage<'a> {
+    /// Raw little-endian f32 bytes.
+    Bytes(Cow<'a, [u8]>),
+    /// An owned matrix, with its byte view derived on demand.
+    Owned {
+        values: Box<[f32]>,
+        bytes: std::sync::OnceLock<Vec<u8>>,
+    },
+}
+
 impl<'a> F32Kernel<'a> {
     pub fn new(weight: Vec<f32>, n_in: usize, n_out: usize) -> Self {
         Self {
-            weight: Cow::Owned(f32_slice_to_le_bytes(&weight)),
+            storage: F32Storage::Owned {
+                values: weight.into_boxed_slice(),
+                bytes: std::sync::OnceLock::new(),
+            },
             decoded: std::sync::OnceLock::new(),
             n_in,
             n_out,
+        }
+    }
+
+    /// The matrix as little-endian bytes.
+    ///
+    /// The borrowed form hands its bytes over; the owned form derives them
+    /// once, on the first path that wants bytes (the matmul paths and the
+    /// device upload).
+    fn bytes(&self) -> &[u8] {
+        match &self.storage {
+            F32Storage::Bytes(bytes) => bytes,
+            F32Storage::Owned { values, bytes } => {
+                bytes.get_or_init(|| f32_slice_to_le_bytes(values))
+            }
         }
     }
 
@@ -65,7 +100,7 @@ impl<'a> F32Kernel<'a> {
             return None;
         }
         Some(Self {
-            weight: Cow::Borrowed(bytes),
+            storage: F32Storage::Bytes(Cow::Borrowed(bytes)),
             decoded: std::sync::OnceLock::new(),
             n_in,
             n_out,
@@ -84,7 +119,7 @@ impl<'a> F32Kernel<'a> {
         #[cfg(target_endian = "little")]
         {
             Self {
-                weight: Cow::Borrowed(bytemuck::cast_slice(values)),
+                storage: F32Storage::Bytes(Cow::Borrowed(bytemuck::cast_slice(values))),
                 decoded: std::sync::OnceLock::new(),
                 n_in,
                 n_out,
@@ -93,7 +128,7 @@ impl<'a> F32Kernel<'a> {
         #[cfg(target_endian = "big")]
         {
             Self {
-                weight: Cow::Owned(f32_slice_to_le_bytes(values)),
+                storage: F32Storage::Bytes(Cow::Owned(f32_slice_to_le_bytes(values))),
                 decoded: std::sync::OnceLock::new(),
                 n_in,
                 n_out,
@@ -146,15 +181,19 @@ impl Kernel for F32Kernel<'_> {
     /// pointer is stable for the kernel's lifetime, but it is not the input
     /// byte pointer. Matmul paths never call this.
     fn f32_slice(&self) -> Option<&[f32]> {
+        // The owned matrix is handed back as it is: no copy, no decode.
+        if let F32Storage::Owned { values, .. } = &self.storage {
+            return Some(values);
+        }
         #[cfg(target_endian = "little")]
-        if let Ok(slice) = bytemuck::try_cast_slice(&self.weight) {
+        if let Ok(slice) = bytemuck::try_cast_slice(self.bytes()) {
             return Some(slice);
         }
-        Some(self.decoded.get_or_init(|| decode_f32_le(&self.weight)))
+        Some(self.decoded.get_or_init(|| decode_f32_le(self.bytes())))
     }
 
     fn weight_bytes(&self) -> Option<&[u8]> {
-        Some(&self.weight)
+        Some(self.bytes())
     }
 
     fn forward_prequantized(
@@ -176,7 +215,7 @@ impl Kernel for F32Kernel<'_> {
             if crate::ops::has_avx2_fma() {
                 unsafe {
                     avx2_q8::matmul_f32_vs_q8_avx2(
-                        &self.weight,
+                        self.bytes(),
                         input_q8,
                         input_scales,
                         output,
@@ -194,7 +233,7 @@ impl Kernel for F32Kernel<'_> {
             if crate::ops::has_neon() {
                 unsafe {
                     neon_q8::matmul_f32_vs_q8_neon(
-                        &self.weight,
+                        self.bytes(),
                         input_q8,
                         input_scales,
                         output,
@@ -208,7 +247,7 @@ impl Kernel for F32Kernel<'_> {
             }
         }
         scalar::forward_q8_rows_scalar(
-            &self.weight,
+            self.bytes(),
             input_q8,
             input_scales,
             output,
@@ -232,7 +271,7 @@ impl Kernel for F32Kernel<'_> {
         nth: usize,
     ) {
         if input_f32.len() >= n_in {
-            forward_f32_rows_dispatch(&self.weight, input_f32, output, n_in, n_out, ith, nth);
+            forward_f32_rows_dispatch(self.bytes(), input_f32, output, n_in, n_out, ith, nth);
         } else {
             self.forward_prequantized(input_q8, input_scales, output, n_in, n_out, ith, nth);
         }
@@ -258,7 +297,7 @@ impl Kernel for F32Kernel<'_> {
             let (start, end) = scalar::row_range(n_out, ith, nth);
             if start < end {
                 ggml::forward_f32_rows_ggml(
-                    &self.weight,
+                    self.bytes(),
                     input_f32,
                     &mut output[start..end],
                     n_in,
@@ -285,7 +324,7 @@ impl Kernel for F32Kernel<'_> {
     /// the input to Q8 then calls `forward_prequantized` (zero for F32);
     /// we override here to do the real f32 matmul via SIMD when available.
     fn forward(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
-        forward_f32_rows_dispatch(&self.weight, input, output, n_in, n_out, 0, 1);
+        forward_f32_rows_dispatch(self.bytes(), input, output, n_in, n_out, 0, 1);
     }
 
     fn forward_batched(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
@@ -300,7 +339,7 @@ impl Kernel for F32Kernel<'_> {
         }
         for token in 0..n_tokens {
             forward_f32_rows_dispatch(
-                &self.weight,
+                self.bytes(),
                 &input[token * n_in..(token + 1) * n_in],
                 &mut output[token * n_out..(token + 1) * n_out],
                 n_in,
@@ -342,7 +381,7 @@ impl Kernel for F32Kernel<'_> {
         #[cfg(target_arch = "x86_64")]
         {
             if n_in % 16 == 0 && crate::ops::has_avx512_fma() {
-                let weight_bytes: &[u8] = &self.weight;
+                let weight_bytes: &[u8] = self.bytes();
                 unsafe {
                     avx512::matmul_f32_vs_f32_avx512_tiled(
                         weight_bytes,
@@ -358,7 +397,7 @@ impl Kernel for F32Kernel<'_> {
                 return true;
             }
             if n_in % 8 == 0 && crate::ops::has_avx2_fma() {
-                let weight_bytes: &[u8] = &self.weight;
+                let weight_bytes: &[u8] = self.bytes();
                 unsafe {
                     avx2::matmul_f32_vs_f32_avx2_tiled(
                         weight_bytes,
@@ -378,7 +417,7 @@ impl Kernel for F32Kernel<'_> {
         if crate::ops::has_neon() {
             unsafe {
                 neon::matmul_f32_vs_f32_neon_tiled(
-                    &self.weight,
+                    self.bytes(),
                     input,
                     output,
                     n_in,
@@ -405,13 +444,13 @@ impl Kernel for F32Kernel<'_> {
             "F32 embedding_lookup output buffer too small"
         );
         debug_assert!(
-            (offset + n_embd) * 4 <= self.weight.len(),
+            (offset + n_embd) * 4 <= self.bytes().len(),
             "F32 embedding_lookup token_id {token_id} out of range"
         );
         let start = offset * 4;
         for (value, chunk) in output
             .iter_mut()
-            .zip(self.weight[start..start + n_embd * 4].chunks_exact(4))
+            .zip(self.bytes()[start..start + n_embd * 4].chunks_exact(4))
         {
             *value = f32::from_le_bytes(chunk.try_into().unwrap());
         }
@@ -700,6 +739,33 @@ mod tests {
         kernel.forward(&input, &mut output, 3, 2);
 
         assert_eq!(output, [140.0, 320.0]);
+    }
+
+    /// The owned kernel hands back the matrix it was given.
+    ///
+    /// Before the storage split, `new` copied the matrix into little-endian
+    /// bytes (a transient second copy) and `f32_slice` decoded a **third**
+    /// copy whenever the byte buffer was not four-byte aligned.
+    #[test]
+    fn the_owned_kernel_hands_back_the_matrix_it_was_given() {
+        let values: Vec<f32> = (0..64).map(|index| index as f32 * 0.5).collect();
+        let pointer = values.as_ptr();
+        let kernel = F32Kernel::new(values, 8, 8);
+        assert_eq!(
+            kernel.f32_slice().expect("the matrix").as_ptr(),
+            pointer,
+            "the owned matrix was copied"
+        );
+        // The byte view is still there for the matmul and device paths, and
+        // it is the little-endian form of the same numbers.
+        let bytes = kernel.weight_bytes().expect("the bytes");
+        assert_eq!(bytes.len(), 8 * 8 * 4);
+        assert_eq!(f32_at(bytes, 3), 1.5);
+        // It is derived once: the pointer does not move between calls.
+        assert_eq!(
+            kernel.weight_bytes().expect("the bytes").as_ptr(),
+            bytes.as_ptr()
+        );
     }
 
     #[test]

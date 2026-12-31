@@ -1421,6 +1421,13 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       另外 `QuantizedTensor` 直接作为 `Kernel` 用时，`clone_to_kernel` 对 `F32` 仍会
       clone 整个 `Vec<f32>`（少见路径；`QTensorOwned` 的每-forward clone 已在
       2026-12-06 用 `from_f32_slice` 修掉）。
+      **2026-12-31：② 已做**——`F32Kernel` 的存储分成两种（借用的 bytes / 自有的
+      `Vec<f32>`），自有那一种**原样持有**矩阵，**bytes 只在 matmul 与设备上传真的
+      要它的时候才现算一次**（`OnceLock`），`f32_slice()` 直接把那份矩阵交回去
+      （零拷贝、零解码）。⇒ 瞬时的第二份拷贝没了，`f32_slice` 的第三份也没了；
+      `clone_to_kernel` 那条路从「clone + 转 bytes」变成「clone」。
+      **③ 仍然没做**：`F32Kernel` 还没有变成裸 `&'a [u8]`，自有的那份仍然归 kernel
+      所有（`new` 的调用方与所有权模型没动）。
 - [ ] **F32 bytes-only 路径的 aarch64 / BE 验证** — 原先那台 x86 主机没有 aarch64
       target / 交叉 gcc，NEON 的 `matmul_f32_vs_f32_neon` / `matmul_f32_vs_q8_neon` /
       `matmul_f32_vs_f32_ggml` 只做了代码审查，没有本地交叉编译；BE 也没有实跑。
