@@ -4068,7 +4068,7 @@ F16 tiled 的可移植 F16×F16 契约不变，见 TODO-019）。
   `from_source_with_compute`（先 `check_build` 再加载）；CLI 侧 `--gpu` 从
   「不支持」改为其本义 `--compute auto` 别名，`configure_cli()` 的 scope 全程持有。
 
-**验证矩阵**（L20、Q8_0、threads=16、seed 42、同一 prompt）：CPU / auto /
+**验证矩阵**（Ada Lovelace 架构机器、Q8_0、threads=16、seed 42、同一 prompt）：CPU / auto /
 严格 vulkan / `--gpu` / `--compute cpu` 五路 wav **md5 全部一致**
 （`adf73de9...`）——设备 F16 dot 没有改任何一位；auto 单跑 193 次设备分发，
 权重常驻 ~1.8GB、峰值显存 3.7GB。计时：代表对 CPU 26.5s → auto 21.7s，但本机
@@ -5218,7 +5218,7 @@ session`。原因是 `Qwen3Session::truncate_kv` / `restore_kv_prefix` 对设备
 低秩）。另外 block-diagonal mask 要改 CPU 与 Vulkan 的 attention 内核，而 §1 的逐位口径
 不允许 mask 改变归约顺序。⇒ 那条 TODO 降级为低优先级，并按实测改写了描述。
 
-**数值**（L20，Qwen3-0.6B-Q8_0，10 KiB context，4 题，题 1 吃整段 context）：
+**数值**（Ada Lovelace 架构机器，Qwen3-0.6B-Q8_0，10 KiB context，4 题，题 1 吃整段 context）：
 
 | | 改前 | 改后 |
 | --- | --- | --- |

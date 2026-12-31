@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::Path;
 
 fn snapshots() -> Result<Value, String> {
-    serde_json::from_str(include_str!("../../../tools/oracle/vela3/snapshots.json"))
+    serde_json::from_str(include_str!("snapshots.json"))
         .map_err(|e| format!("invalid built-in Vela3 snapshots: {e}"))
 }
 

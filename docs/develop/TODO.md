@@ -578,7 +578,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`DenseVulkanSession::truncate` → `commit_state.truncate`，现成的回退原语）再回退
       主机影子；`restore_kv_prefix` 仍限主机（设备行只有设备前向写得动）。JEV 的
       `PassForwards` 改成**常驻 session**：一个 pass 结束后 session 留着它的行，下一个
-      pass 回到公共前缀、只前向尾部。实测（L20，Qwen3-0.6B-Q8_0，10 KiB context，
+      pass 回到公共前缀、只前向尾部。实测（Ada Lovelace 架构机器，Qwen3-0.6B-Q8_0，10 KiB context，
       4 题）：每题 9.7 s → **0.25 s**（K=4 总 39 s → 10.4 s），「每 pass 从空缓存重来」
       的告警消失。契约与教训见 COMPLETED_NOTES §4.67。
       (4) **只在相邻两个 pass 之间共用**：换 mode 就换 system prompt，prompt 从第一个
@@ -704,6 +704,22 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
+- [ ] **Confucius4-T3PO 是部分适配：整模格式只验了三档、没有常驻设备整图、对齐门槛只在
+      M3 Max 上量过** —— 2026-12-26 起 `--translate` 与 `POST /v1/translations` 可用
+      （#465）。**已验**：官方 Q5_K_M、自转 Q4_K、Q6_K（内存盘）与合并前的 Q4_0 的整模
+      回放——标准用例 198/198、双段续译 102/102（相对 L2 ≤ 0.05、余弦 ≥ 0.998、
+      KL ≤ 0.01，逐位置核对原始首选与施加重复惩罚后的贪心 ID）。
+      **还差**：① Q8_0 / Q4_1 / BF16 等其它整模格式**没有跑过整模回放**（首层 K 投影的
+      覆盖不能替代整模结果）；② **没有常驻设备的整图执行**——注意力与 KV 仍在主机，
+      Vulkan 只接了每层 Q/K/V、注意力输出、gate、up、down 七个投影；③ 那组门槛与
+      「K 量化投影按块求整数和」的路径**只在 Apple M3 Max（aarch64 + dotprod）上成立**，
+      x86 走原有归约、行为相对改动前不变但**没有量过**；④ 有道原版的搜索 / 工具循环
+      **没有实现**（模型会请求工具，仓库只做纯转写；对外口径已经一致，欠的是实现）。
+      **要做什么**：① 在有权重的机器上补 Q8_0 / Q4_1 / BF16 的整模回放，记进
+      `tools/oracle/confucius4_t3po/validation.md`；② 评估把注意力与 KV 搬上设备——
+      共享的 Qwen3 整图缺这个模型需要的 QKV 偏置，这正是它现在走「保留主机计算的投影
+      接口」的原因；③ 在一块 x86 设备上量同一组门槛，决定要不要在 x86 上启用按块归约；
+      ④ 工具循环要么实现，要么在对外口径里继续写明「只做转写」。
 - [ ] **EdgeIn-Omni-2B 在 M4 上持续实时全双工**。优先降低监听延迟和语音合成耗时，
       再处理队列积压、话轮判断和新对话首段等待。详见 [TODO-135](#todo-135-edgein-omni-2b-在-m4-上持续实时全双工)。
 -
@@ -1105,7 +1121,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       lib / bin / 集成 / examples / Python 全在跑；⑤「单轮全量回归不作回归判定」已写进
       [`OPTIMIZATION.md`](OPTIMIZATION.md)。完整记录与教训见
       [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.25。
-      **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA L20）。
+      **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA Ada Lovelace 架构机器）。
       本机（无独显）与 CI（lavapipe）都复现不出来；作者本机 2026-12-08 连跑 8 轮也没
       复现。⇒ 在拿到样本之前，这一条**不能算结案**。
 
@@ -1136,7 +1152,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **需要复核**：
       - **需要在有独显的机器上复核 `dots::vocoder::tests::q8_convolution_…` 那次失败** ——
         本机（Intel 核显 + lavapipe，**无独显**）与 CI（lavapipe）都复现不出来；当年的
-        环境是 **48 核 + NVIDIA L20**。复核方式：在那台机器上对**未改动的提交**连跑
+        环境是 **48 核 + NVIDIA Ada Lovelace 架构机器**。复核方式：在那台机器上对**未改动的提交**连跑
         `cargo test --locked --features vulkan --lib` ≥ 10 轮，逐轮记录失败集合，看那条
         测试是否复现。**在此之前，「它的成因未知」这条结论本身也只是「本机未复现」。**
       - **需要在有独显的机器上复核「qwen3 那条的解释」** —— 那条结论来自 **git 考古**
@@ -1163,7 +1179,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 且**通过**；
       不设 ⇒ **失败**。
       ⇒ [`VULKAN.md`](VULKAN.md) 记的「在生产规模下与 host 逐位一致」目前只在作者的
-      NVIDIA L20 上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
+      NVIDIA Ada Lovelace 架构机器上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
       （候选：shader 的 fused multiply-add 与 host 链的舍入顺序不同——与
       `VULKAN.md` 里「数学等价写法差 1 ulp 也会破坏位对齐」那条同类）。
       **待办**：① 定位这 1 ULP 的来源（先对 host 链与 shader 的 FMA / 除法写法）；
@@ -1176,7 +1192,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         **lavapipe** 两个 ICD，发散可能与实现有关。复核方式：在独显（NVIDIA/AMD）上跑
         同一条测试，看发散是「Intel 核显特有」还是「通用」。
       - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
-        那句话很可能**只在作者的 NVIDIA L20 上验过**，在别的设备上从未被检验过
+        那句话很可能**只在作者的 NVIDIA Ada Lovelace 架构机器上验过**，在别的设备上从未被检验过
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
@@ -4521,7 +4537,7 @@ let host_writes_early = self.ops.staging.is_none();
 
 ### TODO-081: aarch64 的 Q2_K/Q3_K/Q6_K —— 剩 TODO-082 结案后仍留的测试缺口
 
-Q2_K / Q3_K / Q6_K 已修复并验证（2026-12-07，x86_64 + NVIDIA L20 实测；aarch64 侧
+Q2_K / Q3_K / Q6_K 已修复并验证（2026-12-07，x86_64 + NVIDIA Ada Lovelace 架构机器实测；aarch64 侧
 由构造保证）：三个格式各定一份「规范顺序」，CPU 内核与 GPU shader 全部对齐，Q6_K 的
 `push[14]` 可移植模式删除。三份规范顺序与「标量顺序」的浮点尾部见
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §1.4。

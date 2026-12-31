@@ -3,7 +3,33 @@ name = "rust-model-inference"
 version = "0.1.0"
 edition = "2021"
 description = "Zero-allocation, mmap zero-copy LLM inference engine in pure Rust"
-license = "MIT"
+license = "Apache-2.0"
+repository = "https://github.com/Liyulingyue/rust-model-inference"
+documentation = "https://docs.rs/rust-model-inference"
+readme = "README.md"
+keywords = ["llm", "inference", "gguf", "mmap", "quantization"]
+categories = ["science", "algorithms", "command-line-utilities", "multimedia::images"]
+rust-version = "1.85"
+
+# What goes into the published .crate. crates.io caps the archive at
+# 10 MiB; the full tree is 57 MiB, mostly the oracle fixtures under
+# tools/ and the test fixtures under tests/. Neither is needed to
+# build the library or the binaries: every reference to them from
+# src/ sits inside a #[cfg(test)] block, so `cargo package` (which
+# verifies by building the lib and the bins, not the tests) is happy
+# without them.
+#
+# docs/ stays in on purpose: the README links into docs/develop/ and
+# docs/usage/ with relative paths, and those links break on the
+# crates.io page if the tree is missing.
+exclude = [
+    "tools/**",
+    ".agents/**",
+    "scripts/**",
+    "tests/**",
+    ".github/**",
+    ".cargo/**",
+]
 
 [features]
 default = []
@@ -32,7 +58,6 @@ env_logger = "0.11"
 # Blocking client: image URLs are fetched inside the request handler's
 # `spawn_blocking` closure, so an async client would buy nothing.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-futures = "0.3"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

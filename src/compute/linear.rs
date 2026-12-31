@@ -102,6 +102,14 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         Self::new_inner(policy, bindings, max_rows, pool, true)
     }
 
+    pub(crate) fn enable_blockwise_k(&mut self) {
+        self.prepared.blockwise_k = true;
+        #[cfg(feature = "vulkan")]
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.enable_blockwise_k();
+        }
+    }
+
     pub(crate) fn policy(&self) -> ComputePolicy {
         self.policy
     }

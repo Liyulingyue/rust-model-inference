@@ -10,9 +10,9 @@
 # covered **127** of them. The 13 that were missing before that date are in
 # now -- each one was run first, and all thirteen were green.
 #
-# Re-measured 2026-12-31 (D3.1 Nano): `tools/` holds **130** test files and this script
-# covers **130** of them. The 2026-12-30 UniMerge count was 129; the new
-# D3 Nano converter test was run first and is green.
+# Re-measured 2026-12-31 (D3.1 Nano and Confucius4-T3PO): `tools/` holds **132** test files and this script
+# covers **132** of them. The D3 Nano and T3PO
+# converter/oracle tests were run first and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -76,6 +76,7 @@ tools/converter/bge/test_convert_bge_visual.py
 tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
+tools/converter/confucius4_t3po/test_convert.py
 tools/converter/d3_nano/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
@@ -147,6 +148,7 @@ while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
 tools/oracle/abot_world_iris
+tools/oracle/confucius4_t3po
 tools/oracle/idol
 tools/oracle/motubrain2
 tools/oracle/shared
