@@ -88,10 +88,6 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearExecutor<'model, 'weights> {
-    pub(crate) fn pool(&self) -> &ComputePool {
-        self.pool.as_ref()
-    }
-
     /// Opt in to device execution for prepared Q1_0, Q2_K, Q3_K and IQ
     /// projections. The device decodes the packed row itself; the CPU
     /// contract is the same prepared Q8_K dot the row shaders transcribe

@@ -374,7 +374,7 @@ check_workgroup_limit() {
     # The tiled weight-only projection gives the slot a placeholder when the
     # device cannot run its 128-thread workgroup (q4_k_tiled_workgroup_supported).
     case "${shader##*/}" in
-        attention_prepared_f16_fused.spv) limit=128 ;;
+        attention_prepared_f16_fused.spv|f16_weight_only_tiled.spv) limit=128 ;;
         attention_scores_tiled.spv|attention_online.spv|attention_online_compact.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
         attention_online_multi.spv|attention_online_multi_f16.spv) limit=512 ;;
         q4_k_weight_only_tiled.spv) limit=128 ;;

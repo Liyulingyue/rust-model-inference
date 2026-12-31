@@ -1226,6 +1226,125 @@ pub fn group_norm_ncthw(
     Ok(output)
 }
 
+/// GroupNorm over NCTHW with an optional worker pool and BF16 rounding
+/// boundaries.
+///
+/// `round_stats` mirrors the reference's BF16 autocast GroupNorm: the mean,
+/// epsilon and inverse standard deviation are rounded to BF16 and the affine
+/// transform is folded into a scale and shift. `round_output` rounds the
+/// normalized values to BF16 after the affine transform. With both flags
+/// false the arithmetic is the serial [`group_norm_ncthw`] path, split over
+/// the pool's workers by group; a task already inside the pool, or a pool
+/// with one thread, keeps the serial walk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn group_norm_ncthw_parallel(
+    pool: Option<&ComputePool>,
+    input: &[f32],
+    shape: [usize; 4],
+    groups: usize,
+    weight: &[f32],
+    bias: &[f32],
+    epsilon: f32,
+    round_stats: bool,
+    round_output: bool,
+) -> Result<Vec<f32>, String> {
+    let [channels, depth, height, width] = shape;
+    if groups == 0
+        || channels % groups != 0
+        || weight.len() != channels
+        || bias.len() != channels
+        || input.len() != checked_len("GroupNorm input", &shape)?
+        || !epsilon.is_finite()
+        || epsilon < 0.0
+    {
+        return Err("Invalid GroupNorm tensors".into());
+    }
+    let plane = checked_len("GroupNorm plane", &[depth, height, width])?;
+    let channels_per_group = channels / groups;
+    let values_per_group = checked_len("GroupNorm group", &[channels_per_group, plane])?;
+    let mut output = vec![0.0; input.len()];
+    let normalize = |group: usize, out: &mut [f32]| {
+        let values = &input[group * values_per_group..(group + 1) * values_per_group];
+        let (mean, variance) = if !round_stats && crate::ops::scalar_mode() {
+            let mut sum = 0.0f32;
+            for &value in values {
+                sum += value;
+            }
+            let mean = sum / values_per_group as f32;
+            let mut variance = 0.0f32;
+            for &value in values {
+                let centered = value - mean;
+                variance += centered * centered;
+            }
+            (mean, variance / values_per_group as f32)
+        } else {
+            let mean = (sum_f32(values) / values_per_group as f64) as f32;
+            (
+                mean,
+                (sum_sq_centered_f32(values, mean) / values_per_group as f64) as f32,
+            )
+        };
+        if round_stats {
+            let mean = crate::ops::bf16_to_f32(crate::ops::f32_to_bf16(mean));
+            let epsilon = crate::ops::bf16_to_f32(crate::ops::f32_to_bf16(epsilon));
+            let inverse = crate::ops::bf16_to_f32(crate::ops::f32_to_bf16(
+                (variance + epsilon).sqrt().recip(),
+            ));
+            for (channel_offset, dst) in out.chunks_exact_mut(plane).enumerate() {
+                let channel = group * channels_per_group + channel_offset;
+                let scale = inverse * weight[channel];
+                let shift = bias[channel] - scale * mean;
+                let src = &values[channel_offset * plane..(channel_offset + 1) * plane];
+                for (out, &value) in dst.iter_mut().zip(src) {
+                    *out = value * scale + shift;
+                }
+            }
+        } else {
+            let inverse = 1.0 / (variance + epsilon).sqrt();
+            for (channel_offset, dst) in out.chunks_exact_mut(plane).enumerate() {
+                let channel = group * channels_per_group + channel_offset;
+                let src = &values[channel_offset * plane..(channel_offset + 1) * plane];
+                for (out, &value) in dst.iter_mut().zip(src) {
+                    *out = (value - mean) * inverse * weight[channel] + bias[channel];
+                }
+            }
+        }
+        if round_output {
+            crate::ops::bf16_round_inplace(out);
+        }
+    };
+    match pool {
+        Some(pool) if !pool.is_dispatching_here() && pool.n_threads() > 1 && groups > 1 => {
+            let output_address = output.as_mut_ptr() as usize;
+            pool.compute(|worker, threads| {
+                let start = groups * worker / threads;
+                let end = groups * (worker + 1) / threads;
+                for group in start..end {
+                    // SAFETY: every group is owned by exactly one worker for
+                    // the duration of the dispatch, and the slices do not
+                    // overlap.
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (output_address as *mut f32).add(group * values_per_group),
+                            values_per_group,
+                        )
+                    };
+                    normalize(group, out);
+                }
+            });
+        }
+        _ => {
+            for group in 0..groups {
+                normalize(
+                    group,
+                    &mut output[group * values_per_group..(group + 1) * values_per_group],
+                );
+            }
+        }
+    }
+    Ok(output)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct AttentionSpec {
     pub query_tokens: usize,
@@ -1534,8 +1653,10 @@ fn attention_batched_with_scores(
             softmax_ns += started.elapsed().as_nanos() as u64;
         }
         // Normalize once per (token, key); masked entries become zero so the
-        // value loop is branch-free. Dividing here is the same division the
-        // scalar path performs per key.
+        // value loop is branch-free. The scalar path divides each key's
+        // weight the same way, but the blocked score dot and the
+        // register-blocked value accumulation change the reduction order,
+        // so the two paths agree to a tolerance rather than bit for bit.
         for token in 0..tokens {
             let normalizer = normalizers[token];
             for weight in &mut scores[token * keys..(token + 1) * keys] {

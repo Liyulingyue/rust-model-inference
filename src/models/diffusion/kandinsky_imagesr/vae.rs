@@ -2,7 +2,7 @@ use super::math::{bf16, floats, for_each_chunk_mut, round, Attention, Projection
 use super::{trace, LATENT, LATENT_CHANNELS, TILE};
 use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::core::tensor::TensorSource;
-use crate::ops::{sum_f32, sum_sq_centered_f32};
+use crate::ops::nn::group_norm_ncthw_parallel;
 use crate::ComputePool;
 
 pub(super) const BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
@@ -82,84 +82,23 @@ impl Norm {
 
     fn forward(&self, run: &Run<'_, '_, '_>, x: &[f32], side: usize) -> Result<Vec<f32>, String> {
         let channels = self.weight.len();
-        if !run.bf16_stats || cfg!(target_os = "macos") {
-            // ImageSR 1.2 decodes under BF16 autocast. CUDA, ROCm and MPS keep
-            // GroupNorm's output in F32; the next projection or convolution
-            // consumes it under BF16 autocast. Encoder BF16 GroupNorm on MPS
-            // keeps F32 moments and rounds its output before SiLU.
-            let plane = side * side;
-            if plane == 0 || x.len() != channels * plane || channels % GROUPS != 0 {
-                return Err("Invalid Kandinsky ImageSR GroupNorm geometry".into());
-            }
-            let group_channels = channels / GROUPS;
-            let group_len = group_channels * plane;
-            let mut output = vec![0.0; x.len()];
-            let pool = run.pool;
-            let bf16_stats = run.bf16_stats;
-            for_each_chunk_mut(pool, &mut output, group_len, |group, out| {
-                let input = &x[group * group_len..(group + 1) * group_len];
-                let (mean, variance) = if crate::ops::scalar_mode() {
-                    let mut sum = 0.0f32;
-                    for &value in input {
-                        sum += value;
-                    }
-                    let mean = sum / group_len as f32;
-                    let mut variance = 0.0f32;
-                    for &value in input {
-                        let centered = value - mean;
-                        variance += centered * centered;
-                    }
-                    (mean, variance / group_len as f32)
-                } else {
-                    let mean = (sum_f32(input) / group_len as f64) as f32;
-                    (
-                        mean,
-                        (sum_sq_centered_f32(input, mean) / group_len as f64) as f32,
-                    )
-                };
-                let inverse = 1.0 / (variance + GROUP_NORM_EPS).sqrt();
-                for (channel_offset, dst) in out.chunks_exact_mut(plane).enumerate() {
-                    let channel = group * group_channels + channel_offset;
-                    let src = &input[channel_offset * plane..(channel_offset + 1) * plane];
-                    for (out, &value) in dst.iter_mut().zip(src) {
-                        *out = (value - mean) * inverse * self.weight[channel] + self.bias[channel];
-                    }
-                }
-                if bf16_stats {
-                    round(out);
-                }
-            });
-            return Ok(output);
-        }
-        let plane = side * side;
-        if plane == 0 || x.len() != channels * plane || channels % GROUPS != 0 {
-            return Err("Invalid Kandinsky ImageSR GroupNorm geometry".into());
-        }
-        let group_channels = channels / GROUPS;
-        let group_len = group_channels * plane;
-        let mut out = vec![0.0; x.len()];
-        for_each_chunk_mut(run.pool, &mut out, group_len, |group, out| {
-            let input = &x[group * group_len..(group + 1) * group_len];
-            let mean = (sum_f32(input) / group_len as f64) as f32;
-            let var = (sum_sq_centered_f32(input, mean) / group_len as f64) as f32;
-            // Outside autocast, the encoder's GroupNorm stores its moments in BF16.
-            let inverse = bf16((var + bf16(GROUP_NORM_EPS)).sqrt().recip());
-            let mean = bf16(mean);
-            for (i, (dst, src)) in out
-                .chunks_exact_mut(plane)
-                .zip(input.chunks_exact(plane))
-                .enumerate()
-            {
-                let channel = group * group_channels + i;
-                let scale = inverse * self.weight[channel];
-                let shift = self.bias[channel] - scale * mean;
-                for (out, &x) in dst.iter_mut().zip(src) {
-                    *out = x * scale + shift;
-                }
-            }
-            round(out);
-        });
-        Ok(out)
+        // ImageSR 1.2 decodes under BF16 autocast. CUDA, ROCm and MPS keep
+        // GroupNorm's output in F32; the next projection or convolution
+        // consumes it under BF16 autocast. Encoder BF16 GroupNorm on MPS
+        // keeps F32 moments and rounds its output before SiLU; elsewhere the
+        // encoder's moments are stored in BF16.
+        let round_stats = run.bf16_stats && !cfg!(target_os = "macos");
+        group_norm_ncthw_parallel(
+            Some(run.pool),
+            x,
+            [channels, 1, side, side],
+            GROUPS,
+            &self.weight,
+            &self.bias,
+            GROUP_NORM_EPS,
+            round_stats,
+            run.bf16_stats,
+        )
     }
 
     fn silu(&self, run: &Run<'_, '_, '_>, x: &[f32], side: usize) -> Result<Vec<f32>, String> {

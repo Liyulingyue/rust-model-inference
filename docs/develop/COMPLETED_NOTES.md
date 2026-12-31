@@ -7632,7 +7632,6 @@ plain offset）。
 ⇒ ⇒ **再加两条从第三件事里长出来的**：④ **「单跑通过」不等于「没问题」** ⇒ 随机崩的 bug
 要用**整套跑**才抓得到；⑤ **文档里的断言要有一条测试钉着**，否则它会悄悄变成假的
 （第四条就是这样变假的）。
-
 ### 4.111 卷积的第四轮：tile 的**通道数**是唯一的杠杆 —— 最后一层卷积的 21 倍白算
 
 接着 §4.108 / §4.109 把卷积 kernel 的分解扫完。**这一轮有加速**（一处），其余全是负路，
@@ -7761,3 +7760,41 @@ head 的**设备部分**（扣掉主机侧的写与读）**84 → 32 ms**。**�
 **关联**：`shaders/glsl/conv3d_tiled.comp`、`scripts/vulkan-shaders.sh`、
 `src/vulkan/ops.rs`（`Conv3dRuntime::forward` 与算子表）、
 `docs/develop/TODO.md` 的 TODO-151。
+
+### 4.112 Kandinsky ImageSR 的两条旧 TODO 结案：投影复核不做全量 CPU 对照，v1.2 真实权重矩阵补齐
+
+**TODO-092（设备投影 stale 检查）结案：不启用全量 CPU 投影复核。** ImageSR 每个 tile
+约 12k 次设备投影，共享的 `enable_device_check()` 会把全部 BF16 投影在 CPU 上重算
+一遍，代价翻倍；该 helper 也不覆盖 Q8_0/Q4_K 等量化权重，开了它也保护不到量化档。
+strict Vulkan 的投影正确性改由同权重验证矩阵（真实权重阶段指标 + 最终 PNG 门限）
+背书，attention 仍保留 sampled CPU 检查。理由写在 `Model::upscale` 构造 executor 的
+注释里。
+
+**TODO-093（ComputePool chunk helper 测试面不足）结案。** `for_each_chunk_mut` 已有
+pool 宽度、partial chunk、顺序的单元测试；`Norm` / `Conv` / `upsample` 有 1/3/8 线程
+逐位一致测试。真实权重 v1.2.0 矩阵在 Apple M4 上补齐：released BF16 的 ×2
+CPU/Auto/strict Vulkan 与 Q8_0 的 ×2 Auto/strict Vulkan 均含 CLI/HTTP，BF16 Auto 另含
+×1 与 ×4 双 tile；CLI/HTTP 解码 RGB 一致。证据与诊断限制在
+`tools/oracle/kandinsky-imagesr/validation.md`。
+
+**同一次 review 定下的共享算子口径**：
+
+* `src/ops/kernel/bf16/neon.rs` 的 4×4 微内核只改 token 间复用与寄存器布局，每行
+  仍保持原来的向量累加顺序 ⇒ 对 LongCat 等直调调用方位级不变；
+* `shaders/glsl/float_matmul_tiled.glsl` 的 64-token × 64-column tile 只改 staging
+  与 barrier，归约轴没变 ⇒ z-image / tessera / ERNIE-Image 的结果不变；该 tile 的
+  16 KiB 共享内存正好是 Vulkan 1.1 的下限，因此把 `FLOAT_MATMUL_TILED` 纳入
+  `operator_workgroup_bytes`，报告更小共享内存的设备拿占位管线、记录器返回
+  `UnsupportedShape` 走 CPU 回退；
+* `src/vulkan/weight_transpose.rs` 的 typed 转置只改写回粒度（8 字节打包），输出
+  字节与旧实现一致；
+* 本 PR 不再新增单独的 Q8_0 tiled kernel：main 的 64×128 `q4_k_weight_only_tiled`
+  已同时解码 Q4_K/Q5_K/Q6_K/Q8_0，ImageSR 改为调用 `enable_tiled_q8_and_k`；
+  `OPERATOR_SHADERS` 里只追加 `attention_online_compact`（仅 ImageSR 全注意力在
+  32 KiB 设备上启用，其它模型不受影响）；
+* VAE GroupNorm 的并行 + BF16 舍入变体移进共享 `ops::nn::group_norm_ncthw_parallel`，
+  模型层不再复制 GroupNorm 数学。
+
+**教训**：共享算子「逐位不变」不能只靠读码断言——要么有等价的直接测试，要么在
+`validation.md` 写出调用方与对照证据；多模型共用的 tile 大小变化要连带检查包含
+同一 `.glsl` 的其它 shader（这里 `f16_weight_only_tiled` 也被同一 include 改到）。

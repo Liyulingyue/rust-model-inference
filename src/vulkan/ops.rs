@@ -814,7 +814,8 @@ pub(crate) fn online_external_shared_bytes() -> usize {
 /// The workgroup memory an operator's shader needs.
 ///
 /// Only the operators whose shader needs more than the 16 KiB Vulkan
-/// guarantees are listed; the rest fit everywhere.
+/// guarantees, or exactly that limit without headroom, are listed; the rest
+/// fit everywhere.
 ///
 /// A device that cannot afford a shader cannot create its pipeline, and the
 /// operator pipelines are all created up front -- so a shader the device
@@ -844,6 +845,8 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
         ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
         QWEN35_ATTENTION => qwen35_attention_shared_bytes() as u32,
         Q4_K_WEIGHT_ONLY_TILED => q4_k_weight_only_tiled_shared_bytes() as u32,
+        // Both tiles include `float_matmul_tiled.glsl`.
+        FLOAT_MATMUL_TILED | F16_WEIGHT_ONLY_TILED => float_matmul_tiled_shared_bytes() as u32,
         _ => 0,
     }
 }
@@ -857,6 +860,16 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
 pub(crate) fn q4_k_weight_only_tiled_shared_bytes() -> usize {
     // Two `vec4` arrays: the tile's token rows and its output columns.
     (Q4_K_TILE_TOKENS * 8 + Q4_K_TILE_COLS * 8) * 16
+}
+
+/// The workgroup memory the tiled float projection needs.
+///
+/// 64 tokens of F32 activations (8 KiB) and a 32 x 16 `vec4` weight stage
+/// (8 KiB) fill the 16 KiB every Vulkan 1.1 device guarantees. The pipeline
+/// is still gated: a driver that reports less gets the placeholder, and the
+/// recorder declines the tiled kernel instead of dispatching it.
+pub(crate) fn float_matmul_tiled_shared_bytes() -> usize {
+    64 * 32 * 4 + 32 * 16 * 16
 }
 
 /// The workgroup memory the compact online attention kernel needs.
@@ -9051,6 +9064,8 @@ impl<'a> Qwen3Ops<'a> {
             && push[21] >= 32
             && push[2] >= 128
             && bindings.weight_formats[0] == Some(GpuWeightFormat::F16)
+            && self.context.limits.max_compute_shared_memory_size
+                >= operator_workgroup_bytes(F16_WEIGHT_ONLY_TILED)
             && tiled_matmul_enabled()
             && m3_kernel_enabled(
                 self.context.device_name(),
@@ -9063,7 +9078,7 @@ impl<'a> Qwen3Ops<'a> {
                 && self.weight_only_pipeline == WEIGHT_ONLY_MATMUL
                 && self.precision == GpuPrecision::Fast
             {
-                Some((F16_WEIGHT_ONLY_TILED, 64, 32))
+                Some((F16_WEIGHT_ONLY_TILED, 64, 64))
             } else if pipeline == F16_MATMUL && push[1] == 2 {
                 Some((F16_PREPARED_TILED, 4, F16_PREPARED_TILE_ROWS))
             } else {
@@ -9145,7 +9160,10 @@ impl<'a> Qwen3Ops<'a> {
         bindings: OperatorBindings,
         push: &[u32],
     ) -> Option<(usize, [u32; 3])> {
-        if self.weight_only_pipeline != WEIGHT_ONLY_MATMUL || push.len() != ROWS_PUSH_WORDS {
+        // The tiled kernel is used only when a model asked for it and the
+        // device built it; otherwise the ordinary weight-only projection
+        // runs.
+        if !self.tiled_q4_k_enabled {
             return None;
         }
         // Verify both parts of the layout and the format. Some unrelated
@@ -10385,6 +10403,13 @@ impl<'a> Qwen3Ops<'a> {
                 pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
+                if operator_workgroup_bytes(FLOAT_MATMUL_TILED)
+                    > self.context.limits.max_compute_shared_memory_size
+                {
+                    return Err(VulkanError::UnsupportedShape(
+                        "the tiled float matmul needs 16 KiB of workgroup memory".into(),
+                    ));
+                }
                 (FLOAT_MATMUL_TILED, 64, 64)
             };
             let dispatch = row_dispatch(
@@ -19104,6 +19129,17 @@ mod tests {
             shader_shared_bytes(COMPACT, 32),
             "the compact online attention kernel's gate does not match its shader"
         );
+        const FLOAT_TILED: &str = include_str!("../../shaders/glsl/float_matmul_tiled.glsl");
+        assert_eq!(
+            operator_workgroup_bytes(FLOAT_MATMUL_TILED) as usize,
+            shader_shared_bytes(FLOAT_TILED, 64),
+            "the tiled float matmul's gate does not match its shader"
+        );
+        assert_eq!(
+            operator_workgroup_bytes(F16_WEIGHT_ONLY_TILED) as usize,
+            shader_shared_bytes(FLOAT_TILED, 64),
+            "the tiled F16 weight-only projection's gate does not match its shader"
+        );
     }
 
     /// The K-quant shaders have no architecture switch, and their barriers
@@ -25893,7 +25929,7 @@ mod tests {
             let (old_pipeline, new_pipeline, column_tile, row_tile) = if mode
                 == GpuMatmulMode::WeightOnly
             {
-                (WEIGHT_ONLY_MATMUL, F16_WEIGHT_ONLY_TILED, 64, 32)
+                (WEIGHT_ONLY_MATMUL, F16_WEIGHT_ONLY_TILED, 64, 64)
             } else {
                 // Exercise the 16-stream contract even on a non-NEON test host.
                 old_push[1] = 2;

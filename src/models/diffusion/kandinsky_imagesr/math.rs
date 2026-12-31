@@ -2,7 +2,7 @@ use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::ops::kernel::{QuantizedTensor, Weight};
-use crate::ops::nn::{attention_on_cpu, load_float_values, AttentionSpec};
+use crate::ops::nn::{load_float_values, AttentionSpec};
 use crate::ComputePool;
 use std::sync::Mutex;
 
@@ -329,6 +329,7 @@ impl<'a> Attention<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::nn::attention_on_cpu;
 
     #[test]
     #[should_panic(expected = "chunk_len must be positive")]
