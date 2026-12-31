@@ -7289,3 +7289,62 @@ TODO-091 说的是一件具体的事：`--image-upscale` 的 **HTTP** 端点只�
 `src/app/image_upscale.rs`（CLI 走 `OutputLimits::CLI`）、
 `src/app/server/image_upscale.rs`（HTTP 上限、超时、`CancelOnDrop`）、
 `docs/usage/kandinsky-imagesr.md`。
+
+### 4.106 roadmap 只留未完成的条目：词表投影换 transposed 布局、集成测试的 GPU 隔离，以及两条「不要再试」
+
+这一节是 roadmap 的一次清理：把**已经做完**的条目从 `docs/develop/TODO.md` 里移出去
+（那份文件的规则是「只保留未完成的条目」），教训写在这里。
+
+**① Qwen3.5 的词表投影：native 布局的评估 → 换 transposed 布局**
+
+Qwen3.5 的设备路径**已经在设备上做词表投影**（arena 里三个区都在：`logits`、
+`logits_rows`（投机验证逐行投影）、`mtp_logits`（草稿头自己的）），但权重按 **native
+布局**上传 ⇒ 这条路吃的是 native 的速率。评估（2026-12-17）⇒ 值得做：词表投影是
+decode 的四成（带词表投影那次提交 17.2 ms，整个 decode ~40 ms/token）。
+
+做法（2026-12-30）：**先按共享的规则选布局 → 按那个布局上传 → 用
+`bind_weight_buffers_mode_layout` 显式绑布局**，让布局跟着权重走。顺带修掉一个更根上
+的东西：`upload_filled` 用的是 `upload_static_filled` ⇒ **host 可见** ⇒ 在独显上是
+系统内存、核要过 PCIe 读权重 ⇒ 改成 `upload_device_static_filled`（设备内存）。
+⇒ **这才是「native 与 transposed 差 26×」的真因**（16 GB/s vs 423 GB/s）⇒ 之前
+Qwen4 那条夹具量的是 **PCIe 上的数**，不是布局的数。
+
+选布局的规则是**按设备 + 形状**（`default_transposed_columns`）：3060 Ti 上 8192 列起
+transposed 更快（161 vs 114 GB/s），4096 列上 native 更快（110 vs 83）⇒ **没量过的
+设备保留原来的规则**（4096 列）⇒ 规则由纯 CPU 的测试钉住。
+
+门禁：**输出逐字节相同**（端到端 624 字符，两档一致；探针在 248320 个值上逐位比，
+worst_max_abs = 0.0）。端到端收益（Qwen3.5-0.8B Q8_0，RTX 3060 Ti，贪心 128 token，
+两档**交替**跑、各 9–15 遍取中位数）：**比值 1.46× / 1.32× / 1.22×** ⇒ 这台机器的
+时钟会跳 ⇒ **取比值的区间（1.2–1.5×），不取某一遍的绝对数**。
+
+**还差**：host 侧重排 270 MB 的墙钟**没有单独量**（端到端的 `session_init` 没变 ⇒
+落在启动时间的散布之内）。
+
+**教训**：**「哪个布局快」这个问题问错了对象**——同一个布局在 PCIe 上与在设备内存上
+差 26×，所以先问「权重在哪」再问「布局怎么摆」。另一个教训：**这台机器的时钟会跳**，
+所以性能结论只能给区间，不能给某一遍的数。
+
+**② 集成测试里的 `enable_gpu()` 没有设备锁（2026-12-29 修掉）**
+
+lib 测试构建里的 GPU 请求是**线程级**的（`GPU_ENABLED_TLS`），但**集成测试链接的是
+不带 `cfg(test)` 的 lib** ⇒ `enable_gpu()` 走的是 `GPU_ENABLED.store(true, ...)` ⇒
+**进程级全局 flag，且没有设备锁** ⇒ 同一二进制里 GPU 测试与 CPU 逐位测试并发时，
+后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」（与 §4.25 同一族）。
+
+修法是给集成测试一条与 lib 侧**等价**的隔离，不是分进程：
+`src/ops/float.rs` 新增 `enable_gpu_for_this_thread()`（请求只留在**调用线程**以及它
+dispatch 的 `ComputePool` worker，并**持有设备锁** `GPU_TEST_LOCK`；返回的 guard 在
+drop 时结束请求）；`src/core/thread_pool.rs` 的 worker 继承从
+`cfg(all(test, feature = "vulkan"))` 放宽到 `cfg(feature = "vulkan")`；`tests/` 下
+**13 个文件、23 处调用**换成 `let _device = enable_gpu_for_this_thread();`（guard 必须
+被持有）；新增 `tests/gpu_request_scope.rs`（**不需要设备，也不需要权重**）三条断言。
+**两半都验过会红**：把夹具换成旧的进程级 `enable_gpu()` ⇒ 「另一个线程看不到请求」
+与「请求随 guard 结束」两条都红 ⇒ 这道门是真的。
+
+**仍然是「先别在集成 job 上加 `--features vulkan`」**：隔离是给**同一进程内的并发测试**
+用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步的门槛是别的
+（权重、显存、机器时间）。
+
+**教训**：`cfg(test)` 里的隔离**不会**自动覆盖集成测试——集成测试链接的是**没有**
+`cfg(test)` 的 lib ⇒ 「lib 侧已经隔离了」这句话在集成侧是**假的**，得单独看一遍。

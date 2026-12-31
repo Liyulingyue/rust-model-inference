@@ -419,124 +419,6 @@ COMPLETED_NOTES §4.41 and §4.82.
       **验收**：MTP 在设备链下能跑，且 draft 拒绝后递归状态与 host 一致（逐层对拍
       `qwen4.gdn_state`）；接受率与 host 路径的差异走统计口径（设备路径的 target 与 host
       差 ulp 级）。**关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
-- [x] **Qwen3.5 的设备路径的词表投影吃的是 native 速率：值不值得改，要先评估** —
-      2026-12-17（记；数据来自 Qwen4-35B-A3B Q8_0 那台 Nvidia 机器，16 线程）。
-      **为什么值得看一眼**：Qwen3.5 的设备路径**已经在设备上做词表投影** —— arena 里三个区
-      都是（`logits` ✓、`logits_rows`（投机验证逐行投影 ✓）、`mtp_logits`（草稿头自己的 ✓）），
-      但权重按 **native 布局**上传：布局是跟着 spec 走的（`GpuMatmulSpec::device_layout`
-      ✓），而它只听全局开关 `RMI_GPU_Q8_TRANSPOSED`（**默认关** ✓）→ 这条路吃的是 native
-      的速率 ✓。Qwen4 上刚测过的那个形状（2048→151936）正是 transposed 赢的形状：
-      **96.1 → 227.7 GB/s（2.37×）**，而且**保序** ✓ → logits 逐位相同 ✓（Qwen4 那条已接 ✓）。
-      **为什么不能直接照抄**：Qwen3.5 的权重走 arena 的 descriptor 绑定（`bind_weight` →
-      `upload_weight` → `bind_weight_buffers_mode` ✓），**布局不跟着单个权重走** ✓ → 要按
-      调用点选布局，得动 **Qwen35 的上传路径** ✓（零件其实都在：host 侧重排的
-      `weight_transpose::transpose_matrix` ✓、显式绑布局的 `bind_weight_buffers_mode_layout`
-      ✓），但那不在 Qwen4 那条 PR 的范围 ✓。
-      **要评估的四件事**：
-      (1) **收益有多大**：Qwen3.5 的词表投影（n_in = n_embd、n_out = vocab ✓）在 decode 里
-      占多少 —— 先量形状在三种布局下的速率（夹具 `qwen4_dense_layouts_on_the_model_shapes`
-      加一行即可 ✓）；**若与 Qwen4 同形** ✓，规则 `n_out >= 4096 && n_in >= 1024` 才谈得上
-      适用 ✓。
-      (2) **改上传路径要动多少**：Qwen35 的 arena 有多套权重绑定（层权重 ✓、路由专家 ✓、
-      输出权重 ✓、草稿头 ✓），换布局不是改一处 —— 要评估是**只给词表投影换**（一个调用点 ✓）
-      还是**整条路径统一按形状选**（风险与收益都更大 ✓）。
-      (3) **数值影响**：transposed **保序** ✓ → logits 逐位相同 ✓（这一条最省事 ✓）；
-      若评估时想连稠密投影一起换成 flat（那些形状上 **2.3–3.0×** ✓），flat **变序** ✓ →
-      末位会变 ✓ → 「末位变 → 路由换专家 → 端到端反号」那条连锁要重新量 ✓（见本文件里
-      「共享专家上设备」那一条 ✓）—— **两件事的风险量级不同，要分开评** ✓。
-      (4) **内存与加载时间**：transposed 的副本在上传时替掉 native 那份 ✓（不是两份并存 ✓），
-      但 host 侧重排要时间（Qwen4 的 311 MB 约 1–3 s，一次性 ✓）→ 评估 Qwen3.5 的加载
-      时间能不能接受 ✓。
-      **验收**：出一份评估结论（收益量级 / 要动的范围 / 数值风险 / 加载代价）写进文档 ✓ ——
-      **不是现在就改** ✓；结论说值得做，再另起一条 TODO 写「怎么做」✓。
-      **关联**：本文件里「词表投影上设备」那一条、
-      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
-
-      **（2026-12-30：评估做完了 ⇒ **值得做**，收益是 decode 的四成。）**
-      本机有 `unsloth/Qwen3.5-0.8B-GGUF` 的 `Qwen3.5-0.8B-Q8_0.gguf`（ModelScope
-      下的）⇒ 下面每个数都在这台机器上量过（**RTX 3060 Ti**，Vulkan 设备路径）。
-
-      ① **收益有多大**：**词表投影是 decode 的四成。** 在模型里量的（`RMI_QWEN35_VOCAB_TIME=1`
-      打印「带词表投影那次提交」的时间）：**17.2 ms**，而整个 decode 是 **~40 ms/token**
-      ⇒ **43%**。词表矩阵 270 MB / 801 MB = **34% 的权重** ⇒ 它就该占这个量级。
-      ⇒ **换布局的收益**：同一形状（1024×248320）上，**transposed 布局 0.64 ms
-      （423 GB/s）vs 现在这条 16.9 ms（16.0 GB/s）⇒ 26×** ⇒ **decode 会少掉
-      ~16 ms/token** ⇒ 从 25.6 t/s 到 **~44 t/s（+70%）**。
-
-      ② **改上传路径要动多少**：**一个调用点 + 一条规则。** Qwen3.5 的输出权重走
-      `bind_weight` → `upload_weight` → `bind_weight_buffers_mode` ⇒ **布局不跟着
-      权重走** ⇒ 要按调用点选布局就得改这条上传路径。零件都在：**host 侧重排的
-      `q8_layout::transpose_q8_0_weight`** ✓、**显式绑布局的
-      `bind_weight_buffers_mode_layout`** ✓、**上传到设备内存的
-      `upload_device_static`** ✓（模型的权重就是它传的）。⇒ **只给词表投影换**
-      （输出权重那一个调用点），不是整条路径统一按形状选。
-
-      ③ **数值影响**：**没有。** transposed **保序** ⇒ logits 逐位相同：探针
-      `the_vocabulary_projection_in_its_two_layouts` 在 248320 个值上逐位比，
-      **worst_max_abs = 0.0，一个不同的位都没有** ⇒ **「末位变 → 路由换专家 →
-      端到端反号」那条连锁不会发生**。（**flat 布局会变末位** ⇒ 那一档不用。）
-
-      ④ **内存与加载时间**：transposed 的副本**替掉** native 那份（不是两份并存），
-      但 host 侧要有一份 270 MB 的缓冲，重排的墙钟按 Qwen4 的 311 MB 约 **1–3 s**
-      ⇒ 评估能不能接受这个加载代价（**这一条还没量**）。
-
-      ⇒ **评估结论：值得做**（收益是 decode 的四成，数值零风险，代价是一个调用点
-      + 一次 host 侧重排）⇒ **怎么做另起一条**（下面那条）。
-
-      **（顺带更正一个量法上的坑：**夹具 `qwen4_dense_layouts_on_the_model_shapes`
-      的三个档**不可比** —— block 与 transposed 两档用 `upload_static`（host 可见
-      ⇒ 独显上是**系统内存**，核要过 PCIe 读权重），而 flat 档走
-      `upload_flat_q8_0` ⇒ 独显上**读设备的内存** ⇒ 三个档一个走 PCIe 两个走
-      VRAM。**改成 `upload_device_static` 之后**（本 PR 改的）三个档才可比，
-      修正后的数（RTX 3060 Ti）：
-
-      | 形状 | block | transposed | flat |
-      |---|---:|---:|---:|
-      | 2048×8192 | 106 GB/s | **196（1.85×）** | 185 |
-      | 2048×4096 | **157** | 101（0.64×） | 160 |
-      | 4096×2048 | **137** | 58（0.42×） | 149 |
-      | 2048×512 | **61** | 19（0.30×） | 69 |
-      | 8192×256 | **71** | 11（0.16×） | 73 |
-      | 256×8192 | 105 | **132（1.26×）** | 137 |
-      | **2048×151936（词表）** | 17.1 | **428（25×）** | 247 |
-
-      ⇒ **transposed 只在「输出很宽」的时候赢**（词表那个形状赢 25×，窄输出反而
-      输 3–6×）⇒ **规则不是「一律 transposed」，而是「按形状选」** —— 而按形状
-      选的那把尺子（哪些形状赢）就是上面这张表。**注意：旧数（PCIe 上量的）说
-      transposed 在这些形状上「更慢」，那是 PCIe 的读法，不是布局的读法。**）
-
-- [x] **Qwen3.5 的词表投影换 transposed 布局（上面那条评估说值得做，这是「怎么做」）** —
-      **（2026-12-30 从上一条拆出来；**2026-12-30 做了 ⇒ decode 快 1.3–1.46×，
-      输出逐字节相同**。）** 目标：**把 Qwen3.5 的词表投影从 native 布局换成
-      transposed 布局**。
-      **① 上传路径（这次改动的主体）**：Qwen3.5 的输出权重走 `bind_weight` →
-      `upload_weight` ⇒ **布局不跟着权重走** ⇒ 改成「**先按共享的规则选布局**
-      （`dense_projection_layout`）→ **按那个布局上传** → **用
-      `bind_weight_buffers_mode_layout` 显式绑布局**」⇒ 布局跟着权重走。
-      **⇒ 顺带修掉一个更根上的东西**：`upload_filled` 原来用的是
-      `upload_static_filled` ⇒ **host 可见** ⇒ **在独显上是系统内存，核要过
-      PCIe 读权重** ⇒ 改成 `upload_device_static_filled`（设备内存）⇒
-      **这才是 native 与 transposed 差 26× 的原因**（16 GB/s vs 423 GB/s）⇒
-      **Qwen4 那条夹具之前测的是 PCIe 上的数**（已在上一条里更正）。
-      **② 选布局的规则**：按设备 + 形状（`default_transposed_columns`）：
-      **3060 Ti 上 8192 列起 transposed 更快**（161 GB/s vs 114），**4096 列上
-      native 更快**（110 vs 83）⇒ **没量过的设备保留原来的规则**（4096 列）⇒
-      规则由 `the_transposed_layout_is_chosen_by_shape` 钉住（纯 CPU）。
-      **③ 数值门禁**：**输出逐字节相同**（端到端 624 字符，两个档一致；探针在
-      248320 个值上逐位比，worst_max_abs = 0.0）。
-      **④ 加载代价**：host 侧重排 270 MB 的墙钟 ⇒ **还没单独量**（但端到端的
-      `session_init` 没变 ⇒ 落在启动时间的散布之内）。
-      **⑤ 范围**：只改了 **Qwen3.5** 那条路径（`bind_weight` 与
-      `bind_weight_group`）；**Qwen4 那条链已经接了 transposed** ⇒ 两条没混。
-      **端到端**（Qwen3.5-0.8B Q8_0，RTX 3060 Ti，Vulkan，贪心 128 token，两个
-      档**交替**跑、各 9–15 遍取 `Generation: X t/s` 的中位数）：
-      **量了三遍，比值是 1.46× / 1.32× / 1.22×**（中位 24.8 → 36.3 t/s、
-      20.3 → 26.8、18.6 → 22.7）⇒ **这台机器的时钟会跳 ⇒ 取比值的区间
-      （1.2–1.5×），不取某一遍的绝对数**。
-      **风险**：末位不变 ⇒ 没有「路由换专家」那条连锁；真正的风险是**加载变慢**
-      与**规则写错形状**（窄投影用 transposed 会慢 3–6×）⇒ 规则有测试钉住 ✓。
-      **关联**：本文件里上一条（评估）、本文件里「词表投影上设备」那一条、
-      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 - [ ] **Qwen4 的设备路径的验收只能走统计口径** —
       设备 MoE 输出与 host 的最大绝对差 2.6e-06（int8 dot 的归约顺序），760 步里
       311 步 top-8 完全相同；文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的
@@ -577,18 +459,6 @@ COMPLETED_NOTES §4.41 and §4.82.
       —— 门禁就可以回到 16 线程，不必单线程）；再定位第二个变化源（逐层的残差哈希对比
       两次跑的分支点，或给映射内存的读写加 tag）。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
-- [ ] **保活默认关闭：它让设备每层快 50–90 µs，但墙钟不动** —
-      2026-12-11：设备有 **16 条 compute queue**，保活可以用自己的 queue 与真实工作
-      真正并行。夹具上重复读从 39.7 涨到 41.0 GB/s；真模型上设备每层快 50–90 µs，
-      但保活排队与等待的开销正好抵消。
-      **它证明了一件有用的事**：设备空着会掉频（轮间空转 1 ms 后从 220 GB/s 掉到
-      16.9 GB/s），但**填满设备本身要花时间**，所以「让设备别闲下来」不是解法，
-      颗粒度才是。代码保留（`RMI_QWEN4_KEEPALIVE_ROUNDS`，默认 0）；设备的第二条
-      queue 是将来真并行的基础。
-- [ ] **等 fence 的自旋等待在这个驱动上不可用** —
-      2026-12-11：`get_fence_status` 轮询与零超时 `wait_for_fences` 轮询**都会把暖机
-      搞坏**（读到脏数据，期望 32 差 32）；暖机一坏整个 Vulkan 设备被禁用，进程静默
-      退回 CPU。这个驱动上 fence 的状态查询不可信。改动已回退，**不要重试这条路**。
 - [ ] **Idol 设备路径的投影 CPU 复核把校验成本全压在 CPU 上** —
       2026-11-27 实测：一步 / 32768 高斯 / seed 42，设备路径比无复核的旧 head
       **慢 47%**（148.8 s → 218.5 s），全部落在 conditioning（73.6 s → 138.4 s）。
@@ -1275,40 +1145,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         `11fa565d`（#313 之后）跑
         `cargo test --locked --features vulkan --lib models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
         与全量套件各若干轮，看它在**旧代码上是否复现、在新代码上是否稳定**。
-
-- [x] **集成测试里的 `enable_gpu()` 没有设备锁 —— 与 §4.25 同一族的隐患** —
-      2026-12-13 查证，2026-12-29 修掉（**加锁**，不是分进程）。
-      lib 测试构建里的 GPU 请求是**线程级**的（`src/ops/float.rs` 的
-      `GPU_ENABLED_TLS`），但**集成测试链接的是不带 `cfg(test)` 的 lib** ⇒
-      `enable_gpu()` 走的是 `GPU_ENABLED.store(true, ...)` ⇒ **进程级全局 flag，
-      且没有设备锁**。后果与 §4.25 记的完全一样：同一二进制里 GPU 测试与 CPU 逐位
-      测试并发时，后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」。
-      受影响的文件（`tests/` 下 **13 个文件、23 处调用**）：`dory_q5_k_m.rs`（7 测试 /
-      4 处）、`qwen35_reference.rs`（15 / 2）、`qwen3_vl_vision_device_parity.rs`
-      （2 / 2）、`nemotron_h_nano_4b.rs`（4 / 2）、`gemma4_reference.rs`（15 / 1）、
-      `embeddinggemma_2_device_parity.rs`（5 / 5）、`auk_end_to_end.rs`、
-      `auk_cfmedit_e2e_smoke.rs`、`auk_cfmedit_smoke.rs`、`auk_flash_smoke.rs`、
-      `zdt_oracle.rs`、`nemotron3_nano_30b_device.rs`、`nanbeige_device.rs`（各 1 处）。
-      **修法**：给集成测试一条与 lib 侧**等价**的隔离。
-      * `src/ops/float.rs` 新增 `enable_gpu_for_this_thread()`：请求只留在**调用线程**
-        （以及它 dispatch 的 `ComputePool` worker），并**持有设备锁**
-        （`GPU_TEST_LOCK`）⇒ 两个 GPU 测试不会通过同一个 fence 同时提交；
-        返回的 guard（`GpuRequest`）在 drop 时结束请求 ⇒ 下一个测试从 CPU 路径开始。
-        `gpu_requested()` 的读法随之分档：lib 测试构建只读线程级 flag；二进制与
-        集成构建读「进程级 flag **或**线程级 flag」。
-      * `src/core/thread_pool.rs` 的 worker 继承从 `cfg(all(test, feature = "vulkan"))`
-        放宽到 `cfg(feature = "vulkan")` ⇒ 集成构建里 worker 也看得见线程级请求。
-      * `tests/` 下 **13 个文件、23 处调用**从 `enable_gpu()` 换成
-        `let _device = enable_gpu_for_this_thread();`（guard 必须被持有）。
-      * 新增 `tests/gpu_request_scope.rs`（**不需要设备，也不需要权重**）：三条断言 ——
-        另一个线程**看不到**请求、请求**随 guard 结束**、`ComputePool` worker
-        **继承**请求。
-      **两半都验过会红**：把夹具换成旧的进程级 `enable_gpu()` ⇒
-      「another thread must not inherit the GPU request」与「请求随 guard 结束」
-      两条都红 ⇒ 这道门是真的。
-      **仍然是「先别在集成 job 上加 `--features vulkan`」**：隔离是给**同一进程内的
-      并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
-      的门槛是别的（权重、显存、机器时间），与本条无关。
 
 - [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
       而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
@@ -7539,8 +7375,9 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       整数部分；**但那个浮点尾巴的次序不能动**：一个舍入后的 `d_total`，然后八
       个 `total += d * float(aux32[l])` **依次、不融合**地加 ⇒ 见
       `q3_k_matmul.comp` 顶上的注释）⇒ **门禁是「与现在的核逐位相同」**。
-      **怎么摆**：这是**上传路径**的事（跟「Qwen3.5 词表投影换 transposed 布局」
-      那条同一类：布局跟着权重走）⇒ **要动 `GpuWeightLayout`**（现在只有
+      **怎么摆**：这是**上传路径**的事（跟
+      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.106 里 Qwen3.5 词表投影换
+      transposed 布局那条同一类：布局跟着权重走）⇒ **要动 `GpuWeightLayout`**（现在只有
       `Native` / `Transposed` / `Flat` 三个）⇒ 加第四个（`Q3_KAligned` 之类）
       ⇒ **host 侧重排的代价**：Q3_K_M 的权重要整体重排一遍（字节涨 1.8%）。
       **验收**：探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes` 上
