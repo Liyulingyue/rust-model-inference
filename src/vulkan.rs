@@ -12,6 +12,9 @@
 //! when the heap offers it). On UMA iGPUs (Intel Xe) this is zero-copy system
 //! memory; discrete GPUs later want a staging → DEVICE_LOCAL upload path.
 
+#[cfg(feature = "vulkan")]
+pub(crate) mod cooperative;
+#[cfg(feature = "vulkan")]
 pub(crate) mod dense;
 #[cfg(feature = "vulkan")]
 pub(crate) mod dory;
@@ -535,6 +538,12 @@ struct DeviceCandidate {
     portability_subset: bool,
     integer_dot_product: bool,
     shader_float16: bool,
+    /// The device can run cooperative matrix instructions.
+    cooperative_matrix: bool,
+    /// The device can run shaders in the Vulkan memory model, and the device
+    /// scope of it.
+    vulkan_memory_model: bool,
+    vulkan_memory_model_device_scope: bool,
     shader_float64: bool,
     /// The device can import memory from a file descriptor.
     external_memory_fd: bool,
@@ -2887,6 +2896,28 @@ impl VulkanContext {
                         device,
                         instance_api_version,
                     );
+                // The cooperative matrix extension is never promoted to core,
+                // so the name has to be on the device and the feature has to
+                // be supported before the shaders may use it.
+                let cooperative_matrix = can_query_features2
+                    && extension_available(&extensions, cooperative::EXTENSION_NAME)
+                    && Self::cooperative_matrix_supported(
+                        entry,
+                        instance,
+                        device,
+                        instance_api_version,
+                    );
+                // The cooperative matrix extension needs the Vulkan memory
+                // model: its shaders declare `OpMemoryModel Logical Vulkan`,
+                // and the device scope of that model is a separate feature.
+                let (vulkan_memory_model, vulkan_memory_model_device_scope) =
+                    Self::vulkan_memory_model_supported(
+                        entry,
+                        instance,
+                        device,
+                        instance_api_version,
+                        api_version,
+                    );
 
                 candidates.push(DeviceCandidate {
                     queue_counts: families
@@ -2903,6 +2934,9 @@ impl VulkanContext {
                     portability_subset,
                     integer_dot_product,
                     shader_float16,
+                    cooperative_matrix,
+                    vulkan_memory_model,
+                    vulkan_memory_model_device_scope,
                     shader_float64: instance.get_physical_device_features(device).shader_float64
                         != 0,
                     external_memory_fd,
@@ -2955,6 +2989,71 @@ impl VulkanContext {
                 .get_physical_device_features2(physical_device, &mut features);
         }
         float16.shader_float16 == vk::TRUE
+    }
+
+    /// Whether the device can run cooperative matrix instructions.
+    unsafe fn cooperative_matrix_supported(
+        entry: &ash::Entry,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        instance_api_version: u32,
+    ) -> bool {
+        let mut cooperative = cooperative::Features::new();
+        let mut features = vk::PhysicalDeviceFeatures2::builder()
+            .push_next(&mut cooperative)
+            .build();
+        if instance_api_version >= vk::API_VERSION_1_1 {
+            instance.get_physical_device_features2(physical_device, &mut features);
+        } else {
+            ash::extensions::khr::GetPhysicalDeviceProperties2::new(entry, instance)
+                .get_physical_device_features2(physical_device, &mut features);
+        }
+        cooperative.cooperative_matrix == vk::TRUE
+    }
+
+    /// Whether the device can run shaders in the Vulkan memory model, and
+    /// whether it can give that model the device scope.
+    ///
+    /// The two features live in different structures depending on the
+    /// version: the 1.2 structure carries them, and before that the
+    /// extension's own structure does.
+    unsafe fn vulkan_memory_model_supported(
+        entry: &ash::Entry,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        instance_api_version: u32,
+        api_version: u32,
+    ) -> (bool, bool) {
+        if api_version >= vk::API_VERSION_1_2 {
+            let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut features = vk::PhysicalDeviceFeatures2::builder()
+                .push_next(&mut features12)
+                .build();
+            if instance_api_version >= vk::API_VERSION_1_1 {
+                instance.get_physical_device_features2(physical_device, &mut features);
+            } else {
+                ash::extensions::khr::GetPhysicalDeviceProperties2::new(entry, instance)
+                    .get_physical_device_features2(physical_device, &mut features);
+            }
+            return (
+                features12.vulkan_memory_model == vk::TRUE,
+                features12.vulkan_memory_model_device_scope == vk::TRUE,
+            );
+        }
+        let mut model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::builder()
+            .push_next(&mut model)
+            .build();
+        if instance_api_version >= vk::API_VERSION_1_1 {
+            instance.get_physical_device_features2(physical_device, &mut features);
+        } else {
+            ash::extensions::khr::GetPhysicalDeviceProperties2::new(entry, instance)
+                .get_physical_device_features2(physical_device, &mut features);
+        }
+        (
+            model.vulkan_memory_model == vk::TRUE,
+            model.vulkan_memory_model_device_scope == vk::TRUE,
+        )
     }
 
     unsafe fn create_candidate_resources(
@@ -3083,15 +3182,45 @@ impl VulkanContext {
             shader_float16: candidate.shader_float16.into(),
             ..Default::default()
         };
+        let mut memory_model = vk::PhysicalDeviceVulkanMemoryModelFeatures {
+            vulkan_memory_model: candidate.vulkan_memory_model.into(),
+            vulkan_memory_model_device_scope: candidate.vulkan_memory_model_device_scope.into(),
+            ..Default::default()
+        };
+        // The cooperative matrix feature lives in the extension's own
+        // structure, so it goes into the chain whatever the version is.
+        let mut cooperative = cooperative::Features::new();
+        cooperative.cooperative_matrix = candidate.cooperative_matrix.into();
         let mut next: *mut std::os::raw::c_void = std::ptr::null_mut();
         if candidate.integer_dot_product {
             next = &mut integer_dot as *mut _ as *mut std::os::raw::c_void;
         }
-        if candidate.shader_float16 {
-            float16.p_next = next;
-            next = &mut float16 as *mut _ as *mut std::os::raw::c_void;
+        if candidate.cooperative_matrix {
+            cooperative.p_next = next;
+            next = &mut cooperative as *mut _ as *mut std::os::raw::c_void;
         }
-        let mut extension_names = Vec::with_capacity(4);
+        // The 1.2 structure carries the 16-bit float and the memory model,
+        // and it must be the only one of the three in the chain: the
+        // specification forbids naming the same feature in two structures.
+        if candidate.api_version >= vk::API_VERSION_1_2 {
+            let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+            features12.shader_float16 = candidate.shader_float16.into();
+            features12.vulkan_memory_model = candidate.vulkan_memory_model.into();
+            features12.vulkan_memory_model_device_scope =
+                candidate.vulkan_memory_model_device_scope.into();
+            features12.p_next = next;
+            next = &mut features12 as *mut _ as *mut std::os::raw::c_void;
+        } else {
+            if candidate.shader_float16 {
+                float16.p_next = next;
+                next = &mut float16 as *mut _ as *mut std::os::raw::c_void;
+            }
+            if candidate.vulkan_memory_model {
+                memory_model.p_next = next;
+                next = &mut memory_model as *mut _ as *mut std::os::raw::c_void;
+            }
+        }
+        let mut extension_names = Vec::with_capacity(6);
         if candidate.portability_subset {
             extension_names.push(vk::KhrPortabilitySubsetFn::name().as_ptr());
         }
@@ -3110,6 +3239,14 @@ impl VulkanContext {
         }
         if candidate.shader_float16 && candidate.api_version < vk::API_VERSION_1_2 {
             extension_names.push(vk::KhrShaderFloat16Int8Fn::name().as_ptr());
+        }
+        // The cooperative matrix extension is never promoted to core either.
+        if candidate.cooperative_matrix {
+            extension_names.push(cooperative::EXTENSION_NAME.as_ptr());
+        }
+        // Before 1.2 the memory model is an extension of its own.
+        if candidate.vulkan_memory_model && candidate.api_version < vk::API_VERSION_1_2 {
+            extension_names.push(vk::KhrVulkanMemoryModelFn::name().as_ptr());
         }
 
         let device_info = vk::DeviceCreateInfo {
@@ -3840,8 +3977,8 @@ impl From<VulkanError> for String {
 #[cfg(all(test, feature = "vulkan"))]
 mod tests {
     use super::{
-        dispatch_grid, gpu_broken, rank_supported, rejection_reason, DeviceCandidate, GpuBuffer,
-        PipelineVariant, VulkanContext,
+        cooperative, dispatch_grid, gpu_broken, rank_supported, rejection_reason, DeviceCandidate,
+        GpuBuffer, PipelineVariant, VulkanContext,
     };
     use ash::vk;
     use std::sync::atomic::Ordering;
@@ -4134,6 +4271,9 @@ mod tests {
             portability_subset: false,
             integer_dot_product,
             shader_float16: false,
+            cooperative_matrix: false,
+            vulkan_memory_model: false,
+            vulkan_memory_model_device_scope: false,
             shader_float64: false,
             external_memory_fd: false,
             external_memory_host: false,
@@ -4359,5 +4499,43 @@ mod tests {
             .filter(|n| n.contains("matrix") || n.contains("tensor"))
             .collect();
         eprintln!("  matrix/tensor extensions: {matrix_ish:?}");
+    }
+
+    /// The shapes the device can multiply with a cooperative matrix.
+    ///
+    /// A cooperative matrix of a shape the device does not have cannot be
+    /// emulated, so this list is the ceiling of the tensor core route: it
+    /// says which matrix multiply a shader may issue at all.
+    #[test]
+    #[ignore = "prints device capabilities"]
+    fn print_cooperative_matrix_shapes() {
+        crate::ops::float::enable_gpu();
+        let Some(context) = crate::ops::get_vulkan_context() else {
+            eprintln!("skipped: no Vulkan context");
+            return;
+        };
+        let physical = context._physical_device;
+        let Some(query) = (unsafe {
+            cooperative::load_shape_query(&context.entry, context.instance.handle())
+        }) else {
+            eprintln!("skipped: the loader does not know the cooperative matrix query");
+            return;
+        };
+        let shapes = unsafe { cooperative::query_shapes(physical, query) };
+        eprintln!("cooperative matrix shapes: {}", shapes.len());
+        for shape in &shapes {
+            eprintln!(
+                "  {}x{}x{}  a={} b={} c={} result={} scope={} saturating={}",
+                shape.m_size,
+                shape.n_size,
+                shape.k_size,
+                cooperative::component_name(shape.a_type),
+                cooperative::component_name(shape.b_type),
+                cooperative::component_name(shape.c_type),
+                cooperative::component_name(shape.result_type),
+                cooperative::scope_name(shape.scope),
+                shape.saturating_accumulation != 0,
+            );
+        }
     }
 }

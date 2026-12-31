@@ -6270,6 +6270,41 @@ RoPE / 残差）走线程池，且调制不再每次分配并清零一个 200 MB
 `shaders/glsl/float_matmul_small.comp`、`shaders/glsl/float_matmul_tiled.comp`、
 `src/vulkan/ops.rs` 的 `record_transposed_float_matmul_rows`。
 
+### TODO-151 追加（2026-12-31）：tensor core 的账结清了 —— **驱动**这条路径在真实形状上不可用
+
+Wan 的 VAE 解码占默认档的最大一块（§4.102/§4.103），而它的两个大卷积已经是 1.9 T MAC/s
+（FP32 峰值的一小部分，带宽只有 2–7 GB/s ⇒ 不是带宽受限）⇒ 要再快只能换算术 ⇒ 唯一的
+候选是 tensor core。§4.104 把**数值**与**工具链**两关都算清了（数值：权重走 F16 舍入 ⇒
+成片 normalized_rmse 0.0054，门槛 0.03，余量 5.6×；工具链：glslang 不实现
+`GL_KHR_cooperative_matrix` ⇒ 要手写 SPIR-V）。
+
+**这一轮把工具链关打通了**（手写 SPIR-V 汇编 + `spirv-as`/`spirv-val`）：最小尖刺
+（16×16 的 F16 矩阵乘）设备上跑通且与主机**逐位一致**（max_abs = 0），设备报的 11 个形状里
+含 `16x16x16 a=f16 b=f16 c=f32 result=f32 scope=subgroup` ⇒ 形状正是卷积要的 ⇒
+「真 tensor core，不是软件模拟」（一次矩阵乘 ≤ 0.2 µs）。
+
+**但驱动这条路径有一个约五轮的上限，超过就死等**（fence 60 s 超时、GPU 96%）：卷积要
+27 个 tap × 24/12/6 个输入通道组 ⇒ 真实形状远超上限 ⇒ 即便绕过去，累加器在全局内存里
+往返的代价（stage3 约 37 GB）也比标量 kernel 整层的 209 ms 还贵 ⇒ **本轮不产生加速**。
+
+⇒ **要做的事（换驱动/换设备之前不用做）**：
+
+1. **在别的驱动上重试这条 kernel**：树里留了能力探针（`src/vulkan/cooperative.rs`、
+   `print_cooperative_matrix_shapes`）与逐位一致的尖刺
+   （`shaders/spirv/coop_gemm_f16.spvasm`、`cooperative_matrix_gemm_matches_the_host`）⇒
+   换一台机器先跑这两个测试；若尖刺过而「五轮」不成问题，卷积 kernel 的设计与三个坑
+   （链式算式的 id、tile 切法顺序、行边界的半个 tile）见
+   `docs/develop/COMPLETED_NOTES.md` §4.105。
+2. **别在没有确认驱动行为之前重写这条 kernel**：它一旦卡住是**不返回**，不是慢 ⇒ 每次实验
+   都要带 60 s 的 fence 超时与 GPU 空闲等待，否则后一次测量会被上一次的残留作业污染
+   （本轮踩过：GPU 占用 96% 的残留让「steps=1 也挂」的假象出现过一次）。
+3. **卷积这条线剩下的空间**在标量 kernel 自己：1.9 T MAC/s、带宽 2–7 GB/s ⇒ 延迟与占用率
+   受限 ⇒ 值得试的方向仍是「workgroup 数 / 每 workgroup 的 token 数 / 每轮吃多少输入
+   元素」这三个变量（§4.103 量过前两个，第三个只有一轮数据）。
+
+**关联**：TODO-151、`docs/develop/COMPLETED_NOTES.md` §4.102 / §4.103 / §4.104 / §4.105、
+`src/vulkan/cooperative.rs`、`shaders/spirv/coop_gemm_f16.spvasm`。
+
 ### TODO-153: 别的模型还没拿到「缓冲区跨调用复用」那一份收益 —— 先量，再改
 
 **状态**：⚠️ 待量。（2026-12-28 在 Wan2.1 设备路径那一轮收尾时带出）
