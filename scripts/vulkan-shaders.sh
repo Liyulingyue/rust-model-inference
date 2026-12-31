@@ -213,9 +213,17 @@ shader_names=(
     float_matmul_small_wide
     q8_matmul_cooperative_prefetch
 )
+# The shaders that are hand-assembled SPIR-V.
+#
+# The cooperative matrix extension is not implemented by the GLSL compiler,
+# so the kernel that uses it is written as SPIR-V assembly and assembled with
+# spirv-as. These shaders have no `.comp` source.
+spirv_shader_names=(
+    coop_gemm_f16
+)
 manifest="$root_dir/shaders/manifest.sha256"
 
-for tool in glslangValidator spirv-dis spirv-val spirv-opt; do
+for tool in glslangValidator spirv-dis spirv-val spirv-opt spirv-as; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
         exit 1
@@ -223,6 +231,12 @@ for tool in glslangValidator spirv-dis spirv-val spirv-opt; do
 done
 
 compile_shader() {
+    local name="$1"
+    if [[ " ${spirv_shader_names[*]} " == *" $name "* ]]; then
+        spirv-as --target-env vulkan1.1 \
+            "$root_dir/shaders/spirv/$name.spvasm" -o "$2" || return
+        return
+    fi
     glslangValidator -V --target-env vulkan1.1 \
         "$root_dir/shaders/glsl/$1.comp" -o "$2" || return
     if [[ "$1" == "sophon_audio" ]]; then
@@ -280,6 +294,9 @@ hash_files() {
     local files=()
     for name in "${shader_names[@]}"; do
         files+=("shaders/glsl/$name.comp" "shaders/bin/$name.spv")
+    done
+    for name in "${spirv_shader_names[@]}"; do
+        files+=("shaders/spirv/$name.spvasm" "shaders/bin/$name.spv")
     done
     files+=(shaders/glsl/*.glsl)
     if command -v sha256sum >/dev/null 2>&1; then
@@ -366,6 +383,9 @@ case "${1:-check}" in
         for name in "${shader_names[@]}"; do
             compile_shader_or_keep "$name" "$root_dir/shaders/bin/$name.spv"
         done
+        for name in "${spirv_shader_names[@]}"; do
+            compile_shader "$name" "$root_dir/shaders/bin/$name.spv"
+        done
         (cd "$root_dir" && hash_files) >"$manifest"
         ;;
     check)
@@ -388,6 +408,16 @@ case "${1:-check}" in
                 spirv-val --target-env vulkan1.1 "$rebuilt"
                 compare_spirv_modules "$rebuilt" "$checked_in"
             fi
+        done
+        for name in "${spirv_shader_names[@]}"; do
+            checked_in="$root_dir/shaders/bin/$name.spv"
+            rebuilt="$temp_dir/$name.spv"
+            spirv-val --target-env vulkan1.1 "$checked_in"
+            check_workgroup_limit "$checked_in"
+            check_workgroup_memory "$checked_in"
+            compile_shader "$name" "$rebuilt"
+            spirv-val --target-env vulkan1.1 "$rebuilt"
+            compare_spirv_modules "$rebuilt" "$checked_in"
         done
         ;;
     *)

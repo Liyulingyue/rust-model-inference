@@ -1,0 +1,112 @@
+; SPIR-V
+; Version: 1.3
+; Generator: 0 (Khronos)
+; Bound: 60
+; Schema: 0
+;
+; A hand-assembled cooperative matrix multiply: a sixteen by sixteen matrix of
+; half precision floats times another one, with the product accumulated in
+; single precision.
+;
+; The cooperative matrix extension is not implemented by the GLSL compiler
+; this repository uses, so the instruction is issued here instead: the
+; multiply is one `OpCooperativeMatrixMulAddKHR`, and the shapes it accepts
+; are the ones the device reports.
+;
+; The matrices live in the arena. The arena is bound four times, once per
+; binding, so the half precision view and the single precision view are two
+; bindings of the same bytes: the halves are read through the first and the
+; product is written through the second.
+;
+; The push constants give the three offsets, in words of the arena for the
+; halves and for the singles alike.
+
+OpCapability Shader
+OpCapability Float16
+OpCapability StorageBuffer16BitAccess
+OpCapability CooperativeMatrixKHR
+OpCapability VulkanMemoryModel
+OpCapability VulkanMemoryModelDeviceScope
+OpExtension "SPV_KHR_cooperative_matrix"
+OpExtension "SPV_KHR_16bit_storage"
+OpExtension "SPV_KHR_vulkan_memory_model"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 32 1 1
+OpName %main "main"
+OpDecorate %variable_halves DescriptorSet 0
+OpDecorate %variable_halves Binding 0
+OpDecorate %variable_singles DescriptorSet 0
+OpDecorate %variable_singles Binding 1
+OpDecorate %push Block
+OpDecorate %block_halves Block
+OpDecorate %block_singles Block
+OpDecorate %arena_halves ArrayStride 2
+OpDecorate %arena_singles ArrayStride 4
+OpMemberDecorate %block_halves 0 Offset 0
+OpMemberDecorate %block_singles 0 Offset 0
+OpMemberDecorate %push 0 Offset 0
+OpMemberDecorate %push 1 Offset 4
+OpMemberDecorate %push 2 Offset 8
+
+%void = OpTypeVoid
+%func = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%halves = OpTypeFloat 16
+%singles = OpTypeFloat 32
+%zero_halves = OpConstant %halves 0
+%zero_singles = OpConstant %singles 0
+%const_zero = OpConstant %uint 0
+%const_one = OpConstant %uint 1
+%const_two = OpConstant %uint 2
+%const_sixteen = OpConstant %uint 16
+; The scope of the matrices: the subgroup.
+%const_subgroup = OpConstant %uint 3
+; The use of a matrix: the A operand, the B operand, the accumulator.
+%const_use_a = OpConstant %uint 0
+%const_use_b = OpConstant %uint 1
+%const_use_accumulator = OpConstant %uint 2
+; The memory layout: the rows of the matrix are contiguous.
+%const_row_major = OpConstant %uint 0
+
+%matrix_a = OpTypeCooperativeMatrixKHR %halves %const_subgroup %const_sixteen %const_sixteen %const_use_a
+%matrix_b = OpTypeCooperativeMatrixKHR %halves %const_subgroup %const_sixteen %const_sixteen %const_use_b
+%matrix_accumulator = OpTypeCooperativeMatrixKHR %singles %const_subgroup %const_sixteen %const_sixteen %const_use_accumulator
+
+%arena_halves = OpTypeRuntimeArray %halves
+%block_halves = OpTypeStruct %arena_halves
+%pointer_block_halves = OpTypePointer StorageBuffer %block_halves
+%pointer_halves = OpTypePointer StorageBuffer %halves
+%arena_singles = OpTypeRuntimeArray %singles
+%block_singles = OpTypeStruct %arena_singles
+%pointer_block_singles = OpTypePointer StorageBuffer %block_singles
+%pointer_singles = OpTypePointer StorageBuffer %singles
+%push = OpTypeStruct %uint %uint %uint
+%pointer_push = OpTypePointer PushConstant %push
+%pointer_push_word = OpTypePointer PushConstant %uint
+
+%variable_halves = OpVariable %pointer_block_halves StorageBuffer
+%variable_singles = OpVariable %pointer_block_singles StorageBuffer
+%variable_push = OpVariable %pointer_push PushConstant
+
+%main = OpFunction %void None %func
+%entry = OpLabel
+%push_base = OpAccessChain %pointer_push_word %variable_push %const_zero
+%push_first = OpAccessChain %pointer_push_word %variable_push %const_one
+%push_second = OpAccessChain %pointer_push_word %variable_push %const_two
+%a_word = OpLoad %uint %push_base
+%b_word = OpLoad %uint %push_first
+%c_word = OpLoad %uint %push_second
+; The halves are two to a word, so the word offset is doubled for them.
+%a_half = OpShiftLeftLogical %uint %a_word %const_one
+%b_half = OpShiftLeftLogical %uint %b_word %const_one
+%a_pointer = OpAccessChain %pointer_halves %variable_halves %const_zero %a_half
+%b_pointer = OpAccessChain %pointer_halves %variable_halves %const_zero %b_half
+%a = OpCooperativeMatrixLoadKHR %matrix_a %a_pointer %const_row_major %const_sixteen
+%b = OpCooperativeMatrixLoadKHR %matrix_b %b_pointer %const_row_major %const_sixteen
+%empty = OpCompositeConstruct %matrix_accumulator %zero_singles
+%product = OpCooperativeMatrixMulAddKHR %matrix_accumulator %a %b %empty
+%c_pointer = OpAccessChain %pointer_singles %variable_singles %const_zero %c_word
+OpCooperativeMatrixStoreKHR %c_pointer %product %const_row_major %const_sixteen
+OpReturn
+OpFunctionEnd

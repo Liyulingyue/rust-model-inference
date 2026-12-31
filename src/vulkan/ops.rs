@@ -264,6 +264,12 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
 /// arena, instead of staging it in shared memory first.
 const ATTENTION_ONLINE_MULTI_F16_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/attention_online_multi_f16.spv");
+/// The cooperative matrix multiply, hand-assembled as SPIR-V.
+///
+/// The GLSL compiler this repository uses does not implement the
+/// cooperative matrix extension, so the kernel that issues the matrix
+/// instruction is written as SPIR-V assembly (`shaders/spirv`).
+const COOP_GEMM_F16_SHADER: &[u8] = include_bytes!("../../shaders/bin/coop_gemm_f16.spv");
 const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
 /// The cooperative Q8_0 kernel that issues the weight read before it stages
@@ -514,6 +520,10 @@ const ATTENTION_ONLINE_MULTI_F16: usize = Q8_MATMUL_COOPERATIVE_PREFETCH + 1;
 const Q4_K_MATMUL_COOPERATIVE_DIRECT: usize = ATTENTION_ONLINE_MULTI_F16 + 1;
 /// The cooperative Q5_K kernel without the shared-memory staging.
 const Q5_K_MATMUL_COOPERATIVE_DIRECT: usize = Q4_K_MATMUL_COOPERATIVE_DIRECT + 1;
+/// The cooperative matrix multiply, hand-assembled as SPIR-V.
+///
+/// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
+const COOP_GEMM_F16: usize = Q5_K_MATMUL_COOPERATIVE_DIRECT + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -1100,6 +1110,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "attention_online_multi_f16",
     "q4_k_matmul_cooperative_direct",
     "q5_k_matmul_cooperative_direct",
+    "coop_gemm_f16",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1360,6 +1371,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     ATTENTION_ONLINE_MULTI_F16_SHADER,
     Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
     Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
+    COOP_GEMM_F16_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -4592,6 +4604,13 @@ pub(crate) struct Conv3dRuntime {
 /// The weights of a workgroup are read once, so a wider tile of tokens
 /// reads them fewer times; the shader and the dispatch have to agree on the
 /// numbers, so they live here.
+///
+/// The tile's token count cannot grow past four token groups: the shader
+/// picks a lane's tokens with `4 * (tg + 4 * q)`, and that is only a
+/// bijection while there are four groups (eight groups make two pairs of
+/// lanes write the same tokens and leave the others unwritten). A wider
+/// tile needs `4 * (tg * (TN / 4) + q)` in the shader's read and its write,
+/// and it measured slower anyway (see COMPLETED_NOTES).
 const CONV3D_CHANNELS: usize = 64;
 const CONV3D_TOKENS: usize = 64;
 
@@ -5949,6 +5968,127 @@ mod video_gpu_tests {
         }
     }
 
+    /// The device's cooperative matrix multiply, against the host's.
+    ///
+    /// The kernel is hand-assembled SPIR-V: it multiplies two sixteen by
+    /// sixteen matrices of half precision floats and accumulates the product
+    /// in single precision, which is the shape the device reports it can
+    /// multiply. The host's product is computed from the same halves, so
+    /// the two agree to the last bit of the accumulator.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn cooperative_matrix_gemm_matches_the_host() {
+        use crate::ops::float::{f16_to_f32, f32_to_f16};
+        const N: usize = 16;
+        // The spike needs the cooperative matrix feature and the Vulkan
+        // memory model, and the memory model changes how the driver
+        // compiles every shader on the device. The models' device leaves
+        // both alone, so the spike gets a device of its own.
+        let context = crate::vulkan::VulkanContext::new_with_diagnostics(true).unwrap();
+        let context = &context;
+        let mut cursor = 0;
+        let a_region = region(&mut cursor, N * N * 2).unwrap();
+        let b_region = region(&mut cursor, N * N * 2).unwrap();
+        let c_region = region(&mut cursor, N * N * 4).unwrap();
+        let ops = Qwen3Ops::new_with_size(context, cursor, 1).unwrap();
+        if !context.coop_gemm_compiled() {
+            // The device cannot build the spike (no cooperative matrix
+            // extension, or a driver that refuses the module). The device
+            // path is unaffected: the slot holds a placeholder.
+            eprintln!("the device has no cooperative matrix spike: skipping");
+            return;
+        }
+        // Values that are exactly representable in half precision, so the
+        // host's product is the device's product.
+        let a: Vec<f32> = (0..N * N).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+        let b: Vec<f32> = (0..N * N).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+        let pack = |values: &[f32]| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(values.len() * 2);
+            for pair in values.chunks(2) {
+                let low = f32_to_f16(pair[0]);
+                let high = f32_to_f16(pair.get(1).copied().unwrap_or(0.0));
+                bytes.extend_from_slice(&low.to_le_bytes());
+                bytes.extend_from_slice(&high.to_le_bytes());
+            }
+            bytes
+        };
+        ops.write_bytes(a_region, &pack(&a)).unwrap();
+        ops.write_bytes(b_region, &pack(&b)).unwrap();
+
+        let push = [
+            (a_region.offset / 4) as u32,
+            (b_region.offset / 4) as u32,
+            (c_region.offset / 4) as u32,
+        ];
+        let mut commands = TokenCommands::begin(ops.context).unwrap();
+        // The same multiply many times over, so the marginal cost of one
+        // multiply is what the timing shows.
+        let repeats: u32 = std::env::var("RMI_COOP_GEMM_REPEATS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        for _ in 0..repeats {
+            // No barrier between the repeats: the cost of the multiply is
+            // what is being measured.
+            ops.record_linear_dispatch_inner(
+                &commands,
+                COOP_GEMM_F16,
+                ops.arena_bindings,
+                &push,
+                [1, 1, 1],
+                false,
+            );
+        }
+        commands.host_reads_arena();
+        let started = std::time::Instant::now();
+        commands.submit_and_wait().unwrap();
+        eprintln!(
+            "cooperative matrix gemm took {:?} for {repeats} multiplies",
+            started.elapsed()
+        );
+        let actual = ops.read_f32(c_region, N * N).unwrap();
+
+        let ah: Vec<f32> = a.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect();
+        let bh: Vec<f32> = b.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect();
+        let mut worst = 0.0f32;
+        for row in 0..N {
+            for column in 0..N {
+                let expected: f32 = (0..N).map(|k| ah[row * N + k] * bh[k * N + column]).sum();
+                let got = actual[row * N + column];
+                worst = worst.max((got - expected).abs());
+            }
+        }
+        eprintln!("cooperative matrix gemm max_abs={worst}");
+        assert!(worst < 1e-3, "cooperative matrix product is wrong: {worst}");
+    }
+
+    /// The models' device does not carry the spike's two features.
+    ///
+    /// The spike is a diagnostic, and the two features it needs are
+    /// device-wide: the memory model changes how the driver compiles every
+    /// shader on the device. So the device the models run on leaves both
+    /// alone, and the diagnostic device turns them on when the device can
+    /// do the instructions at all. Without this the claim would only be a
+    /// sentence in a document, and the 1.2 path once did enable the memory
+    /// model on the models' device whatever the claim said.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_models_device_leaves_the_spikes_features_off() {
+        let models = crate::vulkan::VulkanContext::new().unwrap();
+        assert!(!models.cooperative_matrix_enabled());
+        assert!(!models.vulkan_memory_model_enabled());
+
+        let diagnostic = crate::vulkan::VulkanContext::new_with_diagnostics(true).unwrap();
+        assert_eq!(
+            diagnostic.cooperative_matrix_enabled(),
+            diagnostic.supports_cooperative_matrix()
+        );
+        assert_eq!(
+            diagnostic.vulkan_memory_model_enabled(),
+            diagnostic.supports_vulkan_memory_model()
+        );
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_float_projection_preserves_range_and_partial_tiles() {
@@ -7027,6 +7167,7 @@ pub(crate) fn build_operator_pipelines(
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
                 || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
+                || (index == COOP_GEMM_F16 && !context.cooperative_matrix_enabled())
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -7072,7 +7213,13 @@ pub(crate) fn build_operator_pipelines(
     // kernel instead.
     let f32_small_wide_fits =
         operators[FLOAT_MATMUL_SMALL_WIDE].as_ptr() == FLOAT_MATMUL_SMALL_WIDE_SHADER.as_ptr();
+    // The cooperative matrix spike is optional as well: a device without
+    // the extension gets the placeholder, and the spike's test declines.
+    let coop_gemm_fits = operators[COOP_GEMM_F16].as_ptr() == COOP_GEMM_F16_SHADER.as_ptr();
     let mut tiled_q4_k = false;
+    // The cooperative matrix spike is optional too: a device whose driver
+    // cannot build it keeps the ordinary pipelines.
+    let mut coop_gemm = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -7095,10 +7242,13 @@ pub(crate) fn build_operator_pipelines(
                 if index == Q4_K_WEIGHT_ONLY_TILED {
                     tiled_q4_k = true;
                 }
+                if index == COOP_GEMM_F16 {
+                    coop_gemm = true;
+                }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED {
+                if index != Q4_K_WEIGHT_ONLY_TILED && index != COOP_GEMM_F16 {
                     unsafe {
                         // These pipelines were built here and are not in the
                         // device cache yet, so this failure has to release them.
@@ -7130,6 +7280,7 @@ pub(crate) fn build_operator_pipelines(
     }
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     context.set_f32_small_wide_compiled(f32_small_wide_fits);
+    context.set_coop_gemm_compiled(coop_gemm_fits && coop_gemm);
     Ok(pipelines)
 }
 
@@ -7778,6 +7929,15 @@ impl<'a> Qwen3Ops<'a> {
 
     /// The caller has finished any previous GPU reads of this range. Unlike
     /// a staged transfer, an in-place write can run under the submission guard.
+    /// Write raw bytes into a region of the arena.
+    ///
+    /// The half precision kernels need their operands in the arena's own
+    /// bytes rather than as F32 values, so the host packs them itself.
+    pub(crate) fn write_bytes(&self, region: ArenaRegion, data: &[u8]) -> Result<(), VulkanError> {
+        self.byte_word(region, data.len(), "host write")?;
+        self.write_mapped_bytes(region, data)
+    }
+
     fn write_mapped_bytes(&self, region: ArenaRegion, data: &[u8]) -> Result<(), VulkanError> {
         if self.staging.is_some()
             || self.arena.mapped.is_null()
@@ -19223,6 +19383,7 @@ mod tests {
                 "q5_k_matmul_cooperative_direct",
                 Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
             ),
+            (COOP_GEMM_F16, "coop_gemm_f16", COOP_GEMM_F16_SHADER),
         ];
 
         for (index, name, shader) in operators {
@@ -25285,8 +25446,9 @@ mod tests {
             OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_F16],
             "attention_online_multi_f16"
         );
-        // The unstaged K-quant kernels are appended after that, so the tail of
-        // the table is those two.
+        // The unstaged K-quant kernels are appended after that, and the
+        // cooperative matrix spike after them, so the tail of the table is
+        // those three.
         assert_eq!(
             Q4_K_MATMUL_COOPERATIVE_DIRECT,
             ATTENTION_ONLINE_MULTI_F16 + 1
@@ -25295,7 +25457,7 @@ mod tests {
             Q5_K_MATMUL_COOPERATIVE_DIRECT,
             Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
         );
-        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 2);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q4_K_MATMUL_COOPERATIVE_DIRECT],
             "q4_k_matmul_cooperative_direct"
@@ -25304,6 +25466,16 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q5_K_MATMUL_COOPERATIVE_DIRECT],
             "q5_k_matmul_cooperative_direct"
         );
+        // The cooperative matrix multiply is the last operator: it is
+        // hand-assembled SPIR-V, because the GLSL compiler does not
+        // implement the extension it needs.
+        assert_eq!(
+            ATTENTION_ONLINE_MULTI_F16,
+            Q4_K_MATMUL_COOPERATIVE_DIRECT - 1
+        );
+        assert_eq!(COOP_GEMM_F16, Q5_K_MATMUL_COOPERATIVE_DIRECT + 1);
+        assert_eq!(COOP_GEMM_F16, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(OPERATOR_SHADER_NAMES[COOP_GEMM_F16], "coop_gemm_f16");
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
 
