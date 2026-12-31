@@ -252,6 +252,19 @@ pub struct VulkanContext {
     /// offer. A device that cannot has to run the small F32 kernel instead,
     /// and this flag keeps that fact out of the arenas.
     f32_small_wide_compiled: AtomicBool,
+    /// Whether the device can run cooperative matrix instructions.
+    ///
+    /// The spike that uses them is one of the operator pipelines, and it is
+    /// built for every device up front: a device whose driver cannot build
+    /// it has to keep the ordinary pipelines instead of losing the device
+    /// path, so the slot takes a placeholder and this flag says so.
+    cooperative_matrix: bool,
+    /// Whether the device built the cooperative matrix spike.
+    ///
+    /// The spike is a diagnostic, not a production kernel: a device that
+    /// cannot build it runs everything else as usual, and the spike's test
+    /// declines instead of failing.
+    coop_gemm_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -702,6 +715,8 @@ impl VulkanContext {
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
                             f32_small_wide_compiled: AtomicBool::new(false),
+                            cooperative_matrix: candidate.cooperative_matrix,
+                            coop_gemm_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -774,6 +789,21 @@ impl VulkanContext {
     /// `shaderFloat64`. Devices without it run the fast (F32) tier instead.
     pub(crate) fn supports_shader_float64(&self) -> bool {
         self.shader_float64
+    }
+
+    /// Whether the device can run cooperative matrix instructions.
+    pub(crate) fn supports_cooperative_matrix(&self) -> bool {
+        self.cooperative_matrix
+    }
+
+    /// Whether the device built the cooperative matrix spike.
+    pub(crate) fn coop_gemm_compiled(&self) -> bool {
+        self.coop_gemm_compiled.load(Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the cooperative matrix spike.
+    pub(crate) fn set_coop_gemm_compiled(&self, compiled: bool) {
+        self.coop_gemm_compiled.store(compiled, Ordering::Relaxed);
     }
 
     pub(crate) fn validate_qwen3_core_contract(&self) -> Result<(), String> {

@@ -5980,7 +5980,13 @@ mod video_gpu_tests {
         let b_region = region(&mut cursor, N * N * 2).unwrap();
         let c_region = region(&mut cursor, N * N * 4).unwrap();
         let ops = Qwen3Ops::new_with_size(context, cursor, 1).unwrap();
-
+        if !context.coop_gemm_compiled() {
+            // The device cannot build the spike (no cooperative matrix
+            // extension, or a driver that refuses the module). The device
+            // path is unaffected: the slot holds a placeholder.
+            eprintln!("the device has no cooperative matrix spike: skipping");
+            return;
+        }
         // Values that are exactly representable in half precision, so the
         // host's product is the device's product.
         let a: Vec<f32> = (0..N * N)
@@ -7128,6 +7134,7 @@ pub(crate) fn build_operator_pipelines(
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
                 || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
+                || (index == COOP_GEMM_F16 && !context.supports_cooperative_matrix())
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -7173,7 +7180,13 @@ pub(crate) fn build_operator_pipelines(
     // kernel instead.
     let f32_small_wide_fits =
         operators[FLOAT_MATMUL_SMALL_WIDE].as_ptr() == FLOAT_MATMUL_SMALL_WIDE_SHADER.as_ptr();
+    // The cooperative matrix spike is optional as well: a device without
+    // the extension gets the placeholder, and the spike's test declines.
+    let coop_gemm_fits = operators[COOP_GEMM_F16].as_ptr() == COOP_GEMM_F16_SHADER.as_ptr();
     let mut tiled_q4_k = false;
+    // The cooperative matrix spike is optional too: a device whose driver
+    // cannot build it keeps the ordinary pipelines.
+    let mut coop_gemm = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -7196,10 +7209,13 @@ pub(crate) fn build_operator_pipelines(
                 if index == Q4_K_WEIGHT_ONLY_TILED {
                     tiled_q4_k = true;
                 }
+                if index == COOP_GEMM_F16 {
+                    coop_gemm = true;
+                }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED {
+                if index != Q4_K_WEIGHT_ONLY_TILED && index != COOP_GEMM_F16 {
                     unsafe {
                         // These pipelines were built here and are not in the
                         // device cache yet, so this failure has to release them.
@@ -7231,6 +7247,7 @@ pub(crate) fn build_operator_pipelines(
     }
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     context.set_f32_small_wide_compiled(f32_small_wide_fits);
+    context.set_coop_gemm_compiled(coop_gemm_fits && coop_gemm);
     Ok(pipelines)
 }
 
