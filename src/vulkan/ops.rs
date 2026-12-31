@@ -20896,6 +20896,55 @@ mod tests {
         }
     }
 
+    /// A device upload that succeeds is not a fallback, and a host upload
+    /// never is one: the counter the probes read means what it says.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn only_a_device_upload_that_fell_back_counts() {
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(super::GpuWeightFormat::Q8_0, 1024, 1024);
+        let before = context.device_upload_fallbacks();
+        let host = unsafe { context.upload_static(&weight) }.unwrap();
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before,
+            "a host upload is host memory by construction, not a fallback"
+        );
+        let device = unsafe { context.upload_device_static(&weight) }.unwrap();
+        // A device with room for 1 MB takes the device heap. A device whose
+        // heap is full would take the fallback, and the assertion below is
+        // what says so rather than letting a probe read a tie as a result.
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before,
+            "the device heap is full: the device upload fell back to host memory"
+        );
+        unsafe { context.destroy_completed_buffers(&[host, device]) }.unwrap();
+    }
+
+    /// Print which memory a probe's weight ended up in.
+    ///
+    /// A host-visible buffer is system memory on a discrete GPU, so a kernel
+    /// that reads it crosses PCIe -- and the numbers look exactly the same as
+    /// the device-memory ones. An explicit `upload_static` is host memory by
+    /// construction; a device upload falls back to host memory when the device
+    /// heap is full, and only the fallback counter says so. A probe that does
+    /// not say which one it measured cannot be read.
+    fn report_weight_basis(
+        context: &crate::vulkan::VulkanContext,
+        before: u64,
+        device_upload: bool,
+    ) {
+        let basis = if !device_upload {
+            "host memory (upload_static)"
+        } else if context.device_upload_fallbacks() > before {
+            "HOST memory (the device heap was full, so the upload fell back)"
+        } else {
+            "device memory"
+        };
+        eprintln!("[GPU] probe weight: {basis}");
+    }
+
     /// Time the cooperative Q4_K kernel's two ways of reading the activation.
     fn kquant_cooperative_staging(format: super::GpuWeightFormat, width: usize, outputs: usize) {
         use super::*;
@@ -20909,7 +20958,9 @@ mod tests {
         // The weight goes into device memory: a host-visible buffer is
         // system memory on a discrete GPU, so the kernel would read the
         // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
         let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
         // The activation is the Q8_K one the K-quant kernels read: one byte
         // per element, and one F32 scale per 256-element block.
@@ -21078,7 +21129,9 @@ mod tests {
         // The weight goes into device memory: a host-visible buffer is
         // system memory on a discrete GPU, so the kernel would read the
         // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
         let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21274,6 +21327,7 @@ mod tests {
         let mut baseline: Option<Vec<f32>> = None;
         let native_buffer = unsafe { context.upload_static(&native) }.unwrap();
         let transposed_buffer = unsafe { context.upload_static(&transposed) }.unwrap();
+        report_weight_basis(context, 0, false);
         let native_bindings = ops
             .bind_weight_buffers(&[native_buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21454,6 +21508,7 @@ mod tests {
         ops.write_f32(layout.q8, &packed).unwrap();
         ops.write_f32(layout.scales, &scales).unwrap();
         let buffer = unsafe { context.upload_static(&transposed) }.unwrap();
+        report_weight_basis(context, 0, false);
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         for (name, chunk_rows) in [
@@ -21570,7 +21625,9 @@ mod tests {
         // The weight goes into device memory: a host-visible buffer is
         // system memory on a discrete GPU, so the kernel would read the
         // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
         let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::F16])
             .unwrap();
@@ -21632,7 +21689,9 @@ mod tests {
         // The weight goes into device memory: a host-visible buffer is
         // system memory on a discrete GPU, so the kernel would read the
         // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
         let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21750,11 +21809,25 @@ mod tests {
                 let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
                 ops.write_f32(layout.q8, &packed).unwrap();
                 ops.write_f32(layout.scales, &scales).unwrap();
+                let before_basis = context.device_upload_fallbacks();
                 let buffer = if basis == "host" {
                     unsafe { context.upload_static(&weight) }.unwrap()
                 } else {
                     unsafe { context.upload_device_static(&weight) }.unwrap()
                 };
+                // The whole point of this probe is that the two arms differ
+                // in **memory**, so an arm that did not get the memory it
+                // asked for measures nothing: a full device heap would put
+                // both arms in host memory and the comparison would report a
+                // tie that is really the bus's.
+                if basis == "device" {
+                    assert_eq!(
+                        context.device_upload_fallbacks(),
+                        before_basis,
+                        "the device arm fell back to host memory: the device heap is full,                          so this probe cannot measure the basis it exists to measure"
+                    );
+                }
+                report_weight_basis(context, before_basis, basis == "device");
                 let bindings = ops
                     .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
                     .unwrap();
@@ -21835,7 +21908,9 @@ mod tests {
             // The weight goes into device memory: a host-visible buffer is
             // system memory on a discrete GPU, so the kernel would read the
             // weight over PCIe and the number would be the bus's.
+            let before_basis = context.device_upload_fallbacks();
             let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+            report_weight_basis(context, before_basis, true);
             let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
             // The activation is one byte per element with one F32 scale per
             // 256 elements. The kernel only reads them, and the timing does
@@ -22035,7 +22110,9 @@ mod tests {
         // The weight goes into device memory: a host-visible buffer is
         // system memory on a discrete GPU, so the kernel would read the
         // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
         let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
