@@ -32,7 +32,10 @@ def main():
     from vision_oracle import official_classes, load_module
 
     root = args.root.resolve()
-    snapshot = json.loads(Path(__file__).with_name("snapshots.json").read_text(encoding="utf-8"))["vela3-fast-vision"]
+    # The manifest moved into the crate: the runtime embeds it, so it has to
+    # ship with src/, not with the oracle tooling under tools/.
+    manifest = Path(__file__).resolve().parents[3] / "src" / "models" / "vela3" / "snapshots.json"
+    snapshot = json.loads(manifest.read_text(encoding="utf-8"))["vela3-fast-vision"]
     for name, expected in snapshot["source_sha256"].items():
         actual = hashlib.sha256((root / name).read_bytes()).hexdigest()
         if actual != expected:

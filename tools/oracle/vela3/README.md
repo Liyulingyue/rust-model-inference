@@ -1,6 +1,6 @@
 # Vela3 Oracle
 
-参考为六个 ModelScope 包附带的 Python 实现及其固定 d3 版本。源码 SHA256、权重大小与哈希见 [snapshots.json](snapshots.json)，实际结果见 [verification.json](verification.json)。模型、临时 trace 和大数组不提交到 Git。
+参考为六个 ModelScope 包附带的 Python 实现及其固定 d3 版本。源码 SHA256、权重大小与哈希见 [snapshots.json](../../../src/models/vela3/snapshots.json)，实际结果见 [verification.json](verification.json)。模型、临时 trace 和大数组不提交到 Git。
 
 Native 只调用已有 Rust 算子。Python 依赖仅运行只读 Oracle，安装在仓库 `.venv`：Torch 2.9.1、Transformers 5.19.0、torchvision 0.24.1、numpy 2.5.3、Pillow 13.0.0、safetensors、accelerate、SciPy。`accelerate` 满足官方 CPU `device_map` 加载要求，SciPy 供官方 box 连通区域解码使用。
 
