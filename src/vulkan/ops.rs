@@ -5951,6 +5951,70 @@ mod video_gpu_tests {
             .is_err());
     }
 
+    /// The narrow tile and the wide tile have to agree bit for bit.
+    ///
+    /// The host picks the narrow tile when the output has four channels or
+    /// fewer, so a convolution with three output channels runs on the
+    /// narrow one and a convolution with five runs on the wide one. The
+    /// two tiles accumulate in the same order, so the channels they share
+    /// have to come out identical, to the last bit.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn video_gpu_conv3d_tiles_agree_bit_for_bit() {
+        use crate::ops::nn::Conv3dSpec;
+        let context = crate::vulkan::leaked_test_context();
+        let shape = [2, 3, 4, 9];
+        let kernel = [3usize, 3, 3];
+        let spec = Conv3dSpec {
+            padding: [1, 1, 2],
+            ..Default::default()
+        };
+        // The weight of the first three channels, and then the same three
+        // channels plus two more: the wide tile covers sixty-four channels
+        // and the narrow one four.
+        let weights: Vec<f32> = (0..5 * 2 * 27).map(|i| (i as f32 * 0.31).cos()).collect();
+        let bias: Vec<f32> = (0..5).map(|i| i as f32 * 0.01).collect();
+        let input: Vec<f32> = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let mut outputs = Vec::new();
+        for out_c in [3usize, 5] {
+            let wshape = [out_c, 2, kernel[0], kernel[1], kernel[2]];
+            let weight = &weights[..out_c * 2 * 27];
+            let bias = &bias[..out_c];
+            let out_shape = crate::ops::nn::conv3d_output_shape(shape, wshape, spec).unwrap();
+            let len: usize = out_shape.iter().product();
+            let mut runtime =
+                Conv3dRuntime::new(context, [input.len(), weight.len(), len, out_c]).unwrap();
+            let mut output = vec![0.0; len];
+            runtime
+                .forward(
+                    &input,
+                    weight,
+                    Some(bias),
+                    &mut output,
+                    shape,
+                    wshape,
+                    out_shape,
+                    spec,
+                )
+                .unwrap();
+            outputs.push(output);
+        }
+        let narrow = &outputs[0];
+        let wide = &outputs[1];
+        let plane = narrow.len() / 3;
+        for channel in 0..3 {
+            for index in 0..plane {
+                assert_eq!(
+                    narrow[channel * plane + index],
+                    wide[channel * plane + index],
+                    "channel {channel} index {index}: the two tiles disagree"
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_conv3d_matches_cpu_padding_stride_and_partial_tiles() {
