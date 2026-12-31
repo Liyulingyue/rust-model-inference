@@ -7060,25 +7060,53 @@ dispatch 序列（`dump_dispatch_log`，Qwen3 文本路以前只 dump 计数、�
 | logits 拷贝（993 KB） | 0.02 ms |
 | 主机上的贪心采样（扫 248320 个 f32） | 0.13 ms |
 
-⇒ **GPU 只跑 2.9 ms，权重流量 17.8 GB/s，而核在同样的形状上能跑 145 GB/s**
-⇒ **瓶颈不是字节，是 dispatch 的个数与每次的固定开销**（一次 dispatch = 一次
-`cmd_bind_pipeline` + 一次 `cmd_bind_descriptor_sets` + 一次 push constant +
-一次 `cmd_dispatch` + 一次全屏障）。
-
 ⇒ **事实一那个 15.1 ms/token 现在解释通了**：它是**旧设备路径**的数（那时 784 个
 dispatch/token、没有 pairs 核、权重还在 PCIe 上读）。**pairs 核 + 设备内存之后
-同一个模型是 6.6 ms/token**（Q4_K_M，113–135 t/s）⇒ **比事实一那个数快 2.3×**。
+同一个模型是 6.6–7.8 ms/token**（Q4_K_M，113–135 t/s）⇒ **比事实一那个数快 2–2.3×**。
 
-**这给「下一刀」指了方向**（不是这条 PR 的范围）：
+##### 更正（2026-12-31 当天）：**第一版的「GPU 只跑 2.9 ms」是算错了**
 
-① **去掉重复的量化**（Q/K/V 共享一次量化）⇒ 每 token 少 56 个 dispatch（18%）；
-② **一次提交覆盖多层**（`layers_per_submission` 现在是 `usize::MAX`，但每 token
-一次提交仍要等 310 个 dispatch 全部跑完才继续）⇒ 与本文件开头那条
-「一次提交覆盖多层」是同一件事；
-③ **屏障按依赖收窄**（本文件里那条「每次 dispatch 后面都跟一次全屏障」）——
-310 次屏障/token，而投影之间其实没有依赖（Q/K/V 彼此独立）。
+那 2.9 ms 是**把 fence 等的时间除以全部 335 次提交**算出来的 ⇒ 而 **326 次提交是
+加载期的权重上传**（每个权重一次 transfer 提交）⇒ 那些提交几乎不做事，
+把它们平均进去就把 decode 的 GPU 时间摊薄了 30 倍。
 
-⇒ **一条新的待办**（见下面「每 token 310 个 dispatch」那条）。
+**正确的数**：**decode 期间只有 10 次提交**（每 token 一次，28 层一次提交）
+⇒ 用两次运行相减（`--max-tokens 1` 与 `--max-tokens 40`）：
+
+| | 提交数 | fence 等总计 |
+|---|---:|---:|
+| 加载 + 1 个 token | 326 | 118.9 ms |
+| 加载 + 40 个 token | 335 | 185.1 ms |
+| **差（39 个 token）** | **9** | **66.2 ms** |
+
+⇒ **GPU 执行 ≈ 7.4 ms/token**（不是 2.9）⇒ **decode 的时间基本上全在 GPU 上**
+⇒ 权重流量 = 263 MB ÷ 7.4 ms = **35 GB/s**。
+
+##### 瓶颈是什么：**核读冷权重的速率**
+
+`the_kernel_rate_over_a_cold_weight`（新加的探针）**轮着读 8 个不同的矩阵**
+（每个 0.6–4.7 MB，总量远超 L2）—— 这就是模型读每一层的样子：
+
+| 形状 | 热（同一个矩阵，连读 64 次） | 冷（8 个矩阵轮着） | 差 |
+|---|---:|---:|---:|
+| Q4_K 1024×1024 | 57 GB/s | **37 GB/s** | 1.54× |
+| Q4_K 3072×1024 | 72 | **44** | 1.64× |
+| Q4_K 3072×8192 | 134 | 128 | 1.05× |
+| Q5_K 1024×1024 | 62 | **41** | 1.51× |
+| Q5_K 3072×1024 | 99 | **55** | 1.80× |
+| Q5_K 3072×8192 | 131 | 131 | 1.00× |
+
+**模型的投影就在这些形状上**（Q 1024→2048、K/V 1024→1024、attn_out 1024→1024、
+gate_up 1024→6144、down 3072→1024）⇒ **模型实测的 35 GB/s ≈ 核读冷权重的
+37–44 GB/s** ⇒
+
+⇒ **模型已经跑在核读冷权重的速率上** ⇒ **瓶颈不是字节总量，也不是 dispatch 的
+个数，而是「一个冷的矩阵要多久读完」**（核的访存模式：每个 workgroup 读 16 个
+输出列的块，跨列的步长很大 ⇒ DRAM 的行命中率低；而且工作集小 ⇒ 并发读不够，
+打不满带宽）。
+
+⇒ **「去掉重复的量化」量了：不是答案**（见下面那条待办）⇒ **下一刀在访存模式上**，
+不在 dispatch 的个数上。
 
 #### 事实十五：**探针现在说得出权重落在哪种内存里**（2026-12-31）
 
@@ -7146,7 +7174,7 @@ transposed 在设备内存，两臂根本不可比；这两个探针两臂都在
 - **row 核能填满显存**（96 GB/s，7 倍），但**填不满是因为屏障**：
   屏障把上一次 dispatch 的权重读**排干**了，下一次 dispatch 只能从空的
   内存管线起步。换成 arena 范围的 buffer barrier 只从 365 µs 降到 323 µs
-  ⇒ **排干是驱动的屏障语义给的，不是范围给���**（`RMI_VULKAN_BARRIER=arena`）。
+  ⇒ **排干是驱动的屏障语义给的，不是范围给的**（`RMI_VULKAN_BARRIER=arena`）。
 - **cooperative 核不被屏障影响**（403 vs 404 µs）⇒ 它**自己就填不满**：
   一次 dispatch 2048 个 workgroup 也不够把 DRAM 打满。
 
@@ -7925,35 +7953,82 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       `src/vulkan/ops.rs` 的 `dense_kquant_decode_kernel` /
       `enable_dense_paired_k_quants` / `kquant_decode_kernel`、
       `shaders/glsl/k_pairs.glsl`。
-- [ ] **每 token 310 个 dispatch，其中 141 个是重复的量化 —— 这是 decode 现在的瓶颈**
-      **（2026-12-31 从事实十六拆出来。）**
+- [ ] **核读一个冷矩阵只有 37–44 GB/s（DRAM 能给 448）—— 访存模式是 decode 真正的瓶颈**
+      **（2026-12-31 从事实十六与「每 token 310 个 dispatch」那两条拆出来。）**
+      **问题**：事实十六量出来的事实：
+      * **模型实测 35 GB/s**（263 MB 的权重 ÷ 7.4 ms 的 GPU 执行）；
+      * **核读冷矩阵只有 37–44 GB/s**（`the_kernel_rate_over_a_cold_weight`：8 个矩阵
+        轮着读，总量远超 L2）⇒ **模型已经跑在核的冷读速率上**；
+      * **同一个核读热矩阵（连读 64 次，权重在 L2 里）是 57–134 GB/s** ⇒ 差的不是
+        带宽，是**访存模式**；
+      * **DRAM 的峰值是 448 GB/s** ⇒ 37–44 只占 **8–10%**。
+      ⇒ **「decode 只跑到显存的 10%」（事实一）这个说法今天有了机制**：不是字节
+      总量不够，也不是 dispatch 的个数（去掉 9% 的 dispatch 量了，0% 收益）⇒
+      **是每个 workgroup 的访存模式**。
+      **机制（读 `shaders/glsl/k_pairs.glsl`）**：一个 workgroup 管 **16 个输出列**，
+      每个 lane 处理一个列 ⇒ **同一时刻读的是 16 个相距很远的位置**（列间距 =
+      一个输出行的全部块）⇒ DRAM 每次要开很多行 ⇒ **行命中率低**；而且**工作集小**
+      （一个投影 0.6–4.7 MB）⇒ **并发读不够**，打不满带宽。
+      **要做的**（按可能性排序，**每一步都要量**）：
+      ① **让一个 workgroup 读连续的字节**：把「16 个输出列 × 一个块」改成
+      「一个输出列 × 16 个块」⇒ 访存变成顺序的 ⇒ **但那会改核的布局**
+      （`k_pairs.glsl` 的 `column` 计算与 `input_pair` 的打包都跟着变）
+      ⇒ **这是要改 shader 的** ⇒ **门禁是那条逐位对拍**
+      （`the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit`）**加上
+      `src/vulkan/kquant_parity.rs` 的转写表**（`k_pairs` 的 F32 次序在里面）；
+      ② **加大工作集**：一次 dispatch 读多个矩阵（⇒ 权重打包得更连续）
+      ⇒ 与「一次提交覆盖多层」那条是同一件事的两面；
+      ③ **换核**：Q8_0 的 transposed 布局（`q8_matmul_transposed.comp`）就是
+      **为了连续读而重排的** ⇒ **K-quant 没有 transposed 布局** ⇒ 也许那才是
+      K-quant 缺的布局（与「Q2_K / Q3_K 按字读权重」那条是同一类：布局跟着权重走）。
+      **验收**：冷读速率（`the_kernel_rate_over_a_cold_weight`）上到 **100 GB/s 以上**
+      ⇒ 端到端 t/s 相应上升，**输出逐字节相同**。
+      **风险**：① 改 shader ⇒ **要有可复现的工具链**
+      （`scripts/vulkan-shaders.sh update` + `shaders/manifest.sha256`，manifest 保持 LF）
+      ⇒ **本机没有那个工具链** ⇒ **先在别的机器上做**，或者先做 ②/③。
+      **关联**：本文件里事实十四、事实十六（含当天的更正）、「每 token 310 个
+      dispatch」那条、事实一、`shaders/glsl/k_pairs.glsl`、
+      `src/vulkan/kquant_parity.rs`。
+- [x] **每 token 310 个 dispatch，其中 141 个是重复的量化 —— 做了，量了：不是答案**（2026-12-31）
+      **（2026-12-31 从事实十六拆出来；**当天就量完了：改动是对的，输出逐字节相同，
+      但端到端**没有收益** ⇒ 原因见下 ⇒ 这条待办的**前提是错的**，真正的瓶颈在
+      访存模式上，不在 dispatch 的个数上**。）**
       **问题**：事实十六量出来：**Qwen3-0.6B 的每个 decode token 有 310 个 dispatch**
-      （28 层 × 11 + 2），**141 个是 `quantize_q8_k`**。而 **GPU 只跑 2.9 ms/token**
-      （权重流量 17.8 GB/s，核在同样形状上能跑 145 GB/s）⇒ **瓶颈是 dispatch 的个数，
-      不是字节**。
-      **最显然的一处浪费**：**Q、K、V 三个投影读同一个激活，却各自量化了一遍**
-      （dispatch log 里是连续三个 `quantize_q8_k grid=4x1x1`）⇒ 每层多 2 个量化
-      ⇒ **每 token 多 56 个 dispatch（18%）**。
-      **要做的**：
-      ① **一次量化喂多个投影**：`record_weight_matmul_rows` 现在每次都自己量化
-      （`src/vulkan/ops.rs` 的 `record_weight_matmul_rows_inner`）。要让它能复用
-      上一次的量化结果 —— 仓库里**已经有这个机制**（`GpuMatmulMode::PreQuantized`
-      与 `record_prequantized_q8k_matmul_rows`），只是稠密路径没用它
-      ⇒ **把 Q/K/V 与 gate/up 的量化提到投影组外面，量化一次喂三个/两个**；
-      ② **门禁**：量化结果**逐字节相同**（同一个核、同一份输入 ⇒ 那不是数值问题，
-      是「少录几个 dispatch」的问题 ⇒ 门禁是「输出逐字节相同」+「dispatch 数少了
-      N 个」）；
-      ③ **量**：端到端 t/s（Qwen3-0.6B Q4_K_M 与 Q5_K_M，两个档交替，各 7 遍取
-      中位数），**输出逐字节相同**；
-      ④ **顺带**：311 → 255 个 dispatch 之后，**屏障的占比会更高** ⇒ 下一刀是
-      「屏障按依赖收窄」（本文件里那条）或「一次提交覆盖多层」。
-      **风险**：**末位不变**（量化是确定性的，同一个输入同一个核 ⇒ 同样的字节）⇒
-      没有数值风险；真正的风险是**复用错了区域**（Q/K/V 用同一个输入，但
-      **投影的输出区域不同** ⇒ 量化输出共用、投影输出分开写）。
-      **关联**：本文件里事实十六、本文件里「Vulkan 的每次 dispatch 后面都跟一次
-      全屏障」那条、本文件里「一次提交覆盖多层」那条、`src/vulkan/ops.rs` 的
-      `record_weight_matmul_rows_inner` / `record_prequantized_q8k_matmul_rows`、
-      `src/vulkan/dense.rs` 的 `record_weights`。
+      （28 层 × 11 + 2），**141 个是 `quantize_q8_k`**。而 **Q、K、V 三个投影读同一个
+      激活，却各自量化了一遍**（dispatch log 里是连续三个 `quantize_q8_k grid=4x1x1`）。
+      **要做的**：让 Q/K/V 与 gate/up 共享一次量化 —— 仓库里**已经有这个机制**
+      （`record_shared_input_projections`，MiniCPM5 的 MoE 路径在用），稠密路径没用它。
+      **做了**：`record_shared_input_projections` 加了 Q8_K 的两个区域参数
+      （`q8k` / `q8k_scales`），稠密路径的 split 投影组（Q/K/V、gate/up）改走它
+      ⇒ **每层从 11 个 dispatch 降到 9 个**（4 个量化 + 4 个投影 + 1 个 silu）
+      ⇒ **每 token 282 个（原 310）**，**输出逐字节相同**。
+      **量了**（Qwen3-0.6B Q4_K_M，128 token，两个档**交替**跑、各 7 遍取中位数，
+      `RMI_VULKAN_DENSE_SHARED_QUANTIZE=0|1`）：
+
+      | 档 | 中位数 | 7 遍 |
+      |---|---:|---|
+      | 每投影各量化一次 | 131.2 t/s | 116.3–135.1 |
+      | 共享一次量化 | 132.0 t/s | 127.2–137.0 |
+
+      ⇒ **+0.6%，在散布之内**（两个档的 7 遍范围大幅重叠）⇒ **省 28 个
+      dispatch/token（9%）换不到时间** ⇒ **dispatch 的固定开销不是瓶颈**。
+      ⇒ **默认关**（`RMI_VULKAN_DENSE_SHARED_QUANTIZE=1` 才开 ✓）—— 与仓库里
+      `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT` 那条「微基准赢了 15%、端到端是平手、
+      所以默认关」的先例同形。
+      ⇒ 这与事实十六的更正一致：**GPU 执行约 7.4 ms/token**（不是 2.9），
+      **模型已经跑在核读冷权重的速率上**（35 GB/s vs 核的 37–44 GB/s）⇒
+      **下一刀在访存模式上**（每个 workgroup 读 16 个输出列的块，跨列步长大 ⇒
+      DRAM 的行命中率低；工作集小 ⇒ 并发读不够）。
+      ⇒ **这条待办结案**：机制做对了（少 9% 的 dispatch），但那不是瓶颈 ⇒
+      **默认关**。**留下的**：`RMI_VULKAN_DENSE_SHARED_QUANTIZE=0|1` 这个开关
+      （0 = 每投影各量化一次，1 = 共享）与 `record_shared_input_projections` 的
+      K-quant 支持留在仓库里 —— 前者是复现那个测量用的，后者让别的走同一条路的
+      模型能用（MoE 那条已经在用了）。
+      **关联**：本文件里事实十六（含当天的更正）、本文件里「Vulkan 的每次 dispatch
+      后面都跟一次全屏障」那条、`src/vulkan/ops.rs` 的
+      `record_shared_input_projections` / `record_selected_weight_matmul_rows_inner`、
+      `src/vulkan/dense.rs` 的 `record_weight_group_shared`。
+
 - [ ] **两个布局探针（native / transposed / split）还在 PCIe 上量 —— 事实五与事实七要在设备内存上重测**
       **（2026-12-31 从事实十五拆出来。）**
       **问题**：`q8_layouts_and_kernels`（`q8_decode_shapes_layouts_and_kernels`）与
