@@ -111,7 +111,7 @@ AMD/Apple 驱动、以及 CPU 侧与 pinned Oracle 的文本对拍（它的 Orac
 就不逐位一致（TODO-046），而这套漂移在这些架构的纯文本路径上已经被接受。实测也确认
 图像路径的差异与文本路径同源（见下），所以"拒绝图像"只是把一个已存在的漂移藏起来。
 
-**实测**（2026-11-10，本机 Linux x86_64 + NVIDIA L20，`release-fast --features vulkan`，
+**实测**（2026-11-10，本机 Linux x86_64 + NVIDIA Ada Lovelace 架构机器，`release-fast --features vulkan`，
 8 线程，F16 KV）：
 
 | 请求 | CPU | Vulkan | 说明 |

@@ -578,7 +578,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`DenseVulkanSession::truncate` → `commit_state.truncate`，现成的回退原语）再回退
       主机影子；`restore_kv_prefix` 仍限主机（设备行只有设备前向写得动）。JEV 的
       `PassForwards` 改成**常驻 session**：一个 pass 结束后 session 留着它的行，下一个
-      pass 回到公共前缀、只前向尾部。实测（L20，Qwen3-0.6B-Q8_0，10 KiB context，
+      pass 回到公共前缀、只前向尾部。实测（Ada Lovelace 架构机器，Qwen3-0.6B-Q8_0，10 KiB context，
       4 题）：每题 9.7 s → **0.25 s**（K=4 总 39 s → 10.4 s），「每 pass 从空缓存重来」
       的告警消失。契约与教训见 COMPLETED_NOTES §4.67。
       (4) **只在相邻两个 pass 之间共用**：换 mode 就换 system prompt，prompt 从第一个
@@ -1105,7 +1105,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       lib / bin / 集成 / examples / Python 全在跑；⑤「单轮全量回归不作回归判定」已写进
       [`OPTIMIZATION.md`](OPTIMIZATION.md)。完整记录与教训见
       [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.25。
-      **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA L20）。
+      **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA Ada Lovelace 架构机器）。
       本机（无独显）与 CI（lavapipe）都复现不出来；作者本机 2026-12-08 连跑 8 轮也没
       复现。⇒ 在拿到样本之前，这一条**不能算结案**。
 
@@ -1136,7 +1136,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **需要复核**：
       - **需要在有独显的机器上复核 `dots::vocoder::tests::q8_convolution_…` 那次失败** ——
         本机（Intel 核显 + lavapipe，**无独显**）与 CI（lavapipe）都复现不出来；当年的
-        环境是 **48 核 + NVIDIA L20**。复核方式：在那台机器上对**未改动的提交**连跑
+        环境是 **48 核 + NVIDIA Ada Lovelace 架构机器**。复核方式：在那台机器上对**未改动的提交**连跑
         `cargo test --locked --features vulkan --lib` ≥ 10 轮，逐轮记录失败集合，看那条
         测试是否复现。**在此之前，「它的成因未知」这条结论本身也只是「本机未复现」。**
       - **需要在有独显的机器上复核「qwen3 那条的解释」** —— 那条结论来自 **git 考古**
@@ -1163,7 +1163,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 且**通过**；
       不设 ⇒ **失败**。
       ⇒ [`VULKAN.md`](VULKAN.md) 记的「在生产规模下与 host 逐位一致」目前只在作者的
-      NVIDIA L20 上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
+      NVIDIA Ada Lovelace 架构机器上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
       （候选：shader 的 fused multiply-add 与 host 链的舍入顺序不同——与
       `VULKAN.md` 里「数学等价写法差 1 ulp 也会破坏位对齐」那条同类）。
       **待办**：① 定位这 1 ULP 的来源（先对 host 链与 shader 的 FMA / 除法写法）；
@@ -1176,7 +1176,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         **lavapipe** 两个 ICD，发散可能与实现有关。复核方式：在独显（NVIDIA/AMD）上跑
         同一条测试，看发散是「Intel 核显特有」还是「通用」。
       - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
-        那句话很可能**只在作者的 NVIDIA L20 上验过**，在别的设备上从未被检验过
+        那句话很可能**只在作者的 NVIDIA Ada Lovelace 架构机器上验过**，在别的设备上从未被检验过
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
@@ -4521,7 +4521,7 @@ let host_writes_early = self.ops.staging.is_none();
 
 ### TODO-081: aarch64 的 Q2_K/Q3_K/Q6_K —— 剩 TODO-082 结案后仍留的测试缺口
 
-Q2_K / Q3_K / Q6_K 已修复并验证（2026-12-07，x86_64 + NVIDIA L20 实测；aarch64 侧
+Q2_K / Q3_K / Q6_K 已修复并验证（2026-12-07，x86_64 + NVIDIA Ada Lovelace 架构机器实测；aarch64 侧
 由构造保证）：三个格式各定一份「规范顺序」，CPU 内核与 GPU shader 全部对齐，Q6_K 的
 `push[14]` 可移植模式删除。三份规范顺序与「标量顺序」的浮点尾部见
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §1.4。
