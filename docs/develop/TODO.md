@@ -6731,6 +6731,43 @@ Q2_K **不慢**（19 µs，与 Q4_K 的 row 核一样）⇒ 「Q3_K 的 row 核�
 ⇒ 嫌疑是 **784 次 dispatch 的固定开销**（每次 ~14 µs 就够 11 ms）或注意力 / KV
 那一侧 ⇒ **这是下一个该量的东西**，不是这条 PR 的范围。
 
+#### 事实十五：**探针现在说得出权重落在哪种内存里**（2026-12-31）
+
+事实十四那条修法（探针改用 `upload_device_static`）有一个**静默的失效模式**：
+`upload_device_static_filled_staged` 在独显上先分配 staging buffer 再分配设备
+buffer，**`alloc_device_buffer` 返回 `OutOfMemory` 时它直接拿 staging buffer
+（host 可见）当设备 buffer 返回，不报错也不打印** ⇒ 显存被占满的机器上，探针会
+**量回 PCIe 上的数**，而输出与量对了的时候一模一样。
+
+**现在**：
+
+① **退回被计数，并且第一次会说**：`ComputeCounters` / `ComputeStats` 新增
+`device_upload_fallbacks`（`context.device_upload_fallbacks()` 读它）；
+进程里第一次退回打一行
+（`[GPU] Device memory is full: a {bytes}-byte upload fell back to host memory, ...`）
+⇒ **模型那条路也一起覆盖了**（权重上传走的是同一个函数 ⇒ 一个显存装不下权重的
+模型以前只是慢，现在会说）。
+② **每个探针都标出自己量的是哪种内存**（`report_weight_basis`）：
+`[GPU] probe weight: device memory` / `host memory (upload_static)` /
+`HOST memory (the device heap was full, so the upload fell back)`
+⇒ 八个探针的上传点都有（六个设备内存的 + 两个仍走 `upload_static` 的 +
+basis 探针的两臂）。
+③ **basis 探针的设备臂是硬门**：它存在的意义就是「两臂的**内存**不同」，所以
+设备臂一旦退回 host 内存就 `assert` 失败（否则两臂都在系统内存里，它会报一个
+其实是总线的平手）。
+④ **计数器的语义有测试**：`only_a_device_upload_that_fell_back_counts`（需设备）
+——成功的设备上传不计、host 上传不计（host 上传本来就是 host 内存，不是退回）。
+
+**顺手查出来的**（**下一条待办**）：**还有两个计时探针在用 `upload_static`**
+——`q8_layouts_and_kernels`（`q8_decode_shapes_layouts_and_kernels`）与
+`q8_chunked_dispatch`，两个都是**布局**探针（native / transposed / split）。
+它们现在会诚实标出 `host memory`，但**这意味着事实五（「仓库里已有的 transposed
+布局在 decode 上没有收益」）与事实七（「split 布局量过了，不赢」）是在 PCIe 上量的**
+⇒ 两臂都过 PCIe 时，「布局」那点差别可能被总线盖住 ⇒ **要在设备内存上重量**。
+（这跟 #520/#522 查词表投影时抓到的那个是同一类：那一次是 native 在 host、
+transposed 在设备内存，两臂根本不可比；这两个探针两臂都在 host，可比但都被
+总线盖住。）
+
 #### 事实四：**同步要分两种核看**（2026-12-16 补测）
 
 同一个形状、同一个屏障，只换核（`q8_decode_shapes_layouts_and_kernels`，
@@ -7410,6 +7447,20 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       **关联**：本文件里事实十四、本文件里「查清 decode 走哪个核」那条、
       `src/vulkan/ops.rs` 的 `kquant_decode_kernel` / `enable_paired_k_quants`、
       `shaders/glsl/k_pairs.glsl`。
+- [ ] **两个布局探针（native / transposed / split）还在 PCIe 上量 —— 事实五与事实七要在设备内存上重测**
+      **（2026-12-31 从事实十五拆出来。）**
+      **问题**：`q8_layouts_and_kernels`（`q8_decode_shapes_layouts_and_kernels`）与
+      `q8_chunked_dispatch` 仍用 `upload_static` 上传权重 ⇒ **两臂都在系统内存里，
+      核都是过 PCIe 读的**（它们现在会标 `host memory (upload_static)`）。
+      事实五「仓库里已有的 transposed 布局在 decode 上**没有**收益」与事实七
+      「split 布局量过了，不赢」就是从它们来的 ⇒ **两臂都被总线盖住时，布局那点
+      差别可能量不出来**。
+      **要做的**：把这两个探针的权重改成 `upload_device_static`（两臂都改，保持可比）
+      ⇒ 重跑 ⇒ **若结论变了，事实五 / 事实七要跟着改**；若没变，就把「在设备内存上
+      也不赢」写进去（那才是能用的结论）。
+      **验收**：两张表在设备内存上重列，结论与现在的逐条对照写清楚。
+      **关联**：本文件里事实五、事实七、事实十四、事实十五；
+      `src/vulkan/ops.rs` 的 `q8_layouts_and_kernels` / `q8_chunked_dispatch`。
 - [ ] **Q2_K / Q3_K 的 row 核按字读权重（把块对齐到 4 字节）** ——
       **（2026-12-30 从上一条拆出来：上一条量出来的「慢在哪」指向这里。）**
       **问题**：Q3_K 的 row 核**每块 96 次按字节读**权重（`hm[32]` + `qs_b[64]`），
