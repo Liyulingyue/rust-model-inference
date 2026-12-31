@@ -99,11 +99,8 @@ impl Shape {
 }
 
 /// `PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`.
-pub(crate) type ShapeQuery = unsafe extern "system" fn(
-    vk::PhysicalDevice,
-    *mut u32,
-    *mut Shape,
-) -> vk::Result;
+pub(crate) type ShapeQuery =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut Shape) -> vk::Result;
 
 /// Load the query for the device's shapes.
 ///

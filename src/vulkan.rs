@@ -4515,9 +4515,9 @@ mod tests {
             return;
         };
         let physical = context._physical_device;
-        let Some(query) = (unsafe {
-            cooperative::load_shape_query(&context.entry, context.instance.handle())
-        }) else {
+        let Some(query) =
+            (unsafe { cooperative::load_shape_query(&context.entry, context.instance.handle()) })
+        else {
             eprintln!("skipped: the loader does not know the cooperative matrix query");
             return;
         };
