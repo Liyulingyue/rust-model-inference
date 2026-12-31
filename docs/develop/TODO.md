@@ -1304,11 +1304,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
       时间戳 marker、占位符 ID），再更新模型列表。
 
-- [ ] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — 16 MiB 输入可解码成
-      64 Mi 像素；`Blend` 为整图分配约 1 GiB，单渲染 slot + `spawn_blocking` 没有
-      timeout，极端长宽比可产生数万 tile。先决定 HTTP 专用上限/超时，再保留 CLI 的
-      64 Mi。详见 [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
-
 - [ ] **Kandinsky ImageSR：未接入设备投影 stale 检查** — upstream 已给
       `LinearExecutor` 增加 `enable_device_check()`，ImageSR 的 DiT/VAE executor 没有
       调用；attention 有 sampled CPU 检查，projection 没有同类保护。评估 strict
@@ -4700,32 +4695,6 @@ F32 输入，语义上就是 prepared/weight-only，已有设备路径。I2_S �
 **关联**：`src/models/bitnet/forward.rs`、`src/models/bitnet/slot.rs`、
 `src/models/bitnet/qwen3_arch.rs`、`src/models/bitnet/gemma3_arch/forward.rs`、
 `src/ops/kernel/i2_s.rs`、`src/vulkan/ops/trellis.rs`（专用路径的模板）。
-
-### TODO-091: Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时
-
-**现状**（2026-12-08 审阅 `c94af0e9`）：`Options::dimensions` 允许最多
-`64 * 1024 * 1024` 输出像素（`src/models/diffusion/kandinsky_imagesr/mod.rs`）。
-`Blend` 为整幅输出分配 `sums`（3 × f32）和 `weights`（f32），64 Mi 输出约
-768 MiB + 256 MiB；再加上输入 RGB、最终 PNG、模型和 VAE 中间激活，单请求峰值
-很容易超过 1 GiB。
-
-HTTP 侧只限制编码输入 16 MiB（`src/app/image_upscale.rs`），但 16 MiB PNG 可以
-解码成 64 Mi 像素；`generation_slot` 只有一个，`spawn_blocking` 没有 timeout，
-客户端断开后任务仍会继续。面积上限也不限制长宽比，`64 Mi × 1` 会产生约 8.7 万
-个 1024 tile。验证记录中 314×226 已经需要 403 s，1028×452 需要 1320 s；64 Mi
-输出会是数小时到数十小时级别。
-
-**待做**：
-
-1. 决定 HTTP 专用上限：建议低于 64 Mi（例如 16 Mi 或 32 Mi），同时限制单边尺寸
-   和最大 tile 数；CLI 可以保留 64 Mi。
-2. 在 tile 循环之间支持取消或请求级 timeout；客户端断开时不要继续占用唯一的
-   generation slot。
-3. 补边界测试：16 MiB 输入 + 超大输出、极端长宽比、超时/取消、429 与 400。
-4. 更新 `docs/usage/kandinsky-imagesr.md` 和 server 说明，写清 HTTP 的实际上限。
-
-**验收**：超出 HTTP 上限的请求在进入 VAE/DiT 前被拒绝；长任务可取消或有明确
-timeout；文档不再把 CLI 和 HTTP 的 64 Mi 混为一谈。
 
 ### TODO-092: Kandinsky ImageSR：未接入设备投影 stale 检查
 
