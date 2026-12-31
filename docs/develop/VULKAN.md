@@ -199,6 +199,18 @@ host 可见 11.8 µs / 设备内存 9.1 µs（1.30×，小权重被 L2 缓存住
 395.7 µs / 27.5 µs（**14.4×**）。⇒ **探针一律用 `upload_device_static`**；
 `the_weight_memory_basis_of_a_probe`（需设备）把这个对照留在仓库里。
 
+⇒ **（2026-12-31：稠密 decode 现在走得到 pairs 核了，在实测过的设备上。）**
+`enable_dense_paired_k_quants()`（`src/vulkan/dense.rs` 与 `src/vulkan/qwen35.rs`
+各接一处）⇒ 单 token 行的 K-quant 投影按 `dense_kquant_decode_kernel` 选核：
+**RTX 3060 Ti 的 Q4_K / Q5_K / Q6_K 从 256 列起走 pairs**（实测每个形状都最快），
+**多行仍走共享规则**，**没量过的设备或格式一律不变**。
+`RMI_GPU_KQUANT_DENSE_PAIRS=0|1` 覆盖。**端到端**（Qwen3-0.6B，128 token，两个档
+交替跑各 7 遍取中位数）：**Q4_K_M 73.1 → 101.4 t/s（1.39×）、Q5_K_M 80.8 → 103.0
+（1.27×）**，**输出逐字节相同**；Q8_0 对照 1.05×（噪声底）。
+三道门：`the_dense_pairs_rule_is_the_table`（纯 CPU）、
+`the_dense_opt_in_selects_the_pairs_kernel`（需设备 + dispatch trace）、
+`the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit`（需设备）。
+
 ⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
 在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：
 **Q3_K 的 row 核比 Q4_K 的 row 核慢 1.9–2.4×、比「Q4_K 模型真正跑的那个

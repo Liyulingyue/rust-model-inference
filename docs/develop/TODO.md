@@ -7454,8 +7454,10 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       内层也能直接从字里取码 ⇒ **⇒ 另起一条 TODO（下面那条）。**
       **（数字的出处：TODO-150 事实十一那张表是 125H 核显的；上面这张是 RTX 3060 Ti
       的 ⇒ **两个设备都要看，别把一个设备的比值当另一个设备的。**）**
-- [ ] **让稠密模型的 decode 走得到 pairs 核 —— 设备内存下它在每个形状都最快**
-      **（2026-12-31 从事实十四拆出来。）**
+- [x] **让稠密模型的 decode 走得到 pairs 核 —— 设备内存下它在每个形状都最快**
+      **（2026-12-31 从事实十四拆出来；**2026-12-31 做了：Q4_K_M 的 decode
+      73.1 → 101.4 t/s（1.39×），Q5_K_M 80.8 → 103.0 t/s（1.27×），输出逐字节
+      相同**。）**
       **问题**：把探针的权重换成设备内存之后（事实十四那张表，RTX 3060 Ti，5 遍
       中位数），**pairs 核在这张表的每一个形状上都是最快的**：
 
@@ -7495,8 +7497,62 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       `RUST_GPU_TILED`）⇒ **别把两个开关缠在一起**。
       **验收**：Qwen3-0.6B Q4_K_M / Q5_K_M 的 decode t/s 提升，输出逐字节相同；
       探针上 pairs 仍是每个形状最快。
+
+      **做了的（2026-12-31）**：
+      ① **规则**：`dense_kquant_decode_kernel`（`src/vulkan/ops.rs`）——**单 token 行**
+      且设备在实测表里（`default_dense_pairs_columns`：3060 Ti 的 Q4_K / Q5_K / Q6_K
+      从 256 列起）就走 pairs；**多行仍走共享规则**（pairs 会把行配对，那是 MoE 模型
+      的路，稠密 prefill 的网格不是那个）；**没量过的设备或格式一律不变**。
+      `RMI_GPU_KQUANT_DENSE_PAIRS=0|1` 覆盖（0 = 处处走共享规则，1 = 任意宽度都走 pairs）。
+      ② **开关是新的一个字段**（`dense_paired_k`），**不是** `paired_k`：稠密模型没有
+      pair table，而专家那条路读的是 `paired_k` ⇒ 开稠密这个不会动 MoE 的专家 dispatch。
+      接在 `src/vulkan/dense.rs`（Qwen3 / Llama 那条会话）与 `src/vulkan/qwen35.rs`
+      （Qwen3.5 自己建 ops）两处。
+      ③ **门**（三道）：
+      * `the_dense_pairs_rule_is_the_table`（纯 CPU）——把上面那张表钉住，含
+        「没量过的设备不赚」与「Q2_K / Q3_K 没有 pairs 核」；
+      * `the_dense_opt_in_selects_the_pairs_kernel`（需设备 +
+        `RUST_GPU_DISPATCH_TRACE=2`）——**看 dispatcher 真的选了 `q{4,5,6}_k_pairs`**，
+        期望值读的是共享规则（不是第二份拷贝）；没有这道门，下面的逐位对拍在
+        「两边跑的是同一个核」时也会过；
+      * `the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit`（需设备）——
+        **稠密单行的 pairs 与现在 decode 跑的核逐位相同**（Q4_K / Q5_K / Q6_K ×
+        256 / 1024 / 4096 列，带一条「共享那一档必须真的算出了东西」的防空判）。
+        这道门是必须的：pairs 保的是**逐 slot 核**的 F32 次序（`kquant_parity` 钉住，
+        路由路径有设备测试），而稠密 decode 今天跑的是 **cooperative** 核 ⇒ 那是另一份
+        转写 ⇒ **不能拿路由那条对拍代替这一条**。
+      ④ **端到端**（RTX 3060 Ti，Vulkan 设备路径，贪心解码 128 token，**两个档交替**
+      跑、各 7 遍取 `Generation: X t/s` 的中位数；`RMI_GPU_KQUANT_DENSE_PAIRS=0`
+      是共享规则，`=1` 是 pairs）：
+
+      | 权重 | 共享规则 | pairs | 比值 | 7 遍里 pairs 赢了几遍 |
+      |---|---:|---:|---:|---:|
+      | Qwen3-0.6B **Q4_K_M** | 73.1 t/s | **101.4** | **1.39×** | **7/7** |
+      | Qwen3-0.6B **Q5_K_M** | 80.8 t/s | **103.0** | **1.27×** | **7/7** |
+      | Qwen3-0.6B Q8_0（对照，Q8_0 没有 pairs 核） | 50.2 | 52.9 | 1.05× | — |
+
+      ⇒ **输出逐字节相同**（三档都是同一段 35 字符）⇒ **pairs 保住了稠密 decode 的
+      归约次序**，这不是「换个核算得快一点」，是同一个结果的另一种走法。
+      ⇒ **Q8_0 那一行是噪声底**：那个格式没有 pairs 核，两个档跑的是同一段代码，
+      1.05× 就是这台机器的散布（共享那档自己 7 遍是 46.9–54.7）⇒ **1.27–1.39× 远在
+      噪声之外**。
+      ⑤ **没量的**：**Qwen3.5 那条路径接了同一个 opt-in，但本地只有 Q8_0 的
+      Qwen3.5-0.8B**（没有 K-quant 的 Qwen3.5 权重）⇒ **那条路径的端到端没量过**；
+      Qwen3.5 跑起来正常（29.6 t/s），只是 pairs 在那边没有被验证过收益。
+      **Q6_K** 在探针上 11 个形状赢 10 个，但**没有 Q6_K 的端到端权重** ⇒ 它的
+      默认值只有微基准支撑。
+
+      **顺手记一条探针的坑**（2026-12-31，**#526 已经做掉了**）：
+      `upload_device_static_filled_staged` 在**显存堆满**时（`alloc_device_buffer`
+      返回 `OutOfMemory`）会**直接把 staging buffer（host 可见）当设备 buffer 返回，
+      不报错也不打印** ⇒ **六个计时探针在显存被占满的机器上会静默量回 PCIe 上的数**，
+      而输出看起来一模一样。**#526 把这条关掉了**：退回被计数（进程里第一次会打
+      一行），每个探针上传后也标出自己量的是哪种内存 ⇒ 「量错了」和「量对了」不再
+      长得一样 ⇒ **量这张表之前先看那行标记**（`[GPU] probe weight: ...`）。
+
       **关联**：本文件里事实十四、本文件里「查清 decode 走哪个核」那条、
-      `src/vulkan/ops.rs` 的 `kquant_decode_kernel` / `enable_paired_k_quants`、
+      `src/vulkan/ops.rs` 的 `dense_kquant_decode_kernel` /
+      `enable_dense_paired_k_quants` / `kquant_decode_kernel`、
       `shaders/glsl/k_pairs.glsl`。
 - [ ] **两个布局探针（native / transposed / split）还在 PCIe 上量 —— 事实五与事实七要在设备内存上重测**
       **（2026-12-31 从事实十五拆出来。）**
