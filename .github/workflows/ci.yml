@@ -917,7 +917,9 @@ jobs:
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          cargo test --locked --features vulkan --lib vulkan_barrier_forms_cost_per_dispatch -- --ignored --nocapture --test-threads=1 | tee target/barrier-forms.log
+          # `2>&1`: the probe prints its numbers on stderr, and `--nocapture`
+          # lets them through, so the log has to take stderr as well.
+          cargo test --locked --features vulkan --lib vulkan_barrier_forms_cost_per_dispatch -- --ignored --nocapture --test-threads=1 2>&1 | tee target/barrier-forms.log
           grep -Fq "[barrier]" target/barrier-forms.log
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
