@@ -169,6 +169,7 @@ enum Channel {
     Text,
     Reasoning,
     Tool(String),
+    Boundary,
 }
 
 struct Parser {
@@ -247,6 +248,12 @@ impl ToolOutputParser for Parser {
                         break;
                     }
                     self.pending.drain(..END.len());
+                    self.channel = Channel::Boundary;
+                }
+                Channel::Boundary => {
+                    if self.pending.is_empty() {
+                        break;
+                    }
                     self.channel = Channel::Header;
                 }
             }
@@ -255,10 +262,12 @@ impl ToolOutputParser for Parser {
     }
 
     fn finish(&mut self) -> Result<String, String> {
-        if matches!(self.channel, Channel::Text) {
-            Ok(std::mem::take(&mut self.pending))
-        } else {
-            Ok(String::new())
+        match &self.channel {
+            Channel::Boundary | Channel::Reasoning => Ok(String::new()),
+            Channel::Text if self.pending.is_empty() => Ok(String::new()),
+            Channel::Text => Err("truncated Muse Glimmer message delimiter".into()),
+            Channel::Header => Err("truncated Muse Glimmer message header".into()),
+            Channel::Tool(_) => Err("truncated Muse Glimmer tool call".into()),
         }
     }
 }
@@ -344,5 +353,64 @@ mod tests {
             calls,
             [("weather".to_string(), json!({"city": "null", "count": 2}))]
         );
+    }
+
+    #[test]
+    fn finish_rejects_truncated_protocol_states() {
+        let parser = || Parser {
+            channel: Channel::Header,
+            pending: String::new(),
+        };
+
+        let mut header = parser();
+        assert!(header.finish().is_err());
+        header.push(" to=user", &HashMap::new(), false).unwrap();
+        assert!(header.finish().is_err());
+
+        let mut tool = parser();
+        let tools = HashMap::from([(
+            "weather".into(),
+            json!({"properties": {"city": {"type": "string"}}}),
+        )]);
+        tool.push(" to=weather<|message|><atem:function_calls>", &tools, true)
+            .unwrap();
+        assert!(tool.finish().is_err());
+
+        let mut delimiter = parser();
+        delimiter
+            .push(" to=user<|message|>answer<|eo", &HashMap::new(), false)
+            .unwrap();
+        assert!(delimiter.finish().is_err());
+
+        let mut next_header = parser();
+        next_header
+            .push(
+                " to=user<|message|>answer<|eom|><|start|>",
+                &HashMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(next_header.finish().is_err());
+    }
+
+    #[test]
+    fn finish_accepts_completed_messages_and_truncated_reasoning() {
+        let mut complete = Parser {
+            channel: Channel::Header,
+            pending: String::new(),
+        };
+        complete
+            .push(" to=user<|message|>answer<|eom|>", &HashMap::new(), false)
+            .unwrap();
+        assert_eq!(complete.finish().unwrap(), "");
+
+        let mut reasoning = Parser {
+            channel: Channel::Header,
+            pending: String::new(),
+        };
+        reasoning
+            .push(" to=self<|message|>unfinished", &HashMap::new(), false)
+            .unwrap();
+        assert_eq!(reasoning.finish().unwrap(), "");
     }
 }
