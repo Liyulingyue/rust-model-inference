@@ -22070,9 +22070,18 @@ mod tests {
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         let mut baseline: Option<Vec<f32>> = None;
-        let native_buffer = unsafe { context.upload_static(&native) }.unwrap();
-        let transposed_buffer = unsafe { context.upload_static(&transposed) }.unwrap();
-        report_weight_basis(context, 0, false);
+        // Both arms go into device memory: a host-visible buffer is system
+        // memory on a discrete GPU, so the kernels would read the weights
+        // over PCIe and the layout difference would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let native_buffer = unsafe { context.upload_device_static(&native) }.unwrap();
+        let transposed_buffer = unsafe { context.upload_device_static(&transposed) }.unwrap();
+        report_weight_basis(context, before_basis, true);
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before_basis,
+            "the device heap is full: the device upload fell back to host memory"
+        );
         let native_bindings = ops
             .bind_weight_buffers(&[native_buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -22252,8 +22261,17 @@ mod tests {
             .collect();
         ops.write_f32(layout.q8, &packed).unwrap();
         ops.write_f32(layout.scales, &scales).unwrap();
-        let buffer = unsafe { context.upload_static(&transposed) }.unwrap();
-        report_weight_basis(context, 0, false);
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&transposed) }.unwrap();
+        report_weight_basis(context, before_basis, true);
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before_basis,
+            "the device heap is full: the device upload fell back to host memory"
+        );
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         for (name, chunk_rows) in [
