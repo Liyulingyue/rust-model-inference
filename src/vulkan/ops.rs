@@ -4651,6 +4651,12 @@ impl Conv3dRuntime {
             f32_region(&mut cursor, capacity[2])?,
             f32_region(&mut cursor, capacity[3])?,
         ];
+        // The operators' pipelines are built the first time a dispatch asks
+        // for them, and which ones the device could build is only known
+        // then. So they are built here, where the runtime is made: a
+        // convolution that starts before the answer is known would pick the
+        // wide tile and keep it for the first call.
+        context.operator_pipelines()?;
         Ok(Self {
             ops: Qwen3Ops::new_with_size(context, cursor, 1)?,
             regions,
@@ -4693,7 +4699,12 @@ impl Conv3dRuntime {
         // than the wide tile covers: the wide tile would compute the rest
         // and throw them away, so the work would be a multiple of the
         // work that is wanted.
-        let narrow = output_shape[0] <= CONV3D_SMALL_CHANNELS;
+        //
+        // It is also optional: a device whose driver cannot build the
+        // narrow tile runs the wide one, which computes the same numbers
+        // and is only slower.
+        let narrow = output_shape[0] <= CONV3D_SMALL_CHANNELS
+            && self.ops.context.conv3d_tiled_small_compiled();
         let (pipeline, channels, tokens) = if narrow {
             (
                 CONV3D_TILED_SMALL,
@@ -6013,6 +6024,63 @@ mod video_gpu_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_narrow_convolution_tile_is_optional() {
+        use crate::ops::nn::Conv3dSpec;
+        // A device of its own: the narrow tile is optional, and the flag
+        // that says so belongs to the device, so a device that cannot
+        // build it must not turn it off for the others.
+        let context = Box::leak(Box::new(
+            crate::vulkan::VulkanContext::new().expect("Vulkan device required by this test"),
+        ));
+        let shape = [2, 3, 4, 9];
+        let kernel = [3usize, 3, 3];
+        let spec = Conv3dSpec {
+            padding: [1, 1, 2],
+            ..Default::default()
+        };
+        let wshape = [3usize, 2, kernel[0], kernel[1], kernel[2]];
+        let input: Vec<f32> = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let weight: Vec<f32> = (0..3 * 2 * 27).map(|i| (i as f32 * 0.31).cos()).collect();
+        let out_shape = crate::ops::nn::conv3d_output_shape(shape, wshape, spec).unwrap();
+        let len: usize = out_shape.iter().product();
+        let run = || {
+            let mut runtime =
+                Conv3dRuntime::new(context, [input.len(), weight.len(), len, 3]).unwrap();
+            let mut output = vec![0.0; len];
+            runtime
+                .forward(
+                    &input,
+                    &weight,
+                    None,
+                    &mut output,
+                    shape,
+                    wshape,
+                    out_shape,
+                    spec,
+                )
+                .unwrap();
+            output
+        };
+        let with_narrow = run();
+        assert!(
+            context.conv3d_tiled_small_compiled(),
+            "the device built the narrow tile"
+        );
+        // The device that cannot build the narrow tile runs the wide one,
+        // which computes the same numbers and only throws away the
+        // channels it does not need.
+        context.set_conv3d_tiled_small_compiled(false);
+        let without_narrow = run();
+        assert_eq!(
+            with_narrow, without_narrow,
+            "the wide tile must compute the same numbers as the narrow one"
+        );
     }
 
     #[test]
@@ -7337,10 +7405,16 @@ pub(crate) fn build_operator_pipelines(
     // The cooperative matrix spike is optional as well: a device without
     // the extension gets the placeholder, and the spike's test declines.
     let coop_gemm_fits = operators[COOP_GEMM_F16].as_ptr() == COOP_GEMM_F16_SHADER.as_ptr();
+    // The narrow convolution tile is optional in the same way: it serves
+    // only the convolutions whose output has few channels, and a device
+    // whose driver cannot build it runs the wide tile instead.
+    let conv3d_small_fits =
+        operators[CONV3D_TILED_SMALL].as_ptr() == CONV3D_TILED_SMALL_SHADER.as_ptr();
     let mut tiled_q4_k = false;
     // The cooperative matrix spike is optional too: a device whose driver
     // cannot build it keeps the ordinary pipelines.
     let mut coop_gemm = false;
+    let mut conv3d_small = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -7366,10 +7440,16 @@ pub(crate) fn build_operator_pipelines(
                 if index == COOP_GEMM_F16 {
                     coop_gemm = true;
                 }
+                if index == CONV3D_TILED_SMALL {
+                    conv3d_small = true;
+                }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED && index != COOP_GEMM_F16 {
+                if index != Q4_K_WEIGHT_ONLY_TILED
+                    && index != COOP_GEMM_F16
+                    && index != CONV3D_TILED_SMALL
+                {
                     unsafe {
                         // These pipelines were built here and are not in the
                         // device cache yet, so this failure has to release them.
@@ -7402,6 +7482,7 @@ pub(crate) fn build_operator_pipelines(
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     context.set_f32_small_wide_compiled(f32_small_wide_fits);
     context.set_coop_gemm_compiled(coop_gemm_fits && coop_gemm);
+    context.set_conv3d_tiled_small_compiled(conv3d_small_fits && conv3d_small);
     Ok(pipelines)
 }
 
