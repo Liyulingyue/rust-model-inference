@@ -96,6 +96,8 @@ pub struct CliOptions {
     pub vae: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub prompt: Option<String>,
+    pub translate: Option<String>,
+    pub latency_mode: Option<String>,
     pub lyrics: Option<String>,
     pub negative_prompt: Option<String>,
     pub chat_template: Option<String>,
@@ -128,6 +130,8 @@ pub struct CliOptions {
     /// `None` rides the upstream default of 12).
     pub ngram_lookup: Option<usize>,
     pub repetition_penalty: Option<f32>,
+    /// A missing or malformed value accepted by the legacy parser.
+    pub invalid_repetition_penalty: bool,
     pub steps: Option<usize>,
     /// FLUNG: stop a denoising block after this many unchanged argmax reads.
     pub stable_stop: Option<usize>,

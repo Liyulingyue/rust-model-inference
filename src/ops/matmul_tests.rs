@@ -976,6 +976,16 @@ fn neon_dot_f32_matches_ggml_four_accumulator_reduction() {
     );
 }
 
+#[test]
+fn kv_dot_retries_overflow_and_handles_a_short_tail() {
+    let x = [f32_to_f16(256.0); 32];
+    let y = [f32_to_f16(16.0); 32];
+    for n in [0, 17, 32] {
+        let result = crate::ops::dot_f16_kv(&x, &y, n);
+        assert!((result - n as f32 * 4096.0).abs() < 0.1);
+    }
+}
+
 /// The default NEON f16 dot accumulates in f32 (`FMLAL`), so on the same inputs
 /// it must sit far closer to an exact sum than the f16-accumulating form does.
 ///

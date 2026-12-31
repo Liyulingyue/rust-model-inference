@@ -9,6 +9,7 @@ mod stop;
 mod template_text_tests;
 mod think;
 pub mod tools;
+mod translations;
 mod video_input;
 
 use protocol::{Message, Request, SamplingSupport};
@@ -185,7 +186,6 @@ pub(crate) fn body_limit_bytes(context_length: usize) -> usize {
 pub(crate) const NO_TEXT_CONTEXT: usize = 0;
 
 /// The loaded model's context length, for the body ceiling.
-#[cfg(test)]
 fn context_length(state: &AppState) -> usize {
     state
         .model
@@ -210,6 +210,9 @@ pub(super) fn text_backend_routes(text: &TextBackend) -> Router<AppState> {
         let mut router = text_routes()
             .route("/v1/jev/score", post(template_jev_score))
             .route("/v1/jev/grouped", post(template_jev_grouped));
+        if crate::models::translation::supports(&text.arch) {
+            router = router.route("/v1/translations", post(translations::translate));
+        }
         if text.media.is_some() && crate::models::template_text::supports_media(&text.arch) {
             router = router
                 .route("/v1/jev/image", post(jev_image_score))
@@ -437,6 +440,20 @@ fn parse_request(
     let sampling = sampling_support(capability);
     let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
     request.top_k = request.top_k.or(capability.top_k);
+    if let Some(text) = text.filter(|t| generates && crate::models::translation::supports(&t.arch))
+    {
+        request.controls =
+            protocol::DecodeControls::parse(body, request.max_tokens, text.tokenizer.vocab_size())?;
+        request
+            .controls
+            .repetition_penalty
+            .get_or_insert(crate::models::translation::PENALTY);
+        if body.get("temperature").is_none_or(Value::is_null) {
+            request.temperature = crate::models::translation::TEMPERATURE;
+        }
+    } else if body.get("logit_bias").is_some_and(|v| !v.is_null()) {
+        log::debug!("logit_bias is unsupported by the local text server; field ignored");
+    }
     if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
         ocr::options(body, &mut request)?;
     }
@@ -1042,7 +1059,15 @@ fn generate(
                 .top_k
                 .or(runtime.ranked_sampling().top_k)
                 .unwrap_or_else(|| SamplingParams::default().top_k),
-            repetition_penalty: 1.0,
+            repetition_penalty: request.controls.repetition_penalty.unwrap_or(1.0),
+            min_tokens: request.controls.min_tokens.unwrap_or_default(),
+            logit_bias: request
+                .controls
+                .logit_bias
+                .iter()
+                .flatten()
+                .map(|(&id, &bias)| (id, bias))
+                .collect(),
             seed: request.seed,
         },
         images: prompt.images.clone(),
@@ -1385,6 +1410,7 @@ mod http_tests {
             top_p: None,
             top_k: None,
             seed: None,
+            controls: Default::default(),
             stream: false,
             include_usage: false,
             stop: vec![],
@@ -1422,6 +1448,7 @@ mod http_tests {
             top_p: None,
             top_k: None,
             seed: None,
+            controls: Default::default(),
             stream: true,
             include_usage: false,
             stop: vec![],

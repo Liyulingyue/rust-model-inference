@@ -246,7 +246,7 @@ F32.
 
 ### Device path on this host
 
-The same Q8_0 export was run on an NVIDIA L20 (46 GiB, driver-reported int8
+The same Q8_0 export was run on an NVIDIA Ada Lovelace machine (46 GiB, driver-reported int8
 dot product and shader f16 support), pinned to card 1 with `RMI_VK_DEVICE=1`,
 with `--compute vulkan` and with `--compute auto`. Both compute modes print
 `backend=partial arch=thx02`: the eligible projections and the verified

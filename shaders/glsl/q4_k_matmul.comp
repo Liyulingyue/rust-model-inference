@@ -29,6 +29,8 @@ shared int input_q8[256];
 
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count; uint slot = gl_WorkGroupID.z % pc.group_count;
+    // Dense projections can use the spare expert slot for blockwise reduction.
+    bool blockwise = pc.expert_count == 0u && pc.expert_slot == 1u;
     uint expert_slot = pc.expert_slot;
     bool per_slot_activation = expert_slot == 0xfffffffeu;
     bool all_expert_slots = expert_slot >= 0xfffffffeu;
@@ -144,8 +146,13 @@ void main() {
             // first and the main term after, as two separate rounded
             // operations. Adding the two terms together first rounds the sum,
             // which is a different number.
-            block_total = block_total + minimum_term;
-            block_total = block_total + main_term;
+            if (blockwise) {
+                block_total = fma(-q4_min * q8_scale, float(minimum_dot), block_total);
+                block_total = fma(factor, float(main_dot), block_total);
+            } else {
+                block_total = block_total + minimum_term;
+                block_total = block_total + main_term;
+            }
         }
         barrier();
     }

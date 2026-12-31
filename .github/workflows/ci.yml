@@ -159,8 +159,8 @@ jobs:
     # it that way: a new test file under `tools/` that nobody adds to the
     # list would otherwise never run.
     #
-    # Re-measured 2026-12-30 (UniMerge): `tools/` holds 129 test files and the script
-    # covers all 129 of them.
+    # Re-measured 2026-12-30 (Confucius4-T3PO and UniMerge): `tools/` holds 131 test files and the script
+    # covers all 131 of them.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under

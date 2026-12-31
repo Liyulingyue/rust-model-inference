@@ -14881,7 +14881,7 @@
     "date": "2026-12-25",
     "cpu": "x86_64 AVX-512 host",
     "os": "x86_64 Linux 6.14.0-27-generic",
-    "gpu": "NVIDIA L20 (2x), driver 575.64.03",
+    "gpu": "NVIDIA Ada Lovelace (2x), driver 575.64.03",
     "vulkan_icd": "libGLX_nvidia.so.0",
     "reference": "official upstream FunASR (QwenAudio/Fun-ASR model.py, funasr 1.4.30)"
   },

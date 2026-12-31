@@ -1,6 +1,6 @@
 # Fun-ASR-MLT-Nano-2512 validation
 
-2026-12-25, x86_64 AVX-512 host, Linux 6.14, NVIDIA L20
+2026-12-25, x86_64 AVX-512 host, Linux 6.14, NVIDIA Ada Lovelace machine
 (driver 575.64.03, NVIDIA Vulkan ICD), the same six bundled GGUF files,
 the official upstream FunASR as the reference, CLI and HTTP, with CPU,
 Auto and strict Vulkan compute. 72/72 passed; see
@@ -26,7 +26,7 @@ and strict Vulkan compute.
 
 ## Official upstream reference on Linux and NVIDIA
 
-2026-12-25, x86_64 AVX-512 host, Linux 6.14, NVIDIA L20
+2026-12-25, x86_64 AVX-512 host, Linux 6.14, NVIDIA Ada Lovelace machine
 (driver 575.64.03, `libGLX_nvidia.so.0` ICD). The reference is the
 **official upstream FunASR** (`QwenAudio/Fun-ASR` `model.py` with
 `funasr` 1.4.30 and the `FunAudioLLM/Fun-ASR-MLT-Nano-2512` checkpoint
@@ -48,7 +48,7 @@ id array, every generated id array and every transcript matched the
 upstream reference byte for byte; the upstream `generate()` keeps the
 trailing `<|im_end|>` id, so the comparison drops it. The recorded
 arrays, dispatch counts and timings are in
-[official-verification-linux-nvidia-l20.json](official-verification-linux-nvidia-l20.json).
+[official-verification-linux-nvidia-ada-lovelace.json](official-verification-linux-nvidia-ada-lovelace.json).
 
 - The Korean sample (103 prompt ids, 20 generated ids) and the English
   sample (143 prompt ids, 20 generated ids) produce the upstream
