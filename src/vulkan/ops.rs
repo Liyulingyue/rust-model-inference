@@ -81,6 +81,12 @@ const ATTENTION_ONLINE_MULTI_SHADER: &[u8] =
 const ATTENTION_ONLINE_WIDE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/attention_online_wide.spv");
 const CONV3D_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv3d_tiled.spv");
+/// The convolution with a narrow tile of output channels.
+///
+/// It is the same source as `conv3d_tiled`, compiled with a tile of four
+/// output channels: a convolution whose output has fewer channels than
+/// the wide tile covers would compute the rest and throw them away.
+const CONV3D_TILED_SMALL_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv3d_tiled_small.spv");
 /// Dense 1D convolution for the AuK VAE decoder. The weight layout is
 /// `[out_channels][kernel][in_channels]`, the same one the host kernel uses.
 const CONV1D_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv1d_tiled.spv");
@@ -524,6 +530,10 @@ const Q5_K_MATMUL_COOPERATIVE_DIRECT: usize = Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
 ///
 /// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
 const COOP_GEMM_F16: usize = Q5_K_MATMUL_COOPERATIVE_DIRECT + 1;
+/// The convolution with a narrow tile of output channels.
+///
+/// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
+const CONV3D_TILED_SMALL: usize = COOP_GEMM_F16 + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -1111,6 +1121,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_k_matmul_cooperative_direct",
     "q5_k_matmul_cooperative_direct",
     "coop_gemm_f16",
+    "conv3d_tiled_small",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1372,6 +1383,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
     Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
     COOP_GEMM_F16_SHADER,
+    CONV3D_TILED_SMALL_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -4613,6 +4625,19 @@ pub(crate) struct Conv3dRuntime {
 /// and it measured slower anyway (see COMPLETED_NOTES).
 const CONV3D_CHANNELS: usize = 64;
 const CONV3D_TOKENS: usize = 64;
+/// The narrow tile: four output channels per workgroup.
+///
+/// The tile covers CHANNELS output channels and the channels past the
+/// output's are computed and thrown away, so a convolution with fewer
+/// output channels than the wide tile covers does that many times the
+/// work it needs. The Wan2.1 decoder's last layer has three output
+/// channels, so the wide tile did twenty-one times the work.
+///
+/// The tile's channels and tokens have to fit the workgroup: the lanes
+/// are the channel groups times the token groups, so
+/// `CHANNELS / TM * TOKENS / TN` is the lane count (4 / 1 * 64 / 4 = 64).
+const CONV3D_SMALL_CHANNELS: usize = 4;
+const CONV3D_SMALL_TOKENS: usize = 64;
 
 impl Conv3dRuntime {
     pub(crate) fn new(
@@ -4664,9 +4689,23 @@ impl Conv3dRuntime {
             push.push(as_u32(n, "Conv3D geometry")?);
         }
         let spatial = product("Conv3D spatial", &output_shape[1..])?;
+        // The narrow tile is for a convolution with fewer output channels
+        // than the wide tile covers: the wide tile would compute the rest
+        // and throw them away, so the work would be a multiple of the
+        // work that is wanted.
+        let narrow = output_shape[0] <= CONV3D_SMALL_CHANNELS;
+        let (pipeline, channels, tokens) = if narrow {
+            (
+                CONV3D_TILED_SMALL,
+                CONV3D_SMALL_CHANNELS,
+                CONV3D_SMALL_TOKENS,
+            )
+        } else {
+            (CONV3D_TILED, CONV3D_CHANNELS, CONV3D_TOKENS)
+        };
         let dispatch = row_dispatch(
-            output_shape[0].div_ceil(CONV3D_CHANNELS),
-            spatial.div_ceil(CONV3D_TOKENS),
+            output_shape[0].div_ceil(channels),
+            spatial.div_ceil(tokens),
             &self.ops.context.limits,
         )?;
         let mut commands = TokenCommands::begin(self.ops.context)?;
@@ -4684,7 +4723,7 @@ impl Conv3dRuntime {
         );
         self.ops.record_linear_dispatch(
             &commands,
-            CONV3D_TILED,
+            pipeline,
             self.ops.arena_bindings,
             &push,
             dispatch,
@@ -5919,51 +5958,69 @@ mod video_gpu_tests {
         let context = crate::vulkan::leaked_test_context();
         let shape = [2, 3, 4, 9];
         let pool = crate::core::thread_pool::ComputePool::new(2);
-        for kernel in [[1, 1, 1], [3, 3, 3]] {
-            let wshape = [65, 2, kernel[0], kernel[1], kernel[2]];
-            let input: Vec<f32> = (0..shape.iter().product())
-                .map(|i| (i as f32 * 0.17).sin())
-                .collect();
-            let weight: Vec<f32> = (0..wshape.iter().product())
-                .map(|i| (i as f32 * 0.31).cos())
-                .collect();
-            let bias: Vec<f32> = (0..65).map(|i| i as f32 * 0.01).collect();
-            for (stride, dilation) in [([1, 1, 1], [1, 1, 1]), ([1, 2, 1], [1, 1, 2])] {
-                let spec = Conv3dSpec {
-                    stride,
-                    padding: if kernel[0] == 1 { [0; 3] } else { [1, 1, 2] },
-                    dilation,
-                    groups: 1,
-                };
-                let (expected, out_shape) = {
-                    let _scope =
-                        crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
-                    conv3d_with_options(&pool, &input, shape, &weight, wshape, Some(&bias), spec)
+        // The output channels decide the tile: sixty-five channels need the
+        // wide tile, and the three channels of the decoder's last layer
+        // need the narrow one. Both have to give the same numbers.
+        for out_c in [65usize, 3] {
+            for kernel in [[1, 1, 1], [3, 3, 3]] {
+                let wshape = [out_c, 2, kernel[0], kernel[1], kernel[2]];
+                let input: Vec<f32> = (0..shape.iter().product())
+                    .map(|i| (i as f32 * 0.17).sin())
+                    .collect();
+                let weight: Vec<f32> = (0..wshape.iter().product())
+                    .map(|i| (i as f32 * 0.31).cos())
+                    .collect();
+                let bias: Vec<f32> = (0..out_c).map(|i| i as f32 * 0.01).collect();
+                for (stride, dilation) in [([1, 1, 1], [1, 1, 1]), ([1, 2, 1], [1, 1, 2])] {
+                    let spec = Conv3dSpec {
+                        stride,
+                        padding: if kernel[0] == 1 { [0; 3] } else { [1, 1, 2] },
+                        dilation,
+                        groups: 1,
+                    };
+                    let (expected, out_shape) = {
+                        let _scope =
+                            crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+                        conv3d_with_options(
+                            &pool,
+                            &input,
+                            shape,
+                            &weight,
+                            wshape,
+                            Some(&bias),
+                            spec,
+                        )
                         .unwrap()
-                };
-                let mut runtime =
-                    Conv3dRuntime::new(context, [input.len(), weight.len(), expected.len(), 65])
-                        .unwrap();
-                let mut actual = vec![0.0; expected.len()];
-                runtime
-                    .forward(
-                        &input,
-                        &weight,
-                        Some(&bias),
-                        &mut actual,
-                        shape,
-                        wshape,
-                        out_shape,
-                        spec,
+                    };
+                    let mut runtime = Conv3dRuntime::new(
+                        context,
+                        [input.len(), weight.len(), expected.len(), out_c],
                     )
                     .unwrap();
-                let error = actual
-                    .iter()
-                    .zip(&expected)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                eprintln!("Conv3D kernel={kernel:?} stride={stride:?} dilation={dilation:?} max_abs={error}");
-                assert!(error < 3e-5);
+                    let mut actual = vec![0.0; expected.len()];
+                    runtime
+                        .forward(
+                            &input,
+                            &weight,
+                            Some(&bias),
+                            &mut actual,
+                            shape,
+                            wshape,
+                            out_shape,
+                            spec,
+                        )
+                        .unwrap();
+                    let error = actual
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!(
+                        "Conv3D out_c={out_c} kernel={kernel:?} stride={stride:?} \
+                         dilation={dilation:?} max_abs={error}"
+                    );
+                    assert!(error < 3e-5);
+                }
             }
         }
     }
@@ -19384,6 +19441,11 @@ mod tests {
                 Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
             ),
             (COOP_GEMM_F16, "coop_gemm_f16", COOP_GEMM_F16_SHADER),
+            (
+                CONV3D_TILED_SMALL,
+                "conv3d_tiled_small",
+                CONV3D_TILED_SMALL_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -25474,8 +25536,17 @@ mod tests {
             Q4_K_MATMUL_COOPERATIVE_DIRECT - 1
         );
         assert_eq!(COOP_GEMM_F16, Q5_K_MATMUL_COOPERATIVE_DIRECT + 1);
-        assert_eq!(COOP_GEMM_F16, OPERATOR_SHADERS.len() - 1);
+        // The cooperative matrix multiply is not the last operator any more:
+        // the narrow convolution tile follows it.
+        assert_eq!(COOP_GEMM_F16, CONV3D_TILED_SMALL - 1);
+        assert_eq!(CONV3D_TILED_SMALL, OPERATOR_SHADERS.len() - 1);
         assert_eq!(OPERATOR_SHADER_NAMES[COOP_GEMM_F16], "coop_gemm_f16");
+        // The narrow convolution tile is its own pipeline: the wide tile
+        // would compute output channels the convolution does not want.
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[CONV3D_TILED_SMALL],
+            "conv3d_tiled_small"
+        );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
 
@@ -25492,6 +25563,33 @@ mod tests {
         assert!(
             include_str!("../../shaders/glsl/q8_matmul_tiled_dp4a_compact.comp")
                 .contains(&format!("#define Q8_TILE_TOKENS {Q8_COMPACT_TILE_ROWS}u"))
+        );
+    }
+
+    /// The convolution's tiles have to match the shader's, or the dispatch
+    /// sends the work to the wrong place.
+    ///
+    /// The shader's wide tile is the default one, and the narrow tile is
+    /// the same source with other constants, so the build script's variant
+    /// line is where the narrow tile's numbers live.
+    #[test]
+    fn conv3d_tiles_match_the_shader() {
+        use super::*;
+        let shader = include_str!("../../shaders/glsl/conv3d_tiled.comp");
+        assert!(shader.contains(&format!("#define CONV3D_CHANNELS {CONV3D_CHANNELS}u")));
+        assert!(shader.contains(&format!("const uint TOKENS = {CONV3D_TOKENS}u;")));
+        // The narrow tile's channels and tokens have to fit the
+        // workgroup: the lanes are the channel groups times the token
+        // groups.
+        assert_eq!(
+            CONV3D_SMALL_CHANNELS / 1 * CONV3D_SMALL_TOKENS / 4,
+            64,
+            "the narrow tile does not fill the workgroup"
+        );
+        let script = include_str!("../../scripts/vulkan-shaders.sh");
+        assert!(
+            script.contains(&format!("-DCONV3D_CHANNELS={CONV3D_SMALL_CHANNELS}u")),
+            "the build script's narrow tile does not match the host's"
         );
     }
 

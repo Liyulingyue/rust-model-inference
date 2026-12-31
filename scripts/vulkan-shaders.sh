@@ -213,6 +213,14 @@ shader_names=(
     float_matmul_small_wide
     q8_matmul_cooperative_prefetch
 )
+# The variants of a shader: the same source, compiled with other constants.
+#
+# The convolution's tile is wide, because a convolution has many output
+# channels; the decoder's last layer has three, so it gets a narrow tile
+# of its own. The list is "name source defines...".
+shader_variants=(
+    "conv3d_tiled_small conv3d_tiled -DCONV3D_CHANNELS=4u -DCONV3D_TM=1u -DCONV3D_TN=4u"
+)
 # The shaders that are hand-assembled SPIR-V.
 #
 # The cooperative matrix extension is not implemented by the GLSL compiler,
@@ -243,6 +251,17 @@ compile_shader() {
         # Regenerate this optimized module with the same toolchain as Vulkan CI.
         spirv-opt -O --strip-debug "$2" -o "$2"
     fi
+}
+
+# Compile a variant: the same source as another shader, with other
+# constants. The variant is "name source defines...".
+compile_variant() {
+    local variant="$1"
+    local out="${variant%% *}"
+    local rest="${variant#* }"
+    local source="${rest%% *}"
+    glslangValidator -V --target-env vulkan1.1 \
+        "$root_dir/shaders/glsl/$source.comp" ${rest#* } -o "$2" || return
 }
 
 compare_spirv_modules() {
@@ -297,6 +316,9 @@ hash_files() {
     done
     for name in "${spirv_shader_names[@]}"; do
         files+=("shaders/spirv/$name.spvasm" "shaders/bin/$name.spv")
+    done
+    for variant in "${shader_variants[@]}"; do
+        files+=("shaders/bin/${variant%% *}.spv")
     done
     files+=(shaders/glsl/*.glsl)
     if command -v sha256sum >/dev/null 2>&1; then
@@ -386,6 +408,9 @@ case "${1:-check}" in
         for name in "${spirv_shader_names[@]}"; do
             compile_shader "$name" "$root_dir/shaders/bin/$name.spv"
         done
+        for variant in "${shader_variants[@]}"; do
+            compile_variant "$variant" "$root_dir/shaders/bin/${variant%% *}.spv" || return
+        done
         (cd "$root_dir" && hash_files) >"$manifest"
         ;;
     check)
@@ -408,6 +433,17 @@ case "${1:-check}" in
                 spirv-val --target-env vulkan1.1 "$rebuilt"
                 compare_spirv_modules "$rebuilt" "$checked_in"
             fi
+        done
+        for variant in "${shader_variants[@]}"; do
+            name="${variant%% *}"
+            checked_in="$root_dir/shaders/bin/$name.spv"
+            rebuilt="$temp_dir/$name.spv"
+            spirv-val --target-env vulkan1.1 "$checked_in"
+            check_workgroup_limit "$checked_in"
+            check_workgroup_memory "$checked_in"
+            compile_variant "$variant" "$rebuilt" || return
+            spirv-val --target-env vulkan1.1 "$rebuilt"
+            compare_spirv_modules "$rebuilt" "$checked_in"
         done
         for name in "${spirv_shader_names[@]}"; do
             checked_in="$root_dir/shaders/bin/$name.spv"
