@@ -1,0 +1,53 @@
+#version 450
+
+// The FMA throughput of the device.
+//
+// Every rate in this repository is compared against a ceiling, and the
+// FP32 ceiling was the last one still estimated: the notes said the
+// convolution kernels reach 1.9 T MAC/s, "a small part of the FP32 peak",
+// with the peak worked out from a core count and a clock nobody checked on
+// this machine. This probe is the denominator: pure FMAs and no memory
+// traffic.
+//
+// Four independent chains: an FMA's latency is a few cycles, so one chain
+// would measure the latency instead of the throughput.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+
+layout(push_constant) uniform PC {
+    uint iters;
+    uint output_word;
+    uint groups;
+} pc;
+
+shared float partial[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.x;
+    float seed = float((group * 64u + lane) & 255u) * 0.001 + 1.0;
+    float a0 = seed;
+    float a1 = seed + 0.1;
+    float a2 = seed + 0.2;
+    float a3 = seed + 0.3;
+    float c = 1.0000001;
+    float d = 0.0000001;
+    for (uint i = 0u; i < pc.iters; i++) {
+        a0 = fma(a0, c, d);
+        a1 = fma(a1, c, d);
+        a2 = fma(a2, c, d);
+        a3 = fma(a3, c, d);
+    }
+    partial[lane] = a0 + a1 + a2 + a3;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < 64u; k++) {
+            sum += partial[k];
+        }
+        arena.data[pc.output_word + group] = floatBitsToUint(sum);
+    }
+}

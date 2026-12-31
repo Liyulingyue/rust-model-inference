@@ -7761,3 +7761,39 @@ head 的**设备部分**（扣掉主机侧的写与读）**84 → 32 ms**。**�
 **关联**：`shaders/glsl/conv3d_tiled.comp`、`scripts/vulkan-shaders.sh`、
 `src/vulkan/ops.rs`（`Conv3dRuntime::forward` 与算子表）、
 `docs/develop/TODO.md` 的 TODO-151。
+
+### 4.112 FP32 峰值量出来了：**13.31 T MAC/s** —— 卷积的 1.9 T 是它的 **14%**，还剩 7 倍
+
+§4.111 的 ⑦ 说「先量峰值」：文档里「1.9 T MAC/s 是 FP32 峰值的一小部分」那个分母
+（13%）一直是从 **48 SM × 128 核 × 2.4 GHz** 估出来的，**没在机器上量过**。这一节把它量了。
+
+**怎么量**：`shaders/glsl/fma_probe.comp` —— 每个 lane 四条**独立的** FMA 链（一条链量的是
+延迟，不是吞吐），没有访存，只有循环；`src/vulkan/ops/fma_peak.rs` 的
+`the_device_does_fma_at_what_rate` 扫 workgroup 数（每个 64 线程），取多次运行里最好的
+一次（时钟是唯一会被「冷启动」影响的东西）。
+
+| 并发（workgroup × 64 线程） | 时间 | 吞吐 | 占峰值 |
+| ---: | ---: | ---: | ---: |
+| 48 | 0.79 ms | 4.06 T MAC/s | 30% |
+| 96 | 0.72 ms | 8.89 T MAC/s | 67% |
+| 192 | 1.08 ms | 11.93 T MAC/s | 90% |
+| 384 | 2.02 ms | 12.77 T MAC/s | 96% |
+| 768 | 3.91 ms | 13.19 T MAC/s | 99% |
+| 1536 | 7.77 ms | 13.27 T MAC/s | 99.7% |
+| 3072 | 15.49 ms | **13.31 T MAC/s**（26.62 TFLOP/s） | 100% |
+
+**读数**：
+
+* **峰值 13.31 T MAC/s** ⇒ 那个估值 14.7 T（48 SM × 128 × 2.4 GHz）高了 10% ⇒
+  **「13%」那句话碰巧是对的**（1.9 / 13.31 = **14.3%**）⇒ **卷积 kernel 还剩 7 倍空间**。
+* **饱和点**：要到 90% 峰值需要 192 个 workgroup（12288 线程 = 256 线程/SM，若 48 SM）；
+  99% 要 ~768（1024 线程/SM = 32 warp/SM）⇒ ⇒ **「占用率」这一条可以初步排掉**
+  （卷积的共享内存 8448 B/workgroup ⇒ 若每 SM 有 49 152 B ⇒ 5 workgroup/SM = 10 warp/SM =
+  320 线程/SM ⇒ 按这条曲线，FP32 管道本身**已经能到 ~90%**）⇒ ⇒ 剩下的 6 倍不在占用率上。
+* ⇒ 下一个要量的是**内层循环本身**：SPIR-V 里 `acc` 是 `Function` 存储类、用循环变量做
+  动态索引 ⇒ 每次 `fma` 前后各一次 `OpLoad`/`OpStore`（`[[unroll]]` 在 GLSL 里 glslang
+  **不展开** ⇒ 要等驱动自己展开）⇒ 若驱动没展开，内层循环就是「一次 FMA + 一次 load + 一次
+  store」⇒ ⇒ **下一个实验：把累加器写成具名变量（在源码里手工展开）**，量它是不是那个 6 倍。
+
+**关联**：`shaders/glsl/fma_probe.comp`、`src/vulkan/ops/fma_peak.rs`、
+`shaders/glsl/conv3d_tiled.comp`、§4.111 的 ⑦、TODO-151。

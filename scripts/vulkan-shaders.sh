@@ -119,6 +119,7 @@ shader_names=(
     qwen35_moe_route
     qwen35_moe_reduce
     bandwidth_probe
+    fma_probe
     qwen4_hc_elementwise
     qwen4_hc_split_k
     qwen4_moe_route
