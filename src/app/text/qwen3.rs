@@ -291,7 +291,13 @@ fn run_qwen3_inference_tokens(
     #[cfg(feature = "vulkan")]
     {
         crate::vulkan::ops::dump_dispatch_trace();
+        crate::vulkan::ops::dump_dispatch_log();
         crate::vulkan::dump_submit_trace();
+        crate::models::qwen3::trunk::util::dump_decode_profile();
+        eprintln!(
+            "[GPU-RECORD] the host spent {:.1}ms recording dispatches",
+            crate::vulkan::ops::dispatch_record_ns() as f64 / 1.0e6
+        );
     }
     let decode_time = t_infer.elapsed().saturating_sub(prefill_time);
     let prompt_len = input_tokens.len();

@@ -7022,6 +7022,64 @@ Q2_K **不慢**（19 µs，与 Q4_K 的 row 核一样）⇒ 「Q3_K 的 row 核�
 ⇒ 嫌疑是 **784 次 dispatch 的固定开销**（每次 ~14 µs 就够 11 ms）或注意力 / KV
 那一侧 ⇒ **这是下一个该量的东西**，不是这条 PR 的范围。
 
+#### 事实十六：**decode 的时间不在权重流量里，在 dispatch 的数量里**（2026-12-31）
+
+事实十四留的那个问题有答案了。**量法**：`RUST_GPU_DISPATCH_TRACE=2` 给出**有序的**
+dispatch 序列（`dump_dispatch_log`，Qwen3 文本路以前只 dump 计数、不 dump 顺序，
+这一条把它补上了），`RUST_GPU_SUBMIT_TRACE=1` 给出提交与 fence 等的拆分，
+`RMI_QWEN3_DECODE_PROFILE=1`（新加）给出**主机侧的三段拆分**：
+① 设备前向、② KV delta 提交到主机的 shadow cache、③ logits 拷贝。
+
+**RTX 3060 Ti，Qwen3-0.6B-Q4_K_M.gguf，Vulkan 设备路径**：
+
+**每个 decode token 的 dispatch 序列**（`dump_dispatch_log`，28 层 + lm_head）：
+
+| | 次数 | 占比 |
+|---|---:|---:|
+| `quantize_q8_k` | **141** | **46%** |
+| `q4_k_pairs` / `q6_k_pairs`（投影） | 141 | 45% |
+| `silu_mul` | 28 | 9% |
+| **合计** | **310** | |
+
+⇒ **每 token 310 个 dispatch，每个后面跟一次全屏障**。
+
+**每层 11 个**（模式稳定，28 层一样）：5 个 `quantize_q8_k` + 5 个投影 + 1 个
+`silu_mul`。**5 个量化里有 3 个是重复的**：Q、K、V 三个投影读**同一个**激活
+（attention 的 norm 输出），却**各自量化了一遍**（dispatch log 里是连续三个
+`quantize_q8_k grid=4x1x1`）。⇒ **每 token 少做 56 个量化 dispatch 就等于少
+56 次屏障**（18%）。
+
+**时间分布**（同一台机器，同一个模型；`RMI_QWEN3_DECODE_PROFILE=1`）：
+
+| 段 | 每 token |
+|---|---:|
+| 设备前向（录制 + 提交 + 等） | **6.6 ms** |
+| 其中：GPU 执行 | ~2.9 ms |
+| 其中：主机录制 310 个 dispatch | ~0.6 ms |
+| KV delta 提交到主机 shadow cache | 0.10 ms |
+| logits 拷贝（993 KB） | 0.02 ms |
+| 主机上的贪心采样（扫 248320 个 f32） | 0.13 ms |
+
+⇒ **GPU 只跑 2.9 ms，权重流量 17.8 GB/s，而核在同样的形状上能跑 145 GB/s**
+⇒ **瓶颈不是字节，是 dispatch 的个数与每次的固定开销**（一次 dispatch = 一次
+`cmd_bind_pipeline` + 一次 `cmd_bind_descriptor_sets` + 一次 push constant +
+一次 `cmd_dispatch` + 一次全屏障）。
+
+⇒ **事实一那个 15.1 ms/token 现在解释通了**：它是**旧设备路径**的数（那时 784 个
+dispatch/token、没有 pairs 核、权重还在 PCIe 上读）。**pairs 核 + 设备内存之后
+同一个模型是 6.6 ms/token**（Q4_K_M，113–135 t/s）⇒ **比事实一那个数快 2.3×**。
+
+**这给「下一刀」指了方向**（不是这条 PR 的范围）：
+
+① **去掉重复的量化**（Q/K/V 共享一次量化）⇒ 每 token 少 56 个 dispatch（18%）；
+② **一次提交覆盖多层**（`layers_per_submission` 现在是 `usize::MAX`，但每 token
+一次提交仍要等 310 个 dispatch 全部跑完才继续）⇒ 与本文件开头那条
+「一次提交覆盖多层」是同一件事；
+③ **屏障按依赖收窄**（本文件里那条「每次 dispatch 后面都跟一次全屏障」）——
+310 次屏障/token，而投影之间其实没有依赖（Q/K/V 彼此独立）。
+
+⇒ **一条新的待办**（见下面「每 token 310 个 dispatch」那条）。
+
 #### 事实十五：**探针现在说得出权重落在哪种内存里**（2026-12-31）
 
 事实十四那条修法（探针改用 `upload_device_static`）有一个**静默的失效模式**：
@@ -7867,6 +7925,35 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       `src/vulkan/ops.rs` 的 `dense_kquant_decode_kernel` /
       `enable_dense_paired_k_quants` / `kquant_decode_kernel`、
       `shaders/glsl/k_pairs.glsl`。
+- [ ] **每 token 310 个 dispatch，其中 141 个是重复的量化 —— 这是 decode 现在的瓶颈**
+      **（2026-12-31 从事实十六拆出来。）**
+      **问题**：事实十六量出来：**Qwen3-0.6B 的每个 decode token 有 310 个 dispatch**
+      （28 层 × 11 + 2），**141 个是 `quantize_q8_k`**。而 **GPU 只跑 2.9 ms/token**
+      （权重流量 17.8 GB/s，核在同样形状上能跑 145 GB/s）⇒ **瓶颈是 dispatch 的个数，
+      不是字节**。
+      **最显然的一处浪费**：**Q、K、V 三个投影读同一个激活，却各自量化了一遍**
+      （dispatch log 里是连续三个 `quantize_q8_k grid=4x1x1`）⇒ 每层多 2 个量化
+      ⇒ **每 token 多 56 个 dispatch（18%）**。
+      **要做的**：
+      ① **一次量化喂多个投影**：`record_weight_matmul_rows` 现在每次都自己量化
+      （`src/vulkan/ops.rs` 的 `record_weight_matmul_rows_inner`）。要让它能复用
+      上一次的量化结果 —— 仓库里**已经有这个机制**（`GpuMatmulMode::PreQuantized`
+      与 `record_prequantized_q8k_matmul_rows`），只是稠密路径没用它
+      ⇒ **把 Q/K/V 与 gate/up 的量化提到投影组外面，量化一次喂三个/两个**；
+      ② **门禁**：量化结果**逐字节相同**（同一个核、同一份输入 ⇒ 那不是数值问题，
+      是「少录几个 dispatch」的问题 ⇒ 门禁是「输出逐字节相同」+「dispatch 数少了
+      N 个」）；
+      ③ **量**：端到端 t/s（Qwen3-0.6B Q4_K_M 与 Q5_K_M，两个档交替，各 7 遍取
+      中位数），**输出逐字节相同**；
+      ④ **顺带**：311 → 255 个 dispatch 之后，**屏障的占比会更高** ⇒ 下一刀是
+      「屏障按依赖收窄」（本文件里那条）或「一次提交覆盖多层」。
+      **风险**：**末位不变**（量化是确定性的，同一个输入同一个核 ⇒ 同样的字节）⇒
+      没有数值风险；真正的风险是**复用错了区域**（Q/K/V 用同一个输入，但
+      **投影的输出区域不同** ⇒ 量化输出共用、投影输出分开写）。
+      **关联**：本文件里事实十六、本文件里「Vulkan 的每次 dispatch 后面都跟一次
+      全屏障」那条、本文件里「一次提交覆盖多层」那条、`src/vulkan/ops.rs` 的
+      `record_weight_matmul_rows_inner` / `record_prequantized_q8k_matmul_rows`、
+      `src/vulkan/dense.rs` 的 `record_weights`。
 - [ ] **两个布局探针（native / transposed / split）还在 PCIe 上量 —— 事实五与事实七要在设备内存上重测**
       **（2026-12-31 从事实十五拆出来。）**
       **问题**：`q8_layouts_and_kernels`（`q8_decode_shapes_layouts_and_kernels`）与

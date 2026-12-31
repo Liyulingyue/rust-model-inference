@@ -380,3 +380,71 @@ mod tests {
         assert!(greedy_token(&[1.0, f32::NAN]).is_err());
     }
 }
+
+/// The decode step's host-side split, in nanoseconds.
+///
+/// The device's own clock cannot see this: the host reads the logits and
+/// the KV delta back, and those copies happen between the device's
+/// submissions. Three segments:
+///
+/// 0. the device forward pass (record + submit + wait),
+/// 1. the KV delta commit to the host's shadow cache,
+/// 2. the logits copy and the commit of the token.
+///
+/// Inert unless `RMI_QWEN3_DECODE_PROFILE` is set.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DecodeProfile {
+    enabled: bool,
+    nanos: [u64; 7],
+    steps: u64,
+}
+
+impl DecodeProfile {
+    pub(crate) fn add(&mut self, segment: usize, nanos: u64) {
+        if self.enabled {
+            self.nanos[segment] += nanos;
+            self.steps += 1;
+        }
+    }
+}
+
+/// The process-wide decode profile.
+static DECODE_PROFILE: std::sync::Mutex<Option<DecodeProfile>> = std::sync::Mutex::new(None);
+
+/// Add one segment of one decode step to the global profile.
+pub(crate) fn add_decode_segment(segment: usize, nanos: u64) {
+    let enabled = std::env::var_os("RMI_QWEN3_DECODE_PROFILE").is_some();
+    if !enabled {
+        return;
+    }
+    let mut guard = DECODE_PROFILE.lock().expect("decode profile poisoned");
+    let profile = guard.get_or_insert(DecodeProfile {
+        enabled,
+        ..DecodeProfile::default()
+    });
+    profile.nanos[segment] += nanos;
+    profile.steps += 1;
+}
+
+/// Print the decode step's host-side split.
+pub(crate) fn dump_decode_profile() {
+    let mut guard = DECODE_PROFILE.lock().expect("decode profile poisoned");
+    let Some(profile) = guard.take() else {
+        return;
+    };
+    if !profile.enabled || profile.steps == 0 {
+        return;
+    }
+    let ms = |nanos: u64| nanos as f64 / 1.0e6;
+    eprintln!(
+        "[GPU-DECODE-PROFILE] {} segments: forward {:.1}ms  kv {:.1}ms  logits {:.1}ms          prefill-total {:.1}ms  sample {:.1}ms  push {:.1}ms  step-total {:.1}ms",
+        profile.steps,
+        ms(profile.nanos[0]),
+        ms(profile.nanos[1]),
+        ms(profile.nanos[2]),
+        ms(profile.nanos[3]),
+        ms(profile.nanos[4]),
+        ms(profile.nanos[5]),
+        ms(profile.nanos[6]),
+    );
+}

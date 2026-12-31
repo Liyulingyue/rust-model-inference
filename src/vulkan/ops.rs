@@ -1164,6 +1164,14 @@ pub(crate) fn dispatch_log_new_epoch() {
 #[cfg(feature = "vulkan")]
 pub(crate) static LINEAR_PROFILE: std::sync::Mutex<Option<[u64; 3]>> = std::sync::Mutex::new(None);
 
+/// The host time spent recording dispatches, in nanoseconds.
+///
+/// The device's own clock cannot see this: the host records the dispatches,
+/// submits them, and only then waits. A decode step that records hundreds of
+/// dispatches spends its time here, not on the device.
+#[cfg(feature = "vulkan")]
+static DISPATCH_RECORD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the batched linear device timings are collected.
 #[cfg(feature = "vulkan")]
 pub(crate) fn linear_profile_enabled() -> bool {
@@ -1180,6 +1188,18 @@ pub(crate) fn record_linear_profile(write_ns: u64, record_ns: u64, read_ns: u64)
         entry[1] += record_ns;
         entry[2] += read_ns;
     }
+}
+
+/// Record how long the host spent recording one dispatch.
+#[cfg(feature = "vulkan")]
+pub(crate) fn record_dispatch_record_ns(nanos: u64) {
+    DISPATCH_RECORD_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host time spent recording dispatches, in nanoseconds.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dispatch_record_ns() -> u64 {
+    DISPATCH_RECORD_NS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Print the accumulated batched linear device timings.
@@ -9100,6 +9120,11 @@ impl<'a> Qwen3Ops<'a> {
         self.last_dispatched_shader
             .store(shader, std::sync::atomic::Ordering::Relaxed);
         unsafe {
+            let started = if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             commands.bind(
                 self.pipelines[shader],
                 self.context.pipeline_layout,
@@ -9109,6 +9134,9 @@ impl<'a> Qwen3Ops<'a> {
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
             if barrier {
                 self.barrier(commands);
+            }
+            if let Some(started) = started {
+                record_dispatch_record_ns(started.elapsed().as_nanos() as u64);
             }
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
