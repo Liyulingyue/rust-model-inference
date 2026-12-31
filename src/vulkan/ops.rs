@@ -7238,6 +7238,11 @@ pub(crate) struct Qwen3Ops<'a> {
     q8_tiled: bool,
     apple_q8_prefill: Option<usize>,
     paired_k: bool,
+    /// Whether a dense model opted in to the pairs kernel for its single-row
+    /// K-quant projections. Separate from `paired_k`, which the routed
+    /// (expert) path reads: a dense model has no pair table, so turning the
+    /// routed flag on for it would change the expert dispatch as well.
+    dense_paired_k: bool,
     short_q4: Option<usize>,
     short_q8: Option<usize>,
     native_activations: bool,
@@ -7738,6 +7743,7 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_score_reduction: 0,
             ordered_bf16_vector: false,
             paired_k: false,
+            dense_paired_k: false,
             short_q4: None,
             short_q8: None,
             native_activations: false,
@@ -8634,6 +8640,17 @@ impl<'a> Qwen3Ops<'a> {
         self.paired_k = tiled_matmul_enabled();
     }
 
+    /// Let a dense model's single-row K-quant projections reach the pairs
+    /// kernel, where the device's measured table says it wins.
+    ///
+    /// The routed flag above stays off: a dense model has no pair table, and
+    /// the expert dispatch reads that flag. The rule is
+    /// `dense_kquant_decode_kernel`; a device that was not measured keeps the
+    /// shared rule and gains nothing.
+    pub(crate) fn enable_dense_paired_k_quants(&mut self) {
+        self.dense_paired_k = true;
+    }
+
     pub(crate) fn enable_short_projection(&mut self, format: GpuWeightFormat) {
         if self.precision != GpuPrecision::Fast || !tiled_matmul_enabled() {
             return;
@@ -8691,10 +8708,14 @@ impl<'a> Qwen3Ops<'a> {
     }
 
     fn paired_k_pipeline(&self, ordinary: usize) -> Option<usize> {
+        self.paired_k_pipeline_for(ordinary, self.paired_k)
+    }
+
+    fn paired_k_pipeline_for(&self, ordinary: usize, enabled: bool) -> Option<usize> {
         match ordinary {
-            Q4_K_MATMUL if self.paired_k => Some(Q4_K_PAIRS),
-            Q5_K_MATMUL if self.paired_k => Some(Q5_K_PAIRS),
-            Q6_K_MATMUL if self.paired_k => Some(Q6_K_PAIRS),
+            Q4_K_MATMUL if enabled => Some(Q4_K_PAIRS),
+            Q5_K_MATMUL if enabled => Some(Q5_K_PAIRS),
+            Q6_K_MATMUL if enabled => Some(Q6_K_PAIRS),
             _ => None,
         }
     }
@@ -8776,15 +8797,31 @@ impl<'a> Qwen3Ops<'a> {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let token_rows = push[21] as usize;
             if let Some(format) = kquant_format_of_pipeline(pipeline) {
-                match kquant_decode_kernel(
-                    self.context.device_name(),
-                    format,
-                    columns,
-                    token_rows,
-                    self.paired_k,
-                ) {
+                // A dense model that opted in reads the dense rule; every
+                // other caller keeps the shared one, so the MoE model's
+                // behaviour does not move.
+                let dense = self.dense_paired_k && !self.paired_k;
+                let chosen = if dense {
+                    dense_kquant_decode_kernel(
+                        self.context.device_name(),
+                        format,
+                        columns,
+                        token_rows,
+                    )
+                } else {
+                    kquant_decode_kernel(
+                        self.context.device_name(),
+                        format,
+                        columns,
+                        token_rows,
+                        self.paired_k,
+                    )
+                };
+                match chosen {
                     KquantDecodeKernel::Pairs => {
-                        if let Some(paired) = self.paired_k_pipeline(pipeline) {
+                        if let Some(paired) =
+                            self.paired_k_pipeline_for(pipeline, self.paired_k || dense)
+                        {
                             if let Ok(grid) = matmul_dispatch(
                                 columns.div_ceil(16),
                                 token_rows.div_ceil(2),
@@ -14378,6 +14415,80 @@ pub(crate) fn kquant_decode_kernel(
         }
     }
     KquantDecodeKernel::Row
+}
+
+/// The output-count floor from which a dense single-row K-quant projection
+/// takes the pairs kernel.
+///
+/// With the weight in device memory the pairs kernel is the fastest kernel
+/// at **every** measured shape on the 3060 Ti -- 1.16-2.56x the cooperative
+/// kernel on Q4_K, 1.17-2.34x on Q5_K, and ahead of the row kernel on Q6_K
+/// at ten of eleven shapes (TODO-150 事实十四). The floor is therefore the
+/// narrowest shape that was measured, not a crossover: there is no shape on
+/// this device where a dense projection is better off without it.
+///
+/// | device | formats | pairs from |
+/// |---|---|---|
+/// | NVIDIA GeForce RTX 3060 Ti | Q4_K, Q5_K, Q6_K | 256 columns |
+///
+/// `None` means **no measurement for this device and format**: the dense
+/// path keeps the shared rule, which never picks pairs.
+fn default_dense_pairs_columns(device: &str, format: GpuWeightFormat) -> Option<usize> {
+    match (device, format) {
+        (
+            "NVIDIA GeForce RTX 3060 Ti",
+            GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K,
+        ) => Some(256),
+        _ => None,
+    }
+}
+
+/// Whether a dense single-row K-quant projection of `columns` output rows
+/// takes the pairs kernel on `device`.
+///
+/// `RMI_GPU_KQUANT_DENSE_PAIRS=0|1` overrides the choice for an A/B
+/// measurement: 0 keeps the shared rule everywhere, 1 takes the pairs kernel
+/// at any width.
+pub(crate) fn dense_kquant_pairs_columns(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(forced) = ENABLED.get_or_init(|| {
+        std::env::var("RMI_GPU_KQUANT_DENSE_PAIRS")
+            .ok()
+            .map(|value| value != "0")
+    }) {
+        return *forced;
+    }
+    // Only the formats with a pairs kernel at all.
+    if !matches!(
+        format,
+        GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K
+    ) {
+        return false;
+    }
+    default_dense_pairs_columns(device, format).is_some_and(|floor| columns >= floor)
+}
+
+/// The kernel a **dense** K-quant projection runs, for a model that opted in
+/// to the pairs kernel with `enable_dense_paired_k_quants`.
+///
+/// A single token row is the decode case, and it is the one the table above
+/// was measured on. More than one row keeps the shared rule: the pairs
+/// kernel would pair the rows, but that path is the MoE model's and its
+/// dispatch grid is not what a dense prefill wants.
+pub(crate) fn dense_kquant_decode_kernel(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    token_rows: usize,
+) -> KquantDecodeKernel {
+    if token_rows == 1 && dense_kquant_pairs_columns(device, format, columns) {
+        return KquantDecodeKernel::Pairs;
+    }
+    kquant_decode_kernel(device, format, columns, token_rows, false)
 }
 
 /// The output-count ceiling at which a dense K-quant projection uses the
@@ -23219,6 +23330,244 @@ mod tests {
                 expected,
                 "{device}: {format:?} at {columns} columns, {rows} rows, paired_k={paired_k}"
             );
+        }
+    }
+
+    /// The dense pairs rule: which kernel a dense model that opted in runs.
+    ///
+    /// The table is the answer to "the pairs kernel is the fastest at every
+    /// measured shape on the 3060 Ti" (TODO-150 事实十四), so it is pinned
+    /// here: the measured device takes pairs for a single row from its
+    /// narrowest measured width on, an unmeasured device gains nothing, and
+    /// no format without a pairs kernel ever reaches it.
+    #[test]
+    fn the_dense_pairs_rule_is_the_table() {
+        use super::KquantDecodeKernel as K;
+        use super::{default_dense_pairs_columns, dense_kquant_decode_kernel, GpuWeightFormat};
+        const UNMEASURED: &str = "Some Device Nobody Measured";
+        const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const INTEGRATED: &str = "Intel(R) Graphics (MTL)";
+
+        // The measured device: every format with a pairs kernel, from the
+        // narrowest shape that was measured.
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert_eq!(
+                default_dense_pairs_columns(DISCRETE, format),
+                Some(256),
+                "{format:?}"
+            );
+            for columns in [256usize, 1024, 4096, 248320] {
+                assert_eq!(
+                    dense_kquant_decode_kernel(DISCRETE, format, columns, 1),
+                    K::Pairs,
+                    "{format:?} at {columns} columns"
+                );
+            }
+            // More than one row keeps the shared rule: the pairs kernel would
+            // pair the rows, and that path is the MoE model's.
+            assert_eq!(
+                dense_kquant_decode_kernel(DISCRETE, format, 1024, 4),
+                K::Row,
+                "{format:?} at four rows"
+            );
+        }
+
+        // The formats without a pairs kernel keep the shared rule.
+        for format in [GpuWeightFormat::Q2_K, GpuWeightFormat::Q3_K] {
+            assert_eq!(default_dense_pairs_columns(DISCRETE, format), None);
+            assert_eq!(
+                dense_kquant_decode_kernel(DISCRETE, format, 1024, 1),
+                K::Row,
+                "{format:?}"
+            );
+        }
+
+        // A device that was not measured gains nothing: the shared rule
+        // never picks pairs for a dense model.
+        for device in [UNMEASURED, INTEGRATED] {
+            for format in [
+                GpuWeightFormat::Q4_K,
+                GpuWeightFormat::Q5_K,
+                GpuWeightFormat::Q6_K,
+            ] {
+                assert_eq!(default_dense_pairs_columns(device, format), None);
+                assert_ne!(
+                    dense_kquant_decode_kernel(device, format, 1024, 1),
+                    K::Pairs,
+                    "{device}: {format:?}"
+                );
+            }
+        }
+    }
+
+    /// The dense opt-in really reaches the pairs kernel.
+    ///
+    /// The bit comparison in the next test would also pass if both arms ran
+    /// the same kernel, so this one watches the dispatcher: with the opt-in
+    /// the single-row K-quant projection takes `q{4,5,6}_k_pairs`, and
+    /// without it the shared rule's kernel. The expected pipeline comes from
+    /// the shared rule, not a second copy of it.
+    #[test]
+    #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
+    fn the_dense_opt_in_selects_the_pairs_kernel() {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(dispatch_log_enabled());
+        const WIDTH: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        let device = context.device_name();
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            for outputs in [256usize, 1024, 4096] {
+                let (_, _, row_pipeline) = format.layout();
+                let weight = super::synthetic_weight(format, WIDTH, outputs);
+                let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                let layout = BatchedLinearLayout::new(1, WIDTH, outputs).unwrap();
+                let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                ops.enable_dense_paired_k_quants();
+                let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                // The kernel only reads the activation, and the routing does
+                // not depend on its values.
+                ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                    .unwrap();
+                let (push, grid) = matmul_rows_push(
+                    layout.size,
+                    &context.limits,
+                    bindings,
+                    layout.q8,
+                    layout.scales,
+                    None,
+                    &[(layout.output, outputs, outputs * 4)],
+                    WIDTH,
+                    1,
+                    WIDTH,
+                )
+                .unwrap();
+                dispatch_log_reset();
+                let commands = TokenCommands::begin(context).unwrap();
+                ops.record_linear_dispatch(&commands, row_pipeline, bindings, &push, grid);
+                commands.submit_and_wait().unwrap();
+                assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+                let chosen = DISPATCH_LOG[0].load(Relaxed) as usize;
+                // The shared rule, not a second copy of it.
+                let expected = match super::dense_kquant_decode_kernel(device, format, outputs, 1) {
+                    super::KquantDecodeKernel::Row => row_pipeline,
+                    super::KquantDecodeKernel::Cooperative => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_MATMUL_COOPERATIVE
+                        } else {
+                            Q5_K_MATMUL_COOPERATIVE
+                        }
+                    }
+                    super::KquantDecodeKernel::Pairs => match format {
+                        GpuWeightFormat::Q4_K => Q4_K_PAIRS,
+                        GpuWeightFormat::Q5_K => Q5_K_PAIRS,
+                        _ => Q6_K_PAIRS,
+                    },
+                };
+                assert_eq!(
+                    chosen, expected,
+                    "{format:?} at {outputs} columns runs {}, not {}",
+                    OPERATOR_SHADER_NAMES[chosen], OPERATOR_SHADER_NAMES[expected]
+                );
+                // The measurement this device's table rests on: on the
+                // measured device the opt-in has to actually change the
+                // kernel, or the table is about nothing.
+                if super::dense_kquant_pairs_columns(device, format, outputs) {
+                    assert!(
+                        matches!(expected, Q4_K_PAIRS | Q5_K_PAIRS | Q6_K_PAIRS),
+                        "{format:?} at {outputs} columns: the table says pairs"
+                    );
+                }
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
+        }
+    }
+
+    /// The dense single-row pairs dispatch, bit for bit against the kernel
+    /// the dense decode path runs today.
+    ///
+    /// The pairs kernel keeps the per-slot kernel's F32 order (`kquant_parity`
+    /// pins it, and the routed path has a device test for it), but the dense
+    /// decode path runs the **cooperative** kernel today, and that is a
+    /// different transcription. So the gate for letting a dense model reach
+    /// the pairs kernel is this comparison, not the routed one.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit() {
+        use super::*;
+        const WIDTH: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            for outputs in [256usize, 1024, 4096] {
+                let weight = super::synthetic_weight(format, WIDTH, outputs);
+                let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                let values: Vec<f32> = (0..WIDTH)
+                    .map(|index| ((index * 29 % 251) as f32 - 125.0) / 97.0)
+                    .collect();
+                let mut arms: Vec<Vec<f32>> = Vec::new();
+                for paired in [false, true] {
+                    let layout = BatchedLinearLayout::new(1, WIDTH, outputs).unwrap();
+                    let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                    if paired {
+                        ops.enable_dense_paired_k_quants();
+                    }
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    ops.write_f32(layout.input, &values).unwrap();
+                    ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+                        .unwrap();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    ops.record_weight_matmul_rows(
+                        &commands,
+                        bindings,
+                        layout.input,
+                        layout.q8,
+                        layout.scales,
+                        layout.sums,
+                        layout.q8,
+                        layout.scales,
+                        &[(layout.output, outputs, outputs * 4)],
+                        WIDTH,
+                        1,
+                        WIDTH,
+                    )
+                    .unwrap();
+                    commands.submit_and_wait().unwrap();
+                    arms.push(ops.read_f32(layout.output, outputs).unwrap().to_vec());
+                }
+                let (shared, paired) = (&arms[0], &arms[1]);
+                // The arms have to have computed something: an all-zero
+                // output would make the bit comparison below vacuous.
+                assert!(
+                    shared.iter().all(|value| value.is_finite())
+                        && shared.iter().any(|value| *value != 0.0),
+                    "{format:?} {WIDTH}x{outputs}: the shared kernel wrote nothing"
+                );
+                let first_bad = shared
+                    .iter()
+                    .zip(paired.iter())
+                    .position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(
+                    first_bad, None,
+                    "{format:?} {WIDTH}x{outputs}: the pairs kernel differs at {:?}                      (shared {} / paired {})",
+                    first_bad.map(|index| (index, shared[index], paired[index])),
+                    first_bad.map(|index| shared[index]).unwrap_or(0.0),
+                    first_bad.map(|index| paired[index]).unwrap_or(0.0),
+                );
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
         }
     }
 
