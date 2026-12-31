@@ -2,7 +2,9 @@
 
 [有道发布的模型](https://huggingface.co/netease-youdao/Confucius4-T3PO)接收文字片段。每次推理可以等待更多原文，也可以提交一段译文。输入可以是上游 ASR 已经确认的增量文字。语音识别、改写上一段输入、术语表和朗读不在这个解码器的范围内。
 
-当前状态为 **Experimental**。优先使用[官方 Q5_K_M](https://huggingface.co/netease-youdao/Confucius4-T3PO-GGUF) 和 `--kv-cache f32`。各精度的运行记录和误差分析见[验证记录](../../tools/oracle/confucius4_t3po/validation.md)。
+当前状态为 **Experimental**。优先使用[官方 Q5_K_M](https://huggingface.co/netease-youdao/Confucius4-T3PO-GGUF) 和 `--kv-cache f32`。各精度的运行记录和误差分析见[验证记录](../../tools/oracle/confucius4_t3po/validation.md)；命令、请求体与错误码见[用法](../usage/confucius4-t3po.md)。
+
+这组数值门槛（相对 L2 ≤ 0.05、余弦 ≥ 0.998、KL ≤ 0.01）与推荐配置都是**在 Apple M3 Max（aarch64）上量的**。让 K 量化投影按块求整数和的那条路径只在带 dotprod 的 ARM64 上启用（见下文「模型和计算」）；x86 走原有归约，行为相对改动前不变，但**这组门槛没有在 x86 上量过**。
 
 ## 快速运行
 
@@ -65,7 +67,7 @@ SSE 逐段发送 `wait` 或 `translation`。最后的 `done` 事件带上新的 
 
 ## 模型和计算
 
-官方 GGUF 使用 `qwen2`，实际名称为 `Confucius4-SimulTrans`。转换器写入 `Confucius4-T3PO`。入口只接受这两个名称与架构的组合，继续校验元数据、控制 token、579 个必需张量的 shape、存储类型和字节数。其他 Qwen2 权重沿用原来的分发。
+官方 GGUF 使用 `qwen2`，实际名称为 `Confucius4-SimulTrans`。转换器写入 `Confucius4-T3PO`。入口只接受这两个名称与架构的组合，继续校验元数据、控制 token、579 个必需张量的 shape、存储类型和字节数。其他 Qwen2 权重沿用原来的分发。**不要改写 GGUF 内部的 `general.name`**：改名后它会按普通 Qwen2 加载，同传入口、模板与上面的校验全部静默失效（磁盘上的文件名可以改）。
 
 | 组件 | 契约 |
 |---|---|

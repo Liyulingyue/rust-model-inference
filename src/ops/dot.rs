@@ -724,14 +724,17 @@ unsafe fn dot_f16_half_neon(x: *const u16, y: *const u16, n: usize) -> f32 {
     debug_assert_eq!(n % 32, 0);
     let bits: u32;
     // `fmla v.8h`: four **f16** accumulators, widened to f32 only at the end.
-    // Native ggml attention order on ARM with half arithmetic.
+    // Bit-for-bit what ggml's NEON attention dot does, and what
+    // `neon_f16_attention_dot_matches_ggml_four_accumulator_reduction` pins.
     //
     // The generic dot keeps this opt-in because it is not free of accuracy:
     // the whole sum carries f16 precision, which costs about
     // `sqrt(head_dim) * eps_f16` and can overflow to inf past 65504. The x86
     // path never did this -- `_mm256_cvtph_ps` then `_mm256_fmadd_ps` -- so
     // leaving this on by default also made the same function mean two different
-    // things depending on the host. TODO-025.
+    // things depending on the host. TODO-025. `dot_f16_kv` is the one caller
+    // that takes it unconditionally, and it retries in f32 when the half sum
+    // is not finite.
     asm!(
         "movi v0.8h, #0", "movi v1.8h, #0",
         "movi v2.8h, #0", "movi v3.8h, #0",
