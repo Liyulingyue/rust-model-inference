@@ -192,6 +192,15 @@ impl Qwen3VulkanSession {
         model: &Qwen3Model,
         rows: usize,
     ) -> Result<(), VulkanError> {
+        // The rows fit: the weights are not needed. Building them is one
+        // tensor lookup per weight, and a lookup is a **linear scan** of
+        // the GGUF tensor table -- 196 of them (28 layers x 7) for a
+        // Qwen3-0.6B -- so the list is a few milliseconds of string
+        // comparisons, on the decode path, once per token. The reservation
+        // below would have thrown them away anyway.
+        if rows <= self.max_rows() {
+            return Ok(());
+        }
         self.reserve_dense_rows(&dense_weights(model)?, rows)
     }
 

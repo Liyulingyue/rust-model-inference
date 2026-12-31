@@ -2036,6 +2036,14 @@ impl DenseVulkanSession {
         })
     }
 
+    /// The chunk size the session was built for.
+    ///
+    /// A caller that only wants to know whether its rows fit asks this
+    /// first: building the weight list costs a tensor lookup per weight.
+    pub(crate) fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
     pub(crate) fn reserve_dense_rows(
         &mut self,
         weights: &DenseWeights<'_>,
