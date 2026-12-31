@@ -25572,9 +25572,9 @@ mod tests {
             OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_F16],
             "attention_online_multi_f16"
         );
-        // The unstaged K-quant kernels are appended after that, and the
-        // cooperative matrix spike after them, so the tail of the table is
-        // those three.
+        // The unstaged K-quant kernels are appended after that, the
+        // cooperative matrix spike after them and the narrow convolution
+        // tile after that, so the tail of the table is those four.
         assert_eq!(
             Q4_K_MATMUL_COOPERATIVE_DIRECT,
             ATTENTION_ONLINE_MULTI_F16 + 1
@@ -25583,7 +25583,7 @@ mod tests {
             Q5_K_MATMUL_COOPERATIVE_DIRECT,
             Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
         );
-        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 2);
+        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 3);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q4_K_MATMUL_COOPERATIVE_DIRECT],
             "q4_k_matmul_cooperative_direct"
