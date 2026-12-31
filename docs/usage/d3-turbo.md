@@ -26,10 +26,11 @@ Formats: `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `q4_k`, `q5_k`, `q6_k`.
 Only compatible language-model matrices use the selected format; vision,
 normalization, convolution auxiliaries and the readout remain F32. K formats
 accept `--workers 8` for bounded parallel conversion. Existing outputs and
-partial files are never overwritten. A supplied ModelScope manifest is verified
-before its source revision (when the manifest records `revision` or `built_utc`)
-is embedded in the GGUF; both the `files` list and `files_sha256`/`files_bytes`
-tables are supported, and a manifest without either is rejected.
+partial files are never overwritten. Every supplied ModelScope manifest and
+every present `files` list or `files_sha256`/`files_bytes` table is verified
+before its source revision (when the manifest records `revision` or
+`built_utc`) is embedded in the GGUF. A manifest without either table is
+rejected.
 
 Save a request such as:
 

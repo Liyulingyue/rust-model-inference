@@ -96,11 +96,13 @@ by one ULP on rare rounding boundaries: x86_64 with AVX2+FMA computes
 `id = 127 / amax`, while the scalar and aarch64 NEON kernels compute
 `id = 1 / (amax / 127)`. The independent reference now selects the host
 contract (`--activation-contract auto|division|reciprocal`); hosts where the
-AVX2+FMA probe is unavailable fall back to the scalar reciprocal contract. On
-this M4 host the reference uses reciprocal. Before that fix, one of 239,616 activation
-codes in the d3.1-nano layer-0 projection fixture flipped a rounding boundary
-and produced a 0.00429 max-abs difference that was a reference-contract
-artefact, not a weight-decoding error. No threshold was changed.
+AVX2+FMA probe is unavailable fall back to the scalar reciprocal contract.
+Linux reads `/proc/cpuinfo`, macOS uses `sysctl`, and Windows reads NumPy's
+runtime `__cpu_features__` map for `AVX2` + `FMA3`. On this M4 host the
+reference uses reciprocal. Before that fix, one of 239,616 activation codes in
+the d3.1-nano layer-0 projection fixture flipped a rounding boundary and
+produced a 0.00429 max-abs difference that was a reference-contract artefact,
+not a weight-decoding error. No threshold was changed.
 
 ## Results
 

@@ -29,53 +29,101 @@ CONFIG_FILES = ("config.json", "decision_config.json", "tokenizer.json", "tokeni
 ARCHITECTURES = {"d3_turbo": "vllm-sr/d3-turbo", "d3_nano": "vllm-sr/d3.1-nano"}
 
 
-def _verify_manifest_file(root, name, size, sha256, label):
-    source = root / name
-    if source.stat().st_size != size:
+def _verify_manifest_file(root, name, size, sha256, label, size_cache, hash_cache):
+    if name not in size_cache:
+        size_cache[name] = (root / name).stat().st_size
+    if size_cache[name] != size:
         raise ValueError(f"source size differs from {label}: {name}")
-    with source.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if digest != sha256:
+    if name not in hash_cache:
+        with (root / name).open("rb") as stream:
+            hash_cache[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if hash_cache[name] != sha256:
         raise ValueError(f"source SHA256 differs from {label}: {name}")
 
 
+def _verify_manifest_files(root, label, files, names, size_cache, hash_cache):
+    if not isinstance(files, list):
+        raise ValueError(f"{label} has an invalid files list")
+    entries = {}
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("Path"), str):
+            raise ValueError(f"{label} has an invalid files entry")
+        entries[item["Path"]] = item
+    for name in names:
+        if name not in entries:
+            raise ValueError(f"source is absent from {label}: {name}")
+        entry = entries[name]
+        if not isinstance(entry.get("Size"), int) or not isinstance(entry.get("Sha256"), str):
+            raise ValueError(f"{label} has an invalid entry for {name}")
+        _verify_manifest_file(
+            root,
+            name,
+            entry["Size"],
+            entry["Sha256"],
+            label,
+            size_cache,
+            hash_cache,
+        )
+
+
+def _verify_manifest_hashes(root, label, manifest, names, size_cache, hash_cache):
+    expected_hashes = manifest.get("files_sha256")
+    expected_sizes = manifest.get("files_bytes")
+    if expected_hashes is None and expected_sizes is None:
+        return False
+    if (
+        not isinstance(expected_hashes, dict)
+        or not expected_hashes
+        or not isinstance(expected_sizes, dict)
+        or not expected_sizes
+    ):
+        raise ValueError(f"{label} has an invalid file hash table")
+    for name in names:
+        if name not in expected_hashes or name not in expected_sizes:
+            raise ValueError(f"source is absent from {label}: {name}")
+        if not isinstance(expected_sizes[name], int) or not isinstance(
+            expected_hashes[name], str
+        ):
+            raise ValueError(f"{label} has an invalid entry for {name}")
+        _verify_manifest_file(
+            root,
+            name,
+            expected_sizes[name],
+            expected_hashes[name],
+            label,
+            size_cache,
+            hash_cache,
+        )
+    return True
+
+
 def verify_manifest(root, names):
+    first = None
+    size_cache = {}
+    hash_cache = {}
     for label in ("modelscope-files.json", "MODEL_MANIFEST.json"):
         path = root / label
         if not path.is_file():
             continue
         manifest = json.loads(path.read_text())
+        if not isinstance(manifest, dict):
+            raise ValueError(f"{label} must contain a JSON object")
+        if first is None:
+            first = manifest
+        verified = False
         files = manifest.get("files")
         if files is not None:
-            if not isinstance(files, list):
-                raise ValueError(f"{label} has an invalid files list")
-            entries = {}
-            for item in files:
-                if not isinstance(item, dict) or not isinstance(item.get("Path"), str):
-                    raise ValueError(f"{label} has an invalid files entry")
-                entries[item["Path"]] = item
-            for name in names:
-                if name not in entries:
-                    raise ValueError(f"source is absent from {label}: {name}")
-                entry = entries[name]
-                if not isinstance(entry.get("Size"), int) or not isinstance(entry.get("Sha256"), str):
-                    raise ValueError(f"{label} has an invalid entry for {name}")
-                _verify_manifest_file(root, name, entry["Size"], entry["Sha256"], label)
-            return manifest
-        hashes = manifest.get("files_sha256")
-        sizes = manifest.get("files_bytes")
-        if hashes is None and sizes is None:
+            _verify_manifest_files(
+                root, label, files, names, size_cache, hash_cache
+            )
+            verified = True
+        if _verify_manifest_hashes(
+            root, label, manifest, names, size_cache, hash_cache
+        ):
+            verified = True
+        if not verified:
             raise ValueError(f"{label} has no files or files_sha256/files_bytes table")
-        if not isinstance(hashes, dict) or not hashes or not isinstance(sizes, dict) or not sizes:
-            raise ValueError(f"{label} has an invalid file hash table")
-        for name in names:
-            if name not in hashes or name not in sizes:
-                raise ValueError(f"source is absent from {label}: {name}")
-            if not isinstance(sizes[name], int) or not isinstance(hashes[name], str):
-                raise ValueError(f"{label} has an invalid entry for {name}")
-            _verify_manifest_file(root, name, sizes[name], hashes[name], label)
-        return manifest
-    return None
+    return first
 
 
 def encode_matrix(values, kind):
@@ -267,9 +315,19 @@ def convert(root, output, kind, workers=1, architecture=None):
             }
             if error.errno not in unsupported:
                 raise
-            with output.open("xb"):
-                pass
-            os.replace(partial, output)
+            with output.open("xb") as reservation:
+                reserved = os.fstat(reservation.fileno())
+            try:
+                os.replace(partial, output)
+            except BaseException:
+                try:
+                    current = output.stat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if current.st_size == 0 and os.path.samestat(reserved, current):
+                        output.unlink(missing_ok=True)
+                raise
     finally:
         partial.unlink(missing_ok=True)
 

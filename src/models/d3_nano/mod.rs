@@ -17,6 +17,28 @@ fn read_json(path: &Path) -> Option<Value> {
         .and_then(|data| serde_json::from_slice(&data).ok())
 }
 
+pub(crate) fn is_candidate(path: &Path) -> bool {
+    if !path.is_dir() || path.join("vela3_config.json").is_file() {
+        return false;
+    }
+    if read_json(&path.join("MODEL_MANIFEST.json")).is_some_and(|manifest| {
+        manifest["model_name"] == "d3.1-nano" || manifest["repo_id"] == MODEL_NAME
+    }) {
+        return true;
+    }
+    let Some(decision) = read_json(&path.join("decision_config.json")) else {
+        return false;
+    };
+    if decision["format_id"] != "d3-code-readout-v1" {
+        return false;
+    }
+    decision["base_model"] == "Qwen/Qwen3.5-2B"
+        || read_json(&path.join("config.json")).is_some_and(|config| {
+            config["text_config"]["hidden_size"].as_u64() == Some(2048)
+                && config["text_config"]["num_hidden_layers"].as_u64() == Some(24)
+        })
+}
+
 pub(crate) fn contract_matches(path: &Path) -> bool {
     if !path.is_dir() || path.join("vela3_config.json").is_file() {
         return false;
@@ -181,6 +203,67 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("MODEL_MANIFEST.json"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_nano_contract_is_never_turbo_fallback() {
+        for (name, decision_change, config_change) in [
+            ("systemone", true, false),
+            ("base-model", true, false),
+            ("hidden-size", false, true),
+            ("layers", false, true),
+        ] {
+            let root = model_dir(name);
+            if decision_change {
+                let mut decision: Value = serde_json::from_slice(
+                    &std::fs::read(root.join("decision_config.json")).unwrap(),
+                )
+                .unwrap();
+                match name {
+                    "systemone" => decision["systemone"] = json!({"question_types": ["box"]}),
+                    "base-model" => decision["base_model"] = json!("custom/model"),
+                    _ => unreachable!(),
+                }
+                std::fs::write(
+                    root.join("decision_config.json"),
+                    serde_json::to_vec(&decision).unwrap(),
+                )
+                .unwrap();
+            }
+            if config_change {
+                let mut config: Value =
+                    serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap())
+                        .unwrap();
+                match name {
+                    "hidden-size" => config["text_config"]["hidden_size"] = json!(1024),
+                    "layers" => config["text_config"]["num_hidden_layers"] = json!(23),
+                    _ => unreachable!(),
+                }
+                std::fs::write(
+                    root.join("config.json"),
+                    serde_json::to_vec(&config).unwrap(),
+                )
+                .unwrap();
+            }
+            assert!(!contract_matches(&root), "{name}");
+            assert!(is_candidate(&root), "{name}");
+            assert!(!d3_turbo::matches_model(&root), "{name}");
+            let error = Engine::load(&root, 1, ComputePolicy::Cpu, 8192)
+                .err()
+                .unwrap();
+            assert!(error.contains("d3_nano"), "{name}: {error}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn plain_qwen_3_5_2b_directory_is_not_a_d3_decision_model() {
+        let root = model_dir("plain-2b");
+        std::fs::remove_file(root.join("decision_config.json")).unwrap();
+        assert!(!is_candidate(&root));
+        assert!(!matches_model(&root));
+        assert!(!d3_turbo::matches_model(&root));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

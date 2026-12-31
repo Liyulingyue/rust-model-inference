@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tools.converter.d3_turbo.convert import CONFIG_FILES, convert, encode_matrix
+from tools.converter.d3_turbo.convert import CONFIG_FILES, convert, encode_matrix, verify_manifest
 from tools.converter.utils.gguf import GGML_BF16, GGML_F16, GGML_F32, GGML_Q8_0, GgufWriter
 from tools.converter.utils.gguf import f32_to_bf16, read_gguf_directory, read_gguf_tensor_bytes
 
@@ -145,6 +145,39 @@ class MatrixFormats(unittest.TestCase):
                     convert(root, output, "f32")
             self.assertFalse(output.with_suffix(".gguf.partial").exists())
 
+            failed = root / "failed.gguf"
+            with patch.object(
+                Path,
+                "hardlink_to",
+                side_effect=OSError(errno.EOPNOTSUPP, "no hard links"),
+            ), patch(
+                "tools.converter.d3_turbo.convert.os.replace",
+                side_effect=OSError(errno.EIO, "replace failed"),
+            ):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    convert(root, failed, "f32")
+            self.assertFalse(failed.exists())
+            self.assertFalse(failed.with_suffix(".gguf.partial").exists())
+
+            foreign = root / "foreign.gguf"
+
+            def replace_with_foreign(_partial, output):
+                output.write_bytes(b"keep foreign")
+                raise OSError(errno.EIO, "replace failed")
+
+            with patch.object(
+                Path,
+                "hardlink_to",
+                side_effect=OSError(errno.EOPNOTSUPP, "no hard links"),
+            ), patch(
+                "tools.converter.d3_turbo.convert.os.replace",
+                side_effect=replace_with_foreign,
+            ):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    convert(root, foreign, "f32")
+            self.assertEqual(foreign.read_bytes(), b"keep foreign")
+            self.assertFalse(foreign.with_suffix(".gguf.partial").exists())
+
     def test_legacy_manifest_files_array_is_still_verified(self):
         def save(path, tensors):
             header, data = {}, bytearray()
@@ -199,6 +232,55 @@ class MatrixFormats(unittest.TestCase):
             (root / "MODEL_MANIFEST.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "absent from MODEL_MANIFEST.json"):
                 convert(root, root / "missing.gguf", "f32")
+
+    def test_all_present_manifests_and_tables_are_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ["model.bin", "readout.bin"]
+            for name, data in zip(names, [b"model", b"readout"]):
+                (root / name).write_bytes(data)
+
+            def legacy_manifest():
+                return {
+                    "revision": "legacy-revision",
+                    "files": [
+                        {
+                            "Path": name,
+                            "Size": (root / name).stat().st_size,
+                            "Sha256": hashlib.sha256((root / name).read_bytes()).hexdigest(),
+                        }
+                        for name in names
+                    ],
+                }
+
+            def hash_manifest():
+                return {
+                    "files_sha256": {
+                        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                        for name in names
+                    },
+                    "files_bytes": {name: (root / name).stat().st_size for name in names},
+                }
+
+            (root / "modelscope-files.json").write_text(json.dumps(legacy_manifest()))
+            hashes = hash_manifest()
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps(hashes))
+            self.assertEqual(verify_manifest(root, names)["revision"], "legacy-revision")
+
+            hashes["files_sha256"][names[0]] = "0" * 64
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps(hashes))
+            with self.assertRaisesRegex(ValueError, "MODEL_MANIFEST.json"):
+                verify_manifest(root, names)
+
+            (root / "modelscope-files.json").unlink()
+            combined = legacy_manifest()
+            combined.update(hash_manifest())
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps(combined))
+            verify_manifest(root, names)
+            combined["files_sha256"][names[0]] = "0" * 64
+            (root / "MODEL_MANIFEST.json").write_text(json.dumps(combined))
+            with self.assertRaisesRegex(ValueError, "MODEL_MANIFEST.json"):
+                verify_manifest(root, names)
 
 
 if __name__ == "__main__":

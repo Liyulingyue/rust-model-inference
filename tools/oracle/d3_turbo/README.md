@@ -56,7 +56,9 @@ F32 checkpoint comparison for a same-weight quantized comparison.
 
 `--activation-contract auto|division|reciprocal` selects the Q8 activation
 rounding formula; `auto` follows the host kernel (`x86_64` AVX2+FMA uses
-`127/amax`, scalar/NEON/unknown hosts use `1/(amax/127)`).
+`127/amax`, scalar/NEON/unknown hosts use `1/(amax/127)`). Linux reads
+`/proc/cpuinfo`, macOS uses `sysctl`, and Windows uses NumPy's runtime
+`__cpu_features__` map for `AVX2` + `FMA3`.
 
 `make_media.py` creates small deterministic image/video requests on that host.
 Video checks require FFmpeg/ffprobe and the official runtime's OpenCV decoder.

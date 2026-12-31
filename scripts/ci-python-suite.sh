@@ -10,10 +10,9 @@
 # covered **127** of them. The 13 that were missing before that date are in
 # now -- each one was run first, and all thirteen were green.
 #
-# Re-measured 2026-12-30 (UniMerge): `tools/` holds **129** test files and this script
-# covers **129** of them. The two new UniMerge tests were run first
-# (`tools/converter/unimerge/test_convert.py`,
-# `tools/oracle/unimerge/test_verify.py`) and both were green.
+# Re-measured 2026-12-31 (D3.1 Nano): `tools/` holds **130** test files and this script
+# covers **130** of them. The 2026-12-30 UniMerge count was 129; the new
+# D3 Nano converter test was run first and is green.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says

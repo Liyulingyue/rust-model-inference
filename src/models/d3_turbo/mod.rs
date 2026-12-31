@@ -63,7 +63,7 @@ impl Profile {
 pub fn matches_model(path: &Path) -> bool {
     path.is_dir()
         && !path.join("vela3_config.json").is_file()
-        && !crate::models::d3_nano::contract_matches(path)
+        && !crate::models::d3_nano::is_candidate(path)
         && std::fs::read(path.join("decision_config.json"))
             .ok()
             .and_then(|data| serde_json::from_slice::<Value>(&data).ok())

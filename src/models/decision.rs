@@ -20,7 +20,7 @@ pub fn is_arch(arch: &str) -> bool {
 }
 
 pub fn is_model_directory(path: &Path) -> bool {
-    super::d3_nano::matches_model(path) || super::d3_turbo::matches_model(path)
+    super::d3_nano::is_candidate(path) || super::d3_turbo::matches_model(path)
 }
 
 pub fn validate_request(
@@ -28,7 +28,7 @@ pub fn validate_request(
     source: Option<&dyn TensorSource>,
     request: &Value,
 ) -> Result<(), String> {
-    if super::d3_nano::matches_model(path)
+    if super::d3_nano::is_candidate(path)
         || source.is_some_and(|s| {
             s.metadata("general.architecture")
                 .and_then(MetaValue::to_string_val)
@@ -57,7 +57,7 @@ impl Engine {
         context: usize,
         compute: ComputePolicy,
     ) -> Result<Self, String> {
-        if super::d3_nano::matches_model(path) {
+        if super::d3_nano::is_candidate(path) {
             if thinker_path.is_some() {
                 return Err("d3.1-nano has no thinker component".into());
             }
@@ -157,11 +157,11 @@ pub fn system_one(
     compute: ComputePolicy,
 ) -> Result<Value, String> {
     let native = adapter.is_none()
-        && (super::d3_nano::matches_model(path)
+        && (super::d3_nano::is_candidate(path)
             || super::d3_turbo::matches_model(path)
             || path.is_file());
     if native {
-        if super::d3_nano::matches_model(path) {
+        if super::d3_nano::is_candidate(path) {
             super::d3_nano::validate_request(request)?;
         } else if super::d3_turbo::matches_model(path) {
             super::d3_turbo::validate_request(request)?;

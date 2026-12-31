@@ -2,9 +2,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
+from tools.oracle.d3_turbo import cpu_contract
 from tools.oracle.d3_turbo.compare import compare
 
 
@@ -43,6 +45,34 @@ class TraceAcceptance(unittest.TestCase):
             self.assertFalse(compare(*paths, lossy=True)["passed"])
             paths[1].with_suffix(".f32").write_bytes(paths[0].with_suffix(".f32").read_bytes())
             self.assertTrue(compare(*paths, lossy=True)["passed"])
+
+
+class CpuContract(unittest.TestCase):
+    def test_windows_uses_numpy_runtime_avx2_and_fma(self):
+        with patch.object(cpu_contract.platform, "machine", return_value="AMD64"), patch.object(
+            cpu_contract.sys, "platform", "win32"
+        ), patch.object(
+            cpu_contract,
+            "_numpy_cpu_features",
+            return_value={"AVX2": True, "FMA3": True},
+        ):
+            self.assertEqual(cpu_contract.default_q8_contract(), "division")
+
+        with patch.object(cpu_contract.platform, "machine", return_value="AMD64"), patch.object(
+            cpu_contract.sys, "platform", "win32"
+        ), patch.object(
+            cpu_contract,
+            "_numpy_cpu_features",
+            return_value={"AVX2": True, "FMA3": False},
+        ):
+            self.assertEqual(cpu_contract.default_q8_contract(), "reciprocal")
+
+        with patch.object(cpu_contract.platform, "machine", return_value="arm64"), patch.object(
+            cpu_contract,
+            "_numpy_cpu_features",
+            return_value={"AVX2": True, "FMA3": True},
+        ):
+            self.assertEqual(cpu_contract.default_q8_contract(), "reciprocal")
 
 
 if __name__ == "__main__":

@@ -26,8 +26,10 @@ F32 readout.
 
 ## Convert and run
 
-The converter streams the single-file checkpoint and verifies the official
-manifest hashes when `MODEL_MANIFEST.json` is present:
+The converter streams the single-file checkpoint and verifies every supplied
+`modelscope-files.json` / `MODEL_MANIFEST.json`, including every present
+`files` list and `files_sha256` / `files_bytes` table. A manifest without a
+verification table is rejected:
 
 ```bash
 python -m tools.converter.d3_nano.convert models/d3.1-nano \
@@ -39,7 +41,8 @@ Formats: `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `q4_k`, `q5_k`, and
 convolution auxiliaries, and the readout remain F32. Existing outputs and
 partial files are never overwritten. The converter also works on volumes
 without hard links (for example ExFAT): it reserves the destination
-exclusively and atomically replaces the reservation.
+exclusively and atomically replaces the reservation. If the replacement
+fails, the empty reservation is removed instead of blocking later retries.
 
 Save a request:
 

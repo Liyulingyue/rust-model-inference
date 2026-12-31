@@ -52,10 +52,13 @@ weight decoder. Q4_1 additionally models its separately rounded Q8_1 sum.
 
 The shared oracle selects the Q8 activation contract from the host kernel
 (`--activation-contract auto|division|reciprocal`): `x86_64` with AVX2+FMA uses
-`127/amax`, while the scalar and aarch64 NEON kernels use `1/(amax/127)`. The
-2026-11-14 x86_64 EPYC results below used the division contract and are
-unchanged; aarch64 reruns can differ by a single Q8 rounding-boundary code (see
-the d3.1-nano validation for the measured 1-in-239,616 boundary flip).
+`127/amax`, while the scalar and aarch64 NEON kernels use `1/(amax/127)`.
+Linux reads `/proc/cpuinfo`, macOS uses `sysctl`, and Windows reads NumPy's
+runtime `__cpu_features__` map for `AVX2` + `FMA3`; an unavailable probe falls
+back to reciprocal. The 2026-11-14 x86_64 EPYC results below used the division
+contract and are unchanged; aarch64 reruns can differ by a single Q8
+rounding-boundary code (see the d3.1-nano validation for the measured
+1-in-239,616 boundary flip).
 
 - Token IDs, positions, checkpoint order, shape and count: exact.
 - Floating arithmetic: `atol=5e-4`, `rtol=1e-4` at each checkpoint.
