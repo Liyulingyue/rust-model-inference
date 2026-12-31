@@ -246,6 +246,10 @@ pub trait TextRuntime: Send {
     fn validate_video_request(&self, _request: &GenerationRequest) -> Result<(), String> {
         Err("this text runtime does not support video input".into())
     }
+    /// Check decoder restrictions before streaming. Scoring only needs video prefill.
+    fn validate_video_generation(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.validate_video_request(request)
+    }
     /// Generate from `request.token_ids`, streaming decoded chunks to `sink`.
     fn generate(
         &mut self,

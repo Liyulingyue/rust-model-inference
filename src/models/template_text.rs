@@ -27,6 +27,21 @@ pub(crate) fn for_arch(arch: &str) -> Option<&'static dyn TemplateText> {
         .find_map(|&(name, model)| (arch == name).then_some(model))
 }
 
+/// Hybrid checkpoints may share an architecture but use different thinking defaults.
+pub(crate) fn prompt_starts_thinking(
+    arch: &str,
+    source: &dyn TensorSource,
+    tokenizer: &BPETokenizer,
+    ids: &[u32],
+) -> bool {
+    if let Some(model) = for_arch(arch) {
+        return model.prompt_starts_thinking(tokenizer, ids);
+    }
+    super::hybrid::capabilities(source)
+        .prompt_starts_thinking
+        .is_some_and(|detect| detect(tokenizer, ids))
+}
+
 const MODELS: &[(&str, &dyn TemplateText)] = &[
     (
         super::confucius4_t3po::ARCH,

@@ -153,11 +153,14 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2026-12-29: `tools/` holds 129 test files and the script
-    # covers all 129 of them. The 13 that were missing before that date are
+    # Re-measured 2026-12-29: `tools/` held 127 test files and the script
+    # covered all 127 of them. The 13 that were missing before that date are
     # in now. `scripts/tools_test_audit.py --check` is the gate that keeps
     # it that way: a new test file under `tools/` that nobody adds to the
     # list would otherwise never run.
+    #
+    # Re-measured 2026-12-30 (Confucius4-T3PO and UniMerge): `tools/` holds 131 test files and the script
+    # covers all 131 of them.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -859,6 +862,22 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
           RMI_GPU_KQUANT_TILED=1 cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
+      # The vocabulary projection is the biggest read of a token, and the
+      # transposed layout keeps the host's reduction order, so its result is
+      # the native layout's bit for bit. The comparison runs on made-up
+      # weights, so no model file is needed. The two layouts have to be
+      # given the same bytes: the native one is ggml's layout and the
+      # transposed one is the host's rearrangement of it.
+      - name: The vocabulary projection's transposed layout agrees with the native one
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          # A small shape: the software device cannot bind a weight as big
+          # as a model's vocabulary matrix (its maximum storage buffer
+          # range is smaller), and what this step checks is the bit-for-bit
+          # property, which does not depend on the shape. The rates are
+          # measured on a real device, not here.
+          RMI_VOCAB_N_IN=1024 RMI_VOCAB_N_OUT=4096             cargo test --locked --features vulkan --lib vulkan::ops::qwen4_flat::vocab_probe -- --ignored --test-threads=1
       # The SiLU shader clamps its exponential at ±80, at ±88 on the x86 CPU
       # and not at all on aarch64. The three bounds are tabulated in
       # `src/ops/math/exp.rs`; this pins the shader's own on a device, so that
@@ -888,6 +907,20 @@ jobs:
       # the device path stays usable, so its bounds need a test.
       - name: Model contract bounds
         run: cargo test --locked --features vulkan --lib model_contract_tests
+      # The barrier form probe: the shared layer pays a memory barrier after
+      # every dispatch, and the three forms have to be measured on every
+      # device family -- the 2026-12-14 conclusion ("narrowing the barrier
+      # gains nothing") did not reproduce on Intel's integrated graphics.
+      # The probe prints per-dispatch costs and asserts nothing, so the
+      # software ICD can run it.
+      - name: The barrier forms are measured on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          # `2>&1`: the probe prints its numbers on stderr, and `--nocapture`
+          # lets them through, so the log has to take stderr as well.
+          cargo test --locked --features vulkan --lib vulkan_barrier_forms_cost_per_dispatch -- --ignored --nocapture --test-threads=1 2>&1 | tee target/barrier-forms.log
+          grep -Fq "[barrier]" target/barrier-forms.log
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its

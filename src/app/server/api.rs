@@ -958,8 +958,12 @@ fn generate(
     // must not cut generation short, and the parser should never see it.
     // A template can open the reasoning block in the prompt itself.
     let started_thinking = state.model.text_backend().is_some_and(|text| {
-        crate::models::template_text::for_arch(&text.arch)
-            .is_some_and(|model| model.prompt_starts_thinking(&text.tokenizer, &prompt.ids))
+        crate::models::template_text::prompt_starts_thinking(
+            &text.arch,
+            text.source.as_ref(),
+            &text.tokenizer,
+            &prompt.ids,
+        )
     });
     let mut think = think::ThinkFilter::new().with_answer_prefix(parser.answer_prefix());
     if started_thinking {

@@ -7251,3 +7251,41 @@ CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**
 `docs/develop/REFACTOR_PLAN.md`、`docs/develop/MODEL_ORGANIZATION.md`、
 `docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
+
+### 4.105 HTTP 与 CLI 的上限要分开写：Kandinsky ImageSR 的输出上限、单边尺寸、tile 数与请求超时
+
+TODO-091 说的是一件具体的事：`--image-upscale` 的 **HTTP** 端点只有输入侧的
+16 MiB 上限，输出侧却和 CLI 共用 64 Mi 像素；而 `Blend` 为整幅输出分配约 1 GiB，
+一次渲染独占唯一的 generation slot，`spawn_blocking` 没有 timeout ⇒ **一个请求可以
+占着它跑几个小时**，客户端断开后任务还继续。
+
+**改法**：
+
+* **上限分开**（`OutputLimits`）：CLI 保留历史口径（64 Mi 像素），HTTP 端点用
+  **16 Mi 像素 + 单边 8192 + 1024 个 tile**。像素数只约束面积，**约束不了长宽比**
+  ⇒ 64 Mi 像素摊在一条边上就是 65 536 个 tile，所以单边与 tile 数要单独限。
+  超限的请求在 **进入 VAE / DiT 之前** 就被 400 掉（`decode` 之后、`upscale` 之前）。
+* **请求超时**：HTTP 端点给渲染 600 s（`RMI_UPSCALE_TIMEOUT_SECS` 可改），超时答
+  **504**。渲染跑在 blocking 线程上**杀不掉**，所以超时是「请它停」而不是「杀掉它」。
+* **取消**：tile 之间检查一个取消标志（`Model::upscale` 的 `cancelled` 参数）。标志由
+  handler 的 `CancelOnDrop` 守卫设置 ⇒ **handler 返回**（正常结束）与 **handler 被
+  丢弃**（客户端断开）都会设它 ⇒ 仍在跑的渲染在下一个 tile 边界停下，把 generation
+  slot 还回来，而不是占着它几个小时。slot 的 permit 仍在渲染闭包里（超时**不**提前
+  释放 permit：那会让两个渲染并发，显存会爆）。
+
+**教训一**：**HTTP 与 CLI 共用一个上限，等于把「本地用户自己承担」的风险转给了陌生
+人**。同一个模型、同一段代码，两条入口的预算可以不同——但**必须写在文档里**，
+否则「64 Mi」这句话会被两边都当真。
+
+**教训二**：**面积上限约束不了长宽比**。1 048 576 × 1 的输出只有 1 Mi 像素，却要
+65 536 个 tile ⇒ 上限要按**工作量**（tile 数）和**单边尺寸**各写一条。
+
+**教训三**：**blocking 线程杀不掉，只能请它停** ⇒ 超时与客户端断开都要落成一个
+「取消标志 + 协作检查」，而不是指望 `abort`；而**取消标志的设置点要覆盖两种结束**
+（正常返回与 future 被丢弃），只覆盖一种就会漏掉客户端断开那条。
+
+**关联**：`src/models/diffusion/kandinsky_imagesr/mod.rs`（`OutputLimits`、
+`dimensions_within`、`tile_count`、`upscale` 的取消检查）、
+`src/app/image_upscale.rs`（CLI 走 `OutputLimits::CLI`）、
+`src/app/server/image_upscale.rs`（HTTP 上限、超时、`CancelOnDrop`）、
+`docs/usage/kandinsky-imagesr.md`。
