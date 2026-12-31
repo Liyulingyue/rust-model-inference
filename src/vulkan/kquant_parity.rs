@@ -421,6 +421,10 @@ pub(crate) fn q5_k_tiled_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
 /// `+=`, so that each line can be checked against the pinned statement.
 #[allow(clippy::assign_op_pattern)]
 pub(crate) fn q4_k_row_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    q4_k_row_shader_dot_impl::<false>(weight, q8k)
+}
+
+fn q4_k_row_shader_dot_impl<const BLOCK: bool>(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
     let mut block_total = 0.0f32;
     for (index, block) in q8k.iter().enumerate() {
         let offset = index * BLOCK_Q4K_SIZE;
@@ -439,8 +443,13 @@ pub(crate) fn q4_k_row_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
         let minimum_dot: i32 = minimum_partial.iter().sum();
         let main_term = factor * main_dot as f32;
         let minimum_term = (-q4_min * q8_scale) * minimum_dot as f32;
-        block_total = block_total + minimum_term;
-        block_total = block_total + main_term;
+        if BLOCK {
+            block_total = (-q4_min * q8_scale).mul_add(minimum_dot as f32, block_total);
+            block_total = factor.mul_add(main_dot as f32, block_total);
+        } else {
+            block_total = block_total + minimum_term;
+            block_total = block_total + main_term;
+        }
     }
     block_total
 }
@@ -482,6 +491,10 @@ pub(crate) fn q4_k_cooperative_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f3
 /// checked against the pinned statement.
 #[allow(clippy::assign_op_pattern)]
 pub(crate) fn q5_k_row_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    q5_k_row_shader_dot_impl::<false>(weight, q8k)
+}
+
+fn q5_k_row_shader_dot_impl<const BLOCK: bool>(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
     let mut sums = [0.0f32; 4];
     let mut correction = 0.0f32;
     for (index, block) in q8k.iter().enumerate() {
@@ -497,14 +510,23 @@ pub(crate) fn q5_k_row_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
         let (partial, minimum_partial) = q5_k_lane_partials(bytes, &block.qs);
 
         let factor = q8_scale * q5_scale;
+        let mut main_dot = 0;
         for position_class in 0..4usize {
             let class_sum = partial[position_class] + partial[position_class + 4];
-            sums[position_class] = (class_sum as f32).mul_add(factor, sums[position_class]);
+            if BLOCK {
+                main_dot += class_sum;
+            } else {
+                sums[position_class] = (class_sum as f32).mul_add(factor, sums[position_class]);
+            }
         }
         let minimum_dot: i32 = minimum_partial.iter().sum();
         let minimum_factor = -q5_min * q8_scale;
         let minimum_term = minimum_factor * minimum_dot as f32;
-        correction = correction + minimum_term;
+        correction += if BLOCK {
+            factor.mul_add(main_dot as f32, minimum_term)
+        } else {
+            minimum_term
+        };
     }
     let s01 = sums[0] + sums[1];
     let s23 = sums[2] + sums[3];
@@ -685,6 +707,10 @@ pub(crate) fn q3_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
 /// multiply-add joins each lane's running F32 sum per super-block, and the
 /// row result is the `vaddvq_f32` pairwise tree.
 pub(crate) fn q6_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    q6_k_shader_dot_impl::<false>(weight, q8k)
+}
+
+fn q6_k_shader_dot_impl<const BLOCK: bool>(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
     let mut sums = [0.0f32; 4];
     for (index, block) in q8k.iter().enumerate() {
         let offset = index * BLOCK_Q6K_SIZE;
@@ -734,6 +760,10 @@ pub(crate) fn q6_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
             }
         }
 
+        if BLOCK {
+            sums[0] = d.mul_add(lanes.iter().sum::<i32>() as f32, sums[0]);
+            continue;
+        }
         // One fused multiply-add per lane per super-block, like vfmaq_n_f32.
         for (lane, sum) in sums.iter_mut().enumerate() {
             *sum = (lanes[lane] as f32).mul_add(d, *sum);
@@ -1168,6 +1198,11 @@ mod tests {
         ),
     ];
 
+    // The ordinary branch retains its existing shared order. Track the
+    // dense block-reduction alternative in the same shader, including its FMAs.
+    const Q4_BLOCK_MIN: &str =
+        "block_total = fma(-q4_min * q8_scale, float(minimum_dot), block_total);";
+    const Q4_BLOCK_MAIN: &str = "block_total = fma(factor, float(main_dot), block_total);";
     const Q4_ROW_STATEMENTS: &[&str] = &[
         F16_DECODE,
         Q4_TOTAL_ZERO,
@@ -1177,6 +1212,8 @@ mod tests {
         Q4_FACTOR,
         Q4_MAIN_TERM,
         Q4_MINIMUM_TERM,
+        Q4_BLOCK_MIN,
+        Q4_BLOCK_MAIN,
         Q4_ADD_MINIMUM,
         Q4_ADD_MAIN,
         Q4_SUM,
@@ -1203,7 +1240,8 @@ mod tests {
     const Q5_MINIMUM_TERM: &str =
         "precise float minimum_term = minimum_factor * float(minimum_dot);";
     const Q5_ROW_FMA: &str =
-        "sums[position_class] = fma(float(class_sum), factor, sums[position_class]);";
+        "else sums[position_class] = fma(float(class_sum), factor, sums[position_class]);";
+    const Q5_ROW_CORRECTION: &str = "correction = correction + (blockwise ? fma(factor, float(main_dot), minimum_term) : minimum_term);";
     const Q5_ROW_SUM: &str = "precise float sum = correction + (s01 + s23);";
     const Q5_COOPERATIVE_FMA: &str = "class_acc = fma(float(class_total), factor, class_acc);";
     const Q5_COOPERATIVE_ADD: &str = "correction_acc = correction_acc + minimum_term;";
@@ -1220,7 +1258,7 @@ mod tests {
         Q5_ROW_FMA,
         Q5_MINIMUM_FACTOR,
         Q5_MINIMUM_TERM,
-        "correction = correction + minimum_term;",
+        Q5_ROW_CORRECTION,
         "precise float s01 = sums[0] + sums[1];",
         "precise float s23 = sums[2] + sums[3];",
         Q5_ROW_SUM,
@@ -1337,6 +1375,7 @@ mod tests {
     );
 
     const Q4_ROW_MUTATIONS: &[Mutation] = &[
+        Mutation::Swap(Q4_BLOCK_MIN, Q4_BLOCK_MAIN),
         Mutation::Swap(Q4_ADD_MINIMUM, Q4_ADD_MAIN),
         Mutation::Fuse {
             gone: Q4_ADD_MINIMUM,
@@ -1375,7 +1414,7 @@ mod tests {
             ),
         ),
         Mutation::Rewrite(
-            "correction = correction + minimum_term;",
+            Q5_ROW_CORRECTION,
             "correction = fma(minimum_factor, float(minimum_dot), correction);",
         ),
         Mutation::Rewrite(Q5_ROW_SUM, "precise float sum = (correction + s01) + s23;"),
@@ -1485,11 +1524,11 @@ mod tests {
 
     /// The two-line Q6_K statement that decodes the block scale, and the two
     /// lines of the `vaddvq_f32`-shaped pairwise tree.
-    const Q6_SCALE_FIRST: &str =
-        "precise float scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))";
+    const Q6_SCALE_FIRST: &str = "scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))";
     const Q6_SCALE_SECOND: &str =
         "* uintBitsToFloat(arena.data[pc.scales_word + activation_row * pc.scales_stride + block]);";
-    const Q6_FMA: &str = "sum = fma(scale, float(acc), sum);";
+    const Q6_FMA: &str = "else sum = fma(scale, float(acc), sum);";
+    const Q6_BLOCK_FMA: &str = "sum = fma(scale, float(total), sum);";
     const Q6_TREE_FIRST: &str =
         "precise float result = (partial_sums[invocation] + partial_sums[invocation + 1u])";
     const Q6_TREE_SECOND: &str =
@@ -1499,9 +1538,11 @@ mod tests {
         "int i8(uint value) { return value >= 128u ? int(value) - 256 : int(value); }",
         "shared float partial_sums[64];",
         "precise float sum = 0.0;",
+        "precise float scale = 0.0;",
         Q6_SCALE_FIRST,
         Q6_SCALE_SECOND,
         Q6_FMA,
+        Q6_BLOCK_FMA,
         "partial_sums[invocation] = sum;",
         Q6_TREE_FIRST,
         Q6_TREE_SECOND,
@@ -1511,6 +1552,7 @@ mod tests {
         ),
     ];
     const Q6_ROW_MUTATIONS: &[Mutation] = &[
+        Mutation::Rewrite(Q6_BLOCK_FMA, "sum += scale * float(total);"),
         Mutation::Rewrite(Q6_FMA, "sum += scale * float(acc);"),
         Mutation::Rewrite(
             Q6_TREE_SECOND,
@@ -1697,6 +1739,29 @@ mod tests {
     /// of an order anyway. The finite family is where every bit has to agree,
     /// and its result is asserted finite so that the comparison is never
     /// vacuous.
+    #[test]
+    fn blockwise_k_projections_stay_close_to_the_same_quantized_dots() {
+        for t in &TRANSCRIPTIONS {
+            let reduce: fn(&[u8], &[BlockQ8K]) -> f32 = match t.shader {
+                "q4_k_matmul.comp" => super::q4_k_row_shader_dot_impl::<true>,
+                "q5_k_matmul.comp" => super::q5_k_row_shader_dot_impl::<true>,
+                "q6_k_matmul.comp" => super::q6_k_shader_dot_impl::<true>,
+                _ => continue,
+            };
+            for seed in 1..=6 {
+                let activations = quantize_row_q8_k(&activations(seed, 256 * 4));
+                let weights = usable_weights_with_f16_fields(seed, t.block_size, 4, t.f16_fields);
+                let expected = (t.reference)(&weights, &activations);
+                let result = reduce(&weights, &activations);
+                assert!(
+                    (result - expected).abs() <= 1e-3 * expected.abs().max(1.0),
+                    "{}: {result} vs {expected}",
+                    t.shader
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_transcription_matches_the_shared_order_bit_for_bit() {
         for transcription in &TRANSCRIPTIONS {

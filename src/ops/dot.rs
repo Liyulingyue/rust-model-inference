@@ -226,6 +226,29 @@ pub fn dot_f16_f32(a: &[f32], b_f16: &[u16], n: usize) -> f32 {
     s
 }
 
+/// GGML's native ARM F16 KV reduction. Retry overflow with wider sums.
+pub(crate) fn dot_f16_kv(a: &[u16], b: &[u16], n: usize) -> f32 {
+    assert!(n <= a.len() && n <= b.len());
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if n >= 32
+        && n.is_multiple_of(32)
+        && has_neon()
+        && std::arch::is_aarch64_feature_detected!("fp16")
+    {
+        // SAFETY: both slices cover n elements, in full groups of 32.
+        let sum = unsafe { dot_f16_half_neon(a.as_ptr(), b.as_ptr(), n) };
+        if sum.is_finite() {
+            return sum;
+        }
+        return a[..n]
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| f16_to_f32(x) * f16_to_f32(y))
+            .sum();
+    }
+    dot_f16(a, b, n)
+}
+
 pub fn dot_f16(a: &[u16], b: &[u16], n: usize) -> f32 {
     debug_assert!(a.len() >= n && b.len() >= n);
     // x86_64 SIMD: AVX2 + F16C converts 8 halfs to 8 f32 per `_mm256_cvtph_ps`,
@@ -695,19 +718,23 @@ unsafe fn _mm_hsum_ps_4(v: std::arch::x86_64::__m128) -> std::arch::x86_64::__m1
     target_endian = "little",
     feature = "ggml-f16-dot-parity"
 ))]
-unsafe fn dot_f16_neon(x: *const u16, y: *const u16, n: usize) -> f32 {
+use dot_f16_half_neon as dot_f16_neon;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+unsafe fn dot_f16_half_neon(x: *const u16, y: *const u16, n: usize) -> f32 {
     debug_assert_eq!(n % 32, 0);
     let bits: u32;
     // `fmla v.8h`: four **f16** accumulators, widened to f32 only at the end.
     // Bit-for-bit what ggml's NEON attention dot does, and what
     // `neon_f16_attention_dot_matches_ggml_four_accumulator_reduction` pins.
     //
-    // Kept behind `ggml-f16-dot-parity` because it is not free of accuracy:
+    // The generic dot keeps this opt-in because it is not free of accuracy:
     // the whole sum carries f16 precision, which costs about
     // `sqrt(head_dim) * eps_f16` and can overflow to inf past 65504. The x86
     // path never did this -- `_mm256_cvtph_ps` then `_mm256_fmadd_ps` -- so
     // leaving this on by default also made the same function mean two different
-    // things depending on the host. TODO-025.
+    // things depending on the host. TODO-025. `dot_f16_kv` is the one caller
+    // that takes it unconditionally, and it retries in f32 when the half sum
+    // is not finite.
     asm!(
         "movi v0.8h, #0", "movi v1.8h, #0",
         "movi v2.8h, #0", "movi v3.8h, #0",

@@ -6,6 +6,7 @@ mod template_cli;
 mod tts_bridge;
 mod vision;
 
+pub use crate::models::template_text::text_arch;
 pub use generation::*;
 pub use multimodal::*;
 pub use qwen3::{

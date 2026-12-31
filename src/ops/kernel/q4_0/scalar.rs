@@ -84,6 +84,25 @@ pub(crate) unsafe fn matmul_q4_0_batched_scalar_range(
     if start >= end {
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    let use_dotprod = crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod");
+    let dots4 = |packed: &[u8], input: &[u8]| {
+        #[cfg(target_arch = "aarch64")]
+        if use_dotprod {
+            // SAFETY: dotprod is available. The callee bounds each vector load.
+            return unsafe { super::neon::dots4(packed, input, n_in) };
+        }
+        let mut dots = [0i32; 4];
+        for lane in 0..16 {
+            let x0 = (packed[lane] & 15) as i32 - 8;
+            let x1 = (packed[lane] >> 4) as i32 - 8;
+            for row in 0..4 {
+                let y = row * n_in + lane;
+                dots[row] += x0 * input[y] as i8 as i32 + x1 * input[y + 16] as i8 as i32;
+            }
+        }
+        dots
+    };
     let full_rows = rows / 4 * 4;
     for out in start..end {
         for row_base in (0..full_rows).step_by(4) {
@@ -94,17 +113,10 @@ pub(crate) unsafe fn matmul_q4_0_batched_scalar_range(
                     weight[offset],
                     weight[offset + 1],
                 ]));
-                let mut dots = [0i32; 4];
-                for lane in 0..16 {
-                    let packed = weight[offset + 2 + lane];
-                    let x0 = (packed & 15) as i32 - 8;
-                    let x1 = (packed >> 4) as i32 - 8;
-                    for row in 0..4 {
-                        let y = (row_base + row) * n_in + block * 32 + lane;
-                        dots[row] +=
-                            x0 * input_q8[y] as i8 as i32 + x1 * input_q8[y + 16] as i8 as i32;
-                    }
-                }
+                let dots = dots4(
+                    &weight[offset + 2..],
+                    &input_q8[row_base * n_in + block * 32..],
+                );
                 for row in 0..4 {
                     sums[row] += dots[row] as f32
                         * d

@@ -10,6 +10,17 @@ use crate::prompt::{
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// A task-specific checkpoint can share a GGUF architecture with unrelated towers.
+pub fn text_arch(source: &dyn TensorSource) -> &str {
+    if super::confucius4_t3po::matches_source(source) {
+        return super::confucius4_t3po::ARCH;
+    }
+    source
+        .metadata("general.architecture")
+        .and_then(crate::MetaValue::to_string_val)
+        .unwrap_or_default()
+}
+
 pub(crate) fn for_arch(arch: &str) -> Option<&'static dyn TemplateText> {
     MODELS
         .iter()
@@ -31,10 +42,16 @@ pub(crate) fn prompt_starts_thinking(
         .is_some_and(|detect| detect(tokenizer, ids))
 }
 
-const MODELS: &[(&str, &dyn TemplateText)] = &[(
-    super::minicpm5_moe::ARCH,
-    &super::minicpm5_moe::TEMPLATE_TEXT,
-)];
+const MODELS: &[(&str, &dyn TemplateText)] = &[
+    (
+        super::confucius4_t3po::ARCH,
+        &super::confucius4_t3po::Template,
+    ),
+    (
+        super::minicpm5_moe::ARCH,
+        &super::minicpm5_moe::TEMPLATE_TEXT,
+    ),
+];
 
 pub(crate) struct TextTurn<'a> {
     pub(crate) role: &'a str,
