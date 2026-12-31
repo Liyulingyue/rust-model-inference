@@ -85,8 +85,11 @@ The pinned Inkling 2 graph clips channel-scaled vectors with a denominator
 of `max(norm, threshold)`. Adding an epsilon to the norm shrank vectors near
 the threshold. Correcting clipping alone still left BF16 at 5/6. The revised
 BF16 projection rounds activations to BF16, then widens the product sums to
-F64. The F32 router uses the shared vector dot product and the selected
-expert scores are summed in F64 before normalization.
+F64. The NEON and AVX2 wide kernels keep the scalar reference's four
+independent F64 lanes and reduction order, so the SIMD dispatch is bitwise
+identical to the scalar `dot_wide` fallback. The F32 router uses the shared
+vector dot product and the selected expert scores are summed in F64 before
+normalization.
 
 Intermediate captures on the first prompt token show how rounding affects
 the loop. During diagnosis, the BF16 expert input at visit 0 had a relative
@@ -127,6 +130,53 @@ runs. The llama.cpp probe used CPU, batched prompt, disabled flash attention
 and disabled repacking. Its step timer includes a local logits dump. The Rust
 release-fast oracle ran with parity dumps disabled. All three Vulkan traces
 recorded 33 output projections. The CPU handles the remaining layers.
+
+## BF16 short decode benchmark
+
+Apple M4, 16 GiB, external SSD, BF16, eight threads, F32 KV, one sequence.
+The six-token reference history from the alignment run above was replayed
+through both implementations. Each row is the median of three runs; the first
+step includes prompt processing and paging the 49 GiB checkpoint, which is
+three times physical memory. The previous-SIMD row used the pre-precision
+change release binary from the same host.
+
+| Path | First step (s) | Next 5 (tokens/s) | Steps 1-5 total (s) |
+| --- | ---: | ---: | ---: |
+| Rust CPU, SIMD wide F64 | 24.14 | 0.214 | 23.36 |
+| Rust CPU, previous SIMD F32 | 25.17 | 0.204 | 24.50 |
+| Rust Vulkan output projection | 27.74 | 0.196 | 25.51 |
+| llama.cpp CPU | 23.15 | 0.182 | 27.47 |
+
+The 49 GiB checkpoint dominates these timings: every decode step streams
+weights from the external SSD because they do not fit in 16 GiB of RAM. The
+Rust CPU and llama.cpp numbers are therefore not a projection-throughput
+comparison. Vulkan executes only the BF16 output projection (six submissions,
+926 MB uploaded); the loop, attention, routing, and experts stay on the CPU.
+
+To isolate the wide-accumulation kernel, the ignored unit benchmark
+`ops::kernel::bf16::tests::wide_bf16_benchmark` compares the SIMD wide path
+with the scalar `dot_wide` reference on one thread. Medians of five runs on
+the same host:
+
+| Shape (rows × width) | SIMD wide (ms) | Scalar wide (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| 2304 × 2304 (8 iterations) | 7.37 | 8.01 | 1.07× |
+| 2304 × 256 (64 iterations) | 5.03 | 7.17 | 1.44× |
+| 512 × 512 (64 iterations) | 2.31 | 3.27 | 1.41× |
+
+The 2304 × 2304 working set (10.6 MB of BF16 weights) is memory-bound, while
+the smaller shapes show the SIMD gain. The SIMD kernels keep the scalar
+reference's four independent F64 lanes and reduction order, and the unit test
+`wide_bf16_simd_dispatch_matches_scalar_dot_wide` requires bitwise equality.
+After the change, the BF16 six-step replay still passes 6/6 with maximum
+relative L2 0.019670 and maximum KL 0.002479.
+
+Run the kernel benchmark with:
+
+```bash
+cargo test --locked --profile release-fast --lib \
+  ops::kernel::bf16::tests::wide_bf16_benchmark -- --exact --ignored --nocapture
+```
 
 ## Outstanding evidence
 
