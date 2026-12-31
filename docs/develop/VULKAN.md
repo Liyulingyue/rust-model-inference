@@ -181,6 +181,15 @@ Q2_K 慢 1.5–2.6×**；跟 Q4_K 的 **cooperative 核**（稠密 decode 路径
 结论不变。**并且 3060 Ti 的 pairs 核在每个形状上都最快**（Q4_K 比 cooperative 快
 1.16–2.56×）⇒ 见 TODO 里「让稠密模型的 decode 走得到 pairs 核」。）**
 
+**探针必须说得出自己量的是哪种内存**（2026-12-31）：设备上传在**显存堆满**时会
+退回 host 可见内存（`alloc_device_buffer` 返回 `OutOfMemory` ⇒ 直接拿 staging
+buffer 当设备 buffer，**不报错也不打印**）⇒ 探针会静默量回 PCIe 上的数。现在
+退回被计数（`ComputeStats::device_upload_fallbacks`），进程里第一次会打一行
+（`[GPU] Device memory is full: ...`），**每个探针上传后也标出自己量的是哪种内存**
+（`[GPU] probe weight: device memory` / `host memory (upload_static)` /
+`HOST memory (the device heap was full, ...)`）⇒ 「量错了」和「量对了」不再长得
+一样。模型那条路走同一个函数，所以一个显存装不下权重的模型也会说。
+
 **计时探针的权重必须在设备内存里**（2026-12-31 起的规矩）：`upload_static` 要的是
 `HOST_VISIBLE | HOST_COHERENT`（优先 `HOST_CACHED`）的内存类型，在独显上那落在
 **系统内存堆**里 ⇒ 核每读一次权重都过 PCIe。**模型的权重走
