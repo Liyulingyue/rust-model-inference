@@ -417,7 +417,8 @@ memory (35.8 GB), so that format was not repeated here.
 ### 不是 Rust 实现的问题
 
 * CPU 与严格 Vulkan 的 Q8_0 输出**逐位相同**（visit 0 的 max_abs 为 `0.0`），偏差不在
-  Rust 实现内部。
+  Rust 实现内部。（**这条逐位只在块量化档 + x86_64 的物理设备上成立**；CI 的
+  Lavapipe 与浮点档都不成立，理由见下面的「后端门禁：判据与可达性」。）
 * 同样的 Q8_0 夹具下，F32 档走严格门禁 **570/570 全过**（最差 relative_rmse 1.47e-05
   在 logits 上），说明 Rust 的数学本身与官方 F32 前向一致。
 * 把 host 的激活量化逆 scale 临时换成夹具生成主机（x86_64）的 `127 / max` 形式重跑，
@@ -584,11 +585,61 @@ Loop 把同一批物理层跑两遍，偏差随之累积。官方参考的 `prec
 
 | 门禁 | 适用对象 | 判据 | 可达性 |
 | --- | --- | --- | --- |
-| **后端门禁** | 同一夹具下的 CPU 与设备路径 | 逐 visit 输出**逐位相同** | 可达（统一内存设备必须先提交再读回，见 `submit_before_trace`） |
+| **后端门禁** | 同一夹具下的 CPU 与设备路径 | 同一夹具下两个后端**选同一个 token**（贪心），数值在模型合同的容差内；位级差异**记录**而不是要求 | 可达（CI 已有门：`the_device_path_agrees_with_the_cpu_on_every_loop_visit`，合成夹具，Lavapipe 上跑；见下节「后端门禁：判据与可达性」） |
 | **格式门禁** | 块量化档 vs 官方量化参考 | token 序列一致；argmax 可能是近似平局，所以判据是「参考的选择仍在 native 的 top-5 内」，并报告 top-1 命中率、最差 rank、最小 logit 间距 | 可达 |
 | **逐 visit 数值对照** | 块量化档 vs 官方量化参考 | 相对 RMSE / max_abs | **不可达**，只作记录：偏差是块量化台阶的固有放大（一次 QDQ 把 1e-07 放大成 1e-04），visit 55 达 1e-01 量级，任何阈值要么松到没有意义、要么不可达 |
 | **严格逐 visit 门禁** | 浮点档（F32 / BF16 / F16，激活不块量化） | 现有严格门槛 | 可达（F32 档 570/570 全过） |
 | **夹具来源** | 全部 | 必须在**被测机器上**重生成 | 参考的激活 QDQ 按架构分支（差 1 个 ULP），跨架构的夹具在 visit 17 之后是两条不相干的轨迹 |
+
+### 后端门禁：判据与可达性
+
+原来这一行写的是「逐 visit 输出**逐位相同**」，可达性写「可达」。**判据要改，
+可达性要分档说**：逐位相同在**一个平台组合**上成立，不在所有地方成立。
+
+**为什么两个后端不是逐位相同**（都在代码里）：
+
+* **设备路径跑的是 Fast 档**。`Qwen35VulkanSession` 用 `Qwen3Ops::new_with_size`，
+  也就是 `GpuPrecision::Fast`（F32 64-lane 树），而 host 的 `dot_f32` 是 AVX2 的
+  8-lane 树 ⇒ **同一个和式的加法顺序不同** ⇒ 差 1–2 ULP。仓库里逐位的那一档是
+  `GpuPrecision::Exact`（F64 转写），**不是这条路径用的档**；
+* **CI 的 Lavapipe 是软件 ICD**。软件设备的超越函数与 host 差 1 ulp（仓库自己的
+  记录：`src/vulkan/ops.rs` 里 `rms_norm` 那条探针写明「A software Vulkan device is
+  not bit-exact with the CPU -- its inverse square root differs by an ulp」），
+  ⇒ **CI 上不可能逐位**；
+* **Loop 把每个物理层跑两遍** ⇒ 两个后端的偏差在同一个状态里相遇。
+
+**分档的结论**：
+
+| 档位 / 平台 | CPU ↔ 设备是否逐位相同 | 依据 |
+| --- | --- | --- |
+| 块量化档 + x86_64 物理设备 | **是** | 上文「CPU 与严格 Vulkan 的 Q8_0 输出逐位相同（visit 0 的 max_abs 为 `0.0`）」；Q8_0 投影是**整数点积**，与顺序无关，F32 的 attention 在 x86 上也按 host 的 8-lane 树归约 |
+| 块量化档 + CI 的 Lavapipe | **否** | 软件 ICD 的超越函数差 1 ulp |
+| 浮点档（F32 / BF16 / F16） | **否** | Fast 档的 F32 树 vs host 的 SIMD 树，差 1–2 ULP |
+
+⇒ **CI 能钉的门是可达的那一条**：同一夹具下两个后端**选同一个 token**，数值在模型
+合同的容差内，位级差异**记录**而不是要求。
+
+**这道门已经在 CI 里**（2026-12-29 加）：
+
+* 夹具：`src/models/sensenova_loop/tests.rs` 的
+  `the_device_path_agrees_with_the_cpu_on_every_loop_visit` —— **合成权重**，
+  不需要 9B 的真权重；每步跑完整的 plan（物理层 0/1 各访问两遍 ⇒ mHC 路由、
+  GDN 递归态、KV cache 都在里面），CPU 选出的 token 回灌给两个后端，四步贪心；
+* 判据：**同一个 token**、胜出间距**大于**后端差值十倍且大于 1e-3（⇒ 不是近似平局
+  蒙混过关）、数值在合同容差内；位级差异打印出来（⇒ 漂移看得见）；
+* CI：`.github/workflows/ci.yml` 的 Vulkan 作业在 **Lavapipe** 上跑它。
+
+**本机实测**（RTX 3060 Ti，合成夹具，F32 档）：
+
+| 量 | 值 |
+| --- | ---: |
+| max logit 差 | 8.94e-08（约 1–2 ULP） |
+| max 状态差（KV + conv + SSM） | 3.58e-07 |
+| 1824 个被比数值里位不同的 | 25 |
+| 四步的贪心 token | **全部相同** |
+| 最小胜出间距 | 9.72e-02（比差值大六个数量级） |
+
+⇒ 「逐位」这条在本机就被否掉了（25 个值的位不同），而「同一个答案」这条站得住。
 
 top-k 判据由 `tools/oracle/sensenova_loop/compare.py` 计算（`token_topk`）：参考的
 argmax 在 native 自己排序里的名次，以及 native 的 top-2 logit 间距。两份块量化夹具的实测：

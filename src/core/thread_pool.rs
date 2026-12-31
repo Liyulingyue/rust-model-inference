@@ -197,6 +197,14 @@ struct Inner {
     /// the common case -- a pool that is used back to back -- does not pay
     /// for the parking machinery at all.
     parked: AtomicUsize,
+    /// Whether the workers should stay awake while they have nothing to do.
+    ///
+    /// A parked worker costs tens of microseconds to wake, and a path that
+    /// leaves the pool untouched for a whole layer pays that on the host's
+    /// next parallel region. The device chain sets this while it runs: the
+    /// host has nothing to do between the layers, so the workers may as well
+    /// keep their cores.
+    keep_warm: AtomicBool,
     /// The pool this worker belongs to.
     ///
     /// The worker marks the pool as the one its job runs under, so a job
@@ -204,8 +212,8 @@ struct Inner {
     id: usize,
     #[cfg(feature = "vulkan")]
     gpu_matmul_disabled: AtomicBool,
-    /// Snapshot of the dispatching thread's test-scoped GPU request.
-    #[cfg(all(test, feature = "vulkan"))]
+    /// Snapshot of the dispatching thread's thread-scoped GPU request.
+    #[cfg(feature = "vulkan")]
     gpu_requested: AtomicBool,
     #[cfg(all(test, feature = "vulkan"))]
     gpu_disabled_workers: AtomicUsize,
@@ -249,10 +257,11 @@ impl ComputePool {
                     park: std::sync::Mutex::new(()),
                     park_signal: std::sync::Condvar::new(),
                     parked: AtomicUsize::new(0),
+                    keep_warm: AtomicBool::new(false),
                     id,
                     #[cfg(feature = "vulkan")]
                     gpu_matmul_disabled: AtomicBool::new(false),
-                    #[cfg(all(test, feature = "vulkan"))]
+                    #[cfg(feature = "vulkan")]
                     gpu_requested: AtomicBool::new(false),
                     #[cfg(all(test, feature = "vulkan"))]
                     gpu_disabled_workers: AtomicUsize::new(0),
@@ -275,10 +284,11 @@ impl ComputePool {
             park: std::sync::Mutex::new(()),
             park_signal: std::sync::Condvar::new(),
             parked: AtomicUsize::new(0),
+            keep_warm: AtomicBool::new(false),
             id,
             #[cfg(feature = "vulkan")]
             gpu_matmul_disabled: AtomicBool::new(false),
-            #[cfg(all(test, feature = "vulkan"))]
+            #[cfg(feature = "vulkan")]
             gpu_requested: AtomicBool::new(false),
             #[cfg(all(test, feature = "vulkan"))]
             gpu_disabled_workers: AtomicUsize::new(0),
@@ -309,6 +319,18 @@ impl ComputePool {
 
     pub fn n_threads(&self) -> usize {
         self.n_threads
+    }
+
+    /// Whether the workers should keep their cores while they are idle.
+    ///
+    /// A device path that leaves the pool untouched for a whole layer pays
+    /// for the wake-up on the host's next parallel region: the workers
+    /// park after two milliseconds, and the sparse attention's region then
+    /// starts tens of microseconds late per worker. The device chain sets
+    /// this while it runs, because the host has nothing to do between the
+    /// layers and the workers may as well keep their cores.
+    pub fn set_keep_warm(&self, keep_warm: bool) {
+        self.inner.keep_warm.store(keep_warm, Ordering::Relaxed);
     }
 
     /// Whether this thread is running a job of this pool right now.
@@ -417,7 +439,7 @@ impl ComputePool {
         self.inner
             .gpu_matmul_disabled
             .store(gpu_matmul_disabled(), Ordering::Relaxed);
-        #[cfg(all(test, feature = "vulkan"))]
+        #[cfg(feature = "vulkan")]
         self.inner
             .gpu_requested
             .store(crate::ops::gpu_requested(), Ordering::Relaxed);
@@ -477,7 +499,7 @@ impl ComputePool {
 
         let barrier = Arc::new(std::sync::Barrier::new(self.n_threads));
         let mut handles = Vec::with_capacity(self.n_threads - 1);
-        #[cfg(all(test, feature = "vulkan"))]
+        #[cfg(feature = "vulkan")]
         let gpu_requested = crate::ops::gpu_requested();
         for tid in 1..self.n_threads {
             let barrier = barrier.clone();
@@ -485,7 +507,7 @@ impl ComputePool {
             let f = f.clone();
             let handle = std::thread::spawn(move || {
                 barrier.wait();
-                #[cfg(all(test, feature = "vulkan"))]
+                #[cfg(feature = "vulkan")]
                 {
                     crate::ops::float::mark_compute_pool_worker();
                     crate::ops::float::set_thread_gpu_requested(gpu_requested);
@@ -564,7 +586,7 @@ impl Drop for ComputePool {
 }
 
 fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
-    #[cfg(all(test, feature = "vulkan"))]
+    #[cfg(feature = "vulkan")]
     crate::ops::float::mark_compute_pool_worker();
     let mut my_epoch: u32 = 0;
     loop {
@@ -600,6 +622,14 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
             if yields > 0 {
                 yields -= 1;
                 std::thread::yield_now();
+                continue;
+            }
+            if inner.keep_warm.load(Ordering::Relaxed) {
+                // The pool is expected to be used again soon, so the worker
+                // keeps its core instead of parking: waking a parked worker
+                // costs tens of microseconds, which is more than the
+                // attention's parallel region saves.
+                yields = WAIT_YIELDS;
                 continue;
             }
             // Park until the dispatcher publishes a new epoch. The epoch is
@@ -639,7 +669,7 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
             }
             #[cfg(feature = "vulkan")]
             let _gpu_matmul_scope = GpuMatmulScope::set(gpu_matmul_disabled);
-            #[cfg(all(test, feature = "vulkan"))]
+            #[cfg(feature = "vulkan")]
             crate::ops::float::set_thread_gpu_requested(
                 inner.gpu_requested.load(Ordering::Acquire),
             );

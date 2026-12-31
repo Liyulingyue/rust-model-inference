@@ -205,8 +205,8 @@ HTTP 带图请求，thinking 三档：未给 / `--thinking` / `--no-thinking`）
 
 | 端 | thinking 语义 | prompt 结尾 |
 | --- | --- | --- |
-| CLI `--image`（修复前） | 永远是 None → 空 think 块（thinking 关） | `<|im_start|>assistant\n<think>\n\n</think>\n\n` |
-| HTTP `enable_thinking=true` | true → 不写 think 块（thinking 开） | `<|im_start|>assistant\n` |
+| CLI `--image`（修复前） | 永远是 None → 空 think 块（thinking 关） | `<\|im_start\|>assistant\n<think>\n\n</think>\n\n` |
+| HTTP `enable_thinking=true` | true → 不写 think 块（thinking 开） | `<\|im_start\|>assistant\n` |
 
 ⇒ 同一张图、同一句话，CLI 少了 4 个 token（139 vs 135），模型先吐一个空
 think 块再作答，答案前缀对不上。修复把 `options.thinking` 一路透传到
@@ -219,7 +219,7 @@ think 块再作答，答案前缀对不上。修复把 `options.thinking` 一路
 | # | 差异 | 说明 |
 | --- | --- | --- |
 | A | **thinking "开"的写法随模板家族而异** | Qwen3.5 自带模板是 `enable_thinking is true` → 写 `<think>\n`（**开块**，模型自己续写）；Qwen3 风格是 `enable_thinking is false` → 写空 think 块。`append_qwen_assistant_prefix` 实现的是 Qwen3 家族约定（开 = 不写块）。CLI 与 HTTP 在**同一个 builder** 下永远一致，但 `--jinja` 时 CLI 走模型自带模板、服务端 qwen35 图文仍走手写 builder（`tools.rs` 的 `!has_images` 条件把图文请求挡在模板分支外），此时两者写法不同 |
-| B | **视觉占位符由 runtime 拼接，不由 prompt builder 写** | 服务端 qwen35 图文 prompt 里**没有** `<|image_pad|>`：视觉块由 `Qwen35TextRuntime::prepare_image_prefill` 插到 `user\n` 之后（模板路径才由 builder 写占位符、runtime 再展开）。所以"prompt 里应有一个 image_pad"不是通用不变量，断言要落在"user turn 还在 + 图像确实进了模型"上 |
+| B | **视觉占位符由 runtime 拼接，不由 prompt builder 写** | 服务端 qwen35 图文 prompt 里**没有** `<\|image_pad\|>`：视觉块由 `Qwen35TextRuntime::prepare_image_prefill` 插到 `user\n` 之后（模板路径才由 builder 写占位符、runtime 再展开）。所以"prompt 里应有一个 image_pad"不是通用不变量，断言要落在"user turn 还在 + 图像确实进了模型"上 |
 
 **工具调用 + 图**：工具前导（`QWEN35_TOOLS`）只多一条 system turn，不会吃掉
 user turn；runtime 的视觉拼接点仍然存在。哨兵用"带图答案 ≠ 不带图答案"来钉住

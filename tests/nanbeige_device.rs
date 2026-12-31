@@ -134,7 +134,7 @@ fn nanbeige_vulkan_matches_cpu() {
     use rust_model_inference::compute::ComputePolicy;
     use rust_model_inference::models::llama::trunk::LlamaSession;
 
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let source = source().expect("set RMI_NANBEIGE_MODEL to the real GGUF");
     let context = rust_model_inference::ops::get_vulkan_context().expect("a Vulkan device");
     eprintln!("device: {}", context.device_name());

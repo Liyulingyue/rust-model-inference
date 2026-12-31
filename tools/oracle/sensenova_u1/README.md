@@ -34,12 +34,12 @@ Contract source of truth: [`docs/develop/SENSENOVA_U1.md`](../../../docs/develop
 | remote python | `/opt/venv/bin/python3`, CPython 3.12.3 |
 | torch | `2.10.0+rocm7.2.4.git3d3aa833`, `torch.version.hip = 7.2.53211` |
 | GPU | 1 × gfx1100 (Radeon PRO W7900, 48 GB) visible to torch out of 8 host GPUs |
-| transformers | 5.24.0 | accelerate | 1.16.0 | numpy | 2.4.6 |
+| transformers | 5.24.0 / accelerate 1.16.0 / numpy 2.4.6 |
 | local python | CPython 3.12.3 (venv at the repo root) |
 | torch (local) | `2.8.0+cpu`, torchvision `0.23.0` |
-| transformers (local) | 5.19.0 | accelerate | 1.15.0 | numpy | 2.5.3 |
-| diffusers / gguf (local) | 0.43.0 / 0.19.0 | safetensors | 0.8.0 | pillow | 12.0.0 |
-| diffusers | 0.43.0 (GGUF dequant-on-forward path) | gguf | 0.19.0 | sentencepiece | 0.2.3 |
+| transformers (local) | 5.19.0 / accelerate 1.15.0 / numpy 2.5.3 |
+| diffusers / gguf (local) | 0.43.0 / 0.19.0 / safetensors 0.8.0 / pillow 12.0.0 |
+| diffusers | 0.43.0 (GGUF dequant-on-forward path) / gguf 0.19.0 / sentencepiece 0.2.3 |
 
 > **Q8_0 is 20.7 GB, not ~9 GB.** Only 589 of 1116 tensors are quantized; the
 > remaining 527 (embeddings, norms, convs, timestep MLPs) stay at full
@@ -249,9 +249,9 @@ added tokens = **151936** = `config.vocab_size`; the added-token ids are exactly
 
 | token | id |
 | --- | --- |
-| `<|endoftext|>` (pad) | **151643** |
-| `<|im_start|>` | **151644** |
-| `<|im_end|>` (eos) | **151645** |
+| `<\|endoftext\|>` (pad) | **151643** |
+| `<\|im_start\|>` | **151644** |
+| `<\|im_end\|>` (eos) | **151645** |
 | `<IMG_CONTEXT>` | **151669** |
 | `<img>` | **151670** |
 | `</img>` | **151671** |

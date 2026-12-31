@@ -352,6 +352,12 @@ The `8111358` release also compared Vulkan directly with the Rust CPU backend. T
 
 The Q4_K_M XML fixture passed all four JSON and SSE call and continuation checks on the resident graph with F32 KV. The client supplied the tool result. The assistant returned `CERULEAN-42`. The requests used 231 and 70 prompt tokens. The seeded F16 KV sampling fixture used temperature 0.7, top-k 32, top-p 0.9 and seed 42. CLI, JSON and SSE agreed on all 16 generated IDs and text. JSON and SSE also agreed with top-k disabled, with both filters disabled and with seed 43. Changing the seed changed the sequence. Invalid `top_k` and `seed` inputs returned HTTP 400. Across 16 CLI and 128 HTTP samples there were no F64 probability-boundary replays. See `vk-opt/{final,deliver}-tools` and `vk-opt/{final,deliver}-stochastic`.
 
+> **2026-12-28 起本节的采样结果（16 个生成 ID 与文本）是旧口径的**（docs/develop/COMPLETED_NOTES.md §3.24）：
+> CPU 侧的 `sample_llama_cpp` 原先把温度加在 top_p 的 nucleus **之前**，上游
+> llama.cpp 的默认链是 `TOP_P → TEMPERATURE` ⇒ nucleus 用的是**未加温**的
+> softmax。改后（PR #477）与上游一致 ⇒ 这几组采样的 ID 与文本会变；
+> 「CLI、JSON 与 SSE 三条路径一致」「换 seed 会换序列」这些结论不变。
+
 For the 1,068-token case, resident F16 KV prefill used 64-token chunks. Both greedy IDs `[129968,1497]` matched. The two RMSE values were 0.414297 and 0.446258 against limits of 0.09804 and 0.07626. The earlier 36.564 s CLI run and the latest 279-submission verification overlapped other CPU work. Both are excluded from performance comparisons. See `vk-opt/{final,deliver}-long`.
 
 Disabling tiling with `RUST_GPU_TILED=0` retained device execution. With F32 KV both short greedy sequences matched stock llama.cpp in this run. Worst RMSE was 0.284130 for chat and 0.316020 for raw. The switch affects several projection kernels, including the F32 router reduction. The comparison does not isolate a single operator. See `vk-opt/{final,deliver}-untiled`.

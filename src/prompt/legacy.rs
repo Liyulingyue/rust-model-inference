@@ -121,11 +121,6 @@ pub fn default_template(arch: &str) -> Option<ChatTemplate> {
             ChatTemplate::ChatML
         }
 
-        // Dory 1.0 ships the same `<|im_start|>role\n … <|im_end|>\n` markers
-        // as the Qwen family (its GGUF `tokenizer.chat_template` is ChatML
-        // plus an optional `<think>` block), so it renders as ChatML too.
-        "dory" => ChatTemplate::ChatML,
-
         // Llama family (incl. arch="exaone" which uses llama-style tokens).
         "llama" | "k2-horizon" | "granite" | "nanbeige" => ChatTemplate::Llama3,
         "exaone" => ChatTemplate::Exaone,

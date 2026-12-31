@@ -26,7 +26,8 @@ pub mod i2_s;
 pub mod iq4_nl;
 pub mod iq4_xs;
 pub mod mlx_affine;
-pub(crate) mod nvfp4;
+pub mod nvfp4;
+pub(crate) mod ordered;
 pub mod q1_0;
 pub mod q2_k;
 pub mod q3_k;
@@ -55,6 +56,45 @@ mod weight_only;
 pub(crate) fn f32_activations() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("RMI_F32_ACTIVATIONS").is_some())
+}
+
+/// Batched Q8_K dot product with cache tiling over output rows and tokens.
+///
+/// `q8k` holds `n_tokens * blocks` activation blocks and `weight` holds
+/// `n_out` rows of `row_bytes`. Walking one output row across the whole
+/// batch streams the activation matrix once per row; tiling keeps a small
+/// activation slab hot while a tile of weight rows walks it, cutting the
+/// activation traffic by roughly `OUT_TILE`.
+pub(crate) fn dot_batched_rows<F>(
+    weight: &[u8],
+    q8k: &[crate::ops::quant::BlockQ8K],
+    output: &mut [f32],
+    n_tokens: usize,
+    blocks: usize,
+    n_out: usize,
+    row_bytes: usize,
+    dot: F,
+) where
+    F: Fn(&[u8], &[crate::ops::quant::BlockQ8K]) -> f32,
+{
+    const OUT_TILE: usize = 64;
+    const TOKEN_TILE: usize = 64;
+    debug_assert_eq!(q8k.len(), n_tokens * blocks);
+    debug_assert!(weight.len() >= n_out * row_bytes);
+    debug_assert!(output.len() >= n_tokens * n_out);
+    for out_base in (0..n_out).step_by(OUT_TILE) {
+        let out_end = (out_base + OUT_TILE).min(n_out);
+        for token_base in (0..n_tokens).step_by(TOKEN_TILE) {
+            let token_end = (token_base + TOKEN_TILE).min(n_tokens);
+            for out_idx in out_base..out_end {
+                let row = &weight[out_idx * row_bytes..(out_idx + 1) * row_bytes];
+                for token in token_base..token_end {
+                    let q8 = &q8k[token * blocks..(token + 1) * blocks];
+                    output[token * n_out + out_idx] = dot(row, q8);
+                }
+            }
+        }
+    }
 }
 
 /// The activation quantisation a weight's kernel reads.
@@ -391,10 +431,11 @@ impl PreparedRows {
             // Token-tiled batching: kernels that opt in process their whole
             // row range for ALL activation rows in one call, keeping the
             // weight panel and the input panel resident in L2 instead of
-            // re-streaming the weight matrix once per token. The per-(row,
-            // token) values are bit-identical to the per-token loop below —
-            // only the loop order changes. Single-token calls (decode) keep
-            // the generic loop.
+            // re-streaming the weight matrix once per token. Without an
+            // explicit `prefer_ordered_batches` request the per-(row, token)
+            // values stay bit-identical to the per-token loop below; an
+            // ordered kernel keeps the input order on purpose.
+            // Single-token calls keep the generic loop.
             let tiled_batched = !batched_q4
                 && !batched_q8
                 && self.rows >= 2
@@ -572,7 +613,7 @@ impl<'a> Weight<'a> {
                 | GGMLType::IQ3_S
                 | GGMLType::IQ4_NL
                 | GGMLType::IQ4_XS
-        )
+        ) && !self.kernel.keeps_f32_activation()
     }
 
     pub(crate) fn needs_q8_0_activation(&self) -> bool {
@@ -585,7 +626,7 @@ impl<'a> Weight<'a> {
                 | crate::core::tensor::GGMLType::Q8_0
                 | crate::core::tensor::GGMLType::Q1_0
                 | crate::core::tensor::GGMLType::NVFP4
-        )
+        ) && !self.kernel.keeps_f32_activation()
     }
 
     /// Whether the caller's scratch can hold the activation this kernel
@@ -643,7 +684,9 @@ impl<'a> Weight<'a> {
         use crate::core::tensor::GGMLType;
 
         match self.ggml_type {
-            ty if ty.trellis_bits().is_some() => Some(ActivationFormat::Direct),
+            ty if ty.trellis_bits().is_some() || self.kernel.keeps_f32_activation() => {
+                Some(ActivationFormat::Direct)
+            }
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 Some(ActivationFormat::Direct)
             }
@@ -651,7 +694,7 @@ impl<'a> Weight<'a> {
             // does, so they belong to this arm. Leaving them out made
             // `check_scratch_holds_the_activation` skip them (`None` means
             // "this type has no prepared path"), and the scratch contract
-            // is a hand-written one -- see COMPLETED_NOTES §3.16.
+            // is a hand-written one -- see COMPLETED_NOTES §3.17.
             GGMLType::Q4_0
             | GGMLType::Q4_1
             | GGMLType::Q5_0
@@ -712,7 +755,9 @@ impl<'a> Weight<'a> {
         // not the cause. The check names the cause.
         self.check_scratch_holds_the_activation(n_in, q8k_buf, q8_buf, scale_buf);
         let (input_q8, input_scales, q8_k) = match self.ggml_type {
-            ty if ty.trellis_bits().is_some() => (&[][..], &[][..], None),
+            ty if ty.trellis_bits().is_some() || self.kernel.keeps_f32_activation() => {
+                (&[][..], &[][..], None)
+            }
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 (&[][..], &[][..], None)
             }

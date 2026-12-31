@@ -76,7 +76,7 @@ fn cfmedit_end_to_end_synthetic_reference_audio() {
             1,
         )
         .expect("AukPipeline load (with audio tower)");
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
 
     // 1 second of 16 kHz mono PCM = 16000 samples of 440 Hz sine wave.
     let mut samples = Vec::with_capacity(8000);

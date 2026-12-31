@@ -4,7 +4,50 @@ use super::util::optional_usize;
 use crate::core::loader::{
     check_qwen3_allowed_dimensions, model_config_from_source, qwen3_arch_knobs,
 };
-use crate::core::tensor::TensorSource;
+use crate::core::tensor::{MetaValue, TensorSource};
+
+/// The Qwen3-VL inference switches, resolved once when the model loads.
+///
+/// These three keys are GGUF metadata, and they reach four different places:
+/// the weight-only projection path, the session's device dispatch, the
+/// Vulkan dense-shape setup, and the Sophon Talker's own source wrapper.
+/// Reading them where they are used means each site re-implements the same
+/// question -- *what counts as "on"?* -- and the answers drift.
+///
+/// The rule is: **only the boolean `true` enables a switch.** The string
+/// `"1"`, the number `1`, and a missing key all mean "off". It lives here
+/// so that the rule has one home.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qwen3VlSwitches {
+    /// `qwen3vl.weight_only_projections`: run the projections through the
+    /// weight-only path (see `Weight::uses_q8_k`).
+    pub weight_only_projections: bool,
+    /// `qwen3vl.vulkan_f32_kv`: keep the KV cache in F32 on the device.
+    /// A plain Qwen3 source does not carry it: the F32 KV path is the
+    /// decoder's own contract, not a per-model exception.
+    pub vulkan_f32_kv: bool,
+    /// `qwen3vl.compensated_rms_norm`: use the compensated RMS norm.
+    pub compensated_rms_norm: bool,
+}
+
+impl Qwen3VlSwitches {
+    /// Read the three switches from a model's metadata.
+    pub fn from_source(source: &dyn TensorSource) -> Self {
+        Self {
+            weight_only_projections: enabled(source, "qwen3vl.weight_only_projections"),
+            vulkan_f32_kv: enabled(source, "qwen3vl.vulkan_f32_kv"),
+            compensated_rms_norm: enabled(source, "qwen3vl.compensated_rms_norm"),
+        }
+    }
+}
+
+/// Whether a switch key carries the boolean `true`.
+///
+/// Anything else -- a different type, a different value, a missing key --
+/// means "off". The callers used to spell this out one by one.
+fn enabled(source: &dyn TensorSource, key: &str) -> bool {
+    matches!(source.metadata(key), Some(MetaValue::Bool(true)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen3Rope {
