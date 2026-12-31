@@ -907,6 +907,18 @@ jobs:
       # the device path stays usable, so its bounds need a test.
       - name: Model contract bounds
         run: cargo test --locked --features vulkan --lib model_contract_tests
+      # The barrier form probe: the shared layer pays a memory barrier after
+      # every dispatch, and the three forms have to be measured on every
+      # device family -- the 2026-12-14 conclusion ("narrowing the barrier
+      # gains nothing") did not reproduce on Intel's integrated graphics.
+      # The probe prints per-dispatch costs and asserts nothing, so the
+      # software ICD can run it.
+      - name: The barrier forms are measured on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan_barrier_forms_cost_per_dispatch -- --ignored --nocapture --test-threads=1 | tee target/barrier-forms.log
+          grep -Fq "[barrier]" target/barrier-forms.log
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its

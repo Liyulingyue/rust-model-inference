@@ -1107,6 +1107,40 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       每次都与 CPU **逐位一致**（0/20 分叉）—— 这同时证明了「计算着色器只写
       arena」这个前提。
 
+      #### 2026-12-31 复测（本机 Intel 核显 + lavapipe）：那条结论**没有在核显上复现**，
+      而「arena 形态」在 main 上**已经不再满足前提**
+
+      用仓库留下的仪器复测（`vulkan_barrier_forms_cost_per_dispatch`：256 次独立
+      dispatch × 3 种形态 × 3 轮取最快，**µs/dispatch**）：
+
+      | 形状 | global | arena | none | global−none | arena−none |
+      |---|---:|---:|---:|---:|---:|
+      | 1024×1024 | 60.24 | 54.00 | 36.16 | **24.08** | 6.24 |
+      | 1024×3072 | 128.07 | 123.69 | 97.78 | **30.28** | 4.38 |
+      | 3072×1024 | 136.29 | 127.50 | 94.82 | **41.47** | 8.79 |
+      | 1024×4096 | 157.75 | 157.50 | 131.46 | **26.29** | 0.25 |
+
+      （Intel Core Ultra 5 125H + MTL 核显）⇒ **在这台机器上收窄到 arena 形态是便宜的**：
+      屏障代价从 24～41 µs/dispatch 降到 0.25～8.79 µs/dispatch ⇒ 2026-12-14 那条
+      「收窄没有用」的结论**没有在这台机器上复现**（那次量的是 PiVo / Qwen3 的端到端，
+      驱动与版本都不同）。同一探针在 lavapipe 上三个形态的差**全是噪声**
+      （−460～+80 µs/dispatch）⇒ 软件光栅化下屏障根本不是成本项。
+
+      **但 arena 形态现在不能直接切成默认**：它的前提是「计算着色器只写 arena」。
+      main 上这条前提**已经不成立** —— F16 的 KV 缓存已按层挪出 arena
+      （`ExternalKvCache` / `kv_write_external.comp` 写的是独立缓冲）⇒ 只覆盖 arena
+      的屏障**排不到**那些写 ⇒ 直接切默认会引入竞态。
+
+      **下一步（两条）**：
+      ① **按真实写集合做 scoped barrier**：屏障覆盖「arena + 设备写的其它缓冲」
+      （外部 KV 等），而不是只有 arena ⇒ 共享层要维护一份「设备写过哪些缓冲」的清单；
+      ② **端到端逐位验证**：这条改动必须证明结果**逐位不变**
+      （`RMI_MODEL_CONTRACT=1` 连跑 × 20 与 CPU 比）⇒ **需要有权重的机器**，
+      本机做不了。
+      ⇒ 在这两条落地之前**默认仍是 global**；仪器（`BarrierForm`、`[GPU-BARRIER]`
+      计数与 host 计时、这个探针）**已接进 CI 的 vulkan job**（lavapipe）——
+      这笔钱唯一的守门方式是**每个设备族都量一遍**。
+
       关联：`src/vulkan/ops.rs::record_linear_dispatch`、
       `src/vulkan.rs::compute_barrier`、
       `src/models/pivo/tests.rs::device_encoder_cost`、
