@@ -396,6 +396,9 @@ jobs:
       - run: 'cargo test --locked --lib ops::math::exp::'
       - run: 'cargo test --locked --lib ops::kernel::q8_0::'
       - run: 'cargo test --locked --lib ops::kernel::q4_0::'
+      # The BF16 wide-accumulation kernel has an AVX2 path that must stay
+      # bit-identical to the scalar dot_wide reference.
+      - run: 'cargo test --locked --lib ops::kernel::bf16::'
       # The K-quant kernels implement the shared order (the integers first,
       # then one multiply-add per super-block -- see
       # `src/ops/quant/kquant_i32_first.rs`). The AVX2 half of that contract
