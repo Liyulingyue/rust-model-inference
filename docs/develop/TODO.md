@@ -4025,6 +4025,24 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 升级成严格档的错误，**是语义决策而非 bug**：改了就等于承诺「严格档的每
 一次投影都在设备上」，而小投影留在 CPU 恰恰是当前的设计意图。
 
+**2026-12-31 更正与进展**：上面那条「输出元素数小于 `RUST_GPU_MIN_OUTPUTS` 时回落」
+**只对自动档成立**——共享投影器的形状门走 `ComputePolicy::shape_pays_for_dispatch`：
+**只有 `Auto` 才看阈值，严格档不看**（`Self::Vulkan => true`）⇒ 严格档的回落只剩
+「行数 < 4」「输入非有限」「`RUST_GPU_MAX_ROWS` 限流」「CPU scope」「设备缺失或已坏」
+「这个架构没有设备路径」几类。⇒ **「严格档的每一次投影都在设备上」这个承诺本来就不
+成立**：decode 一步只有 1 行，投影必然回落 ⇒ 不去立那个承诺。
+
+**已定的语义**：严格档承诺的是**「设备可用」＋「这次请求有没有真的在设备上跑过」**，
+后者必须**可见**。做法：请求作用域（`LegacyComputeScope`）记下打开时的设备提交数，
+结束时若**一次设备提交都没有**，打印一行标记
+（`[GPU] strict Vulkan: this request did no device work (device submissions = 0); …`）；
+共享投影器的门拒次数也计数（`gate_rejected_count`），标记里带上它。判定逻辑是纯
+函数 `strict_vulkan_device_work_marker`，有单测。
+
+**还差**：① 标记现在是 **stderr**（CLI 可见，HTTP 在服务端日志），**还没进 HTTP 响应体**；
+② 回落原因只有一个总数，**没有分类**（行数不足 / 非有限输入 / 限流 / 没有设备路径）；
+③ 端到端验收（一次真的全部落回 CPU 的严格档请求）**需要有权重的机器**。
+
 **方向**（未定）：
 
 1. 先定语义：严格档到底承诺「设备可用」还是「每一次投影都在设备上」。
