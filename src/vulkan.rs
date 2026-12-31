@@ -254,11 +254,16 @@ pub struct VulkanContext {
     f32_small_wide_compiled: AtomicBool,
     /// Whether the device can run cooperative matrix instructions.
     ///
-    /// The spike that uses them is one of the operator pipelines, and it is
-    /// built for every device up front: a device whose driver cannot build
-    /// it has to keep the ordinary pipelines instead of losing the device
-    /// path, so the slot takes a placeholder and this flag says so.
+    /// That is what the device reports; whether the feature is enabled on
+    /// it is another matter, because the spike's device enables it and the
+    /// models' device does not.
     cooperative_matrix: bool,
+    /// Whether the cooperative matrix feature is enabled on this device.
+    ///
+    /// Only a diagnostic device enables it: the memory model that comes
+    /// with it changes how the driver compiles every shader, so the models'
+    /// device leaves both alone and the spike's slot holds a placeholder.
+    cooperative_matrix_enabled: bool,
     /// Whether the device built the cooperative matrix spike.
     ///
     /// The spike is a diagnostic, not a production kernel: a device that
@@ -553,6 +558,14 @@ struct DeviceCandidate {
     shader_float16: bool,
     /// The device can run cooperative matrix instructions.
     cooperative_matrix: bool,
+    /// Whether the device is a diagnostic one.
+    ///
+    /// The cooperative matrix spike needs the extension's feature and the
+    /// Vulkan memory model, and the memory model changes how the driver
+    /// compiles every shader on the device. So they are enabled only on a
+    /// device that exists for the spike, never on the one the models run
+    /// on.
+    diagnostics: bool,
     /// The device can run shaders in the Vulkan memory model, and the device
     /// scope of it.
     vulkan_memory_model: bool,
@@ -615,6 +628,17 @@ struct DeviceResources {
 #[cfg(feature = "vulkan")]
 impl VulkanContext {
     pub fn new() -> Result<Self, VulkanError> {
+        Self::new_with_diagnostics(false)
+    }
+
+    /// A device for the diagnostics.
+    ///
+    /// The cooperative matrix spike needs the extension's feature and the
+    /// Vulkan memory model. The memory model changes how the driver
+    /// compiles every shader, so the device the models run on leaves it
+    /// alone; a diagnostic device turns it on, because the spike is the
+    /// only thing that runs there.
+    pub fn new_with_diagnostics(diagnostics: bool) -> Result<Self, VulkanError> {
         SUBMIT_TRACE_ENABLED.store(
             std::env::var("RUST_GPU_SUBMIT_TRACE").is_ok(),
             Ordering::Relaxed,
@@ -628,6 +652,7 @@ impl VulkanContext {
                 &instance,
                 instance_api_version,
                 properties2_extension,
+                diagnostics,
             ) {
                 Ok(candidates) => candidates,
                 Err(error) => {
@@ -716,6 +741,8 @@ impl VulkanContext {
                             tiled_q4_k_compiled: AtomicBool::new(false),
                             f32_small_wide_compiled: AtomicBool::new(false),
                             cooperative_matrix: candidate.cooperative_matrix,
+                            cooperative_matrix_enabled: candidate.cooperative_matrix
+                                && candidate.diagnostics,
                             coop_gemm_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
@@ -794,6 +821,11 @@ impl VulkanContext {
     /// Whether the device can run cooperative matrix instructions.
     pub(crate) fn supports_cooperative_matrix(&self) -> bool {
         self.cooperative_matrix
+    }
+
+    /// Whether the cooperative matrix feature is enabled on this device.
+    pub(crate) fn cooperative_matrix_enabled(&self) -> bool {
+        self.cooperative_matrix_enabled
     }
 
     /// Whether the device built the cooperative matrix spike.
@@ -2871,6 +2903,7 @@ impl VulkanContext {
         instance: &ash::Instance,
         instance_api_version: u32,
         properties2_extension: bool,
+        diagnostics: bool,
     ) -> Result<Vec<DeviceCandidate>, VulkanError> {
         unsafe {
             let devices = instance
@@ -2950,6 +2983,7 @@ impl VulkanContext {
                     );
 
                 candidates.push(DeviceCandidate {
+                    diagnostics,
                     queue_counts: families
                         .iter()
                         .enumerate()
@@ -3225,7 +3259,7 @@ impl VulkanContext {
         if candidate.integer_dot_product {
             next = &mut integer_dot as *mut _ as *mut std::os::raw::c_void;
         }
-        if candidate.cooperative_matrix {
+        if candidate.cooperative_matrix && candidate.diagnostics {
             cooperative.p_next = next;
             next = &mut cooperative as *mut _ as *mut std::os::raw::c_void;
         }
@@ -3245,7 +3279,7 @@ impl VulkanContext {
                 float16.p_next = next;
                 next = &mut float16 as *mut _ as *mut std::os::raw::c_void;
             }
-            if candidate.vulkan_memory_model {
+            if candidate.vulkan_memory_model && candidate.diagnostics {
                 memory_model.p_next = next;
                 next = &mut memory_model as *mut _ as *mut std::os::raw::c_void;
             }
@@ -4302,6 +4336,7 @@ mod tests {
             integer_dot_product,
             shader_float16: false,
             cooperative_matrix: false,
+            diagnostics: false,
             vulkan_memory_model: false,
             vulkan_memory_model_device_scope: false,
             shader_float64: false,

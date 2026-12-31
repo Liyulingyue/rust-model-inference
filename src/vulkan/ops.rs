@@ -5974,7 +5974,12 @@ mod video_gpu_tests {
     fn cooperative_matrix_gemm_matches_the_host() {
         use crate::ops::float::{f16_to_f32, f32_to_f16};
         const N: usize = 16;
-        let context = crate::vulkan::leaked_test_context();
+        // The spike needs the cooperative matrix feature and the Vulkan
+        // memory model, and the memory model changes how the driver
+        // compiles every shader on the device. The models' device leaves
+        // both alone, so the spike gets a device of its own.
+        let context = crate::vulkan::VulkanContext::new_with_diagnostics(true).unwrap();
+        let context = &context;
         let mut cursor = 0;
         let a_region = region(&mut cursor, N * N * 2).unwrap();
         let b_region = region(&mut cursor, N * N * 2).unwrap();
@@ -7128,7 +7133,7 @@ pub(crate) fn build_operator_pipelines(
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
                 || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
-                || (index == COOP_GEMM_F16 && !context.supports_cooperative_matrix())
+                || (index == COOP_GEMM_F16 && !context.cooperative_matrix_enabled())
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
