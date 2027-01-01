@@ -1158,38 +1158,27 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         `cargo test --locked --features vulkan --lib models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
         与全量套件各若干轮，看它在**旧代码上是否复现、在新代码上是否稳定**。
 
-- [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
-      而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
-      `models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`
-      断言设备上的交错 Q/K norm+RoPE 与 host 链**逐位相同**（并断言 V 未被触碰——
-      V 被写坏是 K 基址算错的唯一可观测信号，见
-      [`VULKAN.md`](VULKAN.md) 的「行跨度与行内 span 是两个数」）。
-      **它只在 `context.is_software_icd()` 时跳过**
-      （`src/models/diffusion/z_image/dit.rs:2808`），而 **CI 的 vulkan job 强制
-      lavapipe**（`.github/workflows/ci.yml:560-561`）⇒ **这条守卫在 CI 上每次都走的是
-      「跳过」分支，从来没被真正执行过**；它也不在任何 CI 过滤器里（`ci.yml` 全文无
-      `interleaved_qk_norm_rope`）。
-      本机（Core Ultra 5 125H，**Intel 核显**，非软件 ICD）实测**失败**：
-      `rows=3840 heads=30 dim=128`，发散行 `[768, 771, 772, 773, 774, 775, 776, 778]`，
-      got `-1.2289251` vs expected `-1.2289249`（**1 ULP 级**，相对误差 ~2e-7）。
-      A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 且**通过**；
-      不设 ⇒ **失败**。
-      ⇒ [`VULKAN.md`](VULKAN.md) 记的「在生产规模下与 host 逐位一致」目前只在作者的
-      NVIDIA Ada Lovelace 架构机器上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
-      （候选：shader 的 fused multiply-add 与 host 链的舍入顺序不同——与
-      `VULKAN.md` 里「数学等价写法差 1 ulp 也会破坏位对齐」那条同类）。
-      **待办**：① 定位这 1 ULP 的来源（先对 host 链与 shader 的 FMA / 除法写法）；
-      ② 定契约：要么把守卫放宽成 ULP 窗口并在注释里写明依据，要么把 shader 改到逐位；
-      ③ 给这条守卫一个**在 CI 上真会执行**的位置（软件 ICD 上它必然跳过 ⇒ 需要一条
-      不依赖 `is_software_icd()` 的等价检查，或者明确写下「这条守卫只在真加速器上
-      有效，CI 不覆盖」）。
-      **需要复核**：
-      - **需要在一块非 Intel 核显的设备上复核那 1 ULP** —— 本机只有 **Intel 核显**与
-        **lavapipe** 两个 ICD，发散可能与实现有关。复核方式：在独显（NVIDIA/AMD）上跑
-        同一条测试，看发散是「Intel 核显特有」还是「通用」。
-      - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
-        那句话很可能**只在作者的 NVIDIA Ada Lovelace 架构机器上验过**，在别的设备上从未被检验过
-        ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
+- [x] **Z-Image 的 Q/K norm 着色器统一之后，只在 Intel 核显与 lavapipe 上验过，
+      需要在一台大算力机器上跑一遍 Z-Image** ——
+      2026-12-31 把 `qk_norm_rope.comp` 与 `qk_norm_rope_interleaved.comp` 的 norm 体
+      抽到共享的 `shaders/glsl/qk_norm_common.glsl`（interleaved 之前自己内联了倒数
+      Newton），守卫改成 `16 × f32::EPSILON × pair_norm` 的容差（见
+      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.119）。
+      **2026-01-01 在 NVIDIA GB10 上复核完**（见 §4.120），三项待办都做了，另外**查出
+      这条记录自己的两处错**：
+      ① **吞吐**：共享实现里 `divide_finite_normal` 的 23 次整数移位循环**不是可忽略**
+      ——生产形状（3840 行 × 30 heads）下每次 dispatch **3.060 ms**，换成硬件除法 +
+      Newton 是 **2.504 ms**，慢 **21%**（端到端 < 0.3%，量不出来）。**已按本条的预案
+      把它换掉**；换掉后精度不变（NVIDIA 仍逐位、lavapipe 仍 3.354 步），且整链成片
+      与归一化前**逐字节相同**（md5 相同）⇒ 这次改动在成片层面行为零变化。
+      ② **成片**：真权重下 Z-Image 整条链在 GPU 上跑通（40.7 s），与 CPU 参考（658 s）
+      的成片 PSNR **30.87 dB**、luma 相关 0.9885（与别的主机记的 33.34 / 32.08 dB
+      同量级）。
+      ③ **别的设备**：NVIDIA GB10 上两条守卫**逐位一致**（`worst 0.000`）。
+      **顺带更正**：① 「lavapipe 上 0 位差」是错的 —— 实测 **3.354** 步（在 16 步窗口内，
+      门仍然是真门）；② 根因不是 Intel 一家 —— **NVIDIA 的 `sqrt` 也不正确舍入**，
+      llvmpipe 的才是 ⇒ ⇒ **没有任何倒数链能在所有设备上逐位**，16 步窗口是必需的。
+
 - [ ] **共享音频塔的尾部语义改了 ⇒ 现有 Qwen3-ASR / Qwen3-Omni 的验收要重跑** ——
       Search-ASR（#355）把 qwen3a 音频塔的 mel 前端换成 Transformers Whisper 的
       trimmed 版本（丢最后一帧、`1e-10` floor），并让卷积之后**只投影有效 token**

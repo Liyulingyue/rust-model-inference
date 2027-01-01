@@ -568,9 +568,12 @@ MoltenVK 路径是正确性后端，不宣称比 4-thread CPU 更快。
   缓冲长度时**不会越界报错**，只会静默写坏 K 与 V。行内 Q→K 同属一个 region、仅靠
   `k_word` 无法区分，K 每行基址还缺 `HIDDEN` 偏移。修复是 record 函数显式传
   `q_row_stride` / `k_row_stride`，push constant 加 `k_base`；两个 bug 都是自检抓到的，
-  不是渲染对比发现的。守卫 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在生产
-  规模下与 host 逐位一致，并断言 **V 与输入逐位相同**（V 未被触碰是 K 基址算错的唯一
-  可观测信号）。
+  不是渲染对比发现的。守卫 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 断言
+  **V 与输入逐位相同**（V 未被触碰是 K 基址算错的唯一可观测信号）。Q/K 与 host 链的
+  比对**不是逐位**：设备的 `sqrt` 不保证正确舍入（host 是），倒数 RMS 差 1 ULP，
+  经旋转的减法相消后逐值差异被放大；守卫因此用
+  `16 × f32::EPSILON × 成对幅值` 作线（实测最坏 3.354，NVIDIA 与 lavapipe 同值），
+  缩小形状的同一守卫在 lavapipe 上跑进 CI。见 `COMPLETED_NOTES.md` §4.119 与 §4.120。
 - **GPU 与 CPU 的「数学等价」写法差 1 ulp 也会破坏位对齐（Q8_0 量化倒数）**：CPU
   `quantize_q8_0_into` 用 `1.0 / scale`，shader 曾用 `divide(127.0, amax)` —— 数学等价
   但差 1 ulp，恰好把乘积从 tie（-20.5）挪成非 tie，round-to-even 分叉到 -21。修复：

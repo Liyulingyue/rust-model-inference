@@ -814,6 +814,18 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           RUST_GPU_DISPATCH_TRACE=2 cargo test --locked --features vulkan --lib vulkan_q8_cooperative_matches_cpu -- --ignored --test-threads=1
+      # Z-Image's fused interleaved Q/K norm + RoPE: the production shape needs
+      # a real accelerator (the arena is past Lavapipe's maxStorageBufferRange),
+      # so the guard was always skipped here. The reduced 256-row fixture fits
+      # and holds on Lavapipe inside the tolerance: a device's `sqrt` is not
+      # required to be correctly rounded (the host's is), the reciprocal RMS is
+      # off by 1 ULP and the rotated pair stays within
+      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.119.
+      - name: Z-Image interleaved Q/K norm+RoPE agrees with the host chain on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape -- --nocapture
       # The shader index constants are what bind an operator to its SPIR-V, and
       # two of them were left pointing at another operator's shader when the
       # DP4A kernels were added: the weight-only linear path and the cached
