@@ -259,11 +259,18 @@ Q5_K 在 **≥2048 列的每一个形状都赢**（1.16–1.73×），1024 列�
 ⇒ **（2026-12-31：decode 的瓶颈是**读冷权重**的速率，不是 dispatch 的个数。）**
 Qwen3-0.6B-Q4_K_M 在 RTX 3060 Ti 上**每个 decode token 有 310 个 dispatch**
 （28 层 × 11 + 2），**141 个是 `quantize_q8_k`** —— 其中 56 个是重复的（Q、K、V
-读同一个激活却各自量化了一遍）。**GPU 执行约 7.4 ms/token**（权重流量 35 GB/s）
+读同一个激活却各自量化了一遍）。**GPU 执行约 7.4 ms/token**（**这是整个 step 的墙钟；设备等是其中 6.0 ms
+—— 81%** ⇒ GPU 是瓶颈，host 不是）
 ⇒ 而**核读冷矩阵只有 37–44 GB/s**（`the_kernel_rate_over_a_cold_weight`：8 个矩阵
 轮着读）⇒ **模型已经跑在核的冷读速率上** ⇒ **瓶颈是访存模式**（每个 workgroup
 读 16 个相距很远的输出列 ⇒ DRAM 行命中率低），不是字节总量，也不是 dispatch 的
 个数（**去掉 9% 的 dispatch 量了：端到端 0.6%，在散布之内**）。
+⇒ **（2026-12-31 更正一个数：权重流量是 390.8 MB/token，不是 263 MB** ——
+**263 MB 只是 28 层**（28 × 9.40 MB），**lm_head 还有 127.6 MB**
+（151936 × 1024 的 Q6_K）⇒ 按 7.4 ms 算是 **53 GB/s**，不是 35 GB/s。
+**结论不变**：**28 层那 263 MB 落在核的冷读速率上**（⇒ 6.6 ms），
+**lm_head 的 grid 大（9496 个 workgroup）、读得更快**（⇒ ~1.3 ms）⇒
+两者相加 ≈ 7.9 ms ≈ 量到的 7.4 ms。）
 ⇒ 见 TODO-149 事实十六（含当天的更正）与两条新待办。
 
 ⇒ **（2026-12-31：同格式的投影现在合进一个 dispatch 了。）**
@@ -308,7 +315,7 @@ column < rows` 为假的那些仍要走完整个 block 循环 —— barrier 不
 |---|---|
 | `RUST_GPU_DISPATCH_TRACE=1` | 每个核的 dispatch 计数 |
 | `RUST_GPU_DISPATCH_TRACE=2` | **有序的** dispatch 序列（`[GPU-DLOG]`，Qwen3 文本路也会 dump） |
-| `RUST_GPU_SUBMIT_TRACE=1` | 提交 / fence 等 / 录制的拆分 |
+| `RUST_GPU_SUBMIT_TRACE=1` | 提交 / fence 等 / 录制的拆分（**fence 等与 idle 等分两个桶**：设备等可能在其中任一个里） |
 | `RMI_QWEN3_DECODE_PROFILE=1` | **主机侧三段**：设备前向 / KV delta 提交 / logits 拷贝 |
 
 ⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
