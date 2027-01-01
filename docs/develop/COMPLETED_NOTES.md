@@ -7889,3 +7889,42 @@ stage3 0.213→0.107、head（窄 tile）0.049→0.022。
 
 **关联**：`shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops.rs`（`Conv3dRuntime::forward`、
 `row_dispatch`、`CONV3D_CHANNELS`）、`docs/develop/COMPLETED_NOTES.md` §4.113、§4.112。
+
+### 4.115 扫完剩下的旋钮：**grid 顺序、barrier、占用率都不是杠杆**（唯一剩下的路是结构改写）
+
+§4.114 把 staging 定到 70% 之后，这一轮把剩下的便宜旋钮都试了一遍，**全是负路或持平**
+（代码都已撤）：
+
+* **grid 顺序（候选 ①）—— 已经是好的那个。** `row_dispatch(通道组, token 组)` 把通道组放在
+  x/y、token 组放在 z（`gl_WorkGroupID.z`），所以**同一个 token 块的 6 个通道组在 x 上最快
+  变化、同时在场** ⇒ 它们读的是同一段 X（L2 里共享）。⇒ 不用动。
+* **staging 是带宽还是延迟 —— 诊断被搅了。** 把 `fetch` 的地址掩到 1024 个 word（指令数不变、
+  访问全落 L1）⇒ **反而慢**（stage1 0.116 → 0.138 s）⇒ 说明不了问题（L1 冲突把它搅了）。
+* **`CHUNK` 的扫描（候选 ②）—— 16 是甜点**：
+
+  | CHUNK | 共享内存 | stage1 | stage3 |
+  | ---: | ---: | ---: | ---: |
+  | 8 | 4 352 B | 0.122 s | 0.233 s |
+  | **16（现状）** | 8 448 B | **0.115–0.117 s** | **0.212 s** |
+  | 24 | 12 544 B | 0.119 s | 0.216 s |
+
+  ⇒ `CHUNK` 小了 barrier 多（慢 5–10%），大了也不赚 ⇒ **barrier 的代价不是瓶颈**，
+  且 `CHUNK 8` 把共享内存砍一半也**没有**换来更多并发（占用率也不是杠杆）。
+* **`CHANNELS 128`（§4.114）已经把「加宽 tile 省 X」这条路堵死了**（寄存器翻倍 ⇒ 慢 15–70%）。
+
+**读数与下一步**：便宜的旋钮（tile 形状 / CHUNK / grid 顺序 / 累加器存储 / 预取 / barrier）
+**全都扫完了**，结论一致：这个 kernel 在 **1.9 T MAC/s** 上是被它自己的**流量**卡住的
+（§4.113/§4.114：X 275 GB/s ≈ DRAM 240、W 344 GB/s ≈ L2 460–600）。⇒ 再要快只能**改流量
+本身**，剩下两条路都要动结构、不是调参数：
+
+1. **X 的 tap 重读**：一个 workgroup 的 64 个连续 token 读 27 个 tap，而相邻 token 的 3 个
+   `kw` tap **高度重叠**（64+2 = 66 个不同位置对 192 次读）⇒ **把输入 slab 带 halo 地
+   stage 进共享内存、按 tap 偏移索引**，X 流量能降到 `1/2.9`（仅 `kw` 方向）甚至更低。
+   代价：共享内存要放「通道 × 位置」的 slab，且 `fetch` 的边界条件要按 slab 重写。
+   **这是下一个值得做的东西**。
+2. **W 的 token 组重读**：增大 token 组能减半 W 流量，但累加器随之翻倍（寄存器墙，§4.114
+   的 `CHANNELS 128` 是同一堵墙）⇒ 除非**把累加器放到共享内存**（每 SM 只有 ~100 KB）或者
+   把 token 维度拆成「一次算一半」⇒ 都是大改。
+
+**关联**：`shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops.rs`（`row_dispatch`、
+`Conv3dRuntime::forward`）、§4.113、§4.114。
