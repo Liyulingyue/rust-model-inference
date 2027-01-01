@@ -7443,10 +7443,7 @@ fn compile_operator(
 ) -> Result<(vk::Pipeline, bool), VulkanError> {
     let optional = matches!(
         index,
-        Q4_K_WEIGHT_ONLY_TILED
-            | Q8_0_WEIGHT_ONLY_TILED
-            | COOP_GEMM_F16
-            | CONV3D_TILED_SMALL
+        Q4_K_WEIGHT_ONLY_TILED | Q8_0_WEIGHT_ONLY_TILED | COOP_GEMM_F16 | CONV3D_TILED_SMALL
     );
     match create(shader) {
         Ok(pipeline) => Ok((pipeline, optional && shader != ATTENTION_SCORES_SHADER)),
