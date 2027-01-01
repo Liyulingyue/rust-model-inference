@@ -3005,6 +3005,13 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
 
+#### Qwen3 的 decode 分段计时器（2026-12-31）
+
+`src/models/qwen3/trunk/util.rs::DecodeProfile` —— **零值是「还没量过」**：
+`nanos: [0; 7]`、`steps: 0`。**合法** —— 计时器的零值就是「这个进程还没记过任何
+一段」⇒ `enabled: false` 时它连累加都不做 ⇒ 与 `AukOptions` 那一类无关 ✓
+（`enabled` 由 `RMI_QWEN3_DECODE_PROFILE` 决定，是个**测量开关**，不是配方）。
+
 #### MiniCPM5 的流式工具调用和采样
 
 | 类型或字段 | 默认值 | 判定 |

@@ -1164,6 +1164,14 @@ pub(crate) fn dispatch_log_new_epoch() {
 #[cfg(feature = "vulkan")]
 pub(crate) static LINEAR_PROFILE: std::sync::Mutex<Option<[u64; 3]>> = std::sync::Mutex::new(None);
 
+/// The host time spent recording dispatches, in nanoseconds.
+///
+/// The device's own clock cannot see this: the host records the dispatches,
+/// submits them, and only then waits. A decode step that records hundreds of
+/// dispatches spends its time here, not on the device.
+#[cfg(feature = "vulkan")]
+static DISPATCH_RECORD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the batched linear device timings are collected.
 #[cfg(feature = "vulkan")]
 pub(crate) fn linear_profile_enabled() -> bool {
@@ -1180,6 +1188,37 @@ pub(crate) fn record_linear_profile(write_ns: u64, record_ns: u64, read_ns: u64)
         entry[1] += record_ns;
         entry[2] += read_ns;
     }
+}
+
+/// Record how long the host spent recording one dispatch.
+#[cfg(feature = "vulkan")]
+pub(crate) fn record_dispatch_record_ns(nanos: u64) {
+    DISPATCH_RECORD_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host time spent recording dispatches, in nanoseconds.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dispatch_record_ns() -> u64 {
+    DISPATCH_RECORD_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Print the host time spent recording dispatches.
+///
+/// The counter only moves when the dispatch trace is on, so this prints
+/// nothing otherwise: a number that is always zero is worse than no number.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dump_dispatch_record_time() {
+    if !DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let nanos = dispatch_record_ns();
+    if nanos == 0 {
+        return;
+    }
+    eprintln!(
+        "[GPU-RECORD] the host spent {:.1}ms recording dispatches",
+        nanos as f64 / 1.0e6
+    );
 }
 
 /// Print the accumulated batched linear device timings.
@@ -9100,6 +9139,11 @@ impl<'a> Qwen3Ops<'a> {
         self.last_dispatched_shader
             .store(shader, std::sync::atomic::Ordering::Relaxed);
         unsafe {
+            let started = if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             commands.bind(
                 self.pipelines[shader],
                 self.context.pipeline_layout,
@@ -9109,6 +9153,9 @@ impl<'a> Qwen3Ops<'a> {
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
             if barrier {
                 self.barrier(commands);
+            }
+            if let Some(started) = started {
+                record_dispatch_record_ns(started.elapsed().as_nanos() as u64);
             }
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9656,6 +9703,16 @@ impl<'a> Qwen3Ops<'a> {
     /// Project several output groups from a single contiguous input. Keep
     /// one prepared activation live while consecutive groups share its
     /// quantization contract, including heterogeneous K-quant weights.
+    ///
+    /// The first group records the quantization; the groups after it read
+    /// the bytes it wrote, so **one activation is quantized once** however
+    /// many projections read it. That is the whole point: the dense decode
+    /// path's Q, K and V read one activation and used to quantize it three
+    /// times, and each quantization is a dispatch and a barrier.
+    ///
+    /// `q8` / `scales` are the block-Q8 regions (Q8_0, Q4_0 and friends)
+    /// and `q8k` / `q8k_scales` are the Q8_K ones (the K-quant family);
+    /// each family quantizes into its own regions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_shared_input_projections<'b>(
         &self,
@@ -9664,6 +9721,8 @@ impl<'a> Qwen3Ops<'a> {
         q8: ArenaRegion,
         scales: ArenaRegion,
         sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
         width: usize,
         rows: usize,
         groups: impl IntoIterator<Item = (OperatorBindings, &'b [(ArenaRegion, usize, usize)])>,
@@ -9673,7 +9732,7 @@ impl<'a> Qwen3Ops<'a> {
         for (bindings, outputs) in groups {
             let format = bindings.weight_format(outputs.len())?;
             let prepared = bindings.weight_mode == GpuMatmulMode::Prepared;
-            let q8k = prepared && format.uses_q8k_activation();
+            let q8k_format = prepared && format.uses_q8k_activation();
             let block_q8 = prepared && format.uses_block_q8_activation();
             self.record_selected_weight_matmul_rows_inner(
                 commands,
@@ -9682,17 +9741,17 @@ impl<'a> Qwen3Ops<'a> {
                 q8,
                 scales,
                 sums,
-                q8,
-                scales,
+                q8k,
+                q8k_scales,
                 outputs,
                 width,
                 rows,
                 width,
                 None,
-                (q8k && has_q8k) || (block_q8 && has_block_q8),
+                (q8k_format && has_q8k) || (block_q8 && has_block_q8),
                 false,
             )?;
-            has_q8k = q8k;
+            has_q8k = q8k_format;
             has_block_q8 = block_q8;
         }
         Ok(())
@@ -22462,6 +22521,108 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// The same kernel over a **cold** weight, the way a model reads it.
+    ///
+    /// The kernel probe reads one matrix over and over, so after the first
+    /// pass the weight is in the cache and the number is the cache's, not
+    /// the memory's. A model reads a different matrix every layer, and each
+    /// layer's weights are far larger than the cache, so its number is the
+    /// memory's.
+    ///
+    /// The probe therefore holds `MATRICES` different matrices and cycles
+    /// through them, which is what a decode step does.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_kernel_rate_over_a_cold_weight() {
+        use super::*;
+        const MATRICES: usize = 8;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            for (width, outputs) in [
+                (1024usize, 1024usize),
+                (1024, 4096),
+                (3072, 1024),
+                (3072, 8192),
+            ] {
+                let WIDTH = width;
+                let OUTPUTS = outputs;
+                let weight = super::synthetic_weight(format, WIDTH, OUTPUTS);
+                let bytes = WIDTH * OUTPUTS * format.layout().1 / 256;
+                let layout = BatchedLinearLayout::new(1, WIDTH, OUTPUTS).unwrap();
+                // One ops per matrix: a second binding on the same ops
+                // exhausts its descriptor pool.
+                let mut buffers = Vec::with_capacity(MATRICES);
+                for _ in 0..MATRICES {
+                    let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                    let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                    ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                        .unwrap();
+                    buffers.push((buffer, bindings, ops));
+                }
+                for (name, cold) in [("hot (one matrix)", false), ("cold (eight matrices)", true)] {
+                    let mut best = f64::MAX;
+                    for _ in 0..REPEATS {
+                        let started = std::time::Instant::now();
+                        let commands = TokenCommands::begin(context).unwrap();
+                        for index in 0..DISPATCHES {
+                            let pick = if cold { index % MATRICES } else { 0 };
+                            let (_, bindings, _) = &buffers[pick];
+                            let (push, _) = matmul_rows_push(
+                                layout.size,
+                                &context.limits,
+                                *bindings,
+                                layout.q8,
+                                layout.scales,
+                                None,
+                                &[(layout.output, OUTPUTS, OUTPUTS * 4)],
+                                WIDTH,
+                                1,
+                                WIDTH,
+                            )
+                            .unwrap();
+                            let grid = matmul_dispatch(
+                                OUTPUTS.div_ceil(16),
+                                1,
+                                push[13] as usize,
+                                &context.limits,
+                            )
+                            .unwrap();
+                            let (_, pipeline, _) = match format {
+                                GpuWeightFormat::Q4_K => (0, Q4_K_PAIRS, 0),
+                                _ => (0, Q5_K_PAIRS, 0),
+                            };
+                            let ops = &buffers[pick].2;
+                            unsafe {
+                                commands.bind(
+                                    ops.pipelines[pipeline],
+                                    context.pipeline_layout,
+                                    &[bindings.descriptor_set],
+                                    bytemuck::cast_slice(&push),
+                                );
+                                commands.dispatch(grid[0], grid[1], grid[2]);
+                                ops.barrier(&commands);
+                            }
+                        }
+                        commands.submit_and_wait().unwrap();
+                        best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                    }
+                    let micros = best / DISPATCHES as f64;
+                    eprintln!(
+                        "[cold] {format:?} {WIDTH}x{OUTPUTS} {name}: {micros:.1}us ({:.0} GB/s)",
+                        bytes as f64 / micros / 1.0e3
+                    );
+                }
+                for (buffer, _, _) in buffers {
+                    unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+                }
+            }
+        }
+    }
+
     /// Measure the same kernel with the weight in host memory and in device
     /// memory, so the basis of a probe's number is visible.
     #[test]
@@ -28431,7 +28592,7 @@ mod tests {
             ops.enable_native_activations();
             let start = ops.recorded_dispatch_count();
             ops.record_shared_input_projections(
-                &commands, input, q8, scales, sums, WIDTH, ROWS, groups,
+                &commands, input, q8, scales, sums, q8, scales, WIDTH, ROWS, groups,
             )
             .unwrap();
             assert_eq!(ops.recorded_dispatch_count() - start, dispatches);

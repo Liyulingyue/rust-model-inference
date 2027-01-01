@@ -247,6 +247,24 @@ Q5_K 在 **≥2048 列的每一个形状都赢**（1.16–1.73×），1024 列�
 ⇒ **default 不总是赢**（表按形状挑，比「处处开」保守）⇒ 这就是**表存在的
 理由**：它只在量过的形状上开。探针的 `production picks` 标签现在也读
 `dense_kquant_decode_kernel`，不再打印过期规则。
+⇒ **（2026-12-31：decode 的瓶颈是**读冷权重**的速率，不是 dispatch 的个数。）**
+Qwen3-0.6B-Q4_K_M 在 RTX 3060 Ti 上**每个 decode token 有 310 个 dispatch**
+（28 层 × 11 + 2），**141 个是 `quantize_q8_k`** —— 其中 56 个是重复的（Q、K、V
+读同一个激活却各自量化了一遍）。**GPU 执行约 7.4 ms/token**（权重流量 35 GB/s）
+⇒ 而**核读冷矩阵只有 37–44 GB/s**（`the_kernel_rate_over_a_cold_weight`：8 个矩阵
+轮着读）⇒ **模型已经跑在核的冷读速率上** ⇒ **瓶颈是访存模式**（每个 workgroup
+读 16 个相距很远的输出列 ⇒ DRAM 行命中率低），不是字节总量，也不是 dispatch 的
+个数（**去掉 9% 的 dispatch 量了：端到端 0.6%，在散布之内**）。
+⇒ 见 TODO-149 事实十六（含当天的更正）与两条新待办。
+
+**量时间在哪的三个开关**：
+
+| 开关 | 给什么 |
+|---|---|
+| `RUST_GPU_DISPATCH_TRACE=1` | 每个核的 dispatch 计数 |
+| `RUST_GPU_DISPATCH_TRACE=2` | **有序的** dispatch 序列（`[GPU-DLOG]`，Qwen3 文本路也会 dump） |
+| `RUST_GPU_SUBMIT_TRACE=1` | 提交 / fence 等 / 录制的拆分 |
+| `RMI_QWEN3_DECODE_PROFILE=1` | **主机侧三段**：设备前向 / KV delta 提交 / logits 拷贝 |
 
 ⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
 在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：

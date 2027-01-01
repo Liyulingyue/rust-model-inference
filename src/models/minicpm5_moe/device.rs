@@ -833,6 +833,8 @@ impl DeviceSession {
                 layout.q8,
                 layout.scales,
                 layout.sums,
+                layout.q8,
+                layout.scales,
                 h,
                 rows,
                 layer.qkvg.iter().map(|projection| {
