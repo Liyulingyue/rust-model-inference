@@ -8051,11 +8051,64 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       为假的那些仍要走完整个 block 循环 —— barrier 不许它们提前退）⇒
       **并发度的收益被这份浪费抵掉** ⇒ **等 pairs 核的 grid 改成按槽算**，
       这条能拿到的更多。
+      **（2026-01-01 在 NVIDIA 共享内存机器上复核）** 同一台机器（统一内存、
+      aarch64）上重跑同一组对照（`RMI_VULKAN_DENSE_GROUP_PROJECTIONS=0` 关、
+      `=1` 开，**交替 9 遍取中位数**；`--kv-cache f16 --threads 4 --temp 0`、
+      贪心 128 token）：
+
+      | 模型 | 关（每投影一个 dispatch） | 开（默认） | 比值 | 每 token 的 dispatch | 输出 |
+      |---|---:|---:|---:|---:|---|
+      | Qwen3-0.6B Q4_K_M | 78.9 t/s | **80.2** | **1.017×** | 310 → **282** | 逐字节相同 |
+      | Qwen3-0.6B Q5_K_M | 79.4 | **80.9** | **1.019×** | 310 → **282** | 逐字节相同 |
+      | Qwen3.5-0.8B Q4_K_M | 47.0 | 46.5 | 0.989×（噪声内） | 40706 → 40706（**没变**） | 逐字节相同 |
+      | Qwen3-0.6B Q6_K | — | — | 计数全同 | — | — |
+
+      ⇒ **这里只赚 +1.7~1.9%**（3060 Ti 是 +3.7~3.9%）⇒ **赢，但赢得少一半**
+      ⇒ 这台机器的冷读速率就是瓶颈（事实十六）⇒ 省下来的 dispatch 固定开销在
+      带宽受限下不值钱 ⇒ **默认开的决定在两台机器上都成立**（两台都是正的）。
+      ⇒ **两个缺口**：
+      ① **覆盖**：分组只在 `src/vulkan/dense.rs`（Qwen3 / Llama 那条路）；
+      **Qwen3.5 自己建 ops**（`src/vulkan/qwen35.rs`）**没有这层分组** ⇒
+      Qwen3.5-0.8B 两档的 dispatch 数**一模一样**（40706）⇒ 端到端也没差别。
+      而 Qwen3.5 的形状更偏（**Q=4096、K=512**）⇒ 若照搬同样的分组，
+      **浪费会是 78%**（8192 vs 4608 列单位）⇒ **现在没接反而是对的**。
+      ② **浪费**：这台机器上 Qwen3-0.6B 的 [Q,K] 合成一个 dispatch
+      （`grid=128x1x2`，2048 列宽）而 **K 只有 1024 列** ⇒ **槽 1 的一半
+      workgroup 是死的** ⇒ 这个 dispatch 做了 4096 列单位的活、有用的只有 3072
+      ⇒ **33% 白做**（烧的是算力与 L2，不是 DRAM ⇒ 带宽受限的机器上代价小）。
+      ⇒ **两个缺口都要先有「pairs 核的 grid 按槽算」** ⇒ 见下面那条待办。
       ⇒ **留下的**：`RMI_VULKAN_DENSE_GROUP_PROJECTIONS=0|1` 这个开关、
       投影分组规则（`ProjectionGroup` 的 part 结构）、`format_runs`。
       **关联**：本文件里事实十六、「核读一个冷矩阵只有 37–44 GB/s」那条、
       「每 token 310 个 dispatch」那条、`src/vulkan/dense.rs` 的
       `record_projection_group` / `format_runs` / `dense_group_projections_enabled`。
+
+- [ ] **pairs 核的 grid 按槽算 —— 现在最宽的槽决定整个 dispatch 的列宽，窄槽的一半 workgroup 是白做的**
+      **（2026-01-01 在 NVIDIA 共享内存机器上量「把同格式的投影合进一个 dispatch」
+      时查出来的。）**
+      **问题**：pairs 核的 push 里 `pc.rows0/rows1/rows2` **已经带了每个槽的行数**
+      ⇒ 核知道哪个 workgroup 无效（`valid = column < rows`）⇒ 但 **grid 的 x 只有
+      一个跨度**（`columns = max(rows0, rows1, rows2)`）⇒ **窄槽的那一半 workgroup
+      是死的**：它们仍要走完整个 block 循环（barrier 不许提前退），读的是 row 0 的
+      权重 ⇒ **烧算力与 L2，不烧 DRAM**。
+      **浪费有多大**（按列单位算）：
+
+      | 模型 | 分组 | grid | 各槽列宽 | 做了 / 有用 | 白做 |
+      |---|---|---|---|---|---:|
+      | Qwen3-0.6B | [Q,K] | `128x1x2` | Q 2048 / K 1024 | 4096 / 3072 | **33%** |
+      | Qwen3.5-0.8B | [Q,K]（**还没接**那层分组） | — | Q 4096 / K 512 | — | 若接：**78%** |
+
+      **要做的**：改 pairs 核的**列映射**（每个槽自己的列跨度 ⇒ push 里加「每槽列宽」
+      或按槽的 x 起点）+ dispatch 的 x 跨度跟着变 ⇒ **这是核的改动，不是 dispatch 层
+      能解决的** ⇒ 改完要把 `kquant_parity` 与稠密那条逐位对拍再跑一遍。
+      **顺序**：**先量那 33% 值多少钱，再决定改不改**（本机带宽受限 ⇒ 算力被掩盖 ⇒
+      代价可能接近 0；**这个代价本机没单独量过**，只量了「分组开 vs 关」的净值：
+      Qwen3-0.6B Q4_K_M **+1.65%**、Q5_K_M **+1.89%**，3060 Ti 上 +3.9% / +3.7%）。
+      ⇒ **量完再把 `format_runs` 那层接到 `src/vulkan/qwen35.rs`**（Qwen3.5 自己建
+      ops ⇒ 现在没有这层分组；它的形状更偏 ⇒ 现在不接是对的）。
+      **关联**：上面那条「把同格式的投影合进一个 dispatch」、本文件里事实十六、
+      `shaders/glsl/k_pairs.glsl` 里 `column` / `valid` 那两行、
+      `src/vulkan/dense.rs` 的 `record_projection_group` / `format_runs`。
 
 - [ ] **两个布局探针（native / transposed / split）还在 PCIe 上量 —— 事实五与事实七要在设备内存上重测**
       **（2026-12-31 从事实十五拆出来。）**
