@@ -102,11 +102,12 @@ codes in the d3.1-nano layer-0 projection fixture flipped a rounding boundary
 and produced a 0.00429 max-abs difference that was a reference-contract
 artefact, not a weight-decoding error. No threshold was changed.
 
-## Re-run on a discrete GPU (NVIDIA, aarch64) -- 2026-01-01
+## Re-run on a discrete GPU (NVIDIA aarch64)
 
-The results above were taken on an Apple M4 (arm64). This section records a
-re-run on an NVIDIA GB10 (aarch64, unified memory) with the repository's own
-`.venv`, which is where the Q8 activation contract question matters: the
+Re-run on 2026-01-01. The results above were taken on an Apple M4 (arm64).
+This section records a re-run on an NVIDIA aarch64 host (unified memory) with
+the repository's own `.venv`, which is where the Q8 activation contract
+question matters: the
 `aarch64` NEON CPU kernels **reciprocate** while the device quantizer
 **divides**, so the two paths can differ on a rounding boundary.
 
@@ -143,6 +144,23 @@ contract do not separate; the boundary flip is rare (1 in 239,616 activation
 codes), and it did not land here. That is a property of the data, not of the
 contracts being the same, which is why the oracle now names the contract it
 used instead of implying it from the host.
+
+**Media and score fixtures, same host** (`media-image.json` and
+`score-image.json`, the two combinations the coverage matrix had left
+unrun):
+
+| Fixture | Model | cpu | auto | vulkan (strict) | usage |
+| --- | --- | ---: | ---: | ---: | --- |
+| `media-image` (noul) | raw safetensors | 0.9900996976780798 | 0.9900997864579913 | 0.9900997530042132 | 163/0 |
+| `media-image` (noul) | Q8_0 GGUF | 0.9905784513956827 | 0.9905784513956827 | 0.9905784513956827 | 163/0 |
+| `score-image` (score) | raw safetensors | 1.8886785076755508 | 1.8886794526621904 | 1.8886790279720760 | 165/0 |
+| `score-image` (score) | Q8_0 GGUF | 1.8918639505023050 | 1.8918639505023050 | 1.8918639505023050 | 165/0 |
+
+Both fixtures answer on every backend, and the token counts (163/0 and
+165/0) are the ones the M4 run recorded. The Q8_0 rows are bit-identical
+across the three backends -- same as for the text fixture -- while the raw
+rows spread by about 9e-8 (media) and 1e-6 (score), which is the ordinary
+backend spread of a mixed execution path.
 
 **Not run here:** the oracle comparison itself (the F32/GGUF traces) needs the
 pinned official runtime with torch and transformers, which this machine's
