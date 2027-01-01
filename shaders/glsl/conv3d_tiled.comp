@@ -20,11 +20,34 @@ layout(push_constant) uniform PC {
 // The tile of tokens is as wide as it can be: the weights of the tile are
 // read once per workgroup, so a wider tile reads them half as often, and
 // the weights are the largest flow the kernel has.
-const uint CHANNELS = 64u;
-const uint TOKENS = 64u;
+// The tile's shape. The compiler folds these, so a build can give the
+// kernel a different tile without touching the code.
+//
+// A convolution with few output channels wants a narrow tile: the tile
+// covers CHANNELS output channels, and the channels past the output's
+// are computed and thrown away. The decoder's last layer has three
+// output channels, so the wide tile would do twenty-one times the work
+// that is wanted.
+//
+// The tile's channels and tokens have to fit the workgroup: the lanes
+// are the channel groups times the token groups, so
+// `CHANNELS / TM * TOKENS / TN` is the lane count.
+#ifndef CONV3D_CHANNELS
+#define CONV3D_CHANNELS 64u
+#endif
+#ifndef CONV3D_TM
+#define CONV3D_TM 4u
+#endif
+#ifndef CONV3D_TN
+#define CONV3D_TN 16u
+#endif
+const uint CHANNELS = CONV3D_CHANNELS;
 const uint CHUNK = 16u;
-const uint TM = 4u;
-const uint TN = 16u;
+const uint TM = CONV3D_TM;
+const uint TN = CONV3D_TN;
+// The tile's tokens are the workgroup's lanes: every lane stages one
+// token of the tile, so the count is not free.
+const uint TOKENS = 64u;
 // The activations of the chunk, with the tokens together so a lane reads
 // them with four vector loads, and the weights of the chunk, one row per
 // channel with a pad so the rows do not share a bank.
@@ -111,9 +134,11 @@ float fetch(Place p, Offset o) {
 }
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    // The lane's four channels and its sixteen tokens.
-    uint cg = lane >> 2u;
-    uint tg = lane & 3u;
+    // The lane's channels and its tokens: the channel groups take the
+    // high part of the lane and the token groups the low part, so the
+    // groups of a warp read different blocks of the shared memory.
+    uint cg = lane / (TOKENS / TN);
+    uint tg = lane % (TOKENS / TN);
     uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * CHANNELS;
     uint token_base = gl_WorkGroupID.z * TOKENS;
     uint spatial = pc.output_depth * pc.output_height * pc.output_width;
@@ -165,9 +190,9 @@ void main() {
             // the four groups of a warp read four blocks that share no
             // bank: the sixteen tokens come out in four reads of four, and
             // none of them waits for another.
-            uint base = i * TOKENS + 4u * tg;
+            uint base = i * TOKENS + 4u * tg * (TN / 4u);
             [[unroll]] for (uint q = 0u; q < TN / 4u; q++) {
-                vec4 x = scratch[(base + 16u * q) >> 2u];
+                vec4 x = scratch[(base + 4u * q) >> 2u];
                 [[unroll]] for (uint m = 0u; m < TM; m++) {
                     acc[m][q] = fma(vec4(wreg[m]), x, acc[m][q]);
                 }
@@ -184,7 +209,7 @@ void main() {
         float bias = uintBitsToFloat(arena.data[pc.bias_word + column]);
         uint row = pc.output_word + column * spatial + token_base;
         [[unroll]] for (uint q = 0u; q < TN / 4u; q++) {
-            uint token = 4u * (tg + 4u * q);
+            uint token = 4u * (tg * (TN / 4u) + q);
             if (token + 4u <= live) {
                 arena.data[row + token] = floatBitsToUint(acc[m][q][0] + bias);
                 arena.data[row + token + 1u] = floatBitsToUint(acc[m][q][1] + bias);

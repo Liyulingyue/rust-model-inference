@@ -3,6 +3,8 @@ mod bandwidth;
 mod cached_attention;
 mod expert_window;
 mod external_kv;
+#[cfg(test)]
+mod fma_peak;
 pub(crate) mod linear_graph;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
@@ -81,6 +83,12 @@ const ATTENTION_ONLINE_MULTI_SHADER: &[u8] =
 const ATTENTION_ONLINE_WIDE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/attention_online_wide.spv");
 const CONV3D_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv3d_tiled.spv");
+/// The convolution with a narrow tile of output channels.
+///
+/// It is the same source as `conv3d_tiled`, compiled with a tile of four
+/// output channels: a convolution whose output has fewer channels than
+/// the wide tile covers would compute the rest and throw them away.
+const CONV3D_TILED_SMALL_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv3d_tiled_small.spv");
 /// Dense 1D convolution for the AuK VAE decoder. The weight layout is
 /// `[out_channels][kernel][in_channels]`, the same one the host kernel uses.
 const CONV1D_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv1d_tiled.spv");
@@ -264,6 +272,12 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
 /// arena, instead of staging it in shared memory first.
 const ATTENTION_ONLINE_MULTI_F16_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/attention_online_multi_f16.spv");
+/// The cooperative matrix multiply, hand-assembled as SPIR-V.
+///
+/// The GLSL compiler this repository uses does not implement the
+/// cooperative matrix extension, so the kernel that issues the matrix
+/// instruction is written as SPIR-V assembly (`shaders/spirv`).
+const COOP_GEMM_F16_SHADER: &[u8] = include_bytes!("../../shaders/bin/coop_gemm_f16.spv");
 const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
 /// The cooperative Q8_0 kernel that issues the weight read before it stages
@@ -514,6 +528,14 @@ const ATTENTION_ONLINE_MULTI_F16: usize = Q8_MATMUL_COOPERATIVE_PREFETCH + 1;
 const Q4_K_MATMUL_COOPERATIVE_DIRECT: usize = ATTENTION_ONLINE_MULTI_F16 + 1;
 /// The cooperative Q5_K kernel without the shared-memory staging.
 const Q5_K_MATMUL_COOPERATIVE_DIRECT: usize = Q4_K_MATMUL_COOPERATIVE_DIRECT + 1;
+/// The cooperative matrix multiply, hand-assembled as SPIR-V.
+///
+/// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
+const COOP_GEMM_F16: usize = Q5_K_MATMUL_COOPERATIVE_DIRECT + 1;
+/// The convolution with a narrow tile of output channels.
+///
+/// It is appended to `OPERATOR_SHADERS`, so it takes the next index.
+const CONV3D_TILED_SMALL: usize = COOP_GEMM_F16 + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -1100,6 +1122,8 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "attention_online_multi_f16",
     "q4_k_matmul_cooperative_direct",
     "q5_k_matmul_cooperative_direct",
+    "coop_gemm_f16",
+    "conv3d_tiled_small",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1360,6 +1384,8 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     ATTENTION_ONLINE_MULTI_F16_SHADER,
     Q4_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
     Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
+    COOP_GEMM_F16_SHADER,
+    CONV3D_TILED_SMALL_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -3379,6 +3405,10 @@ impl BatchedLinearRuntime {
         &self.ops
     }
 
+    pub(crate) fn enable_blockwise_k(&mut self) {
+        self.ops.blockwise_k = true;
+    }
+
     pub(crate) fn prefer_tiled_q4_0_weight_only(&mut self) {}
     fn from_ops(
         ops: Qwen3Ops<'static>,
@@ -4258,13 +4288,15 @@ impl BatchedLinearRuntime {
         let mut commands = (self.begin_commands)(context)?;
         #[cfg(not(test))]
         let mut commands = TokenCommands::begin(context)?;
+        // The tiled K kernels use a different reduction and quantize their own input.
         let prequantize_q8k = group
             .iter()
             .all(|(_, spec, _, _)| !spec.uses_f32_input() && spec.format.uses_q8k_activation())
             && group.iter().all(|(_, _, rows, _)| *rows == group[0].2)
-            && !group.iter().any(|(_, spec, rows, _)| {
-                kquant_tiled_enabled(context.device_name(), spec.format, *rows)
-            });
+            && (self.ops.blockwise_k
+                || !group.iter().any(|(_, spec, rows, _)| {
+                    kquant_tiled_enabled(context.device_name(), spec.format, *rows)
+                }));
         if prequantize_q8k {
             let rows = group[0].2;
             let push = quantize_rows_push(
@@ -4586,8 +4618,28 @@ pub(crate) struct Conv3dRuntime {
 /// The weights of a workgroup are read once, so a wider tile of tokens
 /// reads them fewer times; the shader and the dispatch have to agree on the
 /// numbers, so they live here.
+///
+/// The tile's token count cannot grow past four token groups: the shader
+/// picks a lane's tokens with `4 * (tg + 4 * q)`, and that is only a
+/// bijection while there are four groups (eight groups make two pairs of
+/// lanes write the same tokens and leave the others unwritten). A wider
+/// tile needs `4 * (tg * (TN / 4) + q)` in the shader's read and its write,
+/// and it measured slower anyway (see COMPLETED_NOTES).
 const CONV3D_CHANNELS: usize = 64;
 const CONV3D_TOKENS: usize = 64;
+/// The narrow tile: four output channels per workgroup.
+///
+/// The tile covers CHANNELS output channels and the channels past the
+/// output's are computed and thrown away, so a convolution with fewer
+/// output channels than the wide tile covers does that many times the
+/// work it needs. The Wan2.1 decoder's last layer has three output
+/// channels, so the wide tile did twenty-one times the work.
+///
+/// The tile's channels and tokens have to fit the workgroup: the lanes
+/// are the channel groups times the token groups, so
+/// `CHANNELS / TM * TOKENS / TN` is the lane count (4 / 1 * 64 / 4 = 64).
+const CONV3D_SMALL_CHANNELS: usize = 4;
+const CONV3D_SMALL_TOKENS: usize = 64;
 
 impl Conv3dRuntime {
     pub(crate) fn new(
@@ -4601,6 +4653,12 @@ impl Conv3dRuntime {
             f32_region(&mut cursor, capacity[2])?,
             f32_region(&mut cursor, capacity[3])?,
         ];
+        // The operators' pipelines are built the first time a dispatch asks
+        // for them, and which ones the device could build is only known
+        // then. So they are built here, where the runtime is made: a
+        // convolution that starts before the answer is known would pick the
+        // wide tile and keep it for the first call.
+        context.operator_pipelines()?;
         Ok(Self {
             ops: Qwen3Ops::new_with_size(context, cursor, 1)?,
             regions,
@@ -4639,9 +4697,28 @@ impl Conv3dRuntime {
             push.push(as_u32(n, "Conv3D geometry")?);
         }
         let spatial = product("Conv3D spatial", &output_shape[1..])?;
+        // The narrow tile is for a convolution with fewer output channels
+        // than the wide tile covers: the wide tile would compute the rest
+        // and throw them away, so the work would be a multiple of the
+        // work that is wanted.
+        //
+        // It is also optional: a device whose driver cannot build the
+        // narrow tile runs the wide one, which computes the same numbers
+        // and is only slower.
+        let narrow = output_shape[0] <= CONV3D_SMALL_CHANNELS
+            && self.ops.context.conv3d_tiled_small_compiled();
+        let (pipeline, channels, tokens) = if narrow {
+            (
+                CONV3D_TILED_SMALL,
+                CONV3D_SMALL_CHANNELS,
+                CONV3D_SMALL_TOKENS,
+            )
+        } else {
+            (CONV3D_TILED, CONV3D_CHANNELS, CONV3D_TOKENS)
+        };
         let dispatch = row_dispatch(
-            output_shape[0].div_ceil(CONV3D_CHANNELS),
-            spatial.div_ceil(CONV3D_TOKENS),
+            output_shape[0].div_ceil(channels),
+            spatial.div_ceil(tokens),
             &self.ops.context.limits,
         )?;
         let mut commands = TokenCommands::begin(self.ops.context)?;
@@ -4659,7 +4736,7 @@ impl Conv3dRuntime {
         );
         self.ops.record_linear_dispatch(
             &commands,
-            CONV3D_TILED,
+            pipeline,
             self.ops.arena_bindings,
             &push,
             dispatch,
@@ -5887,6 +5964,127 @@ mod video_gpu_tests {
             .is_err());
     }
 
+    /// The narrow tile and the wide tile have to agree bit for bit.
+    ///
+    /// The host picks the narrow tile when the output has four channels or
+    /// fewer, so a convolution with three output channels runs on the
+    /// narrow one and a convolution with five runs on the wide one. The
+    /// two tiles accumulate in the same order, so the channels they share
+    /// have to come out identical, to the last bit.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn video_gpu_conv3d_tiles_agree_bit_for_bit() {
+        use crate::ops::nn::Conv3dSpec;
+        let context = crate::vulkan::leaked_test_context();
+        let shape = [2, 3, 4, 9];
+        let kernel = [3usize, 3, 3];
+        let spec = Conv3dSpec {
+            padding: [1, 1, 2],
+            ..Default::default()
+        };
+        // The weight of the first three channels, and then the same three
+        // channels plus two more: the wide tile covers sixty-four channels
+        // and the narrow one four.
+        let weights: Vec<f32> = (0..5 * 2 * 27).map(|i| (i as f32 * 0.31).cos()).collect();
+        let bias: Vec<f32> = (0..5).map(|i| i as f32 * 0.01).collect();
+        let input: Vec<f32> = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let mut outputs = Vec::new();
+        for out_c in [3usize, 5] {
+            let wshape = [out_c, 2, kernel[0], kernel[1], kernel[2]];
+            let weight = &weights[..out_c * 2 * 27];
+            let bias = &bias[..out_c];
+            let out_shape = crate::ops::nn::conv3d_output_shape(shape, wshape, spec).unwrap();
+            let len: usize = out_shape.iter().product();
+            let mut runtime =
+                Conv3dRuntime::new(context, [input.len(), weight.len(), len, out_c]).unwrap();
+            let mut output = vec![0.0; len];
+            runtime
+                .forward(
+                    &input,
+                    weight,
+                    Some(bias),
+                    &mut output,
+                    shape,
+                    wshape,
+                    out_shape,
+                    spec,
+                )
+                .unwrap();
+            outputs.push(output);
+        }
+        let narrow = &outputs[0];
+        let wide = &outputs[1];
+        let plane = narrow.len() / 3;
+        for channel in 0..3 {
+            for index in 0..plane {
+                assert_eq!(
+                    narrow[channel * plane + index],
+                    wide[channel * plane + index],
+                    "channel {channel} index {index}: the two tiles disagree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_narrow_convolution_tile_is_optional() {
+        use crate::ops::nn::Conv3dSpec;
+        // A device of its own: the narrow tile is optional, and the flag
+        // that says so belongs to the device, so a device that cannot
+        // build it must not turn it off for the others.
+        let context = Box::leak(Box::new(
+            crate::vulkan::VulkanContext::new().expect("Vulkan device required by this test"),
+        ));
+        let shape = [2, 3, 4, 9];
+        let kernel = [3usize, 3, 3];
+        let spec = Conv3dSpec {
+            padding: [1, 1, 2],
+            ..Default::default()
+        };
+        let wshape = [3usize, 2, kernel[0], kernel[1], kernel[2]];
+        let input: Vec<f32> = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let weight: Vec<f32> = (0..3 * 2 * 27).map(|i| (i as f32 * 0.31).cos()).collect();
+        let out_shape = crate::ops::nn::conv3d_output_shape(shape, wshape, spec).unwrap();
+        let len: usize = out_shape.iter().product();
+        let run = || {
+            let mut runtime =
+                Conv3dRuntime::new(context, [input.len(), weight.len(), len, 3]).unwrap();
+            let mut output = vec![0.0; len];
+            runtime
+                .forward(
+                    &input,
+                    &weight,
+                    None,
+                    &mut output,
+                    shape,
+                    wshape,
+                    out_shape,
+                    spec,
+                )
+                .unwrap();
+            output
+        };
+        let with_narrow = run();
+        assert!(
+            context.conv3d_tiled_small_compiled(),
+            "the device built the narrow tile"
+        );
+        // The device that cannot build the narrow tile runs the wide one,
+        // which computes the same numbers and only throws away the
+        // channels it does not need.
+        context.set_conv3d_tiled_small_compiled(false);
+        let without_narrow = run();
+        assert_eq!(
+            with_narrow, without_narrow,
+            "the wide tile must compute the same numbers as the narrow one"
+        );
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_conv3d_matches_cpu_padding_stride_and_partial_tiles() {
@@ -5894,53 +6092,192 @@ mod video_gpu_tests {
         let context = crate::vulkan::leaked_test_context();
         let shape = [2, 3, 4, 9];
         let pool = crate::core::thread_pool::ComputePool::new(2);
-        for kernel in [[1, 1, 1], [3, 3, 3]] {
-            let wshape = [65, 2, kernel[0], kernel[1], kernel[2]];
-            let input: Vec<f32> = (0..shape.iter().product())
-                .map(|i| (i as f32 * 0.17).sin())
-                .collect();
-            let weight: Vec<f32> = (0..wshape.iter().product())
-                .map(|i| (i as f32 * 0.31).cos())
-                .collect();
-            let bias: Vec<f32> = (0..65).map(|i| i as f32 * 0.01).collect();
-            for (stride, dilation) in [([1, 1, 1], [1, 1, 1]), ([1, 2, 1], [1, 1, 2])] {
-                let spec = Conv3dSpec {
-                    stride,
-                    padding: if kernel[0] == 1 { [0; 3] } else { [1, 1, 2] },
-                    dilation,
-                    groups: 1,
-                };
-                let (expected, out_shape) = {
-                    let _scope =
-                        crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
-                    conv3d_with_options(&pool, &input, shape, &weight, wshape, Some(&bias), spec)
+        // The output channels decide the tile: sixty-five channels need the
+        // wide tile, and the three channels of the decoder's last layer
+        // need the narrow one. Both have to give the same numbers.
+        for out_c in [65usize, 3] {
+            for kernel in [[1, 1, 1], [3, 3, 3]] {
+                let wshape = [out_c, 2, kernel[0], kernel[1], kernel[2]];
+                let input: Vec<f32> = (0..shape.iter().product())
+                    .map(|i| (i as f32 * 0.17).sin())
+                    .collect();
+                let weight: Vec<f32> = (0..wshape.iter().product())
+                    .map(|i| (i as f32 * 0.31).cos())
+                    .collect();
+                let bias: Vec<f32> = (0..out_c).map(|i| i as f32 * 0.01).collect();
+                for (stride, dilation) in [([1, 1, 1], [1, 1, 1]), ([1, 2, 1], [1, 1, 2])] {
+                    let spec = Conv3dSpec {
+                        stride,
+                        padding: if kernel[0] == 1 { [0; 3] } else { [1, 1, 2] },
+                        dilation,
+                        groups: 1,
+                    };
+                    let (expected, out_shape) = {
+                        let _scope =
+                            crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+                        conv3d_with_options(
+                            &pool,
+                            &input,
+                            shape,
+                            &weight,
+                            wshape,
+                            Some(&bias),
+                            spec,
+                        )
                         .unwrap()
-                };
-                let mut runtime =
-                    Conv3dRuntime::new(context, [input.len(), weight.len(), expected.len(), 65])
-                        .unwrap();
-                let mut actual = vec![0.0; expected.len()];
-                runtime
-                    .forward(
-                        &input,
-                        &weight,
-                        Some(&bias),
-                        &mut actual,
-                        shape,
-                        wshape,
-                        out_shape,
-                        spec,
+                    };
+                    let mut runtime = Conv3dRuntime::new(
+                        context,
+                        [input.len(), weight.len(), expected.len(), out_c],
                     )
                     .unwrap();
-                let error = actual
-                    .iter()
-                    .zip(&expected)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                eprintln!("Conv3D kernel={kernel:?} stride={stride:?} dilation={dilation:?} max_abs={error}");
-                assert!(error < 3e-5);
+                    let mut actual = vec![0.0; expected.len()];
+                    runtime
+                        .forward(
+                            &input,
+                            &weight,
+                            Some(&bias),
+                            &mut actual,
+                            shape,
+                            wshape,
+                            out_shape,
+                            spec,
+                        )
+                        .unwrap();
+                    let error = actual
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!(
+                        "Conv3D out_c={out_c} kernel={kernel:?} stride={stride:?} \
+                         dilation={dilation:?} max_abs={error}"
+                    );
+                    assert!(error < 3e-5);
+                }
             }
         }
+    }
+
+    /// The device's cooperative matrix multiply, against the host's.
+    ///
+    /// The kernel is hand-assembled SPIR-V: it multiplies two sixteen by
+    /// sixteen matrices of half precision floats and accumulates the product
+    /// in single precision, which is the shape the device reports it can
+    /// multiply. The host's product is computed from the same halves, so
+    /// the two agree to the last bit of the accumulator.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn cooperative_matrix_gemm_matches_the_host() {
+        use crate::ops::float::{f16_to_f32, f32_to_f16};
+        const N: usize = 16;
+        // The spike needs the cooperative matrix feature and the Vulkan
+        // memory model, and the memory model changes how the driver
+        // compiles every shader on the device. The models' device leaves
+        // both alone, so the spike gets a device of its own.
+        let context = crate::vulkan::VulkanContext::new_with_diagnostics(true).unwrap();
+        let context = &context;
+        let mut cursor = 0;
+        let a_region = region(&mut cursor, N * N * 2).unwrap();
+        let b_region = region(&mut cursor, N * N * 2).unwrap();
+        let c_region = region(&mut cursor, N * N * 4).unwrap();
+        let ops = Qwen3Ops::new_with_size(context, cursor, 1).unwrap();
+        if !context.coop_gemm_compiled() {
+            // The device cannot build the spike (no cooperative matrix
+            // extension, or a driver that refuses the module). The device
+            // path is unaffected: the slot holds a placeholder.
+            eprintln!("the device has no cooperative matrix spike: skipping");
+            return;
+        }
+        // Values that are exactly representable in half precision, so the
+        // host's product is the device's product.
+        let a: Vec<f32> = (0..N * N).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+        let b: Vec<f32> = (0..N * N).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+        let pack = |values: &[f32]| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(values.len() * 2);
+            for pair in values.chunks(2) {
+                let low = f32_to_f16(pair[0]);
+                let high = f32_to_f16(pair.get(1).copied().unwrap_or(0.0));
+                bytes.extend_from_slice(&low.to_le_bytes());
+                bytes.extend_from_slice(&high.to_le_bytes());
+            }
+            bytes
+        };
+        ops.write_bytes(a_region, &pack(&a)).unwrap();
+        ops.write_bytes(b_region, &pack(&b)).unwrap();
+
+        let push = [
+            (a_region.offset / 4) as u32,
+            (b_region.offset / 4) as u32,
+            (c_region.offset / 4) as u32,
+        ];
+        let mut commands = TokenCommands::begin(ops.context).unwrap();
+        // The same multiply many times over, so the marginal cost of one
+        // multiply is what the timing shows.
+        let repeats: u32 = std::env::var("RMI_COOP_GEMM_REPEATS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        for _ in 0..repeats {
+            // No barrier between the repeats: the cost of the multiply is
+            // what is being measured.
+            ops.record_linear_dispatch_inner(
+                &commands,
+                COOP_GEMM_F16,
+                ops.arena_bindings,
+                &push,
+                [1, 1, 1],
+                false,
+            );
+        }
+        commands.host_reads_arena();
+        let started = std::time::Instant::now();
+        commands.submit_and_wait().unwrap();
+        eprintln!(
+            "cooperative matrix gemm took {:?} for {repeats} multiplies",
+            started.elapsed()
+        );
+        let actual = ops.read_f32(c_region, N * N).unwrap();
+
+        let ah: Vec<f32> = a.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect();
+        let bh: Vec<f32> = b.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect();
+        let mut worst = 0.0f32;
+        for row in 0..N {
+            for column in 0..N {
+                let expected: f32 = (0..N).map(|k| ah[row * N + k] * bh[k * N + column]).sum();
+                let got = actual[row * N + column];
+                worst = worst.max((got - expected).abs());
+            }
+        }
+        eprintln!("cooperative matrix gemm max_abs={worst}");
+        assert!(worst < 1e-3, "cooperative matrix product is wrong: {worst}");
+    }
+
+    /// The models' device does not carry the spike's two features.
+    ///
+    /// The spike is a diagnostic, and the two features it needs are
+    /// device-wide: the memory model changes how the driver compiles every
+    /// shader on the device. So the device the models run on leaves both
+    /// alone, and the diagnostic device turns them on when the device can
+    /// do the instructions at all. Without this the claim would only be a
+    /// sentence in a document, and the 1.2 path once did enable the memory
+    /// model on the models' device whatever the claim said.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_models_device_leaves_the_spikes_features_off() {
+        let models = crate::vulkan::VulkanContext::new().unwrap();
+        assert!(!models.cooperative_matrix_enabled());
+        assert!(!models.vulkan_memory_model_enabled());
+
+        let diagnostic = crate::vulkan::VulkanContext::new_with_diagnostics(true).unwrap();
+        assert_eq!(
+            diagnostic.cooperative_matrix_enabled(),
+            diagnostic.supports_cooperative_matrix()
+        );
+        assert_eq!(
+            diagnostic.vulkan_memory_model_enabled(),
+            diagnostic.supports_vulkan_memory_model()
+        );
     }
 
     #[test]
@@ -6904,6 +7241,7 @@ pub(crate) struct Qwen3Ops<'a> {
     short_q4: Option<usize>,
     short_q8: Option<usize>,
     native_activations: bool,
+    blockwise_k: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
     ///
     /// 0 is the compensated sum, 1 the CPU's sequential sum. The mode is a
@@ -7020,6 +7358,7 @@ pub(crate) fn build_operator_pipelines(
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
                 || (index == FLOAT_MATMUL_SMALL_WIDE && !f32_small_wide_supported(context))
                 || (index == Q4_K_WEIGHT_ONLY_TILED && !q4_k_tiled_workgroup_supported(context))
+                || (index == COOP_GEMM_F16 && !context.cooperative_matrix_enabled())
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -7065,7 +7404,19 @@ pub(crate) fn build_operator_pipelines(
     // kernel instead.
     let f32_small_wide_fits =
         operators[FLOAT_MATMUL_SMALL_WIDE].as_ptr() == FLOAT_MATMUL_SMALL_WIDE_SHADER.as_ptr();
+    // The cooperative matrix spike is optional as well: a device without
+    // the extension gets the placeholder, and the spike's test declines.
+    let coop_gemm_fits = operators[COOP_GEMM_F16].as_ptr() == COOP_GEMM_F16_SHADER.as_ptr();
+    // The narrow convolution tile is optional in the same way: it serves
+    // only the convolutions whose output has few channels, and a device
+    // whose driver cannot build it runs the wide tile instead.
+    let conv3d_small_fits =
+        operators[CONV3D_TILED_SMALL].as_ptr() == CONV3D_TILED_SMALL_SHADER.as_ptr();
     let mut tiled_q4_k = false;
+    // The cooperative matrix spike is optional too: a device whose driver
+    // cannot build it keeps the ordinary pipelines.
+    let mut coop_gemm = false;
+    let mut conv3d_small = false;
     let mut pipelines = Vec::with_capacity(OPERATOR_SHADERS.len());
     for (index, shader) in operators.into_iter().enumerate() {
         // Diagnostic: a driver whose SPIR-V compiler traps takes the whole
@@ -7088,10 +7439,19 @@ pub(crate) fn build_operator_pipelines(
                 if index == Q4_K_WEIGHT_ONLY_TILED {
                     tiled_q4_k = true;
                 }
+                if index == COOP_GEMM_F16 {
+                    coop_gemm = true;
+                }
+                if index == CONV3D_TILED_SMALL {
+                    conv3d_small = true;
+                }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED {
+                if index != Q4_K_WEIGHT_ONLY_TILED
+                    && index != COOP_GEMM_F16
+                    && index != CONV3D_TILED_SMALL
+                {
                     unsafe {
                         // These pipelines were built here and are not in the
                         // device cache yet, so this failure has to release them.
@@ -7123,6 +7483,8 @@ pub(crate) fn build_operator_pipelines(
     }
     context.set_tiled_q4_k_compiled(tiled_q4_k_fits && tiled_q4_k);
     context.set_f32_small_wide_compiled(f32_small_wide_fits);
+    context.set_coop_gemm_compiled(coop_gemm_fits && coop_gemm);
+    context.set_conv3d_tiled_small_compiled(conv3d_small_fits && conv3d_small);
     Ok(pipelines)
 }
 
@@ -7380,6 +7742,7 @@ impl<'a> Qwen3Ops<'a> {
             short_q8: None,
             native_activations: false,
             apple_q8_prefill: None,
+            blockwise_k: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -7770,6 +8133,15 @@ impl<'a> Qwen3Ops<'a> {
 
     /// The caller has finished any previous GPU reads of this range. Unlike
     /// a staged transfer, an in-place write can run under the submission guard.
+    /// Write raw bytes into a region of the arena.
+    ///
+    /// The half precision kernels need their operands in the arena's own
+    /// bytes rather than as F32 values, so the host packs them itself.
+    pub(crate) fn write_bytes(&self, region: ArenaRegion, data: &[u8]) -> Result<(), VulkanError> {
+        self.byte_word(region, data.len(), "host write")?;
+        self.write_mapped_bytes(region, data)
+    }
+
     fn write_mapped_bytes(&self, region: ArenaRegion, data: &[u8]) -> Result<(), VulkanError> {
         if self.staging.is_some()
             || self.arena.mapped.is_null()
@@ -8376,6 +8748,20 @@ impl<'a> Qwen3Ops<'a> {
         } else {
             push
         };
+        // Only the row kernels reduce integers within a whole K block.
+        // The expert slot is unused for dense projections.
+        let blockwise = self.blockwise_k
+            && matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL | Q6_K_MATMUL)
+            && push.len() == ROWS_PUSH_WORDS
+            && push[22] == 0;
+        let mut block_push;
+        let push = if blockwise {
+            block_push = <[u32; ROWS_PUSH_WORDS]>::try_from(push).expect("row push layout");
+            block_push[25] = 1;
+            &block_push[..]
+        } else {
+            push
+        };
         // Consecutive prompt rows use the same matrix. The paired kernel
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
@@ -8386,7 +8772,7 @@ impl<'a> Qwen3Ops<'a> {
         // rule is **per device** (`kquant_cooperative_columns`): the two
         // measured devices disagree by four times about where the
         // cooperative kernel stops paying off.
-        if push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
+        if !blockwise && push.len() == ROWS_PUSH_WORDS && push[22] == 0 {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let token_rows = push[21] as usize;
             if let Some(format) = kquant_format_of_pipeline(pipeline) {
@@ -9040,7 +9426,8 @@ impl<'a> Qwen3Ops<'a> {
         let tiled = match format {
             GpuWeightFormat::Q8_0 | GpuWeightFormat::Q4_0 => token_rows > 1,
             GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => {
-                kquant_tiled_enabled(self.context.device_name(), format, token_rows)
+                !self.blockwise_k
+                    && kquant_tiled_enabled(self.context.device_name(), format, token_rows)
             }
             _ => false,
         };
@@ -19200,6 +19587,12 @@ mod tests {
                 "q5_k_matmul_cooperative_direct",
                 Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
             ),
+            (COOP_GEMM_F16, "coop_gemm_f16", COOP_GEMM_F16_SHADER),
+            (
+                CONV3D_TILED_SMALL,
+                "conv3d_tiled_small",
+                CONV3D_TILED_SMALL_SHADER,
+            ),
         ];
 
         for (index, name, shader) in operators {
@@ -20896,6 +21289,55 @@ mod tests {
         }
     }
 
+    /// A device upload that succeeds is not a fallback, and a host upload
+    /// never is one: the counter the probes read means what it says.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn only_a_device_upload_that_fell_back_counts() {
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(super::GpuWeightFormat::Q8_0, 1024, 1024);
+        let before = context.device_upload_fallbacks();
+        let host = unsafe { context.upload_static(&weight) }.unwrap();
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before,
+            "a host upload is host memory by construction, not a fallback"
+        );
+        let device = unsafe { context.upload_device_static(&weight) }.unwrap();
+        // A device with room for 1 MB takes the device heap. A device whose
+        // heap is full would take the fallback, and the assertion below is
+        // what says so rather than letting a probe read a tie as a result.
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before,
+            "the device heap is full: the device upload fell back to host memory"
+        );
+        unsafe { context.destroy_completed_buffers(&[host, device]) }.unwrap();
+    }
+
+    /// Print which memory a probe's weight ended up in.
+    ///
+    /// A host-visible buffer is system memory on a discrete GPU, so a kernel
+    /// that reads it crosses PCIe -- and the numbers look exactly the same as
+    /// the device-memory ones. An explicit `upload_static` is host memory by
+    /// construction; a device upload falls back to host memory when the device
+    /// heap is full, and only the fallback counter says so. A probe that does
+    /// not say which one it measured cannot be read.
+    fn report_weight_basis(
+        context: &crate::vulkan::VulkanContext,
+        before: u64,
+        device_upload: bool,
+    ) {
+        let basis = if !device_upload {
+            "host memory (upload_static)"
+        } else if context.device_upload_fallbacks() > before {
+            "HOST memory (the device heap was full, so the upload fell back)"
+        } else {
+            "device memory"
+        };
+        eprintln!("[GPU] probe weight: {basis}");
+    }
+
     /// Time the cooperative Q4_K kernel's two ways of reading the activation.
     fn kquant_cooperative_staging(format: super::GpuWeightFormat, width: usize, outputs: usize) {
         use super::*;
@@ -20906,7 +21348,12 @@ mod tests {
         let weight = super::synthetic_weight(format, width, outputs);
         let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
         // The activation is the Q8_K one the K-quant kernels read: one byte
         // per element, and one F32 scale per 256-element block.
@@ -21072,7 +21519,12 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
         let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21268,6 +21720,7 @@ mod tests {
         let mut baseline: Option<Vec<f32>> = None;
         let native_buffer = unsafe { context.upload_static(&native) }.unwrap();
         let transposed_buffer = unsafe { context.upload_static(&transposed) }.unwrap();
+        report_weight_basis(context, 0, false);
         let native_bindings = ops
             .bind_weight_buffers(&[native_buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21448,6 +21901,7 @@ mod tests {
         ops.write_f32(layout.q8, &packed).unwrap();
         ops.write_f32(layout.scales, &scales).unwrap();
         let buffer = unsafe { context.upload_static(&transposed) }.unwrap();
+        report_weight_basis(context, 0, false);
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         for (name, chunk_rows) in [
@@ -21561,7 +22015,12 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::F16, width, outputs);
         let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::F16])
             .unwrap();
@@ -21620,7 +22079,12 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
         let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21705,6 +22169,107 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// Measure the same kernel with the weight in host memory and in device
+    /// memory, so the basis of a probe's number is visible.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_weight_memory_basis_of_a_probe() {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        for (width, outputs) in [(1024usize, 1024usize), (1024, 4096)] {
+            let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+            let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
+            let mut q8 = vec![0; width];
+            let mut scales = vec![0.0; width / 32];
+            crate::ops::quantize_q8_0_into(
+                &(0..width)
+                    .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                    .collect::<Vec<_>>(),
+                width,
+                &mut q8,
+                &mut scales,
+            );
+            let packed: Vec<f32> = q8
+                .chunks_exact(4)
+                .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                .collect();
+            let bytes = width * outputs * 34 / 32;
+            for basis in ["host", "device"] {
+                // One ops per basis: a second binding on the same ops
+                // exhausts its descriptor pool.
+                let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                ops.write_f32(layout.q8, &packed).unwrap();
+                ops.write_f32(layout.scales, &scales).unwrap();
+                let before_basis = context.device_upload_fallbacks();
+                let buffer = if basis == "host" {
+                    unsafe { context.upload_static(&weight) }.unwrap()
+                } else {
+                    unsafe { context.upload_device_static(&weight) }.unwrap()
+                };
+                // The whole point of this probe is that the two arms differ
+                // in **memory**, so an arm that did not get the memory it
+                // asked for measures nothing: a full device heap would put
+                // both arms in host memory and the comparison would report a
+                // tie that is really the bus's.
+                if basis == "device" {
+                    assert_eq!(
+                        context.device_upload_fallbacks(),
+                        before_basis,
+                        "the device arm fell back to host memory: the device heap is full,                          so this probe cannot measure the basis it exists to measure"
+                    );
+                }
+                report_weight_basis(context, before_basis, basis == "device");
+                let bindings = ops
+                    .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+                    .unwrap();
+                let (push, _) = matmul_rows_push(
+                    layout.size,
+                    &context.limits,
+                    bindings,
+                    layout.q8,
+                    layout.scales,
+                    None,
+                    &[(layout.output, outputs, outputs * 4)],
+                    width,
+                    1,
+                    width,
+                )
+                .unwrap();
+                // The cooperative kernel is the one decode runs.
+                let grid =
+                    matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits)
+                        .unwrap();
+                let mut best = f64::MAX;
+                for _ in 0..REPEATS {
+                    let started = std::time::Instant::now();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    for _ in 0..DISPATCHES {
+                        unsafe {
+                            commands.bind(
+                                ops.pipelines[Q8_MATMUL_COOPERATIVE],
+                                context.pipeline_layout,
+                                &[bindings.descriptor_set],
+                                bytemuck::cast_slice(&push),
+                            );
+                            commands.dispatch(grid[0], grid[1], grid[2]);
+                            ops.barrier(&commands);
+                        }
+                    }
+                    commands.submit_and_wait().unwrap();
+                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                }
+                let micros = best / DISPATCHES as f64;
+                eprintln!(
+                    "[basis] {width}x{outputs} {basis}: {micros:.1}us ({:.0} GB/s)",
+                    bytes as f64 / micros / 1.0e3
+                );
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
+        }
+    }
+
     /// Time the K-quant projection kernels on one shape.
     ///
     /// TODO-150: every K-quant kernel stages the activation in shared memory
@@ -21733,7 +22298,12 @@ mod tests {
             let weight = super::synthetic_weight(format, width, outputs);
             let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
             let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-            let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+            // The weight goes into device memory: a host-visible buffer is
+            // system memory on a discrete GPU, so the kernel would read the
+            // weight over PCIe and the number would be the bus's.
+            let before_basis = context.device_upload_fallbacks();
+            let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+            report_weight_basis(context, before_basis, true);
             let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
             // The activation is one byte per element with one F32 scale per
             // 256 elements. The kernel only reads them, and the timing does
@@ -21930,7 +22500,12 @@ mod tests {
         let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
         let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
-        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+        report_weight_basis(context, before_basis, true);
         let bindings = ops
             .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -25080,8 +25655,9 @@ mod tests {
             OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_F16],
             "attention_online_multi_f16"
         );
-        // The unstaged K-quant kernels are appended after that, so the tail of
-        // the table is those two.
+        // The unstaged K-quant kernels are appended after that, the
+        // cooperative matrix spike after them and the narrow convolution
+        // tile after that, so the tail of the table is those four.
         assert_eq!(
             Q4_K_MATMUL_COOPERATIVE_DIRECT,
             ATTENTION_ONLINE_MULTI_F16 + 1
@@ -25090,7 +25666,7 @@ mod tests {
             Q5_K_MATMUL_COOPERATIVE_DIRECT,
             Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
         );
-        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 3);
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q4_K_MATMUL_COOPERATIVE_DIRECT],
             "q4_k_matmul_cooperative_direct"
@@ -25098,6 +25674,25 @@ mod tests {
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q5_K_MATMUL_COOPERATIVE_DIRECT],
             "q5_k_matmul_cooperative_direct"
+        );
+        // The cooperative matrix multiply is the last operator: it is
+        // hand-assembled SPIR-V, because the GLSL compiler does not
+        // implement the extension it needs.
+        assert_eq!(
+            ATTENTION_ONLINE_MULTI_F16,
+            Q4_K_MATMUL_COOPERATIVE_DIRECT - 1
+        );
+        assert_eq!(COOP_GEMM_F16, Q5_K_MATMUL_COOPERATIVE_DIRECT + 1);
+        // The cooperative matrix multiply is not the last operator any more:
+        // the narrow convolution tile follows it.
+        assert_eq!(COOP_GEMM_F16, CONV3D_TILED_SMALL - 1);
+        assert_eq!(CONV3D_TILED_SMALL, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(OPERATOR_SHADER_NAMES[COOP_GEMM_F16], "coop_gemm_f16");
+        // The narrow convolution tile is its own pipeline: the wide tile
+        // would compute output channels the convolution does not want.
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[CONV3D_TILED_SMALL],
+            "conv3d_tiled_small"
         );
         assert_eq!(Q4_K_WEIGHT_ONLY_TILED, Q6_K_PAIRS + 1);
     }
@@ -25115,6 +25710,33 @@ mod tests {
         assert!(
             include_str!("../../shaders/glsl/q8_matmul_tiled_dp4a_compact.comp")
                 .contains(&format!("#define Q8_TILE_TOKENS {Q8_COMPACT_TILE_ROWS}u"))
+        );
+    }
+
+    /// The convolution's tiles have to match the shader's, or the dispatch
+    /// sends the work to the wrong place.
+    ///
+    /// The shader's wide tile is the default one, and the narrow tile is
+    /// the same source with other constants, so the build script's variant
+    /// line is where the narrow tile's numbers live.
+    #[test]
+    fn conv3d_tiles_match_the_shader() {
+        use super::*;
+        let shader = include_str!("../../shaders/glsl/conv3d_tiled.comp");
+        assert!(shader.contains(&format!("#define CONV3D_CHANNELS {CONV3D_CHANNELS}u")));
+        assert!(shader.contains(&format!("const uint TOKENS = {CONV3D_TOKENS}u;")));
+        // The narrow tile's channels and tokens have to fit the
+        // workgroup: the lanes are the channel groups times the token
+        // groups.
+        assert_eq!(
+            CONV3D_SMALL_CHANNELS / 1 * CONV3D_SMALL_TOKENS / 4,
+            64,
+            "the narrow tile does not fill the workgroup"
+        );
+        let script = include_str!("../../scripts/vulkan-shaders.sh");
+        assert!(
+            script.contains(&format!("-DCONV3D_CHANNELS={CONV3D_SMALL_CHANNELS}u")),
+            "the build script's narrow tile does not match the host's"
         );
     }
 

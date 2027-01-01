@@ -81,11 +81,19 @@ for name in 1s 1.01s 1.5s; do
   RMI_PARITY_TRACE=/tmp/search-asr-trace-$name.jsonl \
   RMI_SEARCH_ASR_MMPROJ=models/Search-ASR-GGUF/mmproj-Search-ASR-BF16.gguf \
   RMI_SEARCH_ASR_WAV=models/Search-ASR/parity-$name.wav \
+  RMI_SEARCH_ASR_COMPUTE=cpu \
   cargo test --locked --features parity-trace --lib \
     models::qwen3::asr::mel_encoder::tests::search_asr_audio_tower_trace \
     -- --ignored --nocapture
 done
 ```
+
+> **那个测试是 `#[ignore]` 的**：libtest 对「过滤器没匹配到」也返回 ok ⇒
+> 如果这个测试不在树里，上面这条命令会**静默成功**、什么也不产出。
+> 确认它真的跑了：`grep -q "test result: ok. 1 passed" ` 或看输出里的
+> `search-asr audio trace: ...` 那一行。三个环境变量
+> （`RMI_SEARCH_ASR_MMPROJ` / `RMI_SEARCH_ASR_WAV` / `RMI_SEARCH_ASR_COMPUTE`）
+> 缺一个都会 panic，所以变量还在不在，一跑就知道。
 
 验证 GPU 时，在上面的 Rust 命令前设置 `RMI_SEARCH_ASR_COMPUTE=vulkan`，
 将编译参数改为 `--profile release-fast --features parity-trace,vulkan`。

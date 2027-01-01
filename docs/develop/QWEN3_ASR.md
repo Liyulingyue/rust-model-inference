@@ -28,7 +28,20 @@ CPU / Vulkan 为 2014 / 751 ms，F16 为 1561 / 802 ms，Q8_0 为 384 / 445 ms�
 
 ## 0. 前端与尾部 token 规则（2026-12-10）
 
-Qwen3-ASR / Qwen3-Omni 的音频塔使用 Transformers `WhisperFeatureExtractor`：
+**两个上游的前端不是同一件事**，前端因此是**协议**的属性：
+
+| 协议 | 上游 | 尾部 | 帧数 | 实现 |
+|---|---|---|---|---|
+| `AsrProtocol::Qwen3Asr`（Qwen3-ASR-0.6B） | `Qwen3ASRFeatureExtractor` | 波形补到 30 s，末尾几帧看到**零** | `ceil(n / hop)` | `ops::audio::frontend::log_mel_windows` |
+| `AsrProtocol::Qwen3Omni`（Qwen3-Omni / Search-ASR） | Transformers `WhisperFeatureExtractor` | **反射**尾部，**丢掉最后一帧** | `n / hop + 1` 减一帧 | `ops::audio::frontend::log_mel_windows_trimmed` |
+
+两者差在**末帧**（实测 3.7e-1 ~ 1.4，mel 归一化量级），而末帧经卷积与投影
+进到最后一块、再经注意力**影响每一行**（见 §4.7）；样本数不是 hop 整数倍的
+长度里还会让**音频 token 数**不同 ⇒ prompt 长度不同。
+`AsrProtocol::mel_windows` 按协议分派，`model::tests` 里
+`each_protocol_uses_its_own_mel_front_end` 钉住这件事。
+
+Qwen3-Omni / Search-ASR 的音频塔使用 Transformers `WhisperFeatureExtractor`：
 
 - STFT 后**丢掉最后一帧**，log-mel floor 是 `1e-10`；
 - 每 `n_window * 2 = 100` 个 mel 帧一个 chunk，三次 stride-2 卷积后每个完整
@@ -39,9 +52,9 @@ Qwen3-ASR / Qwen3-Omni 的音频塔使用 Transformers `WhisperFeatureExtractor`
 
 对应实现：
 
-- `ops::audio::frontend::log_mel_windows_trimmed`（qwen3a 专用）；
-- `mel_encoder::conv_output_tokens` 与 `window_token_count`（按 `valid_frames`
-  计数）；
+- `ops::audio::frontend::log_mel_windows_trimmed`（Qwen3-Omni / Search-ASR）；
+- `mel_encoder::post_cnn_length` 与 `valid_chunk_positions`（按 `valid_frames`
+  计数），`window_token_count` 是它们的对外口径；
 - `encode_convolution` 在 `conv_out` 之后只投影有效行前缀，再交给位置编码和
   Transformer。
 - qwen3a 的卷积前端固定为 480 通道、`16 × 13` 输出（7680 维）；GGUF metadata
@@ -51,7 +64,9 @@ Qwen3-ASR / Qwen3-Omni 的音频塔使用 Transformers `WhisperFeatureExtractor`
 Qwen2.5-Omni / Jina 的 `qwen2.5o` 音频塔继续使用未 trimmed 的
 `log_mel_windows`，不要混用。
 
-对齐证据见 [`tools/oracle/search_asr/validation.md`](../../tools/oracle/search_asr/validation.md)。
+对齐证据见 [`tools/oracle/search_asr/validation.md`](../../tools/oracle/search_asr/validation.md)；
+复现步骤（`search_asr_audio_tower_trace` 与三个 `RMI_SEARCH_ASR_*` 环境变量）
+见 [`tools/oracle/search_asr/README.md`](../../tools/oracle/search_asr/README.md)。
 
 ---
 

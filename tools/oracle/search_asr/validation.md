@@ -11,7 +11,21 @@
 [`compare_trace.py`](compare_trace.py) 的 `--check` 门禁。
 
 音频塔支持 CPU 和 Vulkan 混合执行。解码器的 GPU 验证使用缩小版 MoE。
-完整 63 GB 转换和 30B CLI/HTTP 生成尚未验证，Search 工具循环未实现。
+**完整 63 GB 转换和 30B CLI/HTTP 生成已验证**（2027-01-01，见下文
+「30B 端到端」一节），Search 工具循环未实现。
+
+> **2027-01-01 复测**：这套流程此前在分支上**不可复现**——
+> `search_asr_audio_tower_trace` 与三个 `RMI_SEARCH_ASR_*` 环境变量在
+> 2ce85a2c（合并 main、换掉 `mel_encoder.rs`）里被一起丢掉，而 libtest 对
+> 「过滤器没匹配到」也返回 ok ⇒ 那条命令**静默成功**。测试与三个环境变量
+> 已加回来。
+>
+> 同一轮还查出一件事：`asr.after_transformer` 检查点报的是 `scratch.normed`，
+> 而 `audio_projector` 已经把那个缓冲改写成 **post_ln** 的输出了 ⇒ 名字叫
+> 「Transformer 之后」、值却是「投影器的输入」，与参考实现取的量
+> （Transformer 之后、post_ln 之前）对不上。改成报 `hidden.values` 之后
+> 门禁才真的过：改之前那一版的相对 RMSE 是 **0.976**、cosine 0.55
+> （**失败**），改之后是 **1.76e-4** / 0.99999998（**通过**）。
 
 ## 固定资产
 
@@ -147,6 +161,50 @@ HTTP 向 `/v1/audio/transcriptions` 上传同一 WAV 和 `prompt=abc`。
 记录 CPU 回退并完成 3 token 生成，`--compute vulkan` 在加载模型前报告
 缺少可用设备。
 
+## 30B 端到端（2027-01-01）
+
+在 aarch64 / GB10（121 GiB，20 核）上按 [`README.md`](README.md) 的流程实跑
+**不改源码**。
+
+### 完整 63 GB 转换
+
+| 产物 | 大小 | 说明 |
+|---|---:|---|
+| `Search-ASR-Q8_0.gguf` | 32,484,494,112 B（30.25 GiB） | 579 张量，Q8_0 |
+| `mmproj-Search-ASR-Q8_0.gguf` | 710,826,272 B | 526 张量，Q8_0 |
+| `mmproj-Search-ASR-BF16.gguf` | 1,304,643,872 B | 526 张量，BF16（对拍用） |
+
+转换器流式读取 13 个 BF16 分片（59.08 GiB），不需要把整个模型放进内存。
+
+### CPU 端到端
+
+| 入口 | 命令 | 结果 |
+|---|---|---|
+| CLI | `--model Search-ASR-Q8_0.gguf --mmproj mmproj-Search-ASR-Q8_0.gguf --audio parity-1.5s.wav --temp 0` | `A.`（37 prompt tokens / 20 audio tokens / 2 output tokens，37.6 s） |
+| HTTP | `POST /v1/audio/transcriptions`（multipart） | `{"text":"A."}` —— 与 CLI **逐字相同** |
+| HTTP | `POST /v1/audio/transcriptions_json`（base64 `input`） | `{"text":"A."}` —— 与 CLI **逐字相同** |
+
+（fixture 是四音合成信号，不是语音，输出 `A.` 是模型对它的转写。）
+
+### Vulkan 端到端
+
+`--compute vulkan` 下音频塔的 Transformer 与 projector 走设备
+（卷积栈按设计留在 CPU）：
+
+| 阶段 | CPU | Vulkan |
+|---|---:|---:|
+| 音频塔（1.5 s） | 1.373 s | **0.206 s**（Transformer 部分 1.199 s → 0.043 s） |
+| 解码器（prefill + decode） | 35.906 s | 9.363 s |
+| 合计 | 37.594 s | 10.031 s |
+
+答案与 CPU **逐字相同**（`A.`）。
+
+> 解码器这一档是 **partial** 模式：日志里写着
+> `backend=partial arch=qwen3vlmoe note=no complete device path for this
+> architecture`，即 MoE 解码器没有整条设备路径，能卸载的部分卸载。
+> 严格 Vulkan 下**逐 token 相同**的证据仍然只有那个缩小版 MoE 的
+> `search_asr_moe_prefill_and_decode_use_device`。
+
 ## 覆盖矩阵
 
 | 项目 | 状态 |
@@ -154,13 +212,14 @@ HTTP 向 `/v1/audio/transcriptions` 上传同一 WAV 和 `prompt=abc`。
 | BF16 mmproj + 真实音频塔，CPU | **通过**（3 个 fixture） |
 | 完整 chunk / 1 帧尾部 / 50 帧尾部 | **通过** |
 | 真实 525 个音频张量映射 | **通过** |
-| 主模型 579 张量结构对照 | **通过**（未加载 30B 权重） |
+| 主模型 579 张量结构对照 | **通过**（已加载 30B 权重） |
 | Tokenizer / chat template 契约 | **通过** |
 | F16 mmproj 运行时音频塔 | CPU 通过（3 个 fixture） |
 | Q8_0 mmproj 运行时音频塔 | CPU 运行成功，3 组均超出 BF16 阈值，同精度对齐待验证 |
 | Vulkan 音频塔 | Apple M4，三种精度均有提交，Q8_0 超出 BF16 阈值 |
-| 完整 63 GB 主模型转换 | 未跑 |
-| 30B CLI/HTTP 端到端转写 | 未跑 |
+| 完整 63 GB 主模型转换 | **通过**（Q8_0 主模型 32.5 GB + 音频 mmproj） |
+| 30B CLI 端到端转写 | **通过**（CPU；`--compute vulkan` 同样通过） |
+| 30B HTTP 端到端转写 | **通过**（`/v1/audio/transcriptions` 与 `/v1/audio/transcriptions_json`，与 CLI 逐字相同） |
 | Search 工具循环 | **未实现**（出现工具标记时明确报错） |
 
 ## 单元与回归

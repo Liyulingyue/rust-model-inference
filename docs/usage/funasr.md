@@ -72,7 +72,7 @@ token 级时间戳、热词自定义 prompt 尚未接入。VAD、chunk 与 SRT �
 ### 与官方上游对齐
 
 转写结果以官方上游 FunASR（`QwenAudio/Fun-ASR` 的 `model.py`）为基准核对：
-Linux + NVIDIA L20 上六档权重、三种后端、CLI 与 HTTP 共 72/72 组通过，
+Linux + NVIDIA Ada Lovelace 架构机器上六档权重、三种后端、CLI 与 HTTP 共 72/72 组通过，
 prompt IDs、生成 IDs 与转写文本逐项一致。复现步骤与记录见
 [验证记录](../../tools/oracle/funasr_mlt/validation.md#official-upstream-reference-on-linux-and-nvidia)。
 

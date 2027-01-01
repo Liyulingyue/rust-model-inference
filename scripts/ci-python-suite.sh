@@ -6,14 +6,10 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2026-12-31: `tools/` holds **131** test files and this script
-# covers **131** of them. The 13 that were missing before that date are in
-# now -- each one was run first, and all thirteen were green.
-#
-# Re-measured 2026-12-30 (UniMerge): `tools/` holds **129** test files and this script
-# covers **129** of them. The two new UniMerge tests were run first
-# (`tools/converter/unimerge/test_convert.py`,
-# `tools/oracle/unimerge/test_verify.py`) and both were green.
+# Re-measured 2027-01-01: `tools/` holds **133** test files and this script
+# covers **133** of them. The two Search-ASR tests
+# (`tools/converter/search_asr/test_convert_search_asr.py`,
+# `tools/oracle/search_asr/test_compare_trace.py`) were run first and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -77,6 +73,7 @@ tools/converter/bge/test_convert_bge_visual.py
 tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
+tools/converter/confucius4_t3po/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dots_scribe/test_convert_dots_scribe.py
@@ -148,6 +145,7 @@ while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
 tools/oracle/abot_world_iris
+tools/oracle/confucius4_t3po
 tools/oracle/idol
 tools/oracle/motubrain2
 tools/oracle/search_asr

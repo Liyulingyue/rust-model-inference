@@ -176,6 +176,29 @@ Q2_K 慢 1.5–2.6×**；跟 Q4_K 的 **cooperative 核**（稠密 decode 路径
 （TODO-150 里那个「5–9×」是**宽投影上跟 cooperative 核**比出来的 5.3–9.2×，
 几个比法都在那儿，对不上的是把它们混着用；上面这行给的是全部形状的区间。）
 
+⇒ **（2026-12-31 更正：3060 Ti 那两段比值的**绝对数**是错的 —— 探针的权重在系统
+内存里，核是过 PCIe 读的；换成设备内存后是 1.54–4.69× 与 1.95–3.22×，区间略宽、
+结论不变。**并且 3060 Ti 的 pairs 核在每个形状上都最快**（Q4_K 比 cooperative 快
+1.16–2.56×）⇒ 见 TODO 里「让稠密模型的 decode 走得到 pairs 核」。）**
+
+**探针必须说得出自己量的是哪种内存**（2026-12-31）：设备上传在**显存堆满**时会
+退回 host 可见内存（`alloc_device_buffer` 返回 `OutOfMemory` ⇒ 直接拿 staging
+buffer 当设备 buffer，**不报错也不打印**）⇒ 探针会静默量回 PCIe 上的数。现在
+退回被计数（`ComputeStats::device_upload_fallbacks`），进程里第一次会打一行
+（`[GPU] Device memory is full: ...`），**每个探针上传后也标出自己量的是哪种内存**
+（`[GPU] probe weight: device memory` / `host memory (upload_static)` /
+`HOST memory (the device heap was full, ...)`）⇒ 「量错了」和「量对了」不再长得
+一样。模型那条路走同一个函数，所以一个显存装不下权重的模型也会说。
+
+**计时探针的权重必须在设备内存里**（2026-12-31 起的规矩）：`upload_static` 要的是
+`HOST_VISIBLE | HOST_COHERENT`（优先 `HOST_CACHED`）的内存类型，在独显上那落在
+**系统内存堆**里 ⇒ 核每读一次权重都过 PCIe。**模型的权重走
+`UploadedBuffers::upload` → `upload_device_static`（显存）** ⇒ 探针用
+`upload_static` 量的就不是模型跑的那条路：同一个核、同一份权重，1024×1024 上
+host 可见 11.8 µs / 设备内存 9.1 µs（1.30×，小权重被 L2 缓存住），1024×4096 上
+395.7 µs / 27.5 µs（**14.4×**）。⇒ **探针一律用 `upload_device_static`**；
+`the_weight_memory_basis_of_a_probe`（需设备）把这个对照留在仓库里。
+
 ⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
 在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：
 **Q3_K 的 row 核比 Q4_K 的 row 核慢 1.9–2.4×、比「Q4_K 模型真正跑的那个
@@ -473,6 +496,13 @@ MoltenVK 路径是正确性后端，不宣称比 4-thread CPU 更快。
 - **ANV/Meteor Lake 偶发 wedge**：层 matmul dispatch 间歇性阻塞在驱动内部
   （`vkWaitForFences` 超时不生效）。看门狗超时后放弃该调用并 CPU 重算，进程不再挂死；
   被放弃的线程可能在驱动内持续自旋（占用 1 核直到进程退出）。
+- **保活与 fence 自旋等待（这台驱动，别再试）**：保活（`RMI_QWEN4_KEEPALIVE_ROUNDS`，
+  默认 0）让设备每层快 50–90 µs，但保活排队与等待的开销正好抵消 ⇒ **墙钟不动**；
+  `get_fence_status` 轮询与零超时 `wait_for_fences` 轮询**都会把暖机搞坏**（读到脏
+  数据，期望 32 差 32），暖机一坏整个 Vulkan 设备被禁用、进程静默退回 CPU ⇒ 这两条
+  路**不要再试**。设备空着会掉频（轮间空转 1 ms 后从 220 GB/s 掉到 16.9 GB/s），但
+  **填满设备本身要花时间** ⇒ 「让设备别闲下来」不是解法，**颗粒度**才是。详见
+  [`QWEN4.md`](QWEN4.md)。
 - **共享 GEMV 入口缺少行数下界**：`matmul_q8_0_quantized_parallel_rows` 只有
   `n_in` 上界，`rows = 1` 的调用也会上设备并各自 fence 一次。当某个模型的
   forward 是逐 token / 逐像素的细粒度循环时，这会比 CPU 慢一个数量级——

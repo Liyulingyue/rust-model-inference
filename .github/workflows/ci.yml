@@ -153,14 +153,10 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2026-12-31: `tools/` holds 131 test files and the script
-    # covers all 131 of them. The 13 that were missing before that date are
-    # in now. `scripts/tools_test_audit.py --check` is the gate that keeps
-    # it that way: a new test file under `tools/` that nobody adds to the
-    # list would otherwise never run.
-    #
-    # Re-measured 2026-12-30 (UniMerge): `tools/` holds 129 test files and the script
-    # covers all 129 of them.
+    # Re-measured 2027-01-01: `tools/` holds 133 test files and the script
+    # covers all 133 of them. `scripts/tools_test_audit.py --check` is the
+    # gate that keeps it that way: a new test file under `tools/` that
+    # nobody adds to the list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -943,6 +939,20 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib search_asr_moe_prefill_and_decode_use_device -- --test-threads=1 | tee target/search-asr-device.log
           grep -Fq "test result: ok. 1 passed;" target/search-asr-device.log
+      # The barrier form probe: the shared layer pays a memory barrier after
+      # every dispatch, and the three forms have to be measured on every
+      # device family -- the 2026-12-14 conclusion ("narrowing the barrier
+      # gains nothing") did not reproduce on Intel's integrated graphics.
+      # The probe prints per-dispatch costs and asserts nothing, so the
+      # software ICD can run it.
+      - name: The barrier forms are measured on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          # `2>&1`: the probe prints its numbers on stderr, and `--nocapture`
+          # lets them through, so the log has to take stderr as well.
+          cargo test --locked --features vulkan --lib vulkan_barrier_forms_cost_per_dispatch -- --ignored --nocapture --test-threads=1 2>&1 | tee target/barrier-forms.log
+          grep -Fq "[barrier]" target/barrier-forms.log
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its

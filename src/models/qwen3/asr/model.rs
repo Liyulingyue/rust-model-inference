@@ -279,7 +279,10 @@ impl AsrRuntime {
         let t0 = std::time::Instant::now();
         let samples = decode_pcm16_wav(wav).map_err(map_audio_error)?;
         let t1 = std::time::Instant::now();
-        let windows = self.protocol.mel_windows(&samples).map_err(map_audio_error)?;
+        let windows = self
+            .protocol
+            .mel_windows(&samples)
+            .map_err(map_audio_error)?;
         let t2 = std::time::Instant::now();
         eprintln!(
             "    [asr-timing] audio: {} mel windows for {} samples",
