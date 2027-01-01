@@ -3005,6 +3005,13 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
 
+#### Qwen3 的 decode 分段计时器（2026-12-31）
+
+`src/models/qwen3/trunk/util.rs::DecodeProfile` —— **零值是「还没量过」**：
+`nanos: [0; 7]`、`steps: 0`。**合法** —— 计时器的零值就是「这个进程还没记过任何
+一段」⇒ `enabled: false` 时它连累加都不做 ⇒ 与 `AukOptions` 那一类无关 ✓
+（`enabled` 由 `RMI_QWEN3_DECODE_PROFILE` 决定，是个**测量开关**，不是配方）。
+
 #### MiniCPM5 的流式工具调用和采样
 
 | 类型或字段 | 默认值 | 判定 |
@@ -7252,6 +7259,131 @@ CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**
 `docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
 
+### 4.104 合并只看文本，所以「丢架构 / 丢测试 / 测试丢了属性」都得让机器对账；Search-ASR 的设备测试从 `#[ignore]` 改成「没有设备就跳过」
+
+两条一起结掉：TODO-120（架构表 / 白名单的漂移在旧分支合并时抓不到）与
+TODO-123（Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它）。
+
+**TODO-120 ⇒ `scripts/merge_drift_audit.py` + CI 作业 `merge-drift-audit`**
+
+合并 `codex/search-asr` 时三类损失都出现过，而且**都不是冲突**：
+
+- **架构表少一行**：架构名是分散在 `src/main.rs` 的 `dispatch_audio_arch`、
+  `src/app/server/mod.rs` 的后端选择、`docs/develop/SUPPORTED_MODELS.md` 的架构列里的
+  字符串；main 只改一处，旧分支的其它表不会自己长。
+- **同名测试只留一边**：两边落在同一个冲突块里。
+- **测试丢了属性**：冲突块共同前缀里的 `#[test]` 只能给一侧 ⇒ 另一侧的函数
+  **编译照过、一次都不跑**，没有任何信号。
+
+脚本对 base ref（本仓库默认 `origin/main`）对账两件事：base 在那几张表里提到过的每个
+架构名，这里仍然要提到；base 标了 `#[test]` 的每个函数，这里仍然要**带测试属性**地
+存在。故意丢弃的写进 `ALLOWED_DROPS` 并带理由（其它审计的 baseline 形态），baseline
+里已经不再发生的条目会被报成 stale。
+
+**门是真门（三种漂移各模拟一次）**：删掉 `src/app/server/mod.rs` 里 `"qwen3vl"` 的全部
+出现 ⇒ 报 `architecture 'qwen3vl' is in origin/main but not here`；摘掉一个测试的
+`#[test]` ⇒ 报 `is no longer marked as a test`；整段删掉一个测试函数 ⇒ 报
+`the test ... is gone`。本分支在合并后的干净状态是 0 架构丢弃、0 测试丢弃。
+
+**TODO-123 ⇒ 设备测试进 CI**
+
+`search_asr_moe_prefill_and_decode_use_device` 原来是
+`#[ignore = "requires Vulkan hardware"]`，而 CI 其实有 lavapipe ⇒ 这条路径可以静默
+烂掉。改成仓库里已有的写法（`operator_pipelines_are_shared`）：`enable_gpu()` 之后
+没有 Vulkan context 就 `eprintln!("no vulkan context; skip"); return;`，并给 vulkan job
+加一步在 lavapipe 上跑它——libtest 在过滤器匹配不到任何测试时也会成功，所以那一步用
+`test result: ok. 1 passed;` 断言它**真的跑了**。
+
+实测三种情形：Intel 核显（`prompt=14 decode=12 tokens=[4, 7, 7]`）、lavapipe（同上）、
+无设备（打印 `no vulkan context; skip`）——前两种通过、第三种跳过。TODO-123 的第 ③ 问
+（仓库里其它 `requires Vulkan hardware` 的 ignored 测试）现在只剩这一条，已改掉；
+`grep -rn "requires Vulkan hardware" src/` 为空。
+
+**教训一**：**git 合并的是文本，不是语义**。同名测试 + 共同前缀里的 `#[test]`
+会产出一个「能编译、永远不跑」的测试——这比丢掉测试更坏，因为它看起来还在。
+
+**教训二**：**属性归属是纯语义的事，文本上看不出来** ⇒ 只能机器对账：拿 base 的
+`#[test]` 集合去比这里的属性块，而不是比函数名在不在。
+
+**教训三**：**一条 `#[ignore]` 的设备测试等于零覆盖**，而 CI 往往已经有软件 ICD；
+「没有设备就 skip」比 `ignore` 好，因为它把「跑不跑」交给环境而不是交给人。
+
+**关联**：`scripts/merge_drift_audit.py`、`.github/workflows/ci.yml`
+（`merge-drift-audit` 作业与 vulkan job 的 Search-ASR 步骤）、
+`src/models/qwen3/trunk/tests.rs`（`search_asr_moe_prefill_and_decode_use_device`）。
+
+### 4.118 前端是**协议**的属性，不是运行时的属性：共享入口会把两个上游的语义混成一个
+
+审阅 `codex/search-asr` 时查到：`AsrRuntime::transcribe_wav` 是仓库里**唯一**的
+mel 入口，`AsrProtocol::detect` 把 `"qwen3vl"`（Qwen3-ASR-0.6B）判成
+`Qwen3Asr`，而那个协议分支只换 prompt 构造与输出解析、**不换前端** ⇒ 0.6B 与
+Search-ASR 共用了 trimmed 那一版前端。
+
+而两个上游的前端**根本不是同一件事**：
+
+| | 上游 | 尾部 | 帧数 |
+|---|---|---|---|
+| Qwen3-ASR | `Qwen3ASRFeatureExtractor` | 波形补到 30 s，末尾几帧看到**零** | `ceil(n / hop)` |
+| Qwen3-Omni / Search-ASR | Transformers `WhisperFeatureExtractor` | **反射**尾部 | `n / hop + 1` 再**丢掉最后一帧** |
+
+实测同一段 16 kHz PCM 上两者的差：
+
+| 样本数 | asr 有效帧 | trimmed 有效帧 | 末帧 max-abs 差 |
+|---:|---:|---:|---:|
+| 16000 | 100 | 100 | 3.73e-1 |
+| 16160 | 101 | 101 | 7.56e-1 |
+| 16500 | 104 | **103** | 1.41 |
+
+差在**末帧**，而 §4.7 已经量过末帧为何**影响每一行**（它经卷积与投影进到
+最后一块，再经注意力）。更要紧的是**帧数**：样本数不是 hop 整数倍的长度里，
+约 1/17 会让**音频 token 数**不同 ⇒ `<|audio_pad|>` 的个数不同 ⇒ **prompt
+长度**都变了。
+
+**教训一**：**「模型契约」不只是一份权重，还有它上游的那个特征提取器。**
+两个模型共用一段代码时，共用的不只是「算法」，还有**语义**；语义属于模型，
+不属于代码路径。
+
+**教训二**：**协议枚举必须带着它的语义一起分派**，不能只分派「输出怎么解析」。
+前端、prompt 形状、输出解析是同一个契约的三半。
+
+**教训三**：**共享路径的改动要按调用方逐个量**，不能只看新模型。
+这里新模型（Search-ASR）自己的前端是对的，错的是**它顺手改掉了别人家的**。
+
+**顺带查到的第二件事**：分支自带的对拍流程**已经不能跑**——
+`tools/oracle/search_asr/README.md` 让复现者跑的
+`search_asr_audio_tower_trace` 在 2ce85a2c（合并 main、换掉 `mel_encoder.rs`）
+里连同三个 `RMI_SEARCH_ASR_*` 环境变量一起丢了。libtest 对「过滤器没匹配到」
+也返回 ok ⇒ 那条命令**静默成功**，`validation.md` 里三张实测表无法复现。
+
+**第三件事**：`asr.after_transformer` 这个检查点**报错了量**——它报
+`scratch.normed`，而 `audio_projector` 已经把那个缓冲改写成 **post_ln** 的
+输出了 ⇒ 名字叫「Transformer 之后」，值却是「投影器的输入」；而参考实现取的是
+Transformer 之后、post_ln 之前。
+
+**教训四**：**检查点的名字不会自动保证它的内容对**。改共享代码时，
+被改掉的那个缓冲可能早已换了主人。
+
+三处一起修完之后的实测（真实 BF16 mmproj + torch 参考，CPU）：
+
+| WAV | `asr.after_transformer` 相对 RMSE | `asr.projected` 相对 RMSE | 门禁 |
+|---|---:|---:|---|
+| 1.00 s | 1.758e-4 | 2.373e-4 | 7/7 通过 |
+| 1.01 s | 2.883e-4 | 3.457e-4 | 8/8 通过 |
+| 1.50 s | 1.902e-4 | 2.624e-4 | 8/8 通过 |
+
+改之前那一版的 `asr.after_transformer` 相对 RMSE 是 **0.976**、cosine 0.55
+⇒ 门禁会**失败**；这说明「检查点报错了量」不是纸面问题，是门禁真的抓得到。
+
+30B Q8_0（32.5 GB）的端到端：CLI 与 HTTP 两个入口
+（`/v1/audio/transcriptions`、`/v1/audio/transcriptions_json`）输出逐字相同；
+`--compute vulkan` 下音频塔的 Transformer 走设备（1.199 s → 0.043 s），
+答案与 CPU 逐字相同。
+
+**关联**：`src/models/qwen3/asr/model.rs`（`AsrProtocol::mel_windows`）、
+`src/models/qwen3/asr/mel_encoder.rs`（`search_asr_audio_tower_trace` 与
+`asr.after_transformer` 检查点）、
+`tools/oracle/search_asr/{README.md,validation.md}`。
+
 ### 4.105 HTTP 与 CLI 的上限要分开写：Kandinsky ImageSR 的输出上限、单边尺寸、tile 数与请求超时
 
 TODO-091 说的是一件具体的事：`--image-upscale` 的 **HTTP** 端点只有输入侧的
@@ -7988,3 +8120,161 @@ slab 的索引、逐 token 的边界掩码（`x_in` 越界与 `y/z` 越界不是
 分支链换成算术、把 `fetch` 的边界检查提到循环外、或换一种 staging 的映射）。
 
 **关联**：`shaders/glsl/conv3d_tiled.comp`、§4.113、§4.114、§4.115。
+
+### 4.119 Intel 核显上 Z-Image 的 interleaved Q/K norm+RoPE 差 1 ULP：进位空间不是尺子，CI 上那条守卫从来没跑过
+
+roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
+`gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在 Intel 核显上真跑了并差 1 ULP，
+而它在 CI 上**每次都走「跳过」分支**（`context.is_software_icd()`，CI 的 vulkan job
+强制 lavapipe），所以既没定位过来源，也没在 CI 上真正执行过；`VULKAN.md` 里「生产规模下
+与 host 逐位一致」那句也只在作者的 NVIDIA L20 上成立过。
+
+⇒ ⇒ **根因**：**设备的 `sqrt` 不保证正确舍入** —— SPIR-V / Vulkan 不要求它，Intel 驱动上
+它比正确舍入低 1–2 ULP；host 侧用的是硬件正确舍入的 `sqrt`。`f32_norm.glsl` 的
+`sqrt_f32` 用一次 Newton 修正（`fma(residual, 0.5 / root, root)`），但 SPIR-V 也不保证
+`fma` 与除法的舍入（除法允许约 2.5 ULP），修正项本身会带进偏差。实测倒数 RMS
+`scale` 比 host 大 1 ULP，乘进归一化值后再经旋转的 `a*cos - b*sin` 相消，小的绝对误差
+在小输出上变成「好几个 ULP」。
+⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA GB10 上复核，见 §4.120）：
+**NVIDIA 的 `sqrt` 同样不是正确舍入的**，而 llvmpipe（lavapipe）的**是** ⇒ ⇒ 于是
+「加一次 Newton 修正 + 精确除法」在 NVIDIA 上恰好复现 host 的
+`1.0f32 / (mean_sq + eps).sqrt()`，在 lavapipe 上反而偏离（`worst = 3.354` 步）。
+⇒ ⇒ **「逐位一致」跨设备不可达**（至多在特定设备/驱动/实现上成立），守卫的契约必须按
+「有依据的容差」定，而不是把某台机器的位数当契约。
+
+⇒ ⇒ **另外修正了度量本身**：最初把守卫改成按「表示步数（bit 空间 ULP）」比较，结果
+旋转后接近 0 的元素一个小绝对误差就折算成 7–8 ULP ⇒ ⇒ 指标失效，看起来像 shader
+回退。正确基准是**成对幅值**：RMS norm 的尺差是相对误差，`a*cos - b*sin` 用掉一整个
+正交对，旋转保持成对范数 `pair_norm = hypot(a, b)` ⇒ ⇒ 允许误差写成
+`16 × f32::EPSILON × pair_norm`；实测 Intel 核显最坏 **3.354** 步（生产 3840 行与
+缩小 256 行同值），留出约 4.8× 余量。V 区（shader 根本收不到第三段）仍保持**逐位**
+比较——K 基址算错只会在这里显形。
+
+⇒ ⇒ **shader 归一并进守卫**：两个 kernel 的 norm 体复制了同一段序列 Kahan
+reduction，本 PR 把共享部分提到 `shaders/glsl/qk_norm_common.glsl`，两个 `.comp` 都
+`#include` 它（`qk_norm_rope_interleaved.comp` 原先自己内联了倒数 Newton），
+`qk_norm_rope.comp` 路径仍逐位一致。`.spv` 与 `manifest.sha256` 由
+`scripts/vulkan-shaders.sh update` 重生成，`check` 绿。
+
+⇒ ⇒ **CI 上真会执行的位置**：保留生产形状测试（真加速器，软件 ICD 跳过），新增同样
+夹具的缩小形状测试 `gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape`
+（256 行，arena 装得下 lavapipe 的 `maxStorageBufferRange`，不走跳过分支），并在
+`.github/workflows/ci.yml` 的 vulkan job 里显式加一步用 lavapipe 跑它。**2026-01-01
+复核**：lavapipe 上**不是**逐位，而是 `435146` 个值有差异、最坏 **3.354** 步（在 16 步
+窗口内 ⇒ 断言仍然成立，门仍然是真门）；原先记的「lavapipe 上 0 位差」是错的，已改。
+见 §4.120。
+
+**教训一**：**「逐位一致」前面要写清哪台设备、哪个驱动**；SPIR-V 的浮点精度只到
+「若干 ULP」，把位相等当跨设备契约迟早会红，且红在别人机器上时很难复现。
+
+**教训二**：**度量选错了，看到的「回退」可能是尺子的错**。近零值的 bit-space ULP 会把
+相消放大到失真；先问「误差的自然尺度是什么」（这里是对向量幅值），再定容差。
+
+**教训三**：**守卫在 CI 上必须能走到断言**。`if software_icd { return }` 让这一步在
+CI 上永远是绿的，等于没有门；缩小形状的等价夹具才是让 CI 真跑的办法。
+
+**关联**：`shaders/glsl/qk_norm_common.glsl`、`shaders/glsl/qk_norm_rope.comp`、
+`shaders/glsl/qk_norm_rope_interleaved.comp`、`src/models/diffusion/z_image/dit.rs`
+（`QK_NORM_EPSILON_STEPS` 与两条守卫）、`.github/workflows/ci.yml`（vulkan job）、
+`docs/develop/VULKAN.md`。 复核与更正见 §4.120。
+
+### 4.120 在 NVIDIA GB10 上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
+
+§4.119 那条 TODO（「Q/K norm 着色器统一后需要在大算力机器上跑一遍 Z-Image」）在
+2026-01-01 于 NVIDIA GB10（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
+记错了两处**。
+
+**设备**：NVIDIA GB10（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
+舍入）；权重 `models/z-image-gguf/`（`z-image-turbo-q8_0.gguf` 7.2 GB、
+`qwen3_4b_f32-q8_0.gguf` 4.3 GB、`pig_flux_vae_fp32-f16.gguf` 168 MB）。
+
+**① 守卫在独显上逐位**：生产形状 3840 行与缩小 256 行都是
+`bit differences: 0 values, worst 0.000 epsilon steps` ⇒ **逐位一致**（这正是那条
+TODO 里「别的设备」那一项没量过的）。
+
+**② 真权重下整链跑通，并与 CPU 参考比成片**：
+
+| | 耗时 | 分段 |
+| --- | ---: | --- |
+| GPU（`--gpu`） | **40.7 s** | denoise 37.35 s / vae 2.53 s / text 0.67 s |
+| CPU（16 线程） | 658 s | denoise 642.5 s / vae 14.7 s / text 0.67 s |
+
+GPU 的块画像：ffn main 43.6%、attention 24.6%、norm+adaln+qkv 19.5%、out proj 7.0%。
+成片逐像素比对（512×512）：**PSNR 30.87 dB**、RMSE 7.30（相对 255 的 2.86%）、
+max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 4 的 66.6% ⇒ ⇒
+与 `docs/usage/z-image.md` 里别的主机记的 33.34 / 32.08 dB **同量级** ⇒ GPU 路径
+「从来就不是逐位精确的」这件事在独显上同样成立，且幅度相当。
+
+**③ 吞吐 A/B —— 那条 TODO 猜错了方向**。TODO 猜「共享实现里 `divide_finite_normal`
+的 23 次整数移位循环……每个 workgroup 只有 lane 0 跑这段，**推断可忽略**」。实测
+**不**可忽略：在生产形状（3840 行 × 30 heads）上直接量那个 kernel（临时探针，30 次
+取 min，交错多轮）：
+
+| 倒数链 | 每次 dispatch | |
+| --- | ---: | --- |
+| 共享实现 + `divide_finite_normal`（正确舍入的除法） | **3.060 ms** | 分支原状态 |
+| 共享实现 + 硬件除法 + Newton | **2.504 ms** | 归一化前内联的旧链 |
+| 旧版（内联硬件除法 + Newton） | 2.621 ms | 父提交 `73e8c9e0` |
+
+⇒ 精确除法让这个 kernel **慢 21%**（23 次整数移位循环跑在 lane 0 上，整个 workgroup
+在 `barrier()` 上等它）。端到端则**量不出来**：交错 A/B（每轮 8 步取最小值，避开机器
+噪声）变体 4454.3 / 4461.9 / 4417.1 ms 每步，旧版 4468.8 / 4475.1 / 4406.8 ms 每步 ⇒
+差异 < 0.3%（每步 30 次 dispatch × 0.56 ms ⇒ 理论上限也只有 0.35%）。
+
+**④ 「精确除法」在这里的精度收益是零**。把倒数链换成四种写法，同一夹具、同一守卫：
+
+| 倒数链 | NVIDIA GB10 | lavapipe |
+| --- | --- | --- |
+| `sqrt` + Newton + 精确除法（分支原状态） | **逐位** | 3.354 步 |
+| `sqrt` + Newton + 硬件除法 | **逐位** | 3.354 步 |
+| 裸 `sqrt` + 硬件除法（= host 的公式逐字） | 3.354 步 | **逐位** |
+| 裸 `sqrt` + 精确除法 | 3.354 步 | **逐位** |
+
+⇒ ⇒ **交叉验证出真正的根因**：**NVIDIA 的 `sqrt` 不是正确舍入的**（所以「加一次 Newton
+修正」在它上面恰好把根拉对，于是精确除法复现了 host 的
+`1.0f32 / (mean_sq + eps).sqrt()`），而 **llvmpipe 的 `sqrt` 是正确舍入的**（所以同一
+条链在它上面把本来对的根又推偏了 3.354 步）。⇒ ⇒ **没有任何一条倒数链能在所有设备
+上逐位**：host 链依赖正确舍入的 `sqrt`，而设备不保证 ⇒ ⇒ §4.119 的 16 步窗口
+**是必需的，不是权宜**（而 §4.119 把它归给了 Intel 一家，并且记成「lavapipe 上 0 位
+差」—— 两处都已改）。
+
+**⑤ 决定：interleaved 的倒数换回硬件除法 + Newton**（= 归一化前内联的旧链）：
+
+- **精度不变**：NVIDIA 上仍**逐位**（`worst 0.000`），lavapipe 上仍是 **3.354** 步
+  （窗口内）⇒ 与分支原状态**等价**，没有为速度牺牲任何东西；
+- **kernel 快 21%**（3.060 ms → 2.504 ms），端到端因此与归一化前**逐字节相同**：
+  整链成片的 **md5 相同**（4/4 轮，`e5a3e0d9f7052b55c870b26075639f2a`）⇒ 这次改动
+  在成片层面**行为零变化**，只保留「一份拷贝」的结构收益；
+- ⇒ ⇒ **精确除法在这个 kernel 上是纯代价**（零精度收益 + 21% 耗时）⇒ 换掉。
+
+**⑥ 但只限 interleaved —— NeoX 那条链不能动**。归一化把两个 kernel 合成一份时，
+main 上这两个 kernel 用的**本来就不是同一条链**：NeoX 用 `inverse_sqrt_f32`
+（正确舍入的除法 + Newton 修正的根），interleaved 用内联的硬件除法 + Newton ⇒
+⇒ 合成一份就意味着要挑一条，而 ⑤ 的结论只对 interleaved 成立（它的用户是 Z-Image
+DiT 与 flung，守卫的容差窗口够宽）。
+
+**NeoX 的用户是 hy、nemotron_h、yue2、paddleocr_vl** ⇒ 挑硬件除法会让它们的 GPU
+输出动 1 ULP 级 ⇒ ⇒ **共享文件里保留两条链**（`rmi_qk_rms_norm` 多一个
+`exact_reciprocal` 参数：NeoX 走 `inverse_sqrt_f32`，interleaved 走硬件除法 +
+Newton），各自等于归一化前那一条 ⇒ ⇒ **共享的是累加与归一化循环（结构收益），
+倒数链各自保持**。
+
+**验证（零变化，逐位）**：临时探针跑 NeoX 的 device 输出（256 行 × 30 heads ×
+128 维，Q 与 K 各 65 万个 f32），在 main 与本分支上各跑一次并 dump ⇒ ⇒
+**两个 dump 逐字节相同**（7 864 320 字节，`cmp` 无差异）⇒ ⇒ **NeoX 路径一个 bit
+都没变**。⇒ ⇒ 「把 shader 归一」这件事对其它模型可以做到**零干扰**，只要归一时
+**不动各自的数值链**，只动重复的那部分（累加与归一化循环）。
+
+**教训四**：**「更精确的实现」要先证明它更精确**。正确舍入的除法听起来该更好，但
+「更精确的除法」作用在一个**已经被 Newton 修正改偏了的根**上时，只会更忠实地把偏差
+放大 —— 而 host 用的是没被修正的根 ⇒ ⇒ 正确舍入的除法 + 修正过的根 ≠ host 的
+正确舍入的除法 + 没修正的根。
+
+**教训五**：**「设备 X 上逐位」不是「设备 Y 上也逐位」**，而**「某个设备上逐位」甚至
+不保证「另一个设备上逐位」** —— 这里连**同一个 kernel 的两条倒数链**都能在 NVIDIA 与
+lavapipe 上给出**相反**的匹配 ⇒ ⇒ 守卫的容差要按「误差的自然尺度」定（§4.119 的教训
+二），别按某台机器的位数定。
+
+**关联**：`shaders/glsl/qk_norm_common.glsl`（两条倒数链）、`src/models/diffusion/z_image/dit.rs`
+（两条守卫、`QK_NORM_EPSILON_STEPS`）、§4.119、`docs/usage/z-image.md`（GPU 与 CPU 的
+PSNR 基线）、`docs/develop/VULKAN.md`。

@@ -262,7 +262,7 @@ CI 的 `arch-audit` 一道门跑它（`python3 scripts/arch_audit.py --check`）
 
 | 二进制 | 路径 | 用途 |
 |---|---|---|
-| `rust-model-inference` | `src/main.rs`（2306 行） | CLI 主入口；`DispatchMode` 派发 5 类子模式 |
+| `rust-model-inference` | `src/main.rs`（2446 行） | CLI 主入口；`DispatchMode` 派发 5 类子模式 |
 | `rust-model-inference-server` | `src/bin/server.rs`（3 行，HTTP 服务在 `src/app/server/`） | axum HTTP 服务；流式 + 请求级动态媒体 |
 | `rust-model-inference-ggufrs` | `src/bin/ggufrs.rs` | `.ggufrs` 导出工具 |
 | `micro_bench` / `codec_test` / `dump_*` | `src/bin/` | 诊断与基准 |

@@ -87,6 +87,31 @@ fn record_weights(
     n_in: usize,
     rows: usize,
 ) -> Result<(), VulkanError> {
+    record_weight_group(
+        ops, layout, commands, projection, input, outputs, n_in, rows,
+    )
+}
+
+/// Record several projections that read **one** activation.
+///
+/// The first projection quantizes the activation; the ones after it read the
+/// bytes it wrote. That is one quantization instead of one per projection,
+/// and a quantization is a dispatch and a barrier.
+///
+/// The transposed float path keeps its own layout, so it cannot share the
+/// activation: it reads the input in the transposed arrangement, which the
+/// quantization does not produce. A group with a transposed member falls back
+/// to recording each projection on its own.
+fn record_weight_group(
+    ops: &Qwen3Ops<'_>,
+    layout: &ArenaLayout,
+    commands: &TokenCommands<'_>,
+    projection: Projection,
+    input: ArenaRegion,
+    outputs: &[(ArenaRegion, usize)],
+    n_in: usize,
+    rows: usize,
+) -> Result<(), VulkanError> {
     let outputs: Vec<_> = outputs
         .iter()
         .map(|&(region, width)| {
@@ -121,6 +146,112 @@ fn record_weights(
         n_in,
         rows,
         n_in,
+    )
+}
+
+/// Record a group of projections over one activation, sharing the
+/// quantization between the ones whose format allows it.
+///
+/// The Q, K and V projections read the attention norm's output, and the gate
+/// and up projections read the feed-forward norm's output. Each of those
+/// groups used to quantize its activation once per projection -- three
+/// times for Q, K and V -- and each quantization is a dispatch and a
+/// barrier.
+///
+/// The sharing is per format family: the K-quant family reads the Q8_K
+/// activation and the block-Q8 family reads the Q8_0 one, and a group that
+/// mixes the two cannot share.
+/// Whether a dense projection group shares one quantization.
+///
+/// **Off by default**: sharing removes 9% of the decode's dispatches, and the
+/// end-to-end measurement says that is worth 0.6% -- inside the spread of two
+/// runs (TODO-149 事实十六). The switch stays because it is how that
+/// measurement is reproduced, and because a machine with a more expensive
+/// per-dispatch cost would want it.
+///
+/// Read once: the hot path is a decode step.
+fn dense_shared_quantize_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_SHARED_QUANTIZE")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn record_weight_group_shared(
+    ops: &Qwen3Ops<'_>,
+    layout: &ArenaLayout,
+    commands: &TokenCommands<'_>,
+    projections: &[Projection],
+    outputs: &[(ArenaRegion, usize)],
+    input: ArenaRegion,
+    n_in: usize,
+    rows: usize,
+) -> Result<(), VulkanError> {
+    // The sharing is a measurement switch: `RMI_VULKAN_DENSE_SHARED_QUANTIZE=0`
+    // keeps the old behaviour (one quantization per projection).
+    if !dense_shared_quantize_enabled() {
+        for (projection, output) in projections.iter().zip(outputs) {
+            record_weight_group(
+                ops,
+                layout,
+                commands,
+                *projection,
+                input,
+                std::slice::from_ref(output),
+                n_in,
+                rows,
+            )?;
+        }
+        return Ok(());
+    }
+    // A transposed member reads the input in the transposed arrangement,
+    // which the quantization does not produce, so it cannot share.
+    if projections.iter().any(|projection| projection.transposed) {
+        for (projection, output) in projections.iter().zip(outputs) {
+            record_weight_group(
+                ops,
+                layout,
+                commands,
+                *projection,
+                input,
+                std::slice::from_ref(output),
+                n_in,
+                rows,
+            )?;
+        }
+        return Ok(());
+    }
+    // Each projection writes one output region; the shared path takes one
+    // region per projection. The regions are built here and moved into the
+    // iterator, so nothing borrows a local that the call outlives.
+    let per_projection: Vec<Vec<(ArenaRegion, usize, usize)>> = outputs
+        .iter()
+        .map(|&(region, width)| {
+            Ok(vec![(
+                region,
+                width,
+                width.checked_mul(4).ok_or(VulkanError::OutOfMemory)?,
+            )])
+        })
+        .collect::<Result<_, VulkanError>>()?;
+    let mut groups: Vec<(OperatorBindings, &[(ArenaRegion, usize, usize)])> = Vec::new();
+    for (projection, regions) in projections.iter().zip(&per_projection) {
+        groups.push((projection.bindings, regions.as_slice()));
+    }
+    ops.record_shared_input_projections(
+        commands,
+        input,
+        layout.q8,
+        layout.q8_scales,
+        layout.q4_1_input_sums,
+        layout.q8k,
+        layout.q8k_scales,
+        n_in,
+        rows,
+        groups,
     )
 }
 
@@ -242,9 +373,22 @@ fn record_dense_layer(
                     if let Some(binding) = grouped {
                         record(binding, outputs)?;
                     } else {
-                        for (&binding, output) in split.iter().zip(outputs) {
-                            record(binding, std::slice::from_ref(output))?;
-                        }
+                        // The split projections read one activation, so they
+                        // share one quantization: the first one quantizes and
+                        // the rest read the bytes it wrote. That is two
+                        // fewer quantizations for Q, K and V, and one fewer
+                        // for gate and up.
+                        let split: Vec<Projection> = split.to_vec();
+                        record_weight_group_shared(
+                            ops,
+                            layout,
+                            commands,
+                            &split,
+                            outputs,
+                            region(input),
+                            width(input),
+                            rows,
+                        )?;
                     }
                 }
                 DenseOp::QkNormRope => {
@@ -1558,6 +1702,11 @@ impl DenseVulkanSession {
         } else {
             Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?
         };
+        // The dense projections' single-row K-quant matmuls reach the pairs
+        // kernel where the device's measured table says it wins; an
+        // unmeasured device keeps the shared rule. This is the dense flag,
+        // not the routed one: a dense session has no pair table.
+        ops.enable_dense_paired_k_quants();
         if mapped.is_some() {
             ops.enable_paired_k_quants();
             for format in [GGMLType::Q4K, GGMLType::Q8_0] {

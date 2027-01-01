@@ -2813,43 +2813,39 @@ fn run_block_gpu(
 mod tests {
     use super::*;
 
-    /// The fused interleaved Q/K norm + RoPE must match the host chain exactly.
+    /// How far the device may drift from the host chain, in units of
+    /// `f32::EPSILON * pair_norm`.
     ///
-    /// `qk_norm_rope` is the NeoX layout and cannot serve the DiT, so this pins
-    /// the variant that can: the same serial norm reduction, but a rotation that
-    /// pairs *adjacent* elements the way `rotate_interleaved_inplace` does.
+    /// The reason it is not zero: the device's `sqrt` is not required to be
+    /// correctly rounded (SPIR-V allows about 2.5 ULP), while the host chain
+    /// uses the hardware's correctly rounded `sqrt`. `f32_norm.glsl` refines
+    /// the hardware root with one Newton step, but that step assumes a true
+    /// `fma` and a correctly rounded division, neither of which SPIR-V
+    /// guarantees either. On a device whose `sqrt` is correctly rounded the
+    /// chain is bit-identical; on Intel's integrated graphics the reciprocal
+    /// RMS scale comes out one ULP above the host's.
     ///
-    /// Two properties this has to get right, which a comparison that only checks
-    /// "the picture still looks fine" would not catch:
+    /// A plain bit-space ULP distance is the wrong ruler once the rotation
+    /// runs: `a*cos - b*sin` cancels two O(1) values, so an output near zero
+    /// has a tiny absolute error that is a huge number of ULPs. The error is
+    /// bounded by the scale's relative error times the pair's magnitude, and
+    /// rotation preserves pair magnitude, so both members of an interleaved
+    /// pair share the same normalizing scale.
+    const QK_NORM_EPSILON_STEPS: f64 = 16.0;
+
+    /// Run the fused interleaved Q/K norm + RoPE on `rows` rows of synthetic
+    /// data and compare it with the host chain.
     ///
-    /// * the rotation pairing -- NeoX reads `lane` against `lane + 64`, interleaved
-    ///   reads `2 * lane` against `2 * lane + 1`;
-    /// * that V, the third span of the row, is left completely alone. The shader
-    ///   only ever receives the Q and K regions, so a mis-derived K base would
-    ///   silently land on V instead of failing.
-    ///
-    /// The comparison is bitwise. The kernel copies the norm reduction verbatim
-    /// from the NeoX one precisely so that holds; if a future change relaxes
-    /// that, this test should fail loudly rather than a downstream render
-    /// quietly drifting.
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn gpu_interleaved_qk_norm_rope_matches_the_host_chain() {
+    /// Returns the worst error in epsilon steps, so the caller can print how
+    /// much of the allowance the device actually used.
+    fn check_interleaved_qk_norm_rope(rows: usize) -> Result<f64, String> {
         use crate::ops::float::enable_gpu;
 
         enable_gpu();
         let Some(context) = crate::ops::get_vulkan_context() else {
             eprintln!("skipped: no Vulkan context");
-            return;
+            return Ok(0.0);
         };
-        // The production shape needs an arena past the software ICD's
-        // `maxStorageBufferRange`, and a software device is not an
-        // accelerator anyway -- the same skip the other device tests take.
-        if context.is_software_icd() {
-            eprintln!("skipped: software ICD");
-            return;
-        }
-
         // The production shape, not a toy one: the whole point of the 512x512
         // block is 3840 tokens across 30 heads, and a stride or span mistake that
         // happens to survive a handful of rows does not necessarily survive
@@ -2861,9 +2857,11 @@ mod tests {
         // `z_image_rope` pads the text run to its own alignment, so the token
         // count is read off the table rather than assumed -- deriving it the
         // other way round silently asks for a table of the wrong length.
-        let rope = z_image_rope(512, 52 * PATCH_SIZE, 64 * PATCH_SIZE).expect("rope table");
-        let rows = rope.len() / ROPE_HEAD_WIDTH;
-        assert_eq!(rows * ROPE_HEAD_WIDTH, rope.len());
+        let table = z_image_rope(512, 52 * PATCH_SIZE, 64 * PATCH_SIZE).expect("rope table");
+        let available = table.len() / ROPE_HEAD_WIDTH;
+        let rows = rows.min(available);
+        assert_eq!(available * ROPE_HEAD_WIDTH, table.len());
+        let rope = &table[..rows * dim];
         let qkv_len = rows * qkv_width;
 
         // Deterministic spread over a few orders of magnitude, so the norm
@@ -2908,12 +2906,12 @@ mod tests {
             offset: 0,
             size: qkv_len * 4,
         };
-        let table = crate::vulkan::ops::ArenaRegion {
+        let table_region = crate::vulkan::ops::ArenaRegion {
             offset: qkv_len * 4,
             size: rope.len() * 4,
         };
         ops.write_f32(qkv, &input).expect("write qkv");
-        ops.write_f32(table, &rope).expect("write rope");
+        ops.write_f32(table_region, rope).expect("write rope");
 
         let upload = |values: &[f32]| unsafe {
             context.upload_static(
@@ -2936,7 +2934,7 @@ mod tests {
             heads,
             heads,
             dim,
-            table,
+            table_region,
             qkv_width,
             qkv_width,
             q_span,
@@ -2949,29 +2947,115 @@ mod tests {
         commands.submit_and_wait().expect("submit");
 
         let got = ops.read_f32(qkv, qkv_len).expect("read");
-        let bad: Vec<usize> = got
-            .iter()
-            .zip(&expected)
-            .enumerate()
-            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
-            .map(|(i, _)| i)
-            .take(8)
-            .collect();
-        assert!(
-            bad.is_empty(),
-            "interleaved Q/K norm+RoPE diverges from the host chain at {bad:?} \
-             (rows={rows} heads={heads} dim={dim}, first got {:?} expected {:?})",
-            bad.iter().map(|&i| got[i]).collect::<Vec<_>>(),
-            bad.iter().map(|&i| expected[i]).collect::<Vec<_>>()
-        );
-
-        // V must be bit-identical to the input: the shader is only handed the Q
-        // and K regions, so this is what catches a mis-derived K base.
+        // V is the third span of the row and the shader never receives it:
+        // a mis-derived K base lands there instead of failing. That one stays
+        // a bitwise check; Q and K get the pair-scaled tolerance.
+        let v_start = 2 * q_span;
+        let mut worst = 0.0f64;
+        let mut bad: Vec<usize> = Vec::new();
+        let mut bit_differences = 0usize;
         for row in 0..rows {
-            let v = &got[row * qkv_width + 2 * q_span..row * qkv_width + 3 * q_span];
-            let v_in = &input[row * qkv_width + 2 * q_span..row * qkv_width + 3 * q_span];
-            assert_eq!(v, v_in, "row {row}: V was modified");
+            let row_base = row * qkv_width;
+            for &span in &[0usize, q_span] {
+                for head in 0..heads {
+                    let head_base = row_base + span + head * dim;
+                    for pair in (0..dim).step_by(2) {
+                        let first = head_base + pair;
+                        let second = first + 1;
+                        let pair_norm = ((expected[first] as f64).powi(2)
+                            + (expected[second] as f64).powi(2))
+                        .sqrt();
+                        let denominator =
+                            f64::from(f32::EPSILON) * pair_norm.max(f64::MIN_POSITIVE);
+                        for index in [first, second] {
+                            let actual = got[index];
+                            let want = expected[index];
+                            if actual.to_bits() != want.to_bits() {
+                                bit_differences += 1;
+                            }
+                            let error = (f64::from(actual) - f64::from(want)).abs() / denominator;
+                            worst = worst.max(error);
+                            if !(error <= QK_NORM_EPSILON_STEPS) {
+                                bad.push(index);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        for row in 0..rows {
+            let row_base = row * qkv_width;
+            for index in row_base + v_start..row_base + qkv_width {
+                if got[index].to_bits() != expected[index].to_bits() {
+                    bad.push(index);
+                }
+            }
+        }
+        if !bad.is_empty() {
+            let shown: Vec<usize> = bad.iter().copied().take(8).collect();
+            let detail: Vec<_> = shown.iter().map(|&i| (i, got[i], expected[i])).collect();
+            return Err(format!(
+                "interleaved Q/K norm+RoPE diverges from the host chain at {} places \
+                 (rows={rows} heads={heads} dim={dim}, worst {worst:.3} epsilon steps, \
+                 first {detail:?}; bad starts {shown:?})",
+                bad.len()
+            ));
+        }
+        eprintln!("bit differences: {bit_differences} values, worst {worst:.3} epsilon steps");
+        Ok(worst)
+    }
+
+    /// The fused interleaved Q/K norm + RoPE must match the host chain.
+    ///
+    /// `qk_norm_rope` is the NeoX layout and cannot serve the DiT, so this pins
+    /// the variant that can: the same serial norm reduction, but a rotation that
+    /// pairs *adjacent* elements the way `rotate_interleaved_inplace` does.
+    ///
+    /// Two properties this has to get right, which a comparison that only checks
+    /// "the picture still looks fine" would not catch:
+    ///
+    /// * the rotation pairing -- NeoX reads `lane` against `lane + 64`, interleaved
+    ///   reads `2 * lane` against `2 * lane + 1`;
+    /// * that V, the third span of the row, is left completely alone. The shader
+    ///   only ever receives the Q and K regions, so a mis-derived K base would
+    ///   silently land on V instead of failing.
+    ///
+    /// The comparison is a pair-scaled epsilon window rather than bit
+    /// equality; the reason and the measurement are in
+    /// `QK_NORM_EPSILON_STEPS` above.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_interleaved_qk_norm_rope_matches_the_host_chain() {
+        use crate::ops::float::enable_gpu;
+
+        enable_gpu();
+        let Some(context) = crate::ops::get_vulkan_context() else {
+            eprintln!("skipped: no Vulkan context");
+            return;
+        };
+        // The production shape needs an arena past the software ICD's
+        // `maxStorageBufferRange`, and a software device is not an
+        // accelerator anyway -- the same skip the other device tests take.
+        // The reduced-shape test below is the one CI runs.
+        if context.is_software_icd() {
+            eprintln!("skipped: software ICD");
+            return;
+        }
+        let worst = check_interleaved_qk_norm_rope(3840).expect("interleaved Q/K norm+RoPE");
+        eprintln!("worst {worst:.3} epsilon steps");
+    }
+
+    /// The same guard at a shape a software ICD can hold.
+    ///
+    /// The production shape's arena is larger than Lavapipe's
+    /// `maxStorageBufferRange`, so the guard above never ran anywhere: on CI
+    /// it took the "skipped: software ICD" branch every time. This one fits,
+    /// so the check is real on the software ICD and in CI.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape() {
+        let worst = check_interleaved_qk_norm_rope(256).expect("interleaved Q/K norm+RoPE");
+        eprintln!("worst {worst:.3} epsilon steps");
     }
 
     /// The fused AdaLN modulation must match `scale_modulated_branch` exactly.

@@ -162,7 +162,11 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 > **没量过的设备或格式保留原来的通用规则**（Q4_K ≤ 4096、Q5_K 任意宽度）⇒
 > 既不赚也不亏。（3060 Ti 的 Q4_K 与 Q5_K 都量了、同一处交叉；核显只量了
 > Q4_K，它的 Q5_K 仍走通用规则。）
-> `RMI_GPU_KQUANT_COOPERATIVE=0|1` 可覆盖。
+> `RMI_GPU_KQUANT_COOPERATIVE=0|1` 可覆盖。**（2026-01-01：稠密 pairs 的表接上
+> 之后，两个开关有固定优先级 —— `RMI_GPU_KQUANT_DENSE_PAIRS`（0|1）最大：0 ⇒ 走
+> 共享规则，1 ⇒ 处处走 pairs；它没设而 `RMI_GPU_KQUANT_COOPERATIVE` 设了 ⇒
+> 稠密 pairs 的表让位，共享规则按那个开关走（row / cooperative）；两个都没设 ⇒
+> 表本身。）**
 
 2026-12-28 在 Intel Core Ultra 5 125H 的 Intel 核显（Vulkan，MTL 驱动）实测，
 探针 `vulkan_kquant_projection_kernels_on_the_decode_shapes`（逐形状的表见
@@ -198,6 +202,69 @@ buffer 当设备 buffer，**不报错也不打印**）⇒ 探针会静默量回 
 host 可见 11.8 µs / 设备内存 9.1 µs（1.30×，小权重被 L2 缓存住），1024×4096 上
 395.7 µs / 27.5 µs（**14.4×**）。⇒ **探针一律用 `upload_device_static`**；
 `the_weight_memory_basis_of_a_probe`（需设备）把这个对照留在仓库里。
+
+⇒ **（2026-12-31：稠密 decode 现在走得到 pairs 核了，在实测过的设备上。）**
+`enable_dense_paired_k_quants()`（`src/vulkan/dense.rs` 与 `src/vulkan/qwen35.rs`
+各接一处）⇒ 单 token 行的 K-quant 投影按 `dense_kquant_decode_kernel` 选核：
+**RTX 3060 Ti 的 Q4_K / Q5_K 从 256 列起走 pairs**（实测每个形状都最快），
+**多行仍走共享规则**，**没量过的设备或格式一律不变**。
+（**3060 Ti 的 Q6_K 那一格暂时删掉了**：旧的探针给 Q6_K 的 row 核用了
+`outputs/64` 的网格，而它每 4 个 lane 才算 1 列 ⇒ 那一臂只干了 1/4 的活 ⇒
+那个读数不能用，等在修正后的探针上补测。）
+`RMI_GPU_KQUANT_DENSE_PAIRS=0|1` 覆盖（只认 0/1，且不绕过格式白名单）。
+**端到端**（Qwen3-0.6B，128 token，两个档交替跑各 7 遍取中位数）：
+**Q4_K_M 73.1 → 101.4 t/s（1.39×）、Q5_K_M 80.8 → 103.0（1.27×）**，
+**输出逐字节相同**；Q8_0 对照 1.05×（噪声底）。
+三道门：`the_dense_pairs_rule_is_the_table`（纯 CPU）、
+`the_dense_opt_in_selects_the_pairs_kernel`（需设备 + dispatch trace）、
+`the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit`（需设备）。
+
+⇒ **（2026-01-01：NVIDIA 共享内存（统一内存）也测了，阈值按格式分开。）**
+**先把探针修对**：旧探针给所有格式都用 `row_dispatch(outputs/64)` 的网格，
+而 **Q6_K 的 row 核每 4 个 lane 才算 1 列**（生产网格是 `outputs/16`）⇒
+**那一臂只干了 1/4 的活**。现在探针直接用 `matmul_rows_push()` 返回的
+**生产网格**，并在计时前检查**每个核的网格覆盖了每一列输出**（输出先填 NaN，
+再看有没有 NaN 剩下或全零）⇒ **量出来的每个数都是「整份工作」的数**。
+修正后在这台机器上（12 个形状）：Q4_K 的 pairs 赢 11 个（1.01–1.67×
+cooperative，唯一的例外 `1024×3072` 是 0.98× 的打平）⇒ 从 **256** 列起；
+Q5_K 在 **≥2048 列的每一个形状都赢**（1.16–1.73×），1024 列那一档是混合的
+（`1024×1024` 0.96×、`1024×512` 0.96×、`1024×256` 打平）、`3072×512` 0.95×
+⇒ 从 **2048** 列起；Q6_K 的 pairs 赢 11 个（1.07–1.51× row，唯一的例外
+`1024×3072` 是 0.93×）⇒ 从 **512** 列起。
+端到端（**三个档交替跑**、各 7 遍取中位数、`--kv-cache f16 --threads 4
+--temp 0`、输出逐字节相同）：**off** = 共享规则（`RMI_GPU_KQUANT_DENSE_PAIRS=0`）、
+**default** = 表本身、**on** = 处处 pairs（`=1`）——
+
+| 权重 | off | default（表） | on | default 比 off | on 比 off |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B Q4_K_M | 76.8 t/s | **82.5** | 82.2 | **1.074×** | 1.070× |
+| Qwen3-0.6B Q5_K_M | 75.6 | **79.2** | 79.2 | **1.048×** | 1.048× |
+| Qwen3-0.6B Q6_K | 67.4 | **73.1** | **74.5** | **1.085×** | **1.105×** |
+| Qwen3.5-0.8B Q4_K_M | 42.8 | **44.9** | 44.6 | **1.049×** | 1.042× |
+| Qwen3.5-0.8B Q5_K_M | 42.0 | 41.5 | 41.3 | 0.988× | 0.983× |
+| Qwen3.5-0.8B Q6_K | 39.3 | **42.1** | 41.7 | **1.071×** | 1.061× |
+
+⇒ **default 不总是赢**（表按形状挑，比「处处开」保守）⇒ 这就是**表存在的
+理由**：它只在量过的形状上开。探针的 `production picks` 标签现在也读
+`dense_kquant_decode_kernel`，不再打印过期规则。
+⇒ **（2026-12-31：decode 的瓶颈是**读冷权重**的速率，不是 dispatch 的个数。）**
+Qwen3-0.6B-Q4_K_M 在 RTX 3060 Ti 上**每个 decode token 有 310 个 dispatch**
+（28 层 × 11 + 2），**141 个是 `quantize_q8_k`** —— 其中 56 个是重复的（Q、K、V
+读同一个激活却各自量化了一遍）。**GPU 执行约 7.4 ms/token**（权重流量 35 GB/s）
+⇒ 而**核读冷矩阵只有 37–44 GB/s**（`the_kernel_rate_over_a_cold_weight`：8 个矩阵
+轮着读）⇒ **模型已经跑在核的冷读速率上** ⇒ **瓶颈是访存模式**（每个 workgroup
+读 16 个相距很远的输出列 ⇒ DRAM 行命中率低），不是字节总量，也不是 dispatch 的
+个数（**去掉 9% 的 dispatch 量了：端到端 0.6%，在散布之内**）。
+⇒ 见 TODO-149 事实十六（含当天的更正）与两条新待办。
+
+**量时间在哪的三个开关**：
+
+| 开关 | 给什么 |
+|---|---|
+| `RUST_GPU_DISPATCH_TRACE=1` | 每个核的 dispatch 计数 |
+| `RUST_GPU_DISPATCH_TRACE=2` | **有序的** dispatch 序列（`[GPU-DLOG]`，Qwen3 文本路也会 dump） |
+| `RUST_GPU_SUBMIT_TRACE=1` | 提交 / fence 等 / 录制的拆分 |
+| `RMI_QWEN3_DECODE_PROFILE=1` | **主机侧三段**：设备前向 / KV delta 提交 / logits 拷贝 |
 
 ⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
 在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：
@@ -519,9 +586,12 @@ MoltenVK 路径是正确性后端，不宣称比 4-thread CPU 更快。
   缓冲长度时**不会越界报错**，只会静默写坏 K 与 V。行内 Q→K 同属一个 region、仅靠
   `k_word` 无法区分，K 每行基址还缺 `HIDDEN` 偏移。修复是 record 函数显式传
   `q_row_stride` / `k_row_stride`，push constant 加 `k_base`；两个 bug 都是自检抓到的，
-  不是渲染对比发现的。守卫 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在生产
-  规模下与 host 逐位一致，并断言 **V 与输入逐位相同**（V 未被触碰是 K 基址算错的唯一
-  可观测信号）。
+  不是渲染对比发现的。守卫 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 断言
+  **V 与输入逐位相同**（V 未被触碰是 K 基址算错的唯一可观测信号）。Q/K 与 host 链的
+  比对**不是逐位**：设备的 `sqrt` 不保证正确舍入（host 是），倒数 RMS 差 1 ULP，
+  经旋转的减法相消后逐值差异被放大；守卫因此用
+  `16 × f32::EPSILON × 成对幅值` 作线（实测最坏 3.354，NVIDIA 与 lavapipe 同值），
+  缩小形状的同一守卫在 lavapipe 上跑进 CI。见 `COMPLETED_NOTES.md` §4.119 与 §4.120。
 - **GPU 与 CPU 的「数学等价」写法差 1 ulp 也会破坏位对齐（Q8_0 量化倒数）**：CPU
   `quantize_q8_0_into` 用 `1.0 / scale`，shader 曾用 `divide(127.0, amax)` —— 数学等价
   但差 1 ulp，恰好把乘积从 tie（-20.5）挪成非 tie，round-to-even 分叉到 -21。修复：

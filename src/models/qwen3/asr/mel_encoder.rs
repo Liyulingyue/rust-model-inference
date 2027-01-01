@@ -620,11 +620,17 @@ impl Qwen3AudioModel {
 
         #[cfg(feature = "parity-trace")]
         {
+            // The checkpoint is the transformer's output, **before** the
+            // projector's `post_ln`.  `scratch.normed` is the wrong source
+            // here: `audio_projector` overwrites it with the post-LN
+            // values, so reporting it would compare the projector's
+            // *input* against a reference that stops at the transformer
+            // (`tools/oracle/search_asr/audio_oracle.py`).
             crate::parity_trace::report(crate::parity_trace::checkpoint(
                 "asr.after_transformer",
                 None,
                 &[hidden.tokens, self.config.hidden],
-                &scratch.normed,
+                &hidden.values,
             ));
             crate::parity_trace::report(crate::parity_trace::checkpoint(
                 "asr.projected",
@@ -2953,6 +2959,89 @@ mod tests {
             compute_log_mel(&[1.0e20]),
             Err(AsrAudioError::Invalid(_))
         ));
+    }
+
+    /// Reproduce the audio-tower parity trace against a real mmproj.
+    ///
+    /// This is intentionally ignored: it needs the Search-ASR mmproj
+    /// (1.2 GB in BF16) and a 16 kHz mono PCM16 WAV.  Run with
+    /// `--features parity-trace` and the paths in the environment; see
+    /// `tools/oracle/search_asr/README.md`.
+    ///
+    /// The three environment variables are:
+    ///
+    /// * `RMI_SEARCH_ASR_MMPROJ` -- the mmproj GGUF;
+    /// * `RMI_SEARCH_ASR_WAV` -- the 16 kHz mono PCM16 WAV;
+    /// * `RMI_SEARCH_ASR_COMPUTE` -- `cpu`, `auto` or `vulkan`.
+    ///
+    /// The last one is what makes the device path measurable: the tower
+    /// runs on the device, and the test reports how many submissions the
+    /// device made.  Under the strict Vulkan policy the count is checked,
+    /// so a device path that silently fell back to the host fails here.
+    #[cfg(feature = "parity-trace")]
+    #[test]
+    #[ignore = "requires RMI_SEARCH_ASR_MMPROJ and RMI_SEARCH_ASR_WAV"]
+    fn search_asr_audio_tower_trace() {
+        use crate::ops::audio::frontend::log_mel_windows_trimmed;
+
+        let policy = match std::env::var("RMI_SEARCH_ASR_COMPUTE").as_deref() {
+            Ok("vulkan") => crate::compute::ComputePolicy::Vulkan,
+            Ok("auto") => crate::compute::ComputePolicy::Auto,
+            Ok("cpu") | Err(_) => crate::compute::ComputePolicy::Cpu,
+            _ => panic!("expected cpu, auto or vulkan"),
+        };
+        let _scope = policy.configure_cli().unwrap();
+
+        if let Ok(trace) = std::env::var("RMI_PARITY_TRACE") {
+            let _ = std::fs::remove_file(&trace);
+        }
+        let mmproj = std::env::var("RMI_SEARCH_ASR_MMPROJ")
+            .expect("RMI_SEARCH_ASR_MMPROJ must point at the Search-ASR mmproj GGUF");
+        let wav = std::env::var("RMI_SEARCH_ASR_WAV")
+            .expect("RMI_SEARCH_ASR_WAV must point at a 16 kHz mono PCM16 WAV");
+        let source: Arc<dyn TensorSource> = Arc::from(
+            crate::format::ggufrs::open_model_source(
+                std::path::Path::new(&mmproj),
+                crate::format::ggufrs::ComponentRole::Mmproj,
+            )
+            .expect("open Search-ASR mmproj"),
+        );
+        let bytes = std::fs::read(&wav).expect("read Search-ASR parity WAV");
+        let samples = decode_pcm16_wav(&bytes).expect("decode Search-ASR parity WAV");
+        let windows = log_mel_windows_trimmed(&samples).expect("Search-ASR Mel windows");
+        let model = Qwen3AudioModel::from_source(source, Arc::new(ComputePool::new(1)))
+            .expect("load Search-ASR audio tower");
+        #[cfg(feature = "vulkan")]
+        let before = policy
+            .context()
+            .unwrap()
+            .map(|device| (device, device.compute_stats()));
+        let started = std::time::Instant::now();
+        let embeddings = model
+            .encode(&windows)
+            .expect("encode Search-ASR audio tower");
+        eprintln!("audio compute={policy:?} elapsed={:?}", started.elapsed());
+        #[cfg(feature = "vulkan")]
+        if let Some((device, initial)) = before {
+            let stats = device.compute_stats().since(initial);
+            eprintln!("audio device stats {stats:?}");
+            if policy == crate::compute::ComputePolicy::Vulkan {
+                // Every layer submits its attention and its projections,
+                // and the projector submits two more.  A device path that
+                // fell back to the host would submit nothing.
+                assert!(stats.submissions >= (model.config.layers * 7 + 6) as u64);
+            }
+        }
+        assert!(embeddings.tokens > 0);
+        assert_eq!(embeddings.dim, model.config().projection);
+        assert_eq!(embeddings.values.len(), embeddings.tokens * embeddings.dim);
+        eprintln!(
+            "search-asr audio trace: {} samples, {} windows, {} tokens, {} values",
+            samples.len(),
+            windows.len(),
+            embeddings.tokens,
+            embeddings.values.len()
+        );
     }
 
     #[derive(Default)]
