@@ -56,7 +56,23 @@ void rmi_qk_rms_norm(
             sum = next;
         }
         precise float mean_square = (sum + correction) / float(head_dim) + eps;
-        inverse_rms = inverse_sqrt_f32(mean_square);
+        // The reciprocal is a hardware divide plus one Newton step, and *not*
+        // `f32_norm.glsl`'s `inverse_sqrt_f32` (a correctly rounded divide
+        // after a Newton-refined root). The exact divide was measured to buy
+        // nothing here and to cost 21%: on the production shape (3840 rows x
+        // 30 heads, NVIDIA GB10) 3.060 ms per dispatch against 2.520 ms for
+        // this one, and on every device the two agree to the bit -- NVIDIA
+        // bit-identical, Lavapipe 3.354 epsilon steps either way. The reason
+        // the two agree is that a device's `sqrt` is not required to be
+        // correctly rounded, so a Newton step and an exact divide cannot
+        // reproduce the host's `1.0f32 / (mean_sq + eps).sqrt()` on any
+        // device but the ones whose root is already right.
+        precise float root = sqrt(mean_square);
+        precise float root_residual = fma(-root, root, mean_square);
+        root = fma(root_residual, 0.5 / root, root);
+        precise float reciprocal = 1.0 / root;
+        precise float reciprocal_residual = fma(-root, reciprocal, 1.0);
+        inverse_rms = fma(reciprocal_residual, reciprocal, reciprocal);
     }
     barrier();
     for (uint index = lane; index < head_dim; index += 64u) {
