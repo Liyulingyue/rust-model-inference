@@ -1190,6 +1190,58 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       - **需要复核 [`VULKAN.md`](VULKAN.md) 里那句「在生产规模下与 host 逐位一致」** ——
         那句话很可能**只在作者的 NVIDIA Ada Lovelace 架构机器上验过**，在别的设备上从未被检验过
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
+- [ ] **共享音频塔的尾部语义改了 ⇒ 现有 Qwen3-ASR / Qwen3-Omni 的验收要重跑** ——
+      Search-ASR（#355）把 qwen3a 音频塔的 mel 前端换成 Transformers Whisper 的
+      trimmed 版本（丢最后一帧、`1e-10` floor），并让卷积之后**只投影有效 token**
+      （`window_token_count`）⇒ **Qwen3-ASR-0.6B（`Verified`）与 Qwen3-Omni
+      （`Supported`）在尾部不满的音频上数值都会变**。
+      作者已在新语义上钉了测试（尾部 token 数、部分 chunk 只出有效行），oracle 只测了
+      **新模型**的音频塔。
+      同一个 PR 后来的 `475a687e` 又给**共享**的音频塔加了 Vulkan 路径（卷积/注意力/
+      线性层）⇒ 现有两个模型在 `--compute auto` 下**也会走设备**，数值又多一条轴
+      （同精度 CPU vs Vulkan 相对 RMSE ≈ 3.5e-5）。
+      **前端**那条轴已经结掉（2027-01-01）：前端**按协议分派**，
+      Qwen3-ASR-0.6B 的 mel 窗口与 main **逐字节相同** ⇒ §4.7 的验收记录继续有效。
+      **剩下的是设备路径**：Qwen3-Omni 那一侧连说明都没有。
+      **要做什么**：重跑这两个模型的**设备路径** oracle（真权重 + CLI/HTTP），
+      把新旧数值记进 `tools/oracle/`；超容差就连标注一起改。详见 TODO-119。
+- [ ] **共享音频塔的**设备路径**验收还没重跑** ——
+      #355 之后前端已**按协议分派**（`AsrProtocol::mel_windows`）：
+      Qwen3-ASR-0.6B 用上游 `Qwen3ASRFeatureExtractor` 那一版（与 main **逐字节
+      相同**，§4.7 那条 2.7e-4 的验收记录继续有效），Search-ASR 用 trimmed 那一版
+      ⇒ **前端**这条轴上的回归债已经结掉。
+      但同一个 PR 给**共享**的音频塔加了 Vulkan 路径（卷积/注意力/线性层）
+      ⇒ 现有两个模型在 `--compute auto` 下**也会走设备**，数值又多一条轴
+      （同精度 CPU vs Vulkan 相对 RMSE ≈ 3.5e-5）。
+      **要做什么**：重跑 Qwen3-ASR-0.6B 与 Qwen3-Omni 的**设备路径** oracle
+      （真权重 + CLI/HTTP），把新旧数值记进 `tools/oracle/`；超容差就连标注一起改。
+      详见 TODO-119。
+- [ ] **Search-ASR 的 search 工具循环没实现** ——
+      端到端那一半**已经补掉**（2027-01-01）：完整 63 GB 转换（Q8_0 主模型
+      32.5 GB + 音频 mmproj）、30B CLI、HTTP 两个入口（与 CLI 逐字相同）、
+      `--compute vulkan` 下音频塔走设备（答案与 CPU 逐字相同）——
+      结果记在 `tools/oracle/search_asr/validation.md`。
+      剩下的是**实现**：模型**会请求** web-search 工具，循环却没实现
+      （`asr/model.rs` 直接返回「the search tool loop is not implemented」）
+      ⇒ 一个叫 Search-ASR 的模型目前只能做**纯转写**（文档口径三处已经一致，
+      欠的是实现）。
+      **要做什么**：要么实现工具循环，要么把「只做转写」写进对外口径。详见 TODO-121。
+- [ ] **aarch64 上 debug profile 跑全量 lib 测试会 abort 整个进程** ——
+      仓库作者在 #355 的评审里报告（2026-12-16）：**aarch64 + debug profile** 跑全量
+      lib 测试会因 **NEON 未对齐访问**把整个测试进程 abort 掉 ⇒ **后面那些真实失败
+      全部看不到**；release-fast 正常。
+      ⇒ 本地默认的 `cargo test`（test profile = debug）在这台机器上**不可用**：
+      一次 abort 就抹掉整轮结果 ⇒ 「测试红了」与「测试崩了」分不清。
+      CI 也**盖不住**：`ci-suite.sh` 用的是 `cargo test --locked`（**debug** profile），
+      但它只跑在 x86 runner 上；aarch64 那档 job 是**交叉编译后在 qemu 上跑**
+      `scripts/ci-aarch64-suite.sh` 的**过滤名单** ⇒ **aarch64 的全量 lib 测试在
+      任何地方都没跑过**。
+      **未验证**：本次审阅**没有复现**（debug profile 全量编译与运行成本高），也**没有
+      定位到具体那一行**未对齐访问（`src/ops/kernel/f32/neon.rs` 的 `vld1q_f32` 与
+      `src/ops/kernel/f16/neon.rs` 的权重加载都在候选名单里）。
+      **要做什么**：① 复现并定位（拿到 abort 的栈）；② 改成 `read_unaligned` 或让
+      偏移保证对齐；③ 或把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进
+      CI 的 aarch64 job（作者的建议是**另开 PR**）。详见 TODO-122。
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；
       缺的是 **TTS 家族的「档位之间怎么排」**：这类模型的输出是波形，而帧数 / RMS /
@@ -5346,21 +5398,148 @@ host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
 `self.native_activations` 为真时写入（`src/vulkan/ops.rs` 的 SiLU 记录处）⇒ 而
 `enable_native_activations()` **当前只在测试里被调用** ⇒ **这条分支现在不可达**。
 
-**数值差异有三处**（启用后全部生效）：
-1. **真 `exp` 取代近似指数**（`silu_exponential` 的近似与真值有差）；
-2. 量化侧 `signed_scale == 2` 用 `roundEven`（**最近偶数**），而其余模式用
-   `nearest_int` / `round_away`；
-3. `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用**原生除法**，而不是
-   `divide_finite_normal`。
+**顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
+（原来只有 device 侧），两侧现在对称。
+### TODO-119: 共享音频塔的尾部语义改了 ⇒ 现有 Qwen3-ASR / Qwen3-Omni 的验收要重跑
 
-**为什么要紧**：native activations 的卖点是「不再为了量化而损失精度」，但它的实现
-**同时改了激活函数的数值** ⇒ 一旦在生产启用，**所有走该路径的模型的 SwiGLU 数值都会
-变**，逐位 oracle 记录随之失效，而这条变更与「激活不量化」这件事本身绑在一起，容易
-被当成同一件事而漏掉记录。
+**状态更新（2027-01-01）**：**这条已经结掉了**，而且是**用另一种方式**结的 ——
+不是「重跑了两个模型的验收」，而是**让两个模型的前端各自归自己所有**。
 
-**要做什么**：启用前重跑受影响模型的 oracle 对拍，并记下「native activations 与逐位
-参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
-事，数值后果不同）。
+**原来担心的是什么**：`AsrRuntime::transcribe_wav` 是仓库里唯一的 mel 入口，
+`AsrProtocol::detect` 把 `"qwen3vl"`（Qwen3-ASR-0.6B）判成 `Qwen3Asr`，
+而那个协议分支只换 prompt 构造与输出解析、**不换前端** ⇒ 0.6B 被顺手换成了
+trimmed 那一版。而两个上游的前端**根本不是同一件事**：
+
+| | 上游 | 尾部 | 帧数 |
+|---|---|---|---|
+| Qwen3-ASR | `Qwen3ASRFeatureExtractor` | 补到 30 s，末尾几帧是**零** | `ceil(n / hop)` |
+| Qwen3-Omni / Search-ASR | Transformers `WhisperFeatureExtractor` | **反射**尾部，**丢最后一帧** | `n / hop + 1` 减一帧 |
+
+实测同一段 PCM 上两者末帧差 3.7e-1 ~ 1.4（mel 归一化量级），且样本数不是
+hop 整数倍的长度里约 1/17 会让**音频 token 数**不同 ⇒ prompt 长度都变了。
+
+**怎么结的**：`AsrProtocol::mel_windows` 按协议分派前端 ——
+`Qwen3Asr` 用 `log_mel_windows`（`compute_log_mel_asr`，与上游逐位相同的那一版），
+`Qwen3Omni` 用 `log_mel_windows_trimmed`。
+⇒ **Qwen3-ASR-0.6B 的数字与 main 完全一致**（单测
+`each_protocol_uses_its_own_mel_front_end` 断言它的 mel 窗口与 main 的
+**逐字节相同**）⇒ §4.7 那条「与上游逐点对齐 2.7e-4」的验收记录**继续有效**，
+**不需要重跑**。
+
+**因此这一条下面写的「要做什么」已经不适用**：Qwen3-Omni 的多模态音频入口
+（`src/models/qwen3/omni.rs`）走的是 `log_mel_windows`（main 的那一版），
+**没有被这个 PR 改过** ⇒ Qwen3-Omni 的 `Supported` 标注不受影响。
+
+**教训**：**「共享路径改了」与「共享路径的某个模型被改了」是两件事** ——
+前者要问「谁的契约变了」，后者才是回归债。正确的做法是让前端**归协议所有**，
+而不是让一个模型的前端覆盖另一个模型的。
+
+**下面保留原始记录**（2026-12-16 审阅 PR #355 时查证）：
+
+**现状**：`src/models/qwen3/asr/mel_encoder.rs`
+的 `encode_convolution`（第 432 行起）在卷积之后**只投影有效 token**：
+`tokens = window_token_count(window)`（第 447 行），再把 `tokens` 传给
+`conv_out.project_f16_with_pool`。
+改之前是**投影全部 token**：窗口尾部不满时，padding 那一段也进了投影。
+
+同一个 PR 还把 **qwen3a 音频塔的 mel 前端**换成 Transformers Whisper 的 trimmed
+版本（`log_mel_windows_trimmed`）⇒ **Qwen3-ASR-0.6B 的前端被顺手改了**
+（这一条就是上面结掉的那件事）。
+
+**新语义是对的**（官方 transformers 的尾部规则；作者用
+`window_token_counts_match_the_transformers_tail_rule`、
+`partial_mel_chunks_emit_only_the_valid_conv_rows` 两个测试钉住，
+`tools/oracle/search_asr/validation.md` 里的 1.01 s / 1.50 s 尾部 fixture 也对上了）。
+
+**设备路径**（#355 的 `475a687e` 之后）：同一个 PR 又给**共享**的音频塔加了 Vulkan 路径
+（三层 conv 走共享的 `conv3d_tiled`，音频注意力与线性层走设备）⇒ **共享代码又多了一条
+会改数值的轴**：
+
+- 设备侧的卷积输入先按 **F16 舍入**再展开到 F32（CPU 路径不这么做）；
+- 设备注意力与 CPU 的 `full_attention_into` 累加顺序不同；
+- 作者在 Apple M4 上实测：**同精度 CPU vs Vulkan 的相对 RMSE ≈ 3.5e-5**（BF16/F16）
+  ⇒ 数值不同，但很小。
+
+⇒ 而这条路径是**共享**的：`--compute auto` / `vulkan` 下，**Qwen3-ASR 0.6B
+（`Verified`）与 Qwen3-Omni（`Supported`）的音频塔也会走设备** ⇒ 它们的验收记录
+同样要重跑；而文档里**只有 Search-ASR 那一行**写了这件事
+（`docs/develop/SUPPORTED_MODELS.md` 与 `docs/usage/search-asr.md`）。
+
+**剩下的一半（设备路径）仍未做**：Qwen3-ASR-0.6B 与 Qwen3-Omni 的
+**设备路径**验收记录还没有重跑。2027-01-01 这次只在 Search-ASR 侧实测了
+（`--compute vulkan` 下音频塔的 Transformer 走设备，1.199 s → 0.043 s，
+答案与 CPU 逐字相同），那两个共享模型的设备路径**没有**顺手测。
+⇒ 仍然要跑：真权重 + CLI/HTTP，CPU 与设备两条路径，把新旧数值记进
+`tools/oracle/`；如果差异超出容差，`Verified` / `Supported` 标注也要改。
+
+**触发时机**：Search-ASR 合并之后立刻 —— 这是共享路径的回归债，不能只算在新模型头上。
+
+### TODO-121: Search-ASR 的端到端验证欠账 + search 工具循环没实现
+
+**状态更新（2027-01-01）**：**端到端那一半已经做掉**（完整 63 GB 转换 +
+30B CLI/HTTP 端到端，CPU 与 Vulkan 两条路），结果记在
+`tools/oracle/search_asr/validation.md` 的「30B 端到端」一节。
+**剩下的是 search 工具循环**，那是**实现**，不是措辞。
+
+**原来欠的是什么**（2026-12-16 审阅 Search-ASR PR #355 时查证）：PR 自带的
+`tools/oracle/search_asr/validation.md` 写明：**完整 63 GB 转换、CLI/HTTP 生成、
+F16/Q8_0 mmproj 运行时、GPU 和 Search 工具循环都未验证**。
+
+**半成品的地方**：模型会**请求** web-search 工具，但循环没实现 ——
+`src/models/qwen3/asr/model.rs` 的 `parse_omni_model_output` 直接返回
+`"Search-ASR requested a web-search tool call; the search tool loop is not implemented"`。
+⇒ 一个叫 Search-ASR 的模型目前只能做**纯转写**。
+（文档口径已经一致 ✓：`docs/MODEL_LIST.md` 标「ASR（纯转写；搜索工具循环未实现）」，
+`docs/develop/SUPPORTED_MODELS.md` 的状态是 `Experimental`，`docs/usage/search-asr.md`
+第 7 行明说「本仓库不会伪造搜索结果」⇒ 欠的是**实现**，不是**措辞**。）
+
+**已经做掉的（2027-01-01）**：
+
+- **完整 63 GB 转换**：Q8_0 主模型 32,484,494,112 B（30.25 GiB，579 张量）
+  + 音频 mmproj 710,826,272 B（526 张量）；转换器流式读取，不需要把整个模型
+  放进内存。
+- **30B CLI 端到端**：37 prompt tokens / 20 audio tokens / 2 output tokens。
+- **30B HTTP 端到端**：`/v1/audio/transcriptions` 与
+  `/v1/audio/transcriptions_json` 两个入口，输出与 CLI **逐字相同**。
+- **Vulkan 端到端**：`--compute vulkan` 下音频塔的 Transformer 与 projector
+  走设备（1.199 s → 0.043 s），答案与 CPU **逐字相同**。
+  （解码器那一档是 **partial** 模式：MoE 解码器没有整条设备路径。）
+
+**还欠的**：要么实现 search 工具循环，要么在对外口径里明确「Search-ASR 在本仓库
+只做转写」（模型名可以保留，文档已经这么写了 —— 三处口径一致，
+`docs/MODEL_LIST.md` / `docs/develop/SUPPORTED_MODELS.md` / `docs/usage/search-asr.md`）。
+
+**触发时机**：Search-ASR 合并之后 —— 它是**欠账**，不是阻塞合并的问题。
+
+### TODO-122: aarch64 上 debug profile 跑全量 lib 测试会 abort 整个进程
+
+**现状**（2026-12-16，PR #355 上仓库作者的评审意见第 3 条）：在 aarch64 上用
+**debug profile** 跑全量 lib 测试，会因 **NEON 未对齐访问**触发**进程 abort**
+⇒ 后面那些真实失败全部看不到；**release-fast 正常**。
+
+**为什么要紧**：本地默认的 `cargo test`（test profile = debug）在这台机器上**不可用**
+—— 一次 abort 就把整轮结果抹掉 ⇒ 「测试红了」与「测试崩了」分不清 ⇒ 真实回归很容易
+被当成噪声放过。
+
+**CI 也盖不住**：`scripts/ci-suite.sh` 用的是 `cargo test --locked`（**debug** profile），
+但它只跑在 x86 runner 上；aarch64 那档 job 是**交叉编译后在 qemu 模拟器上**跑
+`scripts/ci-aarch64-suite.sh` 的**过滤名单**（只跑 aarch64-only 的那些测试模块）
+⇒ **aarch64 的全量 lib 测试在任何地方都没跑过**。
+
+**未验证**：本条**没有**在本次审阅里复现（debug profile 的全量编译与运行成本高），
+也**没有定位到**具体哪一行未对齐访问。候选：`src/ops/kernel/f32/neon.rs` 的
+`vld1q_f32` 权重/输入加载、`src/ops/kernel/f16/neon.rs` 的 F16 权重加载
+（`vld1q_u16` / `vld1q_f32`），以及 `src/models/embeddinggemma2/audio.rs` 里
+`std::ptr::read` 的那处卷积输入读取。
+
+**要做什么**：
+① 复现并定位（aarch64 + debug profile 跑全量 lib 测试，拿到 abort 的栈）；
+② 修掉未对齐访问（`read_unaligned`，或让偏移保证对齐）；
+③ 或者：把 aarch64 的全量 lib 测试固定在 release-fast，并把它接进 CI 的 aarch64 job
+（现在那档只跑过滤名单）；作者的**建议是另开 PR**。
+
+**触发时机**：aarch64 上有人第一次用 debug profile 跑全量测试时（也就是下次本地
+回归之前）—— 这条会让「跑一遍全量」这个动作本身失去意义。
 
 ### TODO-130: IQ1_M 和 IQ1_S 的贪心序列与参考不同
 

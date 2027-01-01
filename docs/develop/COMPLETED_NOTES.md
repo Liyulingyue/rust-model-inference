@@ -7252,6 +7252,131 @@ CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**
 `docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
 
+### 4.104 合并只看文本，所以「丢架构 / 丢测试 / 测试丢了属性」都得让机器对账；Search-ASR 的设备测试从 `#[ignore]` 改成「没有设备就跳过」
+
+两条一起结掉：TODO-120（架构表 / 白名单的漂移在旧分支合并时抓不到）与
+TODO-123（Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它）。
+
+**TODO-120 ⇒ `scripts/merge_drift_audit.py` + CI 作业 `merge-drift-audit`**
+
+合并 `codex/search-asr` 时三类损失都出现过，而且**都不是冲突**：
+
+- **架构表少一行**：架构名是分散在 `src/main.rs` 的 `dispatch_audio_arch`、
+  `src/app/server/mod.rs` 的后端选择、`docs/develop/SUPPORTED_MODELS.md` 的架构列里的
+  字符串；main 只改一处，旧分支的其它表不会自己长。
+- **同名测试只留一边**：两边落在同一个冲突块里。
+- **测试丢了属性**：冲突块共同前缀里的 `#[test]` 只能给一侧 ⇒ 另一侧的函数
+  **编译照过、一次都不跑**，没有任何信号。
+
+脚本对 base ref（本仓库默认 `origin/main`）对账两件事：base 在那几张表里提到过的每个
+架构名，这里仍然要提到；base 标了 `#[test]` 的每个函数，这里仍然要**带测试属性**地
+存在。故意丢弃的写进 `ALLOWED_DROPS` 并带理由（其它审计的 baseline 形态），baseline
+里已经不再发生的条目会被报成 stale。
+
+**门是真门（三种漂移各模拟一次）**：删掉 `src/app/server/mod.rs` 里 `"qwen3vl"` 的全部
+出现 ⇒ 报 `architecture 'qwen3vl' is in origin/main but not here`；摘掉一个测试的
+`#[test]` ⇒ 报 `is no longer marked as a test`；整段删掉一个测试函数 ⇒ 报
+`the test ... is gone`。本分支在合并后的干净状态是 0 架构丢弃、0 测试丢弃。
+
+**TODO-123 ⇒ 设备测试进 CI**
+
+`search_asr_moe_prefill_and_decode_use_device` 原来是
+`#[ignore = "requires Vulkan hardware"]`，而 CI 其实有 lavapipe ⇒ 这条路径可以静默
+烂掉。改成仓库里已有的写法（`operator_pipelines_are_shared`）：`enable_gpu()` 之后
+没有 Vulkan context 就 `eprintln!("no vulkan context; skip"); return;`，并给 vulkan job
+加一步在 lavapipe 上跑它——libtest 在过滤器匹配不到任何测试时也会成功，所以那一步用
+`test result: ok. 1 passed;` 断言它**真的跑了**。
+
+实测三种情形：Intel 核显（`prompt=14 decode=12 tokens=[4, 7, 7]`）、lavapipe（同上）、
+无设备（打印 `no vulkan context; skip`）——前两种通过、第三种跳过。TODO-123 的第 ③ 问
+（仓库里其它 `requires Vulkan hardware` 的 ignored 测试）现在只剩这一条，已改掉；
+`grep -rn "requires Vulkan hardware" src/` 为空。
+
+**教训一**：**git 合并的是文本，不是语义**。同名测试 + 共同前缀里的 `#[test]`
+会产出一个「能编译、永远不跑」的测试——这比丢掉测试更坏，因为它看起来还在。
+
+**教训二**：**属性归属是纯语义的事，文本上看不出来** ⇒ 只能机器对账：拿 base 的
+`#[test]` 集合去比这里的属性块，而不是比函数名在不在。
+
+**教训三**：**一条 `#[ignore]` 的设备测试等于零覆盖**，而 CI 往往已经有软件 ICD；
+「没有设备就 skip」比 `ignore` 好，因为它把「跑不跑」交给环境而不是交给人。
+
+**关联**：`scripts/merge_drift_audit.py`、`.github/workflows/ci.yml`
+（`merge-drift-audit` 作业与 vulkan job 的 Search-ASR 步骤）、
+`src/models/qwen3/trunk/tests.rs`（`search_asr_moe_prefill_and_decode_use_device`）。
+
+### 4.118 前端是**协议**的属性，不是运行时的属性：共享入口会把两个上游的语义混成一个
+
+审阅 `codex/search-asr` 时查到：`AsrRuntime::transcribe_wav` 是仓库里**唯一**的
+mel 入口，`AsrProtocol::detect` 把 `"qwen3vl"`（Qwen3-ASR-0.6B）判成
+`Qwen3Asr`，而那个协议分支只换 prompt 构造与输出解析、**不换前端** ⇒ 0.6B 与
+Search-ASR 共用了 trimmed 那一版前端。
+
+而两个上游的前端**根本不是同一件事**：
+
+| | 上游 | 尾部 | 帧数 |
+|---|---|---|---|
+| Qwen3-ASR | `Qwen3ASRFeatureExtractor` | 波形补到 30 s，末尾几帧看到**零** | `ceil(n / hop)` |
+| Qwen3-Omni / Search-ASR | Transformers `WhisperFeatureExtractor` | **反射**尾部 | `n / hop + 1` 再**丢掉最后一帧** |
+
+实测同一段 16 kHz PCM 上两者的差：
+
+| 样本数 | asr 有效帧 | trimmed 有效帧 | 末帧 max-abs 差 |
+|---:|---:|---:|---:|
+| 16000 | 100 | 100 | 3.73e-1 |
+| 16160 | 101 | 101 | 7.56e-1 |
+| 16500 | 104 | **103** | 1.41 |
+
+差在**末帧**，而 §4.7 已经量过末帧为何**影响每一行**（它经卷积与投影进到
+最后一块，再经注意力）。更要紧的是**帧数**：样本数不是 hop 整数倍的长度里，
+约 1/17 会让**音频 token 数**不同 ⇒ `<|audio_pad|>` 的个数不同 ⇒ **prompt
+长度**都变了。
+
+**教训一**：**「模型契约」不只是一份权重，还有它上游的那个特征提取器。**
+两个模型共用一段代码时，共用的不只是「算法」，还有**语义**；语义属于模型，
+不属于代码路径。
+
+**教训二**：**协议枚举必须带着它的语义一起分派**，不能只分派「输出怎么解析」。
+前端、prompt 形状、输出解析是同一个契约的三半。
+
+**教训三**：**共享路径的改动要按调用方逐个量**，不能只看新模型。
+这里新模型（Search-ASR）自己的前端是对的，错的是**它顺手改掉了别人家的**。
+
+**顺带查到的第二件事**：分支自带的对拍流程**已经不能跑**——
+`tools/oracle/search_asr/README.md` 让复现者跑的
+`search_asr_audio_tower_trace` 在 2ce85a2c（合并 main、换掉 `mel_encoder.rs`）
+里连同三个 `RMI_SEARCH_ASR_*` 环境变量一起丢了。libtest 对「过滤器没匹配到」
+也返回 ok ⇒ 那条命令**静默成功**，`validation.md` 里三张实测表无法复现。
+
+**第三件事**：`asr.after_transformer` 这个检查点**报错了量**——它报
+`scratch.normed`，而 `audio_projector` 已经把那个缓冲改写成 **post_ln** 的
+输出了 ⇒ 名字叫「Transformer 之后」，值却是「投影器的输入」；而参考实现取的是
+Transformer 之后、post_ln 之前。
+
+**教训四**：**检查点的名字不会自动保证它的内容对**。改共享代码时，
+被改掉的那个缓冲可能早已换了主人。
+
+三处一起修完之后的实测（真实 BF16 mmproj + torch 参考，CPU）：
+
+| WAV | `asr.after_transformer` 相对 RMSE | `asr.projected` 相对 RMSE | 门禁 |
+|---|---:|---:|---|
+| 1.00 s | 1.758e-4 | 2.373e-4 | 7/7 通过 |
+| 1.01 s | 2.883e-4 | 3.457e-4 | 8/8 通过 |
+| 1.50 s | 1.902e-4 | 2.624e-4 | 8/8 通过 |
+
+改之前那一版的 `asr.after_transformer` 相对 RMSE 是 **0.976**、cosine 0.55
+⇒ 门禁会**失败**；这说明「检查点报错了量」不是纸面问题，是门禁真的抓得到。
+
+30B Q8_0（32.5 GB）的端到端：CLI 与 HTTP 两个入口
+（`/v1/audio/transcriptions`、`/v1/audio/transcriptions_json`）输出逐字相同；
+`--compute vulkan` 下音频塔的 Transformer 走设备（1.199 s → 0.043 s），
+答案与 CPU 逐字相同。
+
+**关联**：`src/models/qwen3/asr/model.rs`（`AsrProtocol::mel_windows`）、
+`src/models/qwen3/asr/mel_encoder.rs`（`search_asr_audio_tower_trace` 与
+`asr.after_transformer` 检查点）、
+`tools/oracle/search_asr/{README.md,validation.md}`。
+
 ### 4.105 HTTP 与 CLI 的上限要分开写：Kandinsky ImageSR 的输出上限、单边尺寸、tile 数与请求超时
 
 TODO-091 说的是一件具体的事：`--image-upscale` 的 **HTTP** 端点只有输入侧的
