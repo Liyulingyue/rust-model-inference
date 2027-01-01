@@ -7848,3 +7848,44 @@ workgroup 覆盖更多 token ⇒ 权重被重读的次数减少 ⇒ 上一轮 `T
 
 **关联**：`shaders/glsl/fma_probe.comp`、`src/vulkan/ops/fma_peak.rs`、
 `shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops/bandwidth.rs`、§4.111 的 ⑦、§4.112。
+
+### 4.114 时间去哪了：**staging 占 70%，FMA 内层循环只占 30%**（+ `CHANNELS 128` 是负路）
+
+§4.113 把账改成「可能是内存系统」之后，还得知道**哪一段**在烧时间。这一节用**拆掉一段量一次**
+的办法把 stage1 的 0.116 s 拆开了（诊断版不产出正确数字，只看时间；代码已撤）。
+
+| 版本 | stage1 时间 | 吞吐 | 说明 |
+| --- | ---: | ---: | --- |
+| 完整 kernel | 0.116 s | 1.71 T MAC/s | 基线 |
+| 去掉 **X** 的 staging（留 W） | 0.071 s | 2.80 T | ⇒ X staging ≈ **0.045 s（39%）** |
+| 两个 staging 都去掉（只留 FMA 循环） | **0.035 s** | **5.67 T MAC/s** | ⇒ FMA 循环 **0.035 s（30%）**，是峰值的 **43%** |
+| ⇒ W staging（由 0.071 − 0.035 得出） | — | — | ≈ **0.036 s（31%）** |
+
+其它形状同样的结论：stage0 0.017→0.006（只留 FMA）、stage2 0.224→0.074、
+stage3 0.213→0.107、head（窄 tile）0.049→0.022。
+
+**读数**：
+
+* **内层循环本身在 5.67 T MAC/s = 峰值的 43%** ⇒ 它也不是满的（指令构成：每 `i` 16 个
+  `vec4 fma` + 4 次 `wreg` 读 + 4 次 `x` 读（`LDS.128`）+ 循环；`acc` 的 load/store 已在
+  §4.113 排掉）⇒ 剩下的是「每 64 个 MAC 要搬 80 字节共享内存」这件事（`x` 是 4 次
+  `LDS.128` = 64 B + `wreg` 16 B）⇒ 共享内存带宽的粗账是 `1.25 B/MAC`（见 §4.113 的
+  同一段算法）⇒ 若每 SM 的共享内存带宽是 128 B/周期，那这条流在 5.67 T MAC/s 时是
+  **7.1 TB/s**（48 SM × 128 B × 2.17 GHz = 13.3 TB/s）⇒ 还有余量，**但它已经不是 0**。
+* **staging 是 70%** ⇒ X 那条流 ≈ 12.4 GB / 0.045 s = **275 GB/s** ≈ DRAM 的 240 GB/s
+  （§4.113 量的）；W 那条流 ≈ 12.4 GB / 0.036 s = **344 GB/s** ≈ L2 的 460–600 GB/s
+  （权重 15.9 MB 放得进 L2）⇒ ⇒ **两条 staging 都是带宽受限**，这和 §4.113 的账对得上。
+* ⇒ ⇒ **速度往哪去**：要快就先**减少 staging 的流量**，不是改内层循环。
+  * **`CHANNELS 64 → 128`**（X 重读减半）：**负路** —— stage0 0.017→0.026、stage1
+    0.115→0.168、stage2 0.224→0.261、stage3 0.213→0.359（head 不变）⇒ 全线慢 15–70%。
+    原因大概是寄存器：累加器从 64 个 float 变 128 个 float（32 个 `vec4`）⇒ 占用率掉了
+    （共享内存也从 8 448 B 涨到 12 800 B ⇒ 每 SM 的 workgroup 数减半）。⇒ **「减流量」这条
+    方向对，但「加宽 tile」这个手法不行**（和 §4.111 的 tile 形状那轮一致）。
+  * 剩下的合法手段是**让同一条数据被更多 workgroup 共享在 L2 里**：例如把 workgroup 的
+    调度顺序改成让**同一 token 块的 6 个通道组**同时在场（`gl_WorkGroupID` 的映射已经
+    是 `x + y * NumWorkGroups.x`，要看 `row_dispatch` 把哪个维度放在 x 上）⇒ 这是下一轮
+    的第一个候选；第二个是 **`CHUNK`**（staging 的粒度：CHUNK 16→32 让每轮读更多元素，
+    每元素的分摊不变，但**barrier 次数减半**）。
+
+**关联**：`shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops.rs`（`Conv3dRuntime::forward`、
+`row_dispatch`、`CONV3D_CHANNELS`）、`docs/develop/COMPLETED_NOTES.md` §4.113、§4.112。
