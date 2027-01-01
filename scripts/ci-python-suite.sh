@@ -6,9 +6,16 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2026-12-29: `tools/` holds **127** test files and this script
-# covers **127** of them. The 13 that were missing before that date are in
+# Re-measured 2026-12-29: `tools/` held **127** test files and this script
+# covered **127** of them. The 13 that were missing before that date are in
 # now -- each one was run first, and all thirteen were green.
+#
+# Re-measured 2026-12-30 (Confucius4-T3PO and UniMerge): `tools/` holds **131** test files and this script
+# covers **131** of them. The two new
+# T3PO tests (`tools/converter/confucius4_t3po/test_convert.py`,
+# `tools/oracle/confucius4_t3po`) and the two new UniMerge tests
+# (`tools/converter/unimerge/test_convert.py`,
+# `tools/oracle/unimerge/test_verify.py`) were run first and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -24,7 +31,7 @@
 #   unittest found 371. `--import-mode=importlib` is required: several
 #   directories hold a `test_convert.py`, and the default import mode
 #   cannot import two modules with the same basename.
-# * the two **oracle** directories whose helpers use relative imports
+# * the **oracle** directories that use package imports
 #   (`from .oracle import ...`) also go to pytest: a relative import needs
 #   a package, and pytest imports them as `tools.oracle.<dir>.<module>`.
 # * the other **oracle** directories import their siblings by bare name
@@ -72,6 +79,7 @@ tools/converter/bge/test_convert_bge_visual.py
 tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
+tools/converter/confucius4_t3po/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dots_scribe/test_convert_dots_scribe.py
@@ -116,6 +124,7 @@ tools/converter/sophon_realtime/test_talker.py
 tools/converter/thx02/test_convert_thx02.py
 tools/converter/timestral/test_convert_timestral.py
 tools/converter/underdog_woof/test_convert_underdog_woof.py
+tools/converter/unimerge/test_convert.py
 tools/converter/unlimited_ocr/test_convert.py
 tools/converter/utils/test_bf16_q8_0.py
 tools/converter/utils/test_kquants.py
@@ -130,8 +139,8 @@ tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
 
-# The oracle directories whose helpers use **relative** imports (`from
-# .oracle import ...`). Those only resolve when the directory is imported as
+# Oracle tests using package imports. Relative imports (`from .oracle
+# import ...`) only resolve when the directory is imported as
 # a package, and `unittest discover -s <dir>` imports it as a *top level*
 # module -- so it fails with "attempted relative import with no known
 # parent package". pytest imports it as `tools.oracle.<dir>.<module>`, which
@@ -141,11 +150,13 @@ while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
 tools/oracle/abot_world_iris
+tools/oracle/confucius4_t3po
 tools/oracle/idol
 tools/oracle/motubrain2
 tools/oracle/shared
 tools/oracle/sophon_realtime
 tools/oracle/thx02
+tools/oracle/unimerge
 tools/oracle/wall_brain
 PYTEST_DIRS
 

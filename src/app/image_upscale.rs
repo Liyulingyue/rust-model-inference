@@ -1,6 +1,6 @@
 //! Image super-resolution CLI, plus the image codec used by HTTP.
 use super::CliOptions;
-use crate::models::diffusion::kandinsky_imagesr::{Model, Options};
+use crate::models::diffusion::kandinsky_imagesr::{Model, Options, OutputLimits};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
 use std::io::{Cursor, Read};
@@ -95,7 +95,11 @@ fn convert_to_srgb(image: &DynamicImage, icc_profile: &[u8]) -> Result<RgbImage,
     Ok(rgb)
 }
 
-pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String> {
+pub(super) fn decode(
+    bytes: &[u8],
+    options: Options,
+    limits: OutputLimits,
+) -> Result<RgbImage, String> {
     if bytes.len() > IMAGE_BYTES {
         return Err("Image exceeds the 16 MiB input limit".into());
     }
@@ -105,7 +109,7 @@ pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String>
         .into_decoder()
         .map_err(|e| e.to_string())?;
     let (width, height) = decoder.dimensions();
-    options.dimensions(width, height)?;
+    options.dimensions_within(width, height, limits)?;
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let profile = decoder
         .icc_profile()
@@ -138,9 +142,9 @@ pub fn run_cli(o: &CliOptions) -> Result<(), String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let options = params(o);
-    let image = decode(&bytes, options)?;
+    let image = decode(&bytes, options, OutputLimits::CLI)?;
     let _compute = o.compute_policy().configure_cli()?;
-    let rgb = load(o)?.upscale(&image, options)?;
+    let rgb = load(o)?.upscale(&image, options, OutputLimits::CLI, &|| false)?;
     super::write_png_atomically(out, &rgb, o.overwrite)?;
     println!(
         "Image super-resolution wrote {}x{} to {}",
@@ -191,7 +195,7 @@ mod tests {
                 encoder.set_icc_profile(profile.encode().unwrap()).unwrap();
             }
             encoder.write_image(input, 3, 1, color).unwrap();
-            let decoded = decode(&bytes, Options::default()).unwrap();
+            let decoded = decode(&bytes, Options::default(), OutputLimits::CLI).unwrap();
             assert_eq!(decoded.dimensions(), (3, 1));
             for (actual, expected) in decoded.into_raw().into_iter().zip(expected) {
                 assert!(
@@ -213,7 +217,7 @@ mod tests {
             let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
             encoder.set_icc_profile(profile).unwrap();
             encoder.write_image(&[192, 100, 64], 1, 1, Rgb8).unwrap();
-            let error = decode(&bytes, Options::default())
+            let error = decode(&bytes, Options::default(), OutputLimits::CLI)
                 .expect_err("an unusable ICC profile should reject the image");
             assert!(error.contains("ICC profile"), "{error}");
         }

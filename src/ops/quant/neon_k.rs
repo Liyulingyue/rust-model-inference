@@ -1026,6 +1026,11 @@ pub(crate) unsafe fn vec_dot_iq4_nl_q8k_neon(iq4nl_data: &[u8], q8k: &[BlockQ8K]
 /// apply to 8 groups of 32 values each.
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    vec_dot_q4k_q8k_neon_impl::<false>(q4k_data, q8k)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_q4k_q8k_neon_impl<const BLOCK: bool>(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
     let kmask1: u32 = 0x3f3f3f3f;
@@ -1092,7 +1097,7 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
             vmull_s16(vget_high_s16(bsums), vget_high_s16(mins)),
         );
         let min_sum = vaddvq_s32(min_prod);
-        // ggml accumulates the two terms into the running total as two
+        // The default kernel accumulates the two terms into the running total as two
         // separate operations, in this order:
         //
         //     sumf -= dmin * vaddvq_s32(prod);
@@ -1103,7 +1108,11 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
         // the same but rounds differently, and a one-ULP difference in
         // the SSM branch's out projection is enough to change the
         // quantized output.
-        total -= dmin * min_sum as f32;
+        total = if BLOCK {
+            (-dmin).mul_add(min_sum as f32, total)
+        } else {
+            total - dmin * min_sum as f32
+        };
 
         // --- Main dot product: 8 groups of 32 values ---
         let q4_ptr = q4k_data.as_ptr().add(boff + 16);
@@ -1133,7 +1142,11 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
         }
 
         let main_sum = vaddvq_s32(vaddq_s32(acc_low, acc_high));
-        total += d * main_sum as f32;
+        total = if BLOCK {
+            d.mul_add(main_sum as f32, total)
+        } else {
+            total + d * main_sum as f32
+        };
     }
 
     total
@@ -1501,6 +1514,11 @@ unsafe fn q5_group_dot<const G: i32>(
 /// share one 32-byte chunk, and the high bits are one 32-byte read.
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_q5k_q8k_neon(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    vec_dot_q5k_q8k_neon_impl::<false>(q5k_data, q8k)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_q5k_q8k_neon_impl<const BLOCK: bool>(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
     let nibble_mask = vdupq_n_u8(0x0F);
@@ -1587,7 +1605,10 @@ pub(crate) unsafe fn vec_dot_q5k_q8k_neon(q5k_data: &[u8], q8k: &[BlockQ8K]) -> 
             q5_group_dot::<7>(qh, chunk3, act, nibble_mask, zero32),
             scales[7],
         );
-        sums = vfmaq_n_f32(sums, vcvtq_f32_s32(vaddq_s32(acc_even, acc_odd)), d);
+        let lanes = vaddq_s32(acc_even, acc_odd);
+        if !BLOCK {
+            sums = vfmaq_n_f32(sums, vcvtq_f32_s32(lanes), d);
+        }
 
         // The minimum correction: the Q8_K block carries the activation sums
         // of its 16 half-groups, and each minimum covers two of them.
@@ -1601,7 +1622,12 @@ pub(crate) unsafe fn vec_dot_q5k_q8k_neon(q5k_data: &[u8], q8k: &[BlockQ8K]) -> 
         let prod2 = vmlal_s16(zero32, vget_low_s16(mins_hi), vget_low_s16(bsums_hi));
         let prod3 = vmlal_s16(zero32, vget_high_s16(mins_hi), vget_high_s16(bsums_hi));
         let sumi = vaddvq_s32(vaddq_s32(prod0, prod1)) + vaddvq_s32(vaddq_s32(prod2, prod3));
-        correction += dmin * sumi as f32;
+        let minimum = dmin * sumi as f32;
+        correction += if BLOCK {
+            d.mul_add(vaddvq_s32(lanes) as f32, minimum)
+        } else {
+            minimum
+        };
     }
 
     correction + vaddvq_f32(sums)
@@ -1771,7 +1797,7 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
 
 /// Fast NEON dotprod kernel for Q6_K × Q8_K.
 ///
-/// This is the canonical Q6_K order (transcribed as
+/// The default specialization uses the canonical Q6_K order (transcribed as
 /// [`crate::ops::quant::kquant_i32_first::vec_dot_q6k_q8k_i32_first`]):
 /// four f32 lanes with consecutive-element ownership, one fused
 /// multiply-add per block, and a `(s0+s1)+(s2+s3)` final reduction. It runs
@@ -1781,6 +1807,11 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
 /// GPU agrees with this kernel bit for bit.
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    vec_dot_q6k_q8k_neon_impl::<false>(q6k_data, q8k)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn vec_dot_q6k_q8k_neon_impl<const BLOCK: bool>(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
     let nibble_mask = vdupq_n_u8(0x0F);
@@ -1788,6 +1819,7 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> 
     let zero32 = vdupq_n_s32(0);
 
     let mut sums = vdupq_n_f32(0.0);
+    let mut total = 0.0;
 
     for (i, q8_block) in q8k.iter().enumerate() {
         let boff = i * BLOCK_Q6K_SIZE;
@@ -1857,10 +1889,60 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> 
             group!(2, 4);
             group!(3, 6);
         }
-        sums = vfmaq_n_f32(sums, vcvtq_f32_s32(vaddq_s32(acc_even, acc_odd)), d);
+        let lanes = vaddq_s32(acc_even, acc_odd);
+        if BLOCK {
+            total = d.mul_add(vaddvq_s32(lanes) as f32, total);
+        } else {
+            sums = vfmaq_n_f32(sums, vcvtq_f32_s32(lanes), d);
+        }
     }
 
-    vaddvq_f32(sums)
+    if BLOCK {
+        total
+    } else {
+        vaddvq_f32(sums)
+    }
+}
+
+/// Finish the integer dot before scaling each K block. Small differences
+/// between lane sums can otherwise flip the next Q8_K activation scale.
+pub(crate) fn block_projection(
+    weight: &crate::ops::kernel::Weight<'_>,
+    input: &[BlockQ8K],
+    output: &mut [f32],
+    first: usize,
+) -> bool {
+    use crate::core::tensor::GGMLType;
+    if !crate::ops::has_neon() || !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return false;
+    }
+    let (size, dot): (usize, unsafe fn(&[u8], &[BlockQ8K]) -> f32) = match weight.ggml_type {
+        GGMLType::Q4K => (BLOCK_Q4K_SIZE, vec_dot_q4k_q8k_neon_impl::<true>),
+        GGMLType::Q5K => (BLOCK_Q5K_SIZE, vec_dot_q5k_q8k_neon_impl::<true>),
+        GGMLType::Q6K => (BLOCK_Q6K_SIZE, vec_dot_q6k_q8k_neon_impl::<true>),
+        _ => return false,
+    };
+    let Some(bytes) = weight.kernel.weight_bytes() else {
+        return false;
+    };
+    let Some(stride) = input.len().checked_mul(size) else {
+        return false;
+    };
+    if stride == 0
+        || bytes.len() / stride < weight.n_out
+        || first > weight.n_out
+        || output.len() > weight.n_out - first
+    {
+        return false;
+    }
+    for (out, row) in output
+        .iter_mut()
+        .zip(bytes[first * stride..].chunks_exact(stride))
+    {
+        // SAFETY: checked full rows and dotprod above.
+        *out = unsafe { dot(row, input) };
+    }
+    true
 }
 
 #[cfg(test)]
@@ -2031,6 +2113,8 @@ mod tests {
                     (neon - expected).abs() <= tolerance,
                     "blocks={blocks}: {neon} != {expected}"
                 );
+                let reduced = unsafe { vec_dot_q6k_q8k_neon_impl::<true>(weights, input) };
+                assert!((reduced - expected).abs() <= tolerance);
                 assert!((dispatched - expected).abs() <= tolerance);
             }
         }
@@ -2122,6 +2206,8 @@ mod tests {
         }
         let neon = unsafe { vec_dot_q4k_q8k_neon(&block, &q8k) };
         let scalar = vec_dot_q4k_q8k_scalar(&block, &q8k);
+        let reduced = unsafe { vec_dot_q4k_q8k_neon_impl::<true>(&block, &q8k) };
+        assert!((reduced - scalar).abs() < 1e-3 * scalar.abs().max(1.0));
         let diff = (neon - scalar).abs();
         let rel = if scalar.abs() > 1e-3 {
             diff / scalar.abs()
@@ -2201,6 +2287,8 @@ mod tests {
         }
         let neon = unsafe { vec_dot_q5k_q8k_neon(&block, &q8k) };
         let scalar = vec_dot_q5k_q8k_scalar(&block, &q8k);
+        let reduced = unsafe { vec_dot_q5k_q8k_neon_impl::<true>(&block, &q8k) };
+        assert!((reduced - scalar).abs() < 1e-3 * scalar.abs().max(1.0));
         let diff = (neon - scalar).abs();
         let rel = if scalar.abs() > 1e-3 {
             diff / scalar.abs()

@@ -424,6 +424,14 @@ impl TextBackend {
     fn has_media_capabilities(&self) -> bool {
         self.media.is_some()
     }
+
+    fn supports_video(&self) -> bool {
+        self.media.is_some_and(|media| media.video)
+            || (self.mmproj.is_some()
+                && crate::models::hybrid::capabilities(self.source.as_ref())
+                    .video
+                    .is_some())
+    }
 }
 
 unsafe impl Send for TextBackend {}
@@ -2811,11 +2819,7 @@ fn build_text_from_source(
     // Snapshot the few metadata fields we need before moving `raw_source`
     // into the (optional) Phi3Source wrapper. Reading them through `&raw_source`
     // creates borrows that would otherwise block the move.
-    let arch: String = raw_source
-        .metadata("general.architecture")
-        .and_then(crate::MetaValue::to_string_val)
-        .map(str::to_string)
-        .unwrap_or_default();
+    let arch = crate::app::text::text_arch(raw_source.as_ref()).to_owned();
     if arch == "qwen4exp" && options.kv_format_explicit && options.kv_format != KvFormat::F32 {
         return Err("Qwen4 supports only --kv-cache f32".into());
     }
@@ -2888,6 +2892,14 @@ fn build_text_from_source(
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
     let mmproj = mmp.clone();
+    let unimerge = crate::models::unimerge::is_model(source.as_ref());
+    if unimerge {
+        crate::models::unimerge::validate_options(options, source.as_ref())?;
+    }
+    if let Some(projector) = mmproj.as_deref() {
+        // A CPU runtime construction error can otherwise become a 501 fallback.
+        crate::models::unimerge::validate_components(source.as_ref(), projector)?;
+    }
     let audio_mmproj = options
         .audio_mmproj
         .as_deref()
@@ -2997,6 +3009,7 @@ fn build_text_from_source(
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
+                || unimerge
                 || template_text
                 || wall_brain
                 || matches!(
@@ -3038,6 +3051,7 @@ fn build_text_from_source(
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
         jinja: options.jinja
             || media.is_some()
+            || unimerge
             || template_text
             || minicpmo
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
@@ -3534,6 +3548,10 @@ pub fn run_server() {
     };
     // The standalone server binary enters here without a literal --serve flag.
     options.serve = true;
+    if options.translate.is_some() {
+        eprintln!("Use POST /v1/translations to select a direction in server mode");
+        std::process::exit(2);
+    }
     if let Err(error) = reject_unsupported_server_modes(&options) {
         eprintln!("{error}");
         std::process::exit(2);
@@ -3578,7 +3596,7 @@ pub fn run_server() {
         element_invocation
             || voxcpm2
             || !options.image_upscale
-            || crate::app::text::is_template_text_arch(&crate::app::arch_of(source.as_ref()))
+            || crate::app::text::is_template_text_arch(crate::app::text::text_arch(source.as_ref()))
     });
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
@@ -3597,7 +3615,9 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let image_arch = source.as_deref().map(crate::app::arch_of);
+    let image_arch = source
+        .as_deref()
+        .map(|s| crate::app::text::text_arch(s).to_owned());
     if options.edgeinstant_voice.is_some()
         && image_arch.as_deref() != Some(crate::models::edgeinstant::ARCH)
     {
@@ -3950,13 +3970,11 @@ pub fn run_server() {
         ),
     };
     if let Some(text) = state.model.text_backend() {
-        if let Some(media) = text.media {
-            if media.audio {
-                router = router.merge(api::audio_routes(text.context_length));
-            }
-            if media.video {
-                router = router.merge(api::video_routes(text.context_length));
-            }
+        if text.media.is_some_and(|media| media.audio) {
+            router = router.merge(api::audio_routes(text.context_length));
+        }
+        if text.supports_video() {
+            router = router.merge(api::video_routes(text.context_length));
         }
     }
     if matches!(

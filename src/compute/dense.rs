@@ -309,7 +309,12 @@ impl DenseCpu<'_, '_> {
                     return Err("dense SiLU width must be nonzero".into());
                 }
                 for (gate, up) in gate.chunks_exact(width).zip(up.chunks_exact_mut(width)) {
-                    if this.approximate_silu {
+                    // The fast exponential can move a down-projection input across a Q8_K bin.
+                    if this.prepared.blockwise_k {
+                        for (&g, u) in gate.iter().zip(up) {
+                            *u *= crate::ops::silu_ggml(g);
+                        }
+                    } else if this.approximate_silu {
                         crate::ops::silu_mul_approx_inplace(gate, up);
                     } else {
                         crate::ops::silu_mul_inplace(gate, up);
