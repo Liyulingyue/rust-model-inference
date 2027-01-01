@@ -976,6 +976,31 @@ impl BarrierForm {
     }
 }
 
+/// Whether the projections of a shared group may overlap.
+///
+/// The barrier after a dispatch is not free: it drains the device, and the
+/// drain waits for every workgroup of the previous dispatch to retire
+/// (`vulkan_barrier_forms_cost_per_dispatch` measures 3.7-13.2 µs per
+/// barrier on an RTX 3060 Ti, the most on the widest shape). Two projections
+/// of one group read the same quantized activation and write disjoint
+/// outputs, so the barrier between them buys nothing -- dropping it lets
+/// their weight reads be in flight together.
+///
+/// **Off by default**: this is the switch that measures the win, and the
+/// default follows the measurement (TODO-149).
+///
+/// Read once: the hot path is a decode step.
+#[cfg(feature = "vulkan")]
+fn dense_defer_group_barrier() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_DEFER_GROUP_BARRIER")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
 /// Per-dispatch trace: what was bound and how big the grid was, in order.
 ///
 /// `RUST_GPU_DISPATCH_TRACE=1` only counts, which is enough to attribute time
@@ -9727,13 +9752,30 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         groups: impl IntoIterator<Item = (OperatorBindings, &'b [(ArenaRegion, usize, usize)])>,
     ) -> Result<(), VulkanError> {
+        // Which projection reuses the quantization the one before it wrote.
+        // A projection that does not reuse it quantizes again, and that
+        // overwrites the scratch the previous one is still reading -- so the
+        // barrier before it is load-bearing, not decorative.
+        let groups: Vec<_> = groups.into_iter().collect();
+        let mut shares = Vec::with_capacity(groups.len());
         let mut has_q8k = false;
         let mut has_block_q8 = false;
-        for (bindings, outputs) in groups {
+        for (bindings, outputs) in &groups {
             let format = bindings.weight_format(outputs.len())?;
             let prepared = bindings.weight_mode == GpuMatmulMode::Prepared;
             let q8k_format = prepared && format.uses_q8k_activation();
             let block_q8 = prepared && format.uses_block_q8_activation();
+            shares.push((q8k_format && has_q8k) || (block_q8 && has_block_q8));
+            has_q8k = q8k_format;
+            has_block_q8 = block_q8;
+        }
+        for (index, (bindings, outputs)) in groups.into_iter().enumerate() {
+            // Drop the barrier after this projection only when the next one
+            // reads the same bytes: the two then overlap, and the barrier
+            // after the last projection orders both of them. The projections
+            // write disjoint outputs, so nothing else depends on the order.
+            let next_reads_the_same_bytes = shares.get(index + 1).copied().unwrap_or(false);
+            let deferred = dense_defer_group_barrier() && next_reads_the_same_bytes;
             self.record_selected_weight_matmul_rows_inner(
                 commands,
                 bindings,
@@ -9748,11 +9790,9 @@ impl<'a> Qwen3Ops<'a> {
                 rows,
                 width,
                 None,
-                (q8k_format && has_q8k) || (block_q8 && has_block_q8),
-                false,
+                shares[index],
+                deferred,
             )?;
-            has_q8k = q8k_format;
-            has_block_q8 = block_q8;
         }
         Ok(())
     }
