@@ -55,8 +55,15 @@ also accounts for its separately rounded Q8_1 sum. Never substitute an original
 F32 checkpoint comparison for a same-weight quantized comparison.
 
 `--activation-contract auto|division|reciprocal` selects the Q8 activation
-rounding formula; `auto` follows the host kernel (`x86_64` AVX2+FMA uses
-`127/amax`, scalar/NEON/unknown hosts use `1/(amax/127)`).
+rounding formula. The formula is **the backend's, not the host's**: the
+device quantizer divides (`127/amax`, correctly rounded -- see
+`shaders/glsl/quantize_q8_0.comp`), the `x86_64` AVX2+FMA CPU kernel divides
+as well, and the scalar and `aarch64` NEON CPU kernels reciprocate
+(`1/(amax/127)`). `auto` therefore follows the backend under test, and
+`q8_contract.py` is the single place that decides it; `entries.py` records
+the contract each backend used in `entries.json`. The two formulas differ by
+one ULP on rare rounding boundaries (measured: one activation code in
+239,616), so a reference has to name its contract.
 
 `make_media.py` creates small deterministic image/video requests on that host.
 Video checks require FFmpeg/ffprobe and the official runtime's OpenCV decoder.

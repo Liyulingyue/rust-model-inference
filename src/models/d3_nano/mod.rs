@@ -8,39 +8,13 @@ use crate::models::d3_turbo::{self, Profile};
 use serde_json::Value;
 use std::path::Path;
 
-pub const ARCH: &str = "d3_nano";
-pub const MODEL_NAME: &str = "vllm-sr/d3.1-nano";
+pub const ARCH: &str = crate::models::d3_family::NANO_ARCH;
+pub const MODEL_NAME: &str = crate::models::d3_family::NANO_MODEL_NAME;
 
-fn read_json(path: &Path) -> Option<Value> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-}
-
+/// The contract check lives with the turbo one, so that the two stay mutually
+/// exclusive in one place instead of each one excluding the other.
 pub(crate) fn contract_matches(path: &Path) -> bool {
-    if !path.is_dir() || path.join("vela3_config.json").is_file() {
-        return false;
-    }
-    let Some(decision) = read_json(&path.join("decision_config.json")) else {
-        return false;
-    };
-    if decision["format_id"] != "d3-code-readout-v1"
-        || decision["attention_mode"] != "prefix_bidir"
-        || !decision["systemone"].is_null()
-        || decision["base_model"] != "Qwen/Qwen3.5-2B"
-    {
-        return false;
-    }
-    let Some(config) = read_json(&path.join("config.json")) else {
-        return false;
-    };
-    if config["model_type"] != "qwen3_5"
-        || config["text_config"]["hidden_size"].as_u64() != Some(2048)
-        || config["text_config"]["num_hidden_layers"].as_u64() != Some(24)
-    {
-        return false;
-    }
-    true
+    crate::models::d3_family::is_nano_contract(path)
 }
 
 pub fn matches_model(path: &Path) -> bool {
@@ -48,9 +22,22 @@ pub fn matches_model(path: &Path) -> bool {
 }
 
 pub(crate) fn validate_manifest(path: &Path) -> Result<(), String> {
+    // A converted GGUF carries its own identity -- the loader checks
+    // `general.architecture=d3_nano` before it gets here -- and it has no
+    // manifest to check. The manifest is the *directory's* credential, so
+    // the requirement is a directory one.
+    if !path.is_dir() {
+        return Ok(());
+    }
     let manifest_path = path.join("MODEL_MANIFEST.json");
     if !manifest_path.is_file() {
-        return Ok(());
+        // The manifest is what names the checkpoint, and the directory
+        // contract below is only a shape check: a directory that happens to
+        // carry a 2B Qwen3.5 config is not a d3.1-nano unless it says so.
+        return Err(
+            "d3.1-nano requires MODEL_MANIFEST.json with model_name=d3.1-nano and repo_id=vllm-sr/d3.1-nano"
+                .into(),
+        );
     }
     let data = std::fs::read(&manifest_path)
         .map_err(|error| format!("d3.1-nano MODEL_MANIFEST.json: {error}"))?;
@@ -161,6 +148,19 @@ mod tests {
         )
         .unwrap();
         assert!(!matches_model(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_manifest_is_an_explicit_error() {
+        let root = model_dir("no-manifest");
+        assert!(matches_model(&root));
+        let error = validate_manifest(&root).unwrap_err();
+        assert!(error.contains("MODEL_MANIFEST.json"), "{error}");
+        let error = Engine::load(&root, 1, ComputePolicy::Cpu, 8192)
+            .err()
+            .unwrap();
+        assert!(error.contains("MODEL_MANIFEST.json"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

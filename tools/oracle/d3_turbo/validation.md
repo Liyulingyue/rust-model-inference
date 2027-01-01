@@ -50,12 +50,16 @@ references use the independent external `gguf` dequantizer and the same official
 graph, with CPU activation rounding added explicitly; they do not call the Rust
 weight decoder. Q4_1 additionally models its separately rounded Q8_1 sum.
 
-The shared oracle selects the Q8 activation contract from the host kernel
-(`--activation-contract auto|division|reciprocal`): `x86_64` with AVX2+FMA uses
-`127/amax`, while the scalar and aarch64 NEON kernels use `1/(amax/127)`. The
-2026-11-14 x86_64 EPYC results below used the division contract and are
-unchanged; aarch64 reruns can differ by a single Q8 rounding-boundary code (see
-the d3.1-nano validation for the measured 1-in-239,616 boundary flip).
+The shared oracle selects the Q8 activation contract from the **backend under
+test** (`--activation-contract auto|division|reciprocal`), not from the host:
+the device quantizer divides (`127/amax`, correctly rounded), the `x86_64`
+AVX2+FMA CPU kernel divides as well, and the scalar and `aarch64` NEON CPU
+kernels reciprocate (`1/(amax/127)`). The 2026-11-14 `x86_64` EPYC results
+below used the division contract and are unchanged. On `aarch64` the CPU
+contract is the reciprocal one, so an `aarch64` rerun can differ by a single
+Q8 rounding-boundary code (see the d3.1-nano validation for the measured
+1-in-239,616 boundary flip), and a device run is compared against the
+contract it actually used -- `entries.json` records it per row.
 
 - Token IDs, positions, checkpoint order, shape and count: exact.
 - Floating arithmetic: `atol=5e-4`, `rtol=1e-4` at each checkpoint.

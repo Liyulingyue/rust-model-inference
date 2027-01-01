@@ -8,9 +8,13 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from q8_contract import default_q8_contract
 
 
 def post(port, route, request):
@@ -39,7 +43,7 @@ def main(args):
     for kind in args.formats:
         model=args.model if kind=="raw" else args.ggufs/f"{args.gguf_prefix}-{kind}.gguf"
         for compute in args.compute:
-            row=dict(format=kind,compute=compute,request=str(args.request),request_sha256=hashlib.sha256(args.request.read_bytes()).hexdigest())
+            row=dict(format=kind,compute=compute,activation_contract=default_q8_contract(compute),request=str(args.request),request_sha256=hashlib.sha256(args.request.read_bytes()).hexdigest())
             stem=args.out/f"{kind}-{compute}"
             if not model.exists():
                 row["error"]="missing model asset";rows.append(row)

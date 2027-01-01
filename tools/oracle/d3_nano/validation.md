@@ -102,6 +102,54 @@ codes in the d3.1-nano layer-0 projection fixture flipped a rounding boundary
 and produced a 0.00429 max-abs difference that was a reference-contract
 artefact, not a weight-decoding error. No threshold was changed.
 
+## Re-run on a discrete GPU (NVIDIA, aarch64) -- 2026-01-01
+
+The results above were taken on an Apple M4 (arm64). This section records a
+re-run on an NVIDIA GB10 (aarch64, unified memory) with the repository's own
+`.venv`, which is where the Q8 activation contract question matters: the
+`aarch64` NEON CPU kernels **reciprocate** while the device quantizer
+**divides**, so the two paths can differ on a rounding boundary.
+
+Weights came from ModelScope `vllm-sr/d3.1-nano` (snapshot `built_utc`
+`2026-11-12T16:10:00+00:00`); the three hashes this document records were
+checked and match:
+
+| File | SHA256 |
+| --- | --- |
+| `model.safetensors` | `93d72e7e2862a488b4950ecc668782cd2da48b196ee514ae1aa3c173fee2e4ef` |
+| `readout.safetensors` | `b7a500ca640cbb6d4b9a8862f9ccf5e4aa64f1d2169b9dc6b7fee3dbb4a8d971` |
+| `MODEL_MANIFEST.json` | `bae04993b12714284a0ea768cc4c5a682340a88c5da4bab1ba4aca4e655e2368` |
+
+The converter reproduced the recorded export size exactly:
+`models/d3.1-nano-q8_0.gguf` is 3 341 705 216 bytes, the size in the table
+above.
+
+**Raw directory (safetensors), `text.json`, 210 input tokens:**
+
+| Backend | sentiment (negative) | refund (noul) | quality (score) | usage |
+| --- | ---: | ---: | ---: | --- |
+| cpu | 0.9269268451905478 | 0.9884229099887386 | 0.5772948354310612 | 210/0 |
+| auto | 0.9269270957731829 | 0.9884228276010705 | 0.5772948211873381 | 210/0 |
+| vulkan (strict) | 0.9269267234306157 | 0.9884228713260370 | 0.5772985743127225 | 210/0 |
+
+The choices, the refusals and the usage match the M4 run (210/0, identical
+decisions), and the backend spread is 3e-7 -- the same order as the 3.4e-7
+recorded there.
+
+**Q8_0 GGUF, same request:** the CPU, `auto` and strict Vulkan runs are
+**bit-identical** -- every probability matches to the last bit. So on this
+model and this request the reciprocal CPU contract and the dividing device
+contract do not separate; the boundary flip is rare (1 in 239,616 activation
+codes), and it did not land here. That is a property of the data, not of the
+contracts being the same, which is why the oracle now names the contract it
+used instead of implying it from the host.
+
+**Not run here:** the oracle comparison itself (the F32/GGUF traces) needs the
+pinned official runtime with torch and transformers, which this machine's
+`.venv` does not carry; the numbers above are the product's own answers, not
+a comparison against the official graph. The M4 results above remain the
+oracle evidence.
+
 ## Results
 
 ### Isolated projections (weight decoding + shared CPU kernels)
