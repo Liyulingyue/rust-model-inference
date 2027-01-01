@@ -795,7 +795,7 @@
       "measurement": "Three interleaved rounds on the same host. Rust prefill/decode are from the normal Runtime55 path with timing-only instrumentation; upstream uses llama-completion --perf --no-warmup and llama-omni-cli with temporary timing-only instrumentation. Wall time includes model loading and teardown.",
       "notes": [
         "Use prefill/decode for inference comparison: Rust mmap loading and upstream model loading/teardown are not equivalent, and llama-omni-cli also initializes the audio sidecar.",
-        "Rust CPU Q4_K still uses scalar row dequantization in the prequantized fallback; upstream CPU uses NEON/Accelerate kernels.",
+        "Rust CPU Q4_K dot products use NEON on Apple Silicon; the remaining CPU gap is the Qwen3.5 MoE path processing one token at a time and calling prepare/matmul separately for each selected expert, preventing cross-token weight reuse.",
         "Rust Auto and strict Vulkan report backend=Vulkan and zero device-upload fallbacks, but session initialization and the Q4_K MoE/small-dispatch path remain slower than Metal.",
         "Auto uses the Vulkan backend with host shadow; strict Vulkan disables host state readback.",
         "llama-completion uses -n 14 and reports 13 decode runs; llama-omni-cli generates the 14-token answer plus EOS (15 eval runs)."
