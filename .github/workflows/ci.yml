@@ -799,7 +799,7 @@ jobs:
       # and holds on Lavapipe inside the tolerance: a device's `sqrt` is not
       # required to be correctly rounded (the host's is), the reciprocal RMS is
       # off by 1 ULP and the rotated pair stays within
-      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.118.
+      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.119.
       - name: Z-Image interleaved Q/K norm+RoPE agrees with the host chain on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

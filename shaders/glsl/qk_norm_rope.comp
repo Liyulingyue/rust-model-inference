@@ -45,7 +45,8 @@ void main() {
         pc.eps,
         pc.q_norm_word,
         pc.k_norm_word,
-        normalize
+        normalize,
+        true
     );
 
     uint half_dim = pc.head_dim / 2u;

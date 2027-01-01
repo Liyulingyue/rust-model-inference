@@ -7989,7 +7989,7 @@ slab 的索引、逐 token 的边界掩码（`x_in` 越界与 `y/z` 越界不是
 
 **关联**：`shaders/glsl/conv3d_tiled.comp`、§4.113、§4.114、§4.115。
 
-### 4.118 Intel 核显上 Z-Image 的 interleaved Q/K norm+RoPE 差 1 ULP：进位空间不是尺子，CI 上那条守卫从来没跑过
+### 4.119 Intel 核显上 Z-Image 的 interleaved Q/K norm+RoPE 差 1 ULP：进位空间不是尺子，CI 上那条守卫从来没跑过
 
 roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在 Intel 核显上真跑了并差 1 ULP，
@@ -8003,7 +8003,7 @@ roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
 `fma` 与除法的舍入（除法允许约 2.5 ULP），修正项本身会带进偏差。实测倒数 RMS
 `scale` 比 host 大 1 ULP，乘进归一化值后再经旋转的 `a*cos - b*sin` 相消，小的绝对误差
 在小输出上变成「好几个 ULP」。
-⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA GB10 上复核，见 §4.119）：
+⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA GB10 上复核，见 §4.120）：
 **NVIDIA 的 `sqrt` 同样不是正确舍入的**，而 llvmpipe（lavapipe）的**是** ⇒ ⇒ 于是
 「加一次 Newton 修正 + 精确除法」在 NVIDIA 上恰好复现 host 的
 `1.0f32 / (mean_sq + eps).sqrt()`，在 lavapipe 上反而偏离（`worst = 3.354` 步）。
@@ -8030,7 +8030,7 @@ reduction，本 PR 把共享部分提到 `shaders/glsl/qk_norm_common.glsl`，�
 `.github/workflows/ci.yml` 的 vulkan job 里显式加一步用 lavapipe 跑它。**2026-01-01
 复核**：lavapipe 上**不是**逐位，而是 `435146` 个值有差异、最坏 **3.354** 步（在 16 步
 窗口内 ⇒ 断言仍然成立，门仍然是真门）；原先记的「lavapipe 上 0 位差」是错的，已改。
-见 §4.119。
+见 §4.120。
 
 **教训一**：**「逐位一致」前面要写清哪台设备、哪个驱动**；SPIR-V 的浮点精度只到
 「若干 ULP」，把位相等当跨设备契约迟早会红，且红在别人机器上时很难复现。
@@ -8044,12 +8044,12 @@ CI 上永远是绿的，等于没有门；缩小形状的等价夹具才是让 C
 **关联**：`shaders/glsl/qk_norm_common.glsl`、`shaders/glsl/qk_norm_rope.comp`、
 `shaders/glsl/qk_norm_rope_interleaved.comp`、`src/models/diffusion/z_image/dit.rs`
 （`QK_NORM_EPSILON_STEPS` 与两条守卫）、`.github/workflows/ci.yml`（vulkan job）、
-`docs/develop/VULKAN.md`。 复核与更正见 §4.119。
+`docs/develop/VULKAN.md`。 复核与更正见 §4.120。
 
-### 4.119 在 NVIDIA GB10 上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
+### 4.120 在 NVIDIA GB10 上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
 
-§4.118 那条 TODO（「Q/K norm 着色器统一后需要在大算力机器上跑一遍 Z-Image」）在
-2026-01-01 于 NVIDIA GB10（aarch64）上复核完，三项待办都做了，另外**查出 §4.118 自己
+§4.119 那条 TODO（「Q/K norm 着色器统一后需要在大算力机器上跑一遍 Z-Image」）在
+2026-01-01 于 NVIDIA GB10（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
 记错了两处**。
 
 **设备**：NVIDIA GB10（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
@@ -8102,11 +8102,11 @@ max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 
 修正」在它上面恰好把根拉对，于是精确除法复现了 host 的
 `1.0f32 / (mean_sq + eps).sqrt()`），而 **llvmpipe 的 `sqrt` 是正确舍入的**（所以同一
 条链在它上面把本来对的根又推偏了 3.354 步）。⇒ ⇒ **没有任何一条倒数链能在所有设备
-上逐位**：host 链依赖正确舍入的 `sqrt`，而设备不保证 ⇒ ⇒ §4.118 的 16 步窗口
-**是必需的，不是权宜**（而 §4.118 把它归给了 Intel 一家，并且记成「lavapipe 上 0 位
+上逐位**：host 链依赖正确舍入的 `sqrt`，而设备不保证 ⇒ ⇒ §4.119 的 16 步窗口
+**是必需的，不是权宜**（而 §4.119 把它归给了 Intel 一家，并且记成「lavapipe 上 0 位
 差」—— 两处都已改）。
 
-**⑤ 决定：把共享实现的倒数换回硬件除法 + Newton**（= 归一化前内联的旧链）：
+**⑤ 决定：interleaved 的倒数换回硬件除法 + Newton**（= 归一化前内联的旧链）：
 
 - **精度不变**：NVIDIA 上仍**逐位**（`worst 0.000`），lavapipe 上仍是 **3.354** 步
   （窗口内）⇒ 与分支原状态**等价**，没有为速度牺牲任何东西；
@@ -8115,6 +8115,24 @@ max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 
   在成片层面**行为零变化**，只保留「一份拷贝」的结构收益；
 - ⇒ ⇒ **精确除法在这个 kernel 上是纯代价**（零精度收益 + 21% 耗时）⇒ 换掉。
 
+**⑥ 但只限 interleaved —— NeoX 那条链不能动**。归一化把两个 kernel 合成一份时，
+main 上这两个 kernel 用的**本来就不是同一条链**：NeoX 用 `inverse_sqrt_f32`
+（正确舍入的除法 + Newton 修正的根），interleaved 用内联的硬件除法 + Newton ⇒
+⇒ 合成一份就意味着要挑一条，而 ⑤ 的结论只对 interleaved 成立（它的用户是 Z-Image
+DiT 与 flung，守卫的容差窗口够宽）。
+
+**NeoX 的用户是 hy、nemotron_h、yue2、paddleocr_vl** ⇒ 挑硬件除法会让它们的 GPU
+输出动 1 ULP 级 ⇒ ⇒ **共享文件里保留两条链**（`rmi_qk_rms_norm` 多一个
+`exact_reciprocal` 参数：NeoX 走 `inverse_sqrt_f32`，interleaved 走硬件除法 +
+Newton），各自等于归一化前那一条 ⇒ ⇒ **共享的是累加与归一化循环（结构收益），
+倒数链各自保持**。
+
+**验证（零变化，逐位）**：临时探针跑 NeoX 的 device 输出（256 行 × 30 heads ×
+128 维，Q 与 K 各 65 万个 f32），在 main 与本分支上各跑一次并 dump ⇒ ⇒
+**两个 dump 逐字节相同**（7 864 320 字节，`cmp` 无差异）⇒ ⇒ **NeoX 路径一个 bit
+都没变**。⇒ ⇒ 「把 shader 归一」这件事对其它模型可以做到**零干扰**，只要归一时
+**不动各自的数值链**，只动重复的那部分（累加与归一化循环）。
+
 **教训四**：**「更精确的实现」要先证明它更精确**。正确舍入的除法听起来该更好，但
 「更精确的除法」作用在一个**已经被 Newton 修正改偏了的根**上时，只会更忠实地把偏差
 放大 —— 而 host 用的是没被修正的根 ⇒ ⇒ 正确舍入的除法 + 修正过的根 ≠ host 的
@@ -8122,9 +8140,9 @@ max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 
 
 **教训五**：**「设备 X 上逐位」不是「设备 Y 上也逐位」**，而**「某个设备上逐位」甚至
 不保证「另一个设备上逐位」** —— 这里连**同一个 kernel 的两条倒数链**都能在 NVIDIA 与
-lavapipe 上给出**相反**的匹配 ⇒ ⇒ 守卫的容差要按「误差的自然尺度」定（§4.118 的教训
+lavapipe 上给出**相反**的匹配 ⇒ ⇒ 守卫的容差要按「误差的自然尺度」定（§4.119 的教训
 二），别按某台机器的位数定。
 
-**关联**：`shaders/glsl/qk_norm_common.glsl`（倒数链）、`src/models/diffusion/z_image/dit.rs`
-（两条守卫、`QK_NORM_EPSILON_STEPS`）、§4.118、`docs/usage/z-image.md`（GPU 与 CPU 的
+**关联**：`shaders/glsl/qk_norm_common.glsl`（两条倒数链）、`src/models/diffusion/z_image/dit.rs`
+（两条守卫、`QK_NORM_EPSILON_STEPS`）、§4.119、`docs/usage/z-image.md`（GPU 与 CPU 的
 PSNR 基线）、`docs/develop/VULKAN.md`。

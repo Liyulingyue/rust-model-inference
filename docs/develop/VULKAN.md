@@ -524,7 +524,7 @@ MoltenVK 路径是正确性后端，不宣称比 4-thread CPU 更快。
   比对**不是逐位**：设备的 `sqrt` 不保证正确舍入（host 是），倒数 RMS 差 1 ULP，
   经旋转的减法相消后逐值差异被放大；守卫因此用
   `16 × f32::EPSILON × 成对幅值` 作线（实测最坏 3.354，NVIDIA 与 lavapipe 同值），
-  缩小形状的同一守卫在 lavapipe 上跑进 CI。见 `COMPLETED_NOTES.md` §4.118 与 §4.119。
+  缩小形状的同一守卫在 lavapipe 上跑进 CI。见 `COMPLETED_NOTES.md` §4.119 与 §4.120。
 - **GPU 与 CPU 的「数学等价」写法差 1 ulp 也会破坏位对齐（Q8_0 量化倒数）**：CPU
   `quantize_q8_0_into` 用 `1.0 / scale`，shader 曾用 `divide(127.0, amax)` —— 数学等价
   但差 1 ulp，恰好把乘积从 tie（-20.5）挪成非 tie，round-to-even 分叉到 -21。修复：

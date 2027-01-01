@@ -63,7 +63,8 @@ void main() {
         pc.eps,
         pc.q_norm_word,
         pc.k_norm_word,
-        normalize
+        normalize,
+        false
     );
 
     // Interleaved: one lane per adjacent (cos, sin) pair. `head_dim / 2` lanes

@@ -1163,8 +1163,8 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       2026-12-31 把 `qk_norm_rope.comp` 与 `qk_norm_rope_interleaved.comp` 的 norm 体
       抽到共享的 `shaders/glsl/qk_norm_common.glsl`（interleaved 之前自己内联了倒数
       Newton），守卫改成 `16 × f32::EPSILON × pair_norm` 的容差（见
-      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.118）。
-      **2026-01-01 在 NVIDIA GB10 上复核完**（见 §4.119），三项待办都做了，另外**查出
+      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.119）。
+      **2026-01-01 在 NVIDIA GB10 上复核完**（见 §4.120），三项待办都做了，另外**查出
       这条记录自己的两处错**：
       ① **吞吐**：共享实现里 `divide_finite_normal` 的 23 次整数移位循环**不是可忽略**
       ——生产形状（3840 行 × 30 heads）下每次 dispatch **3.060 ms**，换成硬件除法 +

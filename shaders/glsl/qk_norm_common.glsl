@@ -14,8 +14,16 @@
 //
 // The reduction is serial on purpose: the serial Kahan-style sum is what keeps
 // the device's result equal to the host's `rms_norm_inplace`, and that parity
-// is worth far more than the throughput of a parallel reduction. `f32_norm.glsl`
-// documents what `inverse_sqrt_f32` does and does not guarantee.
+// is worth far more than the throughput of a parallel reduction.
+//
+// The *reciprocal* is deliberately not shared: each kernel keeps the chain it
+// had before, so neither one's numbers move. The NeoX kernel keeps
+// `f32_norm.glsl`'s `inverse_sqrt_f32` (a correctly rounded divide after a
+// Newton-refined root) because hy, nemotron_h, yue2 and paddleocr_vl read
+// that kernel; the interleaved one keeps the hardware divide plus one Newton
+// step it had, which is 21% faster per dispatch (measured) and no less
+// accurate. `f32_norm.glsl` documents what a device's `sqrt` does and does
+// not guarantee for the operators that do use it.
 
 shared float inverse_rms;
 
@@ -29,6 +37,11 @@ float rmi_norm_weight(uint kind, uint index, uint q_norm_word, uint k_norm_word)
 //
 // `normalize` is uniform across the workgroup (it is a property of the kind),
 // so the barriers below stay in uniform control flow.
+//
+// `exact_reciprocal` picks the reciprocal chain: `true` is the NeoX kernel's
+// own (`inverse_sqrt_f32`), `false` the interleaved one (a hardware divide
+// plus one Newton step). Both are uniform across the workgroup -- they come
+// from the push constants -- so the branch stays in uniform control flow.
 void rmi_qk_rms_norm(
     uint base,
     uint kind,
@@ -36,7 +49,8 @@ void rmi_qk_rms_norm(
     float eps,
     uint q_norm_word,
     uint k_norm_word,
-    bool normalize
+    bool normalize,
+    bool exact_reciprocal
 ) {
     if (!normalize) {
         return;
@@ -56,23 +70,29 @@ void rmi_qk_rms_norm(
             sum = next;
         }
         precise float mean_square = (sum + correction) / float(head_dim) + eps;
-        // The reciprocal is a hardware divide plus one Newton step, and *not*
-        // `f32_norm.glsl`'s `inverse_sqrt_f32` (a correctly rounded divide
-        // after a Newton-refined root). The exact divide was measured to buy
-        // nothing here and to cost 21%: on the production shape (3840 rows x
-        // 30 heads, NVIDIA GB10) 3.060 ms per dispatch against 2.520 ms for
-        // this one, and on every device the two agree to the bit -- NVIDIA
-        // bit-identical, Lavapipe 3.354 epsilon steps either way. The reason
-        // the two agree is that a device's `sqrt` is not required to be
-        // correctly rounded, so a Newton step and an exact divide cannot
-        // reproduce the host's `1.0f32 / (mean_sq + eps).sqrt()` on any
-        // device but the ones whose root is already right.
-        precise float root = sqrt(mean_square);
-        precise float root_residual = fma(-root, root, mean_square);
-        root = fma(root_residual, 0.5 / root, root);
-        precise float reciprocal = 1.0 / root;
-        precise float reciprocal_residual = fma(-root, reciprocal, 1.0);
-        inverse_rms = fma(reciprocal_residual, reciprocal, reciprocal);
+        if (exact_reciprocal) {
+            // The NeoX kernel's own chain: a correctly rounded divide after a
+            // Newton-refined root.
+            inverse_rms = inverse_sqrt_f32(mean_square);
+        } else {
+            // The interleaved kernel's own chain: a hardware divide plus one
+            // Newton step. The exact divide (`f32_norm.glsl`'s
+            // `inverse_sqrt_f32`) was measured to buy nothing here and to cost
+            // 21%: on the production shape (3840 rows x 30 heads, NVIDIA GB10)
+            // 3.060 ms per dispatch against 2.504 ms for this one, and on
+            // every device the two agree to the bit -- NVIDIA bit-identical,
+            // Lavapipe 3.354 epsilon steps either way. The reason the two
+            // agree is that a device's `sqrt` is not required to be correctly
+            // rounded, so a Newton step and an exact divide cannot reproduce
+            // the host's `1.0f32 / (mean_sq + eps).sqrt()` on any device but
+            // the ones whose root is already right.
+            precise float root = sqrt(mean_square);
+            precise float root_residual = fma(-root, root, mean_square);
+            root = fma(root_residual, 0.5 / root, root);
+            precise float reciprocal = 1.0 / root;
+            precise float reciprocal_residual = fma(-root, reciprocal, 1.0);
+            inverse_rms = fma(reciprocal_residual, reciprocal, reciprocal);
+        }
     }
     barrier();
     for (uint index = lane; index < head_dim; index += 64u) {
