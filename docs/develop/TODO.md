@@ -1078,7 +1078,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       2379 passed / 1 failed / 371 ignored），**失败集合逐轮完全相同**；
       两个记录在案的测试与两条回归测试 **5/5 轮全绿**。那唯一一条失败是
       `z_image::dit::gpu_interleaved_qk_norm_rope_…` —— 在 Intel 核显上它真跑了并差
-      1 ULP，是**另一条**新问题（已结案，见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.104），
+      1 ULP，是**另一条**新问题（已结案，见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.118），
       不是 flaky。CI 侧：vulkan job 里
       「全量 vulkan 套件」那一步是 2026-12-12 的 #367（`539d7ccf`）加的
       （`.github/workflows/ci.yml:558`），从那以后 **6 轮该 job 全绿**。
@@ -1161,26 +1161,26 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       并发测试**用的，而集成 job 一次要跑**几十个二进制**、每个都要真权重 ⇒ 那一步
       的门槛是别的（权重、显存、机器时间），与本条无关。
 
-- [ ] **Z-Image 的 Q/K norm 着色器统一之后，只在 Intel 核显与 lavapipe 上验过，
+- [x] **Z-Image 的 Q/K norm 着色器统一之后，只在 Intel 核显与 lavapipe 上验过，
       需要在一台大算力机器上跑一遍 Z-Image** ——
       2026-12-31 把 `qk_norm_rope.comp` 与 `qk_norm_rope_interleaved.comp` 的 norm 体
       抽到共享的 `shaders/glsl/qk_norm_common.glsl`（interleaved 之前自己内联了倒数
       Newton），守卫改成 `16 × f32::EPSILON × pair_norm` 的容差（见
-      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.104）。
-      **已验的只有合成夹具**（不需要权重）：Intel 核显上生产 3840 行与缩小 256 行
-      均通过（最坏 3.354 步），lavapipe 上 0 位差。**没验的有三件**：
-      ① **吞吐**：共享实现里多了 `divide_finite_normal` 的 23 次整数移位循环
-      （原来是一次硬件除法加两步 Newton），以及 `precise` 挡住了 FMA 融合——
-      每个 workgroup 只有 lane 0 跑这段，推断可忽略，但**没有实测**；
-      ② **成片**：守卫是纯合成夹具，真权重下 Z-Image 整条链与逐位 host 参考的差异
-      没有量过（扩散多步会把微小差异放大成完全不同的轨迹，只能对 CPU 参考比）；
-      ③ **别的设备**：容差是按 Intel 的 1 ULP 尺差定的，在独显（NVIDIA L20 一类）上
-      到底是逐位还是也落在窗口内，没量过。
-      **待办**：在一台有独显 / 大算力的机器上：① 跑一遍 Z-Image 生成并与 CPU 参考比
-      （相对误差 / 成片对比），② 量一下新旧 shader 的单步耗时 A/B，③ 跑
-      `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 看最坏步数。
-      若吞吐实测有可测回退，把 lane 0 的倒数换成硬件除法 + Newton（并记下因此放弃的
-      跨设备位一致性）。
+      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.118）。
+      **2026-01-01 在 NVIDIA GB10 上复核完**（见 §4.119），三项待办都做了，另外**查出
+      这条记录自己的两处错**：
+      ① **吞吐**：共享实现里 `divide_finite_normal` 的 23 次整数移位循环**不是可忽略**
+      ——生产形状（3840 行 × 30 heads）下每次 dispatch **3.060 ms**，换成硬件除法 +
+      Newton 是 **2.504 ms**，慢 **21%**（端到端 < 0.3%，量不出来）。**已按本条的预案
+      把它换掉**；换掉后精度不变（NVIDIA 仍逐位、lavapipe 仍 3.354 步），且整链成片
+      与归一化前**逐字节相同**（md5 相同）⇒ 这次改动在成片层面行为零变化。
+      ② **成片**：真权重下 Z-Image 整条链在 GPU 上跑通（40.7 s），与 CPU 参考（658 s）
+      的成片 PSNR **30.87 dB**、luma 相关 0.9885（与别的主机记的 33.34 / 32.08 dB
+      同量级）。
+      ③ **别的设备**：NVIDIA GB10 上两条守卫**逐位一致**（`worst 0.000`）。
+      **顺带更正**：① 「lavapipe 上 0 位差」是错的 —— 实测 **3.354** 步（在 16 步窗口内，
+      门仍然是真门）；② 根因不是 Intel 一家 —— **NVIDIA 的 `sqrt` 也不正确舍入**，
+      llvmpipe 的才是 ⇒ ⇒ **没有任何倒数链能在所有设备上逐位**，16 步窗口是必需的。
 
 - [ ] **波形输出模型的量化档没有可复核的验收判据，只能看「帧数 + RMS」** ——
       文本 LM 侧不缺判据（仓库有逐位 / 数值容差口径，ArkTTS 还有按格式分档的容差）；

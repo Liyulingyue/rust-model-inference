@@ -891,9 +891,10 @@ jobs:
       # Z-Image's fused interleaved Q/K norm + RoPE: production shape needs a
       # real accelerator (the arena is past Lavapipe's maxStorageBufferRange),
       # so the guard was always skipped here. The reduced 256-row fixture fits
-      # and holds on Lavapipe to the bits; on Intel's integrated graphics the
-      # device `sqrt` is off by 1 ULP and the rotated pair stays within
-      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.104.
+      # and holds on Lavapipe inside the tolerance: a device's `sqrt` is not
+      # required to be correctly rounded (the host's is), the reciprocal RMS is
+      # off by 1 ULP and the rotated pair stays within
+      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.118.
       - name: Z-Image interleaved Q/K norm+RoPE agrees with the host chain on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
