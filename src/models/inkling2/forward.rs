@@ -691,11 +691,15 @@ impl<'m, 'a> Session<'m, 'a> {
             )?;
         }
         rms_norm_inplace(&mut ff, &layer.ffn_norm, cfg.eps);
-        // Router scores decide which experts run. Use the shared dot product
-        // with independent SIMD accumulators for the long F32 rows.
+        // Router scores decide which experts run. The reference computes the
+        // router with `ggml_mul_mat`, whose F32 dot is ggml's four-accumulator
+        // `ggml_vec_dot_f32`, and a one-ULP difference here is enough to flip
+        // the expert selection. The router therefore uses that order instead
+        // of the shared F32 dot, the same choice the hy_simulmt MoE router
+        // makes.
         let mut scores = if let Some(rows) = layer.router.kernel.f32_slice() {
             rows.chunks_exact(cfg.width)
-                .map(|row| dot_f32(row, &ff, cfg.width))
+                .map(|row| crate::ops::dot::dot_f32_ggml(row, &ff, cfg.width))
                 .collect()
         } else {
             self.project(&layer.router, &ff)?

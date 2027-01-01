@@ -1,3 +1,4 @@
+import fcntl
 import os
 import tempfile
 import unittest
@@ -6,11 +7,24 @@ from unittest.mock import Mock, patch
 
 from tools.converter.majorana_1.convert import (
     LLAMA_CPP,
+    _acquire_lock,
     export,
     quantize_command,
     verify_quantizer,
     verify_quantizer_sources,
 )
+
+
+def _lock_is_free(path: Path) -> bool:
+    """Whether the publish lock can be taken right now."""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
 
 
 class QuantizeTest(unittest.TestCase):
@@ -78,6 +92,7 @@ class PublicationTest(unittest.TestCase):
         (self.root / "config.json").write_text("{}")
         self.output = self.root / "model.gguf"
         self.staging = self.root / ".model.gguf.staging"
+        self.lock = self.root / ".model.gguf.lock"
 
     def test_existing_staging_is_preserved(self, checkpoint, exporter):
         self.staging.mkdir()
@@ -86,7 +101,7 @@ class PublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "staging path"):
             export(self.root, self.output, self.root, "bf16", 1, None)
         self.assertEqual(previous.read_bytes(), b"previous")
-        self.assertFalse((self.root / ".model.gguf.lock").exists())
+        self.assertTrue(_lock_is_free(self.lock))
 
     @patch("tools.converter.majorana_1.convert.subprocess.run")
     @patch("tools.converter.majorana_1.convert.check_export")
@@ -100,7 +115,7 @@ class PublicationTest(unittest.TestCase):
             export(self.root, self.output, self.root, "bf16", 1, None)
         self.assertEqual(self.output.read_bytes(), b"other")
         self.assertFalse(self.staging.exists())
-        self.assertFalse((self.root / ".model.gguf.lock").exists())
+        self.assertTrue(_lock_is_free(self.lock))
 
     @patch("tools.converter.majorana_1.convert.subprocess.run")
     @patch("tools.converter.majorana_1.convert.check_export")
@@ -111,4 +126,23 @@ class PublicationTest(unittest.TestCase):
         check.assert_called_once_with(candidate, "template", "bf16", {})
         self.assertEqual(self.output.read_bytes(), b"gguf")
         self.assertFalse(self.staging.exists())
-        self.assertFalse((self.root / ".model.gguf.lock").exists())
+        self.assertTrue(_lock_is_free(self.lock))
+
+    @patch("tools.converter.majorana_1.convert.subprocess.run")
+    @patch("tools.converter.majorana_1.convert.check_export")
+    def test_a_lock_file_left_by_a_killed_export_does_not_block(self, check, run, checkpoint, exporter):
+        # The advisory lock is what blocks a second export. The file itself
+        # survives a crash, so it must not be read as "an export is running".
+        self.lock.write_text("999999")
+        candidate = self.staging / "export.gguf"
+        run.side_effect = lambda *args, **kwargs: candidate.write_bytes(b"gguf")
+        export(self.root, self.output, self.root, "bf16", 1, None)
+        self.assertEqual(self.output.read_bytes(), b"gguf")
+        self.assertTrue(_lock_is_free(self.lock))
+
+    def test_a_running_export_blocks_a_second_one(self, checkpoint, exporter):
+        lock_fd = _acquire_lock(self.output)
+        self.addCleanup(os.close, lock_fd)
+        with self.assertRaisesRegex(ValueError, "already publishing"):
+            export(self.root, self.output, self.root, "bf16", 1, None)
+        self.assertFalse(self.staging.exists())

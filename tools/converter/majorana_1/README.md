@@ -9,8 +9,10 @@ shards with `--resume`. Every partial shard records the source-manifest and
 decoder SHA-256 in its safetensors metadata. Resume rejects shards from a
 different manifest or decoder, discards trailing shards that contain an
 incomplete expert layer or dense-phase tensors, and restarts from the last
-complete layer. The lock is an advisory `flock`, so a killed process does not
-leave a lock that blocks the next run.
+complete layer. The materialization lock and the publish lock are advisory
+`flock`s, so a killed process does not leave a lock that blocks the next
+run. The lock files stay behind on purpose: only the advisory lock decides
+whether an export is running.
 
 The materialized checkpoint must contain the full dense tensor contract plus
 all 24 expert banks. The GGUF exporter checks architecture metadata, tokenizer

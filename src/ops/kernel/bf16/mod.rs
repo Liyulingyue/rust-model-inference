@@ -22,9 +22,13 @@ pub mod neon;
 pub mod neon_q8;
 pub mod scalar;
 
-// Reduce the four independent F64 lanes in the same order as the scalar
-// reference, then add the scalar tail. SIMD wide kernels call this too so
-// their results stay bit-identical to `dot_wide`.
+// Reduce the four independent F64 lanes, then add the scalar tail.
+//
+// The lanes are summed as `dot_wide` sums them, and the SIMD wide kernels
+// call this too, so the SIMD dispatch stays bit-identical to the scalar
+// `dot_wide` fallback. This is *not* the order of `scalar::dot_bf16`: that
+// one accumulates every element into a single F64 lane, so the two differ
+// in the last bits.
 pub(super) fn finish_wide_dot(sums: [f64; 4], weight_tail: &[u8], input_tail: &[f32]) -> f32 {
     let mut sum = sums.iter().sum::<f64>();
     for (w, &x) in weight_tail.chunks_exact(2).zip(input_tail) {
@@ -77,6 +81,15 @@ impl<'a> BF16Kernel<'a> {
             weight,
             activation: ActivationMode::RoundedBf16Wide,
         }
+    }
+
+    /// Whether the projection accumulates in the four independent F64 lanes.
+    ///
+    /// The wide path sums the products in F64, the plain one in F32, and
+    /// the two disagree in the last bits. A caller that has to pick one
+    /// contract per model asks for it here.
+    pub(crate) fn wide_accumulation(&self) -> bool {
+        self.activation == ActivationMode::RoundedBf16Wide
     }
 
     /// Round activations to BF16 before the normal projection dispatch.

@@ -85,11 +85,16 @@ The pinned Inkling 2 graph clips channel-scaled vectors with a denominator
 of `max(norm, threshold)`. Adding an epsilon to the norm shrank vectors near
 the threshold. Correcting clipping alone still left BF16 at 5/6. The revised
 BF16 projection rounds activations to BF16, then widens the product sums to
-F64. The NEON and AVX2 wide kernels keep the scalar reference's four
-independent F64 lanes and reduction order, so the SIMD dispatch is bitwise
-identical to the scalar `dot_wide` fallback. The F32 router uses the shared
-vector dot product and the selected expert scores are summed in F64 before
-normalization.
+F64. The NEON and AVX2 wide kernels keep the scalar `dot_wide` reference's
+four independent F64 lanes and reduction order, so the SIMD dispatch is
+bitwise identical to the scalar fallback. The wide accumulation is opt-in
+per architecture: `inkling2_loop` uses it, and the legacy `inkling2` runtime
+keeps the F32 accumulation that its own record
+([`../inkling2/validation.md`](../inkling2/validation.md)) pinned against the
+reference trace. The F32 router uses ggml's four-accumulator
+`ggml_vec_dot_f32` order, because a one-ULP difference in the router is
+enough to flip the expert selection, and the selected expert scores are
+summed in F64 before normalization.
 
 Intermediate captures on the first prompt token show how rounding affects
 the loop. During diagnosis, the BF16 expert input at visit 0 had a relative

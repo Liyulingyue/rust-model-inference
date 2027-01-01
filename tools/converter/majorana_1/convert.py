@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -247,6 +248,27 @@ def _clean_staging(staging: Path) -> None:
     staging.rmdir()
 
 
+def _acquire_lock(output: Path) -> int:
+    """Take an advisory lock that the kernel releases even after SIGKILL.
+
+    The lock file stays behind on purpose. Only the advisory lock says that
+    an export is running, so an export that was killed leaves no permanent
+    block behind, and the file itself is never unlinked while the lock is
+    held: removing it would let a second process create a new file and
+    lock that one instead.
+    """
+    lock = output.with_name(f".{output.name}.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise ValueError(f"Another export is already publishing {output}") from exc
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    return fd
+
+
 def export(source: Path, output: Path, llama_cpp: Path, outtype: str, threads: int,
            quantizer: Path | None) -> None:
     if threads < 1:
@@ -264,15 +286,9 @@ def export(source: Path, output: Path, llama_cpp: Path, outtype: str, threads: i
     template = (source / "chat_template.jinja").read_text(encoding="utf-8")
     config = json.loads((source / "config.json").read_text(encoding="utf-8"))
     output.parent.mkdir(parents=True, exist_ok=True)
-    lock = output.with_name(f".{output.name}.lock")
-    try:
-        lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise ValueError(f"Another export is already publishing {output}") from exc
+    lock_fd = _acquire_lock(output)
     with ExitStack() as cleanup:
-        cleanup.callback(lock.unlink, missing_ok=True)
-        with os.fdopen(lock_fd, "w") as handle:
-            handle.write(str(os.getpid()))
+        cleanup.callback(os.close, lock_fd)
         if output.exists() or output.is_symlink():
             raise ValueError(f"Output already exists: {output}")
         staging = output.with_name(f".{output.name}.staging")

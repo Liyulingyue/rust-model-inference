@@ -142,12 +142,29 @@ fn dimensions(
     }
 }
 
+/// The BF16 projection contract of one architecture.
+///
+/// `inkling2_loop` (Majorana 1) accumulates the projection in the wide F64
+/// lanes, which the real-weight replay needed to stay inside the reference
+/// tolerance. The legacy `inkling2` runtime keeps the F32 accumulation that
+/// its validation record pinned against the reference trace
+/// (`tools/oracle/inkling2/validation.md`), so the wide path stays opt-in
+/// per architecture instead of moving the published legacy numbers.
+fn bf16_kernel<'a>(arch: &str, bytes: &'a [u8]) -> crate::ops::kernel::bf16::BF16Kernel<'a> {
+    if arch == ARCH {
+        crate::ops::kernel::bf16::BF16Kernel::with_wide_accumulation(bytes)
+    } else {
+        crate::ops::kernel::bf16::BF16Kernel::with_rounded_input(bytes)
+    }
+}
+
 fn weights<'a>(
     source: &'a dyn TensorSource,
     name: &str,
     width: usize,
     rows: usize,
     experts: Option<usize>,
+    arch: &str,
 ) -> Result<Vec<Weight<'a>>, String> {
     let info = source
         .tensor_info(name)
@@ -183,9 +200,7 @@ fn weights<'a>(
                 Weight::from_f32_bytes(bytes, width, rows).expect("shape and size checked")
             } else if ty == GGMLType::BF16 {
                 Weight {
-                    kernel: Box::new(
-                        crate::ops::kernel::bf16::BF16Kernel::with_wide_accumulation(bytes),
-                    ),
+                    kernel: Box::new(bf16_kernel(arch, bytes)),
                     ggml_type: ty,
                     n_in: width,
                     n_out: rows,
@@ -324,7 +339,7 @@ impl<'a> Model<'a> {
         }
         let w = cfg.width;
         let linear = |name: &str, i, o| -> Result<Weight<'a>, String> {
-            Ok(weights(source, name, i, o, None)?.remove(0))
+            Ok(weights(source, name, i, o, None, arch)?.remove(0))
         };
         let small = |name: &str, dims: &[usize]| {
             load_f32_tensor(
@@ -474,6 +489,7 @@ impl<'a> Model<'a> {
                     w,
                     cfg.inner * 2,
                     Some(cfg.experts),
+                    arch,
                 )?,
                 down: weights(
                     source,
@@ -481,6 +497,7 @@ impl<'a> Model<'a> {
                     cfg.inner,
                     w,
                     Some(cfg.experts),
+                    arch,
                 )?,
             });
         }
@@ -495,5 +512,18 @@ impl<'a> Model<'a> {
             output_query: small("output_res_query.weight", &[w])?,
             output_norm: small("output_norm.weight", &[w])?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bf16_kernel, ARCH, LEGACY_ARCH};
+
+    /// The wide BF16 accumulation is opt-in per architecture: the loop
+    /// runtime needs it, the legacy runtime keeps the pinned F32 contract.
+    #[test]
+    fn wide_bf16_accumulation_is_opt_in_per_architecture() {
+        assert!(bf16_kernel(ARCH, &[]).wide_accumulation());
+        assert!(!bf16_kernel(LEGACY_ARCH, &[]).wide_accumulation());
     }
 }
