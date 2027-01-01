@@ -53,3 +53,17 @@ cargo run --release --bin rust-model-inference -- \
 
 - [QWEN3_ASR](../develop/QWEN3_ASR.md) — audio encoder 实现与 conv2d 布局发现
 - [SUPPORTED_MODELS](../develop/SUPPORTED_MODELS.md) — 各 ASR 型号的状态矩阵
+
+## 6. Search-ASR（qwen3vlmoe）
+
+同一条 `--audio` 入口也支持 `qwen3vlmoe` + audio-only `qwen3a` 的
+[Search-ASR](search-asr.md)。它使用 Qwen3-Omni 的 ChatML 提示词（音频在前、
+自然语言指令在后），`--prompt` 在该协议下表示**用户指令**而不是 system prompt。
+搜索工具循环未实现；详见 [Search-ASR 用法](search-asr.md)。
+
+> **两个协议的前端不同**：Qwen3-ASR-0.6B 用上游 `Qwen3ASRFeatureExtractor`
+> 的那一版（波形补到 30 s、末尾几帧是静音、帧数 `ceil(n / hop)`），
+> Qwen3-Omni / Search-ASR 用 Transformers `WhisperFeatureExtractor` 的那一版
+> （反射尾部、丢掉最后一帧）。**Qwen3-ASR-0.6B 的数字没有变**，仍是与上游
+> 逐点对齐（音频嵌入相对 L2 2.7e-4）的那一版，见
+> [QWEN3_ASR.md](../develop/QWEN3_ASR.md) §4.7 与 §0。

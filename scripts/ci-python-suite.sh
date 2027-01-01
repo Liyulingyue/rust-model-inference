@@ -6,18 +6,12 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2026-12-29: `tools/` held **127** test files and this script
-# covered **127** of them. The 13 that were missing before that date are in
-# now -- each one was run first, and all thirteen were green.
-#
-# Re-measured 2026-12-31 (Confucius4-T3PO, UniMerge and Majorana 1): `tools/` holds **133** test files and this script
-# covers **133** of them. The two new
-# T3PO tests (`tools/converter/confucius4_t3po/test_convert.py`,
-# `tools/oracle/confucius4_t3po`) and the two new UniMerge tests
-# (`tools/converter/unimerge/test_convert.py`,
-# `tools/oracle/unimerge/test_verify.py`) were run first and passed. The two
-# Majorana 1 converter tests (`tools/converter/majorana_1/test_convert.py`,
-# `test_materialize.py`) are in the list now and passed.
+# Re-measured 2027-01-01: `tools/` holds **135** test files and this script
+# covers **135** of them. The two Search-ASR tests
+# (`tools/converter/search_asr/test_convert_search_asr.py`,
+# `tools/oracle/search_asr/test_compare_trace.py`) and the two Majorana 1
+# converter tests (`tools/converter/majorana_1/test_convert.py`,
+# `tools/converter/majorana_1/test_materialize.py`) were run first and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -119,6 +113,7 @@ tools/converter/pivo/test_convert_pivo.py
 tools/converter/pjit/test_convert_pjit.py
 tools/converter/qwen4exp/test_convert.py
 tools/converter/qwen_drive/test_convert_qwen_drive.py
+tools/converter/search_asr/test_convert_search_asr.py
 tools/converter/sensenova_loop/test_convert.py
 tools/converter/sensenova_u1/test_convert_sensenova_u1.py
 tools/converter/sophon_realtime/test_bundle.py
@@ -157,6 +152,7 @@ tools/oracle/abot_world_iris
 tools/oracle/confucius4_t3po
 tools/oracle/idol
 tools/oracle/motubrain2
+tools/oracle/search_asr
 tools/oracle/shared
 tools/oracle/sophon_realtime
 tools/oracle/thx02

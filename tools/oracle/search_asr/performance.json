@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-16",
+  "device": "Apple M4, macOS arm64, MoltenVK",
+  "profile": "release-fast, vulkan, parity-trace compiled, trace output disabled",
+  "fixture": "parity-1s.wav",
+  "scope": "One audio tower encode per process, after model load and mel, including device weight uploads. No decoder.",
+  "cpu_threads": 1,
+  "timings_ms": {
+    "BF16": {"cpu": 2013.837, "vulkan": 751.279, "auto": 766.904},
+    "F16": {"cpu": 1560.912, "vulkan": 802.230, "auto": 805.613},
+    "Q8_0": {"cpu": 383.746, "vulkan": 444.962, "auto": 447.051}
+  },
+  "vulkan_submissions_per_encode": 230,
+  "auto_backend": "Vulkan hybrid",
+  "reference": {"implementation": "audio_oracle.py, torch CPU, BF16 source expanded to F32", "encode_window_ms": 135.935}
+}

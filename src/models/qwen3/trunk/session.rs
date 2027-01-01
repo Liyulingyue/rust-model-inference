@@ -494,6 +494,26 @@ impl Qwen3DeviceCache {
 }
 
 impl<'model> Qwen3Session<'model> {
+    pub(super) fn new_asr_moe(model: &'model Qwen3Model, capacity: usize) -> Result<Self, String> {
+        let policy = ComputePolicy::legacy();
+        policy.check_build()?;
+        if policy == ComputePolicy::Vulkan && crate::ops::scalar_mode() {
+            return Err("Search-ASR Vulkan requires non-scalar execution".into());
+        }
+        let mut session = Self::new_with_compute(
+            model,
+            capacity,
+            KvFormat::F16,
+            KvLifecycle::Ephemeral,
+            ComputePolicy::Cpu,
+        )?;
+        if policy != ComputePolicy::Cpu && cfg!(feature = "vulkan") {
+            session.compute_policy = policy;
+            session.enable_projection_offload(policy, 1)?;
+        }
+        Ok(session)
+    }
+
     /// Offload projections while keeping the host decoder's KV, bias and RoPE semantics.
     /// Unlike resident decode, this also supports dense trunks with Q/K/V biases.
     pub(crate) fn new_with_projection_compute(
@@ -1231,6 +1251,8 @@ impl<'model> Qwen3Session<'model> {
                     &layer.w_up,
                     &layer.w_down,
                 ]
+                .into_iter()
+                .take(if layer.moe_router.is_some() { 4 } else { 7 })
                 .map(|weight| {
                     if weight_only {
                         LinearBinding::weight_only(weight)
@@ -1523,13 +1545,23 @@ impl<'model> Qwen3Session<'model> {
             if let Some(processor) = logits_processor.as_mut() {
                 processor(&mut self.scratch.logits, &generated_tokens);
             }
+            let t_sample = Instant::now();
             let token_id = sample_token(&self.scratch.logits, options.temperature)?;
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                4,
+                t_sample.elapsed().as_nanos() as u64,
+            );
             if model.tokenizer.eos_id() == Some(token_id)
                 || model.tokenizer.special_token_id("im_end") == Some(token_id)
             {
                 break;
             }
+            let t_push = Instant::now();
             let text = decoder.push(token_id);
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                5,
+                t_push.elapsed().as_nanos() as u64,
+            );
             let keep_going = on_token.as_mut().is_none_or(|callback| callback(&text));
             if !text.is_empty() {
                 rendered_tokens.push(text);
@@ -1555,6 +1587,10 @@ impl<'model> Qwen3Session<'model> {
 
             self.prefill(&decode_input, 1, true)?;
             decode_duration += eval_started.elapsed();
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                6,
+                eval_started.elapsed().as_nanos() as u64,
+            );
         }
 
         #[cfg(feature = "parity-trace")]
