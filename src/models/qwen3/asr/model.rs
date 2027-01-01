@@ -6,7 +6,9 @@ use crate::models::qwen3::asr::mel_encoder::{
     validate_qwen3a_source, AudioEmbeddings, Qwen3AudioModel,
 };
 use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input, Qwen3Model};
-use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows_trimmed, AsrAudioError};
+use crate::ops::audio::frontend::{
+    decode_pcm16_wav, log_mel_windows, log_mel_windows_trimmed, AsrAudioError,
+};
 use crate::prompt::{append_qwen_assistant_prefix, append_qwen_message_tokens};
 use std::fs::File;
 use std::io::Read;
@@ -135,6 +137,37 @@ enum AsrProtocol {
 }
 
 impl AsrProtocol {
+    /// The mel front end this protocol's upstream uses.
+    ///
+    /// The two protocols feed **different** feature extractors, so the front
+    /// end is part of the protocol, not a detail of the runtime:
+    ///
+    /// * `Qwen3Asr` uses the upstream's `Qwen3ASRFeatureExtractor`: the
+    ///   waveform is padded to thirty seconds and the STFT runs over that,
+    ///   so the frames near the end see **silence** and the frame count is
+    ///   `ceil(n / hop)`.  That is `compute_log_mel_asr`, and it is
+    ///   bit-identical to the upstream extractor (QWEN3_ASR.md §4.7).
+    /// * `Qwen3Omni` uses the Transformers `WhisperFeatureExtractor`: the
+    ///   **last** STFT frame is dropped and the floor is `1e-10`.  That is
+    ///   `compute_log_mel_trimmed`.
+    ///
+    /// Sharing one front end between them changes the numbers of whichever
+    /// model does not own it: the two differ in the last mel frame
+    /// (measured 3.7e-1 to 1.4 in the normalized scale) and, for the audio
+    /// lengths whose sample count is not a multiple of the hop, in the
+    /// **number of audio tokens** -- which changes the prompt length.
+    fn mel_windows(
+        &self,
+        samples: &[f32],
+    ) -> Result<Vec<crate::ops::audio::frontend::MelWindow>, AsrAudioError> {
+        match self {
+            Self::Qwen3Asr => log_mel_windows(samples),
+            Self::Qwen3Omni => log_mel_windows_trimmed(samples),
+        }
+    }
+}
+
+impl AsrProtocol {
     fn detect(decoder: &Qwen3Model, audio_source: &dyn TensorSource) -> Result<Self, AsrError> {
         match decoder.config().architecture.as_str() {
             "qwen3vl" | "qwen3" => Ok(Self::Qwen3Asr),
@@ -246,7 +279,7 @@ impl AsrRuntime {
         let t0 = std::time::Instant::now();
         let samples = decode_pcm16_wav(wav).map_err(map_audio_error)?;
         let t1 = std::time::Instant::now();
-        let windows = log_mel_windows_trimmed(&samples).map_err(map_audio_error)?;
+        let windows = self.protocol.mel_windows(&samples).map_err(map_audio_error)?;
         let t2 = std::time::Instant::now();
         eprintln!(
             "    [asr-timing] audio: {} mel windows for {} samples",
@@ -778,6 +811,79 @@ mod tests {
         assert_eq!(
             default_omni_instruction(None),
             "Transcribe the audio into text."
+        );
+    }
+
+    /// Each protocol owns its mel front end, and the two are **not** the
+    /// same numbers.
+    ///
+    /// The Qwen3-ASR extractor pads the tail with silence and counts
+    /// `ceil(n / hop)` frames; the Whisper extractor the Omni family uses
+    /// reflects the tail and drops the last frame.  Sharing one of them
+    /// changes the other model's numbers -- and, for the audio lengths whose
+    /// sample count is not a multiple of the hop, the **number of audio
+    /// tokens**, which changes the prompt length (QWEN3_ASR.md §4.7 records
+    /// why the last frame reaches every row).
+    ///
+    /// The first two assertions are the regression guard: the Qwen3-ASR
+    /// protocol must produce **byte-identical** mel windows to the ones
+    /// `main` produced, because that is the front end `main` validated
+    /// against the upstream (`compute_log_mel_asr`, bit-identical to the
+    /// upstream feature extractor, QWEN3_ASR.md §4.7).
+    #[test]
+    fn each_protocol_uses_its_own_mel_front_end() {
+        // A length whose sample count is not a multiple of the hop: the two
+        // front ends disagree on the frame count there.
+        let samples: Vec<f32> = (0..16500).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+
+        let asr = AsrProtocol::Qwen3Asr
+            .mel_windows(&samples)
+            .expect("the Qwen3-ASR front end");
+        let omni = AsrProtocol::Qwen3Omni
+            .mel_windows(&samples)
+            .expect("the Qwen3-Omni front end");
+
+        // The Qwen3-ASR protocol keeps `main`'s front end, bit for bit.
+        let upstream = log_mel_windows(&samples).expect("the upstream ASR front end");
+        assert_eq!(asr.len(), upstream.len());
+        for (actual, expected) in asr.iter().zip(upstream.iter()) {
+            assert_eq!(actual.frames, expected.frames);
+            assert_eq!(actual.valid_frames, expected.valid_frames);
+            assert_eq!(actual.values, expected.values);
+        }
+
+        // The Omni protocol keeps the trimmed one.
+        let trimmed = log_mel_windows_trimmed(&samples).expect("the trimmed front end");
+        assert_eq!(omni.len(), trimmed.len());
+        for (actual, expected) in omni.iter().zip(trimmed.iter()) {
+            assert_eq!(actual.frames, expected.frames);
+            assert_eq!(actual.valid_frames, expected.valid_frames);
+            assert_eq!(actual.values, expected.values);
+        }
+
+        // And the two are genuinely different: the frame counts differ for
+        // a length whose sample count is not a multiple of the hop
+        // (`ceil(n / hop)` against `n / hop + 1` minus the dropped frame).
+        let asr_valid: usize = asr.iter().map(|window| window.valid_frames).sum();
+        let omni_valid: usize = omni.iter().map(|window| window.valid_frames).sum();
+        assert_ne!(
+            asr_valid, omni_valid,
+            "the two front ends must not agree on the frame count"
+        );
+
+        // And the values differ: the last mel frame is where the two
+        // padding rules part ways.
+        let last = |windows: &[crate::ops::audio::frontend::MelWindow]| {
+            let window = windows.last().expect("a mel window");
+            let frame = window.valid_frames - 1;
+            (0..crate::ops::audio::frontend::MEL_BINS)
+                .map(|mel| window.values[mel * window.frames + frame])
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert_ne!(
+            last(&asr),
+            last(&omni),
+            "the two front ends must not agree on the last mel frame"
         );
     }
 
