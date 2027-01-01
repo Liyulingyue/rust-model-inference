@@ -346,8 +346,6 @@ impl<'a> Linear<'a> {
         Ok(Some(result))
     }
 
-    }
-
     pub fn embedding_lookup(&self, token_id: u32, output: &mut [f32]) -> Result<(), String> {
         if token_id as usize >= self.n_out() || output.len() != self.n_in() {
             return Err("Invalid embedding lookup".into());

@@ -27,6 +27,15 @@ pub(crate) struct LinearBinding<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearBinding<'model, 'weights> {
+    pub(crate) fn forward_projection(weight: &'model Weight<'weights>) -> Self {
+        let mode = if weight.ggml_type == crate::GGMLType::F16 {
+            LinearMode::WeightOnly
+        } else {
+            LinearMode::Prepared
+        };
+        Self { weight, mode }
+    }
+
     /// Device graphs use the same prepared or weight-only kernel as an
     /// ordinary projection, independent of the number of rows in a tile.
     #[cfg(feature = "vulkan")]
