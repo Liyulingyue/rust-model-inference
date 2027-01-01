@@ -1558,6 +1558,11 @@ impl DenseVulkanSession {
         } else {
             Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?
         };
+        // The dense projections' single-row K-quant matmuls reach the pairs
+        // kernel where the device's measured table says it wins; an
+        // unmeasured device keeps the shared rule. This is the dense flag,
+        // not the routed one: a dense session has no pair table.
+        ops.enable_dense_paired_k_quants();
         if mapped.is_some() {
             ops.enable_paired_k_quants();
             for format in [GGMLType::Q4K, GGMLType::Q8_0] {

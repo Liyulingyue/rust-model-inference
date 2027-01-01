@@ -1221,6 +1221,10 @@ impl Qwen35VulkanSession {
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?
         };
         ops.enable_tiled_q8_and_k(max_rows);
+        // The dense projections reach the pairs kernel where the device's
+        // measured table says it wins; the routed expert path reads its own
+        // flag and is untouched.
+        ops.enable_dense_paired_k_quants();
         if model.tiled_q8_prefill && contracts.q8_0 {
             ops.enable_apple_q8_prefill()?;
         }
