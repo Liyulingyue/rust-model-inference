@@ -457,6 +457,7 @@ impl VoiceEngine {
                     self.compute,
                     self.kv,
                 )?;
+                session.use_device_state_only()?;
                 let start = prefill.tokens.len() - count;
                 let mut hidden = Vec::with_capacity(count * width);
                 for base in (0..prefill.tokens.len()).step_by(32) {
@@ -630,6 +631,7 @@ impl VoiceEngine {
             self.compute,
             self.kv,
         )?;
+        decoder.use_device_state_only()?;
         let mut logits =
             decoder.step(&prompt.embeddings, prompt.tokens.len(), &prompt.positions)?;
         let mut next = prompt

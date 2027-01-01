@@ -573,14 +573,16 @@ impl Runtime {
         compute: ComputePolicy,
         kv_format: KvFormat,
     ) -> Result<Qwen35Session<'a, 'static>, String> {
-        Qwen35Session::new_with_kv(
+        let mut session = Qwen35Session::new_with_kv(
             model,
             capacity,
             prefill_batch_size,
             pool,
             compute,
             kv_format,
-        )
+        )?;
+        session.use_device_state_only()?;
+        Ok(session)
     }
 
     fn images(&self, bytes: &[Vec<u8>]) -> Result<Vec<image::DynamicImage>, String> {

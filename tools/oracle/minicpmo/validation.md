@@ -45,6 +45,10 @@ The latest `release-fast` build with `--features vulkan` was run with Q4_K_M, ei
 
 F16 language KV was also exercised on all three policies. Text remained correct (`2、3、5、7、11`), with CPU/Auto/Vulkan times 4.79/56.31/115.27 s. Duplex remained `listen,listen,listen,speak`; CPU/Auto/Vulkan times were 12.80/66.63/67.40 s and all three produced `你好，我`. The F32 CPU duplex text differs from F16 CPU (`你好，我是` vs `你好，我`), demonstrating that `--kv-cache f16` reaches the 5.5 session rather than being silently ignored.
 
+### Device MoE and strict-Vulkan state pass
+
+After the Q4_K/Q6_K MoE and strict-Vulkan state work, a 26-token prompt plus one decode step on the same Q4_K_M file with `RMI_COMPUTE_TRACE=1` reported `backend=Vulkan`, `device_upload_fallbacks=0`, and 735 static uploads (20,869,450,944 bytes). The routed experts now use the prepared K-quant all-slots path instead of host routing. Submissions fell from 1,056 prefill / +42 per decode token to 17 prefill / +3 per decode token; `host_read_bytes` fell from +90,334,788 bytes per decode token to +1,000,868 bytes. A 14-token run still produced `2, 3, 5, 7, 11`; the red-image and Mandarin-audio smoke cases still returned `Red` and `你好，请用一句话介绍一下你自己。`, and Vulkan duplex returned `你好，我是`. The media paths still report `backend=partial` for their vision/audio components. Absolute timings from this run were taken under concurrent host load, so the counters and output are the reproducible evidence.
+
 A 320-token context test with 12 seconds of frame-bearing input completed successfully after exercising the 5.5 history eviction/replay path. A 256-token context fails at session setup because the duplex prefix reserves 256 tokens for units; this is an explicit capacity error, not a fallback.
 
 ### HTTP and WebSocket smoke

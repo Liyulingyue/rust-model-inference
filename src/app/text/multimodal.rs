@@ -2290,6 +2290,9 @@ pub(super) fn run_multimodal_with_video_ref(
         mtp_overhead,
         mtp_draft > 0 || dspark_drafts > 0,
     )?;
+    if mtp_draft == 0 && dspark_drafts == 0 && ngram_drafts == 0 {
+        session.use_device_state_only()?;
+    }
     eprintln!(
         "[pipeline-timing] session_init={:.6}s",
         session_start.elapsed().as_secs_f64()

@@ -99,7 +99,7 @@ impl<'a> V55Decoder<'a> {
             return Err("MiniCPM-o 5.5 duplex requires the Qwen3.5 model".into());
         };
         let mut guard = model.lock().map_err(|error| error.to_string())?;
-        let session = Qwen35Session::new_with_kv(
+        let mut session = Qwen35Session::new_with_kv(
             &mut *guard,
             engine.capacity,
             32,
@@ -107,6 +107,7 @@ impl<'a> V55Decoder<'a> {
             engine.compute,
             engine.kv,
         )?;
+        session.use_device_state_only()?;
         // SAFETY: the guard is stored in this struct and the model lives in
         // the engine's `Arc<Mutex<_>>`, so its address does not move while
         // `_guard` is held. `session` is dropped before `_guard`.
