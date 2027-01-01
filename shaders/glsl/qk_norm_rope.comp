@@ -25,13 +25,7 @@ layout(push_constant) uniform PC {
     uint rope_stride;
 } pc;
 
-shared float inverse_rms;
-
-float norm_weight(uint kind, uint index) {
-    return kind == 0u
-        ? uintBitsToFloat(q_norm.data[pc.q_norm_word + index])
-        : uintBitsToFloat(k_norm.data[pc.k_norm_word + index]);
-}
+#include "qk_norm_common.glsl"
 
 void main() {
     uint row = gl_WorkGroupID.z;
@@ -44,31 +38,16 @@ void main() {
     uint base = (kind == 0u ? pc.q_word + row * pc.q_stride : pc.k_word + row * pc.k_stride) + head * pc.head_dim;
     bool normalize = (pc.norm_flags & (1u << kind)) != 0u;
 
-    if (normalize) {
-        // ponytail: serial reduction preserves CPU rounding; parallelize only with exact parity proof.
-        if (lane == 0u) {
-            precise float sum = 0.0;
-            precise float correction = 0.0;
-            for (uint index = 0u; index < pc.head_dim; index++) {
-                float value = uintBitsToFloat(arena.data[base + index]);
-                float square = value * value;
-                precise float next = sum + square;
-                correction += sum >= square
-                    ? (sum - next) + square
-                    : (square - next) + sum;
-                sum = next;
-            }
-            precise float mean_square = (sum + correction) / float(pc.head_dim) + pc.eps;
-            inverse_rms = inverse_sqrt_f32(mean_square);
-        }
-        barrier();
-        for (uint index = lane; index < pc.head_dim; index += 64u) {
-            float value = uintBitsToFloat(arena.data[base + index]);
-            precise float normalized = value * inverse_rms * norm_weight(kind, index);
-            arena.data[base + index] = floatBitsToUint(normalized);
-        }
-        barrier();
-    }
+    rmi_qk_rms_norm(
+        base,
+        kind,
+        pc.head_dim,
+        pc.eps,
+        pc.q_norm_word,
+        pc.k_norm_word,
+        normalize,
+        true
+    );
 
     uint half_dim = pc.head_dim / 2u;
     bool interleaved = (pc.norm_flags & 4u) != 0u;

@@ -983,6 +983,31 @@ impl BarrierForm {
     }
 }
 
+/// Whether the projections of a shared group may overlap.
+///
+/// The barrier after a dispatch is not free: it drains the device, and the
+/// drain waits for every workgroup of the previous dispatch to retire
+/// (`vulkan_barrier_forms_cost_per_dispatch` measures 3.7-13.2 µs per
+/// barrier on an RTX 3060 Ti, the most on the widest shape). Two projections
+/// of one group read the same quantized activation and write disjoint
+/// outputs, so the barrier between them buys nothing -- dropping it lets
+/// their weight reads be in flight together.
+///
+/// **Off by default**: this is the switch that measures the win, and the
+/// default follows the measurement (TODO-149).
+///
+/// Read once: the hot path is a decode step.
+#[cfg(feature = "vulkan")]
+fn dense_defer_group_barrier() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_DEFER_GROUP_BARRIER")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
 /// Per-dispatch trace: what was bound and how big the grid was, in order.
 ///
 /// `RUST_GPU_DISPATCH_TRACE=1` only counts, which is enough to attribute time
@@ -1172,6 +1197,14 @@ pub(crate) fn dispatch_log_new_epoch() {
 #[cfg(feature = "vulkan")]
 pub(crate) static LINEAR_PROFILE: std::sync::Mutex<Option<[u64; 3]>> = std::sync::Mutex::new(None);
 
+/// The host time spent recording dispatches, in nanoseconds.
+///
+/// The device's own clock cannot see this: the host records the dispatches,
+/// submits them, and only then waits. A decode step that records hundreds of
+/// dispatches spends its time here, not on the device.
+#[cfg(feature = "vulkan")]
+static DISPATCH_RECORD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the batched linear device timings are collected.
 #[cfg(feature = "vulkan")]
 pub(crate) fn linear_profile_enabled() -> bool {
@@ -1188,6 +1221,37 @@ pub(crate) fn record_linear_profile(write_ns: u64, record_ns: u64, read_ns: u64)
         entry[1] += record_ns;
         entry[2] += read_ns;
     }
+}
+
+/// Record how long the host spent recording one dispatch.
+#[cfg(feature = "vulkan")]
+pub(crate) fn record_dispatch_record_ns(nanos: u64) {
+    DISPATCH_RECORD_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host time spent recording dispatches, in nanoseconds.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dispatch_record_ns() -> u64 {
+    DISPATCH_RECORD_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Print the host time spent recording dispatches.
+///
+/// The counter only moves when the dispatch trace is on, so this prints
+/// nothing otherwise: a number that is always zero is worse than no number.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dump_dispatch_record_time() {
+    if !DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let nanos = dispatch_record_ns();
+    if nanos == 0 {
+        return;
+    }
+    eprintln!(
+        "[GPU-RECORD] the host spent {:.1}ms recording dispatches",
+        nanos as f64 / 1.0e6
+    );
 }
 
 /// Print the accumulated batched linear device timings.
@@ -9232,6 +9296,11 @@ impl<'a> Qwen3Ops<'a> {
         self.last_dispatched_shader
             .store(shader, std::sync::atomic::Ordering::Relaxed);
         unsafe {
+            let started = if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             commands.bind(
                 self.pipelines[shader],
                 self.context.pipeline_layout,
@@ -9241,6 +9310,9 @@ impl<'a> Qwen3Ops<'a> {
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
             if barrier {
                 self.barrier(commands);
+            }
+            if let Some(started) = started {
+                record_dispatch_record_ns(started.elapsed().as_nanos() as u64);
             }
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9788,6 +9860,16 @@ impl<'a> Qwen3Ops<'a> {
     /// Project several output groups from a single contiguous input. Keep
     /// one prepared activation live while consecutive groups share its
     /// quantization contract, including heterogeneous K-quant weights.
+    ///
+    /// The first group records the quantization; the groups after it read
+    /// the bytes it wrote, so **one activation is quantized once** however
+    /// many projections read it. That is the whole point: the dense decode
+    /// path's Q, K and V read one activation and used to quantize it three
+    /// times, and each quantization is a dispatch and a barrier.
+    ///
+    /// `q8` / `scales` are the block-Q8 regions (Q8_0, Q4_0 and friends)
+    /// and `q8k` / `q8k_scales` are the Q8_K ones (the K-quant family);
+    /// each family quantizes into its own regions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_shared_input_projections<'b>(
         &self,
@@ -9796,17 +9878,36 @@ impl<'a> Qwen3Ops<'a> {
         q8: ArenaRegion,
         scales: ArenaRegion,
         sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
         width: usize,
         rows: usize,
         groups: impl IntoIterator<Item = (OperatorBindings, &'b [(ArenaRegion, usize, usize)])>,
     ) -> Result<(), VulkanError> {
+        // Which projection reuses the quantization the one before it wrote.
+        // A projection that does not reuse it quantizes again, and that
+        // overwrites the scratch the previous one is still reading -- so the
+        // barrier before it is load-bearing, not decorative.
+        let groups: Vec<_> = groups.into_iter().collect();
+        let mut shares = Vec::with_capacity(groups.len());
         let mut has_q8k = false;
         let mut has_block_q8 = false;
-        for (bindings, outputs) in groups {
+        for (bindings, outputs) in &groups {
             let format = bindings.weight_format(outputs.len())?;
             let prepared = bindings.weight_mode == GpuMatmulMode::Prepared;
-            let q8k = prepared && format.uses_q8k_activation();
+            let q8k_format = prepared && format.uses_q8k_activation();
             let block_q8 = prepared && format.uses_block_q8_activation();
+            shares.push((q8k_format && has_q8k) || (block_q8 && has_block_q8));
+            has_q8k = q8k_format;
+            has_block_q8 = block_q8;
+        }
+        for (index, (bindings, outputs)) in groups.into_iter().enumerate() {
+            // Drop the barrier after this projection only when the next one
+            // reads the same bytes: the two then overlap, and the barrier
+            // after the last projection orders both of them. The projections
+            // write disjoint outputs, so nothing else depends on the order.
+            let next_reads_the_same_bytes = shares.get(index + 1).copied().unwrap_or(false);
+            let deferred = dense_defer_group_barrier() && next_reads_the_same_bytes;
             self.record_selected_weight_matmul_rows_inner(
                 commands,
                 bindings,
@@ -9814,18 +9915,16 @@ impl<'a> Qwen3Ops<'a> {
                 q8,
                 scales,
                 sums,
-                q8,
-                scales,
+                q8k,
+                q8k_scales,
                 outputs,
                 width,
                 rows,
                 width,
                 None,
-                (q8k && has_q8k) || (block_q8 && has_block_q8),
-                false,
+                shares[index],
+                deferred,
             )?;
-            has_q8k = q8k;
-            has_block_q8 = block_q8;
         }
         Ok(())
     }
@@ -22206,9 +22305,18 @@ mod tests {
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         let mut baseline: Option<Vec<f32>> = None;
-        let native_buffer = unsafe { context.upload_static(&native) }.unwrap();
-        let transposed_buffer = unsafe { context.upload_static(&transposed) }.unwrap();
-        report_weight_basis(context, 0, false);
+        // Both arms go into device memory: a host-visible buffer is system
+        // memory on a discrete GPU, so the kernels would read the weights
+        // over PCIe and the layout difference would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let native_buffer = unsafe { context.upload_device_static(&native) }.unwrap();
+        let transposed_buffer = unsafe { context.upload_device_static(&transposed) }.unwrap();
+        report_weight_basis(context, before_basis, true);
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before_basis,
+            "the device heap is full: the device upload fell back to host memory"
+        );
         let native_bindings = ops
             .bind_weight_buffers(&[native_buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -22388,8 +22496,17 @@ mod tests {
             .collect();
         ops.write_f32(layout.q8, &packed).unwrap();
         ops.write_f32(layout.scales, &scales).unwrap();
-        let buffer = unsafe { context.upload_static(&transposed) }.unwrap();
-        report_weight_basis(context, 0, false);
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&transposed) }.unwrap();
+        report_weight_basis(context, before_basis, true);
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before_basis,
+            "the device heap is full: the device upload fell back to host memory"
+        );
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         for (name, chunk_rows) in [
@@ -22655,6 +22772,252 @@ mod tests {
                 .join(", ")
         );
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    /// The same kernel over a **cold** weight, the way a model reads it.
+    ///
+    /// The kernel probe reads one matrix over and over, so after the first
+    /// pass the weight is in the cache and the number is the cache's, not
+    /// the memory's. A model reads a different matrix every layer, and each
+    /// layer's weights are far larger than the cache, so its number is the
+    /// memory's.
+    ///
+    /// The probe therefore holds `MATRICES` different matrices and cycles
+    /// through them, which is what a decode step does.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_kernel_rate_over_a_cold_weight() {
+        use super::*;
+        const MATRICES: usize = 8;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            for (width, outputs) in [
+                (1024usize, 1024usize),
+                (1024, 4096),
+                (3072, 1024),
+                (3072, 8192),
+            ] {
+                let WIDTH = width;
+                let OUTPUTS = outputs;
+                let weight = super::synthetic_weight(format, WIDTH, OUTPUTS);
+                let bytes = WIDTH * OUTPUTS * format.layout().1 / 256;
+                let layout = BatchedLinearLayout::new(1, WIDTH, OUTPUTS).unwrap();
+                // One ops per matrix: a second binding on the same ops
+                // exhausts its descriptor pool.
+                let mut buffers = Vec::with_capacity(MATRICES);
+                for _ in 0..MATRICES {
+                    let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                    let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                    ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                        .unwrap();
+                    buffers.push((buffer, bindings, ops));
+                }
+                for (name, cold) in [("hot (one matrix)", false), ("cold (eight matrices)", true)] {
+                    let mut best = f64::MAX;
+                    for _ in 0..REPEATS {
+                        let started = std::time::Instant::now();
+                        let commands = TokenCommands::begin(context).unwrap();
+                        for index in 0..DISPATCHES {
+                            let pick = if cold { index % MATRICES } else { 0 };
+                            let (_, bindings, _) = &buffers[pick];
+                            let (push, _) = matmul_rows_push(
+                                layout.size,
+                                &context.limits,
+                                *bindings,
+                                layout.q8,
+                                layout.scales,
+                                None,
+                                &[(layout.output, OUTPUTS, OUTPUTS * 4)],
+                                WIDTH,
+                                1,
+                                WIDTH,
+                            )
+                            .unwrap();
+                            let grid = matmul_dispatch(
+                                OUTPUTS.div_ceil(16),
+                                1,
+                                push[13] as usize,
+                                &context.limits,
+                            )
+                            .unwrap();
+                            let (_, pipeline, _) = match format {
+                                GpuWeightFormat::Q4_K => (0, Q4_K_PAIRS, 0),
+                                _ => (0, Q5_K_PAIRS, 0),
+                            };
+                            let ops = &buffers[pick].2;
+                            unsafe {
+                                commands.bind(
+                                    ops.pipelines[pipeline],
+                                    context.pipeline_layout,
+                                    &[bindings.descriptor_set],
+                                    bytemuck::cast_slice(&push),
+                                );
+                                commands.dispatch(grid[0], grid[1], grid[2]);
+                                ops.barrier(&commands);
+                            }
+                        }
+                        commands.submit_and_wait().unwrap();
+                        best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                    }
+                    let micros = best / DISPATCHES as f64;
+                    eprintln!(
+                        "[cold] {format:?} {WIDTH}x{OUTPUTS} {name}: {micros:.1}us ({:.0} GB/s)",
+                        bytes as f64 / micros / 1.0e3
+                    );
+                }
+                for (buffer, _, _) in buffers {
+                    unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Split one projection into several dispatches, with no barrier
+    /// between them, and compare against the single dispatch.
+    ///
+    /// The row kernel's chunked probe says that splitting is a small win on
+    /// device memory (TODO-149 事实六): the chunks' weight reads stay in
+    /// flight across the dispatch boundary. The pairs kernel reads 16 output
+    /// columns per workgroup, so its grid is sixteen times smaller than the
+    /// row kernel's -- and the model's narrow projections have 64 workgroups
+    /// over 38 SMs. The question is whether the same trick applies to it.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_pairs_kernel_split_into_dispatches() {
+        use super::*;
+        const REPEATS: usize = 3;
+        const SEQUENCES: usize = 16;
+        let context = crate::vulkan::leaked_test_context();
+        for (width, outputs) in [(1024usize, 1024usize), (1024, 3072), (3072, 1024)] {
+            let format = GpuWeightFormat::Q4_K;
+            let (_, block_bytes, _) = format.layout();
+            let row_bytes = width / 256 * block_bytes;
+            let bytes = width * outputs * block_bytes / 256;
+            let weight = super::synthetic_weight(format, width, outputs);
+            let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
+            let mut ops = Qwen3Ops::new_with_size(context, layout.size, 64).unwrap();
+            // The activation the pairs kernel reads: the Q8_K bytes and one
+            // scale per 256 of them. The values do not change the traffic
+            // (the kernel's loads do not depend on them), but they make the
+            // arms' outputs comparable rather than both zero.
+            let activation: Vec<u8> = (0..width).map(|i| (i * 37 % 251) as u8).collect();
+            let packed: Vec<f32> = activation
+                .chunks_exact(4)
+                .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                .collect();
+            ops.write_f32(layout.q8, &packed).unwrap();
+            let scales: Vec<f32> = (0..width / 256)
+                .map(|index| 0.01 + (index % 13) as f32 * 0.001)
+                .collect();
+            ops.write_f32(layout.scales, &scales).unwrap();
+            let before_basis = context.device_upload_fallbacks();
+            let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+            report_weight_basis(context, before_basis, true);
+            assert_eq!(
+                context.device_upload_fallbacks(),
+                before_basis,
+                "the device heap is full: the device upload fell back to host memory"
+            );
+            let mut report = Vec::new();
+            let mut baseline: Option<Vec<f32>> = None;
+            for (name, chunk_columns) in [
+                ("whole", outputs),
+                ("chunks-2", outputs.div_ceil(2)),
+                ("chunks-4", outputs.div_ceil(4)),
+            ] {
+                let chunks = outputs.div_ceil(chunk_columns);
+                let mut pushes = Vec::new();
+                let mut grids = Vec::new();
+                let mut bindings_list = Vec::new();
+                for chunk in 0..chunks {
+                    let first = chunk * chunk_columns;
+                    let rows = chunk_columns.min(outputs - first);
+                    // Each chunk binds its own slice of the weight and its
+                    // own slice of the output: the kernel indexes the weight
+                    // by the output column, so a chunk's rows start at zero.
+                    let bindings = ops
+                        .bind_weight_ranges(
+                            &[(
+                                buffer,
+                                (first * row_bytes) as u64,
+                                (rows * row_bytes) as u64,
+                            )],
+                            &[format],
+                        )
+                        .unwrap();
+                    let region = ArenaRegion {
+                        offset: layout.output.offset + first * 4,
+                        size: rows * 4,
+                    };
+                    let (push, _) = matmul_rows_push(
+                        layout.size,
+                        &context.limits,
+                        bindings,
+                        layout.q8,
+                        layout.scales,
+                        None,
+                        &[(region, rows, outputs * 4)],
+                        width,
+                        1,
+                        width,
+                    )
+                    .unwrap();
+                    let grid =
+                        matmul_dispatch(rows.div_ceil(16), 1, push[13] as usize, &context.limits)
+                            .unwrap();
+                    pushes.push(push);
+                    grids.push(grid);
+                    bindings_list.push(bindings);
+                }
+                let mut best = f64::MAX;
+                for _ in 0..REPEATS {
+                    let started = std::time::Instant::now();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    for _ in 0..SEQUENCES {
+                        // The chunks are dispatched back to back, with one
+                        // barrier after the last one: that is the whole
+                        // point of the split.
+                        for (chunk, (push, grid)) in pushes.iter().zip(&grids).enumerate() {
+                            unsafe {
+                                commands.bind(
+                                    ops.pipelines[Q4_K_PAIRS],
+                                    context.pipeline_layout,
+                                    &[bindings_list[chunk].descriptor_set],
+                                    bytemuck::cast_slice(push),
+                                );
+                                commands.dispatch(grid[0], grid[1], grid[2]);
+                            }
+                        }
+                        ops.barrier(&commands);
+                    }
+                    commands.submit_and_wait().unwrap();
+                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                }
+                let actual = ops.read_f32(layout.output, outputs).unwrap().to_vec();
+                let identical = match &baseline {
+                    None => {
+                        baseline = Some(actual.clone());
+                        true
+                    }
+                    Some(baseline) => baseline
+                        .iter()
+                        .zip(actual.iter())
+                        .all(|(left, right)| left.to_bits() == right.to_bits()),
+                };
+                let micros = best / SEQUENCES as f64;
+                report.push(format!(
+                    "{name} ({chunks} dispatch(es)) {micros:.1}us ({:.0} GB/s){}",
+                    bytes as f64 / micros / 1.0e3,
+                    if identical { "" } else { " [DIFFERS]" },
+                ));
+            }
+            eprintln!("[pairs-split] {width}x{outputs}: {}", report.join(", "));
+            unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+        }
     }
 
     /// Measure the same kernel with the weight in host memory and in device
@@ -28723,7 +29086,7 @@ mod tests {
             ops.enable_native_activations();
             let start = ops.recorded_dispatch_count();
             ops.record_shared_input_projections(
-                &commands, input, q8, scales, sums, WIDTH, ROWS, groups,
+                &commands, input, q8, scales, sums, q8, scales, WIDTH, ROWS, groups,
             )
             .unwrap();
             assert_eq!(ops.recorded_dispatch_count() - start, dispatches);

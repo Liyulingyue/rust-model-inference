@@ -1545,13 +1545,23 @@ impl<'model> Qwen3Session<'model> {
             if let Some(processor) = logits_processor.as_mut() {
                 processor(&mut self.scratch.logits, &generated_tokens);
             }
+            let t_sample = Instant::now();
             let token_id = sample_token(&self.scratch.logits, options.temperature)?;
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                4,
+                t_sample.elapsed().as_nanos() as u64,
+            );
             if model.tokenizer.eos_id() == Some(token_id)
                 || model.tokenizer.special_token_id("im_end") == Some(token_id)
             {
                 break;
             }
+            let t_push = Instant::now();
             let text = decoder.push(token_id);
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                5,
+                t_push.elapsed().as_nanos() as u64,
+            );
             let keep_going = on_token.as_mut().is_none_or(|callback| callback(&text));
             if !text.is_empty() {
                 rendered_tokens.push(text);
@@ -1577,6 +1587,10 @@ impl<'model> Qwen3Session<'model> {
 
             self.prefill(&decode_input, 1, true)?;
             decode_duration += eval_started.elapsed();
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                6,
+                eval_started.elapsed().as_nanos() as u64,
+            );
         }
 
         #[cfg(feature = "parity-trace")]

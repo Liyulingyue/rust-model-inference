@@ -61,22 +61,92 @@ struct Projection {
     transposed: bool,
 }
 
+/// One dispatch's worth of projections.
+///
+/// The projections of a group read one activation. The device kernels can
+/// read several weight matrices in one dispatch when their formats agree --
+/// the kernel has a slot per matrix -- so a group is split into parts: one
+/// part per dispatch, and the projections of a part share a format.
 #[derive(Clone, Copy)]
-enum ProjectionGroup<const N: usize> {
-    Grouped(Projection),
-    Split([Projection; N]),
+struct ProjectionPart {
+    /// The weights: one buffer per projection of this part.
+    projection: Projection,
+    /// How many projections this part covers.
+    count: usize,
+}
+
+/// The projections of one dense matmul group, split into the dispatches
+/// that record them.
+#[derive(Clone, Copy)]
+struct ProjectionGroup {
+    parts: [ProjectionPart; 3],
+    len: usize,
+}
+
+impl ProjectionGroup {
+    /// Every projection in one dispatch.
+    fn grouped(projection: Projection, count: usize) -> Self {
+        Self {
+            parts: [ProjectionPart { projection, count }; 3],
+            len: 1,
+        }
+    }
+
+    /// One dispatch per projection.
+    fn split(projections: &[Projection]) -> Self {
+        let mut parts = [ProjectionPart {
+            projection: projections[0],
+            count: 1,
+        }; 3];
+        for (slot, &projection) in projections.iter().enumerate() {
+            parts[slot] = ProjectionPart {
+                projection,
+                count: 1,
+            };
+        }
+        Self {
+            parts,
+            len: projections.len(),
+        }
+    }
+
+    /// Build the group from its parts, in projection order.
+    fn from_parts(parts: Vec<ProjectionPart>) -> Self {
+        let mut array = [parts[0]; 3];
+        for (slot, part) in parts.iter().enumerate() {
+            array[slot] = *part;
+        }
+        Self {
+            parts: array,
+            len: parts.len(),
+        }
+    }
+
+    /// The parts, in projection order.
+    fn parts(&self) -> &[ProjectionPart] {
+        &self.parts[..self.len]
+    }
+
+    /// How many dispatches the group takes.
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 struct LayerBindings {
     attn_norm: OperatorBindings,
-    qkv: ProjectionGroup<3>,
+    qkv: ProjectionGroup,
     qk_norm: OperatorBindings,
-    wo: Projection,
+    wo: ProjectionGroup,
     ffn_norm: OperatorBindings,
-    gate_up: ProjectionGroup<2>,
-    down: Projection,
+    gate_up: ProjectionGroup,
+    down: ProjectionGroup,
 }
 
+/// Record one projection: one dispatch.
+///
+/// The vocabulary projection is recorded on its own rather than as a group,
+/// so it keeps the two-word output shape.
 fn record_weights(
     ops: &Qwen3Ops<'_>,
     layout: &ArenaLayout,
@@ -87,7 +157,7 @@ fn record_weights(
     n_in: usize,
     rows: usize,
 ) -> Result<(), VulkanError> {
-    let outputs: Vec<_> = outputs
+    let outputs: Vec<(ArenaRegion, usize, usize)> = outputs
         .iter()
         .map(|&(region, width)| {
             Ok((
@@ -97,12 +167,35 @@ fn record_weights(
             ))
         })
         .collect::<Result<_, VulkanError>>()?;
+    record_weight_part(
+        ops, layout, commands, projection, input, &outputs, n_in, rows,
+    )
+}
+
+/// Record one part: the projections it covers, in one dispatch.
+///
+/// The part quantizes the activation itself; the parts after it read the
+/// bytes it wrote (see `record_projection_group`).
+///
+/// The transposed float path keeps its own layout, so it cannot share the
+/// activation: it reads the input in the transposed arrangement, which the
+/// quantization does not produce.
+fn record_weight_part(
+    ops: &Qwen3Ops<'_>,
+    layout: &ArenaLayout,
+    commands: &TokenCommands<'_>,
+    projection: Projection,
+    input: ArenaRegion,
+    outputs: &[(ArenaRegion, usize, usize)],
+    n_in: usize,
+    rows: usize,
+) -> Result<(), VulkanError> {
     if projection.transposed {
         return ops.record_transposed_float_matmul_rows(
             commands,
             projection.bindings,
             input,
-            &outputs,
+            outputs,
             n_in,
             rows,
             n_in,
@@ -117,10 +210,164 @@ fn record_weights(
         layout.q4_1_input_sums,
         layout.q8k,
         layout.q8k_scales,
-        &outputs,
+        outputs,
         n_in,
         rows,
         n_in,
+    )
+}
+
+/// Whether a dense projection group shares one quantization.
+///
+/// **Off by default**: sharing removes 9% of the decode's dispatches, and the
+/// end-to-end measurement says that is worth 0.6% -- inside the spread of two
+/// runs (TODO-149 事实十六). The switch stays because it is how that
+/// measurement is reproduced, and because a machine with a more expensive
+/// per-dispatch cost would want it.
+///
+/// Read once: the hot path is a decode step.
+fn dense_shared_quantize_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_SHARED_QUANTIZE")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the projections of a group that share a weight format are read in
+/// one dispatch.
+///
+/// The kernel has a slot per weight matrix, so the Q and K projections (both
+/// Q4_K in a Q4_K_M model) can be read by one dispatch instead of two. The
+/// point is not the dispatch count -- the decode's dispatches are cheap
+/// (TODO-149 事实十六) -- but the **grid**: one dispatch covers more
+/// workgroups, and a cold weight matrix is read faster the more of them
+/// there are (37 GB/s at 64 workgroups, 128 GB/s at 512).
+///
+/// **On by default**: the end-to-end measurement says +3.7% (Q5_K_M) and
+/// +3.9% (Q4_K_M) on the RTX 3060 Ti, with the output byte for byte the
+/// same. The switch is how that measurement is reproduced, and how a device
+/// that disagrees with it opts out.
+///
+/// Read once: the hot path is a decode step.
+fn dense_group_projections_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_GROUP_PROJECTIONS")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// The maximal runs of one weight format, in projection order.
+///
+/// A Q4_K_M model has Q and K in Q4_K and V in Q6_K, so its attention
+/// projections fall into the runs [Q, K] and [V]: the first run is one
+/// dispatch and the second another.
+fn format_runs(matrices: &[DenseWeight<'_>]) -> Vec<Vec<usize>> {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for (index, matrix) in matrices.iter().enumerate() {
+        match runs.last_mut() {
+            Some(run) if matrices[run[0]].ggml_type == matrix.ggml_type => run.push(index),
+            _ => runs.push(vec![index]),
+        }
+    }
+    runs
+}
+
+/// Record a group of projections over one activation.
+///
+/// The group's parts are the dispatches it takes: one part per dispatch, and
+/// the projections of a part share a weight format.
+///
+/// The parts read one activation, so the first part quantizes it and the
+/// others read the bytes it wrote. That is one quantization instead of one
+/// per part, and a quantization is a dispatch and a barrier.
+///
+/// The sharing is per format family: the K-quant family reads the Q8_K
+/// activation and the block-Q8 family reads the Q8_0 one, and a group that
+/// mixes the two cannot share.
+fn record_projection_group(
+    ops: &Qwen3Ops<'_>,
+    layout: &ArenaLayout,
+    commands: &TokenCommands<'_>,
+    group: &ProjectionGroup,
+    input: ArenaRegion,
+    outputs: &[(ArenaRegion, usize)],
+    n_in: usize,
+    rows: usize,
+) -> Result<(), VulkanError> {
+    // Each part writes its own output regions; the regions are built here
+    // and moved into the iterator, so nothing borrows a local that the call
+    // outlives.
+    let mut per_part: Vec<Vec<(ArenaRegion, usize, usize)>> = Vec::with_capacity(group.len);
+    let mut index = 0;
+    for part in group.parts() {
+        let mut regions = Vec::with_capacity(part.count);
+        for &(region, width) in &outputs[index..index + part.count] {
+            regions.push((
+                region,
+                width,
+                width.checked_mul(4).ok_or(VulkanError::OutOfMemory)?,
+            ));
+        }
+        index += part.count;
+        per_part.push(regions);
+    }
+    // One part needs no sharing: it quantizes the activation itself.
+    //
+    // The sharing is a measurement switch: `RMI_VULKAN_DENSE_SHARED_QUANTIZE=0`
+    // keeps one quantization per part.
+    if group.len() == 1 || !dense_shared_quantize_enabled() {
+        for (part, regions) in group.parts().iter().zip(&per_part) {
+            record_weight_part(
+                ops,
+                layout,
+                commands,
+                part.projection,
+                input,
+                regions.as_slice(),
+                n_in,
+                rows,
+            )?;
+        }
+        return Ok(());
+    }
+    // A transposed member reads the input in the transposed arrangement,
+    // which the quantization does not produce, so it cannot share.
+    if group.parts().iter().any(|part| part.projection.transposed) {
+        for (part, regions) in group.parts().iter().zip(&per_part) {
+            record_weight_part(
+                ops,
+                layout,
+                commands,
+                part.projection,
+                input,
+                regions.as_slice(),
+                n_in,
+                rows,
+            )?;
+        }
+        return Ok(());
+    }
+    let mut groups: Vec<(OperatorBindings, &[(ArenaRegion, usize, usize)])> = Vec::new();
+    for (part, regions) in group.parts().iter().zip(&per_part) {
+        groups.push((part.projection.bindings, regions.as_slice()));
+    }
+    ops.record_shared_input_projections(
+        commands,
+        input,
+        layout.q8,
+        layout.q8_scales,
+        layout.q4_1_input_sums,
+        layout.q8k,
+        layout.q8k_scales,
+        n_in,
+        rows,
+        groups,
     )
 }
 
@@ -208,44 +455,29 @@ fn record_dense_layer(
                         *slot = (region(*output), width(*output));
                     }
                     let outputs = &outputs[..projections.len()];
-                    let record = |binding, outputs| {
-                        record_weights(
-                            ops,
-                            layout,
-                            commands,
-                            binding,
-                            region(input),
-                            outputs,
-                            width(input),
-                            rows,
-                        )
-                    };
-                    let (grouped, split) = match projections {
+                    let group = match projections {
                         [(DenseMatrix::Q, _), (DenseMatrix::K, _), (DenseMatrix::V, _)] => {
-                            match &bindings.qkv {
-                                ProjectionGroup::Grouped(binding) => (Some(*binding), &[][..]),
-                                ProjectionGroup::Split(split) => (None, &split[..]),
-                            }
+                            &bindings.qkv
                         }
-                        [(DenseMatrix::Gate, _), (DenseMatrix::Up, _)] => match &bindings.gate_up {
-                            ProjectionGroup::Grouped(binding) => (Some(*binding), &[][..]),
-                            ProjectionGroup::Split(split) => (None, &split[..]),
-                        },
-                        [(DenseMatrix::AttnOut, _)] => (Some(bindings.wo), &[][..]),
-                        [(DenseMatrix::Down, _)] => (Some(bindings.down), &[][..]),
+                        [(DenseMatrix::Gate, _), (DenseMatrix::Up, _)] => &bindings.gate_up,
+                        [(DenseMatrix::AttnOut, _)] => &bindings.wo,
+                        [(DenseMatrix::Down, _)] => &bindings.down,
                         _ => {
                             return Err(VulkanError::UnsupportedShape(
                                 "unsupported dense projection group".into(),
                             ))
                         }
                     };
-                    if let Some(binding) = grouped {
-                        record(binding, outputs)?;
-                    } else {
-                        for (&binding, output) in split.iter().zip(outputs) {
-                            record(binding, std::slice::from_ref(output))?;
-                        }
-                    }
+                    record_projection_group(
+                        ops,
+                        layout,
+                        commands,
+                        group,
+                        region(input),
+                        outputs,
+                        width(input),
+                        rows,
+                    )?;
                 }
                 DenseOp::QkNormRope => {
                     ops.record_qk_norm_rope_layout_rows(
@@ -1662,9 +1894,26 @@ impl DenseVulkanSession {
                 .iter()
                 .all(|weight| weight.ggml_type == layer.wq.ggml_type)
             {
-                ProjectionGroup::Grouped(upload(&mut ops, &mut buffers, &mut replay, &qkv_weights)?)
+                ProjectionGroup::grouped(
+                    upload(&mut ops, &mut buffers, &mut replay, &qkv_weights)?,
+                    qkv_weights.len(),
+                )
+            } else if dense_group_projections_enabled() {
+                // The projections that share a weight format are read by one
+                // dispatch: the kernel has a slot per matrix, and a bigger
+                // grid reads a cold matrix faster.
+                let mut parts = Vec::new();
+                for run in format_runs(&qkv_weights) {
+                    let matrices: Vec<DenseWeight<'_>> =
+                        run.iter().map(|&index| qkv_weights[index]).collect();
+                    parts.push(ProjectionPart {
+                        projection: upload(&mut ops, &mut buffers, &mut replay, &matrices)?,
+                        count: run.len(),
+                    });
+                }
+                ProjectionGroup::from_parts(parts)
             } else {
-                ProjectionGroup::Split([
+                ProjectionGroup::split(&[
                     upload(&mut ops, &mut buffers, &mut replay, &[layer.wq])?,
                     upload(&mut ops, &mut buffers, &mut replay, &[layer.wk])?,
                     upload(&mut ops, &mut buffers, &mut replay, &[layer.wv])?,
@@ -1687,27 +1936,36 @@ impl DenseVulkanSession {
                 }
             };
 
-            let wo = upload(&mut ops, &mut buffers, &mut replay, &[layer.wo])?;
+            let wo = ProjectionGroup::grouped(
+                upload(&mut ops, &mut buffers, &mut replay, &[layer.wo])?,
+                1,
+            );
 
             let ffn_norm_buffer =
                 buffers.upload_or_reuse(bytemuck::cast_slice(layer.ffn_norm), &mut replay)?;
             let ffn_norm = ops.bind_buffers(&[ffn_norm_buffer])?;
 
             let gate_up = if layer.w_gate.ggml_type == layer.w_up.ggml_type {
-                ProjectionGroup::Grouped(upload(
-                    &mut ops,
-                    &mut buffers,
-                    &mut replay,
-                    &[layer.w_gate, layer.w_up],
-                )?)
+                ProjectionGroup::grouped(
+                    upload(
+                        &mut ops,
+                        &mut buffers,
+                        &mut replay,
+                        &[layer.w_gate, layer.w_up],
+                    )?,
+                    2,
+                )
             } else {
-                ProjectionGroup::Split([
+                ProjectionGroup::split(&[
                     upload(&mut ops, &mut buffers, &mut replay, &[layer.w_gate])?,
                     upload(&mut ops, &mut buffers, &mut replay, &[layer.w_up])?,
                 ])
             };
 
-            let down = upload(&mut ops, &mut buffers, &mut replay, &[layer.w_down])?;
+            let down = ProjectionGroup::grouped(
+                upload(&mut ops, &mut buffers, &mut replay, &[layer.w_down])?,
+                1,
+            );
             layers.push(LayerBindings {
                 attn_norm,
                 qkv,
@@ -1776,6 +2034,14 @@ impl DenseVulkanSession {
             k_delta: vec![0.0; delta_count],
             v_delta: vec![0.0; delta_count],
         })
+    }
+
+    /// The chunk size the session was built for.
+    ///
+    /// A caller that only wants to know whether its rows fit asks this
+    /// first: building the weight list costs a tensor lookup per weight.
+    pub(crate) fn max_rows(&self) -> usize {
+        self.max_rows
     }
 
     pub(crate) fn reserve_dense_rows(

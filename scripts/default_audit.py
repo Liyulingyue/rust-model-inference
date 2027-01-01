@@ -181,6 +181,7 @@ BASELINE = [
     "src/models/qwen3/asr/model.rs::TranscriptionOptions",
     "src/models/qwen3/trunk/config.rs::Qwen3VlSwitches",
     "src/models/qwen3/trunk/tests.rs::MapTensorSource",
+    "src/models/qwen3/trunk/util.rs::DecodeProfile",
     "src/models/qwen3/tts/codec/conv.rs::CausalConv1dState",
     "src/models/qwen3/tts/codec/conv.rs::ConvTranspose1dState",
     "src/models/qwen3/tts/codec/dac.rs::DacState",
