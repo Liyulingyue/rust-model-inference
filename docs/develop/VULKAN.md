@@ -204,12 +204,23 @@ host 可见 11.8 µs / 设备内存 9.1 µs（1.30×，小权重被 L2 缓存住
 各接一处）⇒ 单 token 行的 K-quant 投影按 `dense_kquant_decode_kernel` 选核：
 **RTX 3060 Ti 的 Q4_K / Q5_K / Q6_K 从 256 列起走 pairs**（实测每个形状都最快），
 **多行仍走共享规则**，**没量过的设备或格式一律不变**。
-`RMI_GPU_KQUANT_DENSE_PAIRS=0|1` 覆盖。**端到端**（Qwen3-0.6B，128 token，两个档
-交替跑各 7 遍取中位数）：**Q4_K_M 73.1 → 101.4 t/s（1.39×）、Q5_K_M 80.8 → 103.0
-（1.27×）**，**输出逐字节相同**；Q8_0 对照 1.05×（噪声底）。
+`RMI_GPU_KQUANT_DENSE_PAIRS=0|1` 覆盖（只认 0/1，且不绕过格式白名单）。
+**端到端**（Qwen3-0.6B，128 token，两个档交替跑各 7 遍取中位数）：
+**Q4_K_M 73.1 → 101.4 t/s（1.39×）、Q5_K_M 80.8 → 103.0（1.27×）**，
+**输出逐字节相同**；Q8_0 对照 1.05×（噪声底）。
 三道门：`the_dense_pairs_rule_is_the_table`（纯 CPU）、
 `the_dense_opt_in_selects_the_pairs_kernel`（需设备 + dispatch trace）、
 `the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit`（需设备）。
+
+⇒ **（2026-01-01：GB10 统一内存也测了，阈值按格式分开。）**
+`NVIDIA GB10` 上探针（权重 `device memory`）得到：Q4_K 的 pairs 在 11/11 形状
+最快（1.01–1.65× cooperative）⇒ 从 256 列起；Q5_K 除 `1024×256`（0.89×）与
+`1024×512`（打平）外最快 ⇒ 从 512 列起；Q6_K 在 `1024×{2048,3072,4096}` 上
+row 反而快 1–2% ⇒ **不在 GB10 默认开 Q6_K**。端到端（交替 7 遍中位数，输出
+逐字节相同）：Qwen3-0.6B Q4_K_M 95.6 → 101.3 t/s（1.060×）、Q5_K_M 92.5 → 96.4
+（1.042×）；Qwen3.5-0.8B Q4_K_M 41.8 → 43.9（1.050×）、Q5_K_M 42.1 → 42.8
+（1.017×）；Q6_K 强制 pairs 对照 1.074× / 1.059×（Qwen3.5 5/7）。探针的
+`production picks` 标签现在也读 `dense_kquant_decode_kernel`，不再打印过期规则。
 
 ⇒ **（2026-12-30 补一句：上面的比法是 125H 核显的，**慢多少是设备的事**。）**
 在 **RTX 3060 Ti** 上量同一个探针（`vulkan_kquant_projection_kernels_on_the_decode_shapes`）：

@@ -8,12 +8,12 @@
 
 ## 1. GPU 模块归属（已落地 · 第三条路径）
 
-**当前状态**（`wc -l` 实测 2026-12-30，由 `scripts/doc_claim_audit.py` 对账）：
+**当前状态**（`wc -l` 实测 2026-01-01，由 `scripts/doc_claim_audit.py` 对账）：
 
 | 文件 | 行数 | 角色 |
 |---|---:|---|
 | `src/vulkan.rs` | 4666 | 胶水层：声明 `pub(crate) mod {cooperative, dense, dory, file_weights, flung, hy, kquant_parity, matmul_iq, matmul_iq4_xs, matmul_q4k, memory_budget, nemotron_h, ops, q8_layout, qwen3, qwen35, qwen4, qwen4_chain, qwen_drive, timestral, upload_copier, wan_bench, weight_transpose, yue2, zimage_probe}`，提供 `VulkanContext`、`gpu_broken()`、`mark_gpu_broken()`、`GPU_BROKEN`、`VulkanError`、`SHADER` 常量；`pub use ops::{run_batched_matmul_check, run_qwen3_operator_check}` 转发两条诊断入口 |
-| `src/vulkan/ops.rs` | 28548 | Vulkan 计算内核（buffer / arena / matmul / shader dispatch） |
+| `src/vulkan/ops.rs` | 30156 | Vulkan 计算内核（buffer / arena / matmul / shader dispatch） |
 | `src/vulkan/qwen35.rs` | 5326 | Qwen35 trunk 专用 Vulkan session |
 | `src/vulkan/nemotron_h.rs` | 2278 | Nemotron-H / Dory 系 Vulkan session |
 | `src/vulkan/dense.rs` | 2787 | 稠密投影共享路径 |

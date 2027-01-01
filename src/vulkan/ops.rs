@@ -14427,9 +14427,24 @@ pub(crate) fn kquant_decode_kernel(
 /// narrowest shape that was measured, not a crossover: there is no shape on
 /// this device where a dense projection is better off without it.
 ///
-/// | device | formats | pairs from |
+/// The **NVIDIA GB10** (unified memory, aarch64) was measured separately:
+///
+/// * **Q4_K** takes pairs at all eleven measured shapes, 1.01-1.65x the
+///   cooperative kernel; floor 256 columns.
+/// * **Q5_K** wins from 512 columns on (1.03-1.54x), but the two narrowest
+///   shapes are exceptions: `1024x256` is 0.89x (cooperative 13.6 us vs
+///   pairs 15.2 us), and `1024x512` is a tie. Floor 512 columns keeps both
+///   narrow `1024`-wide cases out.
+/// * **Q6_K** is left on the row kernel: it loses by 1-2% on
+///   `1024x{2048,3072,4096}`, ties around `1024x1024` / `256x4096`, and only
+///   wins for wider inputs or narrow outputs. A single columns floor cannot
+///   express that, so GB10 has no Q6_K entry.
+///
+/// | device | format | pairs from |
 /// |---|---|---|
 /// | NVIDIA GeForce RTX 3060 Ti | Q4_K, Q5_K, Q6_K | 256 columns |
+/// | NVIDIA GB10 | Q4_K | 256 columns |
+/// | NVIDIA GB10 | Q5_K | 512 columns |
 ///
 /// `None` means **no measurement for this device and format**: the dense
 /// path keeps the shared rule, which never picks pairs.
@@ -14439,6 +14454,8 @@ fn default_dense_pairs_columns(device: &str, format: GpuWeightFormat) -> Option<
             "NVIDIA GeForce RTX 3060 Ti",
             GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K,
         ) => Some(256),
+        ("NVIDIA GB10", GpuWeightFormat::Q4_K) => Some(256),
+        ("NVIDIA GB10", GpuWeightFormat::Q5_K) => Some(512),
         _ => None,
     }
 }
@@ -14454,20 +14471,26 @@ pub(crate) fn dense_kquant_pairs_columns(
     format: GpuWeightFormat,
     columns: usize,
 ) -> bool {
-    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    if let Some(forced) = ENABLED.get_or_init(|| {
-        std::env::var("RMI_GPU_KQUANT_DENSE_PAIRS")
-            .ok()
-            .map(|value| value != "0")
-    }) {
-        return *forced;
-    }
-    // Only the formats with a pairs kernel at all.
+    // Only the formats with a pairs kernel at all. Keep this before the
+    // override: forcing the switch on must not make a format that has no
+    // pairs pipeline claim it does.
     if !matches!(
         format,
         GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K
     ) {
         return false;
+    }
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(forced) = ENABLED.get_or_init(|| {
+        std::env::var("RMI_GPU_KQUANT_DENSE_PAIRS")
+            .ok()
+            .and_then(|value| match value.as_str() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            })
+    }) {
+        return *forced;
     }
     default_dense_pairs_columns(device, format).is_some_and(|floor| columns >= floor)
 }
@@ -22517,22 +22540,17 @@ mod tests {
             for (index, (name, _, _)) in kernels.iter().enumerate() {
                 times.push((name, best[index] / DISPATCHES as f64));
             }
-            // What the dispatcher picks for this shape. The rule is the
-            // shared one, so the label cannot drift from the code: a dense
-            // model (one that did not enable the paired kernels) takes the
-            // cooperative kernel for a single-row Q4_K/Q5_K projection and
-            // the row kernel for the rest.
-            let production = match kquant_decode_kernel(
-                context.device_name(),
-                format,
-                outputs,
-                rows,
-                /* paired_k */ false,
-            ) {
-                KquantDecodeKernel::Row => "row",
-                KquantDecodeKernel::Cooperative => "cooperative",
-                KquantDecodeKernel::Pairs => "pairs",
-            };
+            // What the dense dispatcher picks for this shape. Dense sessions
+            // opt in with `enable_dense_paired_k_quants`, so the production
+            // kernel is the dense rule, not the shared rule that predates
+            // the opt-in (on a measured device the latter labels a decode
+            // shape cooperative while the model actually runs pairs).
+            let production =
+                match dense_kquant_decode_kernel(context.device_name(), format, outputs, rows) {
+                    KquantDecodeKernel::Row => "row",
+                    KquantDecodeKernel::Cooperative => "cooperative",
+                    KquantDecodeKernel::Pairs => "pairs",
+                };
             let fastest = times
                 .iter()
                 .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
@@ -23335,21 +23353,22 @@ mod tests {
 
     /// The dense pairs rule: which kernel a dense model that opted in runs.
     ///
-    /// The table is the answer to "the pairs kernel is the fastest at every
-    /// measured shape on the 3060 Ti" (TODO-150 事实十四), so it is pinned
-    /// here: the measured device takes pairs for a single row from its
-    /// narrowest measured width on, an unmeasured device gains nothing, and
-    /// no format without a pairs kernel ever reaches it.
+    /// The table is the answer to the two measured devices (TODO-150 事实十四
+    /// and the GB10 probe), so it is pinned here: each measured device takes
+    /// pairs for a single row from its measured floor on, an unmeasured
+    /// device gains nothing, and no format without a pairs kernel ever
+    /// reaches it.
     #[test]
     fn the_dense_pairs_rule_is_the_table() {
         use super::KquantDecodeKernel as K;
         use super::{default_dense_pairs_columns, dense_kquant_decode_kernel, GpuWeightFormat};
         const UNMEASURED: &str = "Some Device Nobody Measured";
         const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const UNIFIED: &str = "NVIDIA GB10";
         const INTEGRATED: &str = "Intel(R) Graphics (MTL)";
 
-        // The measured device: every format with a pairs kernel, from the
-        // narrowest shape that was measured.
+        // The measured discrete device: every format with a pairs kernel,
+        // from the narrowest shape that was measured.
         for format in [
             GpuWeightFormat::Q4_K,
             GpuWeightFormat::Q5_K,
@@ -23373,6 +23392,58 @@ mod tests {
                 dense_kquant_decode_kernel(DISCRETE, format, 1024, 4),
                 K::Row,
                 "{format:?} at four rows"
+            );
+        }
+
+        // The measured unified-memory device: Q4_K from 256 columns; Q5_K
+        // from 512 columns (1024x256 stays cooperative); Q6_K keeps the row
+        // kernel because a single columns floor cannot express its
+        // input-width dependence on this device.
+        assert_eq!(
+            default_dense_pairs_columns(UNIFIED, GpuWeightFormat::Q4_K),
+            Some(256)
+        );
+        assert_eq!(
+            default_dense_pairs_columns(UNIFIED, GpuWeightFormat::Q5_K),
+            Some(512)
+        );
+        assert_eq!(
+            default_dense_pairs_columns(UNIFIED, GpuWeightFormat::Q6_K),
+            None
+        );
+        for columns in [256usize, 1024, 4096, 248320] {
+            assert_eq!(
+                dense_kquant_decode_kernel(UNIFIED, GpuWeightFormat::Q4_K, columns, 1),
+                K::Pairs,
+                "GB10 Q4_K at {columns} columns"
+            );
+        }
+        assert_eq!(
+            dense_kquant_decode_kernel(UNIFIED, GpuWeightFormat::Q5_K, 256, 1),
+            K::Cooperative,
+            "GB10 Q5_K at 256 columns stays cooperative"
+        );
+        for columns in [512usize, 1024, 4096, 248320] {
+            assert_eq!(
+                dense_kquant_decode_kernel(UNIFIED, GpuWeightFormat::Q5_K, columns, 1),
+                K::Pairs,
+                "GB10 Q5_K at {columns} columns"
+            );
+        }
+        assert_eq!(
+            dense_kquant_decode_kernel(UNIFIED, GpuWeightFormat::Q6_K, 1024, 1),
+            K::Row,
+            "GB10 Q6_K keeps the row kernel"
+        );
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert_eq!(
+                dense_kquant_decode_kernel(UNIFIED, format, 1024, 4),
+                K::Row,
+                "GB10 {format:?} at four rows"
             );
         }
 
