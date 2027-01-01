@@ -6230,10 +6230,10 @@ prefill 的代价是每行一次 stage。128 专家的层，arena 预留从 3.6 
 **软件 Vulkan（Lavapipe，device_type 是 CPU）**满足；**独显**拿的是 device-local 的
 arena 加一份同样大的 host 镜像（staging）⇒ 这条路走不了（本机 RTX 3060 Ti 就是）。
 
-**但它在生产里本来就只在 Apple 集成显卡上打开**：`with_cache_limit` 的
-`cache_limit` 在非 Apple 设备上是 `u64::MAX` ⇒ `windowed` 恒为 false ⇒ 窗口根本不会
-被创建，压根到不了「arena 能不能映射」那一步 ⇒ 这条限制只影响它本来就服务的那个
-平台。
+**开关**（2027-01-01 起）：窗口是显式 opt-in，默认关闭——只有
+`RMI_MINICPM5_EXPERT_WINDOW=1`（或 `true` / `on`）才打开，不做设备/内存阈值自动判断；
+用户自己决定要不要用它换内存。因此不支持 host-mapped arena 的设备要由用户自己避免
+开启它。
 
 **覆盖到哪一步了**：
 
@@ -8098,10 +8098,12 @@ if bytes > available { return Err(UnsupportedShape("MiniCPM5 resident graph need
 
 ### TODO-152: 统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-28 做 TODO-111（专家窗口的紧凑 slot）时
-查证）
+**状态**：⚠️ 自动策略未做；2027-01-01 起改为显式环境变量
+`RMI_MINICPM5_EXPERT_WINDOW=1`（默认关闭），不再按 vendor id 自动判断，也不做内存
+预算判断——由用户自己决定是否用窗口换内存。下面记录的是改成显式开关之前的自动策略
+调查；如果将来要做“自动按内存压力启用”，这些结论仍然适用。
 
-**现象**：专家暂存窗口的**策略**只认 Apple：
+**当初的现象**：专家暂存窗口的**策略**只认 Apple：
 
 ```rust
 // src/vulkan.rs
@@ -8115,7 +8117,7 @@ let cache_limit = if context.is_apple_integrated() { heap / 5 * 3 } else { u64::
 ```
 
 ⇒ 别的设备上 `cache_limit = u64::MAX` ⇒ `windowed` 恒为 false ⇒ **窗口只在 M4 上
-存在**。
+存在**。现已被显式 `RMI_MINICPM5_EXPERT_WINDOW` 开关取代。
 
 **两道闸门要分开看**：
 

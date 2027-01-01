@@ -234,6 +234,28 @@ fn multiply(a: usize, b: usize) -> Result<usize, VulkanError> {
     a.checked_mul(b).ok_or(VulkanError::OutOfMemory)
 }
 
+/// The routed-expert window is an explicit memory/bandwidth trade-off.
+/// Default off; when `RMI_MINICPM5_EXPERT_WINDOW=1`, the user opts into
+/// staging selected experts through the window instead of uploading all of
+/// them. No device or memory-budget heuristic enables it automatically.
+fn expert_window_requested() -> bool {
+    expert_window_requested_from(std::env::var("RMI_MINICPM5_EXPERT_WINDOW").ok().as_deref())
+}
+
+fn expert_window_requested_from(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "on"))
+}
+
+#[test]
+fn expert_window_is_explicitly_opted_in() {
+    assert!(!expert_window_requested_from(None));
+    assert!(!expert_window_requested_from(Some("0")));
+    assert!(!expert_window_requested_from(Some("")));
+    assert!(expert_window_requested_from(Some("1")));
+    assert!(expert_window_requested_from(Some("true")));
+    assert!(expert_window_requested_from(Some("on")));
+}
+
 /// Divide, refusing a zero divisor and a remainder.
 fn divide(a: usize, b: usize) -> Result<usize, VulkanError> {
     if b == 0 || !a.is_multiple_of(b) {
@@ -429,12 +451,12 @@ impl DeviceSession {
         capacity: usize,
         max_rows: usize,
     ) -> Result<Self, VulkanError> {
-        // The unified heap includes the memory needed by macOS and other
-        // processes. On a 16 GiB M4, keeping 11.3 GB of expert and trunk
-        // weights pinned together timed out even with per-layer submissions.
-        // Leave room for reclaimable file pages as well as the active window.
-        let cache_limit = if context.is_apple_integrated() {
-            context.device_heap_bytes() / 5 * 3
+        // The window is opt-in: no memory or device heuristic decides for
+        // the user. `RMI_MINICPM5_EXPERT_WINDOW=1` forces the bounded window
+        // (cache_limit = 0) when routed experts exist; otherwise all expert
+        // weights stay resident.
+        let cache_limit = if expert_window_requested() {
+            0
         } else {
             u64::MAX
         };
