@@ -1,14 +1,43 @@
-# MiniCPM-o 4.5 多模态对话、语音输出与双工
+# MiniCPM-o 4.5 / 5.5 多模态对话、语音输出与双工
 
-原始模型与 GGUF 均来自 OpenBMB。语言塔沿用 GGUF 的 `qwen3`，根据 36 层、4096 隐藏维度、151748 词表与 MiniCPM 媒体特殊 token 识别。图像编码使用版本 100045 的独立视觉投影，音频编码使用同一发布版的 Whisper 投影。不要混用 MiniCPM-V 4.7 的投影文件。
+本页覆盖 MiniCPM-o 4.5 与 5.5。两代模型都来自 OpenBMB，但语言塔、视觉投影、音频分块、TTS 头和 vocoder 不同，不能混用组件。5.5 使用 `qwen35moe`（40 层、2048 宽、256 experts top-8 + shared expert、248168 词表）和 `clip.projector_type=minicpmo5`；4.5 使用 `qwen3` 和 `resampler` 100045。不要混用 MiniCPM-V 4.7 的投影文件。
 
-[原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5) · [GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5-GGUF) · [实测矩阵](../../tools/oracle/minicpmo/validation.md)
+[4.5 原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5) · [4.5 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5-GGUF) · [5.5 原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-5_5) · [5.5 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-5_5-GGUF) · [实测矩阵](../../tools/oracle/minicpmo/validation.md)
 
-本适配使用官方 GGUF。实测语言权重为 Q4_K_M 和 Q8_0，未实现直接加载整套原始 safetensors。语音和双工功能处于实验阶段。下文的默认构建适用于 CPU。在 Apple Silicon 上跑 Live 可在构建时加上 `--features vulkan`，运行时使用 `--compute auto` 或 `--compute vulkan`，详见[实测延迟](#live-实测延迟)。
+## MiniCPM-o 5.5
+
+5.5 的官方 GGUF 目录包含主语言塔、视觉投影、音频投影、TTS 和 Token2Wav。TTS 使用 `causal_hift.gguf`，不是 4.5 的 `hifigan2.gguf`；语义投影在 `MiniCPM-o-5_5-tts-F16.gguf` 内，另附的 `projector-F16.gguf` 无需加载。5.5 不提供 `reference.gguf`，不支持声学音色克隆；双工 `--ref-audio` 只作为语言上下文，不能当作声学克隆。
+
+```sh
+M=models/MiniCPM-o-5_5-GGUF
+L="$M/MiniCPM-o-5_5-Q4_K_M.gguf"
+V="$M/vision/MiniCPM-o-5_5-vision-F16.gguf"
+A="$M/audio/MiniCPM-o-5_5-audio-F16.gguf"
+T="$M/tts/MiniCPM-o-5_5-tts-F16.gguf"
+W="$M/token2wav-gguf"
+CLI=target/release/rust-model-inference
+
+"$CLI" --model "$L" --prompt '写出前五个质数。' --temp 0 --max-tokens 32
+"$CLI" --model "$L" --mmproj "$V" --image photo.png --prompt '描述这张图片。'
+"$CLI" --model "$L" --mmproj "$V" --audio-mmproj "$A" --audio speech.wav --prompt '逐字转录。' --temp 0
+"$CLI" --model "$L" --mmproj "$V" --video example.mp4 --prompt '画面中发生了什么？'
+"$CLI" --model "$L" --tts-model "$T" --tts-mmproj "$W" --tts \
+  --prompt 'The little red train arrived at the station.' --seed 17 --out read.wav
+"$CLI" --model "$L" --audio-mmproj "$A" --tts-model "$T" --tts-mmproj "$W" \
+  --compute auto --threads 8 --max-context 512 --duplex < input.jsonl > events.jsonl
+```
+
+`--tts-mmproj` 目录必须含 `encoder.gguf`、`flow_extra.gguf`、`flow_matching.gguf`、`prompt_cache.gguf` 和 `causal_hift.gguf`。5.5 只验证了 Q4_K_M；Q8_0、F16、BF16 语言权重未下载、未验证。离线视频最多八帧，每帧只使用 overview，不做切片；JEV 只接入文本和图像，音频/视频 JEV 尚未接线。
+
+5.5 的离线音频按官方 `audio_chunk_length=1.0` 使用 50 帧分块注意力，流式麦克风路径使用全注意力。音频投影当前在 CPU 执行；不要把离线音频结果表述为与 llama.cpp-omni 逐值一致，后者音频路径使用全注意力。双工流式 T2W 采用 llama.cpp-omni 的 O5 边界：首块 force-flush 阈值为 10（其余为 28），不添加 3×4218 静音前缀、`short_turn_pad` 和 seam notch；官方 HF `cap_duplex.py` 的默认策略不同。
+
+5.5 双工握手会为后续单元预留 256 个 token；`--max-context 256` 会因提示预算不足而失败，实测 320 可启动并完成历史裁剪。GPU 路径是混合执行：严格 `vulkan` 下图像/音频请求会打印 `backend=partial`，语言塔在设备上，音频投影和部分媒体计算仍在 CPU。GPU 文本/双工相对 CPU 可出现 1 个 token 的数值差异，TTS 波形也属有损路径；这些差异不作为逐位验收门槛。详见 [5.5 验证记录](../../tools/oracle/minicpmo/validation.md#minicpm-o-55)。
+
+以下 4.5 说明保留原有组件、语音复刻和 Live 配置。4.5 实测语言权重为 Q4_K_M 和 Q8_0，未实现直接加载整套原始 safetensors。语音和双工功能处于实验阶段。下文的默认构建适用于 CPU。在 Apple Silicon 上跑 Live 可在构建时加上 `--features vulkan`，运行时使用 `--compute auto` 或 `--compute vulkan`，详见[实测延迟](#live-实测延迟)。
 
 ## CLI
 
-把 `M` 换成官方 GGUF 目录。纯文本只需主 GGUF，图片和视频帧使用视觉投影 `--mmproj`。读取音频输入需要 `--audio-mmproj`。未配语音输出时，CLI 和服务端都要求音频投影与视觉投影一起提供。配齐 `--tts-model` 和 `--tts-mmproj` 后，纯音频场景可省略视觉投影。
+以下命令以 4.5 为例，把 `M` 换成官方 GGUF 目录。纯文本只需主 GGUF，图片和视频帧使用视觉投影 `--mmproj`。读取音频输入需要 `--audio-mmproj`。未配语音输出时，CLI 和服务端都要求音频投影与视觉投影一起提供。配齐 `--tts-model` 和 `--tts-mmproj` 后，纯音频场景可省略视觉投影。
 
 ```sh
 M=models/MiniCPM-o-4_5-GGUF

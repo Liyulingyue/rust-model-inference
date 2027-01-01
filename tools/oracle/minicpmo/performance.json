@@ -679,5 +679,105 @@
         "static_upload_bytes": 356866112
       }
     ]
+  },
+  "minicpmo_5_5": {
+    "date": "2027-01-01",
+    "host": "Apple M3 Max",
+    "os": "27.3",
+    "threads": 8,
+    "context": 512,
+    "weights": "Q4_K_M",
+    "build": "release-fast with --features vulkan",
+    "metric": "single CLI wall time including startup and device initialization, seconds",
+    "notes": "One process per entry; F32 KV unless noted; background load varied. HTTP and WebSocket smoke used CPU with F16 KV.",
+    "cli": [
+      {
+        "capability": "text",
+        "cpu": 17.93,
+        "auto": 68.9,
+        "vulkan": 118.57,
+        "result": "five primes; F32 GPU prints a numbered list while CPU prints one line"
+      },
+      {
+        "capability": "image",
+        "cpu": 27.25,
+        "auto": 48.66,
+        "vulkan": 100.77,
+        "result": "Red"
+      },
+      {
+        "capability": "audio",
+        "cpu": 10.64,
+        "auto": 61.88,
+        "vulkan": 112.95,
+        "result": "transcript of the fixed Mandarin question"
+      },
+      {
+        "capability": "tts",
+        "cpu": 27.74,
+        "auto": 62.67,
+        "vulkan": 67.5,
+        "wav_bytes": {
+          "cpu": 178604,
+          "auto": 145964,
+          "vulkan": 145964
+        },
+        "result": "24 kHz mono WAV, 96-code budget"
+      },
+      {
+        "capability": "duplex",
+        "cpu": 22.98,
+        "auto": 59.66,
+        "vulkan": 71.24,
+        "actions": ["listen", "listen", "listen", "speak"],
+        "text": {
+          "cpu": "你好，我是",
+          "auto": "你好，我",
+          "vulkan": "你好，我"
+        }
+      },
+      {
+        "capability": "duplex_frame",
+        "cpu": 39.36,
+        "auto": 54.74,
+        "vulkan": 88.22,
+        "actions": ["listen", "listen", "listen", "speak"],
+        "text": {
+          "cpu": "你好，我是",
+          "auto": "你好，我",
+          "vulkan": "你好，我"
+        }
+      }
+    ],
+    "kv_f16": {
+      "text": {
+        "cpu": 4.79,
+        "auto": 56.31,
+        "vulkan": 115.27
+      },
+      "duplex": {
+        "cpu": 12.8,
+        "auto": 66.63,
+        "vulkan": 67.4,
+        "text": {
+          "cpu": "你好，我",
+          "auto": "你好，我",
+          "vulkan": "你好，我"
+        }
+      }
+    },
+    "http_f16_cpu": {
+      "chat_text_s": 19.74,
+      "chat_image_s": 23.79,
+      "video_chat_s": 17.31,
+      "audio_chat_s": 9.87,
+      "audio_chat_speak_s": 15.73,
+      "audio_chat_speak_audio_bytes": 124844,
+      "audio_chat_speak_codes": 61,
+      "audio_speech_s": 4.59,
+      "audio_speech_wav_bytes": 32684,
+      "jev_image_s": 23.15,
+      "jev_image_probability_a": 0.9999985694885254
+    }
   }
 }

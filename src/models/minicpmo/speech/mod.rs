@@ -1,5 +1,6 @@
 //! MiniCPM-o's semantic projector, TTS Llama and Step-Audio token-to-wave decoder.
 use super::vision::Encoder;
+use super::Version;
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::nn::{load_float_values, Linear};
@@ -10,6 +11,7 @@ mod flow;
 mod reference;
 mod talker;
 mod vocoder;
+mod vocoder55;
 pub(crate) use reference::validate_pcm as validate_reference;
 pub use talker::Talker;
 
@@ -20,7 +22,7 @@ const MEL: usize = 80;
 const STEPS: usize = 5;
 const HISTORY: usize = 100;
 type Source = Arc<dyn TensorSource>;
-type Result<T> = std::result::Result<T, String>;
+type Result<T, E = String> = std::result::Result<T, E>;
 
 pub struct Speech {
     pub tts: Source,
@@ -59,8 +61,21 @@ fn check_shape(s: &dyn TensorSource, name: &str, shape: &[u64], ty: GGMLType) ->
 }
 
 impl Speech {
+    /// 5.5 stores the code head as a standard `[hidden, vocab]` matrix and a
+    /// 2048-wide semantic projector; 4.5 uses the transposed fused head.
+    pub fn version(&self) -> Result<Version, String> {
+        version_of(self.tts.as_ref())
+    }
+
     pub fn validate(&self) -> Result<()> {
-        talker::validate(self)?;
+        let version = self.version()?;
+        if version == Version::V55 && self.reference.is_some() {
+            return Err(
+                "MiniCPM-o 5.5 does not support acoustic voice cloning; remove token2wav-gguf/reference.gguf"
+                    .into(),
+            );
+        }
+        talker::validate(self, version)?;
         for (model, arch, name, dims) in [
             (
                 &self.encoder,
@@ -80,12 +95,25 @@ impl Speech {
                 "estimator.in_proj.weight",
                 &[320, 512],
             ),
-            (&self.hift, "hifigan2", "conv_pre.weight", &[7, 80, 512]),
         ] {
             check_arch(model.as_ref(), arch)?;
             check_shape(model.as_ref(), name, dims, GGMLType::F32)?;
         }
-        flow::check_prompt(self.prompt.as_ref())?;
+        match version {
+            Version::V45 => {
+                check_arch(self.hift.as_ref(), "hifigan2")?;
+                check_shape(
+                    self.hift.as_ref(),
+                    "conv_pre.weight",
+                    &[7, 80, 512],
+                    GGMLType::F32,
+                )?;
+            }
+            Version::V55 => {
+                crate::models::sophon_realtime::hift::HiFT::load_causal_hift(self.hift.as_ref())?;
+            }
+        }
+        flow::check_prompt(self.prompt.as_ref(), version)?;
         if let Some(frontend) = &self.reference {
             reference::validate(frontend.as_ref())?;
         }
@@ -101,26 +129,84 @@ impl Speech {
 
     /// A template is shared across turns. KV updates always belong to one utterance.
     pub fn voice(&self, reference: Option<&[f32]>, cancel: &dyn Fn() -> bool) -> Result<Voice> {
+        let version = self.version()?;
         let cache = match reference {
             Some(pcm) => self.clone_prompt(pcm, cancel)?,
-            None => flow::Cache::from_source(self.prompt.as_ref())?,
+            None => flow::Cache::from_source(self.prompt.as_ref(), version)?,
         };
-        Ok(Voice(cache))
+        Ok(Voice { cache, version })
+    }
+}
+
+pub fn version_of(tts: &dyn TensorSource) -> Result<Version, String> {
+    let info = tts
+        .tensor_info("head_code.0.weight")
+        .ok_or("Missing MiniCPM-o TTS head_code.0.weight")?;
+    match info.dims.as_slice() {
+        [768, 6562] => Ok(Version::V55),
+        [6562, 768] => Ok(Version::V45),
+        dims => Err(format!("Unsupported MiniCPM-o TTS head layout {dims:?}")),
     }
 }
 
 #[derive(Clone)]
-pub struct Voice(flow::Cache);
+pub struct Voice {
+    cache: flow::Cache,
+    version: Version,
+}
 
 impl Voice {
-    pub fn stream<'a>(self, model: &'a Speech, seed: u64) -> Stream<'a> {
-        Stream {
+    pub fn stream<'a>(self, model: &'a Speech, seed: u64) -> Result<Stream<'a>, String> {
+        let vocoder = match self.version {
+            Version::V45 => VocoderKind::V45(vocoder::Vocoder::new(seed)),
+            Version::V55 => VocoderKind::V55(vocoder55::Vocoder::new(model, seed)?),
+        };
+        let noise = match self.version {
+            Version::V45 => Noise::new(seed).normal((HISTORY + 2 * (CHUNK + LOOKAHEAD)) * MEL),
+            Version::V55 => {
+                // O5 fills its noise buffer from frame 0 and indexes past the prompt.
+                let prompt = self.cache.prompt_rows();
+                let all =
+                    Noise::new(seed).normal((prompt + HISTORY + 2 * (CHUNK + LOOKAHEAD)) * MEL);
+                all[prompt * MEL..].to_vec()
+            }
+        };
+        Ok(Stream {
             model,
-            cache: self.0,
+            cache: self.cache,
+            version: self.version,
             pending: Vec::new(),
-            noise: Noise::new(seed).normal((HISTORY + 2 * (CHUNK + LOOKAHEAD)) * MEL),
-            vocoder: vocoder::Vocoder::new(seed),
+            noise,
+            vocoder,
             finished: false,
+        })
+    }
+}
+
+enum VocoderKind<'a> {
+    V45(vocoder::Vocoder),
+    V55(vocoder55::Vocoder<'a>),
+}
+
+impl VocoderKind<'_> {
+    fn push(
+        &mut self,
+        model: &Speech,
+        mel: &[f32],
+        last: bool,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            VocoderKind::V45(vocoder) => vocoder.push(model, mel, last, cancel, emit),
+            VocoderKind::V55(vocoder) => vocoder.push(mel, last, cancel, emit),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        match self {
+            VocoderKind::V45(vocoder) => vocoder.finished,
+            VocoderKind::V55(vocoder) => vocoder.finished,
         }
     }
 }
@@ -128,9 +214,10 @@ impl Voice {
 pub struct Stream<'a> {
     model: &'a Speech,
     cache: flow::Cache,
+    version: Version,
     pending: Vec<u32>,
     noise: Vec<f32>,
-    vocoder: vocoder::Vocoder,
+    vocoder: VocoderKind<'a>,
     finished: bool,
 }
 
@@ -156,9 +243,13 @@ impl Stream<'_> {
             return Err("Invalid speech codes or already finished stream".into());
         }
         self.pending.extend_from_slice(codes);
+        let threshold = match self.version {
+            Version::V45 => 5 + LOOKAHEAD,
+            Version::V55 => 10,
+        };
         while self.pending.len()
             >= if force_flush {
-                5 + LOOKAHEAD
+                threshold
             } else {
                 CHUNK + LOOKAHEAD
             }
@@ -166,7 +257,7 @@ impl Stream<'_> {
         {
             check_cancel(cancel)?;
             let count = self.pending.len().min(CHUNK + LOOKAHEAD);
-            let end = last && count < CHUNK + LOOKAHEAD && !(force_flush && count >= 5 + LOOKAHEAD);
+            let end = last && count < CHUNK + LOOKAHEAD && !(force_flush && count >= threshold);
             let mel = self.model.flow_chunk(
                 &mut self.cache,
                 &self.pending[..count],
@@ -179,7 +270,7 @@ impl Stream<'_> {
                 .drain(..if end { count } else { count - LOOKAHEAD });
             self.vocoder.push(self.model, &mel, end, cancel, emit)?;
         }
-        if last && !self.vocoder.finished {
+        if last && !self.vocoder.finished() {
             self.vocoder.push(self.model, &[], true, cancel, emit)?;
         }
         self.finished = last;
@@ -339,5 +430,34 @@ pub(super) mod tests {
     pub(super) fn compare(name: &str, actual: &[f32], limit: f64) {
         let error = relative_l2(name, actual);
         assert!(error <= limit, "{name}: {error} > {limit}");
+    }
+
+    #[test]
+    fn speech_version_is_identified_by_the_tts_head_layout() {
+        struct Head {
+            info: crate::core::tensor::TensorInfo,
+        }
+        impl TensorSource for Head {
+            fn metadata(&self, _: &str) -> Option<&crate::MetaValue> {
+                None
+            }
+            fn tensor_info(&self, name: &str) -> Option<&crate::core::tensor::TensorInfo> {
+                (name == "head_code.0.weight").then_some(&self.info)
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+        let make = |dims| Head {
+            info: crate::core::tensor::TensorInfo {
+                name: "head_code.0.weight".into(),
+                dims,
+                ggml_type: GGMLType::F16,
+                offset: 0,
+            },
+        };
+        assert_eq!(version_of(&make(vec![6562, 768])).unwrap(), Version::V45);
+        assert_eq!(version_of(&make(vec![768, 6562])).unwrap(), Version::V55);
+        assert!(version_of(&make(vec![768, 100])).is_err());
     }
 }

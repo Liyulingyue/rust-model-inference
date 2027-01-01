@@ -7,6 +7,7 @@
 //! `v.tok_embd_sep`.
 
 use super::config::MiniCpmV47Config;
+use super::MINICPMO5_PROJECTOR_TYPE;
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::ops::kernel::QuantizedTensor;
 use crate::ops::kernel::Weight;
@@ -201,6 +202,26 @@ impl MiniCpmV47Weights {
         let mut layers = Vec::with_capacity(config.n_layer);
         for il in 0..config.n_layer {
             let p = format!("v.blk.{il}");
+            // The 5.5 converter names the two FFN projections swapped relative to
+            // 4.7 (`mlp.fc1` -> `ffn_down`, `mlp.fc2` -> `ffn_up`). Pick the up
+            // projection by its input width, matching llama.cpp's CoreML reader.
+            let up_weight = format!("{p}.ffn_up.weight");
+            let up_dims = tensor_dims(source, &up_weight)?;
+            let (up_w, up_b, down_w, down_b) = if up_dims.first() == Some(&config.n_ff) {
+                (
+                    format!("{p}.ffn_down.weight"),
+                    format!("{p}.ffn_down.bias"),
+                    up_weight,
+                    format!("{p}.ffn_up.bias"),
+                )
+            } else {
+                (
+                    up_weight,
+                    format!("{p}.ffn_up.bias"),
+                    format!("{p}.ffn_down.weight"),
+                    format!("{p}.ffn_down.bias"),
+                )
+            };
             layers.push(ViTLayer {
                 ln1_w: decode_param(source, &format!("{p}.ln1.weight"), 1, d)?,
                 ln1_b: decode_param(source, &format!("{p}.ln1.bias"), 1, d)?,
@@ -234,20 +255,8 @@ impl MiniCpmV47Weights {
                 )?,
                 ln2_w: decode_param(source, &format!("{p}.ln2.weight"), 1, d)?,
                 ln2_b: decode_param(source, &format!("{p}.ln2.bias"), 1, d)?,
-                ff_up: projection(
-                    source,
-                    &format!("{p}.ffn_up.weight"),
-                    &format!("{p}.ffn_up.bias"),
-                    d,
-                    config.n_ff,
-                )?,
-                ff_down: projection(
-                    source,
-                    &format!("{p}.ffn_down.weight"),
-                    &format!("{p}.ffn_down.bias"),
-                    config.n_ff,
-                    d,
-                )?,
+                ff_up: projection(source, &up_w, &up_b, d, config.n_ff)?,
+                ff_down: projection(source, &down_w, &down_b, config.n_ff, d)?,
             });
         }
 
@@ -337,18 +346,27 @@ impl MiniCpmV47Weights {
             )?,
         };
 
-        let sep_info = source
-            .tensor_info("v.tok_embd_sep")
-            .ok_or("Missing tensor: v.tok_embd_sep")?;
-        let sep_dims: Vec<usize> = sep_info.dims.iter().map(|&v| v as usize).collect();
-        if sep_dims.len() != 2 || sep_dims[0] != config.n_embd_text {
-            return Err(format!(
-                "v.tok_embd_sep: expected [{}, *], got {sep_dims:?}",
-                config.n_embd_text
-            ));
-        }
-        let n_sep_rows = sep_dims[1];
-        let tok_embd_sep = decode_param(source, "v.tok_embd_sep", config.n_embd_text, n_sep_rows)?;
+        let separator_optional = source
+            .metadata("clip.projector_type")
+            .and_then(|value| value.to_string_val())
+            == Some(MINICPMO5_PROJECTOR_TYPE);
+        let (n_sep_rows, tok_embd_sep) = match source.tensor_info("v.tok_embd_sep") {
+            Some(sep_info) => {
+                let sep_dims: Vec<usize> = sep_info.dims.iter().map(|&v| v as usize).collect();
+                if sep_dims.len() != 2 || sep_dims[0] != config.n_embd_text {
+                    return Err(format!(
+                        "v.tok_embd_sep: expected [{}, *], got {sep_dims:?}",
+                        config.n_embd_text
+                    ));
+                }
+                let n_sep_rows = sep_dims[1];
+                let tok_embd_sep =
+                    decode_param(source, "v.tok_embd_sep", config.n_embd_text, n_sep_rows)?;
+                (n_sep_rows, tok_embd_sep)
+            }
+            None if separator_optional => (0, Vec::new()),
+            None => return Err("Missing tensor: v.tok_embd_sep".into()),
+        };
 
         Ok(Self {
             config,

@@ -751,16 +751,31 @@ pub fn run_qwen3_family_multimodal_logits(
             n_threads_arg,
             std::thread::available_parallelism().map_or(1, |n| n.get()),
         );
-        return crate::models::minicpmo::runtime::image_logits(
-            model_source,
-            vision.as_ref(),
-            image,
-            prompt,
-            system_prompt,
-            threads,
-            prefill_batch_size,
-            max_context,
-        );
+        let logits = match crate::models::minicpmo::version(llm_source) {
+            Some(crate::models::minicpmo::Version::V55) => {
+                crate::models::minicpmo::runtime55::image_logits(
+                    model_source.as_ref(),
+                    vision.as_ref(),
+                    image,
+                    prompt,
+                    system_prompt,
+                    threads,
+                    prefill_batch_size,
+                    max_context,
+                )
+            }
+            _ => crate::models::minicpmo::runtime::image_logits(
+                model_source,
+                vision.as_ref(),
+                image,
+                prompt,
+                system_prompt,
+                threads,
+                prefill_batch_size,
+                max_context,
+            ),
+        };
+        return logits;
     }
     if crate::app::arch_of(llm_source) == "mage_vl" {
         if video_path.is_some() || audio_path.is_some() {
@@ -1161,6 +1176,33 @@ pub fn run_qwen35_family_multimodal_logits(
     // them, which is how `--chat-template-file` got dropped on this path.
     jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<f32>, std::time::Duration), String> {
+    if crate::models::minicpmo::matches(llm_source) {
+        if crate::models::minicpmo::version(llm_source)
+            != Some(crate::models::minicpmo::Version::V55)
+        {
+            return Err("MiniCPM-o 4.5 visual JEV uses the qwen3 multimodal helper".into());
+        }
+        if video_path.is_some() || audio_path.is_some() {
+            return Err("MiniCPM-o visual JEV requires a still image".into());
+        }
+        let vision =
+            open_model_source(mmproj_path, ComponentRole::Mmproj).map_err(|e| e.to_string())?;
+        let image = decode_image(image_path.ok_or("MiniCPM-o visual JEV needs an image")?)?;
+        let threads = resolve_thread_count(
+            n_threads_arg,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        );
+        return crate::models::minicpmo::runtime55::image_logits(
+            llm_source,
+            vision.as_ref(),
+            image,
+            prompt,
+            system_prompt,
+            threads,
+            prefill_batch_size,
+            max_context,
+        );
+    }
     if audio_path.is_some() {
         return Err(format!(
             "Only gemma4 architecture is supported for multimodal audio, got: qwen35"

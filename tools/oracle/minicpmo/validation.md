@@ -1,6 +1,77 @@
-# MiniCPM-o 4.5 validation
+# MiniCPM-o 4.5 / 5.5 validation
 
 **Experimental** · Measured 2026-12-26–27, rechecked 2026-12-29 · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. [File hashes](pins.json) · [Reproduction](README.md) · [CLI and HTTP examples](../../../docs/develop/MINICPMO.md) · [Timings](performance.json).
+
+## MiniCPM-o 5.5
+
+**Experimental** · Measured 2027-01-01 · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. The only downloaded and exercised language precision is Q4_K_M. File hashes and ModelScope revisions are in [pins.json](pins.json); the language file is `MiniCPM-o-5_5-Q4_K_M.gguf` (21,166,323,776 bytes, SHA-256 `20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b`).
+
+### Contract and components
+
+- The language tower is `qwen35moe`: 40 blocks, width 2048, 256 experts with top-8 routing plus a shared expert, and a 248,168-row embedding matrix. Required special IDs are `<image>=248078`, `</image>=248079`, `<slice>=248088`, `</slice>=248089`, `<image_id>=248090`, `</image_id>=248091`, `<|audio_start|>=248070`, `<|audio|>=248096`, `<|audio_end|>=248071`, `<|im_start|>=248045`, `<|im_end|>=248046`, `<|tts_bos|>=248100`, `<|tts_eos|>=248101`, `<unit>=248094`, and `</unit>=248095`. The 5.5 tokenizer configuration has no 4.5 `bad_token_ids` mask.
+- The vision projector declares `clip.projector_type=minicpmo5`, `clip.minicpmv_version=100046`, and `clip.vision.projection_dim=0`; the text width 2048 is inferred from `mm.down.weight`. The vision FFN up/down names are width-adaptive. The canvas M-RoPE implementation follows the official `mrope_canvas.py` contract (`structural_gap`, `compute_llm_grid`, endpoint-inclusive `linspace().round()`, halo, row separators, and image IDs); Rust uses `[t,t,t,0]` with `interleaved_mrope=true`.
+- Offline audio follows the official `audio_chunk_length=1.0` contract (50-frame chunked attention). The streaming `AudioStream` path uses full attention, matching the official streaming contract. The audio projector currently runs on the CPU. This is intentionally not described as value-identical to llama.cpp-omni, whose audio path uses full attention.
+- TTS has `head_code.0.weight` shaped `[768, 6562]` and a `projector_semantic` 2048→768 with L2 normalization. The exported `projector_semantic_norm` weights are present but are not used by the official 5.5 configuration. The separate `tts/MiniCPM-o-5_5-projector-F16.gguf` is not loaded by the runtime.
+- Token2Wav uses `causal_hift.gguf` (`general.architecture=causal_hift`) with `DELAY=8`, `HOP=480`, `F0_RIGHT=3`, `HARMONICS=9`, and a 3,840-sample zero prefix (`DELAY × HOP`) on the first non-final block.
+- 5.5 has no `reference.gguf`. `Speech::validate` rejects an acoustic reference frontend for 5.5, and `--ref-audio` in duplex is language context only, not voice cloning.
+- Streaming T2W follows the llama.cpp-omni O5 boundary: first-block force-flush threshold 10 (otherwise 28), no 3×4218 silence prefix, no `short_turn_pad`, and no seam notch. The default HF `cap_duplex.py` policy differs and was not used for this matrix.
+
+### Fixed Oracle
+
+The independent Oracle is OpenBMB/llama.cpp-omni at commit `de250a94fbeb31711891e702b12963002bf676a7`. Temporary instrumentation in `tools/omni` was kept outside this repository; the Rust tests consume fixed prompt IDs, logits and feature dumps. Discrete prompt/tokenizer checks are exact; floating and lossy feature checks use the metrics below.
+
+| Boundary | Input / reference | Result |
+|---|---|---|
+| Prompt and greedy continuation | 26-token non-thinking prompt; same Q4_K_M weights | 26/26 prompt IDs; greedy `[17,11,220,18,11,220,20,11,220,22,11,220,16,16]` |
+| Vision frame | 448×448 red tile, 8×8×2048 features | `max_abs=0.001180`, relative L2 `0.001116`, cosine `0.9999994` |
+| Audio projection | 3.2 s 16 kHz mono fixture, 32×2048 features | `max_abs=0.000342`, relative L2 `0.000187`, cosine `1.0000000` |
+
+The audio fixture must match the exported oracle length. A 3.12 s recording produced 31 pooled rows and was correctly rejected against the 32-row `o55-audio-py32.f32` dump; the 3.2 s `o55-question16-32.wav` fixture produced 32 rows and passed. This is a fixture-length check, not an implementation divergence.
+
+### CLI matrix
+
+The latest `release-fast` build with `--features vulkan` was run with Q4_K_M, eight threads, context 512, and F32 KV unless stated. Timings are single-process wall times including startup and device initialization; they are not a latency guarantee.
+
+| Capability | CPU | Auto | Vulkan | Observed result |
+|---|---:|---:|---:|---|
+| Text | 17.93 s | 68.90 s | 118.57 s | Five primes; CPU prints one line, F32 GPU prints a numbered list |
+| Image | 27.25 s | 48.66 s | 100.77 s | `Red` |
+| Audio transcription | 10.64 s | 61.88 s | 112.95 s | `你好，请用一句话介绍一下你自己。` |
+| TTS, 96-code budget | 27.74 s / 178,604 B | 62.67 s / 145,964 B | 67.50 s / 145,964 B | 24 kHz mono WAV |
+| Duplex, 4 s input | 22.98 s | 59.66 s | 71.24 s | `listen,listen,listen,speak`; CPU text `你好，我是`, GPU text `你好，我` |
+| Duplex with 448×448 frame | 39.36 s | 54.74 s | 88.22 s | Same four actions; CPU text `你好，我是`, GPU text `你好，我` |
+| JEV text, CPU | 18.33 s | — | — | `A:1.0000` |
+| JEV image, CPU | 28.73 s | — | — | `A:0.9999987` (earlier three-backend smoke selected A on all three) |
+
+F16 language KV was also exercised on all three policies. Text remained correct (`2、3、5、7、11`), with CPU/Auto/Vulkan times 4.79/56.31/115.27 s. Duplex remained `listen,listen,listen,speak`; CPU/Auto/Vulkan times were 12.80/66.63/67.40 s and all three produced `你好，我`. The F32 CPU duplex text differs from F16 CPU (`你好，我是` vs `你好，我`), demonstrating that `--kv-cache f16` reaches the 5.5 session rather than being silently ignored.
+
+A 320-token context test with 12 seconds of frame-bearing input completed successfully after exercising the 5.5 history eviction/replay path. A 256-token context fails at session setup because the duplex prefix reserves 256 tokens for units; this is an explicit capacity error, not a fallback.
+
+### HTTP and WebSocket smoke
+
+The server was run on CPU with `--kv-cache f16` and the same Q4_K_M/vision/audio/TTS components. `POST /v1/chat/completions` returned `2, 3, 5, 7, 11` for text and `Red` for the red image; `/v1/video/chat` returned `Red`; `/v1/audio/chat` transcribed the Mandarin fixture; `output_audio:true` returned `Hello! How can I help you today` with 124,844 audio bytes and 61 speech codes; `/v1/audio/speech` returned a 32,684-byte RIFF WAV; `/v1/jev/image` chose A with probability `0.9999985695`. WebSocket `/v1/realtime` and `/v1/duplex` each produced four decisions (`listen,listen,listen,speak`), response text `你好，我`, two audio deltas, and a clean `session.closed`.
+
+### Engineering and regression boundaries
+
+- `cargo fmt --check`, `git diff --check`, `scripts/todo_audit.py --check`, and `scripts/default_audit.py --check` passed. `cargo metadata --locked --no-deps` still lists the existing two main binaries (`rust-model-inference` and `rust-model-server`) plus the pre-existing utility targets; no target was added or removed.
+- Filtered release-fast tests: `minicpmo::` 29 passed / 13 ignored; `minicpmv::` 19 passed; `app::minicpmo::tests` 3 passed; `qwen35moe_accepts_the_minicpmo5_projector` 1 passed. The three ignored 5.5 Oracle tests passed with the pinned files (`prompt_and_greedy_match_official_v55`, `vision_frame_matches_oracle_v55`, `audio_projection_matches_oracle_v55`).
+- The full release-fast library run reported 2,716 passed, 231 ignored, and 3 failures in untouched bitwise tests (`ops::math::exp_exact`, `ops::math::tanh_exact`, and `ops::matmul::neon_tests`). Those failures are recorded as an unrelated baseline/environment boundary, not as passing coverage.
+- The shared `minicpmv/vision.rs` fixes (vit-merger residual buffer sizing and writing `post_ln` back into `merged_out`) affect MiniCPM-V 4.7 as well. No 4.7 real weights were available in this checkout, so 4.7 was covered only by the filtered unit suite, not a real-weight regression.
+
+### Scope and limitations
+
+| Item | Implementation | Verification / limitation |
+|---|---|---|
+| Q4_K_M language + F16 vision/audio/TTS + `causal_hift` | Implemented | CLI CPU/Auto/Vulkan for text, image, video, audio, TTS, duplex and JEV text/image; HTTP and WebSocket smoke on CPU F16 |
+| Q8_0 / F16 / BF16 language weights | Shared GGUF loader path | Not downloaded and not verified for 5.5; no quality or token comparison |
+| Audio projector | CPU chunked offline / full-attention streaming | Official Python contract aligned; not claimed value-identical to llama.cpp-omni offline audio |
+| Acoustic voice cloning | Not supported for 5.5 | No `reference.gguf`; `reference.gguf` is rejected; duplex `--ref-audio` is language context only |
+| GPU media paths | Mixed execution | Strict Vulkan reports `backend=partial` for image/audio modes; audio projector and some media work stay on CPU |
+| T2W policy | llama.cpp-omni O5 boundary | Differs from the default HF `cap_duplex.py` policy; waveform/RNG/flow are lossy and not bit-exact |
+| Video frames | Overview-only, up to 8 frames | No slicing; a red clip is a smoke case, not temporal-reasoning validation |
+| JEV | Text and image only | Audio/video JEV routes are not wired for 5.5 |
+| Server GPU matrix | CLI covers CPU/Auto/Vulkan | HTTP and WebSocket smoke were run on CPU F16 only; no full server Auto/Vulkan sweep after the final patch |
+| Duplex cancellation | Explicit `response.cancel` path not replayed | 5.5 `interrupt` closes the current unit; the cancellation transport boundary remains untested |
 
 ## Live GPU path
 

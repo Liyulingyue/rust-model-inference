@@ -102,6 +102,9 @@ pub fn validate_mmproj_capabilities(
         Some(other) if other == crate::models::minicpmv::PROJECTOR_TYPE => {
             ProjectorFamily::MiniCpmV47
         }
+        Some(other) if other == crate::models::minicpmv::MINICPMO5_PROJECTOR_TYPE => {
+            ProjectorFamily::MiniCpmV47
+        }
         Some(other) => {
             return Err(format!("Unsupported clip.projector_type: {other}"));
         }
@@ -661,6 +664,19 @@ mod tests {
             )
         }
 
+        fn minicpmo5() -> Arc<dyn TensorSource> {
+            Stub::with(
+                vec![
+                    (
+                        "clip.projector_type",
+                        MetaValue::String(crate::models::minicpmv::MINICPMO5_PROJECTOR_TYPE.into()),
+                    ),
+                    ("clip.has_vision_encoder", MetaValue::Bool(true)),
+                ],
+                &["mm.up.weight", "mm.down.weight", "v.patch_embd.weight"],
+            )
+        }
+
         fn omni() -> Arc<dyn TensorSource> {
             Stub::with(
                 vec![
@@ -941,6 +957,14 @@ mod tests {
         let family =
             validate_mmproj_capabilities("qwen35moe", Stub::minicpmv().as_ref(), MediaKind::Image)
                 .expect("MiniCPM-V 4.7 35B-A3B pairing must be accepted");
+        assert_eq!(family, ProjectorFamily::MiniCpmV47);
+    }
+
+    #[test]
+    fn qwen35moe_accepts_the_minicpmo5_projector() {
+        let family =
+            validate_mmproj_capabilities("qwen35moe", Stub::minicpmo5().as_ref(), MediaKind::Image)
+                .expect("MiniCPM-o 5.5 pairing must be accepted");
         assert_eq!(family, ProjectorFamily::MiniCpmV47);
     }
 

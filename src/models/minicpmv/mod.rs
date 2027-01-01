@@ -9,7 +9,7 @@ pub mod slicing;
 pub mod vision;
 pub mod weights;
 
-pub use config::{MiniCpmV47Config, PROJECTOR_TYPE};
+pub use config::{MiniCpmV47Config, MINICPMO5_PROJECTOR_TYPE, PROJECTOR_TYPE};
 pub use slicing::{get_slice_instructions, ImageSize, SliceBox, SliceInstructions};
 pub use vision::{
     append_suffix, encode_tile, suffix_plan, MiniCpmV47Scratch, SUFFIX_LAST, SUFFIX_OV,
