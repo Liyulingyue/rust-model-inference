@@ -190,6 +190,32 @@ impl<'a> AceMusicModel<'a> {
         &self.config
     }
 
+    /// The trunk as a plain Qwen3.5 stack, for probes only.
+    ///
+    /// The device session is built from a plan of visits and refuses a trunk
+    /// whose visit count is not its cache layout, so a probe that wants the
+    /// forward cost of these weights on the device has to hand it the
+    /// physical layers with the loop's expansion undone: the layer count,
+    /// and the recurrence of each layer as the physical layer sees it (the
+    /// loop's `is_recurrent` is indexed by *visit*). The model is no longer
+    /// the loop after this; the probe measures the loop first.
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(crate) fn trunk_as_plain_stack(&mut self) -> &mut HybridTrunk<'a> {
+        let physical = self.trunk.layers.len();
+        let mut is_recurrent = Vec::with_capacity(physical);
+        for layer in 0..physical {
+            let visit = self
+                .config
+                .plan
+                .first_occurrence(layer)
+                .expect("every physical layer is visited");
+            is_recurrent.push(self.trunk.config.is_recurrent[visit]);
+        }
+        self.trunk.config.n_layer = physical;
+        self.trunk.config.is_recurrent = is_recurrent;
+        &mut self.trunk
+    }
+
     /// Whether a logical visit starts a core block.
     ///
     /// The upstream wraps the layers whose *physical* index is the core's

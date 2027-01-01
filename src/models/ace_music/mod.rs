@@ -347,3 +347,7 @@ mod dit_tests;
 #[cfg(test)]
 #[path = "language_tests.rs"]
 mod language_tests;
+
+#[cfg(all(test, feature = "vulkan"))]
+#[path = "device_probe_tests.rs"]
+mod device_probe_tests;
