@@ -3,6 +3,8 @@ mod bandwidth;
 mod cached_attention;
 mod expert_window;
 mod external_kv;
+#[cfg(test)]
+mod fma_peak;
 pub(crate) mod linear_graph;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
