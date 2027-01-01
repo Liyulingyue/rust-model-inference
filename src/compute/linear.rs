@@ -687,7 +687,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         if !self.policy.shape_pays_for_dispatch(output_len) {
             return Ok(None);
         }
-        if input.iter().any(|v| !v.is_finite()) {
+        if !crate::ops::float::all_finite_parallel(&self.pool, input) {
             return Err(invalid("packed SwiGLU input contains non-finite values"));
         }
         let attempt = (|| {

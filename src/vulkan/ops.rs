@@ -10407,7 +10407,16 @@ impl<'a> Qwen3Ops<'a> {
             && token_rows >= 16
         {
             // The shader reuses each decoded block across 16 activation rows.
-            let columns = outputs.iter().map(|&(_, width, _)| width).max().unwrap();
+            let columns = outputs
+                .iter()
+                .map(|&(_, width, _)| width)
+                .max()
+                .unwrap_or(0);
+            if columns == 0 {
+                return Err(VulkanError::UnsupportedShape(
+                    "tiled weight-only projection needs an output width".into(),
+                ));
+            }
             dispatch = matmul_dispatch(
                 columns.div_ceil(32),
                 token_rows.div_ceil(16),
