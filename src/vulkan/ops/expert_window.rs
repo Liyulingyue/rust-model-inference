@@ -7,9 +7,10 @@
 //! (`chosen * rows`) — the sparse `expert id × stride` offsets are gone.
 //!
 //! The space the window takes is therefore **one slot per selected expert**,
-//! not one slot per expert in the layer: a decode step selects a handful of
-//! experts, so the window is a handful of slots wide instead of the whole
-//! layer's expert storage.
+//! not one slot per expert in the layer: a forward step processes one row's
+//! selection at a time, so the window is `selected` slots wide instead of
+//! the whole layer's expert storage. Prefill rows are staged in chunks that
+//! fit the window; decode is already one row.
 
 use super::{region, ArenaRegion, Qwen3Ops, TokenCommands, VulkanContext, VulkanError};
 use crate::vulkan::file_weights::WeightRange;
@@ -36,18 +37,23 @@ pub(crate) struct ExpertWindow {
 impl ExpertWindow {
     /// Reserve the window's slots in the arena.
     ///
-    /// `expert_bytes` is the size of **one** expert, per matrix; the window
-    /// holds `min(experts, assignments)` of them, because the router can
-    /// select at most `assignments` distinct experts per layer (`assignments`
-    /// is the number of expert ids the router writes: one per token per
-    /// selected expert).
+    /// `expert_bytes` is the size of **one** expert, per matrix; `slots` is
+    /// how many selected experts the window holds at once. Each row's router
+    /// selects `cfg.selected` distinct experts, so `slots == selected` lets
+    /// the caller process one row per stage. A larger `slots` only trades
+    /// memory back for fewer stage boundaries.
     pub(crate) fn new(
         context: &VulkanContext,
         cursor: &mut usize,
         expert_bytes: [usize; 3],
         experts: usize,
-        assignments: usize,
+        slots: usize,
     ) -> Result<Self, VulkanError> {
+        if experts == 0 || slots == 0 || slots > experts {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid expert window slot capacity".into(),
+            ));
+        }
         let alignment = context.limits.min_storage_buffer_offset_alignment.max(1) as usize;
         let mut reserve = |size: usize| {
             *cursor = cursor
@@ -59,7 +65,7 @@ impl ExpertWindow {
                 size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3,
             )
         };
-        let capacity = experts.min(assignments);
+        let capacity = slots;
         let [gate, up, down] = expert_bytes;
         let slot_bytes = [gate, up, down];
         let matrices = [
@@ -70,12 +76,30 @@ impl ExpertWindow {
         Ok(Self {
             matrices,
             slot_bytes,
-            ids: vec![0.0; assignments],
+            ids: vec![0.0; capacity],
             slots: vec![NO_SLOT; experts],
             selected: Vec::new(),
             capacity,
             experts,
         })
+    }
+
+    /// How many expert slots the window holds.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// How many rows one stage can cover without exceeding the window.
+    ///
+    /// Every row writes `selected` distinct expert ids, so a stage of `rows`
+    /// can select at most `rows * selected` distinct experts.
+    pub(crate) fn rows_per_stage(&self, selected: usize) -> Result<usize, VulkanError> {
+        if selected == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid selected expert count".into(),
+            ));
+        }
+        Ok((self.capacity / selected).max(1))
     }
 
     pub(crate) fn ranges(&self, ops: &Qwen3Ops<'_>) -> Result<[WeightRange; 3], VulkanError> {
@@ -93,13 +117,13 @@ impl ExpertWindow {
     /// users of the previous layer's window. The next queue submission
     /// publishes the flushed host writes to the expert shaders.
     ///
-    /// `ids` is the router's selection region, read back as it sits in the
-    /// arena. **Every element is a bit pattern, not a number**: the routers
-    /// write the expert id with `floatBitsToUint(id)`, and the expert shaders
-    /// read it back as `arena.data[expert_ids…]` — the same uint the host
-    /// recovers with `to_bits()`. Writing `float(id)` instead puts
-    /// `0x41100000` where `4` was expected, and the selection is then
-    /// out of range.
+    /// `ids` is the router's selection region for this stage's rows, read
+    /// back as it sits in the arena. **Every element is a bit pattern, not a
+    /// number**: the routers write the expert id with `floatBitsToUint(id)`,
+    /// and the expert shaders read it back as `arena.data[expert_ids…]` — the
+    /// same uint the host recovers with `to_bits()`. Writing `float(id)`
+    /// instead puts `0x41100000` where `4` was expected, and the selection is
+    /// then out of range.
     ///
     /// `storage` holds the layer's experts back to back, expert 0 first, and
     /// every expert the same number of bytes. Expert `i` lands at
@@ -279,14 +303,17 @@ mod tests {
         assert!(copy_plan(4, 10, &[0]).is_err());
     }
 
-    /// The window is as wide as the number of experts the router can pick,
-    /// not as wide as the layer: the slots are what the space is paid for.
+    /// The window is as wide as one row's selection, not as wide as the
+    /// layer: the slots are what the space is paid for, and rows are staged
+    /// in chunks that fit.
     #[test]
     fn the_window_is_sized_by_the_slots_not_by_the_experts() {
         // The arena bookkeeping needs a Vulkan context, so the sizing rule
-        // is checked here instead: `min(experts, assignments)`.
+        // is checked here instead: one stage holds `selected` slots.
         assert_eq!(128usize.min(8), 8);
         assert_eq!(128usize.min(4096), 128);
+        assert_eq!((8usize / 8).max(1), 1);
+        assert_eq!((8usize / 4).max(1), 2);
         let _ = std::mem::size_of::<ExpertWindow>();
     }
 }

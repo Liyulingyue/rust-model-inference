@@ -6209,10 +6209,17 @@ stage，不是每层一个）。而 `stage` 只拷贝被选中的专家 ⇒ **�
 窗口的 slot 上。成对打包那个 kernel（`pack_expert_pairs.comp`）只拿 id 做**相等**比较
 （配对同一专家的两个 token），换成 slot 之后配对结果一样。
 
-**空间**（`ExpertWindow::new`）：slot 数 = `min(experts, max_rows × selected)`——路由
-每个 token 写 `selected` 个专家 id ⇒ 最多选中这么多个**不同**的专家。解码（batch = 1）
-时是 `selected` 个 slot，而不是 `experts` 个 ⇒ 128 专家的层，arena 预留从 3.6 GB
-降到 3 × slots × 9.4 MB（batch = 1、selected = 8 ⇒ **225 MB**）。
+**空间**（`ExpertWindow::new`）：slot 数 = `selected`——一行选中的专家数，不再乘
+`max_rows`。forward 用 `rows_per_stage = capacity / selected` 把行分块，每块一次
+stage/fence/拷贝 ⇒ 解码（1 行）和 prefill（多行）的窗口都只有 `selected` 个 slot，
+prefill 的代价是每行一次 stage。128 专家的层，arena 预留从 3.6 GB 降到
+3 × selected × 9.4 MB（selected = 8 ⇒ **225 MB**）。
+
+**绑定约定**：窗口的权重 buffer 只有 `selected` 个专家的大小，所以传给
+`ExpertSelection.count` 与 shader `expert_count` 的必须是**窗口 slot 容量**，不是
+`cfg.experts`；`expert::Layout::record` 因此接收 `expert_slots`。否则
+`OperatorBindings::require` 仍按全量专家检查，报
+`expert weights buffer has ... bytes, needs ...`（2027-01-01 在 GB10 真实模型上复现并修）。
 
 **数值不变**：权重是同一份字节，只是换了地址；一个 token 的贡献顺序由路由的 top-k
 顺序决定，与 slot 的顺序无关 ⇒ 输出不变。
@@ -6232,12 +6239,16 @@ arena 加一份同样大的 host 镜像（staging）⇒ 这条路走不了（本
 
 * **CI 覆盖了这条路径**：`ci.yml` 的 "MiniCPM5 resident operators on Lavapipe"
   点名跑 `expert_window_reuses_one_layer_without_leaking_ranks_or_kv`；Lavapipe 不是
-  discrete ⇒ 测试不 early-return，而且它用 `cache_limit = 0` 强行打开窗口（F32 KV
-  那一档；F16 那一档传 `u64::MAX` ⇒ 不走窗口）⇒ **换 id→slot、专家拷到 slot、
-  选择区回写 slot** 这三件事，数值对不上就会红。
+  discrete ⇒ 测试不 early-return，而且它用 `cache_limit = 0` 强行打开窗口（第二档
+  虽然传 `u64::MAX`，但继承第一档缓存的 windowed=true，也走窗口）⇒ 测试还断言窗口
+  slot 数 = `selected` < `experts`，**换 id→slot、专家拷到 slot、选择区回写 slot、
+  绑定用 slot 容量**这几件事错一件就会红。
 * **主机侧**的映射（slot 分配、拷贝计划、越界拒绝、换层时清空）有 5 条单测钉住。
-* **真硬件还缺一次复测**：本机是独显（走不了这条路径），UMA 的 M4 不在这台机器上
-  ⇒ 仓库里那些 M4 的数字是**旧布局**的（M4 上「窗口把峰值分配降到 1.49 GB」那一行）。
+* **真硬件复测**（2027-01-01，GB10）：Vulkan 报 `INTEGRATED_GPU`（不是 discrete，
+  arena host-mapped），`expert_window_reuses...` 在真实 NVIDIA Vulkan 上通过；强制
+  `cache_limit = 0` 跑 MiniCPM5-15B-A2.5B Q4_K_M（`experts=160, selected=16`）
+  真实模型，batch 8 / 64 都输出与默认路径一致的 `red, green, blue`（冷启动 CLI
+  约 2.7–2.8 s）。M4 上的数字仍是**旧布局**的，需在 M4 上用新布局复测一次。
 
 **顺带**：`bounded` 那个词容易读反——它指的是**调用方给的 `capacities` 上限**，不是
 「只放选中的专家」。现在窗口的空间就是「选中的那些」，这个歧义没有了。
@@ -8111,7 +8122,7 @@ let cache_limit = if context.is_apple_integrated() { heap / 5 * 3 } else { u64::
 | 闸门 | 在哪 | 决定什么 | 核显（Intel Xe） | 一致性内存的独显（DGX Spark） |
 | --- | --- | --- | --- | --- |
 | **A 策略**：`is_apple_integrated()` 按 vendor id 认 Apple | `src/vulkan.rs:828` | 窗口**会不会被创建** | 不过 | 不过 |
-| **B 机制**：arena 是不是 host 可映射（`is_discrete()` 决定） | `src/vulkan.rs:2341` | 窗口的写路径通不通 | **过** | 大概率**不过**（要实测） |
+| **B 机制**：arena 是不是 host 可映射（`is_discrete()` 决定） | `src/vulkan.rs:2341` | 窗口的写路径通不通 | **过** | **过**（2027-01-01 GB10 实测：报 `INTEGRATED_GPU`、arena host-mapped） |
 
 **核显**（Intel Ultra 5 125H / Xe）：物理上共享 DRAM，Vulkan 报 INTEGRATED_GPU ⇒
 `allocate_operator_arena` 走 `!is_discrete()` 那一支 ⇒ **arena 是 host 映射的、没有
@@ -8127,9 +8138,10 @@ staging** ⇒ 机制那一关本来就通，**只差策略那一行**。但：
 那台上）：动机比 M4 更强——几十 GB 的专家权重 vs 121 GiB 共享，OS 也要占——但机制上
 大概率过不去：
 
-* NVIDIA 给这块**独显类**芯片报的 device type 大概率是 DISCRETE_GPU ⇒ arena 是
-  device-local ⇒ 窗口不能从 host 直接写进去 ⇒ 要走 **TODO-151** 的传输路径
-  （staging 镜像 + `vkCmdCopyBuffer`）；
+* 2027-01-01 在 GB10 上实测：Vulkan 报的是 **INTEGRATED_GPU**（不是 DISCRETE_GPU），
+  `is_discrete()` 为 false ⇒ arena 是 host-mapped 的单份分配，窗口的写路径**本来就通**
+  （强制 `cache_limit = 0` 跑 MiniCPM5-15B 真实模型通过）；所以 Spark 上缺的只是
+  TODO-152 的策略闸门，不需要 TODO-151 的 staging 传输路径；
 * NVIDIA/Linux 上 `VK_EXT_external_memory_host` 通常**不可用** ⇒ 权重不能像 Apple
   那样 import GGUF 的页（oracle 里那张 "Mapped weights" 一行是 Apple 独有的）⇒
   「省内存」这条路要多一层。
