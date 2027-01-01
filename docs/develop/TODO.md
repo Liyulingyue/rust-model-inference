@@ -28,17 +28,13 @@ COMPLETED_NOTES §4.41 and §4.82.
 
 ## High Priority
 
-- [ ] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
-      `ExpertWindow` 把专家按 **expert id × stride** 摆放（与现有 MoE 权重 buffer 的
-      布局一致 ⇒ 现有 shader 的 `chosen * rows` 寻址不用改，这正是它这么设计的原因），
-      但**空间按全量专家算**：30B 级 MoE（128 专家 × 每专家约 9.4 MB F16）⇒ 一个矩阵的
-      单层专家存储约 1.2 GB，窗口预留 gate/up/down **三个**矩阵 ⇒ **3.6 GB（每个 session
-      一次**）。而它只拷贝被选中的专家 ⇒ **绝大部分 arena 空间是没写过的**。
-      ⇒ `capacities` 给不下 ⇒ 这个原语在现有布局下对 30B 级 MoE 不可用。
-      **要做什么**：① 改路由/寻址支持**紧凑 slot**（路由器输出 slot 而不是 id，设备端
-      用 slot 索引）—— 较大改动；② 或者把窗口限制在小模型/少专家，并在 API 上明确
-      「稀疏布局 ⇒ 空间按全量专家算」（现在的 `bounded` 指的是调用方给的 `capacities`
-      上限，不是「只放选中的」）。详见 TODO-111。
+- [x] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
+      **已修**（2027-01-01）：窗口改成**紧凑 slot**——只放选中的专家，slot 数 =
+      `selected`（一行选中的专家数），forward 按行分块 staging，所有 MoE 层共用一块
+      窗口；选择区原地改写成 slot，专家 kernel 照旧按 `chosen * rows` 寻址。权重
+      绑定校验也按窗口 slot 容量走（`expert_slots`）。窗口是显式 opt-in，默认关闭
+      （`RMI_MINICPM5_EXPERT_WINDOW=1`），不做设备/内存阈值自动启用。GB10 真实模型
+      复测通过。详见 TODO-111。
 - [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
       2026-12-11 实测（aarch64 20 核，Nvidia 机器的统一内存，91.3 GB 单一 heap）：
       设备路由专家让 MoE 段 30.1 → **22.9 ms/token**（−24%），但设备每 token 读
@@ -1210,6 +1206,23 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **还差**：语料矩阵（≥5 prompt × ≥3 seed）、客观相似度（复用既有 PESQ/STOI）、
       AR token 一致率（需要 code 序列导出接口）、盲评 A/B、门槛值写进 `docs/usage/`。
       详见 TODO-136。
+
+- [ ] **独显上的专家 offload 与 VRAM 装不下时的最后手段** ——
+      专家暂存窗口（`ExpertWindow`）是显式 opt-in（`RMI_MINICPM5_EXPERT_WINDOW=1`，
+      默认关闭）；独显上缺的是把 device-local arena 的窗口字节搬进去的传输路径
+      （staging 镜像 + `vkCmdCopyBuffer`），以及按 VRAM 余量判断的用户侧指引。
+      30B 级 MoE 在 F16 下专家几十 GB，24 GB 的卡装不下时仍会走
+      `MiniCPM5 resident graph needs N bytes` 错误并退回 host scheduler。
+      TODO-111 把窗口改成紧凑 `selected` slot 之后，footprint 从整层专家存储
+      （30B 级 3.6 GB）降到 `selected × 一个专家`（225 MB）⇒ 前置已就绪。
+      **要做什么**：① 独显舞台传输路径；② 手动/用户侧 VRAM 判据与提示；③ 明确
+      每层每 token 从 mmap 读专家再拷进窗口比常驻 VRAM 慢一个数量级以上，是最后手段。
+      详见 TODO-155。
+
+- [ ] **统一内存的策略只认 Apple / 自动启用判据** ——
+      2027-01-01 起策略闸门已改为显式环境变量 `RMI_MINICPM5_EXPERT_WINDOW=1`
+      （默认关闭），不再按 Apple vendor id 或内存阈值自动判断；自动策略本身不再做。
+      保留核显与 GB10 的实测记录供以后可选参考；详见 TODO-156。
 
 ## Low Priority
 
@@ -5210,7 +5223,10 @@ TODO-107（第 1/5/6/7 条）、[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.3
 
 ### TODO-111: 专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间
 
-**现状**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
+**状态**：✅ 已修（2026-12-28）：窗口改成**紧凑 slot**——只放**选中的**专家，
+空间按 **slot** 算，不再按全量专家算。
+
+**当初的现象**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
 arena 的 **expert id × stride** 处（`matrix.shifted(i * stride)`），也就是**按专家 id
 稀疏摆放**。
 
@@ -5228,18 +5244,63 @@ sparse offsets … without remapping token ranks」说的就是这件事。
 × 1.2 GB ≈ 62 GB 说的是**上传**的专家权重总量，那才是 `cache_limit` 要挡的东西；
 窗口这份 arena 预留只是一次，3.6 GB。）
 
-⇒ 结论：这个原语在现有布局下对 30B 级 MoE **不可用**，`capacities` 给不下。
-另外 `bounded` 这个词现在指的是**调用方给的 `capacities` 上限**，不是「只放选中的
-专家」—— 读文档的人容易理解反。
+**修法**（`src/vulkan/ops/expert_window.rs`）：窗口改成**紧凑 slot**。
 
-**要做什么**（二选一）：
-1. **紧凑 slot**：路由器输出 slot（0..used）而不是 id，设备端用 slot 索引，
-   窗口只放选中的 ⇒ 空间 = used × stride。代价是要改路由 shader 与专家 shader 的
-   寻址（host 侧还要维护 id→slot 的映射），改动面比 2 大；
-2. **明确限制**：把窗口限定在小模型/少专家，并在 `ExpertWindow` 的 API 文档里写明
-   「稀疏布局 ⇒ 空间按全量专家算」，让 part 8 的策略知道这个约束。
+* **slot 分配**（`assign_slots`）：把这一层被选中的专家 id 去重、**按 id 升序**发给
+  slot `0..used`；没选中的专家拿 `NO_SLOT`。升序 ⇒ 映射与路由碰巧先挑了谁无关。
+* **拷贝**（`copy_plan`）：第 `slot` 个 slot 放第 `slot` 个被选中的专家，源是层存储里
+  那段字节（`expert * stride`）。窗口每个 slot 的大小 = **一个专家**的大小。
+* **选择区改写**：stage 把这一层的选择区（路由写的专家 id）**原地改成 slot**，
+  设备上的专家 kernel 读到的就是 slot。
 
-**触发时机**：part 8 决定「哪些层用专家暂存」之前。
+**为什么一个 shader 都不用改**：专家 kernel 读的是选择区里的那个 uint，然后算
+`chosen * rows`。slot 与专家 id 是一一对应的，**同一个寻址**（`chosen * rows`）落在
+窗口的 slot 上。成对打包那个 kernel（`pack_expert_pairs.comp`）只拿 id 做**相等**比较
+（配对同一专家的两个 token），换成 slot 之后配对结果一样。
+
+**空间**（`ExpertWindow::new`）：slot 数 = `selected`——一行选中的专家数，不再乘
+`max_rows`。forward 用 `rows_per_stage = capacity / selected` 把行分块，每块一次
+stage/fence/拷贝 ⇒ 解码（1 行）和 prefill（多行）的窗口都只有 `selected` 个 slot，
+prefill 的代价是每行一次 stage。128 专家的层，arena 预留从 3.6 GB 降到
+3 × selected × 9.4 MB（selected = 8 ⇒ **225 MB**）。
+
+**绑定约定**：窗口的权重 buffer 只有 `selected` 个专家的大小，所以传给
+`ExpertSelection.count` 与 shader `expert_count` 的必须是**窗口 slot 容量**，不是
+`cfg.experts`；`expert::Layout::record` 因此接收 `expert_slots`。否则
+`OperatorBindings::require` 仍按全量专家检查，报
+`expert weights buffer has ... bytes, needs ...`（2027-01-01 在 GB10 真实模型上复现并修）。
+
+**数值不变**：权重是同一份字节，只是换了地址；一个 token 的贡献顺序由路由的 top-k
+顺序决定，与 slot 的顺序无关 ⇒ 输出不变。
+
+**限制（要说清楚）**：这条路径要求 arena 是**host 可映射**的——窗口要把专家的字节
+从 host 直接写进 arena，`ExpertWindow::ranges` 与 `write_mapped_bytes` 都要求
+「没有 staging 镜像 + arena 已映射」⇒ **UMA 集成显卡**（Apple M4、Intel Xe）与
+**软件 Vulkan（Lavapipe，device_type 是 CPU）**满足；**独显**拿的是 device-local 的
+arena 加一份同样大的 host 镜像（staging）⇒ 这条路走不了（本机 RTX 3060 Ti 就是）。
+
+**开关**（2027-01-01 起）：窗口是显式 opt-in，默认关闭——只有
+`RMI_MINICPM5_EXPERT_WINDOW=1`（或 `true` / `on`）才打开，不做设备/内存阈值自动判断；
+用户自己决定要不要用它换内存。因此不支持 host-mapped arena 的设备要由用户自己避免
+开启它。
+
+**覆盖到哪一步了**：
+
+* **CI 覆盖了这条路径**：`ci.yml` 的 "MiniCPM5 resident operators on Lavapipe"
+  点名跑 `expert_window_reuses_one_layer_without_leaking_ranks_or_kv`；Lavapipe 不是
+  discrete ⇒ 测试不 early-return，而且它用 `cache_limit = 0` 强行打开窗口（第二档
+  虽然传 `u64::MAX`，但继承第一档缓存的 windowed=true，也走窗口）⇒ 测试还断言窗口
+  slot 数 = `selected` < `experts`，**换 id→slot、专家拷到 slot、选择区回写 slot、
+  绑定用 slot 容量**这几件事错一件就会红。
+* **主机侧**的映射（slot 分配、拷贝计划、越界拒绝、换层时清空）有 5 条单测钉住。
+* **真硬件复测**（2027-01-01，GB10）：Vulkan 报 `INTEGRATED_GPU`（不是 discrete，
+  arena host-mapped），`expert_window_reuses...` 在真实 NVIDIA Vulkan 上通过；强制
+  `cache_limit = 0` 跑 MiniCPM5-15B-A2.5B Q4_K_M（`experts=160, selected=16`）
+  真实模型，batch 8 / 64 都输出与默认路径一致的 `red, green, blue`（冷启动 CLI
+  约 2.7–2.8 s）。M4 上的数字仍是**旧布局**的，需在 M4 上用新布局复测一次。
+
+**顺带**：`bounded` 那个词容易读反——它指的是**调用方给的 `capacities` 上限**，不是
+「只放选中的专家」。现在窗口的空间就是「选中的那些」，这个歧义没有了。
 
 ### TODO-112: 导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好
 
@@ -7703,6 +7764,154 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
 `shaders/glsl/q2_k_matmul.comp`、`shaders/glsl/q3_k_matmul.comp`、
 `shaders/glsl/q8_matmul_cooperative_direct.comp`、`src/vulkan/ops.rs`、
 TODO-149 的事实九与事实十一。
+
+### TODO-155: 独显上的专家 offload 与 VRAM 装不下时的最后手段
+
+**状态**：⚠️ 已知缺口，未排期。（2026-12-28 做 TODO-111（专家窗口的紧凑 slot）时
+查证；2027-01-01 窗口改为显式 `RMI_MINICPM5_EXPERT_WINDOW=1`、默认关闭）
+
+**现象**：专家暂存窗口今天**只为统一内存存在**。
+
+* 它要解决的是「专家权重 + 主干 + KV 超出**同一个** heap」——那是 Apple 集成显卡
+  的约束（M4 的 16 GB 里三者共用一个 heap）。
+* 独显上，专家权重走 `DeviceWeights::upload` → `buffers.upload_parallel(bytes)`
+  ⇒ 进的是 **VRAM 的 device-local buffer**，与 host RAM 是两个池子 ⇒ 统一内存的
+  压力不存在。
+* 窗口现在是显式 opt-in（默认关闭），独显上即使用户设置环境变量，也会因为
+  arena 不是 host-mapped 而在绑定阶段被拒 ⇒ **独显缺的是传输路径，不是开关**。
+
+**缺口**：独显的约束是 **VRAM**，不是统一内存。30B 级 MoE 的路由专家在 F16 下是
+几十 GB，24 GB 的卡装不下 ⇒ 现在走的是预算检查那条错误：
+
+```rust
+if bytes > available { return Err(UnsupportedShape("MiniCPM5 resident graph needs N bytes, device budget is M bytes")) }
+```
+
+⇒ `--compute auto` 退回 host scheduler，`--compute vulkan` 直接报错。
+**没有任何「专家太大就流式送选中的专家」这条路。**
+
+**而窗口这个原语正是干这个的**：它每层只把**选中的**那几个专家的字节从 host 端
+拷进一块小窗口 ⇒ 它本来就是**专家 offload** 机制，不只是「省统一内存」。
+⇒ 这不是「独显不需要」，而是**独显需要它的另一个理由，而那条理由今天没有接线**。
+
+**前置已经就绪**（TODO-111，2026-12-28）：窗口改成**紧凑 slot** 之后，footprint 从
+「整层的专家存储」（30B 级那档：gate/up/down 三个矩阵 × 1.2 GB = **3.6 GB**）降到
+`slots × 一个专家`（batch = 1、selected = 8 ⇒ **225 MB**）⇒ 既塞得进
+`maxStorageBufferRange`，也塞得进任何卡的 VRAM 余量。
+
+**要做什么**（三件，缺一不可）：
+
+1. **传输路径**：独显的 arena 是 device-local，窗口不能像 UMA 那样从 host 直接写
+   进去（`write_mapped_bytes` 要求「arena 已映射 + 没有 staging 镜像」）。
+   但独显的 arena **已经有一份同样大的 host 镜像**
+   （`allocate_operator_arena` 里的 `host` 就是 staging，`arena_copies = 2` 就是
+   这个意思）⇒ 窗口可以写进镜像，再录一段 `vkCmdCopyBuffer` 把 slot 那几段搬进
+   arena。代价是每层多一次中转拷贝——但那些字节**本来就得传到 VRAM**，所以本质是
+   同一条路。
+2. **判据**：现在显式环境变量只负责开关，不做自动判断。若以后要自动启用，独显需要
+   一个**按 VRAM 算**的判据（专家权重总量 > VRAM 余量 ⇒ 开窗口），并一起定开了窗口
+   之后主干权重还留不留在 VRAM。
+3. **代价要写清楚**：这条路每层每 token 要从 mmap 的 GGUF 里读专家（冷页）再拷进
+   窗口 ⇒ 比常驻 VRAM 慢一个数量级以上 ⇒ 它是**最后手段**，不是常规路。
+   文档与 CLI 的提示都要说清楚「这是专家 offload 档」。
+
+**为什么现在不做**：① 没有能验证它的机器——要一个「专家装不进 VRAM」的 MoE（本机
+是 8 GB 的 RTX 3060 Ti，跑不了）；② 这是「策略 + 传输路径」的组合，不是布局问题，
+布局那一半已经在 TODO-111 里做完了；③ 现在退回 host scheduler 的行为至少是**可用**
+的，不是坏掉。
+
+**门**：独显上开了窗口之后，答案要与 CPU **逐字相同**（同一段录音/同一段提示）；
+记录峰值分配（VRAM）与墙钟，并写明它是「能跑但慢」的档。
+
+**关联**：TODO-111（窗口的紧凑 slot，本条的前置）、
+`src/vulkan/ops/expert_window.rs`（窗口本体）、
+`src/models/minicpm5_moe/device.rs`（`cache_limit` / `windowed` / 预算检查）、
+`src/vulkan/ops.rs`（`write_mapped_bytes` / staging 镜像）、
+`src/vulkan.rs`（`allocate_operator_arena`）、
+`tools/oracle/minicpm5_moe/validation.md`（M4 上窗口那条记录）。
+
+### TODO-156: 统一内存的策略只认 Apple —— 核显与一致性内存的独显都够不着窗口
+
+**状态**：⚠️ 自动策略未做；2027-01-01 起改为显式环境变量
+`RMI_MINICPM5_EXPERT_WINDOW=1`（默认关闭），不再按 vendor id 自动判断，也不做内存
+预算判断——由用户自己决定是否用窗口换内存。下面记录的是改成显式开关之前的自动策略
+调查；如果将来要做“自动按内存压力启用”，这些结论仍然适用。
+
+**当初的现象**：专家暂存窗口的**策略**只认 Apple：
+
+```rust
+// src/vulkan.rs
+pub(crate) fn is_apple_integrated(&self) -> bool {
+    properties.vendor_id == 0x106b
+        && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+}
+
+// src/models/minicpm5_moe/device.rs
+let cache_limit = if context.is_apple_integrated() { heap / 5 * 3 } else { u64::MAX };
+```
+
+⇒ 别的设备上 `cache_limit = u64::MAX` ⇒ `windowed` 恒为 false ⇒ **窗口只在 M4 上
+存在**。现已被显式 `RMI_MINICPM5_EXPERT_WINDOW` 开关取代。
+
+**两道闸门要分开看**：
+
+| 闸门 | 在哪 | 决定什么 | 核显（Intel Xe） | 一致性内存的独显（DGX Spark） |
+| --- | --- | --- | --- | --- |
+| **A 策略**：`is_apple_integrated()` 按 vendor id 认 Apple | `src/vulkan.rs:828` | 窗口**会不会被创建** | 不过 | 不过 |
+| **B 机制**：arena 是不是 host 可映射（`is_discrete()` 决定） | `src/vulkan.rs:2341` | 窗口的写路径通不通 | **过** | **过**（2027-01-01 GB10 实测：报 `INTEGRATED_GPU`、arena host-mapped） |
+
+**核显**（Intel Ultra 5 125H / Xe）：物理上共享 DRAM，Vulkan 报 INTEGRATED_GPU ⇒
+`allocate_operator_arena` 走 `!is_discrete()` 那一支 ⇒ **arena 是 host 映射的、没有
+staging** ⇒ 机制那一关本来就通，**只差策略那一行**。但：
+
+* 带宽与 M4 差一个量级，而窗口每层多一次 fence + 一次 id readback + 一次 host 拷贝
+  ⇒ 适合当「**能跑通**」的验证机器，不适合当性能机器；
+* Windows 上 `device_heap_bytes()` 报的是**共享系统内存**（不是 GPU 配额）⇒ 60% 这个
+  阈值要重新定（32 GB 的机器上 60% ≈ 19 GB，而 OS 自己就吃掉一大块）。
+
+**一致性内存的独显**（DGX Spark / GB10：aarch64 20 核、121 GiB 统一内存、驱动
+580.173.02——**仓库里已有这台机器的实测记录**，Qwen4 的设备链与 Qwen-Drive 的复核都在
+那台上）：动机比 M4 更强——几十 GB 的专家权重 vs 121 GiB 共享，OS 也要占——但机制上
+大概率过不去：
+
+* 2027-01-01 在 GB10 上实测：Vulkan 报的是 **INTEGRATED_GPU**（不是 DISCRETE_GPU），
+  `is_discrete()` 为 false ⇒ arena 是 host-mapped 的单份分配，窗口的写路径**本来就通**
+  （强制 `cache_limit = 0` 跑 MiniCPM5-15B 真实模型通过）；所以 Spark 上缺的只是
+  TODO-156 的策略闸门，不需要 TODO-155 的 staging 传输路径；
+* NVIDIA/Linux 上 `VK_EXT_external_memory_host` 通常**不可用** ⇒ 权重不能像 Apple
+  那样 import GGUF 的页（oracle 里那张 "Mapped weights" 一行是 Apple 独有的）⇒
+  「省内存」这条路要多一层。
+
+**关键的差别**：M4 的「统一内存」与 Spark 的「一致性内存」**不是一回事**——
+
+* M4：CPU 与 GPU 共用一块 DRAM，Vulkan 上**一个 heap、处处 HOST_VISIBLE** ⇒ host
+  写进去 device 直接看得见；
+* Spark：一致性内存是 NVLink-C2C 那一套，Vulkan 上看到的是「**独显类设备 + 共享物理
+  内存**」⇒ 能不能 host 映射**取决于驱动**。
+
+⇒ Spark 上要实测三件事：**device type**、**heap 表**、**arena 那次分配是不是
+HOST_VISIBLE**。
+
+**要做什么**（按顺序）：
+
+1. **先量**（两台各一次）：device type、heap 表、arena 那次分配的 flags、
+   `VK_EXT_external_memory_host` 有没有。`memory_type_report()`（`src/vulkan.rs:799`）
+   已经会打印「每个 memory type 的 heap 与 flags」，但**没有 CLI 出口**（只有那个打印
+   subgroup 的 ignored 测试）⇒ **先加一个诊断开关**（`--vulkan-device-info` 之类），
+   否则每次都要改代码。
+2. **把策略闸门从「Apple 专属」改成「按内存模型判」**：判据应当是「这块设备上 host
+   与 device 是不是同一块内存」，而不是 vendor id。
+3. **阈值按平台重定**：`cache_limit = heap / 5 * 3` 是按「统一内存里要塞下专家 +
+   主干 + KV」定的；Windows 核显上那个 heap 是**共享系统内存**⇒ 60% 不成立。
+4. **Spark 还要 TODO-155 的传输路径**（本条是它的策略那一半）。
+
+**门**：两个平台各跑一次专家窗口的对拍（设备 vs CPU **逐字**），并记峰值分配与墙钟；
+核显上尤其要记「窗口的代价占比」（每层的 fence + readback + host 拷贝）。
+
+**关联**：TODO-111（窗口的紧凑 slot）、TODO-155（独显的专家 offload 与传输路径）、
+`src/vulkan.rs`（`is_apple_integrated` / `is_discrete` / `device_heap_bytes` /
+`memory_type_report`）、`src/models/minicpm5_moe/device.rs`（`cache_limit` /
+`windowed`）。
 
 ## 归档：已完成适配的模型
 
