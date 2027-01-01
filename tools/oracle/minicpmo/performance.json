@@ -792,6 +792,7 @@
       "rounds": 3,
       "order": "rotated per round; one process per run",
       "load_average_1m_range": [4.54, 12.2],
+      "baseline": "before Runtime55 DecoderCache session reuse",
       "measurement": "Three interleaved rounds on the same host. Rust prefill/decode are from the normal Runtime55 path with timing-only instrumentation; upstream uses llama-completion --perf --no-warmup and llama-omni-cli with temporary timing-only instrumentation. Wall time includes model loading and teardown.",
       "notes": [
         "Use prefill/decode for inference comparison: Rust mmap loading and upstream model loading/teardown are not equivalent, and llama-omni-cli also initializes the audio sidecar.",
@@ -876,6 +877,12 @@
           "prefill": 3.47,
           "decode": 3.18
         }
+      },
+      "session_reuse_followup": {
+        "date": "2027-01-01",
+        "change": "Runtime55 now leases a resident Qwen35 device session through DecoderCache. The strict-Vulkan warm-up session is cached and reused by the request; Auto caches after its first request.",
+        "evidence": "RMI_COMPUTE_TRACE=1 on the same Q4_K_M file, 26-token prompt and 14-token output reports decoder_reused=true, backend=Vulkan and device_upload_fallbacks=0, while still producing 2, 3, 5, 7, 11.",
+        "scope": "The prefill/decode table above predates this change. Reuse removes the second session construction in strict-Vulkan CLI and per-request construction after the first request; CPU and prefill/decode kernel costs are unchanged."
       }
     }
   }

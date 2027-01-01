@@ -7,6 +7,7 @@ use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::BPETokenizer;
 use crate::models::minicpmv::slicing::{align_round, slice_grid, ImageSize, SliceBox};
 use crate::models::minicpmv::{encode_tile, MiniCpmV47Scratch, MiniCpmV47Weights};
+use crate::models::qwen35::trunk::session::resident::{DecoderCache, Lease, Output};
 use crate::models::qwen35::{Qwen35Model, Qwen35Session};
 use crate::ops::generation_runtime::{
     Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
@@ -507,6 +508,7 @@ pub(crate) struct Runtime {
     kv_format: KvFormat,
     mmproj: Option<Arc<dyn TensorSource>>,
     audio_mmproj: Option<Arc<dyn TensorSource>>,
+    resident: Arc<DecoderCache>,
 }
 
 impl Runtime {
@@ -542,18 +544,14 @@ impl Runtime {
             kv_format: options.kv_format,
             mmproj: options.mmproj,
             audio_mmproj: options.audio_mmproj,
+            resident: Arc::new(DecoderCache::with_max_idle_capacity(
+                options.max_context.max(1).min(8192),
+            )),
         };
         if runtime.compute == ComputePolicy::Vulkan {
             let capacity = runtime.context_capacity();
             let mut model = runtime.model.lock().map_err(|e| e.to_string())?;
-            Self::session(
-                &mut model,
-                capacity,
-                runtime.prefill_batch_size,
-                runtime.pool.clone(),
-                runtime.compute,
-                runtime.kv_format,
-            )?;
+            let _lease = runtime.lease_session(&mut model, capacity)?;
         }
         Ok(runtime)
     }
@@ -565,24 +563,23 @@ impl Runtime {
             .unwrap_or(1)
     }
 
-    fn session<'a>(
+    fn lease_session<'a>(
+        &'a self,
         model: &'a mut Qwen35Model<'static>,
         capacity: usize,
-        prefill_batch_size: usize,
-        pool: Arc<crate::ComputePool>,
-        compute: ComputePolicy,
-        kv_format: KvFormat,
-    ) -> Result<Qwen35Session<'a, 'static>, String> {
-        let mut session = Qwen35Session::new_with_kv(
+    ) -> Result<Lease<'a, 'static, Qwen35Model<'static>>, String> {
+        let mut lease = self.resident.lease(
             model,
+            &self._source,
             capacity,
-            prefill_batch_size,
-            pool,
-            compute,
-            kv_format,
+            self.prefill_batch_size,
+            self.pool.clone(),
+            self.compute,
+            self.kv_format,
+            Output::Logits,
         )?;
-        session.use_device_state_only()?;
-        Ok(session)
+        lease.use_device_state_only()?;
+        Ok(lease)
     }
 
     fn images(&self, bytes: &[Vec<u8>]) -> Result<Vec<image::DynamicImage>, String> {
@@ -671,14 +668,7 @@ impl Runtime {
         let capacity = self.context_capacity();
         let mut model = self.model.lock().map_err(|e| e.to_string())?;
         let input = self.prepare(&model, request, audio)?;
-        let mut session = Self::session(
-            &mut model,
-            capacity,
-            self.prefill_batch_size,
-            self.pool.clone(),
-            self.compute,
-            self.kv_format,
-        )?;
+        let mut session = self.lease_session(&mut model, capacity)?;
         let mut logits = session.step(&input.embeddings, input.tokens.len(), &input.positions)?;
         let next_position = input
             .positions
@@ -1091,14 +1081,7 @@ impl TextRuntime for Runtime {
         let capacity = self.context_capacity();
         let mut model = self.model.lock().map_err(|e| e.to_string())?;
         let input = self.prepare(&model, request, audio)?;
-        let mut session = Self::session(
-            &mut model,
-            capacity,
-            self.prefill_batch_size,
-            self.pool.clone(),
-            self.compute,
-            self.kv_format,
-        )?;
+        let mut session = self.lease_session(&mut model, capacity)?;
         session.step(&input.embeddings, input.tokens.len(), &input.positions)
     }
 }
