@@ -1969,6 +1969,22 @@ fn synthesize_tts_frames(
 // Backend construction
 // =============================================================================
 
+/// The MiniMax-H3 backend, built in its own frame.
+///
+/// `build_backend` materializes a whole `Backend` per branch, and the enum
+/// is 34 KB. The frame it gets in a debug build is already at the limit a
+/// test thread has, so the H3 branch builds its payload in a helper
+/// instead of adding a slot to the caller's frame.
+fn build_audio_video_backend(
+    options: &CliOptions,
+    source: Box<dyn TensorSource>,
+) -> Result<Arc<Backend>, String> {
+    Ok(Arc::new(Backend::AudioVideo(audio_video::build(
+        options,
+        Arc::from(source),
+    )?)))
+}
+
 fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
@@ -2048,10 +2064,7 @@ fn build_backend(
             )?)));
         }
         if crate::models::diffusion::minimax_h3::matches_model(source.as_ref()) {
-            return Ok(Arc::new(Backend::AudioVideo(audio_video::build(
-                options,
-                Arc::from(source),
-            )?)));
+            return build_audio_video_backend(options, source);
         }
     }
     let decision_source =
