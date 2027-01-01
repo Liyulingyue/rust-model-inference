@@ -16,7 +16,7 @@
 | `src/vulkan/ops.rs` | 30826 | Vulkan 计算内核（buffer / arena / matmul / shader dispatch） |
 | `src/vulkan/qwen35.rs` | 5414 | Qwen35 trunk 专用 Vulkan session |
 | `src/vulkan/nemotron_h.rs` | 2278 | Nemotron-H / Dory 系 Vulkan session |
-| `src/vulkan/dense.rs` | 2943 | 稠密投影共享路径 |
+| `src/vulkan/dense.rs` | 3057 | 稠密投影共享路径 |
 | `src/vulkan/dory.rs` | 1086 | Dory 1.0 Vulkan session |
 | `src/vulkan/yue2.rs` | 740 | YuE2 音频编解码 Vulkan path |
 | `src/vulkan/timestral.rs` | 573 | Timestral Vulkan session |
