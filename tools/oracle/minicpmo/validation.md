@@ -49,6 +49,23 @@ F16 language KV was also exercised on all three policies. Text remained correct 
 
 After the Q4_K/Q6_K MoE and strict-Vulkan state work, a 26-token prompt plus one decode step on the same Q4_K_M file with `RMI_COMPUTE_TRACE=1` reported `backend=Vulkan`, `device_upload_fallbacks=0`, and 735 static uploads (20,869,450,944 bytes). The routed experts now use the prepared K-quant all-slots path instead of host routing. Submissions fell from 1,056 prefill / +42 per decode token to 17 prefill / +3 per decode token; `host_read_bytes` fell from +90,334,788 bytes per decode token to +1,000,868 bytes. A 14-token run still produced `2, 3, 5, 7, 11`; the red-image and Mandarin-audio smoke cases still returned `Red` and `你好，请用一句话介绍一下你自己。`, and Vulkan duplex returned `你好，我是`. The media paths still report `backend=partial` for their vision/audio components. Absolute timings from this run were taken under concurrent host load, so the counters and output are the reproducible evidence.
 
+### Same-load CPU, Vulkan and reference comparison
+
+On 2027-01-01 we ran three rotated rounds on the same Apple M3 Max, with the same Q4_K_M file, 8 threads, context 512, F16 KV, and the same 26-token prompt. The desktop was active, so the 1-minute load average ranged from 4.54 to 12.2; each round alternated the runtimes and the table reports medians. Rust prefill/decode numbers came from the normal `Runtime55` path with timing-only instrumentation (removed before commit). The reference used OpenBMB/llama.cpp-omni at `de250a94fbeb31711891e702b12963002bf676a7`: `llama-completion --perf --no-warmup` for CPU/Metal and `llama-omni-cli --no-tts --o5` for the official omni CLI.
+
+| Runtime | Wall median (s) | Prefill (s) | Decode (s / runs) | Decode tok/s |
+|---|---:|---:|---:|---:|
+| Rust CPU | 4.880 | 2.800 | 1.732 / 13 | 7.51 |
+| Rust Auto | 17.805 | 2.986 | 2.334 / 13 | 5.57 |
+| Rust Vulkan | 28.123 | 5.581 | 2.269 / 13 | 5.73 |
+| llama.cpp-omni CPU (`-ngl 0`) | 24.373 | 1.610 | 0.713 / 13 | 18.24 |
+| llama.cpp-omni Metal (`-ngl 99`) | 10.738 | 0.104 | 0.196 / 13 | 66.31 |
+| official `llama-omni-cli` Metal (`--no-tts`) | 10.766 | 0.149 | 0.209 / 15 | 71.62 |
+
+Wall time is not the compute comparison: Rust uses an mmap loader while the reference loads the model and tears it down differently, and `llama-omni-cli` also initializes the audio sidecar. For example, Rust CPU's 4.88 s wall is shorter than the reference Metal wall, yet its post-load prefill/decode is much slower. The official `llama-omni-cli` run reports 15 eval runs because it generates the 14-token answer followed by EOS; `llama-completion -n 14` reports 13 decode runs.
+
+The remaining gap is not a missing-op fallback: the Rust trace still reports `backend=Vulkan` and `device_upload_fallbacks=0`. On CPU, `src/ops/kernel/q4_k.rs` still uses scalar row dequantization in its prequantized fallback; the reference uses NEON/Accelerate kernels. On Vulkan, the Q4_K MoE all-slots kernel and many small dispatches remain slower than Metal, and the CLI pays two session initializations (`Runtime55` warm-up plus the request session). Median Rust Vulkan `runtime_init=4.746 s` and `session_init=14.772 s`; Rust Auto `session_init=11.578 s`; reference Metal context init is about `0.105 s`. Against reference Metal, Rust CPU is about 26.9x slower at prefill and 8.8x slower at decode; Rust Vulkan is about 53.5x and 11.6x slower. Against reference CPU, Rust Vulkan is about 3.5x and 3.2x slower. These numbers are for Q4_K_M only; Q8_0, F16 and BF16 5.5 language weights were not available.
+
 A 320-token context test with 12 seconds of frame-bearing input completed successfully after exercising the 5.5 history eviction/replay path. A 256-token context fails at session setup because the duplex prefix reserves 256 tokens for units; this is an explicit capacity error, not a fallback.
 
 ### HTTP and WebSocket smoke

@@ -778,6 +778,105 @@
       "audio_speech_wav_bytes": 32684,
       "jev_image_s": 23.15,
       "jev_image_probability_a": 0.9999985694885254
+    },
+    "same_load_reference": {
+      "date": "2027-01-01",
+      "host": "Apple M3 Max",
+      "threads": 8,
+      "context": 512,
+      "weights": "Q4_K_M",
+      "kv": "F16",
+      "prompt": "List the first five prime numbers separated by commas. No other text.",
+      "prompt_tokens": 26,
+      "max_new_tokens": 14,
+      "rounds": 3,
+      "order": "rotated per round; one process per run",
+      "load_average_1m_range": [4.54, 12.2],
+      "measurement": "Three interleaved rounds on the same host. Rust prefill/decode are from the normal Runtime55 path with timing-only instrumentation; upstream uses llama-completion --perf --no-warmup and llama-omni-cli with temporary timing-only instrumentation. Wall time includes model loading and teardown.",
+      "notes": [
+        "Use prefill/decode for inference comparison: Rust mmap loading and upstream model loading/teardown are not equivalent, and llama-omni-cli also initializes the audio sidecar.",
+        "Rust CPU Q4_K still uses scalar row dequantization in the prequantized fallback; upstream CPU uses NEON/Accelerate kernels.",
+        "Rust Auto and strict Vulkan report backend=Vulkan and zero device-upload fallbacks, but session initialization and the Q4_K MoE/small-dispatch path remain slower than Metal.",
+        "Auto uses the Vulkan backend with host shadow; strict Vulkan disables host state readback.",
+        "llama-completion uses -n 14 and reports 13 decode runs; llama-omni-cli generates the 14-token answer plus EOS (15 eval runs)."
+      ],
+      "results": {
+        "rust_cpu": {
+          "wall_s": {"median": 4.88, "min": 4.843, "max": 8.927},
+          "prefill_s": {"median": 2.8, "min": 2.792, "max": 6.051},
+          "decode_s": {"median": 1.732, "min": 1.712, "max": 2.505},
+          "decode_evals": 13,
+          "prefill_tokens_per_s": 9.29,
+          "decode_tokens_per_s": 7.51,
+          "load_1m_before": [12.2, 4.62, 4.54]
+        },
+        "rust_auto": {
+          "wall_s": {"median": 17.805, "min": 9.678, "max": 18.754},
+          "session_init_s": {"median": 11.578, "min": 3.955, "max": 12.78},
+          "prefill_s": {"median": 2.986, "min": 2.865, "max": 3.177},
+          "decode_s": {"median": 2.334, "min": 2.31, "max": 2.365},
+          "decode_evals": 13,
+          "prefill_tokens_per_s": 8.71,
+          "decode_tokens_per_s": 5.57,
+          "load_1m_before": [8.87, 5.57, 4.57]
+        },
+        "rust_vulkan": {
+          "wall_s": {"median": 28.123, "min": 27.409, "max": 29.669},
+          "runtime_init_s": {"median": 4.746, "min": 4.197, "max": 5.821},
+          "session_init_s": {"median": 14.772, "min": 14.726, "max": 15.117},
+          "prefill_s": {"median": 5.581, "min": 5.53, "max": 5.899},
+          "decode_s": {"median": 2.269, "min": 2.266, "max": 2.508},
+          "decode_evals": 13,
+          "prefill_tokens_per_s": 4.66,
+          "decode_tokens_per_s": 5.73,
+          "load_1m_before": [6.79, 4.83, 4.61]
+        },
+        "llama_cpp_cpu": {
+          "wall_s": {"median": 24.373, "min": 21.843, "max": 30.521},
+          "prompt_eval_ms": {"median": 1609.65, "min": 1595.67, "max": 1809.67},
+          "eval_ms": {"median": 712.81, "min": 653.2, "max": 1606.25},
+          "prompt_tokens": 26,
+          "eval_runs": 13,
+          "prefill_tokens_per_s": 16.15,
+          "decode_tokens_per_s": 18.24,
+          "load_1m_before": [11.57, 6.1, 4.54]
+        },
+        "llama_cpp_metal": {
+          "wall_s": {"median": 10.738, "min": 8.751, "max": 10.764},
+          "prompt_eval_ms": {"median": 104.28, "min": 94.7, "max": 108.27},
+          "eval_ms": {"median": 196.06, "min": 183.39, "max": 203.57},
+          "prompt_tokens": 26,
+          "eval_runs": 13,
+          "prefill_tokens_per_s": 249.33,
+          "decode_tokens_per_s": 66.31,
+          "load_1m_before": [7.71, 4.64, 4.84]
+        },
+        "llama_omni_cli_metal": {
+          "wall_s": {"median": 10.766, "min": 10.314, "max": 11.331},
+          "load_ms": {"median": 9775.74, "min": 9287.64, "max": 10314.07},
+          "prompt_eval_ms": {"median": 149.18, "min": 146.15, "max": 154.44},
+          "eval_ms": {"median": 209.44, "min": 196.19, "max": 211.05},
+          "prompt_tokens": 26,
+          "eval_runs": 15,
+          "prefill_tokens_per_s": 174.29,
+          "decode_tokens_per_s": 71.62,
+          "load_1m_before": [6.65, 4.91, 4.74]
+        }
+      },
+      "ratios": {
+        "rust_cpu_vs_llama_cpp_metal": {
+          "prefill": 26.85,
+          "decode": 8.83
+        },
+        "rust_vulkan_vs_llama_cpp_metal": {
+          "prefill": 53.52,
+          "decode": 11.57
+        },
+        "rust_vulkan_vs_llama_cpp_cpu": {
+          "prefill": 3.47,
+          "decode": 3.18
+        }
+      }
     }
   }
 }
