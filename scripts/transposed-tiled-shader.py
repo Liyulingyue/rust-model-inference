@@ -115,6 +115,11 @@ def transform(source: str) -> str:
 def main() -> int:
     for name in SOURCES:
         source = (GLSL / f"{name}.comp").read_text()
+        if name == "q8_matmul_tiled_dp4a_wide":
+            source = source.replace(
+                '#include "q8_matmul_tiled_wide.glsl"',
+                (GLSL / "q8_matmul_tiled_wide.glsl").read_text().rstrip("\n"),
+            )
         target = GLSL / f"{name}_transposed.comp"
         header = (
             "// Generated from "

@@ -42,6 +42,8 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--song" => options.song = true,
             "--no-streaming" => options.no_streaming = true,
             "--song-drafter" => options.song_drafter = true,
+            "--no-text-guard" => options.no_text_guard = true,
+            "--no-json-grammar" => options.no_json_grammar = true,
             "--caption" => {
                 options.caption = Some(required_string_value(args, &mut i, "--caption")?);
             }
@@ -140,6 +142,12 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--adapter" => {
                 options.adapter = Some(required_path_value(args, &mut i, "--adapter")?);
             }
+            "--translate" => {
+                options.translate = Some(required_string_value(args, &mut i, "--translate")?);
+            }
+            "--latency-mode" => {
+                options.latency_mode = Some(required_string_value(args, &mut i, "--latency-mode")?);
+            }
             "--prompt" => {
                 if i + 1 < args.len() {
                     options.prompt = Some(args[i + 1].clone());
@@ -192,8 +200,12 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 }
             }
             "--repetition-penalty" => {
+                let parsed = args.get(i + 1).and_then(|s| s.parse::<f32>().ok());
+                if parsed.is_none() {
+                    options.invalid_repetition_penalty = true;
+                }
                 if i + 1 < args.len() {
-                    let v: f32 = args[i + 1].parse().unwrap_or(1.0);
+                    let v = parsed.unwrap_or(1.0);
                     if v <= 0.0 {
                         return Err(format!(
                             "--repetition-penalty must be > 0 (1.0 = disabled, > 1.0 = suppress repeats)"
@@ -417,9 +429,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--overwrite" => options.overwrite = true,
             "--allow-memory-overcommit" => options.allow_memory_overcommit = true,
             "--temp" => {
-                if i + 1 < args.len() {
-                    options.temperature = Some(args[i + 1].parse().unwrap_or(0.6));
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(temperature) => options.temperature = Some(temperature),
+                        Err(_) => {
+                            options.temperature = Some(0.6);
+                            options.invalid_temperature = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_temperature = true;
                 }
             }
             "--temperature" => {
@@ -599,7 +619,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
             "--image" => {
                 if i + 1 < args.len() {
-                    options.image = Some(args[i + 1].as_str().into());
+                    if let Some(previous) = options.image.replace(args[i + 1].as_str().into()) {
+                        options.previous_images.push(previous);
+                    }
                     i += 1;
                 }
             }
@@ -608,7 +630,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     .get(i + 1)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or("Missing value for --video")?;
-                options.video = Some(value.as_str().into());
+                options.multiple_videos |= options.video.replace(value.as_str().into()).is_some();
                 i += 1;
             }
             "--vae" => {
@@ -885,6 +907,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
         .iter()
         .map(|index| args[*index].clone())
         .collect();
+    if options.latency_mode.is_some() && options.translate.is_none() {
+        return Err("--latency-mode requires --translate".into());
+    }
     if !options.image_upscale
         && (options.upscale_factor.is_some()
             || options.creativity.is_some()

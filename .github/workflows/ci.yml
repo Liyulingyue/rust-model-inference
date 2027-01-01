@@ -9,7 +9,12 @@ on:
     # workflow reads:
     #
     # * `**.md` -- every markdown file in the repository (the whole of
-    #   `docs/` is markdown, and no job reads a document);
+    #   `docs/` is markdown). Two places do read a document: the roadmap
+    #   audit, which reads the roadmap and the oracle READMEs, and one test
+    #   (`tests/gemma4_reference.rs`) that asserts on `README.md`'s content.
+    #   Neither runs on a markdown-only change; the roadmap audit says so in
+    #   its own job, and the README test is the cheaper of the two to lose
+    #   (it only checks that four strings are present).
     # * `.agents/**` -- the agent skills: markdown plus one Python helper
     #   that no job runs;
     # * `LICENSE`.
@@ -143,10 +148,15 @@ jobs:
 
   python:
     name: Python tool tests
-    # `tools/` holds 106 test files and the CI named 25 of them. The other
-    # 81 were never run, and some of them were red -- nobody knew, because
-    # nothing had run them since they were written. The list is frozen in
-    # `scripts/ci-python-suite.sh`, which now covers all 81.
+    # `tools/` held 106 test files on 2026-12-12 and the CI named 25 of
+    # them. The other 81 were never run, and some of them were red -- nobody
+    # knew, because nothing had run them since they were written. The list
+    # is frozen in `scripts/ci-python-suite.sh`.
+    #
+    # Re-measured 2027-01-01: `tools/` holds 133 test files and the script
+    # covers all 133 of them. `scripts/tools_test_audit.py --check` is the
+    # gate that keeps it that way: a new test file under `tools/` that
+    # nobody adds to the list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -179,32 +189,208 @@ jobs:
           target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors onnx==1.23.2 pillow scipy einops transformers==5.2.0
           target/python-ci-venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
           CI_PYTHON=target/python-ci-venv/bin/python scripts/ci-python-suite.sh
+      # The list in the script above is explicit, so it is a list nobody
+      # checks -- a new test file under `tools/` would simply never run.
+      # The audit compares the list against the tree and fails when they
+      # disagree.
+      - name: Every tools/ test file is in the CI list
+        run: python3 scripts/tools_test_audit.py --check
 
   fmt:
     name: Rustfmt
+    # This job used to carry three checks: `cargo fmt --check`, the
+    # `Default` baseline and the roadmap's own rules. The three have nothing
+    # to do with each other, and a failure in one was reported under the name
+    # of another -- a roadmap failure showed up as "Rustfmt failed", which
+    # sends the reader to the wrong file, and a rustfmt failure hid a
+    # roadmap one behind a green check of the same job. One check, one job,
+    # one name; the other two are below.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --check
-      # The cheapest job, so it also carries the cheapest static check: the
-      # set of types with a `Default` has to match the recorded baseline.
-      # A `Default` whose zero value is not a legal value of its type is
-      # invisible to the compiler and to a passing test suite -- `AukOptions`
-      # had one (TODO-050) and it silently switched a render to a different
-      # time grid. The baseline forces every new `Default` to be looked at
-      # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
+
+  default-audit:
+    name: Default audit
+    # The set of types with a `Default` has to match the recorded baseline.
+    # A `Default` whose zero value is not a legal value of its type is
+    # invisible to the compiler and to a passing test suite -- `AukOptions`
+    # had one (TODO-050) and it silently switched a render to a different
+    # time grid. The baseline forces every new `Default` to be looked at
+    # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
+    #
+    # It used to ride along in the `fmt` job -- see the note there.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: Every type with a `Default` has a recorded judgement
         run: python3 scripts/default_audit.py --check
-      # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
-      # but that rule is enforced by hand, so it is only as strong as the last
-      # editor. A closed entry can stay in the file, an anchor can point at a
-      # heading that is gone, and a source comment can point at a document that
-      # was archived -- all three are invisible to the compiler and to the test
-      # suite. The check finds them; the few judgement calls are recorded in
-      # the script, the way default_audit.py records them for `Default`.
+
+  todo-audit:
+    name: Roadmap audit
+    # The roadmap states its own rule at the top ("本文档只保留未完成的条目"),
+    # but that rule is enforced by hand, so it is only as strong as the last
+    # editor. A closed entry can stay in the file, an anchor can point at a
+    # heading that is gone, and a source comment can point at a document that
+    # was archived -- all three are invisible to the compiler and to the test
+    # suite. The check finds them; the few judgement calls are recorded in
+    # the script, the way default_audit.py records them for `Default`.
+    #
+    # It used to ride along in the `fmt` job -- see the note there.
+    #
+    # No toolchain: the script reads the source tree as text.
+    #
+    # This is the one job in this workflow that **reads documents** (the
+    # roadmap, `COMPLETED_NOTES.md` and the oracle READMEs), while the
+    # workflow's `paths-ignore` keeps `**.md` out -- so a change that only
+    # touches markdown runs neither this check nor the suite. Closing that
+    # means giving this check a workflow of its own with a markdown path
+    # filter, so a document-only pull request is gated without the rest of
+    # the suite paying for it; that is a separate decision, not this commit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: The roadmap keeps its own rules
         run: python3 scripts/todo_audit.py --check
+
+  ggml-audit:
+    name: ggml ledger audit
+    # `docs/develop/GGML_PARITY_BOUNDARY.md` keeps a table of the `_ggml`
+    # functions -- the ones that reproduce llama.cpp / ggml's accumulation
+    # structure -- and states its own rule: "表里没有的 `_ggml` 函数一律视为
+    # 未登记". That rule was enforced by hand, so the table drifted: it
+    # claimed 55 functions in 18 files while the code had 41 in 17, three
+    # production GELU functions were never registered, one registered
+    # function was a test helper, and two functions with the same name
+    # meant two different arithmetic in two different files.
+    #
+    # The check compares the table against the code and fails when they
+    # disagree -- in either direction, and on the location cells, which is
+    # how the same-name-different-meaning case shows up.
+    #
+    # Like the roadmap audit, this job reads a document; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request does
+    # not run it. Any change under `src/` does.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The `_ggml` ledger matches the code
+        run: python3 scripts/ggml_audit.py --check
+
+  arch-audit:
+    name: architecture registry audit
+    # The engine recognises `general.architecture` strings, and three
+    # hand-written lists used to describe that set. None of them matched the
+    # code: `ARCHITECTURE.md` §4 listed 17 names (three of which the loader
+    # rejects) while `src/core/loader.rs` accepted 46, `SUPPORTED_MODELS.md`
+    # carried a second list of 34 that disagreed with the first one on 17
+    # architectures, and `VULKAN.md` claimed 9 architectures with a vision
+    # path while `ComputePolicy::supports_vision` allows 11 -- it was
+    # missing `edgeinstant` and `qwen4exp`, i.e. it said two architectures
+    # that *do* take images would be rejected.
+    #
+    # The check compares the registry against the code in both directions,
+    # refuses a second copy of the list in another document, and checks the
+    # vision row against `supports_vision`.
+    #
+    # Like the two audits above, this job reads documents; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request does
+    # not run it. Any change under `src/` does -- which is the case that
+    # matters, because the code is what drifts.
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The architecture registry matches the code
+        run: python3 scripts/arch_audit.py --check
+
+  doc-claim-audit:
+    name: document claims audit
+    # The documents quote a lot of facts about the tree: how many lines a
+    # file has, where a function lives, how wide a scratchpad buffer is,
+    # how many oracle builders there are. Every one of those was measured
+    # once, by hand, and then left there -- and they rot:
+    #
+    # * `REFACTOR_PLAN.md` §1's GPU table had 11 of 12 rows wrong
+    #   (`src/vulkan/ops.rs` claims 15059 lines and has 28254);
+    # * `MODEL_ORGANIZATION.md` §9.4's size table had 10 of 10 rows wrong;
+    # * `src/app/cli.rs` and `src/app/text.rs` were split into directories,
+    #   so every `path:line` pointer that named them was a dead pointer;
+    # * `REFERENCE_IMPLEMENTATIONS.md` said "~26 oracle builders" and
+    #   listed 11 scripts as delegating to `qwen35/build_qwen35_oracle.sh`,
+    #   of which 2 delegate.
+    #
+    # The check compares the documents against the tree: line counts, the
+    # `path:line` pointers, every local `max_n_in` (a local that is wider
+    # than the canonical expression is a heap corruption), the oracle
+    # builder census, and the shape of every markdown table.
+    #
+    # Like the audits above, this job reads documents; the workflow's
+    # `paths-ignore` keeps `**.md` out, so a markdown-only pull request
+    # does not run it. Any change under `src/` does -- which is the case
+    # that matters, because the code is what drifts. (A pull request that
+    # only rewrites a document's numbers is not caught by CI; run
+    # `scripts/doc_claim_audit.py --check` locally for that.)
+    #
+    # No toolchain: the script reads the source tree as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The documents' claims match the tree
+        run: python3 scripts/doc_claim_audit.py --check
+
+  merge-drift-audit:
+    name: merge drift audit
+    # A branch that has been behind `main` for a long time loses things a
+    # merge cannot see: an architecture `main` added to one table and the
+    # branch's copy of the other tables did not grow, a same-named test that
+    # only one side of a conflict block kept, and -- worst -- a test function
+    # whose `#[test]` was in the common prefix, so it compiles and never runs.
+    # All three were seen while merging `codex/search-asr` (TODO-120).
+    #
+    # The check compares the branch with the base branch: every architecture
+    # name the base mentions in a watched table is still mentioned, and every
+    # function the base marks `#[test]` is still a test. A deliberate drop is
+    # a baseline entry with a reason.
+    #
+    # No toolchain: the script reads the two trees as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The branch dropped no architecture and no test
+        run: |
+          git fetch --no-tags origin "${{ github.base_ref || 'main' }}"
+          python3 scripts/merge_drift_audit.py --check --base "origin/${{ github.base_ref || 'main' }}"
+
+  oracle-scalar-audit:
+    name: oracle scalar build audit
+    # A "scalar oracle" is a llama.cpp / ggml build whose vector layers are
+    # all off, so it can be compared with the repository's `RMI_SCALAR=1`
+    # build check by check. On x86-64 that takes more than a flag: SSE2 is
+    # the baseline and ggml's own `<immintrin.h>` defines `__SSE2__` again,
+    # so the command-line `-U__SSE2__` is empty and the SSE2 branches --
+    # the vector-order LayerNorm and softmax reductions -- still compile in.
+    # The switch therefore has to happen in the source, and five builders
+    # used to carry their own copy of it while the rest had none.
+    #
+    # The check makes the switch live in exactly one place
+    # (`tools/oracle/shared/scalar_oracle.sh`), and makes every builder that
+    # still builds an SSE2 oracle an explicit, frozen entry with a reason.
+    #
+    # No toolchain: the script reads the build scripts as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The oracle builders use the shared scalar switch
+        run: python3 scripts/oracle_scalar_audit.py --check
 
   x86:
     name: x86 dispatch regressions
@@ -563,17 +749,24 @@ jobs:
             resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode \
             expert_window_reuses_one_layer_without_leaking_ranks_or_kv \
             device_sampling_matches_model_sampler_and_preserves_replay_logits
+      # The SenseNova Loop backend gate: the same synthetic fixture on the
+      # CPU and on the device. The two backends do not agree bit for bit --
+      # the device reduces the same sum in a different order -- so the gate
+      # is the answer (the same greedy token), the margin that decides it,
+      # and the model contract's tolerance. The fixture is synthetic, so it
+      # runs without the 9B weights.
+      - name: The SenseNova Loop device path agrees with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            the_device_path_agrees_with_the_cpu_on_every_loop_visit
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::a_stale_device_attention_is_not_used -- --ignored --test-threads=1
-      # The F32 KV path is the CLI's default KV format, so its device shaders
-      # need the same coverage the F16 ones have. The F32 probes compare
-      # against the CPU with a declared tolerance rather than demanding the
-      # same bits, so they hold on a software ICD; the F16 probes demand bit
-      # equality with the CPU's F16 dot, which is why they are not in here.
       - name: Gated attention, embedding and sampling on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -582,6 +775,31 @@ jobs:
             gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv \
             packed_embedding_rope_matches_lookup_and_long_position_recurrence \
             device_sampling_handles_tail_tokens_and_repetition
+      # Aion drives the persistent, ungated cache through CachedAttention::forward.
+      # Its F16 and F32 checks use an independent reference with KV storage rounding.
+      - name: Aion and KV cache regressions on Lavapipe
+        shell: bash
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          tests=(
+            models::aion::model::tests::device_cache_preserves_causality_and_grouped_heads_across_wraps
+            models::qwen3::trunk::session::vulkan_tests::vulkan_f32_kv_preserves_cache_precision_across_prefill_and_decode
+            vulkan::ops::external_kv::external_kv_matches_in_arena_attention_at_last_slot_and_after_reset
+            vulkan::ops::tests::qwen3_chunk_attention_validates_all_spans_before_recording
+          )
+          cargo test --locked --features vulkan --lib -- --ignored --exact --test-threads=1 --show-output \
+            "${tests[@]}" | tee target/kv-cache.log
+          # libtest succeeds even when a renamed test no longer matches.
+          if ! grep -Fq "test result: ok. ${#tests[@]} passed;" target/kv-cache.log; then
+            echo "::error::Expected ${#tests[@]} KV cache tests to pass. Check the exact test names above."
+            exit 1
+          fi
+      # The F32 KV path is the CLI's default KV format, so its device shaders
+      # need the same coverage the F16 ones have. The F32 probes compare
+      # against the CPU with a declared tolerance rather than demanding the
+      # same bits, so they hold on a software ICD; the F16 probes demand bit
+      # equality with the CPU's F16 dot, which is why they are not in here.
       - name: Qwen3 F32 KV device contract on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -596,6 +814,18 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           RUST_GPU_DISPATCH_TRACE=2 cargo test --locked --features vulkan --lib vulkan_q8_cooperative_matches_cpu -- --ignored --test-threads=1
+      # Z-Image's fused interleaved Q/K norm + RoPE: the production shape needs
+      # a real accelerator (the arena is past Lavapipe's maxStorageBufferRange),
+      # so the guard was always skipped here. The reduced 256-row fixture fits
+      # and holds on Lavapipe inside the tolerance: a device's `sqrt` is not
+      # required to be correctly rounded (the host's is), the reciprocal RMS is
+      # off by 1 ULP and the rotated pair stays within
+      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.119.
+      - name: Z-Image interleaved Q/K norm+RoPE agrees with the host chain on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape -- --nocapture
       # The shader index constants are what bind an operator to its SPIR-V, and
       # two of them were left pointing at another operator's shader when the
       # DP4A kernels were added: the weight-only linear path and the cached
@@ -617,6 +847,24 @@ jobs:
       # cooperative kernel disagreeing, which needs both in one comparison.
       - name: The K-quant shaders have no mode switch and no barrier in non-uniform flow
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_k_quant_shaders
+      - name: The slow decode formats are the ones whose row kernel reads bytes
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_slow
+      # Which kernel the decode path runs is one rule, and the dispatcher
+      # and the probe both read it -- so a change to the routing shows up
+      # as a change to this table rather than as a silent re-route. The
+      # pairs kernel sits behind a switch that only the MoE model turns
+      # on, so a dense model's decode projection never reaches it, however
+      # wide the projection is. No device is needed for this check.
+      - name: The decode path's kernel choice is the table
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_dense_decode_kernel_choice_is_the_table
+      # Where the cooperative kernel stops paying off is not the same on
+      # every device -- the two measured ones differ by four times -- so
+      # the ceiling is a table keyed by the device name and the format, and
+      # a device nobody measured keeps the rule that was there before. The
+      # table is pinned here so that a changed number is a changed test, not
+      # a silent re-route on someone's machine.
+      - name: The cooperative kernel's ceiling is per device
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_cooperative_kernel_ceiling_is_per_device
       # The K-quant shaders transcribe the shared order (the integers first,
       # then one multiply-add per super-block). The transcription is simulated
       # on the CPU and compared with the reference bit for bit, so a wrong
@@ -624,6 +872,16 @@ jobs:
       # architecture, because the shader no longer has an architecture switch.
       - name: The K-quant shader arithmetic follows the shared order
         run: 'cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::'
+      # The unstaged K-quant kernels read the activation where it is used
+      # instead of staging it, so their arithmetic has to be the staged
+      # kernel's -- bit for bit. The comparison runs on made-up weights, so
+      # no model file is needed, and it covers both formats the dense decode
+      # path runs.
+      - name: The unstaged K-quant kernels agree with the staged ones bit for bit
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::the_unstaged_cooperative_k_quant_kernel -- --ignored --test-threads=1
       # The same shaders on a device, on made-up weights so that no model file
       # is needed. The step above reads their F32 statements; a wrong nibble,
       # scale or `qh` bit is an integer line and shows only once the shader
@@ -637,6 +895,22 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
           RMI_GPU_KQUANT_TILED=1 cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
+      # The vocabulary projection is the biggest read of a token, and the
+      # transposed layout keeps the host's reduction order, so its result is
+      # the native layout's bit for bit. The comparison runs on made-up
+      # weights, so no model file is needed. The two layouts have to be
+      # given the same bytes: the native one is ggml's layout and the
+      # transposed one is the host's rearrangement of it.
+      - name: The vocabulary projection's transposed layout agrees with the native one
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          # A small shape: the software device cannot bind a weight as big
+          # as a model's vocabulary matrix (its maximum storage buffer
+          # range is smaller), and what this step checks is the bit-for-bit
+          # property, which does not depend on the shape. The rates are
+          # measured on a real device, not here.
+          RMI_VOCAB_N_IN=1024 RMI_VOCAB_N_OUT=4096             cargo test --locked --features vulkan --lib vulkan::ops::qwen4_flat::vocab_probe -- --ignored --test-threads=1
       # The SiLU shader clamps its exponential at ±80, at ±88 on the x86 CPU
       # and not at all on aarch64. The three bounds are tabulated in
       # `src/ops/math/exp.rs`; this pins the shader's own on a device, so that
@@ -666,6 +940,31 @@ jobs:
       # the device path stays usable, so its bounds need a test.
       - name: Model contract bounds
         run: cargo test --locked --features vulkan --lib model_contract_tests
+      # Search-ASR's MoE decoder device path. It used to be `#[ignore]`d, so
+      # nothing ever ran it even though CI has a Vulkan ICD; it now skips only
+      # when there is no device at all, and this step gives it one. libtest
+      # succeeds when a filter matches nothing, so the "1 passed" line is the
+      # check that the test was really there.
+      - name: Search-ASR's MoE prefill and decode run on the device on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib search_asr_moe_prefill_and_decode_use_device -- --test-threads=1 | tee target/search-asr-device.log
+          grep -Fq "test result: ok. 1 passed;" target/search-asr-device.log
+      # The barrier form probe: the shared layer pays a memory barrier after
+      # every dispatch, and the three forms have to be measured on every
+      # device family -- the 2026-12-14 conclusion ("narrowing the barrier
+      # gains nothing") did not reproduce on Intel's integrated graphics.
+      # The probe prints per-dispatch costs and asserts nothing, so the
+      # software ICD can run it.
+      - name: The barrier forms are measured on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          # `2>&1`: the probe prints its numbers on stderr, and `--nocapture`
+          # lets them through, so the log has to take stderr as well.
+          cargo test --locked --features vulkan --lib vulkan_barrier_forms_cost_per_dispatch -- --ignored --nocapture --test-threads=1 2>&1 | tee target/barrier-forms.log
+          grep -Fq "[barrier]" target/barrier-forms.log
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its

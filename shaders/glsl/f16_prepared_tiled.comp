@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "f16_rounding.glsl"
+
+// Four columns x eight tokens, retaining the 16 independent F32 streams of
+// the prepared F16 dot. Round the input tile once and reuse each weight.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC {
+    uint input_word; uint reduction_mode; uint n_in; uint elements_per_row;
+    uint output0_word; uint rows0; uint stride0;
+    uint output1_word; uint rows1; uint stride1;
+    uint output2_word; uint rows2; uint stride2;
+    uint group_count; uint unused; uint input_stride;
+    uint reserved[5]; uint token_rows;
+} pc;
+
+const uint TOKENS = 8u;
+const uint CHUNK = 128u;
+shared float activation[TOKENS * CHUNK];
+shared float partial[TOKENS * 64u];
+
+uint weight_word(uint slot, uint word) {
+    if (slot == 0u) return w0.data[word];
+    if (slot == 1u) return w1.data[word];
+    return w2.data[word];
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint stream = lane % 16u;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_base = gl_WorkGroupID.z / pc.group_count * TOKENS;
+    uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u;
+    uint column = column_base + lane / 16u;
+    uint columns = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    uint out_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint stride = slot == 0u ? pc.stride0 : (slot == 1u ? pc.stride1 : pc.stride2);
+    if (column_base >= columns || token_base >= pc.token_rows) return;
+    uint weight_base = min(column, columns - 1u) * pc.elements_per_row;
+
+    precise float acc[TOKENS];
+    [[unroll]] for (uint t = 0u; t < TOKENS; t++) acc[t] = 0.0;
+    for (uint start = 0u; start < pc.n_in; start += CHUNK) {
+        uint count = min(CHUNK, pc.n_in - start);
+        for (uint i = lane; i < TOKENS * CHUNK; i += 64u) {
+            uint t = token_base + i / CHUNK;
+            uint k = i % CHUNK;
+            activation[i] = t < pc.token_rows && k < count
+                ? round_f16_rte(uintBitsToFloat(arena.data[pc.input_word + t * pc.input_stride + start + k]))
+                : 0.0;
+        }
+        barrier();
+        for (uint k = stream; k < count; k += 16u) {
+            uint element = weight_base + start + k;
+            float w = f16_half(weight_word(slot, element / 2u), element);
+            [[unroll]] for (uint t = 0u; t < TOKENS; t++) {
+                acc[t] = fma(activation[t * CHUNK + k], w, acc[t]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint t = 0u; t < TOKENS; t++) partial[t * 64u + lane] = acc[t];
+    barrier();
+    if (stream >= TOKENS || column >= columns || token_base + stream >= pc.token_rows) return;
+    uint base = stream * 64u + lane - stream;
+    precise float a = (partial[base] + partial[base + 4u]) + (partial[base + 8u] + partial[base + 12u]);
+    precise float b = (partial[base + 1u] + partial[base + 5u]) + (partial[base + 9u] + partial[base + 13u]);
+    precise float c = (partial[base + 2u] + partial[base + 6u]) + (partial[base + 10u] + partial[base + 14u]);
+    precise float d = (partial[base + 3u] + partial[base + 7u]) + (partial[base + 11u] + partial[base + 15u]);
+    precise float result = (a + b) + (c + d);
+    arena.data[out_word + (token_base + stream) * stride + column] = floatBitsToUint(result);
+}

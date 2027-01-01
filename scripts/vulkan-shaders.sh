@@ -4,24 +4,36 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    stream_affine
     stream_attention
     stream_bf16
     stream_bf16_vector
     stream_filter
     stream_gate
+    stream_hift
     stream_linear
     stream_map
     stream_norm
     stream_q8
+    stream_relative
     stream_scan
+    stream_taps
     stream_vector
     bias_gelu
+    bias_relu
+    bias_gelu_exact
+    attention_exact
+    fsmn_shift
+    layer_norm_rows
+    split_qkv_rows
     dory
     dory_matmul
     q8_matmul
+    q8_matmul_short
     q8_matmul_dp4a
     q8_matmul_grouped_dp4a
     q8_matmul_cooperative_dp4a
+    q8_matmul_cooperative_direct
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
@@ -48,6 +60,7 @@ shader_names=(
     q4_k_matmul
     q4_k_matmul_tiled_dp4a
     q4_k_matmul_cooperative
+    q4_k_matmul_cooperative_direct
     q5_0_matmul
     q5_1_matmul
     q1_0_matmul
@@ -63,6 +76,7 @@ shader_names=(
     iq4_xs_matmul
     pack_expert_pairs
     q4_k_pairs
+    q4_k_quads
     q5_k_pairs
     q6_k_pairs
     sigmoid_moe_route
@@ -71,6 +85,7 @@ shader_names=(
     q5_k_matmul
     q5_k_matmul_tiled_dp4a
     q5_k_matmul_cooperative
+    q5_k_matmul_cooperative_direct
     q6_k_matmul
     f16_matmul
     bf16_matmul
@@ -85,11 +100,15 @@ shader_names=(
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
+    kv_write_external
     attention_scores
+    attention_scores_external
     softmax
     softmax_exact
     attention_values
+    attention_values_external
     attention_values_f32
+    attention_values_f32_external
     timestral
     bonsai_hadamard
     qwen35_dense_prepare
@@ -100,6 +119,7 @@ shader_names=(
     qwen35_moe_route
     qwen35_moe_reduce
     bandwidth_probe
+    fma_probe
     qwen4_hc_elementwise
     qwen4_hc_split_k
     qwen4_moe_route
@@ -109,6 +129,7 @@ shader_names=(
     add
     add_bias
     layer_norm
+    layer_norm_exact
     moe_reduce
     adaln_modulate
     q8_matmul_tiled_dp4a
@@ -117,8 +138,12 @@ shader_names=(
     q8_matmul_tiled_dp4a_transposed
     q8_matmul_tiled_dp4a_wide_transposed
     q8_matmul_tiled_dp4a_wide_add_transposed
+    q8_matmul_tiled_dp4a_compact
     f16_matmul_tiled
+    f16_weight_only_tiled
+    f16_prepared_tiled
     attention_scores_tiled
+    attention_prepared_f16_fused
     float_matmul_tiled
     float_matmul_small
     embedding_rope
@@ -130,6 +155,7 @@ shader_names=(
     attention_online
     attention_online_external
     attention_online_multi
+    attention_online_multi_f16
     attention_online_wide
     attention_noncausal_math
     kv_append_external
@@ -171,6 +197,8 @@ shader_names=(
     tessera_clip
     tessera_sample
     tessera_commit
+    wan_gelu_exact
+    wan_ffn_act
     voxlock_lstm_gate4_f16
     voxlock_lstm_gate4_b8_f16
     voxlock_batched_gemm
@@ -181,10 +209,30 @@ shader_names=(
     voxlock_comm_norm
     voxlock_residual_add
     voxlock_cross_fuse
+    q8_matmul_lane_row
+    q8_matmul_lane_row_dp4a
+    float_matmul_small_wide
+    q8_matmul_cooperative_prefetch
+)
+# The variants of a shader: the same source, compiled with other constants.
+#
+# The convolution's tile is wide, because a convolution has many output
+# channels; the decoder's last layer has three, so it gets a narrow tile
+# of its own. The list is "name source defines...".
+shader_variants=(
+    "conv3d_tiled_small conv3d_tiled -DCONV3D_CHANNELS=4u -DCONV3D_TM=1u -DCONV3D_TN=4u"
+)
+# The shaders that are hand-assembled SPIR-V.
+#
+# The cooperative matrix extension is not implemented by the GLSL compiler,
+# so the kernel that uses it is written as SPIR-V assembly and assembled with
+# spirv-as. These shaders have no `.comp` source.
+spirv_shader_names=(
+    coop_gemm_f16
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
-for tool in glslangValidator spirv-dis spirv-val spirv-opt; do
+for tool in glslangValidator spirv-dis spirv-val spirv-opt spirv-as; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
         exit 1
@@ -192,12 +240,29 @@ for tool in glslangValidator spirv-dis spirv-val spirv-opt; do
 done
 
 compile_shader() {
+    local name="$1"
+    if [[ " ${spirv_shader_names[*]} " == *" $name "* ]]; then
+        spirv-as --target-env vulkan1.1 \
+            "$root_dir/shaders/spirv/$name.spvasm" -o "$2" || return
+        return
+    fi
     glslangValidator -V --target-env vulkan1.1 \
         "$root_dir/shaders/glsl/$1.comp" -o "$2" || return
     if [[ "$1" == "sophon_audio" ]]; then
         # Regenerate this optimized module with the same toolchain as Vulkan CI.
         spirv-opt -O --strip-debug "$2" -o "$2"
     fi
+}
+
+# Compile a variant: the same source as another shader, with other
+# constants. The variant is "name source defines...".
+compile_variant() {
+    local variant="$1"
+    local out="${variant%% *}"
+    local rest="${variant#* }"
+    local source="${rest%% *}"
+    glslangValidator -V --target-env vulkan1.1 \
+        "$root_dir/shaders/glsl/$source.comp" ${rest#* } -o "$2" || return
 }
 
 compare_spirv_modules() {
@@ -250,6 +315,12 @@ hash_files() {
     for name in "${shader_names[@]}"; do
         files+=("shaders/glsl/$name.comp" "shaders/bin/$name.spv")
     done
+    for name in "${spirv_shader_names[@]}"; do
+        files+=("shaders/spirv/$name.spvasm" "shaders/bin/$name.spv")
+    done
+    for variant in "${shader_variants[@]}"; do
+        files+=("shaders/bin/${variant%% *}.spv")
+    done
     files+=(shaders/glsl/*.glsl)
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "${files[@]}"
@@ -283,7 +354,7 @@ check_workgroup_memory() {
     # `online_external_shared_bytes`; the two VoxLock tiles are gated by
     # `WIDE_TILE_SHARED_BYTES` in src/models/voxlock/gpu.rs.
     case "${shader##*/}" in
-        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_multi_f16.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv|q4_k_weight_only_tiled.spv|voxlock_projection.spv|voxlock_batched_gemm_wide.spv)
             return 0
             ;;
     esac
@@ -300,8 +371,13 @@ check_workgroup_memory() {
 check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
+    # The tiled weight-only projection gives the slot a placeholder when the
+    # device cannot run its 128-thread workgroup (q4_k_tiled_workgroup_supported).
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv) limit=256 ;;
+        attention_prepared_f16_fused.spv) limit=128 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv|qwen35_recurrent_ssm.spv|float_matmul_small_wide.spv) limit=256 ;;
+        attention_online_multi.spv|attention_online_multi_f16.spv) limit=512 ;;
+        q4_k_weight_only_tiled.spv) limit=128 ;;
         voxlock_lstm_gate4_f16.spv|voxlock_lstm_gate4_b8_f16.spv) limit=256 ;;
         voxlock_batched_gemm_wide.spv|voxlock_projection.spv|voxlock_band_norm.spv|voxlock_comm_norm.spv|voxlock_residual_add.spv|voxlock_cross_fuse.spv) limit=128 ;;
     esac
@@ -330,6 +406,12 @@ case "${1:-check}" in
         for name in "${shader_names[@]}"; do
             compile_shader_or_keep "$name" "$root_dir/shaders/bin/$name.spv"
         done
+        for name in "${spirv_shader_names[@]}"; do
+            compile_shader "$name" "$root_dir/shaders/bin/$name.spv"
+        done
+        for variant in "${shader_variants[@]}"; do
+            compile_variant "$variant" "$root_dir/shaders/bin/${variant%% *}.spv" || return
+        done
         (cd "$root_dir" && hash_files) >"$manifest"
         ;;
     check)
@@ -352,6 +434,27 @@ case "${1:-check}" in
                 spirv-val --target-env vulkan1.1 "$rebuilt"
                 compare_spirv_modules "$rebuilt" "$checked_in"
             fi
+        done
+        for variant in "${shader_variants[@]}"; do
+            name="${variant%% *}"
+            checked_in="$root_dir/shaders/bin/$name.spv"
+            rebuilt="$temp_dir/$name.spv"
+            spirv-val --target-env vulkan1.1 "$checked_in"
+            check_workgroup_limit "$checked_in"
+            check_workgroup_memory "$checked_in"
+            compile_variant "$variant" "$rebuilt" || return
+            spirv-val --target-env vulkan1.1 "$rebuilt"
+            compare_spirv_modules "$rebuilt" "$checked_in"
+        done
+        for name in "${spirv_shader_names[@]}"; do
+            checked_in="$root_dir/shaders/bin/$name.spv"
+            rebuilt="$temp_dir/$name.spv"
+            spirv-val --target-env vulkan1.1 "$checked_in"
+            check_workgroup_limit "$checked_in"
+            check_workgroup_memory "$checked_in"
+            compile_shader "$name" "$rebuilt"
+            spirv-val --target-env vulkan1.1 "$rebuilt"
+            compare_spirv_modules "$rebuilt" "$checked_in"
         done
         ;;
     *)

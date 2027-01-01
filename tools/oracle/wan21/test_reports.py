@@ -151,6 +151,31 @@ class WanReportTests(unittest.TestCase):
                            checks['text_positive']['relative_rmse'],
                            'the quantization gap has to be larger than the same-weight gap')
 
+    def test_default_canvas_gap_to_pytorch_is_recorded(self):
+        report = read('q4_k_tiled.json')
+        gap = report['default_canvas']['vs_pytorch_cuda']
+        steps = gap['steps_4']
+        # The ratio has to follow from the two seconds it was measured from.
+        for stage in ('dit', 'vae'):
+            case = steps[stage]
+            self.assertAlmostEqual(case['slower_by'],
+                                   case['candidate_s'] / case['reference_s'],
+                                   places=2, msg=stage)
+        total = steps['total']
+        self.assertAlmostEqual(total['candidate_s'],
+                               steps['dit']['candidate_s'] + steps['vae']['candidate_s'],
+                               places=1)
+        self.assertAlmostEqual(total['reference_s'],
+                               steps['dit']['reference_s'] + steps['vae']['reference_s'],
+                               places=1)
+        self.assertGreater(total['slower_by'], 1.0)
+        # The fifty step run is the one that was measured, not extrapolated.
+        fifty = gap['steps_50']
+        canvas = report['default_canvas']['default_50_steps']
+        self.assertEqual(fifty['candidate_s'], canvas['wall_s'])
+        self.assertLess(fifty['slower_by'], total['slower_by'],
+                        'the reference needs no trace over fifty steps, so it is relatively faster')
+
     def test_tiled_comparisons_are_reproducible_from_recorded_values(self):
         report = read('q4_k_tiled.json')
         for run in ('4/auto', '4/vulkan', '12/auto'):

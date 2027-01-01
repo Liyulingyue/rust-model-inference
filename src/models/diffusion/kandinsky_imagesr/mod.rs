@@ -88,18 +88,94 @@ impl Options {
         self.timestep().map(|_| ())
     }
 
+    /// The output's size, checked against the CLI's limits.
     pub fn dimensions(self, width: u32, height: u32) -> Result<(usize, usize), String> {
-        let side = |input: u32| (input as usize).checked_mul(self.upscale_factor);
-        side(width)
-            .zip(side(height))
-            .filter(|&(w, h)| {
-                w.checked_mul(h)
-                    .is_some_and(|area| (1..=64 * 1024 * 1024).contains(&area))
-            })
-            .ok_or_else(|| {
-                "Kandinsky ImageSR requires a nonempty output of at most 64 Mi pixels".into()
-            })
+        self.dimensions_within(width, height, OutputLimits::CLI)
     }
+
+    /// The output's size, checked against `limits`.
+    ///
+    /// The pixel count is the historical limit. The side and the tile count
+    /// are what keep an extreme aspect ratio from turning into tens of
+    /// thousands of tiles: 64 Mi pixels on a single row is 65 536 tiles.
+    pub fn dimensions_within(
+        self,
+        width: u32,
+        height: u32,
+        limits: OutputLimits,
+    ) -> Result<(usize, usize), String> {
+        let side = |input: u32| (input as usize).checked_mul(self.upscale_factor);
+        let (w, h) = side(width)
+            .zip(side(height))
+            .ok_or_else(|| "Kandinsky ImageSR output size overflows".to_string())?;
+        if w == 0 || h == 0 {
+            return Err("Kandinsky ImageSR requires a nonempty output".into());
+        }
+        if w.checked_mul(h).is_none_or(|area| area > limits.max_pixels) {
+            return Err(format!(
+                "Kandinsky ImageSR output is limited to {} pixels on this endpoint",
+                limits.max_pixels
+            ));
+        }
+        if w.max(h) > limits.max_side {
+            return Err(format!(
+                "Kandinsky ImageSR output's longest side is limited to {} pixels on this endpoint",
+                limits.max_side
+            ));
+        }
+        let tiles = tile_count(w, h);
+        if tiles > limits.max_tiles {
+            return Err(format!(
+                "Kandinsky ImageSR output would need {tiles} tiles; this endpoint allows {}",
+                limits.max_tiles
+            ));
+        }
+        Ok((w, h))
+    }
+}
+
+/// How many 1024-pixel tiles an output of `width` by `height` needs.
+///
+/// The tiling overlaps, so this is the count of the tiles the renderer walks
+/// over; it is an upper bound on the work, which is what a limit needs.
+pub fn tile_count(width: usize, height: usize) -> usize {
+    let tiles = |length: usize| length.div_ceil(TILE).max(1);
+    tiles(width).saturating_mul(tiles(height))
+}
+
+/// The output limits one request has to stay inside.
+///
+/// The CLI is a local tool: the user asked for the picture, so it gets the
+/// historical wide limit. The HTTP endpoint serves strangers, and one request
+/// holds the only generation slot for as long as it runs, so it gets tighter
+/// ones.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputLimits {
+    /// The output's pixel count.
+    pub max_pixels: usize,
+    /// The output's longest side, in pixels.
+    pub max_side: usize,
+    /// How many tiles the output may need.
+    pub max_tiles: usize,
+}
+
+impl OutputLimits {
+    /// The CLI's limits: the historical 64 Mi pixels and nothing else.
+    pub const CLI: Self = Self {
+        max_pixels: 64 * 1024 * 1024,
+        max_side: usize::MAX,
+        max_tiles: usize::MAX,
+    };
+    /// The HTTP endpoint's limits.
+    ///
+    /// 16 Mi pixels is four times the input limit's area, 8192 pixels a side
+    /// is eight 1024-pixel tiles, and 1024 tiles is a render that finishes in
+    /// minutes rather than hours.
+    pub const HTTP: Self = Self {
+        max_pixels: 16 * 1024 * 1024,
+        max_side: 8192,
+        max_tiles: 1024,
+    };
 }
 
 pub struct Model {
@@ -223,9 +299,20 @@ impl Model {
         })
     }
 
-    pub fn upscale(&self, image: &RgbImage, options: Options) -> Result<DiffusionRgb, String> {
+    /// Render the image at `options`'s scale.
+    ///
+    /// `limits` says how big the output may be, and `cancelled` is asked
+    /// between the tiles: a request that timed out or whose client went
+    /// away stops at the next tile boundary instead of running for hours.
+    pub fn upscale(
+        &self,
+        image: &RgbImage,
+        options: Options,
+        limits: OutputLimits,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DiffusionRgb, String> {
         let (step, t) = options.timestep()?;
-        let (width, height) = options.dimensions(image.width(), image.height())?;
+        let (width, height) = options.dimensions_within(image.width(), image.height(), limits)?;
         let factor = options.upscale_factor;
         let vae_scale = VAE_SCALE as f32;
         let lq = TILE / factor;
@@ -256,6 +343,9 @@ impl Model {
         for (row, &top) in tops.iter().enumerate() {
             let wy = tiling::hann(row == 0, row + 1 == tops.len());
             for (col, &left) in lefts.iter().enumerate() {
+                if cancelled() {
+                    return Err("Kandinsky ImageSR render cancelled".into());
+                }
                 let wx = tiling::hann(col == 0, col + 1 == lefts.len());
                 let pixels = tiling::tile(image, top, left, factor);
                 trace("tile", None, &[vae::IMAGE_CHANNELS, TILE, TILE], &pixels);
@@ -375,6 +465,70 @@ fn trace(_name: &str, _layer: Option<usize>, _shape: &[usize], _values: &[f32]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HTTP endpoint's limits are the point of this change: a request
+    /// that a stranger sends must not be able to hold the only generation
+    /// slot for hours, and the CLI keeps the wide limit it always had.
+    #[test]
+    fn the_output_limits_separate_the_endpoint_from_the_cli() {
+        let options = Options {
+            upscale_factor: 4,
+            ..Options::default()
+        };
+        // 2048×2048 becomes 8192×8192 = 64 Mi pixels: the CLI's historical
+        // limit, four times the endpoint's.
+        assert!(options
+            .dimensions_within(2048, 2048, OutputLimits::CLI)
+            .is_ok());
+        let rejected = options
+            .dimensions_within(2048, 2048, OutputLimits::HTTP)
+            .expect_err("the endpoint rejects 64 Mi pixels");
+        assert!(rejected.contains("pixels"), "{rejected}");
+    }
+
+    /// The pixel count alone does not bound the work: a long, thin output
+    /// needs one tile per 1024 pixels, so 64 Mi pixels on one row is 65 536
+    /// tiles. The tile limit is what stops that.
+    #[test]
+    fn the_tile_limit_bounds_an_extreme_aspect_ratio() {
+        let options = Options {
+            upscale_factor: 4,
+            ..Options::default()
+        };
+        let limits = OutputLimits {
+            max_pixels: 64 * 1024 * 1024,
+            max_side: usize::MAX,
+            max_tiles: 4,
+        };
+        // 4096×1024 is four tiles.
+        assert_eq!(tile_count(4096, 1024), 4);
+        assert!(options.dimensions_within(1024, 256, limits).is_ok());
+        // 4096×2048 is eight.
+        let rejected = options
+            .dimensions_within(1024, 512, limits)
+            .expect_err("eight tiles are over the limit");
+        assert!(rejected.contains("tiles"), "{rejected}");
+    }
+
+    /// One row of output is 65 536 tiles for 64 Mi pixels, and the endpoint's
+    /// side limit is what stops a long, thin output: the CLI keeps the wide
+    /// limit it always had.
+    #[test]
+    fn a_single_row_output_is_what_the_limits_are_for() {
+        assert_eq!(tile_count(64 * 1024 * 1024, 1), 64 * 1024);
+        let options = Options {
+            upscale_factor: 4,
+            ..Options::default()
+        };
+        // 4096×1 becomes 16384×4: four tiles, but a 16 384-pixel side.
+        assert!(options
+            .dimensions_within(4096, 1, OutputLimits::CLI)
+            .is_ok());
+        let rejected = options
+            .dimensions_within(4096, 1, OutputLimits::HTTP)
+            .expect_err("the endpoint rejects a 16384-pixel side");
+        assert!(rejected.contains("side"), "{rejected}");
+    }
 
     #[test]
     fn rejects_vae_configs_that_differ_from_the_published_contract() {

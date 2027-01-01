@@ -19,6 +19,7 @@ use crate::vulkan::ops::{
 use crate::vulkan::{VulkanContext, VulkanError};
 use std::{
     collections::HashMap,
+    mem::size_of,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -233,6 +234,38 @@ fn multiply(a: usize, b: usize) -> Result<usize, VulkanError> {
     a.checked_mul(b).ok_or(VulkanError::OutOfMemory)
 }
 
+/// The routed-expert window is an explicit memory/bandwidth trade-off.
+/// Default off; when `RMI_MINICPM5_EXPERT_WINDOW=1`, the user opts into
+/// staging selected experts through the window instead of uploading all of
+/// them. No device or memory-budget heuristic enables it automatically.
+fn expert_window_requested() -> bool {
+    expert_window_requested_from(std::env::var("RMI_MINICPM5_EXPERT_WINDOW").ok().as_deref())
+}
+
+fn expert_window_requested_from(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "on"))
+}
+
+#[test]
+fn expert_window_is_explicitly_opted_in() {
+    assert!(!expert_window_requested_from(None));
+    assert!(!expert_window_requested_from(Some("0")));
+    assert!(!expert_window_requested_from(Some("")));
+    assert!(expert_window_requested_from(Some("1")));
+    assert!(expert_window_requested_from(Some("true")));
+    assert!(expert_window_requested_from(Some("on")));
+}
+
+/// Divide, refusing a zero divisor and a remainder.
+fn divide(a: usize, b: usize) -> Result<usize, VulkanError> {
+    if b == 0 || !a.is_multiple_of(b) {
+        return Err(VulkanError::UnsupportedShape(
+            "MiniCPM5 expert storage does not split into experts".into(),
+        ));
+    }
+    Ok(a / b)
+}
+
 impl Layout {
     fn new(
         cfg: &Config,
@@ -418,12 +451,12 @@ impl DeviceSession {
         capacity: usize,
         max_rows: usize,
     ) -> Result<Self, VulkanError> {
-        // The unified heap includes the memory needed by macOS and other
-        // processes. On a 16 GiB M4, keeping 11.3 GB of expert and trunk
-        // weights pinned together timed out even with per-layer submissions.
-        // Leave room for reclaimable file pages as well as the active window.
-        let cache_limit = if context.is_apple_integrated() {
-            context.device_heap_bytes() / 5 * 3
+        // The window is opt-in: no memory or device heuristic decides for
+        // the user. `RMI_MINICPM5_EXPERT_WINDOW=1` forces the bounded window
+        // (cache_limit = 0) when routed experts exist; otherwise all expert
+        // weights stay resident.
+        let cache_limit = if expert_window_requested() {
+            0
         } else {
             u64::MAX
         };
@@ -539,12 +572,21 @@ impl DeviceSession {
                     *size = (*size).max(matrix.bytes.len());
                 }
             }
+            // One row selects `cfg.selected` distinct experts, so sizing the
+            // window to one row keeps the space at `selected` slots instead
+            // of the layer's whole expert storage. Forward stages rows in
+            // chunks that fit this capacity.
+            let expert_bytes = [
+                divide(capacities[0], cfg.experts)?,
+                divide(capacities[1], cfg.experts)?,
+                divide(capacities[2], cfg.experts)?,
+            ];
             Some(ExpertWindow::new(
                 context,
                 &mut layout.size,
-                capacities,
+                expert_bytes,
                 cfg.experts,
-                multiply(max_rows, cfg.selected)?,
+                cfg.selected,
             )?)
         } else {
             None
@@ -791,6 +833,8 @@ impl DeviceSession {
                 layout.q8,
                 layout.scales,
                 layout.sums,
+                layout.q8,
+                layout.scales,
                 h,
                 rows,
                 layer.qkvg.iter().map(|projection| {
@@ -920,34 +964,70 @@ impl DeviceSession {
                                 "missing routed expert storage".into(),
                             ));
                         };
-                        window.stage(
-                            &mut commands,
+                        let slots = window.capacity();
+                        let rows_per_stage = window.rows_per_stage(cfg.selected)?;
+                        let mut row = 0;
+                        while row < rows {
+                            let stage_rows = rows_per_stage.min(rows - row);
+                            let ids = regions
+                                .ids
+                                .shifted(multiply(multiply(row, cfg.selected)?, size_of::<f32>())?);
+                            window.stage(
+                                &mut commands,
+                                &self.ops,
+                                ids,
+                                multiply(stage_rows, cfg.selected)?,
+                                experts.routed_storage,
+                            )?;
+                            first_layer = index;
+                            chunk_start = self.ops.recorded_dispatch_count();
+                            expert::Layout {
+                                input: layout
+                                    .norm
+                                    .shifted(multiply(row, multiply(h, size_of::<f32>())?)?),
+                                ids,
+                                gate: layout.gate,
+                                up: layout.up,
+                                routed: layout.routed.shifted(multiply(
+                                    multiply(row, multiply(cfg.selected, h)?)?,
+                                    size_of::<f32>(),
+                                )?),
+                                q8: layout.q8,
+                                scales: layout.scales,
+                                sums: layout.sums,
+                            }
+                            .record(
+                                &self.ops,
+                                &mut commands,
+                                &routed,
+                                cfg,
+                                slots,
+                                stage_rows,
+                                cold,
+                            )?;
+                            row += stage_rows;
+                        }
+                    } else {
+                        expert::Layout {
+                            input: layout.norm,
+                            ids: regions.ids,
+                            gate: layout.gate,
+                            up: layout.up,
+                            routed: layout.routed,
+                            q8: layout.q8,
+                            scales: layout.scales,
+                            sums: layout.sums,
+                        }
+                        .record(
                             &self.ops,
-                            regions.ids,
-                            multiply(rows, cfg.selected)?,
-                            experts.routed_storage,
+                            &mut commands,
+                            &routed,
+                            cfg,
+                            cfg.experts,
+                            rows,
+                            cold,
                         )?;
-                        first_layer = index;
-                        chunk_start = self.ops.recorded_dispatch_count();
                     }
-                    expert::Layout {
-                        input: layout.norm,
-                        ids: regions.ids,
-                        gate: layout.gate,
-                        up: layout.up,
-                        routed: layout.routed,
-                        q8: layout.q8,
-                        scales: layout.scales,
-                        sums: layout.sums,
-                    }
-                    .record(
-                        &self.ops,
-                        &mut commands,
-                        &routed,
-                        cfg,
-                        rows,
-                        cold,
-                    )?;
                     #[cfg(feature = "parity-trace")]
                     checkpoint(
                         &mut commands,
@@ -1207,6 +1287,11 @@ impl DeviceSession {
             rows,
             ffn,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn expert_window_slots(&self) -> Option<usize> {
+        self.expert_window.as_ref().map(ExpertWindow::capacity)
     }
 }
 

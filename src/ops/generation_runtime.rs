@@ -91,6 +91,10 @@ pub struct SamplingParams {
     /// which knobs it takes, not the sampling contract drifting.
     pub top_p: Option<f64>,
     pub repetition_penalty: f32,
+    /// Number of initial positions at which stop tokens must be masked.
+    pub min_tokens: usize,
+    /// Per-token additive logit offsets, before the repetition penalty.
+    pub logit_bias: Vec<(u32, f32)>,
     pub seed: Option<u64>,
 }
 
@@ -101,6 +105,8 @@ impl Default for SamplingParams {
             top_k: 1,
             top_p: None,
             repetition_penalty: 1.0,
+            min_tokens: 0,
+            logit_bias: Vec::new(),
             seed: None,
         }
     }
@@ -240,6 +246,10 @@ pub trait TextRuntime: Send {
     fn validate_video_request(&self, _request: &GenerationRequest) -> Result<(), String> {
         Err("this text runtime does not support video input".into())
     }
+    /// Check decoder restrictions before streaming. Scoring only needs video prefill.
+    fn validate_video_generation(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.validate_video_request(request)
+    }
     /// Generate from `request.token_ids`, streaming decoded chunks to `sink`.
     fn generate(
         &mut self,
@@ -346,6 +356,83 @@ impl TokenSink for StdoutSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sampling capability must have **one** answer per runtime.
+    ///
+    /// TODO-140 recorded the danger: a second trait method for the top_k
+    /// default would merge **without a text conflict** and would split the
+    /// answer again — the HTTP tier comes from one and the value from the
+    /// other, so the two would disagree with no compile error and no
+    /// failing test. `RankedSampling` carries both questions ("does this
+    /// runtime honor a per-request top_k" and "what is its own default"),
+    /// so the trait must not grow a second member for it.
+    ///
+    /// The check is on the **source**: a method that does not exist cannot
+    /// be called, so the only way to catch the regression is to look at
+    /// what the trait declares.
+    #[test]
+    fn the_sampling_capability_has_one_answer() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ops/generation_runtime.rs");
+        let source = std::fs::read_to_string(&path).expect("the trait's own file");
+        let start = source
+            .find("pub trait TextRuntime")
+            .expect("the trait is in this file");
+        let block = &source[start..];
+        let end = block.find("\n}").expect("the trait ends");
+        let block = &block[..end];
+        for line in block.lines() {
+            let line = line.trim();
+            // A member that answers a sampling question on its own. The
+            // capability method is the one exception, and it carries no
+            // "top_k" in its name.
+            if line.starts_with("fn ") && line.contains("top_k") {
+                panic!("the trait must not expose a second top_k member: {line}");
+            }
+        }
+        // The same split in another file would be the same two answers.
+        // The needle is built at run time so this test does not match
+        // itself.
+        let forbidden = ["default", "top", "k"].join("_");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        for file in rust_files(&root) {
+            let relative = file.strip_prefix(&root).unwrap().to_string_lossy();
+            if relative == "ops/generation_runtime.rs" {
+                continue;
+            }
+            let code = std::fs::read_to_string(&file)
+                .unwrap()
+                .lines()
+                // A comment does not declare anything.
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let count = code.matches(&forbidden).count();
+            if count > 0 {
+                hits.push((relative.to_string(), count));
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "a second source of the top_k default appeared: {hits:?}"
+        );
+    }
+
+    /// Every Rust file under `dir`.
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("the source tree is next to the test") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
 
     #[test]
     fn collect_sink_accumulates() {

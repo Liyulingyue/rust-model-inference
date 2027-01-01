@@ -158,32 +158,99 @@ src/
 
 ---
 
-## 4. 架构注册表（`src/main.rs` + `src/core/loader.rs`）
+## 4. 架构注册表
 
-主模型代码当前认识这些 `general.architecture`：
+引擎认识的 `general.architecture` 分**三桶**。这三张表是**唯一**的名单 ——
+`docs/develop/SUPPORTED_MODELS.md` 不再另抄一份（重复的名单只会腐烂）。
 
-| architecture | 主模型 | trunk 入口 | 备注 |
-|---|---|---|---|
-| `qwen2` | Qwen2 / Qwen2.5 / dots 内部 LLM / VibeVoice-ASR | `models::qwen3::trunk` 或专用 | 通用文本 |
-| `qwen2vl` | Qwen2.5-Omni | 同上 + mmproj | 多模态 |
-| `qwen3` | Qwen3 / Qwen3-Embedding | `models::qwen3::trunk` | 纯文本 + embedding |
-| `qwen3vl` | Qwen3-VL / Qwen3-ASR | `models::qwen3::trunk` + vision/asr | 图像 / 音频 |
-| `qwen3vlmoe` | Qwen3-Omni MoE | 同上 + mmproj | shared expert 显式拒绝 |
-| `qwen35` | Qwen3.5 / Qwen3.8 / Qwen-Drive-VLM | `models::qwen35::trunk` + vision | dense + recurrent + SSM |
-| `qwen3tts` | Qwen3-TTS | `models::qwen3::trunk` + tts | codec 后拼 |
-| `llama` | Llama / MiniCPM5 / Nanbeige | `models::llama::trunk` | 通用文本 |
-| `granite` | Granite | `models::llama::trunk` | 文本 |
-| `hunyuan-dense` | Hunyuan-MT2 | `models::qwen3::trunk` 复用 | 多语言翻译 |
-| `pig` | Z-Image Turbo | `models::diffusion::pig` | 文生图（diffusion） |
-| `lfm2` | LFM2.5 / LFM2.5-VL | `models::lfm2::trunk` | shortconv + GQA |
-| `lfm2moe` | LFM2-8B-A1B | `models::lfm2moe::trunk` | MoE hybrid |
-| `lfm3` | LFM3-1.7B | `models::lfm3::trunk` | shortconv + full/SWA GQA + sandwich norms |
-| `nanbeige` | Nanbeige | `models::llama::trunk` 复用 | SPM tokenizer |
-| `gemma4` | Gemma-4 E2B/E4B | `models::gemma4::trunk` | 文本 + 图像 + 音频 |
-| `spark2_5` | Spark-X2.5 | `models::spark::trunk` | 文本 + thinking |
-| `dreamx` | DreamX-Creator | `models::diffusion::dreamx` | 首帧驱动音视频 |
+**这三张表与代码逐个对账**：
+[`scripts/arch_audit.py`](../../scripts/arch_audit.py) 把它们与
+`src/core/loader.rs` 的 allowlist、`src/compute/mod.rs` 的
+`ComputePolicy::supports_vision` 双向比对，
+CI 的 `arch-audit` 一道门跑它（`python3 scripts/arch_audit.py --check`）。
 
-`clip` 是 mmproj 组件 architecture，不是可独立生成的主模型。
+> **为什么有这道门**：2026-12-29 复核时，这里只有 **17** 个名字（且 3 个
+> (`gemma4` / `spark2_5` / `dreamx`) 根本不在 loader 的 allowlist 里），
+> 而代码的 allowlist 已经是 **46** 个；`SUPPORTED_MODELS.md` 另有一份 **34** 个的
+> 名单，与这份**互差 17 个**。三份手抄的数字，没有一个跟代码对得上，
+> 而且**没有任何东西会发现**。
+
+### 4.1 loader 桶：通用加载器接受的主模型 arch
+
+事实来源是 `src/core/loader.rs` 的 allowlist —— **这一张表必须与它完全一致**
+（多一个、少一个都报错）。
+
+| architecture | 入口 | 主模型 / 家族 |
+|---|---|---|
+| `ace_music` | `src/models/ace_music/` | ACE Music |
+| `aion_instruct` | `src/models/aion/` | Aion（通用文本 + JEV） |
+| `audiocpp` | `src/models/diffusion/auk/` | AUK（GGUF 把 arch 标成 `audiocpp`） |
+| `bert` | `src/models/bert_family/` | BERT / XLM-R 文本 embedding |
+| `dory` | `src/models/dory/` | Dory 1.0 |
+| `edge0` | `src/models/edge0/` | Edge0 |
+| `edgeinstant` | `src/models/edgeinstant/` | EdgeInstant |
+| `ernie_image` | `src/models/diffusion/ernie_image/` | ERNIE-Image（扩散） |
+| `exaone` | `src/models/llama/` | EXAONE 3.5（复用 llama trunk） |
+| `falcon-h1` | `src/models/falcon_h1/` | Falcon-H1（Mamba-2） |
+| `gemma-embedding` | `src/models/gemma_embedding/` | EmbeddingGemma-2 |
+| `gemma2` | `src/models/llama/` | Gemma 2（GeGLU + SWA + logit softcapping） |
+| `glm4` | `src/models/llama/` | GLM-4（`ffn_up` 融合权重） |
+| `granite` | `src/models/llama/` | Granite |
+| `hunyuan-dense` | `src/models/hy_simulmt/` | Hunyuan-MT2 |
+| `hy_v3` | `src/models/hy_simulmt/` | Hy-MT v3 |
+| `jina-bert-v2` | `src/models/bert_family/` | Jina BERT v2 |
+| `k2-horizon` | `src/models/llama/` | K2 Horizon |
+| `lfm2` | `src/models/lfm2/` | LFM2.5 / LFM2.5-VL（shortconv + GQA） |
+| `lfm2moe` | `src/models/lfm2moe/` | LFM2-8B-A1B |
+| `lfm3` | `src/models/lfm3/` | LFM3-1.7B（shortconv + full/SWA GQA + sandwich norms） |
+| `llama` | `src/models/llama/` | Llama / Nanbeige / MiniCPM5 的 dense 变体 |
+| `mage_vl` | `src/models/mage_vl/` | Mage-Flow 视觉塔 |
+| `mellum` | `src/models/mellum/` | Mellum（独立 trunk，不复用 qwen3） |
+| `minimind2moe` | `src/models/qwen3/` | 复用 qwen3 文本 trunk；无 Q/K norm、tied embedding、4 experts top-2 |
+| `mistral3` | `src/models/llama/` | Mistral 3 / Ministral 3 / Shieldstral |
+| `nanbeige` | `src/models/llama/` | Nanbeige（SPM tokenizer） |
+| `nemotron_h` | `src/models/nemotron_h/` | Nemotron-3 Nano 4B（Mamba-2 SSM） |
+| `nemotron_h_moe` | `src/models/nemotron_h/` | Nemotron-3 Nano 30B-A3B |
+| `nomic-bert` | `src/models/bert_family/` | Nomic BERT |
+| `nomic-bert-moe` | `src/models/bert_family/` | Nomic BERT MoE |
+| `phi3` | `src/models/llama/` | Phi-3 / Phi-4 |
+| `pig` | `src/models/diffusion/z_image/` | Z-Image DiT（导出时把 arch 标成 `pig`） |
+| `qwen2` | `src/models/qwen3/` | Qwen2 / Qwen2.5 / dots 内部 LLM / VibeVoice-ASR |
+| `qwen2vl` | `src/models/qwen3/` | Qwen2.5-Omni |
+| `qwen3` | `src/models/qwen3/` | Qwen3 / Qwen3-Embedding |
+| `qwen3moe` | `src/models/qwen3/` | 路由专家 + 可选 always-on shared expert |
+| `qwen3tts` | `src/models/qwen3/` | Qwen3-TTS（codec 后拼） |
+| `qwen3vl` | `src/models/qwen3/` | Qwen3-VL / Qwen3-ASR |
+| `qwen3vlmoe` | `src/models/qwen3/` | Qwen3-Omni MoE（shared expert 显式拒绝） |
+| `qwen35` | `src/models/qwen35/` | Qwen3.5 / Qwen3.8 / Qwen-Drive-VLM（dense + recurrent + SSM） |
+| `qwen35moe` | `src/models/qwen35/` | Qwen3.5-MoE（Occamy-1.0 等） |
+| `qwen4exp` | `src/models/qwen4/` | Qwen4 实验版（稀疏注意力） |
+| `sensenova_loop` | `src/models/sensenova_loop/` | SenseNova |
+| `thx02` | `src/models/thx02/` | THX02 |
+| `xing4_0` | `src/models/xing4_0/` | Xing4.0-29B-A4B（MLA + mHC + 稀疏 MoE） |
+
+### 4.2 专用桶：走专用加载路径的主模型 arch
+
+这些 arch **不在**通用加载器的 allowlist 里 —— 它们各有自己的配置与张量契约
+（自己的加载路径），所以引擎认得，但走的是另一条路。
+
+| architecture | 入口 | 主模型 / 家族 |
+|---|---|---|
+| `arktts` | `src/models/arktts/` | ARK-TTS（还有组件 arch `arktts_codec`） |
+| `astronex_world` | `src/models/diffusion/astronex_world/` | Astronex World（视频） |
+| `audio8_asr_infinite` | `src/models/audio8/` | Audio8 ASR |
+| `cohere_asr_v2` | `src/models/cohere_asr_v2/` | Cohere ASR v2 |
+| `dreamx` | `src/models/diffusion/dreamx/` | DreamX-Creator（首帧驱动音视频） |
+| `gemma4` | `src/models/gemma4/` | Gemma-4 E2B/E4B（文本 + 图像 + 音频） |
+| `laya` | `src/models/laya/` | Laya |
+| `minicpm5_moe` | `src/models/minicpm5_moe/` | MiniCPM5-15B-A2.5B（MoE） |
+| `spark2_5` | `src/models/spark/` | Spark-X2.5（文本 + thinking） |
+
+### 4.3 组件桶：不是可独立生成的主模型
+
+`clip`（视觉投影器）、`funasr-sensevoice-encoder`、`sensevoice-small`、
+`paraformer` 这类是 **mmproj / 编码器组件**的 architecture：它们出现在
+组件文件的 GGUF 里，不是主模型的 arch。
 
 详细"具体型号 → 已验证格式 → 证据"见 [`docs/develop/SUPPORTED_MODELS.md`](SUPPORTED_MODELS.md) 与 [`docs/MODEL_LIST.md`](../MODEL_LIST.md)。
 
@@ -195,14 +262,14 @@ src/
 
 | 二进制 | 路径 | 用途 |
 |---|---|---|
-| `rust-model-inference` | `src/main.rs`（470 行） | CLI 主入口；`DispatchMode` 派发 5 类子模式 |
-| `rust-model-inference-server` | `src/bin/server.rs`（992 行） | axum HTTP 服务；流式 + 请求级动态媒体 |
+| `rust-model-inference` | `src/main.rs`（2446 行） | CLI 主入口；`DispatchMode` 派发 5 类子模式 |
+| `rust-model-inference-server` | `src/bin/server.rs`（3 行，HTTP 服务在 `src/app/server/`） | axum HTTP 服务；流式 + 请求级动态媒体 |
 | `rust-model-inference-ggufrs` | `src/bin/ggufrs.rs` | `.ggufrs` 导出工具 |
 | `micro_bench` / `codec_test` / `dump_*` | `src/bin/` | 诊断与基准 |
 
-启动期：`app::init_rayon_global_pool(n_threads)` 在 `main.rs:106` 调用，对齐 `ComputePool` 与 rayon global pool 的线程数。
+启动期：`app::init_rayon_global_pool(n_threads)` 在 `src/app/text/template_cli.rs:151` 调用，对齐 `ComputePool` 与 rayon global pool 的线程数。
 
-### 5.2 CLI 矩阵（`src/app/cli.rs` 的 `CliOptions`）
+### 5.2 CLI 矩阵（`src/app/cli/types.rs` 的 `CliOptions`）
 
 > **热路径 flag（`run_inference` / `run_shared_inference` / `run_multimodal_with_video` 用）**
 
@@ -214,8 +281,8 @@ src/
 | `--max-tokens N` | 生成长度 | 128 |
 | `--max-context N` | 最大上下文 cap | 8192（防 K2-Horizon 524288 撑爆 KV） |
 | `--temp F` | 采样温度 | 0.6 |
-| `--top-k N` / `--top-p F` | 采样参数 | — |
-| `--seed N` | 随机种子 | — |
+| `--top-k N` / `--top-p F` | 文本采样的候选数和累计概率，按 `TextRuntime::ranked_sampling()` 校验 | 模型默认值 |
+| `--seed N` | 文本生成使用非负整数，含 0。未支持的解码器拒绝显式传入 | 省略时保留原采样行为 |
 | `--thinking` | 启用 thinking 模式（Qwen3 / Spark） | false |
 | `--bench` | 跳 chat template，原始 token 生成 | false |
 | `--profile` | 打印 timing breakdown | false |
@@ -247,7 +314,7 @@ src/
 | `--allow-memory-overcommit` | 允许越过 MAX_HEAD_DIM 等硬约束 |
 | `--edit` | dots.tts.edit 模式 |
 
-完整解析见 [`src/app/cli.rs:247`](../app/cli.rs)（2490 行）。
+完整解析见 [`src/app/cli/parse.rs`](../app/cli/parse.rs)（1117 行）。
 
 ---
 
@@ -331,10 +398,10 @@ pub fn load_logical_cpu(...) -> Result<LogicalCpuDeviceLoad, ...>
 代码注释（`src/core/thread_pool.rs:36-80`）明确写出当前形态与未来方向：
 
 * **ComputePool**（`src/core/thread_pool.rs`）：自旋 + epoch-based BSP 调度；LLM prefill/decode 的唯一调度器；按 `(ith, nth)` 行分区闭包，无 work-stealing。
-* **rayon global pool**（初始化：`src/app/cli.rs:222 init_rayon_global_pool`）：work-stealing；用于 audio conv chunk（`src/models/qwen3/asr/model.rs`）、vision patch encoding（`src/models/qwen3/vision/mod.rs` + `src/models/lfm2/vision.rs`）、qwen35 SSM（`src/models/qwen35/trunk/forward.rs`）。
+* **rayon global pool**（初始化：`src/app/cli/helpers.rs:83 init_rayon_global_pool`）：work-stealing；用于 audio conv chunk（`src/models/qwen3/asr/model.rs`）、vision patch encoding（`src/models/qwen3/vision/mod.rs` + `src/models/lfm2/vision.rs`）、qwen35 SSM（`src/models/qwen35/trunk/forward.rs`）。
 * **未来统一方向**：迁移 audio/vision/qwen35 SSM → ComputePool（drop-in：`compute_with_chunks(n, f)`），**不**迁移 LLM；统一后可移除 rayon 依赖。
 
-两池线程数在 `main.rs:102-106` 对齐到 `--threads` 解析值。
+两池线程数在 `src/app/text/template_cli.rs:145-151` 对齐到 `--threads` 解析值。
 
 ComputePool 的 worker 在两次 `compute()` 之间怎么等（yield 还是 park、阈值取多少）见
 §8.5——那里有实测数据和复现命令。
@@ -423,7 +490,7 @@ yield 窗口太长，不是任务太重。
 | Paged KV (`PagedKVBlock` + `BlockAllocator` + `KVCacheView`) | `src/core/memory.rs` |
 | Vulkan Qwen3 / Qwen3.5 executor | `src/vulkan/{qwen3,qwen35}.rs` |
 | `parity_trace` 回归门禁 | `src/parity_trace.rs`（feature=parity-trace） |
-| 双池模型与 rayon 全局池初始化 | `src/core/thread_pool.rs:36-80` + `src/app/cli.rs:222` |
+| 双池模型与 rayon 全局池初始化 | `src/core/thread_pool.rs:36-80` + `src/app/cli/helpers.rs:83` |
 
 ### 9.2 进行中 / 未完成
 
@@ -448,9 +515,9 @@ yield 窗口太长，不是任务太重。
 | `compute_unchecked` 形式别名违规 | Medium | 实际 disjoint 写入；门禁见 [`PARALLEL_MATMUL_SAFETY.md`](PARALLEL_MATMUL_SAFETY.md) |
 | GQA 多线程 KV 写竞争 | High | KV 写入单线程化（§8.2 Step 2） |
 | ComputePool 大线程数 epoch 竞态 | High | worker `my_epoch` 从 0 初始化（§8.4） |
-| GGUF metadata `context_length` 过大（如 K2-Horizon 524288） | High | `--max-context` 默认 8192（`src/app/cli.rs:91`） |
+| GGUF metadata `context_length` 过大（如 K2-Horizon 524288） | High | `--max-context` 默认 8192（`src/app/cli/types.rs:470`） |
 | Vulkan 不支持算子静默回退 | Medium | `text_encode` 失败时丢弃 GPU 结果用 CPU 重算（[`VULKAN.md`](VULKAN.md) §架构） |
-| 双池线程数漂移 | Low | `main.rs:102-106` 启动期对齐 |
+| 双池线程数漂移 | Low | `src/app/text/template_cli.rs:145-151` 启动期对齐 |
 | 量化类型扩展 | Low | `QuantizedTensor` enum 天然支持；K-quant/I-quant 增量添加 |
 | 多模态动态分辨率 | Medium | CLIP / LFM2-VL 等固定 block + 动态块数 |
 | Nemotron-H Mamba2 scan 正确性 | Medium | 仍 Experimental；fixture + `tests/nemotron_h_parity.rs` 可用 `--include-ignored` 跑 |

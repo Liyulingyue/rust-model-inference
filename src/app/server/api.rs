@@ -9,6 +9,8 @@ mod stop;
 mod template_text_tests;
 mod think;
 pub mod tools;
+mod translations;
+mod video_input;
 
 use protocol::{Message, Request, SamplingSupport};
 use serde_json::{json, Value};
@@ -184,7 +186,6 @@ pub(crate) fn body_limit_bytes(context_length: usize) -> usize {
 pub(crate) const NO_TEXT_CONTEXT: usize = 0;
 
 /// The loaded model's context length, for the body ceiling.
-#[cfg(test)]
 fn context_length(state: &AppState) -> usize {
     state
         .model
@@ -206,7 +207,11 @@ pub fn routes(context_length: usize) -> Router<AppState> {
 /// Mount JEV handlers and media routes according to the loaded text capability.
 pub(super) fn text_backend_routes(text: &TextBackend) -> Router<AppState> {
     if crate::app::text::is_template_text_arch(&text.arch) {
-        text_routes()
+        let mut router = text_routes();
+        if crate::models::translation::supports(&text.arch) {
+            router = router.route("/v1/translations", post(translations::translate));
+        }
+        router
             .route("/v1/jev/score", post(template_jev_score))
             .route("/v1/jev/grouped", post(template_jev_grouped))
             // This is a **memory guard**, not a policy limit. The policy limit is
@@ -408,6 +413,7 @@ struct PromptResult {
     input_tokens: usize,
     ids: Vec<u32>,
     images: Vec<Vec<u8>>,
+    video: Option<Arc<crate::ops::generation_runtime::VideoInput>>,
 }
 
 fn parse_request(
@@ -426,6 +432,20 @@ fn parse_request(
     let sampling = sampling_support(capability);
     let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
     request.top_k = request.top_k.or(capability.top_k);
+    if let Some(text) = text.filter(|t| generates && crate::models::translation::supports(&t.arch))
+    {
+        request.controls =
+            protocol::DecodeControls::parse(body, request.max_tokens, text.tokenizer.vocab_size())?;
+        request
+            .controls
+            .repetition_penalty
+            .get_or_insert(crate::models::translation::PENALTY);
+        if body.get("temperature").is_none_or(Value::is_null) {
+            request.temperature = crate::models::translation::TEMPERATURE;
+        }
+    } else if body.get("logit_bias").is_some_and(|v| !v.is_null()) {
+        log::debug!("logit_bias is unsupported by the local text server; field ignored");
+    }
     if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
         ocr::options(body, &mut request)?;
     }
@@ -446,7 +466,11 @@ fn sampling_support(capability: RankedSampling) -> SamplingSupport {
     }
 }
 
-async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u16, String)> {
+async fn prompt(
+    state: &AppState,
+    request: &Request,
+    video_url: Option<String>,
+) -> Result<PromptResult, (u16, String)> {
     if let Backend::UnlimitedOcr(native) = state.model.as_ref() {
         return ocr::prepare(&native.model, request).map_err(|e| (400, e));
     }
@@ -489,6 +513,23 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
                 },
             );
         }
+        let video = if let Some(url) = video_url {
+            if !has_vision {
+                return Err((400, "Wall-Brain video requires --mmproj".into()));
+            }
+            if messages.iter().any(|m| !m.images.is_empty()) {
+                return Err((400, "use separate requests for images and video".into()));
+            }
+            let video = video_input::decode(&url).map_err(|e| (400, e))?;
+            let user = messages
+                .last_mut()
+                .ok_or((400, "missing user turn".to_string()))?;
+            user.text = crate::models::wall_brain::user_prompt(&user.text, 0, Some(&video))
+                .map_err(|e| (400, e))?;
+            Some(Arc::new(video))
+        } else {
+            None
+        };
         let (ids, images) = tools::build_prompt(
             &*source,
             &tokenizer,
@@ -502,6 +543,12 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
         )
         .map_err(|e| (400, e))?;
         let mut input_tokens = ids.len();
+        if let Some(video) = video.as_deref() {
+            input_tokens = crate::models::wall_brain::Plan::new(&ids, &images, Some(video))
+                .map_err(|e| (400, e))?
+                .ids
+                .len();
+        }
         if arch == "mage_vl" {
             if images.is_empty() {
                 if ids.contains(&crate::models::mage_vl::IMAGE) {
@@ -544,16 +591,17 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
             runtime
                 .validate_temperature(request.temperature)
                 .map_err(|error| (400, error))?;
-            if let Some(expanded) = runtime
-                .preflight_prompt(&ids, &images, request.max_tokens)
-                .map_err(|error| (400, error))?
-            {
-                input_tokens = expanded;
+            if video.is_none() {
+                input_tokens = runtime
+                    .preflight_prompt(&ids, &images, request.max_tokens)
+                    .map_err(|error| (400, error))?
+                    .unwrap_or(input_tokens);
             }
         }
         Ok(PromptResult {
             ids,
             images,
+            video,
             input_tokens,
         })
     })
@@ -692,11 +740,24 @@ async fn handle(
     protocol: Protocol,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let Json(body) = match body {
+    let Json(mut body) = match body {
         Ok(body) => body,
         Err(rejection) => {
             return error(protocol, rejection.status().as_u16(), rejection.body_text())
         }
+    };
+    let video_url = if matches!(protocol, Protocol::Chat)
+        && state
+            .model
+            .text_backend()
+            .is_some_and(|t| crate::models::wall_brain::is_model(t.source.as_ref()))
+    {
+        match video_input::take_url(&mut body) {
+            Ok(url) => url,
+            Err(e) => return error(protocol, 400, e),
+        }
+    } else {
+        None
     };
     let mut request = match parse_request(&state, protocol, &body, true) {
         Ok(r) => r,
@@ -716,7 +777,7 @@ async fn handle(
             )
         }
     };
-    let prepared = match prompt(&state, &request).await {
+    let prepared = match prompt(&state, &request, video_url).await {
         Ok(prompt) => prompt,
         Err((status, e)) => return error(protocol, status, e),
     };
@@ -831,7 +892,7 @@ async fn count_tokens(
     if let Err((status, e)) = resolve(&state, Protocol::Anthropic, &mut request) {
         return error(Protocol::Anthropic, status, e);
     }
-    match prompt(&state, &request).await {
+    match prompt(&state, &request, None).await {
         Ok(prompt) => Json(serde_json::json!({"input_tokens":prompt.input_tokens})).into_response(),
         Err((status, e)) => error(Protocol::Anthropic, status, e),
     }
@@ -897,8 +958,12 @@ fn generate(
     // must not cut generation short, and the parser should never see it.
     // A template can open the reasoning block in the prompt itself.
     let started_thinking = state.model.text_backend().is_some_and(|text| {
-        crate::models::template_text::for_arch(&text.arch)
-            .is_some_and(|model| model.prompt_starts_thinking(&text.tokenizer, &prompt.ids))
+        crate::models::template_text::prompt_starts_thinking(
+            &text.arch,
+            text.source.as_ref(),
+            &text.tokenizer,
+            &prompt.ids,
+        )
     });
     let mut think = think::ThinkFilter::new().with_answer_prefix(parser.answer_prefix());
     if started_thinking {
@@ -986,11 +1051,19 @@ fn generate(
                 .top_k
                 .or(runtime.ranked_sampling().top_k)
                 .unwrap_or_else(|| SamplingParams::default().top_k),
-            repetition_penalty: 1.0,
+            repetition_penalty: request.controls.repetition_penalty.unwrap_or(1.0),
+            min_tokens: request.controls.min_tokens.unwrap_or_default(),
+            logit_bias: request
+                .controls
+                .logit_bias
+                .iter()
+                .flatten()
+                .map(|(&id, &bias)| (id, bias))
+                .collect(),
             seed: request.seed,
         },
         images: prompt.images.clone(),
-        video: None,
+        video: prompt.video.clone(),
     };
     let generation = runtime.generate(&generation_request, &mut sink)?;
     let completion_tokens = generation.token_ids.len();
@@ -1329,6 +1402,7 @@ mod http_tests {
             top_p: None,
             top_k: None,
             seed: None,
+            controls: Default::default(),
             stream: false,
             include_usage: false,
             stop: vec![],
@@ -1366,6 +1440,7 @@ mod http_tests {
             top_p: None,
             top_k: None,
             seed: None,
+            controls: Default::default(),
             stream: true,
             include_usage: false,
             stop: vec![],

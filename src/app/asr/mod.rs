@@ -42,6 +42,7 @@ pub fn run_asr_cli(
             .and_then(|value| value.to_string_val())
             == Some("audio8_asr_infinite");
         let is_cohere = crate::models::cohere_asr_v2::is_cohere_asr_v2(probe.as_ref());
+        let is_bundled_funasr = crate::models::funasr::is_bundled_funasr(probe.as_ref());
         let is_hy = probe
             .metadata("general.architecture")
             .and_then(|v| v.to_string_val())
@@ -56,6 +57,9 @@ pub fn run_asr_cli(
         }
         if options.transcript_mode.is_some() {
             return Err("--transcript-mode is only supported by Cohere Transcribe 2".into());
+        }
+        if is_bundled_funasr {
+            return funasr::run_funasr_cli(options, prefill_batch_size);
         }
         if is_hy {
             return run_hy_simulmt_cli(options, prefill_batch_size);
@@ -163,8 +167,11 @@ fn run_qwen3_asr_cli(
         available,
     )));
     let decoder = Arc::new(Qwen3Model::from_source(llm_source, tokenizer, pool)?);
-    if decoder.config().architecture != "qwen3vl" && decoder.config().architecture != "qwen3" {
-        return Err("--audio requires a qwen3vl or qwen3 decoder".into());
+    if !matches!(
+        decoder.config().architecture.as_str(),
+        "qwen3vl" | "qwen3vlmoe" | "qwen3"
+    ) {
+        return Err("--audio requires a qwen3vl, qwen3vlmoe, or qwen3 decoder".into());
     }
     let load_decoder_done = started.elapsed();
     let audio_source: Arc<dyn TensorSource> = match options.mmproj.as_deref() {

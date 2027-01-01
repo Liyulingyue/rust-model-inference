@@ -393,6 +393,9 @@ pub struct Qwen3Session<'model> {
     pub(crate) scratch: ExecutionScratchpad,
     pub(super) prefill_scratch: Qwen3PrefillScratch,
     pub(super) hidden_linear: Option<crate::compute::linear::LinearExecutor<'model, 'static>>,
+    // Keep the prepared low-bit contract when a larger prefill rebuilds the executor.
+    prepared_lowbit_device: bool,
+    pub(super) blockwise_k: bool,
     pub(crate) capacity: usize,
     #[cfg(feature = "vulkan")]
     pub(crate) gpu: Option<Qwen3VulkanSession>,
@@ -404,7 +407,113 @@ pub struct Qwen3Session<'model> {
     pub(super) fail_cpu_prefill_after_layer: Option<usize>,
 }
 
+/// How an independent generation obtains its immutable device weights.
+/// A streaming caller opts into mapped weights and the fast integrated-GPU
+/// tier, retaining projection offload when Auto cannot run the full decoder.
+#[cfg(feature = "vulkan")]
+pub(in crate::models) enum DevicePlan<'a> {
+    Upload,
+    Cached(&'a mut Option<Qwen3DeviceCache>),
+    Streaming,
+}
+
+/// A reusable resident decoder arena for independent generations of one model.
+#[cfg(feature = "vulkan")]
+pub(crate) struct Qwen3DeviceCache {
+    source: Arc<dyn crate::core::tensor::TensorSource>,
+    context: &'static crate::vulkan::VulkanContext,
+    precision: GpuPrecision,
+    format: KvFormat,
+    capacity: usize,
+    pub(super) session: Option<Qwen3VulkanSession>,
+}
+
+#[cfg(feature = "vulkan")]
+impl Qwen3DeviceCache {
+    fn take_or_build(
+        slot: &mut Option<Self>,
+        model: &Qwen3Model,
+        capacity: usize,
+        context: &'static crate::vulkan::VulkanContext,
+        precision: GpuPrecision,
+        format: KvFormat,
+    ) -> Result<Option<Qwen3VulkanSession>, crate::vulkan::VulkanError> {
+        let mut previous = None;
+        if let Some(cache) = slot.as_mut() {
+            if Arc::ptr_eq(&cache.source, &model.source)
+                && std::ptr::eq(cache.context, context)
+                && cache.precision == precision
+                && cache.format == format
+            {
+                if let Some(mut gpu) = cache.session.take() {
+                    if cache.capacity >= capacity {
+                        gpu.reset();
+                        return Ok(Some(gpu));
+                    }
+                    previous = Some(gpu);
+                }
+            }
+        }
+        *slot = None;
+        let setup = crate::vulkan::ops::timestamps_enabled().then(Instant::now);
+        // Reserve room for varying prompt lengths without rebuilding the device weights.
+        let reserved = capacity
+            .max(1024)
+            .checked_next_power_of_two()
+            .unwrap_or(capacity)
+            .min(model.config.n_ctx);
+        let result = match previous {
+            Some(gpu) => gpu.resize_for_request(model, reserved, precision).map(Some),
+            None => Qwen3VulkanSession::try_new(model, reserved, context, precision, format),
+        };
+        let (gpu, reserved) = match result {
+            Err(_) if reserved > capacity => (
+                Qwen3VulkanSession::try_new(model, capacity, context, precision, format)?,
+                capacity,
+            ),
+            result => (result?, reserved),
+        };
+        if gpu.is_some() {
+            *slot = Some(Self {
+                source: Arc::clone(&model.source),
+                context,
+                precision,
+                format,
+                capacity: reserved,
+                session: None,
+            });
+        }
+        if let Some(started) = setup {
+            eprintln!(
+                "[gpu setup] decoder={:.3}ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(gpu)
+    }
+}
+
 impl<'model> Qwen3Session<'model> {
+    pub(super) fn new_asr_moe(model: &'model Qwen3Model, capacity: usize) -> Result<Self, String> {
+        let policy = ComputePolicy::legacy();
+        policy.check_build()?;
+        if policy == ComputePolicy::Vulkan && crate::ops::scalar_mode() {
+            return Err("Search-ASR Vulkan requires non-scalar execution".into());
+        }
+        let mut session = Self::new_with_compute(
+            model,
+            capacity,
+            KvFormat::F16,
+            KvLifecycle::Ephemeral,
+            ComputePolicy::Cpu,
+        )?;
+        if policy != ComputePolicy::Cpu && cfg!(feature = "vulkan") {
+            session.compute_policy = policy;
+            session.enable_projection_offload(policy, 1)?;
+        }
+        Ok(session)
+    }
+
     /// Offload projections while keeping the host decoder's KV, bias and RoPE semantics.
     /// Unlike resident decode, this also supports dense trunks with Q/K/V biases.
     pub(crate) fn new_with_projection_compute(
@@ -413,6 +522,20 @@ impl<'model> Qwen3Session<'model> {
         kv_format: KvFormat,
         lifecycle: KvLifecycle,
         policy: ComputePolicy,
+    ) -> Result<Self, String> {
+        Self::new_with_projection_options(model, capacity, kv_format, lifecycle, policy, 32, false)
+    }
+
+    /// Size the host-driven executor for the requested batch and opt in to
+    /// device kernels for prepared low-bit activations when the model allows them.
+    pub(crate) fn new_with_projection_options(
+        model: &'model Qwen3Model,
+        capacity: usize,
+        kv_format: KvFormat,
+        lifecycle: KvLifecycle,
+        policy: ComputePolicy,
+        batch: usize,
+        prepared_lowbit_device: bool,
     ) -> Result<Self, String> {
         policy.check_build()?;
         if policy == ComputePolicy::Vulkan && crate::ops::scalar_mode() {
@@ -424,10 +547,18 @@ impl<'model> Qwen3Session<'model> {
             if model.config.moe.is_some() {
                 return Err("projection offload requires a dense decoder".into());
             }
-            session.enable_projection_offload(policy, 32.min(capacity))?;
+            session.prepared_lowbit_device = prepared_lowbit_device;
+            session.enable_projection_offload(policy, batch.min(capacity))?;
         }
         session.compute_policy = policy;
         Ok(session)
+    }
+
+    pub(crate) fn enable_blockwise_k(&mut self) {
+        self.blockwise_k = true;
+        if let Some(runtime) = &mut self.hidden_linear {
+            runtime.enable_blockwise_k();
+        }
     }
 
     pub fn new(model: &'model Qwen3Model, capacity: usize) -> Result<Self, String> {
@@ -456,6 +587,29 @@ impl<'model> Qwen3Session<'model> {
         lifecycle: KvLifecycle,
         compute_policy: ComputePolicy,
     ) -> Result<Self, String> {
+        Self::new_with_plan(
+            model,
+            capacity,
+            kv_format,
+            lifecycle,
+            compute_policy,
+            #[cfg(feature = "vulkan")]
+            DevicePlan::Upload,
+        )
+    }
+
+    pub(in crate::models) fn new_with_plan(
+        model: &'model Qwen3Model,
+        capacity: usize,
+        kv_format: KvFormat,
+        lifecycle: KvLifecycle,
+        compute_policy: ComputePolicy,
+        #[cfg(feature = "vulkan")] plan: DevicePlan<'_>,
+    ) -> Result<Self, String> {
+        #[cfg(feature = "vulkan")]
+        let streaming = matches!(plan, DevicePlan::Streaming)
+            && compute_policy != ComputePolicy::Cpu
+            && !crate::ops::scalar_mode();
         let projection_only = model.config.architecture == crate::models::mage_vl::ARCH;
         if projection_only {
             compute_policy.validate_text_arch(crate::models::mage_vl::ARCH)?;
@@ -550,10 +704,7 @@ impl<'model> Qwen3Session<'model> {
         let context = if projection_only {
             None
         } else if kv_format == KvFormat::F16
-            || matches!(
-                model.source.metadata("qwen3vl.vulkan_f32_kv"),
-                Some(crate::core::tensor::MetaValue::Bool(true))
-            )
+            || model.switches.vulkan_f32_kv
             // The resident decoder implements the F32 KV contract: the
             // cache keeps the values the CPU path would have kept, and the
             // attention reads them back in F32. It used to require an F16
@@ -590,8 +741,11 @@ impl<'model> Qwen3Session<'model> {
             Some(context) => {
                 // The tier is resolved once, here: the model's declaration
                 // against the device's capabilities. Nothing is measured.
-                let precision =
-                    resolve_gpu_precision(context, compute_policy == ComputePolicy::Vulkan);
+                let precision = resolve_gpu_precision(
+                    context,
+                    compute_policy == ComputePolicy::Vulkan
+                        || (streaming && context.is_apple_integrated()),
+                );
                 match precision {
                     None => {
                         if compute_policy == ComputePolicy::Vulkan {
@@ -602,9 +756,17 @@ impl<'model> Qwen3Session<'model> {
                         (None, false)
                     }
                     Some(precision) => {
-                        match Qwen3VulkanSession::try_new(
-                            model, capacity, context, precision, kv_format,
-                        ) {
+                        let result = match plan {
+                            DevicePlan::Cached(cache) => Qwen3DeviceCache::take_or_build(
+                                cache, model, capacity, context, precision, kv_format,
+                            ),
+                            DevicePlan::Upload | DevicePlan::Streaming => {
+                                Qwen3VulkanSession::try_new_with_streaming(
+                                    model, capacity, context, precision, kv_format, streaming,
+                                )
+                            }
+                        };
+                        match result {
                             Ok(None) if compute_policy == ComputePolicy::Vulkan => {
                                 return Err(
                                     "Qwen3 configuration is unsupported for full-model Vulkan"
@@ -669,6 +831,8 @@ impl<'model> Qwen3Session<'model> {
             },
             prefill_scratch: Qwen3PrefillScratch::new(1, model),
             hidden_linear: None,
+            prepared_lowbit_device: false,
+            blockwise_k: false,
             capacity,
             #[cfg(feature = "vulkan")]
             gpu,
@@ -681,6 +845,16 @@ impl<'model> Qwen3Session<'model> {
         };
         if projection_only && compute_policy != ComputePolicy::Cpu {
             session.enable_projection_offload(compute_policy, 1)?;
+        }
+        // Keep the previous projection path if Auto declined a resident tier.
+        #[cfg(feature = "vulkan")]
+        if streaming
+            && compute_policy == ComputePolicy::Auto
+            && session.gpu.is_none()
+            && !session.full_model_gpu_failed
+            && !projection_only
+        {
+            session.enable_projection_offload(compute_policy, capacity.min(32))?;
         }
         Ok(session)
     }
@@ -822,6 +996,48 @@ impl<'model> Qwen3Session<'model> {
             );
         }
         Ok(())
+    }
+
+    /// Translate the streaming decoder callback into the common text runtime contract.
+    pub(crate) fn generate_request(
+        &mut self,
+        input: Qwen3Input<'_>,
+        request: &crate::ops::generation_runtime::GenerationRequest,
+        prefill_batch_size: usize,
+        sink: &mut dyn crate::ops::generation_runtime::TokenSink,
+    ) -> Result<crate::ops::generation_runtime::GeneratedText, String> {
+        use crate::ops::generation_runtime::{Finish, Flow, GeneratedText};
+        let options_qwen3 = crate::models::qwen3::Qwen3GenerateOptions {
+            max_new_tokens: request.max_new_tokens,
+            temperature: request.sampling.temperature,
+            prefill_batch_size,
+        };
+        let mut text = String::new();
+        let mut finish = Finish::Limit;
+        // `generate_streaming_until` already owns the decode loop + sampler;
+        // we only translate its boolean callback into `TokenSink`.
+        let sink = &mut *sink;
+        let generation = self.generate_streaming_until(
+            input,
+            options_qwen3,
+            request.sampling.repetition_penalty,
+            |chunk: &str| {
+                if chunk.is_empty() {
+                    return true;
+                }
+                text.push_str(chunk);
+                sink.push_text(chunk) == Flow::Continue
+            },
+        )?;
+        // Preserve the text runtime's short-generation finish reason.
+        if generation.token_ids.len() < request.max_new_tokens {
+            finish = Finish::Eos;
+        }
+        Ok(GeneratedText {
+            text,
+            token_ids: generation.token_ids,
+            finish,
+        })
     }
 
     pub fn generate(
@@ -1035,6 +1251,8 @@ impl<'model> Qwen3Session<'model> {
                     &layer.w_up,
                     &layer.w_down,
                 ]
+                .into_iter()
+                .take(if layer.moe_router.is_some() { 4 } else { 7 })
                 .map(|weight| {
                     if weight_only {
                         LinearBinding::weight_only(weight)
@@ -1047,15 +1265,22 @@ impl<'model> Qwen3Session<'model> {
                 })
             })
             .collect();
-        self.hidden_linear = Some(
-            LinearExecutor::new(
-                projection_policy,
-                bindings,
-                max_rows,
-                self.model.pool.clone(),
-            )
-            .map_err(|e| e.to_string())?,
-        );
+        let build = if self.prepared_lowbit_device {
+            LinearExecutor::new_with_prepared_lowbit_device
+        } else {
+            LinearExecutor::new
+        };
+        let mut linear = build(
+            projection_policy,
+            bindings,
+            max_rows,
+            self.model.pool.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        if self.blockwise_k {
+            linear.enable_blockwise_k();
+        }
+        self.hidden_linear = Some(linear);
         Ok(())
     }
 
@@ -1082,20 +1307,50 @@ impl<'model> Qwen3Session<'model> {
         {
             return Err("Hidden-sequence extraction requires a fresh F32-KV session and a non-empty input within capacity".into());
         }
-        // This API reads CPU scratch rows; the Vulkan path only exports final logits.
+        self.append_hidden_rows(input, normalize)
+    }
+
+    /// Append the normalized row of the token that just produced logits.
+    pub(in crate::models) fn extend_last_hidden(&self, out: &mut Vec<f32>) -> Result<(), String> {
         #[cfg(feature = "vulkan")]
-        {
-            self.gpu = None;
+        if let Some(gpu) = &self.gpu {
+            out.extend(gpu.read_hidden().map_err(|e| e.to_string())?);
+            return Ok(());
+        }
+        out.extend_from_slice(&self.scratch.normed);
+        Ok(())
+    }
+
+    /// Append one batch to KV, including resident or projection offload.
+    /// Known continuations need hidden states without the vocabulary head.
+    pub(in crate::models) fn append_hidden_rows(
+        &mut self,
+        input: Qwen3Input<'_>,
+        normalize: bool,
+    ) -> Result<Vec<f32>, String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu.is_some() && input.token_ids.len() > super::prefill::VULKAN_MAX_PREFILL_ROWS {
+            return Err("Hidden rows must fit in one resident prefill chunk".into());
         }
         self.prefill(&input, input.token_ids.len(), false)?;
         let width = self.model.config.n_embd;
+        let rows = input.token_ids.len();
+        let residual = &self.prefill_scratch.x[..rows * width];
+        #[cfg(feature = "vulkan")]
+        let residual = match &self.gpu {
+            Some(gpu) => gpu.residual_rows(rows).map_err(|e| e.to_string())?,
+            None => residual,
+        };
         if !normalize {
-            return Ok(self.prefill_scratch.x[..input.token_ids.len() * width].to_vec());
+            return Ok(residual.to_vec());
         }
-        let mut output = vec![0.0; input.token_ids.len() * width];
-        for (row, destination) in output.chunks_exact_mut(width).enumerate() {
+        let mut output = vec![0.0; rows * width];
+        for (row, destination) in residual
+            .chunks_exact(width)
+            .zip(output.chunks_exact_mut(width))
+        {
             crate::ops::rms_norm(
-                &self.prefill_scratch.x[row * width..(row + 1) * width],
+                row,
                 &self.model.output_norm,
                 destination,
                 self.model.config.eps,
@@ -1131,6 +1386,7 @@ impl<'model> Qwen3Session<'model> {
             repetition_penalty,
             false,
             Some(&mut on_token),
+            None,
         )
     }
 
@@ -1153,9 +1409,48 @@ impl<'model> Qwen3Session<'model> {
                 self.capacity
             ));
         }
-        self.generate_inner(input, options, repetition_penalty, asr_trace, None)
+        self.generate_inner(input, options, repetition_penalty, asr_trace, None, None)
     }
 
+    /// The same generation with a per-step hook on the logits.
+    ///
+    /// The processor sees the logits before the next token is picked, and
+    /// the tokens picked so far -- empty on the first step, the one that
+    /// follows the prompt.  It can change the logits in place (the
+    /// dots.scribe route damps a repeating token, the way the upstream's
+    /// `TextGuard` does).  Nothing else uses it: every other caller passes
+    /// `None` and gets the same numbers as before.
+    pub(crate) fn generate_with_asr_trace_and_processor(
+        &mut self,
+        input: Qwen3Input<'_>,
+        options: Qwen3GenerateOptions,
+        asr_trace: bool,
+        repetition_penalty: f32,
+        processor: Option<&mut dyn FnMut(&mut [f32], &[u32])>,
+    ) -> Result<Qwen3Generation, String> {
+        validate_generation(self.model, &input, &options)?;
+        let required = checked_session_capacity(
+            input.token_ids.len(),
+            options.max_new_tokens,
+            self.model.config.n_ctx,
+        )?;
+        if required > self.capacity {
+            return Err(format!(
+                "Generation requires capacity {required}; session has {}",
+                self.capacity
+            ));
+        }
+        self.generate_inner(
+            input,
+            options,
+            repetition_penalty,
+            asr_trace,
+            None,
+            processor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn generate_inner(
         &mut self,
         input: Qwen3Input<'_>,
@@ -1163,6 +1458,7 @@ impl<'model> Qwen3Session<'model> {
         repetition_penalty: f32,
         asr_trace: bool,
         mut on_token: Option<&mut dyn FnMut(&str) -> bool>,
+        mut logits_processor: Option<&mut dyn FnMut(&mut [f32], &[u32])>,
     ) -> Result<Qwen3Generation, String> {
         let model = self.model;
         let _config = &model.config;
@@ -1246,13 +1542,26 @@ impl<'model> Qwen3Session<'model> {
                     repetition_penalty,
                 );
             }
+            if let Some(processor) = logits_processor.as_mut() {
+                processor(&mut self.scratch.logits, &generated_tokens);
+            }
+            let t_sample = Instant::now();
             let token_id = sample_token(&self.scratch.logits, options.temperature)?;
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                4,
+                t_sample.elapsed().as_nanos() as u64,
+            );
             if model.tokenizer.eos_id() == Some(token_id)
                 || model.tokenizer.special_token_id("im_end") == Some(token_id)
             {
                 break;
             }
+            let t_push = Instant::now();
             let text = decoder.push(token_id);
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                5,
+                t_push.elapsed().as_nanos() as u64,
+            );
             let keep_going = on_token.as_mut().is_none_or(|callback| callback(&text));
             if !text.is_empty() {
                 rendered_tokens.push(text);
@@ -1278,6 +1587,10 @@ impl<'model> Qwen3Session<'model> {
 
             self.prefill(&decode_input, 1, true)?;
             decode_duration += eval_started.elapsed();
+            crate::models::qwen3::trunk::util::add_decode_segment(
+                6,
+                eval_started.elapsed().as_nanos() as u64,
+            );
         }
 
         #[cfg(feature = "parity-trace")]
@@ -1398,6 +1711,13 @@ mod vulkan_tests {
             tensors,
             f32_kv_opt_in,
         });
+        // The source was just swapped, so the switches have to follow it:
+        // they are resolved once at load time, and this fixture's source
+        // carries the opt-in only when `f32_kv_opt_in` is set.
+        model.switches = crate::models::qwen3::trunk::Qwen3VlSwitches {
+            vulkan_f32_kv: f32_kv_opt_in,
+            ..Default::default()
+        };
         model
     }
 
@@ -1531,6 +1851,66 @@ mod vulkan_tests {
             );
             session.prefill(&input, 3, true).unwrap();
             assert!(session.gpu.is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn resident_hidden_rows_survive_decode_and_rewind() {
+        let model = fixture_model();
+        let ids = [0, 1, 2, 3];
+        let positions = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]];
+        let embeddings = model.embed_tokens(&ids).unwrap();
+        let width = model.config.n_embd;
+        for kv in [KvFormat::F32, KvFormat::F16] {
+            let mut cpu = Qwen3Session::new_with_compute(
+                &model,
+                9,
+                kv,
+                KvLifecycle::Ephemeral,
+                ComputePolicy::Cpu,
+            )
+            .unwrap();
+            let mut gpu = Qwen3Session::new_with_compute(
+                &model,
+                9,
+                kv,
+                KvLifecycle::Ephemeral,
+                ComputePolicy::Vulkan,
+            )
+            .unwrap();
+            for normalize in [true, false] {
+                let prompt = || Qwen3Input {
+                    token_ids: &ids[..3],
+                    positions: &positions[..3],
+                    embeddings: Some(&embeddings[..3 * width]),
+                    deepstack_embeddings: None,
+                };
+                let expected = cpu.append_hidden_rows(prompt(), normalize).unwrap();
+                let actual = gpu.append_hidden_rows(prompt(), normalize).unwrap();
+                assert_eq!(actual.len(), 3 * width);
+                assert!(relative_l2(&actual, &expected) < 0.005);
+                let next = Qwen3Input {
+                    token_ids: &ids[3..],
+                    positions: &positions[3..],
+                    embeddings: None,
+                    deepstack_embeddings: None,
+                };
+                for _ in 0..2 {
+                    cpu.prefill(&next, 1, true).unwrap();
+                    gpu.prefill(&next, 1, true).unwrap();
+                    assert!(gpu.gpu.is_some());
+                    assert!(relative_l2(gpu.last_logits(), cpu.last_logits()) < 0.005);
+                    let mut last = Vec::new();
+                    gpu.extend_last_hidden(&mut last).unwrap();
+                    assert_eq!(last.len(), width);
+                    assert!(relative_l2(&last, &cpu.scratch.normed) < 0.005);
+                    cpu.truncate_kv(3).unwrap();
+                    gpu.truncate_kv(3).unwrap();
+                }
+                cpu.reset_kv();
+                gpu.reset_kv();
+            }
         }
     }
 
@@ -1858,19 +2238,15 @@ mod vulkan_tests {
     fn qwen3_vulkan_prefill_batches_match_bits_kv_and_submissions() {
         let model = fixture_model();
         let context = crate::vulkan::leaked_test_context();
+        let precision =
+            GpuPrecision::resolve(GpuPrecision::Exact, context.supports_shader_float64());
         let tokens: Vec<_> = (0..65).map(|row| (row % 7) as u32).collect();
         let positions: Vec<_> = (0..65).map(|row| [row, 0, 0, 0]).collect();
         let mut baseline = None;
-        for batch in [1, 4, 64, 128] {
+        for (batch, submissions) in [(1, 65), (4, 17), (64, 2), (128, 2)] {
             let mut session = Qwen3Session::new(&model, 68).unwrap();
-            session.gpu = Qwen3VulkanSession::try_new(
-                &model,
-                68,
-                context,
-                GpuPrecision::Exact,
-                KvFormat::F16,
-            )
-            .unwrap();
+            session.gpu =
+                Qwen3VulkanSession::try_new(&model, 68, context, precision, KvFormat::F16).unwrap();
             // The first prefill also replays the chunk through
             // `validate_gpu_prefill`, which submits once per replay chunk and
             // once per decode probe. This test counts the steady-state cost of
@@ -1887,7 +2263,8 @@ mod vulkan_tests {
             assert!(session.gpu.is_some(), "batch {batch} fell back");
             assert_eq!(
                 context.submission_count() - before,
-                65_usize.div_ceil(batch) as u64
+                submissions,
+                "batch {batch}"
             );
             let result = (
                 session

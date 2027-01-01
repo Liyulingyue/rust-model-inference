@@ -4,7 +4,7 @@ Two sessions are recorded here:
 
 - **2026-11-26, remote** — AMD Radeon Cloud box (`36.150.116.206`, 128 cores,
   cgroup `memory.max` ≈ 55 GB, ROCm 7.2.4 / 1 × gfx1100 visible).
-- **2026-12-01, local** — 48-core host, 251 GB RAM, 2 × NVIDIA L20 (AD102GL),
+- **2026-12-01, local** — 48-core host, 251 GB RAM, 2 × NVIDIA Ada Lovelace machine,
   Vulkan build. This session re-ran the oracle **locally** and closed the
   remaining gap.
 
@@ -43,7 +43,7 @@ port**, not precision — see §4.
 
 Same machine, same weights, same input (512×512, 4 steps).
 
-### Local host (48 cores, 2 × L20, 2026-12-01)
+### Local host (48 cores, 2 × Ada Lovelace machine, 2026-12-01)
 
 | Implementation | Wall clock | Notes |
 | --- | --- | --- |

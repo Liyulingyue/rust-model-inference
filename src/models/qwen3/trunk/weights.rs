@@ -9,13 +9,13 @@
 //! - `Qwen3Input` / `Qwen3GenerateOptions` / `Qwen3Generation` are in `forward.rs`.
 //! - `Qwen3Session` struct lives in `session.rs`.
 
-use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
+use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
 use crate::ops::kernel::{Kernel, QuantizedTensor, Weight};
 use std::sync::Arc;
 
-pub use super::config::Qwen3Config;
+pub use super::config::{Qwen3Config, Qwen3VlSwitches};
 
 // =============================================================================
 // Qwen3Model struct (weight tables)
@@ -37,6 +37,12 @@ pub struct Qwen3Model {
     /// build a `[query, document]` prompt and read `score_logits(last_hidden)`
     /// rather than sampling tokens from the lm_head.
     pub(crate) cls_score: Option<Weight<'static>>,
+    /// The Qwen3-VL inference switches, resolved once at load time.
+    ///
+    /// They used to be read from the metadata at each use site, which meant
+    /// every site re-implemented "only the boolean `true` counts". See
+    /// [`Qwen3VlSwitches`].
+    pub(crate) switches: Qwen3VlSwitches,
 }
 
 // =============================================================================
@@ -511,10 +517,7 @@ fn load_optional_bias(
 
 impl Qwen3Model {
     pub(crate) fn uses_weight_only_projections(&self) -> bool {
-        matches!(
-            self.source.metadata("qwen3vl.weight_only_projections"),
-            Some(MetaValue::Bool(true))
-        )
+        self.switches.weight_only_projections
     }
 
     pub fn from_source(
@@ -639,6 +642,9 @@ impl Qwen3Model {
             }
         }
 
+        // Read the switches before the source is moved into the model.
+        let switches = Qwen3VlSwitches::from_source(source.as_ref());
+
         Ok(Self {
             source,
             tokenizer,
@@ -649,6 +655,7 @@ impl Qwen3Model {
             token_embedding,
             output,
             cls_score,
+            switches,
         })
     }
 

@@ -2,27 +2,27 @@
 
 > **文档用途：** 原《代码重构规划》已基本执行完毕（Phase 1-3、5、6 完成，物理拆分全部落地：
 > `ops.rs` → `ops/{kernel,quant,math,...}` 目录化、`model.rs` → `core/` 三件套、`format/` 归位、
-> `main.rs` 现 442 行）。模型目录结构由 [`MODEL_ORGANIZATION.md`](MODEL_ORGANIZATION.md) 接管。
+> `main.rs` 当时 442 行）。模型目录结构由 [`MODEL_ORGANIZATION.md`](MODEL_ORGANIZATION.md) 接管。
 > 本文档跟踪**当前仍存在的架构偏差**（GPU 模块归属、ggufrs.rs 单文件、lib.rs glob re-export、
 > 根目录散文件），全部收敛后即可删除本文档。
 
 ## 1. GPU 模块归属（已落地 · 第三条路径）
 
-**当前状态**（`wc -l` 实测 2026-11-19，`c4c1685`）：
+**当前状态**（`wc -l` 实测 2026-01-01，由 `scripts/doc_claim_audit.py` 对账）：
 
 | 文件 | 行数 | 角色 |
 |---|---:|---|
-| `src/vulkan.rs` | 2760 | 胶水层：声明 `pub(crate) mod {dense, dory, matmul_q4k, nemotron_h, ops, q8_layout, qwen3, qwen35, timestral, yue2}`（+ 测试内 `zimage_probe`），提供 `VulkanContext`、`gpu_broken()`、`mark_gpu_broken()`、`GPU_BROKEN`、`VulkanError`、`SHADER` 常量；`pub use ops::{run_batched_matmul_check, run_qwen3_operator_check}` 转发两条诊断入口 |
-| `src/vulkan/ops.rs` | 15059 | Vulkan 计算内核（buffer / arena / matmul / shader dispatch） |
-| `src/vulkan/qwen35.rs` | 4547 | Qwen35 trunk 专用 Vulkan session |
-| `src/vulkan/nemotron_h.rs` | 2234 | Nemotron-H / Dory 系 Vulkan session |
-| `src/vulkan/dense.rs` | 1160 | 稠密投影共享路径 |
-| `src/vulkan/dory.rs` | 1068 | Dory 1.0 Vulkan session |
-| `src/vulkan/yue2.rs` | 708 | YuE2 音频编解码 Vulkan path |
-| `src/vulkan/timestral.rs` | 569 | Timestral Vulkan session |
-| `src/vulkan/qwen3.rs` | 486 | Qwen3 trunk 专用 Vulkan session |
-| `src/vulkan/q8_layout.rs` | 405 | Q8_0 权重布局 helpers |
-| `src/vulkan/matmul_q4k.rs` | 230 | Q4_K matmul kernel |
+| `src/vulkan.rs` | 4666 | 胶水层：声明 `pub(crate) mod {cooperative, dense, dory, file_weights, flung, hy, kquant_parity, matmul_iq, matmul_iq4_xs, matmul_q4k, memory_budget, nemotron_h, ops, q8_layout, qwen3, qwen35, qwen4, qwen4_chain, qwen_drive, timestral, upload_copier, wan_bench, weight_transpose, yue2, zimage_probe}`，提供 `VulkanContext`、`gpu_broken()`、`mark_gpu_broken()`、`GPU_BROKEN`、`VulkanError`、`SHADER` 常量；`pub use ops::{run_batched_matmul_check, run_qwen3_operator_check}` 转发两条诊断入口 |
+| `src/vulkan/ops.rs` | 30826 | Vulkan 计算内核（buffer / arena / matmul / shader dispatch） |
+| `src/vulkan/qwen35.rs` | 5414 | Qwen35 trunk 专用 Vulkan session |
+| `src/vulkan/nemotron_h.rs` | 2278 | Nemotron-H / Dory 系 Vulkan session |
+| `src/vulkan/dense.rs` | 2943 | 稠密投影共享路径 |
+| `src/vulkan/dory.rs` | 1086 | Dory 1.0 Vulkan session |
+| `src/vulkan/yue2.rs` | 740 | YuE2 音频编解码 Vulkan path |
+| `src/vulkan/timestral.rs` | 573 | Timestral Vulkan session |
+| `src/vulkan/qwen3.rs` | 558 | Qwen3 trunk 专用 Vulkan session |
+| `src/vulkan/q8_layout.rs` | 527 | Q8_0 权重布局 helpers |
+| `src/vulkan/matmul_q4k.rs` | 231 | Q4_K matmul kernel |
 | `src/wgpu.rs` | 372 | 单一文件，未拆分（feature-gated `--features wgpu`） |
 
 布局形态是 Rust 2018+ 的 `foo.rs` + `foo/*.rs`，但**不是**原计划假设的两个方向（`并入 ops/` / `独立 backend/`）中的任何一个，而是第三条混合路径。
@@ -63,8 +63,8 @@ Phase 5 的"精选 re-export 替换一把梭"未完成，残留 **三处** glob�
 
 | 条目 | 行数 | 门控 | 内容 |
 |---|---:|---|---|
-| `src/parity_trace.rs` | 471 | `#[cfg(feature = "parity-trace")]`（`lib.rs:10-12`） | llama.cpp 逐层精度对比 debug 模块 |
-| `src/prompt/`（目录，`mod.rs` 462 + `jinja.rs` 1236 + `jinja_compat.rs` 683 + `legacy.rs` 265） | 2646 | 无门控（`lib.rs:13` `pub mod prompt;`，`lib.rs:50` `pub use prompt::{...}`） | Chat 模板 builder（Qwen / Hunyuan，含 Jinja 引擎） |
+| `src/parity_trace.rs` | 483 | `#[cfg(feature = "parity-trace")]`（`lib.rs:10-12`） | llama.cpp 逐层精度对比 debug 模块 |
+| `src/prompt/`（目录，`jinja.rs` 1498 + `jinja_compat.rs` 701 + `legacy.rs` 262 + `mod.rs` 463 + `tool.rs` 55） | 2979 | 无门控（`lib.rs:13` `pub mod prompt;`，`lib.rs:50` `pub use prompt::{...}`） | Chat 模板 builder（Qwen / Hunyuan，含 Jinja 引擎） |
 
 **倾向**：
 - `parity_trace.rs` 迁入 `src/devtools/parity_trace.rs`（与"调试工具"语义一致）；或在 `MODEL_ORGANIZATION.md` §9「已知偏差」里登记为 feature-gated 例外。

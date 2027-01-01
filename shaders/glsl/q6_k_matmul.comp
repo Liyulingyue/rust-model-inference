@@ -56,11 +56,14 @@ uint block_window(uint slot, uint w, uint shift) {
 }
 
 shared float partial_sums[64];
+shared int block_dots[64];
 shared int input_q8[256];
 
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
     uint slot = gl_WorkGroupID.z % pc.group_count;
+    // Dense projections can use the spare expert slot for blockwise reduction.
+    bool blockwise = pc.expert_count == 0u && pc.expert_slot == 1u;
     uint expert_slot = pc.expert_slot;
     bool per_slot_activation = expert_slot == 0xfffffffeu;
     bool all_expert_slots = expert_slot >= 0xfffffffeu;
@@ -98,6 +101,7 @@ void main() {
             }
         }
         barrier();
+        precise float scale = 0.0;
         if (valid_row) {
             uint offset = (weight_row * pc.blocks_per_row + block) * 210u;
             // Read block scale (f16 at bytes 208-209): the pair never
@@ -105,7 +109,7 @@ void main() {
             uint scale_word = weight_word(slot, (offset + 208u) >> 2u);
             uint scale_byte0 = (scale_word >> (((offset + 208u) & 3u) * 8u)) & 0xffu;
             uint scale_byte1 = (scale_word >> (((offset + 209u) & 3u) * 8u)) & 0xffu;
-            precise float scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))
+            scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))
                 * uintBitsToFloat(arena.data[pc.scales_word + activation_row * pc.scales_stride + block]);
             uint wbase = offset >> 2u;
             uint shift = (offset & 2u) * 8u;
@@ -160,7 +164,16 @@ void main() {
                     }
                 }
             }
-            sum = fma(scale, float(acc), sum);
+            if (blockwise) block_dots[invocation] = acc;
+            else sum = fma(scale, float(acc), sum);
+        }
+        if (blockwise) {
+            barrier();
+            if (valid_row && lane == 0u) {
+                int total = block_dots[invocation] + block_dots[invocation + 1u]
+                    + block_dots[invocation + 2u] + block_dots[invocation + 3u];
+                sum = fma(scale, float(total), sum);
+            }
         }
         barrier();
     }

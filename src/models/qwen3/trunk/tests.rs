@@ -8,7 +8,7 @@ use crate::core::scratchpad::{KvCache, KvFormat, KvState};
 use crate::core::tensor::{GGMLType, MetaValue, MetaValueType, TensorInfo, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
-use crate::models::qwen3::trunk::config::{Qwen3Config, Qwen3Rope};
+use crate::models::qwen3::trunk::config::{Qwen3Config, Qwen3Rope, Qwen3VlSwitches};
 use crate::models::qwen3::trunk::forward::{Qwen3GenerateOptions, Qwen3Input};
 use crate::models::qwen3::trunk::session::Qwen3Session;
 use crate::models::qwen3::trunk::weights::{Qwen3LayerWeights, Qwen3Model};
@@ -255,6 +255,7 @@ pub(crate) fn test_model(tokenizer: Arc<BPETokenizer>, n_ctx: usize, n_embd: usi
         token_embedding,
         output,
         cls_score: None,
+        switches: Qwen3VlSwitches::default(),
     }
 }
 
@@ -319,6 +320,25 @@ fn f32_weight(n_in: usize, n_out: usize, seed: usize) -> Weight<'static> {
     weight
 }
 
+/// The same fixture in F16, because the F16 kernel is the only one that
+/// rounds the *activation* to F16 on the prepared-row path -- and that is
+/// what [`Qwen3Model::use_f32_f16_activations`] turns off.
+fn f16_weight(n_in: usize, n_out: usize, seed: usize) -> Weight<'static> {
+    let mut bytes = Vec::with_capacity(n_in * n_out * std::mem::size_of::<u16>());
+    for row in 0..n_out {
+        for column in 0..n_in {
+            let value = ((row * 7 + column * 13 + seed) % 23) as f32 / 64.0 - 0.171875;
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(value).to_le_bytes());
+        }
+    }
+    Weight::from_quantized(QuantizedTensor::from_bytes(
+        Box::leak(bytes.into_boxed_slice()),
+        GGMLType::F16,
+        n_in,
+        n_out,
+    ))
+}
+
 pub(super) fn deterministic_session_model(n_ctx: usize) -> Qwen3Model {
     const WIDTH: usize = 32;
     const VOCAB: usize = 8;
@@ -369,7 +389,226 @@ pub(super) fn deterministic_session_model(n_ctx: usize) -> Qwen3Model {
         token_embedding: f32_weight(WIDTH, VOCAB, 8),
         output: f32_weight(WIDTH, VOCAB, 9),
         cls_score: None,
+        switches: Qwen3VlSwitches::default(),
     }
+}
+
+/// Search-ASR's MoE decoder has to reach the device in both phases: the
+/// prefill's batched rows and the decode's single row.
+///
+/// This used to be `#[ignore = "requires Vulkan hardware"]`, which meant CI
+/// never ran it -- and CI *has* a Vulkan ICD (Lavapipe). A device path whose
+/// only test never runs can rot silently, so it now skips only when there is
+/// no device at all, and CI runs it on Lavapipe.
+#[cfg(feature = "vulkan")]
+#[test]
+fn search_asr_moe_prefill_and_decode_use_device() {
+    use crate::compute::ComputePolicy;
+    crate::ops::float::enable_gpu();
+    if crate::ops::get_vulkan_context().is_none() {
+        eprintln!("no vulkan context; skip");
+        return;
+    }
+    let mut model = deterministic_session_model(16);
+    model.config.architecture = "qwen3vlmoe".into();
+    model.config.moe = Some(crate::core::loader::Qwen3MoeConfig {
+        expert_count: 2,
+        expert_used_count: 2,
+        expert_ffn: 32,
+        shared_expert_ffn: 0,
+    });
+    let layer = &mut model.layers[0];
+    layer.moe_router = Some(vec![0.01; 64]);
+    layer.moe_gate = Some(vec![f32_weight(32, 32, 10), f32_weight(32, 32, 11)]);
+    layer.moe_up = Some(vec![f32_weight(32, 32, 12), f32_weight(32, 32, 13)]);
+    layer.moe_down = Some(vec![f32_weight(32, 32, 14), f32_weight(32, 32, 15)]);
+    let positions = super::positions::qwen_text_positions(3);
+    let embeddings: Vec<_> = (0..96).map(|index| (index as f32 * 0.17).sin()).collect();
+    let generate = |policy: ComputePolicy| {
+        let _scope = policy.configure_cli().unwrap();
+        model
+            .generate_asr(
+                Qwen3Input {
+                    token_ids: &[1, 2, 3],
+                    positions: &positions,
+                    embeddings: Some(&embeddings),
+                    deepstack_embeddings: None,
+                },
+                Qwen3GenerateOptions {
+                    max_new_tokens: 3,
+                    temperature: 0.0,
+                    prefill_batch_size: 3,
+                },
+                1.0,
+            )
+            .unwrap()
+    };
+    let reference = generate(ComputePolicy::Cpu);
+    let actual = generate(ComputePolicy::Vulkan);
+    assert_eq!(actual.token_ids, reference.token_ids);
+    assert!(actual.prompt_submissions > 0 && actual.decode_submissions > 0);
+    eprintln!(
+        "MoE prompt={} decode={} tokens={:?}",
+        actual.prompt_submissions, actual.decode_submissions, actual.token_ids
+    );
+}
+
+/// The Qwen3-VL inference switches are read once, at load time, and only the
+/// boolean `true` turns one on.
+///
+/// The rule used to be spelled out at each of the three use sites, so the
+/// sites could disagree about what "on" means. It lives in
+/// [`Qwen3VlSwitches`] now; this pins it.
+#[test]
+fn qwen3vl_switches_only_accept_the_boolean_true() {
+    let source_with = |value: MetaValue| MapTensorSource {
+        metadata: HashMap::from([("qwen3vl.weight_only_projections".into(), value)]),
+        tensors: HashMap::new(),
+    };
+
+    let switches = Qwen3VlSwitches::from_source(&source_with(MetaValue::Bool(true)));
+    assert!(switches.weight_only_projections);
+    // The other two are absent from that source.
+    assert!(!switches.vulkan_f32_kv);
+    assert!(!switches.compensated_rms_norm);
+
+    // Anything that is not the boolean `true` means "off": a different type,
+    // a different value, a missing key.
+    for value in [
+        MetaValue::Bool(false),
+        MetaValue::Uint32(1),
+        MetaValue::String("true".into()),
+    ] {
+        let switches = Qwen3VlSwitches::from_source(&source_with(value));
+        assert!(
+            !switches.weight_only_projections,
+            "only the boolean true enables a switch"
+        );
+    }
+    let switches = Qwen3VlSwitches::from_source(&MapTensorSource {
+        metadata: HashMap::new(),
+        tensors: HashMap::new(),
+    });
+    assert!(!switches.weight_only_projections);
+}
+
+/// A model whose projections are all F16, with one MoE expert and a
+/// classification head.
+///
+/// The Sophon Talker is the only caller of
+/// [`Qwen3Model::use_f32_f16_activations`]: its greedy speech IDs depend on
+/// how the activations are rounded, so every F16 projection it runs has to
+/// keep the F32 activation. The fixture is exhaustive on purpose -- a new
+/// field in `Qwen3LayerWeights` stops this from compiling instead of
+/// silently escaping the policy.
+fn f16_model() -> Qwen3Model {
+    const WIDTH: usize = 32;
+    const VOCAB: usize = 8;
+    Qwen3Model {
+        source: Arc::new(TestTensorSource),
+        tokenizer: fixture_tokenizer(),
+        pool: Arc::new(ComputePool::new(2)),
+        config: Qwen3Config {
+            architecture: "qwen3".into(),
+            n_embd: WIDTH,
+            n_layer: 1,
+            n_head: 1,
+            n_head_kv: 1,
+            n_embd_head_k: WIDTH,
+            n_embd_head_v: WIDTH,
+            n_ff: WIDTH,
+            vocab: VOCAB,
+            n_ctx: 16,
+            eps: 1e-6,
+            freq_base: 10_000.0,
+            has_qk_norm: false,
+            has_qkv_bias: false,
+            n_deepstack_layers: 0,
+            moe: Some(crate::core::loader::Qwen3MoeConfig {
+                expert_count: 1,
+                expert_used_count: 1,
+                expert_ffn: WIDTH,
+                shared_expert_ffn: WIDTH,
+            }),
+            rope: Qwen3Rope::Neox,
+        },
+        layers: vec![Qwen3LayerWeights {
+            attn_norm: vec![1.0; WIDTH],
+            ffn_norm: vec![1.0; WIDTH],
+            q_norm: None,
+            k_norm: None,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            moe_router: None,
+            moe_gate: Some(vec![f16_weight(WIDTH, WIDTH, 10)]),
+            moe_up: Some(vec![f16_weight(WIDTH, WIDTH, 11)]),
+            moe_down: Some(vec![f16_weight(WIDTH, WIDTH, 12)]),
+            wq: f16_weight(WIDTH, WIDTH, 1),
+            wk: f16_weight(WIDTH, WIDTH, 2),
+            wv: f16_weight(WIDTH, WIDTH, 3),
+            wo: f16_weight(WIDTH, WIDTH, 4),
+            w_gate: f16_weight(WIDTH, WIDTH, 5),
+            w_up: f16_weight(WIDTH, WIDTH, 6),
+            w_down: f16_weight(WIDTH, WIDTH, 7),
+        }],
+        output_norm: vec![1.0; WIDTH],
+        token_embedding: f32_weight(WIDTH, VOCAB, 8),
+        output: f16_weight(WIDTH, VOCAB, 9),
+        cls_score: Some(f16_weight(WIDTH, 2, 13)),
+        switches: Qwen3VlSwitches::default(),
+    }
+}
+
+#[test]
+fn f16_projections_keep_f32_activations() {
+    let mut model = f16_model();
+    // Before the policy the F16 kernels round the activation to F16.
+    assert!(!model.layers[0].wq.kernel.keeps_f32_activation());
+    assert!(!model.output.kernel.keeps_f32_activation());
+    assert!(!model
+        .cls_score
+        .as_ref()
+        .expect("cls_score")
+        .kernel
+        .keeps_f32_activation());
+
+    model.use_f32_f16_activations();
+
+    let layer = &model.layers[0];
+    for (name, weight) in [
+        ("wq", &layer.wq),
+        ("wk", &layer.wk),
+        ("wv", &layer.wv),
+        ("wo", &layer.wo),
+        ("w_gate", &layer.w_gate),
+        ("w_up", &layer.w_up),
+        ("w_down", &layer.w_down),
+    ] {
+        assert!(
+            weight.kernel.keeps_f32_activation(),
+            "{name} must keep the F32 activation"
+        );
+    }
+    for (name, experts) in [
+        ("moe_gate", layer.moe_gate.as_ref().expect("moe_gate")),
+        ("moe_up", layer.moe_up.as_ref().expect("moe_up")),
+        ("moe_down", layer.moe_down.as_ref().expect("moe_down")),
+    ] {
+        for (index, weight) in experts.iter().enumerate() {
+            assert!(
+                weight.kernel.keeps_f32_activation(),
+                "{name}[{index}] must keep the F32 activation"
+            );
+        }
+    }
+    assert!(model.output.kernel.keeps_f32_activation());
+    assert!(model
+        .cls_score
+        .as_ref()
+        .expect("cls_score")
+        .kernel
+        .keeps_f32_activation());
 }
 
 #[test]
@@ -1027,6 +1266,7 @@ fn qwen3_trace_keeps_token_major_checkpoints_for_every_prompt_row() {
         "Qcur-0",
         "Kcur-0",
         "kqv_out-0",
+        "attn_proj-0",
         "ffn_out-0",
         "result_norm",
         "result_output",

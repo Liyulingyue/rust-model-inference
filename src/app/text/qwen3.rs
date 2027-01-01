@@ -3,7 +3,7 @@
 //! These are model-specific CLI wrappers that build the chat prompt
 //! (Qwen3 ChatML or Hunyuan format) and delegate to `Qwen3Session`.
 
-use crate::app::cli::{per_second, resolve_thread_count, KvFormat};
+use crate::app::cli::{per_second, resolve_thread_count, CliOptions, KvFormat};
 use crate::core::loader::model_config_from_source;
 use crate::core::scratchpad::KvLifecycle;
 use crate::core::tensor::TensorSource;
@@ -28,26 +28,54 @@ pub fn run_chat_runtime(
     jinja: &crate::prompt::jinja::Options,
     thinking: Option<bool>,
 ) -> Result<(), String> {
+    let cli = CliOptions {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        repetition_penalty: Some(repetition_penalty),
+        thinking,
+        ..CliOptions::default()
+    };
+    run_chat_runtime_with_options(options, prompt, image, &cli, jinja)
+}
+
+/// Pass the complete CLI sampling request to the loaded chat runtime.
+pub fn run_chat_runtime_with_options(
+    options: super::RuntimeOptions,
+    prompt: &str,
+    image: Option<&std::path::Path>,
+    cli: &CliOptions,
+    jinja: &crate::prompt::jinja::Options,
+) -> Result<(), String> {
     let mut jinja = jinja.clone();
     jinja.jinja = true;
     let template = jinja
         .resolve(&|k| options.source.metadata(k).cloned())?
         .ok_or("image model requires a chat template")?;
     let sophon = crate::models::sophon_realtime::is_thinker(options.source.as_ref());
-    let ids = crate::prompt::jinja::render_tokens(
-        options.tokenizer.as_ref(),
-        &template,
-        &[crate::prompt::jinja::ChatMessage {
-            role: "user".into(),
-            content: if image.is_some() {
-                serde_json::json!([{"type":"image"},{"type":"text","text":prompt}])
-            } else {
-                serde_json::json!(prompt)
-            },
-        }],
-        true,
-        Some(thinking.unwrap_or(!sophon)),
-    )?;
+    let ids = if crate::models::minicpmo::matches(options.source.as_ref()) {
+        crate::models::minicpmo::prompt::single_turn(
+            &options.tokenizer,
+            &template,
+            None,
+            prompt,
+            cli.thinking,
+        )?
+    } else {
+        crate::prompt::jinja::render_tokens(
+            options.tokenizer.as_ref(),
+            &template,
+            &[crate::prompt::jinja::ChatMessage {
+                role: "user".into(),
+                content: if image.is_some() {
+                    serde_json::json!([{"type":"image"},{"type":"text","text":prompt}])
+                } else {
+                    serde_json::json!(prompt)
+                },
+            }],
+            true,
+            Some(cli.thinking.unwrap_or(!sophon)),
+        )?
+    };
     if sophon && image.is_some() {
         let marker = options
             .tokenizer
@@ -58,15 +86,13 @@ pub fn run_chat_runtime(
         }
     }
     let arch = crate::app::arch_of(options.source.as_ref());
-    let mut request = crate::ops::generation_runtime::GenerationRequest::new(ids, max_tokens);
-    if let Some(image) = image {
-        request
-            .images
-            .push(std::fs::read(image).map_err(|e| e.to_string())?);
-    }
-    request.sampling.temperature = temperature;
-    request.sampling.repetition_penalty = repetition_penalty;
+    let image = image
+        .map(std::fs::read)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut runtime = super::build_text_runtime(&arch, options)?;
+    let mut request = super::cli_generation_request(ids, cli, runtime.as_ref())?;
+    request.images.extend(image);
     runtime.generate(&request, &mut crate::ops::generation_runtime::StdoutSink)?;
     println!();
     Ok(())
@@ -265,7 +291,10 @@ fn run_qwen3_inference_tokens(
     #[cfg(feature = "vulkan")]
     {
         crate::vulkan::ops::dump_dispatch_trace();
+        crate::vulkan::ops::dump_dispatch_log();
         crate::vulkan::dump_submit_trace();
+        crate::models::qwen3::trunk::util::dump_decode_profile();
+        crate::vulkan::ops::dump_dispatch_record_time();
     }
     let decode_time = t_infer.elapsed().saturating_sub(prefill_time);
     let prompt_len = input_tokens.len();

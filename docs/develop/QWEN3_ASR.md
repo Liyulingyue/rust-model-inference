@@ -8,6 +8,66 @@ Qwen3-ASR（`models/qwen3/asr/`）是仓库里第一个 ASR pipeline，结合了
 1. **conv2d 权重布局发现**（一个非标准的 GGUF 维度排序，导致现有测试无法捕捉 layout 错误）
 2. **优化路线图**（已做的 + 待做的 SIMD 机会）
 
+## Search-ASR 的 Vulkan 执行路径
+
+音频塔用共享的 `conv3d_tiled` 执行矩形卷积。输入深度和卷积核深度均为 1，
+空间步幅为 2，四周补 1。输入先按 F16 舍入再展开到 F32，卷积核每次
+转写展开一次，输出仍按通道、频率、时间排列。GPU 按顺序处理各 chunk，
+CPU 沿用线程池。窗口间复用投影执行器，attention 按非因果模式执行。
+
+Search-ASR 的 MoE 解码器复用主机 KV 和注意力，Q/K/V/O 通过共享投影执行器
+运行。严格 Vulkan 模式为每层当前批次创建专家执行器，仅上传路由选中的
+gate/up/down 权重，离开该层时释放。这样避免常驻全部专家，但解码新 token
+需要重新上传。Auto 让 CPU 处理逐 token 专家，按原有尺寸门槛分发注意力投影。
+
+Apple M4、单线程、1 秒音频的一次 `release-fast` 测量中，BF16 音频塔
+CPU / Vulkan 为 2014 / 751 ms，F16 为 1561 / 802 ms，Q8_0 为 384 / 445 ms。
+同机 PyTorch BF16 权重展开为 F32 后用时 136 ms。每次转写有 195 次
+静态权重上传和多次主机读回，短音频下 Q8_0 的 CPU 路径更快。
+详见[实测记录](../../tools/oracle/search_asr/performance.json)。
+
+## 0. 前端与尾部 token 规则（2026-12-10）
+
+**两个上游的前端不是同一件事**，前端因此是**协议**的属性：
+
+| 协议 | 上游 | 尾部 | 帧数 | 实现 |
+|---|---|---|---|---|
+| `AsrProtocol::Qwen3Asr`（Qwen3-ASR-0.6B） | `Qwen3ASRFeatureExtractor` | 波形补到 30 s，末尾几帧看到**零** | `ceil(n / hop)` | `ops::audio::frontend::log_mel_windows` |
+| `AsrProtocol::Qwen3Omni`（Qwen3-Omni / Search-ASR） | Transformers `WhisperFeatureExtractor` | **反射**尾部，**丢掉最后一帧** | `n / hop + 1` 减一帧 | `ops::audio::frontend::log_mel_windows_trimmed` |
+
+两者差在**末帧**（实测 3.7e-1 ~ 1.4，mel 归一化量级），而末帧经卷积与投影
+进到最后一块、再经注意力**影响每一行**（见 §4.7）；样本数不是 hop 整数倍的
+长度里还会让**音频 token 数**不同 ⇒ prompt 长度不同。
+`AsrProtocol::mel_windows` 按协议分派，`model::tests` 里
+`each_protocol_uses_its_own_mel_front_end` 钉住这件事。
+
+Qwen3-Omni / Search-ASR 的音频塔使用 Transformers `WhisperFeatureExtractor`：
+
+- STFT 后**丢掉最后一帧**，log-mel floor 是 `1e-10`；
+- 每 `n_window * 2 = 100` 个 mel 帧一个 chunk，三次 stride-2 卷积后每个完整
+  chunk 产出 `13` 个 token；
+- 尾部 chunk 只保留
+  `ceil(ceil(ceil(valid_frames / 2) / 2) / 2)` 行，不能把零填充产生的 13 行
+  全部送进 Transformer。
+
+对应实现：
+
+- `ops::audio::frontend::log_mel_windows_trimmed`（Qwen3-Omni / Search-ASR）；
+- `mel_encoder::post_cnn_length` 与 `valid_chunk_positions`（按 `valid_frames`
+  计数），`window_token_count` 是它们的对外口径；
+- `encode_convolution` 在 `conv_out` 之后只投影有效行前缀，再交给位置编码和
+  Transformer。
+- qwen3a 的卷积前端固定为 480 通道、`16 × 13` 输出（7680 维）；GGUF metadata
+  没有单独的下采样宽度字段，当前 Qwen3-ASR 0.6B 与 Qwen3-Omni 30B 都满足该
+  契约。
+
+Qwen2.5-Omni / Jina 的 `qwen2.5o` 音频塔继续使用未 trimmed 的
+`log_mel_windows`，不要混用。
+
+对齐证据见 [`tools/oracle/search_asr/validation.md`](../../tools/oracle/search_asr/validation.md)；
+复现步骤（`search_asr_audio_tower_trace` 与三个 `RMI_SEARCH_ASR_*` 环境变量）
+见 [`tools/oracle/search_asr/README.md`](../../tools/oracle/search_asr/README.md)。
+
 ---
 
 ## 1. conv2d 权重布局发现
@@ -362,17 +422,93 @@ for time_index in 0..time {
 
 ---
 
-## 4.7 音频塔的设备路径
+## 4.7 与上游的逐点对齐（2026-12-26）
+
+（原 roadmap 条目 TODO-144 —— 条目已做完移出 `TODO.md`；结论与教训见
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §2.8）
+
+音频塔的输出与上游逐点对过了（7.17 s 的录音，1.7B 那族的 mmproj）：
+
+| 量 | 修之前 | 修之后 |
+| --- | --- | --- |
+| 音频嵌入的相对 L2 | 6.6e-2 | **2.7e-4** |
+| 最大绝对偏差 | 2.5e-2 | **1.0e-4** |
+| 平均绝对偏差 | 4.7e-4 | **2.3e-6** |
+| 每行的平均余弦 | 0.998 | **1.0** |
+
+两处根因，都已修：
+
+1. **塔把补零位置也算进了注意力**。上游的 `Qwen3ASREncoder.forward` 在进
+   Transformer 之前，把每块里**无效**的卷积后位置从序列里**整个丢掉**
+   （`valid_mask` + `index_select`，数量由 `_post_cnn_length` 决定：三次
+   `(n - 1) // 2 + 1`）。仓库原来把窗口里每个位置都算进去 ⇒ 有效行被后面
+   的补零位置影响 ⇒ 偏差**随行号增大**。现在塔按上游的 `_post_cnn_length`
+   把每块的有效位置挑出来（`select_valid_positions`），位置数与上游**逐个
+   相同**（7.17 s：94 个，不是 104 个）。
+2. **前端的尾部不是静音，是反射**。上游的 `Qwen3ASRFeatureExtractor` 把波形
+   补到三十秒再算 STFT ⇒ 末尾几帧看到的是**零**；仓库的 `compute_log_mel`
+   在尾部做**反射** ⇒ 最后一帧差 6.8e-3（实测），那一帧经卷积与投影进到
+   **最后一块**，再经注意力影响**每一行**——正好解释「越靠后越大」。
+   上游还有两处小差：帧数（`ceil(n / hop)` vs `n / hop + 1`）与下限
+   （`1e-10` vs `5.96e-8`）。现在新写的 `compute_log_mel_asr` 把这三处都对齐。
+
+**前端现在与上游逐位相同**：用上游的特征提取器与新的前端在同一段 PCM 上对拍，
+717 帧 × 128 条 mel **逐字节相同**（max abs 0.0）⇒ 这一层不再有误差，剩下
+那 2.7e-4 **全在塔里**（上游是 PyTorch 的 conv2d / matmul / attention，仓库
+是自己的实现，累加顺序与舍入不同）。
+
+**主机行为**：前端与塔都改了 ⇒ 0.6B 与 1.7B 两族的数字都动了，单独验过
+（三段录音）：0.6B 的转写文本**逐字相同** ✓；dots.scribe 的文本也**逐字相同**
+✓，但 `speaker_b` 的时间戳从 3.65 s 变成 **3.64 s**（补零位置不再进注意力
+之后，那一段的边界挪了一帧——这正是要修的东西）。
+
+**设备路径不受影响**：位置数是算子的参数，Q8_0 的塔与主机仍**逐位相同**
+（相对 L2 = 0），BF16 仍是 7.8e-7 ✓。
+
+---
+
+## 4.8 音频塔的设备路径
 
 音频塔的 **Transformer 与 projector** 有一条设备路径
-（`src/models/qwen3/asr/device.rs`），卷积栈仍在 CPU 上。BF16 权重下，两边
-的音频嵌入相对 L2 是 **9.4e-7**，答案逐字相同（dots.scribe-mini 那条路线
-的实测，设备快 12 倍）。
+（`src/models/qwen3/asr/device.rs`），卷积栈仍在 CPU 上。实测（RTX 3060 Ti，
+104 个 token 的窗口）：
 
-**Q8_0 权重没有设备契约**：0.6B 这族的 mmproj 是 Q8_0，设备与主机的音频
-嵌入差 **4%**（每一行都差，不是逐层累积的漂移）⇒ 设备路径对 Q8_0 直接
-说「不支持」，塔留在 CPU 上，行为与改动前**一模一样**。原因与下一步记在
-`docs/develop/TODO.md`（TODO-146）。
+| 权重 | 设备与主机的音频嵌入（相对 L2） | 转写文本 |
+| --- | --- | --- |
+| **Q8_0**（0.6B 那族的 mmproj） | **0**（**逐位相同**） | 逐字相同 ✓ |
+| BF16（dots.scribe-mini 的 mmproj） | **7.8e-7** | 逐字相同 ✓ |
+
+设备比主机快 12 倍（Transformer + projector 3.86 s → 0.31 s）。
+
+**三处都是逐字转写主机算法的那一份**：
+
+| 算子 | 转写 | 主机那一侧 |
+| --- | --- | --- |
+| LayerNorm | `layer_norm_exact.comp` | 统计量是 f64 累加再舍入到 f32，逆标准差是 `1.0 / (var + eps).sqrt()`；快的那一份用 f32 的树形归约加 `inversesqrt`，差约 1e-6 相对误差 |
+| GELU | `bias_gelu_exact.comp` | 原来的 `gelu_erf` 用 libc 的 `erff`（**平台相关**：Windows 的 UCRT 与 Linux 的 glibc 有 60% 的输入差 1–4 ULP），换成平台无关的 `gelu_erf_exact`（f64 里的 23 项 Chebyshev 多项式，舍入到 f32 就是正确舍入的值） |
+| attention | `attention_exact.comp` | 分数的点积用 `dot_f32_reference_order`（**唯一**的归约顺序，八路 FMA 累加器 + `hsum_ps` 的树 + 尾巴）；softmax 用 `attention_softmax_exact`（max → `(v-max).exp()` → f64 **按 token 顺序**累加 → `1/sum` → 逐个乘），其中的 `exp` 是 `exp_exact`——**平台无关**的（libc 的 `expf` 同样是平台相关的），f64 里算、一次舍入到 f32 |
+
+设备那侧原本走的是 **online softmax**（边扫边改最大值与归一化因子），与主机的
+物化 softmax 是两套算法，差 2e-7~5e-7 相对误差。这三份转写都需要
+`shaderFloat64`。**没有它的设备**：浮点权重退回快的那一份（LayerNorm 用 f32
+树形归约 + `inversesqrt`，attention 走 online softmax），差约 1e-6，门过得去，
+行为与改动前一样；而 **Q8_0 的塔直接留在主机上**——它的激活量化出来的 int8
+字节正是由 attention 的 softmax 决定的，online softmax 与物化 softmax 那点差
+就够翻一个字节（嵌入差 3.7%），所以那条路没有契约，设备会话建不起来（错误里
+写明要 `shaderFloat64`）。
+
+**Q8_0 的门开了**：Q8_0 的激活量化是**混沌敏感**的——int8 只有 8 位有效位，
+一个值动一个 ULP 就可能跨过取整边界、把自己的字节改掉 1；改掉一个字节，
+那一行的输出全都动约 2e-4，下一层的量化再放大一轮。在三份转写之前，第 5 层
+翻了一个字节，**整座塔的嵌入差 3.7%**（转写文本仍然逐字相同，但嵌入已经不是
+同一个模型了）⇒ 设备路径当时对 Q8_0 直接说「不支持」。三份转写补齐之后，两边
+的激活量化出**同样的 int8 字节**，后面的事就都是精确的：int8 乘 int8 的乘积与
+它们的和在 f32 里是**精确**的，所以设备的分块归约顺序看不出来 ⇒ 两边的嵌入
+**逐位相同**（相对 L2 = 0）。逐层量出来的证据与「为什么 Q8_0 的激活量化是混沌
+敏感的」记在 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §1.15。
+
+浮点权重那边还有 7.8e-7 的差（不是 0）：那是**权重本身**的归约顺序——F16/BF16
+的乘积在 f32 里不精确，累加顺序看得出来。Q8_0 反而是精确的那一个。
 
 ---
 

@@ -10,7 +10,7 @@ use super::util::{
     validate_token_ids,
 };
 use super::weights::Qwen3Model;
-use crate::core::prefill::{checked_prefill_batch_size, prefill_chunks};
+use crate::core::prefill::{checked_prefill_batch_size, prefill_chunks_with_balance};
 use crate::core::scratchpad::{KvCache, KvLifecycle};
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::rope::rope_neox_inplace;
@@ -64,10 +64,10 @@ const MODEL_CONTRACT_DECODE_STEPS: usize = 16;
 /// The Vulkan arena is sized for the prefill chunk's row count and is
 /// mirrored by a staging buffer of the same size, so a bigger batch means a
 /// bigger device allocation on top of the uploaded weights. On a shared
-/// memory budget that is enough to lose the device, so the GPU path keeps
-/// the default 64-row chunks no matter how large the batch is.
+/// memory budget that is enough to lose the device, so the GPU caps prefill
+/// chunks at 64 rows.
 #[cfg(feature = "vulkan")]
-const VULKAN_MAX_PREFILL_ROWS: usize = 64;
+pub(super) const VULKAN_MAX_PREFILL_ROWS: usize = 64;
 
 impl Qwen3PrefillScratch {
     pub(super) fn new(max_rows: usize, model: &Qwen3Model) -> Self {
@@ -163,7 +163,8 @@ fn matmul_rows(
 }
 
 impl Qwen3Session<'_> {
-    pub(super) fn prefill(
+    // Embedding-input callers can append known tokens without projecting or copying logits.
+    pub(in crate::models) fn prefill(
         &mut self,
         input: &Qwen3Input<'_>,
         batch_size: usize,
@@ -228,12 +229,16 @@ impl Qwen3Session<'_> {
         let trace_resident_logits = trace_each_token
             && std::env::var("RMI_PARITY_FILTER")
                 .is_ok_and(|filter| filter.split(',').any(|name| name == RESIDENT_LOGITS_TRACE));
-        let chunk_size = batch_size;
+        #[cfg(not(feature = "vulkan"))]
+        let (chunk_size, balance) = (batch_size, false);
         #[cfg(feature = "vulkan")]
-        let chunk_size = if self.gpu.is_some() {
-            chunk_size.min(VULKAN_MAX_PREFILL_ROWS)
+        let (chunk_size, balance) = if self.gpu.is_some() {
+            let cap = batch_size.min(VULKAN_MAX_PREFILL_ROWS);
+            // Balancing a 64-row limit keeps every chunk of a split prompt
+            // at 32+ rows. Smaller requested batches keep their grouping.
+            (cap, cap == VULKAN_MAX_PREFILL_ROWS)
         } else {
-            chunk_size
+            (batch_size, false)
         };
         let max_rows = chunk_size.min(self.capacity);
         let weight_only = self.model.uses_weight_only_projections();
@@ -263,7 +268,8 @@ impl Qwen3Session<'_> {
             && self.kv_state.seq_len == 0
             && need_logits;
         let started = Instant::now();
-        for range in prefill_chunks(input.token_ids.len(), chunk_size) {
+        let t_prefill = Instant::now();
+        for range in prefill_chunks_with_balance(input.token_ids.len(), chunk_size, balance) {
             let base = self.kv_state.seq_len;
             let project_last_logits = need_logits && range.end == input.token_ids.len();
             #[cfg(feature = "vulkan")]
@@ -308,6 +314,7 @@ impl Qwen3Session<'_> {
                         }
                         chunk
                     });
+                    let t_forward = Instant::now();
                     let result = gpu
                         .forward_chunk(
                             &self.prefill_scratch.x[..rows * width],
@@ -320,6 +327,11 @@ impl Qwen3Session<'_> {
                             project_last_logits,
                         )
                         .map_err(|error| error.to_string())?;
+                    crate::models::qwen3::trunk::util::add_decode_segment(
+                        0,
+                        t_forward.elapsed().as_nanos() as u64,
+                    );
+                    let t_kv = Instant::now();
                     crate::vulkan::qwen3::commit_shadow_kv_chunk(
                         &mut self.kv_state,
                         base,
@@ -327,10 +339,19 @@ impl Qwen3Session<'_> {
                         result.k_delta,
                         result.v_delta,
                     )?;
+                    crate::models::qwen3::trunk::util::add_decode_segment(
+                        1,
+                        t_kv.elapsed().as_nanos() as u64,
+                    );
+                    let t_logits = Instant::now();
                     if project_last_logits {
                         self.scratch.logits.copy_from_slice(result.logits);
                     }
                     gpu.commit_token();
+                    crate::models::qwen3::trunk::util::add_decode_segment(
+                        2,
+                        t_logits.elapsed().as_nanos() as u64,
+                    );
                     Ok(())
                 })();
                 match result {
@@ -373,6 +394,10 @@ impl Qwen3Session<'_> {
                 .trace("decoder", crate::compute::UsedBackend::Cpu, range.len());
             self.kv_state.update_access();
         }
+        crate::models::qwen3::trunk::util::add_decode_segment(
+            3,
+            t_prefill.elapsed().as_nanos() as u64,
+        );
         #[cfg(feature = "vulkan")]
         if validate_gpu_contract && self.gpu.is_some() {
             // The opt-in contract runs a separate CPU prefill and decode probe.
@@ -590,6 +615,14 @@ impl Qwen3Session<'_> {
             checked_product("KV cache rows", config.n_layer, capacity)?,
             kv_stride,
         )?;
+        let blockwise = self.blockwise_k;
+        self.prefill_scratch.prepared.blockwise_k = blockwise;
+        let softmax = if blockwise {
+            softmax_ggml_inplace
+        } else {
+            softmax_inplace
+        };
+        let kv_dot = if blockwise { dot_f16_kv } else { dot_f16 };
         let group_size = config.n_head / config.n_head_kv;
         let kq_scale = 1.0 / (config.n_embd_head_k as f32).sqrt();
         let kv_ptrs = match &mut self.kv_state.cache {
@@ -892,6 +925,7 @@ impl Qwen3Session<'_> {
                                         score_stride,
                                     )
                                 };
+                                let mut column = Vec::new();
                                 let f16_scratch = scores.as_mut_ptr().cast::<u16>();
                                 let head_start = thread * config.n_head / threads;
                                 let head_end = (thread + 1) * config.n_head / threads;
@@ -938,14 +972,14 @@ impl Qwen3Session<'_> {
                                                     let cache_row = layer_base + token * kv_stride;
                                                     let key_offset =
                                                         cache_row + kv_head * config.n_embd_head_k;
-                                                    scores[token] = dot_f16(
+                                                    scores[token] = kv_dot(
                                                         query,
                                                         &k_cache[key_offset
                                                             ..key_offset + config.n_embd_head_k],
                                                         config.n_embd_head_k,
                                                     ) * kq_scale;
                                                 }
-                                                softmax_inplace(&mut scores[..n_padded]);
+                                                softmax(&mut scores[..n_padded]);
                                                 for index in 0..n_padded {
                                                     unsafe {
                                                         *f16_scratch.add(index) =
@@ -974,7 +1008,7 @@ impl Qwen3Session<'_> {
                                                             + dimension];
                                                     }
                                                     output[dimension] =
-                                                        dot_f16(values, weights, n_padded);
+                                                        kv_dot(values, weights, n_padded);
                                                 }
                                             }
                                         }
@@ -1005,8 +1039,26 @@ impl Qwen3Session<'_> {
                                                         config.n_embd_head_k,
                                                     ) * kq_scale;
                                                 }
-                                                softmax_inplace(&mut scores[..n_padded]);
+                                                softmax(&mut scores[..n_padded]);
                                                 let weights = &scores[..n_padded];
+                                                if blockwise {
+                                                    // Use the same vector reduction as QK with a zero-padded V column.
+                                                    column.resize(n_padded, 0.0);
+                                                    for (dimension, out) in
+                                                        output.iter_mut().enumerate()
+                                                    {
+                                                        for (token, value) in
+                                                            column[..visible].iter_mut().enumerate()
+                                                        {
+                                                            *value = v_cache[layer_base
+                                                                + token * kv_stride
+                                                                + kv_head * config.n_embd_head_v
+                                                                + dimension];
+                                                        }
+                                                        *out = dot_f32(&column, weights, n_padded);
+                                                    }
+                                                    continue;
+                                                }
                                                 for dimension in 0..config.n_embd_head_v {
                                                     let mut value = 0.0;
                                                     let mut exact = 0.0f64;
@@ -1053,6 +1105,29 @@ impl Qwen3Session<'_> {
                             input: DenseTensor::Normed,
                             output: DenseTensor::Down,
                         } => {
+                            let mut experts = if self.hidden_linear.is_some()
+                                && self.compute_policy == crate::compute::ComputePolicy::Vulkan
+                            {
+                                use crate::compute::linear::{LinearBinding, LinearExecutor};
+                                let bindings =
+                                    [&weights.moe_gate, &weights.moe_up, &weights.moe_down]
+                                        .into_iter()
+                                        .flatten()
+                                        .flatten()
+                                        .map(LinearBinding::forward_projection)
+                                        .collect();
+                                Some(
+                                    LinearExecutor::new(
+                                        self.compute_policy,
+                                        bindings,
+                                        1,
+                                        model.pool.clone(),
+                                    )
+                                    .map_err(|error| error.to_string())?,
+                                )
+                            } else {
+                                None
+                            };
                             for row in 0..rows {
                                 forward_moe_token(
                                     &self.prefill_scratch.normed
@@ -1061,6 +1136,7 @@ impl Qwen3Session<'_> {
                                     config,
                                     &mut self.prefill_scratch.down
                                         [row * config.n_embd..(row + 1) * config.n_embd],
+                                    experts.as_mut(),
                                 )?;
                             }
                         }

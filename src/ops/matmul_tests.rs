@@ -976,6 +976,16 @@ fn neon_dot_f32_matches_ggml_four_accumulator_reduction() {
     );
 }
 
+#[test]
+fn kv_dot_retries_overflow_and_handles_a_short_tail() {
+    let x = [f32_to_f16(256.0); 32];
+    let y = [f32_to_f16(16.0); 32];
+    for n in [0, 17, 32] {
+        let result = crate::ops::dot_f16_kv(&x, &y, n);
+        assert!((result - n as f32 * 4096.0).abs() < 0.1);
+    }
+}
+
 /// The default NEON f16 dot accumulates in f32 (`FMLAL`), so on the same inputs
 /// it must sit far closer to an exact sum than the f16-accumulating form does.
 ///
@@ -1839,4 +1849,106 @@ fn tiled_batched_matches_per_token_loop_bits() {
             );
         }
     }
+}
+
+/// Deterministic pseudo-random F32 pairs, for the `_ggml` order comparisons.
+fn ggml_pair_inputs(n: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for _ in 0..n {
+        a.push(((next() >> 40) as f32 / 1024.0) - 0.5);
+        b.push(((next() >> 40) as f32 / 1024.0) - 0.5);
+    }
+    (a, b)
+}
+
+/// The two F16 ggml dots are the **same AVX2 order** from 32 elements on.
+///
+/// The operator layer's `dot_f16_ggml` falls back to the repository's own
+/// 8-wide AVX2 dot below 32 elements, the Falcon-H1 copy
+/// (`dot_f16_ggml_scalar_tail`) falls back to a scalar f64 accumulation --
+/// so the two can differ by one ULP there (measured at 31 elements). From
+/// 32 elements on, both run ggml's four-accumulator AVX2 order and are
+/// bit-identical.
+///
+/// The ledger records the two as different contracts
+/// (`docs/develop/GGML_PARITY_BOUNDARY.md`); this test keeps that claim
+/// honest in both directions.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_two_f16_ggml_dots_agree_from_32_elements_on() {
+    use crate::models::falcon_h1::trunk::forward::dot_f16_ggml_scalar_tail;
+    for n in [32usize, 33, 48, 64, 129] {
+        let (a, b) = ggml_pair_inputs(n);
+        let a: Vec<u16> = a
+            .iter()
+            .map(|value| crate::ops::f32_to_f16(*value))
+            .collect();
+        let b: Vec<u16> = b
+            .iter()
+            .map(|value| crate::ops::f32_to_f16(*value))
+            .collect();
+        let shared = crate::ops::dot::dot_f16_ggml(&a, &b, n);
+        let falcon = dot_f16_ggml_scalar_tail(&a, &b, n);
+        assert_eq!(
+            shared.to_bits(),
+            falcon.to_bits(),
+            "n={n}: the two F16 ggml dots must agree bit for bit from 32 elements on"
+        );
+    }
+}
+
+/// Below 32 elements the two F16 ggml dots take **different fallbacks**,
+/// and that is visible: at 31 elements they differ by one ULP.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_two_f16_ggml_dots_diverge_below_32_elements() {
+    use crate::models::falcon_h1::trunk::forward::dot_f16_ggml_scalar_tail;
+    let (a, b) = ggml_pair_inputs(31);
+    let a: Vec<u16> = a
+        .iter()
+        .map(|value| crate::ops::f32_to_f16(*value))
+        .collect();
+    let b: Vec<u16> = b
+        .iter()
+        .map(|value| crate::ops::f32_to_f16(*value))
+        .collect();
+    let shared = crate::ops::dot::dot_f16_ggml(&a, &b, 31);
+    let falcon = dot_f16_ggml_scalar_tail(&a, &b, 31);
+    assert_ne!(
+        shared.to_bits(),
+        falcon.to_bits(),
+        "the two fallbacks must not be the same arithmetic"
+    );
+}
+
+/// The two F32 ggml dots are **different orders**, not two spellings of one.
+///
+/// The operator layer's `dot_f32_ggml` is the x86 AVX2 one (four 8-lane
+/// accumulators); the kernel's `dot_f32_ggml_neon_order` is ggml's aarch64
+/// one (four 4-lane accumulators, transcribed in scalar elsewhere). They
+/// agree on some lengths and differ by one ULP on others -- the pair is
+/// exactly the "同名不同义" case the ledger warns about.
+#[test]
+fn the_two_f32_ggml_dots_are_different_orders() {
+    let mut differed = false;
+    for n in [16usize, 32, 33] {
+        let (a, b) = ggml_pair_inputs(n);
+        let shared = crate::ops::dot::dot_f32_ggml(&a, &b, n);
+        let neon_order = crate::ops::kernel::f32::ggml::dot_f32_ggml_neon_order(&a, &b);
+        if shared.to_bits() != neon_order.to_bits() {
+            differed = true;
+        }
+    }
+    assert!(
+        differed,
+        "the two F32 ggml dots must not be the same arithmetic"
+    );
 }
