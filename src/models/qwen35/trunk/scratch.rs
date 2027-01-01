@@ -88,6 +88,61 @@ pub struct Qwen4Scratch {
     pub(crate) chain_projected: bool,
 }
 
+/// Reused buffers for the qwen35moe routed and shared expert batch.
+pub(crate) struct Qwen35MoeScratch {
+    pub(crate) router_logits: Vec<f32>,
+    pub(crate) shared_router_gate: Vec<f32>,
+    pub(crate) expert_gate: Vec<f32>,
+    pub(crate) expert_up: Vec<f32>,
+    pub(crate) expert_down: Vec<f32>,
+    pub(crate) shared_gate: Vec<f32>,
+    pub(crate) shared_up: Vec<f32>,
+    pub(crate) shared_down: Vec<f32>,
+    pub(crate) chosen: Vec<usize>,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) down_prepared: PreparedRows,
+    pub(crate) shared_down_prepared: PreparedRows,
+}
+
+impl Qwen35MoeScratch {
+    pub(crate) fn new(config: &super::config::Qwen35Moe, max_tokens: usize) -> Self {
+        let max_expert_rows = max_tokens.saturating_mul(config.n_expert_used);
+        Self {
+            router_logits: Vec::new(),
+            shared_router_gate: Vec::new(),
+            expert_gate: Vec::new(),
+            expert_up: Vec::new(),
+            expert_down: Vec::new(),
+            shared_gate: Vec::new(),
+            shared_up: Vec::new(),
+            shared_down: Vec::new(),
+            chosen: Vec::new(),
+            scores: Vec::new(),
+            down_prepared: PreparedRows::new(
+                max_expert_rows,
+                config.n_ff_exp.max(config.n_ff_shexp).max(1),
+            ),
+            shared_down_prepared: PreparedRows::new(max_tokens, config.n_ff_shexp.max(1)),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let f32_values = self.router_logits.capacity()
+            + self.shared_router_gate.capacity()
+            + self.expert_gate.capacity()
+            + self.expert_up.capacity()
+            + self.expert_down.capacity()
+            + self.shared_gate.capacity()
+            + self.shared_up.capacity()
+            + self.shared_down.capacity()
+            + self.scores.capacity();
+        f32_values * std::mem::size_of::<f32>()
+            + self.chosen.capacity() * std::mem::size_of::<usize>()
+            + self.down_prepared.bytes()
+            + self.shared_down_prepared.bytes()
+    }
+}
+
 pub struct Qwen35Scratchpad {
     pub x: Vec<f32>,
     pub buf: Vec<f32>,
@@ -167,6 +222,7 @@ pub struct Qwen35Scratchpad {
     pub q8_buf: Vec<u8>,
     pub scale_buf: Vec<f32>,
     pub(crate) prepared: PreparedRows,
+    pub(crate) moe: Option<Qwen35MoeScratch>,
     /// Qwen4-only buffers; `None` for every other architecture.
     pub qwen4: Option<Qwen4Scratch>,
 }
@@ -233,6 +289,10 @@ impl Qwen35Scratchpad {
                 chain_projected: false,
             }
         });
+        let moe = config
+            .moe
+            .as_ref()
+            .map(|moe| Qwen35MoeScratch::new(moe, max_tokens));
 
         Self {
             x: vec![0.0; max_tokens * n_embd],
@@ -284,6 +344,7 @@ impl Qwen35Scratchpad {
             q8_buf: vec![0u8; max_matmul_input],
             scale_buf: vec![0.0; (max_matmul_input + 31) / 32],
             prepared: PreparedRows::new(max_tokens, max_matmul_input),
+            moe,
             qwen4,
         }
     }
@@ -319,6 +380,7 @@ impl Qwen35Scratchpad {
             + self.q8_buf.len()
             + self.q8k_buf.len() * std::mem::size_of::<quant::BlockQ8K>()
             + self.prepared.bytes()
+            + self.moe.as_ref().map_or(0, Qwen35MoeScratch::bytes)
     }
 }
 

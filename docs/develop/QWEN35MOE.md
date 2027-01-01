@@ -8,9 +8,11 @@ are tracked in [the Sage validation record](../../tools/oracle/sage_a15/README.m
 Default `qwen35moe` forwards select reference arithmetic within the graph and
 its compute workers, then restore the previous dispatch. This disables explicit
 CPU SIMD branches for this architecture; Vulkan retains packed integer dots.
-The Sage record validates this policy. MiniCPM-V's tower has not been rerun in
-this follow-up, so its earlier measurements below remain revision-specific.
-The investigation below describes the earlier CPU implementation.
+The Sage record validates this policy. MiniCPM-o 5.5 opts into the native
+SIMD/Vulkan arithmetic at load time and batches CPU MoE projections; `RMI_SCALAR=1`
+still forces the reference path. MiniCPM-V's tower has not been rerun in this
+follow-up, so its earlier measurements below remain revision-specific. The
+investigation below describes the earlier CPU implementation.
 
 Extracted while adapting [OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf]. Everything here
 is read off the pinned oracle (`69f201a2`, `src/models/qwen35moe.cpp`) and off

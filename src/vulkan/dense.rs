@@ -1,5 +1,5 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
-use super::file_weights::FileWeights;
+use super::file_weights::{FileWeights, WeightRange};
 use super::ops::{
     fill_rope_coefficients, ArenaLayout, ArenaRegion, AttentionMode, ExpertSelection, ExternalKv,
     ExternalKvCache, GpuMatmulMode, GpuMatmulSpec, GpuPrecision, GpuWeightFormat, KvPlacement,
@@ -527,6 +527,7 @@ pub(crate) struct GpuChunkResult<'a> {
 pub(crate) struct UploadedBuffers {
     context: &'static VulkanContext,
     values: Vec<GpuBuffer>,
+    mapped: Option<FileWeights>,
 }
 
 impl UploadedBuffers {
@@ -534,6 +535,7 @@ impl UploadedBuffers {
         Self {
             context,
             values: Vec::new(),
+            mapped: None,
         }
     }
 
@@ -546,8 +548,25 @@ impl UploadedBuffers {
         &mut self,
         file: &FileWeights,
         data: &[u8],
-    ) -> Result<super::file_weights::WeightRange, VulkanError> {
+    ) -> Result<WeightRange, VulkanError> {
         self.upload_or_import_reused(file, data, &mut None)
+    }
+
+    /// Bind a mapped file's pages when this session installed them, otherwise
+    /// upload the bytes as before.
+    pub(crate) fn upload_or_import_mapped(
+        &mut self,
+        data: &[u8],
+    ) -> Result<WeightRange, VulkanError> {
+        if let Some(range) = self.mapped.as_ref().and_then(|file| file.range(data)) {
+            return Ok(range);
+        }
+        let buffer = self.upload(data)?;
+        Ok((buffer, 0, buffer.size))
+    }
+
+    pub(crate) fn set_mapped(&mut self, mapped: FileWeights) {
+        self.mapped = Some(mapped);
     }
 
     fn upload_or_import_reused(

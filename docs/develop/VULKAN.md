@@ -224,6 +224,10 @@ cooperative 核」慢 1.5–4.1×**；**而 Q2_K 的 row 核并不慢**（与 Q4
 - `qwen35moe` 复用混合 executor，新增 GPU softmax/top-k、专家 ID 寻址、prepared K-quant/Q8_0/F32
   routed experts（含 Q4_K/Q6_K all-slots 投影）、shared expert 与 residual reduction；
   Sage-A1.5 的真权重与精度范围见 [`sage_a15/README.md`](../../tools/oracle/sage_a15/README.md)。
+- Apple 统一内存上的 Qwen3.5/Qwen35moe 会把符合条件的只读 GGUF 权重页通过
+  `FileWeights` 直接导入设备，避免把整份 21 GB 权重再复制一遍；不满足页对齐或
+  布局要求的张量仍走普通上传。Q4_K/Q5_K 的 cooperative direct kernel 默认开启，
+  `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0` 可切回 staged 版本做对照。
 - 权重、F32 activation 和 GPU KV cache 常驻设备；共享 Qwen3/Llama dense runtime 每个 chunk 录制一次主计算提交。
   Qwen3.5 保留按 dispatch 数分段 flush 来规避长 command buffer 的驱动正确性问题；Apple Silicon
   的 streaming/设备常驻会话使用 512-dispatch 上限，不能承诺所有平台每 chunk 只提交一次。

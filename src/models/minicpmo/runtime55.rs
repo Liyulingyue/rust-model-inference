@@ -530,6 +530,7 @@ impl Runtime {
         }
         let _scope = options.compute.enter_legacy_scope();
         let mut model = Qwen35Model::from_source(source.as_ref())?;
+        model.config.use_native_moe_arithmetic();
         model.interleaved_mrope = true;
         // SAFETY: `_source` is owned by this runtime and outlives the model.
         let model: Qwen35Model<'static> = unsafe { std::mem::transmute(model) };
@@ -1249,6 +1250,7 @@ mod tests {
             ]
         );
         let mut model = Qwen35Model::from_source(source.as_ref()).unwrap();
+        model.config.use_native_moe_arithmetic();
         model.interleaved_mrope = true;
         let embeddings = model.embed_tokens(&ids).unwrap();
         let positions: Vec<[usize; 4]> = (0..ids.len()).map(|i| [i, i, i, 0]).collect();
@@ -1336,6 +1338,7 @@ pub(crate) fn image_logits(
         .ok_or("missing MiniCPM-o template")??;
     let ids = super::prompt::single_turn(&tokenizer, &template, system, prompt, None)?;
     let mut model = Qwen35Model::from_source(source)?;
+    model.config.use_native_moe_arithmetic();
     model.interleaved_mrope = true;
     let pool = Arc::new(crate::ComputePool::new(threads));
     let projectors = Projectors55 {

@@ -10,7 +10,7 @@ use crate::core::scratchpad::KvCache;
 use crate::core::tensor::GGMLType;
 use crate::models::qwen35::trunk::{
     config::Qwen35Moe,
-    weights::{MtpWeights, Qwen35MoeWeights},
+    weights::{MtpWeights, Qwen35LayerWeights, Qwen35MoeWeights},
 };
 use crate::models::qwen35::{Qwen35Config, Qwen35Model};
 use crate::ops::kernel::Weight;
@@ -1239,6 +1239,19 @@ impl Qwen35VulkanSession {
             })
             .transpose()?;
         let mut buffers = UploadedBuffers::new(context);
+        if context.is_apple_integrated() {
+            let matrices = collect_file_weight_slices(model);
+            let slices = matrices
+                .iter()
+                .map(|bytes| bytes.as_ref())
+                .collect::<Vec<_>>();
+            let mapped = super::file_weights::FileWeights::streaming(
+                context,
+                model.mapped_file.clone(),
+                Some(&slices),
+            )?;
+            buffers.set_mapped(mapped);
+        }
         let mut layers = Vec::with_capacity(model.layers.len());
 
         for (layer_index, layer) in model.layers.iter().enumerate() {
@@ -1341,11 +1354,13 @@ impl Qwen35VulkanSession {
                     .ok_or_else(|| VulkanError::UnsupportedShape("missing MoE weights".into()))?;
                 validate_moe(moe, cfg, config.n_embd).map_err(VulkanError::UnsupportedShape)?;
                 if let Some((gate_format, down_format)) = device_moe_formats(moe) {
-                    let gate_up_buffers =
-                        [buffers.upload(moe.gate_exps)?, buffers.upload(moe.up_exps)?];
-                    let gate_up = ops.bind_weight_buffers(&gate_up_buffers, &[gate_format; 2])?;
-                    let down_buffer = buffers.upload(moe.down_exps)?;
-                    let down = ops.bind_weight_buffers(&[down_buffer], &[down_format])?;
+                    let gate_up_ranges = [
+                        buffers.upload_or_import_mapped(moe.gate_exps)?,
+                        buffers.upload_or_import_mapped(moe.up_exps)?,
+                    ];
+                    let gate_up = ops.bind_weight_ranges(&gate_up_ranges, &[gate_format; 2])?;
+                    let down_range = buffers.upload_or_import_mapped(moe.down_exps)?;
+                    let down = ops.bind_weight_ranges(&[down_range], &[down_format])?;
                     let router = bind_weight(&mut ops, &mut buffers, &moe.gate_inp, "MoE router")?;
                     let shared = if cfg.n_ff_shexp > 0 {
                         let gate_weight =
@@ -3546,6 +3561,71 @@ fn validated_weight_bytes<'a>(
     Ok(bytes)
 }
 
+fn collect_file_weight_slices<'m>(model: &'m Qwen35Model<'_>) -> Vec<std::borrow::Cow<'m, [u8]>> {
+    fn push_weight<'m>(out: &mut Vec<std::borrow::Cow<'m, [u8]>>, weight: &'m Weight<'_>) {
+        if let Some(bytes) = weight.kernel.device_weight_bytes() {
+            out.push(bytes);
+        }
+    }
+
+    fn push_layer<'m>(
+        out: &mut Vec<std::borrow::Cow<'m, [u8]>>,
+        layer: &'m Qwen35LayerWeights<'_>,
+    ) {
+        for weight in [
+            layer.wq.as_ref(),
+            layer.wk.as_ref(),
+            layer.wv.as_ref(),
+            layer.wo.as_ref(),
+            layer.wqkv.as_ref(),
+            layer.wqkv_gate.as_ref(),
+            layer.ssm_beta.as_ref(),
+            layer.ssm_alpha.as_ref(),
+            layer.ssm_out.as_ref(),
+            layer.ffn_gate.as_ref(),
+            layer.ffn_up.as_ref(),
+            layer.ffn_down.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_weight(out, weight);
+        }
+        if let Some(moe) = &layer.moe {
+            push_weight(out, &moe.gate_inp);
+            out.extend([moe.up_exps, moe.gate_exps, moe.down_exps].map(std::borrow::Cow::Borrowed));
+            for weight in [
+                moe.up_shexp.as_ref(),
+                moe.gate_shexp.as_ref(),
+                moe.down_shexp.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                push_weight(out, weight);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    push_weight(&mut out, &model.tok_embd);
+    push_weight(&mut out, &model.output_weight);
+    if let Some(weight) = &model.cls_score {
+        push_weight(&mut out, weight);
+    }
+    for layer in &model.layers {
+        push_layer(&mut out, layer);
+    }
+    if let Some(mtp) = &model.mtp {
+        push_layer(&mut out, &mtp.layer);
+        push_weight(&mut out, &mtp.eh_proj);
+        if let Some(weight) = &mtp.shared_head_head {
+            push_weight(&mut out, weight);
+        }
+    }
+    out
+}
+
 fn bind_projection(
     ops: &mut Qwen3Ops<'_>,
     buffers: &mut UploadedBuffers,
@@ -3571,6 +3651,19 @@ fn bind_weight(
             weights: ops.bind_trellis(buffers, trellis)?,
             input_map: None,
         });
+    }
+    let format = GpuMatmulSpec::prepared(weight)?;
+    let layout = crate::vulkan::ops::dense_projection_layout(
+        buffers.context(),
+        format.format,
+        weight.n_in,
+        weight.n_out,
+    );
+    if layout == GpuWeightLayout::Native {
+        let bytes = validated_weight_bytes(weight, label)?;
+        let range = buffers.upload_or_import_mapped(&bytes)?;
+        let binding = ops.bind_weight_ranges_mode(&[range], &[format.format], format.mode)?;
+        return bind_projection(ops, buffers, binding, weight.kernel.hadamard_input_map());
     }
     let (buffer, format, layout) = upload_weight(buffers, weight, label)?;
     let binding =
@@ -3611,11 +3704,24 @@ fn bind_weight_group<const N: usize>(
             && layouts.windows(2).all(|pair| pair[0] == pair[1])
         {
             let layout = layouts[0];
-            let gpu_buffers = weights
-                .into_iter()
-                .map(|(w, label)| {
-                    let bytes = validated_weight_bytes(w, label)?;
-                    if layout == GpuWeightLayout::Transposed {
+            let binding = if layout == GpuWeightLayout::Native {
+                let ranges = weights
+                    .into_iter()
+                    .map(|(w, label)| {
+                        let bytes = validated_weight_bytes(w, label)?;
+                        buffers.upload_or_import_mapped(&bytes)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                ops.bind_weight_ranges_mode(
+                    &ranges,
+                    &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
+                    formats[0].mode,
+                )?
+            } else {
+                let gpu_buffers = weights
+                    .into_iter()
+                    .map(|(w, label)| {
+                        let bytes = validated_weight_bytes(w, label)?;
                         let (n_in, n_out) = (w.n_in, w.n_out);
                         let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
                         buffers.upload_filled(size, |packed| {
@@ -3623,17 +3729,15 @@ fn bind_weight_group<const N: usize>(
                                 packed, &bytes, n_in, n_out,
                             );
                         })
-                    } else {
-                        buffers.upload(&bytes)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let binding = ops.bind_weight_buffers_mode_layout(
-                &gpu_buffers,
-                &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
-                formats[0].mode,
-                layout,
-            )?;
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                ops.bind_weight_buffers_mode_layout(
+                    &gpu_buffers,
+                    &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
+                    formats[0].mode,
+                    layout,
+                )?
+            };
             return bind_projection(ops, buffers, binding, map).map(WeightBindings::Grouped);
         }
     }
@@ -4210,6 +4314,7 @@ mod tests {
             n_ff_exp: 512,
             n_ff_shexp: 512,
             weights_scale: 1.0,
+            reference_arithmetic: true,
         });
         let layer = &mut model.layers[0];
         layer.ffn_gate = None;
@@ -4230,6 +4335,7 @@ mod tests {
             n_ff_exp: 3,
             n_ff_shexp: 5,
             weights_scale: 1.25,
+            reference_arithmetic: true,
         };
         let weight = |n_in, n_out, seed| {
             Weight::from_quantized(QuantizedTensor::F32 {
@@ -5132,6 +5238,7 @@ mod tests {
             n_ff_exp: 16,
             n_ff_shexp: 20,
             weights_scale: 1.0,
+            reference_arithmetic: true,
         });
         for rows in [1, 3, 16] {
             let layout = Qwen35ArenaLayout::new_rows(&config, 16, rows).unwrap();

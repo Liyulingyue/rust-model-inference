@@ -342,6 +342,9 @@ pub struct HybridTrunk<'a> {
     /// fallback (no eligible GPU or Vulkan init failed).
     #[cfg(feature = "vulkan")]
     pub(crate) gpu: Option<Qwen35VulkanSession>,
+    /// The source mapping, kept for Vulkan's read-only file-page imports.
+    #[cfg(feature = "vulkan")]
+    pub(crate) mapped_file: Option<std::sync::Arc<memmap2::Mmap>>,
 }
 
 /// Qwen3.5 uses the shared hybrid trunk without architecture-specific weights.
@@ -1413,6 +1416,8 @@ impl<'a> HybridTrunk<'a> {
             tiled_q8_prefill: crate::models::hybrid::capabilities(source).tiled_q8_prefill,
             #[cfg(feature = "vulkan")]
             gpu: None,
+            #[cfg(feature = "vulkan")]
+            mapped_file: source.mapped_file(),
         })
     }
 
@@ -1541,6 +1546,7 @@ mod moe_tests {
                 n_ff_exp: 256,
                 n_ff_shexp: 0,
                 weights_scale: 1.0,
+                reference_arithmetic: true,
             },
         )
     }
@@ -1576,6 +1582,7 @@ mod moe_tests {
                 n_ff_exp: 3,
                 n_ff_shexp: 3,
                 weights_scale: 1.0,
+                reference_arithmetic: true,
             }),
             qwen4: Some(Qwen4Params {
                 hc: 2,

@@ -134,6 +134,7 @@ impl LanguageModel {
             Version::V45 => Ok(Self::V45(Qwen3Model::from_source(source, tokenizer, pool)?)),
             Version::V55 => {
                 let mut model = Qwen35Model::from_source(source.as_ref())?;
+                model.config.use_native_moe_arithmetic();
                 model.interleaved_mrope = true;
                 // SAFETY: `source` is stored next to the model and outlives it.
                 let model: Qwen35Model<'static> = unsafe { std::mem::transmute(model) };

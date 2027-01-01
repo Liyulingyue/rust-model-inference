@@ -89,6 +89,8 @@ mod tests {
             tiled_q8_prefill: false,
             #[cfg(feature = "vulkan")]
             gpu: None,
+            #[cfg(feature = "vulkan")]
+            mapped_file: None,
         }
     }
 

@@ -27,6 +27,8 @@ export MINICPMO_TOKEN2WAV="$M/token2wav-gguf"
 
 The fixed language/vision/audio Oracle is OpenBMB/llama.cpp-omni at commit `de250a94fbeb31711891e702b12963002bf676a7`. The 5.5 tests check the exact 26-token prompt and greedy IDs, then compare the 8×8×2048 vision projection and the 32×2048 audio projection using the pinned feature dumps. The offline audio path follows the official 1.0 s (50-frame) chunked-attention contract and is not claimed to be value-identical to llama.cpp-omni's full-attention audio path. Streaming microphone attention follows the official streaming path.
 
+For the Q4_K_M performance comparison, use 8 threads, context 512, F16 KV and the same 26-token prompt with 14 generated tokens. `RMI_COMPUTE_TRACE=1` reports `backend=Vulkan`, `device_upload_fallbacks=0`, and the static upload counters; on Apple unified memory the language-only path imports the read-only GGUF pages and reports 464 uploads / 96,784,960 bytes (warm-up session initialization about 0.44 s). `RMI_SCALAR=1` forces the scalar reference path for comparison, and `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0` selects the staged Q4_K cooperative kernel. The measured CPU/Auto/Vulkan and llama.cpp CPU/Metal results are in [validation](validation.md#same-load-cpu-vulkan-and-reference-comparison) and [performance.json](performance.json).
+
 ```sh
 export MINICPMO_IMAGE=/tmp/o55-red.png
 export MINICPMO_VISION_ORACLE=/tmp/o55-vision-oracle.bin
