@@ -37,7 +37,7 @@ cargo build --locked --profile release-fast --features vulkan,parity-trace \
   --bin rust-model-inference --bin rust-model-server
 python3 tools/oracle/funasr_mlt/verify.py \
   --official-reference tools/oracle/funasr_mlt/official-reference.json \
-  --output tools/oracle/funasr_mlt/official-verification-linux-nvidia-l20.json
+  --output tools/oracle/funasr_mlt/official-verification-linux-nvidia-ada-lovelace.json
 ```
 
 The upstream `WavFrontend` defaults to Kaldi `dither=1.0`, which adds

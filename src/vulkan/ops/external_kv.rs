@@ -147,6 +147,9 @@ impl ExternalKv {
             false,
             false,
             Some((self.attention, self.layers[layer])),
+            // The external kernel has one batch: its keys and values live in
+            // their own buffers, not in the arena's batches.
+            false,
         )
     }
 }

@@ -96,7 +96,7 @@ linear 包一层 `VulkanKernel`），attention / RoPE / norm / ConvDecoder / 采
 
 ### 5.2 性能对标
 
-512×512, 4 步, cfg 4, seed 42, Q8_0, 48 核 + 2×L20 主机：
+512×512, 4 步, cfg 4, seed 42, Q8_0, 48 核 + 2×Ada Lovelace 架构的机器：
 
 | 实现 | 墙钟 | vs oracle |
 | --- | --- | --- |

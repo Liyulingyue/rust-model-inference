@@ -505,6 +505,8 @@ fn tiny_dense_model(k_weight: [f32; 4], v_weight: [f32; 4]) -> Qwen35Model<'stat
         qwen4_mtp: None,
         qwen4: None,
         #[cfg(feature = "vulkan")]
+        tiled_q8_prefill: false,
+        #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,
         cls_score_bias: Vec::new(),
@@ -1633,6 +1635,8 @@ fn tiny_dense_session_model_with_embedding(
         qwen4_mtp: None,
         qwen4: None,
         #[cfg(feature = "vulkan")]
+        tiled_q8_prefill: false,
+        #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,
         cls_score_bias: Vec::new(),
@@ -1717,6 +1721,8 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
         mtp: None,
         qwen4_mtp: None,
         qwen4: None,
+        #[cfg(feature = "vulkan")]
+        tiled_q8_prefill: false,
         #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,
@@ -1893,6 +1899,8 @@ fn tiny_q8_session_model() -> Qwen35Model<'static> {
         mtp: None,
         qwen4_mtp: None,
         qwen4: None,
+        #[cfg(feature = "vulkan")]
+        tiled_q8_prefill: false,
         #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,

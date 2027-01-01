@@ -211,7 +211,7 @@ dot 契约，整链仍有 98.4% 采样不同；两者缺一不可。回归：
 `1e-4 * scale`），不符就回退 CPU；共享的 `conv3d_with_options` 走同一个开关
 （`ops::nn::conv_cpu_check_enabled`）。
 
-实测（2026-11-12，本机 Linux x86_64 + NVIDIA L20，`--steps 1`，256 latent 帧 /
+实测（2026-11-12，本机 Linux x86_64 + NVIDIA Ada Lovelace 架构机器，`--steps 1`，256 latent 帧 /
 10.24 s 音频，8 线程）：
 
 | 阶段 | CPU | Vulkan |

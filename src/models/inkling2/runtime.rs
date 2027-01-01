@@ -57,6 +57,23 @@ pub(crate) fn render_prompt_with_tools(
     enable_thinking: Option<bool>,
 ) -> Result<Vec<u32>, String> {
     let special = crate::prompt::jinja::special_token_literals(tokenizer);
+    let text = render_prompt_text(template, messages, tools, enable_thinking, &special)?;
+    Ok(tokenizer.encode(
+        &text,
+        EncodeOptions {
+            add_special: false,
+            parse_special: true,
+        },
+    ))
+}
+
+fn render_prompt_text(
+    template: &JinjaChatTemplate,
+    messages: &[Value],
+    tools: &[Value],
+    enable_thinking: Option<bool>,
+    special: &crate::prompt::jinja::SpecialTokens,
+) -> Result<String, String> {
     let mut context = json!({
         "messages": messages,
         "tools": tools,
@@ -66,23 +83,107 @@ pub(crate) fn render_prompt_with_tools(
     });
     if let Some(enable) = enable_thinking {
         context["enable_thinking"] = json!(enable);
-        context["reasoning_effort"] = json!(if enable { "high" } else { "none" });
-    }
-    let mut text = template.render_context(&context)?;
-    // The effort hint alone still lets the model open a thinking message.
-    if enable_thinking == Some(false) && !text.ends_with("<|message_model|><|content_text|>") {
-        if !text.ends_with("<|message_model|>") {
-            text.push_str("<|message_model|>");
+        if !enable {
+            context["reasoning_effort"] = json!("none");
         }
-        text.push_str("<|content_text|>");
     }
-    Ok(tokenizer.encode(
-        &text,
-        EncodeOptions {
-            add_special: false,
-            parse_special: true,
-        },
-    ))
+    let is_neutrino = is_neutrino_template(template);
+    let mut text = template.render_context(&context)?;
+    if is_neutrino && normalize_neutrino_messages(&mut context) {
+        text = template.render_context(&context)?;
+    }
+    if enable_thinking == Some(false) {
+        if is_neutrino {
+            // The Neutrino template emits the model-turn opener itself and
+            // skips it after an assistant turn; with tools the official
+            // tokenizer only drops the trailing <|content_text|> so the model
+            // can still choose to call a tool.
+            if !tools.is_empty() && text.ends_with("<|message_model|><|content_text|>") {
+                text.truncate(text.len() - "<|content_text|>".len());
+            }
+        } else if !text.ends_with("<|message_model|><|content_text|>") {
+            // Templates such as Inkling 2 do not open the model turn
+            // themselves when thinking is disabled.
+            if !text.ends_with("<|message_model|>") {
+                text.push_str("<|message_model|>");
+            }
+            text.push_str("<|content_text|>");
+        }
+    }
+    Ok(text)
+}
+
+const NEUTRINO_DEFAULT_IDENTITY: &str = "You are Neutrino-2, a model by Fermion Research.";
+const NEUTRINO_HERMES_PREFIX: &str =
+    "You are Hermes Agent, an intelligent AI assistant created by Nous Research.";
+
+fn is_neutrino_template(template: &JinjaChatTemplate) -> bool {
+    template
+        .render_context(&json!({
+            "messages": [],
+            "tools": [],
+            "add_generation_prompt": false,
+        }))
+        .is_ok_and(|probe| probe.contains(NEUTRINO_DEFAULT_IDENTITY))
+}
+
+/// Mirror `NeutrinoTokenizer._normalize_messages` for the first string
+/// system/developer turn. The template prepends its identity when a system
+/// turn does not mention Neutrino, so the official normalization must run
+/// first for messages such as the Hermes default prefix or a generic system
+/// instruction that starts with "you are".
+fn normalize_neutrino_messages(context: &mut Value) -> bool {
+    let Some(messages) = context.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str);
+        if !matches!(role, Some("system" | "developer")) {
+            continue;
+        }
+        let Some(content) = message
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let lower = content.to_lowercase();
+        if lower.contains("neutrino-2") || lower.contains("fermion research") {
+            return false;
+        }
+        let trimmed = content.trim_start();
+        let replacement = if let Some(rest) = trimmed.strip_prefix(NEUTRINO_HERMES_PREFIX) {
+            format!("{NEUTRINO_DEFAULT_IDENTITY}{rest}")
+        } else if !trimmed.is_empty() && !starts_with_you_are(trimmed) {
+            format!("{NEUTRINO_DEFAULT_IDENTITY}\n\n{content}")
+        } else {
+            return false;
+        };
+        if replacement != content {
+            message["content"] = json!(replacement);
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+fn starts_with_you_are(text: &str) -> bool {
+    let lower = text.trim_start().to_lowercase();
+    let Some(rest) = lower.strip_prefix("you") else {
+        return false;
+    };
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let Some(after_are) = rest.trim_start().strip_prefix("are") else {
+        return false;
+    };
+    after_are
+        .chars()
+        .next()
+        .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'))
 }
 
 pub struct InklingTextRuntime {
@@ -740,4 +841,216 @@ fn tool_call_scanner_separates_calls_from_text() {
             arguments: serde_json::json!({"city": "北京"}),
         }]
     );
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    const NEUTRINO_TEMPLATE: &str =
+        include_str!("../../../tests/fixtures/neutrino2/chat_template.jinja");
+    const INKLING_TEMPLATE: &str =
+        include_str!("../../../tests/fixtures/inkling2/chat_template.jinja");
+
+    #[test]
+    fn neutrino2_uses_template_default_effort_and_tool_opener() {
+        let template =
+            JinjaChatTemplate::compile_huggingface(NEUTRINO_TEMPLATE, "Neutrino-2").unwrap();
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let text = render_prompt_text(
+            &template,
+            &messages,
+            &[],
+            Some(true),
+            &crate::prompt::jinja::SpecialTokens::default(),
+        )
+        .unwrap();
+        assert!(text.contains("Thinking effort level: 0.45"), "{text}");
+        assert!(!text.contains("Thinking effort level: 0.8"), "{text}");
+
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "weather", "parameters": {"type": "object"}}
+        })];
+        let text = render_prompt_text(
+            &template,
+            &messages,
+            &tools,
+            Some(false),
+            &crate::prompt::jinja::SpecialTokens::default(),
+        )
+        .unwrap();
+        assert!(text.ends_with("<|message_model|>"), "{text}");
+        assert!(
+            !text.ends_with("<|message_model|><|content_text|>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn inkling_default_effort_and_text_opener_are_unchanged() {
+        let template =
+            JinjaChatTemplate::compile_huggingface(INKLING_TEMPLATE, "Inkling 2").unwrap();
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let text = render_prompt_text(
+            &template,
+            &messages,
+            &[],
+            Some(true),
+            &crate::prompt::jinja::SpecialTokens::default(),
+        )
+        .unwrap();
+        assert!(text.contains("Thinking effort level: 0.9"), "{text}");
+
+        let text = render_prompt_text(
+            &template,
+            &messages,
+            &[],
+            Some(false),
+            &crate::prompt::jinja::SpecialTokens::default(),
+        )
+        .unwrap();
+        assert!(
+            text.ends_with("<|message_model|><|content_text|>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn neutrino2_hermes_system_identity_matches_official_normalization() {
+        let template =
+            JinjaChatTemplate::compile_huggingface(NEUTRINO_TEMPLATE, "Neutrino-2").unwrap();
+        let messages = [json!({
+            "role": "system",
+            "content": "You are Hermes Agent, an intelligent AI assistant created by Nous Research. Be brief."
+        })];
+        let text = render_prompt_text(
+            &template,
+            &messages,
+            &[],
+            Some(true),
+            &crate::prompt::jinja::SpecialTokens::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research. Be brief.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
+        );
+    }
+
+    #[test]
+    fn neutrino2_official_system_normalization_matches_template_rendering() {
+        let template =
+            JinjaChatTemplate::compile_huggingface(NEUTRINO_TEMPLATE, "Neutrino-2").unwrap();
+        let render_system = |content: &str| {
+            render_prompt_text(
+                &template,
+                &[json!({"role": "system", "content": content})],
+                &[],
+                Some(true),
+                &crate::prompt::jinja::SpecialTokens::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            render_system("Neutrino is an assistant."),
+            "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nNeutrino is an assistant.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
+        );
+        assert_eq!(
+            render_system("You are a helpful assistant."),
+            "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nYou are a helpful assistant.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
+        );
+        assert_eq!(
+            render_system("We use Fermion Research models."),
+            "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nWe use Fermion Research models.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
+        );
+
+        let mut context = json!({
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "first"}]},
+                {"role": "system", "content": "Neutrino is an assistant."}
+            ]
+        });
+        assert!(normalize_neutrino_messages(&mut context));
+        assert_eq!(
+            context["messages"][1]["content"],
+            "You are Neutrino-2, a model by Fermion Research.\n\nNeutrino is an assistant."
+        );
+    }
+
+    #[test]
+    fn inkling_prompt_is_not_normalized_as_neutrino() {
+        let template =
+            JinjaChatTemplate::compile_huggingface(INKLING_TEMPLATE, "Inkling 2").unwrap();
+        let text = render_prompt_text(
+            &template,
+            &[
+                json!({
+                    "role": "system",
+                    "content": NEUTRINO_HERMES_PREFIX
+                }),
+                json!({
+                    "role": "user",
+                    "content": NEUTRINO_DEFAULT_IDENTITY
+                }),
+            ],
+            &[],
+            Some(true),
+            &crate::prompt::jinja::SpecialTokens::default(),
+        )
+        .unwrap();
+        assert!(text.contains("Hermes Agent"), "{text}");
+    }
+
+    #[test]
+    fn neutrino2_hf_whitespace_modes_render_identically() {
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let context = json!({
+            "messages": messages,
+            "tools": [],
+            "add_generation_prompt": true,
+            "reasoning_effort": "medium"
+        });
+        let compiled = JinjaChatTemplate::compile(NEUTRINO_TEMPLATE, "Neutrino-2").unwrap();
+        let huggingface =
+            JinjaChatTemplate::compile_huggingface(NEUTRINO_TEMPLATE, "Neutrino-2").unwrap();
+        assert_eq!(
+            compiled.render_context(&context).unwrap(),
+            huggingface.render_context(&context).unwrap()
+        );
+    }
+
+    #[test]
+    fn neutrino2_trailing_assistant_keeps_template_opener_behavior() {
+        let template =
+            JinjaChatTemplate::compile_huggingface(NEUTRINO_TEMPLATE, "Neutrino-2").unwrap();
+        let messages = [
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "hello"}),
+        ];
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "weather", "parameters": {"type": "object"}}
+        })];
+        for active_tools in [&[][..], &tools[..]] {
+            let text = render_prompt_text(
+                &template,
+                &messages,
+                active_tools,
+                Some(false),
+                &crate::prompt::jinja::SpecialTokens::default(),
+            )
+            .unwrap();
+            assert!(text.ends_with("<|content_model_end_sampling|>"), "{text}");
+            assert!(
+                !text.ends_with("<|message_model|><|content_text|>"),
+                "{text}"
+            );
+            assert!(!text.ends_with("<|message_model|>"), "{text}");
+        }
+    }
 }

@@ -22,6 +22,7 @@ converter/
 ├── qwen4exp/     ← Qwen4-35B-A3B-FP8 → `qwen4exp`（HC/QSA/PLE/MTP、九种格式、mmproj）
 ├── qwen_drive/    ← Qwen-Drive 转换器、测试和 source-tensors.json
 ├── sensenova_u1/  ← SenseNova-U1.6-8B-MoT BF16 safetensors → F16 GGUF 转换器和测试
+├── unimerge/     ← inclusionAI UniMerge-Qwen3.5 的 6 套主模型和视觉投影器，见 docs/develop/UNIMERGE.md
 ├── vibevoice/     ← 原版与扩展精度转换器
 ├── yue2/         ← YuE2 主模型与 decoder-only VAE 转换器
 └── utils/        ← 共享 GGUF reader/writer、dtype 和量化工具
@@ -42,6 +43,7 @@ converter/
 | `edge0/convert_edge0.py` | Edge0-35B MLX-affine；支持 `--quant lossless/f32/f16/q8_0/q4_0` |
 | `edge0/mlx_affine.py` | MLX-affine 反量化（与 `MlxAffineKernel::decode_row` 对齐） |
 | `flung/convert.py` | [FLUNG-8B](flung/README.md)：官方 287 张量 BF16 safetensors → 自包含 GGUF；`--type bf16/q4_0/q4_k/q4_k_mixed`，嵌入 config/tokenizer，按张量流式写入 |
+| `kreflux_reward/convert.py` | [Kreflux-Reward-9B](../oracle/kreflux_reward/README.md)：427 张量 Qwen3.5 标量 reward 检查点 → BF16/F16/F32/Q8_0/Q4_K/Q5_K/Q6_K GGUF；显式关闭无张量的 MTP，保留 NFC 与 scalar-reward 路由元数据 |
 | `minimind/convert_minimind3.py` | [MiniMind-3 dense/MoE](minimind/README.md)：官方 safetensors → `qwen3`/`qwen3moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 Q/K norm、routed expert、tied `lm_head`、tokenizer 和全部形状；K-quant 因 2432 行宽不支持 |
 | `minimind/convert_minimind2moe.py` | [MiniMind2-MoE](minimind/README.md)：`.pth` → `minimind2moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 routed/shared expert、tied `lm_head` 和 tokenizer；K-quant 因 640/1728 行宽不支持 |
 | `neohorse/convert_neohorse.py` | 使用固定 llama.cpp 版本导出 |

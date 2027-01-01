@@ -404,7 +404,7 @@ impl<'a> Kernel for BF16Kernel<'a> {
             && n_tokens >= 2
             && self.supports_token_tiled_batching(n_in)
         {
-            super::ordered::ordered_batch(
+            super::ordered::ordered_batch_bf16(
                 self.weight,
                 input,
                 output,
@@ -413,7 +413,6 @@ impl<'a> Kernel for BF16Kernel<'a> {
                 n_tokens,
                 row_start,
                 row_end,
-                |bits| f32::from_bits(u32::from(bits) << 16),
             );
             return true;
         }

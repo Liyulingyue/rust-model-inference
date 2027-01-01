@@ -99,7 +99,7 @@ Cold-request medians (alternating inputs so the voice cache misses): Rust CPU4 `
 
 ## x86_64 host verification
 
-Host: Linux x86_64, Intel Xeon Silver 4410Y (48 logical CPUs), 2x NVIDIA L20, `release-fast` with `--features vulkan`. Oracle environment: Python 3.12, ONNX Runtime 1.32.0, NumPy 2.5.3, same oracle pin `ece71a2` and model revision `1df3074a`. The eight published files were fetched from the same model repository and verified against the SHA256 table above.
+Host: Linux x86_64 AVX-512, 48 logical CPUs, 2x NVIDIA Ada Lovelace machine, `release-fast` with `--features vulkan`. Oracle environment: Python 3.12, ONNX Runtime 1.32.0, NumPy 2.5.3, same oracle pin `ece71a2` and model revision `1df3074a`. The eight published files were fetched from the same model repository and verified against the SHA256 table above.
 
 Same-precision parity, CPU and Vulkan, over all five weight paths and both the fast path (`mix.wav`, 3 s) and the streaming path (`mix_odd.wav`, 48,001 samples, not a multiple of 128, and `long.wav`, 10 s, two chunks): **24 of 24 runs pass** the thresholds above.
 
@@ -123,11 +123,11 @@ Hot HTTP requests, model preloaded, `--threads 16`, median of three runs:
 | Backend | 3 s | 10 s |
 |---|---:|---:|
 | CPU | `17.63–18.52 s` | `60.91–61.60 s` |
-| Vulkan (NVIDIA L20) | `0.158–0.253 s` | `0.510–0.604 s` |
+| Vulkan (NVIDIA Ada Lovelace) | `0.158–0.253 s` | `0.510–0.604 s` |
 
 CLI thread scaling on 3 s of audio, CPU, wall clock including model load: 1 thread `17.14 s`, 4 threads `4.96 s`, 8 threads `3.90 s`, 16 threads `18.41 s`, 48 threads `20.00 s`. Scaling collapses past eight threads.
 
-The CPU path uses the NEON packed-panel GEMM on aarch64 (`weights.rs`, `matmul_nt_packed_rows_into`) and the scalar `matmul_nt_into` on x86_64, which makes x86_64 CPU inference roughly 6x slower than the M4 numbers in the table above (`0.545 s` for 3 s at four threads). The Vulkan path is host independent: 3 s takes `0.153 s` on the M4 and `0.16 s` on the L20. Use `--threads 8` or the Vulkan backend on x86_64.
+The CPU path uses the NEON packed-panel GEMM on aarch64 (`weights.rs`, `matmul_nt_packed_rows_into`) and the scalar `matmul_nt_into` on x86_64, which makes x86_64 CPU inference roughly 6x slower than the M4 numbers in the table above (`0.545 s` for 3 s at four threads). The Vulkan path is host independent: 3 s takes `0.153 s` on the M4 and `0.16 s` on the Ada Lovelace machine. Use `--threads 8` or the Vulkan backend on x86_64.
 
 ## Guard verification
 

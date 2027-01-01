@@ -81,7 +81,7 @@ fn compute_policy_options_are_shared_and_unambiguous() {
 
 #[test]
 fn compute_vulkan_reports_modes_without_a_complete_device_path() {
-    for mode in ["--embedding", "--jev", "--tts", "--yue2", "--dreamx"] {
+    for mode in ["--embedding", "--tts", "--yue2", "--dreamx"] {
         let options = parse_cli_options(&args(&["rmi", "--compute", "vulkan", mode])).unwrap();
         // The mode no longer blocks the request: `--compute vulkan` asks
         // for a device, and the mode is reported instead.
@@ -100,6 +100,26 @@ fn compute_vulkan_reports_modes_without_a_complete_device_path() {
     assert!(options.vulkan_partial_mode().is_none());
     assert!(options.validate_compute_model("gemma4").is_ok());
     assert!(options.validate_compute_model("qwen3").is_ok());
+}
+
+#[test]
+fn jev_waits_for_the_scorer_before_reporting_a_partial_device_path() {
+    for compute in ["cpu", "auto", "vulkan"] {
+        // Server startup has no --jev flag but offers the same scorer.
+        for mode in ["--jev", "--serve"] {
+            let options = parse_cli_options(&args(&["rmi", "--compute", compute, mode])).unwrap();
+            assert_eq!(options.vulkan_partial_mode(), None);
+            for arch in ["dory", "qwen3"] {
+                assert!(!options.jev_device_path_is_partial(Some(arch)));
+            }
+            for arch in [Some("qwen2"), None] {
+                assert_eq!(
+                    options.jev_device_path_is_partial(arch),
+                    compute == "vulkan"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2084,6 +2104,79 @@ fn rejects_conflicting_modes_sizes_and_server_only_input_sources() {
 }
 
 #[test]
+fn minicpmo_speech_and_duplex_share_the_bundle_only() {
+    let check = |flags: &[&str]| {
+        let mut values = vec![
+            "rmi",
+            "--model",
+            "omni.gguf",
+            "--tts-model",
+            "tts.gguf",
+            "--tts-mmproj",
+            "not-a-real-bundle",
+        ];
+        values.extend_from_slice(flags);
+        validate_cli_options(&parse_cli_options(&args(&values))?)
+    };
+    let live = ["--audio-mmproj", "mic.gguf", "--duplex"];
+    check(&live).unwrap();
+    check(&["--audio-mmproj", "mic.gguf", "--serve"]).unwrap();
+    check(&["--tts", "--prompt", "Hello", "--out", "read.wav"]).unwrap();
+    check(&[
+        "--tts",
+        "--prompt",
+        "Hello",
+        "--audio-mmproj",
+        "mic.gguf",
+        "--ref-audio",
+        "voice.wav",
+        "--out",
+        "read.wav",
+    ])
+    .unwrap();
+    check(&[
+        "--mmproj",
+        "frame.gguf",
+        "--image",
+        "red.png",
+        "--prompt",
+        "Color?",
+        "--out",
+        "reply.wav",
+    ])
+    .unwrap();
+    assert!(check(&["--duplex"]).is_err());
+    assert!(check(&[
+        "--duplex",
+        "--audio-mmproj",
+        "mic.gguf",
+        "--prompt",
+        "Hello"
+    ])
+    .is_err());
+    assert!(check(&["--duplex", "--audio-mmproj", "mic.gguf", "--out", "a.wav"]).is_err());
+    let pair = [
+        "rmi",
+        "--model",
+        "llm.gguf",
+        "--tts-model",
+        "voice.gguf",
+        "--tts-mmproj",
+        "dir",
+    ];
+    for flags in [
+        &live[..],
+        &["--tts", "--prompt", "Hello", "--out", "read.wav"],
+        &["--prompt", "Hello", "--out", "reply.wav"],
+        &["--serve", "--audio-mmproj", "mic.gguf"],
+    ] {
+        let options = parse_cli_options(&args(&[&pair[..], flags].concat())).unwrap();
+        validate_cli_options(&options).unwrap();
+        assert!(options.validate_postprocessor().is_err());
+    }
+}
+
+#[test]
 fn edgeinstant_voice_cli_routes_and_conflicts() {
     let parse = |flags: &[&str]| {
         let mut values = vec![
@@ -2164,4 +2257,24 @@ fn the_json_grammar_flag_parses_and_is_off_unless_given() {
     ]))
     .unwrap();
     assert!(with.no_json_grammar);
+}
+
+#[test]
+fn wall_brain_keeps_repeated_camera_views_in_order() {
+    let args = ["rmi", "--image", "start.png", "--image", "current.png"].map(String::from);
+    let opts = parse_cli_options(&args).unwrap();
+    assert_eq!(
+        opts.previous_images,
+        [std::path::PathBuf::from("start.png")]
+    );
+    assert_eq!(opts.image.unwrap(), std::path::PathBuf::from("current.png"));
+}
+
+#[test]
+fn wall_brain_can_detect_extra_videos_without_changing_the_legacy_path() {
+    let args = ["rmi", "--video", "first.mp4", "--video", "last.mp4"].map(String::from);
+    assert!(!parse_cli_options(&args[..3]).unwrap().multiple_videos);
+    let opts = parse_cli_options(&args).unwrap();
+    assert!(opts.multiple_videos);
+    assert_eq!(opts.video.unwrap(), std::path::PathBuf::from("last.mp4"));
 }

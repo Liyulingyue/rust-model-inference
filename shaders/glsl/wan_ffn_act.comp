@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The feed-forward layer's activation: the bias of the projection, and the
+// GELU after it.
+//
+// The host adds the bias to the projection's output and then applies its
+// GELU. The device does the same, in the same order, so the values it
+// writes are the values the host writes.
+//
+// The GELU's own file (`wan_gelu_exact.glsl`) carries the host's GELU.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+
+layout(push_constant) uniform PC {
+    uint activation_word;
+    uint bias_word;
+    uint width;
+    uint rows;
+    uint flags;
+} pc;
+
+#include "wan_gelu_exact.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.z;
+    if (row >= pc.rows) return;
+    uint column = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (column >= pc.width) return;
+    uint index = pc.activation_word + row * pc.width + column;
+    float x = uintBitsToFloat(arena.data[index]);
+    if ((pc.flags & 1u) != 0u) {
+        // The host's bias add is a plain add, one value at a time.
+        x = x + uintBitsToFloat(arena.data[pc.bias_word + column]);
+    }
+    if ((pc.flags & 2u) != 0u) {
+        x = wan_gelu_exact(x);
+    }
+    arena.data[index] = floatBitsToUint(x);
+}

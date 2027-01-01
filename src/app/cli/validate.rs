@@ -38,9 +38,20 @@ pub fn validate_cli_options_with_sampling(
     {
         return Err("EdgeInstant --tts supports --temp 0 (greedy) or 0.9 (sampling)".into());
     }
-    if options.duplex
-        && (options.edgeinstant_voice.is_none()
-            || options.mmproj.is_none()
+    if options.tts_model.is_some() != options.tts_mmproj.is_some() {
+        return Err("--tts-model and --tts-mmproj must be supplied together".into());
+    }
+    if options.duplex {
+        let token2wav = options.tts_model.is_some();
+        let missing_components = if token2wav {
+            options.audio_mmproj.is_none() || options.edgeinstant_voice.is_some()
+        } else {
+            options.edgeinstant_voice.is_none()
+                || options.mmproj.is_none()
+                || options.temperature.is_some()
+                || options.seed.is_some()
+        };
+        if missing_components
             || options.prompt.is_some()
             || options.serve
             || options.tts
@@ -51,10 +62,12 @@ pub fn validate_cli_options_with_sampling(
             || options.video.is_some()
             || options.out.is_some()
             || options.max_tokens.is_some()
-            || options.temperature.is_some()
-            || options.seed.is_some())
-    {
-        return Err("--duplex reads JSONL from stdin and requires --model, --mmproj and --edgeinstant-voice only for the model components. Configure generation through session.update".into());
+        {
+            if token2wav {
+                return Err("Token2Wav --duplex reads microphone events from stdin and requires --audio-mmproj".into());
+            }
+            return Err("--duplex reads JSONL from stdin and requires --model, --mmproj and --edgeinstant-voice only for the model components. Configure generation through session.update".into());
+        }
     }
     if options.edgeinstant_voice.is_some()
         && (options.jev
@@ -502,9 +515,6 @@ pub fn validate_cli_options_with_sampling(
     if options.edit && !options.tts {
         return Err("--edit requires --tts".into());
     }
-    if options.tts_model.is_some() != options.tts_mmproj.is_some() {
-        return Err("--tts-model and --tts-mmproj must be supplied together".into());
-    }
     if options.realtime_vad.is_some()
         && (!options.serve || options.tts || options.tts_model.is_none())
     {
@@ -512,38 +522,24 @@ pub fn validate_cli_options_with_sampling(
             "--realtime-vad requires a Sophon server with --tts-model and --tts-mmproj".into(),
         );
     }
-    if options.audio_mmproj.is_some() && options.mmproj.is_none() {
+    if options.audio_mmproj.is_some() && options.mmproj.is_none() && options.tts_model.is_none() {
         return Err("--audio-mmproj requires --mmproj with the vision component".into());
     }
     if options.jev && options.tts_model.is_some() {
         return Err("--tts-model cannot be combined with --jev".into());
     }
     z_image_cli_options_with_sampling(options, sampling)?;
-    // The Omni -> TTS post-processor only runs inside the multimodal branch,
-    // which needs media or a projector; without either (or with an incomplete
-    // pair) the flags would be silently ignored.
-    match (options.tts_model.is_some(), options.tts_mmproj.is_some()) {
-        (true, false) | (false, true) => {
-            return Err("--tts-model and --tts-mmproj must be given together".into());
-        }
-        (true, true)
-            if options.audio.is_none()
-                && options.image.is_none()
-                && options.video.is_none()
-                && options
-                    .mmproj
-                    .as_deref()
-                    .is_none_or(|path| path.as_os_str().is_empty()) =>
-        {
-            return Err("--tts-model/--tts-mmproj require multimodal media or --mmproj".into());
-        }
-        _ => {}
+    // With an output, a server or a live session, the language model decides
+    // whether these components belong to native speech or a post-processor.
+    if !options.serve && !options.duplex && options.out.is_none() {
+        options.validate_postprocessor()?;
     }
     if options.tts {
         if options.model.as_os_str().is_empty() {
             return Err("--tts requires --model".into());
         }
         if !crate::models::pivo::matches_model(&options.model)
+            && options.tts_model.is_none()
             && options
                 .mmproj
                 .as_deref()
@@ -624,7 +620,7 @@ pub fn validate_cli_options_with_sampling(
         }
         return Ok(());
     }
-    if options.ref_audio.is_some() || options.ref_text.is_some() {
+    if (options.ref_audio.is_some() && options.tts_model.is_none()) || options.ref_text.is_some() {
         return Err("--ref-audio/--ref-text require --tts".into());
     }
     let media_count = usize::from(options.image.is_some())

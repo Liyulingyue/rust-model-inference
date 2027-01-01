@@ -58,6 +58,45 @@ pub(crate) fn f32_activations() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("RMI_F32_ACTIVATIONS").is_some())
 }
 
+/// Batched Q8_K dot product with cache tiling over output rows and tokens.
+///
+/// `q8k` holds `n_tokens * blocks` activation blocks and `weight` holds
+/// `n_out` rows of `row_bytes`. Walking one output row across the whole
+/// batch streams the activation matrix once per row; tiling keeps a small
+/// activation slab hot while a tile of weight rows walks it, cutting the
+/// activation traffic by roughly `OUT_TILE`.
+pub(crate) fn dot_batched_rows<F>(
+    weight: &[u8],
+    q8k: &[crate::ops::quant::BlockQ8K],
+    output: &mut [f32],
+    n_tokens: usize,
+    blocks: usize,
+    n_out: usize,
+    row_bytes: usize,
+    dot: F,
+) where
+    F: Fn(&[u8], &[crate::ops::quant::BlockQ8K]) -> f32,
+{
+    const OUT_TILE: usize = 64;
+    const TOKEN_TILE: usize = 64;
+    debug_assert_eq!(q8k.len(), n_tokens * blocks);
+    debug_assert!(weight.len() >= n_out * row_bytes);
+    debug_assert!(output.len() >= n_tokens * n_out);
+    for out_base in (0..n_out).step_by(OUT_TILE) {
+        let out_end = (out_base + OUT_TILE).min(n_out);
+        for token_base in (0..n_tokens).step_by(TOKEN_TILE) {
+            let token_end = (token_base + TOKEN_TILE).min(n_tokens);
+            for out_idx in out_base..out_end {
+                let row = &weight[out_idx * row_bytes..(out_idx + 1) * row_bytes];
+                for token in token_base..token_end {
+                    let q8 = &q8k[token * blocks..(token + 1) * blocks];
+                    output[token * n_out + out_idx] = dot(row, q8);
+                }
+            }
+        }
+    }
+}
+
 /// The activation quantisation a weight's kernel reads.
 ///
 /// A group of projections may only mix weights that agree here: the Q8_K
@@ -90,6 +129,8 @@ pub(crate) struct PreparedRows {
     /// weights needs the unquantised form. Off unless [`Self::prepare_f32`] is
     /// used, so every existing caller keeps its current arithmetic.
     dequant: bool,
+    /// Reduce K dots in integer blocks before applying the floating-point scale.
+    pub(crate) blockwise_k: bool,
     q8: Vec<u8>,
     scales: Vec<f32>,
     q8k: Vec<crate::ops::quant::BlockQ8K>,
@@ -104,6 +145,7 @@ impl PreparedRows {
             n_in: 0,
             need_q8: false,
             need_q8k: false,
+            blockwise_k: false,
             dequant: false,
             q8: Vec::new(),
             scales: Vec::new(),
@@ -311,7 +353,8 @@ impl PreparedRows {
         let q8k_blocks = self.n_in / crate::ops::quant::QK_K;
         let projections = projections.map(|(weight, output)| {
             #[cfg(feature = "vulkan")]
-            let gpu_done = weight.try_vulkan_rows(input, output, self.rows, Some(pool));
+            let gpu_done = !(self.blockwise_k && weight.uses_q8_k())
+                && weight.try_vulkan_rows(input, output, self.rows, Some(pool));
             #[cfg(not(feature = "vulkan"))]
             let gpu_done = false;
             (weight, output.as_mut_ptr(), gpu_done)
@@ -468,8 +511,25 @@ impl PreparedRows {
                     // writes are disjoint across workers. Audited alias
                     // pattern — see
                     // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §4.
+                    let row_ptr = *output_ptr;
+                    *output_ptr = unsafe { output_ptr.add(weight.n_out) };
+                    #[cfg(target_arch = "aarch64")]
+                    if self.blockwise_k
+                        && q8k.is_some_and(|blocks| {
+                            let chunk = weight.n_out.div_ceil(nth);
+                            let start = (ith * chunk).min(weight.n_out);
+                            let end = (start + chunk).min(weight.n_out);
+                            // SAFETY: workers borrow only their disjoint columns.
+                            let out = unsafe {
+                                std::slice::from_raw_parts_mut(row_ptr.add(start), end - start)
+                            };
+                            crate::ops::quant::neon_k::block_projection(weight, blocks, out, start)
+                        })
+                    {
+                        continue;
+                    }
                     let output_row =
-                        unsafe { std::slice::from_raw_parts_mut(*output_ptr, weight.n_out) };
+                        unsafe { std::slice::from_raw_parts_mut(row_ptr, weight.n_out) };
                     weight.kernel.forward_prepared(
                         input_row,
                         q8,
@@ -481,9 +541,6 @@ impl PreparedRows {
                         ith,
                         nth,
                     );
-                    // SAFETY: output lengths were checked above, so advancing
-                    // one row stays within each output allocation.
-                    *output_ptr = unsafe { output_ptr.add(weight.n_out) };
                 }
             }
         });
@@ -574,7 +631,7 @@ impl<'a> Weight<'a> {
                 | GGMLType::IQ3_S
                 | GGMLType::IQ4_NL
                 | GGMLType::IQ4_XS
-        )
+        ) && !self.kernel.keeps_f32_activation()
     }
 
     pub(crate) fn needs_q8_0_activation(&self) -> bool {
@@ -587,7 +644,7 @@ impl<'a> Weight<'a> {
                 | crate::core::tensor::GGMLType::Q8_0
                 | crate::core::tensor::GGMLType::Q1_0
                 | crate::core::tensor::GGMLType::NVFP4
-        )
+        ) && !self.kernel.keeps_f32_activation()
     }
 
     /// Whether the caller's scratch can hold the activation this kernel
@@ -645,7 +702,9 @@ impl<'a> Weight<'a> {
         use crate::core::tensor::GGMLType;
 
         match self.ggml_type {
-            ty if ty.trellis_bits().is_some() => Some(ActivationFormat::Direct),
+            ty if ty.trellis_bits().is_some() || self.kernel.keeps_f32_activation() => {
+                Some(ActivationFormat::Direct)
+            }
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 Some(ActivationFormat::Direct)
             }
@@ -653,7 +712,7 @@ impl<'a> Weight<'a> {
             // does, so they belong to this arm. Leaving them out made
             // `check_scratch_holds_the_activation` skip them (`None` means
             // "this type has no prepared path"), and the scratch contract
-            // is a hand-written one -- see COMPLETED_NOTES §3.16.
+            // is a hand-written one -- see COMPLETED_NOTES §3.17.
             GGMLType::Q4_0
             | GGMLType::Q4_1
             | GGMLType::Q5_0
@@ -714,7 +773,9 @@ impl<'a> Weight<'a> {
         // not the cause. The check names the cause.
         self.check_scratch_holds_the_activation(n_in, q8k_buf, q8_buf, scale_buf);
         let (input_q8, input_scales, q8_k) = match self.ggml_type {
-            ty if ty.trellis_bits().is_some() => (&[][..], &[][..], None),
+            ty if ty.trellis_bits().is_some() || self.kernel.keeps_f32_activation() => {
+                (&[][..], &[][..], None)
+            }
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
                 (&[][..], &[][..], None)
             }

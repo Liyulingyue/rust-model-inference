@@ -80,12 +80,13 @@ OPEN_MARKERS = ["待做", "下一步", "未完成", "还剩", "剩余", "要做�
 # The ticked items that are allowed to carry open work, with the reason. Each
 # one is a measurement inside a chain that is still being worked on, so its
 # follow-ups belong to that chain rather than to a separate entry.
+#
+# It is empty since 2026-12-28: the two entries that used to be here (the
+# mixer's RMS-norm barriers and the mixer's low-rank/inject projections) are
+# gone from the roadmap — their follow-ups were folded into the entries that
+# took them over (the GDN's shared quantization, the GPU timestamps and the
+# stage accounting), so a ticked item no longer describes work that is left.
 FINISHED_WITH_OPEN_WORK_BASELINE = [
-    # qwen4's device chain is still in progress (2026-12-17): these two
-    # measurements are done, their follow-ups ("measure the same way
-    # elsewhere") are part of the chain that is still open.
-    "mixer 的四个流归一化之间不要写 barrier",
-    "mixer 的低秩投影与 inject 投影读同一份量化结果",
 ]
 
 # Source files that point at a document which no longer exists. The legacy

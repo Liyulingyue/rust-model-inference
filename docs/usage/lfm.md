@@ -15,6 +15,7 @@
 > - `--repetition-penalty α`：logit 级重复抑制，默认 1.0（禁用）；α > 1
 >   抑制重复（与 llama.cpp / Hugging Face `repetition_penalty` 等价）。
 >   对低质量量化（如 Q4_K_M）下陷入复读循环的模型尤其有用。
+>   惩罚只统计**已生成**的 token，不统计提示词；LFM 的文本路径与视觉路径都生效。
 
 ## 1. LFM2 文本（`src/models/lfm2/`）
 

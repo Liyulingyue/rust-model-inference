@@ -100,7 +100,7 @@ pub fn run_multimodal_with_video_capture_text(
     n_threads_arg: usize,
     prefill_batch_size: usize,
     _max_context: usize,
-    _repetition_penalty: f32,
+    repetition_penalty: f32,
     thinking: Option<bool>,
 ) -> Result<String, String> {
     let owned_source = Arc::clone(&llm_source);
@@ -140,6 +140,7 @@ pub fn run_multimodal_with_video_capture_text(
             temperature,
             n_threads_arg,
             prefill_batch_size,
+            repetition_penalty,
             // TTS capture has no chat-template switch; it always uses the
             // hand-built prompt layout.
             &crate::prompt::jinja::Options::default(),

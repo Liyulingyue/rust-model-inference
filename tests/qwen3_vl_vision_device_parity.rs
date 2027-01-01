@@ -102,7 +102,7 @@ fn vision_attention_device_matches_the_scalar_reference() {
         .map(|i| (i as f32 * 0.0021).sin() * 0.5 + 0.5)
         .collect();
 
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
 
     let mut device_scratch = VisionScratchpad::new(&encoder.config);
     {
@@ -169,7 +169,7 @@ fn vision_tower_device_and_cpu_differ_only_by_the_q8_projection() {
             .encode_image(&pixels, image_w, image_h, &mut cpu_scratch)
             .expect("vision tower on the CPU");
     }
-    rust_model_inference::ops::float::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let mut device_scratch = VisionScratchpad::new(&encoder.config);
     {
         let _scope = ComputePolicy::Vulkan.enter_legacy_scope();

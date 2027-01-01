@@ -61,6 +61,49 @@ impl Weight<'_> {
             }
             return self.matmul_weight_only(input, output, pool);
         }
+        self.project_panels(input, output, pool, kernel)
+    }
+
+    /// Dense host projections that accept F32 activations and blocked
+    /// reductions. The small-batch microkernel above decodes Q4_0 only.
+    pub(crate) fn try_dense_panels(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        pool: &ComputePool,
+    ) -> Result<bool, String> {
+        if !matches!(self.ggml_type, GGMLType::F32 | GGMLType::F16)
+            || self.n_in == 0
+            || !self.n_in.is_multiple_of(BLOCK)
+            || self.n_out < TILE
+            || self.n_out > u32::MAX as usize
+            || input.len() / self.n_in < TILE
+            || !self.supports_embedding_lookup()
+            || crate::ops::scalar_mode()
+        {
+            return Ok(false);
+        }
+        let Some(kernel) = kernel() else {
+            return Ok(false);
+        };
+        if !input.len().is_multiple_of(self.n_in)
+            || (input.len() / self.n_in).checked_mul(self.n_out) != Some(output.len())
+        {
+            return Err("dense panel projection has inconsistent shapes".into());
+        }
+        self.project_panels(input, output, pool, kernel)?;
+        Ok(true)
+    }
+
+    fn project_panels(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        pool: &ComputePool,
+        kernel: Kernel,
+    ) -> Result<(), String> {
+        let (width, columns) = (self.n_in, self.n_out);
+        let rows = input.len() / width;
         let mut activation = vec![[0.0; TILE]; rows.div_ceil(TILE) * width];
         for (panel, inputs) in activation
             .chunks_exact_mut(width)
@@ -181,6 +224,39 @@ mod tests {
             }
         }
         data
+    }
+
+    #[test]
+    fn dense_panels_handle_partial_tiles_and_do_not_decode_small_rows_as_q4() {
+        let (rows, width, cols) = (17, 96, 19);
+        let weights: Vec<_> = (0..width * cols).map(|i| (i as f32 * 0.2).cos()).collect();
+        let x: Vec<_> = (0..rows * width).map(|i| (i as f32 * 0.05).sin()).collect();
+        let pool = ComputePool::new(3);
+        for ty in [GGMLType::F32, GGMLType::F16] {
+            let raw = match ty {
+                GGMLType::F32 => weights
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+                _ => weights
+                    .iter()
+                    .flat_map(|&v| crate::ops::f32_to_f16(v).to_le_bytes())
+                    .collect(),
+            };
+            let w = Weight::from_quantized(QuantizedTensor::from_bytes(&raw, ty, width, cols));
+            let mut y = vec![f32::NAN; rows * cols];
+            assert!(!w
+                .try_dense_panels(&x[..width], &mut y[..cols], &pool)
+                .unwrap());
+            if w.try_dense_panels(&x, &mut y, &pool).unwrap() {
+                let mut target = vec![0.; y.len()];
+                w.matmul_weight_only(&x, &mut target, &pool).unwrap();
+                for (actual, expected) in y.iter().zip(&target) {
+                    assert!((actual - expected).abs() < 1e-4 * (1. + expected.abs()))
+                }
+                assert!(w.try_dense_panels(&x, &mut y[1..], &pool).is_err());
+            }
+        }
     }
 
     #[test]

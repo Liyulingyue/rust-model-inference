@@ -197,7 +197,7 @@ uses `dot_f32` for the inner product. The CPU path is therefore not bit-identica
 to the 2026-11-10 implementation; the pixel and `pos_embed` comparisons above are
 unaffected because both precede the attention.
 
-Projection-only measurement (Linux x86_64, NVIDIA L20, `release-fast --features
+Projection-only measurement (Linux x86_64, NVIDIA Ada Lovelace machine, `release-fast --features
 vulkan`, 8 threads, F16 KV, `--jinja`), ModelScope `OpenBMB/MiniCPM-V-4.7-1B-gguf`
 Q4_0 text tower + `mmproj-model-f16.gguf`, 448x448 image:
 

@@ -14,6 +14,7 @@ pub mod image_vectorization;
 pub mod iris_video;
 pub(crate) mod jev;
 pub(crate) mod media;
+mod minicpmo;
 pub mod ocr_nano;
 pub(crate) mod omni;
 pub(crate) mod qwen_drive;
@@ -104,6 +105,10 @@ fn is_last_token_embedding(source: &dyn TensorSource, arch: &str) -> bool {
 /// is documented per model in `docs/develop/SUPPORTED_MODELS.md`.
 /// An unknown arch is an error rather than a silent fallback (per
 /// `.agents/skills/adapting-new-models`).
+pub fn embeddinggemma_flavor(arch: &str) -> Option<crate::models::embeddinggemma2::TextGgufFlavor> {
+    crate::models::embeddinggemma2::TextGgufFlavor::from_arch_name(arch)
+}
+
 pub fn compute_embedding(
     source: &dyn TensorSource,
     prompt: &str,
@@ -119,7 +124,10 @@ pub fn compute_embedding(
         "gemma-embedding" => {
             crate::models::gemma_embedding::compute_embedding(source, prompt, n_threads_arg)
         }
-        "gemma4-embedding" => {
+        // Google single-GGUF `gemma4-embedding` and the llama.cpp-native
+        // `gemma-embedding2` split GGUF (WorldSeek) share one embedding tower;
+        // the flavor inside `embeddinggemma2` selects the metadata contract.
+        arch if embeddinggemma_flavor(arch).is_some() => {
             crate::models::embeddinggemma2::compute_embedding(source, prompt, n_threads_arg)
         }
         // gemma3 arch: BitNet b1.58 270M (file_type=40) hits the
@@ -169,21 +177,16 @@ pub fn run_embedding(
     }
     let arch = arch_of(source);
     match arch.as_str() {
-        "gemma4-embedding" => crate::models::embeddinggemma2::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
+        arch if embeddinggemma_flavor(arch).is_some() => {
+            crate::models::embeddinggemma2::run_embedding(
+                source,
+                prompt,
+                n_threads_arg,
+                kv_format,
+                output,
+            )
+        }
         "gemma-embedding" => crate::models::gemma_embedding::run_embedding(
-            source,
-            prompt,
-            n_threads_arg,
-            kv_format,
-            output,
-        ),
-        "gemma4-embedding" => crate::models::embeddinggemma2::run_embedding(
             source,
             prompt,
             n_threads_arg,
@@ -257,6 +260,9 @@ pub fn run_embedding(
 /// - `qwen3` with `pooling_type = 4` + `cls.output.weight`: causal prefill
 ///   of the standard ChatML prompt + last-token classification head
 ///   (`src/models/qwen3::trunk`).
+/// - `qwen35` with the Kreflux scalar-reward markers: render the checkpoint's
+///   user/assistant chat template, left-truncate to 4096 tokens by default,
+///   and project the last normalized hidden state to one raw reward logit.
 ///
 /// Anything else returns an error rather than falling back to a generic
 /// embedder — rerank is a deliberately arch-locked contract and silently
@@ -267,6 +273,8 @@ pub fn run_rerank(
     documents: &[String],
     n_threads_arg: usize,
     instruction: Option<&str>,
+    max_tokens: Option<usize>,
+    prefill_batch_size: usize,
 ) -> Result<Vec<f32>, String> {
     let arch = arch_of(source.as_ref());
     match arch.as_str() {
@@ -283,10 +291,29 @@ pub fn run_rerank(
             n_threads_arg,
             instruction,
         ),
+        "qwen35" => {
+            if instruction.is_some() {
+                return Err(
+                    "--rerank-instruction is not supported by Kreflux-Reward-9B; \
+                     its prompt contract is user/assistant messages only"
+                        .into(),
+                );
+            }
+            let pool = Arc::new(crate::core::thread_pool::ComputePool::new(
+                n_threads_arg.max(1),
+            ));
+            let mut model = crate::models::qwen35::Qwen35RewardModel::from_source(
+                source.as_ref(),
+                pool,
+                prefill_batch_size,
+            )?;
+            model.score_responses(query, documents, max_tokens)
+        }
         other => Err(format!(
             "--rerank does not support architecture {other:?}; \
-             expected jina-bert-v2 (with cls.weight + cls.bias) or qwen3 \
-             (with pooling_type=4 + cls.output.weight)"
+             expected jina-bert-v2 (with cls.weight + cls.bias), qwen3 \
+             (with pooling_type=4 + cls.output.weight), or qwen35 \
+             (with qwen35.classifier.task=scalar_reward)"
         )),
     }
 }

@@ -226,7 +226,7 @@ GGUFRS 真正超出前两者的能力是：
 
 V1 硬性限定"恰好一个 LLM + 最多一个 mmproj"。项目里已有的多模型需求，**当前**都是用 **多个独立 `.gguf` 文件 + 多 CLI flag** 解决的——三者均以 `ComponentRole::Llm` 打开：
 
-- **Z-Image（pig）**：`--model <diffusion>` + `--text-encoder <qwen3>` + `--vae <flux_vae>`，三个独立 `.gguf`，见 `src/main.rs:140-163` 与 `src/app/cli.rs:516-530`。
+- **Z-Image（pig）**：`--model <diffusion>` + `--text-encoder <qwen3>` + `--vae <flux_vae>`，三个独立 `.gguf`，见 `src/main.rs:709` 与 `src/app/cli/parse.rs:626-639`。
 - **DreamX-Creator / Qwen-Drive / ASR / TTS / 多模态视觉问答**：LLM + mmproj 两个独立 `.gguf`，mmproj 以 `ComponentRole::Mmproj` 打开；这条路径**可以直接走 v1 打包**进单文件 `.ggufrs`，无需等 v2。
 
 也就是说，V1 不是"够用但不够美"，而是**真正的多组件单文件分发尚未启用**——多文件分布既是当前态，也是 v2 role 扩展要收敛的目标。

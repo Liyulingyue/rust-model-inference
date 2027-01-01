@@ -4,7 +4,7 @@
 //!   prompt WAV at 48 kHz → stored 41-tap FIR (torchaudio 3:1 sinc) → 16 kHz
 //!   → Kaldi fbank (povey window, pre-emph 0.97, 80 HTK mel bins, log,
 //!   mean-normalized) → CAM++ (FCM stem, TDNN, 3 dense blocks, masked
-//!   statistics pooling, dense → 512-dim x-vector).
+//!   statistics pooling, dense → x-vector).
 //!
 //! Learned operators use native Weight kernels; their reduction order may
 //! differ from the Torch bit fixtures retained below as diagnostics.
@@ -802,6 +802,16 @@ mod campplus_tests {
         assert_eq!(actual, expected);
     }
     #[test]
+    fn minicpmo_cam_pooling_counts_padding_and_preserves_zero_variance() {
+        let input = [1.; 125];
+        let padded = cam_context(&input, 125, 1, true);
+        assert_eq!(&padded[..100], &[2.; 100]);
+        assert_eq!(&padded[100..], &[1.25; 25]);
+        assert_eq!(cam_context(&input, 125, 1, false), [2.; 125]);
+        assert_eq!(cam_stats_pooling(&input, 125, 1, 0.), [1., 0.]);
+        assert!((cam_stats_pooling(&input, 125, 1, 1e-2)[1] - 0.1).abs() < 1e-6);
+    }
+    #[test]
     fn torch28_contiguous_mean_and_cam_segments_keep_reduction_order() {
         let mut state = 1u32;
         let input: [f32; 295] = std::array::from_fn(|_| {
@@ -809,7 +819,7 @@ mod campplus_tests {
             f32::from_bits((state & 0x8000_0000) | 0x3f00_0000 | (state & 0x007f_ffff))
         });
         assert_eq!(torch28_contiguous_mean(&input).to_bits(), 0xbbeb_44f6);
-        let context = cam_context(&input, 295, 1);
+        let context = cam_context(&input, 295, 1, false);
         assert_eq!(context[0].to_bits(), 0x3c3a_2dd3);
         assert_eq!(context[100].to_bits(), 0xbc5c_6872);
         assert_eq!(context[200].to_bits(), 0xbd2d_a2b7);
@@ -827,7 +837,7 @@ mod campplus_tests {
         let out_nonlinear =
             channel_major_to_time_major(&read("DOTS_CAMPLUS_OUT_NONLINEAR"), 295, 512);
         let expected = read("DOTS_CAMPLUS_STATS");
-        let actual = cam_stats_pooling(&out_nonlinear, 295, 512);
+        let actual = cam_stats_pooling(&out_nonlinear, 295, 512, 1e-2);
         assert_eq!(actual.len(), expected.len());
         for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(
@@ -894,7 +904,7 @@ mod campplus_tests {
                 .enumerate()
         {
             for (layer_index, layer) in model.blocks[block_index].layers.iter().enumerate() {
-                x = dense_layer_forward(layer, &x, 295, input_channels + layer_index * 32);
+                x = dense_layer_forward(layer, &x, 295, input_channels + layer_index * 32, false);
             }
             let expected_block = channel_major_to_time_major(
                 &read(&format!("DOTS_CAMPLUS_BLOCK{}", block_index + 1)),
@@ -962,7 +972,7 @@ mod campplus_tests {
         for (index, (&actual, &expected)) in tdnn.iter().zip(&expected_tdnn).enumerate() {
             assert_eq!(actual.to_bits(), expected.to_bits(), "tdnn[{index}]");
         }
-        let front = dense_layer_front(&model.blocks[0].layers[0], &expected_tdnn, 295, 128);
+        let front = dense_layer_front(&model.blocks[0].layers[0], &expected_tdnn, 295, 128, false);
         for (name, actual, expected) in [
             ("dense_nl2", &front.nonlinear2, &expected_dense_nl2),
             ("dense_local", &front.local, &expected_dense_local),
@@ -993,7 +1003,7 @@ mod campplus_tests {
         assert_bits("gate_sigmoid", &gate.sigmoid, &expected_gate_sigmoid);
         assert_bits("dense_gated", &gate.gated, &expected_dense_gated);
         let dense_concat =
-            dense_layer_forward(&model.blocks[0].layers[0], &expected_tdnn, 295, 128);
+            dense_layer_forward(&model.blocks[0].layers[0], &expected_tdnn, 295, 128, false);
         assert_eq!(dense_concat.len(), expected_dense_concat.len());
         for (index, (&actual, &expected)) in
             dense_concat.iter().zip(&expected_dense_concat).enumerate()
@@ -1136,7 +1146,7 @@ fn torch28_contiguous_sum(input: &[f32]) -> f32 {
 fn torch28_contiguous_mean(input: &[f32]) -> f32 {
     torch28_contiguous_sum(input) / input.len() as f32
 }
-fn cam_context(input: &[f32], time: usize, channels: usize) -> Vec<f32> {
+fn cam_context(input: &[f32], time: usize, channels: usize, padded: bool) -> Vec<f32> {
     debug_assert_eq!(input.len(), time * channels);
     let segment_count = time.div_ceil(100);
     let mut segment_means = vec![0.0f32; channels * segment_count];
@@ -1154,7 +1164,8 @@ fn cam_context(input: &[f32], time: usize, channels: usize) -> Vec<f32> {
             for &value in &row[start..end] {
                 sum += value;
             }
-            segment_means[channel * segment_count + segment] = sum / (end - start) as f32;
+            segment_means[channel * segment_count + segment] =
+                sum / if padded { 100. } else { (end - start) as f32 };
         }
     }
     let mut context = vec![0.0f32; input.len()];
@@ -1560,7 +1571,7 @@ pub struct CamPlus<'a> {
     pub blocks: Vec<DenseBlock<'a>>,
     pub transits: Vec<Transit<'a>>,
     pub out_bn: BatchNorm,
-    pub dense_w: Weight<'a>, // [512,1024,1]
+    pub dense_w: Weight<'a>, // [dim,1024,1]
     pub dense_bn: BatchNorm,
 }
 pub struct ResBlock2d<'a> {
@@ -1591,6 +1602,12 @@ pub struct Transit<'a> {
 }
 impl<'a> CamPlus<'a> {
     pub fn from_source(source: &'a dyn TensorSource) -> Result<Self, String> {
+        Self::with_output_dim(source, 512)
+    }
+    pub(crate) fn with_output_dim(
+        source: &'a dyn TensorSource,
+        dim: usize,
+    ) -> Result<Self, String> {
         let s = |name: &str, dims: &[u64]| -> Result<Vec<f32>, String> {
             load_f16_f32(source, name, dims)
         };
@@ -1710,18 +1727,18 @@ impl<'a> CamPlus<'a> {
         let dense_w = load_weight(
             source,
             "dotstts.speaker.xvector.dense.linear.weight",
-            &[1, (channels * 2) as u64, 512],
+            &[1, (channels * 2) as u64, dim as u64],
         )?;
         let dense_bn = BatchNorm {
-            weight: vec![0.0; 512],
-            bias: vec![0.0; 512],
+            weight: vec![0.0; dim],
+            bias: vec![0.0; dim],
             running_mean: s(
                 "dotstts.speaker.xvector.dense.nonlinear.batchnorm.running_mean",
-                &[512],
+                &[dim as u64],
             )?,
             running_var: s(
                 "dotstts.speaker.xvector.dense.nonlinear.batchnorm.running_var",
-                &[512],
+                &[dim as u64],
             )?,
         };
         Ok(Self {
@@ -1742,8 +1759,17 @@ impl<'a> CamPlus<'a> {
             dense_bn,
         })
     }
-    /// Encode mel frames `[frames, 80]` → 512-dim x-vector.
+    /// Encode mel frames `[frames, 80]` → x-vector.
     pub fn encode(&self, mel: &[f32]) -> Result<Vec<f32>, String> {
+        self.encode_with_pooling(mel, false)
+    }
+    /// Fused ONNX Pad + AveragePool counts the tail as a whole segment.
+    /// That export also takes sqrt of unbiased variance without a floor.
+    pub(crate) fn encode_with_pooling(
+        &self,
+        mel: &[f32],
+        padded: bool,
+    ) -> Result<Vec<f32>, String> {
         let frames = mel.len() / MEL_BINS;
         if frames == 0 {
             return Err("speaker encoder needs at least one frame".into());
@@ -1766,7 +1792,7 @@ impl<'a> CamPlus<'a> {
                     };
                 }
                 let in_ch = channels + layer_idx * 32;
-                x = dense_layer_forward(layer, &x, t, in_ch);
+                x = dense_layer_forward(layer, &x, t, in_ch, padded);
             }
             let channels_after = channels + block.layers.len() * 32;
             let mut trans = vec![0.0f32; t * (channels_after / 2)];
@@ -1786,17 +1812,18 @@ impl<'a> CamPlus<'a> {
                 x[idx] = (x[idx] * scale + bias).max(0.0);
             }
         }
-        // masked stats pooling (all frames valid, unbiased std, floor 1e-2)
-        let stats = cam_stats_pooling(&x, t, 512);
-        // dense: [1024, 1] → 512 + batchnorm_ (affine=False)
+        // masked stats pooling (all frames valid, unbiased std, checkpoint-specific variance floor)
+        let stats = cam_stats_pooling(&x, t, 512, if padded { 0. } else { 1e-2 });
+        // dense: [1024, 1] → x-vector + batchnorm_ (affine=False)
         Ok(self.dense_projection(&stats))
     }
     fn dense_projection(&self, stats: &[f32]) -> Vec<f32> {
         debug_assert_eq!(stats.len(), 1024);
-        let mut dense = vec![0.0f32; 512];
-        linear_forward(&self.dense_w, None, stats, 1024, 512, &mut dense);
-        let mut final_output = vec![0.0f32; 512];
-        for channel in 0..512 {
+        let dim = self.dense_bn.running_mean.len();
+        let mut dense = vec![0.0f32; dim];
+        linear_forward(&self.dense_w, None, stats, 1024, dim, &mut dense);
+        let mut final_output = vec![0.0f32; dim];
+        for channel in 0..dim {
             let alpha = 1.0 / (self.dense_bn.running_var[channel] + BN_EPS).sqrt();
             let beta = (-self.dense_bn.running_mean[channel]).mul_add(alpha, 0.0);
             final_output[channel] = dense[channel] * alpha + beta;
@@ -1939,7 +1966,7 @@ impl<'a> CamPlus<'a> {
         out
     }
 }
-fn cam_stats_pooling(input: &[f32], time: usize, channels: usize) -> Vec<f32> {
+fn cam_stats_pooling(input: &[f32], time: usize, channels: usize, variance_floor: f32) -> Vec<f32> {
     debug_assert_eq!(input.len(), time * channels);
     let mut stats = vec![0.0f32; channels * 2];
     let mut row = vec![0.0f32; time];
@@ -1955,7 +1982,7 @@ fn cam_stats_pooling(input: &[f32], time: usize, channels: usize) -> Vec<f32> {
         }
         let variance = torch28_contiguous_sum(&squared_centered) / (time - 1).max(1) as f32;
         stats[channel] = mean;
-        stats[channels + channel] = variance.max(1e-2).sqrt();
+        stats[channels + channel] = variance.max(variance_floor).sqrt();
     }
     stats
 }
@@ -2174,7 +2201,13 @@ fn cam_gate(layer: &DenseLayer, local: &[f32], context: &[f32], time: usize) -> 
         gated,
     }
 }
-fn dense_layer_front(layer: &DenseLayer, x: &[f32], t: usize, in_ch: usize) -> DenseLayerFront {
+fn dense_layer_front(
+    layer: &DenseLayer,
+    x: &[f32],
+    t: usize,
+    in_ch: usize,
+    padded: bool,
+) -> DenseLayerFront {
     // nonlinear1 (bn(in) + relu)
     let mut h = vec![0.0f32; in_ch * t];
     for c in 0..in_ch {
@@ -2208,15 +2241,21 @@ fn dense_layer_front(layer: &DenseLayer, x: &[f32], t: usize, in_ch: usize) -> D
     let d = layer.cam_local_dilation;
     let local = conv1d_time_major(&layer.cam_local, &bn_in, t, t, 128, 32, 3, 1, d, d);
     // attention gate: context = seg-pooled + global mean → 1x1 convs → sigmoid
-    let context = cam_context(&bn_in, t, 128);
+    let context = cam_context(&bn_in, t, 128, padded);
     DenseLayerFront {
         nonlinear2: bn_in,
         local,
         context,
     }
 }
-fn dense_layer_forward(layer: &DenseLayer, x: &[f32], t: usize, in_ch: usize) -> Vec<f32> {
-    let front = dense_layer_front(layer, x, t, in_ch);
+fn dense_layer_forward(
+    layer: &DenseLayer,
+    x: &[f32],
+    t: usize,
+    in_ch: usize,
+    padded: bool,
+) -> Vec<f32> {
+    let front = dense_layer_front(layer, x, t, in_ch, padded);
     let out = cam_gate(layer, &front.local, &front.context, t).gated;
     // concat: [in + 32, T]
     let mut combined = vec![0.0f32; (in_ch + 32) * t];

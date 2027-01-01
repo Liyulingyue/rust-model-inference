@@ -88,11 +88,16 @@ pub struct CliOptions {
     pub enhance: bool,
     pub ref_audio: Option<PathBuf>,
     pub ref_text: Option<String>,
+    /// Earlier --image arguments in camera order. Single-image modes keep the last path.
+    pub previous_images: Vec<PathBuf>,
     pub image: Option<PathBuf>,
     pub video: Option<PathBuf>,
+    pub multiple_videos: bool,
     pub vae: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub prompt: Option<String>,
+    pub translate: Option<String>,
+    pub latency_mode: Option<String>,
     pub lyrics: Option<String>,
     pub negative_prompt: Option<String>,
     pub chat_template: Option<String>,
@@ -125,6 +130,8 @@ pub struct CliOptions {
     /// `None` rides the upstream default of 12).
     pub ngram_lookup: Option<usize>,
     pub repetition_penalty: Option<f32>,
+    /// A missing or malformed value accepted by the legacy parser.
+    pub invalid_repetition_penalty: bool,
     pub steps: Option<usize>,
     /// FLUNG: stop a denoising block after this many unchanged argmax reads.
     pub stable_stop: Option<usize>,
@@ -261,7 +268,8 @@ pub struct CliOptions {
     /// Cross-encoder rerank: rank a query against a list of documents.
     /// Backend chosen by the loaded GGUF's architecture
     /// (`jina-bert-v2` + `cls.weight`/`cls.bias` → bert_family forward,
-    /// `qwen3` + `cls.output.weight` + `pooling_type=4` → qwen3 trunk).
+    /// `qwen3` + `cls.output.weight` + `pooling_type=4` → qwen3 trunk,
+    /// `qwen35` + scalar-reward markers → Kreflux-Reward-9B).
     pub rerank: bool,
     /// Rerank query (mandatory when `rerank = true`).
     pub rerank_query: Option<String>,
@@ -269,9 +277,11 @@ pub struct CliOptions {
     pub rerank_documents: Vec<String>,
     /// Newline-separated documents file (alternative to `--rerank-doc *`).
     pub rerank_documents_file: Option<PathBuf>,
-    /// Optional instruction / system prompt (qwen3 path only).
+    /// Optional instruction / system prompt (qwen3 path only; rejected by
+    /// Kreflux because its prompt contract has no instruction slot).
     pub rerank_instruction: Option<String>,
-    /// Soft word-based cap on per-doc length (0 = unlimited; default 512).
+    /// Qwen3/Jina: soft word cap (0 = unlimited, default 512). Kreflux:
+    /// token cap with left truncation (0 = full context, default 4096).
     pub rerank_max_tokens: Option<usize>,
 }
 
@@ -288,6 +298,32 @@ pub struct JevBlockInput {
 }
 
 impl CliOptions {
+    /// Called once the language model has ruled out native speech generation.
+    pub fn validate_postprocessor(&self) -> Result<(), String> {
+        if self.tts_model.is_none() {
+            return Ok(());
+        }
+        if self.tts || self.duplex || self.ref_audio.is_some() {
+            return Err(
+                "--tts, --duplex and --ref-audio with --tts-model require MiniCPM-o 4.5".into(),
+            );
+        }
+        if self.audio_mmproj.is_some() && self.mmproj.is_none() {
+            return Err("--audio-mmproj requires --mmproj with the vision component".into());
+        }
+        if self.audio.is_none()
+            && self.image.is_none()
+            && self.video.is_none()
+            && self
+                .mmproj
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            return Err("--tts-model/--tts-mmproj require multimodal media or --mmproj".into());
+        }
+        Ok(())
+    }
+
     pub fn compute_policy(&self) -> crate::compute::ComputePolicy {
         self.compute.unwrap_or(if self.gpu {
             crate::compute::ComputePolicy::Auto
@@ -331,6 +367,19 @@ impl CliOptions {
         }
     }
 
+    /// Text JEV shares the decoder's forward path. Dedicated scorers
+    /// (CLM and GLiNER2) have no such decoder, even with a Qwen encoder.
+    pub(super) fn jev_device_path_is_partial(&self, text_arch: Option<&str>) -> bool {
+        self.compute_policy() == crate::compute::ComputePolicy::Vulkan
+            && !text_arch.is_some_and(crate::compute::ComputePolicy::has_complete_device_path)
+    }
+
+    pub(crate) fn report_jev_device_path(&self, text_arch: Option<&str>) {
+        if self.jev_device_path_is_partial(text_arch) {
+            warn_partial_device_mode("jev");
+        }
+    }
+
     /// The mode whose device path is partial, if the request names one.
     ///
     /// `--compute vulkan` asks for a real device. A mode that cannot put
@@ -343,7 +392,8 @@ impl CliOptions {
         if self.embedding {
             Some("embedding")
         } else if self.jev {
-            Some("jev")
+            // Wait for the scorer and architecture in validate_compute_model.
+            None
         } else if self.rerank {
             Some("rerank")
         } else if self.tts {
@@ -385,6 +435,10 @@ impl CliOptions {
 
     pub fn validate_compute_model(&self, arch: &str) -> Result<(), String> {
         self.validate_compute_mode()?;
+        if self.jev {
+            let text = self.clm_head.is_none() && !self.gliner2_decide && !self.gliner2_boundary;
+            self.report_jev_device_path(text.then_some(arch));
+        }
         self.compute_policy().validate_text_arch(arch)
     }
     pub fn effective_prefill_batch_size(&self) -> Result<usize, String> {

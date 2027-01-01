@@ -178,6 +178,7 @@ impl Engine {
             let mut run = dit.prepare(shape, [&positive, &negative], policy, &self.pool)?;
             for (step, timestep) in timesteps.into_iter().enumerate() {
                 let flow = run.predict(&latent, step, timestep, options.guidance)?;
+                dit::step_time::dump(step);
                 trace(&format!("flow.{step}"), &shape, &flow)?;
                 latent = sampler.step(&flow, timestep, &latent)?;
                 trace(&format!("latent.{step}"), &shape, &latent)?;
@@ -185,7 +186,26 @@ impl Engine {
         }
         // The VAE uses the ordinary shared convolution dispatch. Strict mode
         // already requires real device execution for DiT and text projections.
+        let decode_started = std::time::Instant::now();
         let decoded = self.decoder.decode(&latent, shape, &self.pool)?;
+        if std::env::var_os("RMI_WAN_STEP_TIME").is_some() {
+            dit::profile_dump();
+            #[cfg(feature = "vulkan")]
+            crate::vulkan::ops::dump_linear_profile();
+            crate::compute::profile::dump();
+            eprintln!(
+                "[HOST-PROFILE] modulated={:.2}s rms_norm={:.2}s rope={:.2}s gated_add={:.2}s layer_norm={:.2}s",
+                dit::PROF_MOD.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_NORM.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_ROPE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_GATE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                dit::PROF_LN.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+            );
+            eprintln!(
+                "[WAN-STEP-TIME] vae_decode={:.2}s",
+                decode_started.elapsed().as_secs_f64()
+            );
+        }
         #[cfg(feature = "vulkan")]
         if policy == ComputePolicy::Vulkan && crate::vulkan::gpu_broken() {
             return Err("Wan Vulkan device failed during video decoding".into());
