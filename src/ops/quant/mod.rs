@@ -8,6 +8,8 @@ pub mod neon_k;
 pub mod q8_0;
 
 mod avx2_k;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx512_k;
 
 use self::iq_tables::KVALUES_IQ4NL;
 
@@ -927,10 +929,31 @@ pub unsafe fn vec_dot_iq4_xs_q8k_avx2_direct(iq4xs_data: &[u8], q8k: &[BlockQ8K]
     self::avx2_k::vec_dot_iq4_xs_q8k_avx2(iq4xs_data, q8k)
 }
 
+/// Whether the aarch64 Q3_K dotprod fast path is explicitly enabled.
+///
+/// The dotprod kernel follows llama.cpp's 16-element span grouping and is
+/// faster on Apple Silicon, but it is not bit-identical to the scalar,
+/// AVX2, and Vulkan Q3_K order. Keep the bit-exact NEON kernel as the
+/// default so existing Q3_K models do not silently change output; callers
+/// that want the throughput path opt in with `RMI_Q3K_NEON_DOTPROD=1`
+/// before the process starts.
+#[inline]
+pub(crate) fn q3k_neon_dotprod_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_Q3K_NEON_DOTPROD").is_some())
+}
+
 pub fn vec_dot_q3k_q8k(q3k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_q3k_q8k_avx2(q3k_data, q8k) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() {
+        if q3k_neon_dotprod_enabled() && std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { self::neon_k::vec_dot_q3k_q8k_neon_dotprod(q3k_data, q8k) };
+        }
+        return unsafe { self::neon_k::vec_dot_q3k_q8k_neon(q3k_data, q8k) };
     }
     vec_dot_q3k_q8k_scalar(q3k_data, q8k)
 }
@@ -1877,18 +1900,14 @@ pub fn vec_dot_iq1_s_q8k(iq1s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 }
 
 pub fn dequantize_row_q4_k(block_bytes: &[u8], output: &mut [f32]) {
-    let num_blocks = output.len() / QK_K;
-    for block_idx in 0..num_blocks {
-        let byte_offset = block_idx * BLOCK_Q4K_SIZE;
-        if byte_offset + BLOCK_Q4K_SIZE > block_bytes.len() {
-            break;
-        }
-
-        let d = f16_from_bytes(block_bytes, byte_offset);
-        let dmin = f16_from_bytes(block_bytes, byte_offset + 2);
-        let scales_off = byte_offset + 4;
-        let qs_off = byte_offset + 4 + K_SCALE_SIZE;
-        let out_base = block_idx * QK_K;
+    for (block_bytes, output) in block_bytes
+        .chunks_exact(BLOCK_Q4K_SIZE)
+        .zip(output.chunks_exact_mut(QK_K))
+    {
+        let d = f16_from_bytes(block_bytes, 0);
+        let dmin = f16_from_bytes(block_bytes, 2);
+        let scales_off = 4;
+        let qs_off = 4 + K_SCALE_SIZE;
 
         let mut q_off = 0usize;
         let mut is = 0usize;
@@ -1903,7 +1922,7 @@ pub fn dequantize_row_q4_k(block_bytes: &[u8], output: &mut [f32]) {
             let d2 = d * sc2 as f32;
             let m2_eff = dmin * m2 as f32;
 
-            let out_off = out_base + q_off * 2;
+            let out_off = q_off * 2;
             for l in 0..32 {
                 let ql = block_bytes[qs_off + q_off + l];
                 output[out_off + l] = d1 * (ql & 0xF) as f32 - m1_eff;
@@ -2040,47 +2059,42 @@ pub fn dequantize_row_q5_0(block_bytes: &[u8], output: &mut [f32]) {
 }
 
 pub fn dequantize_row_q6_k(block_bytes: &[u8], output: &mut [f32]) {
-    let num_blocks = output.len() / QK_K;
-    for block_idx in 0..num_blocks {
-        let boff = block_idx * BLOCK_Q6K_SIZE;
-        if boff + BLOCK_Q6K_SIZE > block_bytes.len() {
-            break;
-        }
-
-        let d = f16_from_bytes(block_bytes, boff + 208);
-        let ql_off = boff;
-        let qh_off = boff + 128;
-        let sc_off = boff + 192;
-        let out_base = block_idx * QK_K;
+    for (block_bytes, output) in block_bytes
+        .chunks_exact(BLOCK_Q6K_SIZE)
+        .zip(output.chunks_exact_mut(QK_K))
+    {
+        let d = f16_from_bytes(block_bytes, 208);
+        let qh_off = 128;
+        let sc_off = 192;
 
         for j in (0..QK_K).step_by(128) {
             let j128 = j / 128;
             for l in 0..32usize {
                 let ql_idx = j128 * 64 + l;
                 let qh_idx = j128 * 32 + l;
-                let q1 = ((block_bytes[ql_off + ql_idx] & 0xF) as i32
+                let q1 = ((block_bytes[ql_idx] & 0xF) as i32
                     | (((block_bytes[qh_off + qh_idx] as i32) & 3) << 4))
                     - 32;
-                let q2 = ((block_bytes[ql_off + ql_idx + 32] & 0xF) as i32
+                let q2 = ((block_bytes[ql_idx + 32] & 0xF) as i32
                     | (((block_bytes[qh_off + qh_idx] as i32 >> 2) & 3) << 4))
                     - 32;
-                let q3 = ((block_bytes[ql_off + ql_idx] as i32 >> 4)
+                let q3 = ((block_bytes[ql_idx] as i32 >> 4)
                     | (((block_bytes[qh_off + qh_idx] as i32 >> 4) & 3) << 4))
                     - 32;
-                let q4 = ((block_bytes[ql_off + ql_idx + 32] as i32 >> 4)
+                let q4 = ((block_bytes[ql_idx + 32] as i32 >> 4)
                     | (((block_bytes[qh_off + qh_idx] as i32 >> 6) & 3) << 4))
                     - 32;
 
                 let is = l / 16;
-                let sc0 = block_bytes[sc_off + j128 * 8 + is + 0] as i8 as f32;
+                let sc0 = block_bytes[sc_off + j128 * 8 + is] as i8 as f32;
                 let sc2 = block_bytes[sc_off + j128 * 8 + is + 2] as i8 as f32;
                 let sc4 = block_bytes[sc_off + j128 * 8 + is + 4] as i8 as f32;
                 let sc6 = block_bytes[sc_off + j128 * 8 + is + 6] as i8 as f32;
 
-                output[out_base + j + l + 0] = d * sc0 * q1 as f32;
-                output[out_base + j + l + 32] = d * sc2 * q2 as f32;
-                output[out_base + j + l + 64] = d * sc4 * q3 as f32;
-                output[out_base + j + l + 96] = d * sc6 * q4 as f32;
+                output[j + l] = d * sc0 * q1 as f32;
+                output[j + l + 32] = d * sc2 * q2 as f32;
+                output[j + l + 64] = d * sc4 * q3 as f32;
+                output[j + l + 96] = d * sc6 * q4 as f32;
             }
         }
     }
@@ -2158,19 +2172,15 @@ pub fn dequant_q5k_weight(data: &[u8], n_cols: usize, n_rows: usize) -> Vec<f32>
 }
 
 pub fn dequantize_row_q5_k(block_bytes: &[u8], output: &mut [f32]) {
-    let num_blocks = output.len() / QK_K;
-    for block_idx in 0..num_blocks {
-        let boff = block_idx * BLOCK_Q5K_SIZE;
-        if boff + BLOCK_Q5K_SIZE > block_bytes.len() {
-            break;
-        }
-
-        let d = f16_from_bytes(block_bytes, boff);
-        let dmin = f16_from_bytes(block_bytes, boff + 2);
-        let scales_off = boff + 4;
-        let qh_off = boff + 16;
-        let qs_off = boff + 48;
-        let out_base = block_idx * QK_K;
+    for (block_bytes, output) in block_bytes
+        .chunks_exact(BLOCK_Q5K_SIZE)
+        .zip(output.chunks_exact_mut(QK_K))
+    {
+        let d = f16_from_bytes(block_bytes, 0);
+        let dmin = f16_from_bytes(block_bytes, 2);
+        let scales_off = 4;
+        let qh_off = 16;
+        let qs_off = 48;
 
         let mut j = 0usize;
         let mut q4_off = 0usize;
@@ -2195,7 +2205,7 @@ pub fn dequantize_row_q5_k(block_bytes: &[u8], output: &mut [f32]) {
                     } else {
                         0.0
                     };
-                output[out_base + j + l] = d1 * l_val - m1_eff;
+                output[j + l] = d1 * l_val - m1_eff;
             }
             j += 32;
             m <<= 1;
@@ -2207,7 +2217,7 @@ pub fn dequantize_row_q5_k(block_bytes: &[u8], output: &mut [f32]) {
                     } else {
                         0.0
                     };
-                output[out_base + j + l] = d2 * l_val - m2_eff;
+                output[j + l] = d2 * l_val - m2_eff;
             }
             j += 32;
             m <<= 1;
@@ -4415,6 +4425,30 @@ mod k_quant_layout_tests {
     use super::*;
 
     #[test]
+    fn k_rows_decode_only_complete_input_and_output_blocks() {
+        for (size, decode) in [
+            (BLOCK_Q4K_SIZE, dequantize_row_q4_k as fn(&[u8], &mut [f32])),
+            (BLOCK_Q5K_SIZE, dequantize_row_q5_k),
+            (BLOCK_Q6K_SIZE, dequantize_row_q6_k),
+        ] {
+            let mut row = vec![0; 3 * size];
+            row[size..2 * size].fill(0x22);
+            let mut single = [0.0; QK_K];
+            decode(&row[size..], &mut single);
+            assert!(single[0].abs() > 1e-6);
+            for (bytes, values) in [(row.len() - 1, 3 * QK_K), (row.len(), 3 * QK_K - 1)] {
+                let mut out = [99.0; 3 * QK_K];
+                decode(&row[..bytes], &mut out[..values]);
+                assert!(out[..QK_K].iter().all(|x| x.abs() < 1e-6));
+                for (&got, expected) in out[QK_K..].iter().zip(single) {
+                    assert!((got - expected).abs() < 1e-6);
+                }
+                assert_eq!(&out[2 * QK_K..], &[99.0; QK_K]);
+            }
+        }
+    }
+
+    #[test]
     fn q3_k_embedding_decodes_each_packed_bit_plane() {
         let mut block = [0; BLOCK_Q3K_SIZE];
         block[..32].fill(0b1010_0101);
@@ -5173,5 +5207,154 @@ mod q8k_padding_tests {
             scalar.to_bits(),
             "vec_dot_iq4_nl_q8k must fall through to scalar under RMI_SCALAR=1"
         );
+    }
+}
+
+/// The IQ1_M / IQ1_S **dequantization**, checked against llama.cpp's own
+/// `dequantize_row_iq1_m` / `dequantize_row_iq1_s` bit for bit.
+///
+/// These two types carry their scale *inside* the block: the IQ1_M
+/// super-scale is assembled out of four nibbles in the `scales` field, and
+/// the IQ1_S scale is a 3-bit field plus a sign bit in `qh`. A mis-read
+/// scale is therefore a **systematic** error, not a rounding difference --
+/// and these are the lowest two i-quant tiers, where a systematic error is
+/// large enough to flip the greedy token (TODO-130).
+///
+/// The dot products of the same two types are covered by
+/// `avx2_kq_parity::iq_avx2_matches_llama_cpp_oracle_bitwise` (x86) and by
+/// `neon_parity` (aarch64); this one covers the **dequantization**, which
+/// is what the Vulkan path falls back to (`src/vulkan/ops.rs`).
+///
+/// The harness is `tools/oracle/iq_types/iq_dequant_oracle.c`, built from the
+/// pinned llama.cpp checkout; point `RMI_LLAMA_DEQUANT_ORACLE` at it.
+#[cfg(test)]
+mod iq1_dequant_parity {
+    use super::*;
+
+    /// xorshift64* PRNG: deterministic, no external dependency; full-width
+    /// bytes so parity covers every bit pattern, not just hand-picked ones.
+    fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Pin the f16 scale of a super-block to a small positive value, so a
+    /// random payload cannot produce an Inf or NaN scale.
+    fn set_f16_scale_at(blocks: &mut [u8], off: usize) {
+        let d_bits = crate::ops::f32_to_f16(0.01 + 0.001 * (((off / 2) % 7) as f32)).to_le_bytes();
+        blocks[off] = d_bits[0];
+        blocks[off + 1] = d_bits[1];
+    }
+
+    /// IQ1_M has no `d` field; its super-scale is assembled from 4-bit
+    /// nibbles across `scales` (offset 48), so pin those bytes to a pattern
+    /// whose assembled f16 stays finite and positive.
+    fn set_iq1m_scale(blocks: &mut [u8], off: usize) {
+        let sc: [u8; 8] = [0x33, 0x33, 0x33, 0x03, 0x33, 0xC3, 0x33, 0x33];
+        blocks[off + 48..off + 56].copy_from_slice(&sc);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned llama.cpp build; run with RMI_LLAMA_DEQUANT_ORACLE=<harness path>"]
+    fn iq1_dequant_matches_llama_cpp_oracle_bitwise() {
+        let harness = match std::env::var("RMI_LLAMA_DEQUANT_ORACLE") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let cases: [(
+            &str,
+            u32,
+            usize,
+            fn(&[u8], &mut [f32]),
+            fn(&mut [u8], usize),
+        ); 2] = [
+            (
+                "iq1_s",
+                5,
+                BLOCK_IQ1_S_SIZE,
+                dequantize_row_iq1_s,
+                set_f16_scale_at,
+            ),
+            (
+                "iq1_m",
+                6,
+                BLOCK_IQ1_M_SIZE,
+                dequantize_row_iq1_m,
+                set_iq1m_scale,
+            ),
+        ];
+        let nb = 64usize;
+        for (label, kind, block_size, dequant, fix_scale) in cases {
+            let seed = 0x2026_1121_10C2_0000 ^ (kind as u64 + 1);
+            let mut blocks = prng_bytes(seed, nb * block_size);
+            for b in 0..nb {
+                fix_scale(&mut blocks, b * block_size);
+            }
+
+            // The harness reads the q8 side and ignores it, but it still has
+            // to be there: the protocol is one payload for both oracles.
+            let mut payload = Vec::with_capacity(8 + blocks.len() + nb * 292);
+            payload.extend_from_slice(&kind.to_le_bytes());
+            payload.extend_from_slice(&(nb as u32).to_le_bytes());
+            payload.extend_from_slice(&blocks);
+            for _ in 0..nb {
+                payload.extend_from_slice(&1.0f32.to_le_bytes());
+                payload.extend_from_slice(&[0u8; 256]);
+                payload.extend_from_slice(&[0u8; 32]);
+            }
+
+            use std::io::Write;
+            let mut child = std::process::Command::new(&harness)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn dequant oracle");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&payload)
+                .expect("write payload");
+            let out = child.wait_with_output().expect("wait harness");
+            assert!(out.status.success(), "{label}: harness failed");
+
+            let mut oracle_bits = Vec::with_capacity(nb * QK_K);
+            for token in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                oracle_bits.push(u32::from_str_radix(token, 16).expect("parse oracle bits"));
+            }
+            assert_eq!(
+                oracle_bits.len(),
+                nb * QK_K,
+                "{label}: oracle element count"
+            );
+
+            let mut ours = vec![0f32; nb * QK_K];
+            dequant(&blocks, &mut ours);
+            let mut mismatches = 0usize;
+            let mut first = None;
+            for (i, (a, b)) in ours.iter().zip(oracle_bits.iter()).enumerate() {
+                if a.to_bits() != *b {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some((i, *a, a.to_bits(), *b));
+                    }
+                }
+            }
+            eprintln!(
+                "{label}: {mismatches} mismatching elements out of {}",
+                nb * QK_K
+            );
+            assert_eq!(
+                mismatches, 0,
+                "{label}: dequant must match llama.cpp bit-for-bit; first mismatch {first:?}"
+            );
+        }
     }
 }

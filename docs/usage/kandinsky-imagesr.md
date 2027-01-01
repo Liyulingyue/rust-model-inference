@@ -29,7 +29,7 @@ python3 -c 'import base64,json,sys; print(json.dumps({
     -H 'Content-Type: application/json' --data-binary @- -o output.png
 ```
 
-The route takes inline base64 or a base64 data URL and returns `image/png`. Request options are `upscale_factor`, `creativity`, and `one_step_t`. A server in this mode allows one active render and responds with HTTP 429 while it is busy. The CLI and HTTP limits are 16 MiB for the encoded input and 64 Mi pixels for the output. The decoder applies EXIF orientation and converts embedded RGB and grayscale ICC profiles to sRGB. An unusable profile produces a CLI error or HTTP 400. Convert CMYK inputs to sRGB before submitting them.
+The route takes inline base64 or a base64 data URL and returns `image/png`. Request options are `upscale_factor`, `creativity`, and `one_step_t`. A server in this mode allows one active render and responds with HTTP 429 while it is busy. The CLI keeps the historical limits: 16 MiB for the encoded input and 64 Mi pixels for the output. The HTTP endpoint has **tighter** limits than the CLI, because one request holds the only generation slot for as long as it runs: 16 Mi pixels of output, 8192 pixels on the longest side, and 1024 tiles. A request over them is rejected with HTTP 400 **before** the VAE or the DiT runs. The endpoint also has a request timeout (600 s, `RMI_UPSCALE_TIMEOUT_SECS` to change it): a render that runs past it answers HTTP 504, and the render stops at its next tile boundary. A client that goes away cancels the render the same way. The decoder applies EXIF orientation and converts embedded RGB and grayscale ICC profiles to sRGB. An unusable profile produces a CLI error or HTTP 400. Convert CMYK inputs to sRGB before submitting them.
 
 ## Weights and compute
 

@@ -73,6 +73,12 @@ pub(crate) fn moe_inputs<'a>(trunk: &'a HybridTrunk<'a>) -> Result<Vec<MoeLayerI
             input.shared_up = None;
             input.shared_down = None;
             input.shared_gate_inp = None;
+        } else if !(crate::vulkan::qwen4_chain::shared_expert_on_device()
+            && crate::vulkan::qwen4_chain::shared_scale_on_device())
+        {
+            // The F32 gate is only on the device when the device scales
+            // the shared term: otherwise the host computes the gate.
+            input.shared_gate_inp = None;
         }
         layers.push(input);
     }

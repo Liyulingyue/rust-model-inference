@@ -19,7 +19,9 @@
 //! decode loops.
 use crate::app::cli::KvFormat;
 use crate::core::tensor::TensorSource;
+use crate::models::hybrid::{capabilities, HybridTextModel};
 use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
+use crate::models::qwen35::trunk::session::resident;
 use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
@@ -60,7 +62,7 @@ pub mod defaults {
 /// prefill dominates (on a small model it effectively stalls) the request.
 /// 2048 keeps normal images (the docs' apple.png is 117) working while making
 /// the failure explicit instead of a multi-minute hang.
-const MAX_VISION_TOKENS: usize = 2048;
+pub(super) const MAX_VISION_TOKENS: usize = 2048;
 type Qwen3Prefill = (
     Vec<u32>,
     Option<Vec<f32>>,
@@ -209,12 +211,23 @@ impl RuntimeOptions {
     }
 
     fn media_capabilities(&self) -> Result<Option<MediaCapabilities>, String> {
-        MediaCapabilities::load(
+        media_capabilities_for(
             self.source.as_ref(),
             self.mmproj.as_deref(),
             self.audio_mmproj.as_deref(),
         )
     }
+}
+
+pub(crate) fn media_capabilities_for(
+    source: &dyn TensorSource,
+    vision: Option<&dyn TensorSource>,
+    audio: Option<&dyn TensorSource>,
+) -> Result<Option<MediaCapabilities>, String> {
+    if !crate::models::minicpmo::matches(source) {
+        return MediaCapabilities::load(source, vision, audio);
+    }
+    crate::models::minicpmo::runtime::capabilities(vision, audio)
 }
 
 /// Whether a Vulkan request may carry images for `arch`.
@@ -308,8 +321,18 @@ pub(crate) fn build_text_runtime_with_media(
             "Qwen4 --mtp-draft requires --compute cpu or auto; strict Vulkan is unsupported".into(),
         );
     }
+    let omni = crate::models::minicpmo::matches(options.source.as_ref());
+    if !omni
+        && options
+            .mmproj
+            .as_deref()
+            .is_some_and(crate::models::minicpmo::is_projector)
+    {
+        return Err("MiniCPM-o vision projector requires a MiniCPM-o language model".into());
+    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
+        && !omni
         && !vulkan_allows_images(arch)
     {
         return Err(format!(
@@ -361,7 +384,9 @@ pub(crate) fn build_text_runtime_with_media(
         }
     }
     let _scope = policy.enter_legacy_scope();
-    let inner: Box<dyn TextRuntime> = if crate::app::text::uses_llama_trunk(arch) {
+    let inner: Box<dyn TextRuntime> = if omni {
+        Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?)
+    } else if crate::app::text::uses_llama_trunk(arch) {
         Box::new(LlamaTextRuntime::new(options)?)
     } else if matches!(
         arch,
@@ -472,6 +497,9 @@ impl TextRuntime for ComputeTextRuntime {
     fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
         self.inner.validate_video_request(request)
     }
+    fn validate_video_generation(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.inner.validate_video_generation(request)
+    }
     fn generate(
         &mut self,
         request: &GenerationRequest,
@@ -559,12 +587,22 @@ fn audio_fingerprint(audio: &[Vec<f32>]) -> u64 {
 ///
 /// Samples `logits` with the server's single-token sampler and returns the
 /// id, or `None` when the eos / `im_end` stop ids are hit.
+///
+/// `counts` holds the tokens generated so far; the repetition penalty
+/// divides the logit of every one of them before the draw -- the same
+/// convention as the CLI (`ops::sampling::apply_repetition_penalty`), and the
+/// prompt is not counted.
 fn sample_step(
-    logits: &[f32],
+    logits: &mut [f32],
     temperature: f32,
+    repetition_penalty: f32,
+    counts: &std::collections::HashMap<u32, u32>,
     eos_id: Option<u32>,
     im_end_id: Option<u32>,
 ) -> Result<Option<u32>, String> {
+    if repetition_penalty != 1.0 && !counts.is_empty() {
+        crate::ops::sampling::apply_repetition_penalty(logits, counts, repetition_penalty);
+    }
     let id = sample_greedy_or_temperature(logits, temperature)?;
     if Some(id) == eos_id || Some(id) == im_end_id {
         return Ok(None);
@@ -1237,40 +1275,7 @@ impl Qwen3TextRuntime {
             crate::KvLifecycle::Ephemeral,
             self.options.compute,
         )?;
-        let options_qwen3 = crate::models::qwen3::Qwen3GenerateOptions {
-            max_new_tokens: request.max_new_tokens,
-            temperature: request.sampling.temperature,
-            prefill_batch_size: self.options.prefill_batch_size,
-        };
-        let mut text = String::new();
-        let mut finish = Finish::Limit;
-        // `generate_streaming_until` already owns the decode loop + sampler;
-        // we only translate its boolean callback into `TokenSink`.
-        let sink = &mut *sink;
-        let generation = session.generate_streaming_until(
-            input,
-            options_qwen3,
-            request.sampling.repetition_penalty,
-            |chunk: &str| {
-                if chunk.is_empty() {
-                    return true;
-                }
-                text.push_str(chunk);
-                sink.push_text(chunk) == Flow::Continue
-            },
-        )?;
-        // The closure cannot report `Cancelled` back, so infer it from the
-        // shortfall: fewer ids than requested plus a stopped sink implies a
-        // client-side stop. `Eos` vs `Limit` is not distinguishable here and
-        // stays `Limit` (the wire encoder only maps `Stop`/`Length` anyway).
-        if generation.token_ids.len() < request.max_new_tokens {
-            finish = Finish::Eos;
-        }
-        Ok(GeneratedText {
-            text,
-            token_ids: generation.token_ids.clone(),
-            finish,
-        })
+        session.generate_request(input, request, self.options.prefill_batch_size, sink)
     }
 }
 
@@ -1445,8 +1450,9 @@ impl Qwen3TextRuntime {
 
 pub struct HybridTextRuntime {
     compute: crate::compute::ComputePolicy,
+    resident: Option<(Box<resident::DecoderCache>, KvFormat)>,
     // A fresh session borrows the selected model mutably per request.
-    model: Mutex<crate::models::hybrid::HybridTextModel<'static>>,
+    model: Mutex<HybridTextModel<'static>>,
     _source: Arc<dyn TensorSource>,
     tokenizer: Arc<crate::core::tokenizer::BPETokenizer>,
     pool: Arc<crate::core::thread_pool::ComputePool>,
@@ -1468,7 +1474,63 @@ pub struct HybridTextRuntime {
     ngram_lookup: usize,
 }
 
+// With a DSpark sidecar, --mtp-draft is the sidecar's token budget.
+fn strict_mtp_target(arch: &str, source: &dyn TensorSource, sidecar: bool) -> bool {
+    arch == "qwen4exp" || (!sidecar && capabilities(source).strict_native_mtp)
+}
+
+// Speculative verification writes a full round of drafts and the target token
+// into the KV cache before it knows which tokens will be accepted.
+pub(super) fn draft_budget(
+    mtp: usize,
+    sidecar: bool,
+    ngram: usize,
+) -> Result<(usize, usize), String> {
+    let dspark = match (sidecar, mtp) {
+        (false, _) => 0,
+        (true, 0) => 8,
+        (true, n) => n,
+    };
+    let overhead = match mtp.max(dspark).max(ngram) {
+        0 => 0,
+        n => n.checked_add(1).ok_or("draft length overflow")?,
+    };
+    Ok((dspark, overhead))
+}
+
 impl HybridTextRuntime {
+    fn greedy_text_option(&self) -> Option<&'static str> {
+        if self.dspark.is_some() {
+            Some("--dspark-model")
+        } else if self.ngram_draft > 0 {
+            Some("--ngram-draft")
+        } else if self.mtp_draft > 0 && strict_mtp_target(&self.arch, self._source.as_ref(), false)
+        {
+            Some("--mtp-draft")
+        } else {
+            None
+        }
+    }
+
+    fn check_capacity(
+        &self,
+        prompt: usize,
+        generated: usize,
+        drafts: usize,
+    ) -> Result<usize, String> {
+        let capacity = prompt
+            .checked_add(generated)
+            .and_then(|length| length.checked_add(drafts))
+            .ok_or("context length overflow")?;
+        let limit = self.context_length();
+        if capacity > limit {
+            return Err(format!(
+                "request needs {capacity} tokens, exceeds context limit {limit}"
+            ));
+        }
+        Ok(capacity)
+    }
+
     pub fn new(options: RuntimeOptions) -> Result<Self, String> {
         options.compute.check_build()?;
         options
@@ -1477,13 +1539,8 @@ impl HybridTextRuntime {
         let _scope = options.compute.enter_legacy_scope();
         let source = options.source.clone();
         let arch = arch_of(&source);
-        if arch == crate::models::sensenova_loop::ARCH {
-            if let Some(mmproj) = &options.mmproj {
-                crate::models::sensenova_loop::validate_components(
-                    source.as_ref(),
-                    mmproj.as_ref(),
-                )?;
-            }
+        if let Some(mmproj) = &options.mmproj {
+            crate::app::media::validate_vision_pair(source.as_ref(), mmproj.as_ref())?;
         }
         // Validate the DSpark sidecar at construction: a file that is not a
         // DFlash/DSpark GGUF, or a target without the shared embedding
@@ -1499,28 +1556,60 @@ impl HybridTextRuntime {
             )
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
+        let resident = if crate::models::wall_brain::is_model(source.as_ref()) {
+            if options.mtp_draft != 0 || options.ngram_draft != 0 || options.dspark_model.is_some()
+            {
+                return Err("Wall-Brain does not include a speculative decoder".into());
+            }
+            crate::models::wall_brain::validate_components(
+                source.as_ref(),
+                &options.tokenizer,
+                options.mmproj.as_deref(),
+            )?;
+            Some((Box::<resident::DecoderCache>::default(), options.kv_format))
+        } else {
+            None
+        };
         let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
         // The ACE-Music package's loop starts from a per-position table whose
         // size is the cache's capacity.
         model.set_capacity(options.capacity_for(model.trunk().config.n_ctx));
-        if arch == "qwen4exp" && options.mtp_draft > 0 && !model.trunk().has_mtp_head() {
+        if options.mtp_draft > 0
+            && !model.trunk().has_mtp_head()
+            && strict_mtp_target(&arch, source.as_ref(), options.dspark_model.is_some())
+        {
             return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
         }
         if options.compute == crate::compute::ComputePolicy::Vulkan {
             let capacity = options.capacity_for(model.trunk().config.n_ctx);
-            crate::models::qwen35::trunk::HybridSession::new_with_compute(
-                &mut model,
-                capacity,
-                options.prefill_batch_size,
-                options.pool.clone(),
-                options.compute,
-            )?;
+            if let Some((cache, kv)) = &resident {
+                // A larger probe would be evicted before the first request. Long requests
+                // still get their full capacity in lease_decoder.
+                cache.lease(
+                    &mut model,
+                    &source,
+                    capacity.min(resident::MAX_IDLE_CAPACITY),
+                    options.prefill_batch_size,
+                    options.pool.clone(),
+                    options.compute,
+                    *kv,
+                    resident::Output::Logits,
+                )?;
+            } else {
+                crate::models::qwen35::trunk::HybridSession::new_with_compute(
+                    &mut model,
+                    capacity,
+                    options.prefill_batch_size,
+                    options.pool.clone(),
+                    options.compute,
+                )?;
+            }
         }
         // SAFETY: source outlives the runtime (see LlamaTextRuntime::new).
-        let model: crate::models::hybrid::HybridTextModel<'static> =
-            unsafe { std::mem::transmute(model) };
+        let model: HybridTextModel<'static> = unsafe { std::mem::transmute(model) };
         Ok(Self {
             compute: options.compute,
+            resident,
             model: Mutex::new(model),
             _source: source,
             tokenizer: options.tokenizer,
@@ -1535,6 +1624,115 @@ impl HybridTextRuntime {
             ngram_draft: options.ngram_draft,
             ngram_lookup: options.ngram_lookup,
         })
+    }
+
+    fn is_wall_brain(&self) -> bool {
+        crate::models::wall_brain::is_model(self._source.as_ref())
+    }
+
+    #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+    fn trace_submissions(&self) {
+        let name = "wall_brain.vulkan.submissions";
+        if crate::parity_trace::enabled(name) && self.is_wall_brain() {
+            let submits = self
+                .compute
+                .context()
+                .ok()
+                .flatten()
+                .map_or(0, |ctx| ctx.submission_count());
+            crate::parity_trace::report(crate::parity_trace::usize_values(
+                name,
+                &[1],
+                &[submits as usize],
+            ));
+        }
+    }
+
+    fn lease_decoder<'a>(
+        &'a self,
+        model: &'a mut HybridTextModel<'static>,
+        required: usize,
+    ) -> Result<resident::Lease<'a, 'static, HybridTextModel<'static>>, String> {
+        let (cache, kv) = self.resident.as_ref().ok_or("expected a plain decoder")?;
+        // Keep one device allocation across short chats and JEV, without reusing their prefixes.
+        let capacity = if self.compute == crate::compute::ComputePolicy::Cpu {
+            required
+        } else {
+            required.max(self.max_context.min(resident::MAX_IDLE_CAPACITY))
+        };
+        cache.lease(
+            model,
+            &self._source,
+            capacity,
+            self.prefill_batch_size,
+            self.pool.clone(),
+            self.compute,
+            *kv,
+            resident::Output::Logits,
+        )
+    }
+
+    fn media_plan(
+        &self,
+        ids: &[u32],
+        images: &[Vec<u8>],
+        video: Option<&crate::ops::generation_runtime::VideoInput>,
+        max_tokens: usize,
+    ) -> Result<crate::models::wall_brain::Plan, String> {
+        if (!images.is_empty() || video.is_some()) && self.mmproj.is_none() {
+            return Err("Wall-Brain media requires --mmproj".into());
+        }
+        let plan = crate::models::wall_brain::Plan::new(ids, images, video)?;
+        let capacity = plan
+            .ids
+            .len()
+            .checked_add(max_tokens)
+            .ok_or("context length overflow")?;
+        if capacity > self.context_length() {
+            return Err(format!(
+                "request needs {capacity} tokens, exceeds context limit {}",
+                self.context_length()
+            ));
+        }
+        Ok(plan)
+    }
+
+    fn prepare_prefill(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>, Vec<[usize; 4]>), String> {
+        if self.is_wall_brain() {
+            let video = request.video.as_deref();
+            let plan = self.media_plan(
+                &request.token_ids,
+                &request.images,
+                video,
+                request.max_new_tokens,
+            )?;
+            if !request.images.is_empty() || video.is_some() {
+                let projector = self.mmproj.as_deref().ok_or("missing --mmproj")?;
+                let projected = plan.encode(projector, &request.images, video, &self.pool)?;
+                let model = self.model.lock().map_err(|e| e.to_string())?;
+                return plan.prefill(model.trunk(), &projected);
+            }
+        } else if request.video.is_some() {
+            let ids = self.video_generation_ids(request)?;
+            let (ids, embeddings, positions) = self.prepare_video_prefill(request, ids)?;
+            return Ok((ids, Some(embeddings), positions));
+        } else {
+            self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
+        }
+        if request.images.is_empty() {
+            Ok((
+                request.token_ids.clone(),
+                None,
+                crate::models::qwen35::build_qwen35_positions(&request.token_ids, None, &[])?.0,
+            ))
+        } else {
+            let (ids, embeddings, positions) =
+                self.prepare_image_prefill(&request.token_ids, &request.images)?;
+            Ok((ids, Some(embeddings), positions))
+        }
     }
 }
 
@@ -1552,10 +1750,102 @@ impl TextRuntime for HybridTextRuntime {
     }
 
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
-        if self.arch == "qwen4exp" && self.mtp_draft > 0 && temperature != 0.0 {
-            return Err("--mtp-draft needs greedy decoding (temperature 0)".into());
+        if temperature != 0.0 {
+            if let Some(option) = self.greedy_text_option() {
+                return Err(format!("{option} needs greedy decoding (temperature 0)"));
+            }
         }
         Ok(())
+    }
+
+    fn preflight_prompt(
+        &self,
+        ids: &[u32],
+        images: &[Vec<u8>],
+        max_tokens: usize,
+    ) -> Result<Option<usize>, String> {
+        if self.is_wall_brain() {
+            let tokens = self.media_plan(ids, images, None, max_tokens)?.ids.len();
+            // A valid header can hide a truncated image. Reject it before starting SSE.
+            for bytes in images {
+                crate::app::media::decode_image_bytes(bytes)?;
+            }
+            return Ok(Some(tokens));
+        }
+        self.validate_request(ids, images, max_tokens)?;
+        Ok(None)
+    }
+
+    fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
+        if !self.is_wall_brain() {
+            return self.video_ids(request).map(|_| ());
+        }
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        self.media_plan(
+            &request.token_ids,
+            &request.images,
+            Some(video),
+            request.max_new_tokens,
+        )?;
+        Ok(())
+    }
+
+    fn validate_video_generation(&self, request: &GenerationRequest) -> Result<(), String> {
+        if self.is_wall_brain() {
+            self.validate_video_request(request)
+        } else {
+            self.video_generation_ids(request).map(|_| ())
+        }
+    }
+
+    fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+        let wall_brain = self.is_wall_brain();
+        if !wall_brain
+            && (request.video.is_none() || capabilities(self._source.as_ref()).video.is_none())
+        {
+            return Err("this text runtime does not support candidate scoring".into());
+        }
+        #[cfg(feature = "parity-trace")]
+        let _trace = wall_brain.then(crate::models::wall_brain::outer_trace_scope);
+        let _scope = self.compute.enter_legacy_scope();
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        let (ids, embeddings, positions) = if wall_brain {
+            self.prepare_prefill(request)?
+        } else {
+            // Scoring does not run a speculative decoder.
+            let ids = self.video_ids(request)?;
+            let (ids, embeddings, positions) = self.prepare_video_prefill(request, ids)?;
+            (ids, Some(embeddings), positions)
+        };
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        let mut model = self.model.lock().map_err(|e| e.to_string())?;
+        let mut session = self.lease_decoder(&mut model, ids.len())?;
+        #[cfg(feature = "parity-trace")]
+        if wall_brain {
+            crate::parity_trace::report(crate::parity_trace::usize_values(
+                "wall_brain.prefill_limit",
+                &[1],
+                &[session.capture_batch_size()],
+            ));
+        }
+        let logits = match embeddings {
+            Some(rows) => session.step(&rows, ids.len(), &positions),
+            None => session.step_with_tokens(&ids, &positions),
+        }?;
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        #[cfg(feature = "parity-trace")]
+        if wall_brain && crate::parity_trace::enabled("wall_brain.jev.logits") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint(
+                "wall_brain.jev.logits",
+                None,
+                &[logits.len()],
+                &logits,
+            ));
+        }
+        Ok(logits)
     }
 
     fn validate_request(
@@ -1564,10 +1854,15 @@ impl TextRuntime for HybridTextRuntime {
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<(), String> {
+        if self.is_wall_brain() {
+            return self
+                .media_plan(token_ids, images, None, max_new_tokens)
+                .map(|_| ());
+        }
         let mut prompt_len = token_ids.len();
         if !images.is_empty() {
-            if self.arch == "qwen4exp" && self.mtp_draft > 0 {
-                return Err("--mtp-draft needs a text-only prompt".into());
+            if let Some(option) = self.greedy_text_option() {
+                return Err(format!("{option} needs a text-only prompt"));
             }
             if self.compute == crate::compute::ComputePolicy::Vulkan
                 && !vulkan_allows_images(&self.arch)
@@ -1630,15 +1925,8 @@ impl TextRuntime for HybridTextRuntime {
             }
             .ok_or("context length overflow")?;
         }
-        let capacity = prompt_len
-            .checked_add(max_new_tokens)
-            .ok_or("context length overflow")?;
-        if capacity > self.context_length() {
-            return Err(format!(
-                "request needs {capacity} tokens, exceeds context limit {}",
-                self.context_length()
-            ));
-        }
+        let (_, overhead) = draft_budget(self.mtp_draft, self.dspark.is_some(), self.ngram_draft)?;
+        self.check_capacity(prompt_len, max_new_tokens, overhead)?;
         Ok(())
     }
 
@@ -1648,93 +1936,49 @@ impl TextRuntime for HybridTextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.compute.enter_legacy_scope();
-        self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
-        // A Qwen4 request must not silently fall back to plain decoding when
+        #[cfg(feature = "parity-trace")]
+        let _trace = self
+            .is_wall_brain()
+            .then(crate::models::wall_brain::outer_trace_scope);
+        // A required draft head must not silently fall back to plain decoding when
         // the server was started with --mtp-draft.
         self.validate_temperature(request.sampling.temperature)?;
         if self.arch == "qwen4exp" && self.mtp_draft > 0 && request.video.is_some() {
             return Err("--mtp-draft needs a text-only prompt".into());
         }
-        // Image path: expand the prompt with vision placeholders, inject the
-        // projected embeddings, and prefill through `session.step` (which takes
-        // embeddings rather than token ids). Mirrors the CLI multimodal path.
-        //
-        // NOTE: the embedding injection needs `&Qwen35Model`, but
-        // `Qwen35Session` needs `&mut Qwen35Model`, and the mutex is not
-        // reentrant — so the image preparation runs BEFORE the session borrow.
-        let (prefill_ids, prefill_embeddings, prefill_positions) = if request.images.is_empty() {
-            (
-                request.token_ids.clone(),
-                None,
-                crate::models::qwen35::build_qwen35_positions(&request.token_ids, None, &[])?.0,
-            )
-        } else {
-            self.prepare_image_prefill(&request.token_ids, &request.images)?
-        };
-        // The DSpark sidecar takes over drafting when one is attached: the
-        // per-round budget is the MTP count when both flags are set (the
-        // CLI's rule) and otherwise the DSpark block size default of 8,
-        // clamped by the sidecar's trained block size at draft time.
-        let dspark_drafts = if self.dspark.is_some() {
-            if self.mtp_draft > 0 {
-                self.mtp_draft
-            } else {
-                8
-            }
-        } else {
-            0
-        };
-        if dspark_drafts > 0 {
-            // The CLI's guards, as request-time errors: the sidecar embeds
-            // the prompt tokens itself through the target's embedding
-            // table, so an image prompt (whose rows are projected vision
-            // embeddings) cannot use it, and a sampled token would need a
-            // rejection scheme the sidecar path does not implement.
-            if !request.images.is_empty() {
-                return Err(
-                    "--dspark-model needs a text-only prompt: the vision path expands the \
-                     prompt into projected embedding rows"
-                        .into(),
-                );
-            }
-            if request.sampling.temperature > 0.0 {
-                return Err("--dspark-model needs greedy decoding (temperature 0)".into());
-            }
-        }
-        if self.ngram_draft > 0 {
-            // Same request-time guards as the DSpark path: the lookup works
-            // on token ids (an image prompt's rows are projected vision
-            // embeddings), and the verification is batched greedy.
-            if !request.images.is_empty() {
-                return Err(
-                    "--ngram-draft needs a text-only prompt: the vision path expands the \
-                     prompt into projected embedding rows"
-                        .into(),
-                );
-            }
-            if request.sampling.temperature > 0.0 {
-                return Err("--ngram-draft needs greedy decoding (temperature 0)".into());
-            }
-        }
-        // The speculative path writes the KV of the drafted tokens before it
-        // knows whether the target accepts them, so the cache needs room for
-        // one round of drafts on top of the committed tokens.
-        let mtp_overhead = if self.mtp_draft > 0 || dspark_drafts > 0 || self.ngram_draft > 0 {
-            self.mtp_draft.max(dspark_drafts).max(self.ngram_draft) + 1
-        } else {
-            0
-        };
-        let capacity = prefill_ids
-            .len()
-            .checked_add(request.max_new_tokens)
-            .and_then(|length| length.checked_add(mtp_overhead))
-            .ok_or("context length overflow")?;
-        if capacity > self.context_length() {
-            return Err(format!(
-                "request needs {capacity} tokens, exceeds context limit {}",
-                self.context_length()
+        // Prepare embeddings before locking the model for the session.
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        let (prefill_ids, prefill_embeddings, prefill_positions) = self.prepare_prefill(request)?;
+        #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+        self.trace_submissions();
+        #[cfg(feature = "parity-trace")]
+        if self.is_wall_brain() {
+            use crate::parity_trace::{report, token_ids, usize_values};
+            report(token_ids("wall_brain.prompt_ids", &prefill_ids));
+            report(usize_values(
+                "wall_brain.mrope_positions",
+                &[prefill_positions.len(), 4],
+                prefill_positions.as_flattened(),
             ));
         }
+        let (dspark_drafts, mtp_overhead) =
+            draft_budget(self.mtp_draft, self.dspark.is_some(), self.ngram_draft)?;
+        // The speculative paths decode inside the session, which has no
+        // repetition penalty of its own, so a penalty asked for here would
+        // be dropped without a word. Say so instead of ignoring it -- the
+        // same rule as the CLI.
+        if request.sampling.repetition_penalty != 1.0
+            && (self.mtp_draft > 0 || dspark_drafts > 0 || self.ngram_draft > 0)
+        {
+            return Err(
+                "--repetition-penalty is not supported with speculative decoding \
+                 (--mtp-draft / --dspark-model / --ngram-draft)"
+                    .into(),
+            );
+        }
+        let capacity =
+            self.check_capacity(prefill_ids.len(), request.max_new_tokens, mtp_overhead)?;
         let mut next_text_position = prefill_positions
             .iter()
             .flat_map(|p| &p[..3])
@@ -1754,8 +1998,12 @@ impl TextRuntime for HybridTextRuntime {
         // The same round may reject a draft, and the rollback replays the
         // recurrent state from the layers' projections, so the arena has to
         // hold those as well.
-        let mut session =
-            crate::models::qwen35::trunk::HybridSession::new_with_compute_and_row_logits(
+        let (mut lease, mut plain);
+        let session = if self.resident.is_some() {
+            lease = self.lease_decoder(&mut model, capacity)?;
+            &mut *lease
+        } else {
+            plain = crate::models::qwen35::trunk::HybridSession::new_with_compute_and_row_logits(
                 &mut *model,
                 capacity,
                 self.prefill_batch_size,
@@ -1764,12 +2012,26 @@ impl TextRuntime for HybridTextRuntime {
                 mtp_overhead,
                 dspark_drafts > 0 || self.mtp_draft > 0,
             )?;
+            &mut plain
+        };
+        #[cfg(feature = "parity-trace")]
+        if self.is_wall_brain() {
+            crate::parity_trace::report(crate::parity_trace::usize_values(
+                "wall_brain.prefill_limit",
+                &[1],
+                &[session.capture_batch_size()],
+            ));
+        }
         let eos_id = self.tokenizer.eos_id();
         let im_end_id = self.tokenizer.special_token_id("im_end");
         let mut decoder = self.tokenizer.streaming_decoder(false);
         let mut text = String::new();
         let mut token_ids = Vec::new();
         let mut finish = Finish::Limit;
+        // The repetition penalty counts the tokens generated so far; the
+        // prompt is not counted (the same convention as the CLI).
+        let mut penalty_counts: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
         // The speculative paths below commit several tokens per round, so
         // the one-token-at-a-time loop runs zero times when one is on.
         let mtp_enabled = self.mtp_draft > 0
@@ -1789,7 +2051,7 @@ impl TextRuntime for HybridTextRuntime {
                 next_text_position += 1;
             }
             let decode_positions = [[pos, pos, pos, 0]];
-            let logits = if step == 0 {
+            let mut logits = if step == 0 {
                 match &prefill_embeddings {
                     Some(embeddings) => {
                         if let Some((marker, media_token)) = ple_media {
@@ -1806,12 +2068,34 @@ impl TextRuntime for HybridTextRuntime {
             } else {
                 session.step_with_tokens(&token_ids[token_ids.len() - 1..], &decode_positions)?
             };
-            let Some(id) = sample_step(&logits, request.sampling.temperature, eos_id, im_end_id)?
+            #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+            self.trace_submissions();
+            #[cfg(feature = "parity-trace")]
+            if crate::parity_trace::enabled("wall_brain.logits") && self.is_wall_brain() {
+                crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                    "wall_brain.logits",
+                    None,
+                    Some(step),
+                    &[logits.len()],
+                    &logits,
+                ));
+            }
+            let Some(id) = sample_step(
+                &mut logits,
+                request.sampling.temperature,
+                request.sampling.repetition_penalty,
+                &penalty_counts,
+                eos_id,
+                im_end_id,
+            )?
             else {
                 finish = Finish::Eos;
                 break;
             };
             token_ids.push(id);
+            if request.sampling.repetition_penalty != 1.0 {
+                *penalty_counts.entry(id).or_insert(0) += 1;
+            }
             let chunk = decoder.push(id);
             if !chunk.is_empty() {
                 text.push_str(&chunk);
@@ -1960,6 +2244,13 @@ impl TextRuntime for HybridTextRuntime {
                     }
                 }
             }
+        }
+        #[cfg(feature = "parity-trace")]
+        if self.is_wall_brain() {
+            crate::parity_trace::report(crate::parity_trace::token_ids(
+                "wall_brain.greedy_token_ids",
+                &token_ids,
+            ));
         }
         let tail = decoder.finish();
         if !tail.is_empty() && finish != Finish::Cancelled {
@@ -2408,12 +2699,26 @@ mod tests {
         );
     }
 
+    struct Source(std::collections::HashMap<String, crate::core::tensor::MetaValue>);
+    impl super::TensorSource for Source {
+        fn metadata(&self, key: &str) -> Option<&crate::core::tensor::MetaValue> {
+            self.0.get(key)
+        }
+        fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
+            None
+        }
+        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+            panic!("preflight must not run inference")
+        }
+    }
+
     fn tiny_hybrid_runtime(arch: &str, max_context: usize) -> super::HybridTextRuntime {
         use super::*;
         let mut model = crate::models::qwen35::trunk::tests::tiny_dense_session_model();
         model.config.n_ctx = 64;
         HybridTextRuntime {
             compute: crate::compute::ComputePolicy::Cpu,
+            resident: None,
             model: Mutex::new(crate::models::hybrid::HybridTextModel::Qwen35(model)),
             _source: Arc::new(StubSource),
             tokenizer: Arc::new(stub_tokenizer()),
@@ -2430,22 +2735,101 @@ mod tests {
         }
     }
 
+    fn tiny_wall_brain_runtime() -> super::HybridTextRuntime {
+        use super::*;
+        use crate::core::tensor::MetaValue;
+        use crate::models::qwen3::trunk::tests::MapTensorSource;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 8);
+        runtime._source = Arc::new(MapTensorSource {
+            metadata: [
+                (
+                    "general.architecture".into(),
+                    MetaValue::String("qwen35".into()),
+                ),
+                (
+                    "wall_brain.source_revision".into(),
+                    MetaValue::String("test".into()),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        runtime.resident = Some((Box::default(), KvFormat::F32));
+        runtime
+    }
+
+    #[test]
+    fn wall_brain_scoring_starts_with_fresh_state_after_a_different_prompt() {
+        use super::*;
+        let mut runtime = tiny_wall_brain_runtime();
+        let a = GenerationRequest::new(vec![0, 1, 0], 1);
+        let b = GenerationRequest::new(vec![7, 7], 1);
+        let first = runtime.logits(&a).unwrap();
+        let second = runtime.logits(&b).unwrap();
+        let again = runtime.logits(&a).unwrap();
+        assert!(first.iter().zip(&second).any(|(a, b)| (a - b).abs() > 1e-5));
+        assert_eq!(first.len(), again.len());
+        assert!(first.iter().zip(again).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    #[test]
+    fn wall_brain_preflight_requires_matching_media_and_context() {
+        use super::*;
+        let mut runtime = tiny_wall_brain_runtime();
+        assert_eq!(runtime.preflight_prompt(&[1, 2], &[], 6).unwrap(), Some(2));
+        assert!(runtime
+            .preflight_prompt(&[1, 2], &[], 7)
+            .unwrap_err()
+            .contains("context"));
+        assert!(runtime.preflight_prompt(&[248056], &[], 2).is_err());
+        assert!(runtime.preflight_prompt(&[248057], &[], 2).is_err());
+        assert!(runtime
+            .preflight_prompt(&[248056], &[vec![1]], 2)
+            .unwrap_err()
+            .contains("--mmproj"));
+
+        runtime.mmproj = Some(Arc::new(StubSource));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(64, 64)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut bytes = png.into_inner();
+        assert_eq!(
+            runtime
+                .preflight_prompt(&[248056], std::slice::from_ref(&bytes), 2)
+                .unwrap(),
+            Some(4)
+        );
+        bytes.truncate(48);
+        assert!(runtime.preflight_prompt(&[248056], &[bytes], 2).is_err());
+    }
+
+    #[test]
+    fn cli_request_checks_the_loaded_runtime_before_generation() {
+        use crate::app::text::cli_generation_request;
+        let runtime = tiny_hybrid_runtime("qwen35", 64);
+        let mut cli = CliOptions {
+            temperature: Some(0.75),
+            repetition_penalty: Some(1.2),
+            max_tokens: Some(7),
+            ..cli_defaults()
+        };
+        let request = cli_generation_request(vec![1], &cli, &runtime).unwrap();
+        assert_eq!(request.max_new_tokens, 7);
+        assert_eq!(request.sampling.temperature, 0.75);
+        assert_eq!(request.sampling.repetition_penalty, 1.2);
+        assert_eq!(request.sampling.seed, None);
+        cli.seed = Some(0);
+        assert_eq!(
+            cli_generation_request(vec![1], &cli, &runtime).unwrap_err(),
+            "--seed is not supported by qwen35"
+        );
+    }
+
     #[test]
     fn sophon_preflight_counts_image_tokens_before_inference() {
         use super::*;
         use crate::core::tensor::{MetaValue, MetaValueType};
-        struct Source(std::collections::HashMap<String, MetaValue>);
-        impl TensorSource for Source {
-            fn metadata(&self, key: &str) -> Option<&MetaValue> {
-                self.0.get(key)
-            }
-            fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
-                None
-            }
-            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
-                panic!("preflight must not run inference")
-            }
-        }
         let tokenizer = Arc::new(stub_tokenizer());
         let pool = Arc::new(crate::core::thread_pool::ComputePool::new(1));
         let source = Arc::new(Source(
@@ -2572,6 +2956,86 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_without_video_keeps_its_scoring_and_video_errors() {
+        use super::*;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 64);
+        let request = GenerationRequest::new(vec![0], 1);
+        assert_eq!(
+            runtime.logits(&request).unwrap_err(),
+            "this text runtime does not support candidate scoring"
+        );
+        assert_eq!(
+            runtime.validate_video_request(&request).unwrap_err(),
+            "this text runtime does not support video input"
+        );
+    }
+
+    #[test]
+    fn unimerge_mtp_rejects_fallback_before_streaming() {
+        use super::*;
+        use crate::core::tensor::MetaValue;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 64);
+        runtime.mtp_draft = 2;
+        runtime.validate_temperature(0.7).unwrap();
+        runtime._source = Arc::new(Source(
+            [
+                (
+                    "general.architecture".into(),
+                    MetaValue::String("qwen35".into()),
+                ),
+                (
+                    "general.name".into(),
+                    MetaValue::String("UniMerge-Qwen3.5-2B-General-10in1".into()),
+                ),
+            ]
+            .into(),
+        ));
+        for (mtp, ngram, sidecar, available) in [
+            (2, 0, false, 41),
+            (0, 2, false, 41),
+            (0, 0, true, 35),
+            (2, 0, true, 41),
+        ] {
+            runtime.mtp_draft = mtp;
+            runtime.ngram_draft = ngram;
+            runtime.dspark = sidecar.then(|| Arc::new(StubSource) as Arc<dyn TensorSource>);
+            runtime.validate_temperature(0.0).unwrap();
+            assert!(runtime.validate_temperature(0.7).is_err());
+            assert!(runtime
+                .preflight_prompt(&[0], &[Vec::new()], 1)
+                .unwrap_err()
+                .contains("text-only"));
+            runtime.preflight_prompt(&[0; 20], &[], available).unwrap();
+            assert!(runtime
+                .preflight_prompt(&[0; 20], &[], available + 1)
+                .unwrap_err()
+                .contains("65 tokens"));
+        }
+        runtime.dspark = None;
+        runtime.mtp_draft = usize::MAX;
+        assert!(runtime.preflight_prompt(&[0], &[], 1).is_err());
+        runtime.mtp_draft = 2;
+        runtime.max_context = 5;
+
+        runtime.mmproj = Some(Arc::new(StubSource));
+        let marker = runtime.tokenizer.special_token_id("video_pad").unwrap();
+        let mut request = GenerationRequest::new(vec![marker], 1);
+        request.video = Some(Arc::new(crate::ops::generation_runtime::VideoInput {
+            frames: vec![image::RgbImage::new(64, 64); 2],
+            timestamps: vec![0.25],
+        }));
+        let runtime = ComputeTextRuntime {
+            policy: runtime.compute,
+            inner: Box::new(runtime),
+        };
+        runtime.validate_video_request(&request).unwrap();
+        assert!(runtime
+            .validate_video_generation(&request)
+            .unwrap_err()
+            .contains("text-only"));
+    }
+
+    #[test]
     fn qwen4_mtp_rejects_media_and_sampling_before_inference() {
         use super::*;
         let mut runtime = tiny_hybrid_runtime("qwen4exp", 64);
@@ -2608,6 +3072,60 @@ mod tests {
             .generate(&request, &mut sink)
             .unwrap_err()
             .contains("exceeds context limit 3"));
+    }
+
+    /// The repetition penalty reaches the hybrid sampler: the token that was
+    /// generated wins without the penalty and loses with it.
+    ///
+    /// The penalty counts the tokens generated so far -- the prompt is not
+    /// counted, the same convention as the CLI.
+    #[test]
+    fn the_repetition_penalty_moves_the_pick_on_fixed_logits() {
+        use super::*;
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 1u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_step(&mut logits, 0.0, 1.0, &counts, None, None).unwrap(),
+            Some(1)
+        );
+        // 1.0 / 4 = 0.25, so the runner-up (0.5) wins.
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_step(&mut logits, 0.0, 4.0, &counts, None, None).unwrap(),
+            Some(2)
+        );
+    }
+
+    /// The default penalty (1.0) leaves the pick alone.
+    #[test]
+    fn the_default_repetition_penalty_is_a_no_op() {
+        use super::*;
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(1u32, 3u32);
+        let mut logits = [0.25f32, 1.0, 0.5];
+        assert_eq!(
+            sample_step(&mut logits, 0.0, 1.0, &counts, None, None).unwrap(),
+            Some(1)
+        );
+    }
+
+    /// The speculative paths decode inside the session, which has no
+    /// repetition penalty of its own, so a penalty asked for there must be
+    /// rejected instead of being dropped silently.
+    #[test]
+    fn a_repetition_penalty_is_rejected_on_the_speculative_paths() {
+        use super::*;
+        let mut runtime = tiny_hybrid_runtime("qwen35", 64);
+        runtime.mtp_draft = 2;
+        let mut request = GenerationRequest::new(vec![0, 1], 2);
+        request.sampling.repetition_penalty = 2.0;
+        let mut sink = crate::ops::generation_runtime::CollectSink::default();
+        assert_eq!(
+            runtime.generate(&request, &mut sink).unwrap_err(),
+            "--repetition-penalty is not supported with speculative decoding \
+             (--mtp-draft / --dspark-model / --ngram-draft)"
+        );
     }
 
     #[test]
@@ -2769,16 +3287,26 @@ mod tests {
                 "tokenizer.ggml.tokens".to_string(),
                 crate::core::tensor::MetaValue::Array(
                     crate::core::tensor::MetaValueType::String,
-                    ["u", "s", "e", "r", "\u{010a}", "H", "i", "<|image_pad|>"]
-                        .map(|v| crate::core::tensor::MetaValue::String(v.into()))
-                        .to_vec(),
+                    [
+                        "u",
+                        "s",
+                        "e",
+                        "r",
+                        "\u{010a}",
+                        "H",
+                        "i",
+                        "<|image_pad|>",
+                        "<|video_pad|>",
+                    ]
+                    .map(|v| crate::core::tensor::MetaValue::String(v.into()))
+                    .to_vec(),
                 ),
             ),
             (
                 "tokenizer.ggml.token_type".to_string(),
                 crate::core::tensor::MetaValue::Array(
                     crate::core::tensor::MetaValueType::Uint32,
-                    [1u32, 1, 1, 1, 1, 1, 1, 3]
+                    [1u32, 1, 1, 1, 1, 1, 1, 3, 3]
                         .map(crate::core::tensor::MetaValue::Uint32)
                         .to_vec(),
                 ),
@@ -2795,7 +3323,59 @@ mod tests {
     }
 }
 
+type HybridVisionPrefill = (Vec<u32>, Vec<f32>, Vec<[usize; 4]>);
+
 impl HybridTextRuntime {
+    fn video_generation_ids(&self, request: &GenerationRequest) -> Result<Vec<u32>, String> {
+        if self.mtp_draft > 0 || self.dspark.is_some() || self.ngram_draft > 0 {
+            return Err("speculative decoding requires a text-only prompt".into());
+        }
+        self.video_ids(request)
+    }
+
+    fn video_processor(&self) -> Result<crate::models::hybrid::VideoProcessor, String> {
+        capabilities(self._source.as_ref())
+            .video
+            .ok_or_else(|| "this text runtime does not support video input".into())
+    }
+
+    fn video_ids(&self, request: &GenerationRequest) -> Result<Vec<u32>, String> {
+        let processor = self.video_processor()?;
+        if self.mmproj.is_none() {
+            return Err("video input requires --mmproj with the vision component".into());
+        }
+        if !request.images.is_empty() {
+            return Err("video requires one clip without images".into());
+        }
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        (processor.validate)(video, MAX_VISION_TOKENS)?;
+        let ids = crate::models::sophon_realtime::video::expand_ids(
+            &self.tokenizer,
+            &request.token_ids,
+            video,
+        )?;
+        // Scoring needs only prefill, even on a server configured with a draft head.
+        self.check_capacity(ids.len(), request.max_new_tokens, 0)?;
+        Ok(ids)
+    }
+
+    fn prepare_video_prefill(
+        &self,
+        request: &GenerationRequest,
+        ids: Vec<u32>,
+    ) -> Result<HybridVisionPrefill, String> {
+        let pad = self
+            .tokenizer
+            .special_token_id("video_pad")
+            .ok_or("missing video_pad")?;
+        let (grids, projected) = (self.video_processor()?.encode)(
+            self.mmproj.as_deref().ok_or("missing video projector")?,
+            request.video.as_deref().ok_or("missing video input")?,
+            &self.pool,
+        )?;
+        self.vision_prefill(ids, pad, &grids, &projected)
+    }
+
     /// Encode the request's images and expand the prompt for vision prefill.
     ///
     /// Returns `(ids, embeddings, positions)`: `ids` is the prompt with
@@ -2812,7 +3392,7 @@ impl HybridTextRuntime {
         &self,
         prompt_ids: &[u32],
         images: &[Vec<u8>],
-    ) -> Result<(Vec<u32>, Option<Vec<f32>>, Vec<[usize; 4]>), String> {
+    ) -> Result<HybridVisionPrefill, String> {
         let _cpu = (self.arch == crate::models::sensenova_loop::ARCH)
             .then(|| crate::compute::ComputePolicy::Cpu.enter_legacy_scope());
         // The caller must NOT hold the model lock: we take it here for the
@@ -2821,14 +3401,6 @@ impl HybridTextRuntime {
             "image input requires a vision projector; start the server with --mmproj <path>"
                 .to_string()
         })?;
-        let n_embd = self
-            .model
-            .lock()
-            .map(|model| model.trunk().config.n_embd)
-            .unwrap_or(0);
-        if n_embd == 0 {
-            return Err("Qwen3.5 config has n_embd = 0".into());
-        }
         let image_pad = self
             .tokenizer
             .special_token_id("image_pad")
@@ -2921,9 +3493,19 @@ impl HybridTextRuntime {
             ids
         };
 
+        self.vision_prefill(ids, image_pad, &grids, &projected)
+    }
+
+    fn vision_prefill(
+        &self,
+        ids: Vec<u32>,
+        pad: u32,
+        grids: &[crate::models::qwen35::vision::VisionGrid],
+        projected: &[f32],
+    ) -> Result<HybridVisionPrefill, String> {
         // 3. m-rope positions over the expanded ids.
         let (positions, _next) =
-            crate::models::qwen35::build_qwen35_positions(&ids, Some(image_pad), &grids)?;
+            crate::models::qwen35::build_qwen35_positions(&ids, Some(pad), grids)?;
 
         // 4. Inject the vision projections over the placeholders.
         let prompt_i32: Vec<i32> = ids
@@ -2932,15 +3514,19 @@ impl HybridTextRuntime {
             .map(|id| i32::try_from(id).map_err(|_| format!("Token ID {id} exceeds i32")))
             .collect::<Result<_, _>>()?;
         let model = self.model.lock().map_err(|e| e.to_string())?;
+        let n_embd = model.trunk().config.n_embd;
+        if n_embd == 0 {
+            return Err("Qwen3.5 config has n_embd = 0".into());
+        }
         let embeddings = crate::app::text::vision::inject_vision_embeddings(
             model.trunk(),
             &prompt_i32,
-            Some(i32::try_from(image_pad).map_err(|_| "image_pad exceeds i32")?),
-            &projected,
-            n_vis_total,
+            Some(i32::try_from(pad).map_err(|_| "vision pad exceeds i32")?),
+            projected,
+            grids.iter().map(|grid| grid.token_count()).sum(),
             n_embd,
         )?;
         drop(model);
-        Ok((ids, Some(embeddings), positions))
+        Ok((ids, embeddings, positions))
     }
 }

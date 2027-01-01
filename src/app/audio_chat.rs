@@ -1,5 +1,6 @@
 //! Audio conversation entry points share the model's prepared-input and decoder path.
 
+use super::media::video::Profile;
 use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::BPETokenizer;
 use crate::ops::generation_runtime::{GenerationRequest, StdoutSink};
@@ -24,14 +25,23 @@ impl Media<'_> {
 }
 
 pub(crate) fn user_prompt(
-    arch: &str,
+    profile: Profile,
     prompt: &str,
     audios: usize,
     images: usize,
     video: Option<&VideoInput>,
 ) -> Result<String, String> {
-    if arch == crate::models::edgeinstant::ARCH {
+    if profile == Profile::MiniCpmO {
+        return crate::models::minicpmo::user_prompt(prompt, audios, images, video.is_some());
+    }
+    if profile == Profile::EdgeInstant {
         return crate::models::edgeinstant::user_prompt(prompt, audios, images, video);
+    }
+    if profile == Profile::WallBrain {
+        if audios != 0 {
+            return Err("this model does not accept audio".into());
+        }
+        return crate::models::wall_brain::user_prompt(prompt, images, video);
     }
     let user = crate::models::sophon_realtime::audio::prompt_text(prompt, audios);
     if let Some(video) = video {
@@ -44,7 +54,7 @@ pub(crate) fn user_prompt(
 }
 
 fn media_prompt(
-    arch: &str,
+    profile: Profile,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
     media: Media<'_>,
@@ -56,7 +66,7 @@ fn media_prompt(
         template,
         Some(system),
         &user_prompt(
-            arch,
+            profile,
             payload,
             media.audio.len(),
             media.images.len(),
@@ -67,7 +77,7 @@ fn media_prompt(
 }
 
 fn score_prompt(
-    arch: &str,
+    profile: Profile,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
     media: Media<'_>,
@@ -75,7 +85,7 @@ fn score_prompt(
     question: &super::jev::single::PreparedQuestion,
 ) -> Result<Vec<u32>, String> {
     media_prompt(
-        arch,
+        profile,
         tokenizer,
         template,
         media,
@@ -85,7 +95,7 @@ fn score_prompt(
 }
 
 fn grouped_prompt(
-    arch: &str,
+    profile: Profile,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
     media: Media<'_>,
@@ -93,7 +103,7 @@ fn grouped_prompt(
     question: &super::jev::types::PreparedGroupedQuestion,
 ) -> Result<Vec<u32>, String> {
     media_prompt(
-        arch,
+        profile,
         tokenizer,
         template,
         media,
@@ -117,6 +127,7 @@ fn validate_media_request(
 }
 
 struct MediaScorer<'a> {
+    profile: Profile,
     runtime: &'a mut dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &'a BPETokenizer,
     template: &'a crate::prompt::jinja::JinjaChatTemplate,
@@ -153,7 +164,7 @@ impl super::jev::single::JevScorer for MediaScorer<'_> {
         q: &super::jev::single::PreparedQuestion,
     ) -> Result<(Vec<char>, Vec<u32>), String> {
         let ids = score_prompt(
-            self.runtime.arch(),
+            self.profile,
             self.tokenizer,
             self.template,
             self.media,
@@ -181,7 +192,7 @@ impl super::jev::grouped::JevGroupedScorer for MediaScorer<'_> {
         q: &super::jev::types::PreparedGroupedQuestion,
     ) -> Result<(Vec<Vec<char>>, Vec<u32>), String> {
         let ids = grouped_prompt(
-            self.runtime.arch(),
+            self.profile,
             self.tokenizer,
             self.template,
             self.media,
@@ -198,6 +209,7 @@ impl super::jev::grouped::JevGroupedScorer for MediaScorer<'_> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_score(
+    profile: Profile,
     runtime: &dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
@@ -208,14 +220,7 @@ pub(crate) fn validate_score(
 ) -> Result<(), String> {
     super::jev::single::verify_label_tokens_single(tokenizer)?;
     for question in super::jev::prepare_jev_questions(questions, positive)? {
-        let ids = score_prompt(
-            runtime.arch(),
-            tokenizer,
-            template,
-            media,
-            context,
-            &question,
-        )?;
+        let ids = score_prompt(profile, tokenizer, template, media, context, &question)?;
         validate_media_request(runtime, ids, media)?;
     }
     Ok(())
@@ -223,6 +228,7 @@ pub(crate) fn validate_score(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score(
+    profile: Profile,
     runtime: &mut dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
@@ -238,6 +244,7 @@ pub(crate) fn score(
         &prepared,
         true,
         &mut MediaScorer {
+            profile,
             runtime,
             tokenizer,
             template,
@@ -248,6 +255,7 @@ pub(crate) fn score(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_grouped_score(
+    profile: Profile,
     runtime: &dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
@@ -258,14 +266,7 @@ pub(crate) fn validate_grouped_score(
 ) -> Result<(), String> {
     super::jev::single::verify_label_tokens_single(tokenizer)?;
     for question in super::jev::prepare_jev_grouped_questions(questions, mode)? {
-        let ids = grouped_prompt(
-            runtime.arch(),
-            tokenizer,
-            template,
-            media,
-            context,
-            &question,
-        )?;
+        let ids = grouped_prompt(profile, tokenizer, template, media, context, &question)?;
         validate_media_request(runtime, ids, media)?;
     }
     Ok(())
@@ -273,6 +274,7 @@ pub(crate) fn validate_grouped_score(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_grouped(
+    profile: Profile,
     source: Arc<dyn TensorSource>,
     runtime: &mut dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
@@ -290,6 +292,7 @@ pub(crate) fn score_grouped(
         &prepared,
         true,
         &mut MediaScorer {
+            profile,
             runtime,
             tokenizer,
             template,
@@ -332,12 +335,24 @@ pub(crate) fn open_voice(
     crate::models::edgeinstant::Voice::new(opts, weights.into())
 }
 
+fn cli_thinking(arch: &str, options: &super::CliOptions) -> Option<bool> {
+    if arch == "qwen35" {
+        // The checkpoint's template distinguishes an omitted flag from --no-thinking.
+        return options.thinking;
+    }
+    Some(
+        (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
+            && options.thinking.unwrap_or(false),
+    )
+}
+
 pub fn run_cli(
     source: Arc<dyn TensorSource>,
     options: &super::CliOptions,
     threads: usize,
 ) -> Result<(), String> {
     let arch = super::arch_of(source.as_ref());
+    let profile = Profile::for_model(source.as_ref(), &arch);
     let audio = options
         .audio
         .as_deref()
@@ -346,12 +361,14 @@ pub fn run_cli(
     let video = options
         .video
         .as_deref()
-        .map(|path| super::media::video::decode(path, &arch))
+        .map(|path| super::media::video::decode(path, profile))
         .transpose()?
         .map(Arc::new);
     let images = options
-        .image
+        .previous_images
         .iter()
+        .filter(|_| crate::models::wall_brain::is_model(source.as_ref()))
+        .chain(options.image.iter())
         .map(|path| std::fs::read(path).map_err(|e| format!("image: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
     let open_mmproj = |component: &std::path::Path| {
@@ -381,7 +398,15 @@ pub fn run_cli(
             .with_max_context(options.effective_max_context())
             .with_mmproj(mmproj)
             .with_audio_mmproj(audio_mmproj);
+    let omni = if crate::models::minicpmo::matches(source.as_ref()) && options.tts_model.is_some() {
+        Some(super::minicpmo::load(runtime_options.clone(), options)?)
+    } else {
+        None
+    };
     if options.duplex {
+        if let Some(engine) = omni {
+            return super::duplex::minicpmo::stdio(engine, options);
+        }
         let path = options
             .edgeinstant_voice
             .as_deref()
@@ -394,39 +419,95 @@ pub fn run_cli(
         file: options.chat_template_file.clone(),
     };
     let (max_tokens, temperature) = super::resolve_cli_generation_options(options);
-    let prompt = user_prompt(
-        &arch,
-        options.prompt.as_deref().unwrap_or_default(),
-        usize::from(audio.is_some()),
-        images.len(),
-        video.as_deref(),
-    )?;
-    let mut request = request(
-        source.as_ref(),
-        &tokenizer,
-        &template,
-        &prompt,
-        Some(
-            (options.video.is_some() || arch == crate::models::edgeinstant::ARCH)
-                && options.thinking.unwrap_or(false),
-        ),
-        max_tokens,
-        temperature,
-    )?;
-    request.sampling.repetition_penalty = options.effective_repetition_penalty();
-    if arch == crate::models::edgeinstant::ARCH {
-        if prompt.is_empty() && !options.jev {
-            return Err("EdgeInstant requires a prompt or media".into());
-        }
-        super::text::apply_ranked_sampling(
-            &mut request,
-            options,
-            crate::models::edgeinstant::RANKED_SAMPLING,
-            &arch,
+    // Plain readings use literal text and their own MiniCPM-o conditioning template.
+    let build_request = || -> Result<GenerationRequest, String> {
+        let prompt = user_prompt(
+            profile,
+            options.prompt.as_deref().unwrap_or_default(),
+            usize::from(audio.is_some()),
+            images.len(),
+            video.as_deref(),
         )?;
+        let mut request = request(
+            source.as_ref(),
+            &tokenizer,
+            &template,
+            &prompt,
+            cli_thinking(&arch, options),
+            max_tokens,
+            temperature,
+        )?;
+        request.sampling.repetition_penalty = options.effective_repetition_penalty();
+        if arch == crate::models::edgeinstant::ARCH {
+            if prompt.is_empty() && !options.jev {
+                return Err("EdgeInstant requires a prompt or media".into());
+            }
+            super::text::apply_ranked_sampling(
+                &mut request,
+                options,
+                crate::models::edgeinstant::RANKED_SAMPLING,
+                &arch,
+            )?;
+        }
+        request.images = images;
+        request.video = video;
+        Ok(request)
+    };
+    if let Some(engine) = omni {
+        let _scope = engine.compute.enter_legacy_scope();
+        let out = options
+            .out
+            .as_deref()
+            .ok_or("MiniCPM-o speech requires --out <wav>")?;
+        let reference = super::minicpmo::read_reference(options)?;
+        let seed = super::minicpmo::seed(options)?;
+        let mut samples = Vec::new();
+        let mut emit = |chunk: &[f32]| {
+            samples.extend_from_slice(chunk);
+            Ok(())
+        };
+        if options.tts {
+            let limit = options.max_tokens.unwrap_or(2048);
+            let count = engine.synthesize(
+                options.prompt.as_deref().unwrap_or_default(),
+                reference.as_deref(),
+                options.temperature.unwrap_or(0.8),
+                seed,
+                limit,
+                &|| false,
+                &mut emit,
+            )?;
+            if count == limit {
+                eprintln!("MiniCPM-o reached the speech code limit ({limit}). The recording may be truncated.")
+            }
+        } else {
+            let mut request = build_request()?;
+            request.sampling.seed = Some(seed);
+            let images = request
+                .images
+                .iter()
+                .map(|b| super::media::decode_image_bytes(b))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut clips = audio.into_iter().collect();
+            engine.prepare_reply(&mut request, &mut clips, reference.as_deref())?;
+            engine.reply(
+                &request,
+                &clips,
+                &images,
+                reference.as_deref(),
+                &mut StdoutSink,
+                &|| false,
+                &mut emit,
+            )?;
+            println!();
+        }
+        if samples.is_empty() {
+            return Err("MiniCPM-o generated no speech".into());
+        }
+        let wav = crate::format::wav::encode_wav_pcm16_channels(&samples, 24000, 1)?;
+        return super::write_output_atomically(out, &wav, false);
     }
-    request.images = images;
-    request.video = video;
+    let request = build_request()?;
     let mut speech = if let Some(path) = options.tts_model.as_deref() {
         super::tts::validate_tag_speech_options(options)?;
         let codec = options
@@ -501,6 +582,7 @@ pub fn run_cli(
                 positive,
             } => {
                 let results = score(
+                    profile,
                     runtime.as_mut(),
                     &tokenizer,
                     &template,
@@ -531,6 +613,7 @@ pub fn run_cli(
                 mode,
             } => {
                 let results = score_grouped(
+                    profile,
                     source.clone(),
                     runtime.as_mut(),
                     &tokenizer,
@@ -582,6 +665,21 @@ pub fn run_cli(
 mod tests {
     use super::*;
     use crate::ops::generation_runtime::{GeneratedText, TextRuntime, TokenSink};
+
+    #[test]
+    fn wall_brain_preserves_the_templates_default_thinking_mode() {
+        for thinking in [None, Some(false), Some(true)] {
+            let options = crate::app::CliOptions {
+                thinking,
+                ..Default::default()
+            };
+            assert_eq!(cli_thinking("qwen35", &options), thinking);
+            assert_eq!(
+                cli_thinking(crate::models::edgeinstant::ARCH, &options),
+                Some(thinking.unwrap_or(false))
+            );
+        }
+    }
 
     #[test]
     fn grouped_audio_scoring_preserves_media_and_normalizes_each_group() {
@@ -666,6 +764,7 @@ mod tests {
             ],
         }];
         let result = score_grouped(
+            Profile::Sophon,
             Arc::new(Source),
             &mut Audio(&tokenizer),
             &tokenizer,
@@ -753,6 +852,7 @@ mod tests {
             options: vec!["one".into(), "two".into()],
         }];
         let result = score(
+            Profile::Sophon,
             &mut Mock(&tokenizer, false),
             &tokenizer,
             &template,
@@ -769,6 +869,7 @@ mod tests {
         assert_eq!(result[0].choice_label.as_deref(), Some("B"));
         assert!((result[0].probabilities[1] - 0.7310586).abs() < 1e-6);
         let image_result = score(
+            Profile::Sophon,
             &mut Mock(&tokenizer, false),
             &tokenizer,
             &template,
@@ -784,6 +885,7 @@ mod tests {
         .unwrap();
         assert_eq!(image_result[0].probabilities, result[0].probabilities);
         assert!(score(
+            Profile::Sophon,
             &mut Mock(&tokenizer, true),
             &tokenizer,
             &template,

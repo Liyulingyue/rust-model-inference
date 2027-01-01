@@ -159,7 +159,7 @@ fn dory_q5_reference_trace() {
 #[test]
 #[ignore = "requires the real Q5_K_M GGUF"]
 fn dory_q5_prefill_chunking_and_reset() {
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let model = DoryModel::from_source(source().expect("set RMI_DORY_Q5_MODEL"), 4).unwrap();
     let tokens = [22177, 1897, 1429];
     for kv in [KvFormat::F32, KvFormat::F16] {
@@ -189,7 +189,7 @@ fn dory_q5_vulkan_executes_and_matches_cpu() {
     use rust_model_inference::compute::ComputePolicy;
     assert!(std::env::var_os("RMI_PARITY_TRACE").is_none());
     assert!(std::env::var_os("RMI_SCALAR").is_none());
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let model = DoryModel::from_source(source().expect("set RMI_DORY_Q5_MODEL"), 4).unwrap();
     for kv in [KvFormat::F32, KvFormat::F16] {
         let mut gpu = model
@@ -239,7 +239,7 @@ fn assert_numerically_aligned(actual: &[f32], expected: &[f32]) {
 #[ignore = "requires the real GGUF and hardware Vulkan"]
 fn dory_batched_modes_and_packed_kv() {
     use rust_model_inference::compute::ComputePolicy;
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let mut model = DoryModel::from_source(source().expect("set RMI_DORY_Q5_MODEL"), 4).unwrap();
     model.config.sliding_window = 2;
     let tokens: Vec<u32> = (0..35).map(|i| [22177, 1897, 1429][i % 3]).collect();
@@ -288,7 +288,7 @@ fn dory_batched_modes_and_packed_kv() {
 #[ignore = "requires the real GGUF and hardware Vulkan"]
 fn dory_reset_rebuilds_changed_config() {
     use rust_model_inference::compute::ComputePolicy;
-    rust_model_inference::ops::enable_gpu();
+    let _device = rust_model_inference::ops::enable_gpu_for_this_thread();
     let mut model = DoryModel::from_source(source().expect("set RMI_DORY_Q5_MODEL"), 4).unwrap();
     model.config.recurrent_kv_cache_mode = "last_loop".into();
     let mut gpu = model

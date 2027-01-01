@@ -24,6 +24,8 @@ shared int input_q8[256];
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
     uint slot = gl_WorkGroupID.z % pc.group_count;
+    // Dense projections can use the spare expert slot for blockwise reduction.
+    bool blockwise = pc.expert_count == 0u && pc.expert_slot == 1u;
     uint expert_slot = pc.expert_slot;
     bool per_slot_activation = expert_slot == 0xfffffffeu;
     bool all_expert_slots = expert_slot >= 0xfffffffeu;
@@ -139,11 +141,13 @@ void main() {
             // four classes do: class i is lane i plus lane i+4. Every
             // architecture's CPU kernel does this, so the shader has one form
             // and no architecture switch.
+            int main_dot = 0;
             for (uint position_class = 0u; position_class < 4u; ++position_class) {
                 int class_sum = partial[position_class] + partial[position_class + 4u];
                 // The CPU kernel uses a fused multiply-add for the main
                 // term, so the shader has to use one too.
-                sums[position_class] = fma(float(class_sum), factor, sums[position_class]);
+                if (blockwise) main_dot += class_sum;
+                else sums[position_class] = fma(float(class_sum), factor, sums[position_class]);
             }
             int minimum_dot = 0;
             for (uint lane = 0u; lane < 4u; lane++) minimum_dot += minimum_partial[lane];
@@ -151,7 +155,7 @@ void main() {
             // addition on the CPU side, so it must not be fused here.
             precise float minimum_factor = -q5_min * q8_scale;
             precise float minimum_term = minimum_factor * float(minimum_dot);
-            correction = correction + minimum_term;
+            correction = correction + (blockwise ? fma(factor, float(main_dot), minimum_term) : minimum_term);
         }
         barrier();
     }

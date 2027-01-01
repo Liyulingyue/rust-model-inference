@@ -290,6 +290,8 @@ pub fn run_jev_cli(
     n_threads: usize,
 ) -> Result<(), String> {
     super::validate_options(options)?;
+    // Native decision engines bypass the text architecture check in main.
+    options.report_jev_device_path(None);
     if options.jev_multi
         && options
             .jev_questions

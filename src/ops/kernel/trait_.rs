@@ -21,7 +21,14 @@ pub trait Kernel: Send + Sync {
     /// Kernels without an F16 contract retain their normal path.
     fn use_f32_activation(&mut self) {}
 
-    /// Whether prepared F16 projections keep their input in F32.
+    /// Ask the kernel for an input-ordered FMA reduction on batched
+    /// projections. Kernels that support it keep the activation in F32 and
+    /// accumulate a batch in the input order; single-vector decode keeps the
+    /// native dot. The default does nothing, so a kernel that never asks
+    /// keeps its own reduction.
+    fn prefer_ordered_batches(&mut self) {}
+
+    /// Whether an F16 or packed projection opts into F32 inputs.
     fn keeps_f32_activation(&self) -> bool {
         false
     }
@@ -157,6 +164,20 @@ pub trait Kernel: Send + Sync {
     /// uses a different reduction order (F32, Q8_0) override this so a
     /// model that wants bit-exact oracle parity can opt in without changing
     /// the arithmetic contract for every other model.
+    ///
+    /// A kernel **without** a ggml variant inherits this default, which is
+    /// the repository's own arithmetic -- the name says which entry point
+    /// it is, not what every implementation does. A kernel that *has* one
+    /// overrides this (the F32, Q8_0 and F16 kernels do): the F16 kernel's
+    /// override rounds the activation to F16 the way llama.cpp does, and it
+    /// has no production caller -- the Jina v5 Omni audio tower was its
+    /// user, and that tower measured the alignment to be worth nothing
+    /// (relative L2 1.6e-3, cosine 0.9999987) and went back to the
+    /// repository's arithmetic. That measurement is a property of *that
+    /// tower*, not of the capability: a model whose pinned oracle is
+    /// bit-exact needs the upstream rounding, so the entry stays with its
+    /// contract pinned by a test
+    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill).
     fn forward_prepared_ggml(
         &self,
         input_f32: &[f32],
@@ -233,10 +254,12 @@ pub trait Kernel: Send + Sync {
     /// `[row_start, row_end)` in ONE call, reusing each weight row across
     /// tokens (L2 panel blocking) instead of re-streaming the weight matrix
     /// once per token. `input` is token-major `n_tokens × n_in`; `output` is
-    /// `n_tokens × n_out`. The per-(row, token) values must be bit-identical
-    /// to the per-token path — only the loop order changes. Returns false
-    /// when the kernel has no tiled path; the caller keeps its per-token
-    /// loop.
+    /// `n_tokens × n_out`. Unless the kernel was asked for an ordered
+    /// reduction, the per-(row, token) values must be bit-identical to the
+    /// per-token path — only the loop order changes. An ordered kernel keeps
+    /// the input order of the dot on purpose, so its batched values may
+    /// differ from the per-token path in the last bits.
+    /// Return false for the per-token loop.
     fn forward_batched_rows(
         &self,
         _input: &[f32],

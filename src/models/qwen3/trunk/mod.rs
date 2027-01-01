@@ -31,7 +31,7 @@ pub mod tests;
 pub mod util;
 pub mod weights;
 
-pub use config::{Qwen3Config, Qwen3Rope};
+pub use config::{Qwen3Config, Qwen3Rope, Qwen3VlSwitches};
 pub use forward::{
     run_shared_inference, text_encode, text_encode_with_audio, Qwen3GenerateOptions,
     Qwen3Generation, Qwen3Input,

@@ -1,0 +1,18 @@
+雨停之后，维修员带着一块新的记录板走进车站。他先检查门口的指示灯，再把墙上时钟的读数与随身携带的计时器相比较。两个数字相差三秒。昨天下午还有人报告说，显示屏有时会跳过一行。不知道问题出在哪里，他决定先把每一次刷新和相应的传感器数据写到文件里，等晚班结束后再和同事一起检查。
+The station has three platforms and a single waiting room. Every weekday, a local train arrives at twelve minutes past the hour, followed by a freight train at half past. On Sundays the service is less frequent, so passengers often check the timetable before leaving home. A small cafe next to the ticket office offers hot drinks and sandwiches. Its windows face the river and the bridge that carries the tracks across the valley.
+Suppose a box contains four red balls and six green balls. We draw two balls one at a time, without replacement. The chance that the first ball is red is four tenths. Given that outcome, three of the nine remaining balls are red. Thus the probability that both balls are red is (4/10) * (3/9), or 2/15. To find the probability of drawing at least one green ball, subtract this result from one.
+一个常见的做法是先把数据按照日期分组，然后计算每组的平均值。只有在每天的样本数完全相同时，直接对这些平均值再次取平均才等价于对全部样本求平均。缺失的数据要单独标记。例如传感器断电时，一段没有采样记录的时间不能当作温度为零。报告应同时列出温度范围、有效样本数量和缺失的时段。
+A function that finds the first occurrence of a value in a sorted array can use a half-open interval. At the start, the left boundary is zero and the right boundary is the length of the array. The following implementation also works when the input is empty.
+
+def lower_bound(items, target):
+    left, right = 0, len(items)
+    while left < right:
+        middle = (left + right) // 2
+        if items[middle] < target:
+            left = middle + 1
+        else:
+            right = middle
+    return left
+
+To decide whether an exact match exists, check that the result is smaller than the length of the array before reading the corresponding element.
+这个算法只依赖相邻元素之间的顺序关系。如果输入数组中有重复值，返回的位置会指向第一次出现的位置。在使用前，可以先用三个简单例子进行检查，一个空数组，一个只有相同元素的数组，以及一个严格递增的数组。

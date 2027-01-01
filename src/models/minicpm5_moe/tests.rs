@@ -239,7 +239,7 @@ fn tiny_model_layers(layers: usize) -> Source {
 }
 
 #[cfg(target_endian = "little")]
-pub(super) fn runtime_options(
+pub(crate) fn runtime_options(
     threads: usize,
     top_p: Option<f64>,
 ) -> crate::app::text::RuntimeOptions {
@@ -248,6 +248,10 @@ pub(super) fn runtime_options(
 
     let mut source = tiny_model();
     source.metadata.extend([
+        (
+            "tokenizer.chat_template".into(),
+            MetaValue::String("{{ messages[0].content }}".into()),
+        ),
         (
             "tokenizer.ggml.model".into(),
             MetaValue::String("gpt2".into()),
@@ -451,6 +455,10 @@ fn expert_window_reuses_one_layer_without_leaking_ranks_or_kv() {
             budget,
         )
         .unwrap();
+        // The first session caches the windowed storage policy; the second
+        // inherits it even though its own budget would keep all experts.
+        assert_eq!(gpu.expert_window_slots(), Some(model.config.selected));
+        assert!(model.config.selected < model.config.experts);
         let mut base = 0;
         for chunk in [&[0, 3, 1][..], &[4, 2][..], &[6][..]] {
             let expected = cpu.prefill(chunk).unwrap();

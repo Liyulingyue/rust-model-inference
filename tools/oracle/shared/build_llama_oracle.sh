@@ -43,34 +43,31 @@ fi
 # so a divergence can be attributed to the engine instead of to the oracle.
 # `tools/oracle/nanbeige/build_oracle.sh` always builds the scalar one,
 # because Nanbeige's own contract is a bit-exact comparison.
-scalar_flags=""
+#
+# The switch itself, and the flag set that goes with it, live in
+# `tools/oracle/shared/scalar_oracle.sh` -- one place, so the builders
+# cannot drift apart (the reasoning about `-U__SSE2__` lives in
+# `tools/oracle/shared/scalar_sse2.py`).
 case "${RMI_ORACLE_SCALAR:-0}" in
-    1) scalar_flags="-DGGML_RMI_NO_SSE2" ;;
-    0) ;;
+    1) mode=scalar ;;
+    0) mode=default ;;
     *) echo "RMI_ORACLE_SCALAR must be 0 or 1" >&2; exit 2 ;;
 esac
-python3 - "$llama_dir" "$scalar_flags" <<'PY'
-import sys
-from pathlib import Path
-
-llama_dir = Path(sys.argv[1])
-enable = len(sys.argv) > 2 and sys.argv[2]
-for rel in ("ggml/src/ggml-cpu/vec.h", "ggml/src/ggml-cpu/vec.cpp"):
-    path = llama_dir / rel
-    text = path.read_text()
-    marked = "(defined(__SSE2__) && !defined(GGML_RMI_NO_SSE2))"
-    if enable:
-        if "GGML_RMI_NO_SSE2" in text:
-            continue
-        if "defined(__SSE2__)" not in text:
-            raise SystemExit(f"{rel}: no __SSE2__ guard to switch off")
-        text = text.replace("defined(__SSE2__)", marked)
-    else:
-        if marked not in text:
-            continue
-        text = text.replace(marked, "defined(__SSE2__)")
-    path.write_text(text)
-PY
+scalar_flags=$(sh "$script_dir/scalar_oracle.sh" "$llama_dir" "$mode")
+if [ "$mode" = scalar ]; then
+    flags=$(printf '%s\n' "$scalar_flags" | sed -n '1p;2p' | tr '\n' ' ')
+    isa=$(printf '%s\n' "$scalar_flags" | sed -n 3p)
+else
+    # The default build is the SSE2 oracle the recorded baselines were taken
+    # against, so it keeps the SSE2 layer (the source switch is undone) and
+    # keeps ggml's vector backends off -- the comparison is not against an
+    # AVX2 kernel, but it is against an SSE2 one.
+    flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off"
+    isa="-DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF"
+    isa="$isa -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF"
+    isa="$isa -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF"
+fi
+isa="$isa -DGGML_CPU_ALL_VARIANTS=OFF"
 
 # `GGML_NATIVE=OFF` on its own is NOT enough to get a scalar oracle.
 #
@@ -98,8 +95,8 @@ PY
 # `RMI_ORACLE_SCALAR=1` switches off in the source (see above).
 cmake -S "$llama_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ $scalar_flags -ffp-contract=off" \
-    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ $scalar_flags -ffp-contract=off" \
+    -DCMAKE_C_FLAGS="$flags" \
+    -DCMAKE_CXX_FLAGS="$flags" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_ACCELERATE=OFF \
     -DGGML_BLAS=OFF \
@@ -108,17 +105,7 @@ cmake -S "$llama_dir" -B "$build_dir" \
     -DGGML_METAL=OFF \
     -DGGML_NATIVE=OFF \
     -DGGML_OPENMP=OFF \
-    -DGGML_AVX=OFF \
-    -DGGML_AVX2=OFF \
-    -DGGML_FMA=OFF \
-    -DGGML_F16C=OFF \
-    -DGGML_AVX512=OFF \
-    -DGGML_AVX512_VBMI=OFF \
-    -DGGML_AVX512_VNNI=OFF \
-    -DGGML_AVX512_BF16=OFF \
-    -DGGML_AVX_VNNI=OFF \
-    -DGGML_AMX=OFF \
-    -DGGML_CPU_ALL_VARIANTS=OFF \
+    $isa \
     -DLLAMA_BUILD_SERVER=OFF \
     -DLLAMA_BUILD_TESTS=OFF
 cmake --build "$build_dir" --target llama-eval-callback --parallel "${RMI_BUILD_JOBS:-4}"

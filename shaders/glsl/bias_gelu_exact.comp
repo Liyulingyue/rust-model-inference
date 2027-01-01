@@ -1,0 +1,88 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : enable
+
+// The bias + GELU of the audio tower, transcription of the host's arithmetic.
+//
+// x = value + bias (in f32), then `0.5 * x * (1 + erf(x / sqrt(2)))`.  The
+// host's `gelu_erf_exact` evaluates erf by a Chebyshev polynomial instead of
+// libc's `erff`:
+//
+//   erf(z) = z * P(z^2),  t = z^2,  u = t / 8 - 1 in [-1, 1] for |z| <= 4
+//
+// P is fitted to 60-digit arithmetic (degree 22, error < 1e-12 in double),
+// and Clenshaw's recurrence is evaluated in f64 without fused multiply-add
+// -- glibc's and the UCRT's `erff` differ by up to 4 ULP on 60% of the
+// inputs, and the Q8_0 activation quantization turns a one-ULP difference
+// into a flipped int8 byte (TODO-146).  For |z| >= 4 the f32 erf is
+// exactly +/-1, so the polynomial covers the whole range the f32 result
+// can distinguish.
+//
+// The arithmetic order is the host's, written out; `precise` keeps the
+// compiler from reassociating or contracting it.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint activation_word;
+    uint bias_word;
+    uint width;
+} pc;
+
+const double ERF_CHEBYSHEV[23] = double[23](
+    0.4859129569028633lf,
+    -0.34540785500494997lf,
+    0.1618291012136459lf,
+    -0.07648275610550863lf,
+    0.03466993680050726lf,
+    -0.014811864147814713lf,
+    0.005922937956231756lf,
+    -0.0022118406588100457lf,
+    0.0007714154278400461lf,
+    -0.00025159658780943604lf,
+    7.688658221065151e-05lf,
+    -2.2065495939030223e-05lf,
+    5.961274041201154e-06lf,
+    -1.5197750710262567e-06lf,
+    3.664930431843165e-07lf,
+    -8.378998360434231e-08lf,
+    1.820144856110073e-08lf,
+    -3.764477759276426e-09lf,
+    7.427369502339985e-10lf,
+    -1.4005549140850963e-10lf,
+    2.530025981785802e-11lf,
+    -4.492783538429882e-12lf,
+    7.276313779763726e-13lf
+);
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint column = group * 64u + gl_LocalInvocationID.x;
+    if (column >= pc.width) return;
+    uint index = pc.activation_word + gl_WorkGroupID.z * pc.width + column;
+    precise float x = arena.data[index] + arena.data[pc.bias_word + column];
+
+    precise float z = x * 0.7071067811865476;
+    precise float erf;
+    if (z >= 4.0) {
+        erf = 1.0;
+    } else if (z <= -4.0) {
+        erf = -1.0;
+    } else {
+        precise double dz = double(z);
+        precise double t = dz * dz;
+        precise double u = t * 0.125lf - 1.0lf;
+        precise double b1 = 0.0lf;
+        precise double b2 = 0.0lf;
+        for (int i = 22; i >= 1; i--) {
+            precise double b0 = ((2.0lf * u) * b1 - b2) + ERF_CHEBYSHEV[i];
+            b2 = b1;
+            b1 = b0;
+        }
+        precise double sum = (u * b1 - b2) + ERF_CHEBYSHEV[0];
+        erf = float(dz * sum);
+    }
+    precise float half_x = 0.5 * x;
+    precise float one_plus = 1.0 + erf;
+    arena.data[index] = half_x * one_plus;
+}

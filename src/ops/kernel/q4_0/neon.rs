@@ -1,27 +1,52 @@
 //! Q4_0 NEON (aarch64) matmul kernel.
 //!
 //! 32-element blocks, 18-byte layout (2-byte F16 scale + 16-byte nibbles).
-//! Strategy mirrors the AVX2 kernel in `avx2.rs`:
-//!  1. Load the 16 packed nibble bytes as two `uint8x16_t` lanes.
-//!  2. Compute `corrected_dot = sum(nibble * input) - 8 * sum(input)` via
-//!     `vdotq_u32` (u8 × i8 → u32 madd-of-pairs) on the interleaved
-//!     `low | (high << 8)` representation.
-//!  3. Per-block: `acc = vfmaq_f32(d_v * scale_v, dc_v, acc)` then hsum.
-//!
-//! `vdotq_u32` is the ARMv8.4-A "UDOT" instruction. Most aarch64
-//! machines we target (M1/M2, Graviton 3+, Apple A14+, Ampere Altra)
-//! implement it. For CPUs without UDOT we fall through to the scalar
-//! path in `mod.rs::forward_prequantized`, which already uses
-//! `matmul_q4_0_scalar_range`.
-//!
-//! **Precision contract**: identical to AVX2 (≤ 1 ULP drift vs scalar).
-//! Same computation: corrected dot product computed via the
-//! `nib_total - 8 * sum_input` algebraic identity so we never materialise
-//! `(nibble - 8)` per element.
+//! Both paths use signed SDOT. The single row subtracts the zero-point
+//! correction after summing. Four rows share pre-centered nibbles.
 
 #![cfg(target_arch = "aarch64")]
 
 use crate::ops::f16_to_f32;
+
+/// Four exact integer dots share one unpacked weight block. Center the
+/// nibbles once so each activation row needs only two signed dot products.
+#[target_feature(enable = "neon,dotprod")]
+pub(super) unsafe fn dots4(packed: &[u8], input: &[u8], stride: usize) -> [i32; 4] {
+    use std::arch::aarch64::*;
+
+    let bytes = vld1q_u8(packed[..16].as_ptr());
+    let offset = vdupq_n_u8(8);
+    let lo = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(bytes, vdupq_n_u8(15)), offset));
+    let hi = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(bytes, 4), offset));
+    let mut dots = [0; 4];
+    for (row, dot) in dots.iter_mut().enumerate() {
+        let x = input[row * stride..][..32].as_ptr().cast::<i8>();
+        let sum = vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(x));
+        *dot = vaddvq_s32(vdotq_s32(sum, hi, vld1q_s8(x.add(16))));
+    }
+    dots
+}
+
+#[test]
+fn four_row_dots_cover_both_nibbles_and_signed_extremes() {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return;
+    }
+    let input: [u8; 4 * 64] = std::array::from_fn(|i| (i as u8).wrapping_mul(31));
+    for byte in 0..=255u8 {
+        let packed = [byte; 16];
+        let expected = std::array::from_fn(|r| {
+            (0..32)
+                .map(|i| {
+                    let q = if i < 16 { byte & 15 } else { byte >> 4 };
+                    (i32::from(q) - 8) * i32::from(input[r * 64 + i] as i8)
+                })
+                .sum::<i32>()
+        });
+        // SAFETY: dotprod was checked above, and the four rows contain 32 bytes each.
+        assert_eq!(unsafe { dots4(&packed, &input, 64) }, expected);
+    }
+}
 
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn matmul_q4_0_vs_q8_0_neon(

@@ -404,6 +404,7 @@ impl ExpertExecutor {
             &mut commands,
             layer_bindings,
             cfg,
+            cfg.experts,
             rows,
             !self.weights.warm.load(Ordering::Relaxed),
         )?;
@@ -461,6 +462,7 @@ impl Layout {
         commands: &mut TokenCommands<'_>,
         layer_bindings: &ExpertLayerBindings,
         cfg: &Config,
+        expert_slots: usize,
         rows: usize,
         split_cold_projections: bool,
     ) -> Result<(), VulkanError> {
@@ -478,7 +480,7 @@ impl Layout {
         }
         let selection = ExpertSelection {
             ids: self.ids,
-            count: cfg.experts,
+            count: expert_slots,
             used: cfg.selected,
             slot: 0,
         };
