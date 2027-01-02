@@ -153,10 +153,9 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2027-01-02 (D3.1 Nano follow-up, MiniMax-H3 and Majorana 1): `tools/` holds 139 test files and the script
+    # Re-measured 2027-01-02 (D3.1 Nano follow-up, MiniMax-H3 and Majorana 1):
+    # `tools/` holds 139 test files and the script
     # covers all 139 of them. `scripts/tools_test_audit.py --check` is the
-    # gate that keeps it that way: a new test file under `tools/` that
-    # nobody adds to the list would otherwise never run.
     # gate that keeps it that way: a new test file under `tools/` that
     # nobody adds to the list would otherwise never run.
     #
