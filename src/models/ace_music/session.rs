@@ -439,8 +439,11 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
                         // of squares; the trunk's default floors the norm
                         // with it (llama.cpp's formula).
                         Some(super::upstream_l2_norm),
+                        // The parity trace needs the recurrent layer's
+                        // nodes; the trace is inert without its environment
+                        // variable.
                         #[cfg(feature = "parity-trace")]
-                        false,
+                        true,
                     )?
                 } else {
                     trunk.forward_dense_attn_layer_with(
@@ -460,7 +463,7 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
                         None,
                         false,
                         #[cfg(feature = "parity-trace")]
-                        false,
+                        true,
                     )
                 };
                 crate::ops::vec_add_into(&output, &mut hidden);
