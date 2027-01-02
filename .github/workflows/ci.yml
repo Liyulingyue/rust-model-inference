@@ -420,6 +420,31 @@ jobs:
       - name: The oracle builders use the shared scalar switch
         run: python3 scripts/oracle_scalar_audit.py --check
 
+  msrv:
+    name: MSRV build
+    # `Cargo.toml` declares `rust-version`, and nothing ever checked that
+    # number against reality: it said 1.85 while the crate needed 1.87 (its
+    # own code, `is_multiple_of`), 1.88 (the dependency set, `icu_* 2.3`)
+    # and 1.89 (the AVX-512 and AMX intrinsics, which were unstable before
+    # that -- 238 `E0658` errors on 1.88). A consumer on an old toolchain
+    # therefore got hundreds of confusing errors instead of cargo's
+    # "requires rustc 1.89", and the published 0.1.0 carries exactly that
+    # wrong number.
+    #
+    # This job builds the crate with precisely the declared version, so the
+    # declaration cannot drift away from the code again: changing
+    # `rust-version` means changing the toolchain below in the same commit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The version is spelled out here instead of being taken from the
+      # toolchain action's tag, so it can be compared with `Cargo.toml` by
+      # eye.
+      - name: Install the declared minimum toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Build the crate with the declared minimum version
+        run: cargo +1.89.0 check --locked --all-targets
+
   x86:
     name: x86 dispatch regressions
     # Ubuntu 26.04's loader requires F16C; this job also runs with it masked.
