@@ -281,25 +281,8 @@ fn recurrent_ssm_projection_timings() {
         let bindings = ops.bind_buffers(&buffers).unwrap();
         let median_us = median_dispatch_us(context, |commands| {
             ops.record_qwen35_recurrent_ssm_layout(
-                commands,
-                bindings,
-                q,
-                k,
-                v,
-                gate,
-                beta,
-                alpha,
-                output,
-                state,
-                0,
-                1,
-                K_HEADS,
-                V_HEADS,
-                DIM,
-                1e-6,
-                rows,
-                false,
-                false,
+                commands, bindings, q, k, v, gate, beta, alpha, output, state, 0, 1, K_HEADS,
+                V_HEADS, DIM, 1e-6, rows, false, false,
             )
             .unwrap();
         });
@@ -456,10 +439,8 @@ fn dispatch_cost_against_the_arena_size() {
             commands.submit_and_wait().unwrap();
             arenas.push((arena_mb, Box::new(ops), bindings));
         }
-        let mut samples: Vec<(u64, Vec<f64>)> = arenas
-            .iter()
-            .map(|(mb, _, _)| (*mb, Vec::new()))
-            .collect();
+        let mut samples: Vec<(u64, Vec<f64>)> =
+            arenas.iter().map(|(mb, _, _)| (*mb, Vec::new())).collect();
         for _ in 0..ROUNDS {
             for (index, (_, ops, bindings)) in arenas.iter().enumerate() {
                 let (push, ordinary) = super::matmul_rows_push(
