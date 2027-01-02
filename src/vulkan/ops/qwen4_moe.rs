@@ -1865,6 +1865,7 @@ mod tests {
             n_ff_exp: expert_ff,
             n_ff_shexp: 0,
             weights_scale: 1.0,
+            reference_arithmetic: true,
         };
         let pool = crate::ComputePool::new(16);
         let mut expected = vec![0.0f32; rows * width];
@@ -2302,6 +2303,7 @@ mod tests {
             n_ff_exp: expert_ff,
             n_ff_shexp: 0,
             weights_scale: 1.0,
+            reference_arithmetic: true,
         };
         let pool = crate::ComputePool::new(16);
         let mut host_logits = vec![0.0f32; experts];

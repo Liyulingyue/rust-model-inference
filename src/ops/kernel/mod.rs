@@ -564,6 +564,122 @@ impl PreparedRows {
     }
 }
 
+/// One output row of a prepared projection in a multi-projection CPU dispatch.
+pub(crate) struct PreparedMatmulJob<'weight, 'tensor, 'prepared, 'input, 'output> {
+    pub(crate) weight: &'weight Weight<'tensor>,
+    pub(crate) prepared: &'prepared PreparedRows,
+    pub(crate) input: &'input [f32],
+    pub(crate) row: usize,
+    pub(crate) output: &'output mut [f32],
+}
+
+#[derive(Clone, Copy)]
+struct PreparedJobPtr<'weight, 'tensor, 'prepared, 'input> {
+    weight: &'weight Weight<'tensor>,
+    input: &'input [f32],
+    q8: &'prepared [u8],
+    scales: &'prepared [f32],
+    q8k: &'prepared [crate::ops::quant::BlockQ8K],
+    output: *mut f32,
+}
+
+/// Run independent single-row projections through one CPU pool dispatch.
+///
+/// The kernels still receive the same prepared activation bytes and the same
+/// row partition as [`PreparedRows::matmul_group`]. Grouping the projections
+/// only removes the per-projection thread-pool hand-off; it does not change a
+/// dot product or its accumulation order. GPU offload is deliberately left to
+/// the caller's existing grouped path.
+pub(crate) fn matmul_prepared_jobs(
+    jobs: &mut [PreparedMatmulJob<'_, '_, '_, '_, '_>],
+    pool: &crate::core::thread_pool::ComputePool,
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut prepared_jobs = Vec::with_capacity(jobs.len());
+    for job in jobs.iter_mut() {
+        let prepared = job.prepared;
+        if prepared.dequant {
+            return Err("prepared job dispatch requires quantized activations".into());
+        }
+        if prepared.rows == 0 || prepared.n_in == 0 || job.row >= prepared.rows {
+            return Err("prepared job row is outside the prepared activation".into());
+        }
+        if job.weight.n_in != prepared.n_in {
+            return Err("prepared job input width does not match weight".into());
+        }
+        if (job.weight.needs_q8_0_activation() && !prepared.need_q8)
+            || (job.weight.uses_q8_k() && !prepared.need_q8k)
+        {
+            return Err("prepared job activation format does not match weight".into());
+        }
+        let input_len = prepared
+            .rows
+            .checked_mul(prepared.n_in)
+            .ok_or("prepared job input shape overflow")?;
+        if job.input.len() != input_len {
+            return Err("prepared job input shape mismatch".into());
+        }
+        if job.output.len() != job.weight.n_out {
+            return Err("prepared job output shape mismatch".into());
+        }
+
+        let n_in = prepared.n_in;
+        let q8_blocks = n_in.div_ceil(32);
+        let q8k_blocks = n_in / crate::ops::quant::QK_K;
+        let row = job.row;
+        let q8 = if prepared.need_q8 {
+            &prepared.q8[row * n_in..(row + 1) * n_in]
+        } else {
+            &[][..]
+        };
+        let scales = if prepared.need_q8 {
+            &prepared.scales[row * q8_blocks..(row + 1) * q8_blocks]
+        } else {
+            &[][..]
+        };
+        let q8k = if prepared.need_q8k {
+            &prepared.q8k[row * q8k_blocks..(row + 1) * q8k_blocks]
+        } else {
+            &[][..]
+        };
+        prepared_jobs.push(PreparedJobPtr {
+            weight: job.weight,
+            input: &job.input[row * n_in..(row + 1) * n_in],
+            q8,
+            scales,
+            q8k,
+            output: job.output.as_mut_ptr(),
+        });
+    }
+
+    #[cfg(feature = "vulkan")]
+    let _cpu_scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+    pool.compute(|ith, nth| {
+        for job in &prepared_jobs {
+            let n_out = job.weight.n_out;
+            // SAFETY: every output was validated to be one row of `n_out`
+            // values, and each worker writes only its kernel-defined row
+            // partition. This is the audited alias pattern of
+            // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §4.
+            let output = unsafe { std::slice::from_raw_parts_mut(job.output, n_out) };
+            job.weight.kernel.forward_prepared(
+                job.input,
+                job.q8,
+                job.scales,
+                (!job.q8k.is_empty()).then_some(job.q8k),
+                output,
+                job.weight.n_in,
+                n_out,
+                ith,
+                nth,
+            );
+        }
+    });
+    Ok(())
+}
+
 /// A model weight whose concrete kernel is selected once at load time.
 ///
 /// The kernel retains the borrowed GGUF bytes, so wrapping a

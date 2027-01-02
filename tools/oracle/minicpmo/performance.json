@@ -679,5 +679,332 @@
         "static_upload_bytes": 356866112
       }
     ]
+  },
+  "minicpmo_5_5": {
+    "date": "2027-01-01",
+    "host": "Apple M3 Max",
+    "os": "27.3",
+    "threads": 8,
+    "context": 512,
+    "weights": "Q4_K_M",
+    "build": "release-fast with --features vulkan",
+    "metric": "single CLI wall time including startup and device initialization, seconds",
+    "notes": "One process per entry; F32 KV unless noted; background load varied. HTTP and WebSocket smoke used CPU with F16 KV.",
+    "cli": [
+      {
+        "capability": "text",
+        "cpu": 17.93,
+        "auto": 68.9,
+        "vulkan": 118.57,
+        "result": "five primes; F32 GPU prints a numbered list while CPU prints one line"
+      },
+      {
+        "capability": "image",
+        "cpu": 27.25,
+        "auto": 48.66,
+        "vulkan": 100.77,
+        "result": "Red"
+      },
+      {
+        "capability": "audio",
+        "cpu": 10.64,
+        "auto": 61.88,
+        "vulkan": 112.95,
+        "result": "transcript of the fixed Mandarin question"
+      },
+      {
+        "capability": "tts",
+        "cpu": 27.74,
+        "auto": 62.67,
+        "vulkan": 67.5,
+        "wav_bytes": {
+          "cpu": 178604,
+          "auto": 145964,
+          "vulkan": 145964
+        },
+        "result": "24 kHz mono WAV, 96-code budget"
+      },
+      {
+        "capability": "duplex",
+        "cpu": 22.98,
+        "auto": 59.66,
+        "vulkan": 71.24,
+        "actions": ["listen", "listen", "listen", "speak"],
+        "text": {
+          "cpu": "你好，我是",
+          "auto": "你好，我",
+          "vulkan": "你好，我"
+        }
+      },
+      {
+        "capability": "duplex_frame",
+        "cpu": 39.36,
+        "auto": 54.74,
+        "vulkan": 88.22,
+        "actions": ["listen", "listen", "listen", "speak"],
+        "text": {
+          "cpu": "你好，我是",
+          "auto": "你好，我",
+          "vulkan": "你好，我"
+        }
+      }
+    ],
+    "kv_f16": {
+      "text": {
+        "cpu": 4.79,
+        "auto": 56.31,
+        "vulkan": 115.27
+      },
+      "duplex": {
+        "cpu": 12.8,
+        "auto": 66.63,
+        "vulkan": 67.4,
+        "text": {
+          "cpu": "你好，我",
+          "auto": "你好，我",
+          "vulkan": "你好，我"
+        }
+      }
+    },
+    "http_f16_cpu": {
+      "chat_text_s": 19.74,
+      "chat_image_s": 23.79,
+      "video_chat_s": 17.31,
+      "audio_chat_s": 9.87,
+      "audio_chat_speak_s": 15.73,
+      "audio_chat_speak_audio_bytes": 124844,
+      "audio_chat_speak_codes": 61,
+      "audio_speech_s": 4.59,
+      "audio_speech_wav_bytes": 32684,
+      "jev_image_s": 23.15,
+      "jev_image_probability_a": 0.9999985694885254
+    },
+    "same_load_reference": {
+      "date": "2027-01-01",
+      "host": "Apple M3 Max",
+      "threads": 8,
+      "context": 512,
+      "weights": "Q4_K_M",
+      "kv": "F16",
+      "prompt": "List the first five prime numbers separated by commas. No other text.",
+      "prompt_tokens": 26,
+      "max_new_tokens": 14,
+      "rounds": 3,
+      "order": "rotated per round; one process per run",
+      "load_average_1m_range": [4.54, 12.2],
+      "baseline": "before Runtime55 DecoderCache session reuse",
+      "measurement": "Three interleaved rounds on the same host. Rust prefill/decode are from the normal Runtime55 path with timing-only instrumentation; upstream uses llama-completion --perf --no-warmup and llama-omni-cli with temporary timing-only instrumentation. Wall time includes model loading and teardown.",
+      "notes": [
+        "Use prefill/decode for inference comparison: Rust mmap loading and upstream model loading/teardown are not equivalent, and llama-omni-cli also initializes the audio sidecar.",
+        "Rust CPU Q4_K dot products use NEON on Apple Silicon; the remaining CPU gap is the Qwen3.5 MoE path processing one token at a time and calling prepare/matmul separately for each selected expert, preventing cross-token weight reuse.",
+        "Rust Auto and strict Vulkan report backend=Vulkan and zero device-upload fallbacks, but session initialization and the Q4_K MoE/small-dispatch path remain slower than Metal.",
+        "Auto uses the Vulkan backend with host shadow; strict Vulkan disables host state readback.",
+        "llama-completion uses -n 14 and reports 13 decode runs; llama-omni-cli generates the 14-token answer plus EOS (15 eval runs)."
+      ],
+      "results": {
+        "rust_cpu": {
+          "wall_s": {"median": 4.88, "min": 4.843, "max": 8.927},
+          "prefill_s": {"median": 2.8, "min": 2.792, "max": 6.051},
+          "decode_s": {"median": 1.732, "min": 1.712, "max": 2.505},
+          "decode_evals": 13,
+          "prefill_tokens_per_s": 9.29,
+          "decode_tokens_per_s": 7.51,
+          "load_1m_before": [12.2, 4.62, 4.54]
+        },
+        "rust_auto": {
+          "wall_s": {"median": 17.805, "min": 9.678, "max": 18.754},
+          "session_init_s": {"median": 11.578, "min": 3.955, "max": 12.78},
+          "prefill_s": {"median": 2.986, "min": 2.865, "max": 3.177},
+          "decode_s": {"median": 2.334, "min": 2.31, "max": 2.365},
+          "decode_evals": 13,
+          "prefill_tokens_per_s": 8.71,
+          "decode_tokens_per_s": 5.57,
+          "load_1m_before": [8.87, 5.57, 4.57]
+        },
+        "rust_vulkan": {
+          "wall_s": {"median": 28.123, "min": 27.409, "max": 29.669},
+          "runtime_init_s": {"median": 4.746, "min": 4.197, "max": 5.821},
+          "session_init_s": {"median": 14.772, "min": 14.726, "max": 15.117},
+          "prefill_s": {"median": 5.581, "min": 5.53, "max": 5.899},
+          "decode_s": {"median": 2.269, "min": 2.266, "max": 2.508},
+          "decode_evals": 13,
+          "prefill_tokens_per_s": 4.66,
+          "decode_tokens_per_s": 5.73,
+          "load_1m_before": [6.79, 4.83, 4.61]
+        },
+        "llama_cpp_cpu": {
+          "wall_s": {"median": 24.373, "min": 21.843, "max": 30.521},
+          "prompt_eval_ms": {"median": 1609.65, "min": 1595.67, "max": 1809.67},
+          "eval_ms": {"median": 712.81, "min": 653.2, "max": 1606.25},
+          "prompt_tokens": 26,
+          "eval_runs": 13,
+          "prefill_tokens_per_s": 16.15,
+          "decode_tokens_per_s": 18.24,
+          "load_1m_before": [11.57, 6.1, 4.54]
+        },
+        "llama_cpp_metal": {
+          "wall_s": {"median": 10.738, "min": 8.751, "max": 10.764},
+          "prompt_eval_ms": {"median": 104.28, "min": 94.7, "max": 108.27},
+          "eval_ms": {"median": 196.06, "min": 183.39, "max": 203.57},
+          "prompt_tokens": 26,
+          "eval_runs": 13,
+          "prefill_tokens_per_s": 249.33,
+          "decode_tokens_per_s": 66.31,
+          "load_1m_before": [7.71, 4.64, 4.84]
+        },
+        "llama_omni_cli_metal": {
+          "wall_s": {"median": 10.766, "min": 10.314, "max": 11.331},
+          "load_ms": {"median": 9775.74, "min": 9287.64, "max": 10314.07},
+          "prompt_eval_ms": {"median": 149.18, "min": 146.15, "max": 154.44},
+          "eval_ms": {"median": 209.44, "min": 196.19, "max": 211.05},
+          "prompt_tokens": 26,
+          "eval_runs": 15,
+          "prefill_tokens_per_s": 174.29,
+          "decode_tokens_per_s": 71.62,
+          "load_1m_before": [6.65, 4.91, 4.74]
+        }
+      },
+      "ratios": {
+        "rust_cpu_vs_llama_cpp_metal": {
+          "prefill": 26.85,
+          "decode": 8.83
+        },
+        "rust_vulkan_vs_llama_cpp_metal": {
+          "prefill": 53.52,
+          "decode": 11.57
+        },
+        "rust_vulkan_vs_llama_cpp_cpu": {
+          "prefill": 3.47,
+          "decode": 3.18
+        }
+      },
+      "session_reuse_followup": {
+        "date": "2027-01-01",
+        "change": "Runtime55 now leases a resident Qwen35 device session through DecoderCache. The strict-Vulkan warm-up session is cached and reused by the request; Auto caches after its first request.",
+        "evidence": "RMI_COMPUTE_TRACE=1 on the same Q4_K_M file, 26-token prompt and 14-token output reports decoder_reused=true, backend=Vulkan and device_upload_fallbacks=0, while still producing 2, 3, 5, 7, 11.",
+        "scope": "The prefill/decode table above predates this change. Reuse removes the second session construction in strict-Vulkan CLI and per-request construction after the first request; CPU and prefill/decode kernel costs are unchanged."
+      },
+      "native_arithmetic_followup": {
+        "date": "2027-01-01",
+        "change": "MiniCPM-o 5.5 opts into Qwen3.5 native SIMD/Vulkan arithmetic, batches CPU MoE projections, enables the Q4_K cooperative direct kernel by default, imports eligible read-only GGUF pages on Apple unified memory, and reuses the resident decoder session. Sage A15 keeps its bit-exact reference default; RMI_SCALAR=1 still forces scalar mode.",
+        "measurement": "Three rotated rounds on the same Apple M3 Max, 8 threads, Q4_K_M, F16 KV, context 512, 26-token prompt and 14-token output. Desktop load was volatile; the 1-minute load average was roughly 20-55 and the table reports medians. Rust prefill/decode used timing-only instrumentation removed before commit; upstream used llama-completion --perf --no-warmup and llama-omni-cli --no-tts --o5.",
+        "results": {
+          "rust_cpu": {
+            "wall_s": {"median": 1.601, "min": 1.596, "max": 1.737},
+            "prefill_s": {"median": 0.721, "min": 0.65, "max": 0.821},
+            "decode_s": {"median": 0.53, "min": 0.526, "max": 0.567},
+            "decode_evals": 13,
+            "prefill_tokens_per_s": 36.06,
+            "decode_tokens_per_s": 24.53
+          },
+          "rust_auto": {
+            "wall_s": {"median": 15.419, "min": 5.4, "max": 16.206},
+            "session_init_s": {"median": 10.273, "min": 0.461, "max": 11.022},
+            "warm_session_init_s": {"min": 0.439, "max": 0.498},
+            "prefill_s": {"median": 2.258, "min": 2.217, "max": 2.286},
+            "decode_s": {"median": 2.368, "min": 2.336, "max": 2.377},
+            "decode_evals": 13,
+            "prefill_tokens_per_s": 11.51,
+            "decode_tokens_per_s": 5.49
+          },
+          "rust_vulkan": {
+            "wall_s": {"median": 5.407, "min": 5.289, "max": 5.412},
+            "warmup_session_init_s": {"median": 0.435, "min": 0.422, "max": 0.46},
+            "session_init_s": {"median": 0.003, "min": 0.003, "max": 0.003},
+            "prefill_s": {"median": 2.262, "min": 2.195, "max": 2.272},
+            "decode_s": {"median": 2.283, "min": 2.283, "max": 2.298},
+            "decode_evals": 13,
+            "prefill_tokens_per_s": 11.49,
+            "decode_tokens_per_s": 5.69
+          },
+          "llama_cpp_cpu": {
+            "wall_s": {"median": 31.981, "min": 29.895, "max": 40.621},
+            "prompt_eval_ms": {"median": 1771.49, "min": 1709.31, "max": 1799.23},
+            "eval_ms": {"median": 829.58, "min": 776.68, "max": 919.24},
+            "prompt_tokens": 26,
+            "eval_runs": 13,
+            "prefill_tokens_per_s": 14.68,
+            "decode_tokens_per_s": 15.66
+          },
+          "llama_cpp_metal": {
+            "wall_s": {"median": 2.656, "min": 2.628, "max": 2.658},
+            "prompt_eval_ms": {"median": 118.19, "min": 116.72, "max": 121.34},
+            "eval_ms": {"median": 216.4, "min": 213.8, "max": 223.03},
+            "prompt_tokens": 26,
+            "eval_runs": 13,
+            "prefill_tokens_per_s": 219.98,
+            "decode_tokens_per_s": 60.19
+          },
+          "llama_omni_cli_metal": {
+            "valid_rounds": 2,
+            "excluded_round_reason": "prompt_tokens=12 instead of the 26-token fixture in the temporary oracle patch",
+            "wall_s": {"min": 2.679, "max": 4.682},
+            "prompt_eval_ms": {"min": 163.1, "max": 171.4},
+            "eval_ms": {"min": 236.43, "max": 243.8},
+            "prompt_tokens": 26,
+            "eval_runs": 15,
+            "decode_tokens_per_s": {"min": 61.53, "max": 63.44}
+          }
+        },
+        "ratios": {
+          "rust_cpu_vs_llama_cpp_cpu": {
+            "prefill_speedup": 2.46,
+            "decode_speedup": 1.57
+          },
+          "rust_cpu_vs_llama_cpp_metal": {
+            "prefill_slowdown": 6.11,
+            "decode_slowdown": 2.45
+          },
+          "rust_vulkan_vs_llama_cpp_metal": {
+            "prefill_slowdown": 19.17,
+            "decode_slowdown": 10.57
+          },
+          "rust_vulkan_vs_llama_cpp_cpu": {
+            "prefill_slowdown": 1.28,
+            "decode_slowdown": 2.75
+          },
+          "rust_cpu_vs_rust_vulkan": {
+            "prefill_speedup": 3.14,
+            "decode_speedup": 4.31
+          }
+        },
+        "vulkan_counters": {
+          "before": {
+            "static_uploads": 735,
+            "static_upload_bytes": 20869450944,
+            "warmup_session_init_s": 14.772
+          },
+          "after": {
+            "backend": "Vulkan",
+            "device_upload_fallbacks": 0,
+            "static_uploads": 464,
+            "static_upload_bytes": 96784960,
+            "warmup_session_init_s": 0.435,
+            "request_session_init_s": 0.003,
+            "decoder_reused": true
+          },
+          "media_smoke": {
+            "image_static_upload_bytes": 2284350016,
+            "image_output": "Red",
+            "audio_static_upload_bytes": 720130624,
+            "audio_output": "你好，请用一句话介绍一下你自己。"
+          }
+        },
+        "notes": [
+          "The Rust CPU decode and prefill now beat llama.cpp CPU on this host; Rust Vulkan remains slower than CPU and Metal.",
+          "Auto uses Vulkan after its first request. Warm page-cache runs initialized in 0.44-0.50 s; runs after large unrelated model loads paid 10-17 s of file/page-cache work.",
+          "llama.cpp CPU wall time includes about 30 s of process teardown/unmap on this host; prefill and eval lines are the inference comparison.",
+          "One llama-omni-cli round used a 12-token prompt instead of the 26-token fixture and is excluded from the range."
+        ],
+        "tests": [
+          "qwen35:: 157 passed / 33 ignored",
+          "minicpmo:: 29 passed / 13 ignored",
+          "minicpmv:: 19 passed / 3 ignored",
+          "vulkan::file_weights hardware tests: 2 passed",
+          "Qwen3.5-0.8B Q4_K_M CPU and Vulkan outputs identical",
+          "5.5 Oracle tests: prompt_and_greedy_match_official_v55, vision_frame_matches_oracle_v55, audio_projection_matches_oracle_v55"
+        ]
+      }
+    }
   }
 }

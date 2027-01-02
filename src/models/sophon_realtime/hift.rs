@@ -28,7 +28,7 @@ pub struct HiFT<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct HiFTStream {
+pub struct HiFTStream {
     mel: Vec<f32>,
     frames: usize,
     first_frame: usize,
@@ -38,7 +38,7 @@ pub(super) struct HiFTStream {
 }
 
 impl HiFTStream {
-    pub(super) fn push_until(
+    pub fn push_until(
         &mut self,
         hift: &HiFT<'_>,
         prefix: &[f32],
@@ -157,6 +157,40 @@ impl<'a> HiFT<'a> {
         if config != expected {
             return Err("unsupported HiFT configuration".into());
         }
+        Self::from_tensors(source)
+    }
+
+    /// MiniCPM-o 5.5 ships the same causal HiFT with a different metadata tag.
+    pub fn load_causal_hift(source: &'a dyn TensorSource) -> Result<Self, String> {
+        super::require_string(source, "general.architecture", "causal_hift")?;
+        for (key, value) in [
+            ("nsf_alpha", 0.1f32),
+            ("nsf_sigma", 0.003),
+            ("nsf_voiced_threshold", 10.0),
+            ("lrelu_slope", 0.1),
+            ("audio_limit", 0.99),
+        ] {
+            let got = source
+                .metadata(&format!("causal_hift.{key}"))
+                .and_then(MetaValue::to_f64)
+                .map(|v| v as f32);
+            if got != Some(value) {
+                return Err(format!("unsupported causal HiFT {key}"));
+            }
+        }
+        Self::from_tensors(source)
+    }
+
+    pub fn load_causal_hift_with_compute(
+        source: &'a dyn TensorSource,
+        compute: crate::compute::ComputePolicy,
+    ) -> Result<Self, String> {
+        let mut model = Self::load_causal_hift(source)?;
+        model.execution = Execution::new(compute)?;
+        Ok(model)
+    }
+
+    fn from_tensors(source: &'a dyn TensorSource) -> Result<Self, String> {
         let mut up = Vec::new();
         let mut down = Vec::new();
         let mut source_blocks = Vec::new();

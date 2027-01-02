@@ -38,8 +38,8 @@ uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (
 // the same ones.
 int i8(uint v) { return v >= 128u ? int(v) - 256 : int(v); }
 
-shared int main_parts[64];
-shared int minimum_parts[64];
+shared int main_parts[128];
+shared int minimum_parts[128];
 
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
@@ -166,14 +166,15 @@ void main() {
         // owns unwritten, so the sums would read whatever the previous
         // super-block left there. An invocation with no row of its own
         // contributes zero and its slot is written with zero.
-        main_parts[invocation] = valid_row ? partial : 0;
-        minimum_parts[invocation] = valid_row ? minimum_partial : 0;
+        uint stage = (block & 1u) * 64u;
+        main_parts[stage + invocation] = valid_row ? partial : 0;
+        minimum_parts[stage + invocation] = valid_row ? minimum_partial : 0;
         barrier();
         if (lane == 0u && valid_row) {
             int main_dot = 0;
             int minimum_dot = 0;
-            for (uint i = 0u; i < 8u; ++i) main_dot += main_parts[row_base + i];
-            for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
+            for (uint i = 0u; i < 8u; ++i) main_dot += main_parts[stage + row_base + i];
+            for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[stage + row_base + i];
             precise float main_term = factor * float(main_dot);
             // `minimum_term` is already negative: the CPU kernel subtracts a
             // positive minimum correction, the shader adds a negative one.
@@ -185,7 +186,6 @@ void main() {
             block_total = block_total + minimum_term;
             block_total = block_total + main_term;
         }
-        barrier();
     }
     if (lane != 0u || !valid_row) return;
     precise float sum = block_total;

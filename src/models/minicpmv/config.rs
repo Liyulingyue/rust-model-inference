@@ -28,6 +28,7 @@
 use crate::core::tensor::{MetaValue, TensorSource};
 
 pub const PROJECTOR_TYPE: &str = "minicpmv4_7";
+pub const MINICPMO5_PROJECTOR_TYPE: &str = "minicpmo5";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiniCpmV47Config {
@@ -94,9 +95,9 @@ impl MiniCpmV47Config {
             }
             None => return Err("Missing metadata: clip.projector_type".into()),
         };
-        if declared != PROJECTOR_TYPE {
+        if declared != PROJECTOR_TYPE && declared != MINICPMO5_PROJECTOR_TYPE {
             return Err(format!(
-                "clip.projector_type is {declared:?}, expected {PROJECTOR_TYPE:?}"
+                "clip.projector_type is {declared:?}, expected {PROJECTOR_TYPE:?} or {MINICPMO5_PROJECTOR_TYPE:?}"
             ));
         }
 
@@ -146,6 +147,29 @@ impl MiniCpmV47Config {
             Ok(out)
         };
 
+        let projection_dim = u32_at("clip.vision.projection_dim")? as usize;
+        let n_embd_text = if projection_dim != 0 {
+            projection_dim
+        } else if declared == MINICPMO5_PROJECTOR_TYPE {
+            source
+                .tensor_info("mm.down.weight")
+                .and_then(|info| info.dims.get(1).copied())
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or("clip.vision.projection_dim=0 and missing mm.down.weight")?
+        } else {
+            0
+        };
+        let max_slice_nums = match source.metadata("clip.vision.max_slice_nums") {
+            Some(value) => value
+                .to_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    format!("clip.vision.max_slice_nums: expected unsigned int, got {value:?}")
+                })? as usize,
+            None if declared == MINICPMO5_PROJECTOR_TYPE => 9,
+            None => return Err("Missing metadata: clip.vision.max_slice_nums".into()),
+        };
+
         let d_head = n_embd / n_head;
         Ok(Self {
             image_size: u32_at("clip.vision.image_size")? as usize,
@@ -154,10 +178,10 @@ impl MiniCpmV47Config {
             n_ff: u32_at("clip.vision.feed_forward_length")? as usize,
             n_layer,
             n_head,
-            n_embd_text: u32_at("clip.vision.projection_dim")? as usize,
+            n_embd_text,
             eps: f32_at("clip.vision.attention.layer_norm_epsilon")?,
             n_merge,
-            max_slice_nums: u32_at("clip.vision.max_slice_nums")? as usize,
+            max_slice_nums,
             insert_layer_id,
             image_mean: vec3("clip.vision.image_mean")?,
             image_std: vec3("clip.vision.image_std")?,

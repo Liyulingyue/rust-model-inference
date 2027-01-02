@@ -1545,18 +1545,17 @@ fn q8_cooperative_prefetch_enabled() -> bool {
 /// The arithmetic is untouched -- the same activation bytes, in the same
 /// order -- so the result is bit for bit the staged kernel's.
 ///
-/// **It is off by default**: the measurement is not in yet (see TODO-150),
-/// and a kernel that reads the activation in scattered sectors instead of
-/// the staged kernel's coalesced read can lose on a busy arena.
-///
-/// `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=1` turns it on.
+/// It is on by default: the MiniCPM-o 5.5 Q4_K_M A/B measured the direct
+/// kernel faster at equal load, and it produces the same bits. Set
+/// `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0` to keep the staged kernel for
+/// comparison.
 fn kquant_cooperative_direct_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT")
             .ok()
             .map(|value| value != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -8964,11 +8963,10 @@ impl<'a> Qwen3Ops<'a> {
         // reduction across eight lanes, so a narrow projection stops
         // running one warp per SM.
         //
-        // **This path keeps the generic rule** (Q4_K up to 4096 columns,
-        // Q5_K at any width): the per-device ceiling above is measured on
-        // the dense decode path's shapes, and the expert matrices have
-        // their own -- no measurement for them yet, so nothing changes
-        // there.
+        // This path keeps the generic rule (Q4_K up to 4096 columns, Q5_K
+        // at any width). The MiniCPM-o 5.5 Q4_K_M A/B measured the
+        // cooperative expert kernel ahead of the row kernel at both prefill
+        // and decode batch sizes, so it stays enabled for all expert rows.
         //
         // The Q5_K split has no column limit. A wide projection does not
         // need more parallelism -- it has plenty of rows -- but it reads the

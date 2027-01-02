@@ -1,4 +1,4 @@
-//! MiniCPM-o 4.5 (Qwen3 + separate OpenBMB projectors).
+//! MiniCPM-o 4.5 / 5.5 (Qwen3 or Qwen3.5 MoE + separate OpenBMB projectors).
 use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::BPETokenizer;
 use crate::models::minicpmv::slicing::{slice_grid, ImageSize};
@@ -13,6 +13,7 @@ mod device;
 pub(crate) mod duplex;
 pub(crate) mod prompt;
 pub(crate) mod runtime;
+pub(crate) mod runtime55;
 pub(crate) mod speech;
 pub mod video;
 mod vision;
@@ -25,21 +26,52 @@ const IM_START: u32 = 151644;
 const NEWLINE: u32 = 198;
 const QUERIES: usize = 64;
 
-pub fn matches(s: &dyn TensorSource) -> bool {
-    s.metadata("general.architecture")
-        .and_then(|v| v.to_string_val())
-        == Some("qwen3")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    V45,
+    V55,
+}
+
+pub fn version(s: &dyn TensorSource) -> Option<Version> {
+    let arch = s
+        .metadata("general.architecture")
+        .and_then(|v| v.to_string_val());
+    let image = s
+        .metadata("tokenizer.ggml.tokens")
+        .and_then(|v| v.to_arr())
+        .and_then(|tokens| tokens.get(IMAGE as usize))
+        .and_then(|m| m.to_string_val());
+    if arch == Some("qwen3")
         && s.metadata("qwen3.embedding_length")
             .and_then(|v| v.to_u64())
             == Some(4096)
         && s.metadata("qwen3.block_count").and_then(|v| v.to_u64()) == Some(36)
+        && image == Some("<image>")
+        && s.tensor_info("token_embd.weight")
+            .is_some_and(|t| t.dims == [4096, 151748])
+    {
+        return Some(Version::V45);
+    }
+    if arch == Some("qwen35moe")
+        && s.metadata("qwen35moe.embedding_length")
+            .and_then(|v| v.to_u64())
+            == Some(2048)
+        && s.metadata("qwen35moe.block_count").and_then(|v| v.to_u64()) == Some(40)
         && s.metadata("tokenizer.ggml.tokens")
             .and_then(|v| v.to_arr())
-            .and_then(|tokens| tokens.get(IMAGE as usize))
+            .and_then(|tokens| tokens.get(248078))
             .and_then(|m| m.to_string_val())
             == Some("<image>")
         && s.tensor_info("token_embd.weight")
-            .is_some_and(|t| t.dims == [4096, 151748])
+            .is_some_and(|t| t.dims == [2048, 248168])
+    {
+        return Some(Version::V55);
+    }
+    None
+}
+
+pub fn matches(s: &dyn TensorSource) -> bool {
+    version(s).is_some()
 }
 
 /// Omni answers can close a text span with <|tts_eos|> before a speech turn.
@@ -79,7 +111,10 @@ pub fn user_prompt(
 }
 
 pub fn is_projector(s: &dyn TensorSource) -> bool {
-    s.metadata("clip.minicpmv_version").and_then(|m| m.to_u64()) == Some(100045)
+    matches!(
+        s.metadata("clip.minicpmv_version").and_then(|m| m.to_u64()),
+        Some(100045 | 100046)
+    )
 }
 
 pub fn validate(
@@ -87,6 +122,12 @@ pub fn validate(
     t: &BPETokenizer,
     projector: Option<&dyn TensorSource>,
 ) -> Result<(), String> {
+    let version = version(s).ok_or(
+        "MiniCPM-o 4.5 needs the paired Qwen3 tokenizer and language weights, or 5.5 needs qwen35moe",
+    )?;
+    if version == Version::V55 {
+        return validate_v55(s, t, projector);
+    }
     if !matches(s)
         || [
             "<image>",
@@ -137,6 +178,123 @@ pub fn validate(
         ] {
             if v.metadata(key).and_then(|m| m.to_u64()) != Some(value) {
                 return Err(format!("MiniCPM-o 4.5 requires {key}={value}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_v55(
+    s: &dyn TensorSource,
+    t: &BPETokenizer,
+    projector: Option<&dyn TensorSource>,
+) -> Result<(), String> {
+    for (name, id) in [
+        ("<image>", 248078),
+        ("</image>", 248079),
+        ("<slice>", 248088),
+        ("</slice>", 248089),
+        ("<image_id>", 248090),
+        ("</image_id>", 248091),
+        ("<|audio_start|>", 248070),
+        ("<|audio|>", 248096),
+        ("<|audio_end|>", 248071),
+        ("<|im_start|>", 248045),
+        ("<|tts_bos|>", 248100),
+        ("<|tts_eos|>", 248101),
+        ("<unit>", 248094),
+        ("</unit>", 248095),
+    ] {
+        if t.token_id(name) != Some(id) {
+            return Err(format!(
+                "MiniCPM-o 5.5 needs the paired tokenizer token {name}={id}"
+            ));
+        }
+    }
+    for (key, value) in [
+        ("qwen35moe.embedding_length", 2048),
+        ("qwen35moe.block_count", 40),
+        ("qwen35moe.feed_forward_length", 512),
+        ("qwen35moe.attention.head_count", 16),
+        ("qwen35moe.attention.head_count_kv", 2),
+        ("qwen35moe.attention.key_length", 256),
+        ("qwen35moe.attention.value_length", 256),
+        ("qwen35moe.expert_count", 256),
+        ("qwen35moe.expert_used_count", 8),
+        ("qwen35moe.expert_feed_forward_length", 512),
+        ("qwen35moe.expert_shared_feed_forward_length", 512),
+        ("qwen35moe.ssm.conv_kernel", 4),
+        ("qwen35moe.ssm.state_size", 128),
+        ("qwen35moe.ssm.group_count", 16),
+        ("qwen35moe.ssm.time_step_rank", 32),
+        ("qwen35moe.ssm.inner_size", 4096),
+        ("qwen35moe.full_attention_interval", 4),
+        ("qwen35moe.context_length", 262144),
+        ("qwen35moe.rope.dimension_count", 64),
+    ] {
+        if s.metadata(key).and_then(|v| v.to_u64()) != Some(value) {
+            return Err(format!("MiniCPM-o 5.5 requires {key}={value}"));
+        }
+    }
+    for (key, value) in [
+        ("qwen35moe.rope.freq_base", 10_000_000.0),
+        ("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6),
+    ] {
+        if s.metadata(key).and_then(|v| v.to_f64()).map(|v| v as f32) != Some(value) {
+            return Err(format!("MiniCPM-o 5.5 requires {key}={value}"));
+        }
+    }
+    let sections = s
+        .metadata("qwen35moe.rope.dimension_sections")
+        .and_then(|v| v.to_arr())
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|value| value.to_u64())
+                .collect::<Option<Vec<_>>>()
+        });
+    if sections.as_deref() != Some(&[11, 11, 10, 0]) {
+        return Err("MiniCPM-o 5.5 requires qwen35moe.rope.dimension_sections=[11,11,10,0]".into());
+    }
+    if !s
+        .tensor_info("token_embd.weight")
+        .is_some_and(|info| info.dims == [2048, 248168])
+        || !s
+            .tensor_info("output_norm.weight")
+            .is_some_and(|info| info.dims == [2048])
+    {
+        return Err("MiniCPM-o 5.5 language weights do not match the tokenizer".into());
+    }
+    if let Some(v) = projector {
+        if v.metadata("clip.projector_type")
+            .and_then(|m| m.to_string_val())
+            != Some("minicpmo5")
+        {
+            return Err("MiniCPM-o 5.5 requires its minicpmo5 vision projector".into());
+        }
+        for (key, value) in [
+            ("clip.minicpmv_version", 100046),
+            ("clip.vision.block_count", 27),
+            ("clip.vision.patch_size", 14),
+            ("clip.vision.embedding_length", 1152),
+            ("clip.vision.attention.head_count", 16),
+            ("clip.vision.feed_forward_length", 4304),
+            ("clip.vision.image_size", 448),
+            ("clip.vision.projector.scale_factor", 4),
+        ] {
+            if v.metadata(key).and_then(|m| m.to_u64()) != Some(value) {
+                return Err(format!("MiniCPM-o 5.5 requires {key}={value}"));
+            }
+        }
+        for (name, dims) in [
+            ("mm.up.weight", &[4608u64, 4608][..]),
+            ("mm.down.weight", &[4608, 2048]),
+            ("mm.input_norm.weight", &[4608]),
+            ("mm.input_norm.bias", &[4608]),
+            ("v.position_embd.weight", &[1152, 4900]),
+        ] {
+            if !v.tensor_info(name).is_some_and(|info| info.dims == dims) {
+                return Err(format!("Invalid MiniCPM-o 5.5 vision tensor {name}"));
             }
         }
     }
@@ -206,8 +364,12 @@ type TilePlan = (
     Vec<Range<usize>>,
 );
 
-fn user_offset(t: &BPETokenizer, prompt: &[u32]) -> Result<usize, String> {
-    let mut prefix = vec![IM_START];
+pub(super) fn user_offset_for(
+    t: &BPETokenizer,
+    prompt: &[u32],
+    im_start: u32,
+) -> Result<usize, String> {
+    let mut prefix = vec![im_start];
     prefix.extend(t.encode("user\n", Default::default()));
     let at = prompt
         .windows(prefix.len())
@@ -217,8 +379,16 @@ fn user_offset(t: &BPETokenizer, prompt: &[u32]) -> Result<usize, String> {
     Ok(at)
 }
 
+fn user_offset(t: &BPETokenizer, prompt: &[u32]) -> Result<usize, String> {
+    user_offset_for(t, prompt, IM_START)
+}
+
 pub fn verify_images(prompt: &[u32], count: usize) -> Result<(), String> {
-    let markers = prompt.iter().filter(|&&id| id == IMAGE).count();
+    verify_images_for(prompt, count, IMAGE)
+}
+
+pub(super) fn verify_images_for(prompt: &[u32], count: usize, image: u32) -> Result<(), String> {
+    let markers = prompt.iter().filter(|&&id| id == image).count();
     if markers != count {
         return Err(format!(
             "MiniCPM-o expected {count} image attachments, found {markers} markers"

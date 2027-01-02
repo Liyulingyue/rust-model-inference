@@ -11,10 +11,20 @@ use std::sync::Weak;
 
 pub(crate) const MAX_IDLE_CAPACITY: usize = 2048;
 
-#[derive(Default)]
 pub(crate) struct DecoderCache {
     #[cfg(feature = "vulkan")]
     idle: Mutex<Option<Idle>>,
+    max_idle_capacity: usize,
+}
+
+impl Default for DecoderCache {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "vulkan")]
+            idle: Mutex::new(None),
+            max_idle_capacity: MAX_IDLE_CAPACITY,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +89,14 @@ impl<'m, M: HybridTrunkModel<'m>> DerefMut for Lease<'_, 'm, M> {
 }
 
 impl DecoderCache {
+    pub(crate) fn with_max_idle_capacity(max_idle_capacity: usize) -> Self {
+        Self {
+            #[cfg(feature = "vulkan")]
+            idle: Mutex::new(None),
+            max_idle_capacity,
+        }
+    }
+
     /// Only the same model instance can check out a device. The weak
     /// reference also prevents an allocator ABA hit after a model reload.
     #[allow(clippy::too_many_arguments)]
@@ -233,7 +251,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> Lease<'a, 'm, M> {
             return Err("Expected a contiguous fixed prefix".into());
         }
         #[cfg(feature = "vulkan")]
-        if s.gpu.is_some() && self.key.features && self.key.capacity <= MAX_IDLE_CAPACITY {
+        if s.gpu.is_some() && self.key.features && self.key.capacity <= self.owner.max_idle_capacity
+        {
             s.save_mtp_state();
             self.saved_ids = Some(ids.to_vec());
         }
@@ -244,7 +263,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> Lease<'a, 'm, M> {
 #[cfg(feature = "vulkan")]
 impl<'m, M: HybridTrunkModel<'m>> Drop for Lease<'_, 'm, M> {
     fn drop(&mut self) {
-        if self.key.capacity > MAX_IDLE_CAPACITY || std::thread::panicking() {
+        if self.key.capacity > self.owner.max_idle_capacity || std::thread::panicking() {
             return;
         }
         let Some(gpu) = self.session.gpu.take() else {

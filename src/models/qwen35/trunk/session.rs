@@ -115,6 +115,7 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     gpu: Option<Qwen35VulkanSession>,
     #[cfg(feature = "vulkan")]
     full_model_gpu_failed: bool,
+    host_state_shadow: bool,
     #[cfg(all(test, feature = "vulkan"))]
     gpu_failure_for_test: Option<String>,
     #[cfg(test)]
@@ -372,7 +373,6 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 
     /// Select dense KV storage independently of the recurrent state, which
     /// remains F32. The optional half layout has no speculative rollback.
-    #[cfg(test)]
     pub(crate) fn new_with_kv(
         model: &'a mut M,
         capacity: usize,
@@ -563,6 +563,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             gpu,
             #[cfg(feature = "vulkan")]
             full_model_gpu_failed,
+            host_state_shadow: true,
             #[cfg(all(test, feature = "vulkan"))]
             gpu_failure_for_test: None,
             #[cfg(test)]
@@ -577,6 +578,21 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             return true;
         }
         self.gpu.is_some()
+    }
+
+    pub(crate) fn use_device_state_only(&mut self) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_long_submission(true);
+            if self.compute_policy == ComputePolicy::Vulkan
+                && self.model.trunk().mtp.is_none()
+                && self.model.stream_routing().is_none()
+            {
+                gpu.set_host_state(false);
+                self.host_state_shadow = false;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(all(test, feature = "vulkan"))]
@@ -1687,19 +1703,21 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     {
                         return Err("invalid Qwen3.5 Vulkan logits".into());
                     }
-                    commit_shadow_state_chunk(
-                        &mut self.kv_cache,
-                        &mut self.scratch.conv_states,
-                        &mut self.scratch.ssm_states,
-                        base,
-                        rows,
-                        self.capacity,
-                        kv_stride,
-                        result.k_delta,
-                        result.v_delta,
-                        result.conv_state,
-                        result.ssm_state,
-                    )?;
+                    if self.host_state_shadow {
+                        commit_shadow_state_chunk(
+                            &mut self.kv_cache,
+                            &mut self.scratch.conv_states,
+                            &mut self.scratch.ssm_states,
+                            base,
+                            rows,
+                            self.capacity,
+                            kv_stride,
+                            result.k_delta,
+                            result.v_delta,
+                            result.conv_state,
+                            result.ssm_state,
+                        )?;
+                    }
                     logits = result.logits.to_vec();
                     // The device path keeps a hidden state per row, like the
                     // CPU path does: the MTP head chains its drafts from the

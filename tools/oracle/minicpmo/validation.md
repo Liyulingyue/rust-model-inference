@@ -1,6 +1,117 @@
-# MiniCPM-o 4.5 validation
+# MiniCPM-o 4.5 / 5.5 validation
 
 **Experimental** · Measured 2026-12-26–27, rechecked 2026-12-29 · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. [File hashes](pins.json) · [Reproduction](README.md) · [CLI and HTTP examples](../../../docs/develop/MINICPMO.md) · [Timings](performance.json).
+
+## MiniCPM-o 5.5
+
+**Experimental** · Measured 2027-01-01 · Apple M3 Max, macOS 27.3 arm64, 8 compute threads, 512 token context unless noted. The only downloaded and exercised language precision is Q4_K_M. File hashes and ModelScope revisions are in [pins.json](pins.json); the language file is `MiniCPM-o-5_5-Q4_K_M.gguf` (21,166,323,776 bytes, SHA-256 `20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b`).
+
+### Contract and components
+
+- The language tower is `qwen35moe`: 40 blocks, width 2048, 256 experts with top-8 routing plus a shared expert, and a 248,168-row embedding matrix. Required special IDs are `<image>=248078`, `</image>=248079`, `<slice>=248088`, `</slice>=248089`, `<image_id>=248090`, `</image_id>=248091`, `<|audio_start|>=248070`, `<|audio|>=248096`, `<|audio_end|>=248071`, `<|im_start|>=248045`, `<|im_end|>=248046`, `<|tts_bos|>=248100`, `<|tts_eos|>=248101`, `<unit>=248094`, and `</unit>=248095`. The 5.5 tokenizer configuration has no 4.5 `bad_token_ids` mask.
+- The vision projector declares `clip.projector_type=minicpmo5`, `clip.minicpmv_version=100046`, and `clip.vision.projection_dim=0`; the text width 2048 is inferred from `mm.down.weight`. The vision FFN up/down names are width-adaptive. The canvas M-RoPE implementation follows the official `mrope_canvas.py` contract (`structural_gap`, `compute_llm_grid`, endpoint-inclusive `linspace().round()`, halo, row separators, and image IDs); Rust uses `[t,t,t,0]` with `interleaved_mrope=true`.
+- Offline audio follows the official `audio_chunk_length=1.0` contract (50-frame chunked attention). The streaming `AudioStream` path uses full attention, matching the official streaming contract. The audio projector currently runs on the CPU. This is intentionally not described as value-identical to llama.cpp-omni, whose audio path uses full attention.
+- TTS has `head_code.0.weight` shaped `[768, 6562]` and a `projector_semantic` 2048→768 with L2 normalization. The exported `projector_semantic_norm` weights are present but are not used by the official 5.5 configuration. The separate `tts/MiniCPM-o-5_5-projector-F16.gguf` is not loaded by the runtime.
+- Token2Wav uses `causal_hift.gguf` (`general.architecture=causal_hift`) with `DELAY=8`, `HOP=480`, `F0_RIGHT=3`, `HARMONICS=9`, and a 3,840-sample zero prefix (`DELAY × HOP`) on the first non-final block.
+- 5.5 has no `reference.gguf`. `Speech::validate` rejects an acoustic reference frontend for 5.5, and `--ref-audio` in duplex is language context only, not voice cloning.
+- Streaming T2W follows the llama.cpp-omni O5 boundary: first-block force-flush threshold 10 (otherwise 28), no 3×4218 silence prefix, no `short_turn_pad`, and no seam notch. The default HF `cap_duplex.py` policy differs and was not used for this matrix.
+
+### Fixed Oracle
+
+The independent Oracle is OpenBMB/llama.cpp-omni at commit `de250a94fbeb31711891e702b12963002bf676a7`. Temporary instrumentation in `tools/omni` was kept outside this repository; the Rust tests consume fixed prompt IDs, logits and feature dumps. Discrete prompt/tokenizer checks are exact; floating and lossy feature checks use the metrics below.
+
+| Boundary | Input / reference | Result |
+|---|---|---|
+| Prompt and greedy continuation | 26-token non-thinking prompt; same Q4_K_M weights | 26/26 prompt IDs; greedy `[17,11,220,18,11,220,20,11,220,22,11,220,16,16]` |
+| Vision frame | 448×448 red tile, 8×8×2048 features | `max_abs=0.001180`, relative L2 `0.001116`, cosine `0.9999994` |
+| Audio projection | 3.2 s 16 kHz mono fixture, 32×2048 features | `max_abs=0.000342`, relative L2 `0.000187`, cosine `1.0000000` |
+
+The audio fixture must match the exported oracle length. A 3.12 s recording produced 31 pooled rows and was correctly rejected against the 32-row `o55-audio-py32.f32` dump; the 3.2 s `o55-question16-32.wav` fixture produced 32 rows and passed. This is a fixture-length check, not an implementation divergence.
+
+### CLI matrix
+
+The latest `release-fast` build with `--features vulkan` was run with Q4_K_M, eight threads, context 512, and F32 KV unless stated. Timings are single-process wall times including startup and device initialization; they are not a latency guarantee.
+
+| Capability | CPU | Auto | Vulkan | Observed result |
+|---|---:|---:|---:|---|
+| Text | 17.93 s | 68.90 s | 118.57 s | Five primes; CPU prints one line, F32 GPU prints a numbered list |
+| Image | 27.25 s | 48.66 s | 100.77 s | `Red` |
+| Audio transcription | 10.64 s | 61.88 s | 112.95 s | `你好，请用一句话介绍一下你自己。` |
+| TTS, 96-code budget | 27.74 s / 178,604 B | 62.67 s / 145,964 B | 67.50 s / 145,964 B | 24 kHz mono WAV |
+| Duplex, 4 s input | 22.98 s | 59.66 s | 71.24 s | `listen,listen,listen,speak`; CPU text `你好，我是`, GPU text `你好，我` |
+| Duplex with 448×448 frame | 39.36 s | 54.74 s | 88.22 s | Same four actions; CPU text `你好，我是`, GPU text `你好，我` |
+| JEV text, CPU | 18.33 s | — | — | `A:1.0000` |
+| JEV image, CPU | 28.73 s | — | — | `A:0.9999987` (earlier three-backend smoke selected A on all three) |
+
+F16 language KV was also exercised on all three policies. Text remained correct (`2、3、5、7、11`), with CPU/Auto/Vulkan times 4.79/56.31/115.27 s. Duplex remained `listen,listen,listen,speak`; CPU/Auto/Vulkan times were 12.80/66.63/67.40 s and all three produced `你好，我`. The F32 CPU duplex text differs from F16 CPU (`你好，我是` vs `你好，我`), demonstrating that `--kv-cache f16` reaches the 5.5 session rather than being silently ignored.
+
+### Device MoE and strict-Vulkan state pass
+
+After the Q4_K/Q6_K MoE and strict-Vulkan state work, a 26-token prompt plus one decode step on the same Q4_K_M file with `RMI_COMPUTE_TRACE=1` reported `backend=Vulkan`, `device_upload_fallbacks=0`, and 735 static uploads (20,869,450,944 bytes). The routed experts now use the prepared K-quant all-slots path instead of host routing. Submissions fell from 1,056 prefill / +42 per decode token to 17 prefill / +3 per decode token; `host_read_bytes` fell from +90,334,788 bytes per decode token to +1,000,868 bytes. A 14-token run still produced `2, 3, 5, 7, 11`; the red-image and Mandarin-audio smoke cases still returned `Red` and `你好，请用一句话介绍一下你自己。`, and Vulkan duplex returned `你好，我是`. The media paths still report `backend=partial` for their vision/audio components. Absolute timings from this run were taken under concurrent host load, so the counters and output are the reproducible evidence.
+
+### Same-load CPU, Vulkan and reference comparison
+
+On 2027-01-01 we ran three rotated rounds on the same Apple M3 Max, with the same Q4_K_M file, 8 threads, context 512, F16 KV, and the same 26-token prompt. The desktop was active, so the 1-minute load average ranged from 4.54 to 12.2; each round alternated the runtimes and the table reports medians. Rust prefill/decode numbers came from the normal `Runtime55` path with timing-only instrumentation (removed before commit). The reference used OpenBMB/llama.cpp-omni at `de250a94fbeb31711891e702b12963002bf676a7`: `llama-completion --perf --no-warmup` for CPU/Metal and `llama-omni-cli --no-tts --o5` for the official omni CLI.
+
+The first table is the pre-optimization baseline; it remains here for comparison.
+
+| Runtime | Wall median (s) | Prefill (s) | Decode (s / runs) | Decode tok/s |
+|---|---:|---:|---:|---:|
+| Rust CPU | 4.880 | 2.800 | 1.732 / 13 | 7.51 |
+| Rust Auto | 17.805 | 2.986 | 2.334 / 13 | 5.57 |
+| Rust Vulkan | 28.123 | 5.581 | 2.269 / 13 | 5.73 |
+| llama.cpp-omni CPU (`-ngl 0`) | 24.373 | 1.610 | 0.713 / 13 | 18.24 |
+| llama.cpp-omni Metal (`-ngl 99`) | 10.738 | 0.104 | 0.196 / 13 | 66.31 |
+| official `llama-omni-cli` Metal (`--no-tts`) | 10.766 | 0.149 | 0.209 / 15 | 71.62 |
+
+Wall time is not the compute comparison: Rust uses an mmap loader while the reference loads the model and tears it down differently, and `llama-omni-cli` also initializes the audio sidecar. For example, Rust CPU's 4.88 s wall is shorter than the reference Metal wall, yet its post-load prefill/decode is much slower. The official `llama-omni-cli` run reports 15 eval runs because it generates the 14-token answer followed by EOS; `llama-completion -n 14` reports 13 decode runs.
+
+The baseline's CPU gap was primarily a dispatch-mode mistake, not a missing SIMD kernel: `Qwen35Config::reference_arithmetic()` defaulted every `qwen35moe` model to scalar reference arithmetic, so the Q4_K dot product ran as `vec_dot_q4k_q8k_scalar` unless `RMI_QWEN35_MOE_SIMD=1` was set. MiniCPM-o 5.5 now opts into native SIMD/Vulkan arithmetic at load time; Sage A15 keeps its bit-exact reference default, and `RMI_SCALAR=1` still forces scalar mode. The follow-up also batches CPU MoE projections, enables the Vulkan Q4_K cooperative direct kernel by default, imports eligible read-only GGUF pages on Apple unified memory, and reuses the resident `DecoderCache` session.
+
+The post-optimization three-round run used the same host, Q4_K_M file, 8 threads, 512 context, F16 KV, and prompt. The desktop load was volatile (1-minute load average roughly 20–55), so the table reports medians of the stable rounds; wall time still includes teardown and is not the inference metric.
+
+| Runtime | Wall median (s) | Prefill (s) | Decode (s / runs) | Decode tok/s |
+|---|---:|---:|---:|---:|
+| Rust CPU | 1.601 | 0.721 | 0.530 / 13 | 24.53 |
+| Rust Auto | 15.419 | 2.258 | 2.368 / 13 | 5.49 |
+| Rust Vulkan | 5.407 | 2.262 | 2.283 / 13 | 5.69 |
+| llama.cpp CPU (`-ngl 0`) | 31.981 | 1.771 | 0.830 / 13 | 15.66 |
+| llama.cpp Metal (`-ngl 99`) | 2.656 | 0.118 | 0.216 / 13 | 60.19 |
+| `llama-omni-cli` Metal (`--no-tts`, valid runs) | 2.679–4.682 | 0.163–0.171 | 0.236–0.244 / 15 | ~61 |
+
+Rust CPU is now 2.46x faster than llama.cpp CPU at prefill and 1.57x faster at decode; against Metal it is 6.1x slower at prefill and 2.45x slower at decode. Rust Vulkan is 19.2x slower than Metal at prefill and 10.6x slower at decode, and is 1.28x/2.75x slower than llama.cpp CPU; on this host Rust CPU is also 3.14x/4.31x faster than Rust Vulkan. The Auto wall median includes the two cold-page-cache session initializations (10.3 s median); its single warm-cache round took 5.400 s. One `llama-omni-cli` round in the same run used a 12-token prompt instead of the 26-token fixture and was excluded; its remaining rounds still generated the exact 14-token answer plus EOS. These numbers are for Q4_K_M only; Q8_0, F16 and BF16 5.5 language weights were not available.
+
+`RMI_COMPUTE_TRACE=1` on the same 26-token prompt reports `backend=Vulkan`, `device_upload_fallbacks=0`, 464 static uploads and 96,784,960 uploaded bytes. The pre-import path reported 735 static uploads and 20,869,450,944 bytes, with a 14.772 s warm-up session initialization; the imported path reports 0.435 s warm-up and 0.003 s request-session initialization. The image path still uploads its 1.1 GB vision projector (2.28 GB total uploads in the image smoke) and the audio path its projector (720 MB); those media components remain mixed execution. A cold page cache can still make the first Auto run pay file I/O: repeated warm runs after the same model was touched were 0.44–0.50 s, while a run after a large unrelated model load reached 10–17 s. The import changes where the bytes live, not the disk read cost.
+
+`Runtime55` leases a resident Qwen3.5 device session through `DecoderCache`: strict Vulkan warms and caches the session during startup and reuses it for the request (`decoder_reused=true`), while Auto caches after its first request. The CPU MoE batch path and Vulkan cooperative direct kernel now carry the compute cost; the remaining Vulkan gap is the Q4_K/Q6_K MoE all-slots kernel on MoltenVK, not an operator fallback.
+
+A 320-token context test with 12 seconds of frame-bearing input completed successfully after exercising the 5.5 history eviction/replay path. A 256-token context fails at session setup because the duplex prefix reserves 256 tokens for units; this is an explicit capacity error, not a fallback.
+
+### HTTP and WebSocket smoke
+
+The server was run on CPU with `--kv-cache f16` and the same Q4_K_M/vision/audio/TTS components. `POST /v1/chat/completions` returned `2, 3, 5, 7, 11` for text and `Red` for the red image; `/v1/video/chat` returned `Red`; `/v1/audio/chat` transcribed the Mandarin fixture; `output_audio:true` returned `Hello! How can I help you today` with 124,844 audio bytes and 61 speech codes; `/v1/audio/speech` returned a 32,684-byte RIFF WAV; `/v1/jev/image` chose A with probability `0.9999985695`. WebSocket `/v1/realtime` and `/v1/duplex` each produced four decisions (`listen,listen,listen,speak`), response text `你好，我`, two audio deltas, and a clean `session.closed`.
+
+### Engineering and regression boundaries
+
+- `cargo fmt --check`, `git diff --check`, `scripts/todo_audit.py --check`, and `scripts/default_audit.py --check` passed. `cargo metadata --locked --no-deps` still lists the existing two main binaries (`rust-model-inference` and `rust-model-server`) plus the pre-existing utility targets; no target was added or removed.
+- Filtered release-fast tests after the performance changes: `qwen35::` 157 passed / 33 ignored; `minicpmo::` 29 passed / 13 ignored; `minicpmv::` 19 passed / 3 ignored; `qwen35moe_accepts_the_minicpmo5_projector` 1 passed. The two Apple hardware `file_weights` import tests passed. Qwen3.5-0.8B Q4_K_M produced identical CPU and Vulkan output. The three ignored 5.5 Oracle tests passed with the pinned files (`prompt_and_greedy_match_official_v55`, `vision_frame_matches_oracle_v55`, `audio_projection_matches_oracle_v55`).
+- The full release-fast library run reported 2,716 passed, 231 ignored, and 3 failures in untouched bitwise tests (`ops::math::exp_exact`, `ops::math::tanh_exact`, and `ops::matmul::neon_tests`). Those failures are recorded as an unrelated baseline/environment boundary, not as passing coverage.
+- The shared `minicpmv/vision.rs` fixes (vit-merger residual buffer sizing and writing `post_ln` back into `merged_out`) affect MiniCPM-V 4.7 as well. No 4.7 real weights were available in this checkout, so 4.7 was covered only by the filtered unit suite, not a real-weight regression.
+
+### Scope and limitations
+
+| Item | Implementation | Verification / limitation |
+|---|---|---|
+| Q4_K_M language + F16 vision/audio/TTS + `causal_hift` | Implemented | CLI CPU/Auto/Vulkan for text, image, video, audio, TTS, duplex and JEV text/image; HTTP and WebSocket smoke on CPU F16 |
+| Q8_0 / F16 / BF16 language weights | Shared GGUF loader path | Not downloaded and not verified for 5.5; no quality or token comparison |
+| Audio projector | CPU chunked offline / full-attention streaming | Official Python contract aligned; not claimed value-identical to llama.cpp-omni offline audio |
+| Acoustic voice cloning | Not supported for 5.5 | No `reference.gguf`; `reference.gguf` is rejected; duplex `--ref-audio` is language context only |
+| GPU media paths | Mixed execution | Strict Vulkan reports `backend=partial` for image/audio modes; audio projector and some media work stay on CPU |
+| T2W policy | llama.cpp-omni O5 boundary | Differs from the default HF `cap_duplex.py` policy; waveform/RNG/flow are lossy and not bit-exact |
+| Video frames | Overview-only, up to 8 frames | No slicing; a red clip is a smoke case, not temporal-reasoning validation |
+| JEV | Text and image only | Audio/video JEV routes are not wired for 5.5 |
+| Server GPU matrix | CLI covers CPU/Auto/Vulkan | HTTP and WebSocket smoke were run on CPU F16 only; no full server Auto/Vulkan sweep after the final patch |
+| Duplex cancellation | Explicit `response.cancel` path not replayed | 5.5 `interrupt` closes the current unit; the cancellation transport boundary remains untested |
 
 ## Live GPU path
 

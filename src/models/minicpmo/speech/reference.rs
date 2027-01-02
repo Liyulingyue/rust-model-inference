@@ -42,7 +42,7 @@ impl Speech {
                 .ok_or("Voice cloning needs token2wav-gguf/reference.gguf")?,
         );
         let (speaker, codes, mel) = net.reference_features(pcm, cancel)?;
-        let mut cache = flow::Cache::empty(speaker);
+        let mut cache = flow::Cache::empty(speaker, self.version()?);
         self.flow_chunk(
             &mut cache,
             &codes,

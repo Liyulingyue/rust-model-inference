@@ -385,7 +385,12 @@ pub(crate) fn build_text_runtime_with_media(
     }
     let _scope = policy.enter_legacy_scope();
     let inner: Box<dyn TextRuntime> = if omni {
-        Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?)
+        match crate::models::minicpmo::version(options.source.as_ref()) {
+            Some(crate::models::minicpmo::Version::V55) => {
+                Box::new(crate::models::minicpmo::runtime55::Runtime::new(options)?)
+            }
+            _ => Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?),
+        }
     } else if crate::app::text::uses_llama_trunk(arch) {
         Box::new(LlamaTextRuntime::new(options)?)
     } else if matches!(
