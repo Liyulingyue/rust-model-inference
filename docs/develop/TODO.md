@@ -972,11 +972,14 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       0.1.1 的版本号与 MSRV 声明已经改好，**但发布本身仍然要一个持有 crates.io
       token 的人手工执行**，所以这条还没结。
       **要做什么**：写一份 `RELEASING.md`（checklist：改版本号 → `cargo publish
-      --dry-run` → `cargo publish` → 打 tag → 发 GitHub release）；CI 加一档
-      「准备发布」（`cargo publish --dry-run`，并校验 tag 与 `Cargo.toml` 的版本号
-      一致）；release notes 的落点定成 GitHub release body（仓库没有 CHANGELOG.md，
-      细节已经在 `COMPLETED_NOTES.md` 里）；顺便把 `v0.1.0` 的 tag 补上
-      （指向 `a47fde37`）。
+      --dry-run` → `cargo publish` → 记下这一版对应哪个 commit → 发 GitHub release）；
+      CI 加一档「准备发布」（`cargo publish --dry-run`，不需要 token）；release notes
+      的落点定成 GitHub release body（仓库没有 CHANGELOG.md，细节已经在
+      `COMPLETED_NOTES.md` 里）。
+      **tag 暂缓**：0.x 阶段不打 tag（API 还没稳，打出来的 tag 也只是「某个不确定的
+      快照」），所以「这一版对应哪个 commit」得靠文档记下来，而不是靠 tag。
+      （crates.io 上 **0.1.1 这个版本号一旦用过就废了**——yank 也不行——所以后面再有
+      修复只能发 0.1.2，不要指望重发同一个版本号。）
 - [ ] **`KvFormat::Auto`：让 crate 自己按 CPU 能力选 KV 精度** ——
       #548 的第 5 条建议（可选）。现在 `KvFormat` 只有 `F32`（默认）与 `F16`
       （`src/core/scratchpad.rs`），**下游要选对精度得自己判断这台机器有没有半精度**
