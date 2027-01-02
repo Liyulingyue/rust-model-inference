@@ -310,6 +310,33 @@ jobs:
       - name: The architecture registry matches the code
         run: python3 scripts/arch_audit.py --check
 
+  simd-guard-audit:
+    name: SIMD guard audit
+    # A function that carries `#[target_feature(enable = ...)]` may run
+    # instructions the baseline does not have, so the guard in front of it
+    # has to prove the CPU really has those extensions -- and the guard has
+    # to be a *runtime* check, because an architecture does not imply an
+    # extension (ARMv8-A has NEON but no half-precision arithmetic).
+    #
+    # Two SIGILLs came out of breaking that:
+    #
+    # * #548 -- `ops/dot.rs` guarded the half-precision dot with
+    #   `is_aarch64_feature_detected!("fp16")`, a macro that expands to
+    #   `true` once the feature is on at compile time, and enabling it is
+    #   what the `fmla .8h` assembly needs to be assembled at all. A
+    #   Kirin 970 (ARMv8.0, no FEAT_ASIMDHP) died on the first `fmla`.
+    # * `ops/float.rs` -- the F16 conversion kernel declared `avx2 + f16c`
+    #   while the guard only checked `has_f16c()`, and the compiler put
+    #   `vbroadcastss ymm` (AVX2) into it. An x86 CPU with F16C and no
+    #   AVX2 would take that path and die the same way.
+    #
+    # The script reads the source tree as text: no toolchain, no build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every SIMD guard proves the features its kernel declares
+        run: python3 scripts/simd_guard_audit.py --check
+
   doc-claim-audit:
     name: document claims audit
     # The documents quote a lot of facts about the tree: how many lines a
