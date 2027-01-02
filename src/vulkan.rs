@@ -252,6 +252,8 @@ pub struct VulkanContext {
     /// weight-only projection instead, and this flag keeps that fact out
     /// of the arenas.
     tiled_q4_k_compiled: AtomicBool,
+    /// The per-device Q8_0 fast path can fail independently of Q4_K.
+    tiled_q8_0_compiled: AtomicBool,
     /// Whether the device built the wide-chunk F32 projection.
     ///
     /// That kernel needs a 256-invocation workgroup, which a device may not
@@ -765,6 +767,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
+                            tiled_q8_0_compiled: AtomicBool::new(false),
                             f32_small_wide_compiled: AtomicBool::new(false),
                             cooperative_matrix: candidate.cooperative_matrix,
                             cooperative_matrix_enabled: candidate.cooperative_matrix

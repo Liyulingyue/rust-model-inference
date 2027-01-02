@@ -3,6 +3,7 @@ pub mod api;
 mod audio;
 mod audio_chat;
 mod audio_speech;
+mod audio_video;
 mod auk;
 mod decision;
 mod diffusion;
@@ -106,6 +107,7 @@ enum Backend {
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
+    AudioVideo(audio_video::AudioVideoBackend),
     Iris(iris_video::IrisBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
@@ -205,7 +207,7 @@ impl Backend {
             Self::Pjit(_) => "pjit",
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
-            Self::Video(_) | Self::Iris(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) | Self::AudioVideo(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1967,6 +1969,22 @@ fn synthesize_tts_frames(
 // Backend construction
 // =============================================================================
 
+/// The MiniMax-H3 backend, built in its own frame.
+///
+/// `build_backend` materializes a whole `Backend` per branch, and the enum
+/// is 34 KB. The frame it gets in a debug build is already at the limit a
+/// test thread has, so the H3 branch builds its payload in a helper
+/// instead of adding a slot to the caller's frame.
+fn build_audio_video_backend(
+    options: &CliOptions,
+    source: Box<dyn TensorSource>,
+) -> Result<Arc<Backend>, String> {
+    Ok(Arc::new(Backend::AudioVideo(audio_video::build(
+        options,
+        Arc::from(source),
+    )?)))
+}
+
 fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
@@ -2044,6 +2062,9 @@ fn build_backend(
                 options,
                 Arc::from(source),
             )?)));
+        }
+        if crate::models::diffusion::minimax_h3::matches_model(source.as_ref()) {
+            return build_audio_video_backend(options, source);
         }
     }
     let decision_source =
@@ -3514,6 +3535,7 @@ pub fn run_server() {
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("MiniMax-H3 serves POST /v1/videos/generations with a prompt and optional inline base64 references. Returns MP4 with stereo audio.");
         println!("VoxCPM2: --model VoxCPM2-BF16.gguf --tts [--steps N] [--cfg-scale F] [--max-tokens N] [--seed U32] [--instruction STYLE] serves POST /v1/audio/speech with input, optional reference_audio_base64 and paired prompt_audio_base64/prompt_text, WAV or streaming PCM at 48 kHz");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
@@ -3665,6 +3687,9 @@ pub fn run_server() {
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
+    let joint_video_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::minimax_h3::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
     let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
     // AuK requires a separate VAE GGUF and its options skip the image validators.
@@ -3685,6 +3710,8 @@ pub fn run_server() {
             crate::app::tts::validate_voxcpm2_options(&options).map(|_| ())
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
+        } else if joint_video_invocation {
+            crate::app::audio_video::defaults(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
         } else if let Some(kind) = diffusion_kind {
@@ -3861,6 +3888,11 @@ pub fn run_server() {
             "/v1/videos/generations",
             post(video_generation::generate)
                 .layer(DefaultBodyLimit::max(video_generation::MAX_JSON_BYTES)),
+        ),
+        Backend::AudioVideo(_) => router.route(
+            "/v1/videos/generations",
+            post(audio_video::generate)
+                .layer(DefaultBodyLimit::max(crate::app::audio_video::MAX_JSON)),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",

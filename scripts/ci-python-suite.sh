@@ -6,11 +6,14 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2027-01-02 (D3.1 Nano follow-up and Majorana 1): `tools/` holds **136** test files and this script
-# covers **136** of them. The D3 Nano converter/oracle tests, the D3.1 Nano
+# Re-measured 2027-01-02 (D3.1 Nano follow-up, MiniMax-H3 and Majorana 1): `tools/` holds **139** test files and this script
+# covers **139** of them. The D3 Nano converter/oracle tests, the D3.1 Nano
 # oracle tests, the two Search-ASR tests
 # (`tools/converter/search_asr/test_convert_search_asr.py`,
-# `tools/oracle/search_asr/test_compare_trace.py`) and the two Majorana 1
+# `tools/oracle/search_asr/test_compare_trace.py`), the three MiniMax-H3
+# tests (`tools/converter/minimax_h3/test_convert.py`,
+# `tools/oracle/minimax_h3/test_cli.py`,
+# `tools/oracle/minimax_h3/test_compare.py`) and the two Majorana 1
 # converter tests (`tools/converter/majorana_1/test_convert.py`,
 # `tools/converter/majorana_1/test_materialize.py`) were run first and passed.
 #
@@ -28,8 +31,10 @@
 #   unittest found 371. `--import-mode=importlib` is required: several
 #   directories hold a `test_convert.py`, and the default import mode
 #   cannot import two modules with the same basename.
-# * the **oracle** directories that use package imports
-#   (`from .oracle import ...`) also go to pytest: a relative import needs
+# * the **oracle** directories whose helpers use relative imports
+#   (`from .oracle import ...`) or package imports
+#   (`from tools.oracle.<dir>.<module> import ...`) also go to pytest: a
+#   relative import needs
 #   a package, and pytest imports them as `tools.oracle.<dir>.<module>`.
 # * the other **oracle** directories import their siblings by bare name
 #   (`import check`), which needs the directory on `sys.path` -- that is
@@ -104,6 +109,7 @@ tools/converter/ming_image/test_convert_ming_image.py
 tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
 tools/converter/minimind/test_convert_minimind3.py
+tools/converter/minimax_h3/test_convert.py
 tools/converter/neohorse/test_convert_neohorse.py
 tools/converter/neutrino2/test_convert.py
 tools/converter/ocria/test_convert_ocria.py
@@ -153,6 +159,7 @@ done <<'PYTEST_DIRS'
 tools/oracle/abot_world_iris
 tools/oracle/confucius4_t3po
 tools/oracle/idol
+tools/oracle/minimax_h3
 tools/oracle/motubrain2
 tools/oracle/search_asr
 tools/oracle/shared

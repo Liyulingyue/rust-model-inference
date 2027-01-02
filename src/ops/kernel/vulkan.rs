@@ -237,6 +237,35 @@ pub(crate) fn try_attention(
     value: &[f32],
     spec: crate::ops::nn::AttentionSpec,
 ) -> Option<Vec<f32>> {
+    try_attention_checked(query, key, value, spec, None)
+}
+
+/// Only the pooled, unmasked path opts into the same stale-result check
+/// used for other long sequences. A causal row cannot be checked in
+/// isolation because its visible key range depends on its position.
+fn attention_check_rows(spec: crate::ops::nn::AttentionSpec) -> Option<[usize; 9]> {
+    if spec.causal || spec.query_tokens < 256 || spec.key_tokens < 256 {
+        return None;
+    }
+    Some(std::array::from_fn(|i| i * (spec.query_tokens - 1) / 8))
+}
+
+pub(crate) fn try_pooled_attention(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: crate::ops::nn::AttentionSpec,
+) -> Option<Vec<f32>> {
+    try_attention_checked(query, key, value, spec, attention_check_rows(spec))
+}
+
+fn try_attention_checked(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: crate::ops::nn::AttentionSpec,
+    rows: Option<[usize; 9]>,
+) -> Option<Vec<f32>> {
     if !offload_enabled() || spec.head_dim > 1024 {
         return None;
     }
@@ -265,6 +294,38 @@ pub(crate) fn try_attention(
             .unwrap()
             .forward(query, key, value, &mut output, spec)
     })();
+    // The reference is itself an attention over the keys, so for a large
+    // attention it costs more than the device call it checks: the decoder's
+    // middle attention is one head of 384 dimensions over six thousand
+    // tokens, and checking it whole took twenty seconds against the
+    // device's tenths. Past a million multiply adds three query rows are
+    // checked instead, the way the DiT checks its own attention: the device
+    // gets whole tokens or whole heads wrong, so a wrong result shows up in
+    // any row.
+    //
+    // The pooled path asks for its own rows: it knows which query rows it
+    // wants checked, and it asks for them because a causal row cannot be
+    // checked in isolation.
+    let work = spec
+        .query_tokens
+        .saturating_mul(spec.key_tokens)
+        .saturating_mul(spec.head_dim);
+    let agrees = |data: &[f32]| match &rows {
+        Some(rows) => {
+            crate::ops::nn::attention_matches_cpu_sampled(query, key, value, data, spec, rows)
+        }
+        None if work <= 1 << 20 => {
+            crate::ops::nn::attention_matches_cpu(query, key, value, data, spec)
+        }
+        None => crate::ops::nn::attention_matches_cpu_sampled(
+            query,
+            key,
+            value,
+            data,
+            spec,
+            &[0, spec.query_tokens / 2, spec.query_tokens - 1],
+        ),
+    };
     match result {
         Ok(()) if crate::ops::float::all_finite(&output) => {
             // The device has been seen to return the numbers of an earlier
@@ -272,34 +333,7 @@ pub(crate) fn try_attention(
             // kernel before it is used. A retry of the same call usually
             // returns the right numbers, and a retry keeps the bits of a
             // healthy run.
-            //
-            // The reference is itself an attention over the keys, so for a
-            // large attention it costs more than the device call it checks:
-            // the decoder's middle attention is one head of 384 dimensions
-            // over six thousand tokens, and checking it whole took twenty
-            // seconds against the device's tenths. Past a million multiply
-            // adds three query rows are checked instead, the way the DiT
-            // checks its own attention: the device gets whole tokens or whole
-            // heads wrong, so a wrong result shows up in any row.
-            let work = spec
-                .query_tokens
-                .saturating_mul(spec.key_tokens)
-                .saturating_mul(spec.head_dim);
-            let verify = |values: &[f32]| {
-                if work <= 1 << 20 {
-                    crate::ops::nn::attention_matches_cpu(query, key, value, values, spec)
-                } else {
-                    crate::ops::nn::attention_matches_cpu_sampled(
-                        query,
-                        key,
-                        value,
-                        values,
-                        spec,
-                        &[0, spec.query_tokens / 2, spec.query_tokens - 1],
-                    )
-                }
-            };
-            if verify(&output) {
+            if agrees(&output) {
                 return Some(output);
             }
             let mut attempts = 0;
@@ -316,7 +350,7 @@ pub(crate) fn try_attention(
                 if !crate::ops::float::all_finite(&retry) {
                     break;
                 }
-                if verify(&retry) {
+                if agrees(&retry) {
                     return Some(retry);
                 }
             }
@@ -2031,6 +2065,32 @@ mod tests {
             }
         }
         eprintln!("PROBE churn 64 轮全部通过");
+    }
+
+    #[test]
+    fn pooled_attention_samples_boundaries_only_for_long_unmasked_sequences() {
+        let mut spec = crate::ops::nn::AttentionSpec {
+            query_tokens: 4059,
+            key_tokens: 4059,
+            query_heads: 56,
+            key_value_heads: 56,
+            head_dim: 128,
+            causal: false,
+            scale: 128f32.sqrt().recip(),
+        };
+        let rows = attention_check_rows(spec).unwrap();
+        assert_eq!(rows[0], 0);
+        assert_eq!(rows[4], 2029);
+        assert_eq!(rows[8], 4058);
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        spec.causal = true;
+        assert!(attention_check_rows(spec).is_none());
+        spec.causal = false;
+        spec.query_tokens = 255;
+        assert!(attention_check_rows(spec).is_none());
+        spec.query_tokens = 256;
+        spec.key_tokens = 255;
+        assert!(attention_check_rows(spec).is_none());
     }
 
     #[test]
