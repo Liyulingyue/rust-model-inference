@@ -1006,5 +1006,111 @@
         ]
       }
     }
+  },
+  "minicpmo_5_5_nvidia": {
+    "date": "2027-01-02",
+    "host": "NVIDIA GB10 (aarch64, integrated GPU, unified memory)",
+    "os": "driver 580.173.02",
+    "threads": 8,
+    "context": 1024,
+    "weights": "Q4_K_M",
+    "weights_source": "ModelScope OpenBMB/MiniCPM-o-5_5-GGUF @ 71d5672675cf656431ee4866001a28cf3b3e605d",
+    "language_file_bytes": 21166323776,
+    "build": "release-fast with --features vulkan",
+    "metric": "per-token decode wall time between two prompt lengths, warm page cache, seconds",
+    "notes": "The numbers above are the Apple M3 Max run. This block is the same model on an NVIDIA host, where the device path has no file-backed weight import to lean on and the command buffer is split differently. The official-runtime comparison was not re-run here: this host's .venv does not carry the pinned transformers runtime.",
+    "decode": {
+      "prompt": "用中文从 1 数到 100，每个数字后面跟一个逗号。",
+      "measurement": "8-token and 88-token runs, same prompt, the difference divided by 80 tokens",
+      "cpu_seconds_per_token": 0.034,
+      "cpu_tokens_per_s": 29.5,
+      "vulkan_before_seconds_per_token": 0.1052,
+      "vulkan_before_tokens_per_s": 9.5,
+      "vulkan_after_seconds_per_token": 0.0866,
+      "vulkan_after_tokens_per_s": 11.5,
+      "after_change": "the dispatch limit is 512 on this device instead of 16, so a token is not split into 41 submissions",
+      "answers_bit_identical": true
+    },
+    "startup": {
+      "vulkan_seconds_to_first_token": 5.42,
+      "cpu_seconds_to_first_token": 1.56,
+      "reason": "the weights are uploaded instead of imported: VK_EXT_external_memory_host is exposed by the driver, but importing the GGUF pages fails with \"Out of GPU memory\""
+    },
+    "submit_trace": {
+      "before": {
+        "tokens": 24,
+        "submissions": 999,
+        "record_total_ms": 2805.3,
+        "queue_submit_ms": 17.8,
+        "wait_for_fences_ms": 2783.4,
+        "wait_idle_ms": 0.0,
+        "reset_and_begin_ms": 16.0
+      },
+      "after": {
+        "tokens": 48,
+        "submissions": 159,
+        "record_total_ms": 4323.6,
+        "queue_submit_ms": 3.0,
+        "wait_for_fences_ms": 4319.9,
+        "wait_idle_ms": 0.0,
+        "reset_and_begin_ms": 4.9
+      },
+      "reading": "the device executes 99 % of the submission wall-clock and is never idle waiting for the host, so the cost is the work itself and not the submit path"
+    },
+    "per_layer": {
+      "dispatches_per_layer": 22,
+      "elapsed_us_min": 2051,
+      "elapsed_us_median": 2465,
+      "elapsed_us_max": 3123,
+      "probe": "RMI_QWEN35_LAYER_TRACE=1"
+    },
+    "kernel_probes": {
+      "recurrent_ssm_rows_1_us": "218-269",
+      "recurrent_ssm_rows_8_us": "615-767",
+      "experts_q4k_all_slots_rows_1_us": "158-211",
+      "experts_q6k_all_slots_rows_1_us": "228-274",
+      "experts_q6k_per_slot_rows_1_us": "309-316",
+      "dense_q4k_2048_rows_1_with_barrier_us": 36.49,
+      "dense_q4k_2048_rows_1_without_barrier_us": 23.87,
+      "dense_q6k_2048_rows_1_with_barrier_us": 44.43,
+      "dense_q6k_2048_rows_1_without_barrier_us": 24.98,
+      "dense_q4k_2048_rows_1_min_us_by_arena_mb": {
+        "16": 35.97,
+        "64": 35.6,
+        "256": 35.48,
+        "1024": 35.71
+      },
+      "reading": "the Q6_K all-slots path works at rows=1 and is the faster expert kernel there; the device-wide barrier after every dispatch is 1.53x-1.78x of the dispatch itself, and the arena size is not part of the dispatch cost. A first sequential measurement said the arena size was (63.3 us on 16 MiB against 104.0 us on 256 MiB); it does not reproduce, the device's clock was moving between the samples."
+    },
+    "cooperative_direct": {
+      "staged_seconds_88_tokens": 15.43,
+      "direct_seconds_88_tokens": 12.18,
+      "answers_bit_identical": true
+    },
+    "device_counters": {
+      "static_uploads": 735,
+      "static_upload_bytes": 20869450944,
+      "device_upload_fallbacks": 0
+    },
+    "entries": {
+      "cli_text_cpu": "前五个质数是：2、3、5、7、11。",
+      "cli_text_vulkan": "前五个质数是：2、3、5、7、11。",
+      "cli_image_cpu": "a red square, described as such",
+      "cli_image_vulkan": "a red square, described as such",
+      "cli_audio_cpu": "transcribed",
+      "cli_audio_vulkan": "transcribed",
+      "cli_tts_wav_bytes_cpu": 190124,
+      "cli_tts_wav_bytes_vulkan": 124844,
+      "http_chat_completions_text": "answered",
+      "http_chat_completions_image": "answered",
+      "http_jev_image_choice": "A",
+      "http_jev_image_probability": 0.9999982118606567,
+      "http_jev_image_probability_apple_m4": 0.9999985694885254,
+      "http_output_audio": "the message carries only content and role; no audio field came back"
+    },
+    "tests": [
+      "cargo test --lib: 2977 passed / 6 failed, the six are the known set on this host",
+      "the 16-dispatch and 512-dispatch runs produce bit-identical answers"
+    ]
   }
 }

@@ -2452,9 +2452,19 @@ impl Qwen35VulkanSession {
         // On Apple silicon an idle host wait between every two layers is
         // expensive. The opt-in streaming path and device-state sessions can
         // use the longer submission. Explicit intermediate captures still close it.
-        let dispatch_limit = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && (self.ops.streaming_enabled() || self.long_submission)
-            && self.context.device_name().starts_with("Apple M")
+        // The devices whose driver honours a long buffer take the long
+        // submission; the wait between two submissions drains the pipeline,
+        // and a hybrid model records about twenty-two dispatches per layer.
+        //
+        // Measured 2027-01-02 on an NVIDIA GB10 (aarch64, integrated GPU): a
+        // MiniCPM-o 5.5 decode token records 22 dispatches per layer, and the
+        // 16-dispatch limit split every token into 41 submissions. With the
+        // long limit the same run submits 159 times for 48 tokens, the
+        // answers are bit for bit the same, and the decode goes from 9.5 to
+        // 11.5 tokens per second.
+        let dispatch_limit = if (self.ops.streaming_enabled() || self.long_submission)
+            && (self.context.device_name().starts_with("Apple M")
+                || self.context.device_name().starts_with("NVIDIA"))
         {
             512
         } else {
@@ -2475,6 +2485,11 @@ impl Qwen35VulkanSession {
                 commands = commands.flush()?;
                 chunk_start = self.ops.recorded_dispatch_count();
             }
+            // Diagnostic: one submission per layer, so the wall-clock of each
+            // layer shows up on its own. The layer split costs a fence wait,
+            // so the numbers are an upper bound on the layer's device time.
+            let layer_started = std::time::Instant::now();
+            let layer_trace = std::env::var_os("RMI_QWEN35_LAYER_TRACE").is_some();
             if let Some(m) = routed {
                 if physical == m.start {
                     self.ops.record_mhc(
@@ -2720,6 +2735,15 @@ impl Qwen35VulkanSession {
             // input of the next one. A consumer that needs an intermediate
             // representation reads it here, before the next layer overwrites
             // it.
+            if layer_trace {
+                commands = commands.flush()?;
+                eprintln!(
+                    "qwen35.layer layer={layer_index} physical={physical} dispatches={} arena_bytes={} elapsed_us={}",
+                    self.ops.recorded_dispatch_count() - chunk_start,
+                    self.ops.arena().size,
+                    layer_started.elapsed().as_micros()
+                );
+            }
             if let Some(slot) = self.capture_slot(layer_index + 1) {
                 // The readback needs the dispatches of this layer to be
                 // done, so the chunk is submitted and a fresh command buffer

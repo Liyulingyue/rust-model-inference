@@ -727,6 +727,11 @@ impl Runtime {
                 finish = Finish::Cancelled;
             }
         }
+        // The same submit breakdown the other device paths print: where the
+        // submission wall-clock goes, so a slow device run can be attributed
+        // to the queue submit, the fence wait or the command-buffer reset.
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::dump_submit_trace();
         Ok(GeneratedText {
             text,
             token_ids,

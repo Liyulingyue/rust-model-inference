@@ -8674,6 +8674,87 @@ HOST_VISIBLE**。
 `memory_type_report`）、`src/models/minicpm5_moe/device.rs`（`cache_limit` /
 `windowed`）。
 
+### TODO-157: 混合模型每层的 dispatch 数 —— 下一根杠杆是**屏障的条数**
+
+**状态**：⚠️ 未做。命令缓冲的分段长度已按设备放开（见下），**每层那 22 个 dispatch
+后面跟着的 22 条屏障**还没有动。
+
+**现象**（NVIDIA GB10，aarch64 集成 GPU、统一内存、驱动 580.173.02；MiniCPM-o 5.5
+Q4_K_M；`RMI_QWEN35_LAYER_TRACE=1`）：
+
+* 40 层里 10 层是全注意力、30 层是 SSM（`full_attention_interval=4`）；
+* **每层 22 个 dispatch**，每层 2 051–3 123 µs（中位 2 465 µs）⇒ **平均约 118 µs 一个
+  dispatch**；
+* 这个 session 的 activation arena 是 **163 665 840 B（156.1 MiB）**；
+* 提交追踪（`RUST_GPU_SUBMIT_TRACE=1`）里 **99 % 的墙钟是设备在执行**（2 805 ms 中
+  2 783 ms 在 `wait_for_fences`），`wait_idle` 是 0 ⇒ 不是提交开销，也不是主机在等，
+  **是 GPU 自己跑得慢**。
+
+**根因是屏障，不是算子，也不是 arena**。operator arena 在**每个 dispatch 后面**发一条
+**设备级**的 `vk::MemoryBarrier`，所以两个 dispatch 永远不重叠。探针量的是同一条投影
+（2 048×2 048 的 Q4_K）：
+
+| | 有屏障 | 无屏障 | 倍数 |
+| --- | ---: | ---: | ---: |
+| Q4_K | 36.5 µs | 23.9 µs | **1.53×** |
+| Q6_K | 44.4 µs | 25.0 µs | **1.78×** |
+
+⇒ **一条屏障 12–20 µs**；一个 token 约 880 个 dispatch ⇒ **约 13 ms / 86.6 ms**。
+仓库里已经有「把两条屏障合并」的机制（`record_linear_dispatch_deferred`、
+`dense_defer_group_barrier()`），但只用在稠密投影的成对场景，**没有用到混合模型这条
+链上**。
+
+**已经排除的两条**（都量过，别再走一遍）：
+
+* **arena 尺寸无关**。先前一次**顺序**测量给出「16 MiB 上 63.3 µs、256 MiB 上
+  104.0 µs」，读起来像「屏障是全局的，buffer 越大越贵」。**复现不了**：把每个 arena
+  只建一次、**轮转**测量之后，最快样本在 16 / 64 / 256 / 1 024 MiB 上分别是
+  35.97 / 35.60 / 35.48 / 35.71 µs（Q6_K：47.3 / 46.6 / 49.7 / 46.3 µs）⇒ **平的**。
+  机制上也说得通：`vk::MemoryBarrier` **没有 buffer 范围**，不可能因为被它守着的
+  buffer 更大就更贵。顺序测量看到的是**时钟**：这台机器上**最小值稳、中位数在 70–120 µs
+  之间跑**，于是「后测的那个尺寸」看起来像「比先测的那个贵」。
+* **算子不缺**。Q6_K 的 all-slots 路径在 rows=1 **可用**，而且更快（228–274 µs 对
+  per-slot 的 309–316 µs）。原来的覆盖矩阵在 rows=1 跳过了这个组合，所以**解码真正用的
+  那个核从来没被量过**（探针已放开）。
+
+**其它核的账**（探针在 `src/vulkan/ops/bandwidth.rs`，decode 形状）：
+
+| 探针 | rows=1 | rows=8 |
+| --- | ---: | ---: |
+| recurrent SSM 更新（32 value heads、128 宽 head） | 218–269 µs | 615–767 µs |
+| 专家 Q4_K all-slots（2 048→512） | 158–211 µs | 927 µs |
+| 专家 Q6_K all-slots（512→2 048） | 228–274 µs | 1 094 µs |
+
+⇒ 一个 SSM 层的 2.5 ms 里，SSM 本身约 0.22 ms、三个专家投影约 0.7 ms，**剩下 1.5 ms
+是那 18 个小 dispatch（norm / 量化 / silu / reduce / attention）和它们的屏障**。
+
+**要做什么**（按代价从低到高）：
+
+1. **把屏障的条数降下来**：把「每个 dispatch 一条设备级屏障」换成「**一组** dispatch
+   一条」，或者换成 **range 屏障**（`compute_barrier_range` 已经有，`BY_REGION`，
+   只覆盖被写的字节区间）。**先量**：哪几对 dispatch 真的互相依赖？仓库里
+   `dense_defer_group_barrier()` 已经能推迟同组内的屏障，但只在稠密投影上生效。
+2. **把每层的 dispatch 数降下来**：22 个里有 norm、量化、silu、reduce、recurrent
+   投影这几类可以合并（融合 kernel）。少一个 dispatch 就是少一条屏障。
+3. **让 Q6_K 的 down 投影走 all-slots**：它已经是 decode 里更快的那条路，先确认融合
+   / 合并的收益没有被别处抵消。
+
+**门**（三条同时满足）：
+
+* **对齐路径逐位不动**：CPU 路径的输出逐位不变；
+* **不劣化**：设备路径与 CPU 的 `normalized_rmse` ≤ 0.03；
+* **加速**：同一段生成（88 token、context 1024、8 线程、页缓存已热）的每 token 墙钟
+  下降，且**输出逐位相同**（这一步是本轮 dispatch 上限改动用过的判据，继续沿用）。
+
+**量的时候注意**：这台机器的**最小值才是稳的**（中位数在 70–120 µs 之间跑）。任何
+「A 比 B 快」的结论，都要**轮转测量 + 报最小值**，否则量到的是时钟。
+
+**关联**：`src/vulkan/qwen35.rs`（分段上限、逐层诊断）、`src/vulkan/ops.rs`
+（`compute_barrier` / `compute_barrier_range` / `record_linear_dispatch_deferred` /
+`dense_defer_group_barrier`）、`src/vulkan/ops/bandwidth.rs`（四个新探针）、
+TODO-151（tensor core 的账）、
+[5.5 验证记录](../../tools/oracle/minicpmo/validation.md#re-run-on-an-nvidia-aarch64-host-2027-01-02)。
+
 ## 归档：已完成适配的模型
 
 已完成适配的模型，其**契约**（张量名、形状、参考 pin、复现命令）都在各自的

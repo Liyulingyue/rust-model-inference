@@ -87,6 +87,109 @@ Rust CPU is now 2.46x faster than llama.cpp CPU at prefill and 1.57x faster at d
 
 A 320-token context test with 12 seconds of frame-bearing input completed successfully after exercising the 5.5 history eviction/replay path. A 256-token context fails at session setup because the duplex prefix reserves 256 tokens for units; this is an explicit capacity error, not a fallback.
 
+### Re-run on an NVIDIA aarch64 host (2027-01-02)
+
+The 5.5 numbers above were taken on an Apple M3 Max (MoltenVK). This section
+records a re-run on an NVIDIA GB10 (aarch64, integrated GPU, unified memory,
+driver 580.173.02) with the same Q4_K_M weights, because the device path
+behaves differently there: there is no `VK_EXT_external_memory_host` import
+to lean on, and the command buffer is split differently.
+
+Weights: ModelScope `OpenBMB/MiniCPM-o-5_5-GGUF` at revision
+`71d5672675cf656431ee4866001a28cf3b3e605d`; the language file is
+21 166 323 776 bytes, the size the table above records. The vision, audio,
+TTS and token2wav components came from the same revision.
+
+**The device path is slower than the CPU here too, and the reason is the
+dispatch count.** A decode token records about twenty-two dispatches per
+layer (880 for the forty layers), and the whole token is one or a few
+submissions:
+
+| Measurement (88-token prompt, warm page cache, 8 threads, context 1024) | Value |
+| --- | ---: |
+| Rust CPU, per token | 0.0340 s (29.5 tok/s) |
+| Rust Vulkan, 16-dispatch limit (before) | 0.1052 s (9.5 tok/s) |
+| Rust Vulkan, 512-dispatch limit (after) | 0.0866 s (11.5 tok/s) |
+| Rust Vulkan, startup to the first token | 5.4 s |
+| Rust CPU, startup to the first token | 1.5 s |
+
+The submit trace (`RUST_GPU_SUBMIT_TRACE=1`) puts the time where it belongs:
+of 2 805 ms of submission wall-clock, 17.8 ms is the queue submit, 16.0 ms
+the command-buffer reset and **2 783 ms is the device executing** (99 %);
+`wait_idle` is zero, so the device is never idle waiting for the host.
+
+**The dispatch limit is per device.** The 16-dispatch limit exists because
+Meteor Lake's driver drops the tail of a long command buffer. On this host
+it split every token into 41 submissions, and each submission drained the
+pipeline. The limit is now 512 for the devices whose driver honours a long
+buffer (Apple M* and NVIDIA): the same run submits 159 times for 48 tokens
+instead of 999, the answers are **bit for bit the same**, and the decode goes
+from 9.5 to 11.5 tokens per second. The per-layer diagnostic
+(`RMI_QWEN35_LAYER_TRACE=1`) shows the layer cost itself: 22 dispatches and
+2 051-3 123 us per layer (median 2 465 us).
+
+**Where the per-layer time goes** (probes in `src/vulkan/ops/bandwidth.rs`,
+same device, decode shape):
+
+| Probe | rows=1 | rows=8 |
+| --- | ---: | ---: |
+| Recurrent SSM update (32 value heads, 128-wide head) | 218-269 us | 615-767 us |
+| Experts, Q4_K, all-slots (2 048 -> 512) | 158-211 us | 927 us |
+| Experts, Q6_K, all-slots (512 -> 2 048) | 228-274 us | 1 094 us |
+| Dense Q4_K projection (2 048 -> 2 048), with the barrier | 36.5 us | -- |
+| The same projection, without the barrier | 23.9 us | -- |
+| Dense Q6_K projection (2 048 -> 2 048), with the barrier | 44.4 us | -- |
+| The same projection, without the barrier | 25.0 us | -- |
+
+Three things fall out of it.
+
+The **Q6_K all-slots path does work at rows=1** and is the faster of the
+two expert kernels there (228-274 us against 309-316 us for the per-slot
+path); the probe used to skip that combination, so this repository had
+never measured the kernel the decode path actually uses.
+
+The **barrier after every dispatch is the price of the dispatch**. The
+operator arena puts a device-wide memory barrier after each dispatch, so
+two dispatches never overlap. The same projection costs 36.5 us with that
+barrier and 23.9 us without it -- the barrier is 1.53x of the dispatch
+(Q6_K: 1.78x). A decode token records about 880 dispatches, so that is
+roughly 13 ms of the 86.6 ms a token takes.
+
+The **arena size is not part of it**, and the first measurement said
+otherwise. A sequential measurement put the same dispatch at 63.3 us on a
+16 MiB arena and 104.0 us on a 256 MiB one, which reads as "the barrier is
+global, so a bigger arena costs more". It does not reproduce: measured
+round by round, with every arena built once, the fastest sample is 35.5-36.0
+us at 16, 64, 256 and 1 024 MiB alike (Q6_K: 46.3-49.7 us). The barrier is
+a `vk::MemoryBarrier` -- it has no buffer range, so it cannot cost more
+because the buffer it guards is bigger. What the sequential measurement saw
+was the device's clock: the minimum is stable, the median moves between 70
+and 120 us, so a size measured after a size looks like a difference
+between them.
+
+**The file-backed weight import does not port.** The Apple path imports the
+read-only GGUF pages into the device instead of uploading them (20.87 GB ->
+96.78 MB, warm-up 14.7 s -> 0.44 s). The NVIDIA driver does expose
+`VK_EXT_external_memory_host`, but importing the pages there fails with
+"Out of GPU memory", so this host keeps the upload and pays the 5.4 s
+startup. The Apple-only gate is therefore right, and this run records why.
+
+**The direct cooperative kernel wins here too.** `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0`
+(staged) took 15.43 s for the same 88 tokens and `=1` (direct) took 12.18 s,
+with bit-identical answers -- so the default that the Apple measurement
+turned on is also the right one on this host, even though the isolated
+kernel probe puts the staged kernel ahead on the wide decode shapes.
+
+**The entries work.** CLI text (`前五个质数是：2、3、5、7、11。`), CLI image
+(a red square, described as such), CLI audio (transcribed) and CLI TTS
+(190 124 bytes of WAV on CPU, 124 844 on Vulkan) all answer under `cpu` and
+`vulkan`. HTTP `/v1/chat/completions` answers the text and the image, and
+`/v1/jev/image` chose "A" (red) with probability 0.9999982118606567 -- the
+same choice the Apple run recorded at 0.9999985694885254, one ULP of
+rounding apart. The official-runtime comparison was not re-run here: this
+host's `.venv` does not carry the pinned transformers runtime, so the M4
+numbers above remain the oracle evidence.
+
 ### HTTP and WebSocket smoke
 
 The server was run on CPU with `--kv-cache f16` and the same Q4_K_M/vision/audio/TTS components. `POST /v1/chat/completions` returned `2, 3, 5, 7, 11` for text and `Red` for the red image; `/v1/video/chat` returned `Red`; `/v1/audio/chat` transcribed the Mandarin fixture; `output_audio:true` returned `Hello! How can I help you today` with 124,844 audio bytes and 61 speech codes; `/v1/audio/speech` returned a 32,684-byte RIFF WAV; `/v1/jev/image` chose A with probability `0.9999985695`. WebSocket `/v1/realtime` and `/v1/duplex` each produced four decisions (`listen,listen,listen,speak`), response text `你好，我`, two audio deltas, and a clean `session.closed`.
