@@ -227,9 +227,52 @@ pub unsafe fn matmul_bf16_vs_f32_neon_batched(
     }
 }
 
+/// Wide BF16×F32 matvec with the same four independent F64 lanes and reduction
+/// order as the scalar `dot_wide` reference.
+#[target_feature(enable = "neon")]
+pub unsafe fn matmul_bf16_vs_f32_neon_wide(
+    weight: &[u8],
+    input: &[f32],
+    output: &mut [f32],
+    n_in: usize,
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+
+    let weight_ptr = weight.as_ptr();
+    let input_ptr = input.as_ptr();
+    let output_ptr = output.as_mut_ptr();
+    let full = n_in - n_in % 4;
+
+    for (output_index, row) in (row_start..row_end).enumerate() {
+        let row_byte = row * n_in * 2;
+        let mut acc_lo = vdupq_n_f64(0.0);
+        let mut acc_hi = vdupq_n_f64(0.0);
+        let mut index = 0;
+        while index < full {
+            let bf16 = vld1_u16(weight_ptr.add(row_byte + index * 2).cast());
+            let values = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(bf16), 16));
+            let products = vmulq_f32(values, vld1q_f32(input_ptr.add(index)));
+            acc_lo = vaddq_f64(acc_lo, vcvt_f64_f32(vget_low_f32(products)));
+            acc_hi = vaddq_f64(acc_hi, vcvt_f64_f32(vget_high_f32(products)));
+            index += 4;
+        }
+        let mut sums = [0.0f64; 4];
+        vst1q_f64(sums.as_mut_ptr(), acc_lo);
+        vst1q_f64(sums.as_mut_ptr().add(2), acc_hi);
+        let tail_weight =
+            std::slice::from_raw_parts(weight_ptr.add(row_byte + full * 2), (n_in - full) * 2);
+        let tail_input = std::slice::from_raw_parts(input_ptr.add(full), n_in - full);
+        *output_ptr.add(output_index) = super::finish_wide_dot(sums, tail_weight, tail_input);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{matmul_bf16_vs_f32_neon, matmul_bf16_vs_f32_neon_batched};
+    use super::{
+        matmul_bf16_vs_f32_neon, matmul_bf16_vs_f32_neon_batched, matmul_bf16_vs_f32_neon_wide,
+    };
     use crate::ops::kernel::bf16::scalar::forward_f32_rows_scalar;
 
     #[test]
@@ -444,6 +487,36 @@ mod tests {
                 actual, expected,
                 "n_tokens={n_tokens} n_in={n_in} n_out={n_out} rows={row_start}..{row_end}"
             );
+        }
+    }
+
+    #[test]
+    fn neon_wide_matches_scalar_dot_wide() {
+        for n_in in [1usize, 3, 4, 7, 13, 32, 37] {
+            let n_out = 3;
+            let weight: Vec<u8> = (0..n_out * n_in)
+                .flat_map(|index| {
+                    crate::ops::f32_to_bf16(((index as f32) * 0.37).sin() * 4.0).to_le_bytes()
+                })
+                .collect();
+            let input: Vec<f32> = (0..n_in)
+                .map(|index| ((index as f32) * 0.71).cos())
+                .collect();
+            let mut actual = vec![0.0f32; n_out];
+            unsafe {
+                matmul_bf16_vs_f32_neon_wide(&weight, &input, &mut actual, n_in, 0, n_out);
+            }
+            for row in 0..n_out {
+                let expected = crate::ops::kernel::bf16::dot_wide(
+                    &weight[row * n_in * 2..(row + 1) * n_in * 2],
+                    &input,
+                );
+                assert_eq!(
+                    actual[row].to_bits(),
+                    expected.to_bits(),
+                    "n_in={n_in} row={row}"
+                );
+            }
         }
     }
 }

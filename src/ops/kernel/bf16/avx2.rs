@@ -35,9 +35,47 @@ avx2_matmul_packed!(
     scalar_unpack_bf16
 );
 
+/// Wide BF16×F32 matvec with the same four independent F64 lanes and reduction
+/// order as the scalar `dot_wide` reference.
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn matmul_bf16_vs_f32_avx2_wide(
+    weight: &[u8],
+    input: &[f32],
+    output: &mut [f32],
+    n_in: usize,
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let weight_ptr = weight.as_ptr();
+    let input_ptr = input.as_ptr();
+    let output_ptr = output.as_mut_ptr();
+    let full = n_in - n_in % 4;
+
+    for (output_index, row) in (row_start..row_end).enumerate() {
+        let row_byte = row * n_in * 2;
+        let mut acc = _mm256_setzero_pd();
+        let mut index = 0;
+        while index < full {
+            let bf16 = _mm_loadu_si64(weight_ptr.add(row_byte + index * 2));
+            let values = _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(bf16), 16));
+            let products = _mm_mul_ps(values, _mm_loadu_ps(input_ptr.add(index)));
+            acc = _mm256_add_pd(acc, _mm256_cvtps_pd(products));
+            index += 4;
+        }
+        let mut sums = [0.0f64; 4];
+        _mm256_storeu_pd(sums.as_mut_ptr(), acc);
+        let tail_weight =
+            std::slice::from_raw_parts(weight_ptr.add(row_byte + full * 2), (n_in - full) * 2);
+        let tail_input = std::slice::from_raw_parts(input_ptr.add(full), n_in - full);
+        *output_ptr.add(output_index) = super::finish_wide_dot(sums, tail_weight, tail_input);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::matmul_bf16_vs_f32_avx2;
+    use super::{matmul_bf16_vs_f32_avx2, matmul_bf16_vs_f32_avx2_wide};
     use crate::ops::kernel::bf16::scalar::forward_f32_rows_scalar;
 
     /// The kernels under test are `#[target_feature(enable = "avx2", enable =
@@ -116,6 +154,39 @@ mod tests {
         }
         let input: Vec<f32> = (0..n_in).map(|i| i as f32 * 0.03).collect();
         assert_avx2_eq_scalar("tail 3x40", &weight, &input, n_in, n_out);
+    }
+
+    #[test]
+    fn avx2_wide_matches_scalar_dot_wide() {
+        if !avx2_available() {
+            return;
+        }
+        for n_in in [1usize, 3, 4, 7, 13, 32, 37] {
+            let n_out = 3;
+            let weight: Vec<u8> = (0..n_out * n_in)
+                .flat_map(|index| {
+                    crate::ops::f32_to_bf16(((index as f32) * 0.37).sin() * 4.0).to_le_bytes()
+                })
+                .collect();
+            let input: Vec<f32> = (0..n_in)
+                .map(|index| ((index as f32) * 0.71).cos())
+                .collect();
+            let mut actual = vec![0.0f32; n_out];
+            unsafe {
+                matmul_bf16_vs_f32_avx2_wide(&weight, &input, &mut actual, n_in, 0, n_out);
+            }
+            for row in 0..n_out {
+                let expected = crate::ops::kernel::bf16::dot_wide(
+                    &weight[row * n_in * 2..(row + 1) * n_in * 2],
+                    &input,
+                );
+                assert_eq!(
+                    actual[row].to_bits(),
+                    expected.to_bits(),
+                    "n_in={n_in} row={row}"
+                );
+            }
+        }
     }
 }
 

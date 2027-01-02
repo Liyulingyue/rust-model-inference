@@ -22,11 +22,41 @@ pub mod neon;
 pub mod neon_q8;
 pub mod scalar;
 
+// Reduce the four independent F64 lanes, then add the scalar tail.
+//
+// The lanes are summed as `dot_wide` sums them, and the SIMD wide kernels
+// call this too, so the SIMD dispatch stays bit-identical to the scalar
+// `dot_wide` fallback. This is *not* the order of `scalar::dot_bf16`: that
+// one accumulates every element into a single F64 lane, so the two differ
+// in the last bits.
+pub(super) fn finish_wide_dot(sums: [f64; 4], weight_tail: &[u8], input_tail: &[f32]) -> f32 {
+    let mut sum = sums.iter().sum::<f64>();
+    for (w, &x) in weight_tail.chunks_exact(2).zip(input_tail) {
+        sum += f64::from(crate::ops::bf16_to_f32(u16::from_le_bytes([w[0], w[1]])) * x);
+    }
+    sum as f32
+}
+
+// Independent lanes allow SIMD widening without a serial F64 reduction.
+fn dot_wide(weight: &[u8], input: &[f32]) -> f32 {
+    let mut sums = [0.0f64; 4];
+    let mut chunks = input.chunks_exact(4);
+    for (w, x) in weight.chunks_exact(8).zip(&mut chunks) {
+        for lane in 0..4 {
+            let bits = u16::from_le_bytes([w[2 * lane], w[2 * lane + 1]]);
+            sums[lane] += f64::from(crate::ops::bf16_to_f32(bits) * x[lane]);
+        }
+    }
+    let full = input.len() - chunks.remainder().len();
+    finish_wide_dot(sums, &weight[full * 2..], chunks.remainder())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivationMode {
     F32,
     OrderedF32,
     RoundedBf16,
+    RoundedBf16Wide,
     ScalarReference,
 }
 
@@ -42,6 +72,24 @@ impl<'a> BF16Kernel<'a> {
             weight,
             activation: ActivationMode::F32,
         }
+    }
+
+    /// Round both operands to BF16 and accumulate in F64. This keeps small
+    /// residuals through cancellation before the next activation rounding.
+    pub(crate) fn with_wide_accumulation(weight: &'a [u8]) -> Self {
+        Self {
+            weight,
+            activation: ActivationMode::RoundedBf16Wide,
+        }
+    }
+
+    /// Whether the projection accumulates in the four independent F64 lanes.
+    ///
+    /// The wide path sums the products in F64, the plain one in F32, and
+    /// the two disagree in the last bits. A caller that has to pick one
+    /// contract per model asks for it here.
+    pub(crate) fn wide_accumulation(&self) -> bool {
+        self.activation == ActivationMode::RoundedBf16Wide
     }
 
     /// Round activations to BF16 before the normal projection dispatch.
@@ -100,13 +148,56 @@ impl<'a> BF16Kernel<'a> {
             return;
         }
         let mut rounded;
-        let input = if self.activation == ActivationMode::RoundedBf16 {
+        let input = if self.rounds_bf16_input() {
             rounded = input[..n_in].to_vec();
             crate::ops::bf16_round_inplace(&mut rounded);
             &rounded[..]
         } else {
             input
         };
+        if self.activation == ActivationMode::RoundedBf16Wide {
+            let (start, end) = Self::row_range(n_out, ith, nth);
+            if start >= end {
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if crate::ops::has_avx2_fma() {
+                    unsafe {
+                        avx2::matmul_bf16_vs_f32_avx2_wide(
+                            self.weight,
+                            input,
+                            &mut output[start..end],
+                            n_in,
+                            start,
+                            end,
+                        );
+                    }
+                    return;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if crate::ops::has_neon() {
+                    unsafe {
+                        neon::matmul_bf16_vs_f32_neon_wide(
+                            self.weight,
+                            input,
+                            &mut output[start..end],
+                            n_in,
+                            start,
+                            end,
+                        );
+                    }
+                    return;
+                }
+            }
+            for row in start..end {
+                let weight = &self.weight[row * n_in * 2..(row + 1) * n_in * 2];
+                output[row] = dot_wide(weight, input);
+            }
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             if n_in % 16 == 0 && crate::ops::has_avx512_fma() && crate::ops::has_avx512bw() {
@@ -288,7 +379,9 @@ impl<'a> Kernel for BF16Kernel<'a> {
     fn rounds_bf16_input(&self) -> bool {
         matches!(
             self.activation,
-            ActivationMode::RoundedBf16 | ActivationMode::ScalarReference
+            ActivationMode::RoundedBf16
+                | ActivationMode::RoundedBf16Wide
+                | ActivationMode::ScalarReference
         )
     }
 
@@ -495,6 +588,95 @@ mod tests {
         let mut output = [0.0f32; 2];
         kernel.forward(&[1.0, 2.0, 3.0], &mut output, 3, 2);
         assert_eq!(output, [14.0, 32.0]);
+    }
+
+    #[test]
+    fn wide_bf16_keeps_small_terms_across_cancellation_and_tails() {
+        let weight = bf16_bytes(&[1.0; 9]);
+        let kernel = BF16Kernel::with_wide_accumulation(&weight);
+        let mut output = [0.0];
+        let input = [1e8, 0., 0., 0., 1.003, 0., 0., 0., -1e8];
+        kernel.forward(&input, &mut output, input.len(), 1);
+        assert!((output[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wide_bf16_simd_dispatch_matches_scalar_dot_wide() {
+        for width in [4usize, 8, 16, 33, 64, 1152] {
+            let rows = 3;
+            let values: Vec<f32> = (0..rows * width)
+                .map(|index| (((index * 13 + 5) % 97) as f32 - 48.0) * 0.021)
+                .collect();
+            let weight = bf16_bytes(&values);
+            let input: Vec<f32> = (0..width)
+                .map(|index| (((index * 7 + 3) % 89) as f32 - 44.0) * 0.017)
+                .collect();
+            let mut rounded = input.clone();
+            crate::ops::bf16_round_inplace(&mut rounded);
+            let kernel = BF16Kernel::with_wide_accumulation(&weight);
+            let mut actual = vec![0.0f32; rows];
+            kernel.forward(&input, &mut actual, width, rows);
+            for row in 0..rows {
+                let expected = dot_wide(&weight[row * width * 2..(row + 1) * width * 2], &rounded);
+                assert_eq!(
+                    actual[row].to_bits(),
+                    expected.to_bits(),
+                    "width={width} row={row}"
+                );
+            }
+            let mut partitioned = vec![0.0f32; rows];
+            kernel.forward_f32_rows(&input, &mut partitioned, width, rows, 1, 2);
+            let (start, end) = BF16Kernel::row_range(rows, 1, 2);
+            for row in start..end {
+                assert_eq!(
+                    partitioned[row].to_bits(),
+                    actual[row].to_bits(),
+                    "partitioned width={width} row={row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual BF16 wide-accumulation benchmark"]
+    fn wide_bf16_benchmark() {
+        for (rows, width, iterations) in [
+            (2304usize, 2304usize, 8usize),
+            (2304, 256, 64),
+            (512, 512, 64),
+        ] {
+            let values: Vec<f32> = (0..rows * width)
+                .map(|index| ((index % 251) as f32 - 125.0) * 0.01)
+                .collect();
+            let weight = bf16_bytes(&values);
+            let mut input: Vec<f32> = (0..width)
+                .map(|index| ((index % 199) as f32 - 99.0) * 0.01)
+                .collect();
+            crate::ops::bf16_round_inplace(&mut input);
+            let kernel = BF16Kernel::with_wide_accumulation(&weight);
+            let mut output = vec![0.0f32; rows];
+            kernel.forward(&input, &mut output, width, rows);
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                kernel.forward(&input, &mut output, width, rows);
+            }
+            let simd = start.elapsed();
+            std::hint::black_box(&output);
+
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                for (row, slot) in output.iter_mut().enumerate() {
+                    *slot = dot_wide(&weight[row * width * 2..(row + 1) * width * 2], &input);
+                }
+            }
+            let scalar = start.elapsed();
+            std::hint::black_box(&output);
+            println!(
+                "wide_bf16 rows={rows} width={width} iterations={iterations}: \
+                 simd={simd:?} scalar={scalar:?} speedup={:.2}x",
+                scalar.as_secs_f64() / simd.as_secs_f64()
+            );
+        }
     }
 
     #[test]

@@ -6,14 +6,18 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2027-01-02: `tools/` holds **137** test files and this script
-# covers **137** of them. The two Search-ASR tests
+# Re-measured 2027-01-02 (D3.1 Nano follow-up, MiniMax-H3 and Majorana 1):
+# `tools/` holds **139** test files and this script
+# covers **139** of them. The D3 Nano converter/oracle tests, the D3.1 Nano
+# oracle tests, the two Search-ASR tests
 # (`tools/converter/search_asr/test_convert_search_asr.py`,
 # `tools/oracle/search_asr/test_compare_trace.py`), the three MiniMax-H3
 # tests (`tools/converter/minimax_h3/test_convert.py`,
 # `tools/oracle/minimax_h3/test_cli.py`,
-# `tools/oracle/minimax_h3/test_compare.py`) and the D3 Nano converter test
-# (`tools/converter/d3_nano/test_convert.py`) were run first and passed.
+# `tools/oracle/minimax_h3/test_compare.py`), the D3 Nano converter test
+# (`tools/converter/d3_nano/test_convert.py`) and the two Majorana 1
+# converter tests (`tools/converter/majorana_1/test_convert.py`,
+# `tools/converter/majorana_1/test_materialize.py`) were run first and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -101,6 +105,8 @@ tools/converter/laya/test_convert_laya.py
 tools/converter/mage_flow/test_convert_mage_flow.py
 tools/converter/mage_flow/test_convert_qwen3vl_vision.py
 tools/converter/mage_vl/test_convert_mage_vl.py
+tools/converter/majorana_1/test_convert.py
+tools/converter/majorana_1/test_materialize.py
 tools/converter/ming_image/test_convert_ming_image.py
 tools/converter/minicpm5_moe/test_convert.py
 tools/converter/minimind/test_convert_minimind2moe.py
