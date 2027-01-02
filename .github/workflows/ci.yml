@@ -568,6 +568,13 @@ jobs:
     # extension, and `RMI_REQUIRE_DOTPROD` turns "the emulator cannot run
     # the kernels" into a failed job instead of a job that quietly tests
     # nothing.
+    #
+    # `-fp16,-fhm` are off for the same reason: those two turn the std
+    # feature macros into a constant `true`, and the half-precision paths
+    # must be guarded by a *runtime* check (the CPU may have no half
+    # precision at all -- a Kirin 970, for instance). The assembly that
+    # needs them carries its own `#[target_feature]`, so the crate builds
+    # without them; see `src/ops/capability.rs`.
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -593,15 +600,28 @@ jobs:
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo check --locked --target aarch64-unknown-linux-gnu --lib
+      # The half-precision assembly needs LLVM's `fullfp16` / `fp16fml`, so
+      # the crate used to be unbuildable for aarch64 unless the consumer
+      # passed `-C target-feature=+fp16` -- and that flag is what turned the
+      # runtime guard into a constant `true` (SIGILL on a CPU without
+      # half-precision arithmetic). The assembly now carries its own
+      # `#[target_feature]`, so a build with no FP16 flag has to work.
+      #
+      # This has to be a *build*, not a `check`: `check` never runs the
+      # assembler, so it cannot see an instruction the target does not have.
+      - name: Build the aarch64 path without any FP16 flag
+        run: |
+          RUSTFLAGS="-C target-cpu=generic" \
+            cargo build --locked --target aarch64-unknown-linux-gnu --lib
       # The Vulkan feature has aarch64-only code (the F16 attention dot picks
       # its reduction mode at runtime from the host ISA: mode 2 on aarch64
       # NEON, mode 8 on x86 AVX2). Without this the aarch64 build of the
       # device path never reaches the compiler.
       - name: Cross-compile the aarch64 Vulkan path
         run: |
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
@@ -611,7 +631,7 @@ jobs:
           # The link has to go through the cross gcc: the host `cc` hands the
           # aarch64 objects to an x86 linker, which cannot place them.
           if ! CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl; then
             jq -r 'select(.message?.level == "error") | .message.rendered' target/aarch64-test-build.jsonl || true
             exit 1
