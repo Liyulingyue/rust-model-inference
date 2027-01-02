@@ -22,22 +22,27 @@ Model: `/Volumes/家用服务器专用/models/Vidu-S3-VTuber` + tokenizer
   latent input, temporal upsample at stages 0 and 1.
 - Tokenizer: `t5gemma-9b-9b-prefixlm-it`, special tokens enabled, truncation
   4096, no padding.
+- Image/video preprocessing: EXIF orientation, RGBA composited on white,
+  Pillow-compatible bicubic resize (including reference dimensions rounded to
+  16-pixel multiples); context video decoded at 24 fps and capped at 512 MiB
+  of decoded RGB frames.
 - Weight storage: DiT + text encoder EntroPack raw INT8 (`compress_method:
   raw`, `dtype: int8`, per-row F32 `weight_quant_scale`, convrot group
   `choose_group(in_features, 256)`); VAE/LightVAE/audio embedding BF16.
   No F32/BF16 DiT release or GGUF export exists upstream; no converter was
   added.
-- Architecture match: `dit_int8.json` contains `ViduS3AvatarDiTPruned`.
+- Architecture match: `dit_int8.json` names the
+  `ViduS3AvatarDiTPruned` model class.
 
 ## Coverage matrix
 
 | Capability | Weight format | Compute/KV | Backend | CLI evidence | HTTP evidence | Status (impl / verified) |
 |---|---|---|---|---|---|---|
-| First-frame avatar video, 0.5 s chunks | EntroPack INT8 DiT + T5Gemma, BF16 VAE/LightVAE | F32 activations with Q8_0 block-32 activation quantization, F32 KV | CPU | `16×16` 0.5 s → 13 frames; `64×64` 0.5 s → 13 frames, body mean 126–142 | `POST /v1/videos/generations` 16×16 0.5 s → 200 `video/mp4`, pixel-identical to CLI (`max_abs_diff=0`) | 已实现 / 通过（小尺寸） |
-| Context video (24 fps pose) | same | same | CPU | `64×64` 0.5 s with 13-frame context video → 13 frames | not run separately | 已实现 / CLI 通过，HTTP 未单独运行 |
-| Reference images (≤3) | same | same | CPU | `64×64` 0.5 s with 1 reference → 13 frames | request parser accepts `references`; not run | 已实现 / CLI 通过，HTTP 未单独运行 |
-| Multi-chunk (>0.5 s, KV history + trim) | same | same | CPU | not run with real weights | not run | 已实现 / 未运行（真实权重） |
-| Prompt cache | same | same | CPU | exercised on repeated prompts within a process only | not run | 已实现 / 单元测试 |
+| First-frame avatar video, 0.5 s chunks | EntroPack INT8 DiT + T5Gemma, BF16 VAE/LightVAE | F32 activations with Q8_0 block-32 activation quantization, F32 KV | CPU | `16×16` 0.5 s → 13 frames; `64×64` 0.5 s with context/reference → 13 frames | `POST /v1/videos/generations` 16×16 0.5 s → 200 `video/mp4`, pixel-identical to CLI (`max_abs_diff=0`) | 已实现 / 通过（小尺寸） |
+| Context video (24 fps pose) | same | same | CPU | `64×64` 0.5 s with 13-frame context video + 1 reference → 13 frames | 16×16 0.5 s and 1.0 s with 13/25-frame context video → 200, 13/25 frames | 已实现 / 通过 |
+| Reference images (≤3) | same | same | CPU | `64×64` 0.5 s with 1 reference → 13 frames | included in the context requests above; 1 reference → 200 | 已实现 / 通过 |
+| Multi-chunk (>0.5 s, KV history + trim) | same | same | CPU | not run separately (HTTP covers 2 and 8 chunks) | 16×16 1.0 s → 25 frames; 4.0 s → 97 frames (8 chunks, history trim after 7 entries) | 已实现 / 通过（CPU smoke；未做逐层 oracle） |
+| Prompt cache | same | same | CPU | exercised on repeated prompts within a process | reused across the HTTP requests in one server process | 已实现 / 通过 |
 | `--compute auto` | same | same | Auto | no Vulkan feature in this build → CPU fallback (same as CPU) | same | 已实现 / 通过（CPU fallback） |
 | `--compute vulkan` | same | — | Vulkan | rejected: `Vidu-S3 currently supports --compute cpu and --compute auto; strict Vulkan is unavailable` | server startup rejected with same message | 未实现（attention/RoPE/VAE 无完整设备路径）/ 门禁通过 |
 | Audio-driven motion | external audio VAE + wav2vec | — | — | `--audio` rejected | no field accepted | 未实现（缺外部 `GensPI/Vidu-S3` 资产） |
@@ -72,20 +77,47 @@ Command: see `tools/oracle/vidu_s3/README.md`.
   import requires Triton/CUDA); the independent F32 oracle above uses the
   same released weights and graph contract.
 
+## Numerical alignment (VAE encoder and streaming LightVAE, real weights)
+
+Commands: see `tools/oracle/vidu_s3/README.md`.
+
+- VAE encoder fixed trace: 13 frames at 16×16, 48×4×1×1 F32 latent, compared
+  with the official `WanVideoVAE38` module loaded from `vae.safetensors` in
+  F32. Metrics: `max_abs = 4.77e-6`, `rmse = 1.18e-6`,
+  `rel_rmse = 9.28e-7`, `cosine = 0.9999999999996`.
+- Streaming LightVAE fixed trace: one 1-frame head chunk followed by one
+  3-frame body chunk in Rust, 48×depth×2×2 latent, compared with the official
+  `ViduS3LightVAE` module loaded from `lightvae_decoder.safetensors` in F32
+  called once on the concatenated 1+3 latent frames (the production streaming
+  call shape; concatenated vs split differs by `8.3e-7` in F32). Both
+  implementations emit 13 frames at 32×32 with `max_abs = 0`, `rmse = 0`
+  after the same `[-1, 1]` to uint8 conversion.
+- These traces validate the VAE/LightVAE graphs and streaming cache semantics;
+  they are fixed-input checks, not a claim that all lossy BF16/CUDA paths are
+  bit-exact. The DiT head trace above remains the tolerance-based lossy check.
+
 ## End-to-end smoke
 
 - CLI 16×16, 0.5 s, seed 42, CPU 8 threads: 13 frames, 24 fps, H.264 MP4
-  (`/tmp/vidu16_run3.mp4`); head frame mean 119.66 (input mean ~122.7);
-  body frames are dark at 1×1 latent grid (out-of-distribution).
-- CLI 64×64, 0.5 s, seed 42, CPU 8 threads: 13 frames, body frame mean
-  126–142, std 39–62.
-- CLI 64×64 with `--video` (13-frame 24 fps context) and `--reference`:
-  13 frames, mean 121–134, std 36–43.
-- HTTP 16×16 0.5 s: `200 video/mp4`, 2021 bytes, 13 frames, pixel-identical
-  to the CLI output (`max_abs_diff = 0`).
+  (`/tmp/vidu16_review.mp4`); head frame mean 119.66; 1×1 latent grid output
+  is out-of-distribution. Wall clock 71.5 s including model load.
+- CLI 64×64, 0.5 s, seed 42, CPU 8 threads, with `--video` (13-frame 24 fps
+  context) and `--reference` (`/tmp/vidu64_review_ctx_ref.mp4`): 13 frames,
+  head mean/std 121.09/39.83, body frame mean 115.5–138.8, std 35.0–44.5;
+  wall clock 60.9 s including model load.
+- HTTP 16×16 0.5 s plain: `200 video/mp4`, 2009 bytes, 13 frames,
+  pixel-identical to the CLI output (`max_abs_diff = 0`, 2.2 s).
+- HTTP 16×16 0.5 s with context video + 1 reference: `200 video/mp4`,
+  2011 bytes, 13 frames (3.1 s).
+- HTTP 16×16 1.0 s with 25-frame context video + 1 reference: `200 video/mp4`,
+  2536 bytes, 25 frames (4.9 s).
+- HTTP 16×16 4.0 s plain: `200 video/mp4`, 5271 bytes, 97 frames (14.4 s);
+  covers the 7-entry history cap and eviction path.
 - Error paths: missing `--image`, `--duration 0.75`, `--audio`, strict
-  Vulkan all rejected with explicit messages; HTTP invalid width / unknown
-  model / malformed image data URL return 400 with JSON errors.
+  Vulkan all rejected with explicit messages; HTTP empty/oversized prompt,
+  invalid width, too many references, unknown model, malformed image data URL
+  and oversized decoded context video return 400 with JSON errors; missing
+  or unknown JSON fields return 422 and malformed JSON returns 400.
 
 ## Shared-code impact
 
@@ -103,12 +135,12 @@ Command: see `tools/oracle/vidu_s3/README.md`.
 
 ## Not verified / limitations
 
-- Real-weight multi-chunk generation (>0.5 s, history window eviction) and
-  HTTP context-video / reference requests.
+- Per-layer numerical alignment of references, context video, history, and
+  multi-step (steps 1–3) DiT forwards; the real-weight DiT oracle trace covers
+  only the step-0 head forward without history/context/reference.
 - Text encoder numerical alignment against the official T5Gemma oracle
   (tokenization and end-to-end prompt encoding run; per-layer logits not
   compared).
-- VAE / LightVAE numerical alignment against the official Wan VAE oracle.
 - Auto with a Vulkan-enabled build and a usable device (no Vulkan feature or
   device test on this host); GPU performance comparison.
 - Audio-driven motion, refiner, LoRA loading, GGUF export.

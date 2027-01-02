@@ -1,4 +1,4 @@
-//! HTTP transport for Vidu-S3-VTuber video generation.
+//! HTTP transport for avatar video generation.
 
 use std::sync::Arc;
 
@@ -18,22 +18,23 @@ use crate::app::CliOptions;
 use crate::models::diffusion::vidu_s3::media::{
     decode_image, decode_video, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES,
 };
-use crate::models::diffusion::vidu_s3::{Request, ViduS3Pipeline};
+use crate::models::diffusion::vidu_s3::pipeline::MAX_REFERENCES;
+use crate::models::diffusion::vidu_s3::{validate_prompt, Request, ViduS3Pipeline};
 
 use super::video_generation::error;
 use super::{compute_task, AppState, Backend};
 
 pub(super) const MAX_JSON_BYTES: usize = 192 * 1024 * 1024;
 
-pub(super) struct ViduBackend {
+pub(super) struct AvatarVideoBackend {
     pub(super) pipeline: Arc<ViduS3Pipeline>,
     pub(super) defaults: Defaults,
 }
 
-pub(super) fn build(cli: &CliOptions, threads: usize) -> Result<ViduBackend, String> {
+pub(super) fn build(cli: &CliOptions, threads: usize) -> Result<AvatarVideoBackend, String> {
     let defaults = crate::app::vidu_s3::validate_options(cli, true)?;
     crate::models::diffusion::dreamx::media::require_ffmpeg()?;
-    Ok(ViduBackend {
+    Ok(AvatarVideoBackend {
         pipeline: Arc::new(crate::app::vidu_s3::load_pipeline(cli, threads)?),
         defaults,
     })
@@ -113,6 +114,10 @@ pub(super) async fn generate(
 }
 
 fn prepare(request: ApiRequest, defaults: Defaults) -> Result<Request, String> {
+    validate_prompt(&request.prompt)?;
+    if request.references.len() > MAX_REFERENCES {
+        return Err("Vidu supports at most three reference images".into());
+    }
     let first_frame = inline_image(&request.image)?;
     let width = request
         .width
@@ -139,9 +144,6 @@ fn prepare(request: ApiRequest, defaults: Defaults) -> Result<Request, String> {
         .iter()
         .map(|value| inline_image(value))
         .collect::<Result<Vec<_>, _>>()?;
-    if references.len() > 3 {
-        return Err("Vidu supports at most three reference images".into());
-    }
     let noise = request
         .noise
         .as_deref()
@@ -282,5 +284,44 @@ mod tests {
     fn rejects_non_data_urls() {
         assert!(inline_image("not-an-image").is_err());
         assert!(inline_noise("abc", 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn validates_prompt_and_reference_count_before_decoding() {
+        let defaults = Defaults {
+            width: Some(16),
+            height: Some(16),
+            duration: DEFAULT_DURATION,
+            seed: DEFAULT_SEED,
+        };
+        let request = ApiRequest {
+            prompt: " \n ".into(),
+            image: "not-an-image".into(),
+            video: None,
+            references: Vec::new(),
+            model: None,
+            width: None,
+            height: None,
+            duration: None,
+            seed: None,
+            noise: None,
+        };
+        assert!(prepare(request, defaults).unwrap_err().contains("prompt"));
+
+        let request = ApiRequest {
+            prompt: "hello".into(),
+            image: "not-an-image".into(),
+            video: None,
+            references: vec!["x".into(); MAX_REFERENCES + 1],
+            model: None,
+            width: None,
+            height: None,
+            duration: None,
+            seed: None,
+            noise: None,
+        };
+        assert!(prepare(request, defaults)
+            .unwrap_err()
+            .contains("three reference"));
     }
 }

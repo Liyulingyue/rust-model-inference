@@ -25,11 +25,10 @@ pub(crate) const REFERENCE_EMBEDDINGS: usize = 8;
 pub(crate) const SINK_CHUNKS: usize = 2;
 pub(crate) const WINDOW_CHUNKS: usize = 5;
 pub(crate) const BODY_FRAMES: usize = 3;
-pub(crate) const ROPE_INTERPOLATE_FACTOR: f32 = 8.333333333333334;
+pub(crate) const ROPE_INTERPOLATE_FACTOR: f32 = 8.333_333_f32;
 pub(crate) const RMS_EPS: f32 = 1e-6;
 
 struct ViduLinear {
-    weight: &'static Weight<'static>,
     bias: Option<Vec<f32>>,
     n_in: usize,
     n_out: usize,
@@ -141,7 +140,6 @@ impl<'a> WeightLoader<'a> {
             None
         };
         Ok(ViduLinear {
-            weight: self.bindings[id],
             bias,
             n_in,
             n_out,
@@ -426,8 +424,6 @@ pub(crate) struct ViduDitModel {
     _source: Box<dyn TensorSource>,
     weights: ViduWeights,
     executor: Mutex<LinearExecutor<'static, 'static>>,
-    pool: Arc<ComputePool>,
-    policy: ComputePolicy,
 }
 
 impl ViduDitModel {
@@ -454,17 +450,7 @@ impl ViduDitModel {
             _source: source,
             weights,
             executor: Mutex::new(executor),
-            pool,
-            policy,
         })
-    }
-
-    pub(crate) fn policy(&self) -> ComputePolicy {
-        self.policy
-    }
-
-    pub(crate) fn pool(&self) -> &Arc<ComputePool> {
-        &self.pool
     }
 
     pub(crate) fn forward(

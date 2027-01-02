@@ -1,15 +1,15 @@
 //! Image and context-video preprocessing for Vidu-S3-VTuber.
 
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage};
 
 pub const FPS: usize = 24;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_DECODED_VIDEO_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, String> {
@@ -42,11 +42,22 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, String> {
     }))
 }
 
-pub fn resize_catmull_rom(image: &RgbImage, width: u32, height: u32) -> RgbImage {
-    if image.width() == width && image.height() == height {
-        return image.clone();
+pub fn resize_bicubic(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage, String> {
+    if width == 0 || height == 0 || image.width() == 0 || image.height() == 0 {
+        return Err("Vidu image resize dimensions must be nonzero".into());
     }
-    image::imageops::resize(image, width, height, FilterType::CatmullRom)
+    if image.width() == width && image.height() == height {
+        return Ok(image.clone());
+    }
+    let bytes = crate::models::gemma4::vision::resize_bicubic_pillow(
+        image.as_raw(),
+        image.width() as usize,
+        image.height() as usize,
+        width as usize,
+        height as usize,
+    )?;
+    RgbImage::from_raw(width, height, bytes)
+        .ok_or_else(|| "Vidu bicubic resize returned an invalid image".into())
 }
 
 pub fn reference_dimensions(
@@ -61,8 +72,14 @@ pub fn reference_dimensions(
     let scale = ((target_width as f64 * target_height as f64)
         / (image_width as f64 * image_height as f64))
         .sqrt();
-    let width = ((image_width as f64 * scale / 16.0).round().max(1.0) * 16.0) as u32;
-    let height = ((image_height as f64 * scale / 16.0).round().max(1.0) * 16.0) as u32;
+    let width = ((image_width as f64 * scale / 16.0)
+        .round_ties_even()
+        .max(1.0)
+        * 16.0) as u32;
+    let height = ((image_height as f64 * scale / 16.0)
+        .round_ties_even()
+        .max(1.0)
+        * 16.0) as u32;
     checked_pixels(width, height, "Vidu reference")?;
     Ok((width, height))
 }
@@ -112,6 +129,15 @@ pub fn decode_video(bytes: &[u8], max_frames: usize) -> Result<Vec<RgbImage>, St
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(3))
         .ok_or("Vidu context video frame size overflow")?;
+    let decoded_bytes = frame_bytes
+        .checked_mul(max_frames)
+        .ok_or("Vidu context video decoded size overflow")?;
+    if decoded_bytes > MAX_DECODED_VIDEO_BYTES {
+        return Err(format!(
+            "Vidu context video would decode to more than {} MiB",
+            MAX_DECODED_VIDEO_BYTES / (1024 * 1024)
+        ));
+    }
     let decoded = Command::new("ffmpeg")
         .args(["-v", "error", "-noautorotate", "-i"])
         .arg(&temporary.path)

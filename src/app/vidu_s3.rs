@@ -11,8 +11,8 @@ use crate::core::thread_pool::ComputePool;
 use crate::models::diffusion::vidu_s3::media::{
     decode_image, decode_video, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES,
 };
-use crate::models::diffusion::vidu_s3::pipeline::MAX_CHUNKS;
-use crate::models::diffusion::vidu_s3::{Request, ViduS3Pipeline};
+use crate::models::diffusion::vidu_s3::pipeline::{MAX_CHUNKS, MAX_REFERENCES};
+use crate::models::diffusion::vidu_s3::{validate_prompt, Request, ViduS3Pipeline};
 
 pub const FPS: usize = 24;
 pub const DEFAULT_DURATION: f32 = 1.0;
@@ -76,6 +76,14 @@ pub fn validate_options(options: &CliOptions, server: bool) -> Result<Defaults, 
                 .into(),
         );
     }
+    if !server {
+        if let Some(prompt) = options.prompt.as_deref() {
+            validate_prompt(prompt)?;
+        }
+        if options.references.len() > MAX_REFERENCES {
+            return Err("Vidu supports at most three reference images".into());
+        }
+    }
     if let (Some(width), Some(height)) = (options.width, options.height) {
         validate_dimensions(width, height)?;
     } else if let Some(width) = options.width {
@@ -137,6 +145,7 @@ pub fn run_cli(options: &CliOptions, threads: usize) -> Result<(), String> {
         .as_deref()
         .filter(|prompt| !prompt.trim().is_empty())
         .ok_or("Vidu-S3 requires --prompt")?;
+    validate_prompt(prompt)?;
     let out = options
         .out
         .as_deref()

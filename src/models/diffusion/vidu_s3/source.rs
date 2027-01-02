@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
@@ -651,5 +651,14 @@ mod tests {
             .tensor_info("dreamx.video_vae.conv2.weight")
             .is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn maps_checkpoint_shortcut_names_to_the_residual_block_path() {
+        assert_eq!(
+            vae_name("encoder.downsamples.1.downsamples.0.shortcut.weight"),
+            "encoder.downsamples.1.downsamples.0.residual.shortcut.weight"
+        );
+        assert_eq!(vae_name("conv2.weight"), "conv2.weight");
     }
 }

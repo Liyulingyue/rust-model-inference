@@ -3,6 +3,9 @@
 `dit_oracle.py` is an independent PyTorch (CPU F32) implementation of the
 released dense DiT graph. It reads the EntroPack INT8 checkpoint directly
 (no DiffSynth import) and dequantizes the convrot-rotated weights in F32.
+`vae_oracle.py` and `lightvae_oracle.py` load the official Wan2.2 VAE and
+LightVAE model modules directly (without importing DiffSynth's CUDA/Triton
+top-level package) and compare the fixed Rust traces.
 
 ## Contract pin
 
@@ -44,12 +47,18 @@ Because the checkpoint and the production kernel both quantize activations
 `--q8-activation` mode additionally emulates the aarch64 NEON Q8_0 block-32
 activation quantization (F16 block scales, round-to-nearest-even, integer
 block dot + F32 accumulation) for a tighter diagnostic comparison.
+`lightvae_oracle.py` calls the official streaming decoder once on the
+concatenated 1+3-frame first chunk (production call shape), while the Rust
+trace test splits that into 1-frame and 3-frame `decode_chunk` calls.
 
 ## Commands
 
 ```sh
 python3 -m venv /tmp/vidu-oracle-venv
-/tmp/vidu-oracle-venv/bin/pip install torch numpy safetensors
+/tmp/vidu-oracle-venv/bin/pip install torch numpy safetensors einops tqdm
+
+git clone https://github.com/modelscope/DiffSynth-Studio /tmp/DiffSynth-Studio
+git -C /tmp/DiffSynth-Studio checkout 6bca5727541b64d80af11476bd028b6a172892a4
 
 /tmp/vidu-oracle-venv/bin/python tools/oracle/vidu_s3/dit_oracle.py \
   --model models/Vidu-S3-VTuber --q8-activation \
@@ -60,6 +69,22 @@ RMI_VIDU_TRACE_OUT=/tmp/vidu-rust-head.f32 \
 cargo test --locked --profile release-fast --lib \
   models::diffusion::vidu_s3::model::tests::real_weight_head_forward_writes_trace \
   -- --ignored --nocapture
+
+RMI_VIDU_MODEL_DIR="$PWD/models/Vidu-S3-VTuber" \
+RMI_VIDU_LIGHTVAE_OUT=/tmp/vidu-lightvae-rust.rgb \
+cargo test --locked --lib \
+  models::diffusion::vidu_s3::pipeline::tests::real_weight_streaming_lightvae_writes_trace \
+  -- --ignored --nocapture
+/tmp/vidu-oracle-venv/bin/python tools/oracle/vidu_s3/lightvae_oracle.py \
+  --model models/Vidu-S3-VTuber --rust /tmp/vidu-lightvae-rust.rgb
+
+RMI_VIDU_MODEL_DIR="$PWD/models/Vidu-S3-VTuber" \
+RMI_VIDU_VAE_OUT=/tmp/vidu-vae-rust.f32 \
+cargo test --locked --lib \
+  models::diffusion::vidu_s3::pipeline::tests::real_weight_vae_encoder_writes_trace \
+  -- --ignored --nocapture
+/tmp/vidu-oracle-venv/bin/python tools/oracle/vidu_s3/vae_oracle.py \
+  --model models/Vidu-S3-VTuber --rust /tmp/vidu-vae-rust.f32
 ```
 
 `VIDU_TRACE_LAYERS=1` prints the first four hidden values after patch

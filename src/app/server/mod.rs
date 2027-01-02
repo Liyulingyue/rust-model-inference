@@ -4,6 +4,7 @@ mod audio;
 mod audio_chat;
 mod audio_speech;
 mod auk;
+mod avatar_video;
 mod decision;
 mod diffusion;
 mod element_recognition;
@@ -22,7 +23,6 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
-mod vidu_s3;
 mod voice;
 mod world_action;
 use std::path::PathBuf;
@@ -108,7 +108,7 @@ enum Backend {
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
     Iris(iris_video::IrisBackend),
-    Vidu(vidu_s3::ViduBackend),
+    Vidu(avatar_video::AvatarVideoBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -1980,7 +1980,9 @@ fn build_backend(
             .map(usize::from)
             .unwrap_or(1);
         let threads = resolve_thread_count(options.threads, available);
-        return Ok(Arc::new(Backend::Vidu(vidu_s3::build(options, threads)?)));
+        return Ok(Arc::new(Backend::Vidu(avatar_video::build(
+            options, threads,
+        )?)));
     }
     if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
         let defaults = crate::app::tts::drama3_options(options)?;
@@ -3520,6 +3522,7 @@ pub fn run_server() {
         println!("{USAGE}");
         println!("Fish Audio Drama 3: --tts --model <drama-3 directory> [--compute cpu|auto|vulkan] (device path covers DAC) serves POST /v1/audio/speech on 127.0.0.1 by default. See tools/oracle/drama3/README.md.");
         println!("Text-to-video GGUFs (including Wan2.1 T2V) serve POST /v1/videos/generations and return video/mp4. See docs/usage/wan21.md.");
+        println!("Vidu-S3-VTuber: --model <Vidu-S3-VTuber directory> serves POST /v1/videos/generations with prompt/image and optional video/references. See docs/usage/vidu-s3.md.");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!(
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
@@ -3754,7 +3757,7 @@ pub fn run_server() {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
-        vidu_s3::build(&options, resolve_thread_count(options.threads, available))
+        avatar_video::build(&options, resolve_thread_count(options.threads, available))
             .map(|backend| Arc::new(Backend::Vidu(backend)))
     } else if motubrain2_invocation {
         build_world_action(&options).map(|engine| Arc::new(Backend::WorldAction(engine)))
@@ -3889,7 +3892,7 @@ pub fn run_server() {
         ),
         Backend::Vidu(_) => router.route(
             "/v1/videos/generations",
-            post(vidu_s3::generate).layer(DefaultBodyLimit::max(vidu_s3::MAX_JSON_BYTES)),
+            post(avatar_video::generate).layer(DefaultBodyLimit::max(avatar_video::MAX_JSON_BYTES)),
         ),
         Backend::MingImage(_) => router
             .route(

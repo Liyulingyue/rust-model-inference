@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use image::{Rgb, RgbImage};
+use image::RgbImage;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -17,7 +17,7 @@ use crate::models::diffusion::dreamx::video_vae::{
 use crate::models::motubrain2::TextEncoder;
 
 use super::audio::FixedAudioEmbedding;
-use super::media::{reference_dimensions, resize_catmull_rom, FPS};
+use super::media::{reference_dimensions, resize_bicubic, FPS};
 use super::model::{
     DitRequest, ReferenceLatent, ViduDitModel, BODY_FRAMES, SINK_CHUNKS, VIDEO_CHANNELS,
 };
@@ -29,6 +29,7 @@ pub const MAX_REFERENCES: usize = 3;
 const SIGMAS: [f32; 4] = [1.0, 0.953125, 0.75, 0.0];
 const STEPS: [usize; 3] = [3, 2, 1];
 
+#[derive(Debug)]
 pub struct Request {
     pub prompt: String,
     pub first_frame: RgbImage,
@@ -65,6 +66,12 @@ impl ViduS3Pipeline {
         pool: Arc<ComputePool>,
     ) -> Result<Self, String> {
         policy.check_build()?;
+        if !super::matches_directory(model_dir) {
+            return Err(format!(
+                "Vidu-S3 model directory {} must contain dit_int8.json with ViduS3AvatarDiTPruned",
+                model_dir.display()
+            ));
+        }
         if policy == ComputePolicy::Vulkan {
             return Err(
                 "Vidu-S3 currently supports --compute cpu and --compute auto; strict Vulkan is unavailable"
@@ -129,7 +136,7 @@ impl ViduS3Pipeline {
         let height = request.height;
         let caption = self.caption(&request.prompt)?;
         let references = self.encode_references(request, width, height)?;
-        let head_frame = resize_catmull_rom(&request.first_frame, width as u32, height as u32);
+        let head_frame = resize_bicubic(&request.first_frame, width as u32, height as u32)?;
         let head_latent = self
             .vae
             .encode_frames_diffusers(std::slice::from_ref(&head_frame))?;
@@ -274,7 +281,7 @@ impl ViduS3Pipeline {
         for image in &request.references {
             let (reference_width, reference_height) =
                 reference_dimensions(image.width(), image.height(), width as u32, height as u32)?;
-            let resized = resize_catmull_rom(image, reference_width, reference_height);
+            let resized = resize_bicubic(image, reference_width, reference_height)?;
             let latent = self.vae.encode_frames_diffusers(&[resized])?;
             let [_, _, latent_height, latent_width] = latent.shape();
             latents.push(ReferenceLatent {
@@ -297,12 +304,13 @@ impl ViduS3Pipeline {
         let count = BODY_FRAMES * 4;
         let start = (chunk_id - 1) * count;
         let mut frames = Vec::with_capacity(count + 1);
-        frames.push(resize_catmull_rom(anchor, width as u32, height as u32));
+        frames.push(resize_bicubic(anchor, width as u32, height as u32)?);
         for offset in 0..count {
             frames.push(
                 context_video
                     .get(start + offset)
-                    .map(|frame| resize_catmull_rom(frame, width as u32, height as u32))
+                    .map(|frame| resize_bicubic(frame, width as u32, height as u32))
+                    .transpose()?
                     .unwrap_or_else(|| RgbImage::new(width as u32, height as u32)),
             );
         }
@@ -332,12 +340,7 @@ fn validate_request(request: &Request) -> Result<(), String> {
     {
         return Err("Vidu width and height must be multiples of 16 between 16 and 2048".into());
     }
-    if request.prompt.trim().is_empty() {
-        return Err("Vidu prompt must not be empty".into());
-    }
-    if request.prompt.len() > MAX_PROMPT_BYTES {
-        return Err("Vidu prompt exceeds 64 KiB".into());
-    }
+    validate_prompt(&request.prompt)?;
     if request.references.len() > MAX_REFERENCES {
         return Err("Vidu supports at most three reference images".into());
     }
@@ -374,6 +377,16 @@ fn validate_request(request: &Request) -> Result<(), String> {
                 "Vidu noise must contain {expected} finite f32 values in [chunk, frame, y, x, channel] order"
             ));
         }
+    }
+    Ok(())
+}
+
+pub fn validate_prompt(prompt: &str) -> Result<(), String> {
+    if prompt.trim().is_empty() {
+        return Err("Vidu prompt must not be empty".into());
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err("Vidu prompt exceeds 64 KiB".into());
     }
     Ok(())
 }
@@ -439,6 +452,7 @@ fn slice_latent(latent: &VideoLatent, start: usize, frames: usize) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
 
     #[test]
     fn noise_file_order_becomes_channel_major_video() {
@@ -468,5 +482,76 @@ mod tests {
             noise: None,
         };
         assert!(validate_request(&request).is_err());
+    }
+
+    #[test]
+    fn validates_prompt_before_loading_or_generating() {
+        assert!(validate_prompt("hello").is_ok());
+        assert!(validate_prompt(" \n\t ").is_err());
+        assert!(validate_prompt(&"x".repeat(MAX_PROMPT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires RMI_VIDU_MODEL_DIR and the LightVAE checkpoint"]
+    fn real_weight_streaming_lightvae_writes_trace() {
+        let directory = std::env::var_os("RMI_VIDU_MODEL_DIR")
+            .map(PathBuf::from)
+            .expect("set RMI_VIDU_MODEL_DIR");
+        let output_path = std::env::var_os("RMI_VIDU_LIGHTVAE_OUT")
+            .map(PathBuf::from)
+            .expect("set RMI_VIDU_LIGHTVAE_OUT");
+        let source: Arc<dyn crate::core::tensor::TensorSource> = Arc::new(
+            open_lightvae_source(&directory.join("lightvae_decoder.safetensors")).unwrap(),
+        );
+        let mut decoder =
+            StreamingLightVaeDecoder::load(source, Arc::new(ComputePool::new(8)), SCHEME3_DIMS)
+                .unwrap();
+        let fixed = |depth: usize| {
+            let values = (0..48 * depth * 2 * 2)
+                .map(|index| ((index * 19 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            VideoLatent::new(values, [48, depth, 2, 2]).unwrap()
+        };
+        let mut output = Vec::new();
+        for frame in decoder
+            .decode_chunk(&fixed(1))
+            .unwrap()
+            .into_iter()
+            .chain(decoder.decode_chunk(&fixed(3)).unwrap())
+        {
+            output.extend_from_slice(frame.as_raw());
+        }
+        std::fs::write(output_path, output).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires RMI_VIDU_MODEL_DIR and the Wan2.2 VAE checkpoint"]
+    fn real_weight_vae_encoder_writes_trace() {
+        let directory = std::env::var_os("RMI_VIDU_MODEL_DIR")
+            .map(PathBuf::from)
+            .expect("set RMI_VIDU_MODEL_DIR");
+        let output_path = std::env::var_os("RMI_VIDU_VAE_OUT")
+            .map(PathBuf::from)
+            .expect("set RMI_VIDU_VAE_OUT");
+        let source: Arc<dyn crate::core::tensor::TensorSource> =
+            Arc::new(open_vae_source(&directory.join("vae.safetensors")).unwrap());
+        let vae = Wan22Vae::load(source, Arc::new(ComputePool::new(8))).unwrap();
+        let frames = (0..13)
+            .map(|frame| {
+                RgbImage::from_fn(16, 16, |x, y| {
+                    Rgb([
+                        ((x * 13 + y * 7 + frame * 11) % 256) as u8,
+                        ((x * 5 + y * 17 + frame * 3) % 256) as u8,
+                        ((x * 23 + y * 2 + frame * 19) % 256) as u8,
+                    ])
+                })
+            })
+            .collect::<Vec<_>>();
+        let latent = vae.encode_frames_diffusers(&frames).unwrap();
+        let mut output = Vec::with_capacity(latent.as_slice().len() * 4);
+        for value in latent.as_slice() {
+            output.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(output_path, output).unwrap();
     }
 }

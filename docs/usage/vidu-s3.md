@@ -34,7 +34,9 @@ models/
 The tokenizer directory is looked up next to the model directory
 (`t5gemma-9b-9b-prefixlm-it` or `google--t5gemma-9b-9b-prefixlm-it`); use
 `--components <dir>` to point at it explicitly. The model directory is
-recognised by `dit_int8.json` containing `ViduS3AvatarDiTPruned`.
+recognised by `dit_int8.json` naming the `ViduS3AvatarDiTPruned` model class.
+Input images and video frames are resized with Pillow-compatible bicubic
+filtering; RGBA images are composited onto white after EXIF orientation.
 
 `ffmpeg` and `ffprobe` must be on `PATH`: MP4 encoding and context-video
 decoding shell out to them.
@@ -76,6 +78,8 @@ Validation rules:
   frames (head + 12), each later segment emits 12 frames at 24 fps.
 - `--prompt`: non-empty, at most 64 KiB; `--image`, `--prompt`, `--out` are
   required and `--out` must end in `.mp4`.
+- Decoded context video is capped at 512 MiB; larger decoded inputs are
+  rejected before `ffmpeg` starts.
 
 ## HTTP
 
@@ -105,10 +109,11 @@ accepts JSON and returns `video/mp4`:
 
 Only `prompt` and `image` are required; other fields fall back to server
 defaults or the first-frame size. Inline images are capped at 16 MiB, inline
-videos at 64 MiB, and the JSON body at 192 MiB. Unknown fields, an unknown
-`model`, invalid dimensions/duration or malformed data URLs return HTTP 400
-(missing or unknown JSON fields return 422 from Axum deserialization, malformed
-JSON syntax returns 400); a busy generation slot returns 429.
+videos at 64 MiB, decoded context video at 512 MiB, and the JSON body at
+192 MiB. Missing or unknown JSON fields return HTTP 422 from Axum
+deserialization and malformed JSON syntax returns 400. An unknown `model`,
+invalid dimensions/duration, malformed data URLs or an oversized decoded
+context video return 400; a busy generation slot returns 429.
 
 ## Precision and backends
 
