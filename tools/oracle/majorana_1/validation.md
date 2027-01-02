@@ -59,12 +59,14 @@ engine rather than a model feature: it renders the model's own chat template
 and reads the label probabilities, so Majorana 1 would take the same path as
 the legacy Inkling 2 files, with the same model-agnostic fixture in
 `tools/oracle/inkling2/check_interfaces.py`. It is untested here, not
-unimplemented, and one CLI call plus one HTTP call would close it. The BF16
-row has no Auto or strict Vulkan cell either: the device path offloads the
-output projection only, and the Q4_K row already shows what that path costs
--- its Vulkan and CPU columns are identical (3/6 steps within tolerance, max
-relative L2 0.032178 on both), so the device output projection adds nothing
-to the residual.
+unimplemented, and the same harness would close it -- the fixture's inputs do
+not mention the model, though the label it expects ("Blue" for "The sky is
+blue.") is a property of the model's own template, so the first run reports
+whether that expectation holds here. The BF16 row has no Auto or strict Vulkan
+cell either: the device path offloads the output projection only, and the
+Q4_K row already shows what that path costs -- its Vulkan and CPU columns are
+identical (3/6 steps within tolerance, max relative L2 0.032178 on both), so
+the device output projection adds nothing to the residual.
 
 ### The weight-format ladder
 
@@ -227,6 +229,6 @@ cargo test --locked --profile release-fast --lib \
 ## Outstanding evidence
 
 - Reduce the remaining Q4_K replay error and repeat both backends at the original limits.
-- Export and inspect F32, F16, Q8_0, and IQ4_NL GGUFs.
-- Run the six-step reference-fed logit matrix for the remaining formats.
+- Export an IQ4_NL GGUF and run the six-step reference-fed logit matrix: its 32-value blocks divide the 1,152-wide expert rows, so it is the cheapest of the pending formats and needs no Q8_0 fallback.
+- Export a Q8_0 GGUF for the activation path on the 128 expert banks, and an F16 GGUF for the near-zero-noise row. The F32 export buys no new separation and stays conversion-only.
 - Add real-weight JEV coverage for the Majorana chat template.
