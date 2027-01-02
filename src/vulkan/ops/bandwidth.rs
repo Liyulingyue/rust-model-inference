@@ -249,6 +249,10 @@ fn median_dispatch_us(
 /// cost does not follow the weight bytes. The dimensions below are the
 /// ones a Qwen3.5 MoE checkpoint uses (16 key heads, 32 value heads, a
 /// 128-wide head). Timing is diagnostic, never a correctness gate.
+///
+/// Run one probe at a time (`--test-threads=1`): the probes are
+/// `#[ignore]`d, but a filtered run still runs the selected tests in
+/// parallel, and on one device they measure each other.
 #[test]
 #[ignore = "requires a physical Vulkan device"]
 fn recurrent_ssm_projection_timings() {
@@ -400,6 +404,10 @@ fn barrier_cost_per_dispatch() {
 /// difference between the sizes. The minimum is the number to read: it is
 /// the one sample that ran at the device's best clock. Timing is
 /// diagnostic, never a correctness gate.
+///
+/// Run one probe at a time (`--test-threads=1`): the probes are
+/// `#[ignore]`d, but a filtered run still runs the selected tests in
+/// parallel, and on one device they measure each other.
 #[test]
 #[ignore = "requires a physical Vulkan device"]
 fn dispatch_cost_against_the_arena_size() {

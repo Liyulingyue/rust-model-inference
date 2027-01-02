@@ -1026,8 +1026,8 @@
       "cpu_tokens_per_s": 29.5,
       "vulkan_before_seconds_per_token": 0.1052,
       "vulkan_before_tokens_per_s": 9.5,
-      "vulkan_after_seconds_per_token": 0.0866,
-      "vulkan_after_tokens_per_s": 11.5,
+      "vulkan_after_seconds_per_token": "0.0822-0.0866",
+      "vulkan_after_tokens_per_s": "11.5-12.2",
       "after_change": "the dispatch limit is 512 on this device instead of 16, so a token is not split into 41 submissions",
       "answers_bit_identical": true
     },
@@ -1070,17 +1070,16 @@
       "experts_q4k_all_slots_rows_1_us": "158-211",
       "experts_q6k_all_slots_rows_1_us": "228-274",
       "experts_q6k_per_slot_rows_1_us": "309-316",
-      "dense_q4k_2048_rows_1_with_barrier_us": 36.49,
-      "dense_q4k_2048_rows_1_without_barrier_us": 23.87,
-      "dense_q6k_2048_rows_1_with_barrier_us": 44.43,
-      "dense_q6k_2048_rows_1_without_barrier_us": 24.98,
+      "dense_q4k_2048_rows_1_with_barrier_us": "35.4-38.4",
+      "dense_q4k_2048_rows_1_without_barrier_us": "23.4-24.9",
+      "dense_q6k_2048_rows_1_with_barrier_us": "44.4-70.9",
+      "dense_q6k_2048_rows_1_without_barrier_us": "25.0-51.1",
       "dense_q4k_2048_rows_1_min_us_by_arena_mb": {
-        "16": 35.97,
-        "64": 35.6,
-        "256": 35.48,
-        "1024": 35.71
+        "16": 35.57,
+        "1024": 35.7
       },
-      "reading": "the Q6_K all-slots path works at rows=1 and is the faster expert kernel there; the device-wide barrier after every dispatch is 1.53x-1.78x of the dispatch itself, and the arena size is not part of the dispatch cost. A first sequential measurement said the arena size was (63.3 us on 16 MiB against 104.0 us on 256 MiB); it does not reproduce, the device's clock was moving between the samples."
+      "probe_note": "one probe at a time (--test-threads=1): four at once measure each other on this host",
+      "reading": "the Q6_K all-slots path works at rows=1 and is the faster expert kernel there; the device-wide barrier after every dispatch is about 1.5x of the dispatch itself (Q4_K), and the arena size is not part of the dispatch cost (35.57 us on a 16 MiB arena, 35.70 us on a 1 024 MiB one). A first sequential measurement said the arena size was (63.3 us on 16 MiB against 104.0 us on 256 MiB); it does not reproduce, the device's clock was moving between the samples."
     },
     "cooperative_direct": {
       "staged_seconds_88_tokens": 15.43,

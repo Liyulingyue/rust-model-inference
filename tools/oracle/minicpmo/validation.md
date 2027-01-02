@@ -109,7 +109,7 @@ submissions:
 | --- | ---: |
 | Rust CPU, per token | 0.0340 s (29.5 tok/s) |
 | Rust Vulkan, 16-dispatch limit (before) | 0.1052 s (9.5 tok/s) |
-| Rust Vulkan, 512-dispatch limit (after) | 0.0866 s (11.5 tok/s) |
+| Rust Vulkan, 512-dispatch limit (after) | 0.0822-0.0866 s (11.5-12.2 tok/s) |
 | Rust Vulkan, startup to the first token | 5.4 s |
 | Rust CPU, startup to the first token | 1.5 s |
 
@@ -124,7 +124,8 @@ it split every token into 41 submissions, and each submission drained the
 pipeline. The limit is now 512 for the devices whose driver honours a long
 buffer (Apple M* and NVIDIA): the same run submits 159 times for 48 tokens
 instead of 999, the answers are **bit for bit the same**, and the decode goes
-from 9.5 to 11.5 tokens per second. The per-layer diagnostic
+from 9.5 to 11.5-12.2 tokens per second (two runs of the same measurement
+differ by about five per cent; the clock on this host moves). The per-layer diagnostic
 (`RMI_QWEN35_LAYER_TRACE=1`) shows the layer cost itself: 22 dispatches and
 2 051-3 123 us per layer (median 2 465 us).
 
@@ -136,10 +137,10 @@ same device, decode shape):
 | Recurrent SSM update (32 value heads, 128-wide head) | 218-269 us | 615-767 us |
 | Experts, Q4_K, all-slots (2 048 -> 512) | 158-211 us | 927 us |
 | Experts, Q6_K, all-slots (512 -> 2 048) | 228-274 us | 1 094 us |
-| Dense Q4_K projection (2 048 -> 2 048), with the barrier | 36.5 us | -- |
-| The same projection, without the barrier | 23.9 us | -- |
-| Dense Q6_K projection (2 048 -> 2 048), with the barrier | 44.4 us | -- |
-| The same projection, without the barrier | 25.0 us | -- |
+| Dense Q4_K projection (2 048 -> 2 048), with the barrier | 35.4-38.4 us | -- |
+| The same projection, without the barrier | 23.4-24.9 us | -- |
+| Dense Q6_K projection (2 048 -> 2 048), with the barrier | 44.4-70.9 us | -- |
+| The same projection, without the barrier | 25.0-51.1 us | -- |
 
 Three things fall out of it.
 
@@ -150,22 +151,29 @@ never measured the kernel the decode path actually uses.
 
 The **barrier after every dispatch is the price of the dispatch**. The
 operator arena puts a device-wide memory barrier after each dispatch, so
-two dispatches never overlap. The same projection costs 36.5 us with that
-barrier and 23.9 us without it -- the barrier is 1.53x of the dispatch
-(Q6_K: 1.78x). A decode token records about 880 dispatches, so that is
-roughly 13 ms of the 86.6 ms a token takes.
+two dispatches never overlap. The same Q4_K projection costs 35.4-38.4 us
+with that barrier and 23.4-24.9 us without it -- the barrier is about
+1.5x of the dispatch (Q6_K: 1.4x-1.8x, noisier). A decode token records
+about 880 dispatches, so that is roughly 13 ms of the 86.6 ms a token
+takes.
 
 The **arena size is not part of it**, and the first measurement said
 otherwise. A sequential measurement put the same dispatch at 63.3 us on a
 16 MiB arena and 104.0 us on a 256 MiB one, which reads as "the barrier is
 global, so a bigger arena costs more". It does not reproduce: measured
-round by round, with every arena built once, the fastest sample is 35.5-36.0
-us at 16, 64, 256 and 1 024 MiB alike (Q6_K: 46.3-49.7 us). The barrier is
-a `vk::MemoryBarrier` -- it has no buffer range, so it cannot cost more
-because the buffer it guards is bigger. What the sequential measurement saw
-was the device's clock: the minimum is stable, the median moves between 70
-and 120 us, so a size measured after a size looks like a difference
-between them.
+round by round, with every arena built once, the fastest sample on a
+16 MiB arena is 35.6 us and on a 1 024 MiB arena 35.7 us -- the same
+number, at sixty-four times the size. The barrier is a `vk::MemoryBarrier`
+-- it has no buffer range, so it cannot cost more because the buffer it
+guards is bigger. What the sequential measurement saw was the device's
+clock: the minimum is stable, the median moves between 70 and 120 us, so a
+size measured after a size looks like a difference between them.
+
+**The probes need `--test-threads=1`.** They are `#[ignore]`d, and a
+filtered run still runs the selected tests in parallel: four probes at
+once on this host measure each other (the recurrent update comes out at
+554 us instead of 244 us). One probe at a time, and the numbers above
+reproduce.
 
 **The file-backed weight import does not port.** The Apple path imports the
 read-only GGUF pages into the device instead of uploading them (20.87 GB ->
