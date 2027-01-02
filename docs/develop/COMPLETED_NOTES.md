@@ -8385,3 +8385,66 @@ FEAT_ASIMDHP —— **不对**。A64 的浮点转换集（`fcvt` / `fcvtl`）**�
 `ops::capability::arm_tests` 过滤器）、`.github/workflows/ci.yml`（aarch64 job 的两个
 FP16 开关与新增的 build 步骤）、`Cargo.toml`（`ggml-f16-dot-parity` 的说明）、
 `README.md`（ARM64 一节）。
+
+### 4.123 同一类 SIGILL 还有两处：一处在 aarch64 的 TTS 路径（#548 没覆盖到），一处在 x86 的 F16 转换
+
+§4.121 修的是 `ops/dot.rs` 的两道门。**顺着「守卫必须覆盖被调函数声明的扩展」这条
+不变式把整个仓库扫了一遍，才知道同一类 SIGILL 一共三处**，而且 #548 那个报告只碰到了
+其中一处。
+
+**① aarch64 的 TTS 路径（同一台 Kirin 970，同一个 SIGILL，#548 没覆盖到）** ——
+`src/models/qwen3/tts/talker.rs` 的 `scale_f16_inplace` / `mad_f16_inplace` 用
+`vmulq_f16` / `vfmaq_f16`（**FEAT_ASIMDHP**），而它们的分派是
+`#[cfg(target_arch = "aarch64")]` ⇒ ⇒ **架构不是特性**：ARMv8.0 有 NEON、没有半精度
+算术 ⇒ ⇒ 在 Kirin 970 上走 TTS 路径就是同一个 SIGILL。修法：改成**运行期**问硬件
+（`ops::capability::has_fp16_simd()`），没有就退回标量版（标量版本来就是 x86 用的那份，
+⇒ 数值也顺带与 x86 对齐了）。
+
+**② x86 的 F16 转换（同一个形状，另一边）** —— `ops/float.rs` 的
+`f16_slice_to_f32_avx2` 声明 `avx2 + f16c`，门却只查 `has_f16c()` ⇒ ⇒ 编译器被允许
+在里面用 AVX2，而它**真的用了**：生成码里有 `vbroadcastss .LCPI4_0(%rip), %ymm0`
+（AVX2-only）⇒ ⇒ **有 F16C 没有 AVX2 的 CPU**（Intel 那档关了 AVX2 的 Pentium）跑 F16
+KV 时（写 K/V 走的正是 `f32_slice_to_f16`）⇒ **SIGILL**。修法：声明收成它真正需要的
+`avx + f16c`（`vcvtph2ps` 是 VEX 编码，转换本身不需要 AVX2），门同步成
+`has_avx() && has_f16c()`，并**新增 `has_avx()` 探针**（F16C 的指令是 VEX 编码 ⇒ 需要
+AVX；而 AVX2 不需要 ⇒ 那批 Pentium 保住快路径）。
+
+⇒ ⇒ **不变式**（这次写下来了）：
+
+> **一个带 `#[target_feature]` 的函数，运行它之前的那道门，必须证明它声明的每一个
+> 扩展都在；而且门必须是运行期的** —— `#[cfg(target_arch = ...)]` 只证明**架构**，而
+> 架构不蕴含扩展（ARMv8-A 有 NEON 没有半精度算术；x86-64 有 SSE2 没有 AVX2/F16C）。
+
+⇒ ⇒ **机器对账**：`scripts/simd_guard_audit.py --check`（CI 的 `simd-guard-audit` 一档）
+把这条不变式变成门：
+
+* **R1 运行期门**：调用点前面那道门证明的扩展，必须覆盖被调函数声明的每一个 ⇒ 现在
+  **137 个调用点**逐个核过；
+* **R2 编译期分派**：只靠 `#[cfg(target_arch = ...)]` 就到的调用点，被调函数只能用
+  **架构保证**的扩展（aarch64 的 NEON、x86_64 的 SSE2）⇒ ⇒ 这一条当场逮住 ①；
+* **R3 普查**：门在**上一层**（"薄包装"形状：包装函数自己没门，门在它的调用点）的
+  **117 个调用点**脚本看不见（要跟调用图），⇒ 只计数、不判失败，但**数字印出来**，
+  让这个盲区保持可见 ⇒ ⇒ 记进 roadmap。
+
+⇒ ⇒ 脚本本身也有边界，写在它的 docstring 里：它读源码文本，不建调用图；门可以是直接
+探针、**持有探针的局部变量**（`let use_avx2 = has_avx2_fma();`）、或 `HELPERS` 里
+写明契约的辅助函数。
+
+**教训一**：**修一类 bug 之前，先把这一类找齐** —— §4.121 修完 `ops/dot.rs` 就收工，
+会以为「这一类」只有两行代码；实际同一形状散在三个地方，而其中两个（aarch64 的 TTS、
+x86 的 F16 转换）**根本不在 issue 的描述里** ⇒ ⇒ 「守卫覆盖声明」是**仓库级**的
+不变式，不是某个文件的事 ⇒ ⇒ 它的检查也必须是仓库级的（脚本 + CI 一档门）。
+
+**教训二**：**`#[cfg(target_arch)]` 不是运行期门** —— 它证明的是「这台机器的架构」，
+不是「这台机器的扩展」；而**架构不蕴含扩展**（ARMv8-A 有 NEON 没半精度，x86-64 有
+SSE2 没 AVX2）⇒ ⇒ 凡是**编译期**分派到的东西，只能用**架构基线**的那部分扩展。
+
+**教训三**：**`#[target_feature]` 声明的扩展是许可，不是事实** —— 声明了 `avx2` 的
+函数里，编译器**就会**用 AVX2（哪怕源码里一句 AVX2 都没有：那个 `vbroadcastss ymm`
+是编译器自己加的）⇒ ⇒ 声明必须**正好等于代码真正需要的**，多写一个就多一份「守卫没
+承诺过」的义务。
+
+**关联**：`scripts/simd_guard_audit.py`（新的审计）、`.github/workflows/ci.yml`
+（`simd-guard-audit` 一档）、`src/ops/float.rs`（`has_avx()` 探针、两条 F16 转换的
+声明与门）、`src/models/qwen3/tts/talker.rs`（TTS 的 F16 累加分派）、§4.121
+（`ops::capability` 提供的运行期探测）、#548。
