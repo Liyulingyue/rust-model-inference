@@ -24,6 +24,7 @@ pub mod system_one;
 pub mod text;
 pub(crate) mod tts;
 pub mod video_generation;
+pub mod vidu_s3;
 pub mod wevisone_vl;
 pub mod world_action;
 pub(crate) mod yue2;

@@ -38,6 +38,7 @@ pub mod pjit;
 pub mod qwen_image_2_1;
 pub mod sensenova_u1;
 pub mod video_generation;
+pub mod vidu_s3;
 pub mod wan21;
 pub(crate) mod z_image;
 

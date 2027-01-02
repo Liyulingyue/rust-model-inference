@@ -272,6 +272,7 @@ fn main() {
         println!("EdgeIn-Omni-2B: --model <edgeinstant.gguf> --prompt TEXT [--mmproj <edgeinstant-mmproj.gguf> --image FILE | --audio WAV | --video FILE] [--compute cpu|auto|vulkan] [--kv-cache f16|f32] [--edgeinstant-voice <voice.gguf> --out answer.wav]. Add --tts to read the prompt. Use --duplex with --mmproj and --edgeinstant-voice for JSONL voice sessions.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         println!("Wan2.1 T2V: --model <wan21.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps N --cfg N --seed N --negative-prompt TEXT --video-solver unipc|dpm++ --video-shift N] [--compute cpu|auto|vulkan]. See docs/usage/wan21.md.");
+        println!("Vidu-S3-VTuber: --model <Vidu-S3-VTuber directory> --image first.png --prompt TEXT --out avatar.mp4 [--video context.mp4] [--reference img.png ...] [--components tokenizer-dir] [--width N --height N --duration 0.5..10 --seed N --compute cpu|auto]. See docs/usage/vidu-s3.md.");
         return;
     }
     // \n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nGLiNER2 boundary mode: --jev --gliner2-boundary --model <gliner2.5-boundary.gguf> --jev-context <text> --gliner2-schema <json> | span extraction; the schema is {\"entities\":[\"person\",\"location\"],\"entity_descriptions\":{...}} (the dict form {\"entities\":{\"person\":[...]}} is also accepted). Output is (start, end) word spans per field; --jev-output json for machine-readable.\n\nServer mode: --serve delegates to app::server::run_server which has its
@@ -325,6 +326,17 @@ fn main() {
         let available = std::thread::available_parallelism().map_or(1, |n| n.get());
         app::init_rayon_global_pool(app::resolve_thread_count(options.threads, available));
         app::run_or_exit(app::run_tts_cli(&options));
+        return;
+    }
+    if options.model.is_dir()
+        && rust_model_inference::models::diffusion::vidu_s3::matches_directory(&options.model)
+    {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let threads = app::resolve_thread_count(options.threads, available);
+        app::init_rayon_global_pool(threads);
+        app::run_or_exit(app::vidu_s3::run_cli(&options, threads));
         return;
     }
     if options.world_action_request.is_some() || motubrain2::matches_directory(&options.model) {

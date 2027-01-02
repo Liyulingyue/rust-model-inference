@@ -1080,6 +1080,72 @@ impl LightVaeDecoderCore {
     }
 }
 
+pub(crate) struct StreamingLightVaeDecoder {
+    core: LightVaeDecoderCore,
+    cache: CausalCache,
+    first: bool,
+}
+
+impl StreamingLightVaeDecoder {
+    pub(crate) fn load(
+        source: Arc<dyn TensorSource>,
+        pool: Arc<ComputePool>,
+        dims: [usize; 5],
+    ) -> Result<Self, String> {
+        Ok(Self {
+            core: LightVaeDecoderCore::load(source, pool, dims)?,
+            cache: CausalCache::default(),
+            first: true,
+        })
+    }
+
+    pub(crate) fn decode_chunk(&mut self, latent: &VideoLatent) -> Result<Vec<RgbImage>, String> {
+        let [channels, depth, height, width] = latent.shape;
+        if channels != LATENT_CHANNELS || depth == 0 {
+            return Err("Vidu LightVAE expects at least one 48-channel latent frame".into());
+        }
+        let raw = Feature::new(
+            denormalize_latent(&latent.values)?,
+            [channels, depth, height, width],
+        )?;
+        let input = self.core.latent_input.forward(
+            self.core.source.as_ref(),
+            &self.core.pool,
+            &raw,
+            None,
+        )?;
+        let mut decoded: Option<Feature> = None;
+        for frame in 0..depth {
+            let first = self.first && frame == 0;
+            self.cache.begin_chunk();
+            let output = self.core.decoder.forward(
+                self.core.source.as_ref(),
+                &self.core.pool,
+                &slice_time(&input, frame, frame + 1)?,
+                &mut self.cache,
+                first,
+            )?;
+            self.cache.finish_chunk()?;
+            if first {
+                self.first = false;
+            }
+            decoded = Some(match decoded {
+                Some(ref current) => concat_time(current, &output)?,
+                None => output,
+            });
+        }
+        feature_to_rgb(
+            &unpatchify(&decoded.ok_or("Vidu LightVAE produced no frames")?)?,
+            |value| value,
+        )
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.cache = CausalCache::default();
+        self.first = true;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VaeDimensions {
     encoder_dim: usize,

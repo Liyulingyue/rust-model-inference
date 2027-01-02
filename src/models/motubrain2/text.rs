@@ -345,7 +345,7 @@ fn load_linear<'a>(
         .ok_or_else(|| format!("Missing T5Gemma tensor: {name}"))?;
     if !matches!(
         info.ggml_type,
-        GGMLType::BF16 | GGMLType::F16 | GGMLType::F32
+        GGMLType::BF16 | GGMLType::F16 | GGMLType::F32 | GGMLType::Q8_0
     ) {
         return Err(format!(
             "Unsupported T5Gemma storage {:?} for {name}",
@@ -405,6 +405,7 @@ pub struct TextEncoder {
     pool: Arc<ComputePool>,
     attention_pool: rayon::ThreadPool,
     policy: ComputePolicy,
+    convrot_group: Option<usize>,
 }
 
 impl TextEncoder {
@@ -431,6 +432,61 @@ impl TextEncoder {
             pool,
             attention_pool,
             policy,
+            convrot_group: None,
+        })
+    }
+
+    /// Build a T5Gemma encoder from a source whose logical `.weight` tensors
+    /// already follow the encoder's Q8/F32 storage contract.
+    ///
+    /// Vidu-S3 uses the same T5Gemma encoder graph with EntroPack's convrot
+    /// rotation.  Its source exposes the rotated codes as Q8_0; rotating the
+    /// activation here restores the original basis without a second weight
+    /// quantization.
+    pub(crate) fn from_source(
+        source: Box<dyn TensorSource>,
+        config_path: &Path,
+        tokenizer_path: &Path,
+        pool: Arc<ComputePool>,
+        policy: ComputePolicy,
+        convrot_group: Option<usize>,
+    ) -> Result<Self, String> {
+        validate_backend(policy)?;
+        let config = EncoderConfig::load(config_path)?;
+        if let Some(group) = convrot_group {
+            if !crate::ops::convrot::is_group(group)
+                || !config.hidden_size.is_multiple_of(group)
+                || !config.query_width().is_multiple_of(group)
+                || !config.kv_width().is_multiple_of(group)
+                || !config.intermediate_size.is_multiple_of(group)
+            {
+                return Err("T5Gemma convrot group does not divide its projections".into());
+            }
+        }
+        let tokenizer = tokenizer(tokenizer_path, &config)?;
+        let prefix = if source
+            .tensor_info("model.encoder.embed_tokens.weight")
+            .is_some()
+        {
+            FULL_PREFIX
+        } else {
+            ENCODER_PREFIX
+        };
+        let weights = yoke::Yoke::try_attach_to_cart(source, |source| {
+            TextWeights::load(source, &config, prefix)
+        })?;
+        let attention_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(pool.n_threads())
+            .build()
+            .map_err(|err| format!("T5Gemma CPU attention pool: {err}"))?;
+        Ok(Self {
+            config,
+            tokenizer,
+            weights,
+            pool,
+            attention_pool,
+            policy,
+            convrot_group,
         })
     }
 
@@ -494,6 +550,9 @@ impl TextEncoder {
                 projection_executor(self.policy, layer.projections(), rows, self.pool.clone())?;
             input.copy_from_slice(&hidden);
             rms_rows(&mut input, &layer.pre_attention, config.rms_norm_eps);
+            if let Some(group) = self.convrot_group {
+                crate::ops::convrot::transform_rows(&mut input, rows, config.hidden_size, group)?;
+            }
             let [mut query, mut key, value] = project(
                 &mut projections,
                 [&layer.q, &layer.k, &layer.v],
@@ -512,6 +571,15 @@ impl TextEncoder {
             } else {
                 self.attend_windowed(&query, &key, &value, rows, window)?
             };
+            let mut attended = attended;
+            if let Some(group) = self.convrot_group {
+                crate::ops::convrot::transform_rows(
+                    &mut attended,
+                    rows,
+                    config.query_width(),
+                    group,
+                )?;
+            }
             let [mut output] = project(
                 &mut projections,
                 [&layer.output],
@@ -524,6 +592,9 @@ impl TextEncoder {
 
             input.copy_from_slice(&hidden);
             rms_rows(&mut input, &layer.pre_ffn, config.rms_norm_eps);
+            if let Some(group) = self.convrot_group {
+                crate::ops::convrot::transform_rows(&mut input, rows, config.hidden_size, group)?;
+            }
             let [gate, mut up] = project(
                 &mut projections,
                 [&layer.gate, &layer.up],
@@ -532,6 +603,14 @@ impl TextEncoder {
                 &mut device_linears,
             )?;
             gelu_mul_inplace(&gate, &mut up);
+            if let Some(group) = self.convrot_group {
+                crate::ops::convrot::transform_rows(
+                    &mut up,
+                    rows,
+                    config.intermediate_size,
+                    group,
+                )?;
+            }
             let [mut down] = project(
                 &mut projections,
                 [&layer.down],

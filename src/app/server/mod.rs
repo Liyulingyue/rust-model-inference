@@ -22,6 +22,7 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
+mod vidu_s3;
 mod voice;
 mod world_action;
 use std::path::PathBuf;
@@ -107,6 +108,7 @@ enum Backend {
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
     Iris(iris_video::IrisBackend),
+    Vidu(vidu_s3::ViduBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -205,7 +207,7 @@ impl Backend {
             Self::Pjit(_) => "pjit",
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
-            Self::Video(_) | Self::Iris(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) | Self::Vidu(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1971,6 +1973,15 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if options.model.is_dir()
+        && crate::models::diffusion::vidu_s3::matches_directory(&options.model)
+    {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let threads = resolve_thread_count(options.threads, available);
+        return Ok(Arc::new(Backend::Vidu(vidu_s3::build(options, threads)?)));
+    }
     if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
         let defaults = crate::app::tts::drama3_options(options)?;
         let model = Arc::new(crate::models::drama3::Model::load_with_compute(
@@ -3582,7 +3593,9 @@ pub fn run_server() {
     let host = host.unwrap_or_else(|| if drama3 { "127.0.0.1" } else { "0.0.0.0" }.to_owned());
     let ming_directory =
         !drama3 && !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if drama3 || ming_directory {
+    let vidu_invocation = options.model.is_dir()
+        && crate::models::diffusion::vidu_s3::matches_directory(&options.model);
+    let source = if drama3 || ming_directory || vidu_invocation {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
@@ -3679,6 +3692,8 @@ pub fn run_server() {
     } else {
         let validation = if let Some(kind) = video_invocation {
             crate::app::video_generation::options(kind, &options, true).map(|_| ())
+        } else if vidu_invocation {
+            crate::app::vidu_s3::validate_options(&options, true).map(|_| ())
         } else if element_invocation {
             crate::app::element_recognition::validate_options(&options)
         } else if voxcpm2 {
@@ -3735,7 +3750,13 @@ pub fn run_server() {
         ));
         scope
     });
-    let backend = if motubrain2_invocation {
+    let backend = if vidu_invocation {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        vidu_s3::build(&options, resolve_thread_count(options.threads, available))
+            .map(|backend| Arc::new(Backend::Vidu(backend)))
+    } else if motubrain2_invocation {
         build_world_action(&options).map(|engine| Arc::new(Backend::WorldAction(engine)))
     } else if element_invocation {
         crate::app::element_recognition::load(&options, source)
@@ -3778,7 +3799,7 @@ pub fn run_server() {
     }
     let model_name = if matches!(
         backend.as_ref(),
-        Backend::MingImage(_) | Backend::PaddleOcrVl(_) | Backend::Drama3(_)
+        Backend::MingImage(_) | Backend::PaddleOcrVl(_) | Backend::Drama3(_) | Backend::Vidu(_)
     ) && options.model.is_dir()
     {
         options.model.file_name()
@@ -3865,6 +3886,10 @@ pub fn run_server() {
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
             post(iris_video::generate_iris).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        ),
+        Backend::Vidu(_) => router.route(
+            "/v1/videos/generations",
+            post(vidu_s3::generate).layer(DefaultBodyLimit::max(vidu_s3::MAX_JSON_BYTES)),
         ),
         Backend::MingImage(_) => router
             .route(
