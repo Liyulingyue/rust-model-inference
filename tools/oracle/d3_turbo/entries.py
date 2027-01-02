@@ -12,6 +12,11 @@ import time
 import urllib.error
 import urllib.request
 
+try:
+    from cpu_contract import default_q8_contract
+except ImportError:  # pragma: no cover - imported as a package module
+    from tools.oracle.d3_turbo.cpu_contract import default_q8_contract
+
 
 def post(port, route, request):
     message = urllib.request.Request(f"http://127.0.0.1:{port}{route}",
@@ -39,7 +44,7 @@ def main(args):
     for kind in args.formats:
         model=args.model if kind=="raw" else args.ggufs/f"{args.gguf_prefix}-{kind}.gguf"
         for compute in args.compute:
-            row=dict(format=kind,compute=compute,request=str(args.request),request_sha256=hashlib.sha256(args.request.read_bytes()).hexdigest())
+            row=dict(format=kind,compute=compute,activation_contract=default_q8_contract(compute),request=str(args.request),request_sha256=hashlib.sha256(args.request.read_bytes()).hexdigest())
             stem=args.out/f"{kind}-{compute}"
             if not model.exists():
                 row["error"]="missing model asset";rows.append(row)

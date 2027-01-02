@@ -104,6 +104,15 @@ the d3.1-nano layer-0 projection fixture flipped a rounding boundary and
 produced a 0.00429 max-abs difference that was a reference-contract artefact,
 not a weight-decoding error. No threshold was changed.
 
+The host rule is the reference's rule -- the independent reference runs on
+the host CPU. A **device** run is not: the Vulkan quantizer divides
+(`127/amax`, correctly rounded -- `shaders/glsl/quantize_q8_0.comp`) while
+the aarch64 NEON kernels reciprocate, so on this host the CPU rows and the
+device rows of `entries.json` carry **different** contracts. That is the
+one-in-239,616 boundary flip waiting to happen, and it is why
+`cpu_contract.py` answers for the backend under test and `entries.json`
+records the contract each row used.
+
 ## Results
 
 ### Isolated projections (weight decoding + shared CPU kernels)

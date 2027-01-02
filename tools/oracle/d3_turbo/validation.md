@@ -60,6 +60,15 @@ contract and are unchanged; aarch64 reruns can differ by a single Q8
 rounding-boundary code (see the d3.1-nano validation for the measured
 1-in-239,616 boundary flip).
 
+That host rule is the reference's rule: the independent reference runs on
+the host CPU. A **device** run is not on the host CPU -- the Vulkan
+quantizer divides (`127/amax`, correctly rounded) while the aarch64 NEON
+kernels reciprocate -- so `cpu_contract.py` also answers for the backend
+under test, and `entries.json` records the contract each row's backend used
+(`cpu` rows: the host contract; `auto` and `vulkan` rows: the device one).
+Reading a device row against a host-contract reference is what turns that
+one-in-239,616 boundary flip into a false mismatch.
+
 - Token IDs, positions, checkpoint order, shape and count: exact.
 - Floating arithmetic: `atol=5e-4`, `rtol=1e-4` at each checkpoint.
 - Lossy CPU activations: relative RMSE ≤ 0.02 and cosine ≥ 0.9998; logits also
