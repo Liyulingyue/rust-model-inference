@@ -6080,7 +6080,10 @@ top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait �
 ### TODO-143: ACE-Music 的循环语言模型上不了设备 —— 整条歌曲路线剩下最大的一块
 
 **状态**：⚠️ 已知缺口，未排期；**第 1 步「先量」已做**（2026-01-02：缺口是 32 次
-前向，不是往返 ⇒ 先做「切 3 段」，见下）。（2026-12-23 的 ACE-Music 适配阶段 9 收尾时
+前向，不是往返 ⇒ 先做「切 3 段」，见下），**第 2 步「循环上设备」已落地**（2026-01-02：
+visit 列表 + 2 个 host 切点都在设备上跑通了，设备 39.8 ms/token vs CPU 106.9 ms/token；
+**但 logits 还不是逐位一致**，差在**共享的递归层**上 ⇒ 设备路径默认仍关着，
+见下面「还差什么」）。 （2026-12-23 的 ACE-Music 适配阶段 9 收尾时
 带出；阶段 0–9 已落地，见 #432）
 
 **现象**：ACE-Music-V1-Flash 的语言模型是**循环**的——24 个物理层展成 32 个
@@ -6164,6 +6167,53 @@ token 的设备图要么把注入做成设备算子（**整图**，现在没有�
 4. **门**：设备上的循环 LM 与 CPU 的**逐 token 相同**（用现有的
    `RMI_ACE_LOGITS_DUMP` 对拍，逐 step 比 logits 而不是只比贪心 token），
    加上整首歌的波形门（CPU 与设备各 1 × 10⁻⁴ 以内）。
+
+### 第 2 步：循环上设备 —— 机制已通，**数还没到位**
+
+**已落地**（2026-01-02，本分支）：
+
+* **visit 列表就是设备会话的 plan**。设备会话本来就有「按 visit 跑」的形状
+  （SenseNova-Loop 的 `StreamRouting.plan` 在用）；ACE 这边把它走通了两条路：
+  * `src/vulkan/qwen35.rs` 新增 `HostCutLoop`（plan + 切点 + 两个口径开关）与
+    `LoopBoundary`（host 侧的边界），会话在切点处**提交 → 把残差流读回 host →
+    写回 → 续录**，和设备会话原有的「抓取」用的是同一套机制；
+  * `src/models/qwen35/trunk/session.rs` 的 `HybridTrunkModel` 加了两个 Vulkan 钩子
+    （`device_loop` / `loop_boundary`），`HybridSession` 把模型的边界接进前向。
+* **注入留在 host**（切 3 段）：`inject()` 原样不动，CPU 与设备**共用同一份代码**
+  （`AceMusicModel::apply_boundary`），每 token 2 次、每次一行 2048 个 float32。
+* **两个口径开关**（设备与 CPU 的上游口径不同，设备要跟着走）：
+  * `add_norm_epsilon`：递归层的 q/k norm 用上游的「eps 加在平方和上」；
+  * `interleaved_mrope`：稠密层的 mRoPE 用交错的频率半区。
+  这两个开关一开，前 7 个 block（递归 0–2、4–6 与稠密 3）**逐位相同**。
+* **设备路径默认仍关着**：`supports_vulkan()` 只在 `RMI_ACE_LM_DEVICE=1` 时为真，
+  生产里 `--compute vulkan` 还是明确拒绝（理由见下）。
+
+**量到的**（RTX 3060 Ti，8 线程，q8_0；门在
+`src/models/ace_music/device_tests.rs`，`RMI_ACE_LM_DEVICE=1`）：
+
+| | 数 |
+| --- | ---: |
+| CPU 循环 decode | 106.9 ms/token |
+| **设备循环 decode** | **39.8 ms/token**（快 2.7×） |
+| 贪心 token | **9/9 步相同** |
+| logit 最大差 | 0.302（logit 量级 4–5） |
+
+**还差什么（这就是这条待办剩下的部分）**：**logits 还不是逐位一致**。
+差在**共享的递归层**上，不是 ACE 的循环逻辑：
+
+* **第一个偏差**在 **row 15、物理层 5**（一个递归层）之后，残差流上 2048 个元素
+  全差、幅度 2.964e-4；
+* **与分块无关**：43 行的 chunk 与 16 行的 chunk，首个偏差的位置与幅度**一字不差**；
+* **两端各自自洽**：CPU 的 prefill 与 decode 逐位相同，设备的 prefill 与 decode
+  也逐位相同 ⇒ 不是某一边的批处理路径坏了；
+* **数据相关**：换个 prompt 就在别的行上分岔；
+* **循环会放大**：一次 3e-4 的残差差，经 32 个 visit 后到 logit 上是 0.3。
+
+**下一步**：这是一个**共享组件**的问题（Qwen3.5 的递归层在设备上与 CPU 的
+最后一位差异），不是 ACE 独有的。查它要按「哪个算子」往下切：仓库的算子对拍
+（`operator=...` 那几行）覆盖了稠密注意力与 q/k norm，**没有覆盖递归层的扫描**
+⇒ 先补上递归层的算子对拍（conv / SSM 扫描 / 门），再逐个比对 CPU 与设备。
+改动落在共享路径上 ⇒ 要按 `docs/develop/GGML_PARITY_BOUNDARY.md` 的口径走。
 
 **关联**：`src/models/ace_music/session.rs`（逐 visit 驱动与注入）、
 `src/models/ace_music/plan.rs`（循环的展开）、`src/models/qwen35/trunk/`

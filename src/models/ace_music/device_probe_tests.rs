@@ -254,7 +254,7 @@ fn the_looped_lm_where_one_token_goes() {
     let plain = model.trunk_as_plain_stack();
     assert_eq!(plain.config.n_layer, physical);
     let mut gpu = Qwen35VulkanSession::try_new_with_kv(
-        plain, capacity, capacity, context, None, 0, false, false, false,
+        plain, capacity, capacity, context, None, None, 0, false, false, false,
     )
     .expect("the device session must build")
     .expect("the trunk is eligible for the device; the reason was printed above");

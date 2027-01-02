@@ -29,6 +29,23 @@ fn loop_plan_covers_the_three_release_depths() {
     assert_eq!(plan(3).len(), 40);
 }
 
+/// The injection runs at the first visit of every pass over the core, and
+/// nowhere else: the device graph is cut there.
+#[test]
+fn loop_plan_names_the_visits_that_start_a_core_block() {
+    assert_eq!(plan(1).core_starts(), vec![8]);
+    assert_eq!(plan(2).core_starts(), vec![8, 16]);
+    assert_eq!(plan(3).core_starts(), vec![8, 16, 24]);
+    let plan = plan(3);
+    assert_eq!(plan.core_starts().len(), plan.depth);
+    for &start in &plan.core_starts() {
+        assert_eq!(
+            plan.visits[start..start + plan.core],
+            (plan.prelude..plan.prelude + plan.core).collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn loop_plan_rejects_a_layout_that_misses_the_stack() {
     assert!(LoopPlan::build(24, 2, 8, 8, 7).is_err());

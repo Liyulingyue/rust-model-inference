@@ -979,12 +979,52 @@ pub(crate) struct Qwen35GpuChunkResult<'a> {
     pub(crate) ssm_state: &'a [f32],
 }
 
+/// A loop the device runs by visits, with the host taking over at the top
+/// of some of them.
+///
+/// The session has two ways of running a trunk whose config names more
+/// logical visits than it has physical layers: SenseNova-Loop's stream
+/// routing, which keeps everything on the device, and this one. The loop's
+/// boundary work runs on the host -- the residual stream at the top of a
+/// cut is handed to the caller's [`LoopBoundary`] and taken back -- so the
+/// graph is submitted there and recording resumes after it.
+pub(crate) struct HostCutLoop<'a> {
+    /// The physical layer of every logical visit.
+    pub(crate) plan: &'a [usize],
+    /// The visits at whose top the host takes over.
+    pub(crate) cuts: &'a [usize],
+    /// The recurrent q/k norm adds the epsilon to the sum of squares (the
+    /// upstream's formula) instead of flooring the norm with it.
+    pub(crate) add_norm_epsilon: bool,
+    /// The dense attention applies mRoPE with interleaved frequency halves
+    /// (the upstream's HF layout) instead of concatenated ones.
+    pub(crate) interleaved_mrope: bool,
+}
+
+/// The host side of a loop's boundary.
+pub(crate) trait LoopBoundary {
+    /// Replace the residual stream at the top of `visit`: `hidden` holds
+    /// `rows` rows of `n_embd`, the output of the visits before the cut.
+    fn boundary(
+        &mut self,
+        visit: usize,
+        hidden: &mut [f32],
+        rows: usize,
+        positions: &[[usize; 4]],
+    ) -> Result<(), String>;
+}
+
 pub(crate) struct Qwen35VulkanSession {
     context: &'static VulkanContext,
     ops: Qwen3Ops<'static>,
     _buffers: UploadedBuffers,
     layers: Vec<LayerBindings>,
     plan: Vec<usize>,
+    /// The visits at whose top the host takes over; empty for a trunk
+    /// that runs as one graph.
+    host_cuts: Vec<usize>,
+    /// The recurrent q/k norm's epsilon formula; see [`HostCutLoop`].
+    add_norm_epsilon: bool,
     mhc: Option<MhcBindings>,
     interleaved_mrope: bool,
     /// The draft head's weights, when the checkpoint has a head.
@@ -1076,6 +1116,7 @@ impl Qwen35VulkanSession {
             max_rows,
             context,
             routing,
+            None,
             row_logits,
             recurrent_capture,
             false,
@@ -1090,14 +1131,36 @@ impl Qwen35VulkanSession {
         max_rows: usize,
         context: &'static VulkanContext,
         routing: Option<crate::models::sensenova_loop::StreamRouting<'_, '_>>,
+        host_loop: Option<HostCutLoop<'_>>,
         row_logits: usize,
         recurrent_capture: bool,
         half_kv: bool,
         features_only: bool,
     ) -> Result<Option<Self>, VulkanError> {
-        let plan = routing
+        if routing.is_some() && host_loop.is_some() {
+            return Err(VulkanError::UnsupportedShape(
+                "a loop cannot route its streams and cut to the host at once".into(),
+            ));
+        }
+        let plan = match (&routing, &host_loop) {
+            (Some(routing), _) => routing.plan.to_vec(),
+            (_, Some(host_loop)) => host_loop.plan.to_vec(),
+            _ => (0..model.layers.len()).collect(),
+        };
+        if let Some(host_loop) = &host_loop {
+            if host_loop.cuts.iter().any(|&visit| visit >= plan.len()) {
+                return Err(VulkanError::UnsupportedShape(
+                    "a host cut names a visit the loop does not have".into(),
+                ));
+            }
+        }
+        let host_cuts = host_loop
             .as_ref()
-            .map_or_else(|| (0..model.layers.len()).collect(), |r| r.plan.to_vec());
+            .map_or_else(Vec::new, |l| l.cuts.to_vec());
+        let (add_norm_epsilon, loop_interleaved_mrope) =
+            host_loop.as_ref().map_or((false, false), |l| {
+                (l.add_norm_epsilon, l.interleaved_mrope)
+            });
         let physical_types =
             physical_layer_types(model, &plan).map_err(VulkanError::UnsupportedShape)?;
         if let Err(reason) = check_device_eligibility(context.supports_shader_float16()) {
@@ -1522,7 +1585,9 @@ impl Qwen35VulkanSession {
             _buffers: buffers,
             layers,
             plan,
-            interleaved_mrope: model.interleaved_mrope || mhc.is_some(),
+            host_cuts,
+            add_norm_epsilon,
+            interleaved_mrope: model.interleaved_mrope || mhc.is_some() || loop_interleaved_mrope,
             mhc,
             mtp,
             output_norm,
@@ -1560,6 +1625,18 @@ impl Qwen35VulkanSession {
         self.forward_chunk(input, cache_position, &[mrope_position], 1)
     }
 
+    /// [`Self::forward_token`] through a loop's host cuts; `boundary` is
+    /// the host side of every cut the session has.
+    pub(crate) fn forward_token_with<'a>(
+        &'a mut self,
+        input: &[f32],
+        cache_position: usize,
+        mrope_position: [usize; 4],
+        boundary: Option<&mut dyn LoopBoundary>,
+    ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        self.forward_chunk_with(input, cache_position, &[mrope_position], 1, boundary)
+    }
+
     pub(crate) fn forward_chunk<'a>(
         &'a mut self,
         input: &[f32],
@@ -1568,6 +1645,18 @@ impl Qwen35VulkanSession {
         rows: usize,
     ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
         self.forward_prefill_chunk(input, base_position, positions, rows, false)
+    }
+
+    /// [`Self::forward_chunk`] through a loop's host cuts.
+    pub(crate) fn forward_chunk_with<'a>(
+        &'a mut self,
+        input: &[f32],
+        base_position: usize,
+        positions: &[[usize; 4]],
+        rows: usize,
+        boundary: Option<&mut dyn LoopBoundary>,
+    ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        self.forward_prefill_chunk_with(input, base_position, positions, rows, false, boundary)
     }
 
     pub(crate) fn streaming_enabled(&self) -> bool {
@@ -1582,6 +1671,27 @@ impl Qwen35VulkanSession {
         rows: usize,
         intermediate: bool,
     ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        self.forward_prefill_chunk_with(input, base_position, positions, rows, intermediate, None)
+    }
+
+    /// [`Self::forward_prefill_chunk`] through a loop's host cuts: the
+    /// session hands the residual stream to `boundary` at the top of every
+    /// cut it has. A session with cuts and no boundary refuses the chunk --
+    /// running it would skip the boundary work and answer something else.
+    pub(crate) fn forward_prefill_chunk_with<'a>(
+        &'a mut self,
+        input: &[f32],
+        base_position: usize,
+        positions: &[[usize; 4]],
+        rows: usize,
+        intermediate: bool,
+        boundary: Option<&mut dyn LoopBoundary>,
+    ) -> Result<Qwen35GpuChunkResult<'a>, VulkanError> {
+        if !self.host_cuts.is_empty() && boundary.is_none() {
+            return Err(VulkanError::UnsupportedShape(
+                "the loop cuts to the host, but no boundary was given".into(),
+            ));
+        }
         // Intermediate streaming chunks must still return every KV and
         // recurrent delta for Auto recovery. Only the last row is sampled.
         let count = qwen35_product(
@@ -1597,9 +1707,15 @@ impl Qwen35VulkanSession {
             self.commit_state.abort();
             return Err(VulkanError::UnsupportedShape(error));
         }
-        if let Err(error) =
-            self.forward_chunk_inner(input, base_position, positions, rows, false, intermediate)
-        {
+        if let Err(error) = self.forward_chunk_inner(
+            input,
+            base_position,
+            positions,
+            rows,
+            false,
+            intermediate,
+            boundary,
+        ) {
             self.commit_state.abort();
             return Err(error);
         }
@@ -1786,7 +1902,9 @@ impl Qwen35VulkanSession {
             recurrent_head_dim,
             config.norm_eps,
             rows,
-            self.mhc.is_some(),
+            // Stream routing and the host-cut loops name the formula their
+            // upstream uses; the plain trunk keeps the llama.cpp one.
+            self.mhc.is_some() || self.add_norm_epsilon,
         )?;
         self.ops.record_qwen35_recurrent_ssm_layout(
             commands,
@@ -2203,6 +2321,7 @@ impl Qwen35VulkanSession {
         let rows = positions.len();
         if self.output.is_some()
             || self.mhc.is_some()
+            || !self.host_cuts.is_empty()
             || self.config.moe.is_some()
             || rows == 0
             || rows > self.capacity
@@ -2214,10 +2333,36 @@ impl Qwen35VulkanSession {
         }
         self.ops.enable_stream_scan()?;
         self.set_collect(true, false);
-        self.forward_chunk_inner(input, 0, positions, rows, true, false)?;
+        self.forward_chunk_inner(input, 0, positions, rows, true, false, None)?;
         Ok(self.normed_rows[..input.len()].to_vec())
     }
 
+    /// Hand the residual stream to the host at the top of `visit` and take
+    /// it back: what has been recorded is submitted, so the device has run
+    /// every visit before the cut; the boundary replaces the stream; the
+    /// replacement is written up before a fresh command buffer continues.
+    fn host_cut(
+        &self,
+        mut commands: TokenCommands<'static>,
+        visit: usize,
+        rows: usize,
+        positions: &[[usize; 4]],
+        boundary: &mut dyn LoopBoundary,
+    ) -> Result<TokenCommands<'static>, VulkanError> {
+        let width = self.config.n_embd;
+        // The host reads what this submission writes.
+        commands.host_reads_arena();
+        commands.submit_and_wait()?;
+        let mut hidden = vec![0.0f32; rows * width];
+        self.ops.read_f32_into(self.layout.x, &mut hidden)?;
+        boundary
+            .boundary(visit, &mut hidden, rows, positions)
+            .map_err(VulkanError::UnsupportedShape)?;
+        self.ops.write_f32(self.layout.x, &hidden)?;
+        Ok(TokenCommands::begin(self.context)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk_inner(
         &mut self,
         input: &[f32],
@@ -2226,6 +2371,7 @@ impl Qwen35VulkanSession {
         rows: usize,
         window: bool,
         intermediate: bool,
+        mut boundary: Option<&mut dyn LoopBoundary>,
     ) -> Result<(), VulkanError> {
         let config = &self.config;
         let _numerics = crate::ops::ScalarDispatchScope::new(config.reference_arithmetic());
@@ -2344,6 +2490,18 @@ impl Qwen35VulkanSession {
                 .mhc
                 .as_ref()
                 .filter(|m| (m.start..m.end).contains(&physical));
+            if self.host_cuts.contains(&layer_index) {
+                // Unreachable through `forward_prefill_chunk_with`, which
+                // checks the boundary once for the whole chunk; the check
+                // here keeps this function honest on its own.
+                let cut_boundary = boundary.as_mut().ok_or_else(|| {
+                    VulkanError::UnsupportedShape(format!(
+                        "the loop cuts at visit {layer_index}, but no boundary was given"
+                    ))
+                })?;
+                commands = self.host_cut(commands, layer_index, rows, positions, *cut_boundary)?;
+                chunk_start = self.ops.recorded_dispatch_count();
+            }
             if self.ops.recorded_dispatch_count() - chunk_start >= dispatch_limit {
                 commands = commands.flush()?;
                 chunk_start = self.ops.recorded_dispatch_count();
