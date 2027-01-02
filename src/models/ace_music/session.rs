@@ -71,6 +71,8 @@ pub struct AceMusicModel<'a> {
     scale: Vec<f32>,
     /// `exp(-softplus(dt_bias) * exp(log_a))`: the per-channel decay.
     decay: Vec<f32>,
+    /// The visits that start a core block, where the injection runs.
+    core_starts: Vec<usize>,
     /// The initial recurrent state: one row per position.
     initial_state: Vec<f32>,
     /// The number of positions the table covers.
@@ -163,6 +165,7 @@ impl<'a> AceMusicModel<'a> {
 
         Ok(Self {
             trunk,
+            core_starts: config.plan.core_starts(),
             config,
             projection,
             scale,
@@ -190,6 +193,37 @@ impl<'a> AceMusicModel<'a> {
         &self.config
     }
 
+    /// The trunk as a plain Qwen3.5 stack, for probes only.
+    ///
+    /// The device session is built from a plan of visits and refuses a trunk
+    /// whose visit count is not its cache layout, so a probe that wants the
+    /// forward cost of these weights on the device has to hand it the
+    /// physical layers with the loop's expansion undone: the layer count,
+    /// and the recurrence of each layer as the physical layer sees it (the
+    /// loop's `is_recurrent` is indexed by *visit*). The model is no longer
+    /// the loop after this; the probe measures the loop first.
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(crate) fn trunk_as_plain_stack(&mut self) -> &mut HybridTrunk<'a> {
+        let physical = self.trunk.layers.len();
+        if self.trunk.config.n_layer == physical && self.trunk.config.is_recurrent.len() == physical
+        {
+            // Already undone.
+            return &mut self.trunk;
+        }
+        let mut is_recurrent = Vec::with_capacity(physical);
+        for layer in 0..physical {
+            let visit = self
+                .config
+                .plan
+                .first_occurrence(layer)
+                .expect("every physical layer is visited");
+            is_recurrent.push(self.trunk.config.is_recurrent[visit]);
+        }
+        self.trunk.config.n_layer = physical;
+        self.trunk.config.is_recurrent = is_recurrent;
+        &mut self.trunk
+    }
+
     /// Whether a logical visit starts a core block.
     ///
     /// The upstream wraps the layers whose *physical* index is the core's
@@ -198,10 +232,7 @@ impl<'a> AceMusicModel<'a> {
     /// coda's first visit carries the same physical index pattern but is not
     /// a core block, so the depth bounds the search.
     fn starts_core(&self, visit: usize) -> bool {
-        let plan = &self.config.plan;
-        visit >= plan.prelude
-            && visit < plan.prelude + plan.core * plan.depth
-            && (visit - plan.prelude) % plan.core == 0
+        self.core_starts.contains(&visit)
     }
 
     /// The orthogonal epsilon, or `None` for the additive injection.
@@ -261,6 +292,40 @@ impl<'a> AceMusicModel<'a> {
             state[row * width..(row + 1) * width]
                 .copy_from_slice(&self.initial_state[position * width..(position + 1) * width]);
         }
+        Ok(state)
+    }
+
+    /// The boundary at the top of a core block, on the host: the residual
+    /// stream comes in, the injected state goes out. Both paths call it --
+    /// the CPU loop from `forward_at`, the device loop through the session's
+    /// cut -- so the arithmetic is one piece of code.
+    ///
+    /// The first core block starts from the position table; the later ones
+    /// decay the previous block's output. Both add the write the first
+    /// block computed, which is what `write` carries between them.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_boundary(
+        &self,
+        visit: usize,
+        hidden: &[f32],
+        rows: usize,
+        positions: &[[usize; 4]],
+        write: &mut Option<Vec<f32>>,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+    ) -> Result<Vec<f32>, String> {
+        let mut state = if write.is_some() {
+            hidden.to_vec()
+        } else {
+            *write = Some(self.compute_write(hidden, rows, scratch, pool)?);
+            self.state_rows(positions, rows)?
+        };
+        inject(
+            &mut state,
+            write.as_ref().expect("the write is set"),
+            &self.decay,
+            self.epsilon(),
+        )?;
         Ok(state)
     }
 }
@@ -328,19 +393,8 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
             }
 
             if self.starts_core(visit) {
-                // The first core block starts from the position table; the
-                // later ones decay the previous block's output. Both add the
-                // write the first block computed.
-                let mut state = match &write {
-                    Some(_) => hidden.clone(),
-                    None => {
-                        let computed = self.compute_write(&hidden, rows, scratch, pool)?;
-                        write = Some(computed);
-                        self.state_rows(positions, rows)?
-                    }
-                };
-                let write = write.as_ref().expect("the write is set");
-                inject(&mut state, write, &self.decay, self.epsilon())?;
+                let state = self
+                    .apply_boundary(visit, &hidden, rows, positions, &mut write, scratch, pool)?;
                 if trace {
                     trace_state(&state, rows, width, &format!("injected at visit {visit}"));
                 }
@@ -385,8 +439,11 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
                         // of squares; the trunk's default floors the norm
                         // with it (llama.cpp's formula).
                         Some(super::upstream_l2_norm),
+                        // The parity trace needs the recurrent layer's
+                        // nodes; the trace is inert without its environment
+                        // variable.
                         #[cfg(feature = "parity-trace")]
-                        false,
+                        true,
                     )?
                 } else {
                     trunk.forward_dense_attn_layer_with(
@@ -406,7 +463,7 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
                         None,
                         false,
                         #[cfg(feature = "parity-trace")]
-                        false,
+                        true,
                     )
                 };
                 crate::ops::vec_add_into(&output, &mut hidden);
@@ -470,9 +527,66 @@ impl<'m> HybridTrunkModel<'m> for AceMusicModel<'m> {
 
     #[cfg(feature = "vulkan")]
     fn supports_vulkan(&self) -> bool {
-        // The loop drives the trunk layer by layer, so the resident executor
-        // cannot take it over yet.
-        false
+        // The loop runs on the device: the visits are the device session's
+        // plan and the injection at each core block's start is a host cut
+        // (see `device_loop`). Measured on an RTX 3060 Ti: the device needs
+        // 40 ms a token against the CPU loop's 115 ms.
+        //
+        // It is **off by default** because the numbers are not yet the
+        // repository's: the device's recurrent layer and the CPU's part
+        // company at one row of one layer, and the loop's 32 visits amplify
+        // that into a visible difference in the logits (the greedy token
+        // still agrees at every step of the gate). `RMI_ACE_LM_DEVICE=1`
+        // turns the device path on for the experiment and for the gate;
+        // TODO-143 carries the gap and what it needs.
+        std::env::var_os("RMI_ACE_LM_DEVICE").is_some()
+    }
+    #[cfg(feature = "vulkan")]
+    fn device_loop(&self) -> Option<crate::vulkan::qwen35::HostCutLoop<'_>> {
+        Some(crate::vulkan::qwen35::HostCutLoop {
+            plan: &self.config.plan.visits,
+            cuts: &self.core_starts,
+            // The recurrent layers' q/k norm is the upstream's formula on the
+            // CPU path (`upstream_l2_norm`), and the dense layers apply mRoPE
+            // interleaved; the device has to use both too.
+            add_norm_epsilon: true,
+            interleaved_mrope: true,
+        })
+    }
+    #[cfg(feature = "vulkan")]
+    fn loop_boundary(
+        &mut self,
+        visit: usize,
+        hidden: &mut [f32],
+        rows: usize,
+        positions: &[[usize; 4]],
+        write: &mut Option<Vec<f32>>,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+    ) -> Result<(), String> {
+        debug_assert!(self.starts_core(visit), "the cuts are the core starts");
+        // The same trace the CPU loop prints at the visit, so the two
+        // paths can be compared at the cuts.
+        let trace = std::env::var_os("RMI_ACE_TRACE").is_some();
+        if trace {
+            trace_state(
+                hidden,
+                rows,
+                self.config.trunk.n_embd,
+                &format!("visit {visit} physical {}", self.config.plan.visits[visit]),
+            );
+        }
+        let state = self.apply_boundary(visit, hidden, rows, positions, write, scratch, pool)?;
+        if trace {
+            trace_state(
+                &state,
+                rows,
+                self.config.trunk.n_embd,
+                &format!("injected at visit {visit}"),
+            );
+        }
+        hidden.copy_from_slice(&state);
+        Ok(())
     }
 }
 

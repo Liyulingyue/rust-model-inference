@@ -6241,7 +6241,18 @@ top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait �
 
 ### TODO-143: ACE-Music 的循环语言模型上不了设备 —— 整条歌曲路线剩下最大的一块
 
-**状态**：⚠️ 已知缺口，未排期。（2026-12-23 的 ACE-Music 适配阶段 9 收尾时
+**状态**：⚠️ 已知缺口，未排期；**第 1 步「先量」已做**（2026-01-02：缺口是 32 次
+前向，不是往返 ⇒ 先做「切 3 段」，见下），**第 2 步「循环上设备」已落地**（2026-01-02：
+visit 列表 + 2 个 host 切点都在设备上跑通了，设备 55.7 ms/token vs CPU 150.2 ms/token，
+**33 步的贪心 token 逐步相同**；**根因已查清**：差在共享递归层那 2e-6 的已知容差，
+被循环放大成 ~1% 的 logit 差 ⇒ 设备路径默认仍关着，见下面「剩下的那一步」）。
+**第 3 步「在 NVIDIA 共享内存机器上复测」已做**（2027-01-03：循环照样通、贪心 token
+照样逐步相同，但**这台机器上 CPU 比设备快**（31.4 对 41.4 ms/token）⇒ 循环 LM 上
+设备不划算；而且**门在第 25 步就失败**（一对 logit 差 0.468 > 容差 0.456）⇒
+设备路径的数值契约**按机器不同**；顺带把 softplus 的 log 那条「要实测」答了：
+F32 的 `libm_log` 与 glibc 的 `logf` 在 softplus 的取值范围上逐位相同 ⇒ 修法
+不必上 F64）。
+（2026-12-23 的 ACE-Music 适配阶段 9 收尾时
 带出；阶段 0–9 已落地，见 #432）
 
 **现象**：ACE-Music-V1-Flash 的语言模型是**循环**的——24 个物理层展成 32 个
@@ -6252,13 +6263,17 @@ top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait �
   Vulkan`），像别的没有设备路径的混合架构一样；
 * `--compute auto` 找到设备，但**整段留在 CPU**（输出相同）。
 
-**为什么这不是「把循环摊平就行」**：仓库里的设备路径是**常驻的设备图**——
-权重常驻显存、整条前向录进一条 command buffer。而循环的每个 visit 都要
-**单独**驱动一次主干（`src/models/ace_music/session.rs` 的 `run_stage` 逐层
-跑），每个 visit 读自己的 KV 槽、读自己的递归状态表、还要在边界做注入
-（`inject()`：正交注入把保留态沿写入方向的分量去掉）。⇒ 一个 visit = 一次
-前向 = 一次设备提交，而**提交之间的注入是 host 侧的标量运算** ⇒ 32 次提交
-加上 32 次 host↔device 的往返。
+**为什么这不是「把循环摊平就行」**（2026-01-02 更正：原文写「32 次提交加上 32 次
+host↔device 的往返」，把注入数成了每个 visit 一次，多算了 16 倍）：仓库里的设备
+路径是**常驻的设备图**——权重常驻显存、前向录进 command buffer。循环本身不是
+障碍：SenseNova-Loop 的循环（visit 列表 over 物理层，`src/models/sensenova_loop/mod.rs`
+的 `StreamRouting.plan`）已经在设备上跑。ACE 比它多的是**注入**（`inject()`：
+正交注入把保留态沿写入方向的分量去掉；`src/models/ace_music/session.rs` 的
+`starts_core`），而注入只在**每个 core 块的起点**发生（visit 8 与 16）⇒ **每 token
+2 次**；每个 visit 内部没有别的 host 侧运算（抓取与 trace 是调试开关）。所以一个
+token 的设备图要么把注入做成设备算子（**整图**，现在没有专门的 kernel），要么在
+2 个注入点切开、注入留在 host（**切 3 段**：多 2 次提交、2 次往返，每次往返一行
+`n_embd` = 8 KB）。
 
 **它卡住的东西**（按影响排序）：
 
@@ -6274,17 +6289,45 @@ top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait �
 3. **整首歌的时间**。解码器那头已经解决了（八帧 181 秒 → **5.7 秒**，见阶段
    7），所以剩下的时间主要在语言模型与 DiT 上。
 
-**要做什么**（没有现成的形状，得先设计）：
+**要做什么**：
 
-1. **先量**：循环 LM 的一个 visit 在设备上能占多少时间？现在的缺口是
-   「32 次前向」还是「32 次提交之间的往返」？⇒ 用一个 visit 的实测把两件事
-   分开，再决定是**整张图**（把 32 个 visit 录进一条 command buffer，注入变成
-   设备上的算子）还是**分段常驻**（权重常驻，visit 逐个提交，注入在 host 侧
-   但只传一个小向量）。**前者快得多，后者改动小得多。**
-2. **注入的落点**：`inject()` 是 host 侧的标量运算，读写的是递归状态表与
-   写入向量——两者都在设备上时，它要么变成一个设备算子，要么变成一次
-   「取回小向量 → host 算 → 送回」的往返。**先量往返的代价**（状态表的形状
-   是 `[位置, 通道]`，`width = 64 * 128 = 8192` 个 float32 ≈ 32 KB/visit）。
+1. **先量 —— 已量**（2026-01-02，RTX 3060 Ti，8 线程，`ACE-Music-V1-Flash-q8_0.gguf`；
+   探针 `src/models/ace_music/device_probe_tests.rs`：`RMI_ACE_MUSIC_MODEL=<包>
+   cargo test --profile release-fast --features vulkan --lib ace_music::device_probe_tests
+   -- --ignored --nocapture`，连跑三遍；每个计时的数前面都先跑一次同形状的预热）：
+
+   | 量的是什么 | 三遍 | 说明 |
+   | --- | ---: | --- |
+   | CPU 循环 decode（32 visit，现状） | 100.2 / 101.6 / 107.1 ms/token | |
+   | 设备上同一主干按 24 个物理层跑一遍（不含第二次 core、不含注入） | 25.03 / 25.17 / 25.51 ms/token | 前向本身；一次 `forward_token` 自己就有 25 次提交（每条 command buffer 最多 16 个 dispatch） |
+   | 一次提交（begin + submit + 等栅栏，空缓冲） | 33 / 33 / 33 µs | 另有一遍量到 110 µs（系统状态）；按 110 算，下面的结论不变 |
+   | 一次注入往返（读回 8 KB → host 算 `inject` → 送回），**设备本地 arena** | 81 / 79 / 80 µs（2 次提交） | host 算 `inject` 本身 1 µs；映射 arena 上只要 1–3 µs，但稠密主干的会话用的不是它（`src/vulkan/qwen35.rs` 的 `host_routed` 为假 ⇒ `new_device_local_with_size`） |
+   | 43 行 prefill：CPU 循环 / 设备 | 492–507 ms / 513–524 ms | 各预热一遍之后 |
+
+   按「32 visit = 32/24 个前向」投影到一个 token：
+
+   | 设计 | 比整图多付的 | 每 token | 相对整图 |
+   | --- | --- | ---: | ---: |
+   | 整图（注入是设备算子） | — | 33.4–34.0 ms | — |
+   | **切 3 段**（2 个注入点各 1 次提交 + 1 次往返） | 2 × (33 + 80) µs ≈ 0.23 ms | 33.6–34.2 ms | **+0.7%** |
+   | 每个 visit 一次提交（原文问的那种） | 32 × 33 µs ≈ 1.06 ms | 34.6–35.2 ms | +3% |
+   | CPU 循环（现状） | | 100–107 ms | 慢 3.0–3.2× |
+
+   **结论**：
+   * **缺口是 32 次前向，不是往返**：往返每 token 0.16 ms（0.5%）；两种设备设计
+     只差 0.7%。
+   * ⇒ 先做**切 3 段**：`inject` 原样留在 host，设备图只在 2 个点断开，改动小，
+     拿到整图 99% 以上的收益。整图要把注入做成设备算子（拼现有 kernel，或者新
+     shader——后者受工具链约束），只多换 0.7% ⇒ 不值。
+   * 设备上一个 token ≈ 34 ms，是 CPU 的 1/3。剩下的大头在设备前向本身（每层每
+     token ≈ 1.05 ms，25 次提交只占其中 0.8 ms），那是 TODO-149 的事；循环只是
+     把它乘上 32/24。
+   * 探针**没有**量的：循环的写入投影（`compute_write`，每 token 一次
+     `n_embd × n_embd`，比一层小得多）；投机解码的批处理（投机的便宜在批上，
+     得另外量）。
+2. **注入的落点**：按上面的数，落在 host（切 3 段）。每次往返传的是一行
+   `n_embd` = 2048 个 float32 = **8 KB**（原文写 32 KB/visit，不对：`inject`
+   读写的是 `hidden`，宽是 `n_embd`）。
 3. **数值契约**：设备路径要保住仓库既有的**逐位一致**口径（见
    `docs/develop/GGML_PARITY_BOUNDARY.md`）。Qwen3.5 的主干在设备上已经
    有路径（`src/vulkan/qwen35.rs`），但 ACE-Music 的主干加载走 **float32
@@ -6293,6 +6336,161 @@ top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait �
 4. **门**：设备上的循环 LM 与 CPU 的**逐 token 相同**（用现有的
    `RMI_ACE_LOGITS_DUMP` 对拍，逐 step 比 logits 而不是只比贪心 token），
    加上整首歌的波形门（CPU 与设备各 1 × 10⁻⁴ 以内）。
+
+### 第 2 步：循环上设备 —— 机制已通，**数还没到位**
+
+**已落地**（2026-01-02，本分支）：
+
+* **visit 列表就是设备会话的 plan**。设备会话本来就有「按 visit 跑」的形状
+  （SenseNova-Loop 的 `StreamRouting.plan` 在用）；ACE 这边把它走通了两条路：
+  * `src/vulkan/qwen35.rs` 新增 `HostCutLoop`（plan + 切点 + 两个口径开关）与
+    `LoopBoundary`（host 侧的边界），会话在切点处**提交 → 把残差流读回 host →
+    写回 → 续录**，和设备会话原有的「抓取」用的是同一套机制；
+  * `src/models/qwen35/trunk/session.rs` 的 `HybridTrunkModel` 加了两个 Vulkan 钩子
+    （`device_loop` / `loop_boundary`），`HybridSession` 把模型的边界接进前向。
+* **注入留在 host**（切 3 段）：`inject()` 原样不动，CPU 与设备**共用同一份代码**
+  （`AceMusicModel::apply_boundary`），每 token 2 次、每次一行 2048 个 float32。
+* **两个口径开关**（设备与 CPU 的上游口径不同，设备要跟着走）：
+  * `add_norm_epsilon`：递归层的 q/k norm 用上游的「eps 加在平方和上」；
+  * `interleaved_mrope`：稠密层的 mRoPE 用交错的频率半区。
+  这两个开关一开，前 7 个 block（递归 0–2、4–6 与稠密 3）**逐位相同**。
+* **设备路径默认仍关着**：`supports_vulkan()` 只在 `RMI_ACE_LM_DEVICE=1` 时为真，
+  生产里 `--compute vulkan` 还是明确拒绝（理由见下）。
+
+**量到的**（RTX 3060 Ti，8 线程，q8_0；门在
+`src/models/ace_music/device_tests.rs`，`RMI_ACE_LM_DEVICE=1`）：
+
+| | 数 |
+| --- | ---: |
+| CPU 循环 decode | 150.2 ms/token（32 步那一遍） |
+| **设备循环 decode** | **55.7 ms/token**（快 2.7×） |
+| 贪心 token | **33/33 步相同**（prompt + 32 步，`RMI_ACE_DEVICE_STEPS=32`） |
+| logit 最大差 | 0.4（logit 量级 20–50 ⇒ 相对 ~1%） |
+
+**根因已经查清了**：差在**共享的递归层**上，而且**它就是共享主干自己文档化的容差**。
+
+1. **节点级定位**（`the_shared_trunks_nodes_against_the_cpu` 探针，两边各写一个
+   parity trace，按节点名与出现次序一一配对）：
+
+   | 节点 | 差 |
+   | --- | ---: |
+   | `q_conv_predelta-{il}`（投影 + q/k norm） | **0**（逐位相同） |
+   | `k_conv_predelta-{il}` | **0** |
+   | `attn_residual-{il}` / `attn_post_norm-{il}` | **0** |
+   | `final_output-{il}`（**门控扫描输出**） | 2.4e-7 … 9.5e-6 |
+
+   ⇒ 投影、q/k norm、注意力输出都**逐位相同**；差异只在**扫描的输出**里。而那正是
+   仓库自己写明的口径：`src/vulkan/ops.rs` 的 `check_qwen35_ssm_reduction` 断言
+   **状态逐位相同**（`to_bits()`），但**输出只保证 2e-6**
+   （`check_close("qwen35_ssm_output", …, 2e-6, 2e-6)`）。我们量到的 2.4e-7…9.5e-6
+   就在这条带子里。
+2. **循环把它放大了**（`how_much_a_small_perturbation_moves_the_logits` 探针）：
+   在两个切点处给残差流加 **2e-6 的相对扰动**（共享主干自己的容差），logits 就动了
+   **0.09–0.33**——与 CPU 和设备之间的差距（0.30）**同一量级**。
+   ⇒ **那 0.3 不是设备路径的额外缺陷**：它是共享主干已知的 2e-6 被循环放大后的样子。
+   任何落在 2e-6 内的实现（上游的 PyTorch 运行时也是）在这个循环里都会看到同样的放大。
+3. **首个偏差的位置**（`where_the_two_backends_part_company` 探针）：**row 15、
+   物理层 5** 之后，残差流上 2048 个元素全差、幅度 2.964e-4（相对 2.2e-6）；
+   **与分块无关**（43 行与 16 行的 chunk 位置幅度一字不差）；**两端各自自洽**
+   （CPU 的 prefill == decode，设备的 prefill == decode）⇒ 不是某一边的批处理坏了；
+   **数据相关**（换 prompt 就在别的行分岔）。
+
+**剩下的那一步（这条待办真正的收尾）**：让**共享的递归层在设备上逐位一致**。
+下面是排查到的地方（2026-01-02）：
+
+* **已经排除的**（逐项核对过，结论是「不是它」）：
+  * **norm 的累加顺序**：CPU 的 `sum_sq_f32` 是 **f64 树形**，设备的 f32 Kahan；
+    用同一组输入算过，**结果完全一致**（f64 与 Kahan 都等于正确舍入的和）。
+  * **exp 近似**：CPU 的 `exp_approx_avx2` 与设备的 `exp_approx`（GLSL）**常数逐位相同**、
+    多项式结构相同（`lead*r + (low + high*r²)*r²`）。
+  * **sqrt 链**：设备的 `sqrt_f32` 做了 Newton 修正（因为设备不保证 sqrt 正确舍入），
+    但 x86 的 sqrt 本来就正确舍入 ⇒ 修正后与 CPU 相同（稠密层的 norm **逐位相同**
+    就是证据：它用的是同一条 `inverse_sqrt_f32`）。
+  * **强制打开 `host_glibc_libm`**（宿主的特化常量，见下）**没有**消掉差异，有两层
+    反而变差 ⇒ 那条路不是解。
+* **剩下的两处可疑**，**都在共享路径上，都要改 shader**：
+  1. **softplus 里的 `log`**：设备用 GLSL 内建的 `log()`（规范只保证 **3 ulp**），
+     CPU 用本机 libm 的 `ln`（**0.5 ulp**）。宿主的特化常量
+     `host_glibc_libm`（`src/vulkan.rs`）**只在 x86_64-gnu 上为真**，本机是
+     Windows ⇒ 设备走的是 GLSL 内建 `log`。仓库在 Nemotron-H 上已经解决过同一类
+     问题（`shaders/glsl/nemotron_h_ssm_libm.glsl`：「CPU 用 host 的 libm 算
+     softplus……」）⇒ 修法是让设备的 log 与**本机**的 libm 对齐。
+  2. **递归层输出上的 norm**：CPU 是 `rms_norm_inplace`（f64 累加），设备是 SSM
+     shader 里内联的 f32 Kahan；稠密层用的是**另一套对齐过的** shader
+     （`rms_norm_exact.comp` / `rms_norm_compensated.comp`），递归层还是内联的旧版。
+* ⇒ **两条修法都要重新编译 SPIR-V** ⇒ 被工具链约束堵死（本机没有 glslang；
+  见 `shaders/manifest.sha256` 的规矩）。
+
+**另一条不碰 shader 的路，是改契约**：仓库的契约是**逐位一致**，而这个循环把主干的
+2e-6 放大成 ~1% 的 logit 差（上面量过）。**要点是：这不是设备的额外缺陷** ——
+即使设备与 CPU 逐位一致，**上游的 PyTorch 运行时**（同样是 ~1e-7 级的算术差）在
+这个 32 visit 的循环里也会看到同样的放大。⇒ 循环自己的数值契约恐怕本来就不能是
+「与参考逐位一致」，而是「与参考的 logits 相差 ~1%」。**这是口径决定，不是 bug**：
+要么接受一个写明的容差，要么把递归层的算子对齐到逐位（要工具链）。
+
+**在那之前，设备路径默认关着**（`supports_vulkan()` 只在 `RMI_ACE_LM_DEVICE=1` 时
+为真）。**但生成是稳的**：33 步的贪心 token 与 CPU 逐步相同（门就是这个断言），
+所以「设备上跑循环 LM」这件事本身是通的，卡的只是它与 CPU 的**最后一位**。
+
+### 第 3 步：NVIDIA 共享内存机器上的复测 —— 机制同样通，**数值更差**
+
+（2027-01-03，aarch64 Linux，121 GiB 统一内存，20 核，NVIDIA 集成 GPU，
+Vulkan 1.x，`shaderFloat64 = true`；模型是仓库转换器出的
+`ACE-Music-V1-Flash-q8_0.gguf`，10,342,381,696 字节、1466 个张量，源是
+ModelScope `acemusic/ACE-Music-V1-Flash` 的五个 safetensors 组件、13.6 GB。
+**这台机器有 shader 工具链**（glslangValidator / spirv-as / spirv-dis /
+spirv-opt / spirv-val），`scripts/vulkan-shaders.sh check` 退出 0 ⇒ 本机逐字节
+重建已入库的 SPIR-V ⇒ 上面「剩下的那一步」的两个 shader 修法在这台机器上做得。）
+
+**结论先说**：循环在设备上照样跑得通（贪心 token 逐步相同），但**这台机器上
+设备路径连仓库写下的 logit 容差都不满足**：门（容差 `0.35 + 0.35·|logit|`）在
+**第 25 步**就差 0.468（设备 −0.165204 对 CPU 0.30270517，容差 0.4559），而
+RTX 3060 Ti 那台 33 步全过 ⇒ 「设备路径的数值契约」这件事**按机器不同**，
+不能从一台推到另一台。
+
+| 量 | 这台（NVIDIA 共享内存） | RTX 3060 Ti（上面那张表） |
+| --- | ---: | ---: |
+| CPU 循环 decode（32 visit） | **31.4 ms/token** | 100.2 / 101.6 / 107.1 ms/token |
+| 设备上 24 个物理层跑一遍 | **31.0 ms/token**（13 次提交） | 25.03 / 25.17 / 25.51 ms/token |
+| 一次提交（begin + submit + 等栅栏） | 51 µs | 33 µs |
+| 一次注入往返（8 KB） | 设备本地 arena 2 µs；映射 arena 2 µs | 81 / 79 / 80 µs |
+| 每 token 投影：整图 / 切 3 段 / 每 visit 一次提交 | 41.4 / 41.5 / 43.0 ms | 33.4–34.0 / 33.6–34.2 / 34.6–35.2 ms |
+| 43 行 prefill：CPU 循环 / 设备 | 249.3 / 115.8 ms | 492–507 / 513–524 ms |
+
+⇒ **这台机器上 CPU 循环比设备快**（31.4 对 41.4 ms/token）⇒ 循环 LM 上设备在
+这台机器上**不划算**，与 RTX 3060 Ti 那台的 2.7× 正好相反 ⇒ 要不要开设备路径
+是**按机器**的决定。
+
+**节点级定位**（`the_shared_trunks_nodes_against_the_cpu`）：前 10 个物理层的
+`q_conv_predelta` / `k_conv_predelta` / `attn_residual` / `attn_post_norm`
+**逐位相同**（0），`final_output` 在 1.8e-7…3.8e-6 —— 与 RTX 那台的
+2.4e-7…9.5e-6 **同一带** ✓。但**从物理层 10/11 起差开始长大**：层 11 的
+`attn_post_norm` 1.1e-3、层 15 的 1.0e-2、层 23 的 3.5e-2 ⇒ 这台设备上循环把
+共享递归层那点差放大的**起点更早、幅度更大**。
+
+**放大倍数与设备无关**（`how_much_a_small_perturbation_moves_the_logits`）：在两个
+切点上加 **2e-6** 的相对扰动，logits 动了 **0.090–0.318**（RTX 那台 0.09–0.33）
+⇒ 差的是**起点那点差的大小**，不是循环的放大倍数。
+
+**首个偏差**（`where_the_two_backends_part_company`）：43 行里**第 17 行、物理层
+4** 之后开始差，幅度 4.730e-4（RTX：第 15 行、物理层 5，2.964e-4）⇒ 与分块无关。
+
+**软 maxplus 的 log：上面那条「要实测」现在有答案了**（CPU 侧，不依赖设备）——
+把仓库的两份 GLSL 实现原样搬到 Rust（`host_libm.glsl` 的 F32 双双精度算、
+`nemotron_h_ssm_libm.glsl` 的 F64 版），与本机 glibc 的 `logf`（`f32::ln`）逐位比：
+
+| 实现 | softplus 的 602,021 个参数 | 原始参数 [0.5, 2^24) 的 41,943,040 个 |
+| --- | ---: | ---: |
+| `host_libm.glsl` 的 `libm_log`（F32） | **0 处不同** | **1 处不同**（x = 4.320346355，差 1 ulp） |
+| `nemotron_h_ssm_libm.glsl` 的 `glibc_logf`（F64） | **0 处不同** | **0 处不同** |
+
+⇒ ① 仓库那份 **F32** 的 `libm_log` 在 softplus 的取值范围上**与 glibc 的 `logf`
+逐位相同**（Nemotron-H 那条注释里「softplus 上差 1 ulp」在本机不成立）⇒ 设备
+要跟 glibc 的 logf 对齐**不必**上 F64 ⇒ 两个修法里最省的一条是直接用 F32 的
+`libm_log`；② Nemotron-H 那份 F64 抄写**与 glibc 的 `logf` 逐位相同**
+（41,943,040 个参数 0 处不同）⇒ 要在 softplus 之外也精确就得用它（要 FP64）；
+③ 上面问的「ARM 那份 logf 与 UCRT 的 logf 是否逐位相同」在 Linux 这边是
+「**是**」（在 softplus 的取值范围上），Windows/UCRT 那边本机测不了，仍缺。
 
 **关联**：`src/models/ace_music/session.rs`（逐 visit 驱动与注入）、
 `src/models/ace_music/plan.rs`（循环的展开）、`src/models/qwen35/trunk/`
@@ -8969,6 +9167,9 @@ oracle README 或 usage 文档里，这里不再重复；只列**还没做完的
   投机的便宜（见下）、DiT 的去噪速度与整首歌的时间。参考同仓库别的混合架构
   （`src/models/diffusion/auk/vae_gpu.rs` 那种设备驻留的运行时），
   但循环的 32 个 visit 每个都有自己的 KV 槽与递归状态 ⇒ 不是一个现成的形状。
+  （2026-01-02 量过了：循环本身不是障碍——SenseNova-Loop 的 `StreamRouting.plan`
+  已经是按 visit 的 KV 槽；ACE 多的只是每 token 2 个注入点，往返只占 0.5%，
+  设备上一个 token ≈ 34 ms、CPU 的 1/3。）
   **深挖在 [TODO-143](#todo-143-ace-music-的循环语言模型上不了设备--整条歌曲路线剩下最大的一块)**；
 - **投机解码默认关着** —— 契约、抓取、验证/回滚与**精确拒绝采样**都接上了
   （贪心接受下音乐阶段的 token 与普通跑**逐个相同**；拒绝采样的单测证明它

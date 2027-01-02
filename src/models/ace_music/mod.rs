@@ -157,6 +157,15 @@ impl LoopPlan {
     pub fn first_occurrence(&self, physical: usize) -> Option<usize> {
         self.visits.iter().position(|&layer| layer == physical)
     }
+
+    /// The visits that start a core block: the first visit of every pass
+    /// over the core, which is where the upstream runs the boundary
+    /// operation. There are `depth` of them.
+    pub fn core_starts(&self) -> Vec<usize> {
+        (self.prelude..self.prelude + self.core * self.depth)
+            .step_by(self.core)
+            .collect()
+    }
 }
 
 /// The boundary operation between two core visits.
@@ -347,3 +356,11 @@ mod dit_tests;
 #[cfg(test)]
 #[path = "language_tests.rs"]
 mod language_tests;
+
+#[cfg(all(test, feature = "vulkan"))]
+#[path = "device_probe_tests.rs"]
+mod device_probe_tests;
+
+#[cfg(all(test, feature = "vulkan"))]
+#[path = "device_tests.rs"]
+mod device_tests;

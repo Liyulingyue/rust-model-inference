@@ -209,6 +209,66 @@ pub trait HybridTrunkModel<'m> {
     fn stream_routing(&self) -> Option<crate::models::sensenova_loop::StreamRouting<'_, 'm>> {
         None
     }
+    /// A loop the device runs by visits, with the host taking over at the
+    /// top of some of them (ACE-Music's core blocks), when the model has
+    /// one. The visits and the cuts come from here; the work at a cut is
+    /// [`Self::loop_boundary`].
+    #[cfg(feature = "vulkan")]
+    fn device_loop(&self) -> Option<crate::vulkan::qwen35::HostCutLoop<'_>> {
+        None
+    }
+    /// The host side of a cut of [`Self::device_loop`]: replace the residual
+    /// stream at the top of `visit`, in place. `write` carries the first
+    /// core block's write across the cuts of one forward pass and is `None`
+    /// at the first of them.
+    #[cfg(feature = "vulkan")]
+    fn loop_boundary(
+        &mut self,
+        visit: usize,
+        hidden: &mut [f32],
+        rows: usize,
+        positions: &[[usize; 4]],
+        write: &mut Option<Vec<f32>>,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+    ) -> Result<(), String> {
+        let _ = (visit, hidden, rows, positions, write, scratch, pool);
+        Err("This hybrid model has no loop boundary".into())
+    }
+}
+
+/// The model's loop boundary, in the shape the device session hands it
+/// the residual stream.
+#[cfg(feature = "vulkan")]
+struct ModelLoopBoundary<'a, M> {
+    model: &'a mut M,
+    scratch: &'a mut Qwen35Scratchpad,
+    pool: &'a ComputePool,
+    write: &'a mut Option<Vec<f32>>,
+}
+
+#[cfg(feature = "vulkan")]
+impl<'m, M: HybridTrunkModel<'m>> crate::vulkan::qwen35::LoopBoundary for ModelLoopBoundary<'_, M> {
+    fn boundary(
+        &mut self,
+        visit: usize,
+        hidden: &mut [f32],
+        rows: usize,
+        positions: &[[usize; 4]],
+    ) -> Result<(), String> {
+        // The boundary is host work, like the CPU path: its projection must
+        // not look for the device in the middle of the device's chunk.
+        let _cpu = ComputePool::disable_gpu_matmul_for_scope();
+        self.model.loop_boundary(
+            visit,
+            hidden,
+            rows,
+            positions,
+            self.write,
+            self.scratch,
+            self.pool,
+        )
+    }
 }
 
 impl<'m> HybridTrunkModel<'m> for HybridTrunk<'m> {
@@ -410,7 +470,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             return Err("Feature extraction does not support a draft head".into());
         }
         #[cfg(feature = "vulkan")]
-        if model.stream_routing().is_some() {
+        if model.stream_routing().is_some() || model.device_loop().is_some() {
             return Err("Feature extraction requires a plain hybrid trunk".into());
         }
         #[cfg(feature = "parity-trace")]
@@ -514,6 +574,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     capacity.min(prefill_batch_size),
                     context,
                     model.stream_routing(),
+                    model.device_loop(),
                     row_logits,
                     recurrent_capture,
                     kv_format == KvFormat::F16,
@@ -1679,18 +1740,39 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         && !trace_each_token
                         && !self.scratch.hidden_only
                         && gpu.streaming_enabled();
+                    // A loop's boundary is the model's own: the session
+                    // hands it the residual stream at every cut it has.
+                    let mut write = None;
+                    let mut boundary = ModelLoopBoundary {
+                        model: &mut *self.model,
+                        scratch: &mut self.scratch,
+                        pool: &self.pool,
+                        write: &mut write,
+                    };
                     let result = if intermediate {
-                        gpu.forward_prefill_chunk(
+                        gpu.forward_prefill_chunk_with(
                             chunk_embeddings,
                             base,
                             chunk_positions,
                             rows,
                             true,
+                            Some(&mut boundary),
                         )
                     } else if rows == 1 {
-                        gpu.forward_token(chunk_embeddings, base, chunk_positions[0])
+                        gpu.forward_token_with(
+                            chunk_embeddings,
+                            base,
+                            chunk_positions[0],
+                            Some(&mut boundary),
+                        )
                     } else {
-                        gpu.forward_chunk(chunk_embeddings, base, chunk_positions, rows)
+                        gpu.forward_chunk_with(
+                            chunk_embeddings,
+                            base,
+                            chunk_positions,
+                            rows,
+                            Some(&mut boundary),
+                        )
                     }
                     .map_err(|error| error.to_string())?;
                     let expected_logits = if self.scratch.hidden_only || intermediate {
