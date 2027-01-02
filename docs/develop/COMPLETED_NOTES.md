@@ -8126,7 +8126,7 @@ roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在 Intel 核显上真跑了并差 1 ULP，
 而它在 CI 上**每次都走「跳过」分支**（`context.is_software_icd()`，CI 的 vulkan job
 强制 lavapipe），所以既没定位过来源，也没在 CI 上真正执行过；`VULKAN.md` 里「生产规模下
-与 host 逐位一致」那句也只在作者的 NVIDIA L20 上成立过。
+与 host 逐位一致」那句也只在作者的 NVIDIA Ada Lovelace 架构机器上成立过。
 
 ⇒ ⇒ **根因**：**设备的 `sqrt` 不保证正确舍入** —— SPIR-V / Vulkan 不要求它，Intel 驱动上
 它比正确舍入低 1–2 ULP；host 侧用的是硬件正确舍入的 `sqrt`。`f32_norm.glsl` 的
@@ -8134,7 +8134,7 @@ roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
 `fma` 与除法的舍入（除法允许约 2.5 ULP），修正项本身会带进偏差。实测倒数 RMS
 `scale` 比 host 大 1 ULP，乘进归一化值后再经旋转的 `a*cos - b*sin` 相消，小的绝对误差
 在小输出上变成「好几个 ULP」。
-⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA GB10 上复核，见 §4.120）：
+⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA 共享内存机器上复核，见 §4.120）：
 **NVIDIA 的 `sqrt` 同样不是正确舍入的**，而 llvmpipe（lavapipe）的**是** ⇒ ⇒ 于是
 「加一次 Newton 修正 + 精确除法」在 NVIDIA 上恰好复现 host 的
 `1.0f32 / (mean_sq + eps).sqrt()`，在 lavapipe 上反而偏离（`worst = 3.354` 步）。
@@ -8177,13 +8177,13 @@ CI 上永远是绿的，等于没有门；缩小形状的等价夹具才是让 C
 （`QK_NORM_EPSILON_STEPS` 与两条守卫）、`.github/workflows/ci.yml`（vulkan job）、
 `docs/develop/VULKAN.md`。 复核与更正见 §4.120。
 
-### 4.120 在 NVIDIA GB10 上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
+### 4.120 在 NVIDIA 共享内存机器上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
 
 §4.119 那条 TODO（「Q/K norm 着色器统一后需要在大算力机器上跑一遍 Z-Image」）在
-2026-01-01 于 NVIDIA GB10（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
+2026-01-01 于 NVIDIA 共享内存机器（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
 记错了两处**。
 
-**设备**：NVIDIA GB10（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
+**设备**：NVIDIA 共享内存机器（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
 舍入）；权重 `models/z-image-gguf/`（`z-image-turbo-q8_0.gguf` 7.2 GB、
 `qwen3_4b_f32-q8_0.gguf` 4.3 GB、`pig_flux_vae_fp32-f16.gguf` 168 MB）。
 
@@ -8222,7 +8222,7 @@ max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 
 
 **④ 「精确除法」在这里的精度收益是零**。把倒数链换成四种写法，同一夹具、同一守卫：
 
-| 倒数链 | NVIDIA GB10 | lavapipe |
+| 倒数链 | NVIDIA 共享内存机器 | lavapipe |
 | --- | --- | --- |
 | `sqrt` + Newton + 精确除法（分支原状态） | **逐位** | 3.354 步 |
 | `sqrt` + Newton + 硬件除法 | **逐位** | 3.354 步 |

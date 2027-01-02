@@ -78,7 +78,8 @@ void rmi_qk_rms_norm(
             // The interleaved kernel's own chain: a hardware divide plus one
             // Newton step. The exact divide (`f32_norm.glsl`'s
             // `inverse_sqrt_f32`) was measured to buy nothing here and to cost
-            // 21%: on the production shape (3840 rows x 30 heads, NVIDIA GB10)
+            // 21%: on the production shape (3840 rows x 30 heads, NVIDIA
+            // shared-memory device)
             // 3.060 ms per dispatch against 2.504 ms for this one, and on
             // every device the two agree to the bit -- NVIDIA bit-identical,
             // Lavapipe 3.354 epsilon steps either way. The reason the two

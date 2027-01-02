@@ -33,7 +33,7 @@ COMPLETED_NOTES §4.41 and §4.82.
       `selected`（一行选中的专家数），forward 按行分块 staging，所有 MoE 层共用一块
       窗口；选择区原地改写成 slot，专家 kernel 照旧按 `chosen * rows` 寻址。权重
       绑定校验也按窗口 slot 容量走（`expert_slots`）。窗口是显式 opt-in，默认关闭
-      （`RMI_MINICPM5_EXPERT_WINDOW=1`），不做设备/内存阈值自动启用。GB10 真实模型
+      （`RMI_MINICPM5_EXPERT_WINDOW=1`），不做设备/内存阈值自动启用。共享内存机器真实模型
       复测通过。详见 TODO-111。
 - [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
       2026-12-11 实测（aarch64 20 核，Nvidia 机器的统一内存，91.3 GB 单一 heap）：
@@ -1258,7 +1258,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       抽到共享的 `shaders/glsl/qk_norm_common.glsl`（interleaved 之前自己内联了倒数
       Newton），守卫改成 `16 × f32::EPSILON × pair_norm` 的容差（见
       [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.119）。
-      **2026-01-01 在 NVIDIA GB10 上复核完**（见 §4.120），三项待办都做了，另外**查出
+      **2026-01-01 在 NVIDIA 共享内存机器上复核完**（见 §4.120），三项待办都做了，另外**查出
       这条记录自己的两处错**：
       ① **吞吐**：共享实现里 `divide_finite_normal` 的 23 次整数移位循环**不是可忽略**
       ——生产形状（3840 行 × 30 heads）下每次 dispatch **3.060 ms**，换成硬件除法 +
@@ -1268,7 +1268,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       ② **成片**：真权重下 Z-Image 整条链在 GPU 上跑通（40.7 s），与 CPU 参考（658 s）
       的成片 PSNR **30.87 dB**、luma 相关 0.9885（与别的主机记的 33.34 / 32.08 dB
       同量级）。
-      ③ **别的设备**：NVIDIA GB10 上两条守卫**逐位一致**（`worst 0.000`）。
+      ③ **别的设备**：NVIDIA 共享内存机器上两条守卫**逐位一致**（`worst 0.000`）。
       **顺带更正**：① 「lavapipe 上 0 位差」是错的 —— 实测 **3.354** 步（在 16 步窗口内，
       门仍然是真门）；② 根因不是 Intel 一家 —— **NVIDIA 的 `sqrt` 也不正确舍入**，
       llvmpipe 的才是 ⇒ ⇒ **没有任何倒数链能在所有设备上逐位**，16 步窗口是必需的。
@@ -1357,7 +1357,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 - [ ] **统一内存的策略只认 Apple / 自动启用判据** ——
       2027-01-01 起策略闸门已改为显式环境变量 `RMI_MINICPM5_EXPERT_WINDOW=1`
       （默认关闭），不再按 Apple vendor id 或内存阈值自动判断；自动策略本身不再做。
-      保留核显与 GB10 的实测记录供以后可选参考；详见 TODO-156。
+      保留核显与共享内存机器的实测记录供以后可选参考；详见 TODO-156。
 
 ## Low Priority
 
@@ -2238,7 +2238,7 @@ dense 路径强。
 
 #### 复测清单（2026-12-17 定；待独占的 aarch64 设备）
 
-前置：恢复那台**共享内存的 aarch64 NVIDIA GB10** 的访问 —— `192.168.0.143`(N150)
+前置：恢复那台**aarch64 NVIDIA 共享内存机器** 的访问 —— `192.168.0.143`(N150)
 主机密钥不认、`192.168.0.193`(微星) 不认本机 key；`radeon-cloud` 是 AMD W7900，
 不适用。**独占**是硬要求：这张表的历史数据就是被占设备测出来的。
 
@@ -2769,8 +2769,8 @@ decode 两种输入，CPU / Auto / 严格 Vulkan 三路，输出逐字节对比�
 但条目里「每次都要建管线」这句**是错的** —— 算子管线是**每设备编译一次**的，
 2026-10-27（#182）就改成共享了，比 213ms 的测量日（2026-11-05）早 9 天 ⇒ **那 213ms 里没有管线编译**。
 把成本拆开重测后（RTX 3060 Ti，x86_64）：同样形状的 runtime **~0.27ms/次**，
-131 个权重合计 **~35ms**，与 GB10 上的 27.9s 差 **~800×**。
-⇒ 「ZDT 视觉塔上设备只快 25%」与「修好后 27.6s → ~2s」两个数**只在 GB10 那台上成立**；
+131 个权重合计 **~35ms**，与共享内存机器上的 27.9s 差 **~800×**。
+⇒ 「ZDT 视觉塔上设备只快 25%」与「修好后 27.6s → ~2s」两个数**只在共享内存机器那台上成立**；
 在有独显的机器上 runtime 创建根本不是瓶颈。条目降级为**共享层优化**，
 不再是 ZDT 的阻塞项。
 
@@ -2796,7 +2796,7 @@ decode 两种输入，CPU / Auto / 严格 Vulkan 三路，输出逐字节对比�
 
 
 **现象**：ZDTaichu5.0 的视觉塔上设备后，投影只快 25%（CPU 36.93s → 设备 27.62s）。
-一开始以为是激活往返，逐项量下来不是（**这张表全是 2026-11-05 在 GB10 上测的**）：
+一开始以为是激活往返，逐项量下来不是（**这张表全是 2026-11-05 在共享内存机器上测的**）：
 
 | 项 | 实测 | 占比 |
 | --- | --- | --- |
@@ -2826,7 +2826,7 @@ decode 两种输入，CPU / Auto / 严格 Vulkan 三路，输出逐字节对比�
 **RTX 3060 Ti（x86_64，2026-12-18 实测；探针见 `src/vulkan/ops.rs` 的
 `batched_linear_runtime_creation_cost`）**：
 
-| 项 | 独显（本机） | GB10（条目原值） |
+| 项 | 独显（本机） | 共享内存机器（条目原值） |
 | --- | --- | --- |
 | 每设备一次：112 个算子着色器的管线编译 | **19–28 ms** | 未测 |
 | 每个 runtime（1034×1280→3840，arena 22.8 MB） | **0.23–0.32 ms**（中位 ~0.27） | **213 ms** |
@@ -2834,7 +2834,7 @@ decode 两种输入，CPU / Auto / 严格 Vulkan 三路，输出逐字节对比�
 | └ 只映射（不零填充） | ≈0.17 ms | 未拆 |
 | 131 个权重合计 | **≈35 ms** | 27.9 s |
 
-⇒ 差 **~800×**。GB10 是**统一内存**主机：主机可见的那块 arena 落在设备内存里，
+⇒ 差 **~800×**。共享内存机器是**统一内存**主机：主机可见的那块 arena 落在设备内存里，
 首次触碰每一页都要更新 GPU 页表（22.8 MB = 5.6k 页，~35 µs/页 ≈ 195 ms，量级对得上）；
 另一个候选是驱动的分配本身慢 —— 探针的「只映射」那一栏正好能分开这两者。
 **不是被占用**：那个租户在 2026-11-04 就退出了（见 TODO-051 的 CUDA 对照记录），
@@ -2892,7 +2892,7 @@ if state.as_ref().is_none_or(|cached| {
    （2 token 时 1047 次上传 / 2.92 GB）。而**按形状共享 runtime 解决不了它**：形状变了
    就是另一个键、另一个 runtime、还是一次重传。真要解决，得让**权重的 device buffer
    归权重自己所有**、而不是随 runtime 生死。这与本条的第 1/2 条是两件事，可以一起做。
-4. 之后再看 fence 批处理（229 次 × 2.5ms = 0.57s，**GB10 的数**）：
+4. 之后再看 fence 批处理（229 次 × 2.5ms = 0.57s，**共享内存机器的数**）：
    `BatchedLinearRuntime::with_output_slots`（`src/vulkan/ops.rs:2528`）+
    **`matmul_rows_group`**（`src/vulkan/ops.rs:2801`）已支持把多个 matmul 记进同一个
    command buffer —— 条目里写的 `run_group_gpu` **仓库里没有这个名字**；
@@ -5407,7 +5407,7 @@ prefill 的代价是每行一次 stage。128 专家的层，arena 预留从 3.6 
 `ExpertSelection.count` 与 shader `expert_count` 的必须是**窗口 slot 容量**，不是
 `cfg.experts`；`expert::Layout::record` 因此接收 `expert_slots`。否则
 `OperatorBindings::require` 仍按全量专家检查，报
-`expert weights buffer has ... bytes, needs ...`（2027-01-01 在 GB10 真实模型上复现并修）。
+`expert weights buffer has ... bytes, needs ...`（2027-01-01 在共享内存机器真实模型上复现并修）。
 
 **数值不变**：权重是同一份字节，只是换了地址；一个 token 的贡献顺序由路由的 top-k
 顺序决定，与 slot 的顺序无关 ⇒ 输出不变。
@@ -5432,7 +5432,7 @@ arena 加一份同样大的 host 镜像（staging）⇒ 这条路走不了（本
   slot 数 = `selected` < `experts`，**换 id→slot、专家拷到 slot、选择区回写 slot、
   绑定用 slot 容量**这几件事错一件就会红。
 * **主机侧**的映射（slot 分配、拷贝计划、越界拒绝、换层时清空）有 5 条单测钉住。
-* **真硬件复测**（2027-01-01，GB10）：Vulkan 报 `INTEGRATED_GPU`（不是 discrete，
+* **真硬件复测**（2027-01-01，共享内存机器）：Vulkan 报 `INTEGRATED_GPU`（不是 discrete，
   arena host-mapped），`expert_window_reuses...` 在真实 NVIDIA Vulkan 上通过；强制
   `cache_limit = 0` 跑 MiniCPM5-15B-A2.5B Q4_K_M（`experts=160, selected=16`）
   真实模型，batch 8 / 64 都输出与默认路径一致的 `red, green, blue`（冷启动 CLI
@@ -8765,7 +8765,7 @@ let cache_limit = if context.is_apple_integrated() { heap / 5 * 3 } else { u64::
 | 闸门 | 在哪 | 决定什么 | 核显（Intel Xe） | 一致性内存的独显（DGX Spark） |
 | --- | --- | --- | --- | --- |
 | **A 策略**：`is_apple_integrated()` 按 vendor id 认 Apple | `src/vulkan.rs:828` | 窗口**会不会被创建** | 不过 | 不过 |
-| **B 机制**：arena 是不是 host 可映射（`is_discrete()` 决定） | `src/vulkan.rs:2341` | 窗口的写路径通不通 | **过** | **过**（2027-01-01 GB10 实测：报 `INTEGRATED_GPU`、arena host-mapped） |
+| **B 机制**：arena 是不是 host 可映射（`is_discrete()` 决定） | `src/vulkan.rs:2341` | 窗口的写路径通不通 | **过** | **过**（2027-01-01 共享内存机器实测：报 `INTEGRATED_GPU`、arena host-mapped） |
 
 **核显**（Intel Ultra 5 125H / Xe）：物理上共享 DRAM，Vulkan 报 INTEGRATED_GPU ⇒
 `allocate_operator_arena` 走 `!is_discrete()` 那一支 ⇒ **arena 是 host 映射的、没有
@@ -8776,12 +8776,12 @@ staging** ⇒ 机制那一关本来就通，**只差策略那一行**。但：
 * Windows 上 `device_heap_bytes()` 报的是**共享系统内存**（不是 GPU 配额）⇒ 60% 这个
   阈值要重新定（32 GB 的机器上 60% ≈ 19 GB，而 OS 自己就吃掉一大块）。
 
-**一致性内存的独显**（DGX Spark / GB10：aarch64 20 核、121 GiB 统一内存、驱动
+**一致性内存的独显**（DGX Spark：aarch64 20 核、121 GiB 统一内存、驱动
 580.173.02——**仓库里已有这台机器的实测记录**，Qwen4 的设备链与 Qwen-Drive 的复核都在
 那台上）：动机比 M4 更强——几十 GB 的专家权重 vs 121 GiB 共享，OS 也要占——但机制上
 大概率过不去：
 
-* 2027-01-01 在 GB10 上实测：Vulkan 报的是 **INTEGRATED_GPU**（不是 DISCRETE_GPU），
+* 2027-01-01 在共享内存机器上实测：Vulkan 报的是 **INTEGRATED_GPU**（不是 DISCRETE_GPU），
   `is_discrete()` 为 false ⇒ arena 是 host-mapped 的单份分配，窗口的写路径**本来就通**
   （强制 `cache_limit = 0` 跑 MiniCPM5-15B 真实模型通过）；所以 Spark 上缺的只是
   TODO-156 的策略闸门，不需要 TODO-155 的 staging 传输路径；

@@ -498,12 +498,12 @@
       "after": {"cli_total_submissions": 29, "vision_submissions": 9, "decoder_submissions": 19, "device_initialization_submissions": 1, "bytes_per_greedy_decision": 4, "bytes_for_intermediate_prefill_chunk": 0, "prefill_chunk_rows": [128, 29]}
     }
   },
-  "second_vendor_nvidia_gb10": {
+  "second_vendor_nvidia_shared_memory": {
     "date": "2026-12-12",
     "host": {
       "cpu": "20 aarch64 cores",
       "ram_gib": 121,
-      "gpu": "NVIDIA GB10",
+      "gpu": "NVIDIA shared-memory device",
       "arch": "aarch64",
       "driver": "580.173.02",
       "vulkan": "1.4.312"

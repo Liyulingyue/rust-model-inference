@@ -72,7 +72,7 @@ What the device had to grow for it:
   is allocated on demand for the same reason (a target without a draft
   head never allocated it before).
 
-Verified on the same weights (NVIDIA GB10, `--compute vulkan`):
+Verified on the same weights (NVIDIA shared-memory device, `--compute vulkan`):
 
 - **Session level** (`qwen35_dspark_speculative_decoding_matches_greedy_on_the_device`):
   the speculative tokens equal the **device's own** greedy tokens token

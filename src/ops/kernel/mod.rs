@@ -1413,7 +1413,7 @@ mod prepared_rows_dequant_tests {
     ///
     /// The fixed cost that argument rested on, ~26 us per dispatch, was
     /// subtracted out of a measured total rather than measured: on
-    /// 2026-12-14 the same probe on an aarch64 GB10 host put an empty
+    /// 2026-12-14 the same probe on an aarch64 shared-memory host put an empty
     /// dispatch at 0.82 us (8 threads), and the end-to-end Mellum decode at
     /// 32.08 -> 30.82 ms/token with grouping -- 4.1%, not the 1.66x the
     /// subtraction had predicted. See TODO-052.

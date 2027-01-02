@@ -17,7 +17,7 @@
 
 ## 实测结果
 
-硬件为 aarch64 + NVIDIA GB10 统一内存，权重为官方 FP8 → Q8_0 的 Qwen4-35B-A3B
+硬件为 aarch64 + NVIDIA 共享内存机器，权重为官方 FP8 → Q8_0 的 Qwen4-35B-A3B
 （41 层，`hc=4`，`low_rank=256`），提示为 18 token，greedy 生成 32 token。
 
 | 指标 | host | 设备层内 | 差 |
@@ -129,7 +129,7 @@ q8_matmul_grouped    grid=128x1x1   ← 门控投影 [256 → 8192]
 每次 forward 结束时打印一行 `[qwen4 stage]`，把注意力、MoE、hyper-connection、词表投影
 分开计时，设备路径的时间单独记在 `device` 一栏里。
 
-机器：GB10 统一内存，16 线程，18 token 提示 + 32 token greedy decode。
+机器：共享内存机器，16 线程，18 token 提示 + 32 token greedy decode。
 
 **host 路径（`--compute cpu`）**，每 token：
 
