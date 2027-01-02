@@ -2,7 +2,7 @@
 
 使用 `general.architecture=muse-glimmer` 的文本 GGUF。图像和视频还需要配套的 `clip.vision.projector_type=muse-glimmer-1.5` 投影器。架构、权重来源和实测范围见[验证记录](../../tools/oracle/muse_glimmer/validation.md)。
 
-当前为实验性支持。Q4_K_M 可用 ggml-org 的 Q8_0 mmproj。Meta INT4-Q4_K 选同一发布目录的 INT4 mmproj。两种版本的量化 logits 均观察到超出门槛的用例。原始 BF16 safetensors 的转换入口是 [convert.sh](../../tools/converter/muse_glimmer/convert.sh)。
+当前为实验性支持。Q4_K_M 可用 ggml-org 的 Q8_0 mmproj。Meta INT4-Q4_K 选同一发布目录的 INT4 mmproj。两种版本的量化 logits 与参考的差异都超出门槛，但差异落在参考自身的重排敏感度之内：逐层喂同一输入时最终 logits 的相对 L2 是 1e-8 量级，逐层口径见验证记录。原始 BF16 safetensors 的转换入口是 [convert.sh](../../tools/converter/muse_glimmer/convert.sh)。
 
 ```sh
 model=models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-Q4_K_M.gguf

@@ -3005,6 +3005,13 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
 
+#### Qwen3 的 decode 分段计时器（2026-12-31）
+
+`src/models/qwen3/trunk/util.rs::DecodeProfile` —— **零值是「还没量过」**：
+`nanos: [0; 7]`、`steps: 0`。**合法** —— 计时器的零值就是「这个进程还没记过任何
+一段」⇒ `enabled: false` 时它连累加都不做 ⇒ 与 `AukOptions` 那一类无关 ✓
+（`enabled` 由 `RMI_QWEN3_DECODE_PROFILE` 决定，是个**测量开关**，不是配方）。
+
 #### MiniCPM5 的流式工具调用和采样
 
 | 类型或字段 | 默认值 | 判定 |
@@ -7252,6 +7259,131 @@ CI 跑过」⇒ ⇒ ⇒ **那 13 个文件现在通过目录清单全覆盖了**
 `docs/develop/ARCHITECTURE.md`、`docs/develop/PREFILL_ABSTRACTION.md`、
 `docs/develop/REFERENCE_IMPLEMENTATIONS.md`、`docs/develop/SUPPORTED_MODELS.md`。
 
+### 4.104 合并只看文本，所以「丢架构 / 丢测试 / 测试丢了属性」都得让机器对账；Search-ASR 的设备测试从 `#[ignore]` 改成「没有设备就跳过」
+
+两条一起结掉：TODO-120（架构表 / 白名单的漂移在旧分支合并时抓不到）与
+TODO-123（Search-ASR 的设备路径只有一个 `#[ignore]` 的测试 ⇒ CI 永远不跑它）。
+
+**TODO-120 ⇒ `scripts/merge_drift_audit.py` + CI 作业 `merge-drift-audit`**
+
+合并 `codex/search-asr` 时三类损失都出现过，而且**都不是冲突**：
+
+- **架构表少一行**：架构名是分散在 `src/main.rs` 的 `dispatch_audio_arch`、
+  `src/app/server/mod.rs` 的后端选择、`docs/develop/SUPPORTED_MODELS.md` 的架构列里的
+  字符串；main 只改一处，旧分支的其它表不会自己长。
+- **同名测试只留一边**：两边落在同一个冲突块里。
+- **测试丢了属性**：冲突块共同前缀里的 `#[test]` 只能给一侧 ⇒ 另一侧的函数
+  **编译照过、一次都不跑**，没有任何信号。
+
+脚本对 base ref（本仓库默认 `origin/main`）对账两件事：base 在那几张表里提到过的每个
+架构名，这里仍然要提到；base 标了 `#[test]` 的每个函数，这里仍然要**带测试属性**地
+存在。故意丢弃的写进 `ALLOWED_DROPS` 并带理由（其它审计的 baseline 形态），baseline
+里已经不再发生的条目会被报成 stale。
+
+**门是真门（三种漂移各模拟一次）**：删掉 `src/app/server/mod.rs` 里 `"qwen3vl"` 的全部
+出现 ⇒ 报 `architecture 'qwen3vl' is in origin/main but not here`；摘掉一个测试的
+`#[test]` ⇒ 报 `is no longer marked as a test`；整段删掉一个测试函数 ⇒ 报
+`the test ... is gone`。本分支在合并后的干净状态是 0 架构丢弃、0 测试丢弃。
+
+**TODO-123 ⇒ 设备测试进 CI**
+
+`search_asr_moe_prefill_and_decode_use_device` 原来是
+`#[ignore = "requires Vulkan hardware"]`，而 CI 其实有 lavapipe ⇒ 这条路径可以静默
+烂掉。改成仓库里已有的写法（`operator_pipelines_are_shared`）：`enable_gpu()` 之后
+没有 Vulkan context 就 `eprintln!("no vulkan context; skip"); return;`，并给 vulkan job
+加一步在 lavapipe 上跑它——libtest 在过滤器匹配不到任何测试时也会成功，所以那一步用
+`test result: ok. 1 passed;` 断言它**真的跑了**。
+
+实测三种情形：Intel 核显（`prompt=14 decode=12 tokens=[4, 7, 7]`）、lavapipe（同上）、
+无设备（打印 `no vulkan context; skip`）——前两种通过、第三种跳过。TODO-123 的第 ③ 问
+（仓库里其它 `requires Vulkan hardware` 的 ignored 测试）现在只剩这一条，已改掉；
+`grep -rn "requires Vulkan hardware" src/` 为空。
+
+**教训一**：**git 合并的是文本，不是语义**。同名测试 + 共同前缀里的 `#[test]`
+会产出一个「能编译、永远不跑」的测试——这比丢掉测试更坏，因为它看起来还在。
+
+**教训二**：**属性归属是纯语义的事，文本上看不出来** ⇒ 只能机器对账：拿 base 的
+`#[test]` 集合去比这里的属性块，而不是比函数名在不在。
+
+**教训三**：**一条 `#[ignore]` 的设备测试等于零覆盖**，而 CI 往往已经有软件 ICD；
+「没有设备就 skip」比 `ignore` 好，因为它把「跑不跑」交给环境而不是交给人。
+
+**关联**：`scripts/merge_drift_audit.py`、`.github/workflows/ci.yml`
+（`merge-drift-audit` 作业与 vulkan job 的 Search-ASR 步骤）、
+`src/models/qwen3/trunk/tests.rs`（`search_asr_moe_prefill_and_decode_use_device`）。
+
+### 4.118 前端是**协议**的属性，不是运行时的属性：共享入口会把两个上游的语义混成一个
+
+审阅 `codex/search-asr` 时查到：`AsrRuntime::transcribe_wav` 是仓库里**唯一**的
+mel 入口，`AsrProtocol::detect` 把 `"qwen3vl"`（Qwen3-ASR-0.6B）判成
+`Qwen3Asr`，而那个协议分支只换 prompt 构造与输出解析、**不换前端** ⇒ 0.6B 与
+Search-ASR 共用了 trimmed 那一版前端。
+
+而两个上游的前端**根本不是同一件事**：
+
+| | 上游 | 尾部 | 帧数 |
+|---|---|---|---|
+| Qwen3-ASR | `Qwen3ASRFeatureExtractor` | 波形补到 30 s，末尾几帧看到**零** | `ceil(n / hop)` |
+| Qwen3-Omni / Search-ASR | Transformers `WhisperFeatureExtractor` | **反射**尾部 | `n / hop + 1` 再**丢掉最后一帧** |
+
+实测同一段 16 kHz PCM 上两者的差：
+
+| 样本数 | asr 有效帧 | trimmed 有效帧 | 末帧 max-abs 差 |
+|---:|---:|---:|---:|
+| 16000 | 100 | 100 | 3.73e-1 |
+| 16160 | 101 | 101 | 7.56e-1 |
+| 16500 | 104 | **103** | 1.41 |
+
+差在**末帧**，而 §4.7 已经量过末帧为何**影响每一行**（它经卷积与投影进到
+最后一块，再经注意力）。更要紧的是**帧数**：样本数不是 hop 整数倍的长度里，
+约 1/17 会让**音频 token 数**不同 ⇒ `<|audio_pad|>` 的个数不同 ⇒ **prompt
+长度**都变了。
+
+**教训一**：**「模型契约」不只是一份权重，还有它上游的那个特征提取器。**
+两个模型共用一段代码时，共用的不只是「算法」，还有**语义**；语义属于模型，
+不属于代码路径。
+
+**教训二**：**协议枚举必须带着它的语义一起分派**，不能只分派「输出怎么解析」。
+前端、prompt 形状、输出解析是同一个契约的三半。
+
+**教训三**：**共享路径的改动要按调用方逐个量**，不能只看新模型。
+这里新模型（Search-ASR）自己的前端是对的，错的是**它顺手改掉了别人家的**。
+
+**顺带查到的第二件事**：分支自带的对拍流程**已经不能跑**——
+`tools/oracle/search_asr/README.md` 让复现者跑的
+`search_asr_audio_tower_trace` 在 2ce85a2c（合并 main、换掉 `mel_encoder.rs`）
+里连同三个 `RMI_SEARCH_ASR_*` 环境变量一起丢了。libtest 对「过滤器没匹配到」
+也返回 ok ⇒ 那条命令**静默成功**，`validation.md` 里三张实测表无法复现。
+
+**第三件事**：`asr.after_transformer` 这个检查点**报错了量**——它报
+`scratch.normed`，而 `audio_projector` 已经把那个缓冲改写成 **post_ln** 的
+输出了 ⇒ 名字叫「Transformer 之后」，值却是「投影器的输入」；而参考实现取的是
+Transformer 之后、post_ln 之前。
+
+**教训四**：**检查点的名字不会自动保证它的内容对**。改共享代码时，
+被改掉的那个缓冲可能早已换了主人。
+
+三处一起修完之后的实测（真实 BF16 mmproj + torch 参考，CPU）：
+
+| WAV | `asr.after_transformer` 相对 RMSE | `asr.projected` 相对 RMSE | 门禁 |
+|---|---:|---:|---|
+| 1.00 s | 1.758e-4 | 2.373e-4 | 7/7 通过 |
+| 1.01 s | 2.883e-4 | 3.457e-4 | 8/8 通过 |
+| 1.50 s | 1.902e-4 | 2.624e-4 | 8/8 通过 |
+
+改之前那一版的 `asr.after_transformer` 相对 RMSE 是 **0.976**、cosine 0.55
+⇒ 门禁会**失败**；这说明「检查点报错了量」不是纸面问题，是门禁真的抓得到。
+
+30B Q8_0（32.5 GB）的端到端：CLI 与 HTTP 两个入口
+（`/v1/audio/transcriptions`、`/v1/audio/transcriptions_json`）输出逐字相同；
+`--compute vulkan` 下音频塔的 Transformer 走设备（1.199 s → 0.043 s），
+答案与 CPU 逐字相同。
+
+**关联**：`src/models/qwen3/asr/model.rs`（`AsrProtocol::mel_windows`）、
+`src/models/qwen3/asr/mel_encoder.rs`（`search_asr_audio_tower_trace` 与
+`asr.after_transformer` 检查点）、
+`tools/oracle/search_asr/{README.md,validation.md}`。
+
 ### 4.105 HTTP 与 CLI 的上限要分开写：Kandinsky ImageSR 的输出上限、单边尺寸、tile 数与请求超时
 
 TODO-091 说的是一件具体的事：`--image-upscale` 的 **HTTP** 端点只有输入侧的
@@ -7632,7 +7764,6 @@ plain offset）。
 ⇒ ⇒ **再加两条从第三件事里长出来的**：④ **「单跑通过」不等于「没问题」** ⇒ 随机崩的 bug
 要用**整套跑**才抓得到；⑤ **文档里的断言要有一条测试钉着**，否则它会悄悄变成假的
 （第四条就是这样变假的）。
-
 ### 4.111 卷积的第四轮：tile 的**通道数**是唯一的杠杆 —— 最后一层卷积的 21 倍白算
 
 接着 §4.108 / §4.109 把卷积 kernel 的分解扫完。**这一轮有加速**（一处），其余全是负路，
@@ -7761,3 +7892,496 @@ head 的**设备部分**（扣掉主机侧的写与读）**84 → 32 ms**。**�
 **关联**：`shaders/glsl/conv3d_tiled.comp`、`scripts/vulkan-shaders.sh`、
 `src/vulkan/ops.rs`（`Conv3dRuntime::forward` 与算子表）、
 `docs/develop/TODO.md` 的 TODO-151。
+
+### 4.112 FP32 峰值量出来了：**13.31 T MAC/s** —— 卷积的 1.9 T 是它的 **14%**，还剩 7 倍
+
+§4.111 的 ⑦ 说「先量峰值」：文档里「1.9 T MAC/s 是 FP32 峰值的一小部分」那个分母
+（13%）一直是从 **48 SM × 128 核 × 2.4 GHz** 估出来的，**没在机器上量过**。这一节把它量了。
+
+**怎么量**：`shaders/glsl/fma_probe.comp` —— 每个 lane 四条**独立的** FMA 链（一条链量的是
+延迟，不是吞吐），没有访存，只有循环；`src/vulkan/ops/fma_peak.rs` 的
+`the_device_does_fma_at_what_rate` 扫 workgroup 数（每个 64 线程），取多次运行里最好的
+一次（时钟是唯一会被「冷启动」影响的东西）。
+
+| 并发（workgroup × 64 线程） | 时间 | 吞吐 | 占峰值 |
+| ---: | ---: | ---: | ---: |
+| 48 | 0.79 ms | 4.06 T MAC/s | 30% |
+| 96 | 0.72 ms | 8.89 T MAC/s | 67% |
+| 192 | 1.08 ms | 11.93 T MAC/s | 90% |
+| 384 | 2.02 ms | 12.77 T MAC/s | 96% |
+| 768 | 3.91 ms | 13.19 T MAC/s | 99% |
+| 1536 | 7.77 ms | 13.27 T MAC/s | 99.7% |
+| 3072 | 15.49 ms | **13.31 T MAC/s**（26.62 TFLOP/s） | 100% |
+
+**读数**：
+
+* **峰值 13.31 T MAC/s** ⇒ 那个估值 14.7 T（48 SM × 128 × 2.4 GHz）高了 10% ⇒
+  **「13%」那句话碰巧是对的**（1.9 / 13.31 = **14.3%**）⇒ **卷积 kernel 还剩 7 倍空间**。
+* **饱和点**：要到 90% 峰值需要 192 个 workgroup（12288 线程 = 256 线程/SM，若 48 SM）；
+  99% 要 ~768（1024 线程/SM = 32 warp/SM）⇒ ⇒ **「占用率」这一条可以初步排掉**
+  （卷积的共享内存 8448 B/workgroup ⇒ 若每 SM 有 49 152 B ⇒ 5 workgroup/SM = 10 warp/SM =
+  320 线程/SM ⇒ 按这条曲线，FP32 管道本身**已经能到 ~90%**）⇒ ⇒ 剩下的 6 倍不在占用率上。
+* ⇒ 下一个要量的是**内层循环本身**：SPIR-V 里 `acc` 是 `Function` 存储类、用循环变量做
+  动态索引 ⇒ 每次 `fma` 前后各一次 `OpLoad`/`OpStore`（`[[unroll]]` 在 GLSL 里 glslang
+  **不展开** ⇒ 要等驱动自己展开）⇒ 若驱动没展开，内层循环就是「一次 FMA + 一次 load + 一次
+  store」⇒ ⇒ **下一个实验：把累加器写成具名变量（在源码里手工展开）**，量它是不是那个 6 倍。
+
+**关联**：`shaders/glsl/fma_probe.comp`、`src/vulkan/ops/fma_peak.rs`、
+`shaders/glsl/conv3d_tiled.comp`、§4.111 的 ⑦、TODO-151。
+
+### 4.113 两条负路，加一条算错的账：**带宽不是 2–7 GB/s，是 216 GB/s**
+
+接着 §4.112 的峰值往下：卷积的 1.9 T MAC/s 是峰值的 14%，那 6 倍去哪了。这一节排掉两个
+候选，并在算账的时候发现**之前那条「带宽远未饱和」是错的**。
+
+**① 累加器写成具名变量：没变（负路）。** 把内层循环那三个 `[[unroll]]` 循环（`m`/`q` 与
+`wreg`）在源码里手工展开、把 `acc[m][q]` 换成 16 个具名 `vec4`（SPIR-V 的 `OpLoopMerge`
+从 12 个降到 7 个、`acc` 的 `OpLoad`/`OpStore` 没了）⇒ **数字没变**：stage1 1.732 → 1.724 T、
+stage3 1.868 → 1.853 T（噪声内）⇒ ⇒ **驱动本来就把那些循环展开了**（所以 SPIR-V 里看着像
+「每次 FMA 一次 load/store」，SASS 里并不是）⇒ 这条**从候选里划掉**。代码已撤。
+
+**② staging 的 4 路预取：没变（负路）。** X 的 staging 循环改成「先发四个 load、再写四个
+共享内存」（顺带把 `idx/TOKENS`、`idx%TOKENS` 的索引算术删了）⇒ **数字没变**：stage1 1.732 →
+1.735 T、stage3 1.868 → 1.883 T ⇒ 这条也**划掉**。代码已撤。
+
+**③ 于是回去算账 —— 算出来一条之前的笔记写错了。** 之前说「带宽只有 2–7 GB/s ⇒ 远未饱和」
+是**只算了最小的流量**（输入 + 输出的大小）。kernel 实际发出的读请求是：
+
+* 每个 workgroup 每 chunk 读 **X**（`16 × 64` 个 float）+ **W**（`64 × 16` 个 float）= 8 KB；
+  chunk 数 = `in_c × 27 / 16`；workgroup 数 = `ceil(out_c/64) × ceil(spatial/64)`。
+* 于是实际读流量 = 每个 workgroup 5.3 MB × workgroup 数 ⇒ 用 bench 的时间除：
+
+| 卷积 | workgroup | 实际读流量 | 实际带宽 | 时间 |
+| --- | ---: | ---: | ---: | ---: |
+| stage0 384×384×3×3×3 | 588 | 3.1 GB | **184 GB/s** | 0.017 s |
+| stage1 384×384×3×3×3 | 4 680 | 24.8 GB | **216 GB/s** | 0.115 s |
+| stage2 192×192×3×3×3 | 18 720 | 49.7 GB | **222 GB/s** | 0.224 s |
+| stage3 96×96×3×3×3 | 49 920 | 66.2 GB | **311 GB/s** | 0.213 s |
+| head 3×96×3×3×3（窄 tile） | 24 960 | 17.6 GB | **352 GB/s** | 0.050 s |
+
+**设备的读带宽是这一节量的**（`the_device_reads_at_what_rate`，`bandwidth_probe`）：
+**DRAM ~240 GB/s**（32–128 MB）、**L2 ~460–600 GB/s**（16–20 MB）⇒ 交越在 20–28 MB ⇒
+**L2 ≈ 24–32 MB**。
+
+⇒ ⇒ 那么 stage1/stage2 的 **216–222 GB/s 就是 DRAM 带宽的 90% 左右**（它们的输入 153–460 MB
+放不进 L2），而 stage3/head 的 311–352 GB/s 之所以**超过** 240，是因为它们一半的流量是
+**权重**（stage3 的权重只有 1 MB ⇒ 全在 L2）。⇒ ⇒ **「带宽远未饱和」这句话是错的**：把
+最小流量当成流量，就会得到 2–7 GB/s；真正的流量是它的 **几十倍**（重读：每个输出 token 读
+27 个 tap × 全部输入通道，每个权重被每个 token 组重读）⇒ **这个 kernel 很可能就是被内存
+系统卡住的**（至少是其中之一）。
+
+**下一步该量什么**：既然杠杆变成了「**减少重读**」⇒ 两个方向：① **增大 token 组**（每个
+workgroup 覆盖更多 token ⇒ 权重被重读的次数减少 ⇒ 上一轮 `TOKENS 128 + CHANNELS 32` 的
+「持平」要在**这个**模型下重看）；② **增大通道组**（`CHANNELS 64 → 128` ⇒ X 被重读的次数
+减半，共享内存从 8 448 B 涨到 16 896 B，正好卡在 16 KiB 线附近 ⇒ 需要设备门）。⚠️ 注意
+`stage3` 与 `head` 说明**权重那条流在 L2 里**，所以「减少权重重读」的收益可能主要落在
+「L2 带宽」而不是「DRAM 带宽」上 ⇒ **两个方向的收益要分开量**。
+
+**关联**：`shaders/glsl/fma_probe.comp`、`src/vulkan/ops/fma_peak.rs`、
+`shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops/bandwidth.rs`、§4.111 的 ⑦、§4.112。
+
+### 4.114 时间去哪了：**staging 占 70%，FMA 内层循环只占 30%**（+ `CHANNELS 128` 是负路）
+
+§4.113 把账改成「可能是内存系统」之后，还得知道**哪一段**在烧时间。这一节用**拆掉一段量一次**
+的办法把 stage1 的 0.116 s 拆开了（诊断版不产出正确数字，只看时间；代码已撤）。
+
+| 版本 | stage1 时间 | 吞吐 | 说明 |
+| --- | ---: | ---: | --- |
+| 完整 kernel | 0.116 s | 1.71 T MAC/s | 基线 |
+| 去掉 **X** 的 staging（留 W） | 0.071 s | 2.80 T | ⇒ X staging ≈ **0.045 s（39%）** |
+| 两个 staging 都去掉（只留 FMA 循环） | **0.035 s** | **5.67 T MAC/s** | ⇒ FMA 循环 **0.035 s（30%）**，是峰值的 **43%** |
+| ⇒ W staging（由 0.071 − 0.035 得出） | — | — | ≈ **0.036 s（31%）** |
+
+其它形状同样的结论：stage0 0.017→0.006（只留 FMA）、stage2 0.224→0.074、
+stage3 0.213→0.107、head（窄 tile）0.049→0.022。
+
+**读数**：
+
+* **内层循环本身在 5.67 T MAC/s = 峰值的 43%** ⇒ 它也不是满的（指令构成：每 `i` 16 个
+  `vec4 fma` + 4 次 `wreg` 读 + 4 次 `x` 读（`LDS.128`）+ 循环；`acc` 的 load/store 已在
+  §4.113 排掉）⇒ 剩下的是「每 64 个 MAC 要搬 80 字节共享内存」这件事（`x` 是 4 次
+  `LDS.128` = 64 B + `wreg` 16 B）⇒ 共享内存带宽的粗账是 `1.25 B/MAC`（见 §4.113 的
+  同一段算法）⇒ 若每 SM 的共享内存带宽是 128 B/周期，那这条流在 5.67 T MAC/s 时是
+  **7.1 TB/s**（48 SM × 128 B × 2.17 GHz = 13.3 TB/s）⇒ 还有余量，**但它已经不是 0**。
+* **staging 是 70%** ⇒ X 那条流 ≈ 12.4 GB / 0.045 s = **275 GB/s** ≈ DRAM 的 240 GB/s
+  （§4.113 量的）；W 那条流 ≈ 12.4 GB / 0.036 s = **344 GB/s** ≈ L2 的 460–600 GB/s
+  （权重 15.9 MB 放得进 L2）⇒ ⇒ **两条 staging 都是带宽受限**，这和 §4.113 的账对得上。
+* ⇒ ⇒ **速度往哪去**：要快就先**减少 staging 的流量**，不是改内层循环。
+  * **`CHANNELS 64 → 128`**（X 重读减半）：**负路** —— stage0 0.017→0.026、stage1
+    0.115→0.168、stage2 0.224→0.261、stage3 0.213→0.359（head 不变）⇒ 全线慢 15–70%。
+    原因大概是寄存器：累加器从 64 个 float 变 128 个 float（32 个 `vec4`）⇒ 占用率掉了
+    （共享内存也从 8 448 B 涨到 12 800 B ⇒ 每 SM 的 workgroup 数减半）。⇒ **「减流量」这条
+    方向对，但「加宽 tile」这个手法不行**（和 §4.111 的 tile 形状那轮一致）。
+  * 剩下的合法手段是**让同一条数据被更多 workgroup 共享在 L2 里**：例如把 workgroup 的
+    调度顺序改成让**同一 token 块的 6 个通道组**同时在场（`gl_WorkGroupID` 的映射已经
+    是 `x + y * NumWorkGroups.x`，要看 `row_dispatch` 把哪个维度放在 x 上）⇒ 这是下一轮
+    的第一个候选；第二个是 **`CHUNK`**（staging 的粒度：CHUNK 16→32 让每轮读更多元素，
+    每元素的分摊不变，但**barrier 次数减半**）。
+
+**关联**：`shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops.rs`（`Conv3dRuntime::forward`、
+`row_dispatch`、`CONV3D_CHANNELS`）、`docs/develop/COMPLETED_NOTES.md` §4.113、§4.112。
+
+### 4.115 扫完剩下的旋钮：**grid 顺序、barrier、占用率都不是杠杆**（唯一剩下的路是结构改写）
+
+§4.114 把 staging 定到 70% 之后，这一轮把剩下的便宜旋钮都试了一遍，**全是负路或持平**
+（代码都已撤）：
+
+* **grid 顺序（候选 ①）—— 已经是好的那个。** `row_dispatch(通道组, token 组)` 把通道组放在
+  x/y、token 组放在 z（`gl_WorkGroupID.z`），所以**同一个 token 块的 6 个通道组在 x 上最快
+  变化、同时在场** ⇒ 它们读的是同一段 X（L2 里共享）。⇒ 不用动。
+* **staging 是带宽还是延迟 —— 诊断被搅了。** 把 `fetch` 的地址掩到 1024 个 word（指令数不变、
+  访问全落 L1）⇒ **反而慢**（stage1 0.116 → 0.138 s）⇒ 说明不了问题（L1 冲突把它搅了）。
+* **`CHUNK` 的扫描（候选 ②）—— 16 是甜点**：
+
+  | CHUNK | 共享内存 | stage1 | stage3 |
+  | ---: | ---: | ---: | ---: |
+  | 8 | 4 352 B | 0.122 s | 0.233 s |
+  | **16（现状）** | 8 448 B | **0.115–0.117 s** | **0.212 s** |
+  | 24 | 12 544 B | 0.119 s | 0.216 s |
+
+  ⇒ `CHUNK` 小了 barrier 多（慢 5–10%），大了也不赚 ⇒ **barrier 的代价不是瓶颈**，
+  且 `CHUNK 8` 把共享内存砍一半也**没有**换来更多并发（占用率也不是杠杆）。
+* **`CHANNELS 128`（§4.114）已经把「加宽 tile 省 X」这条路堵死了**（寄存器翻倍 ⇒ 慢 15–70%）。
+
+**读数与下一步**：便宜的旋钮（tile 形状 / CHUNK / grid 顺序 / 累加器存储 / 预取 / barrier）
+**全都扫完了**，结论一致：这个 kernel 在 **1.9 T MAC/s** 上是被它自己的**流量**卡住的
+（§4.113/§4.114：X 275 GB/s ≈ DRAM 240、W 344 GB/s ≈ L2 460–600）。⇒ 再要快只能**改流量
+本身**，剩下两条路都要动结构、不是调参数：
+
+1. **X 的 tap 重读**：一个 workgroup 的 64 个连续 token 读 27 个 tap，而相邻 token 的 3 个
+   `kw` tap **高度重叠**（64+2 = 66 个不同位置对 192 次读）⇒ **把输入 slab 带 halo 地
+   stage 进共享内存、按 tap 偏移索引**，X 流量能降到 `1/2.9`（仅 `kw` 方向）甚至更低。
+   代价：共享内存要放「通道 × 位置」的 slab，且 `fetch` 的边界条件要按 slab 重写。
+   **这是下一个值得做的东西**。
+2. **W 的 token 组重读**：增大 token 组能减半 W 流量，但累加器随之翻倍（寄存器墙，§4.114
+   的 `CHANNELS 128` 是同一堵墙）⇒ 除非**把累加器放到共享内存**（每 SM 只有 ~100 KB）或者
+   把 token 维度拆成「一次算一半」⇒ 都是大改。
+
+**关联**：`shaders/glsl/conv3d_tiled.comp`、`src/vulkan/ops.rs`（`row_dispatch`、
+`Conv3dRuntime::forward`）、§4.113、§4.114。
+
+### 4.116 乒乓缓冲（staging 与 FMA 重叠）：**负路** —— 寄存器把收益吃掉了
+
+§4.114 拆出「staging 0.081 s 与 FMA 0.035 s 是串行的」，最自然的想法是**让它们重叠**：
+两个共享内存缓冲（`CHUNK` 的 X+W 各一份），下一 chunk 的 staging 写在当前 chunk 的 FMA
+循环**之前**，末尾一次 `barrier()` 同时发布两者（每 chunk 的 barrier 从两次变一次）。
+
+**量出来是负的**（都撤了）：
+
+| 版本 | stage0 | stage1 | stage2 | stage3 | head |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 现状（单缓冲，`CHUNK=16`） | 0.017 | **0.116** | 0.224 | 0.216 | 0.049 |
+| 双缓冲 `CHUNK=8`（8 704 B） | 0.021 | 0.136 | 0.285 | 0.254 | 0.086 |
+| 双缓冲 `CHUNK=16`（16 896 B） | 0.025 | 0.146 | 0.272 | 0.266 | 0.056 |
+
+⇒ 双缓冲**比单缓冲慢 15–25%**。原因和 §4.108（TOKENS 128）同型：**把 staging 的状态
+（`place`、`offset`、`next_count`、两个缓冲的索引）和累加器（64 个 float）同时留在寄存器里**
+⇒ 寄存器压力涨、每 SM 的 workgroup 掉 ⇒ 掩盖延迟的能力下降，**重叠省下的那点时间抵不过它**。
+⚠️ 注意 `CHUNK=8` 单缓冲本来就慢 5%（§4.115），所以「`CHUNK=8` 双缓冲」的 0.136 里有一部分
+是 `CHUNK` 本身的代价；但 `CHUNK=16` 双缓冲的 0.146 是干净的对照 ⇒ 结论不依赖 `CHUNK`。
+
+⇒ ⇒ **这个 kernel 的旋钮已经扫完**（tile 形状 / CHUNK / grid 顺序 / 累加器 / 预取 /
+barrier / 占用率 / 双缓冲 / 加宽 tile）⇒ 剩下的唯一方向是**改流量本身**：
+**halo staging**（把相邻 token 的 `kw` tap 重叠的那 2.9× 重读省掉，§4.115 的第 1 条）——
+那是结构改写，不是调参。
+
+**关联**：`shaders/glsl/conv3d_tiled.comp`、§4.114、§4.115。
+
+### 4.117 先量了 halo 的前提：**流量只占 staging 的 1/3** ⇒ halo 的天花板 ~8%
+
+§4.115 把「halo staging」记成下一个值得做的东西，前提是「X staging 的 0.045 s 是被它的
+12.4 GB 读流量卡住的」。这一节先量了那个前提 —— **它不成立**。
+
+**判据**：把 X 的全局读**减半**（`i < count/2` 才调 `fetch`，后一半直接写 0；循环、`next_of`、
+共享写都不动）⇒ 只省 6–11%：
+
+| | 基线 | X 全局读减半 | 省 |
+| --- | ---: | ---: | ---: |
+| stage0 | 0.017 s | 0.016 s | 6% |
+| stage1 | 0.116 s | 0.109 s | 6% |
+| stage2 | 0.224 s | 0.211 s | 6% |
+| stage3 | 0.213 s | 0.190 s | 11% |
+| head（窄 tile） | 0.049 s | 0.042 s | 14% |
+
+⇒ 把 X staging 的 0.045 s 拆开：**随读次数变的部分只有 ~0.014 s**（减半省 0.007），剩下的
+**~0.031 s 是 `fetch` 的地址算术与边界检查、`next_of` 的链、共享写、以及延迟** ⇒ ⇒
+**halo 能把读减到 1/2.9 ⇒ 上限 ≈ 0.009 s（stage1 的 8%）**，还没算它自己加的成本：
+slab 的索引、逐 token 的边界掩码（`x_in` 越界与 `y/z` 越界不是同一个 slab 位置的属性）、
+以及 `kw≠0` 时非对齐的 `x` 读（现在是 4 次 `LDS.128`，halo 下变 16 次标量 `LDS`）⇒
+⇒ **净收益大约为 0** ⇒ **没做 halo**，把判据留在这里。
+
+**顺带**：这个判据也说明 §4.113 的「带宽受限」那句话**只对 X staging 的 1/3 成立** ——
+当时是用「流量 / 总时间」算的，把指令与延迟的时间也算进了带宽里。W staging（0.036 s）没做
+同样的减半判据，但同一套算术很可能一样。
+
+**⇒ 结论**：这个 kernel 的时间主要是**每元素的指令与延迟**（`fetch` 的地址算术、`next_of`
+的链、共享读写），不是流量 ⇒ 下一步要动的不是「少读」，而是**少算**（例如把 `next_of` 的
+分支链换成算术、把 `fetch` 的边界检查提到循环外、或换一种 staging 的映射）。
+
+**关联**：`shaders/glsl/conv3d_tiled.comp`、§4.113、§4.114、§4.115。
+
+### 4.119 Intel 核显上 Z-Image 的 interleaved Q/K norm+RoPE 差 1 ULP：进位空间不是尺子，CI 上那条守卫从来没跑过
+
+roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
+`gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在 Intel 核显上真跑了并差 1 ULP，
+而它在 CI 上**每次都走「跳过」分支**（`context.is_software_icd()`，CI 的 vulkan job
+强制 lavapipe），所以既没定位过来源，也没在 CI 上真正执行过；`VULKAN.md` 里「生产规模下
+与 host 逐位一致」那句也只在作者的 NVIDIA L20 上成立过。
+
+⇒ ⇒ **根因**：**设备的 `sqrt` 不保证正确舍入** —— SPIR-V / Vulkan 不要求它，Intel 驱动上
+它比正确舍入低 1–2 ULP；host 侧用的是硬件正确舍入的 `sqrt`。`f32_norm.glsl` 的
+`sqrt_f32` 用一次 Newton 修正（`fma(residual, 0.5 / root, root)`），但 SPIR-V 也不保证
+`fma` 与除法的舍入（除法允许约 2.5 ULP），修正项本身会带进偏差。实测倒数 RMS
+`scale` 比 host 大 1 ULP，乘进归一化值后再经旋转的 `a*cos - b*sin` 相消，小的绝对误差
+在小输出上变成「好几个 ULP」。
+⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA GB10 上复核，见 §4.120）：
+**NVIDIA 的 `sqrt` 同样不是正确舍入的**，而 llvmpipe（lavapipe）的**是** ⇒ ⇒ 于是
+「加一次 Newton 修正 + 精确除法」在 NVIDIA 上恰好复现 host 的
+`1.0f32 / (mean_sq + eps).sqrt()`，在 lavapipe 上反而偏离（`worst = 3.354` 步）。
+⇒ ⇒ **「逐位一致」跨设备不可达**（至多在特定设备/驱动/实现上成立），守卫的契约必须按
+「有依据的容差」定，而不是把某台机器的位数当契约。
+
+⇒ ⇒ **另外修正了度量本身**：最初把守卫改成按「表示步数（bit 空间 ULP）」比较，结果
+旋转后接近 0 的元素一个小绝对误差就折算成 7–8 ULP ⇒ ⇒ 指标失效，看起来像 shader
+回退。正确基准是**成对幅值**：RMS norm 的尺差是相对误差，`a*cos - b*sin` 用掉一整个
+正交对，旋转保持成对范数 `pair_norm = hypot(a, b)` ⇒ ⇒ 允许误差写成
+`16 × f32::EPSILON × pair_norm`；实测 Intel 核显最坏 **3.354** 步（生产 3840 行与
+缩小 256 行同值），留出约 4.8× 余量。V 区（shader 根本收不到第三段）仍保持**逐位**
+比较——K 基址算错只会在这里显形。
+
+⇒ ⇒ **shader 归一并进守卫**：两个 kernel 的 norm 体复制了同一段序列 Kahan
+reduction，本 PR 把共享部分提到 `shaders/glsl/qk_norm_common.glsl`，两个 `.comp` 都
+`#include` 它（`qk_norm_rope_interleaved.comp` 原先自己内联了倒数 Newton），
+`qk_norm_rope.comp` 路径仍逐位一致。`.spv` 与 `manifest.sha256` 由
+`scripts/vulkan-shaders.sh update` 重生成，`check` 绿。
+
+⇒ ⇒ **CI 上真会执行的位置**：保留生产形状测试（真加速器，软件 ICD 跳过），新增同样
+夹具的缩小形状测试 `gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape`
+（256 行，arena 装得下 lavapipe 的 `maxStorageBufferRange`，不走跳过分支），并在
+`.github/workflows/ci.yml` 的 vulkan job 里显式加一步用 lavapipe 跑它。**2026-01-01
+复核**：lavapipe 上**不是**逐位，而是 `435146` 个值有差异、最坏 **3.354** 步（在 16 步
+窗口内 ⇒ 断言仍然成立，门仍然是真门）；原先记的「lavapipe 上 0 位差」是错的，已改。
+见 §4.120。
+
+**教训一**：**「逐位一致」前面要写清哪台设备、哪个驱动**；SPIR-V 的浮点精度只到
+「若干 ULP」，把位相等当跨设备契约迟早会红，且红在别人机器上时很难复现。
+
+**教训二**：**度量选错了，看到的「回退」可能是尺子的错**。近零值的 bit-space ULP 会把
+相消放大到失真；先问「误差的自然尺度是什么」（这里是对向量幅值），再定容差。
+
+**教训三**：**守卫在 CI 上必须能走到断言**。`if software_icd { return }` 让这一步在
+CI 上永远是绿的，等于没有门；缩小形状的等价夹具才是让 CI 真跑的办法。
+
+**关联**：`shaders/glsl/qk_norm_common.glsl`、`shaders/glsl/qk_norm_rope.comp`、
+`shaders/glsl/qk_norm_rope_interleaved.comp`、`src/models/diffusion/z_image/dit.rs`
+（`QK_NORM_EPSILON_STEPS` 与两条守卫）、`.github/workflows/ci.yml`（vulkan job）、
+`docs/develop/VULKAN.md`。 复核与更正见 §4.120。
+
+### 4.120 在 NVIDIA GB10 上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
+
+§4.119 那条 TODO（「Q/K norm 着色器统一后需要在大算力机器上跑一遍 Z-Image」）在
+2026-01-01 于 NVIDIA GB10（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
+记错了两处**。
+
+**设备**：NVIDIA GB10（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
+舍入）；权重 `models/z-image-gguf/`（`z-image-turbo-q8_0.gguf` 7.2 GB、
+`qwen3_4b_f32-q8_0.gguf` 4.3 GB、`pig_flux_vae_fp32-f16.gguf` 168 MB）。
+
+**① 守卫在独显上逐位**：生产形状 3840 行与缩小 256 行都是
+`bit differences: 0 values, worst 0.000 epsilon steps` ⇒ **逐位一致**（这正是那条
+TODO 里「别的设备」那一项没量过的）。
+
+**② 真权重下整链跑通，并与 CPU 参考比成片**：
+
+| | 耗时 | 分段 |
+| --- | ---: | --- |
+| GPU（`--gpu`） | **40.7 s** | denoise 37.35 s / vae 2.53 s / text 0.67 s |
+| CPU（16 线程） | 658 s | denoise 642.5 s / vae 14.7 s / text 0.67 s |
+
+GPU 的块画像：ffn main 43.6%、attention 24.6%、norm+adaln+qkv 19.5%、out proj 7.0%。
+成片逐像素比对（512×512）：**PSNR 30.87 dB**、RMSE 7.30（相对 255 的 2.86%）、
+max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 4 的 66.6% ⇒ ⇒
+与 `docs/usage/z-image.md` 里别的主机记的 33.34 / 32.08 dB **同量级** ⇒ GPU 路径
+「从来就不是逐位精确的」这件事在独显上同样成立，且幅度相当。
+
+**③ 吞吐 A/B —— 那条 TODO 猜错了方向**。TODO 猜「共享实现里 `divide_finite_normal`
+的 23 次整数移位循环……每个 workgroup 只有 lane 0 跑这段，**推断可忽略**」。实测
+**不**可忽略：在生产形状（3840 行 × 30 heads）上直接量那个 kernel（临时探针，30 次
+取 min，交错多轮）：
+
+| 倒数链 | 每次 dispatch | |
+| --- | ---: | --- |
+| 共享实现 + `divide_finite_normal`（正确舍入的除法） | **3.060 ms** | 分支原状态 |
+| 共享实现 + 硬件除法 + Newton | **2.504 ms** | 归一化前内联的旧链 |
+| 旧版（内联硬件除法 + Newton） | 2.621 ms | 父提交 `73e8c9e0` |
+
+⇒ 精确除法让这个 kernel **慢 21%**（23 次整数移位循环跑在 lane 0 上，整个 workgroup
+在 `barrier()` 上等它）。端到端则**量不出来**：交错 A/B（每轮 8 步取最小值，避开机器
+噪声）变体 4454.3 / 4461.9 / 4417.1 ms 每步，旧版 4468.8 / 4475.1 / 4406.8 ms 每步 ⇒
+差异 < 0.3%（每步 30 次 dispatch × 0.56 ms ⇒ 理论上限也只有 0.35%）。
+
+**④ 「精确除法」在这里的精度收益是零**。把倒数链换成四种写法，同一夹具、同一守卫：
+
+| 倒数链 | NVIDIA GB10 | lavapipe |
+| --- | --- | --- |
+| `sqrt` + Newton + 精确除法（分支原状态） | **逐位** | 3.354 步 |
+| `sqrt` + Newton + 硬件除法 | **逐位** | 3.354 步 |
+| 裸 `sqrt` + 硬件除法（= host 的公式逐字） | 3.354 步 | **逐位** |
+| 裸 `sqrt` + 精确除法 | 3.354 步 | **逐位** |
+
+⇒ ⇒ **交叉验证出真正的根因**：**NVIDIA 的 `sqrt` 不是正确舍入的**（所以「加一次 Newton
+修正」在它上面恰好把根拉对，于是精确除法复现了 host 的
+`1.0f32 / (mean_sq + eps).sqrt()`），而 **llvmpipe 的 `sqrt` 是正确舍入的**（所以同一
+条链在它上面把本来对的根又推偏了 3.354 步）。⇒ ⇒ **没有任何一条倒数链能在所有设备
+上逐位**：host 链依赖正确舍入的 `sqrt`，而设备不保证 ⇒ ⇒ §4.119 的 16 步窗口
+**是必需的，不是权宜**（而 §4.119 把它归给了 Intel 一家，并且记成「lavapipe 上 0 位
+差」—— 两处都已改）。
+
+**⑤ 决定：interleaved 的倒数换回硬件除法 + Newton**（= 归一化前内联的旧链）：
+
+- **精度不变**：NVIDIA 上仍**逐位**（`worst 0.000`），lavapipe 上仍是 **3.354** 步
+  （窗口内）⇒ 与分支原状态**等价**，没有为速度牺牲任何东西；
+- **kernel 快 21%**（3.060 ms → 2.504 ms），端到端因此与归一化前**逐字节相同**：
+  整链成片的 **md5 相同**（4/4 轮，`e5a3e0d9f7052b55c870b26075639f2a`）⇒ 这次改动
+  在成片层面**行为零变化**，只保留「一份拷贝」的结构收益；
+- ⇒ ⇒ **精确除法在这个 kernel 上是纯代价**（零精度收益 + 21% 耗时）⇒ 换掉。
+
+**⑥ 但只限 interleaved —— NeoX 那条链不能动**。归一化把两个 kernel 合成一份时，
+main 上这两个 kernel 用的**本来就不是同一条链**：NeoX 用 `inverse_sqrt_f32`
+（正确舍入的除法 + Newton 修正的根），interleaved 用内联的硬件除法 + Newton ⇒
+⇒ 合成一份就意味着要挑一条，而 ⑤ 的结论只对 interleaved 成立（它的用户是 Z-Image
+DiT 与 flung，守卫的容差窗口够宽）。
+
+**NeoX 的用户是 hy、nemotron_h、yue2、paddleocr_vl** ⇒ 挑硬件除法会让它们的 GPU
+输出动 1 ULP 级 ⇒ ⇒ **共享文件里保留两条链**（`rmi_qk_rms_norm` 多一个
+`exact_reciprocal` 参数：NeoX 走 `inverse_sqrt_f32`，interleaved 走硬件除法 +
+Newton），各自等于归一化前那一条 ⇒ ⇒ **共享的是累加与归一化循环（结构收益），
+倒数链各自保持**。
+
+**验证（零变化，逐位）**：临时探针跑 NeoX 的 device 输出（256 行 × 30 heads ×
+128 维，Q 与 K 各 65 万个 f32），在 main 与本分支上各跑一次并 dump ⇒ ⇒
+**两个 dump 逐字节相同**（7 864 320 字节，`cmp` 无差异）⇒ ⇒ **NeoX 路径一个 bit
+都没变**。⇒ ⇒ 「把 shader 归一」这件事对其它模型可以做到**零干扰**，只要归一时
+**不动各自的数值链**，只动重复的那部分（累加与归一化循环）。
+
+**教训四**：**「更精确的实现」要先证明它更精确**。正确舍入的除法听起来该更好，但
+「更精确的除法」作用在一个**已经被 Newton 修正改偏了的根**上时，只会更忠实地把偏差
+放大 —— 而 host 用的是没被修正的根 ⇒ ⇒ 正确舍入的除法 + 修正过的根 ≠ host 的
+正确舍入的除法 + 没修正的根。
+
+**教训五**：**「设备 X 上逐位」不是「设备 Y 上也逐位」**，而**「某个设备上逐位」甚至
+不保证「另一个设备上逐位」** —— 这里连**同一个 kernel 的两条倒数链**都能在 NVIDIA 与
+lavapipe 上给出**相反**的匹配 ⇒ ⇒ 守卫的容差要按「误差的自然尺度」定（§4.119 的教训
+二），别按某台机器的位数定。
+
+**关联**：`shaders/glsl/qk_norm_common.glsl`（两条倒数链）、`src/models/diffusion/z_image/dit.rs`
+（两条守卫、`QK_NORM_EPSILON_STEPS`）、§4.119、`docs/usage/z-image.md`（GPU 与 CPU 的
+PSNR 基线）、`docs/develop/VULKAN.md`。
+
+### 4.121 Kandinsky ImageSR 的两条旧 TODO 结案：投影复核不做全量 CPU 对照，v1.2 真实权重矩阵补齐
+
+**TODO-092（设备投影 stale 检查）结案：不启用全量 CPU 投影复核。** ImageSR 每个 tile
+约 12k 次设备投影，共享的 `enable_device_check()` 会把全部 BF16 投影在 CPU 上重算
+一遍，代价翻倍；该 helper 也不覆盖 Q8_0/Q4_K 等量化权重，开了它也保护不到量化档。
+strict Vulkan 的投影正确性改由同权重验证矩阵（真实权重阶段指标 + 最终 PNG 门限）
+背书，attention 仍保留 sampled CPU 检查。理由写在 `Model::upscale` 构造 executor 的
+注释里。
+
+**TODO-093（ComputePool chunk helper 测试面不足）结案。** `for_each_chunk_mut` 已有
+pool 宽度、partial chunk、顺序的单元测试；`Norm` / `Conv` / `upsample` 有 1/3/8 线程
+逐位一致测试。真实权重 v1.2.0 矩阵在 Apple M4 上补齐：released BF16 的 ×2
+CPU/Auto/strict Vulkan 与 Q8_0 的 ×2 Auto/strict Vulkan 均含 CLI/HTTP，BF16 Auto 另含
+×1 与 ×4 双 tile；CLI/HTTP 解码 RGB 一致。证据与诊断限制在
+`tools/oracle/kandinsky-imagesr/validation.md`。
+
+**同一次 review 定下的共享算子口径**：
+
+* `src/ops/kernel/bf16/neon.rs` 的 4×4 微内核只改 token 间复用与寄存器布局，每行
+  仍保持原来的向量累加顺序 ⇒ 对 LongCat 等直调调用方位级不变；
+* `shaders/glsl/float_matmul_tiled.glsl` 的 64-token × 64-column tile 只改 staging
+  与 barrier，归约轴没变 ⇒ z-image / tessera / ERNIE-Image 的结果不变；该 tile 的
+  16 KiB 共享内存正好是 Vulkan 1.1 的下限，因此把 `FLOAT_MATMUL_TILED` 纳入
+  `operator_workgroup_bytes`，报告更小共享内存的设备拿占位管线、记录器返回
+  `UnsupportedShape` 走 CPU 回退；
+* `src/vulkan/weight_transpose.rs` 的 typed 转置只改写回粒度（8 字节打包），输出
+  字节与旧实现一致；
+* 本 PR 不再新增单独的 Q8_0 tiled kernel：main 的 64×128 `q4_k_weight_only_tiled`
+  已同时解码 Q4_K/Q5_K/Q6_K/Q8_0，ImageSR 改为调用 `enable_tiled_q8_and_k`；
+  `OPERATOR_SHADERS` 里只追加 `attention_online_compact`（仅 ImageSR 全注意力在
+  32 KiB 设备上启用，其它模型不受影响）；
+* VAE GroupNorm 的并行 + BF16 舍入变体移进共享 `ops::nn::group_norm_ncthw_parallel`，
+  模型层不再复制 GroupNorm 数学。
+
+**教训**：共享算子「逐位不变」不能只靠读码断言——要么有等价的直接测试，要么在
+`validation.md` 写出调用方与对照证据；多模型共用的 tile 大小变化要连带检查包含
+同一 `.glsl` 的其它 shader（这里 `f16_weight_only_tiled` 也被同一 include 改到）。
+### 4.122 aarch64 的半精度门被编译期开关短路了：`is_aarch64_feature_detected!` 在 `+fp16` 下恒为 `true`
+
+**现象**（#548，华为 P10 / Kirin 970 / Android 9 报告）：`KvFormat::F16` 一发消息就
+SIGILL（`ILL_ILLOPC`），`KvFormat::F32` 正常输出 ⇒ ⇒ 崩的不是模型也不是 prompt，是
+**KV cache 的精度**。
+
+⇒ ⇒ **根因**：`ops::dot` 里那两条手写汇编（`fmla .8h` 与 `fmlal`）**必须**靠编译期
+特性才编得出来（LLVM 的 `fullfp16` / `fp16fml`），而守它们的那道门用的是
+`std::arch::is_aarch64_feature_detected!` —— 那个宏在特性于编译期已启用时**展开成
+`true`**（std 文档原话：「When the feature is known to be enabled at compile time
+(e.g. via `-Ctarget-feature`) the macro expands to `true`」）。
+
+⇒ ⇒ 于是这条链闭合了：**消费者为了让 crate 编得出来而加 `-C target-feature=+fp16`
+⇒ 探测被短路成恒真 ⇒ 没有任何 CPU 特征检查能拦住它 ⇒ 在没有半精度算术的 CPU 上
+（Kirin 970 的 A53/A72）第一条 `fmla` 就是 SIGILL**。⇒ ⇒ **「不支持就退回标量」那道
+保护，恰好在需要它的那种构建下形同虚设。**
+
+**实测确认**（本机交叉编译到 aarch64，看生成码）：`+fp16` 下 `is_aarch64_feature_detected!("fp16")`
+编译出来就是常量 `1`；`+fhm` 下 `"fhm"` 同理；而 `+dotprod` 没有这个毛病（编译期没开
+它，宏仍是运行期检查）⇒ ⇒ **这不是「探测写错了」，是「探测和它要守的东西被同一个开关
+绑在一起」**。
+
+⇒ ⇒ **修法分两层，第二层是第一层的前提**：
+
+① **探测不再依赖编译期** —— 新模块 `src/ops/capability.rs` 直接读 `AT_HWCAP`（内核给的
+答案，任何编译期开关都改不了它）：`fphp`（FEAT_FP16）、`asimdhp`（FEAT_ASIMDHP）、
+`asimdfhm`（FEAT_ASIMDFHM）；`getauxval` 拿不到时退回读 `/proc/cpuinfo` 的 `Features`
+行，再拿不到就回答「没有」（走标量）。Apple silicon 全都有这三样（ARMv8.5-A），直接答
+「有」；FreeBSD / OpenBSD / Windows 保留 std 的探测，但**只在编译期开关没开的时候**（开了
+那个宏就是常量，不能当证据）。
+
+② **汇编不再要求整包开开关** —— 两条汇编各自带 `#[target_feature(enable = "fp16")]` /
+`#[target_feature(enable = "fhm")]` ⇒ ⇒ **这个 crate 在 aarch64 上不需要任何 FP16 编译
+开关就能编出来**（改之前 `cargo build --target aarch64-unknown-linux-gnu --lib` 直接报
+`instruction requires: fp16fml`；改之后同一个命令通过，`+fp16`、CI 的
+`target-cpu=neoverse-n1 +fhm`、以及报告者那套 `+fp16` 三种配置都通过）。⇒ ⇒ 这一步让
+「没人被迫加 `+fp16`」成为可能，① 那道门才重新变成**运行期**的门。
+
+⇒ ⇒ **顺带更正一条**：issue 里那张「波及面」表把 `vcvt`（f16 ↔ f32 转换）也算成需要
+FEAT_ASIMDHP —— **不对**。A64 的浮点转换集（`fcvt` / `fcvtl`）**基线就含半精度**，标准库
+自己的 aarch64 `vcvt_f32_f16` 也只标了 `neon`（实测：不带任何 FP16 开关就能编出
+`fcvtl v0.4s, v0.4h`）⇒ ⇒ 真正要守的只有那两条**半精度算术**汇编，`ops::float` /
+`ops::activation::gelu` / `ops::kernel::f16` 那几条转换路径**不需要**这道门。
+
+⇒ ⇒ **门禁**：① `src/ops/capability.rs` 的单测把 `AT_HWCAP` 的位、`/proc/cpuinfo` 的
+解析、以及「`dot.rs` 里不许再出现 `is_aarch64_feature_detected!("fp16" / "fhm")`」钉住；
+② aarch64 CI 多两步 —— 一步用 `-C target-feature=-dotprod,-fp16,-fhm` 编译（那几个探测
+因此仍是运行期的，跟 `-dotprod` 一个道理），一步**不带任何 FP16 开关真去 build**（必须
+是 build 而不是 check —— `check` 不跑汇编器，看不见「目标没有这条指令」）。
+
+**教训一**：**「运行期探测」和「编译期开关」绑在一起时，运行期那一半就不成立** —— 不是
+宏写错了，是宏的语义（编译期已知 ⇒ 恒为 `true`）和它的用途（守一条编译期才编得出来的
+汇编）天生冲突。⇒ ⇒ 凡是「为了编过所以要开某个开关」的代码，开关就会把守着它的探测
+一起废掉 ⇒ ⇒ **这类探测只能问硬件**（`AT_HWCAP`、`/proc/cpuinfo`），不能问编译器。
+
+**教训二**：**「编译期需要」和「运行期需要」是两条不同的轴** —— 汇编要 `fullfp16` /
+`fp16fml` 才编得出来，跑它要 FEAT_ASIMDHP / FEAT_ASIMDFHM 才行。把前者搬到函数级
+`#[target_feature]` 上，两条轴就分开了：**crate 不再要求消费者开那个开关**，而消费者
+**万一**还是开了（比如别的原因），运行期的门依然是真的。
+
+**教训三**：**issue 里的「波及面」要逐条复核，不要照单全收** —— 那张表把 `vcvt` 也列进去
+了，而它其实是基线指令；照单全收会让这次修复多出三处不必要的门（多一道门就是多一处
+「门自己出错」的机会）。⇒ ⇒ 判据是**那条指令在目标架构的基线里吗**，不是「它跟半精度
+有关吗」。
+
+**关联**：`src/ops/capability.rs`（新的探测模块）、`src/ops/dot.rs`（两条汇编的
+`#[target_feature]` 与两处守门）、`scripts/ci-aarch64-suite.sh`（新增
+`ops::capability::arm_tests` 过滤器）、`.github/workflows/ci.yml`（aarch64 job 的两个
+FP16 开关与新增的 build 步骤）、`Cargo.toml`（`ggml-f16-dot-parity` 的说明）、
+`README.md`（ARM64 一节）。

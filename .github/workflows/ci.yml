@@ -153,14 +153,10 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2026-12-29: `tools/` held 127 test files and the script
-    # covered all 127 of them. The 13 that were missing before that date are
-    # in now. `scripts/tools_test_audit.py --check` is the gate that keeps
-    # it that way: a new test file under `tools/` that nobody adds to the
-    # list would otherwise never run.
-    #
-    # Re-measured 2026-12-30 (Confucius4-T3PO and UniMerge): `tools/` holds 131 test files and the script
-    # covers all 131 of them.
+    # Re-measured 2027-01-02: `tools/` holds 137 test files and the script
+    # covers all 137 of them. `scripts/tools_test_audit.py --check` is the
+    # gate that keeps it that way: a new test file under `tools/` that
+    # nobody adds to the list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -348,6 +344,31 @@ jobs:
       - uses: actions/checkout@v4
       - name: The documents' claims match the tree
         run: python3 scripts/doc_claim_audit.py --check
+
+  merge-drift-audit:
+    name: merge drift audit
+    # A branch that has been behind `main` for a long time loses things a
+    # merge cannot see: an architecture `main` added to one table and the
+    # branch's copy of the other tables did not grow, a same-named test that
+    # only one side of a conflict block kept, and -- worst -- a test function
+    # whose `#[test]` was in the common prefix, so it compiles and never runs.
+    # All three were seen while merging `codex/search-asr` (TODO-120).
+    #
+    # The check compares the branch with the base branch: every architecture
+    # name the base mentions in a watched table is still mentioned, and every
+    # function the base marks `#[test]` is still a test. A deliberate drop is
+    # a baseline entry with a reason.
+    #
+    # No toolchain: the script reads the two trees as text.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The branch dropped no architecture and no test
+        run: |
+          git fetch --no-tags origin "${{ github.base_ref || 'main' }}"
+          python3 scripts/merge_drift_audit.py --check --base "origin/${{ github.base_ref || 'main' }}"
 
   oracle-scalar-audit:
     name: oracle scalar build audit
@@ -543,6 +564,13 @@ jobs:
     # extension, and `RMI_REQUIRE_DOTPROD` turns "the emulator cannot run
     # the kernels" into a failed job instead of a job that quietly tests
     # nothing.
+    #
+    # `-fp16,-fhm` are off for the same reason: those two turn the std
+    # feature macros into a constant `true`, and the half-precision paths
+    # must be guarded by a *runtime* check (the CPU may have no half
+    # precision at all -- a Kirin 970, for instance). The assembly that
+    # needs them carries its own `#[target_feature]`, so the crate builds
+    # without them; see `src/ops/capability.rs`.
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -568,15 +596,28 @@ jobs:
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo check --locked --target aarch64-unknown-linux-gnu --lib
+      # The half-precision assembly needs LLVM's `fullfp16` / `fp16fml`, so
+      # the crate used to be unbuildable for aarch64 unless the consumer
+      # passed `-C target-feature=+fp16` -- and that flag is what turned the
+      # runtime guard into a constant `true` (SIGILL on a CPU without
+      # half-precision arithmetic). The assembly now carries its own
+      # `#[target_feature]`, so a build with no FP16 flag has to work.
+      #
+      # This has to be a *build*, not a `check`: `check` never runs the
+      # assembler, so it cannot see an instruction the target does not have.
+      - name: Build the aarch64 path without any FP16 flag
+        run: |
+          RUSTFLAGS="-C target-cpu=generic" \
+            cargo build --locked --target aarch64-unknown-linux-gnu --lib
       # The Vulkan feature has aarch64-only code (the F16 attention dot picks
       # its reduction mode at runtime from the host ISA: mode 2 on aarch64
       # NEON, mode 8 on x86 AVX2). Without this the aarch64 build of the
       # device path never reaches the compiler.
       - name: Cross-compile the aarch64 Vulkan path
         run: |
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
@@ -586,7 +627,7 @@ jobs:
           # The link has to go through the cross gcc: the host `cc` hands the
           # aarch64 objects to an x86 linker, which cannot place them.
           if ! CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl; then
             jq -r 'select(.message?.level == "error") | .message.rendered' target/aarch64-test-build.jsonl || true
             exit 1
@@ -793,6 +834,18 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           RUST_GPU_DISPATCH_TRACE=2 cargo test --locked --features vulkan --lib vulkan_q8_cooperative_matches_cpu -- --ignored --test-threads=1
+      # Z-Image's fused interleaved Q/K norm + RoPE: the production shape needs
+      # a real accelerator (the arena is past Lavapipe's maxStorageBufferRange),
+      # so the guard was always skipped here. The reduced 256-row fixture fits
+      # and holds on Lavapipe inside the tolerance: a device's `sqrt` is not
+      # required to be correctly rounded (the host's is), the reciprocal RMS is
+      # off by 1 ULP and the rotated pair stays within
+      # 16 * f32::EPSILON * pair_norm (measured 3.354). See COMPLETED_NOTES 4.119.
+      - name: Z-Image interleaved Q/K norm+RoPE agrees with the host chain on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib gpu_interleaved_qk_norm_rope_matches_the_host_chain_at_reduced_shape -- --nocapture
       # The shader index constants are what bind an operator to its SPIR-V, and
       # two of them were left pointing at another operator's shader when the
       # DP4A kernels were added: the weight-only linear path and the cached
@@ -887,6 +940,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib silu_approximate_saturates_at_exp_of_80_on_the_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib packed_swiglu_matches_separate_projections_in_one_submission -- --ignored --test-threads=1
       # A host read has to work while the caller holds the submission lock:
       # the lock is not reentrant, so the staged read used to deadlock the
       # process (it hung with no error). The second test is the safety net:
@@ -907,6 +961,17 @@ jobs:
       # the device path stays usable, so its bounds need a test.
       - name: Model contract bounds
         run: cargo test --locked --features vulkan --lib model_contract_tests
+      # Search-ASR's MoE decoder device path. It used to be `#[ignore]`d, so
+      # nothing ever ran it even though CI has a Vulkan ICD; it now skips only
+      # when there is no device at all, and this step gives it one. libtest
+      # succeeds when a filter matches nothing, so the "1 passed" line is the
+      # check that the test was really there.
+      - name: Search-ASR's MoE prefill and decode run on the device on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib search_asr_moe_prefill_and_decode_use_device -- --test-threads=1 | tee target/search-asr-device.log
+          grep -Fq "test result: ok. 1 passed;" target/search-asr-device.log
       # The barrier form probe: the shared layer pays a memory barrier after
       # every dispatch, and the three forms have to be measured on every
       # device family -- the 2026-12-14 conclusion ("narrowing the barrier

@@ -99,6 +99,7 @@ struct SubmitTrace {
     record: AtomicU64,
     submit: AtomicU64,
     wait: AtomicU64,
+    wait_idle: AtomicU64,
     reset: AtomicU64,
 }
 
@@ -108,6 +109,7 @@ static SUBMIT_TRACE: SubmitTrace = SubmitTrace {
     record: AtomicU64::new(0),
     submit: AtomicU64::new(0),
     wait: AtomicU64::new(0),
+    wait_idle: AtomicU64::new(0),
     reset: AtomicU64::new(0),
 };
 
@@ -140,6 +142,10 @@ pub fn dump_submit_trace() {
     micros(
         "  wait_for_fences (GPU executes)",
         SUBMIT_TRACE.wait.load(Ordering::Relaxed),
+    );
+    micros(
+        "  wait_idle (the device runs the previous submission)",
+        SUBMIT_TRACE.wait_idle.load(Ordering::Relaxed),
     );
     micros(
         "reset+begin_command_buffer",
@@ -246,6 +252,8 @@ pub struct VulkanContext {
     /// weight-only projection instead, and this flag keeps that fact out
     /// of the arenas.
     tiled_q4_k_compiled: AtomicBool,
+    /// The per-device Q8_0 fast path can fail independently of Q4_K.
+    tiled_q8_0_compiled: AtomicBool,
     /// Whether the device built the wide-chunk F32 projection.
     ///
     /// That kernel needs a 256-invocation workgroup, which a device may not
@@ -759,6 +767,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             tiled_q4_k_compiled: AtomicBool::new(false),
+                            tiled_q8_0_compiled: AtomicBool::new(false),
                             f32_small_wide_compiled: AtomicBool::new(false),
                             cooperative_matrix: candidate.cooperative_matrix,
                             cooperative_matrix_enabled: candidate.cooperative_matrix
@@ -1067,8 +1076,20 @@ impl VulkanContext {
                     return Err(VulkanError::Timeout);
                 }
             }
-            unsafe { self.device.device_wait_idle() }
-                .map_err(|error| VulkanError::InitFailed(error.to_string()))
+            // The device may still be running a submission that was made
+            // without a fence wait, so this wait **is** device time. The
+            // submit trace has to count it: the fence wait alone reads as
+            // a fraction of the step, which would make the device look
+            // idle when it is busy.
+            let t = std::time::Instant::now();
+            let result = unsafe { self.device.device_wait_idle() }
+                .map_err(|error| VulkanError::InitFailed(error.to_string()));
+            if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+                SUBMIT_TRACE
+                    .wait_idle
+                    .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            result
         })?;
         for buffer in submission.retired_weights.drain(..) {
             unsafe { self.destroy_buffer(&buffer) };

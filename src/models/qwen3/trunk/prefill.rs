@@ -268,6 +268,7 @@ impl Qwen3Session<'_> {
             && self.kv_state.seq_len == 0
             && need_logits;
         let started = Instant::now();
+        let t_prefill = Instant::now();
         for range in prefill_chunks_with_balance(input.token_ids.len(), chunk_size, balance) {
             let base = self.kv_state.seq_len;
             let project_last_logits = need_logits && range.end == input.token_ids.len();
@@ -313,6 +314,7 @@ impl Qwen3Session<'_> {
                         }
                         chunk
                     });
+                    let t_forward = Instant::now();
                     let result = gpu
                         .forward_chunk(
                             &self.prefill_scratch.x[..rows * width],
@@ -325,6 +327,11 @@ impl Qwen3Session<'_> {
                             project_last_logits,
                         )
                         .map_err(|error| error.to_string())?;
+                    crate::models::qwen3::trunk::util::add_decode_segment(
+                        0,
+                        t_forward.elapsed().as_nanos() as u64,
+                    );
+                    let t_kv = Instant::now();
                     crate::vulkan::qwen3::commit_shadow_kv_chunk(
                         &mut self.kv_state,
                         base,
@@ -332,10 +339,19 @@ impl Qwen3Session<'_> {
                         result.k_delta,
                         result.v_delta,
                     )?;
+                    crate::models::qwen3::trunk::util::add_decode_segment(
+                        1,
+                        t_kv.elapsed().as_nanos() as u64,
+                    );
+                    let t_logits = Instant::now();
                     if project_last_logits {
                         self.scratch.logits.copy_from_slice(result.logits);
                     }
                     gpu.commit_token();
+                    crate::models::qwen3::trunk::util::add_decode_segment(
+                        2,
+                        t_logits.elapsed().as_nanos() as u64,
+                    );
                     Ok(())
                 })();
                 match result {
@@ -378,6 +394,10 @@ impl Qwen3Session<'_> {
                 .trace("decoder", crate::compute::UsedBackend::Cpu, range.len());
             self.kv_state.update_access();
         }
+        crate::models::qwen3::trunk::util::add_decode_segment(
+            3,
+            t_prefill.elapsed().as_nanos() as u64,
+        );
         #[cfg(feature = "vulkan")]
         if validate_gpu_contract && self.gpu.is_some() {
             // The opt-in contract runs a separate CPU prefill and decode probe.
@@ -1085,6 +1105,29 @@ impl Qwen3Session<'_> {
                             input: DenseTensor::Normed,
                             output: DenseTensor::Down,
                         } => {
+                            let mut experts = if self.hidden_linear.is_some()
+                                && self.compute_policy == crate::compute::ComputePolicy::Vulkan
+                            {
+                                use crate::compute::linear::{LinearBinding, LinearExecutor};
+                                let bindings =
+                                    [&weights.moe_gate, &weights.moe_up, &weights.moe_down]
+                                        .into_iter()
+                                        .flatten()
+                                        .flatten()
+                                        .map(LinearBinding::forward_projection)
+                                        .collect();
+                                Some(
+                                    LinearExecutor::new(
+                                        self.compute_policy,
+                                        bindings,
+                                        1,
+                                        model.pool.clone(),
+                                    )
+                                    .map_err(|error| error.to_string())?,
+                                )
+                            } else {
+                                None
+                            };
                             for row in 0..rows {
                                 forward_moe_token(
                                     &self.prefill_scratch.normed
@@ -1093,6 +1136,7 @@ impl Qwen3Session<'_> {
                                     config,
                                     &mut self.prefill_scratch.down
                                         [row * config.n_embd..(row + 1) * config.n_embd],
+                                    experts.as_mut(),
                                 )?;
                             }
                         }

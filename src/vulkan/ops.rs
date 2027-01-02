@@ -3,6 +3,8 @@ mod bandwidth;
 mod cached_attention;
 mod expert_window;
 mod external_kv;
+#[cfg(test)]
+mod fma_peak;
 pub(crate) mod linear_graph;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
@@ -147,6 +149,8 @@ const WAN_GELU_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_gelu_
 const WAN_FFN_ACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/wan_ffn_act.spv");
 const Q4_K_TILE_TOKENS: usize = 64;
 const Q4_K_TILE_COLS: usize = 128;
+const ATTENTION_ONLINE_COMPACT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/attention_online_compact.spv");
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
 const IQ2_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xxs_matmul.spv");
 const IQ2_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq2_xs_matmul.spv");
@@ -183,6 +187,8 @@ const PACK_EXPERT_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/pack_e
 const Q4_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_pairs.spv");
 const Q5_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q5_k_pairs.spv");
 const Q6_K_PAIRS_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_pairs.spv");
+const Q8_0_WEIGHT_ONLY_TILED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_0_weight_only_tiled.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
@@ -594,6 +600,17 @@ const F16_PREPARED_TILE_ROWS: usize = 8;
 const FUSED_F16_ATTENTION_MAX_KEYS: usize = 1024;
 const FUSED_F16_ATTENTION_DIM: usize = 128;
 const Q8_COMPACT_TILE_ROWS: usize = 8;
+/// The tiled weight-only Q8_0 projection.
+///
+/// It is appended to `OPERATOR_SHADERS`, so its index follows every
+/// shared pipeline and the ordered trace names it by that index.
+const Q8_0_WEIGHT_ONLY_TILED: usize = CONV3D_TILED_SMALL + 1;
+/// A 32-query online attention workgroup that fits the 32 KiB shared-memory
+/// limit of Apple GPUs, where the six-warp 48-query kernel does not.
+///
+/// It follows the tiled weight-only Q8_0 projection, so the compact
+/// attention kernel is the tail of the table.
+const ATTENTION_ONLINE_COMPACT: usize = Q8_0_WEIGHT_ONLY_TILED + 1;
 
 /// The `expert_slot` push-constant value that selects the activation-row
 /// grouping.
@@ -809,7 +826,8 @@ pub(crate) fn online_external_shared_bytes() -> usize {
 /// The workgroup memory an operator's shader needs.
 ///
 /// Only the operators whose shader needs more than the 16 KiB Vulkan
-/// guarantees are listed; the rest fit everywhere.
+/// guarantees, or exactly that limit without headroom, are listed; the rest
+/// fit everywhere.
 ///
 /// A device that cannot afford a shader cannot create its pipeline, and the
 /// operator pipelines are all created up front -- so a shader the device
@@ -834,10 +852,13 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
         ATTENTION_ONLINE_MULTI_F16 => {
             online_shared_bytes_f16(ONLINE_MULTI_F16_WARPS, ONLINE_MULTI_F16_QUERIES) as u32
         }
+        ATTENTION_ONLINE_COMPACT => online_compact_shared_bytes() as u32,
         // The wide kernel and the Qwen3.5 one are the same shader source.
         ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
         QWEN35_ATTENTION => qwen35_attention_shared_bytes() as u32,
         Q4_K_WEIGHT_ONLY_TILED => q4_k_weight_only_tiled_shared_bytes() as u32,
+        // Both tiles include `float_matmul_tiled.glsl`.
+        FLOAT_MATMUL_TILED | F16_WEIGHT_ONLY_TILED => float_matmul_tiled_shared_bytes() as u32,
         _ => 0,
     }
 }
@@ -851,6 +872,23 @@ pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
 pub(crate) fn q4_k_weight_only_tiled_shared_bytes() -> usize {
     // Two `vec4` arrays: the tile's token rows and its output columns.
     (Q4_K_TILE_TOKENS * 8 + Q4_K_TILE_COLS * 8) * 16
+}
+
+/// The workgroup memory the tiled float projection needs.
+///
+/// 64 tokens of F32 activations (8 KiB) and a 32 x 16 `vec4` weight stage
+/// (8 KiB) fill the 16 KiB every Vulkan 1.1 device guarantees. The pipeline
+/// is still gated: a driver that reports less gets the placeholder, and the
+/// recorder declines the tiled kernel instead of dispatching it.
+pub(crate) fn float_matmul_tiled_shared_bytes() -> usize {
+    64 * 32 * 4 + 32 * 16 * 16
+}
+
+/// The workgroup memory the compact online attention kernel needs.
+pub(crate) fn online_compact_shared_bytes() -> usize {
+    const GROUP: usize = 32;
+    const KEY_BLOCK: usize = 16;
+    GROUP * 128 * 4 + KEY_BLOCK * 32 * 16 + GROUP * KEY_BLOCK * 4 + GROUP * 4 * 4
 }
 
 /// The workgroup memory the wide online kernel needs.
@@ -972,6 +1010,31 @@ impl BarrierForm {
             _ => BarrierForm::Global,
         })
     }
+}
+
+/// Whether the projections of a shared group may overlap.
+///
+/// The barrier after a dispatch is not free: it drains the device, and the
+/// drain waits for every workgroup of the previous dispatch to retire
+/// (`vulkan_barrier_forms_cost_per_dispatch` measures 3.7-13.2 µs per
+/// barrier on an RTX 3060 Ti, the most on the widest shape). Two projections
+/// of one group read the same quantized activation and write disjoint
+/// outputs, so the barrier between them buys nothing -- dropping it lets
+/// their weight reads be in flight together.
+///
+/// **Off by default**: this is the switch that measures the win, and the
+/// default follows the measurement (TODO-149).
+///
+/// Read once: the hot path is a decode step.
+#[cfg(feature = "vulkan")]
+fn dense_defer_group_barrier() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_DENSE_DEFER_GROUP_BARRIER")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
 }
 
 /// Per-dispatch trace: what was bound and how big the grid was, in order.
@@ -1122,6 +1185,8 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q5_k_matmul_cooperative_direct",
     "coop_gemm_f16",
     "conv3d_tiled_small",
+    "q8_0_weight_only_tiled",
+    "attention_online_compact",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1160,7 +1225,15 @@ pub(crate) fn dispatch_log_new_epoch() {
 
 /// Accumulated timings for the batched linear device path.
 #[cfg(feature = "vulkan")]
-pub(crate) static LINEAR_PROFILE: std::sync::Mutex<Option<[u64; 3]>> = std::sync::Mutex::new(None);
+pub(crate) static LINEAR_PROFILE: std::sync::Mutex<Option<[u64; 4]>> = std::sync::Mutex::new(None);
+
+/// The host time spent recording dispatches, in nanoseconds.
+///
+/// The device's own clock cannot see this: the host records the dispatches,
+/// submits them, and only then waits. A decode step that records hundreds of
+/// dispatches spends its time here, not on the device.
+#[cfg(feature = "vulkan")]
+static DISPATCH_RECORD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the batched linear device timings are collected.
 #[cfg(feature = "vulkan")]
@@ -1173,11 +1246,51 @@ pub(crate) fn linear_profile_enabled() -> bool {
 #[cfg(feature = "vulkan")]
 pub(crate) fn record_linear_profile(write_ns: u64, record_ns: u64, read_ns: u64) {
     if let Ok(mut guard) = LINEAR_PROFILE.lock() {
-        let entry = guard.get_or_insert([0, 0, 0]);
+        let entry = guard.get_or_insert([0, 0, 0, 0]);
         entry[0] += write_ns;
         entry[1] += record_ns;
         entry[2] += read_ns;
     }
+}
+
+/// Record the first-use weight read, transpose and upload inside a projection.
+#[cfg(feature = "vulkan")]
+pub(crate) fn record_linear_prepare_profile(prepare_ns: u64) {
+    if let Ok(mut guard) = LINEAR_PROFILE.lock() {
+        let entry = guard.get_or_insert([0, 0, 0, 0]);
+        entry[3] += prepare_ns;
+    }
+}
+
+/// Record how long the host spent recording one dispatch.
+#[cfg(feature = "vulkan")]
+pub(crate) fn record_dispatch_record_ns(nanos: u64) {
+    DISPATCH_RECORD_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host time spent recording dispatches, in nanoseconds.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dispatch_record_ns() -> u64 {
+    DISPATCH_RECORD_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Print the host time spent recording dispatches.
+///
+/// The counter only moves when the dispatch trace is on, so this prints
+/// nothing otherwise: a number that is always zero is worse than no number.
+#[cfg(feature = "vulkan")]
+pub(crate) fn dump_dispatch_record_time() {
+    if !DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let nanos = dispatch_record_ns();
+    if nanos == 0 {
+        return;
+    }
+    eprintln!(
+        "[GPU-RECORD] the host spent {:.1}ms recording dispatches",
+        nanos as f64 / 1.0e6
+    );
 }
 
 /// Print the accumulated batched linear device timings.
@@ -1187,7 +1300,8 @@ pub(crate) fn dump_linear_profile() {
         if let Some(entry) = guard.take() {
             let ms = |value: u64| value as f64 / 1e6;
             eprintln!(
-                "[GPU-LINEAR-PROFILE] write {:.1}ms  record+submit {:.1}ms  read {:.1}ms",
+                "[GPU-LINEAR-PROFILE] prepare {:.1}ms  write {:.1}ms  record+submit {:.1}ms  read {:.1}ms",
+                ms(entry[3]),
                 ms(entry[0]),
                 ms(entry[1]),
                 ms(entry[2]),
@@ -1384,6 +1498,8 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q5_K_MATMUL_COOPERATIVE_DIRECT_SHADER,
     COOP_GEMM_F16_SHADER,
     CONV3D_TILED_SMALL_SHADER,
+    Q8_0_WEIGHT_ONLY_TILED_SHADER,
+    ATTENTION_ONLINE_COMPACT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -3380,9 +3496,6 @@ pub(crate) struct BatchedLinearRuntime {
     weights: HashMap<WeightCacheKey, (GpuBuffer, OperatorBindings)>,
     grouped_weights: HashMap<Vec<WeightCacheKey>, OperatorBindings>,
     weight_capacity: usize,
-    /// Scratch buffer for the host-side weight transpose, reused across
-    /// weights so a model does not pay a cold allocation per weight.
-    transpose_scratch: Vec<u8>,
     /// Host-visible staging buffer for the weight uploads.
     ///
     /// Every upload used to allocate and free its own staging buffer, so a
@@ -3398,6 +3511,11 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    pub(crate) fn enable_tiled_q8_0_weight_only(&mut self) {
+        self.ops.tiled_q8_0_weight_only =
+            self.ops.context.tiled_q8_0_compiled.load(Ordering::Relaxed);
+    }
+
     /// The arena this runtime records into.
     pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
         &self.ops
@@ -3419,7 +3537,6 @@ impl BatchedLinearRuntime {
             weights: HashMap::new(),
             grouped_weights: HashMap::new(),
             weight_capacity: descriptor_capacity.saturating_sub(1),
-            transpose_scratch: Vec::new(),
             staging: None,
             bias_relu_pipeline: None,
             #[cfg(test)]
@@ -3544,6 +3661,10 @@ impl BatchedLinearRuntime {
         self.ops.enable_tiled_weight_only(rows);
     }
 
+    pub(crate) fn enable_tiled_q8_and_k(&mut self, rows: usize) {
+        self.ops.enable_tiled_q8_and_k(rows);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate(
         &self,
@@ -3629,7 +3750,6 @@ impl BatchedLinearRuntime {
             weights: HashMap::new(),
             grouped_weights: HashMap::new(),
             weight_capacity: descriptor_capacity.saturating_sub(1),
-            transpose_scratch: Vec::new(),
             staging: None,
             bias_relu_pipeline: None,
             #[cfg(test)]
@@ -3718,32 +3838,9 @@ impl BatchedLinearRuntime {
         // prepared mode uses that kernel: the dot and rounded modes keep
         // their own reduction, which the tiled float kernel does not
         // implement.
-        let transposed = if n_in % 2 == 0
+        let transposed = n_in % 2 == 0
             && matches!(format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
-            && spec.mode == GpuMatmulMode::Prepared
-        {
-            let bytes = if format == GpuWeightFormat::BF16 {
-                2
-            } else {
-                4
-            };
-            // The scratch buffer is reused across weights: a fresh
-            // allocation per weight paid the page faults of a cold buffer.
-            if self.transpose_scratch.len() < weight_bytes.len() {
-                self.transpose_scratch.resize(weight_bytes.len(), 0);
-            }
-            crate::vulkan::weight_transpose::transpose_matrix(
-                &mut self.transpose_scratch[..weight_bytes.len()],
-                weight_bytes,
-                n_in,
-                n_out,
-                bytes,
-                pool,
-            );
-            true
-        } else {
-            false
-        };
+            && spec.mode == GpuMatmulMode::Prepared;
         // The Q8_0 kernel can read the weight in the transposed layout,
         // which groups the blocks of a tile of output rows together.
         // The transposed kernel needs the integer dot product, so a
@@ -3753,7 +3850,32 @@ impl BatchedLinearRuntime {
         // that shape pays for the layout: the tiled kernel reads a
         // whole tile of rows as one run either way, and the transpose
         // would be pure overhead there.
-        let buffer = if layout == GpuWeightLayout::Transposed {
+        let buffer = if transposed {
+            // Write the transposed layout straight into the persistently
+            // mapped device buffer. A separate scratch buffer doubled the
+            // memory traffic of the 7.9 GB BF16 transformer upload.
+            let elem_bytes = if format == GpuWeightFormat::BF16 {
+                2
+            } else {
+                4
+            };
+            unsafe {
+                self.ops.context.upload_device_static_filled_staged(
+                    &mut self.staging,
+                    weight_bytes.len(),
+                    |bytes| {
+                        crate::vulkan::weight_transpose::transpose_matrix(
+                            bytes,
+                            weight_bytes,
+                            n_in,
+                            n_out,
+                            elem_bytes,
+                            pool,
+                        );
+                    },
+                )?
+            }
+        } else if layout == GpuWeightLayout::Transposed {
             // The layout is written straight into the staging buffer: a
             // 240 MB weight would otherwise be staged in a second
             // buffer and copied over.
@@ -3773,15 +3895,10 @@ impl BatchedLinearRuntime {
                 )?
             }
         } else {
-            let source = if transposed {
-                &self.transpose_scratch[..weight_bytes.len()]
-            } else {
-                weight_bytes
-            };
             unsafe {
                 self.ops
                     .context
-                    .upload_device_static_staged(&mut self.staging, source)?
+                    .upload_device_static_staged(&mut self.staging, weight_bytes)?
             }
         };
         let bindings =
@@ -4276,9 +4393,18 @@ impl BatchedLinearRuntime {
                 rows.checked_mul(n_out).ok_or(VulkanError::OutOfMemory)?,
             )?;
         }
+        let profile = linear_profile_enabled();
+        let mut prepare_ns = 0;
         for (weight, spec, rows, n_out) in group.iter().copied() {
+            let started = std::time::Instant::now();
             let (key, _) = self.ensure_weight(weight, spec, n_in, n_out, pool)?;
+            if profile {
+                prepare_ns += started.elapsed().as_nanos() as u64;
+            }
             cached_bindings.push(self.weights.get(&key).unwrap().1);
+        }
+        if profile && prepare_ns != 0 {
+            record_linear_prepare_profile(prepare_ns);
         }
 
         // Begin command buffer once, record all dispatches.
@@ -4341,6 +4467,111 @@ impl BatchedLinearRuntime {
         commands.host_reads_arena();
         commands.submit_and_wait()?;
         Ok(output_regions)
+    }
+
+    /// Run both projections and the packed SwiGLU between them in one
+    /// submission. The compact activation reuses the consumed input slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn packed_swiglu(
+        &mut self,
+        [first, second]: [(&[u8], GpuMatmulSpec); 2],
+        input: &[f32],
+        rows: usize,
+        [n_in, hidden, n_out]: [usize; 3],
+        bias: Option<&[f32]>,
+        output: &mut [f32],
+        pool: &crate::core::thread_pool::ComputePool,
+    ) -> Result<(), VulkanError> {
+        let packed = product("SwiGLU packed width", &[2, hidden])?;
+        if bias.is_some_and(|bias| bias.len() != packed) {
+            return Err(VulkanError::UnsupportedShape(
+                "SwiGLU bias width mismatch".into(),
+            ));
+        }
+        self.validate(
+            first.0,
+            first.1,
+            input.len(),
+            rows,
+            n_in,
+            packed,
+            product("SwiGLU packed activation", &[rows, packed])?,
+        )?;
+        self.validate(
+            second.0,
+            second.1,
+            product("SwiGLU activation", &[rows, hidden])?,
+            rows,
+            hidden,
+            n_out,
+            output.len(),
+        )?;
+        let context = self.ops.context;
+        let packed_output = self.layout.output_slot(0)?;
+        let profile = linear_profile_enabled();
+        let write_start = profile.then(std::time::Instant::now);
+        self.write_input(input)?;
+        let bias_region = if let Some(values) = bias {
+            let region = self.layout.output_slot(1)?;
+            self.ops.write_f32(region, values)?;
+            Some(region)
+        } else {
+            None
+        };
+        let record_start = profile.then(std::time::Instant::now);
+        let (first_key, _) = self.ensure_weight(first.0, first.1, n_in, packed, Some(pool))?;
+        let (second_key, _) = self.ensure_weight(second.0, second.1, hidden, n_out, Some(pool))?;
+        #[cfg(test)]
+        let commands = (self.begin_commands)(context)?;
+        #[cfg(not(test))]
+        let commands = TokenCommands::begin(context)?;
+        self.record_projection(
+            &commands,
+            self.weights[&first_key].1,
+            first.1,
+            self.layout.input,
+            packed_output,
+            rows,
+            n_in,
+            packed,
+        )?;
+        self.ops.record_silu_mul_strided(
+            &commands,
+            packed_output,
+            packed_output.shifted(f32_bytes(hidden)?),
+            self.layout.input,
+            hidden,
+            rows,
+            packed,
+            false,
+            bias_region,
+        )?;
+        self.record_projection(
+            &commands,
+            self.weights[&second_key].1,
+            second.1,
+            self.layout.input,
+            packed_output,
+            rows,
+            hidden,
+            n_out,
+        )?;
+        commands.submit_and_wait()?;
+        let read_start = profile.then(std::time::Instant::now);
+        output.copy_from_slice(self.read_output(packed_output, output.len())?);
+        if let (Some(write), Some(record), Some(read)) = (write_start, record_start, read_start) {
+            record_linear_profile(
+                (record - write).as_nanos() as u64,
+                (read - record).as_nanos() as u64,
+                read.elapsed().as_nanos() as u64,
+            );
+        }
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err(VulkanError::InitFailed(
+                "Vulkan SwiGLU produced nonfinite output".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6489,6 +6720,48 @@ mod video_gpu_tests {
     }
 
     #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn compact_attention_matches_cpu_attention() {
+        let context = crate::vulkan::leaked_test_context();
+        assert!(
+            context.limits.max_compute_shared_memory_size >= online_compact_shared_bytes() as u32,
+            "the compact kernel needs more workgroup memory than this device has"
+        );
+        let tokens = 70;
+        let spec = AttentionSpec {
+            query_tokens: tokens,
+            key_tokens: tokens,
+            query_heads: 4,
+            key_value_heads: 2,
+            head_dim: 128,
+            causal: false,
+            scale: 128.0f32.sqrt().recip(),
+        };
+        let q: Vec<f32> = (0..tokens * 4 * 128)
+            .map(|index| (index as f32 * 0.17).sin() * 2.0)
+            .collect();
+        let k: Vec<f32> = (0..tokens * 2 * 128)
+            .map(|index| (index as f32 * 0.31).cos() * 2.0)
+            .collect();
+        let v: Vec<f32> = (0..k.len())
+            .map(|index| (index as f32 * 0.13).sin())
+            .collect();
+        let mut runtime = AttentionRuntime::new(context, (q.len(), k.len())).unwrap();
+        runtime.enable_compact_attention();
+        let mut actual = vec![0.0; q.len()];
+        runtime.forward(&q, &k, &v, &mut actual, spec).unwrap();
+        let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+        let expected = crate::ops::nn::attention_on_cpu(&q, &k, &v, spec).unwrap();
+        let error = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("compact attention max_abs={error}");
+        assert!(error < 1e-4, "max_abs={error}");
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan device; native 720p window timing"]
     fn video_gpu_720p_window_probe() {
         let context = crate::vulkan::leaked_test_context();
@@ -6593,6 +6866,13 @@ impl AttentionRuntime {
             output,
             capacity,
         })
+    }
+
+    /// Let full attention use the 32-query kernel that fits 32 KiB of
+    /// workgroup memory. The 48-query kernel needs 47.9 KiB, so Apple GPUs
+    /// fall back to the one-warp kernel without this.
+    pub(crate) fn enable_compact_attention(&mut self) {
+        self.ops.compact_attention = true;
     }
 
     pub(crate) fn forward(
@@ -6918,6 +7198,8 @@ impl Qwen3Ops<'_> {
             let multi = online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES);
             let f16_multi =
                 online_shared_bytes_f16(ONLINE_MULTI_F16_WARPS, ONLINE_MULTI_F16_QUERIES);
+            let compact = online_compact_shared_bytes();
+            let multi_fits = self.context.limits.max_compute_shared_memory_size >= multi as u32;
             if f16_query && self.context.limits.max_compute_shared_memory_size >= f16_multi as u32 {
                 // The F16-query kernel owns more queries per workgroup, so it
                 // reads the key and value history fewer times. Its numbers
@@ -6927,12 +7209,18 @@ impl Qwen3Ops<'_> {
                     ONLINE_MULTI_F16_WARPS * ONLINE_MULTI_F16_QUERIES,
                     f16_multi,
                 )
-            } else if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
+            } else if multi_fits {
                 (
                     ATTENTION_ONLINE_MULTI,
                     ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES,
                     multi,
                 )
+            } else if self.compact_attention
+                && window == 0
+                && band == 0
+                && self.context.limits.max_compute_shared_memory_size >= compact as u32
+            {
+                (ATTENTION_ONLINE_COMPACT, 32, compact)
             } else {
                 (
                     ATTENTION_ONLINE,
@@ -7231,11 +7519,30 @@ pub(crate) struct Qwen3Ops<'a> {
     /// The kernel needs a 256-invocation workgroup; a device without one
     /// runs the small F32 kernel, which is slower but the same number.
     f32_small_wide_available: bool,
+    /// Whether a model asked for the compact 32-query attention kernel on
+    /// devices where the 48-query kernel does not fit.
+    compact_attention: bool,
     rms_norm_fast_pipeline: usize,
     ordered_bf16_vector: bool,
     q8_tiled: bool,
+    tiled_q8_0_weight_only: bool,
     apple_q8_prefill: Option<usize>,
     paired_k: bool,
+    /// Whether a dense model opted in to the pairs kernel for its single-row
+    /// K-quant projections. Separate from `paired_k`, which the routed
+    /// (expert) path reads: a dense model has no pair table, so turning the
+    /// routed flag on for it would change the expert dispatch as well.
+    dense_paired_k: bool,
+    /// Test-only override for the dense pairs rule. Production reads the
+    /// device table and `RMI_GPU_KQUANT_DENSE_PAIRS`; tests set this so a
+    /// forced arm really selects a different kernel on every device.
+    #[cfg(test)]
+    dense_pairs_override: Option<bool>,
+    /// Test-only record of the shader index the linear dispatcher bound
+    /// last, so the bit comparison can assert its two arms didn't silently
+    /// run the same kernel.
+    #[cfg(test)]
+    last_dispatched_shader: std::sync::atomic::AtomicUsize,
     short_q4: Option<usize>,
     short_q8: Option<usize>,
     native_activations: bool,
@@ -7294,6 +7601,27 @@ impl<'a> Qwen3Ops<'a> {
     /// live command buffer instead of routing the data through the host.
     pub(crate) fn arena(&self) -> &GpuBuffer {
         &self.arena
+    }
+}
+
+// Optional tiles keep their pipeline indices even when the driver rejects them.
+// Only dispatch a tiled grid if the original module actually compiled.
+fn compile_operator(
+    index: usize,
+    shader: &[u8],
+    create: impl Fn(&[u8]) -> Result<vk::Pipeline, VulkanError>,
+) -> Result<(vk::Pipeline, bool), VulkanError> {
+    let optional = matches!(
+        index,
+        Q4_K_WEIGHT_ONLY_TILED | Q8_0_WEIGHT_ONLY_TILED | COOP_GEMM_F16 | CONV3D_TILED_SMALL
+    );
+    match create(shader) {
+        Ok(pipeline) => Ok((pipeline, optional && shader != ATTENTION_SCORES_SHADER)),
+        Err(error) if optional && shader != ATTENTION_SCORES_SHADER => {
+            log::info!("Using ordinary Vulkan weight-only matmul: {error}");
+            create(ATTENTION_SCORES_SHADER).map(|pipeline| (pipeline, false))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -7391,12 +7719,16 @@ pub(crate) fn build_operator_pipelines(
             }
         })
         .collect();
-    // The tiled weight-only Q4_K kernel is an optional fast path: a driver
-    // that cannot build it still runs the ordinary weight-only projection on
-    // the same device. The slot then holds the placeholder the other
-    // optional operators use, and the arena knows the kernel is not there.
+    // The tiled weight-only kernels are optional fast paths: a driver that
+    // cannot build one still runs the ordinary weight-only projection on the
+    // same device. The slot then holds the placeholder the other optional
+    // operators use, and the arena knows the kernel is not there.
     let tiled_q4_k_slot = operators[Q4_K_WEIGHT_ONLY_TILED];
     let tiled_q4_k_fits = tiled_q4_k_slot.as_ptr() == Q4_K_WEIGHT_ONLY_TILED_SHADER.as_ptr();
+    // The tiled weight-only Q8_0 kernel is optional in the same way, and it
+    // can fail independently of the Q4_K one.
+    let tiled_q8_0_fits =
+        operators[Q8_0_WEIGHT_ONLY_TILED].as_ptr() == Q8_0_WEIGHT_ONLY_TILED_SHADER.as_ptr();
     // The wide-chunk F32 kernel needs a 256-invocation workgroup. A device
     // without one gets the placeholder, and the recorder runs the small
     // kernel instead.
@@ -7411,6 +7743,7 @@ pub(crate) fn build_operator_pipelines(
     let conv3d_small_fits =
         operators[CONV3D_TILED_SMALL].as_ptr() == CONV3D_TILED_SMALL_SHADER.as_ptr();
     let mut tiled_q4_k = false;
+    let mut tiled_q8_0 = false;
     // The cooperative matrix spike is optional too: a device whose driver
     // cannot build it keeps the ordinary pipelines.
     let mut coop_gemm = false;
@@ -7422,8 +7755,10 @@ pub(crate) fn build_operator_pipelines(
         if std::env::var_os("RMI_VK_TRACE_COMPILE").is_some() {
             eprintln!("[compile] #{index} {}", OPERATOR_SHADER_NAMES[index]);
         }
-        match context.create_pipeline(context.pipeline_layout, shader) {
-            Ok(pipeline) => {
+        match compile_operator(index, shader, |code| {
+            context.create_pipeline(context.pipeline_layout, code)
+        }) {
+            Ok((pipeline, compiled)) => {
                 if index == Q8_MATMUL_GROUPED {
                     eprintln!(
                         "[GPU] Q8_0 matmul: {}",
@@ -7435,47 +7770,27 @@ pub(crate) fn build_operator_pipelines(
                     );
                 }
                 if index == Q4_K_WEIGHT_ONLY_TILED {
-                    tiled_q4_k = true;
+                    tiled_q4_k = compiled;
+                }
+                if index == Q8_0_WEIGHT_ONLY_TILED {
+                    tiled_q8_0 = compiled;
                 }
                 if index == COOP_GEMM_F16 {
-                    coop_gemm = true;
+                    coop_gemm = compiled;
                 }
                 if index == CONV3D_TILED_SMALL {
-                    conv3d_small = true;
+                    conv3d_small = compiled;
                 }
                 pipelines.push(pipeline);
             }
             Err(error) => {
-                if index != Q4_K_WEIGHT_ONLY_TILED
-                    && index != COOP_GEMM_F16
-                    && index != CONV3D_TILED_SMALL
-                {
-                    unsafe {
-                        // These pipelines were built here and are not in the
-                        // device cache yet, so this failure has to release them.
-                        for pipeline in pipelines {
-                            context.device.destroy_pipeline(pipeline, None);
-                        }
+                unsafe {
+                    // Even a failed placeholder must release the uncached pipelines.
+                    for pipeline in pipelines {
+                        context.device.destroy_pipeline(pipeline, None);
                     }
-                    return Err(error);
                 }
-                // The kernel is optional, so the slot takes the placeholder
-                // and the arena runs the ordinary projection.
-                log::info!("Using ordinary Vulkan weight-only matmul: {error}");
-                let placeholder = match context
-                    .create_pipeline(context.pipeline_layout, ATTENTION_SCORES_SHADER)
-                {
-                    Ok(pipeline) => pipeline,
-                    Err(error) => {
-                        unsafe {
-                            for pipeline in pipelines {
-                                context.device.destroy_pipeline(pipeline, None);
-                            }
-                        }
-                        return Err(error);
-                    }
-                };
-                pipelines.push(placeholder);
+                return Err(error);
             }
         }
     }
@@ -7483,6 +7798,9 @@ pub(crate) fn build_operator_pipelines(
     context.set_f32_small_wide_compiled(f32_small_wide_fits);
     context.set_coop_gemm_compiled(coop_gemm_fits && coop_gemm);
     context.set_conv3d_tiled_small_compiled(conv3d_small_fits && conv3d_small);
+    context
+        .tiled_q8_0_compiled
+        .store(tiled_q8_0_fits && tiled_q8_0, Ordering::Relaxed);
     Ok(pipelines)
 }
 
@@ -7731,14 +8049,21 @@ impl<'a> Qwen3Ops<'a> {
             tiled_q4_k_enabled: false,
             tiled_q8_and_k: false,
             f32_small_wide_available: context.f32_small_wide_compiled(),
+            compact_attention: false,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
             ordered_bf16_vector: false,
             paired_k: false,
+            dense_paired_k: false,
+            #[cfg(test)]
+            dense_pairs_override: None,
+            #[cfg(test)]
+            last_dispatched_shader: std::sync::atomic::AtomicUsize::new(usize::MAX),
             short_q4: None,
             short_q8: None,
             native_activations: false,
+            tiled_q8_0_weight_only: false,
             apple_q8_prefill: None,
             blockwise_k: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
@@ -8632,6 +8957,52 @@ impl<'a> Qwen3Ops<'a> {
         self.paired_k = tiled_matmul_enabled();
     }
 
+    /// Let a dense model's single-row K-quant projections reach the pairs
+    /// kernel, where the device's measured table says it wins.
+    ///
+    /// The routed flag above stays off: a dense model has no pair table, and
+    /// the expert dispatch reads that flag. The rule is
+    /// `dense_kquant_decode_kernel`; a device that was not measured keeps the
+    /// shared rule and gains nothing.
+    pub(crate) fn enable_dense_paired_k_quants(&mut self) {
+        self.dense_paired_k = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dense_pairs_override_for_test(&mut self, value: Option<bool>) {
+        self.dense_pairs_override = value;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_dispatched_shader(&self) -> usize {
+        self.last_dispatched_shader
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn dense_decode_kernel_for(
+        &self,
+        format: GpuWeightFormat,
+        columns: usize,
+        token_rows: usize,
+    ) -> KquantDecodeKernel {
+        #[cfg(test)]
+        if let Some(value) = self.dense_pairs_override {
+            // The test override is the dense switch, and it wins over the
+            // cooperative one, so the cooperative switch is not read here:
+            // the arms of the bit comparison must not depend on the
+            // environment of the machine running the test.
+            return dense_kquant_decode_kernel_with(
+                self.context.device_name(),
+                format,
+                columns,
+                token_rows,
+                Some(value),
+                None,
+            );
+        }
+        dense_kquant_decode_kernel(self.context.device_name(), format, columns, token_rows)
+    }
+
     pub(crate) fn enable_short_projection(&mut self, format: GpuWeightFormat) {
         if self.precision != GpuPrecision::Fast || !tiled_matmul_enabled() {
             return;
@@ -8689,10 +9060,14 @@ impl<'a> Qwen3Ops<'a> {
     }
 
     fn paired_k_pipeline(&self, ordinary: usize) -> Option<usize> {
+        self.paired_k_pipeline_for(ordinary, self.paired_k)
+    }
+
+    fn paired_k_pipeline_for(&self, ordinary: usize, enabled: bool) -> Option<usize> {
         match ordinary {
-            Q4_K_MATMUL if self.paired_k => Some(Q4_K_PAIRS),
-            Q5_K_MATMUL if self.paired_k => Some(Q5_K_PAIRS),
-            Q6_K_MATMUL if self.paired_k => Some(Q6_K_PAIRS),
+            Q4_K_MATMUL if enabled => Some(Q4_K_PAIRS),
+            Q5_K_MATMUL if enabled => Some(Q5_K_PAIRS),
+            Q6_K_MATMUL if enabled => Some(Q6_K_PAIRS),
             _ => None,
         }
     }
@@ -8774,15 +9149,26 @@ impl<'a> Qwen3Ops<'a> {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let token_rows = push[21] as usize;
             if let Some(format) = kquant_format_of_pipeline(pipeline) {
-                match kquant_decode_kernel(
-                    self.context.device_name(),
-                    format,
-                    columns,
-                    token_rows,
-                    self.paired_k,
-                ) {
+                // A dense model that opted in reads the dense rule; every
+                // other caller keeps the shared one, so the MoE model's
+                // behaviour does not move.
+                let dense = self.dense_paired_k && !self.paired_k;
+                let chosen = if dense {
+                    self.dense_decode_kernel_for(format, columns, token_rows)
+                } else {
+                    kquant_decode_kernel(
+                        self.context.device_name(),
+                        format,
+                        columns,
+                        token_rows,
+                        self.paired_k,
+                    )
+                };
+                match chosen {
                     KquantDecodeKernel::Pairs => {
-                        if let Some(paired) = self.paired_k_pipeline(pipeline) {
+                        if let Some(paired) =
+                            self.paired_k_pipeline_for(pipeline, self.paired_k || dense)
+                        {
                             if let Ok(grid) = matmul_dispatch(
                                 columns.div_ceil(16),
                                 token_rows.div_ceil(2),
@@ -8960,6 +9346,8 @@ impl<'a> Qwen3Ops<'a> {
             && push[21] >= 32
             && push[2] >= 128
             && bindings.weight_formats[0] == Some(GpuWeightFormat::F16)
+            && self.context.limits.max_compute_shared_memory_size
+                >= operator_workgroup_bytes(F16_WEIGHT_ONLY_TILED)
             && tiled_matmul_enabled()
             && m3_kernel_enabled(
                 self.context.device_name(),
@@ -8972,7 +9360,7 @@ impl<'a> Qwen3Ops<'a> {
                 && self.weight_only_pipeline == WEIGHT_ONLY_MATMUL
                 && self.precision == GpuPrecision::Fast
             {
-                Some((F16_WEIGHT_ONLY_TILED, 64, 32))
+                Some((F16_WEIGHT_ONLY_TILED, 64, 64))
             } else if pipeline == F16_MATMUL && push[1] == 2 {
                 Some((F16_PREPARED_TILED, 4, F16_PREPARED_TILE_ROWS))
             } else {
@@ -8998,10 +9386,9 @@ impl<'a> Qwen3Ops<'a> {
             if let Some((index, grid)) = self.tiled_weight_only_dispatch(bindings, push) {
                 dispatch = grid;
                 if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
-                    // Retain the pipeline name for existing dispatch traces.
-                    let format = bindings.weight_formats[0].unwrap();
                     eprintln!(
-                        "compute shader=q4_k_weight_only_tiled grid={grid:?} format={format:?}"
+                        "compute shader={} grid={grid:?}",
+                        OPERATOR_SHADER_NAMES[index]
                     );
                 }
                 // The tiled kernel is one of the table's pipelines, so the
@@ -9013,7 +9400,15 @@ impl<'a> Qwen3Ops<'a> {
         } else {
             (pipeline, pipeline)
         };
+        #[cfg(test)]
+        self.last_dispatched_shader
+            .store(shader, std::sync::atomic::Ordering::Relaxed);
         unsafe {
+            let started = if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             commands.bind(
                 self.pipelines[shader],
                 self.context.pipeline_layout,
@@ -9023,6 +9418,9 @@ impl<'a> Qwen3Ops<'a> {
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
             if barrier {
                 self.barrier(commands);
+            }
+            if let Some(started) = started {
+                record_dispatch_record_ns(started.elapsed().as_nanos() as u64);
             }
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9570,6 +9968,16 @@ impl<'a> Qwen3Ops<'a> {
     /// Project several output groups from a single contiguous input. Keep
     /// one prepared activation live while consecutive groups share its
     /// quantization contract, including heterogeneous K-quant weights.
+    ///
+    /// The first group records the quantization; the groups after it read
+    /// the bytes it wrote, so **one activation is quantized once** however
+    /// many projections read it. That is the whole point: the dense decode
+    /// path's Q, K and V read one activation and used to quantize it three
+    /// times, and each quantization is a dispatch and a barrier.
+    ///
+    /// `q8` / `scales` are the block-Q8 regions (Q8_0, Q4_0 and friends)
+    /// and `q8k` / `q8k_scales` are the Q8_K ones (the K-quant family);
+    /// each family quantizes into its own regions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_shared_input_projections<'b>(
         &self,
@@ -9578,17 +9986,36 @@ impl<'a> Qwen3Ops<'a> {
         q8: ArenaRegion,
         scales: ArenaRegion,
         sums: ArenaRegion,
+        q8k: ArenaRegion,
+        q8k_scales: ArenaRegion,
         width: usize,
         rows: usize,
         groups: impl IntoIterator<Item = (OperatorBindings, &'b [(ArenaRegion, usize, usize)])>,
     ) -> Result<(), VulkanError> {
+        // Which projection reuses the quantization the one before it wrote.
+        // A projection that does not reuse it quantizes again, and that
+        // overwrites the scratch the previous one is still reading -- so the
+        // barrier before it is load-bearing, not decorative.
+        let groups: Vec<_> = groups.into_iter().collect();
+        let mut shares = Vec::with_capacity(groups.len());
         let mut has_q8k = false;
         let mut has_block_q8 = false;
-        for (bindings, outputs) in groups {
+        for (bindings, outputs) in &groups {
             let format = bindings.weight_format(outputs.len())?;
             let prepared = bindings.weight_mode == GpuMatmulMode::Prepared;
-            let q8k = prepared && format.uses_q8k_activation();
+            let q8k_format = prepared && format.uses_q8k_activation();
             let block_q8 = prepared && format.uses_block_q8_activation();
+            shares.push((q8k_format && has_q8k) || (block_q8 && has_block_q8));
+            has_q8k = q8k_format;
+            has_block_q8 = block_q8;
+        }
+        for (index, (bindings, outputs)) in groups.into_iter().enumerate() {
+            // Drop the barrier after this projection only when the next one
+            // reads the same bytes: the two then overlap, and the barrier
+            // after the last projection orders both of them. The projections
+            // write disjoint outputs, so nothing else depends on the order.
+            let next_reads_the_same_bytes = shares.get(index + 1).copied().unwrap_or(false);
+            let deferred = dense_defer_group_barrier() && next_reads_the_same_bytes;
             self.record_selected_weight_matmul_rows_inner(
                 commands,
                 bindings,
@@ -9596,18 +10023,16 @@ impl<'a> Qwen3Ops<'a> {
                 q8,
                 scales,
                 sums,
-                q8,
-                scales,
+                q8k,
+                q8k_scales,
                 outputs,
                 width,
                 rows,
                 width,
                 None,
-                (q8k && has_q8k) || (block_q8 && has_block_q8),
-                false,
+                shares[index],
+                deferred,
             )?;
-            has_q8k = q8k;
-            has_block_q8 = block_q8;
         }
         Ok(())
     }
@@ -10178,7 +10603,32 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The transposed kernel reads the transposed layout, so the layout
         // of the binding -- not a global flag -- decides which kernel runs.
-        let pipeline = if weight_only {
+        let pipeline = if weight_only
+            && self.tiled_q8_0_weight_only
+            && tiled_matmul_enabled()
+            && format == GpuWeightFormat::Q8_0
+            && selection.is_none()
+            && token_rows >= 16
+        {
+            // The shader reuses each decoded block across 16 activation rows.
+            let columns = outputs
+                .iter()
+                .map(|&(_, width, _)| width)
+                .max()
+                .unwrap_or(0);
+            if columns == 0 {
+                return Err(VulkanError::UnsupportedShape(
+                    "tiled weight-only projection needs an output width".into(),
+                ));
+            }
+            dispatch = matmul_dispatch(
+                columns.div_ceil(32),
+                token_rows.div_ceil(16),
+                outputs.len(),
+                &self.context.limits,
+            )?;
+            Q8_0_WEIGHT_ONLY_TILED
+        } else if weight_only {
             WEIGHT_ONLY_MATMUL
         } else if bindings.weight_mode.folded_q4() {
             Q4_0_FOLDED_MATMUL
@@ -10298,7 +10748,14 @@ impl<'a> Qwen3Ops<'a> {
                 pass[SMALL_BF16_FLAG_WORD] = 0;
                 (FLOAT_MATMUL_SMALL, 2, 4)
             } else {
-                (FLOAT_MATMUL_TILED, 64, 32)
+                if operator_workgroup_bytes(FLOAT_MATMUL_TILED)
+                    > self.context.limits.max_compute_shared_memory_size
+                {
+                    return Err(VulkanError::UnsupportedShape(
+                        "the tiled float matmul needs 16 KiB of workgroup memory".into(),
+                    ));
+                }
+                (FLOAT_MATMUL_TILED, 64, 64)
             };
             let dispatch = row_dispatch(
                 columns.div_ceil(column_tile),
@@ -13621,17 +14078,50 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         approximate: bool,
     ) -> Result<(), VulkanError> {
+        self.record_silu_mul_strided(
+            commands,
+            gate,
+            up,
+            output,
+            count,
+            rows,
+            count,
+            approximate,
+            None,
+        )
+    }
+
+    /// The source can have two half-rows packed side by side. The following
+    /// projection always reads compact output rows.
+    #[allow(clippy::too_many_arguments)]
+    fn record_silu_mul_strided(
+        &self,
+        commands: &TokenCommands<'_>,
+        gate: ArenaRegion,
+        up: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        rows: usize,
+        input_stride: usize,
+        approximate: bool,
+        bias: Option<ArenaRegion>,
+    ) -> Result<(), VulkanError> {
         let push = [
-            self.f32_rows_word(gate, rows, count, count, "SiLU gate")?,
-            self.f32_rows_word(up, rows, count, count, "SiLU multiplier")?,
+            self.f32_rows_word(gate, rows, input_stride, count, "SiLU gate")?,
+            self.f32_rows_word(up, rows, input_stride, count, "SiLU multiplier")?,
             as_u32(count, "SiLU length")?,
             as_u32(rows, "silu_mul rows")?,
-            as_u32(count, "silu_mul row stride")?,
+            as_u32(input_stride, "silu_mul input stride")?,
             self.f32_rows_word(output, rows, count, count, "SiLU output")?,
             if self.native_activations {
                 3
             } else {
                 silu_exp_mode(approximate)
+            },
+            as_u32(count, "silu_mul output stride")?,
+            match bias {
+                Some(region) => self.f32_word(region, input_stride, "packed SiLU bias")?,
+                None => u32::MAX,
             },
         ];
         let [x, y, z] = row_dispatch(count.div_ceil(64), rows, &self.context.limits)?;
@@ -14346,6 +14836,26 @@ pub(crate) fn kquant_decode_kernel(
     token_rows: usize,
     paired_k: bool,
 ) -> KquantDecodeKernel {
+    kquant_decode_kernel_with(
+        device,
+        format,
+        columns,
+        token_rows,
+        paired_k,
+        cooperative_override(),
+    )
+}
+
+/// The shared rule with the cooperative switch's value passed in, so the
+/// tests can drive both sides without the process environment.
+fn kquant_decode_kernel_with(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    token_rows: usize,
+    paired_k: bool,
+    cooperative_override_value: Option<bool>,
+) -> KquantDecodeKernel {
     use GpuWeightFormat::{Q2_K, Q3_K, Q4_K, Q5_K, Q6_K};
     // The pairs kernel computes two token rows at once -- the weight is
     // read once and used for both -- so it wants more than one row to
@@ -14369,13 +14879,193 @@ pub(crate) fn kquant_decode_kernel(
     // `kquant_cooperative_columns`.
     if token_rows == 1 {
         match format {
-            Q4_K | Q5_K if kquant_cooperative_columns(device, format, columns) => {
+            Q4_K | Q5_K
+                if kquant_cooperative_columns_with(
+                    device,
+                    format,
+                    columns,
+                    cooperative_override_value,
+                ) =>
+            {
                 return KquantDecodeKernel::Cooperative
             }
             _ => {}
         }
     }
     KquantDecodeKernel::Row
+}
+
+/// The output-count floor from which a dense single-row K-quant projection
+/// takes the pairs kernel.
+///
+/// With the weight in device memory the pairs kernel is the fastest kernel
+/// at **every** measured shape on the 3060 Ti -- 1.16-2.56x the cooperative
+/// kernel on Q4_K, 1.17-2.34x on Q5_K (TODO-150 事实十四). The floor is
+/// therefore the narrowest shape that was measured, not a crossover.
+///
+/// The **NVIDIA shared-memory device** (unified memory, aarch64) was
+/// measured separately with the corrected probe (every kernel's grid
+/// checked to cover every output; the Q6_K row grid is columns/16, not
+/// columns/64):
+///
+/// * **Q4_K** takes pairs at 11 of the 12 measured shapes, 1.01-1.67x the
+///   cooperative kernel; the one exception (`1024x3072`) is a tie (0.98x).
+///   Floor 256 columns.
+/// * **Q5_K** wins from 2048 columns on: every measured shape at that width
+///   or wider is 1.16-1.73x the cooperative kernel. The 1024-column band is
+///   mixed (`1024x1024` 0.96x, `1024x512` 0.96x, `1024x256` a tie) and
+///   `3072x512` is 0.95x. Floor 2048 columns.
+/// * **Q6_K** wins 11 of the 12 measured shapes, 1.07-1.51x the row kernel;
+///   the one exception (`1024x3072`) is 0.93x. Floor 512 columns. The
+///   end-to-end measurement on two models agrees (see TODO-150).
+///
+/// The device name in the table is the literal string the Vulkan driver
+/// reports, so it has to be written out; the prose calls that box the
+/// "NVIDIA shared-memory device".
+///
+/// The 3060 Ti's Q6_K cell was removed: the pre-fix probe timed its row
+/// kernel with a quarter-sized grid, so that measurement is not usable until
+/// it is repeated on the corrected probe.
+///
+/// | device | format | pairs from |
+/// |---|---|---|
+/// | NVIDIA GeForce RTX 3060 Ti | Q4_K, Q5_K | 256 columns |
+/// | NVIDIA shared-memory (aarch64) | Q4_K | 256 columns |
+/// | NVIDIA shared-memory (aarch64) | Q5_K | 2048 columns |
+/// | NVIDIA shared-memory (aarch64) | Q6_K | 512 columns |
+///
+/// `None` means **no measurement for this device and format**: the dense
+/// path keeps the shared rule, which never picks pairs.
+fn default_dense_pairs_columns(device: &str, format: GpuWeightFormat) -> Option<usize> {
+    match (device, format) {
+        ("NVIDIA GeForce RTX 3060 Ti", GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) => Some(256),
+        ("NVIDIA GB10", GpuWeightFormat::Q4_K) => Some(256),
+        ("NVIDIA GB10", GpuWeightFormat::Q5_K) => Some(2048),
+        ("NVIDIA GB10", GpuWeightFormat::Q6_K) => Some(512),
+        _ => None,
+    }
+}
+
+/// Whether a dense single-row K-quant projection of `columns` output rows
+/// takes the pairs kernel on `device`.
+///
+/// `RMI_GPU_KQUANT_DENSE_PAIRS=0|1` overrides the choice for an A/B
+/// measurement: 0 keeps the shared rule everywhere, 1 takes the pairs kernel
+/// at any width. The dense override takes precedence over the older
+/// `RMI_GPU_KQUANT_COOPERATIVE` switch, which only applies when the dense
+/// rule does not select pairs.
+fn dense_pairs_override_value(value: Option<&str>) -> Option<bool> {
+    value.and_then(|value| match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    })
+}
+
+fn dense_pairs_override() -> Option<bool> {
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        dense_pairs_override_value(std::env::var("RMI_GPU_KQUANT_DENSE_PAIRS").ok().as_deref())
+    })
+}
+
+fn dense_kquant_pairs_columns_with(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    override_value: Option<bool>,
+    cooperative_override_value: Option<bool>,
+) -> bool {
+    // Only the formats with a pairs kernel at all. Keep this before the
+    // override: forcing the switch on must not make a format that has no
+    // pairs pipeline claim it does.
+    if !matches!(
+        format,
+        GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K
+    ) {
+        return false;
+    }
+    if let Some(forced) = override_value {
+        return forced;
+    }
+    // The two switches have a fixed precedence:
+    //
+    // 1. `RMI_GPU_KQUANT_DENSE_PAIRS=0|1` -- the dense switch wins: `0`
+    //    keeps the shared rule, `1` takes pairs everywhere.
+    // 2. `RMI_GPU_KQUANT_COOPERATIVE=0|1` -- the older switch still says
+    //    "row everywhere" or "cooperative everywhere". When it is set, the
+    //    dense pairs table steps aside, so the old reproduction command
+    //    keeps comparing the row and cooperative kernels.
+    // 3. Neither is set: the measured table decides.
+    if cooperative_override_value.is_some() {
+        return false;
+    }
+    default_dense_pairs_columns(device, format).is_some_and(|floor| columns >= floor)
+}
+
+/// Whether a dense single-row K-quant projection of `columns` output rows
+/// takes the pairs kernel on `device`, with the two switches read from the
+/// environment.
+///
+/// This is the one function that answers the question for production; the
+/// `_with` variant below is the same rule with the switches handed in, for
+/// the tests.
+fn dense_kquant_pairs_columns(device: &str, format: GpuWeightFormat, columns: usize) -> bool {
+    dense_kquant_pairs_columns_with(
+        device,
+        format,
+        columns,
+        dense_pairs_override(),
+        cooperative_override(),
+    )
+}
+
+fn dense_kquant_decode_kernel_with(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    token_rows: usize,
+    override_value: Option<bool>,
+    cooperative_override_value: Option<bool>,
+) -> KquantDecodeKernel {
+    if token_rows == 1
+        && dense_kquant_pairs_columns_with(
+            device,
+            format,
+            columns,
+            override_value,
+            cooperative_override_value,
+        )
+    {
+        return KquantDecodeKernel::Pairs;
+    }
+    kquant_decode_kernel_with(
+        device,
+        format,
+        columns,
+        token_rows,
+        false,
+        cooperative_override_value,
+    )
+}
+
+/// The kernel a **dense** K-quant projection runs, for a model that opted in
+/// to the pairs kernel with `enable_dense_paired_k_quants`.
+///
+/// A single token row is the decode case, and it is the one the table above
+/// was measured on. More than one row keeps the shared rule: the pairs
+/// kernel would pair the rows, but that path is the MoE model's and its
+/// dispatch grid is not what a dense prefill wants.
+pub(crate) fn dense_kquant_decode_kernel(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    token_rows: usize,
+) -> KquantDecodeKernel {
+    if token_rows == 1 && dense_kquant_pairs_columns(device, format, columns) {
+        return KquantDecodeKernel::Pairs;
+    }
+    kquant_decode_kernel(device, format, columns, token_rows, false)
 }
 
 /// The output-count ceiling at which a dense K-quant projection uses the
@@ -14439,18 +15129,27 @@ fn default_kquant_cooperative(device: &str, format: GpuWeightFormat, columns: us
     }
 }
 
-pub(crate) fn kquant_cooperative_columns(
-    device: &str,
-    format: GpuWeightFormat,
-    columns: usize,
-) -> bool {
+/// The `RMI_GPU_KQUANT_COOPERATIVE` override, if the environment set one.
+///
+/// `0` forces the row kernel, anything else forces the cooperative one --
+/// the same reading the switch has always had.
+fn cooperative_override() -> Option<bool> {
     static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    if let Some(forced) = ENABLED.get_or_init(|| {
+    *ENABLED.get_or_init(|| {
         std::env::var("RMI_GPU_KQUANT_COOPERATIVE")
             .ok()
             .map(|value| value != "0")
-    }) {
-        return *forced;
+    })
+}
+
+fn kquant_cooperative_columns_with(
+    device: &str,
+    format: GpuWeightFormat,
+    columns: usize,
+    override_value: Option<bool>,
+) -> bool {
+    if let Some(forced) = override_value {
+        return forced;
     }
     default_kquant_cooperative(device, format, columns)
 }
@@ -19011,6 +19710,23 @@ mod tests {
             shader_shared_bytes(Q4_K_TILED, 64),
             "the tiled weight-only Q4_K kernel's gate does not match its shader"
         );
+        const COMPACT: &str = include_str!("../../shaders/glsl/attention_online_compact.comp");
+        assert_eq!(
+            operator_workgroup_bytes(ATTENTION_ONLINE_COMPACT) as usize,
+            shader_shared_bytes(COMPACT, 32),
+            "the compact online attention kernel's gate does not match its shader"
+        );
+        const FLOAT_TILED: &str = include_str!("../../shaders/glsl/float_matmul_tiled.glsl");
+        assert_eq!(
+            operator_workgroup_bytes(FLOAT_MATMUL_TILED) as usize,
+            shader_shared_bytes(FLOAT_TILED, 64),
+            "the tiled float matmul's gate does not match its shader"
+        );
+        assert_eq!(
+            operator_workgroup_bytes(F16_WEIGHT_ONLY_TILED) as usize,
+            shader_shared_bytes(FLOAT_TILED, 64),
+            "the tiled F16 weight-only projection's gate does not match its shader"
+        );
     }
 
     /// The K-quant shaders have no architecture switch, and their barriers
@@ -19590,6 +20306,16 @@ mod tests {
                 CONV3D_TILED_SMALL,
                 "conv3d_tiled_small",
                 CONV3D_TILED_SMALL_SHADER,
+            ),
+            (
+                Q8_0_WEIGHT_ONLY_TILED,
+                "q8_0_weight_only_tiled",
+                Q8_0_WEIGHT_ONLY_TILED_SHADER,
+            ),
+            (
+                ATTENTION_ONLINE_COMPACT,
+                "attention_online_compact",
+                ATTENTION_ONLINE_COMPACT_SHADER,
             ),
         ];
 
@@ -21716,9 +22442,18 @@ mod tests {
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         let mut baseline: Option<Vec<f32>> = None;
-        let native_buffer = unsafe { context.upload_static(&native) }.unwrap();
-        let transposed_buffer = unsafe { context.upload_static(&transposed) }.unwrap();
-        report_weight_basis(context, 0, false);
+        // Both arms go into device memory: a host-visible buffer is system
+        // memory on a discrete GPU, so the kernels would read the weights
+        // over PCIe and the layout difference would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let native_buffer = unsafe { context.upload_device_static(&native) }.unwrap();
+        let transposed_buffer = unsafe { context.upload_device_static(&transposed) }.unwrap();
+        report_weight_basis(context, before_basis, true);
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before_basis,
+            "the device heap is full: the device upload fell back to host memory"
+        );
         let native_bindings = ops
             .bind_weight_buffers(&[native_buffer], &[GpuWeightFormat::Q8_0])
             .unwrap();
@@ -21898,8 +22633,17 @@ mod tests {
             .collect();
         ops.write_f32(layout.q8, &packed).unwrap();
         ops.write_f32(layout.scales, &scales).unwrap();
-        let buffer = unsafe { context.upload_static(&transposed) }.unwrap();
-        report_weight_basis(context, 0, false);
+        // The weight goes into device memory: a host-visible buffer is
+        // system memory on a discrete GPU, so the kernel would read the
+        // weight over PCIe and the number would be the bus's.
+        let before_basis = context.device_upload_fallbacks();
+        let buffer = unsafe { context.upload_device_static(&transposed) }.unwrap();
+        report_weight_basis(context, before_basis, true);
+        assert_eq!(
+            context.device_upload_fallbacks(),
+            before_basis,
+            "the device heap is full: the device upload fell back to host memory"
+        );
         let bytes = width * outputs * 34 / 32;
         let mut report = Vec::new();
         for (name, chunk_rows) in [
@@ -22167,6 +22911,252 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// The same kernel over a **cold** weight, the way a model reads it.
+    ///
+    /// The kernel probe reads one matrix over and over, so after the first
+    /// pass the weight is in the cache and the number is the cache's, not
+    /// the memory's. A model reads a different matrix every layer, and each
+    /// layer's weights are far larger than the cache, so its number is the
+    /// memory's.
+    ///
+    /// The probe therefore holds `MATRICES` different matrices and cycles
+    /// through them, which is what a decode step does.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_kernel_rate_over_a_cold_weight() {
+        use super::*;
+        const MATRICES: usize = 8;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            for (width, outputs) in [
+                (1024usize, 1024usize),
+                (1024, 4096),
+                (3072, 1024),
+                (3072, 8192),
+            ] {
+                let WIDTH = width;
+                let OUTPUTS = outputs;
+                let weight = super::synthetic_weight(format, WIDTH, OUTPUTS);
+                let bytes = WIDTH * OUTPUTS * format.layout().1 / 256;
+                let layout = BatchedLinearLayout::new(1, WIDTH, OUTPUTS).unwrap();
+                // One ops per matrix: a second binding on the same ops
+                // exhausts its descriptor pool.
+                let mut buffers = Vec::with_capacity(MATRICES);
+                for _ in 0..MATRICES {
+                    let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                    let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                    ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                        .unwrap();
+                    buffers.push((buffer, bindings, ops));
+                }
+                for (name, cold) in [("hot (one matrix)", false), ("cold (eight matrices)", true)] {
+                    let mut best = f64::MAX;
+                    for _ in 0..REPEATS {
+                        let started = std::time::Instant::now();
+                        let commands = TokenCommands::begin(context).unwrap();
+                        for index in 0..DISPATCHES {
+                            let pick = if cold { index % MATRICES } else { 0 };
+                            let (_, bindings, _) = &buffers[pick];
+                            let (push, _) = matmul_rows_push(
+                                layout.size,
+                                &context.limits,
+                                *bindings,
+                                layout.q8,
+                                layout.scales,
+                                None,
+                                &[(layout.output, OUTPUTS, OUTPUTS * 4)],
+                                WIDTH,
+                                1,
+                                WIDTH,
+                            )
+                            .unwrap();
+                            let grid = matmul_dispatch(
+                                OUTPUTS.div_ceil(16),
+                                1,
+                                push[13] as usize,
+                                &context.limits,
+                            )
+                            .unwrap();
+                            let (_, pipeline, _) = match format {
+                                GpuWeightFormat::Q4_K => (0, Q4_K_PAIRS, 0),
+                                _ => (0, Q5_K_PAIRS, 0),
+                            };
+                            let ops = &buffers[pick].2;
+                            unsafe {
+                                commands.bind(
+                                    ops.pipelines[pipeline],
+                                    context.pipeline_layout,
+                                    &[bindings.descriptor_set],
+                                    bytemuck::cast_slice(&push),
+                                );
+                                commands.dispatch(grid[0], grid[1], grid[2]);
+                                ops.barrier(&commands);
+                            }
+                        }
+                        commands.submit_and_wait().unwrap();
+                        best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                    }
+                    let micros = best / DISPATCHES as f64;
+                    eprintln!(
+                        "[cold] {format:?} {WIDTH}x{OUTPUTS} {name}: {micros:.1}us ({:.0} GB/s)",
+                        bytes as f64 / micros / 1.0e3
+                    );
+                }
+                for (buffer, _, _) in buffers {
+                    unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Split one projection into several dispatches, with no barrier
+    /// between them, and compare against the single dispatch.
+    ///
+    /// The row kernel's chunked probe says that splitting is a small win on
+    /// device memory (TODO-149 事实六): the chunks' weight reads stay in
+    /// flight across the dispatch boundary. The pairs kernel reads 16 output
+    /// columns per workgroup, so its grid is sixteen times smaller than the
+    /// row kernel's -- and the model's narrow projections have 64 workgroups
+    /// over 38 SMs. The question is whether the same trick applies to it.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_pairs_kernel_split_into_dispatches() {
+        use super::*;
+        const REPEATS: usize = 3;
+        const SEQUENCES: usize = 16;
+        let context = crate::vulkan::leaked_test_context();
+        for (width, outputs) in [(1024usize, 1024usize), (1024, 3072), (3072, 1024)] {
+            let format = GpuWeightFormat::Q4_K;
+            let (_, block_bytes, _) = format.layout();
+            let row_bytes = width / 256 * block_bytes;
+            let bytes = width * outputs * block_bytes / 256;
+            let weight = super::synthetic_weight(format, width, outputs);
+            let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
+            let mut ops = Qwen3Ops::new_with_size(context, layout.size, 64).unwrap();
+            // The activation the pairs kernel reads: the Q8_K bytes and one
+            // scale per 256 of them. The values do not change the traffic
+            // (the kernel's loads do not depend on them), but they make the
+            // arms' outputs comparable rather than both zero.
+            let activation: Vec<u8> = (0..width).map(|i| (i * 37 % 251) as u8).collect();
+            let packed: Vec<f32> = activation
+                .chunks_exact(4)
+                .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                .collect();
+            ops.write_f32(layout.q8, &packed).unwrap();
+            let scales: Vec<f32> = (0..width / 256)
+                .map(|index| 0.01 + (index % 13) as f32 * 0.001)
+                .collect();
+            ops.write_f32(layout.scales, &scales).unwrap();
+            let before_basis = context.device_upload_fallbacks();
+            let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+            report_weight_basis(context, before_basis, true);
+            assert_eq!(
+                context.device_upload_fallbacks(),
+                before_basis,
+                "the device heap is full: the device upload fell back to host memory"
+            );
+            let mut report = Vec::new();
+            let mut baseline: Option<Vec<f32>> = None;
+            for (name, chunk_columns) in [
+                ("whole", outputs),
+                ("chunks-2", outputs.div_ceil(2)),
+                ("chunks-4", outputs.div_ceil(4)),
+            ] {
+                let chunks = outputs.div_ceil(chunk_columns);
+                let mut pushes = Vec::new();
+                let mut grids = Vec::new();
+                let mut bindings_list = Vec::new();
+                for chunk in 0..chunks {
+                    let first = chunk * chunk_columns;
+                    let rows = chunk_columns.min(outputs - first);
+                    // Each chunk binds its own slice of the weight and its
+                    // own slice of the output: the kernel indexes the weight
+                    // by the output column, so a chunk's rows start at zero.
+                    let bindings = ops
+                        .bind_weight_ranges(
+                            &[(
+                                buffer,
+                                (first * row_bytes) as u64,
+                                (rows * row_bytes) as u64,
+                            )],
+                            &[format],
+                        )
+                        .unwrap();
+                    let region = ArenaRegion {
+                        offset: layout.output.offset + first * 4,
+                        size: rows * 4,
+                    };
+                    let (push, _) = matmul_rows_push(
+                        layout.size,
+                        &context.limits,
+                        bindings,
+                        layout.q8,
+                        layout.scales,
+                        None,
+                        &[(region, rows, outputs * 4)],
+                        width,
+                        1,
+                        width,
+                    )
+                    .unwrap();
+                    let grid =
+                        matmul_dispatch(rows.div_ceil(16), 1, push[13] as usize, &context.limits)
+                            .unwrap();
+                    pushes.push(push);
+                    grids.push(grid);
+                    bindings_list.push(bindings);
+                }
+                let mut best = f64::MAX;
+                for _ in 0..REPEATS {
+                    let started = std::time::Instant::now();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    for _ in 0..SEQUENCES {
+                        // The chunks are dispatched back to back, with one
+                        // barrier after the last one: that is the whole
+                        // point of the split.
+                        for (chunk, (push, grid)) in pushes.iter().zip(&grids).enumerate() {
+                            unsafe {
+                                commands.bind(
+                                    ops.pipelines[Q4_K_PAIRS],
+                                    context.pipeline_layout,
+                                    &[bindings_list[chunk].descriptor_set],
+                                    bytemuck::cast_slice(push),
+                                );
+                                commands.dispatch(grid[0], grid[1], grid[2]);
+                            }
+                        }
+                        ops.barrier(&commands);
+                    }
+                    commands.submit_and_wait().unwrap();
+                    best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+                }
+                let actual = ops.read_f32(layout.output, outputs).unwrap().to_vec();
+                let identical = match &baseline {
+                    None => {
+                        baseline = Some(actual.clone());
+                        true
+                    }
+                    Some(baseline) => baseline
+                        .iter()
+                        .zip(actual.iter())
+                        .all(|(left, right)| left.to_bits() == right.to_bits()),
+                };
+                let micros = best / SEQUENCES as f64;
+                report.push(format!(
+                    "{name} ({chunks} dispatch(es)) {micros:.1}us ({:.0} GB/s){}",
+                    bytes as f64 / micros / 1.0e3,
+                    if identical { "" } else { " [DIFFERS]" },
+                ));
+            }
+            eprintln!("[pairs-split] {width}x{outputs}: {}", report.join(", "));
+            unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+        }
+    }
+
     /// Measure the same kernel with the weight in host memory and in device
     /// memory, so the basis of a probe's number is visible.
     #[test]
@@ -22310,7 +23300,7 @@ mod tests {
                 .unwrap();
             ops.write_f32(layout.scales, &vec![0.0; rows * width / 256])
                 .unwrap();
-            let (push, _) = matmul_rows_push(
+            let (push, row_grid) = matmul_rows_push(
                 layout.size,
                 &context.limits,
                 bindings,
@@ -22323,14 +23313,12 @@ mod tests {
                 width,
             )
             .unwrap();
-            // The row kernel gives one lane per output column; the
-            // cooperative kernel splits the block's reduction across eight
-            // lanes.
-            let mut kernels = vec![(
-                "row",
-                row_pipeline,
-                row_dispatch(outputs.div_ceil(64), rows, &context.limits).unwrap(),
-            )];
+            // The row kernel's workgroup size is format-specific: Q6_K packs
+            // four lanes per output column, so its production grid is
+            // columns/16 while the one-lane-per-column formats need
+            // columns/64. Reuse the grid `matmul_rows_push` returns instead
+            // of hardcoding one for every format.
+            let mut kernels = vec![("row", row_pipeline, row_grid)];
             if matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) {
                 let cooperative = if format == GpuWeightFormat::Q4_K {
                     Q4_K_MATMUL_COOPERATIVE
@@ -22364,6 +23352,53 @@ mod tests {
                     .unwrap(),
                 ));
             }
+            // Check every kernel's grid covers every output before timing it:
+            // an undersized grid leaves NaN in the untouched columns and a
+            // quarter-work benchmark would look faster for free.
+            let codes: Vec<u8> = (0..rows * width)
+                .map(|index| ((index * 37 + 11) % 251) as u8)
+                .collect();
+            let packed: Vec<f32> = codes
+                .chunks_exact(4)
+                .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+                .collect();
+            let live_scales: Vec<f32> = (0..rows * width / 256)
+                .map(|index| 0.25 + (index % 7) as f32 * 0.125)
+                .collect();
+            for (name, pipeline, grid) in &kernels {
+                ops.write_f32(layout.q8, &packed).unwrap();
+                ops.write_f32(layout.scales, &live_scales).unwrap();
+                ops.write_f32(layout.output, &vec![f32::NAN; rows * outputs])
+                    .unwrap();
+                let commands = TokenCommands::begin(context).unwrap();
+                unsafe {
+                    commands.bind(
+                        ops.pipelines[*pipeline],
+                        context.pipeline_layout,
+                        &[bindings.descriptor_set],
+                        bytemuck::cast_slice(&push),
+                    );
+                    commands.dispatch(grid[0], grid[1], grid[2]);
+                }
+                commands.submit_and_wait().unwrap();
+                let written = ops.read_f32(layout.output, rows * outputs).unwrap();
+                let finite = written.iter().filter(|value| value.is_finite()).count();
+                let nonzero = written.iter().filter(|value| **value != 0.0).count();
+                assert!(
+                    finite == written.len() && nonzero > 0,
+                    "[kquant-kernel] {} {format:?} {width}x{outputs} rows={rows} {name}: \
+                     grid {grid:?} did not write every output (finite {finite}/{}, nonzero {nonzero}, first {:?})",
+                    context.device_name(),
+                    written.len(),
+                    &written[..written.len().min(4)]
+                );
+            }
+            // Restore the zero activation the timing loop has always used so
+            // the numbers stay comparable with earlier runs.
+            ops.write_f32(layout.q8, &vec![0.0; rows * width / 4])
+                .unwrap();
+            ops.write_f32(layout.scales, &vec![0.0; rows * width / 256])
+                .unwrap();
             // The weight bytes the kernel reads: one block of `block_bytes`
             // per 256 elements of every output row.
             let bytes = width * outputs * block_bytes / 256;
@@ -22404,22 +23439,17 @@ mod tests {
             for (index, (name, _, _)) in kernels.iter().enumerate() {
                 times.push((name, best[index] / DISPATCHES as f64));
             }
-            // What the dispatcher picks for this shape. The rule is the
-            // shared one, so the label cannot drift from the code: a dense
-            // model (one that did not enable the paired kernels) takes the
-            // cooperative kernel for a single-row Q4_K/Q5_K projection and
-            // the row kernel for the rest.
-            let production = match kquant_decode_kernel(
-                context.device_name(),
-                format,
-                outputs,
-                rows,
-                /* paired_k */ false,
-            ) {
-                KquantDecodeKernel::Row => "row",
-                KquantDecodeKernel::Cooperative => "cooperative",
-                KquantDecodeKernel::Pairs => "pairs",
-            };
+            // What the dense dispatcher picks for this shape. Dense sessions
+            // opt in with `enable_dense_paired_k_quants`, so the production
+            // kernel is the dense rule, not the shared rule that predates
+            // the opt-in (on a measured device the latter labels a decode
+            // shape cooperative while the model actually runs pairs).
+            let production =
+                match dense_kquant_decode_kernel(context.device_name(), format, outputs, rows) {
+                    KquantDecodeKernel::Row => "row",
+                    KquantDecodeKernel::Cooperative => "cooperative",
+                    KquantDecodeKernel::Pairs => "pairs",
+                };
             let fastest = times
                 .iter()
                 .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
@@ -22453,6 +23483,7 @@ mod tests {
             (1024usize, 1024usize),
             (1024, 2048),
             (1024, 3072),
+            (1024, 3584),
             (1024, 4096),
             (3072, 1024),
             (256, 4096),
@@ -23217,6 +24248,601 @@ mod tests {
                 expected,
                 "{device}: {format:?} at {columns} columns, {rows} rows, paired_k={paired_k}"
             );
+        }
+    }
+
+    /// The dense pairs rule: which kernel a dense model that opted in runs.
+    ///
+    /// The table is the answer to the two measured devices (TODO-150 事实十四
+    /// and the NVIDIA shared-memory probe), so it is pinned here: each
+    /// measured device takes pairs for a single row from its measured floor
+    /// on, an unmeasured device gains nothing, and no format without a pairs
+    /// kernel ever reaches it. The `None` override makes this test independent
+    /// of any `RMI_GPU_KQUANT_DENSE_PAIRS` value in the process environment.
+    #[test]
+    fn the_dense_pairs_rule_is_the_table() {
+        use super::KquantDecodeKernel as K;
+        use super::{
+            default_dense_pairs_columns, dense_kquant_decode_kernel_with, GpuWeightFormat,
+        };
+        const UNMEASURED: &str = "Some Device Nobody Measured";
+        const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const UNIFIED: &str = "NVIDIA GB10";
+        const INTEGRATED: &str = "Intel(R) Graphics (MTL)";
+
+        // The measured discrete device.
+        for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q5_K] {
+            assert_eq!(
+                default_dense_pairs_columns(DISCRETE, format),
+                Some(256),
+                "{format:?}"
+            );
+            for columns in [256usize, 1024, 4096, 248320] {
+                assert_eq!(
+                    dense_kquant_decode_kernel_with(DISCRETE, format, columns, 1, None, None),
+                    K::Pairs,
+                    "{format:?} at {columns} columns"
+                );
+            }
+            // More than one row keeps the shared rule: the pairs kernel would
+            // pair the rows, and that path is the MoE model's.
+            assert_eq!(
+                dense_kquant_decode_kernel_with(DISCRETE, format, 1024, 4, None, None),
+                K::Row,
+                "{format:?} at four rows"
+            );
+        }
+
+        // The 3060 Ti Q6_K cell is intentionally absent until the corrected
+        // probe is run on that device.
+        assert_eq!(
+            default_dense_pairs_columns(DISCRETE, GpuWeightFormat::Q6_K),
+            None
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(DISCRETE, GpuWeightFormat::Q6_K, 1024, 1, None, None),
+            K::Row
+        );
+
+        // The measured unified-memory device: Q4_K from 256 columns; Q5_K
+        // from 1024 columns (narrow outputs stay on the shared rule); Q6_K
+        // keeps the row kernel because a single columns floor cannot express
+        // its input-width dependence on this device.
+        assert_eq!(
+            default_dense_pairs_columns(UNIFIED, GpuWeightFormat::Q4_K),
+            Some(256)
+        );
+        assert_eq!(
+            default_dense_pairs_columns(UNIFIED, GpuWeightFormat::Q5_K),
+            Some(2048)
+        );
+        assert_eq!(
+            default_dense_pairs_columns(UNIFIED, GpuWeightFormat::Q6_K),
+            Some(512)
+        );
+        for columns in [256usize, 1024, 4096, 248320] {
+            assert_eq!(
+                dense_kquant_decode_kernel_with(
+                    UNIFIED,
+                    GpuWeightFormat::Q4_K,
+                    columns,
+                    1,
+                    None,
+                    None
+                ),
+                K::Pairs,
+                "shared memory: Q4_K at {columns} columns"
+            );
+        }
+        assert_eq!(
+            dense_kquant_decode_kernel_with(UNIFIED, GpuWeightFormat::Q5_K, 1024, 1, None, None),
+            K::Cooperative,
+            "shared memory: Q5_K at 1024 columns stays cooperative"
+        );
+        for columns in [2048usize, 4096, 248320] {
+            assert_eq!(
+                dense_kquant_decode_kernel_with(
+                    UNIFIED,
+                    GpuWeightFormat::Q5_K,
+                    columns,
+                    1,
+                    None,
+                    None
+                ),
+                K::Pairs,
+                "shared memory: Q5_K at {columns} columns"
+            );
+        }
+        for columns in [512usize, 1024, 4096, 248320] {
+            assert_eq!(
+                dense_kquant_decode_kernel_with(
+                    UNIFIED,
+                    GpuWeightFormat::Q6_K,
+                    columns,
+                    1,
+                    None,
+                    None
+                ),
+                K::Pairs,
+                "shared memory: Q6_K at {columns} columns"
+            );
+        }
+        assert_eq!(
+            dense_kquant_decode_kernel_with(UNIFIED, GpuWeightFormat::Q6_K, 256, 1, None, None),
+            K::Row,
+            "shared memory: Q6_K at 256 columns keeps the row kernel"
+        );
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert_eq!(
+                dense_kquant_decode_kernel_with(UNIFIED, format, 1024, 4, None, None),
+                K::Row,
+                "shared memory: {format:?} at four rows"
+            );
+        }
+
+        // The formats without a pairs kernel keep the shared rule.
+        for format in [GpuWeightFormat::Q2_K, GpuWeightFormat::Q3_K] {
+            assert_eq!(default_dense_pairs_columns(DISCRETE, format), None);
+            assert_eq!(
+                dense_kquant_decode_kernel_with(DISCRETE, format, 1024, 1, None, None),
+                K::Row,
+                "{format:?}"
+            );
+        }
+
+        // A device that was not measured gains nothing: the shared rule
+        // never picks pairs for a dense model.
+        for device in [UNMEASURED, INTEGRATED] {
+            for format in [
+                GpuWeightFormat::Q4_K,
+                GpuWeightFormat::Q5_K,
+                GpuWeightFormat::Q6_K,
+            ] {
+                assert_eq!(default_dense_pairs_columns(device, format), None);
+                assert_ne!(
+                    dense_kquant_decode_kernel_with(device, format, 1024, 1, None, None),
+                    K::Pairs,
+                    "{device}: {format:?}"
+                );
+            }
+        }
+    }
+
+    /// The dense pairs override is a separate axis from the measured table.
+    ///
+    /// `RMI_GPU_KQUANT_DENSE_PAIRS=0|1` must beat the table for formats that
+    /// have a pairs kernel, and must still leave formats without one on the
+    /// shared rule. An unknown value falls back to the table.
+    #[test]
+    fn the_dense_pairs_override_keeps_the_format_whitelist() {
+        use super::KquantDecodeKernel as K;
+        use super::{dense_kquant_decode_kernel_with, dense_pairs_override_value, GpuWeightFormat};
+        const DISCRETE: &str = "NVIDIA GeForce RTX 3060 Ti";
+        const UNIFIED: &str = "NVIDIA GB10";
+        const UNMEASURED: &str = "Some Device Nobody Measured";
+
+        assert_eq!(dense_pairs_override_value(None), None);
+        assert_eq!(dense_pairs_override_value(Some("0")), Some(false));
+        assert_eq!(dense_pairs_override_value(Some("1")), Some(true));
+        assert_eq!(dense_pairs_override_value(Some("")), None);
+        assert_eq!(dense_pairs_override_value(Some("false")), None);
+        assert_eq!(dense_pairs_override_value(Some("2")), None);
+
+        // On a measured device the override can turn pairs off even when
+        // the table would select it.
+        assert_eq!(
+            dense_kquant_decode_kernel_with(DISCRETE, GpuWeightFormat::Q4_K, 1024, 1, None, None),
+            K::Pairs
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1024,
+                1,
+                Some(false),
+                None
+            ),
+            K::Cooperative
+        );
+        // On an unmeasured device the override can turn pairs on; the
+        // rules still give the same shared kernel when forced off.
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                UNMEASURED,
+                GpuWeightFormat::Q6_K,
+                1024,
+                1,
+                Some(true),
+                None
+            ),
+            K::Pairs
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                UNMEASURED,
+                GpuWeightFormat::Q6_K,
+                1024,
+                1,
+                Some(false),
+                None
+            ),
+            K::Row
+        );
+        // On the shared-memory device, forcing pairs overrides the Q5_K
+        // 256-column table cell
+        // and the Q6_K row default.
+        assert_eq!(
+            dense_kquant_decode_kernel_with(UNIFIED, GpuWeightFormat::Q5_K, 256, 1, None, None),
+            K::Cooperative
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                UNIFIED,
+                GpuWeightFormat::Q5_K,
+                256,
+                1,
+                Some(true),
+                None
+            ),
+            K::Pairs
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                UNIFIED,
+                GpuWeightFormat::Q6_K,
+                1024,
+                1,
+                Some(true),
+                None
+            ),
+            K::Pairs
+        );
+        // Formats without a pairs pipeline never become pairs, even when
+        // the override is 1.
+        for format in [GpuWeightFormat::Q2_K, GpuWeightFormat::Q3_K] {
+            assert_ne!(
+                dense_kquant_decode_kernel_with(DISCRETE, format, 1024, 1, Some(true), None),
+                K::Pairs,
+                "{format:?}"
+            );
+        }
+
+        // **The two switches have a fixed precedence.** The cooperative
+        // switch makes the dense table step aside, so the old row /
+        // cooperative comparison still measures those two kernels:
+        //
+        // * the cooperative switch alone: row or cooperative, never pairs;
+        // * the dense switch alone: pairs (1) or the shared table (0);
+        // * both: the dense switch wins.
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1024,
+                1,
+                None,
+                Some(false)
+            ),
+            K::Row,
+            "the cooperative switch at 0 keeps the row kernel"
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1024,
+                1,
+                None,
+                Some(true)
+            ),
+            K::Cooperative,
+            "the cooperative switch at 1 keeps the cooperative kernel"
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                DISCRETE,
+                GpuWeightFormat::Q4_K,
+                1024,
+                1,
+                Some(true),
+                Some(false)
+            ),
+            K::Pairs,
+            "the dense switch wins over the cooperative one"
+        );
+        assert_eq!(
+            dense_kquant_decode_kernel_with(DISCRETE, GpuWeightFormat::Q4_K, 1024, 1, Some(false), Some(true)),
+            K::Cooperative,
+            "the dense switch at 0 leaves the shared rule, which the cooperative switch still drives"
+        );
+        // The shared-memory device's Q6_K cell is 512 columns: with the
+        // cooperative switch set, the table steps aside there too.
+        assert_eq!(
+            dense_kquant_decode_kernel_with(
+                UNIFIED,
+                GpuWeightFormat::Q6_K,
+                1024,
+                1,
+                None,
+                Some(false)
+            ),
+            K::Row
+        );
+    }
+
+    /// The dense opt-in really reaches the pairs kernel.
+    ///
+    /// This test forces the rule to each side through the test-only override
+    /// so it exercises both kernels on any device (including unmeasured
+    /// ones), watches the dispatcher's actual bind, and asserts the two
+    /// pipelines differ. The expected pipelines are the kernel constants,
+    /// not a second copy of the selection logic.
+    #[test]
+    #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
+    fn the_dense_opt_in_selects_the_pairs_kernel() {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(dispatch_log_enabled());
+        const WIDTH: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        let device = context.device_name();
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let pair_pipeline = match format {
+                GpuWeightFormat::Q4_K => Q4_K_PAIRS,
+                GpuWeightFormat::Q5_K => Q5_K_PAIRS,
+                _ => Q6_K_PAIRS,
+            };
+            for outputs in [256usize, 1024, 4096] {
+                let (_, _, row_pipeline) = format.layout();
+                // The expected shared kernel is computed with the
+                // cooperative switch **not** read, so the test does not
+                // depend on the environment of the machine running it.
+                let shared_pipeline = match super::kquant_decode_kernel_with(
+                    device, format, outputs, 1, /* paired_k */ false,
+                    /* cooperative override */ None,
+                ) {
+                    super::KquantDecodeKernel::Row => row_pipeline,
+                    super::KquantDecodeKernel::Cooperative => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_MATMUL_COOPERATIVE
+                        } else {
+                            Q5_K_MATMUL_COOPERATIVE
+                        }
+                    }
+                    super::KquantDecodeKernel::Pairs => {
+                        panic!("the shared rule never selects pairs")
+                    }
+                };
+                assert_ne!(
+                    shared_pipeline, pair_pipeline,
+                    "{format:?} at {outputs} columns: the two arms are the same kernel"
+                );
+                let weight = super::synthetic_weight(format, WIDTH, outputs);
+                let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                for (override_value, expected) in
+                    [(Some(true), pair_pipeline), (Some(false), shared_pipeline)]
+                {
+                    let layout = BatchedLinearLayout::new(1, WIDTH, outputs).unwrap();
+                    let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                    ops.enable_dense_paired_k_quants();
+                    ops.set_dense_pairs_override_for_test(override_value);
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    // The kernel only reads the activation, and the routing does
+                    // not depend on its values.
+                    ops.write_f32(layout.q8, &vec![0.0; WIDTH / 4]).unwrap();
+                    ops.write_f32(layout.scales, &vec![0.0; WIDTH / 32])
+                        .unwrap();
+                    let (push, grid) = matmul_rows_push(
+                        layout.size,
+                        &context.limits,
+                        bindings,
+                        layout.q8,
+                        layout.scales,
+                        None,
+                        &[(layout.output, outputs, outputs * 4)],
+                        WIDTH,
+                        1,
+                        WIDTH,
+                    )
+                    .unwrap();
+                    dispatch_log_reset();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    ops.record_linear_dispatch(&commands, row_pipeline, bindings, &push, grid);
+                    commands.submit_and_wait().unwrap();
+                    assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+                    let chosen = DISPATCH_LOG[0].load(Relaxed) as usize;
+                    assert_eq!(
+                        chosen, expected,
+                        "{format:?} at {outputs} columns with override {override_value:?} runs {}, not {}",
+                        OPERATOR_SHADER_NAMES[chosen], OPERATOR_SHADER_NAMES[expected]
+                    );
+                    assert_eq!(
+                        ops.last_dispatched_shader(),
+                        expected,
+                        "the linear dispatcher did not bind the recorded pipeline"
+                    );
+                }
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
+        }
+    }
+
+    /// The dense single-row pairs dispatch against the kernel the dense
+    /// decode path runs today.
+    ///
+    /// The pairs kernel keeps the per-slot kernel's F32 order (`kquant_parity`
+    /// pins it, and the routed path has a device test for it), but the dense
+    /// decode path runs the **cooperative** kernel today, and that is a
+    /// different transcription. So the gate for letting a dense model reach
+    /// the pairs kernel is this comparison, not the routed one.
+    ///
+    /// Two things this test does that the earlier version did not:
+    ///
+    /// * **The two arms are forced onto different kernels.** The test-only
+    ///   override picks the shared kernel for one arm and the pairs kernel
+    ///   for the other, and the test reads back the shader the dispatcher
+    ///   actually bound and asserts the two differ. Before, the second arm
+    ///   merely *asked* for the pairs kernel, so on a device whose table has
+    ///   no entry both arms ran the shared kernel and the comparison passed
+    ///   without ever running pairs.
+    /// * **The formats are scoped.** Q4_K and Q5_K must agree **bit for
+    ///   bit** -- those are the formats the measured tables enable. Q6_K is
+    ///   not enabled anywhere, and it does not have to: on some vendors'
+    ///   compilers (Apple's MoltenVK) the pairs kernel and the row kernel
+    ///   differ in the last bits, because the two transcriptions round the
+    ///   block scale differently. Q6_K is therefore compared with a
+    ///   tolerance and its worst difference is printed, not asserted away.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn the_dense_pairs_kernel_matches_the_shared_kernel_bit_for_bit() {
+        use super::*;
+        const WIDTH: usize = 1024;
+        let context = crate::vulkan::leaked_test_context();
+        let device = context.device_name();
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            let (_, _, row_pipeline) = format.layout();
+            let pair_pipeline = match format {
+                GpuWeightFormat::Q4_K => Q4_K_PAIRS,
+                GpuWeightFormat::Q5_K => Q5_K_PAIRS,
+                _ => Q6_K_PAIRS,
+            };
+            for outputs in [256usize, 1024, 4096] {
+                // The expected shared kernel is computed with the
+                // cooperative switch **not** read, so the test does not
+                // depend on the environment of the machine running it.
+                let shared_pipeline = match super::kquant_decode_kernel_with(
+                    device, format, outputs, 1, /* paired_k */ false,
+                    /* cooperative override */ None,
+                ) {
+                    super::KquantDecodeKernel::Row => row_pipeline,
+                    super::KquantDecodeKernel::Cooperative => {
+                        if format == GpuWeightFormat::Q4_K {
+                            Q4_K_MATMUL_COOPERATIVE
+                        } else {
+                            Q5_K_MATMUL_COOPERATIVE
+                        }
+                    }
+                    super::KquantDecodeKernel::Pairs => {
+                        panic!("the shared rule never selects pairs")
+                    }
+                };
+                assert_ne!(
+                    shared_pipeline, pair_pipeline,
+                    "{format:?} {WIDTH}x{outputs}: the two arms are the same kernel"
+                );
+                let weight = super::synthetic_weight(format, WIDTH, outputs);
+                let buffer = unsafe { context.upload_device_static(&weight) }.unwrap();
+                let values: Vec<f32> = (0..WIDTH)
+                    .map(|index| ((index * 29 % 251) as f32 - 125.0) / 97.0)
+                    .collect();
+                let mut arms: Vec<Vec<f32>> = Vec::new();
+                let mut shaders: Vec<usize> = Vec::new();
+                for (paired, override_value) in [(false, Some(false)), (true, Some(true))] {
+                    let layout = BatchedLinearLayout::new(1, WIDTH, outputs).unwrap();
+                    let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+                    ops.enable_dense_paired_k_quants();
+                    ops.set_dense_pairs_override_for_test(override_value);
+                    let bindings = ops.bind_weight_buffers(&[buffer], &[format]).unwrap();
+                    ops.write_f32(layout.input, &values).unwrap();
+                    ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+                        .unwrap();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    ops.record_weight_matmul_rows(
+                        &commands,
+                        bindings,
+                        layout.input,
+                        layout.q8,
+                        layout.scales,
+                        layout.sums,
+                        layout.q8,
+                        layout.scales,
+                        &[(layout.output, outputs, outputs * 4)],
+                        WIDTH,
+                        1,
+                        WIDTH,
+                    )
+                    .unwrap();
+                    commands.submit_and_wait().unwrap();
+                    let actual = ops.last_dispatched_shader();
+                    let expected = if paired {
+                        pair_pipeline
+                    } else {
+                        shared_pipeline
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "{format:?} {WIDTH}x{outputs} arm paired={paired} bound {}, expected {}",
+                        OPERATOR_SHADER_NAMES[actual], OPERATOR_SHADER_NAMES[expected]
+                    );
+                    shaders.push(actual);
+                    arms.push(ops.read_f32(layout.output, outputs).unwrap().to_vec());
+                }
+                assert_ne!(
+                    shaders[0], shaders[1],
+                    "{format:?} {WIDTH}x{outputs}: both arms bound the same shader {}",
+                    OPERATOR_SHADER_NAMES[shaders[0]]
+                );
+                let (shared, paired) = (&arms[0], &arms[1]);
+                // The arms have to have computed something: an all-zero
+                // output would make the bit comparison below vacuous.
+                assert!(
+                    shared.iter().all(|value| value.is_finite())
+                        && shared.iter().any(|value| *value != 0.0),
+                    "{format:?} {WIDTH}x{outputs}: the shared kernel wrote nothing"
+                );
+                assert!(
+                    paired.iter().all(|value| value.is_finite()),
+                    "{format:?} {WIDTH}x{outputs}: the pairs kernel left NaN/unwritten outputs"
+                );
+                let first_bad = shared
+                    .iter()
+                    .zip(paired.iter())
+                    .position(|(a, b)| a.to_bits() != b.to_bits());
+                match format {
+                    // The formats the measured tables enable: the same bits.
+                    GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => assert_eq!(
+                        first_bad, None,
+                        "{format:?} {WIDTH}x{outputs}: the pairs kernel differs at {:?}                      (shared {} / paired {})",
+                        first_bad.map(|index| (index, shared[index], paired[index])),
+                        first_bad.map(|index| shared[index]).unwrap_or(0.0),
+                        first_bad.map(|index| paired[index]).unwrap_or(0.0),
+                    ),
+                    // Q6_K is not enabled by any table: it is allowed to
+                    // differ in the last bits, and the worst difference is
+                    // reported so a regression is still visible.
+                    GpuWeightFormat::Q6_K => {
+                        let worst = shared
+                            .iter()
+                            .zip(paired.iter())
+                            .map(|(a, b)| (a - b).abs() / a.abs().max(1e-6))
+                            .fold(0.0f32, f32::max);
+                        eprintln!(
+                            "[dense-pairs] Q6_K {WIDTH}x{outputs}: worst relative difference {worst:.3e} \
+                             (bit differences at {:?})",
+                            first_bad
+                        );
+                        assert!(
+                            worst < 1e-4,
+                            "{format:?} {WIDTH}x{outputs}: the pairs kernel differs by {worst:.3e} relative"
+                        );
+                    }
+                    _ => unreachable!("the arms only cover the K-quant formats"),
+                }
+                unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+            }
         }
     }
 
@@ -24614,6 +26240,68 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_tiled_q8_0_weight_only_matches_row_kernel() {
+        use super::{synthetic_weight, BatchedLinearRuntime, GpuMatmulMode, GpuWeightFormat};
+        let context = crate::vulkan::leaked_test_context();
+        let n_in = 352;
+        let widths = [65, 33, 11];
+        let weights = widths.map(|width| synthetic_weight(GpuWeightFormat::Q8_0, n_in, width));
+        let spec = GpuWeightFormat::Q8_0.with_mode(GpuMatmulMode::WeightOnly);
+        let projections =
+            std::array::from_fn::<_, 3, _>(|i| (weights[i].as_slice(), spec, n_in, widths[i]));
+        let mut runtime =
+            BatchedLinearRuntime::with_output_slots(context, 33, n_in, 65, 8, 3).unwrap();
+        for rows in [7, 16, 33] {
+            let input: Vec<_> = (0..rows * n_in)
+                .map(|i| ((i * 53 % 197) as f32 - 98.0) / 41.0)
+                .collect();
+            let mut expected = widths.map(|width| vec![f32::NAN; rows * width]);
+            let mut actual = expected.clone();
+            runtime.ops.tiled_q8_0_weight_only = false;
+            runtime
+                .matmul_rows_group(
+                    &projections,
+                    &input,
+                    rows,
+                    &mut expected.each_mut().map(Vec::as_mut_slice),
+                    None,
+                )
+                .unwrap();
+            runtime.enable_tiled_q8_0_weight_only();
+            assert!(
+                runtime.ops.tiled_q8_0_weight_only,
+                "tiled kernel unavailable"
+            );
+            runtime
+                .matmul_rows_group(
+                    &projections,
+                    &input,
+                    rows,
+                    &mut actual.each_mut().map(Vec::as_mut_slice),
+                    None,
+                )
+                .unwrap();
+            for (actual, expected) in actual.iter().zip(&expected) {
+                let (error, reference) = actual.iter().zip(expected).fold(
+                    (0.0_f64, 0.0_f64),
+                    |(error, reference), (&actual, &expected)| {
+                        let delta = f64::from(actual) - f64::from(expected);
+                        (
+                            error + delta * delta,
+                            reference + f64::from(expected).powi(2),
+                        )
+                    },
+                );
+                assert!(
+                    (error / reference).sqrt() < 1e-5,
+                    "rows={rows}, error={error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f32_group_keeps_single_projection_semantics() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
         let context = crate::vulkan::leaked_test_context();
@@ -25596,6 +27284,34 @@ mod tests {
 
     /// The tiled weight-only kernel is one of the table's pipelines.
     ///
+    #[test]
+    fn only_optional_weight_tiles_can_substitute_a_failed_pipeline() {
+        use super::*;
+        let reject = |shader: &[u8]| {
+            if shader == ATTENTION_SCORES_SHADER {
+                Ok(vk::Pipeline::null())
+            } else {
+                Err(VulkanError::OutOfMemory)
+            }
+        };
+        for index in [Q4_K_WEIGHT_ONLY_TILED, Q8_0_WEIGHT_ONLY_TILED] {
+            let shader = OPERATOR_SHADERS[index];
+            assert!(!compile_operator(index, shader, reject).unwrap().1);
+            assert!(
+                !compile_operator(index, ATTENTION_SCORES_SHADER, reject)
+                    .unwrap()
+                    .1
+            );
+            assert!(
+                compile_operator(index, shader, |_| Ok(vk::Pipeline::null()))
+                    .unwrap()
+                    .1
+            );
+            assert!(compile_operator(index, shader, |_| Err(VulkanError::OutOfMemory)).is_err());
+        }
+        assert!(compile_operator(WEIGHT_ONLY_MATMUL, WEIGHT_ONLY_MATMUL_SHADER, reject).is_err());
+    }
+
     /// The pipeline number is the table index, so the ordered trace can
     /// name the tiled dispatch and the aggregate counters can keep
     /// indexing the logical operator it replaces.
@@ -25609,6 +27325,10 @@ mod tests {
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q4_K_WEIGHT_ONLY_TILED],
             "q4_k_weight_only_tiled"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q8_0_WEIGHT_ONLY_TILED],
+            "q8_0_weight_only_tiled"
         );
         // The operators that came after the tiled kernel are appended, so
         // the trace tells it apart from the ordinary weight-only kernel by
@@ -25664,7 +27384,23 @@ mod tests {
             Q5_K_MATMUL_COOPERATIVE_DIRECT,
             Q4_K_MATMUL_COOPERATIVE_DIRECT + 1
         );
-        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 3);
+        assert_eq!(Q5_K_MATMUL_COOPERATIVE_DIRECT, OPERATOR_SHADERS.len() - 5);
+        // The tiled weight-only Q8_0 kernel and the compact online attention
+        // kernel are appended after the cooperative K-quant kernels, the
+        // cooperative matrix multiply and the narrow convolution tile, so
+        // they are the tail of the table.
+        assert_eq!(Q8_0_WEIGHT_ONLY_TILED, CONV3D_TILED_SMALL + 1);
+        assert_eq!(Q8_0_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 2);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q8_0_WEIGHT_ONLY_TILED],
+            "q8_0_weight_only_tiled"
+        );
+        assert_eq!(ATTENTION_ONLINE_COMPACT, Q8_0_WEIGHT_ONLY_TILED + 1);
+        assert_eq!(ATTENTION_ONLINE_COMPACT, OPERATOR_SHADERS.len() - 1);
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_COMPACT],
+            "attention_online_compact"
+        );
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q4_K_MATMUL_COOPERATIVE_DIRECT],
             "q4_k_matmul_cooperative_direct"
@@ -25673,18 +27409,22 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q5_K_MATMUL_COOPERATIVE_DIRECT],
             "q5_k_matmul_cooperative_direct"
         );
-        // The cooperative matrix multiply is the last operator: it is
-        // hand-assembled SPIR-V, because the GLSL compiler does not
-        // implement the extension it needs.
+        // The cooperative matrix multiply is hand-assembled SPIR-V, because
+        // the GLSL compiler does not implement the extension it needs; the
+        // narrow convolution tile and the compact attention kernel follow it
+        // at the tail.
         assert_eq!(
             ATTENTION_ONLINE_MULTI_F16,
             Q4_K_MATMUL_COOPERATIVE_DIRECT - 1
         );
         assert_eq!(COOP_GEMM_F16, Q5_K_MATMUL_COOPERATIVE_DIRECT + 1);
         // The cooperative matrix multiply is not the last operator any more:
-        // the narrow convolution tile follows it.
+        // the narrow convolution tile and the compact attention kernel follow it.
         assert_eq!(COOP_GEMM_F16, CONV3D_TILED_SMALL - 1);
-        assert_eq!(CONV3D_TILED_SMALL, OPERATOR_SHADERS.len() - 1);
+        // The narrow convolution tile and the two kernels appended after it
+        // are the tail of the table.
+        assert_eq!(CONV3D_TILED_SMALL, OPERATOR_SHADERS.len() - 3);
+        assert_eq!(Q8_0_WEIGHT_ONLY_TILED, OPERATOR_SHADERS.len() - 2);
         assert_eq!(OPERATOR_SHADER_NAMES[COOP_GEMM_F16], "coop_gemm_f16");
         // The narrow convolution tile is its own pipeline: the wide tile
         // would compute output channels the convolution does not want.
@@ -25785,7 +27525,7 @@ mod tests {
             let (old_pipeline, new_pipeline, column_tile, row_tile) = if mode
                 == GpuMatmulMode::WeightOnly
             {
-                (WEIGHT_ONLY_MATMUL, F16_WEIGHT_ONLY_TILED, 64, 32)
+                (WEIGHT_ONLY_MATMUL, F16_WEIGHT_ONLY_TILED, 64, 64)
             } else {
                 // Exercise the 16-stream contract even on a non-NEON test host.
                 old_push[1] = 2;
@@ -27500,7 +29240,7 @@ mod tests {
             ops.enable_native_activations();
             let start = ops.recorded_dispatch_count();
             ops.record_shared_input_projections(
-                &commands, input, q8, scales, sums, WIDTH, ROWS, groups,
+                &commands, input, q8, scales, sums, q8, scales, WIDTH, ROWS, groups,
             )
             .unwrap();
             assert_eq!(ops.recorded_dispatch_count() - start, dispatches);

@@ -6,6 +6,7 @@ use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
 use rust_model_inference::models::embeddinggemma2::{self, TextGgufFlavor};
+use rust_model_inference::models::qwen3::asr::model::open_bundled_audio_source;
 use rust_model_inference::models::qwen3::embedding::print_embedding;
 use rust_model_inference::models::{motubrain2, unlimited_svg};
 use rust_model_inference::open_model_source;
@@ -164,7 +165,7 @@ enum AudioRoute {
     Multimodal,
 }
 
-fn dispatch_audio_arch(arch: &str) -> Result<AudioRoute, String> {
+fn dispatch_audio_arch(arch: &str, audio_only_qwen3a: bool) -> Result<AudioRoute, String> {
     match arch {
         // qwen3 covers Fun-ASR-Nano (qwen3-0.6b LLM + funasr encoder mmproj);
         // qwen3vl covers Qwen3-Audio ASR; qwen2 covers VibeVoice ASR;
@@ -178,12 +179,49 @@ fn dispatch_audio_arch(arch: &str) -> Result<AudioRoute, String> {
         | "cohere_asr_v2"
         | "funasr_nano"
         | "hy_v3" => Ok(AudioRoute::Asr),
-        "qwen2vl" | "qwen3vlmoe" => Ok(AudioRoute::Multimodal),
+        // A qwen3vlmoe decoder with an audio-only qwen3a mmproj is
+        // Search-ASR. A full Qwen3-Omni mmproj also carries the vision tower,
+        // so it is not forced into the ASR entry; its own multimodal path
+        // decides which media it accepts.
+        "qwen3vlmoe" if audio_only_qwen3a => Ok(AudioRoute::Asr),
+        "qwen3vlmoe" => Ok(AudioRoute::Multimodal),
+        "qwen2vl" => Ok(AudioRoute::Multimodal),
         "gemma4" => Ok(AudioRoute::Gemma4),
         _ => Err(format!(
             "--audio is not supported for architecture {arch:?}"
         )),
     }
+}
+
+/// True when the projector is the audio-only Qwen3A tower used by
+/// Search-ASR, as opposed to a full Qwen3-Omni mmproj that also has vision.
+fn is_audio_only_qwen3a(source: &dyn TensorSource) -> bool {
+    matches!(
+        source.metadata("clip.has_audio_encoder"),
+        Some(MetaValue::Bool(true))
+    ) && matches!(
+        source.metadata("clip.audio.projector_type"),
+        Some(MetaValue::String(value)) if value == "qwen3a"
+    ) && !matches!(
+        source.metadata("clip.has_vision_encoder"),
+        Some(MetaValue::Bool(true))
+    )
+}
+
+fn qwen3vlmoe_has_audio_only_qwen3a(
+    model_path: &Path,
+    explicit_mmproj: Option<&Path>,
+) -> Result<bool, String> {
+    let source: Arc<dyn TensorSource> = match explicit_mmproj {
+        Some(path) => Arc::from(
+            open_model_source(path, ComponentRole::Mmproj).map_err(|error| error.to_string())?,
+        ),
+        None => match open_bundled_audio_source(model_path)? {
+            Some(source) => source,
+            None => return Ok(false),
+        },
+    };
+    Ok(is_audio_only_qwen3a(source.as_ref()))
 }
 
 fn validate_audio_route(route: AudioRoute, has_image: bool) -> Result<(), String> {
@@ -228,6 +266,7 @@ fn main() {
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nKreflux-Reward-9B (the Rerank mode summary above describes the legacy Jina/Qwen3 normalization): --model <Kreflux-Reward-9B-*.gguf> --rerank --rerank-query <PROMPT> --rerank-doc <RESPONSE> [--rerank-doc ...] [--rerank-max-tokens N] [--compute cpu|auto|vulkan] | text-only scalar reward scoring; relevance_score is the raw reward logit; --rerank-instruction, --thinking, --mmproj, --embedding, JEV and non-F32 KV are rejected; see docs/usage/kreflux-reward-9b.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
+        println!("MiniMax-H3 --model <first.gguf> (--prompt <text> [--image <first>] [--reference <last>] | --video-request <file.json|->) --out <video.mp4> [--steps N --video-frames N --allow-short-video --width W --height H --seed N]");
         println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("MiniCPM-o 4.5 speech: --model <language.gguf> --tts-model <tts.gguf> --tts-mmproj <token2wav-gguf directory> [--audio-mmproj <audio.gguf> [--ref-audio voice.wav]] [--mmproj <vision.gguf>]");
         println!("  Read with --tts --prompt TEXT --out speech.wav, answer with --prompt TEXT [--audio WAV] --out reply.wav, or use --duplex with --audio-mmproj for JSONL.");
@@ -300,7 +339,13 @@ fn main() {
         return;
     }
     let mut source = if options.model.is_file() {
-        open_model_source(&options.model, ComponentRole::Llm).ok()
+        // A video model is selected by its GGUF architecture. Preserve split
+        // loader errors before the generic Astronex flag validation runs.
+        if options.astronex_frames.is_some() && !options.astronex {
+            Some(open_or_exit(&options.model, ComponentRole::Llm))
+        } else {
+            open_model_source(&options.model, ComponentRole::Llm).ok()
+        }
     } else {
         None
     };
@@ -454,6 +499,18 @@ fn main() {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
     let n_threads = app::resolve_thread_count(options.threads, available_threads);
+    if source
+        .as_deref()
+        .is_some_and(rust_model_inference::models::diffusion::minimax_h3::matches_model)
+    {
+        app::init_rayon_global_pool(n_threads);
+        app::run_or_exit(app::audio_video::run_cli(
+            Arc::from(source.expect("checked video source")),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
     if options.video_request.is_some() {
         let source = source.unwrap_or_else(|| open_or_exit(&options.model, ComponentRole::Llm));
         app::init_rayon_global_pool(n_threads);
@@ -1608,7 +1665,15 @@ fn main() {
     }
 
     if audio.is_some() {
-        let route = dispatch_audio_arch(&arch).unwrap_or_else(|error| {
+        let audio_only_qwen3a = if arch == "qwen3vlmoe" {
+            qwen3vlmoe_has_audio_only_qwen3a(model_path, explicit_mmproj).unwrap_or_else(|error| {
+                eprintln!("Inference error: {error}");
+                std::process::exit(1);
+            })
+        } else {
+            false
+        };
+        let route = dispatch_audio_arch(&arch, audio_only_qwen3a).unwrap_or_else(|error| {
             eprintln!("Inference error: {error}");
             std::process::exit(1);
         });
@@ -2200,19 +2265,88 @@ mod tests {
 
     #[test]
     fn architecture_aware_audio_dispatch_preserves_asr() {
-        assert_eq!(dispatch_audio_arch("funasr_nano").unwrap(), AudioRoute::Asr);
-        assert_eq!(dispatch_audio_arch("qwen3vl").unwrap(), AudioRoute::Asr);
-        assert_eq!(dispatch_audio_arch("hy_v3").unwrap(), AudioRoute::Asr);
         assert_eq!(
-            dispatch_audio_arch("audio8_asr_infinite").unwrap(),
+            dispatch_audio_arch("funasr_nano", false).unwrap(),
             AudioRoute::Asr
         );
         assert_eq!(
-            dispatch_audio_arch("cohere_asr_v2").unwrap(),
+            dispatch_audio_arch("qwen3vl", false).unwrap(),
             AudioRoute::Asr
         );
-        assert_eq!(dispatch_audio_arch("gemma4").unwrap(), AudioRoute::Gemma4);
-        assert!(dispatch_audio_arch("llama").is_err());
+        assert_eq!(
+            dispatch_audio_arch("cohere_asr_v2", false).unwrap(),
+            AudioRoute::Asr
+        );
+        assert_eq!(
+            dispatch_audio_arch("qwen3vlmoe", true).unwrap(),
+            AudioRoute::Asr
+        );
+        assert_eq!(
+            dispatch_audio_arch("qwen3vlmoe", false).unwrap(),
+            AudioRoute::Multimodal
+        );
+        assert_eq!(
+            dispatch_audio_arch("hy_v3", false).unwrap(),
+            AudioRoute::Asr
+        );
+        assert_eq!(
+            dispatch_audio_arch("audio8_asr_infinite", false).unwrap(),
+            AudioRoute::Asr
+        );
+        assert_eq!(
+            dispatch_audio_arch("gemma4", false).unwrap(),
+            AudioRoute::Gemma4
+        );
+        assert!(dispatch_audio_arch("llama", false).is_err());
+    }
+
+    struct MetadataSource(Vec<(&'static str, MetaValue)>);
+
+    impl TensorSource for MetadataSource {
+        fn metadata(&self, key: &str) -> Option<&MetaValue> {
+            self.0
+                .iter()
+                .find_map(|(name, value)| (*name == key).then_some(value))
+        }
+
+        fn tensor_info(&self, _name: &str) -> Option<&rust_model_inference::TensorInfo> {
+            None
+        }
+
+        fn tensor_slice(&self, _name: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn only_audio_only_qwen3a_selects_search_asr() {
+        let audio_only = MetadataSource(vec![
+            ("clip.has_audio_encoder", MetaValue::Bool(true)),
+            (
+                "clip.audio.projector_type",
+                MetaValue::String("qwen3a".into()),
+            ),
+        ]);
+        assert!(is_audio_only_qwen3a(&audio_only));
+
+        let full_omni = MetadataSource(vec![
+            ("clip.has_audio_encoder", MetaValue::Bool(true)),
+            ("clip.has_vision_encoder", MetaValue::Bool(true)),
+            (
+                "clip.audio.projector_type",
+                MetaValue::String("qwen3a".into()),
+            ),
+        ]);
+        assert!(!is_audio_only_qwen3a(&full_omni));
+
+        let vision_only = MetadataSource(vec![
+            ("clip.has_vision_encoder", MetaValue::Bool(true)),
+            (
+                "clip.audio.projector_type",
+                MetaValue::String("qwen3vl_merger".into()),
+            ),
+        ]);
+        assert!(!is_audio_only_qwen3a(&vision_only));
     }
 
     #[test]

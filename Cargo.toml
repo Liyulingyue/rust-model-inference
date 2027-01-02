@@ -37,6 +37,14 @@ parity-trace = []
 # Reproduce ggml's f16-accumulating NEON dot bit for bit instead of
 # accumulating in f32. Off by default: see TODO-025. The f16 *storage* is
 # unaffected either way -- this only picks the accumulator width.
+#
+# This feature does NOT require the consumer to pass
+# `-C target-feature=+fp16`: the assembly that needs it (`fmla .8h`) carries
+# its own `#[target_feature(enable = "fp16")]`, so the crate builds for
+# aarch64 with no FP16 flag at all. That matters, because a crate-wide
+# `+fp16` also turns `is_aarch64_feature_detected!("fp16")` into a constant
+# `true`, and the runtime guard that keeps the half-precision paths off CPUs
+# without FEAT_ASIMDHP has to stay a runtime guard. See `src/ops/capability.rs`.
 ggml-f16-dot-parity = []
 vulkan = ["dep:ash", "dep:raw-window-handle"]
 wgpu = ["dep:wgpu"]
