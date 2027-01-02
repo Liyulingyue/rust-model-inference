@@ -948,6 +948,33 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       shortconv 最后。
 - [ ] **Q8_0 与 Q8_K 量化路径按需量化（消除冗余计算，保留两份 buffer）** — dispatch 按 layer 权重格式，省一次量化 pass
 - [ ] **Qwen3.5：借用权重与 FFN gate/up 输入量化复用的取舍** — 中期重构，不阻塞局部 FFN 优化
+- [ ] **`KvFormat::Auto`：让 crate 自己按 CPU 能力选 KV 精度** ——
+      #548 的第 5 条建议（可选）。现在 `KvFormat` 只有 `F32`（默认）与 `F16`
+      （`src/core/scratchpad.rs`），**下游要选对精度得自己判断这台机器有没有半精度**
+      ⇒ ⇒ 而这个坑正是「忘了判断」造成的：有人把 `with_kv_format(KvFormat::F16)` 写死，
+      就撞上 aarch64 上的 SIGILL（那条路已经修好，见 COMPLETED_NOTES §4.121）。
+      修完运行期探测后，`rust_model_inference::cpu_has_fp16()` 已经是现成的答案，
+      但**crate 自己决定更彻底**：下游不可能忘记判断。
+      **代价**：`KvFormat` 到处用（`KvCache` / `KvCacheF16` / `KvCacheF32` 与各模型的分发），
+      给它加变体 `Auto` 是**公开 API 的破坏性改动**（下游的穷举 `match` 会编译不过）
+      ⇒ ⇒ 更稳的形态是**不动现有变体**，另加一个解析函数（如
+      `KvFormat::for_this_cpu()`，或 `KvFormat::Auto` 只在构造 `RuntimeOptions` 时解析成
+      `F32`/`F16` 存起来）。
+      **要做什么**：定 API 形态 ⇒ 解析一次、后续仍是具体格式 ⇒ 补「无 FP16 的机器上选
+      F32」的单测（可用注入的探测结果写，不依赖真机）⇒ 文档写清判据与默认值。
+- [ ] **没有 dotprod 的 ARM CPU 上，Q8_0 比 Q4_K_M 快** ——
+      #548 的补充观察（Kirin 970 实测，同机器、同线程数、同 prompt、Qwen3-0.6B）：
+      Q4_K_M **1.35 t/s**、**Q8_0 4.3 t/s**、Q4_0 1.9–2.5 t/s ⇒ ⇒ **位宽只影响带宽**
+      （解码时每 token 要读一遍整个权重矩阵），**「内核有没有向量化」影响更多**：
+      k-quant 与 Q4_0 在没有 dotprod 时整个掉回**纯标量**
+      （`vec_dot_q4k_q8k` → `vec_dot_q4k_q8k_scalar`；Q4_0 → `matmul_q4_0_scalar_range`），
+      只有 Q8_0 还留着 NEON 路径（`matmul_q8_0_vs_q8_0_neon`）。
+      **还差**：这是**一台机器**上的数 ⇒ 「手机上该选哪个量化」的建议要写进 README 之前，
+      得在**更多**没有 dotprod 的 ARM CPU 上复核（NEON 宽度、线程数、上下文长度都可能改比值）。
+      **要做什么**：找 2–3 台没有 dotprod 的 ARM 机器（手机 / 树莓派 4 / 旧手机）复测
+      Q4_K_M / Q5_K / Q6_K / Q8_0 / Q4_0 的 t/s ⇒ 结论站得住就写进 README 的「选量化方案」
+      一节。⚠ `list_models` 那个端点只回**当前加载的模型**（`id` / `owned_by`，没有
+      description 字段），所以「按 CPU 特性给不同推荐」落不到它身上。
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
 目标：Q4_K_M 从 ~76 t/s → 120-150 t/s。详见 TODO-001 关联。
