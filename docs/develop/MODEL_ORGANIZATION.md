@@ -190,7 +190,7 @@ src/models/{model_name}/
 | `SUPPORTED_EMBEDDING_TYPES` | `ops/embedding.rs`（已统一） | — ✅ |
 | qwen3/asr/mel_encoder 的 `add_residual` / `layer_norm_rows` / `apply_gelu_erf` / `full_attention_into` / `checked_product` / `resize_f32` / `reserved_f32` / `static_tensor` / `load_f32_tensor` | qwen3/asr/mel_encoder.rs（`qwen3/omni.rs` 当前直接 `use`） | §2.2 sibling → sibling 禁止；helper 应公开 `pub(crate)` 或下沉到 `core/audio.rs`（§9 待迁移） |
 | lfm2 / lfm25 / lfm2moe 的 shortconv state buffer（`Vec<Vec<f32>>` + `l_cache` × `n_embd` × `d_conv`） | `forward.rs` 内嵌（lfm2:184、lfm25 同上） | 若 §4 描述「需 `trunk/scratch.rs`」成立，应抽到 `trunk/scratch.rs`；目前 §4 描述与现实不一致，记入 §9 |
-| qwen35 mamba2 SSM state / qwen_drive perception feature map | `qwen35/trunk/scratch.rs`（463 行）/ `qwen_drive/perception/` 各模块 | 已下沉到各模型 scratch；qwen_drive 不走统一 scratchpad 是因为 perception 是非 transformer 算子（BEVFormer / MS-Deform-Attn / FPN），与 §3 「执行 hot path 走 Arena」的法则二一致 |
+| qwen35 mamba2 SSM state / qwen_drive perception feature map | `qwen35/trunk/scratch.rs`（525 行）/ `qwen_drive/perception/` 各模块 | 已下沉到各模型 scratch；qwen_drive 不走统一 scratchpad 是因为 perception 是非 transformer 算子（BEVFormer / MS-Deform-Attn / FPN），与 §3 「执行 hot path 走 Arena」的法则二一致 |
 
 未来新增任何跨模型共性工具，按同样模式处理：**先入 `core/`，再被模型调用，不允许模型内部重新实现等价逻辑**。
 
