@@ -964,6 +964,28 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       扩展**（FMA 收缩、向量化 ⇒ **数值会变**）⇒ ⇒ 走这条要重跑受影响的 oracle。
       **要做什么**：先按①做（不改代码、不动数值）⇒ 把 117 降到 0 或者把剩下的列成
       清单 ⇒ 再决定要不要走②。
+- [ ] **声明的 MSRV 没人验过：CI 里加一档「用声明的那版编译器构建」** ——
+      `Cargo.toml` 的 `rust-version` 之前写 **1.85**，而代码用了 `is_multiple_of`
+      （整数版，Rust **1.87**）⇒ ⇒ 声明比代码的下限还低 ⇒ ⇒ 1.85/1.86 的下游拿到的是
+      一堆看不懂的编译错误，而不是 cargo 那句「requires rustc …」⇒ ⇒ 而且这个错声明
+      还会**瞒过 MSRV-aware 解析器**（cargo 1.84+），让它去挑需要更高编译器的依赖
+      版本。0.1.1 已把它改成 **1.88**（= 依赖集的下限：`icu_* 2.3` 要 1.88；crate 自己
+      的代码要 1.87），**但 CI 里没有任何一档用那个版本构建** ⇒ ⇒ 声明仍是「没人验过
+      的数字」，下次再降依赖就会又漂。
+      **要做什么**：CI 加一档 `rustup toolchain install <声明的版本>` + `cargo check
+      --locked --lib`（或 `--all-targets`）⇒ ⇒ 声明与代码的偏差当场变红 ⇒ ⇒ 顺带记一
+      条规矩：**改 `rust-version` 必须同时改那一档 CI**。
+- [ ] **发布没有流程：没有 tag、没有 publish 的 CI、没有 release notes 的落点** ——
+      0.1.0（2026-12-31）是**手工** `cargo publish` 上去的 ⇒ ⇒ 仓库**一个 tag 都没有**、
+      没有 `RELEASING.md`、CI 里也没有 publish 这一档 ⇒ ⇒ 「谁有 crates.io token、
+      什么时候发、版本号怎么写、tag 怎么打」只存在于一个人的脑子里 ⇒ ⇒ 下游拿不到
+      修复（0.1.0 就不含两个 SIGILL 修复，见 COMPLETED_NOTES §4.122/§4.123）。
+      **要做什么**：写一份 `RELEASING.md`（checklist：改版本号 → `cargo publish
+      --dry-run` → `cargo publish` → 打 tag → 发 GitHub release）⇒ ⇒ **CI 加一档
+      「准备发布」**（`cargo publish --dry-run` + 校验 tag 与 `Cargo.toml` 的版本号一致）
+      ⇒ ⇒ release notes 的落点定成 GitHub release body（仓库没有 CHANGELOG.md，
+      细节已经在 `COMPLETED_NOTES.md` 里）⇒ ⇒ 顺便把 `v0.1.0` 的 tag 补上
+      （指向 `a47fde37`）。
 - [ ] **`KvFormat::Auto`：让 crate 自己按 CPU 能力选 KV 精度** ——
       #548 的第 5 条建议（可选）。现在 `KvFormat` 只有 `F32`（默认）与 `F16`
       （`src/core/scratchpad.rs`），**下游要选对精度得自己判断这台机器有没有半精度**

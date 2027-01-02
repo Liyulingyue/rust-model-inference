@@ -1,6 +1,6 @@
 [package]
 name = "rust-model-inference"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zero-allocation, mmap zero-copy LLM inference engine in pure Rust"
 license = "Apache-2.0"
@@ -9,7 +9,18 @@ documentation = "https://docs.rs/rust-model-inference"
 readme = "README.md"
 keywords = ["llm", "inference", "gguf", "mmap", "quantization"]
 categories = ["science", "algorithms", "command-line-utilities", "multimedia::images"]
-rust-version = "1.85"
+# The floor is what the *dependency set* needs, not just what this crate's
+# own code needs: the crate's own code wants 1.87 (`is_multiple_of`, integer,
+# in the hot paths of `src/compute/linear.rs` and `src/vulkan/dense.rs`), but
+# `icu_* 2.3` -- `idna` -> `url` -> `reqwest` -- wants 1.88, and that is what
+# a consumer resolves by default.
+#
+# The old value (1.85) was below both, so a consumer on 1.85 or 1.86 got a
+# pile of confusing errors instead of cargo's "requires rustc 1.88", and the
+# wrong number also hides the floor from the MSRV-aware resolver (cargo
+# 1.84+), which would then pick dependency versions that need a newer
+# compiler than this one.
+rust-version = "1.88"
 
 # What goes into the published .crate. crates.io caps the archive at
 # 10 MiB; the full tree is 57 MiB, mostly the oracle fixtures under
