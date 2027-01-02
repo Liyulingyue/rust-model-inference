@@ -846,6 +846,96 @@ RMI_ACE_LANGUAGE_DUMP=/tmp/languages.txt \
 的张量），而这已经不是「与上游对齐」，是**比上游多走一步**——所以先记在
 这里，不擅自做。
 
+## The looped LM on the device — two hosts
+
+The device path for the looped language model is off by default
+(`RMI_ACE_LM_DEVICE=1` turns it on). It has been measured on two hosts; the
+numbers differ in a way that changes the conclusion, so they are recorded
+separately.
+
+### RTX 3060 Ti (Windows, the branch's own numbers)
+
+| | |
+| --- | ---: |
+| CPU loop decode (32 visits) | 150.2 ms/token |
+| Device loop decode | 55.7 ms/token |
+| Greedy tokens | 33/33 steps equal |
+| Largest logit difference | 0.4 |
+
+### NVIDIA shared-memory machine (Linux aarch64, 2027-01-03)
+
+Model: the repository's own conversion of the five published components into
+`ACE-Music-V1-Flash-q8_0.gguf` (10,342,381,696 bytes, 1466 tensors), source
+ModelScope `acemusic/ACE-Music-V1-Flash`. Eight threads, Q8_0.
+
+| | |
+| --- | ---: |
+| CPU loop decode (32 visits) | **31.4 ms/token** |
+| Device, 24 physical layers, one pass | 31.0 ms/token (13 submissions) |
+| One submission (begin + submit + fence) | 51 µs |
+| One injection round trip (8 KB) | 2 µs on the device-local arena, 2 µs on a mapped arena |
+| Per token, projected: whole graph / cut at the two core-block starts / one submission per visit | 41.4 / 41.5 / 43.0 ms |
+| 43-row prefill: CPU loop / device | 249.3 / 115.8 ms |
+
+**The device is slower than the CPU here** (41.4 against 31.4 ms/token), where
+the RTX 3060 Ti was 2.7× faster. The loop on the device is not worth it on this
+host.
+
+**The numerical gate fails here.** `the_loop_on_the_device_matches_the_cpu_step_by_step`
+runs 32 steps: the greedy tokens agree at every step it reached (0–24), and the
+largest logit difference per step was 0.079–0.335, inside the gate's
+`0.35 + 0.35·|logit|`. At step 25 one pair of logits differs by 0.468 (device
+−0.165204 against CPU 0.30270517, allowed 0.4559), so the gate fails. On the
+RTX 3060 Ti all 33 steps pass. The device path is therefore neither
+bit-for-bit nor inside the written tolerance on this host.
+
+**Where the two backends part company** (`where_the_two_backends_part_company`):
+row 17 of the 43-row chunk, after physical layer 4, with a largest difference of
+4.730e-4 (the RTX: row 15, physical layer 5, 2.964e-4) — independent of the
+chunking.
+
+**Node level** (`the_shared_trunks_nodes_against_the_cpu`): the first ten
+physical layers are bit-for-bit equal in `q_conv_predelta`, `k_conv_predelta`,
+`attn_residual` and `attn_post_norm` (0), and `final_output` stays in
+1.8e-7…3.8e-6 — the same band as the RTX's 2.4e-7…9.5e-6. From physical layer
+10/11 the difference starts to grow: 1.1e-3 at layer 11, 1.0e-2 at layer 15,
+3.5e-2 at layer 23.
+
+**The amplification is the device's-independent part**
+(`how_much_a_small_perturbation_moves_the_logits`): a 2e-6 relative
+perturbation at the two cuts moves the logits by 0.090–0.318 (the RTX:
+0.09–0.33). What differs between the hosts is the size of the difference the
+loop starts from, not the factor it multiplies it by.
+
+### The softplus logarithm, measured on the CPU
+
+The branch's handoff asked whether the shipped `libm_log` agrees with the
+host's `logf` bit for bit. Both GLSL implementations were ported to Rust as
+they are written — `host_libm.glsl`'s f32 double-double arithmetic and
+`nemotron_h_ssm_libm.glsl`'s f64 transcription — and compared with this host's
+glibc `logf` (`f32::ln`).
+
+| Implementation | The 602,021 arguments of a softplus | 41,943,040 raw arguments in [0.5, 2^24) |
+| --- | ---: | ---: |
+| `host_libm.glsl`'s `libm_log` (f32) | **0 differ** | **1 differs** (x = 4.320346355, one ulp) |
+| `nemotron_h_ssm_libm.glsl`'s `glibc_logf` (f64) | **0 differ** | **0 differ** |
+
+The comparison is reproducible with `tools/oracle/ace_music/libm_log_cmp.rs`,
+which ports both GLSL implementations to Rust as they are written and compares
+them with the host's `logf`:
+
+```bash
+rustc -O -o /tmp/libm_log_cmp tools/oracle/ace_music/libm_log_cmp.rs
+/tmp/libm_log_cmp shaders/glsl/host_libm.glsl shaders/glsl/nemotron_h_ssm_libm.glsl
+```
+
+So the f32 `libm_log` already agrees with glibc's `logf` over the range the
+softplus sees — the Nemotron-H comment's "one ulp apart on the softplus" does
+not reproduce on this host — and the device can match the host's `logf` without
+double precision. The f64 transcription is bit-for-bit equal to glibc's `logf`
+everywhere, and is what a device needs if it wants to be exact outside the
+softplus's range. The UCRT half of the question cannot be answered here.
+
 ## Coverage matrix
 
 Every cell is a real run against the converted package. A cell that was not

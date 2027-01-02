@@ -6084,6 +6084,12 @@ top_k 默认值是多少」本该是同一个答案。#420 在同一个 trait �
 visit 列表 + 2 个 host 切点都在设备上跑通了，设备 55.7 ms/token vs CPU 150.2 ms/token，
 **33 步的贪心 token 逐步相同**；**根因已查清**：差在共享递归层那 2e-6 的已知容差，
 被循环放大成 ~1% 的 logit 差 ⇒ 设备路径默认仍关着，见下面「剩下的那一步」）。
+**第 3 步「在 NVIDIA 共享内存机器上复测」已做**（2027-01-03：循环照样通、贪心 token
+照样逐步相同，但**这台机器上 CPU 比设备快**（31.4 对 41.4 ms/token）⇒ 循环 LM 上
+设备不划算；而且**门在第 25 步就失败**（一对 logit 差 0.468 > 容差 0.456）⇒
+设备路径的数值契约**按机器不同**；顺带把 softplus 的 log 那条「要实测」答了：
+F32 的 `libm_log` 与 glibc 的 `logf` 在 softplus 的取值范围上逐位相同 ⇒ 修法
+不必上 F64）。
 （2026-12-23 的 ACE-Music 适配阶段 9 收尾时
 带出；阶段 0–9 已落地，见 #432）
 
@@ -6263,6 +6269,66 @@ token 的设备图要么把注入做成设备算子（**整图**，现在没有�
 **在那之前，设备路径默认关着**（`supports_vulkan()` 只在 `RMI_ACE_LM_DEVICE=1` 时
 为真）。**但生成是稳的**：33 步的贪心 token 与 CPU 逐步相同（门就是这个断言），
 所以「设备上跑循环 LM」这件事本身是通的，卡的只是它与 CPU 的**最后一位**。
+
+### 第 3 步：NVIDIA 共享内存机器上的复测 —— 机制同样通，**数值更差**
+
+（2027-01-03，aarch64 Linux，121 GiB 统一内存，20 核，NVIDIA 集成 GPU，
+Vulkan 1.x，`shaderFloat64 = true`；模型是仓库转换器出的
+`ACE-Music-V1-Flash-q8_0.gguf`，10,342,381,696 字节、1466 个张量，源是
+ModelScope `acemusic/ACE-Music-V1-Flash` 的五个 safetensors 组件、13.6 GB。
+**这台机器有 shader 工具链**（glslangValidator / spirv-as / spirv-dis /
+spirv-opt / spirv-val），`scripts/vulkan-shaders.sh check` 退出 0 ⇒ 本机逐字节
+重建已入库的 SPIR-V ⇒ 上面「剩下的那一步」的两个 shader 修法在这台机器上做得。）
+
+**结论先说**：循环在设备上照样跑得通（贪心 token 逐步相同），但**这台机器上
+设备路径连仓库写下的 logit 容差都不满足**：门（容差 `0.35 + 0.35·|logit|`）在
+**第 25 步**就差 0.468（设备 −0.165204 对 CPU 0.30270517，容差 0.4559），而
+RTX 3060 Ti 那台 33 步全过 ⇒ 「设备路径的数值契约」这件事**按机器不同**，
+不能从一台推到另一台。
+
+| 量 | 这台（NVIDIA 共享内存） | RTX 3060 Ti（上面那张表） |
+| --- | ---: | ---: |
+| CPU 循环 decode（32 visit） | **31.4 ms/token** | 100.2 / 101.6 / 107.1 ms/token |
+| 设备上 24 个物理层跑一遍 | **31.0 ms/token**（13 次提交） | 25.03 / 25.17 / 25.51 ms/token |
+| 一次提交（begin + submit + 等栅栏） | 51 µs | 33 µs |
+| 一次注入往返（8 KB） | 设备本地 arena 2 µs；映射 arena 2 µs | 81 / 79 / 80 µs |
+| 每 token 投影：整图 / 切 3 段 / 每 visit 一次提交 | 41.4 / 41.5 / 43.0 ms | 33.4–34.0 / 33.6–34.2 / 34.6–35.2 ms |
+| 43 行 prefill：CPU 循环 / 设备 | 249.3 / 115.8 ms | 492–507 / 513–524 ms |
+
+⇒ **这台机器上 CPU 循环比设备快**（31.4 对 41.4 ms/token）⇒ 循环 LM 上设备在
+这台机器上**不划算**，与 RTX 3060 Ti 那台的 2.7× 正好相反 ⇒ 要不要开设备路径
+是**按机器**的决定。
+
+**节点级定位**（`the_shared_trunks_nodes_against_the_cpu`）：前 10 个物理层的
+`q_conv_predelta` / `k_conv_predelta` / `attn_residual` / `attn_post_norm`
+**逐位相同**（0），`final_output` 在 1.8e-7…3.8e-6 —— 与 RTX 那台的
+2.4e-7…9.5e-6 **同一带** ✓。但**从物理层 10/11 起差开始长大**：层 11 的
+`attn_post_norm` 1.1e-3、层 15 的 1.0e-2、层 23 的 3.5e-2 ⇒ 这台设备上循环把
+共享递归层那点差放大的**起点更早、幅度更大**。
+
+**放大倍数与设备无关**（`how_much_a_small_perturbation_moves_the_logits`）：在两个
+切点上加 **2e-6** 的相对扰动，logits 动了 **0.090–0.318**（RTX 那台 0.09–0.33）
+⇒ 差的是**起点那点差的大小**，不是循环的放大倍数。
+
+**首个偏差**（`where_the_two_backends_part_company`）：43 行里**第 17 行、物理层
+4** 之后开始差，幅度 4.730e-4（RTX：第 15 行、物理层 5，2.964e-4）⇒ 与分块无关。
+
+**软 maxplus 的 log：上面那条「要实测」现在有答案了**（CPU 侧，不依赖设备）——
+把仓库的两份 GLSL 实现原样搬到 Rust（`host_libm.glsl` 的 F32 双双精度算、
+`nemotron_h_ssm_libm.glsl` 的 F64 版），与本机 glibc 的 `logf`（`f32::ln`）逐位比：
+
+| 实现 | softplus 的 602,021 个参数 | 原始参数 [0.5, 2^24) 的 41,943,040 个 |
+| --- | ---: | ---: |
+| `host_libm.glsl` 的 `libm_log`（F32） | **0 处不同** | **1 处不同**（x = 4.320346355，差 1 ulp） |
+| `nemotron_h_ssm_libm.glsl` 的 `glibc_logf`（F64） | **0 处不同** | **0 处不同** |
+
+⇒ ① 仓库那份 **F32** 的 `libm_log` 在 softplus 的取值范围上**与 glibc 的 `logf`
+逐位相同**（Nemotron-H 那条注释里「softplus 上差 1 ulp」在本机不成立）⇒ 设备
+要跟 glibc 的 logf 对齐**不必**上 F64 ⇒ 两个修法里最省的一条是直接用 F32 的
+`libm_log`；② Nemotron-H 那份 F64 抄写**与 glibc 的 `logf` 逐位相同**
+（41,943,040 个参数 0 处不同）⇒ 要在 softplus 之外也精确就得用它（要 FP64）；
+③ 上面问的「ARM 那份 logf 与 UCRT 的 logf 是否逐位相同」在 Linux 这边是
+「**是**」（在 softplus 的取值范围上），Windows/UCRT 那边本机测不了，仍缺。
 
 **关联**：`src/models/ace_music/session.rs`（逐 visit 驱动与注入）、
 `src/models/ace_music/plan.rs`（循环的展开）、`src/models/qwen35/trunk/`
