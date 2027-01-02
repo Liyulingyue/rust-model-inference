@@ -1,6 +1,6 @@
 [package]
 name = "rust-model-inference"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zero-allocation, mmap zero-copy LLM inference engine in pure Rust"
 license = "Apache-2.0"
@@ -9,7 +9,14 @@ documentation = "https://docs.rs/rust-model-inference"
 readme = "README.md"
 keywords = ["llm", "inference", "gguf", "mmap", "quantization"]
 categories = ["science", "algorithms", "command-line-utilities", "multimedia::images"]
-rust-version = "1.85"
+# The crate's own floor. `is_multiple_of` (integer) is Rust 1.87, and the
+# code uses it in the hot paths (`src/compute/linear.rs`,
+# `src/vulkan/dense.rs`). Declaring 1.85 while the code needs 1.87 means a
+# consumer on 1.85 or 1.86 gets a confusing compile error instead of
+# cargo's "requires rustc 1.87", and it also hides the floor from the
+# MSRV-aware resolver (cargo 1.84+), which would otherwise pick dependency
+# versions that need a newer compiler than this one.
+rust-version = "1.87"
 
 # What goes into the published .crate. crates.io caps the archive at
 # 10 MiB; the full tree is 57 MiB, mostly the oracle fixtures under
