@@ -74,6 +74,18 @@ class CpuContract(unittest.TestCase):
         ):
             self.assertEqual(cpu_contract.default_q8_contract(), "reciprocal")
 
+    def test_the_contract_follows_the_backend_under_test(self):
+        # The independent reference runs on the host CPU, so the host rule
+        # stays the default; a device run is not on the host CPU -- the
+        # Vulkan quantizer divides -- so the device rows carry the dividing
+        # contract instead of the host's.
+        self.assertEqual(
+            cpu_contract.default_q8_contract("cpu"),
+            "division" if cpu_contract.has_avx2_fma() else "reciprocal",
+        )
+        for backend in ("vulkan", "gpu", "device", "auto"):
+            self.assertEqual(cpu_contract.default_q8_contract(backend), "division")
+
 
 if __name__ == "__main__":
     unittest.main()
