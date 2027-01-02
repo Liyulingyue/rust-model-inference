@@ -2471,6 +2471,10 @@ impl Qwen35VulkanSession {
             16
         };
         let mut chunk_start = self.ops.recorded_dispatch_count();
+        // The per-layer diagnostic reads the environment once, not once per
+        // layer: an environment lookup per layer would cost the decode
+        // path something for a diagnostic nobody asked for.
+        let layer_trace = std::env::var_os("RMI_QWEN35_LAYER_TRACE").is_some();
         // The recurrent layers in the order they run: the capture has one
         // slot for each of them.
         let mut recurrent_index = 0usize;
@@ -2488,8 +2492,11 @@ impl Qwen35VulkanSession {
             // Diagnostic: one submission per layer, so the wall-clock of each
             // layer shows up on its own. The layer split costs a fence wait,
             // so the numbers are an upper bound on the layer's device time.
-            let layer_started = std::time::Instant::now();
-            let layer_trace = std::env::var_os("RMI_QWEN35_LAYER_TRACE").is_some();
+            let layer_started = if layer_trace {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             if let Some(m) = routed {
                 if physical == m.start {
                     self.ops.record_mhc(
@@ -2735,7 +2742,7 @@ impl Qwen35VulkanSession {
             // input of the next one. A consumer that needs an intermediate
             // representation reads it here, before the next layer overwrites
             // it.
-            if layer_trace {
+            if let Some(layer_started) = layer_started {
                 commands = commands.flush()?;
                 eprintln!(
                     "qwen35.layer layer={layer_index} physical={physical} dispatches={} arena_bytes={} elapsed_us={}",
