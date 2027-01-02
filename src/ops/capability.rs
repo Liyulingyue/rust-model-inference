@@ -108,6 +108,11 @@ impl Fp16Caps {
 /// and a wrong one: with `-C target-feature=+fp16` the probe it leaned on
 /// answered `true` on hardware that has no half-precision arithmetic at all
 /// (see the module docs).
+///
+/// ```
+/// let has_fp16 = rust_model_inference::cpu_has_fp16();
+/// println!("this machine has half precision: {has_fp16}");
+/// ```
 pub fn cpu_has_fp16() -> bool {
     caps().fp16
 }
