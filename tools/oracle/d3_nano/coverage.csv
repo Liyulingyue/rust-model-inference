@@ -30,8 +30,9 @@ choice/noul/score text,q6_k,cpu,Q8_K activation rounding in compatible projectio
 choice/noul/score text,q6_k,auto,Q8_K activation rounding in compatible projections; F32 accumulation and scratch; no generation KV,已实现（共享设备投影；混合执行）,通过（真实设备提交；与 CPU 输出一致）,通过（CLI=HTTP）,通过（对照 CPU 输出）,entries.json:q6_k/auto/cli,entries.json:q6_k/auto/http,mixed,validation.md#real-cli--http--jev-entries,3
 choice/noul/score text,q6_k,vulkan,Q8_K activation rounding in compatible projections; F32 accumulation and scratch; no generation KV,已实现（共享设备投影；混合执行）,通过（严格模式；真实设备提交；与 CPU 输出一致）,通过（CLI=HTTP）,通过（对照 CPU 输出）,entries.json:q6_k/vulkan/cli,entries.json:q6_k/vulkan/http,mixed,validation.md#real-cli--http--jev-entries,3
 image (media-image),raw,cpu,F32 vision path; F32 activations/accumulation,已实现,失败（F32 整图中间检查点 49/77 超限；logits 与产品答案通过）,通过（CLI=HTTP）,失败（中间检查点；logits 通过）,entries-media-image:raw/cpu/cli,entries-media-image:raw/cpu/http,cpu,validation.md#f32-traces,3
-image (media-image),f16/bf16/q8_0/q4_0/q4_1/q4_k/q5_k/q6_k,all,F32 vision path; quantized text projections,已实现,未运行,未运行,未运行,,,,,3
-image (media-image),raw,auto/vulkan,F32 vision path; device projections for text,已实现（共享设备投影；混合执行）,未运行,未运行,未运行,,,,,3
+image (media-image),f16/bf16/q4_0/q4_1/q4_k/q5_k/q6_k,all,F32 vision path; quantized text projections,已实现,未运行,未运行,未运行,,,,,3
+image (media-image),q8_0,cpu/auto/vulkan,F32 vision path; quantized text projections,已实现,通过（入口；产品答案；本机 NVIDIA aarch64 复测）,通过（CLI）,未跑（官方对照未复跑）,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,,cpu=cpu; auto=mixed; vulkan=mixed,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,3
+image (media-image),raw,auto/vulkan,F32 vision path; device projections for text,已实现（共享设备投影；混合执行）,通过（入口；产品答案；本机 NVIDIA aarch64 复测）,通过（CLI）,未跑（官方对照未复跑）,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,,auto=mixed; vulkan=mixed,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,3
 video,raw,cpu,F32 vision path; F32 activations/accumulation,已实现,通过（F32 整图 trace 78/78）,通过（CLI 通过；HTTP 本地文件按策略 400）,通过,entries-video:raw/cpu/cli,entries-video:raw/cpu/http,cpu,validation.md#f32-traces,2
 video,f16/bf16/q8_0/q4_0/q4_1/q4_k/q5_k/q6_k,all,F32 vision path; quantized text projections,已实现,未运行,未运行,未运行,,,,,3
 video,raw,auto/vulkan,F32 vision path; device projections for text,已实现（共享设备投影；混合执行）,未运行,未运行,未运行,,,,,3
@@ -39,8 +40,9 @@ state assets,raw,cpu,F32 activations/accumulation,已实现,通过（CLI 通过�
 state assets,f16/bf16/q8_0/q4_0/q4_1/q4_k/q5_k/q6_k,all,F32 vision path; quantized text projections,已实现,未运行,未运行,未运行,,,,,3
 state assets,raw,auto/vulkan,device projections for text,已实现（共享设备投影；混合执行）,未运行,未运行,未运行,,,,,3
 score + top-level image,raw,cpu,F32 vision path; F32 activations/accumulation,已实现,通过（入口；官方 BF16 对照 delta 0.00961）,通过（CLI=HTTP）,通过,entries-score-image:raw/cpu/cli,entries-score-image:raw/cpu/http,cpu,validation.md#official-default-bf16-cpu-vs-native-raw-cpu-product-checks,2
-score + top-level image,f16/bf16/q8_0/q4_0/q4_1/q4_k/q5_k/q6_k,all,F32 vision path; quantized text projections,已实现,未运行,未运行,未运行,,,,,3
-score + top-level image,raw,auto/vulkan,device projections for text,已实现（共享设备投影；混合执行）,未运行,未运行,未运行,,,,,3
+score + top-level image,f16/bf16/q4_0/q4_1/q4_k/q5_k/q6_k,all,F32 vision path; quantized text projections,已实现,未运行,未运行,未运行,,,,,3
+score + top-level image,q8_0,cpu/auto/vulkan,F32 vision path; quantized text projections,已实现,通过（入口；产品答案；本机 NVIDIA aarch64 复测）,通过（CLI）,未跑（官方对照未复跑）,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,,cpu=cpu; auto=mixed; vulkan=mixed,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,3
+score + top-level image,raw,auto/vulkan,device projections for text,已实现（共享设备投影；混合执行）,通过（入口；产品答案；本机 NVIDIA aarch64 复测）,通过（CLI）,未跑（官方对照未复跑）,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,,auto=mixed; vulkan=mixed,validation.md#re-run-on-a-discrete-gpu-nvidia-aarch64,3
 score + state assets (refusal),raw,cpu,F32 activations/accumulation,已实现,通过（入口；官方拒绝原因与文案一致）,通过（CLI=HTTP）,通过,entries-score-assets:raw/cpu/cli,entries-score-assets:raw/cpu/http,cpu,validation.md#official-default-bf16-cpu-vs-native-raw-cpu-product-checks,2
 refusals (box/track/question images/score+assets),raw,cpu,F32 activations/accumulation,已实现,通过（入口；官方拒绝原因一致）,通过（CLI=HTTP）,通过,entries-refusals:raw/cpu/cli,entries-refusals:raw/cpu/http,cpu,validation.md#official-default-bf16-cpu-vs-native-raw-cpu-product-checks,2
 JEV text,raw,cpu,F32 activations/accumulation,已实现,通过（CLI=HTTP 完全一致）,通过（CLI=HTTP）,未运行（与官方概率对照）,entries-jev:raw/cpu/cli,entries-jev:raw/cpu/http,cpu,validation.md#real-cli--http--jev-entries,3

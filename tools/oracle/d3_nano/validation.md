@@ -66,6 +66,73 @@ Q4_1 use Q8 block activations, K formats use Q8_K. Vision/readout and
 sensitive auxiliary tensors remain F32 in the exports. No native BF16
 acceleration or full device residency is claimed.
 
+## Re-run on a discrete GPU (NVIDIA aarch64)
+
+Re-run on 2026-01-02. The results above were taken on an Apple M4 (arm64).
+This section records a re-run on an NVIDIA aarch64 host (unified memory) with
+the repository's own `.venv`, which is where the Q8 activation contract
+question matters: the `aarch64` NEON CPU kernels **reciprocate** while the
+device quantizer **divides**, so the two paths can differ on a rounding
+boundary.
+
+Weights came from ModelScope `vllm-sr/d3.1-nano` (snapshot `built_utc`
+`2026-11-12T16:10:00+00:00`); the three hashes this document records were
+checked and match:
+
+| File | SHA256 |
+| --- | --- |
+| `model.safetensors` | `93d72e7e2862a488b4950ecc668782cd2da48b196ee514ae1aa3c173fee2e4ef` |
+| `readout.safetensors` | `b7a500ca640cbb6d4b9a8862f9ccf5e4aa64f1d2169b9dc6b7fee3dbb4a8d971` |
+| `MODEL_MANIFEST.json` | `bae04993b12714284a0ea768cc4c5a682340a88c5da4bab1ba4aca4e655e2368` |
+
+The converter reproduced the recorded export size exactly:
+`models/d3.1-nano-q8_0.gguf` is 3 341 705 216 bytes, the size in the table
+above.
+
+**Raw directory (safetensors), `text.json`, 210 input tokens:**
+
+| Backend | sentiment (negative) | refund (noul) | quality (score) | usage |
+| --- | ---: | ---: | ---: | --- |
+| cpu | 0.9269268451905478 | 0.9884229099887386 | 0.5772948354310612 | 210/0 |
+| auto | 0.9269270957731829 | 0.9884228276010705 | 0.5772948211873381 | 210/0 |
+| vulkan (strict) | 0.9269267234306157 | 0.9884228713260370 | 0.5772985743127225 | 210/0 |
+
+The choices, the refusals and the usage match the M4 run (210/0, identical
+decisions), and the backend spread is 3e-7 -- the same order as the 3.4e-7
+recorded there.
+
+**Q8_0 GGUF, same request:** the CPU, `auto` and strict Vulkan runs are
+**bit-identical** -- every probability matches to the last bit (negative
+0.9288186017364954 in all three). So on this model and this request the
+reciprocal CPU contract and the dividing device contract do not separate;
+the boundary flip is rare (1 in 239,616 activation codes), and it did not
+land here. That is a property of the data, not of the contracts being the
+same, which is why the oracle names the contract it used per row instead
+of implying it from the host.
+
+**Media and score fixtures, same host** (`media-image.json` and
+`score-image.json`, the two combinations the coverage matrix had left
+unrun):
+
+| Fixture | Model | cpu | auto | vulkan (strict) | usage |
+| --- | --- | ---: | ---: | ---: | --- |
+| `media-image` (noul) | raw safetensors | 0.9900996976780798 | 0.9900997864579913 | 0.9900997530042132 | 163/0 |
+| `media-image` (noul) | Q8_0 GGUF | 0.9905784513956827 | 0.9905784513956827 | 0.9905784513956827 | 163/0 |
+| `score-image` (score) | raw safetensors | 1.8886785076755508 | 1.8886794526621904 | 1.8886790279720760 | 165/0 |
+| `score-image` (score) | Q8_0 GGUF | 1.8918639505023050 | 1.8918639505023050 | 1.8918639505023050 | 165/0 |
+
+Both fixtures answer on every backend, and the token counts (163/0 and
+165/0) are the ones the M4 run recorded. The Q8_0 rows are bit-identical
+across the three backends -- same as for the text fixture -- while the raw
+rows spread by about 9e-8 (media) and 1e-6 (score), which is the ordinary
+backend spread of a mixed execution path.
+
+**Not run here:** the oracle comparison itself (the F32/GGUF traces) needs the
+pinned official runtime with torch and transformers, which this machine's
+`.venv` does not carry; the numbers above are the product's own answers, not
+a comparison against the official graph. The M4 results above remain the
+oracle evidence.
+
 ## Independent references and gates
 
 `trace.py` (wrapper `tools/oracle/d3_nano/trace.py`) loads the pinned official
