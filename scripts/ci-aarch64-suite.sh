@@ -68,6 +68,7 @@ ops::matmul::neon_tests::prepared_rows_match_sequential_matmul_bits_and_reuse_st
 ops::matmul::neon_tests::prepared_group_matches_mixed_format_sequential_bits
 ops::activation::gelu::tests::gelu_ggml_f16_approx
 ops::attention_value
+ops::capability::arm_tests
 models::embeddinggemma2::vision::tests::batched_qk_scores_match_dot_f32
 models::embeddinggemma2::vision::tests::head_major_attention_matches_pre_optimization_bits
 ops::math::exp_exact

@@ -1312,5 +1312,163 @@
       "rust_vulkan_vs_pytorch_cpu_relative_rmse": 0.02512238
     },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
+  "apple_m4_v120": {
+    "date": "2026-12-24",
+    "host": "Apple M4, 16 GiB unified memory, macOS 27.2, arm64, MoltenVK",
+    "profile": "release-fast",
+    "threads": 8,
+    "reference": "Kandinsky ImageSR 1.2.0 @ 83ef6c71, PyTorch 2.10.0 MPS",
+    "conditions": "Serialized traced runs on the same host. The CLI includes startup and PNG writing; HTTP starts after server startup.",
+    "cases": {
+      "bf16_x2": {
+        "factor": 2,
+        "tiles": 1,
+        "reference_load_s": 33.9472,
+        "reference_inference_s": 136.3642,
+        "cpu_cli_wall_s": 904.38,
+        "cpu_http_s": 1230.1964,
+        "auto_cli_wall_s": 248.90,
+        "auto_http_s": 245.2491,
+        "auto_device_submissions_per_render": 11565,
+        "strict_vulkan_cli_wall_s": 245.02,
+        "strict_vulkan_http_s": 245.7152,
+        "strict_vulkan_device_submissions_per_render": 12077
+      },
+      "q8_x2": {
+        "factor": 2,
+        "tiles": 1,
+        "reference_load_s": 14.9781,
+        "reference_inference_s": 53.8802,
+        "auto_cli_wall_s": 1300.59,
+        "auto_http_s": 1380.5057,
+        "auto_device_submissions_per_render": 11565,
+        "strict_vulkan_cli_wall_s": 1305.81,
+        "strict_vulkan_http_s": [1074.8751, 1088.8443],
+        "strict_vulkan_device_submissions_per_render": 12077,
+        "strict_vulkan_notes": "Two isolated HTTP reruns succeeded. One earlier attempt returned ERROR_DEVICE_LOST after 1169.39 s and 5648 device submissions."
+      },
+      "bf16_x4_auto": {
+        "factor": 4,
+        "tiles": 2,
+        "reference_load_s": 29.9370,
+        "reference_inference_s": 416.0116,
+        "auto_cli_wall_s": 464.88,
+        "auto_http_s": 454.0304,
+        "auto_device_submissions_per_render": 23129
+      },
+      "bf16_x1_auto": {
+        "factor": 1,
+        "tiles": 1,
+        "reference_load_s": 28.3686,
+        "reference_inference_s": 123.9656,
+        "auto_cli_wall_s": 242.10,
+        "auto_http_s": 236.3211,
+        "auto_device_submissions_per_render": 11565
+      }
+    }
+  },
+  "apple_m4_v120_optimized": {
+    "date": "2026-12-25",
+    "host": "Apple M4, 16 GiB unified memory, macOS 27.2, arm64, MoltenVK",
+    "profile": "release-fast",
+    "threads": 8,
+    "reference": "Kandinsky ImageSR 1.2.0 @ 83ef6c71, PyTorch 2.10.0 MPS (pinned)",
+    "conditions": "Same host, 157 x 113 x1 fixture (one 1024 x 1024 tile) and creativity 4 (t=0.15) as apple_m4_v120. Serialized profiled runs. CLI wall time includes startup and the lazy first-use weight read, host transpose and upload; the reference inference time excludes its separate model load. RMI_KANDINSKY_PROFILE=1 reports prepare separately from record+submit.",
+    "changes": [
+      "CPU: 4x4 NEON BF16 microkernel, batched CPU attention (4-query shared key loads, 4x4 score tile, register-blocked value accumulation with FMA for small value slices, streaming rows for large slices)",
+      "Vulkan: 64-token x 64-column float matmul tile, the shared 64-token x 128-column K-quant weight-only tile (enable_tiled_q8_and_k) for Q8_0, compact 32-query online attention for <=128 head_dim, typed host weight transpose written directly into the mapped upload buffer",
+      "VAE: 1x1 and 3x3 im2col specialization, parallel scatter and host stages"
+    ],
+    "cases": {
+      "bf16_x1_cpu": {
+        "factor": 1,
+        "tiles": 1,
+        "cli_wall_s": 231.5,
+        "profile_off_cli_wall_s": 233.37,
+        "total_s": 230.21,
+        "encode_s": 25.62,
+        "dit_s": 154.62,
+        "decode_s": 49.95,
+        "dit_attention_s": 46.84,
+        "encode_conv_s": {"im2col": 2.36, "linear": 18.4, "scatter": 0.45},
+        "decode_conv_s": {"im2col": 6.83, "linear": 39.49, "scatter": 0.74},
+        "previous_cli_wall_s": {"first_baseline_x1": 961.31, "pre_attention_value_blocking_x1": 264.95},
+        "png_sha256": "71c7f4bfc4bbac7c359dd07fcaa9a33c70f34fa0e70c357bfd83e58fe73e026d",
+        "psnr_vs_previous_cpu_db": 56.600838,
+        "psnr_vs_pinned_reference_db": 54.386713,
+        "stages_vs_pinned_reference": {
+          "tile_max_abs": 0.0,
+          "vae_encoded_relative_rmse": 0.006829854886658776,
+          "dit_prediction_relative_rmse": 0.0657707186469572,
+          "latent_corrected_relative_rmse": 0.006106212557909289,
+          "pixel_max_abs": 5.0
+        }
+      },
+      "bf16_x1_strict_vulkan": {
+        "factor": 1,
+        "tiles": 1,
+        "cli_wall_s": 168.93,
+        "profile_off_cli_wall_s": 167.39,
+        "total_s": 168.31,
+        "encode_s": 21.89,
+        "dit_s": 102.43,
+        "decode_s": 43.78,
+        "weight_prepare_s": {"encode": 1.83, "dit": 31.42, "decode": 2.77, "total": 36.02},
+        "pure_inference_s": 132.29,
+        "dit_attention_s": 23.54,
+        "gpu_matmul_s": {"encode": 6.9, "dit": 40.82, "decode": 14.66},
+        "host_conv_s": {"encode_im2col": 2.37, "encode_scatter": 0.45, "decode_im2col": 7.46, "decode_scatter": 0.83},
+        "previous_cli_wall_s": {"x1_auto": 242.1, "x2_strict_vulkan": 245.02},
+        "png_sha256": "2f912a709bb02d41f96edcfc7bd1d332be32b72b78266319734dfc9a747f68cd",
+        "png_identical_to_pre_optimization": true,
+        "reference_inference_s": 123.9656,
+        "reference_load_s": 28.3686,
+        "psnr_vs_pinned_reference_db": 54.807917,
+        "stages_vs_pinned_reference": {
+          "tile_max_abs": 0.0,
+          "vae_encoded_relative_rmse": 0.021916376166433587,
+          "dit_prediction_relative_rmse": 0.06599410269169836,
+          "latent_corrected_relative_rmse": 0.022804000388415555,
+          "pixel_max_abs": 4.0
+        }
+      },
+      "q8_x1_strict_vulkan": {
+        "factor": 1,
+        "tiles": 1,
+        "cli_wall_s": 129.72,
+        "profile_off_cli_wall_s": 129.98,
+        "total_s": 129.13,
+        "encode_s": 22.0,
+        "dit_s": 65.04,
+        "decode_s": 41.88,
+        "weight_prepare_s": {"encode": 1.59, "dit": 12.15, "decode": 2.59, "total": 16.33},
+        "pure_inference_s": 112.8,
+        "dit_attention_s": 23.53,
+        "gpu_matmul_s": {"encode": 7.07, "dit": 23.39, "decode": 14.49},
+        "previous_cli_wall_s": {"x2_auto": 1300.59, "x2_strict_vulkan": 1305.81, "x2_http_reruns": [1074.8751, 1088.8443]},
+        "png_sha256": "7b3cf19b9cdc6d93713b542a8a8c1f9e2b746357a62ae23aeeff181c2310516c",
+        "psnr_vs_bf16_gpu_db": 56.03471,
+        "psnr_vs_pinned_bf16_reference_db": 54.556413,
+        "psnr_vs_pinned_q8_reference_db": 54.704745,
+        "stages_vs_pinned_q8_reference": {
+          "tile_max_abs": 0.0,
+          "vae_encoded_relative_rmse": 0.021916376166433587,
+          "dit_prediction_relative_rmse": 0.06690793984064837,
+          "latent_corrected_relative_rmse": 0.022802558976328154,
+          "pixel_max_abs": 4.0
+        },
+        "reference_q8_x1_inference_s": 56.01574212498963,
+        "reference_q8_x1_load_s": 8.948170542018488,
+        "reference_q8_x2_inference_s": 53.8802,
+        "reference_q8_x2_load_s": 14.9781
+      }
+    },
+    "remaining_gap": {
+      "vulkan_vs_pinned_reference": "BF16 pure inference 132.3 s vs 124.0 s (1.07x); including the lazy first-use weight read/transpose/upload 168.3 s vs 152.3 s load+inference (1.10x).",
+      "q8_vs_pinned_reference": "Q8 pure inference 112.8 s vs the same-shape x1 traced reference 56.0 s (2.01x); including the lazy load/transpose/upload it is 129.1 s vs 65.0 s (1.99x). The weight-only Q8 path keeps F32 activations and dequantizes to float dots for the alignment contract, so it does not use the device int8 dot product.",
+      "unpinned_torch_2_16_reference": "PyTorch 2.16.0 MPS on the same host ran the BF16 x1 reference in 41.36 s inference (+28.19 s load). The ~3.2x gap to that build is dominated by MPS tensor-core GEMM and fused MPS convolutions versus the portable Vulkan scalar-FMA kernels; glslang does not expose SPV_KHR_cooperative_matrix and the VAE runs as host im2col + device linear.",
+      "vae_wide_attention": "The VAE mid-block attention (dim 512, 16384 tokens) uses the wide online kernel and accounts for about 21 s of the BF16 Vulkan run (encode ~8.4 s, decode ~12.8 s)."
+    }
   }
 }

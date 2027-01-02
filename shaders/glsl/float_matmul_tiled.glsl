@@ -1,5 +1,8 @@
 // F32 activations and floating-point storage; no narrowing of the activation range.
-layout(local_size_x = 64) in;
+// A 64-token x 64-column tile: 8 KiB of activations and 8 KiB of weights.
+// The wider token tile reuses each staged weight block across twice as many
+// tokens and halves the barriers per reduction chunk.
+layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
 layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
@@ -12,7 +15,7 @@ layout(push_constant) uniform PC {
     uint group_count; uint input_sum_word; uint input_stride; uint weight_bytes;
     uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
 } pc;
-const uint TOKENS = 32u;
+const uint TOKENS = 64u;
 const uint CHUNK = 32u;
 shared float input_stage[TOKENS * CHUNK];
 shared vec4 weight_stage[CHUNK * 16u];
@@ -38,6 +41,9 @@ void main() {
     uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u;
     uint column_group = lane % 16u;
     uint token_group = lane / 16u;
+    // Threads whose eight tokens are all past the live rows still stage the
+    // shared tile and pass the barriers, but skip the multiply-accumulate.
+    bool active_tokens = token_base + token_group * 8u < pc.token_rows;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     uint out_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
@@ -46,13 +52,13 @@ void main() {
     for (uint t = 0u; t < 8u; t++) acc[t] = vec4(0.0);
     for (uint chunk = 0u; chunk < pc.n_in; chunk += CHUNK) {
         uint count = min(CHUNK, pc.n_in - chunk);
-        for (uint i = lane; i < TOKENS * CHUNK; i += 64u) {
+        for (uint i = lane; i < TOKENS * CHUNK; i += 128u) {
             uint token = token_base + i / CHUNK;
             uint k = i % CHUNK;
             input_stage[i] = token < pc.token_rows && k < count
                 ? uintBitsToFloat(arena.data[pc.input_word + token * pc.input_stride + chunk + k]) : 0.0;
         }
-        for (uint i = lane; i < CHUNK * 16u; i += 64u) {
+        for (uint i = lane; i < CHUNK * 16u; i += 128u) {
 #ifdef NATIVE_F16_WEIGHTS
             // Contiguous lanes load adjacent K values from each native weight row.
             uint k = i % CHUNK;
@@ -75,10 +81,12 @@ void main() {
             weight_stage[k * 16u + group] = w;
         }
         barrier();
-        [[unroll]] for (uint i = 0u; i < CHUNK; i++) {
-            vec4 w = weight_stage[i * 16u + column_group];
-            [[unroll]] for (uint t = 0u; t < 8u; t++) {
-                acc[t] = fma(w, vec4(input_stage[(token_group * 8u + t) * CHUNK + i]), acc[t]);
+        if (active_tokens) {
+            [[unroll]] for (uint i = 0u; i < CHUNK; i++) {
+                vec4 w = weight_stage[i * 16u + column_group];
+                [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                    acc[t] = fma(w, vec4(input_stage[(token_group * 8u + t) * CHUNK + i]), acc[t]);
+                }
             }
         }
         barrier();

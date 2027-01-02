@@ -193,6 +193,16 @@ cargo run --release --bin micro-bench
 cargo run --release --bin micro-bench -- --check
 ```
 
+**aarch64 上的半精度是运行期判断的。** F16 的点积有两条手写汇编（`fmla .8h` 要
+FEAT_ASIMDHP，`fmlal` 要 FEAT_ASIMDFHM），它们问的是**硬件本身**（Linux / Android 读
+内核的 `AT_HWCAP`，macOS 读 `sysctlbyname`）——**不用 `is_aarch64_feature_detected!`**：
+那个宏在编译期开了 `+fp16` / `+fhm` 之后恒为 `true`，而那两个开关恰恰是编译这些汇编的
+必要条件，于是「不支持就退回标量」那道门形同虚设，在没有半精度的 CPU 上（Kirin 970
+的 A53/A72）一进这条汇编就是 SIGILL。那两条汇编各自带 `#[target_feature]`，所以**这个
+crate 在 aarch64 上不需要任何 FP16 编译开关**就能编译。
+`rust_model_inference::cpu_has_fp16()` 回答「这台机器有没有半精度」，供下游选 KV 精度
+时参考——F16 没有半精度也能用，只是退回标量。
+
 ### GPU 后端 (Vulkan)
 
 启用 GPU 加速推理（需要支持 Vulkan 的 GPU）：

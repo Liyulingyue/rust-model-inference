@@ -389,6 +389,24 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_tiled_q8_and_k(&mut self, rows: usize) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            if self.bindings.iter().any(|b| {
+                b.mode == LinearMode::WeightOnly
+                    && matches!(
+                        b.weight.ggml_type,
+                        crate::GGMLType::Q4K
+                            | crate::GGMLType::Q5K
+                            | crate::GGMLType::Q6K
+                            | crate::GGMLType::Q8_0
+                    )
+            }) {
+                runtime.enable_tiled_q8_and_k(rows.min(self.max_rows));
+            }
+        }
+    }
+
     pub(crate) fn id(&self, index: usize) -> Result<LinearId, ComputeError> {
         if index >= self.bindings.len() {
             return Err(invalid("linear binding index out of range"));
@@ -992,6 +1010,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 })
                 .collect::<Result<_, ComputeError>>()?;
             if specs.iter().all(|(_, spec, _, _)| *spec == specs[0].1) {
+                let profile = crate::vulkan::ops::linear_profile_enabled();
+                let started = profile.then(std::time::Instant::now);
                 runtime.matmul_rows_group(
                     &specs,
                     input,
@@ -999,6 +1019,13 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                     &mut outputs[..],
                     Some(self.pool.as_ref()),
                 )?;
+                if let Some(started) = started {
+                    crate::vulkan::ops::record_linear_profile(
+                        0,
+                        started.elapsed().as_nanos() as u64,
+                        0,
+                    );
+                }
                 if outputs
                     .iter()
                     .any(|output| !crate::ops::float::all_finite_parallel(&self.pool, output))
