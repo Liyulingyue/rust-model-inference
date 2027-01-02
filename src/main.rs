@@ -266,6 +266,7 @@ fn main() {
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nKreflux-Reward-9B (the Rerank mode summary above describes the legacy Jina/Qwen3 normalization): --model <Kreflux-Reward-9B-*.gguf> --rerank --rerank-query <PROMPT> --rerank-doc <RESPONSE> [--rerank-doc ...] [--rerank-max-tokens N] [--compute cpu|auto|vulkan] | text-only scalar reward scoring; relevance_score is the raw reward logit; --rerank-instruction, --thinking, --mmproj, --embedding, JEV and non-F32 KV are rejected; see docs/usage/kreflux-reward-9b.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
+        println!("MiniMax-H3 --model <first.gguf> (--prompt <text> [--image <first>] [--reference <last>] | --video-request <file.json|->) --out <video.mp4> [--steps N --video-frames N --allow-short-video --width W --height H --seed N]");
         println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("MiniCPM-o 4.5/5.5 speech: --model <language.gguf> --tts-model <tts.gguf> --tts-mmproj <token2wav-gguf directory> [--audio-mmproj <audio.gguf> [--ref-audio voice.wav]] [--mmproj <vision.gguf>]");
         println!("  5.5 uses token2wav-gguf/causal_hift.gguf and ships no reference.gguf (duplex --ref-audio is language context only, not voice cloning).");
@@ -339,7 +340,13 @@ fn main() {
         return;
     }
     let mut source = if options.model.is_file() {
-        open_model_source(&options.model, ComponentRole::Llm).ok()
+        // A video model is selected by its GGUF architecture. Preserve split
+        // loader errors before the generic Astronex flag validation runs.
+        if options.astronex_frames.is_some() && !options.astronex {
+            Some(open_or_exit(&options.model, ComponentRole::Llm))
+        } else {
+            open_model_source(&options.model, ComponentRole::Llm).ok()
+        }
     } else {
         None
     };
@@ -493,6 +500,18 @@ fn main() {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
     let n_threads = app::resolve_thread_count(options.threads, available_threads);
+    if source
+        .as_deref()
+        .is_some_and(rust_model_inference::models::diffusion::minimax_h3::matches_model)
+    {
+        app::init_rayon_global_pool(n_threads);
+        app::run_or_exit(app::audio_video::run_cli(
+            Arc::from(source.expect("checked video source")),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
     if options.video_request.is_some() {
         let source = source.unwrap_or_else(|| open_or_exit(&options.model, ComponentRole::Llm));
         app::init_rayon_global_pool(n_threads);

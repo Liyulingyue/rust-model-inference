@@ -153,10 +153,10 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2027-01-02 (D3.1 Nano follow-up): `tools/` holds 134 test files and the script
-    # covers all 134 of them. `scripts/tools_test_audit.py --check` is the
-    # gate that keeps it that way: a new test file under `tools/` that nobody
-    # adds to the list would otherwise never run.
+    # Re-measured 2027-01-02: `tools/` holds 137 test files and the script
+    # covers all 137 of them. `scripts/tools_test_audit.py --check` is the
+    # gate that keeps it that way: a new test file under `tools/` that
+    # nobody adds to the list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
@@ -920,6 +920,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib silu_approximate_saturates_at_exp_of_80_on_the_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib packed_swiglu_matches_separate_projections_in_one_submission -- --ignored --test-threads=1
       # A host read has to work while the caller holds the submission lock:
       # the lock is not reentrant, so the staged read used to deadlock the
       # process (it hung with no error). The second test is the safety net:
