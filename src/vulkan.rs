@@ -99,6 +99,7 @@ struct SubmitTrace {
     record: AtomicU64,
     submit: AtomicU64,
     wait: AtomicU64,
+    wait_idle: AtomicU64,
     reset: AtomicU64,
 }
 
@@ -108,6 +109,7 @@ static SUBMIT_TRACE: SubmitTrace = SubmitTrace {
     record: AtomicU64::new(0),
     submit: AtomicU64::new(0),
     wait: AtomicU64::new(0),
+    wait_idle: AtomicU64::new(0),
     reset: AtomicU64::new(0),
 };
 
@@ -140,6 +142,10 @@ pub fn dump_submit_trace() {
     micros(
         "  wait_for_fences (GPU executes)",
         SUBMIT_TRACE.wait.load(Ordering::Relaxed),
+    );
+    micros(
+        "  wait_idle (the device runs the previous submission)",
+        SUBMIT_TRACE.wait_idle.load(Ordering::Relaxed),
     );
     micros(
         "reset+begin_command_buffer",
@@ -283,6 +289,13 @@ pub struct VulkanContext {
     /// cannot build it runs everything else as usual, and the spike's test
     /// declines instead of failing.
     coop_gemm_compiled: AtomicBool,
+    /// Whether the device built the narrow convolution tile.
+    ///
+    /// The narrow tile serves only the convolutions whose output has few
+    /// channels, and it is optional: a device whose driver cannot build it
+    /// runs the wide tile instead, which computes the same numbers and
+    /// throws away the channels it does not need.
+    conv3d_tiled_small_compiled: AtomicBool,
     /// The timestamp query pool, when the device has timestamp queries.
     ///
     /// A mark in a submission writes a timestamp into this pool, and the
@@ -760,6 +773,7 @@ impl VulkanContext {
                                 && candidate.diagnostics,
                             vulkan_memory_model: candidate.vulkan_memory_model,
                             coop_gemm_compiled: AtomicBool::new(false),
+                            conv3d_tiled_small_compiled: AtomicBool::new(false),
                             timestamp_pool,
                             timestamp_period: candidate.limits.timestamp_period,
                             timestamp_capacity,
@@ -862,6 +876,17 @@ impl VulkanContext {
     /// Record whether the device built the cooperative matrix spike.
     pub(crate) fn set_coop_gemm_compiled(&self, compiled: bool) {
         self.coop_gemm_compiled.store(compiled, Ordering::Relaxed);
+    }
+
+    /// Whether the device built the narrow convolution tile.
+    pub(crate) fn conv3d_tiled_small_compiled(&self) -> bool {
+        self.conv3d_tiled_small_compiled.load(Ordering::Relaxed)
+    }
+
+    /// Record whether the device built the narrow convolution tile.
+    pub(crate) fn set_conv3d_tiled_small_compiled(&self, compiled: bool) {
+        self.conv3d_tiled_small_compiled
+            .store(compiled, Ordering::Relaxed);
     }
 
     pub(crate) fn validate_qwen3_core_contract(&self) -> Result<(), String> {
@@ -1048,8 +1073,20 @@ impl VulkanContext {
                     return Err(VulkanError::Timeout);
                 }
             }
-            unsafe { self.device.device_wait_idle() }
-                .map_err(|error| VulkanError::InitFailed(error.to_string()))
+            // The device may still be running a submission that was made
+            // without a fence wait, so this wait **is** device time. The
+            // submit trace has to count it: the fence wait alone reads as
+            // a fraction of the step, which would make the device look
+            // idle when it is busy.
+            let t = std::time::Instant::now();
+            let result = unsafe { self.device.device_wait_idle() }
+                .map_err(|error| VulkanError::InitFailed(error.to_string()));
+            if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+                SUBMIT_TRACE
+                    .wait_idle
+                    .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            result
         })?;
         for buffer in submission.retired_weights.drain(..) {
             unsafe { self.destroy_buffer(&buffer) };
