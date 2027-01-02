@@ -50,6 +50,25 @@ references use the independent external `gguf` dequantizer and the same official
 graph, with CPU activation rounding added explicitly; they do not call the Rust
 weight decoder. Q4_1 additionally models its separately rounded Q8_1 sum.
 
+The shared oracle selects the Q8 activation contract from the host kernel
+(`--activation-contract auto|division|reciprocal`): `x86_64` with AVX2+FMA uses
+`127/amax`, while the scalar and aarch64 NEON kernels use `1/(amax/127)`.
+Linux reads `/proc/cpuinfo`, macOS uses `sysctl`, and Windows reads NumPy's
+runtime `__cpu_features__` map for `AVX2` + `FMA3`; an unavailable probe falls
+back to reciprocal. The 2026-11-14 x86_64 EPYC results below used the division
+contract and are unchanged; aarch64 reruns can differ by a single Q8
+rounding-boundary code (see the d3.1-nano validation for the measured
+1-in-239,616 boundary flip).
+
+That host rule is the reference's rule: the independent reference runs on
+the host CPU. A **device** run is not on the host CPU -- the Vulkan
+quantizer divides (`127/amax`, correctly rounded) while the aarch64 NEON
+kernels reciprocate -- so `cpu_contract.py` also answers for the backend
+under test, and `entries.json` records the contract each row's backend used
+(`cpu` rows: the host contract; `auto` and `vulkan` rows: the device one).
+Reading a device row against a host-contract reference is what turns that
+one-in-239,616 boundary flip into a false mismatch.
+
 - Token IDs, positions, checkpoint order, shape and count: exact.
 - Floating arithmetic: `atol=5e-4`, `rtol=1e-4` at each checkpoint.
 - Lossy CPU activations: relative RMSE ≤ 0.02 and cosine ≥ 0.9998; logits also

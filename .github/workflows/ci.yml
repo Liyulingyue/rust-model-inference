@@ -153,10 +153,10 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2027-01-01: `tools/` holds 133 test files and the script
-    # covers all 133 of them. `scripts/tools_test_audit.py --check` is the
-    # gate that keeps it that way: a new test file under `tools/` that
-    # nobody adds to the list would otherwise never run.
+    # Re-measured 2027-01-02 (D3.1 Nano follow-up): `tools/` holds 134 test files and the script
+    # covers all 134 of them. `scripts/tools_test_audit.py --check` is the
+    # gate that keeps it that way: a new test file under `tools/` that nobody
+    # adds to the list would otherwise never run.
     #
     # The converter files are collected by **pytest**: three of them are
     # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under

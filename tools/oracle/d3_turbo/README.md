@@ -54,6 +54,22 @@ included when the GGUF contains F16 matrices. The independent Q4_1 reference
 also accounts for its separately rounded Q8_1 sum. Never substitute an original
 F32 checkpoint comparison for a same-weight quantized comparison.
 
+`--activation-contract auto|division|reciprocal` selects the Q8 activation
+rounding formula; `auto` follows the host kernel (`x86_64` AVX2+FMA uses
+`127/amax`, scalar/NEON/unknown hosts use `1/(amax/127)`). Linux reads
+`/proc/cpuinfo`, macOS uses `sysctl`, and Windows uses NumPy's runtime
+`__cpu_features__` map for `AVX2` + `FMA3`.
+
+That host rule is the right one for the **independent reference**, because
+the reference runs on the host CPU. It is not the right one for a **device
+run**: the Vulkan quantizer divides (`127/amax`, correctly rounded --
+`shaders/glsl/quantize_q8_0.comp`), and the two formulas differ by one ULP
+on rare rounding boundaries (measured: one activation code in 239,616
+flipped). `cpu_contract.py` therefore also answers for the backend under
+test, and `entries.json` records the contract each row's backend used --
+`cpu` rows carry the host contract, `auto` and `vulkan` rows carry the
+device one.
+
 `make_media.py` creates small deterministic image/video requests on that host.
 Video checks require FFmpeg/ffprobe and the official runtime's OpenCV decoder.
 `protocol_fixture.py` regenerates prompt/layout and spatial distribution goldens
