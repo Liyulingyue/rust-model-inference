@@ -89,7 +89,7 @@ def main(args):
     request = json.loads(args.request.read_text())
     started = time.perf_counter()
     if args.official:
-        engine = runtime.D3(root, device=args.device, model_name="vllm-sr/d3-turbo")
+        engine = runtime.D3(root, device=args.device, model_name=args.model_name)
         loaded = time.perf_counter()
         response = engine.system_one(**request)
         args.out.write_text(json.dumps(dict(response=response, load_seconds=loaded-started,
@@ -104,19 +104,25 @@ def main(args):
     if args.device != "cpu":
         raise ValueError("streaming F32 diagnostics use CPU; --official supports the GPU")
     weights = None
+    q8_contract = None
     if args.gguf:
-        from gguf_weights import Weights
+        from gguf_weights import Weights, default_q8_contract
         weights = Weights(args.gguf)
         if any(int(t.tensor_type) == 1 for t in weights.tensors.values()):
             args.activation_quantization = True
+        if args.activation_contract != "auto":
+            q8_contract = args.activation_contract
+        elif args.activation_quantization:
+            q8_contract = default_q8_contract()
     head = weights.value("weight") if weights else load_file(root / "readout.safetensors")["weight"].float()
     config = json.loads((root / "decision_config.json").read_text())
     trace = Trace(args.out)
     trace.record(dict(kind="oracle", torch=torch.__version__, transformers=transformers.__version__,
         dtype="float32", storage_dtype="gguf_mixed" if weights else "bfloat16", D3_FAST=0, D3_FUSED=0, D3_STATE_ONCE=0,
-        source_revision="0c9281c53740765406dcec7f20140179838a6fa5",
+        source_revision=args.source_revision,
         gguf=str(args.gguf) if args.gguf else None,
         activation_quantization=args.activation_quantization,
+        activation_contract=q8_contract,
         gguf_sha256=hashlib.file_digest(args.gguf.open("rb"), "sha256").hexdigest() if args.gguf else None,
         sources={n:hashlib.sha256((root/n).read_bytes()).hexdigest() for n in
             ["config.json","decision_config.json","d3_runtime.py","d3_format.py","d3_compose.py",
@@ -180,7 +186,7 @@ def main(args):
     dc = load_module(root / "d3_compose.py")
     if weights:
         from gguf_weights import stream_gguf
-    with (stream_gguf(model, weights, args.activation_quantization) if weights else stream_f32(model)):
+    with (stream_gguf(model, weights, args.activation_quantization, q8_contract) if weights else stream_f32(model)):
         for key, question in request["questions"].items():
             work = [(question, None, "request", None)]
             tracking = question["type"] == "track"
@@ -216,7 +222,7 @@ def main(args):
 
     for hook in hooks:
         hook.remove()
-    result = dict(response=dict(model="vllm-sr/d3-turbo", answers=answers,
+    result = dict(response=dict(model=args.model_name, answers=answers,
         usage=dict(input_tokens=tokens, output_tokens=0)), load_seconds=loaded-started,
         inference_seconds=time.perf_counter()-loaded, dtype="float32", device="cpu",
         vision_only=args.vision_only)
@@ -231,8 +237,19 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--threads", type=int, default=12)
     p.add_argument("--device", default="cpu")
+    p.add_argument("--model-name", default="vllm-sr/d3-turbo")
+    p.add_argument(
+        "--source-revision",
+        default="0c9281c53740765406dcec7f20140179838a6fa5",
+    )
     p.add_argument("--official", action="store_true")
     p.add_argument("--gguf", type=Path, help="independent same-weight dequantized reference")
     p.add_argument("--activation-quantization", action="store_true", help="model CPU block activation rounding independently")
+    p.add_argument(
+        "--activation-contract",
+        choices=("auto", "division", "reciprocal"),
+        default="auto",
+        help="Q8 activation rounding contract; auto follows the host's production kernel",
+    )
     p.add_argument("--vision-only", action="store_true", help="trace preprocessing and the visual tower without the text forward")
     main(p.parse_args())

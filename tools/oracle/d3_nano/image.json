@@ -1,0 +1,10 @@
+{
+  "state": "The customer says the blender arrived cracked and attached the receipt.",
+  "images": ["models/d3.1-nano/assets/example-receipt.png"],
+  "questions": {
+    "on_receipt": {
+      "type": "noul",
+      "instructions": "Does the receipt list the blender?"
+    }
+  }
+}

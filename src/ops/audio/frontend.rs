@@ -928,6 +928,14 @@ pub(crate) fn log_mel_windows(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudi
     split_mel_windows(&log_mel.normalized, log_mel.frames)
 }
 
+/// Search-ASR's audio tower keeps the trimmed Transformers Whisper frontend:
+/// it drops the last STFT frame and floors at `1e-10`.  The Qwen3-ASR and
+/// Qwen3-Omni towers use [`log_mel_windows`], which is `compute_log_mel_asr`.
+pub(crate) fn log_mel_windows_trimmed(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudioError> {
+    let log_mel = compute_log_mel_trimmed(samples)?;
+    split_mel_windows(&log_mel.normalized, log_mel.frames)
+}
+
 /// The Qwen3-ASR front end: the upstream's `Qwen3ASRFeatureExtractor`.
 ///
 /// It is `compute_log_mel` with three differences, all three taken from the
@@ -1036,6 +1044,23 @@ mod asr_front_end_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimmed_mel_matches_the_transformers_frame_count() {
+        let samples = vec![0.0; 16_000];
+        // Since the ASR front end (`compute_log_mel_asr`) counts
+        // `ceil(samples / hop)` frames, a sample count that is a multiple of
+        // the hop makes both windows carry the trimmed Transformers count.
+        let untrimmed = log_mel_windows(&samples).unwrap();
+        assert_eq!(untrimmed.len(), 1);
+        assert_eq!(untrimmed[0].valid_frames, 100);
+        assert_eq!(untrimmed[0].frames, 100);
+
+        let trimmed = log_mel_windows_trimmed(&samples).unwrap();
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed[0].valid_frames, 100);
+        assert_eq!(trimmed[0].frames, 100);
+    }
 
     fn pcm16_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
         let data_len = u32::try_from(samples.len() * 2).unwrap();

@@ -3,6 +3,7 @@ pub mod api;
 mod audio;
 mod audio_chat;
 mod audio_speech;
+mod audio_video;
 mod auk;
 mod decision;
 mod diffusion;
@@ -106,6 +107,7 @@ enum Backend {
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
+    AudioVideo(audio_video::AudioVideoBackend),
     Iris(iris_video::IrisBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
@@ -205,7 +207,7 @@ impl Backend {
             Self::Pjit(_) => "pjit",
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
-            Self::Video(_) | Self::Iris(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) | Self::AudioVideo(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1493,11 +1495,7 @@ async fn do_transcribe(
             }
         }
         Backend::Asr(backend) => {
-            let options = TranscriptionOptions {
-                language: language.clone(),
-                prompt: None,
-                max_new_tokens: 256,
-            };
+            let options = asr_transcription_options(language.clone(), prompt.clone());
             let runtime = backend.runtime.clone();
             let wav = wav;
             let result = compute_task(state.compute, move || {
@@ -1805,6 +1803,17 @@ async fn do_transcribe(
     }
 }
 
+fn asr_transcription_options(
+    language: Option<String>,
+    prompt: Option<String>,
+) -> TranscriptionOptions {
+    TranscriptionOptions {
+        language,
+        prompt,
+        max_new_tokens: 256,
+    }
+}
+
 async fn speech(
     State(state): State<AppState>,
     Json(req): Json<SpeechRequest>,
@@ -1960,6 +1969,22 @@ fn synthesize_tts_frames(
 // Backend construction
 // =============================================================================
 
+/// The MiniMax-H3 backend, built in its own frame.
+///
+/// `build_backend` materializes a whole `Backend` per branch, and the enum
+/// is 34 KB. The frame it gets in a debug build is already at the limit a
+/// test thread has, so the H3 branch builds its payload in a helper
+/// instead of adding a slot to the caller's frame.
+fn build_audio_video_backend(
+    options: &CliOptions,
+    source: Box<dyn TensorSource>,
+) -> Result<Arc<Backend>, String> {
+    Ok(Arc::new(Backend::AudioVideo(audio_video::build(
+        options,
+        Arc::from(source),
+    )?)))
+}
+
 fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
@@ -2037,6 +2062,9 @@ fn build_backend(
                 options,
                 Arc::from(source),
             )?)));
+        }
+        if crate::models::diffusion::minimax_h3::matches_model(source.as_ref()) {
+            return build_audio_video_backend(options, source);
         }
     }
     let decision_source =
@@ -3157,17 +3185,12 @@ fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
     let prefill_batch_size = options.effective_prefill_batch_size()?;
     let llm_source: Arc<dyn TensorSource> =
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
-    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
-        llm_source.metadata(k).cloned()
-    })?);
-    let pool = Arc::new(ComputePool::new(options.threads));
-    let decoder = Arc::new(Qwen3Model::from_source(
-        llm_source.clone(),
-        tokenizer,
-        pool,
-    )?);
-    if decoder.config().architecture != "qwen3vl" {
-        return Err("--audio requires a qwen3vl decoder".into());
+    let arch = llm_source
+        .metadata("general.architecture")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    if !matches!(arch, "qwen3vl" | "qwen3vlmoe") {
+        return Err("--audio requires a qwen3vl or qwen3vlmoe decoder".into());
     }
     let audio_source = match options.mmproj.as_deref() {
         Some(path) => Arc::from(open_or_exit(path, ComponentRole::Mmproj)),
@@ -3175,6 +3198,24 @@ fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
             open_bundled_audio_source(&options.model)?.ok_or("raw GGUF ASR requires --mmproj")?
         }
     };
+    if arch == "qwen3vlmoe"
+        && matches!(
+            audio_source.metadata("clip.has_vision_encoder"),
+            Some(MetaValue::Bool(true))
+        )
+    {
+        return Err(
+            "--audio selects the ASR backend; a full Qwen3-Omni vision mmproj is not \
+             supported here. Serve an audio-only Search-ASR mmproj, or use the CLI multimodal \
+             path for full Qwen3-Omni."
+                .into(),
+        );
+    }
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
+        llm_source.metadata(k).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(options.threads));
+    let decoder = Arc::new(Qwen3Model::from_source(llm_source, tokenizer, pool)?);
     let runtime = AsrRuntime::new(decoder, audio_source, prefill_batch_size)
         .map_err(|error| error.to_string())?;
     Ok(AsrBackend {
@@ -3494,6 +3535,7 @@ pub fn run_server() {
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("MiniMax-H3 serves POST /v1/videos/generations with a prompt and optional inline base64 references. Returns MP4 with stereo audio.");
         println!("VoxCPM2: --model VoxCPM2-BF16.gguf --tts [--steps N] [--cfg-scale F] [--max-tokens N] [--seed U32] [--instruction STYLE] serves POST /v1/audio/speech with input, optional reference_audio_base64 and paired prompt_audio_base64/prompt_text, WAV or streaming PCM at 48 kHz");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
@@ -3645,6 +3687,9 @@ pub fn run_server() {
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
+    let joint_video_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::minimax_h3::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
     let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
     // AuK requires a separate VAE GGUF and its options skip the image validators.
@@ -3665,6 +3710,8 @@ pub fn run_server() {
             crate::app::tts::validate_voxcpm2_options(&options).map(|_| ())
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
+        } else if joint_video_invocation {
+            crate::app::audio_video::defaults(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
         } else if let Some(kind) = diffusion_kind {
@@ -3841,6 +3888,11 @@ pub fn run_server() {
             "/v1/videos/generations",
             post(video_generation::generate)
                 .layer(DefaultBodyLimit::max(video_generation::MAX_JSON_BYTES)),
+        ),
+        Backend::AudioVideo(_) => router.route(
+            "/v1/videos/generations",
+            post(audio_video::generate)
+                .layer(DefaultBodyLimit::max(crate::app::audio_video::MAX_JSON)),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
@@ -4291,6 +4343,76 @@ mod server_mode_tests {
         for temperature in [0.5, f32::NAN, f32::INFINITY] {
             assert!(super::hy_transcription_options(None, Some(temperature)).is_err());
         }
+    }
+
+    #[test]
+    fn asr_transcription_options_preserve_language_and_prompt() {
+        let options = super::asr_transcription_options(
+            Some("English".into()),
+            Some("hotword context".into()),
+        );
+        assert_eq!(options.language.as_deref(), Some("English"));
+        assert_eq!(options.prompt.as_deref(), Some("hotword context"));
+        assert_eq!(options.max_new_tokens, 256);
+    }
+
+    fn metadata_gguf(name: &str, strings: &[(&str, &str)], bools: &[(&str, bool)]) -> PathBuf {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(((strings.len() + bools.len()) as u64).to_le_bytes());
+        for (key, value) in strings {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.bytes());
+            bytes.extend(8u32.to_le_bytes()); // GGUF_TYPE_STRING
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.bytes());
+        }
+        for (key, value) in bools {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.bytes());
+            bytes.extend(7u32.to_le_bytes()); // GGUF_TYPE_BOOL
+            bytes.push(u8::from(*value));
+        }
+        bytes.resize(bytes.len().div_ceil(32) * 32, 0);
+        let path = std::env::temp_dir().join(format!(
+            "rmi-meta-server-{name}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn server_asr_rejects_full_omni_vision_mmproj_before_loading_decoder() {
+        let model = metadata_gguf(
+            "qwen3vlmoe-model",
+            &[("general.architecture", "qwen3vlmoe")],
+            &[],
+        );
+        let mmproj = metadata_gguf(
+            "qwen3vlmoe-mmproj",
+            &[
+                ("general.architecture", "clip"),
+                ("clip.audio.projector_type", "qwen3a"),
+            ],
+            &[
+                ("clip.has_audio_encoder", true),
+                ("clip.has_vision_encoder", true),
+            ],
+        );
+        let options = CliOptions {
+            model: model.clone(),
+            audio: Some("unused.wav".into()),
+            mmproj: Some(mmproj.clone()),
+            ..CliOptions::default()
+        };
+        let error = super::build_asr(&options)
+            .err()
+            .expect("full Omni vision mmproj must be rejected");
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_file(mmproj).unwrap();
+        assert!(error.contains("full Qwen3-Omni vision mmproj"), "{error}");
     }
 
     #[test]

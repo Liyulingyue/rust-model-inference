@@ -20,6 +20,7 @@ pub mod clm;
 pub mod cohere_asr_v2;
 pub mod confucius4_t3po;
 pub(crate) use confucius4_t3po::translation;
+pub mod d3_nano;
 pub mod d3_turbo;
 pub mod decision;
 pub mod decoder_embedding;
