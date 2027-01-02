@@ -6,13 +6,14 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2027-01-01: `tools/` holds **136** test files and this script
-# covers **136** of them. The two Search-ASR tests
+# Re-measured 2027-01-02: `tools/` holds **137** test files and this script
+# covers **137** of them. The two Search-ASR tests
 # (`tools/converter/search_asr/test_convert_search_asr.py`,
-# `tools/oracle/search_asr/test_compare_trace.py`) and the three MiniMax-H3
+# `tools/oracle/search_asr/test_compare_trace.py`), the three MiniMax-H3
 # tests (`tools/converter/minimax_h3/test_convert.py`,
 # `tools/oracle/minimax_h3/test_cli.py`,
-# `tools/oracle/minimax_h3/test_compare.py`) were run first and passed.
+# `tools/oracle/minimax_h3/test_compare.py`) and the D3 Nano converter test
+# (`tools/converter/d3_nano/test_convert.py`) were run first and passed.
 #
 # `scripts/tools_test_audit.py --check` is the gate that keeps it that way:
 # a new test file under `tools/` has to be added here, and the audit says
@@ -79,6 +80,7 @@ tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
 tools/converter/confucius4_t3po/test_convert.py
+tools/converter/d3_nano/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dots_scribe/test_convert_dots_scribe.py

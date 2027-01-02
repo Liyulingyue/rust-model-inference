@@ -1,0 +1,10 @@
+{
+  "context": "The package arrived on time, but the glass inside was broken. The customer requests a refund.",
+  "questions": [
+    {
+      "text": "What is the customer's overall sentiment?",
+      "options": ["Satisfied", "Dissatisfied", "Neither"]
+    }
+  ],
+  "positive": "A"
+}
