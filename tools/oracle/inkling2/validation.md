@@ -184,6 +184,15 @@ Inkling 2 uses the default projection, softmax, and attention arithmetic. BF16 p
 | CPU vs llama.cpp, IQ4_NL-16GB F32 KV, 1,281-token prompt | 0/2 | 1/2 | 7.182% | 0.021845 |
 | Strict MoltenVK vs CPU, capital prompt for all three GGUFs and both KV formats | 36/36 | 36/36 | `1.4720e-7` | `3.1446e-12` |
 
+The first row was measured before the three shared contracts described below
+changed, so it describes the runtime as it was then; the re-measurement in the
+next section gives the before/after for the same 108-step matrix (three GGUFs,
+F32 and F16 KV, six steps per prompt) on the NVIDIA shared-memory machine, and
+the M3 Max figures for the current runtime were not re-taken. The two rows are
+not directly comparable: the M3 Max reference builds ran with Accelerate, while
+the NVIDIA ones were built with the CPU backend only, so the reference logits
+themselves differ.
+
 In the reference diagnosis, a normalized FFN input difference of about `1.42e-7` relative L2 moved one Q8_0 activation code from −30 to −31. Expert routing can amplify that rounding change across repeated visits. The ARM-specific arithmetic at `fcdaedda5` passed 108/108 short steps and both sliding-window steps on the M3 Max. The pinned replay and tensor traces retain that diagnosis for comparison with the default path.
 
 CLI, JSON HTTP, SSE, and context overflow passed all 18 weight, KV, and compute-policy combinations. Single and grouped JEV passed all nine F32 combinations. With F32 KV and CPU, all three GGUFs answered Paris and 8 and attributed the blue sky to atmospheric scattering. The IQ4_NL-16GB tool fixture returned a tool call through JSON and SSE and used its result in the next turn. With the ICD disabled, strict Vulkan reported a missing device and Auto passed generation, SSE, and overflow on CPU.

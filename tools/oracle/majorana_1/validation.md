@@ -39,11 +39,11 @@ for `The capital of France is`.
 
 | Weight format | CPU CLI / HTTP | Auto | Strict Vulkan | Alignment | Status |
 | --- | --- | --- | --- | --- | --- |
-| BF16 | passed | untested | untested | 6/6 CPU | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
+| BF16 | passed | passed | passed | 6/6 CPU (M4); 6/6 greedy, 5/6 numeric on the NVIDIA host | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
 | F32 | pending | pending | pending | pending | converter and runtime path present; the 104 GB export buys no new separation (see the ladder below) |
 | F16 | pending | pending | pending | pending | converter and runtime path present; the 52 GB export is the cheap near-zero-noise row |
 | Q8_0 | pending | pending | pending | pending | converter and runtime path present; would add the Q8_0 activation path on the 128 expert banks |
-| Q4_K mixed | passed | passed | passed | 3/6 each CPU and Vulkan | 17.6 GiB export, Q8_0 fallback for 1,152-wide expert down rows |
+| Q4_K mixed | passed | passed | passed | 3/6 each CPU and Vulkan (M4); 6/6 greedy, 2/6 numeric on the NVIDIA host | 17.6 GiB export, Q8_0 fallback for 1,152-wide expert down rows |
 | IQ4_NL | pending | pending | pending | pending | converter and runtime path present; 32-value blocks divide the 1,152-wide expert rows, so the export stays single-type |
 
 The existing Inkling 2 device path offloads the output projection. Attention,
@@ -62,11 +62,13 @@ the legacy Inkling 2 files, with the same model-agnostic fixture in
 unimplemented, and the same harness would close it -- the fixture's inputs do
 not mention the model, though the label it expects ("Blue" for "The sky is
 blue.") is a property of the model's own template, so the first run reports
-whether that expectation holds here. The BF16 row has no Auto or strict Vulkan
-cell either: the device path offloads the output projection only, and the
+whether that expectation holds here. The BF16 row had no Auto or strict Vulkan
+cell on the M4 host: the device path offloads the output projection only, and the
 Q4_K row already shows what that path costs -- its Vulkan and CPU columns are
 identical (3/6 steps within tolerance, max relative L2 0.032178 on both), so
-the device output projection adds nothing to the residual.
+the device output projection adds nothing to the residual. The NVIDIA
+re-measurement below filled those two cells for BF16, and the device columns
+are identical to the CPU column there as well.
 
 ### The weight-format ladder
 
@@ -158,6 +160,47 @@ over the six steps was zero. Both paths execute the expert loop on CPU.
 Quantization loss was measured by replaying the BF16 history in llama.cpp
 with Q4_K. The maximum relative L2 was 0.07693 and maximum KL was 0.01599.
 All six greedy IDs agreed.
+
+### Re-measurement on the NVIDIA shared-memory machine
+
+The conversion and the runtime were run again on an aarch64 Linux host with
+121 GiB of unified memory and 20 cores, against the same pinned source release
+and the same pinned reference commit.
+
+The source came from ModelScope revision `8d58a811097f32dabe9507a4e10b4baafc1e74f8`:
+all 40 files matched `source.json` by size and SHA-256. The materializer turned
+the packed payload into 28 shards (28,444,577,352 bytes) and a
+`majorana_1_materialized_v1` receipt with 742 tensors (F32 74, BF16 572,
+F8_E4M3 48, U8 48); the converter's own `verify_checkpoint` accepted that
+receipt against the shard headers. The BF16 export through the pinned
+llama.cpp exporter produced 52,226,509,312 bytes and 704 tensors; the mixed
+Q4_K export, quantized by the pinned `llama-quantize` built from a Git checkout
+at the pinned commit, produced 18,880,210,432 bytes.
+
+| Weights and device | Greedy matches | Within both tolerances | Max relative L2 | Max KL |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 CPU | 6/6 | 5/6 | 0.020846 | 0.000557 |
+| BF16 strict Vulkan | 6/6 | 5/6 | 0.020846 | 0.000557 |
+| Q4_K mixed CPU | 6/6 | 2/6 | 0.057166 | 0.004471 |
+| Q4_K mixed strict Vulkan | 6/6 | 2/6 | 0.057166 | 0.004471 |
+
+The reference is the pinned llama.cpp commit built with the CPU backend only, and
+the prompt IDs are the ones above. The greedy IDs agree with the Apple M4 row on
+all six steps for both formats; the numeric residuals are larger than the M4
+numbers (BF16 5/6 against 6/6, Q4_K 2/6 against 3/6), which is what a different
+reference build on a different CPU produces -- the same effect the shared
+Inkling 2 record documents for its own matrix. The device rows are identical to
+their CPU rows, as the M4 rows are. A repeat of the BF16 CPU oracle reproduced
+the 200,058 logits bit for bit, so the residuals come from the contracts and the
+reference build, not from run-to-run noise.
+
+The BF16 runtime run on this host produced six greedy tokens in 14.61 s with a
+27.5 GB resident set (the 52 GB file is mapped, so only the touched pages are
+resident). Auto and strict Vulkan each recorded six output-projection submissions
+and 926,319,680 uploaded bytes -- the same counts the M4 row records -- and
+produced the same text as the CPU path. The shared Inkling 2 interface harness
+passed CLI, JSON HTTP, SSE and context overflow for the Q4_K file on CPU, Auto
+and strict Vulkan, with Vulkan submissions in the two device rows.
 
 ## Short decode benchmark before the precision changes
 
