@@ -73,11 +73,18 @@ def list_block(text: str, marker: str) -> list[str]:
 
 
 def tree_files() -> list[str]:
-    """Every test file under `tools/`, as repository-relative paths."""
+    """Every test file under `tools/`, as repository-relative paths.
+
+    A virtual environment under `tools/` is not part of the tree: an
+    oracle may keep its own `.venv` there (the vibevoice oracle does,
+    and its README tells the reader to create one), and the packages
+    inside it ship their own `test_*.py` files. Those are the
+    dependencies' tests, not this repository's.
+    """
     return sorted(
         path.relative_to(ROOT).as_posix()
         for path in TOOLS.rglob("test_*.py")
-        if path.is_file()
+        if path.is_file() and ".venv" not in path.relative_to(TOOLS).parts
     )
 
 
