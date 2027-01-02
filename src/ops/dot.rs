@@ -233,7 +233,10 @@ pub(crate) fn dot_f16_kv(a: &[u16], b: &[u16], n: usize) -> f32 {
     if n >= 32
         && n.is_multiple_of(32)
         && has_neon()
-        && std::arch::is_aarch64_feature_detected!("fp16")
+        // `dot_f16_half_neon` is `fmla .8h`, which needs FEAT_ASIMDHP. The
+        // std macro cannot answer that: with `+fp16` on the command line it
+        // is a constant `true` (see `ops::capability`).
+        && crate::ops::capability::has_fp16_simd()
     {
         // SAFETY: both slices cover n elements, in full groups of 32.
         let sum = unsafe { dot_f16_half_neon(a.as_ptr(), b.as_ptr(), n) };
@@ -320,17 +323,29 @@ unsafe fn dot_f16_avx2(a: &[u16], b: &[u16], n: usize) -> f32 {
 
 pub(crate) fn f16_uses_neon_accumulators(n: usize) -> bool {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    return n >= 32
-        && has_neon()
-        && if cfg!(feature = "ggml-f16-dot-parity") {
-            std::arch::is_aarch64_feature_detected!("fp16")
-        } else {
-            std::arch::is_aarch64_feature_detected!("fhm")
-        };
+    return n >= 32 && has_neon() && f16_accumulators_available();
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         let _ = n;
         false
+    }
+}
+
+/// Can the half-precision assembly behind the F16 dots run on this CPU?
+///
+/// Not `is_aarch64_feature_detected!`: with `+fp16` / `+fhm` on the command
+/// line -- which is what the assembly needs to be assembled at all -- that
+/// macro is a constant `true`, and a CPU without half-precision arithmetic
+/// then takes the assembly and dies on it. `ops::capability` asks the kernel
+/// instead. See its module docs.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn f16_accumulators_available() -> bool {
+    if cfg!(feature = "ggml-f16-dot-parity") {
+        // `fmla .8h` needs FEAT_ASIMDHP.
+        crate::ops::capability::has_fp16_simd()
+    } else {
+        // `fmlal` needs FEAT_ASIMDFHM.
+        crate::ops::capability::has_fp16_fml()
     }
 }
 
@@ -720,6 +735,13 @@ unsafe fn _mm_hsum_ps_4(v: std::arch::x86_64::__m128) -> std::arch::x86_64::__m1
 ))]
 use dot_f16_half_neon as dot_f16_neon;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+// The feature is enabled *here* rather than on the whole crate: `fmla .8h`
+// needs LLVM's `fullfp16`, and a crate-wide `-C target-feature=+fp16` would
+// also turn `is_aarch64_feature_detected!("fp16")` into a constant `true`,
+// which is how the F16 paths ended up running on CPUs that have no
+// half-precision arithmetic. Keeping it local leaves the crate buildable
+// without any FP16 flag and leaves the runtime probe honest.
+#[target_feature(enable = "fp16")]
 unsafe fn dot_f16_half_neon(x: *const u16, y: *const u16, n: usize) -> f32 {
     debug_assert_eq!(n % 32, 0);
     let bits: u32;
@@ -785,6 +807,11 @@ unsafe fn dot_f16_half_neon(x: *const u16, y: *const u16, n: usize) -> f32 {
     target_endian = "little",
     not(feature = "ggml-f16-dot-parity")
 ))]
+// The feature is enabled *here* rather than on the whole crate: `fmlal`
+// needs LLVM's `fp16fml`, and a crate-wide `-C target-feature=+fhm` would
+// also turn `is_aarch64_feature_detected!("fhm")` into a constant `true`.
+// See `dot_f16_half_neon` and `ops::capability`.
+#[target_feature(enable = "fhm")]
 unsafe fn dot_f16_neon(x: *const u16, y: *const u16, n: usize) -> f32 {
     debug_assert_eq!(n % 32, 0);
     let bits: u32;

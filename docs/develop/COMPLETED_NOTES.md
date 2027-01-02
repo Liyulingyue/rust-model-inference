@@ -8315,3 +8315,73 @@ CPU/Auto/strict Vulkan 与 Q8_0 的 ×2 Auto/strict Vulkan 均含 CLI/HTTP，BF1
 **教训**：共享算子「逐位不变」不能只靠读码断言——要么有等价的直接测试，要么在
 `validation.md` 写出调用方与对照证据；多模型共用的 tile 大小变化要连带检查包含
 同一 `.glsl` 的其它 shader（这里 `f16_weight_only_tiled` 也被同一 include 改到）。
+### 4.122 aarch64 的半精度门被编译期开关短路了：`is_aarch64_feature_detected!` 在 `+fp16` 下恒为 `true`
+
+**现象**（#548，华为 P10 / Kirin 970 / Android 9 报告）：`KvFormat::F16` 一发消息就
+SIGILL（`ILL_ILLOPC`），`KvFormat::F32` 正常输出 ⇒ ⇒ 崩的不是模型也不是 prompt，是
+**KV cache 的精度**。
+
+⇒ ⇒ **根因**：`ops::dot` 里那两条手写汇编（`fmla .8h` 与 `fmlal`）**必须**靠编译期
+特性才编得出来（LLVM 的 `fullfp16` / `fp16fml`），而守它们的那道门用的是
+`std::arch::is_aarch64_feature_detected!` —— 那个宏在特性于编译期已启用时**展开成
+`true`**（std 文档原话：「When the feature is known to be enabled at compile time
+(e.g. via `-Ctarget-feature`) the macro expands to `true`」）。
+
+⇒ ⇒ 于是这条链闭合了：**消费者为了让 crate 编得出来而加 `-C target-feature=+fp16`
+⇒ 探测被短路成恒真 ⇒ 没有任何 CPU 特征检查能拦住它 ⇒ 在没有半精度算术的 CPU 上
+（Kirin 970 的 A53/A72）第一条 `fmla` 就是 SIGILL**。⇒ ⇒ **「不支持就退回标量」那道
+保护，恰好在需要它的那种构建下形同虚设。**
+
+**实测确认**（本机交叉编译到 aarch64，看生成码）：`+fp16` 下 `is_aarch64_feature_detected!("fp16")`
+编译出来就是常量 `1`；`+fhm` 下 `"fhm"` 同理；而 `+dotprod` 没有这个毛病（编译期没开
+它，宏仍是运行期检查）⇒ ⇒ **这不是「探测写错了」，是「探测和它要守的东西被同一个开关
+绑在一起」**。
+
+⇒ ⇒ **修法分两层，第二层是第一层的前提**：
+
+① **探测不再依赖编译期** —— 新模块 `src/ops/capability.rs` 直接读 `AT_HWCAP`（内核给的
+答案，任何编译期开关都改不了它）：`fphp`（FEAT_FP16）、`asimdhp`（FEAT_ASIMDHP）、
+`asimdfhm`（FEAT_ASIMDFHM）；`getauxval` 拿不到时退回读 `/proc/cpuinfo` 的 `Features`
+行，再拿不到就回答「没有」（走标量）。Apple silicon 全都有这三样（ARMv8.5-A），直接答
+「有」；FreeBSD / OpenBSD / Windows 保留 std 的探测，但**只在编译期开关没开的时候**（开了
+那个宏就是常量，不能当证据）。
+
+② **汇编不再要求整包开开关** —— 两条汇编各自带 `#[target_feature(enable = "fp16")]` /
+`#[target_feature(enable = "fhm")]` ⇒ ⇒ **这个 crate 在 aarch64 上不需要任何 FP16 编译
+开关就能编出来**（改之前 `cargo build --target aarch64-unknown-linux-gnu --lib` 直接报
+`instruction requires: fp16fml`；改之后同一个命令通过，`+fp16`、CI 的
+`target-cpu=neoverse-n1 +fhm`、以及报告者那套 `+fp16` 三种配置都通过）。⇒ ⇒ 这一步让
+「没人被迫加 `+fp16`」成为可能，① 那道门才重新变成**运行期**的门。
+
+⇒ ⇒ **顺带更正一条**：issue 里那张「波及面」表把 `vcvt`（f16 ↔ f32 转换）也算成需要
+FEAT_ASIMDHP —— **不对**。A64 的浮点转换集（`fcvt` / `fcvtl`）**基线就含半精度**，标准库
+自己的 aarch64 `vcvt_f32_f16` 也只标了 `neon`（实测：不带任何 FP16 开关就能编出
+`fcvtl v0.4s, v0.4h`）⇒ ⇒ 真正要守的只有那两条**半精度算术**汇编，`ops::float` /
+`ops::activation::gelu` / `ops::kernel::f16` 那几条转换路径**不需要**这道门。
+
+⇒ ⇒ **门禁**：① `src/ops/capability.rs` 的单测把 `AT_HWCAP` 的位、`/proc/cpuinfo` 的
+解析、以及「`dot.rs` 里不许再出现 `is_aarch64_feature_detected!("fp16" / "fhm")`」钉住；
+② aarch64 CI 多两步 —— 一步用 `-C target-feature=-dotprod,-fp16,-fhm` 编译（那几个探测
+因此仍是运行期的，跟 `-dotprod` 一个道理），一步**不带任何 FP16 开关真去 build**（必须
+是 build 而不是 check —— `check` 不跑汇编器，看不见「目标没有这条指令」）。
+
+**教训一**：**「运行期探测」和「编译期开关」绑在一起时，运行期那一半就不成立** —— 不是
+宏写错了，是宏的语义（编译期已知 ⇒ 恒为 `true`）和它的用途（守一条编译期才编得出来的
+汇编）天生冲突。⇒ ⇒ 凡是「为了编过所以要开某个开关」的代码，开关就会把守着它的探测
+一起废掉 ⇒ ⇒ **这类探测只能问硬件**（`AT_HWCAP`、`/proc/cpuinfo`），不能问编译器。
+
+**教训二**：**「编译期需要」和「运行期需要」是两条不同的轴** —— 汇编要 `fullfp16` /
+`fp16fml` 才编得出来，跑它要 FEAT_ASIMDHP / FEAT_ASIMDFHM 才行。把前者搬到函数级
+`#[target_feature]` 上，两条轴就分开了：**crate 不再要求消费者开那个开关**，而消费者
+**万一**还是开了（比如别的原因），运行期的门依然是真的。
+
+**教训三**：**issue 里的「波及面」要逐条复核，不要照单全收** —— 那张表把 `vcvt` 也列进去
+了，而它其实是基线指令；照单全收会让这次修复多出三处不必要的门（多一道门就是多一处
+「门自己出错」的机会）。⇒ ⇒ 判据是**那条指令在目标架构的基线里吗**，不是「它跟半精度
+有关吗」。
+
+**关联**：`src/ops/capability.rs`（新的探测模块）、`src/ops/dot.rs`（两条汇编的
+`#[target_feature]` 与两处守门）、`scripts/ci-aarch64-suite.sh`（新增
+`ops::capability::arm_tests` 过滤器）、`.github/workflows/ci.yml`（aarch64 job 的两个
+FP16 开关与新增的 build 步骤）、`Cargo.toml`（`ggml-f16-dot-parity` 的说明）、
+`README.md`（ARM64 一节）。
