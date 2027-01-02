@@ -1,8 +1,11 @@
 //! Loading and input handling shared by the CLI and HTTP voice routes.
 use crate::app::{text::RuntimeOptions, CliOptions};
 use crate::format::ggufrs::{open_model_source, ComponentRole};
-use crate::models::minicpmo::{conversation::VoiceEngine, speech::Speech};
-use crate::models::qwen3::Qwen3Model;
+use crate::models::minicpmo::{
+    conversation::{LanguageModel, VoiceEngine},
+    speech::{version_of, Speech},
+    Version,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{io::Read, sync::Arc};
 
@@ -10,12 +13,20 @@ const MAX_REFERENCE_BYTES: usize = 2 * 1024 * 1024;
 // Allow the Base64 expansion and JSON envelope of a 2 MiB reference WAV.
 pub(super) const VOICE_MESSAGE_LIMIT: usize = 3 * 1024 * 1024;
 
-fn token2wav_files(root: &std::path::Path, duplex: bool) -> Result<Option<Vec<u32>>, String> {
+fn token2wav_files(
+    root: &std::path::Path,
+    duplex: bool,
+    version: Version,
+) -> Result<Option<Vec<u32>>, String> {
+    let vocoder = match version {
+        Version::V45 => "hifigan2.gguf",
+        Version::V55 => "causal_hift.gguf",
+    };
     let missing: Vec<_> = [
         "encoder.gguf",
         "flow_extra.gguf",
         "flow_matching.gguf",
-        "hifigan2.gguf",
+        vocoder,
         "prompt_cache.gguf",
     ]
     .into_iter()
@@ -27,6 +38,9 @@ fn token2wav_files(root: &std::path::Path, duplex: bool) -> Result<Option<Vec<u3
             root.display(),
             missing.join(", ")
         ));
+    }
+    if version == Version::V55 {
+        return Ok(None);
     }
     let mask = root.join("tokenizer_config.json");
     if mask.try_exists().map_err(|e| e.to_string())? {
@@ -93,42 +107,58 @@ pub(super) fn load(opts: RuntimeOptions, options: &CliOptions) -> Result<Arc<Voi
         .tts_mmproj
         .as_deref()
         .ok_or("--tts-mmproj must be the token2wav-gguf directory")?;
-    let forbidden = token2wav_files(root, options.duplex)?;
+    let tts: Arc<dyn crate::core::tensor::TensorSource> =
+        open_model_source(path, ComponentRole::Llm)
+            .map_err(|e| e.to_string())?
+            .into();
+    let version = version_of(&*tts)?;
+    let forbidden = token2wav_files(root, options.duplex, version)?;
     let open = |name: &str| {
         open_model_source(&root.join(name), ComponentRole::Mmproj)
             .map(Arc::from)
             .map_err(|e| format!("{name}: {e}"))
     };
     let speech = Speech {
-        tts: open_model_source(path, ComponentRole::Llm)
-            .map_err(|e| e.to_string())?
-            .into(),
+        tts,
         encoder: open("encoder.gguf")?,
         extra: open("flow_extra.gguf")?,
         flow: open("flow_matching.gguf")?,
-        hift: open("hifigan2.gguf")?,
+        hift: open(match version {
+            Version::V45 => "hifigan2.gguf",
+            Version::V55 => "causal_hift.gguf",
+        })?,
         prompt: open("prompt_cache.gguf")?,
-        reference: root
-            .join("reference.gguf")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-            .then(|| open("reference.gguf"))
-            .transpose()?,
+        reference: if version == Version::V45 {
+            root.join("reference.gguf")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+                .then(|| open("reference.gguf"))
+                .transpose()?
+        } else {
+            None
+        },
         // Duplex microphone and speech decoding run concurrently.
         pool: Arc::new(crate::ComputePool::new(opts.pool.n_threads())),
     };
-    if options.ref_audio.is_some() && (speech.reference.is_none() || opts.audio_mmproj.is_none()) {
+    if options.ref_audio.is_some() && opts.audio_mmproj.is_none() {
+        return Err("Reference audio requires --audio-mmproj".into());
+    }
+    if options.ref_audio.is_some()
+        && speech.reference.is_none()
+        && !(version == Version::V55 && options.duplex)
+    {
         return Err(
             "Voice cloning requires --audio-mmproj and token2wav-gguf/reference.gguf".into(),
         );
     }
-    let llm = Qwen3Model::from_source(
+    let llm = LanguageModel::from_source(
+        version,
         opts.source.clone(),
         opts.tokenizer.clone(),
         opts.pool.clone(),
     )?;
     let engine = VoiceEngine {
-        capacity: opts.capacity_for(llm.config().n_ctx),
+        capacity: opts.capacity_for(llm.context_length()),
         llm,
         speech,
         forbidden,
@@ -220,7 +250,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("minicpmo-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("flow_matching.gguf"), []).unwrap();
-        let err = token2wav_files(&dir, false).unwrap_err();
+        let err = token2wav_files(&dir, false, Version::V45).unwrap_err();
         for name in [
             "encoder.gguf",
             "flow_extra.gguf",
@@ -230,8 +260,8 @@ mod tests {
             assert!(err.contains(name));
             std::fs::write(dir.join(name), []).unwrap();
         }
-        assert_eq!(token2wav_files(&dir, false).unwrap(), None);
-        assert!(token2wav_files(&dir, true)
+        assert_eq!(token2wav_files(&dir, false, Version::V45).unwrap(), None);
+        assert!(token2wav_files(&dir, true, Version::V45)
             .unwrap_err()
             .contains("tokenizer_config.json"));
         std::fs::write(
@@ -239,8 +269,28 @@ mod tests {
             br#"{"bad_token_ids":[2,2,151643]}"#,
         )
         .unwrap();
-        let err = token2wav_files(&dir, true).unwrap_err();
+        let err = token2wav_files(&dir, true, Version::V45).unwrap_err();
         assert!(err.contains("6965") && err.contains("2 distinct IDs (largest 151643)"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v55_requires_causal_hift_without_a_tokenizer_mask() {
+        let dir = std::env::temp_dir().join(format!("minicpmo-v55-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in [
+            "encoder.gguf",
+            "flow_extra.gguf",
+            "flow_matching.gguf",
+            "prompt_cache.gguf",
+            "causal_hift.gguf",
+        ] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(token2wav_files(&dir, true, Version::V55).unwrap(), None);
+        std::fs::remove_file(dir.join("causal_hift.gguf")).unwrap();
+        let err = token2wav_files(&dir, true, Version::V55).unwrap_err();
+        assert!(err.contains("causal_hift.gguf"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

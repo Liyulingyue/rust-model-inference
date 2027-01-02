@@ -143,5 +143,90 @@
     "size": 117202,
     "sha256": "e578de05a95804bb15237a6fd7c236414e0160cd76751da82c9f7f0d134596e7",
     "revision": "57e2a63b47677b063558c717054de405d88a43d1"
+  },
+  "5_5/config.json": {
+    "size": 5836,
+    "sha256": "c4be68bf9f475e260f47dd60ffb37d9eea5fbd1a7d36c05dd2e99d45a44d418d",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/chat_template.jinja": {
+    "size": 7643,
+    "sha256": "c5bb3ab9196915df1287b8bd89b41d1391775981aa15a88a91dfa54f0a5a68fd",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/tokenizer.json": {
+    "size": 20006639,
+    "sha256": "5258fbbb4ba0f29e68974251e7fcbcf36d39c07cc6ccca063b7b6243ea93a14e",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/tokenizer_config.json": {
+    "size": 2517,
+    "sha256": "837f3eb527b5144a75712c0ed5d90071c04899b80d45ded3a7c4cad6669f6055",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/modeling_minicpmo.py": {
+    "size": 103980,
+    "sha256": "92bbac92f9006716df6522a5ae60c8ccbd5272c6b8791d1e3d101382e671d9dd",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/mrope_canvas.py": {
+    "size": 35934,
+    "sha256": "61378e4a8b94916e650e29901f8804d1566ab4701412d4ade0fcb3745d0d2de2",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/cap_duplex.py": {
+    "size": 46809,
+    "sha256": "10275f53319fa51cef799e71a12a0f115ebd1b0e8335c2b9c462b67a7e31e978",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/processing_minicpmo.py": {
+    "size": 73795,
+    "sha256": "9ad79120489cfd1f9569f8d1654f1b5209d06a9aa876bf8089343503c2a748b4",
+    "revision": "240d82c07d0b15e16879a14297869646ff002a94"
+  },
+  "5_5/MiniCPM-o-5_5-Q4_K_M.gguf": {
+    "size": 21166323776,
+    "sha256": "20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/vision/MiniCPM-o-5_5-vision-F16.gguf": {
+    "size": 1106898496,
+    "sha256": "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/audio/MiniCPM-o-5_5-audio-F16.gguf": {
+    "size": 630791392,
+    "sha256": "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/tts/MiniCPM-o-5_5-tts-F16.gguf": {
+    "size": 837197888,
+    "sha256": "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/token2wav-gguf/encoder.gguf": {
+    "size": 151338848,
+    "sha256": "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/token2wav-gguf/flow_extra.gguf": {
+    "size": 13663232,
+    "sha256": "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/token2wav-gguf/flow_matching.gguf": {
+    "size": 458250144,
+    "sha256": "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/token2wav-gguf/prompt_cache.gguf": {
+    "size": 211612928,
+    "sha256": "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
+  },
+  "5_5/token2wav-gguf/causal_hift.gguf": {
+    "size": 83079104,
+    "sha256": "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73",
+    "revision": "71d5672675cf656431ee4866001a28cf3b3e605d"
   }
 }

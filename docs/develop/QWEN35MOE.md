@@ -1,14 +1,18 @@
 # qwen35moe — MiniCPM-V 4.7 35B-A3B language tower
 
-Current Vulkan status: the resident executor now records Q8_0/F32 routed and
-shared experts. Sage-A1.5 hardware results, numerical bounds, reproduction and
-format limits are tracked in [the Sage validation record](../../tools/oracle/sage_a15/README.md).
+Current Vulkan status: the resident executor records routed and shared experts
+for the prepared formats supported by the selected-expert kernels, including
+mixed Q4_K/Q6_K routed weights and the quantized all-slots projection path.
+Sage-A1.5 hardware results, numerical bounds, reproduction and format limits
+are tracked in [the Sage validation record](../../tools/oracle/sage_a15/README.md).
 Default `qwen35moe` forwards select reference arithmetic within the graph and
 its compute workers, then restore the previous dispatch. This disables explicit
 CPU SIMD branches for this architecture; Vulkan retains packed integer dots.
-The Sage record validates this policy. MiniCPM-V's tower has not been rerun in
-this follow-up, so its earlier measurements below remain revision-specific.
-The investigation below describes the earlier CPU implementation.
+The Sage record validates this policy. MiniCPM-o 5.5 opts into the native
+SIMD/Vulkan arithmetic at load time and batches CPU MoE projections; `RMI_SCALAR=1`
+still forces the reference path. MiniCPM-V's tower has not been rerun in this
+follow-up, so its earlier measurements below remain revision-specific. The
+investigation below describes the earlier CPU implementation.
 
 Extracted while adapting [OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf]. Everything here
 is read off the pinned oracle (`69f201a2`, `src/models/qwen35moe.cpp`) and off

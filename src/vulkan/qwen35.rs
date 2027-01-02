@@ -1,7 +1,7 @@
 use super::ops::{
-    require_qwen35_attention, required_activation_contracts, ArenaRegion, ExpertSelection,
-    GpuMatmulSpec, GpuWeightFormat, GpuWeightLayout, MhcRegions, MhcShape, OperatorBindings,
-    Qwen3Ops, TokenCommands,
+    require_qwen35_attention, required_activation_contracts, ArenaRegion, ExpertActivationLayout,
+    ExpertQ8, ExpertSelection, GpuMatmulSpec, GpuWeightFormat, GpuWeightLayout, MhcRegions,
+    MhcShape, OperatorBindings, Qwen3Ops, TokenCommands,
 };
 use super::qwen3::UploadedBuffers;
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -10,7 +10,7 @@ use crate::core::scratchpad::KvCache;
 use crate::core::tensor::GGMLType;
 use crate::models::qwen35::trunk::{
     config::Qwen35Moe,
-    weights::{MtpWeights, Qwen35MoeWeights},
+    weights::{MtpWeights, Qwen35LayerWeights, Qwen35MoeWeights},
 };
 use crate::models::qwen35::{Qwen35Config, Qwen35Model};
 use crate::ops::kernel::Weight;
@@ -601,20 +601,24 @@ impl Qwen35ArenaLayout {
                 0
             },
         )?;
-        let quant_rows = qwen35_product("quantized rows", &[rows, quant_len.div_ceil(4) * 4])?;
+        let quant_row_count = qwen35_product("quantized row count", &[rows, expert_slots])?;
+        let quant_rows = qwen35_product(
+            "quantized rows",
+            &[quant_row_count, quant_len.div_ceil(4) * 4],
+        )?;
         let q8 = qwen35_region(&mut cursor, quant_rows)?;
         let q8_scales = qwen35_f32_region(
             &mut cursor,
-            qwen35_product("Q8 scales", &[rows, quant_len.div_ceil(32)])?,
+            qwen35_product("Q8 scales", &[quant_row_count, quant_len.div_ceil(32)])?,
         )?;
         let q4_1_input_sums = qwen35_f32_region(
             &mut cursor,
-            qwen35_product("Q4 sums", &[rows, quant_len.div_ceil(32)])?,
+            qwen35_product("Q4 sums", &[quant_row_count, quant_len.div_ceil(32)])?,
         )?;
         let q8k = qwen35_region(&mut cursor, quant_rows)?;
         let q8k_scales = qwen35_f32_region(
             &mut cursor,
-            qwen35_product("Q8K scales", &[rows, quant_len.div_ceil(256)])?,
+            qwen35_product("Q8K scales", &[quant_row_count, quant_len.div_ceil(256)])?,
         )?;
         // Persistent K and V are packed pairs. Transaction deltas stay
         // expanded, rounded once by the same shader that writes the cache.
@@ -922,6 +926,8 @@ struct MoeBindings {
     router: Projection,
     gate_up: OperatorBindings,
     down: OperatorBindings,
+    gate_format: GpuWeightFormat,
+    down_format: GpuWeightFormat,
     shared: Option<SharedExpertBindings>,
 }
 
@@ -1028,6 +1034,8 @@ pub(crate) struct Qwen35VulkanSession {
     v_delta: Vec<f32>,
     conv_state: Vec<f32>,
     ssm_state: Vec<f32>,
+    host_state: bool,
+    long_submission: bool,
 }
 
 impl Qwen35VulkanSession {
@@ -1160,7 +1168,7 @@ impl Qwen35VulkanSession {
             let experts = layer
                 .moe
                 .as_ref()
-                .filter(|weights| device_moe_format(weights).is_none())
+                .filter(|weights| device_moe_formats(weights).is_none())
                 .map_or(0, |weights| weights.n_expert);
             experts
                 .checked_mul(3)
@@ -1191,7 +1199,7 @@ impl Qwen35VulkanSession {
             .layers
             .iter()
             .filter_map(|layer| layer.moe.as_ref())
-            .any(|weights| device_moe_format(weights).is_none());
+            .any(|weights| device_moe_formats(weights).is_none());
         let folded = model.output_weight.kernel.hadamard_input_map().is_some();
         let mut arena_size = layout.total_size();
         let rotation = if folded {
@@ -1235,6 +1243,19 @@ impl Qwen35VulkanSession {
             })
             .transpose()?;
         let mut buffers = UploadedBuffers::new(context);
+        if context.is_apple_integrated() {
+            let matrices = collect_file_weight_slices(model);
+            let slices = matrices
+                .iter()
+                .map(|bytes| bytes.as_ref())
+                .collect::<Vec<_>>();
+            let mapped = super::file_weights::FileWeights::streaming(
+                context,
+                model.mapped_file.clone(),
+                Some(&slices),
+            )?;
+            buffers.set_mapped(mapped);
+        }
         let mut layers = Vec::with_capacity(model.layers.len());
 
         for (layer_index, layer) in model.layers.iter().enumerate() {
@@ -1336,12 +1357,14 @@ impl Qwen35VulkanSession {
                     .as_ref()
                     .ok_or_else(|| VulkanError::UnsupportedShape("missing MoE weights".into()))?;
                 validate_moe(moe, cfg, config.n_embd).map_err(VulkanError::UnsupportedShape)?;
-                if let Some(format) = device_moe_format(moe) {
-                    let gate_up_buffers =
-                        [buffers.upload(moe.gate_exps)?, buffers.upload(moe.up_exps)?];
-                    let gate_up = ops.bind_weight_buffers(&gate_up_buffers, &[format; 2])?;
-                    let down_buffer = buffers.upload(moe.down_exps)?;
-                    let down = ops.bind_weight_buffers(&[down_buffer], &[format])?;
+                if let Some((gate_format, down_format)) = device_moe_formats(moe) {
+                    let gate_up_ranges = [
+                        buffers.upload_or_import_mapped(moe.gate_exps)?,
+                        buffers.upload_or_import_mapped(moe.up_exps)?,
+                    ];
+                    let gate_up = ops.bind_weight_ranges(&gate_up_ranges, &[gate_format; 2])?;
+                    let down_range = buffers.upload_or_import_mapped(moe.down_exps)?;
+                    let down = ops.bind_weight_ranges(&[down_range], &[down_format])?;
                     let router = bind_weight(&mut ops, &mut buffers, &moe.gate_inp, "MoE router")?;
                     let shared = if cfg.n_ff_shexp > 0 {
                         let gate_weight =
@@ -1382,6 +1405,8 @@ impl Qwen35VulkanSession {
                         router,
                         gate_up,
                         down,
+                        gate_format,
+                        down_format,
                         shared,
                     })
                 } else {
@@ -1548,6 +1573,8 @@ impl Qwen35VulkanSession {
             v_delta: vec![0.0; delta_count],
             conv_state: vec![0.0; conv_count],
             ssm_state: vec![0.0; ssm_count],
+            host_state: true,
+            long_submission: false,
         }))
     }
 
@@ -1603,6 +1630,17 @@ impl Qwen35VulkanSession {
             self.commit_state.abort();
             return Err(error);
         }
+        let (k_delta, v_delta, conv_state, ssm_state): (&[f32], &[f32], &[f32], &[f32]) =
+            if self.host_state {
+                (
+                    &self.k_delta[..count],
+                    &self.v_delta[..count],
+                    &self.conv_state,
+                    &self.ssm_state,
+                )
+            } else {
+                (&[], &[], &[], &[])
+            };
         Ok(Qwen35GpuChunkResult {
             logits: if intermediate { &[] } else { &self.logits },
             normed: if self.collect_normed || self.mhc.is_some() {
@@ -1615,10 +1653,10 @@ impl Qwen35VulkanSession {
             } else {
                 &[]
             },
-            k_delta: &self.k_delta[..count],
-            v_delta: &self.v_delta[..count],
-            conv_state: &self.conv_state,
-            ssm_state: &self.ssm_state,
+            k_delta,
+            v_delta,
+            conv_state,
+            ssm_state,
         })
     }
 
@@ -1880,39 +1918,90 @@ impl Qwen35VulkanSession {
             cfg.weights_scale,
             rows,
         )?;
-        for slot in 0..cfg.n_expert_used {
-            let outputs = [
-                (
-                    l.expert_gate.shifted(slot * cfg.n_ff_exp * 4),
-                    cfg.n_ff_exp,
-                    cfg.n_expert_used * cfg.n_ff_exp * 4,
-                ),
-                (
-                    l.expert_up.shifted(slot * cfg.n_ff_exp * 4),
-                    cfg.n_ff_exp,
-                    cfg.n_expert_used * cfg.n_ff_exp * 4,
-                ),
-            ];
-            self.ops.record_selected_weight_matmul_rows(
-                commands,
-                bindings.gate_up,
-                l.normed,
-                l.q8,
-                l.q8_scales,
-                l.q4_1_input_sums,
-                l.q8k,
-                l.q8k_scales,
-                &outputs,
-                width,
-                rows,
-                width,
-                Some(ExpertSelection {
-                    ids: l.expert_ids,
-                    count: cfg.n_expert,
-                    used: cfg.n_expert_used,
-                    slot,
-                }),
-            )?;
+        let prepared = |format: GpuWeightFormat| ExpertQ8 {
+            codes: if format.uses_q8k_activation() {
+                l.q8k
+            } else {
+                l.q8
+            },
+            scales: if format.uses_q8k_activation() {
+                l.q8k_scales
+            } else {
+                l.q8_scales
+            },
+            sums: format
+                .uses_block_q8_activation()
+                .then_some(l.q4_1_input_sums),
+        };
+        let gate_all_slots = bindings.gate_format.uses_q8k_activation()
+            || bindings.gate_format.uses_block_q8_activation();
+        if gate_all_slots {
+            let prepared = prepared(bindings.gate_format);
+            self.ops
+                .record_quantize_experts(commands, l.normed, prepared, width, rows)?;
+            self.ops
+                .record_selected_all_slots_prequantized_matmul_rows(
+                    commands,
+                    bindings.gate_up,
+                    prepared,
+                    &[
+                        (
+                            l.expert_gate,
+                            cfg.n_ff_exp,
+                            cfg.n_expert_used * cfg.n_ff_exp * 4,
+                        ),
+                        (
+                            l.expert_up,
+                            cfg.n_ff_exp,
+                            cfg.n_expert_used * cfg.n_ff_exp * 4,
+                        ),
+                    ],
+                    width,
+                    rows,
+                    ExpertSelection {
+                        ids: l.expert_ids,
+                        count: cfg.n_expert,
+                        used: cfg.n_expert_used,
+                        slot: 0,
+                    },
+                    ExpertActivationLayout::Shared,
+                    None,
+                )?;
+        } else {
+            for slot in 0..cfg.n_expert_used {
+                let outputs = [
+                    (
+                        l.expert_gate.shifted(slot * cfg.n_ff_exp * 4),
+                        cfg.n_ff_exp,
+                        cfg.n_expert_used * cfg.n_ff_exp * 4,
+                    ),
+                    (
+                        l.expert_up.shifted(slot * cfg.n_ff_exp * 4),
+                        cfg.n_ff_exp,
+                        cfg.n_expert_used * cfg.n_ff_exp * 4,
+                    ),
+                ];
+                self.ops.record_selected_weight_matmul_rows(
+                    commands,
+                    bindings.gate_up,
+                    l.normed,
+                    l.q8,
+                    l.q8_scales,
+                    l.q4_1_input_sums,
+                    l.q8k,
+                    l.q8k_scales,
+                    &outputs,
+                    width,
+                    rows,
+                    width,
+                    Some(ExpertSelection {
+                        ids: l.expert_ids,
+                        count: cfg.n_expert,
+                        used: cfg.n_expert_used,
+                        slot,
+                    }),
+                )?;
+            }
         }
         self.ops.record_silu_mul_rows_into(
             commands,
@@ -1923,31 +2012,61 @@ impl Qwen35VulkanSession {
             rows * cfg.n_expert_used,
             false,
         )?;
-        for slot in 0..cfg.n_expert_used {
-            self.ops.record_selected_weight_matmul_rows(
+        let down_all_slots = bindings.down_format.uses_q8k_activation()
+            || bindings.down_format.uses_block_q8_activation();
+        if down_all_slots {
+            let prepared = prepared(bindings.down_format);
+            self.ops.record_quantize_experts(
                 commands,
-                bindings.down,
-                l.expert_gate.shifted(slot * cfg.n_ff_exp * 4),
-                l.q8,
-                l.q8_scales,
-                l.q4_1_input_sums,
-                l.q8k,
-                l.q8k_scales,
-                &[(
-                    l.expert_down.shifted(slot * width * 4),
-                    width,
-                    cfg.n_expert_used * width * 4,
-                )],
+                l.expert_gate,
+                prepared,
                 cfg.n_ff_exp,
-                rows,
-                cfg.n_expert_used * cfg.n_ff_exp,
-                Some(ExpertSelection {
-                    ids: l.expert_ids,
-                    count: cfg.n_expert,
-                    used: cfg.n_expert_used,
-                    slot,
-                }),
+                rows * cfg.n_expert_used,
             )?;
+            self.ops
+                .record_selected_all_slots_prequantized_matmul_rows(
+                    commands,
+                    bindings.down,
+                    prepared,
+                    &[(l.expert_down, width, cfg.n_expert_used * width * 4)],
+                    cfg.n_ff_exp,
+                    rows,
+                    ExpertSelection {
+                        ids: l.expert_ids,
+                        count: cfg.n_expert,
+                        used: cfg.n_expert_used,
+                        slot: 0,
+                    },
+                    ExpertActivationLayout::PerSlot,
+                    None,
+                )?;
+        } else {
+            for slot in 0..cfg.n_expert_used {
+                self.ops.record_selected_weight_matmul_rows(
+                    commands,
+                    bindings.down,
+                    l.expert_gate.shifted(slot * cfg.n_ff_exp * 4),
+                    l.q8,
+                    l.q8_scales,
+                    l.q4_1_input_sums,
+                    l.q8k,
+                    l.q8k_scales,
+                    &[(
+                        l.expert_down.shifted(slot * width * 4),
+                        width,
+                        cfg.n_expert_used * width * 4,
+                    )],
+                    cfg.n_ff_exp,
+                    rows,
+                    cfg.n_expert_used * cfg.n_ff_exp,
+                    Some(ExpertSelection {
+                        ids: l.expert_ids,
+                        count: cfg.n_expert,
+                        used: cfg.n_expert_used,
+                        slot,
+                    }),
+                )?;
+            }
         }
         if let Some(shared) = bindings.shared {
             self.record_weights(
@@ -2193,6 +2312,14 @@ impl Qwen35VulkanSession {
         self.ops.enable_stream_scan()
     }
 
+    pub(crate) fn set_host_state(&mut self, enabled: bool) {
+        self.host_state = enabled;
+    }
+
+    pub(crate) fn set_long_submission(&mut self, enabled: bool) {
+        self.long_submission = enabled;
+    }
+
     /// A stand-alone feature window has no continuation. Never publish its
     /// device state as a committed prefix, or copy unused shadows to the host.
     pub(crate) fn feature_window(
@@ -2323,17 +2450,32 @@ impl Qwen35VulkanSession {
         // state that never reflects the recorded layers. Chunking keeps each
         // submission short enough for the drivers to honour every dispatch.
         // On Apple silicon an idle host wait between every two layers is
-        // expensive. Only the opt-in streaming path can use the longer
-        // submission. Explicit intermediate captures still close it.
-        let dispatch_limit = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && self.ops.streaming_enabled()
-            && self.context.device_name().starts_with("Apple M")
+        // expensive. The opt-in streaming path and device-state sessions can
+        // use the longer submission. Explicit intermediate captures still close it.
+        // The devices whose driver honours a long buffer take the long
+        // submission; the wait between two submissions drains the pipeline,
+        // and a hybrid model records about twenty-two dispatches per layer.
+        //
+        // Measured 2027-01-02 on an NVIDIA shared-memory machine (aarch64,
+        // integrated GPU): a
+        // MiniCPM-o 5.5 decode token records 22 dispatches per layer, and the
+        // 16-dispatch limit split every token into 41 submissions. With the
+        // long limit the same run submits 159 times for 48 tokens, the
+        // answers are bit for bit the same, and the decode goes from 9.5 to
+        // 11.5 tokens per second.
+        let dispatch_limit = if (self.ops.streaming_enabled() || self.long_submission)
+            && (self.context.device_name().starts_with("Apple M")
+                || self.context.device_name().starts_with("NVIDIA"))
         {
             512
         } else {
             16
         };
         let mut chunk_start = self.ops.recorded_dispatch_count();
+        // The per-layer diagnostic reads the environment once, not once per
+        // layer: an environment lookup per layer would cost the decode
+        // path something for a diagnostic nobody asked for.
+        let layer_trace = std::env::var_os("RMI_QWEN35_LAYER_TRACE").is_some();
         // The recurrent layers in the order they run: the capture has one
         // slot for each of them.
         let mut recurrent_index = 0usize;
@@ -2348,6 +2490,14 @@ impl Qwen35VulkanSession {
                 commands = commands.flush()?;
                 chunk_start = self.ops.recorded_dispatch_count();
             }
+            // Diagnostic: one submission per layer, so the wall-clock of each
+            // layer shows up on its own. The layer split costs a fence wait,
+            // so the numbers are an upper bound on the layer's device time.
+            let layer_started = if layer_trace {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             if let Some(m) = routed {
                 if physical == m.start {
                     self.ops.record_mhc(
@@ -2593,6 +2743,15 @@ impl Qwen35VulkanSession {
             // input of the next one. A consumer that needs an intermediate
             // representation reads it here, before the next layer overwrites
             // it.
+            if let Some(layer_started) = layer_started {
+                commands = commands.flush()?;
+                eprintln!(
+                    "qwen35.layer layer={layer_index} physical={physical} dispatches={} arena_bytes={} elapsed_us={}",
+                    self.ops.recorded_dispatch_count() - chunk_start,
+                    self.ops.arena().size,
+                    layer_started.elapsed().as_micros()
+                );
+            }
             if let Some(slot) = self.capture_slot(layer_index + 1) {
                 // The readback needs the dispatches of this layer to be
                 // done, so the chunk is submitted and a fresh command buffer
@@ -2865,32 +3024,36 @@ impl Qwen35VulkanSession {
             return Ok(());
         }
         let delta_count = qwen35_product("KV delta", &[layer_count, rows, dense_kv])?;
-        commands.read_f32_region(
-            &self.ops,
-            self.layout.kv_delta_k,
-            &mut self.k_delta[..delta_count],
-        )?;
-        commands.read_f32_region(
-            &self.ops,
-            self.layout.kv_delta_v,
-            &mut self.v_delta[..delta_count],
-        )?;
-        commands.read_f32_region(&self.ops, self.layout.conv_state, &mut self.conv_state)?;
-        commands.read_f32_region(&self.ops, self.layout.ssm_state, &mut self.ssm_state)?;
+        if self.host_state {
+            commands.read_f32_region(
+                &self.ops,
+                self.layout.kv_delta_k,
+                &mut self.k_delta[..delta_count],
+            )?;
+            commands.read_f32_region(
+                &self.ops,
+                self.layout.kv_delta_v,
+                &mut self.v_delta[..delta_count],
+            )?;
+            commands.read_f32_region(&self.ops, self.layout.conv_state, &mut self.conv_state)?;
+            commands.read_f32_region(&self.ops, self.layout.ssm_state, &mut self.ssm_state)?;
+        }
         let mut hidden = vec![0.0; input_count];
         commands.read_f32_region(&self.ops, self.layout.x, &mut hidden)?;
         let mut moe_status = [0.0];
         commands.read_f32_region(&self.ops, self.layout.moe_status, &mut moe_status)?;
-        if moe_status[0].to_bits() != 0
-            || ![
-                self.logits.as_slice(),
+        let state_finite = !self.host_state
+            || [
                 &self.k_delta[..delta_count],
                 &self.v_delta[..delta_count],
                 &self.conv_state,
                 &self.ssm_state,
             ]
             .into_iter()
-            .all(all_finite)
+            .all(all_finite);
+        if moe_status[0].to_bits() != 0
+            || !self.logits.iter().all(|value| value.is_finite())
+            || !state_finite
             || hidden.iter().any(|v| !v.is_finite())
             || (normalize_rows
                 && self.normed_rows[..input_count]
@@ -3434,6 +3597,71 @@ fn validated_weight_bytes<'a>(
     Ok(bytes)
 }
 
+fn collect_file_weight_slices<'m>(model: &'m Qwen35Model<'_>) -> Vec<std::borrow::Cow<'m, [u8]>> {
+    fn push_weight<'m>(out: &mut Vec<std::borrow::Cow<'m, [u8]>>, weight: &'m Weight<'_>) {
+        if let Some(bytes) = weight.kernel.device_weight_bytes() {
+            out.push(bytes);
+        }
+    }
+
+    fn push_layer<'m>(
+        out: &mut Vec<std::borrow::Cow<'m, [u8]>>,
+        layer: &'m Qwen35LayerWeights<'_>,
+    ) {
+        for weight in [
+            layer.wq.as_ref(),
+            layer.wk.as_ref(),
+            layer.wv.as_ref(),
+            layer.wo.as_ref(),
+            layer.wqkv.as_ref(),
+            layer.wqkv_gate.as_ref(),
+            layer.ssm_beta.as_ref(),
+            layer.ssm_alpha.as_ref(),
+            layer.ssm_out.as_ref(),
+            layer.ffn_gate.as_ref(),
+            layer.ffn_up.as_ref(),
+            layer.ffn_down.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_weight(out, weight);
+        }
+        if let Some(moe) = &layer.moe {
+            push_weight(out, &moe.gate_inp);
+            out.extend([moe.up_exps, moe.gate_exps, moe.down_exps].map(std::borrow::Cow::Borrowed));
+            for weight in [
+                moe.up_shexp.as_ref(),
+                moe.gate_shexp.as_ref(),
+                moe.down_shexp.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                push_weight(out, weight);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    push_weight(&mut out, &model.tok_embd);
+    push_weight(&mut out, &model.output_weight);
+    if let Some(weight) = &model.cls_score {
+        push_weight(&mut out, weight);
+    }
+    for layer in &model.layers {
+        push_layer(&mut out, layer);
+    }
+    if let Some(mtp) = &model.mtp {
+        push_layer(&mut out, &mtp.layer);
+        push_weight(&mut out, &mtp.eh_proj);
+        if let Some(weight) = &mtp.shared_head_head {
+            push_weight(&mut out, weight);
+        }
+    }
+    out
+}
+
 fn bind_projection(
     ops: &mut Qwen3Ops<'_>,
     buffers: &mut UploadedBuffers,
@@ -3459,6 +3687,19 @@ fn bind_weight(
             weights: ops.bind_trellis(buffers, trellis)?,
             input_map: None,
         });
+    }
+    let format = GpuMatmulSpec::prepared(weight)?;
+    let layout = crate::vulkan::ops::dense_projection_layout(
+        buffers.context(),
+        format.format,
+        weight.n_in,
+        weight.n_out,
+    );
+    if layout == GpuWeightLayout::Native {
+        let bytes = validated_weight_bytes(weight, label)?;
+        let range = buffers.upload_or_import_mapped(&bytes)?;
+        let binding = ops.bind_weight_ranges_mode(&[range], &[format.format], format.mode)?;
+        return bind_projection(ops, buffers, binding, weight.kernel.hadamard_input_map());
     }
     let (buffer, format, layout) = upload_weight(buffers, weight, label)?;
     let binding =
@@ -3499,11 +3740,24 @@ fn bind_weight_group<const N: usize>(
             && layouts.windows(2).all(|pair| pair[0] == pair[1])
         {
             let layout = layouts[0];
-            let gpu_buffers = weights
-                .into_iter()
-                .map(|(w, label)| {
-                    let bytes = validated_weight_bytes(w, label)?;
-                    if layout == GpuWeightLayout::Transposed {
+            let binding = if layout == GpuWeightLayout::Native {
+                let ranges = weights
+                    .into_iter()
+                    .map(|(w, label)| {
+                        let bytes = validated_weight_bytes(w, label)?;
+                        buffers.upload_or_import_mapped(&bytes)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                ops.bind_weight_ranges_mode(
+                    &ranges,
+                    &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
+                    formats[0].mode,
+                )?
+            } else {
+                let gpu_buffers = weights
+                    .into_iter()
+                    .map(|(w, label)| {
+                        let bytes = validated_weight_bytes(w, label)?;
                         let (n_in, n_out) = (w.n_in, w.n_out);
                         let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
                         buffers.upload_filled(size, |packed| {
@@ -3511,17 +3765,15 @@ fn bind_weight_group<const N: usize>(
                                 packed, &bytes, n_in, n_out,
                             );
                         })
-                    } else {
-                        buffers.upload(&bytes)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let binding = ops.bind_weight_buffers_mode_layout(
-                &gpu_buffers,
-                &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
-                formats[0].mode,
-                layout,
-            )?;
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                ops.bind_weight_buffers_mode_layout(
+                    &gpu_buffers,
+                    &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
+                    formats[0].mode,
+                    layout,
+                )?
+            };
             return bind_projection(ops, buffers, binding, map).map(WeightBindings::Grouped);
         }
     }
@@ -3631,11 +3883,21 @@ fn mtp_norm<'a>(norm: Option<&'a Vec<f32>>, name: &str) -> Result<&'a [f32], Vul
         .ok_or_else(|| VulkanError::UnsupportedShape(format!("missing Qwen3.5 MTP {name} weight")))
 }
 
-fn device_moe_format(moe: &Qwen35MoeWeights<'_>) -> Option<GpuWeightFormat> {
-    (moe.gate_type == moe.up_type
-        && moe.gate_type == moe.down_type
-        && matches!(moe.gate_type, GGMLType::Q8_0 | GGMLType::F32))
-    .then(|| GpuWeightFormat::from_ggml_type(moe.gate_type).unwrap())
+fn device_moe_formats(moe: &Qwen35MoeWeights<'_>) -> Option<(GpuWeightFormat, GpuWeightFormat)> {
+    if moe.gate_type != moe.up_type {
+        return None;
+    }
+    let gate = GpuWeightFormat::from_ggml_type(moe.gate_type).ok()?;
+    let down = GpuWeightFormat::from_ggml_type(moe.down_type).ok()?;
+    if !gate.supports_prepared_expert_selection() || !down.supports_prepared_expert_selection() {
+        return None;
+    }
+    if let (Some(gate), Some(up)) = (moe.gate_shexp.as_ref(), moe.up_shexp.as_ref()) {
+        if gate.ggml_type != up.ggml_type {
+            return None;
+        }
+    }
+    Some((gate, down))
 }
 
 fn validate_moe(moe: &Qwen35MoeWeights<'_>, cfg: &Qwen35Moe, width: usize) -> Result<(), String> {
@@ -4088,6 +4350,7 @@ mod tests {
             n_ff_exp: 512,
             n_ff_shexp: 512,
             weights_scale: 1.0,
+            reference_arithmetic: true,
         });
         let layer = &mut model.layers[0];
         layer.ffn_gate = None;
@@ -4108,6 +4371,7 @@ mod tests {
             n_ff_exp: 3,
             n_ff_shexp: 5,
             weights_scale: 1.25,
+            reference_arithmetic: true,
         };
         let weight = |n_in, n_out, seed| {
             Weight::from_quantized(QuantizedTensor::F32 {
@@ -4162,6 +4426,21 @@ mod tests {
         assert_eq!(check_eligibility(&super::eligibility_facts(&model)), Ok(()));
         model.layers[0].moe.as_mut().unwrap().down_shexp = None;
         assert!(check_eligibility(&super::eligibility_facts(&model)).is_err());
+    }
+
+    #[test]
+    fn device_moe_formats_accept_mixed_k_quant() {
+        let mut model = tiny_moe_model();
+        let weights = model.layers[0].moe.as_mut().unwrap();
+        weights.gate_type = GGMLType::Q4K;
+        weights.up_type = GGMLType::Q4K;
+        weights.down_type = GGMLType::Q6K;
+        assert_eq!(
+            super::device_moe_formats(weights),
+            Some((super::GpuWeightFormat::Q4_K, super::GpuWeightFormat::Q6_K))
+        );
+        weights.up_type = GGMLType::Q6K;
+        assert!(super::device_moe_formats(weights).is_none());
     }
 
     #[test]
@@ -4995,6 +5274,7 @@ mod tests {
             n_ff_exp: 16,
             n_ff_shexp: 20,
             weights_scale: 1.0,
+            reference_arithmetic: true,
         });
         for rows in [1, 3, 16] {
             let layout = Qwen35ArenaLayout::new_rows(&config, 16, rows).unwrap();

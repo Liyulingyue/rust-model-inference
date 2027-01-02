@@ -23,30 +23,49 @@ const HEAD: usize = 64;
 const DEPTH: usize = 16;
 const CACHE_FRAMES: usize = 302;
 
-pub(super) fn check_prompt(s: &dyn TensorSource) -> Result<()> {
-    for (name, n) in [
-        ("version", 2),
-        ("n_timesteps", STEPS),
-        ("pre_lookahead", LOOKAHEAD),
-        ("chunk_main", CHUNK),
-        ("chunk_total", CHUNK + LOOKAHEAD),
-        ("up_rate", 2),
-    ] {
-        if s.metadata(&format!("mtmd.prompt_cache.{name}"))
-            .and_then(|v| v.to_u64())
-            != Some(n as u64)
-        {
-            return Err(format!("Unsupported MiniCPM-o prompt cache {name}"));
+pub(super) fn check_prompt(s: &dyn TensorSource, version: Version) -> Result<()> {
+    match version {
+        Version::V45 => {
+            for (name, n) in [
+                ("version", 2),
+                ("n_timesteps", STEPS),
+                ("pre_lookahead", LOOKAHEAD),
+                ("chunk_main", CHUNK),
+                ("chunk_total", CHUNK + LOOKAHEAD),
+                ("up_rate", 2),
+            ] {
+                if s.metadata(&format!("mtmd.prompt_cache.{name}"))
+                    .and_then(|v| v.to_u64())
+                    != Some(n as u64)
+                {
+                    return Err(format!("Unsupported MiniCPM-o prompt cache {name}"));
+                }
+            }
+            for (key, shape) in [
+                ("spk_cb", &[192][..]),
+                ("conformer_cnn_cache", &[512, 6]),
+                ("conformer_att_cache", &[128, 302, 8, 10]),
+                ("estimator_cnn_cache", &[1024, 2, 80, 2]),
+                ("estimator_att_cache", &[128, 302, 640, 2]),
+            ] {
+                check_shape(s, &format!("prompt_cache.{key}"), shape, GGMLType::F32)?;
+            }
         }
-    }
-    for (key, shape) in [
-        ("spk_cb", &[192][..]),
-        ("conformer_cnn_cache", &[512, 6]),
-        ("conformer_att_cache", &[128, 302, 8, 10]),
-        ("estimator_cnn_cache", &[1024, 2, 80, 2]),
-        ("estimator_att_cache", &[128, 302, 640, 2]),
-    ] {
-        check_shape(s, &format!("prompt_cache.{key}"), shape, GGMLType::F32)?;
+        Version::V55 => {
+            check_arch(s, "t2w_prompt_cache")?;
+            if s.metadata("mtmd.prompt_cache.version").is_some() {
+                return Err("MiniCPM-o 5.5 requires its t2w_prompt_cache".into());
+            }
+            for (key, shape) in [
+                ("spk_cb", &[192, 1][..]),
+                ("conformer_cnn_cache", &[512, 6, 1]),
+                ("conformer_att_cache", &[128, 302, 8, 10]),
+                ("estimator_cnn_cache", &[1024, 2, 80, 2]),
+                ("estimator_att_cache", &[128, 302, 640, 2]),
+            ] {
+                check_shape(s, &format!("prompt_cache.{key}"), shape, GGMLType::F32)?;
+            }
+        }
     }
     Ok(())
 }
@@ -106,13 +125,14 @@ pub(super) struct Cache {
     blocks: Vec<Block>,
     modulation: [Vec<Vec<f32>>; STEPS],
     prompt_rows: usize,
+    version: Version,
     // Only immutable weights and scratch are shared between utterances.
     #[cfg(feature = "vulkan")]
     estimator: Arc<std::sync::Mutex<Option<device::Estimator>>>,
 }
 
 impl Cache {
-    pub(super) fn empty(speaker: Vec<f32>) -> Self {
+    pub(super) fn empty(speaker: Vec<f32>, version: Version) -> Self {
         Self {
             speaker,
             lookback: vec![0.; 2 * D],
@@ -127,6 +147,7 @@ impl Cache {
             ],
             modulation: Default::default(),
             prompt_rows: 0,
+            version,
             #[cfg(feature = "vulkan")]
             estimator: Default::default(),
         }
@@ -135,8 +156,12 @@ impl Cache {
         self.prompt_rows = self.conformer[6].k.len() / D;
     }
 
-    pub(super) fn from_source(s: &dyn TensorSource) -> Result<Self> {
-        check_prompt(s)?;
+    pub(super) fn prompt_rows(&self) -> usize {
+        self.prompt_rows
+    }
+
+    pub(super) fn from_source(s: &dyn TensorSource, version: Version) -> Result<Self, String> {
+        check_prompt(s, version)?;
         let values = |name: &str| -> Result<&[f32]> {
             let raw = s
                 .tensor_slice(&format!("prompt_cache.{name}"))
@@ -144,7 +169,7 @@ impl Cache {
             bytemuck::try_cast_slice(raw)
                 .map_err(|_| "Unaligned MiniCPM-o prompt cache".to_string())
         };
-        let mut state = Self::empty(values("spk_cb")?.to_vec());
+        let mut state = Self::empty(values("spk_cb")?.to_vec(), version);
         let (look, up) = values("conformer_cnn_cache")?.split_at(2 * D);
         state.lookback.copy_from_slice(look);
         state.upsample.copy_from_slice(up);
@@ -182,18 +207,30 @@ impl Cache {
 
     fn bound(&mut self) {
         let limit = self.prompt_rows + HISTORY;
-        let half = limit / 2 * D;
-        // Step-Audio packs two copies of the low-rate cache, crops the
-        // packed timeline, then reads only its first half next chunk.
-        for kv in &mut self.conformer[..6] {
-            if kv.k.len() > half {
-                if self.prompt_rows < HISTORY {
-                    kv.k.extend_from_within(..);
-                    kv.v.extend_from_within(..);
-                    kv.trim(self.prompt_rows, limit);
+        match self.version {
+            Version::V45 => {
+                let half = limit / 2 * D;
+                // Step-Audio packs two copies of the low-rate cache, crops the
+                // packed timeline, then reads only its first half next chunk.
+                for kv in &mut self.conformer[..6] {
+                    if kv.k.len() > half {
+                        if self.prompt_rows < HISTORY {
+                            kv.k.extend_from_within(..);
+                            kv.v.extend_from_within(..);
+                            kv.trim(self.prompt_rows, limit);
+                        }
+                        kv.k.truncate(half);
+                        kv.v.truncate(half);
+                    }
                 }
-                kv.k.truncate(half);
-                kv.v.truncate(half);
+            }
+            Version::V55 => {
+                // O5 keeps the prompt and the last 50 token frames (100 mel frames).
+                let keep = self.prompt_rows / 2;
+                let token_limit = limit / 2;
+                for kv in &mut self.conformer[..6] {
+                    kv.trim(keep, token_limit);
+                }
             }
         }
         for kv in &mut self.conformer[6..] {
@@ -454,7 +491,7 @@ impl Speech {
             return Ok(None);
         }
         let voice = self.voice(reference, cancel)?;
-        drop(device::acquire(&voice.0.estimator, self)?);
+        drop(device::acquire(&voice.cache.estimator, self)?);
         Ok(Some(voice))
     }
 
@@ -620,7 +657,7 @@ mod tests {
     use super::*;
     #[test]
     fn streaming_cache_crops_after_packing_both_conformer_rates() {
-        let mut state = Cache::empty(vec![0.; 192]);
+        let mut state = Cache::empty(vec![0.; 192], Version::V45);
         state.prompt_rows = 6;
         for (kv, rows) in state
             .conformer
@@ -654,11 +691,36 @@ mod tests {
     }
 
     #[test]
+    fn o5_cache_bound_keeps_the_prompt_and_recent_token_frames() {
+        let mut cache = Cache::empty(vec![0.; 192], Version::V55);
+        cache.prompt_rows = 302;
+        let fill = |rows: usize, tag: f32| Kv {
+            k: (0..rows * D).map(|i| tag + i as f32).collect(),
+            v: vec![0.; rows * D],
+        };
+        cache.conformer[0] = fill(226, 1.0);
+        cache.conformer[6] = fill(450, 2.0);
+        cache.blocks[0].kv = fill(450, 3.0);
+        cache.bound();
+        assert_eq!(cache.conformer[0].k.len() / D, 201);
+        assert_eq!(cache.conformer[0].k[0], 1.0);
+        assert_eq!(
+            cache.conformer[0].k[151 * D],
+            1.0 + (226.0 - 50.0) * D as f32
+        );
+        assert_eq!(cache.conformer[6].k.len() / D, 402);
+        assert_eq!(cache.conformer[6].k[0], 2.0);
+        assert_eq!(cache.conformer[6].k[302 * D], 2.0 + 350.0 * D as f32);
+        assert_eq!(cache.blocks[0].kv.k.len() / D, 402);
+    }
+
+    #[test]
     #[ignore = "requires MiniCPM-o speech GGUF and original Step-Audio2 fixtures"]
     fn flow_oracle() {
         let _scope = compute();
         let model = model();
-        let mut cache = Cache::from_source(model.prompt.as_ref()).unwrap();
+        let mut cache =
+            Cache::from_source(model.prompt.as_ref(), model.version().unwrap()).unwrap();
         let codes: Vec<_> = (0..28).map(|i| (i * 137 + 942) % 6561).collect();
         let mu = model
             .encode_codes(&mut cache, &codes, false, &|| false)
@@ -720,7 +782,7 @@ mod tests {
         )
         .unwrap();
         let (speaker, codes, mel) = net.reference_features(&pcm, &|| false).unwrap();
-        let mut cache = Cache::empty(speaker);
+        let mut cache = Cache::empty(speaker, Version::V45);
         let mu = model
             .encode_codes(&mut cache, &codes, false, &|| false)
             .unwrap();

@@ -228,7 +228,7 @@ pub(super) async fn minicpmo_realtime(
     let Some(voice) = state.model.omni_voice().cloned() else {
         return error(StatusCode::NOT_FOUND, "Voice unavailable");
     };
-    if voice.forbidden.is_none() {
+    if voice.version() == crate::models::minicpmo::Version::V45 && voice.forbidden.is_none() {
         return error(
             StatusCode::BAD_REQUEST,
             "Duplex requires the original tokenizer_config.json in --tts-mmproj",

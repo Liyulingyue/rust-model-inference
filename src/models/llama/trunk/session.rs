@@ -114,6 +114,37 @@ pub struct LlamaSession<'a> {
     pub(super) hidden_state: Vec<f32>,
 }
 
+struct VocabOnlyTokenizer {
+    vocab: usize,
+}
+
+impl Tokenizer for VocabOnlyTokenizer {
+    fn encode(&self, _: &str, _: crate::core::tokenizer::EncodeOptions) -> Vec<u32> {
+        Vec::new()
+    }
+    fn decode_bytes(&self, _: &[u32], _: bool) -> Vec<u8> {
+        Vec::new()
+    }
+    fn token_piece_bytes(&self, _: u32, _: bool) -> Vec<u8> {
+        Vec::new()
+    }
+    fn token_id(&self, _: &str) -> Option<u32> {
+        None
+    }
+    fn special_token_id(&self, _: &str) -> Option<u32> {
+        None
+    }
+    fn bos_id(&self) -> Option<u32> {
+        None
+    }
+    fn eos_id(&self) -> Option<u32> {
+        None
+    }
+    fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+}
+
 impl LlamaSession<'_> {
     /// `true` when `layer_idx` should use sliding-window attention.
     /// Equivalent to `sliding_window > 0 && sliding_window_pattern[layer]`.
@@ -241,6 +272,45 @@ impl<'a> LlamaSession<'a> {
         max_rows: usize,
         compute_policy: crate::compute::ComputePolicy,
     ) -> Result<Self, String> {
+        Self::from_source_inner(
+            source,
+            n_threads_arg,
+            kv_format,
+            max_context,
+            max_rows,
+            compute_policy,
+            true,
+        )
+    }
+
+    pub(crate) fn from_source_embedding_only(
+        source: &'a dyn TensorSource,
+        n_threads_arg: usize,
+        kv_format: KvFormat,
+        max_context: usize,
+        max_rows: usize,
+        compute_policy: crate::compute::ComputePolicy,
+    ) -> Result<Self, String> {
+        Self::from_source_inner(
+            source,
+            n_threads_arg,
+            kv_format,
+            max_context,
+            max_rows,
+            compute_policy,
+            false,
+        )
+    }
+
+    fn from_source_inner(
+        source: &'a dyn TensorSource,
+        n_threads_arg: usize,
+        kv_format: KvFormat,
+        max_context: usize,
+        max_rows: usize,
+        compute_policy: crate::compute::ComputePolicy,
+        with_tokenizer: bool,
+    ) -> Result<Self, String> {
         compute_policy.check_build()?;
         let _scope = compute_policy.cpu_scope();
         if max_rows == 0 || max_context == 0 {
@@ -254,8 +324,17 @@ impl<'a> LlamaSession<'a> {
             .and_then(|v| v.to_string_val())
             .unwrap_or_default()
             .to_string();
-        let tokenizer = load_tokenizer(|k| source.metadata(k).cloned())
-            .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?;
+        let tokenizer: DynTokenizer = if with_tokenizer {
+            load_tokenizer(|k| source.metadata(k).cloned())
+                .map_err(|error| format!("Failed to initialize tokenizer: {error}"))?
+        } else {
+            let vocab = source
+                .tensor_info("token_embd.weight")
+                .and_then(|info| info.dims.get(1).copied())
+                .ok_or("Missing token_embd.weight vocabulary size")?
+                as usize;
+            Box::new(VocabOnlyTokenizer { vocab })
+        };
         let max_ctx = config.n_ctx.min(max_context);
         let n_embd = config.n_embd;
         let (n_layer, loop_final_norm) = layer_loop_config(source, &config)?;

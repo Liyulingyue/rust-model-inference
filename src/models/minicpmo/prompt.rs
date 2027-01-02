@@ -1,6 +1,6 @@
 //! Chat templates preserve interleaved images. Without explicit offsets
 //! the projector inserts the attached images before the final user's text.
-use super::verify_images;
+use super::verify_images_for;
 use crate::core::tokenizer::BPETokenizer;
 use crate::prompt::jinja::{render_tokens, ChatMessage, JinjaChatTemplate};
 
@@ -58,7 +58,10 @@ pub(crate) fn build_chat_prompt<'a>(
         true,
         Some(thinking.unwrap_or(false)),
     )?;
-    verify_images(&ids, images)?;
+    let image = tokenizer
+        .token_id("<image>")
+        .ok_or("MiniCPM-o tokenizer needs <image>")?;
+    verify_images_for(&ids, images, image)?;
     Ok(ids)
 }
 

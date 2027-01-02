@@ -1,14 +1,47 @@
-# MiniCPM-o 4.5 多模态对话、语音输出与双工
+# MiniCPM-o 4.5 / 5.5 多模态对话、语音输出与双工
 
-原始模型与 GGUF 均来自 OpenBMB。语言塔沿用 GGUF 的 `qwen3`，根据 36 层、4096 隐藏维度、151748 词表与 MiniCPM 媒体特殊 token 识别。图像编码使用版本 100045 的独立视觉投影，音频编码使用同一发布版的 Whisper 投影。不要混用 MiniCPM-V 4.7 的投影文件。
+本页覆盖 MiniCPM-o 4.5 与 5.5。两代模型都来自 OpenBMB，但语言塔、视觉投影、音频分块、TTS 头和 vocoder 不同，不能混用组件。5.5 使用 `qwen35moe`（40 层、2048 宽、256 experts top-8 + shared expert、248168 词表）和 `clip.projector_type=minicpmo5`；4.5 使用 `qwen3` 和 `resampler` 100045。不要混用 MiniCPM-V 4.7 的投影文件。
 
-[原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5) · [GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5-GGUF) · [实测矩阵](../../tools/oracle/minicpmo/validation.md)
+[4.5 原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5) · [4.5 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-4_5-GGUF) · [5.5 原始模型](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-5_5) · [5.5 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-5_5-GGUF) · [实测矩阵](../../tools/oracle/minicpmo/validation.md)
 
-本适配使用官方 GGUF。实测语言权重为 Q4_K_M 和 Q8_0，未实现直接加载整套原始 safetensors。语音和双工功能处于实验阶段。下文的默认构建适用于 CPU。在 Apple Silicon 上跑 Live 可在构建时加上 `--features vulkan`，运行时使用 `--compute auto` 或 `--compute vulkan`，详见[实测延迟](#live-实测延迟)。
+## MiniCPM-o 5.5
+
+5.5 的官方 GGUF 目录包含主语言塔、视觉投影、音频投影、TTS 和 Token2Wav。TTS 使用 `causal_hift.gguf`，不是 4.5 的 `hifigan2.gguf`；语义投影在 `MiniCPM-o-5_5-tts-F16.gguf` 内，另附的 `projector-F16.gguf` 无需加载。5.5 不提供 `reference.gguf`，不支持声学音色克隆；双工 `--ref-audio` 只作为语言上下文，不能当作声学克隆。
+
+```sh
+M=models/MiniCPM-o-5_5-GGUF
+L="$M/MiniCPM-o-5_5-Q4_K_M.gguf"
+V="$M/vision/MiniCPM-o-5_5-vision-F16.gguf"
+A="$M/audio/MiniCPM-o-5_5-audio-F16.gguf"
+T="$M/tts/MiniCPM-o-5_5-tts-F16.gguf"
+W="$M/token2wav-gguf"
+CLI=target/release/rust-model-inference
+
+"$CLI" --model "$L" --prompt '写出前五个质数。' --temp 0 --max-tokens 32
+"$CLI" --model "$L" --mmproj "$V" --image photo.png --prompt '描述这张图片。'
+"$CLI" --model "$L" --mmproj "$V" --audio-mmproj "$A" --audio speech.wav --prompt '逐字转录。' --temp 0
+"$CLI" --model "$L" --mmproj "$V" --video example.mp4 --prompt '画面中发生了什么？'
+"$CLI" --model "$L" --tts-model "$T" --tts-mmproj "$W" --tts \
+  --prompt 'The little red train arrived at the station.' --seed 17 --out read.wav
+"$CLI" --model "$L" --audio-mmproj "$A" --tts-model "$T" --tts-mmproj "$W" \
+  --compute auto --threads 8 --max-context 512 --duplex < input.jsonl > events.jsonl
+```
+
+`--tts-mmproj` 目录必须含 `encoder.gguf`、`flow_extra.gguf`、`flow_matching.gguf`、`prompt_cache.gguf` 和 `causal_hift.gguf`。5.5 只验证了 Q4_K_M；Q8_0、F16、BF16 语言权重未下载、未验证。离线视频最多八帧，每帧只使用 overview，不做切片；JEV 只接入文本和图像，音频/视频 JEV 尚未接线。
+
+5.5 的离线音频按官方 `audio_chunk_length=1.0` 使用 50 帧分块注意力，流式麦克风路径使用全注意力。音频投影当前在 CPU 执行；不要把离线音频结果表述为与 llama.cpp-omni 逐值一致，后者音频路径使用全注意力。双工流式 T2W 采用 llama.cpp-omni 的 O5 边界：首块 force-flush 阈值为 10（其余为 28），不添加 3×4218 静音前缀、`short_turn_pad` 和 seam notch；官方 HF `cap_duplex.py` 的默认策略不同。
+
+5.5 双工握手会为后续单元预留 256 个 token；`--max-context 256` 会因提示预算不足而失败，实测 320 可启动并完成历史裁剪。GPU 路径是混合执行：严格 `vulkan` 下图像/音频请求会打印 `backend=partial`，语言塔在设备上，音频投影和部分媒体计算仍在 CPU。GPU 文本/双工相对 CPU 可出现 1 个 token 的数值差异，TTS 波形也属有损路径；这些差异不作为逐位验收门槛。详见 [5.5 验证记录](../../tools/oracle/minicpmo/validation.md#minicpm-o-55)。
+
+同机同负载性能（Apple M3 Max，8 threads，Q4_K_M，F16 KV，26-token prompt，3 轮，桌面负载下 1 分钟 load average 约 20–55）中，Rust CPU 的 prefill/decode 中位数为 0.721/0.530 s（24.5 tok/s），快于 llama.cpp CPU 的 1.771/0.830 s（15.7 tok/s）；llama.cpp Metal 为 0.118/0.216 s（60.2 tok/s）。Rust Vulkan 为 2.262/2.283 s（5.69 tok/s），仍比 Metal 慢约 19×/10.6×，在本机也慢于 CPU。进程墙钟中位数：Rust CPU 1.60 s、Rust Vulkan 5.41 s、llama.cpp Metal 2.66 s；llama.cpp CPU 的约 30 s 墙钟主要耗在退出与解映射，不能当作推理耗时。Auto 在页缓存已热时与 Vulkan 同速；首次导入 21 GB 文件页会受磁盘和页缓存影响，最慢一次约 11 s。
+
+这轮修复包括：MiniCPM-o 5.5 显式启用 Qwen3.5 原生 SIMD/Vulkan 算术（Sage A15 仍保留逐位参考默认，`RMI_SCALAR=1` 仍可强制标量）；CPU MoE 按 token 批处理，并把多个 projection 合并到一次线程池调度；Vulkan Q4_K cooperative direct kernel 默认开启；Apple 统一内存上把符合条件的只读 GGUF 权重页直接导入 Vulkan（`static_upload_bytes` 从 20.87 GB / 735 次降到 96.78 MB / 464 次，warm-up session init 从约 14.7 s 降到 0.44 s），并继续通过 `DecoderCache` 复用 resident session。Vulkan 不是算子缺失（`backend=Vulkan`、`device_upload_fallbacks=0`），剩余差距主要是 Q4_K/Q6_K MoE all-slots kernel 在 MoltenVK 上比 Metal 慢。完整测量与归因见 [validation.md](../../tools/oracle/minicpmo/validation.md#same-load-cpu-vulkan-and-reference-comparison)。
+
+以下 4.5 说明保留原有组件、语音复刻和 Live 配置。4.5 实测语言权重为 Q4_K_M 和 Q8_0，未实现直接加载整套原始 safetensors。语音和双工功能处于实验阶段。下文的默认构建适用于 CPU。在 Apple Silicon 上跑 Live 可在构建时加上 `--features vulkan`，运行时使用 `--compute auto` 或 `--compute vulkan`，详见[实测延迟](#live-实测延迟)。
 
 ## CLI
 
-把 `M` 换成官方 GGUF 目录。纯文本只需主 GGUF，图片和视频帧使用视觉投影 `--mmproj`。读取音频输入需要 `--audio-mmproj`。未配语音输出时，CLI 和服务端都要求音频投影与视觉投影一起提供。配齐 `--tts-model` 和 `--tts-mmproj` 后，纯音频场景可省略视觉投影。
+以下命令以 4.5 为例，把 `M` 换成官方 GGUF 目录。纯文本只需主 GGUF，图片和视频帧使用视觉投影 `--mmproj`。读取音频输入需要 `--audio-mmproj`。未配语音输出时，CLI 和服务端都要求音频投影与视觉投影一起提供。配齐 `--tts-model` 和 `--tts-mmproj` 后，纯音频场景可省略视觉投影。
 
 ```sh
 M=models/MiniCPM-o-4_5-GGUF
@@ -162,6 +195,16 @@ with urlopen(req) as reply:
 语音合成积压时，下一轮的 `response.created` 和文字可能早于上一轮的 `response.done` 到达。客户端应按创建顺序维护回复队列，收到对应的 `response.done` 或 `response.cancelled` 再移除这一轮。服务端只接受队首的取消请求。若播放设备还在播放已经收到 `response.done` 的语音，需要在本地停止播放。
 
 ## 对齐与性能
+
+### 按设备的差异：命令缓冲长度与权重导入
+
+Apple M3 Max 之外，设备路径在**两处**与上文不同，这两处都按设备判定，不按操作系统判定。
+
+**一、命令缓冲的分段长度。** Qwen3.5 的解码每个 token 记录约 880 个 dispatch（40 层，每层约 22 个）。16-dispatch 的分段上限（为了绕开 Meteor Lake 驱动丢掉长命令缓冲尾巴的历史问题）会把一个 token 切成 41 次提交，每次提交之间都有一次 fence 等待，流水线被反复排空。在 NVIDIA 共享内存机器（aarch64 集成 GPU、统一内存）上实测：同一段 88-token 生成，16 段上限 0.1052 s/token（9.5 tok/s），512 段上限 0.0822–0.0866 s/token（11.5–12.2 tok/s），**两次输出逐位相同**；提交次数从 999 降到 159（48 token）。因此长缓冲上限现在对驱动能吃下长缓冲的设备生效（Apple M\* 与 NVIDIA），其余设备保持 16。
+
+**二、权重页导入。** Apple 统一内存上符合条件只读 GGUF 页直接导入 Vulkan（`static_upload_bytes` 20.87 GB → 96.78 MB，warm-up session init 约 14.7 s → 0.44 s）。NVIDIA 驱动虽然暴露 `VK_EXT_external_memory_host`，但导入这些页会失败并报 `Out of GPU memory`，所以该路径仍然只对 Apple 生效；这台机器上保留上传，代价是启动到首个 token 约 5.4 s（CPU 约 1.5 s）。
+
+完整数字见 [5.5 验证记录](../../tools/oracle/minicpmo/validation.md#re-run-on-an-nvidia-shared-memory-machine-2027-01-02)与 [performance.json](../../tools/oracle/minicpmo/performance.json)。
 
 ### 在 GPU 上跑 Live
 

@@ -318,13 +318,28 @@ pub struct Qwen35Moe {
     /// `{prefix}.expert_weights_scale` — llama.cpp applies it to the routed
     /// expert weights; defaults to 1.0.
     pub weights_scale: f32,
+    /// Keep the scalar reference arithmetic for this MoE graph.
+    ///
+    /// The Sage A15 qwen35moe contract defaults to reference arithmetic for
+    /// bit-exact parity. Models whose numerical contract allows the native
+    /// SIMD/Vulkan arithmetic clear this explicitly.
+    pub reference_arithmetic: bool,
 }
 
 impl Qwen35Config {
     pub(crate) fn reference_arithmetic(&self) -> bool {
         static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        self.moe.is_some()
+        self.moe
+            .as_ref()
+            .is_some_and(|moe| moe.reference_arithmetic)
             && *REFERENCE.get_or_init(|| std::env::var("RMI_QWEN35_MOE_SIMD").as_deref() != Ok("1"))
+    }
+
+    /// Opt this model into the repository's native SIMD/Vulkan arithmetic.
+    pub fn use_native_moe_arithmetic(&mut self) {
+        if let Some(moe) = self.moe.as_mut() {
+            moe.reference_arithmetic = false;
+        }
     }
 
     /// Maximum sequence length from the model's context metadata.
@@ -552,6 +567,7 @@ impl Qwen35Config {
                     n_ff_exp,
                     n_ff_shexp,
                     weights_scale,
+                    reference_arithmetic: true,
                 })
             }
         };
@@ -1072,6 +1088,18 @@ mod tests {
         }
         let dense = Qwen35Config::from_source(&qwen38_config_source()).unwrap();
         assert!(!dense.reference_arithmetic());
+    }
+
+    #[test]
+    fn native_moe_opt_in_clears_only_the_explicit_reference_flag() {
+        let mut config = Qwen35Config::from_source(&sage_config_source()).unwrap();
+        assert!(config.moe.as_ref().unwrap().reference_arithmetic);
+        config.use_native_moe_arithmetic();
+        assert!(!config.moe.as_ref().unwrap().reference_arithmetic);
+
+        let mut dense = Qwen35Config::from_source(&qwen38_config_source()).unwrap();
+        dense.use_native_moe_arithmetic();
+        assert!(dense.moe.is_none());
     }
 
     #[test]

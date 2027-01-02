@@ -414,6 +414,13 @@ fn vit_block(
     Ok(())
 }
 
+fn dump_stage(name: &str, data: &[f32]) {
+    if let Ok(dir) = std::env::var("RMI_MINICPMV_STAGE_DIR") {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let _ = std::fs::write(format!("{dir}/{name}.f32"), bytes);
+    }
+}
+
 /// Gather indices for a 2x2 downsample over a `nx * ny` grid.
 fn ds_indices(nx: usize, ny: usize) -> Vec<[usize; 4]> {
     let (hx, hy) = (nx / 2, ny / 2);
@@ -531,10 +538,7 @@ pub fn encode_tile(
     }
 
     // RMI_PARITY stage dump, mirroring the oracle's `pos_embed` callback.
-    if let Ok(dir) = std::env::var("RMI_MINICPMV_STAGE_DIR") {
-        let bytes: Vec<u8> = hidden.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let _ = std::fs::write(format!("{dir}/pos_embed.f32"), bytes);
-    }
+    dump_stage("pos_embed", &hidden);
 
     let insert = cfg.insert_layer_id;
     for il in 0..=insert.min(cfg.n_layer - 1) {
@@ -547,6 +551,7 @@ pub fn encode_tile(
             &mut hidden,
             nx,
         )?;
+        dump_stage(&format!("layer_out_{il}"), &hidden);
     }
 
     // --- vit_merger: window attention + residual
@@ -611,13 +616,14 @@ pub fn encode_tile(
     for i in 0..tokens * dim {
         hidden[i] += proj[i];
     }
+    dump_stage("vit_merger_attn_residual", &hidden);
 
     // --- vit_merger: 2x2 downsample with mean residual
     let quads = ds_indices(nx, ny);
     let merged = quads.len();
     let merged_width = dim * 4;
     scratch.merged.resize(merged * merged_width, 0.0);
-    scratch.mean.resize(merged * merged_width, 0.0);
+    scratch.mean.resize(merged * dim, 0.0);
     for (qi, [a, b, c, d]) in quads.iter().enumerate() {
         for i in 0..dim {
             let p0 = hidden[a * dim + i];
@@ -629,10 +635,7 @@ pub fn encode_tile(
             scratch.merged[base + dim + i] = p1;
             scratch.merged[base + 2 * dim + i] = p2;
             scratch.merged[base + 3 * dim + i] = p3;
-            scratch.mean[base + i] = (p0 + p1 + p2 + p3) * 0.25;
-            scratch.mean[base + dim + i] = scratch.mean[base + i];
-            scratch.mean[base + 2 * dim + i] = scratch.mean[base + i];
-            scratch.mean[base + 3 * dim + i] = scratch.mean[base + i];
+            scratch.mean[qi * dim + i] = (p0 + p1 + p2 + p3) * 0.25;
         }
     }
     let ds_hidden = merger.ds_up.n_out();
@@ -669,6 +672,7 @@ pub fn encode_tile(
     for i in 0..merged * dim {
         merged_out[i] += scratch.mean[i];
     }
+    dump_stage("vit_merger_ds_out", &merged_out);
 
     // --- remaining ViT blocks over the merged grid
     let (mnx, mny) = (nx / 2, ny / 2);
@@ -682,6 +686,7 @@ pub fn encode_tile(
             &mut merged_out,
             mnx,
         )?;
+        dump_stage(&format!("layer_out_{il}"), &merged_out);
     }
 
     // --- post_ln
@@ -694,6 +699,8 @@ pub fn encode_tile(
             &mut scratch.normed[token * dim..(token + 1) * dim],
         );
     }
+    merged_out.copy_from_slice(&scratch.normed[..merged * dim]);
+    dump_stage("post_ln", &merged_out);
 
     // --- final merger: 2x2 concat -> input_norm -> GELU_erf MLP
     let quads = ds_indices(mnx, mny);
@@ -717,6 +724,7 @@ pub fn encode_tile(
             &mut scratch.normed[qi * merged_width..(qi + 1) * merged_width],
         );
     }
+    dump_stage("merger_normed", &scratch.normed[..n_out * merged_width]);
     let proj = &weights.projector;
     let up_hidden = proj.up.n_out();
     scratch.ff.resize(n_out * up_hidden, 0.0);
@@ -740,6 +748,7 @@ pub fn encode_tile(
         &mut out,
         n_out,
     )?;
+    dump_stage("merger_out", &out);
     Ok(out)
 }
 

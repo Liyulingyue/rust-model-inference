@@ -238,7 +238,7 @@ impl Whisper {
         };
         let projected = g.finish(cmd, scope, count, out, count * WIDTH)?;
         let Some(cache) = cache else {
-            return Ok(super::pool_rows(&projected));
+            return Ok(super::pool_rows(&projected, WIDTH));
         };
         // Read all deltas before committing any host state.
         let mut delta = Vec::with_capacity(24);
@@ -250,7 +250,7 @@ impl Whisper {
             layer.keys.extend_from_slice(k);
             layer.values.extend_from_slice(v);
         }
-        Ok(super::pool_rows(&projected))
+        Ok(super::pool_rows(&projected, WIDTH))
     }
 }
 
